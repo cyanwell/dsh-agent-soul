@@ -5,7 +5,12 @@ rem   ws 3003 -> 10000002（主Bot号，主用）    ws 3001 -> 10000001（备�
 setlocal
 set "ROOT=<AgentSoulInstallDir>"
 set "CFG=<OneBotConfigPath>"
-for /f "usebackq delims=" %%a in (powershell -NoProfile -Command "=Get-Content '%CFG%' -Raw|ConvertFrom-Json; .networks.wsServers[0].accessToken") do set "SOUL_ONEBOT_WS_TOKEN=%%a"
+rem ★ 正确写法照抄 start-with-onebot.cmd：usebackq + 反引号 = 执行命令；
+rem   (Get-Content ...).networks 直接取属性，不用 $ 变量（$ 在 cmd 里会被当变量吃掉）。
+rem   旧的写成 in (powershell ... "=Get-Content ...; .networks...") —— 少了反引号、
+rem   $ 被吃掉、还用了分号，三个错叠在一起，for /f 什么也取不到，
+rem   于是下面 if not defined 直接 exit /b 1，**AgentSoul 根本起不来**。
+for /f "usebackq delims=" %%a in (`powershell -NoProfile -Command "(Get-Content '%CFG%' -Raw -Encoding UTF8 | ConvertFrom-Json).networks.wsServers[0].accessToken"`) do set "SOUL_ONEBOT_WS_TOKEN=%%a"
 if not defined SOUL_ONEBOT_WS_TOKEN (
   echo [x] 没读到 token
   exit /b 1
