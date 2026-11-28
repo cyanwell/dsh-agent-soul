@@ -10,8 +10,9 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openMetaStore } from '../src/db/index.mjs';
 import { registerEchoVectorModel } from '../src/db/echo-vectors.mjs';
-import { windowsOf, isInjectedText, putWindowVectors } from '../src/db/echo-windows.mjs';
+import { windowsOf, isInjectedText, windowIncrementalCompletion, putWindowVectors, readWindowVectorState, beginWindowRebuild, clearWindowVectors, finishWindowRebuild } from '../src/db/echo-windows.mjs';
 import { createBgeEmbedder, buildModelFingerprint, DEFAULT_MODEL_DIR } from './echo-embed.mjs';
+import { acquireEchoWindowLock, releaseEchoWindowLock, verifyEchoWindowLock } from '../src/organs/echo-window-vectorize-lock.mjs';
 
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const args = process.argv.slice(2);
@@ -52,6 +53,22 @@ const DB = getArg('--db', PROD || '');
 if (!DB) { console.error('REFUSE: cannot resolve a database path (no --db and config has none)'); process.exit(3); }
 const isProd = PROD ? path.resolve(DB) === PROD : /data\\meta\.sqlite$/.test(DB);
 if (isProd && !args.includes('--yes-production')) { console.error('REFUSE: 写生产库必须显式传 --yes-production'); process.exit(3); }
+const inheritedNonce = String(process.env.AGENT_SOUL_ECHO_WINDOW_LOCK_NONCE || '');
+const inheritedOwnerPid = Number(process.env.AGENT_SOUL_ECHO_WINDOW_LOCK_OWNER_PID || 0);
+if (inheritedNonce || inheritedOwnerPid) {
+  const inherited = verifyEchoWindowLock(DB, inheritedNonce, inheritedOwnerPid);
+  if (!inherited.ok) {
+    console.error(JSON.stringify({ ok: false, code: 'WINDOW_VECTORIZE_LOCK_INVALID', error: inherited.reason }));
+    process.exit(4);
+  }
+} else {
+  const ownLock = acquireEchoWindowLock(DB);
+  if (!ownLock.ok) {
+    console.log(JSON.stringify({ ok: true, code: 'WINDOW_VECTORIZE_LOCKED', skipped: 'busy' }));
+    process.exit(0);
+  }
+  process.once('exit', () => { releaseEchoWindowLock(ownLock); });
+}
 const includeInjected = args.includes('--include-injected');
 // ★ 2026-11-18：去重默认开。实测 211,640 个窗口里只有 130,441 个唯一文本（重复 38.37%），
 //   ★ 这行原先写的是「211,643 / 47.58%」—— 那是按**修 bug 之前**的 windowsOf 算的：
@@ -118,7 +135,7 @@ if (!fp) {
 const spec = {
   modelId: fp.modelId, revision: fp.modelRevision, modelSha256: fp.modelSha256,
   tokenizerSpec: JSON.stringify({ sha256: fp.tokenizerSha256, configSha256: fp.configSha256 }),
-  preprocessSpec: JSON.stringify({ queryPrefix: fp.queryPrefix, documentPrefix: fp.documentPrefix, maxInputChars: fp.maxInputChars, truncation: fp.truncation, granularity: 'sentence-window', targetChars, maxChars }),
+  preprocessSpec: JSON.stringify({ queryPrefix: fp.queryPrefix, documentPrefix: fp.documentPrefix, maxInputChars: fp.maxInputChars, truncation: fp.truncation, granularity: 'sentence-window', targetChars, maxChars, includeInjected }),
   poolingSpec: JSON.stringify({ pooling: fp.pooling, dtype: fp.dtype }),
   normalize: fp.normalized, dimension: fp.dimension, maxSeqLength: fp.maxInputChars,
 };
@@ -131,17 +148,25 @@ console.log('windowModelKey=' + reg.modelKey);
 
 const srcRow = db.prepare('SELECT echo_source_id, words_count FROM echo_index_sources').get();
 const sid = srcRow.echo_source_id;
-// 2026-11-27 perf: in --incremental mode, exit early when nothing new is covered.
-// Why: loading BGE costs ~5s every call; the realtime loop runs every 120s.
-// Paying 5s just to discover "no new words" is pure waste, so compare cursors first.
+const windowState = readWindowVectorState(db, sid, reg.modelKey);
+let resumeRebuild = windowState.rebuilding;
+let rebuildMarkerStarted = resumeRebuild;
+// Incremental no-op / interrupted-tail recovery, shared with the SQL injection classifier.
 if (incremental) {
-  const covered = Number(db.prepare('SELECT COALESCE(MAX(word_ord), -1) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, reg.modelKey).v);
-  const head = Number(db.prepare('SELECT COALESCE(MAX(word_ord), -1) AS v FROM echo_words WHERE echo_source_id=?').get(sid).v);
-  if (covered >= head) {
-    console.log('incremental: nothing new (covered=' + covered + ' head=' + head + ')');
-    console.log(JSON.stringify({ ms: 0, incremental: true, skipped: 'up-to-date', covered, head, windowsWritten: 0 }));
+  const completion = windowIncrementalCompletion(db, sid, reg.modelKey, { includeInjected, targetChars, maxChars });
+  if (completion.complete) {
+    if (resumeRebuild) finishWindowRebuild(db, sid, reg.modelKey);
+    console.log(JSON.stringify({ ms: 0, incremental: true, skipped: 'up-to-date', repairedInterruptedRebuild: resumeRebuild, lastVectorized: completion.lastVectorized, head: completion.head, windowsWritten: 0 }));
     store.close();
     process.exit(0);
+  }
+  if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
+    // The last vectorized word has a partial set: mark and repair that word atomically.
+    const repairWordOrd = completion.pendingWordOrd;
+    beginWindowRebuild(db, sid, reg.modelKey);
+    resumeRebuild = true; rebuildMarkerStarted = true;
+    db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, reg.modelKey, repairWordOrd);
+    console.log('incremental: repairing incomplete wordOrd=' + repairWordOrd);
   }
 }
 const emb = await createBgeEmbedder({ expectedModelFingerprint: fp });
@@ -163,9 +188,10 @@ console.log('existingWindows=' + have);
 //   改法：resume 时**不清**，让 MAX(word_ord) 真的成为断点；只有明确要重建才清。
 if (resume && have > 0) {
   console.log('resume mode: keep ' + have + ' existing windows, do NOT clear');
-} else if (doClear && have > 0) {
-  db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(sid, WINDOW_MODEL_KEY);
-  console.log('cleared ' + have + ' stale windows');
+} else if (doClear) {
+  const cleared = clearWindowVectors(db, sid, WINDOW_MODEL_KEY);
+  rebuildMarkerStarted = true;
+  console.log('cleared ' + cleared + ' stale windows; full rebuild revision started');
 }
 
 let done = 0, skippedInjected = 0, windowsWritten = 0, embedCalls = 0, cacheHits = 0;
@@ -174,8 +200,21 @@ const CHUNK = 24;   // 每批窗口数（窗口是短文本，CPU 实测 2.4ms/�
 const WORDSCAN = 200;
 let cursor = -1;
 if (resume) {
-  const m = db.prepare('SELECT COALESCE(MAX(word_ord), -1) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).v;
-  if (Number(m) >= 0) { cursor = Number(m); console.log('resume from word_ord > ' + cursor); }
+  if (resumeRebuild) {
+    const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, maxChars });
+    if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
+      const repairWordOrd = completion.pendingWordOrd;
+      db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, WINDOW_MODEL_KEY, repairWordOrd);
+      cursor = repairWordOrd - 1;
+      console.log('resume: removed incomplete word_ord=' + repairWordOrd + '; restart from word_ord > ' + cursor);
+    } else {
+      cursor = completion.lastVectorized;
+      if (cursor >= 0) console.log('resume from word_ord > ' + cursor + ' after tail integrity check');
+    }
+  } else {
+    const m = db.prepare('SELECT COALESCE(MAX(word_ord), -1) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).v;
+    if (Number(m) >= 0) { cursor = Number(m); console.log('resume from word_ord > ' + cursor); }
+  }
 }
 for (;;) {
   if (maxWords && done >= maxWords) break;
@@ -214,5 +253,14 @@ for (;;) {
   }
 }
 const total = db.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
-console.log(JSON.stringify({ ms: Date.now() - t0, wordsScanned: done, skippedInjected, windowsWritten, inDb: total, includeInjected, dedup, embedCalls, cacheHits, uniqueCached: vecCache ? vecCache.size : null }));
+const hasRemainingWords = Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor));
+const fullPassComplete = !hasRemainingWords;
+let rebuildFinished = false;
+if (rebuildMarkerStarted && fullPassComplete) {
+  finishWindowRebuild(db, sid, WINDOW_MODEL_KEY);
+  rebuildFinished = true;
+} else if (rebuildMarkerStarted && !fullPassComplete) {
+  console.log('rebuild remains fail-closed: words still remain; rerun --incremental to resume');
+}
+console.log(JSON.stringify({ ms: Date.now() - t0, wordsScanned: done, skippedInjected, windowsWritten, inDb: total, includeInjected, dedup, embedCalls, cacheHits, uniqueCached: vecCache ? vecCache.size : null, rebuildFinished, rebuilding: !rebuildFinished && rebuildMarkerStarted }));
 store.close();

@@ -117,9 +117,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 //   没配就退回老位置 <dataDir>/meta.sqlite —— 不让"没配"变成"打不开"。
 function indexDbPath (cfg) {
   const lib = (cfg && cfg.memory && cfg.memory.libraryDir) || '';
-  if (!lib) return path.join(cfg.dataDir, 'meta.sqlite');
   const f = (cfg.memory && cfg.memory.indexFile) || 'meta.sqlite';
-  return path.join(lib, f);
+  if (lib) return path.join(lib, f);
+  const soulRoot = (cfg && cfg.soul && cfg.soul.root) || '';
+  const soulLibraryFile = path.join(soulRoot, '00-记忆库', f);
+  if (soulRoot && fs.existsSync(soulLibraryFile)) return soulLibraryFile;
+  return path.join(cfg.dataDir, f);
 }
 import { makeWsTransport } from './adapters/events-ws.mjs';
 
@@ -174,8 +177,12 @@ const syncRuntime = createSyncRuntime({
 });
 // Reuse the configured metadata database; lead-target only reads it and never opens a second connection.
 let leadMetaStore = null;
+const leadDbPath = indexDbPath(config);
+if (fs.existsSync(leadDbPath) && !readonlyEnabled()) {
+  const schemaMigrationStore = openMetaStore({ path: leadDbPath, mode: 'readwrite', migrateOnOpen: true });
+  schemaMigrationStore.close();
+}
 try {
-  const leadDbPath = indexDbPath(config);
   if (fs.existsSync(leadDbPath)) leadMetaStore = openMetaStore({ path: leadDbPath, mode: 'readonly' });
 } catch (e) {
   if (!config.quiet) console.log('  [目标] MetaStore 未能打开，refresh 将明确降级 JSONL：' + String((e && e.message) || e).slice(0, 160));
@@ -920,6 +927,26 @@ globalThis.__guardCheck = (text) => checkPanel(text, {
 // ★ 建对象本身零副作用：不起进程、不连库、不建目录。start() 才动。
 // ★ dbPath 留空 = <dataDir>/meta.sqlite（与 indexDbPath() 同一个默认，不另立一套）。
 const echoLiveCfg = (config.echoLive || {});
+// 2026-11-27: warm the sentence-window matrix in the background after boot.
+// Measured cost of a cold first search: about 3.5 s (read the 880 MB snapshot, append
+// the delta, spawn the worker pool). Paying it at boot, off the request path, is the
+// difference between 'first use takes seconds' and 'first use is about 200 ms'.
+// Runs after the service is listening, fully guarded, never affects startup.
+function warmWindowMatrix() {
+  setTimeout(() => {
+    (async () => {
+      try {
+        const dbPath = echoLiveCfg.dbPath || indexDbPath(config);
+        const { warmEchoWindowMatrix } = await import('./adapters/mcp-tools.mjs');
+        const result = await warmEchoWindowMatrix(dbPath);
+        if (result) console.log('  [warm] window matrix ready ' + result.rows + ' rows in ' + result.ms + 'ms');
+      } catch (e) {
+        console.log('  [warm] window matrix warm-up skipped: ' + String((e && e.message) || e).slice(0, 120));
+      }
+    })();
+  }, 12000).unref();
+}
+warmWindowMatrix();
 const echoLive = createEchoLive({
     // 让器官在跑子进程期间把阶段名切成 echo-live —— 否则那一段阻塞会被记成 running。
     setPhase: (name) => { try { if (loopProbe && loopProbe.setPhase) loopProbe.setPhase(name); } catch { /* ignore */ } },

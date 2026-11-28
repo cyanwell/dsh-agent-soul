@@ -89,7 +89,11 @@ export function readSnapshot(db, expect, decode) {
     if (header.kind !== expect.kind) return null;
     if (String(header.echoSourceId) !== String(expect.echoSourceId)) return null;
     if (String(header.modelKey) !== String(expect.modelKey)) return null;
-    if (String(header.fingerprint) !== String(expect.fingerprint)) return null;
+    // 2026-11-27: a caller may accept a snapshot whose fingerprint moved, so it can APPEND
+    // the delta instead of paying a full rebuild. Callers that cannot append must not set
+    // this: the fingerprint is what proves the bytes still describe the same rows.
+    const fpMatch = String(header.fingerprint) === String(expect.fingerprint);
+    if (!fpMatch && expect.ignoreFingerprint !== true) return null;
     // ② 身份对上了，才整份读进来。
     //   ★ header.totalBytes 是**载荷**长度，不是文件长度 ——
     //     我第一版拿它跟 stat.size 直接比，于是文件永远「尺寸不符」、
@@ -101,7 +105,13 @@ export function readSnapshot(db, expect, decode) {
     const total = payloadBase + payloadBytes;
     const stat = fs.fstatSync(fd);
     if (stat.size !== total) return null;
-    const ab = new ArrayBuffer(total);
+    // 2026-11-27: SharedArrayBuffer, not ArrayBuffer.
+    // The window scan hands row ranges to worker threads; a normal ArrayBuffer would
+    // be COPIED into every worker (882 MB each), which is worse than serial. A shared
+    // buffer is passed by reference, so eight workers read the same bytes with no copy.
+    // Everything downstream (Uint8Array view, Float32Array/Float64Array views, DataView)
+    // works unchanged on a SharedArrayBuffer.
+    const ab = new SharedArrayBuffer(total);
     const u8 = new Uint8Array(ab);
     let read = 0;
     while (read < total) {
@@ -118,6 +128,7 @@ export function readSnapshot(db, expect, decode) {
     if (!view) return null;
     view.fromSnapshot = true;
     view.fingerprint = header.fingerprint;
+    view.fingerprintMatches = fpMatch;
     view.checkedAt = Date.now();
     view.buildMs = 0;
     return view;

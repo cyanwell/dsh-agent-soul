@@ -387,6 +387,14 @@ data/
 
 ## 更新记录
 
+### 1.2.1 v4（2026-11-29）
+
+- `echo_window_state` schema 升至 v14，含 `revision` / `rebuild_revision` / `rebuilding`；`rebuilding` 期间 fail-closed，增量处理可 resume。当前生产 rebuild 正在推进，终态与窗口分数待验证。
+- 窗口快照支持容量持久化与增量追加；并行 score pool 逐位一致，并加入 idle 回收。
+- vectorizer 增加跨进程锁，Core `echo-live` 增加单飞控制，避免重叠 writer。
+- 两个 Core 启动脚本显式设置 `AGENT_SOUL_DATA`，使其与 active adapter 数据目录一致（不包含 token 值）。Release publisher 改用 `Invoke-RestMethod`，并校验文件、notes 与 tag path。
+- 验证：本会话实际运行过 AgentSoul 仓库 8 个唯一 selftest，以及外部 memory hub bitmap selftest，共 9 个 unique exit 0；publisher PowerShell 5.1 mock 14/14；启动脚本 CRLF / CMD quoting 检查 PASS。本轮未重跑。E2E 窗口搜索、cold/warm 延迟及实际发布仍未验证。
+
 ### 1.2.0 v4（2026-11-27）
 
 - **记忆库统一**：检索 / 实时增量 / 帧同步三条链解析到同一个 meta.sqlite。上一版 echoLive.dbPath 为空时回落 <dataDir>/meta.sqlite，与检索看到的不是同一个文件 —— 「索引看着建了、检索却是空的」的根因。库路径公式收敛到 metaDbPath() 一处，indexDbPath() 与新增 resolveEchoDb() 都是它的调用者。

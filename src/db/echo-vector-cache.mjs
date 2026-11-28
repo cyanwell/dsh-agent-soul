@@ -28,7 +28,7 @@
 
 import { createHash } from 'node:crypto';
 import { makePtr } from './ptr.mjs';
-import { injectedSqlWhere } from './echo-windows.mjs';
+import { injectedSqlWhere, readWindowVectorState } from './echo-windows.mjs';
 import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapshot.mjs';
 
 const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -56,9 +56,25 @@ function storeFor(db) {
   return s;
 }
 
-function fingerprintOf(db, sql, ...params) {
-  const row = db.prepare(sql).get(...params);
-  return String(row.n) + '|' + String(row.mw);
+function vectorFingerprint(db, kind, echoSourceId, modelKey) {
+  const isWindow = kind === 'window';
+  const table = isWindow ? 'echo_word_windows' : 'echo_word_vectors';
+  const ordColumns = isWindow ? 'word_ord,window_ord' : 'word_ord';
+  const order = isWindow ? 'word_ord,window_ord' : 'word_ord';
+  const hash = createHash('sha256');
+  let n = 0, maxOrd = -1;
+  const add = (value) => {
+    const text = String(value);
+    hash.update(String(Buffer.byteLength(text))).update(':').update(text).update(';');
+  };
+  const rows = db.prepare('SELECT ' + ordColumns + ',vector_dimension,source_content_hash,vector_sha256 FROM ' + table + ' WHERE echo_source_id=? AND model_key=? ORDER BY ' + order).iterate(echoSourceId, modelKey);
+  for (const row of rows) {
+    add(row.word_ord);
+    if (isWindow) add(row.window_ord);
+    add(row.vector_dimension); add(row.source_content_hash); add(row.vector_sha256);
+    n += 1; maxOrd = Math.max(maxOrd, Number(row.word_ord));
+  }
+  return String(n) + '|' + String(maxOrd) + '|' + hash.digest('hex');
 }
 
 // ★ 指纹 = COUNT(*) + MAX(word_ord)，两个都走覆盖索引。
@@ -70,18 +86,26 @@ function fingerprintOf(db, sql, ...params) {
 //     实测把指纹从 118ms 抬到 168ms —— 它抓不到的东西 COUNT+MAX(word_ord) 也能抓。
 //   ★ 指纹多久校验一次由 TTL 决定（默认 3 秒）：即「最多 3 秒内可能读到旧矩阵」。
 //     本进程自己的写路径会主动失效，不走 TTL。
-const FP_WINDOW = 'SELECT COUNT(*) n, MAX(word_ord) mw FROM echo_word_windows WHERE echo_source_id=? AND model_key=?';
-const FP_WORD = 'SELECT COUNT(*) n, MAX(word_ord) mw FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?';
 // ★ 词表自己的指纹（实测：MAX(word_ord) 0.04ms、COUNT(*) 21.8ms —— 都很便宜）。
 //   为什么要它：expectedVectorCount 那个注入口径的 COUNT 要 **3.2 秒**
 //   （冷页缓存下实测 7.8 秒），而它的结果只取决于 echo_words。
 //   所以把结果连同「词表当时长什么样」一起写进快照，
 //   下次读快照时用这两个数的变化来判断能不能直接复用。
-const FP_WORDS = 'SELECT COUNT(*) n, MAX(word_ord) mw FROM echo_words WHERE echo_source_id=?';
-
 function wordsFingerprint(db, echoSourceId) {
-  const row = db.prepare(FP_WORDS).get(echoSourceId);
-  return String(row.n) + '|' + String(row.mw);
+  const source = db.prepare('SELECT namespace FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
+  if (!source) throw Object.assign(new Error('ECHO source is missing'), { code: 'ECHO_VECTOR_STALE', details: { sourceId: echoSourceId } });
+  const hash = createHash('sha256');
+  const add = (value) => {
+    const text = String(value);
+    hash.update(String(Buffer.byteLength(text))).update(':').update(text).update(';');
+  };
+  add(source.namespace);
+  let n = 0, maxOrd = -1;
+  for (const row of db.prepare('SELECT word_ord,content_hash,session,seq FROM echo_words WHERE echo_source_id=? ORDER BY word_ord').iterate(echoSourceId)) {
+    add(row.word_ord); add(row.content_hash); add(row.session); add(row.seq);
+    n += 1; maxOrd = Math.max(maxOrd, Number(row.word_ord));
+  }
+  return String(n) + '|' + String(maxOrd) + '|' + hash.digest('hex');
 }
 
 export function readEchoAuthority(db, echoSourceId, staleCode = 'ECHO_VECTOR_STALE') {
@@ -91,13 +115,76 @@ export function readEchoAuthority(db, echoSourceId, staleCode = 'ECHO_VECTOR_STA
   return { sourceId: String(row.echo_source_id), generation: Number(row.generation), state: 'committed', sourceSha256: String(row.source_sha256), cursorSeq: Number(row.cursor_seq) };
 }
 
+function assertWindowStateStable(db, echoSourceId, modelKey, expected, phase) {
+  const actual = readWindowVectorState(db, echoSourceId, modelKey);
+  if (actual.rebuilding || actual.revision !== expected.revision || actual.rebuildRevision !== expected.rebuildRevision) {
+    throw Object.assign(new Error('ECHO window state changed during ' + phase), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, phase, expected, actual } });
+  }
+  return actual;
+}
+
 function cacheAuthority(db, entry, staleCode) {
   const auth = readEchoAuthority(db, entry.sourceId, staleCode);
   if (Number(entry.sourceGeneration) !== auth.generation) throw Object.assign(new Error('ECHO source generation changed; cached matrix is stale'), { code: staleCode, details: { sourceId: auth.sourceId, expectedGeneration: entry.sourceGeneration, actualGeneration: auth.generation, modelKey: entry.modelKey } });
   return auth;
 }
 
-function snapshotFingerprint(fp, wordFp, generation) { return String(fp) + '#' + String(wordFp) + '@g' + String(generation); }
+function snapshotFingerprint(fp) { return String(fp); }
+function windowSnapshotFingerprint(fp, state, sourceGeneration, wordFingerprint) {
+  const s = state || {};
+  const revision = s.revision === undefined ? s.windowRevision : s.revision;
+  return snapshotFingerprint(fp) + '|g=' + Number(sourceGeneration || 0) + '|w=' + String(wordFingerprint || '') + '|wr=' + Number(revision || 0) + '|rr=' + Number(s.rebuildRevision || 0);
+}
+function wordSnapshotFingerprint(fp, sourceGeneration, wordFingerprint) {
+  return snapshotFingerprint(fp) + '|g=' + Number(sourceGeneration || 0) + '|w=' + String(wordFingerprint || '');
+}
+
+function windowSnapshotMatchesRows(db, echoSourceId, modelKey, m, allowExtra = false) {
+  if (!m || !Number.isSafeInteger(m.n) || m.n <= 0) return false;
+  const sql = [
+    'SELECT w.word_ord,w.window_ord,w.char_start,w.char_end,w.vector_dimension,w.vector_blob,w.source_content_hash,',
+    'e.content_hash,e.session,e.seq',
+    'FROM echo_word_windows w JOIN echo_words e ON e.echo_source_id=w.echo_source_id AND e.word_ord=w.word_ord',
+    'WHERE w.echo_source_id=? AND w.model_key=? ORDER BY w.word_ord,w.window_ord',
+  ].join(' ');
+  let i = 0;
+  for (const row of db.prepare(sql).iterate(echoSourceId, modelKey)) {
+    if (i >= m.n) return allowExtra;
+    if (Number(row.word_ord) !== Number(m.wordOrd[i]) || Number(row.window_ord) !== Number(m.windowOrd[i]) || Number(row.char_start) !== Number(m.charStart[i]) || Number(row.char_end) !== Number(m.charEnd[i])) return false;
+    if (Number(row.vector_dimension) !== Number(m.dim) || row.source_content_hash !== row.content_hash) return false;
+    const raw = row.vector_blob;
+    if (!raw || raw.byteLength !== m.dim * 4) return false;
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const off = i * m.dim;
+    for (let j = 0; j < m.dim; j += 1) if (view.getFloat32(j * 4, true) !== m.flat[off + j]) return false;
+    const session = m.sessions[Number(m.sessionIds[i])];
+    if (String(session) !== String(row.session) || Number(m.seqs[i]) !== Number(row.seq)) return false;
+    i += 1;
+  }
+  return i === m.n;
+}
+
+function wordSnapshotMatchesRows(db, echoSourceId, modelKey, m) {
+  if (!m || !Number.isSafeInteger(m.n) || m.n <= 0) return false;
+  const sql = [
+    'SELECT v.word_ord,v.vector_dimension,v.vector_blob,v.source_content_hash,w.content_hash,w.session,w.seq,s.namespace',
+    'FROM echo_word_vectors v JOIN echo_words w ON w.echo_source_id=v.echo_source_id AND w.word_ord=v.word_ord',
+    'JOIN echo_index_sources s ON s.echo_source_id=v.echo_source_id',
+    'WHERE v.echo_source_id=? AND v.model_key=? AND s.state=? ORDER BY v.word_ord',
+  ].join(' ');
+  let i = 0;
+  for (const row of db.prepare(sql).iterate(echoSourceId, modelKey, 'committed')) {
+    if (i >= m.n || Number(row.word_ord) !== Number(m.wordOrd[i]) || Number(row.vector_dimension) !== Number(m.dim) || row.source_content_hash !== row.content_hash) return false;
+    const raw = row.vector_blob;
+    if (!raw || raw.byteLength !== m.dim * 4) return false;
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    const off = i * m.dim;
+    for (let j = 0; j < m.dim; j += 1) if (view.getFloat32(j * 4, true) !== m.flat[off + j]) return false;
+    if (m.ptrs[i] !== makePtr(row.namespace, row.session, Number(row.seq))) return false;
+    i += 1;
+  }
+  return i === m.n;
+}
 
 /**
  * 严格模式：**完全不用缓存**（等价于改之前的行为 —— 每次检索都回库并全量校验）。
@@ -129,33 +216,132 @@ export function strictMode() {
  * 返回 { n, dim, flat:Float32Array, norms:Float64Array, wordOrd, windowOrd, charStart, charEnd, sessions, seq },
  * 以及 loadedAt / fingerprint / buildMs。
  */
+// 2026-11-27: observability for the append path - how often we avoid a full rebuild.
+const windowAppendStats = { appended: 0, calls: 0, fallbacks: 0 };
+export function windowAppendInfo() { return Object.assign({}, windowAppendStats); }
+
 export function loadWindowMatrix(db, echoSourceId, modelKey) {
+  const windowState = readWindowVectorState(db, echoSourceId, modelKey);
+  if (windowState.rebuilding) throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
   // 严格模式 / 缓存被关掉：每次重建（= 每次全量校验，改之前的行为）。
-  if (strictMode() || cacheDisabled()) return buildWindowMatrix(db, echoSourceId, modelKey);
+  if (strictMode() || cacheDisabled()) {
+    const built = buildWindowMatrix(db, echoSourceId, modelKey);
+    const afterBuild = assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'strict matrix build');
+    built.windowRevision = afterBuild.revision; built.rebuildRevision = afterBuild.rebuildRevision;
+    return built;
+  }
   const key = 'w|' + echoSourceId + '|' + modelKey;
   const s = storeFor(db);
-  const hit = s.entries.get(key);
+  let hit = s.entries.get(key);
   const now = Date.now();
+  if (hit && Number(hit.sourceGeneration) !== readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE').generation) { s.entries.delete(key); hit = null; }
   if (hit) {
     cacheAuthority(db, hit, 'ECHO_WINDOW_STALE');
-    if (now - hit.checkedAt < ttlMs()) return hit;
-    if (fingerprintOf(db, FP_WINDOW, echoSourceId, modelKey) === hit.fingerprint) {
+    if (Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision && now - hit.checkedAt < ttlMs()) {
+      assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'cached TTL hit');
+      return hit;
+    }
+    if (vectorFingerprint(db, 'window', echoSourceId, modelKey) === hit.fingerprint && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision) {
+      assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'fingerprint hit');
       hit.checkedAt = now;
       return hit;
     }
+    // 2026-11-27: the window set grew -> append the new rows instead of rebuilding.
+    // A rebuild costs 29,933 ms; the delta is normally a few dozen rows.
+    const grew = appendWindowRows(db, hit, echoSourceId, modelKey);
+    if (grew > 0) {
+      const afterAppendState = readWindowVectorState(db, echoSourceId, modelKey);
+      if (afterAppendState.rebuilding || afterAppendState.revision !== windowState.revision || afterAppendState.rebuildRevision !== windowState.rebuildRevision) throw Object.assign(new Error('ECHO window mutation raced with cached append'), { code: 'ECHO_WINDOW_STALE' });
+      hit.windowRevision = afterAppendState.revision; hit.rebuildRevision = afterAppendState.rebuildRevision;
+      hit.checkedAt = now;
+      hit.sourceGeneration = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE').generation;
+      windowAppendStats.appended += grew;
+      windowAppendStats.calls += 1;
+      return hit;
+    }
+    windowAppendStats.fallbacks += 1;
   }
   // ★ 先试二进制快照（实测：裸读 413MB ≈ 394ms，走 SQLite ≈ 7,400ms）。
   //   指纹对不上就回来建 —— 快照永远只是加速层，不是真相来源。
   const authority = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
-  const fpNow = fingerprintOf(db, FP_WINDOW, echoSourceId, modelKey);
+  const fpNow = vectorFingerprint(db, 'window', echoSourceId, modelKey);
   const wordFpNow = wordsFingerprint(db, echoSourceId);
   const fromSnap = readSnapshot(db, {
     kind: 'window', echoSourceId, modelKey,
-    fingerprint: snapshotFingerprint(fpNow, wordFpNow, authority.generation),
+    fingerprint: windowSnapshotFingerprint(fpNow, windowState, authority.generation, wordFpNow),
   }, decodeWindowSnapshot);
-  if (fromSnap) { fromSnap.sourceId = authority.sourceId; fromSnap.sourceGeneration = authority.generation; fromSnap.authority = authority; fromSnap.modelKey = modelKey; fromSnap.fingerprint = fpNow; s.entries.set(key, fromSnap); return fromSnap; }
+  if (fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.wordFingerprint === wordFpNow && windowSnapshotMatchesRows(db, echoSourceId, modelKey, fromSnap)) {
+    fromSnap.sourceId = authority.sourceId;
+    fromSnap.authority = authority;
+    fromSnap.modelKey = modelKey;
+    fromSnap.fingerprint = fpNow;
+    fromSnap.windowRevision = windowState.revision;
+    fromSnap.rebuildRevision = windowState.rebuildRevision;
+    assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'snapshot read');
+    if (fromSnap.capacity === undefined) fromSnap.capacity = fromSnap.n;
+    if (fromSnap.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < fromSnap.sessions.length; i += 1) mi.set(fromSnap.sessions[i], i); fromSnap.sessionIdx = mi; }
+    if (fromSnap.coveredMaxWordOrd === undefined) { let c = -1; for (let k = 0; k < fromSnap.n; k += 1) if (fromSnap.wordOrd[k] > c) c = fromSnap.wordOrd[k]; fromSnap.coveredMaxWordOrd = c; }
+    s.entries.set(key, fromSnap);
+    return fromSnap;
+  }
+
+  // 2026-11-27: before paying a full rebuild, try the snapshot even though its
+  // fingerprint moved. The window vectorizer only ever APPENDS rows, so a stale
+  // snapshot is usually "everything except the newest few dozen windows" - reading it
+  // (about 0.6 s) and appending the delta beats rebuilding (about 30 s) outright.
+  // If the append cannot prove the prefix is intact, we fall through and rebuild.
+  const stale = readSnapshot(db, {
+    kind: 'window', echoSourceId, modelKey,
+    fingerprint: windowSnapshotFingerprint(fpNow, windowState, authority.generation, wordFpNow),
+    ignoreFingerprint: true,
+  }, decodeWindowSnapshot);
+  if (stale) {
+    // A count/max-compatible snapshot cannot bridge a completed full rebuild.
+    const staleState = readWindowVectorState(db, echoSourceId, modelKey);
+    if (Number(stale.sourceGeneration) !== authority.generation || staleState.rebuilding || Number(staleState.rebuildRevision) !== Number(stale.rebuildRevision || 0) || !windowSnapshotMatchesRows(db, echoSourceId, modelKey, stale, true)) {
+      windowAppendStats.fallbacks += 1;
+    } else {
+    stale.sourceId = authority.sourceId;
+    stale.sourceGeneration = authority.generation;
+    stale.authority = authority;
+    stale.modelKey = modelKey;
+    stale.fingerprint = fpNow;
+    stale.wordFingerprint = wordFpNow;
+    if (stale.capacity === undefined) stale.capacity = stale.n;
+    if (stale.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < stale.sessions.length; i += 1) mi.set(stale.sessions[i], i); stale.sessionIdx = mi; }
+    const covered = (() => { let c = -1; for (let k = 0; k < stale.n; k += 1) if (stale.wordOrd[k] > c) c = stale.wordOrd[k]; return c; })();
+    stale.coveredMaxWordOrd = covered;
+    stale.windowRevision = windowState.revision; stale.rebuildRevision = windowState.rebuildRevision;
+    const grew = appendWindowRows(db, stale, echoSourceId, modelKey);
+    const afterAppendState = readWindowVectorState(db, echoSourceId, modelKey);
+    if (afterAppendState.rebuilding || afterAppendState.revision !== windowState.revision || afterAppendState.rebuildRevision !== windowState.rebuildRevision) {
+      throw Object.assign(new Error('ECHO window mutation raced with snapshot append'), { code: 'ECHO_WINDOW_STALE' });
+    }
+    stale.windowRevision = afterAppendState.revision; stale.rebuildRevision = afterAppendState.rebuildRevision;
+    if (grew > 0) {
+      windowAppendStats.calls += 1;
+      windowAppendStats.appended += grew;
+      s.entries.set(key, stale);
+      // 2026-11-27: do NOT rewrite the 880 MB snapshot on every append - measured 3.8 s
+      // of the 5.6 s cold path was that rewrite. The snapshot stays as the old base and
+      // each new process simply appends its delta again (a few dozen rows, milliseconds).
+      // Rewrite only once the delta is worth it, so the file does not drift forever.
+      windowAppendStats.sinceWrite = (windowAppendStats.sinceWrite || 0) + Math.max(0, grew);
+      if (grew > 0 && windowAppendStats.sinceWrite > Math.max(5000, Math.ceil(stale.n * 0.02))) {
+        writeWindowSnapshot(db, echoSourceId, modelKey, stale);
+        windowAppendStats.sinceWrite = 0;
+      }
+      return stale;
+    }
+    windowAppendStats.fallbacks += 1;
+    }
+  }
 
   const built = buildWindowMatrix(db, echoSourceId, modelKey);
+  const builtWindowState = readWindowVectorState(db, echoSourceId, modelKey);
+  if (builtWindowState.rebuilding) throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE' });
+  if (builtWindowState.revision !== windowState.revision || builtWindowState.rebuildRevision !== windowState.rebuildRevision) throw Object.assign(new Error('ECHO window mutation raced with matrix build'), { code: 'ECHO_WINDOW_STALE' });
+  built.windowRevision = builtWindowState.revision; built.rebuildRevision = builtWindowState.rebuildRevision;
   built.sourceId = authority.sourceId;
   built.sourceGeneration = authority.generation;
   built.authority = authority;
@@ -174,7 +360,7 @@ function buildWindowMatrix(db, echoSourceId, modelKey) {
     throw Object.assign(new Error('window vector model spec is not stored'), { code: 'ECHO_WINDOW_MODEL_NOT_FOUND' });
   }
   const dim = Number(model.dimension);
-  const fp = fingerprintOf(db, FP_WINDOW, echoSourceId, modelKey);
+  const fp = vectorFingerprint(db, 'window', echoSourceId, modelKey);
 
   // ★ 一次 JOIN 拿全：窗口行 + 它所属词的 session/seq。
   //   分两次读（先窗口再 echo_words 全表）实测多花 3,300 ms —— 那一步是在
@@ -194,14 +380,17 @@ function buildWindowMatrix(db, echoSourceId, modelKey) {
     throw Object.assign(new Error('selected ECHO source has no window vectors for this model'), { code: 'ECHO_WINDOW_SOURCE_EMPTY' });
   }
   const stride = dim * 4;
-  const flat = new Float32Array(n * dim);
-  const norms = new Float64Array(n);
-  const wordOrd = new Int32Array(n);
-  const windowOrd = new Int32Array(n);
-  const charStart = new Int32Array(n);
-  const charEnd = new Int32Array(n);
-  const sessionIds = new Int32Array(n);
-  const seqs = new Int32Array(n);
+  const capacity = n + Math.max(2048, Math.ceil(n * 0.03));
+  // Shared backing keeps the cold-build path eligible for worker scans too.
+  const makeShared = (bytes) => typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes);
+  const flat = new Float32Array(makeShared(capacity * dim * 4));
+  const norms = new Float64Array(makeShared(capacity * 8));
+  const wordOrd = new Int32Array(capacity);
+  const windowOrd = new Int32Array(capacity);
+  const charStart = new Int32Array(capacity);
+  const charEnd = new Int32Array(capacity);
+  const sessionIds = new Int32Array(capacity);
+  const seqs = new Int32Array(capacity);
   const sessionIdx = new Map();
   const sessions = [];
 
@@ -240,14 +429,111 @@ function buildWindowMatrix(db, echoSourceId, modelKey) {
     seqs[k] = Number(r.seq);
   }
 
+  let covered = -1;
+  for (let k = 0; k < n; k += 1) { if (wordOrd[k] > covered) covered = wordOrd[k]; }
   return {
-    n, dim, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs,
+    n, dim, capacity, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs,
+    sessionIdx,
+    coveredMaxWordOrd: covered,
     fingerprint: fp,
     sourceId: String(echoSourceId),
     sourceGeneration: authority.generation,
     checkedAt: Date.now(),
     buildMs: Number(process.hrtime.bigint() - t0) / 1e6,
   };
+}
+
+/**
+ * 2026-11-27: append only the windows added since the matrix was built.
+ *
+ * Why this exists: the window vectorizer appends a few dozen rows per cycle, and a
+ * full rebuild costs 29,933 ms (444k rows / 868 MB of BLOBs through node:sqlite).
+ * Paying 30 s to pick up 47 new rows is what made the first search of every cycle slow.
+ *
+ * Contract:
+ *  - rows are append-only (word_ord is monotonic; the incremental vectorizer never clears)
+ *  - returns 0 when already current, the number appended when it grew,
+ *    or -1 when the caller must do a full rebuild (shape mismatch, no headroom,
+ *    or rows were rewritten rather than appended)
+ * Never throws: a failure here degrades to "rebuild", never to "wrong data".
+ */
+function appendWindowRows(db, m, echoSourceId, modelKey) {
+  const dim = m.dim;
+  if (!m.coveredMaxWordOrd && m.coveredMaxWordOrd !== 0) return -1;
+  const head = db.prepare('SELECT COUNT(*) n, MAX(word_ord) mw FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(echoSourceId, modelKey);
+  const totalN = Number(head.n);
+  const maxOrd = Number(head.mw);
+  if (!Number.isSafeInteger(totalN) || totalN <= 0) return -1;
+  // Nothing new, or the row set shrank / was rewritten -> let the caller rebuild.
+  if (totalN === m.n && maxOrd === m.coveredMaxWordOrd) return 0;
+  if (totalN < m.n || maxOrd < m.coveredMaxWordOrd) return -1;
+
+  const rows = db.prepare([
+    'SELECT w.word_ord, w.window_ord, w.char_start, w.char_end, w.vector_dimension, w.vector_blob,',
+    '       e.session, e.seq',
+    'FROM echo_word_windows w JOIN echo_words e',
+    '  ON e.echo_source_id = w.echo_source_id AND e.word_ord = w.word_ord',
+    'WHERE w.echo_source_id=? AND w.model_key=? AND w.word_ord > ?',
+    'ORDER BY w.word_ord, w.window_ord',
+  ].join(' ')).all(echoSourceId, modelKey, m.coveredMaxWordOrd);
+
+  const delta = rows.length;
+  if (delta <= 0) return -1;
+  // The prefix must be untouched: appended rows must account for the whole growth.
+  if (m.n + delta !== totalN) return -1;
+
+  const need = m.n + delta;
+  let { flat, norms, wordOrd, windowOrd, charStart, charEnd, sessionIds, seqs } = m;
+  const room = Math.floor(flat.length / dim);
+  if (need > room) {
+    // Grow once, with headroom, then keep appending into the spare space.
+    const cap = need + Math.max(2048, Math.ceil(need * 0.03));
+    // ★ 必须继续用 SharedArrayBuffer：换成普通 ArrayBuffer 会让并行扫描的判据
+    //   （flat.buffer instanceof SharedArrayBuffer）失败，从而悄悄退回串行 ——
+    //   实测就是这样：追加过一次之后 pool 恒为 null，637 ms 的串行扫描一直没人发现。
+    const f2 = new Float32Array(new SharedArrayBuffer(cap * dim * 4)); f2.set(flat.subarray(0, m.n * dim));
+    const n2 = new Float64Array(new SharedArrayBuffer(cap * 8)); n2.set(norms.subarray(0, m.n));
+    const wo2 = new Int32Array(new SharedArrayBuffer(cap * 4)); wo2.set(wordOrd.subarray(0, m.n));
+    const wi2 = new Int32Array(new SharedArrayBuffer(cap * 4)); wi2.set(windowOrd.subarray(0, m.n));
+    const cs2 = new Int32Array(new SharedArrayBuffer(cap * 4)); cs2.set(charStart.subarray(0, m.n));
+    const ce2 = new Int32Array(new SharedArrayBuffer(cap * 4)); ce2.set(charEnd.subarray(0, m.n));
+    const si2 = new Int32Array(new SharedArrayBuffer(cap * 4)); si2.set(sessionIds.subarray(0, m.n));
+    const sq2 = new Int32Array(new SharedArrayBuffer(cap * 4)); sq2.set(seqs.subarray(0, m.n));
+    flat = f2; norms = n2; wordOrd = wo2; windowOrd = wi2; charStart = cs2; charEnd = ce2; sessionIds = si2; seqs = sq2;
+    m.flat = flat; m.norms = norms; m.wordOrd = wordOrd; m.windowOrd = windowOrd;
+    m.charStart = charStart; m.charEnd = charEnd; m.sessionIds = sessionIds; m.seqs = seqs;
+    m.capacity = cap;
+  }
+
+  const sessions = m.sessions;
+  const sessionIdx = m.sessionIdx || (m.sessionIdx = new Map(sessions.map((s, i) => [s, i])));
+  const stride = dim * 4;
+  for (let j = 0; j < delta; j += 1) {
+    const r = rows[j];
+    if (Number(r.vector_dimension) !== dim) return -1;
+    const raw = r.vector_blob;
+    if (!raw || raw.byteLength !== stride) return -1;
+    const k = m.n + j;
+    const off = k * dim;
+    if ((raw.byteOffset & 3) === 0) flat.set(new Float32Array(raw.buffer, raw.byteOffset, dim), off);
+    else { const c = new Uint8Array(stride); c.set(raw.subarray(0, stride)); flat.set(new Float32Array(c.buffer), off); }
+    let vn = 0;
+    for (let i = 0; i < dim; i += 1) { const v = flat[off + i]; vn += v * v; }
+    norms[k] = Math.sqrt(vn);
+    wordOrd[k] = Number(r.word_ord);
+    windowOrd[k] = Number(r.window_ord);
+    charStart[k] = Number(r.char_start);
+    charEnd[k] = Number(r.char_end);
+    const sid = String(r.session);
+    let si = sessionIdx.get(sid);
+    if (si === undefined) { si = sessions.length; sessions.push(sid); sessionIdx.set(sid, si); }
+    sessionIds[k] = si;
+    seqs[k] = Number(r.seq);
+  }
+  m.n = need;
+  m.coveredMaxWordOrd = maxOrd;
+  m.fingerprint = vectorFingerprint(db, 'window', echoSourceId, modelKey);
+  return delta;
 }
 
 /**
@@ -258,24 +544,34 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
   if (strictMode() || cacheDisabled()) return buildWordMatrix(db, echoSourceId, modelKey);
   const key = 'v|' + echoSourceId + '|' + modelKey;
   const s = storeFor(db);
-  const hit = s.entries.get(key);
+  let hit = s.entries.get(key);
   const now = Date.now();
+  if (hit && Number(hit.sourceGeneration) !== readEchoAuthority(db, echoSourceId, 'ECHO_VECTOR_STALE').generation) { s.entries.delete(key); hit = null; }
   if (hit) {
     cacheAuthority(db, hit, 'ECHO_VECTOR_STALE');
     if (now - hit.checkedAt < ttlMs()) return hit;
-    if (fingerprintOf(db, FP_WORD, echoSourceId, modelKey) === hit.fingerprint) {
+    if (vectorFingerprint(db, 'word', echoSourceId, modelKey) === hit.fingerprint) {
       hit.checkedAt = now;
       return hit;
     }
   }
   const authority = readEchoAuthority(db, echoSourceId, 'ECHO_VECTOR_STALE');
-  const fpNow = fingerprintOf(db, FP_WORD, echoSourceId, modelKey);
+  const fpNow = vectorFingerprint(db, 'word', echoSourceId, modelKey);
   const wordFpNow = wordsFingerprint(db, echoSourceId);
   const fromSnap = readSnapshot(db, {
     kind: 'word', echoSourceId, modelKey,
-    fingerprint: snapshotFingerprint(fpNow, wordFpNow, authority.generation),
+    fingerprint: wordSnapshotFingerprint(fpNow, authority.generation, wordFpNow),
   }, decodeWordSnapshot);
-  if (fromSnap) { fromSnap.sourceId = authority.sourceId; fromSnap.sourceGeneration = authority.generation; fromSnap.authority = authority; fromSnap.modelKey = modelKey; fromSnap.fingerprint = fpNow; s.entries.set(key, fromSnap); return fromSnap; }
+  const sourceWordCount = Number(wordFpNow.split('|', 1)[0]);
+  const expectedCountValid = (m) => m.expectedCount === undefined || (Number.isSafeInteger(m.expectedCount) && m.expectedCount >= 0 && m.expectedCount <= sourceWordCount);
+  if (fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.wordFingerprint === wordFpNow && expectedCountValid(fromSnap) && wordSnapshotMatchesRows(db, echoSourceId, modelKey, fromSnap)) {
+    fromSnap.sourceId = authority.sourceId;
+    fromSnap.authority = authority;
+    fromSnap.modelKey = modelKey;
+    fromSnap.fingerprint = fpNow;
+    s.entries.set(key, fromSnap);
+    return fromSnap;
+  }
 
   const built = buildWordMatrix(db, echoSourceId, modelKey);
   built.sourceId = authority.sourceId;
@@ -295,7 +591,7 @@ function buildWordMatrix(db, echoSourceId, modelKey) {
     throw Object.assign(new Error('vector model spec is not stored'), { code: 'ECHO_VECTOR_MODEL_NOT_FOUND', modelKey });
   }
   const dim = Number(model.dimension);
-  const fp = fingerprintOf(db, FP_WORD, echoSourceId, modelKey);
+  const fp = vectorFingerprint(db, 'word', echoSourceId, modelKey);
 
   const rows = db.prepare([
     'SELECT v.word_ord, v.vector_dimension, v.vector_blob, v.vector_sha256, v.source_content_hash,',
@@ -426,6 +722,24 @@ function layout(sections) {
   return { offsets: out, total: align8(off) };
 }
 
+function validSections(sections, payloadBytes, arrayBufferBytes, payloadStart) {
+  if (!Array.isArray(sections) || !Number.isSafeInteger(payloadBytes) || payloadBytes <= 0) return false;
+  const names = new Set();
+  const ranges = [];
+  for (const s of sections) {
+    if (!s || typeof s.name !== 'string' || names.has(s.name)) return false;
+    names.add(s.name);
+    const offset = Number(s.offset), bytes = Number(s.bytes);
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(bytes) || offset < 0 || bytes <= 0 || offset % 8 !== 0) return false;
+    const end = offset + bytes;
+    if (!Number.isSafeInteger(end) || end > payloadBytes || payloadStart + end > arrayBufferBytes) return false;
+    ranges.push({ offset, end });
+  }
+  ranges.sort((a, b) => a.offset - b.offset);
+  for (let i = 1; i < ranges.length; i += 1) if (ranges[i].offset < ranges[i - 1].end) return false;
+  return true;
+}
+
 function segMap(sections) {
   const m = new Map();
   for (const s of sections) m.set(s.name, s);
@@ -449,17 +763,21 @@ function encodeStrings(list) {
 }
 
 function decodeStrings(ab, offset, bytes) {
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(bytes) || offset < 0 || bytes < 4 || offset + bytes > ab.byteLength) return null;
   const dv = new DataView(ab, offset, bytes);
   const n = dv.getUint32(0, true);
+  if (n > Math.floor((bytes - 4) / 4)) return null;
   const out = new Array(n);
   let off = 4;
   const u8 = new Uint8Array(ab, offset, bytes);
   for (let i = 0; i < n; i += 1) {
+    if (off + 4 > bytes) return null;
     const len = dv.getUint32(off, true);
+    if (len > bytes - off - 4) return null;
     out[i] = Buffer.from(u8.subarray(off + 4, off + 4 + len)).toString('utf8');
     off += 4 + len;
   }
-  return out;
+  return off === bytes ? out : null;
 }
 
 // ── 窗口矩阵 ────────────────────────────────────────────────────────────────
@@ -467,48 +785,65 @@ function decodeStrings(ab, offset, bytes) {
 function encodeWindowSnapshot(m) {
   const n = m.n;
   const dim = m.dim;
+  const capacity = Math.max(n, Number(m.capacity) || n);
   const sections = [
-    { name: 'flat', bytes: n * dim * 4 },
-    { name: 'norms', bytes: n * 8 },
-    { name: 'wordOrd', bytes: n * 4 },
-    { name: 'windowOrd', bytes: n * 4 },
-    { name: 'charStart', bytes: n * 4 },
-    { name: 'charEnd', bytes: n * 4 },
-    { name: 'sessionIds', bytes: n * 4 },
-    { name: 'seqs', bytes: n * 4 },
+    { name: 'flat', bytes: capacity * dim * 4 },
+    { name: 'norms', bytes: capacity * 8 },
+    { name: 'wordOrd', bytes: capacity * 4 },
+    { name: 'windowOrd', bytes: capacity * 4 },
+    { name: 'charStart', bytes: capacity * 4 },
+    { name: 'charEnd', bytes: capacity * 4 },
+    { name: 'sessionIds', bytes: capacity * 4 },
+    { name: 'seqs', bytes: capacity * 4 },
   ];
   const sessionsBuf = encodeStrings(m.sessions);
   sections.push({ name: 'sessions', bytes: sessionsBuf.length });
   const { offsets, total } = layout(sections);
   // 调用方会把 header 一起写；这里只负责把段偏移报给它。
-  return { offsets, total, sessionsBuf, header: { dim, n } };
+  return { offsets, total, sessionsBuf, header: { dim, n, capacity } };
 }
 
 function decodeWindowSnapshot(header, sections, ab, payloadStart) {
-  const m = segMap(sections);
-  const g = (name, Type, count) => {
-    const s = m.get(name);
-    if (!s) return null;
-    return new Type(ab, payloadStart + s.offset, count);
-  };
   const n = Number(header.n);
   const dim = Number(header.dim);
-  if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(dim) || dim <= 0) return null;
-  const flat = g('flat', Float32Array, n * dim);
-  const norms = g('norms', Float64Array, n);
-  const wordOrd = g('wordOrd', Int32Array, n);
-  const windowOrd = g('windowOrd', Int32Array, n);
-  const charStart = g('charStart', Int32Array, n);
-  const charEnd = g('charEnd', Int32Array, n);
-  const sessionIds = g('sessionIds', Int32Array, n);
-  const seqs = g('seqs', Int32Array, n);
+  const capacity = Number(header.capacity);
+  const payloadBytes = Number(header.totalBytes);
+  if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(dim) || dim <= 0 || !Number.isSafeInteger(capacity) || capacity < n) {
+    console.error('ECHO_WINDOW_SNAPSHOT_REJECTED: invalid n/dim/capacity header');
+    return null;
+  }
+  if (!Number.isSafeInteger(capacity * dim * 4) || !validSections(sections, payloadBytes, ab.byteLength, payloadStart)) {
+    console.error('ECHO_WINDOW_SNAPSHOT_REJECTED: invalid section offsets or payload bounds');
+    return null;
+  }
+  const m = segMap(sections);
+  const g = (name, Type, count, bytes) => {
+    const s = m.get(name);
+    if (!s || Number(s.bytes) !== bytes || Number(s.offset) % Type.BYTES_PER_ELEMENT !== 0) {
+      console.error('ECHO_WINDOW_SNAPSHOT_REJECTED: invalid section ' + name + ' byte length or alignment');
+      return null;
+    }
+    return new Type(ab, payloadStart + Number(s.offset), count);
+  };
+  const flat = g('flat', Float32Array, capacity * dim, capacity * dim * 4);
+  const norms = g('norms', Float64Array, capacity, capacity * 8);
+  const wordOrd = g('wordOrd', Int32Array, capacity, capacity * 4);
+  const windowOrd = g('windowOrd', Int32Array, capacity, capacity * 4);
+  const charStart = g('charStart', Int32Array, capacity, capacity * 4);
+  const charEnd = g('charEnd', Int32Array, capacity, capacity * 4);
+  const sessionIds = g('sessionIds', Int32Array, capacity, capacity * 4);
+  const seqs = g('seqs', Int32Array, capacity, capacity * 4);
   const ss = m.get('sessions');
   if (!flat || !norms || !wordOrd || !windowOrd || !charStart || !charEnd || !sessionIds || !seqs || !ss) return null;
-  const sessions = decodeStrings(ab, payloadStart + ss.offset, ss.bytes);
-  const out = { n, dim, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs };
-  // 注入计数与词表指纹：有就复用，省掉那 3.2 秒的 COUNT。
+  const sessions = decodeStrings(ab, payloadStart + Number(ss.offset), Number(ss.bytes));
+  if (!Array.isArray(sessions)) return null;
+  for (let i = 0; i < n; i += 1) if (sessionIds[i] < 0 || sessionIds[i] >= sessions.length) return null;
+  const out = { n, dim, capacity, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs };
   if (header.expectedCount !== null && header.expectedCount !== undefined) out.expectedCount = Number(header.expectedCount);
   if (header.wordFingerprint) out.wordFingerprint = String(header.wordFingerprint);
+  if (header.sourceGeneration !== null && header.sourceGeneration !== undefined) out.sourceGeneration = Number(header.sourceGeneration);
+  if (header.windowRevision !== null && header.windowRevision !== undefined) out.windowRevision = Number(header.windowRevision);
+  if (header.rebuildRevision !== null && header.rebuildRevision !== undefined) out.rebuildRevision = Number(header.rebuildRevision);
   return out;
 }
 
@@ -530,22 +865,27 @@ function encodeWordSnapshot(m) {
 }
 
 function decodeWordSnapshot(header, sections, ab, payloadStart) {
-  const m = segMap(sections);
   const n = Number(header.n);
   const dim = Number(header.dim);
-  if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(dim) || dim <= 0) return null;
-  const fs_ = m.get('flat');
-  const ns = m.get('norms');
-  const wo = m.get('wordOrd');
+  const payloadBytes = Number(header.totalBytes);
+  if (!Number.isSafeInteger(n) || n <= 0 || !Number.isSafeInteger(dim) || dim <= 0 || !Number.isSafeInteger(n * dim * 4) || !validSections(sections, payloadBytes, ab.byteLength, payloadStart)) return null;
+  const m = segMap(sections);
+  const g = (name, Type, count, bytes) => {
+    const s = m.get(name);
+    if (!s || Number(s.bytes) !== bytes || Number(s.offset) % Type.BYTES_PER_ELEMENT !== 0) return null;
+    return new Type(ab, payloadStart + Number(s.offset), count);
+  };
+  const flat = g('flat', Float32Array, n * dim, n * dim * 4);
+  const norms = g('norms', Float64Array, n, n * 8);
+  const wordOrd = g('wordOrd', Int32Array, n, n * 4);
   const ps = m.get('ptrs');
-  if (!fs_ || !ns || !wo || !ps) return null;
-  const flat = new Float32Array(ab, payloadStart + fs_.offset, n * dim);
-  const norms = new Float64Array(ab, payloadStart + ns.offset, n);
-  const wordOrd = new Int32Array(ab, payloadStart + wo.offset, n);
-  const ptrs = decodeStrings(ab, payloadStart + ps.offset, ps.bytes);
+  if (!flat || !norms || !wordOrd || !ps) return null;
+  const ptrs = decodeStrings(ab, payloadStart + Number(ps.offset), Number(ps.bytes));
+  if (!Array.isArray(ptrs) || ptrs.length !== n) return null;
   const out = { n, dim, flat, norms, wordOrd, ptrs };
   if (header.expectedCount !== null && header.expectedCount !== undefined) out.expectedCount = Number(header.expectedCount);
   if (header.wordFingerprint) out.wordFingerprint = String(header.wordFingerprint);
+  if (header.sourceGeneration !== null && header.sourceGeneration !== undefined) out.sourceGeneration = Number(header.sourceGeneration);
   return out;
 }
 
@@ -553,7 +893,8 @@ function decodeWordSnapshot(header, sections, ab, payloadStart) {
 
 function writeWindowSnapshot(db, echoSourceId, modelKey, m) {
   const enc = encodeWindowSnapshot(m);
-  const seg = (arr) => Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength);
+  const seg = (arr, bytes) => Buffer.from(arr.buffer, arr.byteOffset, bytes);
+  const capacity = Math.max(m.n, Number(m.capacity) || m.n);
   const nodes = [];
   // ★ 段的偏移在 encode 时算好；这里必须**按同样顺序**把字节铺出去，
   //   并且每段前面补到 8 字节对齐 —— 两侧算法同一套（layout()）。
@@ -564,22 +905,26 @@ function writeWindowSnapshot(db, echoSourceId, modelKey, m) {
     nodes.push(buf);
     cursor += padLen + bytes;
   };
-  push(seg(m.flat), m.n * m.dim * 4);
-  push(seg(m.norms), m.n * 8);
-  push(seg(m.wordOrd), m.n * 4);
-  push(seg(m.windowOrd), m.n * 4);
-  push(seg(m.charStart), m.n * 4);
-  push(seg(m.charEnd), m.n * 4);
-  push(seg(m.sessionIds), m.n * 4);
-  push(seg(m.seqs), m.n * 4);
+  push(seg(m.flat, capacity * m.dim * 4), capacity * m.dim * 4);
+  push(seg(m.norms, capacity * 8), capacity * 8);
+  push(seg(m.wordOrd, capacity * 4), capacity * 4);
+  push(seg(m.windowOrd, capacity * 4), capacity * 4);
+  push(seg(m.charStart, capacity * 4), capacity * 4);
+  push(seg(m.charEnd, capacity * 4), capacity * 4);
+  push(seg(m.sessionIds, capacity * 4), capacity * 4);
+  push(seg(m.seqs, capacity * 4), capacity * 4);
   push(enc.sessionsBuf, enc.sessionsBuf.length);
-  // ★ 快照头里的 fingerprint 要把「词表指纹」一起带上（decode 才能校验同一件事）。
-  const fp = snapshotFingerprint(m.fingerprint, m.wordFingerprint || '', m.sourceGeneration);
+  // Snapshot identity includes vector and rebuild revisions, not only count/max.
+  const fp = windowSnapshotFingerprint(m.fingerprint, m, m.sourceGeneration, m.wordFingerprint);
   return writeSnapshot(db, { kind: 'window', echoSourceId, modelKey, fingerprint: fp },
     () => ({
       header: Object.assign({}, enc.header, {
         expectedCount: m.expectedCount === undefined ? null : m.expectedCount,
         wordFingerprint: m.wordFingerprint === undefined ? null : m.wordFingerprint,
+        sourceGeneration: m.sourceGeneration === undefined ? null : m.sourceGeneration,
+        windowRevision: m.windowRevision === undefined ? null : m.windowRevision,
+        rebuildRevision: m.rebuildRevision === undefined ? null : m.rebuildRevision,
+        capacity: Math.max(m.n, Number(m.capacity) || m.n),
       }),
       sections: enc.offsets, totalBytes: enc.total, segments: nodes,
     }));
@@ -600,12 +945,13 @@ function writeWordSnapshot(db, echoSourceId, modelKey, m) {
   push(seg(m.norms), m.n * 8);
   push(seg(m.wordOrd), m.n * 4);
   push(enc.ptrBuf, enc.ptrBuf.length);
-  const fp = snapshotFingerprint(m.fingerprint, m.wordFingerprint || '', m.sourceGeneration);
+  const fp = wordSnapshotFingerprint(m.fingerprint, m.sourceGeneration, m.wordFingerprint);
   return writeSnapshot(db, { kind: 'word', echoSourceId, modelKey, fingerprint: fp },
     () => ({
       header: Object.assign({}, enc.header, {
         expectedCount: m.expectedCount === undefined ? null : m.expectedCount,
         wordFingerprint: m.wordFingerprint === undefined ? null : m.wordFingerprint,
+        sourceGeneration: m.sourceGeneration === undefined ? null : m.sourceGeneration,
       }),
       sections: enc.offsets, totalBytes: enc.total, segments: nodes,
     }));

@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { MIGRATION_011_SQL } from './migration-011.mjs';
 import { MIGRATION_012_SQL } from './migration-012.mjs';
 import { MIGRATION_013_SQL, backfillEchoContentClass } from './migration-013.mjs';
+import { MIGRATION_014_SQL } from './migration-014.mjs';
 import { relToSource } from './locator.mjs';
 import { ftsRowFor } from './search.mjs';
 
@@ -28,7 +29,8 @@ import { ftsRowFor } from './search.mjs';
 // v6 (P2): SQLite-native append-only ledger; v1-v5 SQL/checksums remain immutable.
 // v12（2026-11-18）：句子级窗口向量 —— 第二套向量层，与 v10 的长文本向量并存。
 // v13：ECHO word dialogue/injection/other 分类；仅新增列与回填，不改历史导入文本。
-export const SCHEMA_VERSION = 13;
+// v14：ECHO sentence-window mutation revisions; derived-cache invalidation only.
+export const SCHEMA_VERSION = 14;
 
 export const BOOTSTRAP_SQL = [
   'CREATE TABLE IF NOT EXISTS schema_migrations (',
@@ -764,6 +766,7 @@ export const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 11, name: 'echo-builds-audit-survives-source', sql: MIGRATION_011_SQL }),
   Object.freeze({ version: 12, name: 'echo-sentence-window-vectors', sql: MIGRATION_012_SQL }),
   Object.freeze({ version: 13, name: 'echo-word-content-class', sql: MIGRATION_013_SQL, after: backfillEchoContentClass }),
+  Object.freeze({ version: 14, name: 'echo-window-mutation-state', sql: MIGRATION_014_SQL }),
 ]);
 
 export function checksum(text) {

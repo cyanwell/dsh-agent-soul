@@ -61,6 +61,33 @@ export function injectedSqlWhere(col = 'text') {
     .join(' OR ');
 }
 
+// Completion helper for crash recovery and incremental no-op detection.
+export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includeInjected = false, targetChars = 192, maxChars = 512 } = {}) {
+  const lastRow = db.prepare(
+    'SELECT MAX(e.word_ord) AS v FROM echo_words e WHERE e.echo_source_id=? AND EXISTS (SELECT 1 FROM echo_word_windows w WHERE w.echo_source_id=e.echo_source_id AND w.model_key=? AND w.word_ord=e.word_ord)'
+  ).get(echoSourceId, modelKey);
+  const lastVectorized = lastRow.v == null ? -1 : Number(lastRow.v);
+  let pendingWordOrd = null;
+  if (lastVectorized >= 0) {
+    const last = db.prepare('SELECT content_hash,text FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId,lastVectorized);
+    const expected = last ? ((!includeInjected && isInjectedText(last.text)) ? [] : windowsOf(last.text,{targetChars,maxChars}).filter((w)=>String(w.text).trim())) : [];
+    const actual = db.prepare('SELECT window_ord,char_start,char_end,window_text_sha256,source_content_hash FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=? ORDER BY window_ord').all(echoSourceId,modelKey,lastVectorized);
+    const intact = Boolean(last) && expected.length===actual.length && expected.every((w,i)=>Number(actual[i].window_ord)===Number(w.index)&&Number(actual[i].char_start)===Number(w.start)&&Number(actual[i].char_end)===Number(w.end)&&actual[i].window_text_sha256===sha256(w.text)&&actual[i].source_content_hash===last.content_hash);
+    if (!intact) pendingWordOrd = lastVectorized;
+  }
+  if (pendingWordOrd === null) {
+    const injectionFilter = includeInjected ? '' : ' AND NOT (' + injectedSqlWhere('text') + ')';
+    const pending = db.prepare('SELECT word_ord,text FROM echo_words WHERE echo_source_id=? AND word_ord>?'+injectionFilter+' ORDER BY word_ord').all(echoSourceId,lastVectorized);
+    for (const row of pending) {
+      const wins = windowsOf(row.text,{targetChars,maxChars}).filter((w)=>String(w.text).trim());
+      if (wins.length) { pendingWordOrd=Number(row.word_ord); break; }
+    }
+  }
+  const headRow = db.prepare('SELECT MAX(word_ord) AS v FROM echo_words WHERE echo_source_id=?').get(echoSourceId);
+  const head = headRow.v == null ? -1 : Number(headRow.v);
+  return { complete: pendingWordOrd === null, lastVectorized, head, pendingWordOrd };
+}
+
 /** 切句：保留标点，空句丢掉。 */
 export function splitSentences(text) {
   const raw = String(text || '');
@@ -119,18 +146,69 @@ export function windowsOf(text, opts = {}) {
   return out;
 }
 
+function ensureWindowStateTable(db) {
+  db.exec('CREATE TABLE IF NOT EXISTS echo_window_state (echo_source_id TEXT NOT NULL, model_key TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0), rebuild_revision INTEGER NOT NULL DEFAULT 0 CHECK(rebuild_revision>=0), rebuilding INTEGER NOT NULL DEFAULT 0 CHECK(rebuilding IN (0,1)), PRIMARY KEY(echo_source_id,model_key))');
+}
+function ensureWindowStateRow(db, echoSourceId, modelKey) {
+  db.prepare('INSERT OR IGNORE INTO echo_window_state (echo_source_id,model_key,revision,rebuild_revision,rebuilding) VALUES (?,?,0,0,0)').run(echoSourceId, modelKey);
+}
+export function readWindowVectorState(db, echoSourceId, modelKey) {
+  try {
+    const r = db.prepare('SELECT revision,rebuild_revision,rebuilding FROM echo_window_state WHERE echo_source_id=? AND model_key=?').get(echoSourceId, modelKey);
+    return r ? { revision: Number(r.revision), rebuildRevision: Number(r.rebuild_revision), rebuilding: Number(r.rebuilding) === 1 } : { revision: 0, rebuildRevision: 0, rebuilding: false };
+  } catch (e) {
+    if (/no such table/i.test(String(e && e.message))) return { revision: 0, rebuildRevision: 0, rebuilding: false };
+    throw e;
+  }
+}
+export function beginWindowRebuild(db, echoSourceId, modelKey) {
+  ensureWindowStateTable(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    ensureWindowStateRow(db, echoSourceId, modelKey);
+    db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+}
+
+export function clearWindowVectors(db, echoSourceId, modelKey) {
+  ensureWindowStateTable(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    ensureWindowStateRow(db, echoSourceId, modelKey);
+    db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+    const out = db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+    db.exec('COMMIT');
+    return Number(out.changes || 0);
+  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+}
+export function finishWindowRebuild(db, echoSourceId, modelKey) {
+  ensureWindowStateTable(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    ensureWindowStateRow(db, echoSourceId, modelKey);
+    db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuilding=0 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+}
+
 /**
  * 把窗口向量写进库。
  * ★ 陈旧检测与 echo_word_vectors 同一口径：source_content_hash 必须等于当前 word 的 content_hash。
  */
 export function putWindowVectors(db, echoSourceId, modelKey, dimension, rows, options = {}) {
+  if (options && Object.prototype.hasOwnProperty.call(options, 'finish')) throw new TypeError('putWindowVectors does not accept finish callbacks; complete rebuilds after commit');
   if (!Array.isArray(rows)) throw new TypeError('rows must be an array');
   const mode = options.mode === 'upsert' ? 'upsert' : 'replace';
+  ensureWindowStateTable(db);
   db.exec('BEGIN IMMEDIATE');
   try {
+    ensureWindowStateRow(db, echoSourceId, modelKey);
+    let rebuildRevision = mode === 'replace';
     if (mode === 'replace') {
       db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
     }
+    const existsWindow = mode === 'upsert' ? db.prepare('SELECT 1 FROM echo_word_windows WHERE echo_source_id=? AND word_ord=? AND window_ord=? AND model_key=?') : null;
     const selWord = db.prepare('SELECT content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?');
     const ins = db.prepare([
       'INSERT INTO echo_word_windows (echo_source_id, word_ord, window_ord, model_key, char_start, char_end,',
@@ -144,6 +222,7 @@ export function putWindowVectors(db, echoSourceId, modelKey, dimension, rows, op
     const now = new Date().toISOString();
     let written = 0;
     for (const r of rows) {
+      if (existsWindow && existsWindow.get(echoSourceId, r.wordOrd, r.windowOrd, modelKey)) rebuildRevision = true;
       const w = selWord.get(echoSourceId, r.wordOrd);
       if (!w) throw Object.assign(new Error('window vector has no matching ECHO word'), { code: 'ECHO_WINDOW_WORD_NOT_FOUND', wordOrd: r.wordOrd });
       if (w.content_hash !== r.sourceContentHash) {
@@ -162,7 +241,9 @@ export function putWindowVectors(db, echoSourceId, modelKey, dimension, rows, op
         sha256(r.text), r.sourceContentHash, dim, blob, sha256(blob), now);
       written += 1;
     }
-    if (typeof options.finish === 'function') options.finish();
+    if (written > 0 || mode === 'replace') {
+      db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+? WHERE echo_source_id=? AND model_key=?').run(rebuildRevision ? 1 : 0, echoSourceId, modelKey);
+    }
     db.exec('COMMIT');
     return { written, mode };
   } catch (err) {
