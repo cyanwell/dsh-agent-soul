@@ -298,6 +298,20 @@ export function closeEchoReaders() {
   echoReaderStores.clear();
 }
 
+// One BGE session per effective model directory. Rebuilding it per MCP call spends
+// seconds before every query, so keep a process-local promise and evict failed loads.
+const echoEmbedderPromises = new Map();
+function echoEmbedderFor(modelDir) {
+  const key = String(modelDir || process.env.ECHO_BGE_MODEL_DIR || 'default-model-dir');
+  let promise = echoEmbedderPromises.get(key);
+  if (!promise) {
+    promise = createBgeEmbedder({ modelDir, expectedModelFingerprint: SEMANTIC_MODEL_FINGERPRINT });
+    echoEmbedderPromises.set(key, promise);
+    promise.catch(() => { if (echoEmbedderPromises.get(key) === promise) echoEmbedderPromises.delete(key); });
+  }
+  return promise;
+}
+
 function echoReaderFor(dbPath, openMetaStore) {
   const key = path.resolve(dbPath);
   let reader = echoReaderStores.get(key);
@@ -311,6 +325,25 @@ function echoReaderFor(dbPath, openMetaStore) {
     echoReaderStores.delete(first);
   }
   return reader;
+}
+
+// Core warm-up and MCP requests share the same reader store and matrix cache.
+// This avoids retaining a duplicate ~900 MB readonly matrix.
+export async function warmEchoWindowMatrix(dbPathOverride) {
+  const cfg = echoConfig();
+  const dbPath = path.resolve(dbPathOverride || metaDbPath(cfg));
+  if (!fs.existsSync(dbPath)) return null;
+  const { openMetaStore } = await import('../db/index.mjs');
+  const st = echoReaderFor(dbPath, openMetaStore);
+  const src = st.db.prepare('SELECT echo_source_id FROM echo_index_sources WHERE state=? LIMIT 1').get('committed');
+  if (!src) return null;
+  const { findEchoVectorModel } = await import('../db/echo-vectors.mjs');
+  const model = findEchoVectorModel(st.db, windowSpecFromFingerprint(SEMANTIC_MODEL_FINGERPRINT), { granularity: 'sentence-window' });
+  if (!model) return null;
+  const { loadWindowMatrix } = await import('../db/echo-vector-cache.mjs');
+  const t0 = Date.now();
+  const matrix = loadWindowMatrix(st.db, String(src.echo_source_id), String(model.modelKey));
+  return { rows: matrix.n, modelKey: model.modelKey, ms: Date.now() - t0 };
 }
 
 async function runEchoTool(name, args) {
@@ -347,7 +380,7 @@ async function runEchoTool(name, args) {
         // ★ 2026-11-17：不再在这里写死开发机路径。
         //   顺序：配置 > 环境变量 > **留给 echo-embed 用它自己那份（程序自带 models/）**。
         const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
-        embedder = await createBgeEmbedder({ modelDir, expectedModelFingerprint: SEMANTIC_MODEL_FINGERPRINT });
+        embedder = await echoEmbedderFor(modelDir);
       } catch (error) {
         return JSON.stringify({ ok:false, code:'MODEL_UNAVAILABLE', readonly:true, semantic:true, why:ECHO_CODE_TEXT.MODEL_UNAVAILABLE, detail:String((error&&error.message)||error).slice(0,300), results:[] }, null, 2);
       }
@@ -371,7 +404,7 @@ async function runEchoTool(name, args) {
       let embedder;
       try {
         const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
-        embedder = await createBgeEmbedder({ modelDir, expectedModelFingerprint: SEMANTIC_MODEL_FINGERPRINT });
+        embedder = await echoEmbedderFor(modelDir);
       } catch (error) {
         return JSON.stringify({ ok: false, code: 'MODEL_UNAVAILABLE', readonly: true, granularity: 'sentence-window',
           why: ECHO_CODE_TEXT.MODEL_UNAVAILABLE, detail: String((error && error.message) || error).slice(0, 300), results: [] }, null, 2);

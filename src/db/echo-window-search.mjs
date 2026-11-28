@@ -17,6 +17,9 @@
 //   现在向量矩阵由 echo-vector-cache.mjs 常驻内存：首次 ~8.7s，之后 **~0.3s**。
 
 import { loadWindowMatrix, assertFreshRows, readEchoAuthority } from './echo-vector-cache.mjs';
+// 2026-11-27: parallel scoring. Falls back to the serial loop whenever the fast path
+// is unavailable, so this import can never make a search fail.
+import { parallelScores } from './echo-window-scan-pool.mjs';
 
 const MSG = {
   MODEL_REQUIRED: 'modelKey is required',
@@ -90,13 +93,19 @@ export function searchWindowVectors(db, queryVector, options = {}) {
 
   // 分数：与旧实现同一累加顺序（i 从 0 到 dim-1，float64 累加），
   // 模长在建缓存时算好 —— 所以分数与旧口径**逐位相同**。
-  const scores = new Float64Array(n);
-  for (let k = 0; k < n; k += 1) {
-    const off = k * dim;
-    let dot = 0;
-    for (let i = 0; i < dim; i += 1) dot += q[i] * flat[off + i];
-    const vnorm = norms[k];
-    scores[k] = vnorm === 0 ? 0 : dot / (qnorm * vnorm);
+  // ★ 2026-11-27：并行打分。每个 worker 跑的算式与下面这段**一模一样**（同样的
+  //   累加顺序、同样的除法），所以分数逐位相同；不同的只是谁算哪几行。
+  //   拿不到共享矩阵 / worker 起不来 / 超时 → 一律回落到串行，绝不改变结果。
+  const parallel = parallelScores(flat, norms, n, dim, q);
+  const scores = parallel || new Float64Array(n);
+  if (!parallel) {
+    for (let k = 0; k < n; k += 1) {
+      const off = k * dim;
+      let dot = 0;
+      for (let i = 0; i < dim; i += 1) dot += q[i] * flat[off + i];
+      const vnorm = norms[k];
+      scores[k] = vnorm === 0 ? 0 : dot / (qnorm * vnorm);
+    }
   }
 
   // 指针字符串只在需要比较或入选时生成（相等分数很罕见）。

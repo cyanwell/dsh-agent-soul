@@ -25,6 +25,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { acquireEchoWindowLock, releaseEchoWindowLock } from './echo-window-vectorize-lock.mjs';
 
 /** 回执文件：状态台 / 排障都读它。★ 只写这一个文件，不碰别的。 */
 export function receiptFileOf(dataDir) {
@@ -113,20 +114,39 @@ export function createEchoLive(o) {
    * must never use full-rebuild arguments.
    */
   function windowize() {
+    const lock = acquireEchoWindowLock(dbPath);
+    if (!lock.ok) return Promise.resolve({ ok: true, code: 'WINDOW_VECTORIZE_LOCKED', skipped: 'busy', error: lock.reason });
     return new Promise((resolve) => {
       const t0 = Date.now();
-      const wChild = spawn(nodePath, [windowVectorizeScriptPath, '--yes-production', '--incremental', '--db', dbPath], {
-        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-        env: Object.assign({}, process.env, { AGENT_SOUL_ECHO_LIVE: '1' }),
-      });
+      let wChild = null;
+      let settled = false;
+      const finishWindow = (result) => {
+        if (settled) return;
+        settled = true;
+        releaseEchoWindowLock(lock);
+        resolve(result);
+      };
+      try {
+        wChild = spawn(nodePath, [windowVectorizeScriptPath, '--yes-production', '--incremental', '--max-words', '1000', '--db', dbPath], {
+          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+          env: Object.assign({}, process.env, {
+            AGENT_SOUL_ECHO_LIVE: '1',
+            AGENT_SOUL_ECHO_WINDOW_LOCK_NONCE: lock.nonce,
+            AGENT_SOUL_ECHO_WINDOW_LOCK_OWNER_PID: String(lock.pid),
+          }),
+        });
+      } catch (e) {
+        finishWindow({ ok: false, code: 'WINDOW_SPAWN_FAILED', error: String((e && e.message) || e) });
+        return;
+      }
       let wOut = '';
       wChild.stdout.on('data', (d) => { wOut = (wOut + d.toString('utf8')).slice(-262144); });
       wChild.stderr.on('data', () => {});
-      wChild.on('error', (e) => resolve({ ok: false, code: 'WINDOW_CHILD_ERROR', error: String((e && e.message) || e) }));
+      wChild.on('error', (e) => finishWindow({ ok: false, code: 'WINDOW_CHILD_ERROR', error: String((e && e.message) || e) }));
       wChild.on('close', (code) => {
         const line = lastJsonLine(wOut);
-        if (line) resolve(Object.assign({ ok: true, ms: Date.now() - t0 }, line));
-        else resolve({ ok: false, code: 'WINDOW_EXIT_' + code, error: String(wOut).slice(-200) || 'no output', ms: Date.now() - t0 });
+        if (line) finishWindow(Object.assign({ ok: true, ms: Date.now() - t0 }, line));
+        else finishWindow({ ok: false, code: 'WINDOW_EXIT_' + code, error: String(wOut).slice(-200) || 'no output', ms: Date.now() - t0 });
       });
     });
   }
@@ -246,7 +266,7 @@ export function createEchoLive(o) {
             };
             if (!v.ok) log('[echo-live] 向量补跑失败（' + (v.code || '?') + '）：' + String(v.error || '').slice(0, 160));
             try { setPhase('running'); } catch { /* ignore */ }
-            running = false;
+            // Keep the in-flight guard set until the sentence-window child closes.
             // 回执照实带上向量这一步：同一份文件里，两件事各自有结论
             try { const cur = lastReceipt() || {}; cur.vector = stats.lastVector; writeReceipt(cur); } catch { /* ignore */ }
             const finish = () => {
