@@ -13,6 +13,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+// ★ 2026-11-30：与 release.mjs 的复制过滤共用同一套规则 —— 复制排除了什么，校验就必须同样排除,
+//   否则「被正确排除的文件」会被判成「缺失」，永远 FAILED。
+import { isDevelopmentResidualName } from './payload-policy.mjs'
 
 const DEV = '<RepoRoot>'
 const APP = '<AgentSoulInstallDir>/app'
@@ -29,13 +32,20 @@ const hashOf = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).dig
 //     不排 _*.mjs（探针之类可能是真工具），也不排全部 .md（README 该跟着走）。
 const isNote = (rel) => /(^|[\\/])_[^\\/]*[.]md$/.test(rel)
 
+// ★ 2026-11-30：同一个坑第二次 —— 载荷现在排除了开发残留（*.bak* / _bloomtest.html / _t3d.html），
+//   复制那边用 tools/payload-policy.mjs 的 isDevelopmentResidualName 过滤，
+//   而这里如果不过滤，就会把「被排除的文件」全判成「缺失」，于是永远 FAILED。
+//   （1.2.2 实测：报「缺失 58」—— 正是 56 个 .bak + 2 个 dev html。）
+//   ★ 判据：**复制器和校验器必须共用同一个判断函数**，否则两边永远对不上。
+const isExcludedFromPayload = (rel) => isNote(rel) || isDevelopmentResidualName(path.basename(rel))
+
 function walk (dir, base, out) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, e.name)
     if (e.isDirectory()) walk(full, base, out)
     else {
       const rel = path.relative(base, full)
-      if (!isNote(rel)) out.push(rel)
+      if (!isExcludedFromPayload(rel)) out.push(rel)
     }
   }
   return out
