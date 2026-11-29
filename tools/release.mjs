@@ -20,6 +20,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { isDevelopmentResidualName } from './payload-policy.mjs'
 
 const DEV = '<RepoRoot>'
 const APP = '<AgentSoulInstallDir>/app'
@@ -66,7 +67,10 @@ let fileCount = 0
 for (const part of PARTS) {
   const s = path.join(DEV, part)
   if (!fs.existsSync(s)) continue
-  fs.cpSync(s, path.join(verDir, part), { recursive: true })
+  fs.cpSync(s, path.join(verDir, part), {
+    recursive: true,
+    filter: (src) => !isDevelopmentResidualName(path.basename(src))
+  })
   fileCount += countFiles(path.join(verDir, part))
 }
 // ★★★ 2026-11-13：**先**把 dev 的 package.json version 改成 target，**再**拷进版本目录。

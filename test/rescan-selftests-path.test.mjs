@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url'
 test('rescan-selftests resolves the checkout log directory even when cwd is elsewhere', () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const script = path.join(repoRoot, 'tools', 'rescan-selftests.mjs')
-  assert.equal(fs.existsSync(path.join(repoRoot, '_selftest_logs')), true)
+  const logDir = path.join(repoRoot, '_selftest_logs')
+  if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true })
   const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'rescan-selftests-cwd-'))
   try {
     const result = spawnSync(process.execPath, [script], { cwd: elsewhere, encoding: 'utf8', timeout: 15000 })

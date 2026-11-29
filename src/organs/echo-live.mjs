@@ -73,8 +73,6 @@ export function createEchoLive(o) {
     lastCode: null, lastAt: null, lastMs: null, lastError: null,
     lastWords: null, lastGeneration: null, consecutiveFailures: 0,
     vectorRuns: 0, vectorFailures: 0, lastVector: null,
-    // 2026-11-27: second vector layer (sentence windows), independent counters.
-    windowRuns: 0, windowFailures: 0, lastWindow: null,
     // 2026-11-27: second vector layer (sentence windows), its own counters.
     // Same rule as vectors: failures here never change the sync ok/code.
     windowRuns: 0, windowFailures: 0, lastWindow: null,
