@@ -154,7 +154,7 @@ export function scanActiveHostSessions (o) {
     const got = readHostSession(s.path, cfg)
     const long = (got.turns || []).filter((t) => t.reasoning.length >= cfg.minChars)
     if (!long.length) {
-      results.push({ ...s, ok: got.ok, why: got.why, longTurns: 0, median: null, level: 'unknown' })
+      results.push({ ...s, ok: got.ok, why: got.why, longTurns: 0, totalTurns: (got.turns || []).length, median: null, level: 'unknown' })
       continue
     }
     const uniq = long.map((t) => declStats(t.reasoning).uniqRatio)
@@ -257,7 +257,9 @@ export async function scanActiveHostSessionsViaBridge (control, o) {
         idleHours: Math.round((Date.now() - (s.mtimeMs || Date.now())) / 3600000),
         ok: false,
         why: 'bridge 读失败：' + readError,
+        readError: readError.slice(0, 160),
         longTurns: 0,
+        totalTurns: 0,
         median: null,
         level: 'unknown',
       });
@@ -274,7 +276,7 @@ export async function scanActiveHostSessionsViaBridge (control, o) {
       results.push({
         sessionId, workspace: s.workspace, bytes: s.sizeBytes, mtimeMs: s.mtimeMs,
         idleHours: Math.round((Date.now() - (s.mtimeMs || Date.now())) / 3600000),
-        ok: true, why: null, longTurns: 0, median: null, level: 'unknown',
+        ok: true, why: null, longTurns: 0, totalTurns: turns.length, median: null, level: 'unknown',
       });
       continue;
     }

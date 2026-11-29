@@ -74,11 +74,9 @@
 
 ```
 ① 装 agent-soul 本体
-    · GitHub最新正式Release仍为 1.0.87；1.0.102仅v4 tag已推，无Release附件。1.0.107为待发布v4 MCP认证hotfix。
-      正式版附件可从GitHub Release下载；本机留存同版本构建产物。
-      - `AgentSoul-Setup-1.0.107.exe` —— 本地hotfix候选安装器
-      - `AgentSoul-1.0.107-portable.zip` —— 本地hotfix候选便携包
-      - `AgentSoul-1.0.107-htmlpatch.zip` —— 本地hotfix候选界面补丁
+    · 最新版及对应下载附件见 GitHub Releases：
+      https://github.com/cyanwell/dsh-agent-soul/releases/latest
+      选择与当前发行版对应的安装器、便携包或界面补丁；版本号与附件以 Release 页面为准。
     · ★ 卸载**不会**删你的 `config.json`（含 API Key）与 `data\`（会话/索引/账本）—— 它们留在原位，要彻底清干净自己删这两个。
     · 双击 <SOUL>\AgentSoul.exe 启动
     · ★ 必须用**当前用户身份**启动（key 是 DPAPI 密文，SYSTEM 身份解不开）
@@ -386,6 +384,18 @@ data/
 # 发布
 
 ## 更新记录
+
+### 1.2.2 v4（2026-11-29）
+
+- **修复 1.2.1 的启动回归**：启动期 schema 迁移（`readwrite` + `migrateOnOpen`）此前没有 try/catch —— 库损坏或被旧实例锁住时 core 直接 `exit 1`，而 1.2.0 同条件能正常启动。现在失败只打印「迁移跳过：<原因>」并继续，后续读取走既有降级分支。实测三场景进程均正常退出：坏库 `file is not a database`、锁库 `database is locked`、正常库迁移 14/14。
+- **首启种子接通**：`bootstrapDataRoot()` 此前全库无调用，首启 `data/` 只有 24 KB、没有 `hub/` 与账本。现在在打开数据库之前调用，创建 `hub/SELF.src.md`、`hub/USER.md`、`hub/MEMORY.md`、`ledger/02-墨.jsonl` 与目录骨架；幂等，只在有新建时打印摘要，失败不阻断启动。
+- **数据库路径统一到 `resolveMetaDbPath`**：此前三处解析顺序不同（`indexDbPath` 多一条 `soulRoot/00-记忆库` 分支），`libraryDir` 为空时 core 与 MCP 可能指向不同库。现由 `src/db/meta-path.mjs` 单一实现解析，`indexDbPath` / `resolveEchoDb` / `metaDbPath` 都是它的薄封装。实测两种 config 下三者返回同值。
+- **打包排除开发残留**：新增 `tools/payload-policy.mjs`，`*.bak*`、`_bloomtest.html`、`_t3d.html` 在 release 复制时被过滤、在 make-dist 载荷检查时被拒绝。此前 1.2.1 包内含 56 个 `.bak` 备份文件。（核对：1.2.1 包共 2954 文件，用新规则扫描会拦下 58 个。）
+- **`rescan-selftests-path` 测试不再依赖仓库已存在 `_selftest_logs`**：缺目录时自行创建，干净 clone 上不再必红。
+- **删除 `echo-live` 中 `windowRuns` / `windowFailures` / `lastWindow` 的重复声明。**
+- **换气可观测性**：巡视落盘记录新增只读诊断字段（每会话 `level` / `median` / `window` / `longTurns` / `unknownWhy` / `readError`，顶层 `unknownReasons`），可区分「读不出推理」与「确实没有长推理」；**阈值与判定逻辑未改**。
+- 验证：本轮 11 个改动文件 `node --check` 全通过；`echo-live-selftest` 25 passed；`portable-selftest` 17 通过。完整 selftest 与新包重打验证见发布记录。
+- 已知限制：窗口检索首次 62 秒未复现验证；`Atomics.wait` 期间 `/api/health` 会被阻塞（当前 0.05–0.2 s，上限 5 s）；换气尚未有一次成功的干预回执（生产 288 次巡视均为 no-hot）。
 
 ### 1.2.1 v4（2026-11-29）
 

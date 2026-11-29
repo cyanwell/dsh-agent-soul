@@ -393,7 +393,39 @@ export async function autoHuanqi (input) {
     return { ok: false, error: '扫描失败：' + String((e && e.message) || e) }
   }
   const list = (scanRes && Array.isArray(scanRes.sessions)) ? scanRes.sessions : []
-  // ② 筛
+  // 只读诊断投影：不包含 reasoning 正文，不参与 hot 筛选或档位计算。
+  const diagnostics = list.filter(Boolean).map((s) => {
+    const longTurns = Number.isFinite(s.longTurns) ? s.longTurns : 0
+    const window = Array.isArray(s.window) ? s.window.length
+      : (Number.isFinite(s.window) ? s.window : (s.level === 'unknown' ? 0 : null))
+    const rawReadError = typeof s.readError === 'string' && s.readError
+      ? s.readError
+      : (s.ok === false && typeof s.why === 'string' ? s.why : null)
+    const readError = rawReadError ? String(rawReadError).slice(0, 160) : null
+    let unknownWhy = null
+    if (s.level === 'unknown') {
+      if (readError) unknownWhy = 'read-error'
+      else if (longTurns === 0 && Number.isFinite(s.totalTurns)) {
+        unknownWhy = s.totalTurns === 0 ? 'extract-empty' : 'no-long-reasoning'
+      } else if (longTurns > 0 && (window === 0 || s.median == null)) {
+        unknownWhy = 'insufficient-window'
+      }
+    }
+    return {
+      sessionId: typeof s.sessionId === 'string' ? s.sessionId : null,
+      level: typeof s.level === 'string' ? s.level : null,
+      median: s.median === undefined ? null : s.median,
+      window,
+      longTurns,
+      unknownWhy,
+      readError,
+    }
+  })
+  const unknownReasons = diagnostics.reduce((acc, s) => {
+    if (s.unknownWhy) acc[s.unknownWhy] = (acc[s.unknownWhy] || 0) + 1
+    return acc
+  }, {})
+  // ② 筛（判定逻辑保持原样）
   const hot = list.filter((x) => x && (x.level === 'intervene' || x.level === 'warn'))
   const acted = []
   const cooled = []   // 到档但被冷却挡下 —— 单独一列，不算「动过」
@@ -447,6 +479,8 @@ export async function autoHuanqi (input) {
     viaBridge: !!(scanRes && scanRes.viaBridge),
     timings: (scanRes && scanRes.timings) || null,
     byLevel: (scanRes && scanRes.byLevel) || null,
+    unknownReasons,
+    sessions: diagnostics,
     hot: hot.length,
     actedCount: acted.length,
     acted,
@@ -474,6 +508,8 @@ export async function autoHuanqi (input) {
     dryRun,
     scanned: list.length,
     byLevel: out.byLevel || null,
+    unknownReasons: out.unknownReasons,
+    sessions: out.sessions,
     viaBridge: out.viaBridge,
     hot: hot.length,
     actedCount: acted.length,

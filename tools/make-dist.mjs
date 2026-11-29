@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { isDevelopmentResidualName } from './payload-policy.mjs';
 
 const VER = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).version;
 const DEV = process.cwd();
@@ -56,6 +57,7 @@ function findForbiddenPayloadEntries(root) {
       const child = rel ? rel + '/' + entry.name : entry.name;
       const info = fs.lstatSync(abs);
       if (info.isSymbolicLink()) { found.push(child + ' (symlink)'); continue; }
+      if (isDevelopmentResidualName(entry.name)) { found.push(child + ' (development backup/residual)'); continue; }
       if (entry.isDirectory()) {
         if (entry.name.toLowerCase() === 'data') { found.push(child + '/ (runtime data directory)'); continue; }
         visit(abs, child);
@@ -101,7 +103,7 @@ if (!fs.existsSync(PROD_VER)) die('生产载荷不存在，先跑 tools/release.
 const payloadStat = fs.lstatSync(PROD_VER);
 if (payloadStat.isSymbolicLink() || !payloadStat.isDirectory()) die('生产载荷根必须是真实目录，拒绝符号链接/非目录');
 const forbidden = findForbiddenPayloadEntries(PROD_VER);
-if (forbidden.length) die('生产载荷包含运行时数据/凭据或符号链接，拒绝打包：' + forbidden.slice(0, 20).join(', '));
+if (forbidden.length) die('生产载荷包含运行时数据/凭据、符号链接或开发残留，拒绝打包：' + forbidden.slice(0, 20).join(', '));
 
 // ── ① 装载 ────────────────────────────────────────────────────────────
 log('[' + VER + '] 1/5 构建便携目录');

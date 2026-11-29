@@ -54,6 +54,8 @@ import { createHostAutonomy, pickHostActivity } from './organs/autonomy-host.mjs
 //   它复用 DSH 心跳的判定结果（/heartbeat/auto 的 primarySessionId），本文件只负责把它挂上。
 import { createLeadTargetResolver } from './organs/lead-target.mjs';
 import { openMetaStore } from './db/index.mjs';
+import { indexDbPath } from './db/meta-path.mjs';
+import { bootstrapDataRoot } from './portable.mjs';
 // ★ 2026-11-10 E/F 切片：定点清理（只能走宿主 pruner）· 回声哨兵（真只读探测）
 import { createTargetedCleanup } from './organs/cleanup.mjs';
 import { createEchoSentinel } from './organs/echo-sentinel.mjs';
@@ -113,17 +115,7 @@ import { fileURLToPath } from 'node:url';
 // ★ 2026-11-12：静态资源要按「这个文件在哪」定位（和 server.mjs 的 HERE 同法）。
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-// ★ 索引库在哪：爀曦 2026-11-12 定「统一记忆库在 00-记忆库」，所以位置从配置读。
-//   没配就退回老位置 <dataDir>/meta.sqlite —— 不让"没配"变成"打不开"。
-function indexDbPath (cfg) {
-  const lib = (cfg && cfg.memory && cfg.memory.libraryDir) || '';
-  const f = (cfg.memory && cfg.memory.indexFile) || 'meta.sqlite';
-  if (lib) return path.join(lib, f);
-  const soulRoot = (cfg && cfg.soul && cfg.soul.root) || '';
-  const soulLibraryFile = path.join(soulRoot, '00-记忆库', f);
-  if (soulRoot && fs.existsSync(soulLibraryFile)) return soulLibraryFile;
-  return path.join(cfg.dataDir, f);
-}
+// 索引库位置由 db/meta-path.mjs 统一解析，供 core、MCP 与状态页共用。
 import { makeWsTransport } from './adapters/events-ws.mjs';
 
 // ★ 临时启动打点（2026-11-17，阶段 1 排障用）：AGENT_SOUL_BOOTTRACE=1 才输出，默认一行都不打。
@@ -164,6 +156,14 @@ try {
   console.error('  managed preflight filesystem boundary rejected: ' + String(error && error.message || error));
   process.exit(13);
 }
+try {
+  if (config.dataDir) {
+    const seeded = bootstrapDataRoot(config.dataDir);
+    if (seeded.created.length) console.log('  首启种子：创建 ' + seeded.created.length + ' 项（' + seeded.created.join(', ') + '）');
+  }
+} catch (error) {
+  console.error('  首启种子失败：' + String((error && error.message) || error));
+}
 const store = new SessionStore(config.dataDir);
 const syncRuntime = createSyncRuntime({
   store,
@@ -179,8 +179,12 @@ const syncRuntime = createSyncRuntime({
 let leadMetaStore = null;
 const leadDbPath = indexDbPath(config);
 if (fs.existsSync(leadDbPath) && !readonlyEnabled()) {
-  const schemaMigrationStore = openMetaStore({ path: leadDbPath, mode: 'readwrite', migrateOnOpen: true });
-  schemaMigrationStore.close();
+  try {
+    const schemaMigrationStore = openMetaStore({ path: leadDbPath, mode: 'readwrite', migrateOnOpen: true });
+    schemaMigrationStore.close();
+  } catch (e) {
+    console.log('  [目标] schema 迁移跳过：' + String((e && e.message) || e).slice(0, 160));
+  }
 }
 try {
   if (fs.existsSync(leadDbPath)) leadMetaStore = openMetaStore({ path: leadDbPath, mode: 'readonly' });

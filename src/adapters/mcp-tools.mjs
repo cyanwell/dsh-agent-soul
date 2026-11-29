@@ -13,6 +13,7 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 //   它读的是**另一个进程**（QQ 网关 / SnowLuma 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
+import { resolveMetaDbPath } from '../db/meta-path.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -137,7 +138,7 @@ export function closeStore() {
 //   只读模式 / 没有 sessions 目录时，一条纯读的 ECHO 查询会因为一个无关依赖报 SOUL_OFFLINE，
 //   而那次 mkdir 本身就是「只读进程写了盘」。G2a 的那个事故正是这个形状。
 //
-// ★ 库路径：config.memory.libraryDir（与 soul_grep 同一份公式，见 metaDbPath）。
+// ★ 库路径统一由 db/meta-path.mjs 解析：env 覆盖 → libraryDir → 已存在的 soulRoot 库 → dataDir。
 //   AGENT_SOUL_META_DB 是给自检/排障的显式覆盖 —— **不来自 MCP 参数**：
 //   调用者不该能指定「读哪个 sqlite」。
 //
@@ -219,17 +220,8 @@ function echoConfig() {
 
 /** meta.sqlite 在哪 —— soul_grep 与 soul_echo_* **共用这一条**。 */
 export function metaDbPath(cfg) {
-  // ① 显式覆盖最高优先：排障时指哪打哪。
-  const override = String(process.env.AGENT_SOUL_META_DB || '').trim();
-  if (override) return path.resolve(override);
-  // ② 没传 cfg 时**不要**自己兜底 appRoot()/data ——
-  //    那会让「裸调」这一条路绕开 AGENT_SOUL_DATA，和传 cfg 的两条路各说各话。
-  //    （2026-11-26 实测：无参返回源码树 data，而有参返回安装 data，同一个进程两个答案。）
-  //    统一改走 echoConfig()，一个进程只有一份数据根。
-  const c = cfg || echoConfig();
-  const libDir = (c.memory && c.memory.libraryDir) || '';
-  if (libDir) return path.join(libDir, (c.memory && c.memory.indexFile) || 'meta.sqlite');
-  return path.join(c.dataDir || path.join(appRoot(), 'data'), 'meta.sqlite');
+  // Keep no-argument lookup on the same configured data root as explicit calls.
+  return resolveMetaDbPath(cfg || echoConfig());
 }
 
 const ECHO_CODE_TEXT = Object.freeze({

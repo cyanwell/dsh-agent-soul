@@ -11,9 +11,9 @@ const notes = readFileSync(resolve(root, `release-notes-${pkg.version}.md`), 'ut
 
 test('package, README downloads and release notes use one version', () => {
   const version = pkg.version
-  assert.match(readme, new RegExp(`### ${version} v4 hotfix`))
-  assert.match(readme, new RegExp(`AgentSoul-Setup-${version}\\.exe`))
-  assert.match(readme, new RegExp(`AgentSoul-${version}-portable\\.zip`))
-  assert.match(readme, new RegExp(`AgentSoul-${version}-htmlpatch\\.zip`))
-  assert.match(notes, new RegExp(`AgentSoul v4 ${version}`))
+  assert.match(version, /^\d+\.\d+\.\d+$/)
+  assert.match(readme, /github\.com\/cyanwell\/dsh-agent-soul\/releases(?:\/latest)?/)
+  assert.doesNotMatch(readme, /AgentSoul-Setup-1\.0\.107/)
+  assert.match(readme, new RegExp(`^### ${version.replaceAll('.', '\\.')}\\s`, 'm'))
+  assert.match(notes, new RegExp(`^# AgentSoul ${version.replaceAll('.', '\\.')}\\s*$`, 'm'))
 })

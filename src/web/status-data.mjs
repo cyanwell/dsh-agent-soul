@@ -25,6 +25,7 @@ import {
   wakerLedgerFileOf, wakerDeliveredFileOf, diaryDirOf, skillsDirsOf,
 } from '../config.mjs';
 import { readHuanqi } from '../organs/huanqi-read.mjs';
+import { resolveEchoDb } from '../db/meta-path.mjs';
 import { readWakerLedger, readWakerDelivered } from '../organs/waker-read.mjs';
 // ★ 2026-11-10（F 切片）：回声哨兵的真实结果 / 定点清理的回执 —— 都只读文件，**不在这里触发探测**。
 import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
@@ -1029,15 +1030,7 @@ const ECHO_INTEGRITY_TTL_MS = 30 * 1000;
 let echoIntegrityCache = null;   // { at, item }
 let echoIntegrityInflight = null;
 
-// 2026-11-27: one formula for "where is meta.sqlite". It used to be copy-pasted
-// in two places here, which is the same trap that made soul_grep ignore the env
-// override once: a copy silently drifts from the original.
-function resolveEchoDb(config, dataDir) {
-  if (config && config.memory && config.memory.libraryDir) {
-    return path.join(config.memory.libraryDir, config.memory.indexFile || 'meta.sqlite');
-  }
-  return dataDir ? path.join(dataDir, 'meta.sqlite') : null;
-}
+// ECHO status shares the same database path resolver as core and MCP.
 
 export function invalidateEchoIntegrityCache() {
   echoIntegrityCache = null;
