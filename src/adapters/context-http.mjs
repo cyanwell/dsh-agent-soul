@@ -460,16 +460,35 @@ export async function autoHuanqi (input) {
       }
     }
   }
+  // ★★ 2026-11-30：**尝试 ≠ 成功**。
+  //
+  //   实测踩到（1.2.2 发布当天）：内嵌 LLM 返回 401（api key 失效）时，
+  //   `_intervene` 不会抛异常，而是返回 `{ok:false, stage:'analyze'}`（见 huanqi-llm.mjs）。
+  //   而这里原来只看 `acted.length > 0` 就认为「动过了」，于是 `noAction=null`、
+  //   面板显示「动 1」—— 实际一次都没清成。**这正是仓库里反复出现的「看起来通了」。**
+  //
+  //   判据：成功的唯一定义是 `ok === true`。其余（ok:false / 有 error / 无 ok 字段）都不算。
+  const cleaned = acted.filter((a) => a && a.ok === true)
   // ★ 2026-11-18：先算一次「为什么没动」，返回值和落盘**用同一个值** ——
   //   两处各算一次必然分叉，而分叉的症状是「面板说没动、日志说动了」这种最难查的错。
-  const noAction = acted.length > 0
+  const noAction = cleaned.length > 0
     ? null
     : (hot.length === 0
       ? 'no-hot：没有会话到 warn/intervene 档'
       : (!_intervene ? 'no-actor：到档了但干预器没接上（真故障）'
         : (cooled.length === hot.length
           ? 'cooldown：' + cooled.length + ' 个到档会话全在 10 分钟冷却内'
-          : 'unknown：到档了但没动，且不在已知原因里（要查）')))
+          // ★★ 2026-11-30 新增：**尝试了但一次都没成**。
+          //   这是最容易被误读成「动了」的状态 —— 必须在 noAction 里显式说出来，
+          //   并把第一条失败原因带出来（LLM 401 / analyze 失败 / 无宿主回执都走这里）。
+          : (acted.length > 0
+            ? 'attempted-but-failed：试了 ' + acted.length + ' 个，成功 0 个' +
+              (function () {
+                const first = acted.find((a) => a && a.error) || acted[0] || {}
+                const why = first.error || (first.stage ? 'stage=' + first.stage : '')
+                return why ? '（首个原因：' + String(why).slice(0, 100) + '）' : ''
+              })()
+            : 'unknown：到档了但没动，且不在已知原因里（要查）'))))
   const out = {
     ok: true, dryRun,
     activeMinutes,
@@ -482,7 +501,9 @@ export async function autoHuanqi (input) {
     unknownReasons,
     sessions: diagnostics,
     hot: hot.length,
+    // ★ 2026-11-30：actedCount = 尝试数；cleanedCount = 真成功数（ok===true）。两者不再混用。
     actedCount: acted.length,
+    cleanedCount: cleaned.length,
     acted,
     cooledCount: cooled.length,
     cooled,
@@ -496,7 +517,7 @@ export async function autoHuanqi (input) {
   //   被抽出来之后就拿不到了，实测报 `log is not defined`。默认 no-op，绝不因为
   //   打日志失败而让巡视本身失败）。
   const say = (ab.log || (() => {}))
-  say('[huanqi/auto] 扫 ' + list.length + ' · 热 ' + hot.length + ' · 动 ' + acted.length
+  say('[huanqi/auto] 扫 ' + list.length + ' · 热 ' + hot.length + ' · 成 ' + cleaned.length + '/试 ' + acted.length
     + (cooled.length ? ' · 冷却 ' + cooled.length : '') + ' · ' + out.ms + 'ms')
   // ★★★ 2026-11-18：把这一轮**落盘**。
   //   ★ 关键不是记「动了什么」，是记 **「为什么没动」** ——
@@ -513,6 +534,7 @@ export async function autoHuanqi (input) {
     viaBridge: out.viaBridge,
     hot: hot.length,
     actedCount: acted.length,
+    cleanedCount: cleaned.length,
     acted,
     cooledCount: cooled.length,
     cooled,
