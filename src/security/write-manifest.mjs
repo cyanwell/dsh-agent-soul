@@ -132,6 +132,17 @@ export const MCP_WRITE_MANIFEST = {
   //   + sqlite_master；连 frame_index 都不读（idx: 永远打不开帧）。
   //   工具入口以 mode:'readonly' 打开 meta.sqlite（不迁移、不建库、不 mkdir）。
   //   ★ 它们还**先于 store()** 分派 —— 不构造 SessionStore（那个构造函数里有 mkdirSync）。
+  soul_echo_graph: {
+    // ★ 2026-12-02：图记忆检索。**主库只读，图库（独立小文件）可能写 calls 计数。**
+    //   诚实声明为 write，因为它确实会 UPDATE echo-graph.db 的 gn.calls。
+    //   ★ 但默认 track=false —— 默认路径不发那一条 UPDATE，
+    //     只有调用方显式 track:true 时才累加（反馈信号要人为开启，不偷偷写）。
+    kind: 'write',
+    on: '*',
+    why: 'runEchoTool → 主库 openMetaStore({mode:"readonly"}) 只做 SELECT（echo_words_fts / echo_words）；'
+      + '图库 echo-graph.db 单独打开，仅当 args.track !== false 时执行 '
+      + 'UPDATE gn SET calls = calls + 1（只影响图库，永不碰主库）',
+  },
   soul_echo_search: {
     kind: 'read',
     why: 'adapters/mcp-tools.mjs runEchoTool → openMetaStore({mode:"readonly"}) → store.echoSearch()：'

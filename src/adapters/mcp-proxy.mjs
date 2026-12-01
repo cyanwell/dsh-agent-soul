@@ -251,9 +251,22 @@ export class StdioRouter {
   }
 
   async forward(msg) {
-    const r = await forwardRpc(msg);
-    this.onlineAt = Date.now();   // 转发成功 = 确认在线
-    return r;
+    try {
+      const r = await forwardRpc(msg);
+      this.onlineAt = Date.now();   // 转发成功 = 确认在线
+      return r;
+    } catch (err) {
+      // ★ 2026-12-02 修：转发失败曾**不清 latched** —— 于是永远走 proxy、永远超时，
+      //   连「重探一次」都不做。症状：主服务早已恢复（/api/health 0.1s），
+      //   这个进程却一直报 SOUL_HUB_DOWN，staleSince 停在很久以前。
+      //   ★ 解锁不是「回退本机写」（那才是双写）—— 下一跳仍由 refresh() 决定：
+      //     探不到 → route='offline'，只读 + 写全拒（原设计的保护原样保留）；
+      //     探得到 → 重新 latched 回 proxy。**防双写的判据一点没动。**
+      this.latched = false;
+      this.route = 'offline';
+      try { this.lastProbe = { at: Date.now(), online: false, err: (err && err.code) || 'forward-failed' }; } catch {}
+      throw err;
+    }
   }
 
   /** staleSince：最后一次确认在线的时间。从没在线过就是 null —— 不编一个时间。 */
