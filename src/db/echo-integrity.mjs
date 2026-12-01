@@ -195,6 +195,19 @@ const ECHO_COUNT_SQL = Object.freeze({
   declaredSeqRows: 'SELECT echo_source_id AS sid, COALESCE(SUM(src_seq_count), 0) AS n FROM echo_summaries GROUP BY echo_source_id',
   seqRows: 'SELECT echo_source_id AS sid, COUNT(*) AS n FROM echo_summary_src_seqs GROUP BY echo_source_id',
 });
+/**
+ * FTS5 影子表 <fts>_docsize 里的文档数 —— O(索引页) 而非 O(行)，实测 80 ms vs 12.6 s。
+ * ★ 拿不到就回 null（调用方退回原 GROUP BY），**绝不猜一个数**：
+ *   计数是 aligned 闸门的判据，猜错会让「少命中」被静默放行。
+ */
+function ftsDocCount(db, ftsTable) {
+  if (!/^[A-Za-z0-9_]+$/.test(ftsTable)) return null;
+  try {
+    const r = db.prepare('SELECT COUNT(*) AS n FROM ' + ftsTable + '_docsize').get();
+    return r && r.n !== undefined ? Number(r.n) : null;
+  } catch { return null; }
+}
+
 const ECHO_INDEX_SOURCES_SQL = [
   'SELECT s.echo_source_id AS sid, s.source_path AS path, s.source_version AS version,',
   '  s.words_count AS declared_words, s.summaries_count AS declared_summaries, s.src_seq_count AS declared_src_seqs',
@@ -209,7 +222,19 @@ export function echoIndexInfo(db, options) {
   const bag = {};
   try {
     base = db.prepare(ECHO_INDEX_SOURCES_SQL).all();
+    // ★ 2026-12-02 修：echo_words_fts 的 GROUP BY 是**每次检索都要付的**全表扫（实测 12.6 s / 277k 行；
+    //   echo_words 同样的 GROUP BY 只要 206 ms —— 差在 FTS5 虚表的 echo_source_id 是 UNINDEXED）。
+    //   而 FTS5 自带影子表 <fts>_docsize，行数就是「已索引文档数」，实测 80 ms 且是权威计数。
+    //   ★ 只在**单来源**时采用：docsize 只有总数、没有 echo_source_id，多来源时分不清归属，
+    //     那就不猜 —— 原样退回 GROUP BY（慢但正确）。拿不到 docsize（旧库/异常）同样退回。
+    //   ★ 顺序要紧：必须在**跑 GROUP BY 之前**决定跳过，事后覆盖等于白扫一遍（第一版就栽在这里）。
+    let skipWordsFts = false;
+    if (base.length === 1) {
+      const fast = ftsDocCount(db, 'echo_words_fts');
+      if (fast !== null) { bag.wordsFts = new Map([[base[0].sid, fast]]); skipWordsFts = true; }
+    }
     for (const key of Object.keys(ECHO_COUNT_SQL)) {
+      if (key === 'wordsFts' && skipWordsFts) continue;
       const m = new Map();
       for (const r of db.prepare(ECHO_COUNT_SQL[key]).all()) m.set(r.sid, Number(r.n));
       bag[key] = m;

@@ -129,7 +129,10 @@ function filterSql(alias, filters) {
   }
   if (filters.since) { parts.push('and julianday(' + alias + '.t) >= julianday(?)'); params.push(filters.since); }
   if (filters.until) { parts.push('and julianday(' + alias + '.t) <= julianday(?)'); params.push(filters.until); }
-  if (alias === 'w' && !filters.includeNonDialogue) parts.push("and w.content_class = 'dialogue'");
+  // ★ 2026-12-02：`content_class` **不再进 SQL**。
+  //   加了它之后优化器会放弃 `w.rowid IN (...)` 主键查找，改走 idx_echo_words_content_class，
+  //   而 'dialogue' 覆盖几乎整表 → 全表扫：实测 331 ms vs 38 ms（同一批 200 行，结果完全一致）。
+  //   改由 scanSurface 在取回的这一批上按行过滤（见 contentOk）。
   return { sql: parts.join(' '), params };
 }
 
@@ -173,14 +176,28 @@ const SURFACE_SPECS = Object.freeze({
   words: {
     surface: 'words',
     alias: 'w',
+    // ★ 2026-12-02 重构（两级扫描）：**只在 FTS 层排序，join 只发生在取回的这一批上**。
+    //   旧写法是「FTS join 正文 join 来源 → 再 order by → limit」。ORDER BY 一旦落在那个多表
+    //   join 之后，SQLite 必须把**全部命中行**物化出来才能排序：实测「Agent」命中 60,826 行，
+    //   单批 6.7–9.5 s，且每翻一页重排一次（offset=20000 时 33.5 s）。
+    //   改成先取键、再取正文：同一批 261 ms（30×）；bm25 分也从 -0.0000019 恢复成 -2.69
+    //   （在 join 上下文里算糊了 —— 所以旧排序其实一直在排噪声）。
+    //   ★ 语义不变：仍按 bm25 顺序逐行检查过滤与子串，够数就停、候选耗尽才 exhausted。
     ftsSql: [
-      'select f.echo_source_id as echo_source_id, f.word_ord as word_ord, f.session as session, f.seq as seq,',
-      '       w.t as t, w.kind as kind, w.text as raw_text, bm25(echo_words_fts) as score',
-      'from echo_words_fts f join echo_words w on w.echo_source_id = f.echo_source_id and w.word_ord = f.word_ord',
-      'join echo_index_sources src on src.echo_source_id = w.echo_source_id',
-       'where src.state=\'committed\' and echo_words_fts match ?',
+      'select f.rowid as rid, f.echo_source_id as echo_source_id, f.word_ord as word_ord,',
+      '       f.session as session, f.seq as seq, bm25(echo_words_fts) as score',
+      'from echo_words_fts f where echo_words_fts match ?',
     ].join(' '),
-    ftsOrder: 'score, w.echo_source_id, w.word_ord',
+    ftsOrder: 'score, f.echo_source_id, f.word_ord',
+    // 这一批命中的正文（按 rowid 取；实测 echo_words_fts.rowid 与 echo_words.rowid 逐行对齐）。
+    // ★ 来源状态与 filters 仍在**这一层**判，所以批次内部的语义与旧写法完全一致。
+    rowSql: [
+      'select w.rowid as rid, w.echo_source_id as echo_source_id, w.word_ord as word_ord,',
+      '       w.session as session, w.seq as seq, w.t as t, w.kind as kind, w.content_class as content_class,',
+      '       w.text as raw_text',
+      'from echo_words w join echo_index_sources src on src.echo_source_id = w.echo_source_id and src.state=\'committed\'',
+      'where w.rowid in (%RIDS%)',
+    ].join(' '),
     rawSql: [
       'select w.rowid as rid, w.echo_source_id as echo_source_id, w.word_ord as word_ord, w.session as session,',
       '       w.seq as seq, w.t as t, w.kind as kind, w.text as raw_text',
@@ -191,15 +208,20 @@ const SURFACE_SPECS = Object.freeze({
   summaries: {
     surface: 'summaries',
     alias: 's',
+    // 同上：摘要面同样先取键、再取正文。
     ftsSql: [
-      'select f.echo_source_id as echo_source_id, f.cmp_id as cmp_id, s.t as t, s.session as session,',
-      '       s.status as status, s.shadowed_tokens as shadowed_tokens, s.shadowed_chars as shadowed_chars,',
-      '       s.summary as raw_text, bm25(echo_summaries_fts) as score',
-      'from echo_summaries_fts f join echo_summaries s on s.echo_source_id = f.echo_source_id and s.cmp_id = f.cmp_id',
-      'join echo_index_sources src on src.echo_source_id = s.echo_source_id',
-       "where src.state='committed' and echo_summaries_fts match ?",
+      'select f.rowid as rid, f.echo_source_id as echo_source_id, f.cmp_id as cmp_id,',
+      '       bm25(echo_summaries_fts) as score',
+      'from echo_summaries_fts f where echo_summaries_fts match ?',
     ].join(' '),
-    ftsOrder: 'score, s.echo_source_id, s.cmp_id',
+    ftsOrder: 'score, f.echo_source_id, f.cmp_id',
+    rowSql: [
+      'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session,',
+      '       s.status as status, s.shadowed_tokens as shadowed_tokens, s.shadowed_chars as shadowed_chars,',
+      '       s.summary as raw_text',
+      'from echo_summaries s join echo_index_sources src on src.echo_source_id = s.echo_source_id and src.state=\'committed\'',
+      'where s.rowid in (%RIDS%)',
+    ].join(' '),
     rawSql: [
       'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session,',
       '       s.status as status, s.shadowed_tokens as shadowed_tokens, s.shadowed_chars as shadowed_chars,',
@@ -280,21 +302,34 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
   const flt = filterSql(spec.alias, filters);
   const tail = flt.sql === '' ? '' : ' ' + flt.sql;
   if (plans.fts) {
-    const stmt = db.prepare(spec.ftsSql + tail + ' order by ' + spec.ftsOrder + ' limit ? offset ?');
+    // 第一级：FTS 层排序取键 —— 只碰倒排索引，**不物化正文**。
+    const keyStmt = db.prepare(spec.ftsSql + ' order by ' + spec.ftsOrder + ' limit ? offset ?');
     let offset = 0;
     for (;;) {
-      const rows = stmt.all.apply(stmt, [plans.expression].concat(flt.params, [ECHO_SEARCH_BATCH, offset]));
+      const keys = keyStmt.all.apply(keyStmt, [plans.expression, ECHO_SEARCH_BATCH, offset]);
       out.batches += 1;
-      if (rows.length === 0) { out.exhausted = true; return out; }
-      out.candidates += rows.length;
-      out.scanned += rows.length;
-      offset += rows.length;
-      for (const row of rows) {
+      if (keys.length === 0) { out.exhausted = true; return out; }
+      out.candidates += keys.length;
+      out.scanned += keys.length;
+      offset += keys.length;
+      // 第二级：**只对这一批**取正文。来源状态与 filters 在这里判，
+      //   所以在批次内部，语义与旧写法（过滤写在同一个 WHERE 里）完全一致。
+      const rids = keys.map(function (k) { return Number(k.rid); });
+      const bodyStmt = db.prepare(spec.rowSql.replace('%RIDS%', rids.map(function () { return '?'; }).join(',')) + tail);
+      const bodyRows = bodyStmt.all.apply(bodyStmt, rids.concat(flt.params));
+      const byRid = new Map();
+      for (const b of bodyRows) byRid.set(Number(b.rid), b);
+      for (const k of keys) {
+        const row = byRid.get(Number(k.rid));
+        if (!row) continue;                       // 被来源状态或 filters 筛掉
+        // content_class 在这里判（不放进 SQL）：它一进 WHERE，优化器就不再走 rowid 主键，
+        // 改走 content_class 索引 → 覆盖整表，实测 331 ms vs 38 ms。
+        if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
         if (!allTermsMatch(row.raw_text, needles)) continue;
-        out.results.push(mapHit(spec, row, ctx, row.score));
+        out.results.push(mapHit(spec, row, ctx, k.score));
         if (out.results.length >= limit) return out;
       }
-      if (rows.length < ECHO_SEARCH_BATCH) { out.exhausted = true; return out; }
+      if (keys.length < ECHO_SEARCH_BATCH) { out.exhausted = true; return out; }
     }
   }
   const stmt = db.prepare(spec.rawSql + tail + ' order by ' + spec.rawOrder + ' limit ?');

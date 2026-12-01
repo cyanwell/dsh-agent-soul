@@ -968,6 +968,9 @@ const echoLive = createEchoLive({
   // vector stage so the sharper "which sentence said it" layer never lags behind.
   windowVectorizeScriptPath: path.join(ROOT, 'tools', 'echo-window-vectorize.mjs'),
   intervalSec: echoLiveCfg.intervalSec,
+  // ★ 2026-12-02：图记忆库。与主库同目录、独立文件 ——
+  //   实测在主库（12 GB 活库，两个常驻写者）上批量写图会一直 database is locked。
+  graphPath: echoLiveCfg.graphPath || path.join(path.dirname(echoLiveCfg.dbPath || indexDbPath(config)), 'echo-graph.db'),
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
 

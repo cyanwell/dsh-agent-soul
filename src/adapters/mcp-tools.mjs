@@ -146,7 +146,7 @@ export function closeStore() {
 //   参数里的时间/来源只是**过滤条件**，不是身份；谁在调不影响结果。
 // ★ 2026-11-18：加了第 5 个 —— 句子级窗口检索（第二套向量层）。
 //   它是唯一真源：callTool 的 ECHO 分派只查这张表，不另列名字。
-export const ECHO_TOOL_NAMES = Object.freeze(['soul_echo_search', 'soul_echo_open', 'soul_echo_stats', 'soul_echo_semantic_search', 'soul_echo_window_search']);
+export const ECHO_TOOL_NAMES = Object.freeze(['soul_echo_search', 'soul_echo_graph', 'soul_echo_open', 'soul_echo_stats', 'soul_echo_semantic_search', 'soul_echo_window_search']);
 
 const SEMANTIC_MODEL_FINGERPRINT = Object.freeze({
   modelId:'BAAI/bge-small-zh-v1.5', modelRevision:'local-bundled-unpinned', transformersVersion:'4.3.2',
@@ -429,7 +429,39 @@ async function runEchoTool(name, args) {
       }
     }
 
-    if (name === 'soul_echo_search') {
+        if (name === 'soul_echo_graph') {
+      // ★ 2026-12-02 新增：**图记忆检索**（走在倒排索引之上的一层链网）。
+      //   为什么要有它：FTS 能回答「哪些行含这个词」，但 6 万条命中只能一条条看；
+      //   12 GB 的库装不进内存，冷读一次 13 秒。图把「散行」变成「链」——
+      //   从种子沿边走，只碰一条路径上的页。实测 35–332 ms。
+      //   ★ 图在**独立小库** echo-graph.db 里，主库全程只读 —— 不跟 v3 的常驻写者抢锁。
+      const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(dbPath), 'echo-graph.db');
+      if (!fs.existsSync(graphPath)) {
+        return JSON.stringify({ ok: false, code: 'ECHO_GRAPH_MISSING', db: dbPath, graph: graphPath,
+          why: '图记忆库还没建。跑 node tools/build-echo-graph.mjs --db <meta.sqlite> --graph <echo-graph.db>',
+          results: [] }, null, 2);
+      }
+      const { echoGraphSearch, recordCalls } = await import('../db/echo-graph.mjs');
+      const { openMetaStore: openGraphStore } = await import('../db/index.mjs');
+      const graphStore = openGraphStore({ path: graphPath, mode: readonlyEnabled() ? 'readonly' : 'readwrite' });
+      try {
+        const r = echoGraphSearch(st.db, graphStore.db, String(args.query == null ? '' : args.query), {
+          limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 5,
+          echoSourceId: args.echoSourceId,
+          halfLifeDays: args.halfLifeDays,
+          seedLimit: args.seedLimit,
+        });
+        // ★ 调用权重只在**真的返回给调用方**时累加（不是扫到就加），否则噪音会把分推高。
+        if (r.ok && !readonlyEnabled() && r.results.length > 0 && args.track === true) {
+          try { recordCalls(graphStore.db, r.echoSourceId, r.results.map(function (x) { return x.nodeId; })); } catch { /* 计数失败不影响检索 */ }
+        }
+        return JSON.stringify(Object.assign({ db: dbPath, graph: graphPath, readonly: readonlyEnabled() }, r), null, 2);
+      } finally {
+        try { graphStore.close(); } catch { /* ignore */ }
+      }
+    }
+
+if (name === 'soul_echo_search') {
       const r = st.echoSearch(String(args.query == null ? '' : args.query), {
         surface: args.surface,
         limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10,
@@ -667,6 +699,33 @@ export const TOOLS = [
         limit: { type: 'integer', description: '最多几条，默认 10，上限 50' },
       },
       required: ['q'],
+    },
+  },
+  {
+    name: 'soul_echo_graph',
+    // ★ 2026-12-02：**图记忆检索**。与 soul_echo_search 是两层：
+    //   soul_echo_search → 倒排索引，「哪些行含这个词」（6 万条命中，逐条看）
+    //   soul_echo_graph  → 在它之上的一层链网，从种子沿边走（实测 35–332 ms）
+    //   ★ 为什么不合并：两者的答案形状不同 —— 前者是「命中列表」，后者是「一条链」。
+    //     合并会让「这条为什么排第一」变得不可回答（是词命中的，还是走边到的？）。
+    description: 'ECHO 图记忆检索 —— 只读。'
+      + '在倒排索引之上叠一层链网：FTS 找种子 → 沿边（同会话相邻 / 压缩块成链）扩展 → 按权重排序。'
+      + '权重口径：种子优先 > 时间 > 调用次数 > 同会话 > 边权重。'
+      + '★ 比 soul_echo_search 快一到两个数量级（12 GB 库冷读 13 s → 35–332 ms），'
+      + '因为它只碰一条路径上的页，不扫全表。'
+      + '每条命中带：nodeId / session / seq / t / calls / score / fromSeed / ptr（log:<sid>#seq=<n>）。'
+      + '★ 图库是独立小文件 echo-graph.db，主库全程只读 —— 不跟常驻写者抢锁。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '查询串（会被包成 FTS 短语，连字符安全）' },
+        limit: { type: 'integer', description: '最多几条，默认 5，上限 50' },
+        echoSourceId: { type: 'string', description: '可选：只在某一个 ECHO 来源里检索' },
+        seedLimit: { type: 'integer', description: '可选：种子数，默认 30（越大召回越宽、越慢）' },
+        halfLifeDays: { type: 'integer', description: '可选：时间权重半衰期（天），默认 180' },
+        track: { type: 'boolean', description: '可选：是否累加调用计数（默认 false = 只看不记）；true 才写图库' },
+      },
+      required: ['query'],
     },
   },
   {

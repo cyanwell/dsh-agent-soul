@@ -58,6 +58,9 @@ export function createEchoLive(o) {
   const windowVectorizeScriptPath = String(opts.windowVectorizeScriptPath || '');
   const intervalSec = Number(opts.intervalSec) > 0 ? Number(opts.intervalSec) : 120;
   const nodePath = String(opts.nodePath || process.execPath);
+  // ★ 2026-12-02：图记忆库（独立小文件）。给了才补图；没给就完全不碰。
+  const graphPath = String(opts.graphPath || '');
+  const syncGraphOn = opts.syncGraph !== false;
   // ★ 2026-11-17：把「正在跑 ECHO 子进程」这一段标进阻塞探针的 phase，
   //   否则它造成的同步阻塞在 loop-stall.log 里会被记成 running，归不了因。
   const setPhase = typeof opts.setPhase === 'function' ? opts.setPhase : () => {};
@@ -185,6 +188,36 @@ export function createEchoLive(o) {
   /**
    * 跑一轮。★ 单飞：running 为真时直接返回 { skipped: 'busy' }，不排队。
    */
+  /**
+   * 补图（异步、不阻塞、失败只记一条日志）。
+   * ★ 单飞：上一轮还没跑完就跳过 —— 补图是幂等的（rowid 水位），跳过不会有洞。
+   */
+  let graphBusy = false;
+  function scheduleGraphSync() {
+    if (graphBusy || !graphPath) return;
+    graphBusy = true;
+    import('../db/echo-graph.mjs').then(function (mod) {
+      import('../db/index.mjs').then(function (idx) {
+        const store = idx.openMetaStore({ path: graphPath, mode: 'readwrite' });
+        try {
+          // ★ 双库：读主库（dbPath）、写图库（graphPath）。
+          const metaStore = idx.openMetaStore({ path: dbPath, mode: 'readonly' });
+          let r;
+          try { r = mod.syncGraph(metaStore.db, store.db); }
+          finally { try { metaStore.close(); } catch { /* ignore */ } }
+          const w = r.marks && r.marks.words ? r.marks.words : {};
+          if (w.to > w.from) log('[echo-live] 图补到 ' + w.to + '（' + r.totalMs + 'ms）');
+          stats.lastGraph = { at: new Date().toISOString(), ok: true, from: w.from, to: w.to, ms: r.totalMs };
+        } finally {
+          try { store.close(); } catch { /* ignore */ }
+        }
+      }).catch(function (e) {
+        stats.lastGraph = { at: new Date().toISOString(), ok: false, error: String(e && e.message || e).slice(0, 160) };
+        log('[echo-live] 补图失败（不影响同步）：' + String(e && e.message || e).slice(0, 120));
+      }).finally(function () { graphBusy = false; });
+    }).catch(function () { graphBusy = false; });
+  }
+
   function runOnce(why) {
     if (stopped) return Promise.resolve({ skipped: 'stopped' });
     if (running) return Promise.resolve({ skipped: 'busy' });
@@ -336,6 +369,11 @@ export function createEchoLive(o) {
           });
         }
         finish(parsed);
+        // ★ 2026-12-02：同步成功后**顺手补图**。
+        //   为什么插在这里而不是另起一个定时器：这一轮刚把主库写完，
+        //   此时补图看到的正好是同一批新帧 —— 分两个定时器会出现「图追不上库」的窗口。
+        //   ★ 失败不影响同步结果：图是索引层，索引挂了检索还能退回全表扫。
+        if (graphPath && syncGraphOn && parsed && parsed.ok) scheduleGraphSync();
       });
     });
   }

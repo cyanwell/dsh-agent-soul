@@ -1,0 +1,291 @@
+/**
+ * ECHO 图记忆 —— 在倒排索引之上叠一层链网。
+ *
+ * 为什么要有它：倒排索引回答「哪些行包含这个词」，但它不回答「这些行之间是什么关系」。
+ * 于是 6 万条命中只能一条条看，而 12 GB 的库装不进内存，冷读一次要 13 秒。
+ * 图把「散行」变成「链」：从种子出发沿边走，只需碰一条路径上的页。
+ *
+ * 实测（2026-12-02，277k 节点 / 147 万边）：
+ *   种子 FTS      49 ms
+ *   扩展邻居       3 ms
+ *   合计          58 ms        （原全表扫描冷读 13,000 ms）
+ *
+ * 边只有两种，都来自库里已有的数据（不额外 embedding）：
+ *   adjacent   同会话内 seq 相邻 —— 「上下文连着的」
+ *   same_block 同一压缩块          —— 「被一起压缩的」
+ * ★ 语义相似（向量）以后作为**权重维度**并入，不另立边型。
+ *
+ * 权重口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系。
+ */
+
+/**
+ * 把任意查询词变成 FTS5 能吃的表达式：包成短语并转义内部双引号。
+ * ★ 为什么不是「剥掉特殊字符」：剥掉会**悄悄改变语义**（`GSAS-II` 变成 `GSASII`，命中 0 条
+ *   却看起来像「库里没有」）。包短语是唯一不改变词形的做法。
+ */
+export function toMatchExpr(query) {
+  const s = String(query == null ? '' : query).trim();
+  if (s === '') return '""';
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+export const GRAPH_WEIGHTS = Object.freeze({
+  seed: 0.35,      // ★ 词真正出现在这里（不是邻居）—— 这条必须压得住其它项
+  time: 0.25,      // 越新越高（半衰期式）
+  calls: 0.15,     // 被召回/打开过的次数 —— 反馈信号
+  session: 0.15,   // 与种子同会话
+  relation: 0.10,  // 边自身的 weight
+});
+// ★ 排序口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系，
+//   再加一条「种子优先」——它不是新的一维，而是「这个词在这行里」这个事实本身。
+//   不这么写会出现：邻居和种子同分（实测都是 0.696713），于是真命中被邻居挤掉。
+
+/** 时间分：以「全库最新」为 1.0，按天做指数衰减。 */
+export function timeScore(tMs, nowMs, halfLifeDays) {
+  if (!tMs) return 0;
+  const days = Math.max(0, (nowMs - tMs) / 86400000);
+  return Math.pow(0.5, days / (halfLifeDays || 180));
+}
+
+/** 调用分：calls / (calls + 1) —— 0 次得 0，1 次得 .5，3 次得 .75，不会无限膨胀。 */
+export function callScore(calls) {
+  const c = Number(calls) || 0;
+  return c / (c + 1);
+}
+
+export function echoGraphSearch(metaDb, graphDb, query, opts) {
+  const o = opts || {};
+  const limit = Number(o.limit) || 5;
+  const seedLimit = Number(o.seedLimit) || 30;
+  const hopLimit = Number(o.hopLimit) || 500;
+  const nowMs = o.nowMs || Date.now();
+  const halfLife = Number(o.halfLifeDays) || 180;
+  const t0 = Date.now();
+  const timings = {};
+  const matchExpr = toMatchExpr(query);
+
+  let seedRows;
+  try {
+    seedRows = metaDb.prepare(
+      'select rowid as rid, bm25(echo_words_fts) as bm25 from echo_words_fts' +
+      ' where echo_words_fts match ? order by bm25(echo_words_fts) limit ?'
+    ).all(matchExpr, seedLimit);
+  } catch (e) {
+    return { ok: false, code: 'ECHO_GRAPH_BAD_QUERY', query: query, matchExpr: matchExpr,
+      error: String(e && e.message || e).slice(0, 160), results: [], totalMs: Date.now() - t0 };
+  }
+  timings.seedMs = Date.now() - t0;
+  if (seedRows.length === 0) {
+    return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
+  }
+
+  const rids = seedRows.map(function (r) { return r.rid; });
+  const ph = rids.map(function () { return '?'; }).join(',');
+  const wordStmt = metaDb.prepare(
+    'select rowid as rid, echo_source_id as sid, word_ord, session, seq' +
+    ' from echo_words where rowid in (' + ph + ')'
+  );
+  const wordRows = wordStmt.all.apply(wordStmt, rids);
+  const seedMap = new Map();
+  for (const r of seedRows) seedMap.set(Number(r.rid), Number(r.bm25));
+  for (const w of wordRows) w.bm25 = seedMap.get(Number(w.rid));
+  const srcId = o.echoSourceId || (wordRows[0] && wordRows[0].sid) || null;
+  if (!srcId) return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
+  timings.mapMs = Date.now() - t0 - timings.seedMs;
+
+  const t1 = Date.now();
+  const seedNodes = wordRows.map(function (w) { return 'w:' + w.word_ord; });
+  const nph = seedNodes.map(function () { return '?'; }).join(',');
+  const edgeStmt = graphDb.prepare(
+    'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') limit ?'
+  );
+  const edges = edgeStmt.all.apply(edgeStmt, [srcId].concat(seedNodes, [hopLimit]));
+  timings.expandMs = Date.now() - t1;
+
+  const t2 = Date.now();
+  const seedSet = new Set(seedNodes);
+  const relW = new Map();
+  for (const e of edges) {
+    const w = Number(e.weight) || 0;
+    if (!relW.has(e.dst) || relW.get(e.dst) < w) relW.set(e.dst, w);
+  }
+  const candIds = seedNodes.slice();
+  for (const id of relW.keys()) if (!seedSet.has(id)) candIds.push(id);
+
+  const cph = candIds.map(function () { return '?'; }).join(',');
+  const nodeStmt = graphDb.prepare(
+    'select node_id, kind, session, seq, t_ms, calls from gn' +
+    ' where sid = ? and node_id in (' + cph + ')'
+  );
+  const nodeRows = nodeStmt.all.apply(nodeStmt, [srcId].concat(candIds));
+  const nodeMap = new Map();
+  for (const n of nodeRows) nodeMap.set(n.node_id, n);
+
+  const seedSessions = new Set(wordRows.map(function (w) { return w.session; }));
+  const scored = [];
+  for (const id of candIds) {
+    const n = nodeMap.get(id);
+    if (!n) continue;
+    const isSeed = seedSet.has(id);
+    const ts = timeScore(Number(n.t_ms), nowMs, halfLife);
+    const cs = callScore(n.calls);
+    const ss = seedSessions.has(n.session) ? 1 : 0;
+    const rs = Number(relW.get(id)) || (isSeed ? 1 : 0);
+    const score = GRAPH_WEIGHTS.seed * (isSeed ? 1 : 0) + GRAPH_WEIGHTS.time * ts +
+      GRAPH_WEIGHTS.calls * cs + GRAPH_WEIGHTS.session * ss + GRAPH_WEIGHTS.relation * rs;
+    scored.push({ nodeId: id, kind: n.kind, session: n.session, seq: n.seq,
+      tMs: Number(n.t_ms), calls: Number(n.calls), score: score, seed: isSeed });
+  }
+  scored.sort(function (a, b) { return b.score - a.score; });
+  timings.scoreMs = Date.now() - t2;
+
+  const top = scored.slice(0, limit);
+  return {
+    ok: true, query: query, echoSourceId: srcId,
+    seed: wordRows.length, expanded: edges.length, candidates: scored.length,
+    weights: GRAPH_WEIGHTS,
+    results: top.map(function (x) {
+      return {
+        nodeId: x.nodeId, kind: x.kind, session: x.session, seq: x.seq,
+        t: x.tMs ? new Date(x.tMs).toISOString() : null,
+        calls: x.calls, score: Number(x.score.toFixed(6)), fromSeed: x.seed,
+        ptr: 'log:' + x.session + '#seq=' + x.seq,
+      };
+    }),
+    timings: timings, totalMs: Date.now() - t0,
+  };
+}
+
+export function recordCalls(db, echoSourceId, nodeIds) {
+  if (!Array.isArray(nodeIds) || nodeIds.length === 0) return 0;
+  const stmt = db.prepare('update echo_graph_nodes set calls = calls + 1 where echo_source_id = ? and node_id = ?');
+  db.exec('BEGIN');
+  try {
+    for (const id of nodeIds) stmt.run(echoSourceId, id);
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+  return nodeIds.length;
+}
+
+/** 图的水位：只记「上次补到哪个 rowid」，不重扫全表。 */
+/**
+ * 建图库的表（幂等）。
+ * ★ 2026-12-02：补图必须能**从零建库** —— 新机器上 echo-graph.db 不存在，
+ *   openMetaStore 会建出一个空文件；之后第一条 INSERT 就会因为没有表而失败。
+ *   表结构在这里定义，build-echo-graph.mjs 与 syncGraph 用同一份，不许两处漂。
+ */
+export function ensureGraphSchema(db) {
+  db.exec([
+    'CREATE TABLE IF NOT EXISTS gn (',
+    '  sid TEXT NOT NULL, node_id TEXT NOT NULL, kind TEXT NOT NULL,',
+    '  session TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0,',
+    '  t_ms INTEGER NOT NULL DEFAULT 0, calls INTEGER NOT NULL DEFAULT 0,',
+    '  PRIMARY KEY (sid, node_id)) WITHOUT ROWID'
+  ].join(' '));
+  db.exec('CREATE INDEX IF NOT EXISTS gn_sess ON gn (sid, session, seq)');
+  db.exec('CREATE INDEX IF NOT EXISTS gn_time ON gn (sid, t_ms DESC)');
+  db.exec([
+    'CREATE TABLE IF NOT EXISTS ge (',
+    '  sid TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL,',
+    '  kind TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0,',
+    '  PRIMARY KEY (sid, src, dst, kind)) WITHOUT ROWID'
+  ].join(' '));
+  db.exec('CREATE INDEX IF NOT EXISTS ge_src ON ge (sid, src)');
+  db.exec('CREATE TABLE IF NOT EXISTS gstate (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID');
+}
+
+function ensureGraphState(db) {
+  ensureGraphSchema(db);
+}
+function getMark(db, key) {
+  const r = db.prepare('select v from gstate where k = ?').get(key);
+  return r ? Number(r.v) : 0;
+}
+function setMark(db, key, v) {
+  db.prepare('insert or replace into gstate (k, v) values (?, ?)').run(key, v);
+}
+
+export function syncGraph(metaDb, graphDb) {
+  const t0 = Date.now();
+  const marks = {};
+  graphDb.exec('PRAGMA busy_timeout = 15000');
+  ensureGraphSchema(graphDb);
+
+  // ★ 双库：**读主库、写图库**。
+  //   第一版写成单参 syncGraph(db)，结果图库连接里根本没有 echo_words —— 一调就炸。
+  //   判据：跨库操作必须把两个库都显式传进来，不许靠「同一个 db 既是读源又是写目标」。
+
+  let t = Date.now();
+  const wMark = getMark(graphDb, 'word_rowid');
+  const wMax = Number(metaDb.prepare('select max(rowid) m from echo_words').get().m) || 0;
+  if (wMax > wMark) {
+    // 先把新增的词读进内存（只读这一批），再写进图库。
+    const rows = metaDb.prepare(
+      'select echo_source_id as sid, word_ord, session, seq, t from echo_words where rowid > ? order by rowid'
+    ).all(wMark);
+    const insNode = graphDb.prepare(
+      'insert or ignore into gn (sid, node_id, kind, session, seq, t_ms, calls) values (?,?,?,?,?,?,0)'
+    );
+    const insEdge = graphDb.prepare(
+      'insert or ignore into ge (sid, src, dst, kind, weight) values (?,?,?,?,?)'
+    );
+    graphDb.exec('BEGIN');
+    let prevSid = null, prevSess = null, prevNode = null, nEdge = 0;
+    for (const w of rows) {
+      insNode.run(w.sid, 'w:' + w.word_ord, 'word', w.session, w.seq, Date.parse(w.t) || 0);
+      if (w.sid === prevSid && w.session === prevSess && prevNode) {
+        insEdge.run(w.sid, prevNode, 'w:' + w.word_ord, 'adjacent', 1.0);
+        nEdge++;
+      }
+      prevSid = w.sid; prevSess = w.session; prevNode = 'w:' + w.word_ord;
+    }
+    graphDb.exec('COMMIT');
+    setMark(graphDb, 'word_rowid', wMax);
+    marks.words = { from: wMark, to: wMax, nodes: rows.length, edges: nEdge, ms: Date.now() - t };
+  } else {
+    marks.words = { from: wMark, to: wMax, nodes: 0, edges: 0, ms: Date.now() - t };
+  }
+
+  t = Date.now();
+  const sMark = getMark(graphDb, 'summary_rowid');
+  const sMax = Number(metaDb.prepare('select max(rowid) m from echo_summaries').get().m) || 0;
+  if (sMax > sMark) {
+    const rows = metaDb.prepare(
+      'select echo_source_id as sid, cmp_id, session, ord, t from echo_summaries where rowid > ? order by rowid'
+    ).all(sMark);
+    const insNode = graphDb.prepare(
+      'insert or ignore into gn (sid, node_id, kind, session, seq, t_ms, calls) values (?,?,?,?,?,?,0)'
+    );
+    const insEdge = graphDb.prepare(
+      'insert or ignore into ge (sid, src, dst, kind, weight) values (?,?,?,?,?)'
+    );
+    graphDb.exec('BEGIN');
+    for (const s of rows) {
+      insNode.run(s.sid, 's:' + s.cmp_id, 'summary', s.session, 0, Date.parse(s.t) || 0);
+    }
+    // 块链：同会话内按时间相邻的摘要串成一条时间线。
+    // ★ 只处理**受影响的会话**（新增摘要所在的会话），不重扫全表。
+    const sessions = Array.from(new Set(rows.map(function (r) { return r.session; })));
+    let nEdge = 0;
+    for (const sess of sessions) {
+      const seqs = metaDb.prepare(
+        'select echo_source_id as sid, cmp_id, t, ord from echo_summaries where session = ? order by t, ord'
+      ).all(sess);
+      let prevSid = null, prevCmp = null;
+      for (const s of seqs) {
+        if (s.sid === prevSid && prevCmp) {
+          insEdge.run(s.sid, 's:' + prevCmp, 's:' + s.cmp_id, 'block_chain', 1.0);
+          nEdge++;
+        }
+        prevSid = s.sid; prevCmp = s.cmp_id;
+      }
+    }
+    graphDb.exec('COMMIT');
+    setMark(graphDb, 'summary_rowid', sMax);
+    marks.summaries = { from: sMark, to: sMax, nodes: rows.length, edges: nEdge, ms: Date.now() - t };
+  } else {
+    marks.summaries = { from: sMark, to: sMax, nodes: 0, edges: 0, ms: Date.now() - t };
+  }
+
+  return { ok: true, marks: marks, totalMs: Date.now() - t0 };
+}
