@@ -80,6 +80,8 @@ export const GUARDED = [
   '/api/waker/decide',
   // ★ 2026-12-02：手机配对管理（生成配对码 = 授权一台新设备；连 status 也要 token —— 它列出局域网地址与设备）
   '/api/chat',
+  // ★ 2026-12-02：立即同步索引会起子进程写库（状态 /api/index/status 是只读，不设卡）
+  '/api/index/sync',
 ];
 
 export function needsAuth(pathname, method, req) {

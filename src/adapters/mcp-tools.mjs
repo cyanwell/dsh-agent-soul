@@ -345,7 +345,7 @@ async function runEchoTool(name, args) {
     return JSON.stringify({
       ok: false, code: 'ECHO_INDEX_MISSING', db: dbPath,
       why: '索引库不存在（是「没有库」，不是「索引是空的」）',
-      howToFix: '先跑 node tools/db-sync.mjs 建库；或检查 config.memory.libraryDir / AGENT_SOUL_META_DB',
+      howToFix: 'core 启动约 15 秒后会自动建库（进度：GET /api/index/status；立即同步：POST /api/index/sync）；也可手动 node tools/db-sync.mjs；仍不行请检查 config.memory.libraryDir / AGENT_SOUL_META_DB',
     }, null, 2);
   }
   const { openMetaStore } = await import('../db/index.mjs');
@@ -1548,7 +1548,7 @@ export async function callTool(name, args, ctx = {}) {
       st = openMetaStore({ path: dbPath, mode: 'readonly' })
     } catch (e) {
       return '索引库打不开（' + dbPath + '）：' + String((e && e.message) || e).slice(0, 200)
-        + '\n★ 先跑 node tools/db-sync.mjs 建库。'
+        + '\n★ core 启动约 15 秒后会自动建库（GET /api/index/status 看进度）；也可手动 node tools/db-sync.mjs。'
     }
     try {
       const r = st.search(q)

@@ -25,6 +25,7 @@ import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } f
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
 import { handleManagerProofRequest } from './web/manager-proof-route.mjs';
 import { isChatAdminPath, handleChatAdmin } from './chat/admin-http.mjs';
+import { createIndexAutoSync, handleIndexApi } from './organs/index-autosync.mjs';
 import { installSyncTimer as installSpanTimer, span as spanSync, spanAsync } from './util/sync-timer.mjs';
 import { installFsWatch } from './util/fs-watch.mjs';
 // ★ B1（2026-11-17）：单实例锁句柄 + 阻塞探针句柄。声明在最前，退出兜底路径也不会踩 TDZ。
@@ -1140,6 +1141,14 @@ if (managedPreflight) {
 //     **新增外层路由自动被覆盖** —— 不用记得同步。
 //   ★ auth.mjs 的 GUARDED 仍然补全了（内层兜底）—— 两层都判，漏一层还有另一层。
 // ═══════════════════════════════════════════════════════════════════════
+// ★ 2026-12-02：自动建索引（以前新用户必须手动跑 node tools/db-sync.mjs，否则 /api/search 恒 503）。
+//   托管预检与只读模式下不跑（它会写 meta.sqlite）。
+const indexAutoSync = (managedPreflight || readonlyEnabled()) ? null : createIndexAutoSync({
+  root: ROOT,
+  config,
+  dbPath: indexDbPath(config),
+  log: (m) => { if (!config.quiet) console.log('  [索引] ' + m); },
+});
 const outerAuth = createAuth({ dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log('  [鉴权/外层] ' + m); } });
 const OPEN_PATHS = new Set(['/api/health', '/api/vitals', '/api/questions']);
 
@@ -1171,6 +1180,8 @@ server.on('request', (req, res) => {
     try { p0 = new URL(req.url, 'http://x').pathname } catch { p0 = '' }
     if (outerAuthGate(req, res, p0)) return;
     if (handleShutdownEndpoint(req, res)) return;
+    // ★ 2026-12-02：索引自动同步的状态 / 立即同步（POST 受主 token 保护，见 auth.mjs）
+    if (handleIndexApi(req, res, p0, indexAutoSync)) return;
     // ★ 2026-12-02：手机配对的电脑端接口（生成配对码 / 撤销设备）—— 只在 7310 上，受主 token 保护。
     if (isChatAdminPath(p0)) { handleChatAdmin(req, res, p0, { mobileChat, config }); return; }
     // ★ 同一个形状：命中 /api/search 就由它回，不是就往下走。
@@ -1522,6 +1533,7 @@ server.listen(config.port, config.host, () => {
   //   单独一个端口；只读最近的对话 + 能发消息，**不给文件访问、不给命令执行**。
   //   ★ 2026-12-02：默认要配对（src/chat/pairing.mjs）—— 配对码在本页「设置 → 手机配对」（/pairing）生成。
   //   关掉它：config.chat.enabled = false。
+  if (indexAutoSync) indexAutoSync.start();
   import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({ store, loop, config, log: console.log }))
     .then((r) => {
       mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）；/api/chat/* 也读它
@@ -1711,6 +1723,7 @@ async function shutdown(reason) {
   ]);
   mark('closeServer');
   try { if (mobileChat && mobileChat.server) mobileChat.server.close(); } catch {}
+  try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
   try {
     const { closeEchoReaders } = await import('./adapters/mcp-tools.mjs');
     closeEchoReaders();

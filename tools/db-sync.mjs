@@ -15,6 +15,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { openMetaStore, V4_NAMESPACE } from '../src/db/index.mjs'
 import { loadConfig, ROOT as REPO_ROOT } from '../src/config.mjs'
+import { resolveMetaDbPath } from '../src/db/meta-path.mjs'
 
 // ★★★ 2026-11-13 修（群友的品鉴报告指出，P0-1）：这里原来写死
 //   `<AgentSoulInstallDir>/data` —— 我自己的机器路径。
@@ -52,9 +53,15 @@ const MEM = (() => {
     const cfgPath = path.join(REPO_ROOT, 'config.json')
     const cfg = CFG || JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
     const m = cfg.memory || {}
-    if (m.libraryDir) {
-      return { db: path.join(m.libraryDir, m.indexFile || 'meta.sqlite'), cursors: path.join(m.libraryDir, m.cursorsFile || 'index-cursors.json') }
-    }
+    // ★★ 2026-12-02：库路径改用 core 的同一个公式 resolveMetaDbPath（AGENT_SOUL_META_DB 覆盖 /
+    //   memory.libraryDir / soul.root 下的 00-记忆库 / dataDir）。以前这里只认 libraryDir 与 dataDir，
+    //   另两种情况下会往 data/ 建第二本库 —— 正是上面注释说的「索引看着建了，检索却是空的」。
+    //   core 现在会在启动时自动跑本脚本（src/organs/index-autosync.mjs），两边必须是同一本库。
+    const db = resolveMetaDbPath({ ...cfg, dataDir: DATA_DIR })
+    const cursors = m.libraryDir
+      ? path.join(m.libraryDir, m.cursorsFile || 'index-cursors.json')
+      : path.join(path.dirname(db), 'index-cursors.json')
+    return { db, cursors }
   } catch (e) {}
   return { db: path.join(ROOT, 'meta.sqlite'), cursors: path.join(ROOT, 'index-cursors.json') }
 })()
@@ -83,6 +90,13 @@ let cursors = {}
 try { cursors = JSON.parse(fs.readFileSync(CURSORS, 'utf8')) } catch (e) { cursors = {} }
 
 let ingested = 0, skipped = 0, failed = 0, touched = 0
+// ★ 2026-12-02：全新安装时 sessions/ 还不存在 —— 以前这里直接 ENOENT 崩掉。库已经建好（上面 migrate 过），
+//   没有会话就如实说「没有会话」，退出码 0（core 的自动建索引据此判断这次是成功的）。
+if (!fs.existsSync(SESS)) {
+  console.log((INCR ? '[增量] ' : '[全量] ') + '会话 0（还没有 ' + SESS + '）· 库已就绪 ' + DB)
+  store.close()
+  process.exit(0)
+}
 const dirs = fs.readdirSync(SESS, { withFileTypes: true }).filter((d) => d.isDirectory()).slice(0, LIMIT || undefined)
 
 for (const d of dirs) {
