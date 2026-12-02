@@ -2,7 +2,9 @@
 //
 //   GET  /api/chat/status     手机通道起没起、局域网地址、已配对设备、有没有未用的配对码
 //   POST /api/chat/pair-code  生成一次性 6 位配对码（旧码立即作废）
-//   POST /api/chat/revoke     撤销全部已配对设备
+//   POST /api/chat/revoke     撤销全部已配对设备；带 ?id=<设备 id> 只撤销那一台
+//
+// ★ 只读模式（AGENT_SOUL_READONLY=1）下两个 POST 由 core-entry 外层按 write-manifest 拒绝。
 //
 // ★ 为什么放在 7310 而不是 8898：生成配对码 = 授权一台新设备。这个动作必须只有「坐在电脑前的人」能做，
 //   所以它在只绑 127.0.0.1、又要主 token 的那个监听上；手机端口上只有「兑换」。
@@ -52,7 +54,19 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
     return send(res, 200, { ok: true, ...c, urls });
   }
   if (p === '/api/chat/revoke') {
-    return send(res, 200, { ok: true, revoked: pairing.revokeAll() });
+    let id = '';
+    try { id = String(new URL(req.url || '/', 'http://localhost').searchParams.get('id') || '').trim(); } catch {}
+    try {
+      if (id) {
+        return pairing.revoke(id)
+          ? send(res, 200, { ok: true, revoked: 1, id })
+          : send(res, 404, { ok: false, error: 'NO_SUCH_DEVICE', id });
+      }
+      return send(res, 200, { ok: true, revoked: pairing.revokeAll() });
+    } catch (e) {
+      // 先落盘后改内存（pairing.mjs）：写不进去 = 什么都没变，设备仍然有效 —— 必须如实说
+      return send(res, 500, { ok: false, error: 'PERSIST_FAILED', hint: '设备文件写不进去，撤销没有生效（设备仍然有效）。检查磁盘空间与 <dataDir> 的权限后重试。' });
+    }
   }
   return send(res, 404, { ok: false, error: 'NO_ROUTE' });
 }

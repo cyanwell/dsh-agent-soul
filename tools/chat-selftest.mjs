@@ -54,6 +54,19 @@ function req(port, method, p, opts = {}) {
     });
 }
 
+// ★ 2026-12-02：fetch 改不了 Host 头 —— 测 Host 白名单要用原始 http.request
+function rawReq(port, p, headers) {
+  return new Promise((resolve) => {
+    const r = http.request({ host: '127.0.0.1', port, path: p, method: 'GET', headers, setHost: false }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    r.on('error', (e) => resolve({ status: 0, error: e.code || e.message }));
+    r.end();
+  });
+}
+
 const STOP = setTimeout(() => { console.error('自检超时（40 秒）—— 有请求挂住了'); process.exit(2); }, 40000);
 STOP.unref();
 
@@ -101,13 +114,13 @@ async function main() {
   const code = pairing.newCode().code;
   const wrong = code === '000000' ? '000001' : '000000';
   const bad = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: wrong }) });
-  is(bad.status === 403 && bad.json.error === 'CODE_MISMATCH' && !bad.setCookie, '配对码错了 → 403，不发 Cookie', 'attemptsLeft=' + (bad.json && bad.json.attemptsLeft));
+  is(bad.status === 403 && bad.json.error === 'PAIRING_FAILED' && !bad.setCookie && bad.json.attemptsLeft === undefined, '配对码错了 → 403 PAIRING_FAILED，不发 Cookie，不透露还剩几次', '');
   const good = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, label: 'selftest' }) });
   is(good.status === 200 && good.json.ok === true && /HttpOnly/i.test(good.setCookie) && /SameSite=Strict/i.test(good.setCookie), '配对码对了 → 200 + HttpOnly/SameSite=Strict Cookie', '');
   is(!JSON.stringify(good.json).includes(good.setCookie.split(';')[0].split('=')[1]), '凭证不出现在响应体里（只走 Cookie）', '');
   CHAT_COOKIE_HEADER = good.setCookie.split(';')[0];
   const reuse = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
-  is(reuse.status === 409 && reuse.json.error === 'NO_ACTIVE_CODE', '同一个配对码不能用第二次', '');
+  is(reuse.status === 403 && reuse.json.error === 'PAIRING_FAILED', '同一个配对码不能用第二次（回的是同一句失败，不说「码已用过」）', '');
   const onDisk = fs.readFileSync(pairing.file, 'utf8');
   is(!onDisk.includes(decodeURIComponent(CHAT_COOKIE_HEADER.split('=')[1])), '设备文件里只有哈希，没有凭证明文', '');
   const code2 = pairing.newCode().code;
@@ -115,9 +128,23 @@ async function main() {
   for (let i = 0; i < 5; i++) {
     burned = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code2 === '999999' ? '999998' : '999999' }) });
   }
-  is(burned.json && burned.json.error === 'CODE_BURNED', '连错 5 次 → 配对码作废', '');
+  is(burned.json && burned.json.error === 'PAIRING_FAILED', '连错 5 次：每次都是同一句失败', '');
   const afterBurn = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code2 }) });
-  is(afterBurn.status === 409, '作废后连正确的码也不认', '');
+  is(afterBurn.status === 403 && !afterBurn.setCookie, '同一来源猜够 5 次后，连正确的码也不认', '');
+  const multi = await req(port, 'GET', '/api/recent?session=' + sid, { anon: true, headers: { Cookie: 'as_chat=stale-token; ' + CHAT_COOKIE_HEADER } });
+  is(multi.status === 200, '同名 Cookie 有好几个（旧的在前）时，任一有效即可', 'status=' + multi.status);
+
+  section('②c Host 头白名单（防 DNS 重绑定）与坏 Host');
+  const evil = await rawReq(port, '/api/status', { Host: 'evil.example:' + port });
+  is(evil.status === 421, '陌生域名的 Host → 421', 'status=' + evil.status);
+  const wrongPort = await rawReq(port, '/api/status', { Host: '127.0.0.1:1' });
+  is(wrongPort.status === 421, 'Host 里的端口不对 → 421', 'status=' + wrongPort.status);
+  const broken = await rawReq(port, '/api/status', { Host: 'a b' });
+  is(broken.status === 421 || broken.status === 400, '写坏的 Host（带空格）→ 拒绝，而不是让进程崩掉', 'status=' + broken.status);
+  const alive = await req(port, 'GET', '/api/status', { anon: true });
+  is(alive.status === 200, '坏 Host 之后服务还活着', '');
+  const v6 = await rawReq(port, '/api/status', { Host: '[::1]:' + port });
+  is(v6.status === 200, '回环 IPv6 写法（[::1]:端口）放行', 'status=' + v6.status);
 
   section('③ GET /api/recent —— 最近的对话');
   const r1 = await req(port, 'GET', '/api/recent?limit=20&session=' + sid);
@@ -223,6 +250,10 @@ async function main() {
   await new Promise((res) => server3.close(res));
 
   section('⑪ 撤销与 fail-closed');
+  const extra = pairing.redeem(pairing.newCode().code, 'second');
+  const one = pairing.revoke(extra.device.id);
+  const stillOk = await req(port, 'GET', '/api/recent?session=' + sid);
+  is(one === true && pairing.verify(extra.token) === null && stillOk.status === 200, '撤销单台：只有那一台失效，别的设备照常', '');
   const revoked = pairing.revokeAll();
   const afterRevoke = await req(port, 'GET', '/api/recent?session=' + sid);
   is(revoked >= 1 && afterRevoke.status === 401, '撤销全部设备后，原 Cookie 立即失效', 'revoked=' + revoked);

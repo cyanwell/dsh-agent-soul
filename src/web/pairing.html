@@ -40,7 +40,8 @@ code{color:var(--amber)}
   </section>
   <section>
     <h2>生成配对码</h2>
-    <p>手机连同一个局域网，打开上面的地址，输入这里生成的 6 位数字。配对码 <b>10 分钟</b>内有效、<b>只能用一次</b>，输错 5 次作废。</p>
+    <p>手机连同一个局域网，打开上面的地址，输入这里生成的 6 位数字。配对码 <b>10 分钟</b>内有效、<b>只能用一次</b>；同一台设备最多试 5 次，所有设备合计猜错 30 次作废。</p>
+    <p class="muted">手机通道是明文 HTTP：只在自己信得过的局域网里用（公共 Wi-Fi 上设备凭证可能被截获）。不放心就在下面撤销。</p>
     <button id="gen" type="button">生成配对码</button>
     <div class="code" id="code" aria-live="polite"></div>
     <p class="muted" id="exp"></p>
@@ -71,7 +72,16 @@ code{color:var(--amber)}
     (s.urls || []).forEach(function (x) { u.appendChild(li(x)); });
     if (s.started && !(s.urls || []).length) u.appendChild(li('（本机没有非回环网卡 —— 手机连不上）'));
     var d = $('devs'); d.textContent = '';
-    (s.devices || []).forEach(function (x) { d.appendChild(li(x.label + ' · 配对于 ' + x.createdAt.slice(0, 16).replace('T', ' ') + (x.lastSeenAt ? ' · 最近 ' + x.lastSeenAt.slice(11, 16) : ''))); });
+    (s.devices || []).forEach(function (x) {
+      var e = li(String(x.label || '手机') + ' · 配对于 ' + String(x.createdAt || '').slice(0, 16).replace('T', ' ') + (x.lastSeenAt ? ' · 最近 ' + String(x.lastSeenAt).slice(0, 16).replace('T', ' ') : '') + ' ');
+      var b = document.createElement('button'); b.type = 'button'; b.className = 'danger'; b.textContent = '撤销';
+      b.addEventListener('click', function () {
+        if (!confirm('撤销「' + (x.label || '手机') + '」？它需要重新配对。')) return;
+        $('err').textContent = '';
+        call('POST', '/api/chat/revoke?id=' + encodeURIComponent(x.id)).then(refresh).catch(function (er) { $('err').textContent = er.message; });
+      });
+      e.appendChild(b); d.appendChild(e);
+    });
     if (!(s.devices || []).length) d.appendChild(li('（没有）'));
     $('gen').disabled = !s.started || s.auth === 'off';
     $('revoke').disabled = !s.started || s.auth === 'off' || !(s.devices || []).length;

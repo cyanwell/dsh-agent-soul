@@ -19,7 +19,8 @@ const APP_VERSION = (() => {
     return JSON.parse(fs.readFileSync(u, 'utf8')).version;
   } catch { return 'unknown'; }
 })();
-import { readonlyEnabled, syncDisabled } from './security/write-manifest.mjs';
+import { readonlyEnabled, syncDisabled, classifyHttp, rejection } from './security/write-manifest.mjs';
+import { hostAllowed, rejectHost, isLoopbackName } from './web/host-guard.mjs';
 import { installParentWatchdog } from './util/parent-watchdog.mjs';
 import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
@@ -1161,7 +1162,7 @@ function outerAuthGate (req, res, p) {
   // 页面/静态资源/GET 只读视图照旧放行 —— 加鉴权不能把面板弄死
   if (!needsAuth(p, req.method, req)) return false;
   try {
-    const u = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+    const u = new URL(req.url || '/', 'http://localhost');
     if (outerAuth.ok(req, u)) return false;
   } catch { /* URL 解析失败按未通过处理 */ }
   try {
@@ -1175,13 +1176,30 @@ function outerAuthGate (req, res, p) {
   return true;
 }
 
+// ★ 2026-12-02 复核补：外层新增的写口也要过只读闸 —— 内层的只读闸在 server.mjs 里，
+//   外层接走的路由它看不到（和上面外层鉴权闸是同一个道理）。判据仍是 write-manifest 那一份。
+const OUTER_NEW_WRITES = new Set(['/api/index/sync', '/api/setup/complete', '/api/chat/pair-code', '/api/chat/revoke']);
+
 const baseRouteListeners = server.listeners('request');
 server.removeAllListeners('request');
 server.on('request', (req, res) => {
+  // ★ 2026-12-02 复核补：Host 白名单最先判（防 DNS 重绑定）。见 src/web/host-guard.mjs。
+  if (!hostAllowed(req.headers.host, {
+    port: (server.address() || {}).port || config.port,
+    includeLan: !isLoopbackName(config.host || '127.0.0.1'),
+    extra: config.allowedHosts || [],
+  })) { rejectHost(res); return; }
   try {
     let p0 = ''
     try { p0 = new URL(req.url, 'http://x').pathname } catch { p0 = '' }
     if (outerAuthGate(req, res, p0)) return;
+    if (readonlyEnabled() && OUTER_NEW_WRITES.has(p0) && req.method !== 'GET' && req.method !== 'HEAD') {
+      const v = classifyHttp(req.method, p0);
+      const body = JSON.stringify(rejection('http', v, { method: req.method, path: p0, via: 'outer' }));
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
     if (handleShutdownEndpoint(req, res)) return;
     // ★ 2026-12-02：索引自动同步的状态 / 立即同步（POST 受主 token 保护，见 auth.mjs）
     if (handleIndexApi(req, res, p0, indexAutoSync)) return;

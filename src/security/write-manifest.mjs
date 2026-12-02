@@ -281,6 +281,13 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/sessions': '建会话目录 + frames.jsonl + index.jsonl',
   'POST /api/turn': '先 append 一帧，再跑整轮工具链（含 write_file）—— 写面在这条路上会再扩散一层',
   'POST /api/guard': '宪章审核的 POST 入口；配了 key 时会发一次 LLM 请求（外呼 + 无鉴权）',
+  // ★ 2026-12-02：新增的写口。前四条由 core-entry 的外层监听接走（外层按这张表自己判只读），
+  //   最后一条在手机通道（8898）上。
+  'POST /api/index/sync': '立即同步索引：拉起 tools/db-sync.mjs 子进程写 meta.sqlite',
+  'POST /api/setup/complete': '首启向导完成：写 config.json（运行模式 / 同步来源）与完成标记',
+  'POST /api/chat/pair-code': '生成手机配对码（只在内存里，但它授权一台新设备）',
+  'POST /api/chat/revoke': '撤销已配对的手机：改写 <dataDir>/chat-devices.json',
+  'POST /api/pair': '手机通道兑换配对码：写 <dataDir>/chat-devices.json',
 };
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -332,6 +339,10 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ 2026-11-11：QQ 只读面的接线视图。**不写盘**：读的是两个客户端（adapters/qq/client.mjs）
   //   的进程内计数与地址，令牌两格都进不来。与 /api/outbox 同一条规矩。
   '/api/qq',
+  // ★ 2026-12-02：首启向导 / 手机配对两页，与它们的状态口；索引、资源、能力三个只读视图。
+  //   都不写盘：索引状态读进程内状态与库文件大小，资源口读目录大小（带缓存），其余只读配置与内存。
+  '/setup', '/pairing',
+  '/api/setup/status', '/api/chat/status', '/api/index/status', '/api/resources', '/api/capabilities',
 ];
 
 /**

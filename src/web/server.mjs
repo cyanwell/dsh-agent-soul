@@ -58,6 +58,7 @@ import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 //   ★ create 在这个口上开着，但宿主侧本来就回 unsupported —— 不在这一层假装能造会话。
 import { createSessionDispatch } from '../organs/session-dispatch.mjs';
 import { shouldRedirectToSetup } from './setup.mjs';
+import { hostAllowed, rejectHost, originAllowed, rejectUpgrade, isLoopbackName } from './host-guard.mjs';
 
 function json(res, code, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
@@ -843,12 +844,25 @@ const PAGE_INJECT = (() => {
 })();
 
 
+  // ★ 2026-12-02 复核补：Host 白名单（防 DNS 重绑定 —— 页面里内联着本机 token）。
+  //   core-entry 的外层监听最先判一次；这里再判一次，单独用 createServer 时（自检）也有这道门。
+  const hostGuardOpts = () => ({
+    port: (server.address() || {}).port || (config && config.port),
+    includeLan: !isLoopbackName((config && config.host) || '127.0.0.1'),
+    extra: (config && config.allowedHosts) || [],
+  });
+
   const server = http.createServer(async (req, res) => {
+    if (!hostAllowed(req.headers.host, hostGuardOpts())) return rejectHost(res);
     // MCP over HTTP 先试（它认 /mcp，其余交回下面）
     if (mcpHandler) {
       try { if (await mcpHandler(req, res)) return; } catch { /* 落到 UI 路由 */ }
     }
-    const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+    // ★ 2026-12-02 复核补：固定 base + try。以前用 'http://' + Host 拼 base，且在 try 之外 ——
+    //   Host 里带个空格就是 async 回调里的未捕获异常（unhandledRejection），能把整个进程带走。
+    let url;
+    try { url = new URL(req.url || '/', 'http://localhost'); }
+    catch { return json(res, 400, { ok: false, error: 'BAD_URL' }); }
     const p = url.pathname;
 
     // ★★ 2026-11-11（批二收尾）：**写/执行的接口先过锁**，再进任何路由。
@@ -2535,6 +2549,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
   // ★ 路径 /control：和 /mcp、UI 同一个端口（一个进程两个职责那套的延续）。
   if (control) {
     server.on('upgrade', (req, socket, head) => {
+      // ★ 2026-12-02 复核补：Host 白名单 + Origin。浏览器对 WebSocket 不做同源限制，
+      //   任何网页都能连 ws://127.0.0.1:7310/control 冒充宿主；自家客户端不带 Origin，带了就必须是本机地址。
+      const go = hostGuardOpts();
+      if (!hostAllowed(req.headers.host, go) || !originAllowed(req.headers.origin, go)) { rejectUpgrade(socket); return; }
       let p2;
       try { p2 = new URL(req.url, 'http://x').pathname; } catch { p2 = ''; }
       if (p2 !== '/control') { try { socket.destroy(); } catch {} return; }

@@ -7,17 +7,28 @@
 //   所以这里**不用固定口令**，而是配对：
 //     ① 电脑端（7310，本机 + 主 token 保护）点「生成配对码」→ 6 位数字，10 分钟有效、只能用一次；
 //     ② 手机打开局域网地址 → 输入配对码 → 换到一个随机 24 字节的设备凭证（HttpOnly Cookie）；
-//     ③ 凭证只以 sha256 落盘（<dataDir>/chat-devices.json，0600）—— 文件被看到也拿不到凭证本身；
-//     ④ 配对码猜错 5 次即作废（局域网暴力猜：每生成一次码最多 5 次机会，一百万分之五）；
-//     ⑤ 电脑端可一键撤销全部设备。
+//     ③ 凭证只以 sha256 落盘（<dataDir>/chat-devices.json）—— 文件被看到也拿不到凭证本身；
+//     ④ 防猜：每个来源 IP 对同一个码最多猜 5 次（之后这个 IP 连对的码也不认），全局猜错 30 次码作废；
+//        失败一律回同一句话 —— 不告诉对方「现在有没有码」「还剩几次」；
+//     ⑤ 电脑端可撤销单台或全部设备。
 //   没有任何秘密进 config.json，截图转发也带不走能用的东西。
+// ★ 残余风险（写在 README 里）：手机通道是明文 HTTP，不可信的 Wi-Fi 上凭证可能被嗅探后重放 ——
+//   只在自己的局域网里用；不放心就随时撤销。
+// ★ 2026-12-02 复核修：先落盘、成功了再换内存（以前先清内存后写盘，写盘失败时界面显示已撤销、
+//   重启后设备复活）；Windows 上偶发的 EPERM（杀毒 / 备份软件占用）重试 3 次。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const PAIR_CODE_TTL_MS = 10 * 60 * 1000;
-export const PAIR_MAX_ATTEMPTS = 5;
+export const PAIR_MAX_ATTEMPTS_PER_IP = 5;
+export const PAIR_MAX_ATTEMPTS_TOTAL = 30;
 export const CHAT_COOKIE = 'as_chat';
+/** 所有失败都回这一句（不区分「没码 / 过期 / 猜错 / 已作废」—— 那些差别对猜码的人才有用）。 */
+export const PAIR_FAILED = Object.freeze({
+  ok: false, error: 'PAIRING_FAILED',
+  hint: '配对失败：配对码不对、已过期或已用过。请在电脑上（设置 → 手机配对）重新生成后再试。',
+});
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 
@@ -28,106 +39,156 @@ function safeEq(a, b) {
   try { return crypto.timingSafeEqual(x, y); } catch { return false; }
 }
 
-/** 从请求里取设备凭证：Cookie as_chat 优先，其次 X-Chat-Token 头（curl / 脚本用）。 */
-export function presentedChatToken(req) {
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
+}
+
+/** 设备名只留可见字符：控制字符、零宽字符与双向覆盖符（RLO 之类）一律换成空格。 */
+export function cleanLabel(label) {
+  return String(label || '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 60) || '手机';
+}
+
+/**
+ * 从请求里取**所有**候选凭证：每一个 as_chat Cookie（同名 Cookie 可能有多个 —— 过期的在前、有效的在后）
+ * 与 X-Chat-Token 头（curl / 脚本用）。任何一个有效就算认证通过。
+ */
+export function presentedChatTokens(req) {
   const h = (req && req.headers) || {};
-  const raw = String(h.cookie || '');
+  const out = [];
+  const raw = Array.isArray(h.cookie) ? h.cookie.join(';') : String(h.cookie || '');
   for (const part of raw.split(';')) {
     const i = part.indexOf('=');
-    if (i < 0) continue;
-    if (part.slice(0, i).trim() === CHAT_COOKIE) {
-      try { return decodeURIComponent(part.slice(i + 1).trim()); } catch { return part.slice(i + 1).trim(); }
-    }
+    if (i < 0 || part.slice(0, i).trim() !== CHAT_COOKIE) continue;
+    const v = part.slice(i + 1).trim();
+    try { out.push(decodeURIComponent(v)); } catch { out.push(v); }
   }
   const x = h['x-chat-token'];
-  return x ? String(Array.isArray(x) ? x[0] : x).trim() : '';
+  if (x) out.push(String(Array.isArray(x) ? x[0] : x).trim());
+  return out.filter(Boolean);
 }
+/** 兼容旧调用：第一个候选。 */
+export function presentedChatToken(req) { return presentedChatTokens(req)[0] || ''; }
 
 /** 配对成功后下发的 Cookie：HttpOnly（页面脚本读不到）、SameSite=Strict（别的网站带不上）。 */
 export function chatCookieHeader(token, maxAgeSec = 365 * 24 * 3600) {
   return CHAT_COOKIE + '=' + encodeURIComponent(token) + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + maxAgeSec;
 }
 
-export function createChatPairing({ dataDir, now = () => Date.now(), log = () => {} } = {}) {
+export function createChatPairing({ dataDir, now = () => Date.now(), log = () => {}, fsImpl = fs } = {}) {
   if (!dataDir) throw new Error('createChatPairing: dataDir required (devices file lives there)');
   const file = path.join(dataDir, 'chat-devices.json');
   let devices = load();
-  let pending = null;   // { code, expiresAt, attempts }
+  let pending = null;   // { code, expiresAt, perIp: Map<ip, n>, total }
 
   function load() {
+    let text;
+    try { text = fsImpl.readFileSync(file, 'utf8'); } catch { return []; }   // 没有文件 = 还没配对过
     try {
-      const j = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      const j = JSON.parse(text.replace(/^\ufeff/, ''));
       return Array.isArray(j && j.devices) ? j.devices.filter((d) => d && typeof d.hash === 'string' && d.hash.length === 64) : [];
-    } catch { return []; }
+    } catch (e) {
+      // 损坏的文件按「零台设备」处理（fail-closed：谁都不认），但要说出来 —— 不然用户只会看到「手机掉线了」
+      log('⚠ ' + file + ' 解析失败，按「没有已配对设备」处理（需要重新配对）：' + String((e && e.message) || e).slice(0, 120));
+      return [];
+    }
   }
-  function save() {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+  /** 写盘；失败抛错（调用方据此不改内存）。 */
+  function save(next) {
+    fsImpl.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = file + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, devices }, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    try {
+      fsImpl.writeFileSync(tmp, JSON.stringify({ version: 1, devices: next }, null, 2), { mode: 0o600 });
+      let lastErr = null;
+      for (let i = 0; i < 3; i++) {
+        try { fsImpl.renameSync(tmp, file); return; } catch (e) { lastErr = e; if (!e || (e.code !== 'EPERM' && e.code !== 'EBUSY' && e.code !== 'EACCES')) break; sleepSync(50); }
+      }
+      throw lastErr;
+    } catch (e) {
+      try { fsImpl.unlinkSync(tmp); } catch {}
+      throw Object.assign(new Error('设备文件写不进去：' + String((e && e.message) || e)), { code: 'PERSIST_FAILED' });
+    }
   }
   const publicDevice = (d) => ({ id: d.id, label: d.label, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt || null });
 
   /** 生成新配对码（旧的立即作废）。 */
   function newCode() {
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-    pending = { code, expiresAt: now() + PAIR_CODE_TTL_MS, attempts: 0 };
+    pending = { code, expiresAt: now() + PAIR_CODE_TTL_MS, perIp: new Map(), total: 0 };
     log('手机配对码已生成（10 分钟有效，单次）');
-    return { code, expiresAt: new Date(pending.expiresAt).toISOString(), ttlSec: PAIR_CODE_TTL_MS / 1000, maxAttempts: PAIR_MAX_ATTEMPTS };
+    return { code, expiresAt: new Date(pending.expiresAt).toISOString(), ttlSec: PAIR_CODE_TTL_MS / 1000, maxAttemptsPerDevice: PAIR_MAX_ATTEMPTS_PER_IP };
   }
 
-  /** 用配对码换设备凭证。凭证明文只在这一次返回值里出现。 */
-  function redeem(code, label) {
-    if (!pending) return { ok: false, error: 'NO_ACTIVE_CODE', hint: '电脑上还没有生成配对码（或已用过 / 已过期）' };
-    if (now() > pending.expiresAt) { pending = null; return { ok: false, error: 'CODE_EXPIRED', hint: '配对码已过期，请在电脑上重新生成' }; }
-    pending.attempts += 1;
+  /**
+   * 用配对码换设备凭证。凭证明文只在这一次返回值里出现。
+   * 失败一律返回 PAIR_FAILED（不暴露原因）；写盘失败抛 PERSIST_FAILED。
+   */
+  function redeem(code, label, { remote = 'unknown' } = {}) {
+    if (!pending) return PAIR_FAILED;
+    if (now() > pending.expiresAt) { pending = null; return PAIR_FAILED; }
+    const tried = pending.perIp.get(remote) || 0;
+    if (tried >= PAIR_MAX_ATTEMPTS_PER_IP) return PAIR_FAILED;   // 这个来源已经猜够了：连对的码也不认
     if (!safeEq(String(code || '').trim(), pending.code)) {
-      const left = PAIR_MAX_ATTEMPTS - pending.attempts;
-      if (left <= 0) pending = null;
-      return left <= 0
-        ? { ok: false, error: 'CODE_BURNED', attemptsLeft: 0, hint: '输错次数过多，这个配对码已作废，请在电脑上重新生成' }
-        : { ok: false, error: 'CODE_MISMATCH', attemptsLeft: left, hint: '配对码不对，还可以再试 ' + left + ' 次' };
+      pending.perIp.set(remote, tried + 1);
+      pending.total += 1;
+      if (pending.total >= PAIR_MAX_ATTEMPTS_TOTAL) { pending = null; log('配对码猜错次数过多，已作废'); }
+      return PAIR_FAILED;
     }
-    pending = null;
     const token = crypto.randomBytes(24).toString('base64url');
     const dev = {
       id: crypto.randomBytes(6).toString('hex'),
       hash: sha256(token),
-      label: String(label || '').replace(/[\r\n\t]/g, ' ').slice(0, 60) || '手机',
+      label: cleanLabel(label),
       createdAt: new Date(now()).toISOString(),
     };
-    devices.push(dev);
-    save();
+    const next = [...devices, dev];
+    save(next);                 // 先落盘；失败就抛，内存与配对码都不动（还能再试）
+    devices = next;
+    pending = null;
     log('手机已配对：' + dev.label + '（' + dev.id + '）');
     return { ok: true, token, device: publicDevice(dev) };
   }
 
-  /** 校验设备凭证；通过返回设备（并记一下最近出现时间，只在内存里）。 */
-  function verify(token) {
-    if (!token) return null;
-    const h = sha256(token);
-    const d = devices.find((x) => safeEq(x.hash, h));
-    if (d) d.lastSeenAt = new Date(now()).toISOString();
-    return d ? publicDevice(d) : null;
+  /** 校验候选凭证（单个或数组）；任一有效返回设备（并在内存里记最近出现时间）。 */
+  function verify(tokens) {
+    const list = Array.isArray(tokens) ? tokens : [tokens];
+    for (const t of list) {
+      if (!t) continue;
+      const h = sha256(t);
+      const d = devices.find((x) => safeEq(x.hash, h));
+      if (d) { d.lastSeenAt = new Date(now()).toISOString(); return publicDevice(d); }
+    }
+    return null;
   }
 
   function revokeAll() {
     const n = devices.length;
+    save([]);
     devices = [];
     pending = null;
-    save();
     log('已撤销全部手机配对（' + n + ' 台）');
     return n;
+  }
+
+  /** 撤销一台；返回是否找到。 */
+  function revoke(id) {
+    const next = devices.filter((d) => d.id !== String(id || ''));
+    if (next.length === devices.length) return false;
+    save(next);
+    devices = next;
+    log('已撤销手机：' + id);
+    return true;
   }
 
   function view() {
     return {
       devices: devices.map(publicDevice),
       pendingCode: pending && now() <= pending.expiresAt
-        ? { expiresAt: new Date(pending.expiresAt).toISOString(), attemptsLeft: PAIR_MAX_ATTEMPTS - pending.attempts }
+        ? { expiresAt: new Date(pending.expiresAt).toISOString(), attemptsLeft: PAIR_MAX_ATTEMPTS_TOTAL - pending.total }
         : null,
     };
   }
 
-  return { newCode, redeem, verify, revokeAll, view, file };
+  return { newCode, redeem, verify, revoke, revokeAll, view, file };
 }
