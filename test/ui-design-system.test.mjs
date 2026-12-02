@@ -17,6 +17,7 @@ const ALL_PAGES = [
   'vital.html',
   'echo.html',
   'events.html',
+  'plugins.html',
   'settings.html',
   'setup.html',
   'pairing.html',

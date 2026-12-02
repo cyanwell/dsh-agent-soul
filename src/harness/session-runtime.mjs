@@ -1,0 +1,785 @@
+// 多会话并行与 Steer / Abort 编排器 —— AgentSoul 原生 Harness 运行态引擎
+//
+// ★ 核心能力：
+//   1. activeTurns (Map<sessionId, TurnState>)：追踪全部活跃并发会话回合；
+//   2. steer(sessionId, text)：长回合中途实时注入纠偏指令队列（下一步自动注入模型），
+//      非运行中会话挂入待办队列，下次启动回合时自动消费；
+//   3. abort(sessionId, reason)：通过 AbortController 优雅中止运行中回合、阻断后续工具调用、
+//      并持久化记录中止帧（FRAME.EVENT / kind='harness-abort'）；
+//   4. spawnSubtask / listSubtasks：父子会话委派树追踪（running / done / aborted / failed）、
+//      耗时、摘要与递归深度保护；
+//   5. view()：供控制面板与 /api/harness/status 实时观测。
+
+import crypto from 'node:crypto';
+import { FRAME } from '../session/frame.mjs';
+
+const MAX_SUBTASK_DEPTH = 4;
+const MAX_SUMMARY_CHARS = 2000;
+const MAX_SUBTASKS_RETAINED = 200;
+
+function makeId(prefix) {
+  return prefix + '_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
+}
+
+function safeAppendFrame(store, sessionId, type, payload) {
+  if (!store || typeof store.append !== 'function' || !sessionId) return null;
+  try {
+    return store.append(sessionId, type, payload);
+  } catch {
+    return null;
+  }
+}
+
+function wrapToolsForTurn(baseTools, turnState) {
+  if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
+  return {
+    get tools() { return baseTools.tools; },
+    specs(scope) {
+      return typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
+    },
+    execute(name, args, ctx = {}) {
+      if (turnState.abortController.signal.aborted) {
+        return Promise.resolve({
+          ok: false,
+          aborted: true,
+          error: '回合已中止（' + (turnState.abortReason || 'aborted') + '），取消工具调用: ' + name,
+        });
+      }
+      return baseTools.execute(name, args, {
+        ...ctx,
+        sessionId: ctx.sessionId || turnState.sessionId,
+        turnId: turnState.turnId,
+        signal: turnState.abortController.signal,
+      });
+    },
+  };
+}
+
+/**
+ * 创建 AgentSoul 原生 Harness 多会话编排运行态。
+ *
+ * @param {object} [opts]
+ * @param {object} [opts.store]   SessionStore 实例
+ * @param {object} [opts.loop]    AgentLoop 实例（提供 turn(sessionId, onEvent, turnOpts)）
+ * @param {object} [opts.tools]   ToolRegistry 实例
+ * @param {object} [opts.mcpHub]  McpClientHub 实例（可选，供 view() 汇总状态）
+ * @param {Function} [opts.log]   日志回调
+ * @param {number} [opts.maxSubtaskDepth=4] 最大子任务嵌套深度
+ */
+export function createHarnessRuntime({
+  store = null,
+  loop = null,
+  tools = null,
+  mcpHub = null,
+  log = () => {},
+  maxSubtaskDepth = MAX_SUBTASK_DEPTH,
+} = {}) {
+  const logger = typeof log === 'function' ? log : () => {};
+
+  /** @type {Map<string, object>} sessionId -> TurnState */
+  const activeTurns = new Map();
+  /** @type {Map<string, Array<object>>} sessionId -> 待办 steer 队列（空闲会话） */
+  const pendingSteers = new Map();
+  /** @type {Map<string, object>} subtaskId -> SubtaskRecord */
+  const subtasks = new Map();
+  /** @type {Map<string, string>} childSessionId -> subtaskId */
+  const subtaskBySession = new Map();
+  /** @type {Map<string, Set<string>>} parentSessionId -> Set<subtaskId> */
+  const childrenByParent = new Map();
+
+  const stats = {
+    totalTurns: 0,
+    completedTurns: 0,
+    abortedTurns: 0,
+    failedTurns: 0,
+    totalSteers: 0,
+    totalSubtasks: 0,
+  };
+
+  function pruneOldSubtasks() {
+    if (subtasks.size <= MAX_SUBTASKS_RETAINED) return;
+    const finished = [...subtasks.values()]
+      .filter((s) => s.status !== 'running')
+      .sort((a, b) => (a.finishedAtMs || a.createdAtMs) - (b.finishedAtMs || b.createdAtMs));
+    while (subtasks.size > MAX_SUBTASKS_RETAINED && finished.length) {
+      const oldest = finished.shift();
+      subtasks.delete(oldest.id);
+      if (subtaskBySession.get(oldest.sessionId) === oldest.id) {
+        subtaskBySession.delete(oldest.sessionId);
+      }
+      const set = childrenByParent.get(oldest.parentSessionId);
+      if (set) {
+        set.delete(oldest.id);
+        if (!set.size) childrenByParent.delete(oldest.parentSessionId);
+      }
+    }
+  }
+
+  function writeAbortFrameOnce(turnState, reason) {
+    if (!turnState || turnState.abortFrameWritten) return;
+    turnState.abortFrameWritten = true;
+    safeAppendFrame(store, turnState.sessionId, FRAME.EVENT, {
+      kind: 'harness-abort',
+      turnId: turnState.turnId,
+      reason: String(reason || 'aborted'),
+      step: turnState.step,
+      abortedAt: new Date().toISOString(),
+    });
+  }
+
+  function consumeSteersFromTurn(turnState) {
+    if (!turnState || !turnState.steerQueue.length) return [];
+    const batch = turnState.steerQueue.splice(0);
+    const appliedAt = new Date().toISOString();
+    for (const item of batch) {
+      const applied = { ...item, appliedAt, appliedAtStep: turnState.step + 1 };
+      turnState.appliedSteers.push(applied);
+      safeAppendFrame(store, turnState.sessionId, FRAME.EVENT, {
+        kind: 'harness-steer-applied',
+        turnId: turnState.turnId,
+        steerId: item.id,
+        step: applied.appliedAtStep,
+        at: appliedAt,
+      });
+    }
+    turnState.updatedAt = Date.now();
+    return batch;
+  }
+
+  /**
+   * 显式消费某会话的待注入 steer 队列。
+   * 若会话正在运行则从活跃回合队列取；否则从待办队列取。
+   */
+  function consumeSteers(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return [];
+    const active = activeTurns.get(sid);
+    if (active) return consumeSteersFromTurn(active);
+    const queued = pendingSteers.get(sid);
+    if (!queued || !queued.length) return [];
+    pendingSteers.delete(sid);
+    return queued;
+  }
+
+  /**
+   * 在长回合执行中途实时注入纠偏指令；若会话当前空闲则挂入待办队列。
+   */
+  function steer(sessionId, text, meta = {}) {
+    const sid = String(sessionId || '').trim();
+    const content = String(text == null ? '' : text).trim();
+    if (!sid) return { ok: false, error: 'steer 需要非空 sessionId' };
+    if (!content) return { ok: false, error: 'steer 需要非空指令内容 text' };
+
+    const item = {
+      id: makeId('steer'),
+      sessionId: sid,
+      text: content,
+      source: meta && meta.source ? String(meta.source) : 'runtime',
+      at: new Date().toISOString(),
+      atMs: Date.now(),
+    };
+    stats.totalSteers++;
+
+    const active = activeTurns.get(sid);
+    if (active && active.status === 'running') {
+      active.steerQueue.push(item);
+      active.updatedAt = Date.now();
+      safeAppendFrame(store, sid, FRAME.EVENT, {
+        kind: 'harness-steer-queued',
+        turnId: active.turnId,
+        steerId: item.id,
+        mode: 'injected',
+        at: item.at,
+      });
+      if (typeof active.onSteer === 'function') {
+        try { active.onSteer(item); } catch { /* ignore */ }
+      }
+      logger('[harness-runtime] steer 已注入活跃会话 ' + sid.slice(0, 16) + '（queue=' + active.steerQueue.length + '）');
+      return {
+        ok: true,
+        mode: 'injected',
+        sessionId: sid,
+        turnId: active.turnId,
+        steerId: item.id,
+        queueDepth: active.steerQueue.length,
+      };
+    }
+
+    let q = pendingSteers.get(sid);
+    if (!q) {
+      q = [];
+      pendingSteers.set(sid, q);
+    }
+    q.push(item);
+    safeAppendFrame(store, sid, FRAME.EVENT, {
+      kind: 'harness-steer-pending',
+      steerId: item.id,
+      mode: 'queued',
+      at: item.at,
+    });
+    logger('[harness-runtime] steer 已挂入待办队列 ' + sid.slice(0, 16) + '（queue=' + q.length + '）');
+    return {
+      ok: true,
+      mode: 'queued',
+      sessionId: sid,
+      steerId: item.id,
+      queueDepth: q.length,
+    };
+  }
+
+  /**
+   * 通过 AbortController 优雅中止正在运行的回合，并记录中止帧。
+   */
+  function abort(sessionId, reason = 'user_aborted', opts = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, active: false, error: 'abort 需要非空 sessionId' };
+
+    const active = activeTurns.get(sid);
+    if (!active) {
+      return { ok: false, active: false, aborted: false, sessionId: sid, reason: 'no_active_turn' };
+    }
+
+    const why = String(reason || 'user_aborted');
+    if (active.status === 'running') {
+      active.status = 'aborting';
+      active.abortReason = why;
+      active.updatedAt = Date.now();
+      writeAbortFrameOnce(active, why);
+      try { active.abortController.abort(why); } catch { /* ignore */ }
+    }
+
+    const cascaded = [];
+    if (opts && opts.cascade === true) {
+      const childIds = childrenByParent.get(sid);
+      if (childIds) {
+        for (const subId of childIds) {
+          const rec = subtasks.get(subId);
+          if (rec && rec.status === 'running') {
+            const cr = abort(rec.sessionId, 'parent_aborted:' + why, { cascade: true });
+            if (cr.aborted) cascaded.push(rec.sessionId);
+          }
+        }
+      }
+    }
+
+    logger('[harness-runtime] 中止会话 ' + sid.slice(0, 16) + '（reason=' + why + '）');
+    return {
+      ok: true,
+      active: true,
+      aborted: true,
+      sessionId: sid,
+      turnId: active.turnId,
+      reason: why,
+      ...(cascaded.length ? { cascaded } : {}),
+    };
+  }
+
+  /**
+   * 编排运行一个会话回合（支持多会话并发、实时 steer 注入与 AbortController 中止）。
+   */
+  async function runTurn(sessionId, input = null, opts = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) throw new Error('runTurn 需要非空 sessionId');
+    if (!loop || typeof loop.turn !== 'function') {
+      throw new Error('HarnessRuntime 未绑定有效的 loop 实例');
+    }
+    if (activeTurns.has(sid)) {
+      return {
+        ok: false,
+        busy: true,
+        sessionId: sid,
+        error: '该会话已有正在运行的回合（可调用 steer 注入指令或 abort 中止）',
+      };
+    }
+
+    if (typeof input === 'string' && input.trim()) {
+      safeAppendFrame(store, sid, FRAME.USER, { text: input });
+    }
+
+    const turnId = makeId('turn');
+    const abortController = new AbortController();
+    const initialSteers = pendingSteers.has(sid) ? pendingSteers.get(sid).splice(0) : [];
+    pendingSteers.delete(sid);
+
+    const turnState = {
+      turnId,
+      sessionId: sid,
+      parentSessionId: opts && opts.parentSessionId ? String(opts.parentSessionId) : null,
+      subtaskId: opts && opts.subtaskId ? String(opts.subtaskId) : null,
+      status: 'running',
+      startedAt: Date.now(),
+      startedAtIso: new Date().toISOString(),
+      updatedAt: Date.now(),
+      step: 0,
+      abortController,
+      abortReason: null,
+      abortFrameWritten: false,
+      steerQueue: initialSteers,
+      appliedSteers: [],
+      eventsCount: 0,
+      lastEventKind: null,
+      onSteer: typeof opts?.onSteer === 'function' ? opts.onSteer : null,
+    };
+
+    activeTurns.set(sid, turnState);
+    stats.totalTurns++;
+
+    const emitUserEvent = (ev) => {
+      turnState.eventsCount++;
+      turnState.updatedAt = Date.now();
+      if (ev && ev.kind) turnState.lastEventKind = String(ev.kind);
+      if (ev && Number.isFinite(ev.step)) turnState.step = ev.step;
+      if (typeof opts?.onEvent === 'function') {
+        try { opts.onEvent(ev); } catch { /* 不让观测回调中断回合 */ }
+      }
+    };
+
+    const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState);
+    const baseSystemContext = opts ? opts.systemContext : null;
+
+    const dynamicSystemContext = async () => {
+      turnState.step = Math.max(turnState.step + 1, 1);
+      turnState.updatedAt = Date.now();
+      const parts = [];
+      if (typeof baseSystemContext === 'function') {
+        const base = await Promise.resolve(baseSystemContext()).catch(() => '');
+        if (base) parts.push(String(base));
+      } else if (typeof baseSystemContext === 'string' && baseSystemContext.trim()) {
+        parts.push(baseSystemContext.trim());
+      }
+
+      const drained = consumeSteersFromTurn(turnState);
+      if (drained.length) {
+        const lines = drained.map((s, idx) => (idx + 1) + '. ' + s.text);
+        parts.push('===== 实时纠偏指令（Steer） =====\n' + lines.join('\n'));
+        emitUserEvent({ kind: 'steer_applied', sessionId: sid, turnId, count: drained.length });
+      }
+      return parts.join('\n\n');
+    };
+
+    const turnOpts = {
+      ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+      tools: activeTools,
+      signal: abortController.signal,
+      llmCall: {
+        ...(opts && opts.llmCall ? opts.llmCall : {}),
+        signal: abortController.signal,
+      },
+      systemContext: dynamicSystemContext,
+      drainSteers: () => consumeSteersFromTurn(turnState),
+      peekSteers: () => turnState.steerQueue.slice(),
+      harness: {
+        turnId,
+        sessionId: sid,
+        signal: abortController.signal,
+        drainSteers: () => consumeSteersFromTurn(turnState),
+        peekSteers: () => turnState.steerQueue.slice(),
+      },
+    };
+
+    let timeoutTimer = null;
+    if (Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0) {
+      timeoutTimer = setTimeout(() => {
+        abort(sid, 'turn_timeout:' + Number(opts.timeoutMs) + 'ms');
+      }, Number(opts.timeoutMs));
+      if (timeoutTimer.unref) timeoutTimer.unref();
+    }
+
+    let onAbortListener = null;
+    const abortRace = new Promise((resolve) => {
+      const done = () => resolve({ __aborted: true, reason: turnState.abortReason || String(abortController.signal.reason || 'aborted') });
+      if (abortController.signal.aborted) { done(); return; }
+      onAbortListener = done;
+      abortController.signal.addEventListener('abort', done, { once: true });
+    });
+
+    const loopPromise = Promise.resolve().then(() => loop.turn(sid, emitUserEvent, turnOpts));
+    // 防止在 abort 抢先返回后底层迟到 reject 引发 UnhandledPromiseRejection
+    loopPromise.catch(() => {});
+
+    try {
+      const outcome = await Promise.race([
+        loopPromise.then((res) => ({ __aborted: false, res })),
+        abortRace,
+      ]);
+
+      const durationMs = Date.now() - turnState.startedAt;
+
+      if (outcome.__aborted || abortController.signal.aborted) {
+        const why = turnState.abortReason || outcome.reason || 'aborted';
+        turnState.status = 'aborted';
+        writeAbortFrameOnce(turnState, why);
+        stats.abortedTurns++;
+        emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, reason: why });
+        return {
+          ok: false,
+          aborted: true,
+          reason: why,
+          sessionId: sid,
+          turnId,
+          steps: turnState.step,
+          durationMs,
+          appliedSteers: turnState.appliedSteers.slice(),
+        };
+      }
+
+      const res = outcome.res || {};
+      if (res.error) {
+        turnState.status = 'failed';
+        stats.failedTurns++;
+        return {
+          ok: false,
+          aborted: false,
+          sessionId: sid,
+          turnId,
+          text: String(res.text || ''),
+          steps: Number(res.steps) || turnState.step,
+          durationMs,
+          error: String(res.error),
+          appliedSteers: turnState.appliedSteers.slice(),
+        };
+      }
+
+      turnState.status = 'done';
+      stats.completedTurns++;
+      return {
+        ok: true,
+        aborted: false,
+        sessionId: sid,
+        turnId,
+        text: String(res.text || ''),
+        steps: Number(res.steps) || turnState.step,
+        durationMs,
+        appliedSteers: turnState.appliedSteers.slice(),
+        ...(res.huanqiBreak ? { huanqiBreak: res.huanqiBreak } : {}),
+      };
+    } catch (err) {
+      const durationMs = Date.now() - turnState.startedAt;
+      if (abortController.signal.aborted) {
+        const why = turnState.abortReason || String(abortController.signal.reason || 'aborted');
+        turnState.status = 'aborted';
+        writeAbortFrameOnce(turnState, why);
+        stats.abortedTurns++;
+        emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, reason: why });
+        return {
+          ok: false,
+          aborted: true,
+          reason: why,
+          sessionId: sid,
+          turnId,
+          steps: turnState.step,
+          durationMs,
+          appliedSteers: turnState.appliedSteers.slice(),
+        };
+      }
+      const msg = String((err && err.message) || err || '回合执行异常');
+      turnState.status = 'failed';
+      stats.failedTurns++;
+      safeAppendFrame(store, sid, FRAME.ERROR, { message: msg });
+      emitUserEvent({ kind: 'error', sessionId: sid, turnId, message: msg });
+      return {
+        ok: false,
+        aborted: false,
+        sessionId: sid,
+        turnId,
+        steps: turnState.step,
+        durationMs,
+        error: msg,
+        appliedSteers: turnState.appliedSteers.slice(),
+      };
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (onAbortListener) {
+        try { abortController.signal.removeEventListener('abort', onAbortListener); } catch { /* ignore */ }
+      }
+      if (activeTurns.get(sid) === turnState) {
+        activeTurns.delete(sid);
+      }
+    }
+  }
+
+  function computeDepth(parentSessionId) {
+    let depth = 0;
+    let cur = parentSessionId ? String(parentSessionId) : '';
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const subId = subtaskBySession.get(cur);
+      if (!subId) break;
+      const rec = subtasks.get(subId);
+      if (!rec) break;
+      depth++;
+      cur = rec.parentSessionId || '';
+    }
+    return depth;
+  }
+
+  function snapshotSubtask(rec) {
+    return {
+      id: rec.id,
+      parentSessionId: rec.parentSessionId,
+      sessionId: rec.sessionId,
+      depth: rec.depth,
+      task: rec.task,
+      status: rec.status,
+      createdAt: rec.createdAt,
+      startedAt: rec.startedAt,
+      finishedAt: rec.finishedAt,
+      durationMs: rec.status === 'running' ? (Date.now() - rec.startedAtMs) : rec.durationMs,
+      steps: rec.steps,
+      summary: rec.summary,
+      error: rec.error,
+      abortReason: rec.abortReason,
+    };
+  }
+
+  /**
+   * 派生独立子会话任务并纳入父子委派树追踪。
+   */
+  function spawnSubtask({
+    parentSessionId = 'root',
+    task,
+    brief = '',
+    sessionId = null,
+    background = false,
+    onEvent = null,
+    timeoutMs = 0,
+    cwd = process.cwd(),
+    systemContext = '',
+    llmCall = null,
+  } = {}) {
+    const taskText = String(task || '').trim();
+    if (!taskText) throw new Error('spawnSubtask 需要非空 task');
+    const parentSid = String(parentSessionId || 'root').trim();
+    const depth = computeDepth(parentSid) + 1;
+    if (depth > maxSubtaskDepth) {
+      throw new Error('子会话委派嵌套超过深度上限 ' + maxSubtaskDepth + '（防止无限递归）');
+    }
+
+    let childSid;
+    if (store && typeof store.create === 'function') {
+      const header = store.create(cwd, null, sessionId ? { id: String(sessionId) } : undefined);
+      childSid = header && header.id ? String(header.id) : makeId('sub');
+    } else {
+      childSid = sessionId ? String(sessionId) : makeId('sub');
+    }
+
+    const subtaskId = makeId('subtask');
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const briefText = String(brief || '').trim();
+    const promptText = (briefText ? '【背景 / 约束】\n' + briefText + '\n\n【子任务】\n' : '') + taskText;
+
+    safeAppendFrame(store, childSid, FRAME.EVENT, {
+      kind: 'subtask-spawn',
+      subtaskId,
+      parentSessionId: parentSid,
+      depth,
+      at: nowIso,
+    });
+    safeAppendFrame(store, childSid, FRAME.USER, { text: promptText });
+
+    const rec = {
+      id: subtaskId,
+      parentSessionId: parentSid,
+      sessionId: childSid,
+      depth,
+      task: taskText.slice(0, 240),
+      status: 'running',
+      createdAt: nowIso,
+      createdAtMs: nowMs,
+      startedAt: nowIso,
+      startedAtMs: nowMs,
+      finishedAt: null,
+      finishedAtMs: null,
+      durationMs: null,
+      steps: 0,
+      summary: null,
+      error: null,
+      abortReason: null,
+    };
+
+    subtasks.set(subtaskId, rec);
+    subtaskBySession.set(childSid, subtaskId);
+    if (!childrenByParent.has(parentSid)) childrenByParent.set(parentSid, new Set());
+    childrenByParent.get(parentSid).add(subtaskId);
+    stats.totalSubtasks++;
+
+    const execPromise = runTurn(childSid, null, {
+      parentSessionId: parentSid,
+      subtaskId,
+      onEvent,
+      timeoutMs,
+      systemContext,
+      llmCall,
+    }).then((turnRes) => {
+      const endMs = Date.now();
+      rec.finishedAtMs = endMs;
+      rec.finishedAt = new Date(endMs).toISOString();
+      rec.durationMs = endMs - rec.startedAtMs;
+      rec.steps = Number(turnRes && turnRes.steps) || 0;
+
+      if (turnRes && turnRes.aborted) {
+        rec.status = 'aborted';
+        rec.abortReason = turnRes.reason || 'aborted';
+      } else if (turnRes && turnRes.ok) {
+        rec.status = 'done';
+        const txt = String(turnRes.text || '');
+        rec.summary = txt.length > MAX_SUMMARY_CHARS
+          ? txt.slice(0, MAX_SUMMARY_CHARS) + '…'
+          : txt;
+      } else {
+        rec.status = 'failed';
+        rec.error = String((turnRes && turnRes.error) || '子任务执行失败').slice(0, 300);
+      }
+
+      safeAppendFrame(store, parentSid, FRAME.EVENT, {
+        kind: 'subtask-finish',
+        subtaskId,
+        childSessionId: childSid,
+        status: rec.status,
+        durationMs: rec.durationMs,
+        at: rec.finishedAt,
+      });
+
+      pruneOldSubtasks();
+      return {
+        ok: rec.status === 'done',
+        aborted: rec.status === 'aborted',
+        ...snapshotSubtask(rec),
+      };
+    });
+
+    if (background === true) {
+      return {
+        ok: true,
+        subtaskId,
+        sessionId: childSid,
+        parentSessionId: parentSid,
+        depth,
+        status: 'running',
+        promise: execPromise,
+      };
+    }
+
+    return execPromise;
+  }
+
+  function buildSubtaskTree(parentSid) {
+    const ids = childrenByParent.get(parentSid);
+    if (!ids || !ids.size) return [];
+    const nodes = [];
+    for (const id of ids) {
+      const rec = subtasks.get(id);
+      if (!rec) continue;
+      nodes.push({
+        ...snapshotSubtask(rec),
+        children: buildSubtaskTree(rec.sessionId),
+      });
+    }
+    return nodes;
+  }
+
+  function listSubtasks({ parentSessionId = null, status = null, includeTree = false } = {}) {
+    let items = [...subtasks.values()];
+    if (parentSessionId) {
+      const want = String(parentSessionId);
+      items = items.filter((r) => r.parentSessionId === want);
+    }
+    if (status) {
+      const st = String(status);
+      items = items.filter((r) => r.status === st);
+    }
+    items.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    const list = items.map(snapshotSubtask);
+
+    if (!includeTree) return list;
+
+    const roots = parentSessionId
+      ? buildSubtaskTree(String(parentSessionId))
+      : [...childrenByParent.keys()]
+        .filter((pid) => !subtaskBySession.has(pid))
+        .flatMap((pid) => buildSubtaskTree(pid));
+
+    return { items: list, tree: roots };
+  }
+
+  function getSubtask(idOrSessionId) {
+    const key = String(idOrSessionId || '').trim();
+    if (!key) return null;
+    const direct = subtasks.get(key);
+    if (direct) return snapshotSubtask(direct);
+    const bySid = subtaskBySession.get(key);
+    return bySid && subtasks.has(bySid) ? snapshotSubtask(subtasks.get(bySid)) : null;
+  }
+
+  function view() {
+    const now = Date.now();
+    const activeList = [...activeTurns.values()].map((t) => ({
+      turnId: t.turnId,
+      sessionId: t.sessionId,
+      parentSessionId: t.parentSessionId,
+      subtaskId: t.subtaskId,
+      status: t.status,
+      startedAt: t.startedAtIso,
+      elapsedMs: now - t.startedAt,
+      step: t.step,
+      pendingSteersCount: t.steerQueue.length,
+      appliedSteersCount: t.appliedSteers.length,
+      eventsCount: t.eventsCount,
+      lastEventKind: t.lastEventKind,
+    }));
+
+    const subSummary = { total: subtasks.size, running: 0, done: 0, aborted: 0, failed: 0 };
+    for (const r of subtasks.values()) {
+      if (Object.prototype.hasOwnProperty.call(subSummary, r.status)) {
+        subSummary[r.status]++;
+      }
+    }
+
+    const recentSubtasks = listSubtasks().slice(0, 50);
+
+    return {
+      ok: true,
+      activeCount: activeList.length,
+      activeTurns: activeList,
+      pendingSteerSessions: [...pendingSteers.entries()].map(([sid, q]) => ({
+        sessionId: sid,
+        queueDepth: q.length,
+      })),
+      subtasks: {
+        ...subSummary,
+        recent: recentSubtasks,
+      },
+      mcp: mcpHub && typeof mcpHub.view === 'function' ? mcpHub.view() : null,
+      toolCount: tools && tools.tools ? tools.tools.size : 0,
+      stats: { ...stats },
+    };
+  }
+
+  function dispose(reason = 'runtime_shutdown') {
+    const ids = [...activeTurns.keys()];
+    for (const sid of ids) {
+      abort(sid, reason);
+    }
+    pendingSteers.clear();
+    return { ok: true, abortedCount: ids.length };
+  }
+
+  return {
+    activeTurns,
+    runTurn,
+    steer,
+    consumeSteers,
+    abort,
+    spawnSubtask,
+    listSubtasks,
+    getSubtask,
+    view,
+    dispose,
+  };
+}
+
+export default {
+  createHarnessRuntime,
+};

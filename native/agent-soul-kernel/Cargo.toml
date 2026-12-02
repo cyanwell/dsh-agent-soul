@@ -1,11 +1,17 @@
 [package]
 name = "agent-soul-kernel"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Agent Soul v4 native Rust kernel for fast session indexing, search, diagnose, overview and scanning"
+description = "Agent Soul v4 native Rust kernel for fast session indexing, search, diagnose, overview, peer probe and DSH turbo proxy"
 
 [dependencies]
 axum = "0.8.9"
+bytes = "1.12.2"
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "http1"] }
 memchr = "2.8.3"
 parking_lot = "0.12.5"
 serde = { version = "1.0.229", features = ["derive"] }

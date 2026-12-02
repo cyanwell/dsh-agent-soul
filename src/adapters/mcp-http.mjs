@@ -15,7 +15,7 @@
 import http from 'node:http';
 import nodePath from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TOOLS, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
+import { TOOLS, getAllTools, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection, MANIFEST_ID } from '../security/write-manifest.mjs';
 
 export function createMcpHttpHandler({ path = '/mcp' } = {}) {
@@ -29,7 +29,7 @@ export function createMcpHttpHandler({ path = '/mcp' } = {}) {
         server: SERVER_INFO.name,
         version: SERVER_INFO.version,
         transport: 'http',
-        tools: TOOLS.map(t => t.name),
+        tools: getAllTools().map(t => t.name),
         // ★ 2026-11-10（G2a）：把**姿态**摆出来，别让人靠试才知道能不能写。
         readonly: readonlyEnabled(),
         writeManifest: MANIFEST_ID,
@@ -77,7 +77,7 @@ export async function handleRpc(msg) {
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
 
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: TOOLS.map(t => ({
+    return { jsonrpc: '2.0', id, result: { tools: getAllTools().map(t => ({
       name: t.name, description: t.description, inputSchema: t.inputSchema,
     })) } };
   }
@@ -95,7 +95,7 @@ export async function handleRpc(msg) {
     //   ③ 其余（非只读模式）→ 原样 callTool，生产默认行为不变。
     // ★ 先分「根本没有这个工具」和「有这个工具但不许写」—— 与 stdio 腿同一条规矩：
     //   打错一个名字却拿到「只读拒绝」，人会去查只读模式而不是查拼写。
-    if (!TOOLS.some((t) => t.name === name)) {
+    if (!getAllTools().some((t) => t.name === name)) {
       return { jsonrpc: '2.0', id, error: { code: -32601, message: '没有这个工具: ' + name } };
     }
 

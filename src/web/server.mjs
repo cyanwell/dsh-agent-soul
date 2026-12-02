@@ -764,7 +764,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null }) {
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -1043,6 +1043,7 @@ const PAGE_OF = {
         '/waker': 'waker.html',
         '/vital': 'vital.html',
         '/events': 'events.html',
+        '/plugins': 'plugins.html',
         '/setup': 'setup.html',
         '/pairing': 'pairing.html',
         '/ask': 'ask.html',
@@ -1263,6 +1264,9 @@ const PAGE_OF = {
           },
           model: config.llm.model,
           kernel: kernel && typeof kernel.status === 'function' ? kernel.status() : null,
+          plugins: pluginHost && typeof pluginHost.view === 'function' ? (() => { try { return pluginHost.view().summary; } catch { return null; } })() : null,
+          federation: federationMesh && typeof federationMesh.listPeers === 'function' ? (() => { try { const ps = federationMesh.listPeers(); return { peers: ps.length, online: ps.filter((x) => x.status === 'online').length }; } catch { return null; } })() : null,
+          harness: harnessRuntime && typeof harnessRuntime.view === 'function' ? (() => { try { const hv = harnessRuntime.view(); return { activeTurns: (hv.activeTurns || []).length, subtasks: (hv.subtasks || []).length }; } catch { return null; } })() : null,
           tools: tools.tools.size,
           persona: pr ? { used: pr.used, budget: pr.budget, dropped: pr.dropped } : null,
           events: { rules: sched ? sched.rules.length : 0, ticks: sched ? sched.stats().ticks : 0 },
@@ -1849,6 +1853,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           port: config.port,
           kernel: kStat,
           aurabot: typeof aurabotStatus === 'function' ? aurabotStatus() : null,
+          plugins: pluginHost && typeof pluginHost.view === 'function' ? (() => { try { return pluginHost.view().summary; } catch { return null; } })() : null,
+          federation: federationMesh && typeof federationMesh.listPeers === 'function' ? (() => { try { const ps = federationMesh.listPeers(); return { peers: ps.length, online: ps.filter((x) => x.status === 'online').length }; } catch { return null; } })() : null,
+          dshTurbo: dshTurbo && typeof dshTurbo.isAvailable === 'function' ? { kernelReady: dshTurbo.isAvailable() } : null,
           llmReady: loop.llm.ready(),
           ...llmUsability(loop.llm),
           model: config.llm.model,

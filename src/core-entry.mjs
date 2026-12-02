@@ -97,7 +97,20 @@ import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
 //   适配层把 cordis 的 ctx 换成我们的（9 个能力），57 个 route 就全注册了。
 import { mountAurabot, handleAurabotApi, handleAurabotStatic, formatAurabotStatus } from './aurabot/adapter/mount.mjs';
 import { createKernelClient } from './native/kernel-client.mjs';
+import { createDshTurboController } from './native/dsh-turbo.mjs';
+import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
+import { createPluginHost } from './kernel/plugin-host.mjs';
+import { isPluginsPath, handlePluginsApi, hasPluginRoute, dispatchPluginRoute, bindPluginHost } from './kernel/plugins-http.mjs';
+import { createBuiltinPluginDescriptors } from './plugins/index.mjs';
+import { registerCoderTools } from './harness/coder-tools.mjs';
+import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
+import { createHarnessRuntime } from './harness/session-runtime.mjs';
+import { isHarnessPath, handleHarnessApi } from './harness/http.mjs';
+import { createDshHarnessPlugin } from './plugins/dsh-harness-plugin.mjs';
+import { createPeerWatchdogPlugin } from './plugins/peer-watchdog-plugin.mjs';
+import { createFederationMesh } from './federation/mesh.mjs';
+import { isFederationPath, handleFederationApi } from './federation/http.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -292,6 +305,26 @@ registerBuiltins(tools, {
   //   ★ 拼接点只有一个（在 deliverPanelNotice 里）。这里**不许**再往通知里拼原文。
   notify: notifyLead,
 });
+
+// ★ v1.4.0：注册原生工业级编程工具 + MCP Client Hub + 多会话并行/Steer/Abort 编排器
+const disposeCoderTools = registerCoderTools(tools, {
+  workspace,
+  log: (m) => { if (!config.quiet) console.log('  [编码工具] ' + m); },
+});
+const mcpClientHub = createMcpClientHub({
+  toolRegistry: tools,
+  config,
+  log: (m) => { if (!config.quiet) console.log('  [MCP-Hub] ' + m); },
+});
+const harnessRuntime = createHarnessRuntime({
+  store,
+  loop,
+  tools,
+  mcpHub: mcpClientHub,
+  log: (m) => { if (!config.quiet) console.log('  [Harness] ' + m); },
+});
+globalThis.__mcpClientHub = mcpClientHub;
+globalThis.__harnessRuntime = harnessRuntime;
 
 // ★ 一个示范守卫：拒绝在工作区外写文件（单调守卫，只否决）
 tools.guard((exec) => {
@@ -1050,10 +1083,94 @@ const indexAutoSync = (managedPreflight || readonlyEnabled()) ? null : createInd
   },
 });
 
+const isSafeReadonlyOrManaged = managedPreflight || readonlyEnabled();
+
+// ★ v1.4.0：跨平台联邦协作总线（Federation Mesh）
+const federationMesh = createFederationMesh({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  control,
+  maxHops: Number(config.federation && config.federation.maxHops) || 3,
+  harnessesProvider: () => getHarnessesOverview({ controlHub: control, config, port: config.port, host: config.host }),
+  onMessage: (env) => {
+    try { bus.emit('federation:message', env).catch(() => {}); } catch {}
+  },
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+globalThis.__federationMesh = federationMesh;
+
+// ★ v1.4.0：微内核热加载插件宿主（一切皆插件：含 DSH 反转外置插件 + 双核互备看护 + 遥测示范）
+const dshHarnessPlugin = createDshHarnessPlugin({
+  control,
+  config,
+  mcpHub: mcpClientHub,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+const peerWatchdogPlugin = createPeerWatchdogPlugin({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  control,
+  config: {
+    ...(config.watchdog || {}),
+    autoHeal: isSafeReadonlyOrManaged ? false : Boolean(config.watchdog && config.watchdog.autoHeal),
+    autoStartTimer: !isSafeReadonlyOrManaged,
+  },
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+const builtinPlugins = createBuiltinPluginDescriptors({
+  includeTelemetry: true,
+  dshHarnessPlugin,
+  peerWatchdogPlugin,
+});
+const pluginHost = createPluginHost({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  userPluginsDir: isSafeReadonlyOrManaged
+    ? null
+    : ((config.plugins && config.plugins.userDir) ? resolvePath(config.plugins.userDir) : null),
+  builtinPlugins,
+  tools,
+  loop,
+  bus,
+  config,
+  control,
+  services: {
+    store,
+    llm,
+    kernel,
+    federationMesh,
+    harnessRuntime,
+    mcpClientHub,
+  },
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+bindPluginHost(pluginHost);
+globalThis.__pluginHost = pluginHost;
+if (!(config.plugins && config.plugins.enabled === false)) {
+  await pluginHost.startAll().catch((e) => {
+    console.log('  [插件] 启动异常（不影响核心服务）：' + String((e && e.message) || e).slice(0, 160));
+  });
+}
+if (!isSafeReadonlyOrManaged && config.mcp && Array.isArray(config.mcp.servers) && config.mcp.servers.length) {
+  mcpClientHub.connectAll().catch(() => {});
+}
+
+const dshTurbo = createDshTurboController({
+  kernel,
+  config,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+globalThis.__dshTurbo = dshTurbo;
+if (!isSafeReadonlyOrManaged && config.dshTurbo && config.dshTurbo.enabled === true && dshTurbo.isAvailable()) {
+  dshTurbo.startProxy({
+    listenPort: Number(config.dshTurbo.listenPort) || 3081,
+    upstreamUrl: config.dshTurbo.upstreamUrl || `http://127.0.0.1:${Number(config.dshTurbo.upstreamPort) || 3080}`,
+    soulUrl: `http://127.0.0.1:${config.port}`,
+  }).catch(() => {});
+}
+
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
+  pluginHost, federationMesh, harnessRuntime, dshTurbo,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
 });
 
@@ -1266,6 +1383,31 @@ server.on('request', (req, res) => {
     }
     if (isAvatarsPath(p0)) {
       Promise.resolve(handleAvatarsApi(req, res, p0, { dataDir: config.dataDir }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (isPluginsPath(p0)) {
+      Promise.resolve(handlePluginsApi(req, res, p0, { pluginHost }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (isFederationPath(p0)) {
+      Promise.resolve(handleFederationApi(req, res, p0, { mesh: federationMesh }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (isHarnessPath(p0)) {
+      Promise.resolve(handleHarnessApi(req, res, p0, { harnessRuntime, mcpHub: mcpClientHub }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (isDshTurboPath(p0)) {
+      Promise.resolve(handleDshTurboApi(req, res, p0, { dshTurbo, kernel, config }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (hasPluginRoute(req, p0, pluginHost)) {
+      Promise.resolve(dispatchPluginRoute(req, res, p0, pluginHost))
         .catch(() => { try { res.destroy(); } catch {} });
       return;
     }
@@ -1775,6 +1917,12 @@ async function shutdown(reason) {
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
   try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
   try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
+  try { await pluginHost.disposeAll(); } catch {}
+  try { await mcpClientHub.disposeAll(); } catch {}
+  try { harnessRuntime.dispose('shutdown'); } catch {}
+  try { disposeCoderTools(); } catch {}
+  try { if (dshTurbo && dshTurbo.isAvailable()) await dshTurbo.stopProxy(1200); } catch {}
+  try { if (dshTurbo) dshTurbo.dispose(); } catch {}
   try { jobManager.killAll('shutdown'); } catch {}
   try { await kernel.stop(); } catch {}
   mark('stopTimers');

@@ -987,6 +987,8 @@
       lastError: '',
       echoAuthority: { loading: false, data: null, error: '' },
       wakerLedger: { loading: false, data: null, error: '' },
+      fedInitialized: false,
+      lastFedMsgId: null,
     };
 
     const stageRoot = document.getElementById('stage-root');
@@ -2330,6 +2332,28 @@
             renderDrawer();
           }
         }),
+        apiGet('/api/federation/messages?limit=5', { timeoutMs: 6000 }).then((r) => {
+          if (r && r.ok !== false && Array.isArray(r.messages) && r.messages.length) {
+            const newest = r.messages[0];
+            if (newest && newest.id) {
+              if (!state.fedInitialized) {
+                state.fedInitialized = true;
+                state.lastFedMsgId = newest.id;
+              } else if (state.lastFedMsgId !== newest.id) {
+                state.lastFedMsgId = newest.id;
+                const from = newest.fromPeer || '外部平台';
+                const topic = newest.title || newest.kind || '';
+                const preview = newest.body || '';
+                if (typeof live2d.triggerFederationButterfly === 'function') {
+                  live2d.triggerFederationButterfly({ from, topic, preview });
+                }
+                toast(`🦋 收到来自 ${from} 的跨平台协作消息${topic ? ' · ' + topic : ''}`, 'info', 4200);
+              }
+            }
+          } else if (r && r.ok !== false && !state.fedInitialized) {
+            state.fedInitialized = true;
+          }
+        }).catch(() => {}),
       ];
 
       await Promise.allSettled(tasks);

@@ -455,6 +455,28 @@ export function createLive2DStage(canvas, opts = {}) {
     onInteract({ zone, x: cx, y: cy });
   }
 
+  function triggerFederationButterfly(info = {}) {
+    const cx = lastDrawRect.valid ? lastDrawRect.x + lastDrawRect.w * 0.5 : width * 0.5;
+    const cy = lastDrawRect.valid ? lastDrawRect.y + lastDrawRect.h * 0.28 : height * 0.36;
+    spawnButterflyBurst(cx, cy, 18);
+    pulseWaves.push({ x: cx, y: cy, r: 8, maxR: Math.min(width, height) * 0.36, life: 0, maxLife: 1.25, rgb: [167, 139, 250] });
+    pulseWaves.push({ x: cx, y: cy, r: 4, maxR: Math.min(width, height) * 0.25, life: -0.14, maxLife: 1.05, rgb: [61, 217, 179] });
+    patVel += (Math.random() > 0.5 ? 1 : -1) * 0.9;
+    bounceVel += 0.72;
+    blinkPhase = 0.001;
+    blinkDur = 0.14;
+    const from = String((info && (info.from || info.fromPeer || info.peer)) || '外部平台').slice(0, 28);
+    const topic = String((info && info.topic) || '').trim().slice(0, 32);
+    const preview = String((info && (info.preview || info.body || info.summary)) || '').trim().slice(0, 44);
+    const msg = topic
+      ? `🦋 收到来自 ${from} 的跨平台协作消息 [${topic}]`
+      : (preview ? `🦋 收到来自 ${from} 的信使：${preview}` : `🦋 收到来自 ${from} 的跨平台协作消息 ✦`);
+    speak(msg, 3800, 'info');
+    if (externalAdapter && typeof externalAdapter.triggerFederationButterfly === 'function') {
+      try { externalAdapter.triggerFederationButterfly(info); } catch {}
+    }
+  }
+
   function handleCanvasClick(ev) {
     if (!lastDrawRect.valid || externalAdapter) return;
     const rect = canvas.getBoundingClientRect();
@@ -1275,6 +1297,7 @@ export function createLive2DStage(canvas, opts = {}) {
     setLayout,
     speak,
     triggerInteraction,
+    triggerFederationButterfly,
     destroy,
     getDiag: () => ({
       running,

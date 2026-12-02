@@ -3674,3 +3674,5 @@ export function startAgentSoulKeeper (cfg) {
   console.log('[agent-soul] 守护已启用 · root=' + root)
   return api
 }
+
+export { createSoulWatchdog, atomicRollbackSoulVersion, inspectSoulVersions, HOST_MUTATION_POLICY as WATCHDOG_HOST_MUTATION_POLICY } from './soul-watchdog.mjs'

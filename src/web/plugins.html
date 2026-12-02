@@ -1,0 +1,1476 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 插件工坊 · 双核自愈 · 联邦星图</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .pg-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .pg-head h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: .01em; }
+  .pg-sub { margin-top: 4px; font-size: 12.5px; color: var(--text-muted); }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .kpi-tile {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    transition: border-color 180ms var(--ease-out), transform 180ms var(--ease-spring);
+  }
+  .kpi-tile:hover {
+    border-color: var(--border-glow);
+    transform: translateY(-1px);
+  }
+  .kpi-num {
+    font-family: var(--font-mono);
+    font-size: 22px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+  }
+  .kpi-num.ok { color: var(--status-ok); }
+  .kpi-num.warn { color: var(--status-warn); }
+  .kpi-num.bad { color: var(--status-bad); }
+  .kpi-num.ice { color: var(--accent-ice); }
+  .kpi-lbl { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+
+  .tab-bar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 4px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 16px;
+    width: fit-content;
+    max-width: 100%;
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 7px 14px;
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 180ms var(--ease-out);
+  }
+  .tab-btn:hover { color: var(--text-primary); background: var(--bg-hover); }
+  .tab-btn.active {
+    color: var(--text-primary);
+    background: linear-gradient(135deg, rgba(118, 169, 250, 0.24), rgba(167, 139, 250, 0.22));
+    box-shadow: inset 0 0 0 1px var(--border-glow);
+  }
+  .tab-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    background: rgba(118, 169, 250, 0.16);
+    color: var(--accent-ice);
+  }
+
+  .tab-panel { display: none; animation: pgFadeUp 220ms var(--ease-out) both; }
+  .tab-panel.active { display: block; }
+  @keyframes pgFadeUp {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(300px, 0.95fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 12px;
+  }
+
+  .plugin-card {
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .plugin-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .plugin-name { font-size: 14.5px; font-weight: 600; color: var(--text-primary); }
+  .plugin-id { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .plugin-desc { font-size: 12.5px; color: var(--text-secondary); line-height: 1.55; }
+  .plugin-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .plugin-tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-hover);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+  .plugin-err {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(248, 113, 113, 0.1);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    color: var(--status-bad);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    word-break: break-word;
+  }
+  .plugin-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .plugin-logs {
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(6, 10, 20, 0.65);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    max-height: 180px;
+    overflow: auto;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+  [data-theme="paper"] .plugin-logs {
+    background: rgba(15, 23, 42, 0.05);
+  }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field.full { grid-column: 1 / -1; }
+  .field label { font-size: 11.5px; color: var(--text-muted); font-weight: 500; }
+  .field input, .field select, .field textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 160ms ease;
+  }
+  .field input:focus, .field select:focus, .field textarea:focus {
+    border-color: var(--accent-ice);
+  }
+  .field textarea { min-height: 76px; resize: vertical; }
+
+  .snap-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: var(--bg-hover);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 8px;
+  }
+  .snap-row:last-child { margin-bottom: 0; }
+
+  /* 双核互备自愈拓扑 */
+  .dualcore-diagram {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 12px;
+    padding: 16px;
+    border-radius: var(--radius-md);
+    background: radial-gradient(circle at 50% 45%, rgba(118, 169, 250, 0.12), transparent 68%), var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 14px;
+  }
+  .core-node {
+    padding: 14px;
+    border-radius: 12px;
+    background: var(--bg-surface-strong);
+    border: 1px solid var(--border-default);
+  }
+  .core-node.ok { border-color: rgba(61, 217, 179, 0.45); box-shadow: 0 0 22px rgba(61, 217, 179, 0.08); }
+  .core-node.warn { border-color: rgba(245, 184, 65, 0.45); }
+  .core-node.bad { border-color: rgba(248, 113, 113, 0.48); }
+  .core-link {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--accent-ice);
+    padding: 0 6px;
+  }
+
+  /* 联邦星图 SVG */
+  .mesh-canvas-wrap {
+    position: relative;
+    width: 100%;
+    height: 360px;
+    border-radius: var(--radius-md);
+    background: radial-gradient(circle at 50% 50%, rgba(118, 169, 250, 0.13), rgba(8, 12, 24, 0.72) 72%);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  [data-theme="paper"] .mesh-canvas-wrap {
+    background: radial-gradient(circle at 50% 50%, rgba(118, 169, 250, 0.14), rgba(240, 244, 252, 0.92) 75%);
+  }
+  .mesh-svg { width: 100%; height: 100%; display: block; }
+  .mesh-node { cursor: pointer; transition: transform 180ms ease; }
+  .mesh-node:hover circle.ring { stroke-width: 2.5; }
+
+  .msg-row {
+    padding: 11px 13px;
+    border-radius: 10px;
+    background: var(--bg-hover);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 8px;
+  }
+  .msg-row:last-child { margin-bottom: 0; }
+  .msg-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .msg-body {
+    margin-top: 6px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.55;
+  }
+
+  .policy-banner {
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: rgba(167, 139, 250, 0.09);
+    border: 1px solid var(--border-violet);
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+  }
+
+  @media (max-width: 960px) {
+    .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .two-col { grid-template-columns: 1fr; }
+    .dualcore-diagram { grid-template-columns: 1fr; text-align: center; }
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .form-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <main class="as-page">
+    <div class="pg-head">
+      <div>
+        <h1>插件工坊 · 双核自愈 · 跨平台联邦</h1>
+        <div class="pg-sub">一切皆热加载插件 · 原生完整 Harness &amp; MCP Client Hub · Soul ⇄ DSH 双核互备 · Rust 极速代理 · 跨平台协作星图</div>
+      </div>
+      <div class="as-row" style="gap:8px;flex-wrap:wrap">
+        <button type="button" class="as-btn as-btn-sm" id="btn-refresh-all">↻ 刷新全量视图</button>
+        <a class="as-btn as-btn-ghost as-btn-sm" href="/">✦ 返回星系 / Live2D</a>
+      </div>
+    </div>
+
+    <!-- 顶部 6 项总览 KPI -->
+    <section class="kpi-grid" aria-label="插件与双核总览">
+      <div class="kpi-tile">
+        <div class="kpi-num ice" id="kpi-plugins-active">—</div>
+        <div class="kpi-lbl">已激活插件 / 总数</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-num" id="kpi-dynamic-caps">—</div>
+        <div class="kpi-lbl">热加载工具 / 路由 / MCP</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-num" id="kpi-mcp-servers">—</div>
+        <div class="kpi-lbl">外部 MCP Server</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-num ok" id="kpi-dualcore-state">—</div>
+        <div class="kpi-lbl">双核互备健康态</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-num" id="kpi-turbo-state">—</div>
+        <div class="kpi-lbl">Rust DSH 极速代理</div>
+      </div>
+      <div class="kpi-tile">
+        <div class="kpi-num ice" id="kpi-fed-peers">—</div>
+        <div class="kpi-lbl">联邦活跃节点 / 消息</div>
+      </div>
+    </section>
+
+    <!-- 四大工作区标签栏 -->
+    <div class="tab-bar" role="tablist" aria-label="功能分区">
+      <button type="button" class="tab-btn active" role="tab" data-tab="workshop" aria-selected="true">
+        🧩 插件工坊 (HMR) <span class="tab-badge" id="badge-workshop">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" data-tab="harness" aria-selected="false">
+        ⚡ 原生 Harness &amp; MCP Hub <span class="tab-badge" id="badge-harness">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" data-tab="dualcore" aria-selected="false">
+        🛡️ 双核自愈 &amp; Rust 代理 <span class="tab-badge" id="badge-dualcore">—</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" data-tab="federation" aria-selected="false">
+        🦋 跨平台联邦星图 <span class="tab-badge" id="badge-federation">0</span>
+      </button>
+    </div>
+
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <!-- Tab 1: 插件工坊（HMR + 脚手架 + 灵魂时光机） -->
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <section class="tab-panel active" id="panel-workshop">
+      <div class="two-col">
+        <div>
+          <div class="as-card" style="padding:14px 16px;margin-bottom:12px">
+            <div class="as-row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <div>
+                <div class="as-h3">已发现插件列表（零重启 ESM 热重载）</div>
+                <div class="as-muted" style="font-size:11.5px;margin-top:2px" id="plugins-dir-hint">正在读取插件宿主目录…</div>
+              </div>
+              <div class="as-row" style="gap:6px;flex-wrap:wrap">
+                <button type="button" class="as-btn as-btn-sm" id="btn-discover-plugins">🔍 扫描用户插件目录</button>
+                <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btn-take-snapshot">📸 拍摄时光机快照</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-grid" id="plugins-list">
+            <div class="as-card plugin-card"><div class="as-muted">正在加载插件清单…</div></div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <!-- 一键生成可热加载插件脚手架 -->
+          <div class="as-card" style="padding:16px">
+            <div class="as-h3" style="margin-bottom:4px">✨ 一键生成可热加载插件</div>
+            <div class="as-muted" style="font-size:11.5px;margin-bottom:12px">
+              在 <code>&lt;dataDir&gt;/plugins/&lt;id&gt;/</code> 自动生成 <code>plugin.json</code> 与 ESM 入口，改完保存即可热重载生效。
+            </div>
+            <form id="form-scaffold" class="form-grid">
+              <div class="field">
+                <label for="sc-id">插件 ID（小写字母/数字/-/_）</label>
+                <input id="sc-id" type="text" placeholder="my-demo-plugin" required pattern="^[a-z0-9][a-z0-9_-]{0,47}$">
+              </div>
+              <div class="field">
+                <label for="sc-template">模板类型</label>
+                <select id="sc-template">
+                  <option value="standard">标准全能（工具 + 路由 + 定时）</option>
+                  <option value="mcp">含只读 MCP 工具模板</option>
+                  <option value="minimal">极简路由模板</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label for="sc-name">显示名称</label>
+                <input id="sc-name" type="text" placeholder="例如：本地提醒助手">
+              </div>
+              <div class="field full">
+                <label for="sc-desc">功能描述</label>
+                <input id="sc-desc" type="text" placeholder="可选：一句话描述此插件提供的能力">
+              </div>
+              <div class="field full" style="flex-direction:row;align-items:center;justify-content:space-between;gap:8px">
+                <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text-secondary)">
+                  <input id="sc-activate" type="checkbox" checked style="width:auto"> 生成后立即热加载激活
+                </label>
+                <button type="submit" class="as-btn as-btn-primary as-btn-sm">🚀 创建插件</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- 灵魂时光机快照 -->
+          <div class="as-card" style="padding:16px">
+            <div class="as-row" style="justify-content:space-between;margin-bottom:10px">
+              <div>
+                <div class="as-h3">⏳ 灵魂时光机快照</div>
+                <div class="as-muted" style="font-size:11.5px">每次启停或手动拍摄自动归档插件状态，支持一键原子回滚</div>
+              </div>
+            </div>
+            <div id="snapshots-list">
+              <div class="as-muted" style="font-size:12px">暂无快照记录</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <!-- Tab 2: 原生 Harness & MCP Client Hub & DSH 外置插件反转 -->
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <section class="tab-panel" id="panel-harness">
+      <div class="two-col">
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <!-- DSH 外置插件反转状态 -->
+          <div class="as-card" style="padding:16px">
+            <div class="as-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+              <div>
+                <div class="as-h3">🔌 DSH 外置执行插件（架构反转）</div>
+                <div class="as-muted" style="font-size:11.5px">DSH 离线时自动进入 standby，AgentSoul 原生编程工具与 MCP Hub 100% 独立运行</div>
+              </div>
+              <span class="as-pill" id="dsh-plugin-pill">检测中…</span>
+            </div>
+            <div id="dsh-plugin-body" class="as-secondary" style="font-size:12.5px;line-height:1.6">正在获取 /api/p/dsh/status …</div>
+          </div>
+
+          <!-- 原生编程工具与并行会话 Steer/Abort -->
+          <div class="as-card" style="padding:16px">
+            <div class="as-row" style="justify-content:space-between;margin-bottom:10px">
+              <div>
+                <div class="as-h3">⚙️ 原生多会话运行态（Steer / Abort / 子任务树）</div>
+                <div class="as-muted" style="font-size:11.5px">内置工业级编程工具：<code>patch_file</code> · <code>grep_files</code> · <code>glob_files</code> · <code>read_file_range</code> · <code>workspace_status</code></div>
+              </div>
+            </div>
+            <div id="harness-runtime-body" class="as-secondary" style="font-size:12.5px">正在读取原生 Harness 状态…</div>
+            <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)">
+              <div class="as-muted" style="font-size:11.5px;margin-bottom:8px">向指定会话实时注入 Steer 纠偏指令或中止运行中回合：</div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="hr-sid">会话 ID</label>
+                  <input id="hr-sid" type="text" placeholder="输入活跃 sessionId">
+                </div>
+                <div class="field">
+                  <label for="hr-steer-text">Steer 纠偏指令</label>
+                  <input id="hr-steer-text" type="text" placeholder="例如：先停下，改为只读审计">
+                </div>
+              </div>
+              <div class="as-row" style="gap:8px;margin-top:8px">
+                <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btn-harness-steer">🧭 注入 Steer</button>
+                <button type="button" class="as-btn as-btn-sm" id="btn-harness-abort" style="color:var(--status-bad)">⏹ 中止该回合 (Abort)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧：外部 MCP Client Hub -->
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="as-card" style="padding:16px">
+            <div class="as-row" style="justify-content:space-between;margin-bottom:10px">
+              <div>
+                <div class="as-h3">🌐 原生 MCP Client Hub</div>
+                <div class="as-muted" style="font-size:11.5px">统一接入外部 <code>stdio</code> / <code>streamable-http</code> MCP Server，命名空间隔离防重名</div>
+              </div>
+            </div>
+            <div id="mcp-servers-list" style="margin-bottom:14px">
+              <div class="as-muted" style="font-size:12px">暂无已挂载外部 MCP Server</div>
+            </div>
+
+            <div style="padding-top:12px;border-top:1px solid var(--border-subtle)">
+              <div class="as-h3" style="font-size:13.5px;margin-bottom:8px">+ 动态挂载外部 MCP Server</div>
+              <form id="form-mcp-add" class="form-grid">
+                <div class="field">
+                  <label for="mcp-id">Server ID</label>
+                  <input id="mcp-id" type="text" placeholder="例如：github-tools" required>
+                </div>
+                <div class="field">
+                  <label for="mcp-transport">传输方式</label>
+                  <select id="mcp-transport">
+                    <option value="http">Streamable HTTP</option>
+                    <option value="stdio">本地子进程 (stdio)</option>
+                  </select>
+                </div>
+                <div class="field full" id="mcp-url-wrap">
+                  <label for="mcp-url">HTTP MCP 端点 URL</label>
+                  <input id="mcp-url" type="text" placeholder="http://127.0.0.1:8080/mcp">
+                </div>
+                <div class="field full" id="mcp-cmd-wrap" hidden>
+                  <label for="mcp-cmd">命令行（可执行文件 + 空格分隔参数）</label>
+                  <input id="mcp-cmd" type="text" placeholder="例如：node ./my-mcp-server.mjs">
+                </div>
+                <div class="field full" style="align-items:flex-end">
+                  <button type="submit" class="as-btn as-btn-primary as-btn-sm">🔌 添加并连接</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <!-- Tab 3: 双核互备自愈 & Rust DSH 极速反向代理 -->
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <section class="tab-panel" id="panel-dualcore">
+      <!-- 双核架构可视化图 -->
+      <div class="dualcore-diagram">
+        <div class="core-node ok" id="dc-soul-node">
+          <div class="as-row" style="justify-content:space-between;margin-bottom:6px">
+            <span style="font-weight:650">🧠 AgentSoul Core (独立进程)</span>
+            <span class="as-pill ok">在线</span>
+          </div>
+          <div class="as-muted" style="font-size:12px" id="dc-soul-meta">微内核 + Rust 原生引擎 + 记忆与联邦中枢</div>
+        </div>
+        <div class="core-link">
+          <span>⇄ MCP Hub / WS Bridge ⇄</span>
+          <span id="dc-link-badge" style="color:var(--status-ok)">双向健康巡检</span>
+        </div>
+        <div class="core-node" id="dc-dsh-node">
+          <div class="as-row" style="justify-content:space-between;margin-bottom:6px">
+            <span style="font-weight:650">⚙️ DSH Harness (独立进程)</span>
+            <span class="as-pill" id="dc-dsh-pill">探测中…</span>
+          </div>
+          <div class="as-muted" style="font-size:12px" id="dc-dsh-meta">对端独立更新 · 挂断可自动隔离并按白名单拉回</div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <!-- 左侧：3 级自愈看护与人工审批提案 -->
+        <div class="as-card" style="padding:16px">
+          <div class="as-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <div>
+              <div class="as-h3">🛡️ 双核互备自愈看护（Peer Watchdog）</div>
+              <div class="as-muted" style="font-size:11.5px">故障快照 → 白名单指数退避拉回（10 分钟最多 3 次熔断）→ 只读补丁提案 / 原子版本回滚</div>
+            </div>
+            <div class="as-row" style="gap:6px">
+              <button type="button" class="as-btn as-btn-sm" id="btn-wd-probe">🩺 立即探测</button>
+              <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btn-wd-heal">🩹 手动拉回</button>
+            </div>
+          </div>
+          <div class="policy-banner" style="margin-bottom:12px">
+            <strong>跨宿主安全红线（HOST_MUTATION_POLICY = read-only-proposal）：</strong>
+            严禁无人值守修改对端源码或配置文件。自愈拉起仅限白名单启动器；超过熔断阈值后自动停拉并生成人工审批修复提案，或由用户一键执行 <code>app/current.txt</code> 原子版本回滚。
+          </div>
+          <div id="watchdog-detail" class="as-secondary" style="font-size:12.5px;line-height:1.6">正在读取看护状态…</div>
+        </div>
+
+        <!-- 右侧：Rust DSH Turbo Proxy 控制台 -->
+        <div class="as-card" style="padding:16px">
+          <div class="as-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <div>
+              <div class="as-h3">🦀 Rust DSH 极速代理（Turbo Proxy）</div>
+              <div class="as-muted" style="font-size:11.5px">零 Electron · ~10MB RSS · 秒开冷启动接管页 + 64MB 静态资源 LRU 缓存 + WS 透明透传</div>
+            </div>
+            <span class="as-pill" id="turbo-pill">未启动</span>
+          </div>
+
+          <div id="turbo-metrics" class="as-secondary" style="font-size:12.5px;margin-bottom:12px;line-height:1.65">
+            正在查询 Rust 原生内核代理状态…
+          </div>
+
+          <div class="form-grid" style="margin-bottom:10px">
+            <div class="field">
+              <label for="tb-listen-port">极速代理监听端口（127.0.0.1）</label>
+              <input id="tb-listen-port" type="number" min="1024" max="65535" value="3081">
+            </div>
+            <div class="field">
+              <label for="tb-upstream-port">上游 DSH 端口（127.0.0.1）</label>
+              <input id="tb-upstream-port" type="number" min="1024" max="65535" value="3080">
+            </div>
+          </div>
+
+          <div class="as-row" style="gap:6px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btn-turbo-start">🚀 启动极速代理</button>
+            <button type="button" class="as-btn as-btn-sm" id="btn-turbo-stop">⏹ 停止代理</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btn-turbo-purge">🧹 清空静态缓存</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btn-turbo-probe">⚡ Rust 原生探活</button>
+          </div>
+          <div id="turbo-probe-out" class="as-muted" style="font-size:11.5px;font-family:var(--font-mono);margin-top:8px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <!-- Tab 4: 跨平台联邦协作星图（Federation Mesh） -->
+    <!-- ══════════════════════════════════════════════════════════════════════ -->
+    <section class="tab-panel" id="panel-federation">
+      <div class="two-col">
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <!-- 星图拓扑 -->
+          <div class="as-card" style="padding:14px 16px">
+            <div class="as-row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:6px">
+              <div>
+                <div class="as-h3">🦋 跨平台联邦拓扑星图</div>
+                <div class="as-muted" style="font-size:11.5px">点击任意平台节点可切换下方信箱视图；有新消息到达时，灵境 Live2D 舞台也会飞出信使蝴蝶</div>
+              </div>
+              <span class="as-pill info" id="fed-stats-pill">0 节点</span>
+            </div>
+            <div class="mesh-canvas-wrap">
+              <svg class="mesh-svg" id="fed-svg" viewBox="0 0 680 360" role="img" aria-label="跨平台联邦节点拓扑图"></svg>
+            </div>
+          </div>
+
+          <!-- 实时联邦消息流与节点信箱 -->
+          <div class="as-card" style="padding:16px">
+            <div class="as-row" style="justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <div>
+                <div class="as-h3">📬 联邦消息流 &amp; 平台信箱</div>
+                <div class="as-muted" style="font-size:11.5px">所有消息强制经宪章脱敏闸 + 防环路保护（maxHops=3）</div>
+              </div>
+              <div class="as-row" style="gap:6px">
+                <select id="fed-filter-peer" style="padding:5px 8px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border-default);color:var(--text-primary);font-size:12px">
+                  <option value="">全部平台消息流</option>
+                </select>
+                <button type="button" class="as-btn as-btn-sm" id="btn-fed-refresh">↻ 刷新</button>
+              </div>
+            </div>
+            <div id="fed-messages-list">
+              <div class="as-muted" style="font-size:12px">暂无跨平台协作消息</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧：跨平台协同发信台 -->
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="as-card" style="padding:16px">
+            <div class="as-h3" style="margin-bottom:4px">✉️ 跨平台协同发信 / 派发任务</div>
+            <div class="as-muted" style="font-size:11.5px;margin-bottom:12px">
+              在线 WS 宿主优先直推 <code>federation/deliver</code>，MCP-only 或离线平台自动写入持久化信箱。
+            </div>
+            <form id="form-fed-send" class="form-grid">
+              <div class="field">
+                <label for="fed-from">发送方节点</label>
+                <select id="fed-from">
+                  <option value="antigravity">antigravity (反重力)</option>
+                  <option value="dsh">dsh (DeepSeek Harness)</option>
+                  <option value="claude-code">claude-code (Claude Code)</option>
+                  <option value="codex">codex (Codex CLI)</option>
+                  <option value="zcode">zcode (ZCode)</option>
+                  <option value="agent-soul">agent-soul (核心中枢)</option>
+                  <option value="mobile">mobile (手机端)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="fed-to">目标平台</label>
+                <select id="fed-to">
+                  <option value="claude-code">claude-code (Claude Code)</option>
+                  <option value="dsh">dsh (DeepSeek Harness)</option>
+                  <option value="antigravity">antigravity (反重力)</option>
+                  <option value="codex">codex (Codex CLI)</option>
+                  <option value="zcode">zcode (ZCode)</option>
+                  <option value="broadcast">broadcast (全网广播)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="fed-kind">消息类型</label>
+                <select id="fed-kind">
+                  <option value="message">message（普通消息）</option>
+                  <option value="task">task（协作任务）</option>
+                  <option value="handoff">handoff（上下文交接）</option>
+                  <option value="event">event（状态事件）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="fed-priority">优先级</label>
+                <select id="fed-priority">
+                  <option value="normal">normal</option>
+                  <option value="high">high</option>
+                  <option value="urgent">urgent</option>
+                  <option value="low">low</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label for="fed-title">标题</label>
+                <input id="fed-title" type="text" placeholder="例如：请复核安全边界单测">
+              </div>
+              <div class="field full">
+                <label for="fed-body">正文内容（敏感凭据将自动脱敏）</label>
+                <textarea id="fed-body" placeholder="输入发往目标平台的协作说明、任务上下文或交接清单…" required></textarea>
+              </div>
+              <div class="field full" style="align-items:flex-end">
+                <button type="submit" class="as-btn as-btn-primary as-btn-sm">🦋 发送跨平台消息</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="as-card" style="padding:16px">
+            <div class="as-h3" style="margin-bottom:8px">🔗 MCP 联邦工具一览（全平台通用）</div>
+            <div class="as-muted" style="font-size:12px;line-height:1.7">
+              任意接入 AgentSoul MCP 的平台（Antigravity / Claude Code / Codex / DSH / ZCode）均可直接调用以下 4 个一等工具完成自主跨平台协作：
+              <ul style="margin:6px 0 0 18px;padding:0">
+                <li><code>soul_federation_peers</code> — 查看全网活跃平台、能力与拓扑</li>
+                <li><code>soul_federation_send</code> — 发信 / 派任务 / 上下文交接 / 广播</li>
+                <li><code>soul_federation_inbox</code> — 拉取发往本平台的协作任务</li>
+                <li><code>soul_federation_reply</code> — 原路回复并延续 <code>correlationId</code></li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { apiGet, apiPost, apiDelete, createPoller, escapeHtml, formatTime } from '/shared/api.js';
+    import { initShell, toast } from '/shared/shell.js';
+
+    initShell({
+      active: 'plugins',
+      title: 'AgentSoul · 插件工坊与双核联邦',
+      subtitle: '微内核热加载插件 · 原生 Harness · 双核自愈 · 跨平台联邦',
+    });
+
+    const state = {
+      activeTab: 'workshop',
+      pluginsView: null,
+      snapshots: [],
+      openLogs: new Set(),
+      pluginLogsMap: new Map(),
+      harnessView: null,
+      dshPluginStatus: null,
+      watchdogStatus: null,
+      turboStatus: null,
+      fedPeers: [],
+      fedTopology: null,
+      fedMessages: [],
+      selectedFedPeer: '',
+    };
+
+    // ── 标签页切换 ────────────────────────────────────────────────────────────
+    function switchTab(tabId) {
+      state.activeTab = tabId;
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        const active = btn.dataset.tab === tabId;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      document.querySelectorAll('.tab-panel').forEach((panel) => {
+        panel.classList.toggle('active', panel.id === 'panel-' + tabId);
+      });
+    }
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+    if (location.hash) {
+      const h = location.hash.replace(/^#/, '');
+      if (['workshop', 'harness', 'dualcore', 'federation'].includes(h)) switchTab(h);
+    }
+
+    // ── 工具函数 ──────────────────────────────────────────────────────────────
+    function statusPill(st) {
+      const s = String(st || 'unknown').toLowerCase();
+      if (['active', 'online', 'healthy', 'connected', 'running', 'ok'].includes(s)) return `<span class="as-pill ok">${escapeHtml(s)}</span>`;
+      if (['standby', 'degraded', 'warning', 'recovering', 'registered'].includes(s)) return `<span class="as-pill warn">${escapeHtml(s)}</span>`;
+      if (['faulted', 'circuit-open', 'error', 'failed', 'offline', 'down'].includes(s)) return `<span class="as-pill bad">${escapeHtml(s)}</span>`;
+      return `<span class="as-pill">${escapeHtml(s)}</span>`;
+    }
+
+    // ── 渲染 Tab 1: 插件工坊 ──────────────────────────────────────────────────
+    function renderPlugins() {
+      const v = state.pluginsView;
+      const listEl = document.getElementById('plugins-list');
+      const hintEl = document.getElementById('plugins-dir-hint');
+      if (!v || v.ok === false) {
+        listEl.innerHTML = `<div class="as-card plugin-card"><div class="as-muted">插件宿主暂未就绪：${escapeHtml(v?.error || '无响应')}</div></div>`;
+        return;
+      }
+
+      const plugins = Array.isArray(v.plugins) ? v.plugins : [];
+      const sum = v.summary || {};
+      const activeN = sum.active ?? plugins.filter((p) => p.status === 'active').length;
+      const totalN = sum.total ?? plugins.length;
+      const toolsN = sum.tools ?? 0;
+      const routesN = sum.routes ?? 0;
+      const mcpN = sum.mcpTools ?? 0;
+
+      document.getElementById('kpi-plugins-active').textContent = `${activeN} / ${totalN}`;
+      document.getElementById('kpi-dynamic-caps').textContent = `${toolsN} / ${routesN} / ${mcpN}`;
+      document.getElementById('badge-workshop').textContent = String(totalN);
+      hintEl.textContent = `用户热加载目录：${v.userPluginsDir || '<dataDir>/plugins'} · 故障隔离 ${sum.faulted || 0} 个`;
+
+      if (!plugins.length) {
+        listEl.innerHTML = '<div class="as-card plugin-card"><div class="as-muted">尚未注册任何插件，可在右侧一键生成热加载插件。</div></div>';
+        return;
+      }
+
+      listEl.innerHTML = plugins.map((p) => {
+        const res = p.resources || {};
+        const isOpen = state.openLogs.has(p.id);
+        const logsArr = state.pluginLogsMap.get(p.id) || [];
+        const logsHtml = isOpen
+          ? `<div class="plugin-logs">${
+              logsArr.length
+                ? logsArr.map((l) => `<div>[${escapeHtml(String(l.at || '').slice(11, 19))}] [${escapeHtml(l.level || 'info')}] ${escapeHtml(l.message || '')}</div>`).join('')
+                : '<div class="as-muted">暂无隔离日志</div>'
+            }</div>`
+          : '';
+        return `
+          <article class="as-card plugin-card" data-plugin-id="${escapeHtml(p.id)}">
+            <div class="plugin-top">
+              <div>
+                <div class="plugin-name">${escapeHtml(p.name || p.id)}</div>
+                <div class="plugin-id">${escapeHtml(p.id)} · v${escapeHtml(p.version || '1.0.0')} · ${p.source === 'user' ? '用户插件' : '内置核心'} · rev ${Number(p.rev || 0)}</div>
+              </div>
+              ${statusPill(p.status)}
+            </div>
+            <div class="plugin-desc">${escapeHtml(p.description || '无描述')}</div>
+            <div class="plugin-tags">
+              <span class="plugin-tag">工具 ${res.tools || 0}</span>
+              <span class="plugin-tag">MCP ${res.mcpTools || 0}</span>
+              <span class="plugin-tag">路由 ${res.routes || 0}</span>
+              <span class="plugin-tag">服务 ${res.services || 0}</span>
+              <span class="plugin-tag">重载 ${Number(p.reloadCount || 0)} 次</span>
+            </div>
+            ${p.lastError ? `<div class="plugin-err">故障隔离：${escapeHtml(p.lastError)}</div>` : ''}
+            <div class="plugin-actions">
+              <button type="button" class="as-btn as-btn-primary as-btn-sm" data-act="reload" data-id="${escapeHtml(p.id)}">♻️ 热重载</button>
+              ${p.enabled
+                ? `<button type="button" class="as-btn as-btn-sm" data-act="disable" data-id="${escapeHtml(p.id)}">⏸ 停用</button>`
+                : `<button type="button" class="as-btn as-btn-sm" data-act="enable" data-id="${escapeHtml(p.id)}">▶ 启用</button>`}
+              <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-act="logs" data-id="${escapeHtml(p.id)}">${isOpen ? '▾ 收起日志' : '▸ 隔离日志'}</button>
+            </div>
+            ${logsHtml}
+          </article>
+        `;
+      }).join('');
+    }
+
+    function renderSnapshots() {
+      const box = document.getElementById('snapshots-list');
+      const arr = Array.isArray(state.snapshots) ? state.snapshots : [];
+      if (!arr.length) {
+        box.innerHTML = '<div class="as-muted" style="font-size:12px">暂无时光机快照，点击上方「拍摄时光机快照」即可留档。</div>';
+        return;
+      }
+      box.innerHTML = arr.slice(0, 8).map((s) => `
+        <div class="snap-row">
+          <div style="min-width:0">
+            <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-primary)">${escapeHtml(s.id)}</div>
+            <div class="as-muted" style="font-size:11px;margin-top:2px">${escapeHtml(s.reason || 'snapshot')} · ${escapeHtml(formatTime(s.at))} · ${Object.keys(s.plugins || {}).length} 插件</div>
+          </div>
+          <button type="button" class="as-btn as-btn-sm" data-rollback="${escapeHtml(s.id)}">⏪ 回滚</button>
+        </div>
+      `).join('');
+    }
+
+    // ── 渲染 Tab 2: 原生 Harness & MCP Hub & DSH 外置插件 ────────────────────
+    function renderHarness() {
+      // DSH 插件反转卡
+      const dsh = state.dshPluginStatus;
+      const dshPill = document.getElementById('dsh-plugin-pill');
+      const dshBody = document.getElementById('dsh-plugin-body');
+      if (dsh && dsh.ok !== false) {
+        const online = dsh.online === true || dsh.mode === 'online';
+        dshPill.className = 'as-pill ' + (online ? 'ok' : 'warn');
+        dshPill.textContent = online ? 'DSH 在线协同' : 'Standby（原生独立运行）';
+        const caps = Array.isArray(dsh.caps) && dsh.caps.length ? dsh.caps.join(', ') : '无（按需连接）';
+        dshBody.innerHTML = `
+          <div>状态说明：<strong>${escapeHtml(dsh.hint || (online ? '已通过控制通道桥接 DSH 执行面' : 'DSH 未在线，AgentSoul 原生 Harness 已自动独立运行'))}</strong></div>
+          <div style="margin-top:4px">对端能力：<code>${escapeHtml(caps)}</code> · 挂载工具：<code>dsh_status</code>, <code>dsh_sessions</code>, <code>dsh_dispatch</code>, <code>dsh_context_inspect</code></div>
+        `;
+      } else {
+        dshPill.className = 'as-pill warn';
+        dshPill.textContent = 'Standby';
+        dshBody.textContent = 'DSH 外置插件尚未激活或未在线，原生 Harness 照常独立工作。';
+      }
+
+      // Harness Runtime
+      const hv = state.harnessView;
+      const hrBody = document.getElementById('harness-runtime-body');
+      const mcpBox = document.getElementById('mcp-servers-list');
+      if (!hv || hv.ok === false) {
+        hrBody.textContent = '原生 Harness 运行态暂不可用';
+        return;
+      }
+      const turns = Array.isArray(hv.activeTurns) ? hv.activeTurns : [];
+      const subs = Array.isArray(hv.subtasks) ? hv.subtasks : [];
+      const st = hv.stats || {};
+      const mcp = hv.mcpHub || {};
+      const servers = Array.isArray(mcp.servers) ? mcp.servers : [];
+
+      document.getElementById('kpi-mcp-servers').textContent = `${servers.filter((x) => x.status === 'connected').length} / ${servers.length}`;
+      document.getElementById('badge-harness').textContent = String(turns.length + servers.length);
+
+      hrBody.innerHTML = `
+        <div class="plugin-tags" style="margin-bottom:8px">
+          <span class="plugin-tag">活跃回合 ${turns.length}</span>
+          <span class="plugin-tag">累计完成 ${st.completedTurns || 0}</span>
+          <span class="plugin-tag">Steer 纠偏 ${st.totalSteers || 0}</span>
+          <span class="plugin-tag">Abort 中止 ${st.abortedTurns || 0}</span>
+          <span class="plugin-tag">子任务 ${subs.length}</span>
+        </div>
+        ${turns.length
+          ? turns.map((t) => `<div class="snap-row"><div><code>${escapeHtml(t.sessionId)}</code> · 步数 ${t.steps || 0}</div><span class="as-pill ok">running</span></div>`).join('')
+          : '<div class="as-muted" style="font-size:12px">当前无进行中并行回合（可前往对话页或经 /api/turn 触发）。</div>'}
+      `;
+
+      if (!servers.length) {
+        mcpBox.innerHTML = '<div class="as-muted" style="font-size:12px">尚未挂载外部 MCP Server，可在下方添加本地 stdio 或远程 Streamable HTTP MCP。</div>';
+      } else {
+        mcpBox.innerHTML = servers.map((s) => `
+          <div class="snap-row" style="flex-direction:column;align-items:stretch;gap:6px">
+            <div class="as-row" style="justify-content:space-between;gap:8px">
+              <div>
+                <strong>${escapeHtml(s.id)}</strong>
+                <span class="as-muted" style="font-family:var(--font-mono);font-size:11px;margin-left:6px">${escapeHtml(s.transport)} · ${escapeHtml(s.target || '')}</span>
+              </div>
+              ${statusPill(s.status)}
+            </div>
+            <div class="as-row" style="justify-content:space-between;gap:6px;flex-wrap:wrap">
+              <span class="as-muted" style="font-size:11.5px">已聚合工具 ${Number(s.toolCount || (s.tools && s.tools.length) || 0)} 个${s.lastError ? ' · ⚠ ' + escapeHtml(s.lastError) : ''}</span>
+              <div class="as-row" style="gap:5px">
+                <button type="button" class="as-btn as-btn-sm" data-mcp-act="reconnect" data-mcp-id="${escapeHtml(s.id)}">↻ 重连</button>
+                <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-mcp-act="remove" data-mcp-id="${escapeHtml(s.id)}" style="color:var(--status-bad)">移除</button>
+              </div>
+            </div>
+          </div>
+        `).join('');
+      }
+    }
+
+    // ── 渲染 Tab 3: 双核互备自愈 & Rust DSH 极速代理 ──────────────────────────
+    function renderDualCore() {
+      const wd = state.watchdogStatus;
+      const wdEl = document.getElementById('watchdog-detail');
+      const dshNode = document.getElementById('dc-dsh-node');
+      const dshPill = document.getElementById('dc-dsh-pill');
+      const linkBadge = document.getElementById('dc-link-badge');
+      const kpiDc = document.getElementById('kpi-dualcore-state');
+      const badgeDc = document.getElementById('badge-dualcore');
+
+      if (wd && wd.ok !== false) {
+        const peerObj = (wd.peers && (wd.peers.dsh || Object.values(wd.peers)[0])) || wd;
+        const st = peerObj.state || wd.state || wd.status || 'unknown';
+        const healthy = st === 'healthy' || peerObj.lastWsConnected === true;
+        const broken = st === 'circuit-open' || st === 'unhealthy' || st === 'down';
+        kpiDc.textContent = healthy ? '双核健康' : (broken ? '熔断/离线' : String(st));
+        kpiDc.className = 'kpi-num ' + (healthy ? 'ok' : (broken ? 'bad' : 'warn'));
+        badgeDc.textContent = healthy ? 'OK' : String(st).slice(0, 6);
+
+        dshNode.className = 'core-node ' + (healthy ? 'ok' : (broken ? 'bad' : 'warn'));
+        dshPill.className = 'as-pill ' + (healthy ? 'ok' : (broken ? 'bad' : 'warn'));
+        dshPill.textContent = healthy ? '在线' : String(st);
+        linkBadge.textContent = healthy ? '心跳正常 ⇄ 双核协同' : '单核自治中（Soul 独立运行）';
+        linkBadge.style.color = healthy ? 'var(--status-ok)' : 'var(--status-warn)';
+
+        const proposals = Array.isArray(wd.recentProposals) ? wd.recentProposals : (Array.isArray(wd.proposals) ? wd.proposals : []);
+        const attemptsInWin = Number(peerObj.healsInWindow ?? 0);
+        const maxAttempts = Number(peerObj.maxHealsInWindow ?? 3);
+        wdEl.innerHTML = `
+          <div class="plugin-tags" style="margin-bottom:10px">
+            <span class="plugin-tag">当前态 ${escapeHtml(st)}</span>
+            <span class="plugin-tag">自动拉回 ${peerObj.autoHeal ? '已开启' : '默认关闭（安全）'}</span>
+            <span class="plugin-tag">连续失联 ${Number(peerObj.consecutiveFailures || 0)} 次</span>
+            <span class="plugin-tag">10m 重启计数 ${attemptsInWin} / ${maxAttempts}</span>
+            <span class="plugin-tag">策略 ${escapeHtml(wd.hostMutationPolicy || 'read-only-proposal')}</span>
+          </div>
+          ${peerObj.lastProbeAt ? `<div class="as-muted" style="font-size:11.5px;margin-bottom:8px">最近探测：${escapeHtml(formatTime(peerObj.lastProbeAt))}${peerObj.lastError ? ' · ' + escapeHtml(peerObj.lastError) : ''}</div>` : ''}
+          ${proposals.length
+            ? `<div style="margin-top:8px"><strong>人工审批补丁提案 (${proposals.length})：</strong>${proposals.slice(-3).reverse().map((pr) => `<div class="msg-row" style="margin-top:6px"><div class="msg-head"><span>${escapeHtml(pr.title || pr.id || '修复提案')}</span><span class="as-pill warn">待人工审批</span></div><div class="msg-body">${escapeHtml(pr.summary || pr.reason || '')}</div></div>`).join('')}</div>`
+            : '<div class="as-muted" style="font-size:12px">暂无异常修复提案，系统处于平稳态。</div>'}
+        `;
+      } else {
+        kpiDc.textContent = '待机';
+        badgeDc.textContent = '—';
+        wdEl.textContent = '双核看护插件暂未返回读数（可在插件工坊启用 peer-watchdog）。';
+      }
+
+      // Rust DSH Turbo Proxy
+      const tb = state.turboStatus;
+      const tbPill = document.getElementById('turbo-pill');
+      const tbMet = document.getElementById('turbo-metrics');
+      const kpiTb = document.getElementById('kpi-turbo-state');
+
+      if (tb && tb.ok !== false) {
+        const running = Boolean(tb.running || tb.active);
+        tbPill.className = 'as-pill ' + (running ? 'ok' : '');
+        tbPill.textContent = running ? '极速代理运行中' : (tb.kernelReady === false ? 'Rust 内核未就绪' : '待命');
+        kpiTb.textContent = running ? `:${tb.listenPort || tb.port || '—'}` : '待命';
+        kpiTb.className = 'kpi-num ' + (running ? 'ok' : '');
+
+        const hits = Number(tb.cacheHits ?? tb.cache_hits ?? 0);
+        const proxied = Number(tb.proxiedRequests ?? tb.proxied_requests ?? 0);
+        const misses = Number(tb.cacheMisses ?? tb.cache_misses ?? Math.max(0, proxied - hits));
+        const hitRate = (hits + misses) > 0 ? Math.round((hits / (hits + misses)) * 100) + '%' : '—';
+        const coldServed = Number(tb.coldStartServed ?? tb.coldStartTakeovers ?? 0);
+        tbMet.innerHTML = `
+          <div class="plugin-tags" style="margin-bottom:8px">
+            <span class="plugin-tag">内核 ${tb.kernelReady === false ? '离线' : 'Rust Native v0.3'}</span>
+            <span class="plugin-tag">代理入口 ${running ? escapeHtml(tb.proxyUrl || ('http://127.0.0.1:' + (tb.listenPort || tb.port))) : '未监听'}</span>
+            <span class="plugin-tag">上游 ${escapeHtml(tb.upstreamUrl || ('http://127.0.0.1:' + (tb.upstreamPort || 3080)))}</span>
+            <span class="plugin-tag">缓存命中率 ${hitRate}</span>
+            <span class="plugin-tag">反代请求 ${proxied}</span>
+          </div>
+          <div class="as-muted" style="font-size:12px">
+            ${running
+              ? `极速代理已接管冷启动与静态资源 LRU 缓存（缓存条目 ${Number(tb.cacheEntries ?? 0)}，冷启守护页已响应 ${coldServed} 次）。`
+              : '点击「启动极速代理」即可通过 Rust 零拷贝反向代理加速 DSH Web，消除 40–90s 冷启动白屏。'}
+          </div>
+        `;
+      } else {
+        tbPill.className = 'as-pill';
+        tbPill.textContent = '不可用';
+        kpiTb.textContent = '—';
+        tbMet.textContent = 'Rust DSH Turbo 控制面暂未就绪。';
+      }
+    }
+
+    // ── 渲染 Tab 4: 跨平台联邦星图 ────────────────────────────────────────────
+    function renderFederationSvg() {
+      const svg = document.getElementById('fed-svg');
+      const topo = state.fedTopology;
+      const peers = Array.isArray(state.fedPeers) ? state.fedPeers : [];
+      const nodes = (topo && Array.isArray(topo.nodes) && topo.nodes.length) ? topo.nodes : peers;
+      const edges = (topo && Array.isArray(topo.edges)) ? topo.edges : [];
+
+      const cx = 340, cy = 180, R = 128;
+      const otherNodes = nodes.filter((n) => n.id !== 'agent-soul');
+      const posMap = new Map();
+      posMap.set('agent-soul', { x: cx, y: cy });
+
+      otherNodes.forEach((n, idx) => {
+        const angle = -Math.PI / 2 + (idx / Math.max(1, otherNodes.length)) * Math.PI * 2;
+        posMap.set(n.id, {
+          x: cx + Math.cos(angle) * R * 1.38,
+          y: cy + Math.sin(angle) * R * 0.92,
+        });
+      });
+
+      const statusColor = (st) => {
+        if (st === 'online') return '#3DD9B3';
+        if (st === 'standby') return '#F5B841';
+        return '#76A9FA';
+      };
+
+      const spokesHtml = otherNodes.map((n) => {
+        const p = posMap.get(n.id);
+        return `<line x1="${cx}" y1="${cy}" x2="${p.x.toFixed(1)}" y2="${p.y.toFixed(1)}" stroke="rgba(118,169,250,0.22)" stroke-width="1.2" stroke-dasharray="4 4"/>`;
+      }).join('');
+
+      const edgesHtml = edges.map((e) => {
+        const a = posMap.get(e.from);
+        const b = posMap.get(e.to);
+        if (!a || !b) return '';
+        const w = Math.min(4.5, 1.4 + Number(e.count || 1) * 0.45);
+        return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="#A78BFA" stroke-opacity="0.72" stroke-width="${w.toFixed(1)}"/>`;
+      }).join('');
+
+      const centerHtml = `
+        <g class="mesh-node" data-peer="">
+          <circle cx="${cx}" cy="${cy}" r="34" fill="rgba(118,169,250,0.16)" stroke="#76A9FA" stroke-width="1.8"/>
+          <circle cx="${cx}" cy="${cy}" r="24" fill="rgba(167,139,250,0.24)" stroke="#A78BFA" stroke-width="1.2"/>
+          <text x="${cx}" y="${cy - 2}" text-anchor="middle" fill="currentColor" font-size="11.5" font-weight="650">AgentSoul</text>
+          <text x="${cx}" y="${cy + 12}" text-anchor="middle" fill="#76A9FA" font-size="9.5" font-family="monospace">CORE HUB</text>
+        </g>
+      `;
+
+      const nodesHtml = otherNodes.map((n) => {
+        const p = posMap.get(n.id);
+        const c = statusColor(n.status);
+        const sel = state.selectedFedPeer === n.id;
+        const unread = Number(n.unread || 0);
+        return `
+          <g class="mesh-node" data-peer="${escapeHtml(n.id)}">
+            <circle class="ring" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${sel ? 25 : 21}" fill="rgba(12,18,34,0.82)" stroke="${sel ? '#EEF3FF' : c}" stroke-width="${sel ? 2.4 : 1.5}"/>
+            <circle cx="${(p.x + 15).toFixed(1)}" cy="${(p.y - 15).toFixed(1)}" r="4.5" fill="${c}"/>
+            ${unread > 0 ? `<circle cx="${(p.x - 16).toFixed(1)}" cy="${(p.y - 14).toFixed(1)}" r="8" fill="#F5B841"/><text x="${(p.x - 16).toFixed(1)}" y="${(p.y - 11).toFixed(1)}" text-anchor="middle" fill="#0B1020" font-size="9" font-weight="700">${unread > 9 ? '9+' : unread}</text>` : ''}
+            <text x="${p.x.toFixed(1)}" y="${(p.y + 4).toFixed(1)}" text-anchor="middle" fill="#EEF3FF" font-size="10.5" font-weight="600">${escapeHtml(String(n.id).slice(0, 12))}</text>
+            <text x="${p.x.toFixed(1)}" y="${(p.y + 34).toFixed(1)}" text-anchor="middle" fill="currentColor" opacity="0.72" font-size="10">${escapeHtml(n.status || 'offline')}</text>
+          </g>
+        `;
+      }).join('');
+
+      svg.innerHTML = spokesHtml + edgesHtml + centerHtml + nodesHtml;
+    }
+
+    function renderFederationMessages() {
+      const box = document.getElementById('fed-messages-list');
+      const filterEl = document.getElementById('fed-filter-peer');
+      const peers = Array.isArray(state.fedPeers) ? state.fedPeers : [];
+      const curVal = state.selectedFedPeer;
+
+      filterEl.innerHTML = '<option value="">全部平台消息流</option>'
+        + peers.map((p) => `<option value="${escapeHtml(p.id)}"${p.id === curVal ? ' selected' : ''}>${escapeHtml(p.id)} (${escapeHtml(p.status || 'offline')}${p.unread ? ' · ' + p.unread + ' 未读' : ''})</option>`).join('');
+
+      const onlineCount = peers.filter((p) => p.status === 'online').length;
+      const totalMsgs = state.fedMessages.length;
+      document.getElementById('kpi-fed-peers').textContent = `${onlineCount} / ${peers.length} · ${totalMsgs}`;
+      document.getElementById('badge-federation').textContent = String(totalMsgs);
+      document.getElementById('fed-stats-pill').textContent = `${peers.length} 节点 · ${onlineCount} 在线`;
+
+      const list = state.selectedFedPeer
+        ? state.fedMessages.filter((m) => m.toPeer === state.selectedFedPeer || m.fromPeer === state.selectedFedPeer)
+        : state.fedMessages;
+
+      if (!list.length) {
+        box.innerHTML = '<div class="as-muted" style="font-size:12px">暂无跨平台协作消息，可在右侧发送一条试一下。</div>';
+        return;
+      }
+
+      box.innerHTML = list.slice(0, 20).map((m) => `
+        <div class="msg-row">
+          <div class="msg-head">
+            <div>
+              <strong>${escapeHtml(m.fromPeer)}</strong> → <strong>${escapeHtml(m.toPeer)}</strong>
+              <span class="plugin-tag" style="margin-left:5px">${escapeHtml(m.kind || 'message')}</span>
+              <span class="plugin-tag">${escapeHtml(m.status || 'queued')}</span>
+              ${m.redacted ? '<span class="plugin-tag" style="color:var(--status-warn)">已脱敏</span>' : ''}
+            </div>
+            <span class="as-muted" style="font-family:var(--font-mono);font-size:11px">${escapeHtml(formatTime(m.at || m.createdAt))}</span>
+          </div>
+          ${m.title ? `<div style="font-weight:600;font-size:13px;margin-top:5px">${escapeHtml(m.title)}</div>` : ''}
+          <div class="msg-body">${escapeHtml(m.body || '')}</div>
+          <div class="as-row" style="gap:6px;margin-top:8px">
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-fed-ack="${escapeHtml(m.id)}" data-fed-peer="${escapeHtml(m.toPeer)}">✓ 签收</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-fed-reply="${escapeHtml(m.id)}" data-fed-peer="${escapeHtml(m.toPeer)}">↩ 原路回复</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    // ── 数据拉取 ──────────────────────────────────────────────────────────────
+    async function refreshAll() {
+      await Promise.allSettled([
+        apiGet('/api/plugins').then((r) => { state.pluginsView = r; renderPlugins(); }),
+        apiGet('/api/plugins/snapshots').then((r) => { if (r && Array.isArray(r.snapshots)) { state.snapshots = r.snapshots; renderSnapshots(); } }),
+        apiGet('/api/harness/status').then((r) => { state.harnessView = r; renderHarness(); }),
+        apiGet('/api/p/dsh/status').then((r) => { state.dshPluginStatus = r; renderHarness(); }).catch(() => {}),
+        apiGet('/api/p/watchdog/status').then((r) => { state.watchdogStatus = r; renderDualCore(); }).catch(() => {}),
+        apiGet('/api/dsh-turbo/status').then((r) => { state.turboStatus = r; renderDualCore(); }).catch(() => {}),
+        apiGet('/api/federation/peers').then((r) => { if (r && Array.isArray(r.peers)) { state.fedPeers = r.peers; renderFederationSvg(); renderFederationMessages(); } }),
+        apiGet('/api/federation/topology').then((r) => { if (r && r.ok !== false) { state.fedTopology = r; renderFederationSvg(); } }),
+        apiGet('/api/federation/messages?limit=40').then((r) => { if (r && Array.isArray(r.messages)) { state.fedMessages = r.messages; renderFederationMessages(); } }),
+      ]);
+    }
+
+    // ── 交互绑定 ──────────────────────────────────────────────────────────────
+    document.getElementById('btn-refresh-all').addEventListener('click', () => {
+      refreshAll();
+      toast('已刷新全量插件与双核状态', 'info', 1800);
+    });
+
+    // 插件列表委托事件
+    document.getElementById('plugins-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      const id = btn.dataset.id;
+      if (act === 'logs') {
+        if (state.openLogs.has(id)) {
+          state.openLogs.delete(id);
+          renderPlugins();
+          return;
+        }
+        state.openLogs.add(id);
+        const r = await apiGet('/api/plugins/' + encodeURIComponent(id) + '/logs');
+        state.pluginLogsMap.set(id, (r && Array.isArray(r.logs)) ? r.logs : []);
+        renderPlugins();
+        return;
+      }
+      btn.disabled = true;
+      const r = await apiPost('/api/plugins/' + encodeURIComponent(id) + '/' + act, {});
+      btn.disabled = false;
+      if (r && r.ok) {
+        toast(`插件 ${id} ${act} 成功`, 'ok');
+        await refreshAll();
+      } else {
+        toast(`插件 ${id} ${act} 失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-discover-plugins').addEventListener('click', async () => {
+      const r = await apiPost('/api/plugins/discover', {});
+      if (r && r.ok) {
+        toast(`扫描完成：发现 ${r.discovered?.length || 0} 个用户插件`, 'ok');
+        await refreshAll();
+      } else {
+        toast(`扫描失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-take-snapshot').addEventListener('click', async () => {
+      const r = await apiPost('/api/plugins/snapshots', { reason: 'ui-manual' });
+      if (r && r.ok) {
+        toast('已拍摄灵魂时光机快照 ✦', 'ok');
+        await refreshAll();
+      } else {
+        toast(`快照失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('snapshots-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-rollback]');
+      if (!btn) return;
+      const sid = btn.dataset.rollback;
+      btn.disabled = true;
+      const r = await apiPost('/api/plugins/rollback', { snapshotId: sid });
+      btn.disabled = false;
+      if (r && r.ok) {
+        toast(`已回滚至快照 ${sid}`, 'ok');
+        await refreshAll();
+      } else {
+        toast(`回滚失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('form-scaffold').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = document.getElementById('sc-id').value.trim();
+      const template = document.getElementById('sc-template').value;
+      const name = document.getElementById('sc-name').value.trim() || id;
+      const description = document.getElementById('sc-desc').value.trim();
+      const activate = document.getElementById('sc-activate').checked;
+      const r = await apiPost('/api/plugins/scaffold', { id, name, description, template, activate });
+      if (r && r.ok) {
+        toast(`热加载插件 ${id} 创建成功${activate ? '并已激活' : ''}`, 'ok');
+        e.target.reset();
+        document.getElementById('sc-activate').checked = true;
+        await refreshAll();
+      } else {
+        toast(`创建失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    // Harness Steer / Abort
+    document.getElementById('btn-harness-steer').addEventListener('click', async () => {
+      const sessionId = document.getElementById('hr-sid').value.trim();
+      const text = document.getElementById('hr-steer-text').value.trim();
+      if (!sessionId || !text) return toast('请填写会话 ID 和纠偏指令', 'warn');
+      const r = await apiPost('/api/harness/steer', { sessionId, text });
+      if (r && r.ok) {
+        toast('Steer 纠偏指令已入队', 'ok');
+        document.getElementById('hr-steer-text').value = '';
+        await refreshAll();
+      } else {
+        toast(`Steer 失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-harness-abort').addEventListener('click', async () => {
+      const sessionId = document.getElementById('hr-sid').value.trim();
+      if (!sessionId) return toast('请填写要中止的会话 ID', 'warn');
+      const r = await apiPost('/api/harness/abort', { sessionId, reason: 'ui-manual-abort' });
+      if (r && r.ok) {
+        toast('已发送 Abort 中止信号', 'warn');
+        await refreshAll();
+      } else {
+        toast(`Abort 失败：${r?.error || '无活跃回合'}`, 'bad');
+      }
+    });
+
+    // MCP Client Hub 表单与按钮
+    document.getElementById('mcp-transport').addEventListener('change', (e) => {
+      const isStdio = e.target.value === 'stdio';
+      document.getElementById('mcp-url-wrap').hidden = isStdio;
+      document.getElementById('mcp-cmd-wrap').hidden = !isStdio;
+    });
+
+    document.getElementById('form-mcp-add').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = document.getElementById('mcp-id').value.trim();
+      const transport = document.getElementById('mcp-transport').value;
+      const body = { id, transport, connect: true };
+      if (transport === 'http') {
+        body.url = document.getElementById('mcp-url').value.trim();
+      } else {
+        const parts = document.getElementById('mcp-cmd').value.trim().split(/\s+/).filter(Boolean);
+        body.command = parts[0] || '';
+        body.args = parts.slice(1);
+      }
+      const r = await apiPost('/api/harness/mcp-servers', body);
+      if (r && r.ok) {
+        toast(`MCP Server ${id} 已挂载`, 'ok');
+        e.target.reset();
+        await refreshAll();
+      } else {
+        toast(`挂载失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('mcp-servers-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-mcp-act]');
+      if (!btn) return;
+      const act = btn.dataset.mcpAct;
+      const id = btn.dataset.mcpId;
+      let r;
+      if (act === 'remove') {
+        r = await apiDelete('/api/harness/mcp-servers/' + encodeURIComponent(id));
+      } else {
+        r = await apiPost('/api/harness/mcp-servers/' + encodeURIComponent(id) + '/reconnect', {});
+      }
+      if (r && r.ok) {
+        toast(`MCP Server ${id} ${act === 'remove' ? '已移除' : '已重连'}`, 'ok');
+        await refreshAll();
+      } else {
+        toast(`操作失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    // Dual-Core Watchdog & Rust DSH Turbo Proxy
+    document.getElementById('btn-wd-probe').addEventListener('click', async () => {
+      const r = await apiPost('/api/p/watchdog/probe', {});
+      if (r && r.ok !== false) {
+        toast('双核探测完成', 'ok');
+        await refreshAll();
+      } else {
+        toast(`探测失败：${r?.error || '看护插件未激活'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-wd-heal').addEventListener('click', async () => {
+      const r = await apiPost('/api/p/watchdog/heal', { force: false });
+      if (r && r.ok) {
+        toast('已执行双核自愈动作', 'ok');
+        await refreshAll();
+      } else {
+        toast(`自愈未执行：${r?.error || r?.reason || '当前无需或未配置白名单拉起'}`, 'warn');
+      }
+    });
+
+    document.getElementById('btn-turbo-start').addEventListener('click', async () => {
+      const listenPort = Number(document.getElementById('tb-listen-port').value) || 3081;
+      const upstreamPort = Number(document.getElementById('tb-upstream-port').value) || 3080;
+      const r = await apiPost('/api/dsh-turbo/start', { listenPort, upstreamPort });
+      if (r && r.ok) {
+        toast(`Rust 极速代理已启动 → 127.0.0.1:${r.listenPort || listenPort}`, 'ok');
+        await refreshAll();
+      } else {
+        toast(`启动失败：${r?.error || 'Rust 内核不可用'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-turbo-stop').addEventListener('click', async () => {
+      const r = await apiPost('/api/dsh-turbo/stop', {});
+      if (r && r.ok) {
+        toast('Rust 极速代理已停止', 'info');
+        await refreshAll();
+      } else {
+        toast(`停止失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-turbo-purge').addEventListener('click', async () => {
+      const r = await apiPost('/api/dsh-turbo/purge', {});
+      if (r && r.ok) {
+        toast('静态资源 LRU 缓存已清空', 'ok');
+        await refreshAll();
+      } else {
+        toast(`清空失败：${r?.error || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('btn-turbo-probe').addEventListener('click', async () => {
+      const upstreamPort = Number(document.getElementById('tb-upstream-port').value) || 3080;
+      const out = document.getElementById('turbo-probe-out');
+      out.textContent = '正在执行 Rust 原生 Tokio 探针…';
+      const r = await apiPost('/api/dsh-turbo/peer-probe', { url: 'http://127.0.0.1:' + upstreamPort + '/' });
+      if (r && r.ok !== false) {
+        const p = (r.peer && typeof r.peer === 'object') ? r.peer : r;
+        out.textContent = `Rust PeerProbe → online=${Boolean(p.online ?? p.reachable)} · status=${p.statusCode ?? p.status ?? '—'} · latency=${p.latencyMs ?? p.latency_ms ?? '—'}ms · circuitOpen=${Boolean(p.circuitOpen)}`;
+      } else {
+        out.textContent = `探针失败：${r?.error || '不可用'}`;
+      }
+    });
+
+    // Federation 交互
+    document.getElementById('fed-svg').addEventListener('click', (e) => {
+      const g = e.target.closest('g[data-peer]');
+      if (!g) return;
+      state.selectedFedPeer = g.dataset.peer || '';
+      renderFederationSvg();
+      renderFederationMessages();
+    });
+
+    document.getElementById('fed-filter-peer').addEventListener('change', (e) => {
+      state.selectedFedPeer = e.target.value;
+      renderFederationSvg();
+      renderFederationMessages();
+    });
+
+    document.getElementById('btn-fed-refresh').addEventListener('click', () => refreshAll());
+
+    document.getElementById('form-fed-send').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const payload = {
+        fromPeer: document.getElementById('fed-from').value,
+        toPeer: document.getElementById('fed-to').value,
+        kind: document.getElementById('fed-kind').value,
+        priority: document.getElementById('fed-priority').value,
+        title: document.getElementById('fed-title').value.trim(),
+        body: document.getElementById('fed-body').value.trim(),
+      };
+      const r = await apiPost('/api/federation/send', payload);
+      if (r && r.ok) {
+        toast(`🦋 已投递至 ${payload.toPeer}（方式：${r.delivery || 'inbox'}）`, 'ok');
+        document.getElementById('fed-title').value = '';
+        document.getElementById('fed-body').value = '';
+        await refreshAll();
+      } else {
+        toast(`发送被拒：${r?.error || r?.code || '未知错误'}`, 'bad');
+      }
+    });
+
+    document.getElementById('fed-messages-list').addEventListener('click', async (e) => {
+      const ackBtn = e.target.closest('button[data-fed-ack]');
+      if (ackBtn) {
+        const r = await apiPost('/api/federation/ack', {
+          peer: ackBtn.dataset.fedPeer,
+          messageId: ackBtn.dataset.fedAck,
+        });
+        if (r && r.ok) {
+          toast('已签收消息', 'ok');
+          await refreshAll();
+        } else {
+          toast(`签收失败：${r?.error || '未知错误'}`, 'bad');
+        }
+        return;
+      }
+      const repBtn = e.target.closest('button[data-fed-reply]');
+      if (repBtn) {
+        const text = window.prompt('输入要原路回复的内容：', '已收到，正在处理 ✦');
+        if (!text) return;
+        const r = await apiPost('/api/federation/reply', {
+          messageId: repBtn.dataset.fedReply,
+          fromPeer: repBtn.dataset.fedPeer,
+          body: text,
+        });
+        if (r && r.ok) {
+          toast('回复已沿原链路路由返回', 'ok');
+          await refreshAll();
+        } else {
+          toast(`回复失败：${r?.error || '未知错误'}`, 'bad');
+        }
+      }
+    });
+
+    const poller = createPoller(refreshAll, 12000, { immediate: true, pauseOnHidden: true });
+    poller.start();
+  </script>
+</body>
+</html>

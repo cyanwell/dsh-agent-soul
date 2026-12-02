@@ -225,6 +225,26 @@ export const MCP_WRITE_MANIFEST = {
     why: 'GET /api/socialV2/state；没有控制台时只读**进程内** Map 快照（adapters/qq/tools.mjs 的 stateCache），'
       + '不落盘；两者都没有就回 QQ_STATE_UNCACHED —— 不会为了「有东西可读」去写一份缓存文件',
   },
+
+  // —— 跨平台联邦通信协作（4 个一等工具）——
+  soul_federation_peers: {
+    kind: 'read',
+    why: 'src/federation/mcp-tools.mjs → mesh.listPeers() / mesh.topology()：仅读取内存与只读拓扑快照，绝不写盘',
+  },
+  soul_federation_inbox: {
+    kind: 'read',
+    why: 'src/federation/mcp-tools.mjs → mesh.readInbox()：默认 markRead=false 仅读信箱不落盘；若显式传 markRead=true 或 ackMessageId 则在 classifyMcpCall 中按 write 拦截',
+  },
+  soul_federation_send: {
+    kind: 'write',
+    on: '*',
+    why: 'src/federation/mcp-tools.mjs → mesh.sendMessage()：写 <dataDir>/federation/messages.jsonl 并向在线 WS 宿主直推',
+  },
+  soul_federation_reply: {
+    kind: 'write',
+    on: '*',
+    why: 'src/federation/mcp-tools.mjs → mesh.replyMessage()：写回复信封并签收原消息',
+  },
 };
 
 export const MCP_TOOL_NAMES = Object.keys(MCP_WRITE_MANIFEST);
@@ -248,6 +268,14 @@ export function classifyMcpCall(name, args) {
     return { tool, action: null, write: true, verdict: 'unknown', why: 'manifest 里没有这个工具 —— 默认拒绝' };
   }
   const action = mcpAction(tool, args);
+  if (tool === 'soul_federation_inbox' && args && typeof args === 'object' && (args.markRead === true || Boolean(args.ackMessageId))) {
+    return {
+      tool, action: args.ackMessageId ? 'ack' : 'markRead',
+      write: true,
+      verdict: 'write',
+      why: 'soul_federation_inbox 显式传入 markRead=true 或 ackMessageId 会改写信箱状态落盘',
+    };
+  }
   const write = spec.kind === 'read'
     ? false
     : (spec.on === '*' ? true : (Array.isArray(spec.on) ? spec.on.includes(String(action)) : false));
@@ -291,6 +319,24 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/avatars/active': '切换当前 Live2D 角色或默认舞台模式：写 <dataDir>/avatars/state.json',
   'POST /api/avatars/import': '导入 Live2D / 2.5D 角色立绘资源：写 <dataDir>/avatars/<id>/',
   'DELETE /api/avatars': '删除用户导入的角色立绘目录',
+  // ★ v1.4.0：插件微内核 / 原生 Harness / 跨平台联邦 / 双核自愈与 Rust 代理写面
+  'POST /api/plugins/discover': '重新扫描并登记用户插件目录',
+  'POST /api/plugins/scaffold': '在 <dataDir>/plugins/<id>/ 下创建热加载插件脚手架',
+  'POST /api/plugins/snapshots': '拍摄灵魂时光机插件快照并写 snapshots.json',
+  'POST /api/plugins/rollback': '按时光机快照回滚插件启用状态并写 state.json',
+  'POST /api/federation/register': '注册跨平台联邦节点并持久化 peers.json',
+  'POST /api/federation/send': '跨平台发送协作消息并追加 federation/messages.jsonl',
+  'POST /api/federation/reply': '回复跨平台消息并签收原消息',
+  'POST /api/federation/ack': '签收联邦消息并落盘状态变更',
+  'POST /api/harness/steer': '向活跃原生会话注入实时 Steer 纠偏指令',
+  'POST /api/harness/abort': '优雅中止活跃原生会话并追加中止帧',
+  'POST /api/harness/mcp-servers': '动态添加并连接外部 MCP Server',
+  'POST /api/p/watchdog/probe': '触发双核看护立即探测（可能记录诊断快照）',
+  'POST /api/p/watchdog/heal': '触发双核看护白名单拉起/提案生成',
+  'POST /api/dsh-turbo/start': '启动 Rust 原生 DSH 极速反向代理监听',
+  'POST /api/dsh-turbo/stop': '停止 Rust 原生 DSH 极速反向代理',
+  'POST /api/dsh-turbo/purge': '清空 Rust DSH 极速代理静态 LRU 缓存',
+  'POST /api/dsh-turbo/peer-probe': '通过 Rust 内核发起本地回环对端探活',
 };
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -343,9 +389,13 @@ export const HTTP_GET_READ_ROUTES = [
   //   的进程内计数与地址，令牌两格都进不来。与 /api/outbox 同一条规矩。
   '/api/qq',
   // ★ 2026-12-02：首启向导 / 手机配对两页与状态口，及索引、资源、能力、五平台宿主、角色列表只读视图。
-  '/setup', '/pairing', '/vital', '/events',
+  '/setup', '/pairing', '/vital', '/events', '/plugins',
   '/api/setup/status', '/api/chat/status', '/api/index/status', '/api/resources', '/api/capabilities',
   '/api/harnesses', '/api/sessions/search', '/api/avatars',
+  '/api/plugins', '/api/plugins/snapshots', '/api/harness/status',
+  '/api/federation/peers', '/api/federation/topology', '/api/federation/messages', '/api/federation/inbox',
+  '/api/p/dsh/status', '/api/p/watchdog/status', '/api/p/soul-echo-telemetry/status',
+  '/api/dsh-turbo/status',
 ];
 
 /**

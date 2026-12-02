@@ -146,6 +146,11 @@ export function needsAuth(pathname, method, req) {
   }
   if (p === '/api/sessions' && m === 'POST') return true;
   if ((p === '/api/avatars' || p.indexOf('/api/avatars/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/plugins' || p.indexOf('/api/plugins/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/p' || p.indexOf('/api/p/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/federation' || p.indexOf('/api/federation/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/harness' || p.indexOf('/api/harness/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   return false;
 }
 

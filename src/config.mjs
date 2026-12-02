@@ -361,6 +361,37 @@ export const DEFAULTS = {
     echoProbeTimeoutMs: 15000,// 子进程超时（实测 fast 层 ~2.2s；给足余量，超时就杀掉并如实记失败）
     echoProbeTtlMs: 600000,   // 结果新鲜期（10 分钟）：期内不重跑，过期才按需再探
   },
+
+  // 热加载插件微内核（v1.4.0）
+  plugins: {
+    enabled: true,
+    userDir: null,            // null = <dataDir>/plugins
+  },
+
+  // 原生 MCP Client Hub（聚合外部 stdio / streamable-http MCP Server）
+  mcp: {
+    servers: [],
+  },
+
+  // 跨平台联邦协作总线（Federation Mesh）
+  federation: {
+    enabled: true,
+    maxHops: 3,
+  },
+
+  // 双核互备自愈看护（严格遵守 read-only-proposal；默认不自动拉起，需显式开启）
+  watchdog: {
+    enabled: true,
+    autoHeal: false,
+    hostMutationPolicy: 'read-only-proposal',
+  },
+
+  // Rust 原生 DSH 极速反向代理（零 Electron，可选按需启停）
+  dshTurbo: {
+    enabled: false,
+    listenPort: 3081,
+    upstreamPort: 3080,
+  },
 };
 
 function deepMerge(base, patch) {

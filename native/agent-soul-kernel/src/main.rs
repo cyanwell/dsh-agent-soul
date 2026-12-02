@@ -1,5 +1,7 @@
 mod diagnose;
+mod peer_probe;
 mod store;
+mod turbo_proxy;
 
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -10,6 +12,7 @@ use axum::{
 };
 use diagnose::{diagnose_session_file, DiagnoseReport};
 use parking_lot::{Mutex as SyncMutex, RwLock};
+use peer_probe::{PeerProbeRequest, PeerProbeState, MAX_PEERS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +27,9 @@ use store::{
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
+use turbo_proxy::{
+    TurboProxyManager, TurboProxyStartRequest, DEFAULT_SOUL_URL, DEFAULT_UPSTREAM_URL,
+};
 
 const DIAG_CACHE_MAX_ENTRIES: usize = 64;
 
@@ -40,6 +46,8 @@ struct AppState {
     diag_inflight: Arc<SyncMutex<HashSet<String>>>,
     soul_cache: Arc<RwLock<Option<CachedSoul>>>,
     soul_scanning: Arc<AtomicBool>,
+    peer_probe: PeerProbeState,
+    turbo_proxy: TurboProxyManager,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -180,7 +188,7 @@ extern "system" {
     ) -> i32;
 }
 
-fn current_rss_mb() -> u64 {
+pub(crate) fn current_rss_mb() -> u64 {
     #[cfg(windows)]
     unsafe {
         let mut c = std::mem::zeroed::<ProcessMemoryCounters>();
@@ -363,6 +371,8 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "engine": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy"],
         "pid": std::process::id(),
         "uptimeMs": st.started_at.elapsed().as_millis() as u64,
         "rssMB": current_rss_mb(),
@@ -954,6 +964,134 @@ async fn soul_scan_handler(
     }
 }
 
+async fn peer_status_handler(State(st): State<AppState>) -> Json<Value> {
+    let peers = st.peer_probe.snapshot();
+    Json(json!({
+        "ok": true,
+        "engine": "rust",
+        "count": peers.len(),
+        "maxPeers": MAX_PEERS,
+        "peers": peers,
+    }))
+}
+
+async fn peer_probe_handler(
+    State(st): State<AppState>,
+    Json(payload): Json<PeerProbeRequest>,
+) -> impl IntoResponse {
+    match st
+        .peer_probe
+        .probe(payload.id, &payload.url, payload.timeout_ms)
+        .await
+    {
+        Ok(peer) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "engine": "rust",
+                "peer": peer,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err,
+            })),
+        ),
+    }
+}
+
+async fn dsh_proxy_start_handler(
+    State(st): State<AppState>,
+    Json(payload): Json<TurboProxyStartRequest>,
+) -> impl IntoResponse {
+    let listen_port = payload.listen_port.unwrap_or(0);
+    let upstream_url = payload
+        .upstream_url
+        .as_deref()
+        .unwrap_or(DEFAULT_UPSTREAM_URL);
+    match st
+        .turbo_proxy
+        .start(listen_port, upstream_url, payload.soul_url.as_deref())
+        .await
+    {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "engine": "rust",
+                "running": status.running,
+                "listenPort": status.listen_port,
+                "upstreamUrl": status.upstream_url,
+                "soulUrl": status.soul_url,
+                "upstreamOnline": status.upstream_online,
+                "cacheEntries": status.cache_entries,
+                "cacheBytes": status.cache_bytes,
+                "cacheHits": status.cache_hits,
+                "proxiedRequests": status.proxied_requests,
+                "coldStartServed": status.cold_start_served,
+            })),
+        ),
+        Err(err) => {
+            let code = if err.starts_with("invalid ") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::CONFLICT
+            };
+            (code, Json(json!({ "ok": false, "error": err })))
+        }
+    }
+}
+
+async fn dsh_proxy_stop_handler(State(st): State<AppState>) -> Json<Value> {
+    let status = st.turbo_proxy.stop().await;
+    Json(json!({
+        "ok": true,
+        "engine": "rust",
+        "running": status.running,
+        "listenPort": status.listen_port,
+        "upstreamUrl": status.upstream_url,
+        "soulUrl": status.soul_url,
+        "upstreamOnline": status.upstream_online,
+        "cacheEntries": status.cache_entries,
+        "cacheBytes": status.cache_bytes,
+        "cacheHits": status.cache_hits,
+        "proxiedRequests": status.proxied_requests,
+        "coldStartServed": status.cold_start_served,
+    }))
+}
+
+async fn dsh_proxy_status_handler(State(st): State<AppState>) -> Json<Value> {
+    let status = st.turbo_proxy.status();
+    Json(json!({
+        "ok": true,
+        "engine": "rust",
+        "running": status.running,
+        "listenPort": status.listen_port,
+        "upstreamUrl": status.upstream_url,
+        "soulUrl": status.soul_url,
+        "upstreamOnline": status.upstream_online,
+        "cacheEntries": status.cache_entries,
+        "cacheBytes": status.cache_bytes,
+        "cacheHits": status.cache_hits,
+        "proxiedRequests": status.proxied_requests,
+        "coldStartServed": status.cold_start_served,
+    }))
+}
+
+async fn dsh_proxy_purge_handler(State(st): State<AppState>) -> Json<Value> {
+    let (purged_entries, purged_bytes) = st.turbo_proxy.purge();
+    Json(json!({
+        "ok": true,
+        "engine": "rust",
+        "purgedEntries": purged_entries,
+        "purgedBytes": purged_bytes,
+        "cacheEntries": 0,
+        "cacheBytes": 0,
+    }))
+}
+
 async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     let _ = st.shutdown_tx.send(true);
     Json(json!({ "ok": true, "shuttingDown": true }))
@@ -964,6 +1102,9 @@ struct CliArgs {
     port: u16,
     soul_root: Option<PathBuf>,
     watch_stdin: bool,
+    dsh_proxy_port: Option<u16>,
+    dsh_upstream: Option<String>,
+    soul_url: Option<String>,
 }
 
 fn parse_args_from<I>(iter: I) -> CliArgs
@@ -975,6 +1116,9 @@ where
     let mut port: u16 = 0;
     let mut soul_root: Option<PathBuf> = None;
     let mut watch_stdin = false;
+    let mut dsh_proxy_port: Option<u16> = None;
+    let mut dsh_upstream: Option<String> = None;
+    let mut soul_url: Option<String> = None;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -998,6 +1142,27 @@ where
             "--watch-stdin" => {
                 watch_stdin = true;
             }
+            "--dsh-proxy-port" => {
+                if let Some(v) = args.next() {
+                    if let Ok(p) = v.parse::<u16>() {
+                        dsh_proxy_port = Some(p);
+                    }
+                }
+            }
+            "--dsh-upstream" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        dsh_upstream = Some(v);
+                    }
+                }
+            }
+            "--soul-url" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        soul_url = Some(v);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1006,6 +1171,9 @@ where
         port,
         soul_root,
         watch_stdin,
+        dsh_proxy_port,
+        dsh_upstream,
+        soul_url,
     }
 }
 
@@ -1026,8 +1194,25 @@ async fn main() {
         diag_inflight: Arc::new(SyncMutex::new(HashSet::new())),
         soul_cache: Arc::new(RwLock::new(None)),
         soul_scanning: Arc::new(AtomicBool::new(false)),
+        peer_probe: PeerProbeState::new(),
+        turbo_proxy: TurboProxyManager::new(),
         shutdown_tx,
     };
+
+    // Optional CLI startup of DSH Turbo Reverse Proxy (--dsh-proxy-port)
+    let mut started_dsh_proxy_port: Option<u16> = None;
+    if let Some(proxy_port) = cli.dsh_proxy_port {
+        let upstream = cli.dsh_upstream.as_deref().unwrap_or(DEFAULT_UPSTREAM_URL);
+        let soul = cli.soul_url.as_deref().unwrap_or(DEFAULT_SOUL_URL);
+        match state.turbo_proxy.start(proxy_port, upstream, Some(soul)).await {
+            Ok(st) => {
+                started_dsh_proxy_port = Some(st.listen_port);
+            }
+            Err(e) => {
+                eprintln!("dsh turbo proxy startup failed: {}", e);
+            }
+        }
+    }
 
     // Background warmup: build index, pre-scan soul root (if configured), and warm newest session diagnose.
     let st_warm = state.clone();
@@ -1068,6 +1253,8 @@ async fn main() {
         }
     });
 
+    let turbo_proxy_shutdown = state.turbo_proxy.clone();
+
     let app = Router::new()
         .route("/kernel/health", get(health))
         .route("/kernel/overview", get(overview))
@@ -1080,6 +1267,12 @@ async fn main() {
         .route("/kernel/diagnose", get(diagnose_handler))
         .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
         .route("/kernel/soul-scan", get(soul_scan_handler))
+        .route("/kernel/peer/status", get(peer_status_handler))
+        .route("/kernel/peer/probe", post(peer_probe_handler))
+        .route("/kernel/dsh-proxy/start", post(dsh_proxy_start_handler))
+        .route("/kernel/dsh-proxy/stop", post(dsh_proxy_stop_handler))
+        .route("/kernel/dsh-proxy/status", get(dsh_proxy_status_handler))
+        .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
         .route("/kernel/shutdown", post(shutdown_handler))
         .with_state(state);
 
@@ -1097,14 +1290,17 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    println!(
-        "{}",
+    let ready_msg = if let Some(dp) = started_dsh_proxy_port {
+        json!({ "ready": true, "port": actual_port, "pid": std::process::id(), "dshProxyPort": dp })
+    } else {
         json!({ "ready": true, "port": actual_port, "pid": std::process::id() })
-    );
+    };
+    println!("{}", ready_msg);
 
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|v| *v).await;
+            let _ = turbo_proxy_shutdown.stop().await;
         })
         .await
     {
@@ -1182,6 +1378,19 @@ mod tests {
         let a2 = parse_args_from(vec!["--watch-stdin".into(), "--soul-root".into(), "sr".into()]);
         assert!(a2.watch_stdin);
         assert_eq!(a2.soul_root, Some(PathBuf::from("sr")));
+        assert_eq!(a2.dsh_proxy_port, None);
+
+        let a3 = parse_args_from(vec![
+            "--dsh-proxy-port".into(),
+            "43080".into(),
+            "--dsh-upstream".into(),
+            "http://127.0.0.1:3080".into(),
+            "--soul-url".into(),
+            "http://127.0.0.1:7310".into(),
+        ]);
+        assert_eq!(a3.dsh_proxy_port, Some(43080));
+        assert_eq!(a3.dsh_upstream.as_deref(), Some("http://127.0.0.1:3080"));
+        assert_eq!(a3.soul_url.as_deref(), Some("http://127.0.0.1:7310"));
     }
 
     #[tokio::test]
@@ -1221,6 +1430,8 @@ mod tests {
             diag_inflight: Arc::new(SyncMutex::new(HashSet::new())),
             soul_cache: Arc::new(RwLock::new(None)),
             soul_scanning: Arc::new(AtomicBool::new(false)),
+            peer_probe: PeerProbeState::new(),
+            turbo_proxy: TurboProxyManager::new(),
             shutdown_tx,
         };
 

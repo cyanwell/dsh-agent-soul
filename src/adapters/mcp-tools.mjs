@@ -12,6 +12,7 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 // ★ 2026-11-11：QQ 只读工具面单独成一个模块（adapters/qq/）。理由见那个文件的头注释：
 //   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
+import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
 import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 
@@ -929,7 +930,33 @@ export const TOOLS = [
     description: t.description,
     inputSchema: qqJsonSchema(t),
   })),
+  ...FEDERATION_MCP_TOOL_DEFS,
 ];
+
+/**
+ * 返回当前可暴露的 MCP 工具全集（静态核心 + 热加载插件动态 MCP 工具）。
+ * ★ AGENT_SOUL_READONLY=1 时严格只暴露经 write-manifest 冻结的静态 TOOLS，保证 G1 fail-closed。
+ */
+export function getAllTools() {
+  if (readonlyEnabled()) return TOOLS;
+  const host = globalThis.__pluginHost;
+  if (!host || typeof host.listMcpTools !== 'function') return TOOLS;
+  let dyn = [];
+  try { dyn = host.listMcpTools() || []; } catch { dyn = []; }
+  if (!Array.isArray(dyn) || !dyn.length) return TOOLS;
+  const seen = new Set(TOOLS.map((t) => t.name));
+  const merged = [...TOOLS];
+  for (const t of dyn) {
+    if (!t || !t.name || seen.has(t.name)) continue;
+    seen.add(t.name);
+    merged.push({
+      name: t.name,
+      description: t.description || '',
+      inputSchema: t.inputSchema || { type: 'object', properties: {} },
+    });
+  }
+  return merged;
+}
 
 // ── 账本：选源与动作 ─────────────────────────────────────────
 //
@@ -1099,6 +1126,16 @@ export async function callTool(name, args, ctx = {}) {
   //   只读进程里那本身就是一次写盘）。★ 名字只认 ECHO_TOOL_NAMES 这张表。
   if (typeof name === 'string' && ECHO_TOOL_NAMES.includes(name)) {
     return runEchoTool(name, args || {});
+  }
+  if (typeof name === 'string' && isFederationMcpTool(name)) {
+    return handleFederationMcpTool(name, args || {}, { mesh: globalThis.__federationMesh });
+  }
+  if (!readonlyEnabled() && typeof name === 'string') {
+    const pHost = globalThis.__pluginHost;
+    if (pHost && typeof pHost.hasMcpTool === 'function' && pHost.hasMcpTool(name)) {
+      const res = await pHost.callMcpTool(name, args || {}, ctx);
+      return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
+    }
   }
   const s = store();
   const cfg = s.__cfg;

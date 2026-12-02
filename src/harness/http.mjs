@@ -1,0 +1,181 @@
+// AgentSoul v4 原生 Harness & MCP Client Hub HTTP 管理路由
+//
+// 路由清单：
+//   GET    /api/harness/status                       运行态总览（activeTurns / subtasks / stats / mcpHub / coderTools）
+//   POST   /api/harness/steer                        向活跃或空闲会话注入 Steer 纠偏指令
+//   POST   /api/harness/abort                        优雅中止活跃会话回合
+//   GET    /api/harness/mcp-servers                  查看外部 MCP Server 列表
+//   POST   /api/harness/mcp-servers                  添加并可选立即连接外部 MCP Server（stdio / http）
+//   POST   /api/harness/mcp-servers/:id/reconnect    重连指定外部 MCP Server
+//   POST   /api/harness/mcp-servers/:id/disconnect   断开指定外部 MCP Server
+//   DELETE /api/harness/mcp-servers/:id              移除外部 MCP Server 并彻底回收其命名空间工具
+
+const MAX_BODY_BYTES = 1 * 1024 * 1024;
+
+function sendJson(res, code, obj) {
+  if (!res || res.writableEnded || res.headersSent) return;
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        try { req.destroy(); } catch {}
+        reject(new Error('请求体超过上限'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (!total) return resolve({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return resolve(parsed);
+        reject(new Error('请求体必须是 JSON 对象'));
+      } catch {
+        reject(new Error('JSON 解析失败'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+export function isHarnessPath(pathname) {
+  const p = String(pathname || '');
+  return p === '/api/harness' || p.startsWith('/api/harness/');
+}
+
+export async function handleHarnessApi(req, res, pathname, { harnessRuntime = null, mcpHub = null } = {}) {
+  const p = String(pathname || '');
+  if (!isHarnessPath(p)) return false;
+
+  const method = String((req && req.method) || 'GET').toUpperCase();
+
+  try {
+    if (p === '/api/harness/status' || p === '/api/harness') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '只支持 GET' });
+        return true;
+      }
+      const view = harnessRuntime && typeof harnessRuntime.view === 'function'
+        ? harnessRuntime.view()
+        : { ok: true, activeTurns: [], subtasks: [], stats: {} };
+      const hubView = mcpHub && typeof mcpHub.view === 'function' ? mcpHub.view() : { servers: [], totalTools: 0 };
+      sendJson(res, 200, { ok: true, ...view, mcpHub: view.mcpHub || hubView });
+      return true;
+    }
+
+    if (p === '/api/harness/steer') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      if (!harnessRuntime) {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const sid = String(body.sessionId || '').trim();
+      const text = String(body.text || '').trim();
+      if (!sid || !text) {
+        sendJson(res, 400, { ok: false, error: '缺少 sessionId 或 text' });
+        return true;
+      }
+      const r = harnessRuntime.steer(sid, text, body.meta || {});
+      sendJson(res, r && r.ok !== false ? 200 : 400, r || { ok: true });
+      return true;
+    }
+
+    if (p === '/api/harness/abort') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      if (!harnessRuntime) {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const sid = String(body.sessionId || '').trim();
+      if (!sid) {
+        sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+        return true;
+      }
+      const r = harnessRuntime.abort(sid, body.reason || 'api-abort', { cascade: body.cascade !== false });
+      sendJson(res, 200, r);
+      return true;
+    }
+
+    if (p === '/api/harness/mcp-servers') {
+      if (!mcpHub) {
+        sendJson(res, 503, { ok: false, error: 'MCP Client Hub 未挂载' });
+        return true;
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        sendJson(res, 200, { ok: true, ...mcpHub.view() });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const added = mcpHub.addServer(body);
+        let conn = null;
+        if (body.connect !== false) {
+          conn = await mcpHub.connect(added.id || body.id);
+        }
+        sendJson(res, 200, { ok: true, server: added, connect: conn, hub: mcpHub.view() });
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: '只支持 GET 或 POST' });
+      return true;
+    }
+
+    if (p.startsWith('/api/harness/mcp-servers/')) {
+      if (!mcpHub) {
+        sendJson(res, 503, { ok: false, error: 'MCP Client Hub 未挂载' });
+        return true;
+      }
+      const rest = p.slice('/api/harness/mcp-servers/'.length);
+      const parts = rest.split('/').filter(Boolean);
+      const id = decodeURIComponent(parts[0] || '');
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: '缺少 serverId' });
+        return true;
+      }
+      if (parts.length === 1 && method === 'DELETE') {
+        const r = await mcpHub.removeServer(id);
+        sendJson(res, 200, { ok: true, removed: r, hub: mcpHub.view() });
+        return true;
+      }
+      if (parts.length === 2 && method === 'POST') {
+        const action = parts[1];
+        if (action === 'reconnect' || action === 'connect') {
+          const r = action === 'reconnect' ? await mcpHub.reconnect(id) : await mcpHub.connect(id);
+          sendJson(res, r && r.ok !== false ? 200 : 502, { ...r, hub: mcpHub.view() });
+          return true;
+        }
+        if (action === 'disconnect') {
+          const r = await mcpHub.disconnect(id);
+          sendJson(res, 200, { ok: true, result: r, hub: mcpHub.view() });
+          return true;
+        }
+      }
+    }
+
+    sendJson(res, 404, { ok: false, error: '未知 Harness 路由: ' + p });
+    return true;
+  } catch (e) {
+    sendJson(res, 400, { ok: false, error: String((e && e.message) || e).slice(0, 300) });
+    return true;
+  }
+}
