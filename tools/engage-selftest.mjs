@@ -164,8 +164,8 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
   e.noteSpeaker('90000001', SPEAKER)
   ok('有戳过的人时优先戳他', e.pokeTarget('90000001') === String(POKER), '期望 ' + POKER + '，实际 ' + e.pokeTarget('90000001'))
   // 没戳过的群 → 退到最后说话的人
-  e.noteSpeaker('910808035', 888888)
-  ok('没戳过的群退到说话的人', e.pokeTarget('910808035') === '888888', e.pokeTarget('910808035'))
+  e.noteSpeaker('90000002', 888888)
+  ok('没戳过的群退到说话的人', e.pokeTarget('90000002') === '888888', e.pokeTarget('90000002'))
   // 两样都没有 → 空（不在猜）
   ok('都没有时返回空', e.pokeTarget('1131366732') === '', JSON.stringify(e.pokeTarget('1131366732')))
   // 非法 QQ 号不算

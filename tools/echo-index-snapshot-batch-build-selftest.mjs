@@ -361,7 +361,7 @@ function conserved(name, r) {
 
 // ── T12 tilde SID：冻结快照经真实 batch builder 构建并进入全局 feed ──────────────
 {
-  const sid = 'jinglan~003Amain';
+  const sid = 'fixture~003Amain';
   const snap = makeSnapshot('t12-tilde-sid', [{
     sid,
     words: [wordRow({ sid, seq: 3, text: 'tilde-sid-word' })],

@@ -36,7 +36,7 @@ const runImporter = (fixture) => spawnSync(NODE, [
 ], { encoding: 'utf8' });
 
 try {
-  const validId = 'jinglan~003Amain';
+  const validId = 'fixture~003Amain';
   const valid = writeFixture('valid', validId);
   const built = runImporter(valid);
   const receipt = JSON.parse(built.stdout);

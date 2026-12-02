@@ -1,11 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { isDevelopmentResidualName } from '../tools/payload-policy.mjs';
 import {
   isForbiddenRepoPath,
   checkSelfTemplateContract,
   scanAndSanitizeText,
+  listGitPaths,
 } from '../.githooks/privacy-guard.mjs';
+
+function gitAvailable() {
+  try { execFileSync('git', ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
+}
+
+// ★ 回归：git 默认 core.quotepath=true 会把非 ASCII 路径输出成带引号的八进制转义，
+//   旧实现按行切分后拿去 fs.existsSync → 恒为 false → 中文文件名的文件全部被静默跳过。
+test('listGitPaths returns real (unquoted) non-ASCII paths that exist on disk', { skip: !gitAvailable() }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'privacy-guard-git-'));
+  try {
+    const run = (args) => execFileSync('git', ['-c', 'core.quotepath=true', ...args], { cwd: root, stdio: 'pipe' });
+    run(['init', '-q']);
+    fs.mkdirSync(path.join(root, 'docs'));
+    fs.writeFileSync(path.join(root, 'docs', '接入-说明.md'), 'x\n');
+    fs.writeFileSync(path.join(root, 'plain.md'), 'y\n');
+    run(['add', '.']);
+    const staged = listGitPaths(['diff', '--cached', '--name-only'], root);
+    const tracked = listGitPaths(['ls-files'], root);
+    for (const list of [staged, tracked]) {
+      assert.ok(list.includes('docs/接入-说明.md'), 'non-ASCII path must come back verbatim, got ' + JSON.stringify(list));
+      for (const rel of list) assert.ok(fs.existsSync(path.join(root, rel)), 'listed path must exist: ' + rel);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('payload-policy rejects _tmp-* scripts, logs, backups, config.json, token.txt', () => {
   assert.equal(isDevelopmentResidualName('_tmp-secret-context.mjs'), true);

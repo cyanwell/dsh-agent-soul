@@ -32,7 +32,7 @@ src/llm/client.mjs、src/agent/loop.mjs、src/organs/compaction.mjs、src/organs
 **本文所有代码证据都写函数名，可以 grep 复核：**
 
 ~~~powershell
-$b = "C:\Users\pc\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai"
+$b = "C:\Users\<USER>\AppData\Local\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai"
 Select-String -Path "$b\dsh-compaction-basic\lib\index.js" -Pattern "function selectCompactableRange"
 ~~~
 

@@ -184,15 +184,26 @@ function git(args, root = REPO_ROOT) {
   return execFileSync(GIT_BIN, args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
+/**
+ * 列出 git 给的路径（ls-files / diff --name-only 等），**一律用 -z**。
+ *
+ * ★ 为什么必须 -z：git 默认 core.quotepath=true，含非 ASCII 的路径会被输出成
+ *   `"docs/\344\272\244..."`（带引号的八进制转义）。旧写法按行切分后直接
+ *   path.join(REPO_ROOT, rel) → fs.existsSync 恒为 false → `continue` ——
+ *   **所有中文文件名的文件都被静默跳过**（docs/ 下 14 个、aurabot 模板 1 个），
+ *   --check-repo 却报「passed」。这是放行型失败：检查没做，看起来却和「做了且干净」一样。
+ *   -z 输出不做任何转义、以 NUL 分隔，和文件系统上的名字逐字节一致。
+ */
+export function listGitPaths(args, root = REPO_ROOT) {
+  return git([...args, '-z'], root).split('\0').filter(Boolean)
+}
+
 function runStaged({ autoFix }) {
   const localRules = loadLocalPrivacyRules()
-  const staged = git(['diff', '--cached', '--name-only', '--diff-filter=ACMR'])
-    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+  const staged = listGitPaths(['diff', '--cached', '--name-only', '--diff-filter=ACMR'])
   if (!staged.length) return 0
 
-  const unstagedSet = new Set(
-    git(['diff', '--name-only']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-  )
+  const unstagedSet = new Set(listGitPaths(['diff', '--name-only']))
 
   const blockers = []
   const fixedFiles = []
@@ -205,15 +216,17 @@ function runStaged({ autoFix }) {
     }
     if (BINARY_EXT.test(rel)) continue
     const abs = path.join(REPO_ROOT, rel)
-    if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue
+    if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) continue
 
     // Read staged blob via git show :rel so partially-staged commits are inspected accurately.
+    // ★ 读不到暂存内容 = 没检查。旧写法 `continue` 是静默放行；这里改成拦下（fail-closed）。
     let stagedText
     try {
       const buf = execFileSync(GIT_BIN, ['show', `:${rel}`], { cwd: REPO_ROOT, maxBuffer: 64 * 1024 * 1024 })
       if (buf.includes(0)) continue
       stagedText = buf.toString('utf8')
-    } catch {
+    } catch (e) {
+      blockers.push({ file: rel, line: 0, kind: 'Cannot read staged content (not inspected): ' + String((e && e.message) || e).split(/\r?\n/)[0].slice(0, 120) })
       continue
     }
 
@@ -322,14 +335,18 @@ function runCheckDir(targetDir, { autoFix = false } = {}) {
 
 function runRepo({ autoFix = false }) {
   const localRules = loadLocalPrivacyRules()
-  const files = git(['ls-files']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+  const files = listGitPaths(['ls-files'])
   const blockers = []
+  const missing = []
   let changedFiles = 0
+  let inspected = 0
 
   for (const rel of files) {
     if (BINARY_EXT.test(rel)) continue
     const abs = path.join(REPO_ROOT, rel)
-    if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) continue
+    if (!fs.existsSync(abs)) { missing.push(rel); continue }
+    if (fs.statSync(abs).isDirectory()) continue
+    inspected++
     const buf = fs.readFileSync(abs)
     if (buf.includes(0)) continue
     const text = buf.toString('utf8')
@@ -346,12 +363,17 @@ function runRepo({ autoFix = false }) {
   }
 
   if (autoFix) console.log(`Repo auto-sanitize complete: ${changedFiles} file(s) updated.`)
+  // ★ 「列出来却没检查」必须说出来 —— 否则数字看着对（N tracked files），实际只验了一部分。
+  if (missing.length) {
+    console.error(`⚠ ${missing.length} tracked file(s) missing from the working tree were NOT inspected:`)
+    for (const m of missing.slice(0, 10)) console.error(`  ${m}`)
+  }
   if (blockers.length) {
     console.error(`⛔ Remaining blockers (${blockers.length}):`)
     for (const b of blockers.slice(0, 25)) console.error(`  ${b.file}:${b.line}  ${b.kind}`)
     return 1
   }
-  console.log(`✓ Repo privacy/secret check passed (${files.length} tracked files).`)
+  console.log(`✓ Repo privacy/secret check passed (${files.length} tracked files, ${inspected} text files inspected).`)
   return 0
 }
 

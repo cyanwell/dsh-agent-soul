@@ -24,7 +24,7 @@
 
 | 序 | 来源 | 位置 | 说明 |
 |---|---|---|---|
-| ① | 启动日志 | `<DSH_HOME>\guard\logs\server-*.out.log` | 桌面「DSH服务」图标启动时写的。没配目录 → 依次看环境变量 `DSH_HOME`、开发机默认 `D:/AI/dsh/home` |
+| ① | 启动日志 | `<DSH_HOME>\guard\logs\server-*.out.log` | 桌面「DSH服务」图标启动时写的。没配目录 → 依次看环境变量 `DSH_HOME`、开发机默认 `<DshHome>` |
 | ② | origin 文件 | `dsh-yanqing-heartbeat/dsh-origin.txt` | 心跳插件启动时写下的「我自己的 origin」 |
 
 **两条来源是同一种记录**：谁最后写，谁代表最近一次启动。所以规则是：
@@ -79,8 +79,8 @@ DSH 若**不由那个写日志的脚本启动**（比如直接双击沙箱 exe�
 
 | 键 | 默认 | 什么时候改 |
 |---|---|---|
-| `integrations.dshLogDir` | `<DSH_HOME>/guard/logs`（开发机 `D:/AI/dsh/home/guard/logs`） | 启动日志写在别处 |
-| `integrations.dshOriginFile` | 开发机默认 `D:/AI/dsh-tools/dsh-yanqing-heartbeat/dsh-origin.txt`（**文件存在才用**） | 插件装在别处 |
+| `integrations.dshLogDir` | `<DSH_HOME>/guard/logs`（开发机 `<DshHome>/guard/logs`） | 启动日志写在别处 |
+| `integrations.dshOriginFile` | 开发机默认 `<DshTools>/dsh-yanqing-heartbeat/dsh-origin.txt`（**文件存在才用**） | 插件装在别处 |
 
 ---
 
@@ -89,14 +89,14 @@ DSH 若**不由那个写日志的脚本启动**（比如直接双击沙箱 exe�
 一条命令，输出里**只有 origin / 来源 / 文件名 / 布尔量**，可以直接贴进聊天记录：
 
 ```powershell
-& 'D:\AI\dsh\node.exe' 'D:\AI\agent-soul\tools\dsh-origin-probe.mjs'
+& '<DshRoot>\node.exe' '<RepoRoot>\tools\dsh-origin-probe.mjs'
 ```
 
 本机实测（2026-11-11）：
 
 ```
-日志目录   D:\AI\dsh\home\guard\logs
-origin文件 D:/AI/dsh-tools/dsh-yanqing-heartbeat/dsh-origin.txt
+日志目录   <DshHome>\guard\logs
+origin文件 <DshTools>/dsh-yanqing-heartbeat/dsh-origin.txt
 来源       dsh-origin-file / dsh-origin.txt
 origin     http://127.0.0.1:49394
 心跳地址   http://127.0.0.1:49394/heartbeat/auto

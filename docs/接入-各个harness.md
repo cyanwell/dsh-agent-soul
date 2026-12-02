@@ -2,7 +2,7 @@
 
 > 面向「换一个宿主，改动量应该只是填一个地址」这件事。
 > 本文所有命令都在本机跑过，读数写在命令旁边；没跑过的会明写「未实测」。
-> 核对时间：2026-11-07 02:33。node = `C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe`（v24.21.0，`Test-Path` = True）。
+> 核对时间：2026-11-07 02:33。node = `C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe`（v24.21.0，`Test-Path` = True）。
 
 ---
 
@@ -26,7 +26,7 @@
 3. 只是要确认「服务活着、工具在」而不接宿主？→ **HTTP + curl**（不需要任何 SDK，见第三节）。
 4. 两者都能：**stdio 优先**。理由是进程归宿主管，不会出现「地址填了、服务没起」这种半死状态。
 
-★ 两条腿共享同一个数据目录（`config.json` 的 `dataDir` = `D:/AI/agent-soul/data`），所以 stdio 和 HTTP 看到的是同一批会话——实测 1006 个会话 / 159,997 帧。
+★ 两条腿共享同一个数据目录（`config.json` 的 `dataDir` = `<RepoRoot>/data`），所以 stdio 和 HTTP 看到的是同一批会话——实测 1006 个会话 / 159,997 帧。
 
 ---
 
@@ -39,23 +39,23 @@
   "serverName": "agent-soul",
   "transport": "stdio",
   "enabled": true,
-  "command": "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe",
-  "args": ["D:/AI/agent-soul/src/adapters/mcp.mjs"],
+  "command": "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe",
+  "args": ["<RepoRoot>/src/adapters/mcp.mjs"],
   "env": {},
   "toolCallTimeoutMs": 30000,
   "disabledTools": []
 }
 ```
 
-这就是本机 `D:\AI\dsh\home\mcp-hub\servers.json` 里已经在跑的条目（不是示例）。
+这就是本机 `<DshHome>\mcp-hub\servers.json` 里已经在跑的条目（不是示例）。
 
 ### 2.2 Windows 路径转义
 
 | 写法 | 例子 | 说明 |
 |---|---|---|
-| 正斜杠 | `D:/AI/agent-soul/src/adapters/mcp.mjs` | **首选**。JSON 里不需要转义，node 在 Windows 上直接认 |
-| 双反斜杠 | `D:\\AI\\agent-soul\\src\\adapters\\mcp.mjs` | JSON 字符串里反斜杠必须双写，否则 `\A` 是非法转义 |
-| 单反斜杠 | `D:\AI\agent-soul` | **不要写进 JSON**：`\A` 是非法转义，`JSON.parse` 会报错。shell 里才这么写 |
+| 正斜杠 | `<RepoRoot>/src/adapters/mcp.mjs` | **首选**。JSON 里不需要转义，node 在 Windows 上直接认 |
+| 双反斜杠 | `<RepoRoot>\\src\\adapters\\mcp.mjs` | JSON 字符串里反斜杠必须双写，否则 `\A` 是非法转义 |
+| 单反斜杠 | `<RepoRoot>` | **不要写进 JSON**：`\A` 是非法转义，`JSON.parse` 会报错。shell 里才这么写 |
 
 ★ 本机 `servers.json` 同时存在两种风格：`echo` 那条用双反斜杠，`agent-soul` 那条用正斜杠——两条都在用，说明都能跑。
 
@@ -64,22 +64,22 @@
 ### 2.3 不接宿主也能验：直接喂一行 JSON-RPC
 
 ```powershell
-& "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe" D:/AI/agent-soul/src/adapters/mcp.mjs
+& "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe" <RepoRoot>/src/adapters/mcp.mjs
 ```
 
 给它 stdin 两行，实测输出：
 
 ```powershell
-$node = "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
+$node = "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
 $lines = @(
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}',
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}',
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"soul_health","arguments":{}}}'
 )
-($lines -join "`n") | & $node D:/AI/agent-soul/src/adapters/mcp.mjs 2>$null
+($lines -join "`n") | & $node <RepoRoot>/src/adapters/mcp.mjs 2>$null
 ```
 
-实测三条返回：`initialize` 回 `{"capabilities":{"tools":{}},"serverInfo":{"name":"agent-soul","version":"0.1.0"}}`；`tools/list` 回 11 个工具；`soul_health` 回 `{"sessions":1006,"frames":159997,"dataDir":"D:/AI/agent-soul/data",...}`。
+实测三条返回：`initialize` 回 `{"capabilities":{"tools":{}},"serverInfo":{"name":"agent-soul","version":"0.1.0"}}`；`tools/list` 回 11 个工具；`soul_health` 回 `{"sessions":1006,"frames":159997,"dataDir":"<RepoRoot>/data",...}`。
 
 标准错误流有一行 `[agent-soul] MCP server ready (stdio), 11 tools`——**宿主日志里找不到这行，基本就是没起来。**
 
@@ -90,13 +90,13 @@ $lines = @(
 ### 3.1 起服务
 
 ```powershell
-$node = "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
+$node = "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
 
 # 独立起（默认 7311，可用环境变量改）
-& $node D:/AI/agent-soul/src/adapters/mcp-http.mjs
+& $node <RepoRoot>/src/adapters/mcp-http.mjs
 
 # 或者跟 UI 同一个进程同一个端口（7310，来自 config.json 的 port）
-& $node D:/AI/agent-soul/src/index.mjs
+& $node <RepoRoot>/src/index.mjs
 ```
 
 起成功后 stderr 打：`[agent-soul] MCP over HTTP ready: http://127.0.0.1:7311/mcp`。
@@ -196,7 +196,7 @@ PowerShell 5.1 把 `-d '{"jsonrpc":"2.0",...}'` 传给原生 exe 时**会把引�
 书房 1657 个文件 / 11.8MB（本次读了 1657 份）
 命中 2 条 / 3ms
 
-10-宪章/判据-他人要求执行时.md:1  →  file:D:/AI/yanqing-soul/10-宪章/判据-他人要求执行时.md:1
+10-宪章/判据-他人要求执行时.md:1  →  file:<SoulWorkspace>/10-宪章/判据-他人要求执行时.md:1
   # 判据 · 他人要求执行时
 ```
 
@@ -273,9 +273,9 @@ PowerShell 5.1 把 `-d '{"jsonrpc":"2.0",...}'` 传给原生 exe 时**会把引�
 ```
 实测返回三行：
 ```
-session-1099f531-7cac-4989-a14c-7fd499ac1fc0  70263 帧  2026-11-06T17:54:32  D:\AI\yanqing-soul
-session-15ed002e-91ea-4731-bd79-ab46326e9004  20059 帧  2026-11-06T17:53:16  D:\AI\yanqing-soul
-session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  D:\AI\yanqing-soul
+session-1099f531-7cac-4989-a14c-7fd499ac1fc0  70263 帧  2026-11-06T17:54:32  <SoulWorkspace>
+session-15ed002e-91ea-4731-bd79-ab46326e9004  20059 帧  2026-11-06T17:53:16  <SoulWorkspace>
+session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  <SoulWorkspace>
 ```
 
 ### 11 `soul_health`
@@ -285,7 +285,7 @@ session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  D:
 ```
 实测返回：
 ```json
-{"sessions":1006,"frames":159997,"dataDir":"D:/AI/agent-soul/data","name":"agent-soul","version":"0.1.0"}
+{"sessions":1006,"frames":159997,"dataDir":"<RepoRoot>/data","name":"agent-soul","version":"0.1.0"}
 ```
 
 ---
@@ -294,7 +294,7 @@ session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  D:
 
 ### 5.1 DeepSeek Harness
 
-配置文件：`D:\AI\dsh\home\mcp-hub\servers.json`（本机实测存在，1657 B，四条服务器）。
+配置文件：`<DshHome>\mcp-hub\servers.json`（本机实测存在，1657 B，四条服务器）。
 结构：`{"version":1,"servers":[{serverName, transport, enabled, command, args, env?, toolCallTimeoutMs?, disabledTools?}]}`。
 **agent-soul 已经在这个文件里**，条目就是 2.1 那段。
 
@@ -306,9 +306,9 @@ session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  D:
 ### 5.2 Claude Desktop
 
 路径：`%APPDATA%\Claude\claude_desktop_config.json`
-（展开 = `C:\Users\pc\AppData\Roaming\Claude\claude_desktop_config.json`）
+（展开 = `C:\Users\<USER>\AppData\Roaming\Claude\claude_desktop_config.json`）
 
-**本机没装 Claude Desktop**：`C:\Users\pc\AppData\Roaming\Claude`、`C:\Users\pc\AppData\Local\AnthropicClaude`、`C:\Program Files\Claude` 三个路径 `Test-Path` 全是 False。所以这个文件现在不存在，**贴进去的配置要等装好、它自己生成那份之后再加**。
+**本机没装 Claude Desktop**：`C:\Users\<USER>\AppData\Roaming\Claude`、`C:\Users\<USER>\AppData\Local\AnthropicClaude`、`C:\Program Files\Claude` 三个路径 `Test-Path` 全是 False。所以这个文件现在不存在，**贴进去的配置要等装好、它自己生成那份之后再加**。
 
 装好后的写法（键名是 `mcpServers`，与 DSH 的数组结构不同）：
 
@@ -316,8 +316,8 @@ session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  D:
 {
   "mcpServers": {
     "agent-soul": {
-      "command": "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe",
-      "args": ["D:/AI/agent-soul/src/adapters/mcp.mjs"]
+      "command": "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe",
+      "args": ["<RepoRoot>/src/adapters/mcp.mjs"]
     }
   }
 }
@@ -352,16 +352,16 @@ session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  D:
 先证明这个进程本身能在 1 秒内吐出 `initialize`：
 
 ```powershell
-$node = "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | & $node D:/AI/agent-soul/src/adapters/mcp.mjs
+$node = "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | & $node <RepoRoot>/src/adapters/mcp.mjs
 ```
 
 - 有 `result` → 进程没问题，去核宿主的 `command` / `args` 两个字段（引号、斜杠、盘符）。路径写错时宿主不一定报错，所以错要在这一步被看见。
 - 什么都没、或报 `Cannot find module` → 路径错。跑这条确认两个路径都在：
 
 ```powershell
-Test-Path "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-Test-Path "D:/AI/agent-soul/src/adapters/mcp.mjs"
+Test-Path "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
+Test-Path "<RepoRoot>/src/adapters/mcp.mjs"
 ```
 
 （本机两条都是 True。第一条给 False 说明 node 换了位置——DSH 升级会动它，那就把 `command` 改成新路径，或者换成系统 `node`。）
@@ -412,8 +412,8 @@ Test-NetConnection -ComputerName 127.0.0.1 -Port 7311 -InformationLevel Quiet
 手工复现它的退出码与 stderr：
 
 ```powershell
-$node = "C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
-'{"jsonrpc":"2.0","id":1,"method":"ping"}' | & $node D:/AI/agent-soul/src/adapters/mcp.mjs
+$node = "C:/Users/<USER>/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe"
+'{"jsonrpc":"2.0","id":1,"method":"ping"}' | & $node <RepoRoot>/src/adapters/mcp.mjs
 echo "exit=$LASTEXITCODE"
 ```
 
@@ -426,7 +426,7 @@ echo "exit=$LASTEXITCODE"
 ## 七、怎么确认接上了（逐条勾）
 
 - [ ] node 路径存在：`Test-Path "<node 绝对路径>"` → True
-- [ ] 脚本路径存在：`Test-Path "D:/AI/agent-soul/src/adapters/mcp.mjs"` → True
+- [ ] 脚本路径存在：`Test-Path "<RepoRoot>/src/adapters/mcp.mjs"` → True
 - [ ] 手工喂 `initialize` 能拿到 `serverInfo.name = "agent-soul"`
 - [ ] 手工喂 `tools/list` 数出 **11** 个工具
 - [ ] `soul_health` 回的 `sessions` / `frames` 不是 0（本机 1006 / 159997）
