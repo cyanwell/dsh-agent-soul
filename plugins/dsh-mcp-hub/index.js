@@ -18,6 +18,7 @@
 import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, appendFileSync } from 'node:fs'
 import { join, dirname, isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 
 export const name = 'dsh-mcp-hub'
@@ -33,7 +34,9 @@ const INVALID_NAME_CHARS = /[^A-Za-z0-9_-]/g
 const TRANSPORTS = new Set(['stdio', 'streamable-http'])
 
 export function dshHome() {
-  return process.env.DSH_HOME || '<DshHome>\\home'
+  // ★ 2026-12-02 复核修：隐私清理后的兜底是字面量 '<DshHome>\\home'（非法路径）。
+  //   插件跑在宿主进程里，DSH_HOME 总在；没有就退回 ~/.dsh（与 src/aurabot 的口径一致）。
+  return String(process.env.DSH_HOME || '').trim() || join(homedir(), '.dsh')
 }
 
 export function serversFilePath() {

@@ -102,9 +102,10 @@ export const DEFAULTS = {
   // ★ 2026-12-02：运行模式与可选模块开关（设置页「功能模块」一组；默认值与改动前的行为一致）
   mode: 'full',                    // full | memory（见 applyRunMode）
   aurabot: { enabled: true },      // false = 不加载 src/aurabot/（QQ 机器人扩展）
-  chat: { enabled: true },         // 手机通道（真正的默认值与校验在 src/chat/mobile.mjs 的 chatSettings）
+  // ★ chat **不**放这里（复核修）：loadManagedConfig 会把 DEFAULTS 合进托管配置再查「手机通道必须关」，
+  //   放一个 enabled:true 进来，所有托管预检都会失败。默认值在 src/chat/mobile.mjs 的 CHAT_DEFAULTS。
   index: { autoSync: true, intervalMin: 10 },   // 自动建索引 / 增量同步（src/organs/index-autosync.mjs）
-  sync: { sourceRoot: null },      // DSH 会话目录（同步来源）；null = 不同步（见 util/sync-root-policy.mjs）
+  sync: { sourceRoot: null },      // DSH 会话目录（同步来源）；null = 不同步（见 util/sync-root-policy.mjs）；sync.enabled 缺省 = 开
 
   // LLM：默认走 DeepSeek 官方 OpenAI 兼容端点
   // ★ 2026-11-10（1.0.2）：从「一个地址 + 一个明文 key」扩到「协议 + 秘密引用」。

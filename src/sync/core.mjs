@@ -28,11 +28,68 @@ function saveState(s) {
   fs.writeFileSync(statePath, JSON.stringify(s, null, 2), 'utf8');
 }
 
+// ── 2026-12-02 复核修：逐文件记账，水位只在「没有积压」时推进 ──────────────
+//
+// ★ 以前的 bug（注释里写着「历史慢慢补」，代码却补不到）：
+//   每轮最多处理 40 个文件，但**不管处理完没有**都把 state.at 推到现在；
+//   下一轮按 mtime >= at - 2 分钟过滤 —— 没轮到的旧文件从此永远落在窗口外。
+//   新装、换数据目录、或一次积压超过 40 个会话时，多出来的历史一个都进不来。
+// ★ 现在：
+//   ① 每个文件处理完记下它当时的 mtime:size（state.mtimes），下一轮只挑「没记过或变了」的；
+//   ② state.at 只在这一轮把候选全部处理完（没有积压、没有读不出的）时才推进；
+//   ③ 升级前的水位文件没有逐文件记录：同步过（有 seq 水位）且早于旧水位窗口的，按「没变」处理 ——
+//      不为升级重读一遍全部历史；被旧 bug 漏掉的会话没有 seq 水位，会被补上；
+//   ④ 记下 state.sourceRoot：换了会话目录就清掉 at 与逐文件记录（seq 水位与偏移按会话 id 记，照常保留）；
+//   ⑤ 会话目录读不出（盘没挂上 / 权限）时这一轮不落盘 —— 以前照样把 at 推到现在，
+//      目录回来以后，断开期间改过的会话就被跳过了。
+const STABLE_MS = 120000;   // 与旧的 2 分钟宽限同一个数：比这更新的文件可能正在被写
+const fileKey = (f) => Math.round(f.mtime) + ':' + f.size;
+function sameRoot(a, b) {
+  if (!a || !b) return false;
+  const norm = (p) => { const r = path.resolve(String(p)); return process.platform === 'win32' ? r.toLowerCase() : r; };
+  return norm(a) === norm(b);
+}
+/** 换了会话目录：逐文件记录与时间水位作废（返回是否重置过）。 */
+function adoptRoot(state) {
+  if (state.sourceRoot && sameRoot(state.sourceRoot, sourceRoot)) return false;
+  const had = Boolean(state.sourceRoot);
+  if (had) { state.at = null; state.mtimes = {}; }
+  state.sourceRoot = sourceRoot;
+  return had;
+}
+function pickChanged(files, state) {
+  const marks = state.mtimes || {};
+  let legacyMs = 0;
+  if (state.at) { const t = clock.parse(state.at); if (!Number.isNaN(t)) legacyMs = t - STABLE_MS; }
+  const out = [];
+  let unchanged = 0;
+  for (const f of files) {
+    const k = marks[f.id];
+    if (k !== undefined) { if (k !== fileKey(f)) out.push(f); else unchanged++; continue; }
+    if (legacyMs > 0 && state.sessions && state.sessions[f.id] !== undefined && f.mtime < legacyMs) { unchanged++; continue; }
+    out.push(f);
+  }
+  return { changed: out, unchanged };
+}
+function markDone(state, f) {
+  if (dryRun) return;
+  state.mtimes = state.mtimes || {};
+  state.mtimes[f.id] = fileKey(f);
+}
+let rootWarnAt = 0;
+function warnRoot(why) {
+  const now = clock.now();
+  if (now - rootWarnAt < 10 * 60 * 1000) return;   // 十分钟说一次，不刷屏
+  rootWarnAt = now;
+  try { logger.log('[同步] 会话目录读不出，这一轮跳过（不推进水位）：' + why); } catch {}
+}
+
 // ── 找所有 DSH 会话文件 ───────────────────────────────
-function findFiles(root, depth = 0, out = []) {
+function findFiles(root, depth = 0, out = [], meta = null) {
   if (depth > 4) return out;
   let ents;
-  try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return out; }
+  try { ents = fs.readdirSync(root, { withFileTypes: true }); }
+  catch (e) { if (depth === 0 && meta) meta.rootError = (e && e.code) || String((e && e.message) || e); return out; }
   for (const e of ents) {
     const p = path.join(root, e.name);
     if (e.isDirectory()) findFiles(p, depth + 1, out);
@@ -104,7 +161,11 @@ async function findFilesAsync(root, pacer, alive) {
   while (stack.length) {
     const { dir, depth } = stack.pop();
     let ents;
-    try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); }
+    catch (e) {
+      if (depth === 0) return { out, aborted: false, rootError: (e && e.code) || String((e && e.message) || e) };
+      continue;
+    }
     for (const e of ents) {
       const p = path.join(dir, e.name);
       if (e.isDirectory()) { if (depth < 4) stack.push({ dir: p, depth: depth + 1 }); }
@@ -368,7 +429,11 @@ async function syncOneAsync(f, state, ctx) {
 /** 跑一轮同步。返回 { scanned, wrote, touched, notes } —— 主进程定时器调它 */
 function round() {
   const state = loadState();
-  let files = findFiles(sourceRoot);
+  state.sessions = state.sessions || {};
+  const meta = {};
+  let files = findFiles(sourceRoot, 0, [], meta);
+  if (meta.rootError) { warnRoot(meta.rootError); return { files: 0, wrote: 0, touched: 0, skipped: 0, unreadable: true }; }
+  adoptRoot(state);
   if (since) {
     const t = clock.create(since).getTime();
     files = files.filter(f => f.mtime >= t);
@@ -386,14 +451,11 @@ function round() {
   //
   //   宽限 2 分钟：文件可能正在被写（DSH 每轮 append），mtime 会动；
   //   给一点余量，免得正好卡在写入中间读到半截。
-  let sinceMs = 0;
-  if (state.at) {
-    const t = clock.parse(state.at);
-    if (!Number.isNaN(t)) sinceMs = t - 120000;
-  }
-  const total0 = files.length;
-  if (sinceMs > 0) files = files.filter((f) => f.mtime >= sinceMs);
-  const skippedByMtime = total0 - files.length;
+  // ★ 2026-12-02 复核修：判据从「mtime 晚于全局水位」改为「和上次同步时记下的 mtime:size 不一样」
+  //   （见上面 pickChanged 的长注释）—— 仍然只靠 stat，不解压。
+  const picked = pickChanged(files, state);
+  files = picked.changed;
+  const skippedByMtime = picked.unchanged;
   files.sort((a, b) => b.mtime - a.mtime);
 
   // ★★ 2026-11-07 加的限流 —— 这是 polish-dev 实测抓出来的第二半 bug。
@@ -412,14 +474,22 @@ function round() {
   const pending = files.length;
   if (files.length > MAX_PER_ROUND) files = files.slice(0, MAX_PER_ROUND);
 
-  let totalWrote = 0, touched = 0, skipped = 0;
+  let totalWrote = 0, touched = 0, skipped = 0, unsettled = 0;
   const notes = [];
+  const startedAt = clock.now();
   for (const f of files) {
     const r = syncOne(f, state);
-    if (r.skip) { skipped++; continue; }
+    if (r.skip) {
+      skipped++;
+      // 读不出的文件：已经稳定（2 分钟没动）就记账，等它变了再试；还在写的下一轮再看
+      if (startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+      continue;
+    }
+    markDone(state, f);
     if (r.wrote > 0) { totalWrote += r.wrote; touched++; notes.push('  + ' + r.id.slice(0, 28) + '  ' + r.wrote + ' 帧（累计 ' + r.maxSeq + '）'); }
   }
-  state.at = clock.create().toISOString();
+  // ★ 只有候选全部处理完（没有积压、没有还在写的）才推进时间水位
+  if (pending <= MAX_PER_ROUND && unsettled === 0) state.at = clock.create().toISOString();
   saveState(state);
 
   const stamp = clock.create().toLocaleTimeString('zh-CN', { hour12: false });
@@ -427,7 +497,7 @@ function round() {
     logger.log('[' + stamp + '] 扫 ' + files.length + ' 个会话' + (pending > MAX_PER_ROUND ? '（还剩 ' + (pending - MAX_PER_ROUND) + ' 个排队）' : '') + '（跳过 ' + skippedByMtime + ' 个没变的）→ 写了 ' + totalWrote + ' 帧进 ' + touched + ' 个容器' + (skipped ? '（' + skipped + ' 个读不出）' : ''));
     for (const n of notes.slice(0, 12)) logger.log(n);
   }
-  return { files: files.length, wrote: totalWrote, touched, skipped };
+  return { files: files.length, wrote: totalWrote, touched, skipped, backlog: Math.max(0, pending - MAX_PER_ROUND) };
 }
 
 /**
@@ -460,6 +530,7 @@ async function roundAsync(opts) {
     const pacer = makePacer(yieldMs);
     const alive = () => syncToken === token && !(shouldStop && shouldStop());
     const state = loadState();
+    state.sessions = state.sessions || {};
 
     let files = [];
     const found = await findFilesAsync(sourceRoot, pacer, alive);
@@ -468,37 +539,43 @@ async function roundAsync(opts) {
       if (aborted) { try { saveState(state); } catch {} }   // ★ 同步写，返回前落盘
       return { aborted, why: reason, files: files.length, yields: pacer.yields, maxBlockMs: pacer.maxBlockMs, ...(extra || {}) };
     };
+    // ★ 2026-12-02 复核修：会话目录读不出 → 这一轮什么都不落盘（见 adoptRoot 上面的长注释 ⑤）
+    if (found.rootError) { warnRoot(found.rootError); return { aborted: false, unreadable: true, files: 0, wrote: 0, touched: 0, skipped: 0, yields: pacer.yields, maxBlockMs: pacer.maxBlockMs }; }
     if (found.aborted) return done(true, 'find', { wrote: 0, touched: 0, skipped: 0 });
+    adoptRoot(state);
 
     if (since) {
       const t = clock.create(since).getTime();
       files = files.filter(f => f.mtime >= t);
     }
 
-    let sinceMs = 0;
-    if (state.at) {
-      const t = clock.parse(state.at);
-      if (!Number.isNaN(t)) sinceMs = t - 120000;
-    }
-    const total0 = files.length;
-    if (sinceMs > 0) files = files.filter((f) => f.mtime >= sinceMs);
-    const skippedByMtime = total0 - files.length;
+    // ★ 2026-12-02 复核修：与 round() 同一条判据（pickChanged）
+    const picked = pickChanged(files, state);
+    files = picked.changed;
+    const skippedByMtime = picked.unchanged;
     files.sort((a, b) => b.mtime - a.mtime);
 
     const MAX_PER_ROUND = (typeof state.batch === 'number' && state.batch > 0) ? state.batch : 40;
     const pending = files.length;
     if (files.length > MAX_PER_ROUND) files = files.slice(0, MAX_PER_ROUND);
 
-    let totalWrote = 0, touched = 0, skipped = 0;
+    let totalWrote = 0, touched = 0, skipped = 0, unsettled = 0;
     const notes = [];
+    const startedAt = clock.now();
     for (const f of files) {
       if (!alive()) return done(true, 'loop', { wrote: totalWrote, touched, skipped });
       const r = await syncOneAsync(f, state, { alive, pacer, yieldMs });
       if (r.aborted) return done(true, 'one:' + (r.why || '?'), { wrote: totalWrote, touched, skipped });
-      if (r.skip) { skipped++; continue; }
+      if (r.skip) {
+        skipped++;
+        if (startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+        continue;
+      }
+      markDone(state, f);
       if (r.wrote > 0) { totalWrote += r.wrote; touched++; notes.push('  + ' + r.id.slice(0, 28) + '  ' + r.wrote + ' 帧（累计 ' + r.maxSeq + '）'); }
     }
-    state.at = clock.create().toISOString();
+    // ★ 只有候选全部处理完（没有积压、没有还在写的）才推进时间水位
+    if (pending <= MAX_PER_ROUND && unsettled === 0) state.at = clock.create().toISOString();
     saveState(state);
 
     const stamp = clock.create().toLocaleTimeString('zh-CN', { hour12: false });
@@ -506,7 +583,7 @@ async function roundAsync(opts) {
       logger.log('[' + stamp + '] 扫 ' + files.length + ' 个会话' + (pending > MAX_PER_ROUND ? '（还剩 ' + (pending - MAX_PER_ROUND) + ' 个排队）' : '') + '（跳过 ' + skippedByMtime + ' 个没变的）→ 写了 ' + totalWrote + ' 帧进 ' + touched + ' 个容器' + (skipped ? '（' + skipped + ' 个读不出）' : '') + ' · 让出 ' + pacer.yields + ' 次 / 最长阻塞 ' + pacer.maxBlockMs + 'ms');
       for (const n of notes.slice(0, 12)) logger.log(n);
     }
-    return { files: files.length, wrote: totalWrote, touched, skipped, aborted: false, yields: pacer.yields, maxBlockMs: pacer.maxBlockMs };
+    return { files: files.length, wrote: totalWrote, touched, skipped, backlog: Math.max(0, pending - MAX_PER_ROUND), aborted: false, yields: pacer.yields, maxBlockMs: pacer.maxBlockMs };
   })();
 
   syncRunning = run;

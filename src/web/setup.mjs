@@ -13,7 +13,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEV_PATHS, resolvePath } from '../config.mjs';
+import { DEV_PATHS, resolvePath, loadConfig } from '../config.mjs';
+import { effectiveSyncSourceRoot } from '../util/sync-root-policy.mjs';
 
 export function setupStatePath(dataDir) { return path.join(dataDir || '.', 'setup-state.json'); }
 
@@ -71,6 +72,32 @@ export function shouldRedirectToSetup({ dataDir, store }) {
   try { return !(store && store.list().length > 0); } catch { return false; }
 }
 
+/**
+ * 「已保存的」与「正在运行的」两份设置（2026-12-02 复核补）。
+ * ★ 向导经 POST /api/config 写盘，但这些项都要重启才生效 —— 以前状态口回的是启动时的内存值，
+ *   点完「不同步」刷新页面还显示旧选择，像是没保存上。现在两份都给，不一致就提示重启。
+ */
+export function setupSettingsView(running, { load = loadConfig, resolve = resolvePath } = {}) {
+  let saved = running;
+  let savedError = null;
+  try { saved = load(); } catch (e) { savedError = String((e && e.message) || e).slice(0, 200); }
+  const syncOf = (cfg) => {
+    const eff = effectiveSyncSourceRoot(cfg, { resolve });
+    return { enabled: !(cfg.sync && cfg.sync.enabled === false), configured: (cfg.sync && cfg.sync.sourceRoot) || null, sourceRoot: eff.sourceRoot || null, via: eff.via };
+  };
+  const savedSync = syncOf(saved);
+  const runningSync = syncOf(running);
+  const savedMode = saved.mode === 'memory' ? 'memory' : 'full';
+  const runningMode = running.mode === 'memory' ? 'memory' : 'full';
+  return {
+    mode: savedMode,
+    sync: savedSync,
+    running: { mode: runningMode, sync: runningSync },
+    restartRequired: savedMode !== runningMode || savedSync.sourceRoot !== runningSync.sourceRoot,
+    ...(savedError ? { savedError } : {}),
+  };
+}
+
 export function handleSetupApi(req, res, p, { config, control, store, root }) {
   if (p !== '/api/setup/status' && p !== '/api/setup/complete') return false;
   const send = (code, obj) => {
@@ -90,13 +117,17 @@ export function handleSetupApi(req, res, p, { config, control, store, root }) {
   try { v4Sessions = store ? store.list().length : 0; } catch { v4Sessions = 0; }
   const installRoot = installRootOf(root);
   const pluginsDir = path.join(installRoot, 'plugins');
+  const st = setupSettingsView(config);
   return send(200, {
     ok: true,
     ...readSetupState(config.dataDir),
-    mode: config.mode || 'full',
+    mode: st.mode,                       // 已保存的（重启后生效的）模式
+    running: st.running,                 // 这次启动实际在用的
+    restartRequired: st.restartRequired,
     v4Sessions,
     host: { connected: hosts.length > 0, hosts: hosts.map((h) => ({ host: h.host, caps: h.caps })) },
     plugins: { dir: fs.existsSync(pluginsDir) ? pluginsDir : null, readme: fs.existsSync(path.join(pluginsDir, 'README.md')) ? path.join(pluginsDir, 'README.md') : null },
-    dsh: { configured: (config.sync && config.sync.sourceRoot) || null, candidates: dshSessionCandidates(config) },
+    // 候选里的「config」一项按已保存的值列（刚在向导里选的那一项要显示成已选）
+    dsh: { ...st.sync, candidates: dshSessionCandidates({ sync: { sourceRoot: st.sync.configured } }) },
   });
 }

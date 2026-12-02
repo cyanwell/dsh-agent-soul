@@ -4,10 +4,18 @@ import { DEV_PATHS } from '../config.mjs';
 //   尖括号在 Windows 路径里是非法字符，于是非托管模式的 DSH 会话同步在**所有**机器上（包括作者本机）
 //   都指向一个不可能存在的目录。按 1.2.6「本机开发路径外置」的同一口径取值：
 //     AGENT_SOUL_SESSION_ROOT / ~/.config/agent-soul/dev-paths.json 的 sessionRoot（config.mjs 的 DEV_PATHS）
-//     > DSH_HOME 环境变量下的 sessions
 //     > ''（未配置：core 不起同步，也不去猜 ~/.dsh —— 读别人的会话要使用者自己点头，见 config.sync.sourceRoot）
-export function legacySourceRoot(env=process.env,devPaths=DEV_PATHS){if(devPaths&&devPaths.sessionRoot)return String(devPaths.sessionRoot);const h=String((env&&env.DSH_HOME)||'').trim();return h?path.join(h,'sessions'):''}
+// ★ 2026-12-02 复核修：去掉「DSH_HOME 环境变量下的 sessions」这一级。DSH_HOME 是宿主自己的变量，
+//   从 DSH 里拉起 AgentSoul 时它就在 —— 那样同步会在使用者没选的情况下开始读会话，与向导里
+//   「只有你选了才会读」的说法相反。dev-paths 是开发者自己写的文件，算明确选择；DSH_HOME 不算。
+export function legacySourceRoot(env=process.env,devPaths=DEV_PATHS){void env;if(devPaths&&devPaths.sessionRoot)return String(devPaths.sessionRoot);return''}
 const LEGACY_SOURCE_ROOT=legacySourceRoot();
+/**
+ * 非托管模式下这次启动**实际**用的同步来源（core、设置页、soul-sync 命令行共用这一条判据）。
+ * 顺序：sync.enabled === false → 不同步；config.sync.sourceRoot（向导 / 手写）→ dev-paths 的 sessionRoot → 不同步。
+ * @returns {{ sourceRoot: string, via: 'disabled'|'config'|'dev-paths'|'unconfigured' }}
+ */
+export function effectiveSyncSourceRoot(config,{devPaths=DEV_PATHS,resolve=(p)=>path.resolve(p)}={}){const s=(config&&config.sync)||{};if(s.enabled===false)return{sourceRoot:'',via:'disabled'};if(typeof s.sourceRoot==='string'&&s.sourceRoot.trim())return{sourceRoot:resolve(s.sourceRoot.trim()),via:'config'};const legacy=legacySourceRoot(process.env,devPaths);return legacy?{sourceRoot:legacy,via:'dev-paths'}:{sourceRoot:'',via:'unconfigured'}}
 function within(root,target){const rel=path.relative(root,target);return rel===''||(!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+path.sep))}
 export function resolveCanonicalManagedPaths({home,sourceRoot,dataDir,fs}){if(!fs)throw new Error('managed path validation requires fs operations');const resolveDir=(p,label)=>{if(typeof p!=='string'||!path.isAbsolute(p)||path.resolve(p)!==p)throw new Error(label+' must be a canonical absolute path');let real,st;try{real=fs.realpathSync(p);st=fs.statSync(real)}catch{throw new Error(label+' is missing or unreadable')}if(real!==p||!st.isDirectory())throw new Error(label+' must be a canonical directory');return real};const h=resolveDir(home,'managed home'),s=resolveDir(sourceRoot,'managed sync sourceRoot'),d=resolveDir(dataDir,'managed dataDir');if(h===s||!within(h,s))throw new Error('managed sync sourceRoot must be a strict child of the clone home');if(d===h||!within(h,d))throw new Error('managed dataDir must be a strict child of the clone home');return{home:h,sourceRoot:s,dataDir:d}}
 export function resolveSyncRootPolicy({managed,home,sourceRoot,fs,dataDir,personaFiles=[],echoDoctorPath=''}){if(!managed)return{sourceRoot:LEGACY_SOURCE_ROOT,watch:true,mode:'legacy'};const paths=resolveCanonicalManagedPaths({home,sourceRoot,dataDir,fs});if(echoDoctorPath)throw new Error('managed mode forbids external echo doctor path');if(!Array.isArray(personaFiles))throw new Error('managed personaFiles must be an array');for(const item of personaFiles){if(!item||typeof item.path!=='string'||!path.isAbsolute(item.path)||path.resolve(item.path)!==item.path)throw new Error('managed persona file must be canonical and absolute');const rel=path.relative(paths.home,item.path);if(rel===''||path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep))throw new Error('managed persona file must be a strict child of clone home');let real,st;try{real=fs.realpathSync(item.path);st=fs.statSync(real)}catch{throw new Error('managed persona file is missing or unreadable')}if(real!==item.path||!st.isFile())throw new Error('managed persona file must be a canonical file')}return{...paths,watch:false,mode:'managed-temp'}}

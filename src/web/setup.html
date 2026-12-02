@@ -53,7 +53,7 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
   </section>
 
   <section id="s-dsh"><h2>④ 同步 DSH 会话（可选）<span class="st" id="dsh-st"></span></h2>
-    <p>把宿主的会话记录同步进来，才能检索到你在 DSH 里说过的话。<b>只有你选了才会读</b>，程序不会自己去找。</p>
+    <p>把宿主的会话记录同步进来，才能检索到你在 DSH 里说过的话。<b>只有你选了才会读</b>：下面只列出可能的位置（看目录在不在、里面有几个会话），不读会话内容。</p>
     <div id="dsh-list"></div>
     <button id="dsh-save" type="button">同步选中的目录</button><button id="dsh-off" type="button">不同步</button>
     <p class="muted">改了要重启 AgentSoul 才生效。</p>
@@ -79,6 +79,7 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
     <p class="muted">估算公式与可调的开关（常驻上限、关快照、精简模式）见安装包里的 README「资源占用」一节。</p>
   </section>
 
+  <p id="restart-note" class="muted" aria-live="polite"></p>
   <p><button id="done" type="button">完成，进入星系</button></p>
   <p id="msg" aria-live="polite"></p>
 </main>
@@ -152,11 +153,18 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
       lab.appendChild(document.createTextNode(' ' + c.path + '  （' + c.source + (c.exists ? ' · ' + c.sessions + ' 个会话' : ' · 不存在') + '）'));
       list.appendChild(lab);
     });
-    if (s.dsh && s.dsh.configured) mark('s-dsh', 'dsh-st', true, '已配置');
+    // 显示「已保存的」选择；与正在运行的不一致时标「重启后生效」
+    var pendingRestart = Boolean(s.restartRequired);
+    var d = s.dsh || {};
+    if (d.enabled === false) mark('s-dsh', 'dsh-st', null, '已关（不同步）');
+    else if (d.configured) mark('s-dsh', 'dsh-st', true, '已配置');
+    else if (d.via === 'dev-paths') mark('s-dsh', 'dsh-st', true, '开发者配置（dev-paths.json）');
     else mark('s-dsh', 'dsh-st', null, '未同步');
     var mode = s.mode === 'memory' ? 'memory' : 'full';
     document.querySelectorAll('input[name=mode]').forEach(function (r) { r.checked = r.value === mode; });
-    mark('s-mode', 'mode-st', true, mode === 'memory' ? '只要记忆' : '全部能力');
+    var runningMode = s.running && s.running.mode;
+    mark('s-mode', 'mode-st', true, (mode === 'memory' ? '只要记忆' : '全部能力') + (runningMode && runningMode !== mode ? '（重启后生效）' : ''));
+    $('restart-note').textContent = pendingRestart ? '有已保存但还没生效的改动 —— 重启 AgentSoul 后生效。' : '';
   }
   function renderRes(r) {
     var tb = $('res'); tb.textContent = '';
@@ -186,9 +194,11 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
   $('dsh-save').addEventListener('click', function () {
     var c = document.querySelector('input[name=dsh]:checked');
     if (!c) { msg('先选一个存在的目录'); return; }
-    saveConfig({ 'sync.sourceRoot': c.value }, '已设为同步目录');
+    saveConfig({ 'sync.sourceRoot': c.value, 'sync.enabled': true }, '已设为同步目录');
   });
-  $('dsh-off').addEventListener('click', function () { saveConfig({ 'sync.sourceRoot': null }, '已改为不同步'); });
+  // ★ 复核修：「不同步」以前只清 sync.sourceRoot —— 开发者 dev-paths.json 配了 sessionRoot 时照样同步。
+  //   现在同时写 sync.enabled=false；选目录时写回 true。
+  $('dsh-off').addEventListener('click', function () { saveConfig({ 'sync.enabled': false, 'sync.sourceRoot': null }, '已改为不同步'); });
   $('mode-save').addEventListener('click', function () {
     var m = document.querySelector('input[name=mode]:checked');
     if (m) saveConfig({ mode: m.value }, '模式已保存');

@@ -142,5 +142,7 @@ function runOne(name) {
   }
   current = null;
   flush();
+  // ★ 复核补：隔离目录用完就删（以前每跑一次在 %TEMP% 留一个 agentsoul-selftest-*）
+  try { fs.rmSync(ISOLATED, { recursive: true, force: true }); } catch (e) { console.log('[cleanup] 没删掉 ' + ISOLATED + '：' + ((e && e.message) || e)); }
   console.log('[all finished] ok=' + results.filter((r) => r.verdict === 'ok').length + ' suspicious=' + results.filter((r) => r.verdict === 'suspicious').length);
 })();

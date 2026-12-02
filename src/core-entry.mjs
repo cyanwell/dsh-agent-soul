@@ -69,7 +69,7 @@ import { createEchoSentinel } from './organs/echo-sentinel.mjs';
 //   写库整个在子进程里做（理由见 organs/echo-live.mjs 头注）。
 import { createEchoLive } from './organs/echo-live.mjs';
 import { decideEchoLiveStart } from './organs/echo-live-gate.mjs';
-import { resolveSyncRootPolicy } from './util/sync-root-policy.mjs';
+import { resolveSyncRootPolicy, effectiveSyncSourceRoot } from './util/sync-root-policy.mjs';
 import { Ledger, buildWakeText } from './organs/waker.mjs';
 import { renderContext, usedTokens } from './organs/context.mjs';
 import { DegradationTracker } from './organs/degradation.mjs';
@@ -152,9 +152,12 @@ try {
   });
   if (managedPreflight && path.resolve(config.dataDir) !== syncRootPolicy.dataDir) throw new Error('config.dataDir does not match preflight data root');
   // ★ 2026-12-02：非托管模式允许在 config.json 里显式指定 DSH 会话目录（设置向导「同步 DSH 会话」写的就是它）。
-  //   优先级高于 dev-paths.json / DSH_HOME —— 使用者亲手选的目录最可信。
-  if (!managedPreflight && config.sync && typeof config.sync.sourceRoot === 'string' && config.sync.sourceRoot.trim()) {
-    syncRootPolicy = { ...syncRootPolicy, sourceRoot: resolvePath(config.sync.sourceRoot.trim()), mode: 'config' };
+  //   优先级高于 dev-paths.json —— 使用者亲手选的目录最可信。
+  //   复核修：判据收成一处（effectiveSyncSourceRoot，设置页与 soul-sync 命令行用的是同一条）；
+  //   sync.enabled === false 时连同步运行时都不建（以前只是不起定时器）。
+  if (!managedPreflight) {
+    const eff = effectiveSyncSourceRoot(config, { resolve: resolvePath });
+    syncRootPolicy = { ...syncRootPolicy, sourceRoot: eff.sourceRoot, mode: eff.via };
   }
 } catch (error) {
   if (!managedPreflight) throw error;
@@ -1713,7 +1716,7 @@ async function shutdown(reason) {
   //   ★ 这里最多等 1000ms —— 「等长帧解析全部结束」是绝对不允许的
   //     （39MB 单文件 3.3 秒，那正是 5 秒超时与 graceful:false 的来源）。
   //     无上限的那一段只留给「让出本身」，它几毫秒。
-  try { syncRuntime.cancelSync('shutdown'); } catch {}
+  try { syncRuntime?.cancelSync('shutdown'); } catch {}   // 没配置会话目录时 syncRuntime 是 null
   // ★★ 2026-11-11：1000ms → 200ms。诊断结论（shutdown.log 的 stages 一直是空对象，
   //   说明 mark('quiesce') 一次都没执行 —— 卡就卡在这一行）：
   //   syncQuiesce 自己的超时用 setTimeout，而它要等的那个轮次正在做**同步大文件解析**
@@ -1722,7 +1725,7 @@ async function shutdown(reason) {
   //   而 hardTimer 也排在同一队列里，最后是**强杀**收场，graceful=false。
   //   等它不会让数据更安全：退出时那一轮无论如何都会被 process.exit 带走。
   //   等它只会把「优雅退出」变成「被壳超时强杀」，那是更糟的一种。
-  try { await syncRuntime.syncQuiesce(200); } catch {}
+  try { await syncRuntime?.syncQuiesce(200); } catch {}
   mark('quiesce');
 
   // ① 停掉定期活：关闭过程中不许再开新活

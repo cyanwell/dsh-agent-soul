@@ -40,6 +40,7 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { zstdDecompressSync } from 'node:zlib'
 import path from 'node:path'
+import os from 'node:os'
 
 import { spawn } from 'node:child_process'
 import { connectWs } from './ws.js'
@@ -50,6 +51,17 @@ import { makeContextSurgeon, purgeMany } from './context-surgeon.mjs'
 // ★ 2026-11-20：真实生命周期身份核验（进程本体 + 管理器证明 + 三者对齐）。
 import { makeRunPowerShell, makeCanonicalizePath, makeInspect } from './lifecycle-inspect.mjs'
 import { readManagerProof } from './manager-proof-client.mjs'
+
+/**
+ * DSH 的 home 目录（2026-12-02 复核补）。
+ * ★ 1.2.6 的隐私清理把下面几处默认路径换成了字面量 '<DshHome>/home/...'（尖括号在 Windows 路径里非法），
+ *   于是投影缓存（读水位的第三兜底）、回执目录、会话读取日志在所有机器上都指向不存在的地方。
+ *   插件跑在宿主进程里，DSH_HOME 总在；没有就退回 ~/.dsh（与 src/aurabot 的口径一致）。
+ */
+export function dshHomeDir () {
+  const h = String(process.env.DSH_HOME || '').trim()
+  return h || path.join(os.homedir(), '.dsh')
+}
 
 export const name = 'dsh-agent-soul-bridge'
 /** 需要 webServer 才能注册管理端点（DSH 面板用） */
@@ -138,7 +150,7 @@ export const DEFAULTS = {
   /** 上下文窗口的兜底值（真值优先从 contextPressure.contextWindow 读）。本机实测 1048576 */
   contextWindowFallback: 1048576,
   /** 记忆落盘的投影缓存目录（读水位第三兜底，不依赖任何 ctx 服务） */
-  projCacheDir: '<DshHome>/home/storages/session_projcache/sessions',
+  projCacheDir: path.join(dshHomeDir(), 'storages', 'session_projcache', 'sessions'),
   /** followup 的 source.kind，便于在会话日志里认出是谁叫醒的 */
   // ★★ 2026-11-12（开发者提的）：投递消息的来源要**一眼看出来自 v4**。
   //   DSH 那边只显示「收到执行请求」，看不出是谁发起的 ——
@@ -152,8 +164,10 @@ export const DEFAULTS = {
    *  它不是 node 服务 —— start 要拉的是 build/AgentSoul.exe，而且 cwd 必须是这个根
    *  （dataDir 按 cwd 解析，指错会建出一个假 data 目录）。
    *  cordis.patch.yml 里没写它，所以这份 DEFAULTS 就是生效值。 */
-  /** ★ 2026-11-20：默认指**生产安装**（壳在根下 AgentSoul.exe）。开发树可显式覆盖。 */
-  agentSoulRoot: '<AgentSoulInstallDir>',
+  /** ★ 2026-11-20：默认指**生产安装**（壳在根下 AgentSoul.exe）。开发树可显式覆盖。
+   *  ★ 2026-12-02 复核修：隐私清理后这里是占位符 '<AgentSoulInstallDir>'（不是合法路径）。
+   *    安装位置因人而异，没有能猜的默认值：留空，要「面板点启动」就在 cordis.patch.yml 里写安装目录。 */
+  agentSoulRoot: '',
   /** stop 用哪个镜像名杀进程；空 = 取 exe 的文件名（AgentSoul.exe）。仅保留兼容字段，不再用于终止。 */
   agentSoulImage: '',
   /** 管理端点独立的 local-admin bearer；缺少则管理面 fail-closed。 */
@@ -175,7 +189,7 @@ export const DEFAULTS = {
   /** /api/session 要的 token 文件；空 = <root>/data/token.txt。只用来发请求头，不打印不外泄 */
   agentSoulTokenFile: '',
   /** apply 回执目录 —— 日志看不见时靠它取证 */
-  receiptDir: '<DshHome>/home/plugins-data/agent-soul-bridge',
+  receiptDir: path.join(dshHomeDir(), 'plugins-data', 'agent-soul-bridge'),
 }
 
 // ─────────────── pruner：为什么它还是桩（2026-11-10 评估） ───────────────
@@ -1178,7 +1192,7 @@ export function agentSoulPlan (cfg) {
  */
 export function spawnAgentSoul (cfg, options = {}) {
   const p = agentSoulPlan(cfg)
-  if (!p.root) return { ok: false, error: 'agentSoulRoot 没配（DEFAULTS 应有 <RepoRoot>）', root: p.root, exe: p.exe, exists: p.exists }
+  if (!p.root) return { ok: false, error: 'agentSoulRoot 没配：在 cordis.patch.yml 的 dsh-agent-soul-bridge 配置里写 AgentSoul 的安装目录', root: p.root, exe: p.exe, exists: p.exists }
   if (!p.exists) return { ok: false, error: '找不到 ' + p.exe, root: p.root, exe: p.exe, exists: false }
   const spawnFn = typeof options.spawn === 'function' ? options.spawn : spawn
   let marker
@@ -1483,8 +1497,10 @@ export function apply (ctx, config) {
       }
 
       /* ★ token 只用来发请求头：不打印、不回给浏览器、不写进回执。 */
+      // ★ 复核修：没配 agentSoulRoot 时不拼相对路径（那会去读宿主 cwd 下的 data/token.txt —— 别人的文件）
+      const tokenRoot = plan.root || DEFAULTS.agentSoulRoot
       const tokenPath = String(cfg.agentSoulTokenFile || '').trim() ||
-        path.join(plan.root || DEFAULTS.agentSoulRoot, 'data', 'token.txt')
+        (tokenRoot ? path.join(tokenRoot, 'data', 'token.txt') : '')
       const readToken = () => {
         try { return String(fs.readFileSync(tokenPath, 'utf8')).trim() } catch (e) { return '' }
       }
@@ -2454,7 +2470,7 @@ export function apply (ctx, config) {
     const __log = (extra) => {
       try {
         const line = JSON.stringify({ at: new Date().toISOString(), ...extra })
-        fs.appendFileSync('<DshHome>/home/logs/bridge-sessions.log', line + '\n')
+        fs.appendFileSync(path.join(dshHomeDir(), 'logs', 'bridge-sessions.log'), line + '\n')
       } catch { /* 日志写不了不影响主路 */ }
     }
     const sid = String((args && args.sessionId) || '').trim()

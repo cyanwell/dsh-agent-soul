@@ -172,6 +172,9 @@ const CONFIG_ENV = {
   // ★ host / port / dataDir / workspace 在 config.json 里是**顶层**键，不是 server.*
   'port': 'AGENT_SOUL_PORT',
   'dataDir': 'AGENT_SOUL_DATA',
+  // ★ 2026-12-02 复核补：AGENT_SOUL_MODE 盖过 config.mode（applyRunMode）—— 页面要能标出 env。
+  //   （AGENT_SOUL_CHAT / AGENT_SOUL_SYNC 只在等于 off 时才盖，不登记在这里，免得设成 on 也显示 env。）
+  'mode': 'AGENT_SOUL_MODE',
 };
 
 /**
@@ -364,14 +367,19 @@ const CFG_GROUPS = [
         note: 'full = 全部能力；memory = 只要跨会话记忆。环境变量 AGENT_SOUL_MODE 会盖过这里。' },
       { key: 'aurabot.enabled', label: 'QQ 机器人（Aurabot）', type: 'bool', restart: true,
         note: '关掉 = 不加载 src/aurabot/。没安装 Aurabot 扩展包时这一项开着也没有效果（启动日志会写「未安装」）。' },
-      { key: 'chat.enabled', label: '手机通道', type: 'bool', restart: true,
-        note: '局域网手机聊天页（默认端口 8898）。开着也要先在「手机配对」里配对才能用。' },
+      // ★ 复核修：chat 不进 DEFAULTS —— 托管预检（loadManagedConfig）把 DEFAULTS 合进配置后会查「手机通道必须关」，
+      //   默认值 true 进 DEFAULTS 就让所有托管预检直接失败。真正的默认值在 src/chat/mobile.mjs 的 CHAT_DEFAULTS，
+      //   这里的 fallbackDefault 只给页面显示用（与 CHAT_DEFAULTS.enabled 一致）。
+      { key: 'chat.enabled', label: '手机通道', type: 'bool', restart: true, fallbackDefault: true,
+        note: '局域网手机聊天页（默认端口 8898）。开着也要先在「手机配对」里配对才能用。环境变量 AGENT_SOUL_CHAT=off 会盖过这里。' },
       { key: 'index.autoSync', label: '自动建索引', type: 'bool', restart: true,
         note: '启动后自动建 / 增量同步检索索引（meta.sqlite）。关掉后要手动跑 node tools/db-sync.mjs。' },
       { key: 'index.intervalMin', label: '索引同步间隔', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: true,
         note: '多久增量同步一次 v4 会话。' },
+      { key: 'sync.enabled', label: '同步 DSH 会话', type: 'bool', restart: true, fallbackDefault: true,
+        note: '关掉 = 不同步（即使下面填了目录，或开发者的 dev-paths.json 里配了 sessionRoot）。环境变量 AGENT_SOUL_SYNC=off 也能关。命令行 node tools/soul-sync.mjs 不受这一项影响。' },
       { key: 'sync.sourceRoot', label: 'DSH 会话目录', type: 'path', pathKind: 'dir', allowNull: true, restart: true,
-        note: '要把 DSH 的会话同步进来时填它的 sessions 目录（DSH 默认在 %USERPROFILE%\\.dsh\\sessions）。留空 = 不同步 —— 不替使用者去读宿主会话。' },
+        note: '要把 DSH 的会话同步进来时填它的 sessions 目录（DSH 默认在 %USERPROFILE%\\.dsh\\sessions）。留空 = 不同步（开发者 dev-paths.json 的 sessionRoot 除外）—— 不替使用者去读宿主会话。' },
     ],
   },
 ];
@@ -541,11 +549,13 @@ function describeField(fd, fileData, eff) {
 
   const value = eff ? getIn(eff, fd.key) : undefined;
   const fileValue = fileData ? getIn(fileData, fd.key) : undefined;
-  const def = getIn(DEFAULTS, fd.key);
+  // ★ 2026-12-02 复核修：fallbackDefault —— 默认值不能进 DEFAULTS 的字段（见 chat.enabled 那一行），只给页面显示用
+  const def0 = getIn(DEFAULTS, fd.key);
+  const def = def0 === undefined && fd.fallbackDefault !== undefined ? fd.fallbackDefault : def0;
   const envVar = CONFIG_ENV[fd.key];
-  const envSet = Boolean(envVar && process.env[envVar] !== undefined && process.env[envVar] !== '');
+  const envSet = Boolean(envVar && process.env[envVar] !== undefined && String(process.env[envVar]).trim() !== '');
 
-  out.value = value === undefined ? null : value;
+  out.value = value === undefined ? (fd.fallbackDefault !== undefined ? fd.fallbackDefault : null) : value;
   out.fileValue = fileValue === undefined ? null : fileValue;
   out.hasFileValue = fileValue !== undefined;
   out.defaultValue = def === undefined ? null : def;

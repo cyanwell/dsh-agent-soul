@@ -22,8 +22,17 @@ export async function main(argv = [], deps = {}) {
   ]);
   const config = deps.config || configModule.loadConfig();
   const fs = deps.fs || fsModule.default;
+  // ★ 2026-12-02 复核修：默认来源以前是字面量 '<DshHome>/home/sessions'（隐私清理留下的占位符，
+  //   尖括号在 Windows 路径里非法）—— 不带 --src 就什么都同步不到，还照样落一份水位。
+  //   现在与 core 同一条判据（effectiveSyncSourceRoot）：config.sync.sourceRoot → dev-paths 的 sessionRoot。
+  //   ★ 命令行是人明确要跑的动作，所以不看 sync.enabled（与 AGENT_SOUL_SYNC=off 不管命令行是同一个道理）。
+  const { effectiveSyncSourceRoot } = await import('../src/util/sync-root-policy.mjs');
+  const eff = effectiveSyncSourceRoot({ ...config, sync: { ...((config && config.sync) || {}), enabled: true } }, { resolve: configModule.resolvePath || ((p) => p) });
+  const sourceRoot = val('src', eff.sourceRoot);
+  if (!sourceRoot) {
+    throw Object.assign(new Error('没有配置 DSH 会话目录：用 --src <DSH 的 sessions 目录>，或在 config.json 写 "sync": { "sourceRoot": "..." }（首启向导 /setup 里也能选）'), { code: 'USAGE' });
+  }
   const store = deps.store || new storeModule.SessionStore(config.dataDir);
-  const sourceRoot = val('src', '<DshHome>/home/sessions');
   const statePath = path.join(config.dataDir, 'sync-state.json');
   const runtime = createSyncRuntime({ store, sourceRoot, statePath, fs, path, reader: deps.reader || { read: readerModule.readDshSession, readAsync: readerModule.readDshSessionAsync, readTail: readerModule.readDshSessionTail, toFrames: readerModule.toFrames }, clock: deps.clock || { now: () => Date.now(), parse: (v) => Date.parse(v), create: (v) => v === undefined ? new Date() : new Date(v) }, logger: deps.logger || console, dryRun: flag('dry'), since: val('since', null), watch: flag('watch'), setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout });
   const logger = deps.logger || console;
@@ -40,4 +49,4 @@ export async function main(argv = [], deps = {}) {
   return runtime;
 }
 
-if (isDirectMain()) { main(process.argv.slice(2)).catch((e) => { console.error('  出错：' + (e && e.message || e)); process.exitCode = 1; }); }
+if (isDirectMain()) { main(process.argv.slice(2)).catch((e) => { console.error('  出错：' + (e && e.message || e)); if (e && e.code === 'USAGE') console.error('  ' + help()); process.exitCode = e && e.code === 'USAGE' ? 2 : 1; }); }
