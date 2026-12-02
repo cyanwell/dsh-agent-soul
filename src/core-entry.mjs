@@ -1236,6 +1236,7 @@ server.on('request', (req, res) => {
         llm, config, root: ROOT,
         index: indexAutoSync ? indexAutoSync.view() : null,
         aurabotLoaded: Boolean(aurabot),
+        aurabotState,
         chatStarted: mobileChat ? Boolean(mobileChat.started) : null,
       }));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });

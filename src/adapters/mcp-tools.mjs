@@ -935,22 +935,45 @@ export const TOOLS = [
 //   账本写入、自主、清理、宿主指令、换气、人格等一律不出现在 tools/list 里，调用也拒。
 //   为什么在这里统一过滤而不是每个工具里判：stdio（mcp.mjs）与 HTTP（mcp-http.mjs）两条腿
 //   都只问这一个函数 —— 两边列出来的永远是同一份。
-export const MEMORY_MODE_TOOLS = Object.freeze(new Set([
+// ★ 复核修：以前导出的是 Object.freeze(new Set(...)) —— freeze 挡不住 Set.add()，别的模块一句 add 就能改白名单。
+//   现在导出冻结的数组，判定走内部 Set。
+export const MEMORY_MODE_TOOL_NAMES = Object.freeze([
   'soul_echo_search', 'soul_echo_semantic_search', 'soul_echo_window_search', 'soul_echo_open',
   'soul_echo_stats', 'soul_echo_graph', 'soul_recall', 'soul_query', 'soul_grep', 'soul_frame',
   'soul_sessions', 'soul_index', 'soul_health',
-]));
+]);
+const MEMORY_MODE_SET = new Set(MEMORY_MODE_TOOL_NAMES);
+export function isMemoryModeTool(name) { return MEMORY_MODE_SET.has(String(name)); }
 export function toolsForMode(mode) {
-  return mode === 'memory' ? TOOLS.filter((t) => MEMORY_MODE_TOOLS.has(t.name)) : TOOLS;
+  return mode === 'memory' ? TOOLS.filter((t) => MEMORY_MODE_SET.has(t.name)) : TOOLS;
 }
 let _runModeCache = null;
+/**
+ * core 启动时把自己算好的运行模式交进来（2026-12-02 复核补）。
+ * ★ 以前 HTTP 这条腿第一次被调用时才去 loadConfig() —— 那是一次完整的配置加载（含解 DPAPI 秘密），
+ *   而且读的是「现在磁盘上的」config.json：改了模式还没重启时，MCP 已经按新模式过滤，core 其余部分还是旧模式。
+ */
+export function setRunMode(mode) { _runModeCache = mode === 'memory' ? 'memory' : 'full'; return _runModeCache; }
+/** 只读 config.json / config.local.json 里的 mode 一个键（stdio 进程用；不做完整加载、不碰秘密）。 */
+function readModeLightly() {
+  let mode = '';
+  try {
+    const root = appRoot();
+    for (const f of ['config.json', 'config.local.json']) {
+      try {
+        const j = JSON.parse(fs.readFileSync(path.join(root, f), 'utf8').replace(/^\ufeff/, ''));
+        if (j && typeof j.mode === 'string' && j.mode.trim()) mode = j.mode.trim().toLowerCase();
+      } catch { /* 没有这个文件 / 写坏了：沿用上一层 */ }
+    }
+  } catch { /* appRoot 不可用：按 full */ }
+  return mode;
+}
 /** 当前运行模式（AGENT_SOUL_MODE > config.mode；读一次缓存 —— 改模式要重启，和别的 restart:true 项一样）。 */
 export function currentRunMode() {
   if (_runModeCache) return _runModeCache;
-  const env = String(process.env.AGENT_SOUL_MODE || '').trim().toLowerCase();
+  const env = String(process.env.AGENT_SOUL_MODE || '').trim().toLowerCase();   // 只有空白 = 没设
   if (env) return (_runModeCache = env === 'memory' ? 'memory' : 'full');
-  try { _runModeCache = loadConfig().mode === 'memory' ? 'memory' : 'full'; } catch { _runModeCache = 'full'; }
-  return _runModeCache;
+  return (_runModeCache = readModeLightly() === 'memory' ? 'memory' : 'full');
 }
 
 // ── 账本：选源与动作 ─────────────────────────────────────────
@@ -1778,37 +1801,32 @@ export async function callTool(name, args, ctx = {}) {
   }
 
   if (name === 'soul_guard') {
+    // ★ 只在模型真的能调时才把 llm 传进去 —— 没配就走纯规则层，
+    //   而不是「传一个会抛错的东西进去」。那会让每条模糊请求都落到 ask。
+    // ★ 2026-12-02 复核修：判据与 chat() 自己的完全一致 —— 取 chat() 会用的那份配置（resolveProfile，
+    //   多供应商时是当前选中的那个），有 key 或是本机免 key 端点（isKeylessProfile）才算能调。
+    //   以前这里手抄了一份免 key 判据，且只看顶层 llm.apiKey —— 选了别的供应商时会判错。
+    const guardLlm = await (async () => {
+      try {
+        const c = loadConfig();
+        // ★ 2026-11-07 修：导出名是 LlmClient（不是 LLMClient），
+        //   而且 chat() 收的是**完整 messages 数组**（openai 形态），不是字符串 + options。
+        //   原来那版是凭印象写的，一跑就 "does not provide an export named 'LLMClient'"。
+        const { LlmClient, isKeylessProfile } = await import('../llm/client.mjs');
+        const cli = new LlmClient(c.llm);
+        const prof = cli.resolveProfile();
+        if (!(prof && prof.baseUrl && (prof.apiKey || isKeylessProfile(prof)))) return null;
+        return { chat: async (msgs) => {
+          const res = await cli.chat(msgs);
+          // chat() 回的是 { content } 或字符串 —— 两种都兜住
+          const text = typeof res === 'string' ? res : (res && (res.content || res.text)) || '';
+          return { content: text };
+        } };
+      } catch { return null; }
+    })();
     const r = await guardCheck(
       { text: a.text, from: a.from, role: a.role },
-      { llm: (() => {
-        // ★ 只在配置了 apiKey 时才把 llm 传进去 —— 没配就走纯规则层，
-        //   而不是「传一个会抛错的东西进去」。那会让每条模糊请求都落到 ask。
-        try {
-          const c = loadConfig();
-          // ★ 2026-12-02：本机免 key 端点（Ollama / LM Studio / 回环地址）也算配好了 —— 判据同 LlmClient.ready()
-          const keyless = (() => {
-            try {
-              const b = String((c.llm && c.llm.baseUrl) || '');
-              const id = String((c.llm && c.llm.provider) || '').toLowerCase();
-              if (id === 'ollama' || id === 'lmstudio') return Boolean(b);
-              const h = new URL(b).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-              return h === '127.0.0.1' || h === 'localhost' || h === '::1';
-            } catch { return false; }
-          })();
-          if (!(c.llm && (c.llm.apiKey || keyless))) return null;
-          return { chat: async (msgs) => {
-            // ★ 2026-11-07 修：导出名是 LlmClient（不是 LLMClient），
-            //   而且 chat() 收的是**完整 messages 数组**（openai 形态），不是字符串 + options。
-            //   原来那版是凭印象写的，一跑就 "does not provide an export named 'LLMClient'"。
-            const { LlmClient } = await import('../llm/client.mjs');
-            const cli = new LlmClient(c.llm);
-            const res = await cli.chat(msgs);
-            // chat() 回的是 { content } 或字符串 —— 两种都兜住
-            const text = typeof res === 'string' ? res : (res && (res.content || res.text)) || '';
-            return { content: text };
-          } };
-        } catch { return null; }
-      })() }
+      { llm: guardLlm }
     );
     // ★ 2026-11-07 加：模糊层不可用时**要说出来**。
     //   不说的后果：用户以为「审核过了」，其实只过了规则层 ——

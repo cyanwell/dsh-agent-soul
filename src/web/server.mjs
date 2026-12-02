@@ -360,7 +360,7 @@ const CFG_GROUPS = [
   // ★ 2026-12-02：运行模式与可选模块。首启向导（/setup）也经由 POST /api/config 写这一组。
   {
     id: 'modules', name: '功能模块',
-    note: '要哪些能力。★ 精简模式（memory）只留跨会话记忆：关掉 QQ 机器人、手机通道、自主、事件接入，MCP 只开放记忆类工具。',
+    note: '要哪些能力。★ 精简模式（memory）只留跨会话记忆：关掉 QQ 机器人、手机通道、自主、事件接入 / 唤醒投递 / 出站，MCP 只开放记忆类工具。',
     fields: [
       { key: 'mode', label: '运行模式', type: 'string', restart: true,
         pattern: /^(full|memory)$/, patternMessage: '只能是 full（全部能力）或 memory（只要记忆）',
@@ -828,7 +828,14 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   //   理由：开发者 2026-11-07 说清了形态 ——「双击桌面图标 → 程序界面出来了，MCP 服务器也起来了」。
   //   两个进程 = 要起两次 = 用户会忘。**一个进程两个职责**才对。
   let mcpHandler = null;
-  (async () => { try { const m = await import('../adapters/mcp-http.mjs'); mcpHandler = m.createMcpHttpHandler(); } catch { /* 没挂上也不影响 UI */ } })();
+  (async () => {
+    try {
+      // ★ 2026-12-02 复核补：MCP 的工具过滤用 core 启动时算好的运行模式（不再在第一次调用时另读一遍 config.json）
+      const t = await import('../adapters/mcp-tools.mjs');
+      if (t && typeof t.setRunMode === 'function') t.setRunMode(config && config.mode);
+      const m = await import('../adapters/mcp-http.mjs'); mcpHandler = m.createMcpHttpHandler();
+    } catch { /* 没挂上也不影响 UI */ }
+  })();
 
   // ★★ 2026-11-11：最小鉴权。判据与路径清单在 web/auth.mjs ——
   //   只读不设卡，写/执行要 token。token 只在 <dataDir>/token.txt，不进 config。

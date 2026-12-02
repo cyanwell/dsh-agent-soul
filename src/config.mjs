@@ -49,16 +49,29 @@ export const DEV_PATHS = {
  * ★ 写错的值（'lite'、'Memory ' 之类）一律按 full —— 不静默关掉别人以为开着的东西。
  *   环境变量 AGENT_SOUL_MODE 优先于 config.mode。
  */
-export const MEMORY_MODE_DISABLES = Object.freeze(['aurabot.enabled', 'chat.enabled', 'autonomy.enabled', 'events.ingress.mode']);
+// ★ 2026-12-02 复核补：精简模式以前只关了事件「接入」—— 跨会话宪章链（leadRelay）、事件唤醒投递（wake.deliver）、
+//   出站口（egress）仍按配置运行，于是「只要记忆」的机器上还可能往 QQ 发消息、去叫醒会话。现在一并关掉。
+export const MEMORY_MODE_DISABLES = Object.freeze([
+  'aurabot.enabled', 'chat.enabled', 'autonomy.enabled',
+  'events.ingress.mode', 'events.ingress.leadRelay.enabled', 'events.wake.deliver', 'events.egress.mode',
+]);
 export function applyRunMode(cfg, env = process.env) {
-  const raw = String((env && env.AGENT_SOUL_MODE) || (cfg && cfg.mode) || 'full').trim().toLowerCase();
+  // 环境变量只有空白 = 没设（以前 '  ' 会盖掉 config.mode，又被当成 full）
+  const envMode = String((env && env.AGENT_SOUL_MODE) || '').trim();
+  const raw = (envMode || String((cfg && cfg.mode) || '').trim() || 'full').toLowerCase();
   cfg.mode = raw === 'memory' ? 'memory' : 'full';
   if (cfg.mode === 'memory') {
     cfg.aurabot = { ...(cfg.aurabot || {}), enabled: false };
     cfg.chat = { ...(cfg.chat || {}), enabled: false };
     cfg.autonomy = { ...(cfg.autonomy || {}), enabled: false };
     const ev = cfg.events || {};
-    cfg.events = { ...ev, ingress: { ...(ev.ingress || {}), mode: 'off' } };
+    const ing = ev.ingress || {};
+    cfg.events = {
+      ...ev,
+      ingress: { ...ing, mode: 'off', leadRelay: { ...(ing.leadRelay || {}), enabled: false } },
+      wake: { ...(ev.wake || {}), deliver: false },
+      egress: { ...(ev.egress || {}), mode: 'off' },
+    };
   }
   return cfg;
 }

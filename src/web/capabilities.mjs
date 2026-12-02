@@ -22,13 +22,25 @@ export function localEmbeddingModelDir(root, env = process.env) {
 /**
  * @param {{ llm: object, config: object, root: string, index?: object|null, aurabotLoaded?: boolean, chatStarted?: boolean|null }} o
  */
-export function capabilityView({ llm, config, root, index = null, aurabotLoaded = false, chatStarted = null }) {
+export function capabilityView({ llm, config, root, index = null, aurabotLoaded = false, aurabotState = null, chatStarted = null }) {
   const llmReady = Boolean(llm && typeof llm.ready === 'function' && llm.ready());
-  const keyless = Boolean(config && config.llm && !config.llm.apiKey && isKeylessProfile({ id: config.llm.provider, baseUrl: (llm && llm.baseUrl) || config.llm.baseUrl }));
+  // ★ 复核修：看 chat() 真正会用的那份配置（多供应商时是当前选中的），不只看顶层 llm
+  let prof = null;
+  try { prof = llm && typeof llm.resolveProfile === 'function' ? llm.resolveProfile() : null; } catch { prof = null; }
+  if (!prof && config && config.llm) prof = { id: config.llm.provider, baseUrl: config.llm.baseUrl, apiKey: config.llm.apiKey };
+  const keyless = Boolean(prof && !prof.apiKey && isKeylessProfile(prof));
   const modelDir = localEmbeddingModelDir(root);
   const idx = index || {};
   const mode = (config && config.mode) || 'full';
-  const noLlm = '需要模型：在 设置 → 模型接入 填 API Key，或选本地模型（Ollama / LM Studio，免 key）';
+  const noLlm = '需要模型：在 设置 → 模型接入 填 API Key，或用本机免 key 端点（Ollama / LM Studio / 回环地址上的 OpenAI 兼容服务）';
+  const AURABOT_WHY = {
+    'memory-mode': '精简模式已关',
+    'disabled': '已安装但没启用（config.aurabot.enabled = false）',
+    'not-installed': '没安装 Aurabot 扩展包',
+    'managed': '托管预检不加载',
+    'failed': '挂载失败（见启动日志或 /aurabot 页）',
+    'loading': '还在加载',
+  };
   const f = (id, name, needs, available, why) => ({ id, name, needs, available, why: available ? null : why });
   const features = [
     f('memory-search', '记忆检索（词面 / 原文回取）', 'index', Boolean(idx.dbExists), idx.running ? '索引正在建' : '索引库还没建（core 启动后会自动建，见 /api/index/status）'),
@@ -40,7 +52,7 @@ export function capabilityView({ llm, config, root, index = null, aurabotLoaded 
     f('agent-turn', '自己起回合（没有宿主时的对话）', 'llm', llmReady, noLlm),
     f('autonomy', '自主唤醒（人不在时叫醒主导会话）', 'host', Boolean(config && config.autonomy && config.autonomy.enabled), mode === 'memory' ? '精简模式已关' : '默认关着：设置 → 自主 → 总开关（还需要宿主连上）'),
     f('mobile-chat', '手机通道（局域网，需配对）', 'llm', chatStarted === true, chatStarted === null ? '还在启动' : '没在运行（设置 → 功能模块 → 手机通道）'),
-    f('aurabot', 'QQ 机器人（Aurabot 扩展）', 'addon', aurabotLoaded, mode === 'memory' ? '精简模式已关' : '没安装 / 没启用 Aurabot 扩展包'),
+    f('aurabot', 'QQ 机器人（Aurabot 扩展）', 'addon', aurabotLoaded, (aurabotState && AURABOT_WHY[aurabotState]) || (mode === 'memory' ? '精简模式已关' : '没安装 / 没启用 Aurabot 扩展包')),
   ];
   return {
     ok: true,

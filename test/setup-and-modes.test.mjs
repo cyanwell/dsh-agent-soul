@@ -4,33 +4,56 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { applyRunMode, MEMORY_MODE_DISABLES, loadManagedConfig, DEFAULTS } from '../src/config.mjs';
-import { TOOLS, toolsForMode, MEMORY_MODE_TOOLS } from '../src/adapters/mcp-tools.mjs';
+import { TOOLS, toolsForMode, MEMORY_MODE_TOOL_NAMES, isMemoryModeTool, setRunMode, currentRunMode } from '../src/adapters/mcp-tools.mjs';
 import { LlmClient, isKeylessProfile } from '../src/llm/client.mjs';
 import { capabilityView } from '../src/web/capabilities.mjs';
 import { shouldRedirectToSetup, markSetupComplete, readSetupState, installRootOf, dshSessionCandidates, setupSettingsView } from '../src/web/setup.mjs';
 import { needsAuth } from '../src/web/auth.mjs';
 
 test('memory mode switches off exactly the documented modules; unknown values mean full', () => {
-  const m = applyRunMode({ mode: 'memory', autonomy: { enabled: true, idleThresholdMinutes: 5 } }, {});
+  const m = applyRunMode({
+    mode: 'memory', autonomy: { enabled: true, idleThresholdMinutes: 5 },
+    events: { ingress: { mode: 'direct-ws', leadRelay: { enabled: true, queuePath: 'q' } }, wake: { deliver: true, x: 1 }, egress: { mode: 'onebot-http' } },
+  }, {});
   assert.equal(m.mode, 'memory');
   assert.equal(m.aurabot.enabled, false);
   assert.equal(m.chat.enabled, false);
   assert.equal(m.autonomy.enabled, false);
   assert.equal(m.autonomy.idleThresholdMinutes, 5, 'other keys survive');
   assert.equal(m.events.ingress.mode, 'off');
-  assert.deepEqual([...MEMORY_MODE_DISABLES].sort(), ['aurabot.enabled', 'autonomy.enabled', 'chat.enabled', 'events.ingress.mode']);
+  assert.equal(m.events.ingress.leadRelay.enabled, false, '跨会话宪章链也关');
+  assert.equal(m.events.ingress.leadRelay.queuePath, 'q');
+  assert.equal(m.events.wake.deliver, false, '不再叫醒会话');
+  assert.equal(m.events.wake.x, 1);
+  assert.equal(m.events.egress.mode, 'off', '不再往 QQ 发');
+  assert.deepEqual([...MEMORY_MODE_DISABLES].sort(), ['aurabot.enabled', 'autonomy.enabled', 'chat.enabled', 'events.egress.mode', 'events.ingress.leadRelay.enabled', 'events.ingress.mode', 'events.wake.deliver']);
   assert.equal(applyRunMode({ mode: 'lite', chat: { enabled: true } }, {}).mode, 'full');
   assert.equal(applyRunMode({ mode: 'lite', chat: { enabled: true } }, {}).chat.enabled, true);
   assert.equal(applyRunMode({ mode: 'full' }, { AGENT_SOUL_MODE: 'memory' }).mode, 'memory', 'env wins');
+  assert.equal(applyRunMode({ mode: 'memory' }, { AGENT_SOUL_MODE: '   ' }).mode, 'memory', '只有空白的环境变量 = 没设');
+  assert.equal(applyRunMode({ mode: ' Memory ' }, {}).mode, 'memory');
 });
 
-test('MCP: memory mode lists only memory tools; full mode lists everything', () => {
+test('MCP: memory mode lists only memory tools; full mode lists everything; the allow-list cannot be mutated', () => {
   const mem = toolsForMode('memory').map((t) => t.name);
-  assert.ok(mem.length > 0 && mem.every((n) => MEMORY_MODE_TOOLS.has(n)));
+  assert.ok(mem.length > 0 && mem.every((n) => isMemoryModeTool(n)));
   for (const n of ['soul_ledger', 'soul_autonomy', 'soul_cleanup', 'soul_ask_host']) assert.ok(!mem.includes(n), n + ' must be hidden');
   for (const n of ['soul_echo_search', 'soul_recall']) assert.ok(mem.includes(n), n + ' must stay');
   assert.equal(toolsForMode('full').length, TOOLS.length);
-  for (const n of MEMORY_MODE_TOOLS) assert.ok(TOOLS.some((t) => t.name === n), 'allow-list names a real tool: ' + n);
+  for (const n of MEMORY_MODE_TOOL_NAMES) assert.ok(TOOLS.some((t) => t.name === n), 'allow-list names a real tool: ' + n);
+  assert.throws(() => { MEMORY_MODE_TOOL_NAMES.push('soul_ledger'); }, TypeError);
+  assert.equal(isMemoryModeTool('soul_ledger'), false);
+  assert.equal(setRunMode('memory'), 'memory');
+  assert.equal(currentRunMode(), 'memory', 'core 交进来的模式优先，不再另读 config.json');
+  setRunMode('full');
+});
+
+test('soul_guard decides "model usable" exactly like chat() does (resolveProfile + isKeylessProfile)', () => {
+  const src = fs.readFileSync(new URL('../src/adapters/mcp-tools.mjs', import.meta.url), 'utf8');
+  const at = src.indexOf("if (name === 'soul_guard') {");
+  const block = src.slice(at, at + 2500);
+  assert.ok(block.includes('cli.resolveProfile()') && block.includes('isKeylessProfile(prof)'));
+  assert.ok(!block.includes("id === 'ollama'"), '不再手抄一份免 key 判据');
 });
 
 test('local OpenAI-compatible endpoints count as configured without a key', () => {
@@ -48,7 +71,11 @@ test('local OpenAI-compatible endpoints count as configured without a key', () =
   assert.equal(byId.ledger.available, true);
   assert.equal(byId.huanqi.available, false);
   assert.match(byId.huanqi.why, /需要模型/);
+  assert.match(byId.huanqi.why, /免 key 端点/);
   assert.ok(!JSON.stringify(caps).match(/sk-/));
+  const capsLocal = capabilityView({ llm: local, config: { llm: { provider: 'ollama' }, mode: 'full' }, root: os.tmpdir(), aurabotState: 'failed' });
+  assert.equal(capsLocal.llm.keyless, true);
+  assert.match(capsLocal.features.find((f) => f.id === 'aurabot').why, /挂载失败/);
 });
 
 test('setup: only genuinely fresh installs are redirected; completion is persisted', () => {
