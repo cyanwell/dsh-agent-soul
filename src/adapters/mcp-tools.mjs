@@ -435,12 +435,13 @@ async function runEchoTool(name, args) {
       //   12 GB 的库装不进内存，冷读一次 13 秒。图把「散行」变成「链」——
       //   从种子沿边走，只碰一条路径上的页。实测 35–332 ms。
       //   ★ 图在**独立小库** echo-graph.db 里，主库全程只读 —— 不跟 v3 的常驻写者抢锁。
+      // ★ 2026-12-02 修（死路径）：原来「图库不存在就回 ECHO_GRAPH_MISSING」，
+      //   但 syncGraph 已经能自己建库了 —— 这个检查会把「还没建」变成「永远建不了」。
+      //   现在：库不存在时 openMetaStore 会建出空文件，ensureGraphSchema 补表，
+      //   检索走空图 → 种子照常命中、expanded=0，用户至少拿得到真命中。
+      //   ★ 但仍要说清「图还没建」：回一个 graphReady=false 而不是错误码。
       const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(dbPath), 'echo-graph.db');
-      if (!fs.existsSync(graphPath)) {
-        return JSON.stringify({ ok: false, code: 'ECHO_GRAPH_MISSING', db: dbPath, graph: graphPath,
-          why: '图记忆库还没建。跑 node tools/build-echo-graph.mjs --db <meta.sqlite> --graph <echo-graph.db>',
-          results: [] }, null, 2);
-      }
+      const graphExisted = fs.existsSync(graphPath);
       const { echoGraphSearch, recordCalls } = await import('../db/echo-graph.mjs');
       const { openMetaStore: openGraphStore } = await import('../db/index.mjs');
       const graphStore = openGraphStore({ path: graphPath, mode: readonlyEnabled() ? 'readonly' : 'readwrite' });
@@ -455,7 +456,7 @@ async function runEchoTool(name, args) {
         if (r.ok && !readonlyEnabled() && r.results.length > 0 && args.track === true) {
           try { recordCalls(graphStore.db, r.echoSourceId, r.results.map(function (x) { return x.nodeId; })); } catch { /* 计数失败不影响检索 */ }
         }
-        return JSON.stringify(Object.assign({ db: dbPath, graph: graphPath, readonly: readonlyEnabled() }, r), null, 2);
+        return JSON.stringify(Object.assign({ db: dbPath, graph: graphPath, graphReady: graphExisted, readonly: readonlyEnabled() }, r), null, 2);
       } finally {
         try { graphStore.close(); } catch { /* ignore */ }
       }
