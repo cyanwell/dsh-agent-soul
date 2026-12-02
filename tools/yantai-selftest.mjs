@@ -10,6 +10,7 @@
 //   所以自己起一个只服务两条路由的 http（页面 + /api/yantai）。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
@@ -195,10 +196,12 @@ console.log('\n⑤ 最近的账本 —— 条数、倒序、统计、主导');
 
 console.log('\n⑥ 几扇门 —— 路径必须来自 config，没有就明说，不许拼假路径');
 {
+  const SOUL_DIR = os.tmpdir();
+  const DATA_DIR = path.resolve('.');
   const cfg = {
-    soul: { root: 'D:/AI/yanqing-soul' },
+    soul: { root: SOUL_DIR },
     diary: { dir: null },
-    dataDir: 'D:/AI/agent-soul/data',
+    dataDir: DATA_DIR,
     port: 7611,
   };
   const info = { file: LFILE, source: 'test', exists: true, tried: [LFILE] };
@@ -206,8 +209,8 @@ console.log('\n⑥ 几扇门 —— 路径必须来自 config，没有就明说�
   const by = (id) => g.rows.find((x) => x.id === id);
 
   t('七扇门都在', g.rows.length === 7, g.rows.length);
-  t('书房根来自 config.soul.root', by('soul').ready && by('soul').cmd === 'D:/AI/yanqing-soul', by('soul').cmd);
-  t('会话数据来自 config.dataDir', by('data').ready && by('data').cmd === 'D:/AI/agent-soul/data');
+  t('书房根来自 config.soul.root', by('soul').ready && by('soul').cmd === SOUL_DIR, by('soul').cmd);
+  t('会话数据来自 config.dataDir', by('data').ready && by('data').cmd === DATA_DIR);
   t('没配日记目录 -> ready:false，且 why 点名 config.diary.dir',
     by('diary').ready === false && /config\.diary\.dir/.test(by('diary').why), by('diary').why);
   t('没配的那扇门不塞假路径', by('diary').cmd === '', JSON.stringify(by('diary').cmd));

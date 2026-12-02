@@ -5,15 +5,15 @@
 > ★ **2026-11-11 上线前修正**：F1 **已修并复跑全绿**（桥 8 + 18 + 7 + 线上 1 + 新增 5）。
 > 失败帧现在带 `[stage:<code>] ` 前缀 + `stage` 字段；v4 `stageOfError()` 已认前缀
 > （闭环测试 `_verify/pruner-sync-fix/wire.stage.test.mjs`）。pruner 侧的 F3/F5 见
-> `dsh-yanqing-pruner/_verify/sync-apply-drops-fix/REPORT.md`。U1–U3 **没动**。
+> `dsh-soul-pruner/_verify/sync-apply-drops-fix/REPORT.md`。U1–U3 **没动**。
 > 完整判据、帧级读数、17 条断言在 pruner 那边：
-> D:\AI\dsh-tools\dsh-yanqing-pruner\_verify\sync-apply-drops-independent\REPORT.md
+> <DshTools>\dsh-plugin-pruner\_verify\sync-apply-drops-independent\REPORT.md
 
 ## 复跑读数
 
 | # | 命令（工作目录 = 本包） | 结果 | exit |
 |---|---|---|---|
-| S3 | node --import "file:///D:/AI/dsh-tools/dsh-yanqing-pruner/test/register.mjs" --test _verify/pruner-sync/adapter.test.mjs | 8 / pass 8 / fail 0 | 0 |
+| S3 | node --import "file:///<DshTools>/dsh-plugin-pruner/test/register.mjs" --test _verify/pruner-sync/adapter.test.mjs | 8 / pass 8 / fail 0 | 0 |
 | S4 | 同上 --test _verify/pruner-eval/pruner-stub.test.mjs _verify/pruner-eval/wire-refusal.test.mjs | 18 / pass 18 / fail 0 | 0 |
 | S6 | 同上 --test _verify/pruner-sync-independent/bridge.independent.test.mjs | 7 / pass 7 / fail 0 | 0 |
 | S7 | 同上 --test _verify/pruner-sync-independent/wire.live.test.mjs | 1 / pass 1 / fail 0 | 0 |
@@ -54,7 +54,7 @@ opid-reused / timeout / 不泄密 / v4 真 stageOfError 闭环）。
 
 ## 未验（不能读成已验证）
 
-- U1 **生产桥上能否拿到活 pruner 实例**：静态只到「从部署位置解析 dsh-yanqing-pruner 得到 profiles/desktop/node_modules 那份真文件（size 44820 = 旧版、没有 getLivePruner）」。宿主按哪个 base 加载 preset 里那一行，只有真起 DSH 才知道。
+- U1 **生产桥上能否拿到活 pruner 实例**：静态只到「从部署位置解析 dsh-soul-pruner 得到 profiles/desktop/node_modules 那份真文件（size 44820 = 旧版、没有 getLivePruner）」。宿主按哪个 base 加载 preset 里那一行，只有真起 DSH 才知道。
 - U2 真实 DSH Session（freezeMessage / 持久化 / 事件校验）没跑过。
 - U3 并发无锁。
 

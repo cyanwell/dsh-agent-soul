@@ -21,9 +21,9 @@
 //    <DSH_HOME>/state/dsh-huanqi.json     → credit / creditMax / stats.circuitBreaks …
 //    <DSH_HOME>/state/huanqi-turns.jsonl  → 每回合一行：credit / creditMax / verdict / hadOutput
 //    出处（读源码查实，不是猜）：
-//      D:\AI\dsh-tools\dsh-huanqi\src\index.ts:1309-1314  CreditLedger.defaultPath()
-//      D:\AI\dsh-tools\dsh-huanqi\src\index.ts:2171       turnsFile = join(stateDir,'huanqi-turns.jsonl')
-//      D:\AI\dsh-tools\dsh-huanqi\src\index.ts:3846+      诊断行写入 credit/creditMax/verdict
+//      <DshHome>-tools\dsh-huanqi\src\index.ts:1309-1314  CreditLedger.defaultPath()
+//      <DshHome>-tools\dsh-huanqi\src\index.ts:2171       turnsFile = join(stateDir,'huanqi-turns.jsonl')
+//      <DshHome>-tools\dsh-huanqi\src\index.ts:3846+      诊断行写入 credit/creditMax/verdict
 //    ★ 两个文件都可能不存在（插件没装 / DSH_HOME 不是这个）→ **无读数 + 原因**，绝不写 0。
 //
 // ── 纪律 ──────────────────────────────────────────────────────────────

@@ -1,5 +1,5 @@
 import { SessionStore } from '../src/session/store.mjs';
-const s = new SessionStore('D:/AI/agent-soul/data');
+const s = new SessionStore('<RepoRoot>/data');
 const list = s.list();
 console.log('会话 ' + list.length + ' 个');
 let total = 0;

@@ -865,7 +865,7 @@ export function openMetaStore(options) {
         fail(CODES.INVALID_INPUT, 'import_batch_id is import provenance, not a caller field: only tools/mo-ledger-import.mjs sets it, inside its own batch transaction');
       }
       // ═══════════════════════════════════════════════════════════════════
-      // ★★ 2026-11-21（爀曦定）：**「必须是当前 lead」这条代码闸门去掉了。**
+      // ★★ 2026-11-21（开发者定）：**「必须是当前 lead」这条代码闸门去掉了。**
       //
       //   原来这里要求「写入者 == 当前 live lead」。它制造了一个**死锁**：
       //     换届恰恰是**新容器**写的，而新容器**必然不是**当前 lead

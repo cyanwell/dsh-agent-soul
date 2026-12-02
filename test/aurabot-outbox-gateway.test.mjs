@@ -89,7 +89,7 @@ const ACT_ACTION_CASES = [
   ['modify_custom_face', { emoji_id: 'E-1', desc: '偷图' }],  // stickers.js：写回备注
   ['delete_custom_face', { emoji_id: 'E-2' }],               // stickers.js：从收藏里删
   ['set_self_longnick', { longNick: '签名一行' }],            // profile：改签名
-  ['set_qq_profile', { nickname: '砚青' }],                   // profile：改昵称
+  ['set_qq_profile', { nickname: 'Agent' }],                   // profile：改昵称
   ['set_qq_avatar', { file: 'base64://YXZhdGFy' }],          // profile / 头像同步：换头像（base64 形态）
   ['add_custom_face', { file: 'base64://QkM=' }],             // stickers.js：收藏一张表情
   ['set_friend_add_request', { flag: 'ev-flag:abc', approve: true }],      // contacts：通过一条收到的申请
@@ -113,7 +113,7 @@ const ACT_ACTION_CASES = [
  */
 const AVATAR_FILES = [
   'base64://iVBORw0KGgoAAAANSUhEUg',       // ① base64://
-  'C:\\Users\\pc\\AppData\\Local\\Temp\\avatar-9-1.jpg', // ② 本机路径
+  '<USER_HOME>\\AppData\\Local\\Temp\\avatar-9-1.jpg', // ② 本机路径
   'https://example.invalid/avatar.png',    // ③ 网址
 ]
 
@@ -740,7 +740,7 @@ test('act 回 {ok:false} → 抛 OutboxGatewayError（outbox-rejected，retcode 
   const gw = createOutboxGateway({ client, outbox, newKey: counterKeys() })
 
   await assert.rejects(
-    () => gw.call('set_qq_profile', { nickname: '砚青' }),
+    () => gw.call('set_qq_profile', { nickname: 'Agent' }),
     (error) => {
       assert.equal(error instanceof OutboxGatewayError, true)
       assert.equal(error.code, 'outbox-rejected')
@@ -847,7 +847,7 @@ test('act 的超时：默认 30s、显式 15s（模块改资料那处）照用�
   const outbox = fakeOutbox()
   const gw = createOutboxGateway({ client, outbox, newKey: counterKeys() })
 
-  await gw.call('set_qq_profile', { nickname: '砚青' })                                  // 不给 → 30s
+  await gw.call('set_qq_profile', { nickname: 'Agent' })                                  // 不给 → 30s
   await gw.call('set_self_longnick', { longNick: '签名' }, { timeoutMs: 15000 })          // 模块给 15s
   await gw.call('set_input_status', { user_id: 10001, event_type: 1 }, { timeoutMs: 5000 }) // hub 给 5s
   for (const bad of [0, -1, NaN, '', 'abc', Infinity]) {
@@ -900,7 +900,7 @@ test('mode=onebot-http：自身动作都正常走 outbox.act（闸没把路封�
   const { gw, client } = gatewayAsCoreWouldWire('onebot-http', outbox)
 
   assert.deepEqual(await gw.call('modify_custom_face', { emoji_id: 'E-5' }), { emoji_id: 'E-5' })
-  assert.deepEqual(await gw.call('set_qq_profile', { nickname: '砚青' }), { emoji_id: 'E-5' })
+  assert.deepEqual(await gw.call('set_qq_profile', { nickname: 'Agent' }), { emoji_id: 'E-5' })
   // ★ add_custom_face 的成功形状就是 data.emoji_id —— 网关回什么就交回什么
   assert.deepEqual(await gw.call('add_custom_face', { file: 'base64://QkM=' }), { emoji_id: 'E-5' })
   assert.equal(outbox.acts.length, 3)

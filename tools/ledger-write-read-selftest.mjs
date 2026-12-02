@@ -12,7 +12,7 @@
 //
 // ★ 种子是这里逐行写出来的（不是从生产《墨》拷、也不是 runLedger 写进去的）：
 //   读到的东西只能来自 fixture，不可能来自被验的那条代码路径。
-// ★ 全在临时目录里造：**不读生产 config、不碰 D:/AI/agent-soul/data、不碰 02-墨.jsonl**，
+// ★ 全在临时目录里造：**不读生产 config、不碰 <RepoRoot>/data、不碰 02-墨.jsonl**，
 //   跑完删掉并验证删掉了。
 
 import fs from 'node:fs';

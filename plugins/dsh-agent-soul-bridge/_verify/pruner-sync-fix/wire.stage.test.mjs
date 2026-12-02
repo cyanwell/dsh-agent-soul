@@ -2,7 +2,7 @@
  * F1 修正 · 线上 stage 回传（2026-11-11）
  * =====================================
  * 跑法（桥目录）：
- *   node --import "file:///D:/AI/dsh-tools/dsh-yanqing-pruner/test/register.mjs" --test _verify/pruner-sync-fix/wire.stage.test.mjs
+ *   node --import "file:///<DshTools>/dsh-plugin-pruner/test/register.mjs" --test _verify/pruner-sync-fix/wire.stage.test.mjs
  *
  * 缺陷（复核 F1）：线上 result 帧只有一句 error 字符串，stage 丢在进程内；
  *   v4 的 stageOfError() 只认 timeout / 「宿主不在」，其余一律记 transport-error。
@@ -28,12 +28,12 @@ import { pathToFileURL } from 'node:url'
 
 import { apply, execFailure, execStageOf } from '../../index.js'
 
-const SOUL_WS = 'D:/AI/agent-soul/src/control/ws.mjs'
-const V4 = 'file:///D:/AI/agent-soul/src/organs/cleanup.mjs'
+const SOUL_WS = '<RepoRoot>/src/control/ws.mjs'
+const V4 = 'file:///<RepoRoot>/src/organs/cleanup.mjs'
 const SID = 'session-stage-0001'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-const prunerMod = await import('file:///D:/AI/dsh-tools/dsh-yanqing-pruner/index.js')
+const prunerMod = await import('file:///<DshTools>/dsh-plugin-pruner/index.js')
 const Yanqing = prunerMod.default
 
 async function openServer () {

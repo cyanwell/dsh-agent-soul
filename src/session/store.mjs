@@ -155,6 +155,12 @@ export class SessionStore {
     this.ixBuilding = null;
     /** 每帧追加时，把这个会话标脏 */
     this.dirtySessions = new Set();
+    /** 原生 Rust 内核客户端（可选）：挂载后实时同步追加行并跳过沉重的 JS 堆全量索引。 */
+    this.kernel = null;
+  }
+
+  attachKernel(kernel) {
+    this.kernel = kernel || null;
   }
 
   dir(id) { return path.join(this.root, id); }
@@ -1153,15 +1159,15 @@ export class SessionStore {
     //   修法：索引已建时，直接把这一帧追加进 this.ix[id]（与 #readOne 里 push 的形状一致）。
     //     ★ 只在 ixBuilt 为真时做 —— 索引还没建的时候往里塞，会被随后的全量建索引覆盖/打乱。
     //     ★ tl 置 null：与 #readOne 同形，search 里 tlOf(r) 会按需惰性算。
+    const text = extractText(frame);
     if (this.ixBuilt) {
       let rows = this.ix.get(id);
       if (!rows) { rows = []; this.ix.set(id, rows); }
-      // ★ extractText 的签名是 **单个 frame 对象**（frame.mjs:6），不是 (type, payload) ——
-      //   写成两参不会报错，只会让 type 被当成 frame 而恒走 default 分支返回 ''，
-      //   于是索引里一条都不写、而且不报警。这正是本文件 1099 行注释警告过的那个形状。
-      const text = extractText(frame);
       if (text) rows.push({ seq, t: frame.t, type, text, tl: null });
       this.ixDirty = true;
+    }
+    if (text && this.kernel && typeof this.kernel.pushRow === 'function') {
+      this.kernel.pushRow(id, { seq, t: frame.t, type, text });
     }
     return frame;
   }

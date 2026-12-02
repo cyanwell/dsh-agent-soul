@@ -47,7 +47,7 @@ const MAX_PARSE_FILES = 40;
 // ★ 2026-11-10（R1）：开发机默认值收进 config.mjs 的 DEV_PATHS，且「目录存在才用」。
 //   分发版这里落到 <安装根>/workspace/dsh-home —— 不读开发机上那个不存在的目录。
 //   ★ 判据放在函数里（不是模块常量）：常量在 import 那一刻就固化了，等于把"这台机器有
-//     D:/AI/dsh"这个事实写进进程 —— 正是 R1 要消灭的那种假设。
+//     <DshHome>"这个事实写进进程 —— 正是 R1 要消灭的那种假设。
 export function dshHomeOf(opts) {
   return String((opts && opts.dshHome) || process.env.DSH_HOME
     || devPathOr('dshHome', path.join(appRoot(), 'workspace', 'dsh-home')));
@@ -58,7 +58,7 @@ export function projcacheDirOf(opts) {
 function soulRootOf(config) {
   const own = config && config.soul && config.soul.root;
   if (own) return own;
-  // ★ 2026-11-11：分发版（软件）没有 config.soul.root，而本机书房真的在 D:/AI/yanqing-soul。
+  // ★ 2026-11-11：分发版（软件）没有 config.soul.root，而本机书房真的在 <SoulWorkspace>。
   //   devPathOr 的判据是「目录存在才用」—— 开发机行为一字不变，装到别人机器上也不会瞎读。
   return devPathOr('soulRoot', null);
 }
@@ -156,7 +156,7 @@ export async function readLeadWater(config, opts) {
   const out = { ok: false, pct: null, used: null, window: null, source: null, why: null };
 
   // ── ① 动态优先：先问「现在是哪一条 lead」 ─────────────────────────────
-  // ★ 为什么不能只认账本（2026-11-11 爀曦指出）：lead 随交接换人，**会话 id 每次都变**。
+  // ★ 为什么不能只认账本（2026-11-11 开发者指出）：lead 随交接换人，**会话 id 每次都变**。
   //   账本里最后一条 lead 的 8 位签名是**静态快照** —— 它答的是「谁最后写了账本」，
   //   不是「现在活着的主脑是谁」。心跳已经把这件事解对了（primarySessionId），
   //   所以这里复用同一个解析器（organs/lead-target.mjs），**不写第二套判据**。

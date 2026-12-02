@@ -12,8 +12,8 @@
 //       也就是 SnowLuma 桥接控制台（默认 :3100）的 /api/socialV2/*，用 x-agent-token。
 //   而任务书说「三个纯本地、不碰网关」的那 3 个（黑话 / 轻记忆 / 状态）—— 本机磁盘上
 //   **没有**它们的本地文件：SnowLuma 把它们放在进程内存里，只经控制台暴露
-//   （已查：D:\\AI\\SnowLuma 下无 slang / memory / social 命名的状态文件；
-//    D:\\AI\\dsh-tools\\qq-bridge 只是客户端，没有服务端代码）。
+//   （已查：<OneBotGatewayRoot> 下无 slang / memory / social 命名的状态文件；
+//    <DshHome>-tools\\qq-bridge 只是客户端，没有服务端代码）。
 //   所以这里**不编造文件读**：黑话与轻记忆老老实实走控制台；
 //   状态那条在没有控制台时只读**进程内**快照缓存，且必须把 stale 标出来。
 //

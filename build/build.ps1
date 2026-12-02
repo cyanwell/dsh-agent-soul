@@ -5,9 +5,9 @@
 #
 # ★ 编译约束 /langversion:5：Shell.cs 里不许出现插值字符串、?.、nameof、表达式体、out var。
 #
-# 用法： powershell -NoProfile -ExecutionPolicy Bypass -File D:\AI\agent-soul\build\build.ps1
+# 用法： powershell -NoProfile -ExecutionPolicy Bypass -File build\build.ps1
 $ErrorActionPreference = "Stop"
-$build = "D:\AI\agent-soul\build"
+$build = $PSScriptRoot
 $wv = Join-Path $build "webview2"
 $src = Join-Path $build "Shell.cs"
 $out = Join-Path $build "AgentSoul.exe"

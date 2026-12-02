@@ -88,7 +88,7 @@ const tEnd = (turn, kind = 'completed') => j({ type: 'turn/end', seq: 200 + turn
 
 // ---------- ② 读真会话 ----------
 {
-  const reader = createReplyReader({ sessionRoot: 'D:/AI/dsh/home/sessions' })
+  const reader = createReplyReader({ sessionRoot: '<DshHome>/home/sessions' })
   const sid = 'session-0c90de16-48a6-44ed-907d-c77c6e1641e4'
   const r = reader.lastReply(sid)
   ok('真会话读得到', r.ok === true, r.ok ? null : r)

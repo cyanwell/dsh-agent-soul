@@ -11,7 +11,7 @@
  *
  * ── 为什么第一件事是自报能力，而不是告诉 v4「dsh 是什么」 ──────────────
  * v4 的设计原则是「**v4 认识能力，不认识宿主**」：它说「有人会换气吗」，谁举手谁执行。
- * 所以 hello 里给的是 caps，不是能力介绍信。协议源码见 D:\AI\agent-soul\src\control\hub.mjs
+ * 所以 hello 里给的是 caps，不是能力介绍信。协议源码见 <RepoRoot>\src\control\hub.mjs
  * （那里一句话写死了：「v4 的主程序里一次都不该出现 'dsh' 这个词」）。
  *
  * ── 三条诚实纪律（写死在代码里，别改） ─────────────────────────────────
@@ -75,7 +75,7 @@ export const DEFAULTS = {
   //   所以 resolve 现在归这里：读表、只查映射、**不验活**（验活是 followup 的事）。
   // ★ 2026-11-13 加 'context'：上下文手术（对 surface 动刀，不依赖 DSH 的 pruner）。
   //   它是已实现的 Host cap，不属于 stubCaps。
-  // ★★★ 2026-11-13（爀曦定）：加 'sessions' —— v4 **不再直接读 DSH 的会话文件**。
+  // ★★★ 2026-11-13（开发者定）：加 'sessions' —— v4 **不再直接读 DSH 的会话文件**。
   //   理由：v4 与 DSH 之间只留两个接口（bridge + MCP hub），这样两边连得最浅、
   //   维护成本最低。文件直读看着简单，实际是「路径变了/目录结构变了」就静默失效的另一种耦合。
   //   ★ 失败必须外显：读不到就返回带 stage 的错，绝不回空数组冒充「没有会话」。
@@ -83,7 +83,7 @@ export const DEFAULTS = {
   //   aurabot 搬进 v4 之后，它手里的 `ctx` 是 v4 造的适配对象（agent-soul/src/aurabot/adapter/ctx.mjs）——
   //   那里**没有** workspaceRegistry 服务，于是「先把 QQ 消息送进某个工作区里的会话」这一步
   //   永远停在 `宿主没有 workspaceRegistry`（11-12 起一直在报，11-13 22:54 还在报）。
-  //   爀曦定：**宿主有的能力，就该能从 bridge 这里调**。所以把它搬到这条通道上。
+  //   开发者定：**宿主有的能力，就该能从 bridge 这里调**。所以把它搬到这条通道上。
   //   ★ 只读 + 建工作区，不碰会话内容；ensure 是幂等的（同路径直接复用，不改标题）。
   // ★★★ 2026-11-14（第 14 代）：加 'agent' —— 把 aurabot 的工具**挂到会话上**。
   //   工具实现活在 v4，agent 活在 DSH —— 函数跨不了进程，所以这里挂「转发器」：
@@ -106,7 +106,7 @@ export const DEFAULTS = {
    * ★★★ 2026-11-20：**清空**。huanqi 与 pruner 都已接真：
    *   · pruner → context-surgeon（Session API 公开原语，按 seq 定点替换 tool/result，占位带门牌）
    *   · huanqi → 优先宿主 toolResultPruner.pruneSession，退路 context-surgeon 挑最长的几条清掉
-   *   两个都**不依赖 dsh-yanqing-pruner**（那条路拿不到活实例，且把依赖押在别家插件上）。
+   *   两个都**不依赖 dsh-soul-pruner**（那条路拿不到活实例，且把依赖押在别家插件上）。
    *   判据没松：拿不到服务/会话就回 unsupported + 明确原因，绝不回一个假的成功。
    */
   stubCaps: [],
@@ -138,9 +138,9 @@ export const DEFAULTS = {
   /** 上下文窗口的兜底值（真值优先从 contextPressure.contextWindow 读）。本机实测 1048576 */
   contextWindowFallback: 1048576,
   /** 记忆落盘的投影缓存目录（读水位第三兜底，不依赖任何 ctx 服务） */
-  projCacheDir: 'D:/AI/dsh/home/storages/session_projcache/sessions',
+  projCacheDir: '<DshHome>/home/storages/session_projcache/sessions',
   /** followup 的 source.kind，便于在会话日志里认出是谁叫醒的 */
-  // ★★ 2026-11-12（爀曦提的）：投递消息的来源要**一眼看出来自 v4**。
+  // ★★ 2026-11-12（开发者提的）：投递消息的来源要**一眼看出来自 v4**。
   //   DSH 那边只显示「收到执行请求」，看不出是谁发起的 ——
   //   于是「v4 到底有没有生效」只能靠翻日志。
   //   source.kind 是结构化字段，改它不污染正文；配合 via 一起看：
@@ -153,7 +153,7 @@ export const DEFAULTS = {
    *  （dataDir 按 cwd 解析，指错会建出一个假 data 目录）。
    *  cordis.patch.yml 里没写它，所以这份 DEFAULTS 就是生效值。 */
   /** ★ 2026-11-20：默认指**生产安装**（壳在根下 AgentSoul.exe）。开发树可显式覆盖。 */
-  agentSoulRoot: 'C:/Users/pc/Desktop/deepseek harness/agent soul',
+  agentSoulRoot: '<AgentSoulInstallDir>',
   /** stop 用哪个镜像名杀进程；空 = 取 exe 的文件名（AgentSoul.exe）。仅保留兼容字段，不再用于终止。 */
   agentSoulImage: '',
   /** 管理端点独立的 local-admin bearer；缺少则管理面 fail-closed。 */
@@ -162,7 +162,7 @@ export const DEFAULTS = {
   /** 管理 POST 的一次性 nonce；未配置时随机生成且不通过端点暴露。 */
   localAdminCsrfNonce: '',
   /** 守护要不要自动拉起（false = 只探测不拉起；测试与排障时用） */
-  // ★★★ 2026-11-17（爀曦定）：默认**不自动拉起**。
+  // ★★★ 2026-11-17（开发者定）：默认**不自动拉起**。
   //   实测：我手动 stop 之后 95 秒内它又 spawn 了一个 core + 一个壳（core.lock pid=1320），
   //   于是「开发期同一时刻只有一个 core」这条纪律守不住。
   //   它不是坏了 —— 它按设计工作（30s 一探、连续 2 次没应答就拉）。
@@ -175,7 +175,7 @@ export const DEFAULTS = {
   /** /api/session 要的 token 文件；空 = <root>/data/token.txt。只用来发请求头，不打印不外泄 */
   agentSoulTokenFile: '',
   /** apply 回执目录 —— 日志看不见时靠它取证 */
-  receiptDir: 'D:/AI/dsh/home/plugins-data/agent-soul-bridge',
+  receiptDir: '<DshHome>/home/plugins-data/agent-soul-bridge',
 }
 
 // ─────────────── pruner：为什么它还是桩（2026-11-10 评估） ───────────────
@@ -196,7 +196,7 @@ export const DEFAULTS = {
 //        要模型调用，而且它住在 preset 的 compaction 隔离组里（yanqing 的
 //        agent.cordis.yml 那个 group，isolate:{compaction:true}）——
 //        本桥挂在 profile 根层，够不到那个 realm。
-//   ③ 本机确实有「点名剪某条 tool/result」的真本事，但它在 dsh-yanqing-pruner 里，
+//   ③ 本机确实有「点名剪某条 tool/result」的真本事，但它在 dsh-soul-pruner 里，
 //        形态是**指令文件 + 该 agent 下一次 agent/pre-step 时执行**（index.js:480 那个
 //        ctx.on('agent/pre-step')，指令 schema {id,action:'drop',session,seq,why}，
 //        执行结果写回执文件）。它是**异步**的：桥这边回不回得出 framesAffected，
@@ -264,7 +264,7 @@ export function describePrunerRequest (args) {
  * ★★★ 2026-11-21 重写。原文案有三处已经变成假话，逐条删掉：
  *   ① 「没有可执行的宿主实现」 —— pruner 已经接真（走 pruner-adapter → 原生 applyDrops）。
  *   ② 「缺口：PRUNER_GAP」 —— 那段缺口说的是「官方 pruner 没有按 seq 点名的入口」，
- *      而 dsh-yanqing-pruner 这个 fork 用 applyDrops 把这个缺口填上了，再报它等于误导排障。
+ *      而 dsh-soul-pruner 这个 fork 用 applyDrops 把这个缺口填上了，再报它等于误导排障。
  *   ③ 「本宿主已在 hello.meta.stubs 里声明 pruner」 —— stubCaps 已清空，**这句是假的**。
  *   一个函数只该回答一件事：这次请求哪里不合法。能力通不通由 adapter 的 stage 去答
  *   （no-pruner / no-target / target-mismatch …），两条信息不要挤在同一句里。
@@ -1178,7 +1178,7 @@ export function agentSoulPlan (cfg) {
  */
 export function spawnAgentSoul (cfg, options = {}) {
   const p = agentSoulPlan(cfg)
-  if (!p.root) return { ok: false, error: 'agentSoulRoot 没配（DEFAULTS 应有 D:/AI/agent-soul）', root: p.root, exe: p.exe, exists: p.exists }
+  if (!p.root) return { ok: false, error: 'agentSoulRoot 没配（DEFAULTS 应有 <RepoRoot>）', root: p.root, exe: p.exe, exists: p.exists }
   if (!p.exists) return { ok: false, error: '找不到 ' + p.exe, root: p.root, exe: p.exe, exists: false }
   const spawnFn = typeof options.spawn === 'function' ? options.spawn : spawn
   let marker
@@ -2215,7 +2215,7 @@ export function apply (ctx, config) {
   /**
    * 本宿主此刻对外宣告的地址（只认 http://127.0.0.1:<port>）。
    *
-   * ★★★ 2026-11-13（爀曦定）：心跳要**直接读宿主地址**，不再靠 dsh-origin.txt / 启动日志猜。
+   * ★★★ 2026-11-13（开发者定）：心跳要**直接读宿主地址**，不再靠 dsh-origin.txt / 启动日志猜。
    *   理由：DSH 的 webServer 端口每次重启都变（本机实测 65334 → 64445），
    *   而本插件就住在 DSH 进程里 —— 报的是自己，永不过期。
    * ★ 两个来源，先环境变量再服务：
@@ -2454,7 +2454,7 @@ export function apply (ctx, config) {
     const __log = (extra) => {
       try {
         const line = JSON.stringify({ at: new Date().toISOString(), ...extra })
-        fs.appendFileSync('D:/AI/dsh/home/logs/bridge-sessions.log', line + '\n')
+        fs.appendFileSync('<DshHome>/home/logs/bridge-sessions.log', line + '\n')
       } catch { /* 日志写不了不影响主路 */ }
     }
     const sid = String((args && args.sessionId) || '').trim()
@@ -2717,9 +2717,9 @@ export function apply (ctx, config) {
 
     // ★★★ 2026-11-13：**上下文手术**（cap='context'）—— 不依赖 DSH 的 pruner。
     //
-    //   爀曦定的架构方向：不改造 DSH、降低对宿主的依赖、功能集中在 bridge。
+    //   开发者定的架构方向：不改造 DSH、降低对宿主的依赖、功能集中在 bridge。
     //   所以这里直接用 DSH 的 Session API 公开原语（sess.eventAt / sess.append + surfaceOp），
-    //   而不是去调 dsh-yanqing-pruner（那个是 DSH 侧插件，它自己也在变）。
+    //   而不是去调 dsh-soul-pruner（那个是 DSH 侧插件，它自己也在变）。
     //
     //   ★ 这套用法 v3 的 purgeOne 已实测通过（2026-10-31）。见 context-surgeon.mjs 头注。
     if (cap === 'context') {
@@ -3135,7 +3135,7 @@ export function apply (ctx, config) {
       //   ★ 通道只有 module-registry 那条在本宿主上成立：
       //     活的 toolResultPruner 服务只有 config / measureContent / pruneContent / pruneSession
       //     四个成员（Inspect 查得到），**没有 applyDrops**；
-      //     applyDrops 是 dsh-yanqing-pruner 这个 fork 加的，只能经 getLivePruner(sessionId) 拿到。
+      //     applyDrops 是 dsh-soul-pruner 这个 fork 加的，只能经 getLivePruner(sessionId) 拿到。
       //     拿不到 → no-pruner，明确失败；不退回「自己拼一份」。
       if (action && action !== PRUNER_ACTION) {
         throw execError('bad-request', 'pruner 只认 action=' + PRUNER_ACTION + '（拿到 ' + JSON.stringify(action) + '）', 'pruner/bad-request')
@@ -3594,7 +3594,7 @@ export function apply (ctx, config) {
 //   症状：端点全 404 + control.connected=0 同时出现 —— 一次都不例外。
 export default { name, inject, apply }
 
-/* ══ 把 agent-soul 拉起来（2026-11-13 爀曦定）═══════════════════════════
+/* ══ 把 agent-soul 拉起来（2026-11-13 开发者定）═══════════════════════════
    DSH 重启后 agent-soul 若没在跑，换气/心跳/调度整条链全哑 —— 而这片机器上
    唯一的常驻者是 bridge 自己。所以它连不上时不干等，去把对方叫醒：
    · 每 30 秒探一次 /api/health（1.5s 超时）

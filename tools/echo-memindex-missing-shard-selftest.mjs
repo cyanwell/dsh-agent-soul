@@ -13,7 +13,7 @@
 //   ② 把 memindex.mjs **复制**到临时目录，用 --root / --index 指到临时目录跑 build；
 //   ③ 断言：两个目标缺失 ⇒ 全量重建；只缺一个 ⇒ 两份都全量重建；旧共享指针 ⇒ 两个都强制重建。
 //
-// 绝不读：D:/AI/memory/hub/index、D:/AI/dsh/home/sessions、任何真实会话内容。
+// 绝不读：<MemoryDir>/hub/index、<DshHome>/home/sessions、任何真实会话内容。
 // 绝不写：os.tmpdir() 下的临时目录以外的地方。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -32,7 +32,7 @@ const CR = String.fromCharCode(13);
 // **会静默什么都不做**（退出码 0、零输出）。所以必须显式解析真 node。
 const NODE_CANDIDATES = [
   process.env.ECHO_SELFTEST_NODE,
-  'C:/Users/pc/.workbuddy/binaries/node/versions/22.22.2-3/node.exe',
+  '<USER_HOME>/.workbuddy/binaries/node/versions/22.22.2-3/node.exe',
   'C:/Program Files/nodejs/node.exe',
   '/usr/local/bin/node',
   '/usr/bin/node'
@@ -61,7 +61,7 @@ function resolveNode() {
 }
 
 // 默认测的是现役文件；ECHO_MEMINDEX_SUBJECT 只用于「同一条测试在修补前/后各跑一遍」的红绿取证。
-const SRC = process.env.ECHO_MEMINDEX_SUBJECT || 'D:/AI/memory/hub/memindex.mjs';
+const SRC = process.env.ECHO_MEMINDEX_SUBJECT || '<MemoryDir>/hub/memindex.mjs';
 const NODE = resolveNode();
 const TMP = path.resolve(os.tmpdir());
 const ROOT = fs.mkdtempSync(path.join(TMP, 'echo-memindex-missing-shard-'));
@@ -396,7 +396,7 @@ try {
       for (const n of fs.readdirSync(dir)) {
         if (!n.endsWith('.jsonl')) continue;
         const t = fs.readFileSync(path.join(dir, n), 'utf8');
-        assert.equal(t.indexOf('D:/AI/dsh/home/sessions'), -1, '不许出现真实语料根');
+        assert.equal(t.indexOf('<DshHome>/home/sessions'), -1, '不许出现真实语料根');
       }
     }
   });

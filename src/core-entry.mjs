@@ -77,7 +77,7 @@ import { createSessionDispatch } from './organs/session-dispatch.mjs';
 //   它是「这个进程手里到底有没有『发出去』那只手」的唯一定义 —— events / aurabot 两处接线都问它。
 import { createOutbox, selectOutbox } from './adapters/outbox.mjs';
 // ★ 2026-11-12：③ 取回式同步的入口 —— GET /api/search?q=...
-//   取回式而不是推送式（爀曦拍板）：推送会把别人的帧写进当前上下文，而上下文变大正是污染源，
+//   取回式而不是推送式（开发者拍板）：推送会把别人的帧写进当前上下文，而上下文变大正是污染源，
 //   于是「同步」和「换气」直接对冲。取回只提供入口，不占上下文。
 import { handleSearchEndpoint, searchView } from './adapters/search-http.mjs';
 // ★ 2026-11-12：换气的语义判据 —— 用 v4 内嵌 LLM 判断上下文污染点。
@@ -93,18 +93,20 @@ import { createBridgeWorkspaceRegistry } from './aurabot/adapter/bridge-workspac
 import { createBridgeSessionController } from './aurabot/adapter/bridge-session-controller.mjs';
 import { createBridgeServices } from './aurabot/adapter/bridge-services.mjs'
 import { createAurabotLlm } from './aurabot/adapter/llm-adapter.mjs';
+import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments } from './aurabot/adapter/native-runtime.mjs';
+import { createKernelClient } from './native/kernel-client.mjs';
 import { handleAurabotApi, AURABOT_API_PREFIX } from './aurabot/adapter/http.mjs';
 // ★ 2026-11-24：**出站口交不交给 aurabot，只由这一条判据决定**（mode === 'onebot-http'）。
 //   纯函数，不碰配置、不建对象 —— 测试只测它，不用起 core-entry。
 import { selectAurabotOutbox } from './aurabot/adapter/outbox-gateway.mjs';
 import { handleAurabotStatic } from './aurabot/adapter/static.mjs';
-// ★ 2026-11-13：echo 体检页（照 v3 的 dsh-yanqing-echo，15 项）。
-//   逻辑不搬 —— 调 D:\AI\memory\hub\echo-doctor.mjs 的 runDoctor()，
+// ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
+//   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
 import { handleEchoApi, isEchoPath, echoView } from './adapters/echo-http.mjs';
-// ★ 2026-11-13：台账面板搬进 v4（v3 的 dsh-yanqing-lead-waker 就是这个）。
+// ★ 2026-11-13：台账面板搬进 v4（v3 的 dsh-soul-lead-waker 就是这个）。
 import { handleWakerApi, isWakerPath } from './adapters/waker-http.mjs';
-// ★ 2026-11-13：主动诊断 —— 扫所有活跃会话，不等退化才起作用（爀曦定的方向）。
+// ★ 2026-11-13：主动诊断 —— 扫所有活跃会话，不等退化才起作用（开发者定的方向）。
 import { handleHuanqiScan, isHuanqiScanPath } from './adapters/huanqi-scan.mjs';
 // ★ 2026-11-13：扫**宿主**的活跃会话（3 天内），不是 v4 自己的。
 import { handleHostScan, isHostScanPath } from './adapters/host-scan-http.mjs';
@@ -165,6 +167,18 @@ try {
   console.error('  首启种子失败：' + String((error && error.message) || error));
 }
 const store = new SessionStore(config.dataDir);
+const kernel = createKernelClient({
+  appRoot: config.appRoot || ROOT,
+  root: ROOT,
+  dataDir: config.dataDir,
+  soulRoot: (config.soul && config.soul.root) || devPathOr('soulRoot', ''),
+  binPath: (managedPreflight || (config.kernel && config.kernel.enabled === false)) ? null : undefined,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+if (kernel.isAvailable()) {
+  const kOk = await kernel.start(1800).catch(() => false);
+  if (kOk) store.attachKernel(kernel);
+}
 const syncRuntime = createSyncRuntime({
   store,
   sourceRoot: syncRootPolicy.sourceRoot,
@@ -300,7 +314,7 @@ loop.personaLayer = persona;
 // ★ 上下文器官（时间 + 水位）—— 每轮拼进 systemPrompt
 loop.__ctxMod = { renderContext, usedTokens };
 
-// ★★★ 2026-11-17（爀曦要求）：把 dsh-yanqing-memory 的自我层注入搬进 v4。
+// ★★★ 2026-11-17（开发者要求）：把 dsh-soul-memory 的自我层注入搬进 v4。
 //   DSH 侧它是 Cordis 插件（ctx.systemPrompt.context）；v4 没有 Cordis，
 //   所以搬的是**算法与口径**（变量/不变量拆分、时钟降频、读不到不炸），
 //   注入点是 loop.systemPrompt() 里的 selfBlock。
@@ -529,7 +543,7 @@ if (!eventsOutbox) {
 
 /* ★★★ 2026-11-14（第 14 代）：**「审核通过 → 转给 lead」这一步原来没有落点。**
  *
- * 事件层的design（爀曦定的）是：
+ * 事件层的design（开发者定的）是：
  *   分身 report_to_lead → 事件队列 → 宪章闸门（v4 内嵌 LLM 审）→ **通过 → 投给 lead**
  * 而代码里：charter 回调只返回 verdict，投递那一步交给了 events 内部的 deliverer ——
  * 但 deliverer 投的是 `ask.chatId` 对应的会话（她自己的群会话），**根本不是 lead**。
@@ -594,7 +608,7 @@ const eventsIngress = createEventsIngress({
   //   ★★★ 2026-11-24：传的是**选出来的**那一份（见上面 eventsOutbox）——
   //     events.egress.mode 不是 onebot-http 时它是 null，于是 responder 根本不会建。
   outbox: eventsOutbox,
-  // ★★★ 2026-11-13（第 14 代）：**事件层的宪章闸门** —— 爀曦定的核心机制：
+  // ★★★ 2026-11-13（第 14 代）：**事件层的宪章闸门** —— 开发者定的核心机制：
   //   aurabot 提执行申请 → soul 内嵌 LLM 审是否合宪 → 通过才转给 lead（我）。
   //   ★ 三条定死的规矩：
   //     ① 判不了 = unchecked，**绝不当 pass** —— 宁可多叫醒一次，不可静默放行；
@@ -621,7 +635,7 @@ const eventsIngress = createEventsIngress({
     }
   },
   onBlocked: (entry) => {
-    const root = config.__managedTemp ? config.statusDir : (devPathOr('soulRoot', '') || 'D:/AI/yanqing-soul');
+    const root = config.__managedTemp ? config.statusDir : devPathOr('soulRoot', '');
     const dir = root + '/30-状态';
     try {
       fs.mkdirSync(dir, { recursive: true });
@@ -672,16 +686,16 @@ const leadTarget = createLeadTargetResolver({
     } catch { return [] }
   },
   // ★★★ 2026-11-13 修：这里是**唯一**没走 devFileOr 的硬编码（别处 2026-11-10 都改过了）。
-  //   后果：分发版装到新用户机上，ledgerFile 指向 'D:/AI/yanqing-soul/02-墨.jsonl' ——
+  //   后果：分发版装到新用户机上，ledgerFile 指向 '<SoulWorkspace>/02-墨.jsonl' ——
   //   一个**不存在的路径** → leadFromLedger 回「账本读不到」→ 自主永远 fail-closed。
   //   ★ 它不崩，所以没人发现 —— 但那个用户**永远没有自主**，而自主是 v4 的一半。
   //   现在：配了就用配的；没配就只在开发路径**真的存在**时用它；否则留空（= 没有账本）。
-  //   ★ 用 devPathOr('soulRoot', '') —— 那个 key 指向 D:/AI/yanqing-soul（**目录**），
+  //   ★ 用 devPathOr('soulRoot', '') —— 那个 key 指向 <SoulWorkspace>（**目录**），
   //     目录真的存在才拼出 02-墨.jsonl；不存在就是 ''（= 没有账本，自主 fail-closed 但不再指空）。
   ledgerFile: (config.integrations && config.integrations.ledgerFile)
     || (config.__managedTemp ? '' : (devPathOr('soulRoot', '') ? devPathOr('soulRoot', '') + '/02-墨.jsonl' : '')),
   log: (m) => { if (!config.quiet) console.log('  [目标] ' + m); },
-  // ★★★ 2026-11-13（爀曦定）：心跳地址直接从宿主上报的 hello.meta 里取。
+  // ★★★ 2026-11-13（开发者定）：心跳地址直接从宿主上报的 hello.meta 里取。
   //   不再依赖 dsh-origin.txt / 启动日志 —— 那两样都是「别人记的」，端口一变就过期。
   //   bridge 就住在 DSH 进程里，它报的是自己，永不过期。
   hostOriginOf: () => {
@@ -695,7 +709,7 @@ globalThis.__leadTarget = leadTarget;
 autonomy.leadTargetProvider = (nowMs) => leadTarget.current(nowMs);
 // ★ 活跃真值的第二个参数 = **这一次 tick 解析好的目标**（Autonomy.check 传下来）。
 //   不传就用配置 —— 那会在「动态跟随」时把 A 的活跃时间拿去给 B 判静默。
-// ★★ 2026-11-12（爀曦指出）：**lead 还在活跃时，心跳计时必须暂停。**
+// ★★ 2026-11-12（开发者指出）：**lead 还在活跃时，心跳计时必须暂停。**
 //
 //   原来的判据是「宿主最后一次上报 state 距今多久」。问题是：
 //   **我连续跑一个长回合时，宿主不会一直推新 state** —— 于是 minutes 一路涨，
@@ -765,7 +779,7 @@ const cleanup = createTargetedCleanup({
 });
 globalThis.__targetedCleanup = cleanup;
 
-// ★★★ 2026-11-13：**换气的干预通道**（爀曦：「过了预警机制的红线，换气就要开始干预，
+// ★★★ 2026-11-13：**换气的干预通道**（开发者：「过了预警机制的红线，换气就要开始干预，
 //   调用 soul 内嵌的 LLM 去检测宿主会话的上下文，并做精准修复。
 //   **而不是等到极端场景，触发了截断熔断才做。**」）
 //
@@ -817,8 +831,8 @@ loop.huanqiIntervene = async ({ sessionId, dryRun }) => {
 // ★ 把干预接给 HTTP 入口（/api/huanqi/intervene）
 setIntervener(loop.huanqiIntervene);
 // ★ 2026-11-13：把宿主扫描接给自动巡视（/api/huanqi/auto，心跳调它）。
-//   爀曦：「换气以条件触发为主，省性能；定时触发集成进心跳」。
-// ★★★ 2026-11-13（爀曦定，架构收敛）：扫描器按开关走 bridge。
+//   开发者：「换气以条件触发为主，省性能；定时触发集成进心跳」。
+// ★★★ 2026-11-13（开发者定，架构收敛）：扫描器按开关走 bridge。
 //   useBridgeSessions=true → 走 bridge（v4 不开 DSH 目录）；false → 旧的文件直读。
 //   ★ 为什么要有开关而不是直接切：bridge 的 sessions 能力要等**下一次 DSH 重启**才上线；
 //     现在就切，换气诊断会整条挂掉（扫描器抛错 → autoHuanqi 回 ok:false）。
@@ -865,7 +879,7 @@ sched.rule({
       // ★★ 2026-11-11：动态目标**先解析、再判定** —— 同一次 tick 从头到尾只用一个 id。
       //   refreshIfNeeded 只在「开着 + 推宿主 + 没固定指定」时才真的发请求；
       //   其它情况一次网络请求都不发（不动的时候不许有副作用）。
-      //   ★ 这**不是**第二套倒计时：读的是 dsh-yanqing-heartbeat 自己的 /heartbeat/auto，
+      //   ★ 这**不是**第二套倒计时：读的是 dsh-soul-heartbeat 自己的 /heartbeat/auto，
       //     节拍仍是本规则这 60 秒一下，只是每个节拍先问一句「现在的主导是谁」。
       await leadTarget.refreshIfNeeded(autonomy.config);
       await hostAutonomy.tick();
@@ -873,7 +887,7 @@ sched.rule({
       // ★★★ 2026-11-13：换气主动巡视 —— 内部自己按时按，不再等人来调。
       //
       //   起因（这一条是查出来的，不是想出来的）：/api/huanqi/auto 一直只存在于
-      //   HTTP 分支里，等 dsh-yanqing-heartbeat 的心跳来 POST。而心跳插件今晚被禁用了，
+      //   HTTP 分支里，等 dsh-soul-heartbeat 的心跳来 POST。而心跳插件今晚被禁用了，
       //   于是「换气能力在、触发它的手断了」—— 界面上看不出来，日志里也没有报错。
       //
       //   ★ 为什么放在这里而不是新起一条 sched.rule：autonomy 已经是 60 秒一拍，
@@ -1014,7 +1028,7 @@ function getEchoStore () {
 }
 // 传给 createServer 的是**取用函数**，不是实例 —— 见 server.mjs 的 echoStore 用法。
 
-const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler });
+const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler, kernel });
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────
 //
@@ -1084,157 +1098,124 @@ function handleShutdownEndpoint(req, res) {
 //   顺序：必须在路由包装之前 —— handleAurabotApi 要在包装层里被调用。
 //   用 try 包死：aurabot 起不来不该让 v4 起不来（它是新增能力，不是命脉）。
 let aurabot = null;
-let aurabotParts = null;   // 事件层/服务代理 —— 面板与退出流程要能看到/收尾
+let aurabotParts = null;   // 事件层/服务代理或原生运行时 —— 面板与退出流程要能看到/收尾
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
 } else try {
   const abLog = (m) => { if (!config.quiet) console.log(m) };
-  // ★ 事件层的日志**不跟 quiet 走**：quiet 是「别唠叨」，而「她的话回不到 QQ」不是唠叨。
   const evLog = (m) => console.log(m);
-
-  // ★★★ 2026-11-14（第 14 代 · bridge 协议 v2）：把「推的方向」和「数据服务」接上。
-  //
-  //   这一版解决的是三件互相咬合的事：
-  //     ① **回程**：宿主 push session/event → v4 的 ctx.emit（之前全库没有一处 emit）；
-  //     ② **句柄生死**：resolveAgent 走 session/attach，失败会抛（之前无条件返回句柄，
-  //        hub.js 的三段自愈全废）；
-  //     ③ **数据服务**：sessions / attachments 走 service cap，archivedSessionIds 用 getter。
-  const bridgeServices = createBridgeServices(control, { log: abLog });
-  // ★★★ 2026-11-14（第 14 代）：sessionController 先建、ab（aurabot ctx）后建，
-  //   所以要晚绑定 —— 用一个可空引用把 ab 的 prompt-context 能力转接进去。
-  //   （放在这里而不是建成全局，是为了让「谁拥有这些上下文」一眼看得出来。）
-  let abApi = null
-  const sessionController = createBridgeSessionController(control, {
-    log: abLog,
-    revalidateMs: 30000,
-    registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
-    renderContext: () => (abApi ? abApi.renderPromptContexts() : ''),
-  });
-
-  // ★ 先预取一次「哪些会话被归档了」：hub.js:213 是**同步**读 archivedSessionIds 的。
-  //   不预取的话，启动后那 2 秒内它读到 []，等于「以为没有任何会话被归档」。
-  //   ★ ready() 内部 catch 掉了失败（宿主没有 service cap 时它是空转）—— 不挡 v4 启动，
-  //     但会把原因记在 status().archived.why 里，不是静默。
-  await bridgeServices.ready();
-
-  // ★★★ 2026-11-24：**出站口只在 events.egress.mode === 'onebot-http' 时才交给 aurabot。**
-  //
-  //   原来的写法是「无条件交 outbox」。而 createOutbox 只判 baseUrl、不判 mode，
-  //   managed 配置又**强制 mode=off 却可能留着 httpUrl** —— 于是 mode=off 仍然发得出去：
-  //   「开关关着」和「能发」同时成立，两种状态在日志里长得一模一样。
-  //
-  //   现在判据收在一个纯函数里（adapters/outbox.mjs 的 selectOutbox；
-  //   aurabot 那侧的 selectAurabotOutbox 只是它的别名），这里只是调用它。
-  //   ★ 出站口自己也用同一个判据挡 send / poke —— 所以即使有人绕过这里把裸 outbox
-  //     传出去，也还是发不动。两道闸同一个判据，不是两套规则。
-  //   ★ 层次要看清：enabled / dryRun / capture 三道闸仍在 hub 里、仍架在这之上；
-  //     这一道管的是更下面的事 ——「这个进程手里到底有没有『发出去』的那只手」。
-  //   ★ 不认的模式一律不交 → 适配层对三个迁移动作抛 outbox-unavailable，绝不回落直连。
-  const aurabotOutbox = selectAurabotOutbox(_egress.mode, outbox)
+  const abMode = String((config.aurabot && config.aurabot.runtime) || process.env.AGENT_SOUL_AURABOT_RUNTIME || 'native').toLowerCase();
+  const aurabotOutbox = selectAurabotOutbox(_egress.mode, outbox);
   if (!aurabotOutbox) {
     console.log('  aurabot 不接出站口（events.egress.mode=' + String(_egress.mode || 'off')
-      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连')
+      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连');
   }
 
-  const ab = createAurabotCtx({
-    onebotConnect: false,
-    log: abLog,
-    logLevel: config.quiet ? 'warn' : 'info',
-    // ★ 2026-11-13（第 14 代）：把工作区注册表接进来。
-    //   aurabot 原来在 DSH 里直接拿 ctx.workspaceRegistry；搬进 v4 之后那个服务不存在，
-    //   于是 `dsh.workspaceRegistry || dsh.get('workspaceRegistry')` 两个都是 undefined，
-    //   每条 QQ 消息都卡在「宿主没有 workspaceRegistry」（11-12 14:00 起一直在报）。
-    //   现在走既定的那条通道：v4 → 控制通道 → DSH 的 workspaceRegistry（bridge 的 workspaces 能力）。
-    services: {
-      // ★ 本地 llm 优先（v4 自己有真 LlmClient，内容全在本机）。
-      //   bridge 的 llm 代理只能走异步方法：listProviders() 是同步的、stream() 是流式的，
-      //   两者跨不了进程（见 bridge-services.mjs 头注）。本地没有才退回代理。
-      // ★★★ 2026-11-14（第 14 代 · 自主时间修的真 bug）：原来的判据是
-      //   `typeof llm.stream === 'function'` —— 而 v4 的 LlmClient 里 **stream 是布尔属性**
-      //   （this.stream = o.stream !== false），不是方法。于是这里**恒假**，一路退回
-      //   bridgeServices.llm 代理，而 service cap 没通 → askModel 抛「宿主没有 llm 服务」→
-      //   表情起名 / 心情判断 / 记忆提炼 全部静默降级（boot-out.log 里那条 warn 就是它）。
-      //   createAurabotLlm 把回调式 chat() 包成 aurabot 要的异步可迭代 stream()。
-      llm: createAurabotLlm(llm) || bridgeServices.llm,
-      config,
-      workspaceRegistry: createBridgeWorkspaceRegistry(control, {
-        log: abLog,
-        fetchArchived: () => bridgeServices.refreshArchived(),
-      }),
-      // ★ 2026-11-13（第 14 代）：第二道门 —— hub.createSession 接着要 controller().create / rename / resolveAgent。
-      sessionController,
-      // ★★★ agents 不再是空壳（2026-11-14）：
-      //   它是「已经 attach 过的句柄」的**同步**门面 —— 因为 hub.js:189 的
-      //   `dsh.agents.get(sid)` 是同步读的，而 attach 是异步的。
-      //   ★ 没 attach 过的返回 undefined —— 于是 hub.js 落到 controller().resolveAgent，
-      //     那条**会失败**，失败才触发「换一个新会话」的自愈。
-      agents: sessionController.agents,
-      // ★ 数据服务（契约 §2.4）：hub.js:1275 的 sessions.flush、core/llm.js 与 core/img.js 的
-      //   attachments.admitPromptContent 都走这两个代理。
-      sessions: bridgeServices.sessions,
-      attachments: bridgeServices.attachments,
-      // ★★★ 2026-11-24：**出站口也交给 aurabot。**
-      //   aurabot（同一进程，见下面 createAurabotCtx）的 send_group_msg / send_private_msg /
-      //   send_poke 三个写动作改走它，其余动作仍走 aurabot 自己的 OneBot client。
-      //   ★ 为什么必须传：不传的话同一进程里就有两个「发消息」的出口，
-      //     而这个文件顶上那个 outbox 数不着 aurabot 发的那些 —— /api/outbox 会稳定显示 0，
-      //     而「0」和「没发过」长得一模一样（本项目为这类死读数付过代价）。
-      //   ★ 同一个对象、不是新建一个：一个进程只该有一个出站口。
-      //   ★★ 2026-11-24：但**交不交**由 mode 决定 —— 见上面 selectAurabotOutbox 那段。
-      //     mode 不是 onebot-http 时这里是 null：适配层拿不到出站口就拒绝，
-      //     于是「关着」和「能发」不可能同时成立。
-      outbox: aurabotOutbox,
-    },
-    // ★ 事件层：ctx.mjs 收到 control 就自建 bridge-events，并把
-    //   emit('session/event', session, event)（**两个参数**）接到埋好的监听器上。
-    control,
-    eventLog: evLog,
-    onRevoked: (info) => sessionController.revoke(info),
-  });
+  let ab;
+  let bridgeServices = null;
+  let sessionController = null;
+  let workspaceRegistry = null;
 
-  abApi = ab   // ★ 见上面 sessionController 那段：prompt-context 的晚绑定出口
+  if (abMode === 'bridge') {
+    bridgeServices = createBridgeServices(control, { log: abLog });
+    let abApi = null;
+    sessionController = createBridgeSessionController(control, {
+      log: abLog,
+      revalidateMs: 30000,
+      registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
+      renderContext: () => (abApi ? abApi.renderPromptContexts() : ''),
+    });
+    await bridgeServices.ready();
+    workspaceRegistry = createBridgeWorkspaceRegistry(control, {
+      log: abLog,
+      fetchArchived: () => bridgeServices.refreshArchived(),
+    });
+    ab = createAurabotCtx({
+      onebotConnect: false,
+      log: abLog,
+      logLevel: config.quiet ? 'warn' : 'info',
+      services: {
+        llm: createAurabotLlm(llm) || bridgeServices.llm,
+        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
+        config,
+        workspaceRegistry,
+        sessionController,
+        agents: sessionController.agents,
+        sessions: bridgeServices.sessions,
+        attachments: bridgeServices.attachments,
+        outbox: aurabotOutbox,
+      },
+      control,
+      eventLog: evLog,
+      onRevoked: (info) => sessionController.revoke(info),
+    });
+    abApi = ab;
+  } else {
+    // ★★★ 原生全权接管模式（默认）：工作区/会话/工具/回合/附件全部由 v4 内部闭环，彻底脱离 DSH
+    let abApi = null;
+    workspaceRegistry = createNativeWorkspaceRegistry({ dataDir: config.dataDir, log: abLog });
+    sessionController = createNativeSessionController({
+      store,
+      loop,
+      baseTools: tools,
+      workspaceRegistry,
+      emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
+      log: abLog,
+    });
+    const nativeAttachments = createNativeAttachments();
+    ab = createAurabotCtx({
+      onebotConnect: false,
+      bridgeEvents: false,
+      log: abLog,
+      logLevel: config.quiet ? 'warn' : 'info',
+      services: {
+        llm: createAurabotLlm(llm),
+        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
+        config,
+        workspaceRegistry,
+        sessionController,
+        agents: sessionController.agents,
+        sessions: { flush: () => { try { store.saveIndexCache?.(); } catch {} } },
+        attachments: nativeAttachments,
+        outbox: aurabotOutbox,
+      },
+      eventLog: evLog,
+    });
+    abApi = ab;
+  }
 
-  // AgentSoul v4 events ingress owns QQ receive. The embedded Aurabot host supplies
-  // modules and routes only; disable its independent OneBot WS before evaluating host.js.
-  process.env.AURABOT_NO_CONNECT = '1'
+  process.env.AURABOT_NO_CONNECT = '1';
   const { host: mod, applyOptions } = await importAurabotHostBeforeEvaluation({
-    options: undefined, // production path remains the only active mode; clone options must be validated before host import
+    options: undefined,
     importHost: () => import('./aurabot/src/host.js'),
   });
-  const aurabotHostApi = await mod.apply(ab.ctx, applyOptions)
+  const aurabotHostApi = await mod.apply(ab.ctx, applyOptions);
   aurabotIngressReceiver = aurabotHostApi && typeof aurabotHostApi.receiveCoreIngressEvent === 'function'
     ? (event, meta) => aurabotHostApi.receiveCoreIngressEvent(event, meta)
-    : null
-  if (!aurabotIngressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块')
+    : null;
+  if (!aurabotIngressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块');
 
-  // ★★★ 订阅必须在 apply **之后**：host.js 的 ctx.effect 里才把
-  //   ctx.on('session/event', …) 挂上去。早订阅 = backlog 里的事件撞在一群还没注册的
-  //   监听器上，等于没收到 —— 而那种失败在日志里长得像「今天真安静」。
-  if (ab.events) {
-    ab.events.start()
-      .then((s) => {
-        console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
-          + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
-      })
-      .catch((e) => {
-        // ★ 用 console.log 而不是 abLog：这条失败不许被 quiet 吞掉。
-        console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
-      });
-  } else {
-    console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
+  if (abMode === 'bridge') {
+    if (ab.events) {
+      ab.events.start()
+        .then((s) => {
+          console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
+            + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
+        })
+        .catch((e) => {
+          console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
+        });
+    } else {
+      console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
+    }
   }
 
   aurabot = ab;
-  aurabotParts = { services: bridgeServices, sessionController, events: ab.events };
-  // ★ 面板/诊断脚本能读到它（同 __controlHub 的做法）：
-  //   __bridgeV2.services.status() → 服务代理的调用数/失败原因/archived 是否新鲜
-  //   __bridgeV2.sessionController.status() → 手里有几个句柄、多久复验一次
-  //   __bridgeV2.events.status() → 订阅号、lastSeq、backlog 消费数、被丢帧数
-  //   没有这些，"事件到底有没有流过来"只能靠猜。
+  aurabotParts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events };
   globalThis.__bridgeV2 = aurabotParts;
   const v = ab.view();
-  console.log('  aurabot 已挂载：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
-    + ' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')));
+  console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
+    + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
 } catch (e) {
   console.log('  aurabot 挂载失败（不影响 v4）：' + String((e && e.message) || e).slice(0, 200));
 }
@@ -1352,7 +1333,7 @@ let mobileChat = null;    // 手机通道（第二个监听，另一个端口）
 //
 // ★★ 为什么这件事必须在主进程里做，而不是「想跑的时候跑一下命令行」：
 //
-//   爀曦 2026-11-07：「上下文要抄给 v4，这样才能做有力的诊断和定点清除」
+//   开发者 2026-11-07：「上下文要抄给 v4，这样才能做有力的诊断和定点清除」
 //   —— 但内容本来就在（soul-sync 早就把 DSH 的 session.v4.jsonl 读进来了）。
 //   **缺的从来不是「抄」，是「持续」。**
 //   实测：sync-state.json 的 at 停在 2026-11-06T20:30，而那时起已经过去 15 小时 ——
@@ -1787,6 +1768,7 @@ async function shutdown(reason) {
   try { if (watchdog && watchdog.stop) watchdog.stop(); } catch {}
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
   try { jobManager.killAll('shutdown'); } catch {}
+  try { await kernel.stop(); } catch {}
   mark('stopTimers');
 
   // ①-b ★★ 2026-11-11：**先关宿主 WS**，再关监听。

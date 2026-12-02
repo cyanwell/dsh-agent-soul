@@ -16,7 +16,7 @@ import { spawn, execFileSync, spawnSync } from 'node:child_process';
 //
 //   现在：版本唯一真相 = package.json，安装包名与 app 目录名都从它推。
 // ★★ 2026-11-21：**版本唯一真相 = package.json，而且路径也得跟着仓库走。**
-//   原来两处都写死 'D:/AI/agent-soul' —— 子会话第一次只把"文件名"改成动态的，
+//   原来两处都写死 '<RepoRoot>' —— 子会话第一次只把"文件名"改成动态的，
 //   路径那一半原样留着，于是**换台机器照样跑不了**（报告 #2 说的就是这一条）。
 //   ★ 判据：**"改成动态"要连路径一起想，只改一半等于没改。**
 const PKG_ROOT = path.resolve(__dirname, '..')
@@ -32,10 +32,12 @@ const UNINSTALL_KEY = String.raw`HKCU\Software\Microsoft\Windows\CurrentVersion\
 const START_MENU_LINK = path.join(process.env.APPDATA, 'Microsoft/Windows/Start Menu/Programs/AgentSoul/AgentSoul.lnk');
 const START_MENU_DIR = path.dirname(START_MENU_LINK);
 const DESKTOP_LINK = path.join(process.env.USERPROFILE, 'Desktop/AgentSoul.lnk');
-const PRODUCTION_ROOT = 'C:\\Users\\pc\\Desktop\\deepseek harness\\agent soul';
+const PRODUCTION_ROOT = process.env.AGENT_SOUL_PROD || '';
 const existingInstallResult = spawnSync('reg', ['query', UNINSTALL_KEY], { stdio: 'ignore' });
-const coreCheck = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-  "$root='C:\\Users\\pc\\Desktop\\deepseek harness\\agent soul'; Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { ($_.ExecutablePath -eq (Join-Path $root 'runtime\\node.exe') -or $_.ExecutablePath -eq (Join-Path $root 'AgentSoul.exe')) -and $_.CommandLine -like '*src\\index.mjs*' } | Select-Object -ExpandProperty ExecutablePath"], { encoding: 'utf8' });
+const coreCheck = PRODUCTION_ROOT
+  ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `$root=${JSON.stringify(PRODUCTION_ROOT)}; Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { ($_.ExecutablePath -eq (Join-Path $root 'runtime\\node.exe') -or $_.ExecutablePath -eq (Join-Path $root 'AgentSoul.exe')) -and $_.CommandLine -like '*src\\index.mjs*' } | Select-Object -ExpandProperty ExecutablePath`], { encoding: 'utf8' })
+  : { status: 0, stdout: '' };
 const portCheck = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
   "$c=New-Object System.Net.Sockets.TcpClient; try { $a=$c.BeginConnect('127.0.0.1',7310,$null,$null); if(-not $a.AsyncWaitHandle.WaitOne(1500)){exit 2}; $c.EndConnect($a); exit 0 } catch { exit 1 } finally { $c.Dispose() }"] , { encoding: 'utf8' });
 const preflightFailed = existingInstallResult.error || coreCheck.error || coreCheck.status !== 0 || portCheck.error || portCheck.status === 2;

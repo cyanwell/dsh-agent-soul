@@ -23,7 +23,7 @@ function fail (code, error, extra) {
  * createMemberResolver({ httpUrl, token, log, ttlMs, timeoutMs })
  *   → { resolve(groupId, name), view() }
  *
- * httpUrl 例：http://127.0.0.1:3002（砚青号的 OneBot HTTP）
+ * httpUrl 例：http://127.0.0.1:3002（Bot 的 OneBot HTTP）
  */
 export function createMemberResolver (opts = {}) {
   const httpUrl = String(opts.httpUrl || '').trim().replace(/\/+$/, '')
@@ -91,7 +91,7 @@ export function createMemberResolver (opts = {}) {
 
   /**
    * 名字 → QQ 号。查不到返回 null（**绝不返回最像的那个**）。
-   * ★ 精确匹配优先（群名片 / 昵称逐字相等），其次唯一前缀（「小绪」→「小绪绪」only if 唯一）。
+   * ★ 精确匹配优先（群名片 / 昵称逐字相等），其次唯一前缀（「成员甲」→「成员甲甲」only if 唯一）。
    */
   async function resolve (groupId, name) {
     const want = String(name == null ? '' : name).trim().replace(/^@/, '')
@@ -126,7 +126,7 @@ export function createMemberResolver (opts = {}) {
   }
 }
 
-/** 从 chatId 里取群号：group:661580035 → 661580035；私聊返回空。 */
+/** 从 chatId 里取群号：group:90000001 → 90000001；私聊返回空。 */
 export function groupIdOf (chatId) {
   const m = /^group:(\d+)$/.exec(String(chatId == null ? '' : chatId).trim())
   return m ? m[1] : ''

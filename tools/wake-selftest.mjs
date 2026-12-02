@@ -18,7 +18,7 @@ const mkEnv = (id, chatId, at, payload) => ({
   created_at: new Date(at).toISOString(), payload,
 })
 const msg = (nick, text, extra) => ({
-  post_type: 'message', message_type: 'group', group_id: 661580035,
+  post_type: 'message', message_type: 'group', group_id: 90000001,
   user_id: 1001, sender: { nickname: nick }, message: [{ type: 'text', data: { text } }],
   ...(extra || {}),
 })
@@ -48,9 +48,9 @@ eq('没有 sender 也能出（用 user_id 兜底）', lineOfFrame(mkEnv('e5', 'g
 
 console.log('=== 三、composeWake — 默认白名单 none ===')
 const byId = new Map()
-byId.set('e1', mkEnv('e1', 'group:661580035', 1000, msg('张三', '在吗')))
-byId.set('e2', mkEnv('e2', 'group:661580035', 2000, msg('李四', '在')))
-const ev1 = { id: 'evt_1', chatId: 'group:661580035', frameIds: ['e1', 'e2'], openedAt: 1000, closedAt: 5000, windowMs: 4000, rule: 'group' }
+byId.set('e1', mkEnv('e1', 'group:90000001', 1000, msg('张三', '在吗')))
+byId.set('e2', mkEnv('e2', 'group:90000001', 2000, msg('李四', '在')))
+const ev1 = { id: 'evt_1', chatId: 'group:90000001', frameIds: ['e1', 'e2'], openedAt: 1000, closedAt: 5000, windowMs: 4000, rule: 'group' }
 
 let r = composeWake(ev1, byId, {})
 eq('默认不叫醒（白名单空）', r.code, 'NOT_ALLOWED')
@@ -66,12 +66,12 @@ eq('没截断', r.truncated, false)
 console.log('=== 五、composeWake — 拒绝路径 ===')
 eq('空 chatId', composeWake({ id: 'x', frameIds: ['e1'] }, byId, { allow: { all: true } }).code, 'NO_CHAT')
 eq('没有 frameIds', composeWake({ id: 'x', chatId: 'group:1' }, byId, { allow: { all: true } }).code, 'NO_FRAMES')
-eq('帧在账里找不到', composeWake({ id: 'x', chatId: 'group:661580035', frameIds: ['nope'] }, byId, { allow: { all: true } }).code, 'FRAME_MISSING')
+eq('帧在账里找不到', composeWake({ id: 'x', chatId: 'group:90000001', frameIds: ['nope'] }, byId, { allow: { all: true } }).code, 'FRAME_MISSING')
 eq('只有图片帧仍能拼', composeWake({ id: 'x', chatId: 'c', frameIds: ['eimg'] }, new Map([['eimg', mkEnv('eimg', 'c', 1, { sender: { nickname: 'n' }, message: [{ type: 'image', data: {} }] })]]), { allow: { all: true } }).text, 'n：[图片]')
 eq('无名片无昵称无user_id → 昵称是 ?', composeWake({ id: 'x', chatId: 'c', frameIds: ['e9'] }, new Map([['e9', mkEnv('e9', 'c', 1, { message: [{ type: 'text', data: { text: 'a' } }] })]]), { allow: { all: true } }).text, '?：a')
 
 console.log('=== 六、截断 ===')
-const longEv = { id: 'evt_long', chatId: 'group:661580035', frameIds: ['e1'], openedAt: 1, closedAt: 2, windowMs: 1 }
+const longEv = { id: 'evt_long', chatId: 'group:90000001', frameIds: ['e1'], openedAt: 1, closedAt: 2, windowMs: 1 }
 const rt = composeWake(longEv, byId, { allow: { all: true }, maxChars: 3 })
 ok('按 maxChars 截断', rt.text.length <= 3 + '…（截断）'.length, rt.text.length)
 ok('标记了 truncated', rt.truncated === true)
@@ -88,7 +88,7 @@ ok('view() 不含 canary 文本', !JSON.stringify(w.view()).includes('张三'))
 eq('没 store 时明确拒绝', createEventWaker({}).compose([ev1]).code, 'NO_STORE')
 
 console.log('=== 八、白名单精确匹配 ===')
-const w2 = createEventWaker({ store: fakeStore, allow: { all: false, chats: ['group:661580035'] } })
+const w2 = createEventWaker({ store: fakeStore, allow: { all: false, chats: ['group:90000001'] } })
 const o2 = w2.compose([ev1, { id: 'evt_3', chatId: 'group:000', frameIds: ['e1'] }])
 eq('只有白名单那个通过', o2.asks.length, 1)
 eq('另一个被 NOT_ALLOWED 拦下', o2.skipped.NOT_ALLOWED, 1)

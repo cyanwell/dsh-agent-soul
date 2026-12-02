@@ -44,7 +44,7 @@ export function pickHostActivity(hosts, targetSession, nowMs, opts) {
   //   而这里按 sessionId 精确匹配 —— 于是「人不在」这条判据永远返回 UNKNOWN，
   //   autonomy 打开后也只能停在 unknown（实测：state 里只有 contextTokens/turnId/at）。
   //
-  //   ★ 正确解是**bridge 补上 sessionId**（DSH 侧插件改动，要重启 DSH，只有爀曦能做）。
+  //   ★ 正确解是**bridge 补上 sessionId**（DSH 侧插件改动，要重启 DSH，只有开发者能做）。
   //   ★ 这里给的只是**可配置兜底**，默认关闭 —— 因为「拿 A 的活跃去判 B 的静默」是真的会误判，
   //     而误判的后果是它在你正跟它说话的时候自己动。**宁可不动，不可乱动。**
   //   兜底条件很窄：显式打开 + 宿主没报 sessionId + 只有唯一一个 host。

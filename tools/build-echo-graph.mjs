@@ -22,8 +22,8 @@ function arg(name, dflt) {
 }
 function flag(name) { return process.argv.includes('--' + name); }
 
-const metaPath = arg('db', 'D:/AI/yanqing-soul/00-记忆库/meta.sqlite');
-const graphPath = arg('graph', 'D:/AI/yanqing-soul/00-记忆库/echo-graph.db');
+const metaPath = arg('db', '<SoulWorkspace>/00-记忆库/meta.sqlite');
+const graphPath = arg('graph', '<SoulWorkspace>/00-记忆库/echo-graph.db');
 const rebuild = flag('rebuild');
 
 if (!fs.existsSync(metaPath)) { console.error('meta db missing: ' + metaPath); process.exit(2); }

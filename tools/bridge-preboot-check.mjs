@@ -2,7 +2,7 @@
 // 为什么要有它：0.1.5 的关键改动（lifecycle-inspect / process-inspector / manager-proof-client）
 // 都是 index.js 的**顶层 import**。import 失败 = 整包静默不加载（DSH 插件第一号杀手）。
 // 所以这里只做一件事：照加载器的方式 import 一次，并核对导出的形状。
-const target = 'file:///D:/AI/dsh/home/profiles/desktop/node_modules/dsh-agent-soul-bridge/index.js'
+const target = 'file:///<DshHome>/home/profiles/desktop/node_modules/dsh-agent-soul-bridge/index.js'
 const out = { target, ok: false }
 try {
   const mod = await import(target)
@@ -23,7 +23,7 @@ try {
   // 顶层 import 的五个模块都要能被解析（导出形状核对）
   out.helpers = {}
   for (const f of ['lifecycle-inspect.mjs', 'process-inspector.mjs', 'manager-proof-client.mjs', 'bridge-proof.mjs', 'pruner-adapter.mjs', 'context-surgeon.mjs']) {
-    const p = 'file:///D:/AI/dsh/home/profiles/desktop/node_modules/dsh-agent-soul-bridge/' + f
+    const p = 'file:///<DshHome>/home/profiles/desktop/node_modules/dsh-agent-soul-bridge/' + f
     try {
       const m = await import(p)
       out.helpers[f] = Object.keys(m).sort()

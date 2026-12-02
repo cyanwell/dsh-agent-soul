@@ -25,7 +25,7 @@ import { readOpsLayer } from '../src/web/status-data.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const REAL_DOCTOR = 'D:/AI/memory/hub/echo-doctor.mjs';
+const REAL_DOCTOR = '<MemoryDir>/hub/echo-doctor.mjs';
 
 let pass = 0, fail = 0;
 const ok = (n, c, d) => { if (c) { pass++; console.log('  ✓ ' + n + (d ? '  ' + d : '')); } else { fail++; console.log('  ✗ ' + n + (d ? '  ' + d : '')); } };

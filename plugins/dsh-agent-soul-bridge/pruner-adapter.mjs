@@ -9,7 +9,7 @@
  *   ④ 调它的 applyDrops(...)，把回执翻译成 v4 认得的那几个字段
  *
  * ★ 三条通道为什么都要试：
- *   a) module-registry —— 桥 import 'dsh-yanqing-pruner'，同一份模块实例里有个活实例表。
+ *   a) module-registry —— 桥 import 'dsh-soul-pruner'，同一份模块实例里有个活实例表。
  *      这是**最硬**的一条：不依赖任何 realm 语义。但它只在「桥解析到的绝对路径 =
  *      宿主加载的那一份」时成立；解析到另一份副本时表是空的（那就如实失败，不造假）。
  *   b) ctx.get('toolResultPruner') —— 桥挂在 profile 根层，pruner 注册在 preset 的
@@ -35,7 +35,7 @@ async function defaultLoadModule () {
   if (_modTried) return _mod
   _modTried = true
   try {
-    _mod = await import('dsh-yanqing-pruner')
+    _mod = await import('dsh-soul-pruner')
   } catch (e) {
     _mod = null
     defaultLoadModule.lastError = String((e && e.message) || e)
@@ -67,7 +67,7 @@ export async function resolvePruner (ctx, sessionId, deps = {}) {
     tried.push({ how: 'module-registry', got: ok, live: typeof mod.livePrunerCount === 'function' ? mod.livePrunerCount() : null })
     if (ok) return { pruner: p, how: 'module-registry', tried }
   } else {
-    tried.push({ how: 'module-registry', got: false, why: 'import 不到 dsh-yanqing-pruner（或那份副本没有 getLivePruner）' })
+    tried.push({ how: 'module-registry', got: false, why: 'import 不到 dsh-soul-pruner（或那份副本没有 getLivePruner）' })
   }
 
   // b) 根 ctx（大概率是 undefined —— 留着是为了「万一」）
@@ -151,7 +151,7 @@ export async function runTargetedCleanup (o = {}) {
   //   给每个 seq 标一个原因码，写进回执的 diagnosis —— 不替 pruner 决策，只把它看到的翻译出来。
   let diagnosis = null
   try {
-    const contract = await import('file:///D:/AI/dsh-tools/dsh-yanqing-pruner/context-contract.mjs')
+    const contract = await import('file:///<DshTools>/dsh-plugin-pruner/context-contract.mjs')
     // ★★ 关键：pruner 是从 `session.surface.nodes` 判「在不在区间」，**不是**从 eventAt。
     //   而 eventAt(seq) 对**已被移出 surface** 的 seq 照样能返回事件（事件还在库里）。
     //   所以只看 eventAt 会把「这个 seq 早就不在 surface 上了」误报成「形状合格」——

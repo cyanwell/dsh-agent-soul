@@ -8,7 +8,7 @@ const ok = []; const bad = [];
 const push = (n, c, e) => (c ? ok : bad).push((c ? '✓ ' : '✗ ') + n + (e ? '  → ' + e : ''));
 
 // 找一个中等大小的真实会话
-const target = 'D:/AI/dsh/home/sessions';
+const target = '<DshHome>/home/sessions';
 let found = '';
 const walk = (d, depth) => {
   if (depth > 3 || found) return;

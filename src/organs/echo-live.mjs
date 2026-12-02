@@ -61,6 +61,8 @@ export function createEchoLive(o) {
   // ★ 2026-12-02：图记忆库（独立小文件）。给了才补图；没给就完全不碰。
   const graphPath = String(opts.graphPath || '');
   const syncGraphOn = opts.syncGraph !== false;
+  const v4ScriptPath = scriptPath ? path.join(path.dirname(scriptPath), 'echo-v4-sync.mjs') : '';
+  const v4SessionsRoot = dataDir ? path.join(dataDir, 'sessions') : '';
   // ★ 2026-11-17：把「正在跑 ECHO 子进程」这一段标进阻塞探针的 phase，
   //   否则它造成的同步阻塞在 loop-stall.log 里会被记成 running，归不了因。
   const setPhase = typeof opts.setPhase === 'function' ? opts.setPhase : () => {};
@@ -192,6 +194,34 @@ export function createEchoLive(o) {
    * 补图（异步、不阻塞、失败只记一条日志）。
    * ★ 单飞：上一轮还没跑完就跳过 —— 补图是幂等的（rowid 水位），跳过不会有洞。
    */
+  function runV4Sync() {
+    if (!v4ScriptPath || !v4SessionsRoot || !fs.existsSync(v4ScriptPath) || !fs.existsSync(v4SessionsRoot)) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      let vChild;
+      try {
+        vChild = spawn(nodePath, [v4ScriptPath, '--db', dbPath, '--sessions-root', v4SessionsRoot, '--prefix', 'agy-', '--json'], {
+          windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+          env: Object.assign({}, process.env, { AGENT_SOUL_ECHO_LIVE: '1' }),
+        });
+      } catch (e) {
+        resolve({ ok: false, code: 'V4_SPAWN_FAILED', error: String((e && e.message) || e), ms: Date.now() - t0 });
+        return;
+      }
+      let vOut = '', vErr = '';
+      vChild.stdout.on('data', (d) => { vOut = (vOut + d.toString('utf8')).slice(-65536); });
+      vChild.stderr.on('data', (d) => { vErr = (vErr + d.toString('utf8')).slice(-4096); });
+      vChild.on('error', (e) => resolve({ ok: false, code: 'V4_CHILD_ERROR', error: String((e && e.message) || e), ms: Date.now() - t0 }));
+      vChild.on('close', (code) => {
+        const j = lastJsonLine(vOut);
+        if (j) resolve(j);
+        else resolve({ ok: false, code: 'V4_EXIT_' + code, error: String(vErr || vOut).slice(-200) || 'no output', ms: Date.now() - t0 });
+      });
+    });
+  }
+
   let graphBusy = false;
   function scheduleGraphSync() {
     if (graphBusy || !graphPath) return;
@@ -369,11 +399,17 @@ export function createEchoLive(o) {
           });
         }
         finish(parsed);
-        // ★ 2026-12-02：同步成功后**顺手补图**。
-        //   为什么插在这里而不是另起一个定时器：这一轮刚把主库写完，
-        //   此时补图看到的正好是同一批新帧 —— 分两个定时器会出现「图追不上库」的窗口。
-        //   ★ 失败不影响同步结果：图是索引层，索引挂了检索还能退回全表扫。
-        if (graphPath && syncGraphOn && parsed && parsed.ok) scheduleGraphSync();
+        // ★ 2026-12-02：把 v4 会话容器（agy-*）一并增量同步进 meta.sqlite，再统一补图。
+        runV4Sync().then((v4Res) => {
+          if (v4Res) {
+            stats.lastV4 = v4Res;
+            try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
+            if (v4Res.ok && v4Res.code === 'IMPORTED') {
+              log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
+            }
+          }
+          if (graphPath && syncGraphOn && ((parsed && parsed.ok) || (v4Res && v4Res.ok))) scheduleGraphSync();
+        });
       });
     });
   }

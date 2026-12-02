@@ -9,7 +9,7 @@
     .\tools\publish-release.ps1 -Tag 1.0.64 -NotesFile .\notes.md -Title "AgentSoul v4 1.0.64" ^
       -Files @("dist\AgentSoul-Setup-1.0.64.exe","dist\AgentSoul-1.0.64-portable.zip")
 
-  令牌：%USERPROFILE%\.config\yanqing\github-token（只当前用户可读，脚本内部不打印内容）
+  令牌：支持环境变量 GITHUB_TOKEN / GITHUB_TOKEN_FILE，或 %USERPROFILE%\.config\agent-soul\github-token（只当前用户可读，脚本内部不打印内容）
 #>
 param(
   [Parameter(Mandatory=$true)][AllowEmptyString()][string]$Tag,
@@ -24,9 +24,12 @@ param(
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$tokenPath = Join-Path $env:USERPROFILE ".config\yanqing\github-token"
-if (-not (Test-Path $tokenPath)) { throw "找不到令牌文件: $tokenPath" }
-$token = [System.IO.File]::ReadAllText($tokenPath).Trim()
+$token = $env:GITHUB_TOKEN
+if ([string]::IsNullOrWhiteSpace($token)) {
+  $tokenPath = if ($env:GITHUB_TOKEN_FILE) { $env:GITHUB_TOKEN_FILE } else { Join-Path $env:USERPROFILE ".config\agent-soul\github-token" }
+  if (-not (Test-Path $tokenPath)) { throw "找不到令牌文件: $tokenPath（或设置 GITHUB_TOKEN / GITHUB_TOKEN_FILE）" }
+  $token = [System.IO.File]::ReadAllText($tokenPath).Trim()
+}
 if ($token.Length -lt 20) { throw "令牌文件内容不像 token（长度 $($token.Length)）" }
 
 $headers = @{

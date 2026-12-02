@@ -26,7 +26,7 @@ console.log('临时库：' + TMP);
 console.log('');
 
 // ── 1. 找几个真 DSH 会话文件（小一点的，快）──────
-const SRC = 'D:/AI/dsh/home/sessions';
+const SRC = '<DshHome>/home/sessions';
 function findFiles(root, depth = 0, out = []) {
   if (depth > 4) return out;
   let ents; try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return out; }

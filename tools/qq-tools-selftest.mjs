@@ -2,7 +2,7 @@
 //
 // ★ 边界（这几条不是客气话，是证不了就别上线）：
 //   · 不连 3000 / 3001 / 3002（活的 OneBot 网关），也不连 3100（活的桥接控制台）；
-//   · 不读 D:\AI\SnowLuma\config\*，不读任何 config.json 里的 accessToken / consoleToken；
+//   · 不读 <OneBotGatewayRoot>\config\*，不读任何 config.json 里的 accessToken / consoleToken；
 //   · 两个 mock 都 listen(0) 只绑 127.0.0.1；会话存储指向临时目录。
 //
 // ★ 六条要证的：
@@ -64,7 +64,7 @@ async function startMockOneBot() {
     if (state.mode === 'badjson') { try { res.setHeader('content-type', 'text/plain'); res.end('not json'); } catch {} return; }
     if (action === 'get_login_info') return send(200, { status: 'ok', retcode: 0, data: { user_id: 10001, nickname: 'mock 机器人' } });
     if (action === 'get_status') return send(200, { status: 'ok', retcode: 0, data: { online: true, good: true } });
-    if (action === 'get_group_list') return send(200, { status: 'ok', retcode: 0, data: [{ group_id: 661580035, group_name: 'mock 群' }, { group_id: 42, group_name: '另一个群' }] });
+    if (action === 'get_group_list') return send(200, { status: 'ok', retcode: 0, data: [{ group_id: 90000001, group_name: 'mock 群' }, { group_id: 42, group_name: '另一个群' }] });
     if (action === 'get_group_member_list') return send(200, { status: 'ok', retcode: 0, data: [{ user_id: 7, nickname: '甲', card: '甲卡' }, { user_id: 8, nickname: '乙', card: '' }] });
     return send(200, { status: 'ok', retcode: 0, data: {} });
   });
@@ -135,38 +135,38 @@ head('a) mock 正常回 → 结构合法、不抛');
 }
 {
   const r = await byName('qq_list_groups').run({});
-  ok('qq_list_groups：2 个群、形状 {group_id,group_name}', r.ok === true && r.count === 2 && r.groups[0].group_id === 661580035 && r.groups[0].group_name === 'mock 群',
+  ok('qq_list_groups：2 个群、形状 {group_id,group_name}', r.ok === true && r.count === 2 && r.groups[0].group_id === 90000001 && r.groups[0].group_name === 'mock 群',
     JSON.stringify(r.groups));
 }
 {
-  const r = await byName('qq_get_group_members').run({ groupId: 661580035 });
+  const r = await byName('qq_get_group_members').run({ groupId: 90000001 });
   const sent = onebot.calls.filter((c) => c.action === 'get_group_member_list').pop();
   ok('qq_get_group_members：2 个成员，且 group_id 以**数字**发出',
-    r.ok === true && r.count === 2 && r.members[0].user_id === 7 && sent && sent.body.group_id === 661580035,
+    r.ok === true && r.count === 2 && r.members[0].user_id === 7 && sent && sent.body.group_id === 90000001,
     'body=' + JSON.stringify(sent && sent.body));
 }
 {
-  const r = await byName('qq_get_recent_messages').run({ key: 'group:661580035', token: TOKEN, limit: 5, offset: 1 });
+  const r = await byName('qq_get_recent_messages').run({ key: 'group:90000001', token: TOKEN, limit: 5, offset: 1 });
   const sent = cs.calls.filter((c) => c.path === '/api/socialV2/recent').pop();
   ok('qq_get_recent_messages：ok:true，且 key/limit/offset 真的进了 query',
-    r.ok === true && sent && sent.query.key === 'group:661580035' && sent.query.limit === '5' && sent.query.offset === '1',
+    r.ok === true && sent && sent.query.key === 'group:90000001' && sent.query.limit === '5' && sent.query.offset === '1',
     sent ? JSON.stringify(sent.query) : '没打到 mock');
 }
 {
-  const r = await byName('qq_get_unread_messages').run({ key: 'group:661580035', token: TOKEN });
+  const r = await byName('qq_get_unread_messages').run({ key: 'group:90000001', token: TOKEN });
   ok('qq_get_unread_messages：ok:true 且 data.unread 原样带回', r.ok === true && r.data.unread === 2);
 }
 {
-  const r = await byName('qq_slang_query').run({ key: 'group:661580035', token: TOKEN, q: '笑' });
+  const r = await byName('qq_slang_query').run({ key: 'group:90000001', token: TOKEN, q: '笑' });
   const sent = cs.calls.filter((c) => c.path === '/api/socialV2/slang/query').pop();
   ok('qq_slang_query：ok:true 且 q 进了 query', r.ok === true && sent && sent.query.q === '笑', sent ? JSON.stringify(sent.query) : '没打到 mock');
 }
 {
-  const r = await byName('qq_memory_query').run({ key: 'group:661580035', token: TOKEN, category: 'activeTopic' });
+  const r = await byName('qq_memory_query').run({ key: 'group:90000001', token: TOKEN, category: 'activeTopic' });
   ok('qq_memory_query：ok:true 且 category 进了 query', r.ok === true && r.data.activeTopic.length === 1);
 }
 {
-  const r = await byName('qq_social_state').run({ key: 'group:661580035', token: TOKEN });
+  const r = await byName('qq_social_state').run({ key: 'group:90000001', token: TOKEN });
   ok('qq_social_state：在线读到 → source:live、stale:false', r.ok === true && r.source === 'live' && r.stale === false, 'source=' + r.source);
 }
 
@@ -255,7 +255,7 @@ head('c) 没有 baseUrl 时也能返回（不抛）');
 {
   // 有缓存但在线读失败 → 给旧的，必须标 stale/source:cache（不假装是新的）
   cs.state.mode = 'error500';
-  const { r } = await tryRun('qq_social_state', { key: 'group:661580035', token: TOKEN });
+  const { r } = await tryRun('qq_social_state', { key: 'group:90000001', token: TOKEN });
   cs.state.mode = 'ok';
   ok('在线读失败但有快照 → source:cache 且说明为什么', r && r.ok === true && r.source === 'cache' && typeof r.ageMs === 'number' && /在线读失败/.test(String(r.why || '')),
     r ? r.source + ' ageMs=' + r.ageMs : 'null');
@@ -273,8 +273,8 @@ head('d) 假 token：到得了 mock（正向），但不出现在返回体 / vie
   ok('正向：x-agent-token 头带着 <token>', stateCall && stateCall.token === TOKEN, stateCall ? (stateCall.token ? '收到（值不回显）' : '空') : '没打到 mock');
 
   const r1 = await byName('qq_status').run({});
-  const r2 = await byName('qq_get_recent_messages').run({ key: 'group:661580035', token: TOKEN });
-  const r3 = await byName('qq_social_state').run({ key: 'group:661580035', token: TOKEN });
+  const r2 = await byName('qq_get_recent_messages').run({ key: 'group:90000001', token: TOKEN });
+  const r3 = await byName('qq_social_state').run({ key: 'group:90000001', token: TOKEN });
   const blob = JSON.stringify([r1, r2, r3]);
   ok('反向：三个返回体里都没有 token', !blob.includes(TOKEN), blob.length + ' 字节返回体');
   const views = JSON.stringify([rt.client.view(), rt.bridge.view(), qqRuntime().client.view()]);

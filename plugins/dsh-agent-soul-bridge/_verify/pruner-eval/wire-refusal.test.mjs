@@ -25,7 +25,7 @@ import { pathToFileURL } from 'node:url'
 
 import { apply } from '../../index.js'
 
-const SOUL_WS = 'D:/AI/agent-soul/src/control/ws.mjs'
+const SOUL_WS = '<RepoRoot>/src/control/ws.mjs'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 /** 最小 server：只做握手 + 收发 JSON，不含 hub 的任何拦截逻辑。 */

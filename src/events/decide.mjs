@@ -39,11 +39,11 @@ function scanFrame (env, fallbackSelfId, extraSelfIds) {
   const p = (env && env.payload && typeof env.payload === 'object') ? env.payload : null
   if (!p) return null
   // ★★ selfId **必须先取出来再用**。第一版把判断写在使用空参数的地方，
-  //   于是 at@1901372960 那条明明点了我，mentions 却是 0 —— must 永远不触发。
+  //   于是 at@10000001 那条明明点了我，mentions 却是 0 —— must 永远不触发。
   // ★★ 2026-11-12：**一组**"自己"，不是一个。
-  //   起因：砚青号（3937956599）的 OneBot 只推心跳、不推群消息（SnowLuma/腾讯侧的问题，
-  //   关 historySync 也没用）。所以 v4 只能退回听 1901372960 那只耳朵 ——
-  //   而群里 @ 的可能是砚青号（3937956599）。
+  //   起因：主Bot号（10000002）的 OneBot 只推心跳、不推群消息（OneBot网关/腾讯侧的问题，
+  //   关 historySync 也没用）。所以 v4 只能退回听 10000001 那只耳朵 ——
+  //   而群里 @ 的可能是主Bot号（10000002）。
   //   如果只认帧里的 self_id，那种消息会被判成「没被 @」→ 不回。
   //   于是这里接受一组 id：帧里的 self_id 是"收这条消息的那张嘴"，
   //   extraSelfIds 是"还算我自己的其它 id"（两个号都是我）。
@@ -75,7 +75,7 @@ function scanFrame (env, fallbackSelfId, extraSelfIds) {
  * @param {object} opts
  *   store     —— 要 readAll()（帧账）
  *   policy    —— 全局策略覆盖（透传给 policyFor）
- *   overrides —— 单群覆盖 { '661580035': {...} }
+ *   overrides —— 单群覆盖 { '90000001': {...} }
  *   ownerQQ   —— 主人 QQ（可选；给了才能判断「这条是主人说的」）
  *   selfId    —— 机器人自己的 QQ（配置给；帧里的 self_id 优先）
  *   log

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-const OUT = 'D:/AI/agent-soul/_verify/ui-sub';
+const OUT = '<RepoRoot>/_verify/ui-sub';
 const PAGES = [['sphere', '/sphere'], ['chat', '/'], ['dashboard', '/dashboard']];
 
 fs.mkdirSync(OUT, { recursive: true });

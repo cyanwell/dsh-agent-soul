@@ -323,7 +323,7 @@ function renderHub(h){
   rtTable('hub-detail',rows);
 }
 function renderHb(_b){
-  // ★★ 2026-11-11（爀曦定：**留 v4 的心跳，v4 要全面取代 v3**）：
+  // ★★ 2026-11-11（开发者定：**留 v4 的心跳，v4 要全面取代 v3**）：
   //   这一格以前显示的是 DSH 的 /heartbeat/auto 倒计时 —— 那是 **v3 的机制**（阈值 15 分 / 缓冲 5 分）。
   //   现在显示 **v4 自己的自主判定**（/api/organs 的 autonomy）。
   //   ★ DSH 的心跳仍然是**后端**用来解析「谁是 lead」的唯一真源，但界面上这套真值不再是它。

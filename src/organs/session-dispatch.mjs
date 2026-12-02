@@ -450,7 +450,7 @@ export function createSessionDispatch(opts) {
 
   // ── ★★★ 换气：上下文手术（2026-11-13）────────────────────────────────
   //
-  //   爀曦：「把 bridge 拓展成 v4 的调度平台」「不要依赖改造 DSH 自己的东西」。
+  //   开发者：「把 bridge 拓展成 v4 的调度平台」「不要依赖改造 DSH 自己的东西」。
   //   所以修复不走 DSH 的 pruner，改走 bridge 的 cap='context'：
   //     · candidates → 列可清的 tool/result（只读）
   //     · purge      → 按 seq 精准替换（真的对上下文动刀）

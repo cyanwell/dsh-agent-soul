@@ -24,7 +24,7 @@
 
 ## 清单格式
 
-位置：`$DSH_HOME/mcp-hub/servers.json`（本机 = `D:\AI\dsh\home\mcp-hub\servers.json`）。
+位置：`$DSH_HOME/mcp-hub/servers.json`（本机 = `<DshHome>\home\mcp-hub\servers.json`）。
 可用环境变量 `DSH_MCP_HUB_SERVERS` 指向别的文件（探针/测试用）。
 
 ```json
@@ -35,7 +35,7 @@
       "serverName": "windows",
       "transport": "stdio",
       "enabled": true,
-      "command": "C:\\Users\\pc\\.local\\bin\\uv.exe",
+      "command": "<USER_HOME>\\.local\\bin\\uv.exe",
       "args": ["tool", "run", "--python", "3.14", "windows-mcp", "serve"],
       "env": { "UV_DEFAULT_INDEX": "https://mirrors.aliyun.com/pypi/simple" },
       "toolCallTimeoutMs": 60000
@@ -189,8 +189,8 @@ mcp__<serverName>__<toolName>
 ## 验证
 
 ```powershell
-$node = "C:\Users\pc\.workbuddy\binaries\node\versions\22.22.2-3\node.exe"
-cd D:\AI\dsh-tools\dsh-mcp-hub
+$node = "<USER_HOME>\.workbuddy\binaries\node\versions\22.22.2-3\node.exe"
+cd <DshHome>-tools\dsh-mcp-hub
 
 & $node _probe.mjs              # ① 真连 windows-mcp：注册 21 / 注销 21（约 40s）
 & $node _verify-http.mjs        # ② streamable-http：json + sse 两种形态
@@ -208,7 +208,7 @@ handler 本身是 `index.js` 里同一份 `createRouteTable()`。
 
 ## 安装（未在本轮执行——重启由主导会话决定）
 
-- **web profile**：`dsh plugin --profile web add file:D:/AI/dsh-tools/dsh-mcp-hub`
+- **web profile**：`dsh plugin --profile web add file:<DshHome>-tools/dsh-mcp-hub`
 - **desktop profile**：不能用 CLI，手动复制文件到 `profiles\desktop\node_modules\dsh-mcp-hub\`，
   再把 `dsh-mcp-hub` **追加**到 `profiles\desktop\package.json` 的 `dsh.profile.bundles` 末尾。
 

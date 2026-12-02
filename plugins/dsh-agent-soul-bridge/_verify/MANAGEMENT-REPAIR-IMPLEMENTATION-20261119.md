@@ -2,7 +2,7 @@
 
 - 实现日期：2026-11-19
 - 修复轮次：第十五轮
-- 工作区：D:/AI/dsh-tools/dsh-agent-soul-bridge
+- 工作区：<DshHome>-tools/dsh-agent-soul-bridge
 - 范围：仅 bridge 管理端点与其生命周期安全层
 - 生产保护：本轮没有调用真实管理端点，没有 start/stop/restart AgentSoul，没有联网
 
@@ -54,11 +54,11 @@ selftest 中的既有 wire 测试只建立临时测试控制通道；日志中�
 
 ## 未验证边界
 
-- 未启动、停止或重启真实 D:/AI/agent-soul/build/AgentSoul.exe。
+- 未启动、停止或重启真实 <RepoRoot>/build/AgentSoul.exe。
 - 未验证真实 AgentSoul launcher/core 的完整身份检查链。源码链：bridge `spawn(AgentSoul.exe)` 返回 Shell child PID；`build/Shell.cs` 再 spawn Node core，设置 `AGENT_SOUL_PARENT=<Shell PID>`；health 返回 embedded Node PID，core lock 的 `pid` 是 Node PID。bridge 管理生命周期登记的对象 PID 是 Shell，不能拿 health 的 Node PID混作同一个 PID。Round 36 在 `Shell.cs` 加了**被动可选转发**：先从 Node 子进程 env 删除继承的 manager marker/PID，仅在上层显式提供合法 marker、期望 Shell PID 与当前 Shell PID相等时再传入；正常桌面启动仍 unmanaged。bridge 生产 spawn 目前尚未提供这些 env，core lock 没有 manager tuple 的真实启动样本；也没有 protected manager-proof API 供 inspector读取并对照 shell/core pid/time/path。因此 helper + Shell static contract 虽过 fake/static tests，真实 bridge→Shell→core proof chain 仍未接通；`identityAvailable=false`，start/stop/restart真实写操作保持不可用。
 - 未连接真实 DSH webServer 管理端点，未验证真实浏览器 UI 的 POST token/nonce 注入；现有 client/UI 仍需后续按新管理协议传递受保护 credential 与 CSRF proof。
 - 未做联网测试，未改 v4 control WebSocket、Host caps、hello、exec/result、state、events/service/agent/context 或重连水位边界。
-- bridge 目录 `D:/AI/dsh-tools/dsh-agent-soul-bridge/.git/HEAD` 不存在（只检查精确 marker；同一探针下 `D:/AI/agent-soul/.git/HEAD` 存在）。因此该 bridge 副本无本地 Git metadata，不能从此目录声称提交/推送状态或做 git commit。
+- bridge 目录 `<DshHome>-tools/dsh-agent-soul-bridge/.git/HEAD` 不存在（只检查精确 marker；同一探针下 `<RepoRoot>/.git/HEAD` 存在）。因此该 bridge 副本无本地 Git metadata，不能从此目录声称提交/推送状态或做 git commit。
 - 后续只读 capability 探查中，Host Inspect providers 只列 Service/Event/Config/Tool，无 process inspector。WindowsPowerShell 路径存在，但最小 `-NoProfile -NonInteractive -Command $PSVersionTable.PSVersion.ToString()` 5s `spawnSync` 超时、无输出。故尚不能断言 CIM/WMI 或别的 inspector 不可用；只是当前 Node subprocess route 这项探针未成功。identityAvailable 继续 false。
 
 结论：管理端点安全层与 fake 验收已完成；生产 AgentSoul 进程身份适配仍是明确的 fail-closed 缺口，而不是被便利性掩盖的未验证成功。

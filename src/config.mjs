@@ -2,6 +2,7 @@
 // ★ 不读任何外部系统的凭据文件 —— key 由使用者自己填进 config.json 或环境变量。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -9,35 +10,33 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, '..');
 
+function loadLocalDevPaths() {
+  try {
+    const p = process.env.AGENT_SOUL_DEV_PATHS_FILE
+      || path.join(os.homedir(), '.config', 'agent-soul', 'dev-paths.json');
+    if (p && fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  return {};
+}
+const LOCAL_DEV_PATHS = loadLocalDevPaths();
+
 /**
- * 开发机路径默认值 —— 全项目**唯一**的一处声明。
- *
- * ★ 2026-11-10（R1 返工）：这些字面量以前散在 server.mjs / status-data.mjs /
- *   mcp-tools.mjs / frame-reader.mjs 里当硬编码默认。后果是真问题：
- *   分发版装到用户机上，状态页会去读 D:/AI/yanqing-soul/30-状态 —— 一个在
- *   用户机上**不存在的目录**（要么报错、要么静默空，两种都让人以为"没数据"）。
- *   现在一律经 devPathOr()：**开发默认只在它真的存在时生效**，否则用调用方给的兜底
- *   （各使用点的兜底都是 appRoot() 下的分发版目录）。
- *   于是开发机行为一字不变，分发版永远拿到自己的路径。
+ * 开发机可选本地路径映射 —— 优先读环境变量，其次读本机 `~/.config/agent-soul/dev-paths.json`。
+ * 分发版没有该文件且无环境变量时返回空，自动走 appRoot() 下的通用相对路径。
  */
 export const DEV_PATHS = {
-  soulRoot: process.env.AGENT_SOUL_SOUL_ROOT || 'D:/AI/yanqing-soul',
-  statusDir: process.env.AGENT_SOUL_STATUS_DIR || 'D:/AI/yanqing-soul/30-状态',
-  dshHome: process.env.AGENT_SOUL_DSH_HOME || 'D:/AI/dsh/home',
-  sessionRoot: process.env.AGENT_SOUL_SESSION_ROOT || 'D:/AI/dsh/home/sessions',
-  backupDir: process.env.AGENT_SOUL_BACKUP_DIR || 'D:/AI/_backup',
-  workspace: process.env.AGENT_SOUL_WORKSPACE || 'D:/AI/agent-soul',
-  // pruner 的 context-contract.mjs（帧读取的唯一 hash 实现）。外部可选依赖，开发机才有。
-  prunerContract: process.env.AGENT_SOUL_PRUNER_CONTRACT || 'D:/AI/dsh-tools/dsh-yanqing-pruner/context-contract.mjs',
-  // 心跳插件启动时写下的「我自己的 origin」。★ 单文件依赖，开发机才有；
-  // 分发版没有它 → dshOriginFileOf() 回 null。
-  // ★★ 2026-11-16（架构收敛第 3 批）：**这两条路径已不在运行时路径上**。
-  //   runtime-status 的自动发现退役了（心跳地址只认显式配置），这里只剩配置面板的
-  //   默认值与 test/dsh-origin-shared.test.mjs 的契约测试在用它；原文文件保留不动。
-  //   helper 现在的家：src/organs/dsh-origin-shared.mjs（本注释点名的那个函数还在）。
-  dshOriginFile: process.env.AGENT_SOUL_DSH_ORIGIN_FILE || 'D:/AI/dsh-tools/dsh-yanqing-heartbeat/dsh-origin.txt',
-  // 定长自我层（SELF.md）。★ 2026-11-11：这是「我是谁」那一份，分发版没有 → personaFilesOf 回空。
-  selfMd: process.env.AGENT_SOUL_SELF_MD || 'D:/AI/memory/hub/SELF.md',
+  soulRoot: process.env.AGENT_SOUL_SOUL_ROOT || LOCAL_DEV_PATHS.soulRoot || '',
+  statusDir: process.env.AGENT_SOUL_STATUS_DIR || LOCAL_DEV_PATHS.statusDir || '',
+  dshHome: process.env.AGENT_SOUL_DSH_HOME || LOCAL_DEV_PATHS.dshHome || '',
+  sessionRoot: process.env.AGENT_SOUL_SESSION_ROOT || LOCAL_DEV_PATHS.sessionRoot || '',
+  backupDir: process.env.AGENT_SOUL_BACKUP_DIR || LOCAL_DEV_PATHS.backupDir || '',
+  workspace: process.env.AGENT_SOUL_WORKSPACE || LOCAL_DEV_PATHS.workspace || ROOT,
+  prunerContract: process.env.AGENT_SOUL_PRUNER_CONTRACT || LOCAL_DEV_PATHS.prunerContract || '',
+  dshOriginFile: process.env.AGENT_SOUL_DSH_ORIGIN_FILE || LOCAL_DEV_PATHS.dshOriginFile || '',
+  selfMd: process.env.AGENT_SOUL_SELF_MD || LOCAL_DEV_PATHS.selfMd || '',
 };
 
 /** 目录存在吗（不问为什么不存在 —— 那是调用方的事）。 */
@@ -92,6 +91,8 @@ export const DEFAULTS = {
     model: 'deepseek-chat',
     maxTokens: 4096,
     temperature: 0.7,
+    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, apiKey, apiKeyRef, model, models, maxTokens, temperature } }
+    providers: {},
   },
 
   // 上下文：不做压缩，只按「最近 N 帧」截断（索引不参与上下文组装）
@@ -146,7 +147,7 @@ export const DEFAULTS = {
       maxChars: 4000,            // 单个事件拼出来正文的上限（防一条长消息撑爆一轮）
       deliver: false,            // ★ 真的叫醒会话：会花钱、会动文件。默认不投。
       // ★ 2026-11-12：一组「还算我自己」的 QQ 号。
-      //   场景：两个号（1901372960 / 3937956599），群里 @ 哪一个都该算叫到我；
+      //   场景：两个号（10000001 / 10000002），群里 @ 哪一个都该算叫到我；
       //   而收消息的耳朵（ingress）只能连其中一个网关。空数组 = 只认帧里的 self_id。
       selfIds: [],
       ownerQQ: '',
@@ -200,7 +201,7 @@ export const DEFAULTS = {
     //   显式填写 = 固定覆盖。两者都不新建 autonomy 容器。
     targetSession: null,
     idleThresholdMinutes: 15,
-    // ★ 2026-11-11（爀曦定 8）：这里和 organs/autonomy.mjs 的 DEFAULT_AUTONOMY 是**两处默认值** ——
+    // ★ 2026-11-11（开发者定 8）：这里和 organs/autonomy.mjs 的 DEFAULT_AUTONOMY 是**两处默认值** ——
     //   实测踩到：那边改成 8，配置里没写，界面仍显示 /24。因为运行时读的是**这一份**。
     //   **同一个数写两遍，早晚有一处是旧的。** 改这两处要一起改；更好的做法是让 config.mjs 引用
     //   DEFAULT_AUTONOMY（暂不做，避免引入循环依赖 —— 记在这里）。
@@ -254,7 +255,7 @@ export const DEFAULTS = {
   echoLive: {
     enabled: false,
     intervalSec: 120,        // 两分钟一轮。★ 比 soul-sync（60s）慢一档：它是写库，不是读文件。
-    sourceRoot: null,        // DSH 会话日志根（只读）。例：D:/AI/dsh/home/sessions
+    sourceRoot: null,        // DSH 会话日志根（只读）。例：<DshHome>/home/sessions
     dbPath: null,            // v10 meta.sqlite。留空 = 用 <dataDir>/meta.sqlite
   },
 
@@ -268,7 +269,7 @@ export const DEFAULTS = {
   },
 
   // 书房
-  // ★ root 默认 null —— 2026-11-07 改。原来写死 'D:/AI/yanqing-soul'，
+  // ★ root 默认 null —— 2026-11-07 改。原来写死 '<SoulWorkspace>'，
   //   于是发布版带着开发机的 1657 个文件一起走。**没配就是不配**，
   //   器官卡会显示「未配置」，而不是替用户指一个不存在的目录。
   soul: {
@@ -300,7 +301,7 @@ export const DEFAULTS = {
     // 回声哨兵（2026-11-10 · F 切片）：复用本机唯一的回声体检器做**只读**探测。
     //
     // ★ 为什么是显式配置、默认空：
-    //   体检器在开发机的另一个仓库里（D:/AI/memory/hub/echo-doctor.mjs），
+    //   体检器在开发机的另一个仓库里（<MemoryDir>/hub/echo-doctor.mjs），
     //   分发版**没有**它。默认指向一个不存在的路径，会把「没装」伪装成「回声坏了」。
     //   所以默认空 → 状态台显示 UNKNOWN + 「未配置」，配了才探。
     //   ★ 没有用 devFileOr()：那会让这台机器上的**生产**进程也开始偷偷起子进程 ——
@@ -311,16 +312,16 @@ export const DEFAULTS = {
     //   现在：上面两个显式地址仍然是**最高优先**（配了就不读日志）；都没配才自动发现。
     // ★ 两个来源都是「同一种记录」：谁最后写谁代表最近一次启动。
     //   ① 启动日志：<DSH_HOME>/guard/logs/server-*.out.log（桌面「DSH服务」图标写的）
-    //      没配 → 依次看 环境变量 DSH_HOME / 开发机默认 D:/AI/dsh/home
+    //      没配 → 依次看 环境变量 DSH_HOME / 开发机默认 <DshHome>/home
     //   ② 心跳插件的 dsh-origin.txt（index.js 启动时写自己的 origin）
     //      没配 → 开发机默认路径（**文件存在才用**，分发版不用）
     // ★ 留空不等于「不发现」：留空 = 走上面两条默认位置。想关掉自动发现就把心跳地址配死。
-    dshLogDir: '',            // 例：D:/AI/dsh/home/guard/logs
-    dshOriginFile: '',        // 例：D:/AI/dsh-tools/dsh-yanqing-heartbeat/dsh-origin.txt
+    dshLogDir: '',            // 例：<DshHome>/home/guard/logs
+    dshOriginFile: '',        // 例：<DshTools>/dsh-plugin-heartbeat/dsh-origin.txt
   // ★ 2026-11-16（第 3 批）：这一组的**自动发现那条路已退役**（runtime-status 不再读
   //   启动日志 / dsh-origin.txt）。字段留着只为显式配置；没配就是 UNCONFIGURED。
 
-    echoDoctorPath: '',       // 例：D:/AI/memory/hub/echo-doctor.mjs
+    echoDoctorPath: '',       // 例：<MemoryDir>/hub/echo-doctor.mjs
     echoProbeTimeoutMs: 15000,// 子进程超时（实测 fast 层 ~2.2s；给足余量，超时就杀掉并如实记失败）
     echoProbeTtlMs: 600000,   // 结果新鲜期（10 分钟）：期内不重跑，过期才按需再探
   },
@@ -338,7 +339,7 @@ function deepMerge(base, patch) {
 /**
  * 应用根目录。
  *
- * ★ 这个函数解决一个真问题：开发时根是 D:/AI/agent-soul，
+ * ★ 这个函数解决一个真问题：开发时根是 <RepoRoot>，
  *   而 exe 版解压到 %LOCALAPPDATA%\agent-soul —— 两边都得对。
  *   判据：谁是「src/ 的上一级」谁就是根，除非 AGENT_SOUL_HOME 明说了。
  */
@@ -465,6 +466,7 @@ export function loadManagedConfig(file,{home,fsImpl=fs,pathImpl=path}={}){
   const stat=fsImpl.statSync(file);if(!stat.isFile())throw new Error('managed config file is not a regular file');
   const cfg=deepMerge(structuredClone(DEFAULTS),JSON.parse(fsImpl.readFileSync(file,'utf8')));
   if(cfg.llm?.apiKey||cfg.llm?.apiKeyRef||cfg.llm?.baseUrl)throw new Error('managed config forbids LLM key, reference, and endpoint');
+  if(cfg.llm?.providers&&Object.values(cfg.llm.providers).some(p=>p&&(p.apiKey||p.apiKeyRef||p.baseUrl)))throw new Error('managed config forbids LLM provider key, reference, and endpoint');
   const ext=cfg.integrations||{};
   if(ext.dshBaseUrl||ext.mcpHubUrl||ext.heartbeatUrl||ext.echoDoctorPath||ext.dshLogDir||ext.dshOriginFile)throw new Error('managed config forbids external integration paths');
   if(cfg.events?.ingress?.mode&&cfg.events.ingress.mode!=='off')throw new Error('managed config requires event ingress off');
@@ -474,7 +476,7 @@ export function loadManagedConfig(file,{home,fsImpl=fs,pathImpl=path}={}){
   if(cfg.chat?.enabled)throw new Error('managed config requires mobile chat disabled');
   if((cfg.self?.file||cfg.self?.path)||(cfg.persona?.files||[]).length)throw new Error('managed config forbids external SELF/persona files');
   if((cfg.skills?.dirs||[]).some(d=>typeof d!=='string'||!pathImpl.isAbsolute(pathImpl.resolve(home,d))||!pathImpl.resolve(home,d).startsWith(home+pathImpl.sep)))throw new Error('managed config skills path escapes clone home');
-  cfg.llm={...cfg.llm,apiKey:'',apiKeyRef:'',baseUrl:'',enabled:false,apiKeySource:'none'};
+  cfg.llm={...cfg.llm,apiKey:'',apiKeyRef:'',baseUrl:'',providers:{},enabled:false,apiKeySource:'none'};
   cfg.host='127.0.0.1';cfg.port=0;cfg.quiet=true;cfg.integrations={...cfg.integrations,dshBaseUrl:'',mcpHubUrl:'',heartbeatUrl:'',echoDoctorPath:''};
   cfg.events={...cfg.events,ingress:{...cfg.events?.ingress,mode:'off'},egress:{...cfg.events?.egress,mode:'off'},wake:{...cfg.events?.wake,deliver:false}};
   cfg.echoIndex={...cfg.echoIndex,enabled:false};cfg.echoLive={...cfg.echoLive,enabled:false,sourceRoot:null,dbPath:null};cfg.autonomy={...cfg.autonomy,enabled:false};cfg.chat={enabled:false};cfg.memory={...cfg.memory,libraryDir:null,indexFile:'meta.sqlite'};cfg.self={...cfg.self,file:null,path:null};cfg.persona={...cfg.persona,files:[]};cfg.skills={...cfg.skills,dirs:(cfg.skills?.dirs||[]).map((d)=>resolveManagedConfigPath(d,'skills.dirs',home,pathImpl))};cfg.integrations.echoDoctorPath='';cfg.statusDir=cfg.statusDir?resolveManagedConfigPath(cfg.statusDir,'statusDir',home,pathImpl):pathImpl.join(home,'status');cfg.soul={...cfg.soul,root:home};cfg.__managedTemp=true;
@@ -547,6 +549,25 @@ export function loadConfig(file = path.join(appRoot(), 'config.json')) {
   } else {
     cfg.llm.apiKeySource = 'none';
   }
+  if (cfg.llm.providers && typeof cfg.llm.providers === 'object' && !Array.isArray(cfg.llm.providers)) {
+    const rootDir = appRoot();
+    for (const [pid, spec] of Object.entries(cfg.llm.providers)) {
+      if (!spec || typeof spec !== 'object') continue;
+      spec.apiKey = typeof spec.apiKey === 'string' ? spec.apiKey : '';
+      if (spec.apiKey) {
+        spec.apiKeySource = 'config:llm.providers.' + pid;
+      } else if (spec.apiKeyRef) {
+        const pr = resolveApiKeyRef(spec.apiKeyRef, rootDir);
+        if (pr.ok) { spec.apiKey = pr.value; spec.apiKeySource = pr.source; }
+        else { spec.apiKeySource = 'unresolved'; spec.apiKeyRefError = pr.error; }
+      } else if (pid === cfg.llm.provider && cfg.llm.apiKey) {
+        spec.apiKey = cfg.llm.apiKey;
+        spec.apiKeySource = cfg.llm.apiKeySource;
+      } else {
+        spec.apiKeySource = 'none';
+      }
+    }
+  }
   return cfg;
 }
 
@@ -600,7 +621,7 @@ export function wakerLedgerFileOf(cfg) {
 // ★ 候选顺序（先到先用，判据是「它真的是个文件」）：
 //   ① 配置里显式写的 self.file / 老写法 self.path
 //   ② 环境变量 AGENT_SOUL_SELF
-//   ③ 开发机默认 D:/AI/memory/hub/SELF.md（**存在才用**，见 DEV_PATHS 的纪律）
+//   ③ 开发机默认 <MemoryDir>/hub/SELF.md（**存在才用**，见 DEV_PATHS 的纪律）
 //   ④ <soul.root>/SELF.md（分发版把自己的 SELF 放在书房下）
 // 都没有 → null。调用方要报「文件不在」，不是「没有自我」。
 export function resolveSelfFile(cfg) {

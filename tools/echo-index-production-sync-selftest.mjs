@@ -35,7 +35,7 @@ try {
  const fp=safeRefusalFingerprint(new Error('files.jsonl C:\\Users\\name\\secret.jsonl session-456 cmpId=998877 \"quoted\"'));
  assert.deepEqual(fp.template,['artifact:files.jsonl','field:cmpId','field:session']); const encoded=JSON.stringify(fp); for(const secret of ['Users','secret','456','998877','"quoted"']) assert.equal(encoded.includes(secret),false);
  assert.equal(safeRefusalFingerprint(new Error('unrecognized diagnostic')).code,'UNCLASSIFIED');
- const shaped=safeRefusalFingerprint(new Error('cannot read D:\\AI\\memory\\hub\\index\\shards\\s1.jsonl row 48213 field "user secret" 会话张三'));
+ const shaped=safeRefusalFingerprint(new Error('cannot read <MemoryDir>\\hub\\index\\shards\\s1.jsonl row 48213 field "user secret" 会话张三'));
  const shapeJson=JSON.stringify(shaped.shape);
  assert.equal(shaped.code,'UNCLASSIFIED');
  for(const secret of ['AI','memory','hub','shards','s1','48213','user secret','张三']) assert.equal(shapeJson.includes(secret),false,'sanitizer leaked: '+secret);

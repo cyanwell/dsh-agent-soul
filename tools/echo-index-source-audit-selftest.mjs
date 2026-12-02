@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-const ROOT='D:/AI/memory/hub/index';
+const ROOT='<MemoryDir>/hub/index';
 const FILES=path.join(ROOT,'files.jsonl');
 const WORDS=path.join(ROOT,'words.jsonl');
 const SUMS=path.join(ROOT,'summaries.jsonl');

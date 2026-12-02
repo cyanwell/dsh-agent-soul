@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { extractText } from '../src/session/frame.mjs';
 
-const DATA = process.argv[2] || 'D:/AI/agent-soul/data/sessions';
+const DATA = process.argv[2] || '<RepoRoot>/data/sessions';
 const MAX = 500;
 
 let totalIn = 0, totalOut = 0, totalRows = 0, bad = 0;

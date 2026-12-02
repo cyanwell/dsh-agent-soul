@@ -80,7 +80,7 @@ function fresh(name) {
   t('lead：库空时允许第一条', first.ok === true && first.backend === 'sqlite+jsonl', JSON.stringify(first).slice(0, 200));
   const other = new LedgerBase(file, { store, sessionId: 'ffffffff-1111-2222-3333-444444444444' });
   const bad1 = other.write({ type: 'lead', text: GEN2, by: 'ffffffff', ref: REF });
-  // ★★ 2026-11-21（爀曦定）：**这条断言测的是一个已经被移除的闸门。**
+  // ★★ 2026-11-21（开发者定）：**这条断言测的是一个已经被移除的闸门。**
 //   原来是「非当前主导写 lead 要被 LEDGER_LEAD_AUTH_REQUIRED 拒」——
 //   而那个闸门**制造了换届死锁**（换届恰恰是新容器写的，新容器必然不是当前 lead）。
 //   他原话：「写 lead 的闸门应该交给我，而不是依靠代码硬拦」。

@@ -166,7 +166,7 @@ test('corrupt state JSON falls back to empty sessions and null at', () => {
 
 test('wrapper ignores unknown args and preserves missing/duplicate value semantics', async () => {
   const source = path.join('\\synthetic', 'args');
-  const fallback = makeFrames('arg-default-src', [1], nowBase, 100, 'D:/AI/dsh/home/sessions');
+  const fallback = makeFrames('arg-default-src', [1], nowBase, 100, '<DshHome>/home/sessions');
   const selected = makeFrames('arg-first-src', [1], nowBase, 100, source);
   const ignored = makeFrames('arg-second-src', [1], nowBase, 100, path.join('\\synthetic', 'second'));
   const fx = fixtureFs([fallback, selected, ignored]);

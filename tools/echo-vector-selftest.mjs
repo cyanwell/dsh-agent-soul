@@ -10,7 +10,7 @@ const t=(n,c,d)=>{ (c?ok:bad).push(n+(c?'':'  ← '+String(d))); };
 const sha256=(s)=>crypto.createHash('sha256').update(s).digest('hex');
 const ROOT=fs.mkdtempSync(path.join(os.tmpdir(),'echo-vec-'));
 const DB=path.join(ROOT,'meta.sqlite');
-if (DB === 'D:/AI/agent-soul/data/meta.sqlite') { console.error('REFUSE production'); process.exit(3); }
+if (DB === '<RepoRoot>/data/meta.sqlite') { console.error('REFUSE production'); process.exit(3); }
 
 const store=openMetaStore({ path: DB, mode:'readwrite' }); store.migrate();
 const db=store.db;
@@ -28,7 +28,7 @@ const ins=db.prepare('INSERT INTO echo_words (echo_source_id, word_ord, src_line
 // DDL 约束（已读原文，不是猜）：src_line >= 1；(session,seq) 唯一；kind/role 不得是 reasoning/thinking。
 words.forEach((w,i)=> ins.run(SRC,i,i+1,'2026-11-17T00:00:00Z','sess-selftest','w',i,0,'log','user','text',w.length,0,w,sha256(w)));
 
-const modelDir='D:/AI/agent-soul/models/bge-small-zh';
+const modelDir='<RepoRoot>/models/bge-small-zh';
 const fp=buildModelFingerprint({ modelDir, modelBytes:fs.readFileSync(path.join(modelDir,'onnx','model_quantized.onnx')), tokenizerBytes:fs.readFileSync(path.join(modelDir,'tokenizer.json')), configBytes:fs.readFileSync(path.join(modelDir,'config.json')), transformersVersion:'4.3.2' });
 // ★ modelKey 必须是 64 位 hash（源码 isHash 校验），不是名字。
 const MODEL_KEY = sha256('bge-small-zh-v1.5|q8|512');

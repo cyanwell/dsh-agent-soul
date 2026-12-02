@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-const SNAPSHOT='C:/Users/pc/AppData/Local/Temp/echo-freeze-3d7cf9af219b4ccba9256dd3d193d6a9';
+const SNAPSHOT='<USER_HOME>/AppData/Local/Temp/echo-freeze-3d7cf9af219b4ccba9256dd3d193d6a9';
 const EXPECTED='8dc81cf84ea076eb786ebf4ed2146f4382809fac13deee3c5bb0f5c40203f0f1';
 const NAME='echo-index-freeze-evidence-ledger.json';
 const LIMITS=['Snapshot lacks L3 frames; frame existence is undetermined for every reference.','No absence verdict is available.','Word references are not a raw frame inventory.','Manifest marks are sampled and may be truncated; they do not establish completeness.','Two srcSeqs references are ambiguous between a list and shadowed range endpoints.'];

@@ -32,7 +32,7 @@ import { pathToFileURL } from 'node:url'
 
 import { apply } from '../index.js'
 
-const SOUL_WS = 'D:/AI/agent-soul/src/control/ws.mjs'
+const SOUL_WS = '<RepoRoot>/src/control/ws.mjs'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 async function openServer () {

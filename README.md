@@ -106,7 +106,7 @@ app\<版本>\tools\start-soul.cmd     :: 起 core（会先注入 OneBot token，
 ```
 
 ★ **必须用它启动，不要直接双击 `AgentSoul.exe`。** 那个 `.cmd` 做了一件事：
-从 `D:\AI\SnowLuma\config\onebot_3937956599.json` 读 OneBot 的 `accessToken`，
+从 `<你的OneBot目录>\config\onebot_<botQQ>.json` 读 OneBot 的 `accessToken`，
 塞进 `SOUL_ONEBOT_WS_TOKEN` 环境变量 —— 少了它，core 能起、界面能开，但 **QQ 那条线连不上**。
 
 ### ★ 这个脚本曾经一直是坏的（2026-11-18 修好，写在这里免得以后重踩）
@@ -153,8 +153,8 @@ Get-NetTCPConnection -LocalPort 7310 -State Listen   # HTTP 面板在听
 Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing   # 200 且返回页面
 ```
 
-★ QQ 通路是**另一条线**：`3002`（OneBot HTTP）/ `3003`（OneBot WS）由 **SnowLuma** 提供，
-  不是 AgentSoul 自己监听的。这两个端口没在听 = SnowLuma 没跑，
+★ QQ 通路是**另一条线**：`3002`（OneBot HTTP）/ `3003`（OneBot WS）由 **OneBot 网关** 提供，
+  不是 AgentSoul 自己监听的。这两个端口没在听 = OneBot 网关 没跑，
   AgentSoul 界面里会显示「没连上网关」。
 ---
 
@@ -196,7 +196,7 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing   # 200 且返回页�
 ★ 判据：/api/health 的 llmUsable 变成 true（注意不是 llmReady —— 那个只证明 key 在）。
 
 【③ 让我能被 v4 找到】
-v4 的自主循环要能解析「当前主导是谁」。它读的是 D:\AI\yanqing-soul\02-墨.jsonl 里
+v4 的自主循环要能解析「当前主导是谁」。它读的是 <SoulWorkspace>\02-墨.jsonl 里
 最后一条 type=lead 的署名。如果那个文件不存在，就去 http://127.0.0.1:7310/settings
 把 autonomy 段的 targetSession 填成你当前会话的 id（形如 session-xxxxxxxx-...）。
 ★ 判据：GET http://127.0.0.1:7310/api/autonomy 的 resolved 应该是 true。
@@ -237,9 +237,9 @@ v4 的自主循环要能解析「当前主导是谁」。它读的是 D:\AI\yanq
 按这个顺序关，因为后面的依赖前面的：
 
   ① dsh-huanqi           （换气）—— 先确认 v4 的 /api/huanqi/auto 能扫到你
-  ② dsh-yanqing-pruner   （修剪）—— 先确认 v4 的 context/purge 能清
-  ③ dsh-yanqing-echo     （记忆）—— 先确认 soul_search 能检索到今天的帧
-  ④ dsh-yanqing-heartbeat（心跳）—— 先确认 /api/autonomy 的 leadSource 是 ledger:last-lead
+  ② dsh-soul-pruner   （修剪）—— 先确认 v4 的 context/purge 能清
+  ③ dsh-soul-echo     （记忆）—— 先确认 soul_search 能检索到今天的帧
+  ④ dsh-soul-heartbeat（心跳）—— 先确认 /api/autonomy 的 leadSource 是 ledger:last-lead
 
 ★ 每关一个：从 bundles 里移除 → 重启 → 再验一次 v4 对应功能没坏 → 才关下一个。
 ★ 任何一步 v4 的功能坏了，就**把它加回 bundles**，停下来查原因，不要硬往下走。
@@ -360,7 +360,7 @@ rowid → 词节点（只碰这几十行）       4 ms
 `echo_summary_src_seqs` 一查就知道 —— **不需要存成边**。
 真正该连的是**块与块**：同一段对话被压缩成前后相邻的两块，那才是知识结构。
 
-**权重口径**（爀曦 2026-12-02 定：时间 > 调用 > 同会话 > 同关系）：
+**权重口径**（开发者 2026-12-02 定：时间 > 调用 > 同会话 > 同关系）：
 
 ```js
 { seed: 0.35, time: 0.25, calls: 0.15, session: 0.15, relation: 0.10 }
@@ -440,6 +440,13 @@ data/
 
 ## 更新记录
 
+### 1.2.6 v4（2026-12-02）
+
+- **Rust 高性能内核（`native/agent-soul-kernel` → `bin/agent-soul-kernel.exe`）**：将 `/api/overview`、`/api/organs`（含流式 JSONL 诊断与书房扫描）、`/api/diagnose`、`/api/sessions`、`/api/search` 等高频重 IO/大文件扫描路径迁入 Tokio + Axum Rust 内核并通过本地 Keep-Alive HTTP pool（`src/native/kernel-client.mjs`）复用，彻底消除 V8 事件循环阻塞与 1.8 GB RSS 膨胀；二进制不可用时自动无缝回退 JS。
+- **嵌入式 LLM 多厂商 / 多协议支持**：`src/llm/providers.mjs` 与 `src/llm/client.mjs` 原生支持 `openai`、`anthropic`、`gemini` 三大协议与多预设切换，新增 `/api/llm/providers` 与 `/api/llm/models` 枚举接口及多模态图像块适配。
+- **Aurabot 原生全权接管**：新增 `src/aurabot/adapter/native-runtime.mjs`，将 `workspaceRegistry`、`sessionController`、`attachments` 与 `AgentLoop` 回合流彻底收归 v4 原生托管（支持多平台会话与 `agy-*` Antigravity 同步增量并入 ECHO 图记忆）。
+- **隐私模板标准化与提交/打包双闸加固**：彻底模板化 `seed/SELF.src.md`，外置本机开发路径至 `%USERPROFILE%\.config\agent-soul\dev-paths.json`，强化 `tools/payload-policy.mjs` 剔除 `_tmp-*`/日志/备份，并升级 `.githooks/privacy-guard.mjs` 实现提交前自动脱敏与发版载荷阻塞校验。
+
 ### 1.2.4 v4（2026-12-02）
 
 本版主题：**ECHO 打通** —— 把「跑不完 / 每次检索 13 秒」变成「全量灌完 + 35–332 毫秒」。
@@ -470,7 +477,7 @@ data/
 |---|---|
 | Rietveld | 35 ms |
 | 换气 | 74 ms |
-| 砚青 | 207 ms |
+| AgentSoul | 207 ms |
 | GSAS-II | 332 ms |
 
 对比原全表扫描冷读 13,000 ms，快 40–370 倍。工具入口 `callTool('soul_echo_graph')` 实测 156 ms、ok=true。
@@ -521,20 +528,20 @@ data/
 ### 1.0.107 v4 hotfix（2026-11-25，待正式发布）
 
 - 修复AgentSoul MCP proxy token错位：以前MCP在模块导入时缓存token，并在多个猜测root里找文件；source MCP实际dataDir与生产Core不同，且Core可在MCP启动后生成token，导致 /mcp 外层401。现每次forward按有效config.dataDir读取token，缺失/短值时不回退其它root。
-- 本机DSH MCP Hub AgentSoul server的AGENT_SOUL_DATA已指向Core有效dataDir；爀曦手动重启DSH后，soul_health成功，soul_waker state返回本地台账视图，soul_ask_host空参到达输入校验且未派发动作（不再401）。
+- 本机DSH MCP Hub AgentSoul server的AGENT_SOUL_DATA已指向Core有效dataDir；开发者手动重启DSH后，soul_health成功，soul_waker state返回本地台账视图，soul_ask_host空参到达输入校验且未派发动作（不再401）。
 - 验证：299/299通过、Core shell marker selftest通过；新增fake HTTP测试覆盖source config路径与AGENT_SOUL_DATA分叉、MCP先启动/token后创建及token轮换，header与期望匹配；无生产token或真实数据进入断言/日志。
 - 验证：299/299通过，Core Shell marker selftest PASS；每实例OneBot 3003连接数1，owner=Core events ingress，ingress=connected。运行态汇总：received=1901、forwarded=1227、Aurabot.sent=261、outbox.sent=387、errors=7、duplicateEventParts=0（outbox最近64条关联环形记录；不宣称重启后全历史零重复）。旧端到端复核中最近20/20关联记录有效、duplicateRows=0。
 - 验收：soul_waker state返回本地Core台账，直接/api/waker total=0/badge=0；无真实ingest写入。soul_ask_host空参探针到达参数校验、不触发host动作。
 - 独立ECHO MCP stats/recall/search成功；限量search total=15、shown=1、583ms。Core echoLive enabled=false/running=false；authority-view sourceAvailable=true、aligned=true、sourceRows=1、issue=null；v4派生索引工具仍报ECHO_INDEX_MISSING，按目标保持disabled/not-imported，不重建。
 - Aurabot配置round-trip由`test/aurabot-config-roundtrip.test.mjs`覆盖；huanqi旧quota文案由`test/huanqi-legacy-quota-label.test.mjs`覆盖。运行态mood判定为关键词模式（judgeStatus disabled）；贴纸caption状态为unavailable，reason=Core LLM未配置或未就绪，未假报可用。
-- 遗留：SnowLuma consent=unknown、attach fail-closed；installer E2E因现有安装/进程拒绝覆盖；没有发生破坏性安装测试。1.0.102 tag已推v4但GitHub Release未创建，本次目标tag为v4/1.0.107。
+- 遗留：OneBot 网关 consent=unknown、attach fail-closed；installer E2E因现有安装/进程拒绝覆盖；没有发生破坏性安装测试。1.0.102 tag已推v4但GitHub Release未创建，本次目标tag为v4/1.0.107。
 
 ### 1.0.102 v4 tag（GitHub Release未创建）
 
 - Hub explicit correlation完成：fresh flush传newTurn，pushToSession按调用前running状态区分当前与pending turn；event_id以显式参数穿过session turn/end和每个bubble send。阶段计数仅提供policyDenied/muted/groupNoReply/hookHandled/enqueued/assistantReplyTurns/sendAttempts，不记录消息正文或QQ/chat ID。
 - 验证：全量297/297、Shell marker selftest和syntax checks通过；Hub fake集成覆盖fresh merge flush和两轮current/pending eventId归属（第一轮只含A、下一轮只含B）、per-bubble OneBot call opts；policy-denied仅增聚合计数且不泄漏身份。生产trace另见下项。
 - 生产运行态：Core health=true、owner=Core ingress、3003单socket。真实回复链有22条correlation记录；状态视图返回的最近20条均含格式正确的eventIds/sessionHash/partIndex和非空messageId；`duplicateEventParts=0`、`duplicateRows=0`，最近20条`repeatEventSessionPartKeys=0`。阶段聚合：received=202、envelopes=114、forwarded=118、groupNoReply=60、enqueued=56、assistantReplyTurns=28、sendAttempts=23、Aurabot.sent=23、errors=0。未读取或记录QQ身份及消息正文。
-- 遗留项：SnowLuma agreements API仍Unauthorized、consent unknown，autoAttach配置true但实际attach fail-closed；安装E2E preflight exit 2检测到现有AgentSoul注册项/快捷方式/进程后拒绝，未覆盖生产。
+- 遗留项：OneBot 网关 agreements API仍Unauthorized、consent unknown，autoAttach配置true但实际attach fail-closed；安装E2E preflight exit 2检测到现有AgentSoul注册项/快捷方式/进程后拒绝，未覆盖生产。
 - 1.0.87旧tag位于origin/main；本次1.0.102正式tag发布到v4分支，不改写旧tag。
 
 ### 1.0.87（2026-11-24）
@@ -569,9 +576,9 @@ data/
 
 - Aurabot出站适配层第十片（2026-11-24，当时状态）：仅迁移空间评论`comment_qzone`；like与群ban/kick仍旧client。`sendComment`的disabled在调用前拒绝，dryRun仅模拟返回true；live仅发一次`{tid,content,target_uin?}`，timeoutMs=30000且无幂等键。mode-off拒绝、不回退client。验证：focused 170/170、全量233/233、隔离selftest 58/58；未做真实Qzone评论、未读生产配置、未部署/重启。
 
-- Aurabot 出站适配层第十一片（2026-11-24）：按爀曦授权迁移最后三个已知写action：`set_group_ban` / `set_group_kick` / `like_qzone`。保留group-admin的主人轮次、群白名单、fresh role、owner保护、dryRun门；Qzone只在已有feed筛选、like开关与全局enabled、非dryRun下点赞。最终严格名单22总（3 send/poke + 19 ACT），已知写action剩余0；未知/custom action和reads仍可能直达旧client。focused 179/179、全量239/239、隔离selftest 59/59、语法10/10；全部fake/loopback测试，无真实QQ/Qzone动作、未读生产配置、未部署或重启Core。
+- Aurabot 出站适配层第十一片（2026-11-24）：按开发者授权迁移最后三个已知写action：`set_group_ban` / `set_group_kick` / `like_qzone`。保留group-admin的主人轮次、群白名单、fresh role、owner保护、dryRun门；Qzone只在已有feed筛选、like开关与全局enabled、非dryRun下点赞。最终严格名单22总（3 send/poke + 19 ACT），已知写action剩余0；未知/custom action和reads仍可能直达旧client。focused 179/179、全量239/239、隔离selftest 59/59、语法10/10；全部fake/loopback测试，无真实QQ/Qzone动作、未读生产配置、未部署或重启Core。
 
-- Session recovery bridge source fix（2026-11-24）：`workspaceRegistry.archivedSessionIds`原为string[]，被service `toWire`按Workspace实体project，传至v4变成null项，导致`archivedSessionIds.includes(sessionId)`永不命中。源码仓新增`projectMethods`，仅对list/create/get/resolveByPath投影；6条wire tests覆盖字符串数组、实体、void archive及allowlist。bridge相关离线套件49/49通过，`node --check index.js`通过。**仅D:/AI/dsh-tools/dsh-agent-soul-bridge源码已修**；已安装副本`D:/AI/agent-soul/plugins/dsh-agent-soul-bridge/index.js`仍旧、未同步，未重启DSH；运行中的57251实际加载版本尚未确认。
+- Session recovery bridge source fix（2026-11-24）：`workspaceRegistry.archivedSessionIds`原为string[]，被service `toWire`按Workspace实体project，传至v4变成null项，导致`archivedSessionIds.includes(sessionId)`永不命中。源码仓新增`projectMethods`，仅对list/create/get/resolveByPath投影；6条wire tests覆盖字符串数组、实体、void archive及allowlist。bridge相关离线套件49/49通过，`node --check index.js`通过。**仅<DshHome>-tools/dsh-agent-soul-bridge源码已修**；已安装副本`<RepoRoot>/plugins/dsh-agent-soul-bridge/index.js`仍旧、未同步，未重启DSH；运行中的57251实际加载版本尚未确认。
 
 - 单聊 `/reset` 归档竞态修复（2026-11-24）：`hub.resetChat` 改为等待archiveSession成功后才写sessions map，并在保存成功后解除live映射；archive拒绝或saveMap失败会保留映射。`commands.js` await后按成功/无映射/失败返回准确消息，不泄露session id与错误原文。新增5条fake测试覆盖pending、reject、缺service、success、save failure。API.md更新为`Promise<boolean>`。单聊focused 26/26、全量245/245；未做真实归档、未部署或重启。
 
@@ -761,7 +768,7 @@ token 注入原来**只写在首页那个分支里**（`p === '/'`），
 #### 三、两个「断言滞后于代码」
 
 - `ledger-dualwrite-selftest` 有两条断言测的是「非当前主导写 lead 要被拒」——
-  **而那个闸门 2026-11-21 已按爀曦要求移除**（它会锁死换届：换届恰恰是新容器写的）。
+  **而那个闸门 2026-11-21 已按开发者要求移除**（它会锁死换届：换届恰恰是新容器写的）。
   断言跟不上代码，就会把正确的改动判成回归。已改成测「`ref` 仍必填」+「换届不再被代码拦」。
 - `yantai-selftest` 的 nav 断言还在找 `/params` —— **那个地址 2026-11-13 已 302 合并进 `/settings`**。
 
@@ -789,9 +796,9 @@ token 注入原来**只写在首页那个分支里**（`p === '/'`），
   真 key 提交能成功，只留一行 `hint: ...not set as executable`。
   已 `git update-index --chmod=+x` → `100755`。
   ★ 前四次没修好，是因为**每次都在改规则，而坏的是文件模式**。
-- **`make-dist` 只能在你的硬盘上跑**：`DEV`/`PROD` 写死 `D:/AI/agent-soul` 与桌面。
+- **`make-dist` 只能在你的硬盘上跑**：`DEV`/`PROD` 写死 `<RepoRoot>` 与桌面。
   现在 `DEV = process.cwd()`、`PROD = process.env.AGENT_SOUL_PROD || process.cwd()`。
-- **`verify-setup` 只改了一半**：文件名动态了，但 `D:/AI/agent-soul/dist/` 那段路径原样留着 ——
+- **`verify-setup` 只改了一半**：文件名动态了，但 `<RepoRoot>/dist/` 那段路径原样留着 ——
   换台机器照样跑不了。现在版本与 dist 路径都由 `path.resolve(__dirname, '..')` 拼。
   ★ 判据：**「改成动态」要连路径一起想，只改一半等于没改。**
 - **七项迁移自检假红**：六处写死版本链（`'2,3,...,11'` / `length === 10` / 「恰好六个索引」）。

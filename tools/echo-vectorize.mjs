@@ -9,11 +9,11 @@ import { createBgeEmbedder, buildModelFingerprint } from '../tools/echo-embed.mj
 
 const DB = process.argv[2] || '';
 if (!DB) { console.error('usage: <db-copy-path>'); process.exit(2); }
-if (/data\\meta\.sqlite$/.test(DB) || DB === 'D:/AI/agent-soul/data/meta.sqlite') {
+if (/data\\meta\.sqlite$/.test(DB) || DB === '<RepoRoot>/data/meta.sqlite') {
   console.error('REFUSE: never run against the production database'); process.exit(3);
 }
 
-const modelDir = 'D:/AI/agent-soul/models/bge-small-zh';
+const modelDir = '<RepoRoot>/models/bge-small-zh';
 const fp = buildModelFingerprint({
   modelDir,
   modelBytes: fs.readFileSync(path.join(modelDir, 'onnx', 'model_quantized.onnx')),

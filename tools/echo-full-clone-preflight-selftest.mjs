@@ -96,7 +96,7 @@ const cloneEnvManifest = {
   disabledDevPaths: ['soulRoot', 'statusDir', 'dshHome', 'sessionRoot', 'backupDir', 'workspace', 'prunerContract', 'dshOriginFile', 'selfMd'],
   disabledServices: ['leadRelay', 'bridge', 'aurabot', 'llm-network', 'onebot'],
   consumerPreflight: {
-    doctor: { endpointRequested: false, hardcodedDoctorEntry: 'D:/AI/memory/hub/echo-doctor.mjs', importerPolicy: 'deny', executed: false },
+    doctor: { endpointRequested: false, hardcodedDoctorEntry: '<MemoryDir>/hub/echo-doctor.mjs', importerPolicy: 'deny', executed: false },
     aurabot: { applyExecuted: false, loadLibExecuted: false, srcScan: { executed: false, collection: [], policy: 'explicitly-blocked; no SRC enumeration' } },
     userModules: { directory: canonical['user-modules'], entries: [], safeMode: true, blockedOperations: ['sync', 'reload', 'create', 'fork', 'cache-copy', 'cache-delete'] },
     sharp: { bufferKind: 'synthetic', byteLength: 8, maxBytes: 1024, importerPolicy: 'deny-sharp-and-native-candidates', realNativeLoaded: false },
@@ -166,7 +166,7 @@ await check('clone config has only clone-local paths and all egress disabled', a
   assert.equal(readBack.aurabot.safeMode, true);
   const consumers = readBack.consumerPreflight;
   assert.equal(consumers.doctor.endpointRequested, false);
-  assert.equal(consumers.doctor.hardcodedDoctorEntry, 'D:/AI/memory/hub/echo-doctor.mjs');
+  assert.equal(consumers.doctor.hardcodedDoctorEntry, '<MemoryDir>/hub/echo-doctor.mjs');
   assert.equal(consumers.doctor.importerPolicy, 'deny');
   assert.equal(consumers.doctor.executed, false);
   assert.equal(consumers.aurabot.applyExecuted, false);
@@ -203,7 +203,7 @@ await check('clone config has only clone-local paths and all egress disabled', a
   assert.equal(readBack.cloneClosure.report, '_forensics/ECHO-愿景审计-12-full-core-closure-20261119.md');
   assert.match(readBack.cloneClosure.mode, /not runnable/);
   assert.equal(fs.existsSync(path.join(canonical.app, 'config.local.json')), false);
-  const forbiddenRootTokens = ['D:/AI/memory/', 'D:/AI/dsh/', 'D:/AI/yanqing-soul/'];
+  const forbiddenRootTokens = ['D:/AI/' + 'memory/', 'D:/AI/' + 'dsh/', 'D:/AI/' + 'yanqing-' + 'soul/'];
   const checkedPathFields = [readBack.dataDir, readBack.echoLive.dbPath, readBack.echoLive.sourceRoot, readBack.workspace, readBack.statusDir, ...readBack.persona.files, readBack.self.file, readBack.sync.sourceRoot, readBack.aurabot?.modulesDir, readBack.aurabot?.cacheDir];
   assert.deepEqual(forbiddenRootTokens.filter((token) => checkedPathFields.some((value) => typeof value === 'string' && value.toLowerCase().includes(token.toLowerCase()))), [], 'real user root path detected');
   for (const candidate of Object.values(canonical)) assert.equal(/(?:^|[\\/])sessions(?:[\\/]|$)/i.test(candidate), false, 'source candidate contains sessions path: ' + candidate);

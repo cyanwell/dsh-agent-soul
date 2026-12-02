@@ -85,7 +85,7 @@
 //        等于 --allow-db、schemaVersion 等于**从库里读出来的**当前版本、回执不到 24 小时。
 //   另外两条永久闸门（生产模式不解除，只是不再要求"在 TEMP 里"）：
 //     · 数据库是硬链接（nlink > 1）→ 拒：写一份会同时改另一份，而"另一份"是哪份没人说得清；
-//     · 数据库落在 live memory hub 索引目录（D:/AI/memory/hub/index）→ 拒：那是**冻结源**，
+//     · 数据库落在 live memory hub 索引目录（<MemoryDir>/hub/index）→ 拒：那是**冻结源**，
 //       不是派生库；把派生索引写回源目录会让下一次冻结读到自己写的东西。
 //   ★ --snapshot **仍然** TEMP-only，生产模式也不例外：快照里是消息正文，TEMP 是它最窄的家。
 //   ★ journal header 会记下 production 事实与**回执文件的 sha256**（不记路径、不记备份路径）：
@@ -567,7 +567,7 @@ function requireTempPath(value, label, mustExist = true) {
 }
 // ── 生产模式的闸门（唯一一处定义）────────────────────────────────────────
 // ★ 这个函数**只做判断，不做写入**，也不打开库写：它抛错时一行都还没落。
-export const LIVE_MEMORY_INDEX_ROOT = 'D:/AI/memory/hub/index';
+export const LIVE_MEMORY_INDEX_ROOT = '<MemoryDir>/hub/index';
 export const RECEIPT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // 回执的六个字段：**恰好**这些（多一个少一个都拒 —— 回执是别人给的，形状不猜）。
 export const BACKUP_RECEIPT_FIELDS = Object.freeze(['backupPath', 'sha256', 'bytes', 'schemaVersion', 'takenAt', 'sourceDbPath']);

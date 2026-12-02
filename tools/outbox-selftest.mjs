@@ -331,7 +331,7 @@ for (const [action, params] of [
   ['set_input_status', { user_id: 10001, event_type: 1 }],
   ['delete_custom_face', { emoji_id: 'E-2' }],
   ['set_self_longnick', { longNick: '签名一行' }],
-  ['set_qq_profile', { nickname: '砚青' }],
+  ['set_qq_profile', { nickname: '测试昵称' }],
   ['set_qq_avatar', { file: 'base64://YXZhdGFy' }],
   ['add_custom_face', { file: 'base64://QkM=' }],
   ['set_friend_add_request', { flag: 'event-flag-selftest-1', approve: true }],
@@ -402,7 +402,7 @@ ok('f) 上传不进幂等表（entries 在两次上传前后没有变化）',
 // 第三片专属：头像的三种 file 形态 + 收藏表情的 emoji_id
 const avatarForms = [
   'base64://iVBORw0KGgoAAAANSUhEUg',
-  'C:\\Users\\pc\\AppData\\Local\\Temp\\avatar-9-1.jpg',
+  '<USER_HOME>\\AppData\\Local\\Temp\\avatar-9-1.jpg',
   'https://example.invalid/avatar.png',
 ];
 const avatarGood = [];
@@ -567,7 +567,7 @@ for (const [action, params] of [
   ['modify_custom_face', { emoji_id: 'E-1', desc: 'x' }],
   ['delete_custom_face', { emoji_id: 'E-2' }],
   ['set_self_longnick', { longNick: '签名' }],
-  ['set_qq_profile', { nickname: '砚青' }],
+  ['set_qq_profile', { nickname: '测试昵称' }],
   ['set_qq_avatar', { file: 'base64://YXZhdGFy' }],
   ['add_custom_face', { file: 'base64://QkM=' }],
   ['set_friend_add_request', { flag: 'off-flag-1', approve: true }],

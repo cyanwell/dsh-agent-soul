@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 
-const ZIP = 'D:/AI/agent-soul/dist/AgentSoul-1.0.65-portable.zip';
+const ZIP = '<RepoRoot>/dist/AgentSoul-1.0.65-portable.zip';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'as-portable-verify-'));
 
 function unzip(zipPath, dest) {

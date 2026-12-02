@@ -24,7 +24,7 @@ function ok (name, cond, d) {
 }
 function skipped (name, why) { skip++; console.log('  - ' + name + '（跳过：' + why + '）') }
 
-const BRIDGE = 'D:/AI/dsh-tools/dsh-agent-soul-bridge/index.js'
+const BRIDGE = '<DshHome>-tools/dsh-agent-soul-bridge/index.js'
 
 console.log('=== 一、v4 侧的动作表 ===')
 const wanted = Object.values(ACTIONS)

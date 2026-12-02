@@ -21,7 +21,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
-const SOUL_CONTROL = 'D:/AI/agent-soul/src/control'
+const SOUL_CONTROL = '<RepoRoot>/src/control'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const T0 = Date.now()

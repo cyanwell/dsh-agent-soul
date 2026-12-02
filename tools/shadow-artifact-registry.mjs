@@ -20,7 +20,7 @@
 //     不是从文件内容里读出来的事实；真实产物本身没有这两个字段。
 //
 // 跑法（必须用 DSH 自带 Node 24，node:sqlite 才在）：
-//   & "C:\Users\pc\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe" tools/shadow-artifact-registry.mjs
+//   & "<USER_HOME>\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe" tools/shadow-artifact-registry.mjs
 
 import {
   copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, appendFileSync,
@@ -33,7 +33,7 @@ import {
   openMetaStore, isMetaStoreError, CODES, SCHEMA_VERSION, artifactIdFor,
 } from '../src/db/index.mjs';
 
-const SRC_DIR = 'D:/AI/yanqing-soul/30-状态';
+const SRC_DIR = '<SoulWorkspace>/30-状态';
 const FILES = [
   'v4-六层解耦与数据治理方案-20261109.md',
   'v4-P1a-定点独立验证-20261109.md',

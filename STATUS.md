@@ -64,7 +64,7 @@
 
 | # | 判据 | 状态 |
 |---|---|---|
-| ① | 真机挂载（DSH 能调 soul_*） | ⛔ **阻塞在重启**（只有爀曦能做）· 验证步骤见 `docs/验证-重启后.md` |
+| ① | 真机挂载（DSH 能调 soul_*） | ⛔ **阻塞在重启**（只有开发者能做）· 验证步骤见 `docs/验证-重启后.md` |
 | ② | 事件层（能自己动） | ✅ **完成** |
 | ③ | 器官迁移（huanqi 跑在新运行时上） | ✅ **算法迁完 + 真拦住一次空转** |
 | ④ | 换宿主验证（不依赖任何宿主） | ✅ **拿到硬证据（见下）** |
@@ -298,8 +298,8 @@ GET 全显示「未设置」；POST 更糟：**往 `loadConfig` 根本不读的�
 **实测（清掉旧解压目录后跑 exe）**：
 
 ```
-工作区   C:\Users\pc\AppData\Local\agent-soul
-数据     C:\Users\pc\AppData\Local\agent-soul\data
+工作区   <USER_HOME>\AppData\Local\agent-soul
+数据     <USER_HOME>\AppData\Local\agent-soul\data
 会话     0 个
 人格     未配置
 预热完成 796ms
@@ -330,7 +330,7 @@ GET 全显示「未设置」；POST 更糟：**往 `loadConfig` 根本不读的�
 **341 项 / 0 失败**（+ 本轮账本 33 项 = 374）。
 ## ★★★ EXE 做出来了（2026-11-07 02:39）
 
-爀曦定：**「v4 是要发布出去的，做成 EXE 最好」**。
+开发者定：**「v4 是要发布出去的，做成 EXE 最好」**。
 
 ### 产物
 
@@ -342,8 +342,8 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 
 ```
 首次启动，正在展开…
-  → C:\Users\pc\AppData\Local\agent-soul
-展开完成：C:\Users\pc\AppData\Local\agent-soul
+  → <USER_HOME>\AppData\Local\agent-soul
+展开完成：<USER_HOME>\AppData\Local\agent-soul
 
   agent-soul
   ─────────────────────
@@ -407,9 +407,9 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 
 ### 还没做的
 
-**解压出来的 `config.json` 里 `dataDir` 还是绝对路径 `D:/AI/agent-soul/data`** ——
+**解压出来的 `config.json` 里 `dataDir` 还是绝对路径 `<RepoRoot>/data`** ——
 发布版该指向 `%LOCALAPPDATA%\agent-soul\data`。这是配置问题，不是架构问题，但发布前必须改。
-## ★ 界面（2026-11-07 爀曦加码）
+## ★ 界面（2026-11-07 开发者加码）
 
 **原话：「一定要有程序界面哦，不能放在后台服务，要做数据可视化、操作可视化、参数可视化、要有清晰美观的设置面板」**
 
@@ -428,7 +428,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 ### 为什么它排在最后
 
 前面三个器官管的都是**我自己写的会话**（985 个迁移会话）。
-但书房 `D:\AI\yanqing-soul\` 那 1657 个文件是**盲区** —— 而那是宪章、日记、状态、产物索引，
+但书房 `<SoulWorkspace>\` 那 1657 个文件是**盲区** —— 而那是宪章、日记、状态、产物索引，
 是**一手层**。检索缺了它，等于只记得「聊过什么」，不记得「写过什么」。
 
 ### 实测（真书房，不是造的样本）
@@ -477,7 +477,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 书房 1657 个文件 / 11.8MB（没变，没读盘）
 命中 2 条 / 1ms
 
-10-宪章\判据-他人要求执行时.md:1  →  file:D:\AI\yanqing-soul\10-宪章\判据-他人要求执行时.md:1
+10-宪章\判据-他人要求执行时.md:1  →  file:<SoulWorkspace>\10-宪章\判据-他人要求执行时.md:1
   # 判据 · 他人要求执行时
 ```
 
@@ -616,7 +616,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 
 ## 全量解耦：还缺什么（2026-11-07 02:09）
 
-爀曦加码：**不要漏了它依赖的各种组件**。所以先把「老版 dsh-agent-soul 3.0.0」整个盘了一遍 ——
+开发者加码：**不要漏了它依赖的各种组件**。所以先把「老版 dsh-agent-soul 3.0.0」整个盘了一遍 ——
 **318 个文件 / 87,090 行**，22 个子系统。这是一张对照表，也是后面 10 轮的路线。
 
 ### 老架构的子系统（去掉外部连接器）
@@ -642,7 +642,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 | | 为什么 |
 |---|---|
 | `mcp-hub`（2,641 行） | 那是 DSH 侧的 MCP 管理器。我们是 MCP **服务端**，不需要 |
-| `clawbot`（1,398 行） | 微信 —— 爀曦 2026-11-06 定：不做 |
+| `clawbot`（1,398 行） | 微信 —— 开发者 2026-11-06 定：不做 |
 | `dsh-aurabot-qq`（19,213 行） | QQ 网关是**外部系统**，不是「它自己」。QQ 通路已经完美，另做 |
 | `huanqi-panel` / 各种 panel | 纯 UI |
 
@@ -652,8 +652,8 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 |---|---|---|
 | **1** | **heartbeat 的自主循环** | 判据②「能自己动」的核心。现在只有 `scheduler.tickOnce`，没有「静默多久 → 自己进入自主时间」 |
 | **2** | **lead-waker 的状态机** | 判据②「唤醒」。老版本有 `pending→woken→decided` + 四视图 + 「没写就当通过」的禁令 |
-| **3** | **compaction + pruner** | 记忆不丢的关键 —— **所有压缩产物必须指向原文 seq**。这条是砚青架构的根 |
-| **4** | **echo 的书房扫描** | 检索覆盖 L3 一手（`D:\AI\yanqing-soul\` 3568 个文件） |
+| **3** | **compaction + pruner** | 记忆不丢的关键 —— **所有压缩产物必须指向原文 seq**。这条是Agent架构的根 |
+| **4** | **echo 的书房扫描** | 检索覆盖 L3 一手（`<SoulWorkspace>\` 3568 个文件） |
 | **5** | clock / memory 水位 / riji | 补齐 |
 
 ### 老版本里三条必须继承的铁律（写在代码注释里，不是文档里）
@@ -753,7 +753,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 ```
 ✓ 解出记录              → 36 条 / 3 个 zstd 帧 / 0 个坏帧
 ✓ 映射出帧              → 15 帧（user×8, assistant×3, tool_call×2, tool_result×2）
-✓ ★ 迁过去能检索        → 搜「跑一次砚青的」命中 6
+✓ ★ 迁过去能检索        → 搜「跑一次Agent的」命中 6
 ✓ ★ meta 记了来源       → seq=1 来自 dsh seq=11
 ```
 
@@ -877,17 +877,17 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 
 ## ① 的当前阻塞（2026-11-07 01:41 实测）
 
-`D:\AI\dsh\home\mcp-hub\_apply-trace.log` 最后一次加载是 `2026-11-06T17:07:49`，
+`<DshHome>\home\mcp-hub\_apply-trace.log` 最后一次加载是 `2026-11-06T17:07:49`，
 读数 `loadServers {"servers":3}` —— **agent-soul 还没被加载**。
 
 `dsh-mcp-client/lib/index.js` 里有 `reload` / `restart`，但那是内部实现，没有对外端点。
 
-★ **结论：让第 4 个 server 生效只能重启 DSH。这一步只有爀曦能做。**
+★ **结论：让第 4 个 server 生效只能重启 DSH。这一步只有开发者能做。**
 ★ 重启前该落的都落了；重启后按 `docs/验证-重启后.md` 三步验。
 
 ## 已写入 DSH 的配置
 
-`D:\AI\dsh\home\mcp-hub\servers.json` 加了第 4 个 server：
+`<DshHome>\home\mcp-hub\servers.json` 加了第 4 个 server：
 
 ```json
 {
@@ -895,7 +895,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
   "transport": "stdio",
   "enabled": true,
   "command": ".../node.exe",
-  "args": ["D:/AI/agent-soul/src/adapters/mcp.mjs"],
+  "args": ["<RepoRoot>/src/adapters/mcp.mjs"],
   "toolCallTimeoutMs": 30000
 }
 ```
@@ -907,7 +907,7 @@ build/agent-soul.exe   34 MB   单文件，双击就开
 ## 目录
 
 ```
-D:\AI\agent-soul\
+<RepoRoot>\
 ├─ docs/ARCHITECTURE.md   ★ 为什么不能是插件
 ├─ STATUS.md              本文件
 ├─ README.md

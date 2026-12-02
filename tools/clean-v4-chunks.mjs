@@ -1,7 +1,7 @@
 // 清掉 chunks.jsonl 里的 v4 块（它们现在由 echo 从 sqlite 读）
 import fs from 'node:fs'
 
-const F = 'D:/AI/yanqing-soul/00-记忆库/chunks.jsonl'
+const F = '<SoulWorkspace>/00-记忆库/chunks.jsonl'
 const BAK = F + '.bak-before-v4clean'
 
 if (!fs.existsSync(F)) { console.log('文件不存在'); process.exit(1) }

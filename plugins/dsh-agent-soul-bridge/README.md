@@ -91,7 +91,7 @@ CSRF nonce 由 `GET /agent-soul/status` 只回给**已通过 ②** 的调用方�
 
 ### 历史说明
 
-pruner 相关的历史评估和独立复核保留在 `_verify`，其中依赖外部 `dsh-compaction`、`dsh-yanqing-pruner` 或真实 DSH profile 的测试必须显式标为跳过，不能把它们的旧 PASS 数字当作本版本绿灯。
+pruner 相关的历史评估和独立复核保留在 `_verify`，其中依赖外部 `dsh-compaction`、`dsh-soul-pruner` 或真实 DSH profile 的测试必须显式标为跳过，不能把它们的旧 PASS 数字当作本版本绿灯。
 
 ### 0.1.7 · 2026-11-21
 

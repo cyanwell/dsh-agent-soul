@@ -366,7 +366,7 @@ function dustTexture(){
 }
 /* ★ 2026-11-11 21:58：尘埃**不用平面，用粒子**。
    一个 6.46×6.46 的黑色半透明平面，即使纹理在暗带外是透明的，
-   在 GPU 上仍然是一次覆盖整个方形区域的混合 —— 画面上就显出那个矩形的边（爀曦圈出来的那块）。
+   在 GPU 上仍然是一次覆盖整个方形区域的混合 —— 画面上就显出那个矩形的边（开发者圈出来的那块）。
    改成点云：沿臂间螺旋分布，normal blending 的深色，只压暗它自己该压的地方。 */
 const DUST_N = 5200;
 const dpos = new Float32Array(DUST_N*3), dsiz = new Float32Array(DUST_N), dbri = new Float32Array(DUST_N);
@@ -453,7 +453,7 @@ function nebulaSprite(rgb) {
 }
 const NEB_TINTS = ["255,150,190", "120,225,255", "175,150,255", "255,205,160", "150,255,220"];
 const nebSprites = [];
-/* ★ 2026-11-13 重构（爀曦：悬臂=层，选中层展开星云）：
+/* ★ 2026-11-13 重构（开发者：悬臂=层，选中层展开星云）：
    星云不再是随机装饰 —— 每层一组 9 个（本机最厚的一层是 Ⅵ 事件 9 项），
    沿本层悬臂从 tt=0.30 排到 0.86 串成一条弧。
    默认 opacity=0（不显示）；选中该层时按真实 items 数逐个点亮并展开。
@@ -479,7 +479,7 @@ for (let arm = 0; arm < 6; arm++) {
   }
 }
 
-/* ══ 星座（2026-11-13 爀曦定稿）═════════════════════════════════════
+/* ══ 星座（2026-11-13 开发者定稿）═════════════════════════════════════
    星云不再是「一团柔光」——每个 item 是一座**星座**：一颗主星 + 5 颗辅星，
    用连线串成不规则图形。理由（他的原话：「做成明显的星座会更好，形状可以是不规则的」）：
      · 云团糊成一片，数不出「这层有 9 项」；星座有节点、有连线，簇数一眼可数。
@@ -523,7 +523,7 @@ const dotTex = (function(){
 })();
 
 const CONST_R = 0.40;                 // 星座半径（世界单位；臂宽约 0.09，所以它比臂粗一圈）
-/* ══ 星座 = 器官（2026-11-13 爀曦定的层级）══════════════════════════
+/* ══ 星座 = 器官（2026-11-13 开发者定的层级）══════════════════════════
    他的原话：「架构——器官——器官的状态展示，三个层级对应悬臂——星座——星球卫星，
    相机的视角不断放大，像一艘飞船越来越近。」
    所以：悬臂 = 架构（六层）· 星座 = **器官**（不是 status 里的指标条目）·
@@ -823,7 +823,7 @@ scene.add(new THREE.Points(sg, starMat));
 
 // ── 相机飞行（点击旋臂 → 推进到那条臂；双击 → 复位）──
 let camGoal = null;
-/* ★ 2026-11-13（爀曦定）：选中后**相机跟着悬臂转** —— 不是「飞过去停住」。
+/* ★ 2026-11-13（开发者定）：选中后**相机跟着悬臂转** —— 不是「飞过去停住」。
    星系整体在自转（gal.rotation.y = t*0.045），臂尖的世界坐标每帧都在变；
    所以这里只记 followKey，真正的位置在 frame() 里每帧重算 camGoal。
    收益是两件：① 视角不会「看着悬臂走开」；② 锚点在屏幕上落点稳定，
@@ -1391,7 +1391,7 @@ function updateNebulae(){
     const real = i < n;
     const on = (selIdx === arm) && real;
     const dim = (selIdx === -1) && real;
-    /* ★ 2026-11-13（爀曦：「辉光太重了」）：星云是加色混合的大 sprite，
+    /* ★ 2026-11-13（开发者：「辉光太重了」）：星云是加色混合的大 sprite，
        选中层时开到 1.0 会把整条臂糊成一片奶白，把星球和星座全吞掉。
        0.38 是「看得出这层在发光」与「还能读出结构」的临界。 */
     sp.userData.tOn = on ? 0.38 : (dim ? 0.10 : 0);
@@ -1496,7 +1496,7 @@ function renderRail(counts){
 
 
 /* ══ 面板里的迷你图表（2026-11-13）════════════════════════════════════
-   爀曦：「状态的展示尽可能是用图表」。3D 场景负责「在哪、多大」，图表负责「多少、趋势」。
+   开发者：「状态的展示尽可能是用图表」。3D 场景负责「在哪、多大」，图表负责「多少、趋势」。
    用 SVG 不用 canvas：它们要活在 DOM 流里跟着面板走，面板缩小时矢量也清楚。 */
 function chartRing(pct, label, color){
   const p = Math.max(0, Math.min(100, pct || 0));
@@ -1581,7 +1581,10 @@ function renderPanel(){
       h += kv("索引缓存", O.cacheMB + " MB");
       h += kv("进程内存", O.memMB + " MB（heap " + O.heapMB + " MB）");
       h += kv("已运行", Math.round(O.uptimeSec / 60) + " 分钟 · node " + O.node);
-      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台") : "未连");
+      const bridgeHosts = (O.control && Array.isArray(O.control.hosts) && O.control.hosts.length)
+        ? "（" + O.control.hosts.map(function(x){ return String(x.host || "?").replace(/[&<>"']/g, ""); }).join(" · ") + "）"
+        : "";
+      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台" + bridgeHosts) : "未连");
       h += kv("模型", String(O.model || "—") + (O.llmUsable ? " · 可用" : " · 不可用"));
       h += kv("人格层", O.persona.used + " / " + O.persona.budget + " B" + (O.persona.dropped && O.persona.dropped.length ? " · 丢 " + O.persona.dropped.length : ""));
       h += kv("事件引擎", O.events.rules + " 条规则 · " + O.events.ticks + " 次心跳");
@@ -1727,7 +1730,7 @@ function updateMoonLabels(){
 }
 
 
-/* ══ 器官子环（2026-11-13 爀曦定：接入 /api/organs）══════════════════
+/* ══ 器官子环（2026-11-13 开发者定：接入 /api/organs）══════════════════
    星球外再挂一圈（比卫星更外层、更小）：每个点 = 一个器官，
    颜色按它的 level（ok / 其它），标签是「器官名 · 当前值」。
    为什么和卫星分开：卫星是「这一条读数的字段」，器官是「这个进程在跑什么」——

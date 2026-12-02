@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import fs from 'node:fs'
 
-const CORDIS = 'D:/AI/dsh/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
+const CORDIS = '<DshHome>/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
 const target = process.argv[2]
 const { Context } = await import(pathToFileURL(CORDIS).href)
 
@@ -55,7 +55,7 @@ for (const p of ['/agent-soul/stop', '/agent-soul/restart']) {
   out.results[p] = { registered: routes.has(p), invoked: false, note: '故意不调：会真杀 AgentSoul.exe' }
 }
 
-const receiptPath = 'D:/AI/dsh/home/plugins-data/agent-soul-bridge/apply.json'
+const receiptPath = '<DshHome>/home/plugins-data/agent-soul-bridge/apply.json'
 try { out.receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) } catch (e) { out.receipt = null }
 
 console.log(JSON.stringify(out, null, 2))

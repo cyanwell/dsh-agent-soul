@@ -43,7 +43,7 @@ const IMPORTER = path.join(HERE, 'echo-index-import.mjs');
 const FIXTURE_CORPUS = path.join(HERE, 'fixtures', 'echo-index-import', 'corpus');
 const FIXTURE_FILES = ['manifest.json', 'words.jsonl', 'summaries.jsonl'];
 // 本机 DSH 自带的 process.execPath 不是纯 node，子进程必须用绝对路径起。
-const FALLBACK_NODE = 'C:/Users/pc/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
+const FALLBACK_NODE = '<USER_HOME>/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
 const TMP_BASE = path.resolve(os.tmpdir());
 const ROOT = fs.mkdtempSync(path.join(TMP_BASE, 'echo-v9-v10-selftest-'));
 

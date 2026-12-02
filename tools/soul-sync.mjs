@@ -23,7 +23,7 @@ export async function main(argv = [], deps = {}) {
   const config = deps.config || configModule.loadConfig();
   const fs = deps.fs || fsModule.default;
   const store = deps.store || new storeModule.SessionStore(config.dataDir);
-  const sourceRoot = val('src', 'D:/AI/dsh/home/sessions');
+  const sourceRoot = val('src', '<DshHome>/home/sessions');
   const statePath = path.join(config.dataDir, 'sync-state.json');
   const runtime = createSyncRuntime({ store, sourceRoot, statePath, fs, path, reader: deps.reader || { read: readerModule.readDshSession, readAsync: readerModule.readDshSessionAsync, readTail: readerModule.readDshSessionTail, toFrames: readerModule.toFrames }, clock: deps.clock || { now: () => Date.now(), parse: (v) => Date.parse(v), create: (v) => v === undefined ? new Date() : new Date(v) }, logger: deps.logger || console, dryRun: flag('dry'), since: val('since', null), watch: flag('watch'), setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout });
   const logger = deps.logger || console;

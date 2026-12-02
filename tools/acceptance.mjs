@@ -253,7 +253,7 @@ function printTodo(todo) {
 async function criterion1() {
   const reads = [];
   const todo = [];
-  const dshHome = process.env.DSH_HOME || 'D:\\AI\\dsh\\home';
+  const dshHome = process.env.DSH_HOME || '<DshHome>\\home';
   const hub = path.join(dshHome, 'mcp-hub');
   const serversFile = path.join(hub, 'servers.json');
   const traceFile = path.join(hub, '_apply-trace.log');
@@ -418,7 +418,7 @@ async function criterion1() {
         + ' 个 server、' + ((rt.data.stats && rt.data.stats.tools) != null ? rt.data.stats.tools : '?')
         + ' 个工具，里面一个 soul_* 都没有；而配置文件里写着 ' + list.length + ' 条，agent-soul 就在其中。'
         + '差的就是这一次重启 —— 配置是启动时读的，进程里没有「重新加载」的对外端点。';
-      todo.push('爀曦：重启 DSH。这一步只有你能做，重启会掐掉当前会话（先把这个脚本跑出来的东西存下来）。');
+      todo.push('开发者：重启 DSH。这一步只有你能做，重启会掐掉当前会话（先把这个脚本跑出来的东西存下来）。');
       todo.push('重启后在任一会话里看工具列表：应出现 soul_index / soul_recall / soul_persona 等 soul_* 工具。');
       todo.push('然后让它调一次 soul_index（session 叫 dsh-test-001，内容随便写），再跑一次 node tools/acceptance.mjs。');
     } else if (rt.ok && soulTools.length > 0 && hostWrites.length === 0) {
@@ -463,7 +463,7 @@ async function criterion1() {
         why = '连不上运行中的 DSH，但 trace 说最后一次加载在 ' + fmtTime(traceLoad.at)
           + '（servers=' + traceLoad.servers + '），而配置是 ' + fmtTime(serversMtime) + ' 才写的。'
           + '也就是说：改完配置之后，DSH 还没重新读过它。';
-        todo.push('爀曦：重启 DSH（这一步只有你能做）。');
+        todo.push('开发者：重启 DSH（这一步只有你能做）。');
         todo.push('重启后重跑本脚本 —— 它会直接去运行中的 DSH 查工具清单。');
       } else if (traceSaysLoaded) {
         headline = '配置看起来已被加载，但连不上运行中的 DSH，无法确认调用';
@@ -945,7 +945,7 @@ function scanDshRefs(dir) {
       while ((m = re.exec(text))) {
         if (/dsh/i.test(m[1])) hits.push(path.relative(ROOT, p) + ' → import ' + m[1]);
       }
-      if (/D:[\\/]+AI[\\/]+dsh/i.test(text)) hits.push(path.relative(ROOT, p) + ' → 硬编码 D:\\AI\\dsh');
+      if (/D:[\\/]+AI[\\/]+dsh/i.test(text)) hits.push(path.relative(ROOT, p) + ' → 硬编码 <DshHome>');
     }
   };
   walk(dir);

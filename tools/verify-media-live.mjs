@@ -5,7 +5,7 @@
 //   record 段要 base64、image 段要 file 路径、语音不能带引用。
 //   任何一条格式不对，网关会回 retcode != 0，而 v4 的 respond 只记 failed 就完了。
 //
-// ★ 发到**私聊**（private:1901372960），不发群 —— 群里可能有别人，
+// ★ 发到**私聊**（private:10000001），不发群 —— 群里可能有别人，
 //   测试消息不该打扰他们。私聊只有主人一个人。
 // ============================================================================
 import fs from 'node:fs'
@@ -14,7 +14,7 @@ import { createStickerLib } from '../src/events/stickers.mjs'
 import { createTts } from '../src/voice/tts.mjs'
 import { toMessages } from '../src/events/format.mjs'
 
-const cfg = JSON.parse(fs.readFileSync('D:/AI/SnowLuma/config/onebot_3937956599.json', 'utf8'))
+const cfg = JSON.parse(fs.readFileSync((process.env.SOUL_ONEBOT_CONFIG || 'onebot.json'), 'utf8'))
 const http = cfg.networks.httpServers[0]
 const token = String(http.accessToken || '')
 const base = 'http://127.0.0.1:' + http.port
@@ -25,10 +25,10 @@ const outbox = createOutbox({ mode: 'onebot-http', baseUrl: base, tokenEnv: '', 
 process.env.__V4_TEST_TOKEN = token
 const ob = createOutbox({ mode: 'onebot-http', baseUrl: base, tokenEnv: '__V4_TEST_TOKEN', timeoutMs: 15000 })
 
-const stickers = createStickerLib({ root: 'D:/AI/dsh/home/plugins-data/aurabot/stickers', log: (m) => console.log(m) })
-const tts = createTts({ outDir: 'D:/AI/agent-soul/data/voice-cache', log: (m) => console.log(m) })
+const stickers = createStickerLib({ root: '<DshHome>/home/plugins-data/aurabot/stickers', log: (m) => console.log(m) })
+const tts = createTts({ outDir: '<RepoRoot>/data/voice-cache', log: (m) => console.log(m) })
 
-const CHAT = 'private:1901372960'
+const CHAT = 'private:10000001'
 let pass = 0, fail = 0
 const ok = (n, c, d) => { if (c) { pass++; console.log('  ✓ ' + n + (d ? '  ' + d : '')) } else { fail++; console.log('  ✗ ' + n + (d ? '  ' + d : '')) } }
 

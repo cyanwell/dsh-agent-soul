@@ -128,7 +128,7 @@ export async function lifecycleChecks (ok) {
             onebot: {
               wsUrl: mock.wsUrl,
               tokenEnv: 'MOCK_OB_TOKEN',
-              allow: { all: false, chats: ['group:661580035'], private: [] },
+              allow: { all: false, chats: ['group:90000001'], private: [] },
               maxReconnect: 2,
               backoffMs: [100, 200],
             },
@@ -154,7 +154,7 @@ export async function lifecycleChecks (ok) {
         ing0 && ing0.authority && ing0.authority.soleWriter === 'agent-soul-core' && ing0.authority.dir === path.join(dataDir, 'events'),
         ing0 && ing0.authority ? ing0.authority.dir : '')
 
-      mock.push({ message_type: 'group', group_id: 661580035, user_id: 20001, message_id: 7001, message: [{ type: 'text', data: { text: 'lifecycle' } }] })
+      mock.push({ message_type: 'group', group_id: 90000001, user_id: 20001, message_id: 7001, message: [{ type: 'text', data: { text: 'lifecycle' } }] })
       const ledger = path.join(dataDir, 'events', 'envelopes.jsonl')
       const wrote = await waitFor(() => countLines(ledger) >= 1, 8000)
       ok('事件落进 <dataDir>/events/envelopes.jsonl', wrote, 'lines=' + countLines(ledger))

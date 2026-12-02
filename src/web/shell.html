@@ -74,7 +74,7 @@ body{margin:0;height:100%;background:transparent;color:var(--ink);font:13.5px/1.
 .m .bd{line-height:1.75}
 :focus-visible{outline:2px solid var(--as-pend);outline-offset:2px}
 
-/* ── 右侧「它此刻在干什么」（2026-11-11 爀曦要的那块） ──
+/* ── 右侧「它此刻在干什么」（2026-11-11 开发者要的那块） ──
    三样自上而下：待回答 → 工具时间线 → 状态。
    判据：这一栏回答的是「它现在在动吗」，所以时间线占最大、状态压到底。 */
 #aside{flex:0 0 296px;background:var(--as-nav);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;overflow:hidden}
@@ -126,7 +126,7 @@ body{margin:0;height:100%;background:transparent;color:var(--ink);font:13.5px/1.
     <button id="btnCfg">设置</button>
   </div>
   <div id="navline">
-    <!-- ★ 2026-11-11 修（爀曦报的）：点「概览」会闪回对话界面。
+    <!-- ★ 2026-11-11 修（开发者报的）：点「概览」会闪回对话界面。
          真因：首页改成对话页后 `/` 不再是概览，而这行还写着 href='/' ——
          点它等于重新打开自己。概览现在在 /dashboard。
          ★ 同时把「对话」改名「调度LLM」（他的原话）：这一页的正身是调度单元，不是聊天框。 -->
@@ -173,7 +173,7 @@ function el(tag,cls,text){var d=document.createElement(tag);if(cls)d.className=c
 function api(path,opt){return fetch(path,opt).then(function(r){return r.json()})}
 function setStat(){var h=S.health||{};$("stat").textContent=(h.llmReady?"模型 "+h.model:"未配 key")+" · 工具 "+(h.tools||[]).length+" 个";}
 function loadSessions(){return api("/api/sessions").then(function(j){
-  // ★★ 2026-11-11（爀曦 12:39 截图指出）：**对话界面只列 v4 自己的会话**（id 以 s_ 开头）。
+  // ★★ 2026-11-11（开发者 12:39 截图指出）：**对话界面只列 v4 自己的会话**（id 以 s_ 开头）。
   //   DSH 迁移过来的那一千多个是**记忆源**，不是对话目标 —— 点开它们会把整段 DSH 原文
   //   （含 system prompt、文件策略那些）解压出来：既慢，又根本不是这个界面该干的事。
   //   他截图里那屏「Current DSH file policy: danger-full-access / You are the Team Lead」就是它。
@@ -194,10 +194,10 @@ function loadSessions(){return api("/api/sessions").then(function(j){
   shown.forEach(function(s){var d=el("div","it"+(s.id===S.sid?" on":""));var t=s.cwd||"";t=t.split(/[\\/]/).pop()||t;
   d.textContent=new Date(s.createdAt).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})+"  "+t;
   d.onclick=function(){openSession(s.id)};box.appendChild(d)});});}
-// ── 右侧栏（2026-11-11 爀曦要的「它此刻在干什么」）──
+// ── 右侧栏（2026-11-11 开发者要的「它此刻在干什么」）──
 //   ★ 时间线只留最近 60 条：一轮密集调用能刷出上百条，DOM 会先撑不住。
 //   ★ 全部走轻量口（/api/vitals、/api/questions），不碰 /api/overview —— 那个要建索引。
-// ★ 2026-11-11（爀曦要的）：时间线要能**回填历史**，不只是记「本页打开之后」。
+// ★ 2026-11-11（开发者要的）：时间线要能**回填历史**，不只是记「本页打开之后」。
 //   所以拆成两半：traceNode 只造一个节点（纯函数，不碰 DOM 位置），
 //   trace 负责追加，renderTrace 负责整批重画（打开会话时用）。
 function traceNode(kind,name,text,when){
@@ -252,7 +252,7 @@ function answerQ(id,text,node){
     .then(function(r){return r.json()}).then(function(j){if(!j.ok)throw new Error(j.error||'没写进去');loadQuestions();})
     .catch(function(err){for(var i=0;i<bs.length;i++)bs[i].disabled=false;alert('没送出去：'+err.message);});
 }
-// ★ 2026-11-11（爀曦要的展开界面）：右栏只有 180px 高，装不下以后越来越多的决策事件。
+// ★ 2026-11-11（开发者要的展开界面）：右栏只有 180px 高，装不下以后越来越多的决策事件。
 //   点标题 → 二级界面，列出**全部** open（按 block 优先、再按时间）+ 最近已回答。
 //   ★ 为什么不复用右栏那张卡：那卡是为「一眼扫到」设计的（窄、省），
 //     展开态要看的是「详情 + 选项 + 为什么问」，两套密度，硬合并只能二选一。

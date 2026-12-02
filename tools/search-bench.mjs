@@ -1,5 +1,5 @@
 import { SessionStore } from '../src/session/store.mjs';
-const s = new SessionStore('D:/AI/agent-soul/data');
+const s = new SessionStore('<RepoRoot>/data');
 const t0 = Date.now();
 s.buildIndex();
 console.log('★ 建索引: ' + (Date.now() - t0) + 'ms，' + s.ix.size + ' 个会话，' + (process.memoryUsage().heapUsed / 1048576).toFixed(0) + 'MB 堆');

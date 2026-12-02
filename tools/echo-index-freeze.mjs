@@ -9,7 +9,7 @@
 // Usage:
 //   node tools/echo-index-freeze.mjs --source-root <root> --out <dir> --expected-sha256 <hex>
 //
-// --source-root must be exactly the allowed root (D:/AI/memory/hub/index); --out must be a
+// --source-root must be exactly the allowed root (<MemoryDir>/hub/index); --out must be a
 // directory inside os.tmpdir() that is absent or empty; --expected-sha256 is the SHA256 of
 // the source files.jsonl and must match byte-for-byte before anything is copied.
 // Output: <out>/manifest.json (source-relative paths only) + copied .jsonl bytes.
@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
-export const ALLOWED_SOURCE_ROOT = 'D:/AI/memory/hub/index';
+export const ALLOWED_SOURCE_ROOT = '<MemoryDir>/hub/index';
 export const FORMAT = 'echo-index-freeze/v1';
 export const GLOBAL_FILES = [
   { rel: 'files.jsonl', role: 'files' },

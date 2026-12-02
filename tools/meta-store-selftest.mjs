@@ -14,7 +14,7 @@
 // 都必须以本次 tempRoot 开头。
 //
 // 跑法（必须用 DSH 自带的 Node 24，见 servers.json 里 agent-soul 那条 node）：
-//   & "C:\Users\pc\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe" tools/meta-store-selftest.mjs
+//   & "<USER_HOME>\AppData\Local\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe" tools/meta-store-selftest.mjs
 
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, existsSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -124,8 +124,8 @@ function dbPath(name) {
   return p;
 }
 
-const DSH_ROOT = 'D:/AI/dsh/home/sessions';
-const V4_ROOT = 'D:/AI/dsh/home/storages/v4-mirror';
+const DSH_ROOT = '<DshHome>/home/sessions';
+const V4_ROOT = '<DshHome>/home/storages/v4-mirror';
 
 function dshSource(overrides) {
   return Object.assign({
@@ -1046,8 +1046,8 @@ test('T29 D2: ingest refuses a frame outside source.rawPath and writes no table 
   });
   // 反斜杠根下的合法帧不受影响：判定看的是相对关系，不是分隔符。
   const ok = store.ingest(frameRecord({
-    source: dshSource({ rawPath: 'D:\\AI\\dsh\\home\\sessions' }),
-    rawPath: 'D:\\AI\\dsh\\home\\sessions\\session-aaa\\frames.jsonl',
+    source: dshSource({ rawPath: '<DshHome>\\home\\sessions' }),
+    rawPath: '<DshHome>\\home\\sessions\\session-aaa\\frames.jsonl',
     text: 'inside',
   }));
   assert(ok.status === 'inserted', 'frame under a backslash root is accepted');

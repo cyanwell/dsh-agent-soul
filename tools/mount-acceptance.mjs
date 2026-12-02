@@ -28,7 +28,7 @@ import { spawn } from 'node:child_process';
 const args = process.argv.slice(2);
 const hi = args.indexOf('--host');
 const SERVERS = hi >= 0 ? args[hi + 1]
-  : path.join(process.env.DSH_HOME || 'D:/AI/dsh/home', 'mcp-hub', 'servers.json');
+  : path.join(process.env.DSH_HOME || '<DshHome>/home', 'mcp-hub', 'servers.json');
 
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 if (!fs.existsSync(SERVERS)) fail('找不到 ' + SERVERS + '（用 --host 指定）');

@@ -1,7 +1,7 @@
 import { SessionStore } from '../src/session/store.mjs';
 const round = process.argv[2] || '1';
 const t0 = Date.now();
-const s = new SessionStore('D:/AI/agent-soul/data');
+const s = new SessionStore('<RepoRoot>/data');
 s.buildIndex();
 console.log('第' + round + '次: 建索引 ' + (Date.now() - t0) + 'ms  会话 ' + s.ix.size + '  复用行 ' + (s.ixReused||0) + '  重读会话 ' + (s.ixReindexed||0));
 const t1 = Date.now();

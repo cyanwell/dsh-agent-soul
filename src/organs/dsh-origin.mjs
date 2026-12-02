@@ -13,7 +13,7 @@
 //   ① integrations.heartbeatUrl / dshBaseUrl —— 人显式配的，**最高优先**：配了就一次日志都不读；
 //   ② 最新 DSH 启动日志（<DSH_HOME>/guard/logs/server-*.out.log，按 mtime 取最新那一个；
 //      它是空文件 = 这次启动还没准备好，**不回头读旧的**）；
-//   ③ 心跳插件自己写下的 dsh-origin.txt（dsh-yanqing-heartbeat/index.js 启动时写，内容是它自己的 origin）。
+//   ③ 心跳插件自己写下的 dsh-origin.txt（dsh-soul-heartbeat/index.js 启动时写，内容是它自己的 origin）。
 //   ★ ②③ 都是「同一种记录」：谁最后写谁代表最近一次启动，所以按 mtime 取最新**有效**记录。
 //     ②是按验收要求的主路径；③是补充 —— 本机实测 DSH 未必由那个写日志的脚本启动
 //     （当前实例就不写 server-*.out.log），只认②会让这个功能在这台机器上永远发现不到。
@@ -44,7 +44,7 @@ export { dshLogDirOf, dshOriginFileOf };
 export const ENDPOINT_SOURCE = Object.freeze({
   CONFIGURED: 'configured',        // integrations.heartbeatUrl / dshBaseUrl
   LOG: 'dsh-log',                  // <DSH_HOME>/guard/logs/server-*.out.log
-  ORIGIN_FILE: 'dsh-origin-file',  // dsh-yanqing-heartbeat/dsh-origin.txt
+  ORIGIN_FILE: 'dsh-origin-file',  // dsh-soul-heartbeat/dsh-origin.txt
   HOST_META: 'host-meta',          // ★ 2026-11-13：宿主自己在 hello 里报的地址（最准）
   NONE: 'none',                    // 发现不到（fail-closed）
 });
@@ -257,7 +257,7 @@ export function resolveHeartbeatEndpoint(cfg, opts) {
     return { ok: true, source: ENDPOINT_SOURCE.CONFIGURED, url: u.url, origin: originOfUrl(u.url), file: null, atMs: null, why: null };
   }
 
-  // ★★★ 2026-11-13（爀曦定）：**宿主自报的地址优先于一切自动发现**。
+  // ★★★ 2026-11-13（开发者定）：**宿主自报的地址优先于一切自动发现**。
   //   理由：桥接插件就住在 DSH 进程里，它报的就是自己 —— 端口哪天变了它自己知道。
   //   日志文件（②）和 dsh-origin.txt（③）都是「别人记的」，会过期；这条不会。
   //   它排在显式配置之后：人配的那个永远是手刹。

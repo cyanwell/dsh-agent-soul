@@ -69,7 +69,7 @@ function makeSource(sid, text, log) {
     files: [{
       file: log, key: 'synth-key-' + sid, nextByte: 64, ws: WS, sid,
       nSum: 1, nWord: 1,
-      sumOut: 'D:/AI/memory/hub/index/sum.jsonl', wordOut: 'D:/AI/memory/hub/index/word.jsonl',
+      sumOut: '<MemoryDir>/hub/index/sum.jsonl', wordOut: '<MemoryDir>/hub/index/word.jsonl',
     }],
     words: [{
       t: T0, session: sid, ws: WS, seq: 1, turn: null, log,
@@ -88,7 +88,7 @@ let snapSeq = 0;
 function writeSnapshot(name) {
   const p = path.join(ROOT, (name || ('snap-' + (++snapSeq))) + '.json');
   const sid = 'session-' + (name || ('snap' + snapSeq)).replace(/[^A-Za-z0-9._-]/g, '-');
-  fs.writeFileSync(p, JSON.stringify({ sources: [makeSource(sid, 'synthetic body', 'D:/AI/memory/hub/index/sessions/' + sid + '.v4.zst')] }) + '\n', { flag: 'wx' });
+  fs.writeFileSync(p, JSON.stringify({ sources: [makeSource(sid, 'synthetic body', '<MemoryDir>/hub/index/sessions/' + sid + '.v4.zst')] }) + '\n', { flag: 'wx' });
   return p;
 }
 // 备份回执：字段**恰好**六个（与 keeper 的 BACKUP_RECEIPT_FIELDS 同源）
@@ -174,7 +174,7 @@ check('production: a TEMP database standing in for production imports, and the j
 
 check('production dangling refs: strict default refuses before commit, explicit opt-in imports refs and records counts without identity or text', () => {
   const strict = scene('prod-dangling-strict');
-  const strictSource = makeSource('fixture-strict-dangling', 'strict body', 'D:/AI/memory/hub/index/sessions/strict-dangling.v4.zst');
+  const strictSource = makeSource('fixture-strict-dangling', 'strict body', '<MemoryDir>/hub/index/sessions/strict-dangling.v4.zst');
   strictSource.files[0].sid = strictSource.sid;
   strictSource.summaries[0].srcSeqs = [1, 2, 1];
   const strictSnapshot = path.join(ROOT, 'prod-dangling-strict-input.json');
@@ -197,7 +197,7 @@ check('production dangling refs: strict default refuses before commit, explicit 
   assert.equal(sha(fs.readFileSync(strict.db)), before);
 
   const enabled = scene('prod-dangling-enabled');
-  const enabledSource = makeSource('fixture-enabled-dangling', 'enabled body', 'D:/AI/memory/hub/index/sessions/enabled-dangling.v4.zst');
+  const enabledSource = makeSource('fixture-enabled-dangling', 'enabled body', '<MemoryDir>/hub/index/sessions/enabled-dangling.v4.zst');
   enabledSource.summaries[0].srcSeqs = [1, 2, 1];
   const enabledSnapshot = path.join(ROOT, 'prod-dangling-enabled-input.json');
   fs.writeFileSync(enabledSnapshot, JSON.stringify({ sources: [enabledSource] }) + '\n', { flag: 'wx' });
@@ -360,7 +360,7 @@ check('BACKUP_STALE: a receipt older than 24 hours — or stamped in the future 
 });
 
 // ── ⑫ CLI ─────────────────────────────────────────────────────────────────
-const NODE_BIN = process.env.ECHO_NODE_BIN || 'C:/Users/pc/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
+const NODE_BIN = process.env.ECHO_NODE_BIN || process.execPath;
 check('CLI: --production gates are enforced through argv (exit 3), and a full production argv run exits 0', () => {
   assert.equal(fs.existsSync(NODE_BIN), true, 'no usable node binary at ' + NODE_BIN + ' — this is a FAILURE, not a skip');
   const KEEPER = path.join(HERE, 'echo-index-source-snapshot-import.mjs');
@@ -381,7 +381,7 @@ check('CLI: --production gates are enforced through argv (exit 3), and a full pr
   assert.equal(JSON.parse(rDanglingTemp.stderr.trim().split('\n').pop()).code, 'USAGE_UNKNOWN_FLAG');
   // ④ 完整 production flags, but no dangling opt-in: strict default must still refuse.
   const strictSnap = path.join(ROOT, 'cli-strict-dangling.json');
-  const strictSource = makeSource('fixture-cli-strict', 'strict text', 'D:/AI/memory/hub/index/sessions/strict.v4.zst');
+  const strictSource = makeSource('fixture-cli-strict', 'strict text', '<MemoryDir>/hub/index/sessions/strict.v4.zst');
   strictSource.files[0].sid = strictSource.sid;
   strictSource.summaries[0].srcSeqs = [1, 2];
   fs.writeFileSync(strictSnap, JSON.stringify({ sources: [strictSource] }) + '\n', { flag: 'wx' });
@@ -397,7 +397,7 @@ check('CLI: --production gates are enforced through argv (exit 3), and a full pr
   assert.equal(strictJournal[1].counts.srcSeqDangling, 1);
   // ⑤ production opt-in builds/imports into TEMP DB and records counts, preserving the refs.
   const optSnap = path.join(ROOT, 'cli-opt-in-input.json');
-  const optSource = makeSource('fixture-cli-opt-in', 'opt text', 'D:/AI/memory/hub/index/sessions/opt.v4.zst');
+  const optSource = makeSource('fixture-cli-opt-in', 'opt text', '<MemoryDir>/hub/index/sessions/opt.v4.zst');
   optSource.files[0].sid = optSource.sid;
   optSource.summaries[0].srcSeqs = [1, 2, 1];
   fs.writeFileSync(optSnap, JSON.stringify({ sources: [optSource] }) + '\n', { flag: 'wx' });

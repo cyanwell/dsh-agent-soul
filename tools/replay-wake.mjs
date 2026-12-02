@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { createEventWaker } from '../src/events/wake.mjs'
 
-const dir = 'C:/Users/pc/Desktop/deepseek harness/agent soul/data/events'
+const dir = '<AgentSoulInstallDir>/data/events'
 const envelopes = fs.readFileSync(dir + '/envelopes.jsonl', 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
 const events = fs.readFileSync(dir + '/events.jsonl', 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
 

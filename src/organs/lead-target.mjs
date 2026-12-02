@@ -3,13 +3,13 @@
 // lead target uses the MetaStore's authoritative latest live lead. JSONL remains
 // an explicitly degraded compatibility path when SQL is unavailable.
 //
-// 三条语义（2026-11-11 爀曦定）：
+// 三条语义（2026-11-11 开发者定）：
 //   ① targetSession **留空** → 动态跟随当前 lead；交接后**下一次 tick 就用新 id**（不缓存旧 id 当目标）；
 //   ② targetSession **显式填写** → 固定覆盖（不请求心跳，也不因心跳读不到而失效）；
 //   ③ 心跳不可用 / primaryFound=false / sessionId 缺失 / 候选歧义 / 上次解析过期 → **fail-closed（不动）**。
 //
 // ★ 这里**没有计时器**：不新增第二套倒计时，只在别人（自主 tick）问的时候读一次。
-//   心跳该不该动、还剩多久，仍由 dsh-yanqing-heartbeat 自己回答（runtime-status.mjs 显示它）。
+//   心跳该不该动、还剩多久，仍由 dsh-soul-heartbeat 自己回答（runtime-status.mjs 显示它）。
 //
 // ── 「到哪问心跳」（2026-11-11 · 地址自动发现）────────────────────────
 //   DSH 每次重启换端口（59174 → 57099 → 56207 → 49394）。所以地址是这样定的：
@@ -76,7 +76,7 @@ export function resolveTargetFromHeartbeatPayload(payload, opts) {
   if (!id) {
     return {
       ...base, ok: false,
-      why: '心跳响应里没有 primarySessionId（旧版 dsh-yanqing-heartbeat？它只回 primaryFound，'
+      why: '心跳响应里没有 primarySessionId（旧版 dsh-soul-heartbeat？它只回 primaryFound，'
         + '解析不出该投给谁）—— 需要升级心跳插件' + note,
     };
   }

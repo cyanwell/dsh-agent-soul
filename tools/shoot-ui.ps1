@@ -1,8 +1,8 @@
 # 一键拍三页（子 agent 改完视觉后用它验收）
-# 用法：powershell -NoProfile -File D:\AI\agent-soul\tools\shoot-ui.ps1
+# 用法：powershell -NoProfile -File <RepoRoot>\tools\shoot-ui.ps1
 $ErrorActionPreference = 'SilentlyContinue'
 $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-$out  = 'D:\AI\agent-soul\_verify\ui-sub'
+$out  = '<RepoRoot>\_verify\ui-sub'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $tmp  = Join-Path $env:TEMP ('shoot-' + (Get-Date -Format 'HHmmss'))
 

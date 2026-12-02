@@ -225,9 +225,9 @@ check('happy: the same input produces the same bytes (no timestamp in the output
 // ── ② 落点守卫 ──────────────────────────────────────────────────────────────
 check('OUT_FORBIDDEN_ROOT: agent-soul and memory roots are refused for both --out and --out-dir', () => {
   const d = outDir('forbidden');
-  expectCode(() => P.produceImportInput({ snapshotDir: happy.dir, outDir: 'D:/AI/agent-soul/tools', out: 'D:/AI/agent-soul/tools/never.json' }), 'OUT_FORBIDDEN_ROOT');
-  expectCode(() => P.produceImportInput({ snapshotDir: happy.dir, outDir: 'D:/AI/memory/hub', out: 'D:/AI/memory/hub/never.json' }), 'OUT_FORBIDDEN_ROOT');
-  assert.equal(fs.existsSync('D:/AI/agent-soul/tools/never.json'), false);
+  expectCode(() => P.produceImportInput({ snapshotDir: happy.dir, outDir: '<RepoRoot>/tools', out: '<RepoRoot>/tools/never.json' }), 'OUT_FORBIDDEN_ROOT');
+  expectCode(() => P.produceImportInput({ snapshotDir: happy.dir, outDir: '<MemoryDir>/hub', out: '<MemoryDir>/hub/never.json' }), 'OUT_FORBIDDEN_ROOT');
+  assert.equal(fs.existsSync('<RepoRoot>/tools/never.json'), false);
   // 阳性对照：TEMP 下的目录不拒
   const okOut = path.join(d, 'ok.json');
   assert.equal(P.produceImportInput({ snapshotDir: happy.dir, outDir: d, out: okOut }).ok, true);

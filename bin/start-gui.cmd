@@ -1,6 +1,7 @@
 @echo off
 chcp 65001 >nul
-set AGENT_SOUL_PORT=7310
-set "AGENT_SOUL_DATA=C:\Users\pc\Desktop\deepseek harness\agent soul\data"
-cd /d "D:\AI\agent-soul"
-"D:\AI\dsh\node.exe" src\index.mjs >> "data\gui.log" 2>&1
+if "%AGENT_SOUL_PORT%"=="" set AGENT_SOUL_PORT=7310
+if "%AGENT_SOUL_DATA%"=="" set "AGENT_SOUL_DATA=%~dp0..\data"
+cd /d "%~dp0.."
+if "%NODE_EXE%"=="" set "NODE_EXE=node"
+"%NODE_EXE%" src\index.mjs >> "%AGENT_SOUL_DATA%\gui.log" 2>&1

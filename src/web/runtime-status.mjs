@@ -266,7 +266,7 @@ export function parseMcpHubPayload(payload, atMs, url) {
 // ═══════════════════════════════════════════════════════════════════════
 // 三 · 心跳倒计时（DSH 侧）
 //
-// ★★ 唯一真源：DSH 的 dsh-yanqing-heartbeat 插件自己的 GET /heartbeat/auto。
+// ★★ 唯一真源：DSH 的 dsh-soul-heartbeat 插件自己的 GET /heartbeat/auto。
 //   那个接口回的是**它进程内的活计数器**：enabled / state / remainMs / totalMs /
 //   lastActivityAt / thresholdMs / autoRunsToday / maxRunsPerDay / autoLastError / primaryFound。
 //
@@ -543,7 +543,7 @@ export function createRuntimeStatusCollector(opts) {
     }
     // ★★★ 2026-11-13：**回落** —— DSH 心跳不通时用本进程的 autonomy 算。
     //
-    //   爀曦定的方向：「心跳插件集成到 v4 之后就禁用 DSH 侧的心跳插件」。
+    //   开发者定的方向：「心跳插件集成到 v4 之后就禁用 DSH 侧的心跳插件」。
     //   所以这一格不能只有「DSH 报什么」一种来源 —— 没有 DSH 也得能回答
     //   「现在离自主触发还有多久」。
     //

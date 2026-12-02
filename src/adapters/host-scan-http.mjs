@@ -4,7 +4,7 @@
 //   /api/huanqi/scan      → 扫 **v4 自己的** data/sessions（v4 跑过的回合）
 //   /api/huanqi/host-scan → 扫 **宿主（DSH）的** sessions（所有活跃会话）
 //
-// ★★ 爀曦 2026-11-13：「活跃会话是最近在活跃的，超过 3 天静息的不纳入扫描。」
+// ★★ 开发者 2026-11-13：「活跃会话是最近在活跃的，超过 3 天静息的不纳入扫描。」
 //   实测：3 天内 229 个（全量 930 个）—— 扫 229 个只要 10.8 秒。
 import { scanActiveHostSessions, listActiveHostSessions } from './host-sessions.mjs'
 

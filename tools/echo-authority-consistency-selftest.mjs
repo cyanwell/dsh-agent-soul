@@ -44,7 +44,7 @@ function snapshotFixture(){
  const sp=assertTempTarget(path.join(dir,'snapshot.json'),'snapshot');const jp=assertTempTarget(path.join(dir,'snapshot-journal.jsonl'),'snapshot journal');fs.writeFileSync(sp,JSON.stringify(snapshot)+'\n');return {sp,jp,sid};
 }
 try{
- check('first action asserts every planned write under os.tmpdir',()=>{for(const p of [ROOT,DB,SOURCE,path.join(ROOT,'same-stat.jsonl')])assertTempTarget(p,'planned write');assert.throws(()=>assertTempTarget('D:/AI/agent-soul/data/meta.sqlite','forbidden example'));return{root:ROOT,db:DB,temp:TEMP};});
+ check('first action asserts every planned write under os.tmpdir',()=>{for(const p of [ROOT,DB,SOURCE,path.join(ROOT,'same-stat.jsonl')])assertTempTarget(p,'planned write');assert.throws(()=>assertTempTarget('<RepoRoot>/data/meta.sqlite','forbidden example'));return{root:ROOT,db:DB,temp:TEMP};});
  assertTempTarget(SOURCE,'fixture copy');fs.cpSync(FIXTURE,SOURCE,{recursive:true});
  store=openMetaStore({path:DB,mode:'readwrite'});store.migrate();store.close();store=null;
  const receipt1=importGen(1);check('real importer commits generation 1 in synthetic DB',()=>{assert.equal(receipt1.code,'IMPORTED');assert.equal(receipt1.generation,1);return receipt1.generation;});

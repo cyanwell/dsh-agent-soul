@@ -15,7 +15,7 @@ const PORT = process.env.AGENT_SOUL_PORT || '7310';
 const BASE = 'http://127.0.0.1:' + PORT;
 const LOG = process.env.AGENT_SOUL_DATA
   ? path.join(process.env.AGENT_SOUL_DATA, 'data', 'shutdown.log')
-  : 'D:/AI/agent-soul/dist/AgentSoul/data/shutdown.log';
+  : '<RepoRoot>/dist/AgentSoul/data/shutdown.log';
 
 async function health(ms) {
   const ac = new AbortController();

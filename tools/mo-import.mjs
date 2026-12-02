@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // tools/mo-import.mjs —— 把 02-墨.jsonl 导进 SQLite 的 mo_ledger（带批次溯源）
 //
-// 口径（爀曦 2026-11-17 定）：墨以 SQLite 的 mo_ledger 为准；
+// 口径（开发者 2026-11-17 定）：墨以 SQLite 的 mo_ledger 为准；
 //   JSONL 继续是只追加的源文件（多写者天然安全），SQLite 是权威查询面。
 //
 // 契约（schema 触发器定的，不是我编的）：

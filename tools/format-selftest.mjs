@@ -7,9 +7,9 @@ const types = (segs) => segs.map((s) => s.type).join(',')
 
 // ① <at:QQ号> → 真 @（这是群里看到字面量的根因）
 {
-  const r = toSegments('<at:1901372960> 你好')
+  const r = toSegments('<at:10000001> 你好')
   ok('at 转段', r.ok && types(r.segments) === 'at,text', r)
-  ok('at 的 qq 对', r.segments[0].data.qq === '1901372960', r.segments[0])
+  ok('at 的 qq 对', r.segments[0].data.qq === '10000001', r.segments[0])
   // ★ 前导空格会被 trim 掉（QQ 消息开头有空格没意义）—— 断言要的是「文字还在」，
   //   不是「一个字节都没动」。2026-11-12 这条断言一开始写成带空格的，误报了一次。
   ok('at 后面的文字还在', r.segments[1].data.text === '你好', r.segments[1])
@@ -17,9 +17,9 @@ const types = (segs) => segs.map((s) => s.type).join(',')
 }
 // ② <at:名字> 转不了 → 保留原文 + 记进 missedAt（不能静默吃掉）
 {
-  const r = toSegments('<at:小绪> 在吗')
-  ok('名字形式保留原文', JSON.stringify(r.segments).includes('<at:小绪>'), r)
-  ok('名字形式报 missedAt', r.missedAt.length === 1 && r.missedAt[0] === '小绪', r.missedAt)
+  const r = toSegments('<at:成员甲> 在吗')
+  ok('名字形式保留原文', JSON.stringify(r.segments).includes('<at:成员甲>'), r)
+  ok('名字形式报 missedAt', r.missedAt.length === 1 && r.missedAt[0] === '成员甲', r.missedAt)
 }
 // ③ <reply:456> → 引用段
 {
@@ -110,7 +110,7 @@ const types = (segs) => segs.map((s) => s.type).join(',')
 }
 // ⑬ 真实场景：2026-11-12 03:51:04 那条的原文
 {
-  const real = '<at:1901372960> 闭环五步，我这边能看到的分两半：\n\n**第一半**是收和判。|||第二半才是投和回。'
+  const real = '<at:10000001> 闭环五步，我这边能看到的分两半：\n\n**第一半**是收和判。|||第二半才是投和回。'
   const r = toMessages(real)
   ok('真实文本能转', r.ok === true, r)
   ok('真实文本没有裸 at', !JSON.stringify(r.messages).includes('<at:'), r.messages)

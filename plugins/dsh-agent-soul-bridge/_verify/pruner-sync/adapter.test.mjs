@@ -2,12 +2,12 @@
  * pruner 薄适配 · 证据测试（2026-11-11）
  * =====================================
  * 跑法（桥目录）：
- *   node --import D:/AI/dsh-tools/dsh-yanqing-pruner/test/register.mjs \
+ *   node --import <DshTools>/dsh-plugin-pruner/test/register.mjs \
  *        --test _verify/pruner-sync/adapter.test.mjs
  *
  * 三层证据：
  *   ① 适配层自己的行为（解析/找会话/找 pruner/翻译回执）
- *   ② 用**真** dsh-yanqing-pruner 实例跑一遍，回执来自真实 surface 改写
+ *   ② 用**真** dsh-soul-pruner 实例跑一遍，回执来自真实 surface 改写
  *   ③ 把回执喂给 **v4 的真判官**（agent-soul/src/organs/cleanup.mjs 的
  *      normalizeCleanupRequest + judgeCleanupReceipt），看它认不认
  * 一切写盘指向临时目录；生产回执文件用 stat 前后不变证明没被碰。
@@ -21,9 +21,9 @@ import path from 'node:path'
 import DEFAULTS_HOLDER, { prunerRefusalMessage, describePrunerRequest, DEFAULTS } from '../../index.js'
 import { resolvePruner, runTargetedCleanup } from '../../pruner-adapter.mjs'
 
-const PRUNER_SRC = 'file:///D:/AI/dsh-tools/dsh-yanqing-pruner/index.js'
-const V4_CLEANUP = 'file:///D:/AI/agent-soul/src/organs/cleanup.mjs'
-const PROD_RCPT = 'D:/AI/yanqing-soul/30-状态/上下文修复回执.jsonl'
+const PRUNER_SRC = 'file:///<DshTools>/dsh-plugin-pruner/index.js'
+const V4_CLEANUP = 'file:///<RepoRoot>/src/organs/cleanup.mjs'
+const PROD_RCPT = '<SoulWorkspace>/30-状态/上下文修复回执.jsonl'
 const SID = 'session-bridge-0001'
 
 const prunerMod = await import(PRUNER_SRC)

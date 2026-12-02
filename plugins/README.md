@@ -32,8 +32,8 @@ dsh-tools/
 // <DSH_HOME>/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-agent-soul-bridge": "file:D:/AI/dsh-tools/dsh-agent-soul-bridge",
-    "dsh-mcp-hub": "file:D:/AI/dsh-tools/dsh-mcp-hub"
+    "dsh-agent-soul-bridge": "file:<DshHome>-tools/dsh-agent-soul-bridge",
+    "dsh-mcp-hub": "file:<DshHome>-tools/dsh-mcp-hub"
   },
   "dsh": {
     "profile": {

@@ -2,7 +2,7 @@
 
 - 设计日期：2026-11-19
 - 修复轮次：第十五轮
-- 工作区：D:/AI/dsh-tools/dsh-agent-soul-bridge
+- 工作区：<DshHome>-tools/dsh-agent-soul-bridge
 - 范围：仅 bridge 管理端点 status、start、stop、restart、probe
 - 保留：AgentSoul v4 Host caps、control WebSocket 协议、hello、exec/result 回执、state 上报、Host 调度及既有业务能力
 - 本轮状态：仅读审计、Cordis API 确认与设计落盘；未改源码、未调用管理端点、未启动/停止/重启 AgentSoul、未联网

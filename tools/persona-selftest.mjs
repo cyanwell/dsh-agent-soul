@@ -3,9 +3,9 @@ const ok = []; const bad = [];
 const push = (n, c, e) => (c ? ok : bad).push((c ? '✓ ' : '✗ ') + n + (e ? '  → ' + e : ''));
 
 const FILES = [
-  { path: 'D:/AI/memory/hub/SELF.md', tier: TIER.CORE, name: 'SELF' },
-  { path: 'D:/AI/dsh/home/AGENTS.md', tier: TIER.WORK, name: 'AGENTS全局' },
-  { path: 'D:/AI/yanqing-soul/AGENTS.md', tier: TIER.WORK, name: 'AGENTS工作区' },
+  { path: '<MemoryDir>/hub/SELF.md', tier: TIER.CORE, name: 'SELF' },
+  { path: '<DshHome>/home/AGENTS.md', tier: TIER.WORK, name: 'AGENTS全局' },
+  { path: '<SoulWorkspace>/AGENTS.md', tier: TIER.WORK, name: 'AGENTS工作区' },
   { path: 'D:/不存在的文件.md', tier: TIER.CONTEXT, name: '缺失的' },
 ];
 

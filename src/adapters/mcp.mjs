@@ -16,7 +16,7 @@
 //   ★ 一旦确认过主服务在线就锁死代理 —— 它中途挂掉也**不落回本机写**。
 //
 // 启动：node src/adapters/mcp.mjs
-// 宿主配置：command=<node 路径>, args=["D:/AI/agent-soul/src/adapters/mcp.mjs"]
+// 宿主配置：command=<node 路径>, args=["<RepoRoot>/src/adapters/mcp.mjs"]
 
 import { TOOLS, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
 import { StdioRouter, isWriteCall, degradedBlock, rejectedBlock, hubDownBlock } from './mcp-proxy.mjs';

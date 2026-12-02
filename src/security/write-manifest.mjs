@@ -213,7 +213,7 @@ export const MCP_WRITE_MANIFEST = {
   qq_slang_query: {
     kind: 'read',
     why: '★ 本地没有黑话文件可读：黑话库在 SnowLuma 进程内存里，只经桥接控制台 GET /api/socialV2/slang/query 暴露'
-      + '（已核：D:\\AI\\SnowLuma 下无 slang/memory 命名的状态文件）。所以它是「控制台读」而不是「文件读」；'
+      + '（已核：<OneBotGatewayRoot> 下无 slang/memory 命名的状态文件）。所以它是「控制台读」而不是「文件读」；'
       + '只 GET，不写，也不缓存到磁盘',
   },
   qq_memory_query: {

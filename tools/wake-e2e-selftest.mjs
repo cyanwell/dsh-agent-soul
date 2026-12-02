@@ -68,8 +68,8 @@ const env = (id, chatId, at, nick, text) => ({
 console.log('=== 一、整条链：两帧 → 一次 exec 对 ===')
 {
   const store = makeStore([
-    env('f1', 'group:661580035', t0, '张三', '在吗'),
-    env('f2', 'group:661580035', t0 + 1000, '李四', '在的'),
+    env('f1', 'group:90000001', t0, '张三', '在吗'),
+    env('f2', 'group:90000001', t0 + 1000, '李四', '在的'),
   ])
   const hub = fakeHub()
   const dispatch = createSessionDispatch({ hub })
@@ -89,7 +89,7 @@ console.log('=== 一、整条链：两帧 → 一次 exec 对 ===')
   eq('宿主收到两次 exec', hub.calls.length, 2, JSON.stringify(hub.calls.map((c) => c.action)))
   eq('第一次是 resolve', hub.calls[0] && hub.calls[0].action, 'resolve')
   eq('resolve 的 cap 是 session', hub.calls[0] && hub.calls[0].cap, 'session')
-  eq('resolve 带的是 chatId', hub.calls[0] && hub.calls[0].args.chatId, 'group:661580035')
+  eq('resolve 带的是 chatId', hub.calls[0] && hub.calls[0].args.chatId, 'group:90000001')
   eq('第二次是 followup', hub.calls[1] && hub.calls[1].action, 'followup')
   eq('followup 用 resolve 回来的 sessionId', hub.calls[1] && hub.calls[1].args.sessionId, 'session-0c90de16-48a6')
   eq('followup 的正文按帧顺序拼好', hub.calls[1] && hub.calls[1].args.text, '张三：在吗\n李四：在的')

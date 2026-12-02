@@ -42,7 +42,7 @@ function assertTempPath(target) {
 }
 assertTempPath(os.tmpdir());
 const ROOT = fs.mkdtempSync(assertTempPath(path.join(os.tmpdir(), 'mo-import-selftest-')));
-const PRODUCTION_LEDGER = 'D:/AI/yanqing-soul/02-墨.jsonl';
+const PRODUCTION_LEDGER = '<SoulWorkspace>/02-墨.jsonl';
 const PRODUCTION_META = path.resolve(HERE, '..', 'data', 'meta.sqlite');
 
 // 显式 fixture 身份：live = 本机写入的 lead；historical = 从旧账本导入的 lead。
@@ -449,7 +449,7 @@ function main() {
     t('[happy] text 形状正文原样入库', after.rows[1].text === '旧仓里 text 形状的事实行', JSON.stringify(after.rows[1].text));
     t('[happy] 概要 形状正文原样入库（同一列）', after.rows[2].text === '旧仓里 概要 形状的搁置行', JSON.stringify(after.rows[2].text));
     t('[happy] t 原值保留（含 +08:00 偏移，不转 UTC）', after.rows[0].t === '2026-09-26T10:00:00+08:00', after.rows[0].t);
-    t('[happy] ref / feel 缺省为 NULL，有值原样', after.rows[0].ref === '爀曦 2026-09-25 说：你是主导' && after.rows[1].ref === null && after.rows[4].feel === '有点沉', JSON.stringify([after.rows[0].ref, after.rows[1].ref, after.rows[4].feel]));
+    t('[happy] ref / feel 缺省为 NULL，有值原样', after.rows[0].ref === '开发者 2026-09-25 说：你是主导' && after.rows[1].ref === null && after.rows[4].feel === '有点沉', JSON.stringify([after.rows[0].ref, after.rows[1].ref, after.rows[4].feel]));
     t('[happy] byUser true → 1，其余 0', after.rows.map((x) => Number(x.by_user)).join(',') === '0,0,0,0,0,1,0', after.rows.map((x) => x.by_user).join(','));
     const srcLines = srcText.split('\n');
     srcLines.pop();

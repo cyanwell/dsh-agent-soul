@@ -308,14 +308,14 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
   });
 
   // ★ 2026-11-07 新增：叫醒主导。
-  //   之前这个 LLM 只有 4 个文件类工具（读/写/列/跑），**它不知道自己是砚青、
+  //   之前这个 LLM 只有 4 个文件类工具（读/写/列/跑），**它不知道自己是Agent、
   //   也不知道主导在 DSH 那边** —— 于是在面板里说的话永远到不了主导那里。
   //   这条把「面板里的我」和「DSH 里的我」接通：v4 判断该让人知道，就叫一声。
   if (typeof notify === 'function') {
     registry.register({
       name: 'notify_lead',
       description:
-        '叫醒主导会话（DSH 里那个正在跟爀曦说话的砚青）。' +
+        '叫醒主导会话（DSH 里那个正在跟开发者说话的Agent）。' +
         '当你在面板里意识到「这件事该让主导知道 / 该让主导去做」，用它传话。' +
         '不是聊天，是转达：title 一句话说清是什么，facts 给背景和证据。' +
         '★ 回执：只有 ok=true 且 delivered=true 才是真投到主导；' +

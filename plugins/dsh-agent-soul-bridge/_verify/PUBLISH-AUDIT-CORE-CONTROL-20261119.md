@@ -1,7 +1,7 @@
 # dsh-agent-soul-bridge 核心控制面发布审计
 
 审计时间：2026-11-19
-审计工作区：D:/AI/dsh-tools/dsh-agent-soul-bridge
+审计工作区：<DshHome>-tools/dsh-agent-soul-bridge
 审计方式：只读；未改源码、未 push、未联网、未安装、未重启。
 审计对象：package.json、cordis.patch.yml、index.js、client.js、README.md，以及 _verify 下全部验证文件（含 .bak 历史证据）。
 

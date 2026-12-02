@@ -45,7 +45,7 @@ console.log((await call('soul_file', { terms: ['判据', '他人'], limit: 2 }))
 console.log('');
 
 console.log('— 打开一个指针 —');
-const txt = await call('soul_file', { ptr: 'file:D:/AI/yanqing-soul/10-宪章/约束体系-要·不·禁止.md:1' });
+const txt = await call('soul_file', { ptr: 'file:<SoulWorkspace>/10-宪章/约束体系-要·不·禁止.md:1' });
 console.log(txt.slice(0, 700));
 console.log('');
 

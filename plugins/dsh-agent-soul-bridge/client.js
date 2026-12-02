@@ -1,5 +1,5 @@
 /**
- * dsh-agent-soul-bridge — 浏览器半（2026-11-13 爀曦定）
+ * dsh-agent-soul-bridge — 浏览器半（2026-11-13 开发者定）
  *
  * 侧栏底部一个圆钮，点开是 agent-soul 的控制面板：
  *   · 它在不在跑 / 连没连上宿主 / 会话数与 key 状态
@@ -19,7 +19,7 @@ window.__ModuleLoader__.load({
     var react = require("react");
     var h = react.createElement;
 
-    /* ★ 2026-11-13 爀曦：「太小了我看不见，界面放在顶栏吧」
+    /* ★ 2026-11-13 开发者：「太小了我看不见，界面放在顶栏吧」
        侧栏底部那一排图标只有 36px，◉ 挤在里面认不出来。
        顶栏右侧的 utilities 是给人看的（现有 open-in-app / schedule-catalog / session-log-download）。 */
     var SLOT = "conversation.session.header.utilities";

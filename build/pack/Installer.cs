@@ -261,7 +261,7 @@ static class Program
 
     // ── 工作区：新用户建骨架 / 老用户找已有的 ─────────────────────────────────
     //
-    // ★ 2026-11-13（爀曦指出）：「新用户从零装配会有一个问题 —— 他们没有什么墨账本，
+    // ★ 2026-11-13（开发者指出）：「新用户从零装配会有一个问题 —— 他们没有什么墨账本，
     //   连宪章都没有，空白的，这些是 agent soul v4 要读的，他们都没有。」
     //
     //   所以装的时候就分两条路：
@@ -340,7 +340,7 @@ static class Program
         if (!string.IsNullOrEmpty(hint)) cands.Add(hint);
         string up = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrEmpty(up)) cands.Add(Path.Combine(up, "yanqing-soul"));
-        cands.Add("D:\\AI\\yanqing-soul");
+        cands.Add("<SoulWorkspace>");
         for (int i = 0; i < cands.Count; i++)
         {
             try
@@ -409,7 +409,7 @@ static class Program
         }
 
         // ②-b 工作区：新用户建骨架 / 老用户扫已有
-        // ★ 2026-11-13（爀曦指出）：v4 要读《墨》账本、宪章、人格 —— 新用户一样都没有。
+        // ★ 2026-11-13（开发者指出）：v4 要读《墨》账本、宪章、人格 —— 新用户一样都没有。
         //   不处理的话，装完是个「能跑但空白」的软件：自主永远 fail-closed（账本读不到），
         //   而界面上看不出来。所以装的时候就得把这件事做掉。
         try
@@ -421,7 +421,7 @@ static class Program
                 {
                     Console.WriteLine("user-mode = existing");
                     Console.WriteLine("[warn] 没找到已有的《墨》账本 —— 会退回建空白骨架。");
-                    Console.WriteLine("[warn] （找过：config 里的路径 / %USERPROFILE%\\yanqing-soul / D:\\AI\\yanqing-soul）");
+                    Console.WriteLine("[warn] （找过：config 里的路径 / %USERPROFILE%\\yanqing-soul / <SoulWorkspace>）");
                     MakeWorkspaceSkeleton(o.Target);
                 }
                 else
@@ -1109,7 +1109,7 @@ class Wizard : Form
 
     // ── 第 0 页：新用户 / 老用户 ──────────────────────────────────────────────
     //
-    // ★ 2026-11-13（爀曦）：这两类人装完之后面对的完全是两个世界 ——
+    // ★ 2026-11-13（开发者）：这两类人装完之后面对的完全是两个世界 ——
     //   新用户手上没有《墨》账本、没有宪章、没有档案，而 v4 启动要读它们；
     //   老用户手上全都有，只是散在别的目录里。
     //   所以第一步不是问「装到哪」，而是问「你是哪一种」。
@@ -1139,7 +1139,7 @@ class Wizard : Form
         rbOld.Size = new Size(640, 24);
         p0.Controls.Add(rbOld);
 
-        p0.Controls.Add(Mk("装完会自动去找 02-墨.jsonl：先看下面这一栏，再找 %USERPROFILE%\\yanqing-soul，再找 D:\\AI\\yanqing-soul。", 46, 202, 700, 20, false));
+        p0.Controls.Add(Mk("装完会自动去找 02-墨.jsonl：先看下面这一栏，再找 %USERPROFILE%\\yanqing-soul，再找 <SoulWorkspace>。", 46, 202, 700, 20, false));
         p0.Controls.Add(Mk("找不到会**明说**，不会假装找到了 —— 然后退回建空白骨架。", 46, 222, 700, 20, false));
 
         tbSoulRoot = MkBox(46, 254, 620);

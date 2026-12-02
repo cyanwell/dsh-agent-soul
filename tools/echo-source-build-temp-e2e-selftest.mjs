@@ -1293,7 +1293,7 @@ try {
   });
 
   check('one live index source copied to TEMP then imported and aligned', () => {
-    const base='D:/AI/memory/hub/index';
+    const base='<MemoryDir>/hub/index';
     const fp=path.join(base,'files.jsonl');
     const rows=fs.readFileSync(fp,'utf8').trimEnd().split('\n').map((raw)=>({raw,row:JSON.parse(raw)}));
     const found=rows.filter((x)=>x.row.sid==='session-8332345a-52d3-4a7d-afc5-5f4342a2ef0c');

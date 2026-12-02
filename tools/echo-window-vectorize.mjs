@@ -17,7 +17,7 @@ import { acquireEchoWindowLock, releaseEchoWindowLock, verifyEchoWindowLock } fr
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const args = process.argv.slice(2);
 const getArg = (name, dflt) => { const i = args.indexOf(name); return i < 0 ? dflt : args[i + 1]; };
-// 2026-11-27 fix: the old default 'D:/AI/agent-soul/data/meta.sqlite' is a DEAD path —
+// 2026-11-27 fix: the old default '<RepoRoot>/data/meta.sqlite' is a DEAD path —
 // that DB was archived on 2026-11-26 and the library moved to 00-记忆库. Worse, the old
 // guard compared against the same dead literal, so it protected nothing: a run without
 // --db silently created an empty DB next to the archive (this actually happened).

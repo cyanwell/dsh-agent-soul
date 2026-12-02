@@ -2,7 +2,7 @@
  * 最小 apply 验证器 —— 不重启 DSH 就能验「apply 会不会抛」。
  *
  * ★ 为什么必须有它：node --check 只验语法，**验不了运行时 TDZ / 服务时序**。
- *   本插件两次故障都是「语法没问题、apply 没跑完」，只重启去试就是拿爀曦的重启当调试器。
+ *   本插件两次故障都是「语法没问题、apply 没跑完」，只重启去试就是拿开发者的重启当调试器。
  *
  * 用法: node apply-harness.mjs <index.js 绝对路径> [--spawn-root <dir>]
  * 判据: throw=null 且 registered 里有 5 条 /agent-soul/*  → apply 跑完

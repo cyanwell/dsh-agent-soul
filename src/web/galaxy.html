@@ -10,7 +10,7 @@ html,body{margin:0;height:100%;background:#04070E;color:#EDF4FF;overflow:hidden;
    理由只有一条：这一屏的光效预算只有两处（核球光晕 / 选中层流光），再加 26 道帘子就是第四、第五处。
    ★ 不改 aurora.css：那是八页共用的一份样式源，在页面里关掉是「减法」，动共享源会波及另外七页。
 
-   ★★ 2026-11-20 爀曦定了新口径，这条覆盖 11-17 的另一半理由：
+   ★★ 2026-11-20 开发者定了新口径，这条覆盖 11-17 的另一半理由：
    「星系的主题颜色已经变成棕色了，要和整个程序的极光主题色一致」。
    所以本页**配色并入 aurora 的 --as-* 色板**（深蓝黑底 #04070E + 冷白字 #EDF4FF + 荧光蓝强调 #6FB6FF），
    原来那套「暖黑 + 奶油白 + 琥珀」的深空棕全部撤掉。
@@ -481,7 +481,7 @@ function dustTexture(){
 }
 /* ★ 2026-11-11 21:58：尘埃**不用平面，用粒子**。
    一个 6.46×6.46 的黑色半透明平面，即使纹理在暗带外是透明的，
-   在 GPU 上仍然是一次覆盖整个方形区域的混合 —— 画面上就显出那个矩形的边（爀曦圈出来的那块）。
+   在 GPU 上仍然是一次覆盖整个方形区域的混合 —— 画面上就显出那个矩形的边（开发者圈出来的那块）。
    改成点云：沿臂间螺旋分布，normal blending 的深色，只压暗它自己该压的地方。 */
 const DUST_N = 5200;
 const dpos = new Float32Array(DUST_N*3), dsiz = new Float32Array(DUST_N), dbri = new Float32Array(DUST_N);
@@ -570,7 +570,7 @@ function nebulaSprite(rgb) {
    粉红/洋红的小团（电离氢区），而不是均匀的彩点。保留两颗冷色做点缀。 */
 const NEB_TINTS = ["255,138,178", "255,112,158", "255,170,198", "188,150,255", "120,210,255"];
 const nebSprites = [];
-/* ★ 2026-11-13 重构（爀曦：悬臂=层，选中层展开星云）：
+/* ★ 2026-11-13 重构（开发者：悬臂=层，选中层展开星云）：
    星云不再是随机装饰 —— 每层一组 9 个（本机最厚的一层是 Ⅵ 事件 9 项），
    沿本层悬臂从 tt=0.30 排到 0.86 串成一条弧。
    默认 opacity=0（不显示）；选中该层时按真实 items 数逐个点亮并展开。
@@ -596,7 +596,7 @@ for (let arm = 0; arm < 6; arm++) {
   }
 }
 
-/* ══ 星座（2026-11-13 爀曦定稿）═════════════════════════════════════
+/* ══ 星座（2026-11-13 开发者定稿）═════════════════════════════════════
    星云不再是「一团柔光」——每个 item 是一座**星座**：一颗主星 + 5 颗辅星，
    用连线串成不规则图形。理由（他的原话：「做成明显的星座会更好，形状可以是不规则的」）：
      · 云团糊成一片，数不出「这层有 9 项」；星座有节点、有连线，簇数一眼可数。
@@ -640,7 +640,7 @@ const dotTex = (function(){
 })();
 
 const CONST_R = 0.40;                 // 星座半径（世界单位；臂宽约 0.09，所以它比臂粗一圈）
-/* ══ 星座 = 器官（2026-11-13 爀曦定的层级）══════════════════════════
+/* ══ 星座 = 器官（2026-11-13 开发者定的层级）══════════════════════════
    他的原话：「架构——器官——器官的状态展示，三个层级对应悬臂——星座——星球卫星，
    相机的视角不断放大，像一艘飞船越来越近。」
    所以：悬臂 = 架构（六层）· 星座 = **器官**（不是 status 里的指标条目）·
@@ -941,7 +941,7 @@ scene.add(new THREE.Points(sg, starMat));
 // ── 相机飞行（点击旋臂 → 推进到那条臂；双击 → 复位）──
 let camGoal = null, cameraFrame = null, cameraFrameCount = 0;
 const homeCamera = new THREE.Vector3(0, 2.35, 4.55);
-/* ★ 2026-11-13（爀曦定）：选中后**相机跟着悬臂转** —— 不是「飞过去停住」。
+/* ★ 2026-11-13（开发者定）：选中后**相机跟着悬臂转** —— 不是「飞过去停住」。
    星系整体在自转（gal.rotation.y = t*0.045），臂尖的世界坐标每帧都在变；
    所以这里只记 followKey，真正的位置在 frame() 里每帧重算 camGoal。
    收益是两件：① 视角不会「看着悬臂走开」；② 锚点在屏幕上落点稳定，
@@ -1561,7 +1561,7 @@ function updateNebulae(){
     const real = i < n;
     const on = (selIdx === arm) && real;
     const dim = (selIdx === -1) && real;
-    /* ★ 2026-11-13（爀曦：「辉光太重了」）：星云是加色混合的大 sprite，
+    /* ★ 2026-11-13（开发者：「辉光太重了」）：星云是加色混合的大 sprite，
        选中层时开到 1.0 会把整条臂糊成一片奶白，把星球和星座全吞掉。
        0.38 是「看得出这层在发光」与「还能读出结构」的临界。 */
     sp.userData.tOn = on ? 0.38 : (dim ? 0.10 : 0);
@@ -1731,7 +1731,7 @@ function renderGalaxyNav(){
 }
 
 /* ══ 面板里的迷你图表（2026-11-13）════════════════════════════════════
-   爀曦：「状态的展示尽可能是用图表」。3D 场景负责「在哪、多大」，图表负责「多少、趋势」。
+   开发者：「状态的展示尽可能是用图表」。3D 场景负责「在哪、多大」，图表负责「多少、趋势」。
    用 SVG 不用 canvas：它们要活在 DOM 流里跟着面板走，面板缩小时矢量也清楚。 */
 function chartRing(pct, label, color){
   const p = Math.max(0, Math.min(100, pct || 0));
@@ -1750,7 +1750,7 @@ function chartRing(pct, label, color){
 }
 
 /* ★ 2026-11-18：本层健康环 —— L1 原来只有两列文字，一句图都没有。
-   爀曦 2026-11-13 说过「状态的展示尽可能是用图表」，L0 有水位环 + 三条 sparkline，L1/L2 一点没有，
+   开发者 2026-11-13 说过「状态的展示尽可能是用图表」，L0 有水位环 + 三条 sparkline，L1/L2 一点没有，
    于是「一镜到底」越往里走，画面里的信息密度反而越低。
 
    ★ 为什么不画器官读数的条形对比：那些 value 量纲不同（83.9% / idle / 3758 文件 / 0），
@@ -2086,18 +2086,35 @@ function renderPanel(){
     const nWarn = items.filter(function(x){ return x.level === "warn"; }).length;
     let h = "<h2>核球</h2><div class=\"pm\">此刻在跑的这个我 · " + nBad + " 异常 / " + nWarn + " 注意</div>";
     const O = OVERVIEW;
-    /* ★ 2026-11-13（爀曦：「不然不知道有没有连上宿主」）：
+    /* ★ 2026-11-13（开发者：「不然不知道有没有连上宿主」）：
        宿主的连接状态顶在最上面，带灯 —— 这是「它现在能不能被叫动」的总闸。 */
     if (O) {
+      const esc = function(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); };
+      const hosts = (O.control && Array.isArray(O.control.hosts)) ? O.control.hosts : [];
       const conn = !!(O.control && O.control.connected);
       const nl = conn ? "#3FE3A8" : "#FF7A68";
-      const hostName = (O.control && O.control.hosts && O.control.hosts[0] && O.control.hosts[0].host) || "—";
-      h += '<div style="display:flex;align-items:center;gap:9px;padding:9px 11px;margin:2px 0 8px;border-radius:10px;'
+      const hostNames = hosts.length ? hosts.map(function(x){ return esc(x.host || "—"); }).join(" + ") : "—";
+      h += '<div style="padding:9px 11px;margin:2px 0 8px;border-radius:10px;'
         + 'background:' + (conn ? "rgba(150,207,168,.10)" : "rgba(232,140,122,.10)") + ';border:1px solid ' + (conn ? "rgba(150,207,168,.34)" : "rgba(232,140,122,.34)") + '">'
-        + '<span style="width:9px;height:9px;border-radius:50%;background:' + nl + ';box-shadow:0 0 10px ' + nl + '"></span>'
+        + '<div style="display:flex;align-items:center;gap:9px">'
+        + '<span style="width:9px;height:9px;border-radius:50%;background:' + nl + ';box-shadow:0 0 10px ' + nl + ';flex:none"></span>'
         + '<span style="font-size:12.5px;color:#EDF4FF">宿主 ' + (conn ? "已连" : "未连") + '</span>'
-        + '<span style="margin-left:auto;font-size:10.5px;color:#6E83A0">' + (conn ? hostName + " · " + (O.control.connected) + " 台" : "拿不到控制通道") + '</span>'
+        + '<span style="margin-left:auto;font-size:10.5px;color:#8EA5C2">' + (conn ? hostNames + " · " + (O.control.connected) + " 台" : "拿不到控制通道") + '</span>'
         + '</div>';
+      if (conn && hosts.length) {
+        h += '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:7px">';
+        hosts.forEach(function(x){
+          const sid = (x.state && x.state.sessionId) ? String(x.state.sessionId).slice(0, 18) : "";
+          const capsN = Array.isArray(x.caps) ? x.caps.length : 0;
+          h += '<span style="font-size:10px;line-height:1.5;padding:1px 7px;border-radius:6px;background:rgba(12,24,42,.65);border:1px solid rgba(150,200,255,.18);color:#BFD4EA">'
+            + '<b style="color:#3FE3A8;font-weight:500">' + esc(x.host || "?") + '</b>'
+            + ' · ' + capsN + ' 能力'
+            + (sid ? ' · ' + esc(sid) : '')
+            + '</span>';
+        });
+        h += '</div>';
+      }
+      h += '</div>';
     }
     if (!O) {
       h += '<div class="note">概览读数还没到（/api/overview）。</div>';
@@ -2118,7 +2135,10 @@ function renderPanel(){
       h += kv("索引缓存", O.cacheMB + " MB");
       h += kv("进程内存", O.memMB + " MB（heap " + O.heapMB + " MB）");
       h += kv("已运行", Math.round(O.uptimeSec / 60) + " 分钟 · node " + O.node);
-      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台") : "未连");
+      const bridgeHosts = (O.control && Array.isArray(O.control.hosts) && O.control.hosts.length)
+        ? "（" + O.control.hosts.map(function(x){ return String(x.host || "?").replace(/[&<>"']/g, ""); }).join(" · ") + "）"
+        : "";
+      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台" + bridgeHosts) : "未连");
       h += kv("模型", String(O.model || "—") + (O.llmUsable ? " · 可用" : " · 不可用"));
       h += kv("人格层", O.persona.used + " / " + O.persona.budget + " B" + (O.persona.dropped && O.persona.dropped.length ? " · 丢 " + O.persona.dropped.length : ""));
       h += kv("事件引擎", O.events.rules + " 条规则 · " + O.events.ticks + " 次心跳");
@@ -2214,7 +2234,7 @@ function renderPanel(){
       h += '<div class="note" style="font-size:10px">' + note.slice(0, 110) + "</div>";
     }
   }
-  /* ★ 2026-11-13：Ⅱ VITAL —— 推理文本多样性（爀曦：换气插件新增这项检测，要展示） */
+  /* ★ 2026-11-13：Ⅱ VITAL —— 推理文本多样性（开发者：换气插件新增这项检测，要展示） */
   if (selected === "vital" && DIAG) {
     const by = DIAG.byKind || {};
     const kinds = ["repeat", "spin", "empty", "dup"];
@@ -2284,7 +2304,7 @@ function updateMoonLabels(){
 }
 
 
-/* ══ 器官子环（2026-11-13 爀曦定：接入 /api/organs）══════════════════
+/* ══ 器官子环（2026-11-13 开发者定：接入 /api/organs）══════════════════
    星球外再挂一圈（比卫星更外层、更小）：每个点 = 一个器官，
    颜色按它的 level（ok / 其它），标签是「器官名 · 当前值」。
    为什么和卫星分开：卫星是「这一条读数的字段」，器官是「这个进程在跑什么」——

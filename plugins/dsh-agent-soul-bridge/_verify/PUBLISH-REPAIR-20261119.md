@@ -1,7 +1,7 @@
 # dsh-agent-soul-bridge 发布修复报告
 
 日期：2026-11-19
-范围：开发树 `D:/AI/dsh-tools/dsh-agent-soul-bridge`。
+范围：开发树 `<DshHome>-tools/dsh-agent-soul-bridge`。
 约束：本轮未 push、未联网、未安装、未重启、未修改生产 profile；start/stop/restart 管理端点实现未改。
 
 ## 结论
@@ -40,9 +40,9 @@
 
 以下 4 个测试均在 import 阶段失败，未进行安装或联网重试：
 
-`Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-compaction-tool-result-pruner' imported from D:\AI\dsh-tools\dsh-yanqing-pruner\index.js`
+`Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-compaction-tool-result-pruner' imported from <DshTools>\dsh-plugin-pruner\index.js`
 
-它们还依赖 `dsh-yanqing-pruner`、agent-soul 源码或真实 profile 数据。该缺口属于环境/外部能力前置，不改变本轮纯 Host 包契约修复的 PASS 结果；但 pruner 真实会话能力仍未验收，因此不能开启 `prunerLive` 或移除 `stubCaps.pruner`。
+它们还依赖 `dsh-soul-pruner`、agent-soul 源码或真实 profile 数据。该缺口属于环境/外部能力前置，不改变本轮纯 Host 包契约修复的 PASS 结果；但 pruner 真实会话能力仍未验收，因此不能开启 `prunerLive` 或移除 `stubCaps.pruner`。
 
 ## 未解决项与后续门
 

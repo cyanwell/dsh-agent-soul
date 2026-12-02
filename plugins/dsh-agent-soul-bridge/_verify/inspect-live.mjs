@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { makeRunPowerShell, makeCanonicalizePath, makeInspect } from '../lifecycle-inspect.mjs';
 import { readManagerProof } from '../manager-proof-client.mjs';
 
-const token = fs.readFileSync('C:/Users/pc/Desktop/deepseek harness/agent soul/data/token.txt', 'utf8').trim();
-const marker = fs.readFileSync('C:/Users/pc/AppData/Local/Temp/marker.txt', 'utf8').trim();
+const token = fs.readFileSync('<AgentSoulInstallDir>/data/token.txt', 'utf8').trim();
+const marker = fs.readFileSync('<USER_HOME>/AppData/Local/Temp/marker.txt', 'utf8').trim();
 const health = async () => {
   const r = await fetch('http://127.0.0.1:7310/api/health');
   if (!r.ok) return { ok: false };
@@ -18,10 +18,10 @@ const h = await health();
 console.log('corePid=' + h.pid);
 console.log('sha256(marker)=' + createHash('sha256').update(marker, 'utf8').digest('hex'));
 // ★ 正向：shellPid 用 core.lock 里记录的真实 manager.shellPid
-const lock = JSON.parse(fs.readFileSync('C:/Users/pc/Desktop/deepseek harness/agent soul/data/core.lock', 'utf8'));
+const lock = JSON.parse(fs.readFileSync('<AgentSoulInstallDir>/data/core.lock', 'utf8'));
 console.log('lock.manager=' + JSON.stringify(lock.manager));
 const shellPid = Number(lock.manager && lock.manager.shellPid);
-const realpath = 'C:\\Users\\pc\\Desktop\\deepseek harness\\agent soul\\AgentSoul.exe';
+const realpath = '<AgentSoulInstallDir>\\AgentSoul.exe';
 const rec = { pid: shellPid, realpath, marker };
 const out = await inspect(shellPid, rec);
 console.log('INSPECT(正向)=' + JSON.stringify(out));

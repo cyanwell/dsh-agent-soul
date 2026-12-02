@@ -2,7 +2,7 @@
 
 审计日期：2026-11-19
 审计轮次：第十四轮
-工作区：D:/AI/dsh-tools/dsh-agent-soul-bridge
+工作区：<DshHome>-tools/dsh-agent-soul-bridge
 
 ## 审计边界
 

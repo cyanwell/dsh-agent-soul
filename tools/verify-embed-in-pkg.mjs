@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 
-const SETUP = 'D:/AI/agent-soul/dist/AgentSoul-Setup-1.0.65.exe';
+const SETUP = '<RepoRoot>/dist/AgentSoul-Setup-1.0.65.exe';
 const TARGET = path.join(os.tmpdir(), 'as-embed-verify-' + Date.now());
 const run = (exe, args, o) => spawnSync(exe, args, { encoding: 'utf8', timeout: (o && o.timeout) || 300000, stdio: ['ignore', 'pipe', 'pipe'], cwd: (o && o.cwd) });
 

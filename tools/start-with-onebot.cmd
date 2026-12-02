@@ -8,7 +8,7 @@ rem
 rem token ???????????????????????
 rem ?? powershell ???? stdout ??????? for /f ?????
 setlocal
-set CFG=D:\AI\SnowLuma\config\onebot_3937956599.json
+if "%CFG%"=="" set CFG=%SOUL_ONEBOT_CONFIG%
 if not exist "%CFG%" (
   echo [ERROR] onebot config not found: %CFG%
   exit /b 2
@@ -19,5 +19,5 @@ if "%ONEBOT_TOKEN%"=="" (
   exit /b 3
 )
 echo [ok] token loaded into env (not printed)
-start "" "D:\AI\agent-soul\dist\AgentSoul\AgentSoul.exe"
+start "" "<RepoRoot>\dist\AgentSoul\AgentSoul.exe"
 exit /b 0

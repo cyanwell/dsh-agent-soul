@@ -3,12 +3,12 @@
 # ★ 名字必须与包名一致：加载器只在 profile 的 node_modules 里按这个名字找它。
 # ★ 它没有客户端半（不需要界面）—— 纯宿主：连控制通道、接指令、上报水位。
 #
-# ★ 2026-11-11 部署取舍（爀曦拍板）：**配置写在这里、随包走**。
+# ★ 2026-11-11 部署取舍（开发者拍板）：**配置写在这里、随包走**。
 #   这样「装一次」就把 url / prunerLive 一起带过去 —— 是可重复的部署路径，
 #   不必去改 profile 的 cordis.patch.yml（那份归 Electron/profile 管，本插件不碰）。
 #   两份必须逐字一致：
-#     源    D:\AI\dsh-tools\dsh-agent-soul-bridge\cordis.patch.yml
-#     安装  D:\AI\dsh\home\profiles\desktop\node_modules\dsh-agent-soul-bridge\cordis.patch.yml
+#     源    <DshHome>-tools\dsh-agent-soul-bridge\cordis.patch.yml
+#     安装  <DshHome>\home\profiles\desktop\node_modules\dsh-agent-soul-bridge\cordis.patch.yml
 #
 # 未列出的键沿用 index.js 的 DEFAULTS（退避重连 1s→30s、projCacheDir、log、stateMinGapMs…）。
 - insert:
@@ -26,7 +26,7 @@
         #    改 index.js 白改 —— 今天为此又绕了一圈（第四次了）。
         # ★★★ 2026-11-13（第 14 代）：加 'workspaces' —— 把 DSH 的工作区注册表借给 v4。
         #   aurabot 搬进 v4 后拿不到 ctx.workspaceRegistry，每条 QQ 消息都卡在
-        #   「宿主没有 workspaceRegistry」（11-12 14:00 起）。爀曦定：写进 bridge。
+        #   「宿主没有 workspaceRegistry」（11-12 14:00 起）。开发者定：写进 bridge。
         #   ★ 这一行才是生效的 —— 上面那几条教训我又踩了第五次（先只改了 index.js 的 DEFAULTS.caps）。
         # ★★★ 2026-11-14（第 14 代）：加 'agent' —— 把 v4 的工具挂到会话上（转发器 + 反向 invoke）。
         #   ★ 又是这一份：这一行才是生效的，index.js 的 DEFAULTS 会被它覆盖。
@@ -44,7 +44,7 @@
         stubCaps: []
         # ★ prunerLive 现在是**真的开关**（以前从没被读过）：true=执行，false=回 pruner/disabled。
         prunerLive: true
-        # ★★★ 2026-11-17（爀曦定）：**关掉守护自动拉起**。
+        # ★★★ 2026-11-17（开发者定）：**关掉守护自动拉起**。
         #   起因：开发期一边改 v4 一边被它拉起来 —— 04:24 实测它在我手动 stop 之后
         #   22 秒内又 spawn 一个 core（core.lock pid=1320 startedAt=20:24:22），
         #   于是「同一时刻只有一个 core」这条纪律根本守不住：

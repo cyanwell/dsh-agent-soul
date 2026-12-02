@@ -1,6 +1,6 @@
-// 自我层（SELF）— 从 dsh-yanqing-memory 移植进 v4。
+// 自我层（SELF）— 从 dsh-soul-memory 移植进 v4。
 //
-// ★★ 为什么要移植（爀曦 2026-11-17）：
+// ★★ 为什么要移植（开发者 2026-11-17）：
 //   「self 层每轮注入依靠一个插件叫 yanqing-memory，这个东西也很重要，也要搬进 v4，
 //     它实现 self 层注入上下文。」
 //   它在 DSH 侧是一个 Cordis 插件（挂 ctx.systemPrompt.context）；v4 是独立服务，
@@ -18,7 +18,7 @@
 
 import fs from 'node:fs';
 
-/** SELF.md 里「活体」段的起始标记 —— 与 dsh-yanqing-memory 同一个口径，不许改。 */
+/** SELF.md 里「活体」段的起始标记 —— 与 dsh-soul-memory 同一个口径，不许改。 */
 export const LIVE_MARKER = '## 活体（自动装配）';
 
 /** 默认参数。数值沿用插件实测值。 */

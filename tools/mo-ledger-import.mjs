@@ -25,7 +25,7 @@
 //      ★ 清单只说结构，不复制 SQL：DDL 的唯一来源是 src/db/schema.mjs 的 MIGRATION_008_SQL。
 //
 // ── 硬护栏（不协商）────────────────────────────────────────────────────────
-//   · 源 = D:/AI/yanqing-soul/02-墨.jsonl（解析到真路径后比较）→ 拒。
+//   · 源 = <SoulWorkspace>/02-墨.jsonl（解析到真路径后比较）→ 拒。
 //   · 目标 = config.dataDir/meta.sqlite、config.memory.libraryDir/indexFile、
 //     或 config.soul.root 子树里的任何文件 → 拒。config.json 读不到 → 也拒（fail-closed，
 //     不因为"证明不了它是生产库"就放行）。只读 dataDir / memory / soul 三个键，不碰任何秘密。
@@ -58,7 +58,7 @@ import { fileURLToPath } from 'node:url';
 import { openMetaStore, SCHEMA_VERSION } from '../src/db/index.mjs';
 
 export const IMPORT_TYPES = Object.freeze(['lead', 'promise', 'fact', 'shelved', 'gain', 'loss', 'persona', 'container']);
-export const PRODUCTION_LEDGER = 'D:/AI/yanqing-soul/02-墨.jsonl';
+export const PRODUCTION_LEDGER = '<SoulWorkspace>/02-墨.jsonl';
 export const IMPORTER_VERSION = 'mo-ledger-import/2';
 
 const SHA_RE = /^[0-9a-f]{64}$/;
@@ -123,7 +123,7 @@ function productionTargets() {
   if (mem.libraryDir) {
     out.push({ code: 'DB_IS_PRODUCTION_META', why: 'config.memory.libraryDir/indexFile', file: path.join(abs(mem.libraryDir), mem.indexFile || 'meta.sqlite') });
   }
-  const soulRoot = cfg.soul && cfg.soul.root ? abs(cfg.soul.root) : 'D:/AI/yanqing-soul';
+  const soulRoot = cfg.soul && cfg.soul.root ? abs(cfg.soul.root) : '<SoulWorkspace>';
   out.push({ code: 'DB_IS_PRODUCTION_SOUL_ROOT', why: 'config.soul.root (entire subtree is production)', file: soulRoot, subtree: true });
   return out;
 }

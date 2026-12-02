@@ -2,8 +2,8 @@
 // tools/echo-refusal-classify-selftest.mjs —— 拒绝分类器的合成自检（不读生产索引、不碰任何库）
 //
 // 跑法：node tools/echo-refusal-classify-selftest.mjs
-// 只读 D:/AI/agent-soul/tools/echo-source-build.mjs 的**源码文本**做静态核对，
-// 不执行 builder、不读 D:/AI/memory/hub/index、不写任何文件。
+// 只读 <RepoRoot>/tools/echo-source-build.mjs 的**源码文本**做静态核对，
+// 不执行 builder、不读 <MemoryDir>/hub/index、不写任何文件。
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -108,7 +108,7 @@ check('sync 干跑自己的码（message 就是码）单独归类', () => {
 });
 
 check('认不出时 UNCLASSIFIED + unrecognized，且代表不含数据', () => {
-  const r = classifyRefusal(new Error('something new happened at D:/AI/memory/hub/index/shards/abc.jsonl seq 12345'));
+  const r = classifyRefusal(new Error('something new happened at <MemoryDir>/hub/index/shards/abc.jsonl seq 12345'));
   assert.equal(r.code, UNCLASSIFIED_CODE);
   assert.equal(r.category, UNRECOGNIZED_CATEGORY);
   assert.match(r.head, /^[a-z ]*$/);
@@ -117,7 +117,7 @@ check('认不出时 UNCLASSIFIED + unrecognized，且代表不含数据', () => 
 
 check('安全代表永不回传路径/数字/会话 id（一律字面量或 [a-z ] 净化段）', () => {
   const probes = [
-    'source D:/AI/memory/hub/index/shards/word-0123.jsonl shrank (truncation): 100 -> 50',
+    'source <MemoryDir>/hub/index/shards/word-0123.jsonl shrank (truncation): 100 -> 50',
     'cursor.files[D:/AI/x].nextByte must be a non-negative safe integer',
     'session-9f3a2c #123 words.jsonl line 77 exploded',
     'WEIRD_thing happened',

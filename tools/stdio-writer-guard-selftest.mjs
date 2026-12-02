@@ -25,7 +25,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP = path.join(ROOT, 'src/adapters/mcp.mjs');
-const PROD_LEDGER = 'D:/AI/yanqing-soul/02-墨.jsonl';
+const PROD_LEDGER = '<SoulWorkspace>/02-墨.jsonl';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'soul-stdio-guard-'));
 
 const ok = [];

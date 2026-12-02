@@ -11,11 +11,11 @@ const MODEL_REVISION = 'local-bundled-unpinned';
 const TRANSFORMERS_VERSION = 'runtime-package-metadata';
 const DIM = 512;
 const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
-// ★★ 2026-11-17（爀曦：「向量层，包括向量模型也要嵌入程序，不然用户安装也是没有的」）：
+// ★★ 2026-11-17（开发者：「向量层，包括向量模型也要嵌入程序，不然用户安装也是没有的」）：
 //   模型随程序走，**不再指向某个开发仓库**。候选顺序（先到先用）：
 //     ① 调用方显式给 modelDir / 环境变量 ECHO_BGE_MODEL_DIR（部署者可覆盖）
 //     ② <程序根>/models/bge-small-zh —— 随程序分发的那份（相对路径，可移植）
-//   旧默认 'D:/AI/dsh-tools/dsh-agent-soul/...' 是开发机死路径，一律不再作为默认值。
+//   旧默认 '<DshHome>-tools/dsh-agent-soul/...' 是开发机死路径，一律不再作为默认值。
 //
 // ★★★ 2026-11-18 修：注释说「<程序根>/models」，实现却只往上走一层。
 //   这个文件在 <根>/app/<版本>/tools/ 下，所以 '../models' 解析成
@@ -48,7 +48,7 @@ const DEFAULT_MODEL_DIR = pickModelDir();
 /**
  * ★ 2026-11-20：把这个解析结果**导出**。
  *   起因：echo-vectorize-production.mjs 自己拼了一条 path.dirname(import.meta.url)/../models，
- *   在开发树里碰巧对了（D:/AI/agent-soul/tools/../models），可一旦跟着载荷部署到
+ *   在开发树里碰巧对了（<RepoRoot>/tools/../models），可一旦跟着载荷部署到
  *   <根>/app/1.0.67/tools/../models —— 那一层**没有模型**（包把模型放在 <根>/models）。
  *   症状会是「开发能跑、装完说没有」。这里的三候选解析本来就是为此写的，让调用方共用同一份。
  */
@@ -102,7 +102,7 @@ export async function createBgeEmbedder(options = {}) {
   const actual = buildModelFingerprint({ modelDir, modelBytes, tokenizerBytes, configBytes, transformersVersion });
   assertFingerprint(actual, expected);
 
-  // ★★★ 2026-11-18 03:00 重测并改默认（爀曦：「向量模型完完全全可以跑在GPU上呀」）：
+  // ★★★ 2026-11-18 03:00 重测并改默认（开发者：「向量模型完完全全可以跑在GPU上呀」）：
   //   device 决定用哪个执行后端。判据：**默认 GPU，起不来才退回 CPU**。
   //   · 'dml'  = DirectML（Windows 上任意 DX12 显卡，本机 RTX 2070 Max-Q）
   //   · 'cuda' = 需要 CUDA 版 onnxruntime（本机装的是普通版，不走这条）
@@ -112,7 +112,7 @@ export async function createBgeEmbedder(options = {}) {
   //   24 条真实长文本（从 echo_words 取 length(text)>=900，各截到 1000 字），
   //   dtype q8，pooling mean，normalize true，batch=8，先跑一批预热不计时，
   //   生产向量化任务全部停掉，同一台机器前后紧挨着测。
-  //   探针脚本：D:/AI/agent-soul/_bench_embed.mjs（一次性，不入包）
+  //   探针脚本：<RepoRoot>/_bench_embed.mjs（一次性，不入包）
   //
   //   ┌────────┬────────┬────────┬──────┐
   //   │ device │ ms/条  │ 条/秒  │ 相对 │

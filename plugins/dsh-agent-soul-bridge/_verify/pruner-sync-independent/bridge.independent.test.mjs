@@ -2,7 +2,7 @@
  * 桥侧 pruner 薄适配 · 独立复核（2026-11-11，复核者未参与实现）
  * ==============================================================
  * 跑法（桥目录）：
- *   node --import "file:///D:/AI/dsh-tools/dsh-yanqing-pruner/test/register.mjs" \
+ *   node --import "file:///<DshTools>/dsh-plugin-pruner/test/register.mjs" \
  *        --test _verify/pruner-sync-independent/bridge.independent.test.mjs
  *
  * 只测三件事：
@@ -21,9 +21,9 @@ import crypto from 'node:crypto'
 import { DEFAULTS, describePrunerRequest, prunerRefusalMessage } from '../../index.js'
 import { PRUNER_CAP, PRUNER_ACTION, resolvePruner, runTargetedCleanup } from '../../pruner-adapter.mjs'
 
-const PRUNER = 'file:///D:/AI/dsh-tools/dsh-yanqing-pruner/index.js'
-const V4 = 'file:///D:/AI/agent-soul/src/organs/cleanup.mjs'
-const PROD_RCPT = 'D:/AI/yanqing-soul/30-状态/上下文修复回执.jsonl'
+const PRUNER = 'file:///<DshTools>/dsh-plugin-pruner/index.js'
+const V4 = 'file:///<RepoRoot>/src/organs/cleanup.mjs'
+const PROD_RCPT = '<SoulWorkspace>/30-状态/上下文修复回执.jsonl'
 const SID = 'session-bridge-indep'
 
 const prunerMod = await import(PRUNER)

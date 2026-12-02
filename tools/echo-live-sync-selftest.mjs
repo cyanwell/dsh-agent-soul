@@ -106,7 +106,7 @@ t('③ 只读了新增那段（远小于全文）', r3.tail.bytesRead > 0 && r3.
 
 // ── ⑤ 只读边界 ────────────────────────────────────────────────────────
 t('⑤ 源会话日志一个字节没变', Buffer.compare(before, fs.readFileSync(sessFile).subarray(0, before.length)) === 0);
-const moPath = 'D:/AI/yanqing-soul/02-墨.jsonl';
+const moPath = '<SoulWorkspace>/02-墨.jsonl';
 if (fs.existsSync(moPath)) {
   const a = fs.statSync(moPath);
   t('⑤ 02-墨 未被打开写（mtime 未变）', Math.abs(Date.now() - a.mtimeMs) > 60_000, new Date(a.mtimeMs).toISOString());

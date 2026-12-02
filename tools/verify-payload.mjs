@@ -11,15 +11,31 @@
 // ★ 只报告，不改任何东西。
 // ============================================================================
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 // ★ 2026-11-30：与 release.mjs 的复制过滤共用同一套规则 —— 复制排除了什么，校验就必须同样排除,
 //   否则「被正确排除的文件」会被判成「缺失」，永远 FAILED。
 import { isDevelopmentResidualName } from './payload-policy.mjs'
 
-const DEV = 'D:/AI/agent-soul'
-const APP = 'C:/Users/pc/Desktop/deepseek harness/agent soul/app'
-const PARTS = ['src', 'tools', 'sql']
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+function loadLocalProdRoot () {
+  try {
+    const p = path.join(os.homedir(), '.config', 'agent-soul', 'dev-paths.json')
+    if (fs.existsSync(p)) {
+      const j = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''))
+      if (j && j.prodRoot) return String(j.prodRoot)
+    }
+  } catch {}
+  return ''
+}
+
+const DEV = process.env.AGENT_SOUL_DEV || path.resolve(HERE, '..')
+const ROOT = process.env.AGENT_SOUL_PROD || loadLocalProdRoot()
+if (!ROOT) { console.error('✗ 请设置环境变量 AGENT_SOUL_PROD 或配置 ~/.config/agent-soul/dev-paths.json'); process.exit(1) }
+const APP = path.join(ROOT, 'app')
+const PARTS = ['src', 'tools', 'sql', 'bin']
 
 const hashOf = (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')
 

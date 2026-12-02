@@ -41,21 +41,21 @@ const ok = (name, cond, extra) => { if (cond) { pass++; return } fail++; console
 
 // ---------- 二、decide 的开关 ----------
 // ★ 构造照抄 decide-selftest：decide() 吃的是**事件**，事件通过 frameIds 指向帧。
-const SELF = 3937956599
+const SELF = 10000002
 const T0 = Date.UTC(2026, 10, 12, 6, 0, 0)   // 14:00 北京时间（不在静默时段）
 const env = (id, segs, opt = {}) => ({
   event_id: id, source: 'onebot', type: 'message',
-  chatId: opt.chatId || 'group:661580035',
+  chatId: opt.chatId || 'group:90000001',
   created_at: new Date(T0).toISOString(),
   payload: {
-    post_type: 'message', message_type: 'group', group_id: 661580035,
+    post_type: 'message', message_type: 'group', group_id: 90000001,
     self_id: opt.selfId === undefined ? SELF : opt.selfId,
     user_id: opt.userId || 1001,
     sender: { nickname: opt.nick || '某人', card: opt.card || '' },
     message: segs,
   },
 })
-const evt = (id, frameIds) => ({ id, chatId: 'group:661580035', frameIds, openedAt: T0, closedAt: T0, windowMs: 5000 })
+const evt = (id, frameIds) => ({ id, chatId: 'group:90000001', frameIds, openedAt: T0, closedAt: T0, windowMs: 5000 })
 const txt = (s) => ({ type: 'text', data: { text: s } })
 const atSeg = (qq) => ({ type: 'at', data: { qq: String(qq) } })
 const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => frames }, now: () => T0, ...opts })
@@ -108,7 +108,7 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
   for (let i = 0; i < 8; i++) frames.push(env('f5_' + i, [txt('第 ' + i + ' 句闲聊内容不一样')]))
   frames.push(env('f5', [txt('随便聊点什么吧')]))
   const e = createEngage({ now: () => T0 })
-  for (let i = 0; i < 20; i++) e.noteReply('661580035', T0 - 1000)
+  for (let i = 0; i < 20; i++) e.noteReply('90000001', T0 - 1000)
   const d = mk(frames, {
     policy: { interjectChance: 1, minRelevance: 0, burstMax: 5, burstWindowSec: 120 },
     interject: true, engage: e,
@@ -122,18 +122,18 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
 {
   // ★ 2026-11-12 实测发现的 bug：私聊被当成群走 decideGroupReply，
   //   第一句就判成 "none:插话关着" —— 他跟她说句话，她不理。
-  const frames = [env('p1', [txt('在吗，问你个事')], { chatId: 'private:1901372960' })]
+  const frames = [env('p1', [txt('在吗，问你个事')], { chatId: 'private:10000001' })]
   const d = mk(frames, { interject: false })
-  const r = d.decide({ id: 'ep1', chatId: 'private:1901372960', frameIds: ['p1'], openedAt: T0, closedAt: T0, windowMs: 5000 })
+  const r = d.decide({ id: 'ep1', chatId: 'private:10000001', frameIds: ['p1'], openedAt: T0, closedAt: T0, windowMs: 5000 })
   ok('私聊直接 must', r.ok && r.reply === true && r.mode === 'must', JSON.stringify({ reply: r.reply, mode: r.mode, reason: r.reason }))
   ok('理由是私聊', r.reason === '私聊', r.reason)
   ok('私聊正文有内容', typeof r.text === 'string' && r.text.length > 0, r.text)
 }
 // ⑦ 私聊即使插话关着也要回（那是它跟群策略的关键区别）
 {
-  const frames = [env('p2', [txt('随便聊一句')], { chatId: 'private:1901372960' })]
+  const frames = [env('p2', [txt('随便聊一句')], { chatId: 'private:10000001' })]
   const d = mk(frames, { interject: false, policy: { interjectChance: 0 } })
-  const r = d.decide({ id: 'ep2', chatId: 'private:1901372960', frameIds: ['p2'], openedAt: T0, closedAt: T0, windowMs: 5000 })
+  const r = d.decide({ id: 'ep2', chatId: 'private:10000001', frameIds: ['p2'], openedAt: T0, closedAt: T0, windowMs: 5000 })
   ok('私聊不受插话开关影响', r.ok && r.reply === true, JSON.stringify({ reply: r.reply, reason: r.reason }))
 }
 
@@ -143,13 +143,13 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
   //   于是 notePokeNotice 一律返回空，五条断言全红，看起来像代码错了。
   //   **测试数据不合规，比代码错更常见，也更难看出来。**
   const e = createEngage({ now: () => T0 })
-  const SELF = 3937956599
-  const base = { post_type: 'notice', notice_type: 'notify', sub_type: 'poke', self_id: SELF, group_id: 661580035 }
+  const SELF = 10000002
+  const base = { post_type: 'notice', notice_type: 'notify', sub_type: 'poke', self_id: SELF, group_id: 90000001 }
   const POKER = 111111
   const SPEAKER = 777777
   // 正常：别人戳她
   ok('别人戳她 → 记下', e.notePokeNotice({ ...base, user_id: POKER, target_id: SELF }) === String(POKER), null)
-  ok('pokeTarget 拿到他', e.pokeTarget('661580035') === String(POKER), e.pokeTarget('661580035'))
+  ok('pokeTarget 拿到他', e.pokeTarget('90000001') === String(POKER), e.pokeTarget('90000001'))
   // 戳的是别人（不是她）→ 不记
   ok('戳别人 → 不记', e.notePokeNotice({ ...base, user_id: 222222, target_id: 999999 }) === '', null)
   // 自己戳自己 → 不记
@@ -161,8 +161,8 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
   // 没群号（私聊）→ 不记
   ok('私聊没群号 → 不记', e.notePokeNotice({ ...base, group_id: undefined, user_id: 555555, target_id: SELF }) === '', null)
   // ★ 戳过之后：优先戳他（而不是最后说话的人）
-  e.noteSpeaker('661580035', SPEAKER)
-  ok('有戳过的人时优先戳他', e.pokeTarget('661580035') === String(POKER), '期望 ' + POKER + '，实际 ' + e.pokeTarget('661580035'))
+  e.noteSpeaker('90000001', SPEAKER)
+  ok('有戳过的人时优先戳他', e.pokeTarget('90000001') === String(POKER), '期望 ' + POKER + '，实际 ' + e.pokeTarget('90000001'))
   // 没戳过的群 → 退到最后说话的人
   e.noteSpeaker('910808035', 888888)
   ok('没戳过的群退到说话的人', e.pokeTarget('910808035') === '888888', e.pokeTarget('910808035'))

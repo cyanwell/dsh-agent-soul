@@ -1,0 +1,8 @@
+{
+  "name": "agy-agent-soul-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity host bridge for agent-soul v4 control channel (ws://127.0.0.1:7310/control)",
+  "main": "index.mjs"
+}

@@ -4,7 +4,7 @@
 //   seq/type/chars/sha256，没有正文。要看正文就得回原始日志取 —— 但**不能全库扫、
 //   不能把整份历史塞进上下文**。所以这里只做一件事：给一组 seq，回这几帧。
 //
-// ★ 分帧能力不是新写的：D:\AI\memory\tools\sessionlook.mjs 已经在生产里用过
+// ★ 分帧能力不是新写的：<MemoryDir>\tools\sessionlook.mjs 已经在生产里用过
 //   「按 zstd 魔数切帧 → 逐帧解压 → 拼起来按行 JSON.parse」。这里把它抽成可 import
 //   的纯函数，语义照抄、加边界。原文件一行没改。
 //

@@ -36,7 +36,7 @@
 
 ```
 $env:AGENT_SOUL_MANAGER_MARKER = <48 chars base64url-safe>
-Start-Process "C:\Users\pc\Desktop\deepseek harness\agent soul\AgentSoul.exe"
+Start-Process "<AgentSoulInstallDir>\AgentSoul.exe"
 ```
 
 结果：壳进程起来了（pid 14316，标题「AgentSoul — 启动失败」），core 进程 27728 在健康检查完成前退出。

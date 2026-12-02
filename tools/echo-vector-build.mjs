@@ -9,7 +9,7 @@ import { createBgeEmbedder } from './echo-embed.mjs';
 
 const fail = (message) => { throw new Error(message); };
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_MODEL_DIR = 'D:/AI/dsh-tools/dsh-agent-soul/kit/echo/models/bge-small-zh';
+const DEFAULT_MODEL_DIR = '<DshHome>-tools/dsh-agent-soul/kit/echo/models/bge-small-zh';
 function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {

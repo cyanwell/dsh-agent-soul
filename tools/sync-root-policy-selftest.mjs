@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { resolveSyncRootPolicy, resolveManagedFullCorePolicy } from '../src/util/sync-root-policy.mjs';
 const legacy=resolveSyncRootPolicy({managed:false});
-assert.deepEqual(legacy,{sourceRoot:'D:/AI/dsh/home/sessions',watch:true,mode:'legacy'});
+assert.deepEqual(legacy,{sourceRoot:'<DshHome>/home/sessions',watch:true,mode:'legacy'});
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'sync-root-policy-'));
 try{
   const home=path.join(root,'home'),sourceRoot=path.join(home,'source'),dataDir=path.join(home,'data'),persona=path.join(home,'persona');
@@ -16,7 +16,7 @@ try{
   assert.deepEqual({sourceRoot:managed.sourceRoot,dataDir:managed.dataDir,watch:managed.watch,mode:managed.mode},{sourceRoot:fs.realpathSync(sourceRoot),dataDir:fs.realpathSync(dataDir),watch:false,mode:'managed-temp'});
   assert.throws(()=>resolveSyncRootPolicy({...valid,sourceRoot:path.join(root,'outside')}),/strict child|missing/);
   assert.throws(()=>resolveSyncRootPolicy({...valid,personaFiles:[{path:outsideSelf}] }),/strict child/);
-  assert.throws(()=>resolveSyncRootPolicy({...valid,echoDoctorPath:'D:/AI/memory/hub/echo-doctor.mjs'}),/external echo doctor/);
+  assert.throws(()=>resolveSyncRootPolicy({...valid,echoDoctorPath:'<MemoryDir>/hub/echo-doctor.mjs'}),/external echo doctor/);
   const link=path.join(home,'escape-link');
   try{fs.symlinkSync(path.dirname(root),link,'dir');assert.throws(()=>resolveSyncRootPolicy({...valid,sourceRoot:link}),/canonical directory/)}catch(e){if(e.code!=='EPERM'&&e.code!=='EACCES'&&e.code!=='ENOTSUP'&&!/canonical directory|strict child/.test(String(e.message)))throw e;console.log('TEMP symlink check: SKIP (creation unavailable)')}
   assert.throws(()=>resolveSyncRootPolicy({...valid,sourceRoot:home}),/strict child/);

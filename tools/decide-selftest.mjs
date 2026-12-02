@@ -11,22 +11,22 @@ function ok (n, c, d) {
 }
 function eq (n, g, w) { ok(n, JSON.stringify(g) === JSON.stringify(w), JSON.stringify(g)) }
 
-const SELF = 1901372960
+const SELF = 10000001
 const T0 = Date.UTC(2026, 10, 11, 6, 0, 0)   // 14:00 北京时间（不在静默时段 1–8 点）
 
 const env = (id, segs, opt = {}) => ({
   event_id: id, source: 'onebot', type: 'message',
-  chatId: opt.chatId || 'group:661580035',
+  chatId: opt.chatId || 'group:90000001',
   created_at: new Date(opt.at == null ? T0 : opt.at).toISOString(),
   payload: {
-    post_type: 'message', message_type: 'group', group_id: 661580035,
+    post_type: 'message', message_type: 'group', group_id: 90000001,
     self_id: opt.selfId === undefined ? SELF : opt.selfId,
     user_id: opt.userId || 1001,
     sender: { nickname: opt.nick || '某人', card: opt.card || '' },
     message: segs,
   },
 })
-const evt = (id, frameIds, chatId) => ({ id, chatId: chatId || 'group:661580035', frameIds, openedAt: T0, closedAt: T0, windowMs: 5000 })
+const evt = (id, frameIds, chatId) => ({ id, chatId: chatId || 'group:90000001', frameIds, openedAt: T0, closedAt: T0, windowMs: 5000 })
 const txt = (s) => ({ type: 'text', data: { text: s } })
 const at = (qq) => ({ type: 'at', data: { qq: String(qq) } })
 
@@ -54,7 +54,7 @@ console.log('=== 二、must：被 @ ===')
   eq('mentions', r.mentions, 1)
   // ★ at 段在正文里保留「@了谁」—— 那是信息（表示这条提到了她），不是噪音。
   //   一开始我把期望写成「某人：在吗」，是测试错，不是代码错。
-  eq('正文保留 @ 标记', r.text, '某人：@1901372960 在吗')
+  eq('正文保留 @ 标记', r.text, '某人：@10000001 在吗')
 }
 
 console.log('=== 三、@ 的是别人 —— 不是 must ===')

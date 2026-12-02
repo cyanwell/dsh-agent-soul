@@ -75,7 +75,7 @@ push('ttl=0 时不缓存', w3 === 0, w3 + ' 份（都是没变所以 0 也是对
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 
 // ── ③ 真实书房实测 ──
-const SOUL = 'D:/AI/yanqing-soul';
+const SOUL = '<SoulWorkspace>';
 console.log(''); console.log('=== 真实书房 ===');
 const real = new SoulIndex(SOUL, { ttl: 0 });
 const t0 = Date.now();

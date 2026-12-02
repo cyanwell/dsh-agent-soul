@@ -40,8 +40,8 @@ function tokenCandidates () {
   for (const base of [
     process.env.AGENT_SOUL_DATA,
     path.join(__dirname, '..', 'data'),
-    'C:/Users/pc/Desktop/deepseek harness/agent soul/data',
-    'D:/AI/agent-soul/data',
+    '<AgentSoulInstallDir>/data',
+    '<RepoRoot>/data',
   ]) {
     if (!base) continue
     try { push(fs.readFileSync(path.join(base, 'token.txt'), 'utf8').trim()) } catch {}

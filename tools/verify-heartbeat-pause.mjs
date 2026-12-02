@@ -10,7 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const DATA = 'C:/Users/pc/Desktop/deepseek harness/agent soul/data'
+const DATA = '<AgentSoulInstallDir>/data'
 const SID = 'session-cfa54217-28a1-4876-a6f5-30e4c644f472'
 
 const fp = path.join(DATA, 'sessions', SID, 'frames.jsonl')

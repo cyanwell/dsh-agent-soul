@@ -1,14 +1,14 @@
 // 打包器 —— 把 exe + 应用数据打成单文件
 //
 // ★ 用 config.release.json 而不是 config.json：
-//   开发那份里 dataDir 是 D:/AI/agent-soul/data（我的机器），
+//   开发那份里的 dataDir 可能是本地绝对路径，
 //   发布版必须走相对路径，落在 %LOCALAPPDATA%\\agent-soul\\data。
-//   打错这一份，用户的数据就会跑到一个不存在的 D 盘目录去。
 
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { isDevelopmentResidualName } from './payload-policy.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -49,7 +49,7 @@ function makeZip(entries) {
 const entries = [];
 const addDir = (absDir, relBase) => {
   for (const e of fs.readdirSync(absDir)) {
-    if (e === 'node_modules' || e === 'data' || e === 'build' || e.startsWith('.')) continue;
+    if (e === 'node_modules' || e === 'data' || e === 'build' || e.startsWith('.') || isDevelopmentResidualName(e)) continue;
     const a = path.join(absDir, e);
     const r = relBase ? relBase + '/' + e : e;
     if (fs.statSync(a).isDirectory()) addDir(a, r);
@@ -57,14 +57,11 @@ const addDir = (absDir, relBase) => {
   }
 };
 
-// ★ 2026-11-13 修：原来只写死了一个旧路径（AppData\Local\Programs\DeepSeek Harness\...），
-//   而本机 DSH 装在 **Desktop\deepseek harness\dsh沙箱\** 下 —— 那行永远找不到。
-//   改成候选列表 + 当前运行的 node 兜底。
 const NODE_CANDS = [
   process.env.AGENT_SOUL_NODE,
-  process.execPath,   // ★ 最后一个兜底：正在跑这个脚本的 node 本身（最可靠）
-  'D:/AI/dsh/home/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe',
-  'C:/Users/pc/AppData/Local/Programs/DeepSeek Harness/resources/runtime/primary-runtime/dependencies/node/bin/node.exe',
+  process.execPath,
+  path.join(ROOT, 'runtime', 'node.exe'),
+  process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources', 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', 'node.exe') : '',
 ].filter(Boolean);
 const NODE = NODE_CANDS.find((p) => { try { return fs.existsSync(p) } catch { return false } });
 if (!NODE) { console.error('找不到 node.exe，试过：\n  ' + NODE_CANDS.join('\n  ')); process.exit(1); }

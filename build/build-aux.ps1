@@ -10,7 +10,7 @@
 # ★ 编译约束与 build.ps1 相同：/langversion:5，禁插值字符串 / ?. / nameof / 表达式体 / out var。
 
 $ErrorActionPreference = "Stop"
-$build = "D:\AI\agent-soul\build"
+$build = $PSScriptRoot
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) { throw ("找不到 csc：" + $csc) }
 

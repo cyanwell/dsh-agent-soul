@@ -114,14 +114,14 @@ try {
     url: mock.wsUrl,
     transport: transportA,
     tokenProvider: async () => TOKEN,
-    allow: { all: false, chats: ['group:661580035'], private: [] },
+    allow: { all: false, chats: ['group:90000001'], private: [] },
     maxReconnect: 3,
     backoffMs: [40, 60, 80],
     bootId: 'bootA',
   })
   ingA.start()
   ok('连接建立', await waitFor(() => ingA.state === 'connected'), ingA.state)
-  const msg = (o) => Object.assign({ message_type: 'group', group_id: 661580035, user_id: 20001, message_id: 5001, message: [{ type: 'text', data: { text: 'hello' } }] }, o)
+  const msg = (o) => Object.assign({ message_type: 'group', group_id: 90000001, user_id: 20001, message_id: 5001, message: [{ type: 'text', data: { text: 'hello' } }] }, o)
   mock.push(msg())
   mock.push(msg())
   mock.push(msg({ user_id: 10001, message_id: 5002 }))
@@ -138,7 +138,7 @@ try {
   ok('网关侧 0 次 send_*', mock.sends().length === 0, 'sends=' + mock.sends().length + ' calls=' + mock.calls.length)
   ok('★ 握手后 WS 上 0 帧上行（结构性不行动）', mock.framesFromClient === 0, 'framesFromClient=' + mock.framesFromClient)
   const rowsA = storeA.readAll()
-  ok('落盘的 Envelope 字段可读', rowsA.length === 1 && rowsA[0].source === 'onebot' && rowsA[0].messageId === '5001' && rowsA[0].chatId === 'group:661580035', rowsA.length + ' row')
+  ok('落盘的 Envelope 字段可读', rowsA.length === 1 && rowsA[0].source === 'onebot' && rowsA[0].messageId === '5001' && rowsA[0].chatId === 'group:90000001', rowsA.length + ' row')
   ok('payload 保留原事件（含 message 段）', rowsA[0] && Array.isArray(rowsA[0].payload.message) && rowsA[0].payload.message[0].data.text === 'hello')
   ok('raw_ptr 指向 boot+帧号', rowsA[0] && /^onebot:ws#bootA\/\d+$/.test(rowsA[0].raw_ptr), rowsA[0] && rowsA[0].raw_ptr)
 
@@ -183,7 +183,7 @@ try {
     const rec = (o) => JSON.stringify(Object.assign({
       t: T_MS, status: 'pending', auditDeadline: '2026-11-10T05:15:00.000Z', outcome: '',
       tier: 'decide', title: '同一毫秒同一个标题', facts: 'A', why: '因为',
-      chatId: 'group:661580035', kind: 'group', userId: '', groupId: '661580035', level: 1,
+      chatId: 'group:90000001', kind: 'group', userId: '', groupId: '90000001', level: 1,
     }, o))
     const line1 = rec({ facts: 'A' })
     const line2 = rec({ facts: 'B' })
@@ -300,7 +300,7 @@ try {
       events: {
         ingress: {
           mode: 'direct-ws',
-          onebot: { wsUrl: mockD.wsUrl, tokenEnv: 'MOCK_TOKEN', allow: { all: false, chats: ['group:661580035'], private: [] }, maxReconnect: 2, backoffMs: [40, 60] },
+          onebot: { wsUrl: mockD.wsUrl, tokenEnv: 'MOCK_TOKEN', allow: { all: false, chats: ['group:90000001'], private: [] }, maxReconnect: 2, backoffMs: [40, 60] },
         },
       },
     }), 'utf8')
@@ -309,7 +309,7 @@ try {
     const startRes = rt.start()
     ok('start 成功（显式 enabled + 非 readonly）', startRes.started === true && rt.started === true, JSON.stringify(startRes))
     ok('连上 mock 网关', await waitFor(() => rt.status().eventSources.onebot.state === 'connected', 4000), rt.status().eventSources.onebot.state)
-    mockD.push({ message_type: 'group', group_id: 661580035, user_id: 20001, message_id: 7001, message: [{ type: 'text', data: { text: 'status-test' } }] })
+    mockD.push({ message_type: 'group', group_id: 90000001, user_id: 20001, message_id: 7001, message: [{ type: 'text', data: { text: 'status-test' } }] })
     await waitFor(() => rt.status().totals.envelopes >= 1, 3000)
     const payload = eventsIngressPayload(rt, { limit: 5 })
     ok('⑭ 状态带 enabled/connected/lastEventAt/lastError/dedupCount/lastSource 六件',
@@ -341,7 +341,7 @@ try {
   // A9 · 真实队列只读对照（原型 §9，9 条）—— 不重不漏；一个字节都不写
   // ═══════════════════════════════════════════════════════════════════════
   {
-    const REAL = 'D:\\AI\\yanqing-soul\\30-状态\\事件队列.jsonl'
+    const REAL = '<SoulWorkspace>\\30-状态\\事件队列.jsonl'
     if (!fs.existsSync(REAL)) {
       ok('真实队列存在（否则这一组跳过）', false, REAL)
     } else {
@@ -386,7 +386,7 @@ try {
       ok('㉕ 真实队列重放：新增 0 条', lr2.counters.envelopes === 0, 'new=' + lr2.counters.envelopes + ' dup=' + lr2.counters.dup)
       ok('㉖ 真实队列文件未变（sha256 + mtime 全等）', sha(REAL) === shaBefore && fs.statSync(REAL).mtimeMs === mtimeBefore, sha(REAL).slice(0, 12))
       const dirSnap = (d) => fs.readdirSync(d).filter((n) => /事件队列|待发|回执|下发|sessions/.test(n)).map((n) => n + ':' + fs.statSync(path.join(d, n)).size + ':' + fs.statSync(path.join(d, n)).mtimeMs).join('|')
-      ok('㉗ 事件层目录快照可复算（给下一个人做对照的锚）', dirSnap('D:\\AI\\yanqing-soul\\30-状态').length > 0, '')
+      ok('㉗ 事件层目录快照可复算（给下一个人做对照的锚）', dirSnap('<SoulWorkspace>\\30-状态').length > 0, '')
       lr1.stop(); lr2.stop()
     }
     const srcAll = ['src\\events\\ingress-lead-relay.mjs', 'src\\events\\ingress-onebot.mjs', 'src\\events\\store.mjs', 'src\\adapters\\events-http.mjs']
@@ -497,7 +497,7 @@ try {
   group = 'E'
   {
     const TE = '2026-11-10T05:00:00.000Z'
-    const mkLine = (tag) => JSON.stringify({ t: TE, title: '行' + tag, facts: tag, chatId: 'group:661580035', kind: 'group' })
+    const mkLine = (tag) => JSON.stringify({ t: TE, title: '行' + tag, facts: tag, chatId: 'group:90000001', kind: 'group' })
     const L1 = mkLine('1')
     const L2 = mkLine('2')
     const L3 = mkLine('3')
@@ -623,7 +623,7 @@ try {
     })
     const frame = (mid) => ({
       data: JSON.stringify({
-        post_type: 'message', message_type: 'group', group_id: 661580035, user_id: 20001,
+        post_type: 'message', message_type: 'group', group_id: 90000001, user_id: 20001,
         self_id: '10001', message_id: mid, time: 1, message: [{ type: 'text', data: { text: 'm' + mid } }],
       }),
     })

@@ -1,6 +1,6 @@
 // build-ledger-db —— 在 00-记忆库里建真正的账本库（不是内存库）
 // ============================================================================
-// 爀曦 2026-11-12 指出：ledger.sql 现在只在内存库验过，生产还没建表。
+// 开发者 2026-11-12 指出：ledger.sql 现在只在内存库验过，生产还没建表。
 //
 // ★ 这一步只做「建表」，**不迁移任何旧数据**（他定：新记忆入库、旧的原地不动）。
 //   02-墨.jsonl 一条不动 —— 它继续是权威，直到统合真正完成。
@@ -11,9 +11,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const LIB = 'D:/AI/yanqing-soul/00-记忆库'
+const LIB = '<SoulWorkspace>/00-记忆库'
 const DB = path.join(LIB, 'ledger.sqlite')
-const SQL = 'D:/AI/agent-soul/sql/ledger.sql'
+const SQL = '<RepoRoot>/sql/ledger.sql'
 
 const sql = fs.readFileSync(SQL, 'utf8')
 const existed = fs.existsSync(DB)

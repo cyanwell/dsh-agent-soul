@@ -2,7 +2,7 @@
  * 桥 · prunerLive=true 的**线上**路径（独立复核，2026-11-11）
  * ==========================================================
  * 跑法（桥目录）：
- *   node --import "file:///D:/AI/dsh-tools/dsh-yanqing-pruner/test/register.mjs" \
+ *   node --import "file:///<DshTools>/dsh-plugin-pruner/test/register.mjs" \
  *        --test _verify/pruner-sync-independent/wire.live.test.mjs
  *
  * 这份测的是别人没测的那一段：**exec → handleExec → runExec → 适配器 → 真 applyDrops → result 帧**。
@@ -10,7 +10,7 @@
  *
  * 两条前提说明：
  *   ① 走的是临时端口，不碰 7310，不连 DSH / QQ。
- *   ② 桥在源码目录里 import('dsh-yanqing-pruner') 会失败（没有 node_modules）——
+ *   ② 桥在源码目录里 import('dsh-soul-pruner') 会失败（没有 node_modules）——
  *      所以这条用例顺带证明：模块通道拿不到时，agent.ctx 通道仍然能把活干完。
  */
 import test from 'node:test'
@@ -23,8 +23,8 @@ import { pathToFileURL } from 'node:url'
 
 import { apply } from '../../index.js'
 
-const SOUL_WS = 'D:/AI/agent-soul/src/control/ws.mjs'
-const PRUNER = 'file:///D:/AI/dsh-tools/dsh-yanqing-pruner/index.js'
+const SOUL_WS = '<RepoRoot>/src/control/ws.mjs'
+const PRUNER = 'file:///<DshTools>/dsh-plugin-pruner/index.js'
 const SID = 'session-wire-indep'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 

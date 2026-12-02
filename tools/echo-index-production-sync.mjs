@@ -13,7 +13,7 @@ import { buildFromEchoIndexFiles } from './echo-source-build.mjs';
 const NODE=process.execPath;
 const HERE=path.dirname(fileURLToPath(import.meta.url));
 const IMPORTER=path.join(HERE,'echo-index-import.mjs');
-const INDEX='D:/AI/memory/hub/index';
+const INDEX='<MemoryDir>/hub/index';
 const FILES=path.join(INDEX,'files.jsonl');
 const SHARDS=path.join(INDEX,'shards');
 const sha=(b)=>createHash('sha256').update(b).digest('hex');

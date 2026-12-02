@@ -3,7 +3,7 @@
 <link rel='stylesheet' href='/aurora.css'>
 <script src='/aurora.js' defer></script>
 <style>
-/* ★ 2026-11-13：这一页照 v3 的 dsh-yanqing-echo 面板做（15 项体检）。
+/* ★ 2026-11-13：这一页照 v3 的 dsh-soul-echo 面板做（15 项体检）。
    逻辑不搬 —— echo-doctor.mjs 是命令行与面板共用的同一份，v4 只做壳。 */
 :root{
   --bg:var(--as-bg);
@@ -56,7 +56,7 @@ td .detail b{color:var(--ink);font-weight:400}
 .note{color:var(--dim);font-size:11px;margin-top:12px;line-height:1.8}
 </style></head><body>
 <nav>
-  <div class='brand'>砚青 <i>·</i> 器官<em>AGENT SOUL</em></div>
+  <div class='brand'>Agent <i>·</i> 器官<em>AGENT SOUL</em></div>
   
   <a href='/chat'><b></b>调度LLM</a>
   <a href='/'><b></b>星系</a>
@@ -82,7 +82,7 @@ td .detail b{color:var(--ink);font-weight:400}
     <button id='ref'>重新体检</button>
     <span id='cache'></span>
   </div>
-  <p class='note'>★ 这一页只读：它调 <b style='color:var(--ink);font-weight:400'>D:\AI\memory\hub\echo-doctor.mjs</b> 的 runDoctor()，
+  <p class='note'>★ 这一页只读：它调 <b style='color:var(--ink);font-weight:400'><MemoryDir>\hub\echo-doctor.mjs</b> 的 runDoctor()，
   和命令行用的是**同一份逻辑**（不搬进 v4，搬了就会变两份）。体检约 4 秒，结果缓存 5 分钟。</p>
 </main>
 <script>

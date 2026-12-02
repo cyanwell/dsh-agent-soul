@@ -118,7 +118,7 @@ export const OUTPUT_FORMAT = 'echo-snapshot-import-input/1';
 export const OVERRIDE_FORMAT = 'echo-snapshot-import-override/1';
 export const EXIT = Object.freeze({ ok: 0, usage: 2, refused: 3, io: 4 });
 // 绝不许落盘的两个根：仓库自己（快照产物不该混进源码树）与记忆留底库。
-export const FORBIDDEN_OUT_ROOTS = Object.freeze(['D:/AI/agent-soul', 'D:/AI/memory']);
+export const FORBIDDEN_OUT_ROOTS = Object.freeze(['<RepoRoot>', '<MemoryDir>']);
 const SHA_RE = /^[0-9a-f]{64}$/;
 const SID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
 const ROLE_VALUES = new Set(['files', 'words', 'summaries', 'shard']);

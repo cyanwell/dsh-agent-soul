@@ -16,8 +16,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import net from 'node:net'
 
-const SLROOT = 'D:/AI/SnowLuma'
-const SOULROOT = 'C:/Users/pc/Desktop/deepseek harness/agent soul'
+const SLROOT = process.env.ONEBOT_GATEWAY_ROOT || ''
+const SOULROOT = process.env.AGENT_SOUL_PROD || ''
 const PORTS = [3000, 3001, 3002, 3003]
 const log = (m) => console.log(m)
 
@@ -62,14 +62,14 @@ function killByName (name) {
 }
 
 // ---------- ① 网关 ----------
-log('[1/3] 起网关 SnowLuma...')
+log('[1/3] 起网关 OneBotGateway...')
 try {
   spawnSync('powershell', ['-NoProfile', '-Command',
-    "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like '*SnowLuma*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+    "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like '*OneBotGateway*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
   ], { stdio: 'ignore', windowsHide: true })
 } catch (e) {}
 await new Promise((r) => setTimeout(r, 1500))
-const gw = launch(path.join(SLROOT, 'node.exe'), ['./index.mjs'], SLROOT, 'SnowLuma')
+const gw = launch(path.join(SLROOT, 'node.exe'), ['./index.mjs'], SLROOT, 'OneBotGateway')
 if (!gw) { log('网关起不来，停。'); process.exit(1) }
 
 // ---------- ② 等端口 ----------
@@ -78,16 +78,16 @@ const okPorts = await waitPorts(60000)
 if (!okPorts) {
   const states = await Promise.all(PORTS.map((p) => portOpen(p)))
   log('  ✗ 端口没全起来：' + PORTS.map((p, i) => p + '=' + (states[i] ? '通' : '断')).join(' '))
-  log('  → 去看 D:/AI/SnowLuma/snowluma-run-*.log，可能是登录失败')
+  log('  → 去看 <ONEBOT_GATEWAY_ROOT>/snowluma-run-*.log，可能是登录失败')
   process.exit(1)
 }
 log('  ✓ 四个端口都在')
 
 // ---------- ③ core ----------
-log('[3/3] 起 AgentSoul core（听砚青号 3003）...')
+log('[3/3] 起 AgentSoul core（听 OneBot 3003）...')
 let token = ''
 try {
-  const j = JSON.parse(fs.readFileSync(path.join(SLROOT, 'config/onebot_3937956599.json'), 'utf8'))
+  const j = JSON.parse(fs.readFileSync(path.join(SLROOT, 'config/onebot.json'), 'utf8'))
   token = String(j.networks.wsServers[0].accessToken || '')
 } catch (e) {
   log('  ✗ 读不到 token：' + String((e && e.message) || e))

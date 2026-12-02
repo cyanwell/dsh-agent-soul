@@ -17,8 +17,8 @@ import path from 'node:path'
 // ★ 目标可注入（--target <path>）：自检要在一份**副本**上验打补丁的行为，
 //   不能拿真的 hub.js 去试（那是正在跑的插件的代码）。
 const DEFAULT_TARGETS = [
-  'D:/AI/dsh/home/profiles/desktop/node_modules/dsh-aurabot-qq/src/chat/hub.js',
-  'D:/AI/dsh/node_modules/dsh-aurabot-qq/src/chat/hub.js',
+  '<DshHome>/home/profiles/desktop/node_modules/dsh-aurabot-qq/src/chat/hub.js',
+  '<DshHome>/node_modules/dsh-aurabot-qq/src/chat/hub.js',
 ]
 function targetsFromArgv (argv) {
   const i = argv.indexOf('--target')

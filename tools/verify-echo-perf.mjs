@@ -5,7 +5,7 @@ import { searchWindowVectors } from '../src/db/echo-window-search.mjs';
 import { searchEchoSourceVectors } from '../src/db/echo-vectors.mjs';
 import { vectorCacheStats } from '../src/db/echo-vector-cache.mjs';
 
-const DB = 'D:/AI/agent-soul/data/meta.sqlite';
+const DB = '<RepoRoot>/data/meta.sqlite';
 const SRC = 'echo-7dc13d639f0d5236a0de9354b38e37d7';
 const DIM = 512;
 

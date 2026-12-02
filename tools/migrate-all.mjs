@@ -25,7 +25,7 @@ const val = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[
 const DRY = flag('dry-run');
 const FORCE = flag('force');
 const LIMIT = Number(val('limit', '0')) || 0;
-const SRC = val('src', 'D:/AI/dsh/home/sessions');
+const SRC = val('src', '<DshHome>/home/sessions');
 
 const cfg = loadConfig();
 const store = new SessionStore(cfg.dataDir);

@@ -17,7 +17,7 @@ import { openMetaStore, V4_NAMESPACE } from '../src/db/index.mjs'
 import { loadConfig, ROOT as REPO_ROOT } from '../src/config.mjs'
 
 // ★★★ 2026-11-13 修（群友的品鉴报告指出，P0-1）：这里原来写死
-//   `C:/Users/pc/Desktop/deepseek harness/agent soul/data` —— 我自己的机器路径。
+//   `<AgentSoulInstallDir>/data` —— 我自己的机器路径。
 //
 //   后果比看起来严重：**别人机器上全新安装，检索 100% 不可用。**
 //     /api/search 依赖 <dataDir>/meta.sqlite；
@@ -38,7 +38,7 @@ const DATA_DIR = (() => {
 const ROOT = DATA_DIR
 const SESS = path.join(ROOT, 'sessions')
 
-// ★ 2026-11-12 爀曦定：库挪到统一记忆库（00-记忆库）。路径从 config.json 的 memory 段读，
+// ★ 2026-11-12 开发者定：库挪到统一记忆库（00-记忆库）。路径从 config.json 的 memory 段读，
 //   **不再写死 data/** —— 否则这个脚本会往旧位置建一个新库，
 //   而 core 读的是新位置，于是「索引看着建了、检索却是空的」。
 const MEM = (() => {

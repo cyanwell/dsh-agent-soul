@@ -37,7 +37,7 @@
  *   })
  *   client.state({ contextTokens: 482000, contextWindow: 1048576, turnId: 't-7' })
  *
- * ★ 本文件的原型是 D:\AI\dsh-tools\dsh-agent-soul-bridge\ws.js（DSH 插件那份，自包含、不跨仓库 import）。
+ * ★ 本文件的原型是 <DshHome>-tools\dsh-agent-soul-bridge\ws.js（DSH 插件那份，自包含、不跨仓库 import）。
  *   两份是同一套事实的两面：插件那份只做传输，这份多了 hello/回执/重连的协议层。改动请两边对照。
  */
 

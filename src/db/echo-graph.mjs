@@ -15,7 +15,7 @@
  *   same_block 同一压缩块          —— 「被一起压缩的」
  * ★ 语义相似（向量）以后作为**权重维度**并入，不另立边型。
  *
- * 权重口径（爀曦 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系。
+ * 权重口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系。
  */
 
 /**
@@ -36,7 +36,7 @@ export const GRAPH_WEIGHTS = Object.freeze({
   session: 0.15,   // 与种子同会话
   relation: 0.10,  // 边自身的 weight
 });
-// ★ 排序口径（爀曦 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系，
+// ★ 排序口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系，
 //   再加一条「种子优先」——它不是新的一维，而是「这个词在这行里」这个事实本身。
 //   不这么写会出现：邻居和种子同分（实测都是 0.696713），于是真命中被邻居挤掉。
 
@@ -85,55 +85,85 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     'select rowid as rid, echo_source_id as sid, word_ord, session, seq' +
     ' from echo_words where rowid in (' + ph + ')'
   );
-  const wordRows = wordStmt.all.apply(wordStmt, rids);
+  let wordRows = wordStmt.all.apply(wordStmt, rids);
+  if (o.echoSourceId) wordRows = wordRows.filter(function (w) { return w.sid === o.echoSourceId; });
+  if (wordRows.length === 0) {
+    return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
+  }
   const seedMap = new Map();
   for (const r of seedRows) seedMap.set(Number(r.rid), Number(r.bm25));
   for (const w of wordRows) w.bm25 = seedMap.get(Number(w.rid));
-  const srcId = o.echoSourceId || (wordRows[0] && wordRows[0].sid) || null;
-  if (!srcId) return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
+
+  const nsMap = new Map();
+  try {
+    for (const s of metaDb.prepare('select echo_source_id as sid, namespace from echo_index_sources').all()) {
+      nsMap.set(s.sid, s.namespace || 'log');
+    }
+  } catch {}
+
+  const bySid = new Map();
+  for (const w of wordRows) {
+    if (!bySid.has(w.sid)) bySid.set(w.sid, []);
+    bySid.get(w.sid).push(w);
+  }
+  const srcIds = [...bySid.keys()];
+  const srcId = o.echoSourceId || srcIds[0] || null;
   timings.mapMs = Date.now() - t0 - timings.seedMs;
 
   const t1 = Date.now();
-  const seedNodes = wordRows.map(function (w) { return 'w:' + w.word_ord; });
-  const nph = seedNodes.map(function () { return '?'; }).join(',');
-  const edgeStmt = graphDb.prepare(
-    'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') limit ?'
-  );
-  const edges = edgeStmt.all.apply(edgeStmt, [srcId].concat(seedNodes, [hopLimit]));
+  const keyOf = function (sid, nodeId) { return sid + '\u0000' + nodeId; };
+  const seedKeySet = new Set();
+  const relW = new Map();
+  const candBySid = new Map();
+  let expandedTotal = 0;
+
+  for (const sid of srcIds) {
+    const sWords = bySid.get(sid);
+    const seedNodes = sWords.map(function (w) { return 'w:' + w.word_ord; });
+    for (const nid of seedNodes) seedKeySet.add(keyOf(sid, nid));
+
+    const nph = seedNodes.map(function () { return '?'; }).join(',');
+    const edgeStmt = graphDb.prepare(
+      'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') limit ?'
+    );
+    const edges = edgeStmt.all.apply(edgeStmt, [sid].concat(seedNodes, [hopLimit]));
+    expandedTotal += edges.length;
+
+    const cands = new Set(seedNodes);
+    for (const e of edges) {
+      const k = keyOf(sid, e.dst);
+      const w = Number(e.weight) || 0;
+      if (!relW.has(k) || relW.get(k) < w) relW.set(k, w);
+      cands.add(e.dst);
+    }
+    candBySid.set(sid, [...cands]);
+  }
   timings.expandMs = Date.now() - t1;
 
   const t2 = Date.now();
-  const seedSet = new Set(seedNodes);
-  const relW = new Map();
-  for (const e of edges) {
-    const w = Number(e.weight) || 0;
-    if (!relW.has(e.dst) || relW.get(e.dst) < w) relW.set(e.dst, w);
-  }
-  const candIds = seedNodes.slice();
-  for (const id of relW.keys()) if (!seedSet.has(id)) candIds.push(id);
-
-  const cph = candIds.map(function () { return '?'; }).join(',');
-  const nodeStmt = graphDb.prepare(
-    'select node_id, kind, session, seq, t_ms, calls from gn' +
-    ' where sid = ? and node_id in (' + cph + ')'
-  );
-  const nodeRows = nodeStmt.all.apply(nodeStmt, [srcId].concat(candIds));
   const nodeMap = new Map();
-  for (const n of nodeRows) nodeMap.set(n.node_id, n);
+  for (const [sid, candIds] of candBySid) {
+    const cph = candIds.map(function () { return '?'; }).join(',');
+    const nodeStmt = graphDb.prepare(
+      'select node_id, kind, session, seq, t_ms, calls from gn' +
+      ' where sid = ? and node_id in (' + cph + ')'
+    );
+    const nodeRows = nodeStmt.all.apply(nodeStmt, [sid].concat(candIds));
+    for (const n of nodeRows) nodeMap.set(keyOf(sid, n.node_id), { sid: sid, ns: nsMap.get(sid) || 'log', node: n });
+  }
 
   const seedSessions = new Set(wordRows.map(function (w) { return w.session; }));
   const scored = [];
-  for (const id of candIds) {
-    const n = nodeMap.get(id);
-    if (!n) continue;
-    const isSeed = seedSet.has(id);
+  for (const [k, item] of nodeMap) {
+    const n = item.node;
+    const isSeed = seedKeySet.has(k);
     const ts = timeScore(Number(n.t_ms), nowMs, halfLife);
     const cs = callScore(n.calls);
     const ss = seedSessions.has(n.session) ? 1 : 0;
-    const rs = Number(relW.get(id)) || (isSeed ? 1 : 0);
+    const rs = Number(relW.get(k)) || (isSeed ? 1 : 0);
     const score = GRAPH_WEIGHTS.seed * (isSeed ? 1 : 0) + GRAPH_WEIGHTS.time * ts +
       GRAPH_WEIGHTS.calls * cs + GRAPH_WEIGHTS.session * ss + GRAPH_WEIGHTS.relation * rs;
-    scored.push({ nodeId: id, kind: n.kind, session: n.session, seq: n.seq,
+    scored.push({ sid: item.sid, ns: item.ns, nodeId: n.node_id, kind: n.kind, session: n.session, seq: n.seq,
       tMs: Number(n.t_ms), calls: Number(n.calls), score: score, seed: isSeed });
   }
   scored.sort(function (a, b) { return b.score - a.score; });
@@ -142,14 +172,15 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const top = scored.slice(0, limit);
   return {
     ok: true, query: query, echoSourceId: srcId,
-    seed: wordRows.length, expanded: edges.length, candidates: scored.length,
+    ...(srcIds.length > 1 ? { echoSourceIds: srcIds } : {}),
+    seed: wordRows.length, expanded: expandedTotal, candidates: scored.length,
     weights: GRAPH_WEIGHTS,
     results: top.map(function (x) {
       return {
         nodeId: x.nodeId, kind: x.kind, session: x.session, seq: x.seq,
         t: x.tMs ? new Date(x.tMs).toISOString() : null,
         calls: x.calls, score: Number(x.score.toFixed(6)), fromSeed: x.seed,
-        ptr: 'log:' + x.session + '#seq=' + x.seq,
+        ptr: x.ns + ':' + x.session + '#seq=' + x.seq,
       };
     }),
     timings: timings, totalMs: Date.now() - t0,

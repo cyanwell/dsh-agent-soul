@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SRC = 'D:/AI/agent-soul';
-const CFG = 'C:/Users/pc/Desktop/deepseek harness/agent soul/config.json';
-const HUB = 'D:/AI/dsh/home/mcp-hub/servers.json';
+const SRC = '<RepoRoot>';
+const CFG = '<AgentSoulInstallDir>/config.json';
+const HUB = '<DshHome>/home/mcp-hub/servers.json';
 const hits = [];
 const add = (sev, where, msg) => hits.push({ sev, where, msg });
 

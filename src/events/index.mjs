@@ -278,7 +278,7 @@ export function createEventsIngress (opts = {}) {
       ownerQQ: (config.events && config.events.wake && config.events.wake.ownerQQ)
         || (config.integrations && config.integrations.ownerQQ) || '',
       selfId: (config.events && config.events.ingress && config.events.ingress.onebot && config.events.ingress.onebot.selfId) || '',
-      // ★ 一组「还算我自己」的 id。两个 QQ 号都是同一个人（砚青），
+      // ★ 一组「还算我自己」的 id。多个 QQ 号都指代同一个Bot身份，
       //   群里 @ 哪个都该算叫到我 —— 而收消息的那只耳朵可能只是其中一个号。
       selfIds: (config.events && config.events.wake && config.events.wake.selfIds) || [],
       policy: (config.events && config.events.wake && config.events.wake.policy) || undefined,

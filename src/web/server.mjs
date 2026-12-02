@@ -203,8 +203,10 @@ const CFG_GROUPS = [
       // ★ 1.0.2：协议是新的第一栏 —— 它决定端点路径、鉴权头、默认地址三件事。
       //   这里只收两个值；客户端遇到别的值会**报错**，不会猜一个继续跑。
       { key: 'llm.protocol', label: '协议', type: 'string', restart: true,
-        pattern: /^(openai|anthropic)$/i, patternMessage: '只能是 openai 或 anthropic',
-        note: 'openai = POST <地址>/chat/completions；anthropic = POST <地址>/v1/messages（带 anthropic-version 与 x-api-key）。' },
+        pattern: /^(openai|anthropic|gemini)$/i, patternMessage: '只能是 openai、anthropic 或 gemini',
+        note: 'openai = POST <地址>/chat/completions；anthropic = POST <地址>/v1/messages；gemini = Google Gemini generateContent。' },
+      { key: 'llm.provider', label: '供应商', type: 'string', restart: true, allowNull: true,
+        note: '预设供应商 id（如 deepseek-official、openai、anthropic、gemini、openrouter、siliconflow、zhipu、dashscope、moonshot、ollama）或 config.llm.providers 里的自定义键。' },
       { key: 'llm.baseUrl', label: '接口地址', type: 'string', restart: true, allowNull: true,
         pattern: /^https?:\/\/[^\s]+$/i, patternMessage: '要是一个 http(s):// 开头的地址',
         note: '模型请求发往哪里。**留空 = 用该协议的官方默认地址**（openai → https://api.deepseek.com，anthropic → https://api.deepseek.com/anthropic）。不带 /chat/completions，也不带 /v1/messages。' },
@@ -288,7 +290,7 @@ const CFG_GROUPS = [
         note: '这两个整点之间不动，例如 [2, 7]；留空 = 不设。' },
       // ★★ 2026-11-10 D 切片：字段名从 session 改成 targetSession，语义也换了 ——
       //   旧值**不自动迁移**（旧语义是「没有就新建 autonomy 容器」，那从来不是谁指定的目标）。
-      // ★★★ 2026-11-11 语义修正（爀曦：「自主默认下发 lead，lead 会话 id 会随交接变化，
+      // ★★★ 2026-11-11 语义修正（开发者：「自主默认下发 lead，lead 会话 id 会随交接变化，
       //   所以默认动态匹配」）：D 切片把「留空」读成了「不下发」，那是**把能力收窄**了。
       { key: 'autonomy.targetSession', label: '自主下发给哪个会话', type: 'string', allowNull: true, restart: true,
         note: '★ 留空 = 跟随《墨》当前 lead（动态）；显式填写 = 固定覆盖（不请求心跳）；无法解析（心跳不可用 / 没主导 / 缺 id / 歧义）= 不下发。'
@@ -341,7 +343,7 @@ const CFG_GROUPS = [
         pattern: /^https?:\/\/[^\s]+$/i, patternMessage: '要是一个 http(s):// 开头的地址',
         note: '只想单独指心跳时填整条 URL（例如 …/heartbeat/auto）。留空 = <DSH 地址>/heartbeat/auto。' },
       { key: 'integrations.dshLogDir', label: 'DSH 启动日志目录', type: 'path', pathKind: 'dir', restart: true, allowNull: true,
-        note: '心跳地址**自动发现**用：读这里最新的 server-*.out.log，只取 http://127.0.0.1:<port> 这个 origin（查询串/token 当场丢弃）。留空 = <DSH_HOME>/guard/logs（本机 = D:/AI/dsh/home/guard/logs）。' },
+        note: '心跳地址**自动发现**用：读这里最新的 server-*.out.log，只取 http://127.0.0.1:<port> 这个 origin（查询串/token 当场丢弃）。留空 = <DSH_HOME>/guard/logs（本机 = <DshHome>/home/guard/logs）。' },
       { key: 'integrations.dshOriginFile', label: '心跳 origin 文件', type: 'path', pathKind: 'file', restart: true, allowNull: true,
         note: '心跳插件启动时写下的 dsh-origin.txt（内容就是它自己的 origin）。留空 = 开发机默认路径（文件存在才用，分发版不用）。' },
       { key: 'integrations.timeoutMs', label: '只读超时', type: 'int', min: 200, max: 15000, unit: 'ms', restart: true,
@@ -739,7 +741,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null }) {
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -748,7 +750,7 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   //   在 createServer 里只建一次，是为了让「上次读到的值」能跨请求活下来：
   //   DSH 重启的那几十秒里，面板不该从「有数」瞬间变「全空」—— 那会让人以为是自己这边坏了。
   // ★ 2026-11-13：把 autumn 传进去 —— DSH 心跳不通时，这一格改用本进程判定。
-  //   （爀曦：「心跳插件集成到 v4 之后就禁用 DSH 侧的心跳插件」）
+  //   （开发者：「心跳插件集成到 v4 之后就禁用 DSH 侧的心跳插件」）
   const collectRuntimeStatus = createRuntimeStatusCollector({ config, control, loop, autonomy });
   // ★ 2026-11-12：会话调度器**只建一次** —— 它自己带计数（counts / noHost / lastOutcome），
   //   每个请求新建的话，观测面永远是刚开机的样子。
@@ -791,7 +793,7 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   //   搬走的是算式，不是语义：一个都 stat 不到 → null（未知），不是 0（真的 0 字节）。
   const measureCacheBytes = () => measureCacheBytesOf(store, config);
   // ★ 同一个进程、同一个端口，既服务 UI 也服务 MCP。
-  //   理由：爀曦 2026-11-07 说清了形态 ——「双击桌面图标 → 程序界面出来了，MCP 服务器也起来了」。
+  //   理由：开发者 2026-11-07 说清了形态 ——「双击桌面图标 → 程序界面出来了，MCP 服务器也起来了」。
   //   两个进程 = 要起两次 = 用户会忘。**一个进程两个职责**才对。
   let mcpHandler = null;
   (async () => { try { const m = await import('../adapters/mcp-http.mjs'); mcpHandler = m.createMcpHttpHandler(); } catch { /* 没挂上也不影响 UI */ } })();
@@ -869,14 +871,14 @@ const PAGE_INJECT = (() => {
 
     try {
       // —— 静态壳 ——
-      // ★★ 2026-11-11（爀曦拍板）：**首页是对话页，不是监控台**。
+      // ★★ 2026-11-11（开发者拍板）：**首页是对话页，不是监控台**。
       //   起因：打开旧首页（dashboard）时它要装配 81 个会话的索引 + 读会话元数据，
       //   叠上后台那个每 30 秒一次、每次「跳过 1352 个没变的」会话扫描（实测最长阻塞 3076ms），
       //   WebView2 等不到就 ConnectionAborted —— 用户看到的是「页面加载失败」。
       //   判据：**v4 的正面是它自己那个 LLM 的对话界面；监控台是后台，不该挡在门口。**
       //   所以 / 给对话（shell.html，纯 /api/turn，不碰会话索引），dashboard 挪到 /dashboard。
       if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
-        /* ★ 2026-11-13（爀曦定）：首页 = 星系。
+        /* ★ 2026-11-13（开发者定）：首页 = 星系。
            11-11 那条「首页给对话」的判据仍然成立（对话是正面、监控台是后台），
            但星系不是监控台 —— 它是「这个我在哪儿、什么状态」的第一眼。
            骨架先渲染（canvas + 加载态），数据后到，不阻塞首屏。 */
@@ -981,7 +983,7 @@ const PAGE_OF = {
   //   两页可以合成一页。params 独有的四个统计数（总数/改动/环境变量/重启）已搬进 settings 顶部。
         '/settings': 'settings.html',
         '/organs': 'organs.html',
-  // ★ 2026-11-18：上下文成分视图（爀曦：「要展示上下文具体的内容才行」）
+  // ★ 2026-11-18：上下文成分视图（开发者：「要展示上下文具体的内容才行」）
   '/context': 'context.html',
         '/diary': 'diary.html',
         '/yantai': 'yantai.html',
@@ -998,11 +1000,11 @@ const PAGE_OF = {
   //     ① src/aurabot/client/client.js 在，260931 字节；
   //     ② GET /aurabot-client.js → 200；
   //     ③ /vendor/react.min.js 10751B、/vendor/react-dom.min.js 131835B、/aurora.css、/aurora.js 全部 200。
-  //   所以那一版不是「脚本永远 404」，是能跑的。爀曦 23:30 报「自带界面丢了」指的就是这一行。
+  //   所以那一版不是「脚本永远 404」，是能跑的。开发者 23:30 报「自带界面丢了」指的就是这一行。
   //   ★ 教训：写「实测不存在」时把命令和输出一起留下 —— 否则后来的人没法复核那句话。
   //   旧的 aurabot.html（自包含只读仪表盘）仍在磁盘上，手敲 /aurabot.html 还能看。
   '/aurabot': 'aurabot-panel.html',
-        // ★ 2026-11-13：echo 体检页（v3 的 dsh-yanqing-echo 在 v4 的对应物）
+        // ★ 2026-11-13：echo 体检页（v3 的 dsh-soul-echo 在 v4 的对应物）
         '/echo': 'echo.html',
         // ★ 2026-11-13：台账面板（v3 的 lead-waker 面板在 v4 的对应物）
         '/waker': 'waker.html',
@@ -1129,7 +1131,7 @@ const PAGE_OF = {
           t: x.t, title: String(x.title || '').slice(0, 80), stage: x.stage,
           charter: x.charter, note: String(x.charterNote || '').slice(0, 100),
         }));
-        // ★★ 2026-11-11（爀曦报的）：界面上永远挂着「投递中 3 / 投递失败 3」，而那三件事早完成了。
+        // ★★ 2026-11-11（开发者报的）：界面上永远挂着「投递中 3 / 投递失败 3」，而那三件事早完成了。
         //   查到真因：`lead-waker-已投递.json` 里留着**陈旧记录** ——
         //     · inflight 三条 phase=sent，挂了 **14 小时**（投递是秒级的事，它不可能还在途）；
         //     · fails 十二条，最老那条是 **5 天前**。
@@ -1164,53 +1166,61 @@ const PAGE_OF = {
         const t0 = Date.now();
         const prof = [];
         const mark = (n, t) => prof.push(n + ':' + (Date.now() - t));
-        const _t1 = Date.now();
-        const metas = fresh ? store.list({ fresh: true }) : store.list();
-        mark('list', _t1);
-        const _t2 = Date.now();
-        // ★★★ 2026-11-17（阶段 2）：**这里原来同步建索引，已改掉。**
-        //   与 /api/status 同一个病，实测（fs-watch 抓的调用栈）：
-        //     readFileSync _index.cache 124.8MB  **1,458 ms**
-        //       ← store.mjs:469(buildIndex) ← server.mjs:1129(/api/overview)
-        //   面板轮询 /api/overview 就等于每轮同步整读 124.8MB。
-        //   现在的口径：**没建就报 0 行 + 踢一次后台构建**，请求路径不做重活。
-        if (!store.ixBuilt) {
-          try {
-            if (typeof store.buildIndexAsync === 'function') store.buildIndexAsync({ yieldMs: 8 }).catch(() => {});
-          } catch { /* 拉不起来也不挡这一页 */ }
-        }
-        mark('buildIndex', _t2);
+        const kr = (kernel && kernel.isReady && kernel.isReady())
+          ? await kernel.overview(fresh, 4000).catch(() => null)
+          : null;
 
-        const _t3 = Date.now();
+        let metas = [];
         let indexRows = 0;
-        if (store.ix && typeof store.ix.forEach === 'function') {
-          for (const [, arr] of store.ix) indexRows += Array.isArray(arr) ? arr.length : 0;
-        }
-
-        const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
-        mark('indexRows', _t3);
-        const _t4 = Date.now();
         let dataBytes = 0, cacheBytes = 0;
-        if (!diskCache || Date.now() - diskAt > DISK_TTL) {
-          try { for (const m of metas) dataBytes += sizeOf(path.join(store.root, m.id, 'frames.jsonl')) + sizeOf(path.join(store.root, m.id, 'index.jsonl')); } catch {}
-          cacheBytes = measureCacheBytes();
-          diskCache = { dataBytes, cacheBytes }; diskAt = Date.now();
-        } else { dataBytes = diskCache.dataBytes; cacheBytes = diskCache.cacheBytes; }
-
-        mark('disk', _t4);
-        const _t5 = Date.now();
-        // 检索实测（挑一个真实存在的会话，量一次）
         let searchMs = null, searchHits = 0;
-        try {
-          if (metas.length) {
-            const probe = metas[0].id;
-            const t1 = Date.now();
-            searchHits = store.search(probe, '会话').length;
-            searchMs = Date.now() - t1;
-          }
-        } catch { /* 量不到就 null */ }
 
-        mark('search', _t5);
+        if (kr && kr.ok) {
+          mark('rustKernel', t0);
+          indexRows = kr.indexRows || 0;
+          dataBytes = kr.dataBytes || 0;
+          cacheBytes = kr.cacheBytes != null ? kr.cacheBytes : null;
+          searchMs = kr.searchMs != null ? kr.searchMs : null;
+          searchHits = kr.searchHits || 0;
+          metas = { length: kr.sessions || 0 };
+        } else {
+          const _t1 = Date.now();
+          metas = fresh ? store.list({ fresh: true }) : store.list();
+          mark('list', _t1);
+          const _t2 = Date.now();
+          if (!store.ixBuilt) {
+            try {
+              if (typeof store.buildIndexAsync === 'function') store.buildIndexAsync({ yieldMs: 8 }).catch(() => {});
+            } catch { /* 拉不起来也不挡这一页 */ }
+          }
+          mark('buildIndex', _t2);
+
+          const _t3 = Date.now();
+          if (store.ix && typeof store.ix.forEach === 'function') {
+            for (const [, arr] of store.ix) indexRows += Array.isArray(arr) ? arr.length : 0;
+          }
+
+          const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+          mark('indexRows', _t3);
+          const _t4 = Date.now();
+          if (!diskCache || Date.now() - diskAt > DISK_TTL) {
+            try { for (const m of metas) dataBytes += sizeOf(path.join(store.root, m.id, 'frames.jsonl')) + sizeOf(path.join(store.root, m.id, 'index.jsonl')); } catch {}
+            cacheBytes = measureCacheBytes();
+            diskCache = { dataBytes, cacheBytes }; diskAt = Date.now();
+          } else { dataBytes = diskCache.dataBytes; cacheBytes = diskCache.cacheBytes; }
+
+          mark('disk', _t4);
+          const _t5 = Date.now();
+          try {
+            if (metas.length) {
+              const probe = metas[0].id;
+              const t1 = Date.now();
+              searchHits = store.search(probe, '会话').length;
+              searchMs = Date.now() - t1;
+            }
+          } catch { /* 量不到就 null */ }
+          mark('search', _t5);
+        }
         const _t6 = Date.now();
         const mem = process.memoryUsage();
         const pr = (() => { try { return persona && persona.render(); } catch { return null; } })();
@@ -1237,7 +1247,7 @@ const PAGE_OF = {
           //   判据：ready && （从没失败过 或 最后一次成功晚于最后一次失败）
           ...llmUsability(loop.llm),
           // ★ 2026-11-07 加：**缺模型时告诉用户去哪填**，而不只是「未配」。
-          //   爀曦定：「发布的时候可以留空，要求用户填写」——
+          //   开发者定：「发布的时候可以留空，要求用户填写」——
           //   那就必须有一句话说清怎么填，否则「留空」等于「坏了」。
           llmHint: loop.llm.ready() ? null : {
             what: '还差一个 API Key',
@@ -1460,18 +1470,28 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return { name: '人格占比', key: 'watermark', value: pct + '%', note: (pr ? pr.used : 0) + 'B / 预算 ' + (pr ? pr.budget : 0) + 'B（字节 ÷ 字节）' + (pr && pr.dropped && pr.dropped.length ? '（丢 ' + pr.dropped.length + ' 项）' : ''), level: wm ? wm.level : 'ok' };
         }));
 
-        // ⑤ 书房扫描
+        // ⑤ 书房扫描（优先 Rust 内核缓存读）
+        let kernelSoul = null;
+        if ((!soulIdx || !soulIdx.stats().files) && kernel && kernel.isReady && kernel.isReady()) {
+          const own = config.soul && config.soul.root;
+          const root = own || devPathOr('soulRoot', null);
+          if (root) {
+            kernelSoul = await kernel.soulScan({ root, ttl: (config.soul && config.soul.ttl) || 5000 }, 2000).catch(() => null);
+          }
+        }
         out.push(safe(() => {
-          // ★ 不硬编码任何人的书房路径 —— 发布版带着我的 1657 个文件是错的。
-          // ★ 2026-11-11 补：但「没写进配置」≠「不知道在哪」。本机书房真实存在于
-          //   DEV_PATHS.soulRoot，判据是**目录存在才用**（devPathOr）。所以：
-          //   显式配置优先；没配就自动发现；两者都没有才说「未配置」。
-          //   装到别人机器上没有那个目录 —— 行为与以前一字不差。
           const own = config.soul && config.soul.root;
           const root = own || devPathOr('soulRoot', null);
           if (!root) return { name: '书房', key: 'soul', value: '—', note: '未配置（config.soul.root，且本机没有默认书房）', level: 'ok' };
-          // 自动发现要在卡上说出来 —— 不声不响读开发机路径，正是 R1 要消灭的那件事。
           const via = own ? '' : ('自动发现' + ' · ');
+          if (kernelSoul && kernelSoul.ok && kernelSoul.data && kernelSoul.data.files) {
+            const d = kernelSoul.data;
+            return {
+              name: '书房', key: 'soul', value: d.files + ' 文件',
+              note: via + d.mb + 'MB · Rust 扫描 ' + d.tookMs + 'ms',
+              level: 'ok',
+            };
+          }
           if (!soulIdx) {
             soulIdx = new SoulIndex(root, {
               ttl: (config.soul && config.soul.ttl) || 5000,
@@ -1479,10 +1499,6 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             });
             if (typeof soulIdx.loadManifestFromCache === 'function') soulIdx.loadManifestFromCache();
           }
-          // ★★ 2026-11-17（阶段 1）：这里原来是**每次请求都同步 refresh()** ——
-          //   那是 1.6~4 秒的目录树遍历，挂在 /api/organs 上等于「面板每刷一次就按住事件循环几秒」。
-          //   现在：清单已经有人（warmup / 后台核对）负责，本卡只报**已知的读数**。
-          //   ★ 不拿 0 顶：没有清单就说「还没核对」，不写「0 个文件」。
           const st = soulIdx.stats();
           if (!st.files) {
             return { name: '书房', key: 'soul', value: '—', note: via + '清单还没建立（等预热或后台核对）', level: 'warn' };
@@ -1505,31 +1521,60 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return card;
         }));
 
-        // ⑦ 换气诊断 —— ★ 2026-11-07 加。
-        //
-        //   ★ 为什么不每次请求都真跑：它扫 5600 帧要 740ms，挂进 /api/organs 会把面板拖慢。
-        //     所以**懒加载 + 缓存**：第一次请求跑一次，之后 10 分钟复用。
-        //   ★ 为什么缓存而不是永不刷新：诊断的是「历史」，而历史在长（新帧在写）。
-        //     10 分钟是「够新」和「不拖慢」之间的折中 —— 是判断，不是标准值。
+        // ⑦ 换气诊断 —— ★ 优先走 Rust 内核非阻塞异步扫描；绝不让同步 store.load(347MB) 卡死 /api/organs 12000ms。
+        let kernelDiag = null;
+        if (kernel && kernel.isReady && kernel.isReady()) {
+          kernelDiag = await kernel.diagnose({ cached: true, limit: 30 }, 2500).catch(() => null);
+        }
         out.push(safe(() => {
+          if (kernelDiag && kernelDiag.ok) {
+            if (kernelDiag.pending) {
+              return { name: '换气诊断', key: 'diagnose', value: '扫描中…', note: 'Rust 内核正在后台流式扫描最新会话（' + (kernelDiag.session || '') + '）', level: 'ok' };
+            }
+            const total = kernelDiag.total || 0;
+            const by = kernelDiag.byKind || {};
+            const parts = Object.entries(by).map(([k, v]) => k + ' ' + v).join(' · ');
+            const alive = (kernelDiag.items || []).filter((c) => c.alive !== false).length;
+            return {
+              name: '换气诊断',
+              key: 'diagnose',
+              value: total + ' 段',
+              note: (total ? (parts + '　★ ' + alive + ' 段要管') : '没发现可疑段') + ' · Rust ' + (kernelDiag.tookMs || 0) + 'ms',
+              level: alive > 5 ? 'warn' : 'ok',
+            };
+          }
           const TTL = 10 * 60 * 1000;
           const c = globalThis.__diagCache;
           if (!c || Date.now() - c.at > TTL) {
             const list = store.list();
             const target = [...list].sort((x, y) => (y.mtime || 0) - (x.mtime || 0))[0];
             if (!target) return { name: '换气诊断', key: 'diagnose', value: '—', note: '没有会话', level: 'ok' };
-            const st = store.load(target.id);
-            const r = diag(st && st.frames ? st.frames : []);
-            globalThis.__diagCache = { at: Date.now(), r, sid: target.id };
+            // 文件过大时不阻塞请求线程：异步后台计算，立即先返回缓存或提示
+            if ((target.bytes || 0) >= 16 * 1048576) {
+              if (!globalThis.__diagBgRunning) {
+                globalThis.__diagBgRunning = true;
+                setImmediate(() => {
+                  try {
+                    const st = store.load(target.id);
+                    const r = diag(st && st.frames ? st.frames : []);
+                    globalThis.__diagCache = { at: Date.now(), r, sid: target.id };
+                  } catch {}
+                  globalThis.__diagBgRunning = false;
+                });
+              }
+              if (!c) {
+                return { name: '换气诊断', key: 'diagnose', value: '扫描中…', note: '大会话后台诊断中（' + Math.round((target.bytes || 0) / 1048576) + 'MB）', level: 'ok' };
+              }
+            } else {
+              const st = store.load(target.id);
+              const r = diag(st && st.frames ? st.frames : []);
+              globalThis.__diagCache = { at: Date.now(), r, sid: target.id };
+            }
           }
           const cc = globalThis.__diagCache;
           const n = cc && cc.r ? cc.r.candidates.length : 0;
           const by = (cc && cc.r && cc.r.stats && cc.r.stats.byKind) || {};
           const parts = Object.entries(by).map(([k, v]) => k + ' ' + v).join(' · ');
-          // ★ 2026-11-07：**「要管几段」比「总共几段」有用**。
-          //   dup 报的 392 帧是已止血的历史（本库只追加，清不掉也不该清），
-          //   把它和「还在绕圈」混在一句「2 段」里，人就得自己再判断一遍。
-          //   ★ 判据：只有 alive !== false 的才算「要管」—— 明确说了已止血的不算。
           const alive = (cc && cc.r ? cc.r.candidates : []).filter((c) => c.alive !== false).length;
           return {
             name: '换气诊断',
@@ -1561,6 +1606,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const wantKind = u.searchParams.get('kind') || '';
         const lim = Math.max(1, Math.min(200, Number(u.searchParams.get('limit')) || 30));
         try {
+          if (kernel && kernel.isReady && kernel.isReady()) {
+            const kd = await kernel.diagnose({ session: wantSid, kind: wantKind, limit: lim, cached: false }, 8000).catch(() => null);
+            if (kd && kd.ok !== undefined) return json(res, 200, kd);
+          }
           const list = store.list();
           let target = null;
           if (wantSid) {
@@ -1644,6 +1693,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           probing,
           record: cur.record,
         });
+      }
+
+      if (p === '/api/llm/providers' && req.method === 'GET') {
+        const list = (llm && typeof llm.listProviders === 'function') ? llm.listProviders() : [];
+        return json(res, 200, { ok: true, activeProvider: llm?.provider || config?.llm?.provider || null, activeModel: llm?.model || config?.llm?.model || null, providers: list });
+      }
+      if (p === '/api/llm/models' && req.method === 'GET') {
+        const wantProv = url.searchParams.get('provider') || '';
+        const list = (llm && typeof llm.listModels === 'function') ? llm.listModels(wantProv) : [];
+        return json(res, 200, { ok: true, activeProvider: llm?.provider || null, activeModel: llm?.model || null, models: list });
       }
 
       if (p === '/api/control') {
@@ -2085,12 +2144,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
       // —— 会话列表 ——
       if (p === '/api/sessions' && req.method === 'GET') {
-        // ★ 2026-11-07 修卡顿：进 /chat 页面要拉全量会话列表，1023 条约 1.6 秒。
-        //   每次进页面都重算一遍，而列表本身几乎不变（只在新建会话时才变）。
-        //   加 3 秒缓存：连续进出页面不再重算，新建会话最多 3 秒后可见。
         const nowMs = Date.now();
         if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
-          globalThis.__sessCache = store.list();
+          if (kernel && kernel.isReady && kernel.isReady()) {
+            const ks = await kernel.sessions(false, 2500).catch(() => null);
+            globalThis.__sessCache = (ks && ks.ok && Array.isArray(ks.sessions)) ? ks.sessions : store.list();
+          } else {
+            globalThis.__sessCache = store.list();
+          }
           globalThis.__sessCacheAt = nowMs;
         }
         return json(res, 200, { sessions: globalThis.__sessCache });
@@ -2118,6 +2179,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const q = url.searchParams.get('q') || '';
         const sid = url.searchParams.get('session');
         if (!q) return json(res, 200, { hits: [] });
+        if (kernel && kernel.isReady && kernel.isReady()) {
+          const kr = await kernel.search({ q, session: sid, limit: 100 }, 3000).catch(() => null);
+          if (kr && kr.ok && Array.isArray(kr.hits)) return json(res, 200, { hits: kr.hits, engine: 'rust', tookMs: kr.tookMs });
+        }
         const hits = sid ? store.search(sid, q).map(r => ({ sessionId: sid, ...r })) : store.searchAll(q, 100);
         return json(res, 200, { hits });
       }
@@ -2162,7 +2227,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     }
 
     // ★ 2026-11-11：只读回显 —— v4 这一轮到底给模型喂了什么（前 1200 字符 + 长度）。
-    //   用途：和 dsh-yanqing-memory 推的那一段逐项对比，判断「能不能禁掉它」。
+    //   用途：和 dsh-soul-memory 推的那一段逐项对比，判断「能不能禁掉它」。
     //   ★ 仅本机、只读、不写任何东西；它回显的是**已拼好的提示**，不是额外造一份。
     if (p === '/api/prompt' && req.method === 'GET') {
       const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1'];
@@ -2315,10 +2380,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
   server.warmup = async () => {
     const t0 = Date.now();
     const steps = [];
-    // ★ 2026-11-10：**必须**走分片版。同步 buildIndex 会占住事件循环 3–40 秒，
-    //   而「用户在这几秒里关窗」正是 data/shutdown.log 里那条 shell:timeout 的成因：
-    //   POST /api/shutdown 进不来 → 壳超时 → 强杀 → 索引缓存没写 → 下次还慢。
-    //   分片版同样的结果，只在项与项之间 setImmediate 让出（实测让出 280–950 次）。
+    if (kernel && kernel.isReady && kernel.isReady()) {
+      const ov = await kernel.overview(false, 3000).catch(() => null);
+      if (ov && ov.ok) {
+        diskCache = { dataBytes: ov.dataBytes || 0, cacheBytes: ov.cacheBytes != null ? ov.cacheBytes : null };
+        diskAt = Date.now();
+        steps.push('Rust内核(' + (ov.sessions || 0) + '会话/' + (ov.dataMB || 0) + 'MB/' + (ov.indexRows || 0) + '行)');
+      } else {
+        steps.push('Rust内核预热中');
+      }
+      return { ms: Date.now() - t0, steps };
+    }
     try {
       const tIx = Date.now();
       if (typeof store.buildIndexAsync === 'function') {
@@ -2407,7 +2479,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
   // ── 控制通道：宿主连上来自报能力，v4 主动推指令 ─────────────────────
   //
   // ★ 这是 2026-11-07 补上的那条腿。在此之前 v4 只有「被宿主调用」（MCP），
-  //   没有「主动告诉宿主该动了」。而「触发源是 v4 触发 harness」（爀曦的原话）——
+  //   没有「主动告诉宿主该动了」。而「触发源是 v4 触发 harness」（开发者的原话）——
   //   没有这条通道，那句话就是空的。
   //
   // ★ 为什么是 WS 而不是让 v4 去轮询宿主：v4 是常驻的，它自己知道「该动了」；

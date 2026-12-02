@@ -7,7 +7,7 @@
 //   store.ingest({ source: {...}, session: {...}, frame: {...}, cursor: {...} });
 //   store.resolvePtr('log:session-abc#seq=3');
 //   store.search('解耦');                       // P1b：bigram 预筛 + 原文子串核实
-//   store.relocateSource('dsh-home', 'E:/mirror/sessions', 'D:/AI/dsh/home/sessions');  // P1b
+//   store.relocateSource('dsh-home', 'E:/mirror/sessions', '<DshHome>/home/sessions');  // P1b
 //   store.registerArtifact({ sourceId:'dsh-home', path:'30-状态/x.md', kind:'report' });  // P1c
 //   store.verifyArtifact({ sourceId:'dsh-home', relPath:'30-状态/x.md' });                // P1c：present|stale|missing
 //   store.appendLedger({type:'fact',text:'...'}, {sessionId: trustedSessionId});

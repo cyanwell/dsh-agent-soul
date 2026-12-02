@@ -10,7 +10,7 @@ import { check as guardCheck, redactText as guardRedact, redactEvidence as guard
 import { diagnose } from '../organs/diagnose.mjs';
 import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs';
 // ★ 2026-11-11：QQ 只读工具面单独成一个模块（adapters/qq/）。理由见那个文件的头注释：
-//   它读的是**另一个进程**（QQ 网关 / SnowLuma 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
+//   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
@@ -209,8 +209,8 @@ function echoConfig() {
   // ★ 2026-11-26 撤回一次错误改动，记在这里免得后人重犯：
   //   我曾让这里「AGENT_SOUL_DATA 优先、并忽略 config.memory.libraryDir」，
   //   理由是「一个进程两个数据根」。**那个判断是错的** ——
-  //   memory.libraryDir 不是分歧，是爀曦 2026-11-12 定的统一记忆库
-  //   （D:/AI/yanqing-soul/00-记忆库）。忽略它等于把检索从用户指定的库挪回 data/。
+  //   memory.libraryDir 不是分歧，是开发者 2026-11-12 定的统一记忆库
+  //   （<SoulWorkspace>/00-记忆库）。忽略它等于把检索从用户指定的库挪回 data/。
   //   真问题不在路径解析：那个库停在 schema v5，而代码要求 v13；
   //   只读连接按设计不迁移，所以正确动作是跑 tools/db-sync.mjs（readwrite + migrate）。
   try { _echoCfg = loadConfig(path.join(appRoot(), 'config.json')); }
@@ -689,7 +689,7 @@ export const TOOLS = [
     //   soul_query：**权威面** —— 《墨》+ SessionStore 原文 + 书房，慢但全；
     //   soul_grep ：**索引面** —— meta.sqlite 的 FTS，快（1.3s vs 线性扫 82MB），
     //               覆盖 v4 自己的会话帧，**带回原文门牌 v4log:<sid>#seq=<n>**。
-    //   ★ 取回式同步（爀曦 2026-11-12 拍板）走的就是这条：需要时查得到，不往上下文里推。
+    //   ★ 取回式同步（开发者 2026-11-12 拍板）走的就是这条：需要时查得到，不往上下文里推。
     description: '走索引查 v4 自己的会话帧（meta.sqlite FTS）。比 soul_query 快，'
       + '结果是带门牌的命中：v4log:<会话>#seq=<n>，拿 ptr 用 soul_frame 取原文。'
       + '★ 和 soul_query 的分工：这个是索引面（快、只覆盖 v4 帧），那个是权威面（慢、含《墨》和书房）。',
@@ -849,7 +849,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         text: { type: 'string', description: '要审核的请求原文' },
-        from: { type: 'string', description: '请求来源（例：qq:群661580035 / lead / organ:xxx）。来源决定「他人指令」这条硬线适不适用。' },
+        from: { type: 'string', description: '请求来源（例：qq:群90000001 / lead / organ:xxx）。来源决定「他人指令」这条硬线适不适用。' },
         role: { type: 'string', description: '发起方角色：lead（主导，可做高危动作）/ organ（器官，不可）' },
       },
       required: ['text'],
@@ -1529,7 +1529,7 @@ export async function callTool(name, args, ctx = {}) {
   if (name === 'soul_grep') {
     // ★ 懒加载 + 常驻：openMetaStore(只读) 实测 30ms，第一次用时开、之后复用。
     //   库不存在时**不抛错**，返回一句能看懂的话 —— 「索引还没建」和「索引坏了」要能分开。
-    // ★ 2026-11-12：库挪到 00-记忆库（爀曦定），路径从配置读。
+    // ★ 2026-11-12：库挪到 00-记忆库（开发者定），路径从配置读。
     // ★★ 2026-11-26：**改成调 metaDbPath()，不再自己写一份公式。**
     //   原来这里内联复制了「libDir 优先、否则 dataDir」那段，后果是
     //   AGENT_SOUL_META_DB 这个最高优先级的 override 只对 soul_echo_* 生效，
@@ -1772,7 +1772,7 @@ export async function callTool(name, args, ctx = {}) {
     );
     // ★ 2026-11-07 加：模糊层不可用时**要说出来**。
     //   不说的后果：用户以为「审核过了」，其实只过了规则层 ——
-    //   而「静默降级」比「报错」更让人困惑（爀曦原话）。
+    //   而「静默降级」比「报错」更让人困惑（开发者原话）。
     const out = { ...r };
     // ★ 2026-11-10：MCP 出口也再脱一次（与 HTTP 同一判据）。
     //   它和 HTTP 是两条路，谁都不能指望「对面已经脱过了」。

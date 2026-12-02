@@ -25,7 +25,7 @@ import { readWakerLedger, readWakerDelivered, wakerCard } from '../src/organs/wa
 import { readVitalLayer, readEventsLayer, gatherStatus } from '../src/web/status-data.mjs';
 import { Ledger } from '../src/organs/waker.mjs';
 
-const REAL_LEDGER = 'D:\\AI\\yanqing-soul\\30-状态\\lead-waker-台账.json';
+const REAL_LEDGER = '<SoulWorkspace>\\30-状态\\lead-waker-台账.json';
 
 let pass = 0, fail = 0;
 const failures = [];

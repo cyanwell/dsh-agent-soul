@@ -1,7 +1,7 @@
 // 定点清理自检（E 切片）—— 证明「成功只来自宿主回执」，且**没有内部退路**
 //
 // ★ 为什么用假宿主而不是真 DSH：
-//   真 bridge 的 pruner 现在**明确是桩**（D:\AI\dsh-tools\dsh-agent-soul-bridge\index.js:393
+//   真 bridge 的 pruner 现在**明确是桩**（<DshHome>-tools\dsh-agent-soul-bridge\index.js:393
 //   「未实现：要 hook 才能裁剪」）。所以：
 //     · 真机跑这一条，**必然**失败（stage=stub）—— 那证明的是「v4 没瞎报成功」，不是主链通；
 //     · v4 侧的契约（参数形状 / 回执核对 / 门牌 / 落盘）只能由假宿主逐条打靶。

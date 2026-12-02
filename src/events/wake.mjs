@@ -45,7 +45,7 @@ export function textOfMessage (message) {
     else if (s.type === 'video') out.push('[视频]')
     else if (s.type === 'at') out.push('@' + String(d.qq || ''))
     // ★★ 2026-11-12：markdown 段的**正文在 data.content 里**，不能只给壳。
-    //   实测漏过一次：群里有人发 markdown（QQ 的富文本），拼出来是「小绪：@839124348[markdown]」——
+    //   实测漏过一次：群里有人发 markdown（QQ 的富文本），拼出来是「群友A：@10000005[markdown]」——
     //   会话收到的是一句看不懂的话。markdown 的正文就是 data.content，
     //   里面夹着 [@某某](mqqapi://…) 这种链接，剥成纯文本再用。
     //   ★ 这不是「猜格式」：这是那条消息**本来要显示的内容**，丢了它等于把话吞掉一半。

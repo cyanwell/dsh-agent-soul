@@ -34,13 +34,13 @@ test('Core selects the adapted background LLM service instead of raw LlmClient',
   const ctx = createAurabotCtx({ services: { llm: adapter } })
   assert.equal(ctx.ctx.llm, adapter)
   ctx.ctx.dispose()
-  const start = coreEntry.indexOf('const ab = createAurabotCtx({')
-  const end = coreEntry.indexOf('\n  })', start)
-  assert.notEqual(start, -1)
-  assert.notEqual(end, -1)
-  const call = coreEntry.slice(start, end)
-  assert.ok(!/^\s+llm,\s*$/m.test(call))
-  assert.ok(call.includes('llm: createAurabotLlm(llm) || bridgeServices.llm'))
+  const matches = [...coreEntry.matchAll(/ab\s*=\s*createAurabotCtx\(\{[\s\S]*?\n\s*\}\)/g)]
+  assert.ok(matches.length >= 2)
+  for (const m of matches) {
+    const call = m[0]
+    assert.ok(!/^\s+llm,\s*$/m.test(call))
+    assert.ok(call.includes('llm: createAurabotLlm(llm)'))
+  }
 })
 
 test('standalone DSH host stays compatible unless its owner explicitly disables OneBot', () => {

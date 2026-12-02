@@ -60,7 +60,7 @@ function makeSource(o) {
   SIDS.push(sid);
   const ws = o.ws === undefined ? 'ws-synth' : o.ws;
   // ★ 这里的 log 故意写成本机真实路径（canary）：用它证明 feed/清单/库/journal 都把它脱敏掉了。
-  const log = o.log || ('D:/AI/memory/hub/index/sessions/' + sid + '.v4.zst');
+  const log = o.log || ('<MemoryDir>/hub/index/sessions/' + sid + '.v4.zst');
   const words = (o.words || []).map((w) => ({
     t: T, session: sid, ws, seq: w.seq, turn: null, log,
     role: w.role === undefined ? 'user' : w.role, kind: w.kind || 'human',
@@ -77,7 +77,7 @@ function makeSource(o) {
   const file = o.file || {
     file: log, key: 'synth-key-' + sid, nextByte: 64, ws, sid,
     nSum: summaries.length, nWord: words.length,
-    sumOut: 'D:/AI/memory/hub/index/sum.jsonl', wordOut: 'D:/AI/memory/hub/index/word.jsonl',
+    sumOut: '<MemoryDir>/hub/index/sum.jsonl', wordOut: '<MemoryDir>/hub/index/word.jsonl',
   };
   return {
     sourceVersion: o.sourceVersion === undefined ? (ns === 'log' ? 'v3' : 'v4') : o.sourceVersion,
@@ -414,7 +414,7 @@ check('same sid from a re-ordered later snapshot with a changed digest keeps the
 
 check('identity ignores the machine: moving the snapshot to another absolute path changes nothing', () => {
   // 同一个 sid、不同的（假的）本机路径与 ws：身份必须一模一样。
-  const a = makeSource({ namespace: 'log', sid: 'session-portable', words: [{ seq: 1, text: 'x' }], log: 'D:/AI/memory/hub/index/sessions/session-portable.v3.zst', ws: 'ws-one' });
+  const a = makeSource({ namespace: 'log', sid: 'session-portable', words: [{ seq: 1, text: 'x' }], log: '<MemoryDir>/hub/index/sessions/session-portable.v3.zst', ws: 'ws-one' });
   const b = makeSource({ namespace: 'log', sid: 'session-portable', words: [{ seq: 1, text: 'x' }], log: 'E:/other/machine/elsewhere/session-portable.v3.zst', ws: 'ws-two' });
   const idA = I.echoSourceIdForSource('log', a.sid);
   const idB = I.echoSourceIdForSource('log', b.sid);
@@ -492,7 +492,7 @@ check('CLI exits non-zero for a mixed batch (real process), and its journal + st
   // ★ batch 2（item 8）：node 路径**写死**。这条断言要考的是「真的能起一个子进程」——
   //   起不来就是**失败**，不是跳过（本机的 node 位置是固定的，没有「找不到」这种正常情况）。
   //   也**不再**用 process.execPath：那是「运行自检的那个解释器」，不是被测对象该用的那个。
-  const NODE_BIN = process.env.ECHO_NODE_BIN || 'C:/Users/pc/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
+  const NODE_BIN = process.env.ECHO_NODE_BIN || process.execPath;
   assert.equal(fs.existsSync(NODE_BIN), true, 'no usable node binary at ' + NODE_BIN + ' — this is a FAILURE, not a skip');
   const snap = writeSnapshot('mixed-spawn', [
     makeSource({ namespace: 'log', sid: 'session-spawn-ok', words: [{ seq: 1, text: 'kept' }] }),
@@ -565,7 +565,7 @@ check('DB rows carry no local path; the raw sid survives only in pointer columns
     }
     // 本机生产索引目录一个字都不该进库
     const dump = JSON.stringify(s.db.prepare('SELECT * FROM echo_index_sources').all()) + JSON.stringify(s.db.prepare('SELECT full_json FROM echo_summaries').all());
-    assert.equal(dump.includes('D:/AI/memory/hub/index'), false);
+    assert.equal(dump.includes('<MemoryDir>/hub/index'), false);
   });
 });
 
@@ -669,7 +669,7 @@ check('a crash mid-run leaves a readable partial journal (header + source 0, no 
 check('privacyScan detects the TEMP root, foreign drive literals and sids it is given', () => {
   const tempRoot = fs.realpathSync(os.tmpdir());
   assert.equal(I.privacyScan('{"log":"' + tempRoot + '/x.jsonl"}', { tempRoot }).tempRoot, 1);
-  assert.equal(I.privacyScan('{"log":"C:/Users/pc/secret/session-x.jsonl"}', { tempRoot }).driveLiterals, 1);
+  assert.equal(I.privacyScan('{"log":"C:/Users/example/secret/session-x.jsonl"}', { tempRoot }).driveLiterals, 1);
   assert.equal(I.privacyScan('{"session":"session-canary"}', { tempRoot, sid: 'session-canary' }).sid, 1);
   // 白名单里的两条合成常量必须放行，否则身份根自己就过不了自己的扫描。
   assert.equal(I.privacyScan('{"sourcePath":"' + I.sourceIdentityFor('log', 'x') + '"}', { tempRoot }).driveLiterals, 0);
@@ -877,7 +877,7 @@ check('REACHABILITY NOTE — BUILDER_IDENTITY_MISMATCH / RECEIPT_IDENTITY_MISMAT
 // ── ⑭b 身份与机器无关；generation 与内容各自独立（batch 2 item 6）───────────
 check('two snapshots that differ only in log/ws get ONE id and ONE stored source_path row', () => {
   const mk = (log, ws) => makeSource({ namespace: 'v4log', sid: 'session-portable-2', words: [{ seq: 5, text: 'portable' }], log, ws });
-  const snapA = writeSnapshot('portable-a', [mk('D:/AI/memory/hub/index/sessions/p.v4.zst', 'ws-one')]);
+  const snapA = writeSnapshot('portable-a', [mk('<MemoryDir>/hub/index/sessions/p.v4.zst', 'ws-one')]);
   const snapB = writeSnapshot('portable-b', [mk('E:/other/machine/elsewhere/p.v4.zst', 'ws-two')]);
   assert.notEqual(sha(fs.readFileSync(snapA)), sha(fs.readFileSync(snapB)), 'the two snapshots really do differ');
   const db = makeDb('portable');

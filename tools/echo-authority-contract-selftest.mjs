@@ -143,7 +143,7 @@ function digestResponse(result) {
 try {
   check('all planned writes are guarded by os.tmpdir', () => {
     for (const target of [ROOT, DB, SOURCE, path.join(ROOT, 'source', 'manifest.json')]) tempTarget(target, 'planned write');
-    assert.throws(() => tempTarget('D:/AI/agent-soul/data/meta.sqlite', 'outside write'));
+    assert.throws(() => tempTarget('<RepoRoot>/data/meta.sqlite', 'outside write'));
     return { temp: TEMP, root: ROOT, db: DB };
   });
   tempTarget(SOURCE, 'fixture destination');

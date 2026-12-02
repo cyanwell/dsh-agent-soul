@@ -38,7 +38,7 @@ const ACT_ACTION_CASES = [
   ['modify_custom_face', { emoji_id: 'E-1', desc: '偷图' }],                // stickers.js：写回备注
   ['delete_custom_face', { emoji_id: 'E-2' }],                             // stickers.js：从收藏里删
   ['set_self_longnick', { longNick: '签名一行' }],                          // profile：改签名
-  ['set_qq_profile', { nickname: '砚青' }],                                 // profile：改昵称
+  ['set_qq_profile', { nickname: 'Agent' }],                                 // profile：改昵称
   ['set_qq_avatar', { file: 'http://example.invalid/a.png' }],              // profile / 头像同步：换头像
   ['add_custom_face', { file: 'base64://QkM=' }],                           // stickers.js：收藏一张表情
   ['set_friend_add_request', { flag: 'event-flag-abc123', approve: true }],  // contacts：通过一条收到的申请
@@ -65,7 +65,7 @@ const ACT_ACTION_CASES = [
  */
 const AVATAR_FILES = [
   'base64://iVBORw0KGgoAAAA',                                        // ① base64://
-  'C:\\Users\\pc\\AppData\\Local\\Temp\\avatar-1234-5678.jpg', // ② 本机路径（Windows 写法）
+  'C:\\Users\\example\\AppData\\Local\\Temp\\avatar-1234-5678.jpg', // ② 本机路径（Windows 写法）
   'https://example.invalid/avatar.jpg',                              // ③ 网址
 ]
 
@@ -730,7 +730,7 @@ test('act：上传一对各落各的 URL，请求体（group_id / user_id / file
 
 test('act：上传的 file 三种形态（本机路径 / base64:// / 网址）逐字，不改写', async () => {
   const FILES = [
-    'C:\\Users\\pc\\PRIVATE-DIR\\report.pdf', // ① 本机绝对路径
+    'C:\\Users\\example\\PRIVATE-DIR\\report.pdf', // ① 本机绝对路径
     'base64://' + 'QUJDREVGR0g',                        // ② base64://（hub 回落那一手）
     'https://example.invalid/x.zip',                   // ③ 外部网址
   ]
@@ -749,7 +749,7 @@ test('act：上传的 file 三种形态（本机路径 / base64:// / 网址）�
 
 test('act：上传的 file（路径或 base64 正文）不进日志 / 视图 / 记录 —— 只留动作名', async () => {
   const logs = []
-  const secretPath = 'C:\\Users\\pc\\PRIVATE-UPLOAD-7f3a9c\\photo.jpg'
+  const secretPath = 'C:\\Users\\example\\PRIVATE-UPLOAD-7f3a9c\\photo.jpg'
   const secretB64 = 'PRIVATE-UPLOAD-BODY-9d2f1e'
   const f = rawFetch({ status: 'ok', retcode: 0, data: {} })
   const ob = createOutbox({
@@ -869,7 +869,7 @@ test('act：add_custom_face 的 data.emoji_id 原样交回（stickers.js 靠它�
 test('act：头像 / 表情的参数（含 base64 图与路径）一个字都不进日志与视图', async () => {
   const logs = []
   const secretB64 = 'PRIVATE-AVATAR-BASE64-9d2f'
-  const secretPath = 'C:\\Users\\pc\\PRIVATE-AVATAR-PATH-7b1c.jpg'
+  const secretPath = 'C:\\Users\\example\\PRIVATE-AVATAR-PATH-7b1c.jpg'
   const f = rawFetch({ status: 'ok', retcode: 0, data: { emoji_id: 'EMOJI-PRIVATE-1' } })
   const ob = createOutbox({
     mode: 'onebot-http', baseUrl: BASE, token: TOKEN, fetchImpl: f.impl, register: false,
@@ -977,7 +977,7 @@ test('act：mode 认了但没 baseUrl → 拒，fetch=0（两个条件都要满�
   const f = fakeFetch()
   const ob = createOutbox({ mode: 'onebot-http', baseUrl: '', fetchImpl: f.impl, register: false })
 
-  const r = await ob.act('set_qq_profile', { nickname: '砚青' })
+  const r = await ob.act('set_qq_profile', { nickname: 'Agent' })
   assert.equal(r.ok, false)
   assert.match(String(r.error), /baseUrl/)
   assert.equal(f.calls.length, 0)
@@ -987,7 +987,7 @@ test('act：params 不是对象（字符串 / 数组 / null）→ 拒，fetch=0'
   const f = fakeFetch()
   const ob = createOutbox({ mode: 'onebot-http', baseUrl: BASE, fetchImpl: f.impl, register: false })
 
-  for (const badParams of ['nickname=砚青', [1, 2, 3], null, 42]) {
+  for (const badParams of ['nickname=Agent', [1, 2, 3], null, 42]) {
     const r = await ob.act('set_qq_profile', badParams)
     assert.equal(r.ok, false, JSON.stringify(badParams) + ' 不许被当成合法参数')
     assert.match(String(r.error), /params/)
@@ -1061,7 +1061,7 @@ test('close() 掐得断在途 act（不是等它自己超时）', async () => {
   const f = hangingFetch()
   const ob = createOutbox({ mode: 'onebot-http', baseUrl: BASE, timeoutMs: 60000, fetchImpl: f.impl, register: false })
 
-  const pending = ob.act('set_qq_profile', { nickname: '砚青' }, { timeoutMs: 60000 })
+  const pending = ob.act('set_qq_profile', { nickname: 'Agent' }, { timeoutMs: 60000 })
   const t0 = Date.now()
   ob.close()
   const r = await pending

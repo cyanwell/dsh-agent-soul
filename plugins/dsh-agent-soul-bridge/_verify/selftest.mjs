@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import fs from 'node:fs'
 
-const CORDIS = 'D:/AI/dsh/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
+const CORDIS = '<DshHome>/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
 const target = process.argv[2]
 const { Context } = await import(pathToFileURL(CORDIS).href)
 
@@ -66,10 +66,10 @@ check('GET /agent-soul/start 200（在线时 already）', sa.status === 200 && !
 const sp = mod.spawnAgentSoul
 const planOk = mod.agentSoulPlan({})
 const spawnBad = sp({ agentSoulRoot: 'D:/__no_such_root__' })
-check('spawnAgentSoul：对路径解析正确', planOk.root === 'D:/AI/agent-soul' && planOk.exists === true && planOk.image === 'AgentSoul.exe', JSON.stringify(planOk))
+check('spawnAgentSoul：对路径解析正确', planOk.root === '<RepoRoot>' && planOk.exists === true && planOk.image === 'AgentSoul.exe', JSON.stringify(planOk))
 check('spawnAgentSoul：错路径给明确错误（不静默）', spawnBad.ok === false && /找不到/.test(String(spawnBad.error)), String(spawnBad.error))
 
-const receipt = (() => { try { return JSON.parse(fs.readFileSync('D:/AI/dsh/home/plugins-data/agent-soul-bridge/apply.json', 'utf8')) } catch (e) { return null } })()
+const receipt = (() => { try { return JSON.parse(fs.readFileSync('<DshHome>/home/plugins-data/agent-soul-bridge/apply.json', 'utf8')) } catch (e) { return null } })()
 const stages = (receipt && receipt.stages) || []
 check('回执落盘且含 route:* / wired:5', stages.filter((x) => x.startsWith('route:')).length === 5 && stages.some((x) => x.startsWith('wired:5')), stages.map((x) => x.split('@')[0]).join(' '))
 

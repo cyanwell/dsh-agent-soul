@@ -51,10 +51,10 @@ pruneSession(session: Session): PruneResult
 ### ② `compaction.compactRegion(start, end, agent, signal?)`
 
 - 签名与语义（inspect 原文）：把一段 surface 节点**压成一条 LLM 摘要节点**；start/end 是**表面位置**不是数值序（替换后可见 seq 可能非单调）；两端必须 tool-pair 平衡；正在压缩时拒。
-- 返回 `{ shadowedSeqs, shadowedTokenCount, summarySeq, ... }`（判据：`dsh-yanqing-compact-region/index.js:190-198` 实取这三个字段）。
+- 返回 `{ shadowedSeqs, shadowedTokenCount, summarySeq, ... }`（判据：`dsh-soul-compact-region/index.js:190-198` 实取这三个字段）。
 - **三个硬条件**：要活着的 Agent（`agent.session`）、要模型调用、**服务在 preset 的隔离组里**。
   隔离证据：`D:AIdshhome.agent-presetsyanqingagent.cordis.yml:138-142`（`group: true` + `isolate: {compaction: true}`）；
-  根层看不见它的实测记录：`dsh-yanqing-compact-region/index.js:6-18`（`agent.ctx → agent.session.ctx → 根 ctx` 三级探测全落空）。
+  根层看不见它的实测记录：`dsh-soul-compact-region/index.js:6-18`（`agent.ctx → agent.session.ctx → 根 ctx` 三级探测全落空）。
 - → 语义是**压缩**（换成摘要），不是**裁剪**；拿它冒充 `targeted-cleanup` 就是把「压缩」报成「清理」。
 
 ### ③ `Session` 的 surface 写面
@@ -72,11 +72,11 @@ type SurfaceOp = 'append' | { op: 'replace'; startSeq: SessionSeq; endSeq: Sessi
 
 ## 三、本机确实有「点名剪某条」的真本事，但它是异步的
 
-`dsh-yanqing-pruner`（preset 里 `tool-result-pruner` 那行，`yanqing/agent.cordis.yml:259-264`）已经有 drop 指令层：
+`dsh-soul-pruner`（preset 里 `tool-result-pruner` 那行，`yanqing/agent.cordis.yml:259-264`）已经有 drop 指令层：
 
 | 事实 | 出处 |
 |---|---|
-| 指令来自**命令文件**，形态 `{id, action:'drop', session, seq, why}`（v2 起还要带 `expect.sha256`） | `dsh-yanqing-pruner/context-contract.mjs:43-44`、`index.js:241-263` |
+| 指令来自**命令文件**，形态 `{id, action:'drop', session, seq, why}`（v2 起还要带 `expect.sha256`） | `dsh-soul-pruner/context-contract.mjs:43-44`、`index.js:241-263` |
 | 执行时机 = **该 agent 下一次 `agent/pre-step`** | `index.js:480` |
 | 点名的 seq **即使低于普通阈值也被真的剪掉**（离线已验） | `test/drop-slice.test.mjs:113-120`（①） |
 | 真实落盘仍走父类：`super.pruneSession(session)`，回执按**真实返回值**写 `applied` | `index.js:787`、`:803-828` |
@@ -99,10 +99,10 @@ type SurfaceOp = 'append' | { op: 'replace'; startSeq: SessionSeq; endSeq: Sessi
 
 ### 接点 A（推荐，改本机自己的包，不依赖上游）
 
-在 `dsh-yanqing-pruner` 里把已有的 drop 逻辑**开成一个同步方法**（它内部已经实现全套校验与回执）：
+在 `dsh-soul-pruner` 里把已有的 drop 逻辑**开成一个同步方法**（它内部已经实现全套校验与回执）：
 
 ```js
-// dsh-yanqing-pruner/index.js（示意，不是已实现）
+// dsh-soul-pruner/index.js（示意，不是已实现）
 applyDrops(session, seqs) → PruneResult
 //   - 只接受 session 当下 surface 上存在、且 type==='tool/result' 的 seq
 //   - 逐条过 expect 复核（已有 __yqVerifyExpect）
@@ -128,7 +128,7 @@ applyDrops(session, seqs) → PruneResult
 ### 接点 C（不推荐，仅备）
 
 借 `commands` 桥进 preset realm 做一条 `/cleanup-region <sid> <s> <e>`
-（同 `dsh-yanqing-compact-region` 的形状）。缺点：必须有一个活 Agent（`commands.execute(agent, ...)`），
+（同 `dsh-soul-compact-region` 的形状）。缺点：必须有一个活 Agent（`commands.execute(agent, ...)`），
 且 `compactRegion` 仍然只是压缩 —— 除非同时做 A/B，否则还是拿不到「裁剪」语义。
 
 ### 还有一个**未验**的前提（必须先弄清，否则 A 也白做）
@@ -139,7 +139,7 @@ applyDrops(session, seqs) → PruneResult
 「根层看不见子 realm 服务」那一课）。可行的取法大概是
 `agents.get(sessionId).ctx.get('toolResultPruner')` —— **这条没验过**，
 要验就得往 profile 根层临时挂一个只读探针插件 = 改生产 profile + 重启 DSH。
-**那是要爀曦点头的动作，这次没做。**
+**那是要开发者点头的动作，这次没做。**
 
 ---
 
@@ -165,23 +165,23 @@ applyDrops(session, seqs) → PruneResult
 
 ```powershell
 # 1a) 离线测试（纯函数 + 源码静态核对，不联网）
-& "C:\Users\pc\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
-  --test "D:\AI\dsh-tools\dsh-agent-soul-bridge\_verify\pruner-eval\pruner-stub.test.mjs"
+& "<USER_HOME>\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
+  --test "<DshHome>-tools\dsh-agent-soul-bridge\_verify\pruner-eval\pruner-stub.test.mjs"
 # → # tests 16 / # pass 16 / # fail 0 / EXIT=0
 
 # 1b) 线上测试（临时端口 + 假 ctx，验 result 帧本身）
-& "C:\Users\pc\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
-  --test "D:\AI\dsh-tools\dsh-agent-soul-bridge\_verify\pruner-eval\wire-refusal.test.mjs"
+& "<USER_HOME>\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
+  --test "<DshHome>-tools\dsh-agent-soul-bridge\_verify\pruner-eval\wire-refusal.test.mjs"
 # → # tests 2 / # pass 2 / # fail 0 / EXIT=0
 
 # 1b) 线上测试（临时端口 + 假 ctx，验 result 帧本身）
-& "C:\Users\pc\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
-  --test "D:\AI\dsh-tools\dsh-agent-soul-bridge\_verify\pruner-eval\wire-refusal.test.mjs"
+& "<USER_HOME>\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
+  --test "<DshHome>-tools\dsh-agent-soul-bridge\_verify\pruner-eval\wire-refusal.test.mjs"
 # → # tests 2 / # pass 2 / # fail 0 / EXIT=0
 
 # 2) 既有端到端探针（用 agent-soul 真实服务端代码起「假 v4」，不碰生产）
-& "C:\Users\pc\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
-  "D:\AI\dsh-tools\dsh-agent-soul-bridge\probe.mjs" fake
+& "<USER_HOME>\.workbuddy\binaries\node\versions\22.22.2-3\node.exe" `
+  "<DshHome>-tools\dsh-agent-soul-bridge\probe.mjs" fake
 # → PASS 17 / FAIL 0 / EXIT=0
 #   （其中两条正好把结论钉住：
 #     "pruner 桩在派活前就被拒（秒级，不是等 15 秒超时） — dsh 声明 pruner 是桩"）
@@ -192,7 +192,7 @@ applyDrops(session, seqs) → PruneResult
 ## 七、剩下的步骤（都要人拍板 / 要重启，这次没做）
 
 1. **弄清可达性**（改生产 profile + 重启）：往根层挂只读探针，验 `agents.get(sid).ctx.get('toolResultPruner')` 是否拿得到。
-2. **做接点 A**（改 `dsh-yanqing-pruner` 源码 → 复制到 3 个 profile 副本 → 重启）。这是本机最省的一条。
+2. **做接点 A**（改 `dsh-soul-pruner` 源码 → 复制到 3 个 profile 副本 → 重启）。这是本机最省的一条。
 3. **接桥**：实现 §四 的 6 步薄适配，然后用**一个非 lead 的真实会话**做一次真机定点清理验收
    （帧数、门牌 `log:<sid>#seq=<n>` 可回取、`bytesAffected` 有/无都记录）。
 4. **只有第 3 步过了，才把 `pruner` 从 `DEFAULTS.stubCaps` 里拿掉**（并同步 README 能力表）。
@@ -208,7 +208,7 @@ applyDrops(session, seqs) → PruneResult
 - 没有把 `pruner` 报成「已实现」，也没有为了显得有产出而自己拼 `surfaceOp.replace`。
 - 没有对**任何真实会话**执行清理（包括本容器、lead）。
 - 没有改生产 profile / config / preset，没有重启 DSH。
-- 没有动 `dsh-yanqing-pruner` / `dsh-yanqing-compact-region` 的源码。
+- 没有动 `dsh-soul-pruner` / `dsh-soul-compact-region` 的源码。
 - 独立复核由本次执行者自己做了一轮**只读代码核对**（见 §九）；没有第二个 agent 参与（本会话委派深度用尽）。
 
 ## 九、只读复核记录（2026-11-10，执行者自查）
@@ -232,6 +232,6 @@ F359658D…B41013A5  profiles\desktop\node_modules\dsh-agent-soul-bridge\index.j
 C300DCF2…BA060768  profiles\desktop\cordis.yml
 6E5F1C83…5041510C3  profiles\desktop\package.json
 39B088DB…183F56A081  .agent-presets\yanqing\agent.cordis.yml
-601688DE…21B51F1  profiles\web\node_modules\dsh-yanqing-pruner\index.js
-7B0E817D…D00799186F  profiles\node_modules\dsh-yanqing-pruner\index.js
+601688DE…21B51F1  profiles\web\node_modules\dsh-soul-pruner\index.js
+7B0E817D…D00799186F  profiles\node_modules\dsh-soul-pruner\index.js
 ```

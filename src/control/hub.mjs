@@ -258,7 +258,7 @@ export class ControlHub {
   /**
    * 宿主自报的 DSH 地址（hello.meta.dshBaseUrl）。
    *
-   * ★ 2026-11-13（爀曦定）：**心跳要直接读宿主地址**，不再靠日志文件或 dsh-origin.txt 猜。
+   * ★ 2026-11-13（开发者定）：**心跳要直接读宿主地址**，不再靠日志文件或 dsh-origin.txt 猜。
    *   理由：DSH 的 webServer 端口每次重启都变（本机实测 65334 → 64445），
    *   而 bridge 就住在 DSH 进程里 —— 它报的是**自己**的地址，永远不会过期。
    * ★ 只认 `http://127.0.0.1:<port>` 这一种形状，别的（https / localhost / 别的 host）一律不认：

@@ -12,7 +12,7 @@ import { openMetaStore, migrate } from '../src/db/index.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NODE = process.execPath;
-const INDEX = 'D:/AI/memory/hub/index';
+const INDEX = '<MemoryDir>/hub/index';
 const CURRENT_SESSION = 'session-8332345a-52d3-4a7d-afc5-5f4342a2ef0c';
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const fail = (m) => { throw new Error(m); };

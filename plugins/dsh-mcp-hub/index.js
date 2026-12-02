@@ -33,7 +33,7 @@ const INVALID_NAME_CHARS = /[^A-Za-z0-9_-]/g
 const TRANSPORTS = new Set(['stdio', 'streamable-http'])
 
 export function dshHome() {
-  return process.env.DSH_HOME || 'D:\\AI\\dsh\\home'
+  return process.env.DSH_HOME || '<DshHome>\\home'
 }
 
 export function serversFilePath() {

@@ -13,7 +13,7 @@
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 
-const CORDIS = 'D:/AI/dsh/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
+const CORDIS = '<DshHome>/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis/lib/index.js'
 const target = process.argv[2]
 if (!target) { console.error('usage: node cordis-harness.mjs <index.js>'); process.exit(2) }
 

@@ -37,7 +37,7 @@ const SID = 'g2a-seeded-0001';
 //   **标记词只许写在待测的那一个值里**，否则测的是噪声。
 const CANARY = 'sk-g2a-CANARY-ONLY-IN-KEY-4f2a9c1e';
 const CANARY_MARK = 'CANARY-ONLY-IN-KEY';
-const PROD_LEDGER = 'D:/AI/yanqing-soul/02-\u58a8.jsonl';
+const PROD_LEDGER = '<SoulWorkspace>/02-\u58a8.jsonl';
 const BUDGET_MS = 120000;
 const T0 = Date.now();
 

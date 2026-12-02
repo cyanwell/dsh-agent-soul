@@ -316,7 +316,7 @@ function dustTexture(){
 }
 /* ★ 2026-11-11 21:58：尘埃**不用平面，用粒子**。
    一个 6.46×6.46 的黑色半透明平面，即使纹理在暗带外是透明的，
-   在 GPU 上仍然是一次覆盖整个方形区域的混合 —— 画面上就显出那个矩形的边（爀曦圈出来的那块）。
+   在 GPU 上仍然是一次覆盖整个方形区域的混合 —— 画面上就显出那个矩形的边（开发者圈出来的那块）。
    改成点云：沿臂间螺旋分布，normal blending 的深色，只压暗它自己该压的地方。 */
 const DUST_N = 5200;
 const dpos = new Float32Array(DUST_N*3), dsiz = new Float32Array(DUST_N), dbri = new Float32Array(DUST_N);

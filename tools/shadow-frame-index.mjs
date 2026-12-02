@@ -28,8 +28,8 @@ import { openMetaStore, hashFrame, makeStreamFingerprint } from '../src/db/index
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
-const PROD_SESSION_ROOT = 'D:/AI/dsh/home/sessions';
-const CONTRACT_PATH = 'D:/AI/dsh-tools/dsh-yanqing-pruner/context-contract.mjs';
+const PROD_SESSION_ROOT = '<DshHome>/home/sessions';
+const CONTRACT_PATH = '<DshTools>/dsh-plugin-pruner/context-contract.mjs';
 const MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const CHUNK = 1024 * 1024;
 const LIMITS = Object.freeze({
