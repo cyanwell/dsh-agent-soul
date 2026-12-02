@@ -83,9 +83,39 @@ export function dshSessionCandidates(config, env = process.env, home = os.homedi
   return out;
 }
 
+const _setupDoneCache = new Set();
+
+function hasAnySessionFast(store) {
+  if (!store) return false;
+  if (Array.isArray(store.listCache) && store.listCache.length > 0) return true;
+  if (typeof store.root === 'string' && store.root) {
+    let dir = null;
+    try {
+      dir = fs.opendirSync(store.root);
+      let ent;
+      while ((ent = dir.readSync()) !== null) {
+        if (ent.isDirectory()) return true;
+      }
+      return false;
+    } catch {
+      // fall through to store.list() for custom/mock stores
+    } finally {
+      try { if (dir) dir.closeSync(); } catch {}
+    }
+  }
+  try { return store.list().length > 0; } catch { return false; }
+}
+
 export function shouldRedirectToSetup({ dataDir, store }) {
-  if (readSetupState(dataDir).completed) return false;
-  try { return !(store && store.list().length > 0); } catch { return false; }
+  const key = dataDir ? path.resolve(String(dataDir)) : '';
+  if (key && _setupDoneCache.has(key)) return false;
+  if (readSetupState(dataDir).completed) {
+    if (key) _setupDoneCache.add(key);
+    return false;
+  }
+  const hasAny = hasAnySessionFast(store);
+  if (hasAny && key) _setupDoneCache.add(key);
+  return !hasAny;
 }
 
 /**
