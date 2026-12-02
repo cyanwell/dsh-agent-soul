@@ -292,7 +292,10 @@ function walkDir(dir, base, out = []) {
   return out
 }
 
-function runCheckDir(targetDir, { autoFix = false } = {}) {
+// ★ checkIds（--check-ids）：发布载荷也查「聊天语境里的非占位数字 ID」（QQ 号 / 群号）。
+//   旧行为在 --check-dir 下一律跳过这一项 —— 而 1.2.5 发布包里泄露的恰恰是 QQ 号与群号。
+//   make-dist.mjs 现在总是带这个开关；手动跑 --check-dir 不带时行为不变。
+function runCheckDir(targetDir, { autoFix = false, checkIds = false } = {}) {
   const localRules = loadLocalPrivacyRules()
   const absRoot = path.resolve(targetDir)
   const files = walkDir(absRoot, '', [])
@@ -309,9 +312,10 @@ function runCheckDir(targetDir, { autoFix = false } = {}) {
     const buf = fs.readFileSync(abs)
     if (buf.includes(0)) continue
     const text = buf.toString('utf8')
-    const res = scanAndSanitizeText(rel, text, localRules, { autoFix, skipUnknownQqCheck: true })
+    const res = scanAndSanitizeText(rel, text, localRules, { autoFix, skipUnknownQqCheck: !checkIds })
     for (const h of res.secretHits) blockers.push(h)
     for (const c of res.contractErrors) blockers.push({ file: rel, line: 1, kind: c })
+    for (const u of res.unknownIdHits) blockers.push(u)
     if (res.privacyHits.length) {
       if (autoFix && res.changed) {
         fs.writeFileSync(abs, res.sanitized, 'utf8')
@@ -384,7 +388,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const dirIdx = args.indexOf('--check-dir')
   let code = 0
   if (isStaged) code = runStaged({ autoFix: autoFix && process.env.SOUL_PRIVACY_NO_AUTOFIX !== '1' })
-  else if (dirIdx >= 0 && args[dirIdx + 1]) code = runCheckDir(args[dirIdx + 1], { autoFix })
+  else if (dirIdx >= 0 && args[dirIdx + 1]) code = runCheckDir(args[dirIdx + 1], { autoFix, checkIds: args.includes('--check-ids') })
   else if (args.includes('--fix-repo') || args.includes('--check-repo')) code = runRepo({ autoFix: args.includes('--fix-repo') })
   else code = runStaged({ autoFix: true })
   process.exit(code)

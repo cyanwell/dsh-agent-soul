@@ -381,11 +381,16 @@ export function buildGates(ctx, ledgerInfo) {
     cmd: dataDir || '',
   });
 
+  // ★ 2026-12-02：自检脚本只在源码仓库里有 —— 发布包按白名单打包，不带 *-selftest.mjs。
+  //   以前这一格恒为 ready:true，在用户机器上给的是一条「文件不存在」的命令。
+  const selftestPath = path.join(root, 'tools', 'yantai-selftest.mjs');
+  const hasSelftest = fs.existsSync(selftestPath);
   gates.push({
     id: 'selftest', label: '砚台自检', kind: 'cmd',
     hint: '30 项左右，重点查「四块都有值、值来源对」',
-    ready: true, why: null,
-    cmd: '& ' + q(node) + ' ' + q(path.join(root, 'tools', 'yantai-selftest.mjs')),
+    ready: hasSelftest,
+    why: hasSelftest ? null : '发布包不含自检脚本（只在源码仓库 tools/ 里）',
+    cmd: hasSelftest ? '& ' + q(node) + ' ' + q(selftestPath) : '',
   });
 
   gates.push({

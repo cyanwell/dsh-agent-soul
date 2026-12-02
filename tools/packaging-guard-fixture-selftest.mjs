@@ -48,9 +48,17 @@ try {
     }
     fs.writeFileSync(path.join(stage, 'sentinel.txt'), 'preserve');
     const prodJs = prod.replace(/\\/g, '/');
-    const packer = source.replace(/const PROD = process\.env\.AGENT_SOUL_PROD \|\| '[^']+';/, 'const PROD = ' + JSON.stringify(prodJs) + ';');
+    // ★ 2026-12-02：1.2.6 把这一行改成了 `|| loadLocalProdRoot()`，旧正则（只认 `|| '<字面量>'`）
+    //   从那以后一次都没匹配上 —— 本自检在第一条断言就失败，后面的「拒绝打包」从未真正跑过。
+    //   两种写法都认；make-dist 的兄弟依赖也一起放进夹具项目，否则子进程在 import 阶段就崩。
+    const packer = source.replace(/const PROD = process\.env\.AGENT_SOUL_PROD \|\| [^;\n]+;/, 'const PROD = ' + JSON.stringify(prodJs) + ';');
     assert.notEqual(packer, source, 'fixture must redirect PROD to temporary root');
     fs.writeFileSync(path.join(project, 'tools', 'make-dist.mjs'), packer);
+    for (const dep of ['tools/payload-policy.mjs', 'tools/dist-sign.mjs', '.githooks/privacy-guard.mjs']) {
+      if (!fs.existsSync(path.join(repo, dep))) continue;
+      fs.mkdirSync(path.dirname(path.join(project, dep)), { recursive: true });
+      fs.copyFileSync(path.join(repo, dep), path.join(project, dep));
+    }
     const logPath = path.join(root, 'child-' + i + '.log');
     const logFd = fs.openSync(logPath, 'w');
     const child = spawnSync(process.execPath, [path.join(project, 'tools', 'make-dist.mjs')], { cwd: project, stdio: ['ignore', logFd, logFd] });

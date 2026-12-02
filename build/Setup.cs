@@ -99,6 +99,11 @@ static class Program
         return Path.Combine(Path.Combine(lad, "Programs"), APP_NAME);
     }
 
+    // ★ 2026-12-02：载荷长度（来自魔数后面的 u64）。Install 按它精确取 zip，
+    //   而不是「从起点读到文件尾」—— 对整个 Setup 做 Authenticode 签名时，证书表会追加在文件尾，
+    //   读到尾巴就会把证书表也当成 zip 的一部分。
+    static long PayloadLength = -1;
+
     static long FindPayloadStart(string self)
     {
         // ★★★ 这里原来只回扫文件**末尾 1 MB** 找魔数 —— 而载荷排在魔数**之后**：
@@ -134,6 +139,7 @@ static class Program
                     long zipLen = BitConverter.ToInt64(buf, i + MAGIC.Length);
                     long start = basePos + i + MAGIC.Length + 8;
                     if (zipLen <= 0 || start + zipLen > len) continue;
+                    PayloadLength = zipLen;
                     return start;
                 }
                 if (read < buf.Length) break;
@@ -451,8 +457,14 @@ static class Program
             {
                 src.Position = payloadStart;
                 byte[] buf = new byte[1 << 20];
-                int n;
-                while ((n = src.Read(buf, 0, buf.Length)) > 0) dst.Write(buf, 0, n);
+                long remaining = PayloadLength > 0 ? PayloadLength : (src.Length - payloadStart);
+                while (remaining > 0)
+                {
+                    int n = src.Read(buf, 0, (int)Math.Min((long)buf.Length, remaining));
+                    if (n <= 0) break;
+                    dst.Write(buf, 0, n);
+                    remaining -= n;
+                }
             }
             using (ZipArchive zip = ZipFile.OpenRead(payloadTmp))
             {

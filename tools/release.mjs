@@ -22,7 +22,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawn } from 'node:child_process'
-import { isDevelopmentResidualName } from './payload-policy.mjs'
+import { listPayloadFiles, PAYLOAD_TREES } from './payload-policy.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 function loadLocalProdRoot () {
@@ -46,7 +46,10 @@ const APP = path.join(ROOT, 'app')
 //   然后 self.mjs 没东西可渲染，SELF.md 永远不出现。
 //   ★ 而且 seedDir() 解析的是 <programRoot>/seed，programRoot 又等于 app/<版本>
 //     （因为本模块在 app/<版本>/src/portable.mjs）—— 所以 seed 必须跟着**版本载荷**走。
-const PARTS = ['src', 'tools', 'sql', 'seed', 'bin']
+// ★★ 2026-12-02：载荷改成**白名单清单**（tools/payload-policy.mjs 的 listPayloadFiles）。
+//   以前是整树复制 src/tools/sql/seed/bin 再挡已知残留 —— tools/ 下的 159 个自检、fixtures、
+//   作者本机的启动/发布脚本因此全进了发布包。现在 tools/ 只带运行时闭包 + 使用者要跑的 CLI。
+const PARTS = [...PAYLOAD_TREES, 'tools']
 const args = process.argv.slice(2)
 const DRY = args.includes('--dry')
 const RESTART = args.includes('--restart')
@@ -79,14 +82,11 @@ log('')
 log('[1/4] 复制载荷')
 fs.mkdirSync(verDir, { recursive: true })
 let fileCount = 0
-for (const part of PARTS) {
-  const s = path.join(DEV, part)
-  if (!fs.existsSync(s)) continue
-  fs.cpSync(s, path.join(verDir, part), {
-    recursive: true,
-    filter: (src) => !isDevelopmentResidualName(path.basename(src))
-  })
-  fileCount += countFiles(path.join(verDir, part))
+for (const rel of listPayloadFiles(DEV)) {
+  const dst = path.join(verDir, rel)
+  fs.mkdirSync(path.dirname(dst), { recursive: true })
+  fs.copyFileSync(path.join(DEV, rel), dst)
+  fileCount++
 }
 // ★★★ 2026-11-13：**先**把 dev 的 package.json version 改成 target，**再**拷进版本目录。
 //   *顺序* 是这里唯一容易错的地方：先拷后改 → 版本目录里永远是**上一版**的 version，
@@ -102,17 +102,8 @@ try {
   }
 } catch (e) { log('        (package.json version 没同步上：' + (e && e.message) + ')') }
 fs.copyFileSync(path.join(DEV, 'package.json'), path.join(verDir, 'package.json'))
-log('  ' + fileCount + ' 个文件')
+log('  ' + fileCount + ' 个文件（白名单清单：' + PARTS.join('/') + '）')
 log('  ★ 不复制 data/ —— 那是运行时目录，不是载荷')
-
-function countFiles (dir) {
-  let n = 0
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (e.isDirectory()) n += countFiles(path.join(dir, e.name))
-    else n++
-  }
-  return n
-}
 
 // ---------- ③ VERSION.txt ----------
 const ver = [

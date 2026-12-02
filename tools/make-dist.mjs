@@ -17,13 +17,22 @@
 //   现在只装当前版本：570 条、36 MB。
 //
 // 用法：
-//   node tools/make-dist.mjs             # 构建并自检
-//   node tools/make-dist.mjs --verify     # 构建后跑安装→运行→卸载的端到端验证
+//   node tools/make-dist.mjs                    # 构建并自检
+//   node tools/make-dist.mjs --verify           # 构建后跑安装→运行→卸载的端到端验证
+//   node tools/make-dist.mjs --require-signing  # 没配签名证书就失败（正式发版用）
+//
+// ★ 2026-12-02 审阅补的四件事：
+//   ① DSH / Antigravity 插件随包走（README 要求装，旧包里却没有 plugins/）；
+//   ② 隐私检查覆盖**整个**便携目录（app + plugins + 根目录文档），并检查 QQ/群号；
+//   ③ 每次都生成 dist/SHA256SUMS-<ver>.txt；
+//   ④ 配了证书就对自家二进制与最终 Setup 签名并验签（见 tools/dist-sign.mjs）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { isDevelopmentResidualName } from './payload-policy.mjs';
+import { isDevelopmentResidualName, isPayloadNote, isTestArtifact } from './payload-policy.mjs';
+import { signingConfig, signFiles, writeChecksums } from './dist-sign.mjs';
+import { scanAndSanitizeText, loadLocalPrivacyRules } from '../.githooks/privacy-guard.mjs';
 
 function loadLocalProdRoot() {
   try {
@@ -103,7 +112,12 @@ const payloadStat = fs.lstatSync(PROD_VER);
 if (payloadStat.isSymbolicLink() || !payloadStat.isDirectory()) die('生产载荷根必须是真实目录，拒绝符号链接/非目录');
 const forbidden = findForbiddenPayloadEntries(PROD_VER);
 if (forbidden.length) die('生产载荷包含运行时数据/凭据、符号链接或开发残留，拒绝打包：' + forbidden.slice(0, 20).join(', '));
-execFileSync(process.execPath, [path.join(DEV, '.githooks/privacy-guard.mjs'), '--check-dir', PROD_VER], { stdio: 'inherit' });
+const GUARD = path.join(DEV, '.githooks/privacy-guard.mjs');
+execFileSync(process.execPath, [GUARD, '--check-dir', PROD_VER, '--check-ids'], { stdio: 'inherit' });
+
+// 签名配置在动任何文件之前就判：要求签名却没配证书 → 直接停，不留半成品。
+const SIGN = signingConfig();
+if (process.argv.includes('--require-signing') && !SIGN.enabled) die('--require-signing：' + SIGN.reason);
 
 // ── ① 装载 ────────────────────────────────────────────────────────────
 log('[' + VER + '] 1/5 构建便携目录');
@@ -156,16 +170,73 @@ log('  config.json（相对 dataDir=' + cfg.dataDir + '）');
 // ★ README 要放在**便携目录根**上：用户解压后第一眼要能看到怎么用。
 //   注意它不在 app/<ver>/ 里 —— release.mjs 的 PARTS 只有 src/tools/sql，
 //   app/<ver>/ 从来没有 README（1.0.63 也没有）。这是既有设计，不改它。
-const readmeSrc = path.join(DEV, 'README.md');
-if (fs.existsSync(readmeSrc)) {
-  fs.copyFileSync(readmeSrc, path.join(STAGE, 'README.md'));
-  log('  README.md（' + (fs.statSync(readmeSrc).size / 1024).toFixed(0) + ' KB）');
+// ★ 2026-12-02：README 只留给使用者看的部分；更新记录拆到 CHANGELOG.md 一起带上，
+//   开发/发布手册（docs/DEVELOPMENT.md）留在仓库，不进包。
+for (const doc of ['README.md', 'CHANGELOG.md']) {
+  const src = path.join(DEV, doc);
+  if (!fs.existsSync(src)) continue;
+  fs.copyFileSync(src, path.join(STAGE, doc));
+  log('  ' + doc + '（' + (fs.statSync(src).size / 1024).toFixed(0) + ' KB）');
+}
+
+// ★ 2026-12-02：宿主插件随包走。README 的安装步骤要求装 dsh-agent-soul-bridge / dsh-mcp-hub，
+//   而 1.2.5 的便携包里根本没有 plugins/ —— 使用者只能去 git 仓库自己找。
+//   不带 _verify/（开发期验证脚本与审计记录）、node_modules/、测试与开发残留。
+function copyPluginTree(from, to, rel = '') {
+  let n = 0;
+  for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+    const r = rel ? rel + '/' + e.name : e.name;
+    if (isDevelopmentResidualName(e.name) || isPayloadNote(r) || isTestArtifact(r)) continue;
+    if (e.isDirectory()) {
+      if (e.name === 'node_modules' || e.name.startsWith('_')) continue;
+      n += copyPluginTree(path.join(from, e.name), path.join(to, e.name), r);
+    } else {
+      fs.mkdirSync(to, { recursive: true });
+      fs.copyFileSync(path.join(from, e.name), path.join(to, e.name));
+      n += 1;
+    }
+  }
+  return n;
+}
+const PLUGIN_SRC = path.join(DEV, 'plugins');
+if (fs.existsSync(PLUGIN_SRC)) {
+  log('  plugins/ ' + copyPluginTree(PLUGIN_SRC, path.join(STAGE, 'plugins')) + ' 个文件（不含 _verify/ 开发验证）');
 }
 
 fs.mkdirSync(path.join(STAGE, 'workspace'), { recursive: true });
 const wsr = path.join(SHELL, 'workspace/README.txt');
 fs.writeFileSync(path.join(STAGE, 'workspace/README.txt'), fs.existsSync(wsr) ? fs.readFileSync(wsr) : '这里是工作区。\n', 'utf8');
 log('  workspace/README.txt');
+
+// ── ①c 整包隐私检查：app + plugins 走 privacy-guard（含 QQ/群号），根目录文档逐个扫 ──
+//   ★ 以前只检查 PROD_VER（app/<ver>）—— README、插件、workspace 说明都不在检查范围里。
+//   models/ 与 runtime/ 是第三方构件（onnxruntime / node），不在这里扫。
+for (const sub of ['app', 'plugins']) {
+  const dir = path.join(STAGE, sub);
+  if (fs.existsSync(dir)) execFileSync(process.execPath, [GUARD, '--check-dir', dir, '--check-ids'], { stdio: 'inherit' });
+}
+{
+  const rules = loadLocalPrivacyRules();
+  const hits = [];
+  for (const doc of ['README.md', 'CHANGELOG.md', 'workspace/README.txt']) {
+    const p = path.join(STAGE, doc);
+    if (!fs.existsSync(p)) continue;
+    const r = scanAndSanitizeText(doc, fs.readFileSync(p, 'utf8'), rules, {});
+    for (const h of [...r.secretHits, ...r.privacyHits, ...r.unknownIdHits]) hits.push(h.file + ':' + h.line + ' ' + h.kind);
+  }
+  if (hits.length) die('根目录文档没过隐私检查：' + hits.slice(0, 10).join(' | '));
+  log('  ✓ 整包隐私检查通过（app / plugins / 根目录文档）');
+}
+
+// ── ①d 自家二进制签名（配了证书才做；第三方的 node.exe / WebView2 / onnxruntime 不碰）──
+if (SIGN.enabled) {
+  const own = ['AgentSoul.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
+    .map((r) => path.join(STAGE, r)).filter((p) => fs.existsSync(p));
+  log('[' + VER + '] 签名自家二进制（' + SIGN.mode + '）');
+  signFiles(own, SIGN, { log });
+} else {
+  log('  ⚠ 未签名：' + SIGN.reason + '（SHA256SUMS 里会写明）');
+}
 
 const files = walk(STAGE);
 const total = files.reduce((a, f) => a + f.size, 0);
@@ -260,11 +331,26 @@ const inZip = ['AgentSoul.exe', 'AgentSoul.exe.config', 'runtime/node.exe', 'app
 for (const f of inZip) if (!files.some((x) => x.r === f)) die('便携目录缺: ' + f);
 log('  ✓ 关键文件都在');
 
+// ── ⑥ 最终 Setup 签名（Authenticode 证书表追加在文件尾；Setup.cs 按 zipLen 精确取载荷，不受影响）──
+if (SIGN.enabled) {
+  signFiles([SETUP], SIGN, { log });
+  const signed = fs.readFileSync(SETUP);
+  const at = signed.lastIndexOf(MAGIC);
+  const len = at < 0 ? -1 : Number(signed.readBigUInt64LE(at + MAGIC.length));
+  if (at < 0 || at + MAGIC.length + 8 + len > signed.length) die('签名后 Setup 里找不到完整载荷');
+  log('  ✓ 签名后载荷仍完整（魔法@' + at + '，尾部签名 ' + (signed.length - (at + MAGIC.length + 8 + len)) + ' B）');
+}
+
+// ── ⑦ 校验和：不管签没签都生成，随 Release 一起贴出来 ──
+const SUMS = path.join(DEV, 'dist', 'SHA256SUMS-' + VER + '.txt');
+for (const line of writeChecksums(SUMS, [ZIP, SETUP, HTMLPATCH], { signed: SIGN.enabled, note: SIGN.reason })) log('  ' + line);
+
 log('');
 log('完成：');
 log('  ' + ZIP + '  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB');
 log('  ' + SETUP + '  ' + (fs.statSync(SETUP).size / 1048576).toFixed(1) + ' MB');
 log('  ' + HTMLPATCH + '  ' + (fs.statSync(HTMLPATCH).size / 1024).toFixed(0) + ' KB');
+log('  ' + SUMS + (SIGN.enabled ? '' : '  （未签名）'));
 if (process.argv.includes('--verify')) {
   log('');
   log('── 端到端验证 ──');
