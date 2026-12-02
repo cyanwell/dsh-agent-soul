@@ -11,7 +11,7 @@
 //   一批迁移在一个事务里跑完，任何一步失败整批回滚（含 v3 的 JS 补丁）。
 
 import { engineInfo } from './engine.mjs';
-import { BOOTSTRAP_SQL, MIGRATIONS, SCHEMA_VERSION, migrationDigest } from './schema.mjs';
+import { BOOTSTRAP_SQL, MIGRATIONS, SCHEMA_VERSION, migrationDigest, isAcceptedMigrationChecksum } from './schema.mjs';
 import { fail, CODES, isMetaStoreError } from './errors.mjs';
 
 const INSERT_MIGRATION_SQL = [
@@ -140,7 +140,7 @@ export function migrate(db, options) {
       fail(CODES.MIGRATION_CHECKSUM_MISMATCH, 'schema_migrations has v' + row.version + ' which no longer exists in code', { version: row.version });
     }
     const digest = migrationDigest(m);
-    if (digest !== row.checksum) {
+    if (!isAcceptedMigrationChecksum(m, row.checksum)) {
       fail(CODES.MIGRATION_CHECKSUM_MISMATCH, 'checksum mismatch for migration v' + row.version + ' (' + (row.name || m.name) + '): db has ' + row.checksum + ', code computes ' + digest, { version: row.version, stored: row.checksum, computed: digest });
     }
   }
@@ -159,7 +159,7 @@ export function migrate(db, options) {
   }
 
   const appliedVersions = new Set(appliedRows.map(function (r) { return r.version; }));
-  const pending = migrations.filter(function (m) { return !appliedVersions.has(m.version); });
+  const pending = migrations.filter(function (m) { return !appliedVersions.has(m.version) && m.version <= expectedVersion; });
 
   if (pending.length === 0) {
     return { applied: [], current: appliedRows.length ? appliedRows[appliedRows.length - 1].version : 0, engine, postSteps: [] };

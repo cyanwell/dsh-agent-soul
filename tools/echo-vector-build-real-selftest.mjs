@@ -14,9 +14,13 @@ const NODE=process.execPath;
 const FIXTURE=path.join(HERE,'fixtures','echo-index-import','corpus');
 const IMPORTER=path.join(HERE,'echo-index-import.mjs');
 const CLI=path.join(HERE,'echo-vector-build.mjs');
-const MODEL_DIR=path.resolve(process.env.ECHO_BGE_MODEL_DIR||'<DshHome>-tools/dsh-agent-soul/kit/echo/models/bge-small-zh');
+const MODEL_DIR=path.resolve(process.env.ECHO_BGE_MODEL_DIR||path.resolve(HERE,'..','models','bge-small-zh'));
 const KIT_ROOT=path.dirname(MODEL_DIR);
-const TRANSFORMERS_DIR=path.join(MODEL_DIR,'node_modules','.pnpm','@huggingface+transformers@4.3.2_@types+node@26.6.6','node_modules','@huggingface','transformers');
+const TRANSFORMERS_CANDIDATES=[
+  path.join(MODEL_DIR,'node_modules','@huggingface','transformers'),
+  path.join(MODEL_DIR,'node_modules','.pnpm','@huggingface+transformers@4.3.2_@types+node@26.6.6','node_modules','@huggingface','transformers'),
+];
+const TRANSFORMERS_DIR=TRANSFORMERS_CANDIDATES.find((p)=>fs.existsSync(path.join(p,'package.json')))||TRANSFORMERS_CANDIDATES[0];
 const ROOT=fs.mkdtempSync(path.join(os.tmpdir(),'echo-vector-build-real-selftest-'));
 const CORPUS=path.join(ROOT,'corpus');
 const DB=path.join(ROOT,'meta.sqlite');

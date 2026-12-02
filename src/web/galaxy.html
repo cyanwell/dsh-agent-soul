@@ -28,7 +28,28 @@
         linear-gradient(180deg, #060911 0%, #0B101D 100%);
     }
 
-    [data-theme="paper"] #stage-root {
+    #stage-root::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      background-image: url('/assets/bg-nebula-ink.jpg');
+      background-size: cover;
+      background-position: center center;
+      background-repeat: no-repeat;
+      opacity: 0.28;
+      transform: scale(1.02);
+      transition: opacity 520ms var(--ease-out), transform 680ms var(--ease-out);
+    }
+
+    #stage-root.mode-live2d::before {
+      opacity: 0.44;
+      transform: scale(1);
+    }
+
+    [data-theme="paper"] #stage-root,
+    [data-theme="light"] #stage-root {
       background:
         radial-gradient(960px 620px at 40% 45%, rgba(30, 48, 86, 0.92), #0D1426 76%),
         #0B101D;
@@ -45,23 +66,90 @@
 
     #galaxy-canvas {
       z-index: 1;
-      transition: opacity 420ms var(--ease-out);
+      transform: scale(1);
+      transform-origin: center center;
+      will-change: transform, opacity;
+      transition:
+        opacity 520ms var(--ease-silk, var(--ease-out)),
+        transform 680ms var(--ease-silk, var(--ease-out));
+    }
+
+    #stage-root.mode-live2d #galaxy-canvas {
+      opacity: 0.72;
+      transform: scale(1.045);
+    }
+
+    /* 共享锚点景深柔光薄纱（零 filter:blur，纯 GPU opacity 合成层） */
+    .stage-depth-veil {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      pointer-events: none;
+      opacity: 0;
+      background:
+        radial-gradient(62% 58% at 44% 50%, rgba(18, 28, 54, 0.16) 0%, rgba(7, 11, 22, 0.56) 66%, rgba(5, 8, 16, 0.76) 100%),
+        radial-gradient(46% 42% at 44% 46%, rgba(118, 169, 250, 0.12), rgba(167, 139, 250, 0.08) 52%, transparent 78%);
+      transition: opacity 520ms var(--ease-silk, var(--ease-out));
+    }
+
+    #stage-root.mode-live2d .stage-depth-veil {
+      opacity: 1;
+    }
+
+    /* 共享锚点星辉涟漪（一镜到底切台时的轻盈 GPU 扩散环） */
+    #stage-ripple {
+      position: absolute;
+      left: 44%;
+      top: 50%;
+      width: 420px;
+      height: 420px;
+      margin-left: -210px;
+      margin-top: -210px;
+      z-index: 2;
+      pointer-events: none;
+      border-radius: 50%;
+      border: 1px solid rgba(147, 197, 253, 0.42);
+      background: radial-gradient(circle, rgba(118, 169, 250, 0.18) 0%, rgba(167, 139, 250, 0.08) 44%, transparent 72%);
+      opacity: 0;
+      transform: scale(0.28);
+      will-change: transform, opacity;
+    }
+
+    #stage-ripple.burst-in {
+      animation: stage-ripple-expand 680ms var(--ease-silk, var(--ease-out)) forwards;
+    }
+
+    #stage-ripple.burst-out {
+      animation: stage-ripple-contract 580ms var(--ease-silk, var(--ease-out)) forwards;
+    }
+
+    @keyframes stage-ripple-expand {
+      0%   { opacity: 0.05; transform: scale(0.24); }
+      32%  { opacity: 0.72; }
+      100% { opacity: 0; transform: scale(2.45); }
+    }
+
+    @keyframes stage-ripple-contract {
+      0%   { opacity: 0.62; transform: scale(1.85); }
+      45%  { opacity: 0.45; }
+      100% { opacity: 0; transform: scale(0.22); }
     }
 
     #live2d-canvas {
       z-index: 3;
       opacity: 0;
-      transform: scale(0.95);
+      transform: translate3d(0, 14px, 0) scale(0.945);
       pointer-events: none;
       cursor: pointer;
+      will-change: transform, opacity;
       transition:
-        opacity 420ms var(--ease-out),
-        transform 480ms var(--ease-out);
+        opacity 480ms var(--ease-silk, var(--ease-out)),
+        transform 560ms var(--ease-silk, var(--ease-out));
     }
 
     #stage-root.mode-live2d #live2d-canvas {
       opacity: 1;
-      transform: scale(1);
+      transform: translate3d(0, 0, 0) scale(1);
       pointer-events: auto;
     }
 
@@ -189,16 +277,17 @@
       background: rgba(248, 113, 113, 0.14);
     }
 
-    /* ── Live2D 态悬浮控制条 & 台词气泡 ────────────────────────────────────── */
+    /* ── Live2D 态悬浮控制条、9态动作快捷栏 & 台词气泡 ─────────────────────── */
     .live2d-hud {
       position: fixed;
       left: 18px;
-      bottom: 84px;
+      bottom: 78px;
       z-index: var(--z-ui);
       display: flex;
-      align-items: center;
+      flex-direction: column;
+      align-items: flex-start;
       gap: 8px;
-      flex-wrap: wrap;
+      max-width: min(680px, calc(100vw - 414px));
       opacity: 0;
       transform: translateY(10px);
       pointer-events: none;
@@ -211,11 +300,76 @@
       pointer-events: auto;
     }
 
+    .live2d-hud-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      max-width: 100%;
+    }
+
+    .live2d-action-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 4px 5px;
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+      border-radius: var(--radius-pill);
+      background: rgba(13, 20, 36, 0.78);
+      backdrop-filter: blur(16px) saturate(148%);
+      -webkit-backdrop-filter: blur(16px) saturate(148%);
+      border: 1px solid rgba(148, 179, 255, 0.22);
+      box-shadow: 0 10px 30px rgba(3, 6, 16, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    }
+
+    .live2d-action-bar::-webkit-scrollbar {
+      display: none;
+    }
+
+    .live2d-act-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 27px;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-pill);
+      background: transparent;
+      color: #B6C6E4;
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      transition:
+        background 170ms var(--ease-out),
+        color 150ms var(--ease-out),
+        border-color 170ms var(--ease-out),
+        transform 150ms var(--ease-spring);
+    }
+
+    .live2d-act-btn:hover {
+      color: #EEF3FF;
+      background: rgba(118, 169, 250, 0.14);
+    }
+
+    .live2d-act-btn:active {
+      transform: scale(0.95);
+    }
+
+    .live2d-act-btn.active {
+      color: #FFFFFF;
+      background: linear-gradient(135deg, rgba(118, 169, 250, 0.30), rgba(167, 139, 250, 0.28));
+      border-color: rgba(147, 197, 253, 0.48);
+      box-shadow: 0 2px 12px rgba(118, 169, 250, 0.24);
+    }
+
     .avatar-pill {
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      height: 32px;
+      height: 30px;
       padding: 0 12px;
       border-radius: var(--radius-pill);
       background: rgba(15, 22, 38, 0.78);
@@ -229,15 +383,15 @@
     .speech-bubble {
       position: fixed;
       left: 18px;
-      bottom: 128px;
+      bottom: 162px;
       z-index: var(--z-ui);
-      max-width: min(330px, calc(100vw - 420px));
+      max-width: min(350px, calc(100vw - 420px));
       padding: 10px 14px;
       border-radius: 16px 16px 16px 4px;
-      background: rgba(18, 26, 46, 0.88);
-      backdrop-filter: blur(16px) saturate(140%);
-      border: 1px solid rgba(147, 197, 253, 0.34);
-      box-shadow: 0 14px 36px rgba(3, 6, 16, 0.56);
+      background: rgba(18, 26, 46, 0.90);
+      backdrop-filter: blur(16px) saturate(145%);
+      border: 1px solid rgba(147, 197, 253, 0.36);
+      box-shadow: 0 14px 36px rgba(3, 6, 16, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.10);
       color: #EEF3FF;
       font-size: 12.5px;
       line-height: 1.5;
@@ -264,7 +418,7 @@
       border-color: var(--status-ok-border);
     }
 
-    /* ── 底部统一 6 维度悬浮磨砂胶囊条 ─────────────────────────────────────── */
+    /* ── 底部统一 Soul 六层轨道悬浮磨砂胶囊条 ───────────────────────────────── */
     #dim-rail {
       position: fixed;
       left: 16px;
@@ -277,20 +431,33 @@
     }
 
     .rail-inner {
+      position: relative;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       padding: 6px 8px;
       max-width: 100%;
       overflow-x: auto;
       scrollbar-width: none;
       border-radius: var(--radius-pill);
-      background: rgba(13, 20, 36, 0.78);
-      backdrop-filter: blur(16px) saturate(140%);
-      -webkit-backdrop-filter: blur(16px) saturate(140%);
-      border: 1px solid rgba(148, 179, 255, 0.18);
-      box-shadow: 0 14px 40px rgba(3, 6, 16, 0.58);
+      background: rgba(12, 18, 34, 0.80);
+      backdrop-filter: blur(18px) saturate(148%);
+      -webkit-backdrop-filter: blur(18px) saturate(148%);
+      border: 1px solid rgba(148, 179, 255, 0.22);
+      box-shadow: 0 14px 40px rgba(3, 6, 16, 0.62), inset 0 1px 0 rgba(232, 242, 255, 0.14);
       pointer-events: auto;
+    }
+
+    .rail-inner::before {
+      content: '';
+      position: absolute;
+      left: 24px;
+      right: 24px;
+      top: 0;
+      height: 1px;
+      pointer-events: none;
+      background: var(--glass-top-edge);
+      opacity: 0.9;
     }
 
     .rail-inner::-webkit-scrollbar {
@@ -298,6 +465,7 @@
     }
 
     .dim-chip {
+      position: relative;
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -312,15 +480,30 @@
       white-space: nowrap;
       cursor: pointer;
       transition:
-        background 180ms var(--ease-out),
+        background 200ms var(--ease-out),
         color 160ms var(--ease-out),
-        border-color 180ms var(--ease-out),
-        transform 160ms var(--ease-spring);
+        border-color 200ms var(--ease-out),
+        box-shadow 220ms var(--ease-out),
+        transform 170ms var(--ease-spring);
+    }
+
+    .dim-chip::after {
+      content: '';
+      position: absolute;
+      left: 22%;
+      right: 22%;
+      bottom: 2px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--chip-accent, var(--accent-ice));
+      opacity: 0;
+      transform: scaleX(0.3);
+      transition: transform 240ms var(--ease-spring), opacity 180ms var(--ease-out);
     }
 
     .dim-chip:hover {
       color: #EEF3FF;
-      background: rgba(118, 169, 250, 0.12);
+      background: rgba(118, 169, 250, 0.13);
     }
 
     .dim-chip:active {
@@ -329,9 +512,14 @@
 
     .dim-chip.on {
       color: #FFFFFF;
-      background: linear-gradient(135deg, rgba(118, 169, 250, 0.28), rgba(167, 139, 250, 0.26));
-      border-color: rgba(147, 197, 253, 0.44);
-      box-shadow: 0 4px 16px rgba(118, 169, 250, 0.24);
+      background: linear-gradient(135deg, rgba(118, 169, 250, 0.28), rgba(167, 139, 250, 0.24));
+      border-color: rgba(147, 197, 253, 0.48);
+      box-shadow: 0 4px 18px rgba(118, 169, 250, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+
+    .dim-chip.on::after {
+      opacity: 0.95;
+      transform: scaleX(1);
     }
 
     .dim-chip .d-dot {
@@ -343,18 +531,190 @@
 
     .dim-chip .d-ro {
       font-size: 10.5px;
-      opacity: 0.72;
+      opacity: 0.78;
+      font-weight: 600;
     }
 
     .dim-chip .d-lv {
       font-size: 10px;
-      opacity: 0.74;
+      opacity: 0.78;
+    }
+
+    /* ── HMM Top-1 主动联想记忆浮层胶囊（克制墨曜玻璃卡片） ────────────────── */
+    .hmm-capsule {
+      position: fixed;
+      top: calc(var(--topbar-h) + 14px);
+      right: calc(min(372px, calc(100vw - 28px)) + 26px);
+      width: min(352px, calc(100vw - 420px));
+      z-index: calc(var(--z-ui) + 4);
+      border-radius: 16px;
+      background: rgba(14, 21, 38, 0.86);
+      backdrop-filter: blur(18px) saturate(150%);
+      -webkit-backdrop-filter: blur(18px) saturate(150%);
+      border: 1px solid rgba(147, 197, 253, 0.32);
+      box-shadow: 0 18px 46px rgba(3, 6, 16, 0.64), inset 0 1px 0 rgba(232, 242, 255, 0.16);
+      color: #EEF3FF;
+      overflow: hidden;
+      opacity: 0;
+      transform: translate3d(18px, -8px, 0) scale(0.96);
+      pointer-events: none;
+      transition:
+        opacity 320ms var(--ease-silk, var(--ease-out)),
+        transform 380ms var(--ease-spring),
+        right 340ms var(--ease-silk, var(--ease-out)),
+        border-color 240ms var(--ease-out);
+    }
+
+    .hmm-capsule::before {
+      content: '';
+      position: absolute;
+      left: 16px;
+      right: 16px;
+      top: 0;
+      height: 1px;
+      pointer-events: none;
+      background: linear-gradient(90deg, transparent, rgba(118, 169, 250, 0.65) 35%, rgba(167, 139, 250, 0.60) 65%, transparent);
+    }
+
+    body.drawer-collapsed .hmm-capsule {
+      right: 20px;
+      width: min(360px, calc(100vw - 40px));
+    }
+
+    .hmm-capsule.show {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+      pointer-events: auto;
+    }
+
+    .hmm-capsule.pulse-hi {
+      border-color: rgba(167, 139, 250, 0.68);
+      box-shadow: 0 18px 50px rgba(3, 6, 16, 0.68), 0 0 28px rgba(118, 169, 250, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+
+    [data-theme="paper"] .hmm-capsule,
+    [data-theme="light"] .hmm-capsule {
+      background: rgba(255, 253, 248, 0.94);
+      border-color: rgba(37, 99, 235, 0.30);
+      color: var(--text-primary);
+      box-shadow: 0 16px 38px rgba(22, 32, 51, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+    }
+
+    .hmm-cap-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px 8px;
+      border-bottom: 1px solid rgba(148, 179, 255, 0.14);
+    }
+
+    .hmm-cap-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: #93C5FD;
+    }
+
+    [data-theme="paper"] .hmm-cap-kicker,
+    [data-theme="light"] .hmm-cap-kicker {
+      color: #1D4ED8;
+    }
+
+    .hmm-cap-body {
+      padding: 10px 12px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .hmm-cap-snippet {
+      font-size: 12.5px;
+      line-height: 1.56;
+      color: inherit;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+
+    .hmm-cap-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .hmm-trace-panel {
+      margin-top: 2px;
+      padding: 8px 9px;
+      border-radius: 10px;
+      background: rgba(7, 11, 22, 0.56);
+      border: 1px solid rgba(148, 179, 255, 0.16);
+      max-height: 185px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    [data-theme="paper"] .hmm-trace-panel,
+    [data-theme="light"] .hmm-trace-panel {
+      background: rgba(243, 239, 230, 0.82);
+      border-color: rgba(22, 32, 51, 0.14);
+    }
+
+    .hmm-trace-step {
+      font-size: 11px;
+      line-height: 1.48;
+      padding-left: 8px;
+      border-left: 2px solid rgba(118, 169, 250, 0.45);
+      color: var(--text-secondary);
+    }
+
+    .hmm-trace-step strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .hmm-cap-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 4px;
+    }
+
+    .hmm-ptr-tag {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--accent-ice);
+      max-width: 170px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     /* ── 右侧晶莹磨砂玻璃详情抽屉 ─────────────────────────────────────────── */
     #detail-drawer {
       bottom: 72px;
       width: min(372px, calc(100vw - 28px));
+    }
+
+    .drawer-body.switching {
+      animation: drawer-pane-in 240ms var(--ease-silk, var(--ease-out)) both;
+    }
+
+    @keyframes drawer-pane-in {
+      from { opacity: 0.35; transform: translate3d(0, 6px, 0); }
+      to   { opacity: 1; transform: translate3d(0, 0, 0); }
     }
 
     .drawer-head {
@@ -405,8 +765,9 @@
       border: 1px solid var(--border-subtle);
     }
 
-    [data-theme="paper"] .drawer-section {
-      background: rgba(255, 255, 255, 0.76);
+    [data-theme="paper"] .drawer-section,
+    [data-theme="light"] .drawer-section {
+      background: rgba(255, 255, 255, 0.84);
     }
 
     .drawer-sec-title {
@@ -499,9 +860,30 @@
 
     .harness-pill-grid {
       display: flex;
-      flex-wrap: wrap;
+      flex-direction: column;
       gap: 6px;
-      margin-top: 6px;
+      margin-top: 8px;
+    }
+
+    .harness-state-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 9px;
+      border-radius: 9px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+    }
+
+    .harness-state-name {
+      font-weight: 550;
+      color: var(--text-primary);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .organ-mini {
@@ -702,19 +1084,31 @@
         transform: translateY(calc(100% + 24px));
       }
       .live2d-hud {
-        bottom: 72px;
+        left: 12px;
+        right: 12px;
+        bottom: 68px;
+        max-width: calc(100vw - 24px);
       }
       .speech-bubble {
-        bottom: 112px;
-        max-width: calc(100vw - 36px);
+        bottom: 148px;
+        max-width: calc(100vw - 28px);
+      }
+      .hmm-capsule,
+      body.drawer-collapsed .hmm-capsule {
+        left: 12px;
+        right: 12px;
+        width: auto;
+        top: calc(var(--topbar-h) + 82px);
       }
     }
   </style>
 </head>
 <body class="as-fullscreen">
-  <!-- 双舞台主画布栈 -->
+  <!-- 双舞台主画布栈（共享锚点一镜到底过渡） -->
   <main id="stage-root" aria-label="AgentSoul 星系与灵境双舞台">
     <canvas id="galaxy-canvas"></canvas>
+    <div class="stage-depth-veil" aria-hidden="true"></div>
+    <div id="stage-ripple" aria-hidden="true"></div>
     <div class="stage-vignette"></div>
     <canvas id="live2d-canvas" aria-label="可全动 Live2D 角色舞台"></canvas>
     <div id="arm-labels" aria-hidden="true"></div>
@@ -726,6 +1120,18 @@
       <button type="button" class="as-btn as-btn-primary as-btn-sm" id="fallback-to-live2d">切换至灵境 Live2D</button>
     </div>
   </main>
+
+  <!-- HMM Top-1 主动联想记忆浮层胶囊 -->
+  <aside id="hmm-push-capsule" class="hmm-capsule" role="region" aria-label="HMM 主动联想记忆推送">
+    <div class="hmm-cap-head">
+      <div class="hmm-cap-kicker">
+        <span class="as-dot info pulse"></span>
+        <span>HMM 主动联想 · Top-1</span>
+      </div>
+      <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btn-hmm-close" style="height:22px;padding:0 7px;font-size:11px" aria-label="关闭记忆胶囊">✕</button>
+    </div>
+    <div class="hmm-cap-body" id="hmm-capsule-body"></div>
+  </aside>
 
   <!-- 左上角极简标题与真实采样链路状态 -->
   <section class="stage-hud-tl" aria-label="舞台信息">
@@ -742,18 +1148,24 @@
   <!-- Live2D 台词轻语气泡 -->
   <div id="speech-bubble" class="speech-bubble" role="status" aria-live="polite"></div>
 
-  <!-- Live2D 态悬浮控制条 -->
+  <!-- Live2D 态悬浮控制条 & 9态动作快捷切换栏 -->
   <div class="live2d-hud" aria-label="灵境角色互动控制">
-    <div class="avatar-pill">
-      <span class="as-dot ok" id="live2d-mood-dot"></span>
-      <span id="live2d-avatar-name">月蝶星灵</span>
+    <div class="live2d-hud-row">
+      <div class="avatar-pill">
+        <span class="as-dot ok" id="live2d-mood-dot"></span>
+        <span id="live2d-avatar-name">AgentSoul 灵境 · 9态全动</span>
+      </div>
+      <button type="button" class="as-btn as-btn-primary as-btn-sm as-btn-pill" id="btn-open-avatars">
+        🦋 切换 / 导入形象
+      </button>
+      <button type="button" class="as-btn as-btn-sm as-btn-pill" id="btn-live2d-greet" title="查看体征播报">
+        ✦ 体征播报
+      </button>
+      <button type="button" class="as-btn as-btn-sm as-btn-pill" id="btn-live2d-combo" title="演绎多段连贯物理动作连招">
+        ✧ 剧情连招
+      </button>
     </div>
-    <button type="button" class="as-btn as-btn-primary as-btn-sm as-btn-pill" id="btn-open-avatars">
-      🦋 切换 / 导入形象
-    </button>
-    <button type="button" class="as-btn as-btn-sm as-btn-pill" id="btn-live2d-greet" title="查看体征播报">
-      ✦ 体征播报
-    </button>
+    <div class="live2d-action-bar" id="live2d-action-bar" role="group" aria-label="动作快捷切换"></div>
   </div>
 
   <!-- 抽屉收起后的边缘唤醒按钮 -->
@@ -793,7 +1205,7 @@
       <div class="as-modal-header">
         <div>
           <h2 class="as-h2" id="avatar-modal-title">🦋 切换 / 导入灵境形象</h2>
-          <div class="as-muted" style="font-size:11.5px;margin-top:2px">支持 4 表情像素级全动、单图自动骨骼变形与矢量星灵热切</div>
+          <div class="as-muted" style="font-size:11.5px;margin-top:2px">支持 9 态动作像素级全动、单图自动骨骼变形与矢量星灵热切</div>
         </div>
         <button type="button" class="as-icon-btn" id="btn-close-avatars" aria-label="关闭弹窗">✕</button>
       </div>
@@ -809,7 +1221,7 @@
         <div class="as-between" style="margin-bottom:10px">
           <span class="as-label">导入自定义立绘</span>
           <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btn-toggle-advanced">
-            展开 · 4 表情分件导入 ▾
+            展开 · 9 态动作分件导入 ▾
           </button>
         </div>
 
@@ -850,10 +1262,33 @@
               <img data-preview="alert" alt="" hidden>
               <span><strong>警觉表情</strong><br><small class="as-muted" data-name="alert">alert (可选)</small></span>
             </label>
-            <div class="layer-slot" style="cursor:default;opacity:0.85">
-              <span><strong>对齐建议</strong><br><small class="as-muted">四图保持同画布分辨率即可像素级融合</small></span>
-            </div>
+            <label class="layer-slot">
+              <input type="file" data-layer="happy" accept="image/png,image/webp,image/jpeg" hidden>
+              <img data-preview="happy" alt="" hidden>
+              <span><strong>开心挥手</strong><br><small class="as-muted" data-name="happy">happy (可选)</small></span>
+            </label>
+            <label class="layer-slot">
+              <input type="file" data-layer="think" accept="image/png,image/webp,image/jpeg" hidden>
+              <img data-preview="think" alt="" hidden>
+              <span><strong>托腮思考</strong><br><small class="as-muted" data-name="think">think (可选)</small></span>
+            </label>
+            <label class="layer-slot">
+              <input type="file" data-layer="focus" accept="image/png,image/webp,image/jpeg" hidden>
+              <img data-preview="focus" alt="" hidden>
+              <span><strong>专注运算</strong><br><small class="as-muted" data-name="focus">focus (可选)</small></span>
+            </label>
+            <label class="layer-slot">
+              <input type="file" data-layer="butterfly" accept="image/png,image/webp,image/jpeg" hidden>
+              <img data-preview="butterfly" alt="" hidden>
+              <span><strong>掌托晶蝶</strong><br><small class="as-muted" data-name="butterfly">butterfly (可选)</small></span>
+            </label>
+            <label class="layer-slot">
+              <input type="file" data-layer="sleepy" accept="image/png,image/webp,image/jpeg" hidden>
+              <img data-preview="sleepy" alt="" hidden>
+              <span><strong>静谧小憩</strong><br><small class="as-muted" data-name="sleepy">sleepy (可选)</small></span>
+            </label>
           </div>
+          <div class="as-muted" style="font-size:11px;margin-top:8px">同分辨率透明 PNG 可像素级融合；未上传的动作将自动平滑回退到主立绘 + 专属骨骼粒子动效。</div>
         </div>
 
         <div class="as-between" style="margin-top:12px">
@@ -877,16 +1312,18 @@
       apiGet,
       apiPost,
       apiDelete,
+      copyText,
       createPoller,
       escapeHtml,
       formatBytes,
       formatNum,
       formatDuration,
+      formatTime,
     } from '/shared/api.js';
     import { initShell, toast } from '/shared/shell.js';
-    import { createLive2DStage } from '/shared/live2d-stage.js';
+    import { createLive2DStage, LIVE2D_ACTIONS, LIVE2D_SEQUENCES } from '/shared/live2d-stage.js';
 
-    // ── 1. 统一语义色与 6 维度契约（2D / 3D / Live2D 100% 严格一致） ─────────
+    // ── 1. 统一语义色与 Soul 六层契约（2D / 3D / Live2D 100% 严格一致） ──────
     const STATUS_HEX = {
       ok: '#3DD9B3',
       warn: '#F5B841',
@@ -919,12 +1356,12 @@
     };
 
     const LAYERS = [
-      { k: 'echo',       ro: 'Ⅰ', en: 'ECHO',  zh: '记忆 · 索引 · 检索', route: '/echo',     routeLabel: '打开 ECHO 工作台' },
-      { k: 'vital',      ro: 'Ⅱ', en: 'VITAL', zh: '呼吸 · 自主 · 换气', route: '/vital',    routeLabel: '打开体征工作台' },
-      { k: 'capability', ro: 'Ⅲ', en: '能力',  zh: '工具 · 宿主 · 技能', route: '/settings', routeLabel: '前往能力与设置' },
-      { k: 'archive',    ro: 'Ⅳ', en: '档案',  zh: '日记 · 人格 · 产物', route: '/diary',    routeLabel: '打开日记档案' },
-      { k: 'ops',        ro: 'Ⅴ', en: '运维',  zh: '内核 · 备份 · 哨兵', route: '/vital',    routeLabel: '查看运维体征' },
-      { k: 'events',     ro: 'Ⅵ', en: '事件',  zh: '事件源 · 唤醒 · 台账', route: '/events',   routeLabel: '打开事件中心' },
+      { k: 'echo',       ro: 'Ⅰ', en: 'ECHO',  zh: '记忆 · HMM脉冲 · 图谱',    accent: '#76A9FA', route: '/echo',     routeLabel: '打开 ECHO 工作台' },
+      { k: 'vital',      ro: 'Ⅱ', en: 'VITAL', zh: '呼吸 · 自主 · 换气',        accent: '#3DD9B3', route: '/vital',    routeLabel: '打开体征工作台' },
+      { k: 'capability', ro: 'Ⅲ', en: '能力',  zh: '宿主 · 插件 · 技能',        accent: '#A78BFA', route: '/settings', routeLabel: '前往能力与设置' },
+      { k: 'archive',    ro: 'Ⅳ', en: '档案',  zh: '《墨》SQLite · 日记 · 人格', accent: '#C4D4FF', route: '/diary',    routeLabel: '打开日记档案' },
+      { k: 'ops',        ro: 'Ⅴ', en: '运维',  zh: 'Rust内核 · 双核 · 哨兵',    accent: '#34D399', route: '/plugins',  routeLabel: '查看双核与运维' },
+      { k: 'events',     ro: 'Ⅵ', en: '事件',  zh: '联邦 · 唤醒 · 台账',        accent: '#C084FC', route: '/events',   routeLabel: '打开事件中心' },
     ];
 
     const ORGAN_LAYER_MAP = {
@@ -989,19 +1426,42 @@
       wakerLedger: { loading: false, data: null, error: '' },
       fedInitialized: false,
       lastFedMsgId: null,
+      activeTurns: 0,
+      live2dAction: 'idle',
+      comboCursor: 0,
+      hmm: {
+        available: false,
+        state: null,
+        pushed: null,
+        lastPushKey: '',
+        capsuleOpen: false,
+        traceExpanded: false,
+        failCount: 0,
+        nextAllowedAt: 0,
+      },
+      moSqlite: {
+        checked: false,
+        available: false,
+        count: null,
+        source: null,
+      },
     };
 
     const stageRoot = document.getElementById('stage-root');
+    const stageRippleEl = document.getElementById('stage-ripple');
     const galaxyCanvas = document.getElementById('galaxy-canvas');
     const live2dCanvas = document.getElementById('live2d-canvas');
     const armLabelsBox = document.getElementById('arm-labels');
     const drawerEl = document.getElementById('detail-drawer');
     const drawerReopenBtn = document.getElementById('drawer-reopen');
     const speechBubbleEl = document.getElementById('speech-bubble');
+    const hmmCapsuleEl = document.getElementById('hmm-push-capsule');
+    const hmmCapsuleBodyEl = document.getElementById('hmm-capsule-body');
 
     if (!state.drawerOpen) {
       drawerEl.classList.add('collapsed');
       drawerReopenBtn.classList.add('show');
+      document.body.classList.add('drawer-collapsed');
     }
 
     let speechTimer = null;
@@ -1015,11 +1475,78 @@
       }, 3600);
     }
 
-    // ── 4. 初始化自研 2.5D Live2D 全动舞台引擎 ───────────────────────────────
+    function triggerStageRipple(direction = 'in') {
+      if (!stageRippleEl || REDUCE) return;
+      stageRippleEl.classList.remove('burst-in', 'burst-out');
+      void stageRippleEl.offsetWidth;
+      stageRippleEl.classList.add(direction === 'in' ? 'burst-in' : 'burst-out');
+    }
+
+    function getHmmCapsuleAnchor() {
+      if (hmmCapsuleEl) {
+        const rect = hmmCapsuleEl.getBoundingClientRect();
+        if (rect.width > 20 && rect.height > 20) {
+          return { x: rect.left + rect.width * 0.24, y: rect.top + rect.height * 0.36 };
+        }
+      }
+      const rightGap = state.drawerOpen && window.innerWidth > 820 ? Math.min(372, window.innerWidth - 28) + 190 : 180;
+      return {
+        x: Math.max(window.innerWidth * 0.52, window.innerWidth - rightGap),
+        y: 112,
+      };
+    }
+
+    let capsulePulseTimer = null;
+    function pulseHmmCapsule() {
+      if (!hmmCapsuleEl) return;
+      hmmCapsuleEl.classList.add('pulse-hi');
+      if (capsulePulseTimer) clearTimeout(capsulePulseTimer);
+      capsulePulseTimer = setTimeout(() => {
+        hmmCapsuleEl.classList.remove('pulse-hi');
+      }, 1500);
+    }
+
+    // ── 4. 初始化自研 2.5D Live2D 二级弹簧物理链与多段剧情舞台引擎 ───────────
+    const actionBarEl = document.getElementById('live2d-action-bar');
+
+    function renderActionBar(activeAct = state.live2dAction) {
+      if (!actionBarEl) return;
+      const cur = activeAct === 'shy' ? 'happy' : (activeAct || 'idle');
+      actionBarEl.innerHTML = LIVE2D_ACTIONS.map((a) => {
+        const isOn = cur === a.id;
+        return `<button type="button" class="live2d-act-btn${isOn ? ' active' : ''}" data-live2d-act="${escapeHtml(a.id)}" aria-pressed="${isOn}" title="${escapeHtml(a.desc)}">
+          <span>${a.icon}</span><span>${escapeHtml(a.label)}</span>
+        </button>`;
+      }).join('');
+    }
+
     const live2d = createLive2DStage(live2dCanvas, {
       drawerOpen: state.drawerOpen,
       onSpeech: (txt, lv) => showSpeech(txt, lv),
+      onActionChange: ({ action }) => {
+        state.live2dAction = action || 'idle';
+        renderActionBar(state.live2dAction);
+      },
+      onSequenceEvent: ({ sequence, event }) => {
+        if (sequence === 'proactive_memory' && event === 'proactive:reveal') {
+          if (state.hmm.pushed) {
+            state.hmm.capsuleOpen = true;
+            renderHmmCapsule();
+            pulseHmmCapsule();
+          }
+        }
+      },
     });
+
+    if (actionBarEl) {
+      renderActionBar('idle');
+      actionBarEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-live2d-act]');
+        if (!btn) return;
+        const actId = btn.dataset.live2dAct;
+        live2d.setAction(actId, { lock: actId !== 'idle' });
+      });
+    }
 
     // ── 5. Three.js 3D 星系渲染引擎（无回流、无每帧 DOM 重建、严控省电） ──────
     let renderer = null;
@@ -1501,10 +2028,10 @@
         const isSel = state.selectedDim === it.L.k;
         const on = state.selectedDim === null || isSel;
         it.mat.uniforms.uTime.value = t;
-        it.mat.uniforms.uSel.value = isSel && stageBlend < 0.5 ? 1 : 0;
-        it.mat.uniforms.uAlpha.value = it.baseAlpha * (on ? 1 : 0.14) * dimFactor;
+        it.mat.uniforms.uSel.value = isSel ? (stageBlend < 0.5 ? 1 : 0.45) : 0;
+        it.mat.uniforms.uAlpha.value = it.baseAlpha * (on ? 1 : 0.16) * dimFactor;
         it.flowMat.uniforms.uTime.value = t;
-        it.flowMat.uniforms.uSel.value = isSel && stageBlend < 0.5 ? 1 : 0;
+        it.flowMat.uniforms.uSel.value = isSel ? (stageBlend < 0.5 ? 1 : 0.45) : 0;
         it.flowMat.uniforms.uAlpha.value = (on ? 0.80 : 0.12) * dimFactor;
       }
 
@@ -1518,9 +2045,19 @@
       diskMat.uniforms.uAlpha.value = dimFactor;
       glowMesh.quaternion.copy(camera.quaternion);
 
-      // Camera choreography
+      // Camera choreography (shared universe between Galaxy & Live2D backdrop)
       if (state.stageMode === 'live2d') {
-        camGoal.copy(live2dBackdropCamPos);
+        const selArm = state.selectedDim ? armItems.find((x) => x.L.k === state.selectedDim) : null;
+        if (selArm) {
+          _worldTip.copy(selArm.tip).applyMatrix4(galGroup.matrixWorld);
+          camGoal.set(
+            live2dBackdropCamPos.x + _worldTip.x * 0.28,
+            live2dBackdropCamPos.y,
+            live2dBackdropCamPos.z + _worldTip.z * 0.22
+          );
+        } else {
+          camGoal.copy(live2dBackdropCamPos);
+        }
         targetGoal.set(0, -0.25, 0);
         camFlying = true;
         controls.autoRotate = false;
@@ -1599,8 +2136,35 @@
       }
     }
 
-    // ── 6. 一镜到底双舞台切换逻辑（星系 ⇄ 灵境 Live2D） ──────────────────────
+    // ── 6. 共享锚点一镜到底双舞台切换逻辑（星系 ⇄ 灵境 Live2D） ──────────────
     let live2dPauseTimer = null;
+
+    function buildLayerInspectPayload(dimKey) {
+      if (!dimKey) {
+        const worst = computeOverallLevel();
+        return { level: worst === 'bad' ? 'bad' : worst === 'warn' ? 'warn' : 'ok' };
+      }
+      const L = state.status?.layers?.[dimKey] || {};
+      const itemsArr = Array.isArray(L.items) ? L.items : [];
+      const liveN = itemsArr.filter((x) => x && !x.na).length;
+      const badN = itemsArr.filter((x) => x && !x.na && x.bad).length;
+      const lv = normLevel(L.level);
+      let summary = '';
+      if (dimKey === 'echo' && state.hmm.available && state.hmm.state) {
+        summary = `HMM 活跃节点 ${formatNum(state.hmm.state.activeNodeCount)} · 轮次 ${formatNum(state.hmm.state.turn)}`;
+      } else if (dimKey === 'archive') {
+        const moRec = resolveMoRecordInfo();
+        if (moRec.count != null) summary = `《墨》SQLite 权威记录 ${formatNum(moRec.count)} 条`;
+      } else if (badN > 0) {
+        summary = `检测到 ${badN} 项异常，详情已在右侧展开`;
+      } else if (liveN > 0) {
+        summary = `${liveN}/${itemsArr.length} 项遥测实时在线`;
+      }
+      return {
+        level: lv === 'bad' ? 'bad' : lv === 'warn' ? 'warn' : 'ok',
+        summary,
+      };
+    }
 
     function setStageMode(mode, { persist = true, silent = false } = {}) {
       const next = mode === 'live2d' ? 'live2d' : 'galaxy';
@@ -1609,6 +2173,10 @@
 
       stageRoot.classList.toggle('mode-live2d', next === 'live2d');
       document.body.classList.toggle('mode-live2d', next === 'live2d');
+
+      if (changed) {
+        triggerStageRipple(next === 'live2d' ? 'in' : 'out');
+      }
 
       const switcher = document.getElementById('stage-switcher');
       if (switcher) {
@@ -1626,18 +2194,25 @@
 
       if (next === 'live2d') {
         live2d.setLayout({ drawerOpen: state.drawerOpen });
-        live2d.focusDimension(state.selectedDim);
         live2d.resume();
-        if (changed && !silent) {
-          const av = getActiveAvatar();
-          live2d.speak(
-            `${av ? av.name.split('·')[0].trim() : '星灵'}已就位，点击头部或心核可与我互动 ✦`,
-            3000,
-            'info'
-          );
+        if (state.selectedDim) {
+          live2d.focusSoulLayer(state.selectedDim, {
+            ...buildLayerInspectPayload(state.selectedDim),
+            silent: silent || !changed,
+          });
+        } else {
+          live2d.focusDimension(null);
+          if (changed && !silent) {
+            const av = getActiveAvatar();
+            live2d.speak(
+              `${av ? av.name.split('·')[0].trim() : '星灵'}已就位，点击头部、左鬓晶蝶或下方 Soul 六层轨道即可联动 ✦`,
+              3200,
+              'info'
+            );
+          }
         }
       } else {
-        // Restore galaxy camera smoothly
+        // Restore galaxy camera smoothly without cut
         if (state.selectedDim) {
           followArmKey = state.selectedDim;
         } else {
@@ -1648,7 +2223,7 @@
         }
         live2dPauseTimer = setTimeout(() => {
           if (state.stageMode === 'galaxy') live2d.pause();
-        }, 460);
+        }, 520);
       }
 
       updateStageHeading();
@@ -1669,20 +2244,21 @@
           ? `灵<span>境</span> · ${dim.ro} ${escapeHtml(dim.en)}`
           : '灵<span>境</span> · Live2D';
         subEl.textContent = dim
-          ? `${dim.zh} · 镜头已同步推近 · Esc 返回总览`
-          : '点击发饰 / 脸颊 / 心核互动 · 键 1–6 一镜推拉构图';
+          ? `${dim.zh} · 姿态与光谱星轨已同步切换 · Esc / 0 返回总览`
+          : '二级弹簧物理连动 · 摸头羞涩 / 点左鬓晶蝶 / 键 1–6 一镜巡检 Soul 六层';
       } else {
         hEl.innerHTML = dim
           ? `星<span>系</span> · ${dim.ro} ${escapeHtml(dim.en)}`
           : '星<span>系</span> · 总览';
         subEl.textContent = dim
-          ? `${dim.zh} · 双击空白或按 Esc / 0 返回核球总览`
-          : '六维运行旋臂 · 点选旋臂或下方胶囊 · 键 0–6 直达';
+          ? `${dim.zh} · 键 L 无缝切入灵境 Live2D · Esc / 0 返回核球总览`
+          : 'Soul 六层运行旋臂 · 点选旋臂或下方轨道胶囊 · 键 0–6 / L 一镜到底';
       }
     }
 
     function selectDimension(dimKey) {
       const valid = dimKey && LAYERS.some((x) => x.k === dimKey) ? dimKey : null;
+      const changed = state.selectedDim !== valid;
       state.selectedDim = valid;
 
       if (valid) {
@@ -1696,8 +2272,15 @@
         }
       }
 
-      // Sync Live2D cinematic camera simultaneously (one-shot consistency!)
-      live2d.focusDimension(valid);
+      // Sync Live2D Soul six-layer choreography simultaneously (one-shot consistency!)
+      if (state.stageMode === 'live2d') {
+        live2d.focusSoulLayer(valid, {
+          ...buildLayerInspectPayload(valid),
+          silent: !changed,
+        });
+      } else {
+        live2d.focusDimension(valid);
+      }
 
       for (const it of armItems) {
         it.el.classList.toggle('on', it.L.k === valid);
@@ -1705,17 +2288,18 @@
 
       updateStageHeading();
       renderRail();
-      renderDrawer();
+      renderDrawer({ animate: changed });
     }
 
     function setDrawerOpen(open) {
       state.drawerOpen = Boolean(open);
       drawerEl.classList.toggle('collapsed', !state.drawerOpen);
       drawerReopenBtn.classList.toggle('show', !state.drawerOpen);
+      document.body.classList.toggle('drawer-collapsed', !state.drawerOpen);
       live2d.setLayout({ drawerOpen: state.drawerOpen });
     }
 
-    // ── 7. 底部维度胶囊渲染 ──────────────────────────────────────────────────
+    // ── 7. 底部 Soul 六层轨道切换胶囊渲染 ────────────────────────────────────
     function renderRail() {
       const box = document.getElementById('rail-inner');
       if (!box) return;
@@ -1728,13 +2312,17 @@
           ro: '0',
           en: '核球总览',
           lv: worst,
+          accent: '#76A9FA',
+          tip: '返回总览核球（快捷键 0 / Esc）',
           active: state.selectedDim === null,
         },
-        ...LAYERS.map((L) => ({
+        ...LAYERS.map((L, idx) => ({
           k: L.k,
           ro: L.ro,
           en: L.en,
           lv: layersData[L.k]?.level || 'pending',
+          accent: L.accent || '#76A9FA',
+          tip: `${L.ro} ${L.en} · ${L.zh}（快捷键 ${idx + 1}）`,
           active: state.selectedDim === L.k,
         })),
       ];
@@ -1742,7 +2330,7 @@
       box.innerHTML = chips
         .map(
           (c) => `
-          <button type="button" class="dim-chip${c.active ? ' on' : ''}" data-dim="${escapeHtml(c.k)}" aria-pressed="${c.active}">
+          <button type="button" class="dim-chip${c.active ? ' on' : ''}" data-dim="${escapeHtml(c.k)}" style="--chip-accent:${c.accent}" aria-pressed="${c.active}" title="${escapeHtml(c.tip)}">
             <span class="d-dot" style="background:${levelHex(c.lv)}"></span>
             <span class="d-ro">${escapeHtml(c.ro)}</span>
             <span>${escapeHtml(c.en)}</span>
@@ -1788,6 +2376,16 @@
       `;
     }
 
+    function renderHarnessStatusBadge(h) {
+      if (h && h.connected === true) {
+        return '<span class="as-pill ok"><span class="as-dot ok pulse"></span>已连接</span>';
+      }
+      if (h && h.installed === true) {
+        return '<span class="as-pill installed">已安装 · 未连控制通道</span>';
+      }
+      return '<span class="as-pill">未检测到</span>';
+    }
+
     function renderOverviewDrawer() {
       const O = state.overview || {};
       const S = state.status || {};
@@ -1801,11 +2399,15 @@
       // Hosts with REAL failureRate check (never fake green!)
       const hosts = Array.isArray(O.control?.hosts) ? O.control.hosts : [];
       const hostCount = Number(O.control?.connected) || hosts.length;
+      const installedCount = H && Number.isFinite(Number(H.installedCount))
+        ? Number(H.installedCount)
+        : (H && Array.isArray(H.harnesses) ? H.harnesses.filter((x) => x && x.installed).length : 0);
+
       let hostSectionHtml = '';
       if (!state.overview) {
         hostSectionHtml = '<div class="as-skeleton" style="height:36px"></div>';
       } else if (hostCount === 0) {
-        hostSectionHtml = '<div class="as-muted" style="font-size:12px">当前暂无宿主连入控制通道（/control）。</div>';
+        hostSectionHtml = '<div class="as-muted" style="font-size:11.5px;line-height:1.55">当前暂无宿主连入控制通道（<code>/control</code>）。下方标注“已安装 · 未连控制通道”仅代表探测到本机客户端目录，不计入在线宿主。</div>';
       } else {
         hostSectionHtml = hosts
           .map((h) => {
@@ -1819,9 +2421,9 @@
               <div class="host-item">
                 <div class="as-between">
                   <span style="font-weight:600;color:var(--text-primary)">
-                    <span class="as-dot ${rateCls}" style="margin-right:5px"></span>${escapeHtml(h?.host || h?.id || '未知宿主')}
+                    <span class="as-dot ${rateCls}${rateCls === 'ok' ? ' pulse' : ''}" style="margin-right:5px"></span>${escapeHtml(h?.host || h?.id || '未知宿主')}
                   </span>
-                  <span class="as-pill ${rateCls}">${calls > 0 ? `故障率 ${(rate * 100).toFixed(0)}%` : `${capsN} 能力`}</span>
+                  <span class="as-pill ${rateCls}">${calls > 0 ? `故障率 ${(rate * 100).toFixed(0)}%` : `已连接 · ${capsN} 能力`}</span>
                 </div>
                 <div class="as-muted as-mono" style="font-size:10.5px">
                   ${sid ? `session: ${escapeHtml(String(sid).slice(0, 24))}` : '尚未上报活跃 sessionId'}
@@ -1833,18 +2435,18 @@
           .join('');
       }
 
-      // 5-platform harness probe summary
+      // 5-platform harness probe summary (strictly distinguishes connected vs installed vs not detected)
       let harnessBarHtml = '';
       if (H && Array.isArray(H.harnesses)) {
         harnessBarHtml = `
           <div class="harness-pill-grid">
             ${H.harnesses
-              .map((h) => {
-                const cls = h.connected ? 'ok' : h.installed ? 'info' : '';
-                return `<span class="as-pill ${cls}" title="${escapeHtml(h.description || '')}">
-                  <span class="as-dot ${cls}"></span>${escapeHtml(h.name || h.id)}
-                </span>`;
-              })
+              .map((h) => `
+                <div class="harness-state-row" title="${escapeHtml(h.description || '')}">
+                  <span class="harness-state-name">${escapeHtml(h.name || h.id)}</span>
+                  ${renderHarnessStatusBadge(h)}
+                </div>
+              `)
               .join('')}
           </div>
         `;
@@ -1915,7 +2517,7 @@
         <section class="drawer-section">
           <div class="drawer-sec-title">
             <span>多宿主连接 & 五平台探测</span>
-            <span class="as-pill ${hostCount > 0 ? 'ok' : ''}">${hostCount} 已连</span>
+            <span class="as-pill ${hostCount > 0 ? 'ok' : (installedCount > 0 ? 'installed' : '')}">${hostCount} 已连通道${installedCount > 0 ? ` · ${installedCount} 本机已装` : ''}</span>
           </div>
           ${hostSectionHtml}
           ${harnessBarHtml}
@@ -2014,30 +2616,89 @@
         `
         : '';
 
-      // Extra Capability 5-platform harness cards
+      // Extra Capability 5-platform harness cards (strict connected vs installed vs not detected)
       let harnessesHtml = '';
       if (dim.k === 'capability' && state.harnesses && Array.isArray(state.harnesses.harnesses)) {
+        const cCount = Number(state.harnesses.connectedCount) || 0;
+        const iCount = Number(state.harnesses.installedCount) || 0;
         harnessesHtml = `
           <section class="drawer-section">
             <div class="drawer-sec-title">
               <span>五平台宿主适配器</span>
-              <span class="as-pill info">${state.harnesses.installedCount || 0} 已装 / ${state.harnesses.connectedCount || 0} 在线</span>
+              <span class="as-pill ${cCount > 0 ? 'ok' : 'installed'}">${cCount} 已连通道 · ${iCount} 本机已装</span>
             </div>
             ${state.harnesses.harnesses
-              .map((h) => {
-                const cls = h.connected ? 'ok' : h.installed ? 'info' : '';
-                const stTxt = h.connected ? '在线' : h.installed ? '已安装' : '未检出';
-                return `
+              .map((h) => `
                   <div class="organ-mini">
                     <div class="organ-mini-head">
                       <span>${escapeHtml(h.name || h.id)}</span>
-                      <span class="as-pill ${cls}">${stTxt}</span>
+                      ${renderHarnessStatusBadge(h)}
                     </div>
                     <div class="organ-mini-note">${escapeHtml(h.description || h.vendor || '')}</div>
                   </div>
-                `;
-              })
+                `)
               .join('')}
+          </section>
+        `;
+      }
+
+      // Extra I ECHO: HMM Proactive Memory Pulse status card (real telemetry, zero fabrication)
+      let hmmDrawerHtml = '';
+      if (dim.k === 'echo') {
+        const hs = state.hmm.state;
+        const pushed = state.hmm.pushed;
+        const terms = Array.isArray(hs?.activeTopicTerms) ? hs.activeTopicTerms.slice(0, 6) : [];
+        hmmDrawerHtml = `
+          <section class="drawer-section">
+            <div class="drawer-sec-title">
+              <span>HMM 主动记忆脉冲</span>
+              <span class="as-pill ${state.hmm.available ? (pushed ? 'ok' : 'info') : ''}">
+                ${state.hmm.available ? (pushed ? 'Top-1 已推送' : '实时监听中') : '等待接口接入'}
+              </span>
+            </div>
+            ${state.hmm.available && hs
+              ? `
+                <div class="as-kv"><span class="as-kv-label">话题纪元 / 轮次</span><span class="as-kv-value as-mono">Epoch ${formatNum(hs.topicEpoch ?? 0)} · Turn ${formatNum(hs.turn ?? 0)}</span></div>
+                <div class="as-kv"><span class="as-kv-label">活跃图节点 / 累计推送</span><span class="as-kv-value as-mono">${formatNum(hs.activeNodeCount ?? 0)} / ${formatNum(hs.totalPushes ?? 0)}</span></div>
+                ${terms.length ? `<div class="as-muted" style="font-size:11px;margin-top:6px">活跃主题词：${terms.map((t) => `<code>${escapeHtml(t)}</code>`).join(' ')}</div>` : ''}
+                ${pushed ? `
+                  <div class="organ-mini" style="margin-top:8px">
+                    <div class="organ-mini-head">
+                      <span class="as-truncate">最近 Top-1：${escapeHtml(pushed.ptr || pushed.nodeId || '记忆节点')}</span>
+                      <span class="as-pill violet">${Number.isFinite(Number(pushed.ephemeralWeight)) ? Number(pushed.ephemeralWeight).toFixed(2) : '—'}</span>
+                    </div>
+                    ${pushed.snippet ? `<div class="organ-mini-note">${escapeHtml(String(pushed.snippet).slice(0, 110))}</div>` : ''}
+                    <div style="margin-top:7px;display:flex;gap:6px;flex-wrap:wrap">
+                      <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btn-hmm-replay">🦋 重现蝶讯与浮层</button>
+                      <a class="as-btn as-btn-ghost as-btn-sm" href="/echo#search">前往 ECHO →</a>
+                    </div>
+                  </div>
+                ` : '<div class="as-muted" style="font-size:11px;margin-top:6px">当前会话尚未触发 Top-1 阈值推送。</div>'}
+              `
+              : `<div class="as-muted" style="font-size:11.5px;line-height:1.55">已静默监听 <code>GET /api/echo/hmm/state</code>；接口就绪后将实时展示活跃主题与 Top-1 主动联想推送并联动灵境蝶讯连招。</div>`
+            }
+          </section>
+        `;
+      }
+
+      // Extra IV ARCHIVE: 《墨》SQLite authoritative ledger count + Diary summary
+      let moArchiveHtml = '';
+      if (dim.k === 'archive') {
+        const moRec = resolveMoRecordInfo();
+        const diaryItem = itemsArr.find((x) => x && x.label === '日记' && !x.na);
+        const personaItem = itemsArr.find((x) => x && x.label === '人格层' && !x.na);
+        moArchiveHtml = `
+          <section class="drawer-section">
+            <div class="drawer-sec-title">
+              <span>《墨》SQLite 权威账本 & 档案</span>
+              <span class="as-pill ${moRec.count != null ? 'ok' : 'info'}">${moRec.count != null ? `${formatNum(moRec.count)} 条` : '暂未读到'}</span>
+            </div>
+            <div class="as-kv"><span class="as-kv-label">《墨》权威记录</span><span class="as-kv-value as-mono">${moRec.count != null ? `${formatNum(moRec.count)} 条` : '—'}</span></div>
+            <div class="as-kv"><span class="as-kv-label">数据来源</span><span class="as-kv-value as-mono" style="font-size:11px">${escapeHtml(moRec.source || '等待 SQLite / 状态接口')}</span></div>
+            <div class="as-kv"><span class="as-kv-label">日记档案 / 人格层</span><span class="as-kv-value as-mono">${diaryItem ? `${escapeHtml(String(diaryItem.value))}${escapeHtml(diaryItem.unit || '')}` : '—'} · ${personaItem ? escapeHtml(String(personaItem.value)) : '—'}</span></div>
+            <div class="as-muted" style="font-size:11px;margin-top:6px;line-height:1.5">
+              严格只读展示真实落盘记录数（读不到即标 <code>—</code>，绝不造数）。
+            </div>
           </section>
         `;
       }
@@ -2132,6 +2793,9 @@
           ${L.note ? `<div class="as-muted" style="font-size:11.5px;line-height:1.5">${escapeHtml(L.note)}</div>` : ''}
         </section>
 
+        ${hmmDrawerHtml}
+        ${moArchiveHtml}
+
         <section class="drawer-section">
           <div class="drawer-sec-title"><span>实时子指标明细</span><span class="as-muted">${itemsArr.length} 项</span></div>
           ${itemsHtml}
@@ -2144,14 +2808,31 @@
       `;
     }
 
-    function renderDrawer() {
+    function resolveMoRecordInfo() {
+      if (state.moSqlite.available && Number.isFinite(state.moSqlite.count)) {
+        return { count: state.moSqlite.count, source: state.moSqlite.source || 'meta.sqlite · mo_ledger' };
+      }
+      const archItems = state.status?.layers?.archive?.items;
+      if (Array.isArray(archItems)) {
+        const moItem = archItems.find((x) => x && !x.na && /《墨》|mo_ledger|账本/i.test(String(x.label || '')));
+        if (moItem && Number.isFinite(Number(moItem.value))) {
+          return {
+            count: Number(moItem.value),
+            source: moItem.sub ? String(moItem.sub).slice(0, 44) : 'meta.sqlite / /api/status',
+          };
+        }
+      }
+      return { count: null, source: null };
+    }
+
+    function renderDrawer({ animate = false } = {}) {
       const crumb = document.getElementById('drawer-crumb');
       const title = document.getElementById('drawer-title');
       const backBtn = document.getElementById('btn-drawer-back');
       const body = document.getElementById('drawer-body');
       const dim = LAYERS.find((x) => x.k === state.selectedDim);
 
-      const prevScroll = body.scrollTop;
+      const prevScroll = animate ? 0 : body.scrollTop;
       if (!dim) {
         crumb.textContent = 'AGENTSOUL V4 · 总览核球';
         title.textContent = '核球总览';
@@ -2164,6 +2845,12 @@
         body.innerHTML = renderDimensionDrawer(dim);
       }
       body.scrollTop = prevScroll;
+
+      if (animate && !REDUCE) {
+        body.classList.remove('switching');
+        void body.offsetWidth;
+        body.classList.add('switching');
+      }
     }
 
     // Drawer delegated actions
@@ -2171,6 +2858,32 @@
       const jumpBtn = e.target.closest('button[data-jump-dim]');
       if (jumpBtn) {
         selectDimension(jumpBtn.dataset.jumpDim);
+        return;
+      }
+      if (e.target.closest('#btn-hmm-replay')) {
+        if (state.hmm.pushed) {
+          state.hmm.capsuleOpen = true;
+          renderHmmCapsule();
+          pulseHmmCapsule();
+          if (state.stageMode === 'live2d') {
+            const anchor = getHmmCapsuleAnchor();
+            live2d.triggerProactiveMemory({
+              ...state.hmm.pushed,
+              targetX: anchor.x,
+              targetY: anchor.y,
+            });
+          } else {
+            setStageMode('live2d', { persist: false, silent: true });
+            setTimeout(() => {
+              const anchor = getHmmCapsuleAnchor();
+              live2d.triggerProactiveMemory({
+                ...state.hmm.pushed,
+                targetX: anchor.x,
+                targetY: anchor.y,
+              });
+            }, 120);
+          }
+        }
         return;
       }
       if (e.target.closest('#btn-load-echo-auth')) {
@@ -2250,6 +2963,9 @@
       const wmPct = state.status?.watermarks?.lead?.ok ? Number(state.status.watermarks.lead.pct) : null;
       const hostsConnected = Number(state.overview?.control?.connected) || 0;
       const harnessesList = Array.isArray(state.harnesses?.harnesses) ? state.harnesses.harnesses : [];
+      const activeTurns = Number(state.activeTurns || 0);
+      const llmBusy = activeTurns > 0;
+      const derivedMood = badCount > 0 ? 'bad' : warnCount > 0 ? 'warn' : llmBusy ? 'busy' : 'ok';
 
       live2d.setStatus({
         watermarkPct: Number.isFinite(wmPct) ? wmPct : null,
@@ -2257,7 +2973,10 @@
         harnesses: harnessesList,
         warnCount,
         badCount,
-        mood: badCount > 0 ? 'bad' : warnCount > 0 ? 'warn' : 'ok',
+        activeTurns,
+        llmBusy,
+        busy: llmBusy,
+        mood: derivedMood,
       });
 
       const moodDot = document.getElementById('live2d-mood-dot');
@@ -2332,6 +3051,12 @@
             renderDrawer();
           }
         }),
+        apiGet('/api/harness/status', { timeoutMs: 5000 }).then((r) => {
+          if (r && r.ok !== false && Array.isArray(r.activeTurns)) {
+            state.activeTurns = r.activeTurns.length;
+            applyStatusToVisuals();
+          }
+        }).catch(() => {}),
         apiGet('/api/federation/messages?limit=5', { timeoutMs: 6000 }).then((r) => {
           if (r && r.ok !== false && Array.isArray(r.messages) && r.messages.length) {
             const newest = r.messages[0];
@@ -2370,8 +3095,8 @@
     const FALLBACK_AVATARS = [
       {
         id: 'default',
-        name: '月蝶星灵 · 4表情全动 Live2D',
-        subtitle: '冰蓝渐变紫发 · 睁眼/眨眼/轻语/警觉四态像素级全动驱动',
+        name: 'AgentSoul 灵境 · 9态全动 Live2D',
+        subtitle: '冰蓝渐变紫发 · 待机/眨眼/轻语/警觉/挥手/思考/专注/蝶讯/小憩九态像素级全动驱动',
         kind: 'layered-2d',
         builtin: true,
         previewUrl: '/api/avatars/asset/default/base.png',
@@ -2380,8 +3105,24 @@
           eyesClosed: '/api/avatars/asset/default/eyesClosed.png',
           mouthOpen: '/api/avatars/asset/default/mouthOpen.png',
           alert: '/api/avatars/asset/default/alert.png',
+          happy: '/api/avatars/asset/default/happy.png',
+          think: '/api/avatars/asset/default/think.png',
+          focus: '/api/avatars/asset/default/focus.png',
+          butterfly: '/api/avatars/asset/default/butterfly.png',
+          sleepy: '/api/avatars/asset/default/sleepy.png',
         },
-        rig: { headPivotY: 0.31, neckY: 0.34, shoulderY: 0.43, waistY: 0.62, eyeY: 0.215, eyeLeftX: 0.44, eyeRightX: 0.56, mouthY: 0.275 },
+        rig: {
+          headPivotY: 0.31,
+          neckY: 0.34,
+          shoulderY: 0.43,
+          waistY: 0.62,
+          eyeY: 0.215,
+          eyeLeftX: 0.44,
+          eyeRightX: 0.56,
+          mouthY: 0.275,
+          hairpinLeftX: 0.33,
+          hairpinLeftY: 0.165,
+        },
       },
       {
         id: 'procedural-ink',
@@ -2408,7 +3149,10 @@
     function avatarKindBadge(av) {
       if (!av) return { label: '自定义', cls: '' };
       if (av.kind === 'cubism-model3') return { label: 'Cubism', cls: 'violet' };
-      if (av.kind === 'layered-2d') return { label: '4表情全动', cls: 'ok' };
+      if (av.kind === 'layered-2d') {
+        const cnt = av.layers ? Object.keys(av.layers).length : 4;
+        return { label: cnt >= 7 ? `${cnt}态全动` : '4表情全动', cls: 'ok' };
+      }
       if (av.kind === 'procedural-rig') return { label: '矢量骨骼', cls: 'info' };
       if (!av.builtin) return { label: '自定义', cls: 'violet' };
       return { label: '全身原画', cls: 'info' };
@@ -2520,8 +3264,19 @@
       closeAvatarModal();
     });
 
-    // Import form & drag-drop handling
-    const importState = { base: null, eyesClosed: null, mouthOpen: null, alert: null };
+    // Import form & drag-drop handling (supports base + all 9 action/expression layers)
+    const IMPORT_LAYER_KEYS = ['eyesClosed', 'mouthOpen', 'alert', 'happy', 'think', 'focus', 'butterfly', 'sleepy'];
+    const importState = {
+      base: null,
+      eyesClosed: null,
+      mouthOpen: null,
+      alert: null,
+      happy: null,
+      think: null,
+      focus: null,
+      butterfly: null,
+      sleepy: null,
+    };
     const dropzone = document.getElementById('imp-dropzone');
     const baseFileInput = document.getElementById('imp-file-base');
     const submitImportBtn = document.getElementById('btn-submit-import');
@@ -2582,7 +3337,7 @@
     document.getElementById('btn-toggle-advanced').addEventListener('click', (e) => {
       const adv = document.getElementById('imp-advanced');
       adv.hidden = !adv.hidden;
-      e.currentTarget.textContent = adv.hidden ? '展开 · 4 表情分件导入 ▾' : '收起 · 4 表情分件导入 ▴';
+      e.currentTarget.textContent = adv.hidden ? '展开 · 9 态动作分件导入 ▾' : '收起 · 9 态动作分件导入 ▴';
     });
 
     document.querySelectorAll('#imp-advanced input[data-layer]').forEach((inp) => {
@@ -2611,9 +3366,9 @@
       submitImportBtn.disabled = true;
       impStatusEl.textContent = '正在导入并生成骨骼配置…';
       const layers = { base: importState.base };
-      if (importState.eyesClosed) layers.eyesClosed = importState.eyesClosed;
-      if (importState.mouthOpen) layers.mouthOpen = importState.mouthOpen;
-      if (importState.alert) layers.alert = importState.alert;
+      for (const k of IMPORT_LAYER_KEYS) {
+        if (importState[k]) layers[k] = importState[k];
+      }
 
       const name = document.getElementById('imp-name').value.trim() || '自定义角色';
       const subtitle = document.getElementById('imp-sub').value.trim() || '用户导入角色 · 2.5D 全动驱动';
@@ -2635,7 +3390,14 @@
         toast(`已导入并切换至「${name}」`, 'ok');
 
         // Reset form
-        importState.base = importState.eyesClosed = importState.mouthOpen = importState.alert = null;
+        importState.base = null;
+        for (const k of IMPORT_LAYER_KEYS) {
+          importState[k] = null;
+          const img = document.querySelector(`#imp-advanced img[data-preview="${k}"]`);
+          const lbl = document.querySelector(`#imp-advanced small[data-name="${k}"]`);
+          if (img) { img.removeAttribute('src'); img.hidden = true; }
+          if (lbl) lbl.textContent = `${k} (可选)`;
+        }
         document.getElementById('imp-base-preview').textContent = '✦';
         document.getElementById('imp-drop-title').textContent = '拖拽透明 PNG / WebP / JPG 到此处，或点击选择主立绘';
         document.getElementById('imp-name').value = '';
@@ -2649,7 +3411,215 @@
       }
     });
 
-    // ── 12. 顶栏切换器、互动按钮、键盘快捷键与省电暂停监听 ───────────────────
+    // ── 12. HMM Top-1 主动联想浮层胶囊与容错轮询（未就绪静默跳过绝不报错） ───
+    function parseHmmResponse(raw) {
+      if (!raw || typeof raw !== 'object' || raw.ok === false) return null;
+      const root = (raw.state && typeof raw.state === 'object')
+        ? raw.state
+        : (raw.session && typeof raw.session === 'object' ? raw.session : raw);
+
+      let pushed = raw.pushed || root.pushed || root.lastPushed || null;
+      if (!pushed && Array.isArray(root.pushHistory) && root.pushHistory.length) {
+        pushed = root.pushHistory[root.pushHistory.length - 1];
+      }
+      if (!pushed && Array.isArray(raw.sessions) && raw.sessions.length) {
+        const firstWithPush = raw.sessions.find((s) => s && (s.pushed || s.lastPushed));
+        if (firstWithPush) pushed = firstWithPush.pushed || firstWithPush.lastPushed;
+      }
+
+      const activeNodeCount = Number.isFinite(Number(root.activeNodeCount))
+        ? Number(root.activeNodeCount)
+        : (Array.isArray(raw.sessions) ? raw.sessions.reduce((acc, s) => acc + (Number(s?.activeNodeCount) || 0), 0) : 0);
+      const turn = Number.isFinite(Number(root.turn)) ? Number(root.turn) : 0;
+      const topicEpoch = Number.isFinite(Number(root.topicEpoch)) ? Number(root.topicEpoch) : 0;
+      const totalPushes = Number.isFinite(Number(root.totalPushes)) ? Number(root.totalPushes) : (pushed ? 1 : 0);
+      const activeTopicTerms = Array.isArray(root.activeTopicTerms)
+        ? root.activeTopicTerms
+        : (Array.isArray(raw.sessions?.[0]?.activeTopicTerms) ? raw.sessions[0].activeTopicTerms : []);
+
+      return {
+        state: {
+          sessionId: root.sessionId || raw.sessionId || null,
+          turn,
+          topicEpoch,
+          totalPushes,
+          activeNodeCount,
+          activeTopicTerms,
+          lastActiveAt: root.lastActiveAt || raw.at || null,
+        },
+        pushed: pushed && typeof pushed === 'object' ? pushed : null,
+      };
+    }
+
+    function hmmPushKeyOf(p) {
+      if (!p) return '';
+      return [p.ptr || p.nodeId || '', p.pushedAt || '', p.turn ?? '', p.ephemeralWeight ?? ''].join('|');
+    }
+
+    function renderHmmCapsule() {
+      if (!hmmCapsuleEl || !hmmCapsuleBodyEl) return;
+      const p = state.hmm.pushed;
+      if (!p || !state.hmm.capsuleOpen) {
+        hmmCapsuleEl.classList.remove('show');
+        return;
+      }
+
+      const weightRaw = Number(p.ephemeralWeight ?? p.totalScore ?? p.score ?? 0);
+      const maxWeight = Number(p.maxWeight) > 0 ? Number(p.maxWeight) : 2.0;
+      const pct = Math.max(8, Math.min(100, Math.round((weightRaw / maxWeight) * 100)));
+      const ptr = String(p.ptr || p.nodeId || 'echo:memory');
+      const snippet = String(p.snippet || p.summary || p.text || '（该记忆节点已激活，可直达 ECHO 查阅原文）');
+      const turnsAcc = Number.isFinite(Number(p.turnsAccumulated)) ? Number(p.turnsAccumulated) : null;
+      const pushedTime = p.pushedAt ? formatTime(p.pushedAt, { relative: true }) : '';
+      const trace = Array.isArray(p.reasoningTrace) ? p.reasoningTrace : [];
+
+      const traceHtml = state.hmm.traceExpanded
+        ? `
+          <div class="hmm-trace-panel" aria-label="完整推理链路">
+            ${trace.length
+              ? trace.map((step, i) => {
+                  const kindLbl = step.kind === 'seed' ? '种子触发' : (step.kind === 'spread-1hop' ? '1跳扩散' : (step.kind === 'spread-2hop' ? '2跳扩散' : String(step.kind || '步')));
+                  const via = step.viaEdge ? ` · 边 ${escapeHtml(step.viaEdge)}` : '';
+                  const delta = Number.isFinite(Number(step.delta)) ? ` (+${Number(step.delta).toFixed(3)})` : '';
+                  const terms = Array.isArray(step.terms) && step.terms.length ? ` · 词 [${step.terms.slice(0, 4).map(escapeHtml).join(', ')}]` : '';
+                  const stepPtr = step.ptr || step.nodeId || '';
+                  return `
+                    <div class="hmm-trace-step">
+                      <div><strong>#${i + 1} ${escapeHtml(kindLbl)}</strong>${delta}${via}</div>
+                      <div class="as-mono" style="font-size:10px;opacity:0.86">${escapeHtml(stepPtr)}${terms}</div>
+                      ${step.snippet ? `<div style="margin-top:2px;opacity:0.82">${escapeHtml(String(step.snippet).slice(0, 96))}</div>` : ''}
+                    </div>
+                  `;
+                }).join('')
+              : '<div class="as-muted" style="font-size:11px">暂无附加跳步记录，该节点由当前话题词直接激活。</div>'}
+          </div>
+        `
+        : '';
+
+      const echoHref = `/echo?ptr=${encodeURIComponent(ptr)}#search`;
+
+      hmmCapsuleBodyEl.innerHTML = `
+        <div class="hmm-cap-snippet">${escapeHtml(snippet)}</div>
+        <div>
+          <div class="hmm-cap-meta" style="margin-bottom:4px">
+            <span>激活权重 <strong class="as-mono">${Number.isFinite(weightRaw) ? weightRaw.toFixed(2) : '—'}</strong>${turnsAcc != null ? ` · 驻留 ${turnsAcc} 轮` : ''}</span>
+            <span>${escapeHtml(pushedTime || '刚刚')}</span>
+          </div>
+          <div class="as-bar"><div class="as-bar-fill info" style="width:${pct}%"></div></div>
+        </div>
+        ${traceHtml}
+        <div class="hmm-cap-foot">
+          <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btn-hmm-toggle-trace" style="height:26px;padding:0 9px;font-size:11px">
+            ${state.hmm.traceExpanded ? '收起推理链 ▴' : `推理链 (${trace.length}) ▾`}
+          </button>
+          <div class="as-row" style="gap:5px">
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btn-hmm-copy-ptr" data-ptr="${escapeHtml(ptr)}" title="复制门牌：${escapeHtml(ptr)}" style="height:26px;padding:0 8px;font-size:11px">复制门牌</button>
+            <a class="as-btn as-btn-primary as-btn-sm" href="${echoHref}" style="height:26px;padding:0 10px;font-size:11px">直达 ECHO →</a>
+          </div>
+        </div>
+      `;
+
+      hmmCapsuleEl.classList.add('show');
+    }
+
+    if (hmmCapsuleEl) {
+      document.getElementById('btn-hmm-close')?.addEventListener('click', () => {
+        state.hmm.capsuleOpen = false;
+        renderHmmCapsule();
+      });
+      hmmCapsuleEl.addEventListener('click', async (e) => {
+        if (e.target.closest('#btn-hmm-toggle-trace')) {
+          state.hmm.traceExpanded = !state.hmm.traceExpanded;
+          renderHmmCapsule();
+          return;
+        }
+        const cpBtn = e.target.closest('#btn-hmm-copy-ptr');
+        if (cpBtn) {
+          const ptr = cpBtn.dataset.ptr || '';
+          if (ptr) {
+            await copyText(ptr);
+            toast(`已复制门牌：${ptr}`, 'ok', 2200);
+          }
+        }
+      });
+    }
+
+    async function pollHmmState() {
+      const now = Date.now();
+      if (now < state.hmm.nextAllowedAt) return;
+      try {
+        const res = await apiGet('/api/echo/hmm/state', { timeoutMs: 3800 });
+        const parsed = parseHmmResponse(res);
+        if (!parsed) {
+          state.hmm.failCount += 1;
+          // Silent backoff when endpoint is not wired yet (never spam errors)
+          if (state.hmm.failCount >= 2) {
+            state.hmm.nextAllowedAt = now + 60000;
+          }
+          return;
+        }
+
+        state.hmm.failCount = 0;
+        state.hmm.nextAllowedAt = 0;
+        state.hmm.available = true;
+        state.hmm.state = parsed.state;
+
+        if (parsed.pushed) {
+          const key = hmmPushKeyOf(parsed.pushed);
+          const isNew = Boolean(key && key !== state.hmm.lastPushKey);
+          state.hmm.pushed = parsed.pushed;
+          if (isNew) {
+            state.hmm.lastPushKey = key;
+            state.hmm.capsuleOpen = true;
+            state.hmm.traceExpanded = false;
+            renderHmmCapsule();
+            pulseHmmCapsule();
+            const anchor = getHmmCapsuleAnchor();
+            if (state.stageMode === 'live2d') {
+              live2d.triggerProactiveMemory({
+                ...parsed.pushed,
+                targetX: anchor.x,
+                targetY: anchor.y,
+              });
+            }
+          }
+        }
+
+        if (state.selectedDim === 'echo') {
+          renderDrawer();
+        }
+      } catch {
+        // Completely silent fallback if HMM endpoint is unavailable
+        state.hmm.failCount += 1;
+        if (state.hmm.failCount >= 2) {
+          state.hmm.nextAllowedAt = Date.now() + 60000;
+        }
+      }
+    }
+
+    async function probeMoSqliteStats() {
+      if (state.moSqlite.checked) return;
+      state.moSqlite.checked = true;
+      try {
+        const r = await apiGet('/api/ledger/stats', { timeoutMs: 3000 });
+        if (r && r.ok !== false) {
+          const cnt = Number(r.total ?? r.count ?? r.rows ?? r.stats?.total);
+          if (Number.isFinite(cnt)) {
+            state.moSqlite = {
+              checked: true,
+              available: true,
+              count: cnt,
+              source: r.source || 'meta.sqlite · mo_ledger',
+            };
+            if (state.selectedDim === 'archive') renderDrawer();
+          }
+        }
+      } catch {
+        // Optional endpoint; gracefully fall back to /api/status archive layer item
+      }
+    }
+
+    // ── 13. 顶栏切换器、互动按钮、键盘快捷键与省电暂停监听 ───────────────────
     const switcherEl = document.getElementById('stage-switcher');
     if (switcherEl) {
       switcherEl.addEventListener('click', (e) => {
@@ -2667,6 +3637,20 @@
     document.getElementById('btn-live2d-greet').addEventListener('click', () => {
       live2d.triggerInteraction('heart');
     });
+
+    const comboBtn = document.getElementById('btn-live2d-combo');
+    if (comboBtn) {
+      const demoPool = ['hairpin_summon', 'deep_focus_cruise', 'headpat_combo'];
+      comboBtn.addEventListener('click', () => {
+        const seqName = demoPool[state.comboCursor % demoPool.length];
+        state.comboCursor += 1;
+        live2d.playSequence(seqName);
+        const meta = LIVE2D_SEQUENCES.find((s) => s.id === seqName);
+        if (meta) {
+          comboBtn.title = `当前剧情：${meta.label} · 点击切换下一组`;
+        }
+      });
+    }
 
     window.addEventListener('resize', () => {
       resizeGalaxy();
@@ -2697,6 +3681,9 @@
       if (e.key === 'Escape') {
         if (modalBackdrop.classList.contains('open')) {
           closeAvatarModal();
+        } else if (state.hmm.capsuleOpen) {
+          state.hmm.capsuleOpen = false;
+          renderHmmCapsule();
         } else if (state.selectedDim) {
           selectDimension(null);
         }
@@ -2720,10 +3707,15 @@
       avatarId: state.activeAvatarId,
       galRotY: galGroup ? Math.round(galGroup.rotation.y * 100000) / 100000 : 0,
       camDist: camera ? Math.round(camera.position.length() * 1000) / 1000 : 0,
+      hmm: {
+        available: state.hmm.available,
+        capsuleOpen: state.hmm.capsuleOpen,
+        hasPushed: Boolean(state.hmm.pushed),
+      },
       live2d: live2d.getDiag(),
     });
 
-    // ── 13. 启动流程（≤300ms 立即渲染骨架 + 零冷启锁异步并发取数） ────────────
+    // ── 14. 启动流程（≤300ms 立即渲染骨架 + 零冷启锁异步并发取数） ────────────
     initGalaxyWebGL();
     renderRail();
     renderDrawer();
@@ -2731,12 +3723,19 @@
 
     // Preload active avatar in background so switching to Live2D is instant & one-shot
     loadAvatars();
+    probeMoSqliteStats();
 
     const telemetryPoller = createPoller(refreshAllTelemetry, 15000, {
       immediate: true,
       pauseOnHidden: true,
     });
     telemetryPoller.start();
+
+    const hmmPoller = createPoller(pollHmmState, 8000, {
+      immediate: true,
+      pauseOnHidden: true,
+    });
+    hmmPoller.start();
   </script>
 </body>
 </html>

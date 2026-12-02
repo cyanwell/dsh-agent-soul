@@ -13,6 +13,21 @@ import { createKernelClient, findKernelBinary } from '../src/native/kernel-clien
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function requireKernelBinary(t) {
+  const bin = findKernelBinary({ root: REPO_ROOT });
+  if (!bin) {
+    if (process.env.AGENT_SOUL_ALLOW_RUST_SKIP === '1') {
+      t.skip('agent-soul-kernel binary not built (explicit AGENT_SOUL_ALLOW_RUST_SKIP=1)');
+      return null;
+    }
+    assert.fail(
+      'agent-soul-kernel binary not found (expected bin/agent-soul-kernel.exe). ' +
+      'Build native/agent-soul-kernel first, or set AGENT_SOUL_ALLOW_RUST_SKIP=1 explicitly.'
+    );
+  }
+  return bin;
+}
+
 function httpJson(port, method, reqPath, body = null) {
   return new Promise((resolve, reject) => {
     const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
@@ -76,11 +91,8 @@ function spawnRawKernel(bin, args) {
 }
 
 test('Rust kernel: overview, SessionMeta, CJK 2-gram search scoring, frames, diagnose & status', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-kernel-core-'));
   const soulDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-soul-'));
@@ -206,11 +218,8 @@ test('Rust kernel: overview, SessionMeta, CJK 2-gram search scoring, frames, dia
 });
 
 test('Rust kernel: concurrent pushes during build/refresh do not drop or duplicate frames', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-kernel-push-'));
   const kernel = createKernelClient({ binPath: bin, dataDir: dir });
@@ -268,11 +277,8 @@ test('Rust kernel: concurrent pushes during build/refresh do not drop or duplica
 });
 
 test('Rust kernel: concurrent overview requests never block or deadlock under refresh', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-kernel-ov-'));
   const soulDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-soul-ov-'));
@@ -311,11 +317,8 @@ test('Rust kernel: concurrent overview requests never block or deadlock under re
 });
 
 test('Rust kernel: --watch-stdin controls stdin EOF lifecycle', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-kernel-stdin-'));
   try {

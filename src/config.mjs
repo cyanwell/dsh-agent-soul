@@ -295,12 +295,13 @@ export const DEFAULTS = {
     dbPath: null,            // v10 meta.sqlite。留空 = 用 <dataDir>/meta.sqlite
   },
 
-  // ★★ 2026-11-22（上游反馈 P14）：**账本的只读态，可在配置里表达。**
-  //   下游部署需要「一手历史档案不许被机器追加」的形态。
-  //   原来只能在代码里改 write() 的方法体 —— 侵入式、升级每次重打，而且**污染测试信号**
-  //   （自检红了分不清是上游回归还是下游改的）。
-  //   ★ 默认 false —— **零破坏**：不配就全绿。
+  // ★★ 2026-11-22（上游反馈 P14）+ v1.5 SQLite 账本正式化：
+  //   · backend: 'sqlite'        —— 权威后端为 SQLite mo_ledger（不再向 JSONL 双写）；
+  //   · autoMigrateJsonl: true   —— 发现尚未迁移的历史 JSONL 时允许按迁移引擎无损导入并退役为只读归档；
+  //   · readonly: false          —— 下游部署可显式置 true 表达全只读态，默认 false 零破坏。
   ledger: {
+    backend: 'sqlite',
+    autoMigrateJsonl: true,
     readonly: false,
   },
 

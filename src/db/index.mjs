@@ -17,7 +17,7 @@
 export { openMetaStore } from './store.mjs';
 export { registerEchoVectorModel, putEchoSourceVectors, deleteEchoSourceVectors, searchEchoSourceVectors } from './echo-vectors.mjs';
 export { migrate, readSchemaState } from './migrate.mjs';
-export { SCHEMA_VERSION, MIGRATIONS, checksum, migrationDigest, backfillFrameFts, rebuildFrameFts } from './schema.mjs';
+export { SCHEMA_VERSION, MIGRATIONS, checksum, migrationDigest, isAcceptedMigrationChecksum, backfillFrameFts, rebuildFrameFts } from './schema.mjs';
 export { engineInfo, assertEngine, ENGINE_NAME, MIN_NODE_MAJOR, MIN_SQLITE_VERSION } from './engine.mjs';
 export { hashFrame } from './ingest.mjs';
 export { makeStreamFingerprint, FINGERPRINT_SCHEME, FINGERPRINT_INPUT_KEYS, FINGERPRINT_FORBIDDEN_KEYS } from './fingerprint.mjs';

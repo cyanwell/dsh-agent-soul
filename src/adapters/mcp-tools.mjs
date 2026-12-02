@@ -15,6 +15,7 @@ import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
 import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
+import { openDatabase } from '../db/engine.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -931,6 +932,57 @@ export const TOOLS = [
     inputSchema: qqJsonSchema(t),
   })),
   ...FEDERATION_MCP_TOOL_DEFS,
+  {
+    name: 'soul_ledger_append',
+    description: '《墨》SQLite 主动记忆受控写通道（纯 SQLite mo_ledger，0 字节写 JSONL）。'
+      + '默认放行 fact(事实) / gain(得) / loss(失) / shelved(搁置) / persona(人格) / container(容器)；'
+      + 'promise(承诺) 严格受人签双闸门与库层 MO_PROMISE_DELEGATED 保护；lead(主导) 需完整 UUID、世代自述与合法 ref 门牌。'
+      + '传入 ref 时强制校验门牌格式（墨:<n> / log:<sid>#seq=<n> / v4log:<sid>#seq=<n> / file:<路径>:<行号> / session:<id> / echo:<id>）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['fact', 'gain', 'loss', 'shelved', 'persona', 'container', 'promise', 'lead'], description: '记录类型（主动记忆常用 fact/gain/loss/shelved）' },
+        text: { type: 'string', description: '记录正文内容（非空）' },
+        ref: { type: 'string', description: '可选出处门牌（如 log:<sid>#seq=<n>、墨:<n>、file:<path>:<line>）' },
+        feel: { type: 'string', description: '可选：一手感受备注' },
+        sessionId: { type: 'string', description: '可选：规范 UUID 会话标识（不传则使用运行默认会话）' },
+        byUser: { type: 'boolean', description: '仅 promise 需显式人签确认（默认 false）' },
+        allowPromise: { type: 'boolean', description: '仅 promise 需显式授权标记（默认 false）' },
+      },
+      required: ['type', 'text'],
+    },
+  },
+  {
+    name: 'soul_ledger_trace',
+    description: '《墨》⇄ ECHO 双向门牌溯源（只读）：按 SQLite mo_ledger 的 rowId 读取该条主动记忆，自动解析其 ref 门牌并回取 ECHO 一手原文与前后文上下文。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        rowId: { type: 'integer', description: 'mo_ledger 行的 rowId（正整数）' },
+        contextRadius: { type: 'integer', description: '可选：回取前后文句数（默认 2，上限 10）' },
+      },
+      required: ['rowId'],
+    },
+  },
+  {
+    name: 'soul_echo_pulse',
+    description: 'ECHO 图记忆 HMM 会话级临时权重与 Top-1 专注主动推送。'
+      + 'action=state 查看当前会话活跃链网与回收统计（只读）；'
+      + 'action=observe 喂入当前轮对话文本，按 HMM 话题连贯度抬升相关链网临时权重，突破阈值时仅推送 1 条最强相关记忆及完整可追溯推理链，换话题时自动衰减回收（零写盘）；'
+      + 'action=ack 仅在采纳推送记忆时对 echo-graph.db 执行 gn.calls + 1；'
+      + 'action=reset 立即回收指定会话临时权重。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['state', 'observe', 'ack', 'reset'], description: '动作（默认 state）' },
+        sessionId: { type: 'string', description: '会话标识（observe/ack/reset 必填）' },
+        text: { type: 'string', description: 'action=observe 时的本轮话题/对话文本' },
+        ptr: { type: 'string', description: 'action=ack 时采纳的记忆门牌' },
+        nodeId: { type: 'string', description: 'action=ack 时的图节点 ID（可选）' },
+        sid: { type: 'string', description: 'action=ack 时的 ECHO 源 ID（可选）' },
+      },
+    },
+  },
 ];
 
 /**
@@ -1061,6 +1113,49 @@ export async function runLedger(args, cfg, sessionId) {
   }
 
   const { LedgerBase, LABEL, TYPES, normId } = await import('../organs/ledger.mjs');
+
+  // ★ v1.5.0：若 SQLite mo_ledger 已启用且有记录（或旧 JSONL 已退役），优先读 SQLite 唯一权威真源；
+  //   若处于未迁移的旧测试临时目录（仅存在 JSONL 且 SQLite 无记录），平滑保持旧 JSONL 读取兼容。
+  try {
+    const { isJsonlRetired } = await import('../db/ledger-migration.mjs');
+    const pickedProbe = await resolveLedgerPath(cfg).catch(() => null);
+    const retiredFlag = Boolean(pickedProbe && pickedProbe.file && isJsonlRetired(pickedProbe.file));
+    let svc = globalThis.__ledgerService || null;
+    let tempSvc = null;
+    if (!svc && cfg) {
+      const dbPath = metaDbPath(cfg);
+      if (dbPath && fs.existsSync(dbPath)) {
+        const { createLedgerService } = await import('../organs/ledger-service.mjs');
+        tempSvc = createLedgerService({ dbPath, readonly: true });
+        svc = tempSvc;
+      }
+    }
+    try {
+      if (svc && typeof svc.stats === 'function') {
+        const st = svc.stats();
+        if (st.total > 0 || retiredFlag) {
+          if (action === 'stats') {
+            const lines = ['账本 SQLite mo_ledger（' + (svc.dbPath || 'meta.sqlite') + (retiredFlag ? ' · 旧 JSONL 已只读退役' : '') + '）', '', '共 ' + st.total + ' 条（本机 ' + (st.liveCount || 0) + ' / 迁移 ' + (st.importedCount || 0) + '）'];
+            for (const t of TYPES) if (st.byType[t]) lines.push('  ' + (LABEL[t] || t).padEnd(4) + ' ' + st.byType[t]);
+            lines.push('');
+            lines.push('当前主导：' + (st.lead || '（还没有人写过 lead）'));
+            if (st.first) lines.push('最早 ' + st.first + ' · 最近 ' + st.last);
+            return lines.join('\n');
+          }
+          const rows = svc.list({ type: a.type || null, limit: a.limit || 20 });
+          if (!rows.length) return '账本里没有符合条件的记录（SQLite mo_ledger）';
+          return rows.map((r) =>
+            String(r.t || '').slice(11, 16) + '  [' + (LABEL[r.type] || r.type) + ']  #' + (r.rowId ?? '?') + '  ' + r.text +
+            (r.by ? '\n          └ by ' + normId(r.by) : '') +
+            (r.ref ? '\n          └ ' + r.ref : '')
+          ).join('\n');
+        }
+      }
+    } finally {
+      if (tempSvc && typeof tempSvc.close === 'function') tempSvc.close();
+    }
+  } catch { /* SQLite 不可用时平滑退回旧 JSONL 选源路径 */ }
+
   const picked = await resolveLedgerPath(cfg);
   const lf = (picked && picked.file) || '';
   const tried = ((picked && picked.tried) || []).join(' / ');
@@ -1127,8 +1222,132 @@ export async function callTool(name, args, ctx = {}) {
   if (typeof name === 'string' && ECHO_TOOL_NAMES.includes(name)) {
     return runEchoTool(name, args || {});
   }
+  // ★★ soul_ledger 必须在 store() 之前分派写闸门与非法 action 拒绝：
+  //   store() 会 loadConfig() 并 mkdirSync(data/sessions)。写拒绝 / 非法动作
+  //   不得依赖 config.json 是否合法，也不得在拒写前制造任何磁盘目录或文件。
+  if (name === 'soul_ledger') {
+    const la = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+    const rawAction = la.action;
+    const normAction = (rawAction === undefined || rawAction === null || rawAction === '')
+      ? 'list'
+      : (typeof rawAction === 'string' ? rawAction : null);
+    if (normAction === 'write' || normAction === null || !LEDGER_MCP_READ_ACTIONS.includes(normAction)) {
+      return runLedger(la, null);
+    }
+    const ls = store();
+    return runLedger(la, ls.__cfg);
+  }
   if (typeof name === 'string' && isFederationMcpTool(name)) {
     return handleFederationMcpTool(name, args || {}, { mesh: globalThis.__federationMesh });
+  }
+  if (name === 'soul_ledger_append' || name === 'soul_ledger_trace') {
+    const a = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+    const cfg = echoConfig();
+    const dbPath = metaDbPath(cfg);
+    let svc = globalThis.__ledgerService || null;
+    let tempSvc = null;
+    if (!svc) {
+      if (!dbPath || !fs.existsSync(dbPath)) {
+        return JSON.stringify({
+          ok: false,
+          code: 'LEDGER_DB_MISSING',
+          message: 'meta.sqlite 尚未初始化，无法访问 SQLite 《墨》账本',
+        }, null, 2);
+      }
+      const { createLedgerService, SYSTEM_SEED_SESSION_ID } = await import('../organs/ledger-service.mjs');
+      tempSvc = createLedgerService({ dbPath, readonly: name === 'soul_ledger_trace' || readonlyEnabled(), defaultSessionId: SYSTEM_SEED_SESSION_ID });
+      svc = tempSvc;
+    }
+    try {
+      if (name === 'soul_ledger_trace') {
+        const rowId = Number(a.rowId);
+        if (!Number.isInteger(rowId) || rowId <= 0) {
+          return JSON.stringify({ ok: false, code: 'INVALID_INPUT', message: 'rowId 必须是正整数' }, null, 2);
+        }
+        const { openMetaStore } = await import('../db/index.mjs');
+        let echoSt = null;
+        try {
+          if (dbPath && fs.existsSync(dbPath)) echoSt = echoReaderFor(dbPath, openMetaStore);
+        } catch { echoSt = null; }
+        const radius = Number.isFinite(Number(a.contextRadius)) ? Math.max(0, Math.min(10, Math.floor(Number(a.contextRadius)))) : 2;
+        const traced = await svc.traceRef(rowId, { echoStore: echoSt, contextRadius: radius });
+        return JSON.stringify(traced, null, 2);
+      }
+      if (readonlyEnabled()) {
+        return JSON.stringify({ ok: false, status: 'rejected', code: 'SOUL_READONLY', message: '只读模式禁止写入 SQLite 《墨》账本' }, null, 2);
+      }
+      const res = await svc.append({
+        type: a.type,
+        text: a.text,
+        ref: a.ref,
+        feel: a.feel,
+        sessionId: a.sessionId || (ctx && ctx.sessionId) || undefined,
+        byUser: a.byUser === true,
+        allowPromise: a.allowPromise === true,
+      });
+      return JSON.stringify(res, null, 2);
+    } finally {
+      if (tempSvc && typeof tempSvc.close === 'function') tempSvc.close();
+    }
+  }
+  if (name === 'soul_echo_pulse') {
+    const a = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+    const action = String(a.action || 'state').trim().toLowerCase();
+    let tracker = globalThis.__echoHmmTracker || null;
+    if (!tracker) {
+      const { createEchoGraphHmmTracker } = await import('../db/echo-graph-hmm.mjs');
+      tracker = createEchoGraphHmmTracker();
+      globalThis.__echoHmmTracker = tracker;
+    }
+    const sid = String(a.sessionId || (ctx && ctx.sessionId) || '').trim();
+    if (action === 'state') {
+      if (sid) return JSON.stringify({ ok: true, state: tracker.getSessionState(sid) }, null, 2);
+      return JSON.stringify({ ok: true, sessions: tracker.listSessions() }, null, 2);
+    }
+    if (action === 'reset') {
+      if (!sid) return JSON.stringify({ ok: false, code: 'INVALID_INPUT', message: 'reset 需要提供 sessionId' }, null, 2);
+      return JSON.stringify({ ok: true, ...tracker.resetSession(sid) }, null, 2);
+    }
+    const cfg = echoConfig();
+    const dbPath = metaDbPath(cfg);
+    const graphPath = process.env.SOUL_ECHO_GRAPH || (dbPath ? path.join(path.dirname(dbPath), 'echo-graph.db') : '');
+    if (action === 'ack') {
+      if (readonlyEnabled()) {
+        return JSON.stringify({ ok: false, status: 'rejected', code: 'SOUL_READONLY', message: '只读模式禁止更新 echo-graph.db calls' }, null, 2);
+      }
+      let graphDb = null;
+      try {
+        if (graphPath && fs.existsSync(graphPath)) {
+          graphDb = openDatabase(graphPath, { readOnly: false });
+        }
+        const ackRes = tracker.acknowledgePush({ sessionId: sid || undefined, ptr: a.ptr, nodeId: a.nodeId, sid: a.sid, graphDb });
+        return JSON.stringify(ackRes, null, 2);
+      } finally {
+        try { if (graphDb) graphDb.close(); } catch {}
+      }
+    }
+    if (action === 'observe') {
+      const text = String(a.text || '').trim();
+      if (!sid || !text) {
+        return JSON.stringify({ ok: false, code: 'INVALID_INPUT', message: 'observe 需要提供 sessionId 与 text' }, null, 2);
+      }
+      const { openMetaStore } = await import('../db/index.mjs');
+      let metaDb = null;
+      let graphDb = null;
+      try {
+        if (dbPath && fs.existsSync(dbPath)) {
+          metaDb = echoReaderFor(dbPath, openMetaStore).db;
+        }
+        if (graphPath && fs.existsSync(graphPath)) {
+          graphDb = openDatabase(graphPath, { readOnly: true });
+        }
+        const pulse = tracker.observeTurn({ sessionId: sid, text, metaDb, graphDb });
+        return JSON.stringify(pulse, null, 2);
+      } finally {
+        try { if (graphDb) graphDb.close(); } catch {}
+      }
+    }
+    return JSON.stringify({ ok: false, code: 'INVALID_ACTION', message: 'soul_echo_pulse 仅支持 state / observe / ack / reset' }, null, 2);
   }
   if (!readonlyEnabled() && typeof name === 'string') {
     const pHost = globalThis.__pluginHost;

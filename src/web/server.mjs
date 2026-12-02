@@ -54,6 +54,8 @@ import { wakerCard, readWakerLedger } from '../organs/waker-read.mjs';
 import { readCleanupState } from '../organs/cleanup.mjs';
 import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
+import { handleLedgerHttp } from './ledger-http.mjs';
+import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 // ★★ 2026-11-12：session 能力的出口。上一轮宿主已经举手（caps 里有 session、notWired 为空），
 //   而这边 createSessionDispatch 写好了却**一处调用都没有** —— 门开了、门外没路。
 //   这里给它一条具体的路，判据分两半：
@@ -66,8 +68,28 @@ function json(res, code, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
   const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), ...(extraHeaders || {}) };
   res.writeHead(code, headers);
-  res.end(body);
+  if (res.__isHead) res.end();
+  else res.end(body);
 }
+
+function sendBody(res, code, headers, body, isHead) {
+  res.writeHead(code, headers);
+  if (isHead) return res.end();
+  return res.end(body);
+}
+
+const STATIC_ASSET_MIME = Object.freeze({
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.ico': 'image/x-icon',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.woff2': 'font/woff2',
+});
 
 /**
  * 三态布尔：true / false / 其它（缺失、非布尔）→ null。
@@ -764,7 +786,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null }) {
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -846,6 +868,9 @@ const PAGE_INJECT = (() => {
 
 
   const server = http.createServer(async (req, res) => {
+    const isHead = req.method === 'HEAD';
+    const isGetOrHead = req.method === 'GET' || isHead;
+    if (isHead) res.__isHead = true;
     const actualPort = (server.address() && server.address().port) || config.port;
     const allowedHosts = Array.isArray(config.web && config.web.allowedHosts) ? config.web.allowedHosts : [];
     if (!hostAllowed(req.headers && req.headers.host, { port: actualPort, includeLan: config.host === '0.0.0.0', extra: allowedHosts })) {
@@ -908,7 +933,7 @@ const PAGE_INJECT = (() => {
       //   WebView2 等不到就 ConnectionAborted —— 用户看到的是「页面加载失败」。
       //   判据：**v4 的正面是它自己那个 LLM 的对话界面；监控台是后台，不该挡在门口。**
       //   所以 / 给对话（shell.html，纯 /api/turn，不碰会话索引），dashboard 挪到 /dashboard。
-      if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
+      if (isGetOrHead && (p === '/' || p === '/index.html')) {
         if (!config.__managedTemp && url.searchParams.get('skipSetup') !== '1' && fs.existsSync(path.join(HERE, 'setup.html')) && shouldRedirectToSetup({ dataDir: config.dataDir, store })) {
           res.writeHead(302, { Location: '/setup' });
           return res.end();
@@ -940,11 +965,10 @@ try {
   }
 } catch { /* 换不动就原样发 */ }
         html = injectPage(html, PAGE_INJECT);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
+        return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       // ★ 2026-11-13：/dashboard 的读数已全部搬进星系的核球面板 —— 老书签重定向过去。
-      if (req.method === 'GET' && p === '/dashboard') {
+      if (isGetOrHead && p === '/dashboard') {
         res.writeHead(302, { Location: '/' });
         return res.end();
       }
@@ -974,10 +998,9 @@ try {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
         return res.end(html);
       }
-      if (req.method === 'GET' && p === '/chat') {
+      if (isGetOrHead && p === '/chat') {
         const html = injectPage(fs.readFileSync(path.join(HERE, 'shell.html'), 'utf8'), PAGE_INJECT);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
+        return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       // ★ 参数 / 设置 / 器官三页：同一个壳，三块面板。
       //   缺文件时明确报 404 并说缺哪个 —— 不要让浏览器拿到一屏 404 HTML 再猜。
@@ -1050,21 +1073,20 @@ const PAGE_OF = {
         '/status': 'status.html',
       };
       // 单跳 302 兼容旧书签（不再产生多跳链）
-      if (req.method === 'GET' && (p === '/dashboard' || p === '/dashboard.html' || p === '/lumen' || p === '/lumen.html' || p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
+      if (isGetOrHead && (p === '/dashboard' || p === '/dashboard.html' || p === '/lumen' || p === '/lumen.html' || p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
         res.writeHead(302, { Location: '/' });
         return res.end();
       }
-      if (req.method === 'GET' && (p === '/params' || p === '/params.html')) {
+      if (isGetOrHead && (p === '/params' || p === '/params.html')) {
         res.writeHead(302, { Location: '/settings' });
         return res.end();
       }
-      if (req.method === 'GET' && PAGE_OF[p]) {
+      if (isGetOrHead && PAGE_OF[p]) {
         const name = PAGE_OF[p];
         const f = path.join(HERE, name);
         if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/' + name });
         const html = injectPage(fs.readFileSync(f, 'utf8'), PAGE_INJECT);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
+        return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
 
       // ★ 2026-11-11：three.js 走本地 vendor。
@@ -1072,47 +1094,76 @@ const PAGE_OF = {
       //   星系页要用 three 的后处理链（postprocessing/ + shaders/ 共 8 个模块），
       //   白名单漏一个，动态 import 整条就 404（实测就是这个原因 bloom 起不来）。
       //   仍然只放 .js，并挡掉 .. —— 不是通用静态目录。
-      if (req.method === 'GET' && p.startsWith('/vendor/') && p.endsWith('.js') && p.indexOf('..') < 0) {
+      if (isGetOrHead && p.startsWith('/vendor/') && p.endsWith('.js') && p.indexOf('..') < 0) {
         const name = p.slice('/vendor/'.length);
         const f = path.join(HERE, 'vendor', name);
         if (!fs.existsSync(f)) return json(res, 404, { error: '静态文件缺失：src/web/vendor/' + name });
         const buf = fs.readFileSync(f);
-        res.writeHead(200, {
+        return sendBody(res, 200, {
           'Content-Type': 'application/javascript; charset=utf-8',
           'Content-Length': buf.length,
           'Cache-Control': 'no-cache',
-        });
-        return res.end(buf);
+        }, buf, isHead);
       }
 
       // ★ 2026-11-10 新增：极光设计系统的两份共享文件（aurora.css / aurora.js）。
       //   八页都靠 <link href='/aurora.css'> 与 <script src='/aurora.js'> 引用它们，
       //   所以这两个路径必须有人应答 —— 否则页面拿到 404，整页退回无样式。
       //   只放行这两个文件名（白名单，不做通用静态目录）：少一个可遍历的面。
-      if (req.method === 'GET' && p.startsWith('/shared/') && /.(css|js)$/i.test(p) && p.indexOf('..') < 0) {
+      if (isGetOrHead && p.startsWith('/shared/') && /\.(css|js)$/i.test(p) && p.indexOf('..') < 0) {
         const rel = p.slice('/shared/'.length);
         const f = path.join(HERE, 'shared', rel);
         if (!fs.existsSync(f) || !fs.statSync(f).isFile()) return json(res, 404, { error: '静态文件缺失：src/web/shared/' + rel });
         const buf = fs.readFileSync(f);
-        res.writeHead(200, {
+        return sendBody(res, 200, {
           'Content-Type': rel.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
           'Content-Length': buf.length,
           'Cache-Control': 'no-cache',
-        });
-        return res.end(buf);
+        }, buf, isHead);
       }
 
-      if (req.method === 'GET' && (p === '/aurora.css' || p === '/aurora.js')) {
+      if (isGetOrHead && p.startsWith('/assets/') && p.indexOf('..') < 0 && !p.includes('\\')) {
+        const rel = p.slice('/assets/'.length);
+        // 仅允许安全文件名（无路径穿越/控制字符），并校验解析结果严格落在 src/web/assets 内
+        if (!rel || !/^[A-Za-z0-9._-]+$/.test(rel)) return json(res, 404, { error: '非法静态资源名：' + rel });
+        const ext = path.extname(rel).toLowerCase();
+        const mime = STATIC_ASSET_MIME[ext];
+        if (!mime) return json(res, 404, { error: '不支持的静态资源类型：' + rel });
+        const assetsDir = path.resolve(HERE, 'assets');
+        const f = path.resolve(assetsDir, rel);
+        if (!f.startsWith(assetsDir + path.sep) || !fs.existsSync(f) || !fs.statSync(f).isFile()) {
+          return json(res, 404, { error: '静态文件缺失：src/web/assets/' + rel });
+        }
+        const buf = fs.readFileSync(f);
+        return sendBody(res, 200, {
+          'Content-Type': mime,
+          'Content-Length': buf.length,
+          'Cache-Control': 'public, max-age=300',
+        }, buf, isHead);
+      }
+
+      if (isGetOrHead && p === '/favicon.ico') {
+        const f1 = path.join(HERE, 'favicon.ico');
+        const f2 = path.join(HERE, 'assets', 'favicon.ico');
+        const hit = fs.existsSync(f1) ? f1 : (fs.existsSync(f2) ? f2 : null);
+        if (hit) {
+          const buf = fs.readFileSync(hit);
+          return sendBody(res, 200, { 'Content-Type': 'image/x-icon', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=3600' }, buf, isHead);
+        }
+        res.writeHead(204, { 'Content-Length': 0 });
+        return res.end();
+      }
+
+      if (isGetOrHead && (p === '/aurora.css' || p === '/aurora.js')) {
         const name = p.slice(1);
         const f = path.join(HERE, name);
         if (!fs.existsSync(f)) return json(res, 404, { error: '静态文件缺失：src/web/' + name });
         const buf = fs.readFileSync(f);
-        res.writeHead(200, {
+        return sendBody(res, 200, {
           'Content-Type': name.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
           'Content-Length': buf.length,
           'Cache-Control': 'no-cache',
-        });
-        return res.end(buf);
+        }, buf, isHead);
       }
 
       // —— 仪表盘 · 数据可视化（全部真实读数，不写死一个） ——
@@ -1319,16 +1370,18 @@ const PAGE_OF = {
           //   现在改成：**能拿到库就给库那一本**，拿不到再退回文件（退回时面板自己会造）。
           //   ★ 为什么不直接把 index 的 ledger 传进来：那个是**唤醒台账**（organs/waker.mjs），
           //     不是《墨》。传错的形状会让页面一片空白而不报错（panel.mjs:120 记过这个坑）。
-          let ledgerForYantai = null;
-          try {
-            const { LedgerBase: LedgerCls } = await import('../organs/ledger.mjs');
-            if (store && typeof store.listLedger === 'function') {
-              const ledgerInfo = config && config.integrations && config.integrations.ledgerFile
-                ? config.integrations.ledgerFile : '';
-              ledgerForYantai = new LedgerCls(ledgerInfo, { store });
-            }
-          } catch { ledgerForYantai = null; }
-          const r = await gather({ store, config, persona, ledger: ledgerForYantai, loop: null });
+          let ledgerForYantai = ledgerService || null;
+          if (!ledgerForYantai) {
+            try {
+              const { LedgerBase: LedgerCls } = await import('../organs/ledger.mjs');
+              if (store && typeof store.listLedger === 'function') {
+                const ledgerInfo = config && config.integrations && config.integrations.ledgerFile
+                  ? config.integrations.ledgerFile : '';
+                ledgerForYantai = new LedgerCls(ledgerInfo, { store });
+              }
+            } catch { ledgerForYantai = null; }
+          }
+          const r = await gather({ store, config, persona, ledger: ledgerForYantai, ledgerService, loop: null });
           // ★ motto 是个对象（{ text, src }）—— 直接展开成 JSON 顶层会变成 [object Object]。
           //   摊平成两个字段，界面才好用。
           const { motto, ...rest } = r;
@@ -1414,16 +1467,42 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         // Liveness health never enters this synchronous path.
         let snapshot = null;
         try { snapshot = typeof echoStore === 'function' ? echoStore() : echoStore; } catch { snapshot = null; }
-        if (!snapshot || typeof snapshot.echoSourceStatus !== 'function') {
+        if (!snapshot || (typeof snapshot.echoSourceStatus !== 'function' && typeof snapshot.echoSourceStatusAsync !== 'function')) {
           return json(res, 503, { ok: false, code: 'ECHO_STORE_UNAVAILABLE', issue: 'database-not-wired' }, { 'Cache-Control': 'no-store' });
         }
         try {
+          if (typeof snapshot.echoSourceStatusAsync === 'function') {
+            const rawStatus = await snapshot.echoSourceStatusAsync();
+            const asyncStore = { echoSourceStatus: () => rawStatus };
+            return json(res, 200, echoAuthorityView({ store: asyncStore, echoLive }), { 'Cache-Control': 'no-store' });
+          }
           return json(res, 200, echoAuthorityView({ store: snapshot, echoLive }), { 'Cache-Control': 'no-store' });
         } finally { try { if (typeof snapshot.close === 'function') snapshot.close(); } catch { /* read cleanup */ } }
       }
       if (p === '/api/echo-live' && req.method === 'GET') {
         if (!echoLive) return json(res, 200, { ok: false, enabled: false, reason: '本进程没有接 echoLive 器官' });
         return json(res, 200, Object.assign({ ok: true }, echoLive.view()));
+      }
+
+      // —— v1.5.0：《墨》SQLite 主动记忆账本 HTTP 路由 (/api/ledger/*) ——
+      if (p.startsWith('/api/ledger/')) {
+        const handled = await handleLedgerHttp(req, res, {
+          ledgerService,
+          getEchoStore: typeof echoStore === 'function' ? echoStore : () => echoStore,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v1.5.0：真 ECHO 词/摘要/图检索、原文回取与 HMM 会话级临时权重脉冲 (/api/echo/{search,graph,open,hmm/*}) ——
+      if (isEchoQueryPath(p)) {
+        const handled = await handleEchoQueryHttp(req, res, {
+          config,
+          hmmTracker,
+          auth,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
       }
 
       // —— 器官状态（六张卡，2 秒单飞行缓存 + 并行 Rust 异步扫描，彻底消除 12000ms 超时） ——
@@ -2266,7 +2345,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     //   ★ 与 /api/overview 的分工：overview 是「全貌」，要建索引、要 stat 每个会话；
     //     这里是「此刻的心跳」，只读几个内存值 + 一个状态文件。
     //     分开的理由很实际：页面每 5 秒轮一次 overview，等于每 5 秒把索引震一遍。
-    if (p === '/api/vitals' && req.method === 'GET') {
+    if (p === '/api/vitals' && isGetOrHead) {
       const mem = process.memoryUsage();
       const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
       let sessions = 0;

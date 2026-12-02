@@ -151,6 +151,8 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/federation' || p.indexOf('/api/federation/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/harness' || p.indexOf('/api/harness/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/ledger' || p.indexOf('/api/ledger/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/echo/hmm' || p.indexOf('/api/echo/hmm/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   return false;
 }
 

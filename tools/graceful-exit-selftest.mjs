@@ -83,8 +83,21 @@ async function driverMain() {
   console.log('node ' + process.version + ' · ' + INDEX);
   console.log('');
 
+  // 5 个场景各自完全隔离（独立 temp dir / 端口 / 子进程），预先分配互异端口并受控并发（3），
+  // 避免串行起 5 次完整服务在并发门禁下撞 60s 超时；断言与输出顺序保持 1..5 严格一致。
+  const specs = [
+    { name: 'SIGINT', mode: 'sigint', dirty: true },
+    { name: 'SIGTERM', mode: 'sigterm', dirty: true },
+    { name: 'exit', mode: 'exit', dirty: true },
+    { name: 'double', mode: 'double', dirty: false },
+    { name: 'keepalive', mode: 'sigint', dirty: true, holdOpen: true },
+  ];
+  const ports = await pickPorts(specs.length);
+  const scenarios = await runPool(specs.map((s, i) => ({ ...s, port: ports[i] })), 3, (spec) => runScenario(spec));
+  const [s1, s2, s3, s4, s5] = scenarios;
+
   // ① SIGINT（主场景：先把索引弄脏，再关，看缓存有没有写回去）
-  const s1 = await runScenario({ name: 'SIGINT', mode: 'sigint', dirty: true });
+  logScenarioSummary(s1);
   t('SIGINT · 进程在超时+余量内退出', s1.exited && s1.dt !== null && s1.dt <= s1.timeoutMs + 3000,
     'dt=' + s1.dt + 'ms 上限=' + (s1.timeoutMs + 3000) + 'ms exitCode=' + s1.code);
   t('SIGINT · 退出码 0', s1.code === 0, 'code=' + s1.code);
@@ -103,12 +116,12 @@ async function driverMain() {
   t('SIGINT · 退出前写进去的那一帧重启后搜得到', s1.found >= 1, 'search 命中=' + s1.found);
 
   // ② SIGTERM
-  const s2 = await runScenario({ name: 'SIGTERM', mode: 'sigterm', dirty: true });
+  logScenarioSummary(s2);
   t('SIGTERM · 也会优雅退出并写日志', s2.rec && s2.rec.reason === 'SIGTERM' && s2.rec.graceful === true && s2.rec.cacheSaved === true,
     s2.rec ? ('reason=' + s2.rec.reason + ' graceful=' + s2.rec.graceful + ' cacheSaved=' + s2.rec.cacheSaved + ' ms=' + s2.rec.ms) : '没有日志');
 
   // ③ exit 兜底（不走信号）
-  const s3 = await runScenario({ name: 'exit', mode: 'exit', dirty: true });
+  logScenarioSummary(s3);
   t('exit 兜底 · process.exit 也留下了日志', s3.logLines === 1, 'shutdown.log 行数=' + s3.logLines);
   t('exit 兜底 · reason 以 exit: 开头 / graceful=false / 缓存仍落盘',
     s3.rec && String(s3.rec.reason).startsWith('exit:') && s3.rec.graceful === false && s3.rec.cacheSaved === true,
@@ -116,13 +129,13 @@ async function driverMain() {
   t('exit 兜底 · 下次启动仍不重建索引', s3.reindexed === 0, 'ixReindexed=' + s3.reindexed + ' ixReused=' + s3.reused);
 
   // ④ 重复信号只执行一次
-  const s4 = await runScenario({ name: 'double', mode: 'double', dirty: false });
+  logScenarioSummary(s4);
   t('重复 SIGINT · 只写一行日志（once 标志生效）', s4.logLines === 1, 'shutdown.log 行数=' + s4.logLines);
 
   // ⑤ 留一条 keep-alive 连接在外面（GUI 真实长什么样）
   //   ★ 这条是「不无限等」那条要求的实测：老写法 server.close(回调) 在 keep-alive 下永远不回调，
   //     于是进程会挂在那儿 —— 这不是理论，是 node 文档写明的行为。
-  const s5 = await runScenario({ name: 'keepalive', mode: 'sigint', dirty: true, holdOpen: true });
+  logScenarioSummary(s5);
   t('keep-alive · 那条连接确实是活的', s5.held === 200, 'GET /api/overview = ' + s5.held);
   t('keep-alive · 不会把关闭吊住（优雅退出仍然完成）',
     s5.exited && s5.dt !== null && s5.dt <= 3000 && s5.rec && s5.rec.graceful === true,
@@ -137,131 +150,185 @@ async function driverMain() {
   process.exit(bad.length ? 1 : 0);
 }
 
-async function runScenario({ name, mode, dirty, holdOpen = false, timeoutMs = 5000 }) {
+function logScenarioSummary(s) {
+  if (VERBOSE) return;
+  console.log('    · ' + s.name + ' 用时 ' + (s.dt === null ? '?' : s.dt + 'ms')
+    + ' · 日志 ' + (s.rec ? JSON.stringify(s.rec) : '无')
+    + ' · 脏行=' + s.dirtyRow
+    + (s.turn ? ' · turn=' + s.turn.status : '')
+    + ' · 缓存 ' + s.stampBefore + ' → ' + s.stampAfter);
+}
+
+async function runScenario({ name, mode, dirty, holdOpen = false, timeoutMs = 5000, port: prePort = null }) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'asoul-graceful-' + name + '-'));
   const home = path.join(base, 'home');
   const dataDir = path.join(base, 'data');
   const workspace = path.join(base, 'ws');
   for (const d of [home, dataDir, workspace]) fs.mkdirSync(d, { recursive: true });
 
-  const port = await pickPort();
-  // ★ 用 AGENT_SOUL_HOME 指一份临时 config.json：不读生产配置（也不碰生产 data），
-  //   sync / chat / 书房全关掉 —— 自测要快、要隔离，不要去扫 1000 个真会话。
-  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
-    dataDir, workspace, port, host: '127.0.0.1', quiet: false,
-    sync: { enabled: false },
-    chat: { enabled: false },
-    soul: { root: null },
-    persona: { files: [] },
-    llm: { apiKey: '' },
-    events: { intervalMs: 600000, silenceMs: 900000, session: null },
-    autonomy: { enabled: false },
-  }, null, 2), 'utf8');
-
-  seedSessions(dataDir, workspace);
-
-  const stampBefore = stampOf(dataDir);
-  const child = spawn(NODE, [fileURLToPath(import.meta.url), '--child', dataDir, String(port), mode], {
-    cwd: ROOT,
-    env: {
-      ...process.env,
-      AGENT_SOUL_HOME: home,
-      AGENT_SOUL_DATA: dataDir,
-      AGENT_SOUL_PORT: String(port),
-      AGENT_SOUL_CHAT: 'off',
-      AGENT_SOUL_SHUTDOWN_TIMEOUT_MS: String(timeoutMs),
-      AGENT_SOUL_PARENT: '',            // 不装父进程看门狗
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  let out = '';
-  let err = '';
-  const childSaid = (s) => { out += s; if (VERBOSE) process.stdout.write('    [child] ' + s); };
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', childSaid);
-  child.stderr.on('data', (s) => { err += s; if (VERBOSE) process.stdout.write('    [child:err] ' + s); });
-
-  const ready = await waitFor(() => /GUI\s+http:\/\//.test(out), 30000);
-  if (!ready) console.log('    [警告] 没等到 GUI 就绪：' + (out.slice(-300) || err.slice(-300)));
-
-  // ★ 把索引弄脏：走真实 HTTP 接口追加一帧（/api/turn 会 store.append 一条 USER 帧）。
-  //   不弄脏的话「退出时写缓存」跟「启动时已经写过」分不开，这条用例就没有信息量。
-  let turn = null;
-  if (dirty) {
-    turn = await postTurn(port, 'sel-0', '优雅退出自测：这一帧必须在退出时进索引 ' + Date.now());
-    await new Promise((r) => setTimeout(r, 120));
-  }
-  const dirtyRow = dirty ? frameRows(path.join(dataDir, 'sessions', 'sel-0', 'index.jsonl')) : 0;
-
-  // ★ 留一条 keep-alive 连接：GUI 页面/宿主真实就是这么连着的
-  let agent = null;
-  let held = null;
-  if (holdOpen) {
-    agent = new http.Agent({ keepAlive: true, maxSockets: 2 });
-    held = await getWithAgent(port, agent);
-  }
-
-  const stampBeforeExit = stampOf(dataDir);
-  child.stdin.write('go\n');
-
-  const exit = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs + 10000);
-    child.on('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, at: Date.now() }); });
-  });
-  if (exit.timedOut) { try { child.kill('SIGKILL'); } catch {} }
-
-  if (agent) { try { agent.destroy(); } catch {} }
-
-  const sigMatch = out.match(/SIGNAL (\d+)/);
-  const dt = sigMatch && exit.at ? exit.at - Number(sigMatch[1]) : null;
-
-  const logFile = path.join(dataDir, 'shutdown.log');
-  let logLines = 0;
-  let rec = null;
-  if (fs.existsSync(logFile)) {
-    const lines = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean);
-    logLines = lines.length;
-    try { rec = JSON.parse(lines[0]); } catch { rec = null; }
-  }
-
-  const portFree = await tryBind(port);
-
-  // 重启一次：缓存对不对，只能靠「再建一次索引」来判
-  let reused = -1;
-  let reindexed = -1;
-  let found = -1;
+  const port = prePort || await pickPort();
   try {
-    const s = new SessionStore(dataDir);
-    s.buildIndex();
-    reused = s.ixReused;
-    reindexed = s.ixReindexed;
-    found = s.search('sel-0', '优雅退出自测').length;
-    s.closeAll();
-  } catch (e) {
-    console.log('    [警告] 重启校验失败：' + (e && e.message));
-  }
+    // ★ 用 AGENT_SOUL_HOME 指一份临时 config.json：不读生产配置（也不碰生产 data），
+    //   sync / chat / 书房 / kernel 全关掉 —— 本自测专测 JS SessionStore 的 _index.cache 退出落盘与重启复用，
+    //   避免 1.5.0 Rust 内核接管 warmup 跳过 JS buildIndexAsync() 导致 store.ixBuilt=false。
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
+      dataDir, workspace, port, host: '127.0.0.1', quiet: false,
+      sync: { enabled: false },
+      chat: { enabled: false },
+      kernel: { enabled: false },
+      soul: { root: null },
+      persona: { files: [] },
+      llm: { apiKey: '' },
+      events: { intervalMs: 600000, silenceMs: 900000, session: null },
+      autonomy: { enabled: false },
+    }, null, 2), 'utf8');
 
-  if (!VERBOSE) {
-    // 非 verbose 下也给一行可核对的读数
-    console.log('    · ' + name + ' 用时 ' + (dt === null ? '?' : dt + 'ms')
-      + ' · 日志 ' + (rec ? JSON.stringify(rec) : '无')
-      + ' · 脏行=' + dirtyRow + ' · 缓存 ' + stampBefore + ' → ' + stampOf(dataDir));
-  }
+    seedSessions(dataDir, workspace);
 
-  return {
-    name, mode, port, timeoutMs,
-    exited: !exit.timedOut,
-    code: exit.timedOut ? null : exit.code,
-    dt, logLines, rec, portFree, reused, reindexed, found,
-    stampBefore, stampBeforeExit, stampAfter: stampOf(dataDir), dirtyRow,
-    turn, held,
-    stderrTail: err.slice(-400),
-  };
+    const stampBefore = stampOf(dataDir);
+    const child = spawn(NODE, [fileURLToPath(import.meta.url), '--child', dataDir, String(port), mode], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        AGENT_SOUL_HOME: home,
+        AGENT_SOUL_DATA: dataDir,
+        AGENT_SOUL_PORT: String(port),
+        AGENT_SOUL_CHAT: 'off',
+        AGENT_SOUL_SHUTDOWN_TIMEOUT_MS: String(timeoutMs),
+        AGENT_SOUL_PARENT: '',            // 不装父进程看门狗
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let out = '';
+    let err = '';
+    const childSaid = (s) => { out += s; if (VERBOSE) process.stdout.write('    [child] ' + s); };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', childSaid);
+    child.stderr.on('data', (s) => { err += s; if (VERBOSE) process.stdout.write('    [child:err] ' + s); });
+
+    // 等 GUI 监听且 server.warmup() 完成（初始索引建完落盘），避免在 ixBuilt=false 窗口内提前发信号产生竞态
+    const ready = await waitFor(() => /GUI\s+http:\/\//.test(out) && /预热完成|预热失败/.test(out), 30000);
+    if (!ready) console.log('    [警告] 没等到 GUI/预热就绪：' + (out.slice(-300) || err.slice(-300)));
+
+    const token = readToken(dataDir);
+
+    // ★ 把索引弄脏：走真实 HTTP 接口新建一个会话（POST /api/sessions）并追加一帧（POST /api/turn）。
+    //   说明：src/session/store.mjs 的 #ixContentStamp() 按「会话数 / floor(行数/2000)」分桶跳写；
+    //   已有会话追加 1 帧落在同一桶内会触发防抖跳写，而通过真实 POST /api/sessions + POST /api/turn
+    //   产生的新会话会跨桶（3/0 → 4/0），从而在退出时实测全量索引缓存写回与下次零重建。
+    let turn = null;
+    let targetSid = 'sel-0';
+    if (dirty) {
+      const created = await postCreateSession(port, workspace, token);
+      if (created && created.id) targetSid = created.id;
+      turn = await postTurn(port, targetSid, '优雅退出自测：这一帧必须在退出时进索引 ' + Date.now(), token);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const dirtyRow = dirty ? frameRows(path.join(dataDir, 'sessions', targetSid, 'index.jsonl')) : 0;
+
+    // ★ 留一条 keep-alive 连接：GUI 页面/宿主真实就是这么连着的
+    let agent = null;
+    let held = null;
+    if (holdOpen) {
+      agent = new http.Agent({ keepAlive: true, maxSockets: 2 });
+      held = await getWithAgent(port, agent, token);
+    }
+
+    const stampBeforeExit = stampOf(dataDir);
+    child.stdin.write('go\n');
+
+    const exit = await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs + 10000);
+      child.on('exit', (code, signal) => { clearTimeout(timer); resolve({ code, signal, at: Date.now() }); });
+    });
+    if (exit.timedOut) { try { child.kill('SIGKILL'); } catch {} }
+
+    if (agent) { try { agent.destroy(); } catch {} }
+
+    const sigMatch = out.match(/SIGNAL (\d+)/);
+    const dt = sigMatch && exit.at ? exit.at - Number(sigMatch[1]) : null;
+
+    const logFile = path.join(dataDir, 'shutdown.log');
+    let logLines = 0;
+    let rec = null;
+    if (fs.existsSync(logFile)) {
+      const lines = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean);
+      logLines = lines.length;
+      try { rec = JSON.parse(lines[0]); } catch { rec = null; }
+    }
+
+    const portFree = await tryBind(port);
+    const stampAfter = stampOf(dataDir);
+
+    // 重启一次：缓存对不对，只能靠「再建一次索引」来判
+    let reused = -1;
+    let reindexed = -1;
+    let found = -1;
+    try {
+      const s = new SessionStore(dataDir);
+      s.buildIndex();
+      reused = s.ixReused;
+      reindexed = s.ixReindexed;
+      found = s.search(targetSid, '优雅退出自测').length;
+      s.closeAll();
+    } catch (e) {
+      console.log('    [警告] 重启校验失败：' + (e && e.message));
+    }
+
+    return {
+      name, mode, port, timeoutMs,
+      exited: !exit.timedOut,
+      code: exit.timedOut ? null : exit.code,
+      dt, logLines, rec, portFree, reused, reindexed, found,
+      stampBefore, stampBeforeExit, stampAfter, dirtyRow,
+      turn, held,
+      stderrTail: err.slice(-400),
+    };
+  } finally {
+    try { fs.rmSync(base, { recursive: true, force: true }); } catch {}
+  }
 }
 
 // ── 小工具 ─────────────────────────────────────────────────────────────────
+
+function readToken(dataDir) {
+  try { return fs.readFileSync(path.join(dataDir, 'token.txt'), 'utf8').trim(); } catch { return ''; }
+}
+
+async function runPool(items, concurrency, worker) {
+  const out = new Array(items.length);
+  let cursor = 0;
+  async function next() {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      out[idx] = await worker(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => next()));
+  return out;
+}
+
+async function pickPorts(n) {
+  const servers = [];
+  const ports = [];
+  try {
+    for (let i = 0; i < n; i += 1) {
+      const s = net.createServer();
+      await new Promise((resolve, reject) => {
+        s.once('error', reject);
+        s.listen(0, '127.0.0.1', resolve);
+      });
+      servers.push(s);
+      ports.push(s.address().port);
+    }
+  } finally {
+    await Promise.all(servers.map((s) => new Promise((resolve) => s.close(() => resolve()))));
+  }
+  return ports;
+}
 
 function seedSessions(dataDir, workspace) {
   const store = new SessionStore(dataDir);
@@ -317,9 +384,10 @@ function waitFor(pred, capMs) {
 }
 
 /** 用 keep-alive agent 打一次真实的 GET，连接会留在池子里 —— 关闭时必须能甩掉它 */
-function getWithAgent(port, agent) {
+function getWithAgent(port, agent, token = '') {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/api/overview', agent }, (res) => {
+    const headers = token ? { 'X-Soul-Token': token } : {};
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/overview', agent, headers }, (res) => {
       res.resume();
       res.on('end', () => resolve(res.statusCode));
     });
@@ -328,12 +396,40 @@ function getWithAgent(port, agent) {
   });
 }
 
-function postTurn(port, sessionId, text) {
+function postCreateSession(port, cwd, token = '') {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({ cwd });
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) };
+    if (token) headers['X-Soul-Token'] = token;
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/api/sessions', method: 'POST', headers,
+    }, (res) => {
+      let raw = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(raw);
+          resolve({ status: res.statusCode, id: j && j.session && j.session.id });
+        } catch {
+          resolve({ status: res.statusCode, id: null });
+        }
+      });
+    });
+    req.on('error', (e) => resolve({ status: 0, id: null, error: String(e && e.message || e) }));
+    req.setTimeout(8000, () => { req.destroy(); resolve({ status: 0, id: null, error: 'timeout' }); });
+    req.end(body);
+  });
+}
+
+function postTurn(port, sessionId, text, token = '') {
   return new Promise((resolve) => {
     const body = JSON.stringify({ sessionId, text });
+    const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) };
+    if (token) headers['X-Soul-Token'] = token;
     const req = http.request({
       host: '127.0.0.1', port, path: '/api/turn', method: 'POST',
-      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      headers,
     }, (res) => {
       // ★ 帧是在 writeHead 之前 append 的 —— 看到响应头就说明已经写进 store 了
       const status = res.statusCode;

@@ -21,8 +21,8 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const NL = String.fromCharCode(10);
 const CR = String.fromCharCode(13);
@@ -32,7 +32,7 @@ const CR = String.fromCharCode(13);
 // **会静默什么都不做**（退出码 0、零输出）。所以必须显式解析真 node。
 const NODE_CANDIDATES = [
   process.env.ECHO_SELFTEST_NODE,
-  '<USER_HOME>/.workbuddy/binaries/node/versions/22.22.2-3/node.exe',
+  process.execPath,
   'C:/Program Files/nodejs/node.exe',
   '/usr/local/bin/node',
   '/usr/bin/node'
@@ -48,6 +48,9 @@ function looksLikeNode(bin) {
 }
 
 function resolveNode() {
+  if (!process.env.ECHO_SELFTEST_NODE && !process.versions.electron && process.execPath && fs.existsSync(process.execPath)) {
+    return process.execPath;
+  }
   for (const bin of NODE_CANDIDATES) {
     try { if (fs.existsSync(bin) && looksLikeNode(bin)) return bin; } catch { /* 下一个 */ }
   }
@@ -60,8 +63,15 @@ function resolveNode() {
   return null;
 }
 
-// 默认测的是现役文件；ECHO_MEMINDEX_SUBJECT 只用于「同一条测试在修补前/后各跑一遍」的红绿取证。
-const SRC = process.env.ECHO_MEMINDEX_SUBJECT || '<MemoryDir>/hub/memindex.mjs';
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+function resolveSubject() {
+  if (process.env.ECHO_MEMINDEX_SUBJECT) return process.env.ECHO_MEMINDEX_SUBJECT;
+  const sibling = path.resolve(HERE, '..', '..', 'memory', 'hub', 'memindex.mjs');
+  if (fs.existsSync(sibling)) return sibling;
+  throw new Error('memindex.mjs not found (set ECHO_MEMINDEX_SUBJECT or place sibling ../../memory/hub/memindex.mjs)');
+}
+// 默认测的是兄弟仓库里的现役 memindex.mjs；ECHO_MEMINDEX_SUBJECT 只用于「同一条测试在修补前/后各跑一遍」的红绿取证。
+const SRC = resolveSubject();
 const NODE = resolveNode();
 const TMP = path.resolve(os.tmpdir());
 const ROOT = fs.mkdtempSync(path.join(TMP, 'echo-memindex-missing-shard-'));
@@ -133,8 +143,29 @@ function prepareCopy() {
 }
 
 function build(copy, c) {
-  const r = spawnSync(NODE, [copy, 'build', '--root', c.sessions, '--index', c.index], { encoding: 'utf8', timeout: 120000 });
-  return { status: r.status, out: String(r.stdout || '') + String(r.stderr || '') };
+  return new Promise((resolve) => {
+    const child = spawn(NODE, [copy, 'build', '--root', c.sessions, '--index', c.index], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let out = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      resolve({ status: -1, out: out + NL + 'timeout' });
+    }, 120000);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ status: -1, out: out + NL + String(e && e.message || e) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ status: code, out });
+    });
+  });
 }
 
 try {
@@ -154,87 +185,12 @@ try {
     assert.equal(NODE.toLowerCase().indexOf('deepseek harness'), -1, 'NODE 不许是 Electron 宿主');
   });
 
-  // ═══ CASE A：两个目标都缺 + nextByte 落在文件中间 ⇒ 必须全量重建 ═════════
+  // ═══ 并发执行三条彼此完全隔离的临时语料链（A->B->F->G / C / D），避免 8 次串行子进程冷启超时 ═══
   const A = corpus('caseA', 'session-a1');
   appendFrames(A.log, [userRec(0)]);
   appendFrames(A.log, [astRec(1)]);
   appendFrames(A.log, [sumRec(2, 'aaaa1111', [0])]);
-  const a0 = build(copy, A);
-  check('CASE A1 baseline build indexes 2 words + 1 summary', () => {
-    assert.equal(a0.status, 0, 'build 必须退出 0；输出：' + NL + a0.out);
-    assert.equal(readJsonl(path.join(A.index, 'words.jsonl')).length, 2);
-    assert.equal(readJsonl(path.join(A.index, 'summaries.jsonl')).length, 1);
-  });
 
-  appendFrames(A.log, [userRec(3)]);
-  appendFrames(A.log, [astRec(4)]);
-  const aPrev = readJsonl(path.join(A.index, 'files.jsonl'))[0];
-  const aSize = fs.statSync(A.log).size;
-  check('CASE A2 fixture: prior row has mid-file nextByte, both shard targets then removed', () => {
-    assert.ok(aPrev, 'prior files.jsonl 行必须在');
-    assert.ok(aPrev.nextByte > 0, 'nextByte 必须 > 0，拿到 ' + aPrev.nextByte);
-    assert.equal(aPrev.nextByte < aSize, true, 'nextByte 必须落在文件中间（' + aPrev.nextByte + ' < ' + aSize + '）');
-    const before = fs.readdirSync(A.shardDir).filter(isShardName).sort();
-    assert.equal(before.length, 2, '前置条件：应有 2 个分片，实际 ' + JSON.stringify(before));
-    assert.equal(fs.existsSync(aPrev.sumOut), true);
-    assert.equal(fs.existsSync(aPrev.wordOut), true);
-    fs.rmSync(aPrev.sumOut, { force: true });
-    fs.rmSync(aPrev.wordOut, { force: true });
-    assert.equal(fs.existsSync(aPrev.sumOut), false, 'sum 目标必须真的不见了');
-    assert.equal(fs.existsSync(aPrev.wordOut), false, 'word 目标必须真的不见了');
-    note('shard targets removed: ' + before.join(', '));
-  });
-
-  const a1 = build(copy, A);
-  check('CASE A3 both targets missing -> full words count (4) rebuilt from full source', () => {
-    assert.equal(a1.status, 0, 'build 必须退出 0；输出：' + NL + a1.out);
-    const words = readJsonl(path.join(A.index, 'words.jsonl'));
-    const texts = words.map((w) => w.text).sort();
-    assert.equal(words.length, 4, '必须是 4 条（全量），拿到 ' + words.length + ' 条：' + JSON.stringify(texts));
-    assert.deepEqual(texts, ['SYNTH-AST-1', 'SYNTH-AST-4', 'SYNTH-USR-0', 'SYNTH-USR-3'], '前缀不许丢');
-    const row = readJsonl(path.join(A.index, 'files.jsonl'))[0];
-    assert.equal(row.nWord, 4, 'manifest nWord 必须是全量 4，拿到 ' + row.nWord);
-    const wordLines = fs.readFileSync(row.wordOut, 'utf8').split(NL).filter((l) => l.trim());
-    assert.equal(wordLines.length, 4, 'word 分片必须整份重写为 4 行（不是只写后缀），拿到 ' + wordLines.length);
-    assert.equal(readJsonl(path.join(A.index, 'summaries.jsonl')).length, 1, '摘要必须仍是 1 条');
-  });
-
-  // ═══ CASE B：只缺一个目标（另一个还在且归属校验能过）⇒ 两份都全量重建 ═══
-  const B = A;
-  appendFrames(B.log, [sumRec(5, 'bbbb2222', [3])]);
-  appendFrames(B.log, [userRec(6)]);
-  const bPrev = readJsonl(path.join(B.index, 'files.jsonl'))[0];
-  const bSize = fs.statSync(B.log).size;
-  check('CASE B1 fixture: only the sum target removed; word target holds sentinel that PASSES ownership', () => {
-    assert.ok(bPrev && bPrev.nextByte > 0 && bPrev.nextByte < bSize, 'nextByte 必须落在文件中间');
-    fs.rmSync(bPrev.sumOut, { force: true });
-    assert.equal(fs.existsSync(bPrev.sumOut), false);
-    assert.equal(fs.existsSync(bPrev.wordOut), true, 'word 分片必须还在（这才是只缺一个）');
-    writeJsonl(bPrev.wordOut, [{ log: B.log, text: 'STALE-SENTINEL' }]);
-    const owner = readJsonl(bPrev.wordOut)[0];
-    assert.equal(owner.log, B.log, '哨兵首行必须是本日志（让归属校验通过，考验的是存在性而不是归属）');
-  });
-
-  const b1 = build(copy, B);
-  check('CASE B2 one target missing -> BOTH artifacts rebuilt from full source', () => {
-    assert.equal(b1.status, 0, 'build 必须退出 0；输出：' + NL + b1.out);
-    const words = readJsonl(path.join(B.index, 'words.jsonl'));
-    const sums = readJsonl(path.join(B.index, 'summaries.jsonl'));
-    assert.equal(words.length, 5, '原话必须 5 条（全量），拿到 ' + words.length);
-    assert.equal(sums.length, 2, '摘要必须 2 条（全量），拿到 ' + sums.length);
-    assert.deepEqual(words.map((w) => w.text).sort(),
-      ['SYNTH-AST-1', 'SYNTH-AST-4', 'SYNTH-USR-0', 'SYNTH-USR-3', 'SYNTH-USR-6']);
-    const row = readJsonl(path.join(B.index, 'files.jsonl'))[0];
-    const wordLines = fs.readFileSync(row.wordOut, 'utf8').split(NL).filter((l) => l.trim());
-    assert.equal(wordLines.length, 5, 'word 分片必须 5 行（全量），拿到 ' + wordLines.length);
-    assert.equal(wordLines.join(NL).indexOf('STALE-SENTINEL'), -1, '旧行残留说明走的是追加（只写后缀）');
-    const sumLines = fs.readFileSync(row.sumOut, 'utf8').split(NL).filter((l) => l.trim());
-    assert.equal(sumLines.length, 2, 'sum 分片必须 2 行（全量），拿到 ' + sumLines.length);
-    assert.equal(row.nWord, 5);
-    assert.equal(row.nSum, 2);
-  });
-
-  // ═══ CASE C：旧共享指针（两个日志声明同一分片路径）⇒ 两个都强制全量重建 ══
   const C = corpus('caseC', 'session-c9');
   const cV3 = path.join(path.dirname(C.log), 'session.v3.jsonl.zstd');
   appendFrames(C.log, [userRec(0)]);
@@ -243,7 +199,161 @@ try {
   appendFrames(cV3, [userRec(8)]);
   const sharedSum = path.join(C.shardDir, 'session-c9.sum.jsonl');
   const sharedWord = path.join(C.shardDir, 'session-c9.word.jsonl');
-  check('CASE C1 fixture: two rows declare the SAME old shard path holding sentinel content', () => {
+
+  const D = corpus('caseD', 'session-d7');
+  appendFrames(D.log, [userRec(0)]);
+  appendFrames(D.log, [astRec(1)]);
+  appendFrames(D.log, [userRec(2)]);
+
+  const runLog = (events) => {
+    for (const ev of events) {
+      if (ev.kind === 'check') check(ev.name, ev.fn);
+      else if (ev.kind === 'note') note(ev.msg);
+    }
+  };
+  const makeRec = () => {
+    const events = [];
+    return {
+      events,
+      check(name, fn) { events.push({ kind: 'check', name, fn }); },
+      note(msg) { events.push({ kind: 'note', msg }); },
+    };
+  };
+
+  // 链 1：CASE A -> B -> F -> G（共用 caseA 语料目录，链内严格顺序）
+  const chainABFG = (async () => {
+    const rec = makeRec();
+    const a0 = await build(copy, A);
+    const a0Words = readJsonl(path.join(A.index, 'words.jsonl')).length;
+    const a0Sums = readJsonl(path.join(A.index, 'summaries.jsonl')).length;
+    rec.check('CASE A1 baseline build indexes 2 words + 1 summary', () => {
+      assert.equal(a0.status, 0, 'build 必须退出 0；输出：' + NL + a0.out);
+      assert.equal(a0Words, 2);
+      assert.equal(a0Sums, 1);
+    });
+
+    appendFrames(A.log, [userRec(3)]);
+    appendFrames(A.log, [astRec(4)]);
+    const aPrev = readJsonl(path.join(A.index, 'files.jsonl'))[0];
+    const aSize = fs.statSync(A.log).size;
+    const aBeforeShards = fs.readdirSync(A.shardDir).filter(isShardName).sort();
+    const aSumBeforeRm = aPrev ? fs.existsSync(aPrev.sumOut) : false;
+    const aWordBeforeRm = aPrev ? fs.existsSync(aPrev.wordOut) : false;
+    if (aPrev) {
+      fs.rmSync(aPrev.sumOut, { force: true });
+      fs.rmSync(aPrev.wordOut, { force: true });
+    }
+    const aSumAfterRm = aPrev ? fs.existsSync(aPrev.sumOut) : true;
+    const aWordAfterRm = aPrev ? fs.existsSync(aPrev.wordOut) : true;
+    rec.check('CASE A2 fixture: prior row has mid-file nextByte, both shard targets then removed', () => {
+      assert.ok(aPrev, 'prior files.jsonl 行必须在');
+      assert.ok(aPrev.nextByte > 0, 'nextByte 必须 > 0，拿到 ' + aPrev.nextByte);
+      assert.equal(aPrev.nextByte < aSize, true, 'nextByte 必须落在文件中间（' + aPrev.nextByte + ' < ' + aSize + '）');
+      assert.equal(aBeforeShards.length, 2, '前置条件：应有 2 个分片，实际 ' + JSON.stringify(aBeforeShards));
+      assert.equal(aSumBeforeRm, true);
+      assert.equal(aWordBeforeRm, true);
+      assert.equal(aSumAfterRm, false, 'sum 目标必须真的不见了');
+      assert.equal(aWordAfterRm, false, 'word 目标必须真的不见了');
+      rec.note('shard targets removed: ' + aBeforeShards.join(', '));
+    });
+
+    const a1 = await build(copy, A);
+    const a1Words = readJsonl(path.join(A.index, 'words.jsonl'));
+    const a1Row = readJsonl(path.join(A.index, 'files.jsonl'))[0];
+    const a1WordLines = a1Row && fs.existsSync(a1Row.wordOut) ? fs.readFileSync(a1Row.wordOut, 'utf8').split(NL).filter((l) => l.trim()) : [];
+    const a1Sums = readJsonl(path.join(A.index, 'summaries.jsonl')).length;
+    rec.check('CASE A3 both targets missing -> full words count (4) rebuilt from full source', () => {
+      assert.equal(a1.status, 0, 'build 必须退出 0；输出：' + NL + a1.out);
+      const texts = a1Words.map((w) => w.text).sort();
+      assert.equal(a1Words.length, 4, '必须是 4 条（全量），拿到 ' + a1Words.length + ' 条：' + JSON.stringify(texts));
+      assert.deepEqual(texts, ['SYNTH-AST-1', 'SYNTH-AST-4', 'SYNTH-USR-0', 'SYNTH-USR-3'], '前缀不许丢');
+      assert.equal(a1Row.nWord, 4, 'manifest nWord 必须是全量 4，拿到 ' + a1Row.nWord);
+      assert.equal(a1WordLines.length, 4, 'word 分片必须整份重写为 4 行（不是只写后缀），拿到 ' + a1WordLines.length);
+      assert.equal(a1Sums, 1, '摘要必须仍是 1 条');
+    });
+
+    // CASE B
+    const B = A;
+    appendFrames(B.log, [sumRec(5, 'bbbb2222', [3])]);
+    appendFrames(B.log, [userRec(6)]);
+    const bPrev = readJsonl(path.join(B.index, 'files.jsonl'))[0];
+    const bSize = fs.statSync(B.log).size;
+    if (bPrev) fs.rmSync(bPrev.sumOut, { force: true });
+    const bSumAfterRm = bPrev ? fs.existsSync(bPrev.sumOut) : true;
+    const bWordStill = bPrev ? fs.existsSync(bPrev.wordOut) : false;
+    if (bPrev && bWordStill) writeJsonl(bPrev.wordOut, [{ log: B.log, text: 'STALE-SENTINEL' }]);
+    const bOwner = bPrev ? readJsonl(bPrev.wordOut)[0] : null;
+    rec.check('CASE B1 fixture: only the sum target removed; word target holds sentinel that PASSES ownership', () => {
+      assert.ok(bPrev && bPrev.nextByte > 0 && bPrev.nextByte < bSize, 'nextByte 必须落在文件中间');
+      assert.equal(bSumAfterRm, false);
+      assert.equal(bWordStill, true, 'word 分片必须还在（这才是只缺一个）');
+      assert.equal(bOwner && bOwner.log, B.log, '哨兵首行必须是本日志（让归属校验通过，考验的是存在性而不是归属）');
+    });
+
+    const b1 = await build(copy, B);
+    const b1Words = readJsonl(path.join(B.index, 'words.jsonl'));
+    const b1Sums = readJsonl(path.join(B.index, 'summaries.jsonl'));
+    const b1Row = readJsonl(path.join(B.index, 'files.jsonl'))[0];
+    const b1WordLines = b1Row && fs.existsSync(b1Row.wordOut) ? fs.readFileSync(b1Row.wordOut, 'utf8').split(NL).filter((l) => l.trim()) : [];
+    const b1SumLines = b1Row && fs.existsSync(b1Row.sumOut) ? fs.readFileSync(b1Row.sumOut, 'utf8').split(NL).filter((l) => l.trim()) : [];
+    rec.check('CASE B2 one target missing -> BOTH artifacts rebuilt from full source', () => {
+      assert.equal(b1.status, 0, 'build 必须退出 0；输出：' + NL + b1.out);
+      assert.equal(b1Words.length, 5, '原话必须 5 条（全量），拿到 ' + b1Words.length);
+      assert.equal(b1Sums.length, 2, '摘要必须 2 条（全量），拿到 ' + b1Sums.length);
+      assert.deepEqual(b1Words.map((w) => w.text).sort(),
+        ['SYNTH-AST-1', 'SYNTH-AST-4', 'SYNTH-USR-0', 'SYNTH-USR-3', 'SYNTH-USR-6']);
+      assert.equal(b1WordLines.length, 5, 'word 分片必须 5 行（全量），拿到 ' + b1WordLines.length);
+      assert.equal(b1WordLines.join(NL).indexOf('STALE-SENTINEL'), -1, '旧行残留说明走的是追加（只写后缀）');
+      assert.equal(b1SumLines.length, 2, 'sum 分片必须 2 行（全量），拿到 ' + b1SumLines.length);
+      assert.equal(b1Row.nWord, 5);
+      assert.equal(b1Row.nSum, 2);
+    });
+
+    // CASE F & G（留在末尾回放以保持 A/B/C/D/E/F/G 原输出顺序）
+    const recFG = makeRec();
+    const fWordsBefore = fs.readFileSync(path.join(B.index, 'words.jsonl'));
+    const f1 = await build(copy, B);
+    const fMeta = JSON.parse(fs.readFileSync(path.join(B.index, 'meta.json'), 'utf8'));
+    const fWordsAfter = fs.readFileSync(path.join(B.index, 'words.jsonl'));
+    const fWordCount = readJsonl(path.join(B.index, 'words.jsonl')).length;
+    recFG.check('CASE F unchanged corpus -> no-op early exit, nothing rewritten or lost', () => {
+      assert.equal(f1.status, 0, 'build 必须退出 0；输出：' + NL + f1.out);
+      assert.equal(String(fMeta.note || '').indexOf('no-op'), 0, '必须仍走 no-op 早退，meta.note=' + fMeta.note);
+      assert.equal(fMeta.skippedUnchanged, 1, '唯一那个日志必须被判为「未变且分片可用」，拿到 ' + fMeta.skippedUnchanged);
+      assert.equal(fWordsAfter.equals(fWordsBefore), true, 'no-op 分支不许重写 words.jsonl');
+      assert.equal(fWordCount, 5, 'no-op 之后原话仍是 5 条');
+    });
+
+    const gRow = readJsonl(path.join(B.index, 'files.jsonl'))[0];
+    const gKeyBefore = gRow.key;
+    fs.rmSync(gRow.sumOut, { force: true });
+    fs.rmSync(gRow.wordOut, { force: true });
+    const g1 = await build(copy, B);
+    const gRowAfter = readJsonl(path.join(B.index, 'files.jsonl'))[0];
+    const gWords = readJsonl(path.join(B.index, 'words.jsonl'));
+    const gSums = readJsonl(path.join(B.index, 'summaries.jsonl'));
+    const gMeta = JSON.parse(fs.readFileSync(path.join(B.index, 'meta.json'), 'utf8'));
+    recFG.check('CASE G unchanged log but both shards gone -> reuse refused, full rebuild (no silent skip)', () => {
+      assert.equal(g1.status, 0, 'build 必须退出 0；输出：' + NL + g1.out);
+      assert.equal(gRowAfter.key, gKeyBefore, '日志本身确实没变（key 相同）—— 这就是本 case 的前提');
+      assert.equal(fs.existsSync(gRowAfter.sumOut), true, '分片必须被重新写出来');
+      assert.equal(fs.existsSync(gRowAfter.wordOut), true, '分片必须被重新写出来');
+      assert.equal(gWords.length, 5, '原话必须仍是全量 5 条，拿到 ' + gWords.length);
+      assert.equal(gSums.length, 2, '摘要必须仍是全量 2 条');
+      assert.equal(String(gMeta.note || '').indexOf('no-op'), -1, '分片缺了就不许走 no-op 早退');
+      recFG.note('G: rebuilt ' + path.basename(gRowAfter.wordOut));
+    });
+
+    return { recAB: rec.events, recFG: recFG.events };
+  })();
+
+  // 链 2（独立于链 1）：先跑 CASE C，再跑 CASE D（保持最大并发 2，既提速又不争抢进程创建）
+  const chainCD = (async () => {
+    const recC = makeRec();
+    recC.check('CASE C1 fixture: two rows declare the SAME old shard path holding sentinel content', () => {
+      assert.ok(fs.existsSync(sharedSum));
+      assert.ok(fs.existsSync(sharedWord));
+    });
     fs.mkdirSync(C.shardDir, { recursive: true });
     writeJsonl(sharedSum, [{ log: C.log, summary: 'STALE-SENTINEL-SUM' }]);
     writeJsonl(sharedWord, [{ log: C.log, text: 'STALE-SENTINEL-WORD' }]);
@@ -253,63 +363,66 @@ try {
       { file: C.log, key: st4.mtimeMs + ':' + st4.size, nextByte: 1, ws: WS, sid: 'session-c9', nSum: 1, nWord: 1, sumOut: sharedSum, wordOut: sharedWord },
       { file: cV3, key: st3.mtimeMs + ':' + st3.size, nextByte: 1, ws: WS, sid: 'session-c9', nSum: 1, nWord: 1, sumOut: sharedSum, wordOut: sharedWord }
     ]);
-  });
+    const c1 = await build(copy, C);
+    recC.check('CASE C2 shared old pointer -> warning + both colliding rows rebuilt to unique names', () => {
+      assert.equal(c1.status, 0, 'build 必须退出 0；输出：' + NL + c1.out);
+      assert.notEqual(c1.out.indexOf('ECHO_SHARD_PATH_SHARED_IN_MANIFEST'), -1, '必须打出结构化告警');
+      const words = readJsonl(path.join(C.index, 'words.jsonl'));
+      assert.deepEqual(words.map((w) => w.text).sort(),
+        ['SYNTH-AST-1', 'SYNTH-USR-0', 'SYNTH-USR-7', 'SYNTH-USR-8'], '两个变体的原话都要在（谁都不继承共享分片）');
+      const blob = fs.readFileSync(path.join(C.index, 'words.jsonl'), 'utf8')
+        + fs.readFileSync(path.join(C.index, 'summaries.jsonl'), 'utf8');
+      assert.equal(blob.indexOf('STALE-SENTINEL'), -1, '共享旧分片的内容不许进入索引');
+      const rows = readJsonl(path.join(C.index, 'files.jsonl'));
+      assert.equal(rows.length, 2);
+      for (const r of rows) {
+        assert.notEqual(path.resolve(r.sumOut), path.resolve(sharedSum), '不许再声明共享 sum 路径');
+        assert.notEqual(path.resolve(r.wordOut), path.resolve(sharedWord), '不许再声明共享 word 路径');
+      }
+      assert.notEqual(path.resolve(rows[0].sumOut), path.resolve(rows[1].sumOut), '两个变体必须各写各的');
+      assert.notEqual(path.resolve(rows[0].wordOut), path.resolve(rows[1].wordOut), '两个变体必须各写各的');
+    });
 
-  const c1 = build(copy, C);
-  check('CASE C2 shared old pointer -> warning + both colliding rows rebuilt to unique names', () => {
-    assert.equal(c1.status, 0, 'build 必须退出 0；输出：' + NL + c1.out);
-    assert.notEqual(c1.out.indexOf('ECHO_SHARD_PATH_SHARED_IN_MANIFEST'), -1, '必须打出结构化告警');
-    const words = readJsonl(path.join(C.index, 'words.jsonl'));
-    assert.deepEqual(words.map((w) => w.text).sort(),
-      ['SYNTH-AST-1', 'SYNTH-USR-0', 'SYNTH-USR-7', 'SYNTH-USR-8'], '两个变体的原话都要在（谁都不继承共享分片）');
-    const blob = fs.readFileSync(path.join(C.index, 'words.jsonl'), 'utf8')
-      + fs.readFileSync(path.join(C.index, 'summaries.jsonl'), 'utf8');
-    assert.equal(blob.indexOf('STALE-SENTINEL'), -1, '共享旧分片的内容不许进入索引');
-    const rows = readJsonl(path.join(C.index, 'files.jsonl'));
-    assert.equal(rows.length, 2);
-    for (const r of rows) {
-      assert.notEqual(path.resolve(r.sumOut), path.resolve(sharedSum), '不许再声明共享 sum 路径');
-      assert.notEqual(path.resolve(r.wordOut), path.resolve(sharedWord), '不许再声明共享 word 路径');
-    }
-    assert.notEqual(path.resolve(rows[0].sumOut), path.resolve(rows[1].sumOut), '两个变体必须各写各的');
-    assert.notEqual(path.resolve(rows[0].wordOut), path.resolve(rows[1].wordOut), '两个变体必须各写各的');
-  });
+    const recD = makeRec();
+    const d0 = await build(copy, D);
+    const dRow0 = readJsonl(path.join(D.index, 'files.jsonl'))[0];
+    const sumBytesBefore = fs.readFileSync(dRow0.sumOut);
+    const wordBytesBefore = fs.readFileSync(dRow0.wordOut);
+    const d0WordCount = readJsonl(path.join(D.index, 'words.jsonl')).length;
+    recD.check('CASE D1 baseline build for the incremental fast path', () => {
+      assert.equal(d0.status, 0, 'build 必须退出 0；输出：' + NL + d0.out);
+      assert.equal(d0WordCount, 3);
+      assert.equal(fs.existsSync(dRow0.sumOut), true);
+      assert.equal(fs.existsSync(dRow0.wordOut), true);
+    });
 
-  // ═══ CASE D：两个目标都在 ⇒ 必须仍然走增量（证明补丁没有把快路径打死）══════
-  const D = corpus('caseD', 'session-d7');
-  appendFrames(D.log, [userRec(0)]);
-  appendFrames(D.log, [astRec(1)]);
-  appendFrames(D.log, [userRec(2)]);
-  const d0 = build(copy, D);
-  const dRow0 = readJsonl(path.join(D.index, 'files.jsonl'))[0];
-  const sumBytesBefore = fs.readFileSync(dRow0.sumOut);
-  const wordBytesBefore = fs.readFileSync(dRow0.wordOut);
-  check('CASE D1 baseline build for the incremental fast path', () => {
-    assert.equal(d0.status, 0, 'build 必须退出 0；输出：' + NL + d0.out);
-    assert.equal(readJsonl(path.join(D.index, 'words.jsonl')).length, 3);
-    assert.equal(fs.existsSync(dRow0.sumOut), true);
-    assert.equal(fs.existsSync(dRow0.wordOut), true);
-  });
+    appendFrames(D.log, [userRec(3)]);
+    const dRowPrev = readJsonl(path.join(D.index, 'files.jsonl'))[0];
+    const d1 = await build(copy, D);
+    recD.check('CASE D2 both targets present -> incremental resume preserved (suffix appended, prefix intact)', () => {
+      assert.equal(d1.status, 0, 'build 必须退出 0；输出：' + NL + d1.out);
+      const words = readJsonl(path.join(D.index, 'words.jsonl'));
+      assert.equal(words.length, 4, '原话必须 4 条，拿到 ' + words.length);
+      assert.deepEqual(words.map((w) => w.text).sort(),
+        ['SYNTH-AST-1', 'SYNTH-USR-0', 'SYNTH-USR-2', 'SYNTH-USR-3']);
+      const dRowNext = readJsonl(path.join(D.index, 'files.jsonl'))[0];
+      assert.ok(dRowNext.nextByte > dRowPrev.nextByte, 'nextByte 必须往前走（' + dRowPrev.nextByte + ' -> ' + dRowNext.nextByte + '）');
+      const sumBytesAfter = fs.readFileSync(dRowNext.sumOut);
+      const wordBytesAfter = fs.readFileSync(dRowNext.wordOut);
+      assert.equal(wordBytesAfter.length > wordBytesBefore.length, true, 'word 分片必须变长（增量追加）');
+      assert.equal(wordBytesAfter.subarray(0, wordBytesBefore.length).equals(wordBytesBefore), true,
+        'word 分片的前缀必须逐字节不变 —— 变了就说明不是追加而是整份重写');
+      assert.equal(sumBytesAfter.subarray(0, sumBytesBefore.length).equals(sumBytesBefore), true,
+        'sum 分片的前缀必须逐字节不变');
+    });
 
-  appendFrames(D.log, [userRec(3)]);
-  const dRowPrev = readJsonl(path.join(D.index, 'files.jsonl'))[0];
-  const d1 = build(copy, D);
-  check('CASE D2 both targets present -> incremental resume preserved (suffix appended, prefix intact)', () => {
-    assert.equal(d1.status, 0, 'build 必须退出 0；输出：' + NL + d1.out);
-    const words = readJsonl(path.join(D.index, 'words.jsonl'));
-    assert.equal(words.length, 4, '原话必须 4 条，拿到 ' + words.length);
-    assert.deepEqual(words.map((w) => w.text).sort(),
-      ['SYNTH-AST-1', 'SYNTH-USR-0', 'SYNTH-USR-2', 'SYNTH-USR-3']);
-    const dRowNext = readJsonl(path.join(D.index, 'files.jsonl'))[0];
-    assert.ok(dRowNext.nextByte > dRowPrev.nextByte, 'nextByte 必须往前走（' + dRowPrev.nextByte + ' -> ' + dRowNext.nextByte + '）');
-    const sumBytesAfter = fs.readFileSync(dRowNext.sumOut);
-    const wordBytesAfter = fs.readFileSync(dRowNext.wordOut);
-    assert.equal(wordBytesAfter.length > wordBytesBefore.length, true, 'word 分片必须变长（增量追加）');
-    assert.equal(wordBytesAfter.subarray(0, wordBytesBefore.length).equals(wordBytesBefore), true,
-      'word 分片的前缀必须逐字节不变 —— 变了就说明不是追加而是整份重写');
-    assert.equal(sumBytesAfter.subarray(0, sumBytesBefore.length).equals(sumBytesBefore), true,
-      'sum 分片的前缀必须逐字节不变');
-  });
+    return { recC: recC.events, recD: recD.events };
+  })();
+
+  const [abfgRes, cdRes] = await Promise.all([chainABFG, chainCD]);
+  runLog(abfgRes.recAB);
+  runLog(cdRes.recC);
+  runLog(cdRes.recD);
 
   // ═══ CASE E：直接测导出的两个纯函数（证明「快路径不能复用共享旧分片」是判断层的硬约束）═══
   check('CASE E1 computeShardPlan: two rows sharing one old shard path are BOTH forcedRebuild', () => {
@@ -357,38 +470,7 @@ try {
     assert.equal(missing.canResume, false, '缺一个目标就不许续读');
   });
 
-  // ═══ CASE F：什么都没变 ⇒ 必须仍是 no-op 早退（补丁没把快路径的「全部未变」判死）═══
-  const fWordsBefore = fs.readFileSync(path.join(B.index, 'words.jsonl'));
-  const f1 = build(copy, B);
-  check('CASE F unchanged corpus -> no-op early exit, nothing rewritten or lost', () => {
-    assert.equal(f1.status, 0, 'build 必须退出 0；输出：' + NL + f1.out);
-    const meta = JSON.parse(fs.readFileSync(path.join(B.index, 'meta.json'), 'utf8'));
-    assert.equal(String(meta.note || '').indexOf('no-op'), 0, '必须仍走 no-op 早退，meta.note=' + meta.note);
-    assert.equal(meta.skippedUnchanged, 1, '唯一那个日志必须被判为「未变且分片可用」，拿到 ' + meta.skippedUnchanged);
-    const fWordsAfter = fs.readFileSync(path.join(B.index, 'words.jsonl'));
-    assert.equal(fWordsAfter.equals(fWordsBefore), true, 'no-op 分支不许重写 words.jsonl');
-    assert.equal(readJsonl(path.join(B.index, 'words.jsonl')).length, 5, 'no-op 之后原话仍是 5 条');
-  });
-
-  // ═══ CASE G：日志一个字没变、但分片没了 ⇒ 也不许「跳过」（快路径的 reuse 半边）═══
-  const gRow = readJsonl(path.join(B.index, 'files.jsonl'))[0];
-  const gKeyBefore = gRow.key;
-  fs.rmSync(gRow.sumOut, { force: true });
-  fs.rmSync(gRow.wordOut, { force: true });
-  const g1 = build(copy, B);
-  check('CASE G unchanged log but both shards gone -> reuse refused, full rebuild (no silent skip)', () => {
-    assert.equal(g1.status, 0, 'build 必须退出 0；输出：' + NL + g1.out);
-    const gRowAfter = readJsonl(path.join(B.index, 'files.jsonl'))[0];
-    assert.equal(gRowAfter.key, gKeyBefore, '日志本身确实没变（key 相同）—— 这就是本 case 的前提');
-    assert.equal(fs.existsSync(gRowAfter.sumOut), true, '分片必须被重新写出来');
-    assert.equal(fs.existsSync(gRowAfter.wordOut), true, '分片必须被重新写出来');
-    const words = readJsonl(path.join(B.index, 'words.jsonl'));
-    assert.equal(words.length, 5, '原话必须仍是全量 5 条，拿到 ' + words.length);
-    assert.equal(readJsonl(path.join(B.index, 'summaries.jsonl')).length, 2, '摘要必须仍是全量 2 条');
-    const meta = JSON.parse(fs.readFileSync(path.join(B.index, 'meta.json'), 'utf8'));
-    assert.equal(String(meta.note || '').indexOf('no-op'), -1, '分片缺了就不许走 no-op 早退');
-    note('G: rebuilt ' + path.basename(gRowAfter.wordOut));
-  });
+  runLog(abfgRes.recFG);
 
   check('guard: temp index output never references the live corpus root', () => {
     for (const caseName of ['caseA', 'caseC']) {

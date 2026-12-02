@@ -1,6 +1,7 @@
 // 自检 —— 不起后台，进程内跑完整链路再退出
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { SessionStore } from '../src/session/store.mjs';
 import { ToolRegistry } from '../src/tools/registry.mjs';
 import { LlmClient } from '../src/llm/client.mjs';
@@ -16,7 +17,7 @@ async function check(name, fn) {
 }
 
 const cfg = loadConfig();
-cfg.dataDir = path.join(ROOT, 'data', 'selftest-' + Date.now());
+cfg.dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-soul-selftest-'));
 // ★ 2026-11-11：这个自检下面有一条「没配 key 时回合报错但不崩」。
 //   它以前跑得通，是因为当时 config 里确实没有 key；现在 config 有 key 了，
 //   于是它真的连去 LLM，报的是 400（tool_calls 没配对），不是「未配置」。
@@ -140,15 +141,20 @@ await check('HTTP 服务 + 接口 + 五槽位', async () => {
     const dashResponse = await fetch(base + '/dashboard', { redirect: 'manual' });
     if (dashResponse.status !== 302 || dashResponse.headers.get('location') !== '/') throw new Error('/dashboard 应重定向到星系首页');
     const dash = await (await fetch(base + '/', { headers: { 'X-Soul-Token': token } })).text();
-    for (const need of ['<canvas id="c"></canvas>', '/api/status', '/api/overview']) {
+    if (!dash.includes('<canvas id="galaxy-canvas"></canvas>') && !dash.includes('<canvas id="c"></canvas>')) {
+      throw new Error('星系首页缺画布 (<canvas id="galaxy-canvas"> 或 <canvas id="c">)');
+    }
+    for (const need of ['/api/status', '/api/overview']) {
       if (!dash.includes(need)) throw new Error('星系首页缺: ' + need);
     }
     if (dash.length < 3000) throw new Error('星系首页太小: ' + dash.length + ' 字节');
     const chat = await (await fetch(base + '/chat')).text();
-    const slots = ['id="main"', 'id="sidebar"', 'id="msgs"', 'id="overlay"', 'settings.section'];
-    const miss = slots.filter(s => !chat.includes(s));
-    if (miss.length) throw new Error('/chat 槽位缺: ' + miss.join(','));
-    return 'health/sessions/frames/search 全通 · 仪表盘 ' + dash.length + 'B · /chat 五槽位齐（端口 ' + port + '）';
+    const slotsV4 = ['id="paneLeft"', 'id="paneMain"', 'id="msgsView"', 'id="inp"'];
+    const slotsLegacy = ['id="main"', 'id="sidebar"', 'id="msgs"', 'id="overlay"', 'settings.section'];
+    const missV4 = slotsV4.filter(s => !chat.includes(s));
+    const missLegacy = slotsLegacy.filter(s => !chat.includes(s));
+    if (missV4.length && missLegacy.length) throw new Error('/chat 槽位缺: ' + missV4.join(','));
+    return 'health/sessions/frames/search 全通 · 仪表盘 ' + dash.length + 'B · /chat 工作台槽位齐（端口 ' + port + '）';
   } finally { await new Promise(r => server.close(r)); }
 });
 

@@ -14,6 +14,19 @@ import { findUserPathsInBinary } from '../tools/dist-sign.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function requireKernelBinary(t) {
+  const bin = findKernelBinary({ root: REPO_ROOT });
+  if (bin) return bin;
+  if (process.env.AGENT_SOUL_ALLOW_RUST_SKIP === '1') {
+    t.skip('AGENT_SOUL_ALLOW_RUST_SKIP=1: agent-soul-kernel binary not found');
+    return null;
+  }
+  assert.fail(
+    'agent-soul-kernel binary not found via findKernelBinary({ root: REPO_ROOT }). '
+    + 'Build bin/agent-soul-kernel(.exe) first, or set AGENT_SOUL_ALLOW_RUST_SKIP=1 to explicitly allow skipping.',
+  );
+}
+
 function httpRequest(port, method, reqPath, { headers = {}, body = null } = {}) {
   return new Promise((resolve, reject) => {
     const payload = body == null
@@ -92,27 +105,24 @@ function spawnRawKernel(bin, args) {
   });
 }
 
-test('Rust kernel v0.3.0: binary zero user-path leak & health version/features', async (t) => {
-  const bin = path.join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'agent-soul-kernel.exe' : 'agent-soul-kernel');
-  if (!fs.existsSync(bin)) {
-    t.skip('bin/agent-soul-kernel binary not found');
-    return;
-  }
+test('Rust kernel v0.4.0: binary zero user-path leak & health version/features', async (t) => {
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   // Verify zero local user-directory leaks inside compiled binary
   const leaked = findUserPathsInBinary(bin);
   assert.deepEqual(leaked, [], `unexpected user path leak in binary: ${JSON.stringify(leaked)}`);
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-v030-health-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-v040-health-'));
   const kernel = createKernelClient({ binPath: bin, dataDir: dir });
   try {
     assert.equal(await kernel.start(5000), true);
     const hl = await kernel.health();
     assert.equal(hl.ok, true);
     assert.equal(hl.engine, 'rust');
-    assert.equal(hl.version, '0.3.0');
+    assert.equal(hl.version, '0.4.0');
     assert.ok(Array.isArray(hl.features));
-    for (const feat of ['index', 'search-2gram', 'diagnose-stream', 'peer-probe', 'dsh-turbo-proxy']) {
+    for (const feat of ['index', 'search-2gram', 'diagnose-stream', 'peer-probe', 'dsh-turbo-proxy', 'fs-sweep']) {
       assert.ok(hl.features.includes(feat), `missing feature: ${feat}`);
     }
   } finally {
@@ -121,12 +131,9 @@ test('Rust kernel v0.3.0: binary zero user-path leak & health version/features',
   }
 });
 
-test('Rust kernel v0.3.0: native Tokio peer probe (online 200, offline failure circuit, SSRF 400)', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+test('Rust kernel v0.4.0: native Tokio peer probe (online 200, offline failure circuit, SSRF 400)', async (t) => {
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-peer-probe-'));
   const kernel = createKernelClient({ binPath: bin, dataDir: dir });
@@ -211,12 +218,9 @@ test('Rust kernel v0.3.0: native Tokio peer probe (online 200, offline failure c
   }
 });
 
-test('Rust kernel v0.3.0: DSH turbo proxy cold-start takeover, hot cutover, static LRU cache, POST, purge & WS tunnel', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+test('Rust kernel v0.4.0: DSH turbo proxy cold-start takeover, hot cutover, static LRU cache, POST, purge & WS tunnel', async (t) => {
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-dsh-turbo-'));
   const kernel = createKernelClient({ binPath: bin, dataDir: dir });
@@ -473,12 +477,9 @@ test('Rust kernel v0.3.0: DSH turbo proxy cold-start takeover, hot cutover, stat
   }
 });
 
-test('Rust kernel v0.3.0: CLI flags --dsh-proxy-port/--dsh-upstream/--soul-url start proxy & exit cleanly', async (t) => {
-  const bin = findKernelBinary({ root: REPO_ROOT });
-  if (!bin) {
-    t.skip('agent-soul-kernel binary not built yet');
-    return;
-  }
+test('Rust kernel v0.4.0: CLI flags --dsh-proxy-port/--dsh-upstream/--soul-url start proxy & exit cleanly', async (t) => {
+  const bin = requireKernelBinary(t);
+  if (!bin) return;
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-rust-cli-turbo-'));
   const unusedPort = await getUnusedLoopbackPort();

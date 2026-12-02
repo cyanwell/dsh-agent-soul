@@ -1293,7 +1293,27 @@ try {
   });
 
   check('one live index source copied to TEMP then imported and aligned', () => {
-    const base='<MemoryDir>/hub/index';
+    const envBase = process.env.AGENT_SOUL_MEMORY_INDEX_ROOT && fs.existsSync(path.join(process.env.AGENT_SOUL_MEMORY_INDEX_ROOT, 'files.jsonl'))
+      ? process.env.AGENT_SOUL_MEMORY_INDEX_ROOT : '';
+    let base = envBase;
+    if (!base) {
+      base = path.join(ROOT, 'synth-live-index');
+      const sd0 = path.join(base, 'shards'); fs.mkdirSync(sd0, { recursive: true });
+      const sid = 'session-8332345a-52d3-4a7d-afc5-5f4342a2ef0c';
+      const fakeLog = path.join(base, 'raw', sid, 'session.v4.jsonl.zstd').replace(/\\/g, '/');
+      const wShard = path.join(sd0, sid + '.word.jsonl');
+      const sShard = path.join(sd0, sid + '.sum.jsonl');
+      const t0 = '2026-11-16T08:00:00.000Z';
+      fs.writeFileSync(wShard, [
+        JSON.stringify({ t: t0, session: sid, ws: 'ws-live', seq: 1, turn: 1, log: fakeLog, role: 'user', kind: 'human', len: 10, truncated: false, text: '在线索引夹具用户句' }),
+        JSON.stringify({ t: t0, session: sid, ws: 'ws-live', seq: 2, turn: 1, log: fakeLog, role: 'assistant', kind: '结论', len: 10, truncated: false, text: '在线索引夹具回复句' }),
+      ].join('\n') + '\n', 'utf8');
+      fs.writeFileSync(sShard, [
+        JSON.stringify({ id: 'cmp-live-ok', t: t0, session: sid, ws: 'ws-live', log: fakeLog, srcSeqs: [1, 2], shadowedTokens: 10, chars: 10, provider: 'synthetic', model: 'synthetic', status: 'active', summary: '有效摘要', manifest: { synthetic: true } }),
+        JSON.stringify({ id: 'cmp-live-dangling', t: t0, session: sid, ws: 'ws-live', log: fakeLog, srcSeqs: [1, 999], shadowedTokens: 10, chars: 10, provider: 'synthetic', model: 'synthetic', status: 'active', summary: '悬空引用摘要', manifest: { synthetic: true } }),
+      ].join('\n') + '\n', 'utf8');
+      fs.writeFileSync(path.join(base, 'files.jsonl'), JSON.stringify({ file: fakeLog, key: 'live-key-001', nextByte: 128, ws: 'ws-live', sid, nSum: 3, nWord: 2, sumOut: sShard, wordOut: wShard }) + '\n', 'utf8');
+    }
     const fp=path.join(base,'files.jsonl');
     const rows=fs.readFileSync(fp,'utf8').trimEnd().split('\n').map((raw)=>({raw,row:JSON.parse(raw)}));
     const found=rows.filter((x)=>x.row.sid==='session-8332345a-52d3-4a7d-afc5-5f4342a2ef0c');

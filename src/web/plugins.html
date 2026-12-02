@@ -27,15 +27,20 @@
     margin-bottom: 16px;
   }
   .kpi-tile {
-    padding: 12px 14px;
+    position: relative;
+    padding: 13px 15px;
     border-radius: var(--radius-md);
     background: var(--bg-surface);
+    backdrop-filter: blur(16px) saturate(145%);
+    -webkit-backdrop-filter: blur(16px) saturate(145%);
     border: 1px solid var(--border-subtle);
-    transition: border-color 180ms var(--ease-out), transform 180ms var(--ease-spring);
+    box-shadow: var(--shadow-glass);
+    transition: border-color 180ms var(--ease-out), transform 180ms var(--ease-spring), box-shadow 180ms var(--ease-out);
   }
   .kpi-tile:hover {
     border-color: var(--border-glow);
-    transform: translateY(-1px);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-elevated);
   }
   .kpi-num {
     font-family: var(--font-mono);
@@ -296,6 +301,34 @@
     line-height: 1.55;
   }
 
+  .inline-reply-box {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-glow);
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .inline-reply-box input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(6, 10, 20, 0.48);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+  [data-theme="paper"] .inline-reply-box input {
+    background: rgba(255, 255, 255, 0.9);
+  }
+  .inline-reply-box input:focus {
+    border-color: var(--accent-ice);
+  }
+
   @media (max-width: 960px) {
     .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .two-col { grid-template-columns: 1fr; }
@@ -307,7 +340,7 @@
   }
 </style>
 </head>
-<body>
+<body class="as-theme-workshop">
   <main class="as-page">
     <div class="pg-head">
       <div>
@@ -755,10 +788,13 @@
       dshPluginStatus: null,
       watchdogStatus: null,
       turboStatus: null,
+      turboPortsSynced: false,
       fedPeers: [],
       fedTopology: null,
       fedMessages: [],
+      fedInboxMessages: null,
       selectedFedPeer: '',
+      replyOpenId: '',
     };
 
     // ── 标签页切换 ────────────────────────────────────────────────────────────
@@ -819,6 +855,16 @@
         return;
       }
 
+      const pluginSig = JSON.stringify({
+        p: plugins.map((p) => [p.id, p.name, p.version, p.status, p.enabled, p.rev, p.reloadCount, p.lastError, p.resources]),
+        open: [...state.openLogs].sort(),
+        logs: [...state.openLogs].sort().map((id) => (state.pluginLogsMap.get(id) || []).length),
+      });
+      if (listEl.dataset.renderSig === pluginSig && listEl.children.length > 0) {
+        return;
+      }
+      listEl.dataset.renderSig = pluginSig;
+
       listEl.innerHTML = plugins.map((p) => {
         const res = p.resources || {};
         const isOpen = state.openLogs.has(p.id);
@@ -868,15 +914,18 @@
         box.innerHTML = '<div class="as-muted" style="font-size:12px">暂无时光机快照，点击上方「拍摄时光机快照」即可留档。</div>';
         return;
       }
-      box.innerHTML = arr.slice(0, 8).map((s) => `
+      box.innerHTML = arr.slice(0, 8).map((s) => {
+        const pluginCnt = Array.isArray(s.plugins) ? s.plugins.length : Object.keys(s.plugins || {}).length;
+        return `
         <div class="snap-row">
           <div style="min-width:0">
-            <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-primary)">${escapeHtml(s.id)}</div>
-            <div class="as-muted" style="font-size:11px;margin-top:2px">${escapeHtml(s.reason || 'snapshot')} · ${escapeHtml(formatTime(s.at))} · ${Object.keys(s.plugins || {}).length} 插件</div>
+            <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-primary)">${escapeHtml(s.id || 'snapshot')}</div>
+            <div class="as-muted" style="font-size:11px;margin-top:2px">${escapeHtml(s.reason || 'snapshot')} · ${escapeHtml(formatTime(s.at || s.createdAt))} · ${pluginCnt} 插件</div>
           </div>
-          <button type="button" class="as-btn as-btn-sm" data-rollback="${escapeHtml(s.id)}">⏪ 回滚</button>
+          <button type="button" class="as-btn as-btn-sm" data-rollback="${escapeHtml(s.id || '')}">⏪ 回滚</button>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     // ── 渲染 Tab 2: 原生 Harness & MCP Hub & DSH 外置插件 ────────────────────
@@ -886,13 +935,19 @@
       const dshPill = document.getElementById('dsh-plugin-pill');
       const dshBody = document.getElementById('dsh-plugin-body');
       if (dsh && dsh.ok !== false) {
-        const online = dsh.online === true || dsh.mode === 'online';
+        const online = dsh.online === true || dsh.mode === 'connected' || dsh.mode === 'online';
         dshPill.className = 'as-pill ' + (online ? 'ok' : 'warn');
-        dshPill.textContent = online ? 'DSH 在线协同' : 'Standby（原生独立运行）';
+        dshPill.innerHTML = online
+          ? '<span class="as-dot ok pulse"></span>DSH 在线协同'
+          : 'Standby（原生独立运行）';
         const caps = Array.isArray(dsh.caps) && dsh.caps.length ? dsh.caps.join(', ') : '无（按需连接）';
+        const metaExtra = online
+          ? [dsh.hostId ? `hostId=${dsh.hostId}` : '', dsh.version ? `v${dsh.version}` : '', dsh.transport || ''].filter(Boolean).join(' · ')
+          : (dsh.lastOnlineAt ? `最近在线：${formatTime(dsh.lastOnlineAt)}` : '');
         dshBody.innerHTML = `
           <div>状态说明：<strong>${escapeHtml(dsh.hint || (online ? '已通过控制通道桥接 DSH 执行面' : 'DSH 未在线，AgentSoul 原生 Harness 已自动独立运行'))}</strong></div>
           <div style="margin-top:4px">对端能力：<code>${escapeHtml(caps)}</code> · 挂载工具：<code>dsh_status</code>, <code>dsh_sessions</code>, <code>dsh_dispatch</code>, <code>dsh_context_inspect</code></div>
+          ${metaExtra ? `<div class="as-muted as-mono" style="font-size:11px;margin-top:4px">${escapeHtml(metaExtra)}</div>` : ''}
         `;
       } else {
         dshPill.className = 'as-pill warn';
@@ -905,7 +960,7 @@
       const hrBody = document.getElementById('harness-runtime-body');
       const mcpBox = document.getElementById('mcp-servers-list');
       if (!hv || hv.ok === false) {
-        hrBody.textContent = '原生 Harness 运行态暂不可用';
+        hrBody.textContent = `原生 Harness 运行态暂不可用${hv?.error ? '：' + hv.error : ''}`;
         return;
       }
       const turns = Array.isArray(hv.activeTurns) ? hv.activeTurns : [];
@@ -926,31 +981,34 @@
           <span class="plugin-tag">子任务 ${subs.length}</span>
         </div>
         ${turns.length
-          ? turns.map((t) => `<div class="snap-row"><div><code>${escapeHtml(t.sessionId)}</code> · 步数 ${t.steps || 0}</div><span class="as-pill ok">running</span></div>`).join('')
+          ? turns.map((t) => `<div class="snap-row" data-pick-sid="${escapeHtml(t.sessionId || '')}" style="cursor:pointer" title="点击填入下方会话 ID"><div><code>${escapeHtml(t.sessionId || '—')}</code> · 步数 ${Number(t.steps || 0)}</div><span class="as-pill ok">running</span></div>`).join('')
           : '<div class="as-muted" style="font-size:12px">当前无进行中并行回合（可前往对话页或经 /api/turn 触发）。</div>'}
       `;
 
       if (!servers.length) {
         mcpBox.innerHTML = '<div class="as-muted" style="font-size:12px">尚未挂载外部 MCP Server，可在下方添加本地 stdio 或远程 Streamable HTTP MCP。</div>';
       } else {
-        mcpBox.innerHTML = servers.map((s) => `
+        mcpBox.innerHTML = servers.map((s) => {
+          const targetDesc = s.target || s.url || (s.command ? [s.command, ...(Array.isArray(s.args) ? s.args : [])].join(' ') : '');
+          return `
           <div class="snap-row" style="flex-direction:column;align-items:stretch;gap:6px">
             <div class="as-row" style="justify-content:space-between;gap:8px">
-              <div>
+              <div style="min-width:0">
                 <strong>${escapeHtml(s.id)}</strong>
-                <span class="as-muted" style="font-family:var(--font-mono);font-size:11px;margin-left:6px">${escapeHtml(s.transport)} · ${escapeHtml(s.target || '')}</span>
+                <span class="as-muted" style="font-family:var(--font-mono);font-size:11px;margin-left:6px">${escapeHtml(s.transport || 'unknown')}${targetDesc ? ' · ' + escapeHtml(targetDesc) : ''}</span>
               </div>
               ${statusPill(s.status)}
             </div>
             <div class="as-row" style="justify-content:space-between;gap:6px;flex-wrap:wrap">
-              <span class="as-muted" style="font-size:11.5px">已聚合工具 ${Number(s.toolCount || (s.tools && s.tools.length) || 0)} 个${s.lastError ? ' · ⚠ ' + escapeHtml(s.lastError) : ''}</span>
+              <span class="as-muted" style="font-size:11.5px">已聚合工具 ${Number(s.toolCount || (Array.isArray(s.tools) ? s.tools.length : 0) || 0)} 个${s.lastError ? ' · ⚠ ' + escapeHtml(s.lastError) : ''}</span>
               <div class="as-row" style="gap:5px">
                 <button type="button" class="as-btn as-btn-sm" data-mcp-act="reconnect" data-mcp-id="${escapeHtml(s.id)}">↻ 重连</button>
                 <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-mcp-act="remove" data-mcp-id="${escapeHtml(s.id)}" style="color:var(--status-bad)">移除</button>
               </div>
             </div>
           </div>
-        `).join('');
+        `;
+        }).join('');
       }
     }
 
@@ -966,38 +1024,61 @@
 
       if (wd && wd.ok !== false) {
         const peerObj = (wd.peers && (wd.peers.dsh || Object.values(wd.peers)[0])) || wd;
-        const st = peerObj.state || wd.state || wd.status || 'unknown';
-        const healthy = st === 'healthy' || peerObj.lastWsConnected === true;
-        const broken = st === 'circuit-open' || st === 'unhealthy' || st === 'down';
-        kpiDc.textContent = healthy ? '双核健康' : (broken ? '熔断/离线' : String(st));
-        kpiDc.className = 'kpi-num ' + (healthy ? 'ok' : (broken ? 'bad' : 'warn'));
-        badgeDc.textContent = healthy ? 'OK' : String(st).slice(0, 6);
+        const rawSt = String(peerObj.state || wd.state || wd.status || 'unknown');
+        const totalProbes = Number(peerObj.totalProbes || 0);
+        const wsLive = peerObj.lastWsConnected === true;
+        const neverProbed = totalProbes === 0 && !wsLive && !peerObj.lastProbeAt;
+        const healthy = !neverProbed && (wsLive || (rawSt === 'healthy' && Number(peerObj.consecutiveFailures || 0) === 0));
+        const broken = rawSt === 'circuit-open' || rawSt === 'unhealthy' || rawSt === 'down';
+        const stLabel = neverProbed ? '待探测' : (healthy ? '双核健康' : (broken ? '熔断/离线' : rawSt));
 
-        dshNode.className = 'core-node ' + (healthy ? 'ok' : (broken ? 'bad' : 'warn'));
-        dshPill.className = 'as-pill ' + (healthy ? 'ok' : (broken ? 'bad' : 'warn'));
-        dshPill.textContent = healthy ? '在线' : String(st);
-        linkBadge.textContent = healthy ? '心跳正常 ⇄ 双核协同' : '单核自治中（Soul 独立运行）';
-        linkBadge.style.color = healthy ? 'var(--status-ok)' : 'var(--status-warn)';
+        kpiDc.textContent = stLabel;
+        kpiDc.className = 'kpi-num ' + (healthy ? 'ok' : (broken ? 'bad' : (neverProbed ? 'ice' : 'warn')));
+        badgeDc.textContent = healthy ? 'OK' : (neverProbed ? '待测' : rawSt.slice(0, 6));
+
+        dshNode.className = 'core-node ' + (healthy ? 'ok' : (broken ? 'bad' : (neverProbed ? '' : 'warn')));
+        dshPill.className = 'as-pill ' + (healthy ? 'ok' : (broken ? 'bad' : (neverProbed ? 'installed' : 'warn')));
+        dshPill.innerHTML = healthy
+          ? '<span class="as-dot ok pulse"></span>在线'
+          : escapeHtml(neverProbed ? '尚未探测' : rawSt);
+        linkBadge.textContent = healthy
+          ? '心跳正常 ⇄ 双核协同'
+          : (neverProbed ? '等待首次探活（Soul 独立运行中）' : '单核自治中（Soul 独立运行）');
+        linkBadge.style.color = healthy ? 'var(--status-ok)' : (neverProbed ? 'var(--accent-ice)' : 'var(--status-warn)');
 
         const proposals = Array.isArray(wd.recentProposals) ? wd.recentProposals : (Array.isArray(wd.proposals) ? wd.proposals : []);
         const attemptsInWin = Number(peerObj.healsInWindow ?? 0);
         const maxAttempts = Number(peerObj.maxHealsInWindow ?? 3);
+        const rb = peerObj.rollback && typeof peerObj.rollback === 'object' ? peerObj.rollback : null;
+
         wdEl.innerHTML = `
           <div class="plugin-tags" style="margin-bottom:10px">
-            <span class="plugin-tag">当前态 ${escapeHtml(st)}</span>
+            <span class="plugin-tag">当前态 ${escapeHtml(neverProbed ? 'idle (待探测)' : rawSt)}</span>
+            <span class="plugin-tag">WS 控制通道 ${wsLive ? '已连接' : '未连接'}</span>
             <span class="plugin-tag">自动拉回 ${peerObj.autoHeal ? '已开启' : '默认关闭（安全）'}</span>
             <span class="plugin-tag">连续失联 ${Number(peerObj.consecutiveFailures || 0)} 次</span>
             <span class="plugin-tag">10m 重启计数 ${attemptsInWin} / ${maxAttempts}</span>
             <span class="plugin-tag">策略 ${escapeHtml(wd.hostMutationPolicy || 'read-only-proposal')}</span>
           </div>
-          ${peerObj.lastProbeAt ? `<div class="as-muted" style="font-size:11.5px;margin-bottom:8px">最近探测：${escapeHtml(formatTime(peerObj.lastProbeAt))}${peerObj.lastError ? ' · ' + escapeHtml(peerObj.lastError) : ''}</div>` : ''}
+          ${peerObj.lastProbeAt ? `<div class="as-muted" style="font-size:11.5px;margin-bottom:8px">最近探测：${escapeHtml(formatTime(peerObj.lastProbeAt))}${peerObj.lastLatencyMs != null ? ` · ${peerObj.lastLatencyMs}ms` : ''}${peerObj.lastError ? ' · ' + escapeHtml(peerObj.lastError) : ''}</div>` : '<div class="as-muted" style="font-size:11.5px;margin-bottom:8px">尚未执行探活，可点击上方「🩺 立即探测」执行真实对端心跳检查。</div>'}
+          ${rb && rb.available ? `<div class="as-muted" style="font-size:11.5px;margin-bottom:8px">可用原子指针回滚：当前 <code>${escapeHtml(rb.currentVersion || '—')}</code> → 推荐上一健康版 <code>${escapeHtml(rb.recommendedPrevious || '—')}</code></div>` : ''}
           ${proposals.length
-            ? `<div style="margin-top:8px"><strong>人工审批补丁提案 (${proposals.length})：</strong>${proposals.slice(-3).reverse().map((pr) => `<div class="msg-row" style="margin-top:6px"><div class="msg-head"><span>${escapeHtml(pr.title || pr.id || '修复提案')}</span><span class="as-pill warn">待人工审批</span></div><div class="msg-body">${escapeHtml(pr.summary || pr.reason || '')}</div></div>`).join('')}</div>`
+            ? `<div style="margin-top:8px"><strong>人工审批补丁提案 (${proposals.length})：</strong>${proposals.slice(-3).reverse().map((pr) => {
+                const pp = (pr && pr.patchProposal && typeof pr.patchProposal === 'object') ? pr.patchProposal : pr;
+                const title = pp?.title || pp?.anomaly || pr?.reportId || pr?.id || '只读修复提案';
+                const desc = pp?.reason || pp?.summary || pr?.reason || '';
+                const suggs = Array.isArray(pp?.suggestedChanges) ? pp.suggestedChanges.map((x) => x?.summary).filter(Boolean).join('；') : '';
+                return `<div class="msg-row" style="margin-top:6px"><div class="msg-head"><span>${escapeHtml(title)}</span><span class="as-pill warn">待人工审批</span></div><div class="msg-body">${escapeHtml(desc || '已生成诊断报告等待人工确认')}${suggs ? '\n建议：' + escapeHtml(suggs) : ''}</div></div>`;
+              }).join('')}</div>`
             : '<div class="as-muted" style="font-size:12px">暂无异常修复提案，系统处于平稳态。</div>'}
         `;
       } else {
         kpiDc.textContent = '待机';
+        kpiDc.className = 'kpi-num';
         badgeDc.textContent = '—';
+        dshNode.className = 'core-node';
+        dshPill.className = 'as-pill';
+        dshPill.textContent = '未激活';
         wdEl.textContent = '双核看护插件暂未返回读数（可在插件工坊启用 peer-watchdog）。';
       }
 
@@ -1008,9 +1089,16 @@
       const kpiTb = document.getElementById('kpi-turbo-state');
 
       if (tb && tb.ok !== false) {
+        if (!state.turboPortsSynced) {
+          state.turboPortsSynced = true;
+          if (tb.listenPort) document.getElementById('tb-listen-port').value = String(tb.listenPort);
+          if (tb.upstreamPort) document.getElementById('tb-upstream-port').value = String(tb.upstreamPort);
+        }
         const running = Boolean(tb.running || tb.active);
         tbPill.className = 'as-pill ' + (running ? 'ok' : '');
-        tbPill.textContent = running ? '极速代理运行中' : (tb.kernelReady === false ? 'Rust 内核未就绪' : '待命');
+        tbPill.innerHTML = running
+          ? '<span class="as-dot ok pulse"></span>极速代理运行中'
+          : (tb.kernelReady === false ? 'Rust 内核未就绪' : '待命');
         kpiTb.textContent = running ? `:${tb.listenPort || tb.port || '—'}` : '待命';
         kpiTb.className = 'kpi-num ' + (running ? 'ok' : '');
 
@@ -1021,7 +1109,7 @@
         const coldServed = Number(tb.coldStartServed ?? tb.coldStartTakeovers ?? 0);
         tbMet.innerHTML = `
           <div class="plugin-tags" style="margin-bottom:8px">
-            <span class="plugin-tag">内核 ${tb.kernelReady === false ? '离线' : 'Rust Native v0.3'}</span>
+            <span class="plugin-tag">内核 ${tb.kernelReady === false ? '离线' : ('Rust Native v' + escapeHtml(tb.kernelVersion || '0.4.0'))}</span>
             <span class="plugin-tag">代理入口 ${running ? escapeHtml(tb.proxyUrl || ('http://127.0.0.1:' + (tb.listenPort || tb.port))) : '未监听'}</span>
             <span class="plugin-tag">上游 ${escapeHtml(tb.upstreamUrl || ('http://127.0.0.1:' + (tb.upstreamPort || 3080)))}</span>
             <span class="plugin-tag">缓存命中率 ${hitRate}</span>
@@ -1125,19 +1213,27 @@
       document.getElementById('fed-stats-pill').textContent = `${peers.length} 节点 · ${onlineCount} 在线`;
 
       const list = state.selectedFedPeer
-        ? state.fedMessages.filter((m) => m.toPeer === state.selectedFedPeer || m.fromPeer === state.selectedFedPeer)
+        ? (Array.isArray(state.fedInboxMessages)
+            ? state.fedInboxMessages
+            : state.fedMessages.filter((m) => m.toPeer === state.selectedFedPeer || m.fromPeer === state.selectedFedPeer))
         : state.fedMessages;
 
       if (!list.length) {
-        box.innerHTML = '<div class="as-muted" style="font-size:12px">暂无跨平台协作消息，可在右侧发送一条试一下。</div>';
+        box.innerHTML = state.selectedFedPeer
+          ? `<div class="as-muted" style="font-size:12px">节点 <code>${escapeHtml(state.selectedFedPeer)}</code> 信箱暂无消息，可在右侧发信测试跨平台协作。</div>`
+          : '<div class="as-muted" style="font-size:12px">暂无跨平台协作消息，可在右侧发送一条试一下。</div>';
         return;
       }
 
-      box.innerHTML = list.slice(0, 20).map((m) => `
+      box.innerHTML = list.slice(0, 20).map((m) => {
+        const msgId = String(m.id || '');
+        const ackPeer = (m.toPeer === 'broadcast' && state.selectedFedPeer) ? state.selectedFedPeer : (m.toPeer || '');
+        const replyOpen = state.replyOpenId && state.replyOpenId === msgId;
+        return `
         <div class="msg-row">
           <div class="msg-head">
             <div>
-              <strong>${escapeHtml(m.fromPeer)}</strong> → <strong>${escapeHtml(m.toPeer)}</strong>
+              <strong>${escapeHtml(m.fromPeer || 'unknown')}</strong> → <strong>${escapeHtml(m.toPeer || 'unknown')}</strong>
               <span class="plugin-tag" style="margin-left:5px">${escapeHtml(m.kind || 'message')}</span>
               <span class="plugin-tag">${escapeHtml(m.status || 'queued')}</span>
               ${m.redacted ? '<span class="plugin-tag" style="color:var(--status-warn)">已脱敏</span>' : ''}
@@ -1147,11 +1243,33 @@
           ${m.title ? `<div style="font-weight:600;font-size:13px;margin-top:5px">${escapeHtml(m.title)}</div>` : ''}
           <div class="msg-body">${escapeHtml(m.body || '')}</div>
           <div class="as-row" style="gap:6px;margin-top:8px">
-            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-fed-ack="${escapeHtml(m.id)}" data-fed-peer="${escapeHtml(m.toPeer)}">✓ 签收</button>
-            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-fed-reply="${escapeHtml(m.id)}" data-fed-peer="${escapeHtml(m.toPeer)}">↩ 原路回复</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-fed-ack="${escapeHtml(msgId)}" data-fed-peer="${escapeHtml(ackPeer)}">✓ 签收</button>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-fed-reply-toggle="${escapeHtml(msgId)}">↩ ${replyOpen ? '取消回复' : '原路回复'}</button>
           </div>
+          ${replyOpen ? `
+            <div class="inline-reply-box">
+              <input type="text" data-reply-input="${escapeHtml(msgId)}" placeholder="输入原路回复内容…" value="已收到，正在处理 ✦">
+              <button type="button" class="as-btn as-btn-primary as-btn-sm" data-fed-reply-send="${escapeHtml(msgId)}" data-fed-peer="${escapeHtml(ackPeer)}">发送</button>
+            </div>
+          ` : ''}
         </div>
-      `).join('');
+      `;
+      }).join('');
+    }
+
+    async function loadSelectedPeerInbox() {
+      if (!state.selectedFedPeer) {
+        state.fedInboxMessages = null;
+        renderFederationMessages();
+        return;
+      }
+      const r = await apiGet('/api/federation/inbox?peer=' + encodeURIComponent(state.selectedFedPeer) + '&unreadOnly=false&limit=25');
+      if (r && r.ok !== false && Array.isArray(r.messages)) {
+        state.fedInboxMessages = r.messages;
+      } else {
+        state.fedInboxMessages = null;
+      }
+      renderFederationMessages();
     }
 
     // ── 数据拉取 ──────────────────────────────────────────────────────────────
@@ -1166,6 +1284,7 @@
         apiGet('/api/federation/peers').then((r) => { if (r && Array.isArray(r.peers)) { state.fedPeers = r.peers; renderFederationSvg(); renderFederationMessages(); } }),
         apiGet('/api/federation/topology').then((r) => { if (r && r.ok !== false) { state.fedTopology = r; renderFederationSvg(); } }),
         apiGet('/api/federation/messages?limit=40').then((r) => { if (r && Array.isArray(r.messages)) { state.fedMessages = r.messages; renderFederationMessages(); } }),
+        state.selectedFedPeer ? loadSelectedPeerInbox() : Promise.resolve(),
       ]);
     }
 
@@ -1189,6 +1308,9 @@
         }
         state.openLogs.add(id);
         const r = await apiGet('/api/plugins/' + encodeURIComponent(id) + '/logs');
+        if (r && r.ok === false) {
+          toast(`读取插件 ${id} 日志失败：${r.error || '未知错误'}`, 'warn');
+        }
         state.pluginLogsMap.set(id, (r && Array.isArray(r.logs)) ? r.logs : []);
         renderPlugins();
         return;
@@ -1198,24 +1320,35 @@
       btn.disabled = false;
       if (r && r.ok) {
         toast(`插件 ${id} ${act} 成功`, 'ok');
+        if (state.openLogs.has(id)) {
+          const lr = await apiGet('/api/plugins/' + encodeURIComponent(id) + '/logs');
+          state.pluginLogsMap.set(id, (lr && Array.isArray(lr.logs)) ? lr.logs : []);
+        }
         await refreshAll();
       } else {
         toast(`插件 ${id} ${act} 失败：${r?.error || '未知错误'}`, 'bad');
       }
     });
 
-    document.getElementById('btn-discover-plugins').addEventListener('click', async () => {
+    document.getElementById('btn-discover-plugins').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/plugins/discover', {});
+      btn.disabled = false;
       if (r && r.ok) {
-        toast(`扫描完成：发现 ${r.discovered?.length || 0} 个用户插件`, 'ok');
+        const cnt = Array.isArray(r.discovered) ? r.discovered.length : Number(r.discovered || r.found || 0);
+        toast(`扫描完成：发现 ${cnt} 个用户插件`, 'ok');
         await refreshAll();
       } else {
         toast(`扫描失败：${r?.error || '未知错误'}`, 'bad');
       }
     });
 
-    document.getElementById('btn-take-snapshot').addEventListener('click', async () => {
+    document.getElementById('btn-take-snapshot').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/plugins/snapshots', { reason: 'ui-manual' });
+      btn.disabled = false;
       if (r && r.ok) {
         toast('已拍摄灵魂时光机快照 ✦', 'ok');
         await refreshAll();
@@ -1257,13 +1390,23 @@
       }
     });
 
-    // Harness Steer / Abort
-    document.getElementById('btn-harness-steer').addEventListener('click', async () => {
+    // Harness Steer / Abort + 点击活跃回合自动填充 sessionId
+    document.getElementById('harness-runtime-body').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-pick-sid]');
+      if (!row || !row.dataset.pickSid) return;
+      document.getElementById('hr-sid').value = row.dataset.pickSid;
+      toast(`已填入会话 ID：${row.dataset.pickSid}`, 'info', 1600);
+    });
+
+    document.getElementById('btn-harness-steer').addEventListener('click', async (e) => {
       const sessionId = document.getElementById('hr-sid').value.trim();
       const text = document.getElementById('hr-steer-text').value.trim();
       if (!sessionId || !text) return toast('请填写会话 ID 和纠偏指令', 'warn');
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/harness/steer', { sessionId, text });
-      if (r && r.ok) {
+      btn.disabled = false;
+      if (r && r.ok !== false) {
         toast('Steer 纠偏指令已入队', 'ok');
         document.getElementById('hr-steer-text').value = '';
         await refreshAll();
@@ -1272,15 +1415,18 @@
       }
     });
 
-    document.getElementById('btn-harness-abort').addEventListener('click', async () => {
+    document.getElementById('btn-harness-abort').addEventListener('click', async (e) => {
       const sessionId = document.getElementById('hr-sid').value.trim();
       if (!sessionId) return toast('请填写要中止的会话 ID', 'warn');
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/harness/abort', { sessionId, reason: 'ui-manual-abort' });
-      if (r && r.ok) {
+      btn.disabled = false;
+      if (r && r.ok && r.aborted !== false) {
         toast('已发送 Abort 中止信号', 'warn');
         await refreshAll();
       } else {
-        toast(`Abort 失败：${r?.error || '无活跃回合'}`, 'bad');
+        toast(`Abort 未执行：${r?.error || r?.reason || '该会话当前无活跃回合'}`, 'warn');
       }
     });
 
@@ -1298,15 +1444,22 @@
       const body = { id, transport, connect: true };
       if (transport === 'http') {
         body.url = document.getElementById('mcp-url').value.trim();
+        if (!body.url) return toast('请填写 HTTP MCP 端点 URL', 'warn');
       } else {
         const parts = document.getElementById('mcp-cmd').value.trim().split(/\s+/).filter(Boolean);
         body.command = parts[0] || '';
         body.args = parts.slice(1);
+        if (!body.command) return toast('请填写 stdio MCP 启动命令', 'warn');
       }
+      const subBtn = e.target.querySelector('button[type="submit"]');
+      if (subBtn) subBtn.disabled = true;
       const r = await apiPost('/api/harness/mcp-servers', body);
+      if (subBtn) subBtn.disabled = false;
       if (r && r.ok) {
         toast(`MCP Server ${id} 已挂载`, 'ok');
         e.target.reset();
+        document.getElementById('mcp-url-wrap').hidden = false;
+        document.getElementById('mcp-cmd-wrap').hidden = true;
         await refreshAll();
       } else {
         toast(`挂载失败：${r?.error || '未知错误'}`, 'bad');
@@ -1318,12 +1471,14 @@
       if (!btn) return;
       const act = btn.dataset.mcpAct;
       const id = btn.dataset.mcpId;
+      btn.disabled = true;
       let r;
       if (act === 'remove') {
         r = await apiDelete('/api/harness/mcp-servers/' + encodeURIComponent(id));
       } else {
         r = await apiPost('/api/harness/mcp-servers/' + encodeURIComponent(id) + '/reconnect', {});
       }
+      btn.disabled = false;
       if (r && r.ok) {
         toast(`MCP Server ${id} ${act === 'remove' ? '已移除' : '已重连'}`, 'ok');
         await refreshAll();
@@ -1333,30 +1488,42 @@
     });
 
     // Dual-Core Watchdog & Rust DSH Turbo Proxy
-    document.getElementById('btn-wd-probe').addEventListener('click', async () => {
+    document.getElementById('btn-wd-probe').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/p/watchdog/probe', {});
+      btn.disabled = false;
       if (r && r.ok !== false) {
-        toast('双核探测完成', 'ok');
+        const resMap = r.results && typeof r.results === 'object' ? Object.values(r.results)[0] : r;
+        const okFlag = resMap && resMap.ok === true;
+        toast(okFlag ? `双核探测正常（${resMap.latencyMs ?? '—'}ms）` : `探测完成：对端未在线（${resMap?.lastError || resMap?.state || 'degraded'}）`, okFlag ? 'ok' : 'warn');
         await refreshAll();
       } else {
         toast(`探测失败：${r?.error || '看护插件未激活'}`, 'bad');
       }
     });
 
-    document.getElementById('btn-wd-heal').addEventListener('click', async () => {
+    document.getElementById('btn-wd-heal').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/p/watchdog/heal', { force: false });
+      btn.disabled = false;
       if (r && r.ok) {
-        toast('已执行双核自愈动作', 'ok');
+        toast('已执行双核自愈拉回动作', 'ok');
         await refreshAll();
       } else {
-        toast(`自愈未执行：${r?.error || r?.reason || '当前无需或未配置白名单拉起'}`, 'warn');
+        toast(`自愈未执行：${r?.error || r?.reason || r?.code || '当前无需或未配置白名单拉起'}`, 'warn');
+        await refreshAll();
       }
     });
 
-    document.getElementById('btn-turbo-start').addEventListener('click', async () => {
+    document.getElementById('btn-turbo-start').addEventListener('click', async (e) => {
       const listenPort = Number(document.getElementById('tb-listen-port').value) || 3081;
       const upstreamPort = Number(document.getElementById('tb-upstream-port').value) || 3080;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/dsh-turbo/start', { listenPort, upstreamPort });
+      btn.disabled = false;
       if (r && r.ok) {
         toast(`Rust 极速代理已启动 → 127.0.0.1:${r.listenPort || listenPort}`, 'ok');
         await refreshAll();
@@ -1365,8 +1532,11 @@
       }
     });
 
-    document.getElementById('btn-turbo-stop').addEventListener('click', async () => {
+    document.getElementById('btn-turbo-stop').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/dsh-turbo/stop', {});
+      btn.disabled = false;
       if (r && r.ok) {
         toast('Rust 极速代理已停止', 'info');
         await refreshAll();
@@ -1375,8 +1545,11 @@
       }
     });
 
-    document.getElementById('btn-turbo-purge').addEventListener('click', async () => {
+    document.getElementById('btn-turbo-purge').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
       const r = await apiPost('/api/dsh-turbo/purge', {});
+      btn.disabled = false;
       if (r && r.ok) {
         toast('静态资源 LRU 缓存已清空', 'ok');
         await refreshAll();
@@ -1385,16 +1558,22 @@
       }
     });
 
-    document.getElementById('btn-turbo-probe').addEventListener('click', async () => {
+    document.getElementById('btn-turbo-probe').addEventListener('click', async (e) => {
       const upstreamPort = Number(document.getElementById('tb-upstream-port').value) || 3080;
       const out = document.getElementById('turbo-probe-out');
+      const btn = e.currentTarget;
+      btn.disabled = true;
       out.textContent = '正在执行 Rust 原生 Tokio 探针…';
       const r = await apiPost('/api/dsh-turbo/peer-probe', { url: 'http://127.0.0.1:' + upstreamPort + '/' });
+      btn.disabled = false;
       if (r && r.ok !== false) {
         const p = (r.peer && typeof r.peer === 'object') ? r.peer : r;
-        out.textContent = `Rust PeerProbe → online=${Boolean(p.online ?? p.reachable)} · status=${p.statusCode ?? p.status ?? '—'} · latency=${p.latencyMs ?? p.latency_ms ?? '—'}ms · circuitOpen=${Boolean(p.circuitOpen)}`;
+        const online = Boolean(p.online ?? p.reachable);
+        out.textContent = `Rust PeerProbe → online=${online} · status=${p.statusCode ?? p.status ?? '—'} · latency=${p.latencyMs ?? p.latency_ms ?? '—'}ms · circuitOpen=${Boolean(p.circuitOpen)}`;
+        toast(online ? `Rust 探活成功 (${p.latencyMs ?? p.latency_ms ?? '—'}ms)` : 'Rust 探活完成：目标端口暂未响应', online ? 'ok' : 'warn');
       } else {
         out.textContent = `探针失败：${r?.error || '不可用'}`;
+        toast(`Rust 探活失败：${r?.error || '不可用'}`, 'bad');
       }
     });
 
@@ -1403,17 +1582,22 @@
       const g = e.target.closest('g[data-peer]');
       if (!g) return;
       state.selectedFedPeer = g.dataset.peer || '';
+      state.replyOpenId = '';
       renderFederationSvg();
-      renderFederationMessages();
+      loadSelectedPeerInbox();
     });
 
     document.getElementById('fed-filter-peer').addEventListener('change', (e) => {
       state.selectedFedPeer = e.target.value;
+      state.replyOpenId = '';
       renderFederationSvg();
-      renderFederationMessages();
+      loadSelectedPeerInbox();
     });
 
-    document.getElementById('btn-fed-refresh').addEventListener('click', () => refreshAll());
+    document.getElementById('btn-fed-refresh').addEventListener('click', async () => {
+      await refreshAll();
+      toast('已刷新跨平台联邦星图与信箱', 'info', 1800);
+    });
 
     document.getElementById('form-fed-send').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1425,7 +1609,11 @@
         title: document.getElementById('fed-title').value.trim(),
         body: document.getElementById('fed-body').value.trim(),
       };
+      if (!payload.body) return toast('请填写消息正文', 'warn');
+      const subBtn = e.target.querySelector('button[type="submit"]');
+      if (subBtn) subBtn.disabled = true;
       const r = await apiPost('/api/federation/send', payload);
+      if (subBtn) subBtn.disabled = false;
       if (r && r.ok) {
         toast(`🦋 已投递至 ${payload.toPeer}（方式：${r.delivery || 'inbox'}）`, 'ok');
         document.getElementById('fed-title').value = '';
@@ -1439,34 +1627,63 @@
     document.getElementById('fed-messages-list').addEventListener('click', async (e) => {
       const ackBtn = e.target.closest('button[data-fed-ack]');
       if (ackBtn) {
+        ackBtn.disabled = true;
         const r = await apiPost('/api/federation/ack', {
           peer: ackBtn.dataset.fedPeer,
           messageId: ackBtn.dataset.fedAck,
         });
+        ackBtn.disabled = false;
         if (r && r.ok) {
           toast('已签收消息', 'ok');
           await refreshAll();
         } else {
-          toast(`签收失败：${r?.error || '未知错误'}`, 'bad');
+          toast(`签收失败：${r?.error || r?.code || '未知错误'}`, 'bad');
         }
         return;
       }
-      const repBtn = e.target.closest('button[data-fed-reply]');
-      if (repBtn) {
-        const text = window.prompt('输入要原路回复的内容：', '已收到，正在处理 ✦');
-        if (!text) return;
+      const toggleBtn = e.target.closest('button[data-fed-reply-toggle]');
+      if (toggleBtn) {
+        const mid = toggleBtn.dataset.fedReplyToggle || '';
+        state.replyOpenId = state.replyOpenId === mid ? '' : mid;
+        renderFederationMessages();
+        if (state.replyOpenId) {
+          const inp = document.querySelector(`input[data-reply-input="${CSS.escape(state.replyOpenId)}"]`);
+          if (inp) { inp.focus(); inp.select(); }
+        }
+        return;
+      }
+      const sendBtn = e.target.closest('button[data-fed-reply-send]');
+      if (sendBtn) {
+        const mid = sendBtn.dataset.fedReplySend || '';
+        const peer = sendBtn.dataset.fedPeer || '';
+        const inp = document.querySelector(`input[data-reply-input="${CSS.escape(mid)}"]`);
+        const text = inp ? inp.value.trim() : '';
+        if (!text) return toast('请输入要原路回复的内容', 'warn');
+        sendBtn.disabled = true;
         const r = await apiPost('/api/federation/reply', {
-          messageId: repBtn.dataset.fedReply,
-          fromPeer: repBtn.dataset.fedPeer,
+          messageId: mid,
+          fromPeer: peer || state.selectedFedPeer || 'agent-soul',
           body: text,
         });
+        sendBtn.disabled = false;
         if (r && r.ok) {
+          state.replyOpenId = '';
           toast('回复已沿原链路路由返回', 'ok');
           await refreshAll();
         } else {
-          toast(`回复失败：${r?.error || '未知错误'}`, 'bad');
+          toast(`回复失败：${r?.error || r?.code || '未知错误'}`, 'bad');
         }
       }
+    });
+
+    document.getElementById('fed-messages-list').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      const inp = e.target.closest('input[data-reply-input]');
+      if (!inp) return;
+      e.preventDefault();
+      const mid = inp.dataset.replyInput || '';
+      const sendBtn = document.querySelector(`button[data-fed-reply-send="${CSS.escape(mid)}"]`);
+      if (sendBtn) sendBtn.click();
     });
 
     const poller = createPoller(refreshAll, 12000, { immediate: true, pauseOnHidden: true });

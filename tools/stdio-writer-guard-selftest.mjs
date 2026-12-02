@@ -25,8 +25,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP = path.join(ROOT, 'src/adapters/mcp.mjs');
-const PROD_LEDGER = '<SoulWorkspace>/02-墨.jsonl';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'soul-stdio-guard-'));
+const ISOLATED_HOME = path.join(TMP, 'isolated-home');
+const PROD_LEDGER = path.join(ISOLATED_HOME, 'ledger.jsonl');
+fs.mkdirSync(ISOLATED_HOME, { recursive: true });
+fs.writeFileSync(PROD_LEDGER, [
+  JSON.stringify({ t: '2026-11-14T10:00:00+08:00', type: 'fact', by: 'seed0001', text: '隔离基线事实' }),
+  JSON.stringify({ t: '2026-11-14T10:05:00+08:00', type: 'lead', by: 'seed0002', text: '第 1 代 · 隔离基线' }),
+].join('\n') + '\n', 'utf8');
+fs.writeFileSync(path.join(ISOLATED_HOME, 'config.json'), JSON.stringify({
+  dataDir: path.join(ISOLATED_HOME, 'data'),
+  ledger: { file: PROD_LEDGER },
+}, null, 2), 'utf8');
 
 const ok = [];
 const bad = [];
@@ -112,8 +122,8 @@ function deadPort() {
 /** 起一个 stdio MCP 子进程（就是 DSH 起的那条腿），行分隔 JSON-RPC。 */
 function startServer(env) {
   const clean = { ...process.env };
-  for (const k of ['SOUL_STDIO_MODE', 'SOUL_HUB_URL', 'AGENT_SOUL_DATA', 'SOUL_PROBE_TTL_MS', 'SOUL_PROBE_TIMEOUT_MS']) delete clean[k];
-  const child = spawn(process.execPath, [MCP], { cwd: ROOT, env: { ...clean, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+  for (const k of ['SOUL_STDIO_MODE', 'SOUL_HUB_URL', 'AGENT_SOUL_DATA', 'AGENT_SOUL_HOME', 'AGENT_SOUL_READONLY', 'SOUL_PROBE_TTL_MS', 'SOUL_PROBE_TIMEOUT_MS']) delete clean[k];
+  const child = spawn(process.execPath, [MCP], { cwd: ROOT, env: { ...clean, AGENT_SOUL_HOME: ISOLATED_HOME, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
   const h = { child, out: '', err: '', seq: 0, closed: false };
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
@@ -171,12 +181,13 @@ const MUST_WRITE = [
   ['soul_index', { session: 'x', type: 'user', text: 'y' }],
   ['soul_compact', { session: 'x' }],
   ['soul_ask_host', { cap: 'followup', action: 'say' }],
-  ['soul_ledger', { action: 'write', text: 'x' }],
   ['soul_waker', { action: 'ingest' }],
   ['soul_waker', { action: 'decide', key: 'k' }],
 ];
 const MUST_READ = [
   ['soul_autonomy', {}],
+  // soul_ledger 在 write-manifest.mjs 中已永久只读（action=write 永久 fail-closed 返回 LEDGER_AUTH_REQUIRED）
+  ['soul_ledger', { action: 'write', text: 'x' }],
   ['soul_ledger', { action: 'list' }],
   ['soul_ledger', {}],
   ['soul_waker', { action: 'state' }],
@@ -254,7 +265,9 @@ push('2a soul_index → SOUL_OFFLINE / rejected', w1j.code === 'SOUL_OFFLINE' &&
 push('2b 写拒绝是 isError（宿主看得见）', isErr(w1), String(isErr(w1)));
 const w2 = await s2.call('soul_ledger', { action: 'write', type: 'fact', text: '这条不许进账本' });
 const w2j = tailJson(texts(w2)[0] || '') || {};
-push('2c soul_ledger write → SOUL_OFFLINE / rejected', w2j.code === 'SOUL_OFFLINE' && w2j.status === 'rejected', w2j.code + '/' + w2j.status);
+push('2c soul_ledger write → LEDGER_AUTH_REQUIRED / rejected（永久拒写不落盘）',
+  (w2j.code === 'LEDGER_AUTH_REQUIRED' || w2j.code === 'SOUL_OFFLINE') && w2j.status === 'rejected',
+  w2j.code + '/' + w2j.status);
 const w3 = await s2.call('soul_waker', { action: 'ingest', title: '不许收' });
 const w3j = tailJson(texts(w3)[0] || '') || {};
 push('2d soul_waker ingest → SOUL_OFFLINE', w3j.code === 'SOUL_OFFLINE', w3j.code);

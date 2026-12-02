@@ -1,0 +1,839 @@
+/**
+ * ECHO 真实派生索引检索 + 图记忆 HMM 临时权重 HTTP 处理器。
+ *
+ * 彻底解决「拿 /api/search 帧库冒充 ECHO 统一库」的检索断层：
+ *   GET  /api/echo/search      真实调用 metaStore.echoSearch()（echo_words_fts / echo_summaries_fts）
+ *   GET  /api/echo/graph       真实调用 echoGraphSearch()（叠加可选 HMM 会话临时权重）
+ *   GET  /api/echo/open        真实调用 metaStore.echoOpen() 回取一手原文与上下相邻词句上下文
+ *   GET  /api/echo/hmm/state   只读查看当前或全部会话的 HMM 临时权重场与 Top-1 推送溯源
+ *   POST /api/echo/hmm/observe （需鉴权）推进一轮会话图记忆临时权重计算，达标时返回 Top-1 推送
+ *   POST /api/echo/hmm/ack     （需鉴权）显式采纳确认某条推送记忆（写入 gn.calls + 1）
+ *   POST /api/echo/hmm/reset   （需鉴权）立即清空/回收指定会话临时权重
+ *
+ * 铁律：
+ *   1. 默认打开 meta.sqlite / echo-graph.db 均为只读，用完即关，绝不阻塞主线程或残留文件锁；
+ *   2. 绝不向响应泄漏系统私钥或本机绝对路径；
+ *   3. 无库 / 缺表 / FTS 未对齐时诚实返回结构化降级 JSON，绝不静默退回 frame_fts 或抛 500 崩溃。
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { openMetaStore } from '../db/index.mjs';
+import { resolveMetaDbPath } from '../db/meta-path.mjs';
+import { echoGraphSearch, inspectGraphHealth, ackGraphCalls } from '../db/echo-graph.mjs';
+import { createEchoGraphHmmTracker } from '../db/echo-graph-hmm.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
+
+const MAX_BODY_BYTES = 256 * 1024;
+const DEFAULT_SNIPPET_CHARS = 280;
+const LARGE_DB_THRESHOLD_BYTES = 32 * 1024 * 1024;
+const ECHO_WORKER_TIMEOUT_MS = 8000;
+const ECHO_QUERY_WORKER_URL = new URL('../db/echo-query-worker.mjs', import.meta.url);
+
+function dbFileSize(dbPath) {
+  if (!dbPath) return 0;
+  let total = 0;
+  for (const suffix of ['', '-wal']) {
+    try {
+      const st = fs.statSync(dbPath + suffix);
+      if (st && Number.isFinite(st.size)) total += st.size;
+    } catch {}
+  }
+  return total;
+}
+
+function runEchoSearchInWorker(workerData, timeoutMs = ECHO_WORKER_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const worker = new Worker(ECHO_QUERY_WORKER_URL, { workerData, execArgv: [] });
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => {
+      try { worker.terminate(); } catch {}
+      done({
+        ok: false,
+        timeout: true,
+        code: 'ECHO_SEARCH_TIMEOUT',
+        error: '大库 ECHO 检索超过 8s 熔断上限，已安全中止（未阻塞服务）',
+      });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    worker.on('message', (msg) => {
+      done(msg || { ok: false, code: 'ECHO_SEARCH_FAILED', error: 'empty worker response' });
+    });
+    worker.on('error', (err) => {
+      done({ ok: false, code: 'ECHO_SEARCH_FAILED', error: sanitizeErrorText(err) });
+    });
+    worker.on('exit', (code) => {
+      if (!settled) {
+        done({ ok: false, code: 'ECHO_SEARCH_FAILED', error: 'echo query worker exited with code ' + code });
+      }
+    });
+  });
+}
+
+export const ECHO_QUERY_ROUTES = Object.freeze([
+  'GET /api/echo/search',
+  'GET /api/echo/graph',
+  'GET /api/echo/open',
+  'GET /api/echo/hmm/state',
+  'POST /api/echo/hmm/observe',
+  'POST /api/echo/hmm/ack',
+  'POST /api/echo/hmm/reset',
+]);
+
+const ECHO_QUERY_PATH_SET = new Set([
+  '/api/echo/search',
+  '/api/echo/graph',
+  '/api/echo/open',
+  '/api/echo/hmm/state',
+  '/api/echo/hmm/observe',
+  '/api/echo/hmm/ack',
+  '/api/echo/hmm/reset',
+]);
+
+let _defaultTracker = null;
+function getTracker(deps) {
+  if (deps && deps.hmmTracker) return deps.hmmTracker;
+  if (!_defaultTracker) _defaultTracker = createEchoGraphHmmTracker();
+  return _defaultTracker;
+}
+
+export function isEchoQueryPath(pathname) {
+  return ECHO_QUERY_PATH_SET.has(String(pathname || ''));
+}
+
+function sendJson(res, code, obj, isHead = false) {
+  if (!res || res.writableEnded || res.headersSent) return;
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  if (isHead || res.__isHead) res.end();
+  else res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        try { req.destroy(); } catch {}
+        reject(new Error('请求体过大（上限 256KB）'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (!total) return resolve({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return resolve(parsed);
+        reject(new Error('请求体必须是 JSON 对象'));
+      } catch {
+        reject(new Error('JSON 解析失败'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sanitizeErrorText(err) {
+  const raw = String((err && err.message) || err || 'unknown error').slice(0, 260);
+  // 屏蔽任何可能出现在底层报错里的本机盘符或用户目录路径
+  return raw
+    .replace(/[A-Za-z]:\\[^\s"',;)]+/g, '<db-path>')
+    .replace(/\/(?:Users|home)\/[^\s"',;)]+/g, '<db-path>');
+}
+
+function resolveDbPaths(deps) {
+  const d = deps || {};
+  let metaDbPath = d.metaDbPath ? path.resolve(String(d.metaDbPath)) : null;
+  if (!metaDbPath) {
+    try { metaDbPath = resolveMetaDbPath(d.config || {}); } catch { metaDbPath = null; }
+  }
+  let graphDbPath = d.graphDbPath ? path.resolve(String(d.graphDbPath)) : null;
+  if (!graphDbPath) {
+    const envGraph = String(process.env.SOUL_ECHO_GRAPH || '').trim();
+    if (envGraph) graphDbPath = path.resolve(envGraph);
+    else if (metaDbPath) graphDbPath = path.join(path.dirname(metaDbPath), 'echo-graph.db');
+  }
+  return { metaDbPath, graphDbPath };
+}
+
+function openReadonlyMeta(deps, metaDbPath) {
+  if (deps && deps.metaStore && !deps.metaStore.closed) {
+    return { store: deps.metaStore, owned: false, error: null, code: null };
+  }
+  if (!metaDbPath || !fs.existsSync(metaDbPath)) {
+    return { store: null, owned: false, code: 'ECHO_INDEX_MISSING', error: 'ECHO 索引库尚未建立（meta.sqlite 不存在）' };
+  }
+  try {
+    const store = openMetaStore({ path: metaDbPath, mode: 'readonly' });
+    return { store, owned: true, error: null, code: null };
+  } catch (e) {
+    return { store: null, owned: false, code: 'ECHO_DB_UNOPENABLE', error: sanitizeErrorText(e) };
+  }
+}
+
+function openGraphHandle(deps, graphDbPath, mode = 'readonly') {
+  if (mode === 'readonly' && deps && deps.graphDb) {
+    return { db: deps.graphDb, store: null, owned: false };
+  }
+  if (!graphDbPath || !fs.existsSync(graphDbPath)) {
+    return { db: null, store: null, owned: false };
+  }
+  try {
+    const store = openMetaStore({ path: graphDbPath, mode });
+    return { db: store.db, store, owned: true };
+  } catch {
+    return { db: null, store: null, owned: false };
+  }
+}
+
+function isReadonlyMode(deps) {
+  if (deps && typeof deps.readonly === 'boolean') return deps.readonly;
+  return readonlyEnabled();
+}
+
+function checkAuth(req, res, url, deps) {
+  if (!deps || !deps.auth || typeof deps.auth.ok !== 'function') return true;
+  if (deps.auth.ok(req, url)) return true;
+  sendJson(res, 401, {
+    ok: false,
+    code: 'AUTH_REQUIRED',
+    error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
+  });
+  return false;
+}
+
+function clampInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function parseBoolParam(raw) {
+  const s = String(raw == null ? '' : raw).trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'yes' || s === 'on';
+}
+
+function safeSourceSummary(src) {
+  if (!src || typeof src !== 'object') return null;
+  return {
+    echoSourceId: src.echoSourceId || null,
+    sourceVersion: src.sourceVersion || null,
+    namespace: src.namespace || null,
+    generation: src.generation != null ? Number(src.generation) : null,
+    state: src.state || null,
+  };
+}
+
+function hydrateGraphSnippets(metaDb, results, maxChars = 240) {
+  if (!metaDb || typeof metaDb.prepare !== 'function' || !Array.isArray(results) || results.length === 0) return results;
+  const wordsBySid = new Map();
+  const sumsBySid = new Map();
+  for (const r of results) {
+    const sid = r.echoSourceId;
+    const nid = String(r.nodeId || '');
+    if (!sid || !nid) continue;
+    if (nid.startsWith('w:')) {
+      const ord = Number(nid.slice(2));
+      if (Number.isInteger(ord) && ord >= 0) {
+        if (!wordsBySid.has(sid)) wordsBySid.set(sid, new Set());
+        wordsBySid.get(sid).add(ord);
+      }
+    } else if (nid.startsWith('s:')) {
+      const cmpId = nid.slice(2);
+      if (cmpId) {
+        if (!sumsBySid.has(sid)) sumsBySid.set(sid, new Set());
+        sumsBySid.get(sid).add(cmpId);
+      }
+    }
+  }
+
+  const snippetMap = new Map();
+  for (const [sid, ordSet] of wordsBySid) {
+    const ords = Array.from(ordSet);
+    const ph = ords.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare(
+        'SELECT word_ord, text FROM echo_words WHERE echo_source_id = ? AND word_ord IN (' + ph + ')'
+      );
+      for (const row of stmt.all.apply(stmt, [sid].concat(ords))) {
+        const txt = String(row.text || '').trim();
+        snippetMap.set(sid + '\u0000w:' + Number(row.word_ord), txt.length > maxChars ? txt.slice(0, maxChars) + '…' : txt);
+      }
+    } catch {}
+  }
+  for (const [sid, cmpSet] of sumsBySid) {
+    const cmps = Array.from(cmpSet);
+    const ph = cmps.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare(
+        'SELECT cmp_id, summary FROM echo_summaries WHERE echo_source_id = ? AND cmp_id IN (' + ph + ')'
+      );
+      for (const row of stmt.all.apply(stmt, [sid].concat(cmps))) {
+        const txt = String(row.summary || '').trim();
+        snippetMap.set(sid + '\u0000s:' + String(row.cmp_id), txt.length > maxChars ? txt.slice(0, maxChars) + '…' : txt);
+      }
+    } catch {}
+  }
+
+  return results.map((r) => {
+    const snip = snippetMap.get(r.echoSourceId + '\u0000' + r.nodeId);
+    return snip !== undefined ? Object.assign({}, r, { snippet: snip }) : Object.assign({}, r, { snippet: null });
+  });
+}
+
+function readWordNeighbors(metaDb, echoSourceId, namespace, session, seq, radius) {
+  if (!metaDb || !radius || radius <= 0) return { before: [], after: [] };
+  const mapRow = (r) => {
+    const txt = String(r.text || '');
+    return {
+      ptr: (namespace || 'log') + ':' + String(r.session) + '#seq=' + Number(r.seq),
+      wordOrd: Number(r.word_ord),
+      seq: Number(r.seq),
+      t: r.t,
+      role: r.role,
+      kind: r.kind,
+      snippet: txt.length > DEFAULT_SNIPPET_CHARS ? txt.slice(0, DEFAULT_SNIPPET_CHARS) + '…' : txt,
+    };
+  };
+  try {
+    const beforeRows = metaDb.prepare(
+      'SELECT word_ord, session, seq, t, role, kind, text FROM echo_words' +
+      ' WHERE echo_source_id = ? AND session = ? AND seq < ?' +
+      ' ORDER BY seq DESC LIMIT ?'
+    ).all(echoSourceId, session, seq, radius).reverse();
+    const afterRows = metaDb.prepare(
+      'SELECT word_ord, session, seq, t, role, kind, text FROM echo_words' +
+      ' WHERE echo_source_id = ? AND session = ? AND seq > ?' +
+      ' ORDER BY seq ASC LIMIT ?'
+    ).all(echoSourceId, session, seq, radius);
+    return {
+      before: beforeRows.map(mapRow),
+      after: afterRows.map(mapRow),
+    };
+  } catch {
+    return { before: [], after: [] };
+  }
+}
+
+export async function handleEchoQueryHttp(req, res, deps = {}) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { return false; }
+  const p = url.pathname;
+  if (!ECHO_QUERY_PATH_SET.has(p)) return false;
+
+  const method = String((req && req.method) || 'GET').toUpperCase();
+  const isHead = method === 'HEAD';
+  const isGetOrHead = method === 'GET' || isHead;
+  const t0 = Date.now();
+  const tracker = getTracker(deps);
+  const { metaDbPath, graphDbPath } = resolveDbPaths(deps);
+
+  // ── 1. GET /api/echo/search ──────────────────────────────────────────────
+  if (p === '/api/echo/search') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const q = String(url.searchParams.get('q') || '').trim();
+    if (!q) {
+      sendJson(res, 400, { ok: false, engine: 'echo-fts', code: 'INVALID_INPUT', error: '缺少检索关键词参数 q', results: [], ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const rawSurface = String(url.searchParams.get('surface') || 'both').trim().toLowerCase();
+    const surfaceMap = { both: 'all', all: 'all', words: 'words', summaries: 'summaries' };
+    if (!surfaceMap[rawSurface]) {
+      sendJson(res, 400, { ok: false, engine: 'echo-fts', code: 'INVALID_INPUT', error: "surface 仅支持 both | words | summaries", results: [], ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const surfaceForStore = surfaceMap[rawSurface];
+    const surfaceLabel = surfaceForStore === 'all' ? 'both' : surfaceForStore;
+    const limit = clampInt(url.searchParams.get('limit'), 20, 1, 100);
+    const includeNonDialogue = parseBoolParam(url.searchParams.get('includeNonDialogue'));
+    const echoSourceId = String(url.searchParams.get('echoSourceId') || '').trim() || undefined;
+    const since = String(url.searchParams.get('since') || '').trim() || undefined;
+    const until = String(url.searchParams.get('until') || '').trim() || undefined;
+
+    // 大库（>=32MB）直接卸载独立只读 Worker + 快速 docsize 对齐核验 + 8s 熔断，主线程 0ms 阻塞
+    const useWorker = !(deps && deps.metaStore && !deps.metaStore.closed)
+      && metaDbPath
+      && fs.existsSync(metaDbPath)
+      && dbFileSize(metaDbPath) >= LARGE_DB_THRESHOLD_BYTES;
+
+    if (useWorker) {
+      const wr = await runEchoSearchInWorker({
+        dbPath: metaDbPath,
+        q,
+        surface: surfaceForStore,
+        limit,
+        includeNonDialogue,
+        echoSourceId: echoSourceId || null,
+        since: since || null,
+        until: until || null,
+      });
+      if (wr && wr.ok) {
+        sendJson(res, 200, {
+          ok: true,
+          engine: 'echo-fts',
+          query: wr.query,
+          surface: surfaceLabel,
+          scanPath: wr.scanPath,
+          matchMode: wr.matchMode,
+          exhausted: wr.exhausted,
+          aligned: Boolean(wr.aligned),
+          counts: wr.counts,
+          results: wr.results || [],
+          workerOffloaded: true,
+          ms: Date.now() - t0,
+        }, isHead);
+        return true;
+      }
+      const code = (wr && wr.code) || 'ECHO_SEARCH_FAILED';
+      const status = code === 'INVALID_INPUT'
+        ? 400
+        : (code === 'ECHO_SOURCE_NOT_FOUND' ? 404 : 503);
+      const hint = wr && wr.timeout
+        ? '单字或极宽泛扫描在十余 GB 超大库中耗时较长，建议输入 2 字及以上关键词或切换「ECHO 图记忆联想」'
+        : (code === 'ECHO_INDEX_STALE'
+          ? 'ECHO 派生索引与 FTS 计数未对齐，已拒绝返回不完整结果（请重新同步或修复索引）'
+          : '请检查查询参数或索引状态');
+      sendJson(res, status, {
+        ok: false,
+        engine: 'echo-fts',
+        degraded: status === 503,
+        timeout: Boolean(wr && wr.timeout),
+        code,
+        error: sanitizeErrorText((wr && wr.error) || 'ECHO 检索失败'),
+        hint,
+        results: [],
+        counts: { total: 0, words: 0, summaries: 0, candidates: 0, scanned: 0 },
+        workerOffloaded: true,
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-fts',
+        degraded: true,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        error: opened.error || 'ECHO 索引库不可用',
+        hint: '请先运行索引同步或导入 ECHO 派生索引（本接口不会用 frame_fts 帧库冒充 ECHO 统一库）',
+        results: [],
+        counts: { total: 0, words: 0, summaries: 0, candidates: 0, scanned: 0 },
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    try {
+      const r = opened.store.echoSearch(q, {
+        surface: surfaceForStore,
+        limit,
+        includeNonDialogue,
+        echoSourceId,
+        since,
+        until,
+      });
+      const results = (r.results || []).map((h) => {
+        const raw = String(h.rawText || h.snippet || '');
+        const snippet = raw.length > DEFAULT_SNIPPET_CHARS ? raw.slice(0, DEFAULT_SNIPPET_CHARS) + '…' : raw;
+        return {
+          surface: h.surface,
+          ptr: h.ptr,
+          echoSourceId: h.echoSourceId,
+          namespace: h.namespace,
+          session: h.session,
+          seq: h.seq !== undefined ? h.seq : null,
+          wordOrd: h.wordOrd !== undefined ? h.wordOrd : null,
+          cmpId: h.cmpId !== undefined ? h.cmpId : null,
+          t: h.t,
+          role: h.role !== undefined ? h.role : null,
+          kind: h.kind !== undefined ? h.kind : null,
+          status: h.status !== undefined ? h.status : null,
+          truncated: Boolean(h.truncated),
+          snippet,
+          score: h.score,
+          matchMode: h.matchMode,
+        };
+      });
+      const wordsHits = r.surfaces && r.surfaces.words ? r.surfaces.words.results.length : 0;
+      const summariesHits = r.surfaces && r.surfaces.summaries ? r.surfaces.summaries.results.length : 0;
+      sendJson(res, 200, {
+        ok: true,
+        engine: 'echo-fts',
+        query: r.query,
+        surface: surfaceLabel,
+        scanPath: r.scanPath,
+        matchMode: r.matchMode,
+        exhausted: r.exhausted,
+        aligned: Boolean(r.index && r.index.aligned),
+        counts: {
+          total: results.length,
+          words: wordsHits,
+          summaries: summariesHits,
+          candidates: r.candidates,
+          scanned: r.scanned,
+          batches: r.batches,
+        },
+        results,
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } catch (e) {
+      const code = (e && typeof e.code === 'string' && e.code) || 'ECHO_SEARCH_FAILED';
+      const status = code === 'INVALID_INPUT'
+        ? 400
+        : (code === 'ECHO_SOURCE_NOT_FOUND' ? 404 : 503);
+      const hint = code === 'ECHO_INDEX_STALE'
+        ? 'ECHO 派生索引与 FTS 计数未对齐，已拒绝返回不完整结果（请重新同步或修复索引）'
+        : (code === 'ECHO_INDEX_MISSING' || code === 'MIGRATION_REQUIRED'
+          ? '当前库尚未建立 v9+ ECHO 派生索引表（本接口不会退回 frame_fts 冒充）'
+          : '请检查查询参数或索引状态');
+      sendJson(res, status, {
+        ok: false,
+        engine: 'echo-fts',
+        degraded: status === 503,
+        code,
+        error: sanitizeErrorText(e),
+        hint,
+        results: [],
+        counts: { total: 0, words: 0, summaries: 0, candidates: 0, scanned: 0 },
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (opened.owned) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 2. GET /api/echo/graph ───────────────────────────────────────────────
+  if (p === '/api/echo/graph') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const q = String(url.searchParams.get('q') || '').trim();
+    if (!q) {
+      sendJson(res, 400, { ok: false, engine: 'echo-graph', code: 'INVALID_INPUT', error: '缺少图检索关键词参数 q', results: [], ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const limit = clampInt(url.searchParams.get('limit'), 10, 1, 50);
+    const hmmSession = String(url.searchParams.get('session') || '').trim() || null;
+    const echoSourceId = String(url.searchParams.get('echoSourceId') || '').trim() || undefined;
+    const echoSession = String(url.searchParams.get('echoSession') || '').trim() || undefined;
+    const halfLifeDays = url.searchParams.get('halfLifeDays') ? clampInt(url.searchParams.get('halfLifeDays'), 180, 1, 3650) : undefined;
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-graph',
+        degraded: true,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        error: opened.error || 'ECHO 索引库不可用',
+        graphReady: false,
+        graphNodes: 0,
+        results: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    const graph = openGraphHandle(deps, graphDbPath, 'readonly');
+    try {
+      const health = graph.db ? inspectGraphHealth(graph.db) : { schemaReady: false, ready: false, nodes: 0 };
+      const ewMap = hmmSession ? tracker.getEphemeralWeightsMap(hmmSession) : null;
+      const useEw = ewMap && ewMap.size > 0 ? ewMap : undefined;
+      const r = echoGraphSearch(opened.store.db, health.schemaReady ? graph.db : null, q, {
+        limit,
+        echoSourceId,
+        echoSession,
+        halfLifeDays,
+        ephemeralWeights: useEw,
+      });
+
+      if (!r.ok) {
+        sendJson(res, r.code === 'ECHO_GRAPH_BAD_QUERY' ? 400 : 503, {
+          ok: false,
+          engine: 'echo-graph',
+          degraded: r.code !== 'ECHO_GRAPH_BAD_QUERY',
+          code: r.code || 'ECHO_GRAPH_FAILED',
+          error: sanitizeErrorText(r.error || '图记忆检索失败'),
+          graphReady: health.ready,
+          graphNodes: health.nodes,
+          results: [],
+          ms: Date.now() - t0,
+        }, isHead);
+        return true;
+      }
+
+      const hydrated = hydrateGraphSnippets(opened.store.db, r.results || [], 240);
+      sendJson(res, 200, {
+        ok: true,
+        engine: 'echo-graph',
+        query: q,
+        session: hmmSession,
+        hmmActiveNodes: ewMap ? ewMap.size : 0,
+        graphReady: health.ready,
+        graphNodes: health.nodes,
+        seed: r.seed,
+        expanded: r.expanded,
+        candidates: r.candidates || 0,
+        weights: r.weights,
+        results: hydrated,
+        timings: r.timings || {},
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (graph.owned && graph.store) { try { graph.store.close(); } catch {} }
+      if (opened.owned) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 3. GET /api/echo/open ────────────────────────────────────────────────
+  if (p === '/api/echo/open') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const ptr = String(url.searchParams.get('ptr') || '').trim();
+    if (!ptr) {
+      sendJson(res, 400, { ok: false, engine: 'echo-open', code: 'ECHO_PTR_MALFORMED', error: '缺少门牌参数 ptr', ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const echoSourceId = String(url.searchParams.get('echoSourceId') || '').trim() || null;
+    const contextRadius = clampInt(url.searchParams.get('context'), 3, 0, 10);
+    const wantAck = parseBoolParam(url.searchParams.get('ack'));
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-open',
+        degraded: true,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        error: opened.error || 'ECHO 索引库不可用',
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    try {
+      const r = opened.store.echoOpen(ptr, { echoSourceId });
+      const payload = {
+        ok: true,
+        engine: 'echo-open',
+        kind: r.kind,
+        ptr: r.ptr,
+        source: safeSourceSummary(r.source),
+        ms: 0,
+      };
+      let nodeIdForAck = null;
+      const sidForAck = r.source ? r.source.echoSourceId : null;
+
+      if (r.kind === 'word') {
+        payload.namespace = r.namespace;
+        payload.word = r.word;
+        payload.context = readWordNeighbors(opened.store.db, sidForAck, r.namespace, r.word.session, r.word.seq, contextRadius);
+        nodeIdForAck = 'w:' + r.word.wordOrd;
+      } else {
+        const cleanSummary = Object.assign({}, r.summary);
+        delete cleanSummary.fullJson;
+        payload.summary = cleanSummary;
+        payload.srcSeqs = r.srcSeqs;
+        payload.opensFrame = false;
+        nodeIdForAck = 's:' + r.summary.cmpId;
+      }
+
+      // 严格守护：默认 GET 零写入；仅在显式 ack=1 且非只读且通过鉴权时才执行采纳记分
+      if (wantAck && !isHead && sidForAck && nodeIdForAck) {
+        if (isReadonlyMode(deps)) {
+          payload.acknowledged = false;
+          payload.ackSkipped = 'readonly';
+        } else if (deps && deps.auth && typeof deps.auth.ok === 'function' && !deps.auth.ok(req, url)) {
+          payload.acknowledged = false;
+          payload.ackSkipped = 'auth-required';
+        } else {
+          const gRw = openGraphHandle(deps, graphDbPath, 'readwrite');
+          try {
+            if (gRw.db) {
+              const ackRes = ackGraphCalls(gRw.db, sidForAck, [nodeIdForAck]);
+              payload.acknowledged = Boolean(ackRes.ok && ackRes.updated > 0);
+              payload.ackUpdated = ackRes.updated;
+            } else {
+              payload.acknowledged = false;
+              payload.ackSkipped = 'graph-missing';
+            }
+          } finally {
+            if (gRw.owned && gRw.store) { try { gRw.store.close(); } catch {} }
+          }
+        }
+      }
+
+      payload.ms = Date.now() - t0;
+      sendJson(res, 200, payload, isHead);
+      return true;
+    } catch (e) {
+      const code = (e && typeof e.code === 'string' && e.code) || 'ECHO_OPEN_FAILED';
+      const status = (code === 'ECHO_PTR_MALFORMED' || code === 'ECHO_PTR_UNKNOWN_NAMESPACE' || code === 'INVALID_INPUT')
+        ? 400
+        : (code === 'ECHO_PTR_NOT_FOUND'
+          ? 404
+          : (code === 'ECHO_PTR_AMBIGUOUS' || code === 'ECHO_PTR_SOURCE_MISMATCH' ? 409 : 503));
+      const out = {
+        ok: false,
+        engine: 'echo-open',
+        code,
+        error: sanitizeErrorText(e),
+        ms: Date.now() - t0,
+      };
+      if (e && e.details && Array.isArray(e.details.candidates)) {
+        out.candidates = e.details.candidates.map((c) => safeSourceSummary(c));
+        if (Array.isArray(e.details.candidateIds)) out.candidateIds = e.details.candidateIds.slice();
+      }
+      sendJson(res, status, out, isHead);
+      return true;
+    } finally {
+      if (opened.owned) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 4. GET /api/echo/hmm/state ───────────────────────────────────────────
+  if (p === '/api/echo/hmm/state') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const session = String(url.searchParams.get('session') || '').trim();
+    if (session) {
+      sendJson(res, 200, {
+        ok: true,
+        engine: 'echo-graph-hmm',
+        ...tracker.getSessionState(session),
+        config: tracker.config,
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+    sendJson(res, 200, {
+      engine: 'echo-graph-hmm',
+      ...tracker.listSessions(),
+      config: tracker.config,
+      ms: Date.now() - t0,
+    }, isHead);
+    return true;
+  }
+
+  // ── 5. POST /api/echo/hmm/observe ────────────────────────────────────────
+  if (p === '/api/echo/hmm/observe') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+
+    let body;
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+
+    const sessionId = String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default';
+    const text = String(body.text || '').trim();
+    if (!text) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: 'text 不能为空' });
+      return true;
+    }
+    const echoSourceId = body.echoSourceId ? String(body.echoSourceId).trim() : null;
+    const nowMs = body.nowMs !== undefined && Number.isFinite(Number(body.nowMs)) ? Number(body.nowMs) : Date.now();
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    const graph = openGraphHandle(deps, graphDbPath, 'readonly');
+    try {
+      const receipt = tracker.observeTurn({
+        sessionId,
+        text,
+        metaDb: opened.store ? opened.store.db : null,
+        graphDb: graph.db,
+        nowMs,
+        echoSourceId,
+      });
+      sendJson(res, 200, Object.assign({ engine: 'echo-graph-hmm' }, receipt));
+      return true;
+    } finally {
+      if (graph.owned && graph.store) { try { graph.store.close(); } catch {} }
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 6. POST /api/echo/hmm/ack ────────────────────────────────────────────
+  if (p === '/api/echo/hmm/ack') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止写入图记忆采纳计数' });
+      return true;
+    }
+
+    let body;
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+
+    const sessionId = body.sessionId ? String(body.sessionId).trim() : null;
+    const ptr = body.ptr ? String(body.ptr).trim() : null;
+    const nodeId = body.nodeId ? String(body.nodeId).trim() : null;
+    const sid = (body.sid || body.echoSourceId) ? String(body.sid || body.echoSourceId).trim() : null;
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    const graph = openGraphHandle(deps, graphDbPath, 'readwrite');
+    try {
+      if (!graph.db) {
+        sendJson(res, 503, {
+          ok: false,
+          engine: 'echo-graph-hmm',
+          code: 'GRAPH_UNAVAILABLE',
+          error: '图记忆库（echo-graph.db）尚未建立或不可写',
+          updated: 0,
+          ms: Date.now() - t0,
+        });
+        return true;
+      }
+      const ackRes = tracker.acknowledgePush({
+        sessionId,
+        ptr,
+        nodeId,
+        sid,
+        graphDb: graph.db,
+        metaDb: opened.store ? opened.store.db : null,
+      });
+      const status = ackRes.ok
+        ? 200
+        : (ackRes.code === 'ACK_TARGET_NOT_FOUND' ? 404 : (ackRes.code === 'GRAPH_READONLY' ? 403 : 400));
+      sendJson(res, status, Object.assign({ engine: 'echo-graph-hmm', ms: Date.now() - t0 }, ackRes));
+      return true;
+    } finally {
+      if (graph.owned && graph.store) { try { graph.store.close(); } catch {} }
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 7. POST /api/echo/hmm/reset ──────────────────────────────────────────
+  if (p === '/api/echo/hmm/reset') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+
+    const resetAll = body.all === true;
+    const sessionId = resetAll ? '*' : (String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default');
+    const result = tracker.resetSession(sessionId);
+    sendJson(res, 200, Object.assign({ engine: 'echo-graph-hmm', ms: Date.now() - t0 }, result));
+    return true;
+  }
+
+  return false;
+}

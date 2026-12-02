@@ -119,6 +119,12 @@ for (const f of ['AgentSoul.exe', 'AgentSoul.exe.config', 'Microsoft.Web.WebView
   if (!fs.existsSync(s)) die('壳缺文件: ' + f);
   fs.copyFileSync(s, path.join(STAGE, f));
 }
+// 原生 Rust GPU 桌面客户端（零 WebView2 依赖）：存在即并列打入安装根目录
+const NATIVE_DESKTOP_BIN = path.join(DEV, 'bin', 'AgentSoulNative.exe');
+if (fs.existsSync(NATIVE_DESKTOP_BIN)) {
+  fs.copyFileSync(NATIVE_DESKTOP_BIN, path.join(STAGE, 'AgentSoulNative.exe'));
+  log('  + 原生 Rust GPU 桌面端：AgentSoulNative.exe（' + (fs.statSync(NATIVE_DESKTOP_BIN).size / 1048576).toFixed(2) + ' MB）');
+}
 // 法律声明与许可证：优先从仓库根复制，其次回退到 SHELL
 for (const legal of ['LICENSE', 'THIRD-PARTY-NOTICES.txt']) {
   const sDev = path.join(DEV, legal);
@@ -221,7 +227,7 @@ for (const sub of ['app', 'plugins']) {
 }
 
 // ── ①d 自家二进制路径泄露检查 + 可选 Authenticode 签名 ──
-const OWN_BINARIES = ['AgentSoul.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
+const OWN_BINARIES = ['AgentSoul.exe', 'AgentSoulNative.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
   .map((r) => path.join(STAGE, r)).filter((p) => fs.existsSync(p));
 {
   const leaks = [];

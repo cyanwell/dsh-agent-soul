@@ -22,13 +22,16 @@ async function main() {
   assert.ok(coreSource.includes(': loadConfig();'), 'legacy startup still uses the original config loader');
   assert.ok(coreSource.includes('config.workspace !== home'), 'managed workspace must equal isolated home');
   assert.ok(coreSource.includes('config.dataDir !== process.env.AGENT_SOUL_DATA'), 'managed dataDir must equal preflight data path');
+  const aurabotMountSource = fs.readFileSync(fileURLToPath(new URL('../src/aurabot/adapter/mount.mjs', import.meta.url)), 'utf8');
   const managedAurabotSkip = coreSource.indexOf('managed TEMP: optional Aurabot host skipped');
   const storeAt = coreSource.indexOf('const store = new SessionStore(config.dataDir);');
-  const hostImportAt = coreSource.indexOf('importHost: () => import(\'./aurabot/src/host.js\')');
-  const hostApplyAt = coreSource.indexOf('await mod.apply(ab.ctx, applyOptions);');
+  const mountCallAt = coreSource.indexOf('await mountAurabot({');
+  const hostImportAt = aurabotMountSource.indexOf("() => import('../src/host.js')");
+  const hostApplyAt = aurabotMountSource.indexOf('await mod.apply(ab.ctx, applyOptions);');
   const listenerAt = coreSource.indexOf('server.listen(config.port, config.host');
   assert.ok(storeAt > 0 && managedAurabotSkip > storeAt && listenerAt > managedAurabotSkip, 'managed TEMP starts the real Core while skipping optional Aurabot host');
-  assert.ok(hostImportAt > managedAurabotSkip && hostApplyAt > hostImportAt, 'production Aurabot host remains wired after the managed-only branch');
+  assert.ok(mountCallAt > managedAurabotSkip && listenerAt > mountCallAt, 'production Aurabot mount remains wired after the managed-only branch');
+  assert.ok(hostImportAt > 0 && hostApplyAt > hostImportAt, 'mountAurabot wires importAurabotHostBeforeEvaluation -> ../src/host.js -> mod.apply');
   assert.ok(coreSource.includes('if (managedPreflight) {') && coreSource.includes('optional Aurabot host skipped'), 'managed behavior is explicit; no environment presence marker bypass');
 
   assert.match(coreSource, /config\.__managedTemp\s*\?\s*config\.statusDir/, 'managed blocked-receipt writes go only to clone statusDir');

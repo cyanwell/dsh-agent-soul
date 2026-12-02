@@ -17,6 +17,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { estimateTokens, watermarkOf, usedTokens, WATERMARK } from '../organs/context.mjs';
 import { LedgerBase, LABEL, TYPES, normId } from '../organs/ledger.mjs';
+import { createLedgerService } from '../organs/ledger-service.mjs';
+import { isJsonlRetired, readRetiredReceipt, retiredReceiptPathFor } from '../db/ledger-migration.mjs';
 
 /** ★ 这句话必须被渲染出来，不能只躺在注释里。页面里也硬编码了一份（静态 HTML），
  *  理由：接口挂了、JS 没跑，这句话也得在屏幕上 —— 安全网的说明书不能依赖一个 fetch。 */
@@ -94,7 +96,28 @@ export function normalizeRow(r, now) {
  *              ③ 退到 dataDir/ledger.jsonl。
  *   ★ 一个都不存在时**不猜**：把找过的地方全带回去，界面照实说「没找到」。
  */
-export function pickLedger(config) {
+function inspectRetiredJsonl(filePath) {
+  if (!filePath) return { retired: false, file: null, receiptPath: null, receipt: null };
+  const receiptPath = retiredReceiptPathFor(filePath);
+  const receipt = readRetiredReceipt(filePath);
+  return {
+    retired: isJsonlRetired(filePath),
+    file: filePath,
+    receiptPath,
+    receipt,
+  };
+}
+
+function isUsableMetaStore(ms) {
+  return Boolean(ms && !ms.closed && typeof ms.listLedger === 'function' && typeof ms.ledgerStats === 'function');
+}
+
+function isUsableLedgerService(ls) {
+  return Boolean(ls && typeof ls.list === 'function' && typeof ls.stats === 'function');
+}
+
+export function pickLedger(config, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
   const cands = [];
   const lf = config && config.ledger && config.ledger.file;
   if (lf) cands.push({ file: lf, source: 'config.ledger.file' });
@@ -102,39 +125,106 @@ export function pickLedger(config) {
   if (soul) cands.push({ file: path.join(soul, '02-墨.jsonl'), source: 'config.soul.root + 02-墨.jsonl' });
   if (config && config.dataDir) cands.push({ file: path.join(config.dataDir, 'ledger.jsonl'), source: 'config.dataDir + ledger.jsonl' });
 
-  for (const c of cands) {
-    if (fs.existsSync(c.file)) return { ...c, exists: true, tried: cands.map((x) => x.file) };
+  const matchedJsonl = cands.find((c) => fs.existsSync(c.file)) || null;
+  const retiredJsonl = inspectRetiredJsonl(matchedJsonl ? matchedJsonl.file : (cands[0] ? cands[0].file : null));
+
+  // ★ 传入 ledgerService 或 metaStore 时，优先走 SQLite mo_ledger（backend: 'sqlite'），并透出原 JSONL 退役状态
+  if (isUsableLedgerService(o.ledgerService)) {
+    const dbFile = o.ledgerService.dbPath || o.ledgerService.file || '(sqlite:mo_ledger)';
+    return {
+      file: dbFile,
+      source: 'ledgerService (sqlite:mo_ledger)',
+      exists: true,
+      backend: 'sqlite',
+      tried: [dbFile, ...cands.map((x) => x.file)].filter(Boolean),
+      jsonlFile: matchedJsonl ? matchedJsonl.file : null,
+      retiredJsonl,
+    };
+  }
+  if (isUsableMetaStore(o.metaStore)) {
+    const dbFile = o.metaStore.path || '(sqlite:mo_ledger)';
+    return {
+      file: dbFile,
+      source: 'metaStore (sqlite:mo_ledger)',
+      exists: true,
+      backend: 'sqlite',
+      tried: [dbFile, ...cands.map((x) => x.file)].filter(Boolean),
+      jsonlFile: matchedJsonl ? matchedJsonl.file : null,
+      retiredJsonl,
+    };
+  }
+
+  if (matchedJsonl) {
+    return {
+      ...matchedJsonl,
+      exists: true,
+      backend: 'jsonl',
+      tried: cands.map((x) => x.file),
+      retiredJsonl,
+    };
   }
   return {
     file: cands.length ? cands[cands.length - 1].file : '',
     source: cands.length ? cands[cands.length - 1].source : '(没有可选的账本路径)',
     exists: false,
+    backend: 'jsonl',
     tried: cands.map((x) => x.file),
+    retiredJsonl,
   };
 }
 
 /**
  * 拿一个能用的账本对象。
  *
- * ★ 宿主已经把账本接进来时（ctx.ledger 有 all/stats/list），优先用它。
- * ★ 但要**认形状，不认名字**：index.mjs 里那个 ledger 是唤醒台账（organs/waker.mjs 的 Ledger），
- *   它只有 find/ingest/markWoken/decide/views —— 没有 list({type}) / stats()。
- *   把唤醒台账当《墨》用，页面会一片空白而不报错。所以这里做一次能力探测，探不到就自己造一个。
+ * ★ 优先认 SQLite（ctx.ledgerService / ctx.metaStore），其次宿主传入的 ctx.ledger，
+ *   最后兼容原有 JSONL LedgerBase（绝不破坏无 SQLite 的调用方与既有自检）。
+ * ★ 认形状，不认名字：唤醒台账没有 list({type}) / stats()，绝不误认。
  */
 export function ledgerOf(ctx, info) {
+  if (ctx && isUsableLedgerService(ctx.ledgerService)) {
+    return {
+      L: ctx.ledgerService,
+      file: ctx.ledgerService.dbPath || ctx.ledgerService.file || (info && info.file) || '',
+      fromCtx: true,
+      backend: 'sqlite',
+    };
+  }
+  if (ctx && isUsableMetaStore(ctx.metaStore)) {
+    const retiredList = info && info.jsonlFile ? [info.jsonlFile] : [];
+    const svc = createLedgerService({
+      store: ctx.metaStore,
+      readonly: true,
+      retiredJsonlFiles: retiredList,
+    });
+    return {
+      L: svc,
+      file: ctx.metaStore.path || (info && info.file) || '',
+      fromCtx: true,
+      backend: 'sqlite',
+      readonly: true,
+    };
+  }
   const given = ctx && ctx.ledger;
   if (given && typeof given.all === 'function' && typeof given.stats === 'function' && typeof given.list === 'function') {
-    return { L: given, file: given.file || (info && info.file) || '', fromCtx: true };
+    const isSqlite = given.backend === 'sqlite' || Boolean(given.store && typeof given.store.listLedger === 'function');
+    return {
+      L: given,
+      file: given.dbPath || given.file || (info && info.file) || '',
+      fromCtx: true,
+      backend: isSqlite ? 'sqlite' : 'jsonl',
+    };
   }
   // ★★ 文件不存在时**不给 LedgerBase** —— 给一个会「读到 0 条」的实例，界面上就是「账本是空的」，
   //   而真相是「这个文件根本不在」。**空和读不到必须分得开**，这一条是这本砚台最根上的判据
   //   （老版 README 点名过这个形状，自检第 ⑨ 节也有一条单独盯它）。
-  if (!info || !info.file || !info.exists) return { L: null, file: (info && info.file) || '', fromCtx: false };
+  if (!info || !info.file || !info.exists) {
+    return { L: null, file: (info && info.file) || '', fromCtx: false, backend: (info && info.backend) || 'jsonl' };
+  }
   // ★ 2026-11-22（P14）：只读态要一路传到页面自己的实例上 ——
   //   否则「config 配了 readonly、面板却还能写」是比没配更坏的一种假象。
   const cfg = ctx && ctx.config;
   const ro = Boolean(cfg && cfg.ledger && cfg.ledger.readonly);
-  return { L: new LedgerBase(info.file, { readonly: ro }), file: info.file, fromCtx: false, readonly: ro };
+  return { L: new LedgerBase(info.file, { readonly: ro }), file: info.file, fromCtx: false, readonly: ro, backend: 'jsonl' };
 }
 
 // ── ① 水位 ──────────────────────────────────────────────────
@@ -351,13 +441,17 @@ export function buildGates(ctx, ledgerInfo) {
 
   const gates = [];
 
+  const ledgerBackend = (ledgerInfo && ledgerInfo.backend) || 'jsonl';
   gates.push({
     id: 'ledger', label: '账本原文', kind: 'path',
-    hint: '只追加的那一本 —— 复制路径，用编辑器打开',
+    hint: ledgerBackend === 'sqlite'
+      ? 'SQLite mo_ledger 权威账本 —— 只追加触发器保护'
+      : '只追加的那一本 —— 复制路径，用编辑器打开',
     ready: ledgerOk,
     why: ledgerOk ? null : '没找到账本文件（找过：' + ((ledgerInfo && ledgerInfo.tried) || []).join(' / ') + '）',
     cmd: ledgerFile,
     source: ledgerInfo ? ledgerInfo.source : null,
+    backend: ledgerBackend,
   });
 
   gates.push({
@@ -435,8 +529,24 @@ export async function gather(ctx, opts) {
     }
   };
 
-  const ledgerInfo = pickLedger(cfg);
+  const ledgerInfo = pickLedger(cfg, { metaStore: c.metaStore, ledgerService: c.ledgerService });
   const led = ledgerOf(c, ledgerInfo);
+
+  let retiredJsonl = (ledgerInfo && ledgerInfo.retiredJsonl) || { retired: false, file: null, receiptPath: null, receipt: null };
+  if (!retiredJsonl.retired && led.L && typeof led.L.migrationStatus === 'function') {
+    try {
+      const ms = led.L.migrationStatus();
+      const firstRetired = Array.isArray(ms && ms.retiredJsonl) ? ms.retiredJsonl.find((x) => x && x.retired) : null;
+      if (firstRetired) {
+        retiredJsonl = {
+          retired: true,
+          file: firstRetired.path,
+          receiptPath: firstRetired.retiredReceiptPath || null,
+          receipt: firstRetired.retiredReceipt || null,
+        };
+      }
+    } catch { /* ignore */ }
+  }
 
   const tried = (ledgerInfo && ledgerInfo.tried) || [];
   const water = block('water', () => readWater(c), {});
@@ -452,6 +562,8 @@ export async function gather(ctx, opts) {
       file: led.file,
       exists: Boolean(ledgerInfo && ledgerInfo.exists),
       source: (ledgerInfo && ledgerInfo.source) || null,
+      backend: led.backend || (ledgerInfo && ledgerInfo.backend) || 'jsonl',
+      retiredJsonl,
       fromCtx: led.fromCtx,          // true = 用的是宿主接进来的那个实例
       tried: (ledgerInfo && ledgerInfo.tried) || [],
     },

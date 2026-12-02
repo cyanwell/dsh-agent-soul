@@ -14,6 +14,7 @@
 //   · 导出 getHarnessesOverview({ controlHub, config, port }) 供 HTTP API（GET /api/harnesses）直接挂载。
 
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { redactHome } from '../util/redact-home.mjs';
@@ -33,9 +34,44 @@ export const HARNESS_IDS = Object.freeze([
   'zcode',
 ]);
 
+export const DETECT_CACHE_TTL_MS = 30 * 1000;
+const DETECT_CACHE_MAX_ENTRIES = 128;
+
+/** key -> { at: number, value: { installed, paths, redactedPaths, evidence } } */
+const detectCache = new Map();
+/** key -> Promise */
+const detectInflight = new Map();
+
+export function clearHarnessDetectCache() {
+  detectCache.clear();
+  detectInflight.clear();
+}
+
+function cloneDetected(val) {
+  return {
+    installed: Boolean(val.installed),
+    paths: Array.isArray(val.paths) ? val.paths.slice() : [],
+    redactedPaths: Array.isArray(val.redactedPaths) ? val.redactedPaths.slice() : [],
+    evidence: Array.isArray(val.evidence) ? val.evidence.slice() : [],
+  };
+}
+
+function setDetectCache(key, value, now = Date.now()) {
+  if (detectCache.size >= DETECT_CACHE_MAX_ENTRIES && !detectCache.has(key)) {
+    const oldestKey = detectCache.keys().next().value;
+    if (oldestKey !== undefined) detectCache.delete(oldestKey);
+  }
+  detectCache.set(key, { at: now, value: cloneDetected(value) });
+}
+
 function safeStat(p) {
   if (!p) return null;
   try { return fs.statSync(p); } catch { return null; }
+}
+
+async function safeStatAsync(p) {
+  if (!p) return null;
+  try { return await fsPromises.stat(p); } catch { return null; }
 }
 
 function existsDir(p) {
@@ -50,6 +86,185 @@ function existsFile(p) {
 
 function existsAny(p) {
   return Boolean(safeStat(p));
+}
+
+async function existsAnyAsync(p) {
+  return Boolean(await safeStatAsync(p));
+}
+
+function buildDetectPlan(harnessId, opts = {}) {
+  const homeDir = opts.homeDir || os.homedir();
+  const env = opts.env || process.env;
+  const config = opts.config || null;
+  const workspaceDir = opts.workspaceDir || null;
+
+  if (harnessId === 'dsh') {
+    const cands = [
+      env.DSH_HOME ? { p: path.resolve(env.DSH_HOME), tag: 'DSH_HOME' } : null,
+      config && config.sync && config.sync.sourceRoot ? { p: path.resolve(config.sync.sourceRoot), tag: 'config.sync.sourceRoot' } : null,
+      { p: path.join(homeDir, '.dsh'), tag: '~/.dsh' },
+      env.LOCALAPPDATA ? { p: path.join(env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness'), tag: 'LocalAppData' } : null,
+    ].filter(Boolean);
+    return {
+      key: `dsh|${homeDir}|${env.DSH_HOME || ''}|${(config && config.sync && config.sync.sourceRoot) || ''}|${env.LOCALAPPDATA || ''}`,
+      homeDir,
+      cands,
+      rootOverride: null,
+    };
+  }
+  if (harnessId === 'antigravity') {
+    const agyRoot = env.ANTIGRAVITY_HOME || path.join(homeDir, '.gemini', 'antigravity');
+    return {
+      key: `antigravity|${homeDir}|${agyRoot}`,
+      homeDir,
+      cands: [
+        { p: path.join(agyRoot, 'conversation_summaries.db'), tag: 'conversation_summaries.db' },
+        { p: path.join(agyRoot, 'mcp_config.json'), tag: 'mcp_config.json' },
+        { p: path.join(agyRoot, 'brain'), tag: 'brain/' },
+        { p: path.join(agyRoot, 'conversations'), tag: 'conversations/' },
+      ],
+      rootOverride: agyRoot,
+    };
+  }
+  if (harnessId === 'claude-code') {
+    const claudeDir = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
+    return {
+      key: `claude-code|${homeDir}|${claudeDir}`,
+      homeDir,
+      cands: [
+        { p: path.join(claudeDir, 'projects'), tag: '.claude/projects' },
+        { p: path.join(claudeDir, 'settings.json'), tag: '.claude/settings.json' },
+        { p: path.join(homeDir, '.claude.json'), tag: '.claude.json' },
+      ],
+      rootOverride: claudeDir,
+    };
+  }
+  if (harnessId === 'codex') {
+    const codexDir = env.CODEX_HOME || path.join(homeDir, '.codex');
+    return {
+      key: `codex|${homeDir}|${codexDir}`,
+      homeDir,
+      cands: [
+        { p: path.join(codexDir, 'sessions'), tag: '.codex/sessions' },
+        { p: path.join(codexDir, 'config.toml'), tag: '.codex/config.toml' },
+        { p: path.join(codexDir, 'auth.json'), tag: '.codex/auth.json' },
+      ],
+      rootOverride: codexDir,
+    };
+  }
+  if (harnessId === 'zcode') {
+    const cands = [
+      env.ZCODE_HOME ? { p: path.resolve(env.ZCODE_HOME), tag: 'ZCODE_HOME' } : null,
+      { p: path.join(homeDir, '.zcode'), tag: '~/.zcode' },
+      { p: path.join(homeDir, '.config', 'zcode'), tag: '~/.config/zcode' },
+      workspaceDir ? { p: path.join(path.resolve(workspaceDir), '.zcode'), tag: '<workspace>/.zcode' } : null,
+    ].filter(Boolean);
+    return {
+      key: `zcode|${homeDir}|${env.ZCODE_HOME || ''}|${workspaceDir ? path.resolve(workspaceDir) : ''}`,
+      homeDir,
+      cands,
+      rootOverride: null,
+    };
+  }
+  return null;
+}
+
+function finalizeDetectResult(plan, found, evidence) {
+  if (plan.rootOverride) {
+    return {
+      installed: found.length > 0,
+      paths: found.length ? [plan.rootOverride] : [],
+      redactedPaths: found.length ? [redactHome(plan.rootOverride, plan.homeDir)] : [],
+      evidence,
+    };
+  }
+  return {
+    installed: found.length > 0,
+    paths: found,
+    redactedPaths: found.map((p) => redactHome(p, plan.homeDir)),
+    evidence,
+  };
+}
+
+function runDetectPlanSync(plan) {
+  const found = [];
+  const evidence = [];
+  for (const c of plan.cands) {
+    if (existsAny(c.p)) {
+      found.push(c.p);
+      evidence.push(c.tag);
+    }
+  }
+  return finalizeDetectResult(plan, found, evidence);
+}
+
+async function runDetectPlanAsync(plan) {
+  const checks = await Promise.all(plan.cands.map(async (c) => ({ c, ok: await existsAnyAsync(c.p) })));
+  const found = [];
+  const evidence = [];
+  for (const item of checks) {
+    if (item.ok) {
+      found.push(item.c.p);
+      evidence.push(item.c.tag);
+    }
+  }
+  return finalizeDetectResult(plan, found, evidence);
+}
+
+export async function detectHarnessInstalledAsync(harnessId, opts = {}) {
+  const plan = buildDetectPlan(harnessId, opts);
+  if (!plan) return { installed: false, paths: [], redactedPaths: [], evidence: [] };
+  const ttlMs = Number.isFinite(Number(opts.ttlMs)) ? Math.max(0, Number(opts.ttlMs)) : DETECT_CACHE_TTL_MS;
+  const fresh = opts.fresh === true;
+  const now = Date.now();
+  const cached = detectCache.get(plan.key);
+  if (!fresh && cached && (now - cached.at) < ttlMs) {
+    return cloneDetected(cached.value);
+  }
+  if (!fresh && detectInflight.has(plan.key)) {
+    return cloneDetected(await detectInflight.get(plan.key));
+  }
+  const p = runDetectPlanAsync(plan)
+    .then((val) => {
+      setDetectCache(plan.key, val);
+      detectInflight.delete(plan.key);
+      return val;
+    })
+    .catch((err) => {
+      detectInflight.delete(plan.key);
+      throw err;
+    });
+  detectInflight.set(plan.key, p);
+  return cloneDetected(await p);
+}
+
+function detectHarnessInstalledCachedSync(harnessId, opts = {}) {
+  const plan = buildDetectPlan(harnessId, opts);
+  if (!plan) return { installed: false, paths: [], redactedPaths: [], evidence: [] };
+  const ttlMs = Number.isFinite(Number(opts.ttlMs)) ? Math.max(0, Number(opts.ttlMs)) : DETECT_CACHE_TTL_MS;
+  const fresh = opts.fresh === true;
+  const now = Date.now();
+  const cached = detectCache.get(plan.key);
+  if (!fresh && cached) {
+    if ((now - cached.at) < ttlMs) {
+      return cloneDetected(cached.value);
+    }
+    // Stale-while-revalidate: return cached value immediately and refresh asynchronously off the main thread.
+    if (!detectInflight.has(plan.key)) {
+      detectHarnessInstalledAsync(harnessId, { ...opts, fresh: true }).catch(() => {});
+    }
+    return cloneDetected(cached.value);
+  }
+  const val = runDetectPlanSync(plan);
+  setDetectCache(plan.key, val, now);
+  return cloneDetected(val);
+}
+
+export async function refreshAllHarnessesDetectionAsync(opts = {}) {
+  const entries = await Promise.all(
+    HARNESS_IDS.map(async (id) => [id, await detectHarnessInstalledAsync(id, { ...opts, fresh: true })]),
+  );
+  return Object.fromEntries(entries);
 }
 
 function truncateText(s, maxLen = 4000) {
@@ -408,27 +623,11 @@ const DSH_HARNESS = {
     contextSurgery: true,
     hostStatus: true,
   }),
-  detectInstalled({ homeDir = os.homedir(), env = process.env, config = null } = {}) {
-    const found = [];
-    const evidence = [];
-    const cands = [
-      env.DSH_HOME ? { p: path.resolve(env.DSH_HOME), tag: 'DSH_HOME' } : null,
-      config && config.sync && config.sync.sourceRoot ? { p: path.resolve(config.sync.sourceRoot), tag: 'config.sync.sourceRoot' } : null,
-      { p: path.join(homeDir, '.dsh'), tag: '~/.dsh' },
-      env.LOCALAPPDATA ? { p: path.join(env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness'), tag: 'LocalAppData' } : null,
-    ].filter(Boolean);
-    for (const c of cands) {
-      if (existsAny(c.p)) {
-        found.push(c.p);
-        evidence.push(c.tag);
-      }
-    }
-    return {
-      installed: found.length > 0,
-      paths: found,
-      redactedPaths: found.map((p) => redactHome(p, homeDir)),
-      evidence,
-    };
+  detectInstalled(opts = {}) {
+    return detectHarnessInstalledCachedSync('dsh', opts);
+  },
+  detectInstalledAsync(opts = {}) {
+    return detectHarnessInstalledAsync('dsh', opts);
   },
   readSessions({ root = null, homeDir = os.homedir(), env = process.env, limit = 50 } = {}) {
     const sessRoot = root
@@ -492,28 +691,11 @@ const ANTIGRAVITY_HARNESS = {
     contextSurgery: false,
     hostStatus: true,
   }),
-  detectInstalled({ homeDir = os.homedir(), env = process.env } = {}) {
-    const agyRoot = env.ANTIGRAVITY_HOME || path.join(homeDir, '.gemini', 'antigravity');
-    const found = [];
-    const evidence = [];
-    const checks = [
-      { p: path.join(agyRoot, 'conversation_summaries.db'), tag: 'conversation_summaries.db' },
-      { p: path.join(agyRoot, 'mcp_config.json'), tag: 'mcp_config.json' },
-      { p: path.join(agyRoot, 'brain'), tag: 'brain/' },
-      { p: path.join(agyRoot, 'conversations'), tag: 'conversations/' },
-    ];
-    for (const c of checks) {
-      if (existsAny(c.p)) {
-        found.push(c.p);
-        evidence.push(c.tag);
-      }
-    }
-    return {
-      installed: found.length > 0,
-      paths: found.length ? [agyRoot] : [],
-      redactedPaths: found.length ? [redactHome(agyRoot, homeDir)] : [],
-      evidence,
-    };
+  detectInstalled(opts = {}) {
+    return detectHarnessInstalledCachedSync('antigravity', opts);
+  },
+  detectInstalledAsync(opts = {}) {
+    return detectHarnessInstalledAsync('antigravity', opts);
   },
   readSessions({ root = null, homeDir = os.homedir(), env = process.env, limit = 50, includeFrames = false, maxFramesPerSession = 200 } = {}) {
     const agyRoot = root || env.ANTIGRAVITY_HOME || path.join(homeDir, '.gemini', 'antigravity');
@@ -590,27 +772,11 @@ const CLAUDE_CODE_HARNESS = {
     contextSurgery: false,
     hostStatus: false,
   }),
-  detectInstalled({ homeDir = os.homedir(), env = process.env } = {}) {
-    const claudeDir = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
-    const found = [];
-    const evidence = [];
-    const checks = [
-      { p: path.join(claudeDir, 'projects'), tag: '.claude/projects' },
-      { p: path.join(claudeDir, 'settings.json'), tag: '.claude/settings.json' },
-      { p: path.join(homeDir, '.claude.json'), tag: '.claude.json' },
-    ];
-    for (const c of checks) {
-      if (existsAny(c.p)) {
-        found.push(c.p);
-        evidence.push(c.tag);
-      }
-    }
-    return {
-      installed: found.length > 0,
-      paths: found.length ? [claudeDir] : [],
-      redactedPaths: found.length ? [redactHome(claudeDir, homeDir)] : [],
-      evidence,
-    };
+  detectInstalled(opts = {}) {
+    return detectHarnessInstalledCachedSync('claude-code', opts);
+  },
+  detectInstalledAsync(opts = {}) {
+    return detectHarnessInstalledAsync('claude-code', opts);
   },
   readSessions({ root = null, homeDir = os.homedir(), env = process.env, limit = 50, includeFrames = false, maxFramesPerSession = 200, maxTextLen = 4000 } = {}) {
     const claudeDir = env.CLAUDE_CONFIG_DIR || path.join(homeDir, '.claude');
@@ -682,27 +848,11 @@ const CODEX_HARNESS = {
     contextSurgery: false,
     hostStatus: false,
   }),
-  detectInstalled({ homeDir = os.homedir(), env = process.env } = {}) {
-    const codexDir = env.CODEX_HOME || path.join(homeDir, '.codex');
-    const found = [];
-    const evidence = [];
-    const checks = [
-      { p: path.join(codexDir, 'sessions'), tag: '.codex/sessions' },
-      { p: path.join(codexDir, 'config.toml'), tag: '.codex/config.toml' },
-      { p: path.join(codexDir, 'auth.json'), tag: '.codex/auth.json' },
-    ];
-    for (const c of checks) {
-      if (existsAny(c.p)) {
-        found.push(c.p);
-        evidence.push(c.tag);
-      }
-    }
-    return {
-      installed: found.length > 0,
-      paths: found.length ? [codexDir] : [],
-      redactedPaths: found.length ? [redactHome(codexDir, homeDir)] : [],
-      evidence,
-    };
+  detectInstalled(opts = {}) {
+    return detectHarnessInstalledCachedSync('codex', opts);
+  },
+  detectInstalledAsync(opts = {}) {
+    return detectHarnessInstalledAsync('codex', opts);
   },
   readSessions({ root = null, homeDir = os.homedir(), env = process.env, limit = 50, includeFrames = false, maxFramesPerSession = 200, maxTextLen = 4000 } = {}) {
     const codexDir = env.CODEX_HOME || path.join(homeDir, '.codex');
@@ -773,27 +923,11 @@ const ZCODE_HARNESS = {
     contextSurgery: false,
     hostStatus: false,
   }),
-  detectInstalled({ homeDir = os.homedir(), env = process.env, workspaceDir = null } = {}) {
-    const found = [];
-    const evidence = [];
-    const cands = [
-      env.ZCODE_HOME ? { p: path.resolve(env.ZCODE_HOME), tag: 'ZCODE_HOME' } : null,
-      { p: path.join(homeDir, '.zcode'), tag: '~/.zcode' },
-      { p: path.join(homeDir, '.config', 'zcode'), tag: '~/.config/zcode' },
-      workspaceDir ? { p: path.join(path.resolve(workspaceDir), '.zcode'), tag: '<workspace>/.zcode' } : null,
-    ].filter(Boolean);
-    for (const c of cands) {
-      if (existsAny(c.p)) {
-        found.push(c.p);
-        evidence.push(c.tag);
-      }
-    }
-    return {
-      installed: found.length > 0,
-      paths: found,
-      redactedPaths: found.map((p) => redactHome(p, homeDir)),
-      evidence,
-    };
+  detectInstalled(opts = {}) {
+    return detectHarnessInstalledCachedSync('zcode', opts);
+  },
+  detectInstalledAsync(opts = {}) {
+    return detectHarnessInstalledAsync('zcode', opts);
   },
   readSessions({ root = null, homeDir = os.homedir(), env = process.env, workspaceDir = null, limit = 50, includeFrames = false, maxFramesPerSession = 200, maxTextLen = 4000 } = {}) {
     const candidateRoots = [

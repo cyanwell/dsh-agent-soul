@@ -287,7 +287,7 @@ export class SessionStore {
    *   同步写实测几毫秒，远低于 200ms 的阻塞红线；**确定性比这几毫秒值钱**。
    */
   #saveMetaCache(metas, stamp) {
-    if (!stamp) return;
+    if (!stamp || process.env.AGENT_SOUL_READONLY === '1') return;
     return spanSync('store:#saveMetaCache', () => this.#saveMetaCacheInner(metas, stamp));
   }
 

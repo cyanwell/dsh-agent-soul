@@ -23,6 +23,7 @@ html {
 }
 
 body {
+  position: relative;
   margin: 0;
   padding: 0;
   min-height: 100vh;
@@ -36,12 +37,51 @@ body {
   overflow-x: hidden;
 }
 
-[data-theme="paper"] body {
+/* AI 高定深空墨曜背景层：低透明度水墨晕染 + 径向暗角护对比度；图片缺失时无缝退回纯 CSS 墨曜渐变 */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%),
+    linear-gradient(180deg, rgba(7, 10, 18, 0.56) 0%, rgba(11, 16, 29, 0.68) 100%),
+    var(--bg-art-nebula, url('/assets/bg-nebula-ink.jpg'));
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  opacity: 0.76;
+  transform: translateZ(0);
+}
+
+/* /plugins 插件工坊与双核监控台专属高定背景 */
+body.as-theme-workshop::before {
+  background-image:
+    radial-gradient(86% 74% at 50% 34%, rgba(7, 10, 18, 0.42) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.95) 100%),
+    linear-gradient(180deg, rgba(7, 10, 18, 0.52) 0%, rgba(11, 16, 29, 0.72) 100%),
+    var(--bg-art-workshop, url('/assets/bg-workshop-sanctum.jpg'));
+  opacity: 0.84;
+}
+
+/* 全屏双舞台页由 #stage-root 内部精密分层控制，避免重复铺底 */
+body.as-fullscreen::before {
+  display: none;
+}
+
+[data-theme="paper"] body,
+[data-theme="light"] body {
   background:
-    radial-gradient(920px 520px at 12% -6%, rgba(37, 99, 235, 0.06), transparent 60%),
-    radial-gradient(820px 480px at 88% 4%, rgba(124, 58, 237, 0.05), transparent 60%),
+    radial-gradient(920px 520px at 12% -6%, rgba(37, 99, 235, 0.065), transparent 60%),
+    radial-gradient(820px 480px at 88% 4%, rgba(124, 58, 237, 0.055), transparent 60%),
     linear-gradient(180deg, var(--bg-void) 0%, var(--bg-canvas) 100%);
   background-attachment: fixed;
+}
+
+[data-theme="paper"] body::before,
+[data-theme="light"] body::before {
+  opacity: 0.045;
+  filter: saturate(0.45) contrast(0.85);
 }
 
 body.as-fullscreen {
@@ -120,13 +160,15 @@ code {
   background-clip: padding-box;
 }
 
-[data-theme="paper"] ::-webkit-scrollbar-thumb {
-  background: rgba(30, 41, 59, 0.18);
+[data-theme="paper"] ::-webkit-scrollbar-thumb,
+[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: rgba(22, 32, 51, 0.20);
   background-clip: padding-box;
 }
 
-[data-theme="paper"] ::-webkit-scrollbar-thumb:hover {
-  background: rgba(30, 41, 59, 0.34);
+[data-theme="paper"] ::-webkit-scrollbar-thumb:hover,
+[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(22, 32, 51, 0.36);
   background-clip: padding-box;
 }
 
@@ -137,6 +179,34 @@ code {
   margin: 0 auto;
   padding: calc(var(--topbar-h) + 20px) 20px 32px;
   min-width: 0;
+  animation: as-page-enter 320ms var(--ease-silk, var(--ease-out)) both;
+}
+
+@keyframes as-page-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 7px, 0) scale(0.996);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.as-glass-edge {
+  position: relative;
+}
+
+.as-glass-edge::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 1px;
+  pointer-events: none;
+  background: var(--glass-top-edge);
+  opacity: 0.85;
 }
 
 .as-page.as-page-narrow {

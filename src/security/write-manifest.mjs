@@ -245,6 +245,23 @@ export const MCP_WRITE_MANIFEST = {
     on: '*',
     why: 'src/federation/mcp-tools.mjs → mesh.replyMessage()：写回复信封并签收原消息',
   },
+
+  // —— v1.5.0：《墨》SQLite 主动记忆与 ECHO 图脉冲（3 个一等工具）——
+  soul_ledger_append: {
+    kind: 'write',
+    on: '*',
+    why: 'organs/ledger-service.mjs → SQLite mo_ledger 受控写入（放行 fact/gain/loss/shelved/persona/container，promise 死守人签双闸，ref 门牌校验，0 字节写 JSONL）',
+  },
+  soul_ledger_trace: {
+    kind: 'read',
+    why: 'organs/ledger-service.mjs → traceRef()：只读 SQLite mo_ledger 与 ECHO openEchoPtr 双向回取原文，绝不写盘',
+  },
+  soul_echo_pulse: {
+    kind: 'write',
+    on: ['ack'],
+    default: 'state',
+    why: 'db/echo-graph-hmm.mjs：state/observe/reset 仅操作会话级内存临时权重（零写盘）；仅显式 action=ack 才向 echo-graph.db 写入 gn.calls + 1',
+  },
 };
 
 export const MCP_TOOL_NAMES = Object.keys(MCP_WRITE_MANIFEST);
@@ -337,6 +354,11 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/dsh-turbo/stop': '停止 Rust 原生 DSH 极速反向代理',
   'POST /api/dsh-turbo/purge': '清空 Rust DSH 极速代理静态 LRU 缓存',
   'POST /api/dsh-turbo/peer-probe': '通过 Rust 内核发起本地回环对端探活',
+  // ★ v1.5.0：《墨》SQLite 主动记忆写入与 ECHO HMM 图脉冲交互面
+  'POST /api/ledger/append': '向 SQLite mo_ledger 受控追加一条主动记忆（0 字节写 JSONL）',
+  'POST /api/echo/hmm/observe': '向会话级 HMM 图脉冲推进一轮观测（返回 Top-1 主动推送与推理链）',
+  'POST /api/echo/hmm/ack': '确认采纳推送记忆，记入 echo-graph.db gn.calls + 1',
+  'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
 };
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -396,6 +418,9 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/federation/peers', '/api/federation/topology', '/api/federation/messages', '/api/federation/inbox',
   '/api/p/dsh/status', '/api/p/watchdog/status', '/api/p/soul-echo-telemetry/status',
   '/api/dsh-turbo/status',
+  // ★ v1.5.0：《墨》SQLite 主动记忆与 ECHO 真检索 / HMM 图脉冲只读面
+  '/api/ledger/list', '/api/ledger/stats', '/api/ledger/migration-status', '/api/ledger/trace',
+  '/api/echo/search', '/api/echo/graph', '/api/echo/open', '/api/echo/hmm/state',
 ];
 
 /**

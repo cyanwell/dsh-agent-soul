@@ -1,17 +1,24 @@
 import { spawn } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(new URL('..', import.meta.url).pathname.replace(/^\//, ''));
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRV = 'src/adapters/mcp.mjs';
-// ★ 用临时 data 目录 —— 不这么做会用默认目录（1007 个会话），
-//   第一次 soul_recall 要建 6.9 秒的全量索引，必然超过测试的等待窗口。
-const DATA = path.join(ROOT, 'data', 'selftest-' + Date.now());
-process.env.AGENT_SOUL_DATA = DATA.replace(/\\/g, '/');
+// ★ 用隔离临时 data 目录 + standalone 模式 —— 不碰默认 7310 代理，也不在仓库 data/ 下留脏目录。
+const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-soul-mcp-selftest-'));
+const childEnv = {
+  ...process.env,
+  AGENT_SOUL_DATA: DATA.replace(/\\/g, '/'),
+  SOUL_STDIO_MODE: 'standalone',
+};
+delete childEnv.AGENT_SOUL_READONLY;
+delete childEnv.SOUL_HUB_URL;
 
 const ok = []; const bad = [];
 
-const p = spawn(process.execPath, [SRV], { cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+const p = spawn(process.execPath, [SRV], { cwd: ROOT, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
 let out = '';
 let err = '';
 p.stdout.on('data', d => { out += d.toString(); });
@@ -79,8 +86,8 @@ push('未知工具报错', Boolean(r6.error && r6.error.code === -32601), r6.err
 
 p.kill();
 
-// 清理测试会话
-try { fs.rmSync(path.join(ROOT, 'data/sessions/host-smoke-1'), { recursive: true, force: true }); } catch {}
+// 清理临时目录
+try { fs.rmSync(DATA, { recursive: true, force: true }); } catch {}
 
 console.log(''); console.log('=== MCP 适配器自检 ==='); console.log('');
 console.log(ok.join('\n'));

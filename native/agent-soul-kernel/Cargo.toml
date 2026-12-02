@@ -1,8 +1,8 @@
 [package]
 name = "agent-soul-kernel"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Agent Soul v4 native Rust kernel for fast session indexing, search, diagnose, overview, peer probe and DSH turbo proxy"
+description = "Agent Soul v4 native Rust kernel for fast session indexing, search, diagnose, overview, peer probe, fs-sweep and DSH turbo proxy"
 
 [dependencies]
 axum = "0.8.9"

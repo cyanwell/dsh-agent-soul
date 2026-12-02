@@ -33,6 +33,7 @@ export const AURABOT_STATUS_MESSAGES = Object.freeze({
   loading: 'Aurabot 正在初始化挂载中',
   disabled: 'Aurabot 已在配置中显式关闭（config.aurabot.enabled = false），如需启用请重新打开配置',
   managed: '当前处于托管预检模式（managed preflight），已跳过 Aurabot 副作用挂载',
+  readonly: '当前处于只读模式（AGENT_SOUL_READONLY=1），已跳过 Aurabot 副作用挂载',
   failed: 'Aurabot 挂载失败，核心服务与事件投递已自动优雅降级',
 });
 

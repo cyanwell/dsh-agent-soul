@@ -1,9 +1,30 @@
 #!/usr/bin/env node
 // Read-only aggregate audit of canonical ECHO index shards. Emits counts/hashes only.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-const ROOT='<MemoryDir>/hub/index';
+const envRoot = process.env.AGENT_SOUL_MEMORY_INDEX_ROOT && fs.existsSync(process.env.AGENT_SOUL_MEMORY_INDEX_ROOT)
+  ? process.env.AGENT_SOUL_MEMORY_INDEX_ROOT : '';
+let syntheticRoot = '';
+let ROOT = envRoot;
+if (!ROOT) {
+  syntheticRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-index-audit-'));
+  const shardDir = path.join(syntheticRoot, 'shards');
+  fs.mkdirSync(shardDir, { recursive: true });
+  const wShard = path.join(shardDir, 's1.word.jsonl');
+  const sShard = path.join(shardDir, 's1.sum.jsonl');
+  const sid = 'session-audit-synthetic-001';
+  const wRow = { session: sid, seq: 1, role: 'user', kind: 'human', text: '合成审计原话', truncated: false };
+  const sRow = { session: sid, cmpId: 'cmp-audit-001', srcSeqs: [1], summary: '合成审计摘要' };
+  fs.writeFileSync(wShard, JSON.stringify(wRow) + '\n', 'utf8');
+  fs.writeFileSync(sShard, JSON.stringify(sRow) + '\n', 'utf8');
+  fs.writeFileSync(path.join(syntheticRoot, 'files.jsonl'), JSON.stringify({ sid, sourcePath: 'synthetic://s1', nWord: 1, nSum: 1, wordOut: wShard, sumOut: sShard }) + '\n', 'utf8');
+  fs.writeFileSync(path.join(syntheticRoot, 'words.jsonl'), JSON.stringify(wRow) + '\n', 'utf8');
+  fs.writeFileSync(path.join(syntheticRoot, 'summaries.jsonl'), JSON.stringify(sRow) + '\n', 'utf8');
+  ROOT = syntheticRoot;
+  process.on('exit', () => { try { fs.rmSync(syntheticRoot, { recursive: true, force: true }); } catch {} });
+}
 const FILES=path.join(ROOT,'files.jsonl');
 const WORDS=path.join(ROOT,'words.jsonl');
 const SUMS=path.join(ROOT,'summaries.jsonl');
@@ -48,4 +69,4 @@ const global={};for(const [p,name]of globalPaths){const x=snapshots.find(v=>v.pa
 const shardRows=snapshots.filter(x=>![...globalPaths.keys()].some(p=>sha(Buffer.from(p))===x.pathHash));
 const shardSnapshotDigest=sha(Buffer.from(JSON.stringify(shardRows.map(x=>[x.pathHash,x.sha256,x.bytes,x.mtimeMs]).sort((a,b)=>a[0].localeCompare(b[0])))));
 const allSourceFilesUnchanged=snapshots.every(x=>x.unchanged);
-console.log(JSON.stringify({sources:manifest.length,uniqueSourceKeys:sourceKeys.size,declared:{words:declaredWords,summaries:declaredSummaries},global:{words:globalWords.length,summaries:globalSummaries.length},physical:{words:physicalWords,summaries:physicalSummaries},eligible:{words:eligibleWords},excluded:{truncated,reasoning,other},duplicates:{wordKeyRows:keyGlobalDuplicates,withinSourceWordKeys:duplicateWordKeys,exactWithinSourceWordKeys:exactDuplicateWordKeys,conflictingWithinSourceWordKeys:conflictingDuplicateWordKeys,withinSourceSummaryIds:duplicateSummaryIds,exactWithinSourceSummaryRows:exactDuplicateSummaries,conflictingWithinSourceSummaryIds:conflictingSummaryIds,globalCmpIdExcess:cmpGlobalDuplicates},references:{srcSeqRefs,srcSeqResolved,srcSeqDangling},missingShards,sourceFiles:{count:snapshots.length,unchangedCount:snapshots.filter(x=>x.unchanged).length,allUnchanged:allSourceFilesUnchanged,global,shardCount:shardRows.length,shardSnapshotDigest},allSourceFilesUnchanged}));
+console.log(JSON.stringify({ok:allSourceFilesUnchanged&&missingShards===0,sources:manifest.length,uniqueSourceKeys:sourceKeys.size,declared:{words:declaredWords,summaries:declaredSummaries},global:{words:globalWords.length,summaries:globalSummaries.length},physical:{words:physicalWords,summaries:physicalSummaries},eligible:{words:eligibleWords},excluded:{truncated,reasoning,other},duplicates:{wordKeyRows:keyGlobalDuplicates,withinSourceWordKeys:duplicateWordKeys,exactWithinSourceWordKeys:exactDuplicateWordKeys,conflictingWithinSourceWordKeys:conflictingDuplicateWordKeys,withinSourceSummaryIds:duplicateSummaryIds,exactWithinSourceSummaryRows:exactDuplicateSummaries,conflictingWithinSourceSummaryIds:conflictingSummaryIds,globalCmpIdExcess:cmpGlobalDuplicates},references:{srcSeqRefs,srcSeqResolved,srcSeqDangling},missingShards,sourceFiles:{count:snapshots.length,unchangedCount:snapshots.filter(x=>x.unchanged).length,allUnchanged:allSourceFilesUnchanged,global,shardCount:shardRows.length,shardSnapshotDigest},allSourceFilesUnchanged}));

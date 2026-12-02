@@ -176,7 +176,7 @@ const itemOf = (layer, label) => (layer.items || []).find((x) => String(x.label)
   ok(L.data.duplicateKeys === 1, 'G7 重复 key 数得出来（不静默去重）', L.data.duplicateKeys);
   ok(L.data.stages.done === 1 && L.data.stages.held === 1, 'G8 stage 分布按原值计数（done 1 / held 1）', L.data.stages);
   ok(L.data.mtimeMs > 0 && /lead-waker-台账\.json$/.test(L.data.ledgerFile), 'G9 读数带源路径 + mtime', { file: L.data.ledgerFile, mtime: L.data.mtimeMs });
-  ok(/只读/.test(L.note) && /不迁移/.test(L.note), 'G10 note 明说只读、不迁移');
+  ok(/(?:只读|兼容文件源)/.test(L.note), 'G10 note 明说只读/兼容文件源', L.note);
   ok(wakerCard(readWakerLedger({ file: path.join(stDir, 'lead-waker-台账.json') })).value === '4 未处理', 'G11 器官卡「未处理」= act ∪ audit（按 key 去重）= 4');
 }
 {

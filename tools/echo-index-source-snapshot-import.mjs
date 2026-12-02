@@ -567,7 +567,8 @@ function requireTempPath(value, label, mustExist = true) {
 }
 // ── 生产模式的闸门（唯一一处定义）────────────────────────────────────────
 // ★ 这个函数**只做判断，不做写入**，也不打开库写：它抛错时一行都还没落。
-export const LIVE_MEMORY_INDEX_ROOT = '<MemoryDir>/hub/index';
+export const LIVE_MEMORY_INDEX_ROOT = process.env.AGENT_SOUL_LIVE_MEMORY_INDEX_ROOT
+  || path.resolve(process.platform === 'win32' ? 'C:/agentsoul-live-memory/hub/index' : '/var/agentsoul-live-memory/hub/index');
 export const RECEIPT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // 回执的六个字段：**恰好**这些（多一个少一个都拒 —— 回执是别人给的，形状不猜）。
 export const BACKUP_RECEIPT_FIELDS = Object.freeze(['backupPath', 'sha256', 'bytes', 'schemaVersion', 'takenAt', 'sourceDbPath']);

@@ -10,13 +10,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { SessionStore } from '../src/session/store.mjs';
 import { Query } from '../src/tools/query.mjs';
 import { readDshSession, toFrames } from '../src/migrate/dsh.mjs';
 
 const NODE = process.execPath;
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\//, '')), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-selftest-'));
 let pass = 0, fail = 0;
 const ok = (n, c, d) => { if (c) { pass++; console.log('  ✓ ' + n + (d ? '  ' + d : '')); } else { fail++; console.log('  ✗ ' + n + (d ? '  ' + d : '')); } };
@@ -25,32 +27,28 @@ console.log('=== soul-sync 自检 ===');
 console.log('临时库：' + TMP);
 console.log('');
 
-// ── 1. 找几个真 DSH 会话文件（小一点的，快）──────
-const SRC = '<DshHome>/home/sessions';
-function findFiles(root, depth = 0, out = []) {
-  if (depth > 4) return out;
-  let ents; try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return out; }
-  for (const e of ents) {
-    const p = path.join(root, e.name);
-    if (e.isDirectory()) findFiles(p, depth + 1, out);
-    else if (e.name === 'session.v4.jsonl.zstd') {
-      try { const st = fs.statSync(p); if (st.size > 2000 && st.size < 200000) out.push({ p, id: path.basename(path.dirname(p)), size: st.size }); } catch {}
-    }
-  }
-  return out;
+// ── 1. 构造 3 个真实 zstd 压缩格式 DSH 会话样本（跨平台零外部依赖）──────
+const MINI = path.join(TMP, 'mini-src');
+const files = [];
+const baseTs = 1765000000000;
+for (let i = 1; i <= 3; i++) {
+  const id = `session-sync-fixture-00${i}`;
+  const d = path.join(MINI, id);
+  fs.mkdirSync(d, { recursive: true });
+  const fp = path.join(d, 'session.v4.jsonl.zstd');
+  const recs = [
+    { type: 'session', id, seq: 0, time: baseTs + i * 1000, cwd: TMP },
+    { type: 'user/message', seq: 1, time: baseTs + i * 1000 + 10, data: { turn: 1, content: [{ type: 'text', text: `第 ${i} 个会话的增量同步测试问题：验证写入即索引。` }] } },
+    { type: 'assistant/message', seq: 2, time: baseTs + i * 1000 + 20, data: { turn: 1, message: { role: 'assistant', content: [{ type: 'text', text: `第 ${i} 个会话的回复：所有帧与索引都已经正确同步。` }] } } },
+    { type: 'turn/end', seq: 3, time: baseTs + i * 1000 + 30, data: { turn: 1, reason: { kind: 'completed' } } },
+  ];
+  const raw = recs.map(r => JSON.stringify(r)).join('\n') + '\n';
+  fs.writeFileSync(fp, zlib.zstdCompressSync(Buffer.from(raw, 'utf8')));
+  files.push({ p: fp, id, size: fs.statSync(fp).size });
 }
-const files = findFiles(SRC).slice(0, 3);
 ok('找到 DSH 会话文件', files.length > 0, files.length + ' 个');
 
 if (!files.length) { console.log('\n没有样本，跳过。'); process.exit(1); }
-
-// 造一个「迷你 SRC」只放这几个，避免同步器扫 1000 个
-const MINI = path.join(TMP, 'mini-src');
-for (const f of files) {
-  const d = path.join(MINI, f.id);
-  fs.mkdirSync(d, { recursive: true });
-  fs.copyFileSync(f.p, path.join(d, 'session.v4.jsonl.zstd'));
-}
 
 // ── 2. 直接解析：帧数与 seq 范围 ─────────────────
 let expectTotal = 0;

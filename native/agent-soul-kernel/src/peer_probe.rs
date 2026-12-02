@@ -276,8 +276,10 @@ pub async fn probe_http_once(url: &LoopbackUrl, timeout: Duration) -> ProbeOutco
     let fut = async {
         let mut stream = connect_loopback(url, timeout).await?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: agent-soul-kernel/0.3.0\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            url.path_and_query, url.host_header
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: agent-soul-kernel/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            url.path_and_query,
+            url.host_header,
+            env!("CARGO_PKG_VERSION")
         );
         stream
             .write_all(req.as_bytes())

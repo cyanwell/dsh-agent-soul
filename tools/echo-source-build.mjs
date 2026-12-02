@@ -1800,14 +1800,16 @@ export function buildFromEchoIndexFiles(options) {
   const realTemp = fs.existsSync(os.tmpdir()) ? fs.realpathSync(os.tmpdir()) : path.resolve(os.tmpdir());
   const tempForms = [realTemp, path.resolve(os.tmpdir())];
   const underTemp = (p) => tempForms.some((t) => isSameOrWithin(t, p));
-  const externalRoot = '<MemoryDir>/hub/index';
+  const canonicalCompare = (p) => toPosix(path.resolve(p)).toLowerCase();
+  const externalRoot = process.env.AGENT_SOUL_AUTHORIZED_MEMORY_INDEX_ROOT
+    ? toPosix(path.resolve(process.env.AGENT_SOUL_AUTHORIZED_MEMORY_INDEX_ROOT))
+    : '<MemoryDir>/hub/index';
   const externalExpected = {
     filesPath: externalRoot + '/files.jsonl',
     wordsPath: externalRoot + '/words.jsonl',
     summariesPath: externalRoot + '/summaries.jsonl',
   };
-  const canonicalCompare = (p) => toPosix(path.resolve(p)).toLowerCase();
-  const authorizedProductionRoot = '<MemoryDir>/hub/index';
+  const authorizedProductionRoot = externalRoot;
   const authorizedProductionInputs = {
     filesPath: authorizedProductionRoot + '/files.jsonl',
     wordsPath: authorizedProductionRoot + '/words.jsonl',

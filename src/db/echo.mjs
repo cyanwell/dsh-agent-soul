@@ -200,7 +200,7 @@ const SURFACE_SPECS = Object.freeze({
     ].join(' '),
     rawSql: [
       'select w.rowid as rid, w.echo_source_id as echo_source_id, w.word_ord as word_ord, w.session as session,',
-      '       w.seq as seq, w.t as t, w.kind as kind, w.text as raw_text',
+      '       w.seq as seq, w.t as t, w.kind as kind, w.content_class as content_class, w.text as raw_text',
       'from echo_words w join echo_index_sources src on src.echo_source_id = w.echo_source_id and src.state=\'committed\' where w.rowid > ?',
     ].join(' '),
     rawOrder: 'w.rowid',
@@ -342,6 +342,7 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
     out.scanned += rows.length;
     for (const row of rows) {
       cursor = row.rid;
+      if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
       if (!allTermsMatch(row.raw_text, needles)) continue;
       out.results.push(mapHit(spec, row, ctx, null));
       if (out.results.length >= limit) return out;

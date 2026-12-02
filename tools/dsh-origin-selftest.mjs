@@ -121,7 +121,7 @@ console.log('=== 二 · 显式配置最高优先（配了就不读日志）===')
   const lt = createLeadTargetResolver({ config: cfg, logDir: LOGS, originFile: NO_ORIGIN_FILE, sessionsProvider: LED.sessionsProvider });
   await lt.refreshIfNeeded({ enabled: true });
   ok('②c 心跳路径已退役：配了固定 URL 也**一次都不发请求**', B.hits.length === hitsBefore && A.hits.length === 0, 'B=' + B.hits.length + ' A=' + A.hits.length);
-  ok('②d 判定来自《墨》账本（不再有 endpoint 字段）', lt.current().ok === true && /^ledger:/.test(String(lt.current().leadSource || '')), JSON.stringify({ ok: lt.current().ok, leadSource: lt.current().leadSource }));
+  ok('②d 判定来自《墨》账本（不再有 endpoint 字段）', lt.current().ok === true && /^(?:ledger|jsonl):/.test(String(lt.current().leadSource || '')), JSON.stringify({ ok: lt.current().ok, leadSource: lt.current().leadSource }));
 }
 
 console.log('');

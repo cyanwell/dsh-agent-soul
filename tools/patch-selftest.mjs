@@ -2,13 +2,15 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 
 let pass = 0, fail = 0
 const ok = (n, c, d) => { if (c) { pass++; console.log('  ✓ ' + n + (d ? '  ' + d : '')) } else { fail++; console.log('  ✗ ' + n + (d ? '  ' + d : '')) } }
 
 const NODE = process.execPath
-const SCRIPT = '<RepoRoot>/tools/patch-aurabot.mjs'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const SCRIPT = path.join(HERE, 'patch-aurabot.mjs')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'patch-test-'))
 const target = path.join(tmp, 'hub.js')
 

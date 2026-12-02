@@ -763,7 +763,16 @@ export const MIGRATIONS = Object.freeze([
   Object.freeze({ version: 8, name: 'mo-import-provenance', sql: MIGRATION_008_SQL }),
   Object.freeze({ version: 9, name: 'echo-derived-index', sql: MIGRATION_009_SQL }),
   Object.freeze({ version: 10, name: 'echo-word-vectors', sql: MIGRATION_010_SQL }),
-  Object.freeze({ version: 11, name: 'echo-builds-audit-survives-source', sql: MIGRATION_011_SQL }),
+  Object.freeze({
+    version: 11,
+    name: 'echo-builds-audit-survives-source',
+    sql: MIGRATION_011_SQL,
+    // Pre-sanitization equivalent SQL digest (differs only by one redacted actor label in a `--` SQL comment;
+    // DDL for echo_source_builds and its append-only triggers is byte-for-byte identical).
+    legacyChecksums: Object.freeze([
+      'd271f71b2585688e578b67e88575b8127af9529a967542e7b8bedbed3534d8f8',
+    ]),
+  }),
   Object.freeze({ version: 12, name: 'echo-sentence-window-vectors', sql: MIGRATION_012_SQL }),
   Object.freeze({ version: 13, name: 'echo-word-content-class', sql: MIGRATION_013_SQL, after: backfillEchoContentClass }),
   Object.freeze({ version: 14, name: 'echo-window-mutation-state', sql: MIGRATION_014_SQL }),
@@ -775,4 +784,23 @@ export function checksum(text) {
 
 export function migrationDigest(migration) {
   return checksum(migration.version + '\n' + migration.name + '\n' + migration.sql);
+}
+
+const CANONICAL_DIGEST_BY_VERSION = Object.freeze(
+  Object.fromEntries(MIGRATIONS.map((m) => [m.version, migrationDigest(m)])),
+);
+
+export function isAcceptedMigrationChecksum(migration, storedChecksum) {
+  const computed = migrationDigest(migration);
+  if (storedChecksum === computed) return true;
+  // Legacy checksum allowlist only applies when the migration SQL itself matches its canonical digest
+  // (so tampering with migration SQL in code still fails closed with MIGRATION_CHECKSUM_MISMATCH).
+  if (
+    migration
+    && Array.isArray(migration.legacyChecksums)
+    && computed === CANONICAL_DIGEST_BY_VERSION[migration.version]
+  ) {
+    return migration.legacyChecksums.includes(storedChecksum);
+  }
+  return false;
 }

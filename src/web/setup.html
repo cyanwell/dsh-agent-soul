@@ -549,7 +549,9 @@ function renderHarnesses() {
           '<input type="checkbox" data-hid="' + escapeHtml(h.id) + '"' + (checked ? ' checked' : '') + '>' +
           '<span>' + escapeHtml(h.name || h.id) + '</span>' +
         '</label>' +
-        '<span class="as-pill ' + (h.installed ? 'ok' : 'info') + '">' + (h.installed ? '已探测' : '未安装') + '</span>' +
+        '<span class="as-pill ' + (h.connected ? 'ok' : (h.installed ? 'installed' : '')) + '">' +
+          (h.connected ? '<span class="as-dot ok pulse"></span>已连接' : (h.installed ? '已安装 · 未连控制通道' : '未检测到')) +
+        '</span>' +
       '</div>' +
       '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.5">' + escapeHtml(h.description || '') + '</div>' +
       (mcp.snippet

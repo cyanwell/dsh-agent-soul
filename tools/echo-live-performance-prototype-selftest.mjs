@@ -64,6 +64,8 @@ function makeSession(sid, version, text) {
   const dir = assertTarget(path.join(SOURCE, sid)); mkdir(dir);
   const file = assertTarget(path.join(dir, 'session.v' + version + '.jsonl.zstd'));
   write(file, Buffer.concat([frame(sessionRecord(0, 'session', 'header')), frame(sessionRecord(1, 'user/message', text))]));
+  const sec = Math.floor(fs.statSync(file).mtimeMs / 1000);
+  fs.utimesSync(file, sec, sec);
   return file;
 }
 function addFrame(file, seq, text) { append(file, frame(sessionRecord(seq, 'user/message', text))); }
@@ -112,7 +114,7 @@ async function main() {
   const aFile = assertTarget(path.join(SOURCE, 'perf-v4-a1', 'session.v4.jsonl.zstd'));
   const bFile = assertTarget(path.join(SOURCE, 'perf-v3-b2', 'session.v3.jsonl.zstd'));
   const oldB = fs.readFileSync(bFile);
-  const oldBStat = fs.statSync(bFile);
+  const stableSec = Math.floor(fs.statSync(bFile).mtimeMs / 1000);
   write(bFile, Buffer.from(oldB).subarray(0, oldB.length - 1));
   cache.invalidate(bFile, 'changed', 'mtime-size-change');
   const mtimeChanged = cache.reconcile();
@@ -122,7 +124,7 @@ async function main() {
   const afterMtime = dbState();
   record('mtime rejection does not advance generation', afterMtime.generation === initialState.generation, JSON.stringify(afterMtime));
   write(bFile, oldB);
-  fs.utimesSync(bFile, oldBStat.atime, oldBStat.mtime);
+  fs.utimesSync(bFile, stableSec, stableSec);
 
   addFrame(aFile, 2, '性能原型追加成功');
   const appendHint = cache.invalidate(aFile, 'changed', 'append');

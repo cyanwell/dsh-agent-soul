@@ -277,6 +277,84 @@ export function formatDuration(sec) {
   return remH ? `${d} 天 ${remH} 小时` : `${d} 天`;
 }
 
+function pad2(n) {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+/**
+ * 健壮格式化时间为可读字符串。
+ * 支持 Unix 毫秒/秒时间戳、纯数字时间戳字符串、Date 对象、ISO-8601 字符串。
+ * 无效值（null/undefined/NaN/非日期）统一返回 fallback（默认 '—'）。
+ *
+ * @param {number|string|Date|null|undefined} input
+ * @param {{ relative?: boolean, withSeconds?: boolean, fallback?: string, now?: number }} [opts]
+ */
+export function formatTime(input, opts = {}) {
+  const {
+    relative = false,
+    withSeconds,
+    fallback = '—',
+    now = Date.now(),
+  } = opts || {};
+
+  if (input === null || input === undefined || input === '') return fallback;
+
+  let date = null;
+  if (input instanceof Date) {
+    date = input;
+  } else if (typeof input === 'number') {
+    if (!Number.isFinite(input) || input <= 0) return fallback;
+    const ms = input < 1e11 ? input * 1000 : input;
+    date = new Date(ms);
+  } else if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return fallback;
+    if (/^\d{9,16}(?:\.\d+)?$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num <= 0) return fallback;
+      const ms = num < 1e11 ? num * 1000 : num;
+      date = new Date(ms);
+    } else {
+      date = new Date(trimmed);
+    }
+  } else {
+    return fallback;
+  }
+
+  const ts = date.getTime();
+  if (!Number.isFinite(ts)) return fallback;
+
+  if (relative) {
+    const diffMs = Number(now) - ts;
+    if (diffMs >= -5000) {
+      const diffSec = Math.max(0, Math.floor(diffMs / 1000));
+      if (diffSec < 45) return '刚刚';
+      if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+      if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+      if (diffSec < 7 * 86400) return `${Math.floor(diffSec / 86400)} 天前`;
+    }
+  }
+
+  const ref = new Date(now);
+  const y = date.getFullYear();
+  const m = pad2(date.getMonth() + 1);
+  const d = pad2(date.getDate());
+  const hh = pad2(date.getHours());
+  const mm = pad2(date.getMinutes());
+  const ss = pad2(date.getSeconds());
+
+  const sameYear = y === ref.getFullYear();
+  const sameDay = sameYear && date.getMonth() === ref.getMonth() && date.getDate() === ref.getDate();
+
+  if (sameDay) {
+    return withSeconds === false ? `${hh}:${mm}` : `${hh}:${mm}:${ss}`;
+  }
+  if (sameYear) {
+    return withSeconds === true ? `${m}-${d} ${hh}:${mm}:${ss}` : `${m}-${d} ${hh}:${mm}`;
+  }
+  return withSeconds === true ? `${y}-${m}-${d} ${hh}:${mm}:${ss}` : `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
 const HTML_ESC_MAP = {
   '&': '&amp;',
   '<': '&lt;',

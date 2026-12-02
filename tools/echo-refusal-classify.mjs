@@ -129,7 +129,7 @@ const RULES = [
   ['no v4 source row for sourceId ', 'SRCDB_SOURCE_ROW_MISSING', 'source-db'],
   ['ambiguous v4 source rows for sourceId ', 'SRCDB_SOURCE_ROW_AMBIGUOUS', 'source-db'],
   ['dbPath must be an existing v9 database (this stage never creates or migrates one): ', 'SRCDB_V9_MISSING', 'source-db'],
-  ['dbPath must live under the OS temporary directory for this stage: ', 'SRCDB_V9_NOT_TEMP', 'source-db'],
+  ['dbPath must live under the OS temporary directory unless allowExternalDb is explicitly true: ', 'SRCDB_V9_NOT_TEMP', 'source-db'],
   ['dbPath must not live inside outDir (the output triplet is written as one group)', 'SRCDB_V9_INSIDE_OUTDIR', 'source-db'],
   ['destination database lacks the v9 ECHO structure ', 'SRCDB_V9_NO_ECHO_STRUCTURE', 'source-db'],
   ['failed to put the destination connection into query_only mode; refusing to read a database', 'SRCDB_V9_NOT_QUERY_ONLY', 'source-db'],

@@ -14,11 +14,18 @@
 // ============================================================================
 
 // ★ 2026-12-02 复核修：补全缺失的 node:fs 导入，使库后建时能自动清除 storeErr 并打开 meta.sqlite。
+// ★ 2026-12-03 性能修：大库（>= 32MB）上的 /api/search 全部转入独立 Worker 线程并施加 8s 超时熔断，
+//   彻底杜绝英文/符号 raw-scan 在 12GB+ 生产库上同步冻结 Node 主事件循环 300+ 秒。
 import fs from 'node:fs'
+import { Worker } from 'node:worker_threads'
 import { openMetaStore } from '../db/index.mjs'
 
 const DEFAULT_LIMIT = 20
 const MAX_LIMIT = 50
+const LARGE_DB_WORKER_BYTES = 32 * 1024 * 1024
+const HTTP_SEARCH_TIMEOUT_MS = 8000
+const SEARCH_WORKER_URL = new URL('../db/search-worker.mjs', import.meta.url)
+const activeWorkers = new Set()
 
 let store = null
 let storeErr = null
@@ -142,7 +149,91 @@ export function handleSearchEndpoint (req, res, opts) {
     return true
   }
 
-  const st = ensureStore(opts && opts.dbPath)
+  const dbPath = opts && opts.dbPath
+  let dbBytes = 0
+  try { dbBytes = dbPath ? fs.statSync(dbPath).size : 0 } catch { dbBytes = 0 }
+
+  // 大库（>= 32MB）：强制走独立 Worker + 8s 熔断，确保 Node 主事件循环 0ms 阻塞
+  if (dbPath && dbBytes >= LARGE_DB_WORKER_BYTES) {
+    const t0 = Date.now()
+    const timeoutMs = Number(opts && opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : HTTP_SEARCH_TIMEOUT_MS
+    let settled = false
+    const worker = new Worker(SEARCH_WORKER_URL, { workerData: { dbPath, q, limit } })
+    worker.unref?.()
+    activeWorkers.add(worker)
+
+    const cleanup = () => {
+      activeWorkers.delete(worker)
+      clearTimeout(timer)
+    }
+
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      try { worker.terminate() } catch {}
+      lastUsedAt = Date.now()
+      searches++
+      const payload = {
+        ok: true,
+        query: q,
+        took_ms: Date.now() - t0,
+        timedOut: true,
+        partial: true,
+        hits: [],
+        counts: { hits: 0, candidates: 0, scanned: 0 },
+        index: null,
+        hint: '当前查询在超大会话帧库触发了全表扫描并达到 8s 保护上限，已自动中止以保持服务零卡顿；建议切换「ECHO 真索引」或输入中文关键词。',
+      }
+      reply(200, payload)
+    }, timeoutMs)
+    timer.unref?.()
+
+    worker.on('message', (msg) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      const took = Date.now() - t0
+      lastUsedAt = Date.now()
+      if (msg && msg.ok) {
+        searches++
+        const payload = {
+          ok: true,
+          query: q,
+          took_ms: took,
+          hits: msg.hits || [],
+          counts: msg.counts || { hits: 0, candidates: 0, scanned: 0 },
+          index: msg.index || null,
+        }
+        cachePut(ck, payload)
+        reply(200, payload)
+      } else {
+        failures++
+        const code = (msg && msg.code) || 'SEARCH_FAILED'
+        const statusCode = (code === 'MIGRATION_REQUIRED' || code === 'SCHEMA_TOO_NEW' || code === 'MIGRATION_HISTORY_BROKEN' || code === 'STORE_CLOSED') ? 503 : 500
+        reply(statusCode, { ok: false, error: statusCode === 503 ? '索引库还没就绪' : '检索失败', code, detail: (msg && msg.error) || '' })
+      }
+    })
+
+    worker.on('error', (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      failures++
+      reply(500, { ok: false, error: '检索工作线程异常', code: 'SEARCH_WORKER_ERROR', detail: String((err && err.message) || err).slice(0, 240) })
+    })
+
+    worker.on('exit', () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      failures++
+      reply(500, { ok: false, error: '检索工作线程提前退出', code: 'SEARCH_WORKER_EXIT' })
+    })
+    return true
+  }
+
+  const st = ensureStore(dbPath)
   if (!st) {
     failures++
     reply(503, { ok: false, error: '索引库打不开', detail: storeErr })
@@ -188,6 +279,10 @@ export function handleSearchEndpoint (req, res, opts) {
 
 /** 丢掉缓存的只读连接（下次请求重新打开）。测试与 core 收尾也用它。 */
 export function dropStore () {
+  for (const w of activeWorkers) {
+    try { w.terminate() } catch {}
+  }
+  activeWorkers.clear()
   if (store) { try { store.close() } catch {} }
   store = null
   storeErr = null

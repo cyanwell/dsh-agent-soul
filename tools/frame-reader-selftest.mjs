@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url'
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 const ROOT = path.resolve(HERE, '..')
 const FR = path.join(ROOT, 'src', 'organs', 'frame-reader.mjs')
-const CONTRACT = '<DshTools>/dsh-plugin-pruner/context-contract.mjs'
+const CONTRACT = path.join(HERE, 'fixtures', 'context-contract.mjs')
 
 let pass = 0
 let fail = 0

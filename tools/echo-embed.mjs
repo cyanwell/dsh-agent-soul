@@ -80,7 +80,39 @@ function assertFingerprint(actual, expected) {
   }
 }
 
+function isOnnxPlatformBindingError(err, platform, arch) {
+  const msg = String((err && err.message) || err || '');
+  const code = String((err && err.code) || '');
+  if (/onnxruntime_binding\.node/i.test(msg)) return true;
+  if (/bin[\\/]+napi-v\d+[\\/]/i.test(msg)) return true;
+  if (/onnxruntime-node/i.test(msg) && (/cannot find module|err_dlopen_failed|dlopen|unsupported|incompatible|not a valid win32/i.test(msg) || code === 'MODULE_NOT_FOUND' || code === 'ERR_DLOPEN_FAILED')) return true;
+  if (code === 'ERR_DLOPEN_FAILED' && /onnx/i.test(msg)) return true;
+  if ((platform !== 'win32' || arch !== 'x64') && /onnx|napi-v\d+|dlopen|wrong elf class|mach-o|glibc_/i.test(msg)) return true;
+  return false;
+}
+
+/**
+ * 将晦涩的 ONNX Runtime 原生绑定缺失/跨平台加载异常转换为人可读错误（code = MODEL_PLATFORM_UNSUPPORTED）。
+ * 若不属于平台绑定问题则原样返回原错误。
+ */
+export function classifyOnnxLoadError(err, env = {}) {
+  const platform = String(env.platform || process.platform);
+  const arch = String(env.arch || process.arch);
+  if (!isOnnxPlatformBindingError(err, platform, arch)) return err;
+  const wrapped = new Error(
+    '当前运行环境（' + platform + '/' + arch + '）缺少对应平台的 ONNX Runtime 原生绑定（onnxruntime_binding.node）。' +
+    '当前便携包内置仅携带 win32/x64 原生绑定；非该平台建议切换使用 ECHO FTS 全文检索或图记忆检索，或在模型目录补齐对应平台的 onnxruntime-node 绑定。'
+  );
+  wrapped.code = 'MODEL_PLATFORM_UNSUPPORTED';
+  wrapped.platform = platform;
+  wrapped.arch = arch;
+  wrapped.cause = err;
+  return wrapped;
+}
+
 export async function createBgeEmbedder(options = {}) {
+  const runtimePlatform = String(options.platform || process.platform);
+  const runtimeArch = String(options.arch || process.arch);
   const modelDir = path.resolve(options.modelDir || process.env.ECHO_BGE_MODEL_DIR || DEFAULT_MODEL_DIR);
   const expected = options.expectedModelFingerprint;
   const modelPath = path.join(modelDir, 'onnx', 'model_quantized.onnx');
@@ -103,10 +135,10 @@ export async function createBgeEmbedder(options = {}) {
   assertFingerprint(actual, expected);
 
   // ★★★ 2026-11-18 03:00 重测并改默认（开发者：「向量模型完完全全可以跑在GPU上呀」）：
-  //   device 决定用哪个执行后端。判据：**默认 GPU，起不来才退回 CPU**。
+  //   device 决定用哪个执行后端。判据：**Windows 默认 GPU（DirectML），起不来才退回 CPU；非 Windows 默认 CPU**。
   //   · 'dml'  = DirectML（Windows 上任意 DX12 显卡，本机 RTX 2070 Max-Q）
   //   · 'cuda' = 需要 CUDA 版 onnxruntime（本机装的是普通版，不走这条）
-  //   · 'cpu'  = 兜底（无显卡 / 驱动异常 / 显式指定）
+  //   · 'cpu'  = 兜底（无显卡 / 驱动异常 / 非 Windows / 显式指定）
   //
   //   ── 测法（要复现就照这个抄，别只看结论）─────────────────────────
   //   24 条真实长文本（从 echo_words 取 length(text)>=900，各截到 1000 字），
@@ -138,27 +170,52 @@ export async function createBgeEmbedder(options = {}) {
   //     模型 + tokenizer + 预处理 + 池化 + 归一化 —— 那些已经在 spec 里锁死了。
   //   ⇒ 反过来的边界也要说清：哪天换成 fp32、换模型或改预处理，
   //     modelSha256 / preprocessSpec 会变，**那才是必须重新向量化的分界**。
-    const wantDevice = options.device || process.env.ECHO_EMBED_DEVICE || 'dml';
+  const defaultDevice = runtimePlatform === 'win32' ? 'dml' : 'cpu';
+  const wantDevice = options.device || process.env.ECHO_EMBED_DEVICE || defaultDevice;
   let deviceNote = '';
   const makePipeline = options.pipelineFactory || (async () => {
-    const { pipeline, env } = require('@huggingface/transformers');
+    let transformersMod;
+    try {
+      transformersMod = require('@huggingface/transformers');
+    } catch (err) {
+      throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+    }
+    const { pipeline, env } = transformersMod;
     env.allowRemoteModels = false;
     env.allowLocalModels = true;
     env.localModelPath = modelDir;
     env.useBrowserCache = false;
     const build = (dev) => pipeline('feature-extraction', modelDir, { dtype: 'q8', device: dev });
-    if (wantDevice === 'cpu') { deviceNote = 'cpu(显式指定)'; return build('cpu'); }
+    if (wantDevice === 'cpu') {
+      deviceNote = runtimePlatform === 'win32' ? 'cpu(显式指定)' : 'cpu(' + runtimePlatform + '/' + runtimeArch + ')';
+      try {
+        return await build('cpu');
+      } catch (err) {
+        throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+      }
+    }
     try {
       const pipe = await build(wantDevice);
       deviceNote = wantDevice;
       return pipe;
     } catch (err) {
+      const classified = classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+      if (classified !== err && classified.code === 'MODEL_PLATFORM_UNSUPPORTED') throw classified;
       // ★ 退回 CPU 必须是**响亮的**：静默退回 = 用户以为在用显卡，实际在跑 CPU。
       deviceNote = 'cpu(回退：' + wantDevice + ' 起不来 —— ' + String((err && err.message) || err).slice(0, 120) + ')';
-      return build('cpu');
+      try {
+        return await build('cpu');
+      } catch (cpuErr) {
+        throw classifyOnnxLoadError(cpuErr, { platform: runtimePlatform, arch: runtimeArch });
+      }
     }
   });
-  const pipe = await makePipeline({ modelDir, dtype: 'q8', fingerprint: actual });
+  let pipe;
+  try {
+    pipe = await makePipeline({ modelDir, dtype: 'q8', fingerprint: actual });
+  } catch (err) {
+    throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+  }
   // 后端如实上报（调用方可据此判断「到底有没有在用显卡」）。
 
   async function embed(texts, kind) {

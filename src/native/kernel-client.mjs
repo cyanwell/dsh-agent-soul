@@ -13,6 +13,15 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 
+let activeKernelClient = null;
+
+export function getActiveKernel() {
+  if (activeKernelClient && typeof activeKernelClient.isReady === 'function' && activeKernelClient.isReady()) {
+    return activeKernelClient;
+  }
+  return null;
+}
+
 function isExecutableFile(filePath) {
   if (!filePath || typeof filePath !== 'string') return false;
   try {
@@ -293,6 +302,7 @@ export function createKernelClient(opts = {}) {
               pid = Number(info.pid || spawned.pid || 0);
               ready = true;
               ensureAgent();
+              activeKernelClient = api;
               log('[rust-kernel] 已就绪 pid=' + pid + ' port=' + port);
               settle(true);
               return;
@@ -317,6 +327,7 @@ export function createKernelClient(opts = {}) {
           pid = 0;
           child = null;
           startPromise = null;
+          if (activeKernelClient === api) activeKernelClient = null;
           resetMetrics();
         }
         if (!stopping && !resolved) {
@@ -347,6 +358,7 @@ export function createKernelClient(opts = {}) {
     pid = 0;
     child = null;
     startPromise = null;
+    if (activeKernelClient === api) activeKernelClient = null;
     resetMetrics();
     if (agent) {
       try { agent.destroy(); } catch {}
@@ -548,7 +560,20 @@ export function createKernelClient(opts = {}) {
     return requestJson('GET', '/kernel/soul-scan?' + qs.toString(), null, ms);
   }
 
-  return {
+  function fsSweepStats({ dirs, maxFiles, extensions, maxTopRecent, recursive, maxDepth } = {}, ms = 3000) {
+    if (!ready || !port || !Array.isArray(dirs) || dirs.length === 0) {
+      return Promise.resolve(null);
+    }
+    const body = { dirs: dirs.map((d) => String(d)) };
+    if (Number.isFinite(Number(maxFiles)) && Number(maxFiles) > 0) body.maxFiles = Math.floor(Number(maxFiles));
+    if (Array.isArray(extensions) && extensions.length > 0) body.extensions = extensions.map((e) => String(e));
+    if (Number.isFinite(Number(maxTopRecent)) && Number(maxTopRecent) > 0) body.maxTopRecent = Math.floor(Number(maxTopRecent));
+    if (typeof recursive === 'boolean') body.recursive = recursive;
+    if (Number.isFinite(Number(maxDepth)) && Number(maxDepth) >= 0) body.maxDepth = Math.floor(Number(maxDepth));
+    return requestJson('POST', '/kernel/fs/sweep-stats', body, ms);
+  }
+
+  const api = {
     get binPath() { return binPath; },
     isAvailable: computeAvailable,
     isReady() { return ready; },
@@ -567,6 +592,7 @@ export function createKernelClient(opts = {}) {
     diagnoseSession,
     pushIndexRow,
     soulScan,
+    fsSweepStats,
 
     // Backwards-compatible aliases used by existing web/store callers
     overview: (fresh = false, ms = 4000) => getOverview(fresh, ms),
@@ -579,5 +605,8 @@ export function createKernelClient(opts = {}) {
     recent: (sid, limit = 60, ms = 3000) => readRecentFrames(sid, { limit, tail: true, timeoutMs: ms }),
     diagnose: (params = {}, ms = 4000) => diagnoseSession(params, ms),
     pushRow: (sessionId, row) => pushIndexRow(sessionId, row, 1000),
+    fsSweep: (params = {}, ms = 3000) => fsSweepStats(params, ms),
   };
+
+  return api;
 }

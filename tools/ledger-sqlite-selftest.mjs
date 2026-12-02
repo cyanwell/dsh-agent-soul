@@ -341,18 +341,27 @@ try {
   assert.equal(store.listLedger({ type: 'fact' })[0].text, 'fixture fact');
   assert.equal(store.ledgerStats().total, 11);
 
-  // ── lead 换届口径（2026-11-17 新增）：插在这里是因为上面的行序断言已走完 ──
-  //    三条判据：当前主导可交班 / 陌生人被拒 / 不带 ref 被宪章闸门拒 / 历史 lead 不参与。
+  // ── lead 换届口径（2026-11-21 新契约）：去掉「必须是当前 lead」代码死锁 ──
+  //    新容器换届必然不是旧 lead；授权决策归人拍板，代码保留三条自证闸门：
+  //      ① 必须带合法 canonical UUID sessionId（LEDGER_IDENTITY_REQUIRED / INVALID_INPUT）；
+  //      ② 必须带 ref（MO_LEAD_REF_REQUIRED）；
+  //      ③ 必须带世代自述「第 N 代」（MO_LEAD_GENERATION_REQUIRED）；
+  //      ④ 换届后 latestLead 切换到新会话，旧 lead 再写 promise 被 MO_NOT_CURRENT_LEAD 拒。
   const h1 = store.appendLedger({ type: 'lead', text: '第 2 代 · 自己交班', ref: 'fixture:handover' }, { sessionId: LEAD_SESSION });
   assert.equal(h1.type, 'lead');
   assert.equal(store.latestLead().by, '12345678');
+  const h2 = store.appendLedger({ type: 'lead', text: '第 3 代 · 新容器合法换届', ref: 'fixture:handover-new' }, { sessionId: OTHER_SESSION });
+  assert.equal(h2.type, 'lead');
+  assert.equal(store.latestLead().by, '99999999');
+  assert.throws(() => store.appendLedger({ type: 'promise', text: '旧 lead 换届后不能再立承诺' }, { sessionId: LEAD_SESSION }),
+    (err) => err.code === 'LEDGER_PROMISE_DENIED' && /MO_NOT_CURRENT_LEAD/.test(err.message));
   const totalAfterHandover = store.ledgerStats().total;
-  assert.throws(() => store.appendLedger({ type: 'lead', text: '第 3 代 · 陌生人来抢', ref: 'fixture:stranger' }, { sessionId: OTHER_SESSION }),
-    (err) => err.code === 'LEDGER_LEAD_AUTH_REQUIRED' && /current live lead/.test(err.message));
-  assert.equal(store.ledgerStats().total, totalAfterHandover, '被拒的那次不许留下行');
-  assert.throws(() => store.appendLedger({ type: 'lead', text: '第 3 代 · 没写出处' }, { sessionId: LEAD_SESSION }),
+  assert.throws(() => store.appendLedger({ type: 'lead', text: '第 4 代 · 没写出处' }, { sessionId: OTHER_SESSION }),
     (err) => /MO_LEAD_REF_REQUIRED/.test(err.message));
-  console.log('PASS lead handover: current live lead writes, stranger refused, missing ref refused, rejected write leaves no row');
+  assert.throws(() => store.appendLedger({ type: 'lead', text: '没写代次', ref: 'fixture:no-gen' }, { sessionId: OTHER_SESSION }),
+    (err) => /MO_LEAD_GENERATION_REQUIRED/.test(err.message));
+  assert.equal(store.ledgerStats().total, totalAfterHandover, '被拒的那次不许留下行');
+  console.log('PASS lead handover: successor session writes lead, previous lead loses promise right, missing ref/generation refused, rejected write leaves no row');
   console.log('PASS v5 -> v9 upgrade; applied v1-v5 checksums unchanged, v1-v8 digests stable; reopen at schema 9');
   console.log('PASS v8 trigger surface: 8 mo_ledger triggers (old five + 3 import guards), no MO_LEAD_AUTH_REQUIRED SQL');
   console.log('PASS v9 surface: 5 echo tables + 2 fts5 virtual tables + 6 named indexes; 21 triggers (builds 2, frame_index 4 incl. idx: guards)');

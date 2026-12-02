@@ -440,6 +440,15 @@ data/
 
 ## 更新记录
 
+### 1.5.0 v4（2026-12-03）
+- **原生 Rust GPU 桌面端、SQLite 主动记忆《墨》、HMM 图脉冲单条主动推送与全量工程加固正式版**：
+  - **纯原生 Rust GPU 桌面客户端（`native/agent-soul-desktop` → `bin/AgentSoulNative.exe`）**：基于 `eframe/egui`（OpenGL GPU 渲染）+ `tokio/hyper` 打造，**零 WebView2、零浏览器套壳、零外部 MinGW DLL 依赖**（~9.8 MB），自带 Windows 系统中文字体加载（`msyh.ttc`）、Windows JobObject 进程树生命周期管理（支持取消「关窗停 Core」时主动清除 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）、6 大实连 API 工作台与 `--self-check` 无头自检，`findUserPathsInBinary` 零路径泄露。
+  - **《墨》主动记忆全面启用 SQLite（`mo_ledger`）并退役 JSONL**：落地 `src/db/ledger-migration.mjs`、`tools/migrate-ledger-to-sqlite.mjs` 与 SQLite-Only `src/organs/ledger-service.mjs`（0 字节写 JSONL），支持跨进程 `meta-lock` 幂等迁移与只读退役凭据（`.retired.json`）；开放受控主动记忆写通道（`soul_ledger_append` / `POST /api/ledger/append`，放行 `fact/gain/loss/shelved/persona/container`，`promise` 死守人签双闸与 SQLite `MO_PROMISE_DELEGATED`）；新增 `ref` 门牌强校验与 **墨 ⇄ ECHO 双向追溯**（`soul_ledger_trace` / `GET /api/ledger/trace/:rowId`）及首装防空种子。
+  - **ECHO 图记忆 HMM 会话级临时权重 & Top-1 专注主动推送**：新增 `src/db/echo-graph-hmm.mjs`、`src/web/echo-query-http.mjs` 与 `soul_echo_pulse` MCP 工具；临时权重随会话推进沿图边（`adjacent`/`same_block`/`block_chain`）逐步抬升，突破阈值时**每次严格只推送 1 条最强相关记忆（Top-1）**并附带完整可追溯推理链路（`Seed → Edge → Activated Node → Ptr`）；换话题自动衰减回收旧权重，仅真正采纳打开时记入 `gn.calls + 1`；同步接入 `AgentLoop` 回合前自动联想。
+  - **Rust 内核 `v0.4.0` 与大库事件循环零冻结根治**：消除 `store.rs` 中 `(size / 420.0)` 估算改用 `memchr` 流式精确计行与缓存；新增 `POST /kernel/fs/sweep-stats` 并发目录扫描与 15s/30s TTL 缓存；将 `/api/echo/authority-view` 与 `/api/search` 在超大库上的耗时查询全部卸载至独立 `worker_threads` 并设保护熔断，取消开机无条件 139s 句窗矩阵同步阻塞，常驻内存由 ~1.1 GB 压降至 ~80 MB、并发 `/api/health` 保持毫秒级响应。
+  - **前端设计升级：Live2D 二级弹簧连贯动作、Soul 六层一镜到底联动与真 ECHO 中枢**：`src/web/shared/live2d-stage.js` 引入 7 节点二级耦合阻尼弹簧链、5 套多段剧情动作状态机（含 `proactive_memory` 主动联想晶蝶连招）、300ms 光学过渡与月辉残影光带；`src/web/galaxy.html` 实现 Soul 六层状态与星系 ↔ Live2D 一镜到底联动（零全屏 `filter: blur()`）及右上角 HMM Top-1 主动记忆浮层胶囊；`src/web/echo.html` 拆分 4 路真检索引擎（`echo-fts` / `echo-graph` / `frames` / `sessions`）并新增《墨》SQLite 主动记忆台与 HMM 图脉冲演练观测台；扩充 9 态全动透明立绘与 2 张定制深空墨曜背景资产。
+  - **1.4.0 核验报告 P0–P3 与工程门禁全量收口**：修复 `/plugins` `formatTime` 缺失导出崩溃并新增静态模块导入与 `node --check` 硬门禁（`test/ui-module-imports.test.mjs`）；统一全站「已连接」与「已安装 · 未连控制通道」3 态宿主语义；修复手机通道 `http://http://` 重复前缀与 `HEAD` 0 字节体；实现 `Installer.cs` / `Setup.cs` 双阶段暂存真原子回滚与 `/Rollback`；补齐 PowerShell Authenticode 签名回退管线；修复 `echo.mjs` raw-scan `content_class` 过滤、`migrate.mjs` `targetVersion`、v11 canonical 白名单与 `AGENT_SOUL_READONLY=1` Aurabot 只读守卫；清零所有 Rust 集成测试无条件 `t.skip`。
+
 ### 1.4.0 v4（2026-12-02）
 - **下一代双核微内核架构与跨平台联邦协作正式上线**：
   - **零依赖 ESM 热加载插件微内核（"Everything is a Plugin"）**：新增 `src/kernel/plugin-host.mjs`、`src/kernel/plugins-http.mjs` 与 `src/plugins/index.mjs`，支持零重启 ESM 热重载（HMR）、作用域 `PluginContext` 资源 LIFO 100% 自动回收（零泄漏）、故障隔离自动回退、`<dataDir>/plugins/` 用户热插拔目录与一键脚手架生成，以及 20 代灵魂时光机快照回滚。

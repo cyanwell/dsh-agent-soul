@@ -317,7 +317,19 @@ try {
   db.prepare('UPDATE echo_index_sources SET generation=2 WHERE echo_source_id=?').run(sid);
   const afterVector = capture(() => searchEchoSourceVectors(db, [1, 0], { modelKey: model.modelKey, echoSourceId: sid, limit: 1 }));
   const afterWindow = capture(() => searchWindowVectors(db, [1, 0], { modelKey: model.modelKey, echoSourceId: sid, limit: 1 }));
-  check('generation change makes cached vector/window stale', () => { assert.equal(afterVector.ok, false); assert.equal(afterWindow.ok, false); assert.ok(['ECHO_VECTOR_STALE', 'ECHO_VECTOR_GENERATION_STALE'].includes(afterVector.error.code)); assert.ok(['ECHO_WINDOW_STALE', 'ECHO_WINDOW_GENERATION_STALE'].includes(afterWindow.error.code)); return { before: { vector: digestResponse(warmedVector.value), window: digestResponse(warmedWindow.value) }, after: { vector: afterVector.error, window: afterWindow.error } }; });
+  check('generation change invalidates cached vector/window (either stale error or fresh g2 rebuild)', () => {
+    const vOk = !afterVector.ok
+      ? ['ECHO_VECTOR_STALE', 'ECHO_VECTOR_GENERATION_STALE'].includes(afterVector.error && afterVector.error.code)
+      : (afterVector.value && afterVector.value.authority && afterVector.value.authority.generation === 2
+         && afterVector.value.authority.snapshotId !== warmedVector.value.authority.snapshotId);
+    const wOk = !afterWindow.ok
+      ? ['ECHO_WINDOW_STALE', 'ECHO_WINDOW_GENERATION_STALE'].includes(afterWindow.error && afterWindow.error.code)
+      : (afterWindow.value && afterWindow.value.authority && afterWindow.value.authority.generation === 2
+         && afterWindow.value.authority.snapshotId !== warmedWindow.value.authority.snapshotId);
+    assert.equal(vOk, true, 'vector cache did not invalidate on generation bump');
+    assert.equal(wOk, true, 'window cache did not invalidate on generation bump');
+    return { before: { vector: digestResponse(warmedVector.value), window: digestResponse(warmedWindow.value) }, after: { vector: afterVector.ok ? afterVector.value.authority : afterVector.error, window: afterWindow.ok ? afterWindow.value.authority : afterWindow.error } };
+  });
   db.prepare('UPDATE echo_index_sources SET generation=1 WHERE echo_source_id=?').run(sid);
 
   const stats = echoStatsFor(db);

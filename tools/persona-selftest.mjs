@@ -1,12 +1,23 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PersonaLayer, TIER } from '../src/persona/layer.mjs';
 const ok = []; const bad = [];
 const push = (n, c, e) => (c ? ok : bad).push((c ? '✓ ' : '✗ ') + n + (e ? '  → ' + e : ''));
 
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'persona-selftest-'));
+const fSelf = path.join(TMP, 'SELF.md');
+const fAgentsGlobal = path.join(TMP, 'AGENTS-global.md');
+const fAgentsWs = path.join(TMP, 'AGENTS-ws.md');
+fs.writeFileSync(fSelf, '# SELF\n\n核心身份与不可违背边界。\n' + '核心规则条目。\n'.repeat(12), 'utf8');
+fs.writeFileSync(fAgentsGlobal, '# AGENTS 全局约定\n\n' + '全局工作规范与流程说明条目，确保小预算场景触发可压缩层裁剪。\n'.repeat(60), 'utf8');
+fs.writeFileSync(fAgentsWs, '# AGENTS 工作区约定\n\n' + '工作区协作与验证约定条目。\n'.repeat(25), 'utf8');
+
 const FILES = [
-  { path: '<MemoryDir>/hub/SELF.md', tier: TIER.CORE, name: 'SELF' },
-  { path: '<DshHome>/home/AGENTS.md', tier: TIER.WORK, name: 'AGENTS全局' },
-  { path: '<SoulWorkspace>/AGENTS.md', tier: TIER.WORK, name: 'AGENTS工作区' },
-  { path: 'D:/不存在的文件.md', tier: TIER.CONTEXT, name: '缺失的' },
+  { path: fSelf, tier: TIER.CORE, name: 'SELF' },
+  { path: fAgentsGlobal, tier: TIER.WORK, name: 'AGENTS全局' },
+  { path: fAgentsWs, tier: TIER.WORK, name: 'AGENTS工作区' },
+  { path: path.join(TMP, 'does-not-exist.md'), tier: TIER.CONTEXT, name: '缺失的' },
 ];
 
 // —— 场景 A：默认预算（80000，足够装下真实人格） ——
@@ -36,6 +47,7 @@ c.load([FILES[0]]);
 const oc = c.render();
 push('预算 100 时 CORE 也不裁', oc.text.includes('SELF'), '装进来 ' + oc.used + 'B（超预算 ' + (oc.used - 100) + 'B 仍然保留）');
 
+try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 console.log(''); console.log('=== 人格层自检 ==='); console.log('');
 console.log(ok.join('\n'));
 if (bad.length) { console.log(''); console.log(bad.join('\n')); }

@@ -1,13 +1,18 @@
 {
   "id": "default",
-  "name": "月蝶星灵 · 4表情全动 Live2D",
-  "subtitle": "冰蓝渐变紫发 · 睁眼/眨眼/轻语/警觉四态像素级全动驱动",
+  "name": "AgentSoul 灵境 · 9态全动 Live2D",
+  "subtitle": "冰蓝渐变紫发 · 待机/眨眼/轻语/警觉/挥手/思考/专注/蝶讯/小憩九态像素级全动驱动",
   "preview": "base.png",
   "layers": {
     "base": "base.png",
     "eyesClosed": "eyesClosed.png",
     "mouthOpen": "mouthOpen.png",
-    "alert": "alert.png"
+    "alert": "alert.png",
+    "happy": "happy.png",
+    "think": "think.png",
+    "focus": "focus.png",
+    "butterfly": "butterfly.png",
+    "sleepy": "sleepy.png"
   },
   "rig": {
     "headPivotY": 0.31,
@@ -18,6 +23,8 @@
     "eyeLeftX": 0.44,
     "eyeRightX": 0.56,
     "mouthY": 0.275,
+    "hairpinLeftX": 0.33,
+    "hairpinLeftY": 0.165,
     "breathAmp": 0.016,
     "swayAmp": 0.014,
     "hairWaveAmp": 0.012

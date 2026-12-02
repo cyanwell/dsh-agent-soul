@@ -1,12 +1,85 @@
+use memchr::memchr_iter;
 use memchr::memmem::Finder;
+use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
+
+const LINE_COUNT_CHUNK_BYTES: usize = 64 * 1024;
+const LINE_COUNT_CACHE_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LineCountCacheKey {
+    path: PathBuf,
+    size: u64,
+    mtime_ms_bits: u64,
+}
+
+fn line_count_cache() -> &'static Mutex<HashMap<LineCountCacheKey, u64>> {
+    static CACHE: OnceLock<Mutex<HashMap<LineCountCacheKey, u64>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Counts exact lines in a file by streaming 64 KiB chunks with SIMD `memchr::memchr_iter`.
+/// - 0-byte empty file -> 0
+/// - File ending with `\n` -> exact number of `\n`
+/// - Non-empty file not ending with `\n` -> number of `\n` + 1
+pub fn count_exact_lines(path: &Path) -> std::io::Result<u64> {
+    let mut f = File::open(path)?;
+    let mut buf = [0u8; LINE_COUNT_CHUNK_BYTES];
+    let mut lines = 0u64;
+    let mut total_bytes = 0u64;
+    let mut last_byte = 0u8;
+
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        lines += memchr_iter(b'\n', &buf[..n]).count() as u64;
+        last_byte = buf[n - 1];
+    }
+
+    if total_bytes == 0 {
+        return Ok(0);
+    }
+    if last_byte != b'\n' {
+        lines += 1;
+    }
+    Ok(lines)
+}
+
+/// Exact newline count cached in memory by `(path, size, mtime_ms)`.
+pub fn count_exact_lines_cached(path: &Path, size: u64, mtime_ms_val: f64) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    let key = LineCountCacheKey {
+        path: path.to_path_buf(),
+        size,
+        mtime_ms_bits: mtime_ms_val.to_bits(),
+    };
+    {
+        let cache = line_count_cache().lock();
+        if let Some(&cached) = cache.get(&key) {
+            return cached;
+        }
+    }
+
+    let exact = count_exact_lines(path).unwrap_or(0);
+    let mut cache = line_count_cache().lock();
+    if cache.len() >= LINE_COUNT_CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, exact);
+    exact
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -277,7 +350,7 @@ struct MetaCacheHeader {
     n: Option<u64>,
 }
 
-fn normalize_meta(mut m: SessionMeta) -> SessionMeta {
+fn normalize_meta(mut m: SessionMeta, frames_path: Option<&Path>) -> SessionMeta {
     let created = m.created_at.or(m.t);
     m.created_at = created;
     m.t = created;
@@ -288,7 +361,9 @@ fn normalize_meta(mut m: SessionMeta) -> SessionMeta {
     m.preset = preset;
 
     if m.lines == 0 && m.bytes > 0 {
-        m.lines = (m.bytes as f64 / 420.0).ceil().max(1.0) as u64;
+        if let Some(fp) = frames_path {
+            m.lines = count_exact_lines_cached(fp, m.bytes, m.mtime);
+        }
     }
     m
 }
@@ -409,11 +484,13 @@ fn load_meta_cache(data_dir: &Path, stamp: &str) -> Option<Vec<SessionMeta>> {
     let expected_n = head.n? as usize;
     let mut out = Vec::with_capacity(expected_n);
     let mut line = String::new();
+    let sessions_root = data_dir.join("sessions");
     while reader.read_line(&mut line).ok()? > 0 {
         let t = line.trim();
         if !t.is_empty() {
             if let Ok(m) = serde_json::from_str::<SessionMeta>(t) {
-                out.push(normalize_meta(m));
+                let fp = sessions_root.join(&m.id).join("frames.jsonl");
+                out.push(normalize_meta(m, Some(&fp)));
             }
         }
         line.clear();
@@ -458,7 +535,7 @@ pub fn scan_sessions(data_dir: &Path, fresh: bool) -> Vec<SessionMeta> {
         let created = h.t.or(h.created_at);
         let persona = h.persona.clone().or_else(|| h.preset.clone());
         let preset = h.preset.or_else(|| persona.clone());
-        let lines = (size as f64 / 420.0).ceil().max(1.0) as u64;
+        let lines = count_exact_lines_cached(&frames_path, size, mtime);
         out.push(SessionMeta {
             id,
             cwd: h.cwd,
@@ -1048,6 +1125,96 @@ mod tests {
         let idx2 = build_or_refresh_index(&dir, Some(&snap), true);
         let ptr_after = Arc::as_ptr(idx2.rows_by_sid.get("s_persona").expect("rows2"));
         assert_eq!(ptr_before, ptr_after, "unchanged session should reuse Arc");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_exact_line_count_empty_single_five_and_uneven_137_lines() {
+        let dir = make_temp_dir("exact-lines");
+        let sessions = dir.join("sessions");
+
+        // 0-byte empty file -> exact 0 lines
+        let empty_path = dir.join("empty.jsonl");
+        File::create(&empty_path).expect("create empty");
+        assert_eq!(count_exact_lines(&empty_path).expect("empty count"), 0);
+        assert_eq!(count_exact_lines_cached(&empty_path, 0, 0.0), 0);
+
+        // Non-empty single line WITHOUT trailing newline -> exact 1 line
+        let no_nl_dir = sessions.join("s_1_no_nl");
+        fs::create_dir_all(&no_nl_dir).expect("mkdir s_1_no_nl");
+        let no_nl_path = no_nl_dir.join("frames.jsonl");
+        fs::write(
+            &no_nl_path,
+            r#"{"seq":0,"t":1700000100000,"type":"session","id":"s_1_no_nl","cwd":"/ws","persona":"p"}"#,
+        )
+        .expect("write s_1_no_nl");
+        assert_eq!(count_exact_lines(&no_nl_path).expect("1 line no nl"), 1);
+
+        // 5 lines with trailing newline -> exact 5 lines (even though bytes are small)
+        let s5_dir = sessions.join("s_5_lines");
+        fs::create_dir_all(&s5_dir).expect("mkdir s_5_lines");
+        let mut s5_content = String::from(
+            "{\"seq\":0,\"t\":1700000200000,\"type\":\"session\",\"id\":\"s_5_lines\"}\n",
+        );
+        for i in 1..5 {
+            s5_content.push_str(&format!("{{\"seq\":{},\"t\":1,\"type\":\"u\",\"text\":\"x\"}}\n", i));
+        }
+        fs::write(s5_dir.join("frames.jsonl"), &s5_content).expect("write s_5_lines");
+
+        // 137 lines with wildly uneven lengths (short lines + >64KiB super-long lines crossing chunk boundary)
+        // Byte-based estimation would be wildly wrong (~350+ lines), exact must be 137!
+        let s137_dir = sessions.join("s_137_uneven");
+        fs::create_dir_all(&s137_dir).expect("mkdir s_137_uneven");
+        let mut s137_content = String::from(
+            "{\"seq\":0,\"t\":1700000300000,\"type\":\"session\",\"id\":\"s_137_uneven\"}\n",
+        );
+        let huge_payload = "A".repeat(70_000);
+        for i in 1..137 {
+            if i == 10 || i == 90 {
+                s137_content.push_str(&format!(
+                    "{{\"seq\":{},\"t\":1,\"type\":\"assistant\",\"text\":\"{}\"}}\n",
+                    i, huge_payload
+                ));
+            } else if i == 136 {
+                // Final line deliberately omits trailing '\n'
+                s137_content.push_str(&format!("{{\"seq\":{},\"type\":\"u\",\"text\":\"end\"}}", i));
+            } else {
+                s137_content.push_str(&format!("{{\"seq\":{},\"type\":\"u\",\"text\":\"{}\"}}\n", i, i));
+            }
+        }
+        let s137_path = s137_dir.join("frames.jsonl");
+        fs::write(&s137_path, &s137_content).expect("write s_137_uneven");
+
+        let metas = scan_sessions(&dir, true);
+        assert_eq!(metas.len(), 3);
+
+        let m1 = metas.iter().find(|m| m.id == "s_1_no_nl").expect("m1");
+        assert_eq!(m1.lines, 1);
+
+        let m5 = metas.iter().find(|m| m.id == "s_5_lines").expect("m5");
+        assert_eq!(m5.lines, 5);
+
+        let m137 = metas.iter().find(|m| m.id == "s_137_uneven").expect("m137");
+        assert_eq!(m137.lines, 137);
+        assert!(m137.bytes > 140_000, "file should be large enough to expose naive byte estimation");
+
+        // Second scan hits cache and returns identical exact counts
+        let metas_cached = scan_sessions(&dir, true);
+        let m137_cached = metas_cached.iter().find(|m| m.id == "s_137_uneven").expect("m137 cached");
+        assert_eq!(m137_cached.lines, 137);
+
+        // Appending a new line changes size -> cache key invalidates and count increments to 138
+        let mut f_app = fs::OpenOptions::new()
+            .append(true)
+            .open(&s137_path)
+            .expect("open append");
+        write!(f_app, "\n{{\"seq\":137,\"type\":\"u\",\"text\":\"extra\"}}\n").expect("append");
+        drop(f_app);
+
+        let metas_after = scan_sessions(&dir, true);
+        let m137_after = metas_after.iter().find(|m| m.id == "s_137_uneven").expect("m137 after");
+        assert_eq!(m137_after.lines, 138);
 
         let _ = fs::remove_dir_all(&dir);
     }

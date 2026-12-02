@@ -34,9 +34,10 @@ try {
   fs.writeFileSync(path.join(root, 'core.lock'), JSON.stringify({ pid: 4202, startedAt: managed.startedAt }), { flag: 'w' });
   result = call({ url: '/api/manager-proof', method: 'GET', headers: { 'x-soul-token': 'test-token' } }); assert.equal(result.response.status, 409); assert.equal(result.response.body.code, 'manager-identity-unavailable'); passed++;
   const [serverText, coreText] = await Promise.all([readFile(new URL('../src/web/server.mjs', import.meta.url), 'utf8'), readFile(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')]);
-  const authAt = serverText.indexOf('if (needsAuth(p, req.method) && !auth.ok(req, url))');
-  const readonlyAt = serverText.indexOf('if (readonlyEnabled()) {', authAt);
-  const proofAt = serverText.indexOf("if (p === '/api/manager-proof' && managerProofHandler)", readonlyAt);
+  const authMatch = serverText.match(/if \(needsAuth\(p, req\.method(?:,\s*req)?\) && !auth\.ok\(req, url\)\)/);
+  const authAt = authMatch ? authMatch.index : -1;
+  const readonlyAt = serverText.indexOf('if (readonlyEnabled()) {', Math.max(0, authAt));
+  const proofAt = serverText.indexOf("if (p === '/api/manager-proof' && managerProofHandler)", Math.max(0, readonlyAt));
   assert(authAt >= 0 && readonlyAt > authAt && proofAt > readonlyAt, 'shared auth then readonly gate then proof route');
   assert(coreText.includes("if (p !== '/api/shutdown') return false;"), 'existing shutdown wrapper remains separate'); passed++;
   console.log('manager-proof-route-selftest: ' + passed + '/8 PASS (TEMP lock reader)');

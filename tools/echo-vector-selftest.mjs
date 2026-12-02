@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // tools/echo-vector-selftest.mjs —— 向量层管道（临时库，绝不碰生产）。
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { openMetaStore } from '../src/db/index.mjs';
 import { registerEchoVectorModel, putEchoSourceVectors, deleteEchoSourceVectors, searchEchoSourceVectors } from '../src/db/echo-vectors.mjs';
 import { createBgeEmbedder, buildModelFingerprint } from '../tools/echo-embed.mjs';
+
+const REPO_ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 
 const ok=[]; const bad=[];
 const t=(n,c,d)=>{ (c?ok:bad).push(n+(c?'':'  ← '+String(d))); };
@@ -28,7 +31,7 @@ const ins=db.prepare('INSERT INTO echo_words (echo_source_id, word_ord, src_line
 // DDL 约束（已读原文，不是猜）：src_line >= 1；(session,seq) 唯一；kind/role 不得是 reasoning/thinking。
 words.forEach((w,i)=> ins.run(SRC,i,i+1,'2026-11-17T00:00:00Z','sess-selftest','w',i,0,'log','user','text',w.length,0,w,sha256(w)));
 
-const modelDir='<RepoRoot>/models/bge-small-zh';
+const modelDir=process.env.ECHO_BGE_MODEL_DIR ? path.resolve(process.env.ECHO_BGE_MODEL_DIR) : path.join(REPO_ROOT,'models','bge-small-zh');
 const fp=buildModelFingerprint({ modelDir, modelBytes:fs.readFileSync(path.join(modelDir,'onnx','model_quantized.onnx')), tokenizerBytes:fs.readFileSync(path.join(modelDir,'tokenizer.json')), configBytes:fs.readFileSync(path.join(modelDir,'config.json')), transformersVersion:'4.3.2' });
 // ★ modelKey 必须是 64 位 hash（源码 isHash 校验），不是名字。
 const MODEL_KEY = sha256('bge-small-zh-v1.5|q8|512');
@@ -38,7 +41,7 @@ const reg=registerEchoVectorModel(db, spec);
 // modelKey 是 spec 的 canonical sha256，不是我传进去的名字。
 t('登记模型', /^[0-9a-f]{64}$/.test(reg.modelKey) && reg.modelKey===reg.specSha256 && reg.dimension===512, JSON.stringify(reg));
 
-const emb=await createBgeEmbedder({ expectedModelFingerprint: fp });
+const emb=await createBgeEmbedder({ modelDir, expectedModelFingerprint: fp });
 const vecs=await emb.embedDocuments(words);
 const rows=words.map((w,i)=>({ wordOrd:i, contentHash:sha256(w), vector:vecs[i].vector }));
 const put=putEchoSourceVectors(db, SRC, spec, rows);

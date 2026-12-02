@@ -16,6 +16,7 @@
 // ★ 这个模块**不启动任何东西、不写任何文件**，纯读。
 
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -32,17 +33,21 @@ import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { readCleanupState } from '../organs/cleanup.mjs';
 import { Diary } from './diary.mjs';
 import { openMetaStore } from '../db/index.mjs';
+import { getActiveKernel } from '../native/kernel-client.mjs';
 
 // ── 0 · 常量与路径 ────────────────────────────────────────────────────
 
 /** 活跃会话窗口。★ 30 分钟不是拍的：写入粒度是「步」，5 分钟会把跑长工具的活会话判死。 */
 export const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
-/** stat 结果的内存 TTL。★ readdir 不带 mtime，stat 是唯一来源；全量 stat 约 300ms，不能每请求都做。 */
-const STAT_TTL_MS = 20 * 1000;
+/** 目录扫描与档案读数的内存 TTL（15 秒 + in-flight 并发合并，彻底避免重复全目录扫盘阻塞事件循环）。 */
+const STAT_TTL_MS = 15 * 1000;
+const ARCHIVE_TTL_MS = 15 * 1000;
 /** 解析上限：projcache 单文件最大实测 319KB，2MB 是给异常留的闸。 */
 const MAX_PARSE_BYTES = 2 * 1024 * 1024;
 /** 最多解析几个 —— 30 分钟窗口实测 6–7 个，留余量。 */
 const MAX_PARSE_FILES = 40;
+/** Node 异步 stat 降级路径的批处理并发度。 */
+const ASYNC_STAT_CONCURRENCY = 32;
 
 // ★ 2026-11-10（R1）：开发机默认值收进 config.mjs 的 DEV_PATHS，且「目录存在才用」。
 //   分发版这里落到 <安装根>/workspace/dsh-home —— 不读开发机上那个不存在的目录。
@@ -77,6 +82,83 @@ function configFileOf(opts) {
 function safeStat(f) { try { return fs.statSync(f); } catch { return null; } }
 function safeJson(f) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } }
 function isDir(f) { try { return fs.statSync(f).isDirectory(); } catch { return false; } }
+async function safeStatAsync(f) { try { return await fsPromises.stat(f); } catch { return null; } }
+async function safeJsonAsync(f) { try { return JSON.parse(await fsPromises.readFile(f, 'utf8')); } catch { return null; } }
+
+// ── 异步 TTL + in-flight 并发合并缓存（ledger / archive / sweep） ────────
+const ledgerCacheByFile = new Map();
+const ledgerInflightByFile = new Map();
+const archiveIdxCacheByDir = new Map();
+const archiveIdxInflightByDir = new Map();
+const sweepCacheByDir = new Map();
+const sweepInflightByDir = new Map();
+
+export function clearStatusDataCaches() {
+  ledgerCacheByFile.clear();
+  ledgerInflightByFile.clear();
+  archiveIdxCacheByDir.clear();
+  archiveIdxInflightByDir.clear();
+  sweepCacheByDir.clear();
+  sweepInflightByDir.clear();
+}
+
+async function readLedgerSummaryAsync(filePath, opts = {}) {
+  if (!filePath) return { ok: false, nonEmptyLines: null, lastLead: null, leadCount: 0, why: '没有账本路径' };
+  const key = path.resolve(filePath);
+  const now = Date.now();
+  const cached = ledgerCacheByFile.get(key);
+  if (opts.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+    return cached.value;
+  }
+  if (opts.fresh !== true && ledgerInflightByFile.has(key)) {
+    return ledgerInflightByFile.get(key);
+  }
+  const job = (async () => {
+    const st = await safeStatAsync(filePath);
+    if (!st || !st.isFile()) {
+      const miss = { ok: false, nonEmptyLines: null, lastLead: null, leadCount: 0, why: '读不到《墨》：文件不存在' };
+      ledgerCacheByFile.set(key, { at: Date.now(), mtimeMs: 0, size: 0, value: miss });
+      return miss;
+    }
+    if (cached && cached.value && cached.value.ok && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      cached.at = Date.now();
+      return cached.value;
+    }
+    let raw;
+    try {
+      raw = await fsPromises.readFile(filePath, 'utf8');
+    } catch (e) {
+      const errVal = { ok: false, nonEmptyLines: null, lastLead: null, leadCount: 0, why: '读不到《墨》：' + String((e && e.message) || e) };
+      ledgerCacheByFile.set(key, { at: Date.now(), mtimeMs: st.mtimeMs, size: st.size, value: errVal });
+      return errVal;
+    }
+    let nonEmptyLines = 0;
+    let lastLead = null;
+    let leadCount = 0;
+    const lines = raw.split('\n');
+    for (const s of lines) {
+      const tr = s.trim();
+      if (!tr) continue;
+      nonEmptyLines += 1;
+      if (tr.includes('"lead"')) {
+        try {
+          const r = JSON.parse(tr);
+          if (r && r.type === 'lead') {
+            leadCount += 1;
+            lastLead = r;
+          }
+        } catch { /* 坏行忽略 */ }
+      }
+    }
+    const val = { ok: true, nonEmptyLines, lastLead, leadCount, why: null };
+    ledgerCacheByFile.set(key, { at: Date.now(), mtimeMs: st.mtimeMs, size: st.size, value: val });
+    return val;
+  })().finally(() => {
+    ledgerInflightByFile.delete(key);
+  });
+  ledgerInflightByFile.set(key, job);
+  return job;
+}
 
 /** 百分比：一位小数。分母无效时返回 null —— 不是 0，是「算不出来」。 */
 function pctOf(used, win) {
@@ -201,9 +283,9 @@ export async function readLeadWater(config, opts) {
     }
   }
   if (dyn.ok) {
-    const hit = pickProjcacheForSession(dir, dyn.sessionId);
+    const hit = await pickProjcacheForSessionAsync(dir, dyn.sessionId);
     if (hit) {
-      const filled = hydrateFromProjcache(path.join(dir, hit.n), hit.n, hit.st);
+      const filled = await hydrateFromProjcacheAsync(path.join(dir, hit.n), hit.n, hit.st);
       if (filled.ok) {
         filled.leadBy = dyn.sessionId;
         filled.leadIdSource = dyn.source || TARGET_SOURCE_FALLBACK;
@@ -227,18 +309,13 @@ export async function readLeadWater(config, opts) {
     out.why = [out.why, '没有账本路径（config.soul.root 未配）'].filter(Boolean).join('；');
     return out;
   }
-  let lines;
-  try { lines = fs.readFileSync(ledger, 'utf8').split('\n'); }
-  catch (e) { out.why = '读不到《墨》：' + String((e && e.message) || e); return out; }
-
-  let lead = null, leadCount = 0;
-  for (const s of lines) {
-    if (!s.trim()) continue;
-    let r; try { r = JSON.parse(s); } catch { continue; }
-    if (!r || r.type !== 'lead') continue;
-    leadCount++;
-    lead = r;
+  const ledgerSummary = await readLedgerSummaryAsync(ledger, o);
+  if (!ledgerSummary.ok) {
+    out.why = ledgerSummary.why || '读不到《墨》';
+    return out;
   }
+  const lead = ledgerSummary.lastLead;
+  const leadCount = ledgerSummary.leadCount;
   if (!lead) { out.why = '《墨》里没有 lead 记录'; return out; }
 
   const by = String(lead.by || '');
@@ -250,7 +327,7 @@ export async function readLeadWater(config, opts) {
   if (!key) { out.why = 'lead 没有署名（by 为空）'; return out; }
 
   let names;
-  try { names = fs.readdirSync(dir); }
+  try { names = await fsPromises.readdir(dir); }
   catch (e) { out.why = '读不到 projcache：' + dir; return out; }
 
   const bare = (n) => (n.startsWith('session-') ? n.slice(8) : n);
@@ -264,13 +341,13 @@ export async function readLeadWater(config, opts) {
   if (!hits.length) { out.why = 'projcache 里找不到 lead 会话（' + key + '，两种拼写都试过）'; return out; }
 
   // 多个命中时取最新那个，并把命中数说出去 —— 不静默挑一个。
-  hits = hits.map((n) => ({ n, st: safeStat(path.join(dir, n)) }))
+  hits = (await Promise.all(hits.map(async (n) => ({ n, st: await safeStatAsync(path.join(dir, n)) }))))
     .filter((x) => x.st)
     .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
   if (!hits.length) { out.why = '命中文件 stat 失败'; return out; }
 
   const file = path.join(dir, hits[0].n);
-  const filled = hydrateFromProjcache(file, hits[0].n, hits[0].st);
+  const filled = await hydrateFromProjcacheAsync(file, hits[0].n, hits[0].st);
   if (!filled.ok) return filled;
   filled.matches = hits.length;
   // ★ source 是给人看的一句话：哪一个文件、哪一段、什么 seq、什么时候写的。
@@ -324,19 +401,19 @@ async function currentLeadId(config, o) {
  * ★ 文件名有两种拼写（带 / 不带 session- 前缀，见上面 readLeadWater 的注释），两种都试；
  *   命中多个取最新，不静默挑一个 —— 命中数写进 matches。
  */
-function pickProjcacheForSession(dir, sessionId) {
+async function pickProjcacheForSessionAsync(dir, sessionId) {
   const bare = (n) => (n.startsWith('session-') ? n.slice(8) : n);
   const want = String(sessionId || '');
   if (!want) return null;
   const wantBare = bare(want);
   let names;
-  try { names = fs.readdirSync(dir); } catch { return null; }
-  const hits = names
+  try { names = await fsPromises.readdir(dir); } catch { return null; }
+  const cands = names
     .filter((n) => n.endsWith('.json'))
     .map((n) => ({ n, main: bare(n).slice(0, -5) }))
     .filter((x) => x.main === want || x.main === wantBare
-      || x.main.startsWith(want + '-') || x.main.startsWith(wantBare + '-'))
-    .map((x) => ({ n: x.n, st: safeStat(path.join(dir, x.n)) }))
+      || x.main.startsWith(want + '-') || x.main.startsWith(wantBare + '-'));
+  const hits = (await Promise.all(cands.map(async (x) => ({ n: x.n, st: await safeStatAsync(path.join(dir, x.n)) }))))
     .filter((x) => x.st)
     .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
   return hits[0] || null;
@@ -347,9 +424,8 @@ function pickProjcacheForSession(dir, sessionId) {
  * ★ 两条口子共用它：动态路径（心跳给的完整 id）与兜底路径（账本 8 位签名）。
  *   以前这套解析内联在 readLeadWater 里，只能走一条路 —— 复制第二份就是这场事故的起点。
  */
-function hydrateFromProjcache(filePath, name, st) {
+function hydrateProjcacheJson(j, name, st) {
   const out = { ok: false, pct: null, used: null, window: null, source: null, why: null };
-  const j = safeJson(filePath);
   const rows = (j && j.record && j.record.rows) || {};
   // ★ seq 在外层（rows.contextPressure.seq），val 里只有 4 个读数 —— 别在 val 上找 seq。
   const cpRow = rows.contextPressure;
@@ -376,33 +452,101 @@ function hydrateFromProjcache(filePath, name, st) {
   return out;
 }
 
-// ── 4 · 水位 ②：活跃会话 ──────────────────────────────────────────────
-
-/** name -> {mtimeMs, size, at}。★ 只缓存 stat，不缓存内容 —— 内容会变，mtime 也变。 */
-const statCache = new Map();
-let statSweepAt = 0;
-
-function sweepStats(dir) {
-  const now = Date.now();
-  const fresh = now - statSweepAt < STAT_TTL_MS && statCache.size > 0;
-  let names;
-  try { names = fs.readdirSync(dir); } catch { return { names: [], err: '读不到 projcache 目录：' + dir }; }
-  for (const n of names) {
-    if (!n.endsWith('.json')) continue;
-    if (fresh && statCache.has(n)) continue;     // 缓存期内只 stat 新出现的文件
-    const st = safeStat(path.join(dir, n));
-    if (!st) { statCache.delete(n); continue; }
-    statCache.set(n, { mtimeMs: st.mtimeMs, size: st.size, at: now });
-  }
-  // 清掉已经消失的文件
-  for (const n of [...statCache.keys()]) if (!names.includes(n)) statCache.delete(n);
-  if (!fresh) statSweepAt = now;
-  return { names: [...statCache.keys()], err: null };
+async function hydrateFromProjcacheAsync(filePath, name, st) {
+  const j = await safeJsonAsync(filePath);
+  return hydrateProjcacheJson(j, name, st);
 }
 
-/** 解析一个 projcache 文件 → 水位 + 标题（含子会话判据）。 */
-export function parseProjcache(file) {
-  const j = safeJson(file);
+// ── 4 · 水位 ②：活跃会话 ──────────────────────────────────────────────
+
+async function sweepStatsWithNodeAsync(dir) {
+  let names;
+  try {
+    names = await fsPromises.readdir(dir);
+  } catch {
+    return { err: '读不到 projcache 目录：' + dir, scanned: 0, topRecent: [], via: 'fs-promises' };
+  }
+  const jsonNames = names.filter((n) => n.endsWith('.json'));
+  const stats = [];
+  for (let i = 0; i < jsonNames.length; i += ASYNC_STAT_CONCURRENCY) {
+    const chunk = jsonNames.slice(i, i + ASYNC_STAT_CONCURRENCY);
+    const batch = await Promise.all(chunk.map(async (n) => {
+      const st = await safeStatAsync(path.join(dir, n));
+      return st ? { name: n, mtimeMs: st.mtimeMs, size: st.size } : null;
+    }));
+    for (const item of batch) {
+      if (item) stats.push(item);
+    }
+  }
+  stats.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return {
+    err: null,
+    scanned: stats.length,
+    topRecent: stats.slice(0, MAX_PARSE_FILES),
+    via: 'fs-promises',
+  };
+}
+
+/**
+ * 异步扫 projcache 目录统计（15 秒 TTL + in-flight 并发合并 + Rust Kernel `/kernel/fs/sweep-stats` 卸载）。
+ * 彻底消除原主线程同步 `statSync` 循环导致的事件循环阻塞。
+ */
+async function sweepStatsAsync(dir, opts = {}) {
+  const dirKey = path.resolve(dir);
+  const now = Date.now();
+  const cached = sweepCacheByDir.get(dirKey);
+  if (opts.fresh !== true && cached && (now - cached.at) < STAT_TTL_MS) {
+    return cached.value;
+  }
+  if (opts.fresh !== true && sweepInflightByDir.has(dirKey)) {
+    return sweepInflightByDir.get(dirKey);
+  }
+
+  const job = (async () => {
+    const kernel = (opts && opts.kernel) || getActiveKernel();
+    if (kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.fsSweepStats === 'function') {
+      try {
+        const res = await kernel.fsSweepStats({
+          dirs: [dirKey],
+          extensions: ['.json'],
+          maxFiles: 50000,
+          maxTopRecent: MAX_PARSE_FILES,
+          recursive: false,
+        }, 3000);
+        if (res && res.ok && Array.isArray(res.dirs) && res.dirs[0]) {
+          const d0 = res.dirs[0];
+          const val = !d0.exists
+            ? { err: '读不到 projcache 目录：' + dir, scanned: 0, topRecent: [], via: 'rust-kernel' }
+            : {
+                err: null,
+                scanned: Number(d0.count) || 0,
+                topRecent: Array.isArray(res.topRecent)
+                  ? res.topRecent.map((it) => ({
+                      name: String(it.name || ''),
+                      mtimeMs: Number(it.mtimeMs) || 0,
+                      size: Number(it.size) || 0,
+                    })).filter((it) => it.name)
+                  : [],
+                via: 'rust-kernel',
+              };
+          sweepCacheByDir.set(dirKey, { at: Date.now(), value: val });
+          return val;
+        }
+      } catch { /* fallback to async fs.promises */ }
+    }
+
+    const val = await sweepStatsWithNodeAsync(dir);
+    sweepCacheByDir.set(dirKey, { at: Date.now(), value: val });
+    return val;
+  })().finally(() => {
+    sweepInflightByDir.delete(dirKey);
+  });
+
+  sweepInflightByDir.set(dirKey, job);
+  return job;
+}
+
+function parseProjcacheObj(j) {
   if (!j) return { ok: false, why: 'JSON 解析失败' };
   const rows = (j.record && j.record.rows) || j.rows || null;
   if (!rows) return { ok: false, why: '没有 rows 段' };
@@ -427,38 +571,53 @@ export function parseProjcache(file) {
   };
 }
 
+/** 解析一个 projcache 文件 → 水位 + 标题（含子会话判据）。保留同步签名以兼容既有调用方。 */
+export function parseProjcache(file) {
+  return parseProjcacheObj(safeJson(file));
+}
+
+export async function parseProjcacheAsync(file) {
+  return parseProjcacheObj(await safeJsonAsync(file));
+}
+
 /**
  * 活跃会话 = mtime 在窗口内的那些。
- * ★ 只 stat 全目录（约 300ms，走 20 秒内存缓存），**只解析命中的几个**（实测 8ms）。
- *   全量解析 2397 个文件实测 1319ms —— 不能放进 HTTP 同步路径。
+ * ★ 优先经 Rust Kernel `/kernel/fs/sweep-stats` 或 Node `fs.promises` 异步扫目录（15 秒 TTL + in-flight 合并），
+ *   **只异步解析命中的少量活跃文件**，零主线程同步扫盘阻塞。
  */
-export function readActiveWater(config, opts) {
+export async function readActiveWater(config, opts) {
   const o = opts || {};
   const dir = projcacheDirOf(o);
   const win = Number.isFinite(o.windowMs) ? o.windowMs : ACTIVE_WINDOW_MS;
   const now = Date.now();
-  const sw = sweepStats(dir);
+  const t0 = Date.now();
+  const sw = await sweepStatsAsync(dir, o);
   const out = {
     ok: false, count: 0, top: null, latest: null, window: null, items: [],
     windowMs: win, windowLabel: Math.round(win / 60000) + ' 分钟 mtime 窗口',
     scanned: 0, parsed: 0, unreadable: 0, why: null, tookMs: 0,
   };
-  if (sw.err) { out.why = sw.err; return out; }
-  const t0 = Date.now();
-  out.scanned = statCache.size;
+  if (sw.err) { out.why = sw.err; out.tookMs = Date.now() - t0; return out; }
+  out.scanned = sw.scanned;
 
-  const recent = [...statCache.entries()]
-    .filter(([, v]) => now - v.mtimeMs <= win)
-    .sort((a, b) => b[1].mtimeMs - a[1].mtimeMs)
+  const recent = (sw.topRecent || [])
+    .filter((v) => now - v.mtimeMs <= win)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
     .slice(0, MAX_PARSE_FILES);
 
-  for (const [name, st] of recent) {
-    if (st.size > MAX_PARSE_BYTES) { out.unreadable++; continue; }
-    const p = parseProjcache(path.join(dir, name));
-    if (!p.ok) { out.unreadable++; continue; }
+  const parsedBatch = await Promise.all(recent.map(async (st) => {
+    if (st.size > MAX_PARSE_BYTES) return { ok: false, st };
+    const p = await parseProjcacheAsync(path.join(dir, st.name));
+    return { ok: p.ok, p, st };
+  }));
+
+  for (const r of parsedBatch) {
+    if (!r.ok) { out.unreadable++; continue; }
     out.parsed++;
+    const p = r.p;
+    const st = r.st;
     out.items.push({
-      file: name, id: name.replace(/^session-/, '').replace(/\.json$/, ''),
+      file: st.name, id: st.name.replace(/^session-/, '').replace(/\.json$/, ''),
       title: p.title, isSub: p.isSub, pct: p.pct, used: p.used, window: p.window,
       seq: p.seq, mtimeMs: st.mtimeMs, ageMin: Math.max(0, Math.round((now - st.mtimeMs) / 60000)),
       lastMessageAt: p.lastMessageAt,
@@ -945,6 +1104,46 @@ export async function readCapabilityLayer(ctx) {
   };
 }
 
+async function readArtifactIndexStatsAsync(idxDir, opts = {}) {
+  const key = path.resolve(idxDir);
+  const now = Date.now();
+  const cached = archiveIdxCacheByDir.get(key);
+  if (opts.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+    return cached.value;
+  }
+  if (opts.fresh !== true && archiveIdxInflightByDir.has(key)) {
+    return archiveIdxInflightByDir.get(key);
+  }
+  const job = (async () => {
+    try {
+      const es = await fsPromises.readdir(idxDir, { withFileTypes: true });
+      const files = es.filter((e) => e.isFile());
+      const dirs = es.filter((e) => e.isDirectory());
+      const recent = [];
+      for (let i = 0; i < files.length; i += ASYNC_STAT_CONCURRENCY) {
+        const chunk = files.slice(i, i + ASYNC_STAT_CONCURRENCY);
+        const batch = await Promise.all(chunk.map(async (e) => {
+          const st = await safeStatAsync(path.join(idxDir, e.name));
+          return st ? { n: e.name, st: { mtimeMs: st.mtimeMs, size: st.size } } : null;
+        }));
+        for (const item of batch) if (item) recent.push(item);
+      }
+      recent.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+      const val = { ok: true, artFiles: files.length, artDirs: dirs.length, recent: recent.slice(0, 3) };
+      archiveIdxCacheByDir.set(key, { at: Date.now(), value: val });
+      return val;
+    } catch {
+      const miss = { ok: false, artFiles: null, artDirs: null, recent: [] };
+      archiveIdxCacheByDir.set(key, { at: Date.now(), value: miss });
+      return miss;
+    }
+  })().finally(() => {
+    archiveIdxInflightByDir.delete(key);
+  });
+  archiveIdxInflightByDir.set(key, job);
+  return job;
+}
+
 export async function readArchiveLayer(ctx) {
   const { config, persona, opts } = ctx;
   const p = coreTag(opts.core);
@@ -967,44 +1166,32 @@ export async function readArchiveLayer(ctx) {
     sub: pr.dropped && pr.dropped.length ? '裁掉 ' + pr.dropped.join('、') : '未裁剪',
   }) : na('人格层', '进程里没有 persona 层'));
 
-  // 产物：目录 vs 表
+  // 产物：目录 vs 表（异步 + 15 秒 TTL + in-flight 并发合并，且与《墨》并行读盘）
   const idxDir = soulRootOf(config) ? path.join(soulRootOf(config), '40-产物索引') : null;
-  let artFiles = null, artDirs = null;
-  if (idxDir) {
-    try {
-      const es = fs.readdirSync(idxDir, { withFileTypes: true });
-      artFiles = es.filter((e) => e.isFile()).length;
-      artDirs = es.filter((e) => e.isDirectory()).length;
-    } catch { artFiles = null; }
-  }
+  const lf = ledgerFileOf(config);
+  const [artStats, ledgerSummary] = await Promise.all([
+    idxDir ? readArtifactIndexStatsAsync(idxDir, opts) : Promise.resolve({ ok: false, artFiles: null, artDirs: null, recent: [] }),
+    lf ? readLedgerSummaryAsync(lf, opts) : Promise.resolve({ ok: false, nonEmptyLines: null }),
+  ]);
+
+  const artFiles = artStats.ok ? artStats.artFiles : null;
+  const artDirs = artStats.ok ? artStats.artDirs : null;
   items.push(artFiles === null ? na('产物索引', '读不到 40-产物索引')
     : row('产物索引', artFiles + ' 文件 / ' + artDirs + ' 目录', '', { sub: '纯文件清单，无 hash / bytes / status' }));
 
   // ★ 2026-11-11：这一格原来只有一句「产物清单为零」—— 那是**结论**，不是读数。
-  //   现在给出最近改动的三个产物名（只读目录 + stat），让这一层至少有东西可看；
+  //   现在给出最近改动的三个产物名（异步目录 + stat + 15s 缓存），让这一层至少有东西可看；
   //   下面那行仍然如实说「表没接」，但把原因写清楚：不是坏，是还没接线。
   if (idxDir && artFiles) {
-    let recent = [];
-    try {
-      recent = fs.readdirSync(idxDir, { withFileTypes: true })
-        .filter((e) => e.isFile())
-        .map((e) => ({ n: e.name, st: safeStat(path.join(idxDir, e.name)) }))
-        .filter((x) => x.st)
-        .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs)
-        .slice(0, 3);
-    } catch { recent = []; }
+    const recent = artStats.recent || [];
     items.push(recent.length
       ? row('最近产物', recent.map((x) => x.n).join(' · '), '', { sub: '按 mtime 取前三 · 只是文件名，没有登记进表' })
       : na('最近产物', '目录读得到，但里面没有文件'));
   }
   items.push(na('产物表', 'src/db/artifacts.mjs 已写好（register/list/get/verify + 只追加事件），但**零 importer** —— 判定是未接，不是坏。接线要定三件事：source 根怎么选、登记由谁触发、写库与 v3 的边界。'));
 
-  // 《墨》条数
-  const lf = ledgerFileOf(config);
-  let moN = null;
-  if (lf) {
-    try { moN = fs.readFileSync(lf, 'utf8').split('\n').filter((s) => s.trim()).length; } catch { moN = null; }
-  }
+  // 《墨》条数（异步读盘 + 15s TTL + in-flight 并发合并，彻底避免 readFileSync 阻塞主线程）
+  const moN = ledgerSummary && ledgerSummary.ok ? ledgerSummary.nonEmptyLines : null;
   items.push(moN === null ? na('《墨》', '读不到账本') : row('《墨》', moN, '条'));
 
   return {

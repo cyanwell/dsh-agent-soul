@@ -191,9 +191,44 @@ export class AgentLoop {
       });
       this.__lastBudget = bud;   // 给 /api/vitals 与调试看
       this.__budgetSession = sessionId;   // ★ 水位读数要认会话：不同会话的预算不能混用
-      const extraSystemContext = typeof turnOpts?.systemContext === 'function'
+
+      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅推送 Top-1 最强相关记忆 + 推理溯源链）
+      let proactiveMemoryBlock = '';
+      if (steps === 1 && typeof this.__hmmObserver === 'function') {
+        try {
+          let latestUserText = '';
+          for (let i = bud.frames.length - 1; i >= 0; i--) {
+            if (bud.frames[i] && bud.frames[i].type === FRAME.USER && bud.frames[i].text) {
+              latestUserText = String(bud.frames[i].text);
+              break;
+            }
+          }
+          if (latestUserText.trim()) {
+            const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
+            if (pulse && pulse.pushed) {
+              const p = pulse.pushed;
+              const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
+                ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
+                    `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
+                  ).join('\n')
+                : '  (直达种子高权激活)';
+              proactiveMemoryBlock = [
+                '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
+                `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
+                p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
+                '可追溯推理链：\n' + traceLines,
+                '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
+              ].filter(Boolean).join('\n');
+              emit({ type: 'echo_proactive_push', sessionId, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
+            }
+          }
+        } catch { /* 图脉冲异常绝不影响主对话 */ }
+      }
+
+      const rawExtraCtx = typeof turnOpts?.systemContext === 'function'
         ? await Promise.resolve(turnOpts.systemContext()).catch(() => '')
         : (turnOpts?.systemContext || '');
+      const extraSystemContext = [rawExtraCtx, proactiveMemoryBlock].filter((s) => s && String(s).trim()).join('\n\n');
       const sysPrompt = this.systemPrompt(sessionId, { tools: activeTools, extraSystemContext });
       const userImages = Array.isArray(turnOpts?.latestImages) && steps === 1 ? turnOpts.latestImages : null;
       const msgs = this.#framesToMessages(bud.frames);

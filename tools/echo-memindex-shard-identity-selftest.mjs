@@ -245,18 +245,24 @@ try {
     const dir = tmp("name-mismatch");
     const plan = computeShardPlan([V3, V4], [], dir);
     const sh = plan.byFile.get(V3.file);
+    // 现役 decideFileReuse 同时校验分片目标文件真实存在（targetsPresent）；
+    // 先把期望目标分片落盘，确保这里精确测试「名字匹配与否」，而非「目标文件缺失」。
+    fs.writeFileSync(sh.sumF, "", "utf8");
+    fs.writeFileSync(sh.wordF, "", "utf8");
     const stale = {
       file: V3.file, key: "1700000000000:12345", nextByte: 4096,
       sumOut: path.join(dir, SID + ".sum.jsonl"), wordOut: path.join(dir, SID + ".word.jsonl"),
     };
     const d = decideFileReuse({ prevRow: stale, key: "1700000000000:12345", force: false, shard: sh, size: 999999 });
+    assert.equal(d.targetsPresent, true, "前提：目标分片在磁盘上存在");
     assert.equal(d.reuse, false, "key 相同但名字不对 ⇒ 不许跳过");
     assert.equal(d.nameOk, false);
     assert.equal(d.canResume, false);
 
-    // 名字对得上时，才允许复用（否则测试变成「什么都不许跳过」，那也没意义）
+    // 名字对得上且分片存在时，才允许复用（否则测试变成「什么都不许跳过」，那也没意义）
     const aligned = { ...stale, sumOut: sh.sumF, wordOut: sh.wordF };
     const ok = decideFileReuse({ prevRow: aligned, key: "1700000000000:12345", force: false, shard: sh, size: 999999 });
+    assert.equal(ok.targetsPresent, true);
     assert.equal(ok.nameOk, true);
     assert.equal(ok.reuse, true);
     assert.equal(ok.canResume, true);

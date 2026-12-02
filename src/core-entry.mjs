@@ -60,7 +60,12 @@ import { createHostAutonomy, pickHostActivity } from './organs/autonomy-host.mjs
 //   它复用 DSH 心跳的判定结果（/heartbeat/auto 的 primarySessionId），本文件只负责把它挂上。
 import { createLeadTargetResolver } from './organs/lead-target.mjs';
 import { openMetaStore } from './db/index.mjs';
+import { openExternalReadonly } from './db/engine.mjs';
 import { indexDbPath } from './db/meta-path.mjs';
+import { readEchoSourceStatusNonBlocking, disposeEchoAuthorityWorkers } from './adapters/echo-authority-async.mjs';
+import { createLedgerService, SYSTEM_SEED_SESSION_ID } from './organs/ledger-service.mjs';
+import { isJsonlRetired } from './db/ledger-migration.mjs';
+import { createEchoGraphHmmTracker } from './db/echo-graph-hmm.mjs';
 import { bootstrapDataRoot } from './portable.mjs';
 // ★ 2026-11-10 E/F 切片：定点清理（只能走宿主 pruner）· 回声哨兵（真只读探测）
 import { createTargetedCleanup } from './organs/cleanup.mjs';
@@ -592,8 +597,8 @@ if (!eventsOutbox) {
  */
 let aurabotIngressReceiver = null;
 const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
-const aurabotWillMount = !managedPreflight && aurabotEnabled;
-let aurabotState = managedPreflight ? 'managed' : (!aurabotEnabled ? 'disabled' : 'loading');
+const aurabotWillMount = !managedPreflight && !readonlyEnabled() && aurabotEnabled;
+let aurabotState = managedPreflight ? 'managed' : (readonlyEnabled() ? 'readonly' : (!aurabotEnabled ? 'disabled' : 'loading'));
 let aurabotError = '';
 let aurabotMode = null;
 
@@ -989,12 +994,15 @@ globalThis.__guardCheck = (text) => checkPanel(text, {
 // ★ 建对象本身零副作用：不起进程、不连库、不建目录。start() 才动。
 // ★ dbPath 留空 = <dataDir>/meta.sqlite（与 indexDbPath() 同一个默认，不另立一套）。
 const echoLiveCfg = (config.echoLive || {});
-// 2026-11-27: warm the sentence-window matrix in the background after boot.
-// Measured cost of a cold first search: about 3.5 s (read the 880 MB snapshot, append
-// the delta, spawn the worker pool). Paying it at boot, off the request path, is the
-// difference between 'first use takes seconds' and 'first use is about 200 ms'.
-// Runs after the service is listening, fully guarded, never affects startup.
+// 2026-12-03: 窗口向量矩阵改为默认按需（首次 soul_echo_window_search 时）加载。
+// 原因：大库（数十万句窗）下全量校验快照/回库需数十至上百秒并占 ~1GB 常驻内存，
+// 无条件开机预热会冻结主事件循环；仅当显式配置 config.echoLive.warmWindowMatrix=true
+// 或 AGENT_SOUL_WARM_WINDOW_MATRIX=1（且非 readonly/managed/sync-off）时启用后台预热。
 function warmWindowMatrix() {
+  const optIn =
+    process.env.AGENT_SOUL_WARM_WINDOW_MATRIX === '1' ||
+    Boolean(echoLiveCfg && echoLiveCfg.warmWindowMatrix === true);
+  if (!optIn || managedPreflight || readonlyEnabled() || syncDisabled()) return;
   setTimeout(() => {
     (async () => {
       try {
@@ -1060,11 +1068,27 @@ const managerProofHandler = (req, res, deps) => handleManagerProofRequest(req, r
 // startup I/O and prevents a persistent readonly connection from overlapping ECHO writes.
 // Historical trigger: the first startup-side open blocked for 29.8 seconds on the 7.29 GB DB.
 function getEchoStore () {
+  const dbPath = indexDbPath(config);
   try {
     // 2026-11-27 fix: this used to hardcode <dataDir>/meta.sqlite, which stopped
     // existing when the library moved to 00-记忆库. Same bug class as the old
     // soul_grep duplicate-formula. One formula, one definition: indexDbPath().
-    return openMetaStore({ path: indexDbPath(config), mode: 'readonly' });
+    // 2026-12-03 fix: 仅做毫秒级只读存在校验，避免每次 /api/echo/authority-view 在主线程打开
+    // 十余 GB 的 WAL meta.sqlite；真正的只读查询全部交由 echo-status-worker 子线程 + 单飞行缓存完成。
+    if (!dbPath || !fs.existsSync(dbPath)) return null;
+    fs.accessSync(dbPath, fs.constants.R_OK);
+    return {
+      echoSourceStatusAsync: () => readEchoSourceStatusNonBlocking(dbPath),
+      echoSourceStatus: () => {
+        const st = openMetaStore({ path: dbPath, mode: 'readonly' });
+        try { return st.echoSourceStatus(); } finally { st.close(); }
+      },
+      echoOpen: (ptr, opts) => {
+        const st = openMetaStore({ path: dbPath, mode: 'readonly' });
+        try { return st.echoOpen(ptr, opts); } finally { st.close(); }
+      },
+      close() {},
+    };
   } catch (e) {
     console.error('  [ECHO] meta.sqlite 打不开（索引状态将显示不可用）：' + String((e && e.message) || e).slice(0, 160));
     return null;
@@ -1166,11 +1190,82 @@ if (!isSafeReadonlyOrManaged && config.dshTurbo && config.dshTurbo.enabled === t
   }).catch(() => {});
 }
 
+// ★ v1.5.0：《墨》SQLite 主动记忆服务（mo_ledger 唯一权威真源）+ 图记忆 HMM 会话级临时权重脉冲
+const metaDbFile = indexDbPath(config);
+const retiredJsonlCandidates = [];
+if (config.soul && config.soul.root) retiredJsonlCandidates.push(path.join(config.soul.root, '02-墨.jsonl'));
+if (config.ledger && config.ledger.file) retiredJsonlCandidates.push(config.ledger.file);
+if (config.dataDir) retiredJsonlCandidates.push(path.join(config.dataDir, 'ledger', '02-墨.jsonl'));
+
+let ledgerService = null;
+try {
+  if (metaDbFile && (fs.existsSync(metaDbFile) || !isSafeReadonlyOrManaged)) {
+    const dbExistedBefore = fs.existsSync(metaDbFile);
+    if (!dbExistedBefore && !isSafeReadonlyOrManaged) {
+      fs.mkdirSync(path.dirname(metaDbFile), { recursive: true });
+      const initSt = openMetaStore({ path: metaDbFile, mode: 'readwrite', migrateOnOpen: true });
+      initSt.close();
+    }
+    if (fs.existsSync(metaDbFile)) {
+      ledgerService = createLedgerService({
+        dbPath: metaDbFile,
+        retiredJsonlFiles: [...new Set(retiredJsonlCandidates)],
+        readonly: isSafeReadonlyOrManaged || Boolean(config.ledger && config.ledger.readonly),
+        defaultSessionId: SYSTEM_SEED_SESSION_ID,
+      });
+      // 新用户首装防空：仅对新建空库（或 < 32MB 小库）且非只读、不存在未迁移非空旧 JSONL 时检查并种首条 container + fact 种子，
+      // 避免在启动阶段同步打开十余 GB 老库。
+      if (!isSafeReadonlyOrManaged && !ledgerService.readonly) {
+        let dbSize = 0;
+        try { dbSize = fs.statSync(metaDbFile).size; } catch {}
+        if (!dbExistedBefore || dbSize < 32 * 1024 * 1024) {
+          const hasPendingLegacy = retiredJsonlCandidates.some((f) => {
+            try { return fs.existsSync(f) && fs.statSync(f).size > 0 && !isJsonlRetired(f); } catch { return false; }
+          });
+          if (!hasPendingLegacy && ledgerService.stats().total === 0) {
+            await ledgerService.ensureFirstInstallSeed({ version: APP_VERSION }).catch(() => {});
+          }
+        }
+      }
+    }
+  }
+} catch (e) {
+  console.log('  [墨/SQLite] 初始化跳过（不影响核心服务）：' + String((e && e.message) || e).slice(0, 140));
+  ledgerService = null;
+}
+globalThis.__ledgerService = ledgerService;
+
+const hmmTracker = createEchoGraphHmmTracker();
+globalThis.__echoHmmTracker = hmmTracker;
+loop.__hmmObserver = async ({ sessionId, text }) => {
+  if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
+  const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
+  let metaSt = null;
+  let graphDb = null;
+  try {
+    metaSt = openMetaStore({ path: metaDbFile, mode: 'readonly' });
+    if (fs.existsSync(graphPath)) {
+      graphDb = openExternalReadonly(graphPath);
+    }
+    const pulse = hmmTracker.observeTurn({ sessionId, text, metaDb: metaSt.db, graphDb });
+    if (pulse && pulse.pushed && bus && typeof bus.emit === 'function') {
+      bus.emit('echo:proactive-push', { sessionId, pushed: pulse.pushed, topicShifted: pulse.topicShifted }).catch(() => {});
+    }
+    return pulse;
+  } catch {
+    return null;
+  } finally {
+    try { if (graphDb) graphDb.close(); } catch {}
+    try { if (metaSt) metaSt.close(); } catch {}
+  }
+};
+
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
+  ledgerService, hmmTracker,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
 });
 
@@ -1245,6 +1340,8 @@ let aurabot = null;
 let aurabotParts = null;   // 内置 Aurabot 运行时与桥接部件 —— 面板与退出流程要能看到/收尾
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
+} else if (readonlyEnabled()) {
+  console.log('  只读模式（AGENT_SOUL_READONLY=1）：跳过 Aurabot 挂载（无 QQ/SnowLuma/磁盘日志副作用）');
 } else if (!aurabotEnabled) {
   console.log('  aurabot 已在配置中关闭（config.aurabot.enabled = false）—— 核心服务照常运行');
 } else {
@@ -1587,8 +1684,8 @@ server.on('error', (err) => {
   }
   console.error('  server error: ' + ((err && err.message) || err));
 });
-// ★ 阻塞探针：同步占用 > 200ms 就记一行到 data/loop-stall.log（含阶段名）。
-try {
+// ★ 阻塞探针：同步占用 > 200ms 就记一行到 data/loop-stall.log（含阶段名）。只读模式不落盘探针日志。
+if (!readonlyEnabled()) try {
   loopProbe = installLoopStallProbe({
     logFile: path.join(config.dataDir, 'loop-stall.log'),
     thresholdMs: 200,
@@ -1764,7 +1861,11 @@ server.listen(config.port, config.host, () => {
   import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({ store, loop, config, log: console.log }))
     .then((r) => {
       mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）
-      if (r && r.started) console.log('  手机    http://' + (r.urls && r.urls[0] || ('0.0.0.0:' + r.settings.port)) + '  ← 同一局域网可开');
+      if (r && r.started) {
+        const rawUrl = (r.urls && r.urls[0]) || ('0.0.0.0:' + r.settings.port);
+        const displayUrl = /^https?:\/\//i.test(String(rawUrl)) ? String(rawUrl) : ('http://' + rawUrl);
+        console.log('  手机    ' + displayUrl + '  ← 同一局域网可开');
+      }
       else if (r && r.reason) console.log('  手机    ' + r.reason + '（' + (r.hint || '') + '）');
     })
     .catch((e) => console.log('  手机    没起来（不影响主服务）：' + (e && e.message)));
@@ -1912,6 +2013,8 @@ async function shutdown(reason) {
   // ★ ECHO 增量：先把子进程杀掉，再往下走。它的游标在库里、不在内存里，
   //   所以被杀最多丢一轮，下一轮从上一代已提交的位置继续，**不会重读全量**。
   try { echoLive.stop('shutdown'); } catch {}
+  try { disposeEchoAuthorityWorkers(); } catch {}
+  try { if (ledgerService && typeof ledgerService.close === 'function') ledgerService.close(); } catch {}
   try { if (leadMetaStore) leadMetaStore.close(); } catch {}
   try { if (watchdog && watchdog.stop) watchdog.stop(); } catch {}
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。

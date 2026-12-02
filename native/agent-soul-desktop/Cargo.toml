@@ -1,0 +1,38 @@
+[package]
+name = "agent-soul-desktop"
+version = "1.5.0"
+edition = "2021"
+description = "AgentSoul v4 Native GPU-Accelerated Rust Desktop Client (egui/eframe + glow, zero WebView2)"
+
+[[bin]]
+name = "AgentSoulNative"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1.12.2"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31.1"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "http1"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
+url = "2.5.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = false
+strip = "symbols"
+panic = "abort"

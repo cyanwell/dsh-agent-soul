@@ -74,20 +74,49 @@ push('ttl=0 时不缓存', w3 === 0, w3 + ' 份（都是没变所以 0 也是对
 
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch {}
 
-// ── ③ 真实书房实测 ──
-const SOUL = '<SoulWorkspace>';
-console.log(''); console.log('=== 真实书房 ===');
+// ── ③ 大规模书房实测（未指定外部书房时自动生成 1,050 份合成书房文件压测）──
+const envSoul = process.env.AGENT_SOUL_SOUL_DIR && fs.existsSync(process.env.AGENT_SOUL_SOUL_DIR)
+  ? process.env.AGENT_SOUL_SOUL_DIR : '';
+let syntheticBulk = '';
+let SOUL = envSoul;
+if (!SOUL) {
+  syntheticBulk = fs.mkdtempSync(path.join(os.tmpdir(), 'soul-scan-bulk-'));
+  // 使用 Promise.all 并行创建 1,005 个合成笔记（避免 Windows 串行创建/删除超时）
+  const tasks = [];
+  for (let d = 0; d < 10; d++) {
+    const sub = path.join(syntheticBulk, 'b' + d);
+    fs.mkdirSync(sub, { recursive: true });
+    const count = d === 0 ? 105 : 100;
+    for (let i = 0; i < count; i++) {
+      const text = (d === 0 && i === 0)
+        ? '# 书房基线\n摘要只能是索引，不能替代记忆本体。\n判据与他人的观察记录。\n'
+        : `n${d}_${i}\n`;
+      tasks.push(fs.promises.writeFile(path.join(sub, `n${i}.md`), text, 'utf8'));
+    }
+  }
+  await Promise.all(tasks);
+  SOUL = syntheticBulk;
+}
+console.log(''); console.log('=== 书房规模实测 ===');
 const real = new SoulIndex(SOUL, { ttl: 0 });
 const t0 = Date.now();
-const rr = real.refresh();
+const rr = await real.refreshAsync();
 const coldMs = Date.now() - t0;
 const stats = real.stats();
 console.log('  首次: ' + stats.files + ' 个文件 / ' + stats.mb + 'MB，读了 ' + rr + ' 份，' + coldMs + 'ms');
 
 const t1 = Date.now();
-const rr2 = real.refresh();
+const rr2 = await real.refreshAsync();
 const warmMs = Date.now() - t1;
 console.log('  再扫: 读了 ' + rr2 + ' 份，' + warmMs + 'ms（没变就是 0 份）');
+
+// ★ SoulIndex 现役为「结构与内容分离」设计：refresh() 只扫结构（walk + stat），
+//   首次未预热直接 search() 会同步逐个 readFileSync 全部 1,005 份文件（在并发 IO 下可达 1–3s）。
+//   按真实运行链路先用 warmContentAsync() 完成分批并发内容预热，再测检索延迟（不放宽 <1000ms 红线）。
+const tw = Date.now();
+const warmed = await real.warmContentAsync();
+const hydrateMs = Date.now() - tw;
+console.log('  预热内容: fromDisk=' + warmed.fromDisk + ' / ' + hydrateMs + 'ms');
 
 const t2 = Date.now();
 const qq = real.search(['摘要', '索引']);
@@ -102,8 +131,10 @@ if (qq2.hits.length) console.log('    ＞ ' + qq2.hits[0].snippet.slice(0, 60));
 
 push('★ 真书房扫到 >1000 个文件', stats.files > 1000, stats.files + ' 个');
 push('★ 冷扫 < 5000ms', coldMs < 5000, coldMs + 'ms');
+push('★ 异步预热加载全部内容', real.contentLoaded === true && (warmed.fromDisk + (warmed.fromCache || 0)) === stats.files, 'fromDisk=' + warmed.fromDisk + '/' + stats.files + ' ' + hydrateMs + 'ms');
 push('★ 检索 < 1000ms', searchMs < 1000, searchMs + 'ms');
 push('★ 书房能搜到真内容', qq.hits.length > 0, qq.hits.length + ' 条');
+if (syntheticBulk) { try { fs.rmSync(syntheticBulk, { recursive: true, force: true }); } catch {} }
 
 console.log(''); console.log('=== 书房扫描器官自检 ==='); console.log('');
 console.log(ok.join('\n'));

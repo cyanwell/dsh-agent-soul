@@ -39,14 +39,15 @@ function safeJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
 }
 
-function sendJson(res, code, obj) {
+function sendJson(res, code, obj, isHead = false) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
   });
-  res.end(body);
+  if (isHead || res.__isHead) res.end();
+  else res.end(body);
 }
 
 function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
@@ -197,20 +198,23 @@ export function isAvatarsPath(pathname) {
 }
 
 export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
-  if (req.method === 'GET' && pathname === '/api/avatars') {
-    sendJson(res, 200, listAvatars({ dataDir }));
+  const isHead = req.method === 'HEAD';
+  const isGetOrHead = req.method === 'GET' || isHead;
+
+  if (isGetOrHead && pathname === '/api/avatars') {
+    sendJson(res, 200, listAvatars({ dataDir }), isHead);
     return true;
   }
 
-  if (req.method === 'GET' && pathname.startsWith('/api/avatars/asset/')) {
+  if (isGetOrHead && pathname.startsWith('/api/avatars/asset/')) {
     const rest = pathname.slice('/api/avatars/asset/'.length);
     const parts = rest.split('/').map((x) => {
       try { return decodeURIComponent(x); } catch { return ''; }
     });
-    if (parts.length !== 2) { sendJson(res, 400, { ok: false, error: '非法资产路径' }); return true; }
+    if (parts.length !== 2) { sendJson(res, 400, { ok: false, error: '非法资产路径' }, isHead); return true; }
     const [id, file] = parts;
     if (!ID_RE.test(id) || !FILE_RE.test(file) || file.includes('..')) {
-      sendJson(res, 400, { ok: false, error: '非法角色或文件名' });
+      sendJson(res, 400, { ok: false, error: '非法角色或文件名' }, isHead);
       return true;
     }
     const candidates = [
@@ -220,7 +224,7 @@ export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
     const hit = candidates.find((p) => {
       try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch { return false; }
     });
-    if (!hit) { sendJson(res, 404, { ok: false, error: '资产不存在' }); return true; }
+    if (!hit) { sendJson(res, 404, { ok: false, error: '资产不存在' }, isHead); return true; }
     const ext = path.extname(file).toLowerCase();
     const mime = MIME[ext] || 'application/octet-stream';
     const buf = fs.readFileSync(hit);
@@ -229,7 +233,8 @@ export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
       'Content-Length': buf.length,
       'Cache-Control': 'public, max-age=3600',
     });
-    res.end(buf);
+    if (isHead || res.__isHead) res.end();
+    else res.end(buf);
     return true;
   }
 
@@ -267,8 +272,17 @@ export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
     const layerInputs = {};
     if (body.dataUrl) layerInputs.base = body.dataUrl;
     if (body.layers && typeof body.layers === 'object') {
-      for (const key of ['base', 'body', 'head', 'eyesOpen', 'eyesClosed', 'mouthOpen', 'alert', 'hairBack', 'hairFront', 'aura']) {
+      for (const key of [
+        'base', 'body', 'head', 'eyesOpen', 'eyesClosed', 'mouthOpen', 'alert',
+        'happy', 'think', 'focus', 'butterfly', 'sleepy',
+        'hairBack', 'hairFront', 'aura',
+      ]) {
         if (body.layers[key]) layerInputs[key] = body.layers[key];
+      }
+    }
+    if (body.actions && typeof body.actions === 'object') {
+      for (const key of ['happy', 'think', 'focus', 'butterfly', 'sleepy', 'alert']) {
+        if (body.actions[key] && !layerInputs[key]) layerInputs[key] = body.actions[key];
       }
     }
     const keys = Object.keys(layerInputs);

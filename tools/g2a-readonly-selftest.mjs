@@ -16,6 +16,7 @@
 //   **不许是 SOUL_OFFLINE**、不许 500、不许静默成功。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -37,7 +38,16 @@ const SID = 'g2a-seeded-0001';
 //   **标记词只许写在待测的那一个值里**，否则测的是噪声。
 const CANARY = 'sk-g2a-CANARY-ONLY-IN-KEY-4f2a9c1e';
 const CANARY_MARK = 'CANARY-ONLY-IN-KEY';
-const PROD_LEDGER = '<SoulWorkspace>/02-\u58a8.jsonl';
+const envProdLedger = process.env.AGENT_SOUL_PROD_LEDGER && fs.existsSync(process.env.AGENT_SOUL_PROD_LEDGER)
+  ? process.env.AGENT_SOUL_PROD_LEDGER : '';
+let syntheticProdLedgerDir = '';
+const PROD_LEDGER = envProdLedger || (() => {
+  syntheticProdLedgerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'g2a-ro-ledger-'));
+  const f = path.join(syntheticProdLedgerDir, '02-\u58a8.jsonl');
+  fs.writeFileSync(f, JSON.stringify({ t: '2026-11-10T00:00:00.000Z', type: 'note', text: 'g2a-readonly-canary' }) + '\n', 'utf8');
+  process.on('exit', () => { try { fs.rmSync(syntheticProdLedgerDir, { recursive: true, force: true }); } catch {} });
+  return f;
+})();
 const BUDGET_MS = 120000;
 const T0 = Date.now();
 

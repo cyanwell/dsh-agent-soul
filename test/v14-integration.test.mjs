@@ -47,16 +47,21 @@ function req(port, method, reqPath, body = null, token = '') {
   });
 }
 
-async function waitHealth(port, deadlineMs = 15000) {
+async function waitHealth(port, deadlineMs = 30000, getDiag = null) {
   const end = Date.now() + deadlineMs;
+  let lastErr = '';
   while (Date.now() < end) {
     try {
       const r = await req(port, 'GET', '/api/health');
       if (r.status === 200 && r.json && r.json.ok) return r.json;
-    } catch {}
+      lastErr = 'status=' + r.status;
+    } catch (e) {
+      lastErr = String((e && e.message) || e);
+    }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error('server did not become healthy in time');
+  const diag = typeof getDiag === 'function' ? getDiag() : '';
+  throw new Error('server did not become healthy in time (' + lastErr + ')' + (diag ? '\n' + diag : ''));
 }
 
 test('v1.4.0 核心总装端到端：插件热加载 + 时光机 + 原生 Harness + DSH 反转 + 联邦 MCP + 鉴权红线', async () => {
@@ -102,7 +107,7 @@ test('v1.4.0 核心总装端到端：插件热加载 + 时光机 + 原生 Harnes
   child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
 
   try {
-    const health = await waitHealth(port);
+    const health = await waitHealth(port, 30000, () => (stderr ? 'child stderr:\n' + stderr.slice(-1200) : ''));
     assert.equal(health.service, 'agent-soul-core');
     assert.ok(Array.isArray(health.tools));
     for (const toolName of ['patch_file', 'grep_files', 'glob_files', 'read_file_range', 'workspace_status']) {

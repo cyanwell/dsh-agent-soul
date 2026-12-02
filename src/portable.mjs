@@ -98,6 +98,9 @@ export function bootstrapDataRoot(dataRoot, opts = {}) {
   const seed = opts.seedDir || seedDir();
   const created = [];
   const skipped = [];
+  if (opts.readonly || process.env.AGENT_SOUL_READONLY === '1') {
+    return { dataRoot, seedDir: seed, created, skipped: ['readonly'], ledgerFile: path.join(dataRoot, 'ledger', '02-墨.jsonl') };
+  }
 
   const mark = (kind, what) => { (kind === 'created' ? created : skipped).push(what); };
 

@@ -7,17 +7,43 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { buildFromEchoIndexFiles } from './echo-source-build.mjs';
+import { buildFromEchoIndexFiles, echoOneLogSourcePath } from './echo-source-build.mjs';
 import { openMetaStore, migrate } from '../src/db/index.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const NODE = process.execPath;
-const INDEX = '<MemoryDir>/hub/index';
+const envIdx = process.env.AGENT_SOUL_MEMORY_INDEX_ROOT && fs.existsSync(process.env.AGENT_SOUL_MEMORY_INDEX_ROOT)
+  ? process.env.AGENT_SOUL_MEMORY_INDEX_ROOT : '';
+let syntheticExternalIndex = '';
+let INDEX = envIdx;
+if (!INDEX) {
+  // 建在仓库 .tmp 之外（或系统盘非 tmpdir 下不可行时放到 os.tmpdir() 外？注意下方负对照测试要求非 tmpdir 路径才触发 refusal！）
+  // 使用仓库内临时目录并在 exit 时清理，从而真实触发“外部只读源必须 opt-in 才放行”负对照断言
+  syntheticExternalIndex = fs.mkdtempSync(path.join(HERE, '.tmp-one-log-src-'));
+  const sid = 'session-synthetic-one-log-001';
+  const fakeLog = path.join(syntheticExternalIndex, 'raw', sid, 'session.v4.jsonl.zstd').replace(/\\/g, '/');
+  const t0 = '2026-11-16T00:00:00.000Z';
+  fs.writeFileSync(path.join(syntheticExternalIndex, 'files.jsonl'), JSON.stringify({
+    file: fakeLog, key: 'one-log-key-001', nextByte: 128, ws: 'ws-synth', sid, nSum: 1, nWord: 2,
+    sumOut: path.join(syntheticExternalIndex, 'summaries.jsonl'), wordOut: path.join(syntheticExternalIndex, 'words.jsonl'),
+  }) + '\n', 'utf8');
+  fs.writeFileSync(path.join(syntheticExternalIndex, 'words.jsonl'), [
+    JSON.stringify({ t: t0, session: sid, ws: 'ws-synth', seq: 1, turn: 1, log: fakeLog, role: 'user', kind: 'human', len: 12, truncated: false, text: '单源只读构建测试用户句' }),
+    JSON.stringify({ t: t0, session: sid, ws: 'ws-synth', seq: 2, turn: 1, log: fakeLog, role: 'assistant', kind: '结论', len: 12, truncated: false, text: '单源只读构建测试结论句' }),
+  ].join('\n') + '\n', 'utf8');
+  fs.writeFileSync(path.join(syntheticExternalIndex, 'summaries.jsonl'), JSON.stringify({
+    id: 'cmp-one-log-001', t: t0, session: sid, ws: 'ws-synth', log: fakeLog, srcSeqs: [1, 2],
+    shadowedTokens: 10, chars: 12, provider: 'synthetic', model: 'synthetic', status: 'active', summary: '单源摘要', manifest: { synthetic: true },
+  }) + '\n', 'utf8');
+  INDEX = syntheticExternalIndex;
+  process.env.AGENT_SOUL_AUTHORIZED_MEMORY_INDEX_ROOT = syntheticExternalIndex;
+  process.on('exit', () => { try { fs.rmSync(syntheticExternalIndex, { recursive: true, force: true }); } catch {} });
+}
 const CURRENT_SESSION = 'session-8332345a-52d3-4a7d-afc5-5f4342a2ef0c';
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const fail = (m) => { throw new Error(m); };
 function canonicalLog(value) { return path.resolve(value).replace(/\\/g, '/').toLowerCase(); }
-function selectedSourcePath(value) { return 'D:/synthetic/echo-one-log/' + sha(Buffer.from(canonicalLog(value), 'utf8')); }
+function selectedSourcePath(value) { return echoOneLogSourcePath(value); }
 
 function snapshot(file) { const st = fs.statSync(file); return { bytes: st.size, mtimeMs: st.mtimeMs, sha256: sha(fs.readFileSync(file)) }; }
 function jsonl(file) { const text = fs.readFileSync(file, 'utf8'); const body = text.endsWith('\n') ? text.slice(0, -1) : text; return body.split('\n').filter(Boolean).map((line) => JSON.parse(line)); }
@@ -54,7 +80,7 @@ try {
   let built = null;
   try {
     built = buildFromEchoIndexFiles({ filesPath, wordsPath, summariesPath, selectedLogPath, allowReadOnlyExternalInputs: true,
-      sourcePath: 'D:/synthetic/echo-one-log/' + sha(Buffer.from(canonicalLog(selectedLogPath), 'utf8')), namespace: 'log', generation: 1, builtAt: new Date().toISOString(), outDir });
+      sourcePath: selectedSourcePath(selectedLogPath), namespace: 'log', generation: 1, builtAt: new Date().toISOString(), outDir });
   } catch (error) { refusal = String(error && error.message || error); }
   if (refusal) {
     assert.ok(['SUMMARY_ID_CONFLICT', 'SRC_SEQ_DANGLING', 'no user/assistant rows', 'empty generation'].some((x) => refusal.toLowerCase().includes(x.toLowerCase())), 'selected source refusal must identify the importer blocker');

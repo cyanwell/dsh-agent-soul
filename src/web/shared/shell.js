@@ -282,7 +282,7 @@ export function initShell({
         if (count === 0) {
           hostChip.className = 'as-chip';
           hostChip.innerHTML = '<span class="as-dot"></span><span>0 宿主</span>';
-          hostChip.title = '当前无宿主连入 /control 通道';
+          hostChip.title = '当前无宿主连入 /control 控制通道（仅检测到本机客户端安装不计入已连接宿主）';
         } else if (maxFailRate > 0.2) {
           const cls = maxFailRate > 0.5 ? 'bad' : 'warn';
           hostChip.className = `as-chip ${cls}`;
@@ -290,11 +290,11 @@ export function initShell({
           hostChip.title = `宿主调用故障率偏高：\n${tipLines.join('\n')}`;
         } else {
           hostChip.className = 'as-chip ok';
-          hostChip.innerHTML = `<span class="as-dot ok"></span><span>${count} 宿主</span>`;
+          hostChip.innerHTML = `<span class="as-dot ok pulse"></span><span>${count} 宿主</span>`;
           const lastSid = ctrl.lastState && ctrl.lastState.sessionId
             ? `\n最近会话：${ctrl.lastState.sessionId}`
             : '';
-          hostChip.title = `已连宿主 (${count})：\n${tipLines.join('\n')}${lastSid}`;
+          hostChip.title = `已连控制通道宿主 (${count})：\n${tipLines.join('\n')}${lastSid}`;
         }
       }
     }

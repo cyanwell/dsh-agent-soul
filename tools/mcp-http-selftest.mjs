@@ -1,19 +1,37 @@
 // MCP over HTTP —— 调用方是 curl.exe（证明不依赖任何 MCP 客户端库）
 import { spawn, execFileSync } from 'node:child_process';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { ROOT } from '../src/config.mjs';
 
-const PORT = 7399;
-const DATA = path.join(ROOT, 'data', 'curl-' + Date.now());
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.on('error', reject);
+    s.listen(0, '127.0.0.1', () => { const port = s.address().port; s.close(() => resolve(port)); });
+  });
+}
+
+const PORT = await freePort();
+const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-soul-mcp-http-'));
 const ok = []; const bad = [];
 const push = (n, c, e) => (c ? ok : bad).push((c ? '✓ ' : '✗ ') + n + (e ? '  → ' + e : ''));
 
 const env = { ...process.env, AGENT_SOUL_MCP_PORT: String(PORT), AGENT_SOUL_DATA: DATA.replace(/\\/g, '/') };
+delete env.AGENT_SOUL_READONLY;
 const p = spawn(process.execPath, ['src/adapters/mcp-http.mjs'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
-await new Promise(r => setTimeout(r, 900));
 
 const base = 'http://127.0.0.1:' + PORT + '/mcp';
+const waitUntil = Date.now() + 10000;
+while (Date.now() < waitUntil) {
+  try {
+    const r = await fetch(base);
+    if (r.ok) break;
+  } catch {}
+  await new Promise(r => setTimeout(r, 150));
+}
 function curl(args) {
   try { return execFileSync('curl.exe', ['-s', '--max-time', '8', ...args], { encoding: 'utf8', timeout: 12000 }); }
   catch (e) { return 'CURL_FAIL: ' + (e.stdout || e.message); }

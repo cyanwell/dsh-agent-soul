@@ -18,6 +18,8 @@
  * 权重口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系。
  */
 
+import { buildQueryPlan } from './search.mjs';
+
 /**
  * 把任意查询词变成 FTS5 能吃的表达式：包成短语并转义内部双引号。
  * ★ 为什么不是「剥掉特殊字符」：剥掉会**悄悄改变语义**（`GSAS-II` 变成 `GSASII`，命中 0 条
@@ -32,7 +34,7 @@ export function toMatchExpr(query) {
 export const GRAPH_WEIGHTS = Object.freeze({
   seed: 0.35,      // ★ 词真正出现在这里（不是邻居）—— 这条必须压得住其它项
   time: 0.25,      // 越新越高（半衰期式）
-  calls: 0.15,     // 被召回/打开过的次数 —— 反馈信号
+  calls: 0.15,     // 被打开/采纳确认（ack）过的次数 —— 正反馈只在采纳时计入，不在盲目召回时累加
   session: 0.15,   // 与种子同会话
   relation: 0.10,  // 边自身的 weight
 });
@@ -53,6 +55,41 @@ export function callScore(calls) {
   return c / (c + 1);
 }
 
+function readEphemeralWeight(ewSource, sid, nodeId) {
+  if (!ewSource) return 0;
+  const k0 = sid + '\u0000' + nodeId;
+  const k1 = sid + '|' + nodeId;
+  let v;
+  if (ewSource instanceof Map) {
+    v = ewSource.get(k0);
+    if (v === undefined) v = ewSource.get(k1);
+    if (v === undefined) v = ewSource.get(nodeId);
+  } else if (typeof ewSource === 'object') {
+    v = ewSource[k0];
+    if (v === undefined) v = ewSource[k1];
+    if (v === undefined) v = ewSource[nodeId];
+  }
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function queryWordSeeds(metaDb, expr, seedLimit) {
+  try {
+    return metaDb.prepare(
+      'select rowid as rid, echo_source_id as sid, word_ord, bm25(echo_words_fts) as bm25' +
+      ' from echo_words_fts where echo_words_fts match ? order by bm25(echo_words_fts) limit ?'
+    ).all(expr, seedLimit);
+  } catch (e) {
+    if (/no such column/i.test(String((e && e.message) || e))) {
+      return metaDb.prepare(
+        'select rowid as rid, bm25(echo_words_fts) as bm25' +
+        ' from echo_words_fts where echo_words_fts match ? order by bm25(echo_words_fts) limit ?'
+      ).all(expr, seedLimit);
+    }
+    throw e;
+  }
+}
+
 export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const o = opts || {};
   const limit = Number(o.limit) || 5;
@@ -60,18 +97,28 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const hopLimit = Number(o.hopLimit) || 500;
   const nowMs = o.nowMs || Date.now();
   const halfLife = Number(o.halfLifeDays) || 180;
+  const hasEphemeral = Boolean(o.ephemeralWeights);
+  const ephemeralScale = Number.isFinite(Number(o.ephemeralScale))
+    ? Math.max(0, Math.min(1, Number(o.ephemeralScale)))
+    : 0.35;
   const t0 = Date.now();
   const timings = {};
   const matchExpr = toMatchExpr(query);
 
   let seedRows;
+  let usedMatchExpr = matchExpr;
   try {
-    seedRows = metaDb.prepare(
-      'select rowid as rid, bm25(echo_words_fts) as bm25 from echo_words_fts' +
-      ' where echo_words_fts match ? order by bm25(echo_words_fts) limit ?'
-    ).all(matchExpr, seedLimit);
+    seedRows = queryWordSeeds(metaDb, matchExpr, seedLimit);
+    if (seedRows.length === 0 && typeof query === 'string' && query.trim() !== '') {
+      let plan = null;
+      try { plan = buildQueryPlan(query); } catch {}
+      if (plan && plan.expression && plan.expression !== matchExpr) {
+        seedRows = queryWordSeeds(metaDb, plan.expression, seedLimit);
+        usedMatchExpr = plan.expression;
+      }
+    }
   } catch (e) {
-    return { ok: false, code: 'ECHO_GRAPH_BAD_QUERY', query: query, matchExpr: matchExpr,
+    return { ok: false, code: 'ECHO_GRAPH_BAD_QUERY', query: query, matchExpr: usedMatchExpr,
       error: String(e && e.message || e).slice(0, 160), results: [], totalMs: Date.now() - t0 };
   }
   timings.seedMs = Date.now() - t0;
@@ -79,20 +126,53 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
   }
 
-  const rids = seedRows.map(function (r) { return r.rid; });
-  const ph = rids.map(function () { return '?'; }).join(',');
-  const wordStmt = metaDb.prepare(
-    'select rowid as rid, echo_source_id as sid, word_ord, session, seq, t' +
-    ' from echo_words where rowid in (' + ph + ')'
-  );
-  let wordRows = wordStmt.all.apply(wordStmt, rids);
-  if (o.echoSourceId) wordRows = wordRows.filter(function (w) { return w.sid === o.echoSourceId; });
+  let wordRows = [];
+  const seedScoreByKey = new Map();
+  const seedScoreByRid = new Map();
+  const hasIdentityCols = seedRows.every((r) => r.sid !== undefined && r.sid !== null && r.word_ord !== undefined && r.word_ord !== null);
+  if (hasIdentityCols) {
+    const ordsBySid = new Map();
+    for (const r of seedRows) {
+      const sid = String(r.sid);
+      const ord = Number(r.word_ord);
+      if (o.echoSourceId && sid !== o.echoSourceId) continue;
+      const k = sid + '\u0000' + ord;
+      if (!seedScoreByKey.has(k)) seedScoreByKey.set(k, Number(r.bm25));
+      if (!ordsBySid.has(sid)) ordsBySid.set(sid, []);
+      ordsBySid.get(sid).push(ord);
+    }
+    for (const [sid, ords] of ordsBySid) {
+      const uniq = Array.from(new Set(ords));
+      if (uniq.length === 0) continue;
+      const ph = uniq.map(function () { return '?'; }).join(',');
+      const stmt = metaDb.prepare(
+        'select rowid as rid, echo_source_id as sid, word_ord, session, seq, t' +
+        ' from echo_words where echo_source_id = ? and word_ord in (' + ph + ')'
+      );
+      const rows = stmt.all.apply(stmt, [sid].concat(uniq));
+      for (const w of rows) {
+        w.bm25 = seedScoreByKey.get(w.sid + '\u0000' + Number(w.word_ord));
+        wordRows.push(w);
+      }
+    }
+  } else {
+    const rids = seedRows.map(function (r) { return r.rid; });
+    const ph = rids.map(function () { return '?'; }).join(',');
+    const wordStmt = metaDb.prepare(
+      'select rowid as rid, echo_source_id as sid, word_ord, session, seq, t' +
+      ' from echo_words where rowid in (' + ph + ')'
+    );
+    wordRows = wordStmt.all.apply(wordStmt, rids);
+    if (o.echoSourceId) wordRows = wordRows.filter(function (w) { return w.sid === o.echoSourceId; });
+    for (const r of seedRows) seedScoreByRid.set(Number(r.rid), Number(r.bm25));
+    for (const w of wordRows) w.bm25 = seedScoreByRid.get(Number(w.rid));
+  }
+  if (o.echoSession) {
+    wordRows = wordRows.filter(function (w) { return w.session === o.echoSession; });
+  }
   if (wordRows.length === 0) {
     return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
   }
-  const seedMap = new Map();
-  for (const r of seedRows) seedMap.set(Number(r.rid), Number(r.bm25));
-  for (const w of wordRows) w.bm25 = seedMap.get(Number(w.rid));
 
   const nsMap = new Map();
   try {
@@ -114,6 +194,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const keyOf = function (sid, nodeId) { return sid + '\u0000' + nodeId; };
   const seedKeySet = new Set();
   const relW = new Map();
+  const relMeta = new Map();
   const candBySid = new Map();
   let expandedTotal = 0;
   const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
@@ -135,7 +216,10 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       for (const e of edges) {
         const k = keyOf(sid, e.dst);
         const w = Number(e.weight) || 0;
-        if (!relW.has(k) || relW.get(k) < w) relW.set(k, w);
+        if (!relW.has(k) || relW.get(k) < w) {
+          relW.set(k, w);
+          relMeta.set(k, { kind: e.kind || null, fromNodeId: e.src || null, weight: w });
+        }
         cands.add(e.dst);
       }
     }
@@ -185,10 +269,28 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     const cs = callScore(n.calls);
     const ss = seedSessions.has(n.session) ? 1 : 0;
     const rs = Number(relW.get(k)) || (isSeed ? 1 : 0);
-    const score = GRAPH_WEIGHTS.seed * (isSeed ? 1 : 0) + GRAPH_WEIGHTS.time * ts +
+    const edgeInfo = relMeta.get(k) || null;
+    const baseScore = GRAPH_WEIGHTS.seed * (isSeed ? 1 : 0) + GRAPH_WEIGHTS.time * ts +
       GRAPH_WEIGHTS.calls * cs + GRAPH_WEIGHTS.session * ss + GRAPH_WEIGHTS.relation * rs;
-    scored.push({ sid: item.sid, ns: item.ns, nodeId: n.node_id, kind: n.kind, session: n.session, seq: n.seq,
-      tMs: Number(n.t_ms), calls: Number(n.calls), score: score, seed: isSeed });
+    const ew = hasEphemeral ? readEphemeralWeight(o.ephemeralWeights, item.sid, n.node_id) : 0;
+    const score = baseScore + (ew > 0 ? Math.min(1.0, ew) * ephemeralScale : 0);
+    scored.push({
+      sid: item.sid,
+      ns: item.ns,
+      nodeId: n.node_id,
+      kind: n.kind,
+      session: n.session,
+      seq: n.seq,
+      tMs: Number(n.t_ms),
+      calls: Number(n.calls),
+      baseScore: baseScore,
+      ephemeralWeight: ew,
+      score: score,
+      seed: isSeed,
+      edgeWeight: edgeInfo ? edgeInfo.weight : (isSeed ? 1 : 0),
+      edgeKind: edgeInfo ? edgeInfo.kind : (isSeed ? 'seed' : null),
+      viaFrom: edgeInfo ? edgeInfo.fromNodeId : null,
+    });
   }
   scored.sort(function (a, b) { return b.score - a.score; });
   timings.scoreMs = Date.now() - t2;
@@ -200,12 +302,29 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     seed: wordRows.length, expanded: expandedTotal, candidates: scored.length,
     weights: GRAPH_WEIGHTS,
     results: top.map(function (x) {
-      return {
-        nodeId: x.nodeId, kind: x.kind, session: x.session, seq: x.seq,
+      const ptr = x.kind === 'summary' && String(x.nodeId).startsWith('s:')
+        ? 'idx:' + String(x.nodeId).slice(2)
+        : x.ns + ':' + x.session + '#seq=' + x.seq;
+      const row = {
+        nodeId: x.nodeId,
+        echoSourceId: x.sid,
+        kind: x.kind,
+        session: x.session,
+        seq: x.seq,
         t: x.tMs ? new Date(x.tMs).toISOString() : null,
-        calls: x.calls, score: Number(x.score.toFixed(6)), fromSeed: x.seed,
-        ptr: x.ns + ':' + x.session + '#seq=' + x.seq,
+        calls: x.calls,
+        score: Number(x.score.toFixed(6)),
+        fromSeed: x.seed,
+        edgeWeight: Number(x.edgeWeight.toFixed(4)),
+        edgeKind: x.edgeKind,
+        ...(x.viaFrom ? { fromNodeId: x.viaFrom } : {}),
+        ptr: ptr,
       };
+      if (hasEphemeral) {
+        row.baseScore = Number(x.baseScore.toFixed(6));
+        row.ephemeralWeight = Number(x.ephemeralWeight.toFixed(6));
+      }
+      return row;
     }),
     timings: timings, totalMs: Date.now() - t0,
   };
@@ -245,6 +364,79 @@ export function recordCalls(db, echoSourceId, nodeIds) {
     db.exec('COMMIT');
   } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
   return nodeIds.length;
+}
+
+/**
+ * 采纳确认记分（ack）：只有真正被打开或采纳的图记忆节点才给 gn.calls + 1，
+ * 避免「仅被召回但未使用就自动 +1」造成的马太效应正反馈污染。
+ *
+ * 支持两种调用形式：
+ *   1. ackGraphCalls(graphDb, echoSourceId, ['w:1', 'w:2'])  // 或单个字符串 'w:1'
+ *   2. ackGraphCalls(graphDb, [{ sid, nodeId }, ...])
+ */
+export function ackGraphCalls(graphDb, echoSourceId, nodeIds) {
+  if (!graphDb || typeof graphDb.prepare !== 'function') {
+    return { ok: false, code: 'GRAPH_UNAVAILABLE', updated: 0, requested: 0, items: [] };
+  }
+  const health = inspectGraphHealth(graphDb);
+  if (!health.schemaReady) {
+    return { ok: false, code: 'GRAPH_NOT_READY', updated: 0, requested: 0, items: [] };
+  }
+
+  const pairs = [];
+  const seen = new Set();
+  if (Array.isArray(echoSourceId)) {
+    for (const entry of echoSourceId) {
+      if (!entry || typeof entry !== 'object') continue;
+      const sid = String(entry.sid || entry.echoSourceId || '').trim();
+      const nid = String(entry.nodeId || entry.node_id || '').trim();
+      if (!sid || !nid) continue;
+      const k = sid + '\u0000' + nid;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      pairs.push({ sid, nodeId: nid });
+    }
+  } else {
+    const sid = String(echoSourceId == null ? '' : echoSourceId).trim();
+    const list = Array.isArray(nodeIds) ? nodeIds : (typeof nodeIds === 'string' ? [nodeIds] : []);
+    if (sid) {
+      for (const rawId of list) {
+        const nid = String(rawId == null ? '' : rawId).trim();
+        if (!nid) continue;
+        const k = sid + '\u0000' + nid;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        pairs.push({ sid, nodeId: nid });
+      }
+    }
+  }
+
+  if (pairs.length === 0) {
+    return { ok: true, updated: 0, requested: 0, items: [] };
+  }
+
+  const stmt = graphDb.prepare('update gn set calls = calls + 1 where sid = ? and node_id = ?');
+  let updated = 0;
+  try {
+    graphDb.exec('BEGIN IMMEDIATE');
+    try {
+      for (const p of pairs) {
+        const res = stmt.run(p.sid, p.nodeId);
+        updated += Number((res && res.changes) || 0);
+      }
+      graphDb.exec('COMMIT');
+    } catch (e) {
+      try { graphDb.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+    return { ok: true, updated, requested: pairs.length, items: pairs };
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/readonly/i.test(msg)) {
+      return { ok: false, code: 'GRAPH_READONLY', updated: 0, requested: pairs.length, items: pairs, error: msg.slice(0, 160) };
+    }
+    return { ok: false, code: 'GRAPH_ACK_FAILED', updated: 0, requested: pairs.length, items: pairs, error: msg.slice(0, 160) };
+  }
 }
 
 /** 图的水位：只记「上次补到哪个 rowid」，不重扫全表。 */

@@ -156,6 +156,8 @@ static class Program
     static int Run(string[] args)
     {
         bool isUninstall = HasFlag(args, "/uninstall") || HasFlag(args, "--uninstall");
+        string rollbackVer = ArgValue(args, "/Rollback=");
+        if (rollbackVer == null || rollbackVer.Length == 0) rollbackVer = ArgValue(args, "--rollback=");
         bool silent = HasFlag(args, "/S") || HasFlag(args, "/silent")
             || HasFlag(args, "/VERYSILENT") || HasFlag(args, "/verysilent")
             || HasFlag(args, "/SUPPRESSMSGBOXES");
@@ -164,7 +166,14 @@ static class Program
         bool dirExplicit = dirArg != null && dirArg.Length > 0;
         if (dirExplicit) silent = true;
 
-        if (silent || isUninstall) TryAttachParentConsole();
+        if (silent || isUninstall || !string.IsNullOrEmpty(rollbackVer)) TryAttachParentConsole();
+
+        if (!string.IsNullOrEmpty(rollbackVer))
+        {
+            string rbDir = dirExplicit ? dirArg : FindExistingInstall(DefaultDir());
+            if (string.IsNullOrEmpty(rbDir)) rbDir = DefaultDir();
+            return RollbackVersion(rbDir, rollbackVer);
+        }
 
         if (isUninstall)
         {
@@ -366,7 +375,7 @@ static class Program
         if (string.IsNullOrEmpty(targetDir) || !Directory.Exists(targetDir)) return 0;
         int selfPid = Process.GetCurrentProcess().Id;
         string runtimeDir = Path.Combine(targetDir, "runtime");
-        string[] names = new string[] { "AgentSoul", "agent-soul-kernel", "node" };
+        string[] names = new string[] { "AgentSoul", "AgentSoulNative", "agent-soul-kernel", "node" };
         List<Process> targets = new List<Process>();
 
         for (int n = 0; n < names.Length; n++)
@@ -830,9 +839,29 @@ static class Program
         return 0;
     }
 
+    static int RollbackVersion(string dir, string targetVer)
+    {
+        string appDir = Path.Combine(dir, "app");
+        string verDir = Path.Combine(appDir, targetVer);
+        string entry = Path.Combine(Path.Combine(verDir, "src"), "index.mjs");
+        if (!FileNonEmpty(entry))
+        {
+            WriteErr("回滚失败：目标版本不存在或缺少入口文件 — " + entry);
+            return 2;
+        }
+        StopTargetProcesses(dir, delegate(string m) { WriteOut("  " + m); });
+        AtomicWriteText(Path.Combine(appDir, "current.txt"), targetVer + "\n");
+        WriteOut("✓ 已原子回滚 app/current.txt -> " + targetVer);
+        return 0;
+    }
+
     static void MakeShortcuts(string dir)
     {
         string exe = Path.Combine(dir, "AgentSoul.exe");
+        string nativeExe = Path.Combine(dir, "AgentSoulNative.exe");
+        string nativeCmd = File.Exists(nativeExe)
+            ? ("$pn = '" + nativeExe.Replace("'", "''") + "'; $sn = $ws.CreateShortcut((Join-Path $d1 'AgentSoul Native (Rust).lnk')); $sn.TargetPath = $pn; $sn.WorkingDirectory = $wd; $sn.Save(); ")
+            : "";
         string ps =
             "$ws = New-Object -ComObject WScript.Shell; " +
             "$p1 = '" + exe.Replace("'", "''") + "'; " +
@@ -841,6 +870,7 @@ static class Program
             "$d1 = Join-Path $sm 'AgentSoul'; " +
             "New-Item -ItemType Directory -Force -Path $d1 | Out-Null; " +
             "$s = $ws.CreateShortcut((Join-Path $d1 'AgentSoul.lnk')); $s.TargetPath = $p1; $s.WorkingDirectory = $wd; $s.Save(); " +
+            nativeCmd +
             "$dt = [Environment]::GetFolderPath('Desktop'); " +
             "$s2 = $ws.CreateShortcut((Join-Path $dt 'AgentSoul.lnk')); $s2.TargetPath = $p1; $s2.WorkingDirectory = $wd; $s2.Save();";
         ProcessStartInfo psi = new ProcessStartInfo("powershell", "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"");

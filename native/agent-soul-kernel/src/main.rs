@@ -1,4 +1,5 @@
 mod diagnose;
+mod fs_sweep;
 mod peer_probe;
 mod store;
 mod turbo_proxy;
@@ -11,6 +12,7 @@ use axum::{
     Json, Router,
 };
 use diagnose::{diagnose_session_file, DiagnoseReport};
+use fs_sweep::{sweep_directories, FsSweepRequest};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use peer_probe::{PeerProbeRequest, PeerProbeState, MAX_PEERS};
 use serde::{Deserialize, Serialize};
@@ -372,7 +374,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "ok": true,
         "engine": "rust",
         "version": env!("CARGO_PKG_VERSION"),
-        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy"],
+        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep"],
         "pid": std::process::id(),
         "uptimeMs": st.started_at.elapsed().as_millis() as u64,
         "rssMB": current_rss_mb(),
@@ -1092,6 +1094,16 @@ async fn dsh_proxy_purge_handler(State(st): State<AppState>) -> Json<Value> {
     }))
 }
 
+async fn fs_sweep_handler(Json(payload): Json<FsSweepRequest>) -> impl IntoResponse {
+    match sweep_directories(payload).await {
+        Ok(resp) => (StatusCode::OK, Json(json!(resp))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
 async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     let _ = st.shutdown_tx.send(true);
     Json(json!({ "ok": true, "shuttingDown": true }))
@@ -1273,6 +1285,7 @@ async fn main() {
         .route("/kernel/dsh-proxy/stop", post(dsh_proxy_stop_handler))
         .route("/kernel/dsh-proxy/status", get(dsh_proxy_status_handler))
         .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
+        .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
         .route("/kernel/shutdown", post(shutdown_handler))
         .with_state(state);
 

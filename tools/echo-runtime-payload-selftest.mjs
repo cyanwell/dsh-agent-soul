@@ -25,9 +25,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
+import { listPayloadFiles } from './payload-policy.mjs';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
-const DIST_PS1 = path.join(REPO, 'build', 'pack', 'dist.ps1');
+const POLICY_FILE = path.join(REPO, 'tools', 'payload-policy.mjs');
+const MAKE_DIST_FILE = path.join(REPO, 'tools', 'make-dist.mjs');
 const ECHO_REL = 'src/db/echo.mjs';
 const IMPORTER_REL = 'tools/echo-index-import.mjs';
 const IMPORTER_SPECIFIER = '../../tools/echo-index-import.mjs';
@@ -99,47 +102,25 @@ t('S4 除 importer 外闭包成员都在 src/db/ 下', outside.length === 0, out
 const notBuiltin = closure.externals.filter(function (s) { return s.indexOf('node:') !== 0; });
 t('S5 闭包的外部说明符只有 node: 内建', notBuiltin.length === 0, closure.externals.join(', '));
 
-// ---- D. 构建脚本（静态读，不执行）-------------------------------------------
-t('D1 build/pack/dist.ps1 存在', fs.existsSync(DIST_PS1));
+// ---- D. 发布载荷策略与打包核对（替代已退役的 build/pack/dist.ps1）---------
+t('D1 tools/payload-policy.mjs 与 tools/make-dist.mjs 存在',
+  fs.existsSync(POLICY_FILE) && fs.existsSync(MAKE_DIST_FILE));
 
-const ps1 = fs.readFileSync(DIST_PS1, 'utf8');
-const nonAscii = [];
-for (let i = 0; i < ps1.length; i += 1) {
-  if (ps1.charCodeAt(i) > 126) {
-    nonAscii.push(ps1.slice(Math.max(0, i - 24), i + 24).replace(/\r?\n/g, ' '));
-    if (nonAscii.length > 2) break;
-  }
-}
-t('D2 dist.ps1 全 ASCII（PowerShell 5.1 按 GBK 读无 BOM 文件）', ps1.length > 0 && nonAscii.length === 0,
-  nonAscii.join(' | '));
-
-const crlfCount = (ps1.match(/\r\n/g) || []).length;
-const newlineCount = (ps1.match(/\n/g) || []).length;
-t('D3 dist.ps1 全 CRLF（没有 LF-only 行）', crlfCount > 0 && crlfCount === newlineCount,
-  'crlf=' + crlfCount + ' newlines=' + newlineCount);
-
-const srcAssign = /^\$echoImporterSrc[ \t]*=[ \t]*Join-Path[ \t]+\$repo[ \t]+"([^"]+)"/m.exec(ps1);
-const dstAssign = /^\$echoImporterDst[ \t]*=[ \t]*Join-Path[ \t]+\$verDir[ \t]+"([^"]+)"/m.exec(ps1);
-t('D4 dist.ps1 从 $repo 取源、写进 $verDir 的目标', srcAssign !== null && dstAssign !== null,
-  (srcAssign ? srcAssign[1] : 'no source') + ' -> ' + (dstAssign ? dstAssign[1] : 'no dest'));
+const payloadFiles = listPayloadFiles(REPO);
+t('D2 listPayloadFiles() 非空', payloadFiles.length > 0, payloadFiles.length + ' files');
 
 const expectedRel = path.posix.normalize(path.posix.join(path.posix.dirname(ECHO_REL), IMPORTER_SPECIFIER));
-const dstLiteral = dstAssign === null ? '(none)' : toPosix(dstAssign[1]);
-t('D5 目标相对路径 == 说明符从 src/db/ 解析出的路径',
-  dstLiteral === expectedRel, 'dst=' + dstLiteral + ' expected=' + expectedRel);
+t('D3 载荷清单包含 ' + expectedRel, payloadFiles.includes(expectedRel), expectedRel);
 
-const srcLiteral = srcAssign === null ? '(none)' : toPosix(srcAssign[1]);
-t('D6 源相对路径与载荷内路径一致', srcLiteral === expectedRel, 'src=' + srcLiteral);
+const missingFromPayload = closure.members.filter(function (r) { return !payloadFiles.includes(r); });
+t('D4 ECHO 运行时静态闭包全部包含在 listPayloadFiles() 中',
+  missingFromPayload.length === 0, missingFromPayload.join(', ') || (closure.members.length + '/' + closure.members.length));
 
-t('D7 dist.ps1 用 Copy-PayloadFile 拷 importer',
-  ps1.indexOf('Copy-PayloadFile $echoImporterSrc $echoImporterDst') !== -1);
-
-const guards = ['payload-missing:', 'payload-hash-mismatch:', 'payload-path-mismatch:'];
-const absent = guards.filter(function (g) { return ps1.indexOf(g) === -1; });
-t('D8 三道 fail-fast：缺件 / 哈希不符 / 源相对路径不符', absent.length === 0, absent.join(', '));
-
-t('D9 头部布局注释声明了版本目录里的 importer',
-  ps1.indexOf('<Out>\\app\\<Version>\\tools\\echo-index-import.mjs') !== -1);
+const makeDistSrc = fs.readFileSync(MAKE_DIST_FILE, 'utf8');
+t('D5 make-dist.mjs 使用 listPayloadFiles 逐文件核对 app/<ver>',
+  makeDistSrc.indexOf('listPayloadFiles(') !== -1);
+t('D6 make-dist.mjs 对缺件与清单外文件执行 fail-fast',
+  makeDistSrc.indexOf('if (missing.length) die(') !== -1 && makeDistSrc.indexOf('if (extra.length) die(') !== -1);
 
 // ---- R. 真解析（TEMP 里按版本目录布局 stage）--------------------------------
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-soul-echo-payload-'));

@@ -30,7 +30,7 @@ const echoStats = (values) => () => ({
 const layer = (opts = {}, config = {}) => readOpsLayer({
   config: { dataDir: path.join(root, 'data'), ...config },
   core: { pid: 1, startedAtMs: Date.now() - 1000, configMtimeMs: null, uptimeSec: 1, node: process.version, rssMB: 1 },
-  opts: { core: { pid: 1, startedAtMs: Date.now() - 1000, uptimeSec: 1, node: process.version, rssMB: 1 }, ...opts }
+  opts: { fresh: true, core: { pid: 1, startedAtMs: Date.now() - 1000, uptimeSec: 1, node: process.version, rssMB: 1 }, ...opts }
 });
 const item = (opts = {}, config = {}) => layer(opts, config).items.find((x) => x.label === 'ECHO v9 索引');
 let closedInjected = 0;

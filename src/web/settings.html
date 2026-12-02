@@ -679,7 +679,7 @@ async function loadHarnesses() {
   try {
     const r = await apiGet('/api/harnesses');
     const list = (r && Array.isArray(r.harnesses)) ? r.harnesses : [];
-    $('harnessSummary').textContent = '探测到 ' + (r.installedCount || 0) + ' / ' + list.length + ' 已安装 · ' + (r.connectedCount || 0) + ' 在线';
+    $('harnessSummary').textContent = '已连控制通道 ' + (r.connectedCount || 0) + ' · 本机已安装 ' + (r.installedCount || 0) + ' / ' + list.length;
     if (!list.length) {
       grid.innerHTML = '<div class="as-empty">未获取到宿主清单</div>';
       return;
@@ -691,6 +691,11 @@ async function loadHarnesses() {
         return '<span class="cap-chip ' + (ok ? 'yes' : 'no') + '">' + (ok ? '✓ ' : '× ') + escapeHtml(label) + '</span>';
       }).join('');
       const mcp = h.mcpConfig || {};
+      const statusBadgeHtml = h.connected
+        ? '<span class="as-pill ok"><span class="as-dot ok pulse"></span>已连接</span>'
+        : (h.installed
+          ? '<span class="as-pill installed">已安装 · 未连控制通道</span>'
+          : '<span class="as-pill">未检测到</span>');
       return '<article class="harness-card">' +
         '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">' +
           '<div>' +
@@ -698,8 +703,7 @@ async function loadHarnesses() {
             '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);margin-top:2px">' + escapeHtml(h.description || '') + '</div>' +
           '</div>' +
           '<div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">' +
-            '<span class="as-pill ' + (h.installed ? 'ok' : 'info') + '">' + (h.installed ? '本机已发现' : '未发现') + '</span>' +
-            (h.connected ? '<span class="as-pill ok">控制通道在线</span>' : '') +
+            statusBadgeHtml +
           '</div>' +
         '</div>' +
         (h.detectedPaths && h.detectedPaths.length

@@ -43,22 +43,66 @@ export function signArgs(cfg) {
   throw new Error('signing not configured');
 }
 
-/** 签一组文件并逐个验签。任何一步失败都抛错，且绝不泄露命令行/密码。 */
+/** 签一组文件并逐个验签（优先 signtool.exe；Windows 无 SDK 时自动回退 Set-AuthenticodeSignature）。任何一步失败都抛错，且绝不泄露命令行/密码。 */
 export function signFiles(files, cfg, { signtool = findSigntool(), log = () => {}, exec = execFileSync } = {}) {
   if (!cfg || !cfg.enabled) throw new Error('signing not configured');
-  if (!signtool) throw new Error('找不到 signtool.exe（装 Windows SDK，或设 SIGNTOOL）');
-  const run = (args, what, f) => {
+  if (signtool) {
+    const run = (args, what, f) => {
+      try {
+        exec(signtool, args, { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      } catch (e) {
+        const code = e && (e.status != null ? e.status : e.code);
+        throw new Error('signtool ' + what + ' 失败：' + path.basename(f) + '（退出码 ' + code + '；为避免泄露凭据，不打印命令行）');
+      }
+    };
+    for (const f of files) {
+      run([...signArgs(cfg), f], 'sign', f);
+      run(['verify', '/pa', '/q', f], 'verify', f);
+      log('  ✓ 已签名并验签（signtool）：' + path.basename(f));
+    }
+    return;
+  }
+
+  if (process.platform !== 'win32') {
+    throw new Error('找不到 signtool.exe（装 Windows SDK，或设 SIGNTOOL）');
+  }
+
+  // Windows 无 SDK 兜底：使用系统内置 PowerShell Set-AuthenticodeSignature（凭据走环境变量，不落命令行）
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    "$cert = $null",
+    "if ($env:AS_SIGN_MODE -eq 'thumbprint') {",
+    "  $cert = Get-ChildItem Cert:\\CurrentUser\\My,Cert:\\LocalMachine\\My -CodeSigningCert -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -ieq $env:AS_SIGN_THUMB } | Select-Object -First 1",
+    "} elseif ($env:AS_SIGN_MODE -eq 'pfx') {",
+    "  $sec = if ($env:AS_SIGN_PASS) { ConvertTo-SecureString -String $env:AS_SIGN_PASS -AsPlainText -Force } else { $null }",
+    "  $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($env:AS_SIGN_PFX, $sec)",
+    "}",
+    "if (-not $cert) { throw '找不到匹配的代码签名证书' }",
+    "$target = $env:AS_SIGN_FILE",
+    "$sig = if ($env:AS_SIGN_TS) { Set-AuthenticodeSignature -FilePath $target -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $env:AS_SIGN_TS } else { Set-AuthenticodeSignature -FilePath $target -Certificate $cert -HashAlgorithm SHA256 }",
+    "if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotSigned') { throw ('签名状态异常: ' + $sig.Status) }",
+  ].join('\n');
+
+  for (const f of files) {
     try {
-      exec(signtool, args, { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+      exec('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psScript], {
+        env: {
+          ...process.env,
+          AS_SIGN_MODE: cfg.mode,
+          AS_SIGN_THUMB: cfg.thumbprint || '',
+          AS_SIGN_PFX: cfg.pfx || '',
+          AS_SIGN_PASS: cfg.password || '',
+          AS_SIGN_TS: cfg.timestampUrl || '',
+          AS_SIGN_FILE: path.resolve(f),
+        },
+        stdio: ['ignore', 'ignore', 'ignore'],
+        windowsHide: true,
+      });
     } catch (e) {
       const code = e && (e.status != null ? e.status : e.code);
-      throw new Error('signtool ' + what + ' 失败：' + path.basename(f) + '（退出码 ' + code + '；为避免泄露凭据，不打印命令行）');
+      throw new Error('Authenticode 签名失败：' + path.basename(f) + '（退出码 ' + code + '；为避免泄露凭据，不打印命令行）');
     }
-  };
-  for (const f of files) {
-    run([...signArgs(cfg), f], 'sign', f);
-    run(['verify', '/pa', '/q', f], 'verify', f);
-    log('  ✓ 已签名并验签：' + path.basename(f));
+    log('  ✓ 已签名（Authenticode PowerShell）：' + path.basename(f));
   }
 }
 

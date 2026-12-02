@@ -360,7 +360,7 @@ static class Program
         return null;
     }
 
-    // ── 安装核心（向导与静默共用）────────────────────────────────────────────
+    // ── 安装核心（向导与静默共用；两阶段事务 + 失败原子回滚）────────────────
     public static void InstallCore(InstallOptions o)
     {
         Directory.CreateDirectory(o.Target);
@@ -368,123 +368,241 @@ static class Program
         Console.WriteLine("install-root = " + o.Target);
 
         List<string> before = ListVersions(o.Target);
+        HashSet<string> beforeSet = new HashSet<string>(before, StringComparer.OrdinalIgnoreCase);
         Console.WriteLine("versions-before = " + (before.Count == 0 ? "(none)" : Join(before)));
 
+        string appDir = Path.Combine(o.Target, "app");
+        string verFile = Path.Combine(appDir, "current.txt");
+        bool hadPrevCurrent = File.Exists(verFile);
+        string prevCurrentText = hadPrevCurrent ? File.ReadAllText(verFile, Encoding.UTF8) : null;
+
+        string cfgPath = Path.Combine(o.Target, "config.json");
+        bool hadPrevConfig = File.Exists(cfgPath);
+        string prevConfigText = hadPrevConfig ? File.ReadAllText(cfgPath, Encoding.UTF8) : null;
+
         string tmpZip = Path.Combine(Path.GetTempPath(), "agentsoul-payload-" + Pid() + ".zip");
+        string targetVer = "";
+        string newCurrentText = "";
+        string stagingDir = null;
+        string finalVerDir = null;
+        string backupVerDir = null;
+        bool movedNewVerInPlace = false;
+        bool committedCurrent = false;
+
         try
         {
             WriteResource(tmpZip);
             Console.WriteLine("payload-bytes = " + new FileInfo(tmpZip).Length);
+
+            targetVer = PeekPayloadVersion(tmpZip);
+            if (!string.IsNullOrEmpty(targetVer))
+            {
+                Directory.CreateDirectory(appDir);
+                stagingDir = Path.Combine(appDir, targetVer + ".staging-" + Pid());
+                finalVerDir = Path.Combine(appDir, targetVer);
+                if (Directory.Exists(stagingDir)) Directory.Delete(stagingDir, true);
+            }
+
             int written = 0, kept = 0;
-            Extract(tmpZip, o.Target, out written, out kept);
+            ExtractStaged(tmpZip, o.Target, targetVer, stagingDir, out written, out kept, out newCurrentText);
             Console.WriteLine("files-written = " + written);
             Console.WriteLine("user-files-kept = " + kept);
+
+            // 校验 staging 完整后再切换进 app/<version>（仍未动 app/current.txt）
+            if (!string.IsNullOrEmpty(stagingDir))
+            {
+                string checkEntry = Path.Combine(Path.Combine(stagingDir, "src"), "index.mjs");
+                if (!File.Exists(checkEntry))
+                    throw new Exception("安装包载荷校验失败：缺少 " + checkEntry);
+                if (Directory.Exists(finalVerDir))
+                {
+                    backupVerDir = Path.Combine(appDir, targetVer + ".bak-" + Pid());
+                    if (Directory.Exists(backupVerDir)) Directory.Delete(backupVerDir, true);
+                    Directory.Move(finalVerDir, backupVerDir);
+                }
+                Directory.Move(stagingDir, finalVerDir);
+                movedNewVerInPlace = true;
+                stagingDir = null;
+            }
+
+            string version = !string.IsNullOrEmpty(targetVer)
+                ? targetVer
+                : (File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "(unknown)");
+            Console.WriteLine("version = " + version);
+
+            // ① 先把「老配置里的明文 key」搬进 DPAPI（升级路径：用户不该因为换版本而丢 key，
+            //    也不该继续把 key 明文留在 config.json 里）。
+            if (!string.IsNullOrEmpty(o.ApiKey)) o.HasNewKey = true;
+            if (!o.HasNewKey)
+            {
+                try { MigrateLegacyPlainKey(o); }
+                catch (Exception ex) { Console.WriteLine("[warn] legacy-key migrate: " + ex.Message); }
+            }
+
+            // ② 新的 key（向导才有）：经 stdin 交给 SecretStore
+            if (o.HasNewKey)
+            {
+                StoreSecret(o.Target, o.ProviderId, o.ApiKey);
+                if (!VerifySecret(o.Target, o.ProviderId, o.ApiKey))
+                    throw new Exception("DPAPI 回读校验失败：秘密存进去了但读回来对不上（已触发原子回滚，不留半截配置）");
+                Console.WriteLine("secret = dpapi:" + o.ProviderId + "  (已加密保存；当前用户；未写进 config.json)");
+                LogLine(o.Target, "secret-stored provider=" + o.ProviderId + " （值不落日志）");
+            }
+
+            // ②-b 工作区：新用户建骨架 / 老用户扫已有
+            try
+            {
+                if (o.UserMode == "existing")
+                {
+                    string found = FindExistingSoul(o.ExistingSoulRoot);
+                    if (found == null)
+                    {
+                        Console.WriteLine("user-mode = existing");
+                        Console.WriteLine("[warn] 没找到已有的《墨》账本 —— 会退回建空白骨架。");
+                        Console.WriteLine("[warn] （找过：config 里的路径 / %USERPROFILE%/agent-soul-ws / <SoulWorkspace>）");
+                        MakeWorkspaceSkeleton(o.Target);
+                    }
+                    else
+                    {
+                        Console.WriteLine("user-mode = existing");
+                        Console.WriteLine("existing-soul = " + found);
+                        o.ExistingSoulRoot = found;
+                    }
+                }
+                else
+                {
+                    Console.WriteLine("user-mode = new");
+                    MakeWorkspaceSkeleton(o.Target);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[warn] workspace 准备失败（不影响安装本体）: " + ex.Message);
+            }
+
+            // ③ 配置
+            if (o.ConfigureLlm) WriteConfig(o);
+            WriteIntegrations(o);   // ★ 无条件：静默装也要有「书在哪里」
+
+            // ④ 快捷方式
+            if (!o.NoShortcut)
+            {
+                string lnk = MakeShortcut(o.StartMenuRoot, Path.Combine(o.Target, PRODUCT + ".exe"));
+                Console.WriteLine("shortcut = " + lnk);
+                Console.WriteLine("shortcut-target = " + ReadShortcutTarget(lnk));
+            }
+            else Console.WriteLine("shortcut = (skipped: /NoShortcut)");
+
+            // ⑤ 全部校验与配置无误后，最后一步原子提交 app/current.txt
+            if (!string.IsNullOrEmpty(newCurrentText))
+            {
+                WriteAllTextSafe(verFile, newCurrentText);
+                committedCurrent = true;
+            }
+            else if (!string.IsNullOrEmpty(targetVer))
+            {
+                WriteAllTextSafe(verFile, targetVer + Environment.NewLine);
+                committedCurrent = true;
+            }
+
+            // 提交成功后清理同版本临时备份目录
+            if (!string.IsNullOrEmpty(backupVerDir) && Directory.Exists(backupVerDir))
+            {
+                try { Directory.Delete(backupVerDir, true); } catch { }
+            }
+
+            // ⑥ WebView2 探测（不随包）
+            string wv = DetectWebView2();
+            Console.WriteLine("webview2-runtime = " + wv);
+
+            // ⑦ 记账（绝不含秘密）
+            StringBuilder info = new StringBuilder();
+            info.AppendLine("product = " + PRODUCT);
+            info.AppendLine("version = " + version);
+            info.AppendLine("installed-at = " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            info.AppendLine("install-root = " + o.Target);
+            info.AppendLine("setup-exe = " + SafeExePath());
+            info.AppendLine("versions = " + Join(ListVersions(o.Target)));
+            info.AppendLine("startmenu-root = " + o.StartMenuRoot);
+            info.AppendLine("webview2-runtime = " + wv);
+            if (o.ConfigureLlm)
+            {
+                info.AppendLine("llm.protocol = " + NormalizeProtocol(o.Protocol));
+                info.AppendLine("llm.provider = " + o.ProviderId);
+                info.AppendLine("llm.providerName = " + o.ProviderName);
+                info.AppendLine("llm.baseUrl = " + (String.IsNullOrEmpty(o.EffectiveBaseUrl) ? "(默认)" : o.EffectiveBaseUrl));
+                info.AppendLine("llm.model = " + o.Model);
+                info.AppendLine("llm.apiKeyRef = dpapi:" + o.ProviderId);
+                info.AppendLine("llm.apiKey = (不写；秘密在 data/secrets/" + o.ProviderId + ".dpapi，DPAPI CurrentUser)");
+            }
+            info.AppendLine("");
+            info.AppendLine("rollback = edit app" + Path.DirectorySeparatorChar + "current.txt back to an older version, or run:");
+            info.AppendLine("           " + SafeExePath() + " /Rollback=<version> /D=" + o.Target);
+            WriteAllTextSafe(Path.Combine(o.Target, "install-info.txt"), info.ToString());
+            LogLine(o.Target, "install-done version=" + version + " llm=" + (o.ConfigureLlm ? (NormalizeProtocol(o.Protocol) + " " + o.ProviderId) : "未配置"));
+            Console.WriteLine("done. launch: " + Path.Combine(o.Target, PRODUCT + ".exe"));
+        }
+        catch (Exception)
+        {
+            // ── 失败原子回滚：清 staging、撤销本次新版本目录、恢复 app/current.txt 与原 config.json ──
+            Console.WriteLine("[rollback] 检测到安装失败，正在自动回滚本次事务…");
+            try
+            {
+                if (!string.IsNullOrEmpty(stagingDir) && Directory.Exists(stagingDir))
+                {
+                    Directory.Delete(stagingDir, true);
+                    Console.WriteLine("[rollback] 已清理临时 staging 目录");
+                }
+            }
+            catch { }
+            try
+            {
+                if (movedNewVerInPlace && !string.IsNullOrEmpty(finalVerDir))
+                {
+                    if (!beforeSet.Contains(targetVer) && Directory.Exists(finalVerDir))
+                    {
+                        Directory.Delete(finalVerDir, true);
+                        Console.WriteLine("[rollback] 已移除未完成的新版本目录 app/" + targetVer);
+                    }
+                    else if (!string.IsNullOrEmpty(backupVerDir) && Directory.Exists(backupVerDir))
+                    {
+                        if (Directory.Exists(finalVerDir)) Directory.Delete(finalVerDir, true);
+                        Directory.Move(backupVerDir, finalVerDir);
+                        Console.WriteLine("[rollback] 已恢复原有版本目录 app/" + targetVer);
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                if (hadPrevCurrent && prevCurrentText != null)
+                {
+                    WriteAllTextSafe(verFile, prevCurrentText);
+                    Console.WriteLine("[rollback] 已保持/恢复 app/current.txt -> " + prevCurrentText.Trim());
+                }
+                else if (committedCurrent && File.Exists(verFile))
+                {
+                    File.Delete(verFile);
+                    Console.WriteLine("[rollback] 已撤销新建的 app/current.txt");
+                }
+            }
+            catch { }
+            try
+            {
+                if (hadPrevConfig && prevConfigText != null)
+                {
+                    WriteAllTextSafe(cfgPath, prevConfigText);
+                    Console.WriteLine("[rollback] 已恢复原有 config.json");
+                }
+            }
+            catch { }
+            LogLine(o.Target, "install-rolled-back targetVer=" + targetVer);
+            throw;
         }
         finally
         {
             try { if (File.Exists(tmpZip)) File.Delete(tmpZip); } catch { }
         }
-
-        string verFile = Path.Combine(Path.Combine(o.Target, "app"), "current.txt");
-        string version = File.Exists(verFile) ? File.ReadAllText(verFile).Trim() : "(unknown)";
-        Console.WriteLine("version = " + version);
-
-        // ① 先把「老配置里的明文 key」搬进 DPAPI（升级路径：用户不该因为换版本而丢 key，
-        //    也不该继续把 key 明文留在 config.json 里）。
-        if (!string.IsNullOrEmpty(o.ApiKey)) o.HasNewKey = true;
-        if (!o.HasNewKey)
-        {
-            try { MigrateLegacyPlainKey(o); }
-            catch (Exception ex) { Console.WriteLine("[warn] legacy-key migrate: " + ex.Message); }
-        }
-
-        // ② 新的 key（向导才有）：经 stdin 交给 SecretStore
-        if (o.HasNewKey)
-        {
-            StoreSecret(o.Target, o.ProviderId, o.ApiKey);
-            if (!VerifySecret(o.Target, o.ProviderId, o.ApiKey))
-                throw new Exception("DPAPI 回读校验失败：秘密存进去了但读回来对不上（这次不写配置，避免配出一个解不开的引用）");
-            Console.WriteLine("secret = dpapi:" + o.ProviderId + "  (已加密保存；当前用户；未写进 config.json)");
-            LogLine(o.Target, "secret-stored provider=" + o.ProviderId + " （值不落日志）");
-        }
-
-        // ②-b 工作区：新用户建骨架 / 老用户扫已有
-        // ★ 2026-11-13（开发者指出）：v4 要读《墨》账本、宪章、人格 —— 新用户一样都没有。
-        //   不处理的话，装完是个「能跑但空白」的软件：自主永远 fail-closed（账本读不到），
-        //   而界面上看不出来。所以装的时候就得把这件事做掉。
-        try
-        {
-            if (o.UserMode == "existing")
-            {
-                string found = FindExistingSoul(o.ExistingSoulRoot);
-                if (found == null)
-                {
-                    Console.WriteLine("user-mode = existing");
-                    Console.WriteLine("[warn] 没找到已有的《墨》账本 —— 会退回建空白骨架。");
-                    Console.WriteLine("[warn] （找过：config 里的路径 / %USERPROFILE%\\agent-soul-ws / <SoulWorkspace>）");
-                    MakeWorkspaceSkeleton(o.Target);
-                }
-                else
-                {
-                    Console.WriteLine("user-mode = existing");
-                    Console.WriteLine("existing-soul = " + found);
-                    o.ExistingSoulRoot = found;
-                }
-            }
-            else
-            {
-                Console.WriteLine("user-mode = new");
-                MakeWorkspaceSkeleton(o.Target);
-            }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine("[warn] workspace 准备失败（不影响安装本体）: " + ex.Message);
-        }
-
-        // ③ 配置
-        if (o.ConfigureLlm) WriteConfig(o);
-        WriteIntegrations(o);   // ★ 无条件：静默装也要有「书在哪里」
-
-        // ④ 快捷方式
-        if (!o.NoShortcut)
-        {
-            string lnk = MakeShortcut(o.StartMenuRoot, Path.Combine(o.Target, PRODUCT + ".exe"));
-            Console.WriteLine("shortcut = " + lnk);
-            Console.WriteLine("shortcut-target = " + ReadShortcutTarget(lnk));
-        }
-        else Console.WriteLine("shortcut = (skipped: /NoShortcut)");
-
-        // ⑤ WebView2 探测（不随包）
-        string wv = DetectWebView2();
-        Console.WriteLine("webview2-runtime = " + wv);
-
-        // ⑥ 记账（绝不含秘密）
-        StringBuilder info = new StringBuilder();
-        info.AppendLine("product = " + PRODUCT);
-        info.AppendLine("version = " + version);
-        info.AppendLine("installed-at = " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
-        info.AppendLine("install-root = " + o.Target);
-        info.AppendLine("setup-exe = " + SafeExePath());
-        info.AppendLine("versions = " + Join(ListVersions(o.Target)));
-        info.AppendLine("startmenu-root = " + o.StartMenuRoot);
-        info.AppendLine("webview2-runtime = " + wv);
-        if (o.ConfigureLlm)
-        {
-            info.AppendLine("llm.protocol = " + NormalizeProtocol(o.Protocol));
-            info.AppendLine("llm.provider = " + o.ProviderId);
-            info.AppendLine("llm.providerName = " + o.ProviderName);
-            info.AppendLine("llm.baseUrl = " + (String.IsNullOrEmpty(o.EffectiveBaseUrl) ? "(默认)" : o.EffectiveBaseUrl));
-            info.AppendLine("llm.model = " + o.Model);
-            info.AppendLine("llm.apiKeyRef = dpapi:" + o.ProviderId);
-            info.AppendLine("llm.apiKey = (不写；秘密在 data/secrets/" + o.ProviderId + ".dpapi，DPAPI CurrentUser)");
-        }
-        info.AppendLine("");
-        info.AppendLine("rollback = edit app" + Path.DirectorySeparatorChar + "current.txt back to an older version, or run:");
-        info.AppendLine("           " + SafeExePath() + " /Rollback=<version> /D=" + o.Target);
-        WriteAllTextSafe(Path.Combine(o.Target, "install-info.txt"), info.ToString());
-        LogLine(o.Target, "install-done version=" + version + " llm=" + (o.ConfigureLlm ? (NormalizeProtocol(o.Protocol) + " " + o.ProviderId) : "未配置"));
-        Console.WriteLine("done. launch: " + Path.Combine(o.Target, PRODUCT + ".exe"));
     }
 
     // ── 配置（JSON，保留用户已有键）─────────────────────────────────────────
@@ -764,29 +882,71 @@ static class Program
         sb.Append(QT);
     }
 
-    // ── 解包 ────────────────────────────────────────────────────────────────
-    static void Extract(string zipPath, string target, out int written, out int kept)
+    // ── 预读载荷版本号 + Staging 事务解包（不提前改写 app/current.txt）─────────
+    static string PeekPayloadVersion(string zipPath)
     {
-        written = 0; kept = 0;
-        char sep = Path.DirectorySeparatorChar;
         using (ZipArchive z = ZipFile.OpenRead(zipPath))
         {
             foreach (ZipArchiveEntry e in z.Entries)
             {
-                string rel = e.FullName.Replace('/', sep);
-                if (rel.Length == 0) continue;
-                if (rel.IndexOf(".." + sep, StringComparison.Ordinal) >= 0 || rel.StartsWith("..", StringComparison.Ordinal))
+                string norm = e.FullName.Replace((char)92, '/');
+                if (string.Equals(norm, "app/current.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd().Trim();
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    static void ExtractStaged(string zipPath, string target, string targetVer, string stagingDir, out int written, out int kept, out string deferredCurrentText)
+    {
+        written = 0; kept = 0; deferredCurrentText = "";
+        char sep = Path.DirectorySeparatorChar;
+        string verPrefix = string.IsNullOrEmpty(targetVer) ? "" : ("app/" + targetVer + "/");
+        using (ZipArchive z = ZipFile.OpenRead(zipPath))
+        {
+            foreach (ZipArchiveEntry e in z.Entries)
+            {
+                string norm = e.FullName.Replace((char)92, '/');
+                if (norm.Length == 0) continue;
+                if (norm.IndexOf("../", StringComparison.Ordinal) >= 0 || norm.StartsWith("..", StringComparison.Ordinal))
                     continue;
-                string dst = Path.Combine(target, rel);
-                bool isDir = rel.EndsWith(sep.ToString(), StringComparison.Ordinal) || string.IsNullOrEmpty(e.Name);
+
+                // app/current.txt 延后到整个安装事务全部成功后才原子提交
+                if (string.Equals(norm, "app/current.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8))
+                        deferredCurrentText = sr.ReadToEnd();
+                    continue;
+                }
+
+                string dst;
+                if (!string.IsNullOrEmpty(stagingDir) && verPrefix.Length > 0 && norm.StartsWith(verPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    string subRel = norm.Substring(verPrefix.Length).Replace('/', sep);
+                    dst = Path.Combine(stagingDir, subRel);
+                }
+                else
+                {
+                    string rel = norm.Replace('/', sep);
+                    dst = Path.Combine(target, rel);
+                }
+
+                bool isDir = norm.EndsWith("/", StringComparison.Ordinal) || string.IsNullOrEmpty(e.Name);
                 if (isDir) { Directory.CreateDirectory(dst); continue; }
                 string dir = Path.GetDirectoryName(dst);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-                // ★ 用户的东西不覆盖：config.json / workspace / data 是「用户的」，其余是「程序的」
-                bool userFile = rel == "config.json"
-                    || rel.StartsWith("workspace" + sep, StringComparison.OrdinalIgnoreCase)
-                    || rel.StartsWith("data" + sep, StringComparison.OrdinalIgnoreCase);
+                // ★ 用户的东西不覆盖：config.json / config.local.json / workspace / data 是「用户的」，其余是「程序的」
+                string normLow = norm.ToLowerInvariant();
+                bool userFile = normLow == "config.json"
+                    || normLow == "config.local.json"
+                    || normLow.StartsWith("workspace/", StringComparison.Ordinal)
+                    || normLow.StartsWith("data/", StringComparison.Ordinal);
                 if (File.Exists(dst) && userFile) { kept++; continue; }
                 using (Stream s = e.Open())
                 using (FileStream o = new FileStream(dst, FileMode.Create, FileAccess.Write))
@@ -1549,7 +1709,7 @@ class Wizard : Form
             AppendLine("");
             AppendLine("[失败] " + err);
             AppendLine("");
-            AppendLine("已装的文件不会被回滚；修好上面的问题后可以点「上一步」改配置再装一次。");
+            AppendLine("本次安装的临时 staging 文件、版本指针（app/current.txt）与配置改动已自动原子回滚，原有旧版本与用户数据完好保留；修好上面的问题后可点「上一步」重新安装。");
             btnBack.Enabled = true;
             btnNext.Text = "关闭";
             btnNext.Enabled = true;

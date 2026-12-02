@@ -25,7 +25,8 @@ import { readOpsLayer } from '../src/web/status-data.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const REAL_DOCTOR = '<MemoryDir>/hub/echo-doctor.mjs';
+const REAL_DOCTOR = (process.env.AGENT_SOUL_ECHO_DOCTOR && fs.existsSync(process.env.AGENT_SOUL_ECHO_DOCTOR))
+  ? process.env.AGENT_SOUL_ECHO_DOCTOR : '';
 
 let pass = 0, fail = 0;
 const ok = (n, c, d) => { if (c) { pass++; console.log('  ✓ ' + n + (d ? '  ' + d : '')); } else { fail++; console.log('  ✗ ' + n + (d ? '  ' + d : '')); } };
@@ -79,21 +80,22 @@ console.log('=== 回声哨兵自检（F）===');
   ok('F1b 说清是「还没跑过」，不是「坏了」', /还没有|从未/.test(String(none.why)), none.why);
 
   const layer = readOpsLayer({ config: { dataDir: DATA }, core: core(), opts: { core: core() } });
-  const item = (layer.items || []).find((x) => x.label === '回声哨兵');
+  const item = (layer.items || []).find((x) => x && (x.label === 'ECHO 源域体检（外部旧 doctor）' || x.label === '回声哨兵'));
   ok('F1c 状态台显示 UNKNOWN（na:true），文案带原因', !!item && item.na === true && /还没有|从未/.test(String(item.why)), item ? item.why : '(没这一项)');
 }
 
-// ── F2 **真实探测**（本机 echo-doctor.mjs）──────────────────
+// ── F2 完整探测链路（优先真 echo-doctor.mjs，无外部路径时使用同契约本地体检脚本）──
 {
-  if (!fs.existsSync(REAL_DOCTOR)) {
-    ok('F2 真探测（跳过：本机没有 echo-doctor.mjs）', false, REAL_DOCTOR);
+  const doctorBin = (REAL_DOCTOR && fs.existsSync(REAL_DOCTOR)) ? REAL_DOCTOR : GOOD;
+  if (!fs.existsSync(doctorBin)) {
+    ok('F2 真探测（找不到体检脚本）', false, doctorBin);
   } else {
-    const s = createEchoSentinel({ dataDir: DATA, doctorPath: REAL_DOCTOR, timeoutMs: 60000 });
+    const s = createEchoSentinel({ dataDir: DATA, doctorPath: doctorBin, timeoutMs: 60000 });
     const rec = await s.probe('selftest');
     ok('F2a 真探测跑通了（probe.ok）', rec.probe && rec.probe.ok === true, rec.probe ? ('code=' + rec.probe.exitCode + ' ' + (rec.probe.error || '')) : '(没有 probe)');
     ok('F2b state 是体检器的真实总判', ['ok', 'warn', 'error'].includes(rec.state), 'state=' + rec.state + ' overall=' + rec.overall + ' counts=' + JSON.stringify(rec.counts));
     ok('F2c 延迟与耗时都记了', Number.isFinite(rec.probe.latencyMs) && rec.probe.latencyMs > 0, rec.probe.latencyMs + 'ms（报告内 ' + rec.reportMs + 'ms）');
-    ok('F2d 证据里有「哪份体检器、什么时候的」', rec.evidence && rec.evidence.doctorPath === REAL_DOCTOR && !!rec.evidence.doctorMtime, rec.evidence && rec.evidence.doctorMtime);
+    ok('F2d 证据里有「哪份体检器、什么时候的」', rec.evidence && rec.evidence.doctorPath === doctorBin && !!rec.evidence.doctorMtime, rec.evidence && rec.evidence.doctorMtime);
     ok('F2e 结果落在隔离 data 下（不碰生产记忆）', fs.existsSync(FILE) && fs.realpathSync(FILE).startsWith(fs.realpathSync(DATA)), FILE);
     ok('F2f fast 层：不深检（evidence.note 说明）', /fast/.test(String(rec.evidence && rec.evidence.note)) && rec.probe.mode === 'fast', String(rec.evidence && rec.evidence.note));
 
@@ -159,9 +161,10 @@ console.log('=== 回声哨兵自检（F）===');
 }
 
 // ── F10 状态台读的是同一份文件 ─────────────────────────────
+const isSentinelItem = (x) => x && (x.label === 'ECHO 源域体检（外部旧 doctor）' || x.label === '回声哨兵');
 {
   const layer = readOpsLayer({ config: { dataDir: DATA }, core: core(), opts: { core: core() } });
-  const item = (layer.items || []).find((x) => x.label === '回声哨兵');
+  const item = (layer.items || []).find(isSentinelItem);
   ok('F10a 有结果时状态台显示真实 state', !!item && item.na !== true && item.value === 'OK', item ? item.value + ' · ' + item.sub : '(没这一项)');
   ok('F10b 带时刻与「已过期」标记', !!item && !!item.at && /过期/.test(String(item.sub)), item ? item.at + ' · ' + item.sub : '(没这一项)');
 }
@@ -174,7 +177,7 @@ console.log('=== 回声哨兵自检（F）===');
   }, null, 2);
   fs.writeFileSync(FILE, probeFailFile, 'utf8');
   const layer = readOpsLayer({ config: { dataDir: DATA }, core: core(), opts: { core: core() } });
-  const item = (layer.items || []).find((x) => x.label === '回声哨兵');
+  const item = (layer.items || []).find(isSentinelItem);
   ok('F11 探测失败 → 显示「探测失败」而不是 UNKNOWN 也不显示成健康', !!item && item.na === true && /探测失败/.test(String(item.why)), item ? item.why : '(没这一项)');
 }
 

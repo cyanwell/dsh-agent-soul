@@ -419,8 +419,7 @@ try {
   //   · 作为**模块**导入仍然可用（拒绝只发生在脚本入口）。
   // ★ node 路径写死（不再用 process.execPath）：这条断言要考的是「真的起得来一个子进程」，
   //   起不来是**失败**，不是跳过。
-  const NODE_BIN = process.env.ECHO_NODE_BIN
-    || '<USER_HOME>/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
+  const NODE_BIN = process.env.ECHO_NODE_BIN || process.execPath;
   assert.equal(fs.existsSync(NODE_BIN), true, 'no usable node binary at ' + NODE_BIN + ' — this is a FAILURE, not a skip');
   const SUPERSEDED_LINE = 'SUPERSEDED: use tools/echo-index-source-snapshot-import.mjs';
   const supersededRun = spawnSync(NODE_BIN, [toolPath], { encoding: 'utf8' });
