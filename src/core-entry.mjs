@@ -28,6 +28,7 @@ import { isChatAdminPath, handleChatAdmin } from './chat/admin-http.mjs';
 import { createIndexAutoSync, handleIndexApi } from './organs/index-autosync.mjs';
 import { capabilityView } from './web/capabilities.mjs';
 import { handleSetupApi } from './web/setup.mjs';
+import { resourceView } from './web/resources.mjs';
 import { installSyncTimer as installSpanTimer, span as spanSync, spanAsync } from './util/sync-timer.mjs';
 import { installFsWatch } from './util/fs-watch.mjs';
 // ★ B1（2026-11-17）：单实例锁句柄 + 阻塞探针句柄。声明在最前，退出兜底路径也不会踩 TDZ。
@@ -1186,6 +1187,15 @@ server.on('request', (req, res) => {
     if (handleIndexApi(req, res, p0, indexAutoSync)) return;
     // ★ 2026-12-02：首启向导的状态与「完成」标记（主 token，见 auth.mjs 的 /api/setup）
     if (handleSetupApi(req, res, p0, { config, control, store, root: ROOT })) return;
+    // ★ 2026-12-02：资源占用（只读：进程内存、常驻向量矩阵、库与会话目录大小）
+    if (p0 === '/api/resources' && req.method === 'GET') {
+      let body;
+      try { body = JSON.stringify(resourceView({ config, dbPath: indexDbPath(config) })); }
+      catch (e) { body = JSON.stringify({ ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
     // ★ 2026-12-02：能力清单（只读）—— 没配模型 / 没装扩展时哪些功能可用、为什么
     if (p0 === '/api/capabilities' && req.method === 'GET') {
       const body = JSON.stringify(capabilityView({

@@ -74,6 +74,11 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
     <table><tbody id="caps"></tbody></table>
   </section>
 
+  <section><h2>资源占用（这台机器）</h2>
+    <table><tbody id="res"></tbody></table>
+    <p class="muted">估算公式与可调的开关（常驻上限、关快照、精简模式）见安装包里的 README「资源占用」一节。</p>
+  </section>
+
   <p><button id="done" type="button">完成，进入星系</button></p>
   <p id="msg" aria-live="polite"></p>
 </main>
@@ -153,8 +158,23 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
     document.querySelectorAll('input[name=mode]').forEach(function (r) { r.checked = r.value === mode; });
     mark('s-mode', 'mode-st', true, mode === 'memory' ? '只要记忆' : '全部能力');
   }
+  function renderRes(r) {
+    var tb = $('res'); tb.textContent = '';
+    if (!r || r.ok === false) { var tr0 = el('tr'); tr0.appendChild(el('td', '读不到：' + ((r && r.error) || ''))); tb.appendChild(tr0); return; }
+    var mb = function (v) { return v == null ? '—' : v + ' MB'; };
+    var rows = [
+      ['进程内存（RSS）', mb(r.process.rssMB)],
+      ['常驻向量矩阵', mb(r.vectorCache.residentMB) + (r.vectorCache.capMB ? '（上限 ' + r.vectorCache.capMB + ' MB）' : '（未设上限）')],
+      ['检索索引库 meta.sqlite', mb(r.disk.metaDb.mb)],
+      ['图记忆 echo-graph.db', mb(r.disk.graphDb.mb)],
+      ['向量快照 vector-cache/', mb(r.disk.vectorSnapshot.mb)],
+      ['会话原文 sessions/', mb(r.disk.sessions.mb) + (r.disk.sessions.truncated ? '（文件太多，只统计了一部分）' : '')],
+    ];
+    rows.forEach(function (x) { var tr = el('tr'); tr.appendChild(el('td', x[0])); tr.appendChild(el('td', x[1])); tb.appendChild(tr); });
+  }
   function load() {
     return Promise.all([
+      req('GET', '/api/resources').then(function (r) { renderRes(r.j); }),
       req('GET', '/api/setup/status').then(function (r) { if (r.status === 200) renderSetup(r.j); else msg('读不到向导状态：' + (r.j.error || r.status)); }),
       req('GET', '/api/capabilities').then(function (r) { renderCaps(r.j); }),
       req('GET', '/api/index/status').then(function (r) { renderIndex(r.j); }),

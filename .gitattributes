@@ -1,0 +1,3 @@
+# Windows 批处理必须是 CRLF：LF 换行的 .cmd 在 goto / 标签上会出错，不能依赖每个人的 core.autocrlf
+*.cmd text eol=crlf
+*.bat text eol=crlf

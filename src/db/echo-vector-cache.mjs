@@ -47,6 +47,34 @@ function cacheDisabled() {
   return raw === 'off' || raw === '0' || raw === 'false';
 }
 
+// ★ 2026-12-02：常驻内存上限（MB）。AGENT_SOUL_ECHO_VECTOR_CACHE_MAX_MB，默认 0 = 不设上限（行为与改动前一致）。
+//   为什么要有：矩阵常驻是按「行数 × 维度 × 4 字节」吃内存的（作者实测 21.1 万窗口 ≈ 413 MB + 词层 107 MB），
+//   小内存机器上数据一多就会被撑爆。超过上限的那一层**不常驻**、每次查询临时建、用完即释放
+//   （与 AGENT_SOUL_ECHO_VECTOR_CACHE=off 同一条路：省内存，代价是检索变慢 —— 实测冷读约 7 秒）。
+//   估算只用一条 COUNT(*)，不读向量本体。
+const overCapStats = { checks: 0, overCap: 0, lastEstimateMB: null, capMB: 0 };
+export function vectorCacheCapMB() {
+  const n = Number(process.env.AGENT_SOUL_ECHO_VECTOR_CACHE_MAX_MB || 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function overMemoryCap(db, kind, echoSourceId, modelKey) {
+  const cap = vectorCacheCapMB();
+  overCapStats.capMB = cap;
+  if (!cap) return false;
+  overCapStats.checks += 1;
+  try {
+    const table = kind === 'window' ? 'echo_word_windows' : 'echo_word_vectors';
+    const n = Number(db.prepare('SELECT COUNT(*) AS n FROM ' + table + ' WHERE echo_source_id=? AND model_key=?').get(echoSourceId, modelKey).n) || 0;
+    const m = db.prepare('SELECT dimension FROM echo_vector_models WHERE model_key=?').get(modelKey);
+    const dim = Number(m && m.dimension) || 0;
+    const mb = (n * dim * 4 + n * 16) / 1048576;
+    overCapStats.lastEstimateMB = Math.round(mb);
+    if (mb > cap) { overCapStats.overCap += 1; return true; }
+  } catch { /* 估算失败不拦：按原行为走缓存 */ }
+  return false;
+}
+export function vectorCacheCapInfo() { return Object.assign({}, overCapStats, { capMB: vectorCacheCapMB() }); }
+
 /** key → entry。entry 里带自己的指纹与装载时间。 */
 const stores = new Map();
 
@@ -223,8 +251,8 @@ export function windowAppendInfo() { return Object.assign({}, windowAppendStats)
 export function loadWindowMatrix(db, echoSourceId, modelKey) {
   const windowState = readWindowVectorState(db, echoSourceId, modelKey);
   if (windowState.rebuilding) throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
-  // 严格模式 / 缓存被关掉：每次重建（= 每次全量校验，改之前的行为）。
-  if (strictMode() || cacheDisabled()) {
+  // 严格模式 / 缓存被关掉 / 超过常驻上限：每次重建（= 每次全量校验，改之前的行为）。
+  if (strictMode() || cacheDisabled() || overMemoryCap(db, 'window', echoSourceId, modelKey)) {
     const built = buildWindowMatrix(db, echoSourceId, modelKey);
     const afterBuild = assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'strict matrix build');
     built.windowRevision = afterBuild.revision; built.rebuildRevision = afterBuild.rebuildRevision;
@@ -541,7 +569,7 @@ function appendWindowRows(db, m, echoSourceId, modelKey) {
  * 返回 { n, dim, flat, norms, ptrs: string[] }。
  */
 export function loadWordMatrix(db, echoSourceId, modelKey) {
-  if (strictMode() || cacheDisabled()) return buildWordMatrix(db, echoSourceId, modelKey);
+  if (strictMode() || cacheDisabled() || overMemoryCap(db, 'word', echoSourceId, modelKey)) return buildWordMatrix(db, echoSourceId, modelKey);
   const key = 'v|' + echoSourceId + '|' + modelKey;
   const s = storeFor(db);
   let hit = s.entries.get(key);
