@@ -26,6 +26,11 @@ data/
 
 ## 启动脚本的历史（作者本机 QQ 线路）
 
+> ★ 2026-12-02 补注：这一节记录的是**作者本机**的旧启动方式 —— `start-soul.cmd` 读的是作者本机的 OneBot 配置，
+> 不随安装包分发。使用者直接双击 `AgentSoul.exe`；要接 QQ 用安装包里的 `bin/start-with-qq.cmd`（见 README「QQ」一节）。
+> 下面「正确写法」里把 `'%CFG%'` 直接拼进 PowerShell 命令行，路径里有单引号时会出错；
+> `bin/start-with-qq.cmd` 改为经环境变量传路径，并在读之前清掉残留的 `SOUL_ONEBOT_WS_TOKEN`。
+
 ```bat
 app\<版本>\tools\start-soul.cmd     :: 起 core（会先注入 OneBot token，再启动界面）
 ```

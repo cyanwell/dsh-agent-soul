@@ -76,7 +76,7 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
 
   <section><h2>资源占用（这台机器）</h2>
     <table><tbody id="res"></tbody></table>
-    <p class="muted">估算公式与可调的开关（常驻上限、关快照、精简模式）见安装包里的 README「资源占用」一节。</p>
+    <p class="muted">估算公式与可调的开关（不常驻、关快照、精简模式）见安装包里的 README「资源占用」一节。</p>
   </section>
 
   <p id="restart-note" class="muted" aria-live="polite"></p>
@@ -172,10 +172,10 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
     var mb = function (v) { return v == null ? '—' : v + ' MB'; };
     var rows = [
       ['进程内存（RSS）', mb(r.process.rssMB)],
-      ['常驻向量矩阵', mb(r.vectorCache.residentMB) + (r.vectorCache.capMB ? '（上限 ' + r.vectorCache.capMB + ' MB）' : '（未设上限）')],
+      ['常驻向量矩阵', mb(r.vectorCache.residentMB)],
       ['检索索引库 meta.sqlite', mb(r.disk.metaDb.mb)],
       ['图记忆 echo-graph.db', mb(r.disk.graphDb.mb)],
-      ['向量快照 vector-cache/', mb(r.disk.vectorSnapshot.mb)],
+      ['向量快照（meta.sqlite 旁的 vector-cache/）', mb(r.disk.vectorSnapshot.mb)],
       ['会话原文 sessions/', mb(r.disk.sessions.mb) + (r.disk.sessions.truncated ? '（文件太多，只统计了一部分）' : '')],
     ];
     rows.forEach(function (x) { var tr = el('tr'); tr.appendChild(el('td', x[0])); tr.appendChild(el('td', x[1])); tb.appendChild(tr); });

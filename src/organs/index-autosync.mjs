@@ -19,9 +19,9 @@
 //   · AGENT_SOUL_SYNC=off（隔离测试用的「不许后台写」开关）同样关掉定时；手动「立即同步」不受影响；
 //   · 状态口里的路径把用户目录换成 ~（这个口不要 token）。
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { redactHome } from '../util/redact-home.mjs';
 
 export const INDEX_AUTOSYNC_DEFAULTS = Object.freeze({ autoSync: true, intervalMin: 10, firstDelayMs: 15000, timeoutMs: 30 * 60 * 1000 });
 
@@ -55,16 +55,8 @@ export function indexAutoSyncSettings(config) {
   };
 }
 
-/** 把用户目录换成 ~（Windows 上大小写与斜杠方向都不敏感）。 */
-export function redactHome(s, home = os.homedir()) {
-  const text = String(s == null ? '' : s);
-  if (!home) return text;
-  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const variants = new Set([home, home.replace(/\\/g, '/'), home.replace(/\//g, '\\')]);
-  let out = text;
-  for (const v of variants) out = out.replace(new RegExp(esc(v), process.platform === 'win32' ? 'gi' : 'g'), '~');
-  return out;
-}
+/** 把用户目录换成 ~（实现在 util/redact-home.mjs，资源口也用它）。 */
+export { redactHome };
 
 /** 子进程输出里挑最能说明问题的几行：失败时优先带「错误」字样的行。 */
 function summarize(out, failed) {

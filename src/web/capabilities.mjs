@@ -44,7 +44,8 @@ export function capabilityView({ llm, config, root, index = null, aurabotLoaded 
   const f = (id, name, needs, available, why) => ({ id, name, needs, available, why: available ? null : why });
   const features = [
     f('memory-search', '记忆检索（词面 / 原文回取）', 'index', Boolean(idx.dbExists), idx.running ? '索引正在建' : '索引库还没建（core 启动后会自动建，见 /api/index/status）'),
-    f('semantic-search', '语义检索（本地向量模型，不花钱）', 'local-model', Boolean(modelDir), '安装包里没带 models/bge-small-zh'),
+    // ★ 复核补：模型在 ≠ 向量建好了 —— ECHO 向量默认不自动派生（config.echoLive.enabled=false），名字里说清楚
+    f('semantic-search', '语义检索（本地向量模型，不花钱；向量要先建：echoLive 默认关，见 docs/ECHO.md）', 'local-model', Boolean(modelDir), '安装包里没带 models/bge-small-zh'),
     f('ledger', '账本《墨》（事实 / 承诺 / 交接）', 'none', true, null),
     f('persona', '自我层 / 人格注入（v4 自己起回合时）', 'none', true, null),
     f('huanqi', '换气诊断（找上下文污染点）', 'llm', llmReady, noLlm),

@@ -1,6 +1,11 @@
 # 能力与 ECHO 检索设计
 
 > 自 README 原样迁出（2026-12-02）。数字均为作者本机实测，供参考；你这台机器的实际占用见 /setup 的「资源占用」或 GET /api/resources。
+>
+> ★ 2026-12-02 补注：下面讲的 ECHO 词条 / 摘要 / 两套向量 / 图记忆**默认不会自动建**——
+> `config.echoLive.enabled` 默认 `false`。core 启动后自动建的只有 v4 会话的全文索引（`tools/db-sync.mjs` → `meta.sqlite`）。
+> 要用 `soul_echo_*` 的语义检索：打开 `echoLive`（并设 `echoLive.sourceRoot`），或用 `tools/echo-index-import.mjs` /
+> `tools/echo-window-vectorize.mjs` / `tools/build-echo-graph.mjs` 手动建（这几个命令行工具随安装包分发）。
 
 ## 能力（数字来自 2026-11-18 实测）
 
@@ -11,7 +16,7 @@
 | **控制通道** | **1 条** —— v4 主动推指令给宿主 |
 | **界面** | **7 页** —— 星系 / 概览 / 器官 / 回声 / 砚台 / 设置 / 台账 |
 | **器官** | autonomy · compaction · context · huanqi · ledger · waker |
-| **依赖** | **零第三方**（只用 node 内置） |
+| **依赖** | **零第三方**（只用 node 内置）—— ★ 2026-12-02 补注：这是 core 的 JS 代码而言；本地向量模型随包带 onnxruntime 等运行库，见 THIRD-PARTY-NOTICES.txt |
 
 ## ECHO 检索：两套向量，回答两个不同的问题
 
@@ -69,7 +74,7 @@ soul_echo_stats          索引状态 + 各来源游标 + FTS 计数对齐
 
 1. **向量矩阵常驻内存**（窗口层 413 MB + 词层 107 MB 连续 Float32Array）。
    检索时零 IO，只剩点积 + 部分选择（Top-10 全排序 274 ms → 部分插入 **5 ms**）。
-2. **二进制快照**（`data/vector-cache/`，约 530 MB）：把矩阵摊成连续内存顺序读写，
+2. **二进制快照**（`meta.sqlite` 同级的 `vector-cache/`，作者本机当时约 530 MB；2026-11-27 约 880 MB）：把矩阵摊成连续内存顺序读写，
    冷启动 8.6 s → **0.6 s**。它是加速层，**不是真相来源** —— 头部带指纹
    （向量行数 + MAX(word_ord) + 词表指纹），对不上就丢弃回库重建；
    截断/乱码一律拒用。要省这 530 MB 就设 `AGENT_SOUL_ECHO_VECTOR_SNAPSHOT=off`。
