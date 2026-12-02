@@ -126,7 +126,7 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
     if (s.running) mark('s-idx', 'idx-st', false, '正在建…');
     else if (s.dbExists && s.lastExitCode === 0) mark('s-idx', 'idx-st', true, '已就绪');
     else if (s.dbExists) mark('s-idx', 'idx-st', true, '库已存在');
-    else mark('s-idx', 'idx-st', false, s.enabled ? '还没建（启动后约 15 秒自动建）' : '自动建索引已关');
+    else mark('s-idx', 'idx-st', false, s.scheduled ? '还没建（启动后约 15 秒自动建）' : ('自动建索引没开' + (s.scheduleOffReason ? '（' + s.scheduleOffReason + '）' : '') + ' —— 可点「立即同步一次」'));
     $('idx-txt').textContent = (s.lastSummary ? '上次：' + s.lastSummary : '还没跑过') + (s.lastError ? ' · ' + s.lastError : '');
   }
   function renderSetup(s) {

@@ -13,6 +13,10 @@
 //   搜索本身 1.4-1.9 秒（bigram 预筛 + 原文子串核实），**不放在消息处理路径上**。
 // ============================================================================
 
+// ★ 2026-12-02 复核修：ensureStore 里用了 fs.existsSync，这里却从没 import fs ——
+//   第一次请求时库不存在（storeErr 被记下）之后，库建好了的每一次请求都抛 ReferenceError，
+//   被外层监听的 try 吞掉，再落到内层 server.mjs 的同名路由。也就是说这个口从没在「库后建」的情况下工作过。
+import fs from 'node:fs'
 import { openMetaStore } from '../db/index.mjs'
 
 const DEFAULT_LIMIT = 20
@@ -173,7 +177,23 @@ export function handleSearchEndpoint (req, res, opts) {
     reply(200, payload)
   } catch (e) {
     failures++
-    reply(500, { ok: false, error: '检索失败', detail: String((e && e.message) || e).slice(0, 300) })
+    const code = (e && typeof e.code === 'string' && e.code) || 'SEARCH_FAILED'
+    // ★ 2026-12-02 复核补：只读连接从不迁移，状态是打开时算好的 —— 库在它打开之后才被 db-sync 迁移
+    //   （或换成了更新的 schema），这个缓存连接会一直报 MIGRATION_REQUIRED 直到重启。丢掉它，下次重开。
+    if (code === 'MIGRATION_REQUIRED' || code === 'SCHEMA_TOO_NEW' || code === 'MIGRATION_HISTORY_BROKEN' || code === 'STORE_CLOSED') {
+      dropStore()
+      reply(503, { ok: false, error: '索引库还没就绪', code, detail: String((e && e.message) || e).slice(0, 300) })
+    } else {
+      reply(500, { ok: false, error: '检索失败', code, detail: String((e && e.message) || e).slice(0, 300) })
+    }
   }
   return true
+}
+
+/** 丢掉缓存的只读连接（下次请求重新打开）。测试与 core 收尾也用它。 */
+export function dropStore () {
+  if (store) { try { store.close() } catch {} }
+  store = null
+  storeErr = null
+  cache.clear()
 }

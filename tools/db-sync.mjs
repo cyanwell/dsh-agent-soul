@@ -5,6 +5,7 @@
 //   ★ 为什么不用 sync_cursors 表：那是给「偏移续读二进制流」设计的（tailOffset/tailState/
 //     streamFingerprint），而这里是纯文本行。用行号更简单，也不会被指纹校验卡住。
 //   ★ 文件变短了（被截断/重建）→ 从头读，并把游标清零。
+//   ★ 2026-12-02：游标文件里另记 __db（这份游标属于哪本库）；库是新建的或换了库 → 游标作废。
 //
 // 用法：
 //   node tools/db-sync.mjs            # 全量（首次或重建）
@@ -72,6 +73,25 @@ const args = process.argv.slice(2)
 const INCR = args.includes('--incr')
 const LIMIT = Number((args.find((a) => a.startsWith('--limit=')) || '').split('=')[1]) || 0
 
+// ★ 2026-12-02 复核补：库所在目录可能还不存在（memory.libraryDir 指向一个新目录）—— 以前直接 SQLITE_CANTOPEN
+fs.mkdirSync(path.dirname(DB), { recursive: true })
+// ★ 2026-12-02 复核补：库是这次新建的（或游标记的是另一本库）→ 游标作废，从头建。
+//   以前删掉 meta.sqlite 想重建，留在旁边的 index-cursors.json 会让 --incr 把所有会话当成「没变」跳过 ——
+//   库重建出来是空的，检索永远搜不到。
+const DB_EXISTED = fs.existsSync(DB)
+
+// ★ 2026-12-02 复核补：由 core 拉起时（AGENT_SOUL_PARENT），每隔约 2 秒看一眼父进程还在不在。
+//   本脚本是同步跑完的，定时器式的看门狗在循环中途根本轮不到 —— 所以在循环里主动检查。
+const PARENT = Number(process.env.AGENT_SOUL_PARENT || 0)
+let parentCheckedAt = Date.now()
+function parentGone () {
+  if (!PARENT) return false
+  const now = Date.now()
+  if (now - parentCheckedAt < 2000) return false
+  parentCheckedAt = now
+  try { process.kill(PARENT, 0); return false } catch (e) { return !(e && e.code === 'EPERM') }
+}
+
 const store = openMetaStore({ path: DB, mode: 'readwrite' })
 store.migrate()
 
@@ -88,18 +108,35 @@ const source = {
 
 let cursors = {}
 try { cursors = JSON.parse(fs.readFileSync(CURSORS, 'utf8')) } catch (e) { cursors = {} }
+if (!cursors || typeof cursors !== 'object' || Array.isArray(cursors)) cursors = {}
+const sameDb = (a, b) => {
+  const n = (p) => { const r = path.resolve(String(p)); return process.platform === 'win32' ? r.toLowerCase() : r }
+  return n(a) === n(b)
+}
+if (!DB_EXISTED || (cursors.__db && !sameDb(cursors.__db, DB))) {
+  if (Object.keys(cursors).length) console.log('  游标作废（' + (!DB_EXISTED ? '库是新建的' : '游标记的是另一本库') + '），从头建')
+  cursors = {}
+}
+cursors.__db = DB
+const saveCursors = () => {
+  fs.mkdirSync(path.dirname(CURSORS), { recursive: true })
+  fs.writeFileSync(CURSORS, JSON.stringify(cursors), 'utf8')
+}
 
 let ingested = 0, skipped = 0, failed = 0, touched = 0
+let abortCode = 0, abortWhy = ''
 // ★ 2026-12-02：全新安装时 sessions/ 还不存在 —— 以前这里直接 ENOENT 崩掉。库已经建好（上面 migrate 过），
 //   没有会话就如实说「没有会话」，退出码 0（core 的自动建索引据此判断这次是成功的）。
 if (!fs.existsSync(SESS)) {
   console.log((INCR ? '[增量] ' : '[全量] ') + '会话 0（还没有 ' + SESS + '）· 库已就绪 ' + DB)
+  saveCursors()
   store.close()
   process.exit(0)
 }
 const dirs = fs.readdirSync(SESS, { withFileTypes: true }).filter((d) => d.isDirectory()).slice(0, LIMIT || undefined)
 
-for (const d of dirs) {
+sessions: for (const d of dirs) {
+  if (parentGone()) { abortCode = 4; abortWhy = '父进程（core）已退出，停在这里（游标已保存，下次接着来）'; break }
   const f = path.join(SESS, d.name, 'frames.jsonl')
   if (!fs.existsSync(f)) continue
   const st = fs.statSync(f)
@@ -120,6 +157,12 @@ for (const d of dirs) {
     const line = lines[i]
     if (!line) { ordinal++; continue }
     if (i < startLine) { ordinal++; continue }
+    if ((i & 1023) === 0 && parentGone()) {
+      // 游标停在这一行（mtime 记 0：下次一定会重读这个会话）
+      cursors[d.name] = { lines: i, mtime: 0, size: st.size }
+      abortCode = 4; abortWhy = '父进程（core）已退出，停在这里（游标已保存，下次接着来）'
+      break sessions
+    }
     let rec = null
     try { rec = JSON.parse(line) } catch { failed++; ordinal++; continue }
     if (!rec || typeof rec.seq !== 'number') { failed++; ordinal++; continue }
@@ -141,6 +184,13 @@ for (const d of dirs) {
       })
       ingested++
     } catch (e) {
+      // ★ 2026-12-02 复核补：库忙（别的进程占着写锁）不是这一帧的问题 —— 以前照样记「失败」、游标照样推过去，
+      //   这些帧就永远进不了库。现在游标停在这一行，整轮收手，退出码非 0（core 会显示「索引同步失败」，下一轮重试）。
+      if (e && e.code === 'STORE_BUSY') {
+        cursors[d.name] = { lines: i, mtime: 0, size: st.size }
+        abortCode = 3; abortWhy = '库忙（STORE_BUSY：别的进程正占着写锁），停在 ' + d.name + ' 第 ' + i + ' 行，下一轮接着来'
+        break sessions
+      }
       failed++
       if (failed <= 3) console.log('  失败: ' + String((e && e.message) || e).slice(0, 150))
     }
@@ -150,10 +200,13 @@ for (const d of dirs) {
   touched++
 }
 
-fs.writeFileSync(CURSORS, JSON.stringify(cursors), 'utf8')
+saveCursors()
 
-const t0 = Date.now()
 console.log((INCR ? '[增量] ' : '[全量] ') + '会话 ' + dirs.length + ' · 有变化 ' + touched +
   ' · 入库 ' + ingested + ' · 跳过 ' + skipped + ' · 失败 ' + failed +
   ' · 库 ' + Math.round(fs.statSync(DB).size / 1024 / 1024) + 'MB')
 store.close()
+if (abortCode) {
+  console.error('  中止：' + abortWhy)
+  process.exit(abortCode)
+}

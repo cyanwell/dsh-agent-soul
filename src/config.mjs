@@ -570,10 +570,15 @@ export function loadConfig(file = path.join(appRoot(), 'config.json')) {
   //   解析结果只进内存；apiKeySource / apiKeyRefError 是**给运维看的来源与原因**，
   //   两个字段都不含秘密本体（来源是引用串，引用串里只有 provider id）。
   cfg.llm.apiKey = typeof cfg.llm.apiKey === 'string' ? cfg.llm.apiKey : '';
+  // ★ 2026-12-02 复核补：AGENT_SOUL_NO_SECRETS=1 —— 只要路径、用不到 key 的子进程（core 自动建索引拉起的 db-sync）
+  //   不去解 DPAPI 引用：既省一次 SecretStore.exe，也不让秘密进一个只建索引的进程的内存。
+  const skipSecrets = String(process.env.AGENT_SOUL_NO_SECRETS || '').trim() === '1';
   if (process.env.AGENT_SOUL_KEY) {
     cfg.llm.apiKeySource = 'env:AGENT_SOUL_KEY';
   } else if (cfg.llm.apiKey) {
     cfg.llm.apiKeySource = 'config:llm.apiKey';
+  } else if (cfg.llm.apiKeyRef && skipSecrets) {
+    cfg.llm.apiKeySource = 'skipped';
   } else if (cfg.llm.apiKeyRef) {
     const r = resolveApiKeyRef(cfg.llm.apiKeyRef, appRoot());
     if (r.ok) { cfg.llm.apiKey = r.value; cfg.llm.apiKeySource = r.source; }
@@ -588,6 +593,8 @@ export function loadConfig(file = path.join(appRoot(), 'config.json')) {
       spec.apiKey = typeof spec.apiKey === 'string' ? spec.apiKey : '';
       if (spec.apiKey) {
         spec.apiKeySource = 'config:llm.providers.' + pid;
+      } else if (spec.apiKeyRef && skipSecrets) {
+        spec.apiKeySource = 'skipped';
       } else if (spec.apiKeyRef) {
         const pr = resolveApiKeyRef(spec.apiKeyRef, rootDir);
         if (pr.ok) { spec.apiKey = pr.value; spec.apiKeySource = pr.source; }

@@ -513,6 +513,13 @@ if (name === 'soul_echo_search') {
     return JSON.stringify({ ok: false, code: 'NO_TOOL', why: '没有这个工具: ' + name }, null, 2);
   } catch (e) {
     if (e && e.code === 'MIGRATION_REQUIRED') {
+      // ★ 2026-12-02 复核补：缓存的只读连接状态是打开时算好的 —— 库之后被迁移了它也不知道。
+      //   丢掉它，下一次调用重新打开（否则要重启才能用）。
+      try {
+        const key = path.resolve(String(dbPath || ''));
+        const stale = echoReaderStores.get(key);
+        if (stale) { try { stale.close(); } catch {} echoReaderStores.delete(key); }
+      } catch {}
       return JSON.stringify({
         ok: false, code: 'ECHO_INDEX_MISSING', db: dbPath,
         why: '库还没迁到 v9（readonly 连接从不迁移）',
