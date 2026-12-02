@@ -24,11 +24,14 @@ async function main() {
   assert.ok(coreSource.includes('config.dataDir !== process.env.AGENT_SOUL_DATA'), 'managed dataDir must equal preflight data path');
   const managedAurabotSkip = coreSource.indexOf('managed TEMP: optional Aurabot host skipped');
   const storeAt = coreSource.indexOf('const store = new SessionStore(config.dataDir);');
-  const hostImportAt = coreSource.indexOf('importHost: () => import(\'./aurabot/src/host.js\')');
-  const hostApplyAt = coreSource.indexOf('await mod.apply(ab.ctx, applyOptions);');
+  // ★ 2026-12-02：host 的 import / apply 搬进 src/aurabot/adapter/mount.mjs；core 在 managed 分支之后动态加载它。
+  const mountSource = fs.readFileSync(fileURLToPath(new URL('../src/aurabot/adapter/mount.mjs', import.meta.url)), 'utf8');
+  const mountLoadAt = coreSource.indexOf("await import('./aurabot/adapter/mount.mjs')");
+  const hostImportAt = mountSource.indexOf('importHost: () => import(\'../src/host.js\')');
+  const hostApplyAt = mountSource.indexOf('await mod.apply(ab.ctx, applyOptions);');
   const listenerAt = coreSource.indexOf('server.listen(config.port, config.host');
   assert.ok(storeAt > 0 && managedAurabotSkip > storeAt && listenerAt > managedAurabotSkip, 'managed TEMP starts the real Core while skipping optional Aurabot host');
-  assert.ok(hostImportAt > managedAurabotSkip && hostApplyAt > hostImportAt, 'production Aurabot host remains wired after the managed-only branch');
+  assert.ok(mountLoadAt > managedAurabotSkip && hostImportAt >= 0 && hostApplyAt > hostImportAt, 'production Aurabot host remains wired after the managed-only branch');
   assert.ok(coreSource.includes('if (managedPreflight) {') && coreSource.includes('optional Aurabot host skipped'), 'managed behavior is explicit; no environment presence marker bypass');
 
   assert.match(coreSource, /config\.__managedTemp\s*\?\s*config\.statusDir/, 'managed blocked-receipt writes go only to clone statusDir');

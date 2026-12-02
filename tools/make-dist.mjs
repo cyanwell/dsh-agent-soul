@@ -54,6 +54,9 @@ const STAGE = path.join(DEV, 'dist/build', 'AgentSoul-' + VER);
 const ZIP = path.join(DEV, 'dist', 'AgentSoul-' + VER + '-portable.zip');
 const HTMLPATCH = path.join(DEV, 'dist', 'AgentSoul-' + VER + '-htmlpatch.zip');
 const SETUP = path.join(DEV, 'dist', 'AgentSoul-Setup-' + VER + '.exe');
+// ★ 2026-12-02：Aurabot 拆成可选扩展后的两个额外产物
+const CORE_ZIP = path.join(DEV, 'dist', 'AgentSoul-' + VER + '-core-portable.zip');   // 不含 src/aurabot/
+const ADDON_ZIP = path.join(DEV, 'dist', 'AgentSoul-' + VER + '-aurabot-addon.zip');  // 只含 app/<ver>/src/aurabot/
 const STUB = path.join(DEV, 'build/setup-stub.exe');
 const MAGIC = Buffer.from('AGENTSOULPKG01', 'ascii');
 
@@ -251,6 +254,38 @@ execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Comman
 if (!fs.existsSync(ZIP)) die('zip 没打出来');
 log('  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB');
 
+// ── ②a 核心包 + Aurabot 扩展包（2026-12-02）──
+//   core 不再静态依赖 src/aurabot/（见 core-entry 的 AURABOT_MOUNT）：没有它也能完整起来，
+//   /aurabot 页会说明「未安装」。扩展包解压到安装根即可补上（路径与完整包一致）。
+//   做法：把 aurabot 目录临时挪出暂存区 → 打核心包 → 挪回；扩展包单独打。
+{
+  const abDir = path.join(STAGE, 'app', VER, 'src', 'aurabot');
+  const addonRoot = path.join(DEV, 'dist/build/_aurabot-addon');
+  rmrf(addonRoot);
+  if (fs.existsSync(abDir)) {
+    const abParked = path.join(addonRoot, 'app', VER, 'src', 'aurabot');
+    fs.mkdirSync(path.dirname(abParked), { recursive: true });
+    fs.renameSync(abDir, abParked);
+    try {
+      rmrf(CORE_ZIP);
+      execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+        'Compress-Archive -Path ' + JSON.stringify(path.join(STAGE, '*')) + ' -DestinationPath ' + JSON.stringify(CORE_ZIP) + ' -CompressionLevel Optimal -Force'],
+        { stdio: 'inherit', windowsHide: true });
+    } finally {
+      fs.renameSync(abParked, abDir);
+    }
+    rmrf(ADDON_ZIP);
+    execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      'Compress-Archive -Path ' + JSON.stringify(path.join(addonRoot, '*')) + ' -DestinationPath ' + JSON.stringify(ADDON_ZIP) + ' -CompressionLevel Optimal -Force'],
+      { stdio: 'inherit', windowsHide: true });
+    rmrf(addonRoot);
+    if (!fs.existsSync(CORE_ZIP) || !fs.existsSync(ADDON_ZIP)) die('核心包 / Aurabot 扩展包没打出来');
+    log('  核心包 ' + (fs.statSync(CORE_ZIP).size / 1048576).toFixed(1) + ' MB · Aurabot 扩展包 ' + (fs.statSync(ADDON_ZIP).size / 1048576).toFixed(1) + ' MB');
+  } else {
+    log('  （载荷里没有 src/aurabot/ —— 跳过核心包 / 扩展包）');
+  }
+}
+
 // ── ②b htmlpatch：只换界面（老用户升级界面时用，几 MB）──
 // ★ 1.0.63 那个 htmlpatch 是 21 条、129 KB，只含 app/<ver>/src/web 下的界面资源。
 //   这里照同样的口径做，但**排除 .mjs 与 .bak-***：
@@ -343,13 +378,15 @@ if (SIGN.enabled) {
 
 // ── ⑦ 校验和：不管签没签都生成，随 Release 一起贴出来 ──
 const SUMS = path.join(DEV, 'dist', 'SHA256SUMS-' + VER + '.txt');
-for (const line of writeChecksums(SUMS, [ZIP, SETUP, HTMLPATCH], { signed: SIGN.enabled, note: SIGN.reason })) log('  ' + line);
+const SUM_FILES = [ZIP, SETUP, HTMLPATCH, CORE_ZIP, ADDON_ZIP].filter((f) => fs.existsSync(f));
+for (const line of writeChecksums(SUMS, SUM_FILES, { signed: SIGN.enabled, note: SIGN.reason })) log('  ' + line);
 
 log('');
 log('完成：');
 log('  ' + ZIP + '  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB');
 log('  ' + SETUP + '  ' + (fs.statSync(SETUP).size / 1048576).toFixed(1) + ' MB');
 log('  ' + HTMLPATCH + '  ' + (fs.statSync(HTMLPATCH).size / 1024).toFixed(0) + ' KB');
+for (const f of [CORE_ZIP, ADDON_ZIP]) if (fs.existsSync(f)) log('  ' + f + '  ' + (fs.statSync(f).size / 1048576).toFixed(1) + ' MB');
 log('  ' + SUMS + (SIGN.enabled ? '' : '  （未签名）'));
 if (process.argv.includes('--verify')) {
   log('');

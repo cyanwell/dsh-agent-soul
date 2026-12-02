@@ -64,7 +64,6 @@ import { createEchoSentinel } from './organs/echo-sentinel.mjs';
 //   写库整个在子进程里做（理由见 organs/echo-live.mjs 头注）。
 import { createEchoLive } from './organs/echo-live.mjs';
 import { decideEchoLiveStart } from './organs/echo-live-gate.mjs';
-import { importAurabotHostBeforeEvaluation } from './util/aurabot-host-import.mjs';
 import { resolveSyncRootPolicy } from './util/sync-root-policy.mjs';
 import { Ledger, buildWakeText } from './organs/waker.mjs';
 import { renderContext, usedTokens } from './organs/context.mjs';
@@ -89,18 +88,11 @@ import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
 // ★★ 2026-11-12：aurabot 整个插件搬进 v4。
 //   src/aurabot/ 是它的完整源码副本（85 文件 / 1363KB），一行没改；
 //   适配层把 cordis 的 ctx 换成我们的（9 个能力），57 个 route 就全注册了。
-import { createAurabotCtx } from './aurabot/adapter/ctx.mjs';
-import { createBridgeWorkspaceRegistry } from './aurabot/adapter/bridge-workspaces.mjs';
-import { createBridgeSessionController } from './aurabot/adapter/bridge-session-controller.mjs';
-import { createBridgeServices } from './aurabot/adapter/bridge-services.mjs'
-import { createAurabotLlm } from './aurabot/adapter/llm-adapter.mjs';
-import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments } from './aurabot/adapter/native-runtime.mjs';
+// ★★★ 2026-12-02：这里**不再静态 import 任何 src/aurabot/ 下的文件** —— 装配整段搬进
+//   src/aurabot/adapter/mount.mjs，启用且已安装时才 await import（见下文 AURABOT_MOUNT）。
+//   出站口判据 selectAurabotOutbox 也随之在 mount.mjs 里调用（判据本身不变）。
 import { createKernelClient } from './native/kernel-client.mjs';
-import { handleAurabotApi, AURABOT_API_PREFIX } from './aurabot/adapter/http.mjs';
-// ★ 2026-11-24：**出站口交不交给 aurabot，只由这一条判据决定**（mode === 'onebot-http'）。
-//   纯函数，不碰配置、不建对象 —— 测试只测它，不用起 core-entry。
-import { selectAurabotOutbox } from './aurabot/adapter/outbox-gateway.mjs';
-import { handleAurabotStatic } from './aurabot/adapter/static.mjs';
+import { handleVendorStatic } from './web/vendor-static.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -1106,123 +1098,25 @@ function handleShutdownEndpoint(req, res) {
 //   用 try 包死：aurabot 起不来不该让 v4 起不来（它是新增能力，不是命脉）。
 let aurabot = null;
 let aurabotParts = null;   // 事件层/服务代理或原生运行时 —— 面板与退出流程要能看到/收尾
+// ★★★ 2026-12-02：挂载逻辑搬进 src/aurabot/adapter/mount.mjs（与原段落逐行对应）。
+//   core 不再静态 import src/aurabot/ —— 只在「config.aurabot.enabled !== false 且文件存在」时动态加载。
+//   于是核心包可以不带 Aurabot（QQ 机器人，最大的模块），它成为可单独安装的扩展。
+let aurabotHttp = null;    // mount.mjs 模块本身（handleAurabotApi / handleAurabotStatic）；没装 / 没启用时为 null
+const AURABOT_MOUNT = path.join(HERE, 'aurabot', 'adapter', 'mount.mjs');
+const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
+} else if (!aurabotEnabled) {
+  console.log('  aurabot 未启用（config.aurabot.enabled = false）—— QQ 能力关闭，核心照常运行');
+} else if (!fs.existsSync(AURABOT_MOUNT)) {
+  console.log('  aurabot 未安装（本包不含 src/aurabot/）—— 需要 QQ 能力请安装 Aurabot 扩展包');
 } else try {
-  const abLog = (m) => { if (!config.quiet) console.log(m) };
-  const evLog = (m) => console.log(m);
-  const abMode = String((config.aurabot && config.aurabot.runtime) || process.env.AGENT_SOUL_AURABOT_RUNTIME || 'native').toLowerCase();
-  const aurabotOutbox = selectAurabotOutbox(_egress.mode, outbox);
-  if (!aurabotOutbox) {
-    console.log('  aurabot 不接出站口（events.egress.mode=' + String(_egress.mode || 'off')
-      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连');
-  }
-
-  let ab;
-  let bridgeServices = null;
-  let sessionController = null;
-  let workspaceRegistry = null;
-
-  if (abMode === 'bridge') {
-    bridgeServices = createBridgeServices(control, { log: abLog });
-    let abApi = null;
-    sessionController = createBridgeSessionController(control, {
-      log: abLog,
-      revalidateMs: 30000,
-      registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
-      renderContext: () => (abApi ? abApi.renderPromptContexts() : ''),
-    });
-    await bridgeServices.ready();
-    workspaceRegistry = createBridgeWorkspaceRegistry(control, {
-      log: abLog,
-      fetchArchived: () => bridgeServices.refreshArchived(),
-    });
-    ab = createAurabotCtx({
-      onebotConnect: false,
-      log: abLog,
-      logLevel: config.quiet ? 'warn' : 'info',
-      services: {
-        llm: createAurabotLlm(llm) || bridgeServices.llm,
-        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
-        config,
-        workspaceRegistry,
-        sessionController,
-        agents: sessionController.agents,
-        sessions: bridgeServices.sessions,
-        attachments: bridgeServices.attachments,
-        outbox: aurabotOutbox,
-      },
-      control,
-      eventLog: evLog,
-      onRevoked: (info) => sessionController.revoke(info),
-    });
-    abApi = ab;
-  } else {
-    // ★★★ 原生全权接管模式（默认）：工作区/会话/工具/回合/附件全部由 v4 内部闭环，彻底脱离 DSH
-    let abApi = null;
-    workspaceRegistry = createNativeWorkspaceRegistry({ dataDir: config.dataDir, log: abLog });
-    sessionController = createNativeSessionController({
-      store,
-      loop,
-      baseTools: tools,
-      workspaceRegistry,
-      emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
-      log: abLog,
-    });
-    const nativeAttachments = createNativeAttachments();
-    ab = createAurabotCtx({
-      onebotConnect: false,
-      bridgeEvents: false,
-      log: abLog,
-      logLevel: config.quiet ? 'warn' : 'info',
-      services: {
-        llm: createAurabotLlm(llm),
-        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
-        config,
-        workspaceRegistry,
-        sessionController,
-        agents: sessionController.agents,
-        sessions: { flush: () => { try { store.saveIndexCache?.(); } catch {} } },
-        attachments: nativeAttachments,
-        outbox: aurabotOutbox,
-      },
-      eventLog: evLog,
-    });
-    abApi = ab;
-  }
-
-  process.env.AURABOT_NO_CONNECT = '1';
-  const { host: mod, applyOptions } = await importAurabotHostBeforeEvaluation({
-    options: undefined,
-    importHost: () => import('./aurabot/src/host.js'),
-  });
-  const aurabotHostApi = await mod.apply(ab.ctx, applyOptions);
-  aurabotIngressReceiver = aurabotHostApi && typeof aurabotHostApi.receiveCoreIngressEvent === 'function'
-    ? (event, meta) => aurabotHostApi.receiveCoreIngressEvent(event, meta)
-    : null;
-  if (!aurabotIngressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块');
-
-  if (abMode === 'bridge') {
-    if (ab.events) {
-      ab.events.start()
-        .then((s) => {
-          console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
-            + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
-        })
-        .catch((e) => {
-          console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
-        });
-    } else {
-      console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
-    }
-  }
-
-  aurabot = ab;
-  aurabotParts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events };
+  aurabotHttp = await import('./aurabot/adapter/mount.mjs');
+  const mounted = await aurabotHttp.mountAurabot({ config, control, llm, outbox, egressMode: _egress.mode, store, loop, tools });
+  aurabot = mounted.aurabot;
+  aurabotParts = mounted.parts;
+  aurabotIngressReceiver = mounted.ingressReceiver;
   globalThis.__bridgeV2 = aurabotParts;
-  const v = ab.view();
-  console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
-    + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
 } catch (e) {
   console.log('  aurabot 挂载失败（不影响 v4）：' + String((e && e.message) || e).slice(0, 200));
 }
@@ -1319,11 +1213,13 @@ server.on('request', (req, res) => {
         .catch((e) => { try { res.destroy() } catch (e2) {} });
       return;
     }
-    if (handleAurabotStatic(req, res, {
+    // ★ 2026-12-02：/vendor/* 由核心自己提供（首页星系的 three.js 依赖它），不再挂在 Aurabot 身上。
+    if (handleVendorStatic(req, res, { webDir: path.join(HERE, 'web') })) return;
+    if (aurabotHttp && aurabotHttp.handleAurabotStatic(req, res, {
       webDir: path.join(HERE, 'web'),
       aurabotDir: path.join(HERE, 'aurabot'),
     })) return;
-    if (aurabot && handleAurabotApi(req, res, { routes: aurabot.routes, log: (m) => { if (!config.quiet) console.log(m) } })) return;
+    if (aurabot && aurabotHttp && aurabotHttp.handleAurabotApi(req, res, { routes: aurabot.routes, log: (m) => { if (!config.quiet) console.log(m) } })) return;
     if (handleAurabotStatus(req, res, {})) return;
   } catch {
     // 端点自己出错不许把正常路由带下去；落到下面照常处理（会被当未知路由 404）

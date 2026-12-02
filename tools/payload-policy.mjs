@@ -48,6 +48,13 @@ export function isTestArtifact(rel) {
 export const PAYLOAD_TREES = Object.freeze(['src', 'sql', 'seed', 'bin']);
 
 /**
+ * Aurabot（QQ 机器人）是可选扩展：core 只在它存在且启用时动态加载 src/aurabot/adapter/mount.mjs。
+ * make-dist 据此额外产出「核心包（不含它）」与「Aurabot 扩展包（只含它）」。
+ */
+export const AURABOT_PREFIX = 'src/aurabot/';
+export function isAurabotFile(rel) { return String(rel).replace(/\\/g, '/').startsWith(AURABOT_PREFIX); }
+
+/**
  * 使用者要自己跑的命令行工具（README / 报错里的 howToFix / 迁移说明点名的）。
  * ★ 加一个工具进包 = 在这里加一行；没加就不会出现在用户机器上。
  */

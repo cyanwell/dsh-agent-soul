@@ -1034,6 +1034,22 @@ const PAGE_OF = {
         const name = PAGE_OF[p];
         const f = path.join(HERE, name);
         if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/' + name });
+        // ★ 2026-12-02：Aurabot 现在是可选扩展。没装 / 没启用时，面板页的脚本（client.js）不存在，
+        //   以前会是一张白屏 —— 这里直接说清楚是哪一种情况。
+        if (name === 'aurabot-panel.html') {
+          const installed = fs.existsSync(path.join(HERE, '..', 'aurabot', 'adapter', 'mount.mjs'));
+          const enabled = !(config && config.aurabot && config.aurabot.enabled === false);
+          if (!installed || !enabled) {
+            const why = !installed
+              ? '这个安装包不含 Aurabot（QQ 机器人扩展）。需要 QQ 能力请安装 Aurabot 扩展包。'
+              : 'Aurabot 已安装但未启用：config.json 里 "aurabot": { "enabled": false }。改成 true 并重启即可。';
+            const html = '<!doctype html><meta charset="utf-8"><title>Aurabot</title>'
+              + '<body style="background:#0C0B0A;color:#F2EADD;font:14px/1.7 \'Microsoft YaHei\',sans-serif;padding:48px">'
+              + '<h2 style="font-weight:400;color:#F4C87A">Aurabot 不可用</h2><p>' + why + '</p><p><a style="color:#96CFA8" href="/">返回首页</a></p></body>';
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
+            return res.end(html);
+          }
+        }
         // ★ 2026-11-22：**这里原来没有注入** —— 所有走 PAGE_OF 的页面都拿不到 token。
         const html = injectPage(fs.readFileSync(f, 'utf8'), PAGE_INJECT);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
