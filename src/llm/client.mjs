@@ -18,15 +18,30 @@ import { DEFAULT_BASE as PRESET_DEFAULT_BASE, PROVIDER_PRESETS, resolveProviderP
 //   换气诊断、宪章审核模糊层等按 ready() 判断的功能全部当成不可用。
 //   现在三处用同一个判据：内置的本地供应商（ollama / lmstudio），或 baseUrl 在回环地址上。
 const KEYLESS_PROVIDER_IDS = new Set(['ollama', 'lmstudio']);
+const isLoopbackHostname = (h) => h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+/** 私网 / 链路本地 / mDNS 名字（局域网里另一台机器上的 Ollama、LM Studio）。 */
+function isPrivateHostname(h) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(h);
+  if (m) {
+    const a = Number(m[1]), b = Number(m[2]);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe80:/.test(h) || /\.local$/.test(h);
+}
+/**
+ * ★ 第二轮复核修：判据改为**看实际地址**。以前只要供应商 id 是 ollama / lmstudio 就算免 key ——
+ *   选了 lmstudio、地址留空、协议还是 anthropic / gemini 时，地址回落到远端默认端点（api.deepseek.com/anthropic、
+ *   googleapis），却被判成免 key：ready()=true、向导显示「本机模型」，chat() 带着占位 key 把内容发往远端（实测）。
+ *   现在：回环地址一律算；内置本地供应商另外放行私网地址（局域网另一台机器上的 Ollama），但必须是 OpenAI 兼容协议。
+ */
 export function isKeylessProfile(p) {
   if (!p || !p.baseUrl) return false;
-  if (KEYLESS_PROVIDER_IDS.has(String(p.id || p.provider || '').toLowerCase())) return true;
-  try {
-    const host = new URL(String(p.baseUrl)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-  } catch {
-    return false;
-  }
+  let host;
+  try { host = new URL(String(p.baseUrl)).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return false; }
+  if (isLoopbackHostname(host)) return true;
+  const id = String(p.id || p.provider || '').toLowerCase();
+  const proto = String(p.protocol || 'openai').toLowerCase();
+  return KEYLESS_PROVIDER_IDS.has(id) && proto === 'openai' && isPrivateHostname(host);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -527,7 +542,7 @@ export class LlmClient {
       const p = this.providers.get(String(providerId));
       return Boolean(p && p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p)));
     }
-    if (this.baseUrl && (this.apiKey || isKeylessProfile({ id: this.provider, baseUrl: this.baseUrl }))) return true;
+    if (this.baseUrl && (this.apiKey || isKeylessProfile({ id: this.provider, baseUrl: this.baseUrl, protocol: this.protocol }))) return true;
     for (const p of this.providers.values()) {
       if (p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p))) return true;
     }

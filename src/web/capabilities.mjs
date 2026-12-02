@@ -23,12 +23,16 @@ export function localEmbeddingModelDir(root, env = process.env) {
  * @param {{ llm: object, config: object, root: string, index?: object|null, aurabotLoaded?: boolean, chatStarted?: boolean|null }} o
  */
 export function capabilityView({ llm, config, root, index = null, aurabotLoaded = false, aurabotState = null, chatStarted = null }) {
-  const llmReady = Boolean(llm && typeof llm.ready === 'function' && llm.ready());
   // ★ 复核修：看 chat() 真正会用的那份配置（多供应商时是当前选中的），不只看顶层 llm
   let prof = null;
   try { prof = llm && typeof llm.resolveProfile === 'function' ? llm.resolveProfile() : null; } catch { prof = null; }
-  if (!prof && config && config.llm) prof = { id: config.llm.provider, baseUrl: config.llm.baseUrl, apiKey: config.llm.apiKey };
+  if (!prof && config && config.llm) prof = { id: config.llm.provider, baseUrl: config.llm.baseUrl, apiKey: config.llm.apiKey, protocol: config.llm.protocol };
   const keyless = Boolean(prof && !prof.apiKey && isKeylessProfile(prof));
+  // ★ 第二轮复核修：「能不能用」也按这份配置判断 —— 以前用 ready()（任一供应商可用就算），
+  //   当前选中的没 key、别的供应商有时，清单把换气诊断等标成可用，chat() 却抛「LLM 未配置」（实测）。
+  const llmReady = prof && typeof llm?.resolveProfile === 'function'
+    ? Boolean(prof.baseUrl && (prof.apiKey || keyless))
+    : Boolean(llm && typeof llm.ready === 'function' && llm.ready());
   const modelDir = localEmbeddingModelDir(root);
   const idx = index || {};
   const mode = (config && config.mode) || 'full';
@@ -52,7 +56,7 @@ export function capabilityView({ llm, config, root, index = null, aurabotLoaded 
     f('guard-fuzzy', '宪章审核 · 模糊判断层（规则层不需要模型，一直在）', 'llm', llmReady, noLlm),
     f('agent-turn', '自己起回合（没有宿主时的对话）', 'llm', llmReady, noLlm),
     f('autonomy', '自主唤醒（人不在时叫醒主导会话）', 'host', Boolean(config && config.autonomy && config.autonomy.enabled), mode === 'memory' ? '精简模式已关' : '默认关着：设置 → 自主 → 总开关（还需要宿主连上）'),
-    f('mobile-chat', '手机通道（局域网，需配对）', 'llm', chatStarted === true, chatStarted === null ? '还在启动' : '没在运行（设置 → 功能模块 → 手机通道）'),
+    f('mobile-chat', '手机通道（局域网，需配对）', 'llm', chatStarted === true, mode === 'memory' ? '精简模式已关' : (chatStarted === null ? '还在启动' : '没在运行（设置 → 功能模块 → 手机通道）')),
     f('aurabot', 'QQ 机器人（Aurabot 扩展）', 'addon', aurabotLoaded, (aurabotState && AURABOT_WHY[aurabotState]) || (mode === 'memory' ? '精简模式已关' : '没安装 / 没启用 Aurabot 扩展包')),
   ];
   return {

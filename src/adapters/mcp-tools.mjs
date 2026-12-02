@@ -953,7 +953,9 @@ let _runModeCache = null;
  * ★ 以前 HTTP 这条腿第一次被调用时才去 loadConfig() —— 那是一次完整的配置加载（含解 DPAPI 秘密），
  *   而且读的是「现在磁盘上的」config.json：改了模式还没重启时，MCP 已经按新模式过滤，core 其余部分还是旧模式。
  */
-export function setRunMode(mode) { _runModeCache = mode === 'memory' ? 'memory' : 'full'; return _runModeCache; }
+let _runModeFromCore = false;
+let _runModeReadAt = 0;
+export function setRunMode(mode) { _runModeFromCore = true; _runModeCache = mode === 'memory' ? 'memory' : 'full'; return _runModeCache; }
 /** 只读 config.json / config.local.json 里的 mode 一个键（stdio 进程用；不做完整加载、不碰秘密）。 */
 function readModeLightly() {
   let mode = '';
@@ -962,15 +964,24 @@ function readModeLightly() {
     for (const f of ['config.json', 'config.local.json']) {
       try {
         const j = JSON.parse(fs.readFileSync(path.join(root, f), 'utf8').replace(/^\ufeff/, ''));
-        if (j && typeof j.mode === 'string' && j.mode.trim()) mode = j.mode.trim().toLowerCase();
+        // 与 loadConfig 的 deepMerge 同一语义：local 里写了 mode 就盖过（写成 "" / null 也算 —— 那就是 full）；
+        // 以前只认非空字符串，core 判 full、stdio 判 memory，两边不一致（第二轮复核修）
+        if (j && Object.prototype.hasOwnProperty.call(j, 'mode')) mode = typeof j.mode === 'string' ? j.mode.trim().toLowerCase() : '';
       } catch { /* 没有这个文件 / 写坏了：沿用上一层 */ }
     }
   } catch { /* appRoot 不可用：按 full */ }
   return mode;
 }
-/** 当前运行模式（AGENT_SOUL_MODE > config.mode；读一次缓存 —— 改模式要重启，和别的 restart:true 项一样）。 */
+/**
+ * 当前运行模式（AGENT_SOUL_MODE > config.mode）。
+ * ★ core 里由 setRunMode 交进来（重启才变，和 core 其余部分一致）。
+ * ★ 第二轮复核修：stdio 进程（DSH 拉起、常驻）以前读一次就缓存到进程结束 —— 按向导提示「重启 AgentSoul」之后，
+ *   宿主那边仍按旧模式列工具和拦截，直到 DSH 重启它的 MCP。现在 stdio 每 10 秒重读一次那一个键（两次 JSON.parse，很便宜）。
+ */
 export function currentRunMode() {
-  if (_runModeCache) return _runModeCache;
+  if (_runModeFromCore && _runModeCache) return _runModeCache;
+  if (_runModeCache && Date.now() - _runModeReadAt < 10000) return _runModeCache;
+  _runModeReadAt = Date.now();
   const env = String(process.env.AGENT_SOUL_MODE || '').trim().toLowerCase();   // 只有空白 = 没设
   if (env) return (_runModeCache = env === 'memory' ? 'memory' : 'full');
   return (_runModeCache = readModeLightly() === 'memory' ? 'memory' : 'full');

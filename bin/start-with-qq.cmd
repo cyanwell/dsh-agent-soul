@@ -33,9 +33,14 @@ goto start
 :notoken
 echo [!] 没有 OneBot token：AgentSoul 照常启动，但 QQ 连不上。用法见本文件开头。
 :start
-if not exist "%ROOT%\AgentSoul.exe" (
-  echo [x] 找不到 AgentSoul.exe（按安装目录结构找的：%ROOT%）
-  exit /b 1
-)
+rem 第二轮复核修：不能把 %ROOT% 写在 if ( … ) 块里 —— 安装路径带 ")"（"…-portable (1)"、"C:\Program Files (x86)"）时
+rem cmd 解析这一块就报错、整个脚本中止，AgentSoul 根本起不来。改成跳转 + 标签。
+if not exist "%ROOT%\AgentSoul.exe" goto noexe
+rem AgentSoul 是单实例：已经在运行时这一步只会把旧窗口叫到前面，token 带不进去 —— 先退出再用本脚本启动
 start "" "%ROOT%\AgentSoul.exe"
 endlocal
+exit /b 0
+:noexe
+echo [x] 找不到 AgentSoul.exe（按安装目录结构找的："%ROOT%"）
+endlocal
+exit /b 1

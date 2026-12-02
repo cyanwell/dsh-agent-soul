@@ -37,7 +37,7 @@ let coreLockHandle = null;
 let loopProbe = null;
 import { SessionStore } from './session/store.mjs';
 import { ToolRegistry } from './tools/registry.mjs';
-import { LlmClient } from './llm/client.mjs';
+import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
 import { createServer } from './web/server.mjs';
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
@@ -919,7 +919,9 @@ sched.rule({
       //     和 autonomy 撞在同一个 tick 上。这里加一道时间闸，30 分钟才真跑一次。
       //   ★ dryRun 默认 true —— 只诊断不动手。要真清，仍走手动 /api/huanqi/auto。
       const HUANQI_EVERY = 30 * 60 * 1000;
-      if (!globalThis.__lastHuanqiAutoAt || Date.now() - globalThis.__lastHuanqiAutoAt >= HUANQI_EVERY) {
+      // ★ 2026-12-02 第二轮复核补：精简模式（只要记忆）下不巡视 —— 它会经 bridge 读宿主会话、
+      //   把到了 warn 档的会话最多 40 帧送去外部模型（这一条以前不看 mode，也不看 autonomy.enabled）。
+      if (config.mode !== 'memory' && (!globalThis.__lastHuanqiAutoAt || Date.now() - globalThis.__lastHuanqiAutoAt >= HUANQI_EVERY)) {
         globalThis.__lastHuanqiAutoAt = Date.now();
         try {
           // ★ 2026-11-13：dryRun 传 false —— 但真正的闸在 autoHuanqi 里：
@@ -1471,10 +1473,16 @@ server.listen(config.port, config.host, () => {
   console.log('  数据     ' + config.dataDir);
   // ★ 1.0.2：这一行要说清三件事 —— 走哪个协议、发往哪个端点、key 从哪来。
   //   「已配置」三个字不够：协议配错也是一种「配好了但调不通」。
+  // ★ 第二轮复核修：按 chat() 默认会用的那份配置判断（resolveProfile）—— ready() 是「任一供应商可用」，
+  //   当前选中的没有 key、别的供应商有时，以前这里照样打「✓ 本机端点（免 key）」，而 chat() 会抛「LLM 未配置」。
+  const activeProf = (() => { try { return llm.resolveProfile(); } catch { return null; } })();
+  const activeUsable = Boolean(activeProf && activeProf.baseUrl && (activeProf.apiKey || isKeylessProfile(activeProf)));
   console.log('  模型     ' + config.llm.model + ' · ' + llm.protocol + ' → ' + llm.endpoint()
-    + (llm.ready()
-      ? (config.llm.apiKey ? '  ✓ key 来自 ' + (config.llm.apiKeySource || 'unknown') : '  ✓ 本机端点（免 key）')
-      : '  ✗ 缺 apiKey（不配模型也能用：记忆检索 / 索引 / 账本照常；需要判断的功能会标明不可用，见 /setup）'));
+    + (activeUsable
+      ? (activeProf.apiKey ? '  ✓ key 来自 ' + (config.llm.apiKeySource || 'unknown') : '  ✓ 本机端点（免 key）')
+      : (llm.ready()
+        ? '  ✗ 当前选中的供应商没有 key（别的供应商有 —— 在「设置 → 模型接入」切过去，或给它填 key）'
+        : '  ✗ 缺 apiKey（不配模型也能用：记忆检索 / 索引 / 账本照常；需要判断的功能会标明不可用，见 /setup）')));
   // ★ 2026-11-10（G2a）：只在显式只读时多打一行 —— 生产默认输出逐字不变。
   if (readonlyEnabled()) {
     console.log('  只读     ★ 显式只读（AGENT_SOUL_READONLY=1）—— 写面按 manifest 全部拒绝（服务在线，不是离线降级）');

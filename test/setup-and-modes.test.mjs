@@ -62,6 +62,18 @@ test('local OpenAI-compatible endpoints count as configured without a key', () =
   assert.equal(isKeylessProfile({ id: 'custom', baseUrl: 'http://localhost:8080/v1' }), true);
   assert.equal(isKeylessProfile({ id: 'custom', baseUrl: 'https://api.deepseek.com' }), false);
   assert.equal(isKeylessProfile({ id: 'ollama', baseUrl: '' }), false);
+  // 第二轮复核修：按实际地址判断，不再只看供应商 id
+  assert.equal(isKeylessProfile({ id: 'lmstudio', protocol: 'anthropic', baseUrl: 'https://api.deepseek.com/anthropic' }), false, '协议不对、地址是远端：不算免 key');
+  assert.equal(isKeylessProfile({ id: 'ollama', protocol: 'openai', baseUrl: 'https://ollama.example.com/v1' }), false, '公网地址：不算');
+  assert.equal(isKeylessProfile({ id: 'ollama', protocol: 'openai', baseUrl: 'http://192.168.1.20:11434/v1' }), true, '局域网另一台机器上的 Ollama');
+  assert.equal(isKeylessProfile({ id: 'custom', protocol: 'openai', baseUrl: 'http://192.168.1.20:8000/v1' }), false, '非内置本地供应商的私网地址：要 key');
+  assert.equal(isKeylessProfile({ id: 'custom', baseUrl: 'http://127.0.0.1.example.com/v1' }), false);
+  assert.equal(isKeylessProfile({ id: 'custom', baseUrl: 'http://127.0.0.2:9000/v1' }), true);
+  // 当前选中的供应商没 key、别的供应商有：能力清单不能说「可用」
+  const multi = new LlmClient({ protocol: 'openai', provider: 'deepseek-official', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat',
+    providers: { other: { id: 'other', enabled: true, protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-' + 'x'.repeat(24), model: 'm' } } });
+  const capsMulti = capabilityView({ llm: multi, config: { llm: { provider: 'deepseek-official' }, mode: 'full' }, root: os.tmpdir() });
+  assert.equal(capsMulti.llm.ready, false, '按 chat() 默认用的那份判断');
   const local = new LlmClient({ protocol: 'openai', provider: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b' });
   assert.equal(local.ready(), true);
   const remote = new LlmClient({ protocol: 'openai', provider: 'deepseek-official', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' });
