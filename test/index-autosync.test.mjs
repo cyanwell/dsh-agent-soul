@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createIndexAutoSync, indexAutoSyncSettings, handleIndexApi, redactHome } from '../src/organs/index-autosync.mjs';
@@ -159,17 +159,28 @@ function writeSession(dataDir, sid, texts) {
   const dir = path.join(dataDir, 'sessions', sid);
   fs.mkdirSync(dir, { recursive: true });
   const lines = [JSON.stringify({ type: 'session', seq: 0, id: sid })];
-  texts.forEach((t, i) => lines.push(JSON.stringify({ type: 'user', seq: i + 1, t: '2026-12-01T00:00:0' + i + 'Z', text: t })));
+  texts.forEach((t, i) => lines.push(JSON.stringify({ type: 'user', seq: i + 1, t: new Date(Date.UTC(2026, 11, 1, 0, 0, 0, i)).toISOString(), text: t })));
   fs.writeFileSync(path.join(dir, 'frames.jsonl'), lines.join('\n') + '\n');
 }
 
-function runDbSync(dataDir, dbPath, extra = []) {
+// 第二轮复核修：AGENT_SOUL_HOME 也指到临时目录 —— 不然作者开发机上仓库根有带 libraryDir 的 config.json 时，
+// 跑这个测试会读到（甚至改写）真实库目录里的东西
+function dbSyncEnv(dataDir, dbPath, extra = {}) {
+  const home = path.join(path.dirname(dataDir), 'home');
+  fs.mkdirSync(home, { recursive: true });
+  return { ...process.env, AGENT_SOUL_HOME: home, AGENT_SOUL_DATA: dataDir, AGENT_SOUL_META_DB: dbPath, AGENT_SOUL_NO_SECRETS: '1', AGENT_SOUL_PARENT: '', ...extra };
+}
+function runDbSync(dataDir, dbPath, extra = [], env = {}) {
   return spawnSync(process.execPath, [path.join(ROOT, 'tools', 'db-sync.mjs'), ...extra], {
     cwd: ROOT,
-    env: { ...process.env, AGENT_SOUL_DATA: dataDir, AGENT_SOUL_META_DB: dbPath, AGENT_SOUL_NO_SECRETS: '1', AGENT_SOUL_PARENT: '' },
+    env: dbSyncEnv(dataDir, dbPath, env),
     encoding: 'utf8',
     timeout: 120000,
   });
+}
+function countFrames(dbPath) {
+  const st = openMetaStore({ path: dbPath, mode: 'readonly' });
+  try { return Number(st.db.prepare('SELECT COUNT(*) AS n FROM frame_index').get().n); } finally { st.close(); }
 }
 
 test('real db-sync: builds the library in a missing directory, and a deleted library is rebuilt despite old cursors', () => {
@@ -196,6 +207,99 @@ test('real db-sync: builds the library in a missing directory, and a deleted lib
       assert.ok((hits.results || []).length >= 1, '重建出来的库里搜得到');
     } finally { st.close(); }
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('a rebuild killed half-way does not let the old cursors come back (all frames arrive on the next run)', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'as-dbsync-kill-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const dbPath = path.join(tmp, 'lib', 'meta.sqlite');
+    const texts = (s) => Array.from({ length: 300 }, (_, i) => '会话 ' + s + ' 的第 ' + i + ' 句 关键字' + s);
+    for (let s = 0; s < 40; s++) writeSession(dataDir, 's_kill_' + String(s).padStart(2, '0'), texts(s));
+    assert.equal(runDbSync(dataDir, dbPath, ['--incr']).status, 0);
+    const full = countFrames(dbPath);
+    assert.ok(full >= 40 * 300);
+    const cursorsFile = path.join(path.dirname(dbPath), 'index-cursors.json');
+    const oldKeys = Object.keys(JSON.parse(fs.readFileSync(cursorsFile, 'utf8'))).filter((k) => !k.startsWith('__'));
+    assert.ok(oldKeys.length === 40);
+    // 删库重建，等到「游标作废」那一下落盘之后、入库还没完时强杀（关窗口 / 超时 / 父进程退出连带强杀都是这种死法）
+    for (const f of fs.readdirSync(path.dirname(dbPath))) if (f.startsWith('meta.sqlite')) fs.rmSync(path.join(path.dirname(dbPath), f), { force: true });
+    const child = spawn(process.execPath, [path.join(ROOT, 'tools', 'db-sync.mjs'), '--incr'], { cwd: ROOT, env: dbSyncEnv(dataDir, dbPath), stdio: 'ignore' });
+    let sawReset = false;
+    for (let i = 0; i < 2000 && !sawReset; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+      try {
+        const keys = Object.keys(JSON.parse(fs.readFileSync(cursorsFile, 'utf8'))).filter((k) => !k.startsWith('__'));
+        if (keys.length < oldKeys.length) sawReset = true;
+      } catch { /* 正在写 */ }
+      if (child.exitCode !== null) break;
+    }
+    child.kill();
+    await new Promise((r) => child.once('exit', r).once('error', r));
+    assert.ok(sawReset, '游标作废必须在入库之前就落盘');
+    // 下一次启动：以前旧游标会「复活」、把没建完的会话当成没变跳过，库永久缺帧还报成功
+    const r = runDbSync(dataDir, dbPath, ['--incr']);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.equal(countFrames(dbPath), full, '一帧不少');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('db-sync stops (non-zero, cursor kept) on store-level write errors instead of skipping frames', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'as-dbsync-ro-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const dbPath = path.join(tmp, 'meta.sqlite');
+    writeSession(dataDir, 's_ro', ['第一句 只读测试 aaa']);
+    assert.equal(runDbSync(dataDir, dbPath, ['--incr']).status, 0);
+    const before = countFrames(dbPath);
+    writeSession(dataDir, 's_ro', ['第一句 只读测试 aaa', '第二句 只读测试 bbb', '第三句 只读测试 ccc']);
+    fs.chmodSync(dbPath, 0o444);
+    let r;
+    try { r = runDbSync(dataDir, dbPath, ['--incr']); } finally { fs.chmodSync(dbPath, 0o644); }
+    assert.notEqual(r.status, 0, '写不进库要以非 0 退出（自动同步据此报失败）：' + r.stdout + r.stderr);
+    const r2 = runDbSync(dataDir, dbPath, ['--incr']);
+    assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+    assert.equal(countFrames(dbPath), before + 2, '恢复可写后补上那两帧（游标没被推过去）');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('with AGENT_SOUL_META_DB the cursors live next to that library, and a broken config.json is not guessed around', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'as-dbsync-cfg-'));
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const home = path.join(tmp, 'home');
+    const realLib = path.join(tmp, 'reallib');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(realLib, { recursive: true });
+    fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ memory: { libraryDir: realLib } }));
+    writeSession(dataDir, 's_cfg', ['一句 cfg 测试']);
+    const testDb = path.join(tmp, 'testlib', 'meta.sqlite');
+    assert.equal(runDbSync(dataDir, testDb, ['--incr']).status, 0);
+    assert.ok(fs.existsSync(path.join(tmp, 'testlib', 'index-cursors.json')), '游标在被指定的库旁边');
+    assert.equal(fs.existsSync(path.join(realLib, 'index-cursors.json')), false, '没去改写真库目录里的游标');
+    // 配置写坏、又没有 core 指定的路径：不猜，退出码 2
+    fs.writeFileSync(path.join(home, 'config.json'), '{broken');
+    const r = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'db-sync.mjs'), '--incr'], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000,
+      env: { ...process.env, AGENT_SOUL_HOME: home, AGENT_SOUL_DATA: '', AGENT_SOUL_META_DB: '', AGENT_SOUL_PARENT: '' },
+    });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('the timeout branch really kills a run that never ends', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const root = tmpRoot();
+  try {
+    const calls = [];
+    const a = createIndexAutoSync({ root, config: {}, dbPath: path.join(root, 'm.sqlite'), spawnImpl: fakeSpawnFactory(calls, { hang: true }), processRef: fakeProc() });
+    a.runOnce('t');
+    assert.equal(calls[0].child.killed, false);
+    t.mock.timers.tick(a.settings.timeoutMs + 1);
+    assert.equal(calls[0].child.killed, true, '超时后杀掉子进程');
+    assert.equal(a.view().lastTimedOut, true);
+    a.stop();
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('search endpoint: a library created after the first (failed) request is picked up — no ReferenceError fallthrough', async () => {

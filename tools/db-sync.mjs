@@ -31,10 +31,16 @@ import { resolveMetaDbPath } from '../src/db/meta-path.mjs'
 //
 //   现在：走 loadConfig()，和 core 读同一份配置（也就不可能再读岔）。
 const CFG = (() => {
-  try { return loadConfig() } catch (e) { return null }
+  try { return loadConfig() } catch (e) { return { __error: String((e && e.message) || e) } }
 })()
+// ★ 第二轮复核修：配置读不出来（运行中被手改坏）时，以前悄悄退回 <程序目录>/data/meta.sqlite 另建第二本库、退出码 0。
+//   core 拉起本脚本时会用 AGENT_SOUL_META_DB / AGENT_SOUL_DATA 指定路径 —— 有就用它们；都没有就明说并以非 0 退出。
+if (CFG.__error && !(process.env.AGENT_SOUL_META_DB && process.env.AGENT_SOUL_DATA)) {
+  console.error('  配置读不出来：' + CFG.__error.slice(0, 200) + ' —— 不猜库的位置，先修好 config.json')
+  process.exit(2)
+}
 const DATA_DIR = (() => {
-  const d = (CFG && CFG.dataDir) || 'data'
+  const d = (!CFG.__error && CFG.dataDir) || process.env.AGENT_SOUL_DATA || 'data'
   return path.isAbsolute(d) ? d : path.join(REPO_ROOT, d)
 })()
 const ROOT = DATA_DIR
@@ -51,15 +57,16 @@ const MEM = (() => {
     //   停在 08:11）—— **「索引看着建了，检索却是空的」**，和注释里警告的一模一样。
     //   顶部已经 import fs，直接用它。
     // ★ 同一个病：cfgPath 也写死过。现在直接用 loadConfig 的结果（上面已经读好了）。
-    const cfgPath = path.join(REPO_ROOT, 'config.json')
-    const cfg = CFG || JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    const cfg = CFG.__error ? {} : CFG
     const m = cfg.memory || {}
     // ★★ 2026-12-02：库路径改用 core 的同一个公式 resolveMetaDbPath（AGENT_SOUL_META_DB 覆盖 /
     //   memory.libraryDir / soul.root 下的 00-记忆库 / dataDir）。以前这里只认 libraryDir 与 dataDir，
     //   另两种情况下会往 data/ 建第二本库 —— 正是上面注释说的「索引看着建了，检索却是空的」。
     //   core 现在会在启动时自动跑本脚本（src/organs/index-autosync.mjs），两边必须是同一本库。
     const db = resolveMetaDbPath({ ...cfg, dataDir: DATA_DIR })
-    const cursors = m.libraryDir
+    // ★ 第二轮复核修：库路径被 AGENT_SOUL_META_DB 指定时，游标放在库旁边 —— 以前仍写进 memory.libraryDir，
+    //   把那份「属于真库」的游标改写成指向测试库，下一次正常运行只好作废游标、全量重扫。
+    const cursors = (!process.env.AGENT_SOUL_META_DB && m.libraryDir)
       ? path.join(m.libraryDir, m.cursorsFile || 'index-cursors.json')
       : path.join(path.dirname(db), 'index-cursors.json')
     return { db, cursors }
@@ -113,15 +120,36 @@ const sameDb = (a, b) => {
   const n = (p) => { const r = path.resolve(String(p)); return process.platform === 'win32' ? r.toLowerCase() : r }
   return n(a) === n(b)
 }
-if (!DB_EXISTED || (cursors.__db && !sameDb(cursors.__db, DB))) {
-  if (Object.keys(cursors).length) console.log('  游标作废（' + (!DB_EXISTED ? '库是新建的' : '游标记的是另一本库') + '），从头建')
+// 这本库的身份：路径 + 文件创建时间（第二轮复核补）。把一份旧备份还原到原路径时，路径相同、创建时间不同 ——
+// 旧游标会说「这些都建过了」，可还原回来的库里没有后来那些帧。（创建时间拿不到的文件系统上只比路径。）
+const dbBirth = (() => { try { const b = fs.statSync(DB).birthtimeMs; return b > 0 ? Math.round(b) : null } catch { return null } })()
+const birthMismatch = cursors.__dbBirth != null && dbBirth != null && cursors.__dbBirth !== dbBirth
+if (!DB_EXISTED || (cursors.__db && !sameDb(cursors.__db, DB)) || birthMismatch) {
+  if (Object.keys(cursors).length) console.log('  游标作废（' + (!DB_EXISTED ? '库是新建的' : birthMismatch ? '库文件换过了（例如还原了备份）' : '游标记的是另一本库') + '），从头建')
   cursors = {}
 }
 cursors.__db = DB
+cursors.__dbBirth = dbBirth
 const saveCursors = () => {
   fs.mkdirSync(path.dirname(CURSORS), { recursive: true })
-  fs.writeFileSync(CURSORS, JSON.stringify(cursors), 'utf8')
+  const tmp = CURSORS + '.tmp-' + process.pid
+  fs.writeFileSync(tmp, JSON.stringify(cursors), 'utf8')
+  fs.renameSync(tmp, CURSORS)
 }
+// ★ 第二轮复核修：游标作废之后**立刻落盘**（开始入库之前），之后至多每 2 秒存一次进度。
+//   以前只在整轮跑完时写一次：删库重建的第一轮被打断（关窗口、超时、父进程退出连带强杀），
+//   旧游标原样留在盘上 —— 下一轮库已存在、__db 又对得上，旧游标「复活」，没建完的会话永远被当成「没变」跳过
+//   （实测 3 万帧的库永久停在 9382 帧，状态还显示成功）。
+saveCursors()
+let cursorsSavedAt = Date.now()
+const maybeSaveCursors = () => { if (Date.now() - cursorsSavedAt >= 2000) { saveCursors(); cursorsSavedAt = Date.now() } }
+// 库 / 磁盘层面的错误（库忙、只读、库已关、SQLite 报错、文件系统错误）→ 停住，游标停在出错的那一行；
+// 其余（这一帧本身的问题：INVALID_INPUT / INDEX_CONFLICT / … 以及没有错误码的普通异常）→ 记失败、跳过这一帧。
+// ★ 以前只有 STORE_BUSY 会停：库只读 / 磁盘满时游标照样推过没入库的帧、退出码还是 0（实测）。
+//   反过来也不能「什么错都停」—— 一帧坏数据会让每一轮都卡在同一行。
+const isStoreLevelError = (e) => Boolean(e && typeof e.code === 'string' && (
+  e.code === 'STORE_BUSY' || e.code === 'READONLY' || e.code === 'STORE_CLOSED'
+  || e.code === 'ERR_SQLITE_ERROR' || /^SQLITE_/.test(e.code) || /^E[A-Z]+$/.test(e.code)))
 
 let ingested = 0, skipped = 0, failed = 0, touched = 0
 let abortCode = 0, abortWhy = ''
@@ -186,9 +214,12 @@ sessions: for (const d of dirs) {
     } catch (e) {
       // ★ 2026-12-02 复核补：库忙（别的进程占着写锁）不是这一帧的问题 —— 以前照样记「失败」、游标照样推过去，
       //   这些帧就永远进不了库。现在游标停在这一行，整轮收手，退出码非 0（core 会显示「索引同步失败」，下一轮重试）。
-      if (e && e.code === 'STORE_BUSY') {
+      // ★ 第二轮复核修：不只是库忙 —— 库只读、磁盘满、IO 错误同样不是这一帧的问题（见 isStoreLevelError）。
+      if (isStoreLevelError(e)) {
         cursors[d.name] = { lines: i, mtime: 0, size: st.size }
-        abortCode = 3; abortWhy = '库忙（STORE_BUSY：别的进程正占着写锁），停在 ' + d.name + ' 第 ' + i + ' 行，下一轮接着来'
+        abortCode = 3
+        abortWhy = (e && e.code === 'STORE_BUSY' ? '库忙（STORE_BUSY：别的进程正占着写锁）' : '写库出错（' + String((e && (e.code || e.message)) || e).slice(0, 120) + '）')
+          + '，停在 ' + d.name + ' 第 ' + i + ' 行，下一轮接着来'
         break sessions
       }
       failed++
@@ -198,6 +229,7 @@ sessions: for (const d of dirs) {
   }
   cursors[d.name] = { lines: complete, mtime: st.mtimeMs, size: st.size }
   touched++
+  maybeSaveCursors()
 }
 
 saveCursors()
