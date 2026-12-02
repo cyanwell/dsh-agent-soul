@@ -12,6 +12,23 @@
 
 import { DEFAULT_BASE as PRESET_DEFAULT_BASE, PROVIDER_PRESETS, resolveProviderPreset, resolveStaticModelInfo } from './providers.mjs';
 
+// ★ 2026-12-02：本机免 key 端点。
+//   以前 chat() 只给 id==='ollama' 塞占位 key，而 ready() 一律要求 apiKey ——
+//   于是「只配了本地模型」的机器上 ready() 恒为 false：启动日志喊「缺 apiKey」，
+//   换气诊断、宪章审核模糊层等按 ready() 判断的功能全部当成不可用。
+//   现在三处用同一个判据：内置的本地供应商（ollama / lmstudio），或 baseUrl 在回环地址上。
+const KEYLESS_PROVIDER_IDS = new Set(['ollama', 'lmstudio']);
+export function isKeylessProfile(p) {
+  if (!p || !p.baseUrl) return false;
+  if (KEYLESS_PROVIDER_IDS.has(String(p.id || p.provider || '').toLowerCase())) return true;
+  try {
+    const host = new URL(String(p.baseUrl)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -504,15 +521,15 @@ export class LlmClient {
     };
   }
 
-  /** 是否至少有一个可用供应商（或默认配置已配 key）。 */
+  /** 是否至少有一个可用供应商（或默认配置已配 key；本机免 key 端点也算 —— 见 isKeylessProfile）。 */
   ready(providerId) {
     if (providerId) {
       const p = this.providers.get(String(providerId));
-      return Boolean(p && p.enabled && p.baseUrl && p.apiKey);
+      return Boolean(p && p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p)));
     }
-    if (this.baseUrl && this.apiKey) return true;
+    if (this.baseUrl && (this.apiKey || isKeylessProfile({ id: this.provider, baseUrl: this.baseUrl }))) return true;
     for (const p of this.providers.values()) {
-      if (p.enabled && p.baseUrl && p.apiKey) return true;
+      if (p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p))) return true;
     }
     return false;
   }
@@ -530,7 +547,8 @@ export class LlmClient {
         baseUrl: p.baseUrl,
         defaultModel: p.model,
         models: p.models.slice(),
-        configured: Boolean(p.enabled && p.baseUrl && p.apiKey),
+        configured: Boolean(p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p))),
+        keyless: isKeylessProfile(p),
         active: p.id === this.provider,
         apiKeySource: p.apiKeySource || (p.apiKey ? 'config' : 'none'),
         preset: Boolean(resolveProviderPreset(p.id)),
@@ -546,6 +564,7 @@ export class LlmClient {
         defaultModel: pre.models[0] ? pre.models[0].id : '',
         models: pre.models.map((m) => m.id),
         configured: false,
+        keyless: isKeylessProfile(pre),
         active: false,
         apiKeySource: 'none',
         preset: true,
@@ -571,7 +590,7 @@ export class LlmClient {
           protocol: p.protocol,
           model: m,
           name: info.name || m,
-          configured: Boolean(p.baseUrl && p.apiKey),
+          configured: Boolean(p.baseUrl && (p.apiKey || isKeylessProfile(p))),
           inputModalities: info.inputModalities,
           reasoning: info.reasoning,
           contextWindow: info.contextWindow,
@@ -595,7 +614,7 @@ export class LlmClient {
       providerName: this.providerName,
       protocol: this.protocol,
       model: this.model,
-      configuredProviders: [...this.providers.values()].filter((p) => p.enabled && p.apiKey).map((p) => p.id),
+      configuredProviders: [...this.providers.values()].filter((p) => p.enabled && (p.apiKey || isKeylessProfile(p))).map((p) => p.id),
       calls: this.stat.calls,
       failures: this.stat.failures,
       lastCallAt: this.stat.lastCallAt,
@@ -698,8 +717,8 @@ export class LlmClient {
     try {
       const prof = this.resolveProfile(callOpts);
       if (!prof.baseUrl || !prof.apiKey) {
-        // Ollama 本地服务可无 key 运行（给占位）
-        if (prof.id === 'ollama' && prof.baseUrl) prof.apiKey = prof.apiKey || 'ollama';
+        // 本机免 key 端点（Ollama / LM Studio / 任何回环地址上的 OpenAI 兼容服务）给占位 key
+        if (isKeylessProfile(prof)) prof.apiKey = prof.apiKey || 'local';
         else throw new Error('LLM 未配置：缺 baseUrl 或 apiKey（provider=' + prof.id + '）');
       }
       let r;

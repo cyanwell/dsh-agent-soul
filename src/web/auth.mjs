@@ -82,6 +82,8 @@ export const GUARDED = [
   '/api/chat',
   // ★ 2026-12-02：立即同步索引会起子进程写库（状态 /api/index/status 是只读，不设卡）
   '/api/index/sync',
+  // ★ 2026-12-02：首启向导（status 列出本机目录与宿主；complete 写标记文件）
+  '/api/setup',
 ];
 
 export function needsAuth(pathname, method, req) {

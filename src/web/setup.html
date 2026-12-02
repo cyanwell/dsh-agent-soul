@@ -1,0 +1,183 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>agent-soul · 首启向导</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;background:#0C0B0A;color:#F2EADD;font:13px/1.65 "Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif}
+:root{--ink:#F2EADD;--ink2:#CBBFAE;--ink3:#A79A88;--ink4:#8C8172;--amber:#F4C87A;--sage:#96CFA8;--rose:#E88C7A;--line:rgba(203,191,174,.18);--line2:rgba(203,191,174,.09)}
+nav{position:fixed;left:0;right:0;top:0;height:36px;display:flex;align-items:center;gap:2px;padding:0 16px;z-index:9;background:rgba(12,11,10,.92);border-bottom:1px solid var(--line2);font-size:12px;white-space:nowrap;overflow-x:auto}
+nav .brand{color:var(--ink);margin-right:18px;flex:none;letter-spacing:.04em}
+nav .brand i{font-style:normal;color:var(--amber)}
+nav a{color:var(--ink3);text-decoration:none;padding:5px 10px;border-radius:6px;flex:none}
+nav a:hover{color:var(--ink);background:rgba(244,200,122,.08)}
+nav a.on{color:var(--ink);background:rgba(244,200,122,.14)}
+main{max-width:760px;margin:64px 24px 40px}
+h1{font-size:20px;font-weight:400;margin:0 0 6px;letter-spacing:.06em}
+.lead{color:var(--ink3);margin:0 0 18px}
+section{padding:14px 20px;margin-bottom:12px;border-left:2px solid var(--line);background:rgba(244,200,122,.04)}
+section.ok{border-left-color:var(--sage)}section.todo{border-left-color:var(--amber)}
+h2{font-size:15px;font-weight:400;margin:0 0 6px}
+h2 .st{font-size:12px;margin-left:8px}
+.st.ok{color:var(--sage)}.st.todo{color:var(--amber)}.st.off{color:var(--ink4)}
+p{margin:0 0 6px;color:var(--ink2)}
+.muted{color:var(--ink4)}
+button,a.btn{font:inherit;color:var(--ink);background:rgba(244,200,122,.14);border:1px solid var(--line);border-radius:6px;padding:5px 12px;cursor:pointer;text-decoration:none;display:inline-block;margin:4px 6px 0 0}
+label{display:block;margin:4px 0;color:var(--ink2)}
+code{color:var(--amber)}
+table{border-collapse:collapse;width:100%;margin-top:6px}
+td{border-top:1px solid var(--line2);padding:5px 6px;vertical-align:top}
+td.y{color:var(--sage)}td.n{color:var(--rose)}
+#msg{min-height:20px;color:var(--amber)}
+</style></head><body>
+<nav><div class="brand">agent<i>·</i>soul<em style="font-style:normal;font-size:9px;letter-spacing:.2em;color:var(--ink4);margin-left:8px">SETUP</em></div>
+<a href="/?skipSetup=1">星系</a><a href="/settings">设置</a><a href="/pairing">手机配对</a><a href="/setup" class="on">首启向导</a></nav>
+<main>
+  <h1>首启向导</h1>
+  <p class="lead">每一步都显示「现在是什么状态」和「点一下能做什么」。都可以跳过 —— 没配的部分会在下面的能力清单里写明不可用的原因。</p>
+
+  <section id="s-llm"><h2>① 模型 <span class="st" id="llm-st"></span></h2>
+    <p id="llm-txt"></p>
+    <p class="muted">不配模型也能用：记忆检索、索引、账本照常。需要「判断」的功能（换气诊断、宪章审核的模糊层、自己起回合）才需要模型。本地模型（Ollama / LM Studio）不需要 key。</p>
+    <a class="btn" href="/settings">去「设置 → 模型接入」</a>
+  </section>
+
+  <section id="s-idx"><h2>② 检索索引 <span class="st" id="idx-st"></span></h2>
+    <p id="idx-txt"></p>
+    <button id="idx-sync" type="button">立即同步一次</button>
+  </section>
+
+  <section id="s-host"><h2>③ 宿主（DeepSeek Harness）<span class="st" id="host-st"></span></h2>
+    <p id="host-txt"></p>
+    <p class="muted" id="host-help"></p>
+  </section>
+
+  <section id="s-dsh"><h2>④ 同步 DSH 会话（可选）<span class="st" id="dsh-st"></span></h2>
+    <p>把宿主的会话记录同步进来，才能检索到你在 DSH 里说过的话。<b>只有你选了才会读</b>，程序不会自己去找。</p>
+    <div id="dsh-list"></div>
+    <button id="dsh-save" type="button">同步选中的目录</button><button id="dsh-off" type="button">不同步</button>
+    <p class="muted">改了要重启 AgentSoul 才生效。</p>
+  </section>
+
+  <section id="s-mode"><h2>⑤ 运行模式 <span class="st" id="mode-st"></span></h2>
+    <label><input type="radio" name="mode" value="full"> 全部能力（记忆 + 人格 + 账本 + 自主 + 可选的 QQ / 手机）</label>
+    <label><input type="radio" name="mode" value="memory"> 只要记忆（精简：关掉 QQ 机器人、手机通道、自主、事件接入；MCP 只开放检索类工具）</label>
+    <button id="mode-save" type="button">保存模式</button>
+    <p class="muted">改了要重启 AgentSoul 才生效。</p>
+  </section>
+
+  <section id="s-opt"><h2>⑥ 可选功能</h2>
+    <p>手机通道：在 <a href="/pairing" style="color:var(--sage)">手机配对</a> 生成配对码后，手机才能连。QQ 机器人（Aurabot）是单独的扩展包。</p>
+  </section>
+
+  <section><h2>能力清单</h2>
+    <table><tbody id="caps"></tbody></table>
+  </section>
+
+  <p><button id="done" type="button">完成，进入星系</button></p>
+  <p id="msg" aria-live="polite"></p>
+</main>
+<script>
+(function () {
+  var H = window.__SOUL_TOKEN ? { 'X-Soul-Token': window.__SOUL_TOKEN } : {};
+  function $(id) { return document.getElementById(id); }
+  function el(tag, text, cls) { var e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+  function req(method, url, body) {
+    var o = { method: method, headers: Object.assign({}, H), cache: 'no-store' };
+    if (body !== undefined) { o.headers['Content-Type'] = 'application/json'; o.body = JSON.stringify(body); }
+    return fetch(url, o).then(function (r) { return r.json().then(function (j) { return { status: r.status, j: j }; }); });
+  }
+  function mark(sec, stId, ok, text) {
+    $(sec).className = ok === null ? '' : (ok ? 'ok' : 'todo');
+    var s = $(stId); s.textContent = text; s.className = 'st ' + (ok === null ? 'off' : (ok ? 'ok' : 'todo'));
+  }
+  function msg(t) { $('msg').textContent = t || ''; }
+  function saveConfig(patch, okText) {
+    return req('POST', '/api/config', { patch: patch }).then(function (r) {
+      var errs = (r.j && r.j.errors) || [];
+      if (r.status >= 400 || errs.length) msg('没保存：' + (errs.map(function (e) { return e.field + ' ' + e.message; }).join('；') || r.j.error || ('HTTP ' + r.status)));
+      else msg(okText + '（重启 AgentSoul 后生效）');
+      return load();
+    });
+  }
+
+  function renderCaps(c) {
+    var l = c.llm || {};
+    if (l.ready) mark('s-llm', 'llm-st', true, l.keyless ? '本机模型（免 key）' : '已配置');
+    else mark('s-llm', 'llm-st', false, '未配置');
+    $('llm-txt').textContent = '当前：' + (l.provider || '—') + ' · ' + (l.model || '—') + (l.ready ? '' : '（没有可用的 key 或本地端点）');
+    var tb = $('caps'); tb.textContent = '';
+    (c.features || []).forEach(function (f) {
+      var tr = el('tr');
+      tr.appendChild(el('td', f.name));
+      tr.appendChild(el('td', f.available ? '可用' : '不可用', f.available ? 'y' : 'n'));
+      tr.appendChild(el('td', f.available ? '' : (f.why || ''), 'muted'));
+      tb.appendChild(tr);
+    });
+  }
+  function renderIndex(s) {
+    if (!s || s.ok === false) { mark('s-idx', 'idx-st', null, '自动建索引不可用'); $('idx-txt').textContent = (s && s.error) || ''; return; }
+    if (s.running) mark('s-idx', 'idx-st', false, '正在建…');
+    else if (s.dbExists && s.lastExitCode === 0) mark('s-idx', 'idx-st', true, '已就绪');
+    else if (s.dbExists) mark('s-idx', 'idx-st', true, '库已存在');
+    else mark('s-idx', 'idx-st', false, s.enabled ? '还没建（启动后约 15 秒自动建）' : '自动建索引已关');
+    $('idx-txt').textContent = (s.lastSummary ? '上次：' + s.lastSummary : '还没跑过') + (s.lastError ? ' · ' + s.lastError : '');
+  }
+  function renderSetup(s) {
+    if (s.host && s.host.connected) {
+      mark('s-host', 'host-st', true, '已连上');
+      $('host-txt').textContent = s.host.hosts.map(function (h) { return h.host + '（能力：' + (h.caps || []).join(', ') + '）'; }).join('；');
+      $('host-help').textContent = '';
+    } else {
+      mark('s-host', 'host-st', false, '没连上');
+      $('host-txt').textContent = '没有宿主也能用（降级模式：AgentSoul 自己起回合）。要接 DSH：装两个插件并重启 DSH。';
+      $('host-help').textContent = s.plugins && s.plugins.dir
+        ? '插件在：' + s.plugins.dir + ' —— 装法见同目录 README.md（dsh-agent-soul-bridge + dsh-mcp-hub）。'
+        : '这个安装包里没有 plugins/ 目录 —— 请到 GitHub 仓库 plugins/ 下取 dsh-agent-soul-bridge 与 dsh-mcp-hub。';
+    }
+    var list = $('dsh-list'); list.textContent = '';
+    var cands = (s.dsh && s.dsh.candidates) || [];
+    if (!cands.length) list.appendChild(el('p', '没找到 DSH 会话目录。', 'muted'));
+    cands.forEach(function (c) {
+      var lab = el('label');
+      var r = document.createElement('input'); r.type = 'radio'; r.name = 'dsh'; r.value = c.path; r.disabled = !c.exists;
+      // 只勾「已经配置的那一项」—— 没配置过就一项都不预选：读谁的会话要使用者自己点
+      r.checked = Boolean(s.dsh.configured) && c.source === 'config';
+      lab.appendChild(r);
+      lab.appendChild(document.createTextNode(' ' + c.path + '  （' + c.source + (c.exists ? ' · ' + c.sessions + ' 个会话' : ' · 不存在') + '）'));
+      list.appendChild(lab);
+    });
+    if (s.dsh && s.dsh.configured) mark('s-dsh', 'dsh-st', true, '已配置');
+    else mark('s-dsh', 'dsh-st', null, '未同步');
+    var mode = s.mode === 'memory' ? 'memory' : 'full';
+    document.querySelectorAll('input[name=mode]').forEach(function (r) { r.checked = r.value === mode; });
+    mark('s-mode', 'mode-st', true, mode === 'memory' ? '只要记忆' : '全部能力');
+  }
+  function load() {
+    return Promise.all([
+      req('GET', '/api/setup/status').then(function (r) { if (r.status === 200) renderSetup(r.j); else msg('读不到向导状态：' + (r.j.error || r.status)); }),
+      req('GET', '/api/capabilities').then(function (r) { renderCaps(r.j); }),
+      req('GET', '/api/index/status').then(function (r) { renderIndex(r.j); }),
+    ]).catch(function (e) { msg('读取失败：' + e.message); });
+  }
+  $('idx-sync').addEventListener('click', function () {
+    req('POST', '/api/index/sync').then(function (r) { msg(r.j.ok ? '已开始同步' : ('没开始：' + (r.j.reason || r.j.error))); setTimeout(load, 1500); });
+  });
+  $('dsh-save').addEventListener('click', function () {
+    var c = document.querySelector('input[name=dsh]:checked');
+    if (!c) { msg('先选一个存在的目录'); return; }
+    saveConfig({ 'sync.sourceRoot': c.value }, '已设为同步目录');
+  });
+  $('dsh-off').addEventListener('click', function () { saveConfig({ 'sync.sourceRoot': null }, '已改为不同步'); });
+  $('mode-save').addEventListener('click', function () {
+    var m = document.querySelector('input[name=mode]:checked');
+    if (m) saveConfig({ mode: m.value }, '模式已保存');
+  });
+  $('done').addEventListener('click', function () {
+    req('POST', '/api/setup/complete').then(function (r) { if (r.j.ok) location.href = '/?skipSetup=1'; else msg('没标记成功：' + (r.j.error || r.status)); });
+  });
+  load();
+  setInterval(function () { req('GET', '/api/index/status').then(function (r) { renderIndex(r.j); }); }, 4000);
+})();
+</script>
+</body></html>

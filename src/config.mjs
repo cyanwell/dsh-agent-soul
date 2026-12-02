@@ -39,6 +39,30 @@ export const DEV_PATHS = {
   selfMd: process.env.AGENT_SOUL_SELF_MD || LOCAL_DEV_PATHS.selfMd || '',
 };
 
+/**
+ * 运行模式（2026-12-02）：'full'（默认，全部能力）| 'memory'（只要跨会话记忆）。
+ *
+ * ★ 为什么要有：很多人只要「跨会话检索原话」，不要人格 / 账本自主 / QQ / 手机通道。
+ *   memory 模式在**配置层**一次性关掉这些（下面四个开关），而不是让每个模块各自去判断一个新开关 ——
+ *   于是现有的开关判据一处都不用改，关掉的东西和手动关掉完全一样。
+ *   MCP 侧另由 adapters/mcp-tools.mjs 的 toolsForMode() 只开放记忆类工具。
+ * ★ 写错的值（'lite'、'Memory ' 之类）一律按 full —— 不静默关掉别人以为开着的东西。
+ *   环境变量 AGENT_SOUL_MODE 优先于 config.mode。
+ */
+export const MEMORY_MODE_DISABLES = Object.freeze(['aurabot.enabled', 'chat.enabled', 'autonomy.enabled', 'events.ingress.mode']);
+export function applyRunMode(cfg, env = process.env) {
+  const raw = String((env && env.AGENT_SOUL_MODE) || (cfg && cfg.mode) || 'full').trim().toLowerCase();
+  cfg.mode = raw === 'memory' ? 'memory' : 'full';
+  if (cfg.mode === 'memory') {
+    cfg.aurabot = { ...(cfg.aurabot || {}), enabled: false };
+    cfg.chat = { ...(cfg.chat || {}), enabled: false };
+    cfg.autonomy = { ...(cfg.autonomy || {}), enabled: false };
+    const ev = cfg.events || {};
+    cfg.events = { ...ev, ingress: { ...(ev.ingress || {}), mode: 'off' } };
+  }
+  return cfg;
+}
+
 /** 目录存在吗（不问为什么不存在 —— 那是调用方的事）。 */
 export function isDirPath(p) {
   try { return !!p && fs.statSync(p).isDirectory(); } catch { return false; }
@@ -75,6 +99,12 @@ export const DEFAULTS = {
   statusDir: null,
   host: '127.0.0.1',
   port: 7310,
+  // ★ 2026-12-02：运行模式与可选模块开关（设置页「功能模块」一组；默认值与改动前的行为一致）
+  mode: 'full',                    // full | memory（见 applyRunMode）
+  aurabot: { enabled: true },      // false = 不加载 src/aurabot/（QQ 机器人扩展）
+  chat: { enabled: true },         // 手机通道（真正的默认值与校验在 src/chat/mobile.mjs 的 chatSettings）
+  index: { autoSync: true, intervalMin: 10 },   // 自动建索引 / 增量同步（src/organs/index-autosync.mjs）
+  sync: { sourceRoot: null },      // DSH 会话目录（同步来源）；null = 不同步（见 util/sync-root-policy.mjs）
 
   // LLM：默认走 DeepSeek 官方 OpenAI 兼容端点
   // ★ 2026-11-10（1.0.2）：从「一个地址 + 一个明文 key」扩到「协议 + 秘密引用」。
@@ -513,6 +543,7 @@ export function loadConfig(file = path.join(appRoot(), 'config.json')) {
   if (process.env.AGENT_SOUL_MODEL) cfg.llm.model = process.env.AGENT_SOUL_MODEL;
   if (process.env.AGENT_SOUL_PORT) cfg.port = Number(process.env.AGENT_SOUL_PORT);
   if (process.env.AGENT_SOUL_DATA) cfg.dataDir = process.env.AGENT_SOUL_DATA;
+  applyRunMode(cfg);
 
   // ★ 2026-11-07：dataDir / workspace 走相对路径解析，发布版才不会指回开发目录。
   //   config.json 里写 "data" 就落在 appRoot()/data；

@@ -1,0 +1,102 @@
+// 首启向导的后端（2026-12-02 审阅补）
+// ============================================================================
+// ★ 为什么要有：以前的「安装」是一份 900 行 README + 一段要复制给宿主会话的提示词：
+//   手动建索引、去 git 仓库找插件、手填 targetSession、用一个读作者本机 QQ 配置的 start-soul.cmd 启动……
+//   程序自己知道的事（库在不在、宿主连没连、插件在哪、有哪些 DSH 会话目录）不该让人去 README 里找。
+//   /setup 页把这些放在一页里，每一步都给「现在的状态 + 一个按钮」。
+//
+//   GET  /api/setup/status    （主 token）向导需要的全部状态
+//   POST /api/setup/complete  （主 token）标记完成：<dataDir>/setup-state.json
+//   设置项的写入一律走既有的 POST /api/config（字段表与校验只有一份）。
+//
+// ★ 首页跳转只针对**真正的新安装**：没完成过向导、且一个会话都没有。老用户永远不会被拦。
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DEV_PATHS, resolvePath } from '../config.mjs';
+
+export function setupStatePath(dataDir) { return path.join(dataDir || '.', 'setup-state.json'); }
+
+export function readSetupState(dataDir) {
+  try {
+    const j = JSON.parse(fs.readFileSync(setupStatePath(dataDir), 'utf8'));
+    return { completed: Boolean(j && j.completedAt), completedAt: (j && j.completedAt) || null };
+  } catch { return { completed: false, completedAt: null }; }
+}
+
+export function markSetupComplete(dataDir, now = new Date()) {
+  const f = setupStatePath(dataDir);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const tmp = f + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify({ completedAt: now.toISOString() }, null, 2), 'utf8');
+  fs.renameSync(tmp, f);
+  return readSetupState(dataDir);
+}
+
+/** 安装根：发布版的程序根是 <安装根>/app/<版本>；开发时就是仓库根。 */
+export function installRootOf(root) {
+  const parent = path.dirname(root);
+  return path.basename(parent).toLowerCase() === 'app' ? path.dirname(parent) : root;
+}
+
+function countSessionDirs(dir) {
+  try { return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).length; } catch { return null; }
+}
+
+/** DSH 会话目录的候选（只列出来让使用者挑 —— 不自动去读任何一个）。 */
+export function dshSessionCandidates(config, env = process.env, home = os.homedir()) {
+  const out = [];
+  const seen = new Set();
+  const add = (p, source) => {
+    if (!p) return;
+    const abs = path.resolve(String(p));
+    const key = abs.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    const exists = fs.existsSync(abs) && fs.statSync(abs).isDirectory();
+    out.push({ path: abs, source, exists, sessions: exists ? countSessionDirs(abs) : null });
+  };
+  // config 里的相对路径按安装根解析 —— 与 core-entry 用 resolvePath 的口径一致
+  if (config && config.sync && typeof config.sync.sourceRoot === 'string' && config.sync.sourceRoot.trim()) {
+    add(resolvePath(config.sync.sourceRoot.trim()), 'config');
+  }
+  add(DEV_PATHS.sessionRoot, 'dev-paths');
+  if (env && env.DSH_HOME) add(path.join(env.DSH_HOME, 'sessions'), 'DSH_HOME');
+  add(path.join(home, '.dsh', 'sessions'), 'DSH 默认位置');
+  return out;
+}
+
+export function shouldRedirectToSetup({ dataDir, store }) {
+  if (readSetupState(dataDir).completed) return false;
+  try { return !(store && store.list().length > 0); } catch { return false; }
+}
+
+export function handleSetupApi(req, res, p, { config, control, store, root }) {
+  if (p !== '/api/setup/status' && p !== '/api/setup/complete') return false;
+  const send = (code, obj) => {
+    const body = JSON.stringify(obj);
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+    return true;
+  };
+  if (p === '/api/setup/complete') {
+    if (req.method !== 'POST') return send(405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+    return send(200, { ok: true, ...markSetupComplete(config.dataDir) });
+  }
+  if (req.method !== 'GET') return send(405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+  let hosts = [];
+  try { hosts = control && typeof control.snapshot === 'function' ? control.snapshot() : []; } catch { hosts = []; }
+  let v4Sessions = 0;
+  try { v4Sessions = store ? store.list().length : 0; } catch { v4Sessions = 0; }
+  const installRoot = installRootOf(root);
+  const pluginsDir = path.join(installRoot, 'plugins');
+  return send(200, {
+    ok: true,
+    ...readSetupState(config.dataDir),
+    mode: config.mode || 'full',
+    v4Sessions,
+    host: { connected: hosts.length > 0, hosts: hosts.map((h) => ({ host: h.host, caps: h.caps })) },
+    plugins: { dir: fs.existsSync(pluginsDir) ? pluginsDir : null, readme: fs.existsSync(path.join(pluginsDir, 'README.md')) ? path.join(pluginsDir, 'README.md') : null },
+    dsh: { configured: (config.sync && config.sync.sourceRoot) || null, candidates: dshSessionCandidates(config) },
+  });
+}

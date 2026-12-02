@@ -13,7 +13,7 @@
 //       GET  http://127.0.0.1:<port>/mcp   （返回服务信息）
 
 import http from 'node:http';
-import { TOOLS, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
+import { TOOLS, toolsForMode, currentRunMode, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection, MANIFEST_ID } from '../security/write-manifest.mjs';
 
 export function createMcpHttpHandler({ path = '/mcp' } = {}) {
@@ -27,7 +27,7 @@ export function createMcpHttpHandler({ path = '/mcp' } = {}) {
         server: SERVER_INFO.name,
         version: SERVER_INFO.version,
         transport: 'http',
-        tools: TOOLS.map(t => t.name),
+        tools: toolsForMode(currentRunMode()).map(t => t.name),
         // ★ 2026-11-10（G2a）：把**姿态**摆出来，别让人靠试才知道能不能写。
         readonly: readonlyEnabled(),
         writeManifest: MANIFEST_ID,
@@ -75,7 +75,8 @@ export async function handleRpc(msg) {
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
 
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: TOOLS.map(t => ({
+    // ★ 2026-12-02：按运行模式列（mode=memory 只列记忆类工具）—— 与 stdio 腿同一个函数
+    return { jsonrpc: '2.0', id, result: { tools: toolsForMode(currentRunMode()).map(t => ({
       name: t.name, description: t.description, inputSchema: t.inputSchema,
     })) } };
   }
@@ -95,6 +96,10 @@ export async function handleRpc(msg) {
     //   打错一个名字却拿到「只读拒绝」，人会去查只读模式而不是查拼写。
     if (!TOOLS.some((t) => t.name === name)) {
       return { jsonrpc: '2.0', id, error: { code: -32601, message: '没有这个工具: ' + name } };
+    }
+    // ★ 2026-12-02：精简模式没开放的工具（与「拼写错」分开报）
+    if (!toolsForMode(currentRunMode()).some((t) => t.name === name)) {
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: '精简模式（mode=memory）不开放这个工具: ' + name } };
     }
 
     if (readonlyEnabled()) {

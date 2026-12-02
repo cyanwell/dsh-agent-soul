@@ -923,6 +923,29 @@ export const TOOLS = [
   })),
 ];
 
+// ── 运行模式过滤（2026-12-02）────────────────────────────────
+// ★ mode=memory（只要跨会话记忆）时只开放检索 / 回取 / 建索引这一组；
+//   账本写入、自主、清理、宿主指令、换气、人格等一律不出现在 tools/list 里，调用也拒。
+//   为什么在这里统一过滤而不是每个工具里判：stdio（mcp.mjs）与 HTTP（mcp-http.mjs）两条腿
+//   都只问这一个函数 —— 两边列出来的永远是同一份。
+export const MEMORY_MODE_TOOLS = Object.freeze(new Set([
+  'soul_echo_search', 'soul_echo_semantic_search', 'soul_echo_window_search', 'soul_echo_open',
+  'soul_echo_stats', 'soul_echo_graph', 'soul_recall', 'soul_query', 'soul_grep', 'soul_frame',
+  'soul_sessions', 'soul_index', 'soul_health',
+]));
+export function toolsForMode(mode) {
+  return mode === 'memory' ? TOOLS.filter((t) => MEMORY_MODE_TOOLS.has(t.name)) : TOOLS;
+}
+let _runModeCache = null;
+/** 当前运行模式（AGENT_SOUL_MODE > config.mode；读一次缓存 —— 改模式要重启，和别的 restart:true 项一样）。 */
+export function currentRunMode() {
+  if (_runModeCache) return _runModeCache;
+  const env = String(process.env.AGENT_SOUL_MODE || '').trim().toLowerCase();
+  if (env) return (_runModeCache = env === 'memory' ? 'memory' : 'full');
+  try { _runModeCache = loadConfig().mode === 'memory' ? 'memory' : 'full'; } catch { _runModeCache = 'full'; }
+  return _runModeCache;
+}
+
 // ── 账本：选源与动作 ─────────────────────────────────────────
 //
 // ★★ 2026-11-09 修的是一个**静默分叉**：写和读各判各的选源。
@@ -1755,7 +1778,17 @@ export async function callTool(name, args, ctx = {}) {
         //   而不是「传一个会抛错的东西进去」。那会让每条模糊请求都落到 ask。
         try {
           const c = loadConfig();
-          if (!(c.llm && c.llm.apiKey)) return null;
+          // ★ 2026-12-02：本机免 key 端点（Ollama / LM Studio / 回环地址）也算配好了 —— 判据同 LlmClient.ready()
+          const keyless = (() => {
+            try {
+              const b = String((c.llm && c.llm.baseUrl) || '');
+              const id = String((c.llm && c.llm.provider) || '').toLowerCase();
+              if (id === 'ollama' || id === 'lmstudio') return Boolean(b);
+              const h = new URL(b).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+              return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+            } catch { return false; }
+          })();
+          if (!(c.llm && (c.llm.apiKey || keyless))) return null;
           return { chat: async (msgs) => {
             // ★ 2026-11-07 修：导出名是 LlmClient（不是 LLMClient），
             //   而且 chat() 收的是**完整 messages 数组**（openai 形态），不是字符串 + options。

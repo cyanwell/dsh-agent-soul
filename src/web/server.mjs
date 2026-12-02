@@ -57,6 +57,7 @@ import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 //     POST /api/session → 派活（resolve / followup / steer / create），要 token
 //   ★ create 在这个口上开着，但宿主侧本来就回 unsupported —— 不在这一层假装能造会话。
 import { createSessionDispatch } from '../organs/session-dispatch.mjs';
+import { shouldRedirectToSetup } from './setup.mjs';
 
 function json(res, code, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
@@ -350,6 +351,26 @@ const CFG_GROUPS = [
         note: '单次请求最多等多久。超时就按 read-fail 处理（面板写读不到），不拖住整页。' },
       { key: 'integrations.staleMs', label: '过期窗', type: 'int', min: 1000, max: 600000, unit: 'ms', restart: true,
         note: '上次读到的值最多还能顶多久；过了这个窗口就退回 unavailable / unreachable —— 不拿旧数冒充实况。' },
+    ],
+  },
+  // ★ 2026-12-02：运行模式与可选模块。首启向导（/setup）也经由 POST /api/config 写这一组。
+  {
+    id: 'modules', name: '功能模块',
+    note: '要哪些能力。★ 精简模式（memory）只留跨会话记忆：关掉 QQ 机器人、手机通道、自主、事件接入，MCP 只开放记忆类工具。',
+    fields: [
+      { key: 'mode', label: '运行模式', type: 'string', restart: true,
+        pattern: /^(full|memory)$/, patternMessage: '只能是 full（全部能力）或 memory（只要记忆）',
+        note: 'full = 全部能力；memory = 只要跨会话记忆。环境变量 AGENT_SOUL_MODE 会盖过这里。' },
+      { key: 'aurabot.enabled', label: 'QQ 机器人（Aurabot）', type: 'bool', restart: true,
+        note: '关掉 = 不加载 src/aurabot/。没安装 Aurabot 扩展包时这一项开着也没有效果（启动日志会写「未安装」）。' },
+      { key: 'chat.enabled', label: '手机通道', type: 'bool', restart: true,
+        note: '局域网手机聊天页（默认端口 8898）。开着也要先在「手机配对」里配对才能用。' },
+      { key: 'index.autoSync', label: '自动建索引', type: 'bool', restart: true,
+        note: '启动后自动建 / 增量同步检索索引（meta.sqlite）。关掉后要手动跑 node tools/db-sync.mjs。' },
+      { key: 'index.intervalMin', label: '索引同步间隔', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: true,
+        note: '多久增量同步一次 v4 会话。' },
+      { key: 'sync.sourceRoot', label: 'DSH 会话目录', type: 'path', pathKind: 'dir', allowNull: true, restart: true,
+        note: '要把 DSH 的会话同步进来时填它的 sessions 目录（DSH 默认在 %USERPROFILE%\\.dsh\\sessions）。留空 = 不同步 —— 不替使用者去读宿主会话。' },
     ],
   },
 ];
@@ -877,6 +898,12 @@ const PAGE_INJECT = (() => {
       //   WebView2 等不到就 ConnectionAborted —— 用户看到的是「页面加载失败」。
       //   判据：**v4 的正面是它自己那个 LLM 的对话界面；监控台是后台，不该挡在门口。**
       //   所以 / 给对话（shell.html，纯 /api/turn，不碰会话索引），dashboard 挪到 /dashboard。
+      if (req.method === 'GET' && (p === '/' || p === '/index.html')
+        && !/[?&]skipSetup=1\b/.test(req.url || '') && shouldRedirectToSetup({ dataDir: config.dataDir, store })) {
+        // ★ 2026-12-02：真正的新安装（没完成过向导、一个会话都没有）先去向导。老用户永远走不到这里。
+        res.writeHead(302, { Location: '/setup' });
+        return res.end();
+      }
       if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
         /* ★ 2026-11-13（开发者定）：首页 = 星系。
            11-11 那条「首页给对话」的判据仍然成立（对话是正面、监控台是后台），
@@ -984,6 +1011,8 @@ const PAGE_OF = {
         '/settings': 'settings.html',
         // ★ 2026-12-02：手机配对（生成一次性配对码 / 撤销设备）—— 数据走 /api/chat/*（主 token）
         '/pairing': 'pairing.html',
+        // ★ 2026-12-02：首启向导（全新安装时首页会先跳到这里；随时可手动打开）
+        '/setup': 'setup.html',
         '/organs': 'organs.html',
   // ★ 2026-11-18：上下文成分视图（开发者：「要展示上下文具体的内容才行」）
   '/context': 'context.html',

@@ -26,6 +26,8 @@ import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './u
 import { handleManagerProofRequest } from './web/manager-proof-route.mjs';
 import { isChatAdminPath, handleChatAdmin } from './chat/admin-http.mjs';
 import { createIndexAutoSync, handleIndexApi } from './organs/index-autosync.mjs';
+import { capabilityView } from './web/capabilities.mjs';
+import { handleSetupApi } from './web/setup.mjs';
 import { installSyncTimer as installSpanTimer, span as spanSync, spanAsync } from './util/sync-timer.mjs';
 import { installFsWatch } from './util/fs-watch.mjs';
 // ★ B1（2026-11-17）：单实例锁句柄 + 阻塞探针句柄。声明在最前，退出兜底路径也不会踩 TDZ。
@@ -1182,6 +1184,20 @@ server.on('request', (req, res) => {
     if (handleShutdownEndpoint(req, res)) return;
     // ★ 2026-12-02：索引自动同步的状态 / 立即同步（POST 受主 token 保护，见 auth.mjs）
     if (handleIndexApi(req, res, p0, indexAutoSync)) return;
+    // ★ 2026-12-02：首启向导的状态与「完成」标记（主 token，见 auth.mjs 的 /api/setup）
+    if (handleSetupApi(req, res, p0, { config, control, store, root: ROOT })) return;
+    // ★ 2026-12-02：能力清单（只读）—— 没配模型 / 没装扩展时哪些功能可用、为什么
+    if (p0 === '/api/capabilities' && req.method === 'GET') {
+      const body = JSON.stringify(capabilityView({
+        llm, config, root: ROOT,
+        index: indexAutoSync ? indexAutoSync.view() : null,
+        aurabotLoaded: Boolean(aurabot),
+        chatStarted: mobileChat ? Boolean(mobileChat.started) : null,
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
     // ★ 2026-12-02：手机配对的电脑端接口（生成配对码 / 撤销设备）—— 只在 7310 上，受主 token 保护。
     if (isChatAdminPath(p0)) { handleChatAdmin(req, res, p0, { mobileChat, config }); return; }
     // ★ 同一个形状：命中 /api/search 就由它回，不是就往下走。
@@ -1404,7 +1420,9 @@ server.listen(config.port, config.host, () => {
   // ★ 1.0.2：这一行要说清三件事 —— 走哪个协议、发往哪个端点、key 从哪来。
   //   「已配置」三个字不够：协议配错也是一种「配好了但调不通」。
   console.log('  模型     ' + config.llm.model + ' · ' + llm.protocol + ' → ' + llm.endpoint()
-    + (llm.ready() ? '  ✓ key 来自 ' + (config.llm.apiKeySource || 'unknown') : '  ✗ 缺 apiKey'));
+    + (llm.ready()
+      ? (config.llm.apiKey ? '  ✓ key 来自 ' + (config.llm.apiKeySource || 'unknown') : '  ✓ 本机端点（免 key）')
+      : '  ✗ 缺 apiKey（不配模型也能用：记忆检索 / 索引 / 账本照常；需要判断的功能会标明不可用，见 /setup）'));
   // ★ 2026-11-10（G2a）：只在显式只读时多打一行 —— 生产默认输出逐字不变。
   if (readonlyEnabled()) {
     console.log('  只读     ★ 显式只读（AGENT_SOUL_READONLY=1）—— 写面按 manifest 全部拒绝（服务在线，不是离线降级）');

@@ -18,7 +18,7 @@
 // 启动：node src/adapters/mcp.mjs
 // 宿主配置：command=<node 路径>, args=["<RepoRoot>/src/adapters/mcp.mjs"]
 
-import { TOOLS, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
+import { TOOLS, toolsForMode, currentRunMode, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
 import { StdioRouter, isWriteCall, degradedBlock, rejectedBlock, hubDownBlock } from './mcp-proxy.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection } from '../security/write-manifest.mjs';
 
@@ -46,7 +46,8 @@ async function handle(msg) {
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
 
   if (method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: TOOLS.map(t => ({
+    // ★ 2026-12-02：按运行模式列（mode=memory 只列记忆类工具）—— 与 HTTP 腿同一个函数
+    return { jsonrpc: '2.0', id, result: { tools: toolsForMode(currentRunMode()).map(t => ({
       name: t.name, description: t.description, inputSchema: t.inputSchema,
     })) } };
   }
@@ -64,6 +65,10 @@ async function handle(msg) {
     // ★ 拼写错先报拼写错 —— 否则打错名字会显示成「只读拒绝」，人就去查模式了。
     if (!TOOLS.some((t) => t.name === name)) {
       return { jsonrpc: '2.0', id, error: { code: -32601, message: '没有这个工具: ' + name } };
+    }
+    // ★ 2026-12-02：精简模式没开放的工具 —— 有这个工具，但这个模式下不提供（与「拼写错」分开报）
+    if (!toolsForMode(currentRunMode()).some((t) => t.name === name)) {
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: '精简模式（mode=memory）不开放这个工具: ' + name } };
     }
     if (readonlyEnabled()) {
       const c = classifyMcpCall(name, args);
