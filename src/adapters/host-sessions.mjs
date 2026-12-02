@@ -50,7 +50,8 @@ export function listActiveHostSessions (o) {
     ? Date.now() - cfg.activeMinutes * 60 * 1000
     : Date.now() - cfg.activeDays * 24 * 3600 * 1000
   const out = []
-  if (!fs.existsSync(root)) return { root, sessions: [], why: 'sessions 根不存在' }
+  // ★ 没配会话根（root 为 null）时先判空：fs.existsSync(null) 在新版 Node 会报 DEP0187 弃用警告（以后可能直接抛错）
+  if (!root || !fs.existsSync(root)) return { root, sessions: [], why: 'sessions 根不存在' }
 
   let wsDirs = []
   try { wsDirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()) } catch (e) {
