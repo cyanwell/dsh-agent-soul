@@ -970,7 +970,16 @@ const echoLive = createEchoLive({
   intervalSec: echoLiveCfg.intervalSec,
   // ★ 2026-12-02：图记忆库。与主库同目录、独立文件 ——
   //   实测在主库（12 GB 活库，两个常驻写者）上批量写图会一直 database is locked。
-  graphPath: echoLiveCfg.graphPath || path.join(path.dirname(echoLiveCfg.dbPath || indexDbPath(config)), 'echo-graph.db'),
+  // ★ 2026-12-02 修（死路径）：path.dirname('') === '.' —— 若 dbPath 解析成空串，
+  //   图库会静默建到进程 cwd 下（换个启动目录就换一个库，比没有更坏）。
+  //   所以这里**先求出一个明确的库路径**，再取它的目录；求不出来就传空串（= 不补图）。
+  graphPath: echoLiveCfg.graphPath || (function () {
+    const db = echoLiveCfg.dbPath || indexDbPath(config);
+    if (!db || typeof db !== 'string' || db.trim() === '') return '';
+    const dir = path.dirname(db);
+    if (!dir || dir === '.') return '';
+    return path.join(dir, 'echo-graph.db');
+  })(),
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
 

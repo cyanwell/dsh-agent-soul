@@ -440,7 +440,7 @@ data/
 
 ## 更新记录
 
-### 1.2.3 v4（2026-12-02）
+### 1.2.4 v4（2026-12-02）
 
 本版主题：**ECHO 打通** —— 把「跑不完 / 每次检索 13 秒」变成「全量灌完 + 35–332 毫秒」。
 路径不是优化 SQL，而是在倒排索引之上**加了一层图记忆**。
@@ -474,6 +474,17 @@ data/
 | GSAS-II | 332 ms |
 
 对比原全表扫描冷读 13,000 ms，快 40–370 倍。工具入口 `callTool('soul_echo_graph')` 实测 156 ms、ok=true。
+
+
+**死路径审计（2026-12-02 补，发布前自查发现）**
+
+- **图库不存在时工具直接报错** —— soul_echo_graph 原来在 fs.existsSync 判断失败时回 ECHO_GRAPH_MISSING，
+  而 syncGraph 明明能自己建库 —— **这个检查把「还没建」变成了「永远建不了」**。
+  改成：库不存在时照常打开（会建出空文件）、走空图检索（种子照常命中、expanded=0），
+  返回体里带 graphReady=false 说清状态。实测空库自建 18,378 ms / 277,705 节点。
+- **path.dirname('') 退化成 '.'** —— core-entry 里图库路径是 path.join(path.dirname(dbPath), 'echo-graph.db')；
+  一旦 dbPath 解析成空串，图库会**静默建到进程 cwd 下**（换一个启动目录就换一个库，比没有更坏）。
+  改成先求出明确库路径再取目录；求不出来传空串（= 不补图）。
 
 **验证**：`echo-mcp-selftest` **118 / 118**；`echo-graph-selftest` **19 / 19**；`mcp-http-selftest` 9 / 9；`mcp-selftest` 5 通过 / 3 失败（**改前改后完全一致**，环境问题）。全部改动文件 `node --check` 通过。
 
