@@ -99,6 +99,12 @@ node tools/make-dist.mjs --verify   # 构建 + 跑「安装→运行→卸载」
 | `AgentSoul-Setup-<ver>.exe` | 安装器：装到 `%LOCALAPPDATA%\Programs\AgentSoul`，建开始菜单/桌面快捷方式，写**不需要管理员**的卸载项 |
 | `AgentSoul-<ver>-htmlpatch.zip` | 只换界面（22 个 `.html/.css/.js`，约 200 KB）—— 已有安装、只想换皮肤时用 |
 
+> ★ 2026-12-02 补注：现在还会多产出三个 —— `AgentSoul-<ver>-core-portable.zip`（不含 Aurabot 的核心便携包）、
+> `AgentSoul-<ver>-aurabot-addon.zip`（只含 `app/<ver>/src/aurabot/` 的扩展包，解压到核心版安装目录即补上）、
+> `SHA256SUMS-<ver>.txt`（以上全部文件的校验和，第二行写明是否签了名）。配了证书（`AGENT_SOUL_SIGN_THUMBPRINT` 或
+> `AGENT_SOUL_SIGN_PFX`）就签自家二进制与最终 Setup；`--require-signing` 时没配证书直接停。
+> README 的下载表承诺 Release 页上有这些文件 —— 下面 `publish-release.ps1` 的 `-Files` 要把它们一起列上。
+
 ★ **载荷来源是「生产 app/<ver>」**，不是 `dist/AgentSoul/app/` —— 后者是残缺的旧目录。
   所以顺序是：先 `release.mjs` 部署，再 `make-dist.mjs` 打包。
 
@@ -111,6 +117,7 @@ node tools/make-dist.mjs --verify   # 构建 + 跑「安装→运行→卸载」
 tools/publish-release.ps1 -Tag 1.0.78 -NotesFile dist/release-notes-1.0.78.md `
   -Title "AgentSoul v4 1.0.78" `
   -Files @("dist\AgentSoul-Setup-1.0.78.exe","dist\AgentSoul-1.0.78-portable.zip")
+# 2026-12-02 起还要带上：-core-portable.zip、-aurabot-addon.zip、-htmlpatch.zip、SHA256SUMS-<ver>.txt
 ```
 
 ★ `-Replace` 是**先删同名旧附件再传新的**。默认行为是「同名就跳过」——

@@ -30,6 +30,7 @@ import { createIndexAutoSync, handleIndexApi } from './organs/index-autosync.mjs
 import { capabilityView } from './web/capabilities.mjs';
 import { handleSetupApi } from './web/setup.mjs';
 import { resourceView } from './web/resources.mjs';
+import { redactHome } from './util/redact-home.mjs';
 import { installSyncTimer as installSpanTimer, span as spanSync, spanAsync } from './util/sync-timer.mjs';
 import { installFsWatch } from './util/fs-watch.mjs';
 // ★ B1（2026-11-17）：单实例锁句柄 + 阻塞探针句柄。声明在最前，退出兜底路径也不会踩 TDZ。
@@ -1235,7 +1236,7 @@ server.on('request', (req, res) => {
     if (p0 === '/api/resources' && req.method === 'GET') {
       let body;
       try { body = JSON.stringify(resourceView({ config, dbPath: indexDbPath(config) })); }
-      catch (e) { body = JSON.stringify({ ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+      catch (e) { body = JSON.stringify({ ok: false, error: redactHome(String((e && e.message) || e)).slice(0, 200) }); }   // 这个口不要 token：路径里的用户目录换成 ~
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(body) });
       res.end(body);
       return;

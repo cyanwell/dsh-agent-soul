@@ -64,10 +64,12 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing     # 200 且返回页
 
 没有宿主也能跑（降级模式：它自己起回合、有界面、有记忆），只是没有「对话」可接。
 
-要接 DSH：安装目录的 `plugins/` 下有两个插件，装法见 `plugins/README.md`：
+要接 DSH：安装目录的 `plugins/` 下有两个 DSH 插件，装法见 `plugins/README.md`：
 
 - `dsh-agent-soul-bridge` —— 控制通道：连 `ws://127.0.0.1:7310/control`，自报能力、接指令、回执（v4 主动推指令给宿主）
 - `dsh-mcp-hub` —— MCP 服务托管（检索记忆中枢靠它常驻）
+
+（同一目录下还有 `agy-agent-soul-bridge`，是给 Antigravity 宿主用的桥，接 DSH 用不到。）
 
 在 DSH 的 profile `package.json` 的 `dsh.profile.bundles` 里加这两个包名，`pnpm install`，**重启 DSH**（插件不会热加载）。
 之后向导第 ③ 步会显示「已连上」。要在 DSH 面板里点「启动 AgentSoul」，还要在 bridge 的 `cordis.patch.yml` 里写 `agentSoulRoot`（AgentSoul 的安装目录）。
@@ -88,13 +90,17 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing     # 200 且返回页
    判据：GET http://127.0.0.1:7310/api/index/status 的 dbExists=true 且 lastExitCode=0；
    GET http://127.0.0.1:7310/api/search?q=test 不是 503。
 
-③ 配模型（可选）：打开 http://127.0.0.1:7310/settings，「模型接入」里填 API Key 或选本地模型，保存。
-   判据：GET http://127.0.0.1:7310/api/health 的 llmUsable=true（注意不是 llmReady —— 那个只证明配置在）。
+③ 配模型（可选）：打开 http://127.0.0.1:7310/settings，「模型接入」里填 API Key 或选本地模型，保存，重启 agent-soul。
+   判据：先让它真调用一次模型（例如在 agent-soul 界面里对话一句），再看 GET http://127.0.0.1:7310/api/health：
+   llmCalls > 0 且 llmUsable=true。（还没调用过时 llmUsable 也是 true；llmReady 只证明配置在。）
 
-④ 让自主唤醒能找到我（可选）：v4 解析「当前主导是谁」读的是工作区里 02-墨.jsonl（账本）最后一条
-   type=lead 的署名；没有这个文件，就打开 http://127.0.0.1:7310/settings，
-   把「自主」一组的 targetSession 填成我当前会话的 id（形如 session-xxxxxxxx-...）。
-   判据：GET http://127.0.0.1:7310/api/autonomy 的 resolved=true。
+④ 让自主唤醒能找到我（可选）：自主默认是关的 —— 先在 http://127.0.0.1:7310/settings 的「自主」一组打开总开关。
+   之后有两种做法：
+   · 跟随当前主导：v4 读账本里最后一条 type=lead 的署名（优先读记忆库 meta.sqlite 里的账本表，读不到时退回
+     JSONL 账本）。判据：GET http://127.0.0.1:7310/api/autonomy 的 resolved=true，leadSource 是 mo_ledger:live
+     （降级时是 jsonl:last-lead）。
+   · 固定一个会话：把「自主」一组的 targetSession 填成我当前会话的 id（形如 session-xxxxxxxx-...）。
+     判据：GET /api/autonomy 的 targetSession 就是这个 id（固定目标时 resolved 不会变成 true，这是正常的）。
 
 ⑤ 给我一张表：每一项做了什么、怎么验的、验出来什么。失败的那一项写清卡在哪。
 ````
@@ -112,13 +118,14 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing     # 200 且返回页
 【阶段一 · 让 v4 接上（此时两个都开着）】
 ① 装 dsh-agent-soul-bridge 和 dsh-mcp-hub 两个插件，重启 DSH
    判据：GET http://127.0.0.1:7310/api/control 的 hosts 里有 host=dsh
-② 配模型（设置页 → 模型接入），确认 GET /api/health 的 llmUsable=true
-③ 确认 GET /api/autonomy 的 resolved=true（v4 能解析到当前主导）
+② 配模型（设置页 → 模型接入），让它真调用一次后确认 GET /api/health 的 llmCalls > 0 且 llmUsable=true
+③ 要用自主：先在设置页「自主」一组打开总开关，再确认 GET /api/autonomy 的 resolved=true（v4 能解析到当前主导）；
+   不用自主就跳过这一步
 ④ 让 v4 先跑几天，观察记忆能不能检索到（soul_recall / soul_grep 工具，或 GET /api/search?q=<词>）
 
 【阶段二 · 逐项对比，确认 v4 真的接住了】
 对每一项 v3 的能力，在 v4 里找到对应物并实测（每一项都要实测出结果，不能凭「看起来有」就过）：
-  记忆检索（echo）      → soul_recall / soul_grep；ECHO 词条与语义检索 soul_echo_*（要先建，见 docs/ECHO.md）
+  记忆检索（echo）      → soul_recall / soul_grep；ECHO 词条与语义检索 soul_echo_*（要先建，见源码仓库的 docs/ECHO.md）
   换气（thinking guard）→ 三档判据 + /api/huanqi/auto（自动巡视）
   记忆压缩              → soul_compact（索引已与压缩解绑）
   心跳 / 自主            → autonomy（60 秒 tick + 账本兜底）
@@ -130,7 +137,7 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing     # 200 且返回页
   ① dsh-huanqi        —— 先确认 v4 的 /api/huanqi/auto 能扫到我
   ② dsh-soul-pruner   —— 先确认 v4 的 context/purge 能清
   ③ dsh-soul-echo     —— 先确认 v4 能检索到今天的帧
-  ④ dsh-soul-heartbeat—— 先确认 /api/autonomy 的 leadSource 是 ledger:last-lead
+  ④ dsh-soul-heartbeat—— 先确认自主已打开、/api/autonomy 的 resolved=true 且 leadSource 是 mo_ledger:live（降级时 jsonl:last-lead）
 每关一个：从 bundles 里移除 → 重启 → 再验一次 v4 对应功能没坏 → 才关下一个。
 任何一步 v4 的功能坏了，就把它加回 bundles，停下来查原因，不要硬往下走。
 
@@ -145,13 +152,17 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing     # 200 且返回页
 | 配了模型 | 另外还有：换气诊断（找上下文污染点）、宪章审核的模糊判断层、没有宿主时自己起回合、手机 / QQ 的回复 |
 
 - 云端：「设置 → 模型接入」选供应商、填 API Key。key 有三种存法（`config.json` 的 `llm` 段）：
-  `apiKeyRef: "dpapi:<供应商>"`（推荐：Windows DPAPI 加密保存，`config.json` 里不落明文，只有同一 Windows 用户解得开）、
-  `apiKeyRef: "env:<环境变量名>"`（从环境变量读）、或直接写 `apiKey`（明文，不建议）。
+  `apiKeyRef: "dpapi:<供应商 id>"`（推荐：Windows DPAPI 加密保存，`config.json` 里不落明文，只有同一 Windows 用户解得开；
+  id 是小写的英文标识，例如 `dpapi:deepseek-official`）、`apiKeyRef: "env:<环境变量名>"`（从环境变量读）、
+  或直接写 `apiKey`（明文，不建议）。
   支持 OpenAI / Anthropic / Gemini 三种协议和多家预设（DeepSeek、OpenAI、Anthropic、Gemini、OpenRouter、硅基流动、智谱、百炼、Kimi）。
-- 本地（免 key）：Ollama（`http://127.0.0.1:11434/v1`）、LM Studio（`http://127.0.0.1:1234/v1`），或任何跑在本机回环地址上的 OpenAI 兼容服务。
-- 判断「到底能不能用」：`GET /api/health` 看三个字段 —— `llmReady`（配置在、key 解得开）、`llmUsable`（**最近一次真实调用成功**）、
-  `llmLastError`（失败原因）。只看 `llmReady` 会被骗：它不证明账户有钱 —— `llmUsable: false` 且 `llmLastError` 带
-  `402 Insufficient Balance` 就是余额不足。`GET /api/capabilities` 列出每个功能现在能不能用、为什么。
+- 本地（免 key）：Ollama（`http://127.0.0.1:11434/v1`）、LM Studio（`http://127.0.0.1:1234/v1`），或任何跑在本机回环地址上的 OpenAI 兼容服务；
+  Ollama / LM Studio 跑在局域网另一台机器上（私网地址）也算，但协议要选 OpenAI 兼容。
+- 判断「到底能不能用」：`GET /api/health` 看这几个字段 —— `llmReady`（配置在、key 解得开）、`llmUsable`（最近一次调用没失败）、
+  `llmLastError`（失败原因）、`llmCalls`（调用过几次）。★ 还没调用过时 `llmUsable` 也是 `true` ——
+  要确认真能用，先让它调用一次（例如在界面里对话一句），再看 `llmCalls > 0` 且 `llmUsable: true`。
+  只看 `llmReady` 会被骗：它不证明账户有钱 —— `llmUsable: false` 且 `llmLastError` 带 `402 Insufficient Balance` 就是余额不足。
+  `GET /api/capabilities` 列出每个功能现在能不能用、为什么。
 
 ## 精简模式：只要记忆
 
@@ -173,7 +184,8 @@ Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing     # 200 且返回页
 - 配对页可以撤销单台设备或全部设备，立即生效。
 - **残余风险**：手机通道是明文 HTTP。在不可信的 Wi-Fi（公司 / 宿舍 / 咖啡店）上，设备凭证可能被同网段的人截获后冒用 ——
   只在自己信得过的局域网里用，不放心就撤销。只接受用本机地址访问（防 DNS 重绑定）；经反向代理 / 隧道访问时，
-  把那个域名写进 `config.json` 的 `chat.allowedHosts`。
+  把那个域名写进 `config.json` 的 `chat.allowedHosts`（经代理时「同一台设备最多试 5 次」按代理的地址算，所有人共用）。
+- 局域网里的人换几个地址、各猜 5 次，能把当前配对码凑满 30 次作废（猜不中，但能让你配不上）—— 配对页会提示，重新生成即可。
 
 ## QQ（Aurabot 扩展）
 
@@ -181,7 +193,8 @@ QQ 机器人是可选扩展：完整便携包 / 安装包里自带；核心版�
 它通过 OneBot 网关收发消息：网关的 HTTP / WS 端口（例如 3002 / 3003）**由 OneBot 网关提供，不是 AgentSoul 自己监听的** ——
 这两个端口没在听 = 网关没跑，界面里会显示「没连上网关」。
 
-要带上网关的 token 启动时，用 `app\<版本>\bin\start-with-qq.cmd "<网关配置 json 的完整路径>"`
+要带上网关的 token 启动时，**先退出 AgentSoul**（它是单实例：已在运行时再启动只会把旧窗口叫到前面，token 带不进去），
+再用 `app\<版本>\bin\start-with-qq.cmd "<网关配置 json 的完整路径>"` 启动
 （它读 `networks.wsServers[0].accessToken`，只放进本次启动的环境变量 `SOUL_ONEBOT_WS_TOKEN`；读不到 token 程序也照常启动，只是 QQ 连不上）。
 `config.json` 里还要告诉 core 去哪取 token：
 
@@ -189,6 +202,9 @@ QQ 机器人是可选扩展：完整便携包 / 安装包里自带；核心版�
 "events": { "ingress": { "mode": "direct-ws",
   "onebot": { "wsUrl": "ws://127.0.0.1:<网关 WS 端口>", "tokenEnv": "SOUL_ONEBOT_WS_TOKEN" } } }
 ```
+
+Aurabot 自己按它的会话策略处理收到的消息。core 自己的事件账（唤醒 / 台账）另有一个白名单
+`events.ingress.onebot.allow`，默认一个都不收（`{ "all": false, "chats": [], "private": [] }`）—— 要用事件唤醒时再按需加。
 
 平时不接 QQ，直接双击 `AgentSoul.exe` 即可。
 
@@ -207,24 +223,26 @@ QQ 机器人是可选扩展：完整便携包 / 安装包里自带；核心版�
 |---|---|---|
 | 句子窗口向量（常驻内存） | 窗口数 × 约 2 KB（512 维 × 4 字节） | 2026-11-18：21.1 万窗口 ≈ 413 MB |
 | 长文本向量（常驻内存） | 词条数 × 约 2 KB | 2026-11-18：5.5 万 ≈ 107 MB |
-| 向量快照（磁盘，`meta.sqlite` 旁的 `vector-cache/`） | 约等于上面两项之和 | 2026-11-18 ≈ 530 MB；11-27 ≈ 880 MB |
+| 向量快照（磁盘，`meta.sqlite` 旁的 `vector-cache/`） | 约等于上面两项之和 | 2026-11-18 ≈ 530 MB（11-27 时光句子窗口那一份就 ≈ 880 MB） |
 | 图记忆（磁盘，`meta.sqlite` 旁的 `echo-graph.db`） | 每个节点或每条边约 230 字节 | 27.7 万节点 + 27.4 万边 ≈ 121 MB |
-| 检索索引库（磁盘，`meta.sqlite`） | 与会话总量成正比，粗估每个会话数 MB | 2072 个会话 ≈ 12 GB |
+| 检索索引库（磁盘，`meta.sqlite`） | 与会话总量成正比 | 2072 个会话 ≈ 12 GB（作者的库里还存着 ECHO 词条、摘要与两层向量；只建全文索引时会小得多） |
 | 本地向量模型（磁盘，`models/`） | 固定 | ≈ 123 MB |
 
 可调的开关：
 
 | 开关 | 作用 |
 |---|---|
-| `AGENT_SOUL_ECHO_VECTOR_CACHE=off` | 向量矩阵不常驻内存（每次查询临时建、用完释放：省常驻内存，检索变慢，查询那一刻的峰值不变） |
+| `AGENT_SOUL_ECHO_VECTOR_CACHE=off` | 向量矩阵不常驻内存（每次查询临时建，空闲约 2 分钟后释放：省常驻内存，检索变慢，查询那一刻的峰值不变） |
 | `AGENT_SOUL_ECHO_VECTOR_SNAPSHOT=off` | 不写磁盘快照（省约等于常驻大小的磁盘，冷启动变慢） |
 | 运行模式 `memory` | 关掉 QQ / 手机 / 自主 / 事件接入与投递 / 出站 |
 
-可以安全删除（会自动重建）：`vector-cache/`（快照）、`echo-graph.db`（图记忆，下次同步时重建）。
-**不要删**：`data/sessions/`（会话原文，一切的来源）、账本文件。
-`meta.sqlite` 删了能从 v4 会话重建：删掉后在向导里点「立即同步一次」（或 `POST /api/index/sync`），旧游标会自动作废、从头建；
-从 DSH 导入的部分要重新导入。手动跑时要先告诉它安装根在哪，否则会在程序目录里另建一本库：
-在安装根的 PowerShell 里 `$env:AGENT_SOUL_HOME = (Get-Location).Path; .\runtime\node.exe .\app\<版本>\tools\db-sync.mjs`。
+删文件之前**先退出 AgentSoul**（含托盘图标）：运行中库文件是打开着的，Windows 上删不掉。
+- 可以安全删除：`vector-cache/`（快照，下次用到时重建）；`echo-graph.db`（图记忆 —— 开着 echoLive 时下次同步重建；
+  用 `tools/build-echo-graph.mjs` 手动建的，删了要手动再建）。
+- **不要删**：`data/sessions/`（会话原文，一切的来源）、账本文件。
+- `meta.sqlite` 删了能从 v4 会话重建：退出 → 删 → 重新启动，约 15 秒后自动从头建（旧游标会自动作废）；
+  从 DSH 导入的部分要重新导入。手动跑时要先告诉它安装根在哪，否则会在程序目录里另建一本库：
+  在安装根的 PowerShell 里 `$env:AGENT_SOUL_HOME = (Get-Location).Path; .\runtime\node.exe .\app\<版本>\tools\db-sync.mjs`。
 
 ## 界面
 

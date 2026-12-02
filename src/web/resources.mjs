@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { vectorCacheStats } from '../db/echo-vector-cache.mjs';
 import { redactHome } from '../util/redact-home.mjs';
+import { resolvePath } from '../config.mjs';
 
 const MB = (b) => Math.round((b / 1048576) * 10) / 10;
 
@@ -49,14 +50,19 @@ export function dirSizeCached(dir, { now = Date.now(), ttlMs = DIR_TTL_MS } = {}
   return value;
 }
 
-export function resourceView({ config, dbPath }) {
+export function resourceView({ config, dbPath, env = process.env }) {
   const mem = process.memoryUsage();
   const cached = vectorCacheStats();
   const dataDir = config.dataDir;
   const dbBytes = fileSize(dbPath);
   const walBytes = fileSize(dbPath + '-wal');
-  const libDir = path.dirname(dbPath);
-  const graph = path.join(libDir, 'echo-graph.db');
+  // ★ 第二轮复核修：图库与向量快照的位置跟 core 实际用的一致 —— 配了 echoLive.graphPath / SOUL_ECHO_GRAPH /
+  //   echoLive.dbPath 时，以前这里照样按主库目录推算，看到的是 0 或 null。
+  const echo = (config && config.echoLive) || {};
+  const abs = (p) => resolvePath(String(p));   // 相对路径按安装根解析，与 core 一致
+  const echoDb = echo.dbPath ? abs(echo.dbPath) : dbPath;
+  const libDir = path.dirname(echoDb);
+  const graph = env.SOUL_ECHO_GRAPH ? abs(env.SOUL_ECHO_GRAPH) : (echo.graphPath ? abs(echo.graphPath) : path.join(path.dirname(dbPath), 'echo-graph.db'));
   const graphBytes = fileSize(graph);
   return {
     ok: true,
