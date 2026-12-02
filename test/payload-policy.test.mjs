@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { listPayloadFiles, referencedFiles, isTestArtifact, USER_CLI_TOOLS } from '../tools/payload-policy.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { listPayloadFiles, referencedFiles, importedFiles, isTestArtifact, USER_CLI_TOOLS, trackedMatcher } from '../tools/payload-policy.mjs';
 import { signingConfig, signArgs, writeChecksums, signFiles, zipEntryNames, findUserPathsInBinary } from '../tools/dist-sign.mjs';
 
 /** 手写一个最小的「仅存储」zip（不依赖 PowerShell / 第三方库），名字用反斜杠模拟 PS 5.1 的 Compress-Archive。 */
@@ -99,14 +99,54 @@ test('payload whitelist keeps everything the runtime imports or spawns by name',
 
 test('every relative dependency of shipped code is shipped (closure), except package.json and test scripts', () => {
   const missing = [];
+  const importsTests = [];
   for (const rel of LIST) {
     if (!/\.(mjs|cjs|js)$/.test(rel)) continue;
     for (const dep of referencedFiles(ROOT, rel)) {
       if (SET.has(dep) || dep === 'package.json' || isTestArtifact(dep)) continue;
       missing.push(rel + ' -> ' + dep);
     }
+    // ★ 第二轮复核补：按名字提到自检脚本（面板上显示「自检命令」）可以；但**模块引用**测试文件不行 ——
+    //   测试不进包，那样的 import 在用户机器上就是 ERR_MODULE_NOT_FOUND。以前这里一并豁免了。
+    for (const dep of importedFiles(ROOT, rel)) if (isTestArtifact(dep)) importsTests.push(rel + ' -> ' + dep);
   }
   assert.deepEqual(missing, []);
+  assert.deepEqual(importsTests, []);
+});
+
+test('tracked-file membership is case-insensitive on Windows, exact elsewhere', () => {
+  const set = new Set(['src/web/Page.html']);
+  assert.equal(trackedMatcher(set, 'win32')('src/web/page.html'), true);
+  assert.equal(trackedMatcher(set, 'linux')('src/web/page.html'), false);
+  assert.equal(trackedMatcher(set, 'linux')('src/web/Page.html'), true);
+});
+
+test('without a usable git the payload list refuses instead of silently shipping untracked files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-nogit-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'draft.mjs'), 'export const x = 1\n');
+    // 临时目录不是 git 仓库：以前静默退回整树遍历，现在抛错
+    assert.throws(() => listPayloadFiles(dir), (e) => e.code === 'GIT_UNAVAILABLE' || e.code === 'GIT_EMPTY');
+    assert.deepEqual(listPayloadFiles(dir, { trackedOnly: false }), ['src/draft.mjs'], '显式不要求 git 时照旧');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the Antigravity bridge plugin can find src/ in the installed layout (app/<version>/src)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-agy-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'plugins', 'agy-agent-soul-bridge'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'plugins', 'dsh-agent-soul-bridge'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'plugins', 'agy-agent-soul-bridge', 'index.mjs'), path.join(dir, 'plugins', 'agy-agent-soul-bridge', 'index.mjs'));
+    fs.copyFileSync(path.join(ROOT, 'plugins', 'dsh-agent-soul-bridge', 'ws.js'), path.join(dir, 'plugins', 'dsh-agent-soul-bridge', 'ws.js'));
+    fs.mkdirSync(path.join(dir, 'app', '9.9.9', 'src', 'migrate'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'app', 'current.txt'), '9.9.9\n');
+    fs.writeFileSync(path.join(dir, 'app', '9.9.9', 'src', 'migrate', 'antigravity.mjs'),
+      ['defaultAntigravityRoot', 'listAntigravityConversations', 'resolveTranscriptPath', 'readAntigravityTranscript', 'toAgyFrames']
+        .map((n) => 'export function ' + n + '() { return "' + n + '"; }').join('\n') + '\n');
+    // 只 import（不是直接运行，所以不会起监听 / 连控制通道）
+    await import(pathToFileURL(path.join(dir, 'plugins', 'agy-agent-soul-bridge', 'index.mjs')).href);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('signing is opt-in via env only, and a missing password is never passed to signtool', () => {

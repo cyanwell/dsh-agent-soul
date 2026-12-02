@@ -13,15 +13,29 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connectWs } from '../dsh-agent-soul-bridge/ws.js';
-import {
+
+// ★ 2026-12-02 复核修：以前静态 import '../../src/migrate/antigravity.mjs' —— 只在源码树里成立。
+//   安装包里插件在 <安装根>/plugins/，src 在 <安装根>/app/<版本>/src，这个 import 在解析阶段就失败（实测
+//   ERR_MODULE_NOT_FOUND）。现在先找源码树，再按 app/current.txt 找安装包里当前版本的 src。
+async function loadAntigravityModule() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const cands = [path.resolve(here, '../../src/migrate/antigravity.mjs')];
+  try {
+    const ver = fs.readFileSync(path.resolve(here, '../../app/current.txt'), 'utf8').trim();
+    if (ver && !/[\\/]|\.\./.test(ver)) cands.push(path.resolve(here, '../../app', ver, 'src/migrate/antigravity.mjs'));
+  } catch { /* 不是安装包布局 */ }
+  for (const c of cands) if (fs.existsSync(c)) return import(pathToFileURL(c).href);
+  throw new Error('找不到 src/migrate/antigravity.mjs（试过：' + cands.join(' ; ') + '）');
+}
+const {
   defaultAntigravityRoot,
   listAntigravityConversations,
   resolveTranscriptPath,
   readAntigravityTranscript,
   toAgyFrames,
-} from '../../src/migrate/antigravity.mjs';
+} = await loadAntigravityModule();
 
 const VERSION = '0.1.0';
 const TAG = '[agy-bridge]';

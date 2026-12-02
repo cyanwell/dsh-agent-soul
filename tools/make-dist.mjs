@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { isDevelopmentResidualName, isPayloadNote, isTestArtifact, listPayloadFiles } from './payload-policy.mjs';
+import { isDevelopmentResidualName, isPayloadNote, isTestArtifact, listPayloadFiles, gitTrackedSet, trackedMatcher } from './payload-policy.mjs';
 import { signingConfig, signFiles, writeChecksums, zipEntryNames, findUserPathsInBinary } from './dist-sign.mjs';
 import { scanAndSanitizeText, loadLocalPrivacyRules } from '../.githooks/privacy-guard.mjs';
 
@@ -203,17 +203,23 @@ for (const doc of ['README.md', 'CHANGELOG.md']) {
 // ★ 2026-12-02：宿主插件随包走。README 的安装步骤要求装 dsh-agent-soul-bridge / dsh-mcp-hub，
 //   而 1.2.5 的便携包里根本没有 plugins/ —— 使用者只能去 git 仓库自己找。
 //   不带 _verify/（开发期验证脚本与审计记录）、node_modules/、测试与开发残留。
+// ★ 第二轮复核修：插件也只收 **git 跟踪的文件**、不跟符号链接，复制完再过一遍与生产载荷同样的禁入检查 ——
+//   以前是「整树复制 + 黑名单」，工作区 plugins/ 下没提交的 .env / config.local.json / data/ 会照样进包（实测）。
+const TRACKED = (() => { try { return trackedMatcher(gitTrackedSet(DEV)); } catch (e) { die(String(e.message || e)); } })();
 function copyPluginTree(from, to, rel = '') {
   let n = 0;
   for (const e of fs.readdirSync(from, { withFileTypes: true })) {
     const r = rel ? rel + '/' + e.name : e.name;
     if (isDevelopmentResidualName(e.name) || isPayloadNote(r) || isTestArtifact(r)) continue;
+    const abs = path.join(from, e.name);
+    if (fs.lstatSync(abs).isSymbolicLink()) continue;
     if (e.isDirectory()) {
       if (e.name === 'node_modules' || e.name.startsWith('_')) continue;
-      n += copyPluginTree(path.join(from, e.name), path.join(to, e.name), r);
+      n += copyPluginTree(abs, path.join(to, e.name), r);
     } else {
+      if (!TRACKED('plugins/' + r)) continue;
       fs.mkdirSync(to, { recursive: true });
-      fs.copyFileSync(path.join(from, e.name), path.join(to, e.name));
+      fs.copyFileSync(abs, path.join(to, e.name));
       n += 1;
     }
   }
@@ -221,7 +227,9 @@ function copyPluginTree(from, to, rel = '') {
 }
 const PLUGIN_SRC = path.join(DEV, 'plugins');
 if (fs.existsSync(PLUGIN_SRC)) {
-  log('  plugins/ ' + copyPluginTree(PLUGIN_SRC, path.join(STAGE, 'plugins')) + ' 个文件（不含 _verify/ 开发验证）');
+  log('  plugins/ ' + copyPluginTree(PLUGIN_SRC, path.join(STAGE, 'plugins')) + ' 个文件（只收 git 跟踪的；不含 _verify/ 开发验证）');
+  const bad = findForbiddenPayloadEntries(path.join(STAGE, 'plugins'));
+  if (bad.length) die('plugins/ 里有运行时数据 / 凭据 / 开发残留，拒绝打包：' + bad.slice(0, 10).join(', '));
 }
 
 fs.mkdirSync(path.join(STAGE, 'workspace'), { recursive: true });
@@ -239,7 +247,9 @@ for (const sub of ['app', 'plugins']) {
 {
   const rules = loadLocalPrivacyRules();
   const hits = [];
-  for (const doc of ['README.md', 'CHANGELOG.md', 'workspace/README.txt']) {
+  // ★ 第二轮复核补：根目录的 config.json（从 config.release.json 复制、未提交的改动也会进包）一起扫 ——
+  //   临时填进去的 apiKey 或个人路径以前不会被发现。
+  for (const doc of ['README.md', 'CHANGELOG.md', 'workspace/README.txt', 'config.json']) {
     const p = path.join(STAGE, doc);
     if (!fs.existsSync(p)) continue;
     const r = scanAndSanitizeText(doc, fs.readFileSync(p, 'utf8'), rules, {});

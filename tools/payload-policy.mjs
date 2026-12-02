@@ -29,13 +29,47 @@ import { execFileSync } from 'node:child_process';
  */
 export const BUILD_ARTIFACTS = Object.freeze(['bin/agent-soul-kernel.exe']);
 
-/** git 跟踪的文件集合；不是 git 仓库或没有 git 时返回 null（退回按文件系统遍历）。 */
+/** git 可执行文件：PATH 里的 git，或常见安装位置（与 .githooks/privacy-guard.mjs 同一套找法）。 */
+function resolveGitBin() {
+  const cands = [
+    process.env.GIT_BIN,
+    'git',
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Git', 'cmd', 'git.exe'),
+  ].filter(Boolean);
+  for (const c of cands) {
+    if (c === 'git') { try { execFileSync('git', ['--version'], { stdio: 'ignore', windowsHide: true }); return 'git'; } catch {} }
+    else if (fs.existsSync(c)) return c;
+  }
+  return 'git';
+}
+
+/**
+ * git 跟踪的文件集合。
+ * ★ 第二轮复核修：拿不到（不是 git 仓库 / 找不到 git / 仓库因 dubious ownership 读不了）时**抛错**。
+ *   以前返回 null、静默退回「整树遍历」—— 没提交的草稿、实验脚本照样进包，而三个调用方（release / verify / make-dist）
+ *   都不会报。
+ * ★ Windows（core.ignorecase=true）上只改了大小写的重命名，git status 是干净的，但索引里还是旧的大小写：
+ *   成员判断按不区分大小写比（见 isTracked），不然这个文件会被静默剔出载荷。
+ */
 export function gitTrackedSet(devRoot) {
+  let out;
   try {
-    const out = execFileSync('git', ['ls-files', '-z'], { cwd: devRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, windowsHide: true });
-    const set = new Set(out.split('\0').filter(Boolean));
-    return set.size ? set : null;
-  } catch { return null; }
+    out = execFileSync(resolveGitBin(), ['ls-files', '-z'], { cwd: devRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  } catch (e) {
+    const why = String((e && (e.stderr || e.message)) || e).split(/\r?\n/).filter(Boolean)[0] || 'unknown';
+    throw Object.assign(new Error('拿不到 git 跟踪清单（' + why.slice(0, 160) + '）—— 载荷只收 git 跟踪的文件，拿不到清单就不打包'), { code: 'GIT_UNAVAILABLE' });
+  }
+  const set = new Set(out.split('\0').filter(Boolean));
+  if (!set.size) throw Object.assign(new Error('git 跟踪清单是空的：' + devRoot + ' 不是本仓库的根？'), { code: 'GIT_EMPTY' });
+  return set;
+}
+
+/** 成员判断：Windows 上不区分大小写（见 gitTrackedSet 的注释）。 */
+export function trackedMatcher(set, platform = process.platform) {
+  if (platform !== 'win32') return (rel) => set.has(rel);
+  const lower = new Set([...set].map((x) => x.toLowerCase()));
+  return (rel) => set.has(rel) || lower.has(String(rel).toLowerCase());
 }
 
 export function isDevelopmentResidualName(name) {
@@ -84,7 +118,8 @@ export const USER_CLI_TOOLS = Object.freeze([
   'echo-embed.mjs',
   'echo-window-vectorize.mjs',   // 窗口向量（mcp-tools 的 why 点名；core 也按名字拉起）
   'echo-vectorize-production.mjs',
-  'echo-integrity-refresh.mjs',
+  // ★ 第二轮复核：echo-integrity-refresh.mjs 移出 —— 它把根目录固定为 app/<版本>，库与输出都写到 app/<版本>/data，
+  //   在安装版里找不到真正的库（实测 exit 2）；README 与界面也没有让使用者跑它。与上面移出的 5 个同一标准。
   'echo-live-sync.mjs',
   // echo-live.mjs 用 path.join(path.dirname(scriptPath), 'echo-v4-sync.mjs') 拼路径拉起它 ——
   // 这种写法闭包扫描看不到，所以必须留在这张表里（test/payload-policy.test.mjs 的必含清单也核对它）。
@@ -120,8 +155,8 @@ function walkTree(devRoot, top, out) {
   return out;
 }
 
-/** 从一个源文件里取出它引用的本仓库文件（相对路径解析后、且确实存在的）。 */
-export function referencedFiles(devRoot, rel) {
+/** 只看 import / export-from / import() / new URL(…, import.meta.url) 这类**模块引用**（不含按名字拉起的子进程脚本）。 */
+export function importedFiles(devRoot, rel) {
   const abs = path.join(devRoot, rel);
   let text = '';
   try { text = fs.readFileSync(abs, 'utf8'); } catch { return []; }
@@ -139,6 +174,15 @@ export function referencedFiles(devRoot, rel) {
       if (fs.existsSync(target) && fs.statSync(target).isFile()) found.add(r);
     }
   }
+  return [...found];
+}
+
+/** 从一个源文件里取出它引用的本仓库文件（相对路径解析后、且确实存在的）。 */
+export function referencedFiles(devRoot, rel) {
+  const abs = path.join(devRoot, rel);
+  let text = '';
+  try { text = fs.readFileSync(abs, 'utf8'); } catch { return []; }
+  const found = new Set(importedFiles(devRoot, rel));
   TOOLS_BY_NAME.lastIndex = 0;
   let t;
   while ((t = TOOLS_BY_NAME.exec(text)) !== null) {
@@ -153,8 +197,8 @@ export function referencedFiles(devRoot, rel) {
  * 不含 package.json / VERSION.txt —— 那两个由 release.mjs 单独写。
  */
 export function listPayloadFiles(devRoot, { trackedOnly = true } = {}) {
-  const tracked = trackedOnly ? gitTrackedSet(devRoot) : null;
-  const allowed = (rel) => !tracked || tracked.has(rel) || BUILD_ARTIFACTS.includes(rel);
+  const isTracked = trackedOnly ? trackedMatcher(gitTrackedSet(devRoot)) : null;
+  const allowed = (rel) => !isTracked || isTracked(rel) || BUILD_ARTIFACTS.includes(rel);
   const files = new Set();
   for (const top of PAYLOAD_TREES) for (const rel of walkTree(devRoot, top, [])) if (allowed(rel)) files.add(rel);
   const queue = [...files].filter((r) => CODE_EXT.test(r));
