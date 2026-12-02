@@ -440,6 +440,15 @@ data/
 
 ## 更新记录
 
+### 1.4.0 v4（2026-12-02）
+- **下一代双核微内核架构与跨平台联邦协作正式上线**：
+  - **零依赖 ESM 热加载插件微内核（"Everything is a Plugin"）**：新增 `src/kernel/plugin-host.mjs`、`src/kernel/plugins-http.mjs` 与 `src/plugins/index.mjs`，支持零重启 ESM 热重载（HMR）、作用域 `PluginContext` 资源 LIFO 100% 自动回收（零泄漏）、故障隔离自动回退、`<dataDir>/plugins/` 用户热插拔目录与一键脚手架生成，以及 20 代灵魂时光机快照回滚。
+  - **完整原生 Harness &「DSH 反转外置插件」**：新增零依赖原生 MCP Client Hub（`src/harness/mcp-client-hub.mjs`，同时支持 `stdio` 与 `streamable-http` + SSE + 命名空间隔离）、5 大工业级编程工具（`src/harness/coder-tools.mjs`：`patch_file` / `grep_files` / `glob_files` / `read_file_range` / `workspace_status` + `realpathSync` 逃逸防护与敏感文件硬拦截）、多会话并发 `steer` / `abort` / `spawnSubtask` 编排器（`src/harness/session-runtime.mjs`）；并将 DSH 封装为可热卸载外部插件 `dsh-external-harness`（`src/plugins/dsh-harness-plugin.mjs`），DSH 离线自动切 `standby`，AgentSoul 原生 Harness 100% 独立自治。
+  - **双核高独立互备与 3 级安全自愈（Soul ⇄ DSH）**：新增 Soul 侧看护插件 `src/plugins/peer-watchdog-plugin.mjs` 与 DSH 侧零依赖对称看护 `plugins/dsh-agent-soul-bridge/soul-watchdog.mjs`，支持崩溃日志脱敏快照 → 白名单指数退避拉回（10 分钟 3 次熔断）→ 严守 `HOST_MUTATION_POLICY = 'read-only-proposal'` 只读人工审批修复提案 + 0 源码改动原子版本指针回滚（`app/current.txt`）。
+  - **跨平台联邦通信协作总线（Federation Mesh）**：新增 `src/federation/{mesh,http,mcp-tools}.mjs`，汇聚 DSH / Antigravity / Claude Code / Codex / ZCode / 手机端 / Aurabot / 多实例 Soul；支持在线 WS 直推 + 持久化信箱双通道投递、防环路（`maxHops=3`）、强制宪章脱敏闸及 4 个一等公民 MCP 工具（`soul_federation_peers` / `soul_federation_send` / `soul_federation_inbox` / `soul_federation_reply`）。
+  - **Rust 原生双核引擎 `v0.3.0` + DSH 极速反代网关**：新增 `peer_probe.rs`（Tokio 非阻塞回环探针 + SSRF 拦截 + 熔断）与 `turbo_proxy.rs`（零 Electron ~10MB RSS 反向代理：秒开冷启动月曜玻璃守护页 + 64MB 静态资源 LRU 热缓存 + HTTP/1.1 流式反代 + WebSocket 全双工原始透传），`bin/agent-soul-kernel.exe` 带 `--remap-path-prefix` 编译实现 0 路径泄露。
+  - **全新 `/plugins` 工作台 + Live2D 信使蝴蝶联动**：顶栏新增「插件·双核」工作台（`src/web/plugins.html`），四标签整合插件工坊 HMR、原生 Harness & MCP Hub、双核自愈 & Rust 极速代理、可点击 SVG 联邦协作星图；灵境 Live2D 舞台监听跨平台新消息自动触发蓝紫信使蝴蝶爆发与气泡轻语播报。
+
 ### 1.3.0 v4（2026-12-02）
 - **v4 正式可用基座全面重整**：
   - **Rust 原生内核深度重整（`native/agent-soul-kernel` v0.2.0）**：全量切换 `parking_lot` 消除锁中毒 panic；解除 `overview` 读锁同步磁盘 IO 阻塞；`Arc` 零双倍拷贝 + `pending_pushes` 增量合并防丢帧；实现与 JS 一致的中文 2-gram + 英文分词打分与 `SessionMeta` 对齐；`diagnose.rs` 强类型流式解析 + RAII 释放 + 64 条 LRU；Node 端 `SessionStore` 增加 64MB 字节预算淘汰与尾读、`/api/organs` 2 秒单飞行缓存 + 并行 Rust 调度，彻底解决高内存与超时卡顿。
