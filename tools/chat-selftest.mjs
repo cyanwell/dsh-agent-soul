@@ -17,7 +17,8 @@ import { fileURLToPath } from 'node:url';
 import { ROOT } from '../src/config.mjs';
 import { SessionStore } from '../src/session/store.mjs';
 import { FRAME } from '../src/session/frame.mjs';
-import { createMobileServer, tailFrames, lanUrls } from '../src/chat/mobile.mjs';
+import { createMobileServer, startMobileChat, tailFrames, lanUrls } from '../src/chat/mobile.mjs';
+import { createChatPairing } from '../src/chat/pairing.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -31,14 +32,20 @@ function section(t) { lines.push(''); lines.push(t); }
 const tmpRoot = path.join(ROOT, 'data', 'chat-selftest-' + Date.now());
 const store = new SessionStore(tmpRoot);
 
+// ★ 2026-12-02：手机通道默认要配对。配对拿到的 Cookie 放这里，req() 自动带上；
+//   要测「没配对」的行为时传 opts.anon = true。
+let CHAT_COOKIE_HEADER = '';
 function req(port, method, p, opts = {}) {
   const t0 = Date.now();
-  return fetch('http://127.0.0.1:' + port + p, { method, ...opts })
+  const { anon, ...rest } = opts;
+  const headers = { ...(rest.headers || {}) };
+  if (!anon && CHAT_COOKIE_HEADER) headers.Cookie = CHAT_COOKIE_HEADER;
+  return fetch('http://127.0.0.1:' + port + p, { method, ...rest, headers })
     .then(async (r) => {
       const text = await r.text();
       let j = null;
       try { j = JSON.parse(text); } catch { /* html */ }
-      return { status: r.status, json: j, text, ms: Date.now() - t0 };
+      return { status: r.status, json: j, text, ms: Date.now() - t0, setCookie: r.headers.get('set-cookie') || '' };
     })
     .catch((e) => {
       // ★ 失败要带上「哪个请求」。只报一句 "fetch failed" 等于没报 —— 我第一次跑就吃了这个亏。
@@ -75,11 +82,42 @@ async function main() {
       return { text: '', steps: 1 };
     },
   };
-  const server = createMobileServer({ store, loop: fakeLoop, config: { chat: { recentLimit: 20 } } });
+  const pairing = createChatPairing({ dataDir: tmpRoot });
+  const server = createMobileServer({ store, loop: fakeLoop, config: { chat: { recentLimit: 20 } }, pairing });
   await new Promise((res, rej) => { server.once('error', rej); server.listen(0, '0.0.0.0', res); });
   const port = server.address().port;
   is(server.address().address === '0.0.0.0', '绑的是 0.0.0.0 而不是 127.0.0.1', server.address().address + ':' + port);
   ok('局域网入口（这就是要在手机上输的地址）', lanUrls(port)[0] || '（本机没有非回环网卡）');
+
+  section('②b 配对：没配对什么都读不到，配对码换到的是 HttpOnly Cookie');
+  const anonRecent = await req(port, 'GET', '/api/recent?session=' + sid, { anon: true });
+  is(anonRecent.status === 401 && anonRecent.json.error === 'PAIRING_REQUIRED', '没配对读最近消息 → 401', '');
+  const anonSend = await req(port, 'POST', '/api/send?session=' + sid, { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: '没配对发的' }) });
+  is(anonSend.status === 401, '没配对发消息 → 401（agent 不会被叫醒）', '');
+  const anonPage = await req(port, 'GET', '/', { anon: true });
+  is(anonPage.status === 200 && anonPage.text.includes('/api/pair') && !anonPage.text.includes('/api/recent'), '没配对打开首页 → 只有配对页，不含会话接口', '');
+  const anonStatus = await req(port, 'GET', '/api/status', { anon: true });
+  is(anonStatus.json && anonStatus.json.service === 'agent-soul mobile chat' && !anonStatus.json.urls && !anonStatus.json.stats, '没配对的 status 只给 service 标记（自证用），不给地址与统计', '');
+  const code = pairing.newCode().code;
+  const wrong = code === '000000' ? '000001' : '000000';
+  const bad = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: wrong }) });
+  is(bad.status === 403 && bad.json.error === 'CODE_MISMATCH' && !bad.setCookie, '配对码错了 → 403，不发 Cookie', 'attemptsLeft=' + (bad.json && bad.json.attemptsLeft));
+  const good = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, label: 'selftest' }) });
+  is(good.status === 200 && good.json.ok === true && /HttpOnly/i.test(good.setCookie) && /SameSite=Strict/i.test(good.setCookie), '配对码对了 → 200 + HttpOnly/SameSite=Strict Cookie', '');
+  is(!JSON.stringify(good.json).includes(good.setCookie.split(';')[0].split('=')[1]), '凭证不出现在响应体里（只走 Cookie）', '');
+  CHAT_COOKIE_HEADER = good.setCookie.split(';')[0];
+  const reuse = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+  is(reuse.status === 409 && reuse.json.error === 'NO_ACTIVE_CODE', '同一个配对码不能用第二次', '');
+  const onDisk = fs.readFileSync(pairing.file, 'utf8');
+  is(!onDisk.includes(decodeURIComponent(CHAT_COOKIE_HEADER.split('=')[1])), '设备文件里只有哈希，没有凭证明文', '');
+  const code2 = pairing.newCode().code;
+  let burned = null;
+  for (let i = 0; i < 5; i++) {
+    burned = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code2 === '999999' ? '999998' : '999999' }) });
+  }
+  is(burned.json && burned.json.error === 'CODE_BURNED', '连错 5 次 → 配对码作废', '');
+  const afterBurn = await req(port, 'POST', '/api/pair', { anon: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code2 }) });
+  is(afterBurn.status === 409, '作废后连正确的码也不认', '');
 
   section('③ GET /api/recent —— 最近的对话');
   const r1 = await req(port, 'GET', '/api/recent?limit=20&session=' + sid);
@@ -127,7 +165,7 @@ async function main() {
   //   而页面注释里恰好写着「不拼 innerHTML」，于是它自己把自己判成了红的。
   is(!/\.innerHTML\s*=/.test(page.text), '页面没有用 innerHTML 赋值渲染消息（防注入）', '赋值 0 处');
   is(page.text.includes('textContent'), '用的正是 textContent', '');
-  is(page.text.includes('无认证'), '页面上写着「无认证」（不是只在 README 里）', '');
+  is(page.text.includes('已配对') && page.text.includes('撤销'), '页面上写着「已配对」和怎么撤销（不是只在 README 里）', '');
 
   section('⑦ 安全面 —— 该拒的都拒了');
   const p410a = await req(port, 'POST', '/api/upload', { headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -149,7 +187,7 @@ async function main() {
   const empty = await req(port, 'POST', '/api/send?session=' + sid, { headers: { 'Content-Type': 'application/json' }, body: '{"text":"   "}' });
   is(empty.status === 400 && empty.json.error === 'EMPTY_TEXT', '空消息 → 400', '');
   const st = await req(port, 'GET', '/api/status');
-  is(st.json && st.json.auth && st.json.auth.enabled === false, 'status 里明说「没有认证」', '');
+  is(st.json && st.json.auth && st.json.auth.mode === 'pairing' && st.json.auth.paired === true, 'status 里明说「配对模式、本设备已配对」', '');
   is(!JSON.stringify(st.json).includes('apiKey') && !JSON.stringify(st.json).includes('sk-'), 'status 里没有任何 key 字段或 sk- 值', '');
   is(Array.isArray(st.json.notProvided) && st.json.notProvided.length >= 4, 'status 里列了「不提供什么」', 'notProvided=' + st.json.notProvided.length + ' 项');
   is(typeof st.json.howToDisable === 'string' && st.json.howToDisable.includes('AGENT_SOUL_CHAT'), 'status 里给了关掉的两种办法', '');
@@ -165,7 +203,8 @@ async function main() {
   section('⑨ 没有会话时不许假装成功');
   const emptyDir = path.join(tmpRoot, 'empty-store');
   const store2 = new SessionStore(emptyDir);
-  const server2 = createMobileServer({ store: store2, loop: fakeLoop, config: {} });
+  // ★ 下面两个辅助服务绑 127.0.0.1：正是唯一允许 chat.auth=off 的情形
+  const server2 = createMobileServer({ store: store2, loop: fakeLoop, config: { chat: { auth: 'off' } } });
   await new Promise((res) => server2.listen(0, '127.0.0.1', res));
   const p2 = server2.address().port;
   const noSess = await req(p2, 'GET', '/api/recent');
@@ -176,12 +215,25 @@ async function main() {
   store2.closeAll();
 
   section('⑩ 没有 loop 时也不许假装投进去了');
-  const server3 = createMobileServer({ store, loop: null, config: {} });
+  const server3 = createMobileServer({ store, loop: null, config: { chat: { auth: 'off' } } });
   await new Promise((res) => server3.listen(0, '127.0.0.1', res));
   const p3 = server3.address().port;
   const noLoop = await req(p3, 'POST', '/api/send?session=' + sid, { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: '没有 loop 的一发' }) });
   is(noLoop.status === 200 && noLoop.json.stored === true && noLoop.json.turned === false, 'stored=true 但 turned=false（存了，但没跑）', noLoop.json.hint || '');
   await new Promise((res) => server3.close(res));
+
+  section('⑪ 撤销与 fail-closed');
+  const revoked = pairing.revokeAll();
+  const afterRevoke = await req(port, 'GET', '/api/recent?session=' + sid);
+  is(revoked >= 1 && afterRevoke.status === 401, '撤销全部设备后，原 Cookie 立即失效', 'revoked=' + revoked);
+  const lanNoAuth = await startMobileChat({ store, loop: null, config: { dataDir: tmpRoot, chat: { enabled: true, auth: 'off', host: '0.0.0.0', port: 1 } } });
+  is(lanNoAuth.started === false && lanNoAuth.reason === 'AUTH_OFF_ON_LAN', '绑 0.0.0.0 又关认证 → 拒绝启动', lanNoAuth.hint || '');
+  const noPairingObj = createMobileServer({ store, loop: null, config: {} });
+  await new Promise((res) => noPairingObj.listen(0, '127.0.0.1', res));
+  const p4 = noPairingObj.address().port;
+  const noPair = await req(p4, 'GET', '/api/recent?session=' + sid, { anon: true });
+  is(noPair.status === 401, '没接上配对模块 ≠ 放行（默认 auth=pairing 时一律 401）', '');
+  await new Promise((res) => noPairingObj.close(res));
 
   lines.push('');
   lines.push('  ' + '─'.repeat(60));

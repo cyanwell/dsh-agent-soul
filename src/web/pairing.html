@@ -1,0 +1,97 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>agent-soul · 手机配对</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;background:#0C0B0A;color:#F2EADD;
+  font:13px/1.6 "Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif}
+:root{--ink:#F2EADD;--ink2:#CBBFAE;--ink3:#A79A88;--ink4:#8C8172;--amber:#F4C87A;
+  --sage:#96CFA8;--clay:#E6A05F;--rose:#E88C7A;--line:rgba(203,191,174,.18);--line2:rgba(203,191,174,.09)}
+nav{position:fixed;left:0;right:0;top:0;height:36px;display:flex;align-items:center;gap:2px;
+  padding:0 16px;z-index:9;background:rgba(12,11,10,.92);border-bottom:1px solid var(--line2);
+  font-size:12px;white-space:nowrap;overflow-x:auto}
+nav .brand{color:var(--ink);margin-right:18px;flex:none;letter-spacing:.04em}
+nav .brand i{font-style:normal;color:var(--amber)}
+nav a{display:flex;align-items:center;gap:6px;color:var(--ink3);text-decoration:none;padding:5px 10px;border-radius:6px;flex:none}
+nav a:hover{color:var(--ink);background:rgba(244,200,122,.08)}
+nav a.on{color:var(--ink);background:rgba(244,200,122,.14)}
+main{max-width:680px;margin:72px 24px 32px}
+section{padding:18px 22px;margin-bottom:16px;border-left:2px solid var(--amber);background:rgba(244,200,122,.06)}
+h1{font-size:19px;font-weight:400;margin:0 0 12px;letter-spacing:.06em}
+h2{font-size:15px;font-weight:400;margin:0 0 8px;color:var(--amber)}
+p{margin:0 0 8px;color:var(--ink2)}
+.code{font:600 44px/1.2 Consolas,"Cascadia Mono",monospace;letter-spacing:14px;color:var(--sage);margin:8px 0}
+.muted{color:var(--ink4)}
+button{font:inherit;color:var(--ink);background:rgba(244,200,122,.14);border:1px solid var(--line);border-radius:6px;padding:6px 14px;cursor:pointer}
+button.danger{background:rgba(232,140,122,.12);color:var(--rose)}
+ul{margin:6px 0 0;padding-left:18px;color:var(--ink2)}
+code{color:var(--amber)}
+#err{color:var(--rose);min-height:18px}
+</style></head><body>
+<nav><div class="brand">agent<i>·</i>soul<em style="font-style:normal;font-size:9px;letter-spacing:.2em;color:var(--ink4);margin-left:8px">PAIRING</em></div>
+<a href="/"><b></b>星系</a><a href="/settings"><b></b>设置</a><a href="/pairing" class="on"><b></b>手机配对</a></nav>
+<main>
+  <h1>手机配对</h1>
+  <section>
+    <h2>手机通道</h2>
+    <p id="state" class="muted">读取中…</p>
+    <ul id="urls"></ul>
+  </section>
+  <section>
+    <h2>生成配对码</h2>
+    <p>手机连同一个局域网，打开上面的地址，输入这里生成的 6 位数字。配对码 <b>10 分钟</b>内有效、<b>只能用一次</b>，输错 5 次作废。</p>
+    <button id="gen" type="button">生成配对码</button>
+    <div class="code" id="code" aria-live="polite"></div>
+    <p class="muted" id="exp"></p>
+  </section>
+  <section>
+    <h2>已配对设备</h2>
+    <ul id="devs"></ul>
+    <p style="margin-top:10px"><button id="revoke" class="danger" type="button">撤销全部设备</button></p>
+    <p class="muted">撤销后这些手机要重新配对。设备凭证只以哈希存在 <code>&lt;数据目录&gt;/chat-devices.json</code>，配置文件里没有任何秘密。</p>
+  </section>
+  <p id="err"></p>
+</main>
+<script>
+(function () {
+  var H = window.__SOUL_TOKEN ? { 'X-Soul-Token': window.__SOUL_TOKEN } : {};
+  function $(id) { return document.getElementById(id); }
+  function li(text) { var e = document.createElement('li'); e.textContent = text; return e; }
+  function call(method, url) {
+    return fetch(url, { method: method, headers: H, cache: 'no-store' }).then(function (r) {
+      return r.json().then(function (j) { if (!r.ok && !j.ok) throw new Error(j.hint || j.error || ('HTTP ' + r.status)); return j; });
+    });
+  }
+  function render(s) {
+    $('state').textContent = s.started
+      ? '运行中 · 端口 ' + s.port + ' · 认证：' + (s.auth === 'off' ? '已关（仅回环地址）' : '配对')
+      : '没有运行：' + (s.hint || s.reason || '');
+    var u = $('urls'); u.textContent = '';
+    (s.urls || []).forEach(function (x) { u.appendChild(li(x)); });
+    if (s.started && !(s.urls || []).length) u.appendChild(li('（本机没有非回环网卡 —— 手机连不上）'));
+    var d = $('devs'); d.textContent = '';
+    (s.devices || []).forEach(function (x) { d.appendChild(li(x.label + ' · 配对于 ' + x.createdAt.slice(0, 16).replace('T', ' ') + (x.lastSeenAt ? ' · 最近 ' + x.lastSeenAt.slice(11, 16) : ''))); });
+    if (!(s.devices || []).length) d.appendChild(li('（没有）'));
+    $('gen').disabled = !s.started || s.auth === 'off';
+    $('revoke').disabled = !s.started || s.auth === 'off' || !(s.devices || []).length;
+  }
+  function refresh() { return call('GET', '/api/chat/status').then(render).catch(function (e) { $('err').textContent = e.message; }); }
+  $('gen').addEventListener('click', function () {
+    $('err').textContent = '';
+    call('POST', '/api/chat/pair-code').then(function (c) {
+      $('code').textContent = c.code;
+      $('exp').textContent = '有效期到 ' + new Date(c.expiresAt).toLocaleTimeString() + '（单次使用）';
+      refresh();
+    }).catch(function (e) { $('err').textContent = e.message; });
+  });
+  $('revoke').addEventListener('click', function () {
+    if (!confirm('撤销全部已配对的手机？它们需要重新配对。')) return;
+    call('POST', '/api/chat/revoke').then(function () { $('code').textContent = ''; $('exp').textContent = ''; refresh(); })
+      .catch(function (e) { $('err').textContent = e.message; });
+  });
+  refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body></html>

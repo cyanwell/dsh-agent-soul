@@ -24,6 +24,7 @@ import { installParentWatchdog } from './util/parent-watchdog.mjs';
 import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
 import { handleManagerProofRequest } from './web/manager-proof-route.mjs';
+import { isChatAdminPath, handleChatAdmin } from './chat/admin-http.mjs';
 import { installSyncTimer as installSpanTimer, span as spanSync, spanAsync } from './util/sync-timer.mjs';
 import { installFsWatch } from './util/fs-watch.mjs';
 // ★ B1（2026-11-17）：单实例锁句柄 + 阻塞探针句柄。声明在最前，退出兜底路径也不会踩 TDZ。
@@ -1270,6 +1271,8 @@ server.on('request', (req, res) => {
     try { p0 = new URL(req.url, 'http://x').pathname } catch { p0 = '' }
     if (outerAuthGate(req, res, p0)) return;
     if (handleShutdownEndpoint(req, res)) return;
+    // ★ 2026-12-02：手机配对的电脑端接口（生成配对码 / 撤销设备）—— 只在 7310 上，受主 token 保护。
+    if (isChatAdminPath(p0)) { handleChatAdmin(req, res, p0, { mobileChat, config }); return; }
     // ★ 同一个形状：命中 /api/search 就由它回，不是就往下走。
     //   库路径固定为 <dataDir>/meta.sqlite —— 那个库由 tools/db-sync.mjs 建。
     // ★ 2026-11-12：库挪到统一记忆库（00-记忆库），路径从配置读，不写死 dataDir。
@@ -1611,13 +1614,16 @@ server.listen(config.port, config.host, () => {
   if (watchdog.active) console.log('  看门狗  已装（父进程退出时我会跟着退）');
 
   // ★ 手机通道：**第二个监听**，绑 0.0.0.0（主 server 绑 127.0.0.1，手机连不上）。
-  //   单独一个端口、不带认证 —— 所以它只读最近的对话 + 能发消息，
-  //   **不给文件访问、不给命令执行**。关掉它：config.chat.enabled = false。
+  //   单独一个端口；只读最近的对话 + 能发消息，**不给文件访问、不给命令执行**。
+  //   ★ 2026-12-02：默认要配对（src/chat/pairing.mjs）—— 配对码在本页「设置 → 手机配对」（/pairing）生成。
+  //   关掉它：config.chat.enabled = false。
   import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({ store, loop, config, log: console.log }))
     .then((r) => {
-      mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）
-      if (r && r.started) console.log('  手机    http://' + (r.urls && r.urls[0] || ('0.0.0.0:' + r.settings.port)) + '  ← 同一局域网可开');
-      else if (r && r.reason) console.log('  手机    ' + r.reason + '（' + (r.hint || '') + '）');
+      mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）；/api/chat/* 也读它
+      if (r && r.started) {
+        console.log('  手机    ' + ((r.urls && r.urls[0]) || ('http://0.0.0.0:' + r.settings.port + '/')) + '  ← 同一局域网可开'
+          + (r.pairing ? '（需配对：设置 → 手机配对）' : ''));
+      } else if (r && r.reason) console.log('  手机    ' + r.reason + '（' + (r.hint || '') + '）');
     })
     .catch((e) => console.log('  手机    没起来（不影响主服务）：' + (e && e.message)));
   if (!llm.ready()) {

@@ -78,6 +78,8 @@ export const GUARDED = [
   '/mcp',
   // Waker reads are public read-only; only the charter/decision mutation requires the token.
   '/api/waker/decide',
+  // ★ 2026-12-02：手机配对管理（生成配对码 = 授权一台新设备；连 status 也要 token —— 它列出局域网地址与设备）
+  '/api/chat',
 ];
 
 export function needsAuth(pathname, method, req) {

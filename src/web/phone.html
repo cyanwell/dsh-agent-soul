@@ -121,10 +121,11 @@
 
 <div class="warn">
   <details>
-    <summary>· 无认证 · 同一 WiFi 里任何设备都能打开这一页 · 点开看它做什么</summary>
+    <summary>· 已配对 · 只有配对过的设备能看到这一页 · 点开看它做什么</summary>
     <div class="more">
       只做两件事：<b>读最近的消息</b>、<b>发一条消息</b>。发出去会叫醒 agent（agent 有它自己的工具）。<br>
       不做：文件读写、上传、下载、命令执行、语音、改配置、列会话。<br>
+      撤销这台手机：电脑上 <code>设置 → 手机配对 → 撤销全部设备</code>。<br>
       关掉：<code>config.json → "chat": { "enabled": false }</code>，或环境变量 <code>AGENT_SOUL_CHAT=off</code>，重启。
     </div>
   </details>

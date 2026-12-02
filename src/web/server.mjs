@@ -982,6 +982,8 @@ const PAGE_OF = {
   //   理由：/params 是只读看生效值，/settings 是可编辑 —— 而设置的输入框本来就显示当前值，
   //   两页可以合成一页。params 独有的四个统计数（总数/改动/环境变量/重启）已搬进 settings 顶部。
         '/settings': 'settings.html',
+        // ★ 2026-12-02：手机配对（生成一次性配对码 / 撤销设备）—— 数据走 /api/chat/*（主 token）
+        '/pairing': 'pairing.html',
         '/organs': 'organs.html',
   // ★ 2026-11-18：上下文成分视图（开发者：「要展示上下文具体的内容才行」）
   '/context': 'context.html',
