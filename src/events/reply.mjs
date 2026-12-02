@@ -198,9 +198,11 @@ export function createReplyReader(opts = {}) {
 
 /**
  * @param {object} opts
- * @param {object} opts.control   ControlHub（必需）
- * @param {number} [opts.maxFrames]  一次最多读多少帧（默认 4000，超了抛错不截断）
- * @param {number} [opts.pageSize]   分页大小（默认 800）
+ * @param {object} opts.control        ControlHub（必需）
+ * @param {number} [opts.tailFrames]   从会话末尾向前读取的最大帧数（未传时回落旧字段 maxFrames，再缺省为 8000；
+ *                                     8000 是未配置场景的向后兼容安全上限，宿主侧上限 20000；
+ *                                     events/index.mjs 生产默认传 1000，兼顾判回复所需窗口与解压延迟）
+ * @param {number} [opts.maxFrames]    旧字段兼容：仅在未传 tailFrames 时作为回落值
  * @param {Function} [opts.log]
  */
 export function createReplyReaderViaBridge(opts = {}) {
@@ -209,8 +211,10 @@ export function createReplyReaderViaBridge(opts = {}) {
     throw new Error('createReplyReaderViaBridge 需要 control（control hub 实例）—— 没有它读不到任何东西')
   }
   // Reply polling only needs the newest complete turn; avoid reading an ever-growing session.
-  // Host caps tailFrames at 20,000. If it reports truncation, fail closed.
-  const requestedTailFrames = Number(opts.tailFrames)
+  // Host caps tailFrames at 20,000. Default 8,000 preserves backwards-compatible standalone headroom
+  // while events/index.mjs passes config.events.reply.tailFrames (default 1,000).
+  const rawTailFrames = opts.tailFrames != null ? opts.tailFrames : opts.maxFrames
+  const requestedTailFrames = Number(rawTailFrames)
   const tailFrames = Number.isFinite(requestedTailFrames) && requestedTailFrames > 0 ? Math.min(requestedTailFrames, 20000) : 8000
   const log = typeof opts.log === 'function' ? opts.log : () => {}
   const counters = { reads: 0, ok: 0, failed: 0, lastAt: null, lastError: null }

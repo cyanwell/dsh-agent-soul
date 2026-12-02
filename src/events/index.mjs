@@ -119,7 +119,10 @@ export function createEventsIngress (opts = {}) {
   const charter = typeof opts.charter === 'function' ? opts.charter : null
   const onBlocked = typeof opts.onBlocked === 'function' ? opts.onBlocked : null
   const onAurabotEvent = typeof opts.onAurabotEvent === 'function' ? opts.onAurabotEvent : null
-  const wakeDeliveryBlockedReason = String(opts.wakeDeliveryBlockedReason || '')
+  // 支持字符串或动态函数：当内置 Aurabot 被显式关闭或挂载失败时，可实时解除事件投递拦截
+  const blockedReasonOf = typeof opts.wakeDeliveryBlockedReason === 'function'
+    ? () => { try { return String(opts.wakeDeliveryBlockedReason() || '') } catch { return '' } }
+    : (() => { const s = String(opts.wakeDeliveryBlockedReason || ''); return () => s })()
 
   const resolved = normalizeIngressConfig(config)
   const dir = eventsDirOf(config)
@@ -310,6 +313,9 @@ export function createEventsIngress (opts = {}) {
             control,
             maxFrames: _replyCfg.maxFrames,
             pageSize: _replyCfg.pageSize,
+            tailFrames: Number(_replyCfg.tailFrames) > 0
+              ? Number(_replyCfg.tailFrames)
+              : (Number(_replyCfg.maxFrames) > 0 ? Number(_replyCfg.maxFrames) : 1000),
             log: (m) => log('[reply] ' + m),
           })
           log('[reply] 读取器：bridge（v4 不读 DSH 会话目录）')
@@ -381,8 +387,8 @@ export function createEventsIngress (opts = {}) {
 
     deliverer = createWakeDeliverer({
       dispatch: opts.dispatch || null,
-      enabled: () => !wakeDeliveryBlockedReason && Boolean(config.events && config.events.wake && config.events.wake.deliver),
-      disabledReason: wakeDeliveryBlockedReason,
+      enabled: () => !blockedReasonOf() && Boolean(config.events && config.events.wake && config.events.wake.deliver),
+      disabledReason: blockedReasonOf,
       responder,
       // ★ 投递成功 = 她开口了 → 记进 engage（noteReply + joinTopic）。
       engage,

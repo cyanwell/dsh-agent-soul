@@ -109,9 +109,9 @@ export function createBridgeSessionController (control, opts = {}) {
    * ★ 顺序：上下文（身份/规则/印象）→ memory hint（「你记得这些事…」）→ 正文。
    *   前两块都是模块加的，正文才是人说的话。
    */
-  function withContext (blocks) {
+  function withContext (blocks, sessionId) {
     let ctxText = ''
-    try { ctxText = typeof opts.renderContext === 'function' ? String(opts.renderContext() || '') : '' } catch (e) { ctxText = '' }
+    try { ctxText = typeof opts.renderContext === 'function' ? String(opts.renderContext(sessionId) || '') : '' } catch (e) { ctxText = '' }
     if (!ctxText.trim()) return blocks
     return [{ type: 'text', text: ctxText }, ...blocks]
   }
@@ -168,7 +168,8 @@ export function createBridgeSessionController (control, opts = {}) {
         systemPrompt: {
           context: (spec) => {
             try {
-              const off = typeof opts.registerPromptContext === 'function' ? opts.registerPromptContext(spec) : null
+              const scoped = (spec && typeof spec === 'object') ? { sessionId: id, ...spec } : { sessionId: id }
+              const off = typeof opts.registerPromptContext === 'function' ? opts.registerPromptContext(scoped) : null
               return typeof off === 'function' ? off : () => {}
             } catch (e) { return () => {} }
           },
@@ -177,12 +178,12 @@ export function createBridgeSessionController (control, opts = {}) {
       async followup (payload) {
         const blocks = toBlocks(payload)
         if (!blocks.length) throw new Error('followup 内容为空（text 或 content 块数组都没有）')
-        return call(control, 'followup', Object.assign(ref(), { content: withContext(blocks) }), timeoutMs)
+        return call(control, 'followup', Object.assign(ref(), { content: withContext(blocks, id) }), timeoutMs)
       },
       async steer (payload) {
         const blocks = toBlocks(payload)
         if (!blocks.length) throw new Error('steer 内容为空')
-        return call(control, 'steer', Object.assign(ref(), { content: withContext(blocks) }), timeoutMs)
+        return call(control, 'steer', Object.assign(ref(), { content: withContext(blocks, id) }), timeoutMs)
       },
     }
   }
@@ -269,6 +270,35 @@ export function createBridgeSessionController (control, opts = {}) {
     return removed
   }
 
+  /**
+   * 仅保留宿主仍存活的会话句柄，清掉其余失效缓存。
+   * ★ 注意：liveSessionIds 为合法空数组 [] 时（例如宿主刚重启、尚无活 agent）
+   *   必须清空全部缓存，绝不能因 !keep.size 提前返回。
+   * @param {string[]} liveSessionIds
+   * @returns {number} 删掉的失效句柄条数
+   */
+  function retainOnly (liveSessionIds) {
+    if (!Array.isArray(liveSessionIds)) return 0
+    const keep = new Set()
+    for (const raw of liveSessionIds) {
+      const s = String(raw || '').trim()
+      if (!s) continue
+      keep.add(s)
+      if (s.startsWith('session-')) keep.add(s.slice('session-'.length))
+    }
+    let removed = 0
+    for (const [sid, rec] of [...handles]) {
+      const normSid = sid.startsWith('session-') ? sid.slice('session-'.length) : sid
+      const handleId = String((rec && rec.handleId) || '').trim()
+      if (!keep.has(sid) && !keep.has(normSid) && (!handleId || !keep.has(handleId))) {
+        handles.delete(sid)
+        removed += 1
+      }
+    }
+    log('宿主活 agent 清单：' + keep.size + ' 个会话' + (removed ? ' —— 清掉 ' + removed + ' 个失效句柄，下一条消息会重新 attach' : '，手里的句柄都在清单里'))
+    return removed
+  }
+
   /** 收尾：把登记的句柄都还给宿主。★ 失败逐条记日志，不静默（静默 = 谁的句柄没还回去都不知道）。 */
   async function detachAll () {
     const items = [...handles]
@@ -321,6 +351,8 @@ export function createBridgeSessionController (control, opts = {}) {
     attach,
     /** 句柄失效（来自 handle/revoked push，或调用方自己知道它死了）。 */
     revoke,
+    /** 宿主活会话清单同步（来自 host/state push）：空数组清空全部缓存。 */
+    retainOnly,
     /** sessionId → 活句柄的**同步**门面（给 ctx.services.agents）。 */
     agents: {
       get (id) {
@@ -328,13 +360,18 @@ export function createBridgeSessionController (control, opts = {}) {
         if (!raw) return undefined
         const sid = raw.startsWith('session-') ? raw.slice('session-'.length) : raw
         const hit = handles.get(sid) || handles.get(raw)
-        return hit ? hit.agent : undefined
+        if (!hit) return undefined
+        if (Date.now() - hit.at >= revalidateMs) return undefined
+        return hit.agent
       },
       roots () { return [...handles.keys()] },
       /** 面板用：只报 id/handleId/时间，不交出 agent 对象（它不可序列化）。 */
       list () { return [...handles.entries()].map(([sid, r]) => ({ sessionId: sid, handleId: r.handleId, at: r.at })) },
     },
     detachAll,
+    dispose () {
+      handles.clear()
+    },
     status () {
       return {
         cap: BRIDGE_SESSION_CAP,

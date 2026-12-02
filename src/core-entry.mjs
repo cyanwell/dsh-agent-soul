@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createSyncRuntime } from './sync/core.mjs';
 import { readDshSession, readDshSessionAsync, readDshSessionTail, toFrames } from './migrate/dsh.mjs';
 import { ControlHub } from './control/hub.mjs';
-import { loadConfig, loadManagedConfig, ROOT, personaFilesOf, devPathOr, devFileOr } from './config.mjs';
+import { loadConfig, loadManagedConfig, resolvePath, ROOT, personaFilesOf, devPathOr, devFileOr } from './config.mjs';
 
 // ★ 2026-11-21（#12）：启动横幅的版本号**必须来自 package.json**，
 //   不能手写 —— 原来这里写死 v0.1.0，而 package.json 是 1.0.73，差了整条版本线。
@@ -19,7 +19,7 @@ const APP_VERSION = (() => {
     return JSON.parse(fs.readFileSync(u, 'utf8')).version;
   } catch { return 'unknown'; }
 })();
-import { readonlyEnabled, syncDisabled } from './security/write-manifest.mjs';
+import { readonlyEnabled, syncDisabled, classifyHttp, rejection } from './security/write-manifest.mjs';
 import { installParentWatchdog } from './util/parent-watchdog.mjs';
 import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
@@ -31,11 +31,17 @@ let coreLockHandle = null;
 let loopProbe = null;
 import { SessionStore } from './session/store.mjs';
 import { ToolRegistry } from './tools/registry.mjs';
-import { LlmClient } from './llm/client.mjs';
+import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
 import { createServer } from './web/server.mjs';
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
 import { createAuth, needsAuth } from './web/auth.mjs';
+import { hostAllowed, rejectHost } from './web/host-guard.mjs';
+import { resourceView } from './web/resources.mjs';
+import { capabilityView } from './web/capabilities.mjs';
+import { isSetupApiPath, handleSetupApi } from './web/setup.mjs';
+import { isChatAdminPath, handleChatAdmin } from './chat/admin-http.mjs';
+import { redactHome } from './util/redact-home.mjs';
 import { registerBuiltins } from './tools/builtin.mjs';
 import { registerJobTools } from './tools/jobs.mjs';
 import { registerTodoTools } from './tools/todo.mjs';
@@ -63,8 +69,9 @@ import { createEchoSentinel } from './organs/echo-sentinel.mjs';
 //   写库整个在子进程里做（理由见 organs/echo-live.mjs 头注）。
 import { createEchoLive } from './organs/echo-live.mjs';
 import { decideEchoLiveStart } from './organs/echo-live-gate.mjs';
-import { importAurabotHostBeforeEvaluation } from './util/aurabot-host-import.mjs';
-import { resolveSyncRootPolicy } from './util/sync-root-policy.mjs';
+import { createIndexAutoSync, handleIndexApi } from './organs/index-autosync.mjs';
+import { resolveSyncRootPolicy, effectiveSyncSourceRoot } from './util/sync-root-policy.mjs';
+import { getHarnessesOverview } from './adapters/harnesses.mjs';
 import { Ledger, buildWakeText } from './organs/waker.mjs';
 import { renderContext, usedTokens } from './organs/context.mjs';
 import { DegradationTracker } from './organs/degradation.mjs';
@@ -79,7 +86,7 @@ import { createOutbox, selectOutbox } from './adapters/outbox.mjs';
 // ★ 2026-11-12：③ 取回式同步的入口 —— GET /api/search?q=...
 //   取回式而不是推送式（开发者拍板）：推送会把别人的帧写进当前上下文，而上下文变大正是污染源，
 //   于是「同步」和「换气」直接对冲。取回只提供入口，不占上下文。
-import { handleSearchEndpoint, searchView } from './adapters/search-http.mjs';
+import { handleSearchEndpoint, searchView, dropStore as dropSearchStore } from './adapters/search-http.mjs';
 // ★ 2026-11-12：换气的语义判据 —— 用 v4 内嵌 LLM 判断上下文污染点。
 //   ★ 必须在 core 里跑：apiKeyRef 是 dpapi: 密文，只有 AgentSoul.exe 以当前用户身份起的进程解得开。
 import { handleHuanqiAnalyze, huanqiView } from './adapters/huanqi-http.mjs';
@@ -88,18 +95,9 @@ import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
 // ★★ 2026-11-12：aurabot 整个插件搬进 v4。
 //   src/aurabot/ 是它的完整源码副本（85 文件 / 1363KB），一行没改；
 //   适配层把 cordis 的 ctx 换成我们的（9 个能力），57 个 route 就全注册了。
-import { createAurabotCtx } from './aurabot/adapter/ctx.mjs';
-import { createBridgeWorkspaceRegistry } from './aurabot/adapter/bridge-workspaces.mjs';
-import { createBridgeSessionController } from './aurabot/adapter/bridge-session-controller.mjs';
-import { createBridgeServices } from './aurabot/adapter/bridge-services.mjs'
-import { createAurabotLlm } from './aurabot/adapter/llm-adapter.mjs';
-import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments } from './aurabot/adapter/native-runtime.mjs';
+import { mountAurabot, handleAurabotApi, handleAurabotStatic, formatAurabotStatus } from './aurabot/adapter/mount.mjs';
 import { createKernelClient } from './native/kernel-client.mjs';
-import { handleAurabotApi, AURABOT_API_PREFIX } from './aurabot/adapter/http.mjs';
-// ★ 2026-11-24：**出站口交不交给 aurabot，只由这一条判据决定**（mode === 'onebot-http'）。
-//   纯函数，不碰配置、不建对象 —— 测试只测它，不用起 core-entry。
-import { selectAurabotOutbox } from './aurabot/adapter/outbox-gateway.mjs';
-import { handleAurabotStatic } from './aurabot/adapter/static.mjs';
+import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -179,16 +177,19 @@ if (kernel.isAvailable()) {
   const kOk = await kernel.start(1800).catch(() => false);
   if (kOk) store.attachKernel(kernel);
 }
-const syncRuntime = createSyncRuntime({
+const effectiveSync = managedPreflight
+  ? { sourceRoot: syncRootPolicy.sourceRoot, reason: 'managed' }
+  : effectiveSyncSourceRoot(config, { resolve: resolvePath });
+const syncRuntime = effectiveSync.sourceRoot ? createSyncRuntime({
   store,
-  sourceRoot: syncRootPolicy.sourceRoot,
+  sourceRoot: effectiveSync.sourceRoot,
   statePath: path.join(config.dataDir, 'sync-state.json'),
   fs, path,
   reader: { read: readDshSession, readAsync: readDshSessionAsync, readTail: readDshSessionTail, toFrames },
   clock: { now: () => Date.now(), parse: (v) => Date.parse(v), create: (v) => v === undefined ? new Date() : new Date(v) },
   logger: console,
   watch: syncRootPolicy.watch,
-});
+}) : null;
 // Reuse the configured metadata database; lead-target only reads it and never opens a second connection.
 let leadMetaStore = null;
 const leadDbPath = indexDbPath(config);
@@ -556,7 +557,12 @@ if (!eventsOutbox) {
  * ★ 只投 pass / ask / unchecked —— block 走 onBlocked（写回执给她），不叫醒 lead。
  * ★ 失败不抛：上报链不能因为 lead 不在就把事件层搞崩，但**必须留痕**。
  */
-let aurabotIngressReceiver = null
+let aurabotIngressReceiver = null;
+const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
+const aurabotWillMount = !managedPreflight && aurabotEnabled;
+let aurabotState = managedPreflight ? 'managed' : (!aurabotEnabled ? 'disabled' : 'loading');
+let aurabotError = '';
+let aurabotMode = null;
 
 async function deliverToLead ({ rec, verdict, why }) {
   const tag = '  [上报] '
@@ -596,10 +602,15 @@ const eventsIngress = createEventsIngress({
   control,
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
   transport: makeWsTransport({ log: (m) => { if (!config.quiet) console.log('  ' + m); } }),
-  onAurabotEvent: (event, meta) => aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false,
-  // QQ social replies belong to Aurabot. Keep event delivery for other compositions,
-  // but do not let the integrated Core wake/respond to the same OneBot message in parallel.
-  wakeDeliveryBlockedReason: 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行',
+  onAurabotEvent: aurabotWillMount
+    ? (event, meta) => (aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false)
+    : null,
+  // QQ social replies belong to Aurabot when mounted; if explicitly disabled or mount failed, unblock delivery dynamically.
+  wakeDeliveryBlockedReason: () => (
+    aurabotWillMount && aurabotState !== 'failed'
+      ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行'
+      : ''
+  ),
   // ★ 2026-11-12：事件 → 唤醒的出口。事件算出来之后，靠它把话送进会话。
   //   关着的时候整条投递路径一次都不进（deliver 自己判 enabled）。
   dispatch: sessionDispatch,
@@ -1028,7 +1039,23 @@ function getEchoStore () {
 }
 // 传给 createServer 的是**取用函数**，不是实例 —— 见 server.mjs 的 echoStore 用法。
 
-const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler, kernel });
+const indexAutoSync = (managedPreflight || readonlyEnabled()) ? null : createIndexAutoSync({
+  root: ROOT,
+  config,
+  dbPath: indexDbPath(config),
+  log: (m) => { if (!config.quiet) console.log('  [索引] ' + m); },
+  onDbBuilt: () => {
+    try { dropSearchStore(); } catch {}
+    try { echoLive && typeof echoLive.reevaluateReady === 'function' && echoLive.reevaluateReady('index-db-built'); } catch {}
+  },
+});
+
+const server = createServer({
+  store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
+  control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
+  managerProofHandler, kernel, indexAutoSync,
+  aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
+});
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────
 //
@@ -1098,126 +1125,27 @@ function handleShutdownEndpoint(req, res) {
 //   顺序：必须在路由包装之前 —— handleAurabotApi 要在包装层里被调用。
 //   用 try 包死：aurabot 起不来不该让 v4 起不来（它是新增能力，不是命脉）。
 let aurabot = null;
-let aurabotParts = null;   // 事件层/服务代理或原生运行时 —— 面板与退出流程要能看到/收尾
+let aurabotParts = null;   // 内置 Aurabot 运行时与桥接部件 —— 面板与退出流程要能看到/收尾
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
-} else try {
-  const abLog = (m) => { if (!config.quiet) console.log(m) };
-  const evLog = (m) => console.log(m);
-  const abMode = String((config.aurabot && config.aurabot.runtime) || process.env.AGENT_SOUL_AURABOT_RUNTIME || 'native').toLowerCase();
-  const aurabotOutbox = selectAurabotOutbox(_egress.mode, outbox);
-  if (!aurabotOutbox) {
-    console.log('  aurabot 不接出站口（events.egress.mode=' + String(_egress.mode || 'off')
-      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连');
+} else if (!aurabotEnabled) {
+  console.log('  aurabot 已在配置中关闭（config.aurabot.enabled = false）—— 核心服务照常运行');
+} else {
+  try {
+    const mounted = await mountAurabot({
+      config, control, llm, outbox, egressMode: _egress.mode, store, loop, tools,
+    });
+    aurabot = mounted.aurabot;
+    aurabotParts = mounted.parts;
+    aurabotMode = mounted.parts && mounted.parts.mode;
+    aurabotIngressReceiver = mounted.ingressReceiver;
+    globalThis.__bridgeV2 = aurabotParts;
+    aurabotState = 'mounted';
+  } catch (e) {
+    aurabotState = 'failed';
+    aurabotError = String((e && e.message) || e).slice(0, 200);
+    console.log('  aurabot 挂载失败（不影响 v4，已清理半挂载资源并解除事件投递拦截）：' + aurabotError);
   }
-
-  let ab;
-  let bridgeServices = null;
-  let sessionController = null;
-  let workspaceRegistry = null;
-
-  if (abMode === 'bridge') {
-    bridgeServices = createBridgeServices(control, { log: abLog });
-    let abApi = null;
-    sessionController = createBridgeSessionController(control, {
-      log: abLog,
-      revalidateMs: 30000,
-      registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
-      renderContext: () => (abApi ? abApi.renderPromptContexts() : ''),
-    });
-    await bridgeServices.ready();
-    workspaceRegistry = createBridgeWorkspaceRegistry(control, {
-      log: abLog,
-      fetchArchived: () => bridgeServices.refreshArchived(),
-    });
-    ab = createAurabotCtx({
-      onebotConnect: false,
-      log: abLog,
-      logLevel: config.quiet ? 'warn' : 'info',
-      services: {
-        llm: createAurabotLlm(llm) || bridgeServices.llm,
-        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
-        config,
-        workspaceRegistry,
-        sessionController,
-        agents: sessionController.agents,
-        sessions: bridgeServices.sessions,
-        attachments: bridgeServices.attachments,
-        outbox: aurabotOutbox,
-      },
-      control,
-      eventLog: evLog,
-      onRevoked: (info) => sessionController.revoke(info),
-    });
-    abApi = ab;
-  } else {
-    // ★★★ 原生全权接管模式（默认）：工作区/会话/工具/回合/附件全部由 v4 内部闭环，彻底脱离 DSH
-    let abApi = null;
-    workspaceRegistry = createNativeWorkspaceRegistry({ dataDir: config.dataDir, log: abLog });
-    sessionController = createNativeSessionController({
-      store,
-      loop,
-      baseTools: tools,
-      workspaceRegistry,
-      emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
-      log: abLog,
-    });
-    const nativeAttachments = createNativeAttachments();
-    ab = createAurabotCtx({
-      onebotConnect: false,
-      bridgeEvents: false,
-      log: abLog,
-      logLevel: config.quiet ? 'warn' : 'info',
-      services: {
-        llm: createAurabotLlm(llm),
-        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
-        config,
-        workspaceRegistry,
-        sessionController,
-        agents: sessionController.agents,
-        sessions: { flush: () => { try { store.saveIndexCache?.(); } catch {} } },
-        attachments: nativeAttachments,
-        outbox: aurabotOutbox,
-      },
-      eventLog: evLog,
-    });
-    abApi = ab;
-  }
-
-  process.env.AURABOT_NO_CONNECT = '1';
-  const { host: mod, applyOptions } = await importAurabotHostBeforeEvaluation({
-    options: undefined,
-    importHost: () => import('./aurabot/src/host.js'),
-  });
-  const aurabotHostApi = await mod.apply(ab.ctx, applyOptions);
-  aurabotIngressReceiver = aurabotHostApi && typeof aurabotHostApi.receiveCoreIngressEvent === 'function'
-    ? (event, meta) => aurabotHostApi.receiveCoreIngressEvent(event, meta)
-    : null;
-  if (!aurabotIngressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块');
-
-  if (abMode === 'bridge') {
-    if (ab.events) {
-      ab.events.start()
-        .then((s) => {
-          console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
-            + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
-        })
-        .catch((e) => {
-          console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
-        });
-    } else {
-      console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
-    }
-  }
-
-  aurabot = ab;
-  aurabotParts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events };
-  globalThis.__bridgeV2 = aurabotParts;
-  const v = ab.view();
-  console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
-    + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
-} catch (e) {
-  console.log('  aurabot 挂载失败（不影响 v4）：' + String((e && e.message) || e).slice(0, 200));
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1266,14 +1194,85 @@ const baseRouteListeners = server.listeners('request');
 server.removeAllListeners('request');
 server.on('request', (req, res) => {
   try {
-    let p0 = ''
-    try { p0 = new URL(req.url, 'http://x').pathname } catch { p0 = '' }
+    const actualPort = (server.address() && server.address().port) || config.port;
+    const allowedHosts = Array.isArray(config.web && config.web.allowedHosts) ? config.web.allowedHosts : [];
+    if (!hostAllowed(req.headers && req.headers.host, { port: actualPort, includeLan: config.host === '0.0.0.0', extra: allowedHosts })) {
+      rejectHost(res);
+      return;
+    }
+    let u0 = null;
+    let p0 = '';
+    try { u0 = new URL(req.url, 'http://localhost'); p0 = u0.pathname; } catch { p0 = ''; }
     if (outerAuthGate(req, res, p0)) return;
+    if (readonlyEnabled() && req.method !== 'GET' && req.method !== 'HEAD' && p0 !== '/api/shutdown' && p0 !== '/mcp') {
+      const v0 = classifyHttp(req.method, p0);
+      if (v0.verdict !== 'read' && v0.verdict !== 'control' && v0.verdict !== 'delegate') {
+        const body = JSON.stringify(rejection('http', v0, { method: req.method, path: p0 }));
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+        return;
+      }
+    }
     if (handleShutdownEndpoint(req, res)) return;
-    // ★ 同一个形状：命中 /api/search 就由它回，不是就往下走。
-    //   库路径固定为 <dataDir>/meta.sqlite —— 那个库由 tools/db-sync.mjs 建。
-    // ★ 2026-11-12：库挪到统一记忆库（00-记忆库），路径从配置读，不写死 dataDir。
-    if (handleSearchEndpoint(req, res, { dbPath: indexDbPath(config) })) return;
+    if (req.method === 'GET' && p0 === '/api/resources') {
+      try {
+        const body = JSON.stringify(resourceView({ config, dbPath: indexDbPath(config), kernel }));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        res.end(body);
+      } catch (e) {
+        const body = JSON.stringify({ ok: false, error: redactHome(String((e && e.message) || e)) });
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+      }
+      return;
+    }
+    if (req.method === 'GET' && p0 === '/api/capabilities') {
+      try {
+        const body = JSON.stringify(capabilityView({
+          llm, config, root: ROOT, index: indexAutoSync, kernel, control,
+          aurabotLoaded: Boolean(aurabot), aurabotState,
+          chatStarted: mobileChat ? Boolean(mobileChat.started) : null,
+          dbPath: indexDbPath(config),
+        }));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        res.end(body);
+      } catch (e) {
+        const body = JSON.stringify({ ok: false, error: redactHome(String((e && e.message) || e)) });
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+      }
+      return;
+    }
+    if (req.method === 'GET' && p0 === '/api/harnesses') {
+      try {
+        const body = JSON.stringify(getHarnessesOverview({ controlHub: control, config, port: actualPort, host: config.host }));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        res.end(body);
+      } catch (e) {
+        const body = JSON.stringify({ ok: false, error: redactHome(String((e && e.message) || e)) });
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+        res.end(body);
+      }
+      return;
+    }
+    if (isChatAdminPath(p0)) {
+      handleChatAdmin(req, res, p0, { mobileChat, config });
+      return;
+    }
+    if (isSetupApiPath(p0)) {
+      Promise.resolve(handleSetupApi(req, res, p0, { config, control, store, root: ROOT }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (isAvatarsPath(p0)) {
+      Promise.resolve(handleAvatarsApi(req, res, p0, { dataDir: config.dataDir }))
+        .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (handleIndexApi(req, res, p0, indexAutoSync)) return;
+    // ★ /api/search 默认走 ECHO 统一记忆库；当显式传 ?scope=sessions 或 ?session=<id> 时放行给内层 Rust 2-gram 会话搜索。
+    const wantSessionSearch = u0 && (u0.searchParams.get('scope') === 'sessions' || Boolean(u0.searchParams.get('session')));
+    if (!wantSessionSearch && handleSearchEndpoint(req, res, { dbPath: indexDbPath(config) })) return;
     // ★ 换气：只判断不动手。执行清理走 cleanup.mjs 的 targeted-cleanup。
     if (handleHuanqiAnalyze(req, res, { llm, dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log(m) } })) return;
     // ★ aurabot 的 57 个接口（整个插件搬过来之后，面板要的都在这）
@@ -1380,7 +1379,7 @@ let shuttingDown = false;   // ★ 提前声明（原来在下面 552 行）—�
 //   ★ 启动仍会写的三样（index cache / _index.fp / shutdown.log）**不在这个开关的管辖内**——
 //     它们是 store 与优雅退出自己的白名单边界，改了就是另一个改动包的事。
 const syncEnvOff = syncDisabled();
-const syncOn = !syncEnvOff && !(config.sync && config.sync.enabled === false);
+const syncOn = Boolean(syncRuntime) && !syncEnvOff && !(config.sync && config.sync.enabled === false);
 if (syncEnvOff && !config.quiet) {
   console.log('  同步    已关（AGENT_SOUL_SYNC=off）—— 首轮与定时都不跑，不写 sync-state.json；显式 node tools/soul-sync.mjs 不受影响');
 }
@@ -1484,8 +1483,11 @@ server.listen(config.port, config.host, () => {
   console.log('  数据     ' + config.dataDir);
   // ★ 1.0.2：这一行要说清三件事 —— 走哪个协议、发往哪个端点、key 从哪来。
   //   「已配置」三个字不够：协议配错也是一种「配好了但调不通」。
-  console.log('  模型     ' + config.llm.model + ' · ' + llm.protocol + ' → ' + llm.endpoint()
-    + (llm.ready() ? '  ✓ key 来自 ' + (config.llm.apiKeySource || 'unknown') : '  ✗ 缺 apiKey'));
+  const activeProf = typeof llm.resolveProfile === 'function' ? llm.resolveProfile() : config.llm;
+  const keyTag = llm.ready()
+    ? (isKeylessProfile(activeProf) ? '  ✓ 本机端点（免 key）' : ('  ✓ key 来自 ' + (config.llm.apiKeySource || 'unknown')))
+    : '  ✗ 缺 apiKey';
+  console.log('  模型     ' + config.llm.model + ' · ' + llm.protocol + ' → ' + llm.endpoint() + keyTag);
   // ★ 2026-11-10（G2a）：只在显式只读时多打一行 —— 生产默认输出逐字不变。
   if (readonlyEnabled()) {
     console.log('  只读     ★ 显式只读（AGENT_SOUL_READONLY=1）—— 写面按 manifest 全部拒绝（服务在线，不是离线降级）');
@@ -1583,6 +1585,10 @@ server.listen(config.port, config.host, () => {
     }
   } catch (e) {
     console.log('  ECHO增量 起不来（不影响主服务）：' + (e && e.message));
+  }
+
+  if (indexAutoSync) {
+    try { indexAutoSync.start(); } catch (e) { console.log('  索引同步 起不来（不影响主服务）：' + (e && e.message)); }
   }
 
   // ★ 预热：把首次访问才会算的慢活挪到启动期（用户看不见）
@@ -1744,7 +1750,7 @@ async function shutdown(reason) {
   //   ★ 这里最多等 1000ms —— 「等长帧解析全部结束」是绝对不允许的
   //     （39MB 单文件 3.3 秒，那正是 5 秒超时与 graceful:false 的来源）。
   //     无上限的那一段只留给「让出本身」，它几毫秒。
-  try { syncRuntime.cancelSync('shutdown'); } catch {}
+  try { if (syncRuntime) syncRuntime.cancelSync('shutdown'); } catch {}
   // ★★ 2026-11-11：1000ms → 200ms。诊断结论（shutdown.log 的 stages 一直是空对象，
   //   说明 mark('quiesce') 一次都没执行 —— 卡就卡在这一行）：
   //   syncQuiesce 自己的超时用 setTimeout，而它要等的那个轮次正在做**同步大文件解析**
@@ -1753,7 +1759,7 @@ async function shutdown(reason) {
   //   而 hardTimer 也排在同一队列里，最后是**强杀**收场，graceful=false。
   //   等它不会让数据更安全：退出时那一轮无论如何都会被 process.exit 带走。
   //   等它只会把「优雅退出」变成「被壳超时强杀」，那是更糟的一种。
-  try { await syncRuntime.syncQuiesce(200); } catch {}
+  try { if (syncRuntime) await syncRuntime.syncQuiesce(200); } catch {}
   mark('quiesce');
 
   // ① 停掉定期活：关闭过程中不许再开新活
@@ -1767,6 +1773,8 @@ async function shutdown(reason) {
   try { if (leadMetaStore) leadMetaStore.close(); } catch {}
   try { if (watchdog && watchdog.stop) watchdog.stop(); } catch {}
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
+  try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
+  try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
   try { jobManager.killAll('shutdown'); } catch {}
   try { await kernel.stop(); } catch {}
   mark('stopTimers');
@@ -1799,7 +1807,7 @@ async function shutdown(reason) {
     new Promise((resolve) => setTimeout(() => resolve(), 800).unref?.()),
   ]);
   mark('closeServer');
-  try { if (mobileChat && mobileChat.server) mobileChat.server.close(); } catch {}
+  try { if (mobileChat && typeof mobileChat.stop === 'function') mobileChat.stop(); else if (mobileChat && mobileChat.server) mobileChat.server.close(); } catch {}
   try {
     const { closeEchoReaders } = await import('./adapters/mcp-tools.mjs');
     closeEchoReaders();

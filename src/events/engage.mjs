@@ -40,6 +40,7 @@ function makeTimeTable (maxLen) {
     },
     size () { return m.size },
     all () { return [...m.entries()] },
+    clear () { m.clear() },
   }
 }
 
@@ -163,7 +164,13 @@ export function createEngage (opts = {}) {
     pokeTarget,
     stateOf,
     engageMs: () => engageMs,
-    clear () { interjects.all().forEach(() => {}); replies.all().forEach(() => {}); engagedUntil.clear() },
+    clear () {
+      interjects.clear()
+      replies.clear()
+      engagedUntil.clear()
+      lastPoker.clear()
+      lastSpeaker.clear()
+    },
     view () {
       return {
         replies: counters.replies,

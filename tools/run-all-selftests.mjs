@@ -16,6 +16,7 @@
 //       单条超时强杀、每完成一条就 flush summary.json（随时可轮询进度）。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const ROOT = process.cwd()
@@ -78,6 +79,15 @@ function scanTail(logPath) {
   };
 }
 
+// ★ 2026-12-02：自检不许污染真实 ~/.dsh / Aurabot 目录，只重定向写位置，跑完自动清理。
+const ISOLATED = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsoul-selftest-'));
+const childEnv = {
+  ...process.env,
+  NODE_NO_WARNINGS: '1',
+  AURABOT_DATA_DIR: process.env.AURABOT_DATA_DIR || path.join(ISOLATED, 'aurabot-data'),
+  AURABOT_WORKSPACE: process.env.AURABOT_WORKSPACE || path.join(ISOLATED, 'aurabot-workspace'),
+};
+
 function runOne(name) {
   return new Promise((resolve) => {
     const file = path.join(TOOLS, name);
@@ -89,7 +99,7 @@ function runOne(name) {
       cwd: ROOT,
       stdio: ['ignore', fd, fd],
       windowsHide: true,
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      env: childEnv,
     });
     const timer = setTimeout(() => {
       killed = true;
@@ -127,5 +137,6 @@ function runOne(name) {
   }
   current = null;
   flush();
+  try { fs.rmSync(ISOLATED, { recursive: true, force: true }); } catch (e) { console.log('[cleanup] 没删掉 ' + ISOLATED + '：' + ((e && e.message) || e)); }
   console.log('[all finished] ok=' + results.filter((r) => r.verdict === 'ok').length + ' suspicious=' + results.filter((r) => r.verdict === 'suspicious').length);
 })();

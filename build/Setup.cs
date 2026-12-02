@@ -1,19 +1,15 @@
-// AgentSoul 安装器（1.0.65）
+// AgentSoul 图形/静默安装器（2026-12-02 全面升级）
 //
-// 为什么自己写而不是用 Inno/NSIS：本机没有那两个工具链，而 .NET Framework 4.x
-//   自带 csc.exe —— 系统自带的东西最不容易坏（这条判断在 build.ps1 里也用过）。
-//
-// 载荷格式与 Launcher.cs / tools/package.mjs 完全一致：
-//   [本 exe][MAGIC "AGENTSOULPKG01" 14B][u64 zipLen 8B][zip]
-//   ★ 三处必须一致，改一处等于换格式。
+// 载荷格式与 Launcher.cs / tools/make-dist.mjs 完全一致：
+//   [本 exe][MAGIC "AGENTSOULPKG01" 14B][u64 zipLen 8B][zip][可选 Authenticode 签名尾表]
 //
 // 用法：
-//   AgentSoul-Setup-<ver>.exe                  有界面安装
-//   AgentSoul-Setup-<ver>.exe /S               静默安装到默认目录
-//   AgentSoul-Setup-<ver>.exe /S /D=C:\path   静默安装到指定目录
-//   AgentSoul-Setup-<ver>.exe /uninstall       卸载
+//   AgentSoul-Setup-<ver>.exe                  双击弹出极简现代 WinForms 安装向导（新/老用户自动识别）
+//   AgentSoul-Setup-<ver>.exe /S               静默安装/升级到默认或已探测的老目录（绝不弹窗、不读 stdin）
+//   AgentSoul-Setup-<ver>.exe /S /D=C:\path    静默安装到指定目录（兼容 /silent /VERYSILENT /SUPPRESSMSGBOXES /DIR=）
+//   AgentSoul-Setup-<ver>.exe /uninstall       卸载（仅删程序文件，完整保留用户 config.json / data / workspace / SELF.md）
 //
-// ★ 编译约束 /langversion:5：不许出现插值字符串、?.、nameof、表达式体、out var。
+// ★ 编译约束 /langversion:5：禁止插值字符串、?.、nameof、表达式体、out var。
 // ★ 装到 HKCU 下，不需要管理员权限。
 
 using System;
@@ -24,29 +20,30 @@ using System.Collections.Generic;
 using System.IO.Compression;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using Microsoft.Win32;
 
 static class Program
 {
     static readonly byte[] MAGIC = Encoding.ASCII.GetBytes("AGENTSOULPKG01");
     const string APP_NAME = "AgentSoul";
-    // ★★★ 2026-11-21：版本号**不再硬编码**。
-    //
-    //   实测：AgentSoul-Setup-1.0.70.exe 的二进制里 UTF-16 扫出来的是 "1.0.65" ——
-    //   因为它只是 setup-stub.exe（2026-11-18 编的，常量写死 1.0.65）+ 载荷。
-    //   make-dist 只在「Setup.cs 比 stub 新」时重编，而版本号变化不会改 Setup.cs 的 mtime，
-    //   于是包名是 1.0.70、自己报的版本是 1.0.65，卸载项里也写 1.0.65。
-    //
-    //   正确来源只有一个：**安装包自己的文件名**（AgentSoul-Setup-<ver>.exe）——
-    //   那是发布脚本决定的、用户看到的名字，也是他不该被误导的那一个。
-    //   fallback 保留常量，只在文件名不合形状时用（此时它确实不知道自己是哪一版）。
-    static string AppVer()
+    const string APP_VER_FALLBACK = "0.0.0-dev";
+    const string UNINST_KEY = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentSoul";
+
+    // ★ Authenticode 签名兼容：按 MAGIC 后 u64 精确读取 zip 字节数，绝不读入文件尾证书表。
+    static long PayloadLength = -1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AttachConsole(int dwProcessId);
+    const int ATTACH_PARENT_PROCESS = -1;
+
+    public static string AppVer()
     {
         try
         {
             string n = Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location);
-            // AgentSoul-Setup-1.0.70 / uninstall（卸载器是同一个 exe 改名）
             int i = n.LastIndexOf('-');
             if (i >= 0 && i + 1 < n.Length)
             {
@@ -63,8 +60,6 @@ static class Program
         catch { }
         return APP_VER_FALLBACK;
     }
-    const string APP_VER_FALLBACK = "0.0.0-dev";
-    const string UNINST_KEY = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentSoul";
 
     [STAThread]
     static int Main(string[] args)
@@ -72,10 +67,30 @@ static class Program
         try { return Run(args); }
         catch (Exception e)
         {
-            Console.Error.WriteLine("失败：" + e.Message);
-            try { Console.Error.WriteLine(e.StackTrace); } catch { }
+            WriteErr("失败：" + e.Message);
+            try { WriteErr(e.StackTrace); } catch { }
             return 1;
         }
+    }
+
+    static void TryAttachParentConsole()
+    {
+        try
+        {
+            if (!Console.IsOutputRedirected && !Console.IsErrorRedirected)
+                AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+        catch { }
+    }
+
+    static void WriteOut(string line)
+    {
+        try { Console.WriteLine(line); } catch { }
+    }
+
+    static void WriteErr(string line)
+    {
+        try { Console.Error.WriteLine(line); } catch { }
     }
 
     static bool HasFlag(string[] args, string flag)
@@ -93,7 +108,7 @@ static class Program
         return null;
     }
 
-    static string DefaultDir()
+    public static string DefaultDir()
     {
         string lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         return Path.Combine(Path.Combine(lad, "Programs"), APP_NAME);
@@ -101,12 +116,6 @@ static class Program
 
     static long FindPayloadStart(string self)
     {
-        // ★★★ 这里原来只回扫文件**末尾 1 MB** 找魔数 —— 而载荷排在魔数**之后**：
-        //   魔数离文件头只有 13 KB，中间被 37 MB 的 zip 隔着。
-        //   于是「末尾 1MB」里根本没有魔数 → 判成「exe 损坏」。
-        //   实测撞到：Setup 静默安装 exit=2，只印一句「这个 exe 里没有安装载荷」。
-        //   正确做法：魔数就在 stub 之后，从头顺序扫；读几十 MB 只要几十毫秒。
-        //   跨块要点：每块要**重叠** MAGIC.Length + 8 字节，否则边界上的魔数会漏。
         using (FileStream fs = File.OpenRead(self))
         {
             long len = fs.Length;
@@ -134,6 +143,7 @@ static class Program
                     long zipLen = BitConverter.ToInt64(buf, i + MAGIC.Length);
                     long start = basePos + i + MAGIC.Length + 8;
                     if (zipLen <= 0 || start + zipLen > len) continue;
+                    PayloadLength = zipLen;
                     return start;
                 }
                 if (read < buf.Length) break;
@@ -142,141 +152,87 @@ static class Program
         }
         return -1;
     }
+
     static int Run(string[] args)
     {
-        string self = Assembly.GetExecutingAssembly().Location;
-        long payload = FindPayloadStart(self);
-        if (payload < 0)
-        {
-            Console.Error.WriteLine("这个 exe 里没有安装载荷 —— 它可能是个损坏的下载。");
-            return 2;
-        }
-
-        if (HasFlag(args, "/uninstall") || HasFlag(args, "--uninstall"))
-        {
-            return Uninstall();
-        }
-
-        // ★★★ 2026-11-21：静默参数的真实故障（用户实测报告「soul升级问题-20261120」）。
-        //
-        //   报告里的调用：
-        //     AgentSoul-Setup-1.0.67.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /D=...
-        //   —— 那是 **Inno Setup** 的参数。而本安装器是自己用 csc 编的，原来只认 /S。
-        //   于是 silent=false → 走交互分支 → 卡在 Console.ReadLine() 等回车。
-        //   而它是 /target:exe 的**无控制台**进程：没有窗口、没人能按回车，
-        //   进程活着（Responding: True）、MainWindowTitle 为空、三分钟不写盘。
-        //   ★ 所以根因不是「/D= 用法变了」，是**参数名不认** + **无控制台时读 stdin**。
+        bool isUninstall = HasFlag(args, "/uninstall") || HasFlag(args, "--uninstall");
         bool silent = HasFlag(args, "/S") || HasFlag(args, "/silent")
             || HasFlag(args, "/VERYSILENT") || HasFlag(args, "/verysilent")
             || HasFlag(args, "/SUPPRESSMSGBOXES");
         string dirArg = ArgValue(args, "/D=");
-        if (dirArg == null || dirArg.Length == 0) dirArg = ArgValue(args, "/DIR=");   // Inno 写法，一并认
-        // ★ 显式说了装到哪里 = 他不想再被问一次
-        if (dirArg != null && dirArg.Length > 0) silent = true;
-        string dir = dirArg;
-        if (dir == null || dir.Length == 0) dir = DefaultDir();
-
-        // ★★ 从「老安装」里认回安装根与数据目录 —— 这是「升级」真正需要的那一步。
-        //
-        //   报告里的现象：双击 Setup 全程没有「新用户 / 老用户」的选择，
-        //   直接装到 %LOCALAPPDATA%\Programs\AgentSoul，凭空多出一份空实例。
-        //   而他的老安装信息就在 install-info.txt 里（install-root + 安装时间）。
-        //
-        //   ★ 判据分三层，全部来自磁盘事实，不靠猜：
-        //     ① 同一个目录里已有 install-info.txt（原地升级）
-        //     ② 注册表卸载项里的 InstallLocation（曾经装过、现在装到别处）
-        //     ③ 常见默认位置探测
-        //   找到老安装就：装到**老根**、并把 config.json 的 dataDir 指到**老 data**。
-        //   找不到就照常装新目录 —— 但会把「这是一次干净安装」说出来，不装作升级成功。
+        if (dirArg == null || dirArg.Length == 0) dirArg = ArgValue(args, "/DIR=");
         bool dirExplicit = dirArg != null && dirArg.Length > 0;
-        string oldRoot = FindExistingInstall(dir);
+        if (dirExplicit) silent = true;
+
+        if (silent || isUninstall) TryAttachParentConsole();
+
+        if (isUninstall)
+        {
+            return Uninstall(silent);
+        }
+
+        string self = Assembly.GetExecutingAssembly().Location;
+        long payload = FindPayloadStart(self);
+        if (payload < 0)
+        {
+            string msg = "这个安装包里没有检测到安装载荷 —— 可能是下载不完整或文件已损坏。";
+            WriteErr(msg);
+            if (!silent)
+            {
+                try
+                {
+                    Application.EnableVisualStyles();
+                    MessageBox.Show(msg, "AgentSoul 安装器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                catch { }
+            }
+            return 2;
+        }
+
+        string dir = dirExplicit ? dirArg : DefaultDir();
+        string oldRoot = FindExistingInstall(dirExplicit ? dir : Path.GetDirectoryName(self));
         bool upgrading = oldRoot != null && Directory.Exists(oldRoot);
-        // ★★★ 2026-11-21 修：原来这里写的是 `!HasFlag(args, "/D=")` —— 那是**整参数精确匹配**，
-        //   而实际参数是 `/D=C:\path`，永远不等于 `/D=`。于是"用户显式指定目录"被误判成"没指定"，
-        //   把 TARGET 覆盖成了默认位置 —— 实测就是它让 verify-setup 装到了 Programs 下、
-        //   而临时目录里一个文件都没有（10 项检查全 ✗）。
-        //   ★ 判据要用**取值有没有**，不是**开关名在不在**。
+
         if (upgrading && !dirExplicit)
         {
-            // 用户没指定目录，且机器上有老安装 → 装回老根（原地升级）。
-            // ★ 这条是「不凭空多出一份实例」的关键；但**绝不能覆盖用户明确说的目标**。
             dir = oldRoot;
         }
         else if (upgrading && dirExplicit && !SamePath(dir, oldRoot))
         {
-            // 用户指了别的目录，而机器上还有一份老安装 —— 这可能是"装两份"，
-            // 说清楚但不改他的决定（他要装哪就装哪）。
-            Console.WriteLine("注意：这台机器上已有 AgentSoul：" + oldRoot);
-            Console.WriteLine("      你指定了另一个目录：" + dir);
-            Console.WriteLine("      （两份会各自有 config.json 与 data，互不相干）");
+            WriteOut("注意：这台机器上已有 AgentSoul：" + oldRoot);
+            WriteOut("      你指定了另一个目录：" + dir);
+            WriteOut("      （两份会各自有 config.json 与 data，互不相干）");
         }
 
-        if (!silent && ConsoleHasInput())
+        // 双击（非静默）：默认弹出极简现代 WinForms 安装向导，绝不卡 stdin！
+        if (!silent)
         {
-            Console.WriteLine("AgentSoul " + AppVer() + " 安装器");
-            Console.WriteLine();
-            if (upgrading)
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using (SetupWizardForm wiz = new SetupWizardForm(self, payload, dir, oldRoot, upgrading))
             {
-                Console.WriteLine("  检测到已安装：" + oldRoot);
-                Console.WriteLine("  将**原地升级**（你的 config.json 与 data 目录会保留）");
+                DialogResult dr = wiz.ShowDialog();
+                return (dr == DialogResult.OK || wiz.Succeeded) ? 0 : (wiz.Canceled ? 0 : 1);
             }
-            else
-            {
-                Console.WriteLine("  这是一次**干净安装**（没有找到旧版本）");
-            }
-            Console.WriteLine();
-            Console.WriteLine("  目标目录：" + dir);
-            Console.WriteLine();
-            Console.WriteLine("  按 Enter 开始安装，输入 n 取消：");
-            string ans = Console.ReadLine();
-            if (ans != null && ans.Trim().ToLowerInvariant() == "n") { Console.WriteLine("已取消。"); return 0; }
         }
-        else if (!silent)
+
+        // 静默模式：全程不弹窗、不读 stdin
+        WriteOut("正在安装 AgentSoul " + AppVer() + " 到 " + dir + " …");
+        InstallResult res = Install(self, payload, dir, upgrading, delegate(int pct, string text)
         {
-            // ★ 无控制台又不算静默：**不能读 stdin**（会把进程挂死，正是报告里那次）。
-            //   直接按静默走，并把这件事说出来（落到日志/管道里，有人接就能看见）。
-            Console.WriteLine("（无可交互控制台 —— 按静默安装处理）");
-            silent = true;
-        }
+            WriteOut("  [" + pct + "%] " + text);
+        });
 
-        Console.WriteLine("正在安装到 " + dir + " …");
-        Install(self, payload, dir);
-
-        Console.WriteLine();
-        Console.WriteLine("✓ 安装完成");
-        Console.WriteLine("  程序：" + Path.Combine(dir, "AgentSoul.exe"));
-        // ★ 2026-11-21：升级时把「你的老东西还在」说清楚。
-        //   报告里的用户最怕的是"钱包和 665MB 索引要不要重建"——答案就在数据目录里。
-        string dataDir = Path.Combine(dir, "data");
-        string legacy = FindLegacyData(dir);
-        Console.WriteLine("  数据：" + (legacy != null ? legacy : dataDir));
-        Console.WriteLine("  现有内容：" + DescribeData(legacy != null ? legacy : dataDir));
-
-        // 写 install-info.txt（老版本就在用它记录安装根与时间；这里保持一致）
-        try
-        {
-            StringBuilder info = new StringBuilder();
-            info.AppendLine("install-root=" + dir);
-            info.AppendLine("version=" + AppVer());
-            info.AppendLine("installed-at=" + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"));
-            info.AppendLine("data=" + (legacy != null ? legacy : dataDir));
-            info.AppendLine("upgraded=" + (upgrading ? "yes" : "no"));
-            File.WriteAllText(Path.Combine(dir, "install-info.txt"), info.ToString(), new UTF8Encoding(false));
-        }
-        catch (Exception e) { Console.Error.WriteLine("  警告：install-info.txt 没写成 — " + e.Message); }
-        Console.WriteLine();
-        Console.WriteLine("卸载：运行 \"" + Path.Combine(dir, "AgentSoul.exe") + "\" ？不 —— 卸载请运行");
-        Console.WriteLine("      \"" + Path.Combine(dir, "uninstall.exe") + "\"  或 设置→应用→AgentSoul");
+        WriteOut("");
+        WriteOut("✓ 安装完成（版本 " + res.Version + "）");
+        WriteOut("  程序：" + Path.Combine(dir, "AgentSoul.exe"));
+        WriteOut("  数据：" + res.DataDir);
+        WriteOut("  现有内容：" + DescribeData(res.DataDir));
+        WriteOut("  卸载：运行 \"" + Path.Combine(dir, "uninstall.exe") + "\" 或 设置→应用→AgentSoul");
         return 0;
     }
 
-    // ── 2026-11-21 新增：老安装识别 / 控制台探测 / 清点已有数据 ──────────
-
-    /// 有没有可交互控制台？无控制台时**绝不许**读 stdin（那会把进程挂死）。
-    /// ★ 判据用 Console.IsInputRedirected 的反面：重定向了说明是管道/服务在跑，
-    ///   没人能按回车。这是 .NET 里唯一可靠的「我这个进程有没有人在看」的信号。
-    /// 两个路径是不是同一个（大小写不敏感 + 归一化，用于 Windows）。
-    static bool SamePath(string a, string b)
+    public static bool SamePath(string a, string b)
     {
         if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
         try
@@ -288,25 +244,12 @@ static class Program
         catch { return false; }
     }
 
-    static bool ConsoleHasInput()
+    /// 3 层探测机器上已有的安装根（全部基于磁盘与注册表事实）：
+    /// ① 当前/首选目录 → ② HKCU Uninstall 注册表 → ③ 常见默认路径 %LOCALAPPDATA%\Programs\AgentSoul
+    public static string FindExistingInstall(string preferredDir)
     {
-        try
-        {
-            if (Console.IsInputRedirected) return false;
-            if (Console.IsOutputRedirected) return false;
-            return true;
-        }
-        catch { return false; }
-    }
-
-    /// 找一台机器上**已有的安装根**。三层判据，全部来自磁盘/注册表事实。
-    /// 返回 null = 没找到（那就是干净安装，不装成"升级成功"）。
-    static string FindExistingInstall(string preferredDir)
-    {
-        // ① 这次的目标目录里已经有 install-info.txt / data 目录 → 就是它
         if (LooksLikeInstall(preferredDir)) return Path.GetFullPath(preferredDir);
 
-        // ② 注册表卸载项（我们自己是 HKCU 写的，同用户可见）
         try
         {
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(UNINST_KEY))
@@ -320,7 +263,6 @@ static class Program
         }
         catch { }
 
-        // ③ 常见默认位置
         string[] probes = new string[] { DefaultDir() };
         for (int i = 0; i < probes.Length; i++)
             if (LooksLikeInstall(probes[i])) return Path.GetFullPath(probes[i]);
@@ -328,27 +270,24 @@ static class Program
         return null;
     }
 
-    /// 一个目录"像一次安装"的判据：有 AgentSoul.exe，**或者**有 data 目录（老实例的数据还在）。
-    /// ★ 为什么 data 也算：报告里用户的 exe 在 <install-root> 下，而 data 有明显痕迹。
-    ///   宁可把它认成安装也不要在旁边新建一份空的。
-    static bool LooksLikeInstall(string dir)
+    public static bool LooksLikeInstall(string dir)
     {
         if (string.IsNullOrEmpty(dir)) return false;
         try
         {
             if (!Directory.Exists(dir)) return false;
             if (File.Exists(Path.Combine(dir, "AgentSoul.exe"))) return true;
-            if (Directory.Exists(Path.Combine(dir, "data"))) return true;
             if (File.Exists(Path.Combine(dir, "install-info.txt"))) return true;
+            if (File.Exists(Path.Combine(Path.Combine(dir, "app"), "current.txt"))) return true;
+            if (Directory.Exists(Path.Combine(dir, "data")) && File.Exists(Path.Combine(dir, "config.json"))) return true;
         }
         catch { }
         return false;
     }
 
-    /// 老 data 目录里有什么（用来告诉用户"你的东西还在"）。只读，不碰任何文件内容。
-    static string DescribeData(string dataDir)
+    public static string DescribeData(string dataDir)
     {
-        if (string.IsNullOrEmpty(dataDir) || !Directory.Exists(dataDir)) return "(没有 data 目录)";
+        if (string.IsNullOrEmpty(dataDir) || !Directory.Exists(dataDir)) return "（全新数据目录，首次启动自动初始化）";
         StringBuilder sb = new StringBuilder();
         try
         {
@@ -357,6 +296,13 @@ static class Program
             {
                 long mb = new FileInfo(meta).Length / (1024 * 1024);
                 sb.Append("meta.sqlite ").Append(mb).Append(" MB");
+            }
+            string graph = Path.Combine(dataDir, "echo-graph.db");
+            if (File.Exists(graph))
+            {
+                long mb = Math.Max(1, new FileInfo(graph).Length / (1024 * 1024));
+                if (sb.Length > 0) sb.Append(" · ");
+                sb.Append("echo-graph.db ").Append(mb).Append(" MB");
             }
             string sessions = Path.Combine(dataDir, "sessions");
             if (Directory.Exists(sessions))
@@ -370,16 +316,14 @@ static class Program
             {
                 int n = Directory.GetFiles(secrets, "*.dpapi").Length;
                 if (sb.Length > 0) sb.Append(" · ");
-                sb.Append("密钥 ").Append(n).Append(" 条");
+                sb.Append("DPAPI 密钥 ").Append(n).Append(" 条");
             }
         }
-        catch (Exception e) { return "(读不动：" + e.Message + ")"; }
-        return sb.Length > 0 ? sb.ToString() : "(空 data 目录)";
+        catch (Exception e) { return "（读取摘要异常：" + e.Message + "）"; }
+        return sb.Length > 0 ? sb.ToString() : "（已存在 data 目录）";
     }
 
-    /// 老 data 目录在哪？三层：本目录 data → install-info.txt 里记的 → 老布局的并列 data。
-    /// ★ 关键：**不改 PATH、不移动任何文件**，只回答"该去哪读"。
-    static string FindLegacyData(string dir)
+    public static string FindLegacyData(string dir)
     {
         try
         {
@@ -403,119 +347,324 @@ static class Program
         return null;
     }
 
-    static void Install(string self, long payloadStart, string dir)
+    static bool IsPathUnder(string filePath, string rootDir)
     {
-        Directory.CreateDirectory(dir);
-
-        // ★★ 这条是从 Launcher.cs 抄来的教训：换版本时**绝不能**删掉用户的东西。
-        //   config.json（里面是 apiKey）与 data\（全部会话 / 索引 / 账本）必须先挪出来，
-        //   解压完再挪回去。原版就因为这个丢过用户的 key 和全部会话，而且不报错。
-        string[] keep = new string[] { "config.json", "data" };
-        string rescue = Path.Combine(Path.GetTempPath(), "as-setup-rescue-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-        List<string> saved = new List<string>();
-        if (Directory.Exists(dir))
+        if (string.IsNullOrEmpty(filePath) || string.IsNullOrEmpty(rootDir)) return false;
+        try
         {
-            Directory.CreateDirectory(rescue);
-            for (int i = 0; i < keep.Length; i++)
+            string f = Path.GetFullPath(filePath);
+            string r = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            return f.StartsWith(r, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// 精确停止位于 targetDir 目录树下的旧进程（AgentSoul.exe / agent-soul-kernel.exe / runtime\node.exe）。
+    /// 先发 CloseMainWindow 等 2 秒，未退出再 Kill，绝不误杀其他目录的进程。
+    public static int StopTargetProcesses(string targetDir, Action<string> log)
+    {
+        if (string.IsNullOrEmpty(targetDir) || !Directory.Exists(targetDir)) return 0;
+        int selfPid = Process.GetCurrentProcess().Id;
+        string runtimeDir = Path.Combine(targetDir, "runtime");
+        string[] names = new string[] { "AgentSoul", "agent-soul-kernel", "node" };
+        List<Process> targets = new List<Process>();
+
+        for (int n = 0; n < names.Length; n++)
+        {
+            Process[] ps = null;
+            try { ps = Process.GetProcessesByName(names[n]); } catch { continue; }
+            for (int i = 0; i < ps.Length; i++)
             {
-                string src = Path.Combine(dir, keep[i]);
-                bool isDir = Directory.Exists(src);
-                bool isFile = File.Exists(src);
-                if (!isDir && !isFile) continue;
-                string dst = Path.Combine(rescue, keep[i]);
-                try
-                {
-                    if (isDir) CopyDir(src, dst); else File.Copy(src, dst, true);
-                    saved.Add(keep[i]);
-                }
-                catch (Exception e) { Console.Error.WriteLine("  警告：没能备份 " + keep[i] + " — " + e.Message); }
+                Process p = ps[i];
+                if (p.Id == selfPid) continue;
+                string exePath = null;
+                try { exePath = p.MainModule.FileName; } catch { exePath = null; }
+                if (string.IsNullOrEmpty(exePath)) continue;
+
+                bool match = false;
+                if (string.Equals(names[n], "node", StringComparison.OrdinalIgnoreCase))
+                    match = IsPathUnder(exePath, runtimeDir);
+                else
+                    match = IsPathUnder(exePath, targetDir);
+
+                if (match) targets.Add(p);
             }
         }
 
-        // 解压载荷（覆盖程序文件）
-        //
-        // ★★★ 这里踩过一个必须记住的坑：**不能**直接把整个 exe 的 FileStream
-        //   交给 ZipArchive。它在 Read 模式下会「从流的末尾往回找 EOCD」，
-        //   而流的长度是整个 exe（stub + zip），于是它拿到的中央目录偏移
-        //   相对的不是 zip 起点 —— 报错是
-        //     「中央目录结尾中应包含的条目数与中央目录中的条目数不对应」
-        //   （实测撞到：出口一句「失败：中央目录结尾…」，一个文件都没解出来）。
-        //   ★ 值得注意的是 zip 本身没毛病：ZipFile.OpenRead(zip路径) 能正常打开 573 条。
-        //   所以正确做法是先把这个载荷落到一个临时文件，再按**独立 zip 文件**打开。
-        //   代价是多写一次 ~36 MB（几十毫秒），换掉一个查半天也想不到的错。
+        if (targets.Count == 0) return 0;
+        if (log != null) log("正在优雅停止旧版本进程（" + targets.Count + " 个）…");
+
+        // 第一阶段：对有主窗口的进程发 CloseMainWindow
+        for (int i = 0; i < targets.Count; i++)
+        {
+            try
+            {
+                if (!targets[i].HasExited && targets[i].MainWindowHandle != IntPtr.Zero)
+                    targets[i].CloseMainWindow();
+            }
+            catch { }
+        }
+
+        // 等最多 2 秒让进程优雅退出
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 2000)
+        {
+            bool anyAlive = false;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                try { if (!targets[i].HasExited) { anyAlive = true; break; } } catch { }
+            }
+            if (!anyAlive) break;
+            Thread.Sleep(100);
+        }
+
+        // 第二阶段：仍未退出的强制结束
+        int stopped = 0;
+        for (int i = 0; i < targets.Count; i++)
+        {
+            Process p = targets[i];
+            try
+            {
+                if (!p.HasExited)
+                {
+                    p.Kill();
+                    p.WaitForExit(3000);
+                }
+                stopped++;
+            }
+            catch { }
+            finally { try { p.Dispose(); } catch { } }
+        }
+
+        if (stopped > 0) Thread.Sleep(400);   // 等待 Windows 释放 exe / dll 文件句柄
+        return stopped;
+    }
+
+    static bool IsPreservedUserPath(string normRel)
+    {
+        if (string.IsNullOrEmpty(normRel)) return false;
+        string low = normRel.ToLowerInvariant();
+        if (low == "config.json" || low == "config.local.json" || low == "self.md") return true;
+        if (low == "data" || low.StartsWith("data/")) return true;
+        if (low == "workspace" || low.StartsWith("workspace/")) return true;
+        return false;
+    }
+
+    static void ExtractEntryWithRetry(ZipArchiveEntry entry, string target)
+    {
+        string parent = Path.GetDirectoryName(target);
+        if (parent != null && parent.Length > 0) Directory.CreateDirectory(parent);
+        Exception last = null;
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            try
+            {
+                entry.ExtractToFile(target, true);
+                return;
+            }
+            catch (Exception ex)
+            {
+                last = ex;
+                Thread.Sleep(300);
+            }
+        }
+        throw new IOException("无法写入文件（可能仍被占用）：" + target + " — " + (last != null ? last.Message : "unknown"), last);
+    }
+
+    static void AtomicWriteText(string filePath, string content)
+    {
+        string dir = Path.GetDirectoryName(filePath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = filePath + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+        File.WriteAllText(tmp, content, new UTF8Encoding(false));
+        if (File.Exists(filePath))
+        {
+            try
+            {
+                File.Replace(tmp, filePath, null);
+                return;
+            }
+            catch
+            {
+                File.Copy(tmp, filePath, true);
+                try { File.Delete(tmp); } catch { }
+                return;
+            }
+        }
+        File.Move(tmp, filePath);
+    }
+
+    static bool FileNonEmpty(string p)
+    {
+        try { return File.Exists(p) && new FileInfo(p).Length > 0; }
+        catch { return false; }
+    }
+
+    public class InstallResult
+    {
+        public string Version;
+        public string TargetDir;
+        public string DataDir;
+        public int ExtractedFiles;
+        public int PreservedFiles;
+        public int StoppedProcesses;
+    }
+
+    public static InstallResult Install(string self, long payloadStart, string dir, bool upgrading, Action<int, string> onProgress)
+    {
+        Action<int, string> report = delegate(int pct, string msg)
+        {
+            if (onProgress != null) onProgress(pct, msg);
+        };
+
+        Directory.CreateDirectory(dir);
+
+        // ① 升级前精确停止目标目录旧进程（AgentSoul.exe / agent-soul-kernel.exe / runtime\node.exe）
+        report(8, "检查并停止目标目录下运行中的旧进程…");
+        int stopped = StopTargetProcesses(dir, delegate(string m) { report(12, m); });
+        if (stopped > 0) report(16, "已停止 " + stopped + " 个旧进程，文件句柄已释放");
+
+        // ② 记录旧版本指针以便失败回滚（保留旧 app/<prevVer>/ 目录）
+        string appDir = Path.Combine(dir, "app");
+        string curTxt = Path.Combine(appDir, "current.txt");
+        string prevVer = "";
+        try { if (File.Exists(curTxt)) prevVer = File.ReadAllText(curTxt, Encoding.UTF8).Trim(); } catch { prevVer = ""; }
+
+        string newVer = AppVer();
         string payloadTmp = Path.Combine(Path.GetTempPath(), "as-payload-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".zip");
+        int extracted = 0;
+        int preserved = 0;
+        bool switched = false;
+
         try
         {
+            report(20, "正在提取安装包载荷…");
             using (FileStream src = File.OpenRead(self))
             using (FileStream dst = File.Create(payloadTmp))
             {
                 src.Position = payloadStart;
                 byte[] buf = new byte[1 << 20];
-                int n;
-                while ((n = src.Read(buf, 0, buf.Length)) > 0) dst.Write(buf, 0, n);
+                long remaining = PayloadLength > 0 ? PayloadLength : (src.Length - payloadStart);
+                while (remaining > 0)
+                {
+                    int n = src.Read(buf, 0, (int)Math.Min((long)buf.Length, remaining));
+                    if (n <= 0) break;
+                    dst.Write(buf, 0, n);
+                    remaining -= n;
+                }
             }
+
+            report(28, "正在解包程序文件（绝不覆盖你的配置与数据）…");
             using (ZipArchive zip = ZipFile.OpenRead(payloadTmp))
             {
-                int n = 0;
+                // 预读 zip 内的 app/current.txt，确定目标版本号，先不写入磁盘
                 foreach (ZipArchiveEntry e in zip.Entries)
                 {
-                    // ★ 两种分隔符都要换成平台分隔符：zip 规范要求 '/'，
-                    //   但 PowerShell 的 Compress-Archive 实际写的是 '\\'（实测 567 条全是反斜杠）。
-                    //   只处理一种的话，换个打包工具就会解出「名字里带斜杠」的怪文件。
-                    string safeName = e.FullName.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar);
-                    string rel = safeName;
-                    string target = Path.Combine(dir, rel);
-                    // ★ 目录条目要先归一化成 '/' 再判断结尾。
-                    //   Compress-Archive 写的目录条目是 "app\\1.0.65\\src\\modes\\"（反斜杠结尾），
-                    //   只判 EndsWith("/") 会漏掉它，于是拿目录名去 ExtractToFile →
-                    //   「未能找到路径 …\src\modes\ 的一部分」（实测撞到）。
-                    if (e.FullName.Replace('\\', '/').EndsWith("/")) { Directory.CreateDirectory(target); continue; }
-                    string parent = Path.GetDirectoryName(target);
-                    if (parent != null && parent.Length > 0) Directory.CreateDirectory(parent);
-                    e.ExtractToFile(target, true);
-                    n++;
+                    string norm = e.FullName.Replace('\\', '/');
+                    if (string.Equals(norm, "app/current.txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8))
+                        {
+                            string v = sr.ReadToEnd().Trim();
+                            if (v.Length > 0) newVer = v;
+                        }
+                        break;
+                    }
                 }
-                Console.WriteLine("  解开 " + n + " 个文件");
+
+                int total = Math.Max(1, zip.Entries.Count);
+                int idx = 0;
+                foreach (ZipArchiveEntry e in zip.Entries)
+                {
+                    idx++;
+                    string norm = e.FullName.Replace('\\', '/');
+                    if (string.IsNullOrEmpty(norm)) continue;
+                    // app/current.txt 留到校验全部通过后原子切换
+                    if (string.Equals(norm, "app/current.txt", StringComparison.OrdinalIgnoreCase)) continue;
+
+                    string rel = norm.Replace('/', Path.DirectorySeparatorChar);
+                    string target = Path.Combine(dir, rel);
+
+                    if (norm.EndsWith("/"))
+                    {
+                        Directory.CreateDirectory(target);
+                        continue;
+                    }
+
+                    // 零损保护用户资产：config.json / config.local.json / data/ / workspace/ / SELF.md 已存在则绝不覆盖
+                    if (IsPreservedUserPath(norm) && File.Exists(target))
+                    {
+                        preserved++;
+                        continue;
+                    }
+
+                    ExtractEntryWithRetry(e, target);
+                    extracted++;
+
+                    if (idx % 60 == 0 || idx == total)
+                    {
+                        int pct = 28 + (int)((idx * 56L) / total);
+                        report(pct, "正在解包程序文件（" + extracted + " / " + total + "）…");
+                    }
+                }
             }
+
+            // ③ 校验核心文件完整性后再原子切换 app/current.txt
+            report(86, "正在校验核心文件完整性…");
+            string verDir = Path.Combine(appDir, newVer);
+            string[] mustHave = new string[]
+            {
+                Path.Combine(dir, "AgentSoul.exe"),
+                Path.Combine(Path.Combine(dir, "runtime"), "node.exe"),
+                Path.Combine(Path.Combine(verDir, "src"), "index.mjs"),
+                Path.Combine(Path.Combine(verDir, "src"), "core-entry.mjs")
+            };
+            for (int i = 0; i < mustHave.Length; i++)
+            {
+                if (!FileNonEmpty(mustHave[i]))
+                    throw new IOException("安装校验失败：关键文件缺失或为空 — " + mustHave[i]);
+            }
+
+            report(90, "正在原子切换版本指针 app/current.txt → " + newVer + " …");
+            AtomicWriteText(curTxt, newVer + "\n");
+            switched = true;
+        }
+        catch
+        {
+            // 失败回滚：清理残缺新版本目录，确保 app/current.txt 仍指回旧版本
+            try
+            {
+                if (!switched && !string.IsNullOrEmpty(newVer) && !string.Equals(newVer, prevVer, StringComparison.OrdinalIgnoreCase))
+                {
+                    string badVerDir = Path.Combine(appDir, newVer);
+                    if (Directory.Exists(badVerDir)) SafeDelete(badVerDir);
+                }
+                if (!string.IsNullOrEmpty(prevVer)) AtomicWriteText(curTxt, prevVer + "\n");
+            }
+            catch { }
+            throw;
         }
         finally
         {
-            // 临时载荷必须删掉 —— 它和安装包一样大，留着就是一次 36 MB 的垃圾。
             try { if (File.Exists(payloadTmp)) File.Delete(payloadTmp); } catch { }
         }
 
-        // 把用户的东西放回原处（覆盖包里同名文件 —— 用户的配置优先）
-        for (int i = 0; i < saved.Count; i++)
-        {
-            string name = saved[i];
-            string src = Path.Combine(rescue, name);
-            string dst = Path.Combine(dir, name);
-            try
-            {
-                if (Directory.Exists(src)) { if (Directory.Exists(dst)) SafeDelete(dst); CopyDir(src, dst); }
-                else { File.Copy(src, dst, true); }
-                Console.WriteLine("  已保留你的 " + name);
-            }
-            catch (Exception e) { Console.Error.WriteLine("  警告：没能恢复 " + name + " — " + e.Message); }
-        }
-        try { if (Directory.Exists(rescue)) SafeDelete(rescue); } catch { }
-
-        // 卸载器：把安装器自己复制一份过去（同一个 exe 认 /uninstall）
+        // ④ 卸载器、快捷方式、注册表项与 install-info.txt
+        report(93, "正在写入卸载程序、快捷方式与系统注册信息…");
         try { File.Copy(self, Path.Combine(dir, "uninstall.exe"), true); }
-        catch (Exception e) { Console.Error.WriteLine("  警告：卸载器没复制成 — " + e.Message); }
+        catch (Exception e) { WriteErr("  警告：卸载器没复制成 — " + e.Message); }
 
-        // 快捷方式
-        try { MakeShortcuts(dir); } catch (Exception e) { Console.Error.WriteLine("  警告：快捷方式没建成 — " + e.Message); }
+        try { MakeShortcuts(dir); }
+        catch (Exception e) { WriteErr("  警告：快捷方式没建成 — " + e.Message); }
 
-        // 卸载项（HKCU，不需要管理员）
         try
         {
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(UNINST_KEY))
             {
                 if (k != null)
                 {
-                    k.SetValue("DisplayName", "AgentSoul " + AppVer());
-                    k.SetValue("DisplayVersion", AppVer());
+                    k.SetValue("DisplayName", "AgentSoul " + newVer);
+                    k.SetValue("DisplayVersion", newVer);
                     k.SetValue("Publisher", "cyanwell");
                     k.SetValue("InstallLocation", dir);
                     k.SetValue("UninstallString", "\"" + Path.Combine(dir, "uninstall.exe") + "\" /uninstall");
@@ -524,68 +673,68 @@ static class Program
                     k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                     long kb = 0;
                     try { kb = DirSize(dir) / 1024; } catch { }
-                    if (kb > 0) k.SetValue("EstimatedSize", (int)kb, RegistryValueKind.DWord);
+                    if (kb > 0) k.SetValue("EstimatedSize", (int)Math.Min((long)int.MaxValue, kb), RegistryValueKind.DWord);
                 }
             }
         }
-        catch (Exception e) { Console.Error.WriteLine("  警告：注册表项没写进 — " + e.Message); }
+        catch (Exception e) { WriteErr("  警告：注册表项没写进 — " + e.Message); }
+
+        string dataDir = Path.Combine(dir, "data");
+        string legacy = FindLegacyData(dir);
+        string activeData = legacy != null ? legacy : dataDir;
+        try
+        {
+            StringBuilder info = new StringBuilder();
+            info.AppendLine("install-root=" + dir);
+            info.AppendLine("version=" + newVer);
+            info.AppendLine("installed-at=" + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"));
+            info.AppendLine("data=" + activeData);
+            info.AppendLine("upgraded=" + (upgrading ? "yes" : "no"));
+            AtomicWriteText(Path.Combine(dir, "install-info.txt"), info.ToString());
+        }
+        catch (Exception e) { WriteErr("  警告：install-info.txt 没写成 — " + e.Message); }
+
+        report(100, upgrading
+            ? ("升级完成（v" + newVer + " · 已完整保留你的配置与数据）")
+            : ("安装完成（v" + newVer + "）"));
+
+        InstallResult res = new InstallResult();
+        res.Version = newVer;
+        res.TargetDir = dir;
+        res.DataDir = activeData;
+        res.ExtractedFiles = extracted;
+        res.PreservedFiles = preserved;
+        res.StoppedProcesses = stopped;
+        return res;
     }
 
-    static int Uninstall()
+    static int Uninstall(bool silent)
     {
         string self = Assembly.GetExecutingAssembly().Location;
         string dir = Path.GetDirectoryName(self);
-        Console.WriteLine("卸载 AgentSoul（目录 " + dir + "）…");
 
-        // ★★★ 2026-11-21：**只杀自己安装目录下的进程**。
-        //
-        //   原来的写法是 Process.GetProcessesByName("AgentSoul") —— 按**镜像名**全杀，
-        //   不看路径。后果是实测出来的：
-        //     我在这台机器上跑"安装到临时目录 → 启动 → 卸载"的端到端验证，
-        //     卸载那一步把**生产环境正在跑的 AgentSoul 一并杀掉**了
-        //     （生产 data/shutdown.log 里多出一条 reason=exit:0）。
-        //   而卸载是用户天天会做的事 —— 于是"我在 A 目录试装一个，B 目录的实例被干掉了"。
-        //
-        //   ★ 判据只能用可执行文件路径：进程名全机器一样，路径才分得开。
-        //   ★ core 是 node.exe 起的子进程，会被壳自己的优雅退出带走；壳死后 core 也跟着退
-        //     （Shell.cs 里那个"父进程退出时我跟着退"的看门狗）。
-        //   所以这里只处理壳，按路径过滤；杀不到的**如实说**，不静默。
-        int stopped = 0;
-        int skipped = 0;
-        try
+        if (!silent)
         {
-            string selfDir = "";
-            try { selfDir = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar); } catch { }
-            Process[] ps = Process.GetProcessesByName("AgentSoul");
-            for (int i = 0; i < ps.Length; i++)
+            try
             {
-                bool mine = false;
-                try
-                {
-                    string exePath = ps[i].MainModule.FileName;
-                    if (!string.IsNullOrEmpty(exePath))
-                    {
-                        string exeDir = Path.GetFullPath(Path.GetDirectoryName(exePath)).TrimEnd(Path.DirectorySeparatorChar);
-                        mine = string.Equals(exeDir, selfDir, StringComparison.OrdinalIgnoreCase);
-                    }
-                }
-                catch { mine = false; }   // 读不到路径 = 不敢断定是自己的 → 不杀
-                if (!mine) { skipped++; continue; }
-                try { ps[i].Kill(); stopped++; } catch { }
+                Application.EnableVisualStyles();
+                DialogResult ans = MessageBox.Show(
+                    "确定要卸载 AgentSoul 吗？\r\n\r\n安装目录：" + dir
+                    + "\r\n\r\n放心：你的 config.json、DPAPI 密钥、data/ 记忆索引、workspace/ 与 SELF.md 会完整保留在原位。",
+                    "卸载 AgentSoul",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (ans != DialogResult.Yes) return 0;
             }
-            Console.WriteLine("  已停止 " + stopped + " 个进程"
-                + (skipped > 0 ? "（另有 " + skipped + " 个 AgentSoul 不在本目录下，没动它）" : ""));
+            catch { }
         }
-        catch (Exception e) { Console.WriteLine("  停进程时出错（不影响删文件）：" + e.Message); }
 
-        // ★★★ 卸载只删**程序文件**，用户的 config.json 与 data 留在原地。
-        //
-        //   第一版我写的是「把它们挪到 %TEMP%\as-keep-*」—— 那是想错了两步：
-        //     ① 用户根本找不到；② 挪完之后 Directory.Delete(dir) 还会失败，
-        //     留下一个空壳目录（实测：卸载后「安装目录还在: true」）。
-        //   正确行为：原地不动，只跳过这两个名字。数据在用户自己知道的路径上，
-        //   要删是他自己的事，卸载程序不该代劳、更不该搬走。
-        string[] keep = new string[] { "config.json", "data" };
+        WriteOut("卸载 AgentSoul（目录 " + dir + "）…");
+        int stopped = StopTargetProcesses(dir, delegate(string m) { WriteOut("  " + m); });
+        WriteOut("  已停止 " + stopped + " 个本目录进程");
+
+        // 卸载只删程序文件，用户 config.json / config.local.json / data / workspace / SELF.md 留在原地
+        string[] keep = new string[] { "config.json", "config.local.json", "data", "workspace", "SELF.md" };
         int removed = 0;
         int kept = 0;
         if (Directory.Exists(dir))
@@ -597,38 +746,35 @@ static class Program
                 for (int k = 0; k < keep.Length; k++)
                 {
                     string keepPath = Path.Combine(dir, keep[k]);
-                    if (files[i].StartsWith(keepPath, StringComparison.OrdinalIgnoreCase)) { isKept = true; break; }
+                    if (string.Equals(files[i], keepPath, StringComparison.OrdinalIgnoreCase)
+                        || files[i].StartsWith(keepPath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    {
+                        isKept = true;
+                        break;
+                    }
                 }
                 if (isKept) { kept++; continue; }
                 try { File.Delete(files[i]); removed++; } catch { }
             }
-            // 只在「没有留下任何用户数据」时才把目录整棵删掉
             try
             {
                 if (kept == 0) Directory.Delete(dir, true);
                 else
                 {
-                    // 自底向上清空目录（保留还有文件的那些）
                     string[] subs = Directory.GetDirectories(dir, "*", SearchOption.AllDirectories);
                     Array.Sort(subs);
                     Array.Reverse(subs);
-                    for (int i = 0; i < subs.Length; i++) { try { if (Directory.GetFileSystemEntries(subs[i]).Length == 0) Directory.Delete(subs[i]); } catch { } }
+                    for (int i = 0; i < subs.Length; i++)
+                    {
+                        try { if (Directory.GetFileSystemEntries(subs[i]).Length == 0) Directory.Delete(subs[i]); } catch { }
+                    }
                 }
             }
             catch { }
         }
-        Console.WriteLine("  已删除 " + removed + " 个程序文件");
+        WriteOut("  已删除 " + removed + " 个程序文件");
 
-        // ★★★ 卸载器删不掉自己 —— 它正在运行，文件被占用。
-        //
-        //   第一版写成 `cmd /c "ping -n 3 & del self"`，实测**不可靠**：
-        //   那时 uninstall.exe 已经是 96 MB（装了什么就复制成什么），
-        //   两秒内 cmd 还没等到句柄释放就执行 del，删失败且不重试，
-        //   于是卸载完留着一个 91 MB 的垃圾（实测：残留 uninstall.exe 95,891,536 B）。
-        //
-        //   现在改成：写一个**独立的 .cmd 脚本**（不是 cmd /c 内联 —— 内联时
-        //   cmd 自己就占着父进程的句柄），脚本里循环重试 20 次、每次等 1 秒，
-        //   删完 exe 再删脚本自己。本进程立刻返回，不阻塞。
+        // 自删卸载器脚本（重试 20 次）
         try
         {
             string selfPath = Assembly.GetExecutingAssembly().Location;
@@ -641,15 +787,12 @@ static class Program
                 sb.AppendLine("setlocal");
                 sb.AppendLine("set RETRY=0");
                 sb.AppendLine(":wait");
-                // 最多等 20 秒：句柄释放慢（杀毒扫描、索引器）时也能删掉
                 sb.AppendLine("if %RETRY% GEQ 20 goto cleanup");
                 sb.AppendLine("ping -n 2 127.0.0.1 >nul");
                 sb.AppendLine("if exist \"" + selfPath + "\" del /f /q \"" + selfPath + "\" >nul 2>&1");
                 sb.AppendLine("if exist \"" + selfPath + "\" ( set /a RETRY+=1 & goto wait )");
                 sb.AppendLine(":cleanup");
-                // 目录若已空就一并删掉（用户数据还在时 rmdir 会失败，那是对的）
                 sb.AppendLine("if exist \"" + selfDir + "\" rmdir \"" + selfDir + "\" >nul 2>&1");
-                // 最后删自己
                 sb.AppendLine("(goto) 2>nul & del /f /q \"%~f0\"");
                 File.WriteAllText(scriptPath, sb.ToString(), Encoding.Default);
                 ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + scriptPath + "\"");
@@ -661,7 +804,6 @@ static class Program
         }
         catch { }
 
-        // 快捷方式与注册表
         try
         {
             string sm = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), APP_NAME);
@@ -672,22 +814,25 @@ static class Program
         catch { }
         try { Registry.CurrentUser.DeleteSubKeyTree(UNINST_KEY, false); } catch { }
 
-        Console.WriteLine("✓ 已卸载");
-        if (kept > 0)
+        WriteOut("✓ 已卸载");
+        if (!silent)
         {
-            Console.WriteLine("  ★ 你的数据留在原位，没有动：");
-            Console.WriteLine("      " + Path.Combine(dir, "config.json") + "  （含 API Key）");
-            Console.WriteLine("      " + Path.Combine(dir, "data") + "  （会话 / 索引 / 账本）");
-            Console.WriteLine("    要彻底清干净，自己删这两个即可。");
+            try
+            {
+                MessageBox.Show(
+                    "AgentSoul 程序文件已卸载完成。\r\n\r\n你的数据与配置（config.json / data / workspace）已完整保留在：\r\n" + dir,
+                    "卸载完成",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            catch { }
         }
         return 0;
     }
 
-
     static void MakeShortcuts(string dir)
     {
         string exe = Path.Combine(dir, "AgentSoul.exe");
-        // 用 PowerShell 建 .lnk：WScript.Shell 是 COM，最省事且不要额外依赖。
         string ps =
             "$ws = New-Object -ComObject WScript.Shell; " +
             "$p1 = '" + exe.Replace("'", "''") + "'; " +
@@ -704,17 +849,6 @@ static class Program
         psi.WindowStyle = ProcessWindowStyle.Hidden;
         Process p = Process.Start(psi);
         p.WaitForExit(20000);
-    }
-
-    static void CopyDir(string from, string to)
-    {
-        Directory.CreateDirectory(to);
-        string[] subs = Directory.GetDirectories(from);
-        for (int i = 0; i < subs.Length; i++)
-            CopyDir(subs[i], Path.Combine(to, Path.GetFileName(subs[i])));
-        string[] files = Directory.GetFiles(from);
-        for (int i = 0; i < files.Length; i++)
-            File.Copy(files[i], Path.Combine(to, Path.GetFileName(files[i])), true);
     }
 
     static void SafeDelete(string d)
@@ -734,5 +868,363 @@ static class Program
         string[] files = Directory.GetFiles(d, "*", SearchOption.AllDirectories);
         for (int i = 0; i < files.Length; i++) { try { s += new FileInfo(files[i]).Length; } catch { } }
         return s;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 极简现代暗色墨曜风格 WinForms 安装向导（双击默认展示，无黑框）
+// ═══════════════════════════════════════════════════════════════════════════
+class SetupWizardForm : Form
+{
+    readonly string _selfPath;
+    readonly long _payloadStart;
+    readonly string _detectedOldRoot;
+    bool _upgrading;
+    bool _installing;
+    bool _finished;
+    string _installedDir;
+
+    public bool Succeeded { get; private set; }
+    public bool Canceled { get; private set; }
+
+    Label _lblBadge;
+    Label _lblDesc;
+    Label _lblDataInfo;
+    TextBox _txtDir;
+    Button _btnBrowse;
+    ProgressBar _bar;
+    Label _lblStatus;
+    CheckBox _chkLaunch;
+    Button _btnPrimary;
+    Button _btnCancel;
+
+    public SetupWizardForm(string selfPath, long payloadStart, string initialDir, string detectedOldRoot, bool upgrading)
+    {
+        _selfPath = selfPath;
+        _payloadStart = payloadStart;
+        _detectedOldRoot = detectedOldRoot;
+        _upgrading = upgrading;
+        _installedDir = initialDir;
+
+        Text = "AgentSoul " + Program.AppVer() + " 安装向导";
+        ClientSize = new Size(600, 448);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = true;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(14, 17, 23);
+        ForeColor = Color.FromArgb(230, 237, 243);
+        Font = new Font("Microsoft YaHei", 9.5F);
+        try { Icon = Icon.ExtractAssociatedIcon(selfPath); } catch { }
+
+        BuildUi(initialDir);
+        RefreshModeUi();
+    }
+
+    void BuildUi(string initialDir)
+    {
+        // 顶部标题区
+        Label lblTitle = new Label();
+        lblTitle.Text = "AgentSoul v" + Program.AppVer();
+        lblTitle.Font = new Font("Microsoft YaHei", 18F, FontStyle.Bold);
+        lblTitle.ForeColor = Color.FromArgb(244, 246, 250);
+        lblTitle.Location = new Point(28, 22);
+        lblTitle.AutoSize = true;
+        Controls.Add(lblTitle);
+
+        _lblBadge = new Label();
+        _lblBadge.Location = new Point(28, 60);
+        _lblBadge.Size = new Size(544, 24);
+        _lblBadge.Font = new Font("Microsoft YaHei", 9.5F, FontStyle.Bold);
+        Controls.Add(_lblBadge);
+
+        // 说明卡片
+        Panel card = new Panel();
+        card.Location = new Point(28, 94);
+        card.Size = new Size(544, 114);
+        card.BackColor = Color.FromArgb(22, 27, 34);
+        card.BorderStyle = BorderStyle.FixedSingle;
+
+        _lblDesc = new Label();
+        _lblDesc.Location = new Point(16, 14);
+        _lblDesc.Size = new Size(510, 56);
+        _lblDesc.ForeColor = Color.FromArgb(212, 220, 230);
+        _lblDesc.Font = new Font("Microsoft YaHei", 9.5F);
+        card.Controls.Add(_lblDesc);
+
+        _lblDataInfo = new Label();
+        _lblDataInfo.Location = new Point(16, 74);
+        _lblDataInfo.Size = new Size(510, 28);
+        _lblDataInfo.ForeColor = Color.FromArgb(142, 158, 176);
+        _lblDataInfo.Font = new Font("Microsoft YaHei", 8.8F);
+        card.Controls.Add(_lblDataInfo);
+
+        Controls.Add(card);
+
+        // 安装目录选择区
+        Label lblDirCap = new Label();
+        lblDirCap.Text = "安装目录";
+        lblDirCap.Location = new Point(28, 224);
+        lblDirCap.AutoSize = true;
+        lblDirCap.ForeColor = Color.FromArgb(168, 178, 192);
+        Controls.Add(lblDirCap);
+
+        _txtDir = new TextBox();
+        _txtDir.Location = new Point(28, 250);
+        _txtDir.Size = new Size(432, 28);
+        _txtDir.BackColor = Color.FromArgb(22, 27, 34);
+        _txtDir.ForeColor = Color.FromArgb(230, 237, 243);
+        _txtDir.BorderStyle = BorderStyle.FixedSingle;
+        _txtDir.Font = new Font("Consolas", 9.5F);
+        _txtDir.Text = initialDir;
+        _txtDir.TextChanged += new EventHandler(OnDirChanged);
+        Controls.Add(_txtDir);
+
+        _btnBrowse = new Button();
+        _btnBrowse.Text = "浏览…";
+        _btnBrowse.Location = new Point(470, 249);
+        _btnBrowse.Size = new Size(102, 28);
+        _btnBrowse.FlatStyle = FlatStyle.Flat;
+        _btnBrowse.FlatAppearance.BorderColor = Color.FromArgb(56, 66, 80);
+        _btnBrowse.BackColor = Color.FromArgb(30, 36, 46);
+        _btnBrowse.ForeColor = Color.FromArgb(220, 228, 238);
+        _btnBrowse.Click += new EventHandler(OnBrowseClick);
+        Controls.Add(_btnBrowse);
+
+        // 实时进度条 + 状态行
+        _bar = new ProgressBar();
+        _bar.Location = new Point(28, 298);
+        _bar.Size = new Size(544, 18);
+        _bar.Minimum = 0;
+        _bar.Maximum = 100;
+        _bar.Value = 0;
+        _bar.Style = ProgressBarStyle.Continuous;
+        Controls.Add(_bar);
+
+        _lblStatus = new Label();
+        _lblStatus.Location = new Point(28, 324);
+        _lblStatus.Size = new Size(544, 38);
+        _lblStatus.ForeColor = Color.FromArgb(156, 170, 186);
+        _lblStatus.Font = new Font("Microsoft YaHei", 9F);
+        _lblStatus.Text = "准备就绪。点击下方按钮开始。";
+        Controls.Add(_lblStatus);
+
+        // 底部控制栏
+        _chkLaunch = new CheckBox();
+        _chkLaunch.Text = "安装完成后启动 AgentSoul";
+        _chkLaunch.Checked = true;
+        _chkLaunch.AutoSize = true;
+        _chkLaunch.Location = new Point(28, 392);
+        _chkLaunch.ForeColor = Color.FromArgb(210, 220, 232);
+        Controls.Add(_chkLaunch);
+
+        _btnCancel = new Button();
+        _btnCancel.Text = "取消";
+        _btnCancel.Location = new Point(358, 384);
+        _btnCancel.Size = new Size(96, 36);
+        _btnCancel.FlatStyle = FlatStyle.Flat;
+        _btnCancel.FlatAppearance.BorderColor = Color.FromArgb(56, 66, 80);
+        _btnCancel.BackColor = Color.FromArgb(28, 33, 42);
+        _btnCancel.ForeColor = Color.FromArgb(198, 208, 220);
+        _btnCancel.Click += new EventHandler(OnCancelClick);
+        Controls.Add(_btnCancel);
+
+        _btnPrimary = new Button();
+        _btnPrimary.Location = new Point(464, 384);
+        _btnPrimary.Size = new Size(108, 36);
+        _btnPrimary.FlatStyle = FlatStyle.Flat;
+        _btnPrimary.FlatAppearance.BorderSize = 0;
+        _btnPrimary.ForeColor = Color.White;
+        _btnPrimary.Font = new Font("Microsoft YaHei", 9.5F, FontStyle.Bold);
+        _btnPrimary.Click += new EventHandler(OnPrimaryClick);
+        Controls.Add(_btnPrimary);
+
+        FormClosing += new FormClosingEventHandler(OnWizardClosing);
+    }
+
+    void RefreshModeUi()
+    {
+        string target = _txtDir.Text.Trim();
+        bool isOld = Program.LooksLikeInstall(target);
+        _upgrading = isOld;
+
+        if (_upgrading)
+        {
+            _lblBadge.Text = "● 检测到已安装版本 · 无损原地升级模式";
+            _lblBadge.ForeColor = Color.FromArgb(88, 214, 141);
+            _lblDesc.Text = "检测到已有 AgentSoul 安装。将自动停止旧进程并无损原地升级：\r\n完整保留你的 config.json、DPAPI 密钥、data/ 记忆索引、workspace/ 与 SELF.md。";
+            string dataDir = Program.FindLegacyData(target);
+            if (dataDir == null) dataDir = Path.Combine(target, "data");
+            _lblDataInfo.Text = "现有数据：" + Program.DescribeData(dataDir);
+            _txtDir.ReadOnly = (_detectedOldRoot != null && Program.SamePath(target, _detectedOldRoot));
+            _btnBrowse.Text = _txtDir.ReadOnly ? "更改目录…" : "浏览…";
+            _btnPrimary.Text = "立即升级";
+            _btnPrimary.BackColor = Color.FromArgb(35, 134, 54);
+        }
+        else
+        {
+            _lblBadge.Text = "● 全新干净安装模式 · 无需管理员权限";
+            _lblBadge.ForeColor = Color.FromArgb(100, 172, 255);
+            _lblDesc.Text = "未检测到旧版本，将干净安装到所选目录（无需管理员权限）。\r\n包含完整 AgentSoul v4 桌面壳、内置向量模型、Rust 内核与原生模块。";
+            _lblDataInfo.Text = "所有配置与记忆数据独立存放在安装目录内，卸载时默认保留用户数据。";
+            _txtDir.ReadOnly = false;
+            _btnBrowse.Text = "浏览…";
+            _btnPrimary.Text = "立即安装";
+            _btnPrimary.BackColor = Color.FromArgb(47, 129, 247);
+        }
+    }
+
+    void OnDirChanged(object sender, EventArgs e)
+    {
+        if (_installing || _finished) return;
+        RefreshModeUi();
+    }
+
+    void OnBrowseClick(object sender, EventArgs e)
+    {
+        if (_installing || _finished) return;
+        using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+        {
+            fbd.Description = "选择 AgentSoul 安装目录";
+            fbd.ShowNewFolderButton = true;
+            if (Directory.Exists(_txtDir.Text.Trim())) fbd.SelectedPath = _txtDir.Text.Trim();
+            if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
+            {
+                _txtDir.ReadOnly = false;
+                _txtDir.Text = fbd.SelectedPath;
+                RefreshModeUi();
+            }
+        }
+    }
+
+    void OnCancelClick(object sender, EventArgs e)
+    {
+        if (_installing) return;
+        Canceled = true;
+        DialogResult = DialogResult.Cancel;
+        Close();
+    }
+
+    void OnWizardClosing(object sender, FormClosingEventArgs e)
+    {
+        if (_installing)
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (!_finished) Canceled = true;
+    }
+
+    void OnPrimaryClick(object sender, EventArgs e)
+    {
+        if (_finished)
+        {
+            if (_chkLaunch.Checked) LaunchInstalledApp();
+            DialogResult = DialogResult.OK;
+            Close();
+            return;
+        }
+        if (_installing) return;
+
+        string dir = _txtDir.Text.Trim();
+        if (string.IsNullOrEmpty(dir))
+        {
+            MessageBox.Show(this, "请先选择有效的安装目录。", "AgentSoul 安装向导", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        _installedDir = dir;
+        _installing = true;
+        _txtDir.ReadOnly = true;
+        _btnBrowse.Enabled = false;
+        _btnCancel.Enabled = false;
+        _btnPrimary.Enabled = false;
+        _bar.Value = 2;
+        _lblStatus.ForeColor = Color.FromArgb(148, 198, 255);
+        _lblStatus.Text = _upgrading ? "正在准备无损升级…" : "正在准备安装…";
+
+        bool isUpgrade = _upgrading;
+        Thread worker = new Thread(delegate()
+        {
+            try
+            {
+                Program.InstallResult res = Program.Install(_selfPath, _payloadStart, dir, isUpgrade, delegate(int pct, string msg)
+                {
+                    SetProgress(pct, msg);
+                });
+                BeginInvoke(new MethodInvoker(delegate()
+                {
+                    _installing = false;
+                    _finished = true;
+                    Succeeded = true;
+                    _bar.Value = 100;
+                    _lblStatus.ForeColor = Color.FromArgb(88, 214, 141);
+                    _lblStatus.Text = (isUpgrade ? "✓ 原地升级完成！" : "✓ 安装完成！")
+                        + "（解包 " + res.ExtractedFiles + " 个文件"
+                        + (res.PreservedFiles > 0 ? "，已完整保留 " + res.PreservedFiles + " 项用户资产" : "")
+                        + "）";
+                    _btnPrimary.Text = _chkLaunch.Checked ? "完成并启动" : "完成";
+                    _btnPrimary.BackColor = Color.FromArgb(35, 134, 54);
+                    _btnPrimary.Enabled = true;
+                    _btnCancel.Text = "关闭";
+                    _btnCancel.Enabled = true;
+                }));
+            }
+            catch (Exception ex)
+            {
+                BeginInvoke(new MethodInvoker(delegate()
+                {
+                    _installing = false;
+                    _bar.Value = 0;
+                    _lblStatus.ForeColor = Color.FromArgb(255, 128, 118);
+                    _lblStatus.Text = "✗ 安装失败：" + ex.Message;
+                    _btnBrowse.Enabled = true;
+                    _btnCancel.Enabled = true;
+                    _btnPrimary.Enabled = true;
+                    MessageBox.Show(this,
+                        "安装过程中出错（旧版本与你的数据已完整保留，未受破坏）：\r\n\r\n" + ex.Message,
+                        "安装失败",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }));
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+    }
+
+    void SetProgress(int pct, string msg)
+    {
+        try
+        {
+            if (IsDisposed) return;
+            BeginInvoke(new MethodInvoker(delegate()
+            {
+                try
+                {
+                    int v = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+                    _bar.Value = v;
+                    _lblStatus.Text = msg;
+                }
+                catch { }
+            }));
+        }
+        catch { }
+    }
+
+    void LaunchInstalledApp()
+    {
+        try
+        {
+            string exe = Path.Combine(_installedDir, "AgentSoul.exe");
+            if (File.Exists(exe))
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(exe);
+                psi.WorkingDirectory = _installedDir;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+        }
+        catch { }
     }
 }

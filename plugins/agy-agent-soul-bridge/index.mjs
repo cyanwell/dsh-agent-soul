@@ -13,15 +13,27 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import process from 'node:process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connectWs } from '../dsh-agent-soul-bridge/ws.js';
-import {
+
+// ★ 2026-12-02 复核修（PR #37）：兼容源码树与安装包（app/<ver>/src）两种目录布局。
+async function loadAntigravityModule() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const cands = [path.resolve(here, '../../src/migrate/antigravity.mjs')];
+  try {
+    const ver = fs.readFileSync(path.resolve(here, '../../app/current.txt'), 'utf8').trim();
+    if (ver && !/[\\/]|\.\./.test(ver)) cands.push(path.resolve(here, '../../app', ver, 'src/migrate/antigravity.mjs'));
+  } catch { /* 不是安装包布局 */ }
+  for (const c of cands) if (fs.existsSync(c)) return import(pathToFileURL(c).href);
+  throw new Error('找不到 src/migrate/antigravity.mjs（试过：' + cands.join(' ; ') + '）');
+}
+const {
   defaultAntigravityRoot,
   listAntigravityConversations,
   resolveTranscriptPath,
   readAntigravityTranscript,
   toAgyFrames,
-} from '../../src/migrate/antigravity.mjs';
+} = await loadAntigravityModule();
 
 const VERSION = '0.1.0';
 const TAG = '[agy-bridge]';
@@ -78,18 +90,37 @@ let reconnectTimer = null;
 let stopping = false;
 
 function buildHello() {
+  // ★ 2026-12-02：显式声明 Antigravity 真实能力矩阵 —— 支持只读状态/会话感知/MCP，
+  //   明确声明不支持 events/subscribe、followup、context/surgery，消除虚假故障计数风暴。
+  const capabilities = {
+    mcp: true,
+    sessionSync: true,
+    hostStatus: true,
+    controlChannel: true,
+    eventsSubscribe: false,
+    'events/subscribe': false,
+    events: false,
+    followup: false,
+    activeWake: false,
+    contextSurgery: false,
+    'context/surgery': false,
+    pruner: false,
+    huanqi: false,
+  };
   return {
     type: 'hello',
     host: 'antigravity',
-    caps: ['agy-sessions', 'agy-session', 'events'],
+    caps: ['agy-sessions', 'agy-session'],
+    capabilities,
     meta: {
       plugin: 'agy-agent-soul-bridge',
       version: VERSION,
       pid: process.pid,
       stubs: [],
+      capabilities,
       runtime: 'antigravity',
       bridgePort: BRIDGE_PORT,
-      note: 'Antigravity SQLite + transcript + ConversationService bridge',
+      note: 'Antigravity SQLite + transcript + ConversationService bridge (read-only status/session + MCP)',
     },
   };
 }
@@ -198,7 +229,12 @@ async function handleExec(msg) {
       const data = await callConversationService('CreateConversation', body);
       return reply(true, { data });
     }
-    return reply(false, { error: `unsupported capability/action: ${cap}/${action}`, stage: 'dispatch' });
+    return reply(false, {
+      unsupported: true,
+      reason: 'capability_unsupported',
+      error: `unsupported capability/action: ${cap}/${action}`,
+      stage: 'dispatch',
+    });
   } catch (e) {
     return reply(false, { error: e?.message || String(e), stage: e?.stage || 'exec' });
   }

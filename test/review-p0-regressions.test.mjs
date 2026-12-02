@@ -36,11 +36,21 @@ test('waker read stays public while decision mutation requires authentication', 
   assert.equal(needsAuth('/api/waker/decide', 'POST'), true)
 })
 
+import { execFileSync } from 'node:child_process'
+
 test('settings and echo inline UI scripts parse after error-state fixes', () => {
   for (const name of ['settings.html', 'echo.html']) {
     const html = fs.readFileSync(new URL('../src/web/' + name, import.meta.url), 'utf8')
-    const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).filter((x) => x.trim())
-    assert.ok(scripts.length > 0, name + ' has inline script')
-    for (const script of scripts) assert.doesNotThrow(() => new vm.Script(script, { filename: name }), name)
+    const blocks = [...html.matchAll(/<script(\s[^>]*)?>([\s\S]*?)<\/script>/gi)]
+      .map((m) => ({ attrs: m[1] || '', code: m[2] || '' }))
+      .filter((x) => x.code.trim())
+    assert.ok(blocks.length > 0, name + ' has inline script')
+    for (const b of blocks) {
+      if (/\btype\s*=\s*['"]module['"]/i.test(b.attrs)) {
+        assert.doesNotThrow(() => execFileSync(process.execPath, ['--input-type=module', '--check'], { input: b.code, stdio: ['pipe', 'pipe', 'pipe'] }), name)
+      } else {
+        assert.doesNotThrow(() => new vm.Script(b.code, { filename: name }), name)
+      }
+    }
   }
 })

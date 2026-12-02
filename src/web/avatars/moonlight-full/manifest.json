@@ -1,0 +1,30 @@
+{
+  "id": "moonlight-full",
+  "name": "月蝶星灵 · 全身正装原画",
+  "subtitle": "三视图正面全身原画 · 2.5D 呼吸/发丝/裙摆流光与星眸追踪",
+  "preview": "base.png",
+  "layers": {
+    "base": "base.png"
+  },
+  "rig": {
+    "headPivotY": 0.16,
+    "neckY": 0.18,
+    "shoulderY": 0.23,
+    "waistY": 0.35,
+    "eyeY": 0.105,
+    "eyeLeftX": 0.455,
+    "eyeRightX": 0.545,
+    "mouthY": 0.135,
+    "breathAmp": 0.014,
+    "swayAmp": 0.012,
+    "hairWaveAmp": 0.01
+  },
+  "palette": {
+    "accent": "#93C5FD",
+    "secondary": "#A78BFA",
+    "healthy": "#3DD9B3",
+    "warn": "#F5B841",
+    "aura": "#C4B5FD"
+  },
+  "createdAt": "2026-12-02T10:35:00Z"
+}

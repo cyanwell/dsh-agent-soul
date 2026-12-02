@@ -3,16 +3,16 @@
  *
  * 读取两处一手数据（全程只读，绝不改 Antigravity 自己的库和日志）：
  *   1. <antigravityRoot>/conversation_summaries.db (SQLite: conversation_summaries + conversations_fts)
- *   2. <antigravityRoot>/brain/<cid>/.system_generated/logs/transcript_full.jsonl（回退 transcript.jsonl）
- *
- * 注：conversations/<cid>.db 的 steps 表存的是 protobuf 二进制，不在此硬解；
- *     元信息走 SQLite，逐轮正文走 transcript_full.jsonl / transcript.jsonl。
+ *      —— 统一经 src/db/engine.mjs 的 openExternalReadonly 打开，遵守全仓 node:sqlite 单入口铁律；
+ *   2. <antigravityRoot>/brain/<cid>/.system_generated/logs/transcript_full.jsonl（严格真源）
+ *      及 <antigravityRoot>/conversations/<cid>.db（真源存在性与步数探测）；
+ *      ★ 绝不把截断版 transcript.jsonl 当权威真源（除非调用方显式传 allowCompact: true）。
  */
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openExternalReadonly } from '../db/engine.mjs';
 
 export function defaultAntigravityRoot() {
   return process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
@@ -32,7 +32,7 @@ export function listAntigravityConversations(agyRoot = defaultAntigravityRoot())
   if (!fs.existsSync(dbPath)) {
     return { ok: false, dbPath, conversations: [], error: 'conversation_summaries.db 不存在' };
   }
-  const db = new DatabaseSync(dbPath, { readOnly: true, readBigInts: true });
+  const db = openExternalReadonly(dbPath, { readBigInts: true });
   try {
     const rows = db.prepare(`
       SELECT conversation_id, title, preview, step_count, last_modified_time,
@@ -58,19 +58,108 @@ export function listAntigravityConversations(agyRoot = defaultAntigravityRoot())
 }
 
 /**
- * 解析会话对应的 transcript 路径（优先 transcript_full.jsonl，其次 transcript.jsonl）。
+ * 探测 conversations/<cid>.db 真源是否存在，并只读统计 steps 行数（不硬解 protobuf）。
  */
-export function resolveTranscriptPath(cid, agyRoot = defaultAntigravityRoot(), overridePath = null) {
-  if (overridePath && fs.existsSync(overridePath)) {
-    const full = path.join(path.dirname(overridePath), 'transcript_full.jsonl');
-    return fs.existsSync(full) ? full : overridePath;
+export function inspectConversationDb(cid, agyRoot = defaultAntigravityRoot()) {
+  const dbPath = path.join(agyRoot, 'conversations', `${cid}.db`);
+  if (!fs.existsSync(dbPath)) return { exists: false, dbPath, stepRows: 0 };
+  let db = null;
+  try {
+    db = openExternalReadonly(dbPath, { readBigInts: true });
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='steps'").get();
+    if (!tbl) return { exists: true, dbPath, stepRows: 0 };
+    const r = db.prepare('SELECT COUNT(*) AS n FROM steps').get();
+    return { exists: true, dbPath, stepRows: Number(r && r.n ? r.n : 0) };
+  } catch {
+    return { exists: true, dbPath, stepRows: 0 };
+  } finally {
+    if (db) { try { db.close(); } catch {} }
   }
+}
+
+/**
+ * 解析 Antigravity 会话的真源路径与权威性：
+ *   1. 严格优先 transcript_full.jsonl（authoritative: true）；
+ *   2. 同时探测 conversations/<cid>.db（若无 transcript_full.jsonl，标记 conversations_db）；
+ *   3. 截断版 transcript.jsonl 仅标记 truncatedOnly: true，绝不作为权威真源返回，
+ *      除非调用方显式传 allowCompact: true。
+ */
+export function resolveTranscriptSource(cid, agyRoot = defaultAntigravityRoot(), overridePath = null, opts = {}) {
+  const allowCompact = opts && opts.allowCompact === true;
+  const convDbPath = path.join(agyRoot, 'conversations', `${cid}.db`);
+  const hasConvDb = fs.existsSync(convDbPath);
+
+  if (overridePath && fs.existsSync(overridePath)) {
+    const base = path.basename(overridePath).toLowerCase();
+    const fullSibling = path.join(path.dirname(overridePath), 'transcript_full.jsonl');
+    if (fs.existsSync(fullSibling)) {
+      return {
+        path: fullSibling,
+        kind: 'transcript_full',
+        authoritative: true,
+        truncatedOnly: false,
+        conversationsDbPath: hasConvDb ? convDbPath : null,
+      };
+    }
+    if (base === 'transcript.jsonl' && !allowCompact) {
+      return {
+        path: null,
+        compactPath: overridePath,
+        kind: hasConvDb ? 'conversations_db' : 'transcript_compact_skipped',
+        authoritative: false,
+        truncatedOnly: true,
+        conversationsDbPath: hasConvDb ? convDbPath : null,
+      };
+    }
+    return {
+      path: overridePath,
+      kind: base === 'transcript.jsonl' ? 'transcript_compact' : 'transcript_override',
+      authoritative: base !== 'transcript.jsonl',
+      truncatedOnly: base === 'transcript.jsonl',
+      conversationsDbPath: hasConvDb ? convDbPath : null,
+    };
+  }
+
   const logsDir = path.join(agyRoot, 'brain', cid, '.system_generated', 'logs');
   const fullPath = path.join(logsDir, 'transcript_full.jsonl');
-  if (fs.existsSync(fullPath)) return fullPath;
+  if (fs.existsSync(fullPath)) {
+    return {
+      path: fullPath,
+      kind: 'transcript_full',
+      authoritative: true,
+      truncatedOnly: false,
+      conversationsDbPath: hasConvDb ? convDbPath : null,
+    };
+  }
+
   const compactPath = path.join(logsDir, 'transcript.jsonl');
-  if (fs.existsSync(compactPath)) return compactPath;
-  return null;
+  const hasCompact = fs.existsSync(compactPath);
+  if (hasCompact && allowCompact) {
+    return {
+      path: compactPath,
+      kind: 'transcript_compact',
+      authoritative: false,
+      truncatedOnly: true,
+      conversationsDbPath: hasConvDb ? convDbPath : null,
+    };
+  }
+
+  return {
+    path: null,
+    compactPath: hasCompact ? compactPath : null,
+    kind: hasConvDb ? 'conversations_db' : (hasCompact ? 'transcript_compact_skipped' : 'none'),
+    authoritative: false,
+    truncatedOnly: hasCompact,
+    conversationsDbPath: hasConvDb ? convDbPath : null,
+  };
+}
+
+/**
+ * 解析会话对应的权威 transcript 路径：
+ * 严格优先 transcript_full.jsonl；绝不默认返回截断版 transcript.jsonl（除非 opts.allowCompact === true）。
+ */
+export function resolveTranscriptPath(cid, agyRoot = defaultAntigravityRoot(), overridePath = null, opts = {}) {
+  return resolveTranscriptSource(cid, agyRoot, overridePath, opts).path;
 }
 
 /**
@@ -100,6 +189,23 @@ function truncateText(s, maxLen) {
 }
 
 /**
+ * 对超大单条 tool trace 做长度截断与头尾摘要，防止单行撑爆帧容器与全文索引。
+ */
+export function summarizeToolTrace(raw, maxLen = 1200) {
+  const str = typeof raw === 'string' ? raw.trim() : (() => {
+    try { return JSON.stringify(raw); } catch { return String(raw || ''); }
+  })().trim();
+  if (!str) return '';
+  if (str.length <= maxLen) return str;
+  const headLen = Math.max(200, Math.floor(maxLen * 0.7));
+  const tailLen = Math.max(80, Math.min(240, maxLen - headLen - 64));
+  const lines = str.split(/\r?\n/).length;
+  return str.slice(0, headLen)
+    + `\n...[tool trace truncated: ${str.length} chars, ${lines} lines]...\n`
+    + str.slice(str.length - tailLen);
+}
+
+/**
  * 去掉 Antigravity USER_INPUT 外层系统包装标签，保留用户真实请求正文。
  */
 function cleanUserContent(content) {
@@ -111,12 +217,12 @@ function cleanUserContent(content) {
 
 /**
  * 把 Antigravity transcript 记录转为 agent-soul soul_index 可接收的帧。
- * 注意：src/session/frame.mjs 的 extractText() 只从 user / assistant / system / event
- *       读 frame.text，因此工具回执以 type='event' 落盘，确保全文进 index.jsonl 可检索。
+ * 统一写入 host: 'antigravity' 命名空间（同时保留 harness: 'antigravity' 兼容既有字段）。
  */
 export function toAgyFrames(records, opts = {}) {
   const sinceStep = Number.isFinite(opts.sinceStepIndex) ? Number(opts.sinceStepIndex) : -1;
   const maxStepLen = Number(opts.maxStepLen) > 0 ? Number(opts.maxStepLen) : 4000;
+  const maxToolTraceLen = Number(opts.maxToolTraceLen) > 0 ? Number(opts.maxToolTraceLen) : 1200;
   const frames = [];
   let maxStepIndex = sinceStep;
 
@@ -126,6 +232,7 @@ export function toAgyFrames(records, opts = {}) {
     if (idx > maxStepIndex) maxStepIndex = idx;
 
     const baseMeta = {
+      host: 'antigravity',
       harness: 'antigravity',
       stepIndex: idx,
       t: r.created_at || null,
@@ -147,10 +254,15 @@ export function toAgyFrames(records, opts = {}) {
       }
       if (Array.isArray(r.tool_calls) && r.tool_calls.length) {
         const names = r.tool_calls.map((tc) => tc && tc.name).filter(Boolean);
-        if (names.length) parts.push('[tool_calls] ' + names.join(', '));
+        if (names.length) {
+          const callSummary = names.length > 16
+            ? names.slice(0, 16).join(', ') + ` ...(+${names.length - 16} calls)`
+            : names.join(', ');
+          parts.push('[tool_calls] ' + callSummary);
+        }
       }
       if (!parts.length && r.thinking && String(r.thinking).trim()) {
-        parts.push('[thinking] ' + String(r.thinking).trim());
+        parts.push('[thinking] ' + summarizeToolTrace(r.thinking, maxToolTraceLen));
       }
       const text = parts.join('\n');
       if (!text) continue;
@@ -162,7 +274,7 @@ export function toAgyFrames(records, opts = {}) {
       continue;
     }
 
-    if (r.type === 'SYSTEM_MESSAGE' || r.type === 'GENERIC') {
+    if (r.type === 'SYSTEM_MESSAGE' || r.type === 'GENERIC' || r.type === 'TOOL_RESULT') {
       const text = String(r.content || '').trim();
       if (!text || text === 'OK') continue;
       // 跳过 update_focus / update_steps 的纯时间戳回执噪音
@@ -170,10 +282,14 @@ export function toAgyFrames(records, opts = {}) {
       const clean = text.replace(/^Created At:[^\n]*\n(?:Completed At:[^\n]*\n)*/m, '').trim();
       if (!clean) continue;
       const frameType = r.type === 'SYSTEM_MESSAGE' ? 'system' : 'event';
+      const summarized = summarizeToolTrace(clean, Math.min(maxStepLen, maxToolTraceLen));
       frames.push({
         type: frameType,
-        text: truncateText(clean, Math.min(maxStepLen, 2000)),
-        meta: baseMeta,
+        text: summarized,
+        meta: {
+          ...baseMeta,
+          ...(clean.length > Math.min(maxStepLen, maxToolTraceLen) ? { truncated: true, originalChars: clean.length } : {}),
+        },
       });
     }
   }
@@ -187,7 +303,7 @@ export function toAgyFrames(records, opts = {}) {
 export function readAntigravityFtsFallback(cid, agyRoot = defaultAntigravityRoot()) {
   const dbPath = path.join(agyRoot, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) return [];
-  const db = new DatabaseSync(dbPath, { readOnly: true, readBigInts: true });
+  const db = openExternalReadonly(dbPath, { readBigInts: true });
   try {
     const rows = db.prepare(`
       SELECT chunk_index, chunk_first_step, chunk_last_step, title, user_body, agent_body
@@ -200,8 +316,8 @@ export function readAntigravityFtsFallback(cid, agyRoot = defaultAntigravityRoot
       const idx = Number(row.chunk_index);
       const u = toStr(row.user_body).trim();
       const a = toStr(row.agent_body).trim();
-      if (u) out.push({ type: 'user', text: u, meta: { harness: 'antigravity', ftsChunk: idx } });
-      if (a) out.push({ type: 'assistant', text: a, meta: { harness: 'antigravity', ftsChunk: idx } });
+      if (u) out.push({ type: 'user', text: u, meta: { host: 'antigravity', harness: 'antigravity', ftsChunk: idx } });
+      if (a) out.push({ type: 'assistant', text: a, meta: { host: 'antigravity', harness: 'antigravity', ftsChunk: idx } });
     }
     return out;
   } finally {

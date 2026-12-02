@@ -1,0 +1,35 @@
+AgentSoul v4 - Third-Party Notices
+
+1) Node.js v22.22.2 (bundled in release packages: runtime\node.exe)
+   License: MIT-style license (full text ships as runtime\LICENSE-node.txt).
+
+2) Microsoft Edge WebView2 SDK
+   (bundled DLLs: Microsoft.Web.WebView2.Core.dll,
+    Microsoft.Web.WebView2.WinForms.dll, WebView2Loader.dll - NuGet 1.0.4314.35)
+   Redistributable under the Microsoft Edge WebView2 SDK license terms.
+
+3) Microsoft Edge WebView2 Runtime - NOT bundled.
+   Ships with Microsoft Edge on Windows. AgentSoul detects it at startup.
+
+4) Three.js & OrbitControls (src\web\vendor\three.module.min.js, OrbitControls.js,
+   postprocessing\, shaders\)
+   License: MIT License (full text ships as src\web\vendor\LICENSE-three.txt).
+
+5) React & ReactDOM (src\web\vendor\react.min.js, react-dom.min.js)
+   License: MIT License (Meta Platforms, Inc.).
+
+6) BGE-small-zh-v1.5 & @huggingface/transformers / onnxruntime-node (models\)
+   Model weights: MIT License (BAAI).
+   Transformers.js: Apache-2.0 License.
+   ONNX Runtime: MIT License (Microsoft).
+
+7) Native Rust Kernel (native\agent-soul-kernel, compiled as bin\agent-soul-kernel.exe)
+   Built with open-source Rust crates under MIT / Apache-2.0 dual licenses, including:
+   - axum (MIT)
+   - tokio (MIT)
+   - serde / serde_json (MIT OR Apache-2.0)
+   - parking_lot (MIT OR Apache-2.0)
+
+8) Bundled Aurabot Native Integration (src\aurabot\)
+   Embedded open-source QQ/OneBot chat subsystem integrated under compatible
+   permissive terms for AgentSoul Native runtime.

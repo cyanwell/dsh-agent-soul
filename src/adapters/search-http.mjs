@@ -13,6 +13,8 @@
 //   搜索本身 1.4-1.9 秒（bigram 预筛 + 原文子串核实），**不放在消息处理路径上**。
 // ============================================================================
 
+// ★ 2026-12-02 复核修：补全缺失的 node:fs 导入，使库后建时能自动清除 storeErr 并打开 meta.sqlite。
+import fs from 'node:fs'
 import { openMetaStore } from '../db/index.mjs'
 
 const DEFAULT_LIMIT = 20
@@ -173,7 +175,21 @@ export function handleSearchEndpoint (req, res, opts) {
     reply(200, payload)
   } catch (e) {
     failures++
-    reply(500, { ok: false, error: '检索失败', detail: String((e && e.message) || e).slice(0, 300) })
+    const code = (e && typeof e.code === 'string' && e.code) || 'SEARCH_FAILED'
+    if (code === 'MIGRATION_REQUIRED' || code === 'SCHEMA_TOO_NEW' || code === 'MIGRATION_HISTORY_BROKEN' || code === 'STORE_CLOSED') {
+      dropStore()
+      reply(503, { ok: false, error: '索引库还没就绪', code, detail: String((e && e.message) || e).slice(0, 300) })
+    } else {
+      reply(500, { ok: false, error: '检索失败', code, detail: String((e && e.message) || e).slice(0, 300) })
+    }
   }
   return true
+}
+
+/** 丢掉缓存的只读连接（下次请求重新打开）。测试与 core 收尾也用它。 */
+export function dropStore () {
+  if (store) { try { store.close() } catch {} }
+  store = null
+  storeErr = null
+  cache.clear()
 }

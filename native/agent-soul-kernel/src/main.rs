@@ -9,19 +9,23 @@ use axum::{
     Json, Router,
 };
 use diagnose::{diagnose_session_file, DiagnoseReport};
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::{
-    build_or_refresh_index, read_recent_frames, scan_sessions, search_all, search_session,
+    build_or_refresh_index, read_frames, scan_sessions, search_all, search_rows, search_session,
     IndexRow, KernelIndex, SessionMeta,
 };
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
+
+const DIAG_CACHE_MAX_ENTRIES: usize = 64;
 
 #[derive(Clone)]
 struct AppState {
@@ -29,17 +33,114 @@ struct AppState {
     soul_root: Option<PathBuf>,
     started_at: Instant,
     index: Arc<RwLock<KernelIndex>>,
-    build_lock: Arc<Mutex<()>>,
-    diag_cache: Arc<RwLock<HashMap<String, CachedDiagnose>>>,
-    diag_inflight: Arc<Mutex<HashMap<String, bool>>>,
+    building: Arc<AtomicBool>,
+    pending_pushes: Arc<SyncMutex<Vec<(String, IndexRow)>>>,
+    build_lock: Arc<AsyncMutex<()>>,
+    diag_cache: Arc<RwLock<DiagCache>>,
+    diag_inflight: Arc<SyncMutex<HashSet<String>>>,
     soul_cache: Arc<RwLock<Option<CachedSoul>>>,
+    soul_scanning: Arc<AtomicBool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
 struct CachedDiagnose {
     at: Instant,
+    last_access: u64,
     report: DiagnoseReport,
+}
+
+struct DiagCache {
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<String, CachedDiagnose>,
+}
+
+impl DiagCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, sid: &str) -> Option<(Instant, DiagnoseReport)> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(sid)?;
+        entry.last_access = tick;
+        Some((entry.at, entry.report.clone()))
+    }
+
+    fn insert(&mut self, sid: String, report: DiagnoseReport) {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(
+            sid,
+            CachedDiagnose {
+                at: Instant::now(),
+                last_access: tick,
+                report,
+            },
+        );
+        while self.entries.len() > self.max_entries {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, sid: &str) -> bool {
+        self.entries.contains_key(sid)
+    }
+}
+
+/// RAII guard ensuring `diag_inflight` entry is always released on exit, timeout, or panic.
+struct InflightGuard {
+    inflight: Arc<SyncMutex<HashSet<String>>>,
+    sid: String,
+}
+
+impl InflightGuard {
+    fn try_acquire(inflight: Arc<SyncMutex<HashSet<String>>>, sid: String) -> Option<Self> {
+        let mut set = inflight.lock();
+        if !set.insert(sid.clone()) {
+            return None;
+        }
+        drop(set);
+        Some(Self { inflight, sid })
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.inflight.lock().remove(&self.sid);
+    }
+}
+
+/// RAII guard ensuring `building` atomic flag always resets even on cancellation or panic.
+struct BuildingGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for BuildingGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -88,13 +189,37 @@ fn current_rss_mb() -> u64 {
             return (c.working_set_size as u64) / 1048576;
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string("/proc/self/statm") {
+            if let Some(pages) = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u64>().ok()) {
+                return (pages * 4096) / 1048576;
+            }
+        }
+    }
     0
+}
+
+fn is_valid_session_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && !sid.contains("..")
+        && !sid.contains('/')
+        && !sid.contains('\\')
+        && !sid.contains('\0')
 }
 
 fn scan_soul_dir(root: &Path) -> CachedSoul {
     let t0 = Instant::now();
     let skip_dirs = [
-        "node_modules", ".git", "data", "_bak", "_backup", "_backups", ".cache", "dist", "build",
+        "node_modules",
+        ".git",
+        "data",
+        "_bak",
+        "_backup",
+        "_backups",
+        ".cache",
+        "dist",
+        "build",
     ];
     let ok_exts = [
         "md", "markdown", "txt", "json", "jsonl", "mjs", "cjs", "js", "ts", "tsx", "html", "css",
@@ -115,14 +240,21 @@ fn scan_soul_dir(root: &Path) -> CachedSoul {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            let Ok(ft) = entry.file_type() else { continue };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             if ft.is_dir() {
                 if skip_dirs.iter().any(|s| *s == name_s) {
                     continue;
                 }
                 stack.push((entry.path(), depth + 1));
             } else if ft.is_file() {
-                let Some(ext) = entry.path().extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) else {
+                let Some(ext) = entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                else {
                     continue;
                 };
                 if !ok_exts.iter().any(|x| *x == ext) {
@@ -147,66 +279,100 @@ fn scan_soul_dir(root: &Path) -> CachedSoul {
     }
 }
 
+async fn refresh_soul_cache(st: &AppState, root: PathBuf) -> Option<CachedSoul> {
+    let scanned = tokio::task::spawn_blocking(move || scan_soul_dir(&root)).await;
+    if let Ok(res) = scanned {
+        *st.soul_cache.write() = Some(res.clone());
+        Some(res)
+    } else {
+        None
+    }
+}
+
+fn trigger_soul_cache_bg(st: AppState, root: PathBuf) {
+    if st
+        .soul_scanning
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = BuildingGuard {
+            flag: st.soul_scanning.clone(),
+        };
+        let _ = refresh_soul_cache(&st, root).await;
+    });
+}
+
 async fn ensure_index(state: &AppState, fresh: bool) {
     let should_build = {
-        let idx = state.index.read().unwrap();
+        let idx = state.index.read();
         fresh || !idx.built
     };
     if !should_build {
         return;
     }
     let _guard = state.build_lock.lock().await;
-    let still_needed = {
-        let idx = state.index.read().unwrap();
-        fresh || !idx.built
-    };
-    if !still_needed {
-        return;
-    }
-    let data_dir = state.data_dir.clone();
-    let prev_opt = {
-        let idx = state.index.read().unwrap();
-        if idx.built {
-            Some(KernelIndex {
-                built: idx.built,
-                building: false,
-                metas: idx.metas.clone(),
-                rows_by_sid: idx.rows_by_sid.clone(),
-                fp: idx.fp.clone(),
-                total_rows: idx.total_rows,
-                data_bytes: idx.data_bytes,
-                cache_bytes: idx.cache_bytes,
-                last_build_ms: idx.last_build_ms,
-            })
-        } else {
-            None
+    let prev_snap = {
+        let idx = state.index.write();
+        if !fresh && idx.built {
+            return;
         }
+        // Mark `building = true` under the index write lock so any concurrent push_row
+        // either landed in `prev_snap` or will be captured in `pending_pushes`.
+        state.building.store(true, Ordering::Release);
+        idx.snapshot_for_refresh()
     };
+    let _building_guard = BuildingGuard {
+        flag: state.building.clone(),
+    };
+
+    let data_dir = state.data_dir.clone();
     let built = tokio::task::spawn_blocking(move || {
-        build_or_refresh_index(&data_dir, prev_opt.as_ref(), fresh)
+        build_or_refresh_index(&data_dir, prev_snap.as_ref(), fresh)
     })
     .await;
-    if let Ok(new_idx) = built {
-        let mut w = state.index.write().unwrap();
-        *w = new_idx;
+
+    if let Ok(mut new_idx) = built {
+        // Lock ordering invariant: always acquire `index` before `pending_pushes`.
+        let mut idx_w = state.index.write();
+        let pending = {
+            let mut q = state.pending_pushes.lock();
+            std::mem::take(&mut *q)
+        };
+        new_idx.merge_pending(pending);
+        *idx_w = new_idx;
+        state.building.store(false, Ordering::Release);
     }
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
-    let idx = st.index.read().unwrap();
+    let building = st.building.load(Ordering::Acquire);
+    let (built, total_rows, sessions, data_bytes, cache_bytes, last_build_ms) = {
+        let idx = st.index.read();
+        (
+            idx.built,
+            idx.total_rows,
+            idx.metas.len(),
+            idx.data_bytes,
+            idx.cache_bytes,
+            idx.last_build_ms,
+        )
+    };
     Json(json!({
         "ok": true,
         "engine": "rust",
         "pid": std::process::id(),
         "uptimeMs": st.started_at.elapsed().as_millis() as u64,
         "rssMB": current_rss_mb(),
-        "indexBuilt": idx.built,
-        "indexBuilding": idx.building,
-        "indexRows": idx.total_rows,
-        "sessions": idx.metas.len(),
-        "dataBytes": idx.data_bytes,
-        "cacheBytes": idx.cache_bytes,
-        "lastBuildMs": idx.last_build_ms,
+        "indexBuilt": built,
+        "indexBuilding": building,
+        "indexRows": total_rows,
+        "sessions": sessions,
+        "dataBytes": data_bytes,
+        "cacheBytes": cache_bytes,
+        "lastBuildMs": last_build_ms,
     }))
 }
 
@@ -223,7 +389,7 @@ async fn overview(State(st): State<AppState>, Query(q): Query<OverviewQuery>) ->
     if fresh {
         ensure_index(&st, true).await;
     } else {
-        let built = st.index.read().unwrap().built;
+        let built = st.index.read().built;
         if !built {
             let st_bg = st.clone();
             tokio::spawn(async move {
@@ -232,31 +398,69 @@ async fn overview(State(st): State<AppState>, Query(q): Query<OverviewQuery>) ->
         }
     }
 
-    let (sessions_cnt, index_rows, built, data_bytes, cache_bytes, search_ms, search_hits) = {
-        let idx = st.index.read().unwrap();
-        if idx.built {
-            let (sms, shits) = if let Some(first) = idx.metas.first() {
-                let ts = Instant::now();
-                let h = search_session(&idx, &first.id, "会话", 5000).len();
-                (Some(ts.elapsed().as_millis() as u64), h)
-            } else {
-                (None, 0)
-            };
-            (
-                idx.metas.len(),
-                idx.total_rows,
-                true,
-                idx.data_bytes,
-                idx.cache_bytes,
-                sms,
-                shits,
-            )
+    // Read snapshot from index and immediately release the read lock before any CPU search or disk IO.
+    let (built, sessions_cnt_idx, index_rows, data_bytes_idx, cache_bytes_idx, probe_target) = {
+        let idx = st.index.read();
+        let probe = if idx.built {
+            idx.metas.first().and_then(|first| {
+                idx.rows_by_sid
+                    .get(&first.id)
+                    .map(|rows| (first.id.clone(), Arc::clone(rows)))
+            })
         } else {
+            None
+        };
+        (
+            idx.built,
+            idx.metas.len(),
+            idx.total_rows,
+            idx.data_bytes,
+            idx.cache_bytes,
+            probe,
+        )
+    };
+
+    let (sessions_cnt, data_bytes, cache_bytes, search_ms, search_hits) = if built {
+        let (sms, shits) = if let Some((sid, rows)) = probe_target {
+            let ts = Instant::now();
+            let h = search_rows(&sid, rows.as_slice(), "会话", 5000).len();
+            (Some(ts.elapsed().as_millis() as u64), h)
+        } else {
+            (None, 0)
+        };
+        (sessions_cnt_idx, data_bytes_idx, cache_bytes_idx, sms, shits)
+    } else {
+        // Never perform disk scanning while holding the index read lock.
+        let disk_stats = tokio::task::spawn_blocking(move || {
             let metas = scan_sessions(&data_dir, false);
             let (db, cb) = store::measure_disk_stats(&data_dir, &metas);
-            (metas.len(), 0usize, false, db, cb, None, 0usize)
-        }
+            (metas.len(), db, cb)
+        })
+        .await
+        .unwrap_or((0, 0, 0));
+        (disk_stats.0, disk_stats.1, disk_stats.2, None, 0usize)
     };
+
+    // Soul directory scan cache (also never holds index lock; refreshes via spawn_blocking).
+    let soul_snapshot = if let Some(root) = st.soul_root.clone() {
+        let cached = st.soul_cache.read().clone();
+        if fresh {
+            refresh_soul_cache(&st, root).await.or(cached)
+        } else {
+            let need_refresh = match &cached {
+                Some(hit) => hit.at.elapsed() > Duration::from_secs(30),
+                None => true,
+            };
+            if need_refresh {
+                trigger_soul_cache_bg(st.clone(), root);
+            }
+            cached
+        }
+    } else {
+        st.soul_cache.read().clone()
+    };
+
+    let building = st.building.load(Ordering::Acquire);
 
     Json(json!({
         "ok": true,
@@ -264,6 +468,7 @@ async fn overview(State(st): State<AppState>, Query(q): Query<OverviewQuery>) ->
         "sessions": sessions_cnt,
         "indexRows": index_rows,
         "indexBuilt": built,
+        "indexBuilding": building,
         "dataBytes": data_bytes,
         "cacheBytes": cache_bytes,
         "dataMB": ((data_bytes as f64 / 1048576.0) * 10.0).round() / 10.0,
@@ -271,6 +476,7 @@ async fn overview(State(st): State<AppState>, Query(q): Query<OverviewQuery>) ->
         "searchMs": search_ms,
         "searchHits": search_hits,
         "rssMB": current_rss_mb(),
+        "soul": soul_snapshot,
         "tookMs": t0.elapsed().as_millis() as u64,
     }))
 }
@@ -286,11 +492,11 @@ async fn search_handler(State(st): State<AppState>, Query(q): Query<SearchQuery>
     let t0 = Instant::now();
     let needle = q.q.unwrap_or_default();
     if needle.trim().is_empty() {
-        return Json(json!({ "ok": true, "hits": [], "tookMs": 0 }));
+        return Json(json!({ "ok": true, "engine": "rust", "hits": [], "tookMs": 0 }));
     }
     ensure_index(&st, false).await;
     let lim = q.limit.unwrap_or(100).clamp(1, 500);
-    let idx = st.index.read().unwrap();
+    let idx = st.index.read();
     let hits = if let Some(sid) = q.session.as_deref().filter(|s| !s.is_empty()) {
         search_session(&idx, sid, &needle, lim)
     } else {
@@ -305,42 +511,137 @@ async fn search_handler(State(st): State<AppState>, Query(q): Query<SearchQuery>
 }
 
 #[derive(Deserialize)]
-struct SessionsQuery {
-    fresh: Option<String>,
+struct SessionSearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
 }
 
-async fn sessions_handler(State(st): State<AppState>, Query(q): Query<SessionsQuery>) -> Json<Value> {
+async fn session_search_handler(
+    State(st): State<AppState>,
+    AxumPath(sid): AxumPath<String>,
+    Query(q): Query<SessionSearchQuery>,
+) -> impl IntoResponse {
+    if !is_valid_session_id(&sid) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid session id" })),
+        );
+    }
+    let t0 = Instant::now();
+    let needle = q.q.unwrap_or_default();
+    if needle.trim().is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "engine": "rust", "hits": [], "tookMs": 0 })),
+        );
+    }
+    ensure_index(&st, false).await;
+    let lim = q.limit.unwrap_or(100).clamp(1, 500);
+    let rows_opt = st.index.read().rows_by_sid.get(&sid).cloned();
+    let hits = match rows_opt {
+        Some(rows) => search_rows(&sid, rows.as_slice(), &needle, lim),
+        None => Vec::new(),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "engine": "rust",
+            "hits": hits,
+            "tookMs": t0.elapsed().as_millis() as u64,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct SessionsQuery {
+    fresh: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn sessions_handler(
+    State(st): State<AppState>,
+    Query(q): Query<SessionsQuery>,
+) -> Json<Value> {
     let t0 = Instant::now();
     let fresh = q.fresh.as_deref() == Some("1");
-    let data_dir = st.data_dir.clone();
-    let metas: Vec<SessionMeta> = tokio::task::spawn_blocking(move || scan_sessions(&data_dir, fresh))
-        .await
-        .unwrap_or_default();
+    let metas: Vec<SessionMeta> = if !fresh {
+        let cached_opt = {
+            let idx = st.index.read();
+            if idx.built {
+                Some(idx.metas.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(m) = cached_opt {
+            m
+        } else {
+            let data_dir = st.data_dir.clone();
+            tokio::task::spawn_blocking(move || scan_sessions(&data_dir, false))
+                .await
+                .unwrap_or_default()
+        }
+    } else {
+        let data_dir = st.data_dir.clone();
+        tokio::task::spawn_blocking(move || scan_sessions(&data_dir, true))
+            .await
+            .unwrap_or_default()
+    };
+
+    let total = metas.len();
+    let offset = q.offset.unwrap_or(0).min(total);
+    let slice: Vec<SessionMeta> = match q.limit {
+        Some(lim) => metas.into_iter().skip(offset).take(lim).collect(),
+        None => metas.into_iter().skip(offset).collect(),
+    };
+
     Json(json!({
         "ok": true,
         "engine": "rust",
-        "sessions": metas,
+        "total": total,
+        "offset": offset,
+        "sessions": slice,
         "tookMs": t0.elapsed().as_millis() as u64,
     }))
 }
 
 #[derive(Deserialize)]
-struct RecentQuery {
+struct FramesQuery {
     limit: Option<usize>,
+    tail: Option<String>,
 }
 
-async fn session_recent_handler(
+async fn session_frames_handler(
     State(st): State<AppState>,
     AxumPath(sid): AxumPath<String>,
-    Query(q): Query<RecentQuery>,
+    Query(q): Query<FramesQuery>,
 ) -> impl IntoResponse {
-    if sid.contains("..") || sid.contains('/') || sid.contains('\\') {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid session id" })));
+    if !is_valid_session_id(&sid) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid session id" })),
+        );
     }
-    let lim = q.limit.unwrap_or(60).clamp(1, 2000);
+
+    let (tail, lim) = match q.tail.as_deref() {
+        Some("0") | Some("false") => (false, q.limit.unwrap_or(60).clamp(1, 2000)),
+        Some(val) => {
+            if let Ok(n) = val.parse::<usize>() {
+                let effective = q.limit.unwrap_or(n).clamp(1, 2000);
+                (true, effective)
+            } else {
+                (true, q.limit.unwrap_or(60).clamp(1, 2000))
+            }
+        }
+        None => (true, q.limit.unwrap_or(60).clamp(1, 2000)),
+    };
+
     let data_dir = st.data_dir.clone();
     let sid_clone = sid.clone();
-    let res = tokio::task::spawn_blocking(move || read_recent_frames(&data_dir, &sid_clone, lim)).await;
+    let res = tokio::task::spawn_blocking(move || read_frames(&data_dir, &sid_clone, lim, tail))
+        .await;
     match res {
         Ok(Some((header, frames))) => (
             StatusCode::OK,
@@ -373,20 +674,36 @@ async fn push_row_handler(
     State(st): State<AppState>,
     Json(payload): Json<PushRowPayload>,
 ) -> Json<Value> {
-    let mut idx = st.index.write().unwrap();
-    if idx.built {
-        let lower = payload.row.text.to_lowercase();
-        let entry = idx.rows_by_sid.entry(payload.session_id).or_default();
-        entry.push(IndexRow {
-            seq: payload.row.seq,
-            t: payload.row.t.unwrap_or(0),
-            kind: payload.row.kind,
-            text: payload.row.text,
-            lower,
-        });
-        idx.total_rows += 1;
+    let lower = payload.row.text.to_lowercase();
+    let row = IndexRow {
+        seq: payload.row.seq,
+        t: payload.row.t.unwrap_or(0),
+        kind: payload.row.kind,
+        text: payload.row.text,
+        lower,
+    };
+
+    // Lock ordering invariant: always acquire `index` before `pending_pushes`.
+    let mut idx = st.index.write();
+    let is_building = st.building.load(Ordering::Acquire);
+    let mut queued = false;
+    let mut inserted = false;
+
+    if is_building || !idx.built {
+        st.pending_pushes
+            .lock()
+            .push((payload.session_id.clone(), row.clone()));
+        queued = true;
     }
-    Json(json!({ "ok": true }))
+    if idx.built {
+        inserted = idx.merge_row(&payload.session_id, row);
+    }
+
+    Json(json!({
+        "ok": true,
+        "queued": queued,
+        "inserted": inserted,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -397,59 +714,95 @@ struct DiagnoseQuery {
     cached: Option<String>,
 }
 
-async fn diagnose_handler(State(st): State<AppState>, Query(q): Query<DiagnoseQuery>) -> Json<Value> {
+async fn run_diagnose_request(
+    st: AppState,
+    want_session: Option<String>,
+    want_kind: Option<String>,
+    limit: usize,
+    want_cached: bool,
+) -> Json<Value> {
     let t0 = Instant::now();
-    let want_cached = q.cached.as_deref() == Some("1");
-    let data_dir = st.data_dir.clone();
-    let metas = tokio::task::spawn_blocking(move || scan_sessions(&data_dir, false))
-        .await
-        .unwrap_or_default();
-
-    let target = if let Some(ref want) = q.session.as_deref().filter(|s| !s.is_empty()) {
-        metas
-            .iter()
-            .find(|m| m.id == *want)
-            .or_else(|| metas.iter().find(|m| m.id.contains(*want)))
-            .cloned()
+    let target_sid = if let Some(want) = want_session.filter(|s| !s.is_empty()) {
+        if !is_valid_session_id(&want) {
+            return Json(json!({ "ok": false, "error": "invalid session id" }));
+        }
+        let direct = st.data_dir.join("sessions").join(&want).join("frames.jsonl");
+        if direct.is_file() {
+            Some(want)
+        } else {
+            let data_dir = st.data_dir.clone();
+            let metas = tokio::task::spawn_blocking(move || scan_sessions(&data_dir, false))
+                .await
+                .unwrap_or_default();
+            metas
+                .iter()
+                .find(|m| m.id == want)
+                .or_else(|| metas.iter().find(|m| m.id.contains(&want)))
+                .map(|m| m.id.clone())
+        }
     } else {
-        metas.first().cloned()
+        let from_idx = st.index.read().metas.first().map(|m| m.id.clone());
+        if from_idx.is_some() {
+            from_idx
+        } else {
+            let data_dir = st.data_dir.clone();
+            let metas = tokio::task::spawn_blocking(move || scan_sessions(&data_dir, false))
+                .await
+                .unwrap_or_default();
+            metas.first().map(|m| m.id.clone())
+        }
     };
 
-    let Some(tmeta) = target else {
+    let Some(sid) = target_sid else {
         return Json(json!({ "ok": false, "error": "没有会话" }));
     };
 
     let ttl = Duration::from_secs(600);
     if want_cached {
-        let hit = {
-            let map = st.diag_cache.read().unwrap();
-            map.get(&tmeta.id).cloned()
-        };
-        if let Some(c) = hit {
-            let stale = c.at.elapsed() > ttl;
+        let hit = st.diag_cache.write().get(&sid);
+        if let Some((at, report)) = hit {
+            let stale = at.elapsed() > ttl;
             if stale {
                 let st_bg = st.clone();
-                let sid_bg = tmeta.id.clone();
+                let sid_bg = sid.clone();
                 tokio::spawn(async move {
                     run_diagnose_bg(st_bg, sid_bg).await;
                 });
             }
-            return format_diagnose_response(&tmeta.id, &c.report, q.kind.as_deref(), q.limit.unwrap_or(30), true, stale, t0.elapsed().as_millis() as u64);
+            return format_diagnose_response(
+                &sid,
+                &report,
+                want_kind.as_deref(),
+                limit,
+                true,
+                stale,
+                t0.elapsed().as_millis() as u64,
+            );
         }
-        // 冷启动时在后台跑，同时最多等 250ms —— 小会话当场出数，大会话绝不拖垮 /api/organs
+
+        // Cold cache: spawn background scan and wait up to 250ms so small sessions return immediately
+        // while huge sessions never block /api/organs.
         let st_bg = st.clone();
-        let sid_bg = tmeta.id.clone();
+        let sid_bg = sid.clone();
         let handle = tokio::spawn(async move { run_diagnose_bg(st_bg, sid_bg).await });
         match tokio::time::timeout(Duration::from_millis(250), handle).await {
             Ok(Ok(Some(rep))) => {
-                return format_diagnose_response(&tmeta.id, &rep, q.kind.as_deref(), q.limit.unwrap_or(30), false, false, t0.elapsed().as_millis() as u64);
+                return format_diagnose_response(
+                    &sid,
+                    &rep,
+                    want_kind.as_deref(),
+                    limit,
+                    false,
+                    false,
+                    t0.elapsed().as_millis() as u64,
+                );
             }
             _ => {
                 return Json(json!({
                     "ok": true,
                     "engine": "rust",
                     "pending": true,
-                    "session": tmeta.id,
+                    "session": sid,
                     "frames": 0,
                     "total": 0,
                     "byKind": {},
@@ -461,49 +814,73 @@ async fn diagnose_handler(State(st): State<AppState>, Query(q): Query<DiagnoseQu
         }
     }
 
-    let frames_path = st.data_dir.join("sessions").join(&tmeta.id).join("frames.jsonl");
+    let frames_path = st.data_dir.join("sessions").join(&sid).join("frames.jsonl");
     let res = tokio::task::spawn_blocking(move || diagnose_session_file(&frames_path)).await;
     match res {
         Ok(Ok(rep)) => {
-            st.diag_cache.write().unwrap().insert(
-                tmeta.id.clone(),
-                CachedDiagnose {
-                    at: Instant::now(),
-                    report: rep.clone(),
-                },
-            );
-            format_diagnose_response(&tmeta.id, &rep, q.kind.as_deref(), q.limit.unwrap_or(30), false, false, t0.elapsed().as_millis() as u64)
+            st.diag_cache.write().insert(sid.clone(), rep.clone());
+            format_diagnose_response(
+                &sid,
+                &rep,
+                want_kind.as_deref(),
+                limit,
+                false,
+                false,
+                t0.elapsed().as_millis() as u64,
+            )
         }
         Ok(Err(err)) => Json(json!({ "ok": false, "error": err })),
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
 
-async fn run_diagnose_bg(st: AppState, sid: String) -> Option<DiagnoseReport> {
-    {
-        let mut inflight = st.diag_inflight.lock().await;
-        if inflight.contains_key(&sid) {
-            return None;
-        }
-        inflight.insert(sid.clone(), true);
+async fn diagnose_handler(
+    State(st): State<AppState>,
+    Query(q): Query<DiagnoseQuery>,
+) -> Json<Value> {
+    run_diagnose_request(
+        st,
+        q.session,
+        q.kind,
+        q.limit.unwrap_or(30),
+        q.cached.as_deref() == Some("1"),
+    )
+    .await
+}
+
+async fn diagnose_by_id_handler(
+    State(st): State<AppState>,
+    AxumPath(sid): AxumPath<String>,
+    Query(q): Query<DiagnoseQuery>,
+) -> impl IntoResponse {
+    if !is_valid_session_id(&sid) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid session id" })),
+        );
     }
+    let resp = run_diagnose_request(
+        st,
+        Some(sid),
+        q.kind,
+        q.limit.unwrap_or(30),
+        q.cached.as_deref() == Some("1"),
+    )
+    .await;
+    (StatusCode::OK, resp)
+}
+
+async fn run_diagnose_bg(st: AppState, sid: String) -> Option<DiagnoseReport> {
+    let _inflight_guard = InflightGuard::try_acquire(st.diag_inflight.clone(), sid.clone())?;
     let frames_path = st.data_dir.join("sessions").join(&sid).join("frames.jsonl");
     let res = tokio::task::spawn_blocking(move || diagnose_session_file(&frames_path)).await;
-    let out = match res {
+    match res {
         Ok(Ok(rep)) => {
-            st.diag_cache.write().unwrap().insert(
-                sid.clone(),
-                CachedDiagnose {
-                    at: Instant::now(),
-                    report: rep.clone(),
-                },
-            );
+            st.diag_cache.write().insert(sid, rep.clone());
             Some(rep)
         }
         _ => None,
-    };
-    st.diag_inflight.lock().await.remove(&sid);
-    out
+    }
 }
 
 fn format_diagnose_response(
@@ -519,7 +896,12 @@ fn format_diagnose_response(
     let filtered: Vec<_> = rep
         .candidates
         .iter()
-        .filter(|c| want_kind.filter(|k| !k.is_empty()).map(|k| c.kind == k).unwrap_or(true))
+        .filter(|c| {
+            want_kind
+                .filter(|k| !k.is_empty())
+                .map(|k| c.kind == k)
+                .unwrap_or(true)
+        })
         .collect();
     let total = filtered.len();
     let items: Vec<_> = filtered.into_iter().take(lim).cloned().collect();
@@ -545,7 +927,10 @@ struct SoulQuery {
     ttl: Option<u64>,
 }
 
-async fn soul_scan_handler(State(st): State<AppState>, Query(q): Query<SoulQuery>) -> Json<Value> {
+async fn soul_scan_handler(
+    State(st): State<AppState>,
+    Query(q): Query<SoulQuery>,
+) -> Json<Value> {
     let target = q
         .root
         .filter(|s| !s.trim().is_empty())
@@ -556,21 +941,16 @@ async fn soul_scan_handler(State(st): State<AppState>, Query(q): Query<SoulQuery
     };
     let ttl = Duration::from_millis(q.ttl.unwrap_or(5000));
     {
-        let c = st.soul_cache.read().unwrap();
+        let c = st.soul_cache.read();
         if let Some(hit) = c.as_ref() {
             if hit.root == root.to_string_lossy() && hit.at.elapsed() <= ttl {
                 return Json(json!({ "ok": true, "engine": "rust", "cached": true, "data": hit }));
             }
         }
     }
-    let root_bg = root.clone();
-    let scanned = tokio::task::spawn_blocking(move || scan_soul_dir(&root_bg)).await;
-    match scanned {
-        Ok(res) => {
-            *st.soul_cache.write().unwrap() = Some(res.clone());
-            Json(json!({ "ok": true, "engine": "rust", "cached": false, "data": res }))
-        }
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    match refresh_soul_cache(&st, root).await {
+        Some(res) => Json(json!({ "ok": true, "engine": "rust", "cached": false, "data": res })),
+        None => Json(json!({ "ok": false, "error": "soul scan task failed" })),
     }
 }
 
@@ -579,11 +959,22 @@ async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "shuttingDown": true }))
 }
 
-fn parse_args() -> (PathBuf, u16, Option<PathBuf>) {
-    let mut args = std::env::args().skip(1);
+struct CliArgs {
+    data_dir: PathBuf,
+    port: u16,
+    soul_root: Option<PathBuf>,
+    watch_stdin: bool,
+}
+
+fn parse_args_from<I>(iter: I) -> CliArgs
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = iter.into_iter();
     let mut data_dir = PathBuf::from("data");
     let mut port: u16 = 0;
     let mut soul_root: Option<PathBuf> = None;
+    let mut watch_stdin = false;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -604,52 +995,76 @@ fn parse_args() -> (PathBuf, u16, Option<PathBuf>) {
                     }
                 }
             }
+            "--watch-stdin" => {
+                watch_stdin = true;
+            }
             _ => {}
         }
     }
-    (data_dir, port, soul_root)
+    CliArgs {
+        data_dir,
+        port,
+        soul_root,
+        watch_stdin,
+    }
 }
 
 #[tokio::main]
 async fn main() {
-    let (data_dir, port, soul_root) = parse_args();
+    let cli = parse_args_from(std::env::args().skip(1));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     let state = AppState {
-        data_dir,
-        soul_root,
+        data_dir: cli.data_dir,
+        soul_root: cli.soul_root.clone(),
         started_at: Instant::now(),
         index: Arc::new(RwLock::new(KernelIndex::default())),
-        build_lock: Arc::new(Mutex::new(())),
-        diag_cache: Arc::new(RwLock::new(HashMap::new())),
-        diag_inflight: Arc::new(Mutex::new(HashMap::new())),
+        building: Arc::new(AtomicBool::new(false)),
+        pending_pushes: Arc::new(SyncMutex::new(Vec::new())),
+        build_lock: Arc::new(AsyncMutex::new(())),
+        diag_cache: Arc::new(RwLock::new(DiagCache::new(DIAG_CACHE_MAX_ENTRIES))),
+        diag_inflight: Arc::new(SyncMutex::new(HashSet::new())),
         soul_cache: Arc::new(RwLock::new(None)),
+        soul_scanning: Arc::new(AtomicBool::new(false)),
         shutdown_tx,
     };
 
-    // 启动即异步构建索引 + 预热最新会话诊断（绝不卡绑定端口）
+    // Background warmup: build index, pre-scan soul root (if configured), and warm newest session diagnose.
     let st_warm = state.clone();
     tokio::spawn(async move {
+        if let Some(root) = st_warm.soul_root.clone() {
+            trigger_soul_cache_bg(st_warm.clone(), root);
+        }
         ensure_index(&st_warm, false).await;
-        let top_sid = st_warm.index.read().unwrap().metas.first().map(|m| m.id.clone());
+        let top_sid = st_warm.index.read().metas.first().map(|m| m.id.clone());
         if let Some(sid) = top_sid {
             run_diagnose_bg(st_warm, sid).await;
         }
     });
 
-    // 若从标准输入关闭（父进程退出），跟随优雅退出
-    let tx_stdin = state.shutdown_tx.clone();
-    std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = [0u8; 64];
-        loop {
-            match std::io::stdin().read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let _ = tx_stdin.send(true);
-                    break;
+    // Only exit on stdin EOF when explicitly requested with `--watch-stdin`.
+    if cli.watch_stdin {
+        let tx_stdin = state.shutdown_tx.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 64];
+            loop {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx_stdin.send(true);
+                        break;
+                    }
+                    Ok(_) => {}
                 }
-                Ok(_) => {}
             }
+        });
+    }
+
+    // Handle Ctrl+C gracefully in both standalone and managed modes.
+    let tx_sig = state.shutdown_tx.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = tx_sig.send(true);
         }
     });
 
@@ -658,26 +1073,196 @@ async fn main() {
         .route("/kernel/overview", get(overview))
         .route("/kernel/search", get(search_handler))
         .route("/kernel/sessions", get(sessions_handler))
-        .route("/kernel/sessions/{id}/recent", get(session_recent_handler))
+        .route("/kernel/sessions/{id}/search", get(session_search_handler))
+        .route("/kernel/sessions/{id}/frames", get(session_frames_handler))
+        .route("/kernel/sessions/{id}/recent", get(session_frames_handler))
         .route("/kernel/push", post(push_row_handler))
         .route("/kernel/diagnose", get(diagnose_handler))
+        .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
         .route("/kernel/soul-scan", get(soul_scan_handler))
         .route("/kernel/shutdown", post(shutdown_handler))
         .with_state(state);
 
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .expect("bind loopback failed");
-    let actual_port = listener.local_addr().unwrap().port();
+    let listener = match TcpListener::bind(("127.0.0.1", cli.port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bind loopback failed: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let actual_port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(e) => {
+            eprintln!("local_addr failed: {}", e);
+            std::process::exit(1);
+        }
+    };
     println!(
         "{}",
         json!({ "ready": true, "port": actual_port, "pid": std::process::id() })
     );
 
-    axum::serve(listener, app)
+    if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|v| *v).await;
         })
         .await
-        .expect("axum serve failed");
+    {
+        eprintln!("axum serve failed: {}", e);
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diagnose::DiagnoseStats;
+
+    fn dummy_report(sid: &str) -> DiagnoseReport {
+        DiagnoseReport {
+            session_id: sid.to_string(),
+            frames: 1,
+            candidates: Vec::new(),
+            stats: DiagnoseStats {
+                total: 0,
+                by_kind: HashMap::new(),
+                scanned: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn test_diag_cache_lru_eviction_limit() {
+        let mut cache = DiagCache::new(64);
+        for i in 0..64 {
+            cache.insert(format!("s_{}", i), dummy_report(&format!("s_{}", i)));
+        }
+        assert_eq!(cache.len(), 64);
+        // Touch s_0 so it becomes most-recently-used; s_1 should now be evicted first.
+        assert!(cache.get("s_0").is_some());
+        cache.insert("s_64".to_string(), dummy_report("s_64"));
+        assert_eq!(cache.len(), 64);
+        assert!(cache.contains("s_0"));
+        assert!(cache.contains("s_64"));
+        assert!(!cache.contains("s_1"));
+
+        // Insert many more and verify strict upper bound of 64.
+        for i in 65..120 {
+            cache.insert(format!("s_{}", i), dummy_report(&format!("s_{}", i)));
+        }
+        assert_eq!(cache.len(), 64);
+    }
+
+    #[test]
+    fn test_inflight_guard_releases_on_drop() {
+        let set = Arc::new(SyncMutex::new(HashSet::new()));
+        {
+            let g1 = InflightGuard::try_acquire(set.clone(), "s_a".to_string());
+            assert!(g1.is_some());
+            // Concurrent acquire on same sid is rejected
+            let g2 = InflightGuard::try_acquire(set.clone(), "s_a".to_string());
+            assert!(g2.is_none());
+        }
+        // After drop, acquiring succeeds again
+        let g3 = InflightGuard::try_acquire(set.clone(), "s_a".to_string());
+        assert!(g3.is_some());
+    }
+
+    #[test]
+    fn test_parse_args_watch_stdin_flag() {
+        let a1 = parse_args_from(vec![
+            "--data-dir".into(),
+            "d".into(),
+            "--port".into(),
+            "8080".into(),
+        ]);
+        assert!(!a1.watch_stdin);
+        assert_eq!(a1.port, 8080);
+
+        let a2 = parse_args_from(vec!["--watch-stdin".into(), "--soul-root".into(), "sr".into()]);
+        assert!(a2.watch_stdin);
+        assert_eq!(a2.soul_root, Some(PathBuf::from("sr")));
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_push_during_build_does_not_lose_frames() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-main-push-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let sdir = dir.join("sessions").join("s_live");
+        fs::create_dir_all(&sdir).expect("mkdir");
+        fs::write(
+            sdir.join("frames.jsonl"),
+            "{\"seq\":0,\"t\":1000,\"type\":\"session\",\"id\":\"s_live\",\"cwd\":\".\",\"persona\":\"p\"}\n",
+        )
+        .expect("write frames");
+        fs::write(
+            sdir.join("index.jsonl"),
+            "{\"seq\":1,\"t\":1001,\"type\":\"user\",\"text\":\"磁盘已有帧\"}\n",
+        )
+        .expect("write index");
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let st = AppState {
+            data_dir: dir.clone(),
+            soul_root: None,
+            started_at: Instant::now(),
+            index: Arc::new(RwLock::new(KernelIndex::default())),
+            building: Arc::new(AtomicBool::new(true)),
+            pending_pushes: Arc::new(SyncMutex::new(Vec::new())),
+            build_lock: Arc::new(AsyncMutex::new(())),
+            diag_cache: Arc::new(RwLock::new(DiagCache::new(64))),
+            diag_inflight: Arc::new(SyncMutex::new(HashSet::new())),
+            soul_cache: Arc::new(RwLock::new(None)),
+            soul_scanning: Arc::new(AtomicBool::new(false)),
+            shutdown_tx,
+        };
+
+        // Simulate pushes arriving while building=true and index not yet built (including duplicate seq=1)
+        let _ = push_row_handler(
+            State(st.clone()),
+            Json(PushRowPayload {
+                session_id: "s_live".into(),
+                row: PushRowItem {
+                    seq: 1,
+                    t: Some(1001),
+                    kind: "user".into(),
+                    text: "磁盘已有帧".into(),
+                },
+            }),
+        )
+        .await;
+        let _ = push_row_handler(
+            State(st.clone()),
+            Json(PushRowPayload {
+                session_id: "s_live".into(),
+                row: PushRowItem {
+                    seq: 2,
+                    t: Some(2000),
+                    kind: "user".into(),
+                    text: "构建期并发实时帧 AlphaLive".into(),
+                },
+            }),
+        )
+        .await;
+
+        // Finish build -> pending pushes must merge atomically and deduplicate seq=1
+        ensure_index(&st, false).await;
+        assert!(!st.building.load(Ordering::Acquire));
+
+        let idx = st.index.read();
+        assert!(idx.built);
+        assert_eq!(idx.total_rows, 2);
+        let hits = search_all(&idx, "AlphaLive", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seq, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

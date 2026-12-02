@@ -1,0 +1,387 @@
+/**
+ * AgentSoul v4 Shared API & UI Utility Module
+ * Zero-build ES Module shared by all AgentSoul v4 web workspaces.
+ */
+
+export function getToken() {
+  try {
+    return typeof window !== 'undefined' && typeof window.__SOUL_TOKEN === 'string'
+      ? window.__SOUL_TOKEN
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function apiFetch(url, opts = {}) {
+  const {
+    timeoutMs = 8000,
+    headers: customHeaders = {},
+    signal: externalSignal,
+    body: rawBody,
+    ...rest
+  } = opts || {};
+
+  const headers = new Headers(customHeaders);
+  const token = getToken();
+  if (token && !headers.has('X-Soul-Token')) {
+    headers.set('X-Soul-Token', token);
+  }
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
+
+  let body = rawBody;
+  if (
+    body !== undefined &&
+    body !== null &&
+    typeof body === 'object' &&
+    !(body instanceof FormData) &&
+    !(body instanceof Blob) &&
+    !(body instanceof ArrayBuffer) &&
+    !(body instanceof URLSearchParams)
+  ) {
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json; charset=utf-8');
+    }
+    body = JSON.stringify(body);
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  try {
+    const res = await fetch(url, {
+      cache: 'no-store',
+      ...rest,
+      headers,
+      body,
+      signal: controller.signal,
+    });
+
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    let parsed = null;
+    let rawText = '';
+
+    try {
+      rawText = await res.text();
+      if (rawText && (ct.includes('json') || rawText.trim().startsWith('{') || rawText.trim().startsWith('['))) {
+        parsed = JSON.parse(rawText);
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (!res.ok) {
+      const errMsg =
+        (parsed && typeof parsed === 'object' && (parsed.error || parsed.message || parsed.hint)) ||
+        (rawText && rawText.slice(0, 180)) ||
+        `HTTP ${res.status}`;
+      return {
+        ok: false,
+        status: res.status,
+        error: String(errMsg),
+        data: parsed,
+      };
+    }
+
+    if (parsed !== null && typeof parsed === 'object') {
+      return parsed;
+    }
+    return {
+      ok: true,
+      status: res.status,
+      text: rawText,
+    };
+  } catch (err) {
+    const isAbort = Boolean(err && (err.name === 'AbortError' || controller.signal.aborted));
+    return {
+      ok: false,
+      status: 0,
+      aborted: isAbort,
+      timeout: timedOut,
+      error: timedOut
+        ? `请求超时 (${timeoutMs}ms)`
+        : isAbort
+          ? '请求已取消'
+          : String((err && err.message) || err || '网络请求失败'),
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (externalSignal) {
+      try { externalSignal.removeEventListener('abort', onExternalAbort); } catch {}
+    }
+  }
+}
+
+export function apiGet(url, opts = {}) {
+  return apiFetch(url, { ...opts, method: 'GET' });
+}
+
+export function apiPost(url, body = {}, opts = {}) {
+  return apiFetch(url, { ...opts, method: 'POST', body });
+}
+
+export function apiDelete(url, opts = {}) {
+  return apiFetch(url, { ...opts, method: 'DELETE' });
+}
+
+/**
+ * Visibility-aware non-overlapping poller.
+ * Automatically pauses when document is hidden/minimized and triggers once when visible again.
+ */
+export function createPoller(fn, intervalMs = 10000, opts = {}) {
+  const {
+    immediate = true,
+    pauseOnHidden = true,
+  } = opts || {};
+
+  const safeInterval = Math.max(500, Number(intervalMs) || 10000);
+  let active = false;
+  let running = false;
+  let timer = null;
+  let lastRunAt = 0;
+  let boundVisibility = false;
+
+  const isHidden = () =>
+    pauseOnHidden && typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleNext = () => {
+    clearTimer();
+    if (!active || isHidden()) return;
+    timer = setTimeout(() => {
+      timer = null;
+      trigger();
+    }, safeInterval);
+  };
+
+  async function trigger() {
+    if (running) return;
+    running = true;
+    clearTimer();
+    lastRunAt = Date.now();
+    try {
+      await fn();
+    } catch {
+      // Poller itself never crashes unhandled; caller handles errors via return values.
+    } finally {
+      running = false;
+      if (active) scheduleNext();
+    }
+  }
+
+  function onVisibilityChange() {
+    if (!active) return;
+    if (isHidden()) {
+      clearTimer();
+    } else {
+      const elapsed = Date.now() - lastRunAt;
+      if (elapsed >= Math.min(safeInterval, 2000) || lastRunAt === 0) {
+        trigger();
+      } else {
+        scheduleNext();
+      }
+    }
+  }
+
+  function start() {
+    if (active) return api;
+    active = true;
+    if (pauseOnHidden && !boundVisibility && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      boundVisibility = true;
+    }
+    if (!isHidden()) {
+      if (immediate) trigger();
+      else scheduleNext();
+    }
+    return api;
+  }
+
+  function stop() {
+    active = false;
+    clearTimer();
+    if (boundVisibility && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      boundVisibility = false;
+    }
+    return api;
+  }
+
+  const api = {
+    start,
+    stop,
+    trigger,
+    isRunning: () => active,
+  };
+  return api;
+}
+
+export function formatBytes(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num < 0) return '—';
+  if (num < 1024) return `${Math.round(num)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = num / 1024;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[i]}`;
+}
+
+export function formatNum(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return '—';
+  return num.toLocaleString('en-US');
+}
+
+export function formatDuration(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s < 0) return '—';
+  const total = Math.floor(s);
+  if (total < 60) return `${total} 秒`;
+  const m = Math.floor(total / 60);
+  const remS = total % 60;
+  if (m < 60) return remS ? `${m} 分 ${remS} 秒` : `${m} 分钟`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return remM ? `${h} 小时 ${remM} 分` : `${h} 小时`;
+  const d = Math.floor(h / 24);
+  const remH = h % 24;
+  return remH ? `${d} 天 ${remH} 小时` : `${d} 天`;
+}
+
+const HTML_ESC_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+export function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => HTML_ESC_MAP[ch]);
+}
+
+export async function copyText(text) {
+  const str = String(text == null ? '' : text);
+  if (!str) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(str);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+const _animState = new WeakMap();
+
+export function animateNumber(el, to, opts = {}) {
+  if (!el) return;
+  const target = Number(to);
+  if (!Number.isFinite(target)) {
+    el.textContent = opts.fallback != null ? String(opts.fallback) : '—';
+    return;
+  }
+
+  const {
+    duration = 320,
+    decimals = 0,
+    prefix = '',
+    suffix = '',
+    format = null,
+  } = opts || {};
+
+  const renderVal = (v) => {
+    if (typeof format === 'function') return String(format(v));
+    const fixed = decimals > 0 ? v.toFixed(decimals) : Math.round(v).toLocaleString('en-US');
+    return `${prefix}${fixed}${suffix}`;
+  };
+
+  const prev = _animState.get(el);
+  if (prev && prev.raf) cancelAnimationFrame(prev.raf);
+
+  const reduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const fromVal =
+    opts.from !== undefined && Number.isFinite(Number(opts.from))
+      ? Number(opts.from)
+      : prev && Number.isFinite(prev.value)
+        ? prev.value
+        : (() => {
+            const parsed = parseFloat(String(el.textContent || '').replace(/[^\d.-]/g, ''));
+            return Number.isFinite(parsed) ? parsed : target;
+          })();
+
+  if (reduced || duration <= 0 || Math.abs(target - fromVal) < 1e-6) {
+    el.textContent = renderVal(target);
+    _animState.set(el, { raf: 0, value: target });
+    return;
+  }
+
+  const startTime = performance.now();
+  const state = { raf: 0, value: fromVal };
+  _animState.set(el, state);
+
+  function tick(now) {
+    const t = Math.min(1, (now - startTime) / duration);
+    // Ease-out cubic
+    const ease = 1 - Math.pow(1 - t, 3);
+    const cur = fromVal + (target - fromVal) * ease;
+    state.value = cur;
+    el.textContent = renderVal(cur);
+    if (t < 1) {
+      state.raf = requestAnimationFrame(tick);
+    } else {
+      state.raf = 0;
+      state.value = target;
+      el.textContent = renderVal(target);
+    }
+  }
+
+  state.raf = requestAnimationFrame(tick);
+}

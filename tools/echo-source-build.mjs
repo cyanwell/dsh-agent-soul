@@ -41,6 +41,16 @@ import { openDatabase, configureConnection } from '../src/db/engine.mjs';
 import { SCHEMA_VERSION, echoSourceIdFor } from '../src/db/schema.mjs';
 
 const fail = (message) => { throw new Error(message); };
+// ★ 2026-12-02 P0 修复：线性循环求最大值，彻底消除展开参数在 >12.5 万元素时的栈溢出。
+function maxOf(arr, fallback = -Infinity) {
+  let m = fallback;
+  for (let i = 0; i < arr.length; i += 1) {
+    const v = Number(arr[i]);
+    if (Number.isNaN(v)) return NaN;
+    if (v > m) m = v;
+  }
+  return m;
+}
 const required = ['--input','--out-dir','--source-path','--namespace','--generation','--built-at','--cursor-seq'];
 // source 模式（--db）用自己的必填集合：--input/--summaries 不许混入，--cursor-seq 可选（不给就由源库推导）。
 const sourceRequired = ['--db','--source-id','--out-dir','--source-path','--namespace','--generation','--built-at'];
@@ -194,7 +204,7 @@ export function buildSource(options) {
   }
   const parsed=parseInput(input);
   const parsedSummaries=summariesInput===null?null:parseSummariesBytes(fs.readFileSync(summariesInput));
-  const maxSeq=Math.max(...parsed.rows.map(r=>r.seq));
+  const maxSeq=maxOf(parsed.rows.map(r=>r.seq));
   if(o.cursorSeq<maxSeq) fail('cursorSeq must be >= max input seq');
   const wordsRows=parsed.rows.map(r=>{
     const row={t:new Date(Date.parse(r.t)).toISOString(),session:r.session,ws:r.ws??null,seq:r.seq,turn:null,log:null,role:r.role,kind:r.role==='assistant'?'结论':'原话',len:charLen(r.text),truncated:false,text:r.text};
@@ -425,7 +435,7 @@ export function buildFromMetaSqlite(options) {
   const wordsBytes = linesToBytes(wordsRows.map((x) => JSON.stringify(x)));
   // v4 frame_index has no authoritative summary payload/srcSeqs. Emit the canonical empty artifact.
   const nonEmptySummaries = Buffer.from('\n', 'utf8');
-  const maxSeq = Math.max(...wordsRows.map((r) => r.seq));
+  const maxSeq = maxOf(wordsRows.map((r) => r.seq));
   const cursorSeq = o.cursorSeq === undefined || o.cursorSeq === null ? maxSeq : o.cursorSeq;
   if (cursorSeq < maxSeq) fail('cursorSeq must be >= max emitted word seq (' + maxSeq + ')');
   const excludedTotal = Object.values(excludedByType).reduce((a, n) => a + n, 0);
@@ -1198,7 +1208,7 @@ export function syncFromSessionTail(options) {
     }
   }
 
-  const maxSeq = Math.max(...wordRows.map((r) => Number(r.key[1])));
+  const maxSeq = maxOf(wordRows.map((r) => Number(r.key[1])));
   const tailState = { version: SESSION_TAIL_VERSION, files: stateFiles };
   const snapshot = Object.keys(stateFiles).sort().map((f) => ({ file: f, key: stateFiles[f].key, nextByte: stateFiles[f].nextByte }));
   const snapshotSha = sha256(Buffer.from(JSON.stringify(snapshot), 'utf8'));
@@ -1889,7 +1899,7 @@ export function buildFromEchoIndexFiles(options) {
     ? Buffer.from('\n', 'utf8')
     : linesToBytes(collected.summaries.map((s) => JSON.stringify(s)));
 
-  const maxSeq = Math.max(...collected.words.map((w) => w.seq));
+  const maxSeq = maxOf(collected.words.map((w) => w.seq));
   const snapshot = Object.keys(stateFiles).sort().map((f) => ({ file: f, key: stateFiles[f].key, nextByte: stateFiles[f].nextByte }));
   const snapshotSha = sha256(Buffer.from(JSON.stringify(snapshot), 'utf8'));
   const feedCursor = { version: ECHO_INDEX_FEED_VERSION, generation: o.generation, files: stateFiles };

@@ -43,9 +43,15 @@ export function matchSticker (items, query) {
   return bestScore >= 1.5 ? best : null
 }
 
-/** 自动配表情：先按回复里的词匹配，匹配不到就随机挑一张。 */
-export function pickForReply (items, replyText, rand = Math.random) {
+function pickRandomItem (items, rand) {
+  const fn = typeof rand === 'function' ? rand : Math.random
+  return items[Math.floor(fn() * items.length)] || null
+}
+
+/** 自动配表情：先按回复里的词匹配；匹配不到默认返回 null（仅在 randomFallback: true 时随机兜底）。 */
+export function pickForReply (items, replyText, opts = {}) {
   if (!Array.isArray(items) || !items.length) return null
+  const cfg = typeof opts === 'function' ? { rand: opts, randomFallback: false } : (opts || {})
   const words = DEFAULT_TAGS.concat(items.flatMap((i) => i.tags || []))
   for (const w of words) {
     if (w && String(replyText).includes(w)) {
@@ -53,7 +59,7 @@ export function pickForReply (items, replyText, rand = Math.random) {
       if (m) return m
     }
   }
-  return items[Math.floor(rand() * items.length)]
+  return cfg.randomFallback === true ? pickRandomItem(items, cfg.rand) : null
 }
 
 function mimeOf2 (file) {
@@ -76,6 +82,7 @@ export function createStickerLib (opts = {}) {
   const ttlMs = Number(opts.ttlMs) > 0 ? Number(opts.ttlMs) : 60 * 1000
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now()
   const rand = typeof opts.rand === 'function' ? opts.rand : Math.random
+  const randomFallback = Boolean(opts.randomFallback === true)
   const cache = { at: 0, items: null }
   const counters = { picks: 0, misses: 0, reloads: 0, lastError: null }
 
@@ -105,7 +112,9 @@ export function createStickerLib (opts = {}) {
   function pick (tag) {
     const items = load()
     if (!items.length) { counters.misses += 1; return null }
-    const it = tag ? (matchSticker(items, tag) || pickForReply(items, '', rand)) : pickForReply(items, '', rand)
+    const it = tag
+      ? (matchSticker(items, tag) || pickForReply(items, '', { rand, randomFallback }))
+      : pickForReply(items, '', { rand, randomFallback })
     if (!it || !it.file) { counters.misses += 1; return null }
     const abs = path.join(root, String(it.file))
     try {

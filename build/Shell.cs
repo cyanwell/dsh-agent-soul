@@ -260,6 +260,58 @@ static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
 
+    // ── Windows JobObject 联杀守护（确保壳退出或异常崩溃时，子进程 node.exe 与 agent-soul-kernel.exe 绝不留僵尸）──
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int infoType, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    public const int JobObjectExtendedLimitInformation = 9;
+    public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
     public const int SW_RESTORE = 9;
 
     public static string TitleOf(IntPtr h)
@@ -307,6 +359,138 @@ static class Native
         }
         pid = fpid;
         return found;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Windows JobObject 联杀守护（P/Invoke 失败时优雅降级到显式清理，绝不阻断启动）
+// ═══════════════════════════════════════════════════════════════════════════
+static class ProcessJobGuard
+{
+    static object _sync = new object();
+    static IntPtr _job = IntPtr.Zero;
+    static bool _initialized = false;
+    static bool _available = false;
+
+    static void EnsureInit()
+    {
+        if (_initialized) return;
+        _initialized = true;
+        try
+        {
+            IntPtr h = Native.CreateJobObject(IntPtr.Zero, null);
+            if (h == IntPtr.Zero)
+            {
+                SLog.W("job: CreateJobObject 失败 win32=" + Marshal.GetLastWin32Error() + "（降级为显式清理）");
+                return;
+            }
+            Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            int sz = Marshal.SizeOf(typeof(Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr ptr = Marshal.AllocHGlobal(sz);
+            try
+            {
+                Marshal.StructureToPtr(info, ptr, false);
+                bool ok = Native.SetInformationJobObject(h, Native.JobObjectExtendedLimitInformation, ptr, (uint)sz);
+                if (!ok)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    Native.CloseHandle(h);
+                    SLog.W("job: SetInformationJobObject 失败 win32=" + err + "（降级为显式清理）");
+                    return;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+            _job = h;
+            _available = true;
+            SLog.W("job: Windows JobObject 联杀守护已激活（KILL_ON_JOB_CLOSE，structBytes=" + sz + "）");
+        }
+        catch (Exception ex)
+        {
+            SLog.W("job: 初始化异常 " + ex.GetType().Name + ": " + ex.Message + "（降级为显式清理）");
+        }
+    }
+
+    public static bool Attach(Process proc)
+    {
+        if (proc == null) return false;
+        lock (_sync)
+        {
+            EnsureInit();
+            if (!_available || _job == IntPtr.Zero) return false;
+            try
+            {
+                bool ok = Native.AssignProcessToJobObject(_job, proc.Handle);
+                if (ok)
+                {
+                    SLog.W("job: 已将 core pid=" + proc.Id + " 纳入 JobObject 联杀树（子孙进程自动继承）");
+                    return true;
+                }
+                SLog.W("job: AssignProcessToJobObject 返回 false win32=" + Marshal.GetLastWin32Error() + "（降级为显式清理）");
+            }
+            catch (Exception ex)
+            {
+                SLog.W("job: 绑定异常 " + ex.GetType().Name + ": " + ex.Message + "（降级为显式清理）");
+            }
+            return false;
+        }
+    }
+
+    /// 显式补杀本实例目录树下的残余同源 agent-soul-kernel.exe（绝不误杀其他实例）。
+    public static int KillResidualKernels(ShellSettings s)
+    {
+        if (s == null) return 0;
+        int killed = 0;
+        try
+        {
+            string r1 = NormalizeDir(s.InstallRoot);
+            string r2 = NormalizeDir(s.CoreDir);
+            if (r1.Length == 0 && r2.Length == 0) return 0;
+            Process[] ps = Process.GetProcessesByName("agent-soul-kernel");
+            for (int i = 0; i < ps.Length; i++)
+            {
+                Process p = ps[i];
+                bool mine = false;
+                try
+                {
+                    string exe = p.MainModule.FileName;
+                    if (!string.IsNullOrEmpty(exe))
+                    {
+                        string full = Path.GetFullPath(exe);
+                        if (r1.Length > 0 && full.StartsWith(r1, StringComparison.OrdinalIgnoreCase)) mine = true;
+                        if (r2.Length > 0 && full.StartsWith(r2, StringComparison.OrdinalIgnoreCase)) mine = true;
+                    }
+                }
+                catch { mine = false; }
+                if (!mine) continue;
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        p.WaitForExit(1500);
+                        killed++;
+                    }
+                }
+                catch { }
+            }
+            if (killed > 0) SLog.W("shutdown: 已补杀 " + killed + " 个同源残余 agent-soul-kernel.exe");
+        }
+        catch (Exception ex)
+        {
+            SLog.W("shutdown: 补杀残余内核异常 " + ex.GetType().Name + ": " + ex.Message);
+        }
+        return killed;
+    }
+
+    static string NormalizeDir(string d)
+    {
+        if (string.IsNullOrEmpty(d)) return "";
+        try { return Path.GetFullPath(d).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar; }
+        catch { return ""; }
     }
 }
 
@@ -690,6 +874,7 @@ class ShellForm : Form
     EventWaitHandle activateEvent;
     volatile bool shuttingDown;
     volatile bool ready;
+    volatile bool splashActive;
     int baselineWebViewProcs;
 
     // ── 托盘（2026-11-10）──────────────────────────────────────────────────
@@ -859,12 +1044,63 @@ class ShellForm : Form
         lblTitle.Text = title;
         lblBody.Text = detail;
         txtLog.Text = SLog.ShellPath;
+        splashActive = false;
         errPanel.Visible = true;
         errPanel.BringToFront();
         web.Visible = false;
         Text = TITLE_BASE + " — 启动失败";
         Show();
         Activate();
+    }
+
+    // ── 内置深色墨曜启动骨架页（WebView2 就绪即刻渲染，消除等待 core 健康期间的白屏假死）──
+    string BuildSplashHtml()
+    {
+        string ver = string.IsNullOrEmpty(S.CurrentVersion) ? "v4" : ("v" + S.CurrentVersion);
+        string verSafe = ver.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        StringBuilder sb = new StringBuilder();
+        sb.Append("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
+        sb.Append("<title>AgentSoul — 启动中</title><style>");
+        sb.Append("*{box-sizing:border-box;margin:0;padding:0}");
+        sb.Append("html,body{height:100%;background:#0b0d12;color:#e8dfd1;font-family:'Microsoft YaHei','Segoe UI',system-ui,sans-serif;overflow:hidden}");
+        sb.Append("body{display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 42%,#1a1f2b 0%,#0d1017 52%,#090b10 100%)}");
+        sb.Append(".wrap{width:min(92vw,460px);text-align:center;padding:42px 32px;border-radius:18px;border:1px solid rgba(244,200,122,.16);background:rgba(18,21,28,.86);box-shadow:0 24px 64px rgba(0,0,0,.55)}");
+        sb.Append(".orb{width:64px;height:64px;margin:0 auto 24px;border-radius:50%;position:relative;background:radial-gradient(circle at 35% 30%,#f4c87a 0%,#b8863d 55%,#3b2d18 100%);box-shadow:0 0 36px rgba(244,200,122,.32);animation:breathe 2.4s ease-in-out infinite}");
+        sb.Append(".orb:after{content:'';position:absolute;inset:-10px;border-radius:50%;border:1px solid rgba(244,200,122,.28);animation:ripple 2.4s ease-out infinite}");
+        sb.Append("h1{font-size:21px;font-weight:600;letter-spacing:.08em;color:#f3eadc;margin-bottom:10px}");
+        sb.Append(".msg{font-size:14px;color:#b8b0a3;line-height:1.7;margin-bottom:24px}");
+        sb.Append(".bar{height:4px;width:100%;border-radius:999px;background:rgba(255,255,255,.07);overflow:hidden;position:relative}");
+        sb.Append(".bar i{position:absolute;top:0;left:-38%;width:38%;height:100%;border-radius:999px;background:linear-gradient(90deg,transparent,#f4c87a,#96cfa8,transparent);animation:slide 1.6s ease-in-out infinite}");
+        sb.Append(".meta{margin-top:18px;font-size:12px;color:#788292;letter-spacing:.04em}");
+        sb.Append("@keyframes breathe{0%,100%{transform:scale(.95);opacity:.85}50%{transform:scale(1.06);opacity:1}}");
+        sb.Append("@keyframes ripple{0%{transform:scale(.88);opacity:.6}100%{transform:scale(1.38);opacity:0}}");
+        sb.Append("@keyframes slide{0%{left:-38%}100%{left:104%}}");
+        sb.Append("</style></head><body><div class=\"wrap\">");
+        sb.Append("<div class=\"orb\"></div>");
+        sb.Append("<h1>AgentSoul ").Append(verSafe).Append("</h1>");
+        sb.Append("<div class=\"msg\">正在唤醒 AgentSoul v4 内核与 Rust 引擎…</div>");
+        sb.Append("<div class=\"bar\"><i></i></div>");
+        sb.Append("<div class=\"meta\">本机回环 127.0.0.1:").Append(S.Port).Append(" · 索引与记忆图谱初始化中</div>");
+        sb.Append("</div></body></html>");
+        return sb.ToString();
+    }
+
+    void ShowSplashPage()
+    {
+        try
+        {
+            if (web == null || web.CoreWebView2 == null) return;
+            splashActive = true;
+            errPanel.Visible = false;
+            web.Visible = true;
+            web.CoreWebView2.NavigateToString(BuildSplashHtml());
+            SLog.W("splash: 已立即渲染深色墨曜启动骨架页（消除等待 core 期间白屏）");
+        }
+        catch (Exception ex)
+        {
+            splashActive = false;
+            SLog.W("splash: 骨架页渲染异常 " + ex.GetType().Name + ": " + ex.Message);
+        }
     }
 
     // ── 错误页正文（三种结局各一份）────────────────────────────────────────
@@ -980,6 +1216,9 @@ class ShellForm : Form
             bool webOk = await InitWebView();
             if (!webOk) return;
 
+            // ★ WebView2 就绪后立刻渲染内置深色墨曜启动骨架页，不再白屏假死
+            ShowSplashPage();
+
             // ★ 起 core 和起 WebView2 是**并行**的：core 要几秒，WebView2 也要一两秒，
             //   串着做等于把两个等待相加。这里 WebView2 已经好了，再去等健康。
             HealthVerdict v = await Task.Run(delegate() { return WaitHealthy(); });
@@ -988,6 +1227,7 @@ class ShellForm : Form
             if (v.Kind == "ok")
             {
                 SLog.W("nav: 开始导航 " + S.HubUrl + "/");
+                splashActive = false;
                 web.Visible = true;
                 Text = TITLE_BASE;
                 web.CoreWebView2.Navigate(S.HubUrl + "/");
@@ -1185,8 +1425,9 @@ class ShellForm : Form
         {
             if (web != null && web.CoreWebView2 != null)
             {
-                SLog.W("tray: 菜单「状态台」→ 导航 " + S.HubUrl + "/status");
-                web.CoreWebView2.Navigate(S.HubUrl + "/status");
+                SLog.W("tray: 菜单「状态台」→ 导航 " + S.HubUrl + "/");
+                splashActive = false;
+                web.CoreWebView2.Navigate(S.HubUrl + "/");
             }
             else SLog.W("tray: 菜单「状态台」—— WebView2 还没就绪，只把窗口叫到前面");
         }
@@ -1474,6 +1715,7 @@ class ShellForm : Form
 
             core = Process.Start(psi);
             SLog.W("core: 已启动 pid=" + core.Id + " AGENT_SOUL_CHAT=off AGENT_SOUL_PORT=" + S.Port);
+            ProcessJobGuard.Attach(core);
 
             Thread so = new Thread(delegate() { PumpCoreOutput(core.StandardOutput, "out"); });
             so.IsBackground = true;
@@ -1606,6 +1848,14 @@ class ShellForm : Form
     {
         string url = "";
         try { url = web.CoreWebView2.Source; } catch { }
+        // ★ 骨架页（NavigateToString → about:blank / data:）完成不代表主界面已就绪，直接返回
+        if (splashActive && (string.IsNullOrEmpty(url)
+            || url.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
+            || url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)))
+        {
+            SLog.W("splash: 启动骨架页渲染完成（url=" + (string.IsNullOrEmpty(url) ? "about:blank" : url) + "）");
+            return;
+        }
         if (url == null || url.Length == 0) url = S.HubUrl + "/";
         try
         {
@@ -2067,6 +2317,9 @@ class ShellForm : Form
             SLog.W("shutdown: graceful:true");
         }
 
+        // ③b 补杀同源残余 agent-soul-kernel.exe（除 JobObject 联杀外再加一层显式兜底）
+        ProcessJobGuard.KillResidualKernels(S);
+
         // ④ 关 WebView2（要在 UI 线程上做）
         int before = CountOurWebViews(S.UdfDir);
         try
@@ -2166,6 +2419,16 @@ static class Program
             MessageBox.Show(ex.Message, "AgentSoul 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
         }
+
+        AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs ue)
+        {
+            try
+            {
+                SLog.W("crash: UnhandledException " + (ue.ExceptionObject != null ? ue.ExceptionObject.ToString() : "(null)"));
+                ProcessJobGuard.KillResidualKernels(settings);
+            }
+            catch { }
+        };
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);

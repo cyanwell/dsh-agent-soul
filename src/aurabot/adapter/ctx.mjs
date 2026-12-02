@@ -81,22 +81,46 @@ export function createAurabotCtx (opts = {}) {
    * ★ 差在哪（不藏）：它不再是「提示词变量」，而是「消息前缀」。
    *   对模型来说两者都在上下文里，但**前缀会进会话历史**，变量不会。
    *   代价是历史里多一段重复文本；好处是时序天然正确、不用新开一条同步通道。 */
-  const promptContexts = []   // [{name, order, text}]
+  const promptContexts = []   // [{name, order, sessionId, text}]
+  const normalizeSid = (id) => {
+    const s = String(id || '').trim()
+    return s.startsWith('session-') ? s.slice('session-'.length) : s
+  }
 
   const systemPrompt = {
     variable (n, fn) { variables.set(String(n), fn); return () => { variables.delete(String(n)) } },
     context (spec) {
       const s = spec || {}
-      const row = { name: String(s.name || ''), order: Number(s.order) || 500, text: s.text }
+      const row = {
+        name: String(s.name || ''),
+        order: Number(s.order) || 500,
+        sessionId: normalizeSid(s.sessionId),
+        text: s.text,
+      }
+      // 同一会话同名上下文重登时覆盖旧条目，避免重连后旧 disposer 失效导致同会话重复堆叠
+      if (row.name && row.sessionId) {
+        for (let i = promptContexts.length - 1; i >= 0; i--) {
+          if (promptContexts[i].name === row.name && promptContexts[i].sessionId === row.sessionId) {
+            promptContexts.splice(i, 1)
+          }
+        }
+      }
       promptContexts.push(row)
       return () => { const i = promptContexts.indexOf(row); if (i >= 0) promptContexts.splice(i, 1) }
     },
   }
 
-  /** 同步渲染所有已登记的上下文（投递前调）。任何一段抛错只丢那一段，不拖垮整条投递。 */
-  function renderPromptContexts () {
+  /**
+   * 同步渲染已登记的上下文（投递前调）。按 sessionId 作用域隔离：
+   *   - 无 sessionId 的行 = 全局上下文，照常渲染；
+   *   - 有 sessionId 的行 = 仅在匹配当前 sessionId（或调用方未传 sessionId）时渲染，防止群规串进私聊。
+   * 任何一段抛错只丢那一段，不拖垮整条投递。
+   */
+  function renderPromptContexts (sessionId) {
+    const sid = normalizeSid(sessionId)
     return promptContexts
       .slice()
+      .filter((r) => !r.sessionId || !sid || r.sessionId === sid)
       .sort((a, b) => a.order - b.order)
       .map((r) => {
         try { return typeof r.text === 'function' ? String(r.text() || '') : String(r.text || '') }
@@ -150,6 +174,7 @@ export function createAurabotCtx (opts = {}) {
     events.bind({
       onEvent: (session, event) => emit('session/event', session, event),
       onRevoked: opts.onRevoked,
+      onHostState: opts.onHostState,
     })
   }
 
@@ -177,6 +202,7 @@ export function createAurabotCtx (opts = {}) {
       routes.clear()
       listeners.clear()
       variables.clear()
+      promptContexts.splice(0)
     },
   }
 

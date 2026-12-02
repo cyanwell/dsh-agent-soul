@@ -18,10 +18,10 @@
 
 import http from 'node:http'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
-const SOUL_CONTROL = '<RepoRoot>/src/control'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const SOUL_CONTROL = path.resolve(HERE, '..', '..', 'src', 'control')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const T0 = Date.now()

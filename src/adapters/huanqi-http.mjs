@@ -14,6 +14,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { analyzeContext } from '../organs/huanqi-llm.mjs'
+import { HOST_MUTATION_POLICY, createHostPatchProposal, guardHostMutationAction } from '../organs/autonomy.mjs'
+
+export { HOST_MUTATION_POLICY }
 
 let analyses = 0
 let failures = 0
@@ -24,16 +27,24 @@ export const HUANQI_ANALYZE_PORT = Object.freeze({
   v: 1,
   routes: ['POST /api/huanqi/analyze'],
   writes: 0,
+  policy: HOST_MUTATION_POLICY,
   capabilities: { receive: true, send: false, sendRoutes: [], apiCalls: ['llm'] },
 })
 
 export function huanqiView () {
-  return { port: HUANQI_ANALYZE_PORT.id, v: HUANQI_ANALYZE_PORT.v, analyses, failures, lastMs }
+  return { port: HUANQI_ANALYZE_PORT.id, v: HUANQI_ANALYZE_PORT.v, policy: HOST_MUTATION_POLICY, analyses, failures, lastMs }
 }
 
-/** 从 dataDir/sessions/<id>/frames.jsonl 取最近 n 帧 */
+/** 从 dataDir/sessions/<id>/frames.jsonl 取最近 n 帧（含空路径与路径穿越守卫） */
 function readFrames (dataDir, sessionId, n) {
-  const f = path.join(dataDir, 'sessions', sessionId, 'frames.jsonl')
+  if (!dataDir || typeof dataDir !== 'string' || !dataDir.trim()) {
+    return { ok: false, error: '未配置 dataDir（会话根不可用）' }
+  }
+  const sid = String(sessionId || '').trim()
+  if (!sid || sid.includes('..') || /[\\/]/.test(sid)) {
+    return { ok: false, error: '非法的 sessionId' }
+  }
+  const f = path.join(dataDir, 'sessions', sid, 'frames.jsonl')
   if (!fs.existsSync(f)) return { ok: false, error: '会话帧不存在：' + f }
   let lines = []
   try { lines = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean) } catch (e) {
@@ -90,20 +101,71 @@ export function handleHuanqiAnalyze (req, res, opts) {
       let body = {}
       try { body = raw ? JSON.parse(raw) : {} } catch { reply(400, { ok: false, error: 'body 不是 JSON' }); return }
 
+      // 跨宿主安全红线：禁止经由诊断接口触发自动改写外部宿主源码/插件或重启宿主
+      const wantsMutation = Boolean(
+        body.autoApply === true
+        || body.mutateHost === true
+        || body.restartHost === true
+        || (body.action && typeof body.action === 'string'),
+      )
+      if (wantsMutation) {
+        const verdict = guardHostMutationAction({
+          action: body.action || (body.restartHost ? 'restart-host' : 'modify-host-source'),
+          autonomous: body.autonomous !== false,
+          mutatesHostSource: Boolean(body.autoApply || body.mutateHost),
+          restartsHost: Boolean(body.restartHost),
+          host: body.host || 'external-host',
+          targetFiles: body.targetFiles,
+          reason: 'POST /api/huanqi/analyze 为只读诊断口，禁止触发无人值守外部宿主变更或重启',
+        })
+        if (!verdict.allowed) {
+          reply(403, {
+            ok: false,
+            blocked: true,
+            code: verdict.code,
+            policy: verdict.policy,
+            error: verdict.reason,
+            requiresHumanApproval: true,
+            patchProposal: verdict.patchProposal,
+          })
+          return
+        }
+      }
+
+      const o = opts && typeof opts === 'object' ? opts : {}
       let frames = Array.isArray(body.frames) ? body.frames : null
       let sid = String(body.sessionId || '')
       if (!frames) {
         if (!sid) { reply(400, { ok: false, error: '要么给 sessionId，要么给 frames' }); return }
-        const g = readFrames(opts.dataDir, sid, Number(body.frames > 0 ? body.frames : 60) || 60)
+        const g = readFrames(o.dataDir, sid, Number(body.frames > 0 ? body.frames : 60) || 60)
         if (!g.ok) { reply(404, { ok: false, error: g.error }); return }
         frames = g.frames
       }
       if (!frames.length) { reply(400, { ok: false, error: '没有可分析的帧' }); return }
 
-      const r = await analyzeContext({ llm: opts.llm, frames, log: opts.log })
+      const r = await analyzeContext({ llm: o.llm, frames, log: o.log })
       const ms = Date.now() - t0
       if (r.ok) { analyses++; lastMs = ms } else { failures++ }
-      reply(r.ok ? 200 : 502, { ...r, ms, sessionId: sid || null })
+      const patchProposal = r && r.ok && r.polluted === true
+        ? createHostPatchProposal({
+          host: sid ? 'session:' + sid : 'external-host',
+          anomaly: 'context-pollution-detected',
+          reason: String(r.summary || '语义诊断发现疑似污染区间，仅输出只读修复提案'),
+          suggestedChanges: (Array.isArray(r.ranges) ? r.ranges : []).map((rg) => ({
+            summary: '人工核查区间 [' + rg.start + '..' + rg.end + ']',
+          })),
+          riskLevel: 'medium',
+          diagnostics: { sessionId: sid || null, rangesCount: Array.isArray(r.ranges) ? r.ranges.length : 0 },
+        })
+        : null
+      reply(r.ok ? 200 : 502, {
+        ...r,
+        ms,
+        sessionId: sid || null,
+        policy: HOST_MUTATION_POLICY,
+        readOnly: true,
+        ...(patchProposal ? { patchProposal } : {}),
+      })
     } catch (e) {
       failures++
       reply(500, { ok: false, error: String((e && e.message) || e).slice(0, 300) })

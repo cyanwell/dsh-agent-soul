@@ -82,7 +82,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const rids = seedRows.map(function (r) { return r.rid; });
   const ph = rids.map(function () { return '?'; }).join(',');
   const wordStmt = metaDb.prepare(
-    'select rowid as rid, echo_source_id as sid, word_ord, session, seq' +
+    'select rowid as rid, echo_source_id as sid, word_ord, session, seq, t' +
     ' from echo_words where rowid in (' + ph + ')'
   );
   let wordRows = wordStmt.all.apply(wordStmt, rids);
@@ -116,25 +116,28 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const relW = new Map();
   const candBySid = new Map();
   let expandedTotal = 0;
+  const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
 
   for (const sid of srcIds) {
     const sWords = bySid.get(sid);
     const seedNodes = sWords.map(function (w) { return 'w:' + w.word_ord; });
     for (const nid of seedNodes) seedKeySet.add(keyOf(sid, nid));
 
-    const nph = seedNodes.map(function () { return '?'; }).join(',');
-    const edgeStmt = graphDb.prepare(
-      'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') limit ?'
-    );
-    const edges = edgeStmt.all.apply(edgeStmt, [sid].concat(seedNodes, [hopLimit]));
-    expandedTotal += edges.length;
-
     const cands = new Set(seedNodes);
-    for (const e of edges) {
-      const k = keyOf(sid, e.dst);
-      const w = Number(e.weight) || 0;
-      if (!relW.has(k) || relW.get(k) < w) relW.set(k, w);
-      cands.add(e.dst);
+    if (graphDb && graphHealth.schemaReady) {
+      const nph = seedNodes.map(function () { return '?'; }).join(',');
+      const edgeStmt = graphDb.prepare(
+        'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') limit ?'
+      );
+      const edges = edgeStmt.all.apply(edgeStmt, [sid].concat(seedNodes, [hopLimit]));
+      expandedTotal += edges.length;
+
+      for (const e of edges) {
+        const k = keyOf(sid, e.dst);
+        const w = Number(e.weight) || 0;
+        if (!relW.has(k) || relW.get(k) < w) relW.set(k, w);
+        cands.add(e.dst);
+      }
     }
     candBySid.set(sid, [...cands]);
   }
@@ -142,14 +145,35 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
 
   const t2 = Date.now();
   const nodeMap = new Map();
-  for (const [sid, candIds] of candBySid) {
-    const cph = candIds.map(function () { return '?'; }).join(',');
-    const nodeStmt = graphDb.prepare(
-      'select node_id, kind, session, seq, t_ms, calls from gn' +
-      ' where sid = ? and node_id in (' + cph + ')'
-    );
-    const nodeRows = nodeStmt.all.apply(nodeStmt, [sid].concat(candIds));
-    for (const n of nodeRows) nodeMap.set(keyOf(sid, n.node_id), { sid: sid, ns: nsMap.get(sid) || 'log', node: n });
+  if (graphDb && graphHealth.schemaReady) {
+    for (const [sid, candIds] of candBySid) {
+      const cph = candIds.map(function () { return '?'; }).join(',');
+      const nodeStmt = graphDb.prepare(
+        'select node_id, kind, session, seq, t_ms, calls from gn' +
+        ' where sid = ? and node_id in (' + cph + ')'
+      );
+      const nodeRows = nodeStmt.all.apply(nodeStmt, [sid].concat(candIds));
+      for (const n of nodeRows) nodeMap.set(keyOf(sid, n.node_id), { sid: sid, ns: nsMap.get(sid) || 'log', node: n });
+    }
+  }
+  // ★ 图库尚未同步或处于空图降级时，至少把已命中的 FTS 种子以同一形状返回，不静默丢命中。
+  for (const w of wordRows) {
+    const nid = 'w:' + w.word_ord;
+    const k = keyOf(w.sid, nid);
+    if (!nodeMap.has(k)) {
+      nodeMap.set(k, {
+        sid: w.sid,
+        ns: nsMap.get(w.sid) || 'log',
+        node: {
+          node_id: nid,
+          kind: 'word',
+          session: w.session,
+          seq: w.seq,
+          t_ms: Date.parse(w.t) || 0,
+          calls: 0,
+        },
+      });
+    }
   }
 
   const seedSessions = new Set(wordRows.map(function (w) { return w.session; }));
@@ -187,9 +211,34 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   };
 }
 
+/**
+ * 探测图库是否真正健康就绪（不能只看文件是否存在）：
+ * 验证 gn / ge 表存在、可读，且 gn 至少包含 1 个节点。
+ * 永不抛异常。
+ */
+export function inspectGraphHealth(db) {
+  if (!db || typeof db.prepare !== 'function') {
+    return { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
+  }
+  try {
+    const rows = db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gn', 'ge', 'gstate')"
+    ).all();
+    const names = new Set(rows.map((r) => String(r.name)));
+    const schemaReady = names.has('gn') && names.has('ge');
+    if (!schemaReady) return { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
+    const cnt = db.prepare('SELECT COUNT(*) AS n FROM gn').get();
+    const nodes = cnt && Number.isFinite(Number(cnt.n)) ? Number(cnt.n) : 0;
+    return { schemaReady: true, hasNodes: nodes > 0, ready: nodes > 0, nodes };
+  } catch {
+    return { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
+  }
+}
+
 export function recordCalls(db, echoSourceId, nodeIds) {
   if (!Array.isArray(nodeIds) || nodeIds.length === 0) return 0;
-  const stmt = db.prepare('update echo_graph_nodes set calls = calls + 1 where echo_source_id = ? and node_id = ?');
+  // ★ 2026-12-02 修复：表与列名统一为真实的 gn (sid, node_id)，不再引用不存在的旧表 echo_graph_nodes (echo_source_id)。
+  const stmt = db.prepare('update gn set calls = calls + 1 where sid = ? and node_id = ?');
   db.exec('BEGIN');
   try {
     for (const id of nodeIds) stmt.run(echoSourceId, id);

@@ -17,6 +17,58 @@ let seq = 0;
 /** 宿主自报地址的唯一合法形状：本机回环 + 端口。 */
 const HOST_ORIGIN_RE = /^http:\/\/127\.0\.0\.1:\d{1,5}$/;
 
+/** 能力名 ↔ 常见等价键的映射（统一校验 hello.capabilities 声明）。 */
+const CAP_ALIASES = Object.freeze({
+  'events/subscribe': ['events/subscribe', 'eventsSubscribe', 'events'],
+  'events': ['events', 'eventsSubscribe', 'events/subscribe'],
+  'followup': ['followup', 'activeWake'],
+  'activeWake': ['activeWake', 'followup'],
+  'pruner': ['pruner', 'contextSurgery', 'context/surgery'],
+  'huanqi': ['huanqi', 'contextSurgery'],
+  'context/surgery': ['context/surgery', 'contextSurgery', 'pruner'],
+  'context/purge': ['context/purge', 'contextSurgery', 'pruner'],
+});
+
+function normalizeCapabilitiesMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    if (!key) continue;
+    if (v === false || v === 'unsupported' || v === 'false' || v === 0) out[key] = false;
+    else if (v === true || v === 'supported' || v === 'true' || v === 1) out[key] = true;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function capabilityKeysFor(cap, action) {
+  const c = String(cap || '').trim();
+  const a = String(action || '').trim();
+  const full = a ? c + '/' + a : c;
+  const keys = [];
+  if (a) keys.push(full);
+  if (c) keys.push(c);
+  if (CAP_ALIASES[full]) keys.push(...CAP_ALIASES[full]);
+  if (CAP_ALIASES[c]) keys.push(...CAP_ALIASES[c]);
+  return [...new Set(keys)];
+}
+
+/**
+ * 判断某个宿主是否显式声明了「不支持」该能力（false / 'unsupported'）。
+ * ★ 显式不支持 ≠ 故障：返回 true 时直接回 { ok:false, unsupported:true, reason:'capability_unsupported' }，不计入 failures。
+ */
+function isCapabilityExplicitlyUnsupported(rec, cap, action) {
+  if (!rec || !rec.capabilities) return false;
+  const keys = capabilityKeysFor(cap, action);
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(rec.capabilities, k)) {
+      if (rec.capabilities[k] === false) return true;
+      if (rec.capabilities[k] === true) return false;
+    }
+  }
+  return false;
+}
+
 export class ControlHub {
   constructor(opts) {
     const o = opts || {};
@@ -61,7 +113,7 @@ export class ControlHub {
     // ★ 2026-11-10（概览状态面板）：多记三样**排障时才需要**的东西 —— 这条桥怎么接的、
     //   派过几次活、最近一次为什么失败。它们不改路由行为，只是把「看不见的」记下来。
     const rec = {
-      id, host: null, caps: new Set(), meta: null, conn, at: Date.now(), state: null,
+      id, host: null, caps: new Set(), capabilities: null, meta: null, conn, at: Date.now(), state: null,
       transport: (conn && conn.transport) || 'ws',
       calls: 0, failures: 0, lastError: null, lastErrorAt: null,
     };
@@ -113,6 +165,7 @@ export class ControlHub {
       rec.host = String(m.host || 'unknown');
       rec.caps = new Set(Array.isArray(m.caps) ? m.caps.map(String) : []);
       rec.meta = m.meta || {};
+      rec.capabilities = normalizeCapabilitiesMap(m.capabilities || (rec.meta && rec.meta.capabilities));
       this.log('hello: ' + rec.host + ' 能力=[' + [...rec.caps].join(',') + ']');
       rec.conn.send({ type: 'welcome', id: rec.id, you: rec.host, caps: [...rec.caps] });
       return;
@@ -157,27 +210,21 @@ export class ControlHub {
       clearTimeout(p.timer);
       this.pending.delete(m.id);
       if (m.ok) p.resolve(m.data ?? null);
-      else {
-        // ★★ 2026-11-07 补（bridge-dev 抓出来的）：
-        //   `hint` 原来是**到这一行就丢了** —— 宿主回的机器可读原因被 new Error(人话) 吃掉，
-        //   v4 程序只能去正则解析那句中文。那正是「数据只存在于注释里」的另一种形态。
-        //
-        //   ★ 两层分工，别混：
-        //     canDo + meta.stubs = **静态**：这台机器这个能力通没通，**事前**就能问。
-        //     result.hint        = **动态**：这一次为什么没成，**事后**才能答。
-        //   **前者挡不住「昨天还通、今天断了」** —— 所以两个都要。
+      else if (m.unsupported === true || m.reason === 'capability_unsupported') {
+        // ★ 2026-12-02：宿主明确声明能力不支持，不计入故障计数，直接返回结构化 unsupported 结果。
+        p.resolve({
+          ok: false,
+          unsupported: true,
+          reason: String(m.reason || 'capability_unsupported'),
+          host: rec.host,
+          ...(m.error ? { error: String(m.error) } : {}),
+        });
+      } else {
         const e = new Error(String(m.error || '宿主报错'));
         if (m.hint) e.hint = String(m.hint);
-        // ★★ 2026-11-14（协议 v2）：**stage 原来在这里被丢掉了。**
-        //   bridge 的失败帧是 { type:'result', ok:false, error, stage }（见它的 execFailure），
-        //   而这里原来只搬 error 和 hint —— 于是 v4 永远拿不到机器可读的原因，
-        //   只能去正则解析那句带 [stage:xxx] 前缀的中文。
-        //   契约 §2.5 要求 attach 失败把 code 带出来（resolveAgent 的失败判据靠它）：
-        //   stage 就是那一层 code；宿主将来若直接给 code，也一起搬。
         if (m.stage) e.stage = String(m.stage);
         if (m.code) e.code = String(m.code);
         else if (m.stage) e.code = String(m.stage);
-        // ★ 宿主自己报的失败，是「为什么没干成」最可信的一手 —— 记在连接上，面板才看得见。
         rec.failures = (rec.failures || 0) + 1;
         rec.lastError = String(m.error || '宿主报错').slice(0, 260);
         rec.lastErrorAt = new Date().toISOString();
@@ -205,10 +252,35 @@ export class ControlHub {
     return [...this.hosts.values()].filter((h) => h.caps.has(cap) && h.conn.open);
   }
 
+  /** 查询某宿主是否声明支持某能力（true / false / 'unknown'）。 */
+  supports(hostId, cap, action = '') {
+    const h = this.hosts.get(hostId);
+    if (!h) return false;
+    if (isCapabilityExplicitlyUnsupported(h, cap, action)) return false;
+    if (h.capabilities) {
+      for (const k of capabilityKeysFor(cap, action)) {
+        if (h.capabilities[k] === true) return true;
+      }
+    }
+    return h.caps.has(cap) ? true : 'unknown';
+  }
+
   /** 把一条指令发给某个宿主，等它的回执（超时就 reject —— 宿主可能卡住了） */
   exec(hostId, cap, action, args, timeoutMs = 15000) {
     const h = this.hosts.get(hostId);
     if (!h || !h.conn.open) return Promise.reject(new Error('宿主不在: ' + hostId));
+    // ★ 2026-12-02 能力矩阵拦截：若宿主显式声明该能力为 false/unsupported（如 Antigravity 的 events/subscribe / followup），
+    //   直接返回结构化 unsupported，绝不发往宿主、绝不计入 failures 故障计数！
+    if (isCapabilityExplicitlyUnsupported(h, cap, action)) {
+      return Promise.resolve({
+        ok: false,
+        unsupported: true,
+        reason: 'capability_unsupported',
+        host: h.host,
+        cap,
+        action,
+      });
+    }
     if (!h.caps.has(cap)) return Promise.reject(new Error(h.host + ' 没有能力 ' + cap));
     // ★★ 2026-11-07 加：**声明是桩的能力，不要发过去等超时**。
     //
@@ -250,8 +322,13 @@ export class ControlHub {
     const targets = this.whoHas(cap);
     if (!targets.length) return [];
     return Promise.all(targets.map(async (h) => {
-      try { return { host: h.host, ok: true, data: await this.exec(h.id, cap, action, args, timeoutMs) }; }
-      catch (e) { return { host: h.host, ok: false, error: e.message }; }
+      try {
+        const res = await this.exec(h.id, cap, action, args, timeoutMs);
+        if (res && res.ok === false && res.unsupported === true) {
+          return { host: h.host, ok: false, unsupported: true, reason: res.reason || 'capability_unsupported' };
+        }
+        return { host: h.host, ok: true, data: res };
+      } catch (e) { return { host: h.host, ok: false, error: e.message }; }
     }));
   }
 
@@ -278,12 +355,7 @@ export class ControlHub {
   snapshot() {
     return [...this.hosts.values()].map((h) => ({
       id: h.id, host: h.host || '(未 hello)', caps: [...h.caps],
-      // ★★ 2026-11-07 补的（bridge-dev 抓出来的 bug）：原来 hello 的 meta 存了却不输出。
-      //
-      //   后果比看起来严重：桥接插件在 hello.meta.stubs 里声明「huanqi/pruner 是桩」，
-      //   而 snapshot 不暴露 meta → **v4 永远看不到这个声明** →
-      //   等于「派了活、超时了、才发现对方做不到」。
-      //   ★ 诚实声明必须让派活的人看得见，否则那只是自我安慰。
+      capabilities: h.capabilities ? { ...h.capabilities } : null,
       meta: h.meta || null,
       stubs: Array.isArray(h.meta && h.meta.stubs) ? h.meta.stubs.slice() : [],
       // ★ 2026-11-10：这三样以前只活在注释里（「宿主可能卡住」）—— 现在如实报出来。
@@ -340,9 +412,10 @@ export class ControlHub {
    * ★ 派活前应该问 canDo，不是 whoHas。
    *   问 whoHas 然后超时，等于把「对方的诚实声明」当成了噪音。
    */
-  canDo(cap) {
+  canDo(cap, action = '') {
     return [...this.hosts.values()].filter((h) => {
       if (!h.caps.has(cap) || !h.conn.open) return false;
+      if (isCapabilityExplicitlyUnsupported(h, cap, action)) return false;
       const stubs = h.meta && Array.isArray(h.meta.stubs) ? h.meta.stubs : [];
       return !stubs.includes(cap);
     });
@@ -468,6 +541,10 @@ export class ControlHub {
     if (!data || typeof data !== 'object') return;
     try {
       if (Array.isArray(data.caps)) { rec.caps = new Set(data.caps.map(String)); rec.capsAt = Date.now(); }
+      if (data.capabilities && typeof data.capabilities === 'object') {
+        const nextCaps = normalizeCapabilitiesMap(data.capabilities);
+        if (nextCaps) rec.capabilities = Object.assign({}, rec.capabilities || {}, nextCaps);
+      }
       if (Array.isArray(data.stubs)) rec.meta = Object.assign({}, rec.meta || {}, { stubs: data.stubs.map(String) });
       if (Array.isArray(data.agents)) {
         rec.agents = data.agents

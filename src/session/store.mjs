@@ -114,8 +114,10 @@ export class SessionStore {
     this.dataDir = dataDir;
     fs.mkdirSync(this.root, { recursive: true });
     this.cache = new Map();
-    /** 会话缓存上限 —— ★ 不设上限会把堆撑爆：1006 个会话 × 158 帧实测超过 512MB */
+    /** 会话缓存上限 —— 条数与字节双限：避免大会话（100MB~347MB）长期滞留把 V8 堆撑爆 */
     this.maxCache = 64;
+    this.maxCacheBytes = 64 * 1024 * 1024;
+    this.maxCacheItemBytes = 16 * 1024 * 1024;
     /** 文件句柄缓存 —— 键 'id:frames' / 'id:index'，值 { fd, used } */
     this.fds = new Map();
     this.maxFds = 128;
@@ -538,6 +540,9 @@ export class SessionStore {
     const yieldMs = Number(o.yieldMs) > 0 ? Number(o.yieldMs) : 8;
     if (this.ixBuilt) return { size: this.ix.size, aborted: false, yields: 0, phases: {} };
     if (this.ixBuilding) return this.ixBuilding;   // 同时只允许一路在分片建
+    if (!o.force && this.kernel && typeof this.kernel.isReady === 'function' && this.kernel.isReady()) {
+      return { size: 0, delegatedToRust: true, yields: 0, phases: {} };
+    }
 
     const run = (async () => {
       const token = ++this.ixBuildToken;
@@ -975,17 +980,22 @@ export class SessionStore {
    *   宿主那边也一样 —— 一个 soul_recall 扫全库就会把进程搞死。
    */
   #evict() {
-    if (this.cache.size <= this.maxCache) return;
+    let totalBytes = 0;
+    for (const v of this.cache.values()) totalBytes += Number(v && v.bytes) || 0;
+    if (this.cache.size <= this.maxCache && totalBytes <= this.maxCacheBytes) return;
     const order = [];
-    for (const [k, v] of this.cache) order.push({ k, used: v.used || v.header.t || 0 });
+    for (const [k, v] of this.cache) {
+      order.push({ k, used: v.used || (v.header && v.header.t) || 0, bytes: Number(v && v.bytes) || 0 });
+    }
     order.sort((a, b) => a.used - b.used);
-    const drop = order.slice(0, this.cache.size - this.maxCache);
-    for (const d of drop) {
+    for (const d of order) {
+      if (this.cache.size <= this.maxCache && totalBytes <= this.maxCacheBytes) break;
       const h = this.fds.get(d.k + ':frames');
       if (h) { try { fs.closeSync(h.fd); } catch {} this.fds.delete(d.k + ':frames'); }
       const h2 = this.fds.get(d.k + ':index');
       if (h2) { try { fs.closeSync(h2.fd); } catch {} this.fds.delete(d.k + ':index'); }
       this.cache.delete(d.k);
+      totalBytes -= d.bytes;
     }
   }
 
@@ -1043,10 +1053,84 @@ export class SessionStore {
     }
     const header = frames[0] && frames[0].type === FRAME.SESSION ? frames[0] : null;
     const nextSeq = frames.length ? frames[frames.length - 1].seq + 1 : 1;
-    const entry = { header, frames, nextSeq, stamp: this.#stamp(id) };
-    this.cache.set(id, entry);
-    this.#evict();
+    const entry = { header, frames, nextSeq, stamp: this.#stamp(id), bytes: __size, used: Date.now() };
+    // 单容器超过 maxCacheItemBytes（默认 16MB）时返回完整结果但不长期滞留 V8 堆缓存
+    if (__size < this.maxCacheItemBytes) {
+      this.cache.set(id, entry);
+      this.#evict();
+    }
     return entry;
+  }
+
+  /**
+   * 轻量尾读最近 n 帧（含 header），绝不整读几百 MB 的 frames.jsonl。
+   * @returns {{ header: object|null, frames: Array<object>, truncated: boolean, totalBytes: number }|null}
+   */
+  tailFrames(id, n = 200) {
+    const limit = Math.max(1, Math.min(2000, Number(n) || 200));
+    const f = path.join(this.dir(id), 'frames.jsonl');
+    let size = 0;
+    try { size = fs.statSync(f).size; } catch { return null; }
+    const cached = this.cache.get(id);
+    if (cached && cached.stamp === this.#stamp(id)) {
+      cached.used = Date.now();
+      return {
+        header: cached.header,
+        frames: cached.frames.slice(-limit),
+        truncated: cached.frames.length > limit,
+        totalBytes: size,
+      };
+    }
+    if (size < 2 * 1024 * 1024) {
+      const s = this.load(id);
+      if (!s) return null;
+      return {
+        header: s.header,
+        frames: s.frames.slice(-limit),
+        truncated: s.frames.length > limit,
+        totalBytes: size,
+      };
+    }
+    let header = null;
+    try {
+      const firstLine = readFirstLine(f);
+      if (firstLine) {
+        const parsed = JSON.parse(firstLine);
+        if (parsed && parsed.type === FRAME.SESSION) header = parsed;
+      }
+    } catch { header = null; }
+    let win = Math.min(size, Math.max(256 * 1024, limit * 4096));
+    let frames = [];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const start = Math.max(0, size - win);
+      const len = size - start;
+      let txt = '';
+      let fd;
+      try {
+        fd = fs.openSync(f, 'r');
+        const buf = Buffer.allocUnsafe(len);
+        const got = fs.readSync(fd, buf, 0, len, start);
+        txt = buf.subarray(0, got).toString('utf8');
+      } catch { break; }
+      finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+      if (start > 0) {
+        const nl = txt.indexOf('\n');
+        txt = nl >= 0 ? txt.slice(nl + 1) : '';
+      }
+      frames = [];
+      for (const line of txt.split('\n')) {
+        if (!line.trim()) continue;
+        try { frames.push(JSON.parse(line)); } catch {}
+      }
+      if (frames.length >= limit || start === 0) break;
+      win = Math.min(size, win * 4);
+    }
+    return {
+      header,
+      frames: frames.slice(-limit),
+      truncated: frames.length > limit || win < size,
+      totalBytes: size,
+    };
   }
 
   /**
@@ -1123,7 +1207,7 @@ export class SessionStore {
     //     小文件走原来的路（整读本来就快，而且保持「内存里有一份」的语义）。
     //   ★ 代价：轻量路径**不把 frames 装进内存**。这是有意的 ——
     //     装进去正是那 5~7 秒的来源。下次真要读全量（比如导出）时 load() 会照常整读。
-    const APPEND_TAIL_MIN_BYTES = 32 * 1048576;
+    const APPEND_TAIL_MIN_BYTES = 4 * 1048576;
     const cachedEntry = this.cache.get(id);
     const sz = (() => { try { return fs.statSync(path.join(this.dir(id), 'frames.jsonl')).size; } catch { return -1; } })();
     if (sz < 0) throw new Error('会话不存在: ' + id);
@@ -1159,15 +1243,14 @@ export class SessionStore {
     //   修法：索引已建时，直接把这一帧追加进 this.ix[id]（与 #readOne 里 push 的形状一致）。
     //     ★ 只在 ixBuilt 为真时做 —— 索引还没建的时候往里塞，会被随后的全量建索引覆盖/打乱。
     //     ★ tl 置 null：与 #readOne 同形，search 里 tlOf(r) 会按需惰性算。
-    const text = extractText(frame);
-    if (this.ixBuilt) {
-      let rows = this.ix.get(id);
-      if (!rows) { rows = []; this.ix.set(id, rows); }
-      if (text) rows.push({ seq, t: frame.t, type, text, tl: null });
-      this.ixDirty = true;
-    }
-    if (text && this.kernel && typeof this.kernel.pushRow === 'function') {
-      this.kernel.pushRow(id, { seq, t: frame.t, type, text });
+    const fullText = extractText(frame);
+    const idxText = fullText && fullText.length > 500 ? fullText.slice(0, 500) : fullText;
+    if (idxText && this.kernel) {
+      if (typeof this.kernel.pushIndexRow === 'function') {
+        this.kernel.pushIndexRow(id, { seq, t: frame.t, type, text: idxText });
+      } else if (typeof this.kernel.pushRow === 'function') {
+        this.kernel.pushRow(id, { seq, t: frame.t, type, text: idxText });
+      }
     }
     return frame;
   }
@@ -1235,11 +1318,11 @@ export class SessionStore {
     }
   }
 
-  /** 取最近 n 帧（上下文组装用） */
+  /** 取最近 n 帧（上下文组装用；大会话走轻量尾读，不把整文件加载进 V8 堆） */
   recent(id, n) {
-    const s = this.load(id);
-    if (!s) return [];
-    return s.frames.slice(-Math.max(1, n));
+    const limit = Math.max(1, Number(n) || 1);
+    const t = this.tailFrames(id, limit);
+    return t ? t.frames : [];
   }
 
   /**

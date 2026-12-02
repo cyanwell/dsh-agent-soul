@@ -48,9 +48,14 @@ try {
     }
     fs.writeFileSync(path.join(stage, 'sentinel.txt'), 'preserve');
     const prodJs = prod.replace(/\\/g, '/');
-    const packer = source.replace(/const PROD = process\.env\.AGENT_SOUL_PROD \|\| '[^']+';/, 'const PROD = ' + JSON.stringify(prodJs) + ';');
+    const packer = source.replace(/const PROD = process\.env\.AGENT_SOUL_PROD \|\| [^;\n]+;/, 'const PROD = ' + JSON.stringify(prodJs) + ';');
     assert.notEqual(packer, source, 'fixture must redirect PROD to temporary root');
     fs.writeFileSync(path.join(project, 'tools', 'make-dist.mjs'), packer);
+    for (const dep of ['tools/payload-policy.mjs', 'tools/dist-sign.mjs', '.githooks/privacy-guard.mjs']) {
+      if (!fs.existsSync(path.join(repo, dep))) continue;
+      fs.mkdirSync(path.dirname(path.join(project, dep)), { recursive: true });
+      fs.copyFileSync(path.join(repo, dep), path.join(project, dep));
+    }
     const logPath = path.join(root, 'child-' + i + '.log');
     const logFd = fs.openSync(logPath, 'w');
     const child = spawnSync(process.execPath, [path.join(project, 'tools', 'make-dist.mjs')], { cwd: project, stdio: ['ignore', logFd, logFd] });

@@ -1,5 +1,5 @@
 #!/bin/sh
-# 2026-11-13：调 node 做真检查（hook 本身极薄，逻辑全在 secret-scan.mjs 里）
+# 2026-11-13：调 node 做真检查（hook 本身极薄，逻辑全在 privacy-guard.mjs 里；secret-scan.mjs 是旧版，已不被调用）
 #
 # ★ 为什么这里要找 node 而不是直接写 `node`：
 #   这台机器上 node 不在 PATH 里（实测 hook 报 `node: command not found`）。
@@ -22,7 +22,7 @@ fi
 if [ -z "$NODE" ]; then
   echo ''
   echo '  ⛔ 提交被拒：找不到 node，密钥扫描跑不了。'
-  echo '     这道闸门宁可停下，也不静默放行 —— 它存在的理由见 .githooks/secret-scan.mjs 开头。'
+  echo '     这道闸门宁可停下，也不静默放行 —— 它存在的理由见 .githooks/privacy-guard.mjs。'
   echo '     装 node 或把它加进 PATH 再来。急着提交可以用 git commit --no-verify（想清楚再用）。'
   echo ''
   exit 1

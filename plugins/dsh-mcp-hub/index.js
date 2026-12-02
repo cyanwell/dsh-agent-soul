@@ -18,6 +18,7 @@
 import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync, appendFileSync } from 'node:fs'
 import { join, dirname, isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 
 export const name = 'dsh-mcp-hub'
@@ -33,7 +34,7 @@ const INVALID_NAME_CHARS = /[^A-Za-z0-9_-]/g
 const TRANSPORTS = new Set(['stdio', 'streamable-http'])
 
 export function dshHome() {
-  return process.env.DSH_HOME || '<DshHome>\\home'
+  return String(process.env.DSH_HOME || '').trim() || join(homedir(), '.dsh')
 }
 
 export function serversFilePath() {

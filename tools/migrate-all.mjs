@@ -16,7 +16,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { migrateOne } from '../src/migrate/dsh.mjs';
 import { SessionStore } from '../src/session/store.mjs';
-import { loadConfig, ROOT } from '../src/config.mjs';
+import { loadConfig, ROOT, resolvePath } from '../src/config.mjs';
+import { effectiveSyncSourceRoot } from '../src/util/sync-root-policy.mjs';
 
 const argv = process.argv.slice(2);
 const flag = (n) => argv.includes('--' + n);
@@ -25,9 +26,13 @@ const val = (n, d) => { const i = argv.indexOf('--' + n); return i >= 0 && argv[
 const DRY = flag('dry-run');
 const FORCE = flag('force');
 const LIMIT = Number(val('limit', '0')) || 0;
-const SRC = val('src', '<DshHome>/home/sessions');
 
 const cfg = loadConfig();
+const SRC = val('src', effectiveSyncSourceRoot({ ...cfg, sync: { ...(cfg.sync || {}), enabled: true } }, { resolve: resolvePath }).sourceRoot);
+if (!SRC) {
+  console.error('没有配置 DSH 会话目录：用 --src <DSH 的 sessions 目录>，或在 config.json 写 "sync": { "sourceRoot": "..." }');
+  process.exit(2);
+}
 const store = new SessionStore(cfg.dataDir);
 const MARK = path.join(cfg.dataDir, 'migrated.json');
 

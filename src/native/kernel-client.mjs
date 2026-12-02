@@ -1,42 +1,77 @@
 // Native Rust Kernel Client (src/native/kernel-client.mjs)
 //
-// ★ 职责：
-//   1. 按优先级寻找并拉起 agent-soul-kernel.exe（127.0.0.1 ephemeral port，stdin 跟随退出）；
-//   2. 用 Keep-Alive HTTP pool 为 /api/overview、/api/organs、/api/diagnose、/api/search、
-//      /api/sessions、书房扫描 提供亚毫秒~十毫秒级原生读路径，不再让 174MB _index.cache
-//      或 347MB store.load(frames.jsonl) 阻塞 Node 事件循环、撑爆 V8 堆；
-//   3. 二进制缺失或未就绪时，调用方透明回退到 JS 逻辑，保证开发/测试零破坏。
+// Responsibilities:
+//   1. Cross-platform discovery and lifecycle management of agent-soul-kernel
+//      (127.0.0.1 ephemeral port, explicit --watch-stdin lifecycle coupling);
+//   2. Keep-Alive HTTP proxy for overview, sessions, frames, search, diagnose,
+//      incremental index pushes, and soul directory scanning;
+//   3. Graceful fallback when the native binary is absent, disabled, or unavailable
+//      without crashing the host Node process.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 
+function isExecutableFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') return false;
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function findKernelBinary(opts = {}) {
-  const roots = [
-    opts.appRoot,
-    opts.root,
-    process.cwd(),
-  ].filter((x) => typeof x === 'string' && x.trim());
+  const binName = process.platform === 'win32'
+    ? 'agent-soul-kernel.exe'
+    : 'agent-soul-kernel';
+
+  const roots = [];
+  for (const r of [opts.appRoot, opts.root, process.cwd()]) {
+    if (typeof r === 'string' && r.trim() && !roots.includes(r)) {
+      roots.push(r);
+    }
+  }
 
   const cands = [];
-  if (process.env.AGENT_SOUL_KERNEL_BIN) cands.push(process.env.AGENT_SOUL_KERNEL_BIN);
+  if (typeof opts.binPath === 'string' && opts.binPath.trim()) {
+    cands.push(opts.binPath.trim());
+  }
+  if (process.env.AGENT_SOUL_KERNEL_BIN && process.env.AGENT_SOUL_KERNEL_BIN.trim()) {
+    cands.push(process.env.AGENT_SOUL_KERNEL_BIN.trim());
+  }
   for (const r of roots) {
     cands.push(
-      path.join(r, 'bin', 'agent-soul-kernel.exe'),
-      path.join(r, 'agent-soul-kernel.exe'),
-      path.join(r, 'native', 'agent-soul-kernel', 'target', 'x86_64-pc-windows-gnu', 'release', 'agent-soul-kernel.exe'),
-      path.join(r, 'native', 'agent-soul-kernel', 'target', 'release', 'agent-soul-kernel.exe'),
+      path.join(r, 'bin', binName),
+      path.join(r, binName),
+    );
+    if (process.platform === 'win32') {
+      cands.push(
+        path.join(r, 'native', 'agent-soul-kernel', 'target', 'x86_64-pc-windows-gnu', 'release', binName),
+      );
+    }
+    cands.push(
+      path.join(r, 'native', 'agent-soul-kernel', 'target', 'release', binName),
     );
   }
+
   for (const c of cands) {
-    try { if (c && fs.statSync(c).isFile()) return c; } catch {}
+    if (isExecutableFile(c)) return c;
   }
   return null;
 }
 
 export function createKernelClient(opts = {}) {
-  const binPath = opts.binPath === null ? null : (opts.binPath || findKernelBinary(opts));
+  const binPath = opts.binPath === null
+    ? null
+    : (typeof opts.binPath === 'string' && opts.binPath.trim()
+      ? opts.binPath.trim()
+      : findKernelBinary(opts));
   const dataDir = opts.dataDir || 'data';
   const soulRoot = opts.soulRoot || '';
   const log = typeof opts.log === 'function' ? opts.log : () => {};
@@ -48,7 +83,71 @@ export function createKernelClient(opts = {}) {
   let stopping = false;
   let startPromise = null;
   let lastError = null;
-  const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+  let agent = null;
+  let metrics = {
+    rssMb: 0,
+    built: false,
+    building: false,
+    sessions: 0,
+    rows: 0,
+  };
+
+  function resetMetrics() {
+    metrics = {
+      rssMb: 0,
+      built: false,
+      building: false,
+      sessions: 0,
+      rows: 0,
+    };
+  }
+
+  function syncMetrics(payload) {
+    if (!payload || typeof payload !== 'object' || !payload.ok) return;
+    if (typeof payload.rssMB === 'number' && Number.isFinite(payload.rssMB)) {
+      metrics.rssMb = payload.rssMB;
+    } else if (typeof payload.rssMb === 'number' && Number.isFinite(payload.rssMb)) {
+      metrics.rssMb = payload.rssMb;
+    }
+    if (typeof payload.indexBuilt === 'boolean') {
+      metrics.built = payload.indexBuilt;
+    }
+    if (typeof payload.indexBuilding === 'boolean') {
+      metrics.building = payload.indexBuilding;
+    }
+    if (typeof payload.sessions === 'number' && Number.isFinite(payload.sessions)) {
+      metrics.sessions = payload.sessions;
+    }
+    if (typeof payload.indexRows === 'number' && Number.isFinite(payload.indexRows)) {
+      metrics.rows = payload.indexRows;
+    }
+  }
+
+  function ensureAgent() {
+    if (!agent) {
+      agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+    }
+    return agent;
+  }
+
+  function computeAvailable() {
+    return Boolean(binPath && process.env.AGENT_SOUL_NO_KERNEL !== '1');
+  }
+
+  function terminateChild(proc) {
+    if (!proc) return;
+    try { proc.stdin?.end(); } catch {}
+    try { proc.kill(); } catch {}
+    const killer = setTimeout(() => {
+      try {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          proc.kill('SIGKILL');
+        }
+      } catch {}
+    }, 500);
+    killer.unref?.();
+    proc.once('exit', () => clearTimeout(killer));
+  }
 
   function requestJson(method, reqPath, body = null, timeoutMs = 4000) {
     if (!ready || !port) return Promise.resolve(null);
@@ -57,49 +156,73 @@ export function createKernelClient(opts = {}) {
       const headers = payload
         ? { 'Content-Type': 'application/json', 'Content-Length': payload.length }
         : undefined;
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        resolve(val);
+      };
+
       const req = http.request({
         hostname: '127.0.0.1',
         port,
         path: reqPath,
         method,
-        agent,
+        agent: ensureAgent(),
         headers,
       }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
+        res.on('error', (e) => {
+          lastError = String((e && e.message) || e);
+          finish(null);
+        });
         res.on('end', () => {
           try {
             const raw = Buffer.concat(chunks).toString('utf8');
-            resolve(raw ? JSON.parse(raw) : null);
+            const parsed = raw ? JSON.parse(raw) : null;
+            finish(parsed);
           } catch {
-            resolve(null);
+            finish(null);
           }
         });
       });
+
       req.setTimeout(timeoutMs, () => {
         try { req.destroy(); } catch {}
-        resolve(null);
+        finish(null);
       });
       req.on('error', (e) => {
         lastError = String((e && e.message) || e);
-        resolve(null);
+        finish(null);
       });
       if (payload) req.write(payload);
       req.end();
     });
   }
 
+  async function health(ms = 1500) {
+    const res = await requestJson('GET', '/kernel/health', null, ms);
+    syncMetrics(res);
+    return res;
+  }
+
   async function start(startupTimeoutMs = 5000) {
     if (ready && child) return true;
     if (startPromise) return startPromise;
-    if (!binPath || process.env.AGENT_SOUL_NO_KERNEL === '1') return false;
+    if (!computeAvailable()) return false;
 
     startPromise = new Promise((resolve) => {
       stopping = false;
-      const args = ['--data-dir', String(dataDir), '--port', '0'];
+      lastError = null;
+      resetMetrics();
+
+      const args = ['--data-dir', String(dataDir), '--port', '0', '--watch-stdin'];
       if (soulRoot) args.push('--soul-root', String(soulRoot));
+
+      let spawned;
       try {
-        child = spawn(binPath, args, {
+        spawned = spawn(binPath, args, {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
@@ -110,38 +233,75 @@ export function createKernelClient(opts = {}) {
         return resolve(false);
       }
 
+      child = spawned;
       let resolved = false;
       let buf = '';
-      const timer = setTimeout(() => {
+
+      const settle = (ok) => {
         if (resolved) return;
         resolved = true;
+        clearTimeout(timer);
+        if (!ok) {
+          startPromise = null;
+        }
+        resolve(ok);
+      };
+
+      // Attach error handlers immediately after spawn to prevent uncaught ENOENT/EACCES/EPIPE.
+      spawned.on('error', (e) => {
+        lastError = String((e && e.message) || e);
+        log('[rust-kernel] 进程错误：' + lastError);
+        if (child === spawned) {
+          ready = false;
+          port = 0;
+          pid = 0;
+          child = null;
+          resetMetrics();
+        }
+        settle(false);
+      });
+      spawned.stdin?.on('error', () => {});
+
+      const timer = setTimeout(() => {
+        if (resolved) return;
         lastError = 'startup timeout';
-        startPromise = null;
-        resolve(false);
+        log('[rust-kernel] 启动超时，清理残留子进程');
+        if (child === spawned) {
+          ready = false;
+          port = 0;
+          pid = 0;
+          child = null;
+          resetMetrics();
+        }
+        terminateChild(spawned);
+        settle(false);
       }, startupTimeoutMs);
       timer.unref?.();
 
-      child.stdout.on('data', (chunk) => {
+      spawned.stdout?.on('data', (chunk) => {
         if (resolved) return;
         buf += chunk.toString('utf8');
-        const nl = buf.indexOf('\n');
-        if (nl < 0) return;
-        const line = buf.slice(0, nl).trim();
-        try {
-          const info = JSON.parse(line);
-          if (info && info.ready && Number(info.port) > 0) {
-            port = Number(info.port);
-            pid = Number(info.pid || child.pid || 0);
-            ready = true;
-            resolved = true;
-            clearTimeout(timer);
-            log('[rust-kernel] 已就绪 pid=' + pid + ' port=' + port);
-            resolve(true);
-          }
-        } catch {}
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const info = JSON.parse(line);
+            if (info && info.ready && Number(info.port) > 0) {
+              port = Number(info.port);
+              pid = Number(info.pid || spawned.pid || 0);
+              ready = true;
+              ensureAgent();
+              log('[rust-kernel] 已就绪 pid=' + pid + ' port=' + port);
+              settle(true);
+              return;
+            }
+          } catch {}
+        }
       });
 
-      child.stderr.on('data', (d) => {
+      spawned.stderr?.on('data', (d) => {
         const s = d.toString('utf8').trim();
         if (s) {
           lastError = s.slice(0, 240);
@@ -149,77 +309,275 @@ export function createKernelClient(opts = {}) {
         }
       });
 
-      child.on('exit', (code) => {
-        const wasReady = ready;
-        ready = false;
-        port = 0;
-        child = null;
-        startPromise = null;
+      spawned.on('exit', (code, signal) => {
+        const wasReady = ready && child === spawned;
+        if (child === spawned) {
+          ready = false;
+          port = 0;
+          pid = 0;
+          child = null;
+          startPromise = null;
+          resetMetrics();
+        }
         if (!stopping && !resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          lastError = 'exit ' + code;
-          resolve(false);
+          lastError = signal ? ('signal ' + signal) : ('exit ' + code);
+          settle(false);
         } else if (!stopping && wasReady) {
-          log('[rust-kernel] 意外退出 code=' + code);
+          log('[rust-kernel] 意外退出 code=' + code + (signal ? ' signal=' + signal : ''));
         }
       });
     });
 
-    return startPromise;
+    const ok = await startPromise;
+    if (ok) {
+      await health(400).catch(() => null);
+    }
+    return ok;
   }
 
-  async function stop() {
+  async function stop(timeoutMs = 1500) {
     stopping = true;
     const c = child;
-    if (ready && port) {
-      await requestJson('POST', '/kernel/shutdown', {}, 800).catch(() => null);
+    const wasReady = ready && port > 0;
+    if (wasReady) {
+      await requestJson('POST', '/kernel/shutdown', {}, Math.min(800, timeoutMs)).catch(() => null);
     }
     ready = false;
     port = 0;
-    try { agent.destroy(); } catch {}
-    if (c) {
-      try { c.stdin.end(); } catch {}
-      await new Promise((r) => {
-        let done = false;
-        const t = setTimeout(() => { if (!done) { done = true; try { c.kill('SIGKILL'); } catch {} r(); } }, 800);
-        t.unref?.();
-        c.once('exit', () => { if (!done) { done = true; clearTimeout(t); r(); } });
-      });
-    }
+    pid = 0;
     child = null;
+    startPromise = null;
+    resetMetrics();
+    if (agent) {
+      try { agent.destroy(); } catch {}
+      agent = null;
+    }
+    if (c) {
+      try { c.stdin?.end(); } catch {}
+      if (c.exitCode === null && c.signalCode === null) {
+        await new Promise((r) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(softTimer);
+            clearTimeout(hardTimer);
+            r();
+          };
+          const softTimer = setTimeout(() => {
+            try {
+              if (c.exitCode === null && c.signalCode === null) c.kill();
+            } catch {}
+          }, Math.max(100, Math.floor(timeoutMs * 0.5)));
+          const hardTimer = setTimeout(() => {
+            try {
+              if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
+            } catch {}
+            finish();
+          }, Math.max(200, timeoutMs));
+          softTimer.unref?.();
+          hardTimer.unref?.();
+          c.once('exit', finish);
+        });
+      }
+    }
+  }
+
+  function status() {
+    return {
+      available: computeAvailable(),
+      ready,
+      pid,
+      port,
+      rssMb: metrics.rssMb,
+      built: metrics.built,
+      building: metrics.building,
+      sessions: metrics.sessions,
+      rows: metrics.rows,
+      binPath,
+      lastError,
+    };
+  }
+
+  async function refreshStatus(ms = 1500) {
+    if (ready && port) {
+      await health(ms).catch(() => null);
+    }
+    return status();
+  }
+
+  async function getOverview(optsOrFresh = false, timeoutMs = 4000) {
+    let fresh = false;
+    let ms = timeoutMs;
+    if (typeof optsOrFresh === 'object' && optsOrFresh !== null) {
+      fresh = Boolean(optsOrFresh.fresh);
+      if (Number(optsOrFresh.timeoutMs) > 0) ms = Number(optsOrFresh.timeoutMs);
+    } else {
+      fresh = Boolean(optsOrFresh);
+    }
+    const res = await requestJson('GET', '/kernel/overview?fresh=' + (fresh ? '1' : '0'), null, ms);
+    syncMetrics(res);
+    return res;
+  }
+
+  async function listSessions(optsOrFresh = false, timeoutMs = 3000) {
+    const qs = new URLSearchParams();
+    let ms = timeoutMs;
+    if (typeof optsOrFresh === 'object' && optsOrFresh !== null) {
+      qs.set('fresh', optsOrFresh.fresh ? '1' : '0');
+      if (Number.isFinite(Number(optsOrFresh.limit))) {
+        qs.set('limit', String(Math.max(0, Math.floor(Number(optsOrFresh.limit)))));
+      }
+      if (Number.isFinite(Number(optsOrFresh.offset))) {
+        qs.set('offset', String(Math.max(0, Math.floor(Number(optsOrFresh.offset)))));
+      }
+      if (Number(optsOrFresh.timeoutMs) > 0) ms = Number(optsOrFresh.timeoutMs);
+    } else {
+      qs.set('fresh', optsOrFresh ? '1' : '0');
+    }
+    return requestJson('GET', '/kernel/sessions?' + qs.toString(), null, ms);
+  }
+
+  async function searchAll(queryOrOpts, limit = 100, timeoutMs = 3000) {
+    let q = '';
+    let lim = limit;
+    let ms = timeoutMs;
+    if (typeof queryOrOpts === 'object' && queryOrOpts !== null) {
+      q = String(queryOrOpts.q || '');
+      if (queryOrOpts.limit != null) lim = Number(queryOrOpts.limit) || 100;
+      if (Number(queryOrOpts.timeoutMs) > 0) ms = Number(queryOrOpts.timeoutMs);
+    } else {
+      q = String(queryOrOpts || '');
+    }
+    const qs = new URLSearchParams({ q, limit: String(lim) });
+    return requestJson('GET', '/kernel/search?' + qs.toString(), null, ms);
+  }
+
+  async function searchSession(sessionId, query, limit = 100, timeoutMs = 3000) {
+    let sid = sessionId;
+    let q = query;
+    let lim = limit;
+    let ms = timeoutMs;
+    if (typeof sessionId === 'object' && sessionId !== null) {
+      sid = sessionId.sessionId || sessionId.session || '';
+      q = sessionId.q || sessionId.query || '';
+      if (sessionId.limit != null) lim = Number(sessionId.limit) || 100;
+      if (Number(sessionId.timeoutMs) > 0) ms = Number(sessionId.timeoutMs);
+    }
+    const qs = new URLSearchParams({ q: String(q || ''), limit: String(lim) });
+    return requestJson(
+      'GET',
+      '/kernel/sessions/' + encodeURIComponent(String(sid || '')) + '/search?' + qs.toString(),
+      null,
+      ms,
+    );
+  }
+
+  async function readRecentFrames(sessionId, optsOrLimit = 60, timeoutMs = 3000) {
+    let limit = 60;
+    let tail = true;
+    let ms = timeoutMs;
+    if (typeof optsOrLimit === 'object' && optsOrLimit !== null) {
+      if (optsOrLimit.limit != null) limit = Number(optsOrLimit.limit) || 60;
+      if (optsOrLimit.tail !== undefined) tail = optsOrLimit.tail;
+      if (Number(optsOrLimit.timeoutMs) > 0) ms = Number(optsOrLimit.timeoutMs);
+    } else if (optsOrLimit != null) {
+      limit = Number(optsOrLimit) || 60;
+    }
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (tail === false || tail === 0 || tail === '0') {
+      qs.set('tail', '0');
+    } else if (typeof tail === 'number' && tail > 0) {
+      qs.set('tail', String(tail));
+    } else {
+      qs.set('tail', '1');
+    }
+    return requestJson(
+      'GET',
+      '/kernel/sessions/' + encodeURIComponent(String(sessionId || '')) + '/frames?' + qs.toString(),
+      null,
+      ms,
+    );
+  }
+
+  async function diagnoseSession(sessionIdOrOpts, optsArg = {}, timeoutMs = 4000) {
+    let sid = '';
+    let kind = '';
+    let limit = 30;
+    let cached = false;
+    let ms = timeoutMs;
+
+    if (typeof sessionIdOrOpts === 'object' && sessionIdOrOpts !== null) {
+      sid = String(sessionIdOrOpts.session || sessionIdOrOpts.sessionId || '');
+      kind = String(sessionIdOrOpts.kind || '');
+      if (sessionIdOrOpts.limit != null) limit = Number(sessionIdOrOpts.limit) || 30;
+      cached = Boolean(sessionIdOrOpts.cached);
+      if (Number(sessionIdOrOpts.timeoutMs) > 0) ms = Number(sessionIdOrOpts.timeoutMs);
+      else if (typeof optsArg === 'number' && optsArg > 0) ms = optsArg;
+    } else {
+      sid = String(sessionIdOrOpts || '');
+      const o = optsArg && typeof optsArg === 'object' ? optsArg : {};
+      kind = String(o.kind || '');
+      if (o.limit != null) limit = Number(o.limit) || 30;
+      cached = Boolean(o.cached);
+      if (Number(o.timeoutMs) > 0) ms = Number(o.timeoutMs);
+    }
+
+    const qs = new URLSearchParams({ limit: String(limit), cached: cached ? '1' : '0' });
+    if (kind) qs.set('kind', kind);
+
+    if (sid) {
+      return requestJson(
+        'GET',
+        '/kernel/diagnose/' + encodeURIComponent(sid) + '?' + qs.toString(),
+        null,
+        ms,
+      );
+    }
+    return requestJson('GET', '/kernel/diagnose?' + qs.toString(), null, ms);
+  }
+
+  function pushIndexRow(sessionId, row, timeoutMs = 1500) {
+    if (!ready || !port) return Promise.resolve(null);
+    return requestJson('POST', '/kernel/push', { sessionId, row }, timeoutMs).catch(() => null);
+  }
+
+  function soulScan({ root, ttl = 5000 } = {}, ms = 3000) {
+    const qs = new URLSearchParams({ ttl: String(ttl) });
+    if (root) qs.set('root', String(root));
+    return requestJson('GET', '/kernel/soul-scan?' + qs.toString(), null, ms);
   }
 
   return {
     get binPath() { return binPath; },
-    isAvailable() { return Boolean(binPath && process.env.AGENT_SOUL_NO_KERNEL !== '1'); },
+    isAvailable: computeAvailable,
     isReady() { return ready; },
-    status() { return { available: Boolean(binPath), ready, port, pid, binPath, lastError }; },
+    status,
+    refreshStatus,
     start,
     stop,
-    health: (ms = 1500) => requestJson('GET', '/kernel/health', null, ms),
-    overview: (fresh = false, ms = 4000) => requestJson('GET', '/kernel/overview?fresh=' + (fresh ? '1' : '0'), null, ms),
-    search: ({ q, session, limit = 100 }, ms = 3000) => {
-      const qs = new URLSearchParams({ q: String(q || ''), limit: String(limit) });
-      if (session) qs.set('session', String(session));
-      return requestJson('GET', '/kernel/search?' + qs.toString(), null, ms);
-    },
-    diagnose: ({ session, kind, limit = 30, cached = false }, ms = 4000) => {
-      const qs = new URLSearchParams({ limit: String(limit), cached: cached ? '1' : '0' });
-      if (session) qs.set('session', String(session));
-      if (kind) qs.set('kind', String(kind));
-      return requestJson('GET', '/kernel/diagnose?' + qs.toString(), null, ms);
-    },
-    sessions: (fresh = false, ms = 3000) => requestJson('GET', '/kernel/sessions?fresh=' + (fresh ? '1' : '0'), null, ms),
-    recent: (sid, limit = 60, ms = 3000) => requestJson('GET', '/kernel/sessions/' + encodeURIComponent(String(sid)) + '/recent?limit=' + limit, null, ms),
-    soulScan: ({ root, ttl = 5000 } = {}, ms = 3000) => {
-      const qs = new URLSearchParams({ ttl: String(ttl) });
-      if (root) qs.set('root', String(root));
-      return requestJson('GET', '/kernel/soul-scan?' + qs.toString(), null, ms);
-    },
-    pushRow: (sessionId, row) => {
-      if (!ready || !port) return;
-      requestJson('POST', '/kernel/push', { sessionId, row }, 800).catch(() => null);
-    },
+    health,
+
+    // Canonical hardened proxy API
+    getOverview,
+    listSessions,
+    searchAll,
+    searchSession,
+    readRecentFrames,
+    diagnoseSession,
+    pushIndexRow,
+    soulScan,
+
+    // Backwards-compatible aliases used by existing web/store callers
+    overview: (fresh = false, ms = 4000) => getOverview(fresh, ms),
+    sessions: (fresh = false, ms = 3000) => listSessions(fresh, ms),
+    search: ({ q, session, limit = 100 } = {}, ms = 3000) => (
+      session
+        ? searchSession(session, q, limit, ms)
+        : searchAll({ q, limit, timeoutMs: ms })
+    ),
+    recent: (sid, limit = 60, ms = 3000) => readRecentFrames(sid, { limit, tail: true, timeoutMs: ms }),
+    diagnose: (params = {}, ms = 4000) => diagnoseSession(params, ms),
+    pushRow: (sessionId, row) => pushIndexRow(sessionId, row, 1000),
   };
 }

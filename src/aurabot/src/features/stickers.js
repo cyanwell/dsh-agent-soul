@@ -53,9 +53,14 @@ export function matchSticker(items, query) {
   return bestScore >= 1.5 ? best : null
 }
 
-/** 自动配表情：先按回复里的词匹配，匹配不到随机挑一张。 */
-export function pickForReply(items, replyText) {
-  if (!items.length) return null
+function pickRandomSticker(items, rand) {
+  const r = typeof rand === 'function' ? rand() : Math.random()
+  return items[Math.floor(r * items.length)] || null
+}
+
+/** 自动配表情：按回复里的词匹配；匹配不到默认返回 null（仅在显式 randomFallback: true 时随机兜底）。 */
+export function pickForReply(items, replyText, opts = {}) {
+  if (!Array.isArray(items) || !items.length) return null
   const words = DEFAULT_TAGS.concat(items.flatMap((i) => i.tags || []))
   for (const w of words) {
     if (w && String(replyText).includes(w)) {
@@ -63,7 +68,8 @@ export function pickForReply(items, replyText) {
       if (m) return m
     }
   }
-  return items[Math.floor(Math.random() * items.length)]
+  const randomFallback = Boolean(opts && opts.randomFallback === true)
+  return randomFallback ? pickRandomSticker(items, opts && opts.rand) : null
 }
 
 /** 超过上限时该清掉哪张：只看偷来的，最少被发过的里最老的那张。 */
@@ -308,5 +314,12 @@ export function createStickerStore({ dsh, getConfig, onebot, log }) {
     return importing
   }
 
-  return { importFromQQ, collect, addFromBuffer, remove, rename, segmentFor, markUsed, trim, library: loadLibrary, captionStatus, match: (q) => matchSticker(loadLibrary().items, q), pickForReply: (t) => pickForReply(loadLibrary().items, t) }
+  return {
+    importFromQQ, collect, addFromBuffer, remove, rename, segmentFor, markUsed, trim, library: loadLibrary, captionStatus,
+    match: (q) => matchSticker(loadLibrary().items, q),
+    pickForReply: (t, opts) => pickForReply(loadLibrary().items, t, {
+      randomFallback: Boolean(getConfig()?.stickers?.randomFallback),
+      ...(opts && typeof opts === 'object' ? opts : {}),
+    }),
+  }
 }

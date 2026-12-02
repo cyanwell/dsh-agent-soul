@@ -158,25 +158,25 @@ export function buildControlView(snapshot) {
         keys,
       },
       state: (h && h.state && typeof h.state === 'object') ? {
+        sessionId: strOrNull(h.state.sessionId, 120),
         contextTokens: intOrNull(h.state.contextTokens),
         contextWindow: intOrNull(h.state.contextWindow),
         outputTokens: intOrNull(h.state.outputTokens),
         turnId: strOrNull(h.state.turnId, 60),
         at: strOrNull(h.state.at, 40),
-        // ★★ 2026-11-16（第 3 批）：**又一处「快照有、这里没抄」**。
-        //   hub.snapshot() 早就在 state 里带了这三个（第二批加的，注释写着
-        //   「新字段不加进白名单，等于发出去又被丢掉」），但 buildControlView 的
-        //   state 投影没跟上 —— 于是 runtime-status 这条腿上它们一次都没到过界面。
-        //   ★ 这只是补字段：字段没有时是 null（与 hub 那边同口径），不编值。
         sessionTitle: strOrNull(h.state.sessionTitle, 60),
         isSub: boolOrNull(h.state.isSub),
         watermarkSource: strOrNull(h.state.watermarkSource, 60),
       } : null,
+      capabilities: (h && h.capabilities && typeof h.capabilities === 'object') ? h.capabilities : null,
       connectedAt: strOrNull(h && h.connectedAt, 40),
       lastError: sanitizeError(h && h.lastError),
       lastErrorAt: strOrNull(h && h.lastErrorAt, 40),
       calls: intOrNull(h && h.calls),
       failures: intOrNull(h && h.failures),
+      failureRate: (Number.isFinite(h && h.calls) && h.calls > 0 && Number.isFinite(h && h.failures))
+        ? Math.round((h.failures / h.calls) * 1000) / 1000
+        : 0,
     };
   });
   return {

@@ -1,0 +1,739 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul v4 · 欢迎启程</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  body {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 16px 40px;
+  }
+  .wizard-shell {
+    width: min(880px, 100%);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    animation: riseIn .4s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+  }
+  @keyframes riseIn {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* 顶部发光进度轴 */
+  .wiz-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 0 4px;
+  }
+  .wiz-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .wiz-orb {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #e0f2fe, #8ac4ff 45%, #7c3aed 100%);
+    box-shadow: 0 0 22px rgba(138, 196, 255, 0.45);
+  }
+  .stepper {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .step-node {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-muted, #8693ad);
+    cursor: pointer;
+    user-select: none;
+    transition: color .2s ease;
+  }
+  .step-node .num {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 12px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.22));
+    background: rgba(14, 19, 32, 0.8);
+    transition: all .22s ease;
+  }
+  .step-node.active {
+    color: var(--text-primary, #f3f7ff);
+    font-weight: 500;
+  }
+  .step-node.active .num {
+    border-color: var(--accent-ice, #8ac4ff);
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.28), rgba(167, 139, 250, 0.26));
+    box-shadow: 0 0 18px rgba(138, 196, 255, 0.4);
+    color: #fff;
+  }
+  .step-node.done .num {
+    border-color: var(--status-ok, #5eead4);
+    color: var(--status-ok, #5eead4);
+  }
+  .step-line {
+    width: 34px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--border-subtle, rgba(168, 198, 255, 0.16));
+    transition: background .25s ease;
+  }
+  .step-line.lit {
+    background: linear-gradient(90deg, var(--accent-ice, #8ac4ff), var(--accent-violet, #a78bfa));
+  }
+
+  /* 玻璃主卡 */
+  .wiz-card {
+    padding: 26px 28px 24px;
+    border-radius: 20px;
+    background: var(--bg-surface, rgba(15, 20, 34, 0.8));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.24));
+    box-shadow: 0 22px 68px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+  }
+  .wiz-step {
+    display: none;
+    animation: stepSlide .3s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+  }
+  .wiz-step.active { display: block; }
+  @keyframes stepSlide {
+    from { opacity: 0; transform: translateX(12px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  .wiz-h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: .01em;
+    color: var(--text-primary, #f3f7ff);
+  }
+  .wiz-lead {
+    margin: 0 0 20px;
+    font-size: 13.5px;
+    color: var(--text-secondary, #b2bfd6);
+    line-height: 1.68;
+  }
+
+  /* Step 1 完整能力网格 */
+  .soul-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 11px;
+    margin-bottom: 22px;
+  }
+  .soul-tile {
+    padding: 13px 14px;
+    border-radius: 13px;
+    background: rgba(10, 14, 24, 0.58);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.13));
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .soul-tile strong {
+    font-size: 13.5px;
+    color: var(--text-primary, #eef3ff);
+  }
+  .soul-tile span {
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--text-muted, #8c9ab5);
+  }
+
+  /* Step 2 三种模型路径 */
+  .mode-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .mode-btn {
+    padding: 13px 14px;
+    border-radius: 13px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.15));
+    background: rgba(10, 14, 24, 0.55);
+    color: var(--text-secondary, #b2bfd6);
+    text-align: left;
+    cursor: pointer;
+    transition: all .18s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .mode-btn:hover { border-color: var(--border-glow, rgba(138, 196, 255, 0.36)); }
+  .mode-btn.active {
+    background: linear-gradient(140deg, rgba(138, 196, 255, 0.18), rgba(167, 139, 250, 0.14));
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.56));
+    color: var(--text-primary, #fff);
+  }
+  .mode-btn strong { font-size: 13.5px; }
+  .mode-btn span { font-size: 11.5px; color: var(--text-muted, #8fa0be); line-height: 1.45; }
+
+  .preset-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-bottom: 14px;
+  }
+  .preset-chip {
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
+    background: rgba(10, 14, 24, 0.52);
+    color: var(--text-secondary, #b2bfd6);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all .15s ease;
+  }
+  .preset-chip.active, .preset-chip:hover {
+    color: #fff;
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.5));
+    background: rgba(138, 196, 255, 0.16);
+  }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .form-field label {
+    font-size: 12px;
+    color: var(--text-secondary, #b2bfd6);
+  }
+
+  /* Step 3 宿主探测 */
+  .host-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .host-pick {
+    padding: 12px 13px;
+    border-radius: 12px;
+    background: rgba(10, 14, 24, 0.58);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    transition: border-color .16s ease;
+  }
+  .host-pick.checked {
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
+    background: rgba(138, 196, 255, 0.08);
+  }
+  .cand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    background: rgba(10, 14, 24, 0.5);
+    margin-bottom: 7px;
+    font-size: 12px;
+  }
+
+  .wiz-foot {
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 720px) {
+    .wiz-card { padding: 20px 18px; }
+    .soul-grid, .mode-tabs, .form-grid, .host-list { grid-template-columns: 1fr; }
+    .step-line { width: 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="wizard-shell">
+  <div class="wiz-top">
+    <div class="wiz-brand">
+      <div class="wiz-orb" aria-hidden="true"></div>
+      <div>
+        <strong style="font-size:15px;letter-spacing:.04em">AgentSoul v4</strong>
+        <div style="font-size:11px;color:var(--text-muted,#8693ad)">完整灵魂基座 · 3 步零摩擦首启</div>
+      </div>
+    </div>
+
+    <div class="stepper" id="stepper">
+      <div class="step-node active" data-goto="1"><span class="num">1</span><span>引擎确认</span></div>
+      <div class="step-line" id="line12"></div>
+      <div class="step-node" data-goto="2"><span class="num">2</span><span>接入模型</span></div>
+      <div class="step-line" id="line23"></div>
+      <div class="step-node" data-goto="3"><span class="num">3</span><span>宿主与数据源</span></div>
+    </div>
+  </div>
+
+  <div class="wiz-card">
+    <!-- Step 1 · 欢迎 & 灵魂引擎确认 -->
+    <section class="wiz-step active" id="step-1">
+      <h1 class="wiz-h1">欢迎来到 AgentSoul v4</h1>
+      <p class="wiz-lead">
+        你即将启动的是 AgentSoul v4 完整灵魂引擎 —— 全部核心能力开箱即就绪，无需额外拆分安装，所有记忆与凭据默认驻留本机。
+      </p>
+
+      <div class="soul-grid">
+        <div class="soul-tile">
+          <strong>本地记忆 ECHO 与图谱</strong>
+          <span>FTS5 全文检索、联想记忆图谱与 <code>ptr</code> 原文门牌回取，零外泄。</span>
+        </div>
+        <div class="soul-tile">
+          <strong>换气纯刹车与诊断</strong>
+          <span>只给上下文安全网与可疑段门牌报告，不私自压缩你的思考。</span>
+        </div>
+        <div class="soul-tile">
+          <strong>三层人格与自我层</strong>
+          <span>CORE / WORK / CONTEXT 分级预算，配合活体账本《墨》与一手日记。</span>
+        </div>
+        <div class="soul-tile">
+          <strong>Rust 原生极速内核</strong>
+          <span>毫秒级会话检索、尾帧读取与后台扫描，低内存零卡顿。</span>
+        </div>
+        <div class="soul-tile">
+          <strong>内置 Aurabot Native</strong>
+          <span>原生全权 QQ / OneBot 社交闭环与宪章审核网关一体化集成。</span>
+        </div>
+        <div class="soul-tile">
+          <strong>星系 &amp; Live2D 双舞台</strong>
+          <span>一镜到底星系状态总览与全动 Live2D 交互舞台，随时流畅切换。</span>
+        </div>
+      </div>
+
+      <div class="wiz-foot">
+        <button type="button" class="as-btn as-btn-ghost" id="btnSkipAll">我是老用户，直接跳过进入主页</button>
+        <button type="button" class="as-btn as-btn-primary" id="btnNext1">开始配置模型 →</button>
+      </div>
+    </section>
+
+    <!-- Step 2 · 零门槛模型配置 -->
+    <section class="wiz-step" id="step-2">
+      <h1 class="wiz-h1">配置对话与诊断模型</h1>
+      <p class="wiz-lead">
+        支持主流云端大模型，也支持本机 Ollama / LM Studio / vLLM 免 API Key 零门槛运行；或者先跳过，立即体验离线记忆与多宿主同步。
+      </p>
+
+      <div class="mode-tabs" id="llmModeTabs">
+        <button type="button" class="mode-btn active" data-lmode="cloud">
+          <strong>云端大模型</strong>
+          <span>DeepSeek / OpenAI / Claude / Gemini 等</span>
+        </button>
+        <button type="button" class="mode-btn" data-lmode="local">
+          <strong>本地模型（免 Key）</strong>
+          <span>Ollama / LM Studio / vLLM 零密钥可用</span>
+        </button>
+        <button type="button" class="mode-btn" data-lmode="later">
+          <strong>稍后配置模型</strong>
+          <span>立即体验离线记忆、检索与五平台宿主</span>
+        </button>
+      </div>
+
+      <!-- 云端 / 本地共用的可填面板 -->
+      <div id="llmFormPanel">
+        <div class="preset-strip" id="presetStrip"></div>
+        <div class="form-grid">
+          <div class="form-field">
+            <label for="fProto">协议</label>
+            <select class="as-select" id="fProto">
+              <option value="openai">openai (/chat/completions)</option>
+              <option value="anthropic">anthropic (/v1/messages)</option>
+              <option value="gemini">gemini (generateContent)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label for="fModel">模型名称</label>
+            <input class="as-input" id="fModel" type="text" placeholder="例如 deepseek-chat / qwen2.5:14b">
+          </div>
+          <div class="form-field" style="grid-column:1/-1">
+            <label for="fBaseUrl">接口地址 (Base URL)</label>
+            <input class="as-input" id="fBaseUrl" type="url" placeholder="https://api.deepseek.com 或 http://127.0.0.1:11434/v1">
+          </div>
+          <div class="form-field" id="fKeyWrap">
+            <label for="fApiKey">API Key（可选留空改用下方引用）</label>
+            <input class="as-input" id="fApiKey" type="password" autocomplete="new-password" placeholder="粘贴 API Key，绝不回显明文">
+          </div>
+          <div class="form-field" id="fRefWrap">
+            <label for="fApiKeyRef">秘密引用（推荐 dpapi: 或 env:）</label>
+            <input class="as-input" id="fApiKeyRef" type="text" placeholder="例如 dpapi:deepseek-official 或 env:AGENT_SOUL_KEY">
+          </div>
+          <div class="form-field">
+            <label for="fAuthStyle">鉴权头风格 (authStyle)</label>
+            <select class="as-select" id="fAuthStyle">
+              <option value="auto">auto（按协议自动默认）</option>
+              <option value="x-api-key">x-api-key</option>
+              <option value="bearer">bearer</option>
+            </select>
+          </div>
+          <div class="form-field" id="localHintWrap" style="display:none;justify-content:center">
+            <span class="as-pill ok" style="align-self:flex-start">✓ 本地回环端点免 API Key，无需任何凭据</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="llmLaterPanel" style="display:none;padding:18px;border-radius:13px;background:rgba(138,196,255,.07);border:1px solid rgba(138,196,255,.22);font-size:13px;color:var(--text-secondary,#b8c5dc);line-height:1.7">
+        已选择稍后配置模型。完成向导后，本地 ECHO 记忆检索、Rust 会话扫描、日记阅读、五平台 MCP 宿主接入均可立即可用；需要对话或语义诊断时，随时可到 <strong>设置 → 模型接入</strong> 一键启用。
+      </div>
+
+      <div class="wiz-foot">
+        <button type="button" class="as-btn as-btn-ghost" id="btnPrev2">← 上一步</button>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="as-btn as-btn-primary" id="btnNext2">下一步：探测宿主与数据源 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 3 · 五平台宿主自动探测 & 数据源 -->
+    <section class="wiz-step" id="step-3">
+      <h1 class="wiz-h1">五平台宿主探测与数据源</h1>
+      <p class="wiz-lead">
+        已自动只读扫描本机已安装的宿主环境。勾选你希望联动的宿主，随时可一键复制即用 MCP 配置。
+      </p>
+
+      <div class="host-list" id="hostList">
+        <div class="as-skeleton" style="height:100px;border-radius:12px"></div>
+        <div class="as-skeleton" style="height:100px;border-radius:12px"></div>
+      </div>
+
+      <div style="margin-bottom:14px">
+        <strong style="font-size:13px;display:block;margin-bottom:8px">会话同步源（可选）</strong>
+        <div id="dshCandidates"></div>
+        <div class="form-grid" style="margin-top:8px">
+          <div class="form-field">
+            <label for="fSyncRoot">同步会话根目录 (sync.sourceRoot，留空则不启用外部同步)</label>
+            <input class="as-input" id="fSyncRoot" type="text" placeholder="点击上方候选自动填入，或手动输入目录路径">
+          </div>
+          <div class="form-field">
+            <label for="fSoulRoot">书房目录 (soul.root，可选)</label>
+            <input class="as-input" id="fSoulRoot" type="text" placeholder="存放人格、账本《墨》与日记的目录">
+          </div>
+        </div>
+      </div>
+
+      <div id="setupErrBox" style="display:none;padding:10px 13px;border-radius:10px;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.38);color:#fca5a5;font-size:12.5px;margin-top:10px"></div>
+
+      <div class="wiz-foot">
+        <button type="button" class="as-btn as-btn-ghost" id="btnPrev3">← 上一步</button>
+        <button type="button" class="as-btn as-btn-primary" id="btnFinish" style="padding:9px 22px">完成并进入星系舞台 ✦</button>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script type="module">
+import { toast } from '/shared/shell.js';
+import {
+  apiGet,
+  apiPost,
+  escapeHtml,
+  copyText,
+} from '/shared/api.js';
+
+const $ = (id) => document.getElementById(id);
+
+const LOCAL_IDS = new Set(['ollama', 'lmstudio', 'vllm']);
+
+const S = {
+  step: 1,
+  llmMode: 'cloud',
+  providers: [],
+  selectedProvider: 'deepseek-official',
+  harnesses: [],
+  selectedHosts: new Set(),
+  setupStatus: null,
+};
+
+function goStep(n) {
+  S.step = Math.max(1, Math.min(3, n));
+  for (let i = 1; i <= 3; i++) {
+    const el = $('step-' + i);
+    if (el) el.classList.toggle('active', i === S.step);
+  }
+  document.querySelectorAll('#stepper .step-node').forEach((node) => {
+    const idx = Number(node.dataset.goto);
+    node.classList.toggle('active', idx === S.step);
+    node.classList.toggle('done', idx < S.step);
+  });
+  $('line12').classList.toggle('lit', S.step >= 2);
+  $('line23').classList.toggle('lit', S.step >= 3);
+}
+
+function setLlmMode(mode) {
+  S.llmMode = mode;
+  document.querySelectorAll('#llmModeTabs .mode-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.lmode === mode);
+  });
+  const isLater = mode === 'later';
+  const isLocal = mode === 'local';
+  $('llmFormPanel').style.display = isLater ? 'none' : '';
+  $('llmLaterPanel').style.display = isLater ? '' : 'none';
+  $('fKeyWrap').style.display = isLocal ? 'none' : '';
+  $('fRefWrap').style.display = isLocal ? 'none' : '';
+  $('localHintWrap').style.display = isLocal ? 'flex' : 'none';
+  if (!isLater) {
+    renderPresetChips();
+    const pool = S.providers.filter((p) => isLocal ? LOCAL_IDS.has(p.id) : !LOCAL_IDS.has(p.id));
+    if (pool.length && !pool.some((p) => p.id === S.selectedProvider)) {
+      applyPreset(pool[0].id);
+    }
+  }
+}
+
+function renderPresetChips() {
+  const isLocal = S.llmMode === 'local';
+  const pool = S.providers.filter((p) => isLocal ? LOCAL_IDS.has(p.id) : !LOCAL_IDS.has(p.id));
+  $('presetStrip').innerHTML = pool.map((p) => (
+    '<button type="button" class="preset-chip' + (p.id === S.selectedProvider ? ' active' : '') + '" data-pid="' + escapeHtml(p.id) + '">' +
+      escapeHtml(p.name || p.id) +
+    '</button>'
+  )).join('');
+  $('presetStrip').querySelectorAll('.preset-chip').forEach((b) => {
+    b.addEventListener('click', () => applyPreset(b.dataset.pid));
+  });
+}
+
+function applyPreset(pid) {
+  const p = S.providers.find((x) => x.id === pid);
+  if (!p) return;
+  S.selectedProvider = p.id;
+  $('fProto').value = p.protocol || 'openai';
+  $('fBaseUrl').value = p.baseUrl || '';
+  $('fModel').value = p.defaultModel || (p.models && p.models[0]) || '';
+  renderPresetChips();
+}
+
+function renderHarnesses() {
+  const host = $('hostList');
+  if (!S.harnesses.length) {
+    host.innerHTML = '<div class="as-empty" style="grid-column:1/-1">未获取到宿主探测信息</div>';
+    return;
+  }
+  host.innerHTML = S.harnesses.map((h, i) => {
+    const checked = S.selectedHosts.has(h.id);
+    const mcp = h.mcpConfig || {};
+    return '<div class="host-pick' + (checked ? ' checked' : '') + '">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+        '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:13.5px">' +
+          '<input type="checkbox" data-hid="' + escapeHtml(h.id) + '"' + (checked ? ' checked' : '') + '>' +
+          '<span>' + escapeHtml(h.name || h.id) + '</span>' +
+        '</label>' +
+        '<span class="as-pill ' + (h.installed ? 'ok' : 'info') + '">' + (h.installed ? '已探测' : '未安装') + '</span>' +
+      '</div>' +
+      '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.5">' + escapeHtml(h.description || '') + '</div>' +
+      (mcp.snippet
+        ? '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+            '<button type="button" class="as-btn as-btn-ghost" data-copy-h="' + i + '" style="padding:3px 9px;font-size:11px">复制 MCP 配置</button>' +
+            (mcp.cliCommand ? '<button type="button" class="as-btn as-btn-ghost" data-copy-hcli="' + i + '" style="padding:3px 9px;font-size:11px">复制 CLI 命令</button>' : '') +
+          '</div>'
+        : '') +
+    '</div>';
+  }).join('');
+
+  host.querySelectorAll('input[data-hid]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      if (cb.checked) S.selectedHosts.add(cb.dataset.hid);
+      else S.selectedHosts.delete(cb.dataset.hid);
+      renderHarnesses();
+    });
+  });
+  host.querySelectorAll('button[data-copy-h]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const h = S.harnesses[Number(b.dataset.copyH)];
+      if (!h || !h.mcpConfig || !h.mcpConfig.snippet) return;
+      await copyText(h.mcpConfig.snippet);
+      toast('已复制 ' + h.name + ' 的 MCP 配置', 'ok');
+    });
+  });
+  host.querySelectorAll('button[data-copy-hcli]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const h = S.harnesses[Number(b.dataset.copyHcli)];
+      if (!h || !h.mcpConfig || !h.mcpConfig.cliCommand) return;
+      await copyText(h.mcpConfig.cliCommand);
+      toast('已复制 CLI 命令', 'ok');
+    });
+  });
+}
+
+function renderCandidates() {
+  const st = S.setupStatus;
+  const box = $('dshCandidates');
+  const cands = (st && st.dsh && Array.isArray(st.dsh.candidates)) ? st.dsh.candidates : [];
+  const existing = cands.filter((c) => c.exists);
+  if (!existing.length) {
+    box.innerHTML = '<div style="font-size:12px;color:var(--text-muted,#8693ad);margin-bottom:6px">未在本机探测到已有会话目录，将直接从全新会话库开始。</div>';
+    return;
+  }
+  box.innerHTML = existing.map((c, i) => (
+    '<div class="cand-row">' +
+      '<div style="min-width:0;flex:1">' +
+        '<div style="color:var(--text-primary,#eef3ff);font-family:var(--font-mono,monospace);word-break:break-all">' + escapeHtml(c.path) + '</div>' +
+        '<div style="font-size:11px;color:var(--text-muted,#8693ad)">来源：' + escapeHtml(c.source || '') + (c.sessions != null ? ' · 检测到 ' + c.sessions + ' 个会话' : '') + '</div>' +
+      '</div>' +
+      '<button type="button" class="as-btn as-btn-ghost" data-pick-cand="' + i + '" style="padding:4px 10px;font-size:11.5px">选用此目录</button>' +
+    '</div>'
+  )).join('');
+  box.querySelectorAll('button[data-pick-cand]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = existing[Number(b.dataset.pickCand)];
+      if (!c) return;
+      $('fSyncRoot').value = c.path;
+      toast('已填入同步目录', 'ok');
+    });
+  });
+}
+
+function buildPayload() {
+  const payload = {};
+  if (S.llmMode === 'local') {
+    payload.llm = {
+      keyless: true,
+      provider: S.selectedProvider,
+      protocol: $('fProto').value || 'openai',
+      baseUrl: $('fBaseUrl').value.trim(),
+      model: $('fModel').value.trim(),
+      authStyle: 'none',
+    };
+  } else if (S.llmMode === 'cloud') {
+    const apiKey = $('fApiKey').value.trim();
+    const apiKeyRef = $('fApiKeyRef').value.trim();
+    const baseUrl = $('fBaseUrl').value.trim();
+    const model = $('fModel').value.trim();
+    if (baseUrl || model || apiKey || apiKeyRef) {
+      payload.llm = {
+        keyless: false,
+        provider: S.selectedProvider,
+        protocol: $('fProto').value || 'openai',
+        baseUrl,
+        model,
+        authStyle: $('fAuthStyle').value || 'auto',
+      };
+      if (apiKeyRef) payload.llm.apiKeyRef = apiKeyRef;
+      else if (apiKey) payload.llm.apiKey = apiKey;
+    }
+  }
+
+  const syncRoot = $('fSyncRoot').value.trim();
+  if (syncRoot) payload.sync = { enabled: true, sourceRoot: syncRoot };
+
+  const soulRoot = $('fSoulRoot').value.trim();
+  if (soulRoot) payload.soul = { root: soulRoot };
+
+  if (S.selectedHosts.size > 0) {
+    payload.hosts = { selected: [...S.selectedHosts] };
+  }
+  return payload;
+}
+
+async function finishSetup(skipConfig = false) {
+  const errBox = $('setupErrBox');
+  errBox.style.display = 'none';
+  const btn = skipConfig ? $('btnSkipAll') : $('btnFinish');
+  btn.disabled = true;
+  try {
+    const body = skipConfig ? {} : buildPayload();
+    const r = await apiPost('/api/setup/complete', body);
+    if (!r || !r.ok) {
+      const detail = (r && r.data && (r.data.hint || r.data.error)) || (r && (r.hint || r.error));
+      throw new Error(detail || '保存向导状态失败');
+    }
+    toast('配置完成，正在进入星系舞台…', 'ok');
+    setTimeout(() => { location.replace(skipConfig ? '/?skipSetup=1' : '/'); }, 350);
+  } catch (e) {
+    btn.disabled = false;
+    errBox.textContent = '提交失败：' + e.message;
+    errBox.style.display = '';
+    toast('向导提交失败：' + e.message, 'bad');
+  }
+}
+
+/* ── 事件绑定 ── */
+document.querySelectorAll('#stepper .step-node').forEach((n) => {
+  n.addEventListener('click', () => goStep(Number(n.dataset.goto)));
+});
+document.querySelectorAll('#llmModeTabs .mode-btn').forEach((b) => {
+  b.addEventListener('click', () => setLlmMode(b.dataset.lmode));
+});
+$('btnNext1').addEventListener('click', () => goStep(2));
+$('btnPrev2').addEventListener('click', () => goStep(1));
+$('btnNext2').addEventListener('click', () => goStep(3));
+$('btnPrev3').addEventListener('click', () => goStep(2));
+$('btnSkipAll').addEventListener('click', () => finishSetup(true));
+$('btnFinish').addEventListener('click', () => finishSetup(false));
+
+/* ── 初始数据加载 ── */
+async function boot() {
+  const [st, provRes, harRes] = await Promise.all([
+    apiGet('/api/setup/status').catch(() => null),
+    apiGet('/api/llm/providers').catch(() => ({ providers: [] })),
+    apiGet('/api/harnesses').catch(() => ({ harnesses: [] })),
+  ]);
+  S.setupStatus = st;
+  S.providers = Array.isArray(provRes && provRes.providers) ? provRes.providers : [];
+  S.harnesses = Array.isArray(harRes && harRes.harnesses) ? harRes.harnesses : [];
+
+  // 默认勾选已安装的宿主
+  for (const h of S.harnesses) {
+    if (h.installed || h.connected) S.selectedHosts.add(h.id);
+  }
+  if (st && st.hostsConfig && Array.isArray(st.hostsConfig.selected)) {
+    for (const id of st.hostsConfig.selected) S.selectedHosts.add(id);
+  }
+
+  // 回填已有配置（不含密钥明文）
+  if (st && st.llm) {
+    if (st.llm.provider) S.selectedProvider = st.llm.provider;
+    if (st.llm.protocol) $('fProto').value = st.llm.protocol;
+    if (st.llm.baseUrl) $('fBaseUrl').value = st.llm.baseUrl;
+    if (st.llm.model) $('fModel').value = st.llm.model;
+    if (st.llm.authStyle && ['auto', 'x-api-key', 'bearer'].includes(st.llm.authStyle)) $('fAuthStyle').value = st.llm.authStyle;
+    if (st.llm.apiKeyRef && /^(env:|dpapi:)/.test(st.llm.apiKeyRef)) $('fApiKeyRef').value = st.llm.apiKeyRef;
+    if (st.llm.keyless) setLlmMode('local');
+    else setLlmMode('cloud');
+  } else {
+    setLlmMode('cloud');
+    if (S.providers.length) applyPreset(S.providers[0].id);
+  }
+
+  if (st && st.dsh && st.dsh.configured) $('fSyncRoot').value = st.dsh.configured;
+  if (st && st.soul && st.soul.root) $('fSoulRoot').value = st.soul.root;
+
+  renderHarnesses();
+  renderCandidates();
+}
+
+boot();
+</script>
+</body>
+</html>

@@ -311,6 +311,7 @@ export function createResponder(opts = {}) {
       hasStickers: Boolean(stickers),
       hasTts: Boolean(tts),
       tts: tts && typeof tts.view === 'function' ? tts.view() : null,
+      reader: replyReader && typeof replyReader.view === 'function' ? replyReader.view() : null,
     }
   }
 

@@ -281,6 +281,16 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/sessions': '建会话目录 + frames.jsonl + index.jsonl',
   'POST /api/turn': '先 append 一帧，再跑整轮工具链（含 write_file）—— 写面在这条路上会再扩散一层',
   'POST /api/guard': '宪章审核的 POST 入口；配了 key 时会发一次 LLM 请求（外呼 + 无鉴权）',
+  // ★ 2026-12-02：新增写口（主服务外层与手机通道共用同一份写面判据）
+  'POST /api/index/sync': '立即同步索引：拉起 tools/db-sync.mjs 子进程写 meta.sqlite',
+  'POST /api/setup/save': '首启向导保存配置：原子写 config.json（模型 / 本地免 key / authStyle / 灵魂目录 / 同步来源）',
+  'POST /api/setup/complete': '首启向导完成：写 <dataDir>/setup-state.json 完成标记',
+  'POST /api/chat/pair-code': '生成手机配对码（只在内存里，但它授权一台新设备）',
+  'POST /api/chat/revoke': '撤销已配对的手机：改写 <dataDir>/chat-devices.json',
+  'POST /api/pair': '手机通道兑换配对码：写 <dataDir>/chat-devices.json',
+  'POST /api/avatars/active': '切换当前 Live2D 角色或默认舞台模式：写 <dataDir>/avatars/state.json',
+  'POST /api/avatars/import': '导入 Live2D / 2.5D 角色立绘资源：写 <dataDir>/avatars/<id>/',
+  'DELETE /api/avatars': '删除用户导入的角色立绘目录',
 };
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -332,6 +342,10 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ 2026-11-11：QQ 只读面的接线视图。**不写盘**：读的是两个客户端（adapters/qq/client.mjs）
   //   的进程内计数与地址，令牌两格都进不来。与 /api/outbox 同一条规矩。
   '/api/qq',
+  // ★ 2026-12-02：首启向导 / 手机配对两页与状态口，及索引、资源、能力、五平台宿主、角色列表只读视图。
+  '/setup', '/pairing', '/vital', '/events',
+  '/api/setup/status', '/api/chat/status', '/api/index/status', '/api/resources', '/api/capabilities',
+  '/api/harnesses', '/api/sessions/search', '/api/avatars',
 ];
 
 /**

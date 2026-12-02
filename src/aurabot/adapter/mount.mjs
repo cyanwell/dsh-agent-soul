@@ -1,0 +1,219 @@
+// Aurabot 内置装配与稳健挂载入口（AgentSoul v4 完整内置能力）
+// ============================================================================
+// ★ 定位：Aurabot 是 AgentSoul v4 的完整内置社交能力。
+//   本模块负责把装配、白一花会话作用域与宿主状态同步、以及半挂载失败收尾收敛到一处：
+//     · 配置显式关闭（config.aurabot.enabled === false）或托管预检时可跳过挂载；
+//     · 挂载中途抛错时由 disposeHalfMounted() 彻底回收定时器、effect 与会话句柄，
+//       杜绝半挂载状态泄漏；
+//     · 同步向 /aurabot 状态诊断提供真实状态（mounted / disabled / managed / failed / loading）；
+//     · 装配契约保持不变：
+//         1) onebotConnect: false 在 host.js 求值前传入（core events ingress 独占 QQ 入站）；
+//         2) 两种 runtime 的 services.llm 均使用 createAurabotLlm(llm)，不交裸 LlmClient；
+//         3) 出站口仅交 selectAurabotOutbox(egressMode, outbox) 的结果，不交裸 outbox；
+//         4) bridge 模式下按 sessionId 隔离 promptContexts，并把 host/state 同步到 retainOnly。
+// ============================================================================
+
+import { createAurabotCtx } from './ctx.mjs';
+import { createBridgeWorkspaceRegistry } from './bridge-workspaces.mjs';
+import { createBridgeSessionController } from './bridge-session-controller.mjs';
+import { createBridgeServices } from './bridge-services.mjs';
+import { createAurabotLlm } from './llm-adapter.mjs';
+import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments } from './native-runtime.mjs';
+import { selectAurabotOutbox } from './outbox-gateway.mjs';
+import { importAurabotHostBeforeEvaluation } from '../../util/aurabot-host-import.mjs';
+
+export { handleAurabotApi, AURABOT_API_PREFIX } from './http.mjs';
+export { handleAurabotStatic } from './static.mjs';
+
+/**
+ * /aurabot 面板与健康检查使用的内置状态诊断描述。
+ */
+export const AURABOT_STATUS_MESSAGES = Object.freeze({
+  mounted: 'Aurabot 已挂载并运行中',
+  loading: 'Aurabot 正在初始化挂载中',
+  disabled: 'Aurabot 已在配置中显式关闭（config.aurabot.enabled = false），如需启用请重新打开配置',
+  managed: '当前处于托管预检模式（managed preflight），已跳过 Aurabot 副作用挂载',
+  failed: 'Aurabot 挂载失败，核心服务与事件投递已自动优雅降级',
+});
+
+/**
+ * 生成给 /aurabot 状态页与诊断 API 的结构化状态报告。
+ * @param {{ state?: string, error?: string, mode?: string }} [info]
+ */
+export function formatAurabotStatus(info = {}) {
+  const rawState = String((info && info.state) || 'loading');
+  const state = Object.prototype.hasOwnProperty.call(AURABOT_STATUS_MESSAGES, rawState) ? rawState : 'loading';
+  const error = state === 'failed' ? String((info && info.error) || '').slice(0, 240) : '';
+  return {
+    builtin: true,
+    state,
+    ready: state === 'mounted',
+    mode: info && info.mode ? String(info.mode) : null,
+    reason: AURABOT_STATUS_MESSAGES[state],
+    error,
+  };
+}
+
+/**
+ * 挂载到一半失败时的完整收尾：
+ *   回收 ab.ctx 上登记的 effect / disposer / 定时器 / 事件订阅，以及 sessionController 句柄。
+ *   收尾异常绝不覆盖原始挂载错误。
+ */
+export function disposeHalfMounted({ ab, sessionController } = {}) {
+  const targets = [ab && ab.ctx, ab, sessionController];
+  const done = new Set();
+  for (const x of targets) {
+    if (!x || done.has(x)) continue;
+    done.add(x);
+    try {
+      if (typeof x.dispose === 'function') x.dispose();
+    } catch { /* 收尾失败不掩盖原始错误 */ }
+  }
+}
+
+/**
+ * 挂载内置 Aurabot（native 原生闭环模式为默认；bridge 模式可选）。
+ *
+ * @param {object} opts
+ * @returns {Promise<{ aurabot: object, parts: object, ingressReceiver: Function|null, status: object }>}
+ */
+export async function mountAurabot({ config, control, llm, outbox, egressMode, store, loop, tools, importHost } = {}) {
+  const cfg = config || {};
+  const abLog = (m) => { if (!cfg.quiet) console.log(m); };
+  const evLog = (m) => console.log(m);
+  const abMode = String((cfg.aurabot && cfg.aurabot.runtime) || process.env.AGENT_SOUL_AURABOT_RUNTIME || 'native').toLowerCase();
+  const aurabotOutbox = selectAurabotOutbox(egressMode, outbox);
+  if (!aurabotOutbox) {
+    console.log('  aurabot 不接出站口（events.egress.mode=' + String(egressMode || 'off')
+      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连');
+  }
+
+  let ab = null;
+  let bridgeServices = null;
+  let sessionController = null;
+  let workspaceRegistry = null;
+
+  try {
+    return await mountInner();
+  } catch (e) {
+    disposeHalfMounted({ ab, sessionController });
+    throw e;
+  }
+
+  async function mountInner() {
+    if (abMode === 'bridge') {
+      bridgeServices = createBridgeServices(control, { log: abLog });
+      let abApi = null;
+      sessionController = createBridgeSessionController(control, {
+        log: abLog,
+        revalidateMs: 30000,
+        registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
+        renderContext: (sessionId) => (abApi ? abApi.renderPromptContexts(sessionId) : ''),
+      });
+      await bridgeServices.ready();
+      workspaceRegistry = createBridgeWorkspaceRegistry(control, {
+        log: abLog,
+        fetchArchived: () => bridgeServices.refreshArchived(),
+      });
+      ab = createAurabotCtx({
+        onebotConnect: false,
+        log: abLog,
+        logLevel: cfg.quiet ? 'warn' : 'info',
+        services: {
+          llm: createAurabotLlm(llm) || bridgeServices.llm,
+          agentDefaultModel: { currentSelection: () => ({ provider: llm && llm.provider, model: llm && llm.model }) },
+          config: cfg,
+          workspaceRegistry,
+          sessionController,
+          agents: sessionController.agents,
+          sessions: bridgeServices.sessions,
+          attachments: bridgeServices.attachments,
+          outbox: aurabotOutbox,
+        },
+        control,
+        eventLog: evLog,
+        onRevoked: (info) => sessionController.revoke(info),
+        onHostState: (data) => {
+          try {
+            if (!data || !Array.isArray(data.agents)) return;
+            const live = data.agents
+              .map((a) => String((a && (a.sessionId || a.id)) || ''))
+              .filter(Boolean);
+            sessionController.retainOnly(live);
+          } catch { /* 清理失败不影响主链路，revalidateMs 超时兜底仍在 */ }
+        },
+      });
+      abApi = ab;
+    } else {
+      // ★ 原生全权接管模式（默认）：工作区/会话/工具/回合/附件全部由 v4 内部闭环
+      let abApi = null;
+      workspaceRegistry = createNativeWorkspaceRegistry({ dataDir: cfg.dataDir, log: abLog });
+      sessionController = createNativeSessionController({
+        store,
+        loop,
+        baseTools: tools,
+        workspaceRegistry,
+        emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
+        renderContext: (sessionId) => (abApi ? abApi.renderPromptContexts(sessionId) : ''),
+        log: abLog,
+      });
+      const nativeAttachments = createNativeAttachments();
+      ab = createAurabotCtx({
+        onebotConnect: false,
+        bridgeEvents: false,
+        log: abLog,
+        logLevel: cfg.quiet ? 'warn' : 'info',
+        services: {
+          llm: createAurabotLlm(llm),
+          agentDefaultModel: { currentSelection: () => ({ provider: llm && llm.provider, model: llm && llm.model }) },
+          config: cfg,
+          workspaceRegistry,
+          sessionController,
+          agents: sessionController.agents,
+          sessions: { flush: () => { try { store && store.saveIndexCache && store.saveIndexCache(); } catch {} } },
+          attachments: nativeAttachments,
+          outbox: aurabotOutbox,
+        },
+        eventLog: evLog,
+      });
+      abApi = ab;
+    }
+
+    process.env.AURABOT_NO_CONNECT = '1';
+    const { host: mod, applyOptions } = await importAurabotHostBeforeEvaluation({
+      options: undefined,
+      importHost: typeof importHost === 'function' ? importHost : () => import('../src/host.js'),
+    });
+    const aurabotHostApi = await mod.apply(ab.ctx, applyOptions);
+    const ingressReceiver = aurabotHostApi && typeof aurabotHostApi.receiveCoreIngressEvent === 'function'
+      ? (event, meta) => aurabotHostApi.receiveCoreIngressEvent(event, meta)
+      : null;
+    if (!ingressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块');
+
+    if (abMode === 'bridge') {
+      if (ab.events) {
+        ab.events.start()
+          .then((s) => {
+            console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
+              + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
+          })
+          .catch((e) => {
+            console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
+          });
+      } else {
+        console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
+      }
+    }
+
+    const parts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events };
+    const v = ab.view();
+    console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
+      + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
+    return {
+      aurabot: ab,
+      parts,
+      ingressReceiver,
+      status: formatAurabotStatus({ state: 'mounted', mode: abMode }),
+    };
+  }
+}

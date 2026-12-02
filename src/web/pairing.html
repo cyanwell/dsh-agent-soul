@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 手机配对与设备管理</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .pair-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+  }
+  .pair-head h1 { margin: 0; font-size: 22px; font-weight: 600; }
+
+  .code-stage {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    flex-wrap: wrap;
+    padding: 20px 22px;
+    border-radius: var(--radius-lg, 16px);
+    background: linear-gradient(145deg, rgba(19, 27, 46, 0.85), rgba(14, 18, 32, 0.78));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.3));
+  }
+  .digits-row {
+    display: flex;
+    gap: 10px;
+    margin: 14px 0 12px;
+    flex-wrap: wrap;
+  }
+  .digit-box {
+    width: 52px;
+    height: 64px;
+    border-radius: 13px;
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.32));
+    background: rgba(8, 12, 22, 0.82);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 30px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary, #f5f9ff);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px rgba(0, 0, 0, 0.35);
+    transition: transform .2s var(--ease-spring, cubic-bezier(.22,1,.36,1)), border-color .2s ease;
+  }
+  .digit-box.empty {
+    color: var(--text-muted, #5c6a84);
+    border-color: var(--border-subtle, rgba(168, 198, 255, 0.14));
+  }
+  .digit-box.lit {
+    border-color: rgba(138, 196, 255, 0.6);
+    text-shadow: 0 0 16px rgba(138, 196, 255, 0.55);
+  }
+
+  /* 倒计时环形条 */
+  .timer-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    min-width: 120px;
+  }
+  .timer-ring {
+    width: 104px;
+    height: 104px;
+    position: relative;
+  }
+  .timer-ring svg {
+    width: 104px;
+    height: 104px;
+    transform: rotate(-90deg);
+  }
+  .timer-ring circle.bg {
+    fill: none;
+    stroke: rgba(168, 198, 255, 0.14);
+    stroke-width: 7;
+  }
+  .timer-ring circle.fg {
+    fill: none;
+    stroke: var(--accent-ice, #8ac4ff);
+    stroke-width: 7;
+    stroke-linecap: round;
+    transition: stroke-dashoffset .45s linear, stroke .25s ease;
+  }
+  .timer-ring circle.fg.warn { stroke: var(--status-warn, #f5b971); }
+  .timer-ring circle.fg.bad { stroke: var(--status-bad, #f87171); }
+  .timer-txt {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-variant-numeric: tabular-nums;
+  }
+  .timer-txt strong { font-size: 18px; color: var(--text-primary, #eef3ff); }
+  .timer-txt span { font-size: 10px; color: var(--text-muted, #8693ad); margin-top: 2px; }
+
+  .url-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 13px;
+    border-radius: 11px;
+    background: rgba(9, 13, 24, 0.65);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    margin-bottom: 8px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 13px;
+  }
+  .dev-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+  }
+  .dev-row:last-child { border-bottom: none; }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <div class="pair-head">
+    <div>
+      <h1>手机配对与设备管理</h1>
+      <div style="font-size:12.5px;color:var(--text-muted,#8693ad);margin-top:4px">
+        一次性 6 位数字配对码换取 HttpOnly 设备凭证 · 凭据仅存哈希 · 随时单台或全部撤销
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center">
+      <span class="as-pill info" id="chatStatePill">探测中…</span>
+      <a class="as-btn as-btn-ghost" href="/settings" style="text-decoration:none">返回设置</a>
+    </div>
+  </div>
+
+  <div id="warnBox" style="display:none;margin-bottom:16px"></div>
+
+  <!-- 6 位一次性配对码舞台 -->
+  <section class="code-stage" style="margin-bottom:18px">
+    <div style="flex:1;min-width:260px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong style="font-size:15.5px">一次性 6 位配对码</strong>
+        <span class="as-pill ok">10 分钟有效 · 仅可用一次</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-secondary,#b2bfd6);margin-top:5px">
+        点击下方按钮生成新配对码（旧码自动作废），在手机浏览器打开局域网地址并输入这 6 位数字即可完成安全配对。
+      </div>
+
+      <div class="digits-row" id="digitsRow" aria-live="polite">
+        <div class="digit-box empty">•</div>
+        <div class="digit-box empty">•</div>
+        <div class="digit-box empty">•</div>
+        <div class="digit-box empty">•</div>
+        <div class="digit-box empty">•</div>
+        <div class="digit-box empty">•</div>
+      </div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="as-btn as-btn-primary" id="btnGenCode" type="button" style="padding:8px 18px">生成 6 位配对码</button>
+        <button class="as-btn as-btn-ghost" id="btnCopyCode" type="button" style="display:none">复制配对码</button>
+        <span id="codeHint" style="font-size:12px;color:var(--text-muted,#8693ad)"></span>
+      </div>
+    </div>
+
+    <div class="timer-box">
+      <div class="timer-ring">
+        <svg viewBox="0 0 104 104">
+          <circle class="bg" cx="52" cy="52" r="44"></circle>
+          <circle class="fg" id="timerFg" cx="52" cy="52" r="44" stroke-dasharray="276.5" stroke-dashoffset="276.5"></circle>
+        </svg>
+        <div class="timer-txt">
+          <strong id="timerClock">--:--</strong>
+          <span id="timerLabel">待生成</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="as-grid-2">
+    <!-- 局域网访问地址 -->
+    <section class="as-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+        <strong style="font-size:14.5px">手机局域网访问地址</strong>
+        <span class="as-pill info" id="portPill">端口 —</span>
+      </div>
+      <div id="urlList"><div class="as-empty">获取局域网地址中…</div></div>
+      <div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.65;margin-top:8px">
+        • 请确保手机与本机处于同一 WiFi / 局域网。<br>
+        • 手机通道独立监听，刻意不开放文件读写、上传下载、命令执行与配置修改，仅支持读最近消息与发消息。
+      </div>
+    </section>
+
+    <!-- 已配对设备列表 -->
+    <section class="as-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px">
+        <div>
+          <strong style="font-size:14.5px">已配对设备</strong>
+          <span class="as-pill info" id="devCountPill" style="margin-left:6px">0 台</span>
+        </div>
+        <button class="as-btn as-btn-danger" id="btnRevokeAll" type="button" style="padding:5px 11px;font-size:12px" disabled>全部撤销</button>
+      </div>
+      <div id="deviceList"><div class="as-empty">加载已配对设备中…</div></div>
+    </section>
+  </div>
+</div>
+
+<script type="module">
+import { initShell, toast } from '/shared/shell.js';
+import {
+  apiGet,
+  apiPost,
+  createPoller,
+  escapeHtml,
+  copyText,
+} from '/shared/api.js';
+
+initShell({
+  active: 'settings',
+  title: '手机配对管理',
+  subtitle: '一次性 6 位配对码 · 10 分钟倒计时 · 设备凭证管理',
+});
+
+const $ = (id) => document.getElementById(id);
+const RING_C = 2 * Math.PI * 44;
+
+const S = {
+  status: null,
+  activeCode: null,
+  expiresAtMs: null,
+  ttlSec: 600,
+};
+
+function renderDigits(codeStr) {
+  const row = $('digitsRow');
+  const chars = codeStr && /^\d{6}$/.test(codeStr) ? codeStr.split('') : null;
+  if (!chars) {
+    row.innerHTML = Array(6).fill('<div class="digit-box empty">•</div>').join('');
+    $('btnCopyCode').style.display = 'none';
+    return;
+  }
+  row.innerHTML = chars.map((ch) => '<div class="digit-box lit">' + escapeHtml(ch) + '</div>').join('');
+  $('btnCopyCode').style.display = '';
+}
+
+function tickCountdown() {
+  const fg = $('timerFg');
+  const clk = $('timerClock');
+  const lbl = $('timerLabel');
+  if (!S.expiresAtMs) {
+    fg.setAttribute('stroke-dashoffset', RING_C.toFixed(1));
+    fg.setAttribute('class', 'fg');
+    clk.textContent = '--:--';
+    lbl.textContent = '待生成';
+    return;
+  }
+  const leftMs = S.expiresAtMs - Date.now();
+  if (leftMs <= 0) {
+    S.activeCode = null;
+    S.expiresAtMs = null;
+    renderDigits(null);
+    fg.setAttribute('stroke-dashoffset', RING_C.toFixed(1));
+    fg.setAttribute('class', 'fg bad');
+    clk.textContent = '00:00';
+    lbl.textContent = '已过期';
+    $('codeHint').textContent = '配对码已过期，请重新生成';
+    return;
+  }
+  const sec = Math.ceil(leftMs / 1000);
+  const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+  const ss = String(sec % 60).padStart(2, '0');
+  clk.textContent = mm + ':' + ss;
+  lbl.textContent = S.activeCode ? '剩余有效' : '已有待用码';
+
+  const ratio = Math.max(0, Math.min(1, leftMs / (S.ttlSec * 1000)));
+  fg.setAttribute('stroke-dashoffset', (RING_C * (1 - ratio)).toFixed(1));
+  fg.setAttribute('class', 'fg' + (sec < 60 ? ' bad' : sec < 180 ? ' warn' : ''));
+}
+
+function renderStatus() {
+  const d = S.status;
+  if (!d) return;
+
+  const pill = $('chatStatePill');
+  if (d.started) {
+    pill.className = 'as-pill ok';
+    pill.textContent = '手机通道运行中 · ' + (d.auth === 'off' ? '回环免配对' : '6 位码配对模式');
+  } else {
+    pill.className = 'as-pill warn';
+    pill.textContent = '手机通道未运行 (' + (d.reason || 'OFF') + ')';
+  }
+  $('portPill').textContent = '端口 ' + (d.port || '—');
+
+  const warnBox = $('warnBox');
+  if (!d.started || d.loadError) {
+    warnBox.style.display = '';
+    warnBox.innerHTML = '<div class="as-card" style="border-color:rgba(245,185,113,.45);background:rgba(245,185,113,.08);font-size:13px;color:#fcd39e">' +
+      escapeHtml(d.loadError || d.hint || '手机通道尚未启动。请确认 config.json 中 chat.enabled 不为 false。') +
+    '</div>';
+  } else {
+    warnBox.style.display = 'none';
+  }
+
+  $('btnGenCode').disabled = !d.started || d.auth === 'off';
+
+  // 如果服务端已有一个 pendingCode（但我们刷新过页面拿不到明文），仍显示剩余倒计时提示
+  if (d.pendingCode && d.pendingCode.expiresAt) {
+    const exp = Date.parse(d.pendingCode.expiresAt);
+    if (Number.isFinite(exp) && exp > Date.now()) {
+      S.expiresAtMs = exp;
+      if (!S.activeCode) {
+        $('codeHint').textContent = '已存在一个未使用的配对码（剩余尝试 ' + (d.pendingCode.attemptsLeft ?? '?') + ' 次）；重新点击生成将覆盖旧码';
+      }
+    }
+  } else if (S.activeCode) {
+    // 刚被手机兑换掉了！
+    S.activeCode = null;
+    S.expiresAtMs = null;
+    renderDigits(null);
+    $('codeHint').textContent = '配对码已被设备使用并失效';
+    toast('新设备配对成功！', 'ok');
+  }
+  tickCountdown();
+
+  // 局域网 URL 列表
+  const urls = Array.isArray(d.urls) ? d.urls : [];
+  if (!urls.length) {
+    $('urlList').innerHTML = '<div class="as-empty" style="padding:14px 0">暂无可用局域网地址（请确认手机通道已启动且本机已连入 WiFi）。</div>';
+  } else {
+    $('urlList').innerHTML = urls.map((u, i) => (
+      '<div class="url-row">' +
+        '<span style="word-break:break-all;color:var(--accent-ice,#8ac4ff)">' + escapeHtml(u) + '</span>' +
+        '<button type="button" class="as-btn as-btn-ghost" data-copy-url="' + i + '" style="padding:4px 10px;font-size:11.5px;flex:none">复制地址</button>' +
+      '</div>'
+    )).join('');
+    $('urlList').querySelectorAll('button[data-copy-url]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const u = urls[Number(b.dataset.copyUrl)];
+        if (!u) return;
+        await copyText(u);
+        toast('已复制局域网访问地址', 'ok');
+      });
+    });
+  }
+
+  // 已配对设备列表
+  const devs = Array.isArray(d.devices) ? d.devices : [];
+  $('devCountPill').textContent = devs.length + ' 台';
+  $('btnRevokeAll').disabled = !d.started || devs.length === 0;
+
+  if (!devs.length) {
+    $('deviceList').innerHTML = '<div class="as-empty" style="padding:18px 0">还没有已配对的手机设备。</div>';
+  } else {
+    $('deviceList').innerHTML = devs.map((dev) => {
+      const created = dev.createdAt ? new Date(dev.createdAt).toLocaleString('zh-CN', { hour12: false }) : '—';
+      const seen = dev.lastSeenAt ? new Date(dev.lastSeenAt).toLocaleString('zh-CN', { hour12: false }) : '尚未活跃';
+      return '<div class="dev-row">' +
+        '<div style="min-width:0;flex:1">' +
+          '<div style="font-size:13.5px;font-weight:500;color:var(--text-primary,#eef3ff)">' + escapeHtml(dev.label || '手机设备') + '</div>' +
+          '<div style="font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace);margin-top:3px">' +
+            'ID ' + escapeHtml(dev.id) + ' · 配对于 ' + escapeHtml(created) + ' · 最近活动 ' + escapeHtml(seen) +
+          '</div>' +
+        '</div>' +
+        '<button type="button" class="as-btn as-btn-danger" data-revoke-id="' + escapeHtml(dev.id) + '" style="padding:5px 11px;font-size:12px">撤销</button>' +
+      '</div>';
+    }).join('');
+
+    $('deviceList').querySelectorAll('button[data-revoke-id]').forEach((b) => {
+      b.addEventListener('click', () => revokeDevice(b.dataset.revokeId, b));
+    });
+  }
+}
+
+async function loadStatus() {
+  try {
+    S.status = await apiGet('/api/chat/status');
+    renderStatus();
+  } catch (e) {
+    $('chatStatePill').className = 'as-pill bad';
+    $('chatStatePill').textContent = '状态读取失败';
+    $('deviceList').innerHTML = '<div class="as-empty">读不到 /api/chat/status：' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+async function generateCode() {
+  $('btnGenCode').disabled = true;
+  try {
+    const r = await apiPost('/api/chat/pair-code', {});
+    if (!r || !r.ok || !r.code) {
+      const detail = (r && r.data && (r.data.hint || r.data.error)) || (r && (r.hint || r.error));
+      throw new Error(detail || '生成失败');
+    }
+    S.activeCode = String(r.code);
+    S.ttlSec = Number(r.ttlSec || 600);
+    S.expiresAtMs = Date.parse(r.expiresAt) || (Date.now() + S.ttlSec * 1000);
+    renderDigits(S.activeCode);
+    $('codeHint').textContent = '每台设备最多尝试 ' + (r.maxAttemptsPerDevice || 5) + ' 次 · 配对成功后该码立即失效';
+    tickCountdown();
+    toast('已生成新的 6 位一次性配对码', 'ok');
+    if (Array.isArray(r.urls) && S.status) {
+      S.status.urls = r.urls;
+      renderStatus();
+    }
+  } catch (e) {
+    toast('生成配对码失败：' + e.message, 'bad');
+  } finally {
+    $('btnGenCode').disabled = false;
+  }
+}
+
+async function revokeDevice(id, btn) {
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/chat/revoke?id=' + encodeURIComponent(id), {});
+    if (!r || !r.ok) throw new Error((r && (r.hint || r.error)) || '撤销失败');
+    toast('已撤销设备 ' + id, 'ok');
+    await loadStatus();
+  } catch (e) {
+    btn.disabled = false;
+    toast('撤销失败：' + e.message, 'bad');
+  }
+}
+
+async function revokeAll() {
+  if (!window.confirm('确认撤销全部已配对的手机设备？撤销后所有手机都必须重新输入新配对码。')) return;
+  $('btnRevokeAll').disabled = true;
+  try {
+    const r = await apiPost('/api/chat/revoke', {});
+    if (!r || !r.ok) throw new Error((r && (r.hint || r.error)) || '撤销失败');
+    S.activeCode = null;
+    S.expiresAtMs = null;
+    renderDigits(null);
+    toast('已撤销全部 ' + (r.revoked ?? 0) + ' 台设备', 'ok');
+    await loadStatus();
+  } catch (e) {
+    toast('撤销失败：' + e.message, 'bad');
+    $('btnRevokeAll').disabled = false;
+  }
+}
+
+$('btnGenCode').addEventListener('click', generateCode);
+$('btnRevokeAll').addEventListener('click', revokeAll);
+$('btnCopyCode').addEventListener('click', async () => {
+  if (!S.activeCode) return;
+  await copyText(S.activeCode);
+  toast('6 位配对码已复制', 'ok');
+});
+
+loadStatus();
+createPoller(loadStatus, 5000, { immediate: false }).start();
+setInterval(tickCountdown, 1000);
+</script>
+</body>
+</html>

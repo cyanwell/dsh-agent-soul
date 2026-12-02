@@ -144,16 +144,121 @@ test('watch immediately runs, registers 5000ms timer, and stop clears it', async
   timerFn(); assert.equal(fx.storeRows.get('watch').frames.length, 2);
 });
 
-test('sync mtime grace includes exactly 2min and excludes older files', () => {
-  const cutoff = nowBase - 120_000;
-  const included = makeFrames('grace-edge', [1], cutoff);
-  const excluded = makeFrames('grace-old', [1], cutoff - 1);
-  const fx = fixtureFs([included, excluded]);
-  fx.state.set(statePath, JSON.stringify({ sessions: {}, at: new Date(nowBase).toISOString() }));
+test('legacy state: the old time watermark is not trusted; unrecorded files are all processed (no duplicates)', () => {
+  const recentAt = new Date(nowBase).toISOString();
+  const changedAfterSync = makeFrames('legacy-changed', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], nowBase - 86_400_000);
+  const neverSynced = makeFrames('legacy-never', [1], nowBase - 86_400_000);
+  const fx = fixtureFs([changedAfterSync, neverSynced]);
+  fx.storeRows.set('legacy-changed', { frames: [{ type: 'session' }, ...[1, 2, 3, 4, 5].map((s) => ({ type: 'user', meta: { seq: s } }))] });
+  fx.state.set(statePath, JSON.stringify({ sessions: { 'legacy-changed': 5 }, at: recentAt }));
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) });
+  const result = rt.round();
+  assert.equal(result.files, 2);
+  assert.equal(fx.storeRows.get('legacy-changed').frames.length, 11, '补上 seq 6..10，没有重复写 1..5');
+  assert.equal(fx.storeRows.has('legacy-never'), true);
+  assert.equal(rt.round().files, 0, '记账之后不再重读');
+});
+
+test('an aborted full read does not leave the tail offset at the end (the remaining frames are not lost)', async () => {
+  const seqs = Array.from({ length: 200 }, (_, i) => i + 1);
+  const f = makeFrames('abort-tail', seqs, nowBase - 86_400_000, 2010);
+  const fx = fixtureFs([f]);
+  const reader = {
+    read() { return { records: f.records, endOffset: (f.records.length - 1) * 10 }; },
+    async readAsync() { return { records: f.records, endOffset: (f.records.length - 1) * 10, yields: 0, maxBlockMs: 0 }; },
+    async readTail(p, { fromOffset }) { return { records: f.records.filter((r, i) => i * 10 >= fromOffset && r.type !== 'session'), endOffset: (f.records.length - 1) * 10, yields: 0 }; },
+    toFrames: makeReader(fx.fs).toFrames,
+  };
+  let stop = false;
+  const store = makeStore(fx.storeRows);
+  const append = store.append;
+  let n = 0;
+  store.append = (...a) => { append(...a); if (++n === 50) stop = true; };
+  const r1 = await runtime({ fs: fx.fs, store, reader }).roundAsync({ yieldMs: 0, shouldStop: () => stop });
+  assert.equal(r1.aborted, true);
+  const saved = JSON.parse(fx.state.get(statePath));
+  assert.equal((saved.offsets || {})['abort-tail'], undefined, '中止时不能留下指向文件末尾的偏移');
+  stop = false;
+  const r2 = await runtime({ fs: fx.fs, store, reader }).roundAsync({ yieldMs: 999999 });
+  assert.equal(r2.aborted, false);
+  const got = fx.storeRows.get('abort-tail').frames.map((x) => x.meta && x.meta.seq).filter(Boolean);
+  assert.equal(got.length, 200, '200 帧一帧不少');
+  assert.equal(new Set(got).size, 200, '也没有重复');
+});
+
+test('a transient I/O error is retried next round instead of being booked as done', () => {
+  const f = makeFrames('io-flaky', [1, 2], nowBase - 86_400_000);
+  const fx = fixtureFs([f]);
+  const reader = makeReader(fx.fs);
+  let busy = true;
+  const read = reader.read;
+  reader.read = (p) => { if (busy) { const e = new Error('EBUSY: simulated'); e.code = 'EBUSY'; throw e; } return read(p); };
+  const logs = [];
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows), reader, logger: { log: (x) => logs.push(x) } });
+  assert.equal(rt.round().skipped, 1);
+  assert.equal((JSON.parse(fx.state.get(statePath)).mtimes || {})['io-flaky'], undefined, 'I/O 错误不记账');
+  assert.ok(logs.some((x) => x.includes('io-flaky')), '日志里写明是哪个会话读不出');
+  busy = false;
+  assert.equal(rt.round().wrote, 2, '下一轮重试成功');
+});
+
+test('backlog drains across rounds; the time watermark only advances once caught up', async () => {
+  const files = Array.from({ length: 45 }, (_, i) => makeFrames('drain-' + String(i).padStart(2, '0'), [1], nowBase + i * 1000));
+  const fx = fixtureFs(files);
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) });
+  const r1 = await rt.roundAsync({ yieldMs: 999999 });
+  assert.equal(r1.files, 40); assert.equal(r1.backlog, 5);
+  assert.equal(JSON.parse(fx.state.get(statePath)).at ?? null, null, '还有积压：不推进 at');
+  const r2 = await rt.roundAsync({ yieldMs: 999999 });
+  assert.equal(r2.files, 5, '第二轮只处理剩下的 5 个（处理过的不再重读）'); assert.equal(r2.backlog, 0);
+  assert.equal(fx.storeRows.size, 45);
+  assert.ok(JSON.parse(fx.state.get(statePath)).at, '追平之后才推进 at');
+  const r3 = rt.round();
+  assert.equal(r3.files, 0, '都没变：一个都不读');
+});
+
+test('a changed file is re-read even if it is older than the watermark', () => {
+  const f = makeFrames('changed', [1], nowBase); const fx = fixtureFs([f]);
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) });
+  assert.equal(rt.round().wrote, 1);
+  f.records.push({ type: 'user', seq: 2, text: 'changed:2' }); f.size += 10;
+  assert.equal(rt.round().wrote, 1);
+  assert.equal(fx.storeRows.get('changed').frames.length, 3);
+});
+
+test('unreadable source root: nothing is saved and the watermark does not move', async () => {
+  const fx = fixtureFs([]);
+  fx.state.set(statePath, JSON.stringify({ sessions: { x: 1 }, at: '2026-11-18T00:00:00.000Z' }));
+  const before = fx.state.get(statePath);
+  const logs = [];
+  const rt = createSyncRuntime({ fs: fx.fs, path, store: makeStore(fx.storeRows), reader: makeReader(fx.fs), logger: { log: (x) => logs.push(x), error() {} }, sourceRoot: path.join('\\synthetic', 'unplugged'), statePath, clock: makeClock() });
+  const a = rt.round(); const b = await rt.roundAsync({ yieldMs: 999999 });
+  assert.equal(a.unreadable, true); assert.equal(b.unreadable, true);
+  assert.equal(fx.state.get(statePath), before, '水位文件一个字没变');
+  assert.equal(logs.filter((x) => x.includes('读不出')).length, 1, '只说一次，不刷屏');
+});
+
+test('switching the source root resets per-file marks and the time watermark (seq watermarks stay)', () => {
+  const f = makeFrames('moved', [1, 2], nowBase); const fx = fixtureFs([f]);
+  fx.state.set(statePath, JSON.stringify({ sessions: { moved: 1 }, at: new Date(nowBase + 10_000_000).toISOString(), sourceRoot: path.join('\\synthetic', 'old-root'), mtimes: { moved: Math.round(nowBase) + ':' + f.size } }));
   const result = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) }).round();
-  assert.equal(result.files, 1);
-  assert.equal(fx.storeRows.has('grace-edge'), true);
-  assert.equal(fx.storeRows.has('grace-old'), false);
+  assert.equal(result.files, 1, '换了目录：不信旧目录的逐文件记录');
+  assert.equal(result.wrote, 1, 'seq 水位仍然有效：只写 seq 2');
+  const saved = JSON.parse(fx.state.get(statePath));
+  assert.equal(saved.sourceRoot, root);
+});
+
+test('a permanently unreadable file is not retried every round once it is stable', () => {
+  const stable = makeFrames('broken-old', [1], nowBase - 86_400_000); stable.records = [];
+  const fresh = makeFrames('broken-new', [1], nowBase + 2_000_000); fresh.records = [];
+  const fx = fixtureFs([stable, fresh]);
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) });
+  const r1 = rt.round();
+  assert.equal(r1.skipped, 2);
+  const marks = JSON.parse(fx.state.get(statePath)).mtimes || {};
+  assert.ok(marks['broken-old'], '稳定的坏文件记账（等它变了再试）');
+  assert.equal(marks['broken-new'], undefined, '还在写的不记账（下一轮再看）');
+  assert.equal(JSON.parse(fx.state.get(statePath)).at ?? null, null, '有还在写的：不推进 at');
 });
 
 test('corrupt state JSON falls back to empty sessions and null at', () => {
@@ -166,18 +271,27 @@ test('corrupt state JSON falls back to empty sessions and null at', () => {
 
 test('wrapper ignores unknown args and preserves missing/duplicate value semantics', async () => {
   const source = path.join('\\synthetic', 'args');
-  const fallback = makeFrames('arg-default-src', [1], nowBase, 100, '<DshHome>/home/sessions');
+  const defaultRoot = path.join('\\synthetic', 'configured');
+  const fallback = makeFrames('arg-default-src', [1], nowBase, 100, defaultRoot);
   const selected = makeFrames('arg-first-src', [1], nowBase, 100, source);
   const ignored = makeFrames('arg-second-src', [1], nowBase, 100, path.join('\\synthetic', 'second'));
   const fx = fixtureFs([fallback, selected, ignored]);
   const logger = { log() {}, error() {} };
-  await main(['--unknown', '--src', '', '--since'], { config: { dataDir: dataRoot }, store: makeStore(fx.storeRows), fs: fx.fs, reader: makeReader(fx.fs), clock: makeClock(), logger });
-  assert.equal(fx.storeRows.has('arg-default-src'), true, '--src missing value uses default; --since missing value uses null');
+  const cfg = { dataDir: dataRoot, sync: { sourceRoot: defaultRoot, enabled: false } };
+  await main(['--unknown', '--src', '', '--since'], { config: cfg, store: makeStore(fx.storeRows), fs: fx.fs, reader: makeReader(fx.fs), clock: makeClock(), logger });
+  assert.equal(fx.storeRows.has('arg-default-src'), true, '--src missing value uses config.sync.sourceRoot (CLI ignores sync.enabled); --since missing value uses null');
   assert.equal(fx.storeRows.has('arg-first-src'), false);
   const fx2 = fixtureFs([fallback, selected, ignored]);
   await main(['--src', source, '--src', path.join('\\synthetic', 'second'), '--unknown'], { config: { dataDir: dataRoot }, store: makeStore(fx2.storeRows), fs: fx2.fs, reader: makeReader(fx2.fs), clock: makeClock(), logger });
   assert.equal(fx2.storeRows.has('arg-first-src'), true, 'duplicate --src uses first occurrence');
   assert.equal(fx2.storeRows.has('arg-second-src'), false);
+  const fx3 = fixtureFs([]);
+  await assert.rejects(
+    main([], { config: { dataDir: dataRoot }, configModule: {}, store: makeStore(fx3.storeRows), fs: fx3.fs, reader: makeReader(fx3.fs), clock: makeClock(), logger }),
+    (e) => e.code === 'USAGE' || /DSH 会话目录/.test(e.message),
+    'no --src and nothing configured → usage error, no state written',
+  );
+  assert.equal(fx3.state.has(statePath), false);
 });
 
 test('misaligned tail falls back to injected full reader', async () => {

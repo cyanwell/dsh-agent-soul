@@ -15,6 +15,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { openMetaStore } from '../src/db/index.mjs';
+import { loadConfig } from '../src/config.mjs';
+import { resolveMetaDbPath } from '../src/db/meta-path.mjs';
 
 function arg(name, dflt) {
   const i = process.argv.indexOf('--' + name);
@@ -22,8 +24,10 @@ function arg(name, dflt) {
 }
 function flag(name) { return process.argv.includes('--' + name); }
 
-const metaPath = arg('db', '<SoulWorkspace>/00-记忆库/meta.sqlite');
-const graphPath = arg('graph', '<SoulWorkspace>/00-记忆库/echo-graph.db');
+const defaultMeta = (() => { try { return resolveMetaDbPath(loadConfig()); } catch { return ''; } })();
+const metaPath = arg('db', defaultMeta);
+const graphPath = arg('graph', process.env.SOUL_ECHO_GRAPH || (metaPath ? path.join(path.dirname(metaPath), 'echo-graph.db') : ''));
+if (!metaPath || !graphPath) { console.error('用法：node tools/build-echo-graph.mjs [--db <meta.sqlite>] [--graph <echo-graph.db>] [--rebuild]'); process.exit(2); }
 const rebuild = flag('rebuild');
 
 if (!fs.existsSync(metaPath)) { console.error('meta db missing: ' + metaPath); process.exit(2); }

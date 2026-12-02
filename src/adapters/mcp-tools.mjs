@@ -345,7 +345,7 @@ async function runEchoTool(name, args) {
     return JSON.stringify({
       ok: false, code: 'ECHO_INDEX_MISSING', db: dbPath,
       why: '索引库不存在（是「没有库」，不是「索引是空的」）',
-      howToFix: '先跑 node tools/db-sync.mjs 建库；或检查 config.memory.libraryDir / AGENT_SOUL_META_DB',
+      howToFix: 'core 启动约 15 秒后会自动建库（进度：GET /api/index/status；立即同步：POST /api/index/sync）；也可手动 node tools/db-sync.mjs；仍不行请检查 config.memory.libraryDir / AGENT_SOUL_META_DB',
     }, null, 2);
   }
   const { openMetaStore } = await import('../db/index.mjs');
@@ -429,34 +429,36 @@ async function runEchoTool(name, args) {
       }
     }
 
-        if (name === 'soul_echo_graph') {
-      // ★ 2026-12-02 新增：**图记忆检索**（走在倒排索引之上的一层链网）。
-      //   为什么要有它：FTS 能回答「哪些行含这个词」，但 6 万条命中只能一条条看；
-      //   12 GB 的库装不进内存，冷读一次 13 秒。图把「散行」变成「链」——
-      //   从种子沿边走，只碰一条路径上的页。实测 35–332 ms。
-      //   ★ 图在**独立小库** echo-graph.db 里，主库全程只读 —— 不跟 v3 的常驻写者抢锁。
-      // ★ 2026-12-02 修（死路径）：原来「图库不存在就回 ECHO_GRAPH_MISSING」，
-      //   但 syncGraph 已经能自己建库了 —— 这个检查会把「还没建」变成「永远建不了」。
-      //   现在：库不存在时 openMetaStore 会建出空文件，ensureGraphSchema 补表，
-      //   检索走空图 → 种子照常命中、expanded=0，用户至少拿得到真命中。
-      //   ★ 但仍要说清「图还没建」：回一个 graphReady=false 而不是错误码。
+    if (name === 'soul_echo_graph') {
+      // ★ 2026-12-02 修复：
+      //   1. graphReady 不再等于 fs.existsSync(graphPath)，而用 inspectGraphHealth 验证 gn/ge 表存在且 gn 非空；
+      //   2. 只读模式下若图库文件不存在，不尝试只读打开（避免报错或建空文件），直接退化为种子 FTS + graphReady=false；
+      //   3. 读写模式下打开图库后立刻 ensureGraphSchema，避免空库查 ge 报错。
       const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(dbPath), 'echo-graph.db');
+      const isReadonly = readonlyEnabled();
       const graphExisted = fs.existsSync(graphPath);
-      const { echoGraphSearch, recordCalls } = await import('../db/echo-graph.mjs');
+      const { echoGraphSearch, recordCalls, ensureGraphSchema, inspectGraphHealth } = await import('../db/echo-graph.mjs');
+      const searchOpts = {
+        limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 5,
+        echoSourceId: args.echoSourceId,
+        halfLifeDays: args.halfLifeDays,
+        seedLimit: args.seedLimit,
+      };
+      if (isReadonly && !graphExisted) {
+        const r = echoGraphSearch(st.db, null, String(args.query == null ? '' : args.query), searchOpts);
+        return JSON.stringify(Object.assign({ db: dbPath, graph: graphPath, graphReady: false, graphNodes: 0, readonly: true }, r), null, 2);
+      }
       const { openMetaStore: openGraphStore } = await import('../db/index.mjs');
-      const graphStore = openGraphStore({ path: graphPath, mode: readonlyEnabled() ? 'readonly' : 'readwrite' });
+      const graphStore = openGraphStore({ path: graphPath, mode: isReadonly ? 'readonly' : 'readwrite' });
       try {
-        const r = echoGraphSearch(st.db, graphStore.db, String(args.query == null ? '' : args.query), {
-          limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 5,
-          echoSourceId: args.echoSourceId,
-          halfLifeDays: args.halfLifeDays,
-          seedLimit: args.seedLimit,
-        });
-        // ★ 调用权重只在**真的返回给调用方**时累加（不是扫到就加），否则噪音会把分推高。
-        if (r.ok && !readonlyEnabled() && r.results.length > 0 && args.track === true) {
+        if (!isReadonly) ensureGraphSchema(graphStore.db);
+        const health = inspectGraphHealth(graphStore.db);
+        const r = echoGraphSearch(st.db, health.schemaReady ? graphStore.db : null, String(args.query == null ? '' : args.query), searchOpts);
+        // ★ 调用权重只在真的返回给调用方时累加（且图 schema 健康、非只读）。
+        if (r.ok && !isReadonly && health.schemaReady && r.results.length > 0 && args.track === true) {
           try { recordCalls(graphStore.db, r.echoSourceId, r.results.map(function (x) { return x.nodeId; })); } catch { /* 计数失败不影响检索 */ }
         }
-        return JSON.stringify(Object.assign({ db: dbPath, graph: graphPath, graphReady: graphExisted, readonly: readonlyEnabled() }, r), null, 2);
+        return JSON.stringify(Object.assign({ db: dbPath, graph: graphPath, graphReady: health.ready, graphNodes: health.nodes, readonly: isReadonly }, r), null, 2);
       } finally {
         try { graphStore.close(); } catch { /* ignore */ }
       }
@@ -513,6 +515,12 @@ if (name === 'soul_echo_search') {
     return JSON.stringify({ ok: false, code: 'NO_TOOL', why: '没有这个工具: ' + name }, null, 2);
   } catch (e) {
     if (e && e.code === 'MIGRATION_REQUIRED') {
+      // ★ 2026-12-02 复核补：缓存的只读连接状态是打开时算好的 —— 库之后被迁移了它也不知道。丢掉它下次重开。
+      try {
+        const key = path.resolve(String(dbPath || ''));
+        const stale = echoReaderStores.get(key);
+        if (stale) { try { stale.close(); } catch {} echoReaderStores.delete(key); }
+      } catch {}
       return JSON.stringify({
         ok: false, code: 'ECHO_INDEX_MISSING', db: dbPath,
         why: '库还没迁到 v9（readonly 连接从不迁移）',
@@ -1548,7 +1556,7 @@ export async function callTool(name, args, ctx = {}) {
       st = openMetaStore({ path: dbPath, mode: 'readonly' })
     } catch (e) {
       return '索引库打不开（' + dbPath + '）：' + String((e && e.message) || e).slice(0, 200)
-        + '\n★ 先跑 node tools/db-sync.mjs 建库。'
+        + '\n★ core 启动约 15 秒后会自动建库（GET /api/index/status 看进度）；也可手动 node tools/db-sync.mjs。'
     }
     try {
       const r = st.search(q)
@@ -1748,27 +1756,23 @@ export async function callTool(name, args, ctx = {}) {
   }
 
   if (name === 'soul_guard') {
+    const guardLlm = await (async () => {
+      try {
+        const c = loadConfig();
+        const { LlmClient, isKeylessProfile } = await import('../llm/client.mjs');
+        const cli = new LlmClient(c.llm);
+        const prof = cli.resolveProfile();
+        if (!(prof && prof.baseUrl && (prof.apiKey || isKeylessProfile(prof)))) return null;
+        return { chat: async (msgs) => {
+          const res = await cli.chat(msgs);
+          const text = typeof res === 'string' ? res : (res && (res.content || res.text)) || '';
+          return { content: text };
+        } };
+      } catch { return null; }
+    })();
     const r = await guardCheck(
       { text: a.text, from: a.from, role: a.role },
-      { llm: (() => {
-        // ★ 只在配置了 apiKey 时才把 llm 传进去 —— 没配就走纯规则层，
-        //   而不是「传一个会抛错的东西进去」。那会让每条模糊请求都落到 ask。
-        try {
-          const c = loadConfig();
-          if (!(c.llm && c.llm.apiKey)) return null;
-          return { chat: async (msgs) => {
-            // ★ 2026-11-07 修：导出名是 LlmClient（不是 LLMClient），
-            //   而且 chat() 收的是**完整 messages 数组**（openai 形态），不是字符串 + options。
-            //   原来那版是凭印象写的，一跑就 "does not provide an export named 'LLMClient'"。
-            const { LlmClient } = await import('../llm/client.mjs');
-            const cli = new LlmClient(c.llm);
-            const res = await cli.chat(msgs);
-            // chat() 回的是 { content } 或字符串 —— 两种都兜住
-            const text = typeof res === 'string' ? res : (res && (res.content || res.text)) || '';
-            return { content: text };
-          } };
-        } catch { return null; }
-      })() }
+      { llm: guardLlm }
     );
     // ★ 2026-11-07 加：模糊层不可用时**要说出来**。
     //   不说的后果：用户以为「审核过了」，其实只过了规则层 ——

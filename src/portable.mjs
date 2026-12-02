@@ -22,13 +22,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** 程序根（exe 解压处 / 安装目录）。 */
 export function programRoot() {
   const env = process.env.AGENT_SOUL_HOME;
   if (env && fs.existsSync(env)) return path.resolve(env);
-  // 本模块在 <root>/src/portable.mjs
-  return path.resolve(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  // 本模块在 <root>/src/portable.mjs；使用 fileURLToPath 正确解码含空格、中文与 UNC 路径
+  return path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 }
 
 /** 种子目录：程序里随包带的那份「怎么建」。 */

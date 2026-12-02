@@ -26,6 +26,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { acquireEchoWindowLock, releaseEchoWindowLock } from './echo-window-vectorize-lock.mjs';
+import { acquireMetaWriteLock, releaseMetaWriteLock } from '../db/meta-lock.mjs';
 
 /** 回执文件：状态台 / 排障都读它。★ 只写这一个文件，不碰别的。 */
 export function receiptFileOf(dataDir) {
@@ -73,14 +74,21 @@ export function createEchoLive(o) {
   let child = null;
   let running = false;
   let stopped = false;
+  let activeMetaLock = null;
+  const lockWaitMs = Number.isFinite(Number(opts.lockWaitMs)) ? Math.max(0, Number(opts.lockWaitMs)) : 3000;
   const stats = {
-    rounds: 0, imported: 0, unchanged: 0, failed: 0,
+    rounds: 0, imported: 0, unchanged: 0, failed: 0, lockSkipped: 0,
     lastCode: null, lastAt: null, lastMs: null, lastError: null,
     lastWords: null, lastGeneration: null, consecutiveFailures: 0,
     vectorRuns: 0, vectorFailures: 0, lastVector: null,
-    // 2026-11-27: second vector layer (sentence windows), its own counters.
-    // Same rule as vectors: failures here never change the sync ok/code.
     windowRuns: 0, windowFailures: 0, lastWindow: null,
+    readyNotifiedAt: null,
+  };
+  const releaseActiveMetaLock = () => {
+    if (activeMetaLock) {
+      try { releaseMetaWriteLock(activeMetaLock); } catch {}
+      activeMetaLock = null;
+    }
   };
 
   /**
@@ -248,11 +256,35 @@ export function createEchoLive(o) {
     }).catch(function () { graphBusy = false; });
   }
 
-  function runOnce(why) {
-    if (stopped) return Promise.resolve({ skipped: 'stopped' });
-    if (running) return Promise.resolve({ skipped: 'busy' });
-    if (!dbPath || !sourceRoot || !scriptPath) return Promise.resolve({ skipped: 'unconfigured' });
+  async function runOnce(why) {
+    if (stopped) return { skipped: 'stopped' };
+    if (running) return { skipped: 'busy' };
+    if (!dbPath || !sourceRoot || !scriptPath) return { skipped: 'unconfigured' };
     running = true;
+
+    // ★ 2026-12-02 加固：进入写库子进程前先拿跨进程 meta.sqlite 单写者锁，避免与 db-sync.mjs 撞出 SQLITE_BUSY。
+    let metaLock = null;
+    try {
+      metaLock = await acquireMetaWriteLock(dbPath, 'echo-live', { waitMs: lockWaitMs });
+    } catch (e) {
+      running = false;
+      log('[echo-live] 获取写锁异常（本轮跳过）：' + String((e && e.message) || e).slice(0, 160));
+      return { skipped: 'meta-lock-error', error: String((e && e.message) || e) };
+    }
+    if (!metaLock.ok) {
+      running = false;
+      stats.lockSkipped += 1;
+      const holder = metaLock.holder ? (metaLock.holder.owner + '#' + metaLock.holder.pid) : 'other';
+      log('[echo-live] meta.sqlite 写锁被 ' + holder + ' 占用，跳过本轮（避免 SQLITE_BUSY）');
+      return { skipped: 'meta-lock-busy', holder: metaLock.holder };
+    }
+    if (stopped) {
+      releaseMetaWriteLock(metaLock);
+      running = false;
+      return { skipped: 'stopped' };
+    }
+    activeMetaLock = metaLock;
+
     stats.rounds += 1;
     try { setPhase('echo-live'); } catch { /* ignore */ }
     const t0 = Date.now();
@@ -286,12 +318,6 @@ export function createEchoLive(o) {
           bytesRead: r.tail ? r.tail.bytesRead : null,
           appended: r.tail ? r.tail.appended : null,
           skippedUnchanged: r.tail ? r.tail.skippedUnchanged : null,
-          // ★★ 2026-11-22：**字段名不一致，把唯一能看懂的那句话吃掉了。**
-          //   回执（tools/echo-live-sync.mjs 的失败分支）写的是 `message`，
-          //   而这里读的是 `error` → 永远 null → 面板上只剩 `E_UNEXPECTED`。
-          //   ★ 症状：一个**看得懂的**真 bug（sid 含 ~ 被拒），显示成「未知」。
-          //   我因此先怀疑了配置、又怀疑了数据目录，绕了两圈才拿到原文。
-          //   判据：**兜底包装可以，但兜底不许把原始信息丢掉。**
           error: r.error || r.message || null,
           stage: r.stage || null,
         };
@@ -310,8 +336,7 @@ export function createEchoLive(o) {
         writeReceipt(rec);
         if (!rec.ok) log('[echo-live] ' + (rec.code || 'FAILED') + '（' + (rec.stage || '?') + '，' + ms + 'ms）：' + String(rec.error || '').slice(0, 200));
         else if (rec.code === 'IMPORTED') log('[echo-live] 第 ' + rec.generation + ' 代 · ' + rec.words + ' 词 · 读 ' + rec.bytesRead + 'B · ' + ms + 'ms');
-        // ★ 2026-11-20：同步成功且**确实进了新词**才补向量。
-        //   没配 vectorizeScriptPath 就跳过（不假装跑过）；UNCHANGED 也不用跑（没有新词）。
+        // ★ 2026-11-20：同步成功且确实进了新词才补向量；全程在同一个 meta.sqlite 写锁保护下完成再释放。
         if (rec.ok && rec.code === 'IMPORTED' && vectorizeScriptPath) {
           running = true; // 向量阶段仍算「在跑」：单飞判据必须覆盖整轮
           vectorize().then((v) => {
@@ -327,17 +352,28 @@ export function createEchoLive(o) {
             };
             if (!v.ok) log('[echo-live] 向量补跑失败（' + (v.code || '?') + '）：' + String(v.error || '').slice(0, 160));
             try { setPhase('running'); } catch { /* ignore */ }
-            // Keep the in-flight guard set until the sentence-window child closes.
-            // 回执照实带上向量这一步：同一份文件里，两件事各自有结论
             try { const cur = lastReceipt() || {}; cur.vector = stats.lastVector; writeReceipt(cur); } catch { /* ignore */ }
-            const finish = () => {
-              running = false;
-              try { const cur = lastReceipt() || {}; cur.vector = stats.lastVector; cur.window = stats.lastWindow; writeReceipt(cur); } catch { /* ignore */ }
-              resolve(Object.assign({}, rec, { vector: stats.lastVector, window: stats.lastWindow }));
+            const finishAll = () => {
+              runV4Sync().then((v4Res) => {
+                if (v4Res) {
+                  stats.lastV4 = v4Res;
+                  try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
+                  if (v4Res.ok && v4Res.code === 'IMPORTED') {
+                    log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
+                  }
+                }
+                running = false;
+                releaseActiveMetaLock();
+                if (graphPath && syncGraphOn && ((rec && rec.ok) || (v4Res && v4Res.ok))) scheduleGraphSync();
+                try { const cur = lastReceipt() || {}; cur.vector = stats.lastVector; cur.window = stats.lastWindow; writeReceipt(cur); } catch { /* ignore */ }
+                resolve(Object.assign({}, rec, { vector: stats.lastVector, window: stats.lastWindow }));
+              }).catch(() => {
+                running = false;
+                releaseActiveMetaLock();
+                resolve(Object.assign({}, rec, { vector: stats.lastVector, window: stats.lastWindow }));
+              });
             };
-            // 2026-11-27: run the sentence-window layer after long-text vectors.
-            // Separate counters, separate failure path; skip cleanly when unconfigured.
-            if (!windowVectorizeScriptPath) { finish(); return; }
+            if (!windowVectorizeScriptPath) { finishAll(); return; }
             windowize().then((w) => {
               stats.windowRuns += 1;
               if (!w.ok) stats.windowFailures += 1;
@@ -350,20 +386,30 @@ export function createEchoLive(o) {
               };
               if (!w.ok) log('[echo-live] window vector failed (' + (w.code || '?') + '): ' + String(w.error || '').slice(0, 160));
               try { setPhase('running'); } catch { /* ignore */ }
-              finish();
+              finishAll();
             });
           });
           return;
         }
-        resolve(rec);
+        // ★ 把 v4 会话容器（agy-*）也在写锁内同步完再释放写锁，之后异步补图（图库独立、主库只读）。
+        runV4Sync().then((v4Res) => {
+          if (v4Res) {
+            stats.lastV4 = v4Res;
+            try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
+            if (v4Res.ok && v4Res.code === 'IMPORTED') {
+              log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
+            }
+          }
+          releaseActiveMetaLock();
+          if (graphPath && syncGraphOn && ((rec && rec.ok) || (v4Res && v4Res.ok))) scheduleGraphSync();
+          resolve(rec);
+        }).catch(() => {
+          releaseActiveMetaLock();
+          resolve(rec);
+        });
       };
 
       try {
-        // ★★ 2026-11-17：**回执走文件，不走 stdout**。
-        //   实测：回执随会话数增长（1,609 个文件的游标约 200KB+），走管道会与
-        //   ExperimentalWarning 混在一起、还可能被截断，结果一次成功的同步被记成
-        //   「EXIT_0 失败」（库事实是 gen4 → gen6 都推进了）。
-        //   ★ 判据：**成功与否不该依赖解析一个可能被截断的文本流**。
         child = spawn(nodePath, [scriptPath, '--db', dbPath, '--source-root', sourceRoot, '--json', '--receipt-file', receiptPath], {
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -374,22 +420,15 @@ export function createEchoLive(o) {
         return;
       }
 
-      // ★★ 2026-11-17（真 bug）：**回执比 64KB 大**。
-      //   回执里的 cursor.files 是每个会话文件的 mtime:size 游标，本机 1,609 个会话
-      //   约 200KB+ —— 而这里原来只留最后 64KB，于是 JSON 的**开头被切掉**，
-      //   解析恒失败，一次成功的同步被记成 EXIT_0 失败（库其实已从 gen4 推到 gen6）。
-      //   ★ 判据：捕获上限必须大于「最坏情况的回执」，不是「差不多够了」。
       child.stdout.on('data', (d) => { out = (out + d.toString('utf8')).slice(-1048576); });
       child.stderr.on('data', (d) => { err = (err + d.toString('utf8')).slice(-4096); });
       child.on('error', (e) => finish({ ok: false, code: 'CHILD_ERROR', error: String((e && e.message) || e) }));
       child.on('close', (code) => {
-        // 先读回执文件（确定性），再退回解析 stdout（兜底）
         let parsed = null;
         try { if (receiptPath && fs.existsSync(receiptPath)) parsed = JSON.parse(fs.readFileSync(receiptPath, 'utf8')); } catch { parsed = null; }
         if (!parsed) parsed = lastJsonLine(out);
         if (parsed && parsed.ok === false) return finish(parsed);
         if (code !== 0 || !parsed) {
-          // ★ 失败也要说清是哪一步：子进程 stderr 里那行 JSON 带 stage（它自己标的）
           const e = lastJsonLine(err);
           return finish({
             ok: false,
@@ -399,17 +438,6 @@ export function createEchoLive(o) {
           });
         }
         finish(parsed);
-        // ★ 2026-12-02：把 v4 会话容器（agy-*）一并增量同步进 meta.sqlite，再统一补图。
-        runV4Sync().then((v4Res) => {
-          if (v4Res) {
-            stats.lastV4 = v4Res;
-            try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
-            if (v4Res.ok && v4Res.code === 'IMPORTED') {
-              log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
-            }
-          }
-          if (graphPath && syncGraphOn && ((parsed && parsed.ok) || (v4Res && v4Res.ok))) scheduleGraphSync();
-        });
       });
     });
   }
@@ -424,11 +452,28 @@ export function createEchoLive(o) {
     return { started: true, intervalSec, dbPath, sourceRoot };
   }
 
+  /**
+   * 供 index-autosync 首次建库完成后回调：重新评估就绪状态，若未启动则尝试启动或触发一轮。
+   */
+  function reevaluateReady(why = 'index-db-built') {
+    if (stopped) return { ok: false, reason: 'stopped' };
+    stats.readyNotifiedAt = new Date().toISOString();
+    const dbReady = Boolean(dbPath && fs.existsSync(dbPath));
+    if (!dbReady) return { ok: false, reason: 'db-missing' };
+    if (!timer) start();
+    if (!running && opts.triggerOnReady !== false) {
+      Promise.resolve(runOnce(why)).catch(() => {});
+      return { ok: true, triggered: true, dbReady: true };
+    }
+    return { ok: true, triggered: false, dbReady: true };
+  }
+
   function stop(reason) {
     stopped = true;
     if (timer) { clearInterval(timer); timer = null; }
     if (child) { try { child.kill(); } catch { /* 杀不掉就算了，它会自己退 */ } child = null; }
     running = false;
+    releaseActiveMetaLock();
     return { stopped: true, why: reason || 'stop' };
   }
 
@@ -443,5 +488,5 @@ export function createEchoLive(o) {
     };
   }
 
-  return { start, stop, runOnce, view, receiptFile };
+  return { start, stop, runOnce, reevaluateReady, view, receiptFile };
 }

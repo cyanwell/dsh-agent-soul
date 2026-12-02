@@ -11,6 +11,67 @@
 
 export const SILENCE = '[沉默]'
 
+const THINKING_TAGS = 'thinking|思考|reasoning|analysis|summary'
+const MACHINE_SUMMARY_TAGS = 'compacted-summary|checkpoint'
+const MACHINE_SUMMARY_PREFIX_RE = /^(?:<!--\s*compacted-summary\b[\s\S]*?-->\s*|\[compacted-summary\]|【compacted-summary】|【会话压缩摘要】|\[checkpoint\]|===\s*COMPACTED SUMMARY\s*===|This session is being continued from a previous conversation\b|Conversation compacted\b|Context checkpoint\s*:)/i
+
+/**
+ * 剥离模型泄漏的推理/分析标签与机器内部摘要（compacted-summary / checkpoint），
+ * 同时保护 Markdown 代码块（```...```）内的原样内容和普通中文正文。
+ *
+ * 覆盖三种标签形态：
+ *   ① 成对标签（含跨行、非贪婪）
+ *   ② 只剩闭合标签（开标签被上游截断时，闭合标签前全都是推理）
+ *   ③ 只有开标签（未闭合的半截推理，开标签后全都是推理）
+ */
+export function stripThinking(text) {
+  let s = String(text || '')
+  if (!s) return ''
+
+  // 先把成对 fenced code blocks 暂时占位，避免误伤代码块里的示例代码标签；
+  // 若整个代码块位于外部 <thinking>...</thinking> 内部，占位符会随外部标签一并被剥掉。
+  const codeBlocks = []
+  s = s.replace(/```[\s\S]*?```/g, (m) => {
+    const idx = codeBlocks.length
+    codeBlocks.push(m)
+    return `\uE000CODEBLOCK_${idx}\uE001`
+  })
+
+  // ① 成对标签（含思维标签与机器摘要标签，跨行非贪婪）
+  const pairedRe = new RegExp(`<(?:${THINKING_TAGS}|${MACHINE_SUMMARY_TAGS})(?:\\s[^>]*)?>[\\s\\S]*?<\\/(?:${THINKING_TAGS}|${MACHINE_SUMMARY_TAGS})\\s*>`, 'gi')
+  // 按同标签名精确配对（防止 <thinking>...<\/summary> 跨标签误吞）
+  const exactPairedRe = new RegExp(`<(${THINKING_TAGS}|${MACHINE_SUMMARY_TAGS})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi')
+  let prev
+  do {
+    prev = s
+    s = s.replace(exactPairedRe, '')
+  } while (s !== prev)
+
+  // ② 只剩闭合标签：前面都是被截断的推理/摘要
+  const closeOnlyRe = new RegExp(`^[\\s\\S]*?<\\/(?:${THINKING_TAGS}|${MACHINE_SUMMARY_TAGS})\\s*>`, 'i')
+  while (closeOnlyRe.test(s)) {
+    s = s.replace(closeOnlyRe, '')
+  }
+
+  // ③ 只有开标签：后面都是未写完的推理/摘要
+  const openOnlyRe = new RegExp(`<(?:${THINKING_TAGS}|${MACHINE_SUMMARY_TAGS})(?:\\s[^>]*)?>[\\s\\S]*$`, 'i')
+  s = s.replace(openOnlyRe, '')
+
+  // 兜底：同组标签交叉残留（仅当真存在异名闭合时才处理，不影响正常文本）
+  if (pairedRe.test(s)) s = s.replace(pairedRe, '')
+
+  // 过滤机器内部压缩摘要 / checkpoint 整段或带标记的前缀块（保护普通聊天中提到这些词的句子）
+  const trimmed = s.trim()
+  if (MACHINE_SUMMARY_PREFIX_RE.test(trimmed)) {
+    // 若仅是 HTML 注释头后面跟着机器摘要或整段就是 checkpoint 续接文本，直接剥除整段
+    s = ''
+  }
+
+  // 还原受保护的代码块
+  s = s.replace(/\uE000CODEBLOCK_(\d+)\uE001/g, (_, i) => codeBlocks[Number(i)] ?? '')
+  return s.trim()
+}
+
 /** 去掉 Markdown 痕迹，保留文字本身。 */
 export function stripMarkdown(text) {
   return String(text || '')
@@ -40,7 +101,7 @@ export function isSilence(text) {
  * @returns {{silent: boolean, items: Array<{kind:'text'|'voice'|'sticker'|'image', value:string, replyTo?:string}>}}
  */
 export function parseReply(text) {
-  const raw = String(text || '').trim()
+  const raw = stripThinking(String(text || '')).trim()
   if (isSilence(raw)) return { silent: true, items: [] }
   const items = []
   let replyTo = '' // 等着挂到下一条气泡上的「引用回复」编号
@@ -128,7 +189,7 @@ export function splitLines(text) {
 }
 
 function pushText(items, s) {
-  const t = stripMarkdown(String(s || '').replace(/<\/?reply[^>]*>/g, '')) // 写坏的引用标签直接去掉
+  const t = stripMarkdown(stripThinking(String(s || '')).replace(/<\/?reply[^>]*>/g, '')) // 写坏的引用标签与残留思考标签直接去掉
   if (!t || isSilence(t)) return
   for (const line of splitLines(t)) if (!isSilence(line)) items.push({ kind: 'text', value: line })
 }

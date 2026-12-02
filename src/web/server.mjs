@@ -37,6 +37,10 @@ import { watermarkOf } from '../organs/context.mjs';
 import { diagnose as diag } from '../organs/diagnose.mjs';
 import { SoulIndex } from '../organs/soul-scan.mjs';
 import { createAuth, needsAuth } from './auth.mjs';
+import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-guard.mjs';
+import { shouldRedirectToSetup } from './setup.mjs';
+import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
+import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
 //   判据和显示分家，就会各漂各的（「两把尺子」这个坑本项目付过一次代价）。
 import { degradationCard, DEFAULT as DEGRADATION_DEFAULT } from '../organs/degradation.mjs';
@@ -210,6 +214,9 @@ const CFG_GROUPS = [
       { key: 'llm.baseUrl', label: '接口地址', type: 'string', restart: true, allowNull: true,
         pattern: /^https?:\/\/[^\s]+$/i, patternMessage: '要是一个 http(s):// 开头的地址',
         note: '模型请求发往哪里。**留空 = 用该协议的官方默认地址**（openai → https://api.deepseek.com，anthropic → https://api.deepseek.com/anthropic）。不带 /chat/completions，也不带 /v1/messages。' },
+      { key: 'llm.authStyle', label: '鉴权头风格', type: 'string', restart: true, allowNull: true,
+        pattern: /^(|auto|x-api-key|bearer|both)$/i, patternMessage: '只能留空（按协议默认）或填 x-api-key / bearer / both',
+        note: 'Anthropic 协议默认发 x-api-key（避免严格网关 401）；OpenAI 默认 bearer；特殊中转才需要 both。' },
       { key: 'llm.apiKey', label: 'API Key', type: 'secret', restart: true,
         note: '调用模型的凭据。★ 只显示「有没有配」，不回显内容，连长度都不给。★ 若下面配了 dpapi 引用，在这里提交会直接写进 DPAPI，config.json 里一个字都不落。' },
       { key: 'llm.apiKeyRef', label: '秘密引用', type: 'string', restart: true, allowNull: true,
@@ -253,6 +260,8 @@ const CFG_GROUPS = [
         note: '会话静默多久记一条事件。实际检查间隔是它的一半。' },
       { key: 'events.session', label: '挂在哪个会话', type: 'string', allowNull: true, restart: true,
         note: '事件写进哪个会话；留空 = 不指定。' },
+      { key: 'events.reply.tailFrames', label: '回复读取尾帧数', type: 'int', min: 50, max: 20000, unit: 'frames', restart: true,
+        note: '事件回复读取器从 bridge 每次只拉最近 N 帧（默认 1000），避免拉取 8000 帧导致整文件解压卡顿。' },
     ],
   },
   {
@@ -297,6 +306,20 @@ const CFG_GROUPS = [
           + '绝不新建 autonomy 容器。填的话要填宿主回执里会回的那个会话 id（DSH 的 agent.id，通常带 session- 前缀，要逐字一致）。' },
       { key: 'autonomy.pushToHost', label: '推给宿主', type: 'bool', restart: true,
         note: '关 = 连宿主都不投（现在也没有「自己跑」这条退路）。这是一个明确决定，不是故障。' },
+      { key: 'autonomy.hostMutationPolicy', label: '跨宿主安全边界', type: 'string', restart: true,
+        pattern: /^read-only-proposal$/, patternMessage: '安全红线已锁定为 read-only-proposal（禁止无人值守修改或重启外部宿主）',
+        note: '硬安全边界：仅允许只读诊断与生成人工审批补丁提案，禁止无人值守自动改动外部宿主代码或重启外部宿主。' },
+    ],
+  },
+  {
+    id: 'aurabot', name: '内置 Aurabot Native',
+    note: '完整内置的 QQ / OneBot 社交子系统。关闭不影响核心记忆、换气与多宿主服务。',
+    fields: [
+      { key: 'aurabot.enabled', label: '启用内置 Aurabot', type: 'bool', restart: true,
+        note: '默认开启（true）；设为 false 可关闭内置 Aurabot，且自动解除事件层投递拦截。' },
+      { key: 'aurabot.runtime', label: '运行模式', type: 'string', restart: true,
+        pattern: /^(native|bridge)$/i, patternMessage: '只能是 native 或 bridge',
+        note: 'native = v4 原生全权闭环（推荐）；bridge = 通过控制通道借用 DSH 桥接服务。' },
     ],
   },
   {
@@ -741,7 +764,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null }) {
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -823,11 +846,19 @@ const PAGE_INJECT = (() => {
 
 
   const server = http.createServer(async (req, res) => {
+    const actualPort = (server.address() && server.address().port) || config.port;
+    const allowedHosts = Array.isArray(config.web && config.web.allowedHosts) ? config.web.allowedHosts : [];
+    if (!hostAllowed(req.headers && req.headers.host, { port: actualPort, includeLan: config.host === '0.0.0.0', extra: allowedHosts })) {
+      rejectHost(res);
+      return;
+    }
     // MCP over HTTP 先试（它认 /mcp，其余交回下面）
     if (mcpHandler) {
       try { if (await mcpHandler(req, res)) return; } catch { /* 落到 UI 路由 */ }
     }
-    const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+    let url;
+    try { url = new URL(req.url, 'http://localhost'); }
+    catch { return json(res, 400, { ok: false, error: '非法请求路径' }); }
     const p = url.pathname;
 
     // ★★ 2026-11-11（批二收尾）：**写/执行的接口先过锁**，再进任何路由。
@@ -878,7 +909,11 @@ const PAGE_INJECT = (() => {
       //   判据：**v4 的正面是它自己那个 LLM 的对话界面；监控台是后台，不该挡在门口。**
       //   所以 / 给对话（shell.html，纯 /api/turn，不碰会话索引），dashboard 挪到 /dashboard。
       if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
-        /* ★ 2026-11-13（开发者定）：首页 = 星系。
+        if (!config.__managedTemp && url.searchParams.get('skipSetup') !== '1' && fs.existsSync(path.join(HERE, 'setup.html')) && shouldRedirectToSetup({ dataDir: config.dataDir, store })) {
+          res.writeHead(302, { Location: '/setup' });
+          return res.end();
+        }
+        /* ★ 2026-11-13（开发者定）：首页 = 星系（一镜到底双舞台：星系 / 可全动 Live2D）。
            11-11 那条「首页给对话」的判据仍然成立（对话是正面、监控台是后台），
            但星系不是监控台 —— 它是「这个我在哪儿、什么状态」的第一眼。
            骨架先渲染（canvas + 加载态），数据后到，不阻塞首屏。 */
@@ -940,8 +975,8 @@ try {
         return res.end(html);
       }
       if (req.method === 'GET' && p === '/chat') {
-        const html = fs.readFileSync(path.join(HERE, 'shell.html'));
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        const html = injectPage(fs.readFileSync(path.join(HERE, 'shell.html'), 'utf8'), PAGE_INJECT);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
         return res.end(html);
       }
       // ★ 参数 / 设置 / 器官三页：同一个壳，三块面板。
@@ -1004,76 +1039,29 @@ const PAGE_OF = {
   //   ★ 教训：写「实测不存在」时把命令和输出一起留下 —— 否则后来的人没法复核那句话。
   //   旧的 aurabot.html（自包含只读仪表盘）仍在磁盘上，手敲 /aurabot.html 还能看。
   '/aurabot': 'aurabot-panel.html',
-        // ★ 2026-11-13：echo 体检页（v3 的 dsh-soul-echo 在 v4 的对应物）
         '/echo': 'echo.html',
-        // ★ 2026-11-13：台账面板（v3 的 lead-waker 面板在 v4 的对应物）
         '/waker': 'waker.html',
-        // ★ 2026-11-13：星系重构的调试页（悬臂=层 / 相机跟踪 / 面板跟随星云）
-        '/galaxy': 'galaxy-lab.html',
-        '/_bloomtest': '_bloomtest.html', '/_t3d': '_t3d.html',
+        '/vital': 'vital.html',
+        '/events': 'events.html',
+        '/setup': 'setup.html',
+        '/pairing': 'pairing.html',
+        '/ask': 'ask.html',
+        '/status': 'status.html',
       };
-      // ★ 2026-11-13：/dashboard 与 /lumen → /（两者都并入星系，旧地址永久重定向）
-      //   /dashboard 的读数已搬进核球面板，/lumen 的星系就是首页本身。
-      if (req.method === 'GET' && (p === '/dashboard' || p === '/dashboard.html' || p === '/lumen' || p === '/lumen.html')) {
+      // 单跳 302 兼容旧书签（不再产生多跳链）
+      if (req.method === 'GET' && (p === '/dashboard' || p === '/dashboard.html' || p === '/lumen' || p === '/lumen.html' || p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
         res.writeHead(302, { Location: '/' });
         return res.end();
       }
-      // ★ 2026-11-13：/sphere → /（状态球早已并入星系）
-  if (req.method === 'GET' && (p === '/sphere' || p === '/sphere.html')) {
-    res.writeHead(302, { Location: '/lumen' });
-    return res.end();
-  }
-  // ★ 2026-11-13：/params → /settings（合并后的旧地址，永久重定向）
-  if (req.method === 'GET' && (p === '/params' || p === '/params.html')) {
-    res.writeHead(302, { Location: '/settings' });
-    return res.end();
-  }
-  if (req.method === 'GET' && PAGE_OF[p]) {
+      if (req.method === 'GET' && (p === '/params' || p === '/params.html')) {
+        res.writeHead(302, { Location: '/settings' });
+        return res.end();
+      }
+      if (req.method === 'GET' && PAGE_OF[p]) {
         const name = PAGE_OF[p];
         const f = path.join(HERE, name);
         if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/' + name });
-        // ★ 2026-11-22：**这里原来没有注入** —— 所有走 PAGE_OF 的页面都拿不到 token。
         const html = injectPage(fs.readFileSync(f, 'utf8'), PAGE_INJECT);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
-      }
-
-      // ★ 2026-11-11 新增：/ask —— 回答 v4 问你的问题。
-      //   为什么单独一页：它不是「看数据」，是「做一个动作」（是 / 否）。
-      //   塞进 dashboard 会让那页同时承担「看」和「答」两种节奏。
-      // ★ 2026-11-11：状态球（3D 状态演示）。纯 CSS 3D，零依赖，拖动可转。
-      if (req.method === 'GET' && p === '/sphere') {
-        const f = path.join(HERE, 'sphere.html');
-        if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/sphere.html' });
-        const html = fs.readFileSync(f, 'utf8');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
-      }
-      if (req.method === 'GET' && p === '/ask') {
-        const f = path.join(HERE, 'ask.html');
-        if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/ask.html' });
-        const html = fs.readFileSync(f, 'utf8');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
-      }
-
-      // ★ 2026-11-09 新增：状态台（三水位 + 六层）。
-      //   单独一段，**不动上面那张共用的路由表** —— 往一个共用条件里加路径，
-      //   等于同时动六个页面的行为；这一页是纯新增，就该走纯新增的门。
-      if (req.method === 'GET' && p === '/status') {
-        const f = path.join(HERE, 'status.html');
-        if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/status.html' });
-        const html = fs.readFileSync(f, 'utf8');
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
-      }
-
-      // ★ 2026-11-11 新增：极光腔（3D 六层运行状态）。与 /status、/sphere 并存 ——
-      //   旧页不删（它是走弯路的证据），新页走新门，验收过了再切。
-      if (req.method === 'GET' && (p === '/lumen' || p === '/lumen.html')) {
-        const f = path.join(HERE, 'lumen.html');
-        if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/lumen.html' });
-        const html = fs.readFileSync(f, 'utf8');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
         return res.end(html);
       }
@@ -1100,6 +1088,19 @@ const PAGE_OF = {
       //   八页都靠 <link href='/aurora.css'> 与 <script src='/aurora.js'> 引用它们，
       //   所以这两个路径必须有人应答 —— 否则页面拿到 404，整页退回无样式。
       //   只放行这两个文件名（白名单，不做通用静态目录）：少一个可遍历的面。
+      if (req.method === 'GET' && p.startsWith('/shared/') && /.(css|js)$/i.test(p) && p.indexOf('..') < 0) {
+        const rel = p.slice('/shared/'.length);
+        const f = path.join(HERE, 'shared', rel);
+        if (!fs.existsSync(f) || !fs.statSync(f).isFile()) return json(res, 404, { error: '静态文件缺失：src/web/shared/' + rel });
+        const buf = fs.readFileSync(f);
+        res.writeHead(200, {
+          'Content-Type': rel.endsWith('.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-cache',
+        });
+        return res.end(buf);
+      }
+
       if (req.method === 'GET' && (p === '/aurora.css' || p === '/aurora.js')) {
         const name = p.slice(1);
         const f = path.join(HERE, name);
@@ -1261,6 +1262,7 @@ const PAGE_OF = {
             restart: '填完要重启才生效（key 是启动时读的）',
           },
           model: config.llm.model,
+          kernel: kernel && typeof kernel.status === 'function' ? kernel.status() : null,
           tools: tools.tools.size,
           persona: pr ? { used: pr.used, budget: pr.budget, dropped: pr.dropped } : null,
           events: { rules: sched ? sched.rules.length : 0, ticks: sched ? sched.stats().ticks : 0 },
@@ -1282,9 +1284,9 @@ const PAGE_OF = {
                   // —— 旧字段（1.0.4 之前就有的，一个都不许少）——
                   id: h.id, host: h.host, caps: h.caps, stubs: h.stubs, connectedAt: h.connectedAt,
                   // —— 新增：meta 与排障字段 ——
-                  transport: h.transport, meta: h.meta, state: h.state,
+                  transport: h.transport, meta: h.meta, state: h.state, capabilities: h.capabilities,
                   lastError: h.lastError, lastErrorAt: h.lastErrorAt,
-                  calls: h.calls, failures: h.failures,
+                  calls: h.calls, failures: h.failures, failureRate: h.failureRate,
                 })),
               };
             } catch (e) { return { enabled: true, error: String(e && e.message || e) }; }
@@ -1420,8 +1422,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return json(res, 200, Object.assign({ ok: true }, echoLive.view()));
       }
 
-      // —— 器官状态（六张卡，看不见的东西要看得见） ——
+      // —— 器官状态（六张卡，2 秒单飞行缓存 + 并行 Rust 异步扫描，彻底消除 12000ms 超时） ——
+      if (!globalThis.__organsCache) globalThis.__organsCache = { at: 0, payload: null, inflight: null };
       if (p === '/api/organs' && req.method === 'GET') {
+        const freshOrgans = url.searchParams.get('fresh') === '1';
+        const oc = globalThis.__organsCache;
+        if (!freshOrgans && oc.payload && Date.now() - oc.at < 2000) {
+          return json(res, 200, oc.payload);
+        }
+        if (!freshOrgans && oc.inflight) {
+          return json(res, 200, await oc.inflight);
+        }
+        const computeOrgans = async () => {
         const out = [];
         const safe = (f) => { try { return f(); } catch (e) { return { error: String(e && e.message || e) }; } };
 
@@ -1470,15 +1482,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return { name: '人格占比', key: 'watermark', value: pct + '%', note: (pr ? pr.used : 0) + 'B / 预算 ' + (pr ? pr.budget : 0) + 'B（字节 ÷ 字节）' + (pr && pr.dropped && pr.dropped.length ? '（丢 ' + pr.dropped.length + ' 项）' : ''), level: wm ? wm.level : 'ok' };
         }));
 
-        // ⑤ 书房扫描（优先 Rust 内核缓存读）
-        let kernelSoul = null;
-        if ((!soulIdx || !soulIdx.stats().files) && kernel && kernel.isReady && kernel.isReady()) {
-          const own = config.soul && config.soul.root;
-          const root = own || devPathOr('soulRoot', null);
-          if (root) {
-            kernelSoul = await kernel.soulScan({ root, ttl: (config.soul && config.soul.ttl) || 5000 }, 2000).catch(() => null);
-          }
-        }
+        // ⑤⑦ 并行调用 Rust 内核的书房扫描 + 换气诊断（单次限时 1500ms，不串联阻塞）
+        const ownSoulRoot = (config.soul && config.soul.root) || devPathOr('soulRoot', null);
+        const needKernelSoul = (!soulIdx || !soulIdx.stats().files) && ownSoulRoot && kernel && kernel.isReady && kernel.isReady();
+        const needKernelDiag = kernel && kernel.isReady && kernel.isReady();
+        const [kernelSoul, kernelDiag] = await Promise.all([
+          needKernelSoul ? kernel.soulScan({ root: ownSoulRoot, ttl: (config.soul && config.soul.ttl) || 5000 }, 1500).catch(() => null) : Promise.resolve(null),
+          needKernelDiag ? kernel.diagnose({ cached: true, limit: 30 }, 1500).catch(() => null) : Promise.resolve(null),
+        ]);
         out.push(safe(() => {
           const own = config.soul && config.soul.root;
           const root = own || devPathOr('soulRoot', null);
@@ -1521,11 +1532,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return card;
         }));
 
-        // ⑦ 换气诊断 —— ★ 优先走 Rust 内核非阻塞异步扫描；绝不让同步 store.load(347MB) 卡死 /api/organs 12000ms。
-        let kernelDiag = null;
-        if (kernel && kernel.isReady && kernel.isReady()) {
-          kernelDiag = await kernel.diagnose({ cached: true, limit: 30 }, 2500).catch(() => null);
-        }
+        // ⑦ 换气诊断 —— 已与 ⑤ 并行完成 Rust 内核非阻塞异步扫描
         out.push(safe(() => {
           if (kernelDiag && kernelDiag.ok) {
             if (kernelDiag.pending) {
@@ -1585,7 +1592,12 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           };
         }));
 
-        return json(res, 200, { at: new Date().toISOString(), organs: out });
+        return { at: new Date().toISOString(), organs: out };
+        };
+        oc.inflight = computeOrgans()
+          .then((payload) => { globalThis.__organsCache = { at: Date.now(), payload, inflight: null }; return payload; })
+          .catch((e) => { oc.inflight = null; throw e; });
+        return json(res, 200, await oc.inflight);
       }
 
       // —— 健康 ——
@@ -1810,13 +1822,33 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       //     · pid 不在 → 无法证明身份，壳同样不许认（契约是必填，不是可选）。
       //   ★ 这里只加字段，不动任何业务逻辑 —— health 的其余读者
       //     （mcp-proxy 的「像不像 agent-soul」探测、面板 health）只增不减，全部不受影响。
+      if (p === '/api/aurabot/status' && req.method === 'GET') {
+        const st = typeof aurabotStatus === 'function' ? aurabotStatus() : { builtin: true, state: 'unknown', ready: false };
+        return json(res, 200, { ok: true, ...st });
+      }
+      if (p === '/api/harnesses' && req.method === 'GET') {
+        return json(res, 200, getHarnessesOverview({ controlHub: control, config, port: actualPort, host: config.host }));
+      }
+      if (isAvatarsPath(p)) {
+        await handleAvatarsApi(req, res, p, { dataDir: config.dataDir });
+        return;
+      }
       if (p === '/api/health') {
         const refDesc = describeApiKeyRef(config.llm.apiKeyRef);
+        const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
+        const fastSessions = (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0)
+          ? kStat.sessions
+          : (store.listCache ? store.listCache.length : store.list().length);
+        let appVer = '';
+        try { appVer = JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || ''; } catch {}
         return json(res, 200, {
           ok: true,
           service: 'agent-soul-core',
+          version: appVer || null,
           pid: process.pid,
           port: config.port,
+          kernel: kStat,
+          aurabot: typeof aurabotStatus === 'function' ? aurabotStatus() : null,
           llmReady: loop.llm.ready(),
           ...llmUsability(loop.llm),
           model: config.llm.model,
@@ -1834,7 +1866,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           apiKeyRefKind: refDesc.kind,
           apiKeyRefValid: refDesc.valid,
           tools: [...tools.tools.keys()],
-          sessions: store.list().length,
+          sessions: fastSessions,
       // ★★★ 2026-11-21：把「无宿主」与「有宿主但无会话」分开（用户报告 #1 的建议 2）。
       //
       //   报告的痛点原话：sessions=0 无法区分三种情况 ——
@@ -2049,6 +2081,20 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
+        // 跨字段阈值校验：watchAt 必须严格小于 interveneAt
+        const effWatch = clean['organs.degradation.watchAt'] !== undefined
+          ? clean['organs.degradation.watchAt']
+          : (getIn(before.data || {}, 'organs.degradation.watchAt') ?? getIn(DEFAULTS, 'organs.degradation.watchAt'));
+        const effIntervene = clean['organs.degradation.interveneAt'] !== undefined
+          ? clean['organs.degradation.interveneAt']
+          : (getIn(before.data || {}, 'organs.degradation.interveneAt') ?? getIn(DEFAULTS, 'organs.degradation.interveneAt'));
+        if (Number.isFinite(Number(effWatch)) && Number.isFinite(Number(effIntervene)) && Number(effWatch) >= Number(effIntervene)) {
+          return json(res, 400, {
+            ok: false, written: false, tookMs: Date.now() - t0,
+            errors: [{ field: 'organs.degradation.watchAt', message: '观察档分数（' + effWatch + '）必须严格小于干预档分数（' + effIntervene + '）' }],
+          });
+        }
+
         // ★ 必须拷贝。直接改 before.data 会让下面「改前 → 改后」的对照两头都变成新值 ——
         //   第一版就是这么错的：界面显示「90 → 90」，看着像没改过。
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
@@ -2166,16 +2212,29 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return json(res, 200, { session: h });
       }
 
-      // —— 读会话帧 ——
+      // —— 读会话帧（支持 ?tail=200 高速尾读，优先走 Rust 内核或轻量尾读，不把 347MB 整文件载入 V8 堆） ——
       const mFrames = p.match(/^\/api\/session\/([\w-]+)\/frames$/);
       if (mFrames && req.method === 'GET') {
+        const tailParam = url.searchParams.get('tail') || url.searchParams.get('limit');
+        const wantTail = tailParam ? Math.max(1, Math.min(2000, Number(tailParam) || 200)) : 0;
+        if (wantTail > 0) {
+          if (kernel && kernel.isReady && kernel.isReady() && typeof kernel.readRecentFrames === 'function') {
+            const kr = await kernel.readRecentFrames(mFrames[1], { limit: wantTail, tail: true, timeoutMs: 2500 }).catch(() => null);
+            if (kr && kr.ok && Array.isArray(kr.frames)) {
+              return json(res, 200, { header: kr.header || null, frames: kr.frames, tail: wantTail, engine: 'rust' });
+            }
+          }
+          const tf = typeof store.tailFrames === 'function' ? store.tailFrames(mFrames[1], wantTail) : null;
+          if (!tf) return json(res, 404, { error: '会话不存在' });
+          return json(res, 200, { header: tf.header, frames: tf.frames, tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
+        }
         const s = store.load(mFrames[1]);
         if (!s) return json(res, 404, { error: '会话不存在' });
         return json(res, 200, { header: s.header, frames: s.frames });
       }
 
-      // —— 检索 ——
-      if (p === '/api/search' && req.method === 'GET') {
+      // —— 会话全文检索（独立路径 /api/sessions/search 及 /api/search?scope=sessions，直通 Rust 2-gram 引擎） ——
+      if ((p === '/api/sessions/search' || p === '/api/search') && req.method === 'GET') {
         const q = url.searchParams.get('q') || '';
         const sid = url.searchParams.get('session');
         if (!q) return json(res, 200, { hits: [] });
@@ -2202,8 +2261,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     //     分开的理由很实际：页面每 5 秒轮一次 overview，等于每 5 秒把索引震一遍。
     if (p === '/api/vitals' && req.method === 'GET') {
       const mem = process.memoryUsage();
+      const kStat = kernel && typeof kernel.status === 'function' ? kernel.status() : null;
       let sessions = 0;
-      try { sessions = store.list().length; } catch { sessions = 0; }
+      try {
+        if (kStat && kStat.ready && Number.isFinite(kStat.sessions) && kStat.sessions > 0) sessions = kStat.sessions;
+        else if (store.listCache) sessions = store.listCache.length;
+        else sessions = store.list().length;
+      } catch { sessions = 0; }
       let openQ = 0;
       try { const st = globalThis.__questionStore; if (st && st.digestAll) openQ = st.digestAll({ answeredLimit: 0 }).open.length; } catch { openQ = 0; }
       let sync = null;
@@ -2220,6 +2284,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         ok: true, at: new Date().toISOString(),
         uptimeSec: Math.round(process.uptime()),
         memMB: Math.round(mem.rss / 1048576), heapMB: Math.round(mem.heapUsed / 1048576),
+        kernelRssMB: (kStat && kStat.ready && Number.isFinite(kStat.rssMb)) ? kStat.rssMb : null,
+        kernelReady: Boolean(kStat && kStat.ready),
         sessions, openQuestions: openQ, sync,
         persona: pv ? { chars: pv.personaChars, budget: pv.personaBudget } : null,
         context: pv ? (pv.context || null) : null,
@@ -2488,8 +2554,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
   // ★ 路径 /control：和 /mcp、UI 同一个端口（一个进程两个职责那套的延续）。
   if (control) {
     server.on('upgrade', (req, socket, head) => {
+      const actualPort = (server.address() && server.address().port) || config.port;
+      const allowedHosts = Array.isArray(config.web && config.web.allowedHosts) ? config.web.allowedHosts : [];
+      const guardOpts = { port: actualPort, includeLan: config.host === '0.0.0.0', extra: allowedHosts };
+      if (!hostAllowed(req.headers && req.headers.host, guardOpts) || (req.headers && req.headers.origin && !originAllowed(req.headers.origin, guardOpts))) {
+        rejectUpgrade(socket);
+        return;
+      }
       let p2;
-      try { p2 = new URL(req.url, 'http://x').pathname; } catch { p2 = ''; }
+      try { p2 = new URL(req.url, 'http://localhost').pathname; } catch { p2 = ''; }
       if (p2 !== '/control') { try { socket.destroy(); } catch {} return; }
       try {
         const conn = wsAccept(req, socket);

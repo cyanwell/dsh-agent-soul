@@ -1,137 +1,941 @@
-<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>agent-soul · echo 体检</title>
-<meta name='viewport' content='width=device-width,initial-scale=1'>
-<link rel='stylesheet' href='/aurora.css'>
-<script src='/aurora.js' defer></script>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · ECHO 记忆中枢</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
 <style>
-/* ★ 2026-11-13：这一页照 v3 的 dsh-soul-echo 面板做（15 项体检）。
-   逻辑不搬 —— echo-doctor.mjs 是命令行与面板共用的同一份，v4 只做壳。 */
-:root{
-  --bg:var(--as-bg);
-  --panel:linear-gradient(148deg,var(--as-glass-m1),var(--as-glass-m2));
-  --line:var(--as-edge-2);
-  --ink:var(--as-ink); --dim:var(--as-dim); --dim2:var(--as-dim2);
-  --ok:var(--as-green); --warn:var(--as-amber); --err:var(--as-red);
-}
-*{box-sizing:border-box;margin:0;padding:0}
-html{background:var(--as-bg)}
-body{background:transparent;color:var(--ink);font-family:'Microsoft YaHei','PingFang SC',sans-serif;
-  font-size:13.5px;line-height:1.7;display:grid;grid-template-columns:176px 1fr;min-height:100vh}
-nav{background:var(--panel);border-right:1px solid var(--line);padding:20px 0;display:flex;flex-direction:column}
-nav .brand{padding:0 16px 22px;font-family:'Lanxi-超粗黑',sans-serif;font-size:15px;letter-spacing:.04em}
-nav .brand i{font-style:normal;color:var(--warn)}
-nav .brand em{display:block;font-style:normal;font-size:9.5px;color:var(--dim);letter-spacing:.18em;margin-top:4px}
-nav a{display:flex;align-items:center;gap:8px;padding:9px 16px;color:var(--dim);text-decoration:none;
-  font-size:12.5px;border-left:2px solid transparent}
-nav a.on{color:var(--ink);border-left-color:var(--warn);background:rgba(255,255,255,.05)}
-nav a:hover{color:var(--ink)}
-nav a b{width:4px;height:4px;border-radius:50%;background:var(--dim2);flex:none}
-nav a.on b{background:var(--warn)}
-nav .sp{flex:1}
-nav .ver{padding:0 16px;font-size:9.5px;color:var(--dim)}
-main{padding:22px 26px 34px;overflow-y:auto}
-h1{font-family:'Lanxi-超粗黑',sans-serif;font-size:18px;letter-spacing:.04em}
-h1 span{font-family:'Microsoft YaHei',sans-serif;font-size:11px;color:var(--dim);font-weight:400;margin-left:10px;letter-spacing:0}
-.hero{display:flex;gap:10px;margin:16px 0 20px}
-.hero .box{flex:1;background:var(--panel);border:1px solid var(--line);padding:12px 15px;min-width:0}
-.hero .box .n{font-family:'Lanxi-超粗黑',sans-serif;font-size:26px;line-height:1.15}
-.hero .box .k{color:var(--dim);font-size:11px;margin-top:2px}
-.hero .box.err .n{color:var(--err)}
-.hero .box.warn .n{color:var(--warn)}
-.hero .box.ok .n{color:var(--ok)}
-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line)}
-th,td{text-align:left;padding:9px 13px;border-bottom:1px solid var(--line);vertical-align:top;font-size:12.5px}
-th{color:var(--dim);font-weight:400;font-size:10.5px;letter-spacing:.16em;background:rgba(255,255,255,.03)}
-tr:last-child td{border-bottom:none}
-td.st{width:64px;white-space:nowrap}
-td.id{width:128px;color:var(--dim);white-space:nowrap;font-size:12px}
-.dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;vertical-align:middle}
-.dot.ok{background:var(--ok)} .dot.warn{background:var(--warn)} .dot.error{background:var(--err)} .dot.pending{background:var(--dim2)}
-.stxt{font-size:11.5px;color:var(--dim)}
-td .detail{color:var(--dim);font-size:11.5px;line-height:1.65;word-break:break-word}
-td .detail b{color:var(--ink);font-weight:400}
-.foot{margin-top:14px;color:var(--dim2);font-size:11px;display:flex;gap:16px;flex-wrap:nowrap}
-#ref{background:transparent;border:1px solid var(--line);color:var(--dim);font-size:11px;
-  padding:3px 10px;border-radius:5px;cursor:pointer;font-family:inherit}
-#ref:hover{color:var(--ink);border-color:var(--warn)}
-.note{color:var(--dim);font-size:11px;margin-top:12px;line-height:1.8}
-</style></head><body>
-<nav>
-  <div class='brand'>Agent <i>·</i> 器官<em>AGENT SOUL</em></div>
-  
-  <a href='/chat'><b></b>调度LLM</a>
-  <a href='/'><b></b>星系</a>
-  <a href='/organs'><b></b>器官</a>
-  <a href='/echo' class='on'><b></b>echo</a>
-  <a href='/aurabot'><b></b>aurabot</a>
-  <a href='/diary'><b></b>日记</a>
-  <a href='/yantai'><b></b>砚台</a>
-  
-  <a href='/settings'><b></b>设置</a>
-  <div class='sp'></div>
-  <div class='ver' id='ver'>—</div>
-</nav>
-<main>
-  <h1>echo 体检<span id='meta'>正在体检…</span></h1>
-  <div class='hero' id='hero'></div>
-  <table id='tbl'>
-    <thead><tr><th>状态</th><th>项</th><th>说明</th></tr></thead>
-    <tbody id='body'><tr><td colspan='3' class='detail'>正在跑体检（约 4 秒）…</td></tr></tbody>
-  </table>
-  <div class='foot'>
-    <span id='when'>—</span>
-    <button id='ref'>重新体检</button>
-    <span id='cache'></span>
+  /* 顶部沉浸搜索舞台 */
+  .echo-hero {
+    padding: 18px 20px;
+    margin-bottom: 18px;
+    border-radius: var(--radius-lg, 16px);
+    background: linear-gradient(145deg, rgba(18, 25, 44, 0.85), rgba(16, 20, 34, 0.72));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.26));
+    box-shadow: var(--shadow-glass, 0 14px 44px rgba(0, 0, 0, 0.36));
+  }
+  .echo-hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .echo-hero h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .scope-switch {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: var(--radius-pill, 999px);
+    background: rgba(8, 12, 22, 0.72);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
+    gap: 4px;
+  }
+  .scope-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary, #b2bfd6);
+    padding: 5px 12px;
+    border-radius: var(--radius-pill, 999px);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all .18s ease;
+  }
+  .scope-btn.active {
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.25), rgba(167, 139, 250, 0.22));
+    color: var(--text-primary, #ffffff);
+  }
+  .search-bar-row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+  }
+  .search-bar-row input {
+    flex: 1;
+    min-width: 0;
+    height: 44px;
+    font-size: 14px;
+    padding: 0 14px;
+  }
+  .search-bar-foot {
+    margin-top: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+  }
+
+  .tab-panel {
+    display: none;
+    animation: fadeUp .25s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+  }
+  .tab-panel.active { display: block; }
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(7px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* 检索结果卡 */
+  .hit-card {
+    padding: 13px 15px;
+    border-radius: var(--radius-md, 13px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.72));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.13));
+    margin-bottom: 10px;
+    transition: border-color .18s ease, transform .18s ease;
+  }
+  .hit-card:hover {
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.36));
+    transform: translateY(-1px);
+  }
+  .hit-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 7px;
+  }
+  .ptr-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(138, 196, 255, 0.34);
+    background: rgba(138, 196, 255, 0.11);
+    color: var(--accent-ice, #8ac4ff);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: background .16s ease, transform .16s ease;
+  }
+  .ptr-chip:hover {
+    background: rgba(138, 196, 255, 0.22);
+    transform: translateY(-1px);
+  }
+  .rel-wrap {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11px;
+    color: var(--text-muted, #8693ad);
+  }
+  .rel-bar {
+    width: 72px;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(168, 198, 255, 0.14);
+    overflow: hidden;
+  }
+  .rel-bar i {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent-ice, #8ac4ff), var(--accent-violet, #a78bfa));
+  }
+  .hit-body {
+    font-size: 13px;
+    line-height: 1.68;
+    color: var(--text-primary, #e7efff);
+    word-break: break-word;
+  }
+  .hit-body mark {
+    background: rgba(138, 196, 255, 0.26);
+    color: #fff;
+    padding: 0 3px;
+    border-radius: 3px;
+  }
+
+  /* 指标行 */
+  .kv-line {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.1));
+    font-size: 12.5px;
+  }
+  .kv-line:last-child { border-bottom: none; }
+  .kv-line .k { color: var(--text-muted, #8693ad); }
+  .kv-line .v {
+    color: var(--text-primary, #eef3ff);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    word-break: break-all;
+  }
+
+  /* 体检卡 */
+  .doc-card {
+    padding: 13px 14px;
+    border-radius: var(--radius-md, 12px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.72));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .doc-card.st-ok { border-left: 3px solid var(--status-ok, #5eead4); }
+  .doc-card.st-warn { border-left: 3px solid var(--status-warn, #f5b971); }
+  .doc-card.st-error { border-left: 3px solid var(--status-bad, #f87171); }
+  .doc-card.st-pending { border-left: 3px solid var(--text-muted, #8693ad); }
+  .doc-detail {
+    font-size: 12px;
+    line-height: 1.62;
+    color: var(--text-secondary, #b2bfd6);
+    word-break: break-word;
+  }
+
+  /* 日记双栏 */
+  .diary-layout {
+    display: grid;
+    grid-template-columns: 300px minmax(0, 1fr);
+    gap: 14px;
+    min-height: 520px;
+  }
+  .diary-timeline {
+    max-height: 68vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 4px;
+  }
+  .diary-item {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    background: rgba(10, 14, 24, 0.44);
+    cursor: pointer;
+    transition: all .16s ease;
+    position: relative;
+  }
+  .diary-item:hover {
+    border-color: var(--border-subtle, rgba(168, 198, 255, 0.22));
+    background: rgba(138, 196, 255, 0.06);
+  }
+  .diary-item.active {
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.42));
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.15), rgba(167, 139, 250, 0.1));
+  }
+  .diary-reader {
+    min-height: 520px;
+    max-height: 68vh;
+    overflow-y: auto;
+    line-height: 1.82;
+    font-size: 14px;
+  }
+  .diary-reader h1, .diary-reader h2, .diary-reader h3 { margin: 14px 0 8px; }
+  .diary-reader pre {
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(6, 10, 20, 0.85);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    overflow-x: auto;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 12px;
+  }
+
+  /* 原文证据抽屉 */
+  .drawer-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 7, 15, 0.56);
+    backdrop-filter: blur(5px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .22s ease;
+    z-index: 80;
+  }
+  .drawer-mask.open { opacity: 1; pointer-events: auto; }
+  .evidence-drawer {
+    position: fixed;
+    top: 48px;
+    right: 0;
+    bottom: 0;
+    width: min(680px, 96vw);
+    z-index: 85;
+    transform: translateX(104%);
+    transition: transform .28s var(--ease-out, cubic-bezier(.16,1,.3,1));
+    background: var(--bg-elevated, rgba(15, 20, 34, 0.96));
+    border-left: 1px solid var(--border-glow, rgba(138, 196, 255, 0.3));
+    box-shadow: -20px 0 56px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .evidence-drawer.open { transform: translateX(0); }
+  .ev-frame {
+    padding: 11px 13px;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    background: rgba(10, 14, 24, 0.58);
+  }
+  .ev-frame.hit {
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.52));
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.14), rgba(167, 139, 250, 0.1));
+  }
+  .ev-frame-body {
+    margin-top: 6px;
+    font-size: 12.5px;
+    line-height: 1.65;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-primary, #eef3ff);
+  }
+  @media (max-width: 860px) {
+    .diary-layout { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <!-- 顶部沉浸式统一记忆搜索栏 -->
+  <section class="echo-hero">
+    <div class="echo-hero-top">
+      <div>
+        <h1>ECHO 记忆中枢</h1>
+        <div style="font-size:12px;color:var(--text-muted,#8693ad);margin-top:2px">
+          统一记忆检索 · 原文证据门牌回取 · 自动同步与锁观测 · 15 项深度体检 · 一手日记
+        </div>
+      </div>
+      <div class="scope-switch" role="tablist">
+        <button class="scope-btn active" type="button" data-scope="echo">ECHO 统一库 (/api/search)</button>
+        <button class="scope-btn" type="button" data-scope="sessions">Rust 会话帧 (/api/sessions/search)</button>
+      </div>
+    </div>
+
+    <div class="search-bar-row">
+      <input class="as-input" id="echoSearchInput" type="search" placeholder="输入关键词、术语、决定或门牌线索，回车立即检索…" autocomplete="off">
+      <button class="as-btn as-btn-primary" id="btnEchoSearch" type="button" style="height:44px;padding:0 20px">检索记忆</button>
+    </div>
+
+    <div class="search-bar-foot">
+      <span id="searchStatus">就绪 · 支持 ECHO 统一库与 Rust 2-gram 会话帧双引擎切换</span>
+      <span id="searchStatsBadge"></span>
+    </div>
+  </section>
+
+  <!-- 四标签工作区 -->
+  <div class="as-tabs" id="echoTabs" style="margin-bottom:18px">
+    <button class="as-tab active" data-tab="search" type="button">记忆检索结果</button>
+    <button class="as-tab" data-tab="sync" type="button">索引与自动同步</button>
+    <button class="as-tab" data-tab="doctor" type="button">15 项 ECHO 体检</button>
+    <button class="as-tab" data-tab="diary" type="button">日记档案</button>
   </div>
-  <p class='note'>★ 这一页只读：它调 <b style='color:var(--ink);font-weight:400'><MemoryDir>\hub\echo-doctor.mjs</b> 的 runDoctor()，
-  和命令行用的是**同一份逻辑**（不搬进 v4，搬了就会变两份）。体检约 4 秒，结果缓存 5 分钟。</p>
-</main>
-<script>
-function esc (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] }) }
-var LEVEL = { ok: '正常', warn: '注意', error: '异常', pending: '待定' }
-async function load (force) {
-  var url = '/api/echo' + (force ? '?force=1' : '')
-  document.getElementById('meta').textContent = force ? '重新体检中…' : '正在体检…'
+
+  <!-- Tab 1: 记忆检索结果 -->
+  <section class="tab-panel active" id="panel-search">
+    <div id="searchResults">
+      <div class="as-card">
+        <div class="as-empty">
+          在上方输入关键词开始检索。点击任意命中结果的 <code>ptr</code> 门牌，可从右侧滑出只读原文证据抽屉。
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 2: 索引与自动同步 -->
+  <section class="tab-panel" id="panel-sync">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      <div style="font-size:12.5px;color:var(--text-muted,#8693ad)">
+        单写者锁保护的增量同步视图（数据源：/api/echo/authority-view · /api/echo-live · /api/index/status）
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="as-btn as-btn-ghost" id="btnReloadSync" type="button">刷新状态</button>
+        <button class="as-btn as-btn-primary" id="btnTriggerSync" type="button">立即触发增量同步</button>
+      </div>
+    </div>
+
+    <div class="as-grid-4" id="syncStatsGrid" style="margin-bottom:16px">
+      <div class="as-card as-skeleton" style="min-height:94px"></div>
+      <div class="as-card as-skeleton" style="min-height:94px"></div>
+      <div class="as-card as-skeleton" style="min-height:94px"></div>
+      <div class="as-card as-skeleton" style="min-height:94px"></div>
+    </div>
+
+    <div class="as-grid-2">
+      <div class="as-card" id="autoSyncCard"><div class="as-empty">加载自动同步状态中…</div></div>
+      <div class="as-card" id="authorityCard"><div class="as-empty">加载权威源视图中…</div></div>
+    </div>
+  </section>
+
+  <!-- Tab 3: 15 项 ECHO 体检 -->
+  <section class="tab-panel" id="panel-doctor">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      <div>
+        <strong style="font-size:15px">ECHO 深度体检与回声哨兵</strong>
+        <span id="doctorMeta" style="font-size:12px;color:var(--text-muted,#8693ad);margin-left:10px">等待探测…</span>
+      </div>
+      <button class="as-btn as-btn-primary" id="btnRunDoctor" type="button">重新体检 (强刷)</button>
+    </div>
+
+    <div class="as-grid-4" id="doctorHero" style="margin-bottom:14px"></div>
+    <div class="as-card" id="sentinelStrip" style="margin-bottom:14px;padding:11px 15px;font-size:12.5px">哨兵读数加载中…</div>
+    <div class="as-grid-2" id="doctorGrid">
+      <div class="as-card as-skeleton" style="min-height:110px"></div>
+      <div class="as-card as-skeleton" style="min-height:110px"></div>
+    </div>
+  </section>
+
+  <!-- Tab 4: 日记档案 -->
+  <section class="tab-panel" id="panel-diary">
+    <div id="diaryStateBanner" style="display:none;margin-bottom:14px"></div>
+    <div class="diary-layout" id="diaryLayout">
+      <div class="as-card" style="display:flex;flex-direction:column;gap:10px;padding:14px">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <strong style="font-size:13.5px">时间轴</strong>
+          <span class="as-pill info" id="diaryCount">0 篇</span>
+        </div>
+        <input class="as-input" id="diaryFilter" type="search" placeholder="筛选日记标题或文件名…">
+        <div class="diary-timeline" id="diaryList">
+          <div class="as-empty">加载日记目录中…</div>
+        </div>
+      </div>
+
+      <div class="as-card diary-reader" id="diaryReader">
+        <div class="as-empty">从左侧时间轴选择一篇日记进行沉浸阅读。</div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- 只读原文证据抽屉 -->
+<div class="drawer-mask" id="evMask"></div>
+<aside class="evidence-drawer as-drawer" id="evDrawer" aria-hidden="true">
+  <div style="padding:14px 18px;border-bottom:1px solid var(--border-subtle,rgba(168,198,255,.14));display:flex;align-items:center;justify-content:space-between;gap:10px">
+    <div style="min-width:0">
+      <strong style="font-size:14.5px">只读原文证据回取</strong>
+      <div id="evPtrLine" style="font-family:var(--font-mono,monospace);font-size:11.5px;color:var(--accent-ice,#8ac4ff);margin-top:2px;word-break:break-all">—</div>
+    </div>
+    <div style="display:flex;gap:6px;flex:none">
+      <button class="as-btn as-btn-ghost" id="btnCopyPtr" type="button" style="padding:4px 10px;font-size:12px">复制门牌</button>
+      <button class="as-btn as-btn-ghost" id="btnCloseEv" type="button" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+  </div>
+  <div style="flex:1;min-height:0;overflow-y:auto;padding:16px 18px 24px" id="evBody">
+    <div class="as-empty">选择门牌以查看上下文原文证据。</div>
+  </div>
+</aside>
+
+<script type="module">
+import { initShell, toast } from '/shared/shell.js';
+import {
+  apiGet,
+  apiPost,
+  createPoller,
+  formatBytes,
+  formatNum,
+  escapeHtml,
+  copyText,
+} from '/shared/api.js';
+
+initShell({
+  active: 'echo',
+  title: 'ECHO 记忆中枢',
+  subtitle: '统一记忆检索 · 原文门牌证据 · 15 项深度体检 · 日记档案',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const S = {
+  tab: 'search',
+  scope: 'echo',
+  query: '',
+  hits: [],
+  currentPtr: '',
+  diaryEntries: [],
+  activeDiary: null,
+  diaryFilter: '',
+};
+
+const TABS = new Set(['search', 'sync', 'doctor', 'diary']);
+
+function switchTab(t, pushHash = true) {
+  const target = TABS.has(t) ? t : 'search';
+  S.tab = target;
+  document.querySelectorAll('#echoTabs .as-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === target));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + target));
+  if (pushHash && location.hash !== '#' + target) history.replaceState(null, '', '#' + target);
+}
+
+/* ── 1. 统一记忆检索 ── */
+async function runSearch() {
+  const q = $('echoSearchInput').value.trim();
+  if (!q) {
+    toast('请先输入检索关键词', 'warn');
+    return;
+  }
+  S.query = q;
+  switchTab('search', true);
+  $('searchStatus').textContent = '检索中…';
+  $('searchResults').innerHTML = '<div class="as-card"><div class="as-empty">正在查询「' + escapeHtml(q) + '」…</div></div>';
+
   try {
-    var r = await fetch(url, { cache: 'no-store' })
-    var d = await r.json()
-    if (!d.ok) throw new Error(d.error || 'HTTP ' + r.status)
-    render(d)
+    const url = S.scope === 'sessions'
+      ? ('/api/sessions/search?q=' + encodeURIComponent(q))
+      : ('/api/search?q=' + encodeURIComponent(q) + '&limit=30');
+    const r = await apiGet(url);
+    const hits = Array.isArray(r.hits) ? r.hits : [];
+    S.hits = hits;
+
+    const took = r.took_ms ?? r.tookMs;
+    const engineLabel = S.scope === 'sessions'
+      ? (r.engine === 'rust' ? 'Rust 2-gram' : 'Node 会话扫描')
+      : ('ECHO 统一库' + (r.cached ? ' · 缓存' : ''));
+    $('searchStatus').textContent = '关键词「' + q + '」共命中 ' + hits.length + ' 条' +
+      (r.counts && r.counts.candidates != null ? ('（候选 ' + formatNum(r.counts.candidates) + '）') : '');
+    $('searchStatsBadge').innerHTML =
+      '<span class="as-pill ' + (r.engine === 'rust' || r.ok ? 'ok' : 'info') + '">' +
+        escapeHtml(engineLabel) + (took != null ? ' · ' + took + 'ms' : '') +
+      '</span>';
+
+    if (!hits.length) {
+      $('searchResults').innerHTML = '<div class="as-card"><div class="as-empty">没有命中记录。可尝试切换检索范围或缩短关键词。</div></div>';
+      return;
+    }
+
+    const qEsc = escapeHtml(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = qEsc ? new RegExp('(' + qEsc + ')', 'gi') : null;
+
+    $('searchResults').innerHTML = hits.map((h, idx) => {
+      const sid = String(h.sessionId || h.session || '');
+      const seq = h.seq != null ? h.seq : null;
+      const ptr = h.ptr || (sid ? ('log:' + sid + (seq != null ? '#seq=' + seq : '')) : ('hit#' + (idx + 1)));
+      const source = h.sourceId || (sid.startsWith('agy-') ? 'antigravity' : sid.startsWith('s_') ? 'agent-soul' : 'dsh / mirror');
+      const rel = Number.isFinite(h.score)
+        ? Math.max(15, Math.min(100, Math.round(h.score * 100)))
+        : Math.max(30, 100 - idx * 3);
+      const rawText = String(h.snippet || h.text || '');
+      const bodyHtml = re ? escapeHtml(rawText).replace(re, '<mark>$1</mark>') : escapeHtml(rawText);
+      const when = h.t ? new Date(h.t).toLocaleString('zh-CN', { hour12: false }) : '';
+
+      return '<article class="hit-card">' +
+        '<div class="hit-top">' +
+          '<button type="button" class="ptr-chip" data-hit-open="' + idx + '" title="打开只读原文证据抽屉">' +
+            '<span>门牌 ' + escapeHtml(ptr.length > 46 ? ptr.slice(0, 46) + '…' : ptr) + '</span>' +
+          '</button>' +
+          '<span class="as-pill info">' + escapeHtml(source) + '</span>' +
+          (when ? '<span style="font-size:11px;color:var(--text-muted,#8693ad)">' + escapeHtml(when) + '</span>' : '') +
+          '<div class="rel-wrap"><span>相关度 ' + rel + '%</span><span class="rel-bar"><i style="width:' + rel + '%"></i></span></div>' +
+        '</div>' +
+        '<div class="hit-body">' + bodyHtml + '</div>' +
+      '</article>';
+    }).join('');
+
+    $('searchResults').querySelectorAll('button[data-hit-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const hit = S.hits[Number(btn.dataset.hitOpen)];
+        if (hit) openEvidenceDrawer(hit);
+      });
+    });
   } catch (e) {
-    document.getElementById('meta').textContent = '读不到：' + ((e && e.message) || e)
-    document.getElementById('body').innerHTML = '<tr><td colspan="3" class="detail">' + esc((e && e.message) || e) + '</td></tr>'
+    $('searchStatus').textContent = '检索失败：' + e.message;
+    $('searchResults').innerHTML = '<div class="as-card"><div class="as-empty">检索出错：' + escapeHtml(e.message) + '</div></div>';
   }
 }
-function render (d) {
-  var c = d.counts || {}
-  var unconfigured = d.unconfigured === true || d.overall === 'unconfigured'
-  var summary = unconfigured ? '未配置' : (d.overall || '未知状态')
-  document.getElementById('meta').textContent = summary + (Number.isFinite(d.ms) ? ' · ' + d.ms + 'ms' : '')
-  document.getElementById('ver').textContent = 'echo · 只读'
-  document.getElementById('hero').innerHTML = [
-    box(unconfigured ? '—' : (c.error || 0), '异常', 'err'),
-    box(unconfigured ? '—' : (c.warn || 0), '注意', 'warn'),
-    box(unconfigured ? '—' : (c.ok || 0), '正常', 'ok'),
-    box((d.checks || []).length, unconfigured ? '已检查' : '共检查', ''),
-  ].join('')
-  var rows = unconfigured
-    ? ['<tr><td class="st"><span class="dot pending"></span><span class="stxt">未配置</span></td><td class="id">echo-doctor</td><td><div class="detail">' + esc(d.why || '未配置 ECHO_DOCTOR_PATH；尚未运行体检') + '</div></td></tr>']
-    : (d.checks || []).map(function (x) {
-      var st = x.status || 'pending'
-      return '<tr>' +
-        '<td class="st"><span class="dot ' + esc(st) + '"></span><span class="stxt">' + esc(LEVEL[st] || st) + '</span></td>' +
-        '<td class="id">' + esc(x.id || '') + '<br><span style="font-size:10.5px">' + esc(x.label || '') + '</span></td>' +
-        '<td><div class="detail">' + esc(x.detail || '') + '</div></td>' +
-      '</tr>'
-    })
-  document.getElementById('body').innerHTML = rows.join('') || '<tr><td colspan="3" class="detail">没有检查项</td></tr>'
-  document.getElementById('when').textContent = '体检于 ' + (d.at || '?')
-  document.getElementById('cache').textContent = d.cached
-    ? '（缓存 · ' + Math.round((d.ageMs || 0) / 1000) + ' 秒前）'
-    : '（刚跑的）'
+
+/* ── 只读原文证据抽屉 ── */
+async function openEvidenceDrawer(hit) {
+  const sid = String(hit.sessionId || hit.session || '');
+  const seq = hit.seq != null ? Number(hit.seq) : null;
+  const ptr = hit.ptr || (sid ? ('log:' + sid + (seq != null ? '#seq=' + seq : '')) : '未知门牌');
+  S.currentPtr = ptr;
+  $('evPtrLine').textContent = ptr;
+  $('evMask').classList.add('open');
+  $('evDrawer').classList.add('open');
+  $('evDrawer').setAttribute('aria-hidden', 'false');
+  $('evBody').innerHTML = '<div class="as-empty">正在只读回取原文上下文…</div>';
+
+  const snippetBlock =
+    '<div class="ev-frame hit">' +
+      '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--accent-ice,#8ac4ff);font-family:var(--font-mono,monospace)">' +
+        '<span>命中片段 · ' + escapeHtml(hit.sourceId || 'ECHO') + '</span>' +
+        '<span>' + (seq != null ? 'seq #' + seq : '') + '</span>' +
+      '</div>' +
+      '<div class="ev-frame-body">' + escapeHtml(hit.snippet || hit.text || '') + '</div>' +
+    '</div>';
+
+  if (!sid) {
+    $('evBody').innerHTML = snippetBlock + '<div class="as-empty" style="font-size:12px">该条证据无对应会话 ID，以上为只读命中摘要。</div>';
+    return;
+  }
+
+  try {
+    let data = await apiGet('/api/session/' + encodeURIComponent(sid) + '/frames?tail=200').catch(() => null);
+    let frames = (data && Array.isArray(data.frames)) ? data.frames : [];
+    let matchIdx = seq != null ? frames.findIndex((f) => Number(f.seq) === seq) : -1;
+    if (matchIdx < 0 && seq != null) {
+      const full = await apiGet('/api/session/' + encodeURIComponent(sid) + '/frames').catch(() => null);
+      if (full && Array.isArray(full.frames)) {
+        frames = full.frames;
+        matchIdx = frames.findIndex((f) => Number(f.seq) === seq);
+      }
+    }
+
+    if (!frames.length) {
+      $('evBody').innerHTML = snippetBlock +
+        '<div style="font-size:12px;color:var(--text-muted,#8693ad);margin-top:10px;line-height:1.6">' +
+          '未在本地 <code>sessions/</code> 中找到该会话帧文件（可能属于外部只读归档源）。可复制上方门牌使用 <code>soul_echo_open</code> 或 <code>memq open</code> 回取原件。' +
+        '</div>';
+      return;
+    }
+
+    const start = matchIdx >= 0 ? Math.max(0, matchIdx - 3) : Math.max(0, frames.length - 8);
+    const end = matchIdx >= 0 ? Math.min(frames.length, matchIdx + 4) : frames.length;
+    const ctxFrames = frames.slice(start, end);
+
+    $('evBody').innerHTML =
+      '<div style="font-size:12px;color:var(--text-muted,#8693ad);margin-bottom:10px">' +
+        '会话 <code>' + escapeHtml(sid) + '</code> · 上下文窗口（第 ' + (start + 1) + ' ~ ' + end + ' 帧，只读）' +
+      '</div>' +
+      ctxFrames.map((f) => {
+        const isHit = seq != null && Number(f.seq) === seq;
+        const body = f.type === 'tool_call'
+          ? ('[tool_call] ' + (f.name || '') + '\n' + JSON.stringify(f.args || {}, null, 2))
+          : (f.type === 'tool_result' ? ('[tool_result] ' + String(f.content || '').slice(0, 1600)) : (f.text || f.message || ''));
+        return '<div class="ev-frame' + (isHit ? ' hit' : '') + '">' +
+          '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
+            '<span>' + escapeHtml(f.type || 'frame') + (isHit ? ' ★ 命中帧' : '') + '</span>' +
+            '<span>seq #' + escapeHtml(f.seq ?? '?') + (f.t ? ' · ' + new Date(f.t).toLocaleString('zh-CN', { hour12: false }) : '') + '</span>' +
+          '</div>' +
+          '<div class="ev-frame-body">' + escapeHtml(String(body).slice(0, 2500)) + '</div>' +
+        '</div>';
+      }).join('');
+  } catch (e) {
+    $('evBody').innerHTML = snippetBlock + '<div class="as-empty">原文回取异常：' + escapeHtml(e.message) + '</div>';
+  }
 }
-function box (n, k, cls) {
-  return '<div class="box ' + cls + '"><div class="n">' + esc(n) + '</div><div class="k">' + esc(k) + '</div></div>'
+
+function closeEvidenceDrawer() {
+  $('evMask').classList.remove('open');
+  $('evDrawer').classList.remove('open');
+  $('evDrawer').setAttribute('aria-hidden', 'true');
 }
-document.getElementById('ref').addEventListener('click', function () { load(true) })
-load(false)
-</script></body></html>
+
+/* ── 2. 索引与自动同步 ── */
+async function loadSyncTab() {
+  const [auth, live, idx, res] = await Promise.all([
+    apiGet('/api/echo/authority-view').catch((e) => ({ _err: e.message })),
+    apiGet('/api/echo-live').catch(() => null),
+    apiGet('/api/index/status').catch((e) => ({ ok: false, error: e.message })),
+    apiGet('/api/resources').catch(() => null),
+  ]);
+
+  const rows = (auth && auth.sources && Array.isArray(auth.sources.rows)) ? auth.sources.rows : [];
+  let totalWords = 0;
+  let totalSummaries = 0;
+  for (const r of rows) {
+    if (r.counts) {
+      totalWords += Number(r.counts.words || 0);
+      totalSummaries += Number(r.counts.summaries || 0);
+    }
+  }
+  const graphDb = res && res.disk && res.disk.graphDb;
+  const lock = idx && idx.writeLock;
+  const aligned = auth && auth.sources ? auth.sources.aligned : null;
+
+  $('syncStatsGrid').innerHTML =
+    '<div class="as-card"><div style="font-size:11.5px;color:var(--text-muted,#8693ad)">总词条 (words)</div>' +
+      '<div style="font-size:24px;font-weight:600;font-family:var(--font-mono,monospace);margin-top:4px">' + (rows.length ? formatNum(totalWords) : '—') + '</div>' +
+      '<div style="font-size:11px;color:var(--text-muted,#8693ad);margin-top:3px">FTS 对齐：' + (aligned === true ? '✓ 已对齐' : aligned === false ? '✗ 未对齐' : '未知') + '</div></div>' +
+
+    '<div class="as-card"><div style="font-size:11.5px;color:var(--text-muted,#8693ad)">摘要数 (summaries)</div>' +
+      '<div style="font-size:24px;font-weight:600;font-family:var(--font-mono,monospace);margin-top:4px">' + (rows.length ? formatNum(totalSummaries) : '—') + '</div>' +
+      '<div style="font-size:11px;color:var(--text-muted,#8693ad);margin-top:3px">来源分区：' + rows.length + ' 个</div></div>' +
+
+    '<div class="as-card"><div style="font-size:11.5px;color:var(--text-muted,#8693ad)">记忆图谱 (echo-graph.db)</div>' +
+      '<div style="font-size:24px;font-weight:600;font-family:var(--font-mono,monospace);margin-top:4px">' + (graphDb && graphDb.mb != null ? graphDb.mb + ' MB' : '未生成') + '</div>' +
+      '<div style="font-size:11px;color:var(--text-muted,#8693ad);margin-top:3px">' + escapeHtml((graphDb && graphDb.path) || '未检测') + '</div></div>' +
+
+    '<div class="as-card"><div style="font-size:11.5px;color:var(--text-muted,#8693ad)">单写者锁状态</div>' +
+      '<div style="font-size:20px;font-weight:600;margin-top:6px"><span class="as-pill ' + (lock && lock.locked ? 'warn' : 'ok') + '">' +
+        (lock ? (lock.locked ? '写入锁定中' : '空闲无锁') : '未探测') + '</span></div>' +
+      '<div style="font-size:11px;color:var(--text-muted,#8693ad);margin-top:5px">' +
+        (lock && lock.holder ? ('持有者：' + escapeHtml(lock.holder.owner || '') + ' (PID ' + lock.holder.pid + ')') : '受 meta-lock.mjs 跨进程保护') +
+      '</div></div>';
+
+  $('autoSyncCard').innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+      '<strong>自动增量同步 (index-autosync)</strong>' +
+      '<span class="as-pill ' + (idx && idx.running ? 'warn' : idx && idx.ok ? 'ok' : 'info') + '">' +
+        (idx && idx.running ? '正在同步…' : idx && idx.scheduled ? ('每 ' + idx.intervalMin + ' 分钟') : '未调度') +
+      '</span>' +
+    '</div>' +
+    (idx && idx.ok !== false
+      ? '<div class="kv-line"><span class="k">索引库路径</span><span class="v">' + escapeHtml(idx.dbPath || '—') + '</span></div>' +
+        '<div class="kv-line"><span class="k">库体积</span><span class="v">' + (idx.dbExists ? formatBytes(idx.dbBytes || 0) : '尚未建立') + '</span></div>' +
+        '<div class="kv-line"><span class="k">累计执行</span><span class="v">' + (idx.runs || 0) + ' 次（上次原因：' + escapeHtml(idx.lastReason || '—') + '）</span></div>' +
+        '<div class="kv-line"><span class="k">上次耗时</span><span class="v">' + (idx.lastDurationMs != null ? idx.lastDurationMs + ' ms' : '—') + '</span></div>' +
+        '<div class="kv-line"><span class="k">上次完成</span><span class="v">' + (idx.lastFinishedAt ? new Date(idx.lastFinishedAt).toLocaleString('zh-CN', { hour12: false }) : '尚未完成') + '</span></div>' +
+        (idx.lastSummary ? '<div style="margin-top:8px;font-size:11.5px;color:var(--text-secondary,#b2bfd6);font-family:var(--font-mono,monospace);word-break:break-all">' + escapeHtml(idx.lastSummary) + '</div>' : '') +
+        (idx.lastError ? '<div style="margin-top:8px;font-size:11.5px;color:var(--status-bad,#f87171)">' + escapeHtml(idx.lastError) + '</div>' : '')
+      : '<div class="as-empty">' + escapeHtml((idx && (idx.hint || idx.error)) || '自动同步不可用') + '</div>');
+
+  $('authorityCard').innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+      '<strong>ECHO 权威源与实时增量 (echo-live)</strong>' +
+      '<span class="as-pill ' + (live && live.enabled ? 'ok' : 'info') + '">' + (live && live.enabled ? '实时增量已启' : '按需 / 未启') + '</span>' +
+    '</div>' +
+    (rows.length
+      ? rows.map((r) => (
+          '<div class="kv-line">' +
+            '<div><div style="color:var(--text-primary,#eef3ff)">' + escapeHtml(r.sourceId || r.namespace || 'source') + '</div>' +
+            '<div style="font-size:11px;color:var(--text-muted,#8693ad)">gen ' + escapeHtml(r.generation ?? '—') + ' · state ' + escapeHtml(r.state || '—') + '</div></div>' +
+            '<div class="v">' + formatNum((r.counts && r.counts.words) || 0) + ' 词 · ' + (r.aligned === true ? '✓' : r.aligned === false ? '✗' : '?') + '</div>' +
+          '</div>'
+        )).join('')
+      : '<div class="as-empty" style="padding:14px 0">' + escapeHtml((auth && (auth.issue || auth._err)) || '尚无已导入权威分区') + '</div>') +
+    (live && live.stats
+      ? '<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border-subtle,rgba(168,198,255,.1));font-size:11.5px;color:var(--text-muted,#8693ad)">' +
+          'echo-live 轮次 ' + (live.stats.rounds || 0) + ' · 导入 ' + (live.stats.imported || 0) + ' · 失败 ' + (live.stats.failed || 0) +
+          (live.stats.lastMs != null ? ' · 上次 ' + live.stats.lastMs + 'ms' : '') +
+        '</div>'
+      : '');
+}
+
+/* ── 3. 15 项 ECHO 体检 ── */
+async function loadDoctorTab(force = false) {
+  $('doctorMeta').textContent = force ? '正在强制重跑 15 项体检…' : '正在读取体检结果…';
+  const [doc, sent] = await Promise.all([
+    apiGet('/api/echo' + (force ? '?force=1' : '')).catch((e) => ({ ok: false, error: e.message })),
+    apiGet('/api/echo-sentinel' + (force ? '?refresh=1' : '')).catch(() => null),
+  ]);
+
+  if (sent) {
+    const stCls = sent.state === 'ok' || sent.state === 'healthy' ? 'ok' : (sent.state === 'error' || sent.state === 'bad' ? 'bad' : 'warn');
+    $('sentinelStrip').innerHTML =
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+        '<div><strong>回声哨兵 (echo-sentinel)</strong>：<span class="as-pill ' + stCls + '" style="margin-left:6px">' + escapeHtml(sent.state || 'unknown') + '</span>' +
+        (sent.why ? '<span style="margin-left:8px;color:var(--text-muted,#8693ad)">' + escapeHtml(sent.why) + '</span>' : '') + '</div>' +
+        '<span style="font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
+          (sent.resultAt ? '最近探测 ' + new Date(sent.resultAt).toLocaleString('zh-CN', { hour12: false }) : '暂无历史回执') +
+          (sent.probing ? ' · 后台探测中…' : '') +
+        '</span>' +
+      '</div>';
+  }
+
+  const unconfigured = doc && (doc.unconfigured === true || doc.overall === 'unconfigured');
+  const counts = (doc && doc.counts) || {};
+  const checks = (doc && Array.isArray(doc.checks)) ? doc.checks : [];
+
+  $('doctorMeta').textContent = !doc || doc.ok === false
+    ? ('读取失败：' + ((doc && doc.error) || '未知错误'))
+    : (unconfigured ? '未配置 echo-doctor' : ('总评 ' + (doc.overall || '—') + (doc.cached ? '（缓存）' : '（刚跑完）') + (doc.ms != null ? ' · ' + doc.ms + 'ms' : '')));
+
+  $('doctorHero').innerHTML = [
+    { label: '异常 (error)', val: unconfigured ? '—' : (counts.error || 0), cls: (counts.error > 0 ? 'bad' : 'ok') },
+    { label: '注意 (warn)', val: unconfigured ? '—' : (counts.warn || 0), cls: (counts.warn > 0 ? 'warn' : 'ok') },
+    { label: '正常 (ok)', val: unconfigured ? '—' : (counts.ok || 0), cls: 'ok' },
+    { label: '检查总项', val: checks.length, cls: 'info' },
+  ].map((b) => (
+    '<div class="as-card">' +
+      '<div style="font-size:11.5px;color:var(--text-muted,#8693ad)">' + escapeHtml(b.label) + '</div>' +
+      '<div style="display:flex;align-items:baseline;justify-content:space-between;margin-top:6px">' +
+        '<strong style="font-size:24px;font-family:var(--font-mono,monospace)">' + escapeHtml(b.val) + '</strong>' +
+        '<span class="as-pill ' + b.cls + '">' + escapeHtml(b.cls) + '</span>' +
+      '</div>' +
+    '</div>'
+  )).join('');
+
+  if (unconfigured) {
+    $('doctorGrid').innerHTML =
+      '<div class="as-card" style="grid-column:1/-1">' +
+        '<strong>ECHO 15 项深度体检未配置</strong>' +
+        '<p style="font-size:12.5px;color:var(--text-muted,#8693ad);margin:8px 0 0;line-height:1.65">' +
+          escapeHtml(doc.why || '未配置 ECHO_DOCTOR_PATH（或 config.integrations.echoDoctorPath）。配置后将复用命令行同一份 echo-doctor.mjs 跑完整 15 项只读体检。') +
+        '</p>' +
+      '</div>';
+    return;
+  }
+
+  if (!checks.length) {
+    $('doctorGrid').innerHTML = '<div class="as-card" style="grid-column:1/-1"><div class="as-empty">' + escapeHtml((doc && doc.error) || '没有返回体检条目') + '</div></div>';
+    return;
+  }
+
+  const LV_MAP = { ok: ['ok', '正常'], warn: ['warn', '注意'], error: ['bad', '异常'], pending: ['info', '待定'] };
+  $('doctorGrid').innerHTML = checks.map((x) => {
+    const st = x.status || 'pending';
+    const [pillCls, txt] = LV_MAP[st] || ['info', st];
+    return '<div class="doc-card st-' + escapeHtml(st) + '">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+        '<div><strong style="font-size:13px">' + escapeHtml(x.label || x.id || '检查项') + '</strong>' +
+        '<span style="margin-left:8px;font-size:11px;font-family:var(--font-mono,monospace);color:var(--text-muted,#8693ad)">' + escapeHtml(x.id || '') + '</span></div>' +
+        '<span class="as-pill ' + pillCls + '">' + escapeHtml(txt) + '</span>' +
+      '</div>' +
+      '<div class="doc-detail">' + escapeHtml(x.detail || '无补充说明') + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+/* ── 4. 日记档案 ── */
+function renderDiaryMarkdown(md) {
+  const safe = escapeHtml(md || '');
+  return safe
+    .replace(/^### (.+)$/gm, '<h3>$1</h3>')
+    .replace(/^## (.+)$/gm, '<h2>$1</h2>')
+    .replace(/^# (.+)$/gm, '<h1>$1</h1>')
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`\n]+)`/g, '<code style="padding:1px 5px;border-radius:5px;background:rgba(138,196,255,.12)">$1</code>')
+    .replace(/\n/g, '<br>');
+}
+
+function renderDiaryList() {
+  const q = S.diaryFilter.trim().toLowerCase();
+  const list = q
+    ? S.diaryEntries.filter((e) => (e.title || '').toLowerCase().includes(q) || (e.name || '').toLowerCase().includes(q))
+    : S.diaryEntries;
+  $('diaryCount').textContent = list.length + ' 篇';
+  if (!list.length) {
+    $('diaryList').innerHTML = '<div class="as-empty" style="padding:18px 0">没有匹配的日记</div>';
+    return;
+  }
+  $('diaryList').innerHTML = list.map((e) => (
+    '<div class="diary-item' + (S.activeDiary === e.name ? ' active' : '') + '" data-dname="' + escapeHtml(e.name) + '">' +
+      '<div style="font-size:13px;font-weight:500;color:var(--text-primary,#eef3ff)">' + escapeHtml(e.title || e.name) + '</div>' +
+      '<div style="font-size:11px;color:var(--text-muted,#8693ad);margin-top:3px;font-family:var(--font-mono,monospace)">' +
+        escapeHtml(e.name) + ' · ' + formatBytes(e.size || 0) +
+      '</div>' +
+    '</div>'
+  )).join('');
+
+  $('diaryList').querySelectorAll('.diary-item').forEach((node) => {
+    node.addEventListener('click', () => openDiaryDoc(node.dataset.dname));
+  });
+}
+
+async function openDiaryDoc(name) {
+  S.activeDiary = name;
+  renderDiaryList();
+  $('diaryReader').innerHTML = '<div class="as-empty">加载日记正文中…</div>';
+  try {
+    const r = await apiGet('/api/diary/doc?name=' + encodeURIComponent(name));
+    if (!r || !r.ok) throw new Error((r && r.hint) || '读取失败');
+    $('diaryReader').innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;padding-bottom:12px;margin-bottom:14px;border-bottom:1px solid var(--border-subtle,rgba(168,198,255,.12))">' +
+        '<div><h2 style="margin:0;font-size:18px">' + escapeHtml(r.title || r.name) + '</h2>' +
+        '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);margin-top:4px;font-family:var(--font-mono,monospace)">' +
+          escapeHtml(r.name) + ' · ' + formatBytes(r.size || 0) + (r.mtime ? ' · 更新于 ' + new Date(r.mtime).toLocaleString('zh-CN', { hour12: false }) : '') +
+        '</div></div>' +
+        '<button type="button" class="as-btn as-btn-ghost" id="btnCopyDiary" style="padding:4px 10px;font-size:12px">复制原文</button>' +
+      '</div>' +
+      '<div>' + renderDiaryMarkdown(r.text || '') + '</div>';
+    $('btnCopyDiary').addEventListener('click', async () => {
+      await copyText(r.text || '');
+      toast('日记原文已复制', 'ok');
+    });
+  } catch (e) {
+    $('diaryReader').innerHTML = '<div class="as-empty">读不到日记：' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+async function loadDiaryTab() {
+  try {
+    const r = await apiGet('/api/diary/list');
+    const st = (r && r.state) || { ok: false, code: 'UNCONFIGURED' };
+    S.diaryEntries = Array.isArray(r && r.entries) ? r.entries : [];
+    if (!st.ok) {
+      $('diaryStateBanner').style.display = '';
+      $('diaryStateBanner').innerHTML =
+        '<div class="as-card" style="border-color:rgba(245,185,113,.42);background:rgba(245,185,113,.07)">' +
+          '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="as-pill warn">' + escapeHtml(st.code || 'UNCONFIGURED') + '</span><strong>日记目录尚未就绪</strong></div>' +
+          '<div style="font-size:12.5px;color:var(--text-secondary,#b8c5dc);line-height:1.6">' + escapeHtml(st.hint || '请在 config.json 配置 diary.dir 后重启。') + '</div>' +
+        '</div>';
+      $('diaryList').innerHTML = '<div class="as-empty">目录不可读</div>';
+      $('diaryReader').innerHTML = '<div class="as-empty">配置 diary.dir 后可在此沉浸阅读一手日记。</div>';
+      return;
+    }
+    $('diaryStateBanner').style.display = 'none';
+    renderDiaryList();
+    if (!S.diaryEntries.length) {
+      $('diaryReader').innerHTML = '<div class="as-empty">日记目录已就绪（' + escapeHtml(st.dir || '') + '），但里面还没有 <code>.md</code> 文件。</div>';
+    } else if (!S.activeDiary) {
+      openDiaryDoc(S.diaryEntries[0].name);
+    }
+  } catch (e) {
+    $('diaryList').innerHTML = '<div class="as-empty">读取失败：' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+/* ── 事件绑定 ── */
+document.querySelectorAll('.scope-btn').forEach((b) => {
+  b.addEventListener('click', () => {
+    S.scope = b.dataset.scope;
+    document.querySelectorAll('.scope-btn').forEach((x) => x.classList.toggle('active', x === b));
+    if ($('echoSearchInput').value.trim()) runSearch();
+  });
+});
+$('btnEchoSearch').addEventListener('click', runSearch);
+$('echoSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') runSearch(); });
+
+document.querySelectorAll('#echoTabs .as-tab').forEach((b) => {
+  b.addEventListener('click', () => switchTab(b.dataset.tab, true));
+});
+window.addEventListener('hashchange', () => {
+  const h = location.hash.replace(/^#/, '');
+  if (TABS.has(h)) switchTab(h, false);
+});
+
+$('btnReloadSync').addEventListener('click', async () => { await loadSyncTab(); toast('同步状态已刷新', 'ok'); });
+$('btnTriggerSync').addEventListener('click', async () => {
+  const btn = $('btnTriggerSync');
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/index/sync', {});
+    const payload = (r && r.data && typeof r.data === 'object') ? r.data : r;
+    if (r && r.ok) {
+      toast('已触发后台增量同步', 'ok');
+    } else {
+      toast((payload && (payload.reason || payload.detail || payload.hint)) || (r && r.error) || '未能启动同步', 'warn');
+    }
+    setTimeout(loadSyncTab, 900);
+  } catch (e) {
+    toast('触发失败：' + e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('btnRunDoctor').addEventListener('click', async () => {
+  $('btnRunDoctor').disabled = true;
+  await loadDoctorTab(true);
+  $('btnRunDoctor').disabled = false;
+  toast('ECHO 体检已更新', 'ok');
+});
+
+$('diaryFilter').addEventListener('input', (e) => {
+  S.diaryFilter = e.target.value;
+  renderDiaryList();
+});
+
+$('btnCloseEv').addEventListener('click', closeEvidenceDrawer);
+$('evMask').addEventListener('click', closeEvidenceDrawer);
+$('btnCopyPtr').addEventListener('click', async () => {
+  if (!S.currentPtr) return;
+  await copyText(S.currentPtr);
+  toast('门牌已复制：' + S.currentPtr, 'ok');
+});
+
+const h = location.hash.replace(/^#/, '');
+if (TABS.has(h)) switchTab(h, false);
+
+Promise.all([loadSyncTab(), loadDoctorTab(false), loadDiaryTab()]);
+createPoller(loadSyncTab, 20000, { immediate: false }).start();
+</script>
+</body>
+</html>

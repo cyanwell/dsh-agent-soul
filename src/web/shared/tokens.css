@@ -1,0 +1,247 @@
+/* ============================================================================
+   AgentSoul v4 Design Tokens — 「月曜星夜 × 墨曜玻璃」 (Obsidian Starlight Glass)
+   Zero-build CSS design tokens shared across all AgentSoul v4 web workspaces.
+   ============================================================================ */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* ── 核心背景层次 ──────────────────────────────────────────────────────── */
+  --bg-void: #070A12;
+  --bg-canvas: #0B101D;
+  --bg-surface: rgba(15, 22, 38, 0.72);
+  --bg-surface-strong: rgba(18, 26, 46, 0.88);
+  --bg-elevated: rgba(24, 34, 58, 0.82);
+  --bg-input: rgba(10, 15, 28, 0.78);
+  --bg-hover: rgba(118, 169, 250, 0.09);
+  --bg-active: rgba(118, 169, 250, 0.16);
+
+  /* ── 边线与辉光 ────────────────────────────────────────────────────────── */
+  --border-subtle: rgba(148, 179, 255, 0.12);
+  --border-default: rgba(148, 179, 255, 0.18);
+  --border-glow: rgba(147, 197, 253, 0.30);
+  --border-violet: rgba(167, 139, 250, 0.32);
+
+  /* ── 文字层次（WCAG AA+） ──────────────────────────────────────────────── */
+  --text-primary: #EEF3FF;
+  --text-secondary: #A6B4D0;
+  --text-muted: #6C7C9D;
+
+  /* ── 统一语义色（2D / 3D 星系 / Live2D 严格一致） ──────────────────────── */
+  --accent-ice: #76A9FA;
+  --accent-violet: #A78BFA;
+  --status-ok: #3DD9B3;
+  --status-warn: #F5B841;
+  --status-bad: #F87171;
+  --status-info: #60A5FA;
+
+  /* ── 语义柔底与边框 ────────────────────────────────────────────────────── */
+  --status-ok-bg: rgba(61, 217, 179, 0.12);
+  --status-ok-border: rgba(61, 217, 179, 0.34);
+  --status-warn-bg: rgba(245, 184, 65, 0.13);
+  --status-warn-border: rgba(245, 184, 65, 0.36);
+  --status-bad-bg: rgba(248, 113, 113, 0.13);
+  --status-bad-border: rgba(248, 113, 113, 0.38);
+  --status-info-bg: rgba(96, 165, 250, 0.13);
+  --status-info-border: rgba(96, 165, 250, 0.34);
+  --accent-gradient: linear-gradient(135deg, #76A9FA 0%, #A78BFA 100%);
+  --card-spotlight: rgba(118, 169, 250, 0.14);
+  --card-spotlight-2: rgba(167, 139, 250, 0.07);
+
+  /* ── 动效曲线与层次 ────────────────────────────────────────────────────── */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --dur-fast: 150ms;
+  --dur-base: 240ms;
+  --dur-slow: 420ms;
+
+  /* ── 圆角与阴影 ────────────────────────────────────────────────────────── */
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+  --shadow-glass: 0 12px 40px rgba(3, 6, 16, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-elevated: 0 22px 60px rgba(2, 5, 14, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --shadow-glow-ice: 0 0 24px rgba(118, 169, 250, 0.28);
+  --shadow-glow-violet: 0 0 24px rgba(167, 139, 250, 0.26);
+
+  /* ── 字体栈 ────────────────────────────────────────────────────────────── */
+  --font-sans: 'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-mono: 'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace;
+
+  /* ── 布局与 Z-Index 层次 ───────────────────────────────────────────────── */
+  --topbar-h: 48px;
+  --z-bg: 0;
+  --z-stage: 10;
+  --z-ui: 20;
+  --z-topbar: 40;
+  --z-drawer: 50;
+  --z-modal: 70;
+  --z-toast: 90;
+
+  /* ── 兼容旧页 --as-* 变量（含彻底修齐的 6 个原幽灵变量） ────────────────── */
+  --as-bg: var(--bg-void);
+  --as-ink: var(--text-primary);
+  --as-dim: var(--text-secondary);
+  --as-dim2: #8B9BB9;
+  --as-weak: var(--text-muted);
+  --as-weak-d: #8696B5;
+
+  --as-ok: var(--status-ok);
+  --as-green: var(--status-ok);
+  --as-warn: var(--status-warn);
+  --as-amber: var(--status-warn);
+  --as-err: var(--status-bad);
+  --as-red: var(--status-bad);
+  --as-pend: var(--accent-ice);
+  --as-violet: var(--accent-violet);
+
+  --as-code-bg: rgba(9, 14, 26, 0.86);
+  --as-overlay: rgba(5, 8, 16, 0.74);
+
+  --as-glass-1: rgba(20, 30, 52, 0.74);
+  --as-glass-2: rgba(11, 17, 31, 0.66);
+  --as-glass-m1: rgba(20, 30, 52, 0.82);
+  --as-glass-m2: rgba(10, 16, 29, 0.76);
+  --as-glass-d1: rgba(18, 27, 47, 0.90);
+  --as-glass-d2: rgba(9, 14, 26, 0.86);
+
+  --as-edge: var(--border-default);
+  --as-edge-2: var(--border-subtle);
+  --as-edge-3: rgba(148, 179, 255, 0.06);
+  --as-edge-hi: var(--border-glow);
+  --as-edge-ok: var(--status-ok-border);
+  --as-edge-warn: var(--status-warn-border);
+  --as-edge-err: var(--status-bad-border);
+
+  --as-tint: rgba(118, 169, 250, 0.12);
+  --as-tint-ok: var(--status-ok-bg);
+  --as-tint-warn: var(--status-warn-bg);
+  --as-tint-err: var(--status-bad-bg);
+
+  --as-r: var(--radius-md);
+  --as-r-sm: var(--radius-sm);
+  --as-r-pill: var(--radius-pill);
+  --as-hi: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --as-hi-2: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --as-drop: 0 14px 36px rgba(3, 6, 16, 0.56);
+  --as-shadow: var(--shadow-glass);
+  --as-glow: var(--shadow-glow-ice);
+  --as-text-shadow: 0 1px 3px rgba(3, 6, 16, 0.78);
+  --as-ease: var(--ease-out);
+
+  --as-s1: 4px;
+  --as-s2: 8px;
+  --as-s3: 12px;
+  --as-s4: 16px;
+  --as-s5: 24px;
+  --as-s6: 32px;
+
+  --as-font: var(--font-sans);
+  --as-font-title: var(--font-sans);
+  --as-font-mono: var(--font-mono);
+
+  --as-nav: linear-gradient(180deg, rgba(16, 24, 42, 0.90), rgba(11, 16, 29, 0.86));
+  --as-scrim-soft: linear-gradient(180deg, rgba(7, 10, 18, 0.42), rgba(7, 10, 18, 0.62) 40%, rgba(7, 10, 18, 0.80));
+  --as-scrim-mid: linear-gradient(180deg, rgba(7, 10, 18, 0.54), rgba(7, 10, 18, 0.70) 40%, rgba(7, 10, 18, 0.86));
+  --as-scrim-dense: linear-gradient(180deg, rgba(7, 10, 18, 0.68), rgba(7, 10, 18, 0.82) 40%, rgba(7, 10, 18, 0.92));
+}
+
+/* ============================================================================
+   浅色主题：[data-theme="paper"] — 宣纸留白清雅风（高对比可读）
+   ============================================================================ */
+[data-theme="paper"] {
+  color-scheme: light;
+
+  --bg-void: #F3EFE6;
+  --bg-canvas: #FAF7F0;
+  --bg-surface: rgba(255, 253, 248, 0.84);
+  --bg-surface-strong: rgba(255, 253, 248, 0.95);
+  --bg-elevated: rgba(246, 241, 232, 0.94);
+  --bg-input: rgba(255, 255, 255, 0.92);
+  --bg-hover: rgba(37, 99, 235, 0.07);
+  --bg-active: rgba(37, 99, 235, 0.13);
+
+  --border-subtle: rgba(30, 41, 59, 0.11);
+  --border-default: rgba(30, 41, 59, 0.16);
+  --border-glow: rgba(37, 99, 235, 0.34);
+  --border-violet: rgba(124, 58, 237, 0.30);
+
+  --text-primary: #162033;
+  --text-secondary: #435066;
+  --text-muted: #64748B;
+
+  --accent-ice: #2563EB;
+  --accent-violet: #7C3AED;
+  --status-ok: #0F9F83;
+  --status-warn: #C97A08;
+  --status-bad: #DC2626;
+  --status-info: #2563EB;
+
+  --status-ok-bg: rgba(15, 159, 131, 0.11);
+  --status-ok-border: rgba(15, 159, 131, 0.32);
+  --status-warn-bg: rgba(201, 122, 8, 0.12);
+  --status-warn-border: rgba(201, 122, 8, 0.34);
+  --status-bad-bg: rgba(220, 38, 38, 0.10);
+  --status-bad-border: rgba(220, 38, 38, 0.32);
+  --status-info-bg: rgba(37, 99, 235, 0.10);
+  --status-info-border: rgba(37, 99, 235, 0.30);
+  --accent-gradient: linear-gradient(135deg, #2563EB 0%, #7C3AED 100%);
+  --card-spotlight: rgba(37, 99, 235, 0.08);
+  --card-spotlight-2: rgba(124, 58, 237, 0.05);
+
+  --shadow-glass: 0 10px 28px rgba(22, 32, 51, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --shadow-elevated: 0 18px 44px rgba(22, 32, 51, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-glow-ice: 0 4px 18px rgba(37, 99, 235, 0.18);
+  --shadow-glow-violet: 0 4px 18px rgba(124, 58, 237, 0.18);
+
+  /* 兼容旧页 --as-* 浅色重映射 */
+  --as-bg: var(--bg-void);
+  --as-ink: var(--text-primary);
+  --as-dim: var(--text-secondary);
+  --as-dim2: #55637A;
+  --as-weak: var(--text-muted);
+  --as-weak-d: #5B6982;
+  --as-ok: var(--status-ok);
+  --as-green: var(--status-ok);
+  --as-warn: var(--status-warn);
+  --as-amber: var(--status-warn);
+  --as-err: var(--status-bad);
+  --as-red: var(--status-bad);
+  --as-pend: var(--accent-ice);
+  --as-violet: var(--accent-violet);
+  --as-code-bg: rgba(236, 231, 220, 0.86);
+  --as-overlay: rgba(22, 32, 51, 0.36);
+
+  --as-glass-1: rgba(255, 253, 248, 0.92);
+  --as-glass-2: rgba(247, 243, 234, 0.88);
+  --as-glass-m1: rgba(255, 253, 248, 0.95);
+  --as-glass-m2: rgba(246, 241, 232, 0.92);
+  --as-glass-d1: rgba(255, 253, 248, 0.98);
+  --as-glass-d2: rgba(244, 239, 229, 0.96);
+
+  --as-edge: var(--border-default);
+  --as-edge-2: var(--border-subtle);
+  --as-edge-3: rgba(30, 41, 59, 0.06);
+  --as-edge-hi: var(--border-glow);
+  --as-edge-ok: var(--status-ok-border);
+  --as-edge-warn: var(--status-warn-border);
+  --as-edge-err: var(--status-bad-border);
+
+  --as-tint: rgba(37, 99, 235, 0.08);
+  --as-tint-ok: var(--status-ok-bg);
+  --as-tint-warn: var(--status-warn-bg);
+  --as-tint-err: var(--status-bad-bg);
+
+  --as-hi: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --as-hi-2: inset 0 1px 0 rgba(255, 255, 255, 1);
+  --as-drop: 0 12px 28px rgba(22, 32, 51, 0.10);
+  --as-shadow: var(--shadow-glass);
+  --as-glow: var(--shadow-glow-ice);
+  --as-text-shadow: none;
+  --as-nav: linear-gradient(180deg, rgba(255, 253, 248, 0.96), rgba(248, 244, 236, 0.92));
+  --as-scrim-soft: linear-gradient(180deg, rgba(243, 239, 230, 0.65), rgba(250, 247, 240, 0.92));
+  --as-scrim-mid: linear-gradient(180deg, rgba(243, 239, 230, 0.78), rgba(250, 247, 240, 0.96));
+  --as-scrim-dense: linear-gradient(180deg, rgba(243, 239, 230, 0.88), rgba(250, 247, 240, 0.99));
+}

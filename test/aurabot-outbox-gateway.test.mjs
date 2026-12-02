@@ -613,13 +613,22 @@ test('ONEBOT_DEFAULT_TIMEOUT_MS 与 OneBot client 的实际默认同源（改一
     'client.js 的默认超时变了 —— 适配层的 ONEBOT_DEFAULT_TIMEOUT_MS 必须跟着变')
 })
 
-test('core-entry 的装配处：交出去的是 selectAurabotOutbox 的结果，不是裸 outbox', () => {
-  const src = readFileSync(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')
-  assert.match(src, /import \{ selectAurabotOutbox \} from '\.\/aurabot\/adapter\/outbox-gateway\.mjs'/)
-  assert.match(src, /const aurabotOutbox = selectAurabotOutbox\(_egress\.mode, outbox\)/)
-  assert.match(src, /outbox: aurabotOutbox,/)
-  // services 块里的条目缩进是 6 格；顶层那个 createEventsIngress 的 outbox 是 2 格，不受影响
-  assert.doesNotMatch(src, /^ {6}outbox,$/m, 'services 里不许再把裸 outbox 直接交出去')
+test('Aurabot 的装配处：交出去的是 selectAurabotOutbox 的结果，不是裸 outbox', () => {
+  const mountSrc = readFileSync(new URL('../src/aurabot/adapter/mount.mjs', import.meta.url), 'utf8')
+  assert.match(mountSrc, /import \{ selectAurabotOutbox \} from '\.\/outbox-gateway\.mjs'/)
+  assert.match(mountSrc, /const aurabotOutbox = selectAurabotOutbox\(egressMode, outbox\)/)
+  assert.equal((mountSrc.match(/outbox: aurabotOutbox,/g) || []).length, 2, 'mount.mjs 两种 runtime 都只交选出来的那个出站口')
+  assert.doesNotMatch(mountSrc, /^\s*outbox,\s*$/m, 'mount.mjs services 里不许再把裸 outbox 直接交出去')
+
+  const coreSrc = readFileSync(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')
+  if (/mountAurabot\s*\(/.test(coreSrc)) {
+    assert.match(coreSrc, /mountAurabot\(\{[^}]*\boutbox\b[^}]*egressMode: _egress\.mode[^}]*\}\)/)
+  } else {
+    assert.match(coreSrc, /import \{ selectAurabotOutbox \} from '\.\/aurabot\/adapter\/outbox-gateway\.mjs'/)
+    assert.match(coreSrc, /const aurabotOutbox = selectAurabotOutbox\(_egress\.mode, outbox\)/)
+    assert.match(coreSrc, /outbox: aurabotOutbox,/)
+    assert.doesNotMatch(coreSrc, /^ {6}outbox,$/m, 'services 里不许再把裸 outbox 直接交出去')
+  }
 })
 
 

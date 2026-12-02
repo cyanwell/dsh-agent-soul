@@ -1,0 +1,684 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 事件与群聊中心</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .ev-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .ev-head h1 { margin: 0; font-size: 22px; font-weight: 600; }
+  .tab-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 6px;
+    margin-left: 6px;
+    border-radius: 999px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 10.5px;
+    background: rgba(138, 196, 255, 0.16);
+    color: var(--accent-ice, #8ac4ff);
+  }
+  .tab-badge.hot {
+    background: rgba(245, 185, 113, 0.22);
+    color: var(--status-warn, #f5b971);
+  }
+  .tab-panel {
+    display: none;
+    animation: fadeUp .25s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+  }
+  .tab-panel.active { display: block; }
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(7px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* Waker 瓷砖与行 */
+  .view-tiles {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .vtile {
+    padding: 12px 13px;
+    border-radius: var(--radius-md, 12px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.72));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    cursor: pointer;
+    transition: all .18s ease;
+    text-align: left;
+  }
+  .vtile:hover {
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.34));
+    transform: translateY(-1px);
+  }
+  .vtile.active {
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.16), rgba(167, 139, 250, 0.12));
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
+  }
+  .vtile .n {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 22px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary, #eef3ff);
+  }
+  .vtile .k {
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+    margin-top: 2px;
+  }
+  .waker-row {
+    padding: 13px 15px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .waker-row:last-child { border-bottom: none; }
+  .waker-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-primary, #eef3ff);
+    line-height: 1.55;
+    word-break: break-word;
+  }
+  .waker-meta {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: 5px;
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+  }
+  .charter-note {
+    margin-top: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(167, 139, 250, 0.08);
+    border-left: 2px solid var(--accent-violet, #a78bfa);
+    font-size: 12px;
+    color: var(--text-secondary, #b8c5dc);
+  }
+
+  /* Ask 提问卡 */
+  .ask-card {
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-md, 14px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.78));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.15));
+    transition: border-color .18s ease;
+  }
+  .ask-card.block {
+    border-left: 3px solid var(--status-warn, #f5b971);
+    box-shadow: 0 0 24px rgba(245, 185, 113, 0.08);
+  }
+  .ask-q {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary, #f3f7ff);
+    line-height: 1.55;
+  }
+  .ask-detail {
+    margin-top: 7px;
+    font-size: 13px;
+    color: var(--text-secondary, #b2bfd6);
+    white-space: pre-wrap;
+    line-height: 1.65;
+  }
+  .ask-actions {
+    margin-top: 12px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .ask-custom {
+    margin-top: 10px;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ask-custom.open { display: flex; }
+
+  /* Aurabot 区域 */
+  .kv-line {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.1));
+    font-size: 12.5px;
+  }
+  .kv-line:last-child { border-bottom: none; }
+  .kv-line .k { color: var(--text-muted, #8693ad); }
+  .kv-line .v {
+    color: var(--text-primary, #eef3ff);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    text-align: right;
+    word-break: break-all;
+  }
+  .aurabot-frame-wrap {
+    margin-top: 14px;
+    border-radius: var(--radius-lg, 16px);
+    overflow: hidden;
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.25));
+    background: rgba(8, 11, 20, 0.9);
+    display: none;
+  }
+  .aurabot-frame-wrap.open { display: block; }
+  .aurabot-frame-wrap iframe {
+    width: 100%;
+    height: 76vh;
+    min-height: 540px;
+    border: 0;
+    display: block;
+  }
+
+  @media (max-width: 960px) {
+    .view-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (max-width: 560px) {
+    .view-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <div class="ev-head">
+    <div>
+      <h1>事件、待答与内置 Aurabot 中心</h1>
+      <div style="font-size:12.5px;color:var(--text-muted,#8693ad);margin-top:4px">
+        统一收拢唤醒台账 (Waker)、异步提问决策 (Ask) 与完整内置 Aurabot Native 社交状态
+      </div>
+    </div>
+    <button class="as-btn as-btn-ghost" id="btnRefresh" type="button">立即刷新</button>
+  </div>
+
+  <div class="as-tabs" id="evTabs" style="margin-bottom:18px">
+    <button class="as-tab active" data-tab="waker" type="button">唤醒台账 (Waker)<span class="tab-badge" id="badgeWaker">0</span></button>
+    <button class="as-tab" data-tab="ask" type="button">向你提问 (Ask)<span class="tab-badge" id="badgeAsk">0</span></button>
+    <button class="as-tab" data-tab="aurabot" type="button">内置 Aurabot Native<span class="tab-badge" id="badgeAb">—</span></button>
+  </div>
+
+  <!-- Tab 1: 唤醒台账 (Waker) -->
+  <section class="tab-panel active" id="panel-waker">
+    <div class="as-card" id="liveBanner" style="margin-bottom:14px;padding:11px 16px;font-size:12.5px">
+      实时队列状态加载中…
+    </div>
+    <div class="view-tiles" id="wakerTiles"></div>
+    <div class="as-card" style="padding:0;overflow:hidden" id="wakerList">
+      <div class="as-empty">加载唤醒台账中…</div>
+    </div>
+  </section>
+
+  <!-- Tab 2: 向你提问 (Ask) -->
+  <section class="tab-panel" id="panel-ask">
+    <div id="askOpenList"><div class="as-card"><div class="as-empty">读取待答问题中…</div></div></div>
+    <details class="as-card" style="margin-top:16px" id="askArchive">
+      <summary style="cursor:pointer;font-size:13.5px;font-weight:500;color:var(--text-secondary,#b2bfd6);user-select:none">
+        已答归档（<span id="askDoneCount">0</span> 条）
+      </summary>
+      <div id="askDoneList" style="margin-top:12px"></div>
+    </details>
+  </section>
+
+  <!-- Tab 3: 内置 Aurabot Native -->
+  <section class="tab-panel" id="panel-aurabot">
+    <div class="as-card" id="abHeroCard" style="margin-bottom:14px">
+      <div class="as-empty">读取内置 Aurabot Native 运行状态…</div>
+    </div>
+
+    <div class="as-grid-3" id="abDiagGrid" style="margin-bottom:14px">
+      <div class="as-card as-skeleton" style="min-height:140px"></div>
+      <div class="as-card as-skeleton" style="min-height:140px"></div>
+      <div class="as-card as-skeleton" style="min-height:140px"></div>
+    </div>
+
+    <div class="as-card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div>
+        <strong style="font-size:14px">完整 Aurabot Native 控制面板</strong>
+        <div style="font-size:12px;color:var(--text-muted,#8693ad);margin-top:3px">
+          Aurabot 为 AgentSoul v4 原生内置社交闭环模块，可直接在下方内嵌操控或在独立标签页打开 <code>/aurabot</code>。
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="as-btn as-btn-primary" id="btnToggleEmbed" type="button">展开内嵌控制面板</button>
+        <a class="as-btn as-btn-ghost" href="/aurabot" target="_blank" rel="noopener" style="text-decoration:none">独立页打开 /aurabot ↗</a>
+      </div>
+    </div>
+
+    <div class="aurabot-frame-wrap" id="abFrameWrap">
+      <iframe id="abIframe" title="Aurabot Native 控制面板"></iframe>
+    </div>
+  </section>
+</div>
+
+<script type="module">
+import { initShell, toast } from '/shared/shell.js';
+import {
+  apiGet,
+  apiPost,
+  createPoller,
+  escapeHtml,
+} from '/shared/api.js';
+
+initShell({
+  active: 'events',
+  title: '事件与群聊中心',
+  subtitle: '唤醒台账 · 异步决策提问 · 内置 Aurabot Native',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const S = {
+  tab: 'waker',
+  wakerView: 'all',
+  wakerData: null,
+  liveData: null,
+  embedOpen: false,
+};
+
+const TABS = new Set(['waker', 'ask', 'aurabot']);
+
+function switchTab(t, updateHash = true) {
+  const target = TABS.has(t) ? t : 'waker';
+  S.tab = target;
+  document.querySelectorAll('#evTabs .as-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === target));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + target));
+  if (updateHash && location.hash !== '#' + target) history.replaceState(null, '', '#' + target);
+}
+
+function fmtAgo(iso) {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso ? String(iso).slice(0, 16) : '—';
+  const mins = Math.round((Date.now() - ms) / 60000);
+  if (mins < 1) return '刚刚';
+  if (mins < 60) return mins + ' 分钟前';
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return hrs + ' 小时前';
+  return Math.round(hrs / 24) + ' 天前';
+}
+
+/* ── 1. Waker 台账 ── */
+function renderWaker() {
+  const d = S.wakerData;
+  const lv = S.liveData;
+
+  if (lv) {
+    const w = lv.waiting || {};
+    const inf = (lv.inflight || []).length;
+    const fails = (lv.fails || []).length;
+    const st = lv.stale || {};
+    $('liveBanner').innerHTML =
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+          '<strong>实时事件流</strong>' +
+          '<span class="as-pill ' + ((w.pending || 0) > 0 ? 'warn' : 'ok') + '">等待中 ' + (w.pending || 0) + '</span>' +
+          '<span class="as-pill ' + ((w.blocked || 0) > 0 ? 'bad' : 'info') + '">已拦截 ' + (w.blocked || 0) + '</span>' +
+          '<span class="as-pill info">10m 在途投递 ' + inf + '</span>' +
+          (fails > 0 ? '<span class="as-pill bad">近期失败 ' + fails + '</span>' : '') +
+        '</div>' +
+        '<span style="font-size:11px;color:var(--text-muted,#8693ad)">' +
+          ((st.inflight || st.fails) ? ('另有更早历史记录已折叠（在途 ' + (st.inflight || 0) + ' / 失败 ' + (st.fails || 0) + '）') : '全部为 10 分钟内实时态') +
+        '</span>' +
+      '</div>';
+  }
+
+  if (!d || d.ok === false) {
+    $('wakerList').innerHTML = '<div class="as-empty">' + escapeHtml((d && d.error) || '台账暂不可读') + '</div>';
+    return;
+  }
+
+  const badge = Number(d.badge || 0);
+  const bw = $('badgeWaker');
+  bw.textContent = String(badge);
+  bw.classList.toggle('hot', badge > 0);
+
+  const v = d.views || {};
+  const allCombined = [];
+  const seenKey = new Set();
+  for (const k of ['act', 'audit', 'blocked', 'done', 'auto']) {
+    for (const item of (v[k] || [])) {
+      if (item && !seenKey.has(item.key)) {
+        seenKey.add(item.key);
+        allCombined.push({ ...item, _view: k });
+      }
+    }
+  }
+
+  const c = d.counts || {};
+  const tiles = [
+    { id: 'all', label: '全部记录', n: allCombined.length },
+    { id: 'act', label: '待处理 / 待判定', n: c.act ?? (v.act || []).length },
+    { id: 'audit', label: '待审计', n: c.audit ?? (v.audit || []).length },
+    { id: 'blocked', label: '已拦截', n: (v.blocked || []).length },
+    { id: 'done', label: '已执行', n: c.done ?? (v.done || []).length },
+    { id: 'auto', label: '自主决定', n: c.auto ?? (v.auto || []).length },
+  ];
+
+  $('wakerTiles').innerHTML = tiles.map((t) => (
+    '<button type="button" class="vtile' + (S.wakerView === t.id ? ' active' : '') + '" data-wv="' + t.id + '">' +
+      '<div class="n">' + t.n + '</div>' +
+      '<div class="k">' + escapeHtml(t.label) + '</div>' +
+    '</button>'
+  )).join('');
+  $('wakerTiles').querySelectorAll('.vtile').forEach((btn) => {
+    btn.addEventListener('click', () => { S.wakerView = btn.dataset.wv; renderWaker(); });
+  });
+
+  const rows = S.wakerView === 'all' ? allCombined : (v[S.wakerView] || []);
+  if (!rows.length) {
+    $('wakerList').innerHTML = '<div class="as-empty">当前筛选视图下没有台账条目。</div>';
+    return;
+  }
+
+  $('wakerList').innerHTML = rows.map((e) => {
+    const canDecide = S.wakerView === 'act' || S.wakerView === 'audit' || e._view === 'act' || e._view === 'audit';
+    const charterCls = e.charter === 'pass' ? 'ok' : (e.charter === 'block' ? 'bad' : 'warn');
+    return '<div class="waker-row">' +
+      '<div style="flex:1;min-width:240px">' +
+        '<div class="waker-title">' + escapeHtml(e.title || '（无标题事件）') + '</div>' +
+        '<div class="waker-meta">' +
+          '<span>' + escapeHtml(e.t ? String(e.t).replace('T', ' ').slice(0, 16) : '—') + '</span>' +
+          (e.from ? '<span class="as-pill info">来源 ' + escapeHtml(e.from) + '</span>' : '') +
+          (e.tier ? '<span class="as-pill info">' + escapeHtml(e.tier) + '</span>' : '') +
+          (e.charter ? '<span class="as-pill ' + charterCls + '">宪章 ' + escapeHtml(e.charter) + '</span>' : '') +
+          (e.decision ? '<span class="as-pill ok">判定 ' + escapeHtml(e.decision) + '</span>' : '') +
+        '</div>' +
+        (e.charterNote ? '<div class="charter-note">宪章理由：' + escapeHtml(e.charterNote) + '</div>' : '') +
+        (e.note ? '<div style="margin-top:4px;font-size:11.5px;color:var(--text-muted,#8693ad)">备注：' + escapeHtml(e.note) + '</div>' : '') +
+      '</div>' +
+      (canDecide
+        ? '<div style="display:flex;gap:6px;flex-wrap:wrap;flex:none">' +
+            '<button type="button" class="as-btn as-btn-primary" data-wk="' + escapeHtml(e.key) + '" data-wd="resume" data-wc="pass" style="padding:5px 11px;font-size:12px">放行接手</button>' +
+            '<button type="button" class="as-btn as-btn-ghost" data-wk="' + escapeHtml(e.key) + '" data-wd="hold" data-wc="pass" style="padding:5px 10px;font-size:12px">搁置</button>' +
+            '<button type="button" class="as-btn as-btn-danger" data-wk="' + escapeHtml(e.key) + '" data-wd="drop" data-wc="block" style="padding:5px 10px;font-size:12px">拦截</button>' +
+          '</div>'
+        : '') +
+    '</div>';
+  }).join('');
+
+  $('wakerList').querySelectorAll('button[data-wk]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const r = await apiPost('/api/waker/decide', {
+          key: btn.dataset.wk,
+          decision: btn.dataset.wd,
+          charter: btn.dataset.wc,
+          charterNote: '事件中心人工判定',
+        });
+        if (!r || !r.ok) throw new Error((r && r.error) || '写回台账失败');
+        toast('已写入判定：' + btn.dataset.wd + ' / ' + btn.dataset.wc, 'ok');
+        await loadWaker();
+      } catch (err) {
+        btn.disabled = false;
+        toast('判定失败：' + err.message, 'bad');
+      }
+    });
+  });
+}
+
+async function loadWaker() {
+  const [w, l] = await Promise.all([
+    apiGet('/api/waker').catch((e) => ({ ok: false, error: e.message })),
+    apiGet('/api/live').catch(() => null),
+  ]);
+  S.wakerData = w;
+  S.liveData = l;
+  renderWaker();
+}
+
+/* ── 2. Ask 待答提问 ── */
+async function submitAnswer(qid, text, cardEl) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) { toast('回答不能为空', 'warn'); return; }
+  cardEl.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  try {
+    const r = await apiPost('/api/answer', { questionId: qid, text: trimmed, by: 'events-ask' });
+    if (!r || !r.ok) throw new Error((r && r.error) || '写回失败');
+    toast('已提交回答，将在下一轮上下文中生效', 'ok');
+    await loadAsk();
+  } catch (e) {
+    cardEl.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+    toast('提交失败：' + e.message, 'bad');
+  }
+}
+
+async function loadAsk() {
+  try {
+    const j = await apiGet('/api/questions');
+    const open = (j && Array.isArray(j.open) ? j.open : []).slice().sort((a, b) => {
+      const pa = a.urgency === 'block' ? 0 : 1;
+      const pb = b.urgency === 'block' ? 0 : 1;
+      return pa !== pb ? pa - pb : String(a.askedAt || '').localeCompare(String(b.askedAt || ''));
+    });
+    const done = (j && Array.isArray(j.answered)) ? j.answered : [];
+
+    const ba = $('badgeAsk');
+    ba.textContent = String(open.length);
+    ba.classList.toggle('hot', open.length > 0);
+    $('askDoneCount').textContent = String(done.length);
+
+    const openHost = $('askOpenList');
+    openHost.innerHTML = '';
+    if (!open.length) {
+      openHost.innerHTML = '<div class="as-card"><div class="as-empty">当前没有待你拍板的问题。AgentSoul 能自主决定的事不会打扰你。</div></div>';
+    } else {
+      for (const q of open) {
+        const card = document.createElement('div');
+        card.className = 'ask-card' + (q.urgency === 'block' ? ' block' : '');
+
+        const metaTags = [];
+        if (q.urgency === 'block') metaTags.push('<span class="as-pill warn">阻塞等待中</span>');
+        if (q.delivered === false) metaTags.push('<span class="as-pill bad">通知未送达</span>');
+        if (q.sessionId) metaTags.push('<span>会话 ' + escapeHtml(String(q.sessionId).slice(0, 20)) + '</span>');
+        if (q.askedAt) metaTags.push('<span>' + escapeHtml(fmtAgo(q.askedAt)) + '</span>');
+
+        card.innerHTML =
+          '<div class="ask-q">' + escapeHtml(q.question || '') + '</div>' +
+          (q.detail ? '<div class="ask-detail">' + escapeHtml(q.detail) + '</div>' : '') +
+          '<div class="waker-meta">' + metaTags.join('') + '</div>';
+
+        const acts = document.createElement('div');
+        acts.className = 'ask-actions';
+        const presets = (Array.isArray(q.options) && q.options.length) ? q.options : ['是', '否'];
+        for (const opt of presets) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'as-btn ' + (opt === '是' ? 'as-btn-primary' : 'as-btn-ghost');
+          b.textContent = String(opt);
+          b.addEventListener('click', () => submitAnswer(q.id, opt, card));
+          acts.appendChild(b);
+        }
+        const bCustom = document.createElement('button');
+        bCustom.type = 'button';
+        bCustom.className = 'as-btn as-btn-ghost';
+        bCustom.textContent = '自定义回答…';
+        acts.appendChild(bCustom);
+        card.appendChild(acts);
+
+        const custom = document.createElement('div');
+        custom.className = 'ask-custom';
+        custom.innerHTML =
+          '<textarea class="as-input" rows="3" placeholder="输入你的具体决定或补充条件… (Ctrl+Enter 发送)"></textarea>' +
+          '<div style="display:flex;gap:8px">' +
+            '<button type="button" class="as-btn as-btn-primary btn-send-custom">送出回答</button>' +
+            '<button type="button" class="as-btn as-btn-ghost btn-cancel-custom">取消</button>' +
+          '</div>';
+        card.appendChild(custom);
+
+        const ta = custom.querySelector('textarea');
+        bCustom.addEventListener('click', () => { custom.classList.add('open'); ta.focus(); });
+        custom.querySelector('.btn-cancel-custom').addEventListener('click', () => custom.classList.remove('open'));
+        custom.querySelector('.btn-send-custom').addEventListener('click', () => submitAnswer(q.id, ta.value, card));
+        ta.addEventListener('keydown', (ev) => {
+          if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') submitAnswer(q.id, ta.value, card);
+        });
+        openHost.appendChild(card);
+      }
+    }
+
+    $('askDoneList').innerHTML = done.length
+      ? done.map((q) => (
+          '<div class="ask-card" style="opacity:.78">' +
+            '<div class="ask-q" style="font-size:14px">' + escapeHtml(q.question || '') + '</div>' +
+            '<div style="margin-top:8px;padding:8px 11px;border-radius:9px;background:rgba(94,234,212,.09);font-size:13px;color:var(--status-ok,#5eead4)">' +
+              '你的回答：' + escapeHtml(q.answer || '') + (q.answeredAt ? ' · ' + escapeHtml(fmtAgo(q.answeredAt)) : '') +
+            '</div>' +
+          '</div>'
+        )).join('')
+      : '<div class="as-empty" style="padding:10px 0">暂无已回答归档。</div>';
+  } catch (e) {
+    $('askOpenList').innerHTML = '<div class="as-card"><div class="as-empty">读取失败：' + escapeHtml(e.message) + '</div></div>';
+  }
+}
+
+/* ── 3. 内置 Aurabot Native ── */
+async function loadAurabot() {
+  const [st, legacy, ob, qq] = await Promise.all([
+    apiGet('/api/aurabot/status').catch(() => null),
+    apiGet('/api/aurabot').catch(() => null),
+    apiGet('/api/outbox?limit=8').catch(() => null),
+    apiGet('/api/qq').catch(() => null),
+  ]);
+
+  const state = (st && st.state) || 'unknown';
+  const mode = (st && st.mode) || 'native';
+  const pillCls = state === 'mounted' ? 'ok' : (state === 'failed' ? 'bad' : (state === 'disabled' ? 'warn' : 'info'));
+  const stateLabel = {
+    mounted: '已挂载运行中',
+    loading: '初始化挂载中',
+    disabled: '配置显式关闭',
+    managed: '托管预检跳过',
+    failed: '挂载失败（已降级）',
+  }[state] || state;
+
+  $('badgeAb').textContent = state === 'mounted' ? mode : state;
+
+  $('abHeroCard').innerHTML =
+    '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap">' +
+      '<div>' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+          '<strong style="font-size:16px">Aurabot Native（AgentSoul v4 完整内置社交引擎）</strong>' +
+          '<span class="as-pill ' + pillCls + '">' + escapeHtml(stateLabel) + '</span>' +
+          '<span class="as-pill info">模式：' + escapeHtml(mode) + '</span>' +
+        '</div>' +
+        '<p style="margin:8px 0 0;font-size:13px;color:var(--text-secondary,#b2bfd6);line-height:1.65">' +
+          escapeHtml((st && st.reason) || '读取内置挂载状态中…') +
+        '</p>' +
+        (st && st.error ? '<p style="margin:6px 0 0;font-size:12px;color:var(--status-bad,#f87171);font-family:var(--font-mono,monospace)">错误详情：' + escapeHtml(st.error) + '</p>' : '') +
+        (state === 'disabled'
+          ? '<p style="margin:6px 0 0;font-size:12px;color:var(--text-muted,#8693ad)">排查指引：前往 <a href="/settings" style="color:var(--accent-ice,#8ac4ff)">设置 → 内置 Aurabot Native</a> 打开 <code>aurabot.enabled</code> 并重启 Core。</p>'
+          : (state === 'failed'
+            ? '<p style="margin:6px 0 0;font-size:12px;color:var(--text-muted,#8693ad)">排查指引：请检查 OneBot / 运行配置与启动日志；核心记忆、换气与多宿主能力不受影响。</p>'
+            : '')) +
+      '</div>' +
+      '<a href="/settings" class="as-btn as-btn-ghost" style="text-decoration:none">配置运行模式</a>' +
+    '</div>';
+
+  // 卡 1：出站口 (Outbox)
+  const obStats = (ob && ob.stats) || {};
+  const obCard =
+    '<div class="as-card">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+        '<strong>出站网关 (Outbox)</strong>' +
+        '<span class="as-pill ' + (ob && ob.mode === 'on' ? 'ok' : 'warn') + '">' + escapeHtml((ob && ob.mode) || 'off') + '</span>' +
+      '</div>' +
+      '<div class="kv-line"><span class="k">egress.mode</span><span class="v">' + escapeHtml((ob && ob.egressMode) || 'off') + '</span></div>' +
+      '<div class="kv-line"><span class="k">网关主机</span><span class="v">' + escapeHtml((ob && ob.host) || '未配置') + '</span></div>' +
+      '<div class="kv-line"><span class="k">已发 / 去重 / 失败</span><span class="v">' + (obStats.sent ?? 0) + ' / ' + (obStats.deduped ?? 0) + ' / ' + (obStats.failed ?? 0) + '</span></div>' +
+      '<div class="kv-line"><span class="k">白名单动作数</span><span class="v">' + ((ob && ob.actions && ob.actions.length) || 0) + ' 项</span></div>' +
+    '</div>';
+
+  // 卡 2：QQ 只读工具接线
+  const qqClient = (qq && qq.client) || {};
+  const qqBridge = (qq && qq.bridge) || {};
+  const qqCard =
+    '<div class="as-card">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+        '<strong>QQ 只读面 (/api/qq)</strong>' +
+        '<span class="as-pill ' + (qqClient.configured || qqBridge.configured ? 'ok' : 'info') + '">' +
+          ((qq && qq.tools && qq.tools.length) || 0) + ' 个工具' +
+        '</span>' +
+      '</div>' +
+      '<div class="kv-line"><span class="k">OneBot 客户端</span><span class="v">' + (qqClient.configured ? '已配置' : '未配置') + '</span></div>' +
+      '<div class="kv-line"><span class="k">Bridge 控制台</span><span class="v">' + (qqBridge.configured ? '已配置' : '未配置') + '</span></div>' +
+      '<div class="kv-line"><span class="k">累计调用</span><span class="v">' + ((qqClient.calls || 0) + (qqBridge.calls || 0)) + ' 次</span></div>' +
+      '<div style="margin-top:8px;font-size:11px;color:var(--text-muted,#8693ad);line-height:1.5">脱敏说明：此视图绝不暴露令牌与私聊正文。</div>' +
+    '</div>';
+
+  // 卡 3：资料统计（/api/aurabot 白名单快照）
+  const cnt = (legacy && legacy.counts) || {};
+  const cfg = (legacy && legacy.config) || {};
+  const profileCard =
+    '<div class="as-card">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+        '<strong>社交资产快照</strong>' +
+        '<span class="as-pill ' + (legacy && legacy.ok ? 'ok' : 'info') + '">' + (legacy && legacy.unconfigured ? '独立原生目录' : (legacy && legacy.ok ? '白名单已读' : '待配置')) + '</span>' +
+      '</div>' +
+      (legacy && legacy.ok
+        ? '<div class="kv-line"><span class="k">人格 / 表情库</span><span class="v">' + (cnt.personas || 0) + ' / ' + (cnt.stickers || 0) + '</span></div>' +
+          '<div class="kv-line"><span class="k">QQ 会话 / 聊天日志</span><span class="v">' + ((legacy.chats && legacy.chats.count) || 0) + ' / ' + (cnt.chatlog || 0) + '</span></div>' +
+          '<div class="kv-line"><span class="k">试运行 / 长任务</span><span class="v">' + (cfg.dryRun ? '试运行' : '实发') + ' · ' + (cfg.longTasks ? '开' : '关') + '</span></div>' +
+          (legacy.mood ? '<div class="kv-line"><span class="k">当前心情值</span><span class="v">' + legacy.mood.value + ' / 100</span></div>' : '')
+        : '<div style="font-size:12px;color:var(--text-muted,#8693ad);line-height:1.65;margin-top:4px">' +
+            escapeHtml((legacy && legacy.error) || '请直接打开下方 Aurabot Native 控制面板查看实时配置与群聊状态。') +
+          '</div>') +
+    '</div>';
+
+  $('abDiagGrid').innerHTML = obCard + qqCard + profileCard;
+}
+
+/* ── 事件绑定 ── */
+document.querySelectorAll('#evTabs .as-tab').forEach((b) => {
+  b.addEventListener('click', () => switchTab(b.dataset.tab, true));
+});
+window.addEventListener('hashchange', () => {
+  const h = location.hash.replace(/^#/, '');
+  if (TABS.has(h)) switchTab(h, false);
+});
+
+$('btnToggleEmbed').addEventListener('click', () => {
+  S.embedOpen = !S.embedOpen;
+  $('abFrameWrap').classList.toggle('open', S.embedOpen);
+  $('btnToggleEmbed').textContent = S.embedOpen ? '收起内嵌控制面板' : '展开内嵌控制面板';
+  if (S.embedOpen && !$('abIframe').getAttribute('src')) {
+    $('abIframe').setAttribute('src', '/aurabot');
+  }
+});
+
+$('btnRefresh').addEventListener('click', async () => {
+  await Promise.all([loadWaker(), loadAsk(), loadAurabot()]);
+  toast('事件中心数据已刷新', 'ok');
+});
+
+const h = location.hash.replace(/^#/, '');
+if (TABS.has(h)) switchTab(h, false);
+
+Promise.all([loadWaker(), loadAsk(), loadAurabot()]);
+createPoller(loadWaker, 15000, { immediate: false }).start();
+createPoller(loadAsk, 12000, { immediate: false }).start();
+</script>
+</body>
+</html>

@@ -79,8 +79,19 @@ export function openDatabase(filePath, options) {
     fail(CODES.INVALID_INPUT, 'openDatabase requires a file path or :memory:', { filePath });
   }
   const mod = sqliteModule();
-  const db = new mod.DatabaseSync(filePath, { readOnly: o.readOnly === true });
+  const dbOpts = { readOnly: o.readOnly === true };
+  if (o.readBigInts === true) dbOpts.readBigInts = true;
+  const db = new mod.DatabaseSync(filePath, dbOpts);
   return db;
+}
+
+/** 打开外部只读 SQLite 库（如宿主摘要库），统一收口在 engine.mjs 单一入口内。 */
+export function openExternalReadonly(filePath, options) {
+  const o = options || {};
+  return openDatabase(filePath, {
+    readOnly: true,
+    readBigInts: o.readBigInts === true,
+  });
 }
 
 // 连接级 PRAGMA 集中在这里，避免每个调用点各设一套。

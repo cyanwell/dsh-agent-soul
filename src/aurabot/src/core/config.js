@@ -82,7 +82,9 @@ export const DEFAULTS = {
     enabled: true,
     faces: true, // 回复里能夹 QQ 自带的小黄脸（<face:名字>）
     autoChance: 0.35, // 文字回复自动配一张表情的概率
+    randomFallback: false, // 匹配不到标签时是否随机发一张（默认关闭，避免乱发未审核表情）
     collect: true, // 偷表情
+    collectFrom: 'owner', // 'owner' = 只收主人发的（默认） | 'whitelist' | 'all' = 白名单会话内所有人都收
     fromGroups: true,
     fromPrivate: true,
     maxPerHour: 20,
@@ -265,6 +267,8 @@ export function normalize(raw) {
   c.voice.autoMaxChars = num(c.voice.autoMaxChars, 80, 1, 500)
   c.stickers.autoChance = num(c.stickers.autoChance, 0.35, 0, 1)
   c.stickers.faces = c.stickers.faces !== false
+  c.stickers.randomFallback = bool(c.stickers.randomFallback, false)
+  c.stickers.collectFrom = ['owner', 'whitelist', 'all'].includes(c.stickers.collectFrom) ? c.stickers.collectFrom : 'owner'
   c.stickers.maxPerHour = num(c.stickers.maxPerHour, 20, 0, 200)
   c.stickers.maxLibrary = num(c.stickers.maxLibrary, 300, 20, 2000)
   c.diary.timesPerDay = num(c.diary.timesPerDay, 2, 0, 6)

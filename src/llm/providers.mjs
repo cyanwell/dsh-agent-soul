@@ -152,6 +152,27 @@ export const PROVIDER_PRESETS = Object.freeze([
       { id: 'llama3.3', name: 'Llama 3.3 (Ollama)', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
     ],
   },
+  // ★ 2026-12-02：LM Studio（本机 OpenAI 兼容服务，默认端口 1234，不需要 key）。
+  //   模型名要填 LM Studio 里「已加载」的那个标识；这里给一个常见的占位，设置页可改。
+  {
+    id: 'lmstudio',
+    name: 'LM Studio 本地模型',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:1234/v1',
+    models: [
+      { id: 'qwen2.5-7b-instruct', name: 'Qwen 2.5 7B Instruct (LM Studio)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+    ],
+  },
+  // ★ vLLM / 本地 OpenAI 兼容推理服务（默认 8000 端口，免 key）
+  {
+    id: 'vllm',
+    name: 'vLLM 本地模型',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:8000/v1',
+    models: [
+      { id: 'Qwen/Qwen2.5-7B-Instruct', name: 'Qwen 2.5 7B Instruct (vLLM)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+    ],
+  },
 ]);
 
 const PRESET_INDEX = new Map(PROVIDER_PRESETS.map((p) => [p.id, p]));
@@ -162,6 +183,7 @@ const PRESET_ALIAS = new Map([
   ['claude', 'anthropic'],
   ['qwen', 'dashscope'],
   ['kimi', 'moonshot'],
+  ['lm-studio', 'lmstudio'],
 ]);
 
 /** 按 id 或常见别名查找内置供应商预设；找不到返回 null。 */

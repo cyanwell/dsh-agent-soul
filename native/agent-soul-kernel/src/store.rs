@@ -1,19 +1,27 @@
-use serde::{Deserialize, Serialize};
+use memchr::memmem::Finder;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
     pub cwd: Option<String>,
+    pub persona: Option<String>,
     pub preset: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: Option<i64>,
     pub t: Option<i64>,
+    #[serde(default)]
     pub lines: u64,
+    #[serde(default)]
     pub bytes: u64,
+    #[serde(default)]
     pub mtime: f64,
 }
 
@@ -37,19 +45,317 @@ pub struct SearchHit {
     #[serde(rename = "type")]
     pub kind: String,
     pub text: String,
+    pub score: f64,
 }
 
 #[derive(Default)]
 pub struct KernelIndex {
     pub built: bool,
-    pub building: bool,
     pub metas: Vec<SessionMeta>,
-    pub rows_by_sid: HashMap<String, Vec<IndexRow>>,
+    pub rows_by_sid: HashMap<String, Arc<Vec<IndexRow>>>,
     pub fp: HashMap<String, String>,
     pub total_rows: usize,
     pub data_bytes: u64,
     pub cache_bytes: u64,
     pub last_build_ms: u64,
+}
+
+/// Lightweight snapshot used during index rebuilds: clones only `Arc` handles,
+/// avoiding double-memory deep copies of existing session row vectors.
+pub struct PrevIndexSnapshot {
+    pub rows_by_sid: HashMap<String, Arc<Vec<IndexRow>>>,
+    pub fp: HashMap<String, String>,
+}
+
+impl KernelIndex {
+    pub fn snapshot_for_refresh(&self) -> Option<PrevIndexSnapshot> {
+        if !self.built {
+            return None;
+        }
+        let mut rows_by_sid = HashMap::with_capacity(self.rows_by_sid.len());
+        for (sid, rows) in &self.rows_by_sid {
+            rows_by_sid.insert(sid.clone(), Arc::clone(rows));
+        }
+        Some(PrevIndexSnapshot {
+            rows_by_sid,
+            fp: self.fp.clone(),
+        })
+    }
+
+    /// Merge a single live row into the index with `seq`-based deduplication.
+    /// Returns `true` if inserted, `false` if deduplicated (already present).
+    pub fn merge_row(&mut self, sid: &str, row: IndexRow) -> bool {
+        if let Some(existing_arc) = self.rows_by_sid.get(sid) {
+            if existing_arc.iter().rev().any(|r| r.seq == row.seq) {
+                return false;
+            }
+        }
+
+        let row_t = row.t;
+        let row_len = row.text.len() as u64;
+        let arc = self
+            .rows_by_sid
+            .entry(sid.to_string())
+            .or_insert_with(|| Arc::new(Vec::new()));
+        let vec = Arc::make_mut(arc);
+        if vec.last().map(|r| r.seq <= row.seq).unwrap_or(true) {
+            vec.push(row);
+        } else {
+            let pos = vec.partition_point(|r| r.seq < row.seq);
+            if vec.get(pos).map(|r| r.seq == row.seq).unwrap_or(false) {
+                return false;
+            }
+            vec.insert(pos, row);
+        }
+        self.total_rows += 1;
+
+        if let Some(meta) = self.metas.iter_mut().find(|m| m.id == sid) {
+            if (row_t as f64) > meta.mtime {
+                meta.mtime = row_t as f64;
+            }
+            meta.lines = meta.lines.saturating_add(1);
+        } else {
+            self.metas.insert(
+                0,
+                SessionMeta {
+                    id: sid.to_string(),
+                    cwd: None,
+                    persona: None,
+                    preset: None,
+                    created_at: if row_t > 0 { Some(row_t) } else { None },
+                    t: if row_t > 0 { Some(row_t) } else { None },
+                    lines: 1,
+                    bytes: row_len,
+                    mtime: row_t as f64,
+                },
+            );
+        }
+        true
+    }
+
+    /// Atomically merge queued live pushes collected during a concurrent index build.
+    pub fn merge_pending(&mut self, pending: Vec<(String, IndexRow)>) -> usize {
+        let mut inserted = 0usize;
+        for (sid, row) in pending {
+            if self.merge_row(&sid, row) {
+                inserted += 1;
+            }
+        }
+        inserted
+    }
+}
+
+fn de_i64_lossy<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LossyI64;
+    impl<'de> serde::de::Visitor<'de> for LossyI64 {
+        type Value = i64;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an optional integer or number")
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v as i64)
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(if v.is_finite() { v as i64 } else { 0 })
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.parse::<i64>().unwrap_or(0))
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(0)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(0)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(0)
+        }
+    }
+    deserializer.deserialize_any(LossyI64)
+}
+
+fn de_string_lossy<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LossyString;
+    impl<'de> serde::de::Visitor<'de> for LossyString {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(String::new())
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v.to_string())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(String::new())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(String::new())
+        }
+    }
+    deserializer.deserialize_any(LossyString)
+}
+
+#[derive(Deserialize)]
+struct RawIndexRow {
+    #[serde(default, deserialize_with = "de_i64_lossy")]
+    seq: i64,
+    #[serde(default, deserialize_with = "de_i64_lossy")]
+    t: i64,
+    #[serde(rename = "type", default, deserialize_with = "de_string_lossy")]
+    kind: String,
+    #[serde(default, deserialize_with = "de_string_lossy")]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct SessionHeaderLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    cwd: Option<String>,
+    persona: Option<String>,
+    preset: Option<String>,
+    t: Option<i64>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct MetaCacheHeader {
+    stamp: Option<String>,
+    n: Option<u64>,
+}
+
+fn normalize_meta(mut m: SessionMeta) -> SessionMeta {
+    let created = m.created_at.or(m.t);
+    m.created_at = created;
+    m.t = created;
+
+    let persona = m.persona.clone().or_else(|| m.preset.clone());
+    let preset = m.preset.clone().or_else(|| persona.clone());
+    m.persona = persona;
+    m.preset = preset;
+
+    if m.lines == 0 && m.bytes > 0 {
+        m.lines = (m.bytes as f64 / 420.0).ceil().max(1.0) as u64;
+    }
+    m
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}')
+}
+
+/// Tokenize a query consistently with JS `src/session/store.mjs`:
+/// - Contiguous CJK runs -> overlapping 2-grams (single CJK char falls back to 1-gram)
+/// - Contiguous ASCII alphanumeric/underscore runs -> words with len >= 2
+/// Deduplicated while preserving first-seen order.
+pub fn tokenize(text: &str) -> Vec<String> {
+    let lower = text.to_lowercase();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+
+    let mut push_unique = |tok: String| {
+        if !tok.is_empty() && seen.insert(tok.clone()) {
+            out.push(tok);
+        }
+    };
+
+    let mut cjk_run: Vec<char> = Vec::new();
+    let mut ascii_run = String::new();
+
+    let flush_cjk = |run: &mut Vec<char>, push: &mut dyn FnMut(String)| {
+        if run.is_empty() {
+            return;
+        }
+        if run.len() == 1 {
+            push(run[0].to_string());
+        } else {
+            for w in run.windows(2) {
+                let mut bg = String::with_capacity(6);
+                bg.push(w[0]);
+                bg.push(w[1]);
+                push(bg);
+            }
+        }
+        run.clear();
+    };
+
+    let flush_ascii = |run: &mut String, push: &mut dyn FnMut(String)| {
+        if run.len() >= 2 {
+            push(std::mem::take(run));
+        } else {
+            run.clear();
+        }
+    };
+
+    for ch in lower.chars() {
+        if is_cjk(ch) {
+            flush_ascii(&mut ascii_run, &mut push_unique);
+            cjk_run.push(ch);
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            flush_cjk(&mut cjk_run, &mut push_unique);
+            ascii_run.push(ch);
+        } else {
+            flush_cjk(&mut cjk_run, &mut push_unique);
+            flush_ascii(&mut ascii_run, &mut push_unique);
+        }
+    }
+    flush_cjk(&mut cjk_run, &mut push_unique);
+    flush_ascii(&mut ascii_run, &mut push_unique);
+
+    out
 }
 
 fn file_size(p: &Path) -> u64 {
@@ -76,7 +382,9 @@ fn read_first_line_with_stat(fp: &Path) -> Option<(String, u64, f64)> {
     }
     let slice = &buf[..n];
     let end = slice.iter().position(|&b| b == b'\n').unwrap_or(n);
-    let line = String::from_utf8_lossy(&slice[..end]).trim_end_matches('\r').to_string();
+    let line = String::from_utf8_lossy(&slice[..end])
+        .trim_end_matches('\r')
+        .to_string();
     Some((line, size, mtime))
 }
 
@@ -94,20 +402,21 @@ fn load_meta_cache(data_dir: &Path, stamp: &str) -> Option<Vec<SessionMeta>> {
     if reader.read_line(&mut first).ok()? == 0 {
         return None;
     }
-    let head: Value = serde_json::from_str(first.trim()).ok()?;
-    if head.get("stamp")?.as_str()? != stamp {
+    let head: MetaCacheHeader = serde_json::from_str(first.trim()).ok()?;
+    if head.stamp.as_deref()? != stamp {
         return None;
     }
-    let expected_n = head.get("n")?.as_u64()? as usize;
+    let expected_n = head.n? as usize;
     let mut out = Vec::with_capacity(expected_n);
-    for line in reader.lines().map_while(Result::ok) {
+    let mut line = String::new();
+    while reader.read_line(&mut line).ok()? > 0 {
         let t = line.trim();
-        if t.is_empty() {
-            continue;
+        if !t.is_empty() {
+            if let Ok(m) = serde_json::from_str::<SessionMeta>(t) {
+                out.push(normalize_meta(m));
+            }
         }
-        if let Ok(m) = serde_json::from_str::<SessionMeta>(t) {
-            out.push(m);
-        }
+        line.clear();
     }
     if out.len() != expected_n {
         return None;
@@ -120,7 +429,7 @@ pub fn scan_sessions(data_dir: &Path, fresh: bool) -> Vec<SessionMeta> {
     if !fresh {
         if let Some(stamp) = root_stamp(&root) {
             if let Some(mut cached) = load_meta_cache(data_dir, &stamp) {
-                cached.sort_by(|a, b| b.mtime.partial_cmp(&a.mtime).unwrap_or(std::cmp::Ordering::Equal));
+                cached.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
                 return cached;
             }
         }
@@ -136,30 +445,33 @@ pub fn scan_sessions(data_dir: &Path, fresh: bool) -> Vec<SessionMeta> {
         let Some((line, size, mtime)) = read_first_line_with_stat(&frames_path) else {
             continue;
         };
-        let mut header: Option<Value> = None;
-        if !line.is_empty() {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v.get("type").and_then(|x| x.as_str()) == Some("session") {
-                    header = Some(v);
-                }
-            }
+        if line.is_empty() {
+            continue;
         }
-        let Some(h) = header else { continue };
-        let cwd = h.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let preset = h.get("preset").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let t = h.get("t").and_then(|v| v.as_i64());
+        let Ok(h) = serde_json::from_str::<SessionHeaderLine>(&line) else {
+            continue;
+        };
+        if h.kind.as_deref() != Some("session") {
+            continue;
+        }
+        let id = h.id.filter(|s| !s.is_empty()).unwrap_or(sid);
+        let created = h.t.or(h.created_at);
+        let persona = h.persona.clone().or_else(|| h.preset.clone());
+        let preset = h.preset.or_else(|| persona.clone());
         let lines = (size as f64 / 420.0).ceil().max(1.0) as u64;
         out.push(SessionMeta {
-            id: sid,
-            cwd,
+            id,
+            cwd: h.cwd,
+            persona,
             preset,
-            t,
+            created_at: created,
+            t: created,
             lines,
             bytes: size,
             mtime,
         });
     }
-    out.sort_by(|a, b| b.mtime.partial_cmp(&a.mtime).unwrap_or(std::cmp::Ordering::Equal));
+    out.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
     out
 }
 
@@ -180,22 +492,27 @@ fn read_index_jsonl(path: &Path) -> Vec<IndexRow> {
     let Ok(f) = File::open(path) else {
         return Vec::new();
     };
-    let reader = BufReader::with_capacity(64 * 1024, f);
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
     let mut rows = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
+    let mut line = String::with_capacity(1024);
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
         }
-        let Ok(v) = serde_json::from_str::<Value>(t) else {
-            continue;
-        };
-        let seq = v.get("seq").and_then(|x| x.as_i64()).unwrap_or(0);
-        let ts = v.get("t").and_then(|x| x.as_i64()).unwrap_or(0);
-        let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let lower = text.to_lowercase();
-        rows.push(IndexRow { seq, t: ts, kind, text, lower });
+        let t = line.trim();
+        if !t.is_empty() {
+            if let Ok(r) = serde_json::from_str::<RawIndexRow>(t) {
+                let lower = r.text.to_lowercase();
+                rows.push(IndexRow {
+                    seq: r.seq,
+                    t: r.t,
+                    kind: r.kind,
+                    text: r.text,
+                    lower,
+                });
+            }
+        }
+        line.clear();
     }
     rows
 }
@@ -224,8 +541,12 @@ fn fp_matches(saved: &str, current: &str) -> bool {
     if saved == current {
         return true;
     }
-    let Some((s_sz, s_mt)) = saved.split_once(':') else { return false };
-    let Some((c_sz, c_mt)) = current.split_once(':') else { return false };
+    let Some((s_sz, s_mt)) = saved.split_once(':') else {
+        return false;
+    };
+    let Some((c_sz, c_mt)) = current.split_once(':') else {
+        return false;
+    };
     if s_sz != c_sz {
         return false;
     }
@@ -235,49 +556,51 @@ fn fp_matches(saved: &str, current: &str) -> bool {
     }
 }
 
-pub fn build_or_refresh_index(data_dir: &Path, prev: Option<&KernelIndex>, fresh: bool) -> KernelIndex {
+pub fn build_or_refresh_index(
+    data_dir: &Path,
+    prev: Option<&PrevIndexSnapshot>,
+    fresh: bool,
+) -> KernelIndex {
     let t0 = Instant::now();
     let metas = scan_sessions(data_dir, fresh);
     let sessions_root = data_dir.join("sessions");
     let now_fp = current_fp(&sessions_root, &metas);
     let (data_bytes, cache_bytes) = measure_disk_stats(data_dir, &metas);
 
-    let mut rows_by_sid: HashMap<String, Vec<IndexRow>> = HashMap::with_capacity(metas.len());
+    let mut rows_by_sid: HashMap<String, Arc<Vec<IndexRow>>> = HashMap::with_capacity(metas.len());
     let valid_sids: HashSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
 
     if let Some(old) = prev {
-        if old.built {
-            for m in &metas {
-                let old_f = old.fp.get(&m.id).map(|s| s.as_str()).unwrap_or("");
-                let cur_f = now_fp.get(&m.id).map(|s| s.as_str()).unwrap_or("0:0");
-                if old_f == cur_f {
-                    if let Some(rows) = old.rows_by_sid.get(&m.id) {
-                        rows_by_sid.insert(m.id.clone(), rows.clone());
-                        continue;
-                    }
+        for m in &metas {
+            let old_f = old.fp.get(&m.id).map(|s| s.as_str()).unwrap_or("");
+            let cur_f = now_fp.get(&m.id).map(|s| s.as_str()).unwrap_or("0:0");
+            if fp_matches(old_f, cur_f) {
+                if let Some(rows) = old.rows_by_sid.get(&m.id) {
+                    rows_by_sid.insert(m.id.clone(), Arc::clone(rows));
+                    continue;
                 }
-                let idx_path = sessions_root.join(&m.id).join("index.jsonl");
-                rows_by_sid.insert(m.id.clone(), read_index_jsonl(&idx_path));
             }
-            let total_rows = rows_by_sid.values().map(|v| v.len()).sum();
-            return KernelIndex {
-                built: true,
-                building: false,
-                metas,
-                rows_by_sid,
-                fp: now_fp,
-                total_rows,
-                data_bytes,
-                cache_bytes,
-                last_build_ms: t0.elapsed().as_millis() as u64,
-            };
+            let idx_path = sessions_root.join(&m.id).join("index.jsonl");
+            rows_by_sid.insert(m.id.clone(), Arc::new(read_index_jsonl(&idx_path)));
         }
+        let total_rows = rows_by_sid.values().map(|v| v.len()).sum();
+        return KernelIndex {
+            built: true,
+            metas,
+            rows_by_sid,
+            fp: now_fp,
+            total_rows,
+            data_bytes,
+            cache_bytes,
+            last_build_ms: t0.elapsed().as_millis() as u64,
+        };
     }
 
-    // 首次建库：先试读 _index.fp + _index.cache
+    // Cold build: try fast-path _index.fp + _index.cache first
     let cache_path = data_dir.join("_index.cache");
     let fp_path = data_dir.join("_index.fp");
     let mut loaded_from_cache: HashSet<String> = HashSet::new();
+    let mut staging: HashMap<String, Vec<IndexRow>> = HashMap::with_capacity(metas.len());
 
     if let (Ok(fp_raw), Ok(cache_file)) = (fs::read_to_string(&fp_path), File::open(&cache_path)) {
         if let Ok(saved_fp) = serde_json::from_str::<HashMap<String, String>>(&fp_raw) {
@@ -289,28 +612,45 @@ pub fn build_or_refresh_index(data_dir: &Path, prev: Option<&KernelIndex>, fresh
                     }
                 }
             }
-            let reader = BufReader::with_capacity(256 * 1024, cache_file);
-            for line in reader.lines().map_while(Result::ok) {
-                if line.is_empty() {
-                    continue;
+            let mut reader = BufReader::with_capacity(256 * 1024, cache_file);
+            let mut line = String::with_capacity(1024);
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
                 }
-                let mut parts = line.splitn(5, '\u{0001}');
-                let Some(sid) = parts.next() else { continue };
-                if !same_set.contains(sid) {
-                    continue;
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    let mut parts = trimmed.splitn(5, '\u{0001}');
+                    if let Some(sid) = parts.next() {
+                        if same_set.contains(sid) {
+                            let seq = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                            let ts = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+                            let kind = parts.next().unwrap_or("").to_string();
+                            let text = parts.next().unwrap_or("").to_string();
+                            let lower = text.to_lowercase();
+                            loaded_from_cache.insert(sid.to_string());
+                            staging.entry(sid.to_string()).or_default().push(IndexRow {
+                                seq,
+                                t: ts,
+                                kind,
+                                text,
+                                lower,
+                            });
+                        }
+                    }
                 }
-                let seq = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-                let ts = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-                let kind = parts.next().unwrap_or("").to_string();
-                let text = parts.next().unwrap_or("").to_string();
-                let lower = text.to_lowercase();
-                loaded_from_cache.insert(sid.to_string());
-                rows_by_sid
-                    .entry(sid.to_string())
-                    .or_default()
-                    .push(IndexRow { seq, t: ts, kind, text, lower });
+                line.clear();
+            }
+            // Keep empty sessions whose fp matched so they aren't re-read unnecessarily
+            for sid in same_set {
+                loaded_from_cache.insert(sid.clone());
+                staging.entry(sid).or_default();
             }
         }
+    }
+
+    for (sid, rows) in staging {
+        rows_by_sid.insert(sid, Arc::new(rows));
     }
 
     for m in &metas {
@@ -318,13 +658,12 @@ pub fn build_or_refresh_index(data_dir: &Path, prev: Option<&KernelIndex>, fresh
             continue;
         }
         let idx_path = sessions_root.join(&m.id).join("index.jsonl");
-        rows_by_sid.insert(m.id.clone(), read_index_jsonl(&idx_path));
+        rows_by_sid.insert(m.id.clone(), Arc::new(read_index_jsonl(&idx_path)));
     }
 
     let total_rows = rows_by_sid.values().map(|v| v.len()).sum();
     KernelIndex {
         built: true,
-        building: false,
         metas,
         rows_by_sid,
         fp: now_fp,
@@ -335,59 +674,132 @@ pub fn build_or_refresh_index(data_dir: &Path, prev: Option<&KernelIndex>, fresh
     }
 }
 
-pub fn search_session(idx: &KernelIndex, sid: &str, q: &str, limit: usize) -> Vec<SearchHit> {
+struct QueryMatcher<'a> {
+    exact: Finder<'a>,
+    terms: Vec<Finder<'a>>,
+}
+
+impl<'a> QueryMatcher<'a> {
+    fn new(needle_lower: &'a str, terms: &'a [String]) -> Self {
+        let exact = Finder::new(needle_lower.as_bytes());
+        let term_finders = terms.iter().map(|t| Finder::new(t.as_bytes())).collect();
+        Self {
+            exact,
+            terms: term_finders,
+        }
+    }
+
+    #[inline]
+    fn score(&self, lower_text: &str) -> Option<f64> {
+        let hay = lower_text.as_bytes();
+        if self.exact.find(hay).is_some() {
+            return Some(1.0);
+        }
+        if self.terms.is_empty() {
+            return None;
+        }
+        let mut hit = 0usize;
+        for f in &self.terms {
+            if f.find(hay).is_some() {
+                hit += 1;
+            }
+        }
+        if hit == 0 {
+            return None;
+        }
+        let coverage = hit as f64 / self.terms.len() as f64;
+        if coverage >= 0.34 {
+            // Strictly below 1.0 so exact phrase matches always rank above partial/scattered token matches
+            Some((coverage * 0.95).min(0.95))
+        } else {
+            None
+        }
+    }
+}
+
+fn sort_and_truncate_hits(hits: &mut Vec<SearchHit>, limit: usize) {
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.t.cmp(&a.t))
+            .then_with(|| b.seq.cmp(&a.seq))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    if hits.len() > limit {
+        hits.truncate(limit);
+    }
+}
+
+pub fn search_rows(sid: &str, rows: &[IndexRow], q: &str, limit: usize) -> Vec<SearchHit> {
     let ql = q.trim().to_lowercase();
-    if ql.is_empty() {
+    if ql.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let Some(rows) = idx.rows_by_sid.get(sid) else {
+    let terms = tokenize(&ql);
+    if terms.is_empty() {
         return Vec::new();
-    };
+    }
+    let matcher = QueryMatcher::new(&ql, &terms);
     let mut hits = Vec::new();
-    for r in rows.iter().rev() {
-        if r.lower.contains(&ql) {
+    for r in rows {
+        if let Some(score) = matcher.score(&r.lower) {
             hits.push(SearchHit {
                 session_id: sid.to_string(),
                 seq: r.seq,
                 t: r.t,
                 kind: r.kind.clone(),
                 text: r.text.clone(),
+                score,
             });
-            if hits.len() >= limit {
-                break;
-            }
         }
     }
+    sort_and_truncate_hits(&mut hits, limit);
     hits
+}
+
+pub fn search_session(idx: &KernelIndex, sid: &str, q: &str, limit: usize) -> Vec<SearchHit> {
+    let Some(rows) = idx.rows_by_sid.get(sid) else {
+        return Vec::new();
+    };
+    search_rows(sid, rows.as_slice(), q, limit)
 }
 
 pub fn search_all(idx: &KernelIndex, q: &str, limit: usize) -> Vec<SearchHit> {
     let ql = q.trim().to_lowercase();
-    if ql.is_empty() {
+    if ql.is_empty() || limit == 0 {
         return Vec::new();
     }
+    let terms = tokenize(&ql);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let matcher = QueryMatcher::new(&ql, &terms);
     let mut hits = Vec::new();
-    for m in &idx.metas {
-        let Some(rows) = idx.rows_by_sid.get(&m.id) else { continue };
-        for r in rows.iter().rev() {
-            if r.lower.contains(&ql) {
+
+    for (sid, rows) in &idx.rows_by_sid {
+        for r in rows.iter() {
+            if let Some(score) = matcher.score(&r.lower) {
                 hits.push(SearchHit {
-                    session_id: m.id.clone(),
+                    session_id: sid.clone(),
                     seq: r.seq,
                     t: r.t,
                     kind: r.kind.clone(),
                     text: r.text.clone(),
+                    score,
                 });
-                if hits.len() >= limit {
-                    return hits;
-                }
             }
         }
     }
+    sort_and_truncate_hits(&mut hits, limit);
     hits
 }
 
-pub fn read_recent_frames(data_dir: &Path, sid: &str, limit: usize) -> Option<(Option<Value>, Vec<Value>)> {
+pub fn read_frames(
+    data_dir: &Path,
+    sid: &str,
+    limit: usize,
+    tail: bool,
+) -> Option<(Option<Value>, Vec<Value>)> {
     let fp = data_dir.join("sessions").join(sid).join("frames.jsonl");
     let mut f = File::open(&fp).ok()?;
     let size = f.metadata().ok()?.len();
@@ -395,24 +807,54 @@ pub fn read_recent_frames(data_dir: &Path, sid: &str, limit: usize) -> Option<(O
     let (header_line, _, _) = read_first_line_with_stat(&fp)?;
     let header = serde_json::from_str::<Value>(&header_line).ok();
 
+    if !tail {
+        f.seek(SeekFrom::Start(0)).ok()?;
+        let mut reader = BufReader::with_capacity(64 * 1024, f);
+        let mut frames = Vec::with_capacity(limit.min(512));
+        let mut line = String::with_capacity(1024);
+        let mut read_bytes = 0u64;
+        const MAX_HEAD_BYTES: u64 = 4 * 1024 * 1024;
+        while frames.len() < limit && read_bytes < MAX_HEAD_BYTES {
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            read_bytes += n as u64;
+            let t = line.trim();
+            if !t.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    frames.push(v);
+                }
+            }
+            line.clear();
+        }
+        return Some((header, frames));
+    }
+
     if size <= 4 * 1024 * 1024 {
         f.seek(SeekFrom::Start(0)).ok()?;
-        let reader = BufReader::new(f);
+        let mut reader = BufReader::with_capacity(64 * 1024, f);
         let mut all = Vec::new();
-        for line in reader.lines().map_while(Result::ok) {
+        let mut line = String::with_capacity(1024);
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
             let t = line.trim();
-            if t.is_empty() {
-                continue;
+            if !t.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    all.push(v);
+                }
             }
-            if let Ok(v) = serde_json::from_str::<Value>(t) {
-                all.push(v);
-            }
+            line.clear();
         }
         let start = all.len().saturating_sub(limit);
         return Some((header, all.split_off(start)));
     }
 
-    // 大文件从尾部按块读最后 4 MB，避免整份 347MB 塞进内存
+    // Large files: read only the last 4 MB window to avoid loading 300MB+ into memory
     let tail_window = 4 * 1024 * 1024u64;
     let start_pos = size.saturating_sub(tail_window);
     f.seek(SeekFrom::Start(start_pos)).ok()?;
@@ -436,4 +878,177 @@ pub fn read_recent_frames(data_dir: &Path, sid: &str, limit: usize) -> Option<(O
     }
     let start = frames.len().saturating_sub(limit);
     Some((header, frames.split_off(start)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-store-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn make_row(seq: i64, t: i64, text: &str) -> IndexRow {
+        IndexRow {
+            seq,
+            t,
+            kind: "user".to_string(),
+            text: text.to_string(),
+            lower: text.to_lowercase(),
+        }
+    }
+
+    #[test]
+    fn test_tokenize_cjk_2gram_single_char_and_ascii() {
+        assert_eq!(
+            tokenize("传输层拆分"),
+            vec!["传输", "输层", "层拆", "拆分"]
+        );
+        assert_eq!(tokenize("魂"), vec!["魂"]);
+        assert_eq!(
+            tokenize("Rust 内核 a v4_kernel"),
+            vec!["rust", "内核", "v4_kernel"]
+        );
+        // Single ASCII letter filtered out just like JS store.mjs
+        assert!(tokenize("a").is_empty());
+        // Deduplication preserves order
+        assert_eq!(tokenize("测试测试"), vec!["测试", "试测"]);
+    }
+
+    #[test]
+    fn test_search_scoring_exact_coverage_and_recency_tiebreak() {
+        let mut idx = KernelIndex {
+            built: true,
+            ..KernelIndex::default()
+        };
+        // Row 1: exact match, older
+        idx.merge_row("s1", make_row(1, 1000, "这里讨论传输层拆分方案"));
+        // Row 2: exact match, newer -> should rank above Row 1 via recency tie-break
+        idx.merge_row("s2", make_row(1, 2000, "最新记录：传输层拆分已完成"));
+        // Row 3: partial 2-gram match (3/4 = 0.75 coverage)
+        idx.merge_row("s1", make_row(2, 5000, "传输和输层还有拆分都在这里"));
+        // Row 4: lower coverage (2/4 = 0.50 coverage)
+        idx.merge_row("s1", make_row(3, 6000, "关于传输以及拆分的记录"));
+        // Row 5: below 0.34 threshold (1/4 = 0.25) -> should NOT match
+        idx.merge_row("s1", make_row(4, 9000, "这里只有传输两个字"));
+
+        let hits = search_all(&idx, "传输层拆分", 10);
+        assert_eq!(hits.len(), 4);
+        // Exact matches first, newer before older
+        assert_eq!(hits[0].session_id, "s2");
+        assert_eq!(hits[0].score, 1.0);
+        assert_eq!(hits[1].session_id, "s1");
+        assert_eq!(hits[1].seq, 1);
+        assert_eq!(hits[1].score, 1.0);
+        // Higher coverage next
+        assert_eq!(hits[2].seq, 2);
+        assert!(hits[2].score > hits[3].score);
+        assert!(hits[2].score < 1.0);
+        // Lower coverage last
+        assert_eq!(hits[3].seq, 3);
+
+        // Single-session search obeys the same scoring
+        let s1_hits = search_session(&idx, "s1", "传输层拆分", 10);
+        assert_eq!(s1_hits.len(), 3);
+        assert_eq!(s1_hits[0].seq, 1);
+        assert_eq!(s1_hits[1].seq, 2);
+        assert_eq!(s1_hits[2].seq, 3);
+    }
+
+    #[test]
+    fn test_merge_pending_deduplicates_by_seq_and_preserves_order() {
+        let mut idx = KernelIndex {
+            built: true,
+            ..KernelIndex::default()
+        };
+        assert!(idx.merge_row("s1", make_row(1, 100, "第一条")));
+        assert!(idx.merge_row("s1", make_row(3, 300, "第三条")));
+
+        let pending = vec![
+            ("s1".to_string(), make_row(1, 100, "第一条重复")),
+            ("s1".to_string(), make_row(2, 200, "第二条插队")),
+            ("s1".to_string(), make_row(4, 400, "第四条")),
+            ("s1".to_string(), make_row(4, 400, "第四条重复")),
+            ("s_new".to_string(), make_row(1, 500, "全新会话帧")),
+        ];
+        let added = idx.merge_pending(pending);
+        assert_eq!(added, 3);
+        assert_eq!(idx.total_rows, 5);
+
+        let s1_rows = idx.rows_by_sid.get("s1").expect("s1 rows");
+        let seqs: Vec<i64> = s1_rows.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4]);
+        assert_eq!(idx.metas.len(), 2);
+
+        // Newly pushed session is searchable via search_all
+        let hits = search_all(&idx, "全新会话", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "s_new");
+    }
+
+    #[test]
+    fn test_session_meta_fields_and_arc_refresh_reuse() {
+        let dir = make_temp_dir("meta");
+        let s1_dir = dir.join("sessions").join("s_persona");
+        let s2_dir = dir.join("sessions").join("s_preset");
+        fs::create_dir_all(&s1_dir).expect("mkdir s1");
+        fs::create_dir_all(&s2_dir).expect("mkdir s2");
+
+        let mut f1 = File::create(s1_dir.join("frames.jsonl")).expect("create f1");
+        writeln!(
+            f1,
+            "{{\"seq\":0,\"t\":1700000001000,\"type\":\"session\",\"v\":1,\"id\":\"s_persona\",\"cwd\":\"/ws/a\",\"persona\":\"architect\"}}"
+        )
+        .expect("write f1");
+        let mut i1 = File::create(s1_dir.join("index.jsonl")).expect("create i1");
+        writeln!(
+            i1,
+            "{{\"seq\":1,\"t\":1700000002000,\"type\":\"user\",\"text\":\"架构设计文档\"}}"
+        )
+        .expect("write i1");
+
+        let mut f2 = File::create(s2_dir.join("frames.jsonl")).expect("create f2");
+        writeln!(
+            f2,
+            "{{\"seq\":0,\"createdAt\":1700000003000,\"type\":\"session\",\"id\":\"s_preset\",\"cwd\":\"/ws/b\",\"preset\":\"legacy-preset\"}}"
+        )
+        .expect("write f2");
+
+        let metas = scan_sessions(&dir, true);
+        assert_eq!(metas.len(), 2);
+        let m1 = metas.iter().find(|m| m.id == "s_persona").expect("m1");
+        assert_eq!(m1.persona.as_deref(), Some("architect"));
+        assert_eq!(m1.preset.as_deref(), Some("architect"));
+        assert_eq!(m1.created_at, Some(1700000001000));
+        assert_eq!(m1.t, Some(1700000001000));
+
+        let m2 = metas.iter().find(|m| m.id == "s_preset").expect("m2");
+        assert_eq!(m2.persona.as_deref(), Some("legacy-preset"));
+        assert_eq!(m2.preset.as_deref(), Some("legacy-preset"));
+        assert_eq!(m2.created_at, Some(1700000003000));
+        assert_eq!(m2.t, Some(1700000003000));
+
+        // Verify zero-copy Arc reuse on refresh
+        let idx1 = build_or_refresh_index(&dir, None, true);
+        let ptr_before = Arc::as_ptr(idx1.rows_by_sid.get("s_persona").expect("rows"));
+        let snap = idx1.snapshot_for_refresh().expect("snap");
+        let idx2 = build_or_refresh_index(&dir, Some(&snap), true);
+        let ptr_after = Arc::as_ptr(idx2.rows_by_sid.get("s_persona").expect("rows2"));
+        assert_eq!(ptr_before, ptr_after, "unchanged session should reuse Arc");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

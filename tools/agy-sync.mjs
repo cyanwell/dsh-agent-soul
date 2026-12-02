@@ -14,22 +14,24 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.mjs';
 import {
   defaultAntigravityRoot,
   listAntigravityConversations,
-  resolveTranscriptPath,
+  resolveTranscriptSource,
   readAntigravityTranscript,
   toAgyFrames,
 } from '../src/migrate/antigravity.mjs';
 
 function parseArgs(argv) {
-  const out = { conversation: null, transcript: null, dryRun: false, json: false, quiet: false, timeoutMs: 4000 };
+  const out = { conversation: null, transcript: null, allowCompact: false, dryRun: false, json: false, quiet: false, timeoutMs: 4000 };
   for (let i = 0; i < argv.length; i++) {
     const a = String(argv[i]);
     if (a === '--conversation' && argv[i + 1]) out.conversation = String(argv[++i]);
     else if (a === '--transcript' && argv[i + 1]) out.transcript = String(argv[++i]);
     else if (a === '--timeout-ms' && argv[i + 1]) out.timeoutMs = Math.max(500, Number(argv[++i]) || 4000);
+    else if (a === '--allow-compact') out.allowCompact = true;
     else if (a === '--dry-run') out.dryRun = true;
     else if (a === '--json') out.json = true;
     else if (a === '--quiet') out.quiet = true;
@@ -118,13 +120,21 @@ export async function syncAntigravity(opts = {}) {
   };
 
   for (const cid of targets) {
-    const tPath = resolveTranscriptPath(
+    const src = resolveTranscriptSource(
       cid,
       agyRoot,
-      opts.conversation === cid ? opts.transcript : null
+      opts.conversation === cid ? opts.transcript : null,
+      { allowCompact: !!opts.allowCompact }
     );
+    const tPath = src.path;
     if (!tPath) {
-      summary.items.push({ conversationId: cid, status: 'no_transcript', frames: 0 });
+      summary.items.push({
+        conversationId: cid,
+        status: src.truncatedOnly ? 'skipped_truncated_transcript' : 'no_transcript',
+        sourceKind: src.kind,
+        conversationsDbPresent: Boolean(src.conversationsDbPath),
+        frames: 0,
+      });
       continue;
     }
 
@@ -185,7 +195,7 @@ export async function syncAntigravity(opts = {}) {
   return summary;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))) {
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const args = parseArgs(process.argv.slice(2));
   try {
     const res = await syncAntigravity(args);

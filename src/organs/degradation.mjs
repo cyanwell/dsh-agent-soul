@@ -89,7 +89,27 @@ export const EVIDENCE = {
   LOW_STREAK: 'low-streak', // 连续几轮产出都低
   INFLATING: 'inflating',  // 同一轮里上下文在涨、产出为 0
   PRESSURE: 'pressure',    // 水位高（条件，不是症状）
+  STALL_LOOP: 'stall-loop', // StallGuard 观测到的工具/文本死循环
 };
+
+/**
+ * S5 纯刹车边界声明：
+ *   · 思考退化器官只做只读观测与刹车信号判定，绝不静默改写长期记忆（ECHO / SELF.md / 人格层）；
+ *   · 长会话压缩归 src/organs/compaction.mjs 独立管线，ACTION.COMPACT 仅作为只读水位提示而非换气执行动作。
+ */
+export const S5_BRAKE_BOUNDARY = Object.freeze({
+  stage: 'S5',
+  role: 'pure-brake-observer',
+  mutatesMemory: false,
+  mutatesPersona: false,
+  runsCompaction: false,
+  compactionPipeline: 'src/organs/compaction.mjs',
+  forbiddenTargets: Object.freeze(['echo-memory', 'SELF.md', 'persona', 'long-session-compaction']),
+});
+
+export function describeBrakeBoundary() {
+  return S5_BRAKE_BOUNDARY;
+}
 
 /** 候选动作 —— **机器可读，本器官不执行**，也不写进人看的文本 */
 export const ACTION = { NONE: 'none', LOOK: 'look', COMPACT: 'compact', BREAK: 'break' };
@@ -127,12 +147,14 @@ export function tierOf(score, thresholds) {
   return TIER.OK;
 }
 
-/** 候选动作：先看症状，再看水位 —— 水位只给到 COMPACT 档，不配给 BREAK */
+/** 候选动作：先看症状，再看水位 —— 水位只给到 COMPACT 档（交由 compaction.mjs 独立管线），不配给 BREAK */
 function decideAction(x) {
   // ★ break 是「建议中断」，它的门槛必须 >= 档位门槛：
   //   否则把 interveneAt 调高（意思是「别轻易报干预」）之后，动作反而更激进。
+  // ★ 安全边界门控：若当前正在执行关键写工具中途（brakeDeferred === true），不硬断，退回 LOOK 等边界恢复。
+  if (x.brakeDeferred) return ACTION.LOOK;
   const breakAt = Number.isFinite(x.breakZeroStreak) ? x.breakZeroStreak : DEFAULT.breakZeroStreak;
-  if (x.tier === TIER.INTERVENE && (x.inflating || x.zeroStreak >= breakAt)) return ACTION.BREAK;
+  if (x.tier === TIER.INTERVENE && (x.stallBrake || x.inflating || x.zeroStreak >= breakAt)) return ACTION.BREAK;
   if (x.pressurePct !== null && x.pressurePct >= PRESSURE.alert) return ACTION.COMPACT;
   if (x.tier !== TIER.OK) return ACTION.LOOK;
   return ACTION.NONE;
@@ -272,18 +294,32 @@ export class DegradationDetector {
       const w = pressurePct >= PRESSURE.emergency ? 2 : 1;
       add(EVIDENCE.PRESSURE, w, '上下文 ' + (pressurePct * 100).toFixed(1) + '%（' + contextTokens + ' / ' + contextWindow + '）：水位不是退化，是退化的条件 —— 单独出现只到 watch');
     }
+    const stall = st.stall && typeof st.stall === 'object' ? st.stall : null;
+    const stallLoopHit = Boolean(stall && stall.stalled === true && (stall.kind === 'tool_loop' || stall.kind === 'text_loop'));
+    const brakeDeferred = Boolean(stallLoopHit && (stall.deferred === true || stall.safeBoundary === false));
+    const stallBrake = Boolean(stallLoopHit && !brakeDeferred);
+    if (stallLoopHit) {
+      const w = this.interveneAt;
+      add(
+        EVIDENCE.STALL_LOOP,
+        w,
+        'StallGuard 观测到 ' + stall.kind + '（' + String(stall.reason || '停滞循环').slice(0, 120) + '）' + (brakeDeferred ? '，处于写工具边界暂缓刹车' : ''),
+      );
+    }
 
     const tier = tierOf(score, { watchAt: this.watchAt, interveneAt: this.interveneAt });
-    const action = decideAction({ tier, zeroStreak: this.zeroStreak, inflating, pressurePct, breakZeroStreak: this.breakZeroStreak });
-    // ★ blind = 两个信号都没读到。它不是「健康」，是「没有数据」——
+    const action = decideAction({ tier, zeroStreak: this.zeroStreak, inflating, stallBrake, brakeDeferred, pressurePct, breakZeroStreak: this.breakZeroStreak });
+    // ★ blind = 两个信号都没读到且无 StallGuard 信号。它不是「健康」，是「没有数据」——
     //   面板必须能把这两种状态分开，否则「一直 ok」会被当成「一直很好」。
-    const blind = outputTokens === null && pressurePct === null;
+    const blind = outputTokens === null && pressurePct === null && !stallLoopHit;
     const outputKnown = outputTokens !== null;
-    const observation = observationText({
-      blind, outputKnown, tier, inflating, pressurePct, growth: this.sameTurnGrowth, sameTurnSeen: this.sameTurnSeen,
-      zeroStreak: this.zeroStreak, lowStreak: this.lowStreak,
-      lowOutputTokens: this.lowOutputTokens, outputTokens,
-    });
+    const observation = stallLoopHit
+      ? ('观测到 ' + stall.kind + ' 停滞循环（得分 ' + score + '）' + (brakeDeferred ? ' · 写工具中途等待安全边界' : '') + ' · ' + (pressurePct === null ? '水位未知' : '上下文 ' + (pressurePct * 100).toFixed(1) + '%'))
+      : observationText({
+        blind, outputKnown, tier, inflating, pressurePct, growth: this.sameTurnGrowth, sameTurnSeen: this.sameTurnSeen,
+        zeroStreak: this.zeroStreak, lowStreak: this.lowStreak,
+        lowOutputTokens: this.lowOutputTokens, outputTokens,
+      });
 
     const result = {
       hostId: String(hostId || 'unknown'),
@@ -294,6 +330,8 @@ export class DegradationDetector {
       action,
       blind,
       outputKnown,
+      brakeDeferred,
+      boundary: S5_BRAKE_BOUNDARY,
       observation,
       pressure: { pct: pressurePct, level: pressureLevel, tokens: contextTokens, window: contextWindow },
       turnId: turnId || null,

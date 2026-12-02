@@ -22,8 +22,15 @@ export async function main(argv = [], deps = {}) {
   ]);
   const config = deps.config || configModule.loadConfig();
   const fs = deps.fs || fsModule.default;
+  const { effectiveSyncSourceRoot } = await import('../src/util/sync-root-policy.mjs');
+  const effOpts = { resolve: configModule.resolvePath || ((p) => p) };
+  if (deps.configModule) effOpts.devPaths = configModule.DEV_PATHS || {};
+  const eff = effectiveSyncSourceRoot({ ...config, sync: { ...((config && config.sync) || {}), enabled: true } }, effOpts);
+  const sourceRoot = val('src', eff.sourceRoot);
+  if (!sourceRoot) {
+    throw Object.assign(new Error('没有配置 DSH 会话目录：用 --src <DSH 的 sessions 目录>，或在 config.json 写 "sync": { "sourceRoot": "..." }'), { code: 'USAGE' });
+  }
   const store = deps.store || new storeModule.SessionStore(config.dataDir);
-  const sourceRoot = val('src', '<DshHome>/home/sessions');
   const statePath = path.join(config.dataDir, 'sync-state.json');
   const runtime = createSyncRuntime({ store, sourceRoot, statePath, fs, path, reader: deps.reader || { read: readerModule.readDshSession, readAsync: readerModule.readDshSessionAsync, readTail: readerModule.readDshSessionTail, toFrames: readerModule.toFrames }, clock: deps.clock || { now: () => Date.now(), parse: (v) => Date.parse(v), create: (v) => v === undefined ? new Date() : new Date(v) }, logger: deps.logger || console, dryRun: flag('dry'), since: val('since', null), watch: flag('watch'), setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout });
   const logger = deps.logger || console;
@@ -40,4 +47,4 @@ export async function main(argv = [], deps = {}) {
   return runtime;
 }
 
-if (isDirectMain()) { main(process.argv.slice(2)).catch((e) => { console.error('  出错：' + (e && e.message || e)); process.exitCode = 1; }); }
+if (isDirectMain()) { main(process.argv.slice(2)).catch((e) => { console.error('  出错：' + (e && e.message || e)); if (e && e.code === 'USAGE') console.error('  ' + help()); process.exitCode = e && e.code === 'USAGE' ? 2 : 1; }); }

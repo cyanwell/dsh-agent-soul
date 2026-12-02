@@ -4,8 +4,16 @@ import { createHostModules, resolveAurabotApplyOptions } from '../src/aurabot/sr
 
 const shimSource = readFileSync(new URL('../src/index.mjs', import.meta.url), 'utf8')
 const coreSource = readFileSync(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')
-assert.match(coreSource, /await mod\.apply\(ab\.ctx, applyOptions\);/, 'ordinary startup retains the production apply options call in the moved core')
-assert.doesNotMatch(coreSource, /AURABOT_CLONE|cloneMode|cloneLoader/, 'production core does not read clone mode from environment or globals')
+const mountSource = readFileSync(new URL('../src/aurabot/adapter/mount.mjs', import.meta.url), 'utf8')
+assert.match(mountSource, /await mod\.apply\(ab\.ctx, applyOptions\);/, 'mount.mjs retains the production apply options call for builtin Aurabot')
+if (/aurabot\/adapter\/mount\.mjs/.test(coreSource)) {
+  assert.match(coreSource, /mountAurabot\s*\(/, 'core reaches the builtin Aurabot composition through mountAurabot()')
+} else {
+  assert.match(coreSource, /await mod\.apply\(ab\.ctx, applyOptions\);/, 'ordinary startup retains the production apply options call in core-entry')
+}
+for (const [name, src] of [['core', coreSource], ['mount', mountSource]]) {
+  assert.doesNotMatch(src, /AURABOT_CLONE|cloneMode|cloneLoader/, 'production ' + name + ' does not read clone mode from environment or globals')
+}
 assert.match(shimSource, /path\.resolve\(process\.argv\[1\]\) === path\.resolve\(fileURLToPath\(import\.meta\.url\)\)/, 'shim uses exact resolved path comparison for direct-main detection')
 assert.match(shimSource, /if \(isDirectMain\) \{[\s\S]*await import\('\.\/core-entry\.mjs'\);[\s\S]*\}/, 'shim imports core only within the direct-main branch, including guarded preflight paths')
 

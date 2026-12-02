@@ -20,6 +20,36 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { analyzeContext, PURGEABLE_TYPES } from '../organs/huanqi-llm.mjs'
 import { PURGEABLE_TYPE, hostSeqOf, isPlaceholderFrame } from '../organs/huanqi-targets.mjs'
+import { HOST_MUTATION_POLICY, createHostPatchProposal, guardHostMutationAction } from '../organs/autonomy.mjs'
+
+export { HOST_MUTATION_POLICY }
+
+/**
+ * 安全解析会话根目录。
+ * ★ 修复未配置会话根时把 null 传给 fs.existsSync 导致弃用警告/抛错的 bug：
+ *   只有在拿到非空字符串路径时才调用 fs.existsSync。
+ */
+export function resolveSessionsRoot (o = {}) {
+  const opt = o && typeof o === 'object' ? o : {}
+  const explicitRoot = typeof opt.sessionRoot === 'string' && opt.sessionRoot.trim()
+    ? opt.sessionRoot.trim()
+    : (typeof opt.root === 'string' && opt.root.trim() ? opt.root.trim() : null)
+  const fromDataDir = !explicitRoot && typeof opt.dataDir === 'string' && opt.dataDir.trim()
+    ? path.join(opt.dataDir.trim(), 'sessions')
+    : null
+  const fromEnv = !explicitRoot && !fromDataDir && opt.useEnv !== false
+    && typeof process.env.AGENT_SOUL_SESSIONS_ROOT === 'string' && process.env.AGENT_SOUL_SESSIONS_ROOT.trim()
+    ? process.env.AGENT_SOUL_SESSIONS_ROOT.trim()
+    : null
+  const root = explicitRoot || fromDataDir || fromEnv || null
+  if (!root) {
+    return { ok: false, exists: false, root: null, reason: '未配置会话根（sessionRoot / dataDir 为空）' }
+  }
+  if (!fs.existsSync(root)) {
+    return { ok: false, exists: false, root, reason: '会话根目录不存在：' + root }
+  }
+  return { ok: true, exists: true, root, reason: null }
+}
 
 /**
  * 给一段 ranges 标注「这一段到底能不能清、编号属于哪个空间」。
@@ -88,9 +118,11 @@ function sendJson (res, code, obj) {
   } catch (e) {}
 }
 
-/** 读一个会话的尾部帧 */
-function readTailFrames (dir, sessionId, maxFrames) {
-  const f = path.join(dir, 'sessions', sessionId, 'frames.jsonl')
+/** 读一个会话的尾部帧（sessionsRoot 为 sessions 目录本身或含 sessions 子目录的 dataDir） */
+function readTailFrames (sessionsRoot, sessionId, maxFrames) {
+  if (!sessionsRoot || typeof sessionsRoot !== 'string' || !sessionId || typeof sessionId !== 'string') return null
+  const f = path.join(sessionsRoot, sessionId, 'frames.jsonl')
+  if (!fs.existsSync(f)) return null
   let st
   try { st = fs.statSync(f) } catch { return null }
   // 只读尾部 1MB —— 10MB 的会话全读太慢，而污染总在最近
@@ -114,46 +146,75 @@ function readTailFrames (dir, sessionId, maxFrames) {
 
 /**
  * @param {object} req @param {object} res
- * @param {{dataDir:string, llm:object, log?:Function, limit?:number, framesPerSession?:number}} o
+ * @param {{dataDir?:string|null, sessionRoot?:string|null, llm:object, log?:Function, limit?:number, framesPerSession?:number}} o
  */
 export async function handleHuanqiScan (req, res, o) {
   let p = ''
   try { p = new URL(req.url, 'http://x').pathname } catch { return false }
   if (p !== '/api/huanqi/scan') return false
 
-  const dataDir = (o && o.dataDir) || ''
-  const llm = (o && o.llm) || null
-  const log = (o && o.log) || (() => {})
-  const limit = Number((o && o.limit) || 5)
-  const framesPer = Number((o && o.framesPerSession) || 40)
+  const opt = o && typeof o === 'object' ? o : {}
+  // 跨宿主安全红线：扫描接口永远只读，不允许附带任何写宿主/重启宿主意图
+  if (opt.mutateHost === true || opt.restartHost === true || opt.autoApply === true) {
+    const blocked = guardHostMutationAction({
+      action: opt.restartHost ? 'restart-host' : 'modify-host-source',
+      autonomous: true,
+      restartsHost: Boolean(opt.restartHost),
+      mutatesHostSource: Boolean(opt.mutateHost || opt.autoApply),
+      reason: 'huanqi-scan 仅允许只读诊断，禁止无人值守修改或重启外部宿主',
+    })
+    sendJson(res, 403, { ok: false, blocked: true, code: blocked.code, policy: blocked.policy, error: blocked.reason, requiresHumanApproval: true, patchProposal: blocked.patchProposal })
+    return true
+  }
 
-  if (!dataDir) { sendJson(res, 503, { ok: false, error: '没有 dataDir' }); return true }
-  if (!llm) { sendJson(res, 503, { ok: false, error: '没有 llm（诊断要它判断语义）' }); return true }
+  const resolvedRoot = resolveSessionsRoot({ sessionRoot: opt.sessionRoot, root: opt.root, dataDir: opt.dataDir, useEnv: opt.useEnv })
+  const llm = opt.llm || null
+  const log = opt.log || (() => {})
+  const limit = Number(opt.limit || 5)
+  const framesPer = Number(opt.framesPerSession || 40)
 
+  if (!resolvedRoot.root) {
+    sendJson(res, 503, { ok: false, policy: HOST_MUTATION_POLICY, readOnly: true, error: resolvedRoot.reason })
+    return true
+  }
+  if (!llm) {
+    sendJson(res, 503, { ok: false, policy: HOST_MUTATION_POLICY, readOnly: true, error: '没有 llm（诊断要它判断语义）' })
+    return true
+  }
+  if (!resolvedRoot.exists) {
+    sendJson(res, 200, { ok: true, policy: HOST_MUTATION_POLICY, readOnly: true, scanned: 0, polluted: 0, results: [], patchProposals: [], reason: resolvedRoot.reason })
+    return true
+  }
+
+  const sessionsRoot = resolvedRoot.root
   const t0 = Date.now()
   // ① 按 mtime 取最近活跃的 N 个会话
   let dirs = []
   try {
-    dirs = fs.readdirSync(path.join(dataDir, 'sessions'), { withFileTypes: true })
+    dirs = fs.readdirSync(sessionsRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => {
-        const f = path.join(dataDir, 'sessions', d.name, 'frames.jsonl')
+        const f = path.join(sessionsRoot, d.name, 'frames.jsonl')
         try { const st = fs.statSync(f); return { id: d.name, mtime: st.mtimeMs, bytes: st.size } } catch { return null }
       })
       .filter(Boolean)
       .sort((a, b) => b.mtime - a.mtime)
       .slice(0, limit)
   } catch (e) {
-    sendJson(res, 500, { ok: false, error: '读 sessions 目录失败：' + String((e && e.message) || e) })
+    sendJson(res, 500, { ok: false, policy: HOST_MUTATION_POLICY, readOnly: true, error: '读 sessions 目录失败：' + String((e && e.message) || e) })
     return true
   }
 
-  if (!dirs.length) { sendJson(res, 200, { ok: true, scanned: 0, results: [], ms: Date.now() - t0 }); return true }
+  if (!dirs.length) {
+    sendJson(res, 200, { ok: true, policy: HOST_MUTATION_POLICY, readOnly: true, scanned: 0, polluted: 0, results: [], patchProposals: [], ms: Date.now() - t0 })
+    return true
+  }
 
   // ② 逐个诊断（串行 —— 限流，避免同时打多个 LLM 请求）
   const results = []
+  const patchProposals = []
   for (const d of dirs) {
-    const got = readTailFrames(dataDir, d.id, framesPer)
+    const got = readTailFrames(sessionsRoot, d.id, framesPer)
     if (!got || !got.frames.length) {
       results.push({ sessionId: d.id, ok: false, why: '读不到帧', bytes: d.bytes })
       continue
@@ -161,9 +222,21 @@ export async function handleHuanqiScan (req, res, o) {
     const t1 = Date.now()
     const live = got.frames.filter((f) => !isPlaceholderFrame(f))
     try {
-      // ★ 只诊断可清类型：给面板看的区间必须和「执行侧能动的集合」一致，
-      //   否则面板会指出一批「看着该清、其实清不了」的帧（缺陷②）。
       const r = await analyzeContext({ llm, frames: live, onlyTypes: PURGEABLE_TYPES, log: () => {} })
+      const ranges = annotateRanges((r && r.ranges) || [], got.frames)
+      const isPolluted = Boolean(r && r.polluted)
+      if (isPolluted) {
+        patchProposals.push(createHostPatchProposal({
+          host: 'session:' + d.id,
+          anomaly: 'context-pollution-detected',
+          reason: String((r && r.summary) || '扫描发现会话上下文疑似污染，仅输出只读诊断提案'),
+          suggestedChanges: ranges.map((rg) => ({
+            summary: '核查 v4 帧区间 [' + rg.start + '..' + rg.end + ']（' + (rg.reasons[0] || rg.kinds[0] || '污染候选') + '）',
+          })),
+          riskLevel: 'medium',
+          diagnostics: { sessionId: d.id, rangesCount: ranges.length },
+        }))
+      }
       results.push({
         sessionId: d.id,
         ok: true,
@@ -172,10 +245,9 @@ export async function handleHuanqiScan (req, res, o) {
         analyzedFrames: r && r.analyzed,
         filteredOut: r && r.filteredOut,
         alreadyCleared: got.frames.length - live.length,
-        // ★ 面板拿到的 ranges 里 seq 是**帧编号**；要动刀必须用 hostSeqs。
         seqSpace: 'v4-frame',
-        polluted: Boolean(r && r.polluted),
-        ranges: annotateRanges((r && r.ranges) || [], got.frames),
+        polluted: isPolluted,
+        ranges,
         summary: String((r && r.summary) || '').slice(0, 300),
         ms: Date.now() - t1,
       })
@@ -188,10 +260,13 @@ export async function handleHuanqiScan (req, res, o) {
   log('[huanqi/scan] 扫了 ' + results.length + ' 个会话，' + polluted + ' 个有污染（' + (Date.now() - t0) + 'ms）')
   sendJson(res, 200, {
     ok: true,
+    policy: HOST_MUTATION_POLICY,
+    readOnly: true,
     scanned: results.length,
     polluted,
     ms: Date.now() - t0,
     results,
+    patchProposals,
   })
   return true
 }

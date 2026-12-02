@@ -6,9 +6,9 @@ import test from 'node:test'
 const html = fs.readFileSync(new URL('../src/web/echo.html', import.meta.url), 'utf8')
 
 test('echo UI renders API unconfigured state explicitly instead of undefined or zero checks', () => {
-  assert.ok(html.includes('d.unconfigured === true'))
-  assert.ok(html.includes("d.overall === 'unconfigured'"))
-  assert.ok(html.includes("var summary = unconfigured ? '未配置'"))
-  assert.ok(html.includes("d.why || '未配置 ECHO_DOCTOR_PATH"))
+  assert.match(html, /\b(?:d|doc)\.unconfigured\s*===\s*true/)
+  assert.match(html, /\b(?:d|doc)\.overall\s*===\s*['"]unconfigured['"]/)
+  assert.match(html, /unconfigured\s*\?\s*['"][—未配置]/)
+  assert.match(html, /(?:d|doc)\.why\s*\|\|\s*['"]未配置 ECHO_DOCTOR_PATH/)
   assert.ok(!html.includes('textContent = d.mode +'))
 })

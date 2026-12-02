@@ -1,0 +1,33 @@
+{
+  "id": "default",
+  "name": "月蝶星灵 · 4表情全动 Live2D",
+  "subtitle": "冰蓝渐变紫发 · 睁眼/眨眼/轻语/警觉四态像素级全动驱动",
+  "preview": "base.png",
+  "layers": {
+    "base": "base.png",
+    "eyesClosed": "eyesClosed.png",
+    "mouthOpen": "mouthOpen.png",
+    "alert": "alert.png"
+  },
+  "rig": {
+    "headPivotY": 0.31,
+    "neckY": 0.34,
+    "shoulderY": 0.43,
+    "waistY": 0.62,
+    "eyeY": 0.215,
+    "eyeLeftX": 0.44,
+    "eyeRightX": 0.56,
+    "mouthY": 0.275,
+    "breathAmp": 0.016,
+    "swayAmp": 0.014,
+    "hairWaveAmp": 0.012
+  },
+  "palette": {
+    "accent": "#76A9FA",
+    "secondary": "#A78BFA",
+    "healthy": "#3DD9B3",
+    "warn": "#F5B841",
+    "aura": "#93C5FD"
+  },
+  "createdAt": "2026-12-02T10:35:00Z"
+}

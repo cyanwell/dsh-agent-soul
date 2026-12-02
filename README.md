@@ -6,10 +6,11 @@
 > 
 > | 分支 | 是什么 | 状态 |
 > |---|---|---|
-> | **`v4`** | **当前主线** —— 独立进程 / 独立界面 / 独立存储 | **活跃开发，看这个** |
+> | **`v4main`** | **当前主线（v4 正式基座）** —— 独立进程 / Rust 原生内核 / 一镜到底双舞台 UI / 多平台宿主接入 | **活跃开发，看这个** |
+> | `dev` | 日常开发集成分支（验证通过后合入 `v4main`） | 开发中 |
 > | `main` | v3 历史 —— 插件形态，寄生在 DSH 里 | 不再维护 |
 > 
-> **`git clone` 默认落在 `main`，那是旧代码。** 请先 `git checkout v4`。
+> **`git clone` 默认分支若落到旧线，请先执行 `git checkout v4main`。**
 > 
 > v4 与 v3 不兼容 —— 不是升级，是换了一个东西。
 
@@ -26,7 +27,7 @@
 没有 LLM，它做不了：换气诊断（找上下文污染点）、记忆语义检索、任何需要判断的器官。
 ```
 
-**你必须配一个 API key。** 默认走 DeepSeek 官方：
+**你可以配云端 API key，也可以直接连本地模型（Ollama / LM Studio / vLLM 免 key 直接可用）。** 默认支持 13+ 主流供应商（OpenAI / Anthropic / Gemini 三协议）：
 
 ```
 配置项：config.json 的 llm 段
@@ -63,8 +64,7 @@
 有宿主：  宿主负责回合，它负责记得。★ 这才是设计意图。
 ```
 
-目前**唯一**对接过的宿主是 DeepSeek Harness（DSH）。对接方式是 `dsh-agent-soul-bridge` 插件：
-它连 `ws://127.0.0.1:7310/control`，自报能力，接指令，回执。
+现已构建 **5 大宿主平台兼容基座**：**DeepSeek Harness (DSH)**、**Antigravity**、**Claude Code**、**Codex (OpenAI Codex CLI)**、**ZCode**。安装后打开 `http://127.0.0.1:7310/settings`（或首次启动的 `/setup` 3 步向导），即可自动探测本机已安装宿主、查看 6 维能力矩阵并一键复制对应 MCP 配置。
 
 ---
 
@@ -439,6 +439,16 @@ data/
 # 发布
 
 ## 更新记录
+
+### 1.3.0 v4（2026-12-02）
+- **v4 正式可用基座全面重整**：
+  - **Rust 原生内核深度重整（`native/agent-soul-kernel` v0.2.0）**：全量切换 `parking_lot` 消除锁中毒 panic；解除 `overview` 读锁同步磁盘 IO 阻塞；`Arc` 零双倍拷贝 + `pending_pushes` 增量合并防丢帧；实现与 JS 一致的中文 2-gram + 英文分词打分与 `SessionMeta` 对齐；`diagnose.rs` 强类型流式解析 + RAII 释放 + 64 条 LRU；Node 端 `SessionStore` 增加 64MB 字节预算淘汰与尾读、`/api/organs` 2 秒单飞行缓存 + 并行 Rust 调度，彻底解决高内存与超时卡顿。
+  - **1.2.6 评审 P0/P1 全修复 & 白一花 9 处补丁全落地**：修复 `_docsize` 孤儿掩盖缺行、Anthropic 流式缺 `content_block_start` 吞字、`authStyle` 默认 `x-api-key`、`node:sqlite` 单入口架构（T2 PASS）、`echo-graph.mjs` 表名与健康探测、`portable.mjs` `fileURLToPath`、7 处 `Math.max(...arr)` 栈溢出、`search-http.mjs` 缺 `import fs`；落地白一花 9 处补丁与 `engage.mjs` 泄漏修复。
+  - **精选合入社区 PR #37 安全与工程加固（Co-authored-by: moanlixin）**：隐私闸 UTF-16/`git -z`/QQ 精准检测加固；手机 6 位配对认证 + `host-guard` 防 DNS 重绑定；Sync 积压公平推进与写后提交游标；跨进程 `meta-lock` 协调 `index-autosync` 与 `echoLive` 写入；内置 Aurabot Native 稳健挂载与半挂载清理；本地模型（Ollama / LM Studio / vLLM）免 key；载荷白名单、POSIX `/` ZIP、`SHA256SUMS.txt` 与签名兼容。
+  - **换气 S5 纯刹车边界 & 跨宿主安全红线**：固化换气仅做停滞/死循环刹车（原创纯函数 `StallGuard`），绝不静默改写记忆/人格或混入长会话压缩；强制 `HOST_MUTATION_POLICY = 'read-only-proposal'` 禁止无人值守自动修改或重启外部宿主。
+  - **五平台宿主兼容层（DSH / Antigravity / Claude Code / Codex / ZCode）**：新增 `GET /api/harnesses` 本机探测、6 维能力矩阵（`ControlHub` 对 `unsupported` 能力不计入故障率）与一键复制 MCP 配置；Antigravity 严格以 `transcript_full.jsonl` 为真源。
+  - **零构建「月曜星夜 × 墨曜玻璃」UI 重构 & 一镜到底双舞台（星系 ⇄ 可全动 Live2D）**：移除 24 个全屏 `filter: blur()` 与 20 秒冷启盲锁；统一 AppShell + 6 大工作台（`/` `/chat` `/vital` `/echo` `/events` `/settings`）+ 3 步无脑首启向导（`/setup`）+ 手机配对（`/pairing`）；首页默认保持星系，一键一镜到底切换自研 36 切片 2.5D 可全动 Live2D 人物舞台（支持拖拽导入角色热切换与预留 Cubism `.model3.json` 合作扩展插槽）。
+  - **新老用户无脑安装与桌面壳稳定性**：`Setup.cs` 升级为墨曜图形安装向导（自动探测老安装、升级前精准停旧进程、零损保留 `config.json`/DPAPI/`data/`/`SELF.md`、原子切换与回滚）；`Shell.cs` 增加内置启动骨架页与 Windows JobObject 进程树联杀守护。
 
 ### 1.2.6 v4（2026-12-02）
 

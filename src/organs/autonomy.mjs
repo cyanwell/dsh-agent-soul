@@ -40,8 +40,151 @@ export const PHASE = {
   AUTONOMOUS: 'autonomous',   // 可以自己动
 };
 
+/**
+ * 跨宿主安全红线默认强策略：
+ *   禁止 soul 无人值守自动修改外部宿主源码/插件文件，禁止无人值守自动重启外部宿主进程；
+ *   外部宿主异常时仅做只读诊断并生成结构化 patchProposal（requiresHumanApproval: true）。
+ */
+export const HOST_MUTATION_POLICY = 'read-only-proposal';
+export const HOST_MUTATION_POLICIES = Object.freeze(['read-only-proposal', 'deny-all']);
+export const FORBIDDEN_AUTONOMOUS_HOST_ACTIONS = Object.freeze([
+  'modify-host-source',
+  'modify-host-plugin',
+  'write-host-file',
+  'patch-host-code',
+  'restart-host',
+  'kill-host',
+  'reload-host-process',
+]);
+
+const HOST_MUTATION_ACTION_RE = /(?:modify|write|edit|patch|delete|overwrite)[_-]?host|host[_-]?(?:source|code|plugin|file)[_-]?(?:write|edit|patch|modify)|(?:restart|reboot|kill|stop|reload)[_-]?host/i;
+const VALID_RISK_LEVELS = new Set(['low', 'medium', 'high', 'critical']);
+
+/**
+ * 为外部宿主异常生成结构化只读修复提案（patchProposal）。
+ * 硬不变量：requiresHumanApproval 恒为 true，autoApplied / autoRestarted 恒为 false。
+ */
+export function createHostPatchProposal(input = {}) {
+  const o = input && typeof input === 'object' ? input : {};
+  const risk = String(o.riskLevel || 'high').toLowerCase();
+  const changes = Array.isArray(o.suggestedChanges)
+    ? o.suggestedChanges.map((item) => (typeof item === 'string' ? { summary: item } : { ...(item || {}) }))
+    : (o.suggestedChange ? [{ summary: String(o.suggestedChange) }] : []);
+  const targetFiles = Array.isArray(o.targetFiles) ? o.targetFiles.map((f) => String(f)).filter(Boolean) : [];
+  const now = Number.isFinite(o.now) ? o.now : Date.now();
+  return Object.freeze({
+    schema: 'agent-soul/host-patch-proposal/v1',
+    policy: HOST_MUTATION_POLICY,
+    mode: 'read-only',
+    host: String(o.host || 'external-host'),
+    hostId: o.hostId == null ? null : String(o.hostId),
+    anomaly: String(o.anomaly || o.action || 'host-anomaly'),
+    reason: String(o.reason || '检测到外部宿主异常，按跨宿主安全红线仅生成只读修复提案').slice(0, 400),
+    suggestedChanges: changes,
+    targetFiles,
+    riskLevel: VALID_RISK_LEVELS.has(risk) ? risk : 'high',
+    diagnostics: o.diagnostics && typeof o.diagnostics === 'object' ? { ...o.diagnostics } : null,
+    requiresHumanApproval: true,
+    autoApplied: false,
+    autoRestarted: false,
+    createdAt: new Date(now).toISOString(),
+  });
+}
+
+/**
+ * 跨宿主安全红线守卫：
+ *   · 无人值守自动修改外部宿主源码/插件文件 → 一律硬拒，转为只读 patchProposal；
+ *   · 无人值守自动重启外部宿主进程 → 一律硬拒，转为只读 patchProposal；
+ *   · 默认强策略 HOST_MUTATION_POLICY = 'read-only-proposal' 下不因配置打开自动开关而放行。
+ */
+export function guardHostMutationAction(request = {}, opts = {}) {
+  const req = request && typeof request === 'object' ? request : {};
+  const policy = String((opts && opts.policy) || HOST_MUTATION_POLICY);
+  const action = String(req.action || '').trim();
+  const autonomous = req.autonomous !== false;
+  const touchesHostCode = Boolean(
+    req.mutatesHostSource === true
+    || req.mutatesHostPlugin === true
+    || FORBIDDEN_AUTONOMOUS_HOST_ACTIONS.includes(action)
+    || HOST_MUTATION_ACTION_RE.test(action),
+  );
+  const restartsHost = Boolean(
+    req.restartsHost === true
+    || /(?:restart|reboot|kill|reload)[_-]?host/i.test(action),
+  );
+
+  if (!touchesHostCode && !restartsHost) {
+    return {
+      allowed: true,
+      blocked: false,
+      policy,
+      code: 'OK',
+      requiresHumanApproval: false,
+      patchProposal: null,
+    };
+  }
+
+  const approval = req.humanApproval && typeof req.humanApproval === 'object' ? req.humanApproval : null;
+  const hasExplicitHumanApproval = Boolean(
+    !autonomous
+    && policy === 'human-approved-only'
+    && approval
+    && approval.approved === true
+    && String(approval.approvalId || '').trim().length > 0
+    && String(approval.approvedBy || '').trim().length > 0,
+  );
+
+  if (hasExplicitHumanApproval) {
+    return {
+      allowed: true,
+      blocked: false,
+      policy,
+      code: 'HUMAN_APPROVED_EXTERNAL_EXECUTION',
+      requiresHumanApproval: true,
+      executedBySoul: false,
+      approvalId: String(approval.approvalId).trim(),
+      approvedBy: String(approval.approvedBy).trim(),
+      patchProposal: createHostPatchProposal({
+        host: req.host,
+        hostId: req.hostId,
+        anomaly: action || (restartsHost ? 'restart-host' : 'modify-host-source'),
+        reason: req.reason || '已通过人类显式审批，交由外部人工/受控流水线执行',
+        suggestedChanges: req.suggestedChanges,
+        targetFiles: req.targetFiles,
+        riskLevel: req.riskLevel || (restartsHost ? 'high' : 'critical'),
+        diagnostics: req.diagnostics,
+      }),
+    };
+  }
+
+  const kindText = restartsHost ? '自动重启外部宿主进程' : '自动修改外部宿主源码/插件文件';
+  const patchProposal = createHostPatchProposal({
+    host: req.host,
+    hostId: req.hostId,
+    anomaly: action || (restartsHost ? 'restart-host' : 'modify-host-source'),
+    reason: req.reason || ('已拦截无人值守' + kindText + '请求，改为只读提案等待人类审批'),
+    suggestedChanges: req.suggestedChanges || [{ summary: '需由人类审阅诊断信息后手动在宿主侧应用变更或执行重启' }],
+    targetFiles: req.targetFiles,
+    riskLevel: req.riskLevel || 'high',
+    diagnostics: req.diagnostics,
+  });
+
+  return {
+    allowed: false,
+    blocked: true,
+    policy: HOST_MUTATION_POLICIES.includes(policy) ? policy : HOST_MUTATION_POLICY,
+    code: 'HOST_MUTATION_FORBIDDEN',
+    reason: '跨宿主安全红线（' + HOST_MUTATION_POLICY + '）：禁止 soul 无人值守' + kindText + '；已生成只读 patchProposal，须人类显式审批',
+    requiresHumanApproval: true,
+    patchProposal,
+  };
+}
+
 export const DEFAULT_AUTONOMY = {
   enabled: false,                 // ★ 默认关着。要自己动，得明确打开
+  hostMutationPolicy: HOST_MUTATION_POLICY, // 硬红线默认强策略：read-only-proposal
+  allowAutonomousHostCodeEdit: false,       // 禁止无人值守自动改外部宿主源码/插件
+  allowAutonomousHostRestart: false,        // 禁止无人值守自动重启外部宿主进程
   // ★ 2026-11-11：留空 = **动态跟随当前 lead**；显式填写 = 固定覆盖；解析不出 = 不下发。
   targetSession: null,
   // ★ 2026-11-10 D 切片删掉了「推不动就 v4 自己跑」的退路，于是 pushToHost=false 只有一个意思：
@@ -274,7 +417,14 @@ export class Autonomy {
     //   把自主**钉死**在一个旧容器上（那是固定覆盖，不是跟随）—— 那不是迁移，那是替人做决定。
     this.legacySession = raw.session == null ? '' : String(raw.session).trim();
     delete raw.session;
-    this.config = { ...DEFAULT_AUTONOMY, ...raw };
+    this.config = {
+      ...DEFAULT_AUTONOMY,
+      ...raw,
+      // 跨宿主安全红线：默认强策略不允许被配置弱化为无人值守改写/重启外部宿主
+      hostMutationPolicy: HOST_MUTATION_POLICIES.includes(raw.hostMutationPolicy) ? raw.hostMutationPolicy : HOST_MUTATION_POLICY,
+      allowAutonomousHostCodeEdit: false,
+      allowAutonomousHostRestart: false,
+    };
     // ★★ 2026-11-10（三项死读数修复之三）：记下**这份配置与状态是什么时刻读进来的**。
     //   没有这两个时间戳，就没法区分「旧快照」与「真冲突」。
     this.configAtMs = Date.now();
@@ -389,6 +539,16 @@ export class Autonomy {
     };
     this.#save();
     return this.state.lastAttempt;
+  }
+
+  /** 跨宿主安全红线检查（默认 read-only-proposal，无人值守改宿主源码/重启一律拦截为只读提案） */
+  guardHostAction(request) {
+    return guardHostMutationAction(request, { policy: this.config.hostMutationPolicy });
+  }
+
+  /** 外部宿主异常时仅做只读诊断并生成结构化 patchProposal */
+  proposeHostPatch(info) {
+    return createHostPatchProposal(info);
   }
 
   /** 手动触发 —— ★ 仍然看总开关，这是老版立的规矩 */

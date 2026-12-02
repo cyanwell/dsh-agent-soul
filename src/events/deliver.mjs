@@ -41,7 +41,10 @@ export function createWakeDeliverer (opts = {}) {
   //   状态建起来但没人写，等于没建 —— 上一轮就是停在这里。
   const engage = opts.engage || null
   const enabledOf = typeof opts.enabled === 'function' ? opts.enabled : () => Boolean(opts.enabled)
-  const disabledReason = String(opts.disabledReason || '')
+  // 支持静态字符串或动态函数（实时按当前挂载状态评估拦截原因）
+  const disabledReasonOf = typeof opts.disabledReason === 'function'
+    ? () => { try { return String(opts.disabledReason() || '') } catch { return '' } }
+    : (() => { const s = String(opts.disabledReason || ''); return () => s })()
   const log = typeof opts.log === 'function' ? opts.log : () => {}
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now()
 
@@ -199,9 +202,10 @@ export function createWakeDeliverer (opts = {}) {
   }
 
   function view () {
+    const isEnabled = (() => { try { return Boolean(enabledOf()) } catch { return false } })()
     return {
-      enabled: (() => { try { return Boolean(enabledOf()) } catch { return false } })(),
-      disabledReason: !enabledOf() ? disabledReason : '',
+      enabled: isEnabled,
+      disabledReason: !isEnabled ? disabledReasonOf() : '',
       hasDispatch: Boolean(dispatch),
       // ★ 有没有「投完等回复」这一环。false = 只投不回（能力缺口，不是正常状态）。
       hasResponder: Boolean(responder),

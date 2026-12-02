@@ -1,518 +1,1128 @@
-<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'><title>agent-soul · 设置</title>
-<meta name='viewport' content='width=device-width,initial-scale=1'>
-<link rel='stylesheet' href='/aurora.css'>
-<script src='/aurora.js' defer></script>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 全能设置与五平台宿主接入</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
 <style>
-:root{--bg:var(--as-bg);--panel:linear-gradient(148deg,var(--as-glass-d1),var(--as-glass-d2));--panel2:var(--as-tint);--line:var(--as-edge-2);--ink:var(--as-ink);--dim:var(--as-dim);--dim2:var(--as-weak-d);--amber:var(--as-warn);--green:var(--as-ok);--red:var(--as-err)}
-*{box-sizing:border-box;margin:0;padding:0}
-/* ★ 2026-11-10 天空可见性修复（七页同法）：底色只铺 html，body 透明。
-   天空层 .as-sky 是 position:fixed;z-index:-1 —— 它画在 html 画布之上、body 盒子背景之下，
-   body 一旦有不透明底，极光整层被盖死（/status 已由独立验收实证；本页原先同样被盖）。
-   ★ 只动这一处：main 的 --as-scrim-* 遮罩与玻璃档位一个字都没改，密度取舍保持原样。 */
-html{background:var(--bg)}
-body{background:transparent;color:var(--ink);font-family:var(--as-font-mono);font-size:13.5px;line-height:1.75;display:grid;grid-template-columns:176px 1fr;grid-template-rows:1fr 32px;height:100vh;overflow:hidden}
-nav{background:var(--panel);border-right:1px solid var(--line);padding:20px 0;display:flex;flex-direction:column}
-nav .brand{padding:0 16px 22px;font-family:'Lanxi-超粗黑',sans-serif;font-size:15px;letter-spacing:.04em}
-nav .brand i{font-style:normal;color:var(--amber)}
-nav .brand em{display:block;font-style:normal;font-family:'Lanxi-叮叮',monospace;font-size:9.5px;color:var(--dim);letter-spacing:.18em;margin-top:4px}
-nav a{display:flex;align-items:center;gap:8px;padding:9px 16px;color:var(--dim);text-decoration:none;font-size:12.5px;border-left:2px solid transparent;transition:color .12s}
-nav a.on{color:var(--ink);border-left-color:var(--amber);background:var(--panel2)}
-nav a:hover{color:var(--ink)}
-nav a b{width:4px;height:4px;border-radius:50%;background:var(--dim2);flex:none}
-nav a.on b{background:var(--amber)}
-nav .sp{flex:1}
-nav .ver{padding:0 16px;font-size:9.5px;color:var(--dim);letter-spacing:.1em}
-main{padding:24px 26px 30px;overflow-y:auto}
-header{display:flex;align-items:flex-end;gap:12px;margin-bottom:5px}
-h1{font-family:'Lanxi-超粗黑',sans-serif;font-size:21px;font-weight:400}
-header .t{font-size:10px;color:var(--dim);margin-bottom:3px}
-.sub{color:var(--dim);font-size:13px;margin-bottom:18px;line-height:1.75}
-.sub b{color:var(--ink);font-weight:400}
-.sub .mono{color:var(--dim);font-size:10.5px}
-h2{font-size:10px;letter-spacing:.22em;color:var(--dim);margin:0 0 8px;font-weight:400;display:flex;align-items:center;gap:9px}
-h2:after{content:'';flex:1;height:1px;background:var(--line)}
-h2 .gid{letter-spacing:.05em;font-size:9.5px;opacity:.65}
-h2 .gcnt{margin-left:auto;letter-spacing:.05em;font-size:9.5px;color:var(--dim);opacity:.8}
-.grp{margin:0 0 22px}
-.gnote{color:var(--dim);font-size:10.5px;margin:0 0 4px;line-height:1.6}
-.grestart{color:var(--dim);font-size:10px;margin:0 0 10px;line-height:1.6}
-.card{background:var(--panel);border:1px solid var(--line);padding:0 14px 2px}
-table{width:100%;border-collapse:collapse;font-size:12.5px;table-layout:fixed}
-th{text-align:left;font-weight:400;font-size:10.5px;letter-spacing:.14em;color:var(--dim2);padding:10px 10px 5px 0;border-bottom:1px solid var(--line);white-space:nowrap}
-td{padding:9px 10px 9px 0;border-bottom:1px solid var(--line);vertical-align:top}
-tr:last-child td{border-bottom:none}
-th:last-child,td:last-child{padding-right:0}
-tr.chg td:first-child{box-shadow:inset 2px 0 0 var(--amber);padding-left:10px}
-.nm{font-size:13px;line-height:1.4}
-.ky{font-size:11px;color:var(--dim2);letter-spacing:.02em;margin-top:3px;word-break:break-all}
-.val{font-size:13px;word-break:break-all;line-height:1.5}
-.val.hot{color:var(--amber)}
-.dfl{color:var(--dim2);font-size:11.5px;word-break:break-all;line-height:1.5}
-.imp{color:var(--dim);font-size:12.5px;line-height:1.65}
-.det{color:var(--dim2);font-size:11px;margin-top:3px;line-height:1.5;word-break:break-all}
-.det.bad{color:var(--red)}
-.badge{display:inline-block;font-size:10px;padding:0 5px;border:1px solid var(--line);color:var(--dim2);margin:0 4px 3px 0;letter-spacing:.06em;line-height:16px}
-.badge.hot{color:var(--amber);border-color:var(--as-edge-warn)}
-.badge.off{color:var(--red);border-color:var(--as-edge-err)}
-.badge.env{color:var(--ink);border-color:var(--dim2)}
-.badge.ok{color:var(--green);border-color:var(--as-edge-ok)}
-.stats{display:flex;gap:10px;margin-bottom:20px}
-.stat{background:var(--panel);border:1px solid var(--line);padding:9px 14px;min-width:120px}
-.stat b{display:block;font-family:'Lanxi-超粗黑',sans-serif;font-size:19px;font-weight:400;line-height:1.25}
-.stat span{font-size:10.5px;color:var(--dim2);letter-spacing:.1em}
-.stat.warn b{color:var(--amber)}
-.empty{color:var(--dim);font-size:12.5px;padding:16px 0}
-.errbox{border:1px solid var(--as-edge-err);color:var(--red);font-size:11.5px;padding:10px 12px;margin-bottom:16px;line-height:1.7}
-footer{border-top:1px solid var(--line);display:flex;align-items:center;gap:18px;padding:0 22px;font-size:11px;color:var(--dim2);grid-row:2/3;grid-column:1/3;background:var(--panel)}
-footer .dot{width:5px;height:5px;background:var(--green);border-radius:50%;display:inline-block;margin-right:6px;box-shadow:0 0 6px var(--green)}
-footer .dot.no{background:var(--red);box-shadow:0 0 6px var(--red)}
-footer .r{margin-left:auto;display:flex;gap:16px}
-footer span{color:var(--dim)}
-footer button{background:none;border:1px solid var(--line);color:var(--dim);font-family:inherit;font-size:10px;padding:2px 9px;cursor:pointer}
-footer button:hover{color:var(--ink);border-color:var(--dim)}
-.bar{position:sticky;top:0;z-index:6;background:var(--bg);margin:0 -26px 16px;padding:10px 26px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;font-size:11.5px}
-.bar .dirty{color:var(--amber)}
-.bar .clean{color:var(--dim2)}
-.bar .grow{flex:1}
-.btn{background:var(--panel2);border:1px solid var(--line);color:var(--ink);font-family:inherit;font-size:11.5px;padding:6px 14px;cursor:pointer}
-.btn:hover{border-color:var(--dim)}
-.btn.primary{border-color:var(--as-edge-warn);color:var(--amber)}
-.btn.primary:hover{background:var(--as-tint-warn)}
-.btn:disabled{opacity:.35;cursor:default}
-.i{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--ink);font-family:inherit;font-size:12.5px;padding:5px 8px;outline:none}
-.i:focus{border-color:var(--amber)}
-textarea.i{min-height:72px;resize:vertical;line-height:1.6}
-input[type=checkbox]{accent-color:var(--amber);width:14px;height:14px;vertical-align:-2px}
-.hint{color:var(--dim2);font-size:10px;margin-top:4px;line-height:1.5}
-.err{color:var(--red);font-size:10.5px;margin-top:4px;line-height:1.55}
-tr.bad td:first-child{box-shadow:inset 2px 0 0 var(--red);padding-left:10px}
-.msg{margin:0 0 14px;padding:9px 12px;border:1px solid var(--line);font-size:11.5px;line-height:1.75;white-space:pre-wrap}
-.msg.ok{border-color:var(--as-edge-ok);color:var(--green)}
-.msg.no{border-color:var(--as-edge-err);color:var(--red)}
-.msg .k{color:var(--ink)}
-.rowin{display:flex;align-items:center;gap:9px}
+  .set-shell {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+    padding-bottom: 92px;
+  }
+  .set-nav {
+    position: sticky;
+    top: 64px;
+    padding: 12px;
+    border-radius: var(--radius-lg, 16px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.72));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    backdrop-filter: blur(14px);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .set-nav-title {
+    font-size: 11px;
+    letter-spacing: .14em;
+    color: var(--text-muted, #8693ad);
+    padding: 4px 10px 8px;
+    text-transform: uppercase;
+  }
+  .set-nav a {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 11px;
+    border-radius: 9px;
+    color: var(--text-secondary, #b2bfd6);
+    text-decoration: none;
+    font-size: 12.5px;
+    border: 1px solid transparent;
+    transition: all .15s ease;
+  }
+  .set-nav a:hover, .set-nav a.active {
+    color: var(--text-primary, #ffffff);
+    background: rgba(138, 196, 255, 0.11);
+    border-color: rgba(138, 196, 255, 0.24);
+  }
+  .set-nav-sep {
+    height: 1px;
+    background: var(--border-subtle, rgba(168, 198, 255, 0.12));
+    margin: 6px 8px;
+  }
 
-/* ── 极光接入（2026-11-10）：光系统一走 aurora.css 的变量；只补表面、不碰布局 ── */
-main{background:var(--as-scrim-dense);position:relative}
-nav,footer,.bar{background:var(--as-nav)}
-.card,.ocard,.mcard,.stat,.motto,.msg,.errbox{border-radius:var(--as-r-sm);box-shadow:var(--as-shadow)}
-.card .v,.stat b,.ocard .v,.mcard .v,.wnum b,.bar span{font-variant-numeric:tabular-nums}
-h1,h2{text-shadow:var(--as-text-shadow)}
-:focus-visible{outline:2px solid var(--as-pend);outline-offset:2px}
-</style></head><body>
-<nav><div class='brand'>agent<i>·</i>soul<em>CONSOLE</em></div>
-<a href='/chat'><b></b>对话</a><a href='/'><b></b>星系</a><a href='/organs'><b></b>器官</a><a href='/diary'><b></b>日记</a><a href='/yantai'><b></b>砚台</a><a href='/settings' class='on'><b></b>设置</a>
-<div class='sp'></div><div class='ver' id='buildver'>—</div></nav>
-<main>
-<header><h1 class='as-title'>设置</h1><span class='t' id='meta'></span></header>
-<div class='sub' id='sub'>正在读配置……</div>
-<!-- ★ 2026-11-13：从 /params 合并过来的统计卡。
-     理由：/params 是「只读看生效值」，/settings 是「改值」，
-     而设置的输入框本来就显示当前值 —— 所以两页可以合成一页。
-     /params 独有的只有这四个数（总数/改动/环境变量/重启），搬这里就够了。 -->
-<div class='stats' id='stats'></div>
-<div class='bar' id='bar'><span id='dirtxt' class='clean'>没有改动</span><span class='grow'></span><button class='btn' id='revert'>丢弃改动</button><button class='btn primary' id='save' disabled>保存</button></div>
-<div id='msg'></div>
-<div id='groups'><div class='empty'>读配置中……</div></div>
-</main>
-<footer><span><i class='dot' id='dot'></i><span id='st'>连接中</span></span><span id='at'></span>
-<span class='r'><button id='reload'>重新读</button></span></footer>
-<script>
-var $=function(id){return document.getElementById(id)}
-function el(t,c,x){var e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
-function clock(){return new Date().toLocaleTimeString('zh-CN')}
+  .set-main {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+  }
+  .sec-anchor { scroll-margin-top: 66px; }
+  .sec-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 16.5px;
+    font-weight: 600;
+    color: var(--text-primary, #f3f7ff);
+  }
+  .sec-note {
+    font-size: 12px;
+    color: var(--text-muted, #8693ad);
+    margin-top: 3px;
+    line-height: 1.55;
+  }
 
-var ROWS=[];
-var DATA=null;
+  /* 供应商卡片网格 */
+  .prov-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .prov-card {
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: rgba(11, 15, 26, 0.62);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.13));
+    cursor: pointer;
+    text-align: left;
+    transition: transform .16s ease, border-color .16s ease, background .16s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .prov-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.4));
+  }
+  .prov-card.active {
+    background: linear-gradient(140deg, rgba(138, 196, 255, 0.18), rgba(167, 139, 250, 0.14));
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.56));
+    box-shadow: 0 0 22px rgba(138, 196, 255, 0.14);
+  }
+  .prov-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary, #eef3ff);
+  }
+  .prov-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: 10.5px;
+    color: var(--text-muted, #8693ad);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  }
+  .keyless-tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    background: rgba(94, 234, 212, 0.15);
+    color: var(--status-ok, #5eead4);
+    border: 1px solid rgba(94, 234, 212, 0.34);
+  }
 
-function load(){
-  setStatus('读配置中');
-  fetch('/api/config',{cache:'no-store'}).then(function(r){return r.json().then(function(d){return {status:r.status,d:d}})}).then(function(o){
-    if(o.status!==200){
-      var why=(o.d&&(o.d.fileError||o.d.configError||o.d.error))||('HTTP '+o.status);
-      showMsg('no','配置接口没读成功：'+why);
-    }
-    render(o.d);
-    setStatus('在线');
-  }).catch(function(x){
-    $('sub').textContent='读不到配置接口 —— '+x.message;
-    $('st').textContent='连不上';$('dot').className='dot no';
-  });
+  /* 五平台宿主卡片 */
+  .harness-card {
+    padding: 15px 16px;
+    border-radius: var(--radius-md, 14px);
+    background: rgba(11, 15, 26, 0.62);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .cap-matrix {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .cap-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  }
+  .cap-chip.yes {
+    background: rgba(94, 234, 212, 0.12);
+    color: var(--status-ok, #5eead4);
+    border: 1px solid rgba(94, 234, 212, 0.3);
+  }
+  .cap-chip.no {
+    background: rgba(134, 147, 173, 0.08);
+    color: var(--text-muted, #76849e);
+    border: 1px solid rgba(134, 147, 173, 0.18);
+  }
+  .mcp-box {
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    background: rgba(6, 9, 18, 0.86);
+    overflow: hidden;
+  }
+  .mcp-box summary {
+    padding: 8px 12px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--accent-ice, #8ac4ff);
+    user-select: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .mcp-box pre {
+    margin: 0;
+    padding: 11px 12px;
+    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11.5px;
+    line-height: 1.58;
+    color: #d8e6ff;
+    overflow-x: auto;
+    white-space: pre;
+  }
+
+  /* 人格预算彩条 */
+  .stack-bar {
+    height: 14px;
+    border-radius: 999px;
+    background: rgba(168, 198, 255, 0.1);
+    overflow: hidden;
+    display: flex;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+  }
+  .seg-core { background: linear-gradient(90deg, #60a5fa, #8ac4ff); }
+  .seg-work { background: linear-gradient(90deg, #a78bfa, #c4b5fd); }
+  .seg-context { background: linear-gradient(90deg, #2dd4bf, #5eead4); }
+
+  /* 配置字段行 */
+  .field-row {
+    display: grid;
+    grid-template-columns: 210px minmax(0, 1fr);
+    gap: 14px;
+    padding: 13px 0;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+    align-items: start;
+  }
+  .field-row:last-child { border-bottom: none; }
+  .field-row.dirty {
+    padding-left: 10px;
+    border-left: 2px solid var(--status-warn, #f5b971);
+    border-radius: 2px;
+  }
+  .field-row.invalid {
+    padding-left: 10px;
+    border-left: 2px solid var(--status-bad, #f87171);
+  }
+  .field-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary, #eef3ff);
+  }
+  .field-key {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11px;
+    color: var(--text-muted, #8693ad);
+    margin-top: 3px;
+    word-break: break-all;
+  }
+  .field-badges {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+  .field-note {
+    font-size: 11.5px;
+    color: var(--text-muted, #8d9bb5);
+    margin-top: 6px;
+    line-height: 1.58;
+  }
+  .field-err {
+    margin-top: 5px;
+    font-size: 11.5px;
+    color: var(--status-bad, #f87171);
+    display: none;
+  }
+  .field-err.show { display: block; }
+  .lock-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    background: rgba(94, 234, 212, 0.09);
+    border: 1px solid rgba(94, 234, 212, 0.32);
+    color: var(--status-ok, #5eead4);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 12px;
+  }
+
+  /* 底部悬浮 Diff 保存栏 */
+  .save-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translate(-50%, 140%);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 75;
+    width: min(860px, calc(100vw - 24px));
+    padding: 12px 18px;
+    border-radius: 16px;
+    background: rgba(15, 22, 38, 0.94);
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.42));
+    box-shadow: 0 18px 54px rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(18px);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    transition: transform .3s var(--ease-spring, cubic-bezier(.22,1,.36,1)), opacity .22s ease;
+  }
+  .save-dock.show {
+    transform: translate(-50%, 0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* 保存回执 */
+  .receipt-box {
+    display: none;
+    padding: 14px 16px;
+    border-radius: var(--radius-md, 14px);
+    border: 1px solid rgba(94, 234, 212, 0.36);
+    background: rgba(94, 234, 212, 0.07);
+    font-size: 12.5px;
+  }
+  .receipt-box.show { display: block; }
+  .receipt-box.err {
+    border-color: rgba(248, 113, 113, 0.42);
+    background: rgba(248, 113, 113, 0.08);
+  }
+  .diff-row {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 12px;
+    padding: 4px 0;
+    color: var(--text-primary, #eef3ff);
+  }
+
+  @media (max-width: 920px) {
+    .set-shell { grid-template-columns: 1fr; }
+    .set-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+    .field-row { grid-template-columns: 1fr; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px">
+    <div>
+      <h1 style="margin:0;font-size:22px;font-weight:600">全能设置与五平台宿主接入中心</h1>
+      <div style="font-size:12.5px;color:var(--text-muted,#8693ad);margin-top:4px" id="cfgFileMeta">
+        正在读取 config.json 生效配置…
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <a class="as-btn as-btn-ghost" href="/pairing" style="text-decoration:none">手机 6 位配对</a>
+      <a class="as-btn as-btn-ghost" href="/setup" style="text-decoration:none">首启向导</a>
+      <button class="as-btn as-btn-ghost" id="btnReload" type="button">重新读取磁盘</button>
+    </div>
+  </div>
+
+  <!-- 顶部 4 项统计卡 -->
+  <div class="as-grid-4" id="cfgStats" style="margin-bottom:16px"></div>
+
+  <!-- 原子写回执核对框 -->
+  <div class="receipt-box" id="receiptBox" style="margin-bottom:16px"></div>
+
+  <div class="set-shell">
+    <!-- 左侧分组导航 -->
+    <nav class="set-nav" id="setNav">
+      <div class="set-nav-title">核心配置</div>
+      <a href="#sec-providers" class="active">模型与供应商</a>
+      <a href="#sec-harnesses">五平台宿主接入</a>
+      <a href="#sec-persona-viz">人格层预算</a>
+      <div class="set-nav-sep"></div>
+      <div class="set-nav-title">参数分组</div>
+      <div id="groupNavLinks"></div>
+    </nav>
+
+    <!-- 右侧主区 -->
+    <div class="set-main">
+      <!-- 1. 模型与供应商可视化卡片 -->
+      <section class="as-card sec-anchor" id="sec-providers">
+        <div class="sec-head">
+          <div>
+            <h2>模型与供应商预设</h2>
+            <div class="sec-note">点击任意供应商卡片即可一键预填协议、Base URL 与推荐模型；本地模型（Ollama / LM Studio / vLLM）免 API Key 直接可用。</div>
+          </div>
+          <span class="as-pill info" id="activeModelPill">探测中…</span>
+        </div>
+
+        <div class="prov-grid" id="provGrid">
+          <div class="as-skeleton" style="height:78px;border-radius:12px"></div>
+          <div class="as-skeleton" style="height:78px;border-radius:12px"></div>
+          <div class="as-skeleton" style="height:78px;border-radius:12px"></div>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--border-subtle,rgba(168,198,255,.1))">
+          <label for="modelQuickSelect" style="font-size:12.5px;color:var(--text-secondary,#b2bfd6)">当前供应商候选模型：</label>
+          <select class="as-select" id="modelQuickSelect" style="min-width:260px;flex:1;max-width:420px"></select>
+          <span style="font-size:11.5px;color:var(--text-muted,#8693ad)">也可直接在下方「模型接入」手填任意自定义模型名</span>
+        </div>
+      </section>
+
+      <!-- 2. 五平台宿主一键接入中心 -->
+      <section class="as-card sec-anchor" id="sec-harnesses">
+        <div class="sec-head">
+          <div>
+            <h2>五平台宿主一键接入中心</h2>
+            <div class="sec-note">自动只读探测本机 DSH / Antigravity / Claude Code / Codex / ZCode 安装与控制通道在线态，提供 6 维能力矩阵与一键复制 MCP 配置。</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="as-pill ok" id="harnessSummary">探测中…</span>
+            <button class="as-btn as-btn-ghost" id="btnRefreshHarnesses" type="button" style="padding:4px 10px;font-size:12px">重新探测</button>
+          </div>
+        </div>
+        <div class="as-grid-2" id="harnessGrid">
+          <div class="as-skeleton" style="height:180px;border-radius:14px"></div>
+          <div class="as-skeleton" style="height:180px;border-radius:14px"></div>
+        </div>
+      </section>
+
+      <!-- 3. 人格层预算可视化 -->
+      <section class="as-card sec-anchor" id="sec-persona-viz">
+        <div class="sec-head">
+          <div>
+            <h2>人格层预算可视化</h2>
+            <div class="sec-note">按 <code>CORE</code>（永不裁）→ <code>WORK</code> → <code>CONTEXT</code> 分层展示当前装载字节占比。</div>
+          </div>
+          <span class="as-pill info" id="personaBudgetPill">—</span>
+        </div>
+        <div id="personaVizBody"><div class="as-empty">加载人格层统计中…</div></div>
+      </section>
+
+      <!-- 4. 完整 config.json 分组表单 -->
+      <div id="configGroupsHost" style="display:flex;flex-direction:column;gap:18px">
+        <div class="as-card"><div class="as-empty">加载配置字段中…</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 底部悬浮 Diff 保存栏 -->
+<div class="save-dock" id="saveDock" role="region" aria-label="未保存改动">
+  <div>
+    <strong id="dockTitle" style="font-size:13.5px;color:var(--status-warn,#f5b971)">有 0 项未保存改动</strong>
+    <div id="dockSub" style="font-size:11.5px;color:var(--text-muted,#8693ad);margin-top:2px">原子写盘并自动读回核对 · 修改项需重启生效</div>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <button class="as-btn as-btn-ghost" id="btnRevert" type="button">放弃改动</button>
+    <button class="as-btn as-btn-primary" id="btnSave" type="button">原子保存</button>
+  </div>
+</div>
+
+<script type="module">
+import { initShell, toast } from '/shared/shell.js';
+import {
+  apiGet,
+  apiPost,
+  formatBytes,
+  formatNum,
+  escapeHtml,
+  copyText,
+} from '/shared/api.js';
+
+initShell({
+  active: 'settings',
+  title: '设置与多宿主接入',
+  subtitle: '多模型预设 · 五平台 MCP 一键接入 · 原子校验保存',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const REF_OK = /^(env:[A-Za-z_][A-Za-z0-9_]*|dpapi:[a-z][a-z0-9_-]*)$/;
+const SAFE_RECEIPT = /^(已配置|未配置|\(空\)|invalid|unknown|env:[A-Za-z_][A-Za-z0-9_]*|dpapi:[a-z][a-z0-9_-]*)$/;
+const KEYLESS_IDS = new Set(['ollama', 'lmstudio', 'lm-studio', 'vllm', 'local']);
+
+const CAP_LABELS = [
+  ['mcp', 'MCP'],
+  ['sessionSync', '会话同步'],
+  ['controlChannel', '控制通道'],
+  ['activeWake', '主动唤醒'],
+  ['contextSurgery', '上下文手术'],
+  ['hostStatus', '状态上报'],
+];
+
+const S = {
+  configData: null,
+  providers: [],
+  rows: [],
+  rowMap: new Map(),
+  selectedProvider: '',
+};
+
+function safeReceiptVal(val, sensitive) {
+  if (!sensitive) return val == null ? '' : String(val);
+  const t = String(val == null ? '' : val);
+  return SAFE_RECEIPT.test(t) ? t : '（已脱敏）';
 }
 
-function setStatus(t){$('st').textContent=t;$('dot').className='dot';}
-
-/** ★ 从 params.html 搬来的统计卡（2026-11-13 合并） */
-function stat(n,label,warn){
-  var d=el('div','stat'+(warn?' warn':''));
-  d.appendChild(el('b',null,n==null?'—':String(n)));
-  d.appendChild(el('span',null,label));
-  return d;
+function normValue(f, v) {
+  if (f.type === 'bool') return Boolean(v);
+  if (f.type === 'int' || f.type === 'float') return (v === null || v === undefined || v === '') ? null : Number(v);
+  if (f.type === 'strings') return Array.isArray(v) ? v.map(String) : [];
+  if (f.type === 'hours') return Array.isArray(v) ? v.map(Number) : null;
+  if (f.type === 'files') {
+    return Array.isArray(v) ? v.map((it) => ({
+      tier: String(it.tier || ''),
+      name: String(it.name || ''),
+      path: String(it.path || ''),
+    })) : [];
+  }
+  return v === null || v === undefined ? null : String(v);
 }
 
-function render(d){
-  DATA=d;ROWS=[];
-  $('meta').textContent='（读于 '+clock()+'）';
-  var sub=$('sub');sub.innerHTML='';
-  sub.appendChild(document.createTextNode('改完点保存。校验不过就'));
-  sub.appendChild(el('b',null,'一个字都不会写盘'));
-  sub.appendChild(document.createTextNode('；通过才会原子写（.tmp → rename），写完还会读回来给你看。'));
-  sub.appendChild(el('br'));
-  sub.appendChild(el('span','mono','config.json · '+d.file+' · '+d.bytes+' B · sha256 '+d.sha256+(d.exists?'':' · 文件还不存在，保存时新建')));
-
-  // ★ 统计卡（2026-11-13 从 /params 合并）
-  var sb=$('stats')
-  if(sb){
-    sb.innerHTML=''
-    var s=d.stats||{}
-    sb.appendChild(stat(s.total,'项参数',false))
-    sb.appendChild(stat(s.changed,'与默认不同',s.changed>0))
-    sb.appendChild(stat(s.env,'被环境变量盖过',s.env>0))
-    sb.appendChild(stat(s.restart,'需重启才生效',false))
-    if(!s.total) sb.style.display='none'
+function initText(f) {
+  if (f.type === 'strings') return Array.isArray(f.value) ? f.value.join('\n') : '';
+  if (f.type === 'files') {
+    return Array.isArray(f.value)
+      ? f.value.map((it) => (it.tier || 'context') + '|' + (it.name || '') + '|' + (it.path || '')).join('\n')
+      : '';
   }
-
-  var host=$('groups');host.innerHTML='';
-  (d.groups||[]).forEach(function(g){host.appendChild(groupEl(g))});
-  updateDirty();
-}
-
-function groupEl(g){
-  var box=el('div','grp');
-  var h=el('h2');h.appendChild(document.createTextNode(g.name));h.appendChild(el('span','gid',g.id));
-  h.appendChild(el('span','gcnt',g.fields.length+' 项'));
-  box.appendChild(h);
-  if(g.note)box.appendChild(el('div','gnote',g.note));
-  if(g.restartWhy)box.appendChild(el('div','grestart','改动后重启才生效 —— '+g.restartWhy));
-
-  var card=el('div','card');
-  var t=el('table');
-  var cg=el('colgroup');
-  var ws=['168px','auto','124px','200px','78px'];
-  ws.forEach(function(w){var c=el('col');c.setAttribute('style','width:'+w);cg.appendChild(c)});
-  t.appendChild(cg);
-  var thead=el('thead');var trh=el('tr');
-  ['参数','值','默认','影响','状态'].forEach(function(x){trh.appendChild(el('th',null,x))});
-  thead.appendChild(trh);t.appendChild(thead);
-  var tb=el('tbody');
-  g.fields.forEach(function(f){tb.appendChild(rowEl(f))});
-  t.appendChild(tb);card.appendChild(t);box.appendChild(card);
-  return box;
-}
-
-function rowEl(f){
-  f._base=baseOf(f);
-  var tr=el('tr');
-
-  var td1=el('td');
-  td1.appendChild(el('div','nm',f.label));
-  td1.appendChild(el('div','ky',f.key));
-  tr.appendChild(td1);
-
-  var td2=el('td');
-  var c=ctlEl(f);
-  td2.appendChild(c.wrap);
-  var errEl=el('div','err');errEl.setAttribute('style','display:none');
-  td2.appendChild(errEl);
-  tr.appendChild(td2);
-
-  var td3=el('td');td3.appendChild(el('div','dfl',f.defaultDisplay==null?'—':f.defaultDisplay));
-  tr.appendChild(td3);
-
-  var td4=el('td');td4.appendChild(el('div','imp',f.note||''));
-  tr.appendChild(td4);
-
-  var td5=el('td');
-  if(f.wired===false)td5.appendChild(el('span','badge off','未接线'));
-  if(f.source==='env')td5.appendChild(el('span','badge env','env'));
-  if(f.restart)td5.appendChild(el('span','badge','重启'));
-  tr.appendChild(td5);
-
-  ROWS.push({f:f,input:c.input,clear:c.clear||null,tr:tr,errEl:errEl});
-  return tr;
-}
-
-function ctlEl(f){
-  var wrap=el('div');
-
-  if(f.type==='bool'){
-    var lab=el('label','rowin');
-    var cb=document.createElement('input');cb.type='checkbox';cb.checked=!!f.value;
-    var txt=el('span','hint',f.value?'开':'关');
-    lab.appendChild(cb);lab.appendChild(txt);
-    cb.addEventListener('change',function(){txt.textContent=cb.checked?'开':'关'});
-    wrap.appendChild(lab);
-    return {wrap:wrap,input:cb};
-  }
-
-  if(f.type==='secret'){
-    var row=el('div','rowin');
-    var pw=document.createElement('input');
-    pw.type='password';pw.className='i';pw.autocomplete='new-password';
-    pw.placeholder=f.hasKey?'已配置（不显示）—— 留空 = 不改':'未配置 —— 填一个才能对话';
-    row.appendChild(pw);wrap.appendChild(row);
-    var lab2=el('label','rowin');
-    var cl=document.createElement('input');cl.type='checkbox';
-    lab2.appendChild(cl);lab2.appendChild(el('span','hint','清除这个 key（明确清空）'));
-    wrap.appendChild(lab2);
-    cl.addEventListener('change',function(){pw.disabled=cl.checked;if(cl.checked)pw.value=''});
-    return {wrap:wrap,input:pw,clear:cl};
-  }
-
-  if(f.type==='strings'||f.type==='files'){
-    var ta=document.createElement('textarea');ta.className='i';
-    ta.value=initText(f);
-    wrap.appendChild(ta);
-    wrap.appendChild(el('div','hint',f.type==='files'?'一行一个：tier|名称|路径（tier = core / work / context）':'一行一个'));
-    return {wrap:wrap,input:ta};
-  }
-
-  if(f.type==='hours'){
-    var hi=document.createElement('input');hi.type='text';hi.className='i';
-    hi.value=Array.isArray(f.value)?f.value.join(', '):'';
-    hi.placeholder='例如 2, 7（留空 = 不设）';
-    wrap.appendChild(hi);
-    wrap.appendChild(el('div','hint','两个 0..23 的整点；留空 = 不设'));
-    return {wrap:wrap,input:hi};
-  }
-
-  var inp=document.createElement('input');
-  inp.className='i';
-  if(f.type==='int'||f.type==='float'){
-    inp.type='number';
-    if(f.min!=null)inp.min=String(f.min);
-    if(f.max!=null)inp.max=String(f.max);
-    inp.step=String(f.step||1);
-  }else{
-    inp.type='text';
-  }
-  inp.value=(f.value==null)?'':String(f.value);
-  // ★ 1.0.4（F-1）：秘密引用这一栏只把**合法引用**放进输入框。
-  //   unknown / invalid / (空) 不进输入框 —— 否则用户改别的项时会把 'unknown' 当成值再写回去。
-  //   留空的语义见 pending()：本来就不是合法引用时，留空 = 不改这一项。
-  if(f.key==='llm.apiKeyRef'&&!REF_OK.test(inp.value)){
-    inp.value='';
-    inp.placeholder='留空 = 不改这一项（当前：'+(f.refValid?'合法引用':'(空) / 不是合法引用')+'）';
-  }
-  wrap.appendChild(inp);
-  if(f.type==='int'||f.type==='float'){
-    if(f.min!=null||f.max!=null)wrap.appendChild(el('div','hint','范围 '+f.min+' ~ '+f.max+(f.unit?' · '+f.unit:'')));
-    else if(f.unit)wrap.appendChild(el('div','hint','单位 '+f.unit));
-  }
-  if(f.type==='path'){
-    if(f.resolved)wrap.appendChild(el('div','hint',f.exists===false?('✗ 不存在：'+f.resolved):f.resolved));
-    if(f.allowNull)wrap.appendChild(el('div','hint','留空 = 不设置'));
-  }
-  if(f.type==='string'&&f.allowNull)wrap.appendChild(el('div','hint','留空 = 不设置'));
-  if(f.source==='env')wrap.appendChild(el('div','hint','★ 当前被环境变量 '+f.envVar+' 盖着 —— 改这里的值不会生效'));
-  else if(f.envVar)wrap.appendChild(el('div','hint','也可以用环境变量 '+f.envVar+' 覆盖（那样改这里会失效）'));
-  return {wrap:wrap,input:inp};
-}
-
-function initText(f){
-  if(f.type==='strings')return Array.isArray(f.value)?f.value.join('\n'):'';
-  if(f.type==='files')return Array.isArray(f.value)?f.value.map(function(it){
-    return (it.tier||'context')+'|'+(it.name||'')+'|'+(it.path||'');
-  }).join('\n'):'';
   return '';
 }
 
-function baseOf(f){return normOf(f,f.value)}
-
-function normOf(f,v){
-  if(f.type==='bool')return !!v;
-  if(f.type==='int'||f.type==='float')return (v===null||v===undefined||v==='')?null:Number(v);
-  if(f.type==='strings')return Array.isArray(v)?v.map(String):[];
-  if(f.type==='hours')return Array.isArray(v)?v.map(Number):null;
-  if(f.type==='files')return Array.isArray(v)?v.map(function(it){
-    return {tier:String(it.tier||''),name:String(it.name||''),path:String(it.path||'')};
-  }):[];
-  if(v===null||v===undefined)return null;
-  return String(v);
-}
-
-function parseCtl(f,inp){
-  if(f.type==='bool')return inp.checked;
-  if(f.type==='int'||f.type==='float'){
-    var s=String(inp.value).trim();
-    return s===''?null:Number(s);
+function readControlValue(r) {
+  const f = r.f;
+  if (f.key === 'autonomy.hostMutationPolicy') return 'read-only-proposal';
+  if (f.type === 'bool') return Boolean(r.input.checked);
+  if (f.type === 'int' || f.type === 'float') {
+    const s = String(r.input.value).trim();
+    return s === '' ? null : Number(s);
   }
-  if(f.type==='strings'){
-    return String(inp.value).split(/\r?\n/).map(function(x){return x.trim()}).filter(Boolean);
+  if (f.type === 'strings') {
+    return String(r.input.value).split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   }
-  if(f.type==='hours'){
-    var t=String(inp.value).trim();
-    if(!t)return null;
+  if (f.type === 'hours') {
+    const t = String(r.input.value).trim();
+    if (!t) return null;
     return t.split(/[,，\s]+/).filter(Boolean).map(Number);
   }
-  if(f.type==='files'){
-    return String(inp.value).split(/\r?\n/).map(function(x){return x.trim()}).filter(Boolean).map(function(line){
-      var p=line.split('|').map(function(s){return s.trim()});
-      if(p.length>=3)return {tier:p[0],name:p[1],path:p[2]};
-      if(p.length===2)return {tier:p[0],name:'',path:p[1]};
-      return {tier:p[0]||'',name:'',path:''};
+  if (f.type === 'files') {
+    return String(r.input.value).split(/\r?\n/).map((x) => x.trim()).filter(Boolean).map((line) => {
+      const p = line.split('|').map((s) => s.trim());
+      if (p.length >= 3) return { tier: p[0], name: p[1], path: p[2] };
+      if (p.length === 2) return { tier: p[0], name: '', path: p[1] };
+      return { tier: p[0] || '', name: '', path: '' };
     });
   }
-  var s2=String(inp.value).trim();
-  return s2===''?null:s2;
+  const s = String(r.input.value).trim();
+  return s === '' ? null : s;
 }
 
-function pending(){
-  var n=0,patch={};
-  ROWS.forEach(function(r){
-    var f=r.f;
-    if(f.type==='secret'){
-      if(r.clear&&r.clear.checked){n++;patch[f.key]=null;return;}
-      if(r.input.value.length){n++;patch[f.key]=r.input.value;}
+function computePending() {
+  const patch = {};
+  let count = 0;
+  let needRestart = false;
+  let clientInvalid = false;
+
+  // 清除旧前端校验高亮
+  for (const r of S.rows) {
+    r.rowEl.classList.remove('dirty', 'invalid');
+    r.errEl.classList.remove('show');
+    r.errEl.textContent = '';
+  }
+
+  for (const r of S.rows) {
+    const f = r.f;
+    if (f.key === 'autonomy.hostMutationPolicy') continue;
+    if (f.type === 'secret') {
+      if (r.clear && r.clear.checked) {
+        patch[f.key] = null;
+        count++;
+        r.rowEl.classList.add('dirty');
+        if (f.restart) needRestart = true;
+      } else if (r.input.value.length > 0) {
+        patch[f.key] = r.input.value;
+        count++;
+        r.rowEl.classList.add('dirty');
+        if (f.restart) needRestart = true;
+      }
+      continue;
+    }
+    if (f.key === 'llm.apiKeyRef' && String(r.input.value).trim() === '' && !REF_OK.test(String(f._base || ''))) {
+      continue;
+    }
+    const cur = readControlValue(r);
+    if (JSON.stringify(normValue(f, cur)) !== JSON.stringify(f._base)) {
+      patch[f.key] = cur;
+      count++;
+      r.rowEl.classList.add('dirty');
+      if (f.restart) needRestart = true;
+    }
+  }
+
+  // 前端即时交叉校验：watchAt 必须严格小于 interveneAt
+  const rWatch = S.rowMap.get('organs.degradation.watchAt');
+  const rInt = S.rowMap.get('organs.degradation.interveneAt');
+  if (rWatch && rInt) {
+    const wv = readControlValue(rWatch);
+    const iv = readControlValue(rInt);
+    if (Number.isFinite(wv) && Number.isFinite(iv) && wv >= iv) {
+      clientInvalid = true;
+      rWatch.rowEl.classList.add('invalid');
+      rInt.rowEl.classList.add('invalid');
+      const msg = '观察档分数（' + wv + '）必须严格小于干预档分数（' + iv + '）';
+      rWatch.errEl.textContent = msg;
+      rWatch.errEl.classList.add('show');
+    }
+  }
+
+  return { count, patch, needRestart, clientInvalid };
+}
+
+function updateSaveDock() {
+  const st = computePending();
+  const dock = $('saveDock');
+  dock.classList.toggle('show', st.count > 0 || st.clientInvalid);
+  $('dockTitle').textContent = st.clientInvalid
+    ? '存在参数校验冲突，请修正后再保存'
+    : ('有 ' + st.count + ' 项改动待原子写入');
+  $('dockTitle').style.color = st.clientInvalid ? 'var(--status-bad,#f87171)' : 'var(--status-warn,#f5b971)';
+  $('dockSub').textContent = st.needRestart
+    ? '包含需要重启 Core 才生效的参数 · 保存时先全部校验再原子落盘'
+    : '校验通过后将原子写盘（.tmp → rename）并读回校验';
+  $('btnSave').disabled = st.count === 0 || st.clientInvalid;
+}
+
+/* ── 1. 渲染模型与供应商卡片 ── */
+function renderProviders() {
+  const grid = $('provGrid');
+  if (!S.providers.length) {
+    grid.innerHTML = '<div class="as-empty">暂无供应商目录</div>';
+    return;
+  }
+  const activeId = S.selectedProvider || (S.rowMap.get('llm.provider') && S.rowMap.get('llm.provider').input.value) || '';
+  grid.innerHTML = S.providers.map((p) => {
+    const isKeyless = Boolean(p.keyless || KEYLESS_IDS.has(String(p.id || '').toLowerCase()));
+    const isAct = p.id === activeId;
+    return '<button type="button" class="prov-card' + (isAct ? ' active' : '') + '" data-pid="' + escapeHtml(p.id) + '">' +
+      '<div class="prov-name">' + escapeHtml(p.name || p.id) + '</div>' +
+      '<div class="prov-meta">' +
+        '<span>' + escapeHtml(p.protocol || 'openai') + '</span>' +
+        (isKeyless ? '<span class="keyless-tag">免 API Key 直接可用</span>' : (p.configured ? '<span class="keyless-tag">已配置</span>' : '')) +
+      '</div>' +
+      '<div style="font-size:11px;color:var(--text-muted,#8693ad);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' +
+        escapeHtml(p.defaultModel || (p.models && p.models[0]) || '自定义模型') +
+      '</div>' +
+    '</button>';
+  }).join('');
+
+  grid.querySelectorAll('.prov-card').forEach((btn) => {
+    btn.addEventListener('click', () => selectProviderPreset(btn.dataset.pid));
+  });
+  refreshModelDropdown(activeId);
+}
+
+function refreshModelDropdown(providerId) {
+  const sel = $('modelQuickSelect');
+  const p = S.providers.find((x) => x.id === providerId) || S.providers[0];
+  const models = (p && Array.isArray(p.models)) ? p.models : [];
+  const curModel = (S.rowMap.get('llm.model') && S.rowMap.get('llm.model').input.value) || '';
+  sel.innerHTML = '<option value="">— 选择推荐模型快速填入 —</option>' +
+    models.map((m) => '<option value="' + escapeHtml(m) + '"' + (m === curModel ? ' selected' : '') + '>' + escapeHtml(m) + '</option>').join('');
+}
+
+function selectProviderPreset(pid) {
+  const p = S.providers.find((x) => x.id === pid);
+  if (!p) return;
+  S.selectedProvider = p.id;
+  const setField = (key, val) => {
+    const r = S.rowMap.get(key);
+    if (!r || !r.input) return;
+    r.input.value = val == null ? '' : String(val);
+  };
+  setField('llm.provider', p.id);
+  setField('llm.protocol', p.protocol || 'openai');
+  setField('llm.baseUrl', p.baseUrl || '');
+  const defModel = p.defaultModel || (p.models && p.models[0]) || '';
+  if (defModel) setField('llm.model', defModel);
+  renderProviders();
+  updateSaveDock();
+  toast('已套用「' + (p.name || p.id) + '」预设，点底部按钮原子保存', 'info');
+}
+
+/* ── 2. 五平台宿主一键接入中心 ── */
+async function loadHarnesses() {
+  const grid = $('harnessGrid');
+  try {
+    const r = await apiGet('/api/harnesses');
+    const list = (r && Array.isArray(r.harnesses)) ? r.harnesses : [];
+    $('harnessSummary').textContent = '探测到 ' + (r.installedCount || 0) + ' / ' + list.length + ' 已安装 · ' + (r.connectedCount || 0) + ' 在线';
+    if (!list.length) {
+      grid.innerHTML = '<div class="as-empty">未获取到宿主清单</div>';
       return;
     }
-    // ★ 1.0.4（F-1）：输入框空着、而基准值又不是合法引用时，**不提交这一项**。
-    //   否则“改一个模型名”会顺手把 apiKeyRef 写成 null —— 静默清掉用户的引用。
-    //   基准值本来就是合法引用时，清空仍然 = 明确清除（与原行为一致）。
-    if(f.key==='llm.apiKeyRef'&&String(r.input.value).trim()===''&&!REF_OK.test(String(f._base==null?'':f._base)))return;
-    var cur=parseCtl(f,r.input);
-    if(JSON.stringify(normOf(f,cur))!==JSON.stringify(f._base)){n++;patch[f.key]=cur;}
-  });
-  return {n:n,patch:patch};
-}
+    grid.innerHTML = list.map((h, i) => {
+      const caps = h.capabilities || {};
+      const capHtml = CAP_LABELS.map(([k, label]) => {
+        const ok = Boolean(caps[k]);
+        return '<span class="cap-chip ' + (ok ? 'yes' : 'no') + '">' + (ok ? '✓ ' : '× ') + escapeHtml(label) + '</span>';
+      }).join('');
+      const mcp = h.mcpConfig || {};
+      return '<article class="harness-card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">' +
+          '<div>' +
+            '<strong style="font-size:14.5px">' + escapeHtml(h.name || h.id) + '</strong>' +
+            '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);margin-top:2px">' + escapeHtml(h.description || '') + '</div>' +
+          '</div>' +
+          '<div style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">' +
+            '<span class="as-pill ' + (h.installed ? 'ok' : 'info') + '">' + (h.installed ? '本机已发现' : '未发现') + '</span>' +
+            (h.connected ? '<span class="as-pill ok">控制通道在线</span>' : '') +
+          '</div>' +
+        '</div>' +
+        (h.detectedPaths && h.detectedPaths.length
+          ? '<div style="font-family:var(--font-mono,monospace);font-size:11px;color:var(--text-muted,#8693ad)">探测路径：' + escapeHtml(h.detectedPaths.join(' · ')) + '</div>'
+          : '') +
+        '<div class="cap-matrix">' + capHtml + '</div>' +
+        '<details class="mcp-box">' +
+          '<summary><span>MCP 接入配置 (' + escapeHtml(String(mcp.format || 'json').toUpperCase()) + ' · ' + escapeHtml(mcp.targetFile || '') + ')</span><span>展开 ›</span></summary>' +
+          '<div style="padding:8px 12px 0;display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button type="button" class="as-btn as-btn-primary" data-copy-mcp="' + i + '" style="padding:4px 11px;font-size:11.5px">复制配置代码</button>' +
+            (mcp.cliCommand ? '<button type="button" class="as-btn as-btn-ghost" data-copy-cli="' + i + '" style="padding:4px 11px;font-size:11.5px">复制 CLI 命令</button>' : '') +
+          '</div>' +
+          '<pre>' + escapeHtml(mcp.snippet || '') + '</pre>' +
+          (mcp.cliCommand ? '<pre style="border-top:1px dashed rgba(168,198,255,.14);color:var(--status-ok,#5eead4)"># CLI 一键添加\n' + escapeHtml(mcp.cliCommand) + '</pre>' : '') +
+        '</details>' +
+      '</article>';
+    }).join('');
 
-function updateDirty(){
-  var p=pending();
-  var t=$('dirtxt');
-  if(p.n>0){t.className='dirty';t.textContent='有 '+p.n+' 项改动还没保存 —— 离开这一页会丢';}
-  else{t.className='clean';t.textContent='没有改动';}
-  $('save').disabled=(p.n===0);
-}
-
-function showMsg(kind,text){
-  var box=$('msg');box.innerHTML='';
-  box.appendChild(el('div','msg '+kind,text));
-}
-
-function clearMarks(){
-  ROWS.forEach(function(r){r.tr.className='';r.errEl.textContent='';r.errEl.setAttribute('style','display:none')});
-}
-
-function rowByKey(key){
-  for(var i=0;i<ROWS.length;i++){if(ROWS[i].f.key===key)return ROWS[i];}
-  return null;
-}
-
-function labelOf(key){var r=rowByKey(key);return r?r.f.label:key}
-
-// ★ 1.0.4（F-1）：密密引用与密密的**页面侧**判据。
-//   服务端已经脱敏（safeDisplayOf），这里再兜一层 —— 因为页面是最后一公里：
-//   服务端万一回退成原值，上屏的就是它，截图也跟着出去。
-//   合法引用的字符集与 src/config.mjs 的白名单逐字一致。
-var REF_OK=/^(env:[A-Za-z_][A-Za-z0-9_]*|dpapi:[a-z][a-z0-9_-]*)$/;
-var SAFE_RECEIPT=/^(已配置|未配置|\(空\)|invalid|unknown|env:[A-Za-z_][A-Za-z0-9_]*|dpapi:[a-z][a-z0-9_-]*)$/;
-function safeText(s,sensitive){
-  if(!sensitive)return s==null?'':String(s);
-  var t=String(s==null?'':s);
-  return SAFE_RECEIPT.test(t)?t:'（已脱敏）';
-}
-
-function save(){
-  var p=pending();
-  if(!p.n)return;
-  $('save').disabled=true;
-  $('save').textContent='保存中…';
-  fetch('/api/config',{method:'POST',headers:Object.assign({'Content-Type':'application/json'}, window.__SOUL_TOKEN?{'X-Soul-Token':window.__SOUL_TOKEN}:{}),body:JSON.stringify({patch:p.patch})})
-    .then(function(r){return r.json().then(function(d){return {status:r.status,d:d}})})
-    .then(function(o){
-      $('save').textContent='保存';
-      if(o.status===200&&o.d&&o.d.ok)onOk(o.d);
-      else onFail(o.d,o.status);
-      $('save').disabled=false;
-      updateDirty();
-    })
-    .catch(function(x){
-      $('save').textContent='保存';
-      showMsg('no','请求失败：'+x.message+'\n（一个字都没写盘）');
-      $('save').disabled=false;
+    grid.querySelectorAll('button[data-copy-mcp]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const h = list[Number(b.dataset.copyMcp)];
+        if (!h || !h.mcpConfig || !h.mcpConfig.snippet) return;
+        await copyText(h.mcpConfig.snippet);
+        b.textContent = '已复制 ✓';
+        toast('已复制 ' + h.name + ' 的 MCP 配置', 'ok');
+        setTimeout(() => { b.textContent = '复制配置代码'; }, 1600);
+      });
     });
-}
-
-function onOk(d){
-  var lines=[];
-  lines.push('已写入 '+d.file);
-  lines.push('磁盘上现在 '+d.bytes+' B，sha256 '+d.sha256);
-  lines.push('读回校验：'+d.readBack.checked+' 项，'+(d.readBack.match?'全部一致 ✓':'有不一致的 ✗'));
-  if(d.changed&&d.changed.length){
-    lines.push('');
-    d.changed.forEach(function(c){
-      var note=c.note?('（'+c.note+'）'):'';
-      lines.push('  '+c.label+'（'+c.key+'）：'+safeText(c.before,c.sensitive)+' → '+safeText(c.after,c.sensitive)+note);
+    grid.querySelectorAll('button[data-copy-cli]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const h = list[Number(b.dataset.copyCli)];
+        if (!h || !h.mcpConfig || !h.mcpConfig.cliCommand) return;
+        await copyText(h.mcpConfig.cliCommand);
+        b.textContent = 'CLI 已复制 ✓';
+        toast('已复制 CLI 命令', 'ok');
+        setTimeout(() => { b.textContent = '复制 CLI 命令'; }, 1600);
+      });
     });
+  } catch (e) {
+    grid.innerHTML = '<div class="as-empty">探测宿主失败：' + escapeHtml(e.message) + '</div>';
   }
-  if(d.restartRequired&&d.restartRequired.length){
-    lines.push('');
-    lines.push('要重启才生效：'+d.restartRequired.map(function(x){return x.label}).join('、'));
-  }
-  showMsg('ok',lines.join('\n'));
-  render(d);
-  setStatus('已保存 · '+clock());
 }
 
-function onFail(d,status){
-  clearMarks();
-  var errs=(d&&d.errors&&d.errors.length)?d.errors:[{field:'(请求)',message:(d&&(d.error||d.configError||d.fileError))||('HTTP '+status)}];
-  var fieldValidation=status===400&&d&&d.written===false&&d.errors&&d.errors.length;
-  var authFailure=status===401||status===403;
-  var prefix=fieldValidation
-    ? '没有写盘 —— 字段校验未通过，一个字都没落盘'
-    : authFailure
-      ? '没有保存 —— 身份校验失败（HTTP '+status+'），不是参数校验'
-      : d&&d.written===false
-        ? '没有写盘 —— 服务端写入失败（HTTP '+status+'）'
-        : '保存失败（HTTP '+status+'）—— 服务端未确认结果';
-  var lines=[prefix,''];
-  var first=null;
-  errs.forEach(function(e){
-    lines.push('  · '+labelOf(e.field)+'（'+e.field+'）：'+e.message);
-    var r=rowByKey(e.field);
-    if(r&&fieldValidation){
-      r.tr.className='bad';
-      r.errEl.textContent=e.message;
-      r.errEl.setAttribute('style','display:block');
-      if(!first)first=r.tr;
+/* ── 3. 人格层预算可视化 ── */
+async function loadPersonaViz() {
+  const body = $('personaVizBody');
+  try {
+    const p = await apiGet('/api/persona');
+    if (!p || !p.budget) {
+      $('personaBudgetPill').textContent = '未配置';
+      body.innerHTML = '<div class="as-empty">' + escapeHtml((p && p.note) || '当前未配置人格层文件') + '</div>';
+      return;
     }
-  });
-  showMsg('no',lines.join('\n'));
-  if(first&&first.scrollIntoView)first.scrollIntoView({block:'nearest'});
-  setStatus(authFailure?'需要重新认证':fieldValidation?'字段校验失败':d&&d.written===false?'写入失败':'保存结果未知');
+    const used = Number(p.used || 0);
+    const budget = Number(p.budget || 1);
+    const pct = Math.min(100, (used / budget) * 100);
+    $('personaBudgetPill').textContent = formatBytes(used) + ' / ' + formatBytes(budget) + ' (' + pct.toFixed(1) + '%)';
+
+    const files = (p.stats && Array.isArray(p.stats.files)) ? p.stats.files : [];
+    const totals = { core: 0, work: 0, context: 0 };
+    for (const f of files) {
+      const t = (f.tier === 'core' || f.tier === 'work') ? f.tier : 'context';
+      totals[t] += Number(f.bytes || f.size || 0);
+    }
+    const wCore = Math.min(100, (totals.core / budget) * 100);
+    const wWork = Math.min(100 - wCore, (totals.work / budget) * 100);
+    const wCtx = Math.min(100 - wCore - wWork, (totals.context / budget) * 100);
+
+    body.innerHTML =
+      '<div class="stack-bar" style="margin-bottom:10px">' +
+        '<div class="seg-core" style="width:' + wCore.toFixed(2) + '%" title="CORE ' + formatBytes(totals.core) + '"></div>' +
+        '<div class="seg-work" style="width:' + wWork.toFixed(2) + '%" title="WORK ' + formatBytes(totals.work) + '"></div>' +
+        '<div class="seg-context" style="width:' + wCtx.toFixed(2) + '%" title="CONTEXT ' + formatBytes(totals.context) + '"></div>' +
+      '</div>' +
+      '<div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin-bottom:12px;color:var(--text-secondary,#b2bfd6)">' +
+        '<span>● <b style="color:#8ac4ff">CORE</b> ' + formatBytes(totals.core) + '</span>' +
+        '<span>● <b style="color:#c4b5fd">WORK</b> ' + formatBytes(totals.work) + '</span>' +
+        '<span>● <b style="color:#5eead4">CONTEXT</b> ' + formatBytes(totals.context) + '</span>' +
+        (Array.isArray(p.dropped) && p.dropped.length ? '<span class="as-pill warn">已裁减 ' + p.dropped.length + ' 项</span>' : '') +
+      '</div>' +
+      (files.length
+        ? '<div style="display:flex;flex-direction:column;gap:6px">' + files.map((f) => (
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 10px;border-radius:8px;background:rgba(10,14,24,.45);font-size:12px">' +
+              '<div style="display:flex;align-items:center;gap:8px;min-width:0">' +
+                '<span class="as-pill ' + (f.tier === 'core' ? 'info' : f.tier === 'work' ? 'warn' : 'ok') + '">' + escapeHtml(String(f.tier || 'context').toUpperCase()) + '</span>' +
+                '<span style="color:var(--text-primary,#eef3ff);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(f.name || f.path || '') + '</span>' +
+              '</div>' +
+              '<span style="font-family:var(--font-mono,monospace);color:var(--text-muted,#8693ad);flex:none">' + formatBytes(f.bytes || f.size || 0) + '</span>' +
+            '</div>'
+          )).join('') + '</div>'
+        : '<div style="font-size:12px;color:var(--text-muted,#8693ad)">当前总占用 ' + formatNum(used) + ' 字节（预算 ' + formatNum(budget) + ' 字节）。</div>');
+  } catch (e) {
+    body.innerHTML = '<div class="as-empty">人格层统计读取失败：' + escapeHtml(e.message) + '</div>';
+  }
 }
 
-$('save').onclick=save;
-$('revert').onclick=function(){
-  if(pending().n===0){showMsg('ok','没有改动，不用丢。');return;}
-  if(!confirm('丢弃这一页的所有改动？'))return;
-  $('msg').innerHTML='';
-  load();
-};
-$('reload').onclick=function(){
-  if(pending().n>0&&!confirm('重新读会覆盖你没保存的改动，继续？'))return;
-  $('msg').innerHTML='';
-  load();
-};
-$('groups').addEventListener('input',updateDirty);
-$('groups').addEventListener('change',updateDirty);
+/* ── 4. 构建完整配置表单 ── */
+function buildFieldControl(f) {
+  const wrap = document.createElement('div');
 
-document.addEventListener('keydown',function(e){
-  if((e.ctrlKey||e.metaKey)&&String(e.key).toLowerCase()==='s'){e.preventDefault();save();}
+  // 安全红线字段只读锁定
+  if (f.key === 'autonomy.hostMutationPolicy') {
+    const badge = document.createElement('div');
+    badge.className = 'lock-badge';
+    badge.textContent = '🔒 read-only-proposal（硬安全边界 · 不可放宽）';
+    wrap.appendChild(badge);
+    return { wrap, input: badge };
+  }
+
+  // authStyle 专用下拉选择
+  if (f.key === 'llm.authStyle') {
+    const sel = document.createElement('select');
+    sel.className = 'as-select';
+    const opts = [
+      ['', '自动（按协议默认：Anthropic→x-api-key / OpenAI→bearer）'],
+      ['auto', 'auto（显式按协议自动）'],
+      ['x-api-key', 'x-api-key（Anthropic 标准头）'],
+      ['bearer', 'bearer（Authorization: Bearer）'],
+      ['both', 'both（同时发双头，仅特殊中转）'],
+    ];
+    for (const [v, lbl] of opts) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = lbl;
+      if (String(f.value || '') === v) o.selected = true;
+      sel.appendChild(o);
+    }
+    wrap.appendChild(sel);
+    return { wrap, input: sel };
+  }
+
+  // protocol / aurabot.runtime 专用下拉
+  if (f.key === 'llm.protocol' || f.key === 'aurabot.runtime') {
+    const sel = document.createElement('select');
+    sel.className = 'as-select';
+    const opts = f.key === 'llm.protocol'
+      ? [['openai', 'openai (/chat/completions)'], ['anthropic', 'anthropic (/v1/messages)'], ['gemini', 'gemini (generateContent)']]
+      : [['native', 'native（v4 原生全权闭环 · 推荐）'], ['bridge', 'bridge（经控制通道借用 DSH 桥接）']];
+    for (const [v, lbl] of opts) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = lbl;
+      if (String(f.value || '').toLowerCase() === v) o.selected = true;
+      sel.appendChild(o);
+    }
+    wrap.appendChild(sel);
+    return { wrap, input: sel };
+  }
+
+  if (f.type === 'bool') {
+    const lab = document.createElement('label');
+    lab.style.cssText = 'display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = Boolean(f.value);
+    const span = document.createElement('span');
+    span.textContent = cb.checked ? '已开启' : '已关闭';
+    cb.addEventListener('change', () => { span.textContent = cb.checked ? '已开启' : '已关闭'; });
+    lab.appendChild(cb);
+    lab.appendChild(span);
+    wrap.appendChild(lab);
+    return { wrap, input: cb };
+  }
+
+  if (f.type === 'secret') {
+    const pw = document.createElement('input');
+    pw.type = 'password';
+    pw.className = 'as-input';
+    pw.autocomplete = 'new-password';
+    pw.placeholder = f.hasKey
+      ? ('已配置（来源：' + (f.keySource || 'config') + '，绝不回显明文）—— 留空则不改')
+      : '未配置 —— 填入 API Key（若已设 dpapi 引用将自动存入加密库）';
+    wrap.appendChild(pw);
+
+    const lab = document.createElement('label');
+    lab.style.cssText = 'display:inline-flex;align-items:center;gap:7px;margin-top:7px;font-size:12px;color:var(--text-muted,#8693ad);cursor:pointer';
+    const cl = document.createElement('input');
+    cl.type = 'checkbox';
+    lab.appendChild(cl);
+    lab.appendChild(document.createTextNode('明确清除当前 API Key'));
+    cl.addEventListener('change', () => { pw.disabled = cl.checked; if (cl.checked) pw.value = ''; });
+    wrap.appendChild(lab);
+    return { wrap, input: pw, clear: cl };
+  }
+
+  if (f.type === 'strings' || f.type === 'files') {
+    const ta = document.createElement('textarea');
+    ta.className = 'as-input';
+    ta.rows = 4;
+    ta.style.fontFamily = 'var(--font-mono, monospace)';
+    ta.style.fontSize = '12px';
+    ta.value = initText(f);
+    wrap.appendChild(ta);
+    const tip = document.createElement('div');
+    tip.className = 'field-note';
+    tip.textContent = f.type === 'files' ? '每行一项：tier|名称|路径（tier 为 core / work / context）' : '每行一项';
+    wrap.appendChild(tip);
+    return { wrap, input: ta };
+  }
+
+  if (f.type === 'hours') {
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'as-input';
+    inp.value = Array.isArray(f.value) ? f.value.join(', ') : '';
+    inp.placeholder = '例如：2, 7（留空表示不设安静时段）';
+    wrap.appendChild(inp);
+    return { wrap, input: inp };
+  }
+
+  const inp = document.createElement('input');
+  inp.className = 'as-input';
+  if (f.type === 'int' || f.type === 'float') {
+    inp.type = 'number';
+    if (f.min != null) inp.min = String(f.min);
+    if (f.max != null) inp.max = String(f.max);
+    inp.step = String(f.step || 1);
+  } else {
+    inp.type = 'text';
+  }
+  inp.value = f.value == null ? '' : String(f.value);
+  if (f.key === 'llm.apiKeyRef' && !REF_OK.test(inp.value)) {
+    inp.value = '';
+    inp.placeholder = '留空不改（格式：dpapi:<providerId> 或 env:VAR_NAME）';
+  }
+  wrap.appendChild(inp);
+  return { wrap, input: inp };
+}
+
+function renderConfigForm(d) {
+  S.configData = d;
+  S.rows = [];
+  S.rowMap.clear();
+
+  $('cfgFileMeta').textContent = (d.file || 'config.json') + ' · ' + formatBytes(d.bytes || 0) +
+    ' · sha256 ' + (d.sha256 || '—') + (d.exists ? '' : '（保存时将自动创建）');
+
+  const st = d.stats || {};
+  $('cfgStats').innerHTML = [
+    { label: '可调参数总计', val: st.total ?? '—', cls: 'info' },
+    { label: '与默认不同', val: st.changed ?? '—', cls: st.changed > 0 ? 'warn' : 'ok' },
+    { label: '环境变量覆盖', val: st.env ?? '—', cls: st.env > 0 ? 'warn' : 'info' },
+    { label: '改动需重启生效', val: st.restart ?? '—', cls: 'info' },
+  ].map((c) => (
+    '<div class="as-card">' +
+      '<div style="font-size:11.5px;color:var(--text-muted,#8693ad)">' + escapeHtml(c.label) + '</div>' +
+      '<div style="display:flex;align-items:baseline;justify-content:space-between;margin-top:6px">' +
+        '<strong style="font-size:23px;font-family:var(--font-mono,monospace)">' + escapeHtml(c.val) + '</strong>' +
+        '<span class="as-pill ' + c.cls + '">' + escapeHtml(c.cls) + '</span>' +
+      '</div>' +
+    '</div>'
+  )).join('');
+
+  const navHost = $('groupNavLinks');
+  navHost.innerHTML = '';
+  const groupsHost = $('configGroupsHost');
+  groupsHost.innerHTML = '';
+
+  for (const g of (d.groups || [])) {
+    const a = document.createElement('a');
+    a.href = '#sec-grp-' + g.id;
+    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:10.5px;opacity:.65">' + (g.fields || []).length + '</span>';
+    navHost.appendChild(a);
+
+    const card = document.createElement('section');
+    card.className = 'as-card sec-anchor';
+    card.id = 'sec-grp-' + g.id;
+    card.innerHTML =
+      '<div class="sec-head">' +
+        '<div><h2>' + escapeHtml(g.name) + '</h2>' +
+        (g.note ? '<div class="sec-note">' + escapeHtml(g.note) + '</div>' : '') + '</div>' +
+        '<span class="as-pill info">' + escapeHtml(g.id) + '</span>' +
+      '</div>';
+
+    for (const f of (g.fields || [])) {
+      f._base = normValue(f, f.value);
+      const rowEl = document.createElement('div');
+      rowEl.className = 'field-row';
+
+      const left = document.createElement('div');
+      left.innerHTML =
+        '<div class="field-label">' + escapeHtml(f.label) + '</div>' +
+        '<div class="field-key">' + escapeHtml(f.key) + '</div>' +
+        '<div class="field-badges">' +
+          (f.wired === false ? '<span class="as-pill bad">未接线</span>' : '') +
+          (f.source === 'env' ? '<span class="as-pill warn">ENV ' + escapeHtml(f.envVar || '') + '</span>' : '') +
+          (f.restart ? '<span class="as-pill info">需重启</span>' : '') +
+        '</div>';
+
+      const right = document.createElement('div');
+      const ctl = buildFieldControl(f);
+      right.appendChild(ctl.wrap);
+
+      const errEl = document.createElement('div');
+      errEl.className = 'field-err';
+      right.appendChild(errEl);
+
+      const noteEl = document.createElement('div');
+      noteEl.className = 'field-note';
+      noteEl.textContent = (f.note || '') + (f.defaultDisplay != null ? ('（默认：' + f.defaultDisplay + '）') : '');
+      right.appendChild(noteEl);
+
+      rowEl.appendChild(left);
+      rowEl.appendChild(right);
+      card.appendChild(rowEl);
+
+      const rec = { f, input: ctl.input, clear: ctl.clear || null, rowEl, errEl };
+      S.rows.push(rec);
+      S.rowMap.set(f.key, rec);
+
+      if (ctl.input && ctl.input.addEventListener) {
+        ctl.input.addEventListener('input', updateSaveDock);
+        ctl.input.addEventListener('change', updateSaveDock);
+      }
+      if (ctl.clear) ctl.clear.addEventListener('change', updateSaveDock);
+    }
+    groupsHost.appendChild(card);
+  }
+
+  const provRow = S.rowMap.get('llm.provider');
+  const modRow = S.rowMap.get('llm.model');
+  S.selectedProvider = (provRow && provRow.input && provRow.input.value) || '';
+  $('activeModelPill').textContent = (S.selectedProvider || 'default') + ' · ' + ((modRow && modRow.input && modRow.input.value) || '未设模型');
+  renderProviders();
+  updateSaveDock();
+}
+
+/* ── 原子保存与核对回执 ── */
+async function saveConfig() {
+  const st = computePending();
+  if (!st.count || st.clientInvalid) return;
+  $('btnSave').disabled = true;
+  $('btnSave').textContent = '保存中…';
+  try {
+    const r = await apiPost('/api/config', { patch: st.patch });
+    const box = $('receiptBox');
+    if (!r || !r.ok) {
+      const payload = (r && r.data && typeof r.data === 'object') ? r.data : r;
+      const errs = (payload && Array.isArray(payload.errors)) ? payload.errors : [{ field: 'config', message: (r && r.error) || '保存失败' }];
+      for (const e of errs) {
+        const rec = S.rowMap.get(e.field);
+        if (rec) {
+          rec.rowEl.classList.add('invalid');
+          rec.errEl.textContent = e.message;
+          rec.errEl.classList.add('show');
+        }
+      }
+      box.className = 'receipt-box err show';
+      box.innerHTML = '<strong>校验未通过（未写入磁盘）：</strong>' +
+        errs.map((e) => '<div class="diff-row">✗ ' + escapeHtml(e.field) + '：' + escapeHtml(e.message) + '</div>').join('');
+      toast('配置校验未通过，未改动磁盘', 'bad');
+      return;
+    }
+
+    // 保存成功：用磁盘读回结果刷新表单并展示 before → after 核对回执
+    const changed = Array.isArray(r.changed) ? r.changed : [];
+    box.className = 'receipt-box show';
+    box.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
+        '<strong>✓ 已原子写入磁盘并读回核对一致（' + (r.tookMs ?? 0) + 'ms）</strong>' +
+        '<span class="as-pill ' + ((r.restartRequired && r.restartRequired.length) ? 'warn' : 'ok') + '">' +
+          escapeHtml(r.restartNote || '已生效') +
+        '</span>' +
+      '</div>' +
+      changed.map((c) => {
+        const b = safeReceiptVal(c.before, c.sensitive);
+        const a = safeReceiptVal(c.after, c.sensitive);
+        return '<div class="diff-row">• ' + escapeHtml(c.label || c.key) + '：' + escapeHtml(b) + ' → <strong>' + escapeHtml(a) + '</strong>' +
+          (c.note ? '（' + escapeHtml(c.note) + '）' : '') + '</div>';
+      }).join('');
+
+    renderConfigForm(r);
+    toast('配置已原子保存并完成读回校验', 'ok');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch (e) {
+    toast('保存请求异常：' + e.message, 'bad');
+  } finally {
+    $('btnSave').textContent = '原子保存';
+    updateSaveDock();
+  }
+}
+
+/* ── 初始化加载 ── */
+async function loadAll() {
+  const [cfg, provs] = await Promise.all([
+    apiGet('/api/config').catch((e) => ({ ok: false, configError: e.message })),
+    apiGet('/api/llm/providers').catch(() => ({ providers: [] })),
+  ]);
+  S.providers = Array.isArray(provs && provs.providers) ? provs.providers : [];
+  if (cfg && cfg.groups) {
+    renderConfigForm(cfg);
+  } else {
+    $('configGroupsHost').innerHTML = '<div class="as-card"><div class="as-empty">读取配置失败：' + escapeHtml((cfg && (cfg.fileError || cfg.configError)) || '未知错误') + '</div></div>';
+  }
+  loadHarnesses();
+  loadPersonaViz();
+}
+
+$('modelQuickSelect').addEventListener('change', (e) => {
+  if (!e.target.value) return;
+  const r = S.rowMap.get('llm.model');
+  if (r && r.input) {
+    r.input.value = e.target.value;
+    updateSaveDock();
+  }
+});
+$('btnSave').addEventListener('click', saveConfig);
+$('btnRevert').addEventListener('click', () => {
+  if (S.configData) {
+    renderConfigForm(S.configData);
+    toast('已放弃所有未保存改动', 'info');
+  }
+});
+$('btnReload').addEventListener('click', async () => {
+  await loadAll();
+  toast('已重新读取磁盘配置', 'ok');
+});
+$('btnRefreshHarnesses').addEventListener('click', async () => {
+  await loadHarnesses();
+  toast('五平台宿主探测已更新', 'ok');
 });
 
-document.querySelectorAll('nav a').forEach(function(a){
-  a.addEventListener('click',function(e){
-    var wip=a.getAttribute('data-wip');
-    if(wip){e.preventDefault();alert(wip+' —— 还没做');return;}
-    if(pending().n>0&&!confirm('有改动还没保存，离开就丢了。确定走？'))e.preventDefault();
-  });
-});
-
-window.addEventListener('beforeunload',function(e){
-  if(pending().n>0){e.preventDefault();e.returnValue='';}
-});
-
-load();
-</script><script>(function(){var e=document.getElementById('buildver');if(e)e.textContent='v'+(window.__SOUL_VERSION||'?')})();</script></body></html>
+loadAll();
+</script>
+</body>
+</html>

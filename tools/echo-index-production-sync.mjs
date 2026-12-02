@@ -45,6 +45,7 @@ export function sanitizeRefusalMessage(message){
   text=text.replace(/[^\x09\x0A\x0D\x20-\x7E]+/g,' <text> ');
   text=text.replace(/\b[0-9a-fA-F]{16,}\b/g,' <hash> ');
   text=text.replace(/'[^'\n]{0,200}'|"[^"\n]{0,200}"|\x60[^\x60\n]{0,200}\x60/g,' <quoted> ');
+  text=text.replace(/<[A-Za-z][A-Za-z0-9_.-]*>[\\/][^\s'"\x60<>|]*/g,' <path> ');
   text=text.replace(/[A-Za-z]:[\\/][^\s'"\x60<>|]*/g,' <path> ');
   text=text.replace(/\\\\[^\s'"\x60<>|]+/g,' <path> ');
   text=text.replace(/(^|[\s'"\x60(=,;:])(\/[^\s'"\x60]*)/g,(m,lead)=>lead+' <path> ');

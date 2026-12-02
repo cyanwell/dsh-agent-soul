@@ -86,12 +86,13 @@ export const DEFAULTS = {
     provider: 'deepseek-official',
     providerName: 'DeepSeek官方',
     baseUrl: '',
+    authStyle: '',                 // '' = 按协议默认（Anthropic→x-api-key，OpenAI→bearer）；支持 x-api-key | bearer | both
     apiKey: '',
     apiKeyRef: '',                 // env:NAME / dpapi:<providerId>；解析结果只留在内存
     model: 'deepseek-chat',
     maxTokens: 4096,
     temperature: 0.7,
-    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, apiKey, apiKeyRef, model, models, maxTokens, temperature } }
+    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, maxTokens, temperature } }
     providers: {},
   },
 
@@ -154,6 +155,9 @@ export const DEFAULTS = {
       policy: null,
       groupOverrides: null,
     },
+    reply: {
+      tailFrames: 1000,            // bridge 回复读取默认尾帧数（避免退回 8000 造成全量解压开销）
+    },
     // ★ 2026-11-12：合并窗口的规则覆盖（透传给 coalesce）。
     //   ★ 这个键以前**不存在** —— events/index.mjs 一直读 config.events.coalesce.rules，
     //     读的是一个永远 undefined 的键。没出事只是因为 coalesce 自己带 DEFAULT_RULES。
@@ -208,6 +212,38 @@ export const DEFAULTS = {
     maxRunsPerDay: 8,
     quietHours: null,              // [起, 止]，如 [2, 7]
     ignoreSessions: [],
+    hostMutationPolicy: 'read-only-proposal', // 跨宿主安全红线：禁止无人值守自动改宿主源码或重启宿主
+  },
+
+  // 内置 Aurabot Native（完整灵魂内置能力，可显式 enabled:false 关闭）
+  aurabot: {
+    enabled: true,
+    runtime: 'native',
+  },
+
+  // 原生 Rust 内核（高性能索引 / 搜索 / 诊断 / 扫描）
+  kernel: {
+    enabled: true,
+  },
+
+  // Web 控制台安全边界（允许反代访问的额外 Host 白名单）
+  web: {
+    allowedHosts: [],
+  },
+
+  // 会话日志持续同步（可选，按需指向宿主会话目录）
+  sync: {
+    enabled: true,
+    sourceRoot: '',
+    intervalSec: 30,
+  },
+
+  // ECHO 索引库自动建库与增量刷新（由 meta-lock 协调写锁）
+  index: {
+    autoSync: true,
+    intervalMin: 10,
+    firstDelayMs: 15000,
+    timeoutMs: 1800000,
   },
 
   // 热记忆探针

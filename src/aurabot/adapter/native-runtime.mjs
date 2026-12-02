@@ -170,8 +170,9 @@ function adaptAurabotTool(spec) {
  * 创建 v4 原生 Aurabot SessionController + Agents 句柄池。
  * 每个 QQ 会话在 SessionStore 中有自己的真实容器，跑在 v4 的 AgentLoop 上。
  */
-export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, log = () => {} }) {
+export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, log = () => {} }) {
   const handles = new Map(); // sessionId -> agent handle
+  const normSid = (sid) => String(sid || '').replace(/^session-/, '').trim();
 
   function emit(session, event) {
     try {
@@ -262,12 +263,21 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       emit(session, { type: 'turn/start', data: { turn } });
 
       const systemContext = () => {
-        const ordered = [...promptContexts.values()].sort((a, b) => (a.order || 0) - (b.order || 0));
+        const curSid = normSid(sessionId);
+        const ordered = [...promptContexts.values()]
+          .filter((item) => !item.sessionId || item.sessionId === curSid)
+          .sort((a, b) => (a.order || 0) - (b.order || 0));
         const parts = [];
+        if (typeof renderContext === 'function') {
+          try {
+            const globalScoped = String(renderContext(curSid) || '').trim();
+            if (globalScoped) parts.push(globalScoped);
+          } catch {}
+        }
         for (const item of ordered) {
           try {
             const v = typeof item.text === 'function' ? item.text() : item.text;
-            if (v) parts.push(String(v));
+            if (v && String(v).trim()) parts.push(String(v));
           } catch {}
         }
         return parts.join('\n\n');
@@ -330,9 +340,11 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         systemPrompt: {
           context(spec) {
             const id = String((spec && spec.name) || ('ctx-' + randomUUID().slice(0, 8)));
+            const scopedSid = spec && spec.sessionId != null ? normSid(spec.sessionId) : normSid(sessionId);
             promptContexts.set(id, {
               name: id,
               order: Number(spec && spec.order) || 900,
+              sessionId: scopedSid,
               text: spec && spec.text,
             });
             return () => { promptContexts.delete(id); };
@@ -408,8 +420,20 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       return { agent: buildHandle(sid) };
     },
     revoke(sessionId) {
-      const sid = String(sessionId || '').replace(/^session-/, '').trim();
+      const sid = normSid(sessionId);
       handles.delete(sid);
+    },
+    retainOnly(liveSessionIds) {
+      if (!Array.isArray(liveSessionIds)) return 0;
+      const keep = new Set(liveSessionIds.map((x) => normSid(x)).filter(Boolean));
+      let removed = 0;
+      for (const sid of [...handles.keys()]) {
+        if (!keep.has(normSid(sid))) {
+          handles.delete(sid);
+          removed += 1;
+        }
+      }
+      return removed;
     },
     status() {
       return { mode: 'native', attached: handles.size, sessions: [...handles.keys()] };

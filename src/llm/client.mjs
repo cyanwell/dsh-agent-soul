@@ -12,6 +12,39 @@
 
 import { DEFAULT_BASE as PRESET_DEFAULT_BASE, PROVIDER_PRESETS, resolveProviderPreset, resolveStaticModelInfo } from './providers.mjs';
 
+// ★ 2026-12-02：本机免 key 端点（PR #37 M7A）。
+//   判断依据看实际地址：
+//     · 回环地址（localhost / 127.x / ::1）一律允许免 key；
+//     · 内置本地供应商（ollama / lmstudio / vllm / local）在 OpenAI 兼容协议下也放行局域网私网地址。
+const KEYLESS_PROVIDER_IDS = new Set(['ollama', 'lmstudio', 'lm-studio', 'vllm', 'local']);
+const isLoopbackHostname = (h) => h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+
+function isPrivateHostname(h) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(h);
+  if (m) {
+    const a = Number(m[1]), b = Number(m[2]);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+  }
+  return /^f[cd][0-9a-f]{2}:/.test(h) || /^fe80:/.test(h) || /\.local$/.test(h);
+}
+
+export function isKeylessProfile(p) {
+  if (!p || !p.baseUrl) return false;
+  let host;
+  try { host = new URL(String(p.baseUrl)).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return false; }
+  if (isLoopbackHostname(host)) return true;
+  const id = String(p.id || p.provider || '').trim().toLowerCase();
+  const proto = String(p.protocol || 'openai').trim().toLowerCase();
+  return KEYLESS_PROVIDER_IDS.has(id) && proto === 'openai' && isPrivateHostname(host);
+}
+
+/** 按协议决定默认 authStyle：Anthropic 默认 'x-api-key'（避免同时发双头导致严格网关 401）。 */
+export function defaultAuthStyleFor(protocol) {
+  const p = normalizeProtocol(protocol);
+  if (p === 'anthropic') return 'x-api-key';
+  return 'bearer';
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -356,7 +389,7 @@ export function toGeminiRequest(messages, tools, opts = {}) {
   return req;
 }
 
-function normalizeProviderProfile(id, raw, fallbackAuthStyle = 'both') {
+function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
   const r = raw || {};
   const protocol = normalizeProtocol(r.protocol);
   const pid = String(id || r.provider || (protocol === 'anthropic' ? 'anthropic' : protocol === 'gemini' ? 'gemini' : 'deepseek-official')).trim();
@@ -364,6 +397,9 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = 'both') {
   const models = Array.isArray(r.models) && r.models.length
     ? r.models.map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean)
     : (preset ? preset.models.map((m) => m.id) : (r.model ? [String(r.model)] : []));
+  const explicitAuth = r.authStyle != null && String(r.authStyle).trim()
+    ? String(r.authStyle).trim().toLowerCase()
+    : (fallbackAuthStyle ? String(fallbackAuthStyle).trim().toLowerCase() : '');
   return {
     id: pid,
     name: String(r.providerName || r.name || (preset && preset.name) || pid),
@@ -376,7 +412,7 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = 'both') {
     models,
     maxTokens: r.maxTokens == null ? 4096 : Number(r.maxTokens),
     temperature: r.temperature == null ? 0.7 : Number(r.temperature),
-    authStyle: String(r.authStyle || fallbackAuthStyle || 'both').toLowerCase(),
+    authStyle: explicitAuth || defaultAuthStyleFor(protocol),
     enabled: r.enabled !== false,
   };
 }
@@ -397,7 +433,11 @@ export class LlmClient {
     this.model = o.model || 'deepseek-chat';
     this.maxTokens = o.maxTokens == null ? 4096 : o.maxTokens;
     this.temperature = o.temperature == null ? 0.7 : o.temperature;
-    this.authStyle = String(o.authStyle || 'both').toLowerCase();
+    // ★ 2026-12-02 P1 修复：仅显式传了 authStyle 时才跨协议透传；否则按协议选默认值（Anthropic → 'x-api-key'）
+    this._explicitAuthStyle = o.authStyle != null && String(o.authStyle).trim()
+      ? String(o.authStyle).trim().toLowerCase()
+      : '';
+    this.authStyle = this._explicitAuthStyle || defaultAuthStyleFor(this.protocol);
     this.stream = o.stream !== false;
 
     this.providers = new Map();
@@ -415,7 +455,7 @@ export class LlmClient {
       temperature: this.temperature,
       authStyle: this.authStyle,
       enabled: true,
-    }, this.authStyle);
+    }, this._explicitAuthStyle);
     defaultProfile.baseUrl = this.baseUrl;
     this.providers.set(defaultProfile.id, defaultProfile);
 
@@ -426,7 +466,7 @@ export class LlmClient {
       for (const [id, spec] of entries) {
         if (!spec || typeof spec !== 'object') continue;
         try {
-          const prof = normalizeProviderProfile(id, spec, this.authStyle);
+          const prof = normalizeProviderProfile(id, spec, this._explicitAuthStyle);
           this.providers.set(prof.id, prof);
         } catch { /* 坏 provider 项跳过，不炸启动 */ }
       }
@@ -490,6 +530,12 @@ export class LlmClient {
     const baseUrl = c.baseUrl != null && String(c.baseUrl).trim()
       ? normalizeBaseUrl(c.baseUrl, protocol, baseProf.id)
       : baseProf.baseUrl;
+    const explicitCallAuth = c.authStyle != null && String(c.authStyle).trim()
+      ? String(c.authStyle).trim().toLowerCase()
+      : '';
+    // 如果调用时切了协议且没显式指定 authStyle，按新协议取默认值（而不是沿用旧协议默认）
+    const resolvedAuthStyle = explicitCallAuth
+      || (c.protocol && protocol !== baseProf.protocol ? (this._explicitAuthStyle || defaultAuthStyleFor(protocol)) : (baseProf.authStyle || defaultAuthStyleFor(protocol)));
     return {
       id: baseProf.id,
       name: baseProf.name,
@@ -500,19 +546,19 @@ export class LlmClient {
       maxTokens: c.maxTokens != null ? Number(c.maxTokens) : baseProf.maxTokens,
       temperature: c.temperature != null ? Number(c.temperature) : baseProf.temperature,
       reasoningEffort: c.reasoningEffort ? String(c.reasoningEffort) : '',
-      authStyle: String(c.authStyle || baseProf.authStyle || this.authStyle).toLowerCase(),
+      authStyle: resolvedAuthStyle,
     };
   }
 
-  /** 是否至少有一个可用供应商（或默认配置已配 key）。 */
+  /** 是否至少有一个可用供应商（或默认配置已配 key；本机免 key 端点也算 —— 见 isKeylessProfile）。 */
   ready(providerId) {
     if (providerId) {
       const p = this.providers.get(String(providerId));
-      return Boolean(p && p.enabled && p.baseUrl && p.apiKey);
+      return Boolean(p && p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p)));
     }
-    if (this.baseUrl && this.apiKey) return true;
+    if (this.baseUrl && (this.apiKey || isKeylessProfile({ id: this.provider, baseUrl: this.baseUrl, protocol: this.protocol }))) return true;
     for (const p of this.providers.values()) {
-      if (p.enabled && p.baseUrl && p.apiKey) return true;
+      if (p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p))) return true;
     }
     return false;
   }
@@ -530,7 +576,8 @@ export class LlmClient {
         baseUrl: p.baseUrl,
         defaultModel: p.model,
         models: p.models.slice(),
-        configured: Boolean(p.enabled && p.baseUrl && p.apiKey),
+        configured: Boolean(p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p))),
+        keyless: isKeylessProfile(p),
         active: p.id === this.provider,
         apiKeySource: p.apiKeySource || (p.apiKey ? 'config' : 'none'),
         preset: Boolean(resolveProviderPreset(p.id)),
@@ -546,6 +593,7 @@ export class LlmClient {
         defaultModel: pre.models[0] ? pre.models[0].id : '',
         models: pre.models.map((m) => m.id),
         configured: false,
+        keyless: isKeylessProfile(pre),
         active: false,
         apiKeySource: 'none',
         preset: true,
@@ -571,7 +619,7 @@ export class LlmClient {
           protocol: p.protocol,
           model: m,
           name: info.name || m,
-          configured: Boolean(p.baseUrl && p.apiKey),
+          configured: Boolean(p.baseUrl && (p.apiKey || isKeylessProfile(p))),
           inputModalities: info.inputModalities,
           reasoning: info.reasoning,
           contextWindow: info.contextWindow,
@@ -595,7 +643,7 @@ export class LlmClient {
       providerName: this.providerName,
       protocol: this.protocol,
       model: this.model,
-      configuredProviders: [...this.providers.values()].filter((p) => p.enabled && p.apiKey).map((p) => p.id),
+      configuredProviders: [...this.providers.values()].filter((p) => p.enabled && (p.apiKey || isKeylessProfile(p))).map((p) => p.id),
       calls: this.stat.calls,
       failures: this.stat.failures,
       lastCallAt: this.stat.lastCallAt,
@@ -663,12 +711,13 @@ export class LlmClient {
   headers(profOverride) {
     const prof = profOverride || { protocol: this.protocol, apiKey: this.apiKey, authStyle: this.authStyle };
     if (prof.protocol === 'anthropic') {
+      const style = String(prof.authStyle || defaultAuthStyleFor('anthropic')).toLowerCase();
       const h = {
         'content-type': 'application/json',
         'anthropic-version': ANTHROPIC_VERSION,
       };
-      if (prof.authStyle !== 'bearer') h['x-api-key'] = prof.apiKey;
-      if (prof.authStyle !== 'x-api-key') h['authorization'] = 'Bearer ' + prof.apiKey;
+      if (style !== 'bearer') h['x-api-key'] = prof.apiKey;
+      if (style === 'bearer' || style === 'both') h['authorization'] = 'Bearer ' + prof.apiKey;
       return h;
     }
     if (prof.protocol === 'gemini') {
@@ -698,8 +747,8 @@ export class LlmClient {
     try {
       const prof = this.resolveProfile(callOpts);
       if (!prof.baseUrl || !prof.apiKey) {
-        // Ollama 本地服务可无 key 运行（给占位）
-        if (prof.id === 'ollama' && prof.baseUrl) prof.apiKey = prof.apiKey || 'ollama';
+        // 本机免 key 端点（Ollama / LM Studio / vLLM / 任何回环地址服务）给占位 key
+        if (isKeylessProfile(prof)) prof.apiKey = prof.apiKey || 'local';
         else throw new Error('LLM 未配置：缺 baseUrl 或 apiKey（provider=' + prof.id + '）');
       }
       let r;
@@ -875,28 +924,56 @@ export class LlmClient {
       }
       if (t === 'content_block_start') {
         const b = j.content_block || {};
-        blocks.set(j.index == null ? blocks.size : j.index, {
-          type: b.type || '', id: b.id || '', name: b.name || '', json: '', text: b.text || '',
+        const idx = j.index == null ? blocks.size : j.index;
+        blocks.set(idx, {
+          type: b.type || '',
+          id: b.id || '',
+          name: b.name || '',
+          json: '',
+          text: b.text || '',
+          thinking: b.thinking || '',
         });
         if (b.type === 'text' && b.text) {
           text += b.text;
           if (onDelta) onDelta({ type: 'text', delta: b.text });
+        } else if (b.type === 'thinking' && b.thinking) {
+          reasoning += b.thinking;
+          if (onDelta) onDelta({ type: 'reasoning', delta: b.thinking });
         }
         continue;
       }
       if (t === 'content_block_delta') {
-        const rec = blocks.get(j.index == null ? 0 : j.index);
-        if (!rec) continue;
+        const idx = j.index == null ? 0 : j.index;
         const d = j.delta || {};
-        if (d.type === 'text_delta') {
+        let rec = blocks.get(idx);
+        // ★ 2026-12-02 P0 修复：部分中转网关会省略 content_block_start 直接发 content_block_delta。
+        //   懒初始化当前 block（支持 text_delta / thinking_delta / input_json_delta），绝不静默吞字！
+        if (!rec) {
+          const inferredType = d.type === 'thinking_delta'
+            ? 'thinking'
+            : (d.type === 'input_json_delta' ? 'tool_use' : 'text');
+          rec = {
+            type: inferredType,
+            id: d.id || '',
+            name: d.name || '',
+            json: '',
+            text: '',
+            thinking: '',
+          };
+          blocks.set(idx, rec);
+        }
+        if (d.type === 'text_delta' || (!d.type && typeof d.text === 'string')) {
           const s = d.text || '';
           text += s; rec.text += s;
           if (s && onDelta) onDelta({ type: 'text', delta: s });
         } else if (d.type === 'input_json_delta') {
+          if (!rec.type) rec.type = 'tool_use';
           rec.json += d.partial_json || '';
         } else if (d.type === 'thinking_delta') {
+          if (!rec.type) rec.type = 'thinking';
           const s = d.thinking || '';
           reasoning += s;
+          rec.thinking = (rec.thinking || '') + s;
           if (s && onDelta) onDelta({ type: 'reasoning', delta: s });
         }
         continue;

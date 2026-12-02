@@ -11,15 +11,21 @@
 //   所以：主 server 保持 127.0.0.1，手机通道单独绑 0.0.0.0。**两个监听，两种暴露等级。**
 //
 // ★★★ 0.0.0.0 的代价，必须写在代码里、页面上、README 里：
-//     同一个局域网里任何设备都能打开这一页，**没有认证**。
-//     能做的只有两件事：读最近的对话、发一条消息。
+//     同一个局域网里任何设备都能**打开**这一页。能做的只有两件事：读最近的对话、发一条消息 ——
+//     但「发一条消息」会叫醒 agent 循环，而 agent 有自己的工具（run_shell / edit_file）。
 //     刻意不做（是「不做」，不是「还没做」）：文件访问 / 命令执行 / 上传 / TTS /
 //     改配置 / 写别的会话 / 列会话目录。
 //     要关：config.json 里 "chat": { "enabled": false }，或环境变量 AGENT_SOUL_CHAT=off，然后重启。
 //
-// ★ 为什么不加口令：固定口令只会给「它安全了」的错觉 —— 口令要落进 config.json，
-//   转发一次配置截图就没了；真要安全是绑回 127.0.0.1，前面放反向代理去做 TLS。
-//   所以这里选的是「把能力砍到最小」，而不是「给门挂一把假锁」。
+// ★★ 2026-12-02：**加了配对**（src/chat/pairing.mjs），默认 chat.auth = 'pairing'。
+//   旧注释不加口令的理由仍然成立 —— 固定口令要落进 config.json，转发一次截图就没了。
+//   所以这里不是口令，而是「电脑端生成一次性 6 位配对码 → 手机换一个只属于它的设备凭证」：
+//   config.json 里没有任何秘密；凭证只以哈希落盘；电脑端可一键撤销。
+//   未配对的手机只能看到配对页，/api/recent 与 /api/send 一律 401。
+//   chat.auth = 'off' 只在绑回环地址（127.0.0.1 / ::1）时允许 —— 绑 0.0.0.0 又关认证 → 拒绝启动。
+// ★★ 2026-12-02 复核补：**Host 头白名单**（src/web/host-guard.mjs，防 DNS 重绑定）。
+//   只认回环名字、本机网卡地址与主机名；反向代理 / 隧道的名字写进 config.chat.allowedHosts。
+//   Host 写坏（带空格之类）以前会让 new URL() 在 try 之外抛错 —— 一个请求就能把整个进程带走。
 //
 // ★★ 老版的四类路由，这一版只搬了两类：
 //     搬了：/（手机页）、/api/send（发一条）、最近的对话（老版没有，是这次新加的）；
@@ -36,6 +42,8 @@ import { fileURLToPath } from 'node:url';
 import { FRAME } from '../session/frame.mjs';
 // ★ 2026-11-10（G2a）：写面判据只有一份 —— 手机通道也问它，不自己判。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
+import { createChatPairing, presentedChatTokens, chatCookieHeader } from './pairing.mjs';
+import { hostAllowed, originAllowed, rejectHost } from '../web/host-guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
@@ -51,6 +59,7 @@ const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
 export const CHAT_DEFAULTS = {
   enabled: true,          // ★ 默认开：老版装上就活。关法见上面那行，三种都行
   host: '0.0.0.0',        // ★ 这个默认值就是整个模块的目的，不是随手写的
+  auth: 'pairing',        // ★ 2026-12-02：'pairing'（默认）| 'off'（只允许回环地址）
   port: 8898,
   session: null,          // null = 用「最近说过话的那个会话」
   recentLimit: 40,
@@ -66,24 +75,65 @@ export function chatSettings(config) {
   const envOff = envChat === 'off' || envChat === '0' || envChat === 'false' || envChat === 'no';
   const envPort = Number(process.env.AGENT_SOUL_CHAT_PORT || '');
   const envHost = process.env.AGENT_SOUL_CHAT_HOST || '';
+  const envAuth = String(process.env.AGENT_SOUL_CHAT_AUTH || '').trim().toLowerCase();
   const num = (v, d) => (Number.isInteger(Number(v)) && Number(v) > 0 ? Number(v) : d);
+  // 认证模式只有两个合法值；写错（'none' / 'false' / 拼错）一律按 'pairing' —— 宁可多一道门。
+  const rawAuth = envAuth || String(c.auth || '').trim().toLowerCase() || CHAT_DEFAULTS.auth;
   return {
     enabled: envOff ? false : (c.enabled === undefined ? CHAT_DEFAULTS.enabled : Boolean(c.enabled)),
     host: envHost || c.host || CHAT_DEFAULTS.host,
+    auth: rawAuth === 'off' ? 'off' : 'pairing',
     port: num(envPort, num(c.port, CHAT_DEFAULTS.port)),
     session: c.session || null,
     recentLimit: num(c.recentLimit, CHAT_DEFAULTS.recentLimit),
     maxTextChars: num(c.maxTextChars, CHAT_DEFAULTS.maxTextChars),
     maxBodyBytes: num(c.maxBodyBytes, CHAT_DEFAULTS.maxBodyBytes),
     tailBytes: num(c.tailBytes, CHAT_DEFAULTS.tailBytes),
+    /** 额外允许的 Host 名（反向代理 / 隧道）；本机地址与回环名字不用写。见 src/web/host-guard.mjs */
+    allowedHosts: Array.isArray(c.allowedHosts) ? c.allowedHosts.map((x) => String(x)).filter(Boolean) : [],
     /** 这些值是哪儿来的 —— status 里要能说清「你改的那行到底生效了没有」 */
     sources: {
       enabled: envOff ? 'env' : (c.enabled === undefined ? 'default' : 'config'),
       host: envHost ? 'env' : (c.host ? 'config' : 'default'),
       port: envPort ? 'env' : (c.port ? 'config' : 'default'),
+      auth: envAuth ? 'env' : (c.auth ? 'config' : 'default'),
     },
   };
 }
+
+/** 回环地址？（auth=off 只允许绑这些） */
+export function isLoopbackHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]' || h === '::ffff:127.0.0.1';
+}
+
+/**
+ * 未配对时给的页面：只有一个配对码输入框，不含任何会话数据。
+ */
+const PAIR_HTML = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AgentSoul · 手机配对</title>
+<style>
+body{margin:0;font:16px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#0d1117;color:#e6edf3;display:flex;min-height:100vh;align-items:center;justify-content:center}
+.box{width:min(92vw,360px);padding:24px;border:1px solid #30363d;border-radius:14px;background:#161b22}
+h1{font-size:20px;margin:0 0 8px}p{color:#9da7b3;font-size:14px;margin:0 0 16px}
+input{width:100%;box-sizing:border-box;font-size:28px;letter-spacing:10px;text-align:center;padding:10px;border-radius:10px;border:1px solid #30363d;background:#0d1117;color:#e6edf3}
+button{margin-top:14px;width:100%;padding:12px;font-size:16px;border:0;border-radius:10px;background:#2f81f7;color:#fff}
+#msg{min-height:22px;margin-top:12px;font-size:14px;color:#f0883e}
+</style></head><body><form class="box" id="f" autocomplete="off">
+<h1>手机配对</h1>
+<p>在电脑上打开 AgentSoul → <b>设置 → 手机配对</b>，点「生成配对码」，把 6 位数字填在这里。配对码 10 分钟内有效、只能用一次。</p>
+<input id="c" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="••••••" autofocus>
+<button type="submit">配对</button><div id="msg"></div></form>
+<script>
+document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();
+var code=document.getElementById('c').value.replace(/\\D/g,''),msg=document.getElementById('msg');
+if(code.length!==6){msg.textContent='请输入 6 位数字';return}
+msg.textContent='配对中…';
+fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code,label:navigator.userAgent.slice(0,60)})})
+.then(function(r){return r.json()}).then(function(j){if(j.ok){location.replace('/')}else{msg.textContent=j.hint||j.error||'配对失败'}})
+.catch(function(){msg.textContent='连不上电脑，请确认在同一个局域网'});});
+</script></body></html>`;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 读会话
@@ -250,6 +300,22 @@ export function lanUrls(port) {
   return out;
 }
 
+const hostForUrl = (a) => (String(a).includes(':') ? '[' + a + ']' : String(a));
+
+/** 按真正绑上的地址给出能打开的 URL。 */
+export function reachableUrls(address, port) {
+  const a = String(address || '');
+  if (!a || a === '0.0.0.0' || a === '::') return lanUrls(port);
+  return ['http://' + hostForUrl(a) + ':' + port + '/'];
+}
+
+/** 自证用的地址：通配地址走 127.0.0.1，其余就用绑上的那个。 */
+function selfCheckHost(address) {
+  const a = String(address || '');
+  if (!a || a === '0.0.0.0' || a === '::') return '127.0.0.1';
+  return hostForUrl(a);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // 投递：把一条消息放进会话，再叫 agent 循环把它消化掉
 // ═══════════════════════════════════════════════════════════════════════════
@@ -332,8 +398,24 @@ const REMOVED = new Map([
   ['/api/dig', '对象结构探测（插件期工具）'],
 ]);
 
-export function createMobileServer({ store, loop, config, log = () => {} }) {
+export function createMobileServer({ store, loop, config, log = () => {}, pairing = null }) {
   const S = chatSettings(config);
+  const isAuthed = (req) => S.auth === 'off' || Boolean(pairing && pairing.verify(presentedChatTokens(req)));
+  const pairingRequired = (res) => json(res, 401, {
+    ok: false, error: 'PAIRING_REQUIRED',
+    hint: '这台设备还没配对。在电脑上打开 AgentSoul → 设置 → 手机配对，生成 6 位配对码，再在手机上打开本页输入。',
+  });
+  const hostOpts = () => {
+    const addr = server.address() || {};
+    return { port: addr.port || S.port, includeLan: !isLoopbackHost(addr.address || S.host), extra: S.allowedHosts };
+  };
+  const crossOrigin = (req) => {
+    const origin = req.headers.origin;
+    if (!origin) return false;
+    const host = req.headers.host || '';
+    if (origin === 'http://' + host || origin === 'https://' + host) return false;
+    return !originAllowed(origin, hostOpts());
+  };
   const queue = loop && typeof loop.turn === 'function' ? makeTurnQueue({ store, loop, onError: (m) => log('turn 失败：' + m) }) : null;
   const state = {
     startedAt: new Date().toISOString(),
@@ -346,7 +428,11 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
   };
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://' + (req.headers.host || 'phone.local'));
+    // Host 先过白名单（防 DNS 重绑定）；URL 用固定 base 解析并放入 try，坏 Host 不崩进程
+    if (!hostAllowed(req.headers.host, hostOpts())) return rejectHost(res);
+    let url;
+    try { url = new URL(req.url || '/', 'http://phone.local'); }
+    catch { return json(res, 400, { ok: false, error: 'BAD_URL' }); }
     const p = url.pathname;
 
     // ★★ 2026-11-10（G2a）：**这台监听也是写面，而且原先完全没有门。**
@@ -365,8 +451,41 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
     }
 
     try {
+      const authed = isAuthed(req);
+
+      // —— 配对：用电脑上生成的 6 位码换设备凭证（未配对设备唯一能用的写口）——
+      if (p === '/api/pair' && req.method === 'POST') {
+        if (crossOrigin(req)) return json(res, 403, { ok: false, error: 'CROSS_ORIGIN' });
+        if (S.auth === 'off') return json(res, 409, { ok: false, error: 'AUTH_OFF', hint: 'chat.auth=off（仅回环地址），不需要配对' });
+        if (!pairing) return json(res, 503, { ok: false, error: 'PAIRING_UNAVAILABLE' });
+        const body = await readJsonBody(req, 4096);
+        if (body.error) return json(res, 400, { ok: false, error: body.error });
+        let r;
+        try {
+          r = pairing.redeem(body.value && body.value.code, body.value && body.value.label, {
+            remote: (req.socket && req.socket.remoteAddress) || 'unknown',
+          });
+        } catch (e) {
+          log('配对写盘失败：' + String((e && e.message) || e));
+          return json(res, 500, { ok: false, error: 'PERSIST_FAILED', hint: '电脑上的设备文件写不进去（磁盘满 / 权限 / 被占用）。配对码仍有效，稍后再试。' });
+        }
+        if (!r.ok) return json(res, 403, r);
+        res.setHeader('Set-Cookie', chatCookieHeader(r.token));
+        return json(res, 200, { ok: true, device: r.device });
+      }
+
       // —— 手机页：每次请求重新读盘 ⇒ 改页面不用重启 ——
       // （老版这条经验保留：改 HTML 要重启一次服务，体验差得离谱。）
+      if (req.method === 'GET' && (p === '/' || p === '/index.html') && !authed) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': Buffer.byteLength(PAIR_HTML),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+        });
+        return res.end(PAIR_HTML);
+      }
       if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
         let html;
         try { html = fs.readFileSync(PHONE_HTML, 'utf8'); }
@@ -389,6 +508,7 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
 
       // —— 最近的消息 ——
       if (p === '/api/recent' && req.method === 'GET') {
+        if (!authed) return pairingRequired(res);
         const r = resolveSession(store, url.searchParams.get('session'), S.session);
         if (!r.id) {
           return json(res, 200, {
@@ -426,19 +546,14 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
       if (p === '/api/send' && req.method === 'POST') {
         // ★ CSRF：别的网页可以让你的浏览器往这里 POST（form 提交不需要同源，只是读不到响应）。
         //   而这条路由是能叫醒 agent 的 —— 不是「读」，是「动」。
-        //   所以这里挡一道：Origin 存在且不同源 → 403。
-        //   它不是完整鉴权（curl 照样能发，本来就说明了没有认证），
-        //   它挡的是「你随手打开一个网页，那个网页替我发了条消息」。
-        const origin = req.headers.origin;
-        if (origin) {
-          const host = req.headers.host || '';
-          if (origin !== 'http://' + host && origin !== 'https://' + host) {
-            return json(res, 403, {
-              ok: false, error: 'CROSS_ORIGIN',
-              hint: '这个端口只接受本页面自己发来的 POST。要手动调用请用 curl（它不带 Origin）。',
-            });
-          }
+        //   它挡的是「你随手打开一个网页，那个网页替我发了条消息」；认证另由配对凭证负责（下一行）。
+        if (crossOrigin(req)) {
+          return json(res, 403, {
+            ok: false, error: 'CROSS_ORIGIN',
+            hint: '这个端口只接受本页面自己发来的 POST。脚本调用请带 X-Chat-Token 头（不带 Origin）。',
+          });
         }
+        if (!authed) return pairingRequired(res);
 
         const r0 = resolveSession(store, url.searchParams.get('session'), S.session);
         if (!r0.id) {
@@ -496,6 +611,9 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
       // —— 状态：这一页能看见自己的边界 ——
       if (p === '/api/status' && req.method === 'GET') {
         const addr = server.address() || {};
+        if (!authed) {
+          return json(res, 200, { ok: true, service: 'agent-soul mobile chat', auth: { mode: S.auth, paired: false } });
+        }
         return json(res, 200, {
           ok: true,
           service: 'agent-soul mobile chat',
@@ -503,8 +621,10 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
           startedAt: state.startedAt,
           uptimeSec: Math.round(process.uptime()),
           bind: { host: addr.address || S.host, port: addr.port != null ? addr.port : S.port, sources: S.sources },
-          urls: lanUrls(addr.port != null ? addr.port : S.port),
-          auth: { enabled: false, note: '没有认证，也没有打算加。见 howToDisable 与 exposure。' },
+          urls: reachableUrls(addr.address || S.host, addr.port != null ? addr.port : S.port),
+          auth: S.auth === 'off'
+            ? { mode: 'off', paired: true, note: '认证已关（只允许回环地址）' }
+            : { mode: 'pairing', paired: true, devices: pairing ? pairing.view().devices.length : 0, note: '电脑端「设置 → 手机配对」可生成配对码 / 撤销单台或全部设备' },
           exposure: [
             '读最近的消息（当前会话）',
             '发一条消息（会叫醒 agent 循环，agent 有自己的工具）',
@@ -514,7 +634,7 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
             '改配置', '列会话目录', '写指定会话以外的任何会话',
           ],
           howToDisable: 'config.json 里写 "chat": { "enabled": false }，或设环境变量 AGENT_SOUL_CHAT=off，然后重启（这个键在设置面板里看不见，见 src/chat/README.md）',
-          routes: ['GET /', 'GET /api/recent', 'POST /api/send', 'GET /api/status'],
+          routes: ['GET /', 'POST /api/pair', 'GET /api/recent', 'POST /api/send', 'GET /api/status'],
           stats: {
             sends: state.sends, turnsStarted: state.turnsStarted, turnErrors: state.turnErrors,
             lastSendAt: state.lastSendAt, lastSendSeq: state.lastSendSeq, lastError: state.lastError,
@@ -531,13 +651,13 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
       if (REMOVED.has(p)) {
         return json(res, 410, {
           ok: false, error: 'GONE', route: p, was: REMOVED.get(p),
-          hint: '这个能力在这一版是**刻意不做**，不是还没做。它会把「无认证的局域网端口」变成文件/执行入口。',
+          hint: '这个能力在这一版是**刻意不做**，不是还没做。它会把「局域网端口」变成文件/执行入口。',
         });
       }
 
       return json(res, 404, {
         ok: false, error: 'NO_ROUTE', path: p,
-        routes: ['GET /', 'GET /api/recent', 'POST /api/send', 'GET /api/status'],
+        routes: ['GET /', 'POST /api/pair', 'GET /api/recent', 'POST /api/send', 'GET /api/status'],
       });
     } catch (e) {
       const msg = String((e && e.message) || e);
@@ -568,12 +688,13 @@ export function createMobileServer({ store, loop, config, log = () => {} }) {
  *   所以这里用 127.0.0.1 打自己一刀：应答里没有自己那个 service 标记 → 说出来。
  *   ★ 只警告、不阻断：手机那条路确实还能用，硬失败反而是把能用的东西一起关掉。
  */
-async function verifyMyself(port) {
+async function verifyMyself(port, address) {
   const t0 = Date.now();
   const ctrl = new AbortController();
   const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 900);
+  const target = selfCheckHost(address);
   try {
-    const r = await fetch('http://127.0.0.1:' + port + '/api/status', { signal: ctrl.signal });
+    const r = await fetch('http://' + target + ':' + port + '/api/status', { signal: ctrl.signal });
     const j = await r.json().catch(() => null);
     const mine = Boolean(j && j.service === 'agent-soul mobile chat');
     return {
@@ -601,7 +722,7 @@ async function verifyMyself(port) {
  *   ★ 端口冲突在手机这个场景特别常见 —— 老插件可能还在跑同一个 8898。
  *   这里把 EADDRINUSE 翻成一句人话，让调用方能直接报给用户。
  */
-export async function startMobileChat({ store, loop, config, log = () => {}, port, host } = {}) {
+export async function startMobileChat({ store, loop, config, log = () => {}, port, host, pairing = null } = {}) {
   const S = chatSettings(config);
   if (port) S.port = Number(port);
   if (host) S.host = host;
@@ -611,7 +732,21 @@ export async function startMobileChat({ store, loop, config, log = () => {}, por
   if (!store) {
     return { started: false, reason: 'NO_STORE', settings: S, hint: '没有 SessionStore 就没法读会话，不起服务。' };
   }
-  const server = createMobileServer({ store, loop, config, log });
+  // ★ fail-closed：局域网可达又关认证 = 局域网里任何人都能叫醒 agent。这个组合不允许起。
+  if (S.auth === 'off' && !isLoopbackHost(S.host)) {
+    return {
+      started: false, reason: 'AUTH_OFF_ON_LAN', settings: S,
+      hint: 'chat.auth=off 只允许绑 127.0.0.1 / ::1；绑 ' + S.host + ' 时必须用配对（删掉 chat.auth 或设为 "pairing"）。',
+    };
+  }
+  if (S.auth === 'pairing' && !pairing) {
+    const dataDir = config && config.dataDir;
+    if (!dataDir) {
+      return { started: false, reason: 'NO_DATADIR', settings: S, hint: '配对凭证要存在 <dataDir>/chat-devices.json，没有 dataDir 就不起服务。' };
+    }
+    pairing = createChatPairing({ dataDir, log });
+  }
+  const server = createMobileServer({ store, loop, config, log, pairing });
   await new Promise((resolve, reject) => {
     const onErr = (e) => { server.off('listening', onOk); reject(e); };
     const onOk = () => { server.off('error', onErr); resolve(); };
@@ -634,10 +769,11 @@ export async function startMobileChat({ store, loop, config, log = () => {}, por
   });
   const addr = server.address();
   // ★ 绑定成功 ≠ 在收流量（见 verifyMyself 的注释）。这一步只花一次本地请求。
-  const selfCheck = await verifyMyself(addr.port);
+  const selfCheck = await verifyMyself(addr.port, addr.address);
   return {
     started: true, server, settings: S, host: addr.address, port: addr.port,
-    urls: lanUrls(addr.port), selfCheck,
+    urls: reachableUrls(addr.address, addr.port),
+    selfCheck, pairing,
     ...(selfCheck.ok ? {} : { warning: selfCheck.hint }),
   };
 }
@@ -685,7 +821,12 @@ async function main() {
 
   console.log('[chat] 手机通道已监听 ' + r.host + ':' + r.port + '  （0.0.0.0 才是重点：127.0.0.1 手机连不上）');
   console.log('[chat] 手机上打开：' + (r.urls[0] || 'http://<本机局域网IP>:' + r.port + '/'));
-  console.log('[chat] ★ 无认证：局域网内任何设备都能读最近的对话、发消息');
+  if (r.pairing) {
+    const c = r.pairing.newCode();
+    console.log('[chat] ★ 需要配对：手机上输入配对码 ' + c.code + '（' + Math.round(c.ttlSec / 60) + ' 分钟内有效、只能用一次）');
+  } else {
+    console.log('[chat] ★ 认证已关（chat.auth=off，只允许回环地址）');
+  }
   console.log('[chat] ★ 不给文件、不给执行；关掉：config.json 的 chat.enabled=false 或 AGENT_SOUL_CHAT=off');
   console.log('[chat] agent 循环：' + (hasKey ? '已接（轮次会真的调用模型）' : '已接但**没有 API key** —— 消息会存进会话，模型调用会失败并落一条 error 帧'));
   if (r.selfCheck && r.selfCheck.ok) console.log('[chat] 自证：127.0.0.1:' + r.port + ' 应答的是我自己（' + r.selfCheck.ms + 'ms）');

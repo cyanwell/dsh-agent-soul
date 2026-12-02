@@ -1,0 +1,1005 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 生命体征工作台</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .vital-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .vital-title-grp h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: .02em;
+  }
+  .vital-sub {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--text-muted, #8693ad);
+  }
+  .vital-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .motto-banner {
+    padding: 13px 16px;
+    margin-bottom: 18px;
+    border-radius: var(--radius-md, 13px);
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.12), rgba(167, 139, 250, 0.09));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.28));
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .motto-main {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-primary, #eef3ff);
+    line-height: 1.6;
+  }
+  .motto-src {
+    font-size: 11.5px;
+    color: var(--text-muted, #8fa0be);
+    margin-top: 3px;
+  }
+
+  .tab-panel {
+    display: none;
+    animation: fadeUp .28s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+  }
+  .tab-panel.active { display: block; }
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* 三水位环形仪卡 */
+  .water-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    position: relative;
+  }
+  .water-top {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .ring-wrap {
+    width: 76px;
+    height: 76px;
+    position: relative;
+    flex: none;
+  }
+  .ring-wrap svg {
+    width: 76px;
+    height: 76px;
+    transform: rotate(-90deg);
+  }
+  .ring-bg {
+    fill: none;
+    stroke: rgba(168, 198, 255, 0.14);
+    stroke-width: 6.5;
+  }
+  .ring-fg {
+    fill: none;
+    stroke: var(--accent-ice, #8ac4ff);
+    stroke-width: 6.5;
+    stroke-linecap: round;
+    transition: stroke-dashoffset .6s var(--ease-out, cubic-bezier(.16,1,.3,1)), stroke .3s ease;
+  }
+  .ring-fg.ok { stroke: var(--status-ok, #5eead4); }
+  .ring-fg.warn { stroke: var(--status-warn, #f5b971); }
+  .ring-fg.bad { stroke: var(--status-bad, #f87171); }
+  .ring-fg.na { stroke: rgba(134, 147, 173, 0.4); }
+  .ring-val {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 14px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary, #eef3ff);
+  }
+  .water-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary, #eef3ff);
+  }
+  .water-sub {
+    font-size: 11.5px;
+    color: var(--text-muted, #8693ad);
+    margin-top: 3px;
+    line-height: 1.5;
+  }
+  .water-nums {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    color: var(--text-secondary, #b8c5dc);
+    margin-top: 5px;
+  }
+  .prov-line {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 10.5px;
+    color: var(--text-muted, #7f8da8);
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+    word-break: break-all;
+    line-height: 1.55;
+  }
+
+  /* 器官卡 */
+  .organ-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    position: relative;
+    transition: transform .2s var(--ease-out, ease), border-color .2s ease;
+  }
+  .organ-card.clickable { cursor: pointer; }
+  .organ-card.clickable:hover {
+    transform: translateY(-2px);
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.42));
+  }
+  .organ-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .organ-name {
+    font-size: 12.5px;
+    color: var(--text-secondary, #b2bfd6);
+    letter-spacing: .04em;
+  }
+  .organ-val {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 23px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary, #f3f7ff);
+    line-height: 1.25;
+  }
+  .organ-note {
+    font-size: 12px;
+    color: var(--text-muted, #8d9bb5);
+    line-height: 1.62;
+    word-break: break-word;
+  }
+  .organ-card.lv-ok { border-top: 2px solid var(--status-ok, #5eead4); }
+  .organ-card.lv-warn { border-top: 2px solid var(--status-warn, #f5b971); }
+  .organ-card.lv-bad { border-top: 2px solid var(--status-bad, #f87171); }
+
+  /* 六层摘要 */
+  .layer-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.1));
+    font-size: 12px;
+  }
+  .layer-row:last-child { border-bottom: none; }
+  .layer-row .lk { color: var(--text-muted, #8693ad); flex: none; }
+  .layer-row .lv {
+    color: var(--text-primary, #eef3ff);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    word-break: break-word;
+  }
+  .layer-row .lv.na { color: var(--text-muted, #76849e); font-style: italic; }
+
+  /* 能力网格 */
+  .cap-item {
+    padding: 11px 13px;
+    border-radius: var(--radius-md, 12px);
+    background: rgba(12, 16, 28, 0.54);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .cap-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .cap-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary, #eef3ff);
+  }
+  .cap-why {
+    font-size: 11.5px;
+    color: var(--text-muted, #8d9bb5);
+    line-height: 1.55;
+  }
+
+  /* 账本列表 */
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .ledger-row {
+    display: grid;
+    grid-template-columns: 78px minmax(0, 1fr) auto;
+    gap: 12px;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+    align-items: start;
+  }
+  .ledger-row:last-child { border-bottom: none; }
+  .ledger-text {
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text-primary, #eef3ff);
+    word-break: break-word;
+  }
+  .ledger-meta {
+    font-size: 11px;
+    color: var(--text-muted, #8693ad);
+    margin-top: 3px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  }
+
+  /* 右侧诊断抽屉 */
+  .drawer-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 7, 15, 0.56);
+    backdrop-filter: blur(5px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .24s ease;
+    z-index: 80;
+  }
+  .drawer-mask.open { opacity: 1; pointer-events: auto; }
+  .diag-drawer {
+    position: fixed;
+    top: 48px;
+    right: 0;
+    bottom: 0;
+    width: min(640px, 96vw);
+    z-index: 85;
+    transform: translateX(104%);
+    transition: transform .28s var(--ease-out, cubic-bezier(.16,1,.3,1));
+    background: var(--bg-elevated, rgba(15, 20, 34, 0.96));
+    border-left: 1px solid var(--border-glow, rgba(138, 196, 255, 0.28));
+    box-shadow: -18px 0 48px rgba(0, 0, 0, 0.5);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .diag-drawer.open { transform: translateX(0); }
+  .drawer-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .drawer-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 18px 24px;
+  }
+  .diag-item {
+    padding: 12px 13px;
+    margin-bottom: 10px;
+    border-radius: var(--radius-md, 12px);
+    background: rgba(10, 14, 24, 0.65);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+  }
+  .diag-door {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 7px;
+    margin-right: 6px;
+    padding: 3px 9px;
+    border-radius: 7px;
+    background: rgba(94, 234, 212, 0.1);
+    border: 1px solid rgba(94, 234, 212, 0.28);
+    color: var(--status-ok, #5eead4);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11px;
+    cursor: pointer;
+    transition: transform .15s ease;
+  }
+  .diag-door:hover { transform: translateY(-1px); }
+
+  .sec-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: .08em;
+    color: var(--text-secondary, #b2bfd6);
+    margin: 20px 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .sec-title::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--border-subtle, rgba(168, 198, 255, 0.12));
+  }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <div class="vital-head">
+    <div class="vital-title-grp">
+      <h1>生命体征与器官工作台</h1>
+      <div class="vital-sub" id="vitalMeta">正在采集实时生命体征…</div>
+    </div>
+    <div class="vital-tools">
+      <span class="as-pill info" id="corePidPill">核心探测中</span>
+      <button class="as-btn as-btn-ghost" id="btnOpenDiag" type="button">换气诊断抽屉</button>
+      <button class="as-btn as-btn-primary" id="btnRefreshAll" type="button">立即刷新</button>
+    </div>
+  </div>
+
+  <!-- 顶部分段 Tab -->
+  <div class="as-tabs" id="vitalTabs" style="margin-bottom:18px">
+    <button class="as-tab active" data-tab="overview" type="button">总览 &amp; 三水位</button>
+    <button class="as-tab" data-tab="organs" type="button">六大器官 &amp; 诊断</button>
+    <button class="as-tab" data-tab="resources" type="button">进程、Rust 内核与能力</button>
+    <button class="as-tab" data-tab="yantai" type="button">活体《墨》台账</button>
+  </div>
+
+  <!-- Tab 1: 总览 & 三把尺子水位 -->
+  <section class="tab-panel active" id="panel-overview">
+    <div class="motto-banner">
+      <div>
+        <div class="motto-main" id="mottoText">水位是安全网，不是考核。过线只该触发一个动作 —— 落盘；禁止第二个 —— 缩。</div>
+        <div class="motto-src" id="mottoSrc">2026-10-14：「不要因为上下文紧张，所以自己缩紧思考……它是给你兜底的，不是过来压力你的。」</div>
+      </div>
+      <span class="as-pill ok">安全网 · 非考核</span>
+    </div>
+
+    <div id="bootWarnBox" style="display:none;margin-bottom:14px"></div>
+
+    <div class="as-grid-3" id="waterGrid">
+      <div class="as-card as-skeleton" style="min-height:170px"></div>
+      <div class="as-card as-skeleton" style="min-height:170px"></div>
+      <div class="as-card as-skeleton" style="min-height:170px"></div>
+    </div>
+
+    <div class="sec-title">六层运行全景（/api/status 实时切片）</div>
+    <div class="as-grid-3" id="layersGrid">
+      <div class="as-card as-skeleton" style="min-height:160px"></div>
+      <div class="as-card as-skeleton" style="min-height:160px"></div>
+      <div class="as-card as-skeleton" style="min-height:160px"></div>
+    </div>
+  </section>
+
+  <!-- Tab 2: 六大器官 & 换气诊断 -->
+  <section class="tab-panel" id="panel-organs">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+      <div style="font-size:12.5px;color:var(--text-muted,#8693ad)">
+        实时器官读数（现场采集，不伪造 0）。点击「换气诊断」卡片可直接滑出右侧可疑段落抽屉。
+      </div>
+      <button class="as-btn as-btn-ghost" id="btnForceOrgans" type="button">重算器官快照</button>
+    </div>
+    <div class="as-grid-3" id="organsGrid">
+      <div class="as-card as-skeleton" style="min-height:130px"></div>
+      <div class="as-card as-skeleton" style="min-height:130px"></div>
+      <div class="as-card as-skeleton" style="min-height:130px"></div>
+    </div>
+  </section>
+
+  <!-- Tab 3: 进程与 Rust 内核资源 + 12 项完整能力 -->
+  <section class="tab-panel" id="panel-resources">
+    <div class="as-grid-3" id="resTopGrid">
+      <div class="as-card as-skeleton" style="min-height:150px"></div>
+      <div class="as-card as-skeleton" style="min-height:150px"></div>
+      <div class="as-card as-skeleton" style="min-height:150px"></div>
+    </div>
+
+    <div class="sec-title">磁盘占用明细（路径均已脱敏）</div>
+    <div class="as-card" id="diskTableWrap">
+      <div class="as-empty">加载磁盘占用中…</div>
+    </div>
+
+    <div class="sec-title">AgentSoul v4 完整能力全景（/api/capabilities）</div>
+    <div class="as-grid-3" id="capsGrid">
+      <div class="as-card as-skeleton" style="min-height:100px"></div>
+      <div class="as-card as-skeleton" style="min-height:100px"></div>
+      <div class="as-card as-skeleton" style="min-height:100px"></div>
+    </div>
+  </section>
+
+  <!-- Tab 4: 活体《墨》台账 -->
+  <section class="tab-panel" id="panel-yantai">
+    <div class="as-grid-2" style="margin-bottom:16px">
+      <div class="as-card" id="openLedgerCard">
+        <div class="as-empty">读取未结的活中…</div>
+      </div>
+      <div class="as-card" id="gatesCard">
+        <div class="as-empty">读取快捷入口中…</div>
+      </div>
+    </div>
+
+    <div class="as-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <strong style="font-size:14px">《墨》最近记录</strong>
+        <span style="font-size:11.5px;color:var(--text-muted,#8693ad)" id="ledgerMeta">—</span>
+      </div>
+      <div class="filter-bar" id="ledgerFilters"></div>
+      <div id="ledgerList"><div class="as-empty">加载账本中…</div></div>
+    </div>
+  </section>
+</div>
+
+<!-- 换气诊断右侧玻璃抽屉 -->
+<div class="drawer-mask" id="drawerMask"></div>
+<aside class="diag-drawer as-drawer" id="diagDrawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <strong style="font-size:15px">换气诊断 · 可疑段落报告（只读）</strong>
+      <div style="font-size:11.5px;color:var(--text-muted,#8693ad);margin-top:2px" id="diagSub">等待拉取…</div>
+    </div>
+    <div style="display:flex;gap:8px">
+      <button class="as-btn as-btn-ghost" id="btnDiagReload" type="button" style="padding:4px 10px;font-size:12px">重扫</button>
+      <button class="as-btn as-btn-ghost" id="btnDiagClose" type="button" style="padding:4px 10px;font-size:12px">关闭</button>
+    </div>
+  </div>
+  <div class="drawer-body">
+    <div id="diagNotice" style="margin-bottom:12px;font-size:12px;color:var(--status-warn,#f5b971);line-height:1.65"></div>
+    <div class="filter-bar" id="diagKindBar"></div>
+    <div id="diagList"><div class="as-empty">点击「重扫」或等待载入…</div></div>
+  </div>
+</aside>
+
+<script type="module">
+import { initShell, toast } from '/shared/shell.js';
+import {
+  apiGet,
+  createPoller,
+  formatNum,
+  formatDuration,
+  escapeHtml,
+  copyText,
+} from '/shared/api.js';
+
+initShell({
+  active: 'vital',
+  title: '生命体征工作台',
+  subtitle: '三把尺子水位 · 六大器官 · 换气诊断 · 资源与能力',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const S = {
+  tab: 'overview',
+  status: null,
+  yantai: null,
+  organs: null,
+  resources: null,
+  capabilities: null,
+  ledgerFilter: 'all',
+  diagData: null,
+  diagKind: 'all',
+};
+
+const VALID_TABS = new Set(['overview', 'organs', 'resources', 'yantai']);
+
+function switchTab(tab, updateHash = true) {
+  const target = VALID_TABS.has(tab) ? tab : 'overview';
+  S.tab = target;
+  document.querySelectorAll('#vitalTabs .as-tab').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === target);
+  });
+  document.querySelectorAll('.tab-panel').forEach((p) => {
+    p.classList.toggle('active', p.id === 'panel-' + target);
+  });
+  if (updateHash && location.hash !== '#' + target) {
+    history.replaceState(null, '', '#' + target);
+  }
+}
+
+function ringSvg(pct, level) {
+  const r = 30;
+  const c = 2 * Math.PI * r;
+  const hasVal = Number.isFinite(pct);
+  const clamped = hasVal ? Math.max(0, Math.min(100, pct)) : 0;
+  const offset = hasVal ? c * (1 - clamped / 100) : c;
+  const cls = !hasVal ? 'na' : (level || (clamped >= 80 ? 'bad' : clamped >= 55 ? 'warn' : 'ok'));
+  const txt = hasVal ? clamped.toFixed(1) + '%' : '无读数';
+  return '<div class="ring-wrap">' +
+    '<svg viewBox="0 0 76 76">' +
+      '<circle class="ring-bg" cx="38" cy="38" r="' + r + '"></circle>' +
+      '<circle class="ring-fg ' + cls + '" cx="38" cy="38" r="' + r + '" stroke-dasharray="' + c.toFixed(1) + '" stroke-dashoffset="' + offset.toFixed(1) + '"></circle>' +
+    '</svg>' +
+    '<div class="ring-val" style="font-size:' + (hasVal ? '13.5px' : '11px') + '">' + escapeHtml(txt) + '</div>' +
+  '</div>';
+}
+
+function renderStatus() {
+  const d = S.status;
+  if (!d) return;
+
+  const core = d.core || {};
+  $('corePidPill').className = 'as-pill ' + (core.configNewerThanBoot ? 'warn' : 'ok');
+  $('corePidPill').textContent = 'PID ' + (core.pid || '—') + ' · 运行 ' + formatDuration(core.uptimeSec || 0);
+  $('vitalMeta').textContent = '采集于 ' + new Date(d.at || Date.now()).toLocaleTimeString('zh-CN', { hour12: false }) +
+    ' · 耗时 ' + (d.tookMs ?? '—') + 'ms · ' + ((d.provenance && d.provenance.readFrom) || '');
+
+  if (core.configNewerThanBoot) {
+    $('bootWarnBox').style.display = '';
+    $('bootWarnBox').innerHTML = '<div class="as-card" style="border-color:rgba(245,185,113,.45);background:rgba(245,185,113,.08);padding:10px 14px;font-size:12.5px;color:#fcd39e">' +
+      '⚠ 检测到 <code>config.json</code> 的修改时间晚于当前 Core 启动时间，部分进程内配置仍为启动快照 —— 重启 Core 后全部新配置才会生效。' +
+    '</div>';
+  } else {
+    $('bootWarnBox').style.display = 'none';
+  }
+
+  const wm = d.watermarks || {};
+  const lead = wm.lead || {};
+  const active = wm.active || {};
+  const mirror = wm.mirror || {};
+
+  // 卡 1：LEAD 实时水位
+  const leadPct = Number.isFinite(lead.pct) ? lead.pct : null;
+  const leadCard = '<div class="as-card water-card">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center">' +
+      '<span class="as-pill info">尺子 ① · LEAD 实时水位</span>' +
+      '<span class="as-pill ' + (lead.ok ? (leadPct >= 80 ? 'bad' : leadPct >= 55 ? 'warn' : 'ok') : 'warn') + '">' +
+        (lead.ok ? '真实读数' : '无读数') +
+      '</span>' +
+    '</div>' +
+    '<div class="water-top">' +
+      ringSvg(leadPct) +
+      '<div style="min-width:0;flex:1">' +
+        '<div class="water-title">' + escapeHtml(lead.title || lead.leadBy || '当前主导会话') + '</div>' +
+        '<div class="water-nums">' + (lead.ok
+          ? formatNum(lead.used) + ' / ' + formatNum(lead.window) + ' tok'
+          : 'null（读不到时不填 0）') + '</div>' +
+        '<div class="water-sub">' + escapeHtml(lead.ok ? (lead.leadSummary || '宿主真实上下文压力 ÷ 该会话独立窗口') : (lead.why || lead.error || '当前无主导会话水位上报')) + '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="prov-line">出处：' + escapeHtml(lead.source || lead.why || '—') + '</div>' +
+  '</div>';
+
+  // 卡 2：ACTIVE 30m 活跃会话
+  const topPct = active.top && Number.isFinite(active.top.pct) ? active.top.pct : null;
+  const activeItems = Array.isArray(active.items) ? active.items.slice(0, 4) : [];
+  const activeCard = '<div class="as-card water-card">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center">' +
+      '<span class="as-pill info">尺子 ② · ACTIVE 30m 活跃</span>' +
+      '<span class="as-pill ' + (active.count > 0 ? 'ok' : 'info') + '">' + (active.count ?? 0) + ' 个活跃</span>' +
+    '</div>' +
+    '<div class="water-top">' +
+      ringSvg(topPct) +
+      '<div style="min-width:0;flex:1">' +
+        '<div class="water-title">' + escapeHtml((active.top && active.top.title) || '近 30 分钟最高水位会话') + '</div>' +
+        '<div class="water-nums">' + (active.ok && active.count > 0
+          ? '扫描 ' + (active.scanned || 0) + ' · 解析 ' + (active.parsed || 0) + ' · 窗口 ' + (active.windowLabel || '30m')
+          : '30 分钟窗口内无活跃 projcache') + '</div>' +
+        '<div class="water-sub">' + (activeItems.length
+          ? activeItems.map((it) => escapeHtml((it.title || it.id || '').slice(0, 18)) + ' (' + (Number.isFinite(it.pct) ? it.pct.toFixed(0) + '%' : '—') + ')').join(' · ')
+          : escapeHtml(active.why || '仅统计近 30m 内写入过的会话')) + '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="prov-line">出处：30m mtime 窗口逐会话分母计算' + (active.tookMs != null ? ' · ' + active.tookMs + 'ms' : '') + '</div>' +
+  '</div>';
+
+  // 卡 3：MIRROR 镜像字符估算 ≠ 水位
+  const mirrorPct = Number.isFinite(mirror.pct) ? mirror.pct : null;
+  const mirrorCard = '<div class="as-card water-card" style="border-color:rgba(167,139,250,.28)">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center">' +
+      '<span class="as-pill warn">尺子 ③ · MIRROR 镜像估算 ≠ 水位</span>' +
+      '<span class="as-pill info">对照参考</span>' +
+    '</div>' +
+    '<div class="water-top">' +
+      ringSvg(mirrorPct, mirrorPct == null ? 'na' : 'info') +
+      '<div style="min-width:0;flex:1">' +
+        '<div class="water-title">镜像帧字符估算（非真实水位）</div>' +
+        '<div class="water-nums">' + (mirror.used != null
+          ? formatNum(mirror.used) + ' / ' + formatNum(mirror.window || 0) + ' est-tok' + (mirror.frameCount ? ' · ' + mirror.frameCount + ' 帧' : '')
+          : '无读数') + '</div>' +
+        '<div class="water-sub">' + escapeHtml(mirror.note || '本进程对镜像帧做的字符估算，绝不替代宿主真实 usage') + '</div>' +
+      '</div>' +
+    '</div>' +
+    '<div class="prov-line">口径：' + escapeHtml(mirror.ruler || (mirror.session ? '会话 ' + mirror.session : '字符估算对照尺')) + '</div>' +
+  '</div>';
+
+  $('waterGrid').innerHTML = leadCard + activeCard + mirrorCard;
+
+  // 六层详情
+  const layers = d.layers || {};
+  const order = ['echo', 'vital', 'capability', 'archive', 'ops', 'events'];
+  $('layersGrid').innerHTML = order.map((k) => {
+    const L = layers[k];
+    if (!L) return '';
+    const lv = L.level === 'error' ? 'bad' : (L.level === 'warn' ? 'warn' : 'ok');
+    const items = (L.items || []).slice(0, 6).map((it) => {
+      const valStr = it.na || it.value === null || it.value === undefined
+        ? '无读数'
+        : (String(it.value) + (it.unit ? ' ' + it.unit : ''));
+      return '<div class="layer-row">' +
+        '<span class="lk">' + escapeHtml(it.label || '') + '</span>' +
+        '<span class="lv' + (it.na ? ' na' : '') + '" title="' + escapeHtml(it.why || it.sub || '') + '">' + escapeHtml(valStr) + '</span>' +
+      '</div>';
+    }).join('');
+    return '<div class="as-card" style="display:flex;flex-direction:column;gap:8px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+        '<strong style="font-size:13.5px">' + escapeHtml(L.name || k) + '</strong>' +
+        '<span class="as-pill ' + lv + '">' + escapeHtml(L.title || lv) + (L.ms != null ? ' · ' + L.ms + 'ms' : '') + '</span>' +
+      '</div>' +
+      '<div>' + (items || '<div class="as-empty" style="padding:8px 0">无条目</div>') + '</div>' +
+      (L.note ? '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.5">' + escapeHtml(L.note) + '</div>' : '') +
+      '<div class="prov-line">' + escapeHtml(L.provenance || '') + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function renderOrgans() {
+  const d = S.organs;
+  const host = $('organsGrid');
+  if (!d || !Array.isArray(d.organs)) {
+    host.innerHTML = '<div class="as-card"><div class="as-empty">器官接口暂无数据</div></div>';
+    return;
+  }
+  host.innerHTML = d.organs.map((o) => {
+    const lv = o.error || ['emergency', 'error', 'alert', 'bad'].includes(o.level)
+      ? 'bad'
+      : (o.level === 'warn' ? 'warn' : 'ok');
+    const isDiag = o.key === 'diagnose';
+    return '<div class="as-card organ-card lv-' + lv + (isDiag ? ' clickable' : '') + '" data-organ-key="' + escapeHtml(o.key || '') + '">' +
+      '<div class="organ-top">' +
+        '<span class="organ-name">' + escapeHtml(o.name || o.key || '器官') + '</span>' +
+        '<span class="as-pill ' + lv + '">' + (isDiag ? '点击查明细 ›' : (lv === 'ok' ? '正常' : lv === 'warn' ? '观察' : '告警')) + '</span>' +
+      '</div>' +
+      '<div class="organ-val">' + escapeHtml(o.error ? '异常' : String(o.value ?? '—')) + '</div>' +
+      '<div class="organ-note">' + escapeHtml(o.error ? String(o.error) : (o.note || '')) + '</div>' +
+    '</div>';
+  }).join('');
+
+  host.querySelectorAll('[data-organ-key="diagnose"]').forEach((card) => {
+    card.addEventListener('click', () => openDiagDrawer());
+  });
+}
+
+function renderResourcesAndCaps() {
+  const r = S.resources;
+  const c = S.capabilities;
+  const top = $('resTopGrid');
+  if (r && r.ok) {
+    const proc = r.process || {};
+    const heapPct = proc.heapTotalMB > 0 ? Math.min(100, Math.round((proc.heapUsedMB / proc.heapTotalMB) * 100)) : 0;
+    const k = r.kernel || {};
+    const vc = r.vectorCache || {};
+    top.innerHTML =
+      '<div class="as-card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+          '<strong>Node.js 主进程</strong><span class="as-pill ok">在线</span>' +
+        '</div>' +
+        '<div class="layer-row"><span class="lk">RSS 常驻内存</span><span class="lv">' + escapeHtml(proc.rssMB ?? '—') + ' MB</span></div>' +
+        '<div class="layer-row"><span class="lk">V8 Heap 使用 / 总量</span><span class="lv">' + escapeHtml(proc.heapUsedMB ?? '—') + ' / ' + escapeHtml(proc.heapTotalMB ?? '—') + ' MB</span></div>' +
+        '<div class="as-bar" style="margin:8px 0"><div class="as-bar-fill" style="width:' + heapPct + '%"></div></div>' +
+        '<div class="layer-row"><span class="lk">External 堆外</span><span class="lv">' + escapeHtml(proc.externalMB ?? '—') + ' MB</span></div>' +
+      '</div>' +
+
+      '<div class="as-card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+          '<strong>Rust 原生内核</strong>' +
+          '<span class="as-pill ' + (k.ready ? 'ok' : k.available ? 'warn' : 'info') + '">' +
+            (k.ready ? '运行中 · PID ' + (k.pid || '?') : (k.available ? '已就位未拉起' : '纯 Node 退回')) +
+          '</span>' +
+        '</div>' +
+        '<div class="layer-row"><span class="lk">内核 RSS</span><span class="lv">' + (k.rssMB != null ? k.rssMB + ' MB' : '—') + '</span></div>' +
+        '<div class="layer-row"><span class="lk">已挂载会话数</span><span class="lv">' + formatNum(k.sessions || 0) + '</span></div>' +
+        '<div class="layer-row"><span class="lk">内存索引行数</span><span class="lv">' + formatNum(k.rows || 0) + '</span></div>' +
+        '<div class="prov-line">' + escapeHtml(k.binPath || '未检测到 bin/agent-soul-kernel.exe') + '</div>' +
+      '</div>' +
+
+      '<div class="as-card">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+          '<strong>常驻向量矩阵缓存</strong>' +
+          '<span class="as-pill info">' + (vc.residentMB != null ? vc.residentMB.toFixed(1) + ' MB' : '0 MB') + '</span>' +
+        '</div>' +
+        ((vc.matrices && vc.matrices.length)
+          ? vc.matrices.map((m) => '<div class="layer-row"><span class="lk">' + escapeHtml(m.key) + ' 矩阵</span><span class="lv">' + formatNum(m.rows) + ' 行 · ' + (m.approxMB || 0) + ' MB</span></div>').join('')
+          : '<div class="as-empty" style="padding:12px 0;font-size:12px">当前无常驻语义矩阵（按需懒加载）</div>') +
+        '<div class="prov-line">开关：' + escapeHtml((vc.knobs || []).join(' · ')) + '</div>' +
+      '</div>';
+
+    const dk = r.disk || {};
+    const rows = [
+      { label: '数据根目录 (dataDir)', item: dk.dataDir },
+      { label: 'ECHO 统一索引库 (meta.sqlite)', item: dk.metaDb, extra: dk.metaDb && dk.metaDb.walMB != null ? ('WAL ' + dk.metaDb.walMB + ' MB') : '' },
+      { label: 'ECHO 记忆图谱 (echo-graph.db)', item: dk.graphDb },
+      { label: '会话帧存储 (sessions/)', item: dk.sessions },
+      { label: '向量快照 (vector-cache/)', item: dk.vectorSnapshot },
+    ];
+    $('diskTableWrap').innerHTML = rows.map((row) => {
+      const it = row.item || {};
+      const mbStr = it.mb == null ? '不存在 / 未建立' : (it.mb + ' MB' + (row.extra ? ' · ' + row.extra : '') + (it.files != null ? ' · ' + formatNum(it.files) + ' 文件' + (it.truncated ? '+' : '') : ''));
+      return '<div class="layer-row" style="padding:9px 2px">' +
+        '<div><div style="font-size:13px;color:var(--text-primary,#eef3ff)">' + escapeHtml(row.label) + '</div>' +
+        '<div style="font-size:11px;font-family:var(--font-mono,monospace);color:var(--text-muted,#8693ad)">' + escapeHtml(it.path || '—') + '</div></div>' +
+        '<span class="lv' + (it.mb == null ? ' na' : '') + '">' + escapeHtml(mbStr) + '</span>' +
+      '</div>';
+    }).join('');
+  } else {
+    top.innerHTML = '<div class="as-card"><div class="as-empty">资源接口暂不可用</div></div>';
+  }
+
+  const capsHost = $('capsGrid');
+  if (c && Array.isArray(c.features)) {
+    capsHost.innerHTML = c.features.map((f) => (
+      '<div class="cap-item">' +
+        '<div class="cap-head">' +
+          '<span class="cap-name">' + escapeHtml(f.name || f.id) + '</span>' +
+          '<span class="as-pill ' + (f.available ? 'ok' : 'warn') + '">' + (f.available ? '就绪' : '未就绪') + '</span>' +
+        '</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:10.5px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
+          '<span>id: ' + escapeHtml(f.id) + '</span><span>· needs: ' + escapeHtml(f.needs || 'none') + '</span>' +
+          (f.connectedCount != null ? '<span>· 在线宿主 ' + f.connectedCount + '</span>' : '') +
+        '</div>' +
+        (f.why ? '<div class="cap-why">' + escapeHtml(f.why) + '</div>' : '<div class="cap-why" style="color:var(--status-ok,#5eead4)">运行链路完整可用</div>') +
+      '</div>'
+    )).join('');
+  } else {
+    capsHost.innerHTML = '<div class="as-card"><div class="as-empty">能力清单暂不可用</div></div>';
+  }
+}
+
+function renderYantai() {
+  const y = S.yantai;
+  if (!y) return;
+  if (y.motto) $('mottoText').textContent = y.motto;
+  if (y.mottoSrc) $('mottoSrc').textContent = y.mottoSrc;
+
+  // 未结的活
+  const open = y.open || {};
+  if (!open.ok) {
+    $('openLedgerCard').innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>未结的活（承诺 / 搁置）</strong><span class="as-pill warn">无账本</span></div>' +
+      '<div style="font-size:12.5px;color:var(--text-muted,#8693ad);line-height:1.65">' + escapeHtml(open.hint || '未找到《墨》账本文件') + '</div>';
+  } else {
+    const rows = open.rows || [];
+    $('openLedgerCard').innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+        '<strong>未结的活</strong>' +
+        '<span class="as-pill ' + (open.stale > 0 ? 'warn' : 'ok') + '">承诺 ' + (open.promise || 0) + ' · 搁置 ' + (open.shelved || 0) + (open.stale ? ' · 陈账 ' + open.stale : '') + '</span>' +
+      '</div>' +
+      (rows.length
+        ? rows.map((r) => '<div class="layer-row" style="align-items:flex-start"><span class="as-pill ' + (r.type === 'promise' ? 'warn' : 'info') + '" style="flex:none">' + escapeHtml(r.label || r.type) + '</span>' +
+            '<div style="flex:1;min-width:0;padding:0 8px;font-size:12.5px;color:var(--text-primary,#eef3ff)">' + escapeHtml(r.text || '—') + '</div>' +
+            '<span class="lk" style="font-size:11px">' + escapeHtml(r.age || '') + '</span></div>').join('')
+        : '<div class="as-empty" style="padding:14px 0">' + escapeHtml(open.hint || '当前没有欠着的活') + '</div>');
+  }
+
+  // 几扇门
+  const gates = (y.gates && y.gates.rows) || [];
+  $('gatesCard').innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+      '<strong>快捷路径与命令</strong>' +
+      '<span class="as-pill info">' + ((y.gates && y.gates.ready) || 0) + ' / ' + gates.length + ' 就绪</span>' +
+    '</div>' +
+    gates.map((g, i) => (
+      '<div class="layer-row" style="align-items:center">' +
+        '<div style="min-width:0;flex:1"><div style="font-size:12.5px;color:var(--text-primary,#eef3ff)">' + escapeHtml(g.label) + '</div>' +
+        '<div style="font-size:11px;color:var(--text-muted,#8693ad)">' + escapeHtml(g.ready ? g.hint : (g.why || '未配置')) + '</div></div>' +
+        (g.ready
+          ? '<button class="as-btn as-btn-ghost" type="button" data-gate-copy="' + i + '" style="padding:3px 9px;font-size:11px">复制</button>'
+          : '<span class="as-pill warn">未配</span>') +
+      '</div>'
+    )).join('');
+
+  $('gatesCard').querySelectorAll('button[data-gate-copy]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const g = gates[Number(b.dataset.gateCopy)];
+      if (!g || !g.cmd) return;
+      await copyText(g.cmd);
+      toast('已复制「' + g.label + '」', 'ok');
+    });
+  });
+
+  // 《墨》最近记录与筛选
+  const rec = y.recent || {};
+  $('ledgerMeta').textContent = rec.ok
+    ? ('共 ' + formatNum((rec.stats && rec.stats.total) || rec.total || 0) + ' 条 · 当前主导 ' + ((rec.lead && rec.lead.by) || '—'))
+    : '未连接账本';
+
+  const allRows = Array.isArray(rec.rows) ? rec.rows : [];
+  const baseFilters = [
+    { id: 'all', label: '全部' },
+    { id: 'lead', label: 'lead' },
+    { id: 'decide', label: 'decide' },
+    { id: 'note', label: 'note' },
+    { id: 'milestone', label: 'milestone' },
+  ];
+  const seen = new Set(baseFilters.map((x) => x.id));
+  for (const r of allRows) {
+    if (r.type && !seen.has(r.type)) {
+      seen.add(r.type);
+      baseFilters.push({ id: r.type, label: r.label || r.type });
+    }
+  }
+  $('ledgerFilters').innerHTML = baseFilters.map((f) => (
+    '<button type="button" class="as-btn ' + (S.ledgerFilter === f.id ? 'as-btn-primary' : 'as-btn-ghost') +
+      '" data-lf="' + escapeHtml(f.id) + '" style="padding:4px 10px;font-size:11.5px">' + escapeHtml(f.label) + '</button>'
+  )).join('');
+  $('ledgerFilters').querySelectorAll('button[data-lf]').forEach((b) => {
+    b.addEventListener('click', () => { S.ledgerFilter = b.dataset.lf; renderYantai(); });
+  });
+
+  const filtered = S.ledgerFilter === 'all' ? allRows : allRows.filter((r) => r.type === S.ledgerFilter);
+  if (!rec.ok) {
+    $('ledgerList').innerHTML = '<div class="as-empty">' + escapeHtml(rec.hint || '未找到《墨》账本') + '</div>';
+  } else if (!filtered.length) {
+    $('ledgerList').innerHTML = '<div class="as-empty">当前筛选类型下没有记录。</div>';
+  } else {
+    $('ledgerList').innerHTML = filtered.map((r) => (
+      '<div class="ledger-row">' +
+        '<span class="as-pill info" style="justify-content:center">' + escapeHtml(r.label || r.type || '?') + '</span>' +
+        '<div>' +
+          '<div class="ledger-text">' + escapeHtml(r.text || '（无正文）') + '</div>' +
+          '<div class="ledger-meta">' + [r.by ? 'by ' + r.by : '', r.feel ? '感受：' + r.feel : '', r.ref ? 'ref ' + r.ref : ''].filter(Boolean).map(escapeHtml).join(' · ') + '</div>' +
+        '</div>' +
+        '<div style="font-size:11px;color:var(--text-muted,#8693ad);white-space:nowrap">' + escapeHtml(r.age || String(r.t || '').slice(0, 16)) + '</div>' +
+      '</div>'
+    )).join('');
+  }
+}
+
+/* ── 换气诊断抽屉 ── */
+function openDiagDrawer() {
+  $('drawerMask').classList.add('open');
+  $('diagDrawer').classList.add('open');
+  $('diagDrawer').setAttribute('aria-hidden', 'false');
+  loadDiagnose();
+}
+
+function closeDiagDrawer() {
+  $('drawerMask').classList.remove('open');
+  $('diagDrawer').classList.remove('open');
+  $('diagDrawer').setAttribute('aria-hidden', 'true');
+}
+
+function renderDiagnose() {
+  const d = S.diagData;
+  if (!d) return;
+  if (!d.ok) {
+    $('diagSub').textContent = '诊断未返回结果';
+    $('diagNotice').textContent = '';
+    $('diagKindBar').innerHTML = '';
+    $('diagList').innerHTML = '<div class="as-empty">' + escapeHtml(d.error || '暂无可诊断会话') + '</div>';
+    return;
+  }
+  $('diagSub').textContent = '会话 ' + String(d.session || '—') + ' · 共 ' + formatNum(d.frames || 0) + ' 帧 · 发现 ' + formatNum(d.total || 0) + ' 段';
+  $('diagNotice').textContent = d.note || '这些是「值得看一眼的段落」，不是判决。点击门牌复制 seq 坐标，要删要留由人定。';
+
+  const byKind = d.byKind || {};
+  const kinds = [{ id: 'all', label: '全部 (' + (d.total || 0) + ')' }]
+    .concat(Object.entries(byKind).map(([k, v]) => ({ id: k, label: k + ' (' + v + ')' })));
+  $('diagKindBar').innerHTML = kinds.map((k) => (
+    '<button type="button" class="as-btn ' + (S.diagKind === k.id ? 'as-btn-primary' : 'as-btn-ghost') +
+      '" data-dk="' + escapeHtml(k.id) + '" style="padding:4px 10px;font-size:11.5px">' + escapeHtml(k.label) + '</button>'
+  )).join('');
+  $('diagKindBar').querySelectorAll('button[data-dk]').forEach((b) => {
+    b.addEventListener('click', () => { S.diagKind = b.dataset.dk; renderDiagnose(); });
+  });
+
+  const items = (d.items || []).filter((it) => S.diagKind === 'all' || it.kind === S.diagKind);
+  if (!items.length) {
+    $('diagList').innerHTML = '<div class="as-empty">当前类别下没有可疑段落。</div>';
+    return;
+  }
+  $('diagList').innerHTML = items.map((c) => {
+    const kindCls = c.kind === 'spin' ? 'bad' : (c.kind === 'empty' ? 'warn' : 'info');
+    const doors = (c.door || []).map((dr) => '<button type="button" class="diag-door" data-door="' + escapeHtml(dr) + '" title="点击复制门牌">' + escapeHtml(dr) + ' · 复制</button>').join('');
+    return '<div class="diag-item">' +
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px">' +
+        '<span class="as-pill ' + kindCls + '">' + escapeHtml(c.kind || 'item') + '</span>' +
+        '<strong style="font-family:var(--font-mono,monospace);font-size:12.5px">' + escapeHtml(c.count ?? 1) + ' ×</strong>' +
+        '<span style="font-size:12.5px;color:var(--text-primary,#eef3ff)">' + escapeHtml(c.why || '') + '</span>' +
+      '</div>' +
+      (c.sample ? '<div style="font-size:11.5px;color:var(--text-muted,#8d9bb5);line-height:1.55;word-break:break-all">' + escapeHtml(String(c.sample).slice(0, 180)) + '</div>' : '') +
+      (doors ? '<div>' + doors + '</div>' : '') +
+    '</div>';
+  }).join('');
+
+  $('diagList').querySelectorAll('.diag-door').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await copyText(btn.dataset.door);
+      toast('门牌已复制：' + btn.dataset.door, 'ok');
+    });
+  });
+}
+
+async function loadDiagnose() {
+  $('diagList').innerHTML = '<div class="as-empty">正在扫描最新会话…</div>';
+  try {
+    S.diagData = await apiGet('/api/diagnose?limit=60');
+    S.diagKind = 'all';
+    renderDiagnose();
+  } catch (e) {
+    $('diagList').innerHTML = '<div class="as-empty">诊断拉取失败：' + escapeHtml(e.message) + '</div>';
+  }
+}
+
+/* ── 数据拉取 ── */
+async function loadAll(fresh = false) {
+  const q = fresh ? '?fresh=1' : '';
+  const [st, yt, og, rs, cp] = await Promise.all([
+    apiGet('/api/status').catch(() => null),
+    apiGet('/api/yantai').catch(() => null),
+    apiGet('/api/organs' + q).catch(() => null),
+    apiGet('/api/resources').catch(() => null),
+    apiGet('/api/capabilities').catch(() => null),
+  ]);
+  if (st) { S.status = st; renderStatus(); }
+  if (yt) { S.yantai = yt; renderYantai(); }
+  if (og) { S.organs = og; renderOrgans(); }
+  if (rs) S.resources = rs;
+  if (cp) S.capabilities = cp;
+  renderResourcesAndCaps();
+}
+
+/* ── 绑定与路由 ── */
+document.querySelectorAll('#vitalTabs .as-tab').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab, true));
+});
+window.addEventListener('hashchange', () => {
+  const h = location.hash.replace(/^#/, '');
+  if (VALID_TABS.has(h)) switchTab(h, false);
+});
+$('btnOpenDiag').addEventListener('click', openDiagDrawer);
+$('btnDiagClose').addEventListener('click', closeDiagDrawer);
+$('drawerMask').addEventListener('click', closeDiagDrawer);
+$('btnDiagReload').addEventListener('click', loadDiagnose);
+$('btnRefreshAll').addEventListener('click', async () => {
+  await loadAll(true);
+  toast('生命体征已刷新', 'ok');
+});
+$('btnForceOrgans').addEventListener('click', async () => {
+  try {
+    S.organs = await apiGet('/api/organs?fresh=1');
+    renderOrgans();
+    toast('器官快照已重算', 'ok');
+  } catch (e) {
+    toast('刷新失败：' + e.message, 'bad');
+  }
+});
+
+const initHash = location.hash.replace(/^#/, '');
+if (VALID_TABS.has(initHash)) switchTab(initHash, false);
+
+loadAll(false);
+createPoller(() => loadAll(false), 20000, { immediate: false }).start();
+</script>
+</body>
+</html>

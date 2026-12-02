@@ -13,6 +13,8 @@
 //       GET  http://127.0.0.1:<port>/mcp   （返回服务信息）
 
 import http from 'node:http';
+import nodePath from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { TOOLS, callTool, SERVER_INFO, closeStore, closeEchoReaders, setStoreMode } from './mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection, MANIFEST_ID } from '../security/write-manifest.mjs';
 
@@ -122,9 +124,82 @@ export async function handleRpc(msg) {
 }
 
 // 独立启动
-if (import.meta.url === 'file:///' + process.argv[1].replace(/\\/g, '/')) {
+// ★ 2026-12-02 复核补（PR #37 M3，保持完整全工具暴露，不引入 mode=memory 过滤）：
+//   1. 独立监听（默认 7311）没有令牌，必须校验 Host 与 Origin 防止浏览器 DNS 重绑定/简单请求绕过；
+//      优先加载 ../web/host-guard.mjs（与 core 共享同一白名单实现），若该模块尚未就绪则用内置回环兜底。
+//   2. 入口路径判断改用 fileURLToPath(import.meta.url) + path.resolve，修复含空格/中文路径不启动问题。
+async function loadHostGuard() {
+  try {
+    const mod = await import('../web/host-guard.mjs');
+    if (mod && typeof mod.hostAllowed === 'function' && typeof mod.originAllowed === 'function') {
+      return mod;
+    }
+  } catch { /* fallback below */ }
+  const isLoopback = (h) => h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) || h === '::ffff:127.0.0.1';
+  const parseHost = (val) => {
+    const v = String(val || '').trim();
+    if (!v || /[\s/\\@?#]/.test(v)) return null;
+    let host, port = null;
+    if (v.startsWith('[')) {
+      const end = v.indexOf(']');
+      if (end < 0) return null;
+      host = v.slice(1, end);
+      const rest = v.slice(end + 1);
+      if (rest) { if (!/^:\d{1,5}$/.test(rest)) return null; port = Number(rest.slice(1)); }
+    } else {
+      const parts = v.split(':');
+      if (parts.length > 2) return null;
+      host = parts[0];
+      if (parts.length === 2) { if (!/^\d{1,5}$/.test(parts[1])) return null; port = Number(parts[1]); }
+    }
+    host = host.toLowerCase().replace(/%.*$/, '').replace(/\.$/, '');
+    if (!host || (port !== null && (port < 1 || port > 65535))) return null;
+    return { host, port };
+  };
+  const hostAllowed = (hostHeader, { port } = {}) => {
+    if (hostHeader === undefined || hostHeader === null || hostHeader === '') return true;
+    const h = parseHost(Array.isArray(hostHeader) ? hostHeader[0] : hostHeader);
+    if (!h) return false;
+    if ((h.port === null ? 80 : h.port) !== Number(port)) return false;
+    return isLoopback(h.host);
+  };
+  const originAllowed = (origin, opts) => {
+    if (origin === undefined || origin === null || origin === '') return true;
+    let u;
+    try { u = new URL(String(Array.isArray(origin) ? origin[0] : origin)); } catch { return false; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    return hostAllowed(u.host, opts);
+  };
+  const rejectHost = (res) => {
+    const body = JSON.stringify({ ok: false, error: 'HOST_NOT_ALLOWED', hint: '只接受用本机地址访问（防 DNS 重绑定）。' });
+    try {
+      res.writeHead(421, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+      res.end(body);
+    } catch {}
+    return true;
+  };
+  return { hostAllowed, originAllowed, rejectHost };
+}
+
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    const norm = (p) => { const r = nodePath.resolve(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
+    return norm(process.argv[1]) === norm(fileURLToPath(import.meta.url));
+  } catch { return false; }
+})();
+
+if (isDirectRun) {
   const port = Number(process.env.AGENT_SOUL_MCP_PORT) || 7311;
+  const { hostAllowed, originAllowed, rejectHost } = await loadHostGuard();
   const srv = http.createServer(async (req, res) => {
+    const go = { port: (srv.address() || {}).port || port, includeLan: false, extra: [] };
+    if (!hostAllowed(req.headers.host, go)) { rejectHost(res); return; }
+    if (req.headers.origin && !originAllowed(req.headers.origin, go)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: '只接受本机客户端（不接受网页发来的请求）' } }));
+      return;
+    }
     const handled = await createMcpHttpHandler()(req, res);
     if (!handled) { res.writeHead(404); res.end('not found'); }
   });

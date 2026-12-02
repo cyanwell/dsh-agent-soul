@@ -351,6 +351,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
       offs.push(agent.ctx.systemPrompt.context({
         name: 'aurabot-context',
         order: 905,
+        sessionId: sid,
         text: () => {
           const parts = []
           for (const p of contextProviders || []) {
@@ -630,7 +631,7 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     if (inGroup && items.length > 3) items = items.slice(0, 3)
     // 按概率补一张表情（群里已经有两条以上就不补了）
     if (cfg.stickers.enabled && !items.some((i) => i.kind === 'sticker') && !(inGroup && items.length >= 2) && Math.random() < cfg.stickers.autoChance * mood().sticker) {
-      const pick = stickers.pickForReply(texts.map((t) => t.value).join(' '))
+      const pick = stickers.pickForReply(texts.map((t) => t.value).join(' '), { randomFallback: Boolean(cfg.stickers.randomFallback) })
       if (pick) items.push({ kind: 'sticker', value: pick })
     }
     if (hooks?.items) {
@@ -879,10 +880,17 @@ export function createHub({ dsh, getConfig, log, onebot, stickers, tts, buildToo
     }
 
     const allowed = checkAllowed(cfg, msg)
-    // 偷表情：只从白名单里的会话偷
+    // 偷表情：默认只收主人发的（stickers.collectFrom = 'owner'），不再把白名单群里所有群友的表情都收进图库
     if (allowed.allowed && msg.stickers.length && cfg.stickers.collect) {
       const okSrc = msg.kind === 'group' ? cfg.stickers.fromGroups : cfg.stickers.fromPrivate
-      if (okSrc) for (const s of msg.stickers) stickers.collect(s, msg.chatId).then((r) => { if (!r.ok) log.debug('没收这张表情：', r.reason) }).catch(() => {})
+      const collectFrom = String(cfg.stickers.collectFrom || 'owner').toLowerCase()
+      const ownerSent = isOwner(cfg, msg.userId)
+      const okSender = collectFrom === 'all' || collectFrom === 'whitelist' ? true : ownerSent
+      if (okSrc && okSender) {
+        for (const s of msg.stickers) stickers.collect(s, msg.chatId).then((r) => { if (!r.ok) log.debug('没收这张表情：', r.reason) }).catch(() => {})
+      } else if (okSrc && !okSender) {
+        log.debug('不收藏这张表情：发送者不是主人（只收主人自己发的，collectFrom=' + collectFrom + '）')
+      }
     }
     if (!allowed.allowed) {
       bump('policyDenied')

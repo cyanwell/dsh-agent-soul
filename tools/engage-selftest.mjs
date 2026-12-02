@@ -37,6 +37,16 @@ const ok = (name, cond, extra) => { if (cond) { pass++; return } fail++; console
 
   const v = e.view()
   ok('view 有 counters', v.replies >= 3 && v.interjects === 1, v)
+
+  // clear() 必须同步清理全部时间追踪 Map 与戳一戳/说话人记录
+  e.notePoker('g1', '123456')
+  e.noteSpeaker('g1', '654321')
+  e.joinTopic('g1')
+  e.clear()
+  const clearedG1 = e.stateOf('g1')
+  const clearedG2 = e.stateOf('g2')
+  ok('clear 清空 interjectTimes 与 botReplyTimes', clearedG1.interjectTimes.length === 0 && clearedG1.botReplyTimes.length === 0 && clearedG2.botReplyTimes.length === 0, { clearedG1, clearedG2 })
+  ok('clear 清空 engagedUntil 与 pokeTarget', clearedG1.engagedUntil === 0 && e.pokeTarget('g1') === '', { engagedUntil: clearedG1.engagedUntil, pokeTarget: e.pokeTarget('g1') })
 }
 
 // ---------- 二、decide 的开关 ----------
@@ -164,10 +174,10 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
   e.noteSpeaker('90000001', SPEAKER)
   ok('有戳过的人时优先戳他', e.pokeTarget('90000001') === String(POKER), '期望 ' + POKER + '，实际 ' + e.pokeTarget('90000001'))
   // 没戳过的群 → 退到最后说话的人
-  e.noteSpeaker('910808035', 888888)
-  ok('没戳过的群退到说话的人', e.pokeTarget('910808035') === '888888', e.pokeTarget('910808035'))
+  e.noteSpeaker('90000002', 888888)
+  ok('没戳过的群退到说话的人', e.pokeTarget('90000002') === '888888', e.pokeTarget('90000002'))
   // 两样都没有 → 空（不在猜）
-  ok('都没有时返回空', e.pokeTarget('1131366732') === '', JSON.stringify(e.pokeTarget('1131366732')))
+  ok('都没有时返回空', e.pokeTarget('90000003') === '', JSON.stringify(e.pokeTarget('90000003')))
   // 非法 QQ 号不算
   ok('非法 QQ 号不记', e.notePokeNotice({ ...base, user_id: 'abc', target_id: SELF }) === '', null)
 }

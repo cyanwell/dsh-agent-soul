@@ -20,9 +20,23 @@
 //   在旧路径上恰好三次就判 stuck —— 失败时也在推进，于是「叫不醒」被记成「叫过了」。
 //   保留待办 + 退避，才让「没投成」在台账里仍是待办。
 
-import { autonomousPrompt, PHASE } from './autonomy.mjs';
+import {
+  autonomousPrompt,
+  PHASE,
+  HOST_MUTATION_POLICY,
+  FORBIDDEN_AUTONOMOUS_HOST_ACTIONS,
+  createHostPatchProposal,
+  guardHostMutationAction,
+} from './autonomy.mjs';
 import { buildWakeText } from './waker.mjs';
 import { judgeFollowupReceipt } from './guard.mjs';
+
+export {
+  HOST_MUTATION_POLICY,
+  FORBIDDEN_AUTONOMOUS_HOST_ACTIONS,
+  createHostPatchProposal,
+  guardHostMutationAction,
+};
 
 /**
  * 从控制通道快照里挑「目标会话最后一次被宿主上报」的时刻。
@@ -184,11 +198,78 @@ export function createHostAutonomy(opts) {
       key: extra && extra.key,
     });
     log('自主投递失败 [' + stage + ']：' + reason + '（退避 ' + Math.round((retry.nextAt - now) / 1000) + 's）');
+    const hostAnomalyStages = new Set(['no-host', 'timeout', 'transport-error', 'stub']);
+    const patchProposal = hostAnomalyStages.has(stage)
+      ? createHostPatchProposal({
+        host: (extra && extra.host) || 'external-host',
+        anomaly: 'autonomy-host-' + stage,
+        reason: '自主投递阶段检测到外部宿主异常（' + stage + '）：' + String(reason || '').slice(0, 200),
+        suggestedChanges: [{ summary: '只读诊断：请人工核查外部宿主进程、bridge 连接状态与能力声明；soul 禁止自动修改宿主代码或自动重启宿主' }],
+        riskLevel: stage === 'stub' ? 'medium' : 'high',
+        diagnostics: { stage, target: (extra && extra.target) || null, fails: retry.fails },
+        now,
+      })
+      : null;
     return {
       acted: false, ok: false, delivered: false,
       phase: PHASE.AUTONOMOUS, stage,
       reason: String(reason || '').slice(0, 300),
+      hostMutationPolicy: HOST_MUTATION_POLICY,
+      ...(patchProposal ? { patchProposal } : {}),
       retry: snapshotRetry(),
+    };
+  }
+
+  /**
+   * 外部宿主异常只读诊断提案入口：绝不修改宿主文件、绝不重启宿主进程。
+   */
+  function proposeHostRepair(anomalyInfo = {}) {
+    return createHostPatchProposal({
+      ...anomalyInfo,
+      now: clock(),
+    });
+  }
+
+  /**
+   * 外部宿主变更/重启请求守卫：无人值守状态下对外部宿主写源码/改插件/重启进程一律硬拦截并记录审计。
+   */
+  function requestHostMutation(actionSpec = {}) {
+    const now = clock();
+    const policy = (autonomy && autonomy.config && autonomy.config.hostMutationPolicy) || HOST_MUTATION_POLICY;
+    const verdict = guardHostMutationAction({ ...actionSpec, autonomous: actionSpec.autonomous !== false }, { policy });
+    if (!verdict.allowed) {
+      if (autonomy && typeof autonomy.recordAttempt === 'function') {
+        autonomy.recordAttempt({
+          at: now,
+          outcome: 'blocked',
+          stage: 'host-mutation-forbidden',
+          reason: verdict.reason,
+          host: actionSpec.host || null,
+          target: actionSpec.action || null,
+          kind: 'host-safety-guard',
+        });
+      }
+      log('跨宿主红线拦截 [' + String(actionSpec.action || 'host-mutation') + ']：' + verdict.reason);
+      return {
+        ok: false,
+        acted: false,
+        blocked: true,
+        code: verdict.code,
+        policy: verdict.policy,
+        reason: verdict.reason,
+        requiresHumanApproval: true,
+        patchProposal: verdict.patchProposal,
+      };
+    }
+    return {
+      ok: true,
+      acted: false,
+      blocked: false,
+      code: verdict.code,
+      policy: verdict.policy,
+      executedBySoul: false,
+      requiresHumanApproval: verdict.requiresHumanApproval,
+      patchProposal: verdict.patchProposal,
     };
   }
 
@@ -294,5 +375,12 @@ export function createHostAutonomy(opts) {
     };
   }
 
-  return { tick, retry, state: snapshotRetry };
+  return {
+    tick,
+    retry,
+    state: snapshotRetry,
+    hostMutationPolicy: HOST_MUTATION_POLICY,
+    proposeHostRepair,
+    requestHostMutation,
+  };
 }
