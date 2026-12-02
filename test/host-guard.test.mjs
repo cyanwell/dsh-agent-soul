@@ -36,6 +36,18 @@ test('hostAllowed: LAN names only when includeLan; extras always', () => {
   assert.equal(hostAllowed('phone.example:8898', { port: 8898, extra: [] }), false);
 });
 
+test('allowedHosts works behind a reverse proxy / tunnel: no port check unless the entry names one', () => {
+  const o = { port: 8898, extra: ['phone.example', 'soul.example:8443'] };
+  assert.ok(hostAllowed('phone.example', o), '代理保留原 Host、不带端口');
+  assert.ok(hostAllowed('phone.example:443', o));
+  assert.ok(hostAllowed('soul.example:8443', o));
+  assert.equal(hostAllowed('soul.example:9000', o), false, '条目写了端口就只认那个端口');
+  assert.equal(hostAllowed('soul.example', o), false, '写了 8443 的条目不认默认端口');
+  assert.ok(hostAllowed('soul.example', { port: 8898, extra: ['soul.example:443'] }), 'Host 不带端口时认 80 / 443 的条目');
+  assert.ok(originAllowed('https://phone.example', o), '经代理时浏览器的 Origin 是对外的名字');
+  assert.equal(originAllowed('https://evil.example', o), false);
+});
+
 test('originAllowed: absent is fine; present must be an allowed local origin', () => {
   const o = { port: 7310 };
   assert.ok(originAllowed(undefined, o));

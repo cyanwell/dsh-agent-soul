@@ -52,6 +52,7 @@ code{color:var(--amber)}
     <p style="margin-top:10px"><button id="revoke" class="danger" type="button">撤销全部设备</button></p>
     <p class="muted">撤销后这些手机要重新配对。设备凭证只以哈希存在 <code>&lt;数据目录&gt;/chat-devices.json</code>，配置文件里没有任何秘密。</p>
   </section>
+  <p id="warn" style="color:var(--clay)"></p>
   <p id="err"></p>
 </main>
 <script>
@@ -83,6 +84,11 @@ code{color:var(--amber)}
       e.appendChild(b); d.appendChild(e);
     });
     if (!(s.devices || []).length) d.appendChild(li('（没有）'));
+    // 第二轮复核补：码被猜作废、设备文件读不出时要看得到（不然只会看到「手机配不上 / 掉线了」）
+    var warn = [];
+    if (s.lastBurnedAt) warn.push('上一个配对码因为猜错次数过多已作废（' + String(s.lastBurnedAt).slice(0, 16).replace('T', ' ') + '）—— 有人在试；重新生成即可。');
+    if (s.loadError) warn.push(s.loadError);
+    $('warn').textContent = warn.join(' ');
     $('gen').disabled = !s.started || s.auth === 'off';
     $('revoke').disabled = !s.started || s.auth === 'off' || !(s.devices || []).length;
   }

@@ -63,13 +63,18 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
 **残余风险，要知道**：手机通道是**明文 HTTP**。在不可信的 Wi-Fi（公司 / 宿舍 / 咖啡店）上，
 设备凭证可能被同网段的人嗅探后重放。只在自己信得过的局域网里用；不放心就随时撤销。
 真要跨网络用，是绑回 127.0.0.1，前面放反向代理 / 隧道做 TLS（代理的域名写进 `chat.allowedHosts`）。
+经代理时，所有请求的来源地址都是代理自己：「同一来源最多试 5 次」会变成所有人共用这 5 次。
+
+**另一个残余风险**：局域网里的人可以换几个源地址、各猜 5 次，把当前配对码凑满 30 次作废 ——
+猜不中，但能让你配不上。配对页会显示「上一个配对码因为猜错次数过多已作废」，重新生成即可。
 
 另外两道：
 
 - **CSRF 的 Origin 校验**：别的网页可以让你的浏览器往这里 POST（form 提交不需要同源，只是读不到响应）。
-  `/api/send` 能叫醒 agent，是「动」不是「读」，所以 Origin 存在且不同源 → 403。
+  `/api/send` 能叫醒 agent，是「动」不是「读」，所以 Origin 存在且不是允许的地址 → 403
+  （允许的地址与下面的 Host 白名单同一套：本机地址，加上 `chat.allowedHosts` 里的名字）。
 - **Host 头白名单**（`src/web/host-guard.mjs`，防 DNS 重绑定）：只认回环名字、本机网卡地址与主机名，
-  其余一律 421。反向代理 / 隧道的名字写进 `chat.allowedHosts`。
+  其余一律 421。反向代理 / 隧道的名字写进 `chat.allowedHosts`：写名字即可（不校验端口），写成 `name:port` 则只认那个端口。
 
 ## 路由
 
@@ -115,23 +120,12 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
 - 从中间开始读时**知道头部被截了**（返回 `truncatedHead: true`，页面上能看出"还有更早的"）
 - 第一行可能是半截的 —— 丢掉它，不静默假装完整
 
-## 怎么接进主进程
+## 主进程里怎么起的
 
-这一版**没有改 `src/index.mjs`**（那不在这次的写域里）。要接上，加两处：
-
-```js
-// src/index.mjs 顶部
-import { startMobileChat } from './chat/mobile.mjs';
-
-// createServer(...) 之后
-const chat = await startMobileChat({ store, loop, config, log: (m) => console.log('[chat] ' + m) })
-  .catch((e) => ({ started: false, reason: e.message }));
-if (chat.started) console.log('[chat] 手机 http://' + chat.urls[0]);
-else console.log('[chat] 没起：' + chat.reason);
-```
-
-**注意**：接上之后 `node src/index.mjs` 就会把对话暴露到局域网（默认 `chat.enabled = true`，沿用老版"装上就活"）。
-不想要就设 `AGENT_SOUL_CHAT=off`。
+core 已经在启动时调用 `startMobileChat()`（`src/core-entry.mjs`，监听起来之后）—— 不用再手动接线。
+源码里的默认值是 `chat.enabled = true`（沿用老版「装上就活」），但**安装包附带的 `config.json`（`config.release.json`）
+写的是 `"chat": { "enabled": false }`**：装好之后默认不开，要用就在「设置 → 功能模块 → 手机通道」打开并重启。
+精简模式（`mode: "memory"`）下一律关闭。
 
 ## 单独起
 
@@ -144,14 +138,14 @@ AGENT_SOUL_CHAT=off node src/chat/mobile.mjs    # 不起
 ★ 主进程如果在跑、两边又写同一个会话，会出现帧序交错（`store` 的 stamp 检测只能发现"变了"，不能仲裁"谁先"）。
 **要么接进主进程，要么单独起，别两个都写同一会话。**
 
-## 配置项（★ 设置面板里看不见）
+## 配置项
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `chat.enabled` | `true` | 关掉整个通道 |
+| `chat.enabled` | `true`（安装包的 config.json 里是 `false`） | 开 / 关整个通道；设置页「功能模块」里有这一项 |
 | `chat.host` | `0.0.0.0` | ★ 这个默认值就是整个模块的目的 |
 | `chat.auth` | `"pairing"` | `"off"` 只允许绑回环地址；环境变量 `AGENT_SOUL_CHAT_AUTH` |
-| `chat.allowedHosts` | `[]` | 额外允许的 Host 名（反向代理 / 隧道）；本机地址不用写 |
+| `chat.allowedHosts` | `[]` | 额外允许的 Host 名（反向代理 / 隧道；不校验端口，写 `name:port` 则只认那个端口）；本机地址不用写 |
 | `chat.port` | `8898` | 老插件用的也是这个，两个同时对会 EADDRINUSE |
 | `chat.session` | `null` | 留空 = 用最近说过话的那个会话 |
 | `chat.recentLimit` | `40` | 一次回多少条 |
@@ -159,9 +153,9 @@ AGENT_SOUL_CHAT=off node src/chat/mobile.mjs    # 不起
 | `chat.maxBodyBytes` | `65536` | 请求体上限，超了 413 |
 | `chat.tailBytes` | `524288` | 只读 frames.jsonl 的尾部这么多字节 |
 
-**这十项在 `/settings` 页面里看不见** —— `CFG_GROUPS`（`src/web/server.mjs`）里没有登记 chat 组，
-而那个文件不在本次写域。默认值写在 `src/chat/mobile.mjs` 的 `CHAT_DEFAULTS` 里；
-`config.json` 里手写 `chat` 组会正常生效（`loadConfig` 是 deepMerge，未知键原样保留）。
+设置页（`/settings` 的「功能模块」一组）只登记了 `chat.enabled`；其余几项在设置页里看不见。
+默认值写在 `src/chat/mobile.mjs` 的 `CHAT_DEFAULTS` 里；`config.json` 里手写 `chat` 组会正常生效
+（`loadConfig` 是 deepMerge，未知键原样保留）。
 
 ## ★ Windows 上的一个真坑：两个进程能绑同一个端口号
 

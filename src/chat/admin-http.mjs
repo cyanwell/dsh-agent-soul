@@ -42,6 +42,8 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
       urls,
       devices: v.devices,
       pendingCode: v.pendingCode,
+      lastBurnedAt: v.lastBurnedAt || null,
+      ...(v.loadError ? { loadError: v.loadError } : {}),
     });
   }
 
@@ -54,8 +56,11 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
     return send(res, 200, { ok: true, ...c, urls });
   }
   if (p === '/api/chat/revoke') {
-    let id = '';
-    try { id = String(new URL(req.url || '/', 'http://localhost').searchParams.get('id') || '').trim(); } catch {}
+    let params = null;
+    try { params = new URL(req.url || '/', 'http://localhost').searchParams; } catch {}
+    const id = params ? String(params.get('id') || '').trim() : '';
+    // ★ 第二轮复核修：带了 id 参数但是空的（脚本拼 ?id=$id 时变量没取到）以前会落到「撤销全部」—— 现在是 400
+    if (params && params.has('id') && !id) return send(res, 400, { ok: false, error: 'EMPTY_ID', hint: '要撤销全部设备就不要带 id 参数' });
     try {
       if (id) {
         return pairing.revoke(id)

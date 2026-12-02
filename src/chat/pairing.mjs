@@ -43,11 +43,17 @@ function sleepSync(ms) {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch {}
 }
 
-/** 设备名只留可见字符：控制字符、零宽字符与双向覆盖符（RLO 之类）一律换成空格。 */
+/**
+ * 设备名只留可见字符：控制字符（Cc）、格式字符（Cf：零宽、双向覆盖 / 隔离符、软连字符、Tag 字符 …）、
+ * 行 / 段分隔符，以及 Unicode 标成「默认可忽略」的字符（U+034F、U+3164 一类看不见的填充字）一律换成空格。
+ * 按码点截断（不会截出半个 emoji）。
+ * ★ 第二轮复核修：以前是手列的几段区间，漏了 U+061C、U+180E、U+00AD、U+034F、U+FFF9–FFFB、Tag 字符、U+3164。
+ */
 export function cleanLabel(label) {
-  return String(label || '')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, ' ')
-    .replace(/\s+/g, ' ').trim().slice(0, 60) || '手机';
+  const s = String(label || '')
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu, ' ')
+    .replace(/\s+/g, ' ').trim();
+  return Array.from(s).slice(0, 60).join('').trim() || '手机';
 }
 
 /**
@@ -79,12 +85,33 @@ export function chatCookieHeader(token, maxAgeSec = 365 * 24 * 3600) {
 export function createChatPairing({ dataDir, now = () => Date.now(), log = () => {}, fsImpl = fs } = {}) {
   if (!dataDir) throw new Error('createChatPairing: dataDir required (devices file lives there)');
   const file = path.join(dataDir, 'chat-devices.json');
+  // ★ 第二轮复核修：读不出（被杀毒 / 备份软件占用、权限）≠ 没有设备。以前一律当成「零台设备」且不吭声，
+  //   之后再配对一台就把文件覆盖掉 —— 已配对的手机永久失效（实测）。
+  //   现在：文件不存在才是「还没配对过」；别的读错误重试 3 次，仍失败就记下 loadError：
+  //   这期间谁都不认（fail-closed），**也不写盘**（不覆盖读不出来的那份），之后用到时再试着读（最多每 5 秒一次）。
+  let loadError = null;
+  let lastRetryAt = 0;
   let devices = load();
   let pending = null;   // { code, expiresAt, perIp: Map<ip, n>, total }
+  let lastBurnedAt = null;
 
   function load() {
-    let text;
-    try { text = fsImpl.readFileSync(file, 'utf8'); } catch { return []; }   // 没有文件 = 还没配对过
+    let text = null;
+    let lastErr = null;
+    for (let i = 0; i < 3; i++) {
+      try { text = fsImpl.readFileSync(file, 'utf8'); lastErr = null; break; }
+      catch (e) {
+        if (e && e.code === 'ENOENT') { loadError = null; return []; }   // 没有文件 = 还没配对过
+        lastErr = e;
+        sleepSync(50);
+      }
+    }
+    if (lastErr) {
+      loadError = String((lastErr && lastErr.code) || (lastErr && lastErr.message) || lastErr);
+      log('⚠ ' + file + ' 读不出（' + loadError + '）—— 暂时谁都不认、也不改这个文件；稍后会再试');
+      return [];
+    }
+    loadError = null;
     try {
       const j = JSON.parse(text.replace(/^\ufeff/, ''));
       return Array.isArray(j && j.devices) ? j.devices.filter((d) => d && typeof d.hash === 'string' && d.hash.length === 64) : [];
@@ -94,8 +121,23 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
       return [];
     }
   }
-  /** 写盘；失败抛错（调用方据此不改内存）。 */
-  function save(next) {
+  /** 上次读失败时，隔一会儿再读一次（最多每 5 秒一次）。 */
+  function retryLoad() {
+    if (!loadError) return;
+    const t = now();
+    if (t - lastRetryAt < 5000) return;
+    lastRetryAt = t;
+    devices = load();
+  }
+  /** 写盘；失败抛错（调用方据此不改内存）。读不出旧文件时不写（免得覆盖）—— 撤销全部（force）除外。 */
+  function save(next, { force = false } = {}) {
+    if (loadError && !force) {
+      lastRetryAt = 0;
+      retryLoad();
+      if (loadError) throw Object.assign(new Error('设备文件读不出来（' + loadError + '），先不写 —— 免得覆盖已配对的设备'), { code: 'PERSIST_FAILED' });
+      // 读回来了：在读回来的那份上重做这次改动（调用方传进来的 next 是基于「零台设备」算的）
+      throw Object.assign(new Error('设备文件刚刚恢复可读，请重试一次'), { code: 'PERSIST_FAILED' });
+    }
     fsImpl.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = file + '.tmp-' + process.pid;
     try {
@@ -125,6 +167,7 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
    * 失败一律返回 PAIR_FAILED（不暴露原因）；写盘失败抛 PERSIST_FAILED。
    */
   function redeem(code, label, { remote = 'unknown' } = {}) {
+    retryLoad();
     if (!pending) return PAIR_FAILED;
     if (now() > pending.expiresAt) { pending = null; return PAIR_FAILED; }
     const tried = pending.perIp.get(remote) || 0;
@@ -132,7 +175,13 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
     if (!safeEq(String(code || '').trim(), pending.code)) {
       pending.perIp.set(remote, tried + 1);
       pending.total += 1;
-      if (pending.total >= PAIR_MAX_ATTEMPTS_TOTAL) { pending = null; log('配对码猜错次数过多，已作废'); }
+      if (pending.total >= PAIR_MAX_ATTEMPTS_TOTAL) {
+        // ★ 残余风险（写在 README）：局域网里的人换几个源地址，各猜 5 次就能把码猜作废 —— 主人得重新生成。
+        //   电脑端配对页会显示「上一个配对码因猜错过多被作废」（lastBurnedAt），至少知道发生了什么。
+        pending = null;
+        lastBurnedAt = new Date(now()).toISOString();
+        log('配对码猜错次数过多，已作废');
+      }
       return PAIR_FAILED;
     }
     const token = crypto.randomBytes(24).toString('base64url');
@@ -152,6 +201,7 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
 
   /** 校验候选凭证（单个或数组）；任一有效返回设备（并在内存里记最近出现时间）。 */
   function verify(tokens) {
+    retryLoad();
     const list = Array.isArray(tokens) ? tokens : [tokens];
     for (const t of list) {
       if (!t) continue;
@@ -164,7 +214,8 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
 
   function revokeAll() {
     const n = devices.length;
-    save([]);
+    save([], { force: true });   // 目标就是「一台都不留」：旧文件读不出时也照写
+    loadError = null;
     devices = [];
     pending = null;
     log('已撤销全部手机配对（' + n + ' 台）');
@@ -173,6 +224,7 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
 
   /** 撤销一台；返回是否找到。 */
   function revoke(id) {
+    retryLoad();
     const next = devices.filter((d) => d.id !== String(id || ''));
     if (next.length === devices.length) return false;
     save(next);
@@ -182,11 +234,14 @@ export function createChatPairing({ dataDir, now = () => Date.now(), log = () =>
   }
 
   function view() {
+    retryLoad();
     return {
       devices: devices.map(publicDevice),
       pendingCode: pending && now() <= pending.expiresAt
         ? { expiresAt: new Date(pending.expiresAt).toISOString(), attemptsLeft: PAIR_MAX_ATTEMPTS_TOTAL - pending.total }
         : null,
+      lastBurnedAt,
+      ...(loadError ? { loadError: '设备文件读不出（' + loadError + '）：暂时谁都不认，稍后会自动再读' } : {}),
     };
   }
 

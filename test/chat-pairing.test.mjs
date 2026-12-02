@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   createChatPairing, presentedChatToken, presentedChatTokens, chatCookieHeader, cleanLabel,
   PAIR_MAX_ATTEMPTS_PER_IP, PAIR_MAX_ATTEMPTS_TOTAL, PAIR_CODE_TTL_MS,
@@ -14,6 +16,7 @@ import { needsAuth } from '../src/web/auth.mjs';
 import { classifyHttp } from '../src/security/write-manifest.mjs';
 
 function tmp() { return fs.mkdtempSync(path.join(os.tmpdir(), 'as-pair-')); }
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const wrongOf = (code) => (code === '000000' ? '000001' : '000000');
 
 test('pairing code is 6 digits, single use, and the device token is stored only as a hash', () => {
@@ -246,6 +249,112 @@ function rawHttp(port, text) {
     s.setTimeout(3000, () => { s.destroy(); resolve(buf); });
   });
 }
+
+test('an unreadable devices file is not treated as "no devices" and is never overwritten while unreadable', () => {
+  const dir = tmp();
+  try {
+    let t = 1_000_000;
+    const good = createChatPairing({ dataDir: dir });
+    const a = good.redeem(good.newCode().code, 'a');
+    const before = fs.readFileSync(path.join(dir, 'chat-devices.json'), 'utf8');
+    let busy = true;
+    const busyFs = { ...fs, readFileSync(p, o) { if (busy && String(p).endsWith('chat-devices.json')) { const e = new Error('EBUSY: simulated'); e.code = 'EBUSY'; throw e; } return fs.readFileSync(p, o); } };
+    const logs = [];
+    const p = createChatPairing({ dataDir: dir, fsImpl: busyFs, now: () => t, log: (m) => logs.push(m) });
+    assert.ok(logs.some((m) => m.includes('读不出')), '要说出来');
+    assert.equal(p.verify(a.token), null, '读不出时谁都不认（fail-closed）');
+    assert.ok(p.view().loadError);
+    assert.throws(() => p.redeem(p.newCode().code, 'b'), (e) => e.code === 'PERSIST_FAILED');
+    assert.equal(fs.readFileSync(path.join(dir, 'chat-devices.json'), 'utf8'), before, '读不出的那份没有被覆盖');
+    busy = false;
+    t += 6000;
+    assert.ok(p.verify(a.token), '文件恢复可读后自己读回来，不用重启');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a code burned by too many wrong guesses is reported to the desktop page', () => {
+  const dir = tmp();
+  try {
+    const p = createChatPairing({ dataDir: dir });
+    const { code } = p.newCode();
+    assert.equal(p.view().lastBurnedAt, null);
+    for (let i = 0; i < PAIR_MAX_ATTEMPTS_TOTAL; i++) p.redeem(wrongOf(code), 'x', { remote: '10.9.0.' + i });
+    assert.ok(p.view().lastBurnedAt);
+    const res = fakeRes();
+    handleChatAdmin({ method: 'GET', url: '/api/chat/status' }, res, '/api/chat/status', { mobileChat: { started: true, pairing: p }, config: {} });
+    assert.ok(res.body.lastBurnedAt);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('revoke with an empty id parameter is a 400, not "revoke everything"', () => {
+  const dir = tmp();
+  try {
+    const p = createChatPairing({ dataDir: dir });
+    const a = p.redeem(p.newCode().code, 'a');
+    for (const url of ['/api/chat/revoke?id=', '/api/chat/revoke?id=%20%20']) {
+      const res = fakeRes();
+      handleChatAdmin({ method: 'POST', url }, res, '/api/chat/revoke', { mobileChat: { started: true, pairing: p }, config: {} });
+      assert.equal(res.code, 400, url);
+    }
+    assert.ok(p.verify(a.token), '设备还在');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('device labels: every invisible / format character goes, truncation keeps whole characters', () => {
+  const inv = [0x061c, 0x180e, 0x00ad, 0x034f, 0xfff9, 0x3164, 0x202e, 0x2066].map((c) => String.fromCharCode(c)).join('');
+  assert.equal(cleanLabel('a' + inv + 'b' + String.fromCodePoint(0xe0041) + 'c'), 'a b c');
+  const long = 'x'.repeat(59) + String.fromCodePoint(0x1f600) + 'tail';
+  assert.equal(Array.from(cleanLabel(long)).length, 60);
+  assert.ok(cleanLabel(long).endsWith(String.fromCodePoint(0x1f600)), '不截出半个 emoji');
+});
+
+test('mobile server behind a reverse proxy: allowedHosts name passes the Host check and the cross-origin check', async () => {
+  const dir = tmp();
+  const store = { list: () => [], dir: (id) => path.join(dir, String(id)) };
+  const pairing = createChatPairing({ dataDir: dir });
+  const server = createMobileServer({ store, loop: null, config: { chat: { allowedHosts: ['phone.example'] } }, pairing });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  try {
+    const page = await rawHttp(port, 'GET / HTTP/1.1\r\nHost: phone.example\r\nConnection: close\r\n\r\n');
+    assert.match(page, /^HTTP\/1\.1 200/, '代理保留原 Host（不带端口）也要能打开');
+    const code = pairing.newCode().code;
+    const body = JSON.stringify({ code, label: 'proxied' });
+    const pair = await rawHttp(port, 'POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: https://phone.example\r\nContent-Type: application/json\r\nContent-Length: ' + Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
+    assert.match(pair, /^HTTP\/1\.1 200/, '浏览器经代理带的 Origin 是对外名字，不能判成跨源');
+    const evil = await rawHttp(port, 'POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}');
+    assert.match(evil, /^HTTP\/1\.1 403/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone MCP HTTP listener rejects foreign Host and browser Origins', async () => {
+  const dir = tmp();
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'adapters', 'mcp-http.mjs')], {
+    env: { ...process.env, AGENT_SOUL_MCP_PORT: String(port), AGENT_SOUL_HOME: dir, AGENT_SOUL_DATA: path.join(dir, 'data') },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('mcp-http did not start')), 15000);
+      child.stderr.on('data', (b) => { if (String(b).includes('ready')) { clearTimeout(t); resolve(); } });
+      child.on('exit', (c) => { clearTimeout(t); reject(new Error('exited ' + c)); });
+    });
+    const ok = await rawHttp(port, 'GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nConnection: close\r\n\r\n');
+    assert.match(ok, /^HTTP\/1\.1 200/);
+    const rebind = await rawHttp(port, 'GET /mcp HTTP/1.1\r\nHost: rebind.example:' + port + '\r\nConnection: close\r\n\r\n');
+    assert.match(rebind, /^HTTP\/1\.1 421/);
+    const body = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+    const csrf = await rawHttp(port, 'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\nContent-Length: ' + body.length + '\r\nConnection: close\r\n\r\n' + body);
+    assert.match(csrf, /^HTTP\/1\.1 403/);
+  } finally {
+    child.kill();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('mobile server: a malformed or foreign Host is rejected and does not take the process down', async () => {
   const dir = tmp();

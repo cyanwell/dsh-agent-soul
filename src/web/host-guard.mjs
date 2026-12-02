@@ -8,6 +8,8 @@
 //   浏览器一定会带 Host；不带 Host 的只可能是非浏览器客户端（curl / 本机脚本），它们不是这条攻击的载体。
 // ★ 端口也要对：Host 里的端口必须等于真正在听的端口。
 // ★ 反向代理 / 隧道这类合法的外部名字：config.allowedHosts（主服务）或 config.chat.allowedHosts（手机通道）。
+//   写名字即可（不校验端口）；写成 "name:port" 则只认那个端口。
+//   ★ 经代理时，所有请求的来源地址都是代理自己：手机通道「每个来源最多猜 5 次配对码」会变成所有人共用这 5 次。
 import os from 'node:os';
 
 const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '::1']);
@@ -68,10 +70,18 @@ export function hostAllowed(hostHeader, { port, includeLan = false, extra = [] }
   if (hostHeader === undefined || hostHeader === null || hostHeader === '') return true;
   const h = parseHostHeader(Array.isArray(hostHeader) ? hostHeader[0] : hostHeader);
   if (!h) return false;
+  // ★ 第二轮复核修：allowedHosts 里的名字先判、且**不校验端口** —— 反向代理 / 隧道转来的请求，Host 里是对外的名字
+  //   与对外端口（不写 = 80/443），永远不等于本机监听端口；以前先比端口，写进 allowedHosts 也照样 421（实测）。
+  //   条目也可以写成 "name:port"，那就只认这个端口。
+  for (const x of (Array.isArray(extra) ? extra : [])) {
+    const e = parseHostHeader(String(x).trim());
+    if (!e || e.host !== h.host) continue;
+    if (e.port === null || h.port === e.port) return true;
+    // Host 不写端口 = 协议默认端口（http 80 / https 443；只看 Host 分不出是哪个，两个都认）
+    if (h.port === null && (e.port === 80 || e.port === 443)) return true;
+  }
   if ((h.port === null ? 80 : h.port) !== Number(port)) return false;
   if (isLoopbackName(h.host)) return true;
-  const extras = new Set((Array.isArray(extra) ? extra : []).map((x) => String(x).trim().toLowerCase().replace(/\.$/, '')).filter(Boolean));
-  if (extras.has(h.host)) return true;
   return Boolean(includeLan) && localLanNames().has(h.host);
 }
 

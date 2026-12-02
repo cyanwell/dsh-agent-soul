@@ -43,7 +43,7 @@ import { FRAME } from '../session/frame.mjs';
 // ★ 2026-11-10（G2a）：写面判据只有一份 —— 手机通道也问它，不自己判。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
 import { createChatPairing, presentedChatTokens, chatCookieHeader } from './pairing.mjs';
-import { hostAllowed, rejectHost } from '../web/host-guard.mjs';
+import { hostAllowed, originAllowed, rejectHost } from '../web/host-guard.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
@@ -104,7 +104,7 @@ export function chatSettings(config) {
 /** 回环地址？（auth=off 只允许绑这些） */
 export function isLoopbackHost(host) {
   const h = String(host || '').trim().toLowerCase();
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]' || h === '::ffff:127.0.0.1';
 }
 
 /**
@@ -413,11 +413,19 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
     ok: false, error: 'PAIRING_REQUIRED',
     hint: '这台设备还没配对。在电脑上打开 AgentSoul → 设置 → 手机配对，生成 6 位配对码，再在手机上打开本页输入。',
   });
+  // ★ 第二轮复核修：Host 判断按**实际绑上的地址**决定放不放行局域网名字（独立起时 --host 覆盖了配置，
+  //   以前仍按 config.chat.host 判，手机打开全是 421）；跨源判断与 Host 白名单同一套规则 ——
+  //   经反向代理时 Origin 是对外的名字（https://phone.example），以前拿它和原始 Host 字符串硬比，一律 403。
+  const hostOpts = () => {
+    const addr = server.address() || {};
+    return { port: addr.port || S.port, includeLan: !isLoopbackHost(addr.address || S.host), extra: S.allowedHosts };
+  };
   const crossOrigin = (req) => {
     const origin = req.headers.origin;
     if (!origin) return false;
     const host = req.headers.host || '';
-    return origin !== 'http://' + host && origin !== 'https://' + host;
+    if (origin === 'http://' + host || origin === 'https://' + host) return false;
+    return !originAllowed(origin, hostOpts());
   };
   const queue = loop && typeof loop.turn === 'function' ? makeTurnQueue({ store, loop, onError: (m) => log('turn 失败：' + m) }) : null;
   const state = {
@@ -433,10 +441,7 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
   const server = http.createServer(async (req, res) => {
     // ★ 2026-12-02 复核补：Host 先过白名单（防 DNS 重绑定）；URL 用固定 base 解析，且放进 try ——
     //   以前 new URL(req.url, 'http://' + Host) 在 try 之外，Host 里带个空格就是未捕获异常、进程退出。
-    const listenPort = (server.address() || {}).port || S.port;
-    if (!hostAllowed(req.headers.host, { port: listenPort, includeLan: !isLoopbackHost(S.host), extra: S.allowedHosts })) {
-      return rejectHost(res);
-    }
+    if (!hostAllowed(req.headers.host, hostOpts())) return rejectHost(res);
     let url;
     try { url = new URL(req.url || '/', 'http://phone.local'); }
     catch { return json(res, 400, { ok: false, error: 'BAD_URL' }); }
