@@ -360,7 +360,7 @@ check('BACKUP_STALE: a receipt older than 24 hours — or stamped in the future 
 });
 
 // ── ⑫ CLI ─────────────────────────────────────────────────────────────────
-const NODE_BIN = process.env.ECHO_NODE_BIN || '<USER_HOME>/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
+const NODE_BIN = process.env.ECHO_NODE_BIN || process.execPath;
 check('CLI: --production gates are enforced through argv (exit 3), and a full production argv run exits 0', () => {
   assert.equal(fs.existsSync(NODE_BIN), true, 'no usable node binary at ' + NODE_BIN + ' — this is a FAILURE, not a skip');
   const KEEPER = path.join(HERE, 'echo-index-source-snapshot-import.mjs');

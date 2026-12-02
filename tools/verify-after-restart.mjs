@@ -14,8 +14,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const HOME = '<AgentSoulInstallDir>'
-const LOG_DIR = '<DshHome>/home/plugins-data/aurabot/logs'
+const HOME = process.env.AGENT_SOUL_PROD || '.'
+const LOG_DIR = process.env.AURABOT_LOG_DIR || 'logs'
 const LIVE = process.argv.includes('--live')
 
 let pass = 0, fail = 0
@@ -100,7 +100,7 @@ if (!tail) {
 if (LIVE) {
   console.log('=== ⑤ 真跑一次 ===')
   const before = ev && ev.json && ev.json.ingress
-  const cfg = JSON.parse(fs.readFileSync('<OneBotSenderConfigPath>', 'utf8'))
+  const cfg = JSON.parse(fs.readFileSync((process.env.SOUL_TEST_SENDER_CONFIG || 'onebot_sender.json'), 'utf8'))
   const s = cfg.networks.httpServers[0]
   const r = await fetch('http://127.0.0.1:' + s.port + '/send_group_msg', {
     method: 'POST',
@@ -126,16 +126,16 @@ if (LIVE) {
     //   第一次写这段时只看名字排序的最后一个 —— 但网关会被换实例
     //   （一键启动会起新的），而发送记录可能落在旧实例的文件里。
     //   结果就是「网关最近发送 0 条」，看起来像"一条都没发"，其实是读错了文件。
-    const logs = fs.readdirSync('<OneBotGatewayRoot>').filter((f) => f.startsWith('snowluma-run-') && f.endsWith('.log')).sort()
+    const logs = fs.readdirSync((process.env.ONEBOT_GATEWAY_ROOT || '.')).filter((f) => f.startsWith('onebot-run-') && f.endsWith('.log')).sort()
     if (logs.length) {
       // 按修改时间排，取最近的两个（够覆盖一次换实例）
       const byTime = logs
-        .map((n) => ({ n, t: fs.statSync(path.join('<OneBotGatewayRoot>', n)).mtimeMs }))
+        .map((n) => ({ n, t: fs.statSync(path.join((process.env.ONEBOT_GATEWAY_ROOT || '.'), n)).mtimeMs }))
         .sort((a, b) => b.t - a.t)
         .slice(0, 2)
       const lines = []
       for (const x of byTime) {
-        const txt = fs.readFileSync(path.join('<OneBotGatewayRoot>', x.n), 'utf8')
+        const txt = fs.readFileSync(path.join((process.env.ONEBOT_GATEWAY_ROOT || '.'), x.n), 'utf8')
         for (const l of txt.split('\n')) {
           if (l.includes('群聊 90000001 | 发送') || l.includes('群聊 90000001') ) lines.push({ at: x.t, l })
         }

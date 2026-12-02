@@ -5,7 +5,7 @@ import { devPathOr } from '../config.mjs';
 
 // 上下文器官 —— 时间 + 水位
 //
-// ★ 从老 clock（1,023 行）和 dsh-agent-soul-memory 的推送层（334 行）各搬一半。
+// ★ 从老 clock（1,023 行）和 dsh-soul-memory 的推送层（334 行）各搬一半。
 //
 // ★★ 老 clock 那里有个判断要先说清：**它整个是浏览器侧栏组件**，
 //    宿主半 `index.js` 只有 21 行、且 `apply(){}` 是空的 ——

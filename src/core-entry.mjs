@@ -93,6 +93,8 @@ import { createBridgeWorkspaceRegistry } from './aurabot/adapter/bridge-workspac
 import { createBridgeSessionController } from './aurabot/adapter/bridge-session-controller.mjs';
 import { createBridgeServices } from './aurabot/adapter/bridge-services.mjs'
 import { createAurabotLlm } from './aurabot/adapter/llm-adapter.mjs';
+import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments } from './aurabot/adapter/native-runtime.mjs';
+import { createKernelClient } from './native/kernel-client.mjs';
 import { handleAurabotApi, AURABOT_API_PREFIX } from './aurabot/adapter/http.mjs';
 // ★ 2026-11-24：**出站口交不交给 aurabot，只由这一条判据决定**（mode === 'onebot-http'）。
 //   纯函数，不碰配置、不建对象 —— 测试只测它，不用起 core-entry。
@@ -165,6 +167,18 @@ try {
   console.error('  首启种子失败：' + String((error && error.message) || error));
 }
 const store = new SessionStore(config.dataDir);
+const kernel = createKernelClient({
+  appRoot: config.appRoot || ROOT,
+  root: ROOT,
+  dataDir: config.dataDir,
+  soulRoot: (config.soul && config.soul.root) || devPathOr('soulRoot', ''),
+  binPath: (managedPreflight || (config.kernel && config.kernel.enabled === false)) ? null : undefined,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+if (kernel.isAvailable()) {
+  const kOk = await kernel.start(1800).catch(() => false);
+  if (kOk) store.attachKernel(kernel);
+}
 const syncRuntime = createSyncRuntime({
   store,
   sourceRoot: syncRootPolicy.sourceRoot,
@@ -300,7 +314,7 @@ loop.personaLayer = persona;
 // ★ 上下文器官（时间 + 水位）—— 每轮拼进 systemPrompt
 loop.__ctxMod = { renderContext, usedTokens };
 
-// ★★★ 2026-11-17（开发者要求）：把 dsh-agent-soul-memory 的自我层注入搬进 v4。
+// ★★★ 2026-11-17（开发者要求）：把 dsh-soul-memory 的自我层注入搬进 v4。
 //   DSH 侧它是 Cordis 插件（ctx.systemPrompt.context）；v4 没有 Cordis，
 //   所以搬的是**算法与口径**（变量/不变量拆分、时钟降频、读不到不炸），
 //   注入点是 loop.systemPrompt() 里的 selfBlock。
@@ -621,7 +635,7 @@ const eventsIngress = createEventsIngress({
     }
   },
   onBlocked: (entry) => {
-    const root = config.__managedTemp ? config.statusDir : (devPathOr('soulRoot', '') || '<SoulWorkspace>');
+    const root = config.__managedTemp ? config.statusDir : devPathOr('soulRoot', '');
     const dir = root + '/30-状态';
     try {
       fs.mkdirSync(dir, { recursive: true });
@@ -1014,7 +1028,7 @@ function getEchoStore () {
 }
 // 传给 createServer 的是**取用函数**，不是实例 —— 见 server.mjs 的 echoStore 用法。
 
-const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler });
+const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler, kernel });
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────
 //
@@ -1084,157 +1098,124 @@ function handleShutdownEndpoint(req, res) {
 //   顺序：必须在路由包装之前 —— handleAurabotApi 要在包装层里被调用。
 //   用 try 包死：aurabot 起不来不该让 v4 起不来（它是新增能力，不是命脉）。
 let aurabot = null;
-let aurabotParts = null;   // 事件层/服务代理 —— 面板与退出流程要能看到/收尾
+let aurabotParts = null;   // 事件层/服务代理或原生运行时 —— 面板与退出流程要能看到/收尾
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
 } else try {
   const abLog = (m) => { if (!config.quiet) console.log(m) };
-  // ★ 事件层的日志**不跟 quiet 走**：quiet 是「别唠叨」，而「她的话回不到 QQ」不是唠叨。
   const evLog = (m) => console.log(m);
-
-  // ★★★ 2026-11-14（第 14 代 · bridge 协议 v2）：把「推的方向」和「数据服务」接上。
-  //
-  //   这一版解决的是三件互相咬合的事：
-  //     ① **回程**：宿主 push session/event → v4 的 ctx.emit（之前全库没有一处 emit）；
-  //     ② **句柄生死**：resolveAgent 走 session/attach，失败会抛（之前无条件返回句柄，
-  //        hub.js 的三段自愈全废）；
-  //     ③ **数据服务**：sessions / attachments 走 service cap，archivedSessionIds 用 getter。
-  const bridgeServices = createBridgeServices(control, { log: abLog });
-  // ★★★ 2026-11-14（第 14 代）：sessionController 先建、ab（aurabot ctx）后建，
-  //   所以要晚绑定 —— 用一个可空引用把 ab 的 prompt-context 能力转接进去。
-  //   （放在这里而不是建成全局，是为了让「谁拥有这些上下文」一眼看得出来。）
-  let abApi = null
-  const sessionController = createBridgeSessionController(control, {
-    log: abLog,
-    revalidateMs: 30000,
-    registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
-    renderContext: () => (abApi ? abApi.renderPromptContexts() : ''),
-  });
-
-  // ★ 先预取一次「哪些会话被归档了」：hub.js:213 是**同步**读 archivedSessionIds 的。
-  //   不预取的话，启动后那 2 秒内它读到 []，等于「以为没有任何会话被归档」。
-  //   ★ ready() 内部 catch 掉了失败（宿主没有 service cap 时它是空转）—— 不挡 v4 启动，
-  //     但会把原因记在 status().archived.why 里，不是静默。
-  await bridgeServices.ready();
-
-  // ★★★ 2026-11-24：**出站口只在 events.egress.mode === 'onebot-http' 时才交给 aurabot。**
-  //
-  //   原来的写法是「无条件交 outbox」。而 createOutbox 只判 baseUrl、不判 mode，
-  //   managed 配置又**强制 mode=off 却可能留着 httpUrl** —— 于是 mode=off 仍然发得出去：
-  //   「开关关着」和「能发」同时成立，两种状态在日志里长得一模一样。
-  //
-  //   现在判据收在一个纯函数里（adapters/outbox.mjs 的 selectOutbox；
-  //   aurabot 那侧的 selectAurabotOutbox 只是它的别名），这里只是调用它。
-  //   ★ 出站口自己也用同一个判据挡 send / poke —— 所以即使有人绕过这里把裸 outbox
-  //     传出去，也还是发不动。两道闸同一个判据，不是两套规则。
-  //   ★ 层次要看清：enabled / dryRun / capture 三道闸仍在 hub 里、仍架在这之上；
-  //     这一道管的是更下面的事 ——「这个进程手里到底有没有『发出去』的那只手」。
-  //   ★ 不认的模式一律不交 → 适配层对三个迁移动作抛 outbox-unavailable，绝不回落直连。
-  const aurabotOutbox = selectAurabotOutbox(_egress.mode, outbox)
+  const abMode = String((config.aurabot && config.aurabot.runtime) || process.env.AGENT_SOUL_AURABOT_RUNTIME || 'native').toLowerCase();
+  const aurabotOutbox = selectAurabotOutbox(_egress.mode, outbox);
   if (!aurabotOutbox) {
     console.log('  aurabot 不接出站口（events.egress.mode=' + String(_egress.mode || 'off')
-      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连')
+      + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连');
   }
 
-  const ab = createAurabotCtx({
-    onebotConnect: false,
-    log: abLog,
-    logLevel: config.quiet ? 'warn' : 'info',
-    // ★ 2026-11-13（第 14 代）：把工作区注册表接进来。
-    //   aurabot 原来在 DSH 里直接拿 ctx.workspaceRegistry；搬进 v4 之后那个服务不存在，
-    //   于是 `dsh.workspaceRegistry || dsh.get('workspaceRegistry')` 两个都是 undefined，
-    //   每条 QQ 消息都卡在「宿主没有 workspaceRegistry」（11-12 14:00 起一直在报）。
-    //   现在走既定的那条通道：v4 → 控制通道 → DSH 的 workspaceRegistry（bridge 的 workspaces 能力）。
-    services: {
-      // ★ 本地 llm 优先（v4 自己有真 LlmClient，内容全在本机）。
-      //   bridge 的 llm 代理只能走异步方法：listProviders() 是同步的、stream() 是流式的，
-      //   两者跨不了进程（见 bridge-services.mjs 头注）。本地没有才退回代理。
-      // ★★★ 2026-11-14（第 14 代 · 自主时间修的真 bug）：原来的判据是
-      //   `typeof llm.stream === 'function'` —— 而 v4 的 LlmClient 里 **stream 是布尔属性**
-      //   （this.stream = o.stream !== false），不是方法。于是这里**恒假**，一路退回
-      //   bridgeServices.llm 代理，而 service cap 没通 → askModel 抛「宿主没有 llm 服务」→
-      //   表情起名 / 心情判断 / 记忆提炼 全部静默降级（boot-out.log 里那条 warn 就是它）。
-      //   createAurabotLlm 把回调式 chat() 包成 aurabot 要的异步可迭代 stream()。
-      llm: createAurabotLlm(llm) || bridgeServices.llm,
-      config,
-      workspaceRegistry: createBridgeWorkspaceRegistry(control, {
-        log: abLog,
-        fetchArchived: () => bridgeServices.refreshArchived(),
-      }),
-      // ★ 2026-11-13（第 14 代）：第二道门 —— hub.createSession 接着要 controller().create / rename / resolveAgent。
-      sessionController,
-      // ★★★ agents 不再是空壳（2026-11-14）：
-      //   它是「已经 attach 过的句柄」的**同步**门面 —— 因为 hub.js:189 的
-      //   `dsh.agents.get(sid)` 是同步读的，而 attach 是异步的。
-      //   ★ 没 attach 过的返回 undefined —— 于是 hub.js 落到 controller().resolveAgent，
-      //     那条**会失败**，失败才触发「换一个新会话」的自愈。
-      agents: sessionController.agents,
-      // ★ 数据服务（契约 §2.4）：hub.js:1275 的 sessions.flush、core/llm.js 与 core/img.js 的
-      //   attachments.admitPromptContent 都走这两个代理。
-      sessions: bridgeServices.sessions,
-      attachments: bridgeServices.attachments,
-      // ★★★ 2026-11-24：**出站口也交给 aurabot。**
-      //   aurabot（同一进程，见下面 createAurabotCtx）的 send_group_msg / send_private_msg /
-      //   send_poke 三个写动作改走它，其余动作仍走 aurabot 自己的 OneBot client。
-      //   ★ 为什么必须传：不传的话同一进程里就有两个「发消息」的出口，
-      //     而这个文件顶上那个 outbox 数不着 aurabot 发的那些 —— /api/outbox 会稳定显示 0，
-      //     而「0」和「没发过」长得一模一样（本项目为这类死读数付过代价）。
-      //   ★ 同一个对象、不是新建一个：一个进程只该有一个出站口。
-      //   ★★ 2026-11-24：但**交不交**由 mode 决定 —— 见上面 selectAurabotOutbox 那段。
-      //     mode 不是 onebot-http 时这里是 null：适配层拿不到出站口就拒绝，
-      //     于是「关着」和「能发」不可能同时成立。
-      outbox: aurabotOutbox,
-    },
-    // ★ 事件层：ctx.mjs 收到 control 就自建 bridge-events，并把
-    //   emit('session/event', session, event)（**两个参数**）接到埋好的监听器上。
-    control,
-    eventLog: evLog,
-    onRevoked: (info) => sessionController.revoke(info),
-  });
+  let ab;
+  let bridgeServices = null;
+  let sessionController = null;
+  let workspaceRegistry = null;
 
-  abApi = ab   // ★ 见上面 sessionController 那段：prompt-context 的晚绑定出口
+  if (abMode === 'bridge') {
+    bridgeServices = createBridgeServices(control, { log: abLog });
+    let abApi = null;
+    sessionController = createBridgeSessionController(control, {
+      log: abLog,
+      revalidateMs: 30000,
+      registerPromptContext: (spec) => (abApi ? abApi.registerPromptContext(spec) : () => {}),
+      renderContext: () => (abApi ? abApi.renderPromptContexts() : ''),
+    });
+    await bridgeServices.ready();
+    workspaceRegistry = createBridgeWorkspaceRegistry(control, {
+      log: abLog,
+      fetchArchived: () => bridgeServices.refreshArchived(),
+    });
+    ab = createAurabotCtx({
+      onebotConnect: false,
+      log: abLog,
+      logLevel: config.quiet ? 'warn' : 'info',
+      services: {
+        llm: createAurabotLlm(llm) || bridgeServices.llm,
+        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
+        config,
+        workspaceRegistry,
+        sessionController,
+        agents: sessionController.agents,
+        sessions: bridgeServices.sessions,
+        attachments: bridgeServices.attachments,
+        outbox: aurabotOutbox,
+      },
+      control,
+      eventLog: evLog,
+      onRevoked: (info) => sessionController.revoke(info),
+    });
+    abApi = ab;
+  } else {
+    // ★★★ 原生全权接管模式（默认）：工作区/会话/工具/回合/附件全部由 v4 内部闭环，彻底脱离 DSH
+    let abApi = null;
+    workspaceRegistry = createNativeWorkspaceRegistry({ dataDir: config.dataDir, log: abLog });
+    sessionController = createNativeSessionController({
+      store,
+      loop,
+      baseTools: tools,
+      workspaceRegistry,
+      emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
+      log: abLog,
+    });
+    const nativeAttachments = createNativeAttachments();
+    ab = createAurabotCtx({
+      onebotConnect: false,
+      bridgeEvents: false,
+      log: abLog,
+      logLevel: config.quiet ? 'warn' : 'info',
+      services: {
+        llm: createAurabotLlm(llm),
+        agentDefaultModel: { currentSelection: () => ({ provider: llm.provider, model: llm.model }) },
+        config,
+        workspaceRegistry,
+        sessionController,
+        agents: sessionController.agents,
+        sessions: { flush: () => { try { store.saveIndexCache?.(); } catch {} } },
+        attachments: nativeAttachments,
+        outbox: aurabotOutbox,
+      },
+      eventLog: evLog,
+    });
+    abApi = ab;
+  }
 
-  // AgentSoul v4 events ingress owns QQ receive. The embedded Aurabot host supplies
-  // modules and routes only; disable its independent OneBot WS before evaluating host.js.
-  process.env.AURABOT_NO_CONNECT = '1'
+  process.env.AURABOT_NO_CONNECT = '1';
   const { host: mod, applyOptions } = await importAurabotHostBeforeEvaluation({
-    options: undefined, // production path remains the only active mode; clone options must be validated before host import
+    options: undefined,
     importHost: () => import('./aurabot/src/host.js'),
   });
-  const aurabotHostApi = await mod.apply(ab.ctx, applyOptions)
+  const aurabotHostApi = await mod.apply(ab.ctx, applyOptions);
   aurabotIngressReceiver = aurabotHostApi && typeof aurabotHostApi.receiveCoreIngressEvent === 'function'
     ? (event, meta) => aurabotHostApi.receiveCoreIngressEvent(event, meta)
-    : null
-  if (!aurabotIngressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块')
+    : null;
+  if (!aurabotIngressReceiver) console.log('  Aurabot未提供Core ingress receiver；QQ消息不会扇出到Aurabot模块');
 
-  // ★★★ 订阅必须在 apply **之后**：host.js 的 ctx.effect 里才把
-  //   ctx.on('session/event', …) 挂上去。早订阅 = backlog 里的事件撞在一群还没注册的
-  //   监听器上，等于没收到 —— 而那种失败在日志里长得像「今天真安静」。
-  if (ab.events) {
-    ab.events.start()
-      .then((s) => {
-        console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
-          + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
-      })
-      .catch((e) => {
-        // ★ 用 console.log 而不是 abLog：这条失败不许被 quiet 吞掉。
-        console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
-      });
-  } else {
-    console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
+  if (abMode === 'bridge') {
+    if (ab.events) {
+      ab.events.start()
+        .then((s) => {
+          console.log('  事件层已接上：sub=' + String(s.subscriptionId || '?')
+            + ' · resumeFrom=' + s.resumeFrom + ' · backlog=' + s.stats.fromBacklog + ' 帧');
+        })
+        .catch((e) => {
+          console.log('  事件层**没**接上（她的回复回不到 QQ）：' + String((e && e.message) || e).slice(0, 240));
+        });
+    } else {
+      console.log('  事件层没建起来（ctx 里没有 bridge-events 实例）—— 她的回复回不到 QQ');
+    }
   }
 
   aurabot = ab;
-  aurabotParts = { services: bridgeServices, sessionController, events: ab.events };
-  // ★ 面板/诊断脚本能读到它（同 __controlHub 的做法）：
-  //   __bridgeV2.services.status() → 服务代理的调用数/失败原因/archived 是否新鲜
-  //   __bridgeV2.sessionController.status() → 手里有几个句柄、多久复验一次
-  //   __bridgeV2.events.status() → 订阅号、lastSeq、backlog 消费数、被丢帧数
-  //   没有这些，"事件到底有没有流过来"只能靠猜。
+  aurabotParts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events };
   globalThis.__bridgeV2 = aurabotParts;
   const v = ab.view();
-  console.log('  aurabot 已挂载：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
-    + ' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')));
+  console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
+    + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
 } catch (e) {
   console.log('  aurabot 挂载失败（不影响 v4）：' + String((e && e.message) || e).slice(0, 200));
 }
@@ -1787,6 +1768,7 @@ async function shutdown(reason) {
   try { if (watchdog && watchdog.stop) watchdog.stop(); } catch {}
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
   try { jobManager.killAll('shutdown'); } catch {}
+  try { await kernel.stop(); } catch {}
   mark('stopTimers');
 
   // ①-b ★★ 2026-11-11：**先关宿主 WS**，再关监听。

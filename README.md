@@ -106,7 +106,7 @@ app\<版本>\tools\start-soul.cmd     :: 起 core（会先注入 OneBot token，
 ```
 
 ★ **必须用它启动，不要直接双击 `AgentSoul.exe`。** 那个 `.cmd` 做了一件事：
-从 `<OneBotConfigPath>` 读 OneBot 的 `accessToken`，
+从 `<你的OneBot目录>\config\onebot_<botQQ>.json` 读 OneBot 的 `accessToken`，
 塞进 `SOUL_ONEBOT_WS_TOKEN` 环境变量 —— 少了它，core 能起、界面能开，但 **QQ 那条线连不上**。
 
 ### ★ 这个脚本曾经一直是坏的（2026-11-18 修好，写在这里免得以后重踩）
@@ -153,8 +153,8 @@ Get-NetTCPConnection -LocalPort 7310 -State Listen   # HTTP 面板在听
 Invoke-WebRequest http://127.0.0.1:7310/ -UseBasicParsing   # 200 且返回页面
 ```
 
-★ QQ 通路是**另一条线**：`3002`（OneBot HTTP）/ `3003`（OneBot WS）由 **SnowLuma** 提供，
-  不是 AgentSoul 自己监听的。这两个端口没在听 = SnowLuma 没跑，
+★ QQ 通路是**另一条线**：`3002`（OneBot HTTP）/ `3003`（OneBot WS）由 **OneBot 网关** 提供，
+  不是 AgentSoul 自己监听的。这两个端口没在听 = OneBot 网关 没跑，
   AgentSoul 界面里会显示「没连上网关」。
 ---
 
@@ -440,6 +440,13 @@ data/
 
 ## 更新记录
 
+### 1.2.6 v4（2026-12-02）
+
+- **Rust 高性能内核（`native/agent-soul-kernel` → `bin/agent-soul-kernel.exe`）**：将 `/api/overview`、`/api/organs`（含流式 JSONL 诊断与书房扫描）、`/api/diagnose`、`/api/sessions`、`/api/search` 等高频重 IO/大文件扫描路径迁入 Tokio + Axum Rust 内核并通过本地 Keep-Alive HTTP pool（`src/native/kernel-client.mjs`）复用，彻底消除 V8 事件循环阻塞与 1.8 GB RSS 膨胀；二进制不可用时自动无缝回退 JS。
+- **嵌入式 LLM 多厂商 / 多协议支持**：`src/llm/providers.mjs` 与 `src/llm/client.mjs` 原生支持 `openai`、`anthropic`、`gemini` 三大协议与多预设切换，新增 `/api/llm/providers` 与 `/api/llm/models` 枚举接口及多模态图像块适配。
+- **Aurabot 原生全权接管**：新增 `src/aurabot/adapter/native-runtime.mjs`，将 `workspaceRegistry`、`sessionController`、`attachments` 与 `AgentLoop` 回合流彻底收归 v4 原生托管（支持多平台会话与 `agy-*` Antigravity 同步增量并入 ECHO 图记忆）。
+- **隐私模板标准化与提交/打包双闸加固**：彻底模板化 `seed/SELF.src.md`，外置本机开发路径至 `%USERPROFILE%\.config\agent-soul\dev-paths.json`，强化 `tools/payload-policy.mjs` 剔除 `_tmp-*`/日志/备份，并升级 `.githooks/privacy-guard.mjs` 实现提交前自动脱敏与发版载荷阻塞校验。
+
 ### 1.2.4 v4（2026-12-02）
 
 本版主题：**ECHO 打通** —— 把「跑不完 / 每次检索 13 秒」变成「全量灌完 + 35–332 毫秒」。
@@ -470,7 +477,7 @@ data/
 |---|---|
 | Rietveld | 35 ms |
 | 换气 | 74 ms |
-| Agent | 207 ms |
+| AgentSoul | 207 ms |
 | GSAS-II | 332 ms |
 
 对比原全表扫描冷读 13,000 ms，快 40–370 倍。工具入口 `callTool('soul_echo_graph')` 实测 156 ms、ok=true。
@@ -527,14 +534,14 @@ data/
 - 验收：soul_waker state返回本地Core台账，直接/api/waker total=0/badge=0；无真实ingest写入。soul_ask_host空参探针到达参数校验、不触发host动作。
 - 独立ECHO MCP stats/recall/search成功；限量search total=15、shown=1、583ms。Core echoLive enabled=false/running=false；authority-view sourceAvailable=true、aligned=true、sourceRows=1、issue=null；v4派生索引工具仍报ECHO_INDEX_MISSING，按目标保持disabled/not-imported，不重建。
 - Aurabot配置round-trip由`test/aurabot-config-roundtrip.test.mjs`覆盖；huanqi旧quota文案由`test/huanqi-legacy-quota-label.test.mjs`覆盖。运行态mood判定为关键词模式（judgeStatus disabled）；贴纸caption状态为unavailable，reason=Core LLM未配置或未就绪，未假报可用。
-- 遗留：SnowLuma consent=unknown、attach fail-closed；installer E2E因现有安装/进程拒绝覆盖；没有发生破坏性安装测试。1.0.102 tag已推v4但GitHub Release未创建，本次目标tag为v4/1.0.107。
+- 遗留：OneBot 网关 consent=unknown、attach fail-closed；installer E2E因现有安装/进程拒绝覆盖；没有发生破坏性安装测试。1.0.102 tag已推v4但GitHub Release未创建，本次目标tag为v4/1.0.107。
 
 ### 1.0.102 v4 tag（GitHub Release未创建）
 
 - Hub explicit correlation完成：fresh flush传newTurn，pushToSession按调用前running状态区分当前与pending turn；event_id以显式参数穿过session turn/end和每个bubble send。阶段计数仅提供policyDenied/muted/groupNoReply/hookHandled/enqueued/assistantReplyTurns/sendAttempts，不记录消息正文或QQ/chat ID。
 - 验证：全量297/297、Shell marker selftest和syntax checks通过；Hub fake集成覆盖fresh merge flush和两轮current/pending eventId归属（第一轮只含A、下一轮只含B）、per-bubble OneBot call opts；policy-denied仅增聚合计数且不泄漏身份。生产trace另见下项。
 - 生产运行态：Core health=true、owner=Core ingress、3003单socket。真实回复链有22条correlation记录；状态视图返回的最近20条均含格式正确的eventIds/sessionHash/partIndex和非空messageId；`duplicateEventParts=0`、`duplicateRows=0`，最近20条`repeatEventSessionPartKeys=0`。阶段聚合：received=202、envelopes=114、forwarded=118、groupNoReply=60、enqueued=56、assistantReplyTurns=28、sendAttempts=23、Aurabot.sent=23、errors=0。未读取或记录QQ身份及消息正文。
-- 遗留项：SnowLuma agreements API仍Unauthorized、consent unknown，autoAttach配置true但实际attach fail-closed；安装E2E preflight exit 2检测到现有AgentSoul注册项/快捷方式/进程后拒绝，未覆盖生产。
+- 遗留项：OneBot 网关 agreements API仍Unauthorized、consent unknown，autoAttach配置true但实际attach fail-closed；安装E2E preflight exit 2检测到现有AgentSoul注册项/快捷方式/进程后拒绝，未覆盖生产。
 - 1.0.87旧tag位于origin/main；本次1.0.102正式tag发布到v4分支，不改写旧tag。
 
 ### 1.0.87（2026-11-24）

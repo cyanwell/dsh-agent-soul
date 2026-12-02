@@ -2,7 +2,7 @@
 import math, struct, sys, os, io
 from PIL import Image, ImageDraw, ImageFilter
 
-ASSETS = r"<RepoRoot>\build\assets"
+ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 def lerp(a, b, t): return a + (b - a) * t
 def mix(c1, c2, t): return tuple(int(round(lerp(c1[i], c2[i], t))) for i in range(len(c1)))

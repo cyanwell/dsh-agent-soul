@@ -91,13 +91,15 @@ export class AgentLoop {
    * ★ 2026-11-07 加了一个参数：sessionId —— 因为要算「这个会话的上下文用了多少」。
    *   不传也能跑（退化到不写水位那一段），**绝不让算水位这件事影响对话本身**。
    */
-  systemPrompt(sessionId) {
+  systemPrompt(sessionId, opts = {}) {
     const p = this.personaText();
     const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
       '需要调用工具时直接调用；不需要时直接用中文回答。';
-    const toolLine = this.tools.tools.size
-      ? '\n\n可用工具：' + [...this.tools.tools.keys()].join('、')
+    const reg = (opts && opts.tools) || this.tools;
+    const toolLine = reg && reg.tools && reg.tools.size
+      ? '\n\n可用工具：' + [...reg.tools.keys()].join('、')
       : '\n\n当前没有注册任何工具。';
+    const extraCtx = opts && opts.extraSystemContext ? '\n\n' + String(opts.extraSystemContext).trim() : '';
     let ctx = '';
     try {
       const { renderContext, usedTokens } = this.__ctxMod || {};
@@ -160,15 +162,17 @@ export class AgentLoop {
       }
     } catch { selfLayer = ''; }
     const selfBlock = selfLayer ? '\n\n===== 自我层（SELF） =====\n' + selfLayer : '';
-    return base + toolLine + selfBlock + ctx + qs + (p ? '\n\n===== 人格 / 长期约定 =====' + p : '');
+    return base + toolLine + selfBlock + ctx + qs + (p ? '\n\n===== 人格 / 长期约定 =====' + p : '') + (opts && opts.extraSystemContext ? '\n\n' + String(opts.extraSystemContext).trim() : '');
   }
 
   /**
    * 跑一个回合。用户消息已经写进会话（调用方负责）。
    * @returns { text, steps }
    */
-  async turn(sessionId, onEvent) {
+  async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
+    const activeTools = (turnOpts && turnOpts.tools) || this.tools;
+    const llmCallOpts = (turnOpts && turnOpts.llmCall) || undefined;
     let steps = 0;
     let lastText = '';
 
@@ -187,8 +191,22 @@ export class AgentLoop {
       });
       this.__lastBudget = bud;   // 给 /api/vitals 与调试看
       this.__budgetSession = sessionId;   // ★ 水位读数要认会话：不同会话的预算不能混用
-      const messages = [{ role: 'system', content: this.systemPrompt(sessionId) }, ...this.#framesToMessages(bud.frames)];
-      const specs = this.tools.specs();
+      const extraSystemContext = typeof turnOpts?.systemContext === 'function'
+        ? await Promise.resolve(turnOpts.systemContext()).catch(() => '')
+        : (turnOpts?.systemContext || '');
+      const sysPrompt = this.systemPrompt(sessionId, { tools: activeTools, extraSystemContext });
+      const userImages = Array.isArray(turnOpts?.latestImages) && steps === 1 ? turnOpts.latestImages : null;
+      const msgs = this.#framesToMessages(bud.frames);
+      if (userImages && userImages.length && msgs.length) {
+        for (let mi = msgs.length - 1; mi >= 0; mi--) {
+          if (msgs[mi].role === 'user' && typeof msgs[mi].content === 'string') {
+            msgs[mi] = { ...msgs[mi], content: [{ type: 'text', text: msgs[mi].content }, ...userImages] };
+            break;
+          }
+        }
+      }
+      const messages = [{ role: 'system', content: sysPrompt }, ...msgs];
+      const specs = activeTools.specs();
 
       // ★ 器官观察点：调用前
       const obs = { step: steps, sessionId, text: '', reasoning: '', hasOutput: false };
@@ -221,7 +239,7 @@ export class AgentLoop {
               throw err;
             }
           }
-        });
+        }, 3, llmCallOpts);
         // ★★ 流结束补一刀：`push` 只在「距上次检查已满 checkEveryChars」时才判，
         //   **剩余不足那次间隔的尾部就永远判不到**（实测：310 字的推理最后一次检查停在 200 字）。
         //   所以流正常结束时，要显式再看一次。
@@ -340,7 +358,7 @@ export class AgentLoop {
           this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
           emit({ kind: 'tool', name: call.name, args: call.args });
 
-          const r = await this.tools.execute(call.name, call.args, { sessionId });
+          const r = await activeTools.execute(call.name, call.args, { sessionId });
           const content = r.ok ? r.content : ('[失败] ' + (r.reason || r.error || '未知'));
 
           this.store.append(sessionId, FRAME.TOOL_RESULT, { callId: call.id, name: call.name, content });

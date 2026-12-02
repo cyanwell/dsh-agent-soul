@@ -41,7 +41,7 @@ function scanFrame (env, fallbackSelfId, extraSelfIds) {
   // ★★ selfId **必须先取出来再用**。第一版把判断写在使用空参数的地方，
   //   于是 at@10000001 那条明明点了我，mentions 却是 0 —— must 永远不触发。
   // ★★ 2026-11-12：**一组**"自己"，不是一个。
-  //   起因：主Bot号（10000002）的 OneBot 只推心跳、不推群消息（SnowLuma/腾讯侧的问题，
+  //   起因：主Bot号（10000002）的 OneBot 只推心跳、不推群消息（OneBot网关/腾讯侧的问题，
   //   关 historySync 也没用）。所以 v4 只能退回听 10000001 那只耳朵 ——
   //   而群里 @ 的可能是主Bot号（10000002）。
   //   如果只认帧里的 self_id，那种消息会被判成「没被 @」→ 不回。

@@ -26,7 +26,7 @@ function t(name, cond, detail) {
 }
 
 // ── 1. 查询转义 ────────────────────────────────────────────────────────
-t('[A] 普通词包成短语', toMatchExpr('Agent') === '"Agent"', toMatchExpr('Agent'));
+t('[A] 普通词包成短语', toMatchExpr('测试词') === '"测试词"', toMatchExpr('测试词'));
 t('[A] 连字符不被当成 NOT', toMatchExpr('GSAS-II') === '"GSAS-II"', toMatchExpr('GSAS-II'));
 t('[A] 内部双引号被转义', toMatchExpr('a"b') === '"a""b"', toMatchExpr('a"b'));
 t('[A] 空查询不炸', toMatchExpr('') === '""' && toMatchExpr(null) === '""');

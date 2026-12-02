@@ -118,7 +118,7 @@ fs.writeFileSync(good, [
   '# SELF · 测试',
   '',
   '## 我是谁',
-  '- 名字：Agent。',
+  '- 名字：测试助手。',
   '- 判据：本会话是不是最后一条 lead 的署名者。',
   '',
   '## 活体（自动生成）',
@@ -204,7 +204,7 @@ fs.mkdirSync(dir2, { recursive: true });
 }
 
 const MEM = ['条目一：身份', '§', '条目二：硬线', '§', '条目三：门'].join('\n');
-const USER = ['画像一：开发者', '§', '画像二：偏好'].join('\n');
+const USER = ['画像一：用户', '§', '画像二：偏好'].join('\n');
 fs.writeFileSync(path.join(dir2, 'MEMORY.md'), MEM, 'utf8');
 fs.writeFileSync(path.join(dir2, 'USER.md'), USER, 'utf8');
 

@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>AgentSoul v4 | 架构总成与协作开发手册</title>
+<style>
+:root{color-scheme:light;--ink:#171b1c;--muted:#586164;--line:#d7dddc;--paper:#fff;--wash:#f2f5f4;--teal:#08756c;--rust:#a84d2c;--gold:#8a6711;--green:#216b45;--red:#a4322e;--max:1480px}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:24px}
+body{margin:0;background:#edf1ef;color:var(--ink);font:16px/1.65 "Microsoft YaHei","PingFang SC",Arial,sans-serif}
+a{color:#075f59;text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{color:#9c4226}
+code,pre{font-family:Consolas,"Cascadia Code",monospace}
+code{font-size:.92em;background:#f0f3f2;padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+#page{max-width:var(--max);margin:0 auto;min-height:100vh;background:var(--paper);display:grid;grid-template-columns:248px minmax(0,1fr)}
+#rail{position:sticky;top:0;align-self:start;height:100vh;overflow:auto;padding:28px 18px;border-right:1px solid var(--line);background:#f7f9f8}
+.brand{font-size:14px;font-weight:800;line-height:1.3;border-bottom:2px solid var(--ink);padding:0 0 15px;margin-bottom:16px}
+.brand small{display:block;color:var(--muted);font-weight:500;margin-top:6px}
+.rail-label{margin:18px 0 6px;color:var(--muted);font-size:11px;font-weight:700;text-transform:uppercase}
+#rail nav a{display:block;padding:5px 8px;margin:1px 0;color:#273033;text-decoration:none;font-size:13px;border-left:2px solid transparent}
+#rail nav a:hover{background:#e9efed;border-left-color:var(--teal)}
+.rail-note{margin-top:24px;padding-top:12px;border-top:1px solid var(--line);font-size:11px;color:var(--muted)}
+main{min-width:0;padding:0 44px 64px}
+.hero{padding:37px 0 28px;border-bottom:1px solid var(--line)}
+.kicker{color:var(--teal);font-size:12px;font-weight:800;text-transform:uppercase}
+h1{font-size:34px;line-height:1.2;margin:8px 0 12px;font-weight:800}
+.lede{max-width:940px;font-size:18px;line-height:1.55;margin:0;color:#30383a}
+.stamp-row{display:flex;gap:8px 18px;flex-wrap:wrap;margin-top:20px;color:var(--muted);font-size:12px}
+.stamp{padding:3px 0;border-bottom:1px solid var(--line)}
+section{padding:32px 0;border-bottom:1px solid var(--line)}
+.section-head{display:flex;align-items:baseline;gap:12px;margin-bottom:17px}
+.section-no{font:700 13px Consolas,monospace;color:var(--teal)}
+h2{font-size:24px;line-height:1.25;margin:0;font-weight:800}
+h3{font-size:17px;line-height:1.35;margin:22px 0 9px;font-weight:750}
+p{margin:8px 0 13px}
+.small{font-size:13px;color:var(--muted)}
+.lede2{font-size:17px;max-width:920px}
+.callout{padding:13px 16px;border-left:3px solid var(--teal);background:var(--wash);margin:16px 0}
+.callout.warn{border-color:var(--rust);background:#fbf4f0}
+.callout.gold{border-color:var(--gold);background:#fbf8ec}
+.statusbar{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:20px 0}
+.statusbar>div{padding:13px 15px;border-right:1px solid var(--line)}
+.statusbar>div:last-child{border-right:0}
+.statusbar strong{display:block;font-size:13px}
+.statusbar span{display:block;color:var(--muted);font-size:12px;margin-top:3px}
+.tag{display:inline-block;font-size:11px;font-weight:700;padding:1px 6px;border:1px solid currentColor;line-height:1.55;white-space:nowrap}
+.tag.ok{color:var(--green)}.tag.work{color:var(--gold)}.tag.gap{color:var(--red)}.tag.info{color:var(--teal)}
+.table-wrap{overflow-x:auto;margin:12px 0 18px}
+table{width:100%;border-collapse:collapse;font-size:13px;line-height:1.55}
+th,td{padding:9px 10px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{background:#eef2f0;font-weight:750;color:#202729}
+tbody tr:last-child td{border-bottom:0}
+.repo-grid{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin:16px 0}
+.repo{padding:14px 0;border-top:3px solid var(--teal)}
+.repo.secondary{border-color:var(--rust)}
+.repo h3{margin:0 0 6px}
+.arch-wrap{overflow-x:auto;border:1px solid var(--line);background:#fafcfb;padding:14px;margin:16px 0}
+.arch-wrap svg{display:block;width:100%;min-width:760px;height:auto}
+.arch-wrap .box{fill:#fff;stroke:#6d7878;stroke-width:1.5}
+.arch-wrap .core{fill:#f1f6f4;stroke:var(--teal);stroke-width:2}
+.arch-wrap .layer{fill:#fff;stroke:#aab5b3;stroke-width:1}
+.arch-wrap .host{fill:#f5f1ec;stroke:#a84d2c;stroke-width:1.5}
+.arch-wrap .db{fill:#f4f5f9;stroke:#506479;stroke-width:1.5}
+.arch-wrap .arrow{stroke:#526163;stroke-width:2;fill:none;marker-end:url(#arrow)}
+.arch-wrap .arrow-dash{stroke:#a84d2c;stroke-width:1.8;fill:none;stroke-dasharray:6 5;marker-end:url(#arrowRust)}
+.arch-wrap text{font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif;fill:#171b1c}
+.arch-wrap .title{font-size:18px;font-weight:700}.arch-wrap .label{font-size:13px}.arch-wrap .minor{font-size:11px;fill:#586164}
+.data-flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin:14px 0}
+.flow-step{position:relative;padding:13px 14px 13px 0;border-top:2px solid var(--teal);margin-right:14px}
+.flow-step:not(:last-child):after{content:"";position:absolute;right:0;top:-6px;width:9px;height:9px;border-top:2px solid var(--teal);border-right:2px solid var(--teal);transform:rotate(45deg)}
+.flow-step b{display:block;font-size:13px}.flow-step span{display:block;font-size:12px;color:var(--muted);margin-top:4px}
+.layer-list{display:grid;grid-template-columns:1fr 1fr;gap:0 24px}
+.layer{padding:14px 0;border-top:1px solid var(--line)}
+.layer-top{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+.layer h3{margin:0;font-size:16px}
+.layer p{font-size:13px;margin:8px 0 0;color:#384144}
+.layer-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 16px;margin:18px 0 8px;padding:12px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.layer-nav a{font-size:12px;font-weight:700;text-decoration:none;padding:4px 0}
+.layer-details{margin-top:18px}
+.layer-detail{padding:22px 0 25px;border-top:2px solid var(--line);scroll-margin-top:18px}
+.deep-head{display:grid;grid-template-columns:42px minmax(0,1fr);gap:10px;align-items:start}
+.deep-no{font:700 14px Consolas,monospace;color:var(--teal);padding-top:4px}
+.deep-head h3{font-size:20px;margin:0}
+.deep-head p{margin:5px 0 14px;color:#3d4648;font-size:14px}
+.layer-facets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 24px}
+.layer-facet{padding:10px 0;border-top:1px solid var(--line)}
+.layer-facet h4{font-size:13px;margin:0 0 5px;color:#202729}
+.layer-facet p,.layer-facet ul{font-size:13px;margin:4px 0 0;color:#3d4648}
+.layer-facet ul{padding-left:18px}
+.layer-facet li{margin:3px 0}
+.layer-detail .table-wrap{margin:8px 0 0}
+.layer-detail .callout{font-size:13px}
+.flowline{padding:11px 0;border-top:1px solid var(--line);font-size:13px;color:#344043}
+.flowline strong{color:var(--teal)}
+.metric-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;border-top:1px solid var(--line);border-bottom:1px solid var(--line);margin:16px 0}
+.metric{padding:13px 12px;border-right:1px solid var(--line)}.metric:last-child{border:0}
+.metric b{display:block;font-size:20px;font-family:Consolas,monospace}.metric span{font-size:12px;color:var(--muted)}
+.timeline{border-left:2px solid var(--line);margin:12px 0 0 6px;padding-left:20px}
+.milestone{position:relative;padding:0 0 17px}
+.milestone:before{content:"";position:absolute;left:-26px;top:7px;width:9px;height:9px;background:var(--teal);border:2px solid white;outline:1px solid var(--teal)}
+.milestone time{display:block;color:var(--teal);font:700 12px Consolas,monospace}
+.milestone strong{font-size:14px}.milestone p{font-size:13px;margin:3px 0;color:#3d4648}
+.gap-list{counter-reset:gaps;list-style:none;padding:0;margin:0}
+.gap-list li{counter-increment:gaps;display:grid;grid-template-columns:40px minmax(0,1fr);gap:8px;padding:13px 0;border-top:1px solid var(--line)}
+.gap-list li:before{content:"P" counter(gaps);font:700 12px Consolas,monospace;color:var(--rust);padding-top:3px}
+.gap-list strong{font-size:14px}.gap-list p{font-size:13px;color:#424b4e;margin:4px 0 0}
+.steps{counter-reset:steps;list-style:none;padding:0;margin:12px 0}
+.steps li{counter-increment:steps;display:grid;grid-template-columns:36px minmax(0,1fr);gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
+.steps li:before{content:counter(steps,decimal-leading-zero);font:700 13px Consolas,monospace;color:var(--teal);padding-top:2px}
+pre{background:#f1f4f3;border:1px solid var(--line);padding:13px;overflow:auto;font-size:12px;line-height:1.55;white-space:pre;max-width:100%}
+.checklist{display:grid;grid-template-columns:1fr 1fr;gap:0 22px}
+.check{padding:10px 0;border-top:1px solid var(--line);font-size:13px}
+.check b{display:block;margin-bottom:3px}
+.source-list{columns:2;column-gap:32px;padding-left:20px;font-size:12px;color:var(--muted)}
+.source-list li{break-inside:avoid;margin:0 0 7px}
+.footer{padding:22px 0;color:var(--muted);font-size:12px}
+@media(max-width:900px){#page{grid-template-columns:1fr}#rail{position:relative;width:auto;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:15px 20px}#rail nav{display:grid;grid-template-columns:repeat(3,1fr)}.rail-note{display:none}main{padding:0 22px 40px}.hero{padding-top:24px}}
+@media(max-width:620px){#rail nav{grid-template-columns:repeat(2,1fr)}main{padding:0 16px 30px}h1{font-size:28px}.lede{font-size:16px}.statusbar,.repo-grid,.layer-list,.layer-nav,.layer-facets,.metric-row,.data-flow,.checklist{grid-template-columns:1fr}.statusbar>div,.metric{border-right:0;border-bottom:1px solid var(--line)}.statusbar>div:last-child,.metric:last-child{border-bottom:0}.source-list{columns:1}.section-head{align-items:flex-start}}
+@media print{body{background:white}#page{display:block;max-width:none}#rail{display:none}main{padding:0 16mm}.hero{padding-top:0}section{break-inside:auto}.layer-detail{break-inside:avoid}.arch-wrap{break-inside:avoid}.callout{background:white}.stamp-row{margin-bottom:8px}a{color:inherit;text-decoration:none}pre{white-space:pre-wrap}}
+</style>
+</head>
+<body>
+<div id="page">
+<aside id="rail">
+<div class="brand">AgentSoul v4<small>架构总成与协作开发手册</small></div>
+<div class="rail-label">本手册</div>
+<nav aria-label="目录">
+<a href="#summary">结论与范围</a><a href="#lineage">仓库与沿革</a><a href="#topology">系统拓扑</a><a href="#layers">六层逐层详解</a><a href="#data">数据与权威源</a><a href="#history">开发历程</a><a href="#status">进度账本</a><a href="#gaps">缺口与风险</a><a href="#workflow">协作规范</a><a href="#invite">邀请协作者</a><a href="#sources">证据与来源</a>
+</nav>
+<div class="rail-note">扩写复核：2026-11-27 18:00<br>发布基线：v4 / 1.2.0<br>离线可打开；打印样式已包含</div>
+</aside>
+<main>
+<header class="hero" id="summary">
+<div class="kicker">Architecture / Project Status / GitHub Collaboration</div>
+<h1>AgentSoul v4<br>架构总成与协作开发手册</h1>
+<p class="lede">AgentSoul v4 是独立运行的灵魂层服务：它把会话、索引、长期记忆、人格、事件策略和运行状态收进自己的核心；宿主只通过 MCP 查询它，并通过一个受限的控制通道执行宿主专属动作。</p>
+<div class="stamp-row"><span class="stamp">逐层详解复核：2026-11-27 18:00（本机时间）</span><span class="stamp">发布基线：1.2.0 · tag 52db087</span><span class="stamp">代码主线：GitHub cyanwell/dsh-agent-soul · v4</span><span class="stamp">证据口径：发布版 / 当前工作树分开</span></div>
+<div class="callout"><strong>先说结论。</strong> v4 已从「DSH 插件集合」走到「独立 Core + MCP 北向适配 + WebSocket 南向 Host Bridge + 自带数据层」的可发布软件。<strong>1.2.0 已有真实安装版和 ECHO 增量链证据</strong>；但这不等于所有宿主动作、QQ 事件、跨宿主接入、冷启动性能都已验收。</div>
+<div class="statusbar">
+<div><strong><span class="tag ok">已发布基线</span> AgentSoul 1.2.0</strong><span>v4 tag/commit = 52db087；安装版 Core health 与 LLM 可用有交接证据。</span></div>
+<div><strong><span class="tag work">工作树另有开发</span> ECHO window scan / schema 14</strong><span>18:00 复核时 13 个源码路径未提交（新增两份 ECHO scan selftest）；均不属于 1.2.0 发布功能。</span></div>
+<div><strong><span class="tag gap">需要协作补齐</span> 集成、性能、发布文档</strong><span>先修清分支入口与文档口径，再扩大贡献者和并行施工面。</span></div>
+</div>
+</header>
+<section id="lineage">
+<div class="section-head"><span class="section-no">01</span><h2>仓库边界与开发沿革</h2></div>
+<p>这段历史里「两个仓库」指 v3 时代的 <code>dsh-agent-soul</code> 说明书/配置仓库与 <code>dsh-agent-organs</code> 可安装器官仓库。它们不是现在 v4 的两个活动上游：10 月底的合并审计选择只保留 soul 仓库，器官代码并入/迁入对应模块。当前 DSH Bridge 与 MCP Hub 是 v4 仓库 <code>plugins/</code> 下的组件，不是那两个历史仓库的延续。</p>
+<div class="repo-grid">
+<article class="repo"><h3>当前源码主仓库</h3><p><a href="https://github.com/cyanwell/dsh-agent-soul">cyanwell/dsh-agent-soul</a></p><p>公开 README 指定 <code>v4</code> 为当前开发主线，<code>main</code> 是旧 v3 插件线。当前本机工作树在 <code>v4</code>，tag <code>1.2.0</code> 指向 <code>52db087</code>。新协作者应显式 clone/checkout <code>v4</code>，不要依赖仓库默认分支。</p><p class="small">本机另有一个 3.0.0 的旧插件 checkout；它是历史版本，不是 v4 的源码树。</p></article>
+<article class="repo secondary"><h3>退役的器官仓库</h3><p><code>cyanwell/dsh-agent-organs</code>（v3 时期）</p><p>最后一份本机 bare archive 指向 2026-10-17 的快照，README 列出 13 个可独立安装的插件：压缩、裁剪、换气、ECHO、记忆注入、面板与 UI 零件等。当前普通 checkout 不存在；本轮 GitHub fetch 返回 404。结论是「按已退役仓库处理」，不是据此宣称远端仓库永久删除。</p><p class="small">10-30 合并审计：只保留 soul 主仓库；按模块把有效器官迁入，逐项验证，不把本机运行副本直接当作源码真源。</p></article>
+</div>
+<div class="table-wrap"><table><thead><tr><th>位置 / 组件</th><th>现在扮演的角色</th><th>贡献者应记住什么</th></tr></thead><tbody>
+<tr><td><code>src/</code></td><td>v4 Core：会话、ECHO/SQLite、事件、器官、Adapters、Web、MCP</td><td>这是软件主线；改动按模块归属审查。</td></tr>
+<tr><td><code>plugins/dsh-agent-soul-bridge/</code></td><td>DSH Host 端控制桥，Core 主动发命令时由它调用 DSH 能力并回执</td><td>插件 README 明确 <code>huanqi</code> 是桩，<code>pruner</code> 默认桩；不要把协议声明当成能力完成。</td></tr>
+<tr><td><code>plugins/dsh-mcp-hub/</code></td><td>宿主侧 MCP 服务托管/转发基础设施</td><td>与 AgentSoul 工具端点分工清楚；具体部署依 README。</td></tr>
+<tr><td><code>docs/</code> 与发布记录</td><td>面向使用者、贡献者的契约与当前安装说明</td><td>根 README 的版本段落仍保留 1.0.87/1.0.107 旧口径，是本次发现的文档漂移项。</td></tr>
+</tbody></table></div>
+</section>
+<section id="topology">
+<div class="section-head"><span class="section-no">02</span><h2>系统拓扑：一个 Core、两条适配腿</h2></div>
+<p class="lede2">北向 MCP 是「宿主来问 AgentSoul」；南向 ControlHub 是「AgentSoul 请求宿主做它做不到的动作」。Core 持有策略与状态，Host Bridge 持有 DSH 内部 API 的调用权。</p>
+<div class="arch-wrap">
+<svg viewBox="0 0 1120 545" width="1120" height="545" role="img" aria-label="AgentSoul v4 核心服务、DSH Host Bridge、MCP 和三类数据面拓扑图">
+<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#526163"/></marker><marker id="arrowRust" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#a84d2c"/></marker></defs>
+<rect class="host" x="24" y="38" width="258" height="166" rx="4"/><text class="title" x="44" y="68">宿主 Harness</text><text class="label" x="44" y="97">DSH Agent / turn / GUI / LLM</text><text class="label" x="44" y="124">dsh-mcp-hub：工具转发</text><text class="label" x="44" y="151">dsh-agent-soul-bridge：Host 执行端</text><text class="minor" x="44" y="178">Bridge caps 自报；stub 必须返回失败</text>
+<rect class="box" x="24" y="264" width="258" height="105" rx="4"/><text class="title" x="44" y="294">其他 Harness</text><text class="label" x="44" y="323">Codex / Z Code / 其他工具代理</text><text class="minor" x="44" y="348">协议上可接；真实兼容需逐宿主验收</text>
+<rect class="core" x="365" y="38" width="398" height="331" rx="4"/><text class="title" x="387" y="68">AgentSoul Core · 独立进程</text>
+<rect class="layer" x="387" y="84" width="354" height="34" rx="2"/><text class="label" x="401" y="106">I · ECHO：会话、索引、记忆召回、指针</text>
+<rect class="layer" x="387" y="124" width="354" height="34" rx="2"/><text class="label" x="401" y="146">II · VITAL：退化诊断、自主、换气判定</text>
+<rect class="layer" x="387" y="164" width="354" height="34" rx="2"/><text class="label" x="401" y="186">III · 能力：MCP 工具、守卫、路由</text>
+<rect class="layer" x="387" y="204" width="354" height="34" rx="2"/><text class="label" x="401" y="226">IV · 档案：Web 状态台、日记、产物</text>
+<rect class="layer" x="387" y="244" width="354" height="34" rx="2"/><text class="label" x="401" y="266">V · 运维：健康、迁移、检查、守护</text>
+<rect class="layer" x="387" y="284" width="354" height="34" rx="2"/><text class="label" x="401" y="306">VI · 事件：Ingress → Policy → Waker</text>
+<text class="minor" x="387" y="347">人格 / lead 身份 / 宪章 / 凭据安全：横切六层</text>
+<rect class="db" x="837" y="38" width="253" height="106" rx="4"/><text class="title" x="857" y="68">原始权威源</text><text class="label" x="857" y="97">DSH zstd 会话 / 文件 / 原始账</text><text class="minor" x="857" y="123">只读或追加；派生索引不得覆盖</text>
+<rect class="db" x="837" y="168" width="253" height="106" rx="4"/><text class="title" x="857" y="198">AgentSoul session store</text><text class="label" x="857" y="227">frames.jsonl / index.jsonl</text><text class="minor" x="857" y="253">v4 自己产生的对话与快速检索</text>
+<rect class="db" x="837" y="298" width="253" height="106" rx="4"/><text class="title" x="857" y="328">统一 SQLite meta store</text><text class="label" x="857" y="357">ECHO / vectors / source / cursors</text><text class="minor" x="857" y="383">1.2.0 发布证据：schema 13</text>
+<rect class="box" x="365" y="423" width="398" height="80" rx="4"/><text class="title" x="387" y="454">外部事件入口（显式配置）</text><text class="label" x="387" y="482">OneBot / bridge events；默认 off、冲突 fail-closed</text>
+<path class="arrow" d="M282 87 L350 87"/><text class="minor" x="286" y="76">MCP 请求</text>
+<path class="arrow" d="M365 139 L296 139"/><text class="minor" x="296" y="131">exec / receipt</text>
+<path class="arrow" d="M282 316 L350 316"/><text class="minor" x="286" y="305">MCP / HTTP</text>
+<path class="arrow" d="M763 95 L827 95"/><text class="minor" x="766" y="84">读取原文</text>
+<path class="arrow" d="M763 220 L827 220"/><text class="minor" x="766" y="209">append + index</text>
+<path class="arrow" d="M763 346 L827 346"/><text class="minor" x="766" y="335">derived writes</text>
+<path class="arrow-dash" d="M564 423 L564 378"/><text class="minor" x="574" y="406">event policy</text>
+</svg>
+</div>
+<div class="callout gold"><strong>边界判据：</strong>「进程活着 / endpoint 返回 200 / bundle 里有包 / 假宿主通过」都不是动作闭环。一个宿主动作只有在实际调用、明确回执、效果可回取时，才算真实可用。</div>
+<h3>核心调用链</h3>
+<div class="data-flow">
+<div class="flow-step"><b>1 · 宿主查询</b><span>Agent 调 MCP tool；查询/写入意图由 Core 的工具边界与权限策略处理。</span></div>
+<div class="flow-step"><b>2 · Core 判断</b><span>读当前会话、记忆/SQLite、事件台账和能力表，形成可审计的请求。</span></div>
+<div class="flow-step"><b>3 · Host 执行</b><span>ControlHub WS 将受限 cap/action 发给 Bridge；Bridge 调宿主公开能力。</span></div>
+<div class="flow-step"><b>4 · 效果回执</b><span>Host 返回 ok/error；投递成功不自动等于已唤醒、已中断、已改写上下文。</span></div>
+</div>
+</section>
+<section id="layers">
+<div class="section-head"><span class="section-no">03</span><h2>六层职责与实现细节</h2></div>
+<p>这是产品能力层，不等于源码目录层，也不等于 SQLite 表的层数。每层都区分 Core 的所有权和 Host 的执行权；人格、安全、lead/器官身份是横切约束，不另算第七层。</p>
+<div class="layer-list">
+<article class="layer"><div class="layer-top"><h3>I · ECHO：记忆与证据回取</h3><span class="tag work">主力建设中</span></div><p><strong>问题：</strong>信息是什么、从哪里来、能否回到原文。会话写入与索引、关键词/FTS、指针解析、文件扫描、长文本语义向量、句子窗口向量、增量同步都归这里。主要代码：<code>src/session/</code>、<code>src/db/</code>、<code>src/sync/</code>、<code>src/organs/echo-live.mjs</code>。</p><p><strong>所有权：</strong>原始 DSH 日志/文件是原文；SQLite 是可校验、可重建的索引/向量投影。查询命中必须能指向原文。</p></article>
+<article class="layer"><div class="layer-top"><h3>II · VITAL：本轮生命状态</h3><span class="tag work">判定有，部分 Host 动作仍缺</span></div><p><strong>问题：</strong>这一轮还要不要继续、是否退化、何时唤醒/截断/续跑。对应 <code>autonomy</code>、<code>huanqi</code>、<code>degradation</code>、<code>diagnose</code>、<code>context</code>、<code>waker</code> 等器官。</p><p><strong>边界：</strong>Core 判断；Host 执行 turn break、systemPrompt/context 手术。Bridge 0.1.16 的 <code>huanqi.break-turn</code> 是 stub 并回 <code>ok:false</code>，所以不能说「真实换气中断已贯通」。</p></article>
+<article class="layer"><div class="layer-top"><h3>III · 能力：工具与权限路由</h3><span class="tag ok">接口已存在</span></div><p><strong>问题：</strong>此调用是什么能力、是否允许、送去哪里。北向有 MCP/HTTP 工具；南向 ControlHub 按宿主自报的 caps 执行。安全写面清单在 <code>src/security/write-manifest.mjs</code>，工具登记在 <code>src/tools/</code> 和 <code>src/adapters/mcp*.mjs</code>。</p><p><strong>协作约束：</strong>不要把某个宿主 SDK/API 塞进核心策略；需要宿主私有能力时新增/修复薄适配，并写契约测试。</p></article>
+<article class="layer"><div class="layer-top"><h3>IV · 档案：产品与工作可见面</h3><span class="tag ok">代码与界面已在</span></div><p><strong>问题：</strong>状态、日记、产物、模块运行情况如何被人检查。主要在 <code>src/web/</code>、<code>src/yantai/</code> 与 <code>src/db/artifacts.mjs</code>。UI 是观察/操作界面，不是另一套业务真相。</p><p><strong>验收：</strong>读数要说明来源、时间、是否采样；空值、未配置、错误不能显示成健康的 0。</p></article>
+<article class="layer"><div class="layer-top"><h3>V · 运维：生命周期与可诊断性</h3><span class="tag work">基础运行面已建</span></div><p><strong>问题：</strong>服务如何启动、停机、升级、迁移、检查和回滚。核心启动、单实例锁、父进程看门狗、健康接口、版本打包都存在。ECHO 实时写入放子进程，避免 SQLite 同步写阻塞核心 HTTP 事件循环。</p><p><strong>剩余：</strong>生产健康检查必须能识别 v4 派生索引的新鲜度与失败，而不只复用旧 ECHO doctor 的状态；安装器的干净机器端到端验收与回滚演练要单列证据。</p></article>
+<article class="layer"><div class="layer-top"><h3>VI · 事件：输入、判定与唤醒</h3><span class="tag work">Core 已实现；实时源需复验</span></div><p><strong>问题：</strong>收到什么事件、如何去重/过滤/合并、是否值得打扰、怎样记录判定。代码分布于 <code>src/events/</code> 与 waker/decider。</p><p><strong>安全默认：</strong>Ingress 默认 <code>off</code>；direct-ws 与 bridge-events 互斥；未配置/模式冲突不建立连接、不收事件。2026-11-23 的旧 1.0.86 快照记录 OneBot reconnect exhausted；1.2.0 交接未给出新的实时 OneBot 证明，当前状态应重新验，不沿用旧结论。</p></article>
+</div>
+<div class="layer-nav" aria-label="逐层详解快速跳转"><a href="#layer-echo">I · ECHO</a><a href="#layer-vital">II · VITAL</a><a href="#layer-capability">III · 能力</a><a href="#layer-archive">IV · 档案</a><a href="#layer-ops">V · 运维</a><a href="#layer-events">VI · 事件</a></div>
+<div class="layer-details">
+<article class="layer-detail" id="layer-echo">
+<div class="deep-head"><span class="deep-no">I</span><div><h3>ECHO · 记忆、索引与可回取证据</h3><p><strong>它回答：</strong>“这件事在哪里发生、来源是什么、我能否打开原文核实？”ECHO 不负责本轮是否继续（那是 VITAL），也不负责替宿主编辑上下文（那是 Host capability）。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>输入与权威源</h4><p>输入包括 DSH 多帧 zstd 原始会话、AgentSoul 自己写出的 v4 帧、文件产物，以及导入的账本记录。原文留在各自源位置；ECHO 的 SQLite 表和向量都是投影/索引，允许重建，不能反过来冒充原文。</p></div>
+<div class="layer-facet"><h4>内部流水线</h4><p><code>migrate/dsh.mjs</code>/<code>sync/core.mjs</code> 发现和解码源；<code>session/store.mjs</code> 对 v4 自产帧执行 append + index；<code>db/ingest.mjs</code> 按 source、session、seq、hash 入库；<code>db/search.mjs</code>/<code>db/echo.mjs</code> 做 FTS、pointer 与一致性闸；<code>organs/echo-live.mjs</code> 以子进程做定时增量。</p></div>
+<div class="layer-facet"><h4>检索的四种问题</h4><ul><li>关键词/全文：找到提及这件事的帧；CJK 使用 bigram 预筛后再用原文子串核实。</li><li>长文本向量：问“哪一段大体在讲这个主题”。</li><li>句子窗口向量：问“哪一句/哪一小段精确说了这个”。</li><li>open：搜索只给 pointer 与短片段，取证时再按 source/raw path/ordinal 打开原文。</li></ul></div>
+<div class="layer-facet"><h4>关键不变量</h4><ul><li>pointer 有 source namespace；同一个 seq 在不同 source 不可互相替代。</li><li>搜索索引未对齐时返回明确 stale/error，不返回“看似正常但缺行”的部分结果。</li><li>SQLite 只能由明确写者维护；只读 MCP 路径不创建目录、不迁移库、不写索引缓存。</li><li>长文本与窗口向量各有 model key、完整性与失败状态；一个失败不能伪装另一个成功。</li></ul></div>
+<div class="layer-facet"><h4>1.2.0 与当前实现状态</h4><p>1.2.0 把检索、实时导入与 db-sync 的库路径收敛到同一 resolver，并发布两层向量与增量窗口链。发版交接记录：schema 13、长文本 vectors 131,888、窗口 vectors 443,973、一次安装版增量新增 163 个窗口。当前未提交工作树新增并行 window scan 与 schema 14；它属于下一阶段，不属于 1.2.0。</p></div>
+<div class="layer-facet"><h4>主要故障形状</h4><p>原文可读但 index 停更；cursor 与帧尾不一致；同一 seq/hash 冲突；pointer 指到错误 source；模型不匹配或向量 stale；冷启动加载矩阵超出 MCP timeout。UI 要分别展示源读失败、索引 stale、模型缺失与零命中，不能都显示成“没找到”。</p></div>
+</div>
+<div class="layer-facet"><h4>ECHO 内部记忆模型 L0–L5（不是上面的六个产品层）</h4><p>旧 ECHO 权威口径用 L0–L5 描述记忆从当下到回取的结构。它与 AgentSoul v4 的 ECHO/VITAL/能力/档案/运维/事件六层不是同一套编号。下表是概念映射，不表示 v4 已把每个旧服务一比一迁完。</p><div class="table-wrap"><table><thead><tr><th>ECHO 内部层</th><th>记忆职责</th><th>v4 当前映射/边界</th></tr></thead><tbody>
+<tr><td>L0 · 时钟与心跳</td><td>现在几点、距上轮多久、索引任务/存活迹象</td><td>时间/空闲读数在 <code>organs/context</code>，tick 在 events/scheduler/autonomy 等模块；不是旧 DSH heartbeat 插件的原样复制。</td></tr>
+<tr><td>L1 · 自我与热记忆</td><td>稳定人格骨架、用户画像、少量热记忆摘要</td><td><code>persona/layer</code> 装 CORE/WORK/CONTEXT 并显式报告裁剪；Mnemon 热记忆仍是外部记忆域，v4 的 probe 是只读观测，不代表 v4 拥有 Mnemon 写权。</td></tr>
+<tr><td>L2 · 工作台</td><td>当前模型看到的本轮上下文，是六个 ECHO 层里唯一允许被压缩/丢弃的层</td><td>attached 模式下 DSH 是上下文真实所有者；v4 可读取 state、注入建议或请求 Host context 操作，但不能把其 own session store 当成 DSH 当前 prompt。</td></tr>
+<tr><td>L3 · 一手层</td><td>会话原文、账本原件、书房/文件原件</td><td>原文件和 zstd 日志保持权威；导入只建索引。SQLite ledger 有显式导入来源与 JSONL fallback，不应把不同副本默认为已同步。</td></tr>
+<tr><td>L4 · 索引与图记忆</td><td>摘要/原话索引、来源指针、语义关联</td><td>v4 SQLite 放 frame/FTS/ECHO 派生索引和 vectors；Mnemon graph/memory spaces 是外部子系统，二者不能因“都叫记忆”就说成同一张图或同一个 DB。</td></tr>
+<tr><td>L5 · 检索与门牌</td><td>查询入口、按 pointer 回到原文</td><td>由 <code>soul_query</code>/<code>soul_echo_search</code>/<code>soul_echo_open</code>/<code>soul_frame</code> 等 MCP/内部 adapter 承担；检索片段不是原文，最终核实必须 open。</td></tr>
+</tbody></table></div></div>
+</article>
+<article class="layer-detail" id="layer-vital">
+<div class="deep-head"><span class="deep-no">II</span><div><h3>VITAL · 本轮运行状态、退化判定与自主节奏</h3><p><strong>它回答：</strong>“当前这一轮是否仍健康、应观察/介入/停止，何时可以向主导会话发起一次动作？”它不是普通记忆搜索，也不应直接把判定等同于 Host 已执行。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>输入</h4><p>Core 自己的 turn/frame 序列；Host Bridge 按 session 上报的 contextTokens、contextWindow、outputTokens、turnId、activity 时间；配置的目标 lead、静默窗口、阈值与显式开关。缺少真实读数时保留 <code>unknown</code>/<code>null + reason</code>，不把缺读数解释成零。</p></div>
+<div class="layer-facet"><h4>器官分工</h4><ul><li><code>organs/context.mjs</code>：当前时钟、空闲时间展示、保守 token 估计与 watermark 提示。</li><li><code>organs/degradation.mjs</code>：把上下文比例、低/空输出等证据分项计入 reasons，分为 ok/watch/intervene；总分可复核，不是黑盒模型分数。</li><li><code>organs/huanqi.mjs</code>：识别当前轮精确重复尾部/重复材料等 stall 形状；repeatRatio 只作诊断量，不单独当循环判据。</li><li><code>organs/diagnose.mjs</code>：事后扫描 spin/empty/repeat/dup 并返回证据 pointer，不改历史。</li><li><code>organs/autonomy.mjs</code> + <code>lead-target.mjs</code>：周期判断静默与 target；留空动态跟随当前 lead，解析不出就不发。</li></ul></div>
+<div class="layer-facet"><h4>判定流程</h4><p>先从真实来源拿状态 → 检查配置/target/活动证据 → 形成结构化 phase/reasons/action → 只有 capability 可用且目标、宪章及开关都满足时，才向 ControlHub 请求 Host action。Autonomy 默认 disabled，不再回落为 Core 自己擅自起一轮。</p></div>
+<div class="layer-facet"><h4>动作边界</h4><p>VITAL 可以说“建议 followup/换气/只观察”，但打断当前 DSH turn、修改宿主上下文、投递 followup 都必须由 Bridge 完成并回 receipt。现有 Bridge README 把 <code>huanqi.break-turn</code> 标成 stub；因此可验证算法与真实中断能力必须分开列。</p></div>
+<div class="layer-facet"><h4>安全水位与状态</h4><p>context watermark 代码给出 0.45/0.60/0.80 三档提示；这类指标是保护与提示，不是结果评分，也不是压缩动作本身。粗估只可用于提示，不得取代 Host 真 usage/pressure。一个安全状态机要分辨 disabled、unknown、idle、autonomous；UNKNOWN 时不动作。</p></div>
+<div class="layer-facet"><h4>典型故障与验证</h4><p>自己写 session 文件 mtime 会污染活动判据；未连接 Host 的 state 不能当活跃会话；默认 target 不能偷偷变成“挑第一个 root”；repeatRatio 随文本变长而上涨，不能单独误判循环。应分别测未知状态拒绝、lead 换届、warm-up、退避、重复投递与 Host stub。</p></div>
+</div>
+</article>
+<article class="layer-detail" id="layer-capability">
+<div class="deep-head"><span class="deep-no">III</span><div><h3>能力层 · MCP 工具面、宿主控制面与写入治理</h3><p><strong>它回答：</strong>“这次请求是什么能力、调用者能做吗、由哪个进程执行、效果如何证明？”能力层是两个进程之间的协议边界，不是一个任意 RPC/shell 通道。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>北向：Harness 调 Core</h4><p><code>adapters/mcp-tools.mjs</code> 是共享工具定义；stdio adapter 给可 spawn MCP 的宿主用，HTTP MCP 给只支持网络调用的宿主用。stdio 在线时代理到 7310 主 Core，离线只读路径只允许查询，写调用 fail-closed；HTTP 与 stdio 共用工具和 write manifest，避免两套工具/权限漂移。</p></div>
+<div class="layer-facet"><h4>南向：Core 请求 Host</h4><p><code>control/hub.mjs</code> 持有宿主连接表、caps、最近 state、待回执命令及超时。Host 先 hello 自报能力，Core 再 welcome；state 是观测数据；exec/result 是请求/结果；invoke/invoke-result 是反向工具转发；push/订阅带游标处理宿主事件回流。连接成功不证明某项 cap 可用。</p></div>
+<div class="layer-facet"><h4>内部工具注册与守卫</h4><p><code>tools/registry.mjs</code> 为 Core 自跑 loop 注册 JSON Schema 参数、handler、scope 与 timeout。守卫是单调的：返回拒绝理由只能拒绝，没有 allow 分支可把此前的否决翻回去。attached 模式的 MCP 工具与 standalone loop 是两种执行入口，不应混为一套宿主。</p></div>
+<div class="layer-facet"><h4>统一写面与只读模式</h4><p><code>security/write-manifest.mjs</code> 集中分类 MCP/HTTP 写动作和事件写域。只读不是“调用者记得别写”，而是在调用路径、store 方法和 event ingress 各层结构拒绝。缺少或无法判定 charter 时不能默认 pass；不允许任意方法名透传。</p></div>
+<div class="layer-facet"><h4>一次 Host action 的闭环</h4><p>构造目标明确的 command（session/turn/cap/action/args/期望值）→ 核对 host 自报 caps 与 stub 声明 → 带命令 id 发给 Bridge → 等待对应 id 的 result → 记录 status/detail → 需要时再 open receipt/pointer 证明 landed effect。accepted 仅代表 Host 接收，applied 才需要真实效果证据。</p></div>
+<div class="layer-facet"><h4>当前缺口</h4><p>Bridge 0.1.16 的 followup/context 等能力代码存在；huanqi 与 pruner 明确是 stub。真实宿主的 pointer/landedSeq、断线重连、并发命令、超时取消与动作副作用仍要逐 cap 验收。第二个 Harness 目前是协议目标，不是已验证产品承诺。</p></div>
+</div>
+<div class="flowline"><strong>调用依赖：</strong> MCP/HTTP → shared tool schema → write manifest / Core handler → ControlHub → Host Bridge → DSH public surface → result/receipt。</div>
+</article>
+<article class="layer-detail" id="layer-archive">
+<div class="deep-head"><span class="deep-no">IV</span><div><h3>档案层 · 状态投影、日记与可追溯产物</h3><p><strong>它回答：</strong>“人如何看见 Core 正在做什么、产物在哪里、磁盘上的文件是否仍与登记信息一致？”档案层的目标是可理解、可核对，不另造一份正文真相。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>HTTP/Web 视图与 API</h4><p><code>web/server.mjs</code> 提供静态 WebView 页面与 JSON API。overview/runtime-status 汇总 Core、ControlHub、MCP Hub、LLM 与可用的 DSH 观测；读不到要表示 unavailable/UNCONFIGURED/null，不能拿 0 伪装成真实读数。写 API 仍受统一 write-manifest 约束。</p></div>
+<div class="layer-facet"><h4>砚台与日记</h4><p><code>src/yantai/panel.mjs</code> 把水位、未结事件、近期账本、检索入口聚合成读模型；它不负责改变这些业务状态。日记模块读取源文件并呈现，文件本身仍为权威。面板数据过期或来源缺失时，应显式标注采样时间与状态。</p></div>
+<div class="layer-facet"><h4>Artifacts 登记</h4><p><code>db/artifacts.mjs</code> 以 source root + 相对路径确定产物身份，登记 kind/title/bytes/SHA-256/producer 与 present/stale/missing 状态。正文不复制进 DB；verify 是只读核验，若磁盘变化要走显式 update，不能在 GET 里暗改登记。</p></div>
+<div class="layer-facet"><h4>变更历史</h4><p>产物元数据可更新，但 artifact events 只追加，记录 registered/content-changed/status-changed/metadata-updated。相同内容重放不应制造假变化；路径需同时通过 realpath 和库层相对路径约束，防止符号链接越界。</p></div>
+<div class="layer-facet"><h4>层内输入 / 输出</h4><p><strong>输入：</strong>Core/DB 的只读快照、文件元信息、器官状态与 health result。<br><strong>输出：</strong>页面读模型、API JSON、日记正文入口、产物 pointer/hash 与状态。<br><strong>不输出：</strong>推理策略、事件决策、秘密原文或第二份文件正文。</p></div>
+<div class="layer-facet"><h4>典型故障与验证</h4><p>静态页面的旧读数、API 失败被显示成空、0 与 null 混淆、artifact path 指向根外、文件 hash 与登记状态不一致。验收需同时测数据层、API payload 和页面显示，不能只测“路由 200”。</p></div>
+</div>
+</article>
+<article class="layer-detail" id="layer-ops">
+<div class="deep-head"><span class="deep-no">V</span><div><h3>运维层 · 进程生命周期、迁移、可观测性与发布</h3><p><strong>它回答：</strong>“服务能否被可靠启动、被明确判断健康、被安全升级，并在异常时留下足够证据？”它负责服务运行与变更纪律，不代替 ECHO 数据策略或 VITAL 的业务判断。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>启动与配置</h4><p><code>src/index.mjs</code> 是兼容入口；<code>src/core-entry.mjs</code> 组装 Config、SessionStore、SQLite、器官、事件、ControlHub、HTTP/MCP 与关停路径。<code>config.mjs</code> 集中 default、环境覆盖和路径解析，分发版不能硬依赖开发机目录。生产凭据由受控 config/API-key source 处理，不进入仓库。</p></div>
+<div class="layer-facet"><h4>进程安全与关停</h4><p><code>core-guard.mjs</code> 原子创建 single-instance lock，防多个 Core 共写同一数据目录；loop-stall probe 记录事件循环长阻塞。<code>parent-watchdog.mjs</code> 观察启动壳 PID，父进程消失时让 Node Core 退出。shutdown 走 loopback 优雅路径并关闭 WS，而不是只杀进程。</p></div>
+<div class="layer-facet"><h4>重活与增量作业</h4><p>SQLite 同步 importer、zstd 解码、大批量向量化都可能阻塞 Node event loop，所以 ECHO live 将导入放到 child process，Core 只管理 single-flight、阶段、receipt 和轻量状态文件。写进程结束后根据持久 cursor 恢复，不依赖进程内临时游标。</p></div>
+<div class="layer-facet"><h4>数据库迁移与只读</h4><p><code>src/db/engine.mjs</code> 是 node:sqlite 的入口；migration 有版本与 checksum。发布过的 SQL 文本不可编辑，新增结构追加 migration。启动代码显式迁移；只读 connection 不自动升级库，也不应创建缺失目录/写入缓存。</p></div>
+<div class="layer-facet"><h4>监控对象必须一致</h4><p>“Core health ok”只证明进程与健康接口；“旧 ECHO doctor green”不必然证明 v4 echo_words/window vectors 新鲜。运营层应分别看 Core、Host Bridge、OneBot ingress、source cursor、index alignment、vector coverage、last successful import 和错误账。</p></div>
+<div class="layer-facet"><h4>发布职责</h4><p>源码 tag、release notes、构建清单、安装版 payload、portable/Setup assets 与安装后健康状态是不同证据。升级顺序要从 production payload 构建；发布说明与 README 更新记录同一变更提交。当前仓库的 CI/branch protection 未启用证据，运维保护需由协作者共同补上。</p></div>
+</div>
+<div class="callout warn"><strong>失效时：</strong>端口被占、锁仍被旧 PID 持有、同步作业长阻塞、SQLite migration checksum mismatch、索引子进程失败、shutdown 不优雅。排障应依赖 PID/lock/phase/span/receipt，而不是强删锁、直接杀进程或把空读数解释成“没有数据”。</div>
+</article>
+<article class="layer-detail" id="layer-events">
+<div class="deep-head"><span class="deep-no">VI</span><div><h3>事件层 · 外部事实进入、判定、唤醒与回复闭环</h3><p><strong>它回答：</strong>“收到什么、是否值得叫醒 Agent、应叫哪个会话、消息是否真的发出并得到结果？”事件层把 transport 和业务策略拆开；收进一条消息不自动获得行动授权。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>1 · Ingress 适配器</h4><p><code>events/index.mjs</code> 只允许 off / direct-ws / bridge-events 三种互斥 mode。默认 off；错误配置、同时开启两路或只读态都不得连线。<code>ingress-onebot.mjs</code> 是结构性 receive-only：不提供 send API，默认 allow none，丢掉自身消息并对 token/message 做脱敏。</p></div>
+<div class="layer-facet"><h4>2 · Envelope 与 append-only 事件账</h4><p>传入消息先形成标准 Envelope；<code>events/store.mjs</code> 是事件目录唯一 writer，记录 envelopes、派生 events、cursor/status 快照及 errors。原始队列由 Core 只读，不能为方便另造第三份权威。readonly 时连事件目录都不新建，拒绝必须可见。</p></div>
+<div class="layer-facet"><h4>3 · 聚合与策略判定</h4><p><code>derive/coalesce</code> 按会话与时间窗口把连续帧折成 event；event 本身只保存 frameIds，不复制正文。<code>decide.mjs</code> 回到帧账取得文本后调用纯策略函数：私聊、must mention、群活跃度/白名单分别判定。普通插话必须由显式开关及 cooldown/engage 状态支撑，默认关。</p></div>
+<div class="layer-facet"><h4>4 · 唤醒与宪章闸</h4><p><code>wake.mjs</code> 只将 event + frameIds + allowlist 翻译成受限正文；缺帧、无文本、不在 allowlist 或超限都返回错误，不直接投递。<code>guard.mjs</code> 对外部执行请求检查硬线与越权；规则可判的走确定性规则，模糊/LLM 不可用时回 ask/unchecked，不能静默 pass。</p></div>
+<div class="layer-facet"><h4>5 · 投递、读取回复、出站</h4><p><code>deliver.mjs</code> resolve + followup 成对执行；同一 chat 串行、eventId 防进程内重复、开关缺省不投。followup 成功后，<code>reply.mjs/respond.mjs</code> 只读取比投递 watermark 更新且已 turn/end 的完整回复，禁止把 reasoning 发出；<code>adapters/outbox.mjs</code> 集中出站、白名单、脱敏和效果统计。</p></div>
+<div class="layer-facet"><h4>6 · 状态机与审计</h4><p><code>waker.mjs</code> 的队列与判定台账分开：pending → woken → decided → done/held/auditing/stuck/blocked。charter 合法值 pass/ask/block/unchecked；缺失回到 unchecked。event decision 与 command receipt 都应能复查谁在何时做了什么，不能把“已排队”写成“已送达”。</p></div>
+</div>
+<div class="flowline"><strong>端到端链路：</strong>OneBot/Bridge frame → Envelope（原始事实）→ coalesce（closed event）→ decide（该不该回）→ wake（拼正文，不投递）→ guard/charter → dispatch/followup → reply reader（完整新 turn）→ outbox（真实发送）→ receipt/status。</div>
+<div class="callout warn"><strong>事件层最容易误判的点：</strong>Ingress connected、事件写入、决策通过、followup accepted、回复读取、QQ 出站是六个不同状态。每一段都必须有独立计数与失败码；测试环境可以用 fake gateway，生产验收还要单独证明真实链路当前已启用。</div>
+</article>
+<div class="layer-detail" id="layer-crossflow">
+<div class="deep-head"><span class="deep-no">↔</span><div><h3>跨层链路：六层不是六个互不相干的插件</h3><p>下面四条流程把 Layer I–VI 接成运行时系统。每条都有权威数据源、判定者、执行者和效果回执。</p></div></div>
+<div class="layer-facets">
+<div class="layer-facet"><h4>A · 召回一段旧事实</h4><p>III MCP 接收 query → I ECHO 在 SQLite 派生索引筛候选 → 返回 source pointer 与片段 → I/ECHO open 回到 L3 原文 → IV 可显示引用来源。索引有 hit 但 pointer open 失败时，结果不能标成已核实。</p></div>
+<div class="layer-facet"><h4>B · 上下文可能退化</h4><p>III Bridge 上报 state → II context/degradation 分析 evidence → II 生成观察/干预建议 → III ControlHub 检查 cap 与目标 → Host 执行中断/上下文手术/followup → III receipt 证明结果 → IV 展示状态。没有 Host effect receipt 时仍是“建议”或“已发请求”。</p></div>
+<div class="layer-facet"><h4>C · QQ 消息触发回复</h4><p>VI ingress 只收 → VI envelopes/event append → VI policy/charter 判定 → I 按 frameIds 取原文 → III 按 target dispatch 到 lead → II 负责当前会话状态，不替人作承诺 → VI 回复读取与 outbox → IV 面板记录计数与失败。任一缺口都不能由下一层用“默认成功”补过去。</p></div>
+<div class="layer-facet"><h4>D · 新产物可审计</h4><p>IV 文件仍是真源 → IV Artifact Registry 记录相对路径与 hash → V 发布/备份工具保存 manifest 与版本 → I 可将其索引为可检索来源 → 查询结果再经 L5 pointer 回到文件。哈希不一致只表示 stale，验证器不擅自修文件。</p></div>
+</div>
+</div>
+</div>
+</section>
+<section id="data">
+<div class="section-head"><span class="section-no">04</span><h2>数据面、唯一权威与 ECHO 闭环</h2></div>
+<div class="table-wrap"><table><thead><tr><th>数据面</th><th>内容</th><th>v4 对它做什么</th><th>不要混淆</th></tr></thead><tbody>
+<tr><td>原文面</td><td>DSH 多帧 zstd 会话、v4 自身 frames、文件与遗留 JSONL</td><td>按 source/namespace 建指针；读原文或追加当前文件</td><td>不得用摘要/FTS/向量代替原文；原始日志读取失败不应报成「搜不到」。</td></tr>
+<tr><td>会话写入面</td><td><code>data/sessions/&lt;id&gt;/frames.jsonl</code>、<code>index.jsonl</code>、缓存/指纹</td><td>SessionStore 支持快速检索；写入和索引在同次调用完成</td><td>多进程不得各持一份可写 store；只读进程不能靠构造 store 偷建目录。</td></tr>
+<tr><td>派生索引面</td><td>统一路径计算出的 <code>meta.sqlite</code>：frames/FTS、ECHO words/summaries、向量、游标、迁移、ledger 等</td><td>索引、搜索、源对账、产物登记、ECHO vector/window query</td><td>这是派生账，不是源文件；修改 schema 只追加 migration，不能重写已发布迁移文本。</td></tr>
+<tr><td>事件与操作面</td><td><code>data/events/</code> 事件写域、Core/Host command 与 result、运行回执</td><td>去重、判 charter、只由唯一 owner 写入并给出状态</td><td>“accepted/已发送”不等于“applied/效果真实发生”；未判定不能默认 pass。</td></tr>
+</tbody></table></div>
+<h3>ECHO 实时检索链</h3>
+<div class="data-flow">
+<div class="flow-step"><b>原始日志</b><span>以只读方式枚举/逐帧解码；字节边界处理超大 zstd 帧。</span></div>
+<div class="flow-step"><b>增量导入</b><span>按 source 游标与指纹推进，内容 hash/namespace 用于防错源、冲突检测。</span></div>
+<div class="flow-step"><b>多种索引</b><span>关键词/全文、摘要与来源、长文本 vectors、句子 windows 分层独立。</span></div>
+<div class="flow-step"><b>指针开原文</b><span>搜索只给候选与 pointer；open 再按 source/raw path 读取原件并核对。</span></div>
+</div>
+<div class="metric-row">
+<div class="metric"><b>13</b><span>1.2.0 发布交接中的 SQLite schema 版本</span></div>
+<div class="metric"><b>131,888</b><span>发布交接中的长文本 vectors</span></div>
+<div class="metric"><b>443,973</b><span>发布交接中的句子窗口 vectors</span></div>
+<div class="metric"><b>163</b><span>安装版 incremental 一轮实际新增 windows</span></div>
+</div>
+<p class="small">数字取自 2026-11-27 1.2.0 发版交接与 release notes；它们是该次检查的计数，不代表现在仍是最新库水位。当前未提交工作树提出 schema 14/window scan 变化，见下方快照边界。</p>
+<div class="callout warn"><strong>当前最明确的 ECHO 性能问题：</strong>句子窗口语义检索冷启动约 62 秒，而 MCP Hub 转发预算是 20 秒；热缓存调用才快。可选的工程解法是 Hub timeout 提升/调用前预热，但需要独立冷启动、重启后与并发验收，不能把 warm TTL 命中当成修复证明。</div>
+<h3>账本与溯源</h3>
+<p>AgentSoul 的 <code>mo_ledger</code> 有 SQLite append-only 触发器及 <code>lead/promise</code> 写入闸；导入的历史行带批次/原行号，不参与「谁是当前 lead」的判定。运行器保留 JSONL 读取/过渡 fallback；代码明确记录 SQLite 写失败与可能落后状态。合作 PR 应说明这次改动写的是哪一面、谁是唯一 writer、何种回执证明落盘，不能把事件台账、长期账本和源 JSONL 混称一个 ledger。</p>
+</section>
+<section id="history">
+<div class="section-head"><span class="section-no">05</span><h2>开发历程：从插件零件到独立 Core</h2></div>
+<div class="timeline">
+<div class="milestone"><time>2026-10-16 · 插件阶段</time><strong>先按 DSH 插件方式搭“agent 灵魂”</strong><p>六层 ECHO/VITAL 说明、installer/scaffold 与 DSH organs 并存。历史设计明确：说明书与器官零件分仓，插件受宿主生命周期与 API 版本牵引。</p></div>
+<div class="milestone"><time>2026-10-28 · 结构复核</time><strong>定义核心层与硬边界</strong><p>ECHO 负责信息和回取，VITAL 负责当前轮容量/方向，墨账本保存“发生过”；会话原文与门牌是共同地基。SELF/人格是成本敏感的横切层。</p></div>
+<div class="milestone"><time>2026-10-30 · 单仓决定</time><strong>退役 organs 分仓，合并有效器官</strong><p>审计发现不能盲信“本机副本最新”，要逐包核对；决定只保留 soul 仓库，器官作为 v4 Core 模块或 v4 仓库插件管理。</p></div>
+<div class="milestone"><time>2026-11-02—04 · v3 总账与自主机制</time><strong>把方案拆命题、逐件落盘</strong><p>补足调度、自主、事件台账、跨会话唤醒、能力边界；在旧 DSH 插件形态继续证明失效点与依赖。</p></div>
+<div class="milestone"><time>2026-11-07 · 解耦成为产品决策</time><strong>v4 不再作为任何单一 Harness 的插件</strong><p>原因是宿主升级会破坏兼容，目标是多个 Harness 只需配置协议地址。v4 改为独立进程、独立软件与数据目录；主模式 attached，standalone 是兜底。</p></div>
+<div class="milestone"><time>2026-11-09 · 架构定稿</time><strong>六层职责、三数据面、SQLite 迁移阶段</strong><p>定义一个 Core、北向 MCP/HTTP、南向 WebSocket Host Bridge、原文/索引/缓存三数据面；把“代码有、已接线、真机效果”拆成不同验收列。</p></div>
+<div class="milestone"><time>2026-11-10—14 · Core 收编</time><strong>运行壳、事件、Aurabot、账本与检索逐步并入</strong><p>形成 core-entry、web UI、session store、MCP adapters、事件/唤醒器官与宿主 Bridge。旧 v3 能力不是全部复制，而是按“复用、重做、薄驱动、过渡保留、不迁”逐项处理。</p></div>
+<div class="milestone"><time>2026-11-18—24 · 生产化与失效审计</time><strong>修正超大日志解码、路径、Bridge/部署与权限缺口</strong><p>让 ECHO 从手工影子建库走向常驻增量；对同名多路径、缓存、冷启动、Host ACK、发布回滚等逐项记录证据和未验范围。</p></div>
+<div class="milestone"><time>2026-11-26—27 · 1.2.0 发布</time><strong>统一记忆库、两层向量、实时窗口增量</strong><p>发版交接记录 schema 13/gen 681、超大 zstd 字节级解码、两类向量和实时链成功；1.2.0 tag 与 v4 HEAD = 52db087。</p></div>
+</div>
+</section>
+<section id="status">
+<div class="section-head"><span class="section-no">06</span><h2>当前进度：发布版与工作树分账</h2></div>
+<div class="callout gold"><strong>审查基准：</strong>仓库的历史状态文件有多个已过期快照。此表优先取 2026-11-27 10:33 的 1.2.0 发版交接、当前 Bridge README/代码、v4 tag 与 18:00 的本机 Git 状态；未在本轮重新启动 Core 或连接真实 QQ/DSH 做运行测试。</div>
+<div class="table-wrap"><table><thead><tr><th>能力 / 子系统</th><th>现在能说到哪</th><th>证据边界</th></tr></thead><tbody>
+<tr><td>独立软件与 1.2.0 发布</td><td><span class="tag ok">已发布并安装版验证</span></td><td>1.2.0 tag/commit 52db087；交接称 631 文件 payload 全一致，portable 与 Setup 上传；本机安装 Core 运行的是 app/1.2.0 且 health/LLM 可用。没有在本轮重做干净机器全新安装。</td></tr>
+<tr><td>数据路径统一</td><td><span class="tag ok">该版本修复</span></td><td>1.2.0 release notes：检索、ECHO live、db-sync 统一解析同一 meta.sqlite；verify-dead-paths 记录 fail=0 / ok=8。路径公式集中是后续要守的契约。</td></tr>
+<tr><td>超大 zstd 导入</td><td><span class="tag ok">有真实样本实测</span></td><td>三个 66–70MB 源各解出约 14.8 万条、badFrames=0；逐字节切行修复 V8 大字符串上限。</td></tr>
+<tr><td>ECHO 搜索与向量</td><td><span class="tag ok">1.2 已发布</span></td><td>长文本与句子窗口语义搜索均接入；发布交接报告向量数、安装版一轮新增 163 个 windows、窗口回执 ok。冷启动 62 秒仍超过 MCP 20 秒预算。</td></tr>
+<tr><td>Core ↔ DSH</td><td><span class="tag work">部分真实、部分 stub</span></td><td>Bridge 0.1.16 列出 followup/session/sessions/workspaces/agent/events/service/context；<code>huanqi</code> 永远拒绝成功，<code>pruner</code> 默认 stub/关闭。每项仍需按 release 后真实 Host 回执验收。</td></tr>
+<tr><td>事件/OneBot/QQ</td><td><span class="tag gap">1.2 后未给新实时证据</span></td><td>事件代码默认 off；最近明确运行快照为 1.0.86（11-23），当时 OneBot 未 ready。不能把该历史状态当成今天仍坏，也不能说已修。</td></tr>
+<tr><td>跨 Harness 接入</td><td><span class="tag work">协议设计在，覆盖未证实</span></td><td>当前产品说明仍说唯一正式对接 Host 是 DSH。其他 Harness 能否完成会话同步、注入与南向动作尚无独立 E2E 证据。</td></tr>
+<tr><td>本机 v4 工作树</td><td><span class="tag work">未提交 ECHO 开发</span></td><td>HEAD 仍是 release 1.2.0；另有 13 个未提交源码路径：包括 mcp-tools/core-entry、echo vectors/windows/cache、schema、migration-014、window scan worker/pool、向量化脚本及两份 scan selftest。它们不属于 1.2.0 tag；本手册是额外新增的 docs 文件。</td></tr>
+</tbody></table></div>
+<div class="callout warn"><strong>发布状态和源码状态必须分开：</strong>当前本机 <code>schema.mjs</code> 有未提交改动并出现 schema 14，发布交接的 1.2.0 基线则是 schema 13。合并 schema 14 前先审迁移、测试历史库升级/回滚与冷启动行为，再决定版本号和发布公告。</div>
+</section>
+<section id="gaps">
+<div class="section-head"><span class="section-no">07</span><h2>缺口与风险排序</h2></div>
+<ol class="gap-list">
+<li><div><strong>修好新协作者的入口与发布真相。</strong><p>README 一处仍说最新 Release 1.0.87、列 1.0.107 hotfix；本机 tag 已到 1.2.0。仓库 README 也警告 clone 默认 main 会拿到旧 v3。建议：把 v4 设为默认分支或持续明确引导，整理 1.2.0 下载/升级说明，并在同一 PR 更新 README 与 release notes。</p></div></li>
+<li><div><strong>冷启动窗口检索必须符合 MCP 时限。</strong><p>62 秒首调超过 20 秒 Hub 转发预算；应分别测冷进程、热缓存、模型未装/数据库体量增长，选择预热、timeout 或异步状态查询，并证明失败有明确状态，不是空结果。</p></div></li>
+<li><div><strong>把当前未提交 ECHO 变更收成可评审阶段。</strong><p>11 个路径横跨 core、MCP、SQLite schema、向量缓存与 worker。建议先在单独 issue/PR 中写清迁移目标、并发/锁策略、暂停恢复、取消与完整性判据；拆成一个 schema/API contract PR 和一个 worker/调用链 PR，避免混合发布。</p></div></li>
+<li><div><strong>结束 Bridge stub，或者在产品文案明确它暂不提供。</strong><p><code>huanqi.break-turn</code> 和 <code>pruner.targeted-cleanup</code> 当前拒绝成功/默认不 live。需要真实 DSH surface、target/turn 防护、效果回执、重新连接和故障测试；仅仅连上 ControlHub 不算完成。</p></div></li>
+<li><div><strong>重测事件链的当前生产状态。</strong><p>OneBot 最新明确失败快照来自 11-23 的旧版本。重新验证当前 Core/Bridge/网关版本、Ingress mode、事件计数、lead relay 与回复回执；测试前不读取或复制凭据，也不发真实消息作为冒烟测试。</p></div></li>
+<li><div><strong>给 v4 增加第二个 Harness 的最小真实试点。</strong><p>先选一个能提供 MCP 的宿主；验会话身份、读写边界、上下文注入和 pointer open。若只有北向 MCP 而没有 Host Bridge，就明确标注“可召回，不可主动调度/动宿主上下文”。</p></div></li>
+<li><div><strong>把“健康”变成对 v4 真实索引的健康。</strong><p>11-19 的 ECHO 只读报告记录过旧 doctor 与 v4 派生索引不是同一健康面，且历史上有 dangling pointers/新鲜度不明。1.2.0 实时链已进步，但需要基于当前 schema 与库重新核 freshness、source-to-cursor、pointer open 与 rebuild；不要沿用旧数字当今天读数。</p></div></li>
+<li><div><strong>补共享开发的自动门禁。</strong><p>本机仓库没有 <code>.github/</code> 工作流目录；根 package scripts 暴露的是启动与 syntax check，另有 42 个 test 文件。先做 GitHub Actions：Node 版本矩阵、语法检查、目标 tests、schema migration smoke、Bridge/MCP packaging smoke、敏感文件拒绝清单；CI 结果附到 PR。</p></div></li>
+</ol>
+<h3>状态判断规则</h3>
+<p><span class="tag info">设计</span> 写过方案；<span class="tag work">实现</span> 代码里有；<span class="tag work">接线</span> 有真实调用者/工具注册；<span class="tag ok">效果</span> 有宿主回执、真实读数或 pointer 可取回。只有最后一项通过，才写“端到端完成”。</p>
+</section>
+<section id="workflow">
+<div class="section-head"><span class="section-no">08</span><h2>GitHub 协作规范与简单工作流</h2></div>
+<h3>贡献规则</h3>
+<div class="checklist">
+<div class="check"><b>范围小且可归属</b>一个 issue / PR 聚焦一个模块或一个契约；跨六层变更先提设计说明，不让多个 PR 同时改核心接口。</div>
+<div class="check"><b>统一从 v4 开始</b>新分支基于 <code>v4</code>，PR base 明确选 <code>v4</code>。不要把 v3 的 main 当 v4 parent。</div>
+<div class="check"><b>数据写权唯一</b>每张文件/表/队列声明唯一 writer；raw source 不覆盖；SQLite migration 只增不改旧 migration。</div>
+<div class="check"><b>能力契约先于实现</b>新增 cap/API 必写 input、result、timeout、幂等、错误、权限、stub 行为与回滚，不做任意方法透传。</div>
+<div class="check"><b>凭据与本地数据不进 PR</b><code>config.json</code>、API keys、cookie、token、会话、生产 data、模型、安装包都不提交。review diff 不只看代码，也查新增文件。</div>
+<div class="check"><b>证据按实际层级写</b>分别注明静态测试、fake Host、临时 SQLite、安装包、真实运行 Host；“200 OK”或“accepted”不代替动作结果。</div>
+</div>
+<h3>一个 issue 到合并的工作流</h3>
+<ol class="steps">
+<li><div><strong>开 Issue，写验收。</strong>说明用户问题、归属层、数据权威、不可做的事、通过标准、回滚方式。未知项标“待测”，不要先把愿望写成实现。</div></li>
+<li><div><strong>从 v4 建分支。</strong><pre>git fetch origin
+git switch -c feat/123-echo-window-resume origin/v4
+# 或 fix/123-bridge-ack-timeout</pre>分支名建议 <code>feat/123-...</code>、<code>fix/123-...</code>、<code>docs/123-...</code>。</div></li>
+<li><div><strong>在本地做最小验证。</strong><pre>npm run check
+node --test test/&lt;相关测试文件&gt;.test.mjs
+# 插件改动另跑对应目录的 syntax / selftest / packaging:smoke</pre>涉及 schema、pointer、权限、写面或 Host cap 时增加 TEMP fixture；不要对着共享生产库做破坏性验证。</div></li>
+<li><div><strong>提交并推送自己的分支。</strong><pre>git add &lt;明确的文件&gt;
+git commit -m "fix(echo): resume window indexing safely"
+git push -u origin feat/123-echo-window-resume</pre>禁止把模型、日志、个人 config、历史备份夹一并 add。</div></li>
+<li><div><strong>开 PR，base 选 v4。</strong>模板至少列：关联 Issue、变更/不变更、证据级别、命令及结果、schema/数据迁移、风险、回滚、README/release-note 是否同步。小 PR 更容易独立复核。</div></li>
+<li><div><strong>独立 Review 与 CI。</strong>检查权限边界、唯一写者、错误是否静默降级、cold path、遗漏测试与误提交文件。CI 全绿后由仓库 owner/获授权 maintainer 合并；敏感运行验收由 owner 控制。</div></li>
+<li><div><strong>发版单独成单。</strong>版本号、源码、README 更新公告、release notes、构建清单在同一发布变更里对齐；按仓库 release pipeline 顺序部署、打包、上传，再核 tag/commit/assets/hash。未经授权的协作者不替 owner 建 tag、改仓库设置或访问生产密钥。</div></li>
+</ol>
+<div class="callout"><strong>建议设定的保护：</strong>把 <code>v4</code> 作为默认分支；禁止直接 push；要求 PR 与至少一位 review；要求 GitHub Actions 通过；对 schema/core/permissions 标记 CODEOWNERS。当前仓库没有观察到 <code>.github/</code> 工作流目录，且 branch protection 状态本轮未检查，所以这些是建议，不是当前已启用的设置。</div>
+</section>
+<section id="invite">
+<div class="section-head"><span class="section-no">09</span><h2>邀请协作者进入个人仓库</h2></div>
+<p>GitHub 官方对个人账号仓库的路径是仓库 <strong>Settings → Access → Collaborators</strong>（部分界面显示 <strong>Manage access</strong>），再用 GitHub 用户名或邮箱搜索并添加。<a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/repository-access-and-collaboration#inviting-a-collaborator-to-a-personal-repository">GitHub 官方说明</a></p>
+<ol class="steps">
+<li><div><strong>先决定仓库可见性。</strong>打开 AgentSoul 仓库 → Settings → General → Danger Zone/Change repository visibility 核对 Public/Private；不要因为要协作就自动公开私有代码。</div></li>
+<li><div><strong>进入访问管理。</strong>仓库顶栏点 Settings；左侧 Access 区点 Collaborators 或 Manage access；选择 Add people / Invite a collaborator。</div></li>
+<li><div><strong>搜索正确的 GitHub 账号。</strong>优先用对方 GitHub username；核对头像/账号名，避免同名账号。选择后发送邀请。</div></li>
+<li><div><strong>让对方接受邀请。</strong>对方需从 GitHub 通知或邮件接受；邀请未接受前，不应假设其已能 clone 私有仓库或 push。</div></li>
+<li><div><strong>验证访问并给仓库入口。</strong>在 Collaborators 页面确认状态已接受，再给出 <code>https://github.com/cyanwell/dsh-agent-soul</code> 和明确提示：开发分支从 <code>v4</code> 建，PR 目标也选 <code>v4</code>。</div></li>
+</ol>
+<div class="callout warn"><strong>个人仓库权限提醒：</strong>个人账号仓库的访问角色不像组织仓库那样细分；协作者获得写权限，适合可信任、可以向该仓库贡献代码的人。GitHub Free 官方说明可给 public/private personal repository 添加不限数量协作者。若想给只读、triage、按团队分层权限，或多人共同管理仓库 settings，应考虑组织仓库/团队权限，而不是把个人仓库协作者当成只读邀请。</div>
+<p class="small">协作者无需也不应共享你的密码、Personal Access Token、SSH 私钥或部署凭据。每个人使用自己的 GitHub 账号与 SSH key；CI secrets 由仓库 owner/管理员单独管理。</p>
+</section>
+<section id="sources">
+<div class="section-head"><span class="section-no">10</span><h2>本手册依据与证据边界</h2></div>
+<p>源码链接以 GitHub v4 仓库为主；相对链接可在仓库中打开。开发历程与历史运行状态依据本机研究记录，但历史快照不会自动升级成当前事实。</p>
+<ul class="source-list">
+<li><a href="https://github.com/cyanwell/dsh-agent-soul/blob/v4/README.md">README.md</a>：v4/main 分支说明、安装边界（其中版本段落存在旧口径）。</li>
+<li><a href="../docs/ARCHITECTURE.md">docs/ARCHITECTURE.md</a>：独立软件、MCP 与宿主分工。</li>
+<li><a href="../docs/控制通道协议.md">docs/控制通道协议.md</a>：WebSocket hello/exec/result、能力声明和失败回执。</li>
+<li><a href="../plugins/README.md">plugins/README.md</a>：DSH 两个插件的职责、安装和连通性判据。</li>
+<li><a href="../plugins/dsh-agent-soul-bridge/README.md">Bridge README</a>：0.1.16 能力表、stub 状态与本地验证命令。</li>
+<li><a href="../src/core-entry.mjs#L164">src/core-entry.mjs</a>：Core 启动装配、Store、事件、ControlHub 与 ECHO live wiring。</li>
+<li><a href="../src/session/store.mjs#L1">src/session/store.mjs</a>：v4 frames/index JSONL 与写入即索引。</li>
+<li><a href="../src/db/schema.mjs#L27">src/db/schema.mjs</a>：SQLite schema/migrations 与 ECHO/ledger 表。</li>
+<li><a href="../src/organs/echo-live.mjs#L1">src/organs/echo-live.mjs</a>：子进程增量导入、回执与长文本/窗口向量阶段。</li>
+<li><a href="../src/events/index.mjs#L1">src/events/index.mjs</a>、<a href="../src/organs/waker.mjs#L1">src/organs/waker.mjs</a>：事件入口与宪章/唤醒台账。</li>
+<li>本机 v4 设计记录：2026-11-09「六层解耦与数据治理方案」「v4 总体方案」；2026-11-10 开发状态对照；2026-11-13 版本接管/架构收敛；2026-11-27 1.2.0 发版交接。</li>
+<li><a href="https://github.com/cyanwell/dsh-agent-soul/tree/1.2.0">1.2.0 release tag source tree</a>：发布快照引用；与未提交工作树分开。</li>
+<li><a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/repository-access-and-collaboration#inviting-a-collaborator-to-a-personal-repository">GitHub Docs</a>：个人仓库协作者邀请与权限说明。</li>
+</ul>
+<div class="callout gold"><strong>证据范围：</strong>本轮对源码做了 167 个 src .mjs 与 42 个 test .mjs 的模块清单盘点，并深读 Core 入口、SessionStore、SQLite schema/store、ECHO live、事件 ingress/waker、MCP/Bridge 契约及主要设计/发版记录；这是一份按模块入口与契约组织的架构综述，不是 167 个模块逐行代码审计，也没有逐项执行 42 个测试文件。</div><div class="callout gold"><strong>未做的本轮验证：</strong>没有启动/重启 AgentSoul、没有连接 DSH Bridge 或 OneBot、没有对真实 QQ 发送动作、没有运行全量 test suite、没有访问私有 GitHub 管理设置。发布与运行状态均注明了来源时点；动态状态应在合并/发版前重新采样。</div>
+</section>
+<footer class="footer">AgentSoul v4 · Architecture & Collaboration Handbook · 2026-11-27<br>本文件为架构梳理与协作入口；它不替代源码契约、当前 Release Notes、权限审批或生产验收。</footer>
+</main>
+</div>
+</body>
+</html>

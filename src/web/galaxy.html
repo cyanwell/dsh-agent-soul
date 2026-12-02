@@ -2089,15 +2089,32 @@ function renderPanel(){
     /* ★ 2026-11-13（开发者：「不然不知道有没有连上宿主」）：
        宿主的连接状态顶在最上面，带灯 —— 这是「它现在能不能被叫动」的总闸。 */
     if (O) {
+      const esc = function(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); };
+      const hosts = (O.control && Array.isArray(O.control.hosts)) ? O.control.hosts : [];
       const conn = !!(O.control && O.control.connected);
       const nl = conn ? "#3FE3A8" : "#FF7A68";
-      const hostName = (O.control && O.control.hosts && O.control.hosts[0] && O.control.hosts[0].host) || "—";
-      h += '<div style="display:flex;align-items:center;gap:9px;padding:9px 11px;margin:2px 0 8px;border-radius:10px;'
+      const hostNames = hosts.length ? hosts.map(function(x){ return esc(x.host || "—"); }).join(" + ") : "—";
+      h += '<div style="padding:9px 11px;margin:2px 0 8px;border-radius:10px;'
         + 'background:' + (conn ? "rgba(150,207,168,.10)" : "rgba(232,140,122,.10)") + ';border:1px solid ' + (conn ? "rgba(150,207,168,.34)" : "rgba(232,140,122,.34)") + '">'
-        + '<span style="width:9px;height:9px;border-radius:50%;background:' + nl + ';box-shadow:0 0 10px ' + nl + '"></span>'
+        + '<div style="display:flex;align-items:center;gap:9px">'
+        + '<span style="width:9px;height:9px;border-radius:50%;background:' + nl + ';box-shadow:0 0 10px ' + nl + ';flex:none"></span>'
         + '<span style="font-size:12.5px;color:#EDF4FF">宿主 ' + (conn ? "已连" : "未连") + '</span>'
-        + '<span style="margin-left:auto;font-size:10.5px;color:#6E83A0">' + (conn ? hostName + " · " + (O.control.connected) + " 台" : "拿不到控制通道") + '</span>'
+        + '<span style="margin-left:auto;font-size:10.5px;color:#8EA5C2">' + (conn ? hostNames + " · " + (O.control.connected) + " 台" : "拿不到控制通道") + '</span>'
         + '</div>';
+      if (conn && hosts.length) {
+        h += '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:7px">';
+        hosts.forEach(function(x){
+          const sid = (x.state && x.state.sessionId) ? String(x.state.sessionId).slice(0, 18) : "";
+          const capsN = Array.isArray(x.caps) ? x.caps.length : 0;
+          h += '<span style="font-size:10px;line-height:1.5;padding:1px 7px;border-radius:6px;background:rgba(12,24,42,.65);border:1px solid rgba(150,200,255,.18);color:#BFD4EA">'
+            + '<b style="color:#3FE3A8;font-weight:500">' + esc(x.host || "?") + '</b>'
+            + ' · ' + capsN + ' 能力'
+            + (sid ? ' · ' + esc(sid) : '')
+            + '</span>';
+        });
+        h += '</div>';
+      }
+      h += '</div>';
     }
     if (!O) {
       h += '<div class="note">概览读数还没到（/api/overview）。</div>';
@@ -2118,7 +2135,10 @@ function renderPanel(){
       h += kv("索引缓存", O.cacheMB + " MB");
       h += kv("进程内存", O.memMB + " MB（heap " + O.heapMB + " MB）");
       h += kv("已运行", Math.round(O.uptimeSec / 60) + " 分钟 · node " + O.node);
-      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台") : "未连");
+      const bridgeHosts = (O.control && Array.isArray(O.control.hosts) && O.control.hosts.length)
+        ? "（" + O.control.hosts.map(function(x){ return String(x.host || "?").replace(/[&<>"']/g, ""); }).join(" · ") + "）"
+        : "";
+      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台" + bridgeHosts) : "未连");
       h += kv("模型", String(O.model || "—") + (O.llmUsable ? " · 可用" : " · 不可用"));
       h += kv("人格层", O.persona.used + " / " + O.persona.budget + " B" + (O.persona.dropped && O.persona.dropped.length ? " · 丢 " + O.persona.dropped.length : ""));
       h += kv("事件引擎", O.events.rules + " 条规则 · " + O.events.ticks + " 次心跳");

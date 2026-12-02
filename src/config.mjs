@@ -2,6 +2,7 @@
 // ★ 不读任何外部系统的凭据文件 —— key 由使用者自己填进 config.json 或环境变量。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -9,35 +10,33 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(HERE, '..');
 
+function loadLocalDevPaths() {
+  try {
+    const p = process.env.AGENT_SOUL_DEV_PATHS_FILE
+      || path.join(os.homedir(), '.config', 'agent-soul', 'dev-paths.json');
+    if (p && fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {}
+  return {};
+}
+const LOCAL_DEV_PATHS = loadLocalDevPaths();
+
 /**
- * 开发机路径默认值 —— 全项目**唯一**的一处声明。
- *
- * ★ 2026-11-10（R1 返工）：这些字面量以前散在 server.mjs / status-data.mjs /
- *   mcp-tools.mjs / frame-reader.mjs 里当硬编码默认。后果是真问题：
- *   分发版装到用户机上，状态页会去读 <SoulWorkspace>/30-状态 —— 一个在
- *   用户机上**不存在的目录**（要么报错、要么静默空，两种都让人以为"没数据"）。
- *   现在一律经 devPathOr()：**开发默认只在它真的存在时生效**，否则用调用方给的兜底
- *   （各使用点的兜底都是 appRoot() 下的分发版目录）。
- *   于是开发机行为一字不变，分发版永远拿到自己的路径。
+ * 开发机可选本地路径映射 —— 优先读环境变量，其次读本机 `~/.config/agent-soul/dev-paths.json`。
+ * 分发版没有该文件且无环境变量时返回空，自动走 appRoot() 下的通用相对路径。
  */
 export const DEV_PATHS = {
-  soulRoot: process.env.AGENT_SOUL_SOUL_ROOT || '<SoulWorkspace>',
-  statusDir: process.env.AGENT_SOUL_STATUS_DIR || '<SoulWorkspace>/30-状态',
-  dshHome: process.env.AGENT_SOUL_DSH_HOME || '<DshHome>/home',
-  sessionRoot: process.env.AGENT_SOUL_SESSION_ROOT || '<DshHome>/home/sessions',
-  backupDir: process.env.AGENT_SOUL_BACKUP_DIR || 'D:/AI/_backup',
-  workspace: process.env.AGENT_SOUL_WORKSPACE || '<RepoRoot>',
-  // pruner 的 context-contract.mjs（帧读取的唯一 hash 实现）。外部可选依赖，开发机才有。
-  prunerContract: process.env.AGENT_SOUL_PRUNER_CONTRACT || '<DshTools>/dsh-plugin-pruner/context-contract.mjs',
-  // 心跳插件启动时写下的「我自己的 origin」。★ 单文件依赖，开发机才有；
-  // 分发版没有它 → dshOriginFileOf() 回 null。
-  // ★★ 2026-11-16（架构收敛第 3 批）：**这两条路径已不在运行时路径上**。
-  //   runtime-status 的自动发现退役了（心跳地址只认显式配置），这里只剩配置面板的
-  //   默认值与 test/dsh-origin-shared.test.mjs 的契约测试在用它；原文文件保留不动。
-  //   helper 现在的家：src/organs/dsh-origin-shared.mjs（本注释点名的那个函数还在）。
-  dshOriginFile: process.env.AGENT_SOUL_DSH_ORIGIN_FILE || '<DshTools>/dsh-plugin-heartbeat/dsh-origin.txt',
-  // 定长自我层（SELF.md）。★ 2026-11-11：这是「我是谁」那一份，分发版没有 → personaFilesOf 回空。
-  selfMd: process.env.AGENT_SOUL_SELF_MD || '<MemoryDir>/hub/SELF.md',
+  soulRoot: process.env.AGENT_SOUL_SOUL_ROOT || LOCAL_DEV_PATHS.soulRoot || '',
+  statusDir: process.env.AGENT_SOUL_STATUS_DIR || LOCAL_DEV_PATHS.statusDir || '',
+  dshHome: process.env.AGENT_SOUL_DSH_HOME || LOCAL_DEV_PATHS.dshHome || '',
+  sessionRoot: process.env.AGENT_SOUL_SESSION_ROOT || LOCAL_DEV_PATHS.sessionRoot || '',
+  backupDir: process.env.AGENT_SOUL_BACKUP_DIR || LOCAL_DEV_PATHS.backupDir || '',
+  workspace: process.env.AGENT_SOUL_WORKSPACE || LOCAL_DEV_PATHS.workspace || ROOT,
+  prunerContract: process.env.AGENT_SOUL_PRUNER_CONTRACT || LOCAL_DEV_PATHS.prunerContract || '',
+  dshOriginFile: process.env.AGENT_SOUL_DSH_ORIGIN_FILE || LOCAL_DEV_PATHS.dshOriginFile || '',
+  selfMd: process.env.AGENT_SOUL_SELF_MD || LOCAL_DEV_PATHS.selfMd || '',
 };
 
 /** 目录存在吗（不问为什么不存在 —— 那是调用方的事）。 */
@@ -92,6 +91,8 @@ export const DEFAULTS = {
     model: 'deepseek-chat',
     maxTokens: 4096,
     temperature: 0.7,
+    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, apiKey, apiKeyRef, model, models, maxTokens, temperature } }
+    providers: {},
   },
 
   // 上下文：不做压缩，只按「最近 N 帧」截断（索引不参与上下文组装）
@@ -465,6 +466,7 @@ export function loadManagedConfig(file,{home,fsImpl=fs,pathImpl=path}={}){
   const stat=fsImpl.statSync(file);if(!stat.isFile())throw new Error('managed config file is not a regular file');
   const cfg=deepMerge(structuredClone(DEFAULTS),JSON.parse(fsImpl.readFileSync(file,'utf8')));
   if(cfg.llm?.apiKey||cfg.llm?.apiKeyRef||cfg.llm?.baseUrl)throw new Error('managed config forbids LLM key, reference, and endpoint');
+  if(cfg.llm?.providers&&Object.values(cfg.llm.providers).some(p=>p&&(p.apiKey||p.apiKeyRef||p.baseUrl)))throw new Error('managed config forbids LLM provider key, reference, and endpoint');
   const ext=cfg.integrations||{};
   if(ext.dshBaseUrl||ext.mcpHubUrl||ext.heartbeatUrl||ext.echoDoctorPath||ext.dshLogDir||ext.dshOriginFile)throw new Error('managed config forbids external integration paths');
   if(cfg.events?.ingress?.mode&&cfg.events.ingress.mode!=='off')throw new Error('managed config requires event ingress off');
@@ -474,7 +476,7 @@ export function loadManagedConfig(file,{home,fsImpl=fs,pathImpl=path}={}){
   if(cfg.chat?.enabled)throw new Error('managed config requires mobile chat disabled');
   if((cfg.self?.file||cfg.self?.path)||(cfg.persona?.files||[]).length)throw new Error('managed config forbids external SELF/persona files');
   if((cfg.skills?.dirs||[]).some(d=>typeof d!=='string'||!pathImpl.isAbsolute(pathImpl.resolve(home,d))||!pathImpl.resolve(home,d).startsWith(home+pathImpl.sep)))throw new Error('managed config skills path escapes clone home');
-  cfg.llm={...cfg.llm,apiKey:'',apiKeyRef:'',baseUrl:'',enabled:false,apiKeySource:'none'};
+  cfg.llm={...cfg.llm,apiKey:'',apiKeyRef:'',baseUrl:'',providers:{},enabled:false,apiKeySource:'none'};
   cfg.host='127.0.0.1';cfg.port=0;cfg.quiet=true;cfg.integrations={...cfg.integrations,dshBaseUrl:'',mcpHubUrl:'',heartbeatUrl:'',echoDoctorPath:''};
   cfg.events={...cfg.events,ingress:{...cfg.events?.ingress,mode:'off'},egress:{...cfg.events?.egress,mode:'off'},wake:{...cfg.events?.wake,deliver:false}};
   cfg.echoIndex={...cfg.echoIndex,enabled:false};cfg.echoLive={...cfg.echoLive,enabled:false,sourceRoot:null,dbPath:null};cfg.autonomy={...cfg.autonomy,enabled:false};cfg.chat={enabled:false};cfg.memory={...cfg.memory,libraryDir:null,indexFile:'meta.sqlite'};cfg.self={...cfg.self,file:null,path:null};cfg.persona={...cfg.persona,files:[]};cfg.skills={...cfg.skills,dirs:(cfg.skills?.dirs||[]).map((d)=>resolveManagedConfigPath(d,'skills.dirs',home,pathImpl))};cfg.integrations.echoDoctorPath='';cfg.statusDir=cfg.statusDir?resolveManagedConfigPath(cfg.statusDir,'statusDir',home,pathImpl):pathImpl.join(home,'status');cfg.soul={...cfg.soul,root:home};cfg.__managedTemp=true;
@@ -546,6 +548,25 @@ export function loadConfig(file = path.join(appRoot(), 'config.json')) {
     else { cfg.llm.apiKeySource = 'unresolved'; cfg.llm.apiKeyRefError = r.error; }
   } else {
     cfg.llm.apiKeySource = 'none';
+  }
+  if (cfg.llm.providers && typeof cfg.llm.providers === 'object' && !Array.isArray(cfg.llm.providers)) {
+    const rootDir = appRoot();
+    for (const [pid, spec] of Object.entries(cfg.llm.providers)) {
+      if (!spec || typeof spec !== 'object') continue;
+      spec.apiKey = typeof spec.apiKey === 'string' ? spec.apiKey : '';
+      if (spec.apiKey) {
+        spec.apiKeySource = 'config:llm.providers.' + pid;
+      } else if (spec.apiKeyRef) {
+        const pr = resolveApiKeyRef(spec.apiKeyRef, rootDir);
+        if (pr.ok) { spec.apiKey = pr.value; spec.apiKeySource = pr.source; }
+        else { spec.apiKeySource = 'unresolved'; spec.apiKeyRefError = pr.error; }
+      } else if (pid === cfg.llm.provider && cfg.llm.apiKey) {
+        spec.apiKey = cfg.llm.apiKey;
+        spec.apiKeySource = cfg.llm.apiKeySource;
+      } else {
+        spec.apiKeySource = 'none';
+      }
+    }
   }
   return cfg;
 }

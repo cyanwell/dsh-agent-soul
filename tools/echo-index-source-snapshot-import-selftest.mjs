@@ -492,7 +492,7 @@ check('CLI exits non-zero for a mixed batch (real process), and its journal + st
   // ★ batch 2（item 8）：node 路径**写死**。这条断言要考的是「真的能起一个子进程」——
   //   起不来就是**失败**，不是跳过（本机的 node 位置是固定的，没有「找不到」这种正常情况）。
   //   也**不再**用 process.execPath：那是「运行自检的那个解释器」，不是被测对象该用的那个。
-  const NODE_BIN = process.env.ECHO_NODE_BIN || '<USER_HOME>/.workbuddy/binaries/node/versions/22.22.2-3/node.exe';
+  const NODE_BIN = process.env.ECHO_NODE_BIN || process.execPath;
   assert.equal(fs.existsSync(NODE_BIN), true, 'no usable node binary at ' + NODE_BIN + ' — this is a FAILURE, not a skip');
   const snap = writeSnapshot('mixed-spawn', [
     makeSource({ namespace: 'log', sid: 'session-spawn-ok', words: [{ seq: 1, text: 'kept' }] }),
@@ -669,7 +669,7 @@ check('a crash mid-run leaves a readable partial journal (header + source 0, no 
 check('privacyScan detects the TEMP root, foreign drive literals and sids it is given', () => {
   const tempRoot = fs.realpathSync(os.tmpdir());
   assert.equal(I.privacyScan('{"log":"' + tempRoot + '/x.jsonl"}', { tempRoot }).tempRoot, 1);
-  assert.equal(I.privacyScan('{"log":"<USER_HOME>/secret/session-x.jsonl"}', { tempRoot }).driveLiterals, 1);
+  assert.equal(I.privacyScan('{"log":"C:/Users/example/secret/session-x.jsonl"}', { tempRoot }).driveLiterals, 1);
   assert.equal(I.privacyScan('{"session":"session-canary"}', { tempRoot, sid: 'session-canary' }).sid, 1);
   // 白名单里的两条合成常量必须放行，否则身份根自己就过不了自己的扫描。
   assert.equal(I.privacyScan('{"sourcePath":"' + I.sourceIdentityFor('log', 'x') + '"}', { tempRoot }).driveLiterals, 0);

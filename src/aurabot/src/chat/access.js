@@ -35,7 +35,7 @@ export function levelFor(cfg, chat) {
 /**
  * 档位 → agent preset id。
  *
- * Agent改造（2026-11-05）：默认指向Agent的两个 preset（同一个我，按档位收放本地能力）。
+ * 多账号适配：默认指向内置的两个 preset（同一个我，按档位收放本地能力）。
  * ★ 这两个 preset 不在本插件里，需要由 agent-soul 那一侧提供；没有的话会在转进 DSH 时报
  *   `Unknown agent preset: yanqing-qq`。所以 preset 名一律可从 config.presets 覆盖：
  *     "presets": { "private": "aurabot-private", "social": "aurabot-social" }

@@ -203,7 +203,7 @@ await check('clone config has only clone-local paths and all egress disabled', a
   assert.equal(readBack.cloneClosure.report, '_forensics/ECHO-愿景审计-12-full-core-closure-20261119.md');
   assert.match(readBack.cloneClosure.mode, /not runnable/);
   assert.equal(fs.existsSync(path.join(canonical.app, 'config.local.json')), false);
-  const forbiddenRootTokens = ['<MemoryDir>/', '<DshHome>/', '<SoulWorkspace>/'];
+  const forbiddenRootTokens = ['D:/AI/' + 'memory/', 'D:/AI/' + 'dsh/', 'D:/AI/' + 'yanqing-' + 'soul/'];
   const checkedPathFields = [readBack.dataDir, readBack.echoLive.dbPath, readBack.echoLive.sourceRoot, readBack.workspace, readBack.statusDir, ...readBack.persona.files, readBack.self.file, readBack.sync.sourceRoot, readBack.aurabot?.modulesDir, readBack.aurabot?.cacheDir];
   assert.deepEqual(forbiddenRootTokens.filter((token) => checkedPathFields.some((value) => typeof value === 'string' && value.toLowerCase().includes(token.toLowerCase()))), [], 'real user root path detected');
   for (const candidate of Object.values(canonical)) assert.equal(/(?:^|[\\/])sessions(?:[\\/]|$)/i.test(candidate), false, 'source candidate contains sessions path: ' + candidate);

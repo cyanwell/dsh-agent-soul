@@ -10,7 +10,7 @@ import { check as guardCheck, redactText as guardRedact, redactEvidence as guard
 import { diagnose } from '../organs/diagnose.mjs';
 import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs';
 // ★ 2026-11-11：QQ 只读工具面单独成一个模块（adapters/qq/）。理由见那个文件的头注释：
-//   它读的是**另一个进程**（QQ 网关 / SnowLuma 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
+//   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';

@@ -1,0 +1,201 @@
+// 内置 LLM 供应商与模型目录（仅元数据，绝不含密钥）
+//
+// ★ 用途：
+//   1. 为 LlmClient 提供多协议 / 多供应商默认端点与模型能力元数据
+//      （inputModalities / reasoning.efforts / contextWindow / maxTokens）；
+//   2. 供 /api/llm/providers、设置页与 Aurabot 按模型查能力，
+//      避免向不支持的模型发送 reasoning_effort 或图片块。
+
+export const PROTOCOLS = Object.freeze(['openai', 'anthropic', 'gemini']);
+
+export const DEFAULT_BASE = Object.freeze({
+  openai: 'https://api.deepseek.com',
+  anthropic: 'https://api.deepseek.com/anthropic',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
+});
+
+const DEEPSEEK_MODELS = [
+  {
+    id: 'deepseek-chat',
+    name: 'DeepSeek Chat (V3)',
+    contextWindow: 131072,
+    maxTokens: 8192,
+    inputModalities: ['text'],
+    reasoning: null,
+  },
+  {
+    id: 'deepseek-reasoner',
+    name: 'DeepSeek Reasoner (R1)',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    inputModalities: ['text'],
+    reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+  },
+];
+
+export const PROVIDER_PRESETS = Object.freeze([
+  {
+    id: 'deepseek-official',
+    name: 'DeepSeek 官方',
+    protocol: 'openai',
+    baseUrl: 'https://api.deepseek.com',
+    models: DEEPSEEK_MODELS,
+  },
+  {
+    id: 'deepseek-anthropic',
+    name: 'DeepSeek (Anthropic 兼容)',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.deepseek.com/anthropic',
+    models: DEEPSEEK_MODELS,
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI 官方',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    models: [
+      { id: 'gpt-4.1', name: 'GPT-4.1', contextWindow: 1047576, maxTokens: 32768, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini', contextWindow: 1047576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'gpt-4o', name: 'GPT-4o', contextWindow: 128000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', contextWindow: 128000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'o3-mini', name: 'o3-mini', contextWindow: 200000, maxTokens: 32768, inputModalities: ['text'], reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } },
+      { id: 'o4-mini', name: 'o4-mini', contextWindow: 200000, maxTokens: 32768, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } },
+    ],
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic Claude',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    models: [
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
+      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
+      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
+      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku', contextWindow: 200000, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null },
+    ],
+  },
+  {
+    id: 'gemini',
+    name: 'Google Gemini',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    models: [
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
+      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', contextWindow: 1048576, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null },
+    ],
+  },
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    protocol: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    models: [
+      { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5 (OpenRouter)', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (OpenRouter)', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'openai/gpt-4.1', name: 'GPT-4.1 (OpenRouter)', contextWindow: 1047576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'deepseek/deepseek-chat-v3-0324', name: 'DeepSeek V3 (OpenRouter)', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
+    ],
+  },
+  {
+    id: 'siliconflow',
+    name: '硅基流动 SiliconFlow',
+    protocol: 'openai',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    models: [
+      { id: 'deepseek-ai/DeepSeek-V3', name: 'DeepSeek V3', contextWindow: 65536, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
+      { id: 'deepseek-ai/DeepSeek-R1', name: 'DeepSeek R1', contextWindow: 65536, maxTokens: 8192, inputModalities: ['text'], reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } },
+      { id: 'Qwen/Qwen2.5-72B-Instruct', name: 'Qwen2.5 72B', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+    ],
+  },
+  {
+    id: 'zhipu',
+    name: '智谱 GLM',
+    protocol: 'openai',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    models: [
+      { id: 'glm-4-plus', name: 'GLM-4 Plus', contextWindow: 128000, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'glm-4v-plus', name: 'GLM-4V Plus', contextWindow: 8192, maxTokens: 2048, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'glm-4-flash', name: 'GLM-4 Flash', contextWindow: 128000, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+    ],
+  },
+  {
+    id: 'dashscope',
+    name: '阿里百炼 Qwen',
+    protocol: 'openai',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    models: [
+      { id: 'qwen-max', name: 'Qwen Max', contextWindow: 32768, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
+      { id: 'qwen-plus', name: 'Qwen Plus', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
+      { id: 'qwen-vl-max', name: 'Qwen VL Max', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text', 'image'], reasoning: null },
+    ],
+  },
+  {
+    id: 'moonshot',
+    name: '月之暗面 Kimi',
+    protocol: 'openai',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    models: [
+      { id: 'moonshot-v1-32k', name: 'Moonshot v1 32K', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'moonshot-v1-128k', name: 'Moonshot v1 128K', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'kimi-latest', name: 'Kimi Latest', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null },
+    ],
+  },
+  {
+    id: 'ollama',
+    name: 'Ollama 本地模型',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    models: [
+      { id: 'qwen2.5:14b', name: 'Qwen 2.5 14B (Ollama)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'deepseek-r1:14b', name: 'DeepSeek R1 14B (Ollama)', contextWindow: 32768, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
+      { id: 'llama3.3', name: 'Llama 3.3 (Ollama)', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+    ],
+  },
+]);
+
+const PRESET_INDEX = new Map(PROVIDER_PRESETS.map((p) => [p.id, p]));
+const PRESET_ALIAS = new Map([
+  ['deepseek', 'deepseek-official'],
+  ['google', 'gemini'],
+  ['google-gemini', 'gemini'],
+  ['claude', 'anthropic'],
+  ['qwen', 'dashscope'],
+  ['kimi', 'moonshot'],
+]);
+
+/** 按 id 或常见别名查找内置供应商预设；找不到返回 null。 */
+export function resolveProviderPreset(providerId) {
+  const key = String(providerId || '').trim().toLowerCase();
+  if (!key) return null;
+  const canonical = PRESET_ALIAS.get(key) || key;
+  return PRESET_INDEX.get(canonical) || null;
+}
+
+/** 推断已知模型的能力元数据；对于未收录的自定义模型返回保守默认值（不猜图片或思考强度支持）。 */
+export function resolveStaticModelInfo(providerId, modelId) {
+  const mKey = String(modelId || '').trim();
+  const preset = resolveProviderPreset(providerId);
+  if (preset && mKey) {
+    const exact = preset.models.find((m) => m.id === mKey);
+    if (exact) return { provider: preset.id, ...exact };
+  }
+  if (mKey) {
+    for (const p of PROVIDER_PRESETS) {
+      const hit = p.models.find((m) => m.id === mKey);
+      if (hit) return { provider: providerId || p.id, ...hit };
+    }
+  }
+  // 未知自定义模型：按名称关键词仅给出安全启发式（vision 留空 null = 由宿主/默认策略决定）
+  const low = mKey.toLowerCase();
+  const visionGuess = /claude-3|claude-sonnet-4|claude-opus-4|gemini|gpt-4o|gpt-4\.1|qwen.*vl|glm-4v/i.test(low) ? ['text', 'image'] : null;
+  return {
+    provider: String(providerId || 'custom'),
+    id: mKey,
+    name: mKey || 'custom-model',
+    contextWindow: 128000,
+    maxTokens: 4096,
+    inputModalities: visionGuess,
+    reasoning: null,
+  };
+}

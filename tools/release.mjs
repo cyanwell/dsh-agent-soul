@@ -18,20 +18,35 @@
 //   node tools/release.mjs --to 1.0.8    # 指定版本号
 // ============================================================================
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { execFileSync, spawn } from 'node:child_process'
 import { isDevelopmentResidualName } from './payload-policy.mjs'
 
-const DEV = '<RepoRoot>'
-const APP = '<AgentSoulInstallDir>/app'
-const ROOT = '<AgentSoulInstallDir>'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+function loadLocalProdRoot () {
+  try {
+    const p = path.join(os.homedir(), '.config', 'agent-soul', 'dev-paths.json')
+    if (fs.existsSync(p)) {
+      const j = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''))
+      if (j && j.prodRoot) return String(j.prodRoot)
+    }
+  } catch {}
+  return ''
+}
+
+const DEV = process.env.AGENT_SOUL_DEV || path.resolve(HERE, '..')
+const ROOT = process.env.AGENT_SOUL_PROD || loadLocalProdRoot()
+if (!ROOT) { console.error('✗ 请设置环境变量 AGENT_SOUL_PROD 或配置 ~/.config/agent-soul/dev-paths.json'); process.exit(1) }
+const APP = path.join(ROOT, 'app')
 // ★★★ 2026-11-18 加 'seed'：六层里的 **L1（SELF 骨架 + 热记忆空模板）** 就靠它。
 //   漏了它的症状不是报错，是「装完之后没有人格骨架」——
 //   portable.mjs 的 copyIfMissing 会安静地返回 {copied:false, reason:'seed-missing'}，
 //   然后 self.mjs 没东西可渲染，SELF.md 永远不出现。
 //   ★ 而且 seedDir() 解析的是 <programRoot>/seed，programRoot 又等于 app/<版本>
 //     （因为本模块在 app/<版本>/src/portable.mjs）—— 所以 seed 必须跟着**版本载荷**走。
-const PARTS = ['src', 'tools', 'sql', 'seed']
+const PARTS = ['src', 'tools', 'sql', 'seed', 'bin']
 const args = process.argv.slice(2)
 const DRY = args.includes('--dry')
 const RESTART = args.includes('--restart')
@@ -106,7 +121,7 @@ const ver = [
   //   JS 会把反斜杠直接吞掉，于是 VERSION.txt 里一直印着「D:AIagent-soul」。
   //   不影响功能，但那是**唯一**记着「这个载荷从哪来」的一行，印错就等于没写。
   //   改用正斜杠：路径照样看得懂，也不再有转义歧义。
-  'source: <RepoRoot> (dev)',
+  'source: ./ (release payload)',
   'changes: （由 release.mjs 生成 —— 手写的地方在下面一行）',
   '  ' + (args.find((a) => a.startsWith('--changes=')) || '').replace('--changes=', ''),
   '',
@@ -126,6 +141,7 @@ fs.writeFileSync(curTxt, target + NL, 'utf8')
 let verifyOk = false
 try {
   execFileSync(process.execPath, [path.join(DEV, 'tools/verify-payload.mjs')], { stdio: 'inherit' })
+  execFileSync(process.execPath, [path.join(DEV, '.githooks/privacy-guard.mjs'), '--check-dir', verDir], { stdio: 'inherit' })
   verifyOk = true
 } catch (e) {
   verifyOk = false
@@ -144,8 +160,10 @@ log('[4/4] 已切到 ' + target)
 if (RESTART) {
   log('  重启 core...')
   try {
-    const cfg = JSON.parse(fs.readFileSync(path.join('<OneBotConfigPath>'), 'utf8'))
-    process.env.SOUL_ONEBOT_WS_TOKEN = String(cfg.networks.wsServers[0].accessToken || '')
+    if (!process.env.SOUL_ONEBOT_WS_TOKEN && process.env.SOUL_ONEBOT_CONFIG) {
+      const cfg = JSON.parse(fs.readFileSync(process.env.SOUL_ONEBOT_CONFIG, 'utf8'))
+      process.env.SOUL_ONEBOT_WS_TOKEN = String(cfg.networks?.wsServers?.[0]?.accessToken || '')
+    }
   } catch (e) { log('  ✗ 读不到 token：' + e.message) }
   try { execFileSync('taskkill', ['/IM', 'AgentSoul.exe', '/F'], { stdio: 'ignore' }) } catch (e) {}
   await new Promise((r) => setTimeout(r, 2500))

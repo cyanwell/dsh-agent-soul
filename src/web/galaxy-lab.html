@@ -1581,7 +1581,10 @@ function renderPanel(){
       h += kv("索引缓存", O.cacheMB + " MB");
       h += kv("进程内存", O.memMB + " MB（heap " + O.heapMB + " MB）");
       h += kv("已运行", Math.round(O.uptimeSec / 60) + " 分钟 · node " + O.node);
-      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台") : "未连");
+      const bridgeHosts = (O.control && Array.isArray(O.control.hosts) && O.control.hosts.length)
+        ? "（" + O.control.hosts.map(function(x){ return String(x.host || "?").replace(/[&<>"']/g, ""); }).join(" · ") + "）"
+        : "";
+      h += kv("桥接", (O.control && O.control.connected) ? ("已连 " + O.control.connected + " 台" + bridgeHosts) : "未连");
       h += kv("模型", String(O.model || "—") + (O.llmUsable ? " · 可用" : " · 不可用"));
       h += kv("人格层", O.persona.used + " / " + O.persona.budget + " B" + (O.persona.dropped && O.persona.dropped.length ? " · 丢 " + O.persona.dropped.length : ""));
       h += kv("事件引擎", O.events.rules + " 条规则 · " + O.events.ticks + " 次心跳");

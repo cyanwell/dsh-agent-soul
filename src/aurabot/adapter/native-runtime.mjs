@@ -1,0 +1,421 @@
+// native-runtime.mjs —— Agent Soul v4 对 Aurabot 的原生接管实现
+//
+// ★ 目标：不再依赖 DSH 进程才能收发 QQ 对话或挂工具：
+//   · workspaceRegistry → 持久化到 <dataDir>/aurabot-workspaces.json
+//   · sessionController / agents → 绑定 v4 原生 SessionStore + AgentLoop + ToolRegistry
+//   · attachments → 本机规范化多模态图片块（不经跨进程 DSH 附件代理）
+//   · session/event → 直接通过 emit('session/event', session, event) 驱动 hub.onSessionEvent
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { FRAME } from '../../session/frame.mjs';
+import { ToolRegistry } from '../../tools/registry.mjs';
+
+const normPath = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase();
+
+function safeReadJson(file, fallback) {
+  try {
+    if (!fs.existsSync(file)) return fallback();
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return fallback();
+  }
+}
+
+function writeAtomicJson(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp.' + process.pid + '.' + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * 创建基于 v4 本地持久化的 WorkspaceRegistry。
+ * 与 bridge-workspaces / DSH workspaceRegistry 契约完全一致（list/create/get/archiveSession/archivedSessionIds）。
+ */
+export function createNativeWorkspaceRegistry({ dataDir, log = () => {} } = {}) {
+  const regFile = path.join(dataDir || 'data', 'aurabot-workspaces.json');
+  const state = safeReadJson(regFile, () => ({ workspaces: [], archivedSessionIds: [], sessions: {} }));
+  if (!Array.isArray(state.workspaces)) state.workspaces = [];
+  if (!Array.isArray(state.archivedSessionIds)) state.archivedSessionIds = [];
+  if (!state.sessions || typeof state.sessions !== 'object') state.sessions = {};
+
+  const persist = () => {
+    try { writeAtomicJson(regFile, state); }
+    catch (e) { log('[aurabot-native] workspaceRegistry 落盘失败：' + String((e && e.message) || e)); }
+  };
+
+  return {
+    _state: state,
+    async list() {
+      return state.workspaces.map((w) => ({
+        ...w,
+        sessionIds: Array.isArray(w.sessionIds) ? w.sessionIds.slice() : [],
+      }));
+    },
+    async create(dir, title) {
+      const p = String(dir || '').trim();
+      if (!p) throw new Error('workspaceRegistry.create 需要目录路径');
+      const target = normPath(p);
+      let hit = state.workspaces.find((w) => normPath(w.path) === target);
+      if (!hit) {
+        hit = {
+          id: 'ws-' + randomUUID().slice(0, 12),
+          path: p,
+          title: String(title || path.basename(p) || 'Aurabot · QQ'),
+          createdAt: Date.now(),
+          sessionIds: [],
+        };
+        state.workspaces.push(hit);
+        persist();
+      }
+      return { ...hit, sessionIds: hit.sessionIds.slice() };
+    },
+    async get(id) {
+      const key = String(id || '').trim();
+      const hit = state.workspaces.find((w) => w.id === key);
+      return hit ? { ...hit, sessionIds: (hit.sessionIds || []).slice() } : undefined;
+    },
+    async archiveSession(sessionId) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) throw new Error('archiveSession 需要 sessionId');
+      if (!state.archivedSessionIds.includes(sid)) {
+        state.archivedSessionIds.push(sid);
+      }
+      for (const w of state.workspaces) {
+        if (Array.isArray(w.sessionIds)) {
+          w.sessionIds = w.sessionIds.filter((x) => x !== sid);
+        }
+      }
+      persist();
+      return { ok: true, sessionId: sid };
+    },
+    bindSession(workspaceId, sessionId, meta = {}) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return;
+      const ws = state.workspaces.find((w) => w.id === workspaceId);
+      if (ws) {
+        ws.sessionIds ||= [];
+        if (!ws.sessionIds.includes(sid)) ws.sessionIds.push(sid);
+      }
+      state.sessions[sid] = { ...(state.sessions[sid] || {}), ...meta, workspaceId };
+      persist();
+    },
+    updateSessionMeta(sessionId, patch = {}) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) return;
+      state.sessions[sid] = { ...(state.sessions[sid] || {}), ...patch };
+      persist();
+    },
+    getSessionMeta(sessionId) {
+      return state.sessions[String(sessionId || '').trim()] || null;
+    },
+    get archivedSessionIds() {
+      return state.archivedSessionIds.slice();
+    },
+    get archivedFresh() { return true; },
+    archivedState() { return { ids: state.archivedSessionIds.slice(), ok: true, at: Date.now(), why: null }; },
+    async refreshArchived() { return state.archivedSessionIds.slice(); },
+  };
+}
+
+/**
+ * 原生本地附件准入：把图片 / URL 块整理成 AgentLoop + LlmClient 统一消费的块数组。
+ */
+export function createNativeAttachments() {
+  return {
+    async admitPromptContent(content) {
+      if (!Array.isArray(content)) return [];
+      const out = [];
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'text') {
+          out.push({ type: 'text', text: String(b.text || '') });
+        } else if (b.type === 'image') {
+          const data = String(b.data || b.base64 || '').trim();
+          if (data) out.push({ type: 'image', data, mediaType: String(b.mediaType || 'image/png'), name: b.name || 'image' });
+        } else if (b.type === 'image_url') {
+          const u = typeof b.image_url === 'string' ? b.image_url : (b.image_url && b.image_url.url) || '';
+          if (u) out.push({ type: 'image_url', image_url: { url: u } });
+        }
+      }
+      return out;
+    },
+  };
+}
+
+function adaptAurabotTool(spec) {
+  return {
+    name: String(spec.name),
+    description: String(spec.description || ''),
+    parameters: spec.parameters && typeof spec.parameters === 'object' && spec.parameters.type
+      ? spec.parameters
+      : {
+          type: 'object',
+          properties: (spec.properties && typeof spec.properties === 'object') ? spec.properties : {},
+          required: Array.isArray(spec.required) ? spec.required : [],
+        },
+    async handler(args, ctx) {
+      const res = await spec.execute(args || {}, ctx || {});
+      if (res && typeof res === 'object' && res.ok === false && res.error) {
+        throw new Error(String(res.error));
+      }
+      return typeof res === 'string' ? res : JSON.stringify(res == null ? '' : res);
+    },
+  };
+}
+
+/**
+ * 创建 v4 原生 Aurabot SessionController + Agents 句柄池。
+ * 每个 QQ 会话在 SessionStore 中有自己的真实容器，跑在 v4 的 AgentLoop 上。
+ */
+export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, log = () => {} }) {
+  const handles = new Map(); // sessionId -> agent handle
+
+  function emit(session, event) {
+    try {
+      if (typeof emitSessionEvent === 'function') emitSessionEvent(session, event);
+    } catch (e) {
+      log('[aurabot-native] emitSessionEvent 失败：' + String((e && e.message) || e));
+    }
+  }
+
+  function buildHandle(sessionId) {
+    const existing = handles.get(sessionId);
+    if (existing) return existing;
+
+    const perSessionTools = new ToolRegistry();
+    // 可选继承核心工具与守卫（尊重 denied filter）
+    if (baseTools && baseTools.tools) {
+      for (const [, t] of baseTools.tools) {
+        try { perSessionTools.register(t); } catch {}
+      }
+      for (const g of baseTools.guards || []) {
+        try { perSessionTools.guard(g); } catch {}
+      }
+    }
+
+    const denied = new Set();
+    const promptContexts = new Map(); // id -> { name, order, text }
+    let modelSelection = null;
+    let turnCounter = 0;
+    let queue = Promise.resolve();
+
+    const filteredToolView = {
+      get tools() {
+        const m = new Map();
+        for (const [k, v] of perSessionTools.tools) {
+          if (!denied.has(k)) m.set(k, v);
+        }
+        return m;
+      },
+      specs() {
+        return [...this.tools.values()].map((t) => ({
+          type: 'function',
+          function: {
+            name: t.name,
+            description: t.description || '',
+            parameters: t.parameters || { type: 'object', properties: {} },
+          },
+        }));
+      },
+      execute(name, args, ctx) {
+        if (denied.has(name)) return Promise.resolve({ ok: false, error: '工具已被当前会话策略禁用：' + name });
+        return perSessionTools.execute(name, args, ctx);
+      },
+    };
+
+    const session = {
+      id: sessionId,
+      append(type, data) {
+        if (type === 'model/selection' && data && typeof data === 'object') {
+          modelSelection = { ...data };
+        }
+        try {
+          store.append(sessionId, FRAME.EVENT, { kind: String(type || 'event'), ...(data || {}) });
+        } catch {}
+      },
+    };
+
+    function extractPayloadParts(payload) {
+      const blocks = Array.isArray(payload && payload.content)
+        ? payload.content
+        : [{ type: 'text', text: String((payload && payload.text) || payload || '') }];
+      const texts = [];
+      const images = [];
+      for (const b of blocks) {
+        if (!b) continue;
+        if (b.type === 'text' && b.text != null) texts.push(String(b.text));
+        else if (b.type === 'image' || b.type === 'image_url') images.push(b);
+      }
+      return { text: texts.join('\n').trim(), images, blocks };
+    }
+
+    async function runTurn({ text, images, source }) {
+      const turn = ++turnCounter;
+      store.append(sessionId, FRAME.USER, {
+        text: text || (images.length ? '[图片]' : ''),
+        ...(source ? { source } : {}),
+      });
+      emit(session, { type: 'user/message', data: { source: source || { kind: 'aurabot' } } });
+      emit(session, { type: 'turn/start', data: { turn } });
+
+      const systemContext = () => {
+        const ordered = [...promptContexts.values()].sort((a, b) => (a.order || 0) - (b.order || 0));
+        const parts = [];
+        for (const item of ordered) {
+          try {
+            const v = typeof item.text === 'function' ? item.text() : item.text;
+            if (v) parts.push(String(v));
+          } catch {}
+        }
+        return parts.join('\n\n');
+      };
+
+      const res = await loop.turn(sessionId, undefined, {
+        tools: filteredToolView,
+        systemContext,
+        latestImages: images,
+        llmCall: modelSelection ? { ...modelSelection } : undefined,
+      });
+
+      const replyText = String((res && res.text) || '');
+      emit(session, {
+        type: 'assistant/message',
+        data: {
+          turn,
+          interrupted: Boolean(res && res.huanqiBreak),
+          message: { content: replyText ? [{ type: 'text', text: replyText }] : [] },
+        },
+      });
+      emit(session, {
+        type: 'turn/end',
+        data: {
+          turn,
+          reason: {
+            kind: res && res.error ? 'error' : 'completed',
+            ...(res && res.error ? { error: res.error } : {}),
+          },
+        },
+      });
+      return { ok: !(res && res.error), turn, text: replyText };
+    }
+
+    const agent = {
+      id: sessionId,
+      session,
+      setModelSelection(sel) {
+        modelSelection = sel && typeof sel === 'object' ? { ...sel } : null;
+      },
+      ctx: {
+        tools: {
+          register(spec) {
+            if (!spec || !spec.name) return () => {};
+            const wrapped = adaptAurabotTool(spec);
+            perSessionTools.tools.delete(wrapped.name);
+            perSessionTools.register(wrapped);
+            return () => {
+              try { perSessionTools.tools.delete(wrapped.name); } catch {}
+            };
+          },
+          restrict(rule) {
+            const list = Array.isArray(rule && rule.deny) ? rule.deny.map(String) : [];
+            for (const n of list) denied.add(n);
+            return () => {
+              for (const n of list) denied.delete(n);
+            };
+          },
+        },
+        systemPrompt: {
+          context(spec) {
+            const id = String((spec && spec.name) || ('ctx-' + randomUUID().slice(0, 8)));
+            promptContexts.set(id, {
+              name: id,
+              order: Number(spec && spec.order) || 900,
+              text: spec && spec.text,
+            });
+            return () => { promptContexts.delete(id); };
+          },
+        },
+      },
+      followup(payload) {
+        const parsed = extractPayloadParts(payload);
+        if (!parsed.text && !parsed.images.length) {
+          return Promise.reject(new Error('followup 内容为空'));
+        }
+        const task = queue.then(() => runTurn({ ...parsed, source: payload && payload.source }));
+        queue = task.catch(() => {});
+        return task;
+      },
+      steer(payload) {
+        return this.followup(payload);
+      },
+    };
+
+    handles.set(sessionId, agent);
+    return agent;
+  }
+
+  const agents = {
+    get(sid) {
+      const k = String(sid || '').replace(/^session-/, '').trim();
+      return handles.get(k);
+    },
+    has(sid) {
+      const k = String(sid || '').replace(/^session-/, '').trim();
+      return handles.has(k);
+    },
+    selectForNextRequest(agent, sel) {
+      if (agent && typeof agent.setModelSelection === 'function') {
+        agent.setModelSelection(sel);
+        return true;
+      }
+      return false;
+    },
+  };
+
+  return {
+    agents,
+    async create({ workspaceId, agentPreset } = {}) {
+      const id = 'ab-' + randomUUID().slice(0, 12);
+      const ws = workspaceRegistry ? await workspaceRegistry.get(workspaceId) : null;
+      store.create((ws && ws.path) || process.cwd(), agentPreset || 'aurabot', { id });
+      if (workspaceRegistry && typeof workspaceRegistry.bindSession === 'function') {
+        workspaceRegistry.bindSession(workspaceId, id, { agentPreset: agentPreset || 'social' });
+      }
+      return { sessionId: id };
+    },
+    async rename({ sessionId, title } = {}) {
+      const sid = String(sessionId || '').trim();
+      if (!sid) throw new Error('rename 需要 sessionId');
+      if (workspaceRegistry && typeof workspaceRegistry.updateSessionMeta === 'function') {
+        workspaceRegistry.updateSessionMeta(sid, { title: String(title || '') });
+      }
+      try {
+        store.append(sid, FRAME.EVENT, { kind: 'session/title', title: String(title || '') });
+      } catch {}
+      return { ok: true, sessionId: sid, title };
+    },
+    async resolveAgent(sessionId) {
+      const sid = String(sessionId || '').replace(/^session-/, '').trim();
+      if (!sid) return { error: { code: 'bad-request', message: '缺 sessionId' } };
+      if (workspaceRegistry && (workspaceRegistry.archivedSessionIds || []).includes(sid)) {
+        return { error: { code: 'archived', message: '会话已归档' } };
+      }
+      const loaded = store.load(sid);
+      if (!loaded) return { error: { code: 'not-found', message: '找不到原生会话 ' + sid } };
+      return { agent: buildHandle(sid) };
+    },
+    revoke(sessionId) {
+      const sid = String(sessionId || '').replace(/^session-/, '').trim();
+      handles.delete(sid);
+    },
+    status() {
+      return { mode: 'native', attached: handles.size, sessions: [...handles.keys()] };
+    },
+    dispose() {
+      handles.clear();
+    },
+  };
+}

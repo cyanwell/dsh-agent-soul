@@ -14,7 +14,7 @@ import { createStickerLib } from '../src/events/stickers.mjs'
 import { createTts } from '../src/voice/tts.mjs'
 import { toMessages } from '../src/events/format.mjs'
 
-const cfg = JSON.parse(fs.readFileSync('<OneBotConfigPath>', 'utf8'))
+const cfg = JSON.parse(fs.readFileSync((process.env.SOUL_ONEBOT_CONFIG || 'onebot.json'), 'utf8'))
 const http = cfg.networks.httpServers[0]
 const token = String(http.accessToken || '')
 const base = 'http://127.0.0.1:' + http.port

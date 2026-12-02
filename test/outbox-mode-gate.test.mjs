@@ -65,7 +65,7 @@ const ACT_ACTION_CASES = [
  */
 const AVATAR_FILES = [
   'base64://iVBORw0KGgoAAAA',                                        // ① base64://
-  '<USER_HOME>\\AppData\\Local\\Temp\\avatar-1234-5678.jpg', // ② 本机路径（Windows 写法）
+  'C:\\Users\\example\\AppData\\Local\\Temp\\avatar-1234-5678.jpg', // ② 本机路径（Windows 写法）
   'https://example.invalid/avatar.jpg',                              // ③ 网址
 ]
 
@@ -730,7 +730,7 @@ test('act：上传一对各落各的 URL，请求体（group_id / user_id / file
 
 test('act：上传的 file 三种形态（本机路径 / base64:// / 网址）逐字，不改写', async () => {
   const FILES = [
-    '<USER_HOME>\\PRIVATE-DIR\\report.pdf', // ① 本机绝对路径
+    'C:\\Users\\example\\PRIVATE-DIR\\report.pdf', // ① 本机绝对路径
     'base64://' + 'QUJDREVGR0g',                        // ② base64://（hub 回落那一手）
     'https://example.invalid/x.zip',                   // ③ 外部网址
   ]
@@ -749,7 +749,7 @@ test('act：上传的 file 三种形态（本机路径 / base64:// / 网址）�
 
 test('act：上传的 file（路径或 base64 正文）不进日志 / 视图 / 记录 —— 只留动作名', async () => {
   const logs = []
-  const secretPath = '<USER_HOME>\\PRIVATE-UPLOAD-7f3a9c\\photo.jpg'
+  const secretPath = 'C:\\Users\\example\\PRIVATE-UPLOAD-7f3a9c\\photo.jpg'
   const secretB64 = 'PRIVATE-UPLOAD-BODY-9d2f1e'
   const f = rawFetch({ status: 'ok', retcode: 0, data: {} })
   const ob = createOutbox({
@@ -869,7 +869,7 @@ test('act：add_custom_face 的 data.emoji_id 原样交回（stickers.js 靠它�
 test('act：头像 / 表情的参数（含 base64 图与路径）一个字都不进日志与视图', async () => {
   const logs = []
   const secretB64 = 'PRIVATE-AVATAR-BASE64-9d2f'
-  const secretPath = '<USER_HOME>\\PRIVATE-AVATAR-PATH-7b1c.jpg'
+  const secretPath = 'C:\\Users\\example\\PRIVATE-AVATAR-PATH-7b1c.jpg'
   const f = rawFetch({ status: 'ok', retcode: 0, data: { emoji_id: 'EMOJI-PRIVATE-1' } })
   const ob = createOutbox({
     mode: 'onebot-http', baseUrl: BASE, token: TOKEN, fetchImpl: f.impl, register: false,

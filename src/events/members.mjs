@@ -23,7 +23,7 @@ function fail (code, error, extra) {
  * createMemberResolver({ httpUrl, token, log, ttlMs, timeoutMs })
  *   → { resolve(groupId, name), view() }
  *
- * httpUrl 例：http://127.0.0.1:3002（主Bot号的 OneBot HTTP）
+ * httpUrl 例：http://127.0.0.1:3002（Bot 的 OneBot HTTP）
  */
 export function createMemberResolver (opts = {}) {
   const httpUrl = String(opts.httpUrl || '').trim().replace(/\/+$/, '')

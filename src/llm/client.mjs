@@ -1,57 +1,48 @@
-// LLM 客户端 —— 双协议：OpenAI Chat Completions 与 Anthropic Messages
+// LLM 客户端 —— 多协议 / 多供应商：OpenAI Chat Completions、Anthropic Messages 与 Google Gemini
 //
-// ★ 1.0.2 起支持两种协议（原来只有 OpenAI 兼容一种）：
-//     protocol=openai      POST <base>/chat/completions      （老路径，行为一字不改）
+// ★ 支持三种协议：
+//     protocol=openai      POST <base>/chat/completions
 //     protocol=anthropic   POST <base>/v1/messages           （x-api-key + anthropic-version）
+//     protocol=gemini      POST <base>/models/<model>:streamGenerateContent?alt=sse
 //
-// ★ 为什么必须把 tools 映射完整而不是「先跑起来」：
-//   本项目的一轮对话**真的会调工具**（agent/loop.mjs: 拿到 toolCalls 就执行再回灌）。
-//   如果 Anthropic 分支只解析文本、不解析 tool_use / tool_result，模型就永远调不动工具 ——
-//   那不是「支持了一部分」，是把核心功能悄悄摘掉。所以这里三件事都实现：
-//     · tools → { name, description, input_schema }
-//     · assistant.tool_calls → content blocks [{type:'tool_use'}]
-//     · role:'tool' → user 消息里的 [{type:'tool_result', tool_use_id}]
-//   ★ 并且：**未知协议直接报错**，不做「猜一个继续跑」的降级。
+// ★ 同时支持：
+//   · tools 完整映射（tool_calls / tool_use / functionCall）与多模态图片块；
+//   · 多供应商档案（config.llm.providers）+ 单次调用动态覆盖 provider / model；
+//   · 未知协议直接报错，不做「猜一个继续跑」的降级。
 
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+import { DEFAULT_BASE as PRESET_DEFAULT_BASE, PROVIDER_PRESETS, resolveProviderPreset, resolveStaticModelInfo } from './providers.mjs';
 
-/** 官方默认地址：两个协议的默认值**不同**，Anthropic 必须带 /anthropic 后缀。 */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /**
  * 换气掐断信号（2026-11-13）。
  *
- * ★ 为什么要有专门的类型，而不是随便 throw 一个 Error：
- *   `chatRetry` 的错误处理是「能重试就重试」的 —— 而掐断是一种**主动决定不要这次结果**，
- *   重试等于把同一段被污染的上下文再喂一遍（v3 README：比循环本身更糟）。
- *   所以给它一个能被 `catch` 认出来的记号，让重试逻辑主动让路。
- *
- * ★ `partial` 是**掐断前已经累积的部分内容** —— 不丢，留给调用方决定要不要落盘：
- *   「切了但留下了什么痕迹」比「干净地切了」更有用。
+ * ★ `partial` 是掐断前已经累积的部分内容 —— 不丢，留给调用方决定要不要落盘。
  */
 export class HuanqiBreak extends Error {
-  constructor (info) {
-    const i = info || {}
-    super('换气掐断：' + (i.reason || '推理在收敛') + '（' + (i.chars || 0) + ' 字符）')
-    this.name = 'HuanqiBreak'
-    this.__huanqiBreak = true
-    this.detail = i
+  constructor(info) {
+    const i = info || {};
+    super('换气掐断：' + (i.reason || '推理在收敛') + '（' + (i.chars || 0) + ' 字符）');
+    this.name = 'HuanqiBreak';
+    this.__huanqiBreak = true;
+    this.detail = i;
   }
 }
 
 export const DEFAULT_BASE = {
-  openai: 'https://api.deepseek.com',
-  anthropic: 'https://api.deepseek.com/anthropic',
+  openai: PRESET_DEFAULT_BASE.openai,
+  anthropic: PRESET_DEFAULT_BASE.anthropic,
+  gemini: PRESET_DEFAULT_BASE.gemini,
 };
 
 /** Anthropic Messages API 要求这个版本头，且是必填。 */
 export const ANTHROPIC_VERSION = '2023-06-01';
 
-// ★ 2026-11-10（概览状态面板）：运行统计里要放「最近一次错误」，而错误文本的来路不可控
-//   （供应商回体、网关回体、fetch 自己抛）。**统计不是日志**：它会被送到浏览器。
-//   所以进 stat 之前先脱一层敏 —— 这里面没有一个字该是凭据。
 const REDACT_RULES = [
   [/bearer\s+[A-Za-z0-9._\-]{6,}/gi, 'Bearer ***'],
   [/\b(?:sk|rk|pk)-[A-Za-z0-9._\-]{6,}/g, 'key-***'],
-  [/\b(api[_-]?key|token|secret|password|passwd)\s*[=:]\s*[^\s,;'"}]+/gi, '$1=***'],
+  [/\bAIza[0-9A-Za-z\-_]{12,}/g, 'key-***'],
+  [/\b(api[_-]?key|token|secret|password|passwd|key)\s*[=:]\s*[^\s,;'"}]+/gi, '$1=***'],
   [/https?:\/\/[^/\s@]+@/g, 'http://***@'],
 ];
 function safeErrorText(e) {
@@ -61,39 +52,91 @@ function safeErrorText(e) {
 }
 
 /**
- * 协议名归一化。
- * ★ 不认识的写法**抛错**（不静默退回 openai）—— 配错协议却照样发出去，
- *   排障时看到的会是「401」而不是「你协议写错了」，那是更贵的一种错。
+ * 协议名归一化。不认识的写法抛错（不静默退回 openai）。
  */
 export function normalizeProtocol(p) {
   const s = String(p == null ? '' : p).trim().toLowerCase();
   if (!s) return 'openai';
   if (s === 'openai' || s === 'openai-chat' || s === 'chat-completions' || s === 'openai-completions') return 'openai';
   if (s === 'anthropic' || s === 'anthropic-messages' || s === 'messages' || s === 'claude') return 'anthropic';
-  throw new Error('未知协议：' + p + '（只支持 openai / anthropic）');
+  if (s === 'gemini' || s === 'google' || s === 'google-gemini' || s === 'generative-language') return 'gemini';
+  throw new Error('未知协议：' + p + '（只支持 openai / anthropic / gemini）');
 }
 
 /**
- * 地址规范化：去尾斜杠、去掉「用户把端点整条粘进来」造成的重复。
- * ★ 用户常见的两种写法都要能吃下：
- *     https://api.deepseek.com/chat/completions   → https://api.deepseek.com
- *     https://api.deepseek.com/anthropic/v1/messages → https://api.deepseek.com/anthropic
- *   留空 = 用该协议的官方默认地址。
+ * 地址规范化：去尾斜杠、去掉「用户把端点整条粘进来」造成的重复；留空按预设或协议取默认地址。
  */
-export function normalizeBaseUrl(baseUrl, protocol) {
+export function normalizeBaseUrl(baseUrl, protocol, providerId) {
   const p = normalizeProtocol(protocol);
   let s = String(baseUrl == null ? '' : baseUrl).trim();
-  if (!s) return DEFAULT_BASE[p];
+  if (!s) {
+    const preset = providerId ? resolveProviderPreset(providerId) : null;
+    if (preset && normalizeProtocol(preset.protocol) === p && preset.baseUrl) return preset.baseUrl;
+    return DEFAULT_BASE[p];
+  }
   s = s.replace(/\/+$/, '');
   if (p === 'anthropic') {
     s = s.replace(/\/v1\/messages$/i, '');
     s = s.replace(/\/messages$/i, '');
     s = s.replace(/\/v1$/i, '');
+  } else if (p === 'gemini') {
+    s = s.replace(/\/models\/[^/]+:(?:stream)?generateContent$/i, '');
+    s = s.replace(/\/models$/i, '');
   } else {
     s = s.replace(/\/chat\/completions$/i, '');
     s = s.replace(/\/v1\/chat\/completions$/i, '/v1');
   }
   return s.replace(/\/+$/, '');
+}
+
+function splitDataUrl(url) {
+  const m = String(url || '').match(/^data:([^;]+);base64,(.+)$/i);
+  return m ? { mediaType: m[1], data: m[2] } : null;
+}
+
+function normalizeImageBlock(b) {
+  if (!b || typeof b !== 'object') return null;
+  if (b.type === 'image') {
+    const data = String(b.data || b.base64 || '').trim();
+    if (!data) return null;
+    return { mediaType: String(b.mediaType || b.mimeType || 'image/png'), data };
+  }
+  if (b.type === 'image_url') {
+    const u = typeof b.image_url === 'string' ? b.image_url : (b.image_url && b.image_url.url) || '';
+    const d = splitDataUrl(u);
+    if (d) return d;
+    if (u) return { url: u };
+  }
+  return null;
+}
+
+/** 把通用内容块归一化为 OpenAI chat.completions 消息数组（兼容 string 与多模态块）。 */
+export function toOpenAIMessages(messages) {
+  const out = [];
+  for (const m of (messages || [])) {
+    if (!m) continue;
+    if (!Array.isArray(m.content)) {
+      out.push(m);
+      continue;
+    }
+    const parts = [];
+    for (const b of m.content) {
+      if (!b) continue;
+      if (b.type === 'text') {
+        if (b.text != null) parts.push({ type: 'text', text: String(b.text) });
+      } else if (b.type === 'image' || b.type === 'image_url') {
+        const img = normalizeImageBlock(b);
+        if (!img) continue;
+        const url = img.url || ('data:' + img.mediaType + ';base64,' + img.data);
+        parts.push({ type: 'image_url', image_url: { url } });
+      }
+    }
+    out.push({
+      ...m,
+      content: parts.length === 1 && parts[0].type === 'text' ? parts[0].text : parts,
+    });
+  }
+  return out;
 }
 
 /** 一次 SSE 读取：把 "event: x / data: {...}" 拆成 { event, data }。 */
@@ -114,16 +157,14 @@ async function* sseEvents(resp) {
       if (line === '') { ev = ''; continue; }
       if (line.startsWith('event:')) { ev = line.slice(6).trim(); continue; }
       if (line.startsWith('data:')) { yield { event: ev, data: line.slice(5).trim() }; continue; }
-      // id: / retry: / 注释行 —— 与本项目无关，丢掉
     }
   }
 }
 
 /**
  * OpenAI 形状的 messages → Anthropic 的 { system, messages }。
- * ★ 两条硬规则（Anthropic 文档要求）：
- *   ① system 不是一条 message，是顶层字段；
- *   ② 相邻同角色消息必须合并（tool_result 尤其如此，否则 400）。
+ * ① system 不是一条 message，是顶层字段；
+ * ② 相邻同角色消息必须合并；支持 text + image base64 / url。
  */
 export function toAnthropicMessages(messages) {
   const sysParts = [];
@@ -137,7 +178,13 @@ export function toAnthropicMessages(messages) {
 
   for (const m of (messages || [])) {
     if (!m) continue;
-    if (m.role === 'system') { if (m.content) sysParts.push(String(m.content)); continue; }
+    if (m.role === 'system') {
+      const s = Array.isArray(m.content)
+        ? m.content.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n')
+        : String(m.content || '');
+      if (s) sysParts.push(s);
+      continue;
+    }
 
     if (m.role === 'assistant') {
       const blocks = [];
@@ -168,11 +215,29 @@ export function toAnthropicMessages(messages) {
       continue;
     }
 
+    if (Array.isArray(m.content)) {
+      const blocks = [];
+      for (const b of m.content) {
+        if (!b) continue;
+        if (b.type === 'text' && b.text) blocks.push({ type: 'text', text: String(b.text) });
+        else if (b.type === 'image' || b.type === 'image_url') {
+          const img = normalizeImageBlock(b);
+          if (!img) continue;
+          if (img.data) {
+            blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } });
+          } else if (img.url) {
+            blocks.push({ type: 'image', source: { type: 'url', url: img.url } });
+          }
+        }
+      }
+      push('user', blocks);
+      continue;
+    }
+
     const t = typeof m.content === 'string' ? m.content : '';
     if (t) push('user', [{ type: 'text', text: t }]);
   }
 
-  // Anthropic 要求第一条是 user
   if (out.length && out[0].role !== 'user') {
     out.unshift({ role: 'user', content: [{ type: 'text', text: '（会话开始）' }] });
   }
@@ -195,18 +260,139 @@ export function toAnthropicTools(tools) {
   return out;
 }
 
+/** OpenAI 形状的 messages / tools → Gemini generateContent 请求体。 */
+export function toGeminiRequest(messages, tools, opts = {}) {
+  const sysParts = [];
+  const contents = [];
+  const callNames = new Map();
+  const push = (role, parts) => {
+    if (!parts.length) return;
+    const last = contents[contents.length - 1];
+    if (last && last.role === role) { last.parts = last.parts.concat(parts); return; }
+    contents.push({ role, parts });
+  };
+
+  for (const m of (messages || [])) {
+    if (!m) continue;
+    if (m.role === 'system') {
+      const s = Array.isArray(m.content)
+        ? m.content.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n')
+        : String(m.content || '');
+      if (s) sysParts.push(s);
+      continue;
+    }
+
+    if (m.role === 'assistant') {
+      const parts = [];
+      const t = typeof m.content === 'string' ? m.content : '';
+      if (t) parts.push({ text: t });
+      for (const c of (Array.isArray(m.tool_calls) ? m.tool_calls : [])) {
+        const fn = (c && c.function) || {};
+        let args = {};
+        try { args = fn.arguments ? JSON.parse(fn.arguments) : {}; } catch { args = { __raw: String(fn.arguments || '') }; }
+        if (c.id && fn.name) callNames.set(c.id, fn.name);
+        parts.push({ functionCall: { name: fn.name || '', args } });
+      }
+      push('model', parts);
+      continue;
+    }
+
+    if (m.role === 'tool') {
+      const fnName = m.name || callNames.get(m.tool_call_id) || 'tool_result';
+      let responseObj;
+      try {
+        const parsed = typeof m.content === 'string' ? JSON.parse(m.content) : m.content;
+        responseObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { result: parsed };
+      } catch {
+        responseObj = { result: String(m.content == null ? '' : m.content) };
+      }
+      push('user', [{ functionResponse: { name: fnName, response: responseObj } }]);
+      continue;
+    }
+
+    if (Array.isArray(m.content)) {
+      const parts = [];
+      for (const b of m.content) {
+        if (!b) continue;
+        if (b.type === 'text' && b.text) parts.push({ text: String(b.text) });
+        else if (b.type === 'image' || b.type === 'image_url') {
+          const img = normalizeImageBlock(b);
+          if (img && img.data) {
+            parts.push({ inlineData: { mimeType: img.mediaType || 'image/png', data: img.data } });
+          } else if (img && img.url) {
+            parts.push({ fileData: { fileUri: img.url } });
+          }
+        }
+      }
+      push('user', parts);
+      continue;
+    }
+
+    const t = typeof m.content === 'string' ? m.content : '';
+    if (t) push('user', [{ text: t }]);
+  }
+
+  if (!contents.length) contents.push({ role: 'user', parts: [{ text: '（会话开始）' }] });
+  const req = {
+    contents,
+    generationConfig: {
+      maxOutputTokens: opts.maxTokens == null ? 4096 : opts.maxTokens,
+      temperature: opts.temperature == null ? 0.7 : opts.temperature,
+    },
+  };
+  if (sysParts.length) req.systemInstruction = { parts: [{ text: sysParts.join('\n\n') }] };
+  const decls = [];
+  for (const t of (tools || [])) {
+    if (!t) continue;
+    const fn = t.function || t;
+    if (!fn.name) continue;
+    decls.push({
+      name: fn.name,
+      description: fn.description || '',
+      parameters: fn.parameters || fn.input_schema || { type: 'object', properties: {} },
+    });
+  }
+  if (decls.length) req.tools = [{ functionDeclarations: decls }];
+  return req;
+}
+
+function normalizeProviderProfile(id, raw, fallbackAuthStyle = 'both') {
+  const r = raw || {};
+  const protocol = normalizeProtocol(r.protocol);
+  const pid = String(id || r.provider || (protocol === 'anthropic' ? 'anthropic' : protocol === 'gemini' ? 'gemini' : 'deepseek-official')).trim();
+  const preset = resolveProviderPreset(pid);
+  const models = Array.isArray(r.models) && r.models.length
+    ? r.models.map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean)
+    : (preset ? preset.models.map((m) => m.id) : (r.model ? [String(r.model)] : []));
+  return {
+    id: pid,
+    name: String(r.providerName || r.name || (preset && preset.name) || pid),
+    protocol,
+    baseUrl: normalizeBaseUrl(r.baseUrl, protocol, pid),
+    apiKey: typeof r.apiKey === 'string' ? r.apiKey : '',
+    apiKeySource: r.apiKeySource || (r.apiKey ? 'config' : 'none'),
+    apiKeyRef: typeof r.apiKeyRef === 'string' ? r.apiKeyRef : '',
+    model: String(r.model || (models[0] || (protocol === 'gemini' ? 'gemini-2.5-flash' : protocol === 'anthropic' ? 'claude-sonnet-4-5' : 'deepseek-chat'))),
+    models,
+    maxTokens: r.maxTokens == null ? 4096 : Number(r.maxTokens),
+    temperature: r.temperature == null ? 0.7 : Number(r.temperature),
+    authStyle: String(r.authStyle || fallbackAuthStyle || 'both').toLowerCase(),
+    enabled: r.enabled !== false,
+  };
+}
+
 export class LlmClient {
   /**
-   * @param protocol   'openai' | 'anthropic'（默认 openai）
-   * @param authStyle  Anthropic 的鉴权头：'both'(默认) | 'x-api-key' | 'bearer'
-   *                   ★ 两种都被 DeepSeek 的 /anthropic 接受；默认两条都发，
-   *                     这样自建网关只认其中一种时也不用改配置。
-   * @param stream     默认 true；false 时走非流式（验收里两条路都要能跑）
+   * @param {object} opts
+   *   兼容单模型写法 { protocol, baseUrl, apiKey, model, maxTokens, temperature, authStyle, stream }
+   *   并支持多供应商表 opts.providers ({ [id]: { protocol, baseUrl, apiKey, model, models, ... } } 或数组)
    */
   constructor(opts) {
     const o = opts || {};
     this.protocol = normalizeProtocol(o.protocol);
-    this.baseUrl = normalizeBaseUrl(o.baseUrl, this.protocol);
+    this.provider = String(o.provider || (this.protocol === 'anthropic' ? 'anthropic' : this.protocol === 'gemini' ? 'gemini' : 'deepseek-official')).trim();
+    this.providerName = String(o.providerName || (resolveProviderPreset(this.provider)?.name) || this.provider);
+    this.baseUrl = normalizeBaseUrl(o.baseUrl, this.protocol, o.provider ? this.provider : undefined);
     this.apiKey = o.apiKey || '';
     this.model = o.model || 'deepseek-chat';
     this.maxTokens = o.maxTokens == null ? 4096 : o.maxTokens;
@@ -214,37 +400,202 @@ export class LlmClient {
     this.authStyle = String(o.authStyle || 'both').toLowerCase();
     this.stream = o.stream !== false;
 
-    // ★ 2026-11-10（概览状态面板）：进程内运行统计，**只读、不落盘、不含秘密**。
-    //   为什么放客户端自己身上：调用次数/失败/耗时只有这里知道；从外面数必然少一环
-    //   （chatRetry 会重试，重试也是一次真实调用）。
-    //   ★ usage 只收协议**自己回**的那份：拿不到就 null，面板写 unavailable —— 不拿 0 顶。
+    this.providers = new Map();
+    const defaultProfile = normalizeProviderProfile(this.provider, {
+      provider: this.provider,
+      providerName: this.providerName,
+      protocol: this.protocol,
+      baseUrl: o.baseUrl,
+      apiKey: this.apiKey,
+      apiKeySource: o.apiKeySource || (this.apiKey ? 'config' : 'none'),
+      apiKeyRef: o.apiKeyRef || '',
+      model: this.model,
+      models: o.models,
+      maxTokens: this.maxTokens,
+      temperature: this.temperature,
+      authStyle: this.authStyle,
+      enabled: true,
+    }, this.authStyle);
+    defaultProfile.baseUrl = this.baseUrl;
+    this.providers.set(defaultProfile.id, defaultProfile);
+
+    if (o.providers && typeof o.providers === 'object') {
+      const entries = Array.isArray(o.providers)
+        ? o.providers.filter((x) => x && x.id).map((x) => [x.id, x])
+        : Object.entries(o.providers);
+      for (const [id, spec] of entries) {
+        if (!spec || typeof spec !== 'object') continue;
+        try {
+          const prof = normalizeProviderProfile(id, spec, this.authStyle);
+          this.providers.set(prof.id, prof);
+        } catch { /* 坏 provider 项跳过，不炸启动 */ }
+      }
+    }
+
     this.stat = {
-      callSeq: 0,          // 本次调用序号（usage 分片要靠它认出「这是同一次调用」）
+      callSeq: 0,
       calls: 0,
       failures: 0,
-      lastCallAt: null,    // ISO
-      lastOkAt: null,      // ISO
+      lastCallAt: null,
+      lastOkAt: null,
       lastLatencyMs: null,
-      lastError: null,     // 已脱敏，≤300
-      lastErrorAt: null,   // ISO
-      usage: null,         // { protocol, promptTokens, completionTokens, cacheReadTokens, totalTokens, at }
+      lastError: null,
+      lastErrorAt: null,
+      usage: null,
       usageSeq: 0,
     };
   }
 
-  ready() { return Boolean(this.baseUrl && this.apiKey); }
+  /** 解析单次调用最终生效的供应商档案（支持传 provider / model / protocol / baseUrl / apiKey 覆盖）。 */
+  resolveProfile(callOpts) {
+    const c = callOpts && typeof callOpts === 'object' ? callOpts : null;
+    const defaultProf = {
+      id: this.provider,
+      name: this.providerName,
+      protocol: this.protocol,
+      baseUrl: this.baseUrl,
+      apiKey: this.apiKey,
+      model: this.model,
+      maxTokens: this.maxTokens,
+      temperature: this.temperature,
+      authStyle: this.authStyle,
+    };
+    if (!c) return defaultProf;
 
-  /**
-   * 只读运行统计 —— 面板 / 接口唯一的取数口。
-   * ★ 里面没有 key、没有鉴权头、没有 baseUrl 的查询串：只有数量、时刻、耗时、脱敏错误与 usage。
-   * ★ usage 拿不到时给 `status:'unavailable'`，**不是 0** —— 0 token 是另一件事。
-   */
+    const reqProvider = c.provider ? String(c.provider).trim() : '';
+    let baseProf = defaultProf;
+    if (reqProvider && this.providers.has(reqProvider)) {
+      baseProf = this.providers.get(reqProvider);
+    } else if (reqProvider) {
+      const preset = resolveProviderPreset(reqProvider);
+      if (preset && this.providers.has(preset.id)) {
+        baseProf = this.providers.get(preset.id);
+      } else if (c.apiKey || c.baseUrl) {
+        const protocol = c.protocol ? normalizeProtocol(c.protocol) : (preset ? normalizeProtocol(preset.protocol) : this.protocol);
+        baseProf = {
+          id: reqProvider,
+          name: (preset && preset.name) || reqProvider,
+          protocol,
+          baseUrl: normalizeBaseUrl(c.baseUrl, protocol, reqProvider),
+          apiKey: c.apiKey || '',
+          model: c.model || (preset && preset.models[0] && preset.models[0].id) || this.model,
+          maxTokens: this.maxTokens,
+          temperature: this.temperature,
+          authStyle: this.authStyle,
+        };
+      }
+    }
+
+    const protocol = c.protocol ? normalizeProtocol(c.protocol) : baseProf.protocol;
+    const baseUrl = c.baseUrl != null && String(c.baseUrl).trim()
+      ? normalizeBaseUrl(c.baseUrl, protocol, baseProf.id)
+      : baseProf.baseUrl;
+    return {
+      id: baseProf.id,
+      name: baseProf.name,
+      protocol,
+      baseUrl,
+      apiKey: c.apiKey != null ? String(c.apiKey) : baseProf.apiKey,
+      model: c.model ? String(c.model) : baseProf.model,
+      maxTokens: c.maxTokens != null ? Number(c.maxTokens) : baseProf.maxTokens,
+      temperature: c.temperature != null ? Number(c.temperature) : baseProf.temperature,
+      reasoningEffort: c.reasoningEffort ? String(c.reasoningEffort) : '',
+      authStyle: String(c.authStyle || baseProf.authStyle || this.authStyle).toLowerCase(),
+    };
+  }
+
+  /** 是否至少有一个可用供应商（或默认配置已配 key）。 */
+  ready(providerId) {
+    if (providerId) {
+      const p = this.providers.get(String(providerId));
+      return Boolean(p && p.enabled && p.baseUrl && p.apiKey);
+    }
+    if (this.baseUrl && this.apiKey) return true;
+    for (const p of this.providers.values()) {
+      if (p.enabled && p.baseUrl && p.apiKey) return true;
+    }
+    return false;
+  }
+
+  /** 返回所有已配供应商与内置预设清单（绝不含密钥原文）。 */
+  listProviders() {
+    const seen = new Set();
+    const out = [];
+    for (const p of this.providers.values()) {
+      seen.add(p.id);
+      out.push({
+        id: p.id,
+        name: p.name,
+        protocol: p.protocol,
+        baseUrl: p.baseUrl,
+        defaultModel: p.model,
+        models: p.models.slice(),
+        configured: Boolean(p.enabled && p.baseUrl && p.apiKey),
+        active: p.id === this.provider,
+        apiKeySource: p.apiKeySource || (p.apiKey ? 'config' : 'none'),
+        preset: Boolean(resolveProviderPreset(p.id)),
+      });
+    }
+    for (const pre of PROVIDER_PRESETS) {
+      if (seen.has(pre.id)) continue;
+      out.push({
+        id: pre.id,
+        name: pre.name,
+        protocol: pre.protocol,
+        baseUrl: pre.baseUrl,
+        defaultModel: pre.models[0] ? pre.models[0].id : '',
+        models: pre.models.map((m) => m.id),
+        configured: false,
+        active: false,
+        apiKeySource: 'none',
+        preset: true,
+      });
+    }
+    return out;
+  }
+
+  /** 返回当前已配与可用的模型列表。 */
+  listModels(filterProvider) {
+    const out = [];
+    const want = filterProvider ? String(filterProvider).trim() : '';
+    for (const p of this.providers.values()) {
+      if (want && p.id !== want) continue;
+      if (!p.enabled) continue;
+      const list = p.models.length ? p.models : (p.model ? [p.model] : []);
+      for (const m of list) {
+        const info = resolveStaticModelInfo(p.id, m);
+        out.push({
+          id: m,
+          provider: p.id,
+          providerName: p.name,
+          protocol: p.protocol,
+          model: m,
+          name: info.name || m,
+          configured: Boolean(p.baseUrl && p.apiKey),
+          inputModalities: info.inputModalities,
+          reasoning: info.reasoning,
+          contextWindow: info.contextWindow,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** 解析单个模型的能力元数据（视觉模态 / 思考强度 / 上下文窗口）。 */
+  resolveModelInfo(providerId, modelId) {
+    return resolveStaticModelInfo(providerId || this.provider, modelId || this.model);
+  }
+
+  /** 只读运行统计（绝不含密钥）。 */
   stats() {
     const u = this.stat.usage;
     return {
       ready: this.ready(),
+      provider: this.provider,
+      providerName: this.providerName,
       protocol: this.protocol,
       model: this.model,
+      configuredProviders: [...this.providers.values()].filter((p) => p.enabled && p.apiKey).map((p) => p.id),
       calls: this.stat.calls,
       failures: this.stat.failures,
       lastCallAt: this.stat.lastCallAt,
@@ -253,32 +604,32 @@ export class LlmClient {
       lastError: this.stat.lastError,
       lastErrorAt: this.stat.lastErrorAt,
       usage: u
-        ? { status: 'ok', protocol: u.protocol, promptTokens: u.promptTokens, completionTokens: u.completionTokens,
-            cacheReadTokens: u.cacheReadTokens, totalTokens: u.totalTokens, at: u.at }
+        ? {
+            status: 'ok',
+            protocol: u.protocol,
+            promptTokens: u.promptTokens,
+            completionTokens: u.completionTokens,
+            cacheReadTokens: u.cacheReadTokens,
+            totalTokens: u.totalTokens,
+            at: u.at,
+          }
         : { status: 'unavailable', reason: '还没有拿到过 usage（协议没回这个字段）' },
     };
   }
 
-  /**
-   * 记一次协议回传的 usage。
-   * ★ 两种协议的形状不同，字段名也不同，所以**在同一处映射**：
-   *     OpenAI     { prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details.cached_tokens }
-   *     Anthropic  { input_tokens, output_tokens, cache_read_input_tokens }（message_start 给 input，
-   *                message_delta 给 output —— 所以必须**合并**，后到的不许把先到的冲成 null）
-   * ★ 只有真拿到数才算「拿到了」：全空对象不覆盖上一次读数。
-   */
   #recordUsage(protocol, raw) {
     if (!raw || typeof raw !== 'object') return;
     const pick = (...vals) => { for (const v of vals) if (Number.isFinite(v)) return v; return null; };
-    const prompt = pick(raw.prompt_tokens, raw.input_tokens);
-    const completion = pick(raw.completion_tokens, raw.output_tokens);
+    const prompt = pick(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount);
+    const completion = pick(raw.completion_tokens, raw.output_tokens, raw.candidatesTokenCount);
     const cacheRead = pick(
       raw.cache_read_input_tokens,
       raw.prompt_cache_hit_tokens,
       raw.prompt_tokens_details && raw.prompt_tokens_details.cached_tokens,
       raw.cache_creation_input_tokens,
+      raw.cachedContentTokenCount,
     );
-    const total = pick(raw.total_tokens);
+    const total = pick(raw.total_tokens, raw.totalTokenCount);
     if (prompt == null && completion == null && total == null) return;
 
     const seq = this.stat.callSeq;
@@ -297,27 +648,38 @@ export class LlmClient {
   }
 
   /** 本次会用到的端点（排障/验收里要能直接看到） */
-  endpoint() {
-    if (this.protocol === 'anthropic') {
-      return this.baseUrl + (this.baseUrl.endsWith('/v1') ? '/messages' : '/v1/messages');
+  endpoint(profOverride) {
+    const prof = profOverride || { protocol: this.protocol, baseUrl: this.baseUrl, model: this.model };
+    if (prof.protocol === 'anthropic') {
+      return prof.baseUrl + (prof.baseUrl.endsWith('/v1') ? '/messages' : '/v1/messages');
     }
-    return this.baseUrl + '/chat/completions';
+    if (prof.protocol === 'gemini') {
+      const m = encodeURIComponent(prof.model || 'gemini-2.5-flash');
+      return prof.baseUrl + '/models/' + m + (this.stream ? ':streamGenerateContent?alt=sse' : ':generateContent');
+    }
+    return prof.baseUrl + '/chat/completions';
   }
 
-  headers() {
-    if (this.protocol === 'anthropic') {
+  headers(profOverride) {
+    const prof = profOverride || { protocol: this.protocol, apiKey: this.apiKey, authStyle: this.authStyle };
+    if (prof.protocol === 'anthropic') {
       const h = {
         'content-type': 'application/json',
         'anthropic-version': ANTHROPIC_VERSION,
       };
-      if (this.authStyle !== 'bearer') h['x-api-key'] = this.apiKey;
-      if (this.authStyle !== 'x-api-key') h['authorization'] = 'Bearer ' + this.apiKey;
+      if (prof.authStyle !== 'bearer') h['x-api-key'] = prof.apiKey;
+      if (prof.authStyle !== 'x-api-key') h['authorization'] = 'Bearer ' + prof.apiKey;
       return h;
     }
-    // ★ OpenAI 分支的 header 与 1.0.1 逐字一致 —— 生产兼容优先
+    if (prof.protocol === 'gemini') {
+      return {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': prof.apiKey,
+      };
+    }
     return {
       'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + this.apiKey,
+      'Authorization': 'Bearer ' + prof.apiKey,
     };
   }
 
@@ -326,20 +688,24 @@ export class LlmClient {
    * @param messages  OpenAI 格式的消息数组
    * @param tools     工具 spec 数组（可为空）
    * @param onDelta   流式回调 (chunk) => void，chunk = { type:'text'|'reasoning', delta }
-   * @returns { text, reasoning, toolCalls: [{id,name,args}] }
+   * @param callOpts  可选覆盖：{ provider, model, protocol, baseUrl, apiKey, maxTokens, temperature, reasoningEffort }
    */
-  async chat(messages, tools, onDelta) {
-    // ★ 2026-11-10：统计只包在这一层 —— 协议分支（含流式解析）一个字都没改。
-    //   ★ 失败也要计耗时与错误：**失败的调用同样是调用**，不记它，面板就会在「一直报错」时显示 0 次。
+  async chat(messages, tools, onDelta, callOpts) {
     const t0 = Date.now();
     this.stat.callSeq++;
     this.stat.calls++;
     this.stat.lastCallAt = new Date(t0).toISOString();
     try {
-      if (!this.ready()) throw new Error('LLM 未配置：缺 baseUrl 或 apiKey');
-      const r = this.protocol === 'anthropic'
-        ? await this.#chatAnthropic(messages, tools, onDelta)
-        : await this.#chatOpenAI(messages, tools, onDelta);
+      const prof = this.resolveProfile(callOpts);
+      if (!prof.baseUrl || !prof.apiKey) {
+        // Ollama 本地服务可无 key 运行（给占位）
+        if (prof.id === 'ollama' && prof.baseUrl) prof.apiKey = prof.apiKey || 'ollama';
+        else throw new Error('LLM 未配置：缺 baseUrl 或 apiKey（provider=' + prof.id + '）');
+      }
+      let r;
+      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof);
+      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof);
+      else r = await this.#chatOpenAI(messages, tools, onDelta, prof);
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastOkAt = new Date().toISOString();
       return r;
@@ -352,20 +718,20 @@ export class LlmClient {
     }
   }
 
-  // ── OpenAI 兼容（1.0.1 的老路径，逻辑不动） ──────────────────────────────
-  async #chatOpenAI(messages, tools, onDelta) {
+  async #chatOpenAI(messages, tools, onDelta, prof) {
     const body = {
-      model: this.model,
-      messages,
-      stream: true,
-      max_tokens: this.maxTokens,
-      temperature: this.temperature,
+      model: prof.model,
+      messages: toOpenAIMessages(messages),
+      stream: this.stream,
+      max_tokens: prof.maxTokens,
+      temperature: prof.temperature,
     };
+    if (prof.reasoningEffort) body.reasoning_effort = prof.reasoningEffort;
     if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
 
-    const resp = await fetch(this.endpoint(), {
+    const resp = await fetch(this.endpoint(prof), {
       method: 'POST',
-      headers: this.headers(),
+      headers: this.headers(prof),
       body: JSON.stringify(body),
     });
 
@@ -374,9 +740,26 @@ export class LlmClient {
       throw new Error('LLM HTTP ' + resp.status + ': ' + t.slice(0, 500));
     }
 
+    if (!this.stream) {
+      const j = await resp.json();
+      if (j && j.usage) this.#recordUsage('openai', j.usage);
+      const msg = j && j.choices && j.choices[0] && j.choices[0].message ? j.choices[0].message : {};
+      const text = typeof msg.content === 'string' ? msg.content : '';
+      const reasoning = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+      if (reasoning && onDelta) onDelta({ type: 'reasoning', delta: reasoning });
+      if (text && onDelta) onDelta({ type: 'text', delta: text });
+      const toolCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).map((tc) => {
+        let args = {};
+        const raw = tc && tc.function ? tc.function.arguments : '';
+        try { args = raw ? JSON.parse(raw) : {}; } catch { args = { __raw: raw }; }
+        return { id: tc.id || ('call_' + Math.random().toString(36).slice(2, 10)), name: tc.function ? tc.function.name : '', args };
+      });
+      return { text, reasoning, toolCalls };
+    }
+
     let text = '';
     let reasoning = '';
-    const calls = [];   // { id, name, args(string) }
+    const calls = [];
 
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
@@ -397,9 +780,6 @@ export class LlmClient {
 
         let json;
         try { json = JSON.parse(data); } catch { continue; }
-        // ★ 2026-11-10：usage 通常挂在最后一个「choices 为空」的块上，所以**先于 choices 判**。
-        //   ★ 不改请求体（不加 stream_options.include_usage）：那是改生产行为，
-        //     而这一格的职责是「有就读出来，没有就写 unavailable」。
         if (json.usage) this.#recordUsage('openai', json.usage);
         const ch = json.choices && json.choices[0];
         if (!ch) continue;
@@ -425,7 +805,7 @@ export class LlmClient {
       }
     }
 
-    const toolCalls = calls.filter(Boolean).map(c => {
+    const toolCalls = calls.filter(Boolean).map((c) => {
       let args = {};
       try { args = c.args ? JSON.parse(c.args) : {}; } catch { args = { __raw: c.args }; }
       return { id: c.id || ('call_' + Math.random().toString(36).slice(2, 10)), name: c.name, args };
@@ -434,13 +814,14 @@ export class LlmClient {
     return { text, reasoning, toolCalls };
   }
 
-  // ── Anthropic Messages ──────────────────────────────────────────────────
-  body(messages, tools) {
+  /** 构造 Anthropic 请求体（保留 body() 供测试/排障检查）。 */
+  body(messages, tools, profOverride) {
+    const prof = profOverride || { model: this.model, maxTokens: this.maxTokens, temperature: this.temperature };
     const { system, messages: msgs } = toAnthropicMessages(messages);
     const b = {
-      model: this.model,
-      max_tokens: this.maxTokens,
-      temperature: this.temperature,
+      model: prof.model,
+      max_tokens: prof.maxTokens,
+      temperature: prof.temperature,
       messages: msgs,
       stream: this.stream,
     };
@@ -450,11 +831,11 @@ export class LlmClient {
     return b;
   }
 
-  async #chatAnthropic(messages, tools, onDelta) {
-    const body = this.body(messages, tools);
-    const resp = await fetch(this.endpoint(), {
+  async #chatAnthropic(messages, tools, onDelta, prof) {
+    const body = this.body(messages, tools, prof);
+    const resp = await fetch(this.endpoint(prof), {
       method: 'POST',
-      headers: this.headers(),
+      headers: this.headers(prof),
       body: JSON.stringify(body),
     });
 
@@ -465,14 +846,13 @@ export class LlmClient {
 
     if (!this.stream) {
       const j = await resp.json();
-      // ★ 2026-11-10：非流式也要收 usage —— 验收里两条路都要能跑。
       this.#recordUsage('anthropic', j && j.usage);
       return fromAnthropicMessage(j, onDelta);
     }
 
     let text = '';
     let reasoning = '';
-    const blocks = new Map();   // index -> { type, id, name, json }
+    const blocks = new Map();
 
     for await (const frame of sseEvents(resp)) {
       const data = frame.data;
@@ -485,8 +865,6 @@ export class LlmClient {
         const msg = (j.error && j.error.message) || data;
         throw new Error('LLM 流错误：' + String(msg).slice(0, 300));
       }
-      // ★ 2026-11-10：Anthropic 的 usage 分两段到 —— message_start 带 input，
-      //   message_delta 带最终 output。#recordUsage 按「同一次调用」合并，不会互相冲掉。
       if (t === 'message_start') {
         this.#recordUsage('anthropic', (j.message && j.message.usage) || j.usage);
         continue;
@@ -523,8 +901,6 @@ export class LlmClient {
         }
         continue;
       }
-      // ★ 2026-11-10：message_start / message_delta 现在要收 usage（见上）。
-      //   剩下的 content_block_stop / message_stop / ping 不需要额外动作。
     }
 
     const toolCalls = [];
@@ -538,22 +914,74 @@ export class LlmClient {
     return { text, reasoning, toolCalls };
   }
 
-  /** 带退避的重试包装 */
-  async chatRetry(messages, tools, onDelta, tries = 3) {
-    // ★★★ 2026-11-13：**换气掐断不许重试。**
-    //   onDelta 里抛 HuanqiBreak 是为了「从流内部切一刀」——
-    //   而重试会把同一个请求原样再发一遍（历史完全没变），
-    //   v3 的 README 对这件事的判词是：**「把已经退化的模型再喂一遍，比循环本身更糟」**。
-    //   所以这里要能在 catch 里认出它，直接结束，不进退避循环。
+  async #chatGemini(messages, tools, onDelta, prof) {
+    const body = toGeminiRequest(messages, tools, { maxTokens: prof.maxTokens, temperature: prof.temperature });
+    const resp = await fetch(this.endpoint(prof), {
+      method: 'POST',
+      headers: this.headers(prof),
+      body: JSON.stringify(body),
+    });
+
+    if (!resp.ok) {
+      const t = await resp.text().catch(() => '');
+      throw new Error('LLM HTTP ' + resp.status + ': ' + t.slice(0, 500));
+    }
+
+    let text = '';
+    let reasoning = '';
+    const toolCalls = [];
+
+    const consumeCandidate = (cand) => {
+      const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
+      for (const p of parts) {
+        if (!p) continue;
+        if (typeof p.text === 'string' && p.text) {
+          if (p.thought) {
+            reasoning += p.text;
+            if (onDelta) onDelta({ type: 'reasoning', delta: p.text });
+          } else {
+            text += p.text;
+            if (onDelta) onDelta({ type: 'text', delta: p.text });
+          }
+        }
+        if (p.functionCall && p.functionCall.name) {
+          toolCalls.push({
+            id: 'gcall_' + Math.random().toString(36).slice(2, 10),
+            name: p.functionCall.name,
+            args: p.functionCall.args && typeof p.functionCall.args === 'object' ? p.functionCall.args : {},
+          });
+        }
+      }
+    };
+
+    if (!this.stream) {
+      const j = await resp.json();
+      if (j && j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata);
+      consumeCandidate(j && j.candidates && j.candidates[0]);
+      return { text, reasoning, toolCalls };
+    }
+
+    for await (const frame of sseEvents(resp)) {
+      const data = frame.data;
+      if (!data || data === '[DONE]') continue;
+      let j;
+      try { j = JSON.parse(data); } catch { continue; }
+      if (j.error) throw new Error('LLM 流错误：' + String(j.error.message || JSON.stringify(j.error)).slice(0, 300));
+      if (j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata);
+      if (Array.isArray(j.candidates) && j.candidates[0]) consumeCandidate(j.candidates[0]);
+    }
+    return { text, reasoning, toolCalls };
+  }
+
+  /** 带退避的重试包装（换气掐断不重试）。 */
+  async chatRetry(messages, tools, onDelta, tries = 3, callOpts) {
     let lastErr;
     for (let i = 0; i < tries; i++) {
-      try { return await this.chat(messages, tools, onDelta); }
+      try { return await this.chat(messages, tools, onDelta, callOpts); }
       catch (e) {
         lastErr = e;
-        // ★ 换气掐断：**不重试、不等待、原样抛出去**。
         if (e && e.__huanqiBreak) break;
         const msg = String(e && e.message);
-        // 4xx 不重试（除了 429）
         if (/HTTP 4\d\d/.test(msg) && !/HTTP 429/.test(msg)) break;
         await sleep(400 * Math.pow(2, i));
       }

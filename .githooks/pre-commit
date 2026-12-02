@@ -7,11 +7,10 @@
 #   所以先找，找不到就**明确说**找不到，而不是静默放行或静默失败。
 HERE=$(git rev-parse --show-toplevel)
 
-NODE=$(command -v node 2>/dev/null)
+NODE="${NODE_EXE:-$(command -v node 2>/dev/null)}"
 if [ -z "$NODE" ]; then
   for c in \
     "$HERE/runtime/node.exe" \
-    "/d/AI/dsh/home/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/node.exe" \
     "$LOCALAPPDATA/Programs/nodejs/node.exe" \
     "/c/Program Files/nodejs/node.exe" \
     "/usr/bin/node" \
@@ -29,4 +28,4 @@ if [ -z "$NODE" ]; then
   exit 1
 fi
 
-exec "$NODE" "$HERE/.githooks/secret-scan.mjs"
+exec "$NODE" "$HERE/.githooks/privacy-guard.mjs" --staged --auto-fix

@@ -20,27 +20,26 @@
 //   node tools/make-dist.mjs             # 构建并自检
 //   node tools/make-dist.mjs --verify     # 构建后跑安装→运行→卸载的端到端验证
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isDevelopmentResidualName } from './payload-policy.mjs';
 
+function loadLocalProdRoot() {
+  try {
+    const p = path.join(os.homedir(), '.config', 'agent-soul', 'dev-paths.json');
+    if (fs.existsSync(p)) {
+      const j = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+      if (j && j.prodRoot) return String(j.prodRoot);
+    }
+  } catch {}
+  return '';
+}
+
 const VER = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).version;
 const DEV = process.cwd();
-// ★★★ 2026-11-22：**这里我 1.0.74 改错过。**
-//
-//   1.0.74 我为了「消除 D 盘硬编码」把它写成 `process.cwd()` —— 那是错的：
-//   `DEV`（源码在哪）和 `PROD`（**部署到哪**）不是同一个东西。
-//   · DEV 可以是 cwd（源码就在你脚下）
-//   · PROD 是**目标**，它天生就是一条具体路径 —— 把它也改成 cwd，
-//     等于让打包器去 `<仓库>/app/<版本>` 找载荷，而那个目录**永远不存在**。
-//
-//   症状不是报错，是打包第一步就 die：
-//   `✗ 生产载荷不存在，先跑 tools/release.mjs --to=1.0.78：<RepoRoot>\app\1.0.78`
-//   ★ 而这条错误看起来像「你忘了先 release」—— **实际是它自己指错了地方。**
-//
-//   ★ 判据：**「消除硬编码」只该针对「源码在哪里」，不该针对「产物要放到哪里」。**
-//     后者的默认值本来就是一个部署约定，允许 env 覆盖就够了。
-const PROD = process.env.AGENT_SOUL_PROD || '<AgentSoulInstallDir>';
+const PROD = process.env.AGENT_SOUL_PROD || loadLocalProdRoot();
+if (!PROD) { console.error('✗ 请设置环境变量 AGENT_SOUL_PROD 或配置 ~/.config/agent-soul/dev-paths.json'); process.exit(1); }
 const SHELL = path.join(DEV, 'dist/AgentSoul');          // 壳 + WebView2 dll + runtime
 const STAGE = path.join(DEV, 'dist/build', 'AgentSoul-' + VER);
 const ZIP = path.join(DEV, 'dist', 'AgentSoul-' + VER + '-portable.zip');
@@ -104,6 +103,7 @@ const payloadStat = fs.lstatSync(PROD_VER);
 if (payloadStat.isSymbolicLink() || !payloadStat.isDirectory()) die('生产载荷根必须是真实目录，拒绝符号链接/非目录');
 const forbidden = findForbiddenPayloadEntries(PROD_VER);
 if (forbidden.length) die('生产载荷包含运行时数据/凭据、符号链接或开发残留，拒绝打包：' + forbidden.slice(0, 20).join(', '));
+execFileSync(process.execPath, [path.join(DEV, '.githooks/privacy-guard.mjs'), '--check-dir', PROD_VER], { stdio: 'inherit' });
 
 // ── ① 装载 ────────────────────────────────────────────────────────────
 log('[' + VER + '] 1/5 构建便携目录');

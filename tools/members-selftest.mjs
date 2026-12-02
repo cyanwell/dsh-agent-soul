@@ -5,8 +5,8 @@ let pass = 0, fail = 0
 const ok = (name, cond, extra) => { if (cond) { pass++; return } fail++; console.log('  ✗ ' + name + (extra ? ' → ' + JSON.stringify(extra).slice(0, 240) : '')) }
 
 const MEMBERS = [
-  { user_id: 10000002, card: '示例助手名片', nickname: 'Agent' },
-  { user_id: 10000001, card: 'UserDemo.', nickname: '开发者' },
+  { user_id: 10000002, card: '示例助手名片', nickname: '助手' },
+  { user_id: 10000001, card: 'UserDemo.', nickname: '用户' },
   { user_id: 10000003, card: '成员甲', nickname: '清风徐来' },
   { user_id: 111111, card: '成员甲甲', nickname: '另一个' },
   { user_id: 222222, card: '同名', nickname: '同名' },
@@ -46,7 +46,7 @@ const mk = (opts = {}) => {
 // ② 精确匹配昵称
 {
   const { r } = mk()
-  ok('昵称精确', (await r.resolve('90000001', '开发者')) === '10000001', null)
+  ok('昵称精确', (await r.resolve('90000001', '用户')) === '10000001', null)
 }
 // ③ 带 @ 前缀也要能匹配
 {
@@ -71,17 +71,17 @@ const mk = (opts = {}) => {
 // ⑦ 缓存：第二次不再 fetch
 {
   const { f, r, advance } = mk()
-  await r.resolve('90000001', 'Agent')
-  await r.resolve('90000001', '开发者')
+  await r.resolve('90000001', '助手')
+  await r.resolve('90000001', '用户')
   ok('两次解析只拉一次成员表', f.calls.length === 1, f.calls.length)
   advance(11 * 60 * 1000)
-  await r.resolve('90000001', 'Agent')
+  await r.resolve('90000001', '助手')
   ok('过期后重新拉', f.calls.length === 2, f.calls.length)
 }
 // ⑧ 拉了成员表要能报出来
 {
   const { r } = mk()
-  await r.resolve('90000001', 'Agent')
+  await r.resolve('90000001', '助手')
   const v = r.view()
   ok('view 有 hasHttpUrl', v.hasHttpUrl === true, v)
   ok('view 记录 fetches', v.fetches === 1, v.fetches)
@@ -92,21 +92,21 @@ const mk = (opts = {}) => {
 {
   const { r } = mk({ throw: true })
   let threw = false
-  try { await r.resolve('90000001', 'Agent') } catch { threw = true }
+  try { await r.resolve('90000001', '助手') } catch { threw = true }
   ok('网络错要抛出来', threw === true, null)
 }
 // ⑩ HTTP 500 → 抛出
 {
   const { r } = mk({ http500: true })
   let threw = false
-  try { await r.resolve('90000001', 'Agent') } catch { threw = true }
+  try { await r.resolve('90000001', '助手') } catch { threw = true }
   ok('HTTP 500 要抛出来', threw === true, null)
 }
 // ⑪ 返回里没有 data 数组 → 抛出（不能当成「群里没人」）
 {
   const { r } = mk({ noData: true })
   let threw = false
-  try { await r.resolve('90000001', 'Agent') } catch { threw = true }
+  try { await r.resolve('90000001', '助手') } catch { threw = true }
   ok('没有 data 要抛出来', threw === true, null)
 }
 // ⑫ groupIdOf
@@ -118,7 +118,7 @@ const mk = (opts = {}) => {
 // ⑬ 请求体要带 group_id（数字，不是字符串）
 {
   const { f, r } = mk()
-  await r.resolve('90000001', 'Agent')
+  await r.resolve('90000001', '助手')
   const body = JSON.parse(f.calls[0].body)
   ok('请求体 group_id 是数字', typeof body.group_id === 'number' && body.group_id === 90000001, body)
   ok('打的是 get_group_member_list', f.calls[0].url.endsWith('/get_group_member_list'), f.calls[0].url)
