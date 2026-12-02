@@ -11,6 +11,7 @@
   "scripts": {
     "start": "node src/index.mjs",
     "check": "node --check src/index.mjs && node --check src/core-entry.mjs",
+    "test": "node --test test/",
     "privacy:check": "node .githooks/privacy-guard.mjs --check-repo",
     "privacy:fix": "node .githooks/privacy-guard.mjs --fix-repo"
   },

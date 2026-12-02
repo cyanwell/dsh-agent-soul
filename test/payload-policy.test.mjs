@@ -6,7 +6,67 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { listPayloadFiles, referencedFiles, isTestArtifact, USER_CLI_TOOLS } from '../tools/payload-policy.mjs';
-import { signingConfig, signArgs, writeChecksums } from '../tools/dist-sign.mjs';
+import { signingConfig, signArgs, writeChecksums, signFiles, zipEntryNames, findUserPathsInBinary } from '../tools/dist-sign.mjs';
+
+/** 手写一个最小的「仅存储」zip（不依赖 PowerShell / 第三方库），名字用反斜杠模拟 PS 5.1 的 Compress-Archive。 */
+function storedZip(entries) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const [name, body] of entries) {
+    const nb = Buffer.from(name, 'utf8');
+    const data = Buffer.from(body);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22); lh.writeUInt16LE(nb.length, 26);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24); ch.writeUInt16LE(nb.length, 28); ch.writeUInt32LE(offset, 42);
+    locals.push(lh, nb, data);
+    centrals.push(ch, nb);
+    offset += 30 + nb.length + data.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10); eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+test('zipEntryNames reads the central directory and normalises backslashes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-zip-'));
+  try {
+    const f = path.join(dir, 'a.zip');
+    fs.writeFileSync(f, storedZip([['app\\9.9.9\\src\\aurabot\\adapter\\mount.mjs', 'x'], ['app\\9.9.9\\', '']]));
+    assert.deepEqual(zipEntryNames(f), ['app/9.9.9/src/aurabot/adapter/mount.mjs', 'app/9.9.9/']);
+    fs.writeFileSync(f, 'not a zip');
+    assert.throws(() => zipEntryNames(f), /不是 zip/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('findUserPathsInBinary finds personal home paths in ASCII and UTF-16, ignores CI/build accounts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-bin-'));
+  try {
+    const f = path.join(dir, 'k.exe');
+    // 拼接写法：源码里不出现完整的「用户目录」字面量（否则仓库自己的隐私检查会拦这个测试文件）
+    const U = 'C:\\' + 'Users\\';
+    const ascii = Buffer.from('\0\0panicked at ' + U + 'alice' + '\\.cargo\\registry\\src\\x.rs\0', 'latin1');
+    const wide = Buffer.from('D:\\x;' + U + 'Bob Smith' + '\\AppData\\y', 'utf16le');
+    fs.writeFileSync(f, Buffer.concat([ascii, Buffer.from([0x90]), wide]));
+    const hits = findUserPathsInBinary(f).join(' | ');
+    assert.match(hits, /alice/);
+    assert.match(hits, /Bob Smith/);
+    fs.writeFileSync(f, Buffer.from(U + 'runneradmin\\.cargo\\ /home/runner/work/ ' + U + '<USER>\\x', 'latin1'));
+    assert.deepEqual(findUserPathsInBinary(f), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('signFiles never surfaces the signtool command line (it carries the PFX password)', () => {
+  const pw = ['fake', 'pfx', 'pw', '7f3a'].join('-');
+  const cfg = signingConfig({ AGENT_SOUL_SIGN_PFX: 'C:\\c.pfx', AGENT_SOUL_SIGN_PFX_PASSWORD: pw });
+  const exec = (exe, args) => { const e = new Error('Command failed: signtool ' + args.join(' ')); e.status = 1; throw e; };
+  assert.throws(() => signFiles(['C:\\x\\AgentSoul.exe'], cfg, { signtool: 'signtool.exe', exec }), (e) => {
+    assert.ok(!String(e.message).includes(pw), 'password must not appear in the error');
+    assert.match(e.message, /AgentSoul\.exe/);
+    return true;
+  });
+});
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LIST = listPayloadFiles(ROOT);
@@ -27,7 +87,11 @@ test('payload whitelist keeps everything the runtime imports or spawns by name',
     'tools/echo-embed.mjs', 'tools/echo-index-import.mjs',            // 静态 import
     'tools/echo-live-sync.mjs', 'tools/echo-vectorize-production.mjs', // core 按名字拉起的子进程
     'tools/echo-window-vectorize.mjs', 'tools/db-sync.mjs',
+    'tools/echo-v4-sync.mjs',                                          // echo-live 用 dirname(scriptPath) 拼路径拉起
   ]) assert.ok(SET.has(must), 'payload must contain ' + must);
+  for (const gone of ['tools/build-ledger-db.mjs', 'tools/rebuild-index.mjs', 'tools/stop-agentsoul.mjs']) {
+    assert.ok(!SET.has(gone), 'author-only tool with machine-specific defaults must not ship: ' + gone);
+  }
   for (const cli of USER_CLI_TOOLS) {
     if (fs.existsSync(path.join(ROOT, 'tools', cli))) assert.ok(SET.has('tools/' + cli), 'CLI tool missing: ' + cli);
   }

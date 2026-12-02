@@ -30,8 +30,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { isDevelopmentResidualName, isPayloadNote, isTestArtifact } from './payload-policy.mjs';
-import { signingConfig, signFiles, writeChecksums } from './dist-sign.mjs';
+import { isDevelopmentResidualName, isPayloadNote, isTestArtifact, listPayloadFiles } from './payload-policy.mjs';
+import { signingConfig, signFiles, writeChecksums, zipEntryNames, findUserPathsInBinary } from './dist-sign.mjs';
 import { scanAndSanitizeText, loadLocalPrivacyRules } from '../.githooks/privacy-guard.mjs';
 
 function loadLocalProdRoot() {
@@ -160,7 +160,25 @@ if (!fs.existsSync(path.join(MODEL_SRC, 'bge-small-zh', 'onnx', 'model_quantized
 const modelN = copyDir(MODEL_SRC, path.join(STAGE, 'models'));
 log('  models/ ' + modelN + ' 个文件（含 onnx 模型本体与 onnxruntime 原生库）');
 
-log('  app/' + VER + ' ' + copyDir(PROD_VER, path.join(STAGE, 'app', VER)) + ' 个文件（来自生产载荷）');
+// ★ 2026-12-02 复核修：不再整目录复制 PROD_VER —— 那个目录如果是旧版 release.mjs 生成的，
+//   旧的自检 / 夹具 / _tmp-* 会照样进包。现在只认 listPayloadFiles(DEV) + package.json + VERSION.txt：
+//   清单里缺的 → 停（载荷不完整）；清单外多出的 → 停（重跑 release.mjs 生成干净载荷）。
+{
+  const expected = new Set([...listPayloadFiles(DEV), 'package.json', 'VERSION.txt']);
+  const actual = walk(PROD_VER).map((x) => x.r);
+  const extra = actual.filter((r) => !expected.has(r));
+  const missing = [...expected].filter((r) => !actual.includes(r) && r !== 'VERSION.txt');
+  if (missing.length) die('生产载荷缺清单里的文件（先跑 tools/release.mjs）：' + missing.slice(0, 10).join(', '));
+  if (extra.length) die('生产载荷里有清单之外的 ' + extra.length + ' 个文件（多半是旧版 release.mjs 留下的；重跑 release.mjs）：' + extra.slice(0, 10).join(', '));
+  let n = 0;
+  for (const r of actual) {
+    const dst = path.join(STAGE, 'app', VER, r);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(path.join(PROD_VER, r), dst);
+    n += 1;
+  }
+  log('  app/' + VER + ' ' + n + ' 个文件（来自生产载荷，已按白名单逐个核对）');
+}
 fs.writeFileSync(path.join(STAGE, 'app', 'current.txt'), VER + '\n', 'utf8');
 
 // config 必须是发布版（相对 dataDir）
@@ -177,7 +195,7 @@ log('  config.json（相对 dataDir=' + cfg.dataDir + '）');
 //   开发/发布手册（docs/DEVELOPMENT.md）留在仓库，不进包。
 for (const doc of ['README.md', 'CHANGELOG.md']) {
   const src = path.join(DEV, doc);
-  if (!fs.existsSync(src)) continue;
+  if (!fs.existsSync(src)) die(doc + ' 不在仓库根 —— README 承诺它随安装包分发');
   fs.copyFileSync(src, path.join(STAGE, doc));
   log('  ' + doc + '（' + (fs.statSync(src).size / 1024).toFixed(0) + ' KB）');
 }
@@ -231,10 +249,19 @@ for (const sub of ['app', 'plugins']) {
   log('  ✓ 整包隐私检查通过（app / plugins / 根目录文档）');
 }
 
-// ── ①d 自家二进制签名（配了证书才做；第三方的 node.exe / WebView2 / onnxruntime 不碰）──
+// ── ①d 自家二进制：先查有没有编译者的用户目录路径，再签名（配了证书才签；第三方的 node.exe / WebView2 / onnxruntime 不碰）──
+//   ★ Rust 的 panic 位置字符串会带 C:\Users\<编译者>\.cargo\registry\...，strip="symbols" 去不掉；
+//     构建内核时用 RUSTFLAGS="--remap-path-prefix=%USERPROFILE%=~" 之类重映射，否则这里会拦下。
+const OWN_BINARIES = ['AgentSoul.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
+  .map((r) => path.join(STAGE, r)).filter((p) => fs.existsSync(p));
+{
+  const leaks = [];
+  for (const b of OWN_BINARIES) for (const h of findUserPathsInBinary(b)) leaks.push(path.basename(b) + ': ' + h);
+  if (leaks.length) die('自家二进制里带着本机用户目录路径（重新构建时重映射路径）：' + leaks.slice(0, 5).join(' | '));
+  log('  ✓ 自家二进制 ' + OWN_BINARIES.length + ' 个：没有用户目录路径');
+}
 if (SIGN.enabled) {
-  const own = ['AgentSoul.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
-    .map((r) => path.join(STAGE, r)).filter((p) => fs.existsSync(p));
+  const own = OWN_BINARIES;
   log('[' + VER + '] 签名自家二进制（' + SIGN.mode + '）');
   signFiles(own, SIGN, { log });
 } else {
@@ -257,8 +284,13 @@ log('  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB');
 // ── ②a 核心包 + Aurabot 扩展包（2026-12-02）──
 //   core 不再静态依赖 src/aurabot/（见 core-entry 的 AURABOT_MOUNT）：没有它也能完整起来，
 //   /aurabot 页会说明「未安装」。扩展包解压到安装根即可补上（路径与完整包一致）。
-//   做法：把 aurabot 目录临时挪出暂存区 → 打核心包 → 挪回；扩展包单独打。
+//   做法：把 aurabot 目录临时挪出暂存区 → **两个包都在挪出期间打完** → 挪回。
+//   ★ 2026-12-02 复核修：第一版在 finally 里先挪回、后打扩展包 —— 扩展包里只剩两个空目录条目，
+//     而下面只检查「文件在不在」，于是一个空包照样进了 SHA256SUMS。现在打完逐条核对 zip 目录。
 {
+  // 旧产物无条件先删：这一轮不该出的包（载荷里没有 aurabot）不能带着上一轮的文件进校验和
+  rmrf(CORE_ZIP);
+  rmrf(ADDON_ZIP);
   const abDir = path.join(STAGE, 'app', VER, 'src', 'aurabot');
   const addonRoot = path.join(DEV, 'dist/build/_aurabot-addon');
   rmrf(addonRoot);
@@ -266,21 +298,27 @@ log('  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB');
     const abParked = path.join(addonRoot, 'app', VER, 'src', 'aurabot');
     fs.mkdirSync(path.dirname(abParked), { recursive: true });
     fs.renameSync(abDir, abParked);
+    const zipDir = (from, to) => execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      'Compress-Archive -Path ' + JSON.stringify(path.join(from, '*')) + ' -DestinationPath ' + JSON.stringify(to) + ' -CompressionLevel Optimal -Force'],
+      { stdio: 'inherit', windowsHide: true });
     try {
-      rmrf(CORE_ZIP);
-      execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-        'Compress-Archive -Path ' + JSON.stringify(path.join(STAGE, '*')) + ' -DestinationPath ' + JSON.stringify(CORE_ZIP) + ' -CompressionLevel Optimal -Force'],
-        { stdio: 'inherit', windowsHide: true });
+      zipDir(STAGE, CORE_ZIP);
+      zipDir(addonRoot, ADDON_ZIP);
     } finally {
       fs.renameSync(abParked, abDir);
+      rmrf(addonRoot);
     }
-    rmrf(ADDON_ZIP);
-    execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-      'Compress-Archive -Path ' + JSON.stringify(path.join(addonRoot, '*')) + ' -DestinationPath ' + JSON.stringify(ADDON_ZIP) + ' -CompressionLevel Optimal -Force'],
-      { stdio: 'inherit', windowsHide: true });
-    rmrf(addonRoot);
     if (!fs.existsSync(CORE_ZIP) || !fs.existsSync(ADDON_ZIP)) die('核心包 / Aurabot 扩展包没打出来');
-    log('  核心包 ' + (fs.statSync(CORE_ZIP).size / 1048576).toFixed(1) + ' MB · Aurabot 扩展包 ' + (fs.statSync(ADDON_ZIP).size / 1048576).toFixed(1) + ' MB');
+    const abPrefix = 'app/' + VER + '/src/aurabot/';
+    const coreNames = zipEntryNames(CORE_ZIP);
+    const addonNames = zipEntryNames(ADDON_ZIP);
+    if (coreNames.some((n) => n.startsWith(abPrefix))) die('核心包里混进了 ' + abPrefix);
+    if (!coreNames.includes('app/' + VER + '/src/core-entry.mjs')) die('核心包里缺 core-entry.mjs');
+    if (!addonNames.includes(abPrefix + 'adapter/mount.mjs')) die('Aurabot 扩展包里没有 adapter/mount.mjs（' + addonNames.length + ' 个条目）');
+    const stray = addonNames.filter((n) => !n.startsWith(abPrefix) && !abPrefix.startsWith(n));
+    if (stray.length) die('Aurabot 扩展包里有 aurabot 目录之外的条目：' + stray.slice(0, 5).join(', '));
+    log('  核心包 ' + (fs.statSync(CORE_ZIP).size / 1048576).toFixed(1) + ' MB（' + coreNames.length + ' 条）· Aurabot 扩展包 '
+      + (fs.statSync(ADDON_ZIP).size / 1048576).toFixed(1) + ' MB（' + addonNames.filter((n) => !n.endsWith('/')).length + ' 个文件）');
   } else {
     log('  （载荷里没有 src/aurabot/ —— 跳过核心包 / 扩展包）');
   }

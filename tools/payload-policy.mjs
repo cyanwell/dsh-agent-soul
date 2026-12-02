@@ -21,6 +21,22 @@
 //   复制器和校验器共用同一个判断，否则两边永远对不上（1.2.2 的「缺失 58」就是这么来的）。
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+/**
+ * 不进 git、但必须随包走的构建产物（cargo build 之后拷进 bin/ 的 Rust 内核）。
+ * 其余文件必须是 git 跟踪的 —— 开发目录里没提交的本地杂项（草稿、实验脚本、导出的日志）不进包。
+ */
+export const BUILD_ARTIFACTS = Object.freeze(['bin/agent-soul-kernel.exe']);
+
+/** git 跟踪的文件集合；不是 git 仓库或没有 git 时返回 null（退回按文件系统遍历）。 */
+export function gitTrackedSet(devRoot) {
+  try {
+    const out = execFileSync('git', ['ls-files', '-z'], { cwd: devRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+    const set = new Set(out.split('\0').filter(Boolean));
+    return set.size ? set : null;
+  } catch { return null; }
+}
 
 export function isDevelopmentResidualName(name) {
   return (
@@ -58,23 +74,23 @@ export function isAurabotFile(rel) { return String(rel).replace(/\\/g, '/').star
  * 使用者要自己跑的命令行工具（README / 报错里的 howToFix / 迁移说明点名的）。
  * ★ 加一个工具进包 = 在这里加一行；没加就不会出现在用户机器上。
  */
+// ★ 2026-12-02 复核：rebuild-index / stop-agentsoul / echo-vectorize / echo-vector-build / build-ledger-db
+//   不在这里 —— 它们的默认路径是作者本机路径（1.2.6 清理后成了 <RepoRoot> 之类占位符）、不收参数或没有文档，
+//   用户机器上跑不起来；运行时也没有任何代码引用它们。
 export const USER_CLI_TOOLS = Object.freeze([
-  'db-sync.mjs',                 // 建 / 增量同步 v4 会话索引（/api/search 依赖它建的 meta.sqlite）
-  'rebuild-index.mjs',
+  'db-sync.mjs',                 // 建 / 增量同步 v4 会话索引（core 也会自动跑它，见 src/organs/index-autosync.mjs）
   'soul-sync.mjs',               // 显式同步 DSH 会话
-  'stop-agentsoul.mjs',
   'echo-index-import.mjs',       // ECHO 派生索引导入（store.mjs 的 howToFix 点名）
   'echo-embed.mjs',
-  'echo-vectorize.mjs',
-  'echo-vector-build.mjs',
-  'echo-window-vectorize.mjs',   // 窗口向量（mcp-tools 的 why 点名）
+  'echo-window-vectorize.mjs',   // 窗口向量（mcp-tools 的 why 点名；core 也按名字拉起）
   'echo-vectorize-production.mjs',
   'echo-integrity-refresh.mjs',
   'echo-live-sync.mjs',
+  // echo-live.mjs 用 path.join(path.dirname(scriptPath), 'echo-v4-sync.mjs') 拼路径拉起它 ——
+  // 这种写法闭包扫描看不到，所以必须留在这张表里（test/payload-policy.test.mjs 的必含清单也核对它）。
   'echo-v4-sync.mjs',
   'agy-sync.mjs',
   'build-echo-graph.mjs',
-  'build-ledger-db.mjs',
   'mo-ledger-import.mjs',        // v3 账本迁移
   'mo-import.mjs',
   'migrate-all.mjs',             // v3 → v4 迁移
@@ -136,13 +152,15 @@ export function referencedFiles(devRoot, rel) {
  * 载荷清单（相对 devRoot 的 posix 路径，已排序）。release.mjs 复制它、verify-payload.mjs 校验它。
  * 不含 package.json / VERSION.txt —— 那两个由 release.mjs 单独写。
  */
-export function listPayloadFiles(devRoot) {
+export function listPayloadFiles(devRoot, { trackedOnly = true } = {}) {
+  const tracked = trackedOnly ? gitTrackedSet(devRoot) : null;
+  const allowed = (rel) => !tracked || tracked.has(rel) || BUILD_ARTIFACTS.includes(rel);
   const files = new Set();
-  for (const top of PAYLOAD_TREES) for (const rel of walkTree(devRoot, top, [])) files.add(rel);
+  for (const top of PAYLOAD_TREES) for (const rel of walkTree(devRoot, top, [])) if (allowed(rel)) files.add(rel);
   const queue = [...files].filter((r) => CODE_EXT.test(r));
   for (const name of USER_CLI_TOOLS) {
     const rel = 'tools/' + name;
-    if (fs.existsSync(path.join(devRoot, rel))) { files.add(rel); queue.push(rel); }
+    if (fs.existsSync(path.join(devRoot, rel)) && allowed(rel)) { files.add(rel); queue.push(rel); }
   }
   const seen = new Set(queue);
   while (queue.length) {
@@ -152,6 +170,7 @@ export function listPayloadFiles(devRoot) {
       if (isDevelopmentResidualName(base) || isPayloadNote(dep) || isTestArtifact(dep)) continue;
       const top = dep.split('/')[0];
       if (top !== 'tools' && !PAYLOAD_TREES.includes(top)) continue;   // 闭包只往载荷目录里收
+      if (!allowed(dep)) continue;                                      // 没进 git 的不收（构建产物除外）
       files.add(dep);
       if (CODE_EXT.test(dep) && !seen.has(dep)) { seen.add(dep); queue.push(dep); }
     }
