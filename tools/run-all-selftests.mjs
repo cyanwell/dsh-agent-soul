@@ -16,6 +16,7 @@
 //       单条超时强杀、每完成一条就 flush summary.json（随时可轮询进度）。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const ROOT = process.cwd()
@@ -78,6 +79,20 @@ function scanTail(logPath) {
   };
 }
 
+// ★ 2026-12-02：自检不许写跑测试的人的真实数据目录。
+//   实测：在一台干净机器上跑完整套，%USERPROFILE%\.dsh\plugins-data\aurabot\ 被凭空建出来
+//   （日志 / modules / personas）—— aurabot 的 dataDir 默认是 <DSH_HOME 或 ~/.dsh>/plugins-data/aurabot，
+//   工作区默认是 ~/Aurabot/qq-chats。开发机上 DSH_HOME 指向真实宿主时，写的就是真实宿主目录。
+//   这里只重定向 aurabot 自己的两个**写**位置（调用方显式设置了就尊重调用方），不动 DSH_HOME ——
+//   有些自检要读真实 DSH 状态，那是它们的判据，不归 runner 改。
+const ISOLATED = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsoul-selftest-'));
+const childEnv = {
+  ...process.env,
+  NODE_NO_WARNINGS: '1',
+  AURABOT_DATA_DIR: process.env.AURABOT_DATA_DIR || path.join(ISOLATED, 'aurabot-data'),
+  AURABOT_WORKSPACE: process.env.AURABOT_WORKSPACE || path.join(ISOLATED, 'aurabot-workspace'),
+};
+
 function runOne(name) {
   return new Promise((resolve) => {
     const file = path.join(TOOLS, name);
@@ -89,7 +104,7 @@ function runOne(name) {
       cwd: ROOT,
       stdio: ['ignore', fd, fd],
       windowsHide: true,
-      env: { ...process.env, NODE_NO_WARNINGS: '1' },
+      env: childEnv,
     });
     const timer = setTimeout(() => {
       killed = true;

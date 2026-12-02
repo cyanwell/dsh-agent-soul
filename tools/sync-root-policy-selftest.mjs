@@ -2,9 +2,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveSyncRootPolicy, resolveManagedFullCorePolicy } from '../src/util/sync-root-policy.mjs';
+import { resolveSyncRootPolicy, resolveManagedFullCorePolicy, legacySourceRoot } from '../src/util/sync-root-policy.mjs';
 const legacy=resolveSyncRootPolicy({managed:false});
-assert.deepEqual(legacy,{sourceRoot:'<DshHome>/home/sessions',watch:true,mode:'legacy'});
+// ★ 2026-12-02：旧断言把清理后的占位符 '<DshHome>/home/sessions' 当成了正确值（代码与测试被同一次替换改坏）。
+//   现在断言的是规则本身：与环境无关、且绝不能是含尖括号的占位符。
+assert.deepEqual(legacy,{sourceRoot:legacySourceRoot(),watch:true,mode:'legacy'});
+assert.ok(!/[<>]/.test(legacy.sourceRoot),'legacy source root must never be a placeholder');
+assert.equal(legacySourceRoot({},{}),'');
+assert.equal(legacySourceRoot({DSH_HOME:path.join(os.tmpdir(),'dsh-home-x')},{}),path.join(os.tmpdir(),'dsh-home-x','sessions'));
+assert.equal(legacySourceRoot({DSH_HOME:'ignored'},{sessionRoot:'C:/explicit/sessions'}),'C:/explicit/sessions');
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'sync-root-policy-'));
 try{
   const home=path.join(root,'home'),sourceRoot=path.join(home,'source'),dataDir=path.join(home,'data'),persona=path.join(home,'persona');

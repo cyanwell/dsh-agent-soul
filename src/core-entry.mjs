@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createSyncRuntime } from './sync/core.mjs';
 import { readDshSession, readDshSessionAsync, readDshSessionTail, toFrames } from './migrate/dsh.mjs';
 import { ControlHub } from './control/hub.mjs';
-import { loadConfig, loadManagedConfig, ROOT, personaFilesOf, devPathOr, devFileOr } from './config.mjs';
+import { loadConfig, loadManagedConfig, ROOT, personaFilesOf, devPathOr, devFileOr, resolvePath } from './config.mjs';
 
 // ★ 2026-11-21（#12）：启动横幅的版本号**必须来自 package.json**，
 //   不能手写 —— 原来这里写死 v0.1.0，而 package.json 是 1.0.73，差了整条版本线。
@@ -154,6 +154,11 @@ try {
     echoDoctorPath: config.integrations?.echoDoctorPath || '',
   });
   if (managedPreflight && path.resolve(config.dataDir) !== syncRootPolicy.dataDir) throw new Error('config.dataDir does not match preflight data root');
+  // ★ 2026-12-02：非托管模式允许在 config.json 里显式指定 DSH 会话目录（设置向导「同步 DSH 会话」写的就是它）。
+  //   优先级高于 dev-paths.json / DSH_HOME —— 使用者亲手选的目录最可信。
+  if (!managedPreflight && config.sync && typeof config.sync.sourceRoot === 'string' && config.sync.sourceRoot.trim()) {
+    syncRootPolicy = { ...syncRootPolicy, sourceRoot: resolvePath(config.sync.sourceRoot.trim()), mode: 'config' };
+  }
 } catch (error) {
   if (!managedPreflight) throw error;
   console.error('  managed preflight filesystem boundary rejected: ' + String(error && error.message || error));
@@ -180,7 +185,8 @@ if (kernel.isAvailable()) {
   const kOk = await kernel.start(1800).catch(() => false);
   if (kOk) store.attachKernel(kernel);
 }
-const syncRuntime = createSyncRuntime({
+// ★ 2026-12-02：没有配置 DSH 会话目录就不起同步（以前是指向一个不可能存在的占位路径空转）。
+const syncRuntime = !syncRootPolicy.sourceRoot ? null : createSyncRuntime({
   store,
   sourceRoot: syncRootPolicy.sourceRoot,
   statePath: path.join(config.dataDir, 'sync-state.json'),
@@ -1387,7 +1393,10 @@ const syncOn = !syncEnvOff && !(config.sync && config.sync.enabled === false);
 if (syncEnvOff && !config.quiet) {
   console.log('  同步    已关（AGENT_SOUL_SYNC=off）—— 首轮与定时都不跑，不写 sync-state.json；显式 node tools/soul-sync.mjs 不受影响');
 }
-if (syncOn) {
+if (syncOn && !syncRuntime && !config.quiet) {
+  console.log('  同步    未配置 DSH 会话目录 —— 不同步。要同步：首启向导（/setup）里勾选，或 config.json 写 "sync": { "sourceRoot": "<DSH 的 sessions 目录>" }');
+}
+if (syncOn && syncRuntime) {
   try {
     const sec = (config.sync && config.sync.intervalSec) || 30;
     let syncing = false;
