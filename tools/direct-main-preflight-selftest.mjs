@@ -73,18 +73,18 @@ async function main() {
     assert.equal(passed.paths.syncSourceRoot, syncSource);
     assert.equal(passed.paths.AGENT_SOUL_PREFLIGHT_CONFIG, configFile);
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PREFLIGHT_CONFIG: path.join(fixture, 'missing-config.json') })).code, 'config-path-missing', 'missing managed config rejected');
-    const outsideConfig = path.resolve('<RepoRoot>/src/config.mjs');
+    const outsideConfig = fileURLToPath(new URL('../src/config.mjs', import.meta.url));
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PREFLIGHT_CONFIG: outsideConfig })).code, 'config-path-outside-temp', 'external config rejected');
     const siblingSource = path.join(fixture, 'sibling'); fs.mkdirSync(siblingSource);
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_SYNC_SOURCE_ROOT: siblingSource })).code, 'sync-source-root-outside-isolated-root', 'sync source must stay inside clone home');
     assert.deepEqual(passed.notValidated, ['persona']);
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: path.join(home, '..', 'missing') })).ok, false, 'traversal/nonexistent path rejected');
-    assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: path.resolve('<RepoRoot>') })).code, 'data-path-outside-temp', 'existing outside-TEMP path rejected');
+    assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: path.resolve(fileURLToPath(new URL('..', import.meta.url))) })).code, 'data-path-outside-temp', 'existing outside-TEMP path rejected');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: tempRoot })).code, 'agent_soul_data-outside-isolated-root', 'TEMP root itself cannot replace isolated data');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_MANAGER_MARKER: 'bad' })).code, 'manager-marker-invalid');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_MANAGER_SHELL_PID: '0' })).code, 'manager-parent-mismatch');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PARENT: String(process.pid + 1) })).code, 'manager-parent-mismatch');
-    const outsideFile = path.resolve('<RepoRoot>/src/index.mjs');
+    const outsideFile = fileURLToPath(new URL('../src/index.mjs', import.meta.url));
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_SELF: outsideFile })).code, 'self-path-outside-temp');
     console.log('direct-main-preflight-selftest: PASS (legacy, managed TEMP, malformed identity, missing/outside/traversal; static order)');
   } finally {

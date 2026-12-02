@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEV_PATHS, resolvePath, loadConfig } from '../config.mjs';
+import { DEV_PATHS, resolvePath, appRoot } from '../config.mjs';
 import { effectiveSyncSourceRoot } from '../util/sync-root-policy.mjs';
 
 export function setupStatePath(dataDir) { return path.join(dataDir || '.', 'setup-state.json'); }
@@ -40,8 +40,27 @@ export function installRootOf(root) {
   return path.basename(parent).toLowerCase() === 'app' ? path.dirname(parent) : root;
 }
 
-function countSessionDirs(dir) {
-  try { return fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).length; } catch { return null; }
+/**
+ * 数会话（第二轮复核修：以前只数 sessions\ 下第一层子目录 —— DSH 的结构是 sessions\<工作区>\<会话>\，
+ * 数出来的是工作区数）。只看目录与文件名（session.v4.jsonl.zstd 在不在），不读内容；最多看 2 万个目录。
+ */
+export function countSessionDirs(dir, limit = 20000) {
+  let n = 0, looked = 0;
+  const isSession = (d) => { try { return fs.existsSync(path.join(d, 'session.v4.jsonl.zstd')); } catch { return false; } };
+  let top;
+  try { top = fs.readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { return null; }
+  for (const d1 of top) {
+    const p1 = path.join(dir, d1.name);
+    if (++looked > limit) break;
+    if (isSession(p1)) { n++; continue; }   // 平铺的结构：sessions\<会话>\
+    let sub = [];
+    try { sub = fs.readdirSync(p1, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { continue; }
+    for (const d2 of sub) {
+      if (++looked > limit) break;
+      if (isSession(path.join(p1, d2.name))) n++;
+    }
+  }
+  return n;
 }
 
 /** DSH 会话目录的候选（只列出来让使用者挑 —— 不自动去读任何一个）。 */
@@ -77,7 +96,25 @@ export function shouldRedirectToSetup({ dataDir, store }) {
  * ★ 向导经 POST /api/config 写盘，但这些项都要重启才生效 —— 以前状态口回的是启动时的内存值，
  *   点完「不同步」刷新页面还显示旧选择，像是没保存上。现在两份都给，不一致就提示重启。
  */
-export function setupSettingsView(running, { load = loadConfig, resolve = resolvePath } = {}) {
+/**
+ * 只读配置文件里向导关心的两个键（mode、sync），config.json 之上叠 config.local.json（与 loadConfig 同一顺序）。
+ * ★ 第二轮复核修：以前「已保存的」用的是 loadConfig() —— 它会套用环境变量（AGENT_SOUL_MODE 的值被当成已保存的模式，
+ *   选「全部能力」保存后仍显示 memory 且不提示重启），而且每次都解一次 DPAPI 秘密（随包配置写着 dpapi: 引用，
+ *   每刷新一次向导就同步跑一次 SecretStore.exe）。这里只做两次 JSON.parse。
+ */
+export function readSavedSetupSettings(root = appRoot()) {
+  const out = { mode: undefined, sync: {} };
+  for (const f of ['config.json', 'config.local.json']) {
+    const p = path.join(root, f);
+    if (!fs.existsSync(p)) continue;
+    const j = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\ufeff/, ''));   // 解析失败由调用方报出来
+    if (j && Object.prototype.hasOwnProperty.call(j, 'mode')) out.mode = j.mode;
+    if (j && j.sync && typeof j.sync === 'object') out.sync = { ...out.sync, ...j.sync };
+  }
+  return out;
+}
+
+export function setupSettingsView(running, { load = readSavedSetupSettings, resolve = resolvePath, env = process.env } = {}) {
   let saved = running;
   let savedError = null;
   try { saved = load(); } catch (e) { savedError = String((e && e.message) || e).slice(0, 200); }
@@ -87,13 +124,20 @@ export function setupSettingsView(running, { load = loadConfig, resolve = resolv
   };
   const savedSync = syncOf(saved);
   const runningSync = syncOf(running);
-  const savedMode = saved.mode === 'memory' ? 'memory' : 'full';
-  const runningMode = running.mode === 'memory' ? 'memory' : 'full';
+  // 运行中的同步还要看 AGENT_SOUL_SYNC=off（core 据此不起同步定时器）
+  const envSyncOff = ['off', '0', 'false', 'no'].includes(String((env && env.AGENT_SOUL_SYNC) || '').trim().toLowerCase());
+  if (envSyncOff) Object.assign(runningSync, { enabled: false, via: 'env-off' });
+  const modeOf = (m) => (String(m || '').trim().toLowerCase() === 'memory' ? 'memory' : 'full');
+  const savedMode = modeOf(saved.mode);
+  const runningMode = modeOf(running.mode);
+  const envMode = String((env && env.AGENT_SOUL_MODE) || '').trim();
   return {
     mode: savedMode,
     sync: savedSync,
     running: { mode: runningMode, sync: runningSync },
-    restartRequired: savedMode !== runningMode || savedSync.sourceRoot !== runningSync.sourceRoot,
+    // 环境变量盖过配置时，「已保存的」改了也不会生效 —— 说出来，不提示「重启后生效」
+    ...(envMode ? { envOverride: { mode: modeOf(envMode), variable: 'AGENT_SOUL_MODE' } } : {}),
+    restartRequired: (!envMode && savedMode !== runningMode) || savedSync.sourceRoot !== runningSync.sourceRoot,
     ...(savedError ? { savedError } : {}),
   };
 }
@@ -124,6 +168,8 @@ export function handleSetupApi(req, res, p, { config, control, store, root }) {
     mode: st.mode,                       // 已保存的（重启后生效的）模式
     running: st.running,                 // 这次启动实际在用的
     restartRequired: st.restartRequired,
+    ...(st.envOverride ? { envOverride: st.envOverride } : {}),
+    ...(st.savedError ? { savedError: st.savedError } : {}),
     v4Sessions,
     host: { connected: hosts.length > 0, hosts: hosts.map((h) => ({ host: h.host, caps: h.caps })) },
     plugins: { dir: fs.existsSync(pluginsDir) ? pluginsDir : null, readme: fs.existsSync(path.join(pluginsDir, 'README.md')) ? path.join(pluginsDir, 'README.md') : null },

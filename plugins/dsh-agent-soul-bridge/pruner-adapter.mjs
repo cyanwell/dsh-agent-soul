@@ -24,6 +24,8 @@
  *   replay 语义全要跟着漂）。
  */
 
+import { pathToFileURL } from 'node:url'
+
 export const PRUNER_CAP = 'pruner'
 export const PRUNER_ACTION = 'targeted-cleanup'
 
@@ -151,7 +153,12 @@ export async function runTargetedCleanup (o = {}) {
   //   给每个 seq 标一个原因码，写进回执的 diagnosis —— 不替 pruner 决策，只把它看到的翻译出来。
   let diagnosis = null
   try {
-    const contract = await import('file:///<DshTools>/dsh-plugin-pruner/context-contract.mjs')
+    // ★ 2026-12-02 复核修：隐私清理把作者本机的 pruner 路径换成了字面量 'file:///<DshTools>/…'，导入永远失败、
+    //   诊断恒为空。改为显式配置：环境变量 AGENT_SOUL_PRUNER_CONTRACT 指向 pruner 的 context-contract.mjs；
+    //   没配就跳过诊断（与导入失败时的行为一样，只是不再假装去找一个不存在的路径）。
+    const contractPath = String(process.env.AGENT_SOUL_PRUNER_CONTRACT || '').trim()
+    if (!contractPath) throw new Error('AGENT_SOUL_PRUNER_CONTRACT 没配：跳过区间诊断')
+    const contract = await import(pathToFileURL(contractPath).href)
     // ★★ 关键：pruner 是从 `session.surface.nodes` 判「在不在区间」，**不是**从 eventAt。
     //   而 eventAt(seq) 对**已被移出 surface** 的 seq 照样能返回事件（事件还在库里）。
     //   所以只看 eventAt 会把「这个 seq 早就不在 surface 上了」误报成「形状合格」——

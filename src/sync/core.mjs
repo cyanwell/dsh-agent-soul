@@ -2,7 +2,8 @@
 export function createSyncRuntime(options) {
   const o = options || {};
   const { store, sourceRoot, statePath, fs, path, reader, logger, dryRun = false, since = null, watch = false } = o;
-  const clock = o.clock || { now: () => Date.now(), parse: (v) => Date.parse(v), create: (v) => new Date(v) };
+  // 第二轮复核修：默认时钟的 create() 不带参数时以前返回 Invalid Date（不传 clock 的调用方第一轮就抛 RangeError）
+  const clock = o.clock || { now: () => Date.now(), parse: (v) => Date.parse(v), create: (v) => (v === undefined ? new Date() : new Date(v)) };
   const setTimer = o.setTimeout || setTimeout;
   const clearTimer = o.clearTimeout || clearTimeout;
   if (!store || !sourceRoot || !statePath || !fs || !path || !reader || !logger) throw new TypeError('sync runtime dependencies are required');
@@ -36,9 +37,13 @@ function saveState(s) {
 //   新装、换数据目录、或一次积压超过 40 个会话时，多出来的历史一个都进不来。
 // ★ 现在：
 //   ① 每个文件处理完记下它当时的 mtime:size（state.mtimes），下一轮只挑「没记过或变了」的；
-//   ② state.at 只在这一轮把候选全部处理完（没有积压、没有读不出的）时才推进；
-//   ③ 升级前的水位文件没有逐文件记录：同步过（有 seq 水位）且早于旧水位窗口的，按「没变」处理 ——
-//      不为升级重读一遍全部历史；被旧 bug 漏掉的会话没有 seq 水位，会被补上；
+//   ② state.at 只在这一轮把候选全部处理完（没有积压、没有读不出的）时才推进 —— 它现在只是「上次追平的时间」，
+//      不再参与挑文件；
+//   ③ 没记过账的文件一律当作「变了」。★ 第二轮复核修：上一版对升级前的水位文件留了一条兼容规则
+//      （有 seq 水位且早于旧时间水位的按「没变」处理，免得升级时重读历史）—— 但旧水位不可信：1.2.6 的同步指向
+//      非法占位目录，旧代码在目录读不出时照样每 30 秒把它推到当前时间；被关机打断的补齐也会留下半截 seq 水位。
+//      两种情况下改过的会话都会被一直跳过（实测）。去掉这条规则：升级后第一轮多读一些（有偏移的只读尾部，
+//      没有的整份读、按 seq 去重不会重复写，每轮照样最多 40 个）—— 慢可以忍，丢不行；
 //   ④ 记下 state.sourceRoot：换了会话目录就清掉 at 与逐文件记录（seq 水位与偏移按会话 id 记，照常保留）；
 //   ⑤ 会话目录读不出（盘没挂上 / 权限）时这一轮不落盘 —— 以前照样把 at 推到现在，
 //      目录回来以后，断开期间改过的会话就被跳过了。
@@ -59,18 +64,17 @@ function adoptRoot(state) {
 }
 function pickChanged(files, state) {
   const marks = state.mtimes || {};
-  let legacyMs = 0;
-  if (state.at) { const t = clock.parse(state.at); if (!Number.isNaN(t)) legacyMs = t - STABLE_MS; }
   const out = [];
   let unchanged = 0;
   for (const f of files) {
     const k = marks[f.id];
-    if (k !== undefined) { if (k !== fileKey(f)) out.push(f); else unchanged++; continue; }
-    if (legacyMs > 0 && state.sessions && state.sessions[f.id] !== undefined && f.mtime < legacyMs) { unchanged++; continue; }
-    out.push(f);
+    if (k !== undefined && k === fileKey(f)) { unchanged++; continue; }
+    out.push(f);   // 没记过账，或记的和现在不一样
   }
   return { changed: out, unchanged };
 }
+/** 读不出是 I/O 问题（被占用 / 权限 / 文件没了）还是内容问题（不是 zstd、没有 session 头）。I/O 问题下一轮重试，不记账。 */
+const isIoError = (e) => Boolean(e && typeof e.code === 'string' && /^E[A-Z]+$/.test(e.code));
 function markDone(state, f) {
   if (dryRun) return;
   state.mtimes = state.mtimes || {};
@@ -219,7 +223,7 @@ function syncOne(f, state) {
     }
   }
   let rec;
-  try { rec = reader.read(f.p); } catch (e) { return { skip: '读不出：' + e.message }; }
+  try { rec = reader.read(f.p); } catch (e) { return { skip: '读不出：' + e.message, ioError: isIoError(e) }; }
   const header = rec.records.find(r => r.type === 'session');
   if (!header) return { skip: '没有 session 头' };
 
@@ -365,15 +369,21 @@ async function syncOneAsync(f, state, ctx) {
   }
 
   try { rec = await reader.readAsync(f.p, { yieldMs, shouldStop: () => !alive() }); }
-  catch (e) { return { skip: '读不出：' + e.message }; }
+  catch (e) { return { skip: '读不出：' + e.message, ioError: isIoError(e) }; }
   if (rec.aborted) return { aborted: true, why: 'read' };
   pacer.touch();
   pacer.absorb(rec);
-  // ★ 全量读之后把增量起点记下来，下一轮就只读尾部
-  if (!dryRun && Number.isFinite(rec.endOffset) && rec.endOffset > 0) {
+  // ★ 全量读之后把增量起点记下来，下一轮就只读尾部。
+  // ★★ 第二轮复核修（上游既有的丢数据 bug）：以前在**写帧之前**就把偏移推到文件末尾 —— 写到一半被关机打断时，
+  //   偏移已经落盘，下一轮走尾读、只读最后一帧，中间没写完的帧永远读不到（实测 200 帧的会话缺了 149 帧；
+  //   删掉 sync-state.json 也救不回来：重建的 seq 水位取容器里的最大值，缺口照样跳过）。
+  //   现在：这一份的帧全部处理完才记偏移；中途被打断就把这个会话的偏移删掉，下一轮整份重读（按 seq 去重，不会重复写）。
+  const fullOffset = (!dryRun && Number.isFinite(rec.endOffset) && rec.endOffset > 0) ? rec.endOffset : null;
+  const commitOffset = () => {
+    if (fullOffset === null) return;
     state.offsets = state.offsets || {};
-    state.offsets[f.id] = rec.endOffset;
-  }
+    state.offsets[f.id] = fullOffset;
+  };
 
   const header = rec.records.find(r => r.type === 'session');
   if (!header) return { skip: '没有 session 头' };
@@ -382,6 +392,7 @@ async function syncOneAsync(f, state, ctx) {
   const fresh = frames.filter(x => !x.meta || !x.meta.seq || x.meta.seq > seen);
   if (!fresh.length) {
     if (!dryRun) state.sessions[f.id] = Math.max(seen, ...frames.map((x) => (x.meta && x.meta.seq) || 0));
+    commitOffset();
     return { id: f.id, wrote: 0, total: frames.length, seen };
   }
 
@@ -402,6 +413,7 @@ async function syncOneAsync(f, state, ctx) {
   const fresh2 = already.size ? fresh.filter((x) => !(x.meta && typeof x.meta.seq === 'number' && already.has(x.meta.seq))) : fresh;
   if (!fresh2.length) {
     if (!dryRun) state.sessions[f.id] = Math.max(seen, ...frames.map((x) => (x.meta && x.meta.seq) || 0));
+    commitOffset();
     return { id: f.id, wrote: 0, total: frames.length, seen, deduped: fresh.length };
   }
 
@@ -419,9 +431,14 @@ async function syncOneAsync(f, state, ctx) {
       if (!dryRun) state.sessions[f.id] = maxSeq;       // 逐帧推进水位：被取消也不丢已落盘的账
     }
     await pacer.pace();
-    if (!alive()) return { id: f.id, aborted: true, why: 'write', wrote, maxSeq };
+    if (!alive()) {
+      // 偏移不能停在文件末尾（见上面 commitOffset 的注释）：删掉，下一轮整份重读、从 seq 水位接着写
+      if (!dryRun && state.offsets) delete state.offsets[f.id];
+      return { id: f.id, aborted: true, why: 'write', wrote, maxSeq };
+    }
   }
   if (!dryRun) state.sessions[f.id] = maxSeq;
+  commitOffset();
   return { id: f.id, wrote, total: frames.length, seen, maxSeq };
 }
 
@@ -481,8 +498,9 @@ function round() {
     const r = syncOne(f, state);
     if (r.skip) {
       skipped++;
-      // 读不出的文件：已经稳定（2 分钟没动）就记账，等它变了再试；还在写的下一轮再看
-      if (startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+      // 读不出的文件：内容问题且已经稳定（2 分钟没动）就记账，等它变了再试；还在写的、或是 I/O 问题（被占用 / 权限）的下一轮再看
+      if (!r.ioError && startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+      if (notes.length < 12) notes.push('  ! ' + String(f.id).slice(0, 28) + '  ' + String(r.skip).slice(0, 80));
       continue;
     }
     markDone(state, f);
@@ -568,7 +586,8 @@ async function roundAsync(opts) {
       if (r.aborted) return done(true, 'one:' + (r.why || '?'), { wrote: totalWrote, touched, skipped });
       if (r.skip) {
         skipped++;
-        if (startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+        if (!r.ioError && startedAt - f.mtime >= STABLE_MS) markDone(state, f); else unsettled++;
+        if (notes.length < 12) notes.push('  ! ' + String(f.id).slice(0, 28) + '  ' + String(r.skip).slice(0, 80));
         continue;
       }
       markDone(state, f);

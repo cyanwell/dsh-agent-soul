@@ -144,20 +144,65 @@ test('watch immediately runs, registers 5000ms timer, and stop clears it', async
   timerFn(); assert.equal(fx.storeRows.get('watch').frames.length, 2);
 });
 
-// ★ 2026-12-02 复核修：旧的全局水位只对「升级前同步过（有 seq 水位）」的文件生效；
-//   从没同步过的文件不论多旧都要同步 —— 那正是旧 bug 漏掉的积压。
-test('legacy watermark: 2min grace still applies to already-synced files; never-synced old files are picked up', () => {
-  const cutoff = nowBase - 120_000;
-  const included = makeFrames('grace-edge', [1], cutoff);
-  const excluded = makeFrames('grace-old', [1], cutoff - 1);
-  const lost = makeFrames('grace-never-synced', [1], cutoff - 86_400_000);
-  const fx = fixtureFs([included, excluded, lost]);
-  fx.state.set(statePath, JSON.stringify({ sessions: { 'grace-edge': 0, 'grace-old': 0 }, at: new Date(nowBase).toISOString() }));
-  const result = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) }).round();
+// ★ 第二轮复核修：旧状态文件里的时间水位不再参与挑文件 —— 1.2.6 在目录读不出时照样把它推到当前时间，
+//   信它就会把「升级前同步过、之后又改过」的会话一直跳过（实测）。没记过账的文件一律处理（按 seq 去重，不重复写）。
+test('legacy state: the old time watermark is not trusted; unrecorded files are all processed (no duplicates)', () => {
+  const recentAt = new Date(nowBase).toISOString();
+  const changedAfterSync = makeFrames('legacy-changed', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], nowBase - 86_400_000);
+  const neverSynced = makeFrames('legacy-never', [1], nowBase - 86_400_000);
+  const fx = fixtureFs([changedAfterSync, neverSynced]);
+  fx.storeRows.set('legacy-changed', { frames: [{ type: 'session' }, ...[1, 2, 3, 4, 5].map((s) => ({ type: 'user', meta: { seq: s } }))] });
+  fx.state.set(statePath, JSON.stringify({ sessions: { 'legacy-changed': 5 }, at: recentAt }));
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows) });
+  const result = rt.round();
   assert.equal(result.files, 2);
-  assert.equal(fx.storeRows.has('grace-edge'), true);
-  assert.equal(fx.storeRows.has('grace-old'), false);
-  assert.equal(fx.storeRows.has('grace-never-synced'), true, '旧 bug 漏掉的积压会被补上');
+  assert.equal(fx.storeRows.get('legacy-changed').frames.length, 11, '补上 seq 6..10，没有重复写 1..5');
+  assert.equal(fx.storeRows.has('legacy-never'), true);
+  assert.equal(rt.round().files, 0, '记账之后不再重读');
+});
+
+test('an aborted full read does not leave the tail offset at the end (the remaining frames are not lost)', async () => {
+  // 按「字节偏移」工作的假读取器：第 i 条记录在偏移 i*10；整份读的 endOffset 是最后一条的偏移
+  const seqs = Array.from({ length: 200 }, (_, i) => i + 1);
+  const f = makeFrames('abort-tail', seqs, nowBase - 86_400_000, 2010);
+  const fx = fixtureFs([f]);
+  const reader = {
+    read() { return { records: f.records, endOffset: (f.records.length - 1) * 10 }; },
+    async readAsync() { return { records: f.records, endOffset: (f.records.length - 1) * 10, yields: 0, maxBlockMs: 0 }; },
+    async readTail(p, { fromOffset }) { return { records: f.records.filter((r, i) => i * 10 >= fromOffset && r.type !== 'session'), endOffset: (f.records.length - 1) * 10, yields: 0 }; },
+    toFrames: makeReader(fx.fs).toFrames,
+  };
+  let stop = false;
+  const store = makeStore(fx.storeRows);
+  const append = store.append;
+  let n = 0;
+  store.append = (...a) => { append(...a); if (++n === 50) stop = true; };
+  const r1 = await runtime({ fs: fx.fs, store, reader }).roundAsync({ yieldMs: 0, shouldStop: () => stop });
+  assert.equal(r1.aborted, true);
+  const saved = JSON.parse(fx.state.get(statePath));
+  assert.equal((saved.offsets || {})['abort-tail'], undefined, '中止时不能留下指向文件末尾的偏移');
+  stop = false;
+  const r2 = await runtime({ fs: fx.fs, store, reader }).roundAsync({ yieldMs: 999999 });
+  assert.equal(r2.aborted, false);
+  const got = fx.storeRows.get('abort-tail').frames.map((x) => x.meta && x.meta.seq).filter(Boolean);
+  assert.equal(got.length, 200, '200 帧一帧不少');
+  assert.equal(new Set(got).size, 200, '也没有重复');
+});
+
+test('a transient I/O error is retried next round instead of being booked as done', () => {
+  const f = makeFrames('io-flaky', [1, 2], nowBase - 86_400_000);
+  const fx = fixtureFs([f]);
+  const reader = makeReader(fx.fs);
+  let busy = true;
+  const read = reader.read;
+  reader.read = (p) => { if (busy) { const e = new Error('EBUSY: simulated'); e.code = 'EBUSY'; throw e; } return read(p); };
+  const logs = [];
+  const rt = runtime({ fs: fx.fs, store: makeStore(fx.storeRows), reader, logger: { log: (x) => logs.push(x) } });
+  assert.equal(rt.round().skipped, 1);
+  assert.equal((JSON.parse(fx.state.get(statePath)).mtimes || {})['io-flaky'], undefined, 'I/O 错误不记账');
+  assert.ok(logs.some((x) => x.includes('io-flaky')), '日志里写明是哪个会话读不出');
+  busy = false;
+  assert.equal(rt.round().wrote, 2, '下一轮重试成功');
 });
 
 test('backlog drains across rounds; the time watermark only advances once caught up', async () => {

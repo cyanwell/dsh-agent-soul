@@ -7,7 +7,7 @@ import { applyRunMode, MEMORY_MODE_DISABLES, loadManagedConfig, DEFAULTS } from 
 import { TOOLS, toolsForMode, MEMORY_MODE_TOOL_NAMES, isMemoryModeTool, setRunMode, currentRunMode } from '../src/adapters/mcp-tools.mjs';
 import { LlmClient, isKeylessProfile } from '../src/llm/client.mjs';
 import { capabilityView } from '../src/web/capabilities.mjs';
-import { shouldRedirectToSetup, markSetupComplete, readSetupState, installRootOf, dshSessionCandidates, setupSettingsView } from '../src/web/setup.mjs';
+import { shouldRedirectToSetup, markSetupComplete, readSetupState, installRootOf, dshSessionCandidates, setupSettingsView, readSavedSetupSettings, countSessionDirs } from '../src/web/setup.mjs';
 import { needsAuth } from '../src/web/auth.mjs';
 
 test('memory mode switches off exactly the documented modules; unknown values mean full', () => {
@@ -110,19 +110,52 @@ test('managed preflight config still loads: new DEFAULTS keys must not trip its 
 
 test('setup status reports saved vs running settings and when a restart is needed', () => {
   const running = { mode: 'full', sync: { sourceRoot: 'C:/dsh/sessions' } };
-  const same = setupSettingsView(running, { load: () => running, resolve: (p) => p });
+  const same = setupSettingsView(running, { load: () => running, resolve: (p) => p, env: {} });
   assert.equal(same.restartRequired, false);
   assert.equal(same.sync.sourceRoot, 'C:/dsh/sessions');
-  const off = setupSettingsView(running, { load: () => ({ mode: 'memory', sync: { enabled: false, sourceRoot: null } }), resolve: (p) => p });
+  const off = setupSettingsView(running, { load: () => ({ mode: 'memory', sync: { enabled: false, sourceRoot: null } }), resolve: (p) => p, env: {} });
   assert.equal(off.mode, 'memory', '显示已保存的模式');
   assert.equal(off.running.mode, 'full');
   assert.equal(off.sync.enabled, false);
   assert.equal(off.sync.sourceRoot, null);
   assert.equal(off.running.sync.sourceRoot, 'C:/dsh/sessions');
   assert.equal(off.restartRequired, true);
-  const broken = setupSettingsView(running, { load: () => { throw new Error('config.json 解析失败'); }, resolve: (p) => p });
+  const broken = setupSettingsView(running, { load: () => { throw new Error('config.json 解析失败'); }, resolve: (p) => p, env: {} });
   assert.equal(broken.restartRequired, false);
   assert.match(broken.savedError, /解析失败/);
+  // 第二轮复核补：环境变量盖着模式时不提示「重启后生效」，而是说清楚被谁盖着；AGENT_SOUL_SYNC=off 时运行中显示不同步
+  const env = setupSettingsView({ mode: 'memory', sync: {} }, { load: () => ({ mode: 'full', sync: {} }), resolve: (p) => p, env: { AGENT_SOUL_MODE: 'memory', AGENT_SOUL_SYNC: 'off' } });
+  assert.deepEqual(env.envOverride, { mode: 'memory', variable: 'AGENT_SOUL_MODE' });
+  assert.equal(env.restartRequired, false);
+  assert.equal(env.running.sync.via, 'env-off');
+});
+
+test('saved settings are read straight from config.json / config.local.json (no env, no secrets)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-saved-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'config.json'), '\uFEFF' + JSON.stringify({ mode: 'memory', sync: { sourceRoot: 'a' }, llm: { apiKeyRef: 'dpapi:x' } }));
+    fs.writeFileSync(path.join(dir, 'config.local.json'), JSON.stringify({ sync: { enabled: false } }));
+    const s = readSavedSetupSettings(dir);
+    assert.equal(s.mode, 'memory');
+    assert.deepEqual(s.sync, { sourceRoot: 'a', enabled: false });
+    fs.writeFileSync(path.join(dir, 'config.local.json'), '{oops');
+    assert.throws(() => readSavedSetupSettings(dir));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('DSH session candidates count sessions, not workspaces (sessions/<workspace>/<session>/)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-dshcount-'));
+  try {
+    for (const [ws, n] of [['ws1', 3], ['ws2', 2]]) {
+      for (let i = 0; i < n; i++) {
+        const d = path.join(dir, ws, 'session-' + i);
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, 'session.v4.jsonl.zstd'), '');
+      }
+    }
+    fs.mkdirSync(path.join(dir, 'ws1', 'not-a-session'));
+    assert.equal(countSessionDirs(dir), 5);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('new endpoints: setup needs the main token, capabilities and index status are reads', () => {

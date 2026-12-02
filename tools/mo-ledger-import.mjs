@@ -56,8 +56,12 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openMetaStore, SCHEMA_VERSION } from '../src/db/index.mjs';
+import { DEV_PATHS } from '../src/config.mjs';
 
 export const IMPORT_TYPES = Object.freeze(['lead', 'promise', 'fact', 'shelved', 'gain', 'loss', 'persona', 'container']);
+// ★ 隐私清理后这里是占位符（原来是作者本机的真实路径），对真实账本已经起不到保护作用。
+//   保留这个常量（自检用它验证拒绝分支），另外从 config.json 的 soul.root / integrations.ledgerFile 与
+//   开发者 dev-paths 推导真实的生产账本（见 productionLedgers）—— 2026-12-02 复核修。
 export const PRODUCTION_LEDGER = '<SoulWorkspace>/02-墨.jsonl';
 export const IMPORTER_VERSION = 'mo-ledger-import/2';
 
@@ -123,8 +127,22 @@ function productionTargets() {
   if (mem.libraryDir) {
     out.push({ code: 'DB_IS_PRODUCTION_META', why: 'config.memory.libraryDir/indexFile', file: path.join(abs(mem.libraryDir), mem.indexFile || 'meta.sqlite') });
   }
-  const soulRoot = cfg.soul && cfg.soul.root ? abs(cfg.soul.root) : '<SoulWorkspace>';
-  out.push({ code: 'DB_IS_PRODUCTION_SOUL_ROOT', why: 'config.soul.root (entire subtree is production)', file: soulRoot, subtree: true });
+  // ★ 2026-12-02 复核修：没配 soul.root 时以前退回占位符 '<SoulWorkspace>'（什么都挡不住）；改为开发者 dev-paths 的 soulRoot，都没有就不加这一条
+  const soulRoot = cfg.soul && cfg.soul.root ? abs(cfg.soul.root) : (DEV_PATHS && DEV_PATHS.soulRoot ? String(DEV_PATHS.soulRoot) : null);
+  if (soulRoot) out.push({ code: 'DB_IS_PRODUCTION_SOUL_ROOT', why: 'config.soul.root (entire subtree is production)', file: soulRoot, subtree: true });
+  return out;
+}
+
+/** 不许直接读的生产账本：占位常量（自检用）+ 从配置 / dev-paths 推导出的真实路径。读不到配置时只剩前者。 */
+function productionLedgers() {
+  const out = [PRODUCTION_LEDGER];
+  const abs = (p) => (path.isAbsolute(String(p)) ? String(p) : path.join(REPO_ROOT, String(p)));
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'config.json'), 'utf8'));
+    if (cfg && cfg.soul && cfg.soul.root) out.push(path.join(abs(cfg.soul.root), '02-墨.jsonl'));
+    if (cfg && cfg.integrations && cfg.integrations.ledgerFile) out.push(abs(cfg.integrations.ledgerFile));
+  } catch { /* 读不到配置：目的地那一侧会 fail-closed 拒绝（productionTargets） */ }
+  if (DEV_PATHS && DEV_PATHS.soulRoot) out.push(path.join(String(DEV_PATHS.soulRoot), '02-墨.jsonl'));
   return out;
 }
 
@@ -133,9 +151,11 @@ function guardSource(sourceArg) {
   const abs = path.resolve(sourceArg);
   // 生产账本的判据放在"存在吗"之前：即使路径当前不存在，这个目标也一律拒，
   // 不靠"文件刚好在不在"来决定要不要放行。
-  if (normPath(abs) === normPath(PRODUCTION_LEDGER)) {
-    refuse('SOURCE_IS_PRODUCTION_LEDGER',
-      'refusing to read the production ledger ' + PRODUCTION_LEDGER + ' (pass an explicit copy instead)', { source: abs });
+  for (const prod of productionLedgers()) {
+    if (normPath(abs) === normPath(prod)) {
+      refuse('SOURCE_IS_PRODUCTION_LEDGER',
+        'refusing to read the production ledger ' + prod + ' (pass an explicit copy instead)', { source: abs });
+    }
   }
   if (!fs.existsSync(abs)) refuse('SOURCE_NOT_FOUND', 'source file does not exist: ' + abs, { source: abs }, EXIT.io);
   const st = fs.statSync(abs);

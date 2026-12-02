@@ -21,7 +21,8 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
-const SOUL_CONTROL = '<RepoRoot>/src/control'
+// 2026-12-02 复核修：隐私清理后这里是占位符 '<RepoRoot>/src/control'；按插件在仓库里的位置推导
+const SOUL_CONTROL = path.resolve(HERE, '..', '..', 'src', 'control')
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const T0 = Date.now()

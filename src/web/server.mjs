@@ -9,7 +9,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { FRAME } from '../session/frame.mjs';
-import { loadConfig, appRoot, resolvePath, DEFAULTS, statusDirOf, wakerDeliveredFileOf, secretStorePath, describeApiKeyRef, devPathOr, diaryDirOf } from '../config.mjs';
+import { loadConfig, appRoot, resolvePath, DEFAULTS, MEMORY_MODE_DISABLES, statusDirOf, wakerDeliveredFileOf, secretStorePath, describeApiKeyRef, devPathOr, diaryDirOf } from '../config.mjs';
 // ★ 2026-11-10（G2a）：写面的判据不在这张路由表里 —— 只有一份，在 security/write-manifest.mjs。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
 // ★ 2026-11-10：事件接入的只读口（不新开路由，并进现有的 GET /api/events）。
@@ -191,6 +191,8 @@ const CFG_RESTART_WHY = {
   soul: '书房索引第一次用到时建好并常驻，不会自己重建。',
   server: '监听地址在 server.listen() 那一刻定死；SessionStore 也只在启动时拿一次数据目录。',
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
+  // 第二轮复核补：「功能模块」组以前没有登记，设置页不显示为什么要重启
+  modules: '运行模式与各模块开关都在 core 启动时决定一次：Aurabot 加不加载、手机通道监不监听、自动建索引与会话同步起不起定时器。DSH 里的 MCP 进程要重启 DSH 才会按新模式列工具。',
 };
 
 /**
@@ -563,7 +565,10 @@ function describeField(fd, fileData, eff) {
   out.changed = fileValue !== undefined && !sameValue(fileValue, def, fd.type);
   // ★ 1.0.4（F-1）：一律走 safeDisplayOf —— 这里虽然只剩 apiKeyRef 一种敏感字段
   //   （secret 在上面已经 return 了），但口径必须和 POST 回执、页面元信息是同一个。
-  out.display = safeDisplayOf(fd, value);
+  // ★ 第二轮复核修：display 也用字段级默认值（以前 value 用了、display 没用，当前值一列显示「未设置」）
+  out.display = safeDisplayOf(fd, value === undefined && fd.fallbackDefault !== undefined ? fd.fallbackDefault : value);
+  // ★ 第二轮复核补：精简模式会强制关掉的几项 —— 在这里打开，重启后也不会生效；页面要说出来
+  out.forcedBy = (eff && eff.mode === 'memory' && MEMORY_MODE_DISABLES.includes(fd.key)) ? 'mode=memory' : null;
   out.defaultDisplay = safeDisplayOf(fd, def);
 
   // ★ 1.0.3（独立验收 P2-1 的第三个出口）：llm.apiKeyRef 本身也是一栏**普通字符串**，

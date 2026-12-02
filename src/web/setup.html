@@ -161,11 +161,20 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
     else if (d.via === 'dev-paths') mark('s-dsh', 'dsh-st', true, '开发者配置（dev-paths.json）');
     else mark('s-dsh', 'dsh-st', null, '未同步');
     var mode = s.mode === 'memory' ? 'memory' : 'full';
-    document.querySelectorAll('input[name=mode]').forEach(function (r) { r.checked = r.value === mode; });
+    // 第二轮复核修：用户已经点了但还没保存的选择，不被别的按钮触发的刷新重置
+    if (!modeDirty) document.querySelectorAll('input[name=mode]').forEach(function (r) { r.checked = r.value === mode; });
     var runningMode = s.running && s.running.mode;
-    mark('s-mode', 'mode-st', true, (mode === 'memory' ? '只要记忆' : '全部能力') + (runningMode && runningMode !== mode ? '（重启后生效）' : ''));
-    $('restart-note').textContent = pendingRestart ? '有已保存但还没生效的改动 —— 重启 AgentSoul 后生效。' : '';
+    if (s.envOverride && s.envOverride.mode) {
+      mark('s-mode', 'mode-st', true, (s.envOverride.mode === 'memory' ? '只要记忆' : '全部能力') + '（环境变量 ' + s.envOverride.variable + ' 决定，这里改了不会生效）');
+    } else {
+      mark('s-mode', 'mode-st', true, (mode === 'memory' ? '只要记忆' : '全部能力') + (runningMode && runningMode !== mode ? '（重启后生效）' : ''));
+    }
+    var notes = [];
+    if (pendingRestart) notes.push('有已保存但还没生效的改动 —— 重启 AgentSoul 后生效（DSH 里的 MCP 进程要重启 DSH 才会按新模式列工具）。');
+    if (s.savedError) notes.push('config.json 读不出：' + s.savedError + ' —— 下面显示的是正在运行的设置。');
+    $('restart-note').textContent = notes.join(' ');
   }
+  var modeDirty = false;
   function renderRes(r) {
     var tb = $('res'); tb.textContent = '';
     if (!r || r.ok === false) { var tr0 = el('tr'); tr0.appendChild(el('td', '读不到：' + ((r && r.error) || ''))); tb.appendChild(tr0); return; }
@@ -199,9 +208,10 @@ td.y{color:var(--sage)}td.n{color:var(--rose)}
   // ★ 复核修：「不同步」以前只清 sync.sourceRoot —— 开发者 dev-paths.json 配了 sessionRoot 时照样同步。
   //   现在同时写 sync.enabled=false；选目录时写回 true。
   $('dsh-off').addEventListener('click', function () { saveConfig({ 'sync.enabled': false, 'sync.sourceRoot': null }, '已改为不同步'); });
+  document.querySelectorAll('input[name=mode]').forEach(function (r) { r.addEventListener('change', function () { modeDirty = true; }); });
   $('mode-save').addEventListener('click', function () {
     var m = document.querySelector('input[name=mode]:checked');
-    if (m) saveConfig({ mode: m.value }, '模式已保存');
+    if (m) { modeDirty = false; saveConfig({ mode: m.value }, '模式已保存'); }
   });
   $('done').addEventListener('click', function () {
     req('POST', '/api/setup/complete').then(function (r) { if (r.j.ok) location.href = '/?skipSetup=1'; else msg('没标记成功：' + (r.j.error || r.status)); });

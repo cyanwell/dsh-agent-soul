@@ -225,6 +225,7 @@ function rowEl(f){
   var td5=el('td');
   if(f.wired===false)td5.appendChild(el('span','badge off','未接线'));
   if(f.source==='env')td5.appendChild(el('span','badge env','env'));
+  if(f.forcedBy)td5.appendChild(el('span','badge off','精简模式关闭'));
   if(f.restart)td5.appendChild(el('span','badge','重启'));
   tr.appendChild(td5);
 
