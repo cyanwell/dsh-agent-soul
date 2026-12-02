@@ -68,6 +68,8 @@ impl CoreLifecycle {
         let mut cmd = Command::new(&node_bin);
         cmd.arg(&entry)
             .current_dir(root)
+            .env("AGENT_SOUL_HOME", root)
+            .env("AGENT_SOUL_CHAT", "off")
             .env("AGENT_SOUL_PORT", cfg.port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
