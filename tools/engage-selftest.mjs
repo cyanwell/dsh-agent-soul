@@ -167,7 +167,7 @@ const mk = (frames, opts = {}) => createEventDecider({ store: { readAll: () => f
   e.noteSpeaker('90000002', 888888)
   ok('没戳过的群退到说话的人', e.pokeTarget('90000002') === '888888', e.pokeTarget('90000002'))
   // 两样都没有 → 空（不在猜）
-  ok('都没有时返回空', e.pokeTarget('1131366732') === '', JSON.stringify(e.pokeTarget('1131366732')))
+  ok('都没有时返回空', e.pokeTarget('90000003') === '', JSON.stringify(e.pokeTarget('90000003')))
   // 非法 QQ 号不算
   ok('非法 QQ 号不记', e.notePokeNotice({ ...base, user_id: 'abc', target_id: SELF }) === '', null)
 }

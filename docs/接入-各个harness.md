@@ -47,15 +47,15 @@
 }
 ```
 
-这就是本机 `<DshHome>\mcp-hub\servers.json` 里已经在跑的条目（不是示例）。
+这就是本机 `<DshHome>\home\mcp-hub\servers.json` 里已经在跑的条目（不是示例）。
 
 ### 2.2 Windows 路径转义
 
 | 写法 | 例子 | 说明 |
 |---|---|---|
-| 正斜杠 | `<RepoRoot>/src/adapters/mcp.mjs` | **首选**。JSON 里不需要转义，node 在 Windows 上直接认 |
-| 双反斜杠 | `<RepoRoot>\\src\\adapters\\mcp.mjs` | JSON 字符串里反斜杠必须双写，否则 `\A` 是非法转义 |
-| 单反斜杠 | `<RepoRoot>` | **不要写进 JSON**：`\A` 是非法转义，`JSON.parse` 会报错。shell 里才这么写 |
+| 正斜杠 | `C:/Apps/agent-soul/src/adapters/mcp.mjs` | **首选**。JSON 里不需要转义，node 在 Windows 上直接认 |
+| 双反斜杠 | `C:\\Apps\\agent-soul\\src\\adapters\\mcp.mjs` | JSON 字符串里反斜杠必须双写，否则 `\A` 是非法转义 |
+| 单反斜杠 | `C:\Apps\agent-soul` | **不要写进 JSON**：`\A` 是非法转义，`JSON.parse` 会报错。shell 里才这么写 |
 
 ★ 本机 `servers.json` 同时存在两种风格：`echo` 那条用双反斜杠，`agent-soul` 那条用正斜杠——两条都在用，说明都能跑。
 
@@ -294,7 +294,7 @@ session-3c9267ca-34ee-44e8-90aa-9abaa5056aeb  17250 帧  2026-11-06T17:52:48  <S
 
 ### 5.1 DeepSeek Harness
 
-配置文件：`<DshHome>\mcp-hub\servers.json`（本机实测存在，1657 B，四条服务器）。
+配置文件：`<DshHome>\home\mcp-hub\servers.json`（本机实测存在，1657 B，四条服务器）。
 结构：`{"version":1,"servers":[{serverName, transport, enabled, command, args, env?, toolCallTimeoutMs?, disabledTools?}]}`。
 **agent-soul 已经在这个文件里**，条目就是 2.1 那段。
 

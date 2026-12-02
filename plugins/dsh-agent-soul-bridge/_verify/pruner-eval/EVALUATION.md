@@ -53,7 +53,7 @@ pruneSession(session: Session): PruneResult
 - 签名与语义（inspect 原文）：把一段 surface 节点**压成一条 LLM 摘要节点**；start/end 是**表面位置**不是数值序（替换后可见 seq 可能非单调）；两端必须 tool-pair 平衡；正在压缩时拒。
 - 返回 `{ shadowedSeqs, shadowedTokenCount, summarySeq, ... }`（判据：`dsh-soul-compact-region/index.js:190-198` 实取这三个字段）。
 - **三个硬条件**：要活着的 Agent（`agent.session`）、要模型调用、**服务在 preset 的隔离组里**。
-  隔离证据：`D:AIdshhome.agent-presetsyanqingagent.cordis.yml:138-142`（`group: true` + `isolate: {compaction: true}`）；
+  隔离证据：`<DshHome>/home/.agent-presets/<preset>/agent.cordis.yml:138-142`（`group: true` + `isolate: {compaction: true}`）；
   根层看不见它的实测记录：`dsh-soul-compact-region/index.js:6-18`（`agent.ctx → agent.session.ctx → 根 ctx` 三级探测全落空）。
 - → 语义是**压缩**（换成摘要），不是**裁剪**；拿它冒充 `targeted-cleanup` 就是把「压缩」报成「清理」。
 
