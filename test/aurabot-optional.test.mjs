@@ -43,12 +43,13 @@ test('nothing outside src/aurabot/ statically imports it — the core payload wo
 const core = () => fs.readFileSync(path.join(ROOT, 'src/core-entry.mjs'), 'utf8');
 const mount = () => fs.readFileSync(path.join(ROOT, 'src/aurabot/adapter/mount.mjs'), 'utf8');
 
-test('core loads mount.mjs only when Aurabot is enabled AND installed', () => {
+test('core loads mount.mjs only when Aurabot is enabled AND installed (installed is decided once)', () => {
   const c = core();
-  const guardAt = c.indexOf('} else if (!fs.existsSync(AURABOT_MOUNT)) {');
+  const guardAt = c.indexOf('} else if (!aurabotInstalled) {');
   const enabledAt = c.indexOf('} else if (!aurabotEnabled) {');
   const importAt = c.indexOf("await import('./aurabot/adapter/mount.mjs')");
   assert.ok(enabledAt > 0 && guardAt > enabledAt && importAt > guardAt, 'enabled check → installed check → dynamic import');
+  assert.equal((c.match(/fs\.existsSync\(AURABOT_MOUNT\)/g) || []).length, 1, '「装没装」只判断一次');
 });
 
 test('the outbox reaches Aurabot only through selectAurabotOutbox (never the raw outbox)', () => {
@@ -59,21 +60,46 @@ test('the outbox reaches Aurabot only through selectAurabotOutbox (never the raw
   assert.ok(services.length >= 2 && services.every((s) => /aurabotOutbox$/.test(s)), services.join(', '));
 });
 
-test('a half-mounted Aurabot is disposed when mounting throws', () => {
+test('a half-mounted Aurabot is really disposed when mounting throws (behaviour, not source text)', async () => {
+  // 第二轮复核修：上一版只比对源码文本，于是 `ab.dispose`（根本不存在）这个 bug 照样通过
+  const { disposeHalfMounted } = await import('../src/aurabot/adapter/mount.mjs');
+  const { createAurabotCtx } = await import('../src/aurabot/adapter/ctx.mjs');
+  const ab = createAurabotCtx({ onebotConnect: false, log: () => {}, logLevel: 'error', services: {} });
+  let ticks = 0, cleaned = 0;
+  ab.ctx.interval(() => { ticks++; }, 5);
+  ab.ctx.effect(() => () => { cleaned++; }, 'test');
+  assert.equal(ab.view().intervals, 1);
+  let controllerDisposed = 0;
+  disposeHalfMounted({ ab, sessionController: { dispose() { controllerDisposed++; } } });
+  assert.equal(ab.view().intervals, 0, '定时器收掉了');
+  assert.equal(cleaned, 1, 'effect 的收尾跑了');
+  assert.equal(controllerDisposed, 1);
+  const before = ticks;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(ticks, before, '收尾之后不再 tick');
   const m = mount();
   const at = m.indexOf('return await mountInner();');
-  const catchAt = m.indexOf('} catch (e) {', at);
-  const disposeAt = m.indexOf('x.dispose()', catchAt);
-  const rethrowAt = m.indexOf('throw e;', disposeAt);
-  assert.ok(at > 0 && catchAt > at && disposeAt > catchAt && rethrowAt > disposeAt);
-  assert.ok(/for \(const x of \[ab, sessionController\]\)/.test(m));
+  assert.ok(at > 0 && m.indexOf('disposeHalfMounted({ ab, sessionController });', at) > at);
 });
 
-test('event wake delivery is blocked for Aurabot only when Aurabot will actually mount', () => {
+test('event wake delivery is blocked for Aurabot only while Aurabot will mount and has not failed', () => {
   const c = core();
-  assert.ok(c.includes("const aurabotWillMount = !managedPreflight && aurabotEnabled && fs.existsSync(AURABOT_MOUNT);"));
+  assert.ok(c.includes('const aurabotWillMount = !managedPreflight && aurabotEnabled && aurabotInstalled;'));
   assert.ok(c.indexOf('const aurabotWillMount') < c.indexOf('const eventsIngress = createEventsIngress('), '判据要在事件层建之前');
-  assert.ok(c.includes("wakeDeliveryBlockedReason: aurabotWillMount ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : '',"));
+  assert.ok(c.includes("wakeDeliveryBlockedReason: () => (aurabotWillMount && aurabotState !== 'failed' ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : ''),"));
+  assert.ok(c.includes('onAurabotEvent: aurabotWillMount ?'), '不会有 Aurabot 时不传转发回调（不再把每条入站消息计成转发失败）');
+  // 状态先判「没装」：核心包里关掉 Aurabot 不说成「已安装但未启用」
+  assert.ok(c.indexOf("!aurabotInstalled ? 'not-installed'") < c.indexOf("!aurabotEnabled ? (config.mode === 'memory'"));
+});
+
+test('the wake deliverer accepts a function for the blocked reason and re-evaluates it', async () => {
+  const { createWakeDeliverer } = await import('../src/events/deliver.mjs');
+  let reason = 'blocked for now';
+  const d = createWakeDeliverer({ enabled: () => !reason, disabledReason: () => reason, dispatch: null });
+  assert.equal(d.view().disabledReason, 'blocked for now');
+  reason = '';
+  assert.equal(d.view().enabled, true);
+  assert.equal(d.view().disabledReason, '');
 });
 
 test('/aurabot explains the real reason (memory mode, mount failure, managed) instead of a dead panel', () => {

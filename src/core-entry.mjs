@@ -598,7 +598,15 @@ async function deliverToLead ({ rec, verdict, why }) {
 //   事件层要在 Aurabot 挂载之前建，而它要知道「QQ 社交回复归不归 Aurabot」。
 const AURABOT_MOUNT = path.join(HERE, 'aurabot', 'adapter', 'mount.mjs');
 const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
-const aurabotWillMount = !managedPreflight && aurabotEnabled && fs.existsSync(AURABOT_MOUNT);
+// ★ 第二轮复核修：「装没装」只判断一次 —— 以前这里和下面挂载段各 existsSync 一次，启动时扩展包恰好被解压 / 删除，
+//   两处会得出不同结论（挂上了 Aurabot，通用投递却没拦，同一条 QQ 消息可能被回两次）。
+const aurabotInstalled = fs.existsSync(AURABOT_MOUNT);
+const aurabotWillMount = !managedPreflight && aurabotEnabled && aurabotInstalled;
+// 挂载结果（下面挂载段赋值；/aurabot 页、能力清单、事件投递都读它）。声明提前到这里：事件层的回调会读它。
+let aurabotState = managedPreflight ? 'managed'
+  : (!aurabotInstalled ? 'not-installed'                       // 第二轮复核修：先判「没装」—— 核心包里关掉 Aurabot 不该被说成「已安装但未启用」
+    : (!aurabotEnabled ? (config.mode === 'memory' ? 'memory-mode' : 'disabled') : 'loading'));
+let aurabotError = '';
 
 const eventsIngress = createEventsIngress({
   config,
@@ -608,12 +616,14 @@ const eventsIngress = createEventsIngress({
   control,
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
   transport: makeWsTransport({ log: (m) => { if (!config.quiet) console.log('  ' + m); } }),
-  onAurabotEvent: (event, meta) => aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false,
+  // ★ 第二轮复核修：不会有 Aurabot 时不传 —— 以前每条入站消息都被计成「转发 Aurabot 失败」
+  onAurabotEvent: aurabotWillMount ? (event, meta) => (aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false) : null,
   // QQ social replies belong to Aurabot. Keep event delivery for other compositions,
   // but do not let the integrated Core wake/respond to the same OneBot message in parallel.
   // ★ 2026-12-02 复核修：只在 Aurabot 真的会挂上时才拦（核心包不带 Aurabot / 关掉 / 精简模式时，
   //   以前也一律拦住，于是事件投递在没有 Aurabot 的安装里永远是 disabled，理由还写着「由 Aurabot 处理」）。
-  wakeDeliveryBlockedReason: aurabotWillMount ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : '',
+  // ★ 第二轮复核修：改成按当前状态判断的函数 —— 挂载失败后不再以「由 Aurabot 处理」为由拦着（那时谁都不处理 QQ 消息）。
+  wakeDeliveryBlockedReason: () => (aurabotWillMount && aurabotState !== 'failed' ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : ''),
   // ★ 2026-11-12：事件 → 唤醒的出口。事件算出来之后，靠它把话送进会话。
   //   关着的时候整条投递路径一次都不进（deliver 自己判 enabled）。
   dispatch: sessionDispatch,
@@ -1118,14 +1128,12 @@ let aurabotParts = null;   // 事件层/服务代理或原生运行时 —— �
 //   core 不再静态 import src/aurabot/ —— 只在「config.aurabot.enabled !== false 且文件存在」时动态加载。
 //   于是核心包可以不带 Aurabot（QQ 机器人，最大的模块），它成为可单独安装的扩展。
 let aurabotHttp = null;    // mount.mjs 模块本身（handleAurabotApi / handleAurabotStatic）；没装 / 没启用时为 null
-// AURABOT_MOUNT / aurabotEnabled 定义在事件层之前（那里要用 aurabotWillMount）
-let aurabotState = managedPreflight ? 'managed' : (!aurabotEnabled ? (config.mode === 'memory' ? 'memory-mode' : 'disabled') : (!fs.existsSync(AURABOT_MOUNT) ? 'not-installed' : 'loading'));
-let aurabotError = '';
+// AURABOT_MOUNT / aurabotEnabled / aurabotInstalled / aurabotState 定义在事件层之前（那里要用）
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
 } else if (!aurabotEnabled) {
   console.log('  aurabot 未启用（config.aurabot.enabled = false）—— QQ 能力关闭，核心照常运行');
-} else if (!fs.existsSync(AURABOT_MOUNT)) {
+} else if (!aurabotInstalled) {
   console.log('  aurabot 未安装（本包不含 src/aurabot/）—— 需要 QQ 能力请安装 Aurabot 扩展包');
 } else try {
   aurabotHttp = await import('./aurabot/adapter/mount.mjs');

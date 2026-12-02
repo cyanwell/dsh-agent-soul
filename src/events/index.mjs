@@ -119,7 +119,10 @@ export function createEventsIngress (opts = {}) {
   const charter = typeof opts.charter === 'function' ? opts.charter : null
   const onBlocked = typeof opts.onBlocked === 'function' ? opts.onBlocked : null
   const onAurabotEvent = typeof opts.onAurabotEvent === 'function' ? opts.onAurabotEvent : null
-  const wakeDeliveryBlockedReason = String(opts.wakeDeliveryBlockedReason || '')
+  // ★ 2026-12-02：可以是字符串，也可以是函数（按当前状态算 —— core 在 Aurabot 挂载失败后就不再拦）
+  const blockedReasonOf = typeof opts.wakeDeliveryBlockedReason === 'function'
+    ? () => { try { return String(opts.wakeDeliveryBlockedReason() || '') } catch { return '' } }
+    : (() => { const s = String(opts.wakeDeliveryBlockedReason || ''); return () => s })()
 
   const resolved = normalizeIngressConfig(config)
   const dir = eventsDirOf(config)
@@ -381,8 +384,8 @@ export function createEventsIngress (opts = {}) {
 
     deliverer = createWakeDeliverer({
       dispatch: opts.dispatch || null,
-      enabled: () => !wakeDeliveryBlockedReason && Boolean(config.events && config.events.wake && config.events.wake.deliver),
-      disabledReason: wakeDeliveryBlockedReason,
+      enabled: () => !blockedReasonOf() && Boolean(config.events && config.events.wake && config.events.wake.deliver),
+      disabledReason: blockedReasonOf,
       responder,
       // ★ 投递成功 = 她开口了 → 记进 engage（noteReply + joinTopic）。
       engage,

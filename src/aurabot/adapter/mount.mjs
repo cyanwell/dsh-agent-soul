@@ -27,6 +27,20 @@ export { handleAurabotApi, AURABOT_API_PREFIX } from './http.mjs';
 export { handleAurabotStatic } from './static.mjs';
 
 /**
+ * 挂到一半失败时的收尾：收掉 ctx 上登记的 effect 与定时器、会话控制器的句柄。
+ * （已经在跑的异步 boot 与一次性 setTimeout 不归 ctx 管，收不掉 —— 它们跑完一次就结束。）
+ */
+export function disposeHalfMounted({ ab, sessionController } = {}) {
+  const targets = [ab && ab.ctx, ab, sessionController];
+  const done = new Set();
+  for (const x of targets) {
+    if (!x || done.has(x)) continue;
+    done.add(x);
+    try { if (typeof x.dispose === 'function') x.dispose(); } catch { /* 收尾失败不盖过原错误 */ }
+  }
+}
+
+/**
  * @returns {Promise<{ aurabot: object, parts: object, ingressReceiver: Function|null }>}
  */
 export async function mountAurabot({ config, control, llm, outbox, egressMode, store, loop, tools }) {
@@ -49,9 +63,9 @@ export async function mountAurabot({ config, control, llm, outbox, egressMode, s
   try {
     return await mountInner();
   } catch (e) {
-    for (const x of [ab, sessionController]) {
-      try { if (x && typeof x.dispose === 'function') x.dispose(); } catch { /* 收尾失败不盖过原错误 */ }
-    }
+    // ★ 第二轮复核修：createAurabotCtx 返回的对象自己没有 dispose，effect / 定时器登记在 ab.ctx 上（ctx.mjs 的 dispose）。
+    //   上一版写的是 ab.dispose —— 永远不存在，失败的 Aurabot 的看门狗照样每 30 秒跑（实测）。
+    disposeHalfMounted({ ab, sessionController });
     throw e;
   }
 
