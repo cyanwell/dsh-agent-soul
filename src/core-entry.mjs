@@ -97,7 +97,6 @@ import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
 //   src/aurabot/adapter/mount.mjs，启用且已安装时才 await import（见下文 AURABOT_MOUNT）。
 //   出站口判据 selectAurabotOutbox 也随之在 mount.mjs 里调用（判据本身不变）。
 import { createKernelClient } from './native/kernel-client.mjs';
-import { handleVendorStatic } from './web/vendor-static.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -595,6 +594,12 @@ async function deliverToLead ({ rec, verdict, why }) {
   }
 }
 
+// ★★★ 2026-12-02：Aurabot 是可选扩展（见下面挂载那一段）。这两个判据提前到这里 ——
+//   事件层要在 Aurabot 挂载之前建，而它要知道「QQ 社交回复归不归 Aurabot」。
+const AURABOT_MOUNT = path.join(HERE, 'aurabot', 'adapter', 'mount.mjs');
+const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
+const aurabotWillMount = !managedPreflight && aurabotEnabled && fs.existsSync(AURABOT_MOUNT);
+
 const eventsIngress = createEventsIngress({
   config,
   env: process.env,
@@ -606,7 +611,9 @@ const eventsIngress = createEventsIngress({
   onAurabotEvent: (event, meta) => aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false,
   // QQ social replies belong to Aurabot. Keep event delivery for other compositions,
   // but do not let the integrated Core wake/respond to the same OneBot message in parallel.
-  wakeDeliveryBlockedReason: 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行',
+  // ★ 2026-12-02 复核修：只在 Aurabot 真的会挂上时才拦（核心包不带 Aurabot / 关掉 / 精简模式时，
+  //   以前也一律拦住，于是事件投递在没有 Aurabot 的安装里永远是 disabled，理由还写着「由 Aurabot 处理」）。
+  wakeDeliveryBlockedReason: aurabotWillMount ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : '',
   // ★ 2026-11-12：事件 → 唤醒的出口。事件算出来之后，靠它把话送进会话。
   //   关着的时候整条投递路径一次都不进（deliver 自己判 enabled）。
   dispatch: sessionDispatch,
@@ -1035,7 +1042,8 @@ function getEchoStore () {
 }
 // 传给 createServer 的是**取用函数**，不是实例 —— 见 server.mjs 的 echoStore 用法。
 
-const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler, kernel });
+// aurabotStatus：/aurabot 页按实际挂载结果说明为什么不可用（状态变量在下面挂载那一段赋值；只在请求时读）
+const server = createServer({ store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive, managerProofHandler, kernel, aurabotStatus: () => ({ state: aurabotState, error: aurabotError }) });
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────
 //
@@ -1110,8 +1118,9 @@ let aurabotParts = null;   // 事件层/服务代理或原生运行时 —— �
 //   core 不再静态 import src/aurabot/ —— 只在「config.aurabot.enabled !== false 且文件存在」时动态加载。
 //   于是核心包可以不带 Aurabot（QQ 机器人，最大的模块），它成为可单独安装的扩展。
 let aurabotHttp = null;    // mount.mjs 模块本身（handleAurabotApi / handleAurabotStatic）；没装 / 没启用时为 null
-const AURABOT_MOUNT = path.join(HERE, 'aurabot', 'adapter', 'mount.mjs');
-const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
+// AURABOT_MOUNT / aurabotEnabled 定义在事件层之前（那里要用 aurabotWillMount）
+let aurabotState = managedPreflight ? 'managed' : (!aurabotEnabled ? (config.mode === 'memory' ? 'memory-mode' : 'disabled') : (!fs.existsSync(AURABOT_MOUNT) ? 'not-installed' : 'loading'));
+let aurabotError = '';
 if (managedPreflight) {
   console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
 } else if (!aurabotEnabled) {
@@ -1125,8 +1134,12 @@ if (managedPreflight) {
   aurabotParts = mounted.parts;
   aurabotIngressReceiver = mounted.ingressReceiver;
   globalThis.__bridgeV2 = aurabotParts;
+  aurabotState = 'mounted';
 } catch (e) {
-  console.log('  aurabot 挂载失败（不影响 v4）：' + String((e && e.message) || e).slice(0, 200));
+  aurabotState = 'failed';
+  aurabotError = String((e && e.message) || e).slice(0, 200);
+  aurabotHttp = null;   // 挂载失败：面板静态资源也不再提供（/aurabot 页显示失败原因）
+  console.log('  aurabot 挂载失败（不影响 v4）：' + aurabotError);
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1271,8 +1284,7 @@ server.on('request', (req, res) => {
         .catch((e) => { try { res.destroy() } catch (e2) {} });
       return;
     }
-    // ★ 2026-12-02：/vendor/* 由核心自己提供（首页星系的 three.js 依赖它），不再挂在 Aurabot 身上。
-    if (handleVendorStatic(req, res, { webDir: path.join(HERE, 'web') })) return;
+    // （/vendor/*.js 不依赖 Aurabot：没有扩展时请求落到内层 server.mjs 的 /vendor/ 路由。）
     if (aurabotHttp && aurabotHttp.handleAurabotStatic(req, res, {
       webDir: path.join(HERE, 'web'),
       aurabotDir: path.join(HERE, 'aurabot'),

@@ -44,6 +44,18 @@ export async function mountAurabot({ config, control, llm, outbox, egressMode, s
   let sessionController = null;
   let workspaceRegistry = null;
 
+  // ★ 2026-12-02 复核补：挂到一半失败时（host.js 的 apply 抛错之类），把已经起来的 effect / 定时器收掉 ——
+  //   以前 core 只打一行「挂载失败（不影响 v4）」，而失败的 Aurabot 的定时器还在后台跑。
+  try {
+    return await mountInner();
+  } catch (e) {
+    for (const x of [ab, sessionController]) {
+      try { if (x && typeof x.dispose === 'function') x.dispose(); } catch { /* 收尾失败不盖过原错误 */ }
+    }
+    throw e;
+  }
+
+  async function mountInner() {
   if (abMode === 'bridge') {
     bridgeServices = createBridgeServices(control, { log: abLog });
     let abApi = null;
@@ -143,4 +155,5 @@ export async function mountAurabot({ config, control, llm, outbox, egressMode, s
   console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
     + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
   return { aurabot: ab, parts, ingressReceiver };
+  }
 }

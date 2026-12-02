@@ -773,7 +773,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, aurabotStatus = null }) {
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -1090,12 +1090,24 @@ const PAGE_OF = {
         // ★ 2026-12-02：Aurabot 现在是可选扩展。没装 / 没启用时，面板页的脚本（client.js）不存在，
         //   以前会是一张白屏 —— 这里直接说清楚是哪一种情况。
         if (name === 'aurabot-panel.html') {
+          // ★ 复核补：状态以 core 的实际挂载结果为准（aurabotStatus）—— 以前只看「装没装 / config 开没开」，
+          //   精简模式被说成「config 里关了」，挂载失败和托管预检则直接给一张调不通接口的面板。
+          let st = null;
+          try { st = typeof aurabotStatus === 'function' ? aurabotStatus() : null; } catch { st = null; }
           const installed = fs.existsSync(path.join(HERE, '..', 'aurabot', 'adapter', 'mount.mjs'));
           const enabled = !(config && config.aurabot && config.aurabot.enabled === false);
-          if (!installed || !enabled) {
-            const why = !installed
-              ? '这个安装包不含 Aurabot（QQ 机器人扩展）。需要 QQ 能力请安装 Aurabot 扩展包。'
-              : 'Aurabot 已安装但未启用：config.json 里 "aurabot": { "enabled": false }。改成 true 并重启即可。';
+          const state = (st && st.state) || (!installed ? 'not-installed' : (!enabled ? 'disabled' : 'mounted'));
+          if (state !== 'mounted') {
+            const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+            const WHY = {
+              'not-installed': '这个安装包不含 Aurabot（QQ 机器人扩展）。需要 QQ 能力请安装 Aurabot 扩展包。',
+              'disabled': 'Aurabot 已安装但未启用：config.json 里 "aurabot": { "enabled": false }。改成 true 并重启即可。',
+              'memory-mode': '现在是「只要记忆」模式（config.mode = "memory"，或环境变量 AGENT_SOUL_MODE=memory），QQ 机器人随之关闭。要用 QQ：在首启向导或设置里改回「全部能力」并重启。',
+              'managed': '托管预检模式不加载 Aurabot。',
+              'failed': 'Aurabot 挂载失败（核心照常运行）：' + esc(st && st.error) + '。详情见启动日志。',
+              'loading': 'Aurabot 还在加载，稍后刷新这一页。',
+            };
+            const why = WHY[state] || ('Aurabot 当前不可用（' + esc(state) + '）。');
             const html = '<!doctype html><meta charset="utf-8"><title>Aurabot</title>'
               + '<body style="background:#0C0B0A;color:#F2EADD;font:14px/1.7 \'Microsoft YaHei\',sans-serif;padding:48px">'
               + '<h2 style="font-weight:400;color:#F4C87A">Aurabot 不可用</h2><p>' + why + '</p><p><a style="color:#96CFA8" href="/">返回首页</a></p></body>';

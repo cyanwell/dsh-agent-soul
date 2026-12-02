@@ -6,7 +6,8 @@ import { createWakeDeliverer } from '../src/events/deliver.mjs'
 const coreEntry = readFileSync(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')
 
 test('Core/Aurabot composition blocks generic event social replies and explains why', async () => {
-  assert.ok(coreEntry.includes("wakeDeliveryBlockedReason: 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行'"))
+  // ★ 2026-12-02：Aurabot 成为可选扩展后，只在它真的会挂上时才拦（没装 / 关掉 / 精简模式时不拦）
+  assert.ok(coreEntry.includes("wakeDeliveryBlockedReason: aurabotWillMount ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : '',"))
   const d = createWakeDeliverer({ enabled: () => false, disabledReason: 'QQ social handled by Aurabot', dispatch: { resolve () { throw new Error('must not dispatch') } } })
   const result = await d.deliver([{ chatId: 'group:fixture', text: 'fixture only', eventId: 'ev_test' }])
   assert.equal(result.disabled, true)
