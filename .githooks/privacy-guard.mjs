@@ -42,7 +42,7 @@ const SAFE_TEST_IDS = new Set([
 const GENERIC_RULES = [
   {
     name: 'Windows user home directory',
-    re: /([A-Za-z]:(?:\\\\|[\\/])|\/)Users(\\\\|[\\/])(?!(?:<[^>]+>|%[^%]+%|your|example|user|public|default|All Users|name|PRIVATE-[A-Za-z0-9-]+)\b)[A-Za-z0-9._-]+(?=(?:\\\\|[\\/]))/gi,
+    re: /([A-Za-z]:(?:\\\\|[\\/])|\/)Users(\\\\|[\\/])(?!(?:<[^>]+>|%[^%]+%|your|example|user|public|default|All Users|name|PRIVATE-[A-Za-z0-9-]+)\b)[A-Za-z0-9._-]+(?=(?:\\\\|[\\/]|["'`\s,;)]|$))/gi,
     replace: '$1Users$2<USER>',
   },
   {
@@ -181,7 +181,7 @@ function resolveGitBin() {
 const GIT_BIN = resolveGitBin()
 
 function git(args, root = REPO_ROOT) {
-  return execFileSync(GIT_BIN, args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  return execFileSync(GIT_BIN, ['-c', 'core.quotepath=false', ...args], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
 function runStaged({ autoFix }) {
@@ -210,7 +210,7 @@ function runStaged({ autoFix }) {
     // Read staged blob via git show :rel so partially-staged commits are inspected accurately.
     let stagedText
     try {
-      const buf = execFileSync(GIT_BIN, ['show', `:${rel}`], { cwd: REPO_ROOT, maxBuffer: 64 * 1024 * 1024 })
+      const buf = execFileSync(GIT_BIN, ['-c', 'core.quotepath=false', 'show', `:${rel}`], { cwd: REPO_ROOT, maxBuffer: 64 * 1024 * 1024 })
       if (buf.includes(0)) continue
       stagedText = buf.toString('utf8')
     } catch {
