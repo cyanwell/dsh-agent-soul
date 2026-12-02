@@ -46,7 +46,7 @@ const logPath = (ws, sid, v) => path.join(ROOT, "sessions", ws, sid, "session." 
 const LOG = (ws, sid, v) => ({ file: logPath(ws, sid, v), ws, sid });
 
 const SID = "session-1099f531-7cac-4989-a14c-7fd499ac1fc0";
-const WS = "--D-AI-yanqing-soul--";
+const WS = "--D-AI-example-soul--";
 const V3 = LOG(WS, SID, "v3");
 const V4 = LOG(WS, SID, "v4");
 

@@ -14,6 +14,7 @@ import {
   runRepo,
   runStaged,
   decodeForScan,
+  parseGuardArgs,
 } from '../.githooks/privacy-guard.mjs';
 
 const GUARD = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.githooks', 'privacy-guard.mjs');
@@ -95,31 +96,141 @@ test('decodeForScan: UTF-16 with and without BOM is text, real binary is not', (
   assert.equal(decodeForScan(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48])), null);
 });
 
+// ★ 第二轮复核修：这里以前用字符串拼接写了 4 个真实号码（上游 1.2.6 已经清掉的那几个）——
+//   拼接正好绕过守卫，等于把它们又发了一遍。现在号码在运行时随机生成：只用 1–9（不会落进
+//   「1 后面跟一串 0」的占位规则），且不是同一个数字重复（不会落进「全是同一个数字」的占位规则）。
+function fakeId(len) {
+  let s;
+  do { s = Array.from({ length: len }, () => String(1 + Math.floor(Math.random() * 9))).join(''); } while (/^(\d)\1+$/.test(s));
+  return s;
+}
+
 test('QQ/group ID detection: real-looking IDs in many spellings, no timestamp false positives', () => {
   const R = { literals: [] };
   const ids = (line) => scanAndSanitizeText('t.mjs', line, R, {}).unknownIdHits.length;
-  assert.equal(ids('[CQ:at,qq=' + '839124' + '348]'), 1);
-  assert.equal(ids('{"qq": ' + '3937956' + '599}'), 1);
-  assert.equal(ids('userId: ' + '2956663' + '656'), 1);
-  assert.equal(ids("chatId: 'group:" + '661580' + "035'"), 1);
+  const a = fakeId(9), b = fakeId(10), c = fakeId(10), g = fakeId(9);
+  assert.equal(ids('[CQ:at,qq=' + a + ']'), 1);
+  assert.equal(ids('{"qq": ' + b + '}'), 1);
+  assert.equal(ids('userId: ' + c), 1);
+  assert.equal(ids("chatId: 'group:" + g + "'"), 1);
+  // 第二轮复核补的写法（项目自己就在用）
+  assert.equal(ids("from: 'qq:群" + g + "'"), 1);
+  assert.equal(ids('if (e.group_id === ' + g + ') return'), 1);
+  assert.equal(ids('group_id：' + g), 1);
+  assert.equal(ids("ownerQQ: " + a + ","), 1);
+  assert.equal(ids("botQQ: '" + b + "'"), 1);
+  assert.equal(ids('{"ownerQQ": ' + a + '}'), 1);
+  assert.equal(ids('QQ 号：' + a), 1);
+  assert.equal(ids('QQ号码：' + a), 1);
+  assert.equal(ids('群号：' + g), 1);
+  // 不该报的
   assert.equal(ids('self_id: SELF, time: 1733011200'), 0);
   assert.equal(ids("tool({ qq: '20003' })"), 0);
   assert.equal(ids('group_id: 90000002'), 0);
+  assert.equal(ids("from: 'qq:群90000001'"), 0);
 });
 
-test('a real key is not excused by unrelated words on the same line', () => {
+test('user home directories: more spellings caught, common non-personal paths left alone', () => {
   const R = { literals: [] };
-  const key = 'sk-' + 'proj-AbCdEfGhIjKlMnOpQrStUvWx1234';
-  assert.equal(scanAndSanitizeText('s.mjs', 'const k = "' + key + '"; // latest <b>', R, {}).secretHits.length, 1);
-  assert.equal(scanAndSanitizeText('s.mjs', 'apiKey: "sk-' + 'test-xxxxxxxxxxxxxxxxxxxxxxxx"', R, {}).secretHits.length, 0);
+  const hits = (line) => scanAndSanitizeText('d.md', line, R, {}).privacyHits.length;
+  const U = 'Users', H = 'home';
+  // 该报
+  for (const s of [
+    'C:/' + U + '/alice/Desktop/x',
+    'USERPROFILE=C:\\' + U + '\\alice',
+    '"C:\\\\' + U + '\\\\alice"',
+    "'C:\\\\\\\\" + U + "\\\\\\\\alice\\\\\\\\Desktop'",
+    'cd /c/' + U + '/alice/repo',
+    'cd /mnt/c/' + U + '/alice/repo',
+    'see file:///' + U + '/alice/doc.txt',
+    'PATH=/usr/bin:/' + H + '/alice/bin',
+    'C:\\' + U + '\\张三\\Desktop',
+    'C:\\' + U + '\\Bob Smith\\Desktop',
+  ]) assert.ok(hits(s) >= 1, 'should flag: ' + s);
+  // 不该报
+  for (const s of [
+    'WORKDIR /' + H + '/node/app',
+    'brew at /' + H + '/linuxbrew/.linuxbrew',
+    'open /' + U + '/Shared/x',
+    'cp x /' + H + '/$USER/.config/',
+    'mkdir "/' + U + '/${USER}/x"',
+    "const re = /^C:\\\\" + U + "\\\\[^\\\\]+\\\\/i",
+    '比如 C:\\' + U + '\\ 或 /' + H + '/ 下面',
+    'C:\\' + U + '\\<USER>\\x',
+    '<DshHome>/' + H + '/sessions',
+  ]) assert.equal(hits(s), 0, 'should not flag: ' + s);
+  // 自动修复把名字换成占位，不改别的
+  const fixed = scanAndSanitizeText('d.md', 'a C:\\' + U + '\\alice\\b\r\nnext', R, { autoFix: true }).sanitized;
+  assert.equal(fixed, 'a C:\\' + U + '\\<USER>\\b\r\nnext');
 });
 
-test('CLI: a malformed check command is a usage error, never an auto-fix run', () => {
-  for (const argv of [['--check-dir'], ['--check-ids'], ['--check-dir', '--check-ids']]) {
+test('secrets: every match on a line counts; refs are fine; env/dpapi words no longer excuse a line', () => {
+  const R = { literals: [] };
+  const sec = (line) => scanAndSanitizeText('s.mjs', line, R, {}).secretHits.length;
+  const key = 'sk-' + 'proj-AbCdEfGhIjKlMnOpQrStUvWx1234';
+  assert.equal(sec('const k = "' + key + '"; // latest <b>'), 1);
+  assert.equal(sec('apiKey: "sk-' + 'test-xxxxxxxxxxxxxxxxxxxxxxxx"'), 0);
+  assert.ok(sec("{ env: 'prod', apiKey: '" + key + "' }") >= 1, 'env: 不再让整行豁免');
+  assert.ok(sec("apiKey: 'dpapi:x', // old " + key) >= 1, 'dpapi: 不再让整行豁免');
+  assert.ok(sec('["sk-' + 'xxxxxxxxxxxxxxxxxxxxxxxx","' + key + '"]') >= 1, '前一个假 key 掩护不了后一个真 key');
+  assert.equal(sec("apiKeyRef: 'dpapi:deepseek-official'"), 0);
+  assert.equal(sec("apiKey: 'env:DEEPSEEK_API_KEY'"), 0);
+  assert.ok(sec('k = "sk-' + 'proj-AbCxxxGhIjKlMnOpQrStUvWx1234"') >= 1, '随机 key 里碰巧有 xxx 不再被当成占位');
+});
+
+test('decodeForScan: Chinese UTF-16LE without BOM and UTF-8 with a stray NUL are still scanned', () => {
+  const zh = decodeForScan(Buffer.from('路径在这里：中文为主的文本，没有 BOM。', 'utf16le'));
+  assert.equal(zh && zh.encoding, 'utf16le');
+  const withNul = decodeForScan(Buffer.concat([Buffer.from('path ' + LEAK), Buffer.from([0]), Buffer.from(' tail\n')]));
+  assert.equal(withNul && withNul.encoding, 'utf8-with-nul');
+  assert.ok(withNul.text.includes(LEAK));
+});
+
+test('CLI: misuse is a usage error (never an auto-fix run); --help just prints usage', () => {
+  for (const argv of [['--check-dir'], ['--check-ids'], ['--check-dir', '--check-ids'], ['--check-rep'], ['--checkrepo'], ['--check-dir=dist'], ['--check-repo=1'], ['--staged', '--check-repo']]) {
     let code = 0;
     try { execFileSync(process.execPath, [GUARD, ...argv], { stdio: 'pipe' }); } catch (e) { code = e.status; }
     assert.equal(code, 2, JSON.stringify(argv));
   }
+  for (const h of ['--help', '-h']) {
+    const out = execFileSync(process.execPath, [GUARD, h], { encoding: 'utf8' });
+    assert.match(out, /usage:/);
+  }
+  assert.deepEqual(parseGuardArgs([], { SOUL_PRIVACY_NO_AUTOFIX: '1' }), { mode: 'staged', autoFix: false, checkIds: false }, '不带参数时也认 SOUL_PRIVACY_NO_AUTOFIX');
+});
+
+test('the guard still runs when invoked through a junction / symlinked path', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'privacy-guard-link-'));
+  try {
+    const link = path.join(tmp, 'repo-link');
+    try { fs.symlinkSync(path.resolve(path.dirname(GUARD), '..'), link, 'junction'); } catch { return; }   // 建不了链接的环境跳过
+    const payload = path.join(tmp, 'payload');
+    fs.mkdirSync(payload);
+    fs.writeFileSync(path.join(payload, 'a.md'), 'x ' + LEAK + '\n');
+    let code = 0;
+    try { execFileSync(process.execPath, [path.join(link, '.githooks', 'privacy-guard.mjs'), '--check-dir', payload], { stdio: 'pipe', env: { ...process.env, AGENT_SOUL_PRIVACY_RULES: path.join(tmp, 'none.json') } }); } catch (e) { code = e.status; }
+    assert.equal(code, 1, '经 junction 调用也要真的检查（以前静默退出 0）');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('auto-fix: stages exactly the fixed file (no pathspec globbing) and keeps CRLF line endings', { skip: !gitAvailable() }, () => {
+  withTempRepo((root, git) => {
+    fs.mkdirSync(path.join(root, 'pages'));
+    fs.writeFileSync(path.join(root, 'pages', 'd.js'), 'export const d = 1\n');
+    fs.writeFileSync(path.join(root, 'run.cmd'), 'echo a\r\n');
+    git(['add', '.']);
+    git(['commit', '-q', '-m', 'base']);
+    // [id].js 含用户目录（可自动修复）；d.js 改过但故意不暂存，里面有一个真 key
+    fs.writeFileSync(path.join(root, 'pages', '[id].js'), "export const p = '" + LEAK + "'\n");
+    fs.writeFileSync(path.join(root, 'pages', 'd.js'), "export const k = 'sk-" + "proj-AbCdEfGhIjKlMnOpQrStUvWx1234'\n");
+    fs.writeFileSync(path.join(root, 'run.cmd'), 'echo ' + LEAK.replace(/\//g, '\\') + '\r\ngoto :eof\r\n');
+    git(['add', '--', ':(literal)pages/[id].js', 'run.cmd']);
+    assert.equal(runStaged({ autoFix: true, root }), 0);
+    const staged = listGitPaths(['diff', '--cached', '--name-only'], root).sort();
+    assert.deepEqual(staged, ['pages/[id].js', 'run.cmd'], '没暂存的 d.js 不能被一起加进去');
+    const cmd = fs.readFileSync(path.join(root, 'run.cmd'), 'utf8');
+    assert.ok(cmd.includes('<USER>') && cmd.includes('\r\n') && !/[^\r]\n/.test(cmd), '修复后工作区仍是 CRLF');
+  });
 });
 
 test('payload-policy rejects _tmp-* scripts, logs, backups, config.json, token.txt', () => {
