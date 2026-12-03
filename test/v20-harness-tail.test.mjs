@@ -1193,3 +1193,45 @@ test('17. 用户中止的回合：最后一次调用刚回来就被中止时，�
     rmDir(dir);
   }
 });
+
+// ─── 18. 提示词预览弹窗 ──────────────────────────────────────────────────────
+
+test('18. shell.html 提示词预览显示包尾：大小、分段、「不写入历史」说明；没有包尾时如实说明', async () => {
+  const { escapeHtml, formatNum } = await import('../src/web/shared/api.js');
+  const html = fs.readFileSync(new URL('../src/web/shell.html', import.meta.url), 'utf8');
+  const start = html.indexOf('async function showPromptPreview()');
+  assert.ok(start > 0, '找到预览函数');
+  const end = /\r?\n\}\r?\n/.exec(html.slice(start));
+  const src = html.slice(start, start + end.index + end[0].length);
+  // 把页面里的这段函数原样拿出来跑：apiGet / openModal 换成桩
+  let resp = null;
+  let modal = null;
+  const factory = new Function('S', 'apiGet', 'openModal', 'escapeHtml', 'formatNum', src + '\nreturn showPromptPreview;');
+  const show = factory({ sid: 's1' }, async () => resp, (title, body, copy) => { modal = { title, body, copy }; }, escapeHtml, formatNum);
+
+  const tailText = RUNTIME_TAIL_OPEN + '\n' + RUNTIME_TAIL_PREAMBLE + '\n\n===== 本轮时空与运行态 =====\n现在：10:00\n' + RUNTIME_TAIL_CLOSE;
+  resp = {
+    ok: true, sessionId: 's1', chars: 3, head: 'SYS',
+    runtimeTail: { chars: 1500, sections: ['runtime-state', 'hmm-chain'], step: 3, at: '2026-12-03T02:00:00.000Z', head: tailText, note: '包尾：只随那一次请求发出，不写入历史，下一次请求重新生成' },
+  };
+  await show();
+  assert.match(modal.body, /包尾（运行时附注）/);
+  assert.match(modal.body, /大小：<strong>1,500<\/strong> 字符/);
+  assert.match(modal.body, /<code>runtime-state<\/code> <code>hmm-chain<\/code>/);
+  assert.match(modal.body, /第 3 步/);
+  assert.match(modal.body, /不写入历史/);
+  assert.match(modal.body, /安全预览前 1,200 字符/);
+  assert.ok(modal.body.includes(escapeHtml(tailText)), '包尾内容转义后显示');
+  assert.equal(modal.body.includes(RUNTIME_TAIL_OPEN), false, '不把包尾原文当 HTML 插进页面');
+  assert.equal(modal.copy, 'SYS\n\n' + tailText, '复制全文 = system + 包尾');
+
+  resp = { ok: true, sessionId: 's1', chars: 3, head: 'SYS', runtimeTail: { chars: 0, sections: [], step: 1, at: '2026-12-03T02:00:00.000Z', head: '', note: '包尾：只随那一次请求发出，不写入历史，下一次请求重新生成' } };
+  await show();
+  assert.match(modal.body, /最近一次请求没有临时注入/);
+  assert.equal(modal.copy, 'SYS');
+
+  resp = { ok: true, sessionId: 's1', chars: 3, head: 'SYS', runtimeTail: null };
+  await show();
+  assert.match(modal.body, /还没发过请求/);
+  assert.match(modal.body, /不写入历史/);
+});
