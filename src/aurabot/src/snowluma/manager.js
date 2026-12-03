@@ -187,7 +187,8 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     const headers = { 'content-type': 'application/json' }
     if (auth) {
       const t = await login()
-      headers['x-snowluma-token'] = t
+      // SnowLuma 1.14+ 服务端仅认标准 Authorization: Bearer <token>（原 x-snowluma-token 会稳定返回 401）
+      headers['authorization'] = `Bearer ${t}`
     }
     const r = await fetch(base() + path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(20000) })
     const j = await r.json().catch(() => ({}))
@@ -322,18 +323,53 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
 
   async function processes() {
     const j = await api('/api/processes')
-    return (j.list || []).map((p) => ({
-      pid: p.pid,
-      name: p.name,
-      injected: Boolean(p.injected),
-      connected: Boolean(p.connected),
-      loggedIn: Boolean(p.loggedIn),
-      status: p.status,
-      error: p.error || '',
-      uin: String(p.account?.uin ?? p.uin ?? ''),
-      nickname: p.account?.nickname || '',
-      isBot: String(p.account?.uin ?? p.uin ?? '') === String(getConfig().botQQ),
-    }))
+    const enriched = await enrichProcessUins(j.list || [])
+    const bot = String(getConfig().botQQ || '').trim()
+    return enriched.map((p) => {
+      const rawUin = String(p.account?.uin ?? p.uin ?? '').trim()
+      const cleanUin = rawUin === '0' ? '' : rawUin
+      return {
+        pid: p.pid,
+        name: p.name,
+        injected: Boolean(p.injected),
+        connected: Boolean(p.connected),
+        loggedIn: Boolean(p.loggedIn),
+        status: p.status,
+        error: p.error || '',
+        uin: cleanUin,
+        nickname: p.account?.nickname || '',
+        isBot: Boolean(cleanUin && bot && cleanUin === bot),
+      }
+    })
+  }
+
+  /** 对未注入且缺少 uin 的 QQ 进程调只读免注入探针补齐账号信息（双开 QQ 精准区分机器人号与主号）。 */
+  async function enrichProcessUins(list) {
+    const out = []
+    for (const p of list || []) {
+      const item = p && typeof p === 'object' ? { ...p } : p
+      const existingUin = String(item?.account?.uin ?? item?.uin ?? '').trim()
+      if (item && item.pid && (!existingUin || existingUin === '0')) {
+        try {
+          const pr = await api(`/api/processes/${item.pid}/probe-login`)
+          // SnowLuma 1.14+ /api/processes/:pid/probe-login 返回 { info: { port, uin, nickName, identityKnown } }
+          const info = (pr && typeof pr.info === 'object' && pr.info) ? pr.info : pr
+          const probedUin = String(info?.uin ?? info?.account?.uin ?? '').trim()
+          if (probedUin && probedUin !== '0') {
+            item.uin = probedUin
+            item.account = {
+              ...(item.account && typeof item.account === 'object' ? item.account : {}),
+              uin: probedUin,
+              nickname: String(info?.nickName ?? info?.nickname ?? item.account?.nickname ?? ''),
+            }
+          }
+        } catch {
+          // 单个进程探针失败不阻断列表，交由 pickBotProcess 走 fail-closed 安全判据
+        }
+      }
+      out.push(item)
+    }
+    return out
   }
 
   /** 只给机器人号注入；别的号（主人的主号）碰都不碰。 */
@@ -342,7 +378,7 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     let list
     try {
       const j = await api('/api/processes')
-      list = j.list || []
+      list = await enrichProcessUins(j.list || [])
     } catch (error) {
       lastAttach = { at: Date.now(), ok: false, message: error.message }
       return lastAttach
@@ -476,10 +512,11 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
     return resetPassword(pw)
   }
 
-  /** 插件能不能登录控制台（密码对不对）。 */
+  /** 插件能不能登录控制台并真实访问受保护接口（杜绝仅 /api/login 成功的假绿）。 */
   async function canLogin() {
     try {
       await login()
+      await api('/api/agreements')
       return { ok: true }
     } catch (error) {
       return { ok: false, message: error.message, code: error.code || '' }

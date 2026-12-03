@@ -51,6 +51,12 @@ import { ECHO_PTR_NAMESPACES, ECHO_SUMMARY_PTR_PREFIX } from './schema.mjs';
 import { buildQueryPlan, containsNeedle } from './search.mjs';
 import { makePtr } from './ptr.mjs';
 import { fail, CODES } from './errors.mjs';
+import {
+  listArchiveShards,
+  queryWithArchives,
+  resolveColdPtr,
+  resolveLibraryDirFromMetaDb,
+} from './archive-shard.mjs';
 
 export const ECHO_SURFACES = Object.freeze(['words', 'summaries', 'both']);
 export const ECHO_SEARCH_LIMIT_MAX = 500;
@@ -298,12 +304,26 @@ function allTermsMatch(rawText, needles) {
   return true;
 }
 
+function prepareFtsKeyStmt(db, spec) {
+  try {
+    return db.prepare(spec.ftsSql + ' order by ' + spec.ftsOrder + ' limit ? offset ?');
+  } catch (err) {
+    // 兼容极简 External-Content FTS5（仅保留 rowid + search_text 列）
+    if (spec.surface === 'words' && /no such column/i.test(String((err && err.message) || err))) {
+      return db.prepare(
+        'select f.rowid as rid, bm25(echo_words_fts) as score from echo_words_fts f where echo_words_fts match ? order by score, f.rowid limit ? offset ?',
+      );
+    }
+    throw err;
+  }
+}
+
 function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
   const flt = filterSql(spec.alias, filters);
   const tail = flt.sql === '' ? '' : ' ' + flt.sql;
   if (plans.fts) {
     // 第一级：FTS 层排序取键 —— 只碰倒排索引，**不物化正文**。
-    const keyStmt = db.prepare(spec.ftsSql + ' order by ' + spec.ftsOrder + ' limit ? offset ?');
+    const keyStmt = prepareFtsKeyStmt(db, spec);
     let offset = 0;
     for (;;) {
       const keys = keyStmt.all.apply(keyStmt, [plans.expression, ECHO_SEARCH_BATCH, offset]);
@@ -397,7 +417,41 @@ export function searchEchoSurface(db, surface, terms, options) {
     results: [],
   };
   if (norm.length === 0) { out.exhausted = true; return out; }
-  return scanSurface(db, spec, plans, needles, filters, limit, out, ctx);
+  scanSurface(db, spec, plans, needles, filters, limit, out, ctx);
+
+  // ── v2.0.0 四域分层向后兼容：存在只读季度冷归档分片时透明冷回退 ─────────
+  if (spec.surface === 'words' && o.includeCold !== false) {
+    const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(db);
+    if (libraryDir) {
+      const shards = listArchiveShards(libraryDir);
+      if (shards.length > 0 && (out.results.length < limit || o.forceCold === true)) {
+        const coldQuery = queryWithArchives({
+          metaDb: db,
+          libraryDir,
+          terms: norm,
+          limit,
+          includeCold: true,
+          forceCold: o.forceCold === true,
+          includeNonDialogue: filters.includeNonDialogue,
+          sources: filters.sources,
+          since: filters.since,
+          until: filters.until,
+        });
+        const seen = new Set(out.results.map(function (r) { return r.echoSourceId + '|' + r.wordOrd; }));
+        for (const hit of coldQuery.results) {
+          if (hit.tier !== 'cold') continue;
+          const k = hit.echoSourceId + '|' + hit.wordOrd;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.results.push(hit);
+          if (out.results.length >= limit) break;
+        }
+        out.coldShardsScanned = coldQuery.shardsScanned;
+        out.coldHits = coldQuery.coldHits;
+      }
+    }
+  }
+  return out;
 }
 
 // 公共入口：surface = words | summaries | both。
@@ -406,7 +460,16 @@ export function searchEchoSurface(db, surface, terms, options) {
 export function searchEcho(db, options) {
   const o = options || {};
   const surface = o.surface === undefined || o.surface === null ? 'both' : String(o.surface);
-  const opts = { limit: o.limit, sources: o.sources, since: o.since, until: o.until, includeNonDialogue: o.includeNonDialogue };
+  const opts = {
+    limit: o.limit,
+    sources: o.sources,
+    since: o.since,
+    until: o.until,
+    includeNonDialogue: o.includeNonDialogue,
+    includeCold: o.includeCold,
+    forceCold: o.forceCold,
+    libraryDir: o.libraryDir,
+  };
   if (surface === 'both') {
     const snapshotId = 'echo-both:' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
     db.exec('SAVEPOINT echo_search_both');
@@ -437,8 +500,26 @@ export function searchEcho(db, options) {
 // ── 指针 ────────────────────────────────────────────────────────────────────
 // 语义**全部**照 resolveEchoPtr：零行 = NOT_FOUND；一行 = 那一行；多行 = AMBIGUOUS
 // （带显式候选路径），绝不按 mtime 挑一个；idx: 只开摘要，srcSeqs 按源顺序（不排序、不去重）。
-export function openEchoPtr(db, ptr) {
-  const resolved = resolveEchoPtr(db, ptr);
+// v2.0.0：热库未命中且目录存在季度冷分片时透明回取冷分片原文（100% 永不遗忘）。
+export function openEchoPtr(db, ptr, options) {
+  const o = options || {};
+  let resolved;
+  try {
+    resolved = resolveEchoPtr(db, ptr);
+  } catch (err) {
+    if (err && err.code === 'ECHO_PTR_NOT_FOUND' && o.includeCold !== false) {
+      const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(db);
+      if (libraryDir) {
+        const cold = resolveColdPtr({ libraryDir, ptr, echoSourceId: o.echoSourceId || null });
+        if (cold && cold.kind === 'word') {
+          return Object.assign({ ok: true }, cold, {
+            note: 'log: / v4log: 指向帧流的一条词行（来自只读季度冷归档分片）；两个命名空间永不互相解析',
+          });
+        }
+      }
+    }
+    throw err;
+  }
   return Object.assign({ ok: true }, resolved, {
     // ★ 这句话是给调用方看的边界：idx: 不是帧门牌，永远不会被当成 log: 打开。
     note: resolved.kind === 'summary'
@@ -448,7 +529,8 @@ export function openEchoPtr(db, ptr) {
 }
 
 // ── 统计（诊断面：**不闸**，把问题报出来）──────────────────────────────────
-export function echoStatsFor(db) {
+export function echoStatsFor(db, options) {
+  const o = options || {};
   const index = echoIndexInfoFor(db);
   const integrity = verifyEchoIntegrity(db);
   const sources = listEchoSources(db).map(function (s) {
@@ -471,7 +553,7 @@ export function echoStatsFor(db) {
   });
   const frames = Number(db.prepare('select count(*) as n from frame_index').get().n);
   const idxInFrames = Number(db.prepare("select count(*) as n from frame_index where ptr like 'idx:%'").get().n);
-  return {
+  const out = {
     ok: index.aligned === true && integrity.ok === true,
     index: { words: index.words, summaries: index.summaries, aligned: index.aligned, sources: index.sources },
     integrity: { ok: integrity.ok, problems: integrity.problems, orphanFts: integrity.orphanFts },
@@ -483,6 +565,29 @@ export function echoStatsFor(db) {
     },
     ptrNamespaces: ECHO_PTR_NAMESPACES.concat([ECHO_SUMMARY_PTR_PREFIX]),
   };
+  const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(db);
+  if (libraryDir) {
+    const shards = listArchiveShards(libraryDir);
+    if (shards.length > 0) {
+      out.archives = {
+        shardCount: shards.length,
+        totalWords: shards.reduce(function (a, s) { return a + (s.manifest ? s.manifest.wordsCount : 0); }, 0),
+        totalFrames: shards.reduce(function (a, s) { return a + (s.manifest ? s.manifest.framesCount : 0); }, 0),
+        shards: shards.map(function (s) {
+          return {
+            quarter: s.quarter,
+            shardId: s.shardId,
+            bytes: s.bytes,
+            wordsCount: s.manifest ? s.manifest.wordsCount : 0,
+            framesCount: s.manifest ? s.manifest.framesCount : 0,
+            minT: s.manifest ? s.manifest.minT : null,
+            maxT: s.manifest ? s.manifest.maxT : null,
+          };
+        }),
+      };
+    }
+  }
+  return out;
 }
 
 export { EchoImportRefusal, ECHO_PTR_NAMESPACES, ECHO_SUMMARY_PTR_PREFIX };

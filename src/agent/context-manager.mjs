@@ -31,6 +31,10 @@ export const SIX_SLOT_ORDER = Object.freeze([
 export const SUMMARY_FRAME_TYPE = FRAME.SUMMARY || 'summary';
 
 export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
+  prefixCacheMode: 'sticky-epoch',
+  stickyMaxToolChars: 32000,
+  stickyHeadChars: 16000,
+  stickyTailChars: 8000,
   keepRawTail: 6,
   foldToolChars: 2400,
   foldHeadChars: 600,
@@ -51,6 +55,272 @@ function clamp(n, lo, hi) {
 
 function sha1Short(text) {
   return crypto.createHash('sha1').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+function sha256Hex(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function compareLex(a, b) {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa < sb ? -1 : (sa > sb ? 1 : 0);
+}
+
+/**
+ * 递归规范化任意 JSON 值：对象所有 key 按严格字典序排列，数组保持元素顺序。
+ * 保证同一逻辑结构跨轮、跨重启、跨进程 JSON.stringify 100% 逐字节一致。
+ */
+export function canonicalizeJsonValue(val) {
+  if (val === null || val === undefined) return val;
+  if (typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map((item) => canonicalizeJsonValue(item));
+  }
+  const keys = Object.keys(val).sort(compareLex);
+  const out = {};
+  for (const k of keys) {
+    const v = val[k];
+    if (v === undefined) continue;
+    out[k] = canonicalizeJsonValue(v);
+  }
+  return out;
+}
+
+/**
+ * 规范化工具定义数组：按工具名字典序排列，并递归按字母序规范化 JSON schema 全部 key。
+ * 根除工具注册顺序或对象键插入顺序漂移导致的 KV Cache 前缀失配。
+ */
+export function canonicalizeTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  const normalized = [];
+  for (const t of tools) {
+    if (!t || typeof t !== 'object') continue;
+    const name = String((t.function && t.function.name) || t.name || '');
+    normalized.push({ name, spec: canonicalizeJsonValue(t) });
+  }
+  normalized.sort((a, b) => compareLex(a.name, b.name));
+  return normalized.map((x) => x.spec);
+}
+
+/**
+ * Sticky Append-Only Epoch 单帧确定性门牌截断（纯内存投影，不改磁盘）。
+ * 仅依据该帧自身字符数（默认 > 32000）做一次性确定性截断，绝不依赖距尾位置，
+ * 因此该帧从首次投影到下次检查点 epoch 切换前 100% 逐字节不变！
+ */
+export function capGiantToolResultFrame(frame, opts = {}) {
+  if (!frame || frame.type !== FRAME.TOOL_RESULT) return { frame, capped: false, savedChars: 0, ptr: null };
+  const raw = String(frame.content ?? '');
+  const maxChars = Number.isFinite(Number(opts.stickyMaxToolChars))
+    ? Math.max(1000, Math.floor(Number(opts.stickyMaxToolChars)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars;
+  if (raw.length <= maxChars) return { frame, capped: false, savedChars: 0, ptr: null };
+
+  const headChars = Number.isFinite(Number(opts.stickyHeadChars))
+    ? Math.max(200, Math.floor(Number(opts.stickyHeadChars)))
+    : Math.min(DEFAULT_CONTEXT_MANAGER_OPTS.stickyHeadChars, Math.floor(maxChars * 0.55));
+  const tailChars = Number.isFinite(Number(opts.stickyTailChars))
+    ? Math.max(120, Math.floor(Number(opts.stickyTailChars)))
+    : Math.min(DEFAULT_CONTEXT_MANAGER_OPTS.stickyTailChars, Math.floor(maxChars * 0.25));
+  if (raw.length <= headChars + tailChars + 96) return { frame, capped: false, savedChars: 0, ptr: null };
+
+  const sessionId = String(opts.sessionId || 'unknown');
+  const seqPart = frame.seq == null ? '?' : String(frame.seq);
+  const ptr = `v4log:${sessionId}#seq=${seqPart}`;
+  const omitted = raw.length - headChars - tailChars;
+  const head = raw.slice(0, headChars);
+  const tail = raw.slice(raw.length - tailChars);
+  const cappedText = [
+    head,
+    '',
+    `[... 超巨型工具输出已做确定性门牌截断（原文 ${raw.length} 字符，省略中间 ${omitted} 字符）· 门牌 ${ptr} ...]`,
+    `> 原文 100% 保留在磁盘会话帧中，如需精确回取请调用 soul_frame / soul_query 读取 ${ptr}`,
+    '',
+    tail,
+  ].join('\n');
+
+  return {
+    frame: {
+      ...frame,
+      content: cappedText,
+      __stickyCapped: true,
+      __origChars: raw.length,
+      __ptr: ptr,
+    },
+    capped: true,
+    savedChars: Math.max(0, raw.length - cappedText.length),
+    ptr,
+  };
+}
+
+/**
+ * Sticky-Epoch 投影：遍历活跃窗口帧，绝不滑动改写历史帧，仅对单帧超巨型 TOOL_RESULT 做确定性门牌截断。
+ */
+export function projectStickyToolResultFrames(frames, opts = {}) {
+  const list = Array.isArray(frames) ? frames : [];
+  let foldedCount = 0;
+  let savedChars = 0;
+  const foldedPtrs = [];
+  const out = list.map((f) => {
+    const r = capGiantToolResultFrame(f, opts);
+    if (r.capped) {
+      foldedCount += 1;
+      savedChars += r.savedChars;
+      if (r.ptr) foldedPtrs.push(r.ptr);
+    }
+    return r.frame;
+  });
+  return {
+    frames: out,
+    foldedCount,
+    savedChars,
+    savedTokens: Math.ceil(savedChars / 2.2),
+    foldedPtrs,
+  };
+}
+
+/**
+ * 计算本次模型请求的前缀 SHA-256 指纹链（覆盖规范化 tools[] 与逐条 messages[]）。
+ */
+export function computePrefixFingerprint(messages, tools = []) {
+  const canonicalTools = canonicalizeTools(tools);
+  const toolsJson = JSON.stringify(canonicalTools);
+  const toolsHash = sha256Hex(toolsJson);
+  const toolsTokens = canonicalTools.length ? estimateTokens(toolsJson) : 0;
+
+  const list = Array.isArray(messages) ? messages : [];
+  const entries = [];
+  let prevCumHash = toolsHash;
+  let cumTokens = toolsTokens;
+  let msgTokensTotal = 0;
+
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    const canon = canonicalizeJsonValue(m || {});
+    const rawJson = JSON.stringify(canon);
+    const msgHash = sha256Hex(rawJson);
+    const cumulativeHash = sha256Hex(prevCumHash + '\0' + msgHash);
+    const tokens = estimateMessageTokens(m);
+    msgTokensTotal += tokens;
+    cumTokens += tokens;
+    entries.push({
+      index: i,
+      role: String((m && m.role) || ''),
+      msgHash,
+      cumulativeHash,
+      tokens,
+      cumulativeTokens: cumTokens,
+    });
+    prevCumHash = cumulativeHash;
+  }
+
+  return {
+    version: 1,
+    toolsHash,
+    toolsTokens,
+    toolsCount: canonicalTools.length,
+    systemHash: entries[0] && entries[0].role === 'system' ? entries[0].msgHash : null,
+    systemTokens: entries[0] && entries[0].role === 'system' ? entries[0].tokens : 0,
+    messageCount: entries.length,
+    totalMessageTokens: msgTokensTotal,
+    totalTokens: toolsTokens + msgTokensTotal,
+    fullHash: prevCumHash,
+    entries,
+  };
+}
+
+/**
+ * 对比前后两次请求的前缀指纹，精确量化逐字节匹配的前缀 token 数、命中比例与破坏原因。
+ */
+export function analyzePrefixCacheStability(prevFp, currFp) {
+  const curr = currFp || computePrefixFingerprint([], []);
+  if (!prevFp || !Array.isArray(prevFp.entries)) {
+    return {
+      isFirstRequest: true,
+      prefixStable: true,
+      prefixMatchTokens: 0,
+      prevTotalTokens: 0,
+      currTotalTokens: curr.totalTokens,
+      prefixMatchRatio: 0,
+      currPrefixRatio: 0,
+      matchedMessages: 0,
+      prevMessageCount: 0,
+      currMessageCount: curr.messageCount,
+      breakAtIndex: -1,
+      breakReason: 'first_request',
+    };
+  }
+
+  if (prevFp.toolsHash !== curr.toolsHash) {
+    return {
+      isFirstRequest: false,
+      prefixStable: false,
+      prefixMatchTokens: 0,
+      prevTotalTokens: prevFp.totalTokens,
+      currTotalTokens: curr.totalTokens,
+      prefixMatchRatio: 0,
+      currPrefixRatio: 0,
+      matchedMessages: 0,
+      prevMessageCount: prevFp.messageCount,
+      currMessageCount: curr.messageCount,
+      breakAtIndex: -1,
+      breakReason: 'tools_changed',
+    };
+  }
+
+  let matchedMessages = 0;
+  let prefixMatchTokens = curr.toolsTokens;
+  const minLen = Math.min(prevFp.entries.length, curr.entries.length);
+  let breakAtIndex = -1;
+  let breakReason = null;
+
+  for (let i = 0; i < minLen; i++) {
+    const pe = prevFp.entries[i];
+    const ce = curr.entries[i];
+    if (pe.msgHash === ce.msgHash && pe.cumulativeHash === ce.cumulativeHash) {
+      matchedMessages += 1;
+      prefixMatchTokens += ce.tokens;
+    } else {
+      breakAtIndex = i;
+      if (i === 0 && (pe.role === 'system' || ce.role === 'system')) {
+        breakReason = 'system_prompt_changed';
+      } else if (pe.role === 'tool' || ce.role === 'tool') {
+        breakReason = 'history_tool_result_mutated';
+      } else if (pe.role === 'user' || ce.role === 'user') {
+        breakReason = 'history_user_mutated';
+      } else {
+        breakReason = 'history_message_mutated';
+      }
+      break;
+    }
+  }
+
+  let prefixStable = breakAtIndex === -1;
+  if (prefixStable && curr.entries.length < prevFp.entries.length) {
+    prefixStable = false;
+    breakAtIndex = curr.entries.length;
+    breakReason = 'history_truncated_or_compacted';
+  }
+
+  const prevTotal = prevFp.totalTokens || 0;
+  const currTotal = curr.totalTokens || 0;
+  const prefixMatchRatio = prevTotal > 0 ? Math.min(1, Number((prefixMatchTokens / prevTotal).toFixed(6))) : 0;
+  const currPrefixRatio = currTotal > 0 ? Math.min(1, Number((prefixMatchTokens / currTotal).toFixed(6))) : 0;
+
+  return {
+    isFirstRequest: false,
+    prefixStable,
+    prefixMatchTokens,
+    prevTotalTokens: prevTotal,
+    currTotalTokens: currTotal,
+    prefixMatchRatio,
+    currPrefixRatio,
+    matchedMessages,
+    prevMessageCount: prevFp.messageCount,
+    currMessageCount: curr.messageCount,
+    breakAtIndex,
+    breakReason,
+  };
 }
 
 /** 估算消息数组的总 token 数（保守偏高，兼容字符串与多模态数组）。 */
@@ -583,16 +853,23 @@ function pushMergedUserMessage(msgs, text, images = null) {
   }
 }
 
-/** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
-export function framesToDialogMessages(frames, { latestImages = null } = {}) {
+/** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
+export function framesToDialogWithMeta(frames, { latestImages = null, anchorUserSeq = null } = {}) {
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
+  let anchorUserIndex = -1;
+  const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
+
   for (const f of list) {
     if (!f) continue;
     switch (f.type) {
-      case FRAME.USER:
+      case FRAME.USER: {
         pushMergedUserMessage(msgs, f.text || '');
+        if (targetSeq !== null && Number(f.seq) === targetSeq) {
+          anchorUserIndex = msgs.length - 1;
+        }
         break;
+      }
       case FRAME.ASSISTANT:
         msgs.push({ role: 'assistant', content: f.text || '' });
         break;
@@ -603,10 +880,11 @@ export function framesToDialogMessages(frames, { latestImages = null } = {}) {
         msgs.push({ role: 'system', content: String(f.text || '') });
         break;
       case FRAME.TOOL_CALL: {
+        const canonArgs = canonicalizeJsonValue(f.args || {});
         const tc = {
           id: f.callId,
           type: 'function',
-          function: { name: f.name, arguments: JSON.stringify(f.args || {}) },
+          function: { name: f.name, arguments: JSON.stringify(canonArgs) },
         };
         const prev = msgs.length ? msgs[msgs.length - 1] : null;
         if (prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls) && !prev.content) {
@@ -625,60 +903,111 @@ export function framesToDialogMessages(frames, { latestImages = null } = {}) {
   }
 
   if (Array.isArray(latestImages) && latestImages.length && msgs.length) {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i].role === 'user') {
-        if (typeof msgs[i].content === 'string') {
-          msgs[i] = { ...msgs[i], content: [{ type: 'text', text: msgs[i].content }, ...latestImages] };
-        } else if (Array.isArray(msgs[i].content)) {
-          msgs[i] = { ...msgs[i], content: [...msgs[i].content, ...latestImages] };
-        }
-        break;
+    let imgIdx = (anchorUserIndex >= 0 && msgs[anchorUserIndex] && msgs[anchorUserIndex].role === 'user')
+      ? anchorUserIndex
+      : -1;
+    if (imgIdx < 0) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') { imgIdx = i; break; }
+      }
+    }
+    if (imgIdx >= 0) {
+      if (typeof msgs[imgIdx].content === 'string') {
+        msgs[imgIdx] = { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] };
+      } else if (Array.isArray(msgs[imgIdx].content)) {
+        msgs[imgIdx] = { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] };
       }
     }
   }
-  return msgs;
+
+  return { messages: msgs, anchorUserIndex };
 }
 
-/** 将 Slot ⑤ material 并入最后一条 user 消息（或当尾部是 tool/assistant 时追加为唯一尾 user）。 */
-function mergeMaterialIntoTail(messages, materialText, explicitInput = null, explicitInputImages = null) {
+/** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
+export function framesToDialogMessages(frames, { latestImages = null } = {}) {
+  return framesToDialogWithMeta(frames, { latestImages }).messages;
+}
+
+function attachBlocksToUserMessage(msg, matBlock, tailBlock) {
+  if (!msg || (!matBlock && !tailBlock)) return msg;
+  const combineText = (orig) => {
+    const base = String(orig || '');
+    const parts = [];
+    if (matBlock) parts.push(matBlock);
+    if (base) parts.push(base);
+    if (tailBlock) parts.push(tailBlock);
+    return parts.join('\n\n');
+  };
+  if (typeof msg.content === 'string') {
+    return { ...msg, content: combineText(msg.content) };
+  }
+  if (Array.isArray(msg.content)) {
+    const blocks = msg.content.slice();
+    const idx = blocks.findIndex((b) => b && b.type === 'text');
+    if (idx >= 0) {
+      blocks[idx] = { ...blocks[idx], text: combineText(blocks[idx].text) };
+    } else {
+      blocks.unshift({ type: 'text', text: combineText('') });
+    }
+    return { ...msg, content: blocks };
+  }
+  return msg;
+}
+
+/**
+ * 将 Slot ⑤ material 与瞬态 ephemeralTail 并入目标 user 消息：
+ * - 有显式 input 时：拼成 [matBlock, input, tailBlock] 并追加为唯一尾 user；
+ * - 无显式 input 且给出稳定 anchorUserIndex（单轮多步工具循环中锚定本轮起始 user）时：
+ *   稳定附着在该锚点 user 上，保证单轮多步调用从头到尾 100% 逐字节 append-only，不破坏 KV Cache；
+ * - 否则若尾部是 user 则并入尾 user，若尾部是 tool/assistant 则追加唯一尾 user（绝不改写旧历史）。
+ */
+function mergeMaterialIntoTail(
+  messages,
+  materialText,
+  explicitInput = null,
+  explicitInputImages = null,
+  { ephemeralTail = '', anchorUserIndex = -1 } = {}
+) {
   const out = messages.map((m) => (m ? { ...m } : m)).filter(Boolean);
   const mat = String(materialText || '').trim();
+  const tail = String(ephemeralTail || '').trim();
   const hasExplicitInput = explicitInput !== null && explicitInput !== undefined;
 
+  const matBlock = mat ? `【本轮背景素材】\n${mat}\n【本轮背景素材结束】` : '';
+  const tailBlock = tail ? `【本轮时空与运行态】\n${tail}\n【本轮时空与运行态结束】` : '';
+
   if (hasExplicitInput) {
-    const body = mat
-      ? `【本轮背景素材】\n${mat}\n【本轮背景素材结束】\n\n${String(explicitInput)}`
-      : String(explicitInput);
-    pushMergedUserMessage(out, body, explicitInputImages);
+    const parts = [];
+    if (matBlock) parts.push(matBlock);
+    parts.push(String(explicitInput));
+    if (tailBlock) parts.push(tailBlock);
+    pushMergedUserMessage(out, parts.join('\n\n'), explicitInputImages);
     return out;
   }
 
-  if (!mat) return out;
+  if (!matBlock && !tailBlock) return out;
 
-  const matBlock = `【本轮背景素材】\n${mat}\n【本轮背景素材结束】`;
+  // 单轮多步工具调用循环锚定模式：始终附着在当前轮起始的同一条 user 消息，整轮 100% 逐字节冻结！
+  if (
+    Number.isInteger(anchorUserIndex)
+    && anchorUserIndex >= 0
+    && anchorUserIndex < out.length
+    && out[anchorUserIndex]
+    && out[anchorUserIndex].role === 'user'
+  ) {
+    out[anchorUserIndex] = attachBlocksToUserMessage(out[anchorUserIndex], matBlock, tailBlock);
+    return out;
+  }
+
   const last = out.length ? out[out.length - 1] : null;
   if (last && last.role === 'user') {
-    if (typeof last.content === 'string') {
-      last.content = last.content ? `${matBlock}\n\n${last.content}` : matBlock;
-    } else if (Array.isArray(last.content)) {
-      const blocks = last.content.slice();
-      const idx = blocks.findIndex((b) => b && b.type === 'text');
-      if (idx >= 0) {
-        blocks[idx] = {
-          ...blocks[idx],
-          text: blocks[idx].text ? `${matBlock}\n\n${blocks[idx].text}` : matBlock,
-        };
-      } else {
-        blocks.unshift({ type: 'text', text: matBlock });
-      }
-      last.content = blocks;
-    }
+    out[out.length - 1] = attachBlocksToUserMessage(last, matBlock, tailBlock);
     return out;
   }
 
-  // 尾部是 tool 或 assistant 时（例如多步工具调用中间步），不改写历史旧 user（保护前缀缓存），
-  // 也不可能产生连续两条 user，因此在尾部作为单条 user 附入本轮素材。
-  out.push({ role: 'user', content: matBlock });
+  // 尾部是 tool 或 assistant 且未提供稳定锚点时，不改写历史旧 user，在尾部追加唯一 user。
+  const combined = [matBlock, tailBlock].filter(Boolean).join('\n\n');
+  out.push({ role: 'user', content: combined });
   return out;
 }
 
@@ -705,7 +1034,7 @@ function groupHistoryIntoTurns(historyMessages) {
  *   ② manual   （永不剪裁）
  *   ③ index    （慢变常驻，永不剪裁）
  *   ④ history  （只追加；超预算时在砍完素材后按整轮从最老裁剪，保留 minHistoryTurns）
- *   ⑤ material （超预算最先按 priority 降序裁剪；并入最后一条 user，绝不产生连续两条 user）
+ *   ⑤ material （超预算最先按 priority 降序裁剪；并入最后一条 user / 本轮锚点 user，绝不产生连续两条 user）
  *   ⑥ input    （永不剪裁）
  */
 export function assembleSixSlotMessages({
@@ -715,6 +1044,8 @@ export function assembleSixSlotMessages({
   historyMessages = [],
   material = '',
   materialItems = [],
+  ephemeralTail = '',
+  anchorUserIndex = -1,
   input = null,
   inputImages = null,
   ephemeralSystemAlerts = '',
@@ -725,8 +1056,9 @@ export function assembleSixSlotMessages({
   const s2 = String(manual || '').trim();
   const s3 = String(index || '').trim();
   const alerts = String(ephemeralSystemAlerts || '').trim();
+  const tailText = String(ephemeralTail || '').trim();
 
-  // Slot ① → ② → ③ 固定顺序拼装 system 消息（按变化频率升序，保护前缀缓存）
+  // Slot ① → ② → ③ 固定顺序拼装 system 消息（按变化频率升序，严禁混入动态时钟/水位，保护前缀缓存）
   const stableSystemParts = [s1, s2, s3].filter(Boolean);
   const stableSystemContent = stableSystemParts.join('\n\n');
   const fullSystemContent = alerts
@@ -763,6 +1095,7 @@ export function assembleSixSlotMessages({
 
   let keptMaterials = normalizedItems.slice();
   let keptHistory = Array.isArray(historyMessages) ? historyMessages.slice() : [];
+  let keptTail = tailText;
   const droppedMaterials = [];
   let droppedHistoryMessages = 0;
 
@@ -773,7 +1106,13 @@ export function assembleSixSlotMessages({
 
   const buildCurrent = () => {
     const matStr = keptMaterials.map((x) => x.text).join('\n\n');
-    const dialog = mergeMaterialIntoTail(keptHistory, matStr, input, inputImages);
+    const effAnchor = (Number.isInteger(anchorUserIndex) && anchorUserIndex >= 0)
+      ? anchorUserIndex - droppedHistoryMessages
+      : -1;
+    const dialog = mergeMaterialIntoTail(keptHistory, matStr, input, inputImages, {
+      ephemeralTail: keptTail,
+      anchorUserIndex: effAnchor,
+    });
     return [systemMsg, ...dialog];
   };
 
@@ -792,6 +1131,13 @@ export function assembleSixSlotMessages({
     }
     const [removed] = keptMaterials.splice(dropIdx, 1);
     droppedMaterials.push(removed.id);
+    assembled = buildCurrent();
+    totalTokens = estimateContextTokens(assembled);
+  }
+
+  if (totalTokens > budget && keptTail) {
+    keptTail = '';
+    droppedMaterials.push('ephemeralTail');
     assembled = buildCurrent();
     totalTokens = estimateContextTokens(assembled);
   }
@@ -817,13 +1163,42 @@ export function assembleSixSlotMessages({
     }
   }
 
-  const slotTokens = {
+  // 计算六槽位精确分布（无显式 input 时，从锚点/末条 user 分离出 Slot ⑥ input token，便于观测）
+  const rawHistoryTokens = keptHistory.reduce((acc, m) => acc + estimateMessageTokens(m), 0);
+  let inputTokens = input != null ? estimateTokens(String(input)) : 0;
+  let historyTokens = rawHistoryTokens;
+  if (input == null && keptHistory.length > 0) {
+    const effAnchor = (Number.isInteger(anchorUserIndex) && anchorUserIndex >= 0)
+      ? anchorUserIndex - droppedHistoryMessages
+      : -1;
+    let userIdx = (effAnchor >= 0 && effAnchor < keptHistory.length && keptHistory[effAnchor]?.role === 'user')
+      ? effAnchor
+      : -1;
+    if (userIdx < 0) {
+      for (let i = keptHistory.length - 1; i >= 0; i--) {
+        if (keptHistory[i] && keptHistory[i].role === 'user') { userIdx = i; break; }
+      }
+    }
+    if (userIdx >= 0) {
+      inputTokens = estimateMessageTokens(keptHistory[userIdx]);
+      historyTokens = Math.max(0, rawHistoryTokens - inputTokens);
+    }
+  }
+
+  const materialTokens = keptMaterials.reduce((acc, x) => acc + estimateTokens(x.text), 0)
+    + (keptTail ? estimateTokens(keptTail) : 0);
+
+  const sixSlotBreakdown = {
     persona: estimateTokens(s1),
     manual: estimateTokens(s2),
     index: estimateTokens(s3),
-    history: keptHistory.reduce((acc, m) => acc + estimateMessageTokens(m), 0),
-    material: keptMaterials.reduce((acc, x) => acc + estimateTokens(x.text), 0),
-    input: input != null ? estimateTokens(String(input)) : 0,
+    history: historyTokens,
+    material: materialTokens,
+    input: inputTokens,
+  };
+
+  const slotTokens = {
+    ...sixSlotBreakdown,
     total: totalTokens,
   };
 
@@ -831,6 +1206,7 @@ export function assembleSixSlotMessages({
     messages: assembled,
     slotOrder: SIX_SLOT_ORDER,
     slotTokens,
+    sixSlotBreakdown,
     totalTokens,
     budgetTokens: budget,
     watermarkRatio: budget > 0 ? totalTokens / budget : 0,
@@ -844,9 +1220,11 @@ export function assembleSixSlotMessages({
 /**
  * 一站式内嵌 Harness 上下文准备入口（供 AgentLoop 每步调用）：
  *   1. 读取最近窗口并从最新检查点 summary 起步；
- *   2. 对距尾超过 keepRawTail 且超长 > foldToolChars 的旧 TOOL_RESULT 做留门牌折卷（不改磁盘）；
- *   3. 按水位线（默认 0.72）自动触发 compactNativeSession 整段检查点压缩；
- *   4. 按板栗「星枢」六槽位顺序拼装最终 messages，保前缀缓存且不产生连续两条 user。
+ *   2. 默认启用 Sticky Append-Only Epoch（prefixCacheMode='sticky-epoch'）：
+ *      绝不滑动改写历史帧，仅对单帧超巨型 TOOL_RESULT（>32000 字）做确定性门牌截断，
+ *      只有达到 72% 水位触发整段检查点压缩时才切换新 epoch 一次性重建紧凑前缀；
+ *      （显式传 prefixCacheMode='sliding-fold' 时可回退旧滑动窗口折卷策略）
+ *   3. 按板栗「星枢」六槽位顺序拼装最终 messages，保前缀缓存且不产生连续两条 user。
  */
 export function prepareHarnessContext({
   store,
@@ -856,8 +1234,14 @@ export function prepareHarnessContext({
   index = '',
   material = '',
   materialItems = [],
+  ephemeralTail = '',
+  anchorUserSeq = null,
   latestImages = null,
   ephemeralSystemAlerts = '',
+  prefixCacheMode = DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode,
+  stickyMaxToolChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars,
+  stickyHeadChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyHeadChars,
+  stickyTailChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyTailChars,
   maxFrames = 160,
   maxTokens = DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens,
   keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
@@ -867,6 +1251,7 @@ export function prepareHarnessContext({
   compactRatio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
   autoCompact = true,
   readonly = false,
+  tools = null,
 } = {}) {
   const sid = String(sessionId || '');
   const fetchLimit = Math.max(60, Number(maxFrames) || 160);
@@ -876,36 +1261,46 @@ export function prepareHarnessContext({
     0.4,
     0.98
   );
+  const effectiveCacheMode = prefixCacheMode === 'sliding-fold' ? 'sliding-fold' : 'sticky-epoch';
 
   const loadAndProject = () => {
     const raw = (store && typeof store.recent === 'function')
       ? store.recent(sid, fetchLimit)
       : [];
     const win = selectActiveWindowFrames(raw);
-    const folded = foldOldToolResultFrames(win.frames, {
-      sessionId: sid,
-      keepRawTail,
-      foldToolChars,
-    });
-    const historyMessages = framesToDialogMessages(folded.frames, { latestImages });
+    const projected = effectiveCacheMode === 'sliding-fold'
+      ? foldOldToolResultFrames(win.frames, {
+          sessionId: sid,
+          keepRawTail,
+          foldToolChars,
+        })
+      : projectStickyToolResultFrames(win.frames, {
+          sessionId: sid,
+          stickyMaxToolChars,
+          stickyHeadChars,
+          stickyTailChars,
+        });
+    const dialogMeta = framesToDialogWithMeta(projected.frames, { latestImages, anchorUserSeq });
     const assembled = assembleSixSlotMessages({
       persona,
       manual,
       index,
-      historyMessages,
+      historyMessages: dialogMeta.messages,
       material,
       materialItems,
+      ephemeralTail,
+      anchorUserIndex: dialogMeta.anchorUserIndex,
       ephemeralSystemAlerts,
       maxTokens: budget,
       minHistoryTurns: 1,
     });
-    return { raw, win, folded, assembled };
+    return { raw, win, folded: projected, dialogMeta, assembled };
   };
 
   let pass = loadAndProject();
   let compacted = null;
 
-  // 水位线超限自动触发整段检查点压缩（不破坏原帧，只追加 summary + event）
+  // 水位线超限自动触发整段检查点压缩（切换新 epoch，不破坏原帧，只追加 summary + event）
   const activeCount = pass.win.frames.length;
   const tailKeep = Math.max(2, Math.floor(Number(keepTailFrames) || DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames));
   if (
@@ -930,11 +1325,18 @@ export function prepareHarnessContext({
     }
   }
 
+  const prefixFingerprint = Array.isArray(tools)
+    ? computePrefixFingerprint(pass.assembled.messages, tools)
+    : null;
+
   return {
     messages: pass.assembled.messages,
     frames: pass.folded.frames,
     checkpoint: pass.win.checkpoint,
+    epochCheckpointSeq: pass.win.checkpoint ? pass.win.checkpoint.seq : null,
     skippedBeforeCheckpoint: pass.win.skippedBeforeCheckpoint,
+    prefixCacheMode: effectiveCacheMode,
+    anchorUserIndex: pass.dialogMeta.anchorUserIndex,
     foldedTools: {
       count: pass.folded.foldedCount,
       savedChars: pass.folded.savedChars,
@@ -942,13 +1344,15 @@ export function prepareHarnessContext({
       ptrs: pass.folded.foldedPtrs,
     },
     compacted,
-    keptTokens: pass.assembled.slotTokens.history,
+    keptTokens: pass.assembled.slotTokens.history + pass.assembled.slotTokens.input,
     totalTokens: pass.assembled.totalTokens,
     budgetTokens: budget,
     watermarkRatio: pass.assembled.watermarkRatio,
     slotOrder: SIX_SLOT_ORDER,
     slotTokens: pass.assembled.slotTokens,
+    sixSlotBreakdown: pass.assembled.sixSlotBreakdown,
     systemPrefixHash: pass.assembled.systemPrefixHash,
+    ...(prefixFingerprint ? { prefixFingerprint } : {}),
     droppedMaterials: pass.assembled.droppedMaterials,
     droppedHistoryMessages: pass.assembled.droppedHistoryMessages,
   };

@@ -44,9 +44,10 @@ test('mount.mjs keeps Aurabot as a full built-in capability without addon split 
 
 test('mount.mjs passes outbox only through selectAurabotOutbox (never raw outbox)', () => {
   const m = mountSrc()
-  assert.ok(m.includes('const aurabotOutbox = selectAurabotOutbox(egressMode, outbox);'))
-  const services = m.match(/outbox:\s*([A-Za-z_$][\w$]*)/g) || []
-  assert.ok(services.length >= 2 && services.every((s) => /aurabotOutbox$/.test(s)), services.join(', '))
+  assert.match(m, /const resolveOutbox = \(\) => selectAurabotOutbox\(resolveEgressMode\(\), typeof getOutbox === 'function' \? getOutbox\(\) : outbox\);/)
+  const getters = m.match(/get outbox\(\) \{ return resolveOutbox\(\); \}/g) || []
+  assert.equal(getters.length, 2, 'bridge 与 native 两种 runtime 均必须经 resolveOutbox 动态获取受控出站口')
+  assert.doesNotMatch(m, /^\s*outbox,\s*$/m, 'mount.mjs services 不允许直接暴露裸 outbox')
 })
 
 test('disposeHalfMounted really disposes timers, effects, events and sessionController on failure', async () => {

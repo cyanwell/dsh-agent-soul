@@ -157,6 +157,10 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/ledger' || p.indexOf('/api/ledger/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/echo/hmm' || p.indexOf('/api/echo/hmm/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  if (p === '/api/echo/graph/enrich' && m !== 'GET' && m !== 'HEAD') return true;
+  if ((p === '/api/storage' || p.indexOf('/api/storage/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  // /api/ark/*（含 GET /api/ark/verify）统一纳入鉴权，防止无 token 探测本机目录
+  if (p === '/api/ark' || p.indexOf('/api/ark/') === 0) return true;
   return false;
 }
 

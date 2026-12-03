@@ -1,0 +1,817 @@
+use super::echo_panel::{
+    classify_star_node, compute_starmap_layout, hit_test_projected_stars, project_star_3d,
+    ProjectedStar, StarNodeClass,
+};
+use super::echo_doctor_panel::{summarize_deprecated_vectors, summarize_fts_health};
+use super::*;
+use crate::api::ApiHub;
+use crate::models::{
+    AvatarInfo, DiagnoseItem, DiaryEntry, DiaryState, EchoAuthoritySourceCounts,
+    EchoAuthoritySourceRow, EchoAuthoritySources, EchoDoctorCheck, GraphEdgeKindStat,
+    GraphEnrichTotals, GraphTopologyEdge, GraphTopologyNode, GraphTopologyStats,
+    HmmCandidateItem, HmmPushedItem, HuanqiPanelSession, McpServerView, McpToolBrief,
+    OrganCard, StorageAnalyzeHealth, StorageArchiveShardInfo, StorageArchivesDomain,
+    StorageDomainsBreakdown, StorageGraphDomain, StorageHotMetaDomain,
+    StorageLegacyGraphHealth, StorageReclaimEstimate, StorageRecommendation,
+    StorageVectorsDomain, StorageVectorsHealth,
+};
+use crate::theme::{set_active_theme, ThemeId};
+use crate::ui_kit::check_text_no_tofu_symbols;
+use serde_json::json;
+use std::collections::HashMap;
+
+fn sample_topology_response() -> GraphTopologyResponse {
+    let mut edges_by_kind = HashMap::new();
+    edges_by_kind.insert(
+        "mo_anchor".into(),
+        GraphEdgeKindStat {
+            count: 10,
+            ratio: 0.25,
+            cross_platform: 8,
+        },
+    );
+    edges_by_kind.insert(
+        "semantic_bridge".into(),
+        GraphEdgeKindStat {
+            count: 18,
+            ratio: 0.45,
+            cross_platform: 18,
+        },
+    );
+    edges_by_kind.insert(
+        "co_entity".into(),
+        GraphEdgeKindStat {
+            count: 12,
+            ratio: 0.30,
+            cross_platform: 2,
+        },
+    );
+    GraphTopologyResponse {
+        ok: true,
+        engine: Some("echo-graph-v2".into()),
+        graph_ready: true,
+        degraded: false,
+        nodes: vec![
+            GraphTopologyNode {
+                id: "mo::mo:1".into(),
+                kind: "mo".into(),
+                source: "mo".into(),
+                calls: 8,
+                damping: 1.0,
+                degree: 6,
+                weight: 1.8,
+                label: "[gain] 星图恒星锚点".into(),
+                ptr: "墨:1".into(),
+                active_pulse: 0.92,
+                is_primary_chain: true,
+                ..Default::default()
+            },
+            GraphTopologyNode {
+                id: "dsh::w:10".into(),
+                kind: "word".into(),
+                source: "dsh".into(),
+                calls: 3,
+                damping: 1.0,
+                degree: 4,
+                weight: 1.2,
+                label: "DSH 极速星团节点".into(),
+                ptr: "log:dsh-s1#seq=10".into(),
+                active_pulse: 0.55,
+                is_primary_chain: false,
+                ..Default::default()
+            },
+            GraphTopologyNode {
+                id: "agy::w:22".into(),
+                kind: "word".into(),
+                source: "antigravity".into(),
+                calls: 2,
+                damping: 1.0,
+                degree: 3,
+                weight: 1.0,
+                label: "Antigravity 极光节点".into(),
+                ptr: "log:agy-s2#seq=22".into(),
+                active_pulse: 0.0,
+                is_primary_chain: false,
+                ..Default::default()
+            },
+            GraphTopologyNode {
+                id: "native::w:35".into(),
+                kind: "summary".into(),
+                source: "native".into(),
+                calls: 1,
+                damping: 1.0,
+                degree: 2,
+                weight: 0.9,
+                label: "Native 外环星带".into(),
+                ptr: "idx:cmp-35".into(),
+                active_pulse: 0.0,
+                is_primary_chain: false,
+                ..Default::default()
+            },
+        ],
+        edges: vec![
+            GraphTopologyEdge {
+                src: "mo::mo:1".into(),
+                dst: "dsh::w:10".into(),
+                kind: "mo_anchor".into(),
+                weight: 0.9,
+                cross_session: true,
+                cross_platform: true,
+                ..Default::default()
+            },
+            GraphTopologyEdge {
+                src: "dsh::w:10".into(),
+                dst: "agy::w:22".into(),
+                kind: "semantic_bridge".into(),
+                weight: 0.85,
+                cross_session: true,
+                cross_platform: true,
+                ..Default::default()
+            },
+            GraphTopologyEdge {
+                src: "agy::w:22".into(),
+                dst: "native::w:35".into(),
+                kind: "co_entity".into(),
+                weight: 0.65,
+                cross_session: true,
+                cross_platform: false,
+                ..Default::default()
+            },
+        ],
+        stats: GraphTopologyStats {
+            total_nodes: 120,
+            total_edges: 40,
+            sampled_nodes: 4,
+            sampled_edges: 3,
+            cross_platform_edges: 26,
+            sampled_cross_platform_edges: 2,
+            active_session_id: Some("desktop-live".into()),
+            active_pulse_nodes: 2,
+            damped_nodes: 0,
+            edges_by_kind,
+            ..Default::default()
+        },
+        ms: Some(11),
+        ..Default::default()
+    }
+}
+
+fn sample_storage_health_response() -> TieredStorageHealthResponse {
+    TieredStorageHealthResponse {
+        ok: true,
+        readonly: true,
+        tier_status: Some("partially-tiered".into()),
+        domains: Some(StorageDomainsBreakdown {
+            hot_meta: StorageHotMetaDomain {
+                bytes: 80 * 1024 * 1024,
+                wal_bytes: 128 * 1024,
+                shm_bytes: 32 * 1024,
+                total_bytes: 80 * 1024 * 1024 + 160 * 1024,
+                page_size: 4096,
+                page_count: 20480,
+                freelist_count: 64,
+                freelist_bytes: 262_144,
+                journal_mode: Some("wal".into()),
+            },
+            vectors: StorageVectorsDomain {
+                exists: true,
+                bytes: 40 * 1024 * 1024,
+                wal_bytes: 0,
+                total_bytes: 40 * 1024 * 1024,
+                isolated: true,
+            },
+            graph: StorageGraphDomain {
+                exists: true,
+                bytes: 16 * 1024 * 1024,
+                wal_bytes: 0,
+                total_bytes: 16 * 1024 * 1024,
+                external_present: true,
+            },
+            archives: StorageArchivesDomain {
+                exists: true,
+                shard_count: 2,
+                total_bytes: 12 * 1024 * 1024,
+                shards: vec![
+                    StorageArchiveShardInfo {
+                        quarter: "2026Q1".into(),
+                        shard_id: "echo-2026Q1".into(),
+                        file_name: "echo-2026Q1.sqlite".into(),
+                        bytes: 6 * 1024 * 1024,
+                        words_count: 15000,
+                        frames_count: 400,
+                        ..Default::default()
+                    },
+                    StorageArchiveShardInfo {
+                        quarter: "2026Q2".into(),
+                        shard_id: "echo-2026Q2".into(),
+                        file_name: "echo-2026Q2.sqlite".into(),
+                        bytes: 6 * 1024 * 1024,
+                        words_count: 18000,
+                        frames_count: 520,
+                        ..Default::default()
+                    },
+                ],
+            },
+            total_library_bytes: 148 * 1024 * 1024 + 160 * 1024,
+        }),
+        vectors_health: Some(StorageVectorsHealth {
+            embedded_vectors_in_meta: true,
+            meta_window_rows: 10000,
+            meta_word_rows: 20000,
+            active_model_keys: vec!["bge-m3".into()],
+            deprecated_models_count: 2,
+            deprecated_rows_in_meta: 12000,
+            ..Default::default()
+        }),
+        legacy_graph_health: Some(StorageLegacyGraphHealth {
+            has_legacy_graph_tables: true,
+            lag_rows: 0,
+            external_graph_present: true,
+            can_safely_retire: true,
+            ..Default::default()
+        }),
+        fts_health: Some(json!({"externalContent": true})),
+        analyze_health: Some(StorageAnalyzeHealth {
+            analyzed: false,
+            has_stat1_table: false,
+            stat1_rows: 0,
+        }),
+        reclaim_estimate: Some(StorageReclaimEstimate {
+            estimated_hot_meta_shrink_bytes: 48 * 1024 * 1024,
+            estimated_net_disk_savings_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        }),
+        recommendations: vec![StorageRecommendation {
+            severity: "high".into(),
+            code: "DEPRECATED_VECTOR_MODELS".into(),
+            message: "存在 2 个废弃向量模型，可安全回收".into(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_01_starmap_3d_layout_projection_and_hit_testing() {
+    let topo = sample_topology_response();
+    assert_eq!(classify_star_node(&topo.nodes[0]), StarNodeClass::MoAnchor);
+    assert_eq!(classify_star_node(&topo.nodes[1]), StarNodeClass::Dsh);
+    assert_eq!(classify_star_node(&topo.nodes[2]), StarNodeClass::Antigravity);
+    assert_eq!(classify_star_node(&topo.nodes[3]), StarNodeClass::NativeOther);
+
+    let positions = compute_starmap_layout(&topo.nodes, &topo.edges);
+    assert_eq!(positions.len(), 4);
+    for p in &positions {
+        assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+    }
+
+    // mo_anchor 恒星锚点应更靠近球心，平台星团节点位于外层球壳
+    let r_mo = (positions[0][0].powi(2) + positions[0][1].powi(2) + positions[0][2].powi(2))
+        .sqrt();
+    let r_dsh = (positions[1][0].powi(2) + positions[1][1].powi(2) + positions[1][2].powi(2))
+        .sqrt();
+    assert!(r_mo < r_dsh, "mo anchor radius {r_mo} should be inner to dsh {r_dsh}");
+
+    // 验证 3D 透视投影与旋转 180° 深度翻转
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 500.0));
+    let (p_front, z_front, persp_front) = project_star_3d([0.0, 0.0, 1.0], 0.0, 0.0, 1.0, rect);
+    let (p_back, z_back, persp_back) = project_star_3d([0.0, 0.0, 1.0], PI, 0.0, 1.0, rect);
+    assert!(z_front > 0.9 && z_back < -0.9);
+    assert!(persp_front > persp_back);
+    assert!((p_front.x - rect.center().x).abs() < 1e-3);
+    assert!((p_back.x - rect.center().x).abs() < 1e-3);
+
+    // 验证点击命中测试在重叠点处优先选中最靠前（depth_z 更大）的星点
+    let stars = vec![
+        ProjectedStar {
+            index: 0,
+            screen: pos2(200.0, 200.0),
+            depth_z: -0.6,
+            persp: 0.8,
+            radius: 6.0,
+        },
+        ProjectedStar {
+            index: 1,
+            screen: pos2(201.0, 200.5),
+            depth_z: 0.85,
+            persp: 1.3,
+            radius: 7.0,
+        },
+    ];
+    assert_eq!(hit_test_projected_stars(&stars, pos2(200.5, 200.0)), Some(1));
+    assert_eq!(hit_test_projected_stars(&stars, pos2(450.0, 450.0)), None);
+}
+
+#[test]
+fn test_02_hmm_candidates_state_transitions_and_promise_guard() {
+    let mut state = PanelsState::default();
+    let list_ev = ApiExtEvent::HmmCandidates(Ok(HmmCandidatesResponse {
+        ok: true,
+        engine: Some("echo-graph-hmm".into()),
+        count: 3,
+        total_matched: 3,
+        pending_count: 3,
+        candidates: vec![
+            HmmCandidateItem {
+                id: "cand-gain".into(),
+                session_id: "s1".into(),
+                r#type: "gain".into(),
+                text: "完成 3D 星图跨平台联调".into(),
+                status: "pending".into(),
+                confidence: Some(0.93),
+                primary_ptr: Some("log:s1#seq=12".into()),
+                cross_platform: true,
+                source_terms: vec!["星图".into(), "跨平台".into()],
+                ..Default::default()
+            },
+            HmmCandidateItem {
+                id: "cand-fact".into(),
+                session_id: "s1".into(),
+                r#type: "fact".into(),
+                text: "测试搁置条目".into(),
+                status: "pending".into(),
+                confidence: Some(0.71),
+                ..Default::default()
+            },
+            HmmCandidateItem {
+                id: "cand-promise".into(),
+                session_id: "s1".into(),
+                r#type: "promise".into(),
+                text: "承诺类条目不得自动写入".into(),
+                status: "pending".into(),
+                confidence: Some(0.88),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    }));
+    assert!(state.apply_ext_event(&list_ev).is_none());
+    assert_eq!(state.hmm_candidates.as_ref().unwrap().pending_count, 3);
+
+    // 1. 一键采纳落库
+    let accept_ev = ApiExtEvent::HmmCandidateDecided {
+        candidate_id: "cand-gain".into(),
+        action: "accept".into(),
+        result: Ok(HmmCandidateDecideResponse {
+            ok: true,
+            decision: Some("accept".into()),
+            candidate: Some(HmmCandidateItem {
+                id: "cand-gain".into(),
+                status: "accepted".into(),
+                ledger_row_id: Some(901),
+                ..Default::default()
+            }),
+            ledger_row: Some(LedgerItem {
+                row_id: 901,
+                r#type: "gain".into(),
+                text: "完成 3D 星图跨平台联调".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let toast_ok = state.apply_ext_event(&accept_ev).unwrap();
+    assert!(toast_ok.1 && toast_ok.0.contains("901"));
+    assert_eq!(state.hmm_candidates.as_ref().unwrap().pending_count, 2);
+    assert_eq!(
+        state.hmm_candidates.as_ref().unwrap().candidates[0].status,
+        "accepted"
+    );
+    assert_eq!(
+        state.hmm_candidates.as_ref().unwrap().candidates[0].ledger_row_id,
+        Some(901)
+    );
+
+    // 2. 搁置忽略
+    let dismiss_ev = ApiExtEvent::HmmCandidateDecided {
+        candidate_id: "cand-fact".into(),
+        action: "dismiss".into(),
+        result: Ok(HmmCandidateDecideResponse {
+            ok: true,
+            decision: Some("dismiss".into()),
+            ..Default::default()
+        }),
+    };
+    assert!(state.apply_ext_event(&dismiss_ev).unwrap().1);
+    assert_eq!(state.hmm_candidates.as_ref().unwrap().pending_count, 1);
+    assert_eq!(
+        state.hmm_candidates.as_ref().unwrap().candidates[1].status,
+        "dismissed"
+    );
+
+    // 3. promise 被后端安全红线硬拒，状态保持 pending 且原样展示错误码
+    let promise_ev = ApiExtEvent::HmmCandidateDecided {
+        candidate_id: "cand-promise".into(),
+        action: "accept".into(),
+        result: Ok(HmmCandidateDecideResponse {
+            ok: false,
+            code: Some("PROMISE_HUMAN_REQUIRED".into()),
+            error: Some("候选《墨》决策接口硬拒 promise".into()),
+            ..Default::default()
+        }),
+    };
+    let toast_err = state.apply_ext_event(&promise_ev).unwrap();
+    assert!(!toast_err.1 && toast_err.0.contains("PROMISE_HUMAN_REQUIRED"));
+    assert_eq!(state.hmm_candidates.as_ref().unwrap().pending_count, 1);
+    assert_eq!(
+        state.hmm_candidates.as_ref().unwrap().candidates[2].status,
+        "pending"
+    );
+}
+
+#[test]
+fn test_03_storage_health_maintain_and_enrich_readonly_feedback() {
+    let mut state = PanelsState::default();
+    let sh = sample_storage_health_response();
+    let (dep_txt, _) = summarize_deprecated_vectors(&sh);
+    assert!(dep_txt.contains("40.0%") && dep_txt.contains("2 模型"));
+    let (fts_txt, _) = summarize_fts_health(&sh);
+    assert!(fts_txt.contains("外置内容"));
+
+    assert!(state
+        .apply_ext_event(&ApiExtEvent::StorageHealth(Ok(sh)))
+        .is_none());
+    assert!(!state
+        .storage_health
+        .as_ref()
+        .unwrap()
+        .analyze_health
+        .as_ref()
+        .unwrap()
+        .analyzed);
+
+    let maint_ev = ApiExtEvent::StorageMaintain(Ok(StorageMaintainResponse {
+        ok: true,
+        readonly: false,
+        skipped: false,
+        actions: vec!["ANALYZE".into(), "PRAGMA optimize".into()],
+        stat1_rows: 28,
+        db_bytes: 80 * 1024 * 1024,
+        ..Default::default()
+    }));
+    let toast = state.apply_ext_event(&maint_ev).unwrap();
+    assert!(toast.1 && toast.0.contains("ANALYZE") && toast.0.contains("28"));
+    assert!(state
+        .storage_health
+        .as_ref()
+        .unwrap()
+        .analyze_health
+        .as_ref()
+        .unwrap()
+        .analyzed);
+
+    // 织网只读拦截也必须诚实回显 false toast，绝不静默吞错
+    let enrich_ro = ApiExtEvent::GraphEnrich(Ok(GraphEnrichResponse {
+        ok: true,
+        dry_run: false,
+        readonly: true,
+        written: false,
+        reason: Some("只读模式禁止实网写边".into()),
+        totals: Some(GraphEnrichTotals {
+            nodes_upserted: 0,
+            edges_upserted: 0,
+            cross_platform_edges: 0,
+        }),
+        ..Default::default()
+    }));
+    let ro_toast = state.apply_ext_event(&enrich_ro).unwrap();
+    assert!(!ro_toast.1 && ro_toast.0.contains("只读"));
+}
+
+#[test]
+fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
+    // 1. 审计全部 PANEL_UI_LABELS 零豆腐块
+    for lbl in PANEL_UI_LABELS {
+        assert!(
+            check_text_no_tofu_symbols(lbl),
+            "PANEL_UI_LABELS 包含高风险易乱码字符: {lbl}"
+        );
+    }
+    assert_eq!(EchoSubTab::ALL.len(), 7);
+    for sub in EchoSubTab::ALL {
+        assert!(check_text_no_tofu_symbols(sub.label_zh()));
+    }
+
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let mut state = PanelsState::default();
+    // 预先标记已加载，避免无头测试期间发网络懒加载请求
+    state.graph_topology_loaded = true;
+    state.hmm_candidates_loaded = true;
+    state.storage_health_loaded = true;
+
+    // 注入核心数据
+    state.apply_ext_event(&ApiExtEvent::GraphTopology(Ok(sample_topology_response())));
+    state.apply_ext_event(&ApiExtEvent::StorageHealth(Ok(
+        sample_storage_health_response(),
+    )));
+    state.apply_ext_event(&ApiExtEvent::HmmCandidates(Ok(HmmCandidatesResponse {
+        ok: true,
+        pending_count: 1,
+        candidates: vec![HmmCandidateItem {
+            id: "c1".into(),
+            session_id: "s1".into(),
+            r#type: "gain".into(),
+            text: "双主题无头渲染验收".into(),
+            status: "pending".into(),
+            confidence: Some(0.95),
+            cross_platform: true,
+            primary_ptr: Some("log:s1#seq=1".into()),
+            source_terms: vec!["双主题".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    })));
+
+    let auth_ev = ApiExtEvent::EchoAuthority(Ok(EchoAuthorityViewResponse {
+        ok: Some(true),
+        sources: Some(EchoAuthoritySources {
+            available: Some(true),
+            aligned: Some(true),
+            truncated: Some(false),
+            rows: Some(vec![EchoAuthoritySourceRow {
+                source_id: Some("v4log".into()),
+                namespace: Some("main".into()),
+                generation: Some(4),
+                state: Some("active".into()),
+                counts: Some(EchoAuthoritySourceCounts {
+                    words: Some(12800),
+                    words_fts: Some(12800),
+                    summaries: Some(320),
+                    summaries_fts: Some(320),
+                    ..Default::default()
+                }),
+                aligned: Some(true),
+                ..Default::default()
+            }]),
+        }),
+        ..Default::default()
+    }));
+    state.apply_ext_event(&auth_ev);
+
+    state.apply_ext_event(&ApiExtEvent::EchoDoctor(Ok(EchoDoctorResponse {
+        ok: true,
+        overall: Some("healthy".into()),
+        checks: vec![EchoDoctorCheck {
+            id: Some("fts5".into()),
+            name: Some("FTS5 对齐".into()),
+            status: Some("ok".into()),
+            ok: Some(true),
+            message: Some("索引表与词表完全一致".into()),
+            ms: Some(12),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })));
+    state.apply_ext_event(&ApiExtEvent::EchoSentinel(Ok(EchoSentinelResponse {
+        ok: true,
+        state: Some("healthy".into()),
+        stale: Some(false),
+        age_ms: Some(2500),
+        ..Default::default()
+    })));
+    state.apply_ext_event(&ApiExtEvent::DiaryList(Ok(DiaryListResponse {
+        at: Some("2026-12-03T00:00:00Z".into()),
+        state: DiaryState {
+            ok: true,
+            code: "OK".into(),
+            ..Default::default()
+        },
+        entries: vec![DiaryEntry {
+            name: "2026-12-03.md".into(),
+            title: "星系观测笔记".into(),
+            size: 1024,
+            mtime: Some(1764720000000.0),
+        }],
+    })));
+    state.apply_ext_event(&ApiExtEvent::DiaryDoc {
+        name: "2026-12-03.md".into(),
+        result: Ok(DiaryDocResponse {
+            ok: true,
+            name: Some("2026-12-03.md".into()),
+            title: Some("星系观测笔记".into()),
+            text: Some("# 今日记事\n\n> 墨曜极光平稳运行\n\n- 完成了 7 子页模块化".into()),
+            size: Some(1024),
+            ..Default::default()
+        }),
+    });
+    state.apply_ext_event(&ApiExtEvent::HuanqiPanel(Ok(HuanqiPanelResponse {
+        ok: true,
+        scanned: 3,
+        judged: 3,
+        sessions: vec![HuanqiPanelSession {
+            session_id: "s_demo".into(),
+            level: Some("watch".into()),
+            median: Some(0.42),
+            long_turns: 1,
+            total_turns: 8,
+            age_minutes: Some(2.5),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })));
+    state.apply_ext_event(&ApiExtEvent::Diagnose(Ok(DiagnoseResponse {
+        ok: true,
+        session: Some("s_demo".into()),
+        frames: Some(48),
+        total: 1,
+        items: vec![DiagnoseItem {
+            kind: "repeat".into(),
+            from: Some(10),
+            to: Some(14),
+            door: vec!["log:s_demo#seq=10".into()],
+            count: Some(3),
+            why: Some("重复片段示例".into()),
+            sample: Some("示例片段文本".into()),
+            alive: Some(true),
+        }],
+        ..Default::default()
+    })));
+    state.apply_ext_event(&ApiExtEvent::Autonomy(Ok(AutonomyResponse {
+        ok: true,
+        resolved: true,
+        phase: Some("idle".into()),
+        idle_minutes: Some(5.0),
+        lead_source: Some("ledger".into()),
+        verdict: Some(json!({"enabled": true, "todayRuns": 1, "dailyBudget": 6})),
+        ..Default::default()
+    })));
+    state.apply_ext_event(&ApiExtEvent::Organs(Ok(OrgansResponse {
+        at: Some("2026-12-03T00:00:00Z".into()),
+        organs: vec![OrganCard {
+            name: "换气".into(),
+            key: Some("huanqi".into()),
+            value: json!("0 / 3"),
+            note: Some("运行平稳".into()),
+            level: Some("ok".into()),
+            error: None,
+        }],
+    })));
+    state.apply_ext_event(&ApiExtEvent::McpHubStatus(Ok(McpHubStatusResponse {
+        ok: true,
+        total: 1,
+        connected: 1,
+        error: json!(0),
+        disconnected: 0,
+        total_tools: 3,
+        servers: vec![McpServerView {
+            id: "fs-tools".into(),
+            name: "Local FS MCP".into(),
+            transport: "stdio".into(),
+            enabled: true,
+            status: "connected".into(),
+            tool_count: 3,
+            tools: vec![McpToolBrief {
+                name: "read_text".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    })));
+    state.apply_ext_event(&ApiExtEvent::Avatars(Ok(AvatarsListResponse {
+        ok: true,
+        active_id: "default".into(),
+        stage_mode: "live2d".into(),
+        avatars: vec![AvatarInfo {
+            id: "default".into(),
+            name: "默认".into(),
+            builtin: true,
+            ..Default::default()
+        }],
+        error: None,
+    })));
+
+    // 验证 HMM 独立会话窗口 5 态演进
+    state.record_hmm_observe(&HmmObserveResponse {
+        ok: true,
+        session_id: "win-s1".into(),
+        turn: 1,
+        topic_epoch: 1,
+        continuity: 0.3,
+        active_node_count: 5,
+        ..Default::default()
+    });
+    assert_eq!(state.hmm_windows["win-s1"].phase, HmmWindowPhase::Observing);
+    state.record_hmm_observe(&HmmObserveResponse {
+        ok: true,
+        session_id: "win-s1".into(),
+        turn: 2,
+        topic_epoch: 1,
+        continuity: 0.85,
+        active_node_count: 9,
+        pushed: Some(HmmPushedItem {
+            node_id: "w:10".into(),
+            ptr: Some("log:win-s1#seq=2".into()),
+            ephemeral_weight: 0.88,
+            turns_accumulated: 2,
+            snippet: Some("装载首链".into()),
+            reasoning_trace: vec![HmmTraceStep {
+                turn: 1,
+                node_id: "w:10".into(),
+                ptr: Some("log:win-s1#seq=2".into()),
+                kind: "seed".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(state.hmm_windows["win-s1"].phase, HmmWindowPhase::Loaded);
+
+    let ctx = egui::Context::default();
+    let latency_hist = vec![12.0_f32, 16.0, 14.0];
+
+    // 在「墨曜蝶影」与「大肥鱼·深海鲸歌」双主题下全量无头渲染验证
+    for theme in ThemeId::ALL {
+        set_active_theme(theme);
+        for sub in EchoSubTab::ALL {
+            state.echo_sub_tab = sub;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_echo_panel(ui, &api, &mut state, 1.5);
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "theme {:?} ECHO subtab {:?} rendered empty",
+                theme,
+                sub
+            );
+        }
+
+        for vsub in VitalSubTab::ALL {
+            state.vital_sub_tab = vsub;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_vital_panel_with_state(
+                        ui,
+                        &api,
+                        &mut state,
+                        true,
+                        Some(14),
+                        &latency_hist,
+                        None,
+                        None,
+                        None,
+                        1.5,
+                    );
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "theme {:?} Vital subtab {:?} rendered empty",
+                theme,
+                vsub
+            );
+        }
+
+        let out_pl = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_plugins_panel(ui, &api, &mut state, 1.5);
+            });
+        });
+        assert!(!out_pl.shapes.is_empty());
+
+        let out_dc = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_dualcore_panel(ui, &api, &mut state, 1.5);
+            });
+        });
+        assert!(!out_dc.shapes.is_empty());
+
+        let out_fed = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_federation_panel(ui, &api, &mut state, 1.5);
+            });
+        });
+        assert!(!out_fed.shapes.is_empty());
+    }
+    // 恢复默认主题，避免影响同进程其它单元测试
+    set_active_theme(ThemeId::YanqingObsidian);
+}
+
+#[test]
+fn test_05_panels_source_zero_tofu_symbols() {
+    let sources: &[(&str, &str)] = &[
+        ("panels/mod.rs", include_str!("mod.rs")),
+        ("panels/echo_panel.rs", include_str!("echo_panel.rs")),
+        ("panels/echo_hmm_panel.rs", include_str!("echo_hmm_panel.rs")),
+        ("panels/echo_doctor_panel.rs", include_str!("echo_doctor_panel.rs")),
+        ("panels/vital_panel.rs", include_str!("vital_panel.rs")),
+        ("panels/plugins_panel.rs", include_str!("plugins_panel.rs")),
+        ("panels/federation_panel.rs", include_str!("federation_panel.rs")),
+    ];
+    for &(file_name, src) in sources {
+        for (line_no, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            assert!(
+                check_text_no_tofu_symbols(line),
+                "{} 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
+                file_name,
+                line_no + 1,
+                trimmed
+            );
+        }
+    }
+}

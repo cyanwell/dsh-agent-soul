@@ -4,7 +4,165 @@ use egui::{
     Shadow, Stroke, Style, TextStyle, Visuals,
 };
 use std::fs;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+
+/// AgentSoul v4 Final（v2.0.0）双世界原生主题枚举：
+/// - `YanqingObsidian`：墨曜蝶影（冰蓝渐紫、蓝紫晶蝶银链、墨曜书房暖灯）
+/// - `DeepSeekWhale`：大肥鱼 · 深海鲸歌（DeepSeek 钴蓝鲸尾、海沫丁达尔光、鎏金贝壳蕾丝）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeId {
+    #[default]
+    YanqingObsidian,
+    DeepSeekWhale,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    #[allow(dead_code)]
+    pub id: ThemeId,
+    pub bg_void: Color32,
+    pub bg_deep: Color32,
+    pub bg_card: Color32,
+    pub bg_elevated: Color32,
+    pub bg_input: Color32,
+    pub bg_chrome: Color32,
+    pub bg_glass: Color32,
+    pub bg_glass_strong: Color32,
+    pub bg_tray: Color32,
+    pub border_glass: Color32,
+    pub border_glow: Color32,
+    pub accent_primary: Color32,
+    pub accent_secondary: Color32,
+    pub accent_highlight: Color32,
+    pub accent_warm: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 2] = [ThemeId::YanqingObsidian, ThemeId::DeepSeekWhale];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeId::YanqingObsidian => "yanqing-obsidian",
+            ThemeId::DeepSeekWhale => "deepseek-whale",
+        }
+    }
+
+    pub fn from_str_id(raw: &str) -> Self {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.contains("whale") || s.contains("deepseek") || s.contains("fish") || s.contains("鲸") {
+            ThemeId::DeepSeekWhale
+        } else {
+            ThemeId::YanqingObsidian
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ThemeId::YanqingObsidian => "墨曜蝶影 · Obsidian",
+            ThemeId::DeepSeekWhale => "大肥鱼 · 深海鲸歌",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ThemeId::YanqingObsidian => "冰蓝紫发 · 晶蝶银链 · 墨曜天文书房",
+            ThemeId::DeepSeekWhale => "钴蓝鲸尾 · 鎏金贝壳 · 深海极光水殿",
+        }
+    }
+
+    pub fn avatar_id(self) -> &'static str {
+        match self {
+            ThemeId::YanqingObsidian => "yanqing-obsidian",
+            ThemeId::DeepSeekWhale => "deepseek-whale",
+        }
+    }
+
+    pub fn backdrop_filename(self) -> &'static str {
+        match self {
+            ThemeId::YanqingObsidian => "bg-yanqing-sanctum.jpg",
+            ThemeId::DeepSeekWhale => "bg-whale-abyss.jpg",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemeId::YanqingObsidian => ThemeId::DeepSeekWhale,
+            ThemeId::DeepSeekWhale => ThemeId::YanqingObsidian,
+        }
+    }
+
+    pub fn palette(self) -> ThemePalette {
+        match self {
+            ThemeId::YanqingObsidian => ThemePalette {
+                id: self,
+                bg_void: palette::BG_VOID,
+                bg_deep: palette::BG_DEEP,
+                bg_card: palette::BG_CARD,
+                bg_elevated: palette::BG_ELEVATED,
+                bg_input: palette::BG_INPUT,
+                bg_chrome: palette::BG_CHROME,
+                bg_glass: palette::BG_GLASS,
+                bg_glass_strong: palette::BG_GLASS_STRONG,
+                bg_tray: palette::BG_TRAY,
+                border_glass: palette::BORDER_GLASS,
+                border_glow: palette::BORDER_GLOW,
+                accent_primary: palette::VIOLET,
+                accent_secondary: palette::ICE_BLUE,
+                accent_highlight: palette::NEON_CYAN,
+                accent_warm: palette::AMBER,
+                text_primary: palette::TEXT_PRIMARY,
+                text_secondary: palette::TEXT_SECONDARY,
+                text_muted: palette::TEXT_MUTED,
+            },
+            ThemeId::DeepSeekWhale => ThemePalette {
+                id: self,
+                bg_void: Color32::from_rgb(0x05, 0x0E, 0x1E),
+                bg_deep: Color32::from_rgb(0x03, 0x09, 0x15),
+                bg_card: Color32::from_rgb(0x0B, 0x1A, 0x34),
+                bg_elevated: Color32::from_rgb(0x11, 0x25, 0x47),
+                bg_input: Color32::from_rgb(0x07, 0x14, 0x29),
+                bg_chrome: Color32::from_rgba_premultiplied(7, 18, 37, 238),
+                bg_glass: Color32::from_rgba_premultiplied(10, 24, 48, 214),
+                bg_glass_strong: Color32::from_rgba_premultiplied(12, 28, 56, 236),
+                bg_tray: Color32::from_rgba_premultiplied(6, 15, 32, 230),
+                border_glass: Color32::from_rgb(0x1E, 0x3A, 0x63),
+                border_glow: Color32::from_rgba_premultiplied(59, 130, 246, 128),
+                accent_primary: Color32::from_rgb(0x3B, 0x82, 0xF6),
+                accent_secondary: Color32::from_rgb(0x38, 0xBD, 0xF8),
+                accent_highlight: Color32::from_rgb(0xEA, 0xB3, 0x64),
+                accent_warm: Color32::from_rgb(0xF0, 0xF6, 0xFF),
+                text_primary: Color32::from_rgb(0xF0, 0xF6, 0xFF),
+                text_secondary: Color32::from_rgb(0xA8, 0xC5, 0xE6),
+                text_muted: Color32::from_rgb(0x6D, 0x8F, 0xB8),
+            },
+        }
+    }
+}
+
+pub fn active_theme() -> ThemeId {
+    match ACTIVE_THEME.load(Ordering::Relaxed) {
+        1 => ThemeId::DeepSeekWhale,
+        _ => ThemeId::YanqingObsidian,
+    }
+}
+
+pub fn active_palette() -> ThemePalette {
+    active_theme().palette()
+}
+
+pub fn set_active_theme(id: ThemeId) {
+    let code = match id {
+        ThemeId::YanqingObsidian => 0,
+        ThemeId::DeepSeekWhale => 1,
+    };
+    ACTIVE_THEME.store(code, Ordering::Relaxed);
+}
 
 /// 墨曜极光深色原生视觉色板（Obsidian Aurora v2 · 精确对齐 AgentSoul v4 设计规范）
 #[allow(dead_code)]
@@ -175,9 +333,90 @@ pub fn build_dark_visuals() -> Visuals {
     v
 }
 
-pub fn apply_theme(ctx: &egui::Context) {
+/// 构建指定主题的深色 `egui::Visuals`（双世界均严格遵守暗玻璃亮度红线，杜绝白底/亮灰发白）。
+pub fn build_visuals_for(theme: ThemeId) -> Visuals {
+    if theme == ThemeId::YanqingObsidian {
+        return build_dark_visuals();
+    }
+    let tp = theme.palette();
+    let mut v = Visuals::dark();
+    v.dark_mode = true;
+    v.override_text_color = Some(tp.text_primary);
+    v.panel_fill = tp.bg_void;
+    v.window_fill = tp.bg_card;
+    v.faint_bg_color = Color32::from_rgb(0x0E, 0x20, 0x3D);
+    v.extreme_bg_color = tp.bg_input;
+    v.code_bg_color = tp.bg_input;
+    v.hyperlink_color = tp.accent_secondary;
+    v.warn_fg_color = tp.accent_highlight;
+    v.error_fg_color = palette::SOFT_RED;
+
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x1D, 0x4E, 0x89, 0x8E);
+    v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_secondary, 0xC8));
+
+    v.window_corner_radius = CornerRadius::same(14);
+    v.window_stroke = Stroke::new(1.0_f32, tp.border_glass);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_shadow = Shadow {
+        offset: [0, 10],
+        blur: 28,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0x01, 0x05, 0x10, 0xAE),
+    };
+    v.popup_shadow = Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0x01, 0x05, 0x10, 0xA0),
+    };
+    v.text_cursor.stroke = Stroke::new(1.5_f32, tp.accent_secondary);
+    v.resize_corner_size = 8.0;
+    v.clip_rect_margin = 4.0;
+    v.button_frame = true;
+    v.collapsing_header_frame = true;
+
+    v.widgets.noninteractive.bg_fill = tp.bg_card;
+    v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(0x08, 0x15, 0x2B);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 140));
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_secondary);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+    v.widgets.noninteractive.expansion = 0.0;
+
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0x0F, 0x22, 0x42);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x0D, 0x1E, 0x3A);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, tp.border_glass);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
+    v.widgets.inactive.corner_radius = CornerRadius::same(10);
+    v.widgets.inactive.expansion = 0.0;
+
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x16, 0x30, 0x5A);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x13, 0x2A, 0x50);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.1_f32, palette::with_alpha(tp.accent_secondary, 0xCC));
+    v.widgets.hovered.fg_stroke = Stroke::new(1.1_f32, tp.accent_warm);
+    v.widgets.hovered.corner_radius = CornerRadius::same(10);
+    v.widgets.hovered.expansion = 0.4;
+
+    v.widgets.active.bg_fill = Color32::from_rgb(0x1B, 0x3B, 0x6E);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x17, 0x34, 0x61);
+    v.widgets.active.bg_stroke = Stroke::new(1.25_f32, tp.accent_highlight);
+    v.widgets.active.fg_stroke = Stroke::new(1.2_f32, tp.accent_warm);
+    v.widgets.active.corner_radius = CornerRadius::same(10);
+    v.widgets.active.expansion = 0.0;
+
+    v.widgets.open.bg_fill = Color32::from_rgb(0x10, 0x24, 0x46);
+    v.widgets.open.weak_bg_fill = Color32::from_rgb(0x0E, 0x20, 0x3F);
+    v.widgets.open.bg_stroke = Stroke::new(1.1_f32, palette::with_alpha(tp.accent_primary, 0xCC));
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
+    v.widgets.open.corner_radius = CornerRadius::same(10);
+    v.widgets.open.expansion = 0.0;
+
+    v
+}
+
+pub fn apply_theme_for(ctx: &egui::Context, theme: ThemeId) {
+    set_active_theme(theme);
     let mut style = Style::default();
-    style.visuals = build_dark_visuals();
+    style.visuals = build_visuals_for(theme);
 
     // 清晰排版字阶与呼吸间距
     style.text_styles.insert(TextStyle::Heading, FontId::proportional(19.5));
@@ -197,6 +436,11 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.scroll.floating = true;
 
     ctx.set_style(style);
+}
+
+#[allow(dead_code)]
+pub fn apply_theme(ctx: &egui::Context) {
+    apply_theme_for(ctx, active_theme());
 }
 
 /// 构造含 Windows 系统 CJK 字体的 `egui::FontDefinitions`（同时覆盖 Proportional 与 Monospace）。
@@ -261,14 +505,15 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> FontLoadReport {
     report
 }
 
-/// 墨曜暗玻璃卡片容器（供全站面板统一复用）
+/// 主题自适应暗玻璃卡片容器（自动跟随墨曜蝶影 / 大肥鱼·深海鲸歌双主题切换）
 pub fn glass_card_frame(accent: Option<Color32>) -> Frame {
+    let tp = active_palette();
     let stroke_color = accent
-        .map(|c| palette::with_alpha(c, 92))
-        .unwrap_or(palette::BORDER_GLASS);
+        .map(|c| palette::with_alpha(c, 96))
+        .unwrap_or(tp.border_glass);
     let fill = accent
-        .map(|c| palette::mix_color(palette::BG_CARD, c, 0.04, 232))
-        .unwrap_or(palette::BG_GLASS_STRONG);
+        .map(|c| palette::mix_color(tp.bg_card, c, 0.05, 232))
+        .unwrap_or(tp.bg_glass_strong);
     Frame::NONE
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, stroke_color))
@@ -278,7 +523,8 @@ pub fn glass_card_frame(accent: Option<Color32>) -> Frame {
 
 /// 渲染语义状态徽章胶囊（暗极光玻璃底 + 1px 微光边框）
 pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    let bg = palette::mix_color(palette::BG_CARD, color, 0.14, 215);
+    let tp = active_palette();
+    let bg = palette::mix_color(tp.bg_card, color, 0.14, 215);
     let border = palette::with_alpha(color, 118);
     Frame::NONE
         .fill(bg)

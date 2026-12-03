@@ -78,15 +78,21 @@ export function disposeHalfMounted({ ab, sessionController } = {}) {
  * @param {object} opts
  * @returns {Promise<{ aurabot: object, parts: object, ingressReceiver: Function|null, status: object }>}
  */
-export async function mountAurabot({ config, control, llm, outbox, egressMode, store, loop, tools, importHost } = {}) {
+export async function mountAurabot({ config, control, llm, outbox, getOutbox = null, egressMode, getEgressMode = null, store, loop, tools, importHost } = {}) {
   const cfg = config || {};
   const abLog = (m) => { if (!cfg.quiet) console.log(m); };
   const evLog = (m) => console.log(m);
   const abMode = String((cfg.aurabot && cfg.aurabot.runtime) || process.env.AGENT_SOUL_AURABOT_RUNTIME || 'native').toLowerCase();
-  const aurabotOutbox = selectAurabotOutbox(egressMode, outbox);
-  if (!aurabotOutbox) {
-    console.log('  aurabot 不接出站口（events.egress.mode=' + String(egressMode || 'off')
+  const resolveEgressMode = () => (typeof getEgressMode === 'function' ? getEgressMode() : egressMode);
+  const resolveOutbox = () => selectAurabotOutbox(resolveEgressMode(), typeof getOutbox === 'function' ? getOutbox() : outbox);
+  const initialAurabotOutbox = resolveOutbox();
+  if (!initialAurabotOutbox) {
+    console.log('  aurabot 不接出站口（events.egress.mode=' + String(resolveEgressMode() || 'off')
       + '）：send_group_msg / send_private_msg / send_poke 会直接拒绝，不回落直连');
+  }
+  const extraPrivatePresets = [];
+  if (cfg.aurabot && cfg.aurabot.presets && cfg.aurabot.presets.private) {
+    extraPrivatePresets.push(cfg.aurabot.presets.private);
   }
 
   let ab = null;
@@ -129,7 +135,7 @@ export async function mountAurabot({ config, control, llm, outbox, egressMode, s
           agents: sessionController.agents,
           sessions: bridgeServices.sessions,
           attachments: bridgeServices.attachments,
-          outbox: aurabotOutbox,
+          get outbox() { return resolveOutbox(); },
         },
         control,
         eventLog: evLog,
@@ -154,6 +160,7 @@ export async function mountAurabot({ config, control, llm, outbox, egressMode, s
         loop,
         baseTools: tools,
         workspaceRegistry,
+        privatePresets: extraPrivatePresets,
         emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
         renderContext: (sessionId) => (abApi ? abApi.renderPromptContexts(sessionId) : ''),
         log: abLog,
@@ -173,7 +180,7 @@ export async function mountAurabot({ config, control, llm, outbox, egressMode, s
           agents: sessionController.agents,
           sessions: { flush: () => { try { store && store.saveIndexCache && store.saveIndexCache(); } catch {} } },
           attachments: nativeAttachments,
-          outbox: aurabotOutbox,
+          get outbox() { return resolveOutbox(); },
         },
         eventLog: evLog,
       });

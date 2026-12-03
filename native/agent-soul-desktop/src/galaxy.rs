@@ -1,5 +1,5 @@
 use crate::models::{HarnessesResponse, HealthResponse, StatusLayer, StatusResponse};
-use crate::theme::palette;
+use crate::theme::{active_palette, active_theme, palette, ThemeId, ThemePalette};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke,
@@ -68,6 +68,20 @@ impl GalaxyDimension {
             Self::Archive => Color32::from_rgb(0x93, 0xC5, 0xFD),
             Self::Ops => Color32::from_rgb(0x34, 0xD3, 0x99),
             Self::Events => Color32::from_rgb(0xC0, 0x84, 0xFC),
+        }
+    }
+
+    pub fn themed_color(self, theme: ThemeId) -> Color32 {
+        match theme {
+            ThemeId::YanqingObsidian => self.base_color(),
+            ThemeId::DeepSeekWhale => match self {
+                Self::Echo => Color32::from_rgb(0x38, 0xBD, 0xF8),       // 海沫青
+                Self::Vital => Color32::from_rgb(0x3B, 0x82, 0xF6),      // 钴蓝
+                Self::Capability => Color32::from_rgb(0xEA, 0xB3, 0x64), // 鎏金贝壳
+                Self::Archive => Color32::from_rgb(0x93, 0xC5, 0xFD),    // 珍珠冰蓝
+                Self::Ops => Color32::from_rgb(0x2D, 0xD4, 0xBF),        // 深海极光碧
+                Self::Events => Color32::from_rgb(0x60, 0xA5, 0xFA),     // 蔚蓝星潮
+            },
         }
     }
 }
@@ -176,13 +190,16 @@ struct LabelLayout {
     rect: Rect,
 }
 
-/// 渲染 60fps 旗舰级 3D 墨曜极光深空星系舞台；点击星球或标签返回目标维度。
+/// 渲染 60fps 旗舰级双世界 3D 宇宙天文台 / 深海星潮观测殿；点击星球或标签返回目标维度。
 pub fn render_galaxy_stage(
     ui: &mut Ui,
     elapsed: f32,
     smooth_sessions: f32,
     telemetry: &GalaxyTelemetry<'_>,
 ) -> Option<GalaxyDimension> {
+    let cur_theme = active_theme();
+    let tp = active_palette();
+
     let avail = ui.available_rect_before_wrap();
     let (rect, response) = ui.allocate_exact_size(avail.size(), Sense::click());
     let painter = ui.painter_at(rect);
@@ -207,9 +224,9 @@ pub fn render_galaxy_stage(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
 
-    // 1. 深空三层视差宇宙背景 + 中层亮星星座连线 + 旋转极光薄雾丝带 + 外圈赤道天文仪刻度环
-    draw_deep_space_backdrop(&painter, rect, center, min_side, elapsed, telemetry);
-    draw_astrolabe_equatorial_ring(&painter, rect, center, min_side, elapsed, telemetry);
+    // 1. 双世界深空/深海三层视差背景 + 星座连线 / 晶蝶星尘 / 气泡水波纹 + 外圈天文仪/鎏金罗盘刻度环
+    draw_deep_space_backdrop(&painter, rect, center, min_side, elapsed, telemetry, cur_theme, tp);
+    draw_astrolabe_equatorial_ring(&painter, rect, center, min_side, elapsed, telemetry, cur_theme);
 
     // 2. 计算 6 颗星球 3D 透视坐标与真实遥测健康度
     let ptr = ui.ctx().pointer_latest_pos();
@@ -222,7 +239,7 @@ pub fn render_galaxy_stage(
         let proj = project_orbit_3d(center, rx, spec.pitch_ratio, spec.tilt_rad, angle, min_side);
 
         let layer_opt = telemetry.status.and_then(|s| s.layers.get(dim.key()));
-        let (sat_color, health_ratio, level_tag) = resolve_layer_telemetry(*dim, layer_opt);
+        let (sat_color, health_ratio, level_tag) = resolve_layer_telemetry(*dim, layer_opt, cur_theme);
 
         let is_focused = telemetry.focused_dim == Some(*dim);
         let is_dimmed = has_focus && !is_focused;
@@ -297,7 +314,7 @@ pub fn render_galaxy_stage(
         draw_planet_body(&painter, &items[i], elapsed);
     }
 
-    // 5. Pass B：真·体积辉光星核（26 层平滑指数衰减 + 3 条慢旋柔光日冕丝 + 双层星盘刻线环 + 心跳光波）
+    // 5. Pass B：双世界真·体积辉光星核（Theme A 墨曜极光核 / Theme B 深海星潮鎏金核）
     draw_volumetric_core(
         &painter,
         center,
@@ -306,6 +323,8 @@ pub fn render_galaxy_stage(
         elapsed,
         smooth_sessions,
         telemetry,
+        cur_theme,
+        tp,
     );
 
     // 6. Pass C：前半轨（位于星核之前） + 前半轨彗点 + 前景星球（Z-Depth 从远到近）
@@ -329,19 +348,19 @@ pub fn render_galaxy_stage(
         draw_planet_body(&painter, &items[i], elapsed);
     }
 
-    // 7. Pass D：防重叠毛玻璃胶囊标签
+    // 7. Pass D：防重叠双世界暗玻璃胶囊标签
     for layout in &label_layouts {
-        draw_planet_capsule_label(&painter, &items[layout.idx], layout.rect, elapsed);
+        draw_planet_capsule_label(&painter, &items[layout.idx], layout.rect, elapsed, tp);
     }
 
-    // 8. 四角高定暗玻璃 HUD + HMM Top-1 主动记忆微光浮窗胶囊
-    draw_corner_hud(&painter, rect, elapsed, telemetry, zoom);
+    // 8. 四角高定暗玻璃 HUD + HMM Top-1 主动记忆微光浮窗胶囊（全量跟随双世界色板）
+    draw_corner_hud(&painter, rect, elapsed, telemetry, zoom, cur_theme, tp);
     if let Some(title) = telemetry
         .hmm_top_title
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        draw_hmm_pulse_capsule(&painter, rect, center.x, elapsed, title);
+        draw_hmm_pulse_capsule(&painter, rect, center.x, elapsed, title, cur_theme, tp);
     }
 
     // 9. 悬停/聚焦实时遥测浮卡
@@ -351,9 +370,9 @@ pub fn render_galaxy_stage(
             .unwrap_or(false);
     if let Some(hi) = hovered_idx {
         let it = &items[hi];
-        draw_satellite_tooltip(&painter, rect, it.proj.pos, it.dim, it.color, it.level_tag, telemetry);
+        draw_satellite_tooltip(&painter, rect, it.proj.pos, it.dim, it.color, it.level_tag, telemetry, tp);
     } else if core_hovered {
-        draw_core_tooltip(&painter, rect, center, core_r, telemetry);
+        draw_core_tooltip(&painter, rect, center, core_r, telemetry, cur_theme, tp);
     }
 
     // 鼠标悬停在星球或标签上时切换手型指针
@@ -400,15 +419,17 @@ fn project_orbit_3d(
 fn resolve_layer_telemetry(
     dim: GalaxyDimension,
     layer: Option<&StatusLayer>,
+    theme: ThemeId,
 ) -> (Color32, f32, &'static str) {
+    let themed_col = dim.themed_color(theme);
     let Some(l) = layer else {
-        return (dim.base_color(), 0.72, "同步中");
+        return (themed_col, 0.72, "同步中");
     };
     let (color, base_ratio, tag) = match l.level.as_deref() {
         Some("error") => (palette::SOFT_RED, 0.28_f32, "异常"),
         Some("warn") => (palette::AMBER, 0.62_f32, "预警"),
-        Some("ok") => (dim.base_color(), 0.96_f32, "健康"),
-        _ => (dim.base_color(), 0.78_f32, "运行"),
+        Some("ok") => (themed_col, 0.96_f32, "健康"),
+        _ => (themed_col, 0.78_f32, "运行"),
     };
     let ratio = if l.items.is_empty() {
         base_ratio
@@ -424,6 +445,7 @@ fn resolve_layer_telemetry(
     (color, ratio, tag)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_deep_space_backdrop(
     painter: &Painter,
     rect: Rect,
@@ -431,75 +453,93 @@ fn draw_deep_space_backdrop(
     min_side: f32,
     elapsed: f32,
     telemetry: &GalaxyTelemetry<'_>,
+    theme: ThemeId,
+    tp: ThemePalette,
 ) {
-    // 底层深空曜石底色
-    painter.rect_filled(rect, CornerRadius::ZERO, palette::BG_VOID);
+    let is_whale = theme == ThemeId::DeepSeekWhale;
+    // 底层深空曜石 / 深海午夜蓝底色
+    painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
 
-    // 可选 AI 星云背景图（按 cover 居中裁切，零拉伸变形）
+    // 可选星云背景图（按 cover 居中裁切，零拉伸变形）
     if let Some(bg) = telemetry.nebula_bg {
         let uv = cover_uv(rect, bg.size_vec2());
         painter.image(
             bg.id(),
             rect,
             uv,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 86),
+            Color32::from_rgba_unmultiplied(255, 255, 255, if is_whale { 56 } else { 86 }),
         );
-        painter.rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(7, 10, 18, 150),
-        );
+        let veil = if is_whale {
+            Color32::from_rgba_unmultiplied(5, 14, 30, 178)
+        } else {
+            Color32::from_rgba_unmultiplied(7, 10, 18, 150)
+        };
+        painter.rect_filled(rect, CornerRadius::ZERO, veil);
     }
 
-    // 宇宙深处暗靛紫大气散射（8 层极柔和径向柔云）
+    // 大气散射柔云（Theme A 暗靛紫 / Theme B 深海钴蓝极光）
     let max_r = rect.width().max(rect.height()) * 0.62;
     let tint = telemetry
         .focused_dim
-        .map(|d| d.base_color())
-        .unwrap_or(palette::ICE_BLUE);
+        .map(|d| d.themed_color(theme))
+        .unwrap_or(if is_whale {
+            Color32::from_rgb(0x38, 0xBD, 0xF8)
+        } else {
+            palette::ICE_BLUE
+        });
+    let deep_scatter = if is_whale {
+        Color32::from_rgb(0x0A, 0x24, 0x52)
+    } else {
+        Color32::from_rgb(0x1E, 0x1B, 0x4B)
+    };
     for i in (0..8).rev() {
         let t = i as f32 / 7.0;
         let r = max_r * (0.28 + t * 0.72);
         let falloff = (1.0 - t).powf(2.0);
-        let col = lerp_color(tint, Color32::from_rgb(0x1E, 0x1B, 0x4B), t);
-        let a = (falloff * 14.0).round() as u8;
+        let col = lerp_color(tint, deep_scatter, t);
+        let a = (falloff * if is_whale { 18.0 } else { 14.0 }).round() as u8;
         if a > 0 {
             painter.circle_filled(center, r, with_alpha(col, a));
         }
     }
 
-    // 2 条柔和旋转极光薄雾丝带（多层极低透明柔光带）
-    draw_aurora_ribbon(
-        painter,
-        rect,
-        center,
-        elapsed * 0.14,
-        palette::NEON_CYAN,
-        palette::ICE_BLUE,
-        0.0,
-    );
-    draw_aurora_ribbon(
-        painter,
-        rect,
-        center,
-        -elapsed * 0.11 + 1.4,
-        palette::VIOLET,
-        palette::ICE_BLUE,
-        1.0,
-    );
+    // Theme B 专属：深海斜向钴蓝/海沫丁达尔水光束 + 远景柔和水波纹扩散晕
+    if is_whale {
+        draw_galaxy_abyss_beams(painter, rect, elapsed);
+        draw_abyss_water_ripples(painter, center, min_side, elapsed);
+    }
 
-    // 140 颗三层视差星尘（远/中/近），同时采集中层亮星用于绘制 6-8 对深空星座连线
+    // 2 条柔和旋转极光/海潮薄雾丝带
+    let (rib_a1, rib_a2, rib_b1, rib_b2) = if is_whale {
+        (
+            Color32::from_rgb(0x38, 0xBD, 0xF8),
+            Color32::from_rgb(0x3B, 0x82, 0xF6),
+            Color32::from_rgb(0xEA, 0xB3, 0x64),
+            Color32::from_rgb(0x38, 0xBD, 0xF8),
+        )
+    } else {
+        (
+            palette::NEON_CYAN,
+            palette::ICE_BLUE,
+            palette::VIOLET,
+            palette::ICE_BLUE,
+        )
+    };
+    draw_aurora_ribbon(painter, rect, center, elapsed * 0.14, rib_a1, rib_a2, 0.0);
+    draw_aurora_ribbon(painter, rect, center, -elapsed * 0.11 + 1.4, rib_b1, rib_b2, 1.0);
+
+    // 140 颗三层视差星尘（Theme A 深空星尘 / Theme B 缓慢上浮的深海微光星潮与气泡）
     let parallax_offset = (center.x - rect.center().x) * 0.18;
     let mut mid_bright_stars: Vec<(Pos2, f32, Color32)> = Vec::with_capacity(48);
 
     for i in 0..140 {
         let fi = i as f32;
         let layer = if i < 72 {
-            0 // 远层
+            0
         } else if i < 118 {
-            1 // 中层
+            1
         } else {
-            2 // 近层
+            2
         };
         let speed = match layer {
             0 => 0.0012,
@@ -512,8 +552,15 @@ fn draw_deep_space_backdrop(
             _ => 0.85,
         };
 
-        let u = (fi * 0.754_877_6 + 0.137 + elapsed * speed).fract();
-        let v = (fi * 0.569_840_3 + 0.291 + (elapsed * 0.0005 * para)).fract();
+        let (u, v) = if is_whale {
+            let drift_u = (fi * 0.754_877_6 + 0.137 + (elapsed * 0.18 + fi).sin() * 0.004 * para).rem_euclid(1.0);
+            let rise_v = (fi * 0.569_840_3 + 0.291 - elapsed * speed * 1.45).rem_euclid(1.0);
+            (drift_u, rise_v)
+        } else {
+            let drift_u = (fi * 0.754_877_6 + 0.137 + elapsed * speed).fract();
+            let drift_v = (fi * 0.569_840_3 + 0.291 + (elapsed * 0.0005 * para)).fract();
+            (drift_u, drift_v)
+        };
         let sx = rect.left() + (u * rect.width() + parallax_offset * para).rem_euclid(rect.width());
         let sy = rect.top() + v * rect.height();
 
@@ -525,11 +572,20 @@ fn draw_deep_space_backdrop(
             _ => 210.0,
         };
         let alpha = (twinkle * base_a) as u8;
-        let col = match i % 5 {
-            0 | 3 => Color32::from_rgba_unmultiplied(238, 244, 255, alpha),
-            1 => with_alpha(palette::ICE_BLUE, alpha),
-            2 => with_alpha(palette::NEON_CYAN, (alpha as f32 * 0.88) as u8),
-            _ => with_alpha(palette::VIOLET, (alpha as f32 * 0.86) as u8),
+        let col = if is_whale {
+            match i % 5 {
+                0 | 3 => Color32::from_rgba_unmultiplied(240, 246, 255, alpha),
+                1 => with_alpha(Color32::from_rgb(0x38, 0xBD, 0xF8), alpha),
+                2 => with_alpha(Color32::from_rgb(0x3B, 0x82, 0xF6), (alpha as f32 * 0.92) as u8),
+                _ => with_alpha(Color32::from_rgb(0xEA, 0xB3, 0x64), (alpha as f32 * 0.85) as u8),
+            }
+        } else {
+            match i % 5 {
+                0 | 3 => Color32::from_rgba_unmultiplied(238, 244, 255, alpha),
+                1 => with_alpha(palette::ICE_BLUE, alpha),
+                2 => with_alpha(palette::NEON_CYAN, (alpha as f32 * 0.88) as u8),
+                _ => with_alpha(palette::VIOLET, (alpha as f32 * 0.86) as u8),
+            }
         };
         let r = match layer {
             0 => 0.85,
@@ -540,30 +596,154 @@ fn draw_deep_space_backdrop(
         if layer == 1 {
             mid_bright_stars.push((p, twinkle, col));
         }
-        painter.circle_filled(p, r, col);
-        if layer == 2 && i % 3 == 0 {
-            // 近层亮星叠微柔晕与精致十字星芒
-            painter.circle_filled(p, r * 2.8, with_alpha(col, alpha / 5));
-            let arm = r * 2.9 * twinkle;
-            let s = mk_stroke(0.75, with_alpha(col, alpha / 2));
-            painter.line_segment([pos2(p.x - arm, p.y), pos2(p.x + arm, p.y)], s);
-            painter.line_segment([pos2(p.x, p.y - arm), pos2(p.x, p.y + arm)], s);
+
+        if is_whale && layer == 2 && i % 2 == 0 {
+            // Theme B 近层化为晶莹上浮深海微光气泡（左上月白高光泡壁）
+            draw_galaxy_bubble(painter, p, r * 2.15 + (i % 3) as f32 * 0.85, col, alpha);
+        } else {
+            painter.circle_filled(p, r, col);
+            if layer == 2 && i % 3 == 0 {
+                painter.circle_filled(p, r * 2.8, with_alpha(col, alpha / 5));
+                let arm = r * 2.9 * twinkle;
+                let s = mk_stroke(0.75, with_alpha(col, alpha / 2));
+                painter.line_segment([pos2(p.x - arm, p.y), pos2(p.x + arm, p.y)], s);
+                painter.line_segment([pos2(p.x, p.y - arm), pos2(p.x, p.y + arm)], s);
+            }
         }
     }
 
-    // 中层星尘自动挑选 7 对邻近亮星绘制极细 (0.6px, alpha 18..=30) 星座连线，深空层次飙升
-    draw_constellation_links(painter, &mid_bright_stars, rect, min_side);
+    // Theme A 远景飘浮晶蝶星尘（6 只低透明微光晶蝶在深空外缘慢舞）
+    if !is_whale {
+        draw_drifting_galaxy_butterflies(painter, rect, center, min_side, elapsed);
+    }
+
+    // 中层星尘自动挑选 7 对邻近亮星绘制极细 (0.6px, alpha 18..=30) 星座/星潮连线
+    draw_constellation_links(painter, &mid_bright_stars, rect, min_side, theme);
 
     // 边缘径向暗角（四边柔和渐隐阴影框，聚焦中央星系）
-    draw_edge_vignette(painter, rect);
+    draw_edge_vignette(painter, rect, tp);
 }
 
-/// 在背景中层亮星中自动挑选 6–8 对邻近星体绘制 0.6px 极细星座连线（alpha 18..=30）。
+/// Theme A 专属：远景外围慢舞漂浮的 6 只微光矢量晶蝶星尘（低透明克制，呼应墨曜蝶影）。
+fn draw_drifting_galaxy_butterflies(
+    painter: &Painter,
+    rect: Rect,
+    center: Pos2,
+    min_side: f32,
+    elapsed: f32,
+) {
+    let orbit_r = min_side * 0.44;
+    for i in 0..6 {
+        let fi = i as f32;
+        let ang = fi * (TAU / 6.0) + elapsed * (0.045 + (i % 3) as f32 * 0.012);
+        let rad = orbit_r * (0.94 + 0.16 * (elapsed * 0.35 + fi * 1.3).sin());
+        let px = (center.x + ang.cos() * rad * 1.18).clamp(rect.left() + 26.0, rect.right() - 26.0);
+        let py = (center.y + ang.sin() * rad * 0.72).clamp(rect.top() + 36.0, rect.bottom() - 36.0);
+        let p = pos2(px, py);
+        let flap = (elapsed * (5.6 + (i % 3) as f32 * 0.9) + fi * 1.8).cos().abs().max(0.28);
+        let sz = 4.6 + (i % 3) as f32 * 1.2;
+        let col = if i % 2 == 0 {
+            palette::ICE_BLUE
+        } else {
+            palette::VIOLET
+        };
+        let a = (74.0 + 36.0 * ((elapsed * 1.4 + fi).sin() * 0.5 + 0.5)) as u8;
+        painter.circle_filled(p, sz * 1.8, with_alpha(col, a / 5));
+        let fill = with_alpha(col, a);
+        let lw = vec![
+            p,
+            p + vec2(-sz * 1.2 * flap, -sz * 0.85),
+            p + vec2(-sz * 1.3 * flap, sz * 0.15),
+            p + vec2(-sz * 0.2 * flap, sz * 0.25),
+        ];
+        let rw = vec![
+            p,
+            p + vec2(sz * 1.2 * flap, -sz * 0.85),
+            p + vec2(sz * 1.3 * flap, sz * 0.15),
+            p + vec2(sz * 0.2 * flap, sz * 0.25),
+        ];
+        painter.add(Shape::convex_polygon(lw, fill, Stroke::NONE));
+        painter.add(Shape::convex_polygon(rw, fill, Stroke::NONE));
+    }
+}
+
+/// Theme B 专属：深海星潮斜向丁达尔柔光柱。
+fn draw_galaxy_abyss_beams(painter: &Painter, rect: Rect, elapsed: f32) {
+    let beams: [(f32, f32, f32, Color32); 3] = [
+        (0.26, -0.32, 14.0, Color32::from_rgb(0x3B, 0x82, 0xF6)),
+        (0.54, -0.28, 16.0, Color32::from_rgb(0x38, 0xBD, 0xF8)),
+        (0.78, -0.25, 12.0, Color32::from_rgb(0xEA, 0xB3, 0x64)),
+    ];
+    let w = rect.width().max(300.0);
+    let h = rect.height().max(240.0);
+    for (idx, (x_frac, slant, peak_a, col)) in beams.into_iter().enumerate() {
+        let fi = idx as f32;
+        let sway = (elapsed * (0.22 + fi * 0.06) + fi * 1.5).sin() * w * 0.02;
+        let top_x = rect.left() + w * x_frac + sway;
+        let hw = (w * 0.085).clamp(44.0, 140.0);
+        let mut mesh = Mesh::default();
+        let rows = 4usize;
+        for r in 0..=rows {
+            let v = r as f32 / rows as f32;
+            let py = rect.top() + v * h;
+            let cx = top_x + v * h * slant;
+            let cur_hw = hw * (0.6 + v * 0.7);
+            let env = (1.0 - v).powf(1.25) * (0.78 + 0.22 * (elapsed * 0.6 + fi).sin());
+            let mid_a = (peak_a * env).round().clamp(0.0, 20.0) as u8;
+            mesh.vertices.push(Vertex { pos: pos2(cx - cur_hw, py), uv: WHITE_UV, color: Color32::TRANSPARENT });
+            mesh.vertices.push(Vertex { pos: pos2(cx, py), uv: WHITE_UV, color: with_alpha(col, mid_a) });
+            mesh.vertices.push(Vertex { pos: pos2(cx + cur_hw, py), uv: WHITE_UV, color: Color32::TRANSPARENT });
+        }
+        for r in 0..rows {
+            let r0 = (r * 3) as u32;
+            let r1 = ((r + 1) * 3) as u32;
+            mesh.add_triangle(r0, r0 + 1, r1 + 1);
+            mesh.add_triangle(r0, r1 + 1, r1);
+            mesh.add_triangle(r0 + 1, r0 + 2, r1 + 2);
+            mesh.add_triangle(r0 + 1, r1 + 2, r1 + 1);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Theme B 专属：柔和水波纹扩散晕。
+fn draw_abyss_water_ripples(painter: &Painter, center: Pos2, min_side: f32, elapsed: f32) {
+    let seafoam = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let gold = Color32::from_rgb(0xEA, 0xB3, 0x64);
+    for k in 0..3 {
+        let phase = (elapsed * 0.14 + k as f32 / 3.0).fract();
+        let rr = min_side * (0.14 + phase * 0.44);
+        let alpha = ((1.0 - phase).powf(2.1) * 28.0).round() as u8;
+        if alpha > 1 {
+            let col = if k == 2 { gold } else { seafoam };
+            painter.circle_stroke(center, rr, mk_stroke(1.1, with_alpha(col, alpha)));
+        }
+    }
+}
+
+/// Theme B 专属：晶莹深海微光气泡星尘（带左上月白高光泡壁）。
+fn draw_galaxy_bubble(painter: &Painter, p: Pos2, r: f32, tint: Color32, alpha: u8) {
+    let af = alpha as f32 / 255.0;
+    painter.circle_filled(p, r, with_alpha(tint, (30.0 * af) as u8));
+    painter.circle_stroke(
+        p,
+        r,
+        mk_stroke(0.85, with_alpha(lerp_color(tint, Color32::from_rgb(0xE0, 0xF2, 0xFE), 0.5), (165.0 * af) as u8)),
+    );
+    painter.circle_filled(
+        p + vec2(-r * 0.34, -r * 0.34),
+        (r * 0.24).clamp(0.8, 2.0),
+        Color32::from_rgba_unmultiplied(245, 251, 255, (230.0 * af) as u8),
+    );
+}
+
+/// 在背景中层亮星中自动挑选 6–8 对邻近星体绘制 0.6px 极细星座/星潮连线（alpha 18..=30）。
 fn draw_constellation_links(
     painter: &Painter,
     stars: &[(Pos2, f32, Color32)],
     rect: Rect,
     min_side: f32,
+    theme: ThemeId,
 ) {
     if stars.len() < 4 {
         return;
@@ -602,6 +782,11 @@ fn draw_constellation_links(
     let mut degree = vec![0u8; stars.len()];
     let mut drawn = 0usize;
     let target_pairs = 7usize;
+    let base_tint = if theme == ThemeId::DeepSeekWhale {
+        Color32::from_rgb(0x38, 0xBD, 0xF8)
+    } else {
+        palette::ICE_BLUE
+    };
 
     for (i, j, dist) in candidates {
         if drawn >= target_pairs {
@@ -619,7 +804,7 @@ fn draw_constellation_links(
         let dist_fade = 1.0 - ((dist - min_dist) / (max_dist - min_dist).max(1.0)).clamp(0.0, 1.0);
         let avg_tw = (ta + tb) * 0.5;
         let alpha = (18.0 + (avg_tw * 0.65 + dist_fade * 0.35) * 12.0).clamp(18.0, 30.0) as u8;
-        let link_col = lerp_color(lerp_color(ca, cb, 0.5), palette::ICE_BLUE, 0.45);
+        let link_col = lerp_color(lerp_color(ca, cb, 0.5), base_tint, 0.45);
 
         painter.line_segment([pa, pb], mk_stroke(0.6, with_alpha(link_col, alpha)));
         // 星座端点极淡微光锚晕
@@ -629,7 +814,9 @@ fn draw_constellation_links(
     }
 }
 
-/// 视口外围缓慢旋转赤道天文刻度环（72 短刻度 + 12 方位长刻度 + 4 方位微星芒，alpha 14..=26）。
+/// 双世界外圈仪轨：
+/// - Theme A：缓慢旋转银色赤道天文刻度环（72 短刻度 + 12 方位长刻度 + 4 方位银白星芒）
+/// - Theme B：双层海潮鎏金罗盘刻度环（海沫青主环 + 鎏金贝壳外环 + 12 方位鎏金珍珠点 + 4 方位鎏金罗盘星芒）
 fn draw_astrolabe_equatorial_ring(
     painter: &Painter,
     rect: Rect,
@@ -637,35 +824,57 @@ fn draw_astrolabe_equatorial_ring(
     min_side: f32,
     elapsed: f32,
     telemetry: &GalaxyTelemetry<'_>,
+    theme: ThemeId,
 ) {
+    let is_whale = theme == ThemeId::DeepSeekWhale;
     let base_r = (rect.width().min(rect.height()) * 0.478).max(min_side * 0.465);
     let breathe = 1.0 + (elapsed * 0.45).sin() * 0.004;
     let ring_r = base_r * breathe;
     let outer_r = ring_r * 1.036;
 
+    let (default_accent, highlight_ring) = if is_whale {
+        (Color32::from_rgb(0x38, 0xBD, 0xF8), Color32::from_rgb(0xEA, 0xB3, 0x64))
+    } else {
+        (palette::ICE_BLUE, palette::STARLIGHT)
+    };
     let accent = telemetry
         .focused_dim
-        .map(|d| lerp_color(palette::ICE_BLUE, d.base_color(), 0.35))
-        .unwrap_or(palette::ICE_BLUE);
-    let starlight = palette::STARLIGHT;
+        .map(|d| lerp_color(default_accent, d.themed_color(theme), 0.35))
+        .unwrap_or(default_accent);
 
-    // 极淡双层赤道基础圆环（alpha 14~18）
-    painter.circle_stroke(center, ring_r, mk_stroke(0.8, with_alpha(accent, 18)));
-    painter.circle_stroke(center, outer_r, mk_stroke(0.6, with_alpha(starlight, 14)));
+    // 双层主外圈
+    painter.circle_stroke(center, ring_r, mk_stroke(0.85, with_alpha(accent, if is_whale { 26 } else { 18 })));
+    painter.circle_stroke(
+        center,
+        outer_r,
+        mk_stroke(if is_whale { 0.85 } else { 0.6 }, with_alpha(highlight_ring, if is_whale { 32 } else { 14 })),
+    );
 
-    // 缓慢旋转赤道刻度（72 个精细短刻度 + 12 个方位长刻度 + 4 方位微星芒）
-    let rot = elapsed * 0.026;
+    // 缓慢旋转刻度（72 短刻度 + 12 方位长刻度 + 4 方位微星芒）
+    let rot = elapsed * if is_whale { -0.022 } else { 0.026 };
     for i in 0..72 {
         let th = rot + (i as f32 / 72.0) * TAU;
         let is_cardinal = i % 18 == 0;
         let is_major = i % 6 == 0;
 
         let (in_len, out_len, width, alpha, col) = if is_cardinal {
-            (7.5, 9.0, 1.05, 26_u8, lerp_color(starlight, accent, 0.35))
+            (
+                7.8,
+                9.5,
+                1.1,
+                if is_whale { 40_u8 } else { 26_u8 },
+                if is_whale { highlight_ring } else { lerp_color(highlight_ring, accent, 0.35) },
+            )
         } else if is_major {
-            (5.5, 6.2, 0.92, 23_u8, accent)
+            (
+                5.5,
+                6.4,
+                0.95,
+                if is_whale { 32_u8 } else { 23_u8 },
+                if is_whale { highlight_ring } else { accent },
+            )
         } else {
-            (2.4, 2.8, 0.68, 16_u8, accent)
+            (2.4, 2.8, 0.68, if is_whale { 20_u8 } else { 16_u8 }, accent)
         };
 
         let cos_t = th.cos();
@@ -676,19 +885,18 @@ fn draw_astrolabe_equatorial_ring(
 
         if is_major && !is_cardinal {
             let dot_p = pos2(center.x + cos_t * (outer_r + 3.5), center.y + sin_t * (outer_r + 3.5));
-            painter.circle_filled(dot_p, 1.35, with_alpha(starlight, 22));
+            painter.circle_filled(dot_p, if is_whale { 1.75 } else { 1.35 }, with_alpha(highlight_ring, if is_whale { 36 } else { 22 }));
         }
 
         if is_cardinal {
-            // 4 方位微星芒 + 外轨极淡引导弧
             let star_p = pos2(
                 center.x + cos_t * (outer_r + 8.5),
                 center.y + sin_t * (outer_r + 8.5),
             );
-            painter.circle_filled(star_p, 6.5, with_alpha(accent, 14));
-            draw_vector_four_star(painter, star_p, 4.4, with_alpha(starlight, 26));
+            painter.circle_filled(star_p, 6.8, with_alpha(accent, if is_whale { 22 } else { 14 }));
+            draw_vector_four_star(painter, star_p, 4.6, with_alpha(highlight_ring, if is_whale { 44 } else { 26 }));
 
-            let arc_span = 0.14;
+            let arc_span = 0.15;
             draw_arc_polyline(
                 painter,
                 center,
@@ -696,7 +904,7 @@ fn draw_astrolabe_equatorial_ring(
                 th - arc_span,
                 th + arc_span,
                 10,
-                mk_stroke(0.9, with_alpha(accent, 20)),
+                mk_stroke(1.0, with_alpha(if is_whale { highlight_ring } else { accent }, if is_whale { 34 } else { 20 })),
             );
         }
     }
@@ -739,7 +947,7 @@ fn draw_aurora_ribbon(
     }
 }
 
-fn draw_edge_vignette(painter: &Painter, rect: Rect) {
+fn draw_edge_vignette(painter: &Painter, rect: Rect, tp: ThemePalette) {
     let layers = 7;
     let max_depth = rect.width().min(rect.height()) * 0.16;
     for i in 0..layers {
@@ -750,7 +958,7 @@ fn draw_edge_vignette(painter: &Painter, rect: Rect) {
         if alpha == 0 {
             continue;
         }
-        let col = Color32::from_rgba_unmultiplied(4, 6, 12, alpha);
+        let col = with_alpha(tp.bg_deep, alpha);
         // 上下暗角带
         painter.rect_filled(
             Rect::from_min_max(
@@ -788,7 +996,10 @@ fn draw_edge_vignette(painter: &Painter, rect: Rect) {
     }
 }
 
-/// 真·体积辉光星核：26 层平滑指数衰减径向光晕 + 双层反向星盘刻线环 + 心跳呼吸脉冲。
+/// 真·双世界体积辉光星核：
+/// - Theme A（墨曜蝶影）：月白 -> 极光青 -> 冰蓝 -> 薰衣草紫 26 层体积辉光 + 银色星盘刻线环
+/// - Theme B（深海鲸歌）：月白 -> 海沫青 -> 钴蓝 -> 鎏金贝壳色 26 层体积辉光 + 双层鎏金海潮罗盘刻线环 + 柔和水波扩散晕
+#[allow(clippy::too_many_arguments)]
 fn draw_volumetric_core(
     painter: &Painter,
     center: Pos2,
@@ -797,30 +1008,49 @@ fn draw_volumetric_core(
     elapsed: f32,
     smooth_sessions: f32,
     telemetry: &GalaxyTelemetry<'_>,
+    theme: ThemeId,
+    tp: ThemePalette,
 ) {
+    let is_whale = theme == ThemeId::DeepSeekWhale;
     let heartbeat = 1.0 + (elapsed * 2.1).sin() * 0.032 + (elapsed * 4.2).sin() * 0.012;
     let core_r = base_core_r * heartbeat;
+
+    let (base_pri, base_mid, base_out, ring_accent) = if is_whale {
+        (
+            Color32::from_rgb(0x38, 0xBD, 0xF8), // 海沫青
+            Color32::from_rgb(0x3B, 0x82, 0xF6), // 钴蓝
+            Color32::from_rgb(0xEA, 0xB3, 0x64), // 鎏金贝壳色
+            Color32::from_rgb(0xEA, 0xB3, 0x64),
+        )
+    } else {
+        (
+            palette::NEON_CYAN,
+            palette::ICE_BLUE,
+            Color32::from_rgb(0x7C, 0x5C, 0xFA),
+            palette::VIOLET,
+        )
+    };
 
     let primary_glow = if !telemetry.online {
         palette::SOFT_RED
     } else if let Some(fdim) = telemetry.focused_dim {
-        lerp_color(palette::NEON_CYAN, fdim.base_color(), 0.45)
+        lerp_color(base_pri, fdim.themed_color(theme), 0.45)
     } else {
-        palette::NEON_CYAN
+        base_pri
     };
     let mid_glow = if telemetry.online {
-        palette::ICE_BLUE
+        base_mid
     } else {
         Color32::from_rgb(0xFB, 0x92, 0x3C)
     };
     let outer_glow = if telemetry.online {
-        Color32::from_rgb(0x7C, 0x5C, 0xFA)
+        base_out
     } else {
         Color32::from_rgb(0x99, 0x1B, 0x1B)
     };
     let moon_white = Color32::from_rgb(0xF2, 0xF8, 0xFF);
 
-    // 1. 26 层平滑指数衰减体积辉光（月白 -> 冰青 -> 冰蓝 -> 深靛紫，彻底消除硬边阶梯）
+    // 1. 26 层平滑指数衰减体积辉光
     let layers = 26;
     for i in (0..layers).rev() {
         let t = i as f32 / (layers - 1) as f32;
@@ -837,7 +1067,7 @@ fn draw_volumetric_core(
         painter.circle_filled(center, r, with_alpha(col, a));
     }
 
-    // 1b. 3 条极柔和慢旋日冕弧丝（在呼吸周期中微幅膨胀回落，两端平滑渐隐）
+    // 1b. 3 条极柔和慢旋日冕 / 海潮流光弧丝
     for c in 0..3 {
         let fc = c as f32;
         let breath = (elapsed * 1.35 + fc * 2.094).sin();
@@ -852,7 +1082,7 @@ fn draw_volumetric_core(
         let filament_col = match c {
             0 => lerp_color(moon_white, primary_glow, 0.55),
             1 => lerp_color(primary_glow, mid_glow, 0.55),
-            _ => lerp_color(mid_glow, outer_glow, 0.45),
+            _ => lerp_color(mid_glow, outer_glow, 0.55),
         };
         let segs = 22;
         let mut prev_p: Option<Pos2> = None;
@@ -878,29 +1108,34 @@ fn draw_volumetric_core(
         }
     }
 
-    // 2. 柔和心跳呼吸光波脉冲圈（2 道平滑扩散与平方衰减）
-    for k in 0..2 {
-        let phase = (elapsed * 0.24 + k as f32 * 0.5).fract();
+    // 2. 柔和心跳呼吸光波 / 深海水波扩散涟漪
+    let pulse_count = if is_whale { 3 } else { 2 };
+    for k in 0..pulse_count {
+        let phase = (elapsed * 0.24 + k as f32 / pulse_count as f32).fract();
         let pulse_r = core_r * 1.15 + phase * min_side * 0.28;
-        let a = ((1.0 - phase).powf(2.2) * 46.0) as u8;
+        let a = ((1.0 - phase).powf(2.2) * 48.0) as u8;
         if a > 1 {
+            let pcol = if is_whale && k == 2 {
+                ring_accent
+            } else {
+                primary_glow
+            };
             painter.circle_stroke(
                 center,
                 pulse_r,
-                mk_stroke(1.15, with_alpha(primary_glow, a)),
+                mk_stroke(1.15, with_alpha(pcol, a)),
             );
         }
     }
 
-    // 3. 精细双层反向慢旋星盘刻线环（Astrolabe dashed ticks + 4 方向星芒点）
+    // 3. 精细双层反向慢旋星盘 / 鎏金海潮罗盘刻线环
     let outer_ring_r = core_r * 1.54;
     let inner_ring_r = core_r * 1.24;
 
-    // 外圈柔线 + 36 道顺时针旋转短刻度
     painter.circle_stroke(
         center,
         outer_ring_r,
-        mk_stroke(0.85, with_alpha(mid_glow, 48)),
+        mk_stroke(0.9, with_alpha(if is_whale { ring_accent } else { mid_glow }, if is_whale { 74 } else { 48 })),
     );
     let rot_cw = elapsed * 0.14;
     for i in 0..36 {
@@ -910,11 +1145,12 @@ fn draw_volumetric_core(
         let r1 = outer_ring_r + if major { 5.0 } else { 2.4 };
         let p0 = pos2(center.x + th.cos() * r0, center.y + th.sin() * r0);
         let p1 = pos2(center.x + th.cos() * r1, center.y + th.sin() * r1);
+        let major_col = if is_whale { ring_accent } else { moon_white };
         painter.line_segment(
             [p0, p1],
             mk_stroke(
                 if major { 1.35 } else { 0.8 },
-                with_alpha(if major { moon_white } else { primary_glow }, if major { 155 } else { 72 }),
+                with_alpha(if major { major_col } else { primary_glow }, if major { 172 } else { 76 }),
             ),
         );
         if major {
@@ -922,7 +1158,12 @@ fn draw_volumetric_core(
                 center.x + th.cos() * (outer_ring_r + 8.5),
                 center.y + th.sin() * (outer_ring_r + 8.5),
             );
-            draw_vector_four_star(painter, star_pos, 4.2, with_alpha(primary_glow, 190));
+            draw_vector_four_star(
+                painter,
+                star_pos,
+                4.2,
+                with_alpha(if is_whale { ring_accent } else { primary_glow }, 200),
+            );
         }
     }
 
@@ -932,33 +1173,33 @@ fn draw_volumetric_core(
         let a0 = rot_ccw + (i as f32 / 18.0) * TAU;
         let a1 = a0 + (TAU / 18.0) * 0.56;
         let col = if i % 3 == 0 {
-            with_alpha(palette::VIOLET, 128)
+            with_alpha(ring_accent, 146)
         } else {
-            with_alpha(primary_glow, 78)
+            with_alpha(primary_glow, 84)
         };
         draw_arc_polyline(painter, center, inner_ring_r, a0, a1, 6, mk_stroke(1.15, col));
     }
 
-    // 4. 墨曜玻璃晶芯（微暗通透球体 + 顶部月白微高光 + 细腻极光描边，保证中央字阶清晰高级）
+    // 4. 双世界暗玻璃晶芯（Theme A 墨曜蓝黑 / Theme B 深海蓝宝）
     painter.circle_filled(
         center,
         core_r * 0.96,
-        Color32::from_rgba_unmultiplied(10, 16, 30, 218),
+        with_alpha(tp.bg_card, 224),
     );
     painter.circle_filled(
         center + vec2(-core_r * 0.16, -core_r * 0.22),
         core_r * 0.62,
-        with_alpha(primary_glow, 22),
+        with_alpha(primary_glow, 24),
     );
     painter.circle_stroke(
         center,
         core_r * 0.96,
-        mk_stroke(1.5, with_alpha(primary_glow, 175)),
+        mk_stroke(1.5, with_alpha(if is_whale { ring_accent } else { primary_glow }, 185)),
     );
     painter.circle_stroke(
         center,
         core_r * 0.88,
-        mk_stroke(0.8, with_alpha(moon_white, 56)),
+        mk_stroke(0.8, with_alpha(moon_white, 64)),
     );
 
     // 5. 中心纯净极简排版
@@ -967,7 +1208,7 @@ fn draw_volumetric_core(
         Align2::CENTER_CENTER,
         "AgentSoul",
         FontId::proportional(11.5),
-        with_alpha(palette::TEXT_PRIMARY, 232),
+        with_alpha(tp.text_primary, 236),
     );
     let session_str = if telemetry.online {
         format!("{}", smooth_sessions.round() as u64)
@@ -1009,7 +1250,7 @@ fn draw_volumetric_core(
         Align2::CENTER_CENTER,
         if telemetry.online { "活跃会话" } else { "Core 离线" },
         FontId::proportional(10.0),
-        with_alpha(palette::TEXT_SECONDARY, 220),
+        with_alpha(tp.text_secondary, 224),
     );
 }
 
@@ -1531,6 +1772,7 @@ fn draw_planet_capsule_label(
     item: &SatelliteRenderItem,
     label_rect: Rect,
     elapsed: f32,
+    tp: ThemePalette,
 ) {
     let dim_factor = if item.is_dimmed { 0.42 } else { 1.0 };
     let active = item.is_focused || item.is_hovered;
@@ -1557,17 +1799,17 @@ fn draw_planet_capsule_label(
     let bg_a = if active {
         232_u8
     } else {
-        (196.0 * dim_factor) as u8
+        (198.0 * dim_factor) as u8
     };
     let border_a = if active {
-        210_u8
+        214_u8
     } else {
-        (95.0 * dim_factor) as u8
+        (102.0 * dim_factor) as u8
     };
     painter.rect_filled(
         label_rect,
         CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(11, 16, 28, bg_a),
+        with_alpha(tp.bg_card, bg_a),
     );
     // 顶部极细玻璃高光边
     painter.line_segment(
@@ -1613,20 +1855,24 @@ fn draw_planet_capsule_label(
         text,
         FontId::proportional(if active { 11.5 } else { 11.0 }),
         if active {
-            palette::TEXT_PRIMARY
+            tp.text_primary
         } else {
-            with_alpha(palette::TEXT_SECONDARY, (235.0 * dim_factor) as u8)
+            with_alpha(tp.text_secondary, (235.0 * dim_factor) as u8)
         },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_corner_hud(
     painter: &Painter,
     rect: Rect,
     elapsed: f32,
     t: &GalaxyTelemetry<'_>,
     zoom: f32,
+    theme: ThemeId,
+    tp: ThemePalette,
 ) {
+    let is_whale = theme == ThemeId::DeepSeekWhale;
     let h = t.health;
     let sessions = h
         .and_then(|x| x.sessions)
@@ -1651,28 +1897,33 @@ fn draw_corner_hud(
     let tl_w = (rect.width() * 0.255).clamp(296.0, 356.0).min((rect.width() * 0.34).max(240.0));
     let tl = Rect::from_min_size(rect.left_top() + vec2(side_pad, top_pad), vec2(tl_w, 82.0));
     let core_accent = if t.online {
-        palette::NEON_CYAN
+        if is_whale {
+            Color32::from_rgb(0x38, 0xBD, 0xF8)
+        } else {
+            palette::NEON_CYAN
+        }
     } else {
         palette::SOFT_RED
     };
-    draw_aurora_glass_card(painter, tl, core_accent, 222);
+    draw_aurora_glass_card(painter, tl, core_accent, 224, tp);
 
     // 矢量呼吸灯（绝不使用易乱码圆点字符）
     let pulse = 0.55 + 0.45 * (elapsed * 3.0).sin().abs();
     let dot_c = pos2(tl.left() + 18.0, tl.top() + 21.0);
     painter.circle_filled(dot_c, 6.8, with_alpha(core_accent, (pulse * 58.0) as u8));
     painter.circle_filled(dot_c, 3.3, core_accent);
-    painter.circle_filled(dot_c + vec2(-0.9, -0.9), 1.1, palette::STARLIGHT);
+    painter.circle_filled(dot_c + vec2(-0.9, -0.9), 1.1, tp.text_primary);
 
+    let core_title = if is_whale { "深海星潮核心" } else { "墨曜核心" };
     painter.text(
         tl.left_top() + vec2(29.0, 13.0),
         Align2::LEFT_TOP,
         format!(
-            "墨曜核心 {}",
+            "{core_title} {}",
             h.and_then(|x| x.version.as_deref()).unwrap_or("v4")
         ),
         FontId::proportional(13.2),
-        palette::STARLIGHT,
+        tp.text_primary,
     );
 
     // 右侧微延迟徽章
@@ -1703,14 +1954,14 @@ fn draw_corner_hud(
         Align2::LEFT_TOP,
         truncate_chars(&line2_raw, line2_budget),
         FontId::proportional(11.2),
-        palette::TEXT_SECONDARY,
+        tp.text_secondary,
     );
     painter.text(
         tl.left_top() + vec2(14.0, 59.0),
         Align2::LEFT_TOP,
         "悬停星球查实时指标 · 点击聚焦六层抽屉",
         FontId::proportional(10.5),
-        palette::TEXT_MUTED,
+        tp.text_muted,
     );
 
     // 右上角高定暗玻璃 HUD：LLM & 宿主连接/安装严格分离统计 & 联邦星网
@@ -1740,15 +1991,25 @@ fn draw_corner_hud(
             pos2(rect.right() - tr_w - side_pad, rect.top() + top_pad),
             vec2(tr_w, 82.0),
         );
-        let accent = if conn_n > 0 {
+        let accent = if is_whale {
+            if conn_n > 0 {
+                Color32::from_rgb(0x3B, 0x82, 0xF6)
+            } else {
+                Color32::from_rgb(0xEA, 0xB3, 0x64)
+            }
+        } else if conn_n > 0 {
             palette::ICE_BLUE
         } else {
             palette::VIOLET
         };
-        draw_aurora_glass_card(painter, tr, accent, (222.0 * tr_vis) as u8);
+        draw_aurora_glass_card(painter, tr, accent, (224.0 * tr_vis) as u8, tp);
 
         let llm_col = if llm_ok {
-            palette::NEON_CYAN
+            if is_whale {
+                Color32::from_rgb(0x38, 0xBD, 0xF8)
+            } else {
+                palette::NEON_CYAN
+            }
         } else {
             palette::AMBER
         };
@@ -1772,7 +2033,7 @@ fn draw_corner_hud(
             Align2::LEFT_TOP,
             format!("宿主管线: 控制接入 {conn_n} · 本地安装 {inst_n}"),
             FontId::proportional(11.2),
-            with_alpha(palette::TEXT_PRIMARY, (236.0 * tr_vis) as u8),
+            with_alpha(tp.text_primary, (236.0 * tr_vis) as u8),
         );
         let fed_txt = h
             .and_then(|x| x.federation.as_ref())
@@ -1783,19 +2044,23 @@ fn draw_corner_hud(
             Align2::LEFT_TOP,
             fed_txt,
             FontId::proportional(10.5),
-            with_alpha(palette::TEXT_SECONDARY, (220.0 * tr_vis) as u8),
+            with_alpha(tp.text_secondary, (220.0 * tr_vis) as u8),
         );
     }
 }
 
-/// 底部上方「HMM 图脉冲 · Top-1 主动联想」微光浮窗胶囊。
+/// 底部上方「HMM 图脉冲 · Top-1 主动联想」微光浮窗胶囊（双世界色板无缝自适应）。
+#[allow(clippy::too_many_arguments)]
 fn draw_hmm_pulse_capsule(
     painter: &Painter,
     bounds: Rect,
     anchor_x: f32,
     elapsed: f32,
     title: &str,
+    theme: ThemeId,
+    tp: ThemePalette,
 ) {
+    let is_whale = theme == ThemeId::DeepSeekWhale;
     let max_cap_w = if bounds.width() >= 1600.0 {
         640.0_f32
     } else {
@@ -1812,7 +2077,12 @@ fn draw_hmm_pulse_capsule(
     );
     let capsule = Rect::from_center_size(pos2(cx, bounds.bottom() - 28.0), vec2(content_w, 34.0));
 
-    draw_aurora_glass_card(painter, capsule, palette::VIOLET, 228);
+    let (cap_accent, scan_col) = if is_whale {
+        (Color32::from_rgb(0x3B, 0x82, 0xF6), Color32::from_rgb(0xEA, 0xB3, 0x64))
+    } else {
+        (palette::VIOLET, palette::NEON_CYAN)
+    };
+    draw_aurora_glass_card(painter, capsule, cap_accent, 230, tp);
 
     // 顶部柔和流光扫过细丝（双层辉光 + 芯线，自然穿行）
     let scan_t = (elapsed * 0.30).fract();
@@ -1825,30 +2095,30 @@ fn draw_hmm_pulse_capsule(
     let top_y = capsule.top() + 1.0;
     painter.line_segment(
         [pos2(sx0, top_y), pos2(sx1, top_y)],
-        mk_stroke(3.2, with_alpha(palette::NEON_CYAN, 38)),
+        mk_stroke(3.2, with_alpha(scan_col, 40)),
     );
     painter.line_segment(
         [pos2(sx0 + 6.0, top_y), pos2(sx1 - 6.0, top_y)],
-        mk_stroke(1.25, with_alpha(palette::NEON_CYAN, 178)),
+        mk_stroke(1.25, with_alpha(scan_col, 182)),
     );
-    painter.circle_filled(pos2(sm, top_y), 2.0, with_alpha(palette::STARLIGHT, 170));
+    painter.circle_filled(pos2(sm, top_y), 2.0, with_alpha(tp.text_primary, 175));
 
     // 左侧矢量脉冲星芒图标
     let icon_c = pos2(capsule.left() + 19.0, capsule.center().y);
     let pulse = 0.65 + 0.35 * (elapsed * 3.6).sin().abs();
-    painter.circle_filled(icon_c, 8.2, with_alpha(palette::VIOLET, (pulse * 58.0) as u8));
-    draw_vector_four_star(painter, icon_c, 5.4, palette::NEON_CYAN);
+    painter.circle_filled(icon_c, 8.2, with_alpha(cap_accent, (pulse * 58.0) as u8));
+    draw_vector_four_star(painter, icon_c, 5.4, scan_col);
 
     // 标签胶囊
     let tag_r = Rect::from_min_size(
         pos2(capsule.left() + 31.0, capsule.center().y - 9.5),
         vec2(96.0, 19.0),
     );
-    painter.rect_filled(tag_r, CornerRadius::same(9), with_alpha(palette::VIOLET, 46));
+    painter.rect_filled(tag_r, CornerRadius::same(9), with_alpha(cap_accent, 46));
     painter.rect_stroke(
         tag_r,
         CornerRadius::same(9),
-        mk_stroke(0.85, with_alpha(palette::VIOLET, 145)),
+        mk_stroke(0.85, with_alpha(cap_accent, 145)),
         StrokeKind::Inside,
     );
     painter.text(
@@ -1856,7 +2126,7 @@ fn draw_hmm_pulse_capsule(
         Align2::CENTER_CENTER,
         "HMM 主动联想",
         FontId::proportional(10.5),
-        palette::STARLIGHT,
+        tp.text_primary,
     );
 
     painter.text(
@@ -1864,36 +2134,41 @@ fn draw_hmm_pulse_capsule(
         Align2::LEFT_CENTER,
         trimmed,
         FontId::proportional(11.5),
-        palette::TEXT_PRIMARY,
+        tp.text_primary,
     );
 }
 
-fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alpha: u8) {
+fn draw_aurora_glass_card(
+    painter: &Painter,
+    rect: Rect,
+    accent: Color32,
+    bg_alpha: u8,
+    tp: ThemePalette,
+) {
     let alpha_scale = bg_alpha as f32 / 255.0;
-    // 1. 双层深空投影（外软投影 + 内紧贴投影）
+    // 1. 双层深空/深海投影（外软投影 + 内紧贴投影）
     painter.rect_filled(
         rect.expand2(vec2(3.5, 4.0)).translate(vec2(0.0, 3.5)),
         CornerRadius::same(16),
-        Color32::from_rgba_unmultiplied(3, 5, 11, (76.0 * alpha_scale) as u8),
+        with_alpha(tp.bg_deep, (78.0 * alpha_scale) as u8),
     );
     painter.rect_filled(
         rect.expand(1.5).translate(vec2(0.0, 1.5)),
         CornerRadius::same(14),
-        Color32::from_rgba_unmultiplied(4, 7, 14, (112.0 * alpha_scale) as u8),
+        with_alpha(tp.bg_deep, (114.0 * alpha_scale) as u8),
     );
 
-    // 2. 基础暗玻璃圆角底 + 双层微渐变面（上亮星蓝 -> 下沉深空，带微极光折射）
-    let base_col = Color32::from_rgba_unmultiplied(9, 14, 25, bg_alpha);
-    painter.rect_filled(rect, CornerRadius::same(13), base_col);
+    // 2. 基础暗玻璃圆角底 + 双层微渐变面（自动切换墨曜蓝黑 / 深海午夜蓝宝）
+    painter.rect_filled(rect, CornerRadius::same(13), with_alpha(tp.bg_card, bg_alpha));
 
     if rect.width() > 20.0 && rect.height() > 16.0 {
         let inner = rect.shrink(2.0);
-        let top_tint = lerp_color(Color32::from_rgb(0x16, 0x22, 0x3B), accent, 0.14);
-        let mid_tint = Color32::from_rgb(0x0D, 0x15, 0x26);
-        let bot_tint = Color32::from_rgb(0x07, 0x0B, 0x15);
-        let top_c = with_alpha(top_tint, (92.0 * alpha_scale) as u8);
-        let mid_c = with_alpha(mid_tint, (32.0 * alpha_scale) as u8);
-        let bot_c = with_alpha(bot_tint, (68.0 * alpha_scale) as u8);
+        let top_tint = lerp_color(tp.bg_elevated, accent, 0.14);
+        let mid_tint = tp.bg_card;
+        let bot_tint = tp.bg_input;
+        let top_c = with_alpha(top_tint, (94.0 * alpha_scale) as u8);
+        let mid_c = with_alpha(mid_tint, (34.0 * alpha_scale) as u8);
+        let bot_c = with_alpha(bot_tint, (70.0 * alpha_scale) as u8);
         let ym = inner.top() + inner.height() * 0.44;
 
         let mut grad = Mesh::default();
@@ -1909,7 +2184,7 @@ fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alp
         grad.add_triangle(2, 5, 4);
         painter.add(Shape::mesh(grad));
 
-        // 顶部柔和极光溢光渐变带（中心淡晕向两端消散）
+        // 顶部柔和极光/海潮溢光渐变带（中心淡晕向两端消散）
         let inset = (rect.width() * 0.10).clamp(12.0, 34.0);
         let x0 = rect.left() + inset;
         let xm = rect.center().x;
@@ -1931,37 +2206,38 @@ fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alp
         shimmer.add_triangle(1, 5, 4);
         painter.add(Shape::mesh(shimmer));
 
-        // 顶部细腻极光细光丝（柔光外丝 + 月白混极光锐丝）
+        // 顶部细腻流光细丝
         let silk_l = x0 + (xm - x0) * 0.14;
         let silk_r = x1 - (x1 - xm) * 0.14;
         painter.line_segment(
             [pos2(silk_l, y_top), pos2(silk_r, y_top)],
             mk_stroke(2.4, with_alpha(accent, (48.0 * alpha_scale) as u8)),
         );
-        let silk_core = lerp_color(palette::STARLIGHT, accent, 0.42);
+        let silk_core = lerp_color(tp.text_primary, accent, 0.42);
         painter.line_segment(
             [pos2(silk_l + 8.0, y_top), pos2(silk_r - 8.0, y_top)],
             mk_stroke(1.0, with_alpha(silk_core, (165.0 * alpha_scale) as u8)),
         );
     }
 
-    // 3. 1px 外玻璃描边 + 0.75px 极细月白内高光描边
+    // 3. 1px 外玻璃描边 + 0.75px 极细内高光描边
     painter.rect_stroke(
         rect,
         CornerRadius::same(13),
-        mk_stroke(1.0, with_alpha(accent, (120.0 * alpha_scale) as u8)),
+        mk_stroke(1.0, with_alpha(accent, (124.0 * alpha_scale) as u8)),
         StrokeKind::Inside,
     );
     if rect.width() > 8.0 && rect.height() > 8.0 {
         painter.rect_stroke(
             rect.shrink(1.0),
             CornerRadius::same(12),
-            mk_stroke(0.75, Color32::from_rgba_unmultiplied(226, 236, 255, (20.0 * alpha_scale) as u8)),
+            mk_stroke(0.75, with_alpha(tp.text_primary, (20.0 * alpha_scale) as u8)),
             StrokeKind::Inside,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_satellite_tooltip(
     painter: &Painter,
     bounds: Rect,
@@ -1970,6 +2246,7 @@ fn draw_satellite_tooltip(
     accent: Color32,
     level_tag: &str,
     t: &GalaxyTelemetry<'_>,
+    tp: ThemePalette,
 ) {
     let layer = t.status.and_then(|s| s.layers.get(dim.key()));
     let mut lines = Vec::new();
@@ -1993,7 +2270,7 @@ fn draw_satellite_tooltip(
     y = y.clamp(bounds.top() + 98.0, (bounds.bottom() - box_h - 48.0).max(bounds.top() + 98.0));
     let r = Rect::from_min_size(pos2(x, y), vec2(box_w, box_h));
 
-    draw_aurora_glass_card(painter, r, accent, 236);
+    draw_aurora_glass_card(painter, r, accent, 236, tp);
     painter.text(
         r.left_top() + vec2(14.0, 12.0),
         Align2::LEFT_TOP,
@@ -2020,14 +2297,14 @@ fn draw_satellite_tooltip(
             Align2::LEFT_TOP,
             truncate_chars(k, 14),
             FontId::proportional(11.0),
-            palette::TEXT_SECONDARY,
+            tp.text_secondary,
         );
         painter.text(
             pos2(r.right() - 14.0, row_y),
             Align2::RIGHT_TOP,
             truncate_chars(v, 18),
             FontId::proportional(11.0),
-            palette::TEXT_PRIMARY,
+            tp.text_primary,
         );
     }
 }
@@ -2038,7 +2315,14 @@ fn draw_core_tooltip(
     center: Pos2,
     core_r: f32,
     t: &GalaxyTelemetry<'_>,
+    theme: ThemeId,
+    tp: ThemePalette,
 ) {
+    let accent = if theme == ThemeId::DeepSeekWhale {
+        Color32::from_rgb(0x38, 0xBD, 0xF8)
+    } else {
+        palette::NEON_CYAN
+    };
     let h = t.health;
     let box_w = 286.0;
     let box_h = 104.0;
@@ -2049,13 +2333,13 @@ fn draw_core_tooltip(
         ),
         vec2(box_w, box_h),
     );
-    draw_aurora_glass_card(painter, r, palette::NEON_CYAN, 236);
+    draw_aurora_glass_card(painter, r, accent, 236, tp);
     painter.text(
         r.left_top() + vec2(14.0, 12.0),
         Align2::LEFT_TOP,
         "AgentSoul Core 实时遥测",
         FontId::proportional(13.0),
-        palette::NEON_CYAN,
+        accent,
     );
     let pid = h
         .and_then(|x| x.pid)
@@ -2075,14 +2359,14 @@ fn draw_core_tooltip(
         Align2::LEFT_TOP,
         format!("Core PID: {pid} · 端口: {port}"),
         FontId::proportional(11.5),
-        palette::TEXT_PRIMARY,
+        tp.text_primary,
     );
     painter.text(
         r.left_top() + vec2(14.0, 56.0),
         Align2::LEFT_TOP,
         format!("Rust Kernel 内存占用: {k_rss}"),
         FontId::proportional(11.5),
-        palette::TEXT_SECONDARY,
+        tp.text_secondary,
     );
     painter.text(
         r.left_top() + vec2(14.0, 76.0),
@@ -2092,7 +2376,7 @@ fn draw_core_tooltip(
             h.and_then(|x| x.data_dir_tail.as_deref()).unwrap_or("--")
         ),
         FontId::proportional(11.0),
-        palette::TEXT_MUTED,
+        tp.text_muted,
     );
 }
 
@@ -2257,5 +2541,114 @@ mod tests {
                 "分辨率 {w}x{h} 无头渲染星系舞台应产出有效图元"
             );
         }
+    }
+
+    #[test]
+    fn test_dual_theme_galaxy_headless_zero_overlap_and_no_tofu() {
+        use crate::theme::set_active_theme;
+        use crate::ui_kit::check_text_no_tofu_symbols;
+
+        // 1. 双主题维度色板区分与文案零豆腐块校验
+        for dim in GalaxyDimension::ALL {
+            assert!(check_text_no_tofu_symbols(dim.label()));
+            assert!(check_text_no_tofu_symbols(dim.short_zh()));
+        }
+        for label in [
+            "墨曜核心 v4",
+            "深海星潮核心 v4",
+            "HMM 主动联想",
+            "活跃会话",
+            "Core 离线",
+            "悬停星球查实时指标 · 点击聚焦六层抽屉",
+        ] {
+            assert!(check_text_no_tofu_symbols(label));
+        }
+        assert_ne!(
+            GalaxyDimension::Capability.themed_color(ThemeId::YanqingObsidian),
+            GalaxyDimension::Capability.themed_color(ThemeId::DeepSeekWhale),
+            "双主题应具备鲜明独立色阶"
+        );
+
+        // 2. 双主题 × (1280x760 & 1920x1080) 无头渲染 + 6 颗维度标签严格零重叠校验
+        let ctx = egui::Context::default();
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            for (w, h) in [(1280.0_f32, 760.0_f32), (1920.0_f32, 1080.0_f32)] {
+                let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+                let center = pos2(bounds.center().x, bounds.center().y - 6.0);
+                let min_side = w.min(h);
+                let core_r = (min_side * 0.072).clamp(34.0, 56.0);
+
+                // 验证 6 颗标签在两个分辨率下经防重叠排斥解算后严格零重叠且无越界
+                let mut items = Vec::with_capacity(6);
+                for (idx, dim) in GalaxyDimension::ALL.iter().enumerate() {
+                    let spec = ORBIT_SPECS[idx];
+                    let rx = min_side * spec.radius_factor;
+                    let angle = golden_orbit_angle(idx, 4.2);
+                    let proj = project_orbit_3d(center, rx, spec.pitch_ratio, spec.tilt_rad, angle, min_side);
+                    items.push(SatelliteRenderItem {
+                        idx,
+                        dim: *dim,
+                        spec,
+                        rx,
+                        angle,
+                        proj,
+                        color: dim.themed_color(theme),
+                        health_ratio: 0.96,
+                        level_tag: "健康",
+                        is_focused: idx == 0,
+                        is_dimmed: idx != 0,
+                        is_hovered: false,
+                        sat_radius: 12.0,
+                    });
+                }
+                let layouts = solve_label_layouts(&items, center, core_r, bounds, 0.0, true);
+                assert_eq!(layouts.len(), 6);
+                for i in 0..layouts.len() {
+                    let r = layouts[i].rect;
+                    assert!(
+                        r.left() >= bounds.left() && r.right() <= bounds.right()
+                            && r.top() >= bounds.top() && r.bottom() <= bounds.bottom(),
+                        "标签越界: {r:?} in {bounds:?}"
+                    );
+                    for j in (i + 1)..layouts.len() {
+                        assert!(
+                            !r.intersects(layouts[j].rect),
+                            "主题 {:?} 分辨率 {w}x{h} 下标签 {i} 与 {j} 不应重叠: {:?} vs {:?}",
+                            theme,
+                            r,
+                            layouts[j].rect
+                        );
+                    }
+                }
+
+                // 无头实渲染验证
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(bounds);
+                let tel = GalaxyTelemetry {
+                    online: true,
+                    latency_ms: Some(9),
+                    health: None,
+                    status: None,
+                    harnesses: None,
+                    nebula_bg: None,
+                    focused_dim: Some(GalaxyDimension::Capability),
+                    camera_zoom: 0.85,
+                    ledger_total: Some(823),
+                    hmm_top_title: Some("深海星潮观测殿与墨曜蝶影双主题联动"),
+                };
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_galaxy_stage(ui, 4.2, 42.0, &tel);
+                    });
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "主题 {:?} 在 {w}x{h} 无头渲染星系舞台应产出图元",
+                    theme
+                );
+            }
+        }
+        set_active_theme(ThemeId::YanqingObsidian);
     }
 }

@@ -24,9 +24,14 @@ export const DEFAULT_WS_CANDIDATES = Object.freeze([
 ]);
 
 export const DEFAULT_ONEBOT_TOKEN_ENV = 'AGENT_SOUL_ONEBOT_TOKEN';
+export const DEFAULT_SNOWLUMA_WEBUI_URL = 'http://127.0.0.1:5099';
+
+const STANDARD_ONEBOT_PORTS = new Set([3000, 3001, 3002, 3003, 5700, 6700]);
+const SNOWLUMA_HOOK_TIMEOUT_RE = /(?:hook[^.\r\n]{0,60}(?:timeout|timed?\s*out|pending|hang|failed|retry)|ntqq[^.\r\n]{0,60}(?:hook|inject)[^.\r\n]{0,40}(?:timeout|fail|wait)|onebot[^.\r\n]{0,40}not\s+ready|wait(?:ing)?\s+for\s+qq\s+hook)/i;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 2000;
 const MAX_BODY_BYTES = 256 * 1024;
+const MAX_LOG_TAIL_BYTES = 32 * 1024;
 
 function normalizeHttpUrl(raw) {
   const s = String(raw == null ? '' : raw).trim();
@@ -282,6 +287,184 @@ async function probeSingleHttpGateway(httpUrl, { token = '', timeoutMs = DEFAULT
   };
 }
 
+function redactLogSnippet(line, secrets = []) {
+  let s = redactSecret(String(line || '').trim(), secrets);
+  s = s.replace(/[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\/\s"',;)]+/gi, '<USER_HOME>');
+  s = s.replace(/\/(?:Users|home)\/[^/\s"',;)]+/gi, '<USER_HOME>');
+  // 抹除日志中可能出现的高位数字账号（6-12 位数字），绝不透出真实 QQ 号
+  s = s.replace(/\b(?:qq|uin|user_id|self_id|group_id)[\s:=]+(\d{6,12})\b/gi, '$1=<ID>');
+  s = s.replace(/\b\d{7,12}\b/g, '<NUM>');
+  return s.slice(0, 140);
+}
+
+function readTailTextSafe(filePath, maxBytes = MAX_LOG_TAIL_BYTES) {
+  let fd = null;
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0) return '';
+    const len = Math.min(st.size, maxBytes);
+    const start = Math.max(0, st.size - len);
+    const buf = Buffer.allocUnsafe(len);
+    fd = fs.openSync(filePath, 'r');
+    const read = fs.readSync(fd, buf, 0, len, start);
+    return buf.subarray(0, read).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function deriveSnowLumaLogDirs({ snowlumaLogDir = '', onebotConfigPath = '', env = process.env } = {}) {
+  const dirs = [];
+  const pushDir = (d) => {
+    const s = String(d || '').trim();
+    if (!s) return;
+    try {
+      const abs = path.resolve(s);
+      if (fs.existsSync(abs) && fs.statSync(abs).isDirectory() && !dirs.includes(abs)) {
+        dirs.push(abs);
+      }
+    } catch { /* ignore */ }
+  };
+  if (snowlumaLogDir) pushDir(snowlumaLogDir);
+  if (env && env.SNOWLUMA_LOG_DIR) pushDir(env.SNOWLUMA_LOG_DIR);
+  if (env && env.SNOWLUMA_HOME) pushDir(path.join(String(env.SNOWLUMA_HOME), 'logs'));
+  const cfgPath = String(onebotConfigPath || (env && env.SNOW_CFG) || '').trim();
+  if (cfgPath) {
+    try {
+      const absCfg = path.resolve(cfgPath);
+      const base = path.dirname(absCfg);
+      pushDir(path.join(base, 'logs'));
+      pushDir(path.join(path.dirname(base), 'logs'));
+    } catch { /* ignore */ }
+  }
+  return dirs;
+}
+
+function scanSnowLumaHookLogs(dirs, secrets = []) {
+  if (!Array.isArray(dirs) || dirs.length === 0) {
+    return { checked: false, recentHookTimeout: false, hookTimeoutCount: 0, lastMatch: null };
+  }
+  const files = [];
+  for (const dir of dirs) {
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/\.(?:log|txt)$/i.test(name)) continue;
+        const abs = path.join(dir, name);
+        try {
+          const st = fs.statSync(abs);
+          if (st.isFile()) files.push({ abs, mtimeMs: st.mtimeMs });
+        } catch {}
+      }
+    } catch {}
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let count = 0;
+  let lastMatch = null;
+  for (const f of files.slice(0, 3)) {
+    const tail = readTailTextSafe(f.abs, MAX_LOG_TAIL_BYTES);
+    if (!tail) continue;
+    for (const line of tail.split(/\r?\n/)) {
+      if (SNOWLUMA_HOOK_TIMEOUT_RE.test(line)) {
+        count += 1;
+        lastMatch = redactLogSnippet(line, secrets);
+      }
+    }
+  }
+  return {
+    checked: true,
+    recentHookTimeout: count > 0,
+    hookTimeoutCount: count,
+    lastMatch,
+  };
+}
+
+/**
+ * 本地 SnowLuma WebUI（默认 127.0.0.1:5099）与近期 Hook 超时日志只读辅助探诊。
+ * 严禁硬编码私人用户名或 QQ 号，绝不发送或回显任何 token。
+ */
+export async function probeSnowLumaAux({
+  snowlumaWebUiUrl = '',
+  snowlumaLogDir = '',
+  onebotConfigPath = '',
+  env = process.env,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  tcpProbeImpl = tcpProbeUrl,
+  secrets = [],
+} = {}) {
+  const webUiUrl = normalizeHttpUrl(
+    snowlumaWebUiUrl || (env && env.SNOWLUMA_WEBUI_URL) || DEFAULT_SNOWLUMA_WEBUI_URL
+  ) || DEFAULT_SNOWLUMA_WEBUI_URL;
+
+  const t0 = Date.now();
+  let reachable = false;
+  let statusCode = 0;
+  let error = null;
+
+  const probeTimeout = Math.max(250, Math.min(Number(timeoutMs) || DEFAULT_PROBE_TIMEOUT_MS, 1200));
+  if (typeof fetchImpl === 'function') {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, probeTimeout);
+    try {
+      const res = await fetchImpl(webUiUrl + '/', {
+        method: 'GET',
+        headers: { accept: 'text/html,application/json,*/*' },
+        signal: ctrl.signal,
+      });
+      reachable = true;
+      statusCode = Number(res && res.status) || 200;
+      try { await res.body?.cancel?.(); } catch {}
+    } catch (err) {
+      const isAbort = Boolean(err && err.name === 'AbortError');
+      error = isAbort
+        ? 'TIMEOUT'
+        : redactSecret(String((err && err.cause && err.cause.code) || (err && err.code) || (err && err.message) || 'CONNECT_ERROR'), secrets);
+      // 若 fetch 异常非拒绝，可做一次纯 TCP 兜底确认
+      if (!isAbort && typeof tcpProbeImpl === 'function') {
+        const tcp = await tcpProbeImpl(webUiUrl, { timeoutMs: probeTimeout }).catch(() => null);
+        if (tcp && tcp.reachable) {
+          reachable = true;
+          error = null;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } else if (typeof tcpProbeImpl === 'function') {
+    const tcp = await tcpProbeImpl(webUiUrl, { timeoutMs: probeTimeout }).catch(() => null);
+    reachable = Boolean(tcp && tcp.reachable);
+    error = reachable ? null : ((tcp && tcp.error) || 'CONNECT_ERROR');
+  }
+
+  const logDirs = deriveSnowLumaLogDirs({ snowlumaLogDir, onebotConfigPath, env });
+  const hookLog = scanSnowLumaHookLogs(logDirs, secrets);
+
+  return {
+    webUi: {
+      url: webUiUrl,
+      reachable,
+      statusCode,
+      latencyMs: Date.now() - t0,
+      error,
+    },
+    hookLog,
+  };
+}
+
+function urlUsesStandardOneBotPort(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    const port = Number(u.port || 0);
+    return STANDARD_ONEBOT_PORTS.has(port);
+  } catch {
+    return false;
+  }
+}
+
 async function probeQqGatewayInternal({
   config = {},
   onebotConfigPath = '',
@@ -289,6 +472,9 @@ async function probeQqGatewayInternal({
   wsUrl = '',
   token = '',
   tokenEnv = '',
+  snowlumaWebUiUrl = '',
+  snowlumaLogDir = '',
+  probeSnowLuma = undefined,
   env = process.env,
   timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
   fetchImpl = globalThis.fetch,
@@ -366,6 +552,7 @@ async function probeQqGatewayInternal({
   // 精准四态归类：ready | auth_failed | not_logged_in | gateway_offline
   let status = 'gateway_offline';
   let substatus = null;
+  let reason = null;
   let hint = '';
   let nextAction = 'start_gateway';
 
@@ -396,6 +583,47 @@ async function probeQqGatewayInternal({
     nextAction = 'ready';
   }
 
+  // ★ Stage 3 SnowLuma 增强辅助探诊：
+  //   当 3002/3003 等标准 OneBot 端口不通（或显式指定了 SnowLuma WebUI/日志目录）时，
+  //   只读探测本地 SnowLuma WebUI (默认 127.0.0.1:5099) 与近期 Hook 超时日志。
+  const onebotPortsOffline = (!selectedHttp || !selectedHttp.reachable) || (!selectedWs || !selectedWs.reachable);
+  const targetsStandardOneBot = !explicitHttp && !explicitWs
+    || httpCandidates.some(urlUsesStandardOneBotPort)
+    || wsCandidates.some(urlUsesStandardOneBotPort);
+  const explicitSnowLumaRequested = Boolean(
+    probeSnowLuma === true
+    || snowlumaWebUiUrl
+    || snowlumaLogDir
+    || (env && (env.SNOWLUMA_WEBUI_URL || env.SNOWLUMA_LOG_DIR))
+  );
+  const shouldRunSnowLumaAux = probeSnowLuma !== false
+    && onebotPortsOffline
+    && (explicitSnowLumaRequested || targetsStandardOneBot);
+
+  let snowluma = null;
+  if (shouldRunSnowLumaAux) {
+    snowluma = await probeSnowLumaAux({
+      snowlumaWebUiUrl,
+      snowlumaLogDir,
+      onebotConfigPath,
+      env,
+      timeoutMs,
+      fetchImpl,
+      tcpProbeImpl,
+      secrets: [secretToken],
+    });
+    if (snowluma && snowluma.webUi && snowluma.webUi.reachable) {
+      status = 'gateway_offline';
+      substatus = 'snowluma_hook_pending';
+      reason = 'snowluma_hook_pending';
+      nextAction = 'check_snowluma_hook';
+      const logExtra = snowluma.hookLog && snowluma.hookLog.recentHookTimeout
+        ? `（近期日志检出 ${snowluma.hookLog.hookTimeoutCount} 次 Hook 超时）`
+        : '';
+      hint = `检测到 SnowLuma WebUI (${snowluma.webUi.url}) 在线，但 OneBot HTTP/WS 端口尚未就绪（snowluma_hook_pending）${logExtra}。通常是 QQ 客户端 Hook 注入挂起或未登录，请检查 QQ 客户端并重新启动注入后再试。`;
+    }
+  }
+
   const configSource = explicitHttp || explicitWs
     ? 'explicit'
     : (parsedObCfg && (selectedHttp?.url === obCfgHttp || selectedWs?.url === obCfgWs))
@@ -410,6 +638,7 @@ async function probeQqGatewayInternal({
     ok: status === 'ready',
     status,
     substatus,
+    ...(reason ? { reason } : {}),
     http: {
       url: selectedHttp ? selectedHttp.url : (httpCandidates[0] || ''),
       reachable: Boolean(selectedHttp && selectedHttp.reachable),
@@ -428,6 +657,7 @@ async function probeQqGatewayInternal({
       userId: selectedHttp ? selectedHttp.userId : '',
       nickname: selectedHttp ? selectedHttp.nickname : '',
     },
+    ...(snowluma ? { snowluma } : {}),
     hasToken: Boolean(secretToken),
     tokenEnv: resolvedTokenEnv || (secretToken ? DEFAULT_ONEBOT_TOKEN_ENV : ''),
     tokenSource,
@@ -864,6 +1094,8 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
         httpUrl: sp.get('httpUrl') || '',
         wsUrl: sp.get('wsUrl') || '',
         tokenEnv: sp.get('tokenEnv') || '',
+        snowlumaWebUiUrl: sp.get('snowlumaWebUiUrl') || '',
+        snowlumaLogDir: sp.get('snowlumaLogDir') || '',
         env: deps.env || process.env,
         timeoutMs: Number(sp.get('timeoutMs')) || DEFAULT_PROBE_TIMEOUT_MS,
         fetchImpl: deps.fetchImpl || globalThis.fetch,

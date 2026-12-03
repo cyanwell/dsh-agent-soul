@@ -7,7 +7,8 @@ import { accept as wsAccept } from '../control/ws.mjs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { FRAME } from '../session/frame.mjs';
 import { loadConfig, appRoot, resolvePath, DEFAULTS, statusDirOf, wakerDeliveredFileOf, secretStorePath, describeApiKeyRef, devPathOr, diaryDirOf } from '../config.mjs';
 // ★ 2026-11-10（G2a）：写面的判据不在这张路由表里 —— 只有一份，在 security/write-manifest.mjs。
@@ -58,6 +59,11 @@ import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
+import { listSelectableModels, normalizeReasoningEffort } from '../llm/providers.mjs';
+import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
+import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
+import { openDatabase, openExternalReadonly } from '../db/engine.mjs';
+import { resolveMetaDbPath } from '../db/meta-path.mjs';
 // ★★ 2026-11-12：session 能力的出口。上一轮宿主已经举手（caps 里有 session、notWired 为空），
 //   而这边 createSessionDispatch 写好了却**一处调用都没有** —— 门开了、门外没路。
 //   这里给它一条具体的路，判据分两半：
@@ -803,7 +809,13 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null }) {
+  const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
+  const extractMetaPath = (info) => (
+    typeof info === 'string'
+      ? (info.trim() || null)
+      : (info && typeof info.path === 'string' ? (info.path.trim() || null) : null)
+  );
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -1511,15 +1523,238 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (handled) return;
       }
 
-      // —— v1.5.0：真 ECHO 词/摘要/图检索、原文回取与 HMM 会话级临时权重脉冲 (/api/echo/{search,graph,open,hmm/*}) ——
+      // —— v1.5.0 / v2.0.0：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》与 HMM 脉冲 (/api/echo/*) ——
       if (isEchoQueryPath(p)) {
         const handled = await handleEchoQueryHttp(req, res, {
           config,
           hmmTracker,
+          hmmDispatcher: globalThis.__hmmActiveDispatcher || null,
+          ledgerService: globalThis.__ledgerService || null,
           auth,
           readonly: readonlyEnabled(),
         });
         if (handled) return;
+      }
+
+      // —— v2.0.0：极简应急健康页 /health-ui（纯原生桌面端为主，保留 <4KB 应急诊断口） ——
+      if (p === '/health-ui' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>AgentSoul v4 · Emergency Health</title><style>body{background:#080b12;color:#eef3ff;font:14px/1.6 system-ui;padding:24px;max-width:720px;margin:auto}code{color:#3dd9b3}.card{background:#0f1420;border:1px solid #1e293b;border-radius:12px;padding:16px;margin:12px 0}</style></head><body><h2>AgentSoul v4 · 原生主程序应急健康口</h2><div class="card">桌面富界面已全面迁移至原生 Rust GPU 主程序 <code>AgentSoulNative.exe</code>（支持双主题与分层 Live2D）。<br>本页仅作为极端故障时的超轻量应急诊断与 API 入口。</div><pre id="out" class="card">加载中…</pre><script>fetch('/api/health').then(r=>r.json()).then(d=>{document.getElementById('out').textContent=JSON.stringify(d,null,2)}).catch(e=>{document.getElementById('out').textContent=String(e)})</script></body></html>`;
+        const buf = Buffer.from(html, 'utf8');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+        return res.end(req.method === 'HEAD' ? undefined : buf);
+      }
+
+      // —— v2.0.0：可选模型目录与 5 档思考强度 (/api/models) ——
+      if (p === '/api/models' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const models = listSelectableModels(config, { includeUnconfigured: true });
+        const activeEntry = models.find((m) => m && m.active) || models[0] || null;
+        const providers = [...new Set(models.map((m) => m && m.provider).filter(Boolean))];
+        const body = JSON.stringify({
+          ok: true,
+          active: activeEntry
+            ? {
+                provider: activeEntry.provider,
+                model: activeEntry.model,
+                protocol: activeEntry.protocol,
+                reasoningEffort: normalizeReasoningEffort(config && config.llm && config.llm.reasoningEffort) || 'off',
+              }
+            : null,
+          reasoningLevels: ['off', 'low', 'medium', 'high', 'max'],
+          providers,
+          models,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        return res.end(req.method === 'HEAD' ? undefined : body);
+      }
+
+      // —— v2.0.0：内置 Harness 六槽位/前缀缓存遥测与会话模型/思考强度 (/api/harness/engine & /api/harness/model) ——
+      if (p === '/api/harness/engine' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const sid = String(url.searchParams.get('sessionId') || '').trim();
+        const snap = (harnessRuntime && typeof harnessRuntime.getSessionEngineSnapshot === 'function')
+          ? harnessRuntime.getSessionEngineSnapshot(sid)
+          : { ok: true, sessionId: sid || null, active: false, cache: null, sixSlotBreakdown: null, subtasks: [] };
+        const body = JSON.stringify(snap);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        return res.end(req.method === 'HEAD' ? undefined : body);
+      }
+      if (p === '/api/harness/model' && req.method === 'POST') {
+        if (readonlyEnabled()) {
+          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止修改会话模型配置' });
+        }
+        const body = await readBody(req);
+        const sid = String((body && body.sessionId) || '').trim();
+        if (!sid) return json(res, 400, { ok: false, error: '缺 sessionId' });
+        const patch = {};
+        if (body.provider !== undefined) patch.provider = String(body.provider || '').trim();
+        if (body.model !== undefined) patch.model = String(body.model || '').trim();
+        if (body.reasoningEffort !== undefined) {
+          patch.reasoningEffort = body.reasoningEffort;
+        }
+        if (harnessRuntime && typeof harnessRuntime.setSessionModelConfig === 'function') {
+          const updated = harnessRuntime.setSessionModelConfig(sid, patch);
+          return json(res, updated && updated.ok === false ? 400 : 200, updated);
+        }
+        return json(res, 503, { ok: false, error: 'harnessRuntime 尚未就绪' });
+      }
+
+      // —— v2.0.0：四域分层存储健康体检与库维护 (/api/storage/health & /api/storage/maintain) ——
+      // ★ 独立 worker_threads + 30s 单飞行缓存 + fast 大库零全表扫通道，严格保证 HTTP 主事件循环 0ms 阻塞
+      if (!globalThis.__storageHealthCache) {
+        globalThis.__storageHealthCache = { at: 0, key: '', statusCode: 200, payload: null, inflight: null };
+      }
+      if (p === '/api/storage/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const metaPath = extractMetaPath(resolveMetaDbPath(config));
+        const libraryDir = metaPath ? path.dirname(metaPath) : null;
+        const freshHealth = url.searchParams.get('fresh') === '1';
+        const cacheKey = `${libraryDir || ''}::${metaPath || ''}`;
+        const shc = globalThis.__storageHealthCache;
+
+        if (!freshHealth && shc.payload && shc.key === cacheKey && Date.now() - shc.at < 30000) {
+          const body = JSON.stringify(shc.payload);
+          res.writeHead(shc.statusCode || 200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+          return res.end(req.method === 'HEAD' ? undefined : body);
+        }
+
+        const runWorkerHealth = () => new Promise((resolve) => {
+          if (!metaPath || !fs.existsSync(metaPath)) {
+            return resolve({
+              statusCode: 404,
+              report: { ok: false, code: 'META_DB_NOT_FOUND', error: 'meta.sqlite not found at: ' + String(metaPath) },
+            });
+          }
+          const workerUrl = pathToFileURL(path.resolve(HERE, '../db/storage-health-worker.mjs'));
+          let settled = false;
+          let worker = null;
+          const finish = (out) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (worker) { try { worker.terminate(); } catch { /* ignore */ } }
+            resolve(out);
+          };
+          const timer = setTimeout(() => {
+            finish({
+              statusCode: 504,
+              report: { ok: false, code: 'STORAGE_HEALTH_TIMEOUT', error: '四域存储体检超时（25000ms），主事件循环未受阻塞' },
+            });
+          }, 25000);
+          timer.unref?.();
+          try {
+            worker = new Worker(workerUrl, {
+              workerData: { libraryDir, metaPath },
+              execArgv: [],
+            });
+            worker.on('message', (msg) => {
+              if (msg && msg.ok && msg.report) {
+                const statusCode = msg.report.ok === false ? 503 : 200;
+                finish({ statusCode, report: msg.report });
+              } else {
+                const statusCode = (msg && msg.code === 'META_DB_NOT_FOUND') ? 404 : 503;
+                finish({ statusCode, report: { ok: false, code: (msg && msg.code) || 'STORAGE_HEALTH_ERROR', error: (msg && msg.error) || '四域存储体检失败' } });
+              }
+            });
+            worker.on('error', (err) => {
+              finish({
+                statusCode: 503,
+                report: { ok: false, code: 'STORAGE_HEALTH_WORKER_ERROR', error: String((err && err.message) || err).slice(0, 200) },
+              });
+            });
+            worker.on('exit', (code) => {
+              if (!settled) {
+                finish({
+                  statusCode: 503,
+                  report: { ok: false, code: 'STORAGE_HEALTH_WORKER_EXIT', error: `存储体检工作线程异常退出 (${code})` },
+                });
+              }
+            });
+          } catch (err) {
+            finish({
+              statusCode: 503,
+              report: { ok: false, code: 'STORAGE_HEALTH_SPAWN_ERROR', error: String((err && err.message) || err).slice(0, 200) },
+            });
+          }
+        });
+
+        let out;
+        if (!freshHealth && shc.inflight && shc.key === cacheKey) {
+          out = await shc.inflight;
+        } else {
+          const pReq = runWorkerHealth();
+          shc.key = cacheKey;
+          shc.inflight = pReq;
+          try {
+            out = await pReq;
+            if (out && out.statusCode === 200 && out.report && out.report.ok !== false) {
+              shc.at = Date.now();
+              shc.statusCode = out.statusCode;
+              shc.payload = out.report;
+            }
+          } finally {
+            if (shc.inflight === pReq) shc.inflight = null;
+          }
+        }
+        const body = JSON.stringify(out.report);
+        res.writeHead(out.statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        return res.end(req.method === 'HEAD' ? undefined : body);
+      }
+      if (p === '/api/storage/maintain' && req.method === 'POST') {
+        if (readonlyEnabled()) {
+          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止执行库维护写操作' });
+        }
+        const metaPath = extractMetaPath(resolveMetaDbPath(config));
+        if (!metaPath || !fs.existsSync(metaPath)) {
+          return json(res, 404, { ok: false, error: '未找到 meta.sqlite' });
+        }
+        let db = null;
+        try {
+          db = openDatabase(metaPath, { readOnly: false });
+          const resMaint = runDatabaseMaintenance(db, { readonly: false, vacuum: false });
+          return json(res, 200, { ok: true, ...resMaint });
+        } catch (err) {
+          return json(res, 500, { ok: false, error: String((err && err.message) || err).slice(0, 200) });
+        } finally {
+          if (db) try { db.close(); } catch { /* ignore */ }
+        }
+      }
+
+      // —— v2.0.0：灵魂方舟 Soul Ark 一键脱敏打包 / 校验 / 恢复 (/api/ark/*) ——
+      if (p === '/api/ark/verify' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const arkPath = String(url.searchParams.get('path') || '').trim();
+        if (!arkPath) return json(res, 400, { ok: false, error: '缺 path 参数' });
+        const result = verifySoulArk(arkPath);
+        const body = JSON.stringify(result);
+        res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' });
+        return res.end(req.method === 'HEAD' ? undefined : body);
+      }
+      if (p === '/api/ark/export' && req.method === 'POST') {
+        if (readonlyEnabled()) {
+          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止导出落盘灵魂方舟' });
+        }
+        const body = await readBody(req);
+        const outDir = String((body && body.outDir) || path.join(config.dataDir || appRoot(), 'soul-arks')).trim();
+        const label = String((body && body.label) || '').trim();
+        const metaPath = extractMetaPath(resolveMetaDbPath(config));
+        const graphPath = metaPath ? path.join(path.dirname(metaPath), 'echo-graph.db') : null;
+        const result = exportSoulArk({
+          config,
+          metaDb: metaPath && fs.existsSync(metaPath) ? metaPath : null,
+          graphDb: graphPath && fs.existsSync(graphPath) ? graphPath : null,
+          outDir,
+          label,
+        });
+        return json(res, result.httpStatus || (result.ok ? 200 : 400), result);
+      }
+      if (p === '/api/ark/import' && req.method === 'POST') {
+        if (readonlyEnabled()) {
+          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止执行灵魂方舟导入接口' });
+        }
+        const body = await readBody(req);
+        const arkPath = String((body && body.arkPath) || '').trim();
+        const targetDir = String((body && body.targetDir) || '').trim();
+        const dryRun = Boolean(body && body.dryRun === true);
+        if (!arkPath) return json(res, 400, { ok: false, error: '缺 arkPath' });
+        const result = importSoulArk({ arkPath, targetDir: targetDir || path.join(config.dataDir || appRoot(), 'soul-ark-restored'), dryRun });
+        return json(res, result.ok ? 200 : 400, result);
       }
 
       // —— 器官状态（六张卡，2 秒单飞行缓存 + 并行 Rust 异步扫描，彻底消除 12000ms 超时） ——
@@ -1932,7 +2167,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         await handleAurabotQqConnectApi(req, res, p, {
           config,
           configPath: (qqConnectDeps && qqConnectDeps.configPath) || path.join(appRoot(), 'config.json'),
-          eventsIngress,
+          eventsIngress: currentEventsIngress(),
           ...(qqConnectDeps || {}),
         });
         return;
@@ -2091,7 +2326,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           recent: bus ? bus.recent(20) : [],
           // ★ 2026-11-10：事件接入的状态读口并进这里 —— 形状见 adapters/events-http.mjs。
           //   仍然只读：没有 POST 分支、没有 send 路由；事件列表只给元数据（正文按 raw_ptr 回账取）。
-          ingress: eventsIngressPayload(eventsIngress, { limit: u.searchParams.get('limit') }),
+          ingress: eventsIngressPayload(currentEventsIngress(), { limit: u.searchParams.get('limit') }),
         });
       }
       // —— 出站口（只读）——
@@ -2595,6 +2830,12 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         };
         send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
 
+        const reqProvider = body && typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
+        const reqModel = body && typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const reqReasoningEffort = body && body.reasoningEffort !== undefined && body.reasoningEffort !== null && String(body.reasoningEffort).trim() !== ''
+          ? normalizeReasoningEffort(body.reasoningEffort)
+          : undefined;
+
         let turnOutcome = null;
         if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
           // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
@@ -2607,6 +2848,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           try {
             turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
               ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+              ...(reqProvider ? { provider: reqProvider } : {}),
+              ...(reqModel ? { model: reqModel } : {}),
+              ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
               onEvent: (e) => send(e),
             });
           } catch (e) {
@@ -2625,6 +2869,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           try {
             turnOutcome = await loop.turn(sessionId, (e) => send(e), {
               ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+              ...(reqProvider ? { provider: reqProvider } : {}),
+              ...(reqModel ? { model: reqModel } : {}),
+              ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
               signal: fallbackAc.signal,
             });
           } catch (e) {
@@ -2633,6 +2880,25 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             try { res.off('close', onResClose); } catch { /* ignore */ }
           }
         }
+
+        // ★ v2.0.0：回合结束后自动做一次无阻塞 HMM 隐式采纳/降噪评估（只读模式跳过写图）
+        try {
+          const disp = globalThis.__hmmActiveDispatcher;
+          const finalText = turnOutcome && typeof turnOutcome.text === 'string' ? turnOutcome.text : '';
+          if (disp && typeof disp.evaluateImplicitAdoption === 'function' && finalText) {
+            const metaPath = extractMetaPath(resolveMetaDbPath(config));
+            const gPath = metaPath ? path.join(path.dirname(metaPath), 'echo-graph.db') : null;
+            let gdb = null;
+            try {
+              if (gPath && fs.existsSync(gPath)) {
+                gdb = readonlyEnabled() ? openExternalReadonly(gPath) : openDatabase(gPath, { readOnly: false });
+              }
+              disp.evaluateImplicitAdoption({ sessionId, assistantText: finalText, graphDb: gdb, readonly: readonlyEnabled() });
+            } finally {
+              if (gdb) try { gdb.close(); } catch { /* ignore */ }
+            }
+          }
+        } catch { /* 隐式采纳评估失败绝不打断主对话流 */ }
 
         send({
           kind: 'end',
@@ -2643,6 +2909,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           canContinue: Boolean(turnOutcome && turnOutcome.canContinue),
           aborted: Boolean(turnOutcome && turnOutcome.aborted),
           loopGuardTriggered: Boolean(turnOutcome && turnOutcome.loopGuardTriggered),
+          cacheStats: (harnessRuntime && typeof harnessRuntime.getSessionEngineSnapshot === 'function')
+            ? harnessRuntime.getSessionEngineSnapshot(sessionId)?.cache
+            : undefined,
         });
         return res.end();
       }

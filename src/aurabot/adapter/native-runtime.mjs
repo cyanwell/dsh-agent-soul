@@ -167,12 +167,86 @@ function adaptAurabotTool(spec) {
 }
 
 /**
+ * QQ 群聊/非主人社交会话严禁暴露的本机执行/文件系统/内核控制工具黑名单（纵深防御第二道硬锁）。
+ */
+const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
+  'run_shell', 'write_file', 'edit_file', 'patch_file', 'delete_file',
+  'read_file', 'read_file_range', 'list_dir', 'glob', 'glob_files', 'grep', 'grep_files',
+  'workspace_status', 'job_start', 'job_output', 'job_kill', 'job_list',
+  'delegate', 'harness_spawn_subtask', 'harness_list_subtasks', 'harness_steer', 'harness_abort',
+  'dsh_dispatch', 'dsh_status', 'dsh_sessions', 'dsh_context_inspect',
+  'dualcore_status', 'dualcore_heal_now', 'dualcore_rollback',
+  'soul_ask_host', 'soul_cleanup', 'soul_ledger_append', 'soul_index', 'soul_compact',
+  'soul_file', 'notify_lead',
+]);
+
+/**
+ * 判定给定 agentPreset 是否属于「允许继承本机全权 baseTools」的私聊主人档位。
+ * ★ 严格 fail-closed（默认拒绝）：
+ *   - 任何含 social / group / chat / guest / public 的 preset 一律返回 false；
+ *   - 仅当严格命中显式主人私聊白名单时才返回 true；
+ *   - 未知/空 preset 一律按社交隔离处理，绝不暴露本机执行工具。
+ */
+export function isFullPowerAurabotPreset(preset, extraPrivatePresets = []) {
+  const raw = String(preset || '').trim().toLowerCase();
+  if (!raw) return false;
+  if (/(?:social|group|chat|guest|public|readonly|sandbox)/i.test(raw)) return false;
+  const allow = new Set([
+    'full',
+    'private',
+    'master',
+    'owner',
+    'aurabot-private',
+    'yanqing-qq',
+    'yanqing-all',
+  ]);
+  if (Array.isArray(extraPrivatePresets)) {
+    for (const p of extraPrivatePresets) {
+      const k = String(p || '').trim().toLowerCase();
+      if (k && !/(?:social|group|chat|guest|public)/i.test(k)) allow.add(k);
+    }
+  }
+  return allow.has(raw);
+}
+
+/**
  * 创建 v4 原生 Aurabot SessionController + Agents 句柄池。
  * 每个 QQ 会话在 SessionStore 中有自己的真实容器，跑在 v4 的 AgentLoop 上。
  */
-export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, harnessRuntime = null, log = () => {} }) {
+export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, harnessRuntime = null, privatePresets = [], log = () => {} }) {
   const handles = new Map(); // sessionId -> agent handle
+  const sessionPresets = new Map(); // sessionId -> agentPreset
   const normSid = (sid) => String(sid || '').replace(/^session-/, '').trim();
+
+  function resolveSessionPreset(sessionId) {
+    const sid = normSid(sessionId);
+    if (sessionPresets.has(sid)) return sessionPresets.get(sid);
+    try {
+      const meta = workspaceRegistry && typeof workspaceRegistry.getSessionMeta === 'function'
+        ? workspaceRegistry.getSessionMeta(sid)
+        : null;
+      if (meta && meta.agentPreset) {
+        const p = String(meta.agentPreset).trim();
+        if (p) {
+          sessionPresets.set(sid, p);
+          return p;
+        }
+      }
+    } catch {}
+    try {
+      const loaded = store && typeof store.load === 'function' ? store.load(sid) : null;
+      const fromMeta = loaded && loaded.meta && (loaded.meta.agentPreset || loaded.meta.model);
+      if (fromMeta) {
+        const p = String(fromMeta).trim();
+        if (p) {
+          sessionPresets.set(sid, p);
+          return p;
+        }
+      }
+    } catch {}
+    // 找不到显式 preset 一律 fail-closed 退回 'social'，绝不赋予本机执行权
+    return 'social';
+  }
 
   function emit(session, event) {
     try {
@@ -182,12 +256,16 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     }
   }
 
-  function buildHandle(sessionId) {
+  function buildHandle(sessionId, explicitPreset = null) {
     const existing = handles.get(sessionId);
     if (existing) return existing;
 
+    const sessionPreset = String(explicitPreset || resolveSessionPreset(sessionId) || 'social').trim();
+    const allowBaseTools = isFullPowerAurabotPreset(sessionPreset, privatePresets);
+    const isChatOnlyPreset = /(?:^|[-_])chat$/i.test(sessionPreset);
+
     const perSessionTools = new ToolRegistry();
-    // 继承核心守卫（动态工具集在下方 filteredToolView 中实时合并 baseTools，确保热重载插件与 MCP 工具即时可见）
+    // 继承核心守卫；但本机执行工具（baseTools）仅向通过白名单校验的全权私聊会话开放，群聊/社交会话严格零本机执行权限
     if (baseTools && Array.isArray(baseTools.guards)) {
       for (const g of baseTools.guards) {
         try { perSessionTools.guard(g); } catch {}
@@ -202,32 +280,42 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     let activeAbort = null;
     const steerQueue = [];
 
+    const isToolBlocked = (name) => {
+      const n = String(name || '').trim();
+      if (!n || denied.has(n)) return true;
+      if (isChatOnlyPreset) return true;
+      if (!allowBaseTools && LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) return true;
+      return false;
+    };
+
     const filteredToolView = {
       get tools() {
         const m = new Map();
-        if (baseTools && baseTools.tools) {
+        if (isChatOnlyPreset) return m;
+        if (allowBaseTools && baseTools && baseTools.tools) {
           for (const [k, v] of baseTools.tools) {
-            if (!denied.has(k)) m.set(k, v);
+            if (!isToolBlocked(k)) m.set(k, v);
           }
         }
         for (const [k, v] of perSessionTools.tools) {
-          if (!denied.has(k)) m.set(k, v);
+          if (!isToolBlocked(k)) m.set(k, v);
         }
         return m;
       },
       specs() {
-        // 先触发 baseTools.specs() 以同步热重载插件/MCP 工具，再合并会话专属工具并过滤 denied
+        if (isChatOnlyPreset) return [];
+        // 仅全权私聊会话才合并 baseTools；群聊/社交会话严格只暴露会话内注册的 QQ 安全社交工具
         const byName = new Map();
-        if (baseTools && typeof baseTools.specs === 'function') {
+        if (allowBaseTools && baseTools && typeof baseTools.specs === 'function') {
           try {
             for (const sp of baseTools.specs()) {
               const name = sp && sp.function && sp.function.name;
-              if (name && !denied.has(name)) byName.set(name, sp);
+              if (name && !isToolBlocked(name)) byName.set(name, sp);
             }
           } catch {}
-        } else if (baseTools && baseTools.tools) {
+        } else if (allowBaseTools && baseTools && baseTools.tools) {
           for (const [k, t] of baseTools.tools) {
-            if (denied.has(k)) continue;
+            if (isToolBlocked(k)) continue;
             byName.set(k, {
               type: 'function',
               function: {
@@ -239,7 +327,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
           }
         }
         for (const [k, t] of perSessionTools.tools) {
-          if (denied.has(k)) continue;
+          if (isToolBlocked(k)) continue;
           byName.set(k, {
             type: 'function',
             function: {
@@ -252,14 +340,24 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         return [...byName.values()];
       },
       execute(name, args, ctx) {
-        if (denied.has(name)) return Promise.resolve({ ok: false, error: '工具已被当前会话策略禁用：' + name });
+        if (isToolBlocked(name)) {
+          return Promise.resolve({
+            ok: false,
+            code: 'TOOL_DENIED_BY_PRESET',
+            error: `安全隔离：当前会话（${sessionPreset}）禁止调用工具 ${name}`,
+          });
+        }
         if (perSessionTools.tools.has(name)) {
           return perSessionTools.execute(name, args, ctx);
         }
-        if (baseTools && typeof baseTools.execute === 'function') {
+        if (allowBaseTools && baseTools && typeof baseTools.execute === 'function') {
           return baseTools.execute(name, args, ctx);
         }
-        return Promise.resolve({ ok: false, error: '未知工具：' + name });
+        return Promise.resolve({
+          ok: false,
+          code: allowBaseTools ? 'UNKNOWN_TOOL' : 'TOOL_DENIED_BY_PRESET',
+          error: allowBaseTools ? ('未知工具：' + name) : (`安全隔离：当前社交会话（${sessionPreset}）无权执行本机工具 ${name}`),
+        });
       },
     };
 
@@ -468,10 +566,12 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     agents,
     async create({ workspaceId, agentPreset } = {}) {
       const id = 'ab-' + randomUUID().slice(0, 12);
+      const effectivePreset = String(agentPreset || 'social').trim() || 'social';
+      sessionPresets.set(id, effectivePreset);
       const ws = workspaceRegistry ? await workspaceRegistry.get(workspaceId) : null;
-      store.create((ws && ws.path) || process.cwd(), agentPreset || 'aurabot', { id });
+      store.create((ws && ws.path) || process.cwd(), effectivePreset, { id });
       if (workspaceRegistry && typeof workspaceRegistry.bindSession === 'function') {
-        workspaceRegistry.bindSession(workspaceId, id, { agentPreset: agentPreset || 'social' });
+        workspaceRegistry.bindSession(workspaceId, id, { agentPreset: effectivePreset });
       }
       return { sessionId: id };
     },

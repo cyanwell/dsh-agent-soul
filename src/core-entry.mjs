@@ -120,6 +120,7 @@ import { createFederationMesh } from './federation/mesh.mjs';
 import { createSessionRouter } from './federation/session-router.mjs';
 import { isFederationPath, handleFederationApi } from './federation/http.mjs';
 import { createHmmActiveDispatcher } from './organs/hmm-active-dispatcher.mjs';
+import { setMcpToolDeps } from './adapters/mcp-tools.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -1296,6 +1297,7 @@ const hmmDispatcher = createHmmActiveDispatcher({
 });
 globalThis.__hmmActiveDispatcher = hmmDispatcher;
 loop.__hmmDispatcher = hmmDispatcher;
+try { setMcpToolDeps({ hmmDispatcher }); } catch { /* ignore */ }
 loop.__hmmObserver = async ({ sessionId, text, milestone = false }) => {
   if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
   const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
@@ -1341,7 +1343,7 @@ if (!(config.harness && config.harness.bridgeSoulTools === false)) {
 
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
-  control, degradation, eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
+  control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
   ledgerService, hmmTracker,
@@ -1426,7 +1428,10 @@ if (managedPreflight) {
 } else {
   try {
     const mounted = await mountAurabot({
-      config, control, llm, outbox, egressMode: _egress.mode, store, loop, tools,
+      config, control, llm,
+      outbox, getOutbox: () => outbox,
+      egressMode: _egress.mode, getEgressMode: () => (config.events && config.events.egress && config.events.egress.mode) || 'off',
+      store, loop, tools,
     });
     aurabot = mounted.aurabot;
     aurabotParts = mounted.parts;

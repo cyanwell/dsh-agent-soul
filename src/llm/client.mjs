@@ -10,7 +10,44 @@
 //   · 多供应商档案（config.llm.providers）+ 单次调用动态覆盖 provider / model；
 //   · 未知协议直接报错，不做「猜一个继续跑」的降级。
 
-import { DEFAULT_BASE as PRESET_DEFAULT_BASE, PROVIDER_PRESETS, resolveProviderPreset, resolveStaticModelInfo } from './providers.mjs';
+import {
+  DEFAULT_BASE as PRESET_DEFAULT_BASE,
+  PROVIDER_PRESETS,
+  resolveProviderPreset,
+  resolveStaticModelInfo,
+  normalizeReasoningEffort,
+} from './providers.mjs';
+import { canonicalizeTools } from '../agent/context-manager.mjs';
+
+export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
+  low: 2048,
+  medium: 6144,
+  high: 12288,
+  max: 24576,
+});
+
+export const GEMINI_THINKING_BUDGETS = Object.freeze({
+  off: 0,
+  low: 1024,
+  medium: 4096,
+  high: 10240,
+  max: 20480,
+});
+
+function isDeepSeekProfile(prof) {
+  if (!prof) return false;
+  const id = String(prof.id || prof.provider || '').toLowerCase();
+  const model = String(prof.model || '').toLowerCase();
+  const base = String(prof.baseUrl || '').toLowerCase();
+  return id.includes('deepseek') || model.includes('deepseek') || base.includes('api.deepseek.com');
+}
+
+function isNativeOpenAIProfile(prof) {
+  if (!prof) return false;
+  const id = String(prof.id || prof.provider || '').toLowerCase();
+  const base = String(prof.baseUrl || '').toLowerCase();
+  return id === 'openai' || base.includes('api.openai.com');
+}
 
 // ★ 2026-12-02：本机免 key 端点（PR #37 M7A）。
 //   判断依据看实际地址：
@@ -373,9 +410,17 @@ export function toGeminiRequest(messages, tools, opts = {}) {
       temperature: opts.temperature == null ? 0.7 : opts.temperature,
     },
   };
+  const eff = normalizeReasoningEffort(opts.reasoningEffort);
+  if (eff && Object.prototype.hasOwnProperty.call(GEMINI_THINKING_BUDGETS, eff)) {
+    const budget = GEMINI_THINKING_BUDGETS[eff];
+    req.generationConfig.thinkingConfig = eff === 'off'
+      ? { thinkingBudget: 0 }
+      : { thinkingBudget: budget, includeThoughts: true };
+  }
   if (sysParts.length) req.systemInstruction = { parts: [{ text: sysParts.join('\n\n') }] };
   const decls = [];
-  for (const t of (tools || [])) {
+  const normalizedTools = canonicalizeTools(tools);
+  for (const t of normalizedTools) {
     if (!t) continue;
     const fn = t.function || t;
     if (!fn.name) continue;
@@ -433,6 +478,9 @@ export class LlmClient {
     this.model = o.model || 'deepseek-chat';
     this.maxTokens = o.maxTokens == null ? 4096 : o.maxTokens;
     this.temperature = o.temperature == null ? 0.7 : o.temperature;
+    this.reasoningEffort = normalizeReasoningEffort(o.reasoningEffort);
+    this.promptCache = o.promptCache !== false;
+    this.promptCacheKey = o.promptCacheKey ? String(o.promptCacheKey).trim() : '';
     // ★ 2026-12-02 P1 修复：仅显式传了 authStyle 时才跨协议透传；否则按协议选默认值（Anthropic → 'x-api-key'）
     this._explicitAuthStyle = o.authStyle != null && String(o.authStyle).trim()
       ? String(o.authStyle).trim().toLowerCase()
@@ -486,7 +534,7 @@ export class LlmClient {
     };
   }
 
-  /** 解析单次调用最终生效的供应商档案（支持传 provider / model / protocol / baseUrl / apiKey 覆盖）。 */
+  /** 解析单次调用最终生效的供应商档案（支持传 provider / model / protocol / baseUrl / apiKey / reasoningEffort 覆盖）。 */
   resolveProfile(callOpts) {
     const c = callOpts && typeof callOpts === 'object' ? callOpts : null;
     const defaultProf = {
@@ -498,7 +546,11 @@ export class LlmClient {
       model: this.model,
       maxTokens: this.maxTokens,
       temperature: this.temperature,
+      reasoningEffort: this.reasoningEffort || '',
+      promptCache: this.promptCache,
+      promptCacheKey: this.promptCacheKey || '',
       authStyle: this.authStyle,
+      signal: null,
     };
     if (!c) return defaultProf;
 
@@ -536,6 +588,11 @@ export class LlmClient {
     // 如果调用时切了协议且没显式指定 authStyle，按新协议取默认值（而不是沿用旧协议默认）
     const resolvedAuthStyle = explicitCallAuth
       || (c.protocol && protocol !== baseProf.protocol ? (this._explicitAuthStyle || defaultAuthStyleFor(protocol)) : (baseProf.authStyle || defaultAuthStyleFor(protocol)));
+    const rawEffort = c.reasoningEffort !== undefined ? c.reasoningEffort : this.reasoningEffort;
+    const resolvedEffort = normalizeReasoningEffort(rawEffort);
+    const resolvedCacheKey = c.promptCacheKey !== undefined
+      ? String(c.promptCacheKey || '').trim()
+      : (this.promptCacheKey || '');
     return {
       id: baseProf.id,
       name: baseProf.name,
@@ -545,8 +602,11 @@ export class LlmClient {
       model: c.model ? String(c.model) : baseProf.model,
       maxTokens: c.maxTokens != null ? Number(c.maxTokens) : baseProf.maxTokens,
       temperature: c.temperature != null ? Number(c.temperature) : baseProf.temperature,
-      reasoningEffort: c.reasoningEffort ? String(c.reasoningEffort) : '',
+      reasoningEffort: resolvedEffort,
+      promptCache: c.promptCache !== undefined ? Boolean(c.promptCache) : this.promptCache,
+      promptCacheKey: resolvedCacheKey,
       authStyle: resolvedAuthStyle,
+      signal: c.signal || null,
     };
   }
 
@@ -622,6 +682,8 @@ export class LlmClient {
           configured: Boolean(p.baseUrl && (p.apiKey || isKeylessProfile(p))),
           inputModalities: info.inputModalities,
           reasoning: info.reasoning,
+          supportsReasoning: Boolean(info.supportsReasoning || info.reasoning),
+          supportsCache: Boolean(info.supportsCache),
           contextWindow: info.contextWindow,
         });
       }
@@ -655,9 +717,14 @@ export class LlmClient {
         ? {
             status: 'ok',
             protocol: u.protocol,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
             promptTokens: u.promptTokens,
             completionTokens: u.completionTokens,
             cacheReadTokens: u.cacheReadTokens,
+            cacheWriteTokens: u.cacheWriteTokens,
+            cacheMissTokens: u.cacheMissTokens,
+            cacheHitRatio: u.cacheHitRatio,
             totalTokens: u.totalTokens,
             at: u.at,
           }
@@ -670,26 +737,62 @@ export class LlmClient {
     const pick = (...vals) => { for (const v of vals) if (Number.isFinite(v)) return v; return null; };
     const prompt = pick(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount);
     const completion = pick(raw.completion_tokens, raw.output_tokens, raw.candidatesTokenCount);
+    // ★ 严格分离 cacheRead（仅读命中）与 cacheWrite（新建缓存写入），绝不再把 cache_creation 混进 cacheRead！
     const cacheRead = pick(
       raw.cache_read_input_tokens,
       raw.prompt_cache_hit_tokens,
       raw.prompt_tokens_details && raw.prompt_tokens_details.cached_tokens,
-      raw.cache_creation_input_tokens,
       raw.cachedContentTokenCount,
     );
+    const cacheWrite = pick(
+      raw.cache_creation_input_tokens,
+      raw.prompt_tokens_details && raw.prompt_tokens_details.cache_creation_tokens,
+    );
+    const explicitMiss = pick(raw.prompt_cache_miss_tokens);
     const total = pick(raw.total_tokens, raw.totalTokenCount);
-    if (prompt == null && completion == null && total == null) return;
+    if (prompt == null && completion == null && total == null && cacheRead == null && cacheWrite == null) return;
 
     const seq = this.stat.callSeq;
     const prev = (this.stat.usage && this.stat.usageSeq === seq) ? this.stat.usage : null;
-    const p = prompt != null ? prompt : (prev ? prev.promptTokens : null);
-    const c = completion != null ? completion : (prev ? prev.completionTokens : null);
+    const rawInput = prompt != null ? prompt : (prev ? prev._rawInputTokens : null);
+    const outTok = completion != null ? completion : (prev ? prev.outputTokens : null);
+    const readTok = cacheRead != null ? cacheRead : (prev ? prev.cacheReadTokens : 0);
+    const writeTok = cacheWrite != null ? cacheWrite : (prev ? prev.cacheWriteTokens : 0);
+
+    // Anthropic 的 input_tokens 不含 cache_read_input_tokens 与 cache_creation_input_tokens，需合并计算有效输入口径；
+    // OpenAI / DeepSeek / Gemini 的 prompt_tokens 已包含缓存命中部分。
+    let effectiveInput = rawInput;
+    let missTok = explicitMiss;
+    if (protocol === 'anthropic') {
+      if (rawInput != null || readTok > 0 || writeTok > 0) {
+        const uncached = rawInput != null ? rawInput : 0;
+        effectiveInput = uncached + (readTok || 0) + (writeTok || 0);
+        if (missTok == null) missTok = uncached + (writeTok || 0);
+      }
+    } else if (missTok == null && rawInput != null) {
+      missTok = Math.max(0, rawInput - (readTok || 0));
+    }
+
+    const hitRatio = (effectiveInput != null && effectiveInput > 0)
+      ? Math.max(0, Math.min(1, Number(((readTok || 0) / effectiveInput).toFixed(6))))
+      : 0;
+
+    const totalTok = total != null
+      ? total
+      : ((effectiveInput != null && outTok != null) ? effectiveInput + outTok : (prev ? prev.totalTokens : null));
+
     this.stat.usage = {
       protocol,
-      promptTokens: p,
-      completionTokens: c,
-      cacheReadTokens: cacheRead != null ? cacheRead : (prev ? prev.cacheReadTokens : null),
-      totalTokens: total != null ? total : ((p != null && c != null) ? p + c : (prev ? prev.totalTokens : null)),
+      _rawInputTokens: rawInput,
+      inputTokens: effectiveInput,
+      outputTokens: outTok,
+      promptTokens: effectiveInput,
+      completionTokens: outTok,
+      cacheReadTokens: readTok || 0,
+      cacheWriteTokens: writeTok || 0,
+      cacheMissTokens: missTok != null ? missTok : (prev ? prev.cacheMissTokens : null),
+      cacheHitRatio: hitRatio,
+      totalTokens: totalTok,
       at: new Date().toISOString(),
     };
     this.stat.usageSeq = seq;
@@ -757,7 +860,21 @@ export class LlmClient {
       else r = await this.#chatOpenAI(messages, tools, onDelta, prof);
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastOkAt = new Date().toISOString();
-      return r;
+      const usage = (this.stat.usage && this.stat.usageSeq === this.stat.callSeq)
+        ? {
+            protocol: this.stat.usage.protocol,
+            inputTokens: this.stat.usage.inputTokens,
+            outputTokens: this.stat.usage.outputTokens,
+            promptTokens: this.stat.usage.promptTokens,
+            completionTokens: this.stat.usage.completionTokens,
+            cacheReadTokens: this.stat.usage.cacheReadTokens,
+            cacheWriteTokens: this.stat.usage.cacheWriteTokens,
+            cacheMissTokens: this.stat.usage.cacheMissTokens,
+            cacheHitRatio: this.stat.usage.cacheHitRatio,
+            totalTokens: this.stat.usage.totalTokens,
+          }
+        : null;
+      return { ...r, usage };
     } catch (e) {
       this.stat.failures++;
       this.stat.lastLatencyMs = Date.now() - t0;
@@ -767,7 +884,9 @@ export class LlmClient {
     }
   }
 
-  async #chatOpenAI(messages, tools, onDelta, prof) {
+  /** 构造 OpenAI / DeepSeek 请求体（含规范化 tools[]、stream_options、思考强度与可选 prompt_cache_key）。 */
+  buildOpenAIBody(messages, tools, profOverride) {
+    const prof = profOverride || this.resolveProfile();
     const body = {
       model: prof.model,
       messages: toOpenAIMessages(messages),
@@ -775,14 +894,86 @@ export class LlmClient {
       max_tokens: prof.maxTokens,
       temperature: prof.temperature,
     };
-    if (prof.reasoningEffort) body.reasoning_effort = prof.reasoningEffort;
-    if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
+    if (this.stream) {
+      body.stream_options = { include_usage: true };
+    }
 
-    const resp = await fetch(this.endpoint(prof), {
+    const eff = normalizeReasoningEffort(prof.reasoningEffort);
+    if (eff) {
+      if (isDeepSeekProfile(prof)) {
+        const isFixedReasoner = /reasoner|\br1\b/i.test(String(prof.model || ''));
+        if (eff === 'off') {
+          if (!isFixedReasoner) {
+            body.thinking = { type: 'disabled' };
+          }
+        } else {
+          body.thinking = { type: 'enabled' };
+        }
+      } else {
+        if (eff !== 'off') {
+          body.reasoning_effort = eff === 'max' ? 'high' : eff;
+        }
+      }
+    }
+
+    if (prof.promptCache !== false && prof.promptCacheKey && (isNativeOpenAIProfile(prof) || prof.forcePromptCacheKey === true)) {
+      body.prompt_cache_key = String(prof.promptCacheKey).slice(0, 128);
+    }
+
+    const canonTools = canonicalizeTools(tools);
+    if (canonTools.length) {
+      body.tools = canonTools;
+      body.tool_choice = 'auto';
+    }
+    return body;
+  }
+
+  async #chatOpenAI(messages, tools, onDelta, prof) {
+    let body = this.buildOpenAIBody(messages, tools, prof);
+    const url = this.endpoint(prof);
+    const headers = this.headers(prof);
+    const fetchOpts = (b) => ({
       method: 'POST',
-      headers: this.headers(prof),
-      body: JSON.stringify(body),
+      headers,
+      body: JSON.stringify(b),
+      ...(prof.signal ? { signal: prof.signal } : {}),
     });
+
+    let resp = await fetch(url, fetchOpts(body));
+
+    // ★ 兼容中转站优雅降级：若上游不支持 stream_options / thinking / prompt_cache_key 报 400，
+    //   精确剥离不支持的扩展字段后自动重试一次，绝不让用户对话直接报错失败。
+    if (!resp.ok && resp.status === 400 && (body.stream_options || body.thinking || body.prompt_cache_key)) {
+      const errText = await resp.text().catch(() => '');
+      const retryBody = { ...body };
+      let stripped = false;
+      const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected/i.test(errText);
+      if (retryBody.stream_options && (/stream_options|include_usage/i.test(errText) || genericUnknown)) {
+        delete retryBody.stream_options;
+        stripped = true;
+      }
+      if (retryBody.thinking && (/thinking/i.test(errText) || genericUnknown)) {
+        delete retryBody.thinking;
+        stripped = true;
+      }
+      if (retryBody.prompt_cache_key && (/prompt_cache_key/i.test(errText) || genericUnknown)) {
+        delete retryBody.prompt_cache_key;
+        stripped = true;
+      }
+      if (!stripped && (retryBody.stream_options || retryBody.thinking)) {
+        // 某些简陋网关只返回 "bad request" 而不指明字段名，仍优雅去掉扩展字段重试一次
+        delete retryBody.stream_options;
+        delete retryBody.thinking;
+        delete retryBody.prompt_cache_key;
+        stripped = true;
+      }
+      if (stripped) {
+        body = retryBody;
+        resp = await fetch(url, fetchOpts(body));
+      } else {
+        throw new Error('LLM HTTP 400: ' + errText.slice(0, 500));
+      }
+    }
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
@@ -863,30 +1054,98 @@ export class LlmClient {
     return { text, reasoning, toolCalls };
   }
 
-  /** 构造 Anthropic 请求体（保留 body() 供测试/排障检查）。 */
+  /**
+   * 构造 Anthropic 请求体（含三处原生 cache_control: { type: 'ephemeral' } 断点 + 5 档思考强度预算）。
+   *   断点 1：system block 数组尾部；
+   *   断点 2：规范化 tools[] 最后一个工具定义；
+   *   断点 3：倒数第二条稳定历史消息（非最后一条）的最后一个非 thinking block。
+   */
   body(messages, tools, profOverride) {
-    const prof = profOverride || { model: this.model, maxTokens: this.maxTokens, temperature: this.temperature };
-    const { system, messages: msgs } = toAnthropicMessages(messages);
+    const prof = profOverride || {
+      model: this.model,
+      maxTokens: this.maxTokens,
+      temperature: this.temperature,
+      reasoningEffort: this.reasoningEffort,
+      promptCache: this.promptCache,
+    };
+    const enableCache = prof.promptCache !== false && this.promptCache !== false;
+    const { system, messages: rawMsgs } = toAnthropicMessages(messages);
+
+    // 拷贝消息并给倒数第二条稳定历史消息打 ephemeral 断点
+    const msgs = rawMsgs.map((m) => ({
+      role: m.role,
+      content: Array.isArray(m.content) ? m.content.map((blk) => (blk && typeof blk === 'object' ? { ...blk } : blk)) : m.content,
+    }));
+    if (enableCache && msgs.length >= 2) {
+      const targetMsg = msgs[msgs.length - 2];
+      if (targetMsg && Array.isArray(targetMsg.content) && targetMsg.content.length > 0) {
+        for (let i = targetMsg.content.length - 1; i >= 0; i--) {
+          const blk = targetMsg.content[i];
+          if (blk && typeof blk === 'object' && blk.type !== 'thinking' && blk.type !== 'redacted_thinking') {
+            targetMsg.content[i] = { ...blk, cache_control: { type: 'ephemeral' } };
+            break;
+          }
+        }
+      }
+    }
+
+    const eff = normalizeReasoningEffort(prof.reasoningEffort);
+    const budgetTokens = (eff && eff !== 'off' && Object.prototype.hasOwnProperty.call(ANTHROPIC_THINKING_BUDGETS, eff))
+      ? ANTHROPIC_THINKING_BUDGETS[eff]
+      : 0;
+
+    let maxTokens = Number(prof.maxTokens != null ? prof.maxTokens : this.maxTokens) || 4096;
+    if (budgetTokens > 0 && maxTokens <= budgetTokens) {
+      maxTokens = budgetTokens + Math.max(2048, Math.min(4096, maxTokens));
+    }
+
     const b = {
-      model: prof.model,
-      max_tokens: prof.maxTokens,
-      temperature: prof.temperature,
+      model: prof.model || this.model,
+      max_tokens: maxTokens,
+      temperature: budgetTokens > 0 ? 1 : (prof.temperature != null ? prof.temperature : this.temperature),
       messages: msgs,
       stream: this.stream,
     };
-    if (system) b.system = system;
-    const ts = toAnthropicTools(tools);
-    if (ts.length) { b.tools = ts; b.tool_choice = { type: 'auto' }; }
+    if (budgetTokens > 0) {
+      b.thinking = { type: 'enabled', budget_tokens: budgetTokens };
+    }
+    if (system) {
+      b.system = enableCache
+        ? [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }]
+        : system;
+    }
+    const ts = toAnthropicTools(canonicalizeTools(tools));
+    if (ts.length) {
+      if (enableCache) {
+        ts[ts.length - 1] = { ...ts[ts.length - 1], cache_control: { type: 'ephemeral' } };
+      }
+      b.tools = ts;
+      b.tool_choice = { type: 'auto' };
+    }
     return b;
   }
 
   async #chatAnthropic(messages, tools, onDelta, prof) {
-    const body = this.body(messages, tools, prof);
-    const resp = await fetch(this.endpoint(prof), {
+    let body = this.body(messages, tools, prof);
+    const url = this.endpoint(prof);
+    const headers = this.headers(prof);
+    const send = (b) => fetch(url, {
       method: 'POST',
-      headers: this.headers(prof),
-      body: JSON.stringify(body),
+      headers,
+      body: JSON.stringify(b),
+      ...(prof.signal ? { signal: prof.signal } : {}),
     });
+
+    let resp = await send(body);
+    if (!resp.ok && resp.status === 400 && prof.promptCache !== false) {
+      const errText = await resp.text().catch(() => '');
+      if (/cache_control/i.test(errText)) {
+        body = this.body(messages, tools, { ...prof, promptCache: false });
+        resp = await send(body);
+      } else {
+        throw new Error('LLM HTTP 400: ' + errText.slice(0, 500));
+      }
+    }
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
@@ -992,11 +1251,16 @@ export class LlmClient {
   }
 
   async #chatGemini(messages, tools, onDelta, prof) {
-    const body = toGeminiRequest(messages, tools, { maxTokens: prof.maxTokens, temperature: prof.temperature });
+    const body = toGeminiRequest(messages, tools, {
+      maxTokens: prof.maxTokens,
+      temperature: prof.temperature,
+      reasoningEffort: prof.reasoningEffort,
+    });
     const resp = await fetch(this.endpoint(prof), {
       method: 'POST',
       headers: this.headers(prof),
       body: JSON.stringify(body),
+      ...(prof.signal ? { signal: prof.signal } : {}),
     });
 
     if (!resp.ok) {

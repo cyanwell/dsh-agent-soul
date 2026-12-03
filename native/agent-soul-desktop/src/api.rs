@@ -6,18 +6,21 @@ use crate::models::{
     EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
     EchoSentinelResponse, EventsResponse, FederationDeliverResponse, FederationMessagesResponse,
     FederationPeersResponse, FederationSendRequest, FederationWorkspacesResponse,
-    GenericActionResponse, HarnessAbortResponse, HarnessCompactResponse, HarnessStatusResponse,
-    HarnessSteerResponse, HarnessesResponse, HealthResponse, HmmActionResponse,
+    GenericActionResponse, GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse,
+    HarnessCompactResponse, HarnessStatusResponse, HarnessSteerResponse, HarnessesResponse,
+    HealthResponse, HmmActionResponse, HmmCandidateDecideResponse, HmmCandidatesResponse,
     HmmObserveResponse, HmmStateResponse, HuanqiAutoResponse, HuanqiInterveneResponse,
     HuanqiPanelResponse, IndexSyncStatusResponse, IndexSyncTriggerResponse, LedgerAppendRequest,
     LedgerAppendResponse, LedgerListResponse, LedgerStatsResponse, LedgerTraceResponse,
     LlmModelsResponse, LlmProvidersResponse, McpHubActionResponse, McpHubStatusResponse,
     OrgansResponse, OutboxResponse, PairingCodeResponse, PairingRevokeResponse,
     PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, PromptPreviewResponse,
-    QqConnectResponse, QqProbeResponse, QuestionsResponse, SearchResponse, SessionCreateResponse,
-    SessionFramesResponse, SessionsListResponse, SetupCompleteResponse, SetupSaveResponse,
-    SetupStatusResponse, StatusResponse, TurnStreamEvent, VitalsResponse, WakerDecideRequest,
-    WakerDecideResponse, WakerResponse,
+    QqConnectResponse, QqProbeResponse, QuestionsResponse, SearchResponse,
+    SelectableModelsResponse, SessionCreateResponse, SessionEngineSnapshot, SessionFramesResponse,
+    SessionsListResponse, SetSessionModelRequest, SetSessionModelResponse, SetupCompleteResponse,
+    SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
+    StorageMaintainResponse, TieredStorageHealthResponse, TurnRequest, TurnStreamEvent,
+    VitalsResponse, WakerDecideRequest, WakerDecideResponse, WakerResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -251,7 +254,35 @@ pub enum ApiExtEvent {
     FederationWorkspaces(Result<FederationWorkspacesResponse, String>),
     FederationWorkspaceSaved(Result<GenericActionResponse, String>),
     FederationDeliver(Result<FederationDeliverResponse, String>),
+
+    // ── 7. v2.0.0 模型目录 / 思考强度 / Harness 六槽位遥测 / 3D 星图拓扑 / 候选《墨》 / 四域存储 / Soul Ark ──
+    SelectableModels(Result<SelectableModelsResponse, String>),
+    SessionModelSet {
+        session_id: String,
+        result: Result<SetSessionModelResponse, String>,
+    },
+    HarnessEngine {
+        session_id: String,
+        result: Result<SessionEngineSnapshot, String>,
+    },
+    GraphTopology(Result<GraphTopologyResponse, String>),
+    GraphEnrich(Result<GraphEnrichResponse, String>),
+    HmmCandidates(Result<HmmCandidatesResponse, String>),
+    HmmCandidateDecided {
+        candidate_id: String,
+        action: String,
+        result: Result<HmmCandidateDecideResponse, String>,
+    },
+    StorageHealth(Result<TieredStorageHealthResponse, String>),
+    StorageMaintain(Result<StorageMaintainResponse, String>),
+    SoulArkExport(Result<SoulArkResponse, String>),
+    SoulArkVerify(Result<SoulArkResponse, String>),
+    SoulArkImport(Result<SoulArkResponse, String>),
 }
+
+/// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
+#[allow(dead_code)]
+pub type ApiClient = ApiHub;
 
 #[derive(Debug, Clone)]
 pub struct ApiClientConfig {
@@ -1233,6 +1264,7 @@ impl ApiHub {
     // ═══════════════════════════════════════════════════════════════════════════
 
     /// 1. 真 SSE 流式 `/api/turn`：按 HTTP Response Body 帧逐包消费并实时推送 `TurnStreamEvent`。
+    ///    完全保持既有 4 参数签名向后兼容；需单回合指定模型/供应商/思考强度请调用 `start_turn_stream_with_request`。
     #[allow(dead_code)]
     pub fn start_turn_stream(
         &self,
@@ -1241,20 +1273,23 @@ impl ApiHub {
         max_steps: Option<u32>,
         continue_turn: bool,
     ) {
+        self.start_turn_stream_with_request(TurnRequest::new(
+            session_id,
+            text,
+            max_steps,
+            continue_turn,
+        ));
+    }
+
+    /// 1b. v2.0.0 扩展真 SSE 流式 `/api/turn`：支持通过 `TurnRequest` 透传可选 `provider`、`model`、`reasoningEffort`，
+    ///     并在流中实时推送 `TurnStreamEvent::CacheTelemetry(CacheTelemetrySnapshot)`。
+    #[allow(dead_code)]
+    pub fn start_turn_stream_with_request(&self, req: TurnRequest) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            run_turn_sse_stream(
-                &cfg,
-                &tx_ext,
-                &repaint,
-                session_id,
-                text,
-                max_steps,
-                continue_turn,
-            )
-            .await;
+            run_turn_sse_stream(&cfg, &tx_ext, &repaint, req).await;
         });
     }
 
@@ -2412,6 +2447,366 @@ impl ApiHub {
             send_ext(&tx_ext, &repaint, ApiExtEvent::FederationDeliver(res));
         });
     }
+
+    // ── 7. v2.0.0 可选模型目录 / 5 档思考强度 / Harness 六槽位与前缀缓存遥测 /
+    //       3D 星图拓扑与织网 / HMM 候选《墨》 / 四域存储健康与维护 / Soul Ark ──
+
+    /// 拉取完整可选模型目录、按供应商分组与 5 档思考强度（`GET /api/models`，零密钥回显）。
+    #[allow(dead_code)]
+    pub fn fetch_models(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<SelectableModelsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/models",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SelectableModels(res));
+        });
+    }
+
+    /// 动态切换指定会话的模型、供应商与 5 档思考强度（`POST /api/harness/model`）。
+    #[allow(dead_code)]
+    pub fn set_session_model(&self, req: SetSessionModelRequest) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let session_id = req.session_id.clone();
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&req).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SetSessionModelResponse>(
+                &cfg,
+                Method::POST,
+                "/api/harness/model",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionModelSet {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取指定会话的内置 Harness 引擎快照（六槽位分布、99% 前缀缓存命中率、子任务树，`GET /api/harness/engine`）。
+    #[allow(dead_code)]
+    pub fn fetch_harness_engine(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let trimmed = session_id.trim();
+            let ep = if trimmed.is_empty() {
+                "/api/harness/engine".to_string()
+            } else {
+                let qs = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("sessionId", trimmed)
+                    .finish();
+                format!("/api/harness/engine?{qs}")
+            };
+            let res = request_json_lenient::<SessionEngineSnapshot>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::HarnessEngine {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 只读采样图记忆 3D 星图拓扑（节点/异构边/跨平台桥边统计/HMM 活跃脉冲，`GET /api/echo/graph/topology`）。
+    #[allow(dead_code)]
+    pub fn fetch_graph_topology(
+        &self,
+        active_session_id: Option<String>,
+        limit_nodes: Option<usize>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            let mut has_q = false;
+            if let Some(lim) = limit_nodes {
+                let clamped = lim.clamp(1, 1000);
+                ser.append_pair("limitNodes", &clamped.to_string());
+                has_q = true;
+            }
+            if let Some(sid) = active_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ser.append_pair("session", sid);
+                has_q = true;
+            }
+            if has_q {
+                format!("/api/echo/graph/topology?{}", ser.finish())
+            } else {
+                "/api/echo/graph/topology".to_string()
+            }
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<GraphTopologyResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GraphTopology(res));
+        });
+    }
+
+    /// 触发跨平台图记忆增量织网（`mo_anchor` / `semantic_bridge` / `co_entity`，`POST /api/echo/graph/enrich`）。
+    #[allow(dead_code)]
+    pub fn trigger_graph_enrich(&self, dry_run: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "dryRun": dry_run }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<GraphEnrichResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/graph/enrich",
+                Some(body),
+                Duration::from_secs(45),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GraphEnrich(res));
+        });
+    }
+
+    /// 只读拉取待审核 HMM 候选《墨》队列（`GET /api/echo/hmm/candidates`）。
+    #[allow(dead_code)]
+    pub fn fetch_hmm_candidates(&self) {
+        self.fetch_hmm_candidates_filtered(None, None, None);
+    }
+
+    /// 按状态、会话与条数过滤拉取 HMM 候选《墨》队列（`GET /api/echo/hmm/candidates?...`）。
+    #[allow(dead_code)]
+    pub fn fetch_hmm_candidates_filtered(
+        &self,
+        status: Option<String>,
+        session_id: Option<String>,
+        limit: Option<usize>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            let mut has_q = false;
+            if let Some(st) = status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                ser.append_pair("status", st);
+                has_q = true;
+            }
+            if let Some(sid) = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ser.append_pair("session", sid);
+                has_q = true;
+            }
+            if let Some(lim) = limit {
+                ser.append_pair("limit", &lim.clamp(1, 200).to_string());
+                has_q = true;
+            }
+            if has_q {
+                format!("/api/echo/hmm/candidates?{}", ser.finish())
+            } else {
+                "/api/echo/hmm/candidates".to_string()
+            }
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<HmmCandidatesResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::HmmCandidates(res));
+        });
+    }
+
+    /// 审核决定候选《墨》（`action`: `"accept"` | `"dismiss"`，`POST /api/echo/hmm/candidates/decide`）。
+    #[allow(dead_code)]
+    pub fn decide_hmm_candidate(&self, candidate_id: String, action: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let cid = candidate_id.clone();
+        let act = action.clone();
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "id": candidate_id,
+                "decision": action,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<HmmCandidateDecideResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/hmm/candidates/decide",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::HmmCandidateDecided {
+                    candidate_id: cid,
+                    action: act,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 纯只读四域分层存储健康体检（`GET /api/storage/health`，0 字节写盘）。
+    #[allow(dead_code)]
+    pub fn fetch_storage_health(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<TieredStorageHealthResponse>(
+                &cfg,
+                Method::GET,
+                "/api/storage/health",
+                None,
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::StorageHealth(res));
+        });
+    }
+
+    /// 触发 SQLite 查询优化器维护（`ANALYZE` + `PRAGMA optimize`，`POST /api/storage/maintain`）。
+    #[allow(dead_code)]
+    pub fn run_storage_maintain(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<StorageMaintainResponse>(
+                &cfg,
+                Method::POST,
+                "/api/storage/maintain",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(60),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::StorageMaintain(res));
+        });
+    }
+
+    /// 导出零凭据泄露 Soul Ark 灵魂方舟迁徙包（`POST /api/ark/export`）。
+    #[allow(dead_code)]
+    pub fn export_soul_ark(&self, label: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            if let Some(lb) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("label".into(), json!(lb));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SoulArkResponse>(
+                &cfg,
+                Method::POST,
+                "/api/ark/export",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SoulArkExport(res));
+        });
+    }
+
+    /// 纯只读校验 Soul Ark 迁徙包 SHA-256 清单与零凭据泄露约束（`GET /api/ark/verify?path=...`）。
+    #[allow(dead_code)]
+    pub fn verify_soul_ark(&self, ark_path: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let qs = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("path", ark_path.trim())
+                .finish();
+            let ep = format!("/api/ark/verify?{qs}");
+            let res = request_json_lenient::<SoulArkResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SoulArkVerify(res));
+        });
+    }
+
+    /// 校验并导入/预演还原 Soul Ark 迁徙包（`POST /api/ark/import`）。
+    #[allow(dead_code)]
+    pub fn import_soul_ark(
+        &self,
+        ark_path: String,
+        target_dir: Option<String>,
+        dry_run: bool,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("arkPath".into(), json!(ark_path.trim()));
+            obj.insert("dryRun".into(), json!(dry_run));
+            if let Some(dir) = target_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("targetDir".into(), json!(dir));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SoulArkResponse>(
+                &cfg,
+                Method::POST,
+                "/api/ark/import",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SoulArkImport(res));
+        });
+    }
 }
 
 #[allow(dead_code)]
@@ -2537,11 +2932,10 @@ async fn run_turn_sse_stream(
     cfg: &ApiClientConfig,
     tx_ext: &Sender<ApiExtEvent>,
     repaint_ctx: &Arc<Mutex<Option<egui::Context>>>,
-    session_id: String,
-    text: Option<String>,
-    max_steps: Option<u32>,
-    continue_turn: bool,
+    req: TurnRequest,
 ) {
+    let session_id = req.session_id.clone();
+    let max_steps = req.max_steps;
     let emit_fail = |msg: String| {
         send_ext(
             tx_ext,
@@ -2583,13 +2977,32 @@ async fn run_turn_sse_stream(
     let host_header = format!("{host}:{port}");
 
     let mut payload_obj = serde_json::Map::new();
-    payload_obj.insert("sessionId".into(), json!(session_id));
-    payload_obj.insert("continueTurn".into(), json!(continue_turn));
-    if let Some(t) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    payload_obj.insert("sessionId".into(), json!(req.session_id));
+    payload_obj.insert("continueTurn".into(), json!(req.continue_turn));
+    if let Some(t) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         payload_obj.insert("text".into(), json!(t));
     }
-    if let Some(ms) = max_steps {
+    if let Some(ms) = req.max_steps {
         payload_obj.insert("maxSteps".into(), json!(ms));
+    }
+    if let Some(p) = req
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload_obj.insert("provider".into(), json!(p));
+    }
+    if let Some(m) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload_obj.insert("model".into(), json!(m));
+    }
+    if let Some(eff) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload_obj.insert("reasoningEffort".into(), json!(eff));
     }
     let payload = serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default();
 
@@ -3321,6 +3734,336 @@ mod v160_api_tests {
             }
         }
         assert_eq!(got, 6);
+
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_v200_sse_cache_telemetry_and_turn_request_model_override_end_to_end() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req_str = read_http_request_blocking(&mut sock);
+            assert!(
+                req_str.starts_with("POST /api/turn HTTP/1.1"),
+                "unexpected request: {req_str}"
+            );
+            assert!(req_str.contains("\"sessionId\":\"s_v20_sse\""), "req={req_str}");
+            assert!(req_str.contains("\"provider\":\"anthropic\""), "req={req_str}");
+            assert!(req_str.contains("\"model\":\"claude-sonnet-4-5\""), "req={req_str}");
+            assert!(req_str.contains("\"reasoningEffort\":\"high\""), "req={req_str}");
+
+            let head = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream; charset=utf-8\r\n",
+                "Cache-Control: no-cache\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(head.as_bytes()).unwrap();
+            sock.flush().unwrap();
+
+            let frames = [
+                "data: {\"kind\":\"start\",\"sessionId\":\"s_v20_sse\",\"maxSteps\":80,\"continueTurn\":false}\n\n",
+                "data: {\"type\":\"cache_telemetry\",\"kind\":\"cache_telemetry\",\"sessionId\":\"s_v20_sse\",\"step\":2,\"prefixStable\":true,\"prefixMatchTokens\":4950,\"prefixMatchRatio\":0.99,\"currPrefixRatio\":0.98,\"breakReason\":null,\"sixSlotBreakdown\":{\"persona\":1200,\"manual\":400,\"index\":300,\"history\":2800,\"material\":150,\"input\":150},\"usage\":{\"inputTokens\":5000,\"outputTokens\":140,\"cacheReadTokens\":4850,\"cacheWriteTokens\":0,\"cacheMissTokens\":150,\"cacheHitRatio\":0.97},\"cacheReadTokens\":4850,\"cacheWriteTokens\":0,\"cacheMissTokens\":150,\"cacheHitRatio\":0.97}\n\n",
+                "data: {\"kind\":\"delta\",\"type\":\"text\",\"delta\":\"缓存命中 97%\"}\n\n",
+                "data: {\"kind\":\"end\",\"sessionId\":\"s_v20_sse\",\"steps\":2,\"maxSteps\":80,\"canContinue\":false}\n\n",
+            ];
+            for f in frames {
+                let chunk = format!("{:x}\r\n{}\r\n", f.len(), f);
+                sock.write_all(chunk.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            sock.write_all(b"0\r\n\r\n").unwrap();
+            sock.flush().unwrap();
+            let _ = sock.shutdown(Shutdown::Both);
+        });
+
+        let client = ApiClient::new(format!("http://{addr}"), Some("tok-v20".into())).unwrap();
+        let req = TurnRequest::new(
+            "s_v20_sse".into(),
+            Some("测试六槽位缓存遥测".into()),
+            Some(80),
+            false,
+        )
+        .with_model_override(
+            Some("anthropic".into()),
+            Some("claude-sonnet-4-5".into()),
+            Some("high".into()),
+        );
+        client.start_turn_stream_with_request(req);
+
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(ApiExtEvent::TurnStream(ev)) = client.try_recv_ext() {
+                let is_end = matches!(ev, TurnStreamEvent::End { .. });
+                received.push(ev);
+                if is_end {
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        server_handle.join().unwrap();
+
+        assert_eq!(received.len(), 4);
+        match &received[1] {
+            TurnStreamEvent::CacheTelemetry(snap) => {
+                assert_eq!(snap.step, 2);
+                assert!(snap.prefix_stable);
+                assert_eq!(snap.prefix_match_tokens, 4950);
+                assert_eq!(snap.cache_read_tokens, 4850);
+                assert_eq!(snap.cache_miss_tokens, Some(150));
+                assert_eq!(snap.input_tokens, Some(5000));
+                assert_eq!(snap.output_tokens, Some(140));
+                assert_eq!(snap.cache_hit_ratio, Some(0.97));
+                assert_eq!(snap.six_slot_breakdown.as_ref().unwrap().total_tokens(), 5000);
+            }
+            other => panic!("expected CacheTelemetry at index 1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_v200_all_twelve_routes_end_to_end() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..12 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = read_http_request_blocking(&mut sock);
+                let (status_line, body) = if req.starts_with("GET /api/models ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"active":{"provider":"deepseek-official","protocol":"openai","model":"deepseek-chat","reasoningEffort":"medium"},"reasoningLevels":["off","low","medium","high","max"],"models":[{"id":"deepseek-official/deepseek-chat","provider":"deepseek-official","providerName":"DeepSeek 官方","protocol":"openai","model":"deepseek-chat","name":"DeepSeek Chat","configured":true,"active":true,"supportsReasoning":true,"reasoningEfforts":["off","low","medium","high","max"],"supportsCache":true,"contextWindow":131072,"maxTokens":8192,"inputModalities":["text"]}]}"#,
+                    )
+                } else if req.starts_with("POST /api/harness/model ") {
+                    assert!(req.contains("\"sessionId\":\"s_m1\""), "req={req}");
+                    assert!(req.contains("\"reasoningEffort\":\"max\""), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"sessionId":"s_m1","modelConfig":{"provider":"anthropic","protocol":"anthropic","model":"claude-sonnet-4-5","reasoningEffort":"max"}}"#,
+                    )
+                } else if req.starts_with("GET /api/harness/engine?sessionId=s_m1 ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"sessionId":"s_m1","active":false,"modelConfig":{"provider":"anthropic","protocol":"anthropic","model":"claude-sonnet-4-5","reasoningEffort":"max"},"sixSlotBreakdown":{"persona":900,"manual":300,"index":150,"history":1800,"material":100,"input":250},"cache":{"prefixStable":true,"prefixMatchTokens":3200,"prefixMatchRatio":0.99,"currPrefixRatio":0.96,"cacheReadTokens":3100,"cacheWriteTokens":0,"cacheMissTokens":100,"cacheHitRatio":0.968,"inputTokens":3500,"outputTokens":90},"subtasks":[]}"#,
+                    )
+                } else if req
+                    .starts_with("GET /api/echo/graph/topology?limitNodes=180&session=s_m1 ")
+                {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"graphReady":true,"nodes":[{"id":"mo::mo:1","kind":"mo","source":"mo","calls":3,"damping":1.0,"weight":1.4,"label":"星图主链","ptr":"墨:1","activePulse":0.92,"isPrimaryChain":true}],"edges":[],"stats":{"totalNodes":10,"totalEdges":20,"crossPlatformEdges":6,"activePulseNodes":1,"dampedNodes":0,"edgesByKind":{"mo_anchor":{"count":6,"ratio":0.3,"crossPlatform":6}}}}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/graph/enrich ") {
+                    assert!(req.contains("\"dryRun\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"dryRun":true,"written":false,"totals":{"nodesUpserted":1,"edgesUpserted":10,"crossPlatformEdges":8}}"#,
+                    )
+                } else if req.starts_with("GET /api/echo/hmm/candidates ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"count":1,"totalMatched":1,"pendingCount":1,"candidates":[{"id":"cand-9","sessionId":"s_m1","type":"fact","text":"验证四域分层","ref":"session:s_m1","status":"pending","confidence":0.87}]}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/hmm/candidates/decide ") {
+                    assert!(req.contains("\"id\":\"cand-9\""), "req={req}");
+                    assert!(req.contains("\"decision\":\"accept\""), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"decision":"accept","candidate":{"id":"cand-9","status":"accepted","ledgerRowId":12},"ledgerRow":{"rowId":12,"type":"fact","text":"验证四域分层"}}"#,
+                    )
+                } else if req.starts_with("GET /api/storage/health ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"readonly":true,"tierStatus":"four-domain-optimal","domains":{"hotMeta":{"bytes":10000,"totalBytes":10000},"vectors":{"exists":true,"bytes":5000,"totalBytes":5000,"isolated":true},"graph":{"exists":true,"bytes":2000,"totalBytes":2000,"externalPresent":true},"archives":{"exists":true,"shardCount":1,"totalBytes":3000,"shards":[]},"totalLibraryBytes":20000},"vectorsHealth":{"deprecatedModelsCount":0},"legacyGraphHealth":{"hasLegacyGraphTables":false},"analyzeHealth":{"analyzed":true,"hasStat1Table":true,"stat1Rows":12},"reclaimEstimate":{"estimatedNetDiskSavingsBytes":0}}"#,
+                    )
+                } else if req.starts_with("POST /api/storage/maintain ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"readonly":false,"skipped":false,"actions":["ANALYZE","PRAGMA optimize"],"stat1Rows":12,"dbBytes":10000}"#,
+                    )
+                } else if req.starts_with("POST /api/ark/export ") {
+                    assert!(req.contains("\"label\":\"release-v20\""), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"exported":true,"arkId":"soul-ark-release-v20","arkPath":"ark/soul-ark-release-v20","manifest":{"counts":{"ledgerRows":12},"credentialScan":{"passed":true,"findings":0},"manifestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+                    )
+                } else if req.starts_with("GET /api/ark/verify?path=ark%2Fdemo-1 ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"valid":true,"code":"OK","arkId":"demo-1","arkPath":"ark/demo-1","credentialLeakCount":0,"filesChecked":4,"counts":{"verifiedLedgerRows":12},"errors":[]}"#,
+                    )
+                } else if req.starts_with("POST /api/ark/import ") {
+                    assert!(req.contains("\"arkPath\":\"ark/demo-1\""), "req={req}");
+                    assert!(req.contains("\"targetDir\":\"restore/demo\""), "req={req}");
+                    assert!(req.contains("\"dryRun\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"imported":false,"dryRun":true,"arkId":"demo-1","arkPath":"ark/demo-1","targetDir":"restore/demo","counts":{"verifiedLedgerRows":12},"verification":{"valid":true,"credentialLeakCount":0}}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"ok":false,"error":"unexpected route"}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let client = ApiClient::new(format!("http://{addr}"), Some("tok-v20".into())).unwrap();
+
+        let wait_ext = || -> ApiExtEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(ev) = client.try_recv_ext() {
+                    return ev;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            panic!("timed out waiting for ApiExtEvent");
+        };
+
+        // 1. GET /api/models
+        client.fetch_models();
+        match wait_ext() {
+            ApiExtEvent::SelectableModels(Ok(r)) => {
+                assert!(r.ok && r.models.len() == 1 && r.providers.len() == 1);
+                assert_eq!(r.reasoning_levels.len(), 5);
+            }
+            other => panic!("unexpected event #1: {other:?}"),
+        }
+
+        // 2. POST /api/harness/model
+        client.set_session_model(SetSessionModelRequest {
+            session_id: "s_m1".into(),
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            reasoning_effort: Some("max".into()),
+        });
+        match wait_ext() {
+            ApiExtEvent::SessionModelSet { session_id, result } => {
+                assert_eq!(session_id, "s_m1");
+                let r = result.unwrap();
+                assert!(r.ok && r.model_config.unwrap().reasoning_effort == "max");
+            }
+            other => panic!("unexpected event #2: {other:?}"),
+        }
+
+        // 3. GET /api/harness/engine
+        client.fetch_harness_engine("s_m1".into());
+        match wait_ext() {
+            ApiExtEvent::HarnessEngine { session_id, result } => {
+                assert_eq!(session_id, "s_m1");
+                let snap = result.unwrap();
+                assert!(snap.ok);
+                assert_eq!(snap.six_slot_breakdown.unwrap().total_tokens(), 3500);
+                assert_eq!(snap.cache.unwrap().cache_read_tokens, 3100);
+            }
+            other => panic!("unexpected event #3: {other:?}"),
+        }
+
+        // 4. GET /api/echo/graph/topology
+        client.fetch_graph_topology(Some("s_m1".into()), Some(180));
+        match wait_ext() {
+            ApiExtEvent::GraphTopology(Ok(r)) => {
+                assert!(r.ok && r.graph_ready && r.nodes.len() == 1);
+                assert_eq!(r.stats.edge_counts.get("mo_anchor"), Some(&6));
+            }
+            other => panic!("unexpected event #4: {other:?}"),
+        }
+
+        // 5. POST /api/echo/graph/enrich
+        client.trigger_graph_enrich(true);
+        match wait_ext() {
+            ApiExtEvent::GraphEnrich(Ok(r)) => {
+                assert!(r.ok && r.dry_run && r.totals.unwrap().cross_platform_edges == 8);
+            }
+            other => panic!("unexpected event #5: {other:?}"),
+        }
+
+        // 6. GET /api/echo/hmm/candidates
+        client.fetch_hmm_candidates();
+        match wait_ext() {
+            ApiExtEvent::HmmCandidates(Ok(r)) => {
+                assert!(r.ok && r.pending_count == 1 && r.candidates[0].id == "cand-9");
+            }
+            other => panic!("unexpected event #6: {other:?}"),
+        }
+
+        // 7. POST /api/echo/hmm/candidates/decide
+        client.decide_hmm_candidate("cand-9".into(), "accept".into());
+        match wait_ext() {
+            ApiExtEvent::HmmCandidateDecided {
+                candidate_id,
+                action,
+                result,
+            } => {
+                assert_eq!(candidate_id, "cand-9");
+                assert_eq!(action, "accept");
+                let r = result.unwrap();
+                assert!(r.ok && r.ledger_row.unwrap().row_id == 12);
+            }
+            other => panic!("unexpected event #7: {other:?}"),
+        }
+
+        // 8. GET /api/storage/health
+        client.fetch_storage_health();
+        match wait_ext() {
+            ApiExtEvent::StorageHealth(Ok(r)) => {
+                assert!(r.ok && r.domains.unwrap().total_library_bytes == 20_000);
+                assert!(r.analyze_health.unwrap().analyzed);
+            }
+            other => panic!("unexpected event #8: {other:?}"),
+        }
+
+        // 9. POST /api/storage/maintain
+        client.run_storage_maintain();
+        match wait_ext() {
+            ApiExtEvent::StorageMaintain(Ok(r)) => {
+                assert!(r.ok && r.stat1_rows == 12 && r.actions.len() == 2);
+            }
+            other => panic!("unexpected event #9: {other:?}"),
+        }
+
+        // 10. POST /api/ark/export
+        client.export_soul_ark(Some("release-v20".into()));
+        match wait_ext() {
+            ApiExtEvent::SoulArkExport(Ok(r)) => {
+                assert!(r.ok && r.exported && r.credential_leak_count == Some(0));
+                assert!(r.manifest_sha256.is_some());
+            }
+            other => panic!("unexpected event #10: {other:?}"),
+        }
+
+        // 11. GET /api/ark/verify
+        client.verify_soul_ark("ark/demo-1".into());
+        match wait_ext() {
+            ApiExtEvent::SoulArkVerify(Ok(r)) => {
+                assert!(r.ok && r.valid == Some(true) && r.credential_leak_count == Some(0));
+            }
+            other => panic!("unexpected event #11: {other:?}"),
+        }
+
+        // 12. POST /api/ark/import
+        client.import_soul_ark("ark/demo-1".into(), Some("restore/demo".into()), true);
+        match wait_ext() {
+            ApiExtEvent::SoulArkImport(Ok(r)) => {
+                assert!(r.ok && r.dry_run && r.valid == Some(true));
+            }
+            other => panic!("unexpected event #12: {other:?}"),
+        }
 
         server_handle.join().unwrap();
     }

@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// 严格区分宿主连接态：已接入控制通道 (`connected`) vs 本地已安装 (`installed`) vs 未安装。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,7 +523,7 @@ pub struct HarnessStatusResponse {
     pub mcp_hub: Option<HarnessMcpHub>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessSubtasks {
     #[serde(default)]
@@ -1551,6 +1551,8 @@ pub enum TurnStreamEvent {
         stage: Option<String>,
         reason: String,
     },
+    /// v2.0.0 每步 Prompt Prefix Cache 稳定性 + 服务端缓存命中率 + 六槽位分布遥测事件
+    CacheTelemetry(CacheTelemetrySnapshot),
     Error {
         message: String,
     },
@@ -1834,6 +1836,9 @@ impl TurnStreamEvent {
                     is_break: tag == "loop_guard",
                 })
             }
+            "cache_telemetry" => Some(Self::CacheTelemetry(
+                CacheTelemetrySnapshot::from_json_value(v),
+            )),
             "aborted" => Some(Self::Aborted {
                 step: obj.get("step").and_then(|x| x.as_u64()).map(|n| n as u32),
                 stage: obj.get("stage").and_then(|x| x.as_str()).map(String::from),
@@ -4263,6 +4268,1522 @@ pub struct FederationDeliverResponse {
     pub error: Option<String>,
 }
 
+// ── 17. v2.0.0 模型目录 / 思考强度 / Harness 六槽位与前缀缓存遥测 / 3D 星图 / 候选《墨》 / 四域存储 / Soul Ark ──
+
+const DEFAULT_REASONING_LEVELS: [&str; 5] = ["off", "low", "medium", "high", "max"];
+
+#[allow(dead_code)]
+fn pick_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn pick_nonempty_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn pick_bool(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    for k in keys {
+        if let Some(b) = obj.get(*k).and_then(|v| v.as_bool()) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn pick_u64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            if let Some(u) = v.as_u64() {
+                return Some(u);
+            }
+            if let Some(i) = v.as_i64() {
+                if i >= 0 {
+                    return Some(i as u64);
+                }
+            }
+            if let Some(f) = v.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn pick_f64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(f) = obj.get(*k).and_then(|v| v.as_f64()) {
+            if f.is_finite() {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+/// 17.1 可选模型目录单条元数据（`GET /api/models`，绝不含凭据）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectableModelItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_name: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub supports_cache: bool,
+    #[serde(default)]
+    pub context_window: u64,
+    #[serde(default)]
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+}
+
+/// 17.2 按供应商归类的模型分组（供 UI 下拉选择器分组展示）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectableProviderGroup {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub models: Vec<SelectableModelItem>,
+}
+
+/// 17.3 会话级生效模型与 5 档思考强度配置。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModelConfig {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// 17.4 `GET /api/models` 响应（同时兼容标准结构对象、数组展开对象与纯数组三种后端形态）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectableModelsResponse {
+    pub ok: bool,
+    pub active: Option<SessionModelConfig>,
+    pub reasoning_levels: Vec<String>,
+    pub providers: Vec<SelectableProviderGroup>,
+    pub models: Vec<SelectableModelItem>,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+impl SelectableModelsResponse {
+    fn group_providers_from_models(models: &[SelectableModelItem]) -> Vec<SelectableProviderGroup> {
+        let mut groups: Vec<SelectableProviderGroup> = Vec::new();
+        let mut idx_map: HashMap<String, usize> = HashMap::new();
+        for item in models {
+            let pid = if item.provider.is_empty() {
+                "default".to_string()
+            } else {
+                item.provider.clone()
+            };
+            if let Some(&pos) = idx_map.get(&pid) {
+                if let Some(g) = groups.get_mut(pos) {
+                    if item.configured {
+                        g.configured = true;
+                    }
+                    if item.active {
+                        g.active = true;
+                    }
+                    g.models.push(item.clone());
+                }
+            } else {
+                let pos = groups.len();
+                idx_map.insert(pid.clone(), pos);
+                groups.push(SelectableProviderGroup {
+                    id: pid.clone(),
+                    name: if item.provider_name.is_empty() {
+                        pid
+                    } else {
+                        item.provider_name.clone()
+                    },
+                    protocol: item.protocol.clone(),
+                    configured: item.configured,
+                    active: item.active,
+                    models: vec![item.clone()],
+                });
+            }
+        }
+        groups
+    }
+
+    fn derive_active_from_models(models: &[SelectableModelItem]) -> Option<SessionModelConfig> {
+        let picked = models.iter().find(|m| m.active).or_else(|| models.first())?;
+        Some(SessionModelConfig {
+            provider: picked.provider.clone(),
+            provider_name: if picked.provider_name.is_empty() {
+                None
+            } else {
+                Some(picked.provider_name.clone())
+            },
+            protocol: picked.protocol.clone(),
+            model: picked.model.clone(),
+            reasoning_effort: if picked.supports_reasoning {
+                "medium".to_string()
+            } else {
+                "off".to_string()
+            },
+            updated_at: None,
+        })
+    }
+
+    fn parse_active_value(v: &Value, models: &[SelectableModelItem]) -> Option<SessionModelConfig> {
+        if v.is_null() {
+            return None;
+        }
+        if v.is_object() {
+            if let Ok(cfg) = serde_json::from_value::<SessionModelConfig>(v.clone()) {
+                if !cfg.model.is_empty() || !cfg.provider.is_empty() {
+                    return Some(cfg);
+                }
+            }
+        }
+        if let Some(id_str) = v.as_str() {
+            if let Some(hit) = models.iter().find(|m| m.id == id_str || m.model == id_str) {
+                return Some(SessionModelConfig {
+                    provider: hit.provider.clone(),
+                    provider_name: if hit.provider_name.is_empty() {
+                        None
+                    } else {
+                        Some(hit.provider_name.clone())
+                    },
+                    protocol: hit.protocol.clone(),
+                    model: hit.model.clone(),
+                    reasoning_effort: "off".to_string(),
+                    updated_at: None,
+                });
+            }
+        }
+        None
+    }
+
+    fn from_value(v: Value) -> Self {
+        let mut resp = Self::default();
+        match v {
+            Value::Array(arr) => {
+                resp.ok = true;
+                resp.models = arr
+                    .into_iter()
+                    .filter_map(|item| serde_json::from_value::<SelectableModelItem>(item).ok())
+                    .collect();
+            }
+            Value::Object(map) => {
+                resp.error = pick_nonempty_str(&map, &["error", "message"]);
+                resp.ok = pick_bool(&map, &["ok"]).unwrap_or(resp.error.is_none());
+
+                if let Some(arr) = map.get("reasoningLevels").or_else(|| map.get("reasoning_levels")).and_then(|x| x.as_array()) {
+                    resp.reasoning_levels = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect();
+                }
+
+                if let Some(arr) = map.get("models").and_then(|x| x.as_array()) {
+                    resp.models = arr
+                        .iter()
+                        .filter_map(|x| serde_json::from_value::<SelectableModelItem>(x.clone()).ok())
+                        .collect();
+                }
+
+                // 兼容 `{ ok: true, ...array }` 展开形态（键为 "0", "1", ...）
+                if resp.models.is_empty() {
+                    let mut indexed: Vec<(usize, SelectableModelItem)> = Vec::new();
+                    for (k, val) in &map {
+                        if let Ok(idx) = k.parse::<usize>() {
+                            if let Ok(item) = serde_json::from_value::<SelectableModelItem>(val.clone()) {
+                                if !item.model.is_empty() || !item.id.is_empty() {
+                                    indexed.push((idx, item));
+                                }
+                            }
+                        }
+                    }
+                    indexed.sort_by_key(|(idx, _)| *idx);
+                    resp.models = indexed.into_iter().map(|(_, item)| item).collect();
+                }
+
+                if let Some(arr) = map.get("providers").and_then(|x| x.as_array()) {
+                    resp.providers = arr
+                        .iter()
+                        .filter_map(|x| serde_json::from_value::<SelectableProviderGroup>(x.clone()).ok())
+                        .collect();
+                }
+
+                // 若服务端只按 providers 分组给而未平铺 models，则反向补平
+                if resp.models.is_empty() && !resp.providers.is_empty() {
+                    for g in &resp.providers {
+                        resp.models.extend(g.models.iter().cloned());
+                    }
+                }
+
+                if let Some(act_val) = map.get("active") {
+                    resp.active = Self::parse_active_value(act_val, &resp.models);
+                }
+            }
+            _ => {}
+        }
+
+        if resp.reasoning_levels.is_empty() {
+            resp.reasoning_levels = DEFAULT_REASONING_LEVELS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        if resp.providers.is_empty() && !resp.models.is_empty() {
+            resp.providers = Self::group_providers_from_models(&resp.models);
+        }
+        if resp.active.is_none() && !resp.models.is_empty() {
+            resp.active = Self::derive_active_from_models(&resp.models);
+        }
+        resp
+    }
+}
+
+impl<'de> Deserialize<'de> for SelectableModelsResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        Ok(Self::from_value(v))
+    }
+}
+
+/// 17.5 `POST /api/harness/model` 请求体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModelRequest {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// 17.6 `POST /api/harness/model` 响应（兼容单层与嵌套 `modelConfig.modelConfig` 两种形态）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModelResponse {
+    pub ok: bool,
+    pub session_id: Option<String>,
+    pub model_config: Option<SessionModelConfig>,
+    pub code: Option<String>,
+    pub reason: Option<String>,
+    pub error: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SetSessionModelResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        let Some(map) = v.as_object() else {
+            return Ok(Self::default());
+        };
+        let mut ok = pick_bool(map, &["ok"]).unwrap_or(false);
+        let session_id = pick_nonempty_str(map, &["sessionId", "session_id"]);
+        let mut error = pick_nonempty_str(map, &["error", "message"]);
+        let code = pick_nonempty_str(map, &["code"]);
+        let reason = pick_nonempty_str(map, &["reason"]);
+
+        let mut model_config: Option<SessionModelConfig> = None;
+        if let Some(mc_val) = map.get("modelConfig").or_else(|| map.get("model_config")) {
+            if let Some(mc_obj) = mc_val.as_object() {
+                if let Some(inner_ok) = pick_bool(mc_obj, &["ok"]) {
+                    if !inner_ok {
+                        ok = false;
+                        if error.is_none() {
+                            error = pick_nonempty_str(mc_obj, &["error", "message"]);
+                        }
+                    }
+                }
+                if let Some(inner_mc) = mc_obj
+                    .get("modelConfig")
+                    .or_else(|| mc_obj.get("model_config"))
+                {
+                    model_config = serde_json::from_value::<SessionModelConfig>(inner_mc.clone()).ok();
+                } else {
+                    model_config = serde_json::from_value::<SessionModelConfig>(mc_val.clone()).ok();
+                }
+            }
+        }
+
+        Ok(Self {
+            ok,
+            session_id,
+            model_config,
+            code,
+            reason,
+            error,
+        })
+    }
+}
+
+/// 17.7 `/api/turn` 请求体（支持透传可选 `provider` / `model` / `reasoningEffort`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRequest {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    #[serde(default)]
+    pub continue_turn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(
+        default,
+        rename = "reasoningEffort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_effort: Option<String>,
+}
+
+#[allow(dead_code)]
+impl TurnRequest {
+    pub fn new(
+        session_id: String,
+        text: Option<String>,
+        max_steps: Option<u32>,
+        continue_turn: bool,
+    ) -> Self {
+        Self {
+            session_id,
+            text,
+            max_steps,
+            continue_turn,
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+        }
+    }
+
+    pub fn with_model_override(
+        mut self,
+        provider: Option<String>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Self {
+        self.provider = provider;
+        self.model = model;
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+}
+
+/// 17.8 六槽位实时 Token 分布（① persona / ② manual / ③ index / ④ history / ⑤ material / ⑥ input）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SixSlotBreakdown {
+    #[serde(default)]
+    pub persona: u64,
+    #[serde(default)]
+    pub manual: u64,
+    #[serde(default)]
+    pub index: u64,
+    #[serde(default)]
+    pub history: u64,
+    #[serde(default)]
+    pub material: u64,
+    #[serde(default)]
+    pub input: u64,
+}
+
+#[allow(dead_code)]
+impl SixSlotBreakdown {
+    pub fn total_tokens(&self) -> u64 {
+        self.persona
+            .saturating_add(self.manual)
+            .saturating_add(self.index)
+            .saturating_add(self.history)
+            .saturating_add(self.material)
+            .saturating_add(self.input)
+    }
+}
+
+/// 17.9 99% Prompt Prefix Cache 遥测快照（同时适配 SSE `cache_telemetry` 与 `GET /api/harness/engine`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheTelemetrySnapshot {
+    pub step: u32,
+    pub prefix_stable: bool,
+    pub prefix_match_tokens: u64,
+    pub prefix_match_ratio: f64,
+    pub curr_prefix_ratio: f64,
+    pub break_reason: Option<String>,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_miss_tokens: Option<u64>,
+    pub cache_hit_ratio: Option<f64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub six_slot_breakdown: Option<SixSlotBreakdown>,
+    pub prefix_cache_mode: Option<String>,
+    pub is_first_request: Option<bool>,
+    pub prefix_hash: Option<String>,
+    pub system_prefix_hash: Option<String>,
+    pub tools_hash: Option<String>,
+    pub total_context_tokens: u64,
+    pub budget_tokens: u64,
+    pub watermark_ratio: f64,
+    pub provider: Option<String>,
+    pub protocol: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub at: Option<String>,
+}
+
+#[allow(dead_code)]
+impl CacheTelemetrySnapshot {
+    /// 优先返回服务端实测缓存命中率，缺失时回退为本地逐字节前缀匹配率。
+    pub fn effective_cache_ratio(&self) -> f64 {
+        self.cache_hit_ratio.unwrap_or(self.prefix_match_ratio)
+    }
+
+    pub fn from_json_value(v: &Value) -> Self {
+        let Some(obj) = v.as_object() else {
+            return Self::default();
+        };
+        let usage = obj.get("usage").and_then(|u| u.as_object());
+
+        let input_tokens = pick_u64(obj, &["inputTokens", "input_tokens", "promptTokens"])
+            .or_else(|| {
+                usage.and_then(|u| pick_u64(u, &["inputTokens", "input_tokens", "promptTokens"]))
+            });
+        let output_tokens = pick_u64(
+            obj,
+            &["outputTokens", "output_tokens", "completionTokens"],
+        )
+        .or_else(|| {
+            usage.and_then(|u| {
+                pick_u64(u, &["outputTokens", "output_tokens", "completionTokens"])
+            })
+        });
+        let cache_read_tokens = pick_u64(obj, &["cacheReadTokens", "cache_read_tokens"])
+            .or_else(|| usage.and_then(|u| pick_u64(u, &["cacheReadTokens", "cache_read_tokens"])))
+            .unwrap_or(0);
+        let cache_write_tokens = pick_u64(obj, &["cacheWriteTokens", "cache_write_tokens"])
+            .or_else(|| {
+                usage.and_then(|u| pick_u64(u, &["cacheWriteTokens", "cache_write_tokens"]))
+            })
+            .unwrap_or(0);
+        let cache_miss_tokens = pick_u64(obj, &["cacheMissTokens", "cache_miss_tokens"])
+            .or_else(|| usage.and_then(|u| pick_u64(u, &["cacheMissTokens", "cache_miss_tokens"])));
+        let cache_hit_ratio = pick_f64(obj, &["cacheHitRatio", "cache_hit_ratio"])
+            .or_else(|| usage.and_then(|u| pick_f64(u, &["cacheHitRatio", "cache_hit_ratio"])));
+
+        let six_slot_breakdown = obj
+            .get("sixSlotBreakdown")
+            .or_else(|| obj.get("six_slot_breakdown"))
+            .and_then(|b| {
+                if b.is_null() {
+                    None
+                } else {
+                    serde_json::from_value::<SixSlotBreakdown>(b.clone()).ok()
+                }
+            });
+
+        Self {
+            step: pick_u64(obj, &["step"]).unwrap_or(0) as u32,
+            prefix_stable: pick_bool(obj, &["prefixStable", "prefix_stable"]).unwrap_or(false),
+            prefix_match_tokens: pick_u64(obj, &["prefixMatchTokens", "prefix_match_tokens"])
+                .unwrap_or(0),
+            prefix_match_ratio: pick_f64(obj, &["prefixMatchRatio", "prefix_match_ratio"])
+                .unwrap_or(0.0),
+            curr_prefix_ratio: pick_f64(obj, &["currPrefixRatio", "curr_prefix_ratio"])
+                .unwrap_or(0.0),
+            break_reason: pick_nonempty_str(obj, &["breakReason", "break_reason"]),
+            cache_read_tokens,
+            cache_write_tokens,
+            cache_miss_tokens,
+            cache_hit_ratio,
+            input_tokens,
+            output_tokens,
+            six_slot_breakdown,
+            prefix_cache_mode: pick_nonempty_str(obj, &["prefixCacheMode", "prefix_cache_mode"]),
+            is_first_request: pick_bool(obj, &["isFirstRequest", "is_first_request"]),
+            prefix_hash: pick_nonempty_str(obj, &["prefixHash", "prefix_hash"]),
+            system_prefix_hash: pick_nonempty_str(
+                obj,
+                &["systemPrefixHash", "system_prefix_hash"],
+            ),
+            tools_hash: pick_nonempty_str(obj, &["toolsHash", "tools_hash"]),
+            total_context_tokens: pick_u64(obj, &["totalContextTokens", "total_context_tokens"])
+                .unwrap_or(0),
+            budget_tokens: pick_u64(obj, &["budgetTokens", "budget_tokens"]).unwrap_or(0),
+            watermark_ratio: pick_f64(obj, &["watermarkRatio", "watermark_ratio"]).unwrap_or(0.0),
+            provider: pick_nonempty_str(obj, &["provider"]),
+            protocol: pick_nonempty_str(obj, &["protocol"])
+                .or_else(|| usage.and_then(|u| pick_nonempty_str(u, &["protocol"]))),
+            model: pick_nonempty_str(obj, &["model"]),
+            reasoning_effort: pick_nonempty_str(obj, &["reasoningEffort", "reasoning_effort"]),
+            at: pick_nonempty_str(obj, &["at", "updatedAt"]),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CacheTelemetrySnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        Ok(Self::from_json_value(&v))
+    }
+}
+
+/// 17.10 活跃回合简报（`SessionEngineSnapshot.turn`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessActiveTurnBrief {
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub step: u32,
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default)]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+}
+
+/// 17.11 子会话委派树节点（同时兼容 `label`/`task` 与 `endedAt`/`finishedAt`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSubtaskItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default, alias = "task")]
+    pub label: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default, alias = "finishedAt")]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub abort_reason: Option<String>,
+    #[serde(default)]
+    pub children: Vec<HarnessSubtaskItem>,
+}
+
+/// 17.12 `GET /api/harness/engine?sessionId=...` 会话引擎全量快照。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEngineSnapshot {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub turn: Option<HarnessActiveTurnBrief>,
+    #[serde(default)]
+    pub model_config: Option<SessionModelConfig>,
+    #[serde(default)]
+    pub cache: Option<CacheTelemetrySnapshot>,
+    #[serde(default)]
+    pub six_slot_breakdown: Option<SixSlotBreakdown>,
+    #[serde(default)]
+    pub subtasks: Vec<HarnessSubtaskItem>,
+    #[serde(default)]
+    pub subtask_counts: Option<HarnessSubtasks>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 17.13 图记忆 3D 星图拓扑节点（`GET /api/echo/graph/topology`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphTopologyNode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub sid: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub seq: Option<i64>,
+    #[serde(default)]
+    pub t_ms: Option<i64>,
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub damping: f64,
+    #[serde(default)]
+    pub degree: usize,
+    #[serde(default)]
+    pub weight: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub ptr: String,
+    #[serde(default)]
+    pub active_pulse: f64,
+    #[serde(default)]
+    pub is_primary_chain: bool,
+}
+
+/// 17.14 图记忆 3D 星图拓扑边（无悬空边，标明跨会话/跨平台属性）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphTopologyEdge {
+    #[serde(default)]
+    pub src: String,
+    #[serde(default)]
+    pub dst: String,
+    #[serde(default)]
+    pub src_sid: Option<String>,
+    #[serde(default)]
+    pub src_node_id: Option<String>,
+    #[serde(default)]
+    pub dst_sid: Option<String>,
+    #[serde(default)]
+    pub dst_node_id: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub weight: f64,
+    #[serde(default)]
+    pub cross_session: bool,
+    #[serde(default)]
+    pub cross_platform: bool,
+}
+
+/// 17.15 单类边详细统计（`stats.edgesByKind.<kind>`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEdgeKindStat {
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub ratio: f64,
+    #[serde(default)]
+    pub cross_platform: usize,
+}
+
+/// 17.16 图记忆 3D 星图全局统计（同时填充 `edges_by_kind` 与扁平 `edge_counts`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphTopologyStats {
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub sampled_nodes: usize,
+    pub sampled_edges: usize,
+    pub cross_platform_edges: usize,
+    pub sampled_cross_platform_edges: usize,
+    pub active_session_id: Option<String>,
+    pub active_pulse_nodes: usize,
+    pub damped_nodes: usize,
+    pub nodes_by_kind: HashMap<String, usize>,
+    pub nodes_by_source: HashMap<String, usize>,
+    pub edges_by_kind: HashMap<String, GraphEdgeKindStat>,
+    pub edge_counts: HashMap<String, usize>,
+}
+
+impl<'de> Deserialize<'de> for GraphTopologyStats {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        let Some(obj) = v.as_object() else {
+            return Ok(Self::default());
+        };
+
+        let parse_usize_map = |field: &str| -> HashMap<String, usize> {
+            let mut out = HashMap::new();
+            if let Some(m) = obj.get(field).and_then(|x| x.as_object()) {
+                for (k, val) in m {
+                    if let Some(n) = val.as_u64() {
+                        out.insert(k.clone(), n as usize);
+                    }
+                }
+            }
+            out
+        };
+
+        let mut edges_by_kind: HashMap<String, GraphEdgeKindStat> = HashMap::new();
+        if let Some(m) = obj
+            .get("edgesByKind")
+            .or_else(|| obj.get("edges_by_kind"))
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in m {
+                if let Some(n) = val.as_u64() {
+                    edges_by_kind.insert(
+                        k.clone(),
+                        GraphEdgeKindStat {
+                            count: n as usize,
+                            ratio: 0.0,
+                            cross_platform: 0,
+                        },
+                    );
+                } else if let Ok(st) = serde_json::from_value::<GraphEdgeKindStat>(val.clone()) {
+                    edges_by_kind.insert(k.clone(), st);
+                }
+            }
+        }
+
+        let mut edge_counts = parse_usize_map("edgeCounts");
+        if edge_counts.is_empty() {
+            edge_counts = parse_usize_map("edge_counts");
+        }
+        if edge_counts.is_empty() && !edges_by_kind.is_empty() {
+            for (k, st) in &edges_by_kind {
+                edge_counts.insert(k.clone(), st.count);
+            }
+        }
+
+        Ok(Self {
+            total_nodes: pick_u64(obj, &["totalNodes", "total_nodes"]).unwrap_or(0) as usize,
+            total_edges: pick_u64(obj, &["totalEdges", "total_edges"]).unwrap_or(0) as usize,
+            sampled_nodes: pick_u64(obj, &["sampledNodes", "sampled_nodes"]).unwrap_or(0) as usize,
+            sampled_edges: pick_u64(obj, &["sampledEdges", "sampled_edges"]).unwrap_or(0) as usize,
+            cross_platform_edges: pick_u64(
+                obj,
+                &["crossPlatformEdges", "cross_platform_edges"],
+            )
+            .unwrap_or(0) as usize,
+            sampled_cross_platform_edges: pick_u64(
+                obj,
+                &["sampledCrossPlatformEdges", "sampled_cross_platform_edges"],
+            )
+            .unwrap_or(0) as usize,
+            active_session_id: pick_nonempty_str(obj, &["activeSessionId", "active_session_id"]),
+            active_pulse_nodes: pick_u64(obj, &["activePulseNodes", "active_pulse_nodes"])
+                .unwrap_or(0) as usize,
+            damped_nodes: pick_u64(obj, &["dampedNodes", "damped_nodes"]).unwrap_or(0) as usize,
+            nodes_by_kind: parse_usize_map("nodesByKind"),
+            nodes_by_source: parse_usize_map("nodesBySource"),
+            edges_by_kind,
+            edge_counts,
+        })
+    }
+}
+
+/// 17.17 `GET /api/echo/graph/topology` 响应。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphTopologyResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub graph_ready: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub nodes: Vec<GraphTopologyNode>,
+    #[serde(default)]
+    pub edges: Vec<GraphTopologyEdge>,
+    #[serde(default)]
+    pub stats: GraphTopologyStats,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 17.18 `POST /api/echo/graph/enrich` 汇总计数。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEnrichTotals {
+    #[serde(default)]
+    pub nodes_upserted: usize,
+    #[serde(default)]
+    pub edges_upserted: usize,
+    #[serde(default)]
+    pub cross_platform_edges: usize,
+}
+
+/// 17.19 `POST /api/echo/graph/enrich` 跨平台织网构建响应。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEnrichResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub written: bool,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub mo_anchor: Option<Value>,
+    #[serde(default)]
+    pub semantic_bridge: Option<Value>,
+    #[serde(default)]
+    pub co_entity: Option<Value>,
+    #[serde(default)]
+    pub totals: Option<GraphEnrichTotals>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 17.20 HMM 候选《墨》条目（`GET /api/echo/hmm/candidates`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmmCandidateItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default, rename = "type")]
+    pub r#type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, rename = "ref")]
+    pub r#ref: Option<String>,
+    #[serde(default)]
+    pub feel: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub chain_id: Option<String>,
+    #[serde(default)]
+    pub stage_version: Option<u32>,
+    #[serde(default)]
+    pub primary_ptr: Option<String>,
+    #[serde(default)]
+    pub cross_platform: bool,
+    #[serde(default)]
+    pub source_terms: Vec<String>,
+    #[serde(default)]
+    pub ledger_row_id: Option<i64>,
+}
+
+/// 17.21 `GET /api/echo/hmm/candidates` 响应。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmmCandidatesResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub total_matched: usize,
+    #[serde(default)]
+    pub pending_count: usize,
+    #[serde(default)]
+    pub candidates: Vec<HmmCandidateItem>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 17.22 `POST /api/echo/hmm/candidates/decide` 响应。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmmCandidateDecideResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub candidate: Option<HmmCandidateItem>,
+    #[serde(default)]
+    pub ledger_row: Option<LedgerItem>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+}
+
+/// 17.23 四域分层存储健康域指标结构体组（`GET /api/storage/health`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageHotMetaDomain {
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub wal_bytes: u64,
+    #[serde(default)]
+    pub shm_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub page_size: u64,
+    #[serde(default)]
+    pub page_count: u64,
+    #[serde(default)]
+    pub freelist_count: u64,
+    #[serde(default)]
+    pub freelist_bytes: u64,
+    #[serde(default)]
+    pub journal_mode: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageVectorsDomain {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub wal_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub isolated: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageGraphDomain {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub wal_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub external_present: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageArchiveShardInfo {
+    #[serde(default)]
+    pub quarter: String,
+    #[serde(default)]
+    pub shard_id: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub words_count: u64,
+    #[serde(default)]
+    pub frames_count: u64,
+    #[serde(default)]
+    pub min_t: Option<String>,
+    #[serde(default)]
+    pub max_t: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageArchivesDomain {
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub shard_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub shards: Vec<StorageArchiveShardInfo>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageDomainsBreakdown {
+    #[serde(default)]
+    pub hot_meta: StorageHotMetaDomain,
+    #[serde(default)]
+    pub vectors: StorageVectorsDomain,
+    #[serde(default)]
+    pub graph: StorageGraphDomain,
+    #[serde(default)]
+    pub archives: StorageArchivesDomain,
+    #[serde(default)]
+    pub total_library_bytes: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageDeprecatedModelInfo {
+    #[serde(default)]
+    pub model_key: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub granularity: Option<String>,
+    #[serde(default)]
+    pub window_rows: u64,
+    #[serde(default)]
+    pub word_rows: u64,
+    #[serde(default)]
+    pub total_rows: u64,
+    #[serde(default)]
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageVectorsHealth {
+    #[serde(default)]
+    pub embedded_vectors_in_meta: bool,
+    #[serde(default)]
+    pub meta_window_rows: u64,
+    #[serde(default)]
+    pub meta_word_rows: u64,
+    #[serde(default)]
+    pub active_model_keys: Vec<String>,
+    #[serde(default)]
+    pub deprecated_models_count: usize,
+    #[serde(default)]
+    pub deprecated_rows_in_meta: u64,
+    #[serde(default)]
+    pub deprecated_models: Vec<StorageDeprecatedModelInfo>,
+    #[serde(default)]
+    pub external_vectors: Option<Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageLegacyGraphHealth {
+    #[serde(default)]
+    pub has_legacy_graph_tables: bool,
+    #[serde(default)]
+    pub tables: Option<Value>,
+    #[serde(default)]
+    pub word_rowid_cursor: Option<i64>,
+    #[serde(default)]
+    pub meta_words_max_rowid: u64,
+    #[serde(default)]
+    pub lag_rows: u64,
+    #[serde(default)]
+    pub external_graph_present: bool,
+    #[serde(default)]
+    pub can_safely_retire: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageAnalyzeHealth {
+    #[serde(default)]
+    pub analyzed: bool,
+    #[serde(default)]
+    pub has_stat1_table: bool,
+    #[serde(default)]
+    pub stat1_rows: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageReclaimEstimate {
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub deprecated_vectors_bytes: u64,
+    #[serde(default)]
+    pub extracted_active_vectors_bytes: u64,
+    #[serde(default)]
+    pub legacy_embedded_graph_bytes: u64,
+    #[serde(default)]
+    pub fts_external_content_savings_bytes: u64,
+    #[serde(default)]
+    pub cold_archive_moved_from_hot_bytes: u64,
+    #[serde(default)]
+    pub freelist_bytes: u64,
+    #[serde(default)]
+    pub estimated_hot_meta_shrink_bytes: u64,
+    #[serde(default)]
+    pub estimated_hot_meta_after_bytes: u64,
+    #[serde(default)]
+    pub estimated_net_disk_savings_bytes: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageRecommendation {
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// 17.24 `GET /api/storage/health` 四域分层存储健康体检响应（带 `extra` 宽容兜底不崩）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TieredStorageHealthResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub tier_status: Option<String>,
+    #[serde(default)]
+    pub domains: Option<StorageDomainsBreakdown>,
+    #[serde(default)]
+    pub vectors_health: Option<StorageVectorsHealth>,
+    #[serde(default)]
+    pub legacy_graph_health: Option<StorageLegacyGraphHealth>,
+    #[serde(default)]
+    pub fts_health: Option<Value>,
+    #[serde(default)]
+    pub analyze_health: Option<StorageAnalyzeHealth>,
+    #[serde(default)]
+    pub tier_distribution: Option<Value>,
+    #[serde(default)]
+    pub reclaim_estimate: Option<StorageReclaimEstimate>,
+    #[serde(default)]
+    pub recommendations: Vec<StorageRecommendation>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// 17.25 `POST /api/storage/maintain` 响应（`ANALYZE` + `PRAGMA optimize`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageMaintainResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub stat1_rows: u64,
+    #[serde(default)]
+    pub page_size: u64,
+    #[serde(default)]
+    pub page_count: u64,
+    #[serde(default)]
+    pub freelist_count: u64,
+    #[serde(default)]
+    pub db_bytes: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 17.26 Soul Ark 灵魂方舟统一响应（适配 `export` / `verify` / `import` 三路由）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoulArkResponse {
+    pub ok: bool,
+    pub exported: bool,
+    pub imported: bool,
+    pub dry_run: bool,
+    pub blocked: bool,
+    pub ark_id: Option<String>,
+    pub ark_path: Option<String>,
+    pub target_dir: Option<String>,
+    pub manifest_path: Option<String>,
+    pub receipt_path: Option<String>,
+    pub manifest_sha256: Option<String>,
+    pub valid: Option<bool>,
+    pub credential_leak_count: Option<usize>,
+    pub files_checked: Option<usize>,
+    pub counts: Option<Value>,
+    pub manifest: Option<Value>,
+    pub verification: Option<Value>,
+    pub errors: Vec<String>,
+    pub error: Option<String>,
+    pub code: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SoulArkResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v = Value::deserialize(deserializer)?;
+        let Some(obj) = v.as_object() else {
+            return Ok(Self::default());
+        };
+
+        let ok = pick_bool(obj, &["ok"]).unwrap_or(false);
+        let exported = pick_bool(obj, &["exported"]).unwrap_or(false);
+        let imported = pick_bool(obj, &["imported"]).unwrap_or(false);
+        let dry_run = pick_bool(obj, &["dryRun", "dry_run"]).unwrap_or(false);
+        let blocked = pick_bool(obj, &["blocked"]).unwrap_or(false);
+        let manifest = obj.get("manifest").filter(|x| !x.is_null()).cloned();
+        let verification = obj.get("verification").filter(|x| !x.is_null()).cloned();
+        let manifest_obj = manifest.as_ref().and_then(|x| x.as_object());
+        let verify_obj = verification.as_ref().and_then(|x| x.as_object());
+
+        let ark_id = pick_nonempty_str(obj, &["arkId", "ark_id"])
+            .or_else(|| manifest_obj.and_then(|m| pick_nonempty_str(m, &["arkId", "ark_id"])))
+            .or_else(|| verify_obj.and_then(|m| pick_nonempty_str(m, &["arkId", "ark_id"])));
+        let ark_path = pick_nonempty_str(obj, &["arkPath", "ark_path"])
+            .or_else(|| verify_obj.and_then(|m| pick_nonempty_str(m, &["arkPath", "ark_path"])));
+        let target_dir = pick_nonempty_str(obj, &["targetDir", "target_dir"]);
+        let manifest_path = pick_nonempty_str(obj, &["manifestPath", "manifest_path"]);
+        let receipt_path = pick_nonempty_str(obj, &["receiptPath", "receipt_path"]);
+
+        let manifest_sha256 = pick_nonempty_str(obj, &["manifestSha256", "manifest_sha256"])
+            .or_else(|| {
+                manifest_obj.and_then(|m| pick_nonempty_str(m, &["manifestSha256", "manifest_sha256"]))
+            });
+
+        let valid = pick_bool(obj, &["valid"])
+            .or_else(|| verify_obj.and_then(|m| pick_bool(m, &["valid"])))
+            .or_else(|| if exported && ok { Some(true) } else { None });
+
+        let credential_leak_count =
+            pick_u64(obj, &["credentialLeakCount", "credential_leak_count"])
+                .map(|n| n as usize)
+                .or_else(|| {
+                    verify_obj
+                        .and_then(|m| pick_u64(m, &["credentialLeakCount", "credential_leak_count"]))
+                        .map(|n| n as usize)
+                })
+                .or_else(|| {
+                    manifest_obj
+                        .and_then(|m| m.get("credentialScan"))
+                        .and_then(|cs| cs.as_object())
+                        .and_then(|cs| pick_u64(cs, &["findings"]))
+                        .map(|n| n as usize)
+                })
+                .or_else(|| {
+                    obj.get("findings")
+                        .and_then(|f| f.as_array())
+                        .map(|arr| arr.len())
+                });
+
+        let files_checked = pick_u64(obj, &["filesChecked", "files_checked"])
+            .map(|n| n as usize)
+            .or_else(|| {
+                verify_obj
+                    .and_then(|m| pick_u64(m, &["filesChecked", "files_checked"]))
+                    .map(|n| n as usize)
+            });
+
+        let counts = obj
+            .get("counts")
+            .filter(|x| !x.is_null())
+            .cloned()
+            .or_else(|| {
+                manifest_obj
+                    .and_then(|m| m.get("counts"))
+                    .filter(|x| !x.is_null())
+                    .cloned()
+            })
+            .or_else(|| {
+                verify_obj
+                    .and_then(|m| m.get("counts"))
+                    .filter(|x| !x.is_null())
+                    .cloned()
+            });
+
+        let errors: Vec<String> = obj
+            .get("errors")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let error = pick_nonempty_str(obj, &["error", "message"]).or_else(|| {
+            if errors.is_empty() {
+                None
+            } else {
+                Some(errors.join("；"))
+            }
+        });
+        let code = pick_nonempty_str(obj, &["code"]);
+        let reason = pick_nonempty_str(obj, &["reason"]);
+
+        Ok(Self {
+            ok,
+            exported,
+            imported,
+            dry_run,
+            blocked,
+            ark_id,
+            ark_path,
+            target_dir,
+            manifest_path,
+            receipt_path,
+            manifest_sha256,
+            valid,
+            credential_leak_count,
+            files_checked,
+            counts,
+            manifest,
+            verification,
+            errors,
+            error,
+            code,
+            reason,
+        })
+    }
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;
@@ -4690,5 +6211,498 @@ mod v160_model_tests {
         )
         .unwrap();
         assert!(deliver.ok && deliver.delivered && deliver.healed);
+    }
+}
+
+#[cfg(test)]
+mod v200_model_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_v200_selectable_models_all_shapes_and_set_session_model() {
+        // 1. 标准 v2.0.0 对象形态
+        let std_resp: SelectableModelsResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "active": {"provider": "anthropic", "protocol": "anthropic", "model": "claude-sonnet-4-5", "reasoningEffort": "high"},
+                "reasoningLevels": ["off", "low", "medium", "high", "max"],
+                "providers": [{
+                    "id": "anthropic",
+                    "name": "Anthropic Claude",
+                    "protocol": "anthropic",
+                    "configured": true,
+                    "active": true,
+                    "models": [{
+                        "id": "anthropic/claude-sonnet-4-5",
+                        "provider": "anthropic",
+                        "providerName": "Anthropic Claude",
+                        "protocol": "anthropic",
+                        "model": "claude-sonnet-4-5",
+                        "name": "Claude Sonnet 4.5",
+                        "configured": true,
+                        "active": true,
+                        "supportsReasoning": true,
+                        "reasoningEfforts": ["off", "low", "medium", "high", "max"],
+                        "supportsCache": true,
+                        "contextWindow": 200000,
+                        "maxTokens": 16384,
+                        "inputModalities": ["text", "image"]
+                    }]
+                }],
+                "models": [{
+                    "id": "anthropic/claude-sonnet-4-5",
+                    "provider": "anthropic",
+                    "providerName": "Anthropic Claude",
+                    "protocol": "anthropic",
+                    "model": "claude-sonnet-4-5",
+                    "name": "Claude Sonnet 4.5",
+                    "configured": true,
+                    "active": true,
+                    "supportsReasoning": true,
+                    "reasoningEfforts": ["off", "low", "medium", "high", "max"],
+                    "supportsCache": true,
+                    "contextWindow": 200000,
+                    "maxTokens": 16384,
+                    "inputModalities": ["text", "image"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(std_resp.ok);
+        assert_eq!(std_resp.reasoning_levels.len(), 5);
+        assert_eq!(std_resp.providers.len(), 1);
+        assert_eq!(std_resp.models.len(), 1);
+        assert_eq!(
+            std_resp.active.as_ref().unwrap().reasoning_effort,
+            "high"
+        );
+
+        // 2. 兼容数组 spread 展开形态 `{ "0": {...}, "1": {...}, "ok": true }`
+        let spread_resp: SelectableModelsResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "0": {
+                    "id": "deepseek-official/deepseek-chat",
+                    "provider": "deepseek-official",
+                    "providerName": "DeepSeek 官方",
+                    "protocol": "openai",
+                    "model": "deepseek-chat",
+                    "name": "DeepSeek Chat (V3)",
+                    "configured": true,
+                    "active": true,
+                    "supportsReasoning": true,
+                    "reasoningEfforts": ["off", "low", "medium", "high", "max"],
+                    "supportsCache": true,
+                    "contextWindow": 131072,
+                    "maxTokens": 8192,
+                    "inputModalities": ["text"]
+                },
+                "1": {
+                    "id": "openai/gpt-4.1",
+                    "provider": "openai",
+                    "providerName": "OpenAI 官方",
+                    "protocol": "openai",
+                    "model": "gpt-4.1",
+                    "name": "GPT-4.1",
+                    "configured": false,
+                    "active": false,
+                    "supportsReasoning": false,
+                    "reasoningEfforts": ["off"],
+                    "supportsCache": true,
+                    "contextWindow": 1047576,
+                    "maxTokens": 32768,
+                    "inputModalities": ["text", "image"]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(spread_resp.ok);
+        assert_eq!(spread_resp.models.len(), 2);
+        assert_eq!(spread_resp.models[0].model, "deepseek-chat");
+        assert_eq!(spread_resp.providers.len(), 2);
+        assert_eq!(spread_resp.reasoning_levels.len(), 5);
+        assert_eq!(
+            spread_resp.active.as_ref().unwrap().model,
+            "deepseek-chat"
+        );
+
+        // 3. SetSessionModelRequest 序列化 & SetSessionModelResponse 单层/双层解包
+        let set_req = SetSessionModelRequest {
+            session_id: "s_v20".into(),
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            reasoning_effort: Some("max".into()),
+        };
+        let req_val = serde_json::to_value(&set_req).unwrap();
+        assert_eq!(req_val["sessionId"], "s_v20");
+        assert_eq!(req_val["reasoningEffort"], "max");
+
+        let flat_res: SetSessionModelResponse = serde_json::from_str(
+            r#"{"ok":true,"sessionId":"s_v20","modelConfig":{"provider":"anthropic","protocol":"anthropic","model":"claude-sonnet-4-5","reasoningEffort":"max"}}"#,
+        )
+        .unwrap();
+        assert!(flat_res.ok);
+        assert_eq!(
+            flat_res.model_config.as_ref().unwrap().reasoning_effort,
+            "max"
+        );
+
+        let nested_res: SetSessionModelResponse = serde_json::from_str(
+            r#"{"ok":true,"sessionId":"s_v20","modelConfig":{"ok":true,"sessionId":"s_v20","modelConfig":{"provider":"anthropic","protocol":"anthropic","model":"claude-sonnet-4-5","reasoningEffort":"high"}}}"#,
+        )
+        .unwrap();
+        assert!(nested_res.ok);
+        assert_eq!(
+            nested_res.model_config.as_ref().unwrap().reasoning_effort,
+            "high"
+        );
+
+        let inner_err: SetSessionModelResponse = serde_json::from_str(
+            r#"{"ok":true,"sessionId":"s_v20","modelConfig":{"ok":false,"error":"无效的 reasoningEffort"}}"#,
+        )
+        .unwrap();
+        assert!(!inner_err.ok);
+        assert!(inner_err.error.as_deref().unwrap_or_default().contains("reasoningEffort"));
+    }
+
+    #[test]
+    fn test_v200_turn_request_and_cache_telemetry_and_engine_snapshot() {
+        // TurnRequest 省略 None 字段，且精确序列化 reasoningEffort
+        let base_req = TurnRequest::new("s_1".into(), Some("你好".into()), Some(60), false);
+        let base_json = serde_json::to_value(&base_req).unwrap();
+        assert!(base_json.get("provider").is_none());
+        assert!(base_json.get("model").is_none());
+        assert!(base_json.get("reasoningEffort").is_none());
+
+        let ext_req = base_req.with_model_override(
+            Some("deepseek-official".into()),
+            Some("deepseek-reasoner".into()),
+            Some("high".into()),
+        );
+        let ext_json = serde_json::to_value(&ext_req).unwrap();
+        assert_eq!(ext_json["provider"], "deepseek-official");
+        assert_eq!(ext_json["model"], "deepseek-reasoner");
+        assert_eq!(ext_json["reasoningEffort"], "high");
+
+        // SSE cache_telemetry：同时测试 kind 与 type 判别键 + usage 嵌套提取
+        let sse_ev = TurnStreamEvent::parse_sse_json(&json!({
+            "type": "cache_telemetry",
+            "sessionId": "s_1",
+            "step": 3,
+            "provider": "anthropic",
+            "protocol": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "reasoningEffort": "high",
+            "prefixCacheMode": "sticky-epoch",
+            "prefixStable": true,
+            "prefixMatchTokens": 4800,
+            "prefixMatchRatio": 0.992,
+            "currPrefixRatio": 0.96,
+            "breakReason": null,
+            "sixSlotBreakdown": {
+                "persona": 1200,
+                "manual": 400,
+                "index": 300,
+                "history": 2600,
+                "material": 200,
+                "input": 300
+            },
+            "usage": {
+                "inputTokens": 5000,
+                "outputTokens": 180,
+                "cacheReadTokens": 4800,
+                "cacheWriteTokens": 0,
+                "cacheMissTokens": 200,
+                "cacheHitRatio": 0.96
+            },
+            "cacheReadTokens": 4800,
+            "cacheWriteTokens": 0,
+            "cacheMissTokens": 200,
+            "cacheHitRatio": 0.96
+        }))
+        .unwrap();
+
+        match sse_ev {
+            TurnStreamEvent::CacheTelemetry(snap) => {
+                assert_eq!(snap.step, 3);
+                assert!(snap.prefix_stable);
+                assert_eq!(snap.prefix_match_tokens, 4800);
+                assert!((snap.prefix_match_ratio - 0.992).abs() < 1e-6);
+                assert_eq!(snap.cache_read_tokens, 4800);
+                assert_eq!(snap.cache_miss_tokens, Some(200));
+                assert_eq!(snap.input_tokens, Some(5000));
+                assert_eq!(snap.output_tokens, Some(180));
+                assert_eq!(snap.cache_hit_ratio, Some(0.96));
+                let slots = snap.six_slot_breakdown.as_ref().unwrap();
+                assert_eq!(slots.total_tokens(), 5000);
+                assert_eq!(slots.persona, 1200);
+            }
+            other => panic!("expected CacheTelemetry, got {other:?}"),
+        }
+
+        // kind == "cache_telemetry" 单独形态
+        let by_kind = TurnStreamEvent::parse_sse_json(&json!({
+            "kind": "cache_telemetry",
+            "step": 1,
+            "prefixStable": false,
+            "breakReason": "tools-changed"
+        }));
+        assert!(matches!(
+            by_kind,
+            Some(TurnStreamEvent::CacheTelemetry(ref s))
+                if s.step == 1 && !s.prefix_stable && s.break_reason.as_deref() == Some("tools-changed")
+        ));
+
+        // SessionEngineSnapshot（验证 task/label 与 finishedAt/endedAt 别名兼容）
+        let engine: SessionEngineSnapshot = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "sessionId": "s_v20",
+                "active": true,
+                "turn": {"turnId": "turn_1", "status": "running", "step": 2, "steps": 2, "maxSteps": 120, "elapsedMs": 1450},
+                "modelConfig": {"provider": "anthropic", "protocol": "anthropic", "model": "claude-sonnet-4-5", "reasoningEffort": "high"},
+                "sixSlotBreakdown": {"persona": 1000, "manual": 500, "index": 200, "history": 2800, "material": 150, "input": 350},
+                "cache": {
+                    "prefixCacheMode": "sticky-epoch",
+                    "prefixStable": true,
+                    "prefixMatchTokens": 4500,
+                    "prefixMatchRatio": 0.99,
+                    "currPrefixRatio": 0.95,
+                    "cacheReadTokens": 4700,
+                    "cacheWriteTokens": 0,
+                    "cacheMissTokens": 300,
+                    "cacheHitRatio": 0.94,
+                    "inputTokens": 5000,
+                    "outputTokens": 120
+                },
+                "subtasks": [{
+                    "id": "subtask_1",
+                    "parentSessionId": "s_v20",
+                    "sessionId": "sub_1",
+                    "depth": 1,
+                    "task": "子调研任务",
+                    "status": "done",
+                    "startedAt": "2026-12-03T00:00:00Z",
+                    "finishedAt": "2026-12-03T00:00:03Z",
+                    "steps": 3,
+                    "children": []
+                }],
+                "subtaskCounts": {"total": 1, "running": 0, "done": 1, "failed": 0}
+            }"#,
+        )
+        .unwrap();
+        assert!(engine.ok && engine.active);
+        assert_eq!(engine.subtasks.len(), 1);
+        assert_eq!(engine.subtasks[0].label, "子调研任务");
+        assert_eq!(
+            engine.subtasks[0].ended_at.as_deref(),
+            Some("2026-12-03T00:00:03Z")
+        );
+        assert_eq!(engine.cache.as_ref().unwrap().cache_read_tokens, 4700);
+        assert_eq!(engine.six_slot_breakdown.as_ref().unwrap().total_tokens(), 5000);
+    }
+
+    #[test]
+    fn test_v200_graph_topology_enrich_and_hmm_candidates() {
+        let topo: GraphTopologyResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "engine": "echo-graph-v2",
+                "graphReady": true,
+                "nodes": [
+                    {
+                        "id": "mo::mo:1",
+                        "sid": "mo",
+                        "nodeId": "mo:1",
+                        "kind": "mo",
+                        "source": "mo",
+                        "calls": 5,
+                        "damping": 1.0,
+                        "degree": 3,
+                        "weight": 1.55,
+                        "label": "[gain] 星图拓扑联通",
+                        "ptr": "墨:1",
+                        "activePulse": 0.88,
+                        "isPrimaryChain": true
+                    }
+                ],
+                "edges": [
+                    {
+                        "src": "mo::mo:1",
+                        "dst": "dsh::w:10",
+                        "kind": "mo_anchor",
+                        "weight": 0.9,
+                        "crossSession": true,
+                        "crossPlatform": true
+                    }
+                ],
+                "stats": {
+                    "totalNodes": 120,
+                    "totalEdges": 340,
+                    "sampledNodes": 1,
+                    "sampledEdges": 1,
+                    "nodesByKind": {"mo": 10, "word": 110},
+                    "nodesBySource": {"mo": 10, "dsh": 60, "antigravity": 50},
+                    "edgesByKind": {
+                        "mo_anchor": {"count": 18, "ratio": 0.0529, "crossPlatform": 18},
+                        "semantic_bridge": {"count": 42, "ratio": 0.1235, "crossPlatform": 24}
+                    },
+                    "crossPlatformEdges": 42,
+                    "sampledCrossPlatformEdges": 1,
+                    "activeSessionId": "s_1",
+                    "activePulseNodes": 4,
+                    "dampedNodes": 2
+                },
+                "ms": 14
+            }"#,
+        )
+        .unwrap();
+        assert!(topo.ok && topo.graph_ready);
+        assert_eq!(topo.nodes.len(), 1);
+        assert!(topo.nodes[0].is_primary_chain);
+        assert_eq!(topo.edges[0].kind, "mo_anchor");
+        assert!(topo.edges[0].cross_platform);
+        assert_eq!(topo.stats.cross_platform_edges, 42);
+        assert_eq!(topo.stats.active_pulse_nodes, 4);
+        assert_eq!(topo.stats.damped_nodes, 2);
+        assert_eq!(topo.stats.edge_counts.get("mo_anchor"), Some(&18));
+        assert_eq!(topo.stats.edge_counts.get("semantic_bridge"), Some(&42));
+
+        let enrich: GraphEnrichResponse = serde_json::from_str(
+            r#"{"ok":true,"engine":"echo-graph-v2","dryRun":true,"readonly":false,"written":false,"interrupted":false,"totals":{"nodesUpserted":2,"edgesUpserted":16,"crossPlatformEdges":12},"ms":32}"#,
+        )
+        .unwrap();
+        assert!(enrich.ok && enrich.dry_run && !enrich.written);
+        assert_eq!(enrich.totals.as_ref().unwrap().cross_platform_edges, 12);
+
+        let cands: HmmCandidatesResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "engine": "echo-graph-hmm",
+                "count": 1,
+                "totalMatched": 1,
+                "pendingCount": 1,
+                "candidates": [{
+                    "id": "cand-1",
+                    "sessionId": "s_1",
+                    "type": "gain",
+                    "text": "完成 3D 星图拓扑 API 对接",
+                    "ref": "log:s_1#seq=12",
+                    "feel": "顺利",
+                    "status": "pending",
+                    "createdAt": "2026-12-03T00:00:00Z",
+                    "confidence": 0.91
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(cands.ok && cands.pending_count == 1);
+        assert_eq!(cands.candidates[0].r#type, "gain");
+        assert_eq!(cands.candidates[0].r#ref.as_deref(), Some("log:s_1#seq=12"));
+        assert_eq!(cands.candidates[0].confidence, Some(0.91));
+
+        let decide_ok: HmmCandidateDecideResponse = serde_json::from_str(
+            r#"{"ok":true,"decision":"accept","candidate":{"id":"cand-1","status":"accepted","ledgerRowId":88},"ledgerRow":{"rowId":88,"type":"gain","text":"完成 3D 星图拓扑 API 对接"}}"#,
+        )
+        .unwrap();
+        assert!(decide_ok.ok && decide_ok.decision.as_deref() == Some("accept"));
+        assert_eq!(decide_ok.ledger_row.as_ref().unwrap().row_id, 88);
+
+        let decide_promise: HmmCandidateDecideResponse = serde_json::from_str(
+            r#"{"ok":false,"code":"PROMISE_HUMAN_REQUIRED","error":"候选《墨》决策接口硬拒 promise"}"#,
+        )
+        .unwrap();
+        assert!(!decide_promise.ok);
+        assert_eq!(decide_promise.code.as_deref(), Some("PROMISE_HUMAN_REQUIRED"));
+    }
+
+    #[test]
+    fn test_v200_storage_health_maintain_and_soul_ark() {
+        let storage: TieredStorageHealthResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "readonly": true,
+                "tierStatus": "partially-tiered",
+                "domains": {
+                    "hotMeta": {"bytes": 104857600, "walBytes": 4096, "shmBytes": 32768, "totalBytes": 104894464, "pageSize": 4096, "pageCount": 25600, "freelistCount": 120, "freelistBytes": 491520, "journalMode": "wal"},
+                    "vectors": {"exists": true, "bytes": 52428800, "walBytes": 0, "totalBytes": 52428800, "isolated": true},
+                    "graph": {"exists": true, "bytes": 16777216, "walBytes": 0, "totalBytes": 16777216, "externalPresent": true},
+                    "archives": {"exists": true, "shardCount": 1, "totalBytes": 8388608, "shards": [{"quarter": "2026Q1", "shardId": "echo-2026Q1", "fileName": "echo-2026Q1.sqlite", "bytes": 8388608, "wordsCount": 20000, "framesCount": 500}]},
+                    "totalLibraryBytes": 182489088
+                },
+                "vectorsHealth": {"embeddedVectorsInMeta": true, "deprecatedModelsCount": 2, "deprecatedRowsInMeta": 15000, "activeModelKeys": ["bge-m3"]},
+                "legacyGraphHealth": {"hasLegacyGraphTables": true, "lagRows": 500, "externalGraphPresent": true, "canSafelyRetire": true},
+                "analyzeHealth": {"analyzed": false, "hasStat1Table": false, "stat1Rows": 0},
+                "reclaimEstimate": {"method": "row-metrics-estimate", "estimatedHotMetaShrinkBytes": 64000000, "estimatedNetDiskSavingsBytes": 42000000},
+                "recommendations": [{"severity": "high", "code": "DEPRECATED_VECTOR_MODELS", "message": "存在 2 个废弃向量模型"}],
+                "futureBackendMetric": {"note": "tolerate unknown fields"}
+            }"#,
+        )
+        .unwrap();
+        assert!(storage.ok && storage.readonly);
+        assert_eq!(storage.domains.as_ref().unwrap().archives.shard_count, 1);
+        assert_eq!(
+            storage.vectors_health.as_ref().unwrap().deprecated_models_count,
+            2
+        );
+        assert!(storage.legacy_graph_health.as_ref().unwrap().has_legacy_graph_tables);
+        assert!(!storage.analyze_health.as_ref().unwrap().analyzed);
+        assert_eq!(
+            storage
+                .reclaim_estimate
+                .as_ref()
+                .unwrap()
+                .estimated_net_disk_savings_bytes,
+            42_000_000
+        );
+        assert!(storage.extra.contains_key("futureBackendMetric"));
+
+        let maint: StorageMaintainResponse = serde_json::from_str(
+            r#"{"ok":true,"readonly":false,"skipped":false,"actions":["ANALYZE","PRAGMA optimize"],"stat1Rows":24,"pageSize":4096,"pageCount":1000,"freelistCount":0,"dbBytes":4096000}"#,
+        )
+        .unwrap();
+        assert!(maint.ok && maint.actions.len() == 2 && maint.stat1_rows == 24);
+
+        // Soul Ark export（从 manifest 提升 manifestSha256 / counts / credentialLeakCount）
+        let ark_exp: SoulArkResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "exported": true,
+                "arkId": "soul-ark-2026-12-03-demo-abc123",
+                "arkPath": "ark/soul-ark-2026-12-03-demo-abc123",
+                "manifest": {
+                    "format": "agent-soul-ark/v1",
+                    "arkId": "soul-ark-2026-12-03-demo-abc123",
+                    "counts": {"ledgerRows": 42, "charterFiles": 6, "graphBridgeEdges": 120},
+                    "credentialScan": {"passed": true, "findings": 0},
+                    "manifestSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(ark_exp.ok && ark_exp.exported);
+        assert_eq!(ark_exp.valid, Some(true));
+        assert_eq!(ark_exp.credential_leak_count, Some(0));
+        assert_eq!(
+            ark_exp.manifest_sha256.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(ark_exp.counts.as_ref().unwrap()["ledgerRows"], 42);
+
+        // Soul Ark verify
+        let ark_ver: SoulArkResponse = serde_json::from_str(
+            r#"{"ok":true,"valid":true,"code":"OK","arkId":"soul-ark-1","arkPath":"ark/soul-ark-1","filesChecked":4,"credentialLeakCount":0,"counts":{"verifiedLedgerRows":42},"errors":[]}"#,
+        )
+        .unwrap();
+        assert!(ark_ver.ok && ark_ver.valid == Some(true) && ark_ver.credential_leak_count == Some(0));
+
+        // Soul Ark verify 失败（自动归并 errors -> error）
+        let ark_bad: SoulArkResponse = serde_json::from_str(
+            r#"{"ok":false,"valid":false,"code":"ARK_CREDENTIAL_LEAK","credentialLeakCount":2,"errors":["检测到潜在凭据泄露"]}"#,
+        )
+        .unwrap();
+        assert!(!ark_bad.ok && ark_bad.valid == Some(false) && ark_bad.credential_leak_count == Some(2));
+        assert!(ark_bad.error.as_deref().unwrap_or_default().contains("凭据泄露"));
     }
 }

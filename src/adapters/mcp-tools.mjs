@@ -1194,6 +1194,84 @@ export async function runLedger(args, cfg, sessionId) {
   ).join('\n');
 }
 
+let _mcpDeps = {};
+
+/** 供 Core 注入可选运行依赖（如 hmmDispatcher），用于读类 MCP 回执的无打扰 _hmmChain 增量附着。 */
+export function setMcpToolDeps(deps = {}) {
+  _mcpDeps = deps && typeof deps === 'object' ? { ...deps } : {};
+}
+
+function attachHmmChainDeltaIfNeeded(name, args, rawResult, ctx = {}) {
+  if (typeof rawResult !== 'string') return rawResult;
+  const trimmed = rawResult.trimStart();
+  if (!trimmed.startsWith('{')) return rawResult;
+
+  // 仅对 write-manifest 判定为只读的调用附着，绝不触碰写类工具或拒绝回执
+  let verdict = '';
+  try {
+    verdict = classifyMcpCall(name, args).verdict;
+  } catch {
+    return rawResult;
+  }
+  if (verdict !== 'read') return rawResult;
+
+  const dispatcher = (ctx && ctx.hmmDispatcher)
+    || (ctx && ctx.deps && ctx.deps.hmmDispatcher)
+    || _mcpDeps.hmmDispatcher
+    || globalThis.__hmmActiveDispatcher
+    || null;
+  if (!dispatcher || typeof dispatcher.consumePendingMcpDelta !== 'function') {
+    return rawResult;
+  }
+
+  let delta = null;
+  try {
+    const a = (args && typeof args === 'object') ? args : {};
+    const sid = (ctx && ctx.sessionId) || a.sessionId || a.session || undefined;
+    const host = (ctx && ctx.host) || undefined;
+    delta = dispatcher.consumePendingMcpDelta({ sessionId: sid, host, tool: name });
+  } catch {
+    return rawResult;
+  }
+  if (!delta || typeof delta !== 'object') return rawResult;
+
+  const action = String(delta.chainAction || delta.action || delta.windowState || '').trim().toLowerCase();
+  // ★ 铁律：仅窗口新进入 loaded / updated 时附着紧凑 _hmmChain；held / observing / unloaded 时 0 字节不附带！
+  if (action !== 'loaded' && action !== 'updated') return rawResult;
+
+  try {
+    const parsed = JSON.parse(rawResult);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, '_hmmChain')) {
+      return rawResult;
+    }
+    const chain = (delta.activeChain && typeof delta.activeChain === 'object')
+      ? delta.activeChain
+      : ((delta.chain && typeof delta.chain === 'object') ? delta.chain : delta);
+    const rawTrace = Array.isArray(chain.reasoningTrace)
+      ? chain.reasoningTrace
+      : (Array.isArray(delta.reasoningTrace) ? delta.reasoningTrace : (Array.isArray(delta.trace) ? delta.trace : []));
+    const snippetRaw = chain.snippet ?? delta.snippet ?? null;
+    parsed._hmmChain = {
+      action,
+      chainId: chain.chainId || delta.chainId || null,
+      stageVersion: Number(chain.stageVersion ?? delta.stageVersion ?? 1),
+      ptr: chain.primaryPtr || chain.ptr || delta.primaryPtr || delta.ptr || null,
+      nodeId: chain.primaryNodeId || chain.nodeId || delta.primaryNodeId || delta.nodeId || null,
+      weight: chain.loadedWeight ?? chain.ephemeralWeight ?? delta.weight ?? null,
+      ...(snippetRaw ? { snippet: String(snippetRaw).slice(0, 180) } : {}),
+      trace: rawTrace.slice(0, 4).map((s) => ({
+        turn: s && s.turn != null ? s.turn : null,
+        nodeId: (s && s.nodeId) || null,
+        viaEdge: (s && s.viaEdge) || null,
+        ptr: (s && s.ptr) || null,
+      })),
+    };
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return rawResult;
+  }
+}
+
 /**
  * 跑一个工具。
  * ★ ctx = 调用者上下文 `{ sessionId }` —— 形状照 src/tools/registry.mjs:68 的
@@ -1203,6 +1281,11 @@ export async function runLedger(args, cfg, sessionId) {
  * ★ 硬规矩：拿不到调用者身份**不许抛** —— 退回「最近写过的那条」，并在输出里说清取的是谁。
  */
 export async function callTool(name, args, ctx = {}) {
+  const raw = await callToolCore(name, args, ctx);
+  return attachHmmChainDeltaIfNeeded(name, args, raw, ctx);
+}
+
+async function callToolCore(name, args, ctx = {}) {
   // ★★ QQ 只读工具**在 store() 之前**分派 —— 这是判断，不是顺手：
   //   store() 会 loadConfig + new SessionStore()（构造函数里有 mkdirSync）。
   //   让「读另一个进程的 QQ」先去开本进程的会话存储，等于给它加了一条无关且会失败的依赖：

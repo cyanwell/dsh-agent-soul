@@ -322,11 +322,14 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
     const tools = new ToolRegistry();
     let inFlight = 0;
     let maxConcurrent = 0;
+    let batchStart = 0;
+    let batchEnd = 0;
     tools.register({
       name: 'read_file',
       description: '模拟异步只读',
       parameters: { type: 'object', properties: { path: { type: 'string' }, delayMs: { type: 'integer' } } },
       handler: async ({ path: p, delayMs }) => {
+        if (!batchStart) batchStart = Date.now();
         inFlight++;
         if (inFlight > maxConcurrent) maxConcurrent = inFlight;
         try {
@@ -334,6 +337,7 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
           return 'content-of-' + p;
         } finally {
           inFlight--;
+          batchEnd = Date.now();
         }
       },
     });
@@ -360,9 +364,9 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
             text: '',
             reasoning: '',
             toolCalls: [
-              { id: 'r1', name: 'read_file', args: { path: 'a.txt', delayMs: 100 } },
-              { id: 'r2', name: 'read_file', args: { path: 'b.txt', delayMs: 80 } },
-              { id: 'r3', name: 'read_file', args: { path: 'c.txt', delayMs: 90 } },
+              { id: 'r1', name: 'read_file', args: { path: 'a.txt', delayMs: 180 } },
+              { id: 'r2', name: 'read_file', args: { path: 'b.txt', delayMs: 160 } },
+              { id: 'r3', name: 'read_file', args: { path: 'c.txt', delayMs: 170 } },
             ],
           };
         }
@@ -372,14 +376,13 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
     };
 
     const loop = new AgentLoop({ store, llm: parLlm, tools, config: makeBaseConfig() });
-    const t0 = Date.now();
     const res = await loop.turn(sid, () => {});
-    const elapsed = Date.now() - t0;
+    const batchElapsed = batchEnd - batchStart;
 
     assert.equal(res.text, '并发读取完毕');
     assert.equal(maxConcurrent, 3, `期望 3 个只读工具真正并发执行（maxConcurrent=3），实际 ${maxConcurrent}`);
-    // 串行耗时至少 270ms，并发只需 ~100ms + 少量落盘开销
-    assert.ok(elapsed < 260, `期望并发耗时 < 260ms，实际 ${elapsed}ms`);
+    // 3 个工具串行至少 510ms（180+160+170）；真并发批窗口约 180ms（在全量并行测试高负载下仍严格 < 450ms）
+    assert.ok(batchElapsed > 0 && batchElapsed < 450, `期望只读并发批耗时 < 450ms（串行需 >=510ms），实际 ${batchElapsed}ms`);
 
     const frames = store.recent(sid, 50);
     const callFrames = frames.filter((f) => f.type === FRAME.TOOL_CALL);

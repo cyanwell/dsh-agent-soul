@@ -304,8 +304,10 @@ test('a rebuild killed half-way does not let the old cursors come back (all fram
       } catch { /* 正在写 */ }
       if (child.exitCode !== null) break;
     }
-    child.kill();
-    await new Promise((r) => child.once('exit', r).once('error', r));
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await new Promise((r) => child.once('exit', r).once('error', r));
+    }
     assert.ok(sawReset, '游标作废必须在入库之前就落盘');
     // 下一次启动：被杀子进程的死锁自动回收，全部帧完整入库
     const r = runDbSync(dataDir, dbPath, ['--incr']);

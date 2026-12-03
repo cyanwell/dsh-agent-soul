@@ -8,6 +8,18 @@
 
 export const PROTOCOLS = Object.freeze(['openai', 'anthropic', 'gemini']);
 
+export const REASONING_EFFORT_LEVELS = Object.freeze(['off', 'low', 'medium', 'high', 'max']);
+
+/** 归一化 5 档思考强度（off | low | medium | high | max），无效值返回空串。 */
+export function normalizeReasoningEffort(raw) {
+  if (raw === false || raw === 0) return 'off';
+  const s = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'none' || s === 'disabled' || s === 'false' || s === '0') return 'off';
+  if (REASONING_EFFORT_LEVELS.includes(s)) return s;
+  return '';
+}
+
 export const DEFAULT_BASE = Object.freeze({
   openai: 'https://api.deepseek.com',
   anthropic: 'https://api.deepseek.com/anthropic',
@@ -22,6 +34,8 @@ const DEEPSEEK_MODELS = [
     maxTokens: 8192,
     inputModalities: ['text'],
     reasoning: null,
+    supportsReasoning: true,
+    supportsCache: true,
   },
   {
     id: 'deepseek-reasoner',
@@ -29,7 +43,9 @@ const DEEPSEEK_MODELS = [
     contextWindow: 131072,
     maxTokens: 16384,
     inputModalities: ['text'],
-    reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+    reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' },
+    supportsReasoning: true,
+    supportsCache: true,
   },
 ];
 
@@ -54,12 +70,12 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'https://api.openai.com/v1',
     models: [
-      { id: 'gpt-4.1', name: 'GPT-4.1', contextWindow: 1047576, maxTokens: 32768, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini', contextWindow: 1047576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'gpt-4o', name: 'GPT-4o', contextWindow: 128000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', contextWindow: 128000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'o3-mini', name: 'o3-mini', contextWindow: 200000, maxTokens: 32768, inputModalities: ['text'], reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } },
-      { id: 'o4-mini', name: 'o4-mini', contextWindow: 200000, maxTokens: 32768, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } },
+      { id: 'gpt-4.1', name: 'GPT-4.1', contextWindow: 1047576, maxTokens: 32768, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini', contextWindow: 1047576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'gpt-4o', name: 'GPT-4o', contextWindow: 128000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', contextWindow: 128000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'o3-mini', name: 'o3-mini', contextWindow: 200000, maxTokens: 32768, inputModalities: ['text'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' }, supportsReasoning: true, supportsCache: true },
+      { id: 'o4-mini', name: 'o4-mini', contextWindow: 200000, maxTokens: 32768, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' }, supportsReasoning: true, supportsCache: true },
     ],
   },
   {
@@ -68,10 +84,10 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'anthropic',
     baseUrl: 'https://api.anthropic.com',
     models: [
-      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
-      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
-      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
-      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku', contextWindow: 200000, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'low' }, supportsReasoning: true, supportsCache: true },
+      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'low' }, supportsReasoning: true, supportsCache: true },
+      { id: 'claude-3-7-sonnet-latest', name: 'Claude 3.7 Sonnet', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'low' }, supportsReasoning: true, supportsCache: true },
+      { id: 'claude-3-5-haiku-latest', name: 'Claude 3.5 Haiku', contextWindow: 200000, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
     ],
   },
   {
@@ -80,9 +96,9 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     models: [
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
-      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'high'], defaultEffort: 'low' } },
-      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', contextWindow: 1048576, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'low' }, supportsReasoning: true, supportsCache: true },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'low' }, supportsReasoning: true, supportsCache: true },
+      { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', contextWindow: 1048576, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
     ],
   },
   {
@@ -91,10 +107,10 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'https://openrouter.ai/api/v1',
     models: [
-      { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5 (OpenRouter)', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (OpenRouter)', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'openai/gpt-4.1', name: 'GPT-4.1 (OpenRouter)', contextWindow: 1047576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'deepseek/deepseek-chat-v3-0324', name: 'DeepSeek V3 (OpenRouter)', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
+      { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5 (OpenRouter)', contextWindow: 200000, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: true, supportsCache: true },
+      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (OpenRouter)', contextWindow: 1048576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: true, supportsCache: true },
+      { id: 'openai/gpt-4.1', name: 'GPT-4.1 (OpenRouter)', contextWindow: 1047576, maxTokens: 16384, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'deepseek/deepseek-chat-v3-0324', name: 'DeepSeek V3 (OpenRouter)', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text'], reasoning: null, supportsReasoning: true, supportsCache: true },
     ],
   },
   {
@@ -103,9 +119,9 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'https://api.siliconflow.cn/v1',
     models: [
-      { id: 'deepseek-ai/DeepSeek-V3', name: 'DeepSeek V3', contextWindow: 65536, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
-      { id: 'deepseek-ai/DeepSeek-R1', name: 'DeepSeek R1', contextWindow: 65536, maxTokens: 8192, inputModalities: ['text'], reasoning: { efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' } },
-      { id: 'Qwen/Qwen2.5-72B-Instruct', name: 'Qwen2.5 72B', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'deepseek-ai/DeepSeek-V3', name: 'DeepSeek V3', contextWindow: 65536, maxTokens: 8192, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'deepseek-ai/DeepSeek-R1', name: 'DeepSeek R1', contextWindow: 65536, maxTokens: 8192, inputModalities: ['text'], reasoning: { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' }, supportsReasoning: true, supportsCache: true },
+      { id: 'Qwen/Qwen2.5-72B-Instruct', name: 'Qwen2.5 72B', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: false },
     ],
   },
   {
@@ -114,9 +130,9 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     models: [
-      { id: 'glm-4-plus', name: 'GLM-4 Plus', contextWindow: 128000, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
-      { id: 'glm-4v-plus', name: 'GLM-4V Plus', contextWindow: 8192, maxTokens: 2048, inputModalities: ['text', 'image'], reasoning: null },
-      { id: 'glm-4-flash', name: 'GLM-4 Flash', contextWindow: 128000, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'glm-4-plus', name: 'GLM-4 Plus', contextWindow: 128000, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'glm-4v-plus', name: 'GLM-4V Plus', contextWindow: 8192, maxTokens: 2048, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: false },
+      { id: 'glm-4-flash', name: 'GLM-4 Flash', contextWindow: 128000, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
     ],
   },
   {
@@ -125,9 +141,9 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     models: [
-      { id: 'qwen-max', name: 'Qwen Max', contextWindow: 32768, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
-      { id: 'qwen-plus', name: 'Qwen Plus', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
-      { id: 'qwen-vl-max', name: 'Qwen VL Max', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'qwen-max', name: 'Qwen Max', contextWindow: 32768, maxTokens: 8192, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'qwen-plus', name: 'Qwen Plus', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text'], reasoning: null, supportsReasoning: true, supportsCache: true },
+      { id: 'qwen-vl-max', name: 'Qwen VL Max', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: false, supportsCache: false },
     ],
   },
   {
@@ -136,9 +152,9 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'https://api.moonshot.cn/v1',
     models: [
-      { id: 'moonshot-v1-32k', name: 'Moonshot v1 32K', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
-      { id: 'moonshot-v1-128k', name: 'Moonshot v1 128K', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
-      { id: 'kimi-latest', name: 'Kimi Latest', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null },
+      { id: 'moonshot-v1-32k', name: 'Moonshot v1 32K', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'moonshot-v1-128k', name: 'Moonshot v1 128K', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'kimi-latest', name: 'Kimi Latest', contextWindow: 131072, maxTokens: 8192, inputModalities: ['text', 'image'], reasoning: null, supportsReasoning: true, supportsCache: true },
     ],
   },
   {
@@ -147,9 +163,9 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'http://127.0.0.1:11434/v1',
     models: [
-      { id: 'qwen2.5:14b', name: 'Qwen 2.5 14B (Ollama)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
-      { id: 'deepseek-r1:14b', name: 'DeepSeek R1 14B (Ollama)', contextWindow: 32768, maxTokens: 8192, inputModalities: ['text'], reasoning: null },
-      { id: 'llama3.3', name: 'Llama 3.3 (Ollama)', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'qwen2.5:14b', name: 'Qwen 2.5 14B (Ollama)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
+      { id: 'deepseek-r1:14b', name: 'DeepSeek R1 14B (Ollama)', contextWindow: 32768, maxTokens: 8192, inputModalities: ['text'], reasoning: null, supportsReasoning: true, supportsCache: true },
+      { id: 'llama3.3', name: 'Llama 3.3 (Ollama)', contextWindow: 131072, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
     ],
   },
   // ★ 2026-12-02：LM Studio（本机 OpenAI 兼容服务，默认端口 1234，不需要 key）。
@@ -160,7 +176,7 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'http://127.0.0.1:1234/v1',
     models: [
-      { id: 'qwen2.5-7b-instruct', name: 'Qwen 2.5 7B Instruct (LM Studio)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'qwen2.5-7b-instruct', name: 'Qwen 2.5 7B Instruct (LM Studio)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
     ],
   },
   // ★ vLLM / 本地 OpenAI 兼容推理服务（默认 8000 端口，免 key）
@@ -170,7 +186,7 @@ export const PROVIDER_PRESETS = Object.freeze([
     protocol: 'openai',
     baseUrl: 'http://127.0.0.1:8000/v1',
     models: [
-      { id: 'Qwen/Qwen2.5-7B-Instruct', name: 'Qwen 2.5 7B Instruct (vLLM)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null },
+      { id: 'Qwen/Qwen2.5-7B-Instruct', name: 'Qwen 2.5 7B Instruct (vLLM)', contextWindow: 32768, maxTokens: 4096, inputModalities: ['text'], reasoning: null, supportsReasoning: false, supportsCache: true },
     ],
   },
 ]);
@@ -200,17 +216,33 @@ export function resolveStaticModelInfo(providerId, modelId) {
   const preset = resolveProviderPreset(providerId);
   if (preset && mKey) {
     const exact = preset.models.find((m) => m.id === mKey);
-    if (exact) return { provider: preset.id, ...exact };
+    if (exact) {
+      return {
+        provider: preset.id,
+        ...exact,
+        supportsReasoning: exact.supportsReasoning !== undefined ? Boolean(exact.supportsReasoning) : Boolean(exact.reasoning),
+        supportsCache: exact.supportsCache !== undefined ? Boolean(exact.supportsCache) : true,
+      };
+    }
   }
   if (mKey) {
     for (const p of PROVIDER_PRESETS) {
       const hit = p.models.find((m) => m.id === mKey);
-      if (hit) return { provider: providerId || p.id, ...hit };
+      if (hit) {
+        return {
+          provider: providerId || p.id,
+          ...hit,
+          supportsReasoning: hit.supportsReasoning !== undefined ? Boolean(hit.supportsReasoning) : Boolean(hit.reasoning),
+          supportsCache: hit.supportsCache !== undefined ? Boolean(hit.supportsCache) : true,
+        };
+      }
     }
   }
   // 未知自定义模型：按名称关键词仅给出安全启发式（vision 留空 null = 由宿主/默认策略决定）
   const low = mKey.toLowerCase();
   const visionGuess = /claude-3|claude-sonnet-4|claude-opus-4|gemini|gpt-4o|gpt-4\.1|qwen.*vl|glm-4v/i.test(low) ? ['text', 'image'] : null;
+  const reasoningGuess = /(?:reasoner|r1|o1|o3|o4|thinking|claude-3-7|claude-sonnet-4|claude-opus-4|gemini-2\.5|deepseek-chat)/i.test(low);
+  const cacheGuess = /(?:deepseek|claude|gpt-4|gpt-5|o1|o3|o4|gemini|kimi|qwen|glm)/i.test(low);
   return {
     provider: String(providerId || 'custom'),
     id: mKey,
@@ -219,5 +251,146 @@ export function resolveStaticModelInfo(providerId, modelId) {
     maxTokens: 4096,
     inputModalities: visionGuess,
     reasoning: null,
+    supportsReasoning: reasoningGuess,
+    supportsCache: cacheGuess,
   };
+}
+
+function isLocalKeylessEndpoint(providerId, baseUrl) {
+  const raw = String(baseUrl || '').trim();
+  if (!raw) return false;
+  let host = '';
+  try { host = new URL(raw).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return false; }
+  if (host === 'localhost' || host === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const pid = String(providerId || '').trim().toLowerCase();
+  return pid === 'ollama' || pid === 'lmstudio' || pid === 'lm-studio' || pid === 'vllm' || pid === 'local';
+}
+
+/**
+ * 列出供前端对话台与 Harness 动态切换的可选模型目录（绝不回显任何 apiKey / token）。
+ *
+ * 兼容接收完整 config ({ llm: {...} }) 或直接接收 llm 配置对象。
+ */
+export function listSelectableModels(config = {}, opts = {}) {
+  const llm = (config && config.llm && typeof config.llm === 'object')
+    ? config.llm
+    : (config && typeof config === 'object' ? config : {});
+  const includeUnconfigured = opts && opts.includeUnconfigured !== undefined ? Boolean(opts.includeUnconfigured) : true;
+
+  const activeProtocol = String(llm.protocol || 'openai').trim().toLowerCase() || 'openai';
+  const activeProvider = String(
+    llm.provider
+    || (activeProtocol === 'anthropic' ? 'anthropic' : (activeProtocol === 'gemini' ? 'gemini' : 'deepseek-official'))
+  ).trim();
+  const activeModel = String(llm.model || 'deepseek-chat').trim();
+
+  const providerMap = new Map();
+  const registerProfile = (rawId, spec, isPrimary = false) => {
+    const id = String(rawId || (spec && spec.provider) || '').trim();
+    if (!id) return;
+    const preset = resolveProviderPreset(id);
+    const protocol = String((spec && spec.protocol) || (preset && preset.protocol) || 'openai').trim().toLowerCase();
+    const baseUrl = String((spec && spec.baseUrl) || (preset && preset.baseUrl) || DEFAULT_BASE[protocol] || DEFAULT_BASE.openai).trim();
+    const hasKey = Boolean(
+      (spec && typeof spec.apiKey === 'string' && spec.apiKey.trim())
+      || (spec && typeof spec.apiKeyRef === 'string' && spec.apiKeyRef.trim())
+      || (isPrimary && (llm.apiKey || llm.apiKeyRef))
+    );
+    const enabled = !spec || spec.enabled !== false;
+    const configured = enabled && Boolean(baseUrl) && (hasKey || isLocalKeylessEndpoint(id, baseUrl));
+    const modelIds = [];
+    const pushModel = (m) => {
+      const mid = typeof m === 'string' ? m.trim() : (m && m.id ? String(m.id).trim() : '');
+      if (mid && !modelIds.includes(mid)) modelIds.push(mid);
+    };
+    if (spec && spec.model) pushModel(spec.model);
+    if (spec && Array.isArray(spec.models)) spec.models.forEach(pushModel);
+    if (preset && Array.isArray(preset.models)) preset.models.forEach((m) => pushModel(m.id));
+
+    providerMap.set(id, {
+      id,
+      name: String((spec && (spec.providerName || spec.name)) || (preset && preset.name) || id),
+      protocol,
+      baseUrl,
+      enabled,
+      configured,
+      models: modelIds,
+      defaultModel: String((spec && spec.model) || modelIds[0] || ''),
+    });
+  };
+
+  registerProfile(activeProvider, {
+    provider: activeProvider,
+    providerName: llm.providerName,
+    protocol: activeProtocol,
+    baseUrl: llm.baseUrl,
+    apiKey: llm.apiKey,
+    apiKeyRef: llm.apiKeyRef,
+    model: activeModel,
+    models: llm.models,
+    enabled: true,
+  }, true);
+
+  if (llm.providers && typeof llm.providers === 'object') {
+    const entries = Array.isArray(llm.providers)
+      ? llm.providers.filter((x) => x && x.id).map((x) => [x.id, x])
+      : Object.entries(llm.providers);
+    for (const [id, spec] of entries) {
+      if (!spec || typeof spec !== 'object') continue;
+      registerProfile(id, spec, id === activeProvider);
+    }
+  }
+
+  if (includeUnconfigured) {
+    for (const preset of PROVIDER_PRESETS) {
+      if (providerMap.has(preset.id)) continue;
+      registerProfile(preset.id, {
+        provider: preset.id,
+        providerName: preset.name,
+        protocol: preset.protocol,
+        baseUrl: preset.baseUrl,
+        models: preset.models.map((m) => m.id),
+        enabled: true,
+      }, false);
+    }
+  }
+
+  const out = [];
+  const seen = new Set();
+  for (const prof of providerMap.values()) {
+    if (!prof.enabled) continue;
+    if (!includeUnconfigured && !prof.configured) continue;
+    for (const modelId of prof.models) {
+      const key = prof.id + '/' + modelId;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const info = resolveStaticModelInfo(prof.id, modelId);
+      const supportsReasoning = Boolean(info.supportsReasoning || info.reasoning);
+      out.push({
+        id: key,
+        provider: prof.id,
+        providerName: prof.name,
+        protocol: prof.protocol,
+        model: modelId,
+        name: info.name || modelId,
+        configured: prof.configured,
+        active: prof.id === activeProvider && modelId === activeModel,
+        supportsReasoning,
+        reasoningEfforts: supportsReasoning ? [...REASONING_EFFORT_LEVELS] : ['off'],
+        supportsCache: Boolean(info.supportsCache),
+        contextWindow: Number(info.contextWindow) || 128000,
+        maxTokens: Number(info.maxTokens) || 4096,
+        inputModalities: info.inputModalities || ['text'],
+      });
+    }
+  }
+
+  // 当前激活模型置顶，其次已配置供应商，最后未配置预设
+  out.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    if (a.configured !== b.configured) return a.configured ? -1 : 1;
+    return 0;
+  });
+
+  return out;
 }

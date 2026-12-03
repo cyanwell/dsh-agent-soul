@@ -758,7 +758,8 @@ test('8. Aurabot 原生回合承接完全体 Harness（动态共享热加载工�
     const wsReg = createNativeWorkspaceRegistry({ dataDir: dir });
     const ws = await wsReg.create(path.join(dir, 'qq'), 'Aurabot · QQ');
     const ctrl = createNativeSessionController({ store, loop, baseTools, workspaceRegistry: wsReg });
-    const { sessionId } = await ctrl.create({ workspaceId: ws.id });
+    // 显式使用主人私聊全权档位（未指定 preset 默认 fail-closed 落入 social 隔离，绝不暴露本机 baseTools）
+    const { sessionId } = await ctrl.create({ workspaceId: ws.id, agentPreset: 'yanqing-qq' });
     const { agent } = await ctrl.resolveAgent(sessionId);
 
     // 在 agent handle 创建之后再动态往 baseTools 注册一个新工具（模拟热重载插件或 MCP 工具）

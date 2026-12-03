@@ -250,16 +250,16 @@ v4 的自主循环要能解析「当前主导是谁」。它读的是 <SoulWorks
 
 ---
 
-# 能力（数字来自 2026-11-18 实测）
+# 能力（数字来自 2026-12-03 实测）
 
 | | 数 |
 |---|---|
-| **MCP 工具** | **34 个** —— 26 个 `soul_*` + 8 个 `qq_*` |
-| **ECHO 检索** | **5 个工具** —— 词面 / 长文本语义 / 句子窗口语义 / 指针回取 / 状态 |
-| **控制通道** | **1 条** —— v4 主动推指令给宿主 |
-| **界面** | **7 页** —— 星系 / 概览 / 器官 / 回声 / 砚台 / 设置 / 台账 |
-| **器官** | autonomy · compaction · context · huanqi · ledger · waker |
-| **依赖** | **零第三方**（只用 node 内置） |
+| **MCP 工具** | **42 个** —— 34 个 `soul_*` + 8 个 `qq_*` |
+| **ECHO 检索** | **6 个工具** —— 词面 / 长文本语义 / 句子窗口语义 / 图记忆推理 / 指针回取 / 状态 |
+| **控制通道** | **1 条** —— v4 主动推指令与跨平台联邦投递给宿主 |
+| **原生界面** | **7 栏 GPU 主程序** —— 星系·灵境（双主题） / 对话 / 体征 / ECHO（含 3D 星图） / 事件 / 插件·双核 / 设置（含灵魂方舟） |
+| **器官** | autonomy · compaction · context · huanqi · ledger · soul-ark · waker |
+| **依赖** | **零第三方 npm 依赖**（后端纯 Node 内置 + 原生 Rust GPU 桌面端） |
 
 ## ECHO 检索：两套向量，回答两个不同的问题
 
@@ -439,6 +439,27 @@ data/
 # 发布
 
 ## 更新记录
+
+### 2.0.0 v4 Final（2026-12-03）
+- **AgentSoul v4 正式终极版（`v2.0.0`）—— 图记忆关系链网进化、四域无损分层存储、DSH 级 99% 前缀缓存与正式版 Harness 对话台对齐、双世界原生 GPU 旗舰客户端与灵魂方舟**：
+  - **Stage 1 · 图记忆 v2 跨平台推理关系链网（`src/db/echo-graph-builder.mjs`、`echo-graph.mjs`、`echo-graph-hmm.mjs`、`hmm-active-dispatcher.mjs`）**：
+    - 在现有 `echo-graph.db` 无损兼容前提下织入三类高信噪比异构关系边：`mo_anchor`（《墨》恒星锚点，沿 `ref` 门牌与双词交集锚定全历史会话）、`semantic_bridge`（基于活跃向量模型的跨会话余弦相似语义桥）与 `co_entity`（强工程实体共现桥，自动屏蔽高频停用枢纽防星爆）；
+    - HMM 扩散升级为异构边权传导 + 2 跳跨平台联想（支持 `x:<sid>|<nodeId>` 跨源目标编码与跨平台推理轨迹标注），并引入**隐式采纳正反馈（强化 `gn.calls` 与边权）+ 连续忽略软阻尼（永不删原文）**及**候选《墨》自动提炼审核队列**（`promise` 承诺类型死守人签红线拒写）；
+    - 新增 `/api/echo/graph/topology`（3D 星图拓扑采样）、`/api/echo/graph/enrich`（增量幂等织网）、`/api/echo/hmm/candidates` & `/decide`。
+  - **Stage 2 · 四域无损分层存储架构与可回滚迁移引擎（`src/db/vectors-store.mjs`、`archive-shard.mjs`、`tiered-storage.mjs`、`tools/migrate-tiered-storage.mjs`）**：
+    - 一次规划热库 `meta.sqlite`（含 External-Content FTS5 消冗余）+ 独立向量库 `vectors.sqlite`（支持 int8 4× 量化粗排 + float32 精排两阶段无损检索与废弃 `model_key` 审计回收）+ 唯一真相源图库 `echo-graph.db`（退役旧双轨冗余表）+ 按季度只读归档分片 `archive/echo-YYYYQ#.sqlite`（透明 `ATTACH` 与 `resolveColdPtr` 检索）+ `ANALYZE` 统计维护；
+    - 配套 `tools/migrate-tiered-storage.mjs`（`--dry-run` / `--shadow` / `--apply` / `--rollback`），执行冷备份 + 5 项全量无损对账门禁，任一异常自动 fail-closed 零侵入原库；新增 `/api/storage/health` 与 `/api/storage/maintain`。
+  - **DSH 级 95–99% Prompt Prefix Cache 与正式版 Harness 对话对齐（`src/agent/context-manager.mjs`、`loop.mjs`、`src/llm/client.mjs`、`providers.mjs`、`session-runtime.mjs`）**：
+    - 彻底根治旧版 6 大缓存杀手：冻结静态系统前缀 `Slot ①+②+③`（清除系统提示词内动态时钟/分钟数）、工具定义 `tools[]` 规范排序、以 Sticky Append-Only Epoch 替代每步滑动折叠（保留前缀逐字节不变）、Anthropic 原生 3 处 `cache_control: ephemeral` 断点、OpenAI/DeepSeek `stream_options: { include_usage: true }` 与 400 自动降级重试、精确拆分 `cacheRead / cacheWrite / cacheMiss / cacheHitRatio` 遥测；
+    - 新增 `GET /api/models`、`GET /api/harness/engine`、`POST /api/harness/model` 与全三协议（OpenAI / DeepSeek / Anthropic / Gemini）**5 档思考强度（`off / low / medium / high / max`）**及单回合/会话级动态模型切换，实时推送 `cache_telemetry` SSE 帧。
+  - **Stage 3 · 跨平台无打扰伴随闭环与灵魂方舟（`src/organs/soul-ark.mjs`、`src/adapters/mcp-tools.mjs`、`src/aurabot/qq-connect.mjs`）**：
+    - 42 个核心 MCP 工具零增殖，仅在 HMM `loaded/updated` 时无打扰附着极简 `_hmmChain` 增量回执，`held` 状态严格 0 字节；升级 SnowLuma `5099` WebUI + Hook 超时诊断探针；
+    - 新增 **Soul Ark 灵魂方舟**（`POST /api/ark/export`、`GET /api/ark/verify`、`POST /api/ark/import`），递归剥离一切敏感凭据 + 落盘前正则零泄露强制拦截 + 全文件 SHA-256 完整性清单与预演恢复；保留 `< 4KB` 应急健康页 `/health-ui`。
+  - **Stage 4 · 双世界原生 Rust GPU 旗舰客户端（`AgentSoulNative.exe v2.0.0`）**：
+    - **双世界完整沉浸主题（UI 暗玻璃色板 + 氛围极光 + 舞台背景 + 5 态像素锁位透明 Live2D + 差异化物理与星系观测殿）**：支持顶栏与设置画廊一键热切换 **「墨曜蝶影 · Obsidian」**（冰蓝紫晶长卷发、蓝紫晶蝶银链、墨曜天文书房与飞舞晶蝶）⇄ **「大肥鱼 · 深海鲸歌」**（钴蓝波浪长发与呆毛、鲸鳍耳、白围裙小蓝鲸、摇曳鲸尾、深海丁达尔光束与晶莹气泡），自动持久化跨重启记忆；
+    - **真实生命感 Live2D**：自然随机眨眼状态机（含偶发双眨）、流式回复实时语音能量口型驱动、光标眼神轻随，以及 HMM 主动记忆线索递送气泡（点击直达 ECHO 原文）；
+    - **万行面板模块化 + 全新旗舰功能**：将 10,637 行单体 `panels.rs` 拆分为 8 个清晰模块（全员 `< 2,800` 行）；新增 **60FPS 交互式 3D 记忆星图画布**（360° 拖拽旋转/滚轮缩放/鎏金《墨》锚点/跨平台桥流光/点击直开原文）、**正式版对话引擎对齐**（模型下拉 + 5 档思考强度 + 99% 缓存环形仪表盘 + 星枢 6 槽位能量条 + 多代理子任务树）、**候选《墨》审核队列**、**四域存储维护卡**、**Soul Ark 迁徙中心**、**Win32 系统托盘 + 全局 `Alt+Space` 灵犀极速唤起浮层 + 迷你桌面伴随态**；
+    - 正式采纳并合入社区贡献者 `@moanlixin` 的 PR #37。
 
 ### 1.6.0 v4（2026-12-03）
 - **原生 Rust GPU 桌面端成为默认主程序（100% 全功能对齐 + 视觉美学精雕）与四大后端核心引擎大升级**：

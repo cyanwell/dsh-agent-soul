@@ -486,7 +486,11 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
     if (!running) return null
     if (Date.now() - consentCache.at < 30_000) return consentCache.value
     let value = null
-    try { value = !(await snowluma.agreements()).consentRequired } catch (error) {}
+    try {
+      value = !(await snowluma.agreements()).consentRequired
+    } catch (error) {
+      log.warn('查询 SnowLuma 协议状态失败：', error?.message || String(error))
+    }
     consentCache = { at: Date.now(), value }
     return value
   }

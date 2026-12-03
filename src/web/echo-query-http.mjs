@@ -1,18 +1,22 @@
 /**
- * ECHO 真实派生索引检索 + 图记忆 HMM 临时权重 HTTP 处理器。
+ * ECHO 真实派生索引检索 + 图记忆 v2 跨平台链网拓扑 + HMM 临时权重 & 候选《墨》HTTP 处理器。
  *
- * 彻底解决「拿 /api/search 帧库冒充 ECHO 统一库」的检索断层：
- *   GET  /api/echo/search      真实调用 metaStore.echoSearch()（echo_words_fts / echo_summaries_fts）
- *   GET  /api/echo/graph       真实调用 echoGraphSearch()（叠加可选 HMM 会话临时权重）
- *   GET  /api/echo/open        真实调用 metaStore.echoOpen() 回取一手原文与上下相邻词句上下文
- *   GET  /api/echo/hmm/state   只读查看当前或全部会话的 HMM 临时权重场与 Top-1 推送溯源
- *   POST /api/echo/hmm/observe （需鉴权）推进一轮会话图记忆临时权重计算，达标时返回 Top-1 推送
- *   POST /api/echo/hmm/ack     （需鉴权）显式采纳确认某条推送记忆（写入 gn.calls + 1）
- *   POST /api/echo/hmm/reset   （需鉴权）立即清空/回收指定会话临时权重
+ * 彻底解决「拿 /api/search 帧库冒充 ECHO 统一库」的检索断层，并提供 Stage 1 跨平台图记忆 API：
+ *   GET  /api/echo/search               真实调用 metaStore.echoSearch()（echo_words_fts / echo_summaries_fts）
+ *   GET  /api/echo/graph                真实调用 echoGraphSearch()（叠加可选 HMM 会话临时权重）
+ *   GET  /api/echo/graph/topology       只读采样 3D 记忆星河拓扑（节点/异构边/跨平台统计/脉冲）
+ *   POST /api/echo/graph/enrich         （需鉴权、拒只读）增量构建三类跨平台拓扑桥边（mo_anchor/semantic_bridge/co_entity）
+ *   GET  /api/echo/open                 真实调用 metaStore.echoOpen() 回取一手原文与上下相邻词句上下文
+ *   GET  /api/echo/hmm/state            只读查看当前或全部会话的 HMM 临时权重场与 Top-1 推送溯源
+ *   POST /api/echo/hmm/observe          （需鉴权）推进一轮会话图记忆临时权重计算，达标时返回 Top-1 推送
+ *   POST /api/echo/hmm/ack              （需鉴权、拒只读）显式采纳确认某条推送记忆（写入 gn.calls + 1）
+ *   POST /api/echo/hmm/reset            （需鉴权）立即清空/回收指定会话临时权重
+ *   GET  /api/echo/hmm/candidates       只读查看待审核候选《墨》列表（fact/gain/loss）
+ *   POST /api/echo/hmm/candidates/decide （需鉴权、拒只读）审核决定候选《墨》（accept 写入 SQLite mo_ledger 或 dismiss 忽略，promise 硬拒）
  *
  * 铁律：
  *   1. 默认打开 meta.sqlite / echo-graph.db 均为只读，用完即关，绝不阻塞主线程或残留文件锁；
- *   2. 绝不向响应泄漏系统私钥或本机绝对路径；
+ *   2. 绝不向响应泄漏系统私钥、API Key / Token / Cookie 或本机绝对路径；
  *   3. 无库 / 缺表 / FTS 未对齐时诚实返回结构化降级 JSON，绝不静默退回 frame_fts 或抛 500 崩溃。
  */
 
@@ -21,9 +25,18 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
-import { echoGraphSearch, inspectGraphHealth, ackGraphCalls } from '../db/echo-graph.mjs';
+import {
+  MO_GRAPH_SID,
+  echoGraphSearch,
+  inspectGraphHealth,
+  ackGraphCalls,
+  ensureGraphSchema,
+  getGraphTopologySample,
+} from '../db/echo-graph.mjs';
+import { buildEchoGraphBridges } from '../db/echo-graph-builder.mjs';
 import { createEchoGraphHmmTracker } from '../db/echo-graph-hmm.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
+import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -78,27 +91,54 @@ function runEchoSearchInWorker(workerData, timeoutMs = ECHO_WORKER_TIMEOUT_MS) {
   });
 }
 
+export const ECHO_QUERY_READ_ROUTES = Object.freeze([
+  '/api/echo/search',
+  '/api/echo/graph',
+  '/api/echo/graph/topology',
+  '/api/echo/open',
+  '/api/echo/hmm/state',
+  '/api/echo/hmm/candidates',
+]);
+
+export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
+  'POST /api/echo/graph/enrich': '增量构建 echo-graph.db 三类跨平台拓扑桥边（mo_anchor / semantic_bridge / co_entity）',
+  'POST /api/echo/hmm/observe': '向会话级 HMM 图脉冲推进一轮观测（返回 Top-1 主动推送与推理链）',
+  'POST /api/echo/hmm/ack': '确认采纳推送记忆，记入 echo-graph.db gn.calls + 1',
+  'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
+  'POST /api/echo/hmm/candidates/decide': '审核决定候选《墨》（accept 写入 SQLite mo_ledger 或 dismiss 忽略，promise 硬拒）',
+});
+
 export const ECHO_QUERY_ROUTES = Object.freeze([
   'GET /api/echo/search',
   'GET /api/echo/graph',
+  'GET /api/echo/graph/topology',
+  'POST /api/echo/graph/enrich',
   'GET /api/echo/open',
   'GET /api/echo/hmm/state',
   'POST /api/echo/hmm/observe',
   'POST /api/echo/hmm/ack',
   'POST /api/echo/hmm/reset',
+  'GET /api/echo/hmm/candidates',
+  'POST /api/echo/hmm/candidates/decide',
 ]);
 
 const ECHO_QUERY_PATH_SET = new Set([
   '/api/echo/search',
   '/api/echo/graph',
+  '/api/echo/graph/topology',
+  '/api/echo/graph/enrich',
   '/api/echo/open',
   '/api/echo/hmm/state',
   '/api/echo/hmm/observe',
   '/api/echo/hmm/ack',
   '/api/echo/hmm/reset',
+  '/api/echo/hmm/candidates',
+  '/api/echo/hmm/candidates/decide',
 ]);
 
 let _defaultTracker = null;
+const _fallbackDispatcherByTracker = new WeakMap();
+
 function getTracker(deps) {
   if (deps && deps.hmmDispatcher && deps.hmmDispatcher.tracker) return deps.hmmDispatcher.tracker;
   if (deps && deps.hmmTracker) return deps.hmmTracker;
@@ -110,7 +150,19 @@ function getDispatcher(deps, tracker) {
   if (deps && deps.hmmDispatcher) return deps.hmmDispatcher;
   const g = globalThis.__hmmActiveDispatcher;
   if (g && g.tracker === tracker) return g;
-  return null;
+  return _fallbackDispatcherByTracker.get(tracker) || null;
+}
+
+function getOrCreateDispatcher(deps, tracker) {
+  const existing = getDispatcher(deps, tracker);
+  if (existing) return existing;
+  const created = createHmmActiveDispatcher({
+    tracker,
+    sessionRouter: (deps && deps.sessionRouter) || globalThis.__sessionRouter || null,
+    config: (deps && deps.config) || {},
+  });
+  _fallbackDispatcherByTracker.set(tracker, created);
+  return created;
 }
 
 export function isEchoQueryPath(pathname) {
@@ -254,11 +306,15 @@ function hydrateGraphSnippets(metaDb, results, maxChars = 240) {
   if (!metaDb || typeof metaDb.prepare !== 'function' || !Array.isArray(results) || results.length === 0) return results;
   const wordsBySid = new Map();
   const sumsBySid = new Map();
+  const moRowIds = new Set();
   for (const r of results) {
     const sid = r.echoSourceId;
     const nid = String(r.nodeId || '');
     if (!sid || !nid) continue;
-    if (nid.startsWith('w:')) {
+    if (nid.startsWith('mo:')) {
+      const rowId = Number(nid.slice(3));
+      if (Number.isInteger(rowId) && rowId > 0) moRowIds.add(rowId);
+    } else if (nid.startsWith('w:')) {
       const ord = Number(nid.slice(2));
       if (Number.isInteger(ord) && ord >= 0) {
         if (!wordsBySid.has(sid)) wordsBySid.set(sid, new Set());
@@ -274,6 +330,18 @@ function hydrateGraphSnippets(metaDb, results, maxChars = 240) {
   }
 
   const snippetMap = new Map();
+  if (moRowIds.size > 0) {
+    const arr = Array.from(moRowIds);
+    const ph = arr.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare('SELECT row_id, type, text FROM mo_ledger WHERE row_id IN (' + ph + ')');
+      for (const row of stmt.all.apply(stmt, arr)) {
+        const prefix = row.type ? '[' + String(row.type) + '] ' : '';
+        const txt = (prefix + String(row.text || '')).trim();
+        snippetMap.set(MO_GRAPH_SID + '\u0000mo:' + Number(row.row_id), txt.length > maxChars ? txt.slice(0, maxChars) + '…' : txt);
+      }
+    } catch {}
+  }
   for (const [sid, ordSet] of wordsBySid) {
     const ords = Array.from(ordSet);
     const ph = ords.map(() => '?').join(',');
@@ -777,6 +845,11 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const deliver = body.deliver !== undefined ? Boolean(body.deliver) : undefined;
     const autoHeal = body.autoHeal !== undefined ? Boolean(body.autoHeal) : true;
     const forceDeliver = body.forceDeliver === true;
+    const extractCandidate = body.extractCandidate === true;
+    const candidateType = body.candidateType ? String(body.candidateType).trim() : null;
+    const candidateText = body.candidateText ? String(body.candidateText).trim() : null;
+    const candidateRef = body.candidateRef ? String(body.candidateRef).trim() : null;
+    const candidateFeel = body.candidateFeel !== undefined ? body.candidateFeel : null;
 
     if (deliver === true && isReadonlyMode(deps)) {
       sendJson(res, 403, {
@@ -792,12 +865,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     }
 
     let dispatcher = getDispatcher(deps, tracker);
-    if (!dispatcher && deliver === true && (deps.sessionRouter || globalThis.__sessionRouter)) {
-      dispatcher = createHmmActiveDispatcher({
-        tracker,
-        sessionRouter: deps.sessionRouter || globalThis.__sessionRouter,
-        config: deps.config || {},
-      });
+    if (!dispatcher && (extractCandidate || (deliver === true && (deps.sessionRouter || globalThis.__sessionRouter)))) {
+      dispatcher = getOrCreateDispatcher(deps, tracker);
     }
 
     const opened = openReadonlyMeta(deps, metaDbPath);
@@ -815,6 +884,11 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
             deliver,
             autoHeal,
             forceDeliver,
+            extractCandidate,
+            candidateType,
+            candidateText,
+            candidateRef,
+            candidateFeel,
             metaDb: opened.store ? opened.store.db : null,
             graphDb: graph.db,
             nowMs,
@@ -907,6 +981,257 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       : tracker.resetSession(sessionId);
     sendJson(res, 200, Object.assign({ engine: 'echo-graph-hmm', ms: Date.now() - t0 }, result));
     return true;
+  }
+
+  // ── 8. GET /api/echo/graph/topology ──────────────────────────────────────
+  if (p === '/api/echo/graph/topology') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const limitNodes = clampInt(url.searchParams.get('limitNodes'), 240, 1, 1000);
+    const limitEdges = clampInt(url.searchParams.get('limitEdges'), 480, 1, 3000);
+    const activeSessionId = String(url.searchParams.get('session') || url.searchParams.get('activeSessionId') || '').trim() || null;
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    const graph = openGraphHandle(deps, graphDbPath, 'readonly');
+    try {
+      const sample = getGraphTopologySample(
+        graph.db,
+        opened.store ? opened.store.db : null,
+        { limitNodes, limitEdges, activeSessionId, hmmTracker: tracker }
+      );
+      sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, sample, { ms: Date.now() - t0 }), isHead);
+      return true;
+    } catch (e) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-graph-v2',
+        degraded: true,
+        code: 'ECHO_TOPOLOGY_FAILED',
+        error: sanitizeErrorText(e),
+        nodes: [],
+        edges: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (graph.owned && graph.store) { try { graph.store.close(); } catch {} }
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 9. POST /api/echo/graph/enrich ───────────────────────────────────────
+  if (p === '/api/echo/graph/enrich') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        engine: 'echo-graph-v2',
+        error: '只读模式下禁止写入 echo-graph.db 拓扑桥边（0 写盘）',
+      });
+      return true;
+    }
+
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+
+    const dryRun = body.dryRun === true;
+    const forceRebuild = body.forceRebuild === true;
+    const maxSemanticNodes = body.maxSemanticNodes !== undefined
+      ? clampInt(body.maxSemanticNodes, 4000, 2, 20000)
+      : 4000;
+    const maxCoEntityNodes = body.maxCoEntityNodes !== undefined
+      ? clampInt(body.maxCoEntityNodes, 8000, 2, 30000)
+      : 8000;
+    const semanticThreshold = body.semanticThreshold !== undefined && Number.isFinite(Number(body.semanticThreshold))
+      ? Math.max(0.3, Math.min(0.999, Number(body.semanticThreshold)))
+      : 0.78;
+    const semanticTopK = body.semanticTopK !== undefined
+      ? clampInt(body.semanticTopK, 3, 1, 20)
+      : 3;
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-graph-v2',
+        degraded: true,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        error: opened.error || 'ECHO 索引库不可用',
+        ms: Date.now() - t0,
+      });
+      return true;
+    }
+
+    let graph = { db: null, store: null, owned: false };
+    try {
+      if (dryRun) {
+        graph = openGraphHandle(deps, graphDbPath, 'readonly');
+      } else {
+        if (!graphDbPath && deps && deps.graphDb) {
+          graph = { db: deps.graphDb, store: null, owned: false };
+        } else if (graphDbPath) {
+          fs.mkdirSync(path.dirname(graphDbPath), { recursive: true });
+          const st = openMetaStore({ path: graphDbPath, mode: 'readwrite' });
+          ensureGraphSchema(st.db);
+          graph = { db: st.db, store: st, owned: true };
+        }
+      }
+
+      if (!dryRun && !graph.db) {
+        sendJson(res, 503, {
+          ok: false,
+          engine: 'echo-graph-v2',
+          code: 'GRAPH_UNAVAILABLE',
+          error: '图记忆库（echo-graph.db）不可写',
+          ms: Date.now() - t0,
+        });
+        return true;
+      }
+
+      const buildRes = buildEchoGraphBridges(opened.store.db, graph.db, {
+        dryRun,
+        readonly: false,
+        forceRebuild,
+        maxSemanticNodes,
+        maxCoEntityNodes,
+        semanticThreshold,
+        semanticTopK,
+        modelKey: body.modelKey ? String(body.modelKey).trim() : null,
+        enableMo: body.enableMo !== false,
+        enableSemantic: body.enableSemantic !== false,
+        enableCoEntity: body.enableCoEntity !== false,
+      });
+
+      const status = buildRes.ok ? 200 : (buildRes.code === 'SOUL_READONLY' ? 403 : 503);
+      sendJson(res, status, Object.assign({ engine: 'echo-graph-v2' }, buildRes, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      sendJson(res, 500, {
+        ok: false,
+        engine: 'echo-graph-v2',
+        code: 'GRAPH_ENRICH_FAILED',
+        error: sanitizeErrorText(e),
+        ms: Date.now() - t0,
+      });
+      return true;
+    } finally {
+      if (graph.owned && graph.store) { try { graph.store.close(); } catch {} }
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 10. GET /api/echo/hmm/candidates ─────────────────────────────────────
+  if (p === '/api/echo/hmm/candidates') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const statusParam = String(url.searchParams.get('status') || 'pending').trim().toLowerCase();
+    if (!['pending', 'accepted', 'dismissed', 'all'].includes(statusParam)) {
+      sendJson(res, 400, { ok: false, engine: 'echo-graph-hmm', code: 'INVALID_INPUT', error: 'status 仅支持 pending | accepted | dismissed | all', ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    const sessionFilter = String(url.searchParams.get('session') || '').trim() || null;
+    const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
+    const dispatcher = getDispatcher(deps, tracker);
+    const listed = dispatcher && typeof dispatcher.listCandidates === 'function'
+      ? dispatcher.listCandidates({ status: statusParam, sessionId: sessionFilter, limit })
+      : { ok: true, count: 0, totalMatched: 0, pendingCount: 0, candidates: [] };
+    sendJson(res, 200, Object.assign({ engine: 'echo-graph-hmm' }, listed, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  // ── 11. POST /api/echo/hmm/candidates/decide ─────────────────────────────
+  if (p === '/api/echo/hmm/candidates/decide') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        engine: 'echo-graph-hmm',
+        error: '只读模式下禁止审核确认候选《墨》',
+      });
+      return true;
+    }
+
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+
+    const id = String(body.id || '').trim();
+    const decision = String(body.decision || '').trim().toLowerCase();
+    if (!id || !decision) {
+      sendJson(res, 400, { ok: false, engine: 'echo-graph-hmm', code: 'INVALID_INPUT', error: '缺少必填字段 id 或 decision (accept | dismiss)', ms: Date.now() - t0 });
+      return true;
+    }
+    if (String(body.type || '').trim().toLowerCase() === 'promise') {
+      sendJson(res, 403, {
+        ok: false,
+        engine: 'echo-graph-hmm',
+        code: 'PROMISE_HUMAN_REQUIRED',
+        error: '候选《墨》决策接口硬拒 promise，承诺必须由人工主导走双闸门签署',
+        ms: Date.now() - t0,
+      });
+      return true;
+    }
+
+    const dispatcher = getOrCreateDispatcher(deps, tracker);
+    let ledgerSvc = (deps && deps.ledgerService) || globalThis.__ledgerService || null;
+    let ownedLedger = false;
+    try {
+      if (!ledgerSvc && decision === 'accept' && metaDbPath && fs.existsSync(metaDbPath)) {
+        ledgerSvc = createLedgerService({
+          dbPath: metaDbPath,
+          readonly: false,
+          defaultSessionId: SYSTEM_SEED_SESSION_ID,
+        });
+        ownedLedger = true;
+      }
+
+      const result = await dispatcher.decideCandidate({
+        id,
+        decision,
+        type: body.type !== undefined ? body.type : null,
+        text: body.text !== undefined ? body.text : null,
+        ref: body.ref !== undefined ? body.ref : null,
+        feel: body.feel !== undefined ? body.feel : undefined,
+        sessionId: body.sessionId ? String(body.sessionId).trim() : null,
+        ledgerService: ledgerSvc,
+        readonly: false,
+      });
+
+      const status = result.ok
+        ? 200
+        : (result.code === 'CANDIDATE_NOT_FOUND'
+          ? 404
+          : (result.code === 'PROMISE_HUMAN_REQUIRED' || result.code === 'SOUL_READONLY'
+            ? 403
+            : (result.code === 'CANDIDATE_ALREADY_DECIDED' ? 409 : (result.code === 'LEDGER_SERVICE_UNAVAILABLE' ? 503 : 400))));
+
+      const safeRes = Object.assign({ engine: 'echo-graph-hmm', ms: Date.now() - t0 }, result);
+      if (safeRes.error) safeRes.error = sanitizeErrorText(safeRes.error);
+      sendJson(res, status, safeRes);
+      return true;
+    } catch (e) {
+      sendJson(res, 500, {
+        ok: false,
+        engine: 'echo-graph-hmm',
+        code: 'CANDIDATE_DECIDE_FAILED',
+        error: sanitizeErrorText(e),
+        ms: Date.now() - t0,
+      });
+      return true;
+    } finally {
+      if (ownedLedger && ledgerSvc && typeof ledgerSvc.close === 'function') {
+        try { ledgerSvc.close(); } catch {}
+      }
+    }
   }
 
   return false;

@@ -3,6 +3,16 @@ import { createHash } from 'node:crypto';
 import { makePtr } from './ptr.mjs';
 import { injectedSqlWhere } from './echo-windows.mjs';
 import { loadWordMatrix, expectedVectorCount, invalidateVectorCache, assertFreshRows, strictMode, readEchoAuthority } from './echo-vector-cache.mjs';
+import {
+  resolveVectorsDbForMetaDb,
+  openVectorsStore,
+  searchVectorsTwoStage,
+} from './vectors-store.mjs';
+import {
+  listArchiveShards,
+  openArchiveShardReadonly,
+  resolveLibraryDirFromMetaDb,
+} from './archive-shard.mjs';
 const fail = (code, message, details) => { const e = new Error(message); e.code = code; if (details) e.details = details; throw e; };
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 const isHash = (v) => typeof v === 'string' && /^[a-f0-9]{64}$/i.test(v);
@@ -81,16 +91,19 @@ export function registerEchoVectorModel(db, modelSpec) {
  * ★ 多个候选（同一个模型用不同切窗参数跑过几次）时取**最新登记**的那个 ——
  *   后建的替代先建的；但把候选数与全部 key 一起回给调用方，不隐瞒有多个。
  */
-export function findEchoVectorModel(db, modelSpec, options = {}) {
-  const s = normalizeSpec(modelSpec);
-  const wantGrain = options.granularity === undefined ? null : options.granularity;
-  const want = JSON.parse(s.preprocessSpec);
-  const rows = db.prepare(
-    'SELECT model_key, preprocess_spec, created_at FROM echo_vector_models '
-    + 'WHERE model_id=? AND model_revision=? AND model_sha256=? AND tokenizer_spec=? '
-    + 'AND pooling_spec=? AND normalize=? AND dimension=? AND max_seq_length=? '
-    + 'ORDER BY created_at DESC'
-  ).all(s.modelId, s.revision, s.modelSha256, s.tokenizerSpec, s.poolingSpec, s.normalize ? 1 : 0, s.dimension, s.maxSeqLength);
+function findEchoVectorModelInDb(db, s, wantGrain, want) {
+  let rows;
+  try {
+    rows = db.prepare(
+      'SELECT model_key, preprocess_spec, created_at FROM echo_vector_models '
+      + 'WHERE model_id=? AND model_revision=? AND model_sha256=? AND tokenizer_spec=? '
+      + 'AND pooling_spec=? AND normalize=? AND dimension=? AND max_seq_length=? '
+      + 'ORDER BY created_at DESC',
+    ).all(s.modelId, s.revision, s.modelSha256, s.tokenizerSpec, s.poolingSpec, s.normalize ? 1 : 0, s.dimension, s.maxSeqLength);
+  } catch (err) {
+    if (/no such table/i.test(String((err && err.message) || err))) return null;
+    throw err;
+  }
 
   const hits = [];
   for (const r of rows) {
@@ -112,6 +125,31 @@ export function findEchoVectorModel(db, modelSpec, options = {}) {
     candidates: hits.length,
     allModelKeys: hits.map((h) => h.modelKey),
   };
+}
+
+export function findEchoVectorModel(db, modelSpec, options = {}) {
+  const s = normalizeSpec(modelSpec);
+  const wantGrain = options.granularity === undefined ? null : options.granularity;
+  const want = JSON.parse(s.preprocessSpec);
+
+  // v2.0.0：优先检查独立向量分库 vectors.sqlite，未命中再向后兼容回退到 meta.sqlite。
+  if (options.vectorDb) {
+    const ext = findEchoVectorModelInDb(options.vectorDb, s, wantGrain, want);
+    if (ext) return Object.assign(ext, { store: 'vectors.sqlite' });
+  } else if (options.preferMetaOnly !== true) {
+    const vecPath = resolveVectorsDbForMetaDb(db);
+    if (vecPath) {
+      const store = openVectorsStore(vecPath, { readOnly: true });
+      try {
+        const ext = findEchoVectorModelInDb(store.db, s, wantGrain, want);
+        if (ext) return Object.assign(ext, { store: 'vectors.sqlite' });
+      } finally {
+        store.close();
+      }
+    }
+  }
+
+  return findEchoVectorModelInDb(db, s, wantGrain, want);
 }
 
 export function putEchoSourceVectors(db, echoSourceId, modelSpec, rows, options) {
@@ -164,10 +202,118 @@ export function deleteEchoSourceVectors(db, echoSourceId, modelKey) {
     return Number(result.changes);
   } catch (err) { rollback(db); throw err; }
 }
+function resolveWordPtrForVectorHit(metaDb, libraryDir, sourceNamespaces, echoSourceId, wordOrd, expectedHash) {
+  const ns = sourceNamespaces.get(echoSourceId);
+  const hot = metaDb.prepare('SELECT session, seq, content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId, wordOrd);
+  if (hot) {
+    if (expectedHash && hot.content_hash !== expectedHash) {
+      fail('ECHO_VECTOR_STALE', 'stored vector source content hash differs from current ECHO word', { echoSourceId, wordOrd });
+    }
+    return { ptr: makePtr(ns || 'log', hot.session, Number(hot.seq)), tier: 'hot', shard: null };
+  }
+  if (libraryDir) {
+    const shards = listArchiveShards(libraryDir).slice().reverse();
+    for (const shard of shards) {
+      if (shard.openError) continue;
+      const ro = openArchiveShardReadonly(shard.path);
+      try {
+        const cold = ro.db.prepare('SELECT session, seq, content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId, wordOrd);
+        if (cold) {
+          if (expectedHash && cold.content_hash !== expectedHash) {
+            fail('ECHO_VECTOR_STALE', 'stored vector source content hash differs from archived ECHO word', { echoSourceId, wordOrd, shard: shard.quarter });
+          }
+          return { ptr: makePtr(ns || 'log', cold.session, Number(cold.seq)), tier: 'cold', shard: shard.quarter };
+        }
+      } finally {
+        ro.close();
+      }
+    }
+  }
+  return null;
+}
+
+function searchViaExternalVectorsStore(metaDb, vecDb, queryVector, o) {
+  const requestedAuthority = o.echoSourceId ? readEchoAuthority(metaDb, o.echoSourceId, 'ECHO_VECTOR_STALE') : null;
+  const limit = Number.isSafeInteger(o.limit) ? Math.max(1, Math.min(100, o.limit)) : 10;
+  const committedSources = metaDb.prepare(
+    "SELECT echo_source_id, namespace FROM echo_index_sources WHERE state='committed' AND (? IS NULL OR echo_source_id=?) ORDER BY echo_source_id",
+  ).all(o.echoSourceId || null, o.echoSourceId || null);
+  if (o.echoSourceId && committedSources.length !== 1) {
+    fail('ECHO_VECTOR_SOURCE_INCOMPLETE', 'selected ECHO source is missing or not committed', { echoSourceId: o.echoSourceId });
+  }
+  const sourceNamespaces = new Map(committedSources.map((s) => [s.echo_source_id, s.namespace]));
+
+  const twoStage = searchVectorsTwoStage(vecDb, queryVector, {
+    modelKey: o.modelKey,
+    table: o.table || 'auto',
+    echoSourceId: o.echoSourceId || null,
+    topK: limit,
+    coarseK: o.coarseK,
+  });
+
+  const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(metaDb);
+  const mappedResults = [];
+  for (const r of twoStage.results) {
+    if (!sourceNamespaces.has(r.echoSourceId)) continue;
+    const loc = resolveWordPtrForVectorHit(metaDb, libraryDir, sourceNamespaces, r.echoSourceId, r.wordOrd, r.sourceContentHash);
+    if (!loc) continue;
+    mappedResults.push({
+      echoSourceId: r.echoSourceId,
+      ptr: loc.ptr,
+      score: r.score,
+      wordOrd: r.wordOrd,
+      windowOrd: r.windowOrd,
+      charStart: r.charStart,
+      charEnd: r.charEnd,
+      tier: loc.tier,
+      shard: loc.shard,
+    });
+  }
+
+  const authorities = new Map();
+  for (const s of committedSources) authorities.set(s.echo_source_id, readEchoAuthority(metaDb, s.echo_source_id, 'ECHO_VECTOR_STALE'));
+  const authority = requestedAuthority || (committedSources.length === 1 ? authorities.get(committedSources[0].echo_source_id) : null);
+  const snapshotId = authority ? 'vector:' + authority.sourceId + ':' + o.modelKey + ':g' + authority.generation : null;
+  return {
+    modelKey: o.modelKey,
+    store: 'vectors.sqlite',
+    mode: twoStage.mode,
+    table: twoStage.table,
+    authority: authority ? { sourceId: authority.sourceId, generation: authority.generation, state: authority.state, snapshotId } : null,
+    generation: authority ? authority.generation : undefined,
+    state: authority ? authority.state : undefined,
+    authorities: Array.from(authorities.values()).map((a) => ({
+      sourceId: a.sourceId,
+      generation: a.generation,
+      state: a.state,
+      snapshotId: 'vector:' + a.sourceId + ':' + o.modelKey + ':g' + a.generation,
+    })),
+    results: mappedResults,
+  };
+}
+
 export function searchEchoSourceVectors(db, queryVector, options) {
+  const o = options || {};
+  if (typeof o.modelKey !== 'string' || !isHash(o.modelKey)) fail('ECHO_VECTOR_MODEL_REQUIRED', 'modelKey is required');
+
+  // v2.0.0：若存在独立向量分库 vectors.sqlite（或显式传入 vectorDb）且含目标模型，优先走两阶段低内存检索。
+  if (o.vectorDb) {
+    const extModel = o.vectorDb.prepare('SELECT 1 AS x FROM echo_vector_models WHERE model_key=?').get(o.modelKey);
+    if (extModel) return searchViaExternalVectorsStore(db, o.vectorDb, queryVector, o);
+  } else if (o.preferMetaOnly !== true) {
+    const vecPath = resolveVectorsDbForMetaDb(db);
+    if (vecPath) {
+      const extStore = openVectorsStore(vecPath, { readOnly: true });
+      try {
+        const extModel = extStore.db.prepare('SELECT 1 AS x FROM echo_vector_models WHERE model_key=?').get(o.modelKey);
+        if (extModel) return searchViaExternalVectorsStore(db, extStore.db, queryVector, o);
+      } finally {
+        extStore.close();
+      }
+    }
+  }
+
   vectorsTableReady(db);
-  const o=options||{};
-  if (typeof o.modelKey!=='string' || !isHash(o.modelKey)) fail('ECHO_VECTOR_MODEL_REQUIRED','modelKey is required');
   const requestedAuthority = o.echoSourceId ? readEchoAuthority(db, o.echoSourceId, 'ECHO_VECTOR_STALE') : null;
   const model=db.prepare('SELECT * FROM echo_vector_models WHERE model_key=?').get(o.modelKey);
   if (!model) fail('ECHO_VECTOR_MODEL_NOT_FOUND','vector model spec is not stored',{modelKey:o.modelKey});

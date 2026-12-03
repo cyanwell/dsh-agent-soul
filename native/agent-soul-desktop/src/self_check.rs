@@ -6,19 +6,20 @@ use crate::config::{
 };
 use crate::events_panel::{render_events_panel, EventsPanelState, EVENTS_PANEL_UI_LABELS};
 use crate::galaxy::GalaxyDimension;
-use crate::live2d::{HotspotZone, Live2DAction, Live2DState};
+use crate::live2d::{discover_theme_assets, HotspotZone, Live2DAction, Live2DState};
 use crate::models::{
     DualCoreStatusResponse, FederationPeersResponse, HarnessesResponse, HealthResponse,
     HostLinkState, PluginsViewResponse, SearchResponse, StatusResponse,
 };
 use crate::panels::{render_vital_panel, PANEL_UI_LABELS};
 use crate::settings_panel::{
-    render_settings_panel, render_setup_wizard_overlay, SettingsPanelState,
+    render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
     SETTINGS_PANEL_UI_LABELS,
 };
 use crate::theme::{
-    build_cjk_font_definitions, build_dark_visuals, glass_card_frame, metric_tile, palette,
-    status_pill,
+    active_theme, apply_theme_for, build_cjk_font_definitions, build_dark_visuals,
+    build_visuals_for, glass_card_frame, metric_tile, palette, set_active_theme, status_pill,
+    ThemeId,
 };
 use crate::ui_kit::{
     action_pill_button, check_text_no_tofu_symbols, glass_card, layer_dock_pill, nav_pill_button,
@@ -43,6 +44,10 @@ pub struct SelfCheckReport {
     pub live2d_assets_found: usize,
     pub nebula_bg_found: bool,
     pub workshop_bg_found: bool,
+    pub theme_a_poses: usize,
+    pub theme_a_backdrop_found: bool,
+    pub theme_b_poses: usize,
+    pub theme_b_backdrop_found: bool,
     pub target_url: String,
 }
 
@@ -59,116 +64,225 @@ pub fn perceived_luma(c: Color32) -> f32 {
     0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
 }
 
-/// 无头验证全部 19 种矢量图标与核心玻璃组件可安全渲染并产出有效绘制图元。
+/// 双主题（墨曜蝶影 + 大肥鱼·深海鲸歌）无头验证全部 21 种矢量图标与核心玻璃组件可安全渲染并产出有效绘制图元。
 pub fn verify_headless_ui_kit_render() -> usize {
-    let ctx = egui::Context::default();
-    let mut toggle_val = true;
-    let output = ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let p = ui.painter();
-            for (idx, kind) in IconKind::ALL.into_iter().enumerate() {
-                let c = pos2(24.0 + (idx % 10) as f32 * 24.0, 24.0 + (idx / 10) as f32 * 24.0);
-                paint_icon(p, c, 16.0, kind, palette::NEON_CYAN, 1.25);
-            }
-            paint_glass_panel(
-                p,
-                Rect::from_min_size(pos2(16.0, 80.0), vec2(220.0, 96.0)),
-                14.0,
-                palette::BG_GLASS_STRONG,
-                palette::ICE_BLUE,
-                true,
-            );
-            paint_metric_ring(
-                p,
-                pos2(60.0, 128.0),
-                28.0,
-                0.86,
-                palette::NEON_CYAN,
-                4.5,
-                "健康度",
-                "86%",
-            );
-            paint_sparkline(
-                p,
-                Rect::from_min_size(pos2(104.0, 108.0), vec2(118.0, 38.0)),
-                &[12.0, 15.0, 11.0, 18.0, 14.0, 10.0],
-                palette::ICE_BLUE,
-            );
-            glass_card(ui, Some(palette::VIOLET), |ui| {
-                let _ = nav_pill_button(ui, IconKind::Galaxy, "星系观测", true, palette::NEON_CYAN, 1.0);
-                let _ = action_pill_button(ui, Some(IconKind::RefreshSync), "同步遥测", palette::ICE_BLUE, true, 1.0);
-                status_beacon(ui, "Core :7310 · 12ms", palette::NEON_CYAN, true, 1.0);
-                let _ = layer_dock_pill(ui, "0 核球总览", palette::NEON_CYAN, true, palette::NEON_CYAN, 1.0);
-                let _ = toggle_pill_switch(ui, &mut toggle_val, "关窗停 Core", palette::NEON_CYAN);
-            });
-            glass_card_frame(Some(palette::ICE_BLUE)).show(ui, |ui| {
-                status_pill(ui, HostLinkState::Connected.label_zh(), palette::NEON_CYAN);
-                metric_tile(ui, "体征自检", "100%", "暗玻璃基准校验", palette::ICE_BLUE);
+    let prev_theme = active_theme();
+    let mut total_shapes = 0usize;
+
+    for theme in ThemeId::ALL {
+        set_active_theme(theme);
+        let ctx = egui::Context::default();
+        apply_theme_for(&ctx, theme);
+        let tp = theme.palette();
+        let mut toggle_val = true;
+        let output = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                for (idx, kind) in IconKind::ALL.into_iter().enumerate() {
+                    let c = pos2(
+                        24.0 + (idx % 11) as f32 * 24.0,
+                        24.0 + (idx / 11) as f32 * 24.0,
+                    );
+                    paint_icon(p, c, 16.0, kind, tp.accent_highlight, 1.25);
+                }
+                paint_glass_panel(
+                    p,
+                    Rect::from_min_size(pos2(16.0, 80.0), vec2(220.0, 96.0)),
+                    14.0,
+                    tp.bg_glass_strong,
+                    tp.accent_secondary,
+                    true,
+                );
+                paint_metric_ring(
+                    p,
+                    pos2(60.0, 128.0),
+                    28.0,
+                    0.86,
+                    tp.accent_highlight,
+                    4.5,
+                    "健康度",
+                    "86%",
+                );
+                paint_sparkline(
+                    p,
+                    Rect::from_min_size(pos2(104.0, 108.0), vec2(118.0, 38.0)),
+                    &[12.0, 15.0, 11.0, 18.0, 14.0, 10.0],
+                    tp.accent_secondary,
+                );
+                glass_card(ui, Some(tp.accent_primary), |ui| {
+                    let _ = nav_pill_button(
+                        ui,
+                        IconKind::Galaxy,
+                        "星系观测",
+                        true,
+                        tp.accent_highlight,
+                        1.0,
+                    );
+                    let _ = action_pill_button(
+                        ui,
+                        Some(IconKind::Whale),
+                        "同步遥测",
+                        tp.accent_secondary,
+                        true,
+                        1.0,
+                    );
+                    let _ = action_pill_button(
+                        ui,
+                        Some(IconKind::ArkShield),
+                        "灵魂方舟",
+                        tp.accent_primary,
+                        false,
+                        1.0,
+                    );
+                    status_beacon(ui, "Core :7310 · 12ms", tp.accent_highlight, true, 1.0);
+                    let _ = layer_dock_pill(
+                        ui,
+                        "0 核球总览",
+                        tp.accent_highlight,
+                        true,
+                        tp.accent_highlight,
+                        1.0,
+                    );
+                    let _ = toggle_pill_switch(ui, &mut toggle_val, "关窗停 Core", tp.accent_highlight);
+                });
+                glass_card_frame(Some(tp.accent_secondary)).show(ui, |ui| {
+                    status_pill(ui, HostLinkState::Connected.label_zh(), tp.accent_highlight);
+                    metric_tile(
+                        ui,
+                        "体征自检",
+                        "100%",
+                        theme.display_name(),
+                        tp.accent_secondary,
+                    );
+                });
             });
         });
-    });
-    output.shapes.len()
+        total_shapes += output.shapes.len();
+    }
+
+    set_active_theme(prev_theme);
+    total_shapes
 }
 
-/// 在 `--self-check` 运行时实跑一次主程序新增面板与体征兼容入口的无头渲染验证（零网络请求）。
+/// 在 `--self-check` 运行时实跑双主题下主程序全部核心面板（含灵魂方舟）的无头渲染验证（零网络请求）。
 fn verify_headless_primary_panels_render(base_url: &str) -> bool {
     let Ok(api) = ApiHub::new(base_url.to_string(), None) else {
         return false;
     };
-    let ctx = egui::Context::default();
+    let prev_theme = active_theme();
     let latency = [12.0_f32, 15.0, 11.0];
+    let mut all_ok = true;
 
-    let out_vital = ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            render_vital_panel(ui, &api, true, Some(12), &latency, None, None, None, 1.0);
+    for theme in ThemeId::ALL {
+        set_active_theme(theme);
+        let ctx = egui::Context::default();
+        apply_theme_for(&ctx, theme);
+
+        let out_vital = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_vital_panel(ui, &api, true, Some(12), &latency, None, None, None, 1.0);
+            });
         });
-    });
 
-    let mut chat_state = ChatPanelState::default();
-    chat_state.initialized = true;
-    let out_chat = ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            render_chat_panel(ui, &api, &mut chat_state, None, None, 1.0);
+        let mut chat_state = ChatPanelState::default();
+        chat_state.initialized = true;
+        let out_chat = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_chat_panel(ui, &api, &mut chat_state, None, None, 1.0);
+            });
         });
-    });
 
-    let mut events_state = EventsPanelState::default();
-    events_state.initialized = true;
-    let out_events = ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            render_events_panel(ui, &api, &mut events_state, 1.0);
+        let mut events_state = EventsPanelState::default();
+        events_state.initialized = true;
+        let out_events = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_events_panel(ui, &api, &mut events_state, 1.0);
+            });
         });
-    });
 
-    let mut settings_state = SettingsPanelState::default();
-    settings_state.initialized = true;
-    settings_state.wizard_open = true;
-    let out_settings = ctx.run(RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            render_settings_panel(ui, &api, &mut settings_state, None, 1.0);
+        let mut settings_state = SettingsPanelState::default();
+        settings_state.initialized = true;
+        let mut settings_ok = true;
+        for sub in SettingsSubTab::ALL {
+            settings_state.sub_tab = sub;
+            let out_sub = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings_panel(ui, &api, &mut settings_state, None, 1.0);
+                });
+            });
+            if out_sub.shapes.is_empty() {
+                settings_ok = false;
+            }
+        }
+        settings_state.wizard_open = true;
+        let out_wizard = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_ui| {});
+            render_setup_wizard_overlay(ctx, &api, &mut settings_state, None, 1.0);
         });
-        render_setup_wizard_overlay(ctx, &api, &mut settings_state, None, 1.0);
-    });
 
-    !out_vital.shapes.is_empty()
-        && !out_chat.shapes.is_empty()
-        && !out_events.shapes.is_empty()
-        && !out_settings.shapes.is_empty()
+        if out_vital.shapes.is_empty()
+            || out_chat.shapes.is_empty()
+            || out_events.shapes.is_empty()
+            || !settings_ok
+            || out_wizard.shapes.is_empty()
+        {
+            all_ok = false;
+            break;
+        }
+    }
+
+    set_active_theme(prev_theme);
+    all_ok
+}
+
+fn check_visuals_dark_luma(v: &egui::Visuals) -> bool {
+    let surfaces_ok = [
+        v.panel_fill,
+        v.window_fill,
+        v.faint_bg_color,
+        v.extreme_bg_color,
+        v.code_bg_color,
+        v.selection.bg_fill,
+        v.widgets.noninteractive.bg_fill,
+        v.widgets.noninteractive.weak_bg_fill,
+        v.widgets.inactive.bg_fill,
+        v.widgets.inactive.weak_bg_fill,
+        v.widgets.hovered.bg_fill,
+        v.widgets.hovered.weak_bg_fill,
+        v.widgets.active.bg_fill,
+        v.widgets.open.bg_fill,
+        v.widgets.open.weak_bg_fill,
+    ]
+    .iter()
+    .all(|&c| perceived_luma(c) < 95.0);
+
+    let text_ok = v
+        .override_text_color
+        .map(|c| perceived_luma(c) > 200.0)
+        .unwrap_or(false);
+
+    v.dark_mode && surfaces_ok && text_ok
 }
 
 /// 无头全套运行时自检（供 `--self-check` 与自动化 QA 验收使用，不弹出窗口，绝不泄露用户目录）。
 pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut checks = Vec::new();
 
-    // 1. 墨曜极光深色主题构建校验
+    // 1. 双世界暗玻璃主题构建与亮度基准校验（墨曜蝶影 + 大肥鱼·深海鲸歌）
     let visuals = build_dark_visuals();
+    let v_obsidian = build_visuals_for(ThemeId::YanqingObsidian);
+    let v_whale = build_visuals_for(ThemeId::DeepSeekWhale);
     let theme_ok = visuals.dark_mode
         && visuals.panel_fill == palette::BG_VOID
-        && visuals.window_fill == palette::BG_CARD;
+        && visuals.window_fill == palette::BG_CARD
+        && check_visuals_dark_luma(&v_obsidian)
+        && check_visuals_dark_luma(&v_whale)
+        && v_obsidian.panel_fill != v_whale.panel_fill;
     checks.push(CheckEntry {
         name: "theme_build",
         ok: theme_ok,
-        detail: "Obsidian Aurora dark theme (#080B12 / #0F1420 / #3DD9B3)".to_string(),
+        detail: "Dual-World dark glass themes verified (YanqingObsidian #080B12 + DeepSeekWhale #050E1E, all luma < 95)"
+            .to_string(),
     });
 
     // 2. 中文字体发现与 FontDefinitions 注册校验
@@ -264,6 +378,8 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
 
     // 7. 本地立绘与背景资源发现（缺图也不报错）
     let assets = discover_assets(cfg.app_root.as_deref());
+    let theme_a_assets = discover_theme_assets(cfg.app_root.as_deref(), ThemeId::YanqingObsidian);
+    let theme_b_assets = discover_theme_assets(cfg.app_root.as_deref(), ThemeId::DeepSeekWhale);
     checks.push(CheckEntry {
         name: "asset_discovery",
         ok: true,
@@ -275,7 +391,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ),
     });
 
-    // 8. 零豆腐块矢量图标库与深空暗色控件审计
+    // 8. 零豆腐块矢量图标库（21 图标）与双主题深空暗色控件审计
     let shapes_drawn = verify_headless_ui_kit_render();
     let labels_clean = WorkspaceTab::ALL
         .iter()
@@ -288,23 +404,19 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .all(|s| check_text_no_tofu_symbols(s))
         && GalaxyDimension::ALL
             .iter()
-            .all(|d| check_text_no_tofu_symbols(d.short_zh()));
-    let dark_widgets_ok = [
-        visuals.widgets.noninteractive.bg_fill,
-        visuals.widgets.inactive.bg_fill,
-        visuals.widgets.inactive.weak_bg_fill,
-        visuals.widgets.hovered.bg_fill,
-        visuals.widgets.active.bg_fill,
-        visuals.widgets.open.bg_fill,
-        visuals.widgets.open.weak_bg_fill,
-    ]
-    .iter()
-    .all(|&c| perceived_luma(c) < 95.0);
+            .all(|d| check_text_no_tofu_symbols(d.short_zh()))
+        && ThemeId::ALL
+            .iter()
+            .all(|t| check_text_no_tofu_symbols(t.display_name()) && check_text_no_tofu_symbols(t.subtitle()))
+        && SettingsSubTab::ALL
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s.label_zh()));
+    let dark_widgets_ok = check_visuals_dark_luma(&v_obsidian) && check_visuals_dark_luma(&v_whale);
     checks.push(CheckEntry {
         name: "ui_kit_no_tofu_and_dark_widgets",
         ok: shapes_drawn > 0 && labels_clean && dark_widgets_ok,
         detail: format!(
-            "icons={} shapes={} labels_clean={} dark_widgets={}",
+            "icons={} dual_theme_shapes={} labels_clean={} dark_widgets={}",
             IconKind::ALL.len(),
             shapes_drawn,
             labels_clean,
@@ -312,7 +424,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ),
     });
 
-    // 9. 官方内置应用图标解码 + 全 7 大主工作台 1:1 对齐、无头实渲染与零豆腐块审计
+    // 9. 官方内置应用图标解码 + 全 7 大主工作台 & 4 设置子页双主题无头实渲染与零豆腐块审计
     let icon_opt = load_embedded_app_icon();
     let icon_ok = icon_opt
         .as_ref()
@@ -326,11 +438,16 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         .as_ref()
         .map(|ic| (ic.width, ic.height))
         .unwrap_or((0, 0));
-    let tabs_parity_ok = WorkspaceTab::ALL.len() == 7 && PluginsHubSubTab::ALL.len() == 3;
+    let tabs_parity_ok = WorkspaceTab::ALL.len() == 7
+        && PluginsHubSubTab::ALL.len() == 3
+        && SettingsSubTab::ALL.len() == 4;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
         .all(|t| check_text_no_tofu_symbols(t.label_zh()))
         && PluginsHubSubTab::ALL
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s.label_zh()))
+        && SettingsSubTab::ALL
             .iter()
             .all(|s| check_text_no_tofu_symbols(s.label_zh()))
         && CHAT_PANEL_UI_LABELS
@@ -347,13 +464,36 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         name: "primary_app_icon_and_full_parity",
         ok: icon_ok && tabs_parity_ok && ext_panels_clean && headless_panels_ok,
         detail: format!(
-            "icon={}x{} tabs={} plugins_hub_subtabs={} ext_labels_clean={} headless_panels={}",
+            "icon={}x{} tabs={} plugins_hub_subtabs={} settings_subtabs={} ext_labels_clean={} dual_theme_headless_panels={}",
             icon_w,
             icon_h,
             WorkspaceTab::ALL.len(),
             PluginsHubSubTab::ALL.len(),
+            SettingsSubTab::ALL.len(),
             ext_panels_clean,
             headless_panels_ok
+        ),
+    });
+
+    // 10. 双世界主题资产探测 + Live2D 双世界切换/口型/主动记忆闭环自检
+    let mut l2d_dual = Live2DState::default();
+    l2d_dual.sync_theme(ThemeId::DeepSeekWhale);
+    l2d_dual.drive_streaming_lip_sync(true, 0.85, 0.016);
+    l2d_dual.trigger_proactive_memory("自检记忆线索", "深海鲸歌主动回忆", Some("log:s1#seq=1".to_string()));
+    l2d_dual.tick(0.016);
+    l2d_dual.sync_theme(ThemeId::YanqingObsidian);
+    let dual_sm_ok = l2d_dual.active_theme == ThemeId::YanqingObsidian
+        && l2d_dual.proactive_cue.is_some();
+    checks.push(CheckEntry {
+        name: "dual_theme_assets",
+        ok: dual_sm_ok,
+        detail: format!(
+            "obsidian_poses={} obsidian_bg={} whale_poses={} whale_bg={} live2d_dual_ok={}",
+            theme_a_assets.pose_count(),
+            theme_a_assets.backdrop.is_some(),
+            theme_b_assets.pose_count(),
+            theme_b_assets.backdrop.is_some(),
+            dual_sm_ok
         ),
     });
 
@@ -370,6 +510,10 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         live2d_assets_found: assets.loaded_pose_count(),
         nebula_bg_found: assets.nebula_bg.is_some(),
         workshop_bg_found: assets.workshop_bg.is_some(),
+        theme_a_poses: theme_a_assets.pose_count(),
+        theme_a_backdrop_found: theme_a_assets.backdrop.is_some(),
+        theme_b_poses: theme_b_assets.pose_count(),
+        theme_b_backdrop_found: theme_b_assets.backdrop.is_some(),
         target_url: cfg.base_url.clone(),
     }
 }
@@ -469,6 +613,8 @@ mod tests {
         assert_eq!(palette::NEON_CYAN, egui::Color32::from_rgb(0x3D, 0xD9, 0xB3));
         assert_eq!(palette::ICE_BLUE, egui::Color32::from_rgb(0x76, 0xA9, 0xFA));
         assert_eq!(palette::VIOLET, egui::Color32::from_rgb(0xA7, 0x8B, 0xFA));
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
     }
 
     #[test]
@@ -619,10 +765,10 @@ mod tests {
 
     #[test]
     fn test_13_ui_kit_icons_and_no_tofu_labels() {
-        // 1. 全部 19 种矢量图标与核心玻璃组件可无头渲染，无 panic 且产出图元
-        assert_eq!(IconKind::ALL.len(), 19);
+        // 1. 全部 21 种矢量图标与核心玻璃组件在双世界主题下均可无头渲染，无 panic 且产出图元
+        assert_eq!(IconKind::ALL.len(), 21);
         let shapes = verify_headless_ui_kit_render();
-        assert!(shapes > 0, "无头渲染 19 种矢量图标与玻璃组件应生成有效图元");
+        assert!(shapes > 0, "无头渲染 21 种矢量图标与玻璃组件应生成有效图元");
 
         // 2. 易乱码 Unicode / Emoji 必须全部被拦截
         for bad in [
@@ -670,40 +816,44 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        let v = build_dark_visuals();
-        assert!(v.dark_mode);
+        for theme in ThemeId::ALL {
+            let v = build_visuals_for(theme);
+            assert!(v.dark_mode, "主题 {:?} 必须为深色模式", theme);
 
-        let dark_surfaces: [(&str, Color32); 15] = [
-            ("panel_fill", v.panel_fill),
-            ("window_fill", v.window_fill),
-            ("faint_bg_color", v.faint_bg_color),
-            ("extreme_bg_color", v.extreme_bg_color),
-            ("code_bg_color", v.code_bg_color),
-            ("selection.bg_fill", v.selection.bg_fill),
-            ("noninteractive.bg_fill", v.widgets.noninteractive.bg_fill),
-            ("noninteractive.weak_bg_fill", v.widgets.noninteractive.weak_bg_fill),
-            ("inactive.bg_fill", v.widgets.inactive.bg_fill),
-            ("inactive.weak_bg_fill", v.widgets.inactive.weak_bg_fill),
-            ("hovered.bg_fill", v.widgets.hovered.bg_fill),
-            ("hovered.weak_bg_fill", v.widgets.hovered.weak_bg_fill),
-            ("active.bg_fill", v.widgets.active.bg_fill),
-            ("open.bg_fill", v.widgets.open.bg_fill),
-            ("open.weak_bg_fill", v.widgets.open.weak_bg_fill),
-        ];
+            let dark_surfaces: [(&str, Color32); 15] = [
+                ("panel_fill", v.panel_fill),
+                ("window_fill", v.window_fill),
+                ("faint_bg_color", v.faint_bg_color),
+                ("extreme_bg_color", v.extreme_bg_color),
+                ("code_bg_color", v.code_bg_color),
+                ("selection.bg_fill", v.selection.bg_fill),
+                ("noninteractive.bg_fill", v.widgets.noninteractive.bg_fill),
+                ("noninteractive.weak_bg_fill", v.widgets.noninteractive.weak_bg_fill),
+                ("inactive.bg_fill", v.widgets.inactive.bg_fill),
+                ("inactive.weak_bg_fill", v.widgets.inactive.weak_bg_fill),
+                ("hovered.bg_fill", v.widgets.hovered.bg_fill),
+                ("hovered.weak_bg_fill", v.widgets.hovered.weak_bg_fill),
+                ("active.bg_fill", v.widgets.active.bg_fill),
+                ("open.bg_fill", v.widgets.open.bg_fill),
+                ("open.weak_bg_fill", v.widgets.open.weak_bg_fill),
+            ];
 
-        for (name, col) in dark_surfaces {
-            let luma = perceived_luma(col);
+            for (name, col) in dark_surfaces {
+                let luma = perceived_luma(col);
+                assert!(
+                    luma < 95.0,
+                    "主题 {:?} 控件底色 {name} ({col:?}) 亮度 {luma:.1} 过高，必须处于深空暗色域，禁止白底/亮灰控件",
+                    theme
+                );
+            }
+
+            let primary_text = v.override_text_color.expect("应设置高对比主文本色");
             assert!(
-                luma < 95.0,
-                "控件底色 {name} ({col:?}) 亮度 {luma:.1} 过高，必须处于深空暗色域，禁止白底/亮灰控件"
+                perceived_luma(primary_text) > 200.0,
+                "主题 {:?} 深空暗玻璃下主文字色亮度应高于 200",
+                theme
             );
         }
-
-        let primary_text = v.override_text_color.expect("应设置高对比主文本色");
-        assert!(
-            perceived_luma(primary_text) > 200.0,
-            "深空暗玻璃下主文字色亮度应高于 200"
-        );
     }
 
     #[test]
@@ -875,19 +1025,43 @@ mod tests {
             );
         }
 
-        // 2. 源码级零豆腐块断言：panels.rs 所有代码（不含注释）严禁出现禁用 Emoji / 箭头符号
-        let src = include_str!("panels.rs");
-        for (line_no, line) in src.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
+        // 2. 源码级零豆腐块断言：兼容单文件 panels.rs 或模块化 panels/*.rs，所有代码（不含注释）严禁出现禁用 Emoji / 箭头符号
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut panel_files = Vec::new();
+        let single_panels = src_root.join("panels.rs");
+        if single_panels.is_file() {
+            panel_files.push(single_panels);
+        }
+        let panels_dir = src_root.join("panels");
+        if panels_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&panels_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        panel_files.push(p);
+                    }
+                }
+            }
+        }
+        assert!(!panel_files.is_empty(), "应定位到 panels.rs 或 panels/*.rs 源文件");
+        for path in panel_files {
+            if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                 continue;
             }
-            assert!(
-                check_text_no_tofu_symbols(line),
-                "panels.rs 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
-                line_no + 1,
-                trimmed
-            );
+            let src = std::fs::read_to_string(&path).unwrap();
+            for (line_no, line) in src.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                assert!(
+                    check_text_no_tofu_symbols(line),
+                    "{} 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
+                    path.display(),
+                    line_no + 1,
+                    trimmed
+                );
+            }
         }
 
         // 3. 无头实际渲染全部 5 大工作台（含 ECHO 全部 3 个子页），验证零 panic 且产出有效图元
@@ -988,18 +1162,23 @@ mod tests {
             );
         }
 
-        // 2. 官方应用图标与 9/9 自检全量通过校验
+        // 2. 官方应用图标与 10/10 双世界自检全量通过校验
+        assert_eq!(SettingsSubTab::ALL.len(), 4);
         let icon = load_embedded_app_icon().expect("官方内嵌图标应成功解码");
         assert!(icon.width >= 64 && icon.height >= 64);
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
         let cfg = LaunchConfig::parse_from(&args, |_| None).unwrap();
         let report = run_self_check(&cfg);
-        assert!(report.ok, "9 项自检应全部通过: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 9, "应包含完整 9 项主程序自检");
+        assert!(report.ok, "10 项自检应全部通过: {:?}", report.checks);
+        assert_eq!(report.checks.len(), 10, "应包含完整 10 项双世界旗舰主程序自检");
         assert!(report
             .checks
             .iter()
             .any(|c| c.name == "primary_app_icon_and_full_parity" && c.ok));
+        assert!(report
+            .checks
+            .iter()
+            .any(|c| c.name == "dual_theme_assets" && c.ok));
 
         // 3. 无头 egui::Context 真实渲染 chat_panel / events_panel / settings_panel / setup_wizard / vital 3子页
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
@@ -1145,5 +1324,127 @@ mod tests {
         let _ = chat.apply_ext_event(&tool_ev);
         let _ = events.apply_ext_event(&tool_ev);
         assert!(chat.tool_trace.iter().any(|t| t.name == "soul_echo_search" && t.parallel));
+    }
+
+    #[test]
+    fn test_19_v200_dual_theme_harness_cache_and_ark_contracts() {
+        use crate::api::ApiExtEvent;
+        use crate::chat_panel::ChatPanelState;
+        use crate::models::{
+            CacheTelemetrySnapshot, HarnessSubtaskItem, SessionEngineSnapshot, SixSlotBreakdown,
+            SoulArkResponse, TurnStreamEvent,
+        };
+        use crate::settings_panel::SettingsPanelState;
+        use crate::theme::{active_palette, active_theme, set_active_theme, ThemeId};
+
+        // 1. 双世界主题切换与实时色板响应
+        let prev = active_theme();
+        set_active_theme(ThemeId::DeepSeekWhale);
+        assert_eq!(active_theme(), ThemeId::DeepSeekWhale);
+        assert_eq!(active_palette().id, ThemeId::DeepSeekWhale);
+        assert_ne!(
+            ThemeId::YanqingObsidian.palette().bg_void,
+            ThemeId::DeepSeekWhale.palette().bg_void
+        );
+        set_active_theme(prev);
+
+        // 2. 对话工作台 99% 前缀缓存遥测 + 星枢 6 槽位 + 子任务树 + Live2D 口型能量
+        let mut chat = ChatPanelState::default();
+        chat.streaming = true;
+        let delta_ev = ApiExtEvent::TurnStream(TurnStreamEvent::Delta {
+            delta_type: "text".to_string(),
+            delta: "这是一段流式测试输出，用于脉冲抬高 Live2D 口型能量。".to_string(),
+        });
+        let _ = chat.apply_ext_event(&delta_ev);
+        assert!(chat.is_streaming_output());
+        assert!(chat.streaming_speech_energy() > 0.3);
+        chat.tick_speech_energy(0.05);
+
+        let cache_snap = CacheTelemetrySnapshot {
+            cache_hit_ratio: Some(0.986),
+            prefix_match_ratio: 0.986,
+            prefix_stable: true,
+            cache_read_tokens: 42000,
+            cache_write_tokens: 400,
+            cache_miss_tokens: Some(200),
+            break_reason: None,
+            ..Default::default()
+        };
+        let _ = chat.apply_ext_event(&ApiExtEvent::TurnStream(TurnStreamEvent::CacheTelemetry(
+            cache_snap,
+        )));
+        assert!(chat
+            .active_cache_snapshot()
+            .map(|c| c.cache_hit_ratio.unwrap_or(c.prefix_match_ratio) > 0.98)
+            .unwrap_or(false));
+
+        let engine_snap = SessionEngineSnapshot {
+            ok: true,
+            session_id: Some("s-demo".to_string()),
+            six_slot_breakdown: Some(SixSlotBreakdown {
+                persona: 620,
+                manual: 480,
+                index: 1200,
+                history: 8600,
+                material: 900,
+                input: 180,
+            }),
+            subtasks: vec![HarnessSubtaskItem {
+                id: "sub-1".to_string(),
+                label: "并行检索子代理".to_string(),
+                status: "running".to_string(),
+                depth: 0,
+                steps: 3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        chat.selected_session_id = Some("s-demo".to_string());
+        let _ = chat.apply_ext_event(&ApiExtEvent::HarnessEngine {
+            session_id: "s-demo".to_string(),
+            result: Ok(engine_snap),
+        });
+        assert_eq!(chat.active_six_slots().map(|s| s.total_tokens()), Some(11980));
+        assert_eq!(
+            chat.engine_snapshot.as_ref().map(|e| e.subtasks.len()),
+            Some(1)
+        );
+
+        // 3. Soul Ark 灵魂方舟导出与零凭据泄露认证处理
+        let mut settings = SettingsPanelState::default();
+        let ark_ok = SoulArkResponse {
+            ok: true,
+            exported: true,
+            ark_path: Some("/src/data/ark-demo.soulark".to_string()),
+            manifest_sha256: Some("abc123def456".to_string()),
+            credential_leak_count: Some(0),
+            valid: Some(true),
+            ..Default::default()
+        };
+        let toast_opt = settings.apply_ext_event(&ApiExtEvent::SoulArkExport(Ok(ark_ok)));
+        assert!(toast_opt.map(|(_, ok)| ok).unwrap_or(false));
+        assert_eq!(settings.ark_path_input, "/src/data/ark-demo.soulark");
+
+        // 4. 源码级零豆腐块扫描：chat_panel.rs / settings_panel.rs / lifecycle.rs / main.rs / ui_kit.rs 非注释代码严禁乱码符号
+        let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for fname in ["chat_panel.rs", "settings_panel.rs", "lifecycle.rs", "main.rs", "ui_kit.rs"] {
+            let path = src_root.join(fname);
+            let src = std::fs::read_to_string(&path).unwrap();
+            for (line_no, line) in src.lines().enumerate() {
+                let code_part = line.split("//").next().unwrap_or("").trim();
+                if fname == "ui_kit.rs" && code_part.contains("fn check_text_no_tofu_symbols") {
+                    break;
+                }
+                if code_part.is_empty() {
+                    continue;
+                }
+                assert!(
+                    check_text_no_tofu_symbols(code_part),
+                    "{fname} 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
+                    line_no + 1,
+                    code_part
+                );
+            }
+        }
     }
 }

@@ -1,24 +1,92 @@
 /**
- * ECHO 图记忆 —— 在倒排索引之上叠一层链网。
+ * ECHO 图记忆 —— 在倒排索引之上叠一层跨会话 / 跨平台关系链网（v2）。
  *
  * 为什么要有它：倒排索引回答「哪些行包含这个词」，但它不回答「这些行之间是什么关系」。
  * 于是 6 万条命中只能一条条看，而 12 GB 的库装不进内存，冷读一次要 13 秒。
  * 图把「散行」变成「链」：从种子出发沿边走，只需碰一条路径上的页。
  *
- * 实测（2026-12-02，277k 节点 / 147 万边）：
- *   种子 FTS      49 ms
- *   扩展邻居       3 ms
- *   合计          58 ms        （原全表扫描冷读 13,000 ms）
+ * 边类型（v2 异构关系链网）：
+ *   mo_anchor       《墨》恒星锚点边   —— 把跨时间/跨平台的同类事实与教训连成星群
+ *   semantic_bridge 跨会话/跨平台语义桥 —— 基于已有向量空间的余弦相似桥边（>= 0.78 Top-K）
+ *   block_chain     同一压缩块时间链   —— 同会话摘要块时序链（兼容旧 same_block）
+ *   co_entity       强工程实体共现桥   —— 共享 >= 2 个强工程实体的跨会话连接
+ *   adjacent        同会话内 seq 相邻  —— 上下文连着的词节点
  *
- * 边只有两种，都来自库里已有的数据（不额外 embedding）：
- *   adjacent   同会话内 seq 相邻 —— 「上下文连着的」
- *   same_block 同一压缩块          —— 「被一起压缩的」
- * ★ 语义相似（向量）以后作为**权重维度**并入，不另立边型。
+ * 跨平台边编码（100% 兼容既有 WITHOUT ROWID ge 表，无需重建大表）：
+ *   同源边：dst = '<node_id>'（如 'w:12' / 's:cmp-1'）
+ *   跨源边：dst = 'x:<encodeURIComponent(dstSid)>|<dstNodeId>'
  *
  * 权重口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系。
  */
 
 import { buildQueryPlan } from './search.mjs';
+
+export const MO_GRAPH_SID = 'mo';
+
+export const GRAPH_EDGE_KINDS = Object.freeze([
+  'mo_anchor',
+  'semantic_bridge',
+  'co_entity',
+  'block_chain',
+  'adjacent',
+]);
+
+export const GRAPH_EDGE_WEIGHTS = Object.freeze({
+  mo_anchor: 1.25,
+  semantic_bridge: 1.10,
+  block_chain: 0.95,
+  same_block: 0.95,
+  co_entity: 0.72,
+  adjacent: 0.55,
+});
+
+/**
+ * 编码 ge.dst：同源直接存 nodeId；跨源编码为 x:<encodedDstSid>|<dstNodeId>。
+ * 保持与旧 echo-graph.db 100% 物理表结构兼容，走既有 ge_src(sid, src) 索引。
+ */
+export function encodeEdgeTarget(srcSid, dstSid, dstNodeId) {
+  const sSid = String(srcSid == null ? '' : srcSid);
+  const dSid = String(dstSid == null ? '' : dstSid);
+  const nid = String(dstNodeId == null ? '' : dstNodeId);
+  if (!dSid || dSid === sSid) return nid;
+  return 'x:' + encodeURIComponent(dSid) + '|' + nid;
+}
+
+/**
+ * 解码 ge.dst 为标准 { sid, nodeId, crossPlatform }。
+ */
+export function decodeEdgeTarget(edgeSid, rawDst) {
+  const baseSid = String(edgeSid == null ? '' : edgeSid);
+  const dst = String(rawDst == null ? '' : rawDst);
+  if (dst.startsWith('x:')) {
+    const sep = dst.indexOf('|');
+    if (sep > 2) {
+      let dstSid = dst.slice(2, sep);
+      try { dstSid = decodeURIComponent(dstSid); } catch {}
+      const nodeId = dst.slice(sep + 1);
+      return {
+        sid: dstSid || baseSid,
+        nodeId,
+        crossPlatform: Boolean(dstSid && dstSid !== baseSid),
+      };
+    }
+  }
+  if (dst.startsWith('mo:') && baseSid !== MO_GRAPH_SID) {
+    return { sid: MO_GRAPH_SID, nodeId: dst, crossPlatform: true };
+  }
+  return { sid: baseSid, nodeId: dst, crossPlatform: false };
+}
+
+export function isCrossPlatformEdgeTarget(rawDst) {
+  return typeof rawDst === 'string' && rawDst.startsWith('x:');
+}
+
+export function formatNodePtr(ns, nodeId, session, seq) {
+  const nid = String(nodeId == null ? '' : nodeId);
+  if (nid.startsWith('mo:')) return '墨:' + nid.slice(3);
+  if (nid.startsWith('s:')) return 'idx:' + nid.slice(2);
+  return (ns || 'log') + ':' + String(session || '') + '#seq=' + Number(seq || 0);
+}
 
 /**
  * 把任意查询词变成 FTS5 能吃的表达式：包成短语并转义内部双引号。
@@ -37,6 +105,7 @@ export const GRAPH_WEIGHTS = Object.freeze({
   calls: 0.15,     // 被打开/采纳确认（ack）过的次数 —— 正反馈只在采纳时计入，不在盲目召回时累加
   session: 0.15,   // 与种子同会话
   relation: 0.10,  // 边自身的 weight
+  edges: GRAPH_EDGE_WEIGHTS,
 });
 // ★ 排序口径（开发者 2026-12-02 定）：时间 > 调用 > 同会话 > 同关系，
 //   再加一条「种子优先」——它不是新的一维，而是「这个词在这行里」这个事实本身。
@@ -193,18 +262,25 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const t1 = Date.now();
   const keyOf = function (sid, nodeId) { return sid + '\u0000' + nodeId; };
   const seedKeySet = new Set();
+  const seedSids = new Set(srcIds);
   const relW = new Map();
   const relMeta = new Map();
   const candBySid = new Map();
+  const addCand = (sid, nid) => {
+    if (!candBySid.has(sid)) candBySid.set(sid, new Set());
+    candBySid.get(sid).add(nid);
+  };
   let expandedTotal = 0;
   const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
 
   for (const sid of srcIds) {
     const sWords = bySid.get(sid);
     const seedNodes = sWords.map(function (w) { return 'w:' + w.word_ord; });
-    for (const nid of seedNodes) seedKeySet.add(keyOf(sid, nid));
+    for (const nid of seedNodes) {
+      seedKeySet.add(keyOf(sid, nid));
+      addCand(sid, nid);
+    }
 
-    const cands = new Set(seedNodes);
     if (graphDb && graphHealth.schemaReady) {
       const nph = seedNodes.map(function () { return '?'; }).join(',');
       const edgeStmt = graphDb.prepare(
@@ -214,30 +290,45 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       expandedTotal += edges.length;
 
       for (const e of edges) {
-        const k = keyOf(sid, e.dst);
+        const target = decodeEdgeTarget(sid, e.dst);
+        if (!target.nodeId) continue;
+        const k = keyOf(target.sid, target.nodeId);
         const w = Number(e.weight) || 0;
-        if (!relW.has(k) || relW.get(k) < w) {
-          relW.set(k, w);
-          relMeta.set(k, { kind: e.kind || null, fromNodeId: e.src || null, weight: w });
+        const kindMul = GRAPH_EDGE_WEIGHTS[e.kind] ?? 0.55;
+        const weightedRel = Math.min(1.5, w * kindMul);
+        if (!relW.has(k) || relW.get(k) < weightedRel) {
+          relW.set(k, weightedRel);
+          relMeta.set(k, {
+            kind: e.kind || null,
+            fromNodeId: e.src || null,
+            fromSid: sid,
+            weight: w,
+            crossPlatform: target.crossPlatform || target.sid !== sid,
+          });
         }
-        cands.add(e.dst);
+        addCand(target.sid, target.nodeId);
       }
     }
-    candBySid.set(sid, [...cands]);
   }
   timings.expandMs = Date.now() - t1;
 
   const t2 = Date.now();
   const nodeMap = new Map();
+  const touchedPairs = [];
   if (graphDb && graphHealth.schemaReady) {
-    for (const [sid, candIds] of candBySid) {
+    for (const [sid, candSet] of candBySid) {
+      const candIds = [...candSet];
+      if (candIds.length === 0) continue;
       const cph = candIds.map(function () { return '?'; }).join(',');
       const nodeStmt = graphDb.prepare(
         'select node_id, kind, session, seq, t_ms, calls from gn' +
         ' where sid = ? and node_id in (' + cph + ')'
       );
       const nodeRows = nodeStmt.all.apply(nodeStmt, [sid].concat(candIds));
-      for (const n of nodeRows) nodeMap.set(keyOf(sid, n.node_id), { sid: sid, ns: nsMap.get(sid) || 'log', node: n });
+      for (const n of nodeRows) {
+        nodeMap.set(keyOf(sid, n.node_id), { sid: sid, ns: nsMap.get(sid) || 'log', node: n });
+        touchedPairs.push({ sid, nodeId: n.node_id });
+      }
     }
   }
   // ★ 图库尚未同步或处于空图降级时，至少把已命中的 FTS 种子以同一形状返回，不静默丢命中。
@@ -260,6 +351,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     }
   }
 
+  const dampMap = graphDb && graphHealth.schemaReady ? readGraphDampingMap(graphDb, touchedPairs) : new Map();
   const seedSessions = new Set(wordRows.map(function (w) { return w.session; }));
   const scored = [];
   for (const [k, item] of nodeMap) {
@@ -270,10 +362,13 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     const ss = seedSessions.has(n.session) ? 1 : 0;
     const rs = Number(relW.get(k)) || (isSeed ? 1 : 0);
     const edgeInfo = relMeta.get(k) || null;
+    const dampRec = dampMap.get(k);
+    const damping = dampRec ? dampRec.damping : 1.0;
     const baseScore = GRAPH_WEIGHTS.seed * (isSeed ? 1 : 0) + GRAPH_WEIGHTS.time * ts +
       GRAPH_WEIGHTS.calls * cs + GRAPH_WEIGHTS.session * ss + GRAPH_WEIGHTS.relation * rs;
     const ew = hasEphemeral ? readEphemeralWeight(o.ephemeralWeights, item.sid, n.node_id) : 0;
-    const score = baseScore + (ew > 0 ? Math.min(1.0, ew) * ephemeralScale : 0);
+    const rawScore = baseScore + (ew > 0 ? Math.min(1.0, ew) * ephemeralScale : 0);
+    const score = damping < 1.0 ? rawScore * (0.5 + 0.5 * damping) : rawScore;
     scored.push({
       sid: item.sid,
       ns: item.ns,
@@ -283,6 +378,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       seq: n.seq,
       tMs: Number(n.t_ms),
       calls: Number(n.calls),
+      damping: damping,
       baseScore: baseScore,
       ephemeralWeight: ew,
       score: score,
@@ -290,6 +386,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       edgeWeight: edgeInfo ? edgeInfo.weight : (isSeed ? 1 : 0),
       edgeKind: edgeInfo ? edgeInfo.kind : (isSeed ? 'seed' : null),
       viaFrom: edgeInfo ? edgeInfo.fromNodeId : null,
+      crossPlatform: Boolean(edgeInfo && (edgeInfo.crossPlatform || !seedSids.has(item.sid))),
     });
   }
   scored.sort(function (a, b) { return b.score - a.score; });
@@ -302,9 +399,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     seed: wordRows.length, expanded: expandedTotal, candidates: scored.length,
     weights: GRAPH_WEIGHTS,
     results: top.map(function (x) {
-      const ptr = x.kind === 'summary' && String(x.nodeId).startsWith('s:')
-        ? 'idx:' + String(x.nodeId).slice(2)
-        : x.ns + ':' + x.session + '#seq=' + x.seq;
+      const ptr = formatNodePtr(x.ns, x.nodeId, x.session, x.seq);
       const row = {
         nodeId: x.nodeId,
         echoSourceId: x.sid,
@@ -317,6 +412,8 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
         fromSeed: x.seed,
         edgeWeight: Number(x.edgeWeight.toFixed(4)),
         edgeKind: x.edgeKind,
+        crossPlatform: x.crossPlatform,
+        ...(x.damping < 1.0 ? { damping: Number(x.damping.toFixed(4)) } : {}),
         ...(x.viaFrom ? { fromNodeId: x.viaFrom } : {}),
         ptr: ptr,
       };
@@ -463,7 +560,637 @@ export function ensureGraphSchema(db) {
     '  PRIMARY KEY (sid, src, dst, kind)) WITHOUT ROWID'
   ].join(' '));
   db.exec('CREATE INDEX IF NOT EXISTS ge_src ON ge (sid, src)');
+  db.exec('CREATE INDEX IF NOT EXISTS ge_kind ON ge (kind, weight DESC)');
   db.exec('CREATE TABLE IF NOT EXISTS gstate (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID');
+  ensureDampingSchema(db);
+}
+
+/**
+ * 节点软阻尼元数据轻表（gdamp，向后兼容旧 echo-graph.db，无破坏自动建表）。
+ * 铁律：永远不删除 gn 节点或任何原文，仅降低被反复无视节点的触发优先级。
+ */
+export function ensureDampingSchema(db) {
+  db.exec([
+    'CREATE TABLE IF NOT EXISTS gdamp (',
+    '  sid TEXT NOT NULL, node_id TEXT NOT NULL,',
+    '  ignore_streak INTEGER NOT NULL DEFAULT 0,',
+    '  damping REAL NOT NULL DEFAULT 1.0,',
+    '  updated_ms INTEGER NOT NULL DEFAULT 0,',
+    '  PRIMARY KEY (sid, node_id)) WITHOUT ROWID',
+  ].join(' '));
+}
+
+function hasGdampTable(db) {
+  if (!db || typeof db.prepare !== 'function') return false;
+  try {
+    const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'gdamp'").get();
+    return Boolean(row && row.name === 'gdamp');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 只读批量读取节点阻尼因子。旧库尚无 gdamp 表时零写入直接返回空 Map（默认 damping=1.0）。
+ */
+export function readGraphDampingMap(graphDb, pairs) {
+  const out = new Map();
+  if (!graphDb || typeof graphDb.prepare !== 'function' || !Array.isArray(pairs) || pairs.length === 0) return out;
+  if (!hasGdampTable(graphDb)) return out;
+  const bySid = new Map();
+  for (const p of pairs) {
+    if (!p || !p.sid || !p.nodeId) continue;
+    const sid = String(p.sid);
+    if (!bySid.has(sid)) bySid.set(sid, new Set());
+    bySid.get(sid).add(String(p.nodeId));
+  }
+  for (const [sid, nidSet] of bySid) {
+    const nids = Array.from(nidSet);
+    if (nids.length === 0) continue;
+    const ph = nids.map(() => '?').join(',');
+    try {
+      const stmt = graphDb.prepare(
+        'SELECT node_id, ignore_streak, damping, updated_ms FROM gdamp WHERE sid = ? AND node_id IN (' + ph + ')'
+      );
+      for (const r of stmt.all.apply(stmt, [sid].concat(nids))) {
+        const d = Number(r.damping);
+        out.set(sid + '\u0000' + String(r.node_id), {
+          sid,
+          nodeId: String(r.node_id),
+          ignoreStreak: Number(r.ignore_streak) || 0,
+          damping: Number.isFinite(d) ? Math.max(0.15, Math.min(1.0, d)) : 1.0,
+          updatedMs: Number(r.updated_ms) || 0,
+        });
+      }
+    } catch {}
+  }
+  return out;
+}
+
+/**
+ * 记录或更新节点软阻尼（向后兼容旧库自动建 gdamp 表，永不删原文或节点）。
+ * - 连续无视 >= 3 轮时降低 damping（默认 0.55，逐轮再乘 0.8，最低 0.25）
+ * - 显式 reset:true（例如采纳正反馈）时恢复 damping=1.0、ignore_streak=0
+ */
+export function recordGraphNoiseDamping(graphDb, opts = {}) {
+  if (!graphDb || typeof graphDb.prepare !== 'function') {
+    return { ok: false, code: 'GRAPH_UNAVAILABLE', updated: 0 };
+  }
+  const sid = String(opts.sid || opts.echoSourceId || '').trim();
+  const nodeId = String(opts.nodeId || opts.node_id || '').trim();
+  if (!sid || !nodeId) {
+    return { ok: false, code: 'INVALID_INPUT', updated: 0, error: 'sid 与 nodeId 均不能为空' };
+  }
+  const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
+  try {
+    ensureDampingSchema(graphDb);
+    const prev = graphDb.prepare('SELECT ignore_streak, damping FROM gdamp WHERE sid = ? AND node_id = ?').get(sid, nodeId);
+    const prevStreak = prev ? (Number(prev.ignore_streak) || 0) : 0;
+    const prevDamp = prev && Number.isFinite(Number(prev.damping)) ? Number(prev.damping) : 1.0;
+
+    let nextStreak;
+    let nextDamping;
+    if (opts.reset === true) {
+      nextStreak = 0;
+      nextDamping = 1.0;
+    } else {
+      nextStreak = Number.isFinite(Number(opts.ignoreStreak))
+        ? Math.max(0, Math.floor(Number(opts.ignoreStreak)))
+        : (prevStreak + 1);
+      if (Number.isFinite(Number(opts.damping))) {
+        nextDamping = Math.max(0.15, Math.min(1.0, Number(opts.damping)));
+      } else if (nextStreak >= 3) {
+        nextDamping = prevDamp >= 0.99 ? 0.55 : Math.max(0.25, Math.round(prevDamp * 0.8 * 10000) / 10000);
+      } else {
+        nextDamping = prevDamp;
+      }
+    }
+
+    graphDb.prepare(
+      'INSERT OR REPLACE INTO gdamp (sid, node_id, ignore_streak, damping, updated_ms) VALUES (?, ?, ?, ?, ?)'
+    ).run(sid, nodeId, nextStreak, nextDamping, nowMs);
+
+    return {
+      ok: true,
+      updated: 1,
+      sid,
+      nodeId,
+      ignoreStreak: nextStreak,
+      damping: nextDamping,
+      damped: nextDamping < 1.0,
+      updatedMs: nowMs,
+    };
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/readonly/i.test(msg)) {
+      return { ok: false, code: 'GRAPH_READONLY', updated: 0, sid, nodeId, error: msg.slice(0, 160) };
+    }
+    return { ok: false, code: 'GRAPH_DAMPING_FAILED', updated: 0, sid, nodeId, error: msg.slice(0, 160) };
+  }
+}
+
+/**
+ * 采纳正反馈时强化推理链边权（上限 maxWeight=1.0，只读库优雅返回 GRAPH_READONLY）。
+ */
+export function reinforceGraphEdges(graphDb, edges, opts = {}) {
+  if (!graphDb || typeof graphDb.prepare !== 'function') {
+    return { ok: false, code: 'GRAPH_UNAVAILABLE', updated: 0 };
+  }
+  if (!Array.isArray(edges) || edges.length === 0) {
+    return { ok: true, updated: 0 };
+  }
+  const health = inspectGraphHealth(graphDb);
+  if (!health.schemaReady) {
+    return { ok: false, code: 'GRAPH_NOT_READY', updated: 0 };
+  }
+  const delta = Number.isFinite(Number(opts.delta)) ? Math.max(0.01, Math.min(0.25, Number(opts.delta))) : 0.05;
+  const maxWeight = Number.isFinite(Number(opts.maxWeight)) ? Math.max(0.5, Math.min(1.5, Number(opts.maxWeight))) : 1.0;
+
+  let updated = 0;
+  try {
+    const updStmt = graphDb.prepare(
+      'UPDATE ge SET weight = MIN(?, ROUND(weight + ?, 4)) WHERE sid = ? AND src = ? AND dst = ? AND kind = ?'
+    );
+    graphDb.exec('BEGIN IMMEDIATE');
+    try {
+      for (const e of edges) {
+        if (!e || !e.srcSid || !e.srcNodeId || !e.dstNodeId || !e.kind) continue;
+        const dstSid = e.dstSid || e.srcSid;
+        const encodedDst = encodeEdgeTarget(e.srcSid, dstSid, e.dstNodeId);
+        const r1 = updStmt.run(maxWeight, delta, e.srcSid, e.srcNodeId, encodedDst, e.kind);
+        updated += Number((r1 && r1.changes) || 0);
+        // 同步强化反向边（若存在）
+        const encodedRev = encodeEdgeTarget(dstSid, e.srcSid, e.srcNodeId);
+        const r2 = updStmt.run(maxWeight, delta, dstSid, e.dstNodeId, encodedRev, e.kind);
+        updated += Number((r2 && r2.changes) || 0);
+      }
+      graphDb.exec('COMMIT');
+    } catch (err) {
+      try { graphDb.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+    return { ok: true, updated };
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/readonly/i.test(msg)) {
+      return { ok: false, code: 'GRAPH_READONLY', updated: 0, error: msg.slice(0, 160) };
+    }
+    return { ok: false, code: 'GRAPH_REINFORCE_FAILED', updated: 0, error: msg.slice(0, 160) };
+  }
+}
+
+function inferPlatformLabel(sid, sourceInfo) {
+  if (sid === MO_GRAPH_SID) return 'mo';
+  const raw = (String(sid || '') + ' ' + String((sourceInfo && sourceInfo.sourcePath) || '') + ' ' + String((sourceInfo && sourceInfo.namespace) || '')).toLowerCase();
+  if (raw.includes('antigravity') || /\bagy\b/.test(raw) || raw.includes('agy-')) return 'antigravity';
+  if (raw.includes('dsh')) return 'dsh';
+  if (raw.includes('v4log') || raw.includes('native') || raw.includes('v4-mirror')) return 'native';
+  if (sourceInfo && sourceInfo.namespace) return String(sourceInfo.namespace);
+  return String(sid || 'unknown');
+}
+
+function cleanLabelText(raw, maxChars = 48) {
+  const s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  return s.length > maxChars ? s.slice(0, maxChars) + '…' : s;
+}
+
+function hydrateTopologyLabels(metaDb, nodes, maxChars = 48) {
+  const labels = new Map();
+  if (!metaDb || typeof metaDb.prepare !== 'function' || !Array.isArray(nodes) || nodes.length === 0) return labels;
+
+  const moIds = new Set();
+  const sumsBySid = new Map();
+  const wordsBySid = new Map();
+
+  for (const n of nodes) {
+    const nid = String(n.node_id || n.nodeId || '');
+    const sid = String(n.sid || '');
+    if (nid.startsWith('mo:')) {
+      const rowId = Number(nid.slice(3));
+      if (Number.isInteger(rowId) && rowId > 0) moIds.add(rowId);
+    } else if (nid.startsWith('s:')) {
+      const cmp = nid.slice(2);
+      if (cmp) {
+        if (!sumsBySid.has(sid)) sumsBySid.set(sid, new Set());
+        sumsBySid.get(sid).add(cmp);
+      }
+    } else if (nid.startsWith('w:')) {
+      const ord = Number(nid.slice(2));
+      if (Number.isInteger(ord) && ord >= 0) {
+        if (!wordsBySid.has(sid)) wordsBySid.set(sid, new Set());
+        wordsBySid.get(sid).add(ord);
+      }
+    }
+  }
+
+  if (moIds.size > 0) {
+    const arr = Array.from(moIds);
+    const ph = arr.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare('SELECT row_id, type, text FROM mo_ledger WHERE row_id IN (' + ph + ')');
+      for (const r of stmt.all.apply(stmt, arr)) {
+        const prefix = r.type ? '[' + String(r.type) + '] ' : '';
+        labels.set(MO_GRAPH_SID + '\u0000mo:' + Number(r.row_id), cleanLabelText(prefix + String(r.text || ''), maxChars));
+      }
+    } catch {}
+  }
+
+  for (const [sid, cmpSet] of sumsBySid) {
+    const cmps = Array.from(cmpSet);
+    const ph = cmps.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare('SELECT cmp_id, summary FROM echo_summaries WHERE echo_source_id = ? AND cmp_id IN (' + ph + ')');
+      for (const r of stmt.all.apply(stmt, [sid].concat(cmps))) {
+        labels.set(sid + '\u0000s:' + String(r.cmp_id), cleanLabelText(r.summary, maxChars));
+      }
+    } catch {}
+  }
+
+  for (const [sid, ordSet] of wordsBySid) {
+    const ords = Array.from(ordSet);
+    const ph = ords.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare('SELECT word_ord, text FROM echo_words WHERE echo_source_id = ? AND word_ord IN (' + ph + ')');
+      for (const r of stmt.all.apply(stmt, [sid].concat(ords))) {
+        labels.set(sid + '\u0000w:' + Number(r.word_ord), cleanLabelText(r.text, maxChars));
+      }
+    } catch {}
+  }
+
+  return labels;
+}
+
+/**
+ * 采样适合 Rust GPU 60FPS 交互式「记忆星河 3D 关系链网」渲染的结构化拓扑快照。
+ * 纯只读，绝不写库、绝不输出悬空边。
+ */
+export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
+  const t0 = Date.now();
+  const limitNodes = Number.isFinite(Number(opts.limitNodes)) && Number(opts.limitNodes) > 0
+    ? Math.max(1, Math.min(1000, Math.floor(Number(opts.limitNodes))))
+    : 240;
+  const limitEdges = Number.isFinite(Number(opts.limitEdges)) && Number(opts.limitEdges) > 0
+    ? Math.max(1, Math.min(3000, Math.floor(Number(opts.limitEdges))))
+    : 480;
+  const activeSessionId = opts.activeSessionId ? String(opts.activeSessionId).trim() : null;
+  const hmmTracker = opts.hmmTracker || null;
+
+  const health = inspectGraphHealth(graphDb);
+  if (!health.schemaReady) {
+    return {
+      ok: true,
+      graphReady: false,
+      degraded: true,
+      nodes: [],
+      edges: [],
+      stats: {
+        totalNodes: 0,
+        totalEdges: 0,
+        sampledNodes: 0,
+        sampledEdges: 0,
+        nodesByKind: {},
+        nodesBySource: {},
+        edgesByKind: {},
+        crossPlatformEdges: 0,
+        sampledCrossPlatformEdges: 0,
+        activeSessionId,
+        activePulseNodes: 0,
+        dampedNodes: 0,
+      },
+      ms: Date.now() - t0,
+    };
+  }
+
+  // 1. 来源映射（只读，允许无 metaDb 降级）
+  const sourceInfoMap = new Map();
+  if (metaDb && typeof metaDb.prepare === 'function') {
+    try {
+      for (const r of metaDb.prepare('SELECT echo_source_id AS sid, namespace, source_path FROM echo_index_sources').all()) {
+        sourceInfoMap.set(String(r.sid), {
+          namespace: String(r.namespace || 'log'),
+          sourcePath: String(r.source_path || ''),
+        });
+      }
+    } catch {}
+  }
+
+  // 2. 全库统计摘要（各边类型占比、跨平台桥边数、节点分布）
+  const nodesByKind = {};
+  let totalNodes = 0;
+  try {
+    for (const r of graphDb.prepare('SELECT kind, COUNT(*) AS n FROM gn GROUP BY kind').all()) {
+      const cnt = Number(r.n) || 0;
+      nodesByKind[String(r.kind)] = cnt;
+      totalNodes += cnt;
+    }
+  } catch { totalNodes = health.nodes; }
+
+  const nodesBySource = {};
+  try {
+    for (const r of graphDb.prepare('SELECT sid, COUNT(*) AS n FROM gn GROUP BY sid').all()) {
+      nodesBySource[String(r.sid)] = Number(r.n) || 0;
+    }
+  } catch {}
+
+  const edgesByKind = {};
+  let totalEdges = 0;
+  let crossPlatformEdges = 0;
+  try {
+    const eRows = graphDb.prepare(
+      "SELECT kind, COUNT(*) AS n, SUM(CASE WHEN dst LIKE 'x:%' THEN 1 ELSE 0 END) AS xplat FROM ge GROUP BY kind"
+    ).all();
+    for (const r of eRows) {
+      totalEdges += Number(r.n) || 0;
+      crossPlatformEdges += Number(r.xplat) || 0;
+    }
+    for (const r of eRows) {
+      const cnt = Number(r.n) || 0;
+      edgesByKind[String(r.kind)] = {
+        count: cnt,
+        ratio: totalEdges > 0 ? Math.round((cnt / totalEdges) * 10000) / 10000 : 0,
+        crossPlatform: Number(r.xplat) || 0,
+      };
+    }
+  } catch {}
+
+  let dampedNodesTotal = 0;
+  if (hasGdampTable(graphDb)) {
+    try {
+      const dr = graphDb.prepare('SELECT COUNT(*) AS n FROM gdamp WHERE damping < 1.0').get();
+      dampedNodesTotal = Number((dr && dr.n) || 0);
+    } catch {}
+  }
+
+  // 3. 活跃会话 HMM 脉冲读取（可选）
+  const pulseMap = new Map(); // sid\0nodeId -> ephemeralWeight
+  let primaryKey = null;
+  const chainTraceKeys = new Set();
+  if (activeSessionId && hmmTracker) {
+    try {
+      if (typeof hmmTracker.getEphemeralWeightsMap === 'function') {
+        const ew = hmmTracker.getEphemeralWeightsMap(activeSessionId);
+        if (ew instanceof Map) {
+          for (const [k, v] of ew) pulseMap.set(k, Number(v) || 0);
+        }
+      }
+      if (typeof hmmTracker.getActiveChain === 'function') {
+        const ac = hmmTracker.getActiveChain(activeSessionId);
+        if (ac && ac.primarySid && ac.primaryNodeId) {
+          primaryKey = ac.primarySid + '\u0000' + ac.primaryNodeId;
+          chainTraceKeys.add(primaryKey);
+          if (Array.isArray(ac.reasoningTrace)) {
+            for (const step of ac.reasoningTrace) {
+              const stepSid = step.sid || ac.primarySid;
+              if (stepSid && step.nodeId) chainTraceKeys.add(stepSid + '\u0000' + step.nodeId);
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 4. 分层优选采样节点（脉冲热点 → 《墨》恒星 → 跨平台/语义/实体桥端点 → 高 calls / summary → 跨源均衡 word）
+  const selectedKeys = new Map(); // sid\0nodeId -> { sid, nodeId }
+  const addTargetKey = (sid, nodeId) => {
+    if (selectedKeys.size >= limitNodes) return false;
+    if (!sid || !nodeId) return false;
+    const k = sid + '\u0000' + nodeId;
+    if (!selectedKeys.has(k)) selectedKeys.set(k, { sid, nodeId });
+    return true;
+  };
+
+  // 4a. HMM 活跃脉冲节点 & 当前推理链节点
+  for (const k of chainTraceKeys) {
+    const idx = k.indexOf('\u0000');
+    if (idx > 0) addTargetKey(k.slice(0, idx), k.slice(idx + 1));
+  }
+  const sortedPulses = Array.from(pulseMap.entries()).sort((a, b) => b[1] - a[1]);
+  for (const [k] of sortedPulses) {
+    if (selectedKeys.size >= Math.min(limitNodes, 48)) break;
+    const idx = k.indexOf('\u0000');
+    if (idx > 0) addTargetKey(k.slice(0, idx), k.slice(idx + 1));
+  }
+
+  // 4b. 《墨》恒星锚点（最多占 25% 配额）
+  const moCap = Math.max(8, Math.floor(limitNodes * 0.25));
+  try {
+    const moRows = graphDb.prepare(
+      "SELECT sid, node_id FROM gn WHERE kind = 'mo' ORDER BY calls DESC, t_ms DESC LIMIT ?"
+    ).all(moCap);
+    for (const r of moRows) addTargetKey(String(r.sid), String(r.node_id));
+  } catch {}
+
+  // 4c. 跨平台/异构桥边（mo_anchor / semantic_bridge / co_entity）两端节点优先入图
+  const bridgeEdgeQuota = Math.max(limitEdges, limitNodes * 2);
+  let seedBridgeEdges = [];
+  try {
+    seedBridgeEdges = graphDb.prepare(
+      "SELECT sid, src, dst, kind, weight FROM ge WHERE kind IN ('mo_anchor', 'semantic_bridge', 'co_entity')" +
+      ' ORDER BY CASE kind WHEN \'mo_anchor\' THEN 0 WHEN \'semantic_bridge\' THEN 1 ELSE 2 END, weight DESC LIMIT ?'
+    ).all(bridgeEdgeQuota);
+  } catch {}
+  for (const e of seedBridgeEdges) {
+    if (selectedKeys.size >= limitNodes) break;
+    const srcSid = String(e.sid);
+    const srcNid = String(e.src);
+    const dst = decodeEdgeTarget(srcSid, e.dst);
+    addTargetKey(srcSid, srcNid);
+    addTargetKey(dst.sid, dst.nodeId);
+  }
+
+  // 4d. 高采纳 calls > 0 与 summary 节点
+  if (selectedKeys.size < limitNodes) {
+    try {
+      const hotRows = graphDb.prepare(
+        "SELECT sid, node_id FROM gn WHERE calls > 0 OR kind = 'summary' ORDER BY calls DESC, t_ms DESC LIMIT ?"
+      ).all(limitNodes - selectedKeys.size);
+      for (const r of hotRows) addTargetKey(String(r.sid), String(r.node_id));
+    } catch {}
+  }
+
+  // 4e. 跨源均衡补足 word 节点
+  if (selectedKeys.size < limitNodes) {
+    const sids = Object.keys(nodesBySource).filter((s) => s !== MO_GRAPH_SID);
+    const perSid = sids.length > 0 ? Math.max(4, Math.ceil((limitNodes - selectedKeys.size) / sids.length)) : (limitNodes - selectedKeys.size);
+    for (const s of sids) {
+      if (selectedKeys.size >= limitNodes) break;
+      try {
+        const wRows = graphDb.prepare('SELECT sid, node_id FROM gn WHERE sid = ? ORDER BY t_ms DESC LIMIT ?').all(s, perSid);
+        for (const r of wRows) addTargetKey(String(r.sid), String(r.node_id));
+      } catch {}
+    }
+  }
+
+  // 5. 批量加载入选节点详情（保证全部在 gn 中真实存在）
+  const bySid = new Map();
+  for (const { sid, nodeId } of selectedKeys.values()) {
+    if (!bySid.has(sid)) bySid.set(sid, []);
+    bySid.get(sid).push(nodeId);
+  }
+  const rawNodes = new Map(); // sid\0nodeId -> row
+  for (const [sid, nids] of bySid) {
+    if (nids.length === 0) continue;
+    const ph = nids.map(() => '?').join(',');
+    try {
+      const stmt = graphDb.prepare(
+        'SELECT sid, node_id, kind, session, seq, t_ms, calls FROM gn WHERE sid = ? AND node_id IN (' + ph + ')'
+      );
+      for (const r of stmt.all.apply(stmt, [sid].concat(nids))) {
+        rawNodes.set(String(r.sid) + '\u0000' + String(r.node_id), r);
+      }
+    } catch {}
+  }
+
+  // 6. 拉取入选节点之间的全部内部边（优先高语义异构边，无悬空边，双向合并去重保方向信息）
+  const sampledEdges = [];
+  const edgeDedup = new Set();
+  const degreeMap = new Map();
+  const incDeg = (k) => degreeMap.set(k, (degreeMap.get(k) || 0) + 1);
+
+  const bySidLoaded = new Map();
+  for (const r of rawNodes.values()) {
+    const s = String(r.sid);
+    if (!bySidLoaded.has(s)) bySidLoaded.set(s, []);
+    bySidLoaded.get(s).push(String(r.node_id));
+  }
+
+  const candidateEdges = [];
+  for (const [sid, nids] of bySidLoaded) {
+    if (nids.length === 0) continue;
+    const ph = nids.map(() => '?').join(',');
+    try {
+      const stmt = graphDb.prepare(
+        'SELECT sid, src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph + ') LIMIT ?'
+      );
+      const rows = stmt.all.apply(stmt, [sid].concat(nids, [limitEdges * 4]));
+      for (const e of rows) {
+        const srcSid = String(e.sid);
+        const srcNid = String(e.src);
+        const dst = decodeEdgeTarget(srcSid, e.dst);
+        const srcKey = srcSid + '\u0000' + srcNid;
+        const dstKey = dst.sid + '\u0000' + dst.nodeId;
+        if (!rawNodes.has(srcKey) || !rawNodes.has(dstKey)) continue;
+        if (srcKey === dstKey) continue;
+        const srcNode = rawNodes.get(srcKey);
+        const dstNode = rawNodes.get(dstKey);
+        const kind = String(e.kind || 'adjacent');
+        const weight = Number(e.weight) || 0;
+        const kindPri = GRAPH_EDGE_WEIGHTS[kind] ?? 0.55;
+        candidateEdges.push({
+          srcKey,
+          dstKey,
+          srcSid,
+          srcNodeId: srcNid,
+          dstSid: dst.sid,
+          dstNodeId: dst.nodeId,
+          kind,
+          weight: Math.round(weight * 10000) / 10000,
+          crossSession: String(srcNode.session || '') !== String(dstNode.session || '') || srcSid !== dst.sid,
+          crossPlatform: dst.crossPlatform || srcSid !== dst.sid,
+          _rank: kindPri * Math.max(0.1, weight) + (srcSid !== dst.sid ? 0.25 : 0),
+        });
+      }
+    } catch {}
+  }
+
+  candidateEdges.sort((a, b) => b._rank - a._rank);
+  let sampledCrossPlatformEdges = 0;
+  for (const e of candidateEdges) {
+    if (sampledEdges.length >= limitEdges) break;
+    // 对称无向桥边去重（保留最强一条用于 3D 渲染，减少重叠线条）
+    const pairKey = e.srcKey < e.dstKey
+      ? e.srcKey + '||' + e.dstKey + '||' + e.kind
+      : e.dstKey + '||' + e.srcKey + '||' + e.kind;
+    if (edgeDedup.has(pairKey)) continue;
+    edgeDedup.add(pairKey);
+    incDeg(e.srcKey);
+    incDeg(e.dstKey);
+    if (e.crossPlatform) sampledCrossPlatformEdges += 1;
+    sampledEdges.push({
+      src: e.srcSid + '::' + e.srcNodeId,
+      dst: e.dstSid + '::' + e.dstNodeId,
+      srcSid: e.srcSid,
+      srcNodeId: e.srcNodeId,
+      dstSid: e.dstSid,
+      dstNodeId: e.dstNodeId,
+      kind: e.kind,
+      weight: e.weight,
+      crossSession: e.crossSession,
+      crossPlatform: e.crossPlatform,
+    });
+  }
+
+  // 7. 批量水合阻尼与可读标签
+  const loadedList = Array.from(rawNodes.values());
+  const dampMap = readGraphDampingMap(
+    graphDb,
+    loadedList.map((r) => ({ sid: String(r.sid), nodeId: String(r.node_id) }))
+  );
+  const labelMap = hydrateTopologyLabels(metaDb, loadedList, 48);
+
+  let activePulseNodes = 0;
+  const nodes = loadedList.map((r) => {
+    const sid = String(r.sid);
+    const nodeId = String(r.node_id);
+    const k = sid + '\u0000' + nodeId;
+    const srcInfo = sourceInfoMap.get(sid) || null;
+    const ns = srcInfo ? srcInfo.namespace : 'log';
+    const ptr = formatNodePtr(ns, nodeId, r.session, r.seq);
+    const pulse = pulseMap.get(k) || 0;
+    if (pulse > 0) activePulseNodes += 1;
+    const dampRec = dampMap.get(k);
+    const damping = dampRec ? dampRec.damping : 1.0;
+    const calls = Number(r.calls) || 0;
+    const deg = degreeMap.get(k) || 0;
+    const kindBase = r.kind === 'mo' ? 1.0 : (r.kind === 'summary' ? 0.72 : 0.42);
+    const visualWeight = Math.min(
+      2.0,
+      Math.round((kindBase + callScore(calls) * 0.45 + Math.min(0.45, deg * 0.08) + Math.min(0.6, pulse * 0.5)) * damping * 10000) / 10000
+    );
+    return {
+      id: sid + '::' + nodeId,
+      sid,
+      nodeId,
+      kind: String(r.kind),
+      source: inferPlatformLabel(sid, srcInfo),
+      session: String(r.session || ''),
+      seq: Number(r.seq || 0),
+      tMs: Number(r.t_ms || 0),
+      calls,
+      damping: Math.round(damping * 10000) / 10000,
+      degree: deg,
+      weight: visualWeight,
+      label: labelMap.get(k) || ptr,
+      ptr,
+      activePulse: Math.round(pulse * 10000) / 10000,
+      isPrimaryChain: k === primaryKey,
+    };
+  });
+
+  nodes.sort((a, b) => (b.activePulse - a.activePulse) || (b.weight - a.weight) || (b.tMs - a.tMs));
+
+  return {
+    ok: true,
+    graphReady: true,
+    nodes,
+    edges: sampledEdges,
+    stats: {
+      totalNodes,
+      totalEdges,
+      sampledNodes: nodes.length,
+      sampledEdges: sampledEdges.length,
+      nodesByKind,
+      nodesBySource,
+      edgesByKind,
+      crossPlatformEdges,
+      sampledCrossPlatformEdges,
+      activeSessionId,
+      activePulseNodes,
+      dampedNodes: dampedNodesTotal,
+    },
+    ms: Date.now() - t0,
+  };
 }
 
 function ensureGraphState(db) {

@@ -1,0 +1,16 @@
+{
+  "id": "deepseek-whale",
+  "name": "大肥鱼 · 深海鲸歌",
+  "subtitle": "DeepSeek 钴蓝鲸尾 · 蕾丝小鲸围裙 · 鎏金贝壳裙摆",
+  "theme": "deepseek-whale",
+  "author": "DeepSeek Whale Theme",
+  "version": "2.0.0",
+  "backdrop": "bg-whale-abyss.jpg",
+  "states": {
+    "base": "base.png",
+    "eyesClosed": "eyesClosed.png",
+    "mouthOpen": "mouthOpen.png",
+    "think": "think.png",
+    "happy": "happy.png"
+  }
+}

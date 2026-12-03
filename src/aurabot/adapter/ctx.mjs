@@ -212,8 +212,10 @@ export function createAurabotCtx (opts = {}) {
   //   而那个错被上层 catch 成「会话 xxx 恢复不了，换一个新的」——
   //   表现成「莫名其妙换会话」，真因只是一行属性访问。
   //   ★ 只补 ctx 上**没有**的键：已有能力（effect/webServer/on/…）不许被 services 覆盖。
-  for (const [k, v] of Object.entries(services)) {
-    if (!(k in ctx)) ctx[k] = v
+  for (const k of Object.keys(services)) {
+    if (k in ctx) continue
+    const desc = Object.getOwnPropertyDescriptor(services, k)
+    if (desc) Object.defineProperty(ctx, k, desc)
   }
 
   return {

@@ -16,11 +16,19 @@
 
 import {
   GRAPH_WEIGHTS,
+  GRAPH_EDGE_WEIGHTS,
+  MO_GRAPH_SID,
+  decodeEdgeTarget,
+  formatNodePtr,
   timeScore,
   callScore,
   inspectGraphHealth,
   ackGraphCalls,
+  recordGraphNoiseDamping,
+  readGraphDampingMap,
+  reinforceGraphEdges,
 } from './echo-graph.mjs';
+import { extractStrongEntities } from './echo-graph-builder.mjs';
 import { parsePtr } from './ptr.mjs';
 
 export const DEFAULT_HMM_CONFIG = Object.freeze({
@@ -104,9 +112,7 @@ function nodeKeyOf(sid, nodeId) {
 }
 
 function makePtrFor(ns, nodeId, session, seq) {
-  const nid = String(nodeId || '');
-  if (nid.startsWith('s:')) return 'idx:' + nid.slice(2);
-  return (ns || 'log') + ':' + String(session || '') + '#seq=' + Number(seq || 0);
+  return formatNodePtr(ns, nodeId, session, seq);
 }
 
 /**
@@ -281,11 +287,15 @@ function fetchSnippetsForNodes(metaDb, nodes, maxChars) {
 
   const wordsBySid = new Map();
   const sumsBySid = new Map();
+  const moRowIds = new Set();
   for (const n of nodes) {
     if (!n || !n.sid || !n.nodeId) continue;
     const sid = String(n.sid);
     const nid = String(n.nodeId);
-    if (nid.startsWith('w:')) {
+    if (nid.startsWith('mo:')) {
+      const rowId = Number(nid.slice(3));
+      if (Number.isInteger(rowId) && rowId > 0) moRowIds.add(rowId);
+    } else if (nid.startsWith('w:')) {
       const ord = Number(nid.slice(2));
       if (Number.isInteger(ord) && ord >= 0) {
         if (!wordsBySid.has(sid)) wordsBySid.set(sid, new Set());
@@ -298,6 +308,19 @@ function fetchSnippetsForNodes(metaDb, nodes, maxChars) {
         sumsBySid.get(sid).add(cmpId);
       }
     }
+  }
+
+  if (moRowIds.size > 0) {
+    const arr = Array.from(moRowIds);
+    const ph = arr.map(() => '?').join(',');
+    try {
+      const stmt = metaDb.prepare('SELECT row_id, type, text FROM mo_ledger WHERE row_id IN (' + ph + ')');
+      for (const r of stmt.all.apply(stmt, arr)) {
+        const prefix = r.type ? '[' + String(r.type) + '] ' : '';
+        const txt = (prefix + String(r.text || '')).trim();
+        snippets.set(nodeKeyOf(MO_GRAPH_SID, 'mo:' + Number(r.row_id)), txt.length > maxChars ? txt.slice(0, maxChars) + '…' : txt);
+      }
+    } catch {}
   }
 
   for (const [sid, ordSet] of wordsBySid) {
@@ -336,6 +359,10 @@ function fetchSnippetsForNodes(metaDb, nodes, maxChars) {
 function resolvePtrToGraphNode(metaDb, ptr, explicitSid) {
   if (!metaDb || typeof metaDb.prepare !== 'function' || typeof ptr !== 'string' || !ptr.trim()) return null;
   const raw = ptr.trim();
+  const moMatch = /^墨:([1-9]\d{0,11})$/.exec(raw);
+  if (moMatch) {
+    return { sid: MO_GRAPH_SID, nodeId: 'mo:' + Number(moMatch[1]), ptr: raw };
+  }
   if (raw.startsWith('idx:')) {
     const cmpId = raw.slice(4);
     try {
@@ -419,7 +446,7 @@ export function buildReasoningTrace(session, targetKey, snippetsMap, maxEntries 
     if (!act || !Array.isArray(act.traces)) return;
 
     for (const tr of act.traces) {
-      const sig = [tr.turn, tr.nodeId, tr.kind, tr.fromNodeId || '', tr.viaEdge || ''].join('|');
+      const sig = [tr.turn, act.sid, tr.nodeId, tr.kind, tr.fromSid || '', tr.fromNodeId || '', tr.viaEdge || ''].join('|');
       if (!stepDedup.has(sig)) {
         stepDedup.add(sig);
         const k = nodeKeyOf(act.sid, tr.nodeId);
@@ -429,9 +456,12 @@ export function buildReasoningTrace(session, targetKey, snippetsMap, maxEntries 
           nodeId: tr.nodeId,
           ptr: tr.ptr || act.ptr,
           kind: tr.kind,
+          fromSid: tr.fromSid || null,
           fromNodeId: tr.fromNodeId || null,
           fromPtr: tr.fromPtr || null,
           viaEdge: tr.viaEdge || null,
+          crossSession: Boolean(tr.crossSession),
+          crossPlatform: Boolean(tr.crossPlatform),
           edgeWeight: tr.edgeWeight != null ? round4(tr.edgeWeight) : null,
           delta: round4(tr.delta),
           terms: Array.isArray(tr.terms) ? tr.terms.slice(0, 6) : [],
@@ -459,12 +489,16 @@ export function buildReasoningTrace(session, targetKey, snippetsMap, maxEntries 
 
   return trimmed.map((x) => ({
     turn: x.turn,
+    sid: x.sid,
     nodeId: x.nodeId,
     ptr: x.ptr,
     kind: x.kind,
+    fromSid: x.fromSid,
     fromNodeId: x.fromNodeId,
     fromPtr: x.fromPtr,
     viaEdge: x.viaEdge,
+    crossSession: x.crossSession,
+    crossPlatform: x.crossPlatform,
     edgeWeight: x.edgeWeight,
     delta: x.delta,
     terms: x.terms,
@@ -507,6 +541,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
       weights: new Map(),       // nodeKey -> NodeActivation
       traceArchive: new Map(),  // 近期被回收但仍可能被上游边引用的最小溯源缓存（有界）
       pushedCooldown: new Map(), // nodeKey / ptrKey -> lastPushedTurn
+      ignoreStreaks: new Map(), // nodeKey -> 连续无视轮数
+      dampedNodes: new Map(),   // nodeKey -> 软阻尼系数 (0.15 ~ 1.0)
       windowState: 'observing', // 'observing' | 'loaded' | 'held' | 'updated' | 'unloaded'
       activeChain: null,        // 当前装载到该会话的最强动态推理链（同话题无进展时静默驻留）
       lastUnloadedChain: null,  // 最近一次因话题切换被卸载的链条摘要
@@ -524,6 +560,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       ...chain,
       reasoningTrace: Array.isArray(chain.reasoningTrace) ? chain.reasoningTrace.map((s) => ({ ...s })) : [],
       sourceTerms: Array.isArray(chain.sourceTerms) ? chain.sourceTerms.slice() : [],
+      viaEdges: Array.isArray(chain.viaEdges) ? chain.viaEdges.slice() : [],
     };
   }
 
@@ -539,6 +576,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     session.traceArchive.set(key, {
       sid: act.sid,
       nodeId: act.nodeId,
+      session: act.session,
       ptr: act.ptr,
       traces: Array.isArray(act.traces) ? act.traces.slice(-6) : [],
     });
@@ -550,9 +588,11 @@ export function createEchoGraphHmmTracker(opts = {}) {
   }
 
   function formatCandidate(act, session, nowMs) {
+    const damping = Number.isFinite(act.damping) ? Math.max(0.15, Math.min(1.0, act.damping)) : 1.0;
     const baseScore = GRAPH_WEIGHTS.time * timeScore(act.tMs, nowMs, cfg.halfLifeDays)
       + GRAPH_WEIGHTS.calls * callScore(act.calls);
-    const totalScore = Math.min(cfg.maxWeight + 0.4, act.ephemeralWeight + baseScore * 0.25);
+    const effectiveEphemeralWeight = round6(act.ephemeralWeight * damping);
+    const totalScore = Math.min(cfg.maxWeight + 0.4, effectiveEphemeralWeight + baseScore * 0.25 * damping);
     const lastKeyPush = session.pushedCooldown.get(act.key);
     const lastPtrPush = session.pushedCooldown.get('ptr:' + act.ptr);
     const cooledByKey = lastKeyPush !== undefined && (session.turn - lastKeyPush) < cfg.cooldownTurns;
@@ -566,6 +606,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
       ptr: act.ptr,
       kind: act.kind,
       ephemeralWeight: round6(act.ephemeralWeight),
+      effectiveWeight: effectiveEphemeralWeight,
+      damping: round4(damping),
       baseScore: round6(baseScore),
       totalScore: round6(totalScore),
       turnsAccumulated: act.turnsAccumulated,
@@ -579,11 +621,14 @@ export function createEchoGraphHmmTracker(opts = {}) {
     const rawTrace = buildReasoningTrace(session, cand.key, null, cfg.maxTraceEntries);
     const snippetTargets = [{ sid: cand.sid, nodeId: cand.nodeId }];
     for (const step of rawTrace) {
-      const stepAct = session.weights.get(nodeKeyOf(cand.sid, step.nodeId)) || session.traceArchive.get(nodeKeyOf(cand.sid, step.nodeId));
-      snippetTargets.push({ sid: stepAct ? stepAct.sid : cand.sid, nodeId: step.nodeId });
+      const stepSid = step.sid || cand.sid;
+      snippetTargets.push({ sid: stepSid, nodeId: step.nodeId });
     }
     const snippetsMap = fetchSnippetsForNodes(metaDb, snippetTargets, cfg.snippetMaxChars);
     const reasoningTrace = buildReasoningTrace(session, cand.key, snippetsMap, cfg.maxTraceEntries);
+    const crossSession = reasoningTrace.some((s) => s.crossSession === true);
+    const crossPlatform = reasoningTrace.some((s) => s.crossPlatform === true);
+    const viaEdges = Array.from(new Set(reasoningTrace.map((s) => s.viaEdge).filter(Boolean)));
     return {
       chainId,
       stageVersion,
@@ -595,9 +640,14 @@ export function createEchoGraphHmmTracker(opts = {}) {
       ptr: cand.ptr,
       kind: cand.kind,
       ephemeralWeight: cand.ephemeralWeight,
+      effectiveWeight: cand.effectiveWeight,
+      damping: cand.damping,
       baseScore: cand.baseScore,
       totalScore: cand.totalScore,
       turnsAccumulated: cand.turnsAccumulated,
+      crossSession,
+      crossPlatform,
+      viaEdges,
       snippet: snippetsMap.get(cand.key) || null,
       reasoningTrace,
       pushedAt: new Date(tsNow).toISOString(),
@@ -681,6 +731,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
     }
 
     if (graphDb && graphHealth.schemaReady && seedsBySid.size > 0) {
+      // 按目标 sid 分组收集第 2 跳前沿，支持任意跨平台 2 跳扩散（例如 DSH -> mo -> Antigravity）
+      const hop2FrontierBySid = new Map(); // frontierSid -> Map<frontierNodeId, strongestStep>
+
       for (const [sid, sHits] of seedsBySid) {
         const seedNodeIds = sHits.map((h) => h.nodeId);
         const seedHitByNid = new Map(sHits.map((h) => [h.nodeId, h]));
@@ -695,69 +748,96 @@ export function createEchoGraphHmmTracker(opts = {}) {
           edges1 = [];
         }
 
-        const hop2Frontier = new Map(); // dstNid -> strongest parent step
         for (const e of edges1) {
           const src = String(e.src);
-          const dst = String(e.dst);
-          if (!dst || dst === src) continue;
           const parentSeed = seedHitByNid.get(src);
           if (!parentSeed) continue;
+          const target = decodeEdgeTarget(sid, e.dst);
+          if (!target.nodeId) continue;
+          const dstSid = target.sid;
+          const dst = target.nodeId;
+          if (dstSid === sid && dst === src) continue;
+
           const ew = clampEdgeWeight(e.weight);
+          const viaKind = String(e.kind || 'adjacent');
+          const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
           const seedTermsArr = Array.from(parentSeed.terms);
           const seedDelta = cfg.seedBoost * (1 + 0.15 * Math.min(2, seedTermsArr.length - 1));
-          const rawDelta = cfg.hopDecay * ew * seedDelta;
-          const dstKey = nodeKeyOf(sid, dst);
+          const rawDelta = cfg.hopDecay * ew * kindMul * seedDelta;
+          if (rawDelta < 0.005) continue;
+
+          const dstKey = nodeKeyOf(dstSid, dst);
           hop1Targets.add(dstKey);
-          registerTouched(sid, dst);
+          registerTouched(dstSid, dst);
           const step = {
             hop: 1,
-            sid,
+            fromSid: sid,
+            sid: dstSid,
             fromKey: parentSeed.key,
             fromNodeId: src,
             toKey: dstKey,
             toNodeId: dst,
-            viaKind: String(e.kind || 'adjacent'),
+            viaKind,
+            crossPlatform: Boolean(target.crossPlatform || dstSid !== sid),
             edgeWeight: ew,
             rawDelta,
             terms: seedTermsArr,
           };
           hop1Steps.push(step);
-          const prevF = hop2Frontier.get(dst);
-          if (!prevF || prevF.rawDelta < rawDelta) hop2Frontier.set(dst, step);
-        }
 
-        // 第 2 跳扩散（受 maxHops 与前沿节点数上限保护）
-        if (cfg.maxHops >= 2 && hop2Frontier.size > 0) {
-          const frontierIds = Array.from(hop2Frontier.keys()).slice(0, 60);
+          if (!hop2FrontierBySid.has(dstSid)) hop2FrontierBySid.set(dstSid, new Map());
+          const fMap = hop2FrontierBySid.get(dstSid);
+          const prevF = fMap.get(dst);
+          if (!prevF || prevF.rawDelta < rawDelta) fMap.set(dst, step);
+        }
+      }
+
+      // 第 2 跳扩散（跨平台前沿各自走 (sid, src) 索引，受 maxHops 与前沿上限保护）
+      if (cfg.maxHops >= 2 && hop2FrontierBySid.size > 0) {
+        for (const [frontierSid, fMap] of hop2FrontierBySid) {
+          const frontierIds = Array.from(fMap.entries())
+            .sort((a, b) => b[1].rawDelta - a[1].rawDelta)
+            .slice(0, 60)
+            .map(([nid]) => nid);
+          if (frontierIds.length === 0) continue;
           const ph2 = frontierIds.map(() => '?').join(',');
           let edges2 = [];
           try {
             const stmt2 = graphDb.prepare(
               'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph2 + ') LIMIT ?'
             );
-            edges2 = stmt2.all.apply(stmt2, [sid].concat(frontierIds, [cfg.hopLimit]));
+            edges2 = stmt2.all.apply(stmt2, [frontierSid].concat(frontierIds, [cfg.hopLimit]));
           } catch {
             edges2 = [];
           }
           for (const e of edges2) {
             const src = String(e.src);
-            const dst = String(e.dst);
-            if (!dst || dst === src) continue;
-            const parentStep = hop2Frontier.get(src);
-            if (!parentStep || dst === parentStep.fromNodeId) continue;
+            const parentStep = fMap.get(src);
+            if (!parentStep) continue;
+            const target = decodeEdgeTarget(frontierSid, e.dst);
+            if (!target.nodeId) continue;
+            const dstSid = target.sid;
+            const dst = target.nodeId;
+            const dstKey = nodeKeyOf(dstSid, dst);
+            if (dstKey === parentStep.toKey || dstKey === parentStep.fromKey) continue;
+
             const ew = clampEdgeWeight(e.weight);
-            const rawDelta = cfg.hopDecay * ew * parentStep.rawDelta;
-            if (rawDelta < 0.01) continue;
-            const dstKey = nodeKeyOf(sid, dst);
-            registerTouched(sid, dst);
+            const viaKind = String(e.kind || 'adjacent');
+            const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
+            const rawDelta = cfg.hopDecay * ew * kindMul * parentStep.rawDelta;
+            if (rawDelta < 0.008) continue;
+
+            registerTouched(dstSid, dst);
             hop2Steps.push({
               hop: 2,
-              sid,
+              fromSid: frontierSid,
+              sid: dstSid,
               fromKey: parentStep.toKey,
               fromNodeId: src,
               toKey: dstKey,
               toNodeId: dst,
-              viaKind: String(e.kind || 'adjacent'),
+              viaKind,
+              crossPlatform: Boolean(target.crossPlatform || dstSid !== frontierSid || parentStep.crossPlatform),
               edgeWeight: ew,
               rawDelta,
               terms: parentStep.terms,
@@ -893,15 +973,32 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
     }
 
+    // 批量只读读取持久化软阻尼（兼容无 gdamp 表的旧库，绝不写库）
+    const touchedPairsForDamp = [];
+    for (const [sid, nidSet] of allTouchedBySid) {
+      for (const nid of nidSet) touchedPairsForDamp.push({ sid, nodeId: nid });
+    }
+    const persistedDampMap = graphDb && graphHealth.schemaReady
+      ? readGraphDampingMap(graphDb, touchedPairsForDamp)
+      : new Map();
+
+    const resolveNodeDamping = (key) => {
+      const memD = session.dampedNodes.has(key) ? session.dampedNodes.get(key) : 1.0;
+      const dbRec = persistedDampMap.get(key);
+      const dbD = dbRec ? dbRec.damping : 1.0;
+      return Math.min(memD, dbD);
+    };
+
     const ensureNodeActivation = (sid, nodeId, fallbackHit) => {
       const key = nodeKeyOf(sid, nodeId);
       let act = session.weights.get(key);
       const m = nodeMeta.get(key);
       const ns = nsMap.get(sid) || 'log';
+      const curDamp = resolveNodeDamping(key);
       if (!act) {
-        const sessName = m ? m.session : (fallbackHit ? fallbackHit.session : '');
-        const seqNum = m ? m.seq : (fallbackHit ? fallbackHit.seq : 0);
-        const kind = m ? m.kind : (nodeId.startsWith('s:') ? 'summary' : 'word');
+        const sessName = m ? m.session : (fallbackHit ? fallbackHit.session : (nodeId.startsWith('mo:') ? 'mo_ledger' : ''));
+        const seqNum = m ? m.seq : (fallbackHit ? fallbackHit.seq : (nodeId.startsWith('mo:') ? Number(nodeId.slice(3)) || 0 : 0));
+        const kind = m ? m.kind : (nodeId.startsWith('mo:') ? 'mo' : (nodeId.startsWith('s:') ? 'summary' : 'word'));
         act = {
           key,
           sid,
@@ -913,6 +1010,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           ptr: makePtrFor(ns, nodeId, sessName, seqNum),
           tMs: m ? m.tMs : 0,
           calls: m ? m.calls : 0,
+          damping: curDamp,
           ephemeralWeight: 0,
           turnsAccumulated: 0,
           lastActivatedTurn: 0,
@@ -920,10 +1018,13 @@ export function createEchoGraphHmmTracker(opts = {}) {
           traces: [],
         };
         session.weights.set(key, act);
-      } else if (m) {
-        // 同步最新 calls / tMs（例如上次采纳后 calls 已更新）
-        act.calls = m.calls;
-        if (m.tMs) act.tMs = m.tMs;
+      } else {
+        if (m) {
+          // 同步最新 calls / tMs（例如上次采纳后 calls 已更新）
+          act.calls = m.calls;
+          if (m.tMs) act.tMs = m.tMs;
+        }
+        act.damping = curDamp;
       }
       return act;
     };
@@ -951,17 +1052,20 @@ export function createEchoGraphHmmTracker(opts = {}) {
         nodeId: act.nodeId,
         ptr: act.ptr,
         kind: 'seed',
+        fromSid: null,
         fromKey: null,
         fromNodeId: null,
         fromPtr: null,
         viaEdge: null,
+        crossSession: false,
+        crossPlatform: false,
         edgeWeight: 1.0,
         delta: round4(delta),
         terms: matchedTerms,
       });
     }
 
-    // 7. 合并 1–2 跳扩散权重（共享同一单轮预算，同一 (from, to) 不跨跳重复计分，并精确记录溯源边）
+    // 7. 合并 1–2 跳扩散权重（共享同一单轮预算，同一 (from, to) 不跨跳重复计分，并精确记录跨会话/跨平台溯源边）
     const allSpreadSteps = hop1Steps.concat(hop2Steps);
     if (allSpreadSteps.length > 0) {
       const byTarget = new Map();
@@ -981,7 +1085,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
 
         for (const st of list) {
           if (acceptedEdges >= 3 || budgetLeft <= 0.005) break;
-          const pairSig = st.fromNodeId + '\u0000' + st.viaKind;
+          const pairSig = st.fromKey + '\u0000' + st.viaKind;
           if (seenFromThisTurn.has(pairSig)) continue;
           seenFromThisTurn.add(pairSig);
 
@@ -993,17 +1097,34 @@ export function createEchoGraphHmmTracker(opts = {}) {
           acceptedEdges += 1;
 
           const fromAct = session.weights.get(st.fromKey) || session.traceArchive.get(st.fromKey);
-          const fromPtr = fromAct ? fromAct.ptr : makePtrFor(nsMap.get(st.sid) || 'log', st.fromNodeId, '', 0);
+          const fromMeta = nodeMeta.get(st.fromKey);
+          const fromSid = st.fromSid || (fromAct ? fromAct.sid : st.sid);
+          const fromSession = (fromAct && fromAct.session) || (fromMeta && fromMeta.session) || '';
+          const fromPtr = fromAct
+            ? fromAct.ptr
+            : makePtrFor(nsMap.get(fromSid) || 'log', st.fromNodeId, fromSession, fromMeta ? fromMeta.seq : 0);
+          const isCrossPlatform = Boolean(st.crossPlatform || (fromSid && fromSid !== act.sid));
+          const isCrossSession = Boolean(
+            isCrossPlatform
+            || (fromSession && act.session && fromSession !== act.session)
+            || st.viaKind === 'mo_anchor'
+            || st.viaKind === 'semantic_bridge'
+            || st.viaKind === 'co_entity'
+          );
+
           appendTrace(act, {
             turn,
             hop: st.hop,
             nodeId: act.nodeId,
             ptr: act.ptr,
             kind: st.hop === 1 ? 'spread-1hop' : 'spread-2hop',
+            fromSid,
             fromKey: st.fromKey,
             fromNodeId: st.fromNodeId,
             fromPtr,
             viaEdge: st.viaKind,
+            crossSession: isCrossSession,
+            crossPlatform: isCrossPlatform,
             edgeWeight: st.edgeWeight,
             delta: round4(applied),
             terms: st.terms,
@@ -1036,13 +1157,13 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
     }
 
-    // 9. 计算候选热度榜与严格 Top-1 主动推送判决
+    // 9. 计算候选热度榜与严格 Top-1 主动推送判决（软阻尼降低优先级但永不删节点）
     const ranked = Array.from(session.weights.values())
       .filter((act) => !act.shiftedOut)
       .map((act) => formatCandidate(act, session, tsNow))
       .sort((a, b) => {
         if (b.totalScore !== a.totalScore) return b.totalScore - a.totalScore;
-        if (b.ephemeralWeight !== a.ephemeralWeight) return b.ephemeralWeight - a.ephemeralWeight;
+        if (b.effectiveWeight !== a.effectiveWeight) return b.effectiveWeight - a.effectiveWeight;
         if (b.turnsAccumulated !== a.turnsAccumulated) return b.turnsAccumulated - a.turnsAccumulated;
         return a.nodeId.localeCompare(b.nodeId);
       });
@@ -1055,6 +1176,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
       ptr: c.ptr,
       kind: c.kind,
       ephemeralWeight: c.ephemeralWeight,
+      effectiveWeight: c.effectiveWeight,
+      damping: c.damping,
       baseScore: c.baseScore,
       totalScore: c.totalScore,
       turnsAccumulated: c.turnsAccumulated,
@@ -1095,13 +1218,19 @@ export function createEchoGraphHmmTracker(opts = {}) {
         primarySid: cand.sid,
         primarySession: cand.session,
         primarySeq: cand.seq,
-        loadedWeight: cand.ephemeralWeight,
-        currentWeight: cand.ephemeralWeight,
+        loadedWeight: cand.effectiveWeight,
+        currentWeight: cand.effectiveWeight,
+        damping: cand.damping,
         totalScore: cand.totalScore,
         turnsAccumulated: cand.turnsAccumulated,
+        crossSession: p.crossSession,
+        crossPlatform: p.crossPlatform,
+        viaEdges: p.viaEdges,
         loadedAtTurn: prevLoadedAtTurn,
         lastUpdatedTurn: turn,
         turnsHeld: 0,
+        ignoredStreak: session.ignoreStreaks.get(cand.key) || 0,
+        adoptedCount: 0,
         snippet: p.snippet,
         reasoningTrace: p.reasoningTrace,
         sourceTerms: sourceTermsList,
@@ -1113,7 +1242,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
 
     if (!session.activeChain) {
-      const best = ranked.find((c) => c.ephemeralWeight >= cfg.pushThreshold && c.turnsAccumulated >= cfg.minTurnsForPush && !c.cooledDown) || null;
+      const best = ranked.find((c) => c.effectiveWeight >= cfg.pushThreshold && c.turnsAccumulated >= cfg.minTurnsForPush && !c.cooledDown) || null;
       if (best) {
         chainAction = 'loaded';
         shouldDeliver = true;
@@ -1133,15 +1262,15 @@ export function createEchoGraphHmmTracker(opts = {}) {
       const curKey = nodeKeyOf(curChain.primarySid, curChain.primaryNodeId);
       const curCand = ranked.find((c) => c.key === curKey) || null;
       const curWeight = curCand
-        ? curCand.ephemeralWeight
-        : round6((session.weights.get(curKey) && session.weights.get(curKey).ephemeralWeight) || 0);
+        ? curCand.effectiveWeight
+        : round6((session.weights.get(curKey) && session.weights.get(curKey).ephemeralWeight * (session.weights.get(curKey).damping ?? 1.0)) || 0);
       const curTotalScore = curCand ? curCand.totalScore : curWeight;
       curChain.currentWeight = curWeight;
       const weightDelta = round6(curWeight - curChain.loadedWeight);
 
       const altBest = ranked.find((c) => (
         c.ptr !== curChain.primaryPtr
-        && c.ephemeralWeight >= cfg.pushThreshold
+        && c.effectiveWeight >= cfg.pushThreshold
         && c.turnsAccumulated >= cfg.minTurnsForPush
         && !c.cooledDown
       )) || null;
@@ -1419,8 +1548,24 @@ export function createEchoGraphHmmTracker(opts = {}) {
           h.acknowledgedAt = nowIso;
         }
       }
-      const act = s.weights.get(nodeKeyOf(resolvedSid, resolvedNodeId));
-      if (act && ackRes.updated > 0) act.calls += 1;
+      const nk = nodeKeyOf(resolvedSid, resolvedNodeId);
+      const act = s.weights.get(nk);
+      if (act && ackRes.updated > 0) {
+        act.calls += 1;
+        act.damping = 1.0;
+      }
+      s.ignoreStreaks.delete(nk);
+      s.dampedNodes.delete(nk);
+      if (graphDb && ackRes.updated > 0) {
+        try {
+          const dampRes = recordGraphNoiseDamping(graphDb, { sid: resolvedSid, nodeId: resolvedNodeId, reset: true });
+          if (dampRes && dampRes.ok === false && !ackRes.dampingResetWarning) {
+            ackRes.dampingResetWarning = dampRes.error || dampRes.code || 'damping_reset_failed';
+          }
+        } catch (err) {
+          ackRes.dampingResetWarning = String((err && err.message) || err);
+        }
+      }
     }
 
     return {
@@ -1433,6 +1578,244 @@ export function createEchoGraphHmmTracker(opts = {}) {
       ptr: resolvedPtr || null,
       sessionId: s ? s.sessionId : (sessionId || null),
       ...(ackRes.error ? { error: ackRes.error } : {}),
+      ...(ackRes.dampingResetWarning ? { dampingResetWarning: ackRes.dampingResetWarning } : {}),
+    };
+  }
+
+  /**
+   * 隐式采纳与降噪闭环：
+   *   - 当助手回复显式引用了当前 activeChain 的 primaryPtr / primarySession 或高重叠关键工程实体时，
+   *     自动触发正反馈采纳（gn.calls + 1 并强化推理链边权，且解除任何软阻尼）；
+   *   - 若某链连续 3 轮被推后完全无视，则记入软阻尼（写入 gdamp 表，永不删除原文或节点，仅降触发优先级）。
+   */
+  function evaluateImplicitAdoption({
+    sessionId,
+    assistantText,
+    graphDb = null,
+    readonly = false,
+    edgeReinforceDelta = 0.05,
+    ignoreThreshold = 3,
+    nowMs = Date.now(),
+  } = {}) {
+    const id = String(sessionId == null ? '' : sessionId).trim() || 'default';
+    const session = sessions.get(id);
+    if (!session || !session.activeChain) {
+      return {
+        ok: true,
+        evaluated: false,
+        sessionId: id,
+        outcome: 'no-active-chain',
+        adopted: false,
+        damped: false,
+        ignoredStreak: 0,
+        damping: 1.0,
+      };
+    }
+
+    const chain = session.activeChain;
+    const nodeKey = nodeKeyOf(chain.primarySid, chain.primaryNodeId);
+    const reply = String(assistantText == null ? '' : assistantText).trim();
+    const threshold = Number.isFinite(Number(ignoreThreshold)) && Number(ignoreThreshold) >= 1
+      ? Math.floor(Number(ignoreThreshold))
+      : 3;
+
+    // 1. 收集当前 activeChain 的可核验信号
+    let matchedReason = null;
+    const matchedSignals = [];
+
+    if (reply) {
+      // 信号 A：显式引用 primaryPtr 或 primaryNodeId
+      if (chain.primaryPtr && reply.includes(chain.primaryPtr)) {
+        matchedReason = 'primary-ptr';
+        matchedSignals.push(chain.primaryPtr);
+      } else if (chain.primaryNodeId && chain.primaryNodeId.length >= 4 && reply.includes(chain.primaryNodeId)) {
+        matchedReason = 'primary-ptr';
+        matchedSignals.push(chain.primaryNodeId);
+      }
+
+      // 信号 B：显式引用来源会话名 primarySession（排除通用名 mo_ledger）
+      if (!matchedReason && chain.primarySession && chain.primarySession !== 'mo_ledger' && chain.primarySession.length >= 4) {
+        if (reply.includes(chain.primarySession)) {
+          matchedReason = 'primary-session';
+          matchedSignals.push(chain.primarySession);
+        }
+      }
+
+      // 信号 C：高重叠关键工程实体 / 高区分度主题词
+      if (!matchedReason) {
+        const chainTexts = [String(chain.snippet || '')];
+        if (Array.isArray(chain.reasoningTrace)) {
+          for (const st of chain.reasoningTrace) {
+            if (st && st.snippet) chainTexts.push(String(st.snippet));
+          }
+        }
+        const chainCorpus = chainTexts.join('\n');
+        const chainEntities = new Set(extractStrongEntities(chainCorpus, { maxEntities: 24 }));
+        const replyEntities = extractStrongEntities(reply, { maxEntities: 24 });
+        const sharedEntities = replyEntities.filter((e) => chainEntities.has(e));
+
+        if (
+          sharedEntities.length >= 2
+          || (sharedEntities.length === 1 && chainEntities.size > 0 && chainEntities.size <= 2)
+        ) {
+          matchedReason = 'entity-overlap';
+          matchedSignals.push(...sharedEntities.slice(0, 6));
+        } else {
+          // 中文场景降级到高区分度主题词高重叠检测
+          const chainTermSet = new Set([
+            ...extractTopicTerms(chainCorpus, { maxTerms: 24 }),
+            ...(Array.isArray(chain.sourceTerms) ? chain.sourceTerms : []),
+          ]);
+          const replyTerms = extractTopicTerms(reply, { maxTerms: 32 });
+          const sim = computeTopicSimilarity(replyTerms, chainTermSet);
+          if (sim.sharedTerms.length >= 3 && sim.overlap >= 0.35) {
+            matchedReason = 'entity-overlap';
+            matchedSignals.push(...sim.sharedTerms.slice(0, 6));
+          }
+        }
+      }
+    }
+
+    // 2. 命中隐式采纳 → 正反馈（calls + 1 + 强化推理链边权 + 解除软阻尼）
+    if (matchedReason) {
+      session.ignoreStreaks.set(nodeKey, 0);
+      session.dampedNodes.delete(nodeKey);
+      chain.ignoredStreak = 0;
+      chain.adoptedCount = (chain.adoptedCount || 0) + 1;
+      chain.damping = 1.0;
+      session.totalAcks += 1;
+
+      const act = session.weights.get(nodeKey);
+      if (act) {
+        act.calls += 1;
+        act.damping = 1.0;
+      }
+
+      let callsUpdated = 0;
+      let edgesReinforced = 0;
+      let persistCode = null;
+      if (!readonly && graphDb) {
+        const ackRes = ackGraphCalls(graphDb, chain.primarySid, [chain.primaryNodeId]);
+        if (ackRes.ok) callsUpdated = ackRes.updated;
+        else persistCode = ackRes.code || 'GRAPH_ACK_FAILED';
+
+        const traceEdges = [];
+        if (Array.isArray(chain.reasoningTrace)) {
+          for (const st of chain.reasoningTrace) {
+            if (!st || !st.fromNodeId || !st.viaEdge) continue;
+            traceEdges.push({
+              srcSid: st.fromSid || st.sid || chain.primarySid,
+              srcNodeId: st.fromNodeId,
+              dstSid: st.sid || chain.primarySid,
+              dstNodeId: st.nodeId,
+              kind: st.viaEdge,
+            });
+          }
+        }
+        if (traceEdges.length > 0) {
+          const rf = reinforceGraphEdges(graphDb, traceEdges, { delta: edgeReinforceDelta, maxWeight: 1.0 });
+          if (rf.ok) edgesReinforced = rf.updated;
+        }
+        try {
+          recordGraphNoiseDamping(graphDb, {
+            sid: chain.primarySid,
+            nodeId: chain.primaryNodeId,
+            reset: true,
+            nowMs,
+          });
+        } catch {}
+      }
+
+      const nowIso = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now()).toISOString();
+      for (const h of session.pushHistory) {
+        if (h.chainId === chain.chainId || (h.sid === chain.primarySid && h.nodeId === chain.primaryNodeId)) {
+          h.acknowledged = true;
+          h.acknowledgedAt = nowIso;
+          h.implicitAdoption = matchedReason;
+        }
+      }
+
+      return {
+        ok: true,
+        evaluated: true,
+        sessionId: id,
+        outcome: 'adopted',
+        adopted: true,
+        damped: false,
+        reason: matchedReason,
+        matchedSignals,
+        callsUpdated,
+        edgesReinforced,
+        ...(persistCode ? { persistCode } : {}),
+        ignoredStreak: 0,
+        damping: 1.0,
+        chainId: chain.chainId,
+        primaryPtr: chain.primaryPtr,
+        sid: chain.primarySid,
+        nodeId: chain.primaryNodeId,
+      };
+    }
+
+    // 3. 完全无视 → 累计无视计数，连续 >= 3 轮触发软阻尼（永不删原文，仅降触发优先级）
+    const nextStreak = (session.ignoreStreaks.get(nodeKey) || 0) + 1;
+    session.ignoreStreaks.set(nodeKey, nextStreak);
+    chain.ignoredStreak = nextStreak;
+
+    if (nextStreak >= threshold) {
+      const prevDamp = session.dampedNodes.get(nodeKey) ?? 1.0;
+      const nextDamp = prevDamp >= 0.99 ? 0.55 : Math.max(0.25, round4(prevDamp * 0.8));
+      session.dampedNodes.set(nodeKey, nextDamp);
+      chain.damping = nextDamp;
+
+      const act = session.weights.get(nodeKey);
+      if (act) act.damping = nextDamp;
+
+      let persistedDamping = false;
+      let persistCode = null;
+      if (!readonly && graphDb) {
+        const dr = recordGraphNoiseDamping(graphDb, {
+          sid: chain.primarySid,
+          nodeId: chain.primaryNodeId,
+          ignoreStreak: nextStreak,
+          damping: nextDamp,
+          nowMs,
+        });
+        persistedDamping = Boolean(dr && dr.ok);
+        if (!persistedDamping && dr) persistCode = dr.code || null;
+      }
+
+      return {
+        ok: true,
+        evaluated: true,
+        sessionId: id,
+        outcome: 'damped',
+        adopted: false,
+        damped: true,
+        ignoredStreak: nextStreak,
+        damping: nextDamp,
+        persistedDamping,
+        ...(persistCode ? { persistCode } : {}),
+        chainId: chain.chainId,
+        primaryPtr: chain.primaryPtr,
+        sid: chain.primarySid,
+        nodeId: chain.primaryNodeId,
+      };
+    }
+
+    const curDamp = session.dampedNodes.get(nodeKey) ?? 1.0;
+    return {
+      ok: true,
+      evaluated: true,
+      sessionId: id,
+      outcome: 'ignored',
+      adopted: false,
+      damped: false,
+      ignoredStreak: nextStreak,
+      damping: curDamp,
+      chainId: chain.chainId,
+      primaryPtr: chain.primaryPtr,
+      sid: chain.primarySid,
+      nodeId: chain.primaryNodeId,
     };
   }
 
@@ -1482,6 +1865,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     getEphemeralWeightsMap,
     listSessions,
     acknowledgePush,
+    evaluateImplicitAdoption,
     resetSession,
     pruneIdleSessions,
   };

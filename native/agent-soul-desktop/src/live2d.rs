@@ -1,7 +1,7 @@
-use crate::config::{discover_assets, AssetManifest};
+use crate::config::{discover_assets, resolve_code_dir, AssetManifest};
 use crate::galaxy::GalaxyDimension;
 use crate::models::{AvatarInfo, AvatarsListResponse};
-use crate::theme::palette;
+use crate::theme::{active_palette, active_theme, palette, ThemeId, ThemePalette};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Painter, Pos2, Rect, Sense,
@@ -9,7 +9,7 @@ use egui::{
 };
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 形象条目类型别名（直接对齐 `models::AvatarInfo`）
 #[allow(dead_code)]
@@ -62,6 +62,28 @@ impl Live2DAction {
         }
     }
 
+    pub fn themed_aura_color(self, theme: ThemeId) -> Color32 {
+        match theme {
+            ThemeId::YanqingObsidian => self.aura_color(),
+            ThemeId::DeepSeekWhale => match self {
+                Self::Idle => Color32::from_rgb(0x3B, 0x82, 0xF6),
+                Self::Happy => Color32::from_rgb(0x38, 0xBD, 0xF8),
+                Self::Think => Color32::from_rgb(0x60, 0xA5, 0xFA),
+                Self::Focus => Color32::from_rgb(0x22, 0xD3, 0xEE),
+                Self::Butterfly => Color32::from_rgb(0xEA, 0xB3, 0x64),
+                Self::Alert => Color32::from_rgb(0xF5, 0xB8, 0x41),
+                Self::Sleepy => Color32::from_rgb(0x63, 0x8C, 0xDB),
+            },
+        }
+    }
+
+    pub fn label_for_theme(self, theme: ThemeId) -> &'static str {
+        match (theme, self) {
+            (ThemeId::DeepSeekWhale, Self::Butterfly) => "鲸跃",
+            _ => self.label_zh(),
+        }
+    }
+
     pub fn default_speech(self) -> &'static str {
         match self {
             Self::Idle => "月曜星辉已就位，随时听候调度。",
@@ -71,6 +93,21 @@ impl Live2DAction {
             Self::Butterfly => "蓝紫晶蝶起翼——跨平台联邦信使待命！",
             Self::Alert => "检测到异常波动，请留意体征与双核看护。",
             Self::Sleepy => "夜色静谧……进入轻度休眠巡航。",
+        }
+    }
+
+    pub fn speech_for_theme(self, theme: ThemeId) -> &'static str {
+        match theme {
+            ThemeId::YanqingObsidian => self.default_speech(),
+            ThemeId::DeepSeekWhale => match self {
+                Self::Idle => "深海极光水殿已点亮，大肥鱼随时待命！",
+                Self::Happy => "噗噜噗噜——今天也元气满满地一起探索吧！",
+                Self::Think => "唔……让我沿着深海星潮翻找一下记忆贝壳。",
+                Self::Focus => "进入深潜专注姿态，六层体征指标实时盯守中。",
+                Self::Butterfly => "小蓝鲸起跃啦——泡泡信使正穿过星潮传讯！",
+                Self::Alert => "捕捉到洋流异常波动，请留意体征与双核看护。",
+                Self::Sleepy => "海潮轻轻拍打……进入午夜深海巡航小憩。",
+            },
         }
     }
 }
@@ -332,11 +369,24 @@ impl SpringNode {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParticleKind {
     Heart,
     Stardust,
     Butterfly,
+    Bubble,
+    Whale,
+}
+
+/// HMM 主动记忆线索递送气泡载荷（在舞台角色旁可点击浮现）
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ProactiveMemoryCue {
+    pub title: String,
+    pub summary: String,
+    pub ptr: Option<String>,
+    pub shown_at: f32,
+    pub expire_at: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -371,7 +421,7 @@ struct StagePulseRing {
     color: Color32,
 }
 
-/// 纯逻辑 Live2D 物理/动作/编舞/粒子状态机（无 GPU 依赖，100% 兼容 --self-check 与全部单测）
+/// 纯逻辑 Live2D 物理/动作/编舞/双世界主题/生命感三件套状态机（无 GPU 依赖，100% 兼容 --self-check 与全部单测）
 #[derive(Debug, Clone)]
 pub struct Live2DState {
     pub action: Live2DAction,
@@ -397,7 +447,7 @@ pub struct Live2DState {
     pub pat_count: u32,
     pub butterfly_count: u32,
 
-    // 7 节点二级耦合阻尼弹簧物理引擎
+    // 7 节点二级耦合阻尼弹簧物理引擎 + 双世界扩展节点（鲸尾二次谐波摆动 & 呆毛弹性回弹）
     pub head_yaw: SpringNode,
     pub head_pitch: SpringNode,
     pub head_roll: SpringNode,
@@ -405,6 +455,27 @@ pub struct Live2DState {
     pub breath_depth: SpringNode,
     pub hair_lag: SpringNode,
     pub skirt_lag: SpringNode,
+    pub tail_sway: SpringNode,
+    pub ahoge_bounce: SpringNode,
+
+    // 双世界主题自动联动与 300ms 丝滑光学淡入过渡
+    pub active_theme: ThemeId,
+    pub prev_theme: ThemeId,
+    pub theme_transition: f32,
+
+    // 真实生命感三件套扩展：偶发连眨双眨 + 流式实时口型 + 光标空闲自然回正
+    blink_double_pending: bool,
+    blink_double_gap: f32,
+    pub streaming_speaking: bool,
+    pub streaming_energy: f32,
+    streaming_lip_phase: f32,
+    pointer_idle_sec: f32,
+    pointer_in_stage: bool,
+
+    // HMM 主动记忆线索递送气泡与点击回传
+    pub proactive_cue: Option<ProactiveMemoryCue>,
+    #[allow(dead_code)]
+    pub pending_clicked_cue: Option<ProactiveMemoryCue>,
 
     // 编舞与一镜到底联动状态
     choreo: Option<ActiveChoreography>,
@@ -430,24 +501,9 @@ pub struct Live2DState {
 
 impl Default for Live2DState {
     fn default() -> Self {
-        let mut orbiters = Vec::new();
-        for i in 0..8 {
-            let fi = i as f32;
-            orbiters.push(OrbitButterfly {
-                angle: (fi / 8.0) * TAU,
-                radius: 0.25 + (i % 4) as f32 * 0.058,
-                y_bias: -0.22 + (i % 4) as f32 * 0.13,
-                speed: 0.24 + (i % 3) as f32 * 0.09,
-                size: 5.8 + (i % 3) as f32 * 1.9,
-                flap_phase: fi * 1.37,
-                color: match i % 3 {
-                    0 => palette::ICE_BLUE,
-                    1 => palette::VIOLET,
-                    _ => palette::NEON_CYAN,
-                },
-            });
-        }
-        let base_aura = Live2DAction::Idle.aura_color();
+        let init_theme = ThemeId::YanqingObsidian;
+        let orbiters = build_theme_orbiters(init_theme);
+        let base_aura = Live2DAction::Idle.themed_aura_color(init_theme);
         Self {
             action: Live2DAction::Idle,
             prev_action: Live2DAction::Idle,
@@ -458,7 +514,7 @@ impl Default for Live2DState {
             target_look_x: 0.0,
             target_look_y: 0.0,
             blink_val: 0.0,
-            blink_timer: 2.4,
+            blink_timer: 3.1,
             blink_phase: 0.0,
             talk_until: 0.0,
             mouth_val: 0.0,
@@ -472,7 +528,7 @@ impl Default for Live2DState {
             pat_count: 0,
             butterfly_count: 0,
 
-            // 差异化刚度与阻尼，形成头部敏捷、发梢与裙摆飘逸滞后的真实二级物理层次
+            // 差异化刚度与阻尼，形成头部敏捷、发梢与裙摆飘逸滞后、鲸尾灵动摇曳与呆毛弹跳回弹的真实物理层次
             head_yaw: SpringNode::new(48.0, 9.8),
             head_pitch: SpringNode::new(46.0, 9.5),
             head_roll: SpringNode::new(36.0, 6.8),
@@ -480,6 +536,23 @@ impl Default for Live2DState {
             breath_depth: SpringNode::new(28.0, 7.6),
             hair_lag: SpringNode::new(19.0, 4.1),
             skirt_lag: SpringNode::new(15.0, 3.6),
+            tail_sway: SpringNode::new(16.0, 3.2),
+            ahoge_bounce: SpringNode::new(52.0, 4.2),
+
+            active_theme: init_theme,
+            prev_theme: init_theme,
+            theme_transition: 1.0,
+
+            blink_double_pending: false,
+            blink_double_gap: 0.0,
+            streaming_speaking: false,
+            streaming_energy: 0.0,
+            streaming_lip_phase: 0.0,
+            pointer_idle_sec: 0.0,
+            pointer_in_stage: false,
+
+            proactive_cue: None,
+            pending_clicked_cue: None,
 
             choreo: None,
             show_choreo_bar: true,
@@ -502,10 +575,203 @@ impl Default for Live2DState {
     }
 }
 
+fn build_theme_orbiters(theme: ThemeId) -> Vec<OrbitButterfly> {
+    let mut orbiters = Vec::with_capacity(8);
+    for i in 0..8 {
+        let fi = i as f32;
+        let color = match theme {
+            ThemeId::YanqingObsidian => match i % 3 {
+                0 => palette::ICE_BLUE,
+                1 => palette::VIOLET,
+                _ => palette::NEON_CYAN,
+            },
+            ThemeId::DeepSeekWhale => match i % 3 {
+                0 => Color32::from_rgb(0x3B, 0x82, 0xF6),
+                1 => Color32::from_rgb(0x38, 0xBD, 0xF8),
+                _ => Color32::from_rgb(0xEA, 0xB3, 0x64),
+            },
+        };
+        orbiters.push(OrbitButterfly {
+            angle: (fi / 8.0) * TAU,
+            radius: 0.25 + (i % 4) as f32 * 0.058,
+            y_bias: -0.22 + (i % 4) as f32 * 0.13,
+            speed: 0.24 + (i % 3) as f32 * 0.09,
+            size: 5.8 + (i % 3) as f32 * 1.9,
+            flap_phase: fi * 1.37,
+            color,
+        });
+    }
+    orbiters
+}
+
 impl Live2DState {
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 双世界主题同步（300ms 丝滑光学淡入过渡 + 换场粒子编舞 + 角色物理冲量）
+    #[allow(dead_code)]
+    pub fn sync_theme(&mut self, theme: ThemeId) {
+        if self.active_theme == theme {
+            return;
+        }
+        self.prev_theme = self.active_theme;
+        self.active_theme = theme;
+        self.theme_transition = 0.0;
+        self.active_avatar_id = theme.avatar_id().to_string();
+        self.orbiters = build_theme_orbiters(theme);
+
+        // 换场物理轻弹与脉冲环
+        let accent = self.action.themed_aura_color(theme);
+        self.bounce_vel += 1.05;
+        self.head_roll.impulse(if theme == ThemeId::DeepSeekWhale { 0.85 } else { -0.65 });
+        self.hair_lag.impulse(1.1);
+        self.skirt_lag.impulse(0.95);
+        self.tail_sway.impulse(if theme == ThemeId::DeepSeekWhale { 2.2 } else { 0.0 });
+        self.ahoge_bounce.impulse(if theme == ThemeId::DeepSeekWhale { 2.6 } else { 0.0 });
+        self.pulse_rings.push(StagePulseRing {
+            age: 0.0,
+            max_age: 1.25,
+            color: accent,
+        });
+
+        let origin = pos2(640.0, 360.0);
+        match theme {
+            ThemeId::YanqingObsidian => {
+                self.spawn_butterfly_burst(origin, 14);
+                self.spawn_stardust(origin, 10);
+                self.speak("墨曜蝶影已点亮——星盘与蓝紫晶蝶为你守候。", 3.8);
+            }
+            ThemeId::DeepSeekWhale => {
+                self.spawn_bubble_burst(origin, 18);
+                self.spawn_whale_leap(origin, 3);
+                self.speak("深海鲸歌已响起——大肥鱼带着晶莹气泡潜游登场！", 3.8);
+            }
+        }
+    }
+
+    /// 兼容旧接口：按形象 ID 切换状态（若是官方双主题形象自动同步对应世界主题）。
+    #[allow(dead_code)]
+    pub fn switch_avatar_by_id(&mut self, avatar_id: &str) {
+        let trimmed = avatar_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.active_avatar_id = trimmed.to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "yanqing-obsidian" {
+            self.sync_theme(ThemeId::YanqingObsidian);
+        } else if lower == "deepseek-whale" {
+            self.sync_theme(ThemeId::DeepSeekWhale);
+        } else {
+            self.action_blend = 0.0;
+            self.pulse_rings.push(StagePulseRing {
+                age: 0.0,
+                max_age: 1.05,
+                color: self.action.themed_aura_color(self.active_theme),
+            });
+        }
+    }
+
+    /// 流式说话实时口型驱动：按多频柔和语调包络驱动 `base.png <-> mouthOpen.png`，自然开合绝不机械抖动。
+    #[allow(dead_code)]
+    pub fn drive_streaming_lip_sync(&mut self, speaking: bool, energy: f32, dt: f32) {
+        let step_dt = dt.clamp(0.001, 0.05);
+        self.streaming_speaking = speaking;
+        if speaking {
+            let clean_energy = if energy.is_finite() {
+                if energy > 0.01 {
+                    energy.clamp(0.0, 1.0)
+                } else {
+                    0.62
+                }
+            } else {
+                0.62
+            };
+            let alpha = 1.0 - (-step_dt * 12.0).exp();
+            self.streaming_energy += (clean_energy - self.streaming_energy) * alpha;
+            self.streaming_lip_phase += step_dt;
+
+            // 多频自然音节包络（主语调 + 次共振峰 + 语流呼吸微顿）
+            let p = self.streaming_lip_phase;
+            let syllable = (p * 8.2).sin() * 0.5 + 0.5;
+            let overtone = (p * 13.7 + 0.9).sin() * 0.5 + 0.5;
+            let cadence = 0.35 + 0.65 * ((p * 2.55 + 0.4).sin() * 0.5 + 0.5).powf(0.65);
+            let target = (self.streaming_energy * cadence * (0.28 + 0.52 * syllable + 0.20 * overtone))
+                .clamp(0.06, 0.96);
+
+            let follow = 1.0 - (-step_dt * 16.5).exp();
+            self.mouth_val += (target - self.mouth_val) * follow;
+        } else {
+            let decay = 1.0 - (-step_dt * 13.5).exp();
+            self.streaming_energy += (0.0 - self.streaming_energy) * decay;
+            if self.elapsed >= self.talk_until {
+                self.mouth_val += (0.0 - self.mouth_val) * decay;
+                if self.mouth_val < 0.005 {
+                    self.mouth_val = 0.0;
+                }
+            }
+        }
+    }
+
+    /// HMM 主动记忆线索递送：Theme A 飞出蓝紫晶蝶群，Theme B 跃出晶莹小蓝鲸与气泡环，并在旁浮现可点击线索轻语气泡！
+    #[allow(dead_code)]
+    pub fn trigger_proactive_memory(
+        &mut self,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        ptr: Option<String>,
+    ) {
+        let title_str = title.into();
+        let summary_str = summary.into();
+        let cue = ProactiveMemoryCue {
+            title: title_str.clone(),
+            summary: summary_str,
+            ptr,
+            shown_at: self.elapsed,
+            expire_at: self.elapsed + 11.0,
+        };
+        self.proactive_cue = Some(cue);
+
+        let origin = pos2(640.0, 320.0);
+        self.bounce_vel += 0.92;
+        self.head_yaw.impulse(0.55);
+        self.head_roll.impulse(-0.42);
+        self.ahoge_bounce.impulse(1.9);
+        self.tail_sway.impulse(1.7);
+
+        match self.active_theme {
+            ThemeId::YanqingObsidian => {
+                self.butterfly_storm_until = self.elapsed + 4.6;
+                self.double_helix_until = self.elapsed + 4.4;
+                self.spawn_butterfly_burst(origin, 18);
+                self.spawn_stardust(origin, 10);
+                self.pulse_rings.push(StagePulseRing {
+                    age: 0.0,
+                    max_age: 1.35,
+                    color: palette::VIOLET,
+                });
+                self.speak(format!("晶蝶衔来了一条记忆线索：「{}」", truncate_l2d_label(&title_str, 18)), 4.2);
+            }
+            ThemeId::DeepSeekWhale => {
+                self.butterfly_storm_until = self.elapsed + 4.6;
+                self.spawn_whale_leap(origin, 4);
+                self.spawn_bubble_burst(origin, 22);
+                self.pulse_rings.push(StagePulseRing {
+                    age: 0.0,
+                    max_age: 1.35,
+                    color: Color32::from_rgb(0xEA, 0xB3, 0x64),
+                });
+                self.speak(format!("小蓝鲸托起了一枚记忆贝壳：「{}」", truncate_l2d_label(&title_str, 18)), 4.2);
+            }
+        }
+    }
+
+    /// 取出用户点击舞台线索轻语气泡的回执，供上层直达对应 ECHO 记忆原文。
+    #[allow(dead_code)]
+    pub fn take_clicked_proactive_cue(&mut self) -> Option<ProactiveMemoryCue> {
+        self.pending_clicked_cue.take()
     }
 
     /// 同步 `/api/avatars` 返回的可用形象列表与当前激活形象 ID。
@@ -538,7 +804,8 @@ impl Live2DState {
     pub fn set_action(&mut self, next: Live2DAction) {
         // 手动切动作时停止自动编舞，避免覆盖用户选择
         self.choreo = None;
-        self.apply_action_internal(next, Some(next.default_speech()), 3.4);
+        let line = next.speech_for_theme(self.active_theme);
+        self.apply_action_internal(next, Some(line), 3.4);
     }
 
     #[allow(dead_code)]
@@ -559,10 +826,12 @@ impl Live2DState {
             // 切换姿态瞬间给予柔和的物理微冲量与光波环
             self.bounce_vel += 0.55;
             self.head_roll.impulse(if next == Live2DAction::Think { -0.65 } else { 0.45 });
+            self.ahoge_bounce.impulse(if next == Live2DAction::Happy { 2.2 } else { 1.1 });
+            self.tail_sway.impulse(if next == Live2DAction::Happy { 1.8 } else { 0.9 });
             self.pulse_rings.push(StagePulseRing {
                 age: 0.0,
                 max_age: 1.05,
-                color: next.aura_color(),
+                color: next.themed_aura_color(self.active_theme),
             });
         }
         if next == Live2DAction::Butterfly {
@@ -582,8 +851,14 @@ impl Live2DState {
     }
 
     pub fn set_pointer_normalized(&mut self, nx: f32, ny: f32) {
-        self.target_look_x = nx.clamp(-1.0, 1.0);
-        self.target_look_y = ny.clamp(-1.0, 1.0);
+        let cl_x = nx.clamp(-1.0, 1.0);
+        let cl_y = ny.clamp(-1.0, 1.0);
+        if (cl_x - self.target_look_x).abs() > 0.002 || (cl_y - self.target_look_y).abs() > 0.002 {
+            self.pointer_idle_sec = 0.0;
+        }
+        self.target_look_x = cl_x;
+        self.target_look_y = cl_y;
+        self.pointer_in_stage = true;
     }
 
     /// 命中测试：把立绘归一化坐标 `(nx, ny)`（0..1）映射到交互热点。
@@ -591,8 +866,10 @@ impl Live2DState {
         if !(0.10..=0.90).contains(&nx) || !(0.02..=0.98).contains(&ny) {
             return None;
         }
-        // 左侧发饰区域（角色佩戴蓝紫晶蝶发饰的左鬓位置）
-        if (0.14..=0.43).contains(&nx) && (0.15..=0.34).contains(&ny) {
+        // 左右鬓发饰区域（同时兼容经典左鬓坐标与墨曜蝶影官方立绘右鬓蓝紫晶蝶发饰）
+        if ((0.14..=0.43).contains(&nx) && (0.15..=0.34).contains(&ny))
+            || ((0.56..=0.72).contains(&nx) && (0.06..=0.22).contains(&ny))
+        {
             return Some(HotspotZone::HairpinButterfly);
         }
         // 头部摸头区域
@@ -612,14 +889,26 @@ impl Live2DState {
                 self.head_roll.impulse(dir * 2.1);
                 self.head_pitch.impulse(0.95);
                 self.hair_lag.impulse(-dir * 1.6);
+                self.ahoge_bounce.impulse(dir * 3.4);
+                self.tail_sway.impulse(dir * 2.3);
                 self.blush_alpha = 1.0;
                 self.blink_phase = 0.001;
                 self.spawn_pat_particles(origin);
-                let lines = [
-                    "唔……突然摸头会有点害羞的啦。",
-                    "头顶信号良好，今天也要一起加油！",
-                    "星辉有点发烫呢……收到你的鼓励啦。",
-                ];
+                if self.active_theme == ThemeId::DeepSeekWhale {
+                    self.spawn_bubble_burst(origin, 8);
+                }
+                let lines = match self.active_theme {
+                    ThemeId::YanqingObsidian => [
+                        "唔……突然摸头会有点害羞的啦。",
+                        "头顶信号良好，今天也要一起加油！",
+                        "星辉有点发烫呢……收到你的鼓励啦。",
+                    ],
+                    ThemeId::DeepSeekWhale => [
+                        "呀！呆毛要弹起来啦，再摸就要冒泡泡了！",
+                        "噗噜噗噜——大肥鱼元气满格，继续一起潜航！",
+                        "鲸尾都要摇成小螺旋桨啦……谢谢你的鼓励！",
+                    ],
+                };
                 let idx = (self.pat_count as usize) % lines.len();
                 self.speak(lines[idx], 3.4);
                 // 连续摸头 2 次及以上自动衔接「摸头连击」多阶段编舞
@@ -636,16 +925,37 @@ impl Live2DState {
                 self.bounce_vel += 0.95;
                 self.head_yaw.impulse(-1.2);
                 self.hair_lag.impulse(1.8);
-                self.spawn_butterfly_burst(origin, 16);
-                self.set_action(Live2DAction::Butterfly);
-                self.speak("蓝紫晶蝶发饰共鸣中——双螺旋群蝶正环绕传讯！", 4.0);
+                self.ahoge_bounce.impulse(2.1);
+                self.tail_sway.impulse(2.4);
+                match self.active_theme {
+                    ThemeId::YanqingObsidian => {
+                        self.spawn_butterfly_burst(origin, 16);
+                        self.set_action(Live2DAction::Butterfly);
+                        self.speak("蓝紫晶蝶发饰共鸣中——双螺旋群蝶正环绕传讯！", 4.0);
+                    }
+                    ThemeId::DeepSeekWhale => {
+                        self.spawn_whale_leap(origin, 4);
+                        self.spawn_bubble_burst(origin, 18);
+                        self.set_action(Live2DAction::Butterfly);
+                        self.speak("鲸鳍耳饰共鸣——深海小蓝鲸与气泡环跃动传讯！", 4.0);
+                    }
+                }
             }
             HotspotZone::Body => {
                 self.bounce_vel += 0.72;
                 self.body_sway.impulse(if self.look_x >= 0.0 { 0.85 } else { -0.85 });
                 self.skirt_lag.impulse(1.1);
-                self.spawn_stardust(origin, 10);
-                self.speak("我在认真值守呢，点击底部姿态条或左下剧情连招即可编舞。", 3.2);
+                self.tail_sway.impulse(if self.look_x >= 0.0 { 1.6 } else { -1.6 });
+                match self.active_theme {
+                    ThemeId::YanqingObsidian => {
+                        self.spawn_stardust(origin, 10);
+                        self.speak("我在认真值守呢，点击底部姿态条或左下剧情连招即可编舞。", 3.2);
+                    }
+                    ThemeId::DeepSeekWhale => {
+                        self.spawn_bubble_burst(origin, 12);
+                        self.speak("鲸尾正在悠闲摇晃呢，点击底部姿态条或左下剧情连招即可互动！", 3.2);
+                    }
+                }
             }
         }
     }
@@ -679,20 +989,31 @@ impl Live2DState {
         self.bounce_vel += step.bounce_impulse;
         self.hair_lag.impulse(-step.yaw_impulse * 0.9);
         self.skirt_lag.impulse(step.roll_impulse * 0.7);
+        self.tail_sway.impulse(step.roll_impulse * 1.4);
+        self.ahoge_bounce.impulse(step.bounce_impulse * 2.0);
 
         match step.burst {
             ChoreoBurst::PulseRing => {
                 self.pulse_rings.push(StagePulseRing {
                     age: 0.0,
                     max_age: 1.2,
-                    color: step.action.aura_color(),
+                    color: step.action.themed_aura_color(self.active_theme),
                 });
-                self.spawn_stardust(origin, 8);
+                if self.active_theme == ThemeId::DeepSeekWhale {
+                    self.spawn_bubble_burst(origin, 10);
+                } else {
+                    self.spawn_stardust(origin, 8);
+                }
             }
             ChoreoBurst::DoubleHelix => {
                 self.butterfly_storm_until = self.elapsed + step.duration + 1.8;
                 self.double_helix_until = self.elapsed + step.duration + 2.0;
-                self.spawn_butterfly_burst(origin, 16);
+                if self.active_theme == ThemeId::DeepSeekWhale {
+                    self.spawn_whale_leap(origin, 4);
+                    self.spawn_bubble_burst(origin, 16);
+                } else {
+                    self.spawn_butterfly_burst(origin, 16);
+                }
             }
             ChoreoBurst::Hearts => {
                 self.blush_alpha = 1.0;
@@ -704,7 +1025,11 @@ impl Live2DState {
                 self.spawn_pat_particles(origin);
             }
             ChoreoBurst::Stardust => {
-                self.spawn_stardust(origin, 12);
+                if self.active_theme == ThemeId::DeepSeekWhale {
+                    self.spawn_bubble_burst(origin, 12);
+                } else {
+                    self.spawn_stardust(origin, 12);
+                }
             }
         }
     }
@@ -784,6 +1109,65 @@ impl Live2DState {
         }
     }
 
+    /// Theme B 专属：晶莹深海气泡爆发（带左上月白高光泡壁）
+    pub fn spawn_bubble_burst(&mut self, origin: Pos2, count: usize) {
+        for i in 0..count {
+            let spread = (self.next_rand() - 0.5) * 140.0;
+            let vx = (self.next_rand() - 0.5) * 46.0;
+            let vy = -(38.0 + self.next_rand() * 76.0);
+            let max_age = 1.9 + self.next_rand() * 1.5;
+            let size = 4.2 + self.next_rand() * 7.8;
+            let phase = self.next_rand() * TAU;
+            let y_off = (self.next_rand() - 0.5) * 42.0;
+            self.particles.push(StageParticle {
+                kind: ParticleKind::Bubble,
+                x: origin.x + spread,
+                y: origin.y + y_off,
+                vx,
+                vy,
+                age: 0.0,
+                max_age,
+                size,
+                phase,
+                color: match i % 3 {
+                    0 => Color32::from_rgb(0x38, 0xBD, 0xF8),
+                    1 => Color32::from_rgb(0x60, 0xA5, 0xFA),
+                    _ => Color32::from_rgb(0xBA, 0xE6, 0xFD),
+                },
+            });
+        }
+    }
+
+    /// Theme B 专属：矢量跃动小蓝鲸特效（弧线跃起 + 轻盈喷水花）
+    pub fn spawn_whale_leap(&mut self, origin: Pos2, count: usize) {
+        for i in 0..count {
+            let dir = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let vx = dir * (62.0 + self.next_rand() * 54.0);
+            let vy = -(68.0 + self.next_rand() * 44.0);
+            let max_age = 2.4 + self.next_rand() * 0.9;
+            let size = 12.0 + self.next_rand() * 6.0;
+            let phase = self.next_rand() * TAU;
+            let sx = origin.x + (self.next_rand() - 0.5) * 56.0;
+            let sy = origin.y + (self.next_rand() - 0.5) * 28.0;
+            self.particles.push(StageParticle {
+                kind: ParticleKind::Whale,
+                x: sx,
+                y: sy,
+                vx,
+                vy,
+                age: 0.0,
+                max_age,
+                size,
+                phase,
+                color: if i % 2 == 0 {
+                    Color32::from_rgb(0x3B, 0x82, 0xF6)
+                } else {
+                    Color32::from_rgb(0x38, 0xBD, 0xF8)
+                },
+            });
+        }
+    }
+
     fn spawn_stardust(&mut self, origin: Pos2, count: usize) {
         for i in 0..count {
             let a = self.next_rand() * TAU;
@@ -822,7 +1206,7 @@ impl Live2DState {
         self.tick(dt_raw);
     }
 
-    /// 按帧步进 7 节点二级耦合弹簧物理、300ms 交叉淡入淡出、多阶段编舞、眨眼、口型与粒子。
+    /// 按帧步进 9 节点双世界物理引擎、300ms 主题/动作交叉淡入、自然随机眨眼(2.8-5.2s / 135ms + 偶发连眨)、流式口型、光标回正与粒子。
     pub fn tick(&mut self, dt_raw: f32) {
         let dt = dt_raw.clamp(0.001, 0.05);
         self.elapsed += dt;
@@ -855,12 +1239,23 @@ impl Live2DState {
             self.enter_choreo_step(step, origin);
         }
 
-        // 2. 300ms 光学交叉淡入淡出（0.30s 完成 0.0 -> 1.0）
+        // 2. 300ms 光学交叉淡入淡出（动作切换 & 双主题换场均为精准 0.30s）
         if self.action_blend < 1.0 {
             self.action_blend = (self.action_blend + dt / 0.30).min(1.0);
         }
+        if self.theme_transition < 1.0 {
+            self.theme_transition = (self.theme_transition + dt / 0.30).min(1.0);
+        }
 
-        // 3. 视线平滑追踪
+        // 3. 视线平滑追踪（鼠标离场或长时间静置后自然阻尼回正）
+        if !self.pointer_in_stage {
+            self.pointer_idle_sec += dt;
+            if self.pointer_idle_sec > 2.8 {
+                let recenter = 1.0 - (-dt * 2.8).exp();
+                self.target_look_x += (0.0 - self.target_look_x) * recenter;
+                self.target_look_y += (0.0 - self.target_look_y) * recenter;
+            }
+        }
         let follow = 1.0 - (-dt * 8.5).exp();
         self.look_x += (self.target_look_x - self.look_x) * follow;
         self.look_y += (self.target_look_y - self.look_y) * follow;
@@ -874,7 +1269,7 @@ impl Live2DState {
         self.bounce_vel += acc_b * dt;
         self.bounce += self.bounce_vel * dt;
 
-        // 5. 7 节点二级耦合阻尼弹簧物理系统
+        // 5. 7 + 2 节点二级耦合阻尼弹簧物理系统（按双世界区分微动风味）
         let (breath_freq, breath_amp, pose_roll, pose_pitch, sway_amp) = match self.action {
             Live2DAction::Idle => (1.55, 1.0, 0.0, 0.0, 0.55),
             Live2DAction::Happy => (2.15, 1.15, 0.16, -0.08, 0.85),
@@ -886,9 +1281,14 @@ impl Live2DState {
         };
 
         let t = self.elapsed;
+        let theme_liveliness = if self.active_theme == ThemeId::DeepSeekWhale {
+            1.14
+        } else {
+            1.0
+        };
         let target_breath = (t * breath_freq).sin() * breath_amp
             + (t * breath_freq * 0.5 + 0.6).sin() * 0.22 * breath_amp;
-        let target_sway = (t * 0.88).sin() * sway_amp
+        let target_sway = (t * 0.88).sin() * sway_amp * theme_liveliness
             + (t * 0.41 + 1.2).cos() * 0.22 * sway_amp
             + self.look_x * 0.42;
         let target_yaw = self.look_x * 0.95 + (t * 0.62).sin() * 0.14;
@@ -905,7 +1305,7 @@ impl Live2DState {
         self.head_pitch.step(target_pitch, dt);
         self.head_roll.step(target_roll, dt);
 
-        // 二级耦合惯性滞后（发梢与裙摆追随一级骨骼位移与速度反冲）
+        // 二级耦合惯性滞后（发梢垂坠 + 黑裙柔摆 + 大肥鱼鲸尾二次谐波 + 顶部呆毛回弹）
         let target_hair = self.head_yaw.pos * 0.62
             + self.head_roll.pos * 0.85
             + self.body_sway.pos * 0.45
@@ -913,40 +1313,96 @@ impl Live2DState {
         let target_skirt = self.body_sway.pos * 0.95
             - self.body_sway.vel * 0.06
             + self.bounce * 0.42;
+        let target_tail = self.body_sway.pos * 0.85
+            + (t * 2.15).sin() * 0.68
+            + (t * 4.30 + 0.75).sin() * 0.28
+            + self.bounce * 0.55;
+        let target_ahoge = self.head_roll.pos * 0.95
+            - self.head_yaw.vel * 0.08
+            + self.bounce * 1.15
+            + (t * 3.1).sin() * 0.18;
         self.hair_lag.step(target_hair, dt);
         self.skirt_lag.step(target_skirt, dt);
+        self.tail_sway.step(target_tail, dt);
+        self.ahoge_bounce.step(target_ahoge, dt);
 
         // 6. 腮红渐褪
         if self.blush_alpha > 0.0 {
             self.blush_alpha = (self.blush_alpha - dt * 0.32).max(0.0);
         }
 
-        // 7. 自动眨眼（Sleepy 状态柔和半闭眼）
+        // 7. 自然随机眨眼状态机：每 2.8-5.2s 触发一次 135ms 自然闭眼睁眼（约 18% 概率偶发连眨双眨）
         if self.action == Live2DAction::Sleepy {
             self.blink_val += (0.86 - self.blink_val) * (dt * 4.0).min(1.0);
+            self.blink_double_pending = false;
         } else if self.blink_phase > 0.0 {
-            self.blink_phase += dt / 0.16;
+            self.blink_phase += dt / 0.135;
             if self.blink_phase >= 1.0 {
                 self.blink_phase = 0.0;
                 self.blink_val = 0.0;
-                self.blink_timer = 2.6 + self.next_rand() * 3.2;
+                if self.blink_double_pending {
+                    self.blink_double_pending = false;
+                    self.blink_double_gap = 0.095;
+                } else {
+                    self.blink_timer = 2.8 + self.next_rand() * 2.4;
+                }
             } else {
-                self.blink_val = (self.blink_phase * PI).sin();
+                // 非对称自然眨眼曲线：前 42% 轻快合眼，后 58% 柔和睁眼
+                let p = self.blink_phase;
+                self.blink_val = if p < 0.42 {
+                    let u = (p / 0.42).clamp(0.0, 1.0);
+                    (u * std::f32::consts::FRAC_PI_2).sin()
+                } else {
+                    let u = ((p - 0.42) / 0.58).clamp(0.0, 1.0);
+                    ((1.0 - u) * std::f32::consts::FRAC_PI_2).sin().powf(0.85)
+                };
+            }
+        } else if self.blink_double_gap > 0.0 {
+            self.blink_val = 0.0;
+            self.blink_double_gap -= dt;
+            if self.blink_double_gap <= 0.0 {
+                self.blink_double_gap = 0.0;
+                self.blink_phase = 0.001;
             }
         } else {
             self.blink_val = 0.0;
             self.blink_timer -= dt;
             if self.blink_timer <= 0.0 {
                 self.blink_phase = 0.001;
+                // 约 18% 概率偶发自然双眨
+                self.blink_double_pending = self.next_rand() < 0.18;
             }
         }
 
-        // 8. 说话口型动画
-        if self.elapsed < self.talk_until {
-            let target = 0.36 + 0.54 * ((self.elapsed * 14.5).sin() * 0.5 + 0.5);
-            self.mouth_val += (target - self.mouth_val) * (dt * 18.0).min(1.0);
+        // 8. 多频柔和口型驱动（流式说话优先；其次气泡台词播报；静默时丝滑合嘴）
+        if self.streaming_speaking {
+            // 若调用方仅标记 streaming_speaking 而未每帧再调 drive_streaming_lip_sync，保持流畅包络
+            let e = if self.streaming_energy > 0.05 {
+                self.streaming_energy
+            } else {
+                0.58
+            };
+            self.streaming_lip_phase += dt;
+            let p = self.streaming_lip_phase;
+            let syllable = (p * 8.2).sin() * 0.5 + 0.5;
+            let overtone = (p * 13.7 + 0.9).sin() * 0.5 + 0.5;
+            let cadence = 0.38 + 0.62 * ((p * 2.55 + 0.4).sin() * 0.5 + 0.5).powf(0.65);
+            let target = (e * cadence * (0.28 + 0.52 * syllable + 0.20 * overtone)).clamp(0.05, 0.94);
+            let k = 1.0 - (-dt * 15.0).exp();
+            self.mouth_val += (target - self.mouth_val) * k;
+        } else if self.elapsed < self.talk_until {
+            let p = self.elapsed;
+            let env = (0.35 + 0.65 * ((p * 3.1).sin() * 0.5 + 0.5))
+                * (0.34 + 0.46 * ((p * 9.8).sin() * 0.5 + 0.5) + 0.20 * ((p * 15.2).cos() * 0.5 + 0.5));
+            let target = env.clamp(0.08, 0.88);
+            let k = 1.0 - (-dt * 14.5).exp();
+            self.mouth_val += (target - self.mouth_val) * k;
         } else {
-            self.mouth_val = (self.mouth_val - dt * 8.0).max(0.0);
+            let decay = 1.0 - (-dt * 12.0).exp();
+            self.mouth_val += (0.0 - self.mouth_val) * decay;
+            if self.mouth_val < 0.004 {
+                self.mouth_val = 0.0;
+            }
         }
 
         if let Some((_, exp)) = &self.speech {
@@ -954,8 +1410,13 @@ impl Live2DState {
                 self.speech = None;
             }
         }
+        if let Some(cue) = &self.proactive_cue {
+            if self.elapsed > cue.expire_at {
+                self.proactive_cue = None;
+            }
+        }
 
-        // 9. 环绕晶蝶更新 + 能量脉冲环更新
+        // 9. 环绕物（Theme A 晶蝶 / Theme B 气泡小鲸）与能量脉冲环更新
         let storm = if self.elapsed < self.butterfly_storm_until {
             2.45
         } else {
@@ -970,7 +1431,7 @@ impl Live2DState {
         }
         self.pulse_rings.retain(|r| r.age < r.max_age);
 
-        // 10. 粒子物理步进
+        // 10. 粒子物理步进（含气泡上浮轻摇与矢量小蓝鲸弧线跃动）
         for p in &mut self.particles {
             p.age += dt;
             p.phase += dt * 11.2;
@@ -992,6 +1453,18 @@ impl Live2DState {
                     p.vx *= 0.96;
                     p.vy *= 0.96;
                 }
+                ParticleKind::Bubble => {
+                    p.x += (p.vx + (p.age * 3.6 + p.phase).sin() * 24.0) * dt;
+                    p.y += p.vy * dt;
+                    p.vy -= 12.0 * dt; // 轻盈浮力加速
+                    p.vx *= 0.982;
+                }
+                ParticleKind::Whale => {
+                    p.x += p.vx * dt;
+                    p.y += p.vy * dt;
+                    p.vy += 46.0 * dt; // 优雅抛物线跃水弧度
+                    p.vx *= 0.992;
+                }
             }
         }
         self.particles.retain(|p| p.age < p.max_age);
@@ -1005,6 +1478,7 @@ impl Live2DState {
                 self.head_yaw.impulse(-0.65);
                 self.head_roll.impulse(0.38);
                 self.hair_lag.impulse(0.85);
+                self.tail_sway.impulse(1.15);
                 self.pulse_rings.push(StagePulseRing {
                     age: 0.0,
                     max_age: 1.15,
@@ -1017,9 +1491,10 @@ impl Live2DState {
         let k_shift = 1.0 - (-dt * 7.5).exp();
         self.focus_shift += (target_shift - self.focus_shift) * k_shift;
 
+        let base_aura = self.action.themed_aura_color(self.active_theme);
         let target_col = match focused_dim {
-            Some(dim) => lerp_color(self.action.aura_color(), dim.base_color(), 0.65),
-            None => self.action.aura_color(),
+            Some(dim) => lerp_color(base_aura, dim.base_color(), 0.65),
+            None => base_aura,
         };
         let k_col = 1.0 - (-dt * 6.0).exp();
         self.aura_rgb[0] += (target_col.r() as f32 - self.aura_rgb[0]) * k_col;
@@ -1034,56 +1509,305 @@ impl Live2DState {
     }
 }
 
-/// GPU 纹理缓存（优先加载本地文件，缺失时优雅回退 HTTP 或默认矢量守护形态，绝不崩溃）
+#[inline]
+fn theme_slot(theme: ThemeId) -> usize {
+    match theme {
+        ThemeId::YanqingObsidian => 0,
+        ThemeId::DeepSeekWhale => 1,
+    }
+}
+
+/// 指定世界主题对应的本地磁盘美术资产路径清单（5 态透明立绘 + 专属舞台背景）
+#[derive(Debug, Clone, Default)]
+pub struct ThemeAssetPaths {
+    pub backdrop: Option<PathBuf>,
+    pub poses: HashMap<&'static str, PathBuf>,
+}
+
+impl ThemeAssetPaths {
+    #[allow(dead_code)]
+    pub fn pose_count(&self) -> usize {
+        self.poses.len()
+    }
+}
+
+fn collect_web_roots(app_root: Option<&Path>) -> Vec<PathBuf> {
+    let mut web_roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir() && !web_roots.contains(&p) {
+            web_roots.push(p);
+        }
+    };
+
+    if let Some(root) = app_root {
+        let code_dir = resolve_code_dir(root);
+        push_unique(code_dir.join("src").join("web"));
+        if code_dir != root {
+            push_unique(root.join("src").join("web"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                push_unique(dir.join("src").join("web"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                let code_dir = resolve_code_dir(dir);
+                push_unique(code_dir.join("src").join("web"));
+                push_unique(dir.join("src").join("web"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    web_roots
+}
+
+/// 探测指定主题的官方 5 态透明立绘（`yanqing-obsidian` / `deepseek-whale`，缺失回退 `default`）与专属舞台背景。
+pub fn discover_theme_assets(app_root: Option<&Path>, theme: ThemeId) -> ThemeAssetPaths {
+    let web_roots = collect_web_roots(app_root);
+    let avatar_id = theme.avatar_id();
+    let backdrop_file = theme.backdrop_filename();
+
+    let mut out = ThemeAssetPaths::default();
+    for web in &web_roots {
+        let bg = web.join("assets").join(backdrop_file);
+        if bg.is_file() {
+            out.backdrop = Some(bg);
+            break;
+        }
+    }
+
+    const POSE_FILES: [(&str, &str); 9] = [
+        ("open", "base.png"),
+        ("blink", "eyesClosed.png"),
+        ("talk", "mouthOpen.png"),
+        ("think", "think.png"),
+        ("happy", "happy.png"),
+        ("alert", "alert.png"),
+        ("focus", "focus.png"),
+        ("butterfly", "butterfly.png"),
+        ("sleepy", "sleepy.png"),
+    ];
+
+    for web in &web_roots {
+        let dir = web.join("avatars").join(avatar_id);
+        if dir.is_dir() {
+            for (slot, fname) in POSE_FILES {
+                if !out.poses.contains_key(slot) {
+                    let p = dir.join(fname);
+                    if p.is_file() {
+                        out.poses.insert(slot, p);
+                    }
+                }
+            }
+            if !out.poses.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // 若主题目录暂不可用，优雅回退 avatars/default/
+    if out.poses.is_empty() {
+        for web in &web_roots {
+            let dir = web.join("avatars").join("default");
+            if dir.is_dir() {
+                for (slot, fname) in POSE_FILES {
+                    if !out.poses.contains_key(slot) {
+                        let p = dir.join(fname);
+                        if p.is_file() {
+                            out.poses.insert(slot, p);
+                        }
+                    }
+                }
+                if !out.poses.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// GPU 纹理缓存（支持双世界官方主题 5 态立绘 + 专属舞台背景无缝切换，缺失时优雅回退 default / HTTP / 矢量守护形态）
 pub struct Live2DTextureBank {
     loaded: bool,
+    app_root: Option<PathBuf>,
+    active_theme: ThemeId,
+    custom_avatar_override: bool,
     pub manifest: AssetManifest,
     pub nebula_bg: Option<TextureHandle>,
     pub workshop_bg: Option<TextureHandle>,
     textures: HashMap<&'static str, TextureHandle>,
+    theme_loaded: [bool; 2],
+    theme_backdrops: [Option<TextureHandle>; 2],
+    theme_textures: [HashMap<&'static str, TextureHandle>; 2],
 }
 
 impl Live2DTextureBank {
     pub fn new(app_root: Option<&Path>) -> Self {
         Self {
             loaded: false,
+            app_root: app_root.map(Path::to_path_buf),
+            active_theme: active_theme(),
+            custom_avatar_override: false,
             manifest: discover_assets(app_root),
             nebula_bg: None,
             workshop_bg: None,
             textures: HashMap::new(),
+            theme_loaded: [false, false],
+            theme_backdrops: [None, None],
+            theme_textures: [HashMap::new(), HashMap::new()],
         }
     }
 
     pub fn ensure_loaded(&mut self, ctx: &egui::Context) {
-        if self.loaded {
-            return;
-        }
-        self.loaded = true;
-
-        if let Some(p) = &self.manifest.nebula_bg {
-            self.nebula_bg = load_texture_from_file(ctx, "bg_nebula_ink", p, 1920);
-        }
-        if let Some(p) = &self.manifest.workshop_bg {
-            self.workshop_bg = load_texture_from_file(ctx, "bg_workshop_sanctum", p, 1920);
-        }
-        let entries: [(&'static str, &Option<std::path::PathBuf>); 9] = [
-            ("open", &self.manifest.open),
-            ("blink", &self.manifest.blink),
-            ("talk", &self.manifest.talk),
-            ("alert", &self.manifest.alert),
-            ("happy", &self.manifest.happy),
-            ("think", &self.manifest.think),
-            ("focus", &self.manifest.focus),
-            ("butterfly", &self.manifest.butterfly),
-            ("sleepy", &self.manifest.sleepy),
-        ];
-        for (key, opt_path) in entries {
-            if let Some(p) = opt_path {
-                if let Some(tex) = load_texture_from_file(ctx, &format!("live2d_{key}"), p, 1280) {
-                    self.textures.insert(key, tex);
+        if !self.loaded {
+            self.loaded = true;
+            if let Some(p) = &self.manifest.nebula_bg {
+                self.nebula_bg = load_texture_from_file(ctx, "bg_nebula_ink", p, 1920);
+            }
+            if let Some(p) = &self.manifest.workshop_bg {
+                self.workshop_bg = load_texture_from_file(ctx, "bg_workshop_sanctum", p, 1920);
+            }
+            let entries: [(&'static str, &Option<std::path::PathBuf>); 9] = [
+                ("open", &self.manifest.open),
+                ("blink", &self.manifest.blink),
+                ("talk", &self.manifest.talk),
+                ("alert", &self.manifest.alert),
+                ("happy", &self.manifest.happy),
+                ("think", &self.manifest.think),
+                ("focus", &self.manifest.focus),
+                ("butterfly", &self.manifest.butterfly),
+                ("sleepy", &self.manifest.sleepy),
+            ];
+            for (key, opt_path) in entries {
+                if let Some(p) = opt_path {
+                    if let Some(tex) = load_texture_from_file(ctx, &format!("live2d_{key}"), p, 1280) {
+                        self.textures.insert(key, tex);
+                    }
                 }
             }
         }
+        let cur = active_theme();
+        self.ensure_theme_loaded(ctx, cur);
+    }
+
+    fn ensure_theme_loaded(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        let idx = theme_slot(theme);
+        if self.theme_loaded[idx] {
+            return;
+        }
+        self.theme_loaded[idx] = true;
+        let assets = discover_theme_assets(self.app_root.as_deref(), theme);
+        let tag = theme.as_str();
+        if let Some(bg_path) = &assets.backdrop {
+            self.theme_backdrops[idx] =
+                load_texture_from_file(ctx, &format!("bg_theme_{tag}"), bg_path, 1920);
+        }
+        for (slot, path) in &assets.poses {
+            if let Some(tex) =
+                load_texture_from_file(ctx, &format!("live2d_theme_{tag}_{slot}"), path, 1280)
+            {
+                self.theme_textures[idx].insert(*slot, tex);
+            }
+        }
+    }
+
+    /// 主动同步并按需加载目标双世界主题资产（切换后立刻生效且零重复磁盘读取）。
+    pub fn sync_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        self.ensure_loaded(ctx);
+        if self.active_theme != theme {
+            self.active_theme = theme;
+            self.custom_avatar_override = false;
+        }
+        self.ensure_theme_loaded(ctx, theme);
+    }
+
+    #[allow(dead_code)]
+    pub fn active_theme(&self) -> ThemeId {
+        self.active_theme
+    }
+
+    /// 返回指定主题的专属舞台背景纹理（未就绪时优雅回退通用星云底图）。
+    pub fn backdrop_for_theme(&self, theme: ThemeId) -> Option<&TextureHandle> {
+        let idx = theme_slot(theme);
+        self.theme_backdrops[idx].as_ref().or(self.nebula_bg.as_ref())
+    }
+
+    /// 兼容旧接口：按本地形象 ID 加载 5/9 态透明立绘（官方双主题走专属缓存，自定义形象直接从 `avatars/<id>/` 加载，缺失优雅回退 `default`）。
+    #[allow(dead_code)]
+    pub fn switch_avatar_by_id(&mut self, ctx: &egui::Context, avatar_id: &str) -> bool {
+        let trimmed = avatar_id.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "yanqing-obsidian" {
+            self.custom_avatar_override = false;
+            self.sync_theme(ctx, ThemeId::YanqingObsidian);
+            return !self.theme_textures[theme_slot(ThemeId::YanqingObsidian)].is_empty();
+        }
+        if lower == "deepseek-whale" {
+            self.custom_avatar_override = false;
+            self.sync_theme(ctx, ThemeId::DeepSeekWhale);
+            return !self.theme_textures[theme_slot(ThemeId::DeepSeekWhale)].is_empty();
+        }
+        if trimmed.is_empty() || lower == "default" {
+            self.custom_avatar_override = false;
+            self.ensure_loaded(ctx);
+            return self.loaded_count() > 0;
+        }
+        // 安全校验：禁止目录穿越
+        if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+            return false;
+        }
+
+        const POSE_FILES: [(&str, &str); 9] = [
+            ("open", "base.png"),
+            ("blink", "eyesClosed.png"),
+            ("talk", "mouthOpen.png"),
+            ("think", "think.png"),
+            ("happy", "happy.png"),
+            ("alert", "alert.png"),
+            ("focus", "focus.png"),
+            ("butterfly", "butterfly.png"),
+            ("sleepy", "sleepy.png"),
+        ];
+
+        for web in collect_web_roots(self.app_root.as_deref()) {
+            let dir = web.join("avatars").join(trimmed);
+            if dir.is_dir() {
+                let mut loaded_map: HashMap<&'static str, TextureHandle> = HashMap::new();
+                for (slot, fname) in POSE_FILES {
+                    let p = dir.join(fname);
+                    if p.is_file() {
+                        if let Some(tex) = load_texture_from_file(
+                            ctx,
+                            &format!("live2d_custom_{trimmed}_{slot}"),
+                            &p,
+                            1280,
+                        ) {
+                            loaded_map.insert(slot, tex);
+                        }
+                    }
+                }
+                if !loaded_map.is_empty() {
+                    self.textures = loaded_map;
+                    self.custom_avatar_override = true;
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// 将通过 HTTP 回退拉取到的图像字节动态注册进 GPU 纹理槽
@@ -1096,10 +1820,11 @@ impl Live2DTextureBank {
         }
     }
 
-    /// 切换角色形象前清空旧立绘纹理槽（保留星云与工坊背景纹理），准备重载新形象立绘。
+    /// 切换角色形象前清空旧立绘纹理槽（保留星云、工坊与双主题背景缓存），准备重载新形象立绘。
     #[allow(dead_code)]
     pub fn reset_avatar_textures(&mut self) {
         self.textures.clear();
+        self.custom_avatar_override = true;
     }
 
     /// 覆盖写入指定槽位的新形象立绘纹理（供形象切换后实时换装）。
@@ -1107,39 +1832,71 @@ impl Live2DTextureBank {
     pub fn replace_http_texture(&mut self, ctx: &egui::Context, key: &'static str, bytes: &[u8]) {
         if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280) {
             self.textures.insert(key, tex);
+            self.custom_avatar_override = true;
         }
+    }
+
+    fn active_texture_map(&self) -> &HashMap<&'static str, TextureHandle> {
+        if !self.custom_avatar_override {
+            let themed = &self.theme_textures[theme_slot(self.active_theme)];
+            if !themed.is_empty() {
+                return themed;
+            }
+        }
+        &self.textures
     }
 
     pub fn loaded_count(&self) -> usize {
-        self.textures.len()
+        self.active_texture_map().len()
     }
 
-    /// 按动作查询主纹理（自动优雅回退到 `open` / `alert` / `blink`，绝不崩溃）。
-    pub fn texture_for_action(&self, action: Live2DAction) -> Option<&TextureHandle> {
-        let chain: &[&str] = match action {
-            Live2DAction::Idle => &["open"],
-            Live2DAction::Happy => &["happy", "open"],
-            Live2DAction::Think => &["think", "open"],
-            Live2DAction::Focus => &["focus", "alert", "open"],
-            Live2DAction::Butterfly => &["butterfly", "open"],
-            Live2DAction::Alert => &["alert", "open"],
-            Live2DAction::Sleepy => &["sleepy", "blink", "open"],
-        };
-        for key in chain {
-            if let Some(t) = self.textures.get(key) {
-                return Some(t);
-            }
+    /// 查询指定主题槽位上的动作立绘（用于 300ms 主题切换交叉淡出前主题角色）。
+    fn texture_for_theme_action(&self, theme: ThemeId, action: Live2DAction) -> Option<&TextureHandle> {
+        let map = &self.theme_textures[theme_slot(theme)];
+        if map.is_empty() {
+            return self.texture_for_action(action);
         }
-        self.textures.values().next()
+        lookup_action_in_map(map, action)
+    }
+
+    /// 按动作查询主纹理（自动优先当前双世界官方 5 态立绘，缺失优雅回退 `default` / `open` / `blink`，绝不崩溃）。
+    pub fn texture_for_action(&self, action: Live2DAction) -> Option<&TextureHandle> {
+        let map = self.active_texture_map();
+        lookup_action_in_map(map, action).or_else(|| lookup_action_in_map(&self.textures, action))
     }
 
     pub fn blink_texture(&self) -> Option<&TextureHandle> {
-        self.textures.get("blink")
+        self.active_texture_map()
+            .get("blink")
+            .or_else(|| self.textures.get("blink"))
     }
 
     pub fn talk_texture(&self) -> Option<&TextureHandle> {
-        self.textures.get("talk")
+        self.active_texture_map()
+            .get("talk")
+            .or_else(|| self.textures.get("talk"))
     }
+}
+
+fn lookup_action_in_map<'a>(
+    map: &'a HashMap<&'static str, TextureHandle>,
+    action: Live2DAction,
+) -> Option<&'a TextureHandle> {
+    let chain: &[&str] = match action {
+        Live2DAction::Idle => &["open"],
+        Live2DAction::Happy => &["happy", "open"],
+        Live2DAction::Think => &["think", "open"],
+        Live2DAction::Focus => &["focus", "alert", "open"],
+        Live2DAction::Butterfly => &["butterfly", "happy", "open"],
+        Live2DAction::Alert => &["alert", "open"],
+        Live2DAction::Sleepy => &["sleepy", "blink", "open"],
+    };
+    for key in chain {
+        if let Some(t) = map.get(key) {
+            return Some(t);
+        }
+    }
+    map.values().next()
 }
 
 fn load_texture_from_file(
@@ -1168,11 +1925,11 @@ fn load_texture_from_bytes(
     Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
 }
 
-/// 渲染 60fps 旗舰级灵境 Live2D 原生 GPU 舞台：
-/// - 7 节点二级耦合阻尼弹簧物理
-/// - 36 切片解剖学柔变形 GPU Mesh + 300ms 光学交叉淡入淡出
-/// - 5 套多阶段连贯编舞序列 + 蓝紫双螺旋晶蝶阵
-/// - 与 Soul 六层 `focused_dim` 一镜到底光谱与镜头联动
+/// 渲染 60fps 旗舰级双世界灵境 Live2D 原生 GPU 舞台：
+/// - 自动联动 `ThemeId::YanqingObsidian`（墨曜蝶影）⇄ `ThemeId::DeepSeekWhale`（深海鲸歌）与 300ms 丝滑光学淡入
+/// - 9 节点双世界差异化二级弹簧物理（长卷发垂坠/黑裙柔摆 vs 鲸尾二次谐波摇曳/顶部呆毛弹性回弹）
+/// - 真实生命感三件套：2.8–5.2s 随机 135ms 自然眨眼（含偶发连眨）+ 流式实时口型驱动 + 柔和光标视线跟随与空闲回正
+/// - HMM 线索递送互动：Theme A 飞出蓝紫晶蝶群 / Theme B 跃出晶莹小蓝鲸与气泡环 + 可点击线索轻语气泡
 pub fn render_live2d_stage(
     ui: &mut Ui,
     state: &mut Live2DState,
@@ -1181,7 +1938,13 @@ pub fn render_live2d_stage(
     dt: f32,
     focused_dim: Option<GalaxyDimension>,
 ) -> Option<Live2DAction> {
-    bank.ensure_loaded(ui.ctx());
+    let cur_theme = active_theme();
+    let tp = active_palette();
+    if state.active_theme != cur_theme {
+        state.sync_theme(cur_theme);
+    }
+    bank.sync_theme(ui.ctx(), cur_theme);
+
     let step_dt = if dt > 0.0001 {
         dt
     } else {
@@ -1196,56 +1959,103 @@ pub fn render_live2d_stage(
     let (rect, response) = ui.allocate_exact_size(avail.size(), Sense::click());
     let painter = ui.painter_at(rect);
 
-    // 1. 深空底图 + 视差星尘 + 轻柔极光丝带
-    painter.rect_filled(rect, CornerRadius::ZERO, palette::BG_VOID);
-    if let Some(bg) = &bank.nebula_bg {
+    // 1. 双世界专属舞台背景 + 300ms 丝滑光学交叉淡入 + 世界专属环境层
+    let theme_ease = smoothstep(0.0, 1.0, state.theme_transition);
+    painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
+
+    // 300ms 切换期间先绘制前世界舞台背景，再丝滑叠合新世界背景
+    if theme_ease < 0.995 {
+        if let Some(prev_bg) = bank.backdrop_for_theme(state.prev_theme) {
+            let uv = cover_uv(rect, prev_bg.size_vec2());
+            let prev_a = ((1.0 - theme_ease) * 218.0).round() as u8;
+            if prev_a > 1 {
+                painter.image(
+                    prev_bg.id(),
+                    rect,
+                    uv,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, prev_a),
+                );
+            }
+        }
+    }
+    if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
         let uv = cover_uv(rect, bg.size_vec2());
+        let cur_bg_a = (theme_ease * 224.0).round() as u8;
         painter.image(
             bg.id(),
             rect,
             uv,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 108),
+            Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
         );
-        painter.rect_filled(
-            rect,
-            CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(8, 11, 18, 136),
-        );
+        // 极克制的暗色通透景深压层，既保留书房暖灯/深海丁达尔与贝壳纹边清晰美感，又衬托角色主体
+        let veil = match cur_theme {
+            ThemeId::YanqingObsidian => Color32::from_rgba_unmultiplied(7, 10, 18, 66),
+            ThemeId::DeepSeekWhale => Color32::from_rgba_unmultiplied(4, 12, 28, 54),
+        };
+        painter.rect_filled(rect, CornerRadius::ZERO, veil);
     }
-    draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift);
 
-    // 2. 鼠标追踪归一化坐标（响应鼠标视差）
+    match cur_theme {
+        ThemeId::YanqingObsidian => {
+            draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift, cur_theme);
+            draw_sanctum_warm_lamp_glow(&painter, rect, anim_t);
+        }
+        ThemeId::DeepSeekWhale => {
+            draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift, cur_theme);
+            draw_abyss_tyndall_beams(&painter, rect, anim_t, aura);
+            draw_rising_abyss_bubbles(&painter, rect, anim_t);
+        }
+    }
+
+    // 2. 光标视线轻随（舞台内柔和追踪；移出或无光标时自动平滑回正）
     let ptr = ui.ctx().pointer_latest_pos();
     if let Some(p) = ptr {
         if rect.contains(p) {
             let nx = ((p.x - rect.center().x) / (rect.width() * 0.5).max(1.0)).clamp(-1.0, 1.0);
             let ny = ((p.y - rect.center().y) / (rect.height() * 0.5).max(1.0)).clamp(-1.0, 1.0);
             state.set_pointer_normalized(nx, ny);
+        } else {
+            state.pointer_in_stage = false;
         }
+    } else {
+        state.pointer_in_stage = false;
     }
 
     // 当 focused_dim 激活时立绘优雅左移，为右侧毛玻璃抽屉腾出宽敞视觉空间
     let shift_x = -rect.width() * 0.135 * state.focus_shift;
-    let stage_center = pos2(rect.center().x + shift_x, rect.center().y - 20.0);
+    let stage_center = pos2(rect.center().x + shift_x, rect.center().y - 18.0);
     let halo_r = rect.width().min(rect.height()) * 0.35;
-    let foot_center = pos2(stage_center.x, rect.bottom() - 96.0);
+    let foot_center = pos2(stage_center.x, rect.bottom() - 94.0);
 
-    // 2b. 斜向月辉极光体积光束（3 道柔和摇曳）+ 24 颗自下而上浮升微光星萤（位于星云图与立绘之间）
-    draw_volumetric_aurora_beams(&painter, rect, stage_center, anim_t, aura);
-    draw_rising_starfireflies(&painter, rect, stage_center, anim_t, aura);
+    // 2b. 世界专属中景体积光与微粒 + 脚下法阵（Theme A 银白月辉星盘 vs Theme B 鎏金海浪潮汐环）
+    match cur_theme {
+        ThemeId::YanqingObsidian => {
+            draw_volumetric_aurora_beams(&painter, rect, stage_center, anim_t, aura);
+            draw_rising_starfireflies(&painter, rect, stage_center, anim_t, aura);
+            draw_volumetric_lunar_backdrop(
+                &painter,
+                stage_center,
+                foot_center,
+                halo_r,
+                anim_t,
+                aura,
+                &state.pulse_rings,
+            );
+        }
+        ThemeId::DeepSeekWhale => {
+            draw_volumetric_tidal_backdrop(
+                &painter,
+                stage_center,
+                foot_center,
+                halo_r,
+                anim_t,
+                aura,
+                &state.pulse_rings,
+            );
+        }
+    }
 
-    // 3. 20 层连续体积极光背光 + 立体 3D 透视月辉星盘法阵 + 扩散光波
-    draw_volumetric_lunar_backdrop(
-        &painter,
-        stage_center,
-        foot_center,
-        halo_r,
-        anim_t,
-        aura,
-        &state.pulse_rings,
-    );
-
-    // 4. 后层环绕晶蝶 + 后层蓝紫双螺旋晶蝶阵
+    // 4. 后层环绕精灵（Theme A 蓝紫晶蝶群 / Theme B 晶莹气泡与矢量小蓝鲸）
     let storm_boost = if state.elapsed < state.butterfly_storm_until {
         1.48
     } else {
@@ -1253,35 +2063,62 @@ pub fn render_live2d_stage(
     };
     let helix_active = state.elapsed < state.double_helix_until;
     if helix_active {
-        draw_double_helix_butterflies(&painter, stage_center, halo_r, anim_t, false);
+        match cur_theme {
+            ThemeId::YanqingObsidian => {
+                draw_double_helix_butterflies(&painter, stage_center, halo_r, anim_t, false);
+            }
+            ThemeId::DeepSeekWhale => {
+                draw_double_helix_whales(&painter, stage_center, halo_r, anim_t, false);
+            }
+        }
     }
-    for b in &state.orbiters {
+    for (idx, b) in state.orbiters.iter().enumerate() {
         if b.angle.sin() < 0.0 {
             let bx = stage_center.x + b.angle.cos() * halo_r * (0.98 + b.radius * storm_boost);
             let by = stage_center.y + b.y_bias * halo_r + b.angle.sin() * halo_r * 0.28;
-            draw_butterfly(&painter, pos2(bx, by), b.size * 0.92, b.flap_phase, b.color, 170);
+            match cur_theme {
+                ThemeId::YanqingObsidian => {
+                    draw_butterfly(&painter, pos2(bx, by), b.size * 0.92, b.flap_phase, b.color, 172);
+                }
+                ThemeId::DeepSeekWhale => {
+                    if idx % 3 == 0 {
+                        let facing = -b.angle.sin().signum();
+                        draw_vector_little_whale(
+                            &painter,
+                            pos2(bx, by),
+                            b.size * 1.45,
+                            b.flap_phase,
+                            facing,
+                            b.color,
+                            180,
+                        );
+                    } else {
+                        draw_crystal_bubble(&painter, pos2(bx, by), b.size * 0.95, b.color, 168);
+                    }
+                }
+            }
         }
     }
 
-    // 5. 36 切片解剖学网格形变立绘 + 300ms 光学交叉淡入淡出 + 轮廓星辉背光
-    let max_h = (rect.height() - 126.0).clamp(240.0, 740.0);
+    // 5. 36 切片解剖学网格形变立绘 + 300ms 动作/主题双通道光学交叉淡入 + 眨眼 + 流式口型
+    let max_h = (rect.height() - 122.0).clamp(240.0, 740.0);
     let blend_ease = smoothstep(0.0, 1.0, state.action_blend);
-    let transition_pop = 1.0 + 0.016 * (blend_ease * PI).sin();
+    let transition_pop = 1.0 + 0.016 * (blend_ease * PI).sin() + 0.018 * (theme_ease * PI).sin();
 
     let draw_rect = if let Some(tex) = bank.texture_for_action(state.action) {
         let tex_size = tex.size_vec2();
-        let aspect = (tex_size.x / tex_size.y.max(1.0)).clamp(0.42, 1.35);
+        let aspect = (tex_size.x / tex_size.y.max(1.0)).clamp(0.42, 1.42);
         let h = max_h * transition_pop;
         let w = (h * aspect).min(rect.width() * 0.68);
         let h = w / aspect;
 
         let base_center = pos2(
             stage_center.x + state.body_sway.pos * 4.5 + state.look_x * 6.0,
-            rect.bottom() - 92.0 - h * 0.5,
+            rect.bottom() - 88.0 - h * 0.5,
         );
         let r = Rect::from_center_size(base_center, vec2(w, h));
 
-        // 角色贴身轮廓微光背衬（10 层椭圆柔辉）
+        // 角色贴身轮廓微光背衬（8 层椭圆柔辉）
         for k in (0..8).rev() {
             let kt = k as f32 / 7.0;
             let glow_r = w * (0.34 + kt * 0.34);
@@ -1293,13 +2130,23 @@ pub fn render_live2d_stage(
             );
         }
 
-        // 预计算 36 切片 × 3 列（左/中/右）共享形变网格顶点，前后态/眨眼/口型 100% 同步贴合！
+        // 预计算 36 切片 × 3 列共享形变网格顶点，前后态/眨眼/口型 100% 像素对齐！
         let grid = build_36_slice_deform_grid(r, state, anim_t);
 
-        // 300ms 光学交叉淡出前态
+        // 若正处于 300ms 双主题切场中，先淡出前主题角色
+        if theme_ease < 0.995 {
+            if let Some(prev_theme_tex) = bank.texture_for_theme_action(state.prev_theme, state.action) {
+                let pt_a = ((1.0 - theme_ease) * 255.0).round() as u8;
+                if pt_a > 1 {
+                    draw_deformed_grid_texture(&painter, prev_theme_tex.id(), &grid, pt_a);
+                }
+            }
+        }
+
+        // 300ms 光学交叉淡出前动作态
         if blend_ease < 0.995 {
             if let Some(prev_tex) = bank.texture_for_action(state.prev_action) {
-                let prev_a = ((1.0 - blend_ease) * 255.0).round() as u8;
+                let prev_a = ((1.0 - blend_ease) * theme_ease * 255.0).round() as u8;
                 if prev_a > 1 {
                     draw_deformed_grid_texture(&painter, prev_tex.id(), &grid, prev_a);
                 }
@@ -1307,60 +2154,86 @@ pub fn render_live2d_stage(
         }
 
         // 主姿态立绘淡入
-        let cur_a = (blend_ease * 255.0).round() as u8;
+        let cur_a = (blend_ease * theme_ease * 255.0).round() as u8;
         draw_deformed_grid_texture(&painter, tex.id(), &grid, cur_a);
 
-        // 眨眼贴图叠层（沿用同一套 36 切片网格，绝不错位）
-        if state.blink_val > 0.05
+        // 自然眨眼贴图叠层（沿用同一套 36 切片网格，精确混合 base.png <-> eyesClosed.png）
+        if state.blink_val > 0.04
             && matches!(
                 state.action,
-                Live2DAction::Idle | Live2DAction::Think | Live2DAction::Happy | Live2DAction::Butterfly
+                Live2DAction::Idle
+                    | Live2DAction::Think
+                    | Live2DAction::Focus
+                    | Live2DAction::Happy
+                    | Live2DAction::Butterfly
             )
         {
             if let Some(blink_tex) = bank.blink_texture() {
-                let ba = (state.blink_val * 242.0) as u8;
+                let ba = (state.blink_val * theme_ease * 246.0).round() as u8;
                 draw_deformed_grid_texture(&painter, blink_tex.id(), &grid, ba);
             }
         }
 
-        // 说话口型贴图叠层（沿用同一套 36 切片网格）
-        if state.mouth_val > 0.16 && state.action == Live2DAction::Idle {
+        // 流式说话 / 播报口型贴图叠层（沿用同一套 36 切片网格，精确混合 base.png <-> mouthOpen.png）
+        if state.mouth_val > 0.06
+            && matches!(
+                state.action,
+                Live2DAction::Idle
+                    | Live2DAction::Happy
+                    | Live2DAction::Think
+                    | Live2DAction::Focus
+                    | Live2DAction::Butterfly
+            )
+        {
             if let Some(talk_tex) = bank.talk_texture() {
-                let ma = (state.mouth_val * 195.0) as u8;
-                draw_deformed_grid_texture(&painter, talk_tex.id(), &grid, ma);
+                // 眨眼瞬间略收口型叠层避免眼部被覆盖
+                let eye_guard = (1.0 - state.blink_val * 0.65).clamp(0.25, 1.0);
+                let ma = (state.mouth_val * eye_guard * theme_ease * 228.0).round() as u8;
+                if ma > 2 {
+                    draw_deformed_grid_texture(&painter, talk_tex.id(), &grid, ma);
+                }
             }
         }
 
-        // 摸头害羞脸颊绯红微光（跟随头部网格偏移）
+        // 摸头害羞脸颊绯红微光（精准贴合双主题角色面部坐标）
+        let (cheek_v, cheek_lx, cheek_rx, eye_v, eye_lx, eye_rx) = match cur_theme {
+            ThemeId::YanqingObsidian => (0.175_f32, 0.432_f32, 0.568_f32, 0.145_f32, 0.455_f32, 0.542_f32),
+            ThemeId::DeepSeekWhale => (0.245_f32, 0.415_f32, 0.585_f32, 0.212_f32, 0.445_f32, 0.548_f32),
+        };
         if state.blush_alpha > 0.02 {
-            let head_shift = grid.sample_center_offset(0.255);
-            let ba = (state.blush_alpha * 96.0) as u8;
+            let head_shift = grid.sample_center_offset(cheek_v);
+            let ba = (state.blush_alpha * theme_ease * 96.0) as u8;
             let blush_col = Color32::from_rgba_unmultiplied(251, 113, 133, ba);
-            let lc = pos2(r.left() + r.width() * 0.415, r.top() + r.height() * 0.255) + head_shift;
-            let rc = pos2(r.left() + r.width() * 0.585, r.top() + r.height() * 0.255) + head_shift;
-            painter.circle_filled(lc, r.width() * 0.044, blush_col);
-            painter.circle_filled(rc, r.width() * 0.044, blush_col);
+            let lc = pos2(r.left() + r.width() * cheek_lx, r.top() + r.height() * cheek_v) + head_shift;
+            let rc = pos2(r.left() + r.width() * cheek_rx, r.top() + r.height() * cheek_v) + head_shift;
+            painter.circle_filled(lc, r.width() * 0.036, blush_col);
+            painter.circle_filled(rc, r.width() * 0.036, blush_col);
         }
 
-        // 眼眸星辉微光追踪
-        let eye_shift = grid.sample_center_offset(0.215);
-        let eye_dx = state.head_yaw.pos * r.width() * 0.006;
-        let eye_dy = state.head_pitch.pos * r.height() * 0.004;
-        let eye_glint = Color32::from_rgba_unmultiplied(240, 246, 255, 84);
-        painter.circle_filled(
-            pos2(r.left() + r.width() * 0.44 + eye_dx, r.top() + r.height() * 0.215 + eye_dy) + eye_shift,
-            2.1,
-            eye_glint,
-        );
-        painter.circle_filled(
-            pos2(r.left() + r.width() * 0.56 + eye_dx, r.top() + r.height() * 0.215 + eye_dy) + eye_shift,
-            2.1,
-            eye_glint,
-        );
+        // 眼眸星辉微光追随（闭眼时自动渐隐，绝不穿帮画在眼皮上）
+        let eye_open_vis = (1.0 - state.blink_val * 1.45).clamp(0.0, 1.0) * theme_ease;
+        if eye_open_vis > 0.05 && state.action != Live2DAction::Sleepy {
+            let eye_shift = grid.sample_center_offset(eye_v);
+            let eye_dx = state.head_yaw.pos * r.width() * 0.0055;
+            let eye_dy = state.head_pitch.pos * r.height() * 0.0038;
+            let eye_glint = Color32::from_rgba_unmultiplied(244, 250, 255, (86.0 * eye_open_vis) as u8);
+            painter.circle_filled(
+                pos2(r.left() + r.width() * eye_lx + eye_dx, r.top() + r.height() * eye_v + eye_dy)
+                    + eye_shift,
+                2.0,
+                eye_glint,
+            );
+            painter.circle_filled(
+                pos2(r.left() + r.width() * eye_rx + eye_dx, r.top() + r.height() * eye_v + eye_dy)
+                    + eye_shift,
+                2.0,
+                eye_glint,
+            );
+        }
 
-        // 若开启「热点指引」，柔和标出摸头区与左侧晶蝶发饰区
+        // 若开启「热点指引」，柔和标出摸头区与发饰区
         if state.show_hotspot_hints {
-            draw_hotspot_guides(&painter, r, anim_t, head_shift_opt(&grid));
+            draw_hotspot_guides(&painter, r, anim_t, head_shift_opt(&grid), cur_theme);
         }
 
         r
@@ -1379,30 +2252,61 @@ pub fn render_live2d_stage(
             );
         }
         painter.circle_stroke(pos2(r.center().x, r.top() + 92.0), 54.0, mk_stroke(1.4, aura));
+        let fallback_title = match cur_theme {
+            ThemeId::YanqingObsidian => "AgentSoul 灵境 · 墨曜蝶影\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            ThemeId::DeepSeekWhale => "AgentSoul 灵境 · 深海鲸歌\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+        };
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
-            "AgentSoul 灵境 · 墨曜月灵\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            fallback_title,
             FontId::proportional(13.0),
-            palette::TEXT_SECONDARY,
+            tp.text_secondary,
         );
         r
     };
 
-    // 6. 前层环绕晶蝶 + 前层双螺旋晶蝶阵 + 粒子
+    // 6. 前层环绕精灵 + 双螺旋流带 + 全部粒子特效
     if helix_active {
-        draw_double_helix_butterflies(&painter, stage_center, halo_r, anim_t, true);
+        match cur_theme {
+            ThemeId::YanqingObsidian => {
+                draw_double_helix_butterflies(&painter, stage_center, halo_r, anim_t, true);
+            }
+            ThemeId::DeepSeekWhale => {
+                draw_double_helix_whales(&painter, stage_center, halo_r, anim_t, true);
+            }
+        }
     }
-    for b in &state.orbiters {
+    for (idx, b) in state.orbiters.iter().enumerate() {
         if b.angle.sin() >= 0.0 {
             let bx = stage_center.x + b.angle.cos() * halo_r * (0.98 + b.radius * storm_boost);
             let by = stage_center.y + b.y_bias * halo_r + b.angle.sin() * halo_r * 0.28;
-            draw_butterfly(&painter, pos2(bx, by), b.size * 1.15, b.flap_phase, b.color, 238);
+            match cur_theme {
+                ThemeId::YanqingObsidian => {
+                    draw_butterfly(&painter, pos2(bx, by), b.size * 1.15, b.flap_phase, b.color, 238);
+                }
+                ThemeId::DeepSeekWhale => {
+                    if idx % 3 == 0 {
+                        let facing = -b.angle.sin().signum();
+                        draw_vector_little_whale(
+                            &painter,
+                            pos2(bx, by),
+                            b.size * 1.72,
+                            b.flap_phase,
+                            facing,
+                            b.color,
+                            236,
+                        );
+                    } else {
+                        draw_crystal_bubble(&painter, pos2(bx, by), b.size * 1.12, b.color, 226);
+                    }
+                }
+            }
         }
     }
     draw_stage_particles(&painter, &state.particles);
 
-    // 7. 左上角极简暗玻璃状态卡 + 角色台词气泡
+    // 7. 左上角极简暗玻璃状态卡 + 角色台词气泡 + 可点击 HMM 线索轻语气泡
     draw_stage_status_card(&painter, rect, state, bank, aura, focused_dim, anim_t);
     draw_speech_bubble(&painter, rect, draw_rect, state, aura);
 
@@ -1410,15 +2314,27 @@ pub fn render_live2d_stage(
     let mut triggered_action: Option<Live2DAction> = None;
     let mut ui_consumed_click = false;
 
+    if render_proactive_cue_bubble(ui, &painter, rect, draw_rect, state, aura, anim_t) {
+        ui_consumed_click = true;
+    }
+
     // 8a. 底部中央 7 态动作胶囊条
     let (bar_rect, bar_action, bar_clicked) =
         render_bottom_action_bar(ui, &painter, rect, stage_center.x, state, aura);
     if let Some(act) = bar_action {
         state.set_action(act);
         if act == Live2DAction::Butterfly {
-            state.spawn_butterfly_burst(stage_center, 14);
+            if cur_theme == ThemeId::DeepSeekWhale {
+                state.spawn_whale_leap(stage_center, 4);
+                state.spawn_bubble_burst(stage_center, 16);
+            } else {
+                state.spawn_butterfly_burst(stage_center, 14);
+            }
         } else if act == Live2DAction::Happy {
             state.spawn_pat_particles(pos2(stage_center.x, stage_center.y - 68.0));
+            if cur_theme == ThemeId::DeepSeekWhale {
+                state.spawn_bubble_burst(stage_center, 10);
+            }
         }
         triggered_action = Some(act);
     }
@@ -1446,7 +2362,7 @@ pub fn render_live2d_stage(
         ui_consumed_click = true;
     }
 
-    // 9. 立绘交互热点点击响应（摸头害羞 / 左鬓发饰晶蝶阵 / 轻点身体）
+    // 9. 立绘交互热点点击响应（摸头害羞 / 晶蝶或鲸鳍发饰 / 轻点身体）
     if !ui_consumed_click && response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             if draw_rect.contains(pos) {
@@ -1459,6 +2375,9 @@ pub fn render_live2d_stage(
                         triggered_action = Some(state.action);
                     }
                 }
+            } else if cur_theme == ThemeId::DeepSeekWhale {
+                state.spawn_bubble_burst(pos, 10);
+                state.spawn_whale_leap(pos, 1);
             } else {
                 state.spawn_butterfly_burst(pos, 7);
             }
@@ -1472,16 +2391,24 @@ pub fn render_live2d_stage(
                 let nx = (p.x - draw_rect.left()) / draw_rect.width().max(1.0);
                 let ny = (p.y - draw_rect.top()) / draw_rect.height().max(1.0);
                 if let Some(zone) = Live2DState::hit_test_hotspot(nx, ny) {
-                    let hint = match zone {
-                        HotspotZone::HeadPat => Some(("点击摸头 · 触发害羞星尘", palette::NEON_CYAN)),
-                        HotspotZone::HairpinButterfly => {
-                            Some(("点击左鬓发饰 · 唤醒双螺旋晶蝶", palette::VIOLET))
+                    let hint = match (cur_theme, zone) {
+                        (ThemeId::YanqingObsidian, HotspotZone::HeadPat) => {
+                            Some(("点击摸头 · 触发害羞星尘", palette::NEON_CYAN))
                         }
-                        HotspotZone::Body => None,
+                        (ThemeId::YanqingObsidian, HotspotZone::HairpinButterfly) => {
+                            Some(("点击晶蝶发饰 · 唤醒双螺旋晶蝶", palette::VIOLET))
+                        }
+                        (ThemeId::DeepSeekWhale, HotspotZone::HeadPat) => {
+                            Some(("点击摸头 · 弹起呆毛冒泡泡", Color32::from_rgb(0x38, 0xBD, 0xF8)))
+                        }
+                        (ThemeId::DeepSeekWhale, HotspotZone::HairpinButterfly) => {
+                            Some(("点击鲸鳍发饰 · 跃出小蓝鲸群", Color32::from_rgb(0xEA, 0xB3, 0x64)))
+                        }
+                        (_, HotspotZone::Body) => None,
                     };
                     if let Some((txt, col)) = hint {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        let tip_w = 204.0;
+                        let tip_w = 212.0;
                         let tip_x = (p.x + 14.0).min(rect.right() - tip_w - 12.0);
                         let tip_y = (p.y - 24.0).max(rect.top() + 12.0);
                         let tip_rect = Rect::from_min_size(pos2(tip_x, tip_y), vec2(tip_w, 26.0));
@@ -1499,11 +2426,16 @@ pub fn render_live2d_stage(
         }
     }
 
-    ui.ctx().request_repaint();
+    // 300ms 主题换场过渡中持续保持流畅 60fps
+    if state.theme_transition < 0.999 {
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx().request_repaint();
+    }
     triggered_action
 }
 
-// ── 36 切片解剖学网格形变引擎 ──────────────────────────────────────────────────
+// ── 36 切片双世界解剖学网格形变引擎 ────────────────────────────────────────────
 
 const MESH_SLICES: usize = 36;
 
@@ -1527,7 +2459,7 @@ impl DeformGrid {
 }
 
 fn head_shift_opt(grid: &DeformGrid) -> Vec2 {
-    grid.sample_center_offset(0.18)
+    grid.sample_center_offset(0.16)
 }
 
 fn build_36_slice_deform_grid(r: Rect, state: &Live2DState, elapsed: f32) -> DeformGrid {
@@ -1543,52 +2475,101 @@ fn build_36_slice_deform_grid(r: Rect, state: &Live2DState, elapsed: f32) -> Def
     let breath = state.breath_depth.pos;
     let hair = state.hair_lag.pos;
     let skirt = state.skirt_lag.pos;
+    let tail = state.tail_sway.pos;
+    let ahoge = state.ahoge_bounce.pos;
     let bounce = state.bounce;
+    let is_whale = state.active_theme == ThemeId::DeepSeekWhale;
 
     for i in 0..=MESH_SLICES {
         let v = i as f32 / MESH_SLICES as f32;
         let base_y = r.top() + v * h;
 
-        // 解剖学区段权重曲线
+        // 解剖学区段权重曲线（精准区分 Theme A 长卷发+不对称长黑裙 vs Theme B 顶部呆毛+右下鲸尾）
         let head_w = smoothstep(0.40, 0.06, v);
-        let face_w = gaussian(v, 0.21, 0.095);
-        let chest_w = gaussian(v, 0.42, 0.135);
+        let face_w = if is_whale {
+            gaussian(v, 0.215, 0.095)
+        } else {
+            gaussian(v, 0.155, 0.095)
+        };
+        let chest_w = gaussian(v, 0.40, 0.135);
         let upper_w = smoothstep(0.95, 0.16, v);
-        let hair_w = gaussian(v, 0.15, 0.12) * 0.55 + gaussian(v, 0.56, 0.18) * 0.85;
-        let skirt_w = smoothstep(0.54, 0.98, v);
+        let hair_w = if is_whale {
+            gaussian(v, 0.24, 0.12) * 0.50 + gaussian(v, 0.48, 0.14) * 0.72
+        } else {
+            // Theme A 温柔长卷发二级垂坠（覆盖双肩至腰侧长卷瀑布）
+            gaussian(v, 0.14, 0.11) * 0.55 + gaussian(v, 0.46, 0.19) * 0.98
+        };
+        let skirt_w = if is_whale {
+            gaussian(v, 0.68, 0.14) * 0.72
+        } else {
+            // Theme A 底部不对称黑裙丝滑柔摆
+            smoothstep(0.48, 0.98, v)
+        };
+
+        // 顶部呆毛弹性回弹（仅 Theme B 生效于 v ∈ [0.00, 0.12]）
+        let ahoge_w = if is_whale {
+            smoothstep(0.12, 0.0, v)
+        } else {
+            0.0
+        };
+        let ahoge_dx = ahoge * 9.5 * ahoge_w + (elapsed * 3.8).sin() * 2.4 * ahoge_w;
+        let ahoge_dy = -ahoge.abs() * 3.8 * ahoge_w;
 
         // 水平柔变偏移
         let neck_lever = -(v - 0.34) * h * (roll * 0.058) * smoothstep(0.48, 0.10, v);
-        let breeze = (elapsed * 2.15 - v * 4.4).sin() * 2.0 * skirt_w;
+        let hair_cascade = if !is_whale {
+            (elapsed * 1.85 - v * 5.2).sin() * 2.4 * hair_w
+        } else {
+            0.0
+        };
+        let breeze = (elapsed * 2.15 - v * 4.4).sin() * if is_whale { 1.6 } else { 2.6 } * skirt_w;
         let dx = sway * 9.5 * upper_w
             + neck_lever
             + yaw * 6.5 * head_w
-            + hair * 6.8 * hair_w
-            + skirt * 11.5 * skirt_w
-            + breeze;
+            + hair * if is_whale { 6.2 } else { 8.2 } * hair_w
+            + skirt * if is_whale { 8.5 } else { 13.0 } * skirt_w
+            + hair_cascade
+            + breeze
+            + ahoge_dx;
 
         // 垂直呼吸与弹跳偏移
         let dy = -breath * 4.2 * smoothstep(0.76, 0.18, v)
             + pitch * 4.2 * head_w
-            - bounce * 10.5 * smoothstep(1.0, 0.12, v);
+            - bounce * 10.5 * smoothstep(1.0, 0.12, v)
+            + ahoge_dy;
 
         // 胸腔呼吸微扩 & 裙摆微风轻展
         let half_w = (w * 0.5)
             * (1.0
                 + breath * 0.015 * chest_w
                 - bounce * 0.011 * chest_w
-                + (elapsed * 1.7 + v * 3.1).sin() * 0.007 * skirt_w);
+                + (elapsed * 1.7 + v * 3.1).sin() * if is_whale { 0.008 } else { 0.010 } * skirt_w);
 
         // 头部侧倾带来的左右轻微高低差
         let roll_dy = half_w * (roll * 0.052) * smoothstep(0.44, 0.08, v);
 
         // 2.5D 中轴微转向（让眼鼻随视线真正有立体微转感而非整张纸片平移）
-        let mid_dx = yaw * 4.6 * face_w + sway * 2.0 * chest_w;
-        let mid_dy = pitch * 3.2 * face_w;
+        let mid_dx = (yaw * 4.8 * face_w + sway * 2.0 * chest_w).clamp(-half_w * 0.38, half_w * 0.38);
+        let mid_dy = pitch * 3.4 * face_w;
+
+        // Theme B 底部右侧鲸尾专属二次谐波灵动摇曳（只驱动右半侧鲸尾区域，不扭曲小腿！）
+        let (tail_right_dx, tail_right_dy) = if is_whale {
+            let tail_w = gaussian(v, 0.78, 0.13) * smoothstep(0.56, 0.70, v);
+            let primary = (elapsed * 2.45 - v * 3.2).sin();
+            let harmonic2 = (elapsed * 4.90 - v * 6.0 + 0.85).sin() * 0.44;
+            let wag = (primary + harmonic2 + tail * 0.95) * tail_w;
+            let max_dx = (half_w * 0.22).max(6.0);
+            let r_dx = (wag * 11.5).clamp(-max_dx, max_dx);
+            let r_dy = ((elapsed * 2.45 + 0.6).cos() * 4.6 + harmonic2 * 2.4) * tail_w;
+            (r_dx, r_dy)
+        } else {
+            (0.0, 0.0)
+        };
 
         let left_p = pos2(cx + dx - half_w, base_y + dy - roll_dy);
         let mid_p = pos2(cx + dx + mid_dx, base_y + dy + mid_dy);
-        let right_p = pos2(cx + dx + half_w, base_y + dy + roll_dy);
+        let right_x = (cx + dx + half_w + tail_right_dx).max(mid_p.x + 8.0);
+        let right_p = pos2(right_x, base_y + dy + roll_dy + tail_right_dy);
 
         rows.push([left_p, mid_p, right_p]);
     }
@@ -1972,6 +2953,348 @@ fn draw_volumetric_lunar_backdrop(
     }
 }
 
+/// Theme A 专属：呼应 `bg-yanqing-sanctum.jpg` 左下角暖黄台灯的柔和呼吸琥珀光韵与微尘。
+fn draw_sanctum_warm_lamp_glow(painter: &Painter, rect: Rect, t: f32) {
+    let lamp = pos2(rect.left() + rect.width() * 0.055, rect.bottom() - rect.height() * 0.30);
+    let breathe = 0.84 + 0.16 * (t * 1.15).sin();
+    let warm_core = Color32::from_rgb(0xFB, 0xBF, 0x58);
+    let warm_amber = Color32::from_rgb(0xF5, 0x9E, 0x0B);
+    let base_r = (rect.width().min(rect.height()) * 0.28).clamp(110.0, 260.0);
+
+    for k in (0..7).rev() {
+        let f = k as f32 / 6.0;
+        let r = base_r * (0.24 + f * 0.92);
+        let a = ((1.0 - f).powf(2.2) * 20.0 * breathe).round() as u8;
+        if a > 0 {
+            let col = lerp_color(warm_core, warm_amber, f);
+            painter.circle_filled(lamp, r, with_alpha(col, a));
+        }
+    }
+
+    // 台灯上方几粒轻柔上升的暖金书房尘埃
+    for i in 0..8 {
+        let fi = i as f32;
+        let u = (fi * 0.37 + t * (0.045 + (i % 3) as f32 * 0.012)).fract();
+        let dx = ((fi * 0.71).fract() - 0.3) * base_r * 0.95 + (t * 0.9 + fi).sin() * 10.0;
+        let dy = -u * base_r * 0.85;
+        let env = (u * PI).sin();
+        let a = (env * 120.0 * breathe) as u8;
+        if a > 4 {
+            let p = pos2(lamp.x + dx, lamp.y + dy);
+            painter.circle_filled(p, 3.2, with_alpha(warm_amber, a / 4));
+            painter.circle_filled(p, 1.3, with_alpha(warm_core, a));
+        }
+    }
+}
+
+/// Theme B 专属：4 道斜向深海钴蓝 / 海沫青丁达尔体积光束（呼应深海午夜极光水殿）。
+fn draw_abyss_tyndall_beams(painter: &Painter, rect: Rect, t: f32, aura: Color32) {
+    let cobalt = Color32::from_rgb(0x3B, 0x82, 0xF6);
+    let seafoam = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let aqua = Color32::from_rgb(0x2D, 0xD4, 0xBF);
+    let gold_mist = Color32::from_rgb(0xEA, 0xB3, 0x64);
+
+    let specs: [(f32, f32, f32, f32, f32, Color32); 4] = [
+        (0.24, -0.34, 0.085, 0.30, 22.0, lerp_color(cobalt, seafoam, 0.45)),
+        (0.45, -0.31, 0.110, -0.24, 24.0, lerp_color(seafoam, aqua, 0.38)),
+        (0.67, -0.29, 0.092, 0.21, 20.0, lerp_color(cobalt, aura, 0.35)),
+        (0.84, -0.26, 0.070, -0.19, 15.0, lerp_color(seafoam, gold_mist, 0.22)),
+    ];
+
+    let w = rect.width().max(320.0);
+    let y0 = rect.top() - 14.0;
+    let y1 = rect.bottom() - 36.0;
+    let span_y = (y1 - y0).max(120.0);
+    let rows = 5usize;
+
+    for (idx, (x_frac, slant, hw_frac, speed, peak_alpha, col)) in specs.into_iter().enumerate() {
+        let fi = idx as f32;
+        let sway = (t * speed + fi * 1.65).sin() * (w * 0.022);
+        let shimmer = 0.74 + 0.26 * ((t * (0.68 + fi * 0.15) + fi * 1.4).sin() * 0.5 + 0.5);
+        let alpha_peak = (peak_alpha * shimmer).clamp(8.0, 26.0);
+        let top_x = rect.left() + w * x_frac + sway;
+        let base_hw = (w * hw_frac).clamp(40.0, 162.0);
+
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve((rows + 1) * 3);
+        for r in 0..=rows {
+            let v = r as f32 / rows as f32;
+            let py = y0 + v * span_y;
+            let cx = top_x + v * span_y * slant + (t * 0.55 + v * 2.4 + fi).sin() * 7.0;
+            let hw = base_hw * (0.60 + v * 0.82);
+            let v_env = smoothstep(0.0, 0.18, v) * (1.0 - smoothstep(0.55, 1.0, v));
+            let row_a = (alpha_peak * v_env).round().clamp(0.0, 26.0) as u8;
+            let c_mid = with_alpha(col, row_a);
+            mesh.vertices.push(Vertex { pos: pos2(cx - hw, py), uv: WHITE_UV, color: Color32::TRANSPARENT });
+            mesh.vertices.push(Vertex { pos: pos2(cx, py), uv: WHITE_UV, color: c_mid });
+            mesh.vertices.push(Vertex { pos: pos2(cx + hw, py), uv: WHITE_UV, color: Color32::TRANSPARENT });
+        }
+        for r in 0..rows {
+            let r0 = (r * 3) as u32;
+            let r1 = ((r + 1) * 3) as u32;
+            mesh.add_triangle(r0, r0 + 1, r1 + 1);
+            mesh.add_triangle(r0, r1 + 1, r1);
+            mesh.add_triangle(r0 + 1, r0 + 2, r1 + 2);
+            mesh.add_triangle(r0 + 1, r1 + 2, r1 + 1);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Theme B 专属：26 颗自下而上轻盈上浮的晶莹气泡群（带左上月白高光泡壁）。
+fn draw_rising_abyss_bubbles(painter: &Painter, rect: Rect, t: f32) {
+    let rise_h = (rect.height() - 48.0).max(180.0);
+    let start_y = rect.bottom() - 24.0;
+    let usable_w = (rect.width() - 56.0).max(200.0);
+
+    for i in 0..26 {
+        let fi = i as f32;
+        let speed = 0.032 + (i % 7) as f32 * 0.0082;
+        let phase_u = (fi * 0.618_034 + t * speed).fract();
+        let lane = (fi * 0.754_877_6).fract();
+        // 左右两侧分布偏密，中央适度稀疏不遮脸
+        let x_base = rect.left() + 28.0 + lane * usable_w;
+        let wobble = (t * (1.1 + (i % 5) as f32 * 0.24) + fi * 2.1).sin() * (8.0 + (i % 4) as f32 * 4.5);
+        let px = (x_base + wobble).clamp(rect.left() + 18.0, rect.right() - 18.0);
+        let py = start_y - phase_u * rise_h;
+
+        let env = (phase_u * PI).sin().powf(0.75);
+        let alpha = (env * if i % 5 == 0 { 195.0 } else { 145.0 }).round() as u8;
+        if alpha < 8 {
+            continue;
+        }
+        let radius = 3.2 + (i % 5) as f32 * 2.25;
+        let col = match i % 3 {
+            0 => Color32::from_rgb(0x38, 0xBD, 0xF8),
+            1 => Color32::from_rgb(0x60, 0xA5, 0xFA),
+            _ => Color32::from_rgb(0x93, 0xC5, 0xFD),
+        };
+        draw_crystal_bubble(painter, pos2(px, py), radius, col, alpha);
+    }
+}
+
+/// Theme B 专属：深海体积背光 + 底部鎏金海浪潮汐环法阵（钴蓝/海沫青/鎏金贝壳纹 + 水波扩散圈）。
+fn draw_volumetric_tidal_backdrop(
+    painter: &Painter,
+    c: Pos2,
+    foot_c: Pos2,
+    radius: f32,
+    t: f32,
+    aura: Color32,
+    pulse_rings: &[StagePulseRing],
+) {
+    let pearl_white = Color32::from_rgb(0xF0, 0xF6, 0xFF);
+    let cobalt = Color32::from_rgb(0x3B, 0x82, 0xF6);
+    let seafoam = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let shell_gold = Color32::from_rgb(0xEA, 0xB3, 0x64);
+
+    // 1. 18 层平滑指数衰减深海极光背光
+    let layers = 18;
+    for i in (0..layers).rev() {
+        let f = i as f32 / (layers - 1) as f32;
+        let r = radius * (0.28 + f * 1.15);
+        let falloff = (1.0 - f).powf(2.4);
+        let col = if f < 0.30 {
+            lerp_color(pearl_white, seafoam, f / 0.30)
+        } else {
+            lerp_color(lerp_color(seafoam, aura, 0.35), cobalt, (f - 0.30) / 0.70)
+        };
+        let a = (falloff * 18.0).clamp(1.0, 22.0) as u8;
+        painter.circle_filled(c, r, with_alpha(col, a));
+    }
+
+    // 2. 背后深海鎏金罗盘细弧双环
+    let r_out = radius * 0.94;
+    let r_in = radius * 0.78;
+    painter.circle_stroke(c, r_out, mk_stroke(1.0, with_alpha(seafoam, 50)));
+    for seg in 0..12 {
+        let a0 = -t * 0.14 + seg as f32 * (TAU / 12.0);
+        let col = if seg % 3 == 0 { shell_gold } else { seafoam };
+        draw_arc_polyline(
+            painter,
+            c,
+            r_in,
+            a0,
+            a0 + 0.32,
+            8,
+            mk_stroke(1.15, with_alpha(col, 76)),
+        );
+    }
+    for i in 0..6 {
+        let a = (i as f32 / 6.0) * TAU + t * 0.18;
+        let p = pos2(c.x + a.cos() * r_out, c.y + a.sin() * r_out);
+        draw_vector_four_star(painter, p, 4.2, with_alpha(shell_gold, 185));
+    }
+
+    // 3. 切层/切动作扩散水波纹脉冲圈
+    for ring in pulse_rings {
+        let p = (ring.age / ring.max_age).clamp(0.0, 1.0);
+        let rr = radius * (0.35 + p * 0.95);
+        let a = ((1.0 - p).powf(2.0) * 116.0) as u8;
+        painter.circle_stroke(c, rr, mk_stroke(1.8 * (1.0 - p * 0.45), with_alpha(ring.color, a)));
+    }
+
+    // 4. 脚下鎏金海浪潮汐环法阵（柔和椭圆底晕 + 鎏金波浪外圈 + 扇贝刻线 + 水波扩散涟漪）
+    let disk_rx = radius * 0.92;
+    let disk_ry = disk_rx * 0.245;
+
+    for k in (0..8).rev() {
+        let kt = k as f32 / 7.0;
+        let rx = disk_rx * (0.36 + kt * 0.78);
+        let ry = disk_ry * (0.36 + kt * 0.78);
+        let col = if kt < 0.40 {
+            lerp_color(pearl_white, seafoam, kt / 0.40)
+        } else {
+            lerp_color(cobalt, shell_gold, ((kt - 0.40) / 0.60) * 0.42)
+        };
+        let a = ((1.0 - kt).powf(2.1) * 26.0) as u8;
+        if a > 0 {
+            draw_ellipse_filled_approx(painter, foot_c, rx, ry, with_alpha(col, a));
+        }
+    }
+
+    // 周期性扩散水波椭圆涟漪
+    for w in 0..2 {
+        let ph = (t * 0.28 + w as f32 * 0.5).fract();
+        let wrx = disk_rx * (0.58 + ph * 0.65);
+        let wry = disk_ry * (0.58 + ph * 0.65);
+        let wa = ((1.0 - ph).powf(2.0) * 84.0) as u8;
+        if wa > 2 {
+            draw_ellipse_stroke(
+                painter,
+                foot_c,
+                wrx,
+                wry,
+                mk_stroke(1.1, with_alpha(seafoam, wa)),
+                48,
+            );
+        }
+    }
+
+    // 鎏金海浪正弦波动主环（64 段连贯起伏浪纹）
+    let wave_segs = 72usize;
+    let mut wave_pts = Vec::with_capacity(wave_segs + 1);
+    for i in 0..=wave_segs {
+        let a = (i as f32 / wave_segs as f32) * TAU;
+        let wave_amp = 1.0 + 0.032 * (a * 12.0 - t * 2.2).sin();
+        wave_pts.push(pos2(
+            foot_c.x + a.cos() * disk_rx * wave_amp,
+            foot_c.y + a.sin() * disk_ry * wave_amp,
+        ));
+    }
+    painter.add(Shape::line(wave_pts.clone(), mk_stroke(4.2, with_alpha(shell_gold, 34))));
+    painter.add(Shape::line(wave_pts, mk_stroke(1.45, with_alpha(shell_gold, 178))));
+
+    // 内层海沫潮汐双椭圆 + 贝壳放射刻度
+    draw_ellipse_stroke(
+        painter,
+        foot_c,
+        disk_rx * 0.84,
+        disk_ry * 0.84,
+        mk_stroke(1.0, with_alpha(seafoam, 128)),
+        56,
+    );
+    draw_ellipse_stroke(
+        painter,
+        foot_c,
+        disk_rx * 0.62,
+        disk_ry * 0.62,
+        mk_stroke(1.05, with_alpha(cobalt, 118)),
+        48,
+    );
+
+    let cw = t * 0.22;
+    for i in 0..24 {
+        let a = (i as f32 / 24.0) * TAU + cw;
+        let is_shell = i % 3 == 0;
+        let depth_vis = 0.58 + 0.42 * (a.sin() * 0.5 + 0.5);
+        let in_k = if is_shell { 0.72 } else { 0.84 };
+        let p0 = pos2(foot_c.x + a.cos() * disk_rx * in_k, foot_c.y + a.sin() * disk_ry * in_k);
+        let p1 = pos2(foot_c.x + a.cos() * disk_rx * 0.96, foot_c.y + a.sin() * disk_ry * 0.96);
+        let col = if is_shell {
+            with_alpha(shell_gold, (165.0 * depth_vis) as u8)
+        } else {
+            with_alpha(seafoam, (86.0 * depth_vis) as u8)
+        };
+        painter.line_segment([p0, p1], mk_stroke(if is_shell { 1.25 } else { 0.8 }, col));
+        if is_shell {
+            painter.circle_filled(p1, 2.2, with_alpha(pearl_white, (195.0 * depth_vis) as u8));
+        }
+    }
+}
+
+/// Theme B 专属：双螺旋海潮气泡流带 + 沿轨跃动的矢量小蓝鲸。
+fn draw_double_helix_whales(
+    painter: &Painter,
+    center: Pos2,
+    halo_r: f32,
+    t: f32,
+    front: bool,
+) {
+    let height = halo_r * 1.90;
+    let base_y = center.y + halo_r * 0.92;
+    let rad = halo_r * 0.80;
+    let cobalt = Color32::from_rgb(0x3B, 0x82, 0xF6);
+    let seafoam = Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let gold = Color32::from_rgb(0xEA, 0xB3, 0x64);
+
+    for strand in 0..2 {
+        let phase_off = strand as f32 * PI;
+        let col = if strand == 0 { seafoam } else { cobalt };
+
+        let steps = 36;
+        let mut prev: Option<(Pos2, bool)> = None;
+        for s in 0..=steps {
+            let f = s as f32 / steps as f32;
+            let th = f * TAU * 1.65 + t * 2.0 + phase_off;
+            let is_front = th.sin() >= 0.0;
+            let r_cur = rad * (1.0 - f * 0.24);
+            let p = pos2(center.x + th.cos() * r_cur, base_y - f * height);
+            if let Some((pp, pf)) = prev {
+                if is_front == front && pf == front {
+                    let bell = (f * PI).sin();
+                    let a = (bell * if front { 118.0 } else { 52.0 }) as u8;
+                    painter.line_segment([pp, p], mk_stroke(1.7, with_alpha(col, a)));
+                }
+            }
+            prev = Some((p, is_front));
+        }
+
+        for b in 0..5 {
+            let f = (t * 0.26 + b as f32 * 0.2 + strand as f32 * 0.1).fract();
+            let th = f * TAU * 1.65 + t * 2.0 + phase_off;
+            let is_front = th.sin() >= 0.0;
+            if is_front != front {
+                continue;
+            }
+            let r_cur = rad * (1.0 - f * 0.24);
+            let p = pos2(center.x + th.cos() * r_cur, base_y - f * height);
+            let bell = (f * PI).sin();
+            let a = (bell * if front { 238.0 } else { 150.0 }) as u8;
+            if b % 2 == 0 {
+                let facing = if th.sin().abs() < 0.01 { 1.0 } else { -th.sin().signum() };
+                draw_vector_little_whale(
+                    painter,
+                    p,
+                    if front { 11.0 } else { 8.4 },
+                    t * 10.0 + b as f32 * 1.5,
+                    facing,
+                    if strand == 0 { cobalt } else { seafoam },
+                    a,
+                );
+            } else {
+                draw_crystal_bubble(
+                    painter,
+                    p,
+                    if front { 6.2 } else { 4.4 },
+                    if b == 1 { gold } else { seafoam },
+                    a,
+                );
+            }
+        }
+    }
+}
+
 /// 蓝紫双螺旋晶蝶阵：两条相位差 π 的立体螺旋升空流带 + 10 只振翅晶蝶。
 fn draw_double_helix_butterflies(
     painter: &Painter,
@@ -2036,12 +3359,28 @@ fn draw_double_helix_butterflies(
     }
 }
 
-fn draw_hotspot_guides(painter: &Painter, r: Rect, t: f32, head_shift: Vec2) {
+fn draw_hotspot_guides(painter: &Painter, r: Rect, t: f32, head_shift: Vec2, theme: ThemeId) {
     let pulse = 0.55 + 0.45 * (t * 3.5).sin().abs();
+    let (head_col, pin_col, head_lbl, pin_lbl, pin_uv) = match theme {
+        ThemeId::YanqingObsidian => (
+            palette::NEON_CYAN,
+            palette::VIOLET,
+            "摸头区",
+            "晶蝶发饰",
+            (0.60_f32, 0.12_f32),
+        ),
+        ThemeId::DeepSeekWhale => (
+            Color32::from_rgb(0x38, 0xBD, 0xF8),
+            Color32::from_rgb(0xEA, 0xB3, 0x64),
+            "呆毛摸头区",
+            "鲸鳍耳饰",
+            (0.32_f32, 0.20_f32),
+        ),
+    };
 
     // 摸头热点指示圈
-    let head_c = pos2(r.left() + r.width() * 0.50, r.top() + r.height() * 0.14) + head_shift;
-    let hr = (r.width() * 0.12).clamp(24.0, 48.0);
+    let head_c = pos2(r.left() + r.width() * 0.50, r.top() + r.height() * 0.11) + head_shift;
+    let hr = (r.width() * 0.11).clamp(24.0, 46.0);
     for seg in 0..8 {
         let a0 = t * 0.8 + seg as f32 * (TAU / 8.0);
         draw_arc_polyline(
@@ -2051,20 +3390,20 @@ fn draw_hotspot_guides(painter: &Painter, r: Rect, t: f32, head_shift: Vec2) {
             a0,
             a0 + 0.42,
             6,
-            mk_stroke(1.4, with_alpha(palette::NEON_CYAN, (pulse * 195.0) as u8)),
+            mk_stroke(1.4, with_alpha(head_col, (pulse * 195.0) as u8)),
         );
     }
     painter.text(
-        head_c + vec2(0.0, -hr - 10.0),
+        head_c + vec2(0.0, -hr - 8.0),
         Align2::CENTER_BOTTOM,
-        "摸头区",
+        head_lbl,
         FontId::proportional(10.5),
-        palette::NEON_CYAN,
+        head_col,
     );
 
-    // 左鬓发饰晶蝶指示圈
-    let pin_c = pos2(r.left() + r.width() * 0.29, r.top() + r.height() * 0.245) + head_shift;
-    let pr = (r.width() * 0.085).clamp(18.0, 34.0);
+    // 发饰热点指示圈
+    let pin_c = pos2(r.left() + r.width() * pin_uv.0, r.top() + r.height() * pin_uv.1) + head_shift;
+    let pr = (r.width() * 0.08).clamp(18.0, 32.0);
     for seg in 0..6 {
         let a0 = -t * 1.1 + seg as f32 * (TAU / 6.0);
         draw_arc_polyline(
@@ -2074,19 +3413,18 @@ fn draw_hotspot_guides(painter: &Painter, r: Rect, t: f32, head_shift: Vec2) {
             a0,
             a0 + 0.58,
             6,
-            mk_stroke(1.4, with_alpha(palette::VIOLET, (pulse * 210.0) as u8)),
+            mk_stroke(1.4, with_alpha(pin_col, (pulse * 210.0) as u8)),
         );
     }
-    painter.text(
-        pin_c + vec2(-pr - 6.0, 0.0),
-        Align2::RIGHT_CENTER,
-        "晶蝶发饰",
-        FontId::proportional(10.5),
-        palette::VIOLET,
-    );
+    let (label_pos, align) = if pin_uv.0 > 0.5 {
+        (pin_c + vec2(pr + 6.0, 0.0), Align2::LEFT_CENTER)
+    } else {
+        (pin_c + vec2(-pr - 6.0, 0.0), Align2::RIGHT_CENTER)
+    };
+    painter.text(label_pos, align, pin_lbl, FontId::proportional(10.5), pin_col);
 }
 
-// ── 高定暗玻璃舞台 HUD 与交互控件（零默认灰白按钮、零豆腐块） ──────────────────
+// ── 高定暗玻璃舞台 HUD 与交互控件（双世界自适应、零默认灰白按钮、零豆腐块） ──────────
 
 fn draw_stage_status_card(
     painter: &Painter,
@@ -2097,10 +3435,11 @@ fn draw_stage_status_card(
     focused_dim: Option<GalaxyDimension>,
     t: f32,
 ) {
-    let card_w = 278.0_f32.min(rect.width() * 0.44);
+    let tp = active_palette();
+    let card_w = 296.0_f32.min(rect.width() * 0.45);
     let card_h = 68.0;
     let card = Rect::from_min_size(rect.left_top() + vec2(16.0, 14.0), vec2(card_w, card_h));
-    draw_aurora_glass_card(painter, card, aura, 214);
+    draw_aurora_glass_card(painter, card, aura, 218);
 
     // 矢量呼吸圆点
     let dot_c = pos2(card.left() + 16.0, card.top() + 20.0);
@@ -2108,18 +3447,22 @@ fn draw_stage_status_card(
     painter.circle_filled(dot_c, 5.8, with_alpha(aura, (p * 55.0) as u8));
     painter.circle_filled(dot_c, 3.0, aura);
 
+    let world_tag = match state.active_theme {
+        ThemeId::YanqingObsidian => "墨曜蝶影",
+        ThemeId::DeepSeekWhale => "深海鲸歌",
+    };
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
         Align2::LEFT_TOP,
-        format!("灵境舞台 · 姿态「{}」", state.action.label_zh()),
-        FontId::proportional(12.8),
-        palette::TEXT_PRIMARY,
+        format!("{world_tag} · 姿态「{}」", state.action.label_for_theme(state.active_theme)),
+        FontId::proportional(12.6),
+        tp.text_primary,
     );
 
     // 右上小徽章：当前联动维度光谱 or 物理引擎标识
     let badge_txt = focused_dim
         .map(|d| d.short_zh())
-        .unwrap_or("7节点物理");
+        .unwrap_or("9节点物理");
     let badge_col = focused_dim.map(|d| d.base_color()).unwrap_or(aura);
     let badge = Rect::from_min_size(pos2(card.right() - 74.0, card.top() + 10.0), vec2(62.0, 19.0));
     painter.rect_filled(badge, CornerRadius::same(9), with_alpha(badge_col, 34));
@@ -2140,6 +3483,12 @@ fn draw_stage_status_card(
     // 第二行：实时编舞进度或纹理数
     let sub_line = if let Some((cid, step, total, _)) = state.active_choreography() {
         format!("剧情连招: {} ({step}/{total}) · 36 切片柔变", cid.label_zh())
+    } else if state.streaming_speaking {
+        format!(
+            "流式口型同步中 · 纹理 {} 态 · 粒子 {}",
+            bank.loaded_count(),
+            state.active_particle_count()
+        )
     } else {
         format!(
             "36 切片网格 · 纹理 {} 态 · 粒子 {}",
@@ -2152,18 +3501,26 @@ fn draw_stage_status_card(
         Align2::LEFT_TOP,
         sub_line,
         FontId::proportional(10.8),
-        palette::TEXT_SECONDARY,
+        tp.text_secondary,
     );
 
-    // 底部 7 节点弹簧微型跃动能量条（7 根竖条实时映射 7 个弹簧节点！）
+    // 底部 7 节点弹簧微型跃动能量条（Theme B 融合鲸尾与呆毛波动）
     let springs = [
         state.head_yaw.pos,
         state.head_pitch.pos,
         state.head_roll.pos,
         state.body_sway.pos,
         state.breath_depth.pos,
-        state.hair_lag.pos,
-        state.skirt_lag.pos,
+        if state.active_theme == ThemeId::DeepSeekWhale {
+            state.ahoge_bounce.pos
+        } else {
+            state.hair_lag.pos
+        },
+        if state.active_theme == ThemeId::DeepSeekWhale {
+            state.tail_sway.pos
+        } else {
+            state.skirt_lag.pos
+        },
     ];
     let bar_origin = pos2(card.right() - 62.0, card.bottom() - 11.0);
     for (i, val) in springs.iter().enumerate() {
@@ -2174,6 +3531,135 @@ fn draw_stage_status_card(
             mk_stroke(2.2, with_alpha(aura, 185)),
         );
     }
+}
+
+/// HMM 主动记忆线索递送可点击轻语气泡（优雅浮现于角色旁，Theme A 伴蓝紫晶蝶，Theme B 伴小蓝鲸）。
+fn render_proactive_cue_bubble(
+    ui: &mut Ui,
+    painter: &Painter,
+    rect: Rect,
+    draw_rect: Rect,
+    state: &mut Live2DState,
+    aura: Color32,
+    t: f32,
+) -> bool {
+    let Some(cue) = state.proactive_cue.clone() else {
+        return false;
+    };
+    let age = (state.elapsed - cue.shown_at).max(0.0);
+    let enter_raw = (age / 0.28).clamp(0.0, 1.0);
+    let enter = 1.0 - (1.0 - enter_raw).powi(3);
+    let remain = (cue.expire_at - state.elapsed).max(0.0);
+    let exit = (remain / 0.40).clamp(0.0, 1.0);
+    let vis = (enter * exit).clamp(0.0, 1.0);
+    if vis <= 0.03 {
+        return false;
+    }
+
+    let tp = active_palette();
+    let drawer_guard = 344.0 * state.focus_shift;
+    let right_limit = (rect.right() - 18.0 - drawer_guard).max(rect.left() + 260.0);
+    let bubble_w = 276.0_f32.min((right_limit - rect.left() - 36.0).max(200.0));
+    let bubble_h = 68.0_f32;
+
+    let min_cx = rect.left() + bubble_w * 0.5 + 16.0;
+    let max_cx = (right_limit - bubble_w * 0.5).max(min_cx);
+    let target_x = (draw_rect.right() + 28.0).clamp(min_cx, max_cx);
+    let float_y = (t * 2.1).sin() * 2.6 + (1.0 - enter) * 10.0;
+    let base_y = (draw_rect.top() + 132.0).clamp(rect.top() + 148.0, (rect.bottom() - 154.0).max(rect.top() + 148.0));
+    let bubble_r = Rect::from_center_size(pos2(target_x, base_y + float_y), vec2(bubble_w, bubble_h));
+
+    let resp = ui.interact(bubble_r, ui.id().with("l2d_hmm_proactive_cue"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("l2d_cue_hov"), resp.hovered(), 0.14);
+
+    let accent = match state.active_theme {
+        ThemeId::YanqingObsidian => lerp_color(palette::VIOLET, aura, 0.28),
+        ThemeId::DeepSeekWhale => lerp_color(Color32::from_rgb(0xEA, 0xB3, 0x64), aura, 0.22),
+    };
+    if hov > 0.04 {
+        painter.rect_filled(
+            bubble_r.expand(2.2),
+            CornerRadius::same(15),
+            with_alpha(accent, (36.0 * hov * vis) as u8),
+        );
+    }
+    draw_aurora_glass_card(painter, bubble_r, accent, ((222.0 + 22.0 * hov) * vis).round() as u8);
+
+    // 左侧主题矢量信使徽标（Theme A 晶蝶 / Theme B 小蓝鲸）
+    let badge_c = pos2(bubble_r.left() + 23.0, bubble_r.center().y);
+    painter.circle_filled(badge_c, 13.5, with_alpha(accent, (42.0 * vis) as u8));
+    painter.circle_stroke(badge_c, 13.5, mk_stroke(1.0, with_alpha(accent, (150.0 * vis) as u8)));
+    match state.active_theme {
+        ThemeId::YanqingObsidian => {
+            draw_butterfly(painter, badge_c, 6.2, t * 9.0, palette::ICE_BLUE, (235.0 * vis) as u8);
+        }
+        ThemeId::DeepSeekWhale => {
+            draw_vector_little_whale(
+                painter,
+                badge_c,
+                8.2,
+                t * 7.5,
+                1.0,
+                Color32::from_rgb(0x38, 0xBD, 0xF8),
+                (238.0 * vis) as u8,
+            );
+        }
+    }
+
+    let max_title_chars = ((bubble_w - 116.0) / 11.8).floor().max(10.0) as usize;
+    let max_sum_chars = ((bubble_w - 62.0) / 10.6).floor().max(14.0) as usize;
+    painter.text(
+        pos2(bubble_r.left() + 44.0, bubble_r.top() + 16.0),
+        Align2::LEFT_CENTER,
+        truncate_l2d_label(&cue.title, max_title_chars),
+        FontId::proportional(11.8),
+        with_alpha(tp.text_primary, (245.0 * vis) as u8),
+    );
+    let tag_txt = if hov > 0.3 { "轻点查看" } else { "记忆线索" };
+    let tag_r = Rect::from_min_size(pos2(bubble_r.right() - 62.0, bubble_r.top() + 8.0), vec2(52.0, 17.0));
+    painter.rect_filled(tag_r, CornerRadius::same(8), with_alpha(accent, (38.0 * vis) as u8));
+    painter.text(
+        tag_r.center(),
+        Align2::CENTER_CENTER,
+        tag_txt,
+        FontId::proportional(9.6),
+        with_alpha(accent, (240.0 * vis) as u8),
+    );
+
+    painter.text(
+        pos2(bubble_r.left() + 44.0, bubble_r.top() + 40.0),
+        Align2::LEFT_CENTER,
+        truncate_l2d_label(&cue.summary, max_sum_chars),
+        FontId::proportional(10.6),
+        with_alpha(tp.text_secondary, (232.0 * vis) as u8),
+    );
+    painter.text(
+        pos2(bubble_r.left() + 44.0, bubble_r.bottom() - 11.0),
+        Align2::LEFT_CENTER,
+        "点击线索轻语即可唤起记忆详情",
+        FontId::proportional(9.5),
+        with_alpha(tp.text_muted, (215.0 * vis) as u8),
+    );
+
+    if resp.clicked() {
+        let origin = bubble_r.center();
+        state.pending_clicked_cue = Some(cue.clone());
+        state.proactive_cue = None;
+        if state.active_theme == ThemeId::DeepSeekWhale {
+            state.spawn_whale_leap(origin, 2);
+            state.spawn_bubble_burst(origin, 14);
+        } else {
+            state.spawn_butterfly_burst(origin, 12);
+        }
+        state.speak(format!("已为你展开记忆线索「{}」", truncate_l2d_label(&cue.title, 18)), 3.2);
+        return true;
+    }
+    false
 }
 
 fn draw_speech_bubble(
@@ -2201,6 +3687,7 @@ fn draw_speech_bubble(
         return;
     }
 
+    let tp = active_palette();
     let drawer_guard = 344.0 * state.focus_shift;
     let right_limit = (rect.right() - 18.0 - drawer_guard).max(rect.left() + 260.0);
     let max_w = (right_limit - rect.left() - 32.0).clamp(188.0, 420.0);
@@ -2234,7 +3721,7 @@ fn draw_speech_bubble(
             pos2(bubble_rect.left() + bot_inset + 6.0, bot_y),
             pos2(bubble_rect.right() - bot_inset - 6.0, bot_y),
         ],
-        mk_stroke(1.25, with_alpha(lerp_color(aura, palette::STARLIGHT, 0.35), (190.0 * vis) as u8)),
+        mk_stroke(1.25, with_alpha(lerp_color(aura, tp.text_primary, 0.35), (190.0 * vis) as u8)),
     );
 
     // 左侧极光竖装饰光柱（带微外晕）
@@ -2253,11 +3740,11 @@ fn draw_speech_bubble(
         Align2::LEFT_CENTER,
         display_txt,
         FontId::proportional(12.2),
-        with_alpha(palette::STARLIGHT, (245.0 * vis) as u8),
+        with_alpha(tp.text_primary, (245.0 * vis) as u8),
     );
 }
 
-/// 底部 7 态动作暗玻璃胶囊条（全自绘矢量交互，丝滑悬停微光过渡，与 Soul 六层 Dock 零重叠）。
+/// 底部 7 态动作暗玻璃胶囊条（双世界色板联动、全自绘矢量交互、零重叠）。
 fn render_bottom_action_bar(
     ui: &mut Ui,
     painter: &Painter,
@@ -2266,6 +3753,7 @@ fn render_bottom_action_bar(
     state: &Live2DState,
     aura: Color32,
 ) -> (Rect, Option<Live2DAction>, bool) {
+    let tp = active_palette();
     let count = Live2DAction::ALL.len();
     let max_bar_w = if rect.width() >= 1600.0 { 596.0_f32 } else { 548.0_f32 };
     let bar_w = max_bar_w.min((rect.width() - 36.0).max(340.0));
@@ -2292,7 +3780,7 @@ fn render_bottom_action_bar(
         let br = Rect::from_min_size(pos2(x0, y0), vec2(btn_w, btn_h));
         let resp = ui.interact(br, ui.id().with(("l2d_act", i)), Sense::click());
         let selected = state.action == *act;
-        let col = act.aura_color();
+        let col = act.themed_aura_color(state.active_theme);
 
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2316,13 +3804,13 @@ fn render_bottom_action_bar(
         }
 
         let fill_col = lerp_color(
-            Color32::from_rgb(0x10, 0x17, 0x26),
+            tp.bg_card,
             col,
             0.05 + 0.14 * hov + 0.18 * sel,
         );
         let fill_a = (128.0 + 70.0 * hov + 96.0 * sel).clamp(128.0, 236.0) as u8;
         let border_col = lerp_color(
-            Color32::from_rgb(0x3B, 0x4E, 0x72),
+            tp.border_glass,
             col,
             (0.20 + 0.55 * hov + 0.80 * sel).clamp(0.0, 1.0),
         );
@@ -2341,7 +3829,7 @@ fn render_bottom_action_bar(
         if emphasis > 0.05 {
             painter.line_segment(
                 [pos2(br.left() + 11.0, br.top() + 1.0), pos2(br.right() - 11.0, br.top() + 1.0)],
-                mk_stroke(1.15, with_alpha(lerp_color(palette::STARLIGHT, col, 0.4), (150.0 * emphasis) as u8)),
+                mk_stroke(1.15, with_alpha(lerp_color(tp.text_primary, col, 0.4), (150.0 * emphasis) as u8)),
             );
         }
         if sel > 0.04 {
@@ -2354,14 +3842,14 @@ fn render_bottom_action_bar(
         }
 
         let txt_col = if sel > 0.5 {
-            palette::STARLIGHT
+            tp.text_primary
         } else {
-            lerp_color(palette::TEXT_SECONDARY, lerp_color(col, palette::STARLIGHT, 0.45), hov)
+            lerp_color(tp.text_secondary, lerp_color(col, tp.text_primary, 0.45), hov)
         };
         painter.text(
             br.center(),
             Align2::CENTER_CENTER,
-            act.label_zh(),
+            act.label_for_theme(state.active_theme),
             FontId::proportional(11.6),
             txt_col,
         );
@@ -3006,22 +4494,40 @@ fn render_hotspot_toggle(
 
 // ── 矢量图形辅助工具 ─────────────────────────────────────────────────────────────
 
-fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f32) {
+fn draw_ambient_starfield(
+    painter: &Painter,
+    rect: Rect,
+    t: f32,
+    focus_shift: f32,
+    theme: ThemeId,
+) {
     let para_x = -focus_shift * 26.0;
     for i in 0..84 {
         let fi = i as f32;
         let depth = 0.3 + (i % 3) as f32 * 0.35;
         let u = (fi * 0.618_034 + 0.11).fract();
-        let v = (fi * 0.381_966 + t * 0.0028 * depth).fract();
+        let v = match theme {
+            ThemeId::YanqingObsidian => (fi * 0.381_966 + t * 0.0028 * depth).fract(),
+            // Theme B 星潮微光缓慢向上轻盈飘浮
+            ThemeId::DeepSeekWhale => (fi * 0.381_966 - t * 0.0036 * depth).rem_euclid(1.0),
+        };
         let sx = rect.left() + (u * rect.width() + para_x * depth).rem_euclid(rect.width());
         let sy = rect.top() + v * rect.height();
         let twinkle = 0.30 + 0.70 * ((t * (1.1 + (i % 5) as f32 * 0.35) + fi * 1.7).sin() * 0.5 + 0.5);
         let alpha = (twinkle * 155.0) as u8;
-        let col = match i % 4 {
-            0 => Color32::from_rgba_unmultiplied(238, 243, 255, alpha),
-            1 => with_alpha(palette::ICE_BLUE, alpha),
-            2 => with_alpha(palette::VIOLET, alpha),
-            _ => with_alpha(palette::NEON_CYAN, (alpha as f32 * 0.85) as u8),
+        let col = match theme {
+            ThemeId::YanqingObsidian => match i % 4 {
+                0 => Color32::from_rgba_unmultiplied(238, 243, 255, alpha),
+                1 => with_alpha(palette::ICE_BLUE, alpha),
+                2 => with_alpha(palette::VIOLET, alpha),
+                _ => with_alpha(palette::NEON_CYAN, (alpha as f32 * 0.85) as u8),
+            },
+            ThemeId::DeepSeekWhale => match i % 4 {
+                0 => Color32::from_rgba_unmultiplied(240, 246, 255, alpha),
+                1 => with_alpha(Color32::from_rgb(0x38, 0xBD, 0xF8), alpha),
+                2 => with_alpha(Color32::from_rgb(0x3B, 0x82, 0xF6), alpha),
+                _ => with_alpha(Color32::from_rgb(0xEA, 0xB3, 0x64), (alpha as f32 * 0.82) as u8),
+            },
         };
         let r = if i % 9 == 0 { 1.9 } else { 1.1 };
         painter.circle_filled(pos2(sx, sy), r, col);
@@ -3029,31 +4535,32 @@ fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f3
 }
 
 fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alpha: u8) {
+    let tp: ThemePalette = active_palette();
     let alpha_scale = bg_alpha as f32 / 255.0;
     // 双层深空柔和投影
     painter.rect_filled(
         rect.expand2(vec2(3.0, 3.5)).translate(vec2(0.0, 3.0)),
         CornerRadius::same(16),
-        Color32::from_rgba_unmultiplied(3, 5, 11, (72.0 * alpha_scale) as u8),
+        with_alpha(tp.bg_deep, (74.0 * alpha_scale) as u8),
     );
     painter.rect_filled(
         rect.expand(1.5).translate(vec2(0.0, 1.5)),
         CornerRadius::same(14),
-        Color32::from_rgba_unmultiplied(4, 7, 14, (104.0 * alpha_scale) as u8),
+        with_alpha(tp.bg_deep, (108.0 * alpha_scale) as u8),
     );
-    // 主暗玻璃圆角底 + 双层微渐变面
+    // 主暗玻璃圆角底 + 双层微渐变面（自动同步双世界色板）
     painter.rect_filled(
         rect,
         CornerRadius::same(13),
-        Color32::from_rgba_unmultiplied(10, 15, 27, bg_alpha),
+        with_alpha(tp.bg_card, bg_alpha),
     );
     if rect.width() > 20.0 && rect.height() > 16.0 {
         let inner = rect.shrink(2.0);
         let top_c = with_alpha(
-            lerp_color(Color32::from_rgb(0x16, 0x22, 0x3A), accent, 0.14),
-            (86.0 * alpha_scale) as u8,
+            lerp_color(tp.bg_elevated, accent, 0.14),
+            (88.0 * alpha_scale) as u8,
         );
-        let bot_c = Color32::from_rgba_unmultiplied(6, 10, 19, (64.0 * alpha_scale) as u8);
+        let bot_c = with_alpha(tp.bg_input, (66.0 * alpha_scale) as u8);
         let mut grad = Mesh::default();
         grad.vertices.push(Vertex { pos: inner.left_top(), uv: WHITE_UV, color: top_c });
         grad.vertices.push(Vertex { pos: inner.right_top(), uv: WHITE_UV, color: top_c });
@@ -3071,7 +4578,7 @@ fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alp
         );
         painter.line_segment(
             [pos2(rect.left() + margin + 6.0, y_top), pos2(rect.right() - margin - 6.0, y_top)],
-            mk_stroke(1.0, with_alpha(lerp_color(palette::STARLIGHT, accent, 0.45), (165.0 * alpha_scale) as u8)),
+            mk_stroke(1.0, with_alpha(lerp_color(tp.text_primary, accent, 0.45), (165.0 * alpha_scale) as u8)),
         );
     }
     painter.rect_stroke(
@@ -3084,30 +4591,38 @@ fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alp
         painter.rect_stroke(
             rect.shrink(1.0),
             CornerRadius::same(12),
-            mk_stroke(0.75, Color32::from_rgba_unmultiplied(226, 236, 255, (18.0 * alpha_scale) as u8)),
+            with_alpha(tp.text_primary, (18.0 * alpha_scale) as u8).pipe(|c| mk_stroke(0.75, c)),
             StrokeKind::Inside,
         );
     }
 }
 
+trait PipeExt: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> PipeExt for T {}
+
 fn draw_aurora_glass_pill(painter: &Painter, rect: Rect, accent: Color32, bg_alpha: u8) {
+    let tp = active_palette();
     let alpha_scale = bg_alpha as f32 / 255.0;
     let r = (rect.height() * 0.5).clamp(8.0, 22.0) as u8;
     painter.rect_filled(
         rect.expand2(vec2(1.5, 2.0)).translate(vec2(0.0, 2.0)),
         CornerRadius::same(r.saturating_add(1)),
-        Color32::from_rgba_unmultiplied(3, 5, 11, (76.0 * alpha_scale) as u8),
+        with_alpha(tp.bg_deep, (78.0 * alpha_scale) as u8),
     );
     painter.rect_filled(
         rect,
         CornerRadius::same(r),
-        Color32::from_rgba_unmultiplied(11, 16, 28, bg_alpha),
+        with_alpha(tp.bg_card, bg_alpha),
     );
     if rect.width() > 36.0 {
         let inset = (rect.height() * 0.45).clamp(10.0, 22.0);
         painter.line_segment(
             [pos2(rect.left() + inset, rect.top() + 1.0), pos2(rect.right() - inset, rect.top() + 1.0)],
-            mk_stroke(1.0, with_alpha(lerp_color(palette::STARLIGHT, accent, 0.45), (105.0 * alpha_scale) as u8)),
+            mk_stroke(1.0, with_alpha(lerp_color(tp.text_primary, accent, 0.45), (105.0 * alpha_scale) as u8)),
         );
     }
     painter.rect_stroke(
@@ -3225,6 +4740,137 @@ fn draw_butterfly(painter: &Painter, center: Pos2, size: f32, flap: f32, color: 
     );
 }
 
+/// Theme B 专属：精绘晶莹气泡（半透明海沫水球 + 精致折射泡壁 + 左上月白高光点与内弯月高光弧）。
+fn draw_crystal_bubble(painter: &Painter, center: Pos2, radius: f32, tint: Color32, alpha: u8) {
+    if radius < 1.2 || alpha < 4 {
+        return;
+    }
+    let a_f = alpha as f32 / 255.0;
+    // 外柔光水韵
+    painter.circle_filled(center, radius * 1.45, with_alpha(tint, (22.0 * a_f) as u8));
+    // 半透明通透泡芯
+    painter.circle_filled(center, radius, with_alpha(tint, (34.0 * a_f) as u8));
+    // 右下微紫/钴蓝折光
+    painter.circle_filled(
+        center + vec2(radius * 0.24, radius * 0.26),
+        radius * 0.56,
+        with_alpha(lerp_color(tint, Color32::from_rgb(0x3B, 0x82, 0xF6), 0.5), (28.0 * a_f) as u8),
+    );
+    // 晶莹泡壁描边
+    painter.circle_stroke(
+        center,
+        radius,
+        mk_stroke(0.95, with_alpha(lerp_color(tint, Color32::from_rgb(0xE0, 0xF2, 0xFE), 0.55), (178.0 * a_f) as u8)),
+    );
+    // 左上内弯月高光弧
+    draw_arc_polyline(
+        painter,
+        center,
+        radius * 0.74,
+        PI * 1.08,
+        PI * 1.46,
+        8,
+        mk_stroke((radius * 0.16).clamp(0.8, 1.8), Color32::from_rgba_unmultiplied(244, 251, 255, (205.0 * a_f) as u8)),
+    );
+    // 左上月白晶莹高光点
+    painter.circle_filled(
+        center + vec2(-radius * 0.34, -radius * 0.34),
+        (radius * 0.20).clamp(0.9, 3.0),
+        Color32::from_rgba_unmultiplied(255, 255, 255, (238.0 * a_f) as u8),
+    );
+}
+
+/// Theme B 专属：纯矢量可爱跃动小蓝鲸（圆润鲸身 + 翘起分叉尾鳍 + 浅海沫腹纹 + 灵动眼睛 + 头顶水花喷柱）。
+fn draw_vector_little_whale(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    phase: f32,
+    facing: f32,
+    color: Color32,
+    alpha: u8,
+) {
+    if size < 3.0 || alpha < 6 {
+        return;
+    }
+    let dir = if facing >= 0.0 { 1.0 } else { -1.0 };
+    let a_f = alpha as f32 / 255.0;
+    let tail_wag = (phase * 0.85).sin() * size * 0.18;
+
+    // 柔和深海光晕
+    painter.circle_filled(center, size * 1.35, with_alpha(color, (36.0 * a_f) as u8));
+
+    // 圆润鲸身（椭圆近似多边形）
+    let mut body = Vec::with_capacity(14);
+    for i in 0..14 {
+        let th = (i as f32 / 14.0) * TAU;
+        let rx = size * 0.78;
+        let ry = size * 0.50;
+        body.push(pos2(center.x + th.cos() * rx, center.y + th.sin() * ry));
+    }
+    painter.add(Shape::convex_polygon(body, with_alpha(color, alpha), Stroke::NONE));
+
+    // 浅海沫圆肚腹纹
+    let belly_c = center + vec2(dir * size * 0.12, size * 0.22);
+    painter.circle_filled(
+        belly_c,
+        size * 0.32,
+        Color32::from_rgba_unmultiplied(219, 234, 254, (190.0 * a_f) as u8),
+    );
+
+    // 后方翘起的分叉鲸尾鳍（带灵动摇摆）
+    let tail_root = center + vec2(-dir * size * 0.68, size * 0.06);
+    let tail_mid = center + vec2(-dir * size * 1.06, -size * 0.16 + tail_wag);
+    let fluke_up = tail_mid + vec2(-dir * size * 0.26, -size * 0.38);
+    let fluke_dn = tail_mid + vec2(-dir * size * 0.34, size * 0.14);
+    painter.add(Shape::convex_polygon(
+        vec![tail_root, tail_mid, fluke_up],
+        with_alpha(lerp_color(color, Color32::from_rgb(0x38, 0xBD, 0xF8), 0.35), alpha),
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![tail_root, tail_mid, fluke_dn],
+        with_alpha(color, alpha),
+        Stroke::NONE,
+    ));
+
+    // 灵动小眼眸 + 眼白高光
+    let eye_p = center + vec2(dir * size * 0.34, -size * 0.06);
+    painter.circle_filled(
+        eye_p,
+        (size * 0.11).max(1.2),
+        Color32::from_rgba_unmultiplied(10, 20, 42, alpha),
+    );
+    painter.circle_filled(
+        eye_p + vec2(-dir * size * 0.03, -size * 0.03),
+        (size * 0.045).max(0.7),
+        Color32::from_rgba_unmultiplied(245, 251, 255, alpha),
+    );
+
+    // 头顶微水花喷柱（两道优雅分叉水弧 + 水珠）
+    let spout_base = center + vec2(dir * size * 0.16, -size * 0.48);
+    let spout_col = Color32::from_rgba_unmultiplied(186, 230, 253, (195.0 * a_f) as u8);
+    let s_lift = size * (0.38 + 0.10 * (phase * 1.1).sin().abs());
+    painter.line_segment(
+        [spout_base, spout_base + vec2(-dir * size * 0.18, -s_lift)],
+        mk_stroke(1.0, spout_col),
+    );
+    painter.line_segment(
+        [spout_base, spout_base + vec2(dir * size * 0.20, -s_lift * 0.92)],
+        mk_stroke(1.0, spout_col),
+    );
+    painter.circle_filled(
+        spout_base + vec2(-dir * size * 0.22, -s_lift - 1.2),
+        (size * 0.08).max(1.0),
+        spout_col,
+    );
+    painter.circle_filled(
+        spout_base + vec2(dir * size * 0.24, -s_lift * 0.92 - 1.2),
+        (size * 0.08).max(1.0),
+        spout_col,
+    );
+}
+
 fn draw_stage_particles(painter: &Painter, particles: &[StageParticle]) {
     for p in particles {
         let life = 1.0 - (p.age / p.max_age).clamp(0.0, 1.0);
@@ -3251,6 +4897,13 @@ fn draw_stage_particles(painter: &Painter, particles: &[StageParticle]) {
                 let c = with_alpha(p.color, alpha);
                 draw_vector_four_star(painter, pos, p.size * 1.15, c);
                 painter.circle_filled(pos, p.size * 2.0, with_alpha(p.color, alpha / 4));
+            }
+            ParticleKind::Bubble => {
+                draw_crystal_bubble(painter, pos, p.size, p.color, alpha);
+            }
+            ParticleKind::Whale => {
+                let facing = if p.vx >= 0.0 { 1.0 } else { -1.0 };
+                draw_vector_little_whale(painter, pos, p.size, p.phase, facing, p.color, alpha);
             }
         }
     }
@@ -3427,5 +5080,219 @@ mod tests {
         st.pending_select_avatar = Some("default".to_string());
         assert_eq!(st.take_pending_avatar_select().as_deref(), Some("default"));
         assert!(st.take_pending_avatar_select().is_none());
+    }
+
+    #[test]
+    fn test_dual_theme_asset_discovery_and_sync_theme_switch() {
+        use crate::theme::set_active_theme;
+
+        // 1. 验证两套官方主题磁盘资产（5 态透明立绘 + 专属舞台背景）可被自动探测
+        let a_assets = discover_theme_assets(None, ThemeId::YanqingObsidian);
+        let b_assets = discover_theme_assets(None, ThemeId::DeepSeekWhale);
+        assert!(
+            a_assets.backdrop.as_ref().is_some_and(|p| p.ends_with("bg-yanqing-sanctum.jpg")),
+            "应探测到墨曜书房舞台背景: {:?}",
+            a_assets.backdrop
+        );
+        assert!(
+            b_assets.backdrop.as_ref().is_some_and(|p| p.ends_with("bg-whale-abyss.jpg")),
+            "应探测到深海鲸歌舞台背景: {:?}",
+            b_assets.backdrop
+        );
+        assert!(a_assets.pose_count() >= 5, "Theme A 至少应探测到 5 态官方透明立绘");
+        assert!(b_assets.pose_count() >= 5, "Theme B 至少应探测到 5 态官方透明立绘");
+        for slot in ["open", "blink", "talk", "think", "happy"] {
+            assert!(
+                a_assets.poses.contains_key(slot),
+                "Theme A 应包含 {slot} 态立绘"
+            );
+            assert!(
+                b_assets.poses.contains_key(slot),
+                "Theme B 应包含 {slot} 态立绘"
+            );
+        }
+
+        // 2. 验证 Live2DState::sync_theme 双主题无缝切换 + 300ms 光学过渡 + 专属粒子换场
+        let mut st = Live2DState::default();
+        assert_eq!(st.active_theme, ThemeId::YanqingObsidian);
+        st.sync_theme(ThemeId::DeepSeekWhale);
+        assert_eq!(st.active_theme, ThemeId::DeepSeekWhale);
+        assert_eq!(st.prev_theme, ThemeId::YanqingObsidian);
+        assert_eq!(st.theme_transition, 0.0);
+        assert_eq!(st.active_avatar_id, "deepseek-whale");
+        assert!(
+            st.particles.iter().any(|p| p.kind == ParticleKind::Bubble),
+            "切至深海鲸歌应触发晶莹气泡换场粒子"
+        );
+        assert!(
+            st.particles.iter().any(|p| p.kind == ParticleKind::Whale),
+            "切至深海鲸歌应触发矢量小蓝鲸换场粒子"
+        );
+
+        // 300ms (15 * 0.02s) 完成平滑过渡
+        for _ in 0..16 {
+            st.tick(0.02);
+        }
+        assert!(st.theme_transition >= 0.99);
+
+        // 切回 Theme A（墨曜蝶影）
+        st.sync_theme(ThemeId::YanqingObsidian);
+        assert_eq!(st.active_theme, ThemeId::YanqingObsidian);
+        assert_eq!(st.active_avatar_id, "yanqing-obsidian");
+        assert!(
+            st.particles.iter().any(|p| p.kind == ParticleKind::Butterfly),
+            "切回墨曜蝶影应触发蓝紫晶蝶换场粒子"
+        );
+
+        // 兼容 switch_avatar_by_id
+        st.switch_avatar_by_id("deepseek-whale");
+        assert_eq!(st.active_theme, ThemeId::DeepSeekWhale);
+        set_active_theme(ThemeId::YanqingObsidian);
+    }
+
+    #[test]
+    fn test_natural_blink_and_streaming_lip_sync_state_machines() {
+        // 1. 验证自然随机眨眼在 2.8–5.2s 窗口内自然触发，并形成完整 135ms 闭眼→睁眼曲线
+        let mut st = Live2DState::default();
+        let mut max_blink = 0.0_f32;
+        let mut blink_cycles = 0usize;
+        let mut was_blinking = false;
+        for _ in 0..600 {
+            st.tick(0.02); // 累计 12 秒，必出现 2 次以上自然眨眼
+            if st.blink_val > max_blink {
+                max_blink = st.blink_val;
+            }
+            let now_blinking = st.blink_val > 0.25;
+            if now_blinking && !was_blinking {
+                blink_cycles += 1;
+            }
+            was_blinking = now_blinking;
+        }
+        assert!(max_blink > 0.85, "自然眨眼峰值应平滑接近闭眼: {max_blink}");
+        assert!(blink_cycles >= 2, "12 秒内应至少自然眨眼 2 次: {blink_cycles}");
+
+        // 2. 验证流式说话实时口型驱动：开启时多频柔和开合，关闭后丝滑回零
+        let mut talk_st = Live2DState::default();
+        talk_st.talk_until = 0.0;
+        let mut max_mouth = 0.0_f32;
+        let mut min_active_mouth = 1.0_f32;
+        for step in 0..80 {
+            let energy = 0.45 + 0.45 * ((step as f32 * 0.2).sin().abs());
+            talk_st.drive_streaming_lip_sync(true, energy, 0.02);
+            max_mouth = max_mouth.max(talk_st.mouth_val);
+            if step > 10 {
+                min_active_mouth = min_active_mouth.min(talk_st.mouth_val);
+            }
+        }
+        assert!(max_mouth > 0.35, "流式说话时口型开合度应有明显表达: {max_mouth}");
+        assert!(
+            max_mouth - min_active_mouth > 0.08,
+            "流式口型应有自然语调起伏而非死板定值"
+        );
+        for _ in 0..60 {
+            talk_st.drive_streaming_lip_sync(false, 0.0, 0.02);
+        }
+        assert!(
+            talk_st.mouth_val < 0.02,
+            "停止说话后口型应自然闭合归零: {}",
+            talk_st.mouth_val
+        );
+
+        // 3. 验证无鼠标时视线通过阻尼平滑自然回正
+        let mut gaze_st = Live2DState::default();
+        gaze_st.set_pointer_normalized(0.9, -0.5);
+        for _ in 0..25 {
+            gaze_st.tick(0.02);
+        }
+        assert!(gaze_st.look_x > 0.5);
+        gaze_st.pointer_in_stage = false;
+        for _ in 0..320 {
+            gaze_st.tick(0.02); // > 6 秒，触发空闲回正
+        }
+        assert!(
+            gaze_st.look_x.abs() < 0.15 && gaze_st.look_y.abs() < 0.15,
+            "鼠标离场后视线应柔和回正: ({}, {})",
+            gaze_st.look_x,
+            gaze_st.look_y
+        );
+    }
+
+    #[test]
+    fn test_proactive_memory_cue_and_dual_theme_headless_render_and_no_tofu() {
+        use crate::theme::set_active_theme;
+        use crate::ui_kit::check_text_no_tofu_symbols;
+
+        // 1. 零豆腐块全面覆盖双主题文案
+        for theme in ThemeId::ALL {
+            assert!(check_text_no_tofu_symbols(theme.display_name()));
+            assert!(check_text_no_tofu_symbols(theme.subtitle()));
+            for act in Live2DAction::ALL {
+                assert!(check_text_no_tofu_symbols(act.label_for_theme(theme)));
+                assert!(check_text_no_tofu_symbols(act.speech_for_theme(theme)));
+            }
+        }
+
+        // 2. 双主题 HMM 线索递送特效差异化 + 1280x760 & 1920x1080 无头渲染验证
+        let ctx = egui::Context::default();
+        let mut bank = Live2DTextureBank::new(None);
+
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let mut st = Live2DState::default();
+            st.sync_theme(theme);
+            st.particles.clear();
+            st.trigger_proactive_memory(
+                "双主题视觉验收记忆",
+                "点击展开 ECHO 图谱上下文原文",
+                Some("log:demo#seq=42".to_string()),
+            );
+            assert!(st.proactive_cue.is_some());
+            match theme {
+                ThemeId::YanqingObsidian => {
+                    assert!(st.particles.iter().any(|p| p.kind == ParticleKind::Butterfly));
+                }
+                ThemeId::DeepSeekWhale => {
+                    assert!(st.particles.iter().any(|p| p.kind == ParticleKind::Whale));
+                    assert!(st.particles.iter().any(|p| p.kind == ParticleKind::Bubble));
+                }
+            }
+
+            // 验证鲸尾与呆毛网格拓扑在 Theme B 下仍 100% 严格有序（无翻转）
+            st.tick(0.02);
+            let r = Rect::from_min_size(pos2(200.0, 80.0), vec2(360.0, 540.0));
+            let grid = build_36_slice_deform_grid(r, &st, 2.35);
+            assert_eq!(grid.rows.len(), MESH_SLICES + 1);
+            for row in &grid.rows {
+                assert!(row[0].x < row[1].x && row[1].x < row[2].x);
+            }
+
+            // 1280x760 与 1920x1080 无头渲染验证
+            for (w, h) in [(1280.0_f32, 760.0_f32), (1920.0_f32, 1080.0_f32)] {
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)));
+                st.show_hotspot_hints = true;
+                st.drive_streaming_lip_sync(true, 0.72, 0.016);
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_live2d_stage(
+                            ui,
+                            &mut st,
+                            &mut bank,
+                            2.4,
+                            0.016,
+                            Some(GalaxyDimension::Echo),
+                        );
+                    });
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "主题 {:?} 在 {w}x{h} 下无头渲染应生成有效图元",
+                    theme
+                );
+            }
+        }
+
+        // 还原默认主题避免影响其他并发单测
+        set_active_theme(ThemeId::YanqingObsidian);
     }
 }

@@ -616,8 +616,8 @@ test('ONEBOT_DEFAULT_TIMEOUT_MS 与 OneBot client 的实际默认同源（改一
 test('Aurabot 的装配处：交出去的是 selectAurabotOutbox 的结果，不是裸 outbox', () => {
   const mountSrc = readFileSync(new URL('../src/aurabot/adapter/mount.mjs', import.meta.url), 'utf8')
   assert.match(mountSrc, /import \{ selectAurabotOutbox \} from '\.\/outbox-gateway\.mjs'/)
-  assert.match(mountSrc, /const aurabotOutbox = selectAurabotOutbox\(egressMode, outbox\)/)
-  assert.equal((mountSrc.match(/outbox: aurabotOutbox,/g) || []).length, 2, 'mount.mjs 两种 runtime 都只交选出来的那个出站口')
+  assert.match(mountSrc, /const resolveOutbox = \(\) => selectAurabotOutbox\(resolveEgressMode\(\), typeof getOutbox === 'function' \? getOutbox\(\) : outbox\)/)
+  assert.equal((mountSrc.match(/get outbox\(\) \{ return resolveOutbox\(\); \},/g) || []).length, 2, 'mount.mjs 两种 runtime 都只交经 selectAurabotOutbox 动态解析的出站口')
   assert.doesNotMatch(mountSrc, /^\s*outbox,\s*$/m, 'mount.mjs services 里不许再把裸 outbox 直接交出去')
 
   const coreSrc = readFileSync(new URL('../src/core-entry.mjs', import.meta.url), 'utf8')

@@ -364,6 +364,13 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v1.6.0：Aurabot QQ 一键打通连接与内嵌 Harness 换气检查点压缩写面
   'POST /api/aurabot/qq-connect': '一键打通 Aurabot QQ / OneBot 连接：原子写 config.json 并热重连入出站通道',
   'POST /api/harness/compact': '对指定原生 Harness 会话执行换气检查点压缩：只追加写入 summary 与审计事件帧',
+  // ★ v2.0.0：图记忆跨平台织网 / 候选《墨》审核 / 会话模型与思考强度 / 四域库维护 / 灵魂方舟 Soul Ark
+  'POST /api/echo/graph/enrich': '增量构建 echo-graph.db 三类跨平台拓扑桥边（mo_anchor / semantic_bridge / co_entity）',
+  'POST /api/echo/hmm/candidates/decide': '审核决定候选《墨》（accept 写入 SQLite mo_ledger 或 dismiss 忽略，promise 硬拒）',
+  'POST /api/harness/model': '按会话持久化设置模型供应商、模型与思考强度（off/low/medium/high/max）',
+  'POST /api/storage/maintain': '对记忆库执行 ANALYZE / PRAGMA optimize 维护优化',
+  'POST /api/ark/export': '导出 Soul Ark 脱敏可迁徙灵魂方舟包（严禁明文凭据）',
+  'POST /api/ark/import': '从 Soul Ark 灵魂方舟校验并恢复至指定目录',
 };
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -428,6 +435,9 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/search', '/api/echo/graph', '/api/echo/open', '/api/echo/hmm/state',
   // ★ v1.6.0：Aurabot QQ / OneBot 只读四态探诊（0 写盘，不回显 token）
   '/api/aurabot/qq-probe',
+  // ★ v2.0.0：图记忆 3D 星图拓扑 / 候选《墨》 / 可选模型与思考强度 / 引擎六槽位与缓存遥测 / 四域存储健康 / 灵魂方舟只读校验 / 应急健康页
+  '/api/echo/graph/topology', '/api/echo/hmm/candidates', '/api/models',
+  '/api/harness/engine', '/api/storage/health', '/api/ark/verify', '/health-ui',
 ];
 
 /**

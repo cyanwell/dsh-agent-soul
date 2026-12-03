@@ -3,9 +3,9 @@ use crate::models::{
     ConfigSaveResponse, ConfigViewResponse, FederationDeliverResponse, FederationHostWorkspace,
     FederationWorkspacesResponse, HarnessHostItem, HarnessesResponse, HostLinkState,
     LlmModelInfo, LlmProviderInfo, PairingCodeResponse, PairingStatusResponse,
-    SetupStatusResponse,
+    SetupStatusResponse, SoulArkResponse,
 };
-use crate::theme::palette;
+use crate::theme::{active_palette, active_theme, palette, ThemeId};
 use crate::ui_kit::{
     action_pill_button, nav_pill_button, paint_fading_hairline, paint_glass_panel,
     paint_glass_panel_into_slot, paint_icon, paint_pill_tray, paint_pill_tray_into_slot,
@@ -21,11 +21,17 @@ use std::collections::BTreeMap;
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
 pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
-    "系统设置、宿主接入与手机配对",
+    "系统设置、双世界主题与灵魂方舟",
     "刷新配置",
     "模型与核心配置",
     "5 大平台宿主接入 & 专属工作区",
     "手机配对与远程通道",
+    "灵魂方舟",
+    "双世界沉浸主题画廊",
+    "墨曜蝶影 · Obsidian",
+    "大肥鱼 · 深海鲸歌",
+    "当前世界",
+    "切换至此世界",
     "保存并原子生效",
     "打开首启 3 步向导",
     "120 步",
@@ -43,6 +49,12 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "3 启程",
     "完成并启程",
     "稍后再说",
+    "Soul Ark 灵魂方舟迁徙中心",
+    "导出灵魂方舟",
+    "SHA-256 校验",
+    "演练预检 (Dry Run)",
+    "执行恢复",
+    "零凭据泄露认证",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +62,15 @@ pub enum SettingsSubTab {
     ModelAndCore,
     HostsAndWorkspaces,
     MobilePairing,
+    SoulArk,
 }
 
 impl SettingsSubTab {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::ModelAndCore,
         Self::HostsAndWorkspaces,
         Self::MobilePairing,
+        Self::SoulArk,
     ];
 
     pub fn label_zh(self) -> &'static str {
@@ -64,6 +78,7 @@ impl SettingsSubTab {
             Self::ModelAndCore => "模型与核心配置",
             Self::HostsAndWorkspaces => "5 大平台宿主接入 & 专属工作区",
             Self::MobilePairing => "手机配对与远程通道",
+            Self::SoulArk => "灵魂方舟",
         }
     }
 
@@ -72,6 +87,7 @@ impl SettingsSubTab {
             Self::ModelAndCore => IconKind::Layers,
             Self::HostsAndWorkspaces => IconKind::FederationMesh,
             Self::MobilePairing => IconKind::Lock,
+            Self::SoulArk => IconKind::ArkShield,
         }
     }
 
@@ -80,6 +96,7 @@ impl SettingsSubTab {
             Self::ModelAndCore => palette::ICE_BLUE,
             Self::HostsAndWorkspaces => palette::NEON_CYAN,
             Self::MobilePairing => palette::VIOLET,
+            Self::SoulArk => palette::AURORA_TEAL,
         }
     }
 }
@@ -157,6 +174,20 @@ pub struct SettingsPanelState {
     pub pairing_revoke_busy: bool,
     pub copied_hint: Option<(String, f32)>,
     pub last_error: Option<String>,
+
+    // v2.0.0 双世界主题切换请求槽（由 main.rs 消费并全站热切换 + 持久化）
+    pub pending_theme_change: Option<ThemeId>,
+
+    // v2.0.0 Soul Ark 灵魂方舟迁徙中心状态
+    pub ark_export_label: String,
+    pub ark_export_busy: bool,
+    pub ark_last_export: Option<SoulArkResponse>,
+    pub ark_path_input: String,
+    pub ark_target_dir_input: String,
+    pub ark_verify_busy: bool,
+    pub ark_last_verify: Option<SoulArkResponse>,
+    pub ark_import_busy: bool,
+    pub ark_last_import: Option<SoulArkResponse>,
 }
 
 impl Default for SettingsPanelState {
@@ -213,11 +244,26 @@ impl Default for SettingsPanelState {
             pairing_revoke_busy: false,
             copied_hint: None,
             last_error: None,
+            pending_theme_change: None,
+            ark_export_label: String::new(),
+            ark_export_busy: false,
+            ark_last_export: None,
+            ark_path_input: String::new(),
+            ark_target_dir_input: String::new(),
+            ark_verify_busy: false,
+            ark_last_verify: None,
+            ark_import_busy: false,
+            ark_last_import: None,
         }
     }
 }
 
 impl SettingsPanelState {
+    /// 取出用户在设置页双主题画廊中选中的新主题，供 `main.rs` 统一热切换与持久化落盘。
+    pub fn take_pending_theme_change(&mut self) -> Option<ThemeId> {
+        self.pending_theme_change.take()
+    }
+
     pub fn ensure_loaded(&mut self, api: &ApiHub) {
         if !self.initialized {
             self.initialized = true;
@@ -511,6 +557,89 @@ impl SettingsPanelState {
                 }
             }
 
+            ApiExtEvent::SoulArkExport(res) => {
+                self.ark_export_busy = false;
+                match res {
+                    Ok(ark) => {
+                        if let Some(p) = ark.ark_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                            self.ark_path_input = p.to_string();
+                        }
+                        self.ark_last_export = Some(ark.clone());
+                        if ark.ok && ark.exported {
+                            let leaks = ark.credential_leak_count.unwrap_or(0);
+                            if leaks == 0 {
+                                Some(("灵魂方舟已脱敏导出（零凭据泄露认证通过）".to_string(), true))
+                            } else {
+                                Some((format!("方舟导出检出 {leaks} 项潜在凭据风险，请核查"), false))
+                            }
+                        } else {
+                            Some((
+                                ark.error
+                                    .clone()
+                                    .or_else(|| ark.reason.clone())
+                                    .unwrap_or_else(|| "灵魂方舟导出未完成".to_string()),
+                                false,
+                            ))
+                        }
+                    }
+                    Err(e) => Some((format!("灵魂方舟导出失败: {e}"), false)),
+                }
+            }
+
+            ApiExtEvent::SoulArkVerify(res) => {
+                self.ark_verify_busy = false;
+                match res {
+                    Ok(ark) => {
+                        self.ark_last_verify = Some(ark.clone());
+                        let valid = ark.valid.unwrap_or(ark.ok && ark.errors.is_empty());
+                        let leaks = ark.credential_leak_count.unwrap_or(0);
+                        if ark.ok && valid && leaks == 0 {
+                            Some((
+                                format!(
+                                    "SHA-256 完整性校验通过（核验 {} 个文件，0 泄露）",
+                                    ark.files_checked.unwrap_or(0)
+                                ),
+                                true,
+                            ))
+                        } else {
+                            Some((
+                                ark.error
+                                    .clone()
+                                    .or_else(|| ark.reason.clone())
+                                    .unwrap_or_else(|| "灵魂方舟校验未通过，存在篡改或凭据异常".to_string()),
+                                false,
+                            ))
+                        }
+                    }
+                    Err(e) => Some((format!("SHA-256 校验失败: {e}"), false)),
+                }
+            }
+
+            ApiExtEvent::SoulArkImport(res) => {
+                self.ark_import_busy = false;
+                match res {
+                    Ok(ark) => {
+                        self.ark_last_import = Some(ark.clone());
+                        if ark.ok && !ark.blocked {
+                            if ark.dry_run {
+                                Some(("灵魂方舟演练预检通过（0 写入），可执行正式恢复".to_string(), true))
+                            } else {
+                                Some(("灵魂方舟已安全恢复完成".to_string(), true))
+                            }
+                        } else {
+                            Some((
+                                ark.error
+                                    .clone()
+                                    .or_else(|| ark.reason.clone())
+                                    .unwrap_or_else(|| "灵魂方舟导入已被安全拦截".to_string()),
+                                false,
+                            ))
+                        }
+                    }
+                    Err(e) => Some((format!("灵魂方舟导入失败: {e}"), false)),
+                }
+            }
+
             _ => None,
         }
     }
@@ -731,6 +860,7 @@ pub fn render_settings_panel(
                     render_hosts_workspaces_tab(ui, api, state, harnesses, elapsed)
                 }
                 SettingsSubTab::MobilePairing => render_mobile_pairing_tab(ui, api, state, elapsed),
+                SettingsSubTab::SoulArk => render_soul_ark_tab(ui, api, state, elapsed),
             }
 
             ui.add_space(18.0);
@@ -743,14 +873,15 @@ fn render_settings_header(
     state: &mut SettingsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
     let w = ui.available_width().max(320.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
     paint_glass_panel(
         ui.painter(),
         rect,
         14.0,
-        palette::BG_GLASS_STRONG,
-        palette::ICE_BLUE,
+        tp.bg_glass_strong,
+        tp.accent_secondary,
         true,
     );
 
@@ -765,21 +896,21 @@ fn render_settings_header(
         ic_r.center(),
         25.0,
         IconKind::Layers,
-        palette::ICE_BLUE,
+        tp.accent_secondary,
         elapsed,
     );
     inner.add_space(6.0);
     inner.vertical(|ui| {
         ui.label(
-            RichText::new("系统设置、宿主接入与手机配对")
+            RichText::new("系统设置、双世界主题与灵魂方舟")
                 .size(16.5)
                 .strong()
-                .color(palette::STARLIGHT),
+                .color(tp.text_primary),
         );
         ui.label(
-            RichText::new("模型供应商零明文凭据配置、5 大平台宿主 MCP 接入、专属通信工作区与手机 6 位配对")
+            RichText::new("双世界沉浸视觉画廊、模型零明文凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心")
                 .size(11.5)
-                .color(palette::TEXT_SECONDARY),
+                .color(tp.text_secondary),
         );
     });
 
@@ -853,6 +984,7 @@ fn render_settings_subtabs(
                             SettingsSubTab::MobilePairing => {
                                 api.fetch_pairing_status();
                             }
+                            SettingsSubTab::SoulArk => {}
                         }
                     }
                 }
@@ -868,7 +1000,7 @@ fn render_settings_subtabs(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 子页 1：模型与核心配置
+// 子页 1：双世界主题画廊 + 模型与核心配置
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn render_model_core_tab(
@@ -877,6 +1009,10 @@ fn render_model_core_tab(
     state: &mut SettingsPanelState,
     elapsed: f32,
 ) {
+    // ── 0. 双世界沉浸主题视觉画廊切换卡 ─────────────────────────────────────
+    render_dual_theme_gallery_section(ui, state, elapsed);
+    ui.add_space(12.0);
+
     // ── 1. 供应商快速选择网格 ───────────────────────────────────────────────
     glass_section_box(ui, palette::ICE_BLUE, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -2926,6 +3062,7 @@ fn collect_model_suggestions(state: &SettingsPanelState) -> Vec<String> {
 }
 
 fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin::same(16))
@@ -2934,21 +3071,22 @@ fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mu
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let fill = palette::mix_color(palette::BG_CARD, accent, 0.045, 232);
+    let fill = palette::mix_color(tp.bg_card, accent, 0.045, 232);
     paint_glass_panel_into_slot(ui.painter(), slot, rect, 14.0, fill, accent, true);
 }
 
 fn labeled_input_box(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
+    let tp = active_palette();
     ui.vertical(|ui| {
         ui.label(
             RichText::new(label)
                 .size(11.0)
-                .color(palette::TEXT_SECONDARY),
+                .color(tp.text_secondary),
         );
         ui.add_space(3.0);
         Frame::NONE
-            .fill(palette::BG_INPUT)
-            .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+            .fill(tp.bg_input)
+            .stroke(Stroke::new(1.0_f32, tp.border_glass))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {
@@ -3054,4 +3192,638 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.0.0 双世界沉浸主题画廊切换卡
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_dual_theme_gallery_section(
+    ui: &mut Ui,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let cur = active_theme();
+    let tp = active_palette();
+    glass_section_box(ui, tp.accent_primary, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                17.0,
+                match cur {
+                    ThemeId::YanqingObsidian => IconKind::Butterfly,
+                    ThemeId::DeepSeekWhale => IconKind::Whale,
+                },
+                tp.accent_primary,
+                elapsed,
+            );
+            ui.label(
+                RichText::new("双世界沉浸主题画廊")
+                    .size(15.0)
+                    .strong()
+                    .color(tp.text_primary),
+            );
+            mini_badge(ui, cur.display_name(), tp.accent_secondary);
+            ui.label(
+                RichText::new("点击切换即时热重载全站暗玻璃色板、Live2D 5 态立绘与专属舞台，并自动持久化保存")
+                    .size(11.0)
+                    .color(tp.text_muted),
+            );
+        });
+        ui.add_space(10.0);
+
+        let avail_w = ui.available_width().max(320.0);
+        if avail_w >= 620.0 {
+            let gap = 12.0_f32;
+            let card_w = ((avail_w - gap) * 0.5).max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if render_theme_world_card(ui, ThemeId::YanqingObsidian, cur, card_w, elapsed) {
+                    state.pending_theme_change = Some(ThemeId::YanqingObsidian);
+                }
+                if render_theme_world_card(ui, ThemeId::DeepSeekWhale, cur, card_w, elapsed) {
+                    state.pending_theme_change = Some(ThemeId::DeepSeekWhale);
+                }
+            });
+        } else {
+            if render_theme_world_card(ui, ThemeId::YanqingObsidian, cur, avail_w, elapsed) {
+                state.pending_theme_change = Some(ThemeId::YanqingObsidian);
+            }
+            ui.add_space(10.0);
+            if render_theme_world_card(ui, ThemeId::DeepSeekWhale, cur, avail_w, elapsed) {
+                state.pending_theme_change = Some(ThemeId::DeepSeekWhale);
+            }
+        }
+    });
+}
+
+fn render_theme_world_card(
+    ui: &mut Ui,
+    target: ThemeId,
+    active: ThemeId,
+    width: f32,
+    elapsed: f32,
+) -> bool {
+    let is_active = target == active;
+    let tpal = target.palette();
+    let card_h = 158.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("theme_card_hov"), resp.hovered(), 0.16);
+    let sel = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("theme_card_sel"), is_active, 0.20);
+
+    let (title, tagline, desc, icon, swatches) = match target {
+        ThemeId::YanqingObsidian => (
+            "墨曜蝶影 · Obsidian",
+            "冰蓝渐紫 · 蓝紫晶蝶 · 墨曜天文书房",
+            "冰蓝紫晶长发、蓝紫晶蝶发饰、深空夜帷星盘与暖灯书房氛围，冷静澄澈的黑曜石极光主场。",
+            IconKind::Butterfly,
+            [
+                tpal.bg_void,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.accent_highlight,
+            ],
+        ),
+        ThemeId::DeepSeekWhale => (
+            "大肥鱼 · 深海鲸歌",
+            "钴蓝鲸尾 · 海沫气泡 · 深海鎏金水殿",
+            "钴蓝波浪长发、呆毛与鲸鳍耳、白围裙小蓝鲸、深海丁达尔光束与鎏金潮汐环，通透灵动的深海主场。",
+            IconKind::Whale,
+            [
+                tpal.bg_void,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.accent_highlight,
+            ],
+        ),
+    };
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(14);
+        let accent = tpal.accent_primary;
+
+        if sel > 0.02 || hov > 0.02 {
+            let glow_a = ((28.0 * sel).max(18.0 * hov)) as u8;
+            p.rect_filled(
+                rect.expand(2.6),
+                CornerRadius::same(16),
+                palette::with_alpha(accent, glow_a),
+            );
+        }
+
+        // 独立预览对应世界底色，让用户切之前就能直观感受两套深色世界的差异
+        let card_fill = palette::mix_color(tpal.bg_card, accent, 0.06 + 0.08 * sel + 0.04 * hov, 240);
+        p.rect_filled(rect, cr, card_fill);
+
+        // 右上角专属氛围径向辉光（Theme A 紫晶暖灯 / Theme B 钴蓝丁达尔鎏金）
+        let clipped = p.with_clip_rect(rect);
+        paint_radial_glow(
+            &clipped,
+            pos2(rect.right() - 48.0, rect.top() + 34.0),
+            92.0,
+            tpal.accent_primary,
+            (32.0 + 20.0 * sel + 12.0 * hov) as u8,
+        );
+        paint_radial_glow(
+            &clipped,
+            pos2(rect.right() - 22.0, rect.bottom() - 26.0),
+            76.0,
+            tpal.accent_highlight,
+            (22.0 + 16.0 * sel) as u8,
+        );
+
+        let border_col = if is_active {
+            palette::with_alpha(accent, 220)
+        } else {
+            palette::mix_color(tpal.border_glass, accent, 0.30 + 0.55 * hov, 185)
+        };
+        p.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(if is_active { 1.6_f32 } else { 1.0_f32 }, border_col),
+            StrokeKind::Inside,
+        );
+        paint_fading_hairline(
+            p,
+            rect.left() + 16.0,
+            rect.right() - 16.0,
+            rect.top() + 1.2,
+            1.2,
+            palette::mix_color(tpal.text_primary, accent, 0.45, (72.0 + 96.0 * sel) as u8),
+        );
+    }
+
+    let mut switch_clicked = resp.clicked();
+    let mut inner_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(16.0, 13.0)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+
+    inner_ui.horizontal(|ui| {
+        let (ic_r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+        ui.painter().circle_filled(
+            ic_r.center(),
+            14.5,
+            palette::with_alpha(tpal.accent_primary, 40),
+        );
+        ui.painter().circle_stroke(
+            ic_r.center(),
+            14.5,
+            Stroke::new(1.0_f32, palette::with_alpha(tpal.accent_secondary, 155)),
+        );
+        paint_icon(
+            ui.painter(),
+            ic_r.center(),
+            17.0,
+            icon,
+            tpal.accent_secondary,
+            elapsed,
+        );
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(
+                RichText::new(title)
+                    .size(14.5)
+                    .strong()
+                    .color(tpal.text_primary),
+            );
+            ui.label(
+                RichText::new(tagline)
+                    .size(10.8)
+                    .color(tpal.accent_secondary),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if is_active {
+                mini_badge(ui, "当前世界", tpal.accent_highlight);
+            } else if mini_chip(ui, "切换至此世界", false, tpal.accent_primary).clicked() {
+                switch_clicked = true;
+            }
+        });
+    });
+
+    inner_ui.add_space(8.0);
+    inner_ui.label(
+        RichText::new(desc)
+            .size(11.6)
+            .color(tpal.text_secondary),
+    );
+
+    inner_ui.add_space(10.0);
+    // 4 色色板预览珠 + 资产标识
+    inner_ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("色板预览")
+                .size(10.5)
+                .color(tpal.text_muted),
+        );
+        ui.add_space(4.0);
+        for sw in swatches {
+            let (sr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            ui.painter().circle_filled(sr.center(), 6.8, sw);
+            ui.painter().circle_stroke(
+                sr.center(),
+                6.8,
+                Stroke::new(1.0_f32, palette::with_alpha(tpal.text_primary, 130)),
+            );
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(target.as_str())
+                    .size(10.0)
+                    .monospace()
+                    .color(tpal.text_muted),
+            );
+        });
+    });
+
+    switch_clicked && !is_active
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 子页 4：Soul Ark 灵魂方舟迁徙中心（一键脱敏导出 + SHA-256 校验 + 安全恢复/预演）
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_soul_ark_tab(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+
+    // ── 1. 一键脱敏导出区 ───────────────────────────────────────────────────
+    glass_section_box(ui, palette::AURORA_TEAL, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                18.5,
+                IconKind::ArkShield,
+                palette::AURORA_TEAL,
+                elapsed,
+            );
+            ui.label(
+                RichText::new("Soul Ark 灵魂方舟迁徙中心")
+                    .size(15.0)
+                    .strong()
+                    .color(tp.text_primary),
+            );
+            mini_badge(ui, "零凭据泄露认证", palette::NEON_CYAN);
+        });
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("一键打包导出《墨》账本、会话归档、图谱元数据与主题偏好，全程剥离 API Key / Token 等敏感凭据并签发 SHA-256 完整性清单。")
+                .size(11.5)
+                .color(tp.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2((ui.available_width() - 180.0).clamp(200.0, 420.0), 46.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    labeled_input_box(
+                        ui,
+                        "可选方舟标签 (label)",
+                        &mut state.ark_export_label,
+                        "例如 release-v2-backup 或 workstation-migrate",
+                        false,
+                    );
+                },
+            );
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.add_space(17.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::ArkShield),
+                    if state.ark_export_busy {
+                        "正在脱敏导出..."
+                    } else {
+                        "导出灵魂方舟"
+                    },
+                    palette::NEON_CYAN,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.ark_export_busy
+                {
+                    state.ark_export_busy = true;
+                    let label = {
+                        let s = state.ark_export_label.trim();
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(s.to_string())
+                        }
+                    };
+                    api.export_soul_ark(label);
+                }
+            });
+        });
+
+        if let Some(exp) = state.ark_last_export.clone() {
+            ui.add_space(10.0);
+            render_ark_result_card(ui, state, "最新导出回执", &exp, elapsed);
+        }
+    });
+
+    ui.add_space(12.0);
+
+    // ── 2. SHA-256 完整性校验 & 安全恢复/预演区 ──────────────────────────────
+    glass_section_box(ui, palette::ICE_BLUE, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                16.0,
+                IconKind::DualCoreShield,
+                palette::ICE_BLUE,
+                elapsed,
+            );
+            ui.label(
+                RichText::new("完整性 SHA-256 校验与安全恢复")
+                    .size(14.5)
+                    .strong()
+                    .color(tp.text_primary),
+            );
+        });
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new("建议先执行「SHA-256 校验」与「演练预检 (Dry Run)」，确认零篡改与零凭据泄露后再执行正式恢复。")
+                .size(11.3)
+                .color(tp.text_secondary),
+        );
+        ui.add_space(9.0);
+
+        ui.columns(2, |cols| {
+            labeled_input_box(
+                &mut cols[0],
+                "灵魂方舟路径 (arkPath)",
+                &mut state.ark_path_input,
+                "输入方舟目录或压缩包路径（导出后将自动填入）",
+                false,
+            );
+            labeled_input_box(
+                &mut cols[1],
+                "恢复目标目录 (可选 targetDir，留空为默认数据域)",
+                &mut state.ark_target_dir_input,
+                "留空则恢复至当前 AgentSoul 数据目录",
+                false,
+            );
+        });
+
+        ui.add_space(10.0);
+        let has_path = !state.ark_path_input.trim().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                if state.ark_verify_busy {
+                    "校验中..."
+                } else {
+                    "SHA-256 校验"
+                },
+                palette::ICE_BLUE,
+                has_path && !state.ark_verify_busy,
+                elapsed,
+            )
+            .clicked()
+                && has_path
+                && !state.ark_verify_busy
+            {
+                state.ark_verify_busy = true;
+                api.verify_soul_ark(state.ark_path_input.trim().to_string());
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.ark_import_busy {
+                    "演练中..."
+                } else {
+                    "演练预检 (Dry Run)"
+                },
+                palette::AMBER,
+                has_path && !state.ark_import_busy,
+                elapsed,
+            )
+            .clicked()
+                && has_path
+                && !state.ark_import_busy
+            {
+                state.ark_import_busy = true;
+                let target = {
+                    let s = state.ark_target_dir_input.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                };
+                api.import_soul_ark(state.ark_path_input.trim().to_string(), target, true);
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::ArkShield),
+                if state.ark_import_busy {
+                    "恢复中..."
+                } else {
+                    "执行恢复"
+                },
+                palette::NEON_CYAN,
+                has_path && !state.ark_import_busy,
+                elapsed,
+            )
+            .clicked()
+                && has_path
+                && !state.ark_import_busy
+            {
+                state.ark_import_busy = true;
+                let target = {
+                    let s = state.ark_target_dir_input.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_string())
+                    }
+                };
+                api.import_soul_ark(state.ark_path_input.trim().to_string(), target, false);
+            }
+        });
+
+        if let Some(ver) = state.ark_last_verify.clone() {
+            ui.add_space(10.0);
+            render_ark_result_card(ui, state, "SHA-256 完整性校验报告", &ver, elapsed);
+        }
+        if let Some(imp) = state.ark_last_import.clone() {
+            ui.add_space(10.0);
+            let title = if imp.dry_run {
+                "演练预检报告 (Dry Run · 0 写入)"
+            } else {
+                "正式恢复导入回执"
+            };
+            render_ark_result_card(ui, state, title, &imp, elapsed);
+        }
+    });
+}
+
+fn render_ark_result_card(
+    ui: &mut Ui,
+    state: &mut SettingsPanelState,
+    heading: &str,
+    ark: &SoulArkResponse,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let leaks = ark.credential_leak_count.unwrap_or(0);
+    let valid_flag = ark.valid.unwrap_or(ark.ok && ark.errors.is_empty());
+    let healthy = ark.ok && valid_flag && !ark.blocked && leaks == 0 && ark.errors.is_empty();
+    let accent = if healthy {
+        palette::NEON_CYAN
+    } else {
+        palette::SOFT_RED
+    };
+
+    Frame::NONE
+        .fill(palette::mix_color(tp.bg_input, accent, 0.08, 232))
+        .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 145)))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    13.5,
+                    if healthy { IconKind::Check } else { IconKind::Error },
+                    accent,
+                    elapsed,
+                );
+                ui.label(
+                    RichText::new(heading)
+                        .size(12.8)
+                        .strong()
+                        .color(accent),
+                );
+                if leaks == 0 {
+                    mini_badge(ui, "零凭据泄露认证 (0 项)", palette::NEON_CYAN);
+                } else {
+                    mini_badge(ui, &format!("检出凭据风险 {leaks} 项"), palette::SOFT_RED);
+                }
+                if let Some(fc) = ark.files_checked {
+                    mini_badge(ui, &format!("核验 {fc} 文件"), palette::ICE_BLUE);
+                }
+                if ark.dry_run {
+                    mini_badge(ui, "Dry Run", palette::AMBER);
+                }
+                if ark.blocked {
+                    mini_badge(ui, "已安全拦截", palette::SOFT_RED);
+                }
+            });
+
+            if let Some(path) = ark.ark_path.as_deref() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("方舟路径:").size(11.0).color(tp.text_muted));
+                    ui.label(
+                        RichText::new(path)
+                            .size(11.0)
+                            .monospace()
+                            .color(tp.text_primary),
+                    );
+                    if mini_chip(ui, "复制路径", false, palette::ICE_BLUE).clicked() {
+                        ui.ctx().copy_text(path.to_string());
+                        state.copied_hint = Some(("已复制 Soul Ark 方舟路径".to_string(), elapsed + 2.2));
+                    }
+                });
+            }
+
+            if let Some(sha) = ark.manifest_sha256.as_deref() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Manifest SHA-256:").size(11.0).color(tp.text_muted));
+                    ui.label(
+                        RichText::new(sha)
+                            .size(10.8)
+                            .monospace()
+                            .color(palette::AURORA_TEAL),
+                    );
+                    if mini_chip(ui, "复制摘要", false, palette::AURORA_TEAL).clicked() {
+                        ui.ctx().copy_text(sha.to_string());
+                        state.copied_hint = Some(("已复制 SHA-256 校验摘要".to_string(), elapsed + 2.2));
+                    }
+                });
+            }
+
+            if let Some(receipt) = ark.receipt_path.as_deref() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("恢复回执:").size(11.0).color(tp.text_muted));
+                    ui.label(
+                        RichText::new(receipt)
+                            .size(10.8)
+                            .monospace()
+                            .color(tp.text_secondary),
+                    );
+                });
+            }
+
+            // 展开各类条数统计 counts
+            if let Some(counts_obj) = ark.counts.as_ref().and_then(|v| v.as_object()) {
+                if !counts_obj.is_empty() {
+                    ui.add_space(7.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (k, v) in counts_obj {
+                            let val_txt = match v {
+                                Value::Number(n) => n.to_string(),
+                                Value::String(s) => s.clone(),
+                                Value::Bool(b) => if *b { "是" } else { "否" }.to_string(),
+                                other => other.to_string(),
+                            };
+                            mini_badge(ui, &format!("{k}: {val_txt}"), palette::ICE_BLUE);
+                        }
+                    });
+                }
+            }
+
+            // 任何篡改或异常项明确标红展示
+            if !ark.errors.is_empty() {
+                ui.add_space(7.0);
+                for err in &ark.errors {
+                    ui.label(
+                        RichText::new(format!("异常项: {err}"))
+                            .size(11.2)
+                            .color(palette::SOFT_RED),
+                    );
+                }
+            } else if let Some(err) = ark.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("错误详情: {err}"))
+                        .size(11.2)
+                        .color(palette::SOFT_RED),
+                );
+            }
+        });
 }

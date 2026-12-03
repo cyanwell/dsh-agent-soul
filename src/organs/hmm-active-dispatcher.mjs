@@ -9,10 +9,64 @@
 //      经由 sessionRouter.deliverToHostSession 真实投递动态推理链（支持防抖、指纹去重与会话自愈）并留存投递历史。
 
 import { normalizeHostId } from '../federation/session-router.mjs';
+import { SYSTEM_SEED_SESSION_ID } from './ledger-service.mjs';
 
 const DEFAULT_DEBOUNCE_MS = 1200;
 const DEFAULT_MAX_HISTORY = 20;
 const MAX_WINDOWS = 128;
+const MAX_CANDIDATES = 120;
+const CANONICAL_UUID_RE = /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const CANDIDATE_MO_TYPES = Object.freeze(['fact', 'gain', 'loss']);
+
+const LOSS_HINT_RE = /(?:失败|报错|崩溃|踩坑|超标|异常|退化|阻塞|故障|教训|缺陷|死锁|污染|超时|漏洞|失联|偏高|偏低|误杀|泄露)/;
+const GAIN_HINT_RE = /(?:完成|通过|合格|稳定|提升|优化|突破|解决|降至|提速|达标|上线|修复|打通|良率|成功|验证完成)/;
+
+function inferCandidateType(text) {
+  const s = String(text == null ? '' : text);
+  if (LOSS_HINT_RE.test(s) && !GAIN_HINT_RE.test(s)) return 'loss';
+  if (GAIN_HINT_RE.test(s)) return 'gain';
+  if (LOSS_HINT_RE.test(s)) return 'loss';
+  return 'fact';
+}
+
+function normalizeCandidateRef(rawRef, sessionId) {
+  const s = String(rawRef == null ? '' : rawRef).trim();
+  if (/^(?:墨:[1-9]\d{0,11}|(?:log|v4log):[^#\s]+#seq=\d+|file:[^\r\n]+:[1-9]\d{0,9}(?:-[1-9]\d{0,9})?|session:[A-Za-z0-9._~:-]{1,128}|echo:[A-Za-z0-9._~:#/-]{1,160})$/.test(s)) {
+    return s;
+  }
+  if (s.startsWith('idx:')) {
+    const id = s.slice(4).replace(/[^A-Za-z0-9._~:#/-]/g, '').slice(0, 160);
+    if (id && /[A-Za-z0-9]/.test(id)) return 'echo:' + id;
+  }
+  const safeSess = String(sessionId || 'default').replace(/[^A-Za-z0-9._~:-]/g, '-').slice(0, 120) || 'default';
+  return 'session:' + (/[A-Za-z0-9]/.test(safeSess) ? safeSess : 'default');
+}
+
+function buildCompactMcpDelta(action, activeChain, stageVersion) {
+  if (!activeChain || typeof activeChain !== 'object') return null;
+  const ver = Number(stageVersion || activeChain.stageVersion || 1);
+  const sig = `${activeChain.chainId || 'chain'}:v${ver}:${activeChain.primaryPtr || activeChain.primaryNodeId || ''}`;
+  const viaEdges = Array.isArray(activeChain.viaEdges) && activeChain.viaEdges.length
+    ? activeChain.viaEdges.slice(0, 6)
+    : Array.from(new Set((activeChain.reasoningTrace || []).map((s) => s && s.viaEdge).filter(Boolean))).slice(0, 6);
+  return {
+    sig,
+    payload: {
+      action,
+      chainId: activeChain.chainId || null,
+      stageVersion: ver,
+      primaryPtr: activeChain.primaryPtr || null,
+      primaryNodeId: activeChain.primaryNodeId || null,
+      primarySid: activeChain.primarySid || null,
+      crossSession: Boolean(activeChain.crossSession),
+      crossPlatform: Boolean(activeChain.crossPlatform),
+      weight: Math.round((Number(activeChain.loadedWeight || 0)) * 10000) / 10000,
+      viaEdges,
+      snippet: activeChain.snippet ? String(activeChain.snippet).slice(0, 180) : null,
+    },
+  };
+}
 
 /**
  * 将 activeChain 渲染为逐字节稳定的动态推理链文本块。
@@ -74,6 +128,9 @@ export function createHmmActiveDispatcher({
 
   /** @type {Map<string, object>} sessionId -> SessionObservationWindow */
   const windows = new Map();
+  /** @type {Map<string, object>} candidateId -> MoCandidate（仅内存待审队列，经人工确认才写 SQLite） */
+  const candidates = new Map();
+  let candidateSeq = 0;
 
   function ensureWindow(sessionId, meta = {}, ts = nowMs()) {
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
@@ -102,6 +159,9 @@ export function createHmmActiveDispatcher({
         lastDeliveredSig: null,
         loadedChainBlock: '',
         loadedChainSig: null,
+        lastChainAction: 'observing',
+        pendingMcpDelta: null,
+        lastConsumedMcpSig: null,
         deliveryCount: 0,
         suppressedCount: 0,
         deliveryHistory: [],
@@ -197,6 +257,11 @@ export function createHmmActiveDispatcher({
     nowMs: explicitNowMs = undefined,
     forceDeliver = false,
     runTurn = false,
+    extractCandidate: wantExtractCandidate = false,
+    candidateType = null,
+    candidateText = null,
+    candidateRef = null,
+    candidateFeel = null,
   } = {}) {
     const ts = Number.isFinite(Number(explicitNowMs)) ? Number(explicitNowMs) : nowMs();
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
@@ -223,7 +288,9 @@ export function createHmmActiveDispatcher({
       workspace: effWorkspace || null,
     });
 
-    // 同步维护 Native / 通用稳定推理链文本槽位
+    win.lastChainAction = pulse.chainAction;
+
+    // 同步维护 Native / 通用稳定推理链文本槽位 + 无打扰 MCP 增量回执槽位
     if (pulse.chainAction === 'loaded' || pulse.chainAction === 'updated') {
       const nextSig = pulse.activeChain
         ? `${pulse.activeChain.chainId}:v${pulse.stageVersion}:${pulse.activeChain.primaryPtr}`
@@ -232,13 +299,23 @@ export function createHmmActiveDispatcher({
         win.loadedChainBlock = renderActiveChainBlock(pulse.activeChain);
         win.loadedChainSig = nextSig;
       }
+      if (pulse.activeChain && nextSig && nextSig !== win.lastConsumedMcpSig) {
+        win.pendingMcpDelta = buildCompactMcpDelta(pulse.chainAction, pulse.activeChain, pulse.stageVersion);
+      } else {
+        win.pendingMcpDelta = null;
+      }
     } else if (pulse.chainAction === 'held') {
-      // 话题维持期间绝不改动 loadedChainBlock，亦不重复投递！
+      // 话题维持期间绝不改动 loadedChainBlock，亦不重复投递，且 MCP 增量回执严格返回 null！
       win.suppressedCount += 1;
+      win.pendingMcpDelta = null;
     } else if (pulse.chainAction === 'unloaded') {
       win.loadedChainBlock = '';
       win.loadedChainSig = null;
       win.lastDeliveredSig = null;
+      win.pendingMcpDelta = null;
+      win.lastConsumedMcpSig = null;
+    } else {
+      win.pendingMcpDelta = null;
     }
 
     let delivery = {
@@ -441,11 +518,350 @@ export function createHmmActiveDispatcher({
       }
     }
 
+    // 候选《墨》自动提炼：窗口到达 updated（阶段性成果）或显式 extractCandidate 时产出结构化候选
+    // 铁律：仅允许 fact / gain / loss，绝不自动生成已生效 promise，等待人工确认才写 SQLite！
+    let extractedCandidate = null;
+    if (pulse.chainAction === 'updated' || wantExtractCandidate === true) {
+      const extRes = extractCandidate({
+        sessionId: sid,
+        host: effHost,
+        type: candidateType || undefined,
+        text: candidateText || text || (pulse.activeChain && pulse.activeChain.snippet) || '',
+        ref: candidateRef || (pulse.activeChain && pulse.activeChain.primaryPtr) || null,
+        feel: candidateFeel || null,
+        activeChain: pulse.activeChain,
+        stageVersion: pulse.stageVersion,
+        dedupeByStage: wantExtractCandidate !== true,
+        ts,
+      });
+      if (extRes && extRes.ok && extRes.candidate) {
+        extractedCandidate = extRes.candidate;
+      }
+    }
+
     return {
       ...pulse,
       delivery,
       loadedChainBlock: win.loadedChainBlock || null,
+      ...(extractedCandidate ? { extractedCandidate } : {}),
     };
+  }
+
+  /**
+   * 候选《墨》提炼入队（仅内存队列，绝不自动写盘，严格禁止生成 promise）。
+   */
+  function extractCandidate({
+    sessionId,
+    host = null,
+    type = null,
+    text = '',
+    ref = null,
+    feel = null,
+    activeChain = null,
+    stageVersion = null,
+    dedupeByStage = false,
+    ts = nowMs(),
+  } = {}) {
+    const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
+    const rawType = type == null ? '' : String(type).trim().toLowerCase();
+    if (rawType === 'promise') {
+      return {
+        ok: false,
+        code: 'PROMISE_HUMAN_REQUIRED',
+        error: '候选《墨》严禁生成 promise，承诺必须由人工主导经双闸门签署',
+      };
+    }
+
+    const win = windows.get(sid) || null;
+    const chain = activeChain || (typeof tracker.getActiveChain === 'function' ? tracker.getActiveChain(sid) : null);
+    const bodyText = String(text || (chain && chain.snippet) || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+    if (!bodyText) {
+      return { ok: false, code: 'EMPTY_CANDIDATE_TEXT', error: '候选《墨》正文不能为空' };
+    }
+
+    const finalType = CANDIDATE_MO_TYPES.includes(rawType) ? rawType : inferCandidateType(bodyText);
+    const finalRef = normalizeCandidateRef(ref || (chain && chain.primaryPtr) || '', sid);
+    const chainId = chain ? chain.chainId : null;
+    const ver = stageVersion != null ? Number(stageVersion) : (chain ? Number(chain.stageVersion || 0) : 0);
+
+    // 自动提炼按 (sessionId, chainId, stageVersion) 去重；显式提炼仅按 (sessionId, type, text) 精确去重
+    for (const existing of candidates.values()) {
+      if (existing.status !== 'pending' || existing.sessionId !== sid) continue;
+      if (dedupeByStage && chainId && ver > 0 && existing.chainId === chainId && existing.stageVersion === ver) {
+        return { ok: true, deduplicated: true, candidate: { ...existing } };
+      }
+      if (existing.type === finalType && existing.text === bodyText) {
+        return { ok: true, deduplicated: true, candidate: { ...existing } };
+      }
+    }
+
+    while (candidates.size >= MAX_CANDIDATES) {
+      let evictKey = null;
+      for (const [k, v] of candidates) {
+        if (v.status !== 'pending') { evictKey = k; break; }
+      }
+      if (!evictKey) evictKey = candidates.keys().next().value;
+      if (evictKey === undefined) break;
+      candidates.delete(evictKey);
+    }
+
+    candidateSeq += 1;
+    const id = `cand-${ts}-${candidateSeq}`;
+    const rec = {
+      id,
+      sessionId: sid,
+      host: normalizeHostId(host || (win && win.host) || 'native') || 'native',
+      type: finalType,
+      text: bodyText,
+      ref: finalRef,
+      feel: feel == null ? null : String(feel).trim().slice(0, 160) || null,
+      status: 'pending',
+      chainId,
+      stageVersion: ver,
+      primaryPtr: chain ? chain.primaryPtr : null,
+      crossPlatform: Boolean(chain && chain.crossPlatform),
+      sourceTerms: chain && Array.isArray(chain.sourceTerms) ? chain.sourceTerms.slice(0, 8) : [],
+      createdAt: new Date(ts).toISOString(),
+      decidedAt: null,
+      ledgerRowId: null,
+    };
+    candidates.set(id, rec);
+    return { ok: true, deduplicated: false, candidate: { ...rec } };
+  }
+
+  function listCandidates({ status = 'pending', sessionId = null, limit = 50 } = {}) {
+    const wantStatus = String(status == null ? 'pending' : status).trim().toLowerCase();
+    const wantSid = sessionId ? String(sessionId).trim() : null;
+    const cap = Number.isFinite(Number(limit)) && Number(limit) > 0
+      ? Math.max(1, Math.min(200, Math.floor(Number(limit))))
+      : 50;
+
+    let pendingCount = 0;
+    const matched = [];
+    for (const c of candidates.values()) {
+      if (c.status === 'pending') pendingCount += 1;
+      if (wantStatus !== 'all' && c.status !== wantStatus) continue;
+      if (wantSid && c.sessionId !== wantSid) continue;
+      matched.push({ ...c });
+    }
+    matched.reverse();
+    return {
+      ok: true,
+      count: matched.slice(0, cap).length,
+      totalMatched: matched.length,
+      pendingCount,
+      candidates: matched.slice(0, cap),
+    };
+  }
+
+  function getCandidate(id) {
+    const key = String(id == null ? '' : id).trim();
+    if (!key) return null;
+    const rec = candidates.get(key);
+    return rec ? { ...rec } : null;
+  }
+
+  /**
+   * 审核决策候选《墨》：accept（写入 SQLite mo_ledger）或 dismiss（忽略）。
+   * 铁律：readonly 硬拒 SOUL_READONLY；promise 硬拒 PROMISE_HUMAN_REQUIRED！
+   */
+  async function decideCandidate({
+    id,
+    decision,
+    type = null,
+    text = null,
+    ref = null,
+    feel = undefined,
+    sessionId = null,
+    ledgerService = null,
+    readonly = false,
+    ts = nowMs(),
+  } = {}) {
+    if (readonly === true) {
+      return {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止审核写入候选《墨》',
+      };
+    }
+
+    const candId = String(id == null ? '' : id).trim();
+    const act = String(decision == null ? '' : decision).trim().toLowerCase();
+    if (!candId) {
+      return { ok: false, code: 'INVALID_INPUT', error: '缺少候选 id' };
+    }
+    if (act !== 'accept' && act !== 'dismiss') {
+      return { ok: false, code: 'INVALID_INPUT', error: 'decision 仅支持 accept | dismiss' };
+    }
+
+    const overrideType = type == null ? '' : String(type).trim().toLowerCase();
+    if (overrideType === 'promise') {
+      return {
+        ok: false,
+        code: 'PROMISE_HUMAN_REQUIRED',
+        error: '候选《墨》决策接口硬拒 promise，承诺必须由人工主导走双闸门签署',
+      };
+    }
+
+    const rec = candidates.get(candId);
+    if (!rec) {
+      return { ok: false, code: 'CANDIDATE_NOT_FOUND', error: '未找到指定候选《墨》: ' + candId };
+    }
+    if (rec.type === 'promise') {
+      return {
+        ok: false,
+        code: 'PROMISE_HUMAN_REQUIRED',
+        error: '候选《墨》决策接口硬拒 promise，承诺必须由人工主导走双闸门签署',
+      };
+    }
+    if (rec.status !== 'pending') {
+      return {
+        ok: false,
+        code: 'CANDIDATE_ALREADY_DECIDED',
+        error: '该候选已被处理（当前状态: ' + rec.status + '）',
+        candidate: { ...rec },
+      };
+    }
+
+    const decidedAt = new Date(ts).toISOString();
+    if (act === 'dismiss') {
+      rec.status = 'dismissed';
+      rec.decidedAt = decidedAt;
+      return { ok: true, decision: 'dismiss', candidate: { ...rec } };
+    }
+
+    // accept 分支：严格校验类型白名单（fact / gain / loss）并写入 SQLite mo_ledger
+    const finalType = overrideType || rec.type;
+    if (!CANDIDATE_MO_TYPES.includes(finalType)) {
+      return {
+        ok: false,
+        code: finalType === 'promise' ? 'PROMISE_HUMAN_REQUIRED' : 'BAD_TYPE',
+        error: '候选《墨》确认入库仅允许 fact / gain / loss，收到: ' + finalType,
+      };
+    }
+    const finalText = text != null && String(text).trim() ? String(text).trim().slice(0, 600) : rec.text;
+    const finalRef = ref != null && String(ref).trim() ? String(ref).trim() : rec.ref;
+    const finalFeel = feel !== undefined ? (feel == null ? null : String(feel).trim() || null) : rec.feel;
+
+    if (!ledgerService || typeof ledgerService.append !== 'function') {
+      return {
+        ok: false,
+        code: 'LEDGER_SERVICE_UNAVAILABLE',
+        error: 'SQLite《墨》账本服务不可用，无法写入 mo_ledger',
+      };
+    }
+
+    const rawActorSid = String(sessionId || '').trim();
+    const actorSessionId = CANONICAL_UUID_RE.test(rawActorSid) ? rawActorSid : SYSTEM_SEED_SESSION_ID;
+
+    const appendRes = await ledgerService.append({
+      type: finalType,
+      text: finalText,
+      ref: finalRef,
+      feel: finalFeel,
+      sessionId: actorSessionId,
+      byUser: true,
+      allowPromise: false,
+    });
+    if (!appendRes || !appendRes.ok) {
+      return {
+        ok: false,
+        code: (appendRes && appendRes.code) || 'LEDGER_WRITE_FAILED',
+        error: (appendRes && (appendRes.message || appendRes.error)) || '写入 SQLite mo_ledger 失败',
+        candidate: { ...rec },
+      };
+    }
+
+    rec.type = finalType;
+    rec.text = finalText;
+    rec.ref = finalRef;
+    rec.feel = finalFeel;
+    rec.status = 'accepted';
+    rec.decidedAt = decidedAt;
+    rec.ledgerRowId = appendRes.row ? appendRes.row.rowId : null;
+
+    return {
+      ok: true,
+      decision: 'accept',
+      candidate: { ...rec },
+      ledgerRow: appendRes.row || null,
+    };
+  }
+
+  /**
+   * 隐式采纳与降噪闭环：代理至底层 tracker.evaluateImplicitAdoption。
+   */
+  function evaluateImplicitAdoption({
+    sessionId,
+    assistantText,
+    graphDb = null,
+    readonly = false,
+    edgeReinforceDelta = 0.05,
+    ignoreThreshold = 3,
+    nowMs: explicitNowMs = undefined,
+  } = {}) {
+    if (typeof tracker.evaluateImplicitAdoption !== 'function') {
+      return { ok: false, code: 'IMPLICIT_ADOPTION_UNSUPPORTED', evaluated: false, adopted: false, damped: false };
+    }
+    const ts = Number.isFinite(Number(explicitNowMs)) ? Number(explicitNowMs) : nowMs();
+    return tracker.evaluateImplicitAdoption({
+      sessionId,
+      assistantText,
+      graphDb,
+      readonly,
+      edgeReinforceDelta,
+      ignoreThreshold,
+      nowMs: ts,
+    });
+  }
+
+  /**
+   * 无打扰 MCP 增量回执接口：
+   *   - 仅当窗口刚进入 loaded 或 updated 且该版本尚未随 MCP 回执送出时，返回紧凑 JSON 摘要；
+   *   - held / observing / unloaded 状态下严格返回 null（0 字节不占上下文）！
+   */
+  function consumePendingMcpDelta(sessionIdOrOpts) {
+    const rawSid = (sessionIdOrOpts && typeof sessionIdOrOpts === 'object')
+      ? sessionIdOrOpts.sessionId
+      : sessionIdOrOpts;
+    const sid = String(rawSid == null ? '' : rawSid).trim() || 'default';
+    const win = windows.get(sid) || null;
+    const trackerState = typeof tracker.getSessionState === 'function' ? tracker.getSessionState(sid) : null;
+    const effectiveState = (trackerState && trackerState.exists && trackerState.windowState)
+      ? trackerState.windowState
+      : (win ? win.lastChainAction : 'observing');
+
+    // 硬守卫：held / observing / unloaded 一律严格返回 null，0 字节不打扰上下文
+    if (effectiveState !== 'loaded' && effectiveState !== 'updated') {
+      if (win) win.pendingMcpDelta = null;
+      return null;
+    }
+
+    if (win && win.pendingMcpDelta && win.pendingMcpDelta.sig !== win.lastConsumedMcpSig) {
+      const delta = win.pendingMcpDelta;
+      win.lastConsumedMcpSig = delta.sig;
+      win.pendingMcpDelta = null;
+      return { ...delta.payload };
+    }
+
+    // 兜底：若调用方绕过 observeAndDeliver 直接调用了 tracker.observeTurn 进入 loaded/updated
+    const activeChain = trackerState && trackerState.activeChain;
+    if (activeChain) {
+      const built = buildCompactMcpDelta(effectiveState, activeChain, trackerState.stageVersion);
+      if (built) {
+        const targetWin = win || ensureWindow(sid, {}, nowMs());
+        if (built.sig !== targetWin.lastConsumedMcpSig) {
+          targetWin.lastConsumedMcpSig = built.sig;
+          targetWin.pendingMcpDelta = null;
+          return { ...built.payload };
+        }
+      }
+    }
+
+    return null;
   }
 
   /**
@@ -472,6 +888,7 @@ export function createHmmActiveDispatcher({
       workspace: (win && win.workspace) || base.workspace || null,
       targetSessionId: win ? win.targetSessionId : sid,
       hasLoadedBlock: Boolean(win && win.loadedChainBlock),
+      hasPendingMcpDelta: Boolean(win && win.pendingMcpDelta && (base.windowState === 'loaded' || base.windowState === 'updated')),
       deliveryCount: win ? win.deliveryCount : history.length,
       suppressedCount: win ? win.suppressedCount : 0,
       deliveryHistory: history,
@@ -538,10 +955,14 @@ export function createHmmActiveDispatcher({
   function resetWindow(sessionId) {
     if (sessionId === '*') {
       windows.clear();
+      candidates.clear();
       return tracker.resetSession('*');
     }
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
     windows.delete(sid);
+    for (const [k, c] of Array.from(candidates.entries())) {
+      if (c.sessionId === sid && c.status === 'pending') candidates.delete(k);
+    }
     return tracker.resetSession(sid);
   }
 
@@ -554,6 +975,12 @@ export function createHmmActiveDispatcher({
     listWindows,
     resetWindow,
     renderActiveChainBlock,
+    consumePendingMcpDelta,
+    evaluateImplicitAdoption,
+    extractCandidate,
+    listCandidates,
+    getCandidate,
+    decideCandidate,
     tracker,
   };
 }

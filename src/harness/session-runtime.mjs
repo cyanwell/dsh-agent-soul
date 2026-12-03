@@ -12,6 +12,7 @@
 
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
+import { normalizeReasoningEffort, REASONING_EFFORT_LEVELS } from '../llm/providers.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -86,6 +87,62 @@ export function createHarnessRuntime({
   const subtaskBySession = new Map();
   /** @type {Map<string, Set<string>>} parentSessionId -> Set<subtaskId> */
   const childrenByParent = new Map();
+  /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, updatedAt: string }>} */
+  const sessionModelConfigs = new Map();
+  /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
+  const sessionTelemetry = new Map();
+
+  function setSessionModelConfig(sessionId, patch = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, error: 'setSessionModelConfig 需要非空 sessionId' };
+    const prev = sessionModelConfigs.get(sid) || { provider: '', model: '', reasoningEffort: '' };
+    const next = { ...prev };
+    if (patch.provider !== undefined) next.provider = String(patch.provider || '').trim();
+    if (patch.model !== undefined) next.model = String(patch.model || '').trim();
+    if (patch.reasoningEffort !== undefined) {
+      if (patch.reasoningEffort === '' || patch.reasoningEffort === null) {
+        next.reasoningEffort = '';
+      } else {
+        const eff = normalizeReasoningEffort(patch.reasoningEffort);
+        if (!eff) {
+          return {
+            ok: false,
+            error: `无效的 reasoningEffort：${String(patch.reasoningEffort)}（仅支持 ${REASONING_EFFORT_LEVELS.join(' | ')}）`,
+          };
+        }
+        next.reasoningEffort = eff;
+      }
+    }
+    next.updatedAt = new Date().toISOString();
+    sessionModelConfigs.set(sid, next);
+    if (loop && typeof loop.setSessionModelConfig === 'function') {
+      try { loop.setSessionModelConfig(sid, next); } catch { /* ignore */ }
+    }
+    return { ok: true, sessionId: sid, modelConfig: getSessionModelConfig(sid) };
+  }
+
+  function getSessionModelConfig(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const saved = sid ? sessionModelConfigs.get(sid) : null;
+    if (loop && typeof loop.getSessionModelConfig === 'function') {
+      const fromLoop = loop.getSessionModelConfig(sid);
+      return {
+        provider: (saved && saved.provider) || fromLoop.provider || '',
+        protocol: fromLoop.protocol || 'openai',
+        model: (saved && saved.model) || fromLoop.model || '',
+        reasoningEffort: (saved && saved.reasoningEffort) || fromLoop.reasoningEffort || 'off',
+        updatedAt: (saved && saved.updatedAt) || fromLoop.updatedAt || null,
+      };
+    }
+    const llm = loop && loop.llm;
+    return {
+      provider: (saved && saved.provider) || (llm && llm.provider) || '',
+      protocol: (llm && llm.protocol) || 'openai',
+      model: (saved && saved.model) || (llm && llm.model) || '',
+      reasoningEffort: (saved && saved.reasoningEffort) || (llm && llm.reasoningEffort) || 'off',
+      updatedAt: (saved && saved.updatedAt) || null,
+    };
+  }
 
   const stats = {
     totalTurns: 0,
@@ -318,6 +375,34 @@ export function createHarnessRuntime({
       return 120;
     })();
 
+    // ★ v2.0.0：解析并保存会话级模型 / 供应商 / 思考强度配置并透传至 AgentLoop 与 LlmClient
+    const rawTurnProvider = (opts && opts.provider !== undefined)
+      ? opts.provider
+      : ((opts && opts.llmCall && opts.llmCall.provider !== undefined) ? opts.llmCall.provider : undefined);
+    const rawTurnModel = (opts && opts.model !== undefined)
+      ? opts.model
+      : ((opts && opts.llmCall && opts.llmCall.model !== undefined) ? opts.llmCall.model : undefined);
+    const rawTurnEffort = (opts && opts.reasoningEffort !== undefined)
+      ? opts.reasoningEffort
+      : ((opts && opts.llmCall && opts.llmCall.reasoningEffort !== undefined) ? opts.llmCall.reasoningEffort : undefined);
+
+    if (
+      opts?.persistModelConfig !== false
+      && (rawTurnProvider !== undefined || rawTurnModel !== undefined || rawTurnEffort !== undefined)
+    ) {
+      setSessionModelConfig(sid, {
+        ...(rawTurnProvider !== undefined ? { provider: rawTurnProvider } : {}),
+        ...(rawTurnModel !== undefined ? { model: rawTurnModel } : {}),
+        ...(rawTurnEffort !== undefined ? { reasoningEffort: rawTurnEffort } : {}),
+      });
+    }
+    const savedPref = sessionModelConfigs.get(sid) || {};
+    const effectiveProvider = rawTurnProvider !== undefined ? String(rawTurnProvider || '').trim() : (savedPref.provider || '');
+    const effectiveModel = rawTurnModel !== undefined ? String(rawTurnModel || '').trim() : (savedPref.model || '');
+    const effectiveEffort = rawTurnEffort !== undefined
+      ? normalizeReasoningEffort(rawTurnEffort)
+      : (savedPref.reasoningEffort || '');
+
     const turnState = {
       turnId,
       sessionId: sid,
@@ -330,6 +415,10 @@ export function createHarnessRuntime({
       step: 0,
       steps: 0,
       maxSteps: hasExplicitMaxSteps ? explicitMaxSteps : defaultMaxSteps,
+      provider: effectiveProvider || null,
+      model: effectiveModel || null,
+      reasoningEffort: effectiveEffort || null,
+      lastCacheTelemetry: null,
       stepFromEvent: false,
       abortedEmitted: false,
       abortController,
@@ -348,7 +437,11 @@ export function createHarnessRuntime({
     const emitUserEvent = (ev) => {
       turnState.eventsCount++;
       turnState.updatedAt = Date.now();
-      if (ev && ev.kind) turnState.lastEventKind = String(ev.kind);
+      if (ev && (ev.kind || ev.type)) turnState.lastEventKind = String(ev.kind || ev.type);
+      if (ev && (ev.type === 'cache_telemetry' || ev.kind === 'cache_telemetry')) {
+        turnState.lastCacheTelemetry = ev;
+        sessionTelemetry.set(sid, ev);
+      }
       if (ev && ev.kind === 'step') {
         turnState.stepFromEvent = true;
         if (Number.isFinite(ev.step)) {
@@ -401,10 +494,16 @@ export function createHarnessRuntime({
     const turnOpts = {
       ...(opts && opts.turnOpts ? opts.turnOpts : {}),
       ...(hasExplicitMaxSteps ? { maxSteps: explicitMaxSteps } : {}),
+      ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
       tools: activeTools,
       signal: abortController.signal,
       llmCall: {
         ...(opts && opts.llmCall ? opts.llmCall : {}),
+        ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
         signal: abortController.signal,
       },
       systemContext: dynamicSystemContext,
@@ -768,6 +867,89 @@ export function createHarnessRuntime({
     return bySid && subtasks.has(bySid) ? snapshotSubtask(subtasks.get(bySid)) : null;
   }
 
+  /**
+   * 汇总指定会话的完整引擎状态快照：
+   * 六槽位实时 token 分布、服务端与前缀缓存命中率、当前模型与思考强度、活跃子任务树。
+   */
+  function getSessionEngineSnapshot(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const activeTurn = sid ? activeTurns.get(sid) || null : null;
+    const modelConfig = getSessionModelConfig(sid);
+    const loopSnap = (loop && typeof loop.getSessionEngineSnapshot === 'function')
+      ? loop.getSessionEngineSnapshot(sid)
+      : null;
+    const tele = (activeTurn && activeTurn.lastCacheTelemetry)
+      || (sid ? sessionTelemetry.get(sid) : null)
+      || loopSnap
+      || null;
+
+    const sixSlotBreakdown = (tele && tele.sixSlotBreakdown)
+      || (loopSnap && loopSnap.sixSlotBreakdown)
+      || { persona: 0, manual: 0, index: 0, history: 0, material: 0, input: 0 };
+
+    const usage = (tele && tele.usage) || (loopSnap && loopSnap.usage) || null;
+    const tree = sid ? buildSubtaskTree(sid) : [];
+    const subtaskCounts = { total: 0, running: 0, done: 0, aborted: 0, failed: 0 };
+    const countTree = (nodes) => {
+      for (const n of nodes || []) {
+        subtaskCounts.total++;
+        if (Object.prototype.hasOwnProperty.call(subtaskCounts, n.status)) {
+          subtaskCounts[n.status]++;
+        }
+        if (Array.isArray(n.children) && n.children.length) countTree(n.children);
+      }
+    };
+    countTree(tree);
+
+    return {
+      ok: true,
+      sessionId: sid,
+      active: Boolean(activeTurn),
+      turn: activeTurn
+        ? {
+            turnId: activeTurn.turnId,
+            status: activeTurn.status,
+            step: activeTurn.step,
+            steps: activeTurn.steps,
+            maxSteps: activeTurn.maxSteps,
+            elapsedMs: Date.now() - activeTurn.startedAt,
+          }
+        : null,
+      modelConfig,
+      sixSlotBreakdown: {
+        persona: Number(sixSlotBreakdown.persona) || 0,
+        manual: Number(sixSlotBreakdown.manual) || 0,
+        index: Number(sixSlotBreakdown.index) || 0,
+        history: Number(sixSlotBreakdown.history) || 0,
+        material: Number(sixSlotBreakdown.material) || 0,
+        input: Number(sixSlotBreakdown.input) || 0,
+      },
+      cache: {
+        prefixCacheMode: (tele && tele.prefixCacheMode) || 'sticky-epoch',
+        prefixStable: tele && tele.prefixStable !== undefined ? Boolean(tele.prefixStable) : true,
+        prefixMatchTokens: Number(tele && tele.prefixMatchTokens) || 0,
+        prefixMatchRatio: Number(tele && tele.prefixMatchRatio) || 0,
+        currPrefixRatio: Number(tele && tele.currPrefixRatio) || 0,
+        breakReason: (tele && tele.breakReason) || null,
+        prefixHash: (tele && tele.prefixHash) || null,
+        systemPrefixHash: (tele && tele.systemPrefixHash) || null,
+        toolsHash: (tele && tele.toolsHash) || null,
+        totalContextTokens: Number(tele && tele.totalContextTokens) || 0,
+        budgetTokens: Number(tele && tele.budgetTokens) || 40000,
+        watermarkRatio: Number(tele && tele.watermarkRatio) || 0,
+        inputTokens: usage ? (usage.inputTokens ?? null) : null,
+        outputTokens: usage ? (usage.outputTokens ?? null) : null,
+        cacheReadTokens: usage ? (usage.cacheReadTokens ?? 0) : 0,
+        cacheWriteTokens: usage ? (usage.cacheWriteTokens ?? 0) : 0,
+        cacheMissTokens: usage ? (usage.cacheMissTokens ?? null) : null,
+        cacheHitRatio: usage ? (usage.cacheHitRatio ?? 0) : null,
+      },
+      subtasks: tree,
+      subtaskCounts,
+      updatedAt: (tele && (tele.at || tele.updatedAt)) || modelConfig.updatedAt || null,
+    };
+  }
+
   function view() {
     const now = Date.now();
     const activeList = [...activeTurns.values()].map((t) => ({
@@ -781,6 +963,11 @@ export function createHarnessRuntime({
       step: t.step,
       steps: t.steps,
       maxSteps: t.maxSteps,
+      provider: t.provider || null,
+      model: t.model || null,
+      reasoningEffort: t.reasoningEffort || null,
+      prefixStable: t.lastCacheTelemetry ? Boolean(t.lastCacheTelemetry.prefixStable) : null,
+      cacheHitRatio: t.lastCacheTelemetry && t.lastCacheTelemetry.usage ? t.lastCacheTelemetry.usage.cacheHitRatio : null,
       pendingSteersCount: t.steerQueue.length,
       appliedSteersCount: t.appliedSteers.length,
       eventsCount: t.eventsCount,
@@ -832,6 +1019,9 @@ export function createHarnessRuntime({
     spawnSubtask,
     listSubtasks,
     getSubtask,
+    setSessionModelConfig,
+    getSessionModelConfig,
+    getSessionEngineSnapshot,
     view,
     dispose,
   };

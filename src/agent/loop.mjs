@@ -12,7 +12,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FRAME } from '../session/frame.mjs';
 import { estimateTokens } from './context-budget.mjs';
-import { prepareHarnessContext, compactNativeSession } from './context-manager.mjs';
+import {
+  prepareHarnessContext,
+  compactNativeSession,
+  canonicalizeTools,
+  computePrefixFingerprint,
+  analyzePrefixCacheStability,
+} from './context-manager.mjs';
+import { normalizeReasoningEffort } from '../llm/providers.mjs';
 import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
@@ -160,6 +167,41 @@ function normalizeSteerTexts(items) {
   return out;
 }
 
+const SELF_LIVE_MARKER = '## 活体（自动装配）';
+const SELF_DYNAMIC_LINE_RE = /^(?:【此刻】|【本容器】|【距上次|【上次记下的事】|Current\s+time|Now:|Timestamp:)/i;
+
+function splitStaticAndLiveSelf(sl, env, wantLive = false) {
+  if (!sl) return { staticText: '', liveText: '' };
+  try {
+    if (typeof sl.skeletonText === 'function') {
+      const staticText = String(sl.skeletonText() || '').trim();
+      const liveText = (wantLive && typeof sl.liveText === 'function')
+        ? String(sl.liveText(env) || '').trim()
+        : '';
+      return { staticText, liveText };
+    }
+    if (typeof sl.render === 'function') {
+      // 无独立 skeletonText() 时：渲染后强制把活体与动态时间/gapMinutes 行拆出，严禁污染 Slot ①
+      const raw = String(sl.render(env) || '');
+      const markerIdx = raw.indexOf(SELF_LIVE_MARKER);
+      const beforeMarker = markerIdx >= 0 ? raw.slice(0, markerIdx) : raw;
+      const afterMarker = markerIdx >= 0 ? raw.slice(markerIdx) : '';
+      const staticLines = [];
+      const dynamicLines = [];
+      for (const line of beforeMarker.split('\n')) {
+        if (SELF_DYNAMIC_LINE_RE.test(line.trim())) dynamicLines.push(line);
+        else staticLines.push(line);
+      }
+      if (afterMarker.trim()) dynamicLines.push(afterMarker.trim());
+      return {
+        staticText: staticLines.join('\n').trim(),
+        liveText: wantLive ? dynamicLines.join('\n').trim() : '',
+      };
+    }
+  } catch { /* ignore */ }
+  return { staticText: '', liveText: '' };
+}
+
 export class AgentLoop {
   constructor({ store, llm, tools, config }) {
     this.store = store;
@@ -171,6 +213,78 @@ export class AgentLoop {
     this.organs = [];
     // ★ 换气的跨轮窗口：连续 3 轮推理多样性都收敛 → 判退化。
     this.declWindow = new DeclWindow(this.config.huanqi && this.config.huanqi.declWindowOptions);
+    // ★ v2.0.0：按会话级持久化模型/思考强度配置、前缀 SHA-256 指纹与引擎遥测快照
+    this.__sessionModelConfigs = new Map();
+    this.__sessionPrefixFingerprints = new Map();
+    this.__sessionEngineSnapshots = new Map();
+  }
+
+  /** 按会话保存模型 / 供应商 / 思考强度偏好（供对话台与 SessionRuntime 透传）。 */
+  setSessionModelConfig(sessionId, patch = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return null;
+    const prev = this.__sessionModelConfigs.get(sid) || { provider: '', model: '', reasoningEffort: '' };
+    const next = { ...prev };
+    if (patch.provider !== undefined) next.provider = String(patch.provider || '').trim();
+    if (patch.model !== undefined) next.model = String(patch.model || '').trim();
+    if (patch.reasoningEffort !== undefined) {
+      next.reasoningEffort = patch.reasoningEffort === '' || patch.reasoningEffort === null
+        ? ''
+        : normalizeReasoningEffort(patch.reasoningEffort);
+    }
+    next.updatedAt = new Date().toISOString();
+    this.__sessionModelConfigs.set(sid, next);
+    return { ...next };
+  }
+
+  /** 读取会话生效的模型与思考强度配置。 */
+  getSessionModelConfig(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const saved = sid ? this.__sessionModelConfigs.get(sid) : null;
+    const baseProf = this.llm && typeof this.llm.resolveProfile === 'function'
+      ? this.llm.resolveProfile(saved || undefined)
+      : {
+          id: (this.llm && this.llm.provider) || (this.config && this.config.llm && this.config.llm.provider) || '',
+          protocol: (this.llm && this.llm.protocol) || (this.config && this.config.llm && this.config.llm.protocol) || 'openai',
+          model: (this.llm && this.llm.model) || (this.config && this.config.llm && this.config.llm.model) || '',
+          reasoningEffort: (this.llm && this.llm.reasoningEffort) || '',
+        };
+    return {
+      provider: (saved && saved.provider) || baseProf.id || '',
+      protocol: baseProf.protocol || 'openai',
+      model: (saved && saved.model) || baseProf.model || '',
+      reasoningEffort: (saved && saved.reasoningEffort) || baseProf.reasoningEffort || 'off',
+      updatedAt: (saved && saved.updatedAt) || null,
+    };
+  }
+
+  /** 读取指定会话的实时引擎快照（六槽位 token、缓存命中率、模型与思考强度）。 */
+  getSessionEngineSnapshot(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const snap = sid ? this.__sessionEngineSnapshots.get(sid) : null;
+    const modelConfig = this.getSessionModelConfig(sid);
+    if (snap) {
+      return {
+        ...snap,
+        modelConfig,
+      };
+    }
+    return {
+      sessionId: sid,
+      step: 0,
+      modelConfig,
+      sixSlotBreakdown: { persona: 0, manual: 0, index: 0, history: 0, material: 0, input: 0 },
+      totalContextTokens: 0,
+      budgetTokens: (this.config && this.config.context && this.config.context.maxTokens) || 40000,
+      watermarkRatio: 0,
+      prefixStable: true,
+      prefixMatchTokens: 0,
+      prefixMatchRatio: 0,
+      currPrefixRatio: 0,
+      breakReason: null,
+      usage: null,
+      updatedAt: null,
+    };
   }
 
   /** 人格层：把配置里列的文件读成一段文本（带 mtime 缓存） */
@@ -232,44 +346,51 @@ export class AgentLoop {
   }
 
   /**
-   * 拆出板栗「星枢」六槽位中的前三个稳定系统槽位（① persona / ② manual / ③ index）
-   * 与动态时钟水位上下文（归入 Slot ⑤ material，避免打穿前缀缓存）。
+   * 拆出板栗「星枢」六槽位中的前三个彻底静态化的系统槽位（① persona / ② manual / ③ index）
+   * 与尾部瞬态上下文 ephemeralTail（动态时钟/gapMinutes/水位），严禁把实时时钟或水位写入 ①②③！
    */
   #buildSixSlotParts(sessionId, opts = {}) {
     const p = this.personaText();
-    let selfLayer = '';
-    try {
-      const sl = this.__selfLayer;
-      if (sl && typeof sl.render === 'function') {
-        selfLayer = sl.render({
-          at: new Date(),
-          sessionId,
-          gapMinutes: Number.isFinite(this.__idleMs) ? Math.round(this.__idleMs / 60000) : undefined,
-          lastNote: this.__lastNote,
-        });
-      }
-    } catch { selfLayer = ''; }
+    const wantDynamic = Boolean(opts && opts.computeEphemeralTail);
+    const selfEnv = {
+      at: (opts && opts.frozenAt instanceof Date) ? opts.frozenAt : new Date(),
+      sessionId,
+      gapMinutes: Number.isFinite(this.__idleMs) ? Math.round(this.__idleMs / 60000) : undefined,
+      lastNote: this.__lastNote,
+    };
+    const { staticText: selfSkeleton, liveText: selfLive } = splitStaticAndLiveSelf(
+      this.__selfLayer,
+      selfEnv,
+      wantDynamic
+    );
 
-    // Slot ① persona：SELF + 人格 / 长期约定（几乎不变，永不剪裁）
+    // Slot ① persona：静态 SELF 骨架 + 人格 / 长期约定（严禁实时时间戳/gapMinutes/动态水位，永不剪裁）
     const personaParts = [];
-    if (selfLayer) personaParts.push('===== 自我层（SELF） =====\n' + selfLayer);
+    if (selfSkeleton) personaParts.push('===== 自我层（SELF） =====\n' + selfSkeleton);
     if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
     const slotPersona = personaParts.join('\n\n');
 
-    // Slot ② manual：基础行为协议 + 工具清单（随工具集慢变，永不剪裁）
+    // Slot ② manual：基础行为协议 + 字典序规范化工具清单（随工具集慢变，永不剪裁）
     const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
       '需要调用工具时直接调用；不需要时直接用中文回答。';
     const reg = (opts && opts.tools) || this.tools;
     const toolLine = reg && reg.tools && reg.tools.size
-      ? '\n\n可用工具：' + [...reg.tools.keys()].join('、')
+      ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
       : '\n\n当前没有注册任何工具。';
     const slotManual = base + toolLine;
 
-    // Slot ③ index：慢变会话索引 / 稳定背景上下文 / 问题状态（维持期间逐字节不变）
+    // Slot ③ index：慢变会话索引 / 稳定背景上下文 / 问题状态 / 逐字节稳定 HMM 活跃链（严禁实时时钟/水位）
     const indexParts = [];
     if (opts && opts.sessionIndex && String(opts.sessionIndex).trim()) {
       indexParts.push(String(opts.sessionIndex).trim());
     }
+    try {
+      const disp = this.__hmmDispatcher;
+      if (disp && typeof disp.getLoadedChainBlock === 'function') {
+        const chainBlock = String(disp.getLoadedChainBlock(sessionId) || '').trim();
+        if (chainBlock) indexParts.push(chainBlock);
+      }
+    } catch { /* ignore */ }
     try {
       const st = globalThis.__questionStore;
       if (st && typeof st.digest === 'function') {
@@ -290,36 +411,41 @@ export class AgentLoop {
     }
     const slotIndex = indexParts.join('\n\n');
 
-    // 动态时空上下文（每分钟变动，归入 Slot ⑤ material，保护 ①②③ 前缀缓存！）
+    // 动态时空上下文（归入尾部瞬态 ephemeralTail，且单轮多步循环内冻结不变，保护 ①②③ 与历史前缀缓存！）
     let dynamicCtx = '';
-    try {
-      const { renderContext, usedTokens } = this.__ctxMod || {};
-      if (renderContext) {
-        dynamicCtx = '===== 此刻 =====\n' + renderContext({
-          at: new Date(),
-          idleMs: this.__idleMs,
-          usedTokens: (() => {
-            const b = this.__lastBudget;
-            if (b && this.__budgetSession === sessionId) {
-              return estimateTokens(p) + b.keptTokens + estimateTokens((b.frames && b.frames[0] && b.frames[0].type === 'summary') ? b.frames[0].text : '');
-            }
-            return usedTokens ? usedTokens(this.store, sessionId, p) : undefined;
-          })(),
-          windowTokens: (this.config && this.config.context && this.config.context.windowTokens) || 1048576,
-          watermark: this.config && this.config.context && this.config.context.watermark,
-        });
-      }
-    } catch { dynamicCtx = ''; }
+    if (wantDynamic) {
+      const dynParts = [];
+      if (selfLive) dynParts.push(selfLive);
+      try {
+        const { renderContext, usedTokens } = this.__ctxMod || {};
+        if (renderContext) {
+          dynParts.push('===== 此刻 =====\n' + renderContext({
+            at: selfEnv.at,
+            idleMs: this.__idleMs,
+            usedTokens: (() => {
+              const b = this.__lastBudget;
+              if (b && this.__budgetSession === sessionId) {
+                return estimateTokens(p) + b.keptTokens + estimateTokens((b.frames && b.frames[0] && b.frames[0].type === 'summary') ? b.frames[0].text : '');
+              }
+              return usedTokens ? usedTokens(this.store, sessionId, p) : undefined;
+            })(),
+            windowTokens: (this.config && this.config.context && this.config.context.windowTokens) || 1048576,
+            watermark: this.config && this.config.context && this.config.context.watermark,
+          }));
+        }
+      } catch { /* ignore */ }
+      dynamicCtx = dynParts.filter((s) => s && String(s).trim()).join('\n\n');
+    }
 
-    return { slotPersona, slotManual, slotIndex, dynamicCtx };
+    return { slotPersona, slotManual, slotIndex, dynamicCtx, ephemeralTail: dynamicCtx };
   }
 
   /**
    * 拼系统提示（兼容既有直接调用方，按 ① persona → ② manual → ③ index 顺序拼装）。
    */
   systemPrompt(sessionId, opts = {}) {
-    const parts = this.#buildSixSlotParts(sessionId, opts);
-    return [parts.slotPersona, parts.slotManual, parts.slotIndex, parts.dynamicCtx]
+    const parts = this.#buildSixSlotParts(sessionId, { ...opts, computeEphemeralTail: opts?.includeDynamic === true });
+    return [parts.slotPersona, parts.slotManual, parts.slotIndex, opts?.includeDynamic === true ? parts.ephemeralTail : '']
       .filter((s) => s && String(s).trim())
       .join('\n\n');
   }
@@ -331,11 +457,36 @@ export class AgentLoop {
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
     const activeTools = (turnOpts && turnOpts.tools) || this.tools;
-    const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || undefined;
-    const signal = (turnOpts && turnOpts.signal) || (baseLlmCallOpts && baseLlmCallOpts.signal) || null;
-    const llmCallOpts = signal
-      ? { ...(baseLlmCallOpts || {}), signal }
-      : baseLlmCallOpts;
+    const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
+    const savedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
+
+    const resolvedProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined;
+    const resolvedModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined;
+    const rawEffort = (turnOpts && turnOpts.reasoningEffort !== undefined)
+      ? turnOpts.reasoningEffort
+      : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : savedModelCfg.reasoningEffort);
+    const resolvedEffort = rawEffort !== undefined && rawEffort !== '' ? normalizeReasoningEffort(rawEffort) : undefined;
+    const signal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
+
+    const mergedLlmCall = {
+      ...baseLlmCallOpts,
+      ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+      promptCacheKey: (turnOpts && turnOpts.promptCacheKey) || baseLlmCallOpts.promptCacheKey || ('soul:' + sessionId),
+      ...(signal ? { signal } : {}),
+    };
+    const hasCustomLlmOpts = Object.keys(mergedLlmCall).length > 0;
+    const llmCallOpts = hasCustomLlmOpts ? mergedLlmCall : undefined;
+
+    const effectiveProfile = this.llm && typeof this.llm.resolveProfile === 'function'
+      ? this.llm.resolveProfile(llmCallOpts)
+      : {
+          id: resolvedProvider || (this.llm && this.llm.provider) || '',
+          protocol: (this.llm && this.llm.protocol) || 'openai',
+          model: resolvedModel || (this.llm && this.llm.model) || '',
+          reasoningEffort: resolvedEffort || 'off',
+        };
 
     const budget = resolveStepBudget(turnOpts, this.config);
     const { unlimited, maxSteps, stepCap } = budget;
@@ -432,6 +583,32 @@ export class AgentLoop {
     const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
       ? Number(turnOpts.compactWatermarkRatio)
       : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
+    const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
+      || ctxCfg.prefixCacheMode
+      || 'sticky-epoch';
+
+    // ★ v2.0.0 Prompt Prefix Cache 冻结锚点：
+    //   1. 单轮起始时定位当前轮最新一条 FRAME.USER 的 seq 作为锚点，多步工具循环内绝不移动、绝不篡改历史帧；
+    //   2. 单轮动态时钟/水位/活体快照仅在开轮前冻结一次，整轮多步循环内 100% 逐字节不变！
+    const findLatestUserSeq = () => {
+      try {
+        const recent = this.store.recent(sessionId, 40);
+        for (let i = recent.length - 1; i >= 0; i--) {
+          if (recent[i] && recent[i].type === FRAME.USER && Number.isFinite(Number(recent[i].seq))) {
+            return Number(recent[i].seq);
+          }
+        }
+      } catch { /* ignore */ }
+      return null;
+    };
+    let turnAnchorUserSeq = findLatestUserSeq();
+    const turnFrozenAt = new Date();
+    const frozenEphemeralTail = this.#buildSixSlotParts(sessionId, {
+      tools: activeTools,
+      computeEphemeralTail: true,
+      frozenAt: turnFrozenAt,
+    }).ephemeralTail;
+    let frozenProactiveMemoryBlock = '';
 
     while (steps < stepCap) {
       if (signal && signal.aborted) {
@@ -447,8 +624,7 @@ export class AgentLoop {
         ...(unlimited ? { safetyCap: stepCap } : {}),
       });
 
-      // ★ 实时 Steer 纠偏消费：每步开始前先消费纠偏消息、写会话帧并注入当前步上下文（Slot ⑤）
-      let steerBlock = '';
+      // ★ 实时 Steer 纠偏消费：每步开始前消费纠偏消息并 append 为新的 FRAME.USER（append-only，不改写旧历史前缀！）
       if (consumeSteersFn) {
         try {
           const rawSteers = await Promise.resolve(consumeSteersFn());
@@ -459,16 +635,12 @@ export class AgentLoop {
               text: '[实时纠偏] ' + joined,
               steer: true,
             });
-            steerBlock = '===== 实时纠偏指令（Steer） =====\n'
-              + '用户在任务进行中刚刚发来实时纠偏，请立刻按以下最新要求调整本步与后续操作：\n'
-              + texts.map((t, i) => (i + 1) + '. ' + t).join('\n');
             emit({ kind: 'steer_applied', sessionId, step: steps, count: texts.length, texts });
           }
         } catch { /* 纠偏消费异常绝不炸主循环 */ }
       }
 
-      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅推送 Top-1 最强相关记忆 + 推理溯源链；严格保持钩子签名不变）
-      let proactiveMemoryBlock = '';
+      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
         try {
           const tailForHmm = this.store.recent(sessionId, 24);
@@ -483,18 +655,25 @@ export class AgentLoop {
             const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
             if (pulse && pulse.pushed) {
               const p = pulse.pushed;
-              const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
-                ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
-                    `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
-                  ).join('\n')
-                : '  (直达种子高权激活)';
-              proactiveMemoryBlock = [
-                '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
-                `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
-                p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
-                '可追溯推理链：\n' + traceLines,
-                '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
-              ].filter(Boolean).join('\n');
+              const alreadyInStableSlot3 = Boolean(
+                this.__hmmDispatcher
+                && typeof this.__hmmDispatcher.getLoadedChainBlock === 'function'
+                && String(this.__hmmDispatcher.getLoadedChainBlock(sessionId) || '').trim()
+              );
+              if (!alreadyInStableSlot3) {
+                const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
+                  ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
+                      `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
+                    ).join('\n')
+                  : '  (直达种子高权激活)';
+                frozenProactiveMemoryBlock = [
+                  '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
+                  `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
+                  p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
+                  '可追溯推理链：\n' + traceLines,
+                  '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
+                ].filter(Boolean).join('\n');
+              }
               emit({ type: 'echo_proactive_push', sessionId, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
             }
           }
@@ -529,18 +708,18 @@ export class AgentLoop {
         ? await Promise.resolve(turnOpts.material()).catch(() => '')
         : (turnOpts?.material || '');
 
-      // 先取 specs()，确保动态热重载插件工具先完成同步再拼入六槽位 Slot ② manual
-      const specs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
+      // 先取 specs() 并按工具名+schema 键字典序规范化，确保工具表跨轮跨重启 100% 逐字节一致
+      const rawSpecs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
+      const canonicalSpecs = canonicalizeTools(rawSpecs);
       const headerSlots = this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
         sessionIndex: rawSessionIndex,
         extraSystemContext: rawExtraCtx,
+        computeEphemeralTail: false,
       });
 
       const slotMaterial = [
-        headerSlots.dynamicCtx,
-        proactiveMemoryBlock,
-        steerBlock,
+        frozenProactiveMemoryBlock,
         rawMaterial,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
@@ -549,9 +728,12 @@ export class AgentLoop {
         repeatHintBlock,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
-      const userImages = Array.isArray(turnOpts?.latestImages) && steps === 1 ? turnOpts.latestImages : null;
+      // 带图对话在整轮多步调用内保持锚定于同一条 user 帧，防止第 2 步丢图打穿前缀缓存
+      const userImages = Array.isArray(turnOpts?.latestImages) && turnOpts.latestImages.length
+        ? turnOpts.latestImages
+        : null;
 
-      // ★ 六槽位防爆窗上下文准备：历史大段 TOOL_RESULT 留门牌折卷 + 超水位线自动整段检查点压缩
+      // ★ 六槽位 Sticky-Epoch 上下文准备：严禁滑动改写历史帧，仅在 72% 水位触发检查点压缩切换新 epoch
       const prepared = prepareHarnessContext({
         store: this.store,
         sessionId,
@@ -560,8 +742,11 @@ export class AgentLoop {
         index: headerSlots.slotIndex,
         material: slotMaterial,
         materialItems: Array.isArray(turnOpts?.materialItems) ? turnOpts.materialItems : [],
+        ephemeralTail: frozenEphemeralTail,
+        anchorUserSeq: turnAnchorUserSeq,
         latestImages: userImages,
         ephemeralSystemAlerts,
+        prefixCacheMode: prefixCacheModeCfg,
         maxFrames: Math.max(maxFramesCfg, 160),
         maxTokens: maxTokensCfg,
         keepTailFrames: keepTailCfg,
@@ -570,6 +755,7 @@ export class AgentLoop {
         compactWatermarkRatio: watermarkRatioCfg,
         autoCompact: turnOpts?.autoCompact !== false,
         readonly: readonlyEnabled(),
+        tools: canonicalSpecs,
       });
 
       this.__lastBudget = {
@@ -579,10 +765,12 @@ export class AgentLoop {
         totalTokens: prepared.totalTokens,
         watermarkRatio: prepared.watermarkRatio,
         foldedTools: prepared.foldedTools,
+        sixSlotBreakdown: prepared.sixSlotBreakdown,
       };
       this.__budgetSession = sessionId;
 
       if (prepared.compacted && prepared.compacted.compacted) {
+        turnAnchorUserSeq = findLatestUserSeq();
         emit({
           kind: 'context_compacted',
           sessionId,
@@ -598,6 +786,10 @@ export class AgentLoop {
       }
 
       const messages = prepared.messages;
+      const currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
+      const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
+      const stability = analyzePrefixCacheStability(prevFp, currFp);
+      this.__sessionPrefixFingerprints.set(sessionId, currFp);
 
       if (signal && signal.aborted) {
         return finishAborted('before-llm');
@@ -614,7 +806,7 @@ export class AgentLoop {
 
       let result;
       try {
-        result = await callLlmWithAbort(messages, specs, (ch) => {
+        result = await callLlmWithAbort(messages, canonicalSpecs, (ch) => {
           if (signal && signal.aborted) return;
           if (ch.type === 'text') obs.text += ch.delta;
           if (ch.type === 'reasoning') obs.reasoning += ch.delta;
@@ -708,6 +900,73 @@ export class AgentLoop {
         emit({ kind: 'error', message: msg });
         return { text: lastText, steps, maxSteps, error: msg };
       }
+
+      // ★ v2.0.0：每步推送精确 Prompt Prefix Cache 遥测事件（含服务端实测缓存命中率 + 本地逐字节指纹稳定性 + 六槽位分布）
+      const stepUsage = (result && result.usage)
+        || (this.llm && this.llm.stat && this.llm.stat.usage && this.llm.stat.usageSeq === this.llm.stat.callSeq
+          ? this.llm.stat.usage
+          : null);
+      const usageTelemetry = stepUsage ? {
+        protocol: stepUsage.protocol || effectiveProfile.protocol || 'openai',
+        inputTokens: stepUsage.inputTokens ?? stepUsage.promptTokens ?? null,
+        outputTokens: stepUsage.outputTokens ?? stepUsage.completionTokens ?? null,
+        cacheReadTokens: stepUsage.cacheReadTokens ?? 0,
+        cacheWriteTokens: stepUsage.cacheWriteTokens ?? 0,
+        cacheMissTokens: stepUsage.cacheMissTokens ?? null,
+        cacheHitRatio: stepUsage.cacheHitRatio ?? 0,
+        totalTokens: stepUsage.totalTokens ?? null,
+      } : null;
+      const telemetryEvent = {
+        type: 'cache_telemetry',
+        kind: 'cache_telemetry',
+        sessionId,
+        step: steps,
+        provider: effectiveProfile.id || '',
+        protocol: effectiveProfile.protocol || 'openai',
+        model: effectiveProfile.model || '',
+        reasoningEffort: effectiveProfile.reasoningEffort || 'off',
+        prefixCacheMode: prepared.prefixCacheMode,
+        prefixStable: stability.prefixStable,
+        isFirstRequest: stability.isFirstRequest,
+        prefixMatchTokens: stability.prefixMatchTokens,
+        prefixMatchRatio: stability.prefixMatchRatio,
+        currPrefixRatio: stability.currPrefixRatio,
+        breakAtIndex: stability.breakAtIndex,
+        breakReason: stability.breakReason,
+        prefixHash: currFp.fullHash.slice(0, 16),
+        systemPrefixHash: prepared.systemPrefixHash,
+        toolsHash: currFp.toolsHash.slice(0, 16),
+        sixSlotBreakdown: prepared.sixSlotBreakdown,
+        totalContextTokens: prepared.totalTokens,
+        budgetTokens: prepared.budgetTokens,
+        watermarkRatio: prepared.watermarkRatio,
+        usage: usageTelemetry,
+        cacheReadTokens: usageTelemetry ? usageTelemetry.cacheReadTokens : 0,
+        cacheWriteTokens: usageTelemetry ? usageTelemetry.cacheWriteTokens : 0,
+        cacheMissTokens: usageTelemetry ? usageTelemetry.cacheMissTokens : null,
+        cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
+        at: new Date().toISOString(),
+      };
+      this.__sessionEngineSnapshots.set(sessionId, {
+        sessionId,
+        step: steps,
+        sixSlotBreakdown: prepared.sixSlotBreakdown,
+        totalContextTokens: prepared.totalTokens,
+        budgetTokens: prepared.budgetTokens,
+        watermarkRatio: prepared.watermarkRatio,
+        prefixCacheMode: prepared.prefixCacheMode,
+        prefixStable: stability.prefixStable,
+        prefixMatchTokens: stability.prefixMatchTokens,
+        prefixMatchRatio: stability.prefixMatchRatio,
+        currPrefixRatio: stability.currPrefixRatio,
+        breakReason: stability.breakReason,
+        prefixHash: currFp.fullHash.slice(0, 16),
+        systemPrefixHash: prepared.systemPrefixHash,
+        toolsHash: currFp.toolsHash.slice(0, 16),
+        usage: usageTelemetry,
+        updatedAt: telemetryEvent.at,
+      });
+      emit(telemetryEvent);
 
       if (signal && signal.aborted) {
         if (result && (result.text || result.reasoning)) {

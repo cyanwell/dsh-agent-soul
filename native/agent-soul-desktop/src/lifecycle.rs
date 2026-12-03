@@ -1,8 +1,13 @@
-use crate::config::{resolve_code_dir, LaunchConfig};
+use crate::config::{load_embedded_app_icon, resolve_code_dir, LaunchConfig};
+use crate::theme::ThemeId;
 use std::env;
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -239,6 +244,585 @@ pub fn focus_existing_native_window() -> bool {
 #[allow(dead_code)]
 pub fn focus_existing_native_window() -> bool {
     false
+}
+
+/// 唤起当前进程自己的主窗口到前台（用于系统托盘单击与全局 `Alt+Space` 热键唤醒）。
+#[cfg(windows)]
+pub fn focus_current_process_native_window() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        SW_RESTORE, SW_SHOW,
+    };
+
+    struct SelfWindowSearch {
+        self_pid: u32,
+        best_hwnd: HWND,
+        best_priority: u8,
+    }
+
+    unsafe extern "system" fn enum_self_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut SelfWindowSearch);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != state.self_pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        let visible = IsWindowVisible(hwnd) != 0;
+        if let Some(priority) = window_title_match_priority(&title, visible) {
+            if priority > state.best_priority {
+                state.best_hwnd = hwnd;
+                state.best_priority = priority;
+                if priority >= 4 {
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    let mut state = SelfWindowSearch {
+        self_pid: std::process::id(),
+        best_hwnd: std::ptr::null_mut(),
+        best_priority: 0,
+    };
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_self_proc), (&mut state as *mut SelfWindowSearch) as LPARAM);
+        if state.best_hwnd.is_null() {
+            return false;
+        }
+        let _ = AllowSetForegroundWindow(state.self_pid);
+        if IsIconic(state.best_hwnd) != 0 {
+            let _ = ShowWindow(state.best_hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(state.best_hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(state.best_hwnd) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_current_process_native_window() -> bool {
+    false
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.0.0 桌面端用户偏好持久化 (desktop-prefs.json)
+// ═════════════════════════════════════════════════════════════════════════════
+
+const DESKTOP_PREFS_FILENAME: &str = "desktop-prefs.json";
+
+/// 解析桌面端用户偏好存放目录（优先 `AGENT_SOUL_DATA`，其次 `app_root/data`，再次 `./data`）。
+pub fn resolve_desktop_prefs_dir(app_root: Option<&Path>) -> PathBuf {
+    if let Ok(data_env) = env::var("AGENT_SOUL_DATA") {
+        let trimmed = data_env.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(root) = app_root {
+        return root.join("data");
+    }
+    env::current_dir()
+        .map(|d| d.join("data"))
+        .unwrap_or_else(|_| PathBuf::from("data"))
+}
+
+/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退默认主题，绝不 panic。
+pub fn load_desktop_theme_pref(data_dir: &Path) -> ThemeId {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ThemeId::YanqingObsidian;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return ThemeId::YanqingObsidian;
+    };
+    val.get("theme")
+        .and_then(|v| v.as_str())
+        .map(ThemeId::from_str_id)
+        .unwrap_or(ThemeId::YanqingObsidian)
+}
+
+/// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，只读目录或写入失败返回 `Err` 绝不崩）。
+pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), String> {
+    if !data_dir.exists() {
+        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
+    }
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let mut obj = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    obj.insert(
+        "theme".to_string(),
+        serde_json::Value::String(theme.as_str().to_string()),
+    );
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+        .map_err(|e| format!("序列化主题偏好失败: {e}"))?;
+    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
+    if fs::rename(&tmp_path, &path).is_err() {
+        // Windows 若目标已存在某些 FS 上 rename 失败，安全回退直接覆盖写
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
+    }
+    Ok(())
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.0.0 Win32 全局 Alt+Space 灵犀热键服务 (GlobalHotkeyService)
+// ═════════════════════════════════════════════════════════════════════════════
+
+const LINGXI_HOTKEY_ID: i32 = 0x4153; // "AS"
+
+pub struct GlobalHotkeyService {
+    triggered: Arc<AtomicBool>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    registered: bool,
+    #[cfg(windows)]
+    thread_id: u32,
+    #[cfg(windows)]
+    worker: Option<JoinHandle<()>>,
+}
+
+impl GlobalHotkeyService {
+    pub fn disabled() -> Self {
+        Self {
+            triggered: Arc::new(AtomicBool::new(false)),
+            repaint_ctx: Arc::new(Mutex::new(None)),
+            registered: false,
+            #[cfg(windows)]
+            thread_id: 0,
+            #[cfg(windows)]
+            worker: None,
+        }
+    }
+
+    /// 启动独立后台监听线程注册全局 `Alt+Space`；`disabled == true`（如 `--self-check`）直接跳过；
+    /// 注册冲突时优雅降级为应用内 `Alt+Space`，绝不 panic。
+    pub fn start(disabled: bool) -> Self {
+        if disabled {
+            return Self::disabled();
+        }
+        #[cfg(windows)]
+        {
+            use std::mem::zeroed;
+            use std::ptr;
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_HOTKEY,
+            };
+
+            let triggered = Arc::new(AtomicBool::new(false));
+            let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+            let trig_clone = Arc::clone(&triggered);
+            let ctx_clone = Arc::clone(&repaint_ctx);
+            let (ready_tx, ready_rx) = mpsc::channel::<(bool, u32)>();
+
+            let spawn_res = std::thread::Builder::new()
+                .name("as-global-hotkey".to_string())
+                .spawn(move || unsafe {
+                    // 强制先创建线程消息队列，确保主线程立即 Drop 时 PostThreadMessageW 必达
+                    let mut init_msg: MSG = zeroed();
+                    let _ = PeekMessageW(&mut init_msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+
+                    let tid = GetCurrentThreadId();
+                    let ok = RegisterHotKey(
+                        ptr::null_mut(),
+                        LINGXI_HOTKEY_ID,
+                        MOD_ALT | MOD_NOREPEAT,
+                        VK_SPACE as u32,
+                    ) != 0;
+                    let _ = ready_tx.send((ok, tid));
+                    if !ok {
+                        return;
+                    }
+
+                    let mut msg: MSG = zeroed();
+                    while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                        if msg.message == WM_HOTKEY && msg.wParam == LINGXI_HOTKEY_ID as usize {
+                            trig_clone.store(true, Ordering::SeqCst);
+                            let _ = focus_current_process_native_window();
+                            if let Ok(guard) = ctx_clone.lock() {
+                                if let Some(ctx) = guard.as_ref() {
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+
+                    let _ = UnregisterHotKey(ptr::null_mut(), LINGXI_HOTKEY_ID);
+                });
+
+            match spawn_res {
+                Ok(handle) => {
+                    let (registered, thread_id) = ready_rx
+                        .recv_timeout(Duration::from_millis(800))
+                        .unwrap_or((false, 0));
+                    if !registered {
+                        let _ = handle.join();
+                        return Self {
+                            triggered,
+                            repaint_ctx,
+                            registered: false,
+                            thread_id: 0,
+                            worker: None,
+                        };
+                    }
+                    Self {
+                        triggered,
+                        repaint_ctx,
+                        registered: true,
+                        thread_id,
+                        worker: Some(handle),
+                    }
+                }
+                Err(_) => Self::disabled(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::disabled()
+        }
+    }
+
+    pub fn attach_egui_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    pub fn take_triggered(&self) -> bool {
+        self.triggered.swap(false, Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_registered(&self) -> bool {
+        self.registered
+    }
+}
+
+impl Drop for GlobalHotkeyService {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            if self.registered && self.thread_id != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                }
+            }
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+            self.registered = false;
+            self.thread_id = 0;
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.0.0 Win32 系统托盘图标服务 (SystemTrayIcon)
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[cfg(windows)]
+const WM_TRAY_CALLBACK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+#[cfg(windows)]
+const TRAY_ICON_UID: u32 = 1;
+const TRAY_TOOLTIP_TEXT: &str = "AgentSoul v4 · Alt+Space 灵犀唤起";
+
+static TRAY_ACTIVATE_FLAG: AtomicBool = AtomicBool::new(false);
+static TRAY_REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn tray_host_wnd_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_RBUTTONUP,
+    };
+    match msg {
+        WM_TRAY_CALLBACK => {
+            let ev = (lparam as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK || ev == WM_RBUTTONUP {
+                TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
+                let _ = focus_current_process_native_window();
+                if let Some(lock) = TRAY_REPAINT_CTX.get() {
+                    if let Ok(guard) = lock.lock() {
+                        if let Some(ctx) = guard.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 从编译期内嵌 256×256 官方 PNG 图标生成 32×32 原生 Win32 `HICON`（失败优雅回退系统默认图标）。
+#[cfg(windows)]
+unsafe fn create_tray_hicon(
+    hinstance: windows_sys::Win32::Foundation::HINSTANCE,
+) -> (windows_sys::Win32::UI::WindowsAndMessaging::HICON, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIcon, LoadIconW, IDI_APPLICATION};
+
+    if let Some(icon) = load_embedded_app_icon() {
+        let src_w = icon.width as usize;
+        let src_h = icon.height as usize;
+        if src_w > 0 && src_h > 0 && icon.rgba.len() == src_w * src_h * 4 {
+            const DST: usize = 32;
+            let mut xor_bgra = vec![0u8; DST * DST * 4];
+            let mut and_mask = vec![0u8; DST * (DST / 8)];
+            for dy in 0..DST {
+                let sy = (dy * src_h / DST).min(src_h - 1);
+                for dx in 0..DST {
+                    let sx = (dx * src_w / DST).min(src_w - 1);
+                    let si = (sy * src_w + sx) * 4;
+                    let r = icon.rgba[si];
+                    let g = icon.rgba[si + 1];
+                    let b = icon.rgba[si + 2];
+                    let a = icon.rgba[si + 3];
+                    let di = (dy * DST + dx) * 4;
+                    xor_bgra[di] = b;
+                    xor_bgra[di + 1] = g;
+                    xor_bgra[di + 2] = r;
+                    xor_bgra[di + 3] = a;
+                    if a < 16 {
+                        let byte_idx = dy * (DST / 8) + (dx / 8);
+                        let bit_mask = 1u8 << (7 - (dx % 8));
+                        and_mask[byte_idx] |= bit_mask;
+                    }
+                }
+            }
+            let hicon = CreateIcon(
+                hinstance,
+                DST as i32,
+                DST as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                xor_bgra.as_ptr(),
+            );
+            if !hicon.is_null() {
+                return (hicon, true);
+            }
+        }
+    }
+
+    (LoadIconW(std::ptr::null_mut(), IDI_APPLICATION), false)
+}
+
+pub struct SystemTrayIcon {
+    active: bool,
+    #[cfg(windows)]
+    hwnd_raw: usize,
+    #[cfg(windows)]
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SystemTrayIcon {
+    pub fn disabled() -> Self {
+        Self {
+            active: false,
+            #[cfg(windows)]
+            hwnd_raw: 0,
+            #[cfg(windows)]
+            worker: None,
+        }
+    }
+
+    /// 挂载 Windows 系统托盘图标；`disabled == true`（`--self-check`）自动跳过。
+    /// 退出 `Drop` 时自动调用 `Shell_NotifyIconW(NIM_DELETE, ...)` 彻底清理，绝不留幽灵图标。
+    pub fn start(disabled: bool) -> Self {
+        if disabled {
+            return Self::disabled();
+        }
+        #[cfg(windows)]
+        {
+            use std::mem::{size_of, zeroed};
+            use std::ptr;
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::UI::Shell::{
+                Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+                NOTIFYICONDATAW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW, RegisterClassW,
+                TranslateMessage, MSG, WNDCLASSW,
+            };
+
+            let (ready_tx, ready_rx) = mpsc::channel::<(bool, usize)>();
+            let spawn_res = std::thread::Builder::new()
+                .name("as-system-tray".to_string())
+                .spawn(move || unsafe {
+                    let hinst = GetModuleHandleW(ptr::null());
+                    let class_name: Vec<u16> = "AgentSoulTrayHostClass"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let wnd_title: Vec<u16> = "AgentSoulTrayHost"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+
+                    let wc = WNDCLASSW {
+                        style: 0,
+                        lpfnWndProc: Some(tray_host_wnd_proc),
+                        cbClsExtra: 0,
+                        cbWndExtra: 0,
+                        hInstance: hinst,
+                        hIcon: ptr::null_mut(),
+                        hCursor: ptr::null_mut(),
+                        hbrBackground: ptr::null_mut(),
+                        lpszMenuName: ptr::null(),
+                        lpszClassName: class_name.as_ptr(),
+                    };
+                    let _ = RegisterClassW(&wc);
+
+                    let hwnd = CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        wnd_title.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        hinst,
+                        ptr::null(),
+                    );
+                    if hwnd.is_null() {
+                        let _ = ready_tx.send((false, 0));
+                        return;
+                    }
+
+                    let (hicon, owns_icon) = create_tray_hicon(hinst);
+                    let mut nid: NOTIFYICONDATAW = zeroed();
+                    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = TRAY_ICON_UID;
+                    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                    nid.uCallbackMessage = WM_TRAY_CALLBACK;
+                    nid.hIcon = hicon;
+
+                    let tip_utf16: Vec<u16> = TRAY_TOOLTIP_TEXT.encode_utf16().collect();
+                    let max_copy = tip_utf16.len().min(nid.szTip.len().saturating_sub(1));
+                    nid.szTip[..max_copy].copy_from_slice(&tip_utf16[..max_copy]);
+                    nid.szTip[max_copy] = 0;
+
+                    let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+                    let _ = ready_tx.send((added, hwnd as usize));
+                    if !added {
+                        if owns_icon && !hicon.is_null() {
+                            let _ = DestroyIcon(hicon);
+                        }
+                        return;
+                    }
+
+                    let mut msg: MSG = zeroed();
+                    while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                    if owns_icon && !hicon.is_null() {
+                        let _ = DestroyIcon(hicon);
+                    }
+                });
+
+            match spawn_res {
+                Ok(handle) => {
+                    let (active, hwnd_raw) = ready_rx
+                        .recv_timeout(Duration::from_millis(1200))
+                        .unwrap_or((false, 0));
+                    if !active || hwnd_raw == 0 {
+                        let _ = handle.join();
+                        return Self::disabled();
+                    }
+                    Self {
+                        active: true,
+                        hwnd_raw,
+                        worker: Some(handle),
+                    }
+                }
+                Err(_) => Self::disabled(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::disabled()
+        }
+    }
+
+    pub fn attach_egui_ctx(&self, ctx: egui::Context) {
+        let lock = TRAY_REPAINT_CTX.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    pub fn take_activate_requested(&self) -> bool {
+        TRAY_ACTIVATE_FLAG.swap(false, Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for SystemTrayIcon {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            if self.active && self.hwnd_raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd_raw as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(handle) = self.worker.take() {
+                let _ = handle.join();
+            }
+            self.active = false;
+            self.hwnd_raw = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -875,5 +1459,37 @@ mod tests {
             Some("demo-token-val".to_string())
         );
         assert_eq!(parse_onebot_token_stdout("   \r\n\t "), None);
+    }
+
+    #[test]
+    fn desktop_theme_pref_roundtrip_and_disabled_services() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "as-desktop-pref-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 1. 缺失文件优雅回退 YanqingObsidian
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::YanqingObsidian);
+
+        // 2. 保存 DeepSeekWhale 并读回验证
+        assert!(save_desktop_theme_pref(&tmp_dir, ThemeId::DeepSeekWhale).is_ok());
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::DeepSeekWhale);
+
+        // 3. 切回 YanqingObsidian 并验证
+        assert!(save_desktop_theme_pref(&tmp_dir, ThemeId::YanqingObsidian).is_ok());
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::YanqingObsidian);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 4. --self-check 模式安全跳过托盘与全局热键
+        let hk = GlobalHotkeyService::start(true);
+        assert!(!hk.is_registered());
+        assert!(!hk.take_triggered());
+        drop(hk);
+
+        let tray = SystemTrayIcon::start(true);
+        assert!(!tray.is_active());
+        drop(tray);
     }
 }

@@ -2,6 +2,8 @@
 //
 // 路由清单：
 //   GET    /api/harness/status                       运行态总览（activeTurns / subtasks / stats / mcpHub / coderTools）
+//   GET    /api/harness/engine                       指定会话的六槽位分布 / 99% 前缀缓存遥测 / 模型配置 / 子任务树
+//   POST   /api/harness/model                        会话级动态切换 provider / model / reasoningEffort
 //   POST   /api/harness/steer                        向活跃或空闲会话注入 Steer 纠偏指令
 //   POST   /api/harness/abort                        优雅中止活跃会话回合
 //   GET    /api/harness/mcp-servers                  查看外部 MCP Server 列表
@@ -9,6 +11,8 @@
 //   POST   /api/harness/mcp-servers/:id/reconnect    重连指定外部 MCP Server
 //   POST   /api/harness/mcp-servers/:id/disconnect   断开指定外部 MCP Server
 //   DELETE /api/harness/mcp-servers/:id              移除外部 MCP Server 并彻底回收其命名空间工具
+
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 const MAX_BODY_BYTES = 1 * 1024 * 1024;
 
@@ -73,6 +77,51 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
         : { ok: true, activeTurns: [], subtasks: [], stats: {} };
       const hubView = mcpHub && typeof mcpHub.view === 'function' ? mcpHub.view() : { servers: [], totalTools: 0 };
       sendJson(res, 200, { ok: true, ...view, mcpHub: view.mcpHub || hubView });
+      return true;
+    }
+
+    if (p === '/api/harness/engine') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '只支持 GET' });
+        return true;
+      }
+      let sid = '';
+      try {
+        const u = new URL((req && req.url) || p, 'http://127.0.0.1');
+        sid = String(u.searchParams.get('sessionId') || '').trim();
+      } catch {}
+      const snap = (harnessRuntime && typeof harnessRuntime.getSessionEngineSnapshot === 'function')
+        ? harnessRuntime.getSessionEngineSnapshot(sid)
+        : { ok: true, sessionId: sid || null, active: false, cache: null, sixSlotBreakdown: null, subtasks: [] };
+      sendJson(res, 200, snap);
+      return true;
+    }
+
+    if (p === '/api/harness/model') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      if (readonlyEnabled()) {
+        sendJson(res, 403, { ok: false, status: 'rejected', reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止修改会话模型配置' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.setSessionModelConfig !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const sid = String(body.sessionId || '').trim();
+      if (!sid) {
+        sendJson(res, 400, { ok: false, error: '缺 sessionId' });
+        return true;
+      }
+      const patch = {};
+      if (body.provider !== undefined) patch.provider = String(body.provider || '').trim();
+      if (body.model !== undefined) patch.model = String(body.model || '').trim();
+      if (body.reasoningEffort !== undefined) patch.reasoningEffort = body.reasoningEffort;
+      const updated = harnessRuntime.setSessionModelConfig(sid, patch);
+      sendJson(res, updated && updated.ok === false ? 400 : 200, updated);
       return true;
     }
 
