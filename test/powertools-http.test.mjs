@@ -136,6 +136,20 @@ test('鉴权：GET 只读不设卡，POST 价格表要 token；方法不对 405'
   assert.equal(postOverview.status, 405);
 });
 
+test('价格表整表回写：GET 的响应改一处后原样 POST 回来 → 200（原生端保留未知字段整表回写）', async () => {
+  const got = await request(ctx.port, 'GET', '/api/powertools/pricing');
+  assert.equal(got.status, 200);
+  const table = got.json;
+  assert.ok('seenModels' in table && 'source' in table);
+  // 后面的用例还要用 mock 的定价：保留原有行，只追加一行（行上带一个内核不认识的字段，也该被忽略）
+  table.models = [...table.models, { group: 'Mock', model: 'mock-rt', thinkingTags: [], standard: { input: 1, output: 2, cacheRead: null, cacheWrite: null }, discount: null, note: '', discountUntil: '', url: '', officialUrl: 'x' }];
+  const saved = await request(ctx.port, 'POST', '/api/powertools/pricing', { headers: { 'X-Soul-Token': ctx.token }, body: table });
+  assert.equal(saved.status, 200, saved.text);
+  assert.deepEqual(saved.json.models.map((m) => m.model), ['mock', 'mock-rt']);
+  assert.equal(saved.json.mode, 'discount', '口径原样保留');
+  assert.ok(!saved.json.notes.some((n) => /默认留空/.test(n)));
+});
+
 test('参数校验：range / limit / status / source / before / cacheDrop / q / sessionId', async () => {
   const bad = [
     ['/api/powertools/overview?range=1y', 'range'],

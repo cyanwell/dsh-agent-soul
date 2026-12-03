@@ -3746,6 +3746,12 @@
   <style>
     body { --ov-dock-top: calc(var(--topbar-h) + 14px); --ov-dock-right: calc(min(372px, calc(100vw - 28px)) + 26px); }
     body.drawer-collapsed { --ov-dock-top: calc(var(--topbar-h) + 58px); --ov-dock-right: 20px; }
+    /* 概览面板展开时（<html data-ov-open>，宽度 --ov-panel-w 由组件给出），HMM 联想浮层让到面板左边 ——
+       两者默认停在同一个角，不让的话面板会把浮层整个盖住。 */
+    html[data-ov-open] body .hmm-capsule {
+      right: calc(var(--ov-dock-right) + var(--ov-panel-w, 320px) + 12px);
+      width: min(352px, max(240px, calc(100vw - var(--ov-dock-right) - var(--ov-panel-w, 320px) - 28px)));
+    }
   </style>
   <script src="/overview-sidebar.js" data-autostart defer></script>
 </body>

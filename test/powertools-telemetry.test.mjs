@@ -158,6 +158,105 @@ test('重试：chatRetry 第一次 500、第二次成功 → 各记一条', asyn
   } finally { restore(); }
 });
 
+test('中止 + chatRetry：一次中止只记一条；进 chat() 时信号已中止的调用不记（没有请求发出去）', async () => {
+  const { store, restore } = freshStore();
+  try {
+    let hits = 0;
+    await withMockServer((req, res) => { hits++; req.resume(); setTimeout(() => { try { sse(res, OK_FRAMES); } catch {} }, 3000); }, async (base) => {
+      const llm = client(base);
+      const ac = new AbortController();
+      setTimeout(() => ac.abort('user_aborted'), 60);
+      // chatRetry 对中止也会退避重试（上游行为）：重试时信号已中止，fetch 立刻拒绝，不该再记
+      await assert.rejects(() => llm.chatRetry([{ role: 'user', content: PROMPT_MARK }], [], null, 3, { signal: ac.signal }));
+      const pre = new AbortController();
+      pre.abort('gone');
+      await assert.rejects(() => llm.chat([{ role: 'user', content: 'x' }], [], null, { signal: pre.signal }));
+    });
+    assert.equal(hits, 1, '服务商只收到一次请求');
+    const recs = store.records();
+    assert.equal(recs.length, 1, '一次中止只记一条：' + JSON.stringify(recs.map((r) => r.status)));
+    assert.equal(recs[0].status, 'aborted');
+    assert.equal(inflightRequests().length, 0);
+  } finally { restore(); }
+});
+
+test('400 降级重发：网关不认扩展字段 → 剥掉重发，两次 HTTP 并入一条 ok 记录', async () => {
+  const { store, restore } = freshStore();
+  try {
+    const bodies = [];
+    await withMockServer((req, res) => {
+      let b = '';
+      req.on('data', (c) => { b += c; });
+      req.on('end', () => {
+        bodies.push(JSON.parse(b));
+        if (bodies.length === 1) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'unknown field: stream_options' } }));
+          return;
+        }
+        sse(res, OK_FRAMES);
+      });
+    }, async (base) => {
+      const llm = client(base);
+      const r = await llm.chatRetry([{ role: 'user', content: 'x' }], [], null, 3);
+      assert.equal(r.text, REPLY_MARK);
+    });
+    assert.equal(bodies.length, 2);
+    assert.ok(bodies[0].stream_options && !bodies[1].stream_options, '第二次剥掉了 stream_options');
+    const recs = store.records();
+    assert.equal(recs.length, 1, '协商重发对调用方是同一次调用');
+    assert.equal(recs[0].status, 'ok');
+    assert.equal(recs[0].httpStatus, 200);
+  } finally { restore(); }
+});
+
+test('发出前就失败（没配 key）：记 error、httpStatus=null、preflight=true；服务商错误 preflight=false', async () => {
+  const { store, restore } = freshStore();
+  try {
+    const llm = new LlmClient({ protocol: 'openai', provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', apiKey: '', model: 'deepseek-chat' });
+    await assert.rejects(() => llm.chat([{ role: 'user', content: PROMPT_MARK }], [], null), /LLM 未配置/);
+    await withMockServer((req, res) => { req.resume(); req.on('end', () => { res.writeHead(503); res.end('busy'); }); }, async (base) => {
+      await assert.rejects(() => client(base).chat([{ role: 'user', content: 'x' }], [], null), /HTTP 503/);
+    });
+    const [pre, real] = store.records();
+    assert.equal(pre.status, 'error');
+    assert.equal(pre.httpStatus, null);
+    assert.equal(pre.preflight, true);
+    assert.match(pre.error, /^LLM 未配置/);
+    assert.equal(pre.model, 'deepseek-chat');
+    assert.equal(real.preflight, false);
+    assert.equal(real.httpStatus, 503);
+    assert.equal(normalizeRecord({ status: 'ok', preflight: true }).preflight, false, '只有 error 才可能是 preflight');
+  } finally { restore(); }
+});
+
+test('包尾：报文里有，遥测记录与落盘文件里都没有；服务商回显的包尾在错误摘要里折叠', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-pt-tail-'));
+  const store = createRequestStore();
+  const prev = setRequestStore(store);
+  const TAIL = 'TAIL-MARKER-5d1e';
+  try {
+    store.attachDir(dir);
+    let wire = '';
+    await withMockServer((req, res) => { req.on('data', (c) => { wire += c; }); req.on('end', () => sse(res, OK_FRAMES)); }, async (base) => {
+      await withRequestContext({ source: 'harness', sessionId: 's-tail' }, () =>
+        client(base).chat([{ role: 'user', content: PROMPT_MARK }], [], null, { runtimeTail: [{ id: 'clock', title: '时间', text: TAIL }] }));
+    });
+    assert.ok(wire.includes(TAIL), '包尾确实发出去了');
+    const mem = JSON.stringify(store.records());
+    const disk = fs.readFileSync(path.join(dir, 'powertools', monthFileName(Date.now())), 'utf8');
+    for (const s of [mem, disk]) {
+      assert.ok(!s.includes(TAIL) && !s.includes(PROMPT_MARK), '记录里不能有包尾或提示词');
+    }
+    const echoed = summarizeError(new Error('LLM HTTP 400: ' + JSON.stringify({ error: { message: 'bad input near <runtime_tail> ' + TAIL + ' more' } })));
+    assert.ok(!echoed.includes(TAIL), echoed);
+    assert.match(echoed, /<runtime_tail>…/);
+  } finally {
+    setRequestStore(prev);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('换气掐断：onDelta 抛 HuanqiBreak → 记 aborted，响应已开始所以 httpStatus=200', async () => {
   const { store, restore } = freshStore();
   try {

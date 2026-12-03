@@ -209,7 +209,7 @@ function seenModels(pt) {
   const table = pt.pricing.get();
   const seen = new Map();
   for (const r of pt.requestStore.records()) {
-    if (!r.model) continue;
+    if (!r.model || r.preflight) continue;   // 没发出去的调用不算「用过」
     const k = r.model.toLowerCase();
     let s = seen.get(k);
     if (!s) { s = { model: r.model, provider: r.provider, requests: 0, thinking: new Set(), priced: Boolean(resolveRates(table, r.model)) }; seen.set(k, s); }

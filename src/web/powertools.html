@@ -246,6 +246,8 @@
     .pt-tab { flex: none; display: inline-flex; align-items: center; justify-content: center; min-height: 24px; padding: 0 10px; border-radius: 9999px; border: 0; background: transparent; color: var(--secondary-foreground); font: inherit; font-size: 12px; cursor: pointer; transition: background var(--motion-fast) ease, color var(--motion-fast) ease; }
     .pt-tab:hover:not([aria-current="page"]) { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
     .pt-tab[aria-current="page"] { background: var(--secondary); color: var(--foreground); font-weight: 500; }
+    .pt-tab:disabled { opacity: 0.4; cursor: not-allowed; }
+    .pt-tab:disabled:hover { background: transparent; }
     .pt-heat-head-right { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .pt-heat-legend { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; color: var(--muted-foreground); }
     .pt-heat-legend i { width: 9px; height: 9px; border-radius: 2px; background: var(--secondary); display: inline-block; }
@@ -741,12 +743,14 @@
         + '<span class="pt-status" data-state="success"><span class="pt-status-dot"></span>' + r.ok + ' 成功</span>'
         + '<span class="pt-status" data-state="error"><span class="pt-status-dot"></span>' + r.error + ' 错误</span>'
         + (r.aborted ? '<span class="pt-status" data-state="aborted"><span class="pt-status-dot"></span>' + r.aborted + ' 中止</span>' : '')
+        + (r.preflight ? '<span class="pt-status" data-state="aborted" title="没配 API Key 等原因，请求没发到服务商；不计入请求数和成功率"><span class="pt-status-dot"></span>' + r.preflight + ' 未发出</span>' : '')
         + '</div>';
       const tokDetail = '<div style="display:flex;flex-direction:column;gap:2px">'
         + '<span>' + compact(t.input) + ' 输入 / ' + compact(t.output) + ' 输出</span>'
         + '<span>缓存命中 <span class="pt-cache-hit" data-tone="' + cacheTone(t.cacheHitRatio, false) + '">' + pct1(t.cacheHitRatio) + '</span> (' + compact(t.cacheRead) + ')</span></div>';
       let costDetail;
       if (c.value == null) costDetail = '价格表里还没有这些模型的单价 · <a href="#pricing" style="color:var(--primary)">去填写</a>';
+      else if (!c.priced && !c.unpriced) costDetail = '这段时间没有产生用量';
       else {
         costDetail = '单次均价 ' + usd(c.avgUsd);
         if (c.unpriced) costDetail += ' · 已定价 ' + c.priced + ' / ' + (c.priced + c.unpriced) + ' 次请求';
@@ -781,6 +785,16 @@
 
     function renderHeatmap(ov) {
       const cells = ov.heatmap.cells;
+      // 「费用」页只在有定价数据时可用（与原生端同一判据：任意一格带 costUsd）
+      const hasCost = cells.some((c) => c.costUsd != null);
+      const costTab = document.querySelector('#heatTabs [data-metric="cost"]');
+      costTab.disabled = !hasCost;
+      costTab.title = hasCost ? '' : '价格表里还没有这些模型的单价';
+      if (!hasCost && heatMetric === 'cost') {
+        heatMetric = 'tokens';
+        document.querySelectorAll('#heatTabs .pt-tab').forEach((b) => b.removeAttribute('aria-current'));
+        document.querySelector('#heatTabs [data-metric="tokens"]').setAttribute('aria-current', 'page');
+      }
       const max = Math.max(...cells.map((c) => heatValue(c, heatMetric)), 0);
       const frag = document.createDocumentFragment();
       for (const c of cells) {
@@ -881,10 +895,17 @@
       const total = ov.totals.requests;
       $('rangeNote').textContent = dt(R.start, true).slice(0, 16).replace(/-/g, '/') + ' – 现在（共 ' + total + ' 次请求'
         + (ov.historyLoaded ? '' : '，历史记录还在载入') + '）';
-      $('ovNotice').innerHTML = ov.empty
-        ? '<div class="pt-empty"><span class="pt-empty-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg></span>'
-          + '<div><h3>' + esc(R.label) + '还没有模型请求</h3><p class="pt-muted">AgentSoul 每次调用模型都会在这里记一笔：时间、用量、速度和结果 —— 不记提示词和回复。去星系页或对话页聊一句，再回来看看。</p></div></div>'
-        : '';
+      const preflight = ov.totals.preflight || 0;
+      const emptyIcon = '<span class="pt-empty-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg></span>';
+      // ★ 一次都没发出去（多半是没配 API Key）和「还没用过」是两回事：前者给出去设置的入口
+      $('ovNotice').innerHTML = ov.empty && preflight
+        ? '<div class="pt-empty">' + emptyIcon + '<div><h3>' + esc(R.label) + '有 ' + preflight + ' 次调用没能发出去</h3>'
+          + '<p class="pt-muted">请求在发给服务商之前就失败了，多半是还没配置 API Key 或接口地址。这些调用不计入请求数和成功率，可以在「请求事件」里搜「未发出」查看。</p>'
+          + '<div class="pt-actions"><a class="pt-btn-pri" href="/settings" target="_top" style="display:inline-flex;align-items:center;text-decoration:none">去设置模型</a></div></div></div>'
+        : ov.empty
+          ? '<div class="pt-empty">' + emptyIcon
+            + '<div><h3>' + esc(R.label) + '还没有模型请求</h3><p class="pt-muted">AgentSoul 每次调用模型都会在这里记一笔：时间、用量、速度和结果 —— 不记提示词和回复。去星系页或对话页聊一句，再回来看看。</p></div></div>'
+          : '';
       renderKpis(ov);
       renderHeatmap(ov);
       renderHealth(ov);
@@ -933,6 +954,7 @@
       const state = x.status === 'ok' ? 'success' : x.status === 'error' ? 'error' : 'aborted';
       const think = x.thinking && THINK_LABEL[x.thinking] ? '<span class="pt-mini-tag">' + THINK_LABEL[x.thinking] + '</span>' : '';
       const src = x.source && x.source !== 'harness' ? '<span class="pt-mini-tag" data-kind="source">' + esc(SOURCE_LABEL[x.source] || x.source) + '</span>' : '';
+      const pre = x.preflight ? '<span class="pt-mini-tag" title="请求没发到服务商（如没配 API Key），不计入请求数和成功率">未发出</span>' : '';
       const title = [dt(x.ts), (x.provider ? x.provider + ' · ' : '') + (x.model || '未知模型'), '来源：' + (SOURCE_LABEL[x.source] || x.source),
         x.sessionId ? '会话：' + x.sessionId : '', x.httpStatus ? 'HTTP ' + x.httpStatus : '', '总耗时：' + secs(x.durationMs),
         x.cacheWriteTokens ? '缓存写入：' + compact(x.cacheWriteTokens) : '', x.error ? '错误：' + x.error : ''].filter(Boolean).join('\n');
@@ -941,7 +963,7 @@
       const cost = x.costUsd;
       return '<tr class="' + (x.cacheDrop ? 'pt-cache-drop-row' : '') + '" title="' + esc(title) + '">'
         + '<td class="pt-date">' + esc(dt(x.ts)) + '</td>'
-        + '<td><div class="pt-model-cell">' + esc(x.model || '未知模型') + think + src + '</div>' + (x.error ? '<div class="pt-err-line">' + esc(x.error) + '</div>' : '') + '</td>'
+        + '<td><div class="pt-model-cell">' + esc(x.model || '未知模型') + think + src + pre + '</div>' + (x.error ? '<div class="pt-err-line">' + esc(x.error) + '</div>' : '') + '</td>'
         + '<td><span class="pt-status" data-state="' + state + '"><span class="pt-status-dot"></span>' + STATUS_LABEL[x.status] + '</span></td>'
         + '<td class="numeric"><span class="pt-speed">' + speed + '</span><div class="pt-muted">' + lat + '</div></td>'
         + '<td class="numeric">' + compact(x.inputTokens) + '</td>'
@@ -1025,7 +1047,9 @@
     function renderPriceView() {
       const t = price.table;
       const mode = price.viewMode;
-      $('priceNotes').innerHTML = (t.notes || []).map((n) => '<div>' + esc(n) + '</div>').join('');
+      // 空表时下面的空状态卡已经说明了「默认留空」，内核追加的同义提示不再重复一遍
+      const notes = (t.notes || []).filter((n) => t.models.length || !/^价格表默认留空/.test(n));
+      $('priceNotes').innerHTML = notes.map((n) => '<div>' + esc(n) + '</div>').join('');
       const unpricedSeen = (t.seenModels || []).filter((s) => !s.priced);
       $('priceSeen').innerHTML = unpricedSeen.length && t.models.length
         ? '<div class="pt-seen"><span class="pt-muted">有请求但还没定价：' + unpricedSeen.slice(0, 6).map((s) => esc(s.model) + '（' + s.requests + ' 次）').join('、') + (unpricedSeen.length > 6 ? ' 等' : '') + '</span>'
@@ -1205,14 +1229,19 @@
     // ================================================================
     // 调度：只刷新当前页签；页面隐藏时暂停
     // ================================================================
+    // ★ 上一次读取还没回来时切了页签：不能直接丢掉（新页签会一直空着），记一笔，回来后再读一次当前页签
     let busy = false;
+    let again = false;
     async function loadCurrent() {
-      if (busy) return;
+      if (busy) { again = true; return; }
       busy = true;
       try {
-        if (current === 'overview') await loadOverview();
-        else if (current === 'requests') await loadEvents();
-        else await loadPricing();
+        do {
+          again = false;
+          if (current === 'overview') await loadOverview();
+          else if (current === 'requests') await loadEvents();
+          else await loadPricing();
+        } while (again);
       } finally { busy = false; }
     }
     $('refreshBtn').addEventListener('click', async (e) => {

@@ -239,6 +239,9 @@ test('额度胶囊：上下文占用（只认收录模型）、前缀缓存命�
   q = Object.fromEntries(tracker.snapshot('s-q').quotas.map((x) => [x.key, x]));
   assert.equal(q.spend5h.window, '5h');
   assert.equal(q.spendWeek.window, '周');
+  // label 是行名（= group）：按 label 分行的客户端也会把两个花费胶囊放进同一行
+  for (const x of Object.values(q)) assert.equal(x.label, x.group, x.key);
+  assert.equal(q.spend5h.label, q.spendWeek.label);
   assert.equal(q.spend5h.used, (10000 + 100 + 120000 + 1000) / 1e6);
   assert.equal(q.spend5h.display, '$0.13');
 
