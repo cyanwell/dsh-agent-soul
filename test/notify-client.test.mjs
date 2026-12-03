@@ -2,7 +2,9 @@
 //
 // ★ 模拟了这些（只够这个脚本用，不是通用浏览器）：
 //   · Web Locks：同名锁排队，拿锁的回调返回的 Promise 不完成就一直攥着；页面关掉 / 崩掉自动放锁；
-//   · BroadcastChannel：同名频道发给别的页面（异步）；localStorage：同一个浏览器共用一份；
+//     ifAvailable：锁被占着（或有人在排队）时回调立刻收到 null；
+//   · BroadcastChannel：同名频道发给别的页面（异步）；localStorage：同一个浏览器共用一份
+//     （storageLag:true 时按真浏览器的样子：每个页面各有一份缓存，别的页面的改动过一会儿才同步过来）；
 //   · 定时器走虚拟时钟；后台页面的定时器按浏览器的做法对齐到整秒（约 1 秒一次）；
 //   · EventSource / fetch / AudioContext 都是假的：AudioContext 只有在页面被点过（有用户手势）之后才能 resume。
 import test from 'node:test';
@@ -17,7 +19,7 @@ const SRC = fs.readFileSync(path.join(HERE, '..', 'src', 'web', 'notify-client.j
 
 const settle = async (n = 12) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
 
-function createBrowser({ start = 1_700_000_000_400, storage = true } = {}) {
+function createBrowser({ start = 1_700_000_000_400, storage = true, storageLag = false } = {}) {
   const b = {
     now: start,
     timers: [],
@@ -77,7 +79,8 @@ function createBrowser({ start = 1_700_000_000_400, storage = true } = {}) {
     await settle();
   };
 
-  b.openPage = async (name, { locks = true, visible = true } = {}) => {
+  // locksDenied：有 navigator.locks，但一请求就 SecurityError（浏览器阻止本站 Cookie 时的样子，Edge 实测）
+  b.openPage = async (name, { locks = true, visible = true, locksDenied = false } = {}) => {
     const page = { name, closed: false, hidden: !visible, activated: false, played: [], hints: [], fetches: [], winListeners: {}, docListeners: {}, ctx: null };
     class FakeDate extends Date { static now() { return b.now; } }
     class FakeES {
@@ -114,7 +117,20 @@ function createBrowser({ start = 1_700_000_000_400, storage = true } = {}) {
     const ctx = {
       Date: FakeDate,
       document: doc,
-      navigator: locks ? { locks: { request: (lockName, cb) => new Promise((resolve, reject) => { lockOf(lockName).queue.push({ page, cb, resolve, reject }); pump(lockName); }) } } : {},
+      navigator: locksDenied ? { locks: { request: () => Promise.reject(Object.assign(new Error('The request was denied.'), { name: 'SecurityError' })) } }
+        : locks ? { locks: { request: (lockName, a, c) => new Promise((resolve, reject) => {
+        const cb = typeof a === 'function' ? a : c;
+        const opt = typeof a === 'function' ? {} : (a || {});
+        const L = lockOf(lockName);
+        if (opt.ifAvailable && (L.holder || L.queue.length)) {
+          let p;
+          try { p = Promise.resolve(cb(null)); } catch (e) { p = Promise.reject(e); }
+          p.then(resolve, reject);
+          return;
+        }
+        L.queue.push({ page, cb, resolve, reject });
+        pump(lockName);
+      }) } } : {},
       BroadcastChannel: FakeBC,
       EventSource: FakeES,
       AudioContext: FakeAC,
@@ -135,7 +151,18 @@ function createBrowser({ start = 1_700_000_000_400, storage = true } = {}) {
       addEventListener: (t, fn) => { (page.winListeners[t] ||= []).push(fn); },
       removeEventListener: (t, fn) => { page.winListeners[t] = (page.winListeners[t] || []).filter((f) => f !== fn); },
     };
-    const ls = {
+    // storageLag：这个页面自己的缓存（打开时拷一份）；写入先进自己的缓存，过两轮事件循环才同步给别的页面
+    page.cache = new Map(b.storage);
+    const syncOthers = (k, v) => {
+      setImmediate(() => setImmediate(() => {
+        for (const o of b.pages) if (o !== page && o.cache) { if (v === null) o.cache.delete(k); else o.cache.set(k, v); }
+      }));
+    };
+    const ls = storageLag ? {
+      getItem: (k) => (page.cache.has(k) ? page.cache.get(k) : null),
+      setItem: (k, v) => { page.cache.set(k, String(v)); b.storage.set(k, String(v)); syncOthers(k, String(v)); },
+      removeItem: (k) => { page.cache.delete(k); b.storage.delete(k); syncOthers(k, null); },
+    } : {
       getItem: (k) => (b.storage.has(k) ? b.storage.get(k) : null),
       setItem: (k, v) => { b.storage.set(k, String(v)); },
       removeItem: (k) => { b.storage.delete(k); },
@@ -313,7 +340,25 @@ test('领头页的事件流断了：自己重连（带 after）；连续失败�
   assert.equal(A.api.status().polling, false, '事件流恢复后停掉轮询');
 });
 
-test('浏览器禁了 localStorage（「阻止所有 Cookie」）：跨页认领做不了，只由领头页出声，不会开几个页面响几遍', async () => {
+test('两个都已解锁的页面同时当场认领：localStorage 在页面之间不是强一致的（各有缓存、异步同步），也只响一次', async () => {
+  const b = createBrowser({ storageLag: true });
+  const A = await b.openPage('A');
+  const B = await b.openPage('B');
+  const C = await b.openPage('C');
+  await A.click();
+  await B.click();
+  const es = b.liveStreams()[0];
+  es.open();
+  for (let seq = 1; seq <= 3; seq++) {
+    es.send(b.ev(seq));
+    await b.advance(3000);
+    assert.equal(totalPlayed(b), seq, '第 ' + seq + ' 条只响一次：' + JSON.stringify([A.played.length, B.played.length, C.played.length]));
+  }
+  assert.equal(C.played.length, 0, '没解锁的页面不认领');
+  assert.equal(C.hints.length, 0);
+});
+
+test('浏览器禁了 localStorage（Web Locks 还在）：认领不靠它，照样只响一次；领头页没被点过时由点过的跟随页出声', async () => {
   const b = createBrowser({ storage: false });
   const A = await b.openPage('A');
   const B = await b.openPage('B');
@@ -323,9 +368,52 @@ test('浏览器禁了 localStorage（「阻止所有 Cookie」）：跨页认领
   es.open();
   es.send(b.ev(1));
   await b.advance(3000);
-  assert.deepEqual(A.played, ['/api/notify/chime/done'], '领头页放');
   assert.equal(totalPlayed(b), 1, '只响一次');
   assert.deepEqual([B, C].map((p) => p.api.status().lastSeq), [1, 1], '跟随页照样收到事件（设置页的状态行要用）');
+
+  const b2 = createBrowser({ storage: false });
+  const L = await b2.openPage('L');           // 领头页，没点过
+  const F = await b2.openPage('F');
+  await F.click();
+  const es2 = b2.liveStreams()[0];
+  es2.open();
+  es2.send(b2.ev(1));
+  await b2.advance(3000);
+  assert.deepEqual(F.played, ['/api/notify/chime/done'], '点过的跟随页出声（以前只许领头页出声，这里就谁都不响）');
+  assert.equal(L.played.length + L.hints.length, 0, '领头页不认领、不弹提示');
+});
+
+test('浏览器阻止本站 Cookie（Web Locks 与 localStorage 一起被拒，Edge 实测）：各页面短轮询，靠 BroadcastChannel 广播认领，同一条只响一次', async () => {
+  const b = createBrowser({ storage: false });
+  const pages = [];
+  for (const n of ['A', 'B', 'C']) {
+    const p = await b.openPage(n, { locksDenied: true });
+    await p.click();
+    pages.push(p);
+    await b.advance(1300);   // 页面先后打开，各自轮询的时刻错开
+  }
+  assert.deepEqual(pages.map((p) => p.api.status().role), ['poll', 'poll', 'poll']);
+  for (let seq = 1; seq <= 4; seq++) {
+    b.recent.push(b.ev(seq));
+    await b.advance(5000);
+    assert.equal(totalPlayed(b), seq, '第 ' + seq + ' 条只响一次：' + JSON.stringify(pages.map((p) => p.played.length)));
+  }
+});
+
+test('短轮询：页面打开之前（半分钟内）响过的事件，新开的页面不再补放一遍；之后的新事件照常响', async () => {
+  for (const opts of [{ locks: false }, { locksDenied: true }]) {
+    const b = createBrowser({ storage: !opts.locksDenied });
+    b.recent.push(b.ev(1), b.ev(2));          // 页面打开前几秒刚响过的
+    await b.advance(3000);
+    const A = await b.openPage('A', opts);
+    await A.click();
+    await b.advance(9000);
+    assert.equal(A.played.length, 0, '打开前的旧事件不补放：' + JSON.stringify(opts));
+    assert.equal(A.api.status().lastSeq, 2, '但进度对上了');
+    b.recent.push(b.ev(3));
+    await b.advance(4500);
+    assert.deepEqual(A.played, ['/api/notify/chime/done'], '新事件照常响：' + JSON.stringify(opts));
+  }
 });
 
 test('没有 Web Locks（例如局域网地址、不是安全上下文）：各页面改成 4 秒一次的短轮询', async () => {
