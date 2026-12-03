@@ -1,0 +1,1356 @@
+//! 提示音模块单元测试：SSE 解析、WAV 解析与音量缩放、sink 过滤、配置宽容解析，
+//! 以及用本机回环假内核跑通的事件流 / 轮询兜底 / 设置接口链路（播放走 Capture 后端，不出声）。
+
+use super::models::*;
+use super::player::{AudioCache, PlaybackBackend};
+use super::service::{
+    describe_http_failure, Backoff, NotifyCommand, NotifyOptions, NotifyService, NotifyUiEvent,
+    SeqTracker, StreamStatus,
+};
+use super::sse::{is_notify_event_type, SseItem, SseParser};
+use super::wav::*;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 测试工具
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn fmt_body(format: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let block_align = channels * ((bits + 7) / 8).max(1);
+    let mut b = Vec::new();
+    b.extend_from_slice(&format.to_le_bytes());
+    b.extend_from_slice(&channels.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * block_align as u32).to_le_bytes());
+    b.extend_from_slice(&block_align.to_le_bytes());
+    b.extend_from_slice(&bits.to_le_bytes());
+    b
+}
+
+fn push_chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8], pad_odd: bool) {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    if pad_odd && body.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+fn riff_wrap(chunks: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((chunks.len() + 4) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(chunks);
+    out
+}
+
+fn samples_bytes(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+fn pcm16_wav(channels: u16, samples: &[i16]) -> Vec<u8> {
+    let mut chunks = Vec::new();
+    push_chunk(&mut chunks, b"fmt ", &fmt_body(1, channels, 8000, 16), true);
+    push_chunk(&mut chunks, b"data", &samples_bytes(samples), true);
+    riff_wrap(&chunks)
+}
+
+fn data_of(wav: &[u8]) -> Vec<u8> {
+    let layout = parse_wav(wav).expect("应能解析");
+    wav[layout.data_range].to_vec()
+}
+
+fn samples_of(wav: &[u8]) -> Vec<i16> {
+    data_of(wav)
+        .chunks_exact(2)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+struct Req {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Req {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+enum Reply {
+    Json(u16, String),
+    Bytes(u16, &'static str, Vec<u8>),
+    Sse { frames: Vec<String>, hold: Duration },
+}
+
+type Handler = Arc<dyn Fn(&Req) -> Reply + Send + Sync>;
+
+/// 本机回环假内核：每个连接一个线程，按处理函数回 JSON / 二进制 / chunked SSE。
+struct FakeKernel {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<Req>>>,
+}
+
+impl FakeKernel {
+    fn start(handler: impl Fn(&Req) -> Reply + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let handler: Handler = Arc::new(handler);
+        let (stop2, log2) = (Arc::clone(&stop), Arc::clone(&log));
+        std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        let (h, l, s) = (Arc::clone(&handler), Arc::clone(&log2), Arc::clone(&stop2));
+                        std::thread::spawn(move || serve_conn(sock, h, l, s));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { addr, stop, log }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn requests(&self) -> Vec<Req> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeKernel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn read_request(sock: &mut TcpStream) -> Option<Req> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let n = sock.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let method = first.next()?.to_string();
+    let path = first.next()?.to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    let len = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    while raw.len() < header_end + len {
+        let n = sock.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    }
+    let body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+    Some(Req {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn status_text(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Status",
+    }
+}
+
+fn serve_conn(mut sock: TcpStream, handler: Handler, log: Arc<Mutex<Vec<Req>>>, stop: Arc<AtomicBool>) {
+    let _ = sock.set_nonblocking(false);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+    let Some(req) = read_request(&mut sock) else {
+        return;
+    };
+    log.lock().unwrap().push(req.clone());
+    match handler(&req) {
+        Reply::Json(code, body) => {
+            let head = format!(
+                "HTTP/1.1 {code} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status_text(code),
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(body.as_bytes());
+        }
+        Reply::Bytes(code, ctype, body) => {
+            let head = format!(
+                "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                status_text(code),
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(&body);
+        }
+        Reply::Sse { frames, hold } => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for f in frames {
+                let chunk = format!("{:x}\r\n{}\r\n", f.len(), f);
+                if sock.write_all(chunk.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = sock.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let deadline = Instant::now() + hold;
+            while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = sock.write_all(b"0\r\n\r\n");
+        }
+    }
+    let _ = sock.flush();
+    let _ = sock.shutdown(Shutdown::Both);
+}
+
+fn fast_opts() -> NotifyOptions {
+    NotifyOptions {
+        backoff_base: Duration::from_millis(50),
+        backoff_max: Duration::from_millis(200),
+        unsupported_retry: Duration::from_millis(400),
+        poll_interval: Duration::from_millis(60),
+        connect_timeout: Duration::from_secs(3),
+        idle_timeout: Duration::from_secs(5),
+        healthy_after: Duration::from_secs(5),
+        audio_timeout: Duration::from_secs(3),
+        stale_after_ms: 120_000,
+        cache_max_entries: 16,
+        cache_max_bytes: 4 * 1024 * 1024,
+    }
+}
+
+fn notify_json(seq: u64, kind: &str, sink: &str, title: &str, url: &str, volume: u32) -> Value {
+    json!({
+        "type": "notify", "seq": seq, "kind": kind, "sessionId": "s_demo",
+        "title": title, "text": "回合正常结束",
+        "audio": { "url": url, "volume": volume },
+        "sink": sink, "ts": now_ms()
+    })
+}
+
+fn sse_frame(v: &Value) -> String {
+    format!("data: {v}\n\n")
+}
+
+fn collect_clips(rx: &mpsc::Receiver<Vec<u8>>, n: usize, timeout: Duration) -> Vec<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    while out.len() < n {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(c) => out.push(c),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// 收件箱：一次取出的多条结果里，暂不匹配的留到下次再找，避免丢事件。
+#[derive(Default)]
+struct UiInbox {
+    pending: Vec<NotifyUiEvent>,
+}
+
+impl UiInbox {
+    fn wait(
+        &mut self,
+        svc: &NotifyService,
+        timeout: Duration,
+        mut pred: impl FnMut(&NotifyUiEvent) -> bool,
+    ) -> Option<NotifyUiEvent> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.pending.extend(svc.drain_ui_events());
+            if let Some(pos) = self.pending.iter().position(&mut pred) {
+                return Some(self.pending.remove(pos));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SSE 解析
+// ═════════════════════════════════════════════════════════════════════════════
+
+const SSE_SAMPLE: &str = concat!(
+    ": ping\n\n",
+    "data: {\"type\":\"notify\",\"seq\":1,\"title\":\"需要你来处理\"}\n\n",
+    "data: {\"type\":\"notify\",\r\n",
+    "data: \"seq\":2,\"title\":\"任务完成了\"}\r\n\r\n",
+    "event: notify\n",
+    "id: 7\n",
+    "data:{\"seq\":3}\n\n",
+    ": ping\r\n\r\n",
+    "retry: 3000\n\n",
+);
+
+fn events_only(items: &[SseItem]) -> Vec<(String, String, Option<String>)> {
+    items
+        .iter()
+        .filter_map(|it| match it {
+            SseItem::Event { event, data, id } => Some((event.clone(), data.clone(), id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sse_split_at_every_byte_matches_whole_stream() {
+    let bytes = SSE_SAMPLE.as_bytes();
+    let mut whole = SseParser::new();
+    let expected = whole.push(bytes);
+
+    // ★ 逐字节喂入：会劈开中文 UTF-8 多字节序列和 \r\n
+    let mut parser = SseParser::new();
+    let mut got = Vec::new();
+    for b in bytes {
+        got.extend(parser.push(std::slice::from_ref(b)));
+    }
+    assert_eq!(got, expected);
+
+    // 再按 3、5、7 字节等不规则分片
+    for step in [2usize, 3, 5, 7, 11] {
+        let mut p = SseParser::new();
+        let mut items = Vec::new();
+        for c in bytes.chunks(step) {
+            items.extend(p.push(c));
+        }
+        assert_eq!(items, expected, "按 {step} 字节分片结果不一致");
+    }
+
+    let ev = events_only(&expected);
+    assert_eq!(ev.len(), 3);
+    assert_eq!(ev[0].1, "{\"type\":\"notify\",\"seq\":1,\"title\":\"需要你来处理\"}");
+    assert_eq!(ev[2], ("notify".to_string(), "{\"seq\":3}".to_string(), Some("7".to_string())));
+    assert!(expected.contains(&SseItem::Retry(3000)));
+}
+
+#[test]
+fn sse_heartbeat_comments_never_produce_events() {
+    let mut p = SseParser::new();
+    let items = p.push(b": ping\n\n: ping\r\n\r\n:ping\n\n");
+    assert!(items.iter().all(|it| matches!(it, SseItem::Comment(c) if c == "ping")));
+    assert_eq!(items.len(), 3);
+    assert!(events_only(&items).is_empty());
+}
+
+#[test]
+fn sse_multiline_data_is_joined_with_newline_and_parses_as_json() {
+    let mut p = SseParser::new();
+    let items = p.push(b"data: {\"type\":\"notify\",\ndata: \"seq\":9,\ndata: \"kind\":\"done\"}\n\n");
+    let ev = events_only(&items);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].1, "{\"type\":\"notify\",\n\"seq\":9,\n\"kind\":\"done\"}");
+    let parsed = NotifyEvent::from_json_str(&ev[0].1).expect("多行 data 拼接后应是合法 JSON");
+    assert_eq!(parsed.seq, 9);
+    assert_eq!(parsed.kind, "done");
+}
+
+#[test]
+fn sse_cr_only_line_endings_bom_and_trailing_partial_event() {
+    let mut p = SseParser::new();
+    let mut stream = vec![0xEF, 0xBB, 0xBF];
+    stream.extend_from_slice(b"data: a\rdata: b\r\rdata: incomplete");
+    let items = p.push(&stream);
+    let ev = events_only(&items);
+    assert_eq!(ev.len(), 1, "没有空行结尾的最后一条不应派发");
+    assert_eq!(ev[0].1, "a\nb");
+    // 一行只有字段名、没有冒号
+    let mut p2 = SseParser::new();
+    let ev2 = events_only(&p2.push(b"data\n\n"));
+    assert_eq!(ev2, vec![(String::new(), String::new(), None)]);
+}
+
+#[test]
+fn sse_oversized_line_is_dropped_without_breaking_the_stream() {
+    let mut p = SseParser::new();
+    let mut big = b"data: ".to_vec();
+    big.extend(std::iter::repeat(b'x').take(SseParser::MAX_LINE_BYTES + 10));
+    big.extend_from_slice(b"\n\ndata: ok\n\n");
+    let ev = events_only(&p.push(&big));
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].1, "ok");
+}
+
+#[test]
+fn sse_event_type_filter() {
+    assert!(is_notify_event_type(""));
+    assert!(is_notify_event_type("message"));
+    assert!(is_notify_event_type("notify"));
+    assert!(!is_notify_event_type("hello"));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 事件解析与 sink 过滤
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn notify_event_parses_contract_example() {
+    let line = r#"{"type":"notify","seq":12,"kind":"done","sessionId":"s1","title":"任务完成","text":"回合结束","audio":{"url":"/api/notify/chime/done","volume":70},"sink":"native","ts":1733240000000}"#;
+    let ev = NotifyEvent::from_json_str(line).unwrap();
+    assert_eq!(ev.seq, 12);
+    assert_eq!(ev.kind_enum(), Some(NotifyKind::Done));
+    assert_eq!(ev.session_id, "s1");
+    assert_eq!(
+        ev.audio,
+        Some(NotifyAudio {
+            url: "/api/notify/chime/done".into(),
+            volume: Some(70)
+        })
+    );
+    assert_eq!(ev.ts, 1_733_240_000_000);
+    assert!(ev.fallback.is_none());
+    assert!(ev.is_for_native());
+
+    let fb = NotifyEvent::from_json_str(
+        r#"{"type":"notify","seq":"13","kind":"ATTENTION","audio":{"url":"/api/notify/chime/attention","volume":"55.4"},"sink":"all","fallback":"chime"}"#,
+    )
+    .unwrap();
+    assert_eq!(fb.seq, 13);
+    assert_eq!(fb.kind_enum(), Some(NotifyKind::Attention));
+    assert_eq!(fb.audio.unwrap().volume, Some(55));
+    assert_eq!(fb.fallback.as_deref(), Some("chime"));
+}
+
+#[test]
+fn notify_event_rejects_other_types_and_garbage() {
+    assert!(NotifyEvent::from_json_str(r#"{"type":"hello","seq":1}"#).is_none());
+    assert!(NotifyEvent::from_json_str(r#"{"seq":1}"#).is_none());
+    assert!(NotifyEvent::from_json_str("not json").is_none());
+    assert!(NotifyEvent::from_json_str("[1,2]").is_none());
+    // 缺 type 但有 kind：宽容接受
+    let ev = NotifyEvent::from_json_str(r#"{"kind":"done","sink":"native"}"#).unwrap();
+    assert!(ev.audio.is_none());
+    // 音频地址为空视为没有音频
+    let ev = NotifyEvent::from_json_str(r#"{"type":"notify","kind":"done","audio":{"url":"  "}}"#).unwrap();
+    assert!(ev.audio.is_none());
+}
+
+#[test]
+fn sink_filter_accepts_only_native_or_all() {
+    for (sink, want) in [
+        ("native", true),
+        ("all", true),
+        ("NATIVE", true),
+        (" All ", true),
+        ("web", false),
+        ("both", false),
+        ("", false),
+        ("natives", false),
+    ] {
+        assert_eq!(sink_accepts_native(sink), want, "sink={sink:?}");
+    }
+    // 从事件流一路过滤：三条里只有 native 与 all 两条
+    let mut p = SseParser::new();
+    let stream = [
+        sse_frame(&notify_json(1, "done", "native", "a", "/api/notify/chime/done", 70)),
+        sse_frame(&notify_json(2, "done", "web", "b", "/api/notify/chime/done", 70)),
+        sse_frame(&notify_json(3, "attention", "all", "c", "/api/notify/chime/attention", 70)),
+        sse_frame(&json!({"type":"notify","seq":4,"kind":"done"})),
+    ]
+    .concat();
+    let accepted: Vec<u64> = events_only(&p.push(stream.as_bytes()))
+        .into_iter()
+        .filter_map(|(_, data, _)| NotifyEvent::from_json_str(&data))
+        .filter(NotifyEvent::is_for_native)
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(accepted, vec![1, 3]);
+}
+
+#[test]
+fn audio_url_resolution_only_allows_local_notify_paths() {
+    let base = "http://127.0.0.1:7310";
+    assert_eq!(
+        resolve_audio_path("/api/notify/chime/done", base).unwrap(),
+        "/api/notify/chime/done"
+    );
+    assert_eq!(
+        resolve_audio_path("http://127.0.0.1:7310/api/notify/audio/abc?v=1", base).unwrap(),
+        "/api/notify/audio/abc?v=1"
+    );
+    for bad in [
+        "",
+        "/api/config",
+        "//evil.example/api/notify/x",
+        "http://evil.example/api/notify/chime/done",
+        "http://127.0.0.1:9999/api/notify/chime/done",
+        "/api/notify/../config",
+        "/api/notify/%2e%2e/config",
+        "/api/notify/chime/done\r\nX: y",
+        "ftp://127.0.0.1:7310/api/notify/x",
+    ] {
+        assert!(resolve_audio_path(bad, base).is_err(), "应拒绝 {bad:?}");
+    }
+    assert!(valid_audio_id("0123456789abcdef"));
+    assert!(!valid_audio_id("../x"));
+    assert!(!valid_audio_id(""));
+    assert_eq!(
+        audio_path_for_id("abc_D-1").as_deref(),
+        Some("/api/notify/audio/abc_D-1")
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// WAV 解析与音量缩放
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn wav_parse_pcm16_mono_basic_layout() {
+    let wav = pcm16_wav(1, &[1, -2, 3]);
+    let layout = parse_wav(&wav).unwrap();
+    assert_eq!(layout.format.channels, 1);
+    assert_eq!(layout.format.bits_per_sample, 16);
+    assert!(layout.format.supports_gain());
+    assert_eq!(layout.data_range.len(), 6);
+    assert!(!layout.data_truncated);
+    assert_eq!(volume_to_gain(70), 0.7);
+    assert_eq!(volume_to_gain(0), 0.0);
+    assert_eq!(volume_to_gain(250), 1.0);
+}
+
+#[test]
+fn wav_gain_scales_mono_and_stereo_samples() {
+    let wav = pcm16_wav(1, &[1000, -1000, 20000, -20001, 7]);
+    let half = prepare_wav_for_playback(&wav, 0.5).unwrap();
+    assert!(half.scaled);
+    assert_eq!(samples_of(&half.bytes), vec![500, -500, 10000, -10001, 4]);
+
+    let stereo = pcm16_wav(2, &[30000, -30000, 100, -100]);
+    let q = prepare_wav_for_playback(&stereo, 0.25).unwrap();
+    assert!(q.scaled);
+    assert_eq!(samples_of(&q.bytes), vec![7500, -7500, 25, -25]);
+
+    // 增益 1.0：不改动样本
+    let same = prepare_wav_for_playback(&wav, 1.0).unwrap();
+    assert!(!same.scaled);
+    assert_eq!(samples_of(&same.bytes), vec![1000, -1000, 20000, -20001, 7]);
+}
+
+#[test]
+fn wav_scaling_saturates_instead_of_wrapping() {
+    // ★ 增益大于 1 时钳在 i16 范围内（防削顶回绕成反相爆音）
+    let mut data = samples_bytes(&[i16::MAX, i16::MIN, 20000, -20000, 100]);
+    let clipped = scale_pcm16_in_place(&mut data, 2.0);
+    assert_eq!(clipped, 4);
+    let out: Vec<i16> = data
+        .chunks_exact(2)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    assert_eq!(out, vec![i16::MAX, i16::MIN, i16::MAX, i16::MIN, 200]);
+    // 非法增益按 0 处理
+    let mut d2 = samples_bytes(&[1234]);
+    scale_pcm16_in_place(&mut d2, f32::NAN);
+    assert_eq!(d2, samples_bytes(&[0]));
+}
+
+#[test]
+fn wav_odd_data_length_keeps_trailing_byte_and_pads_chunk() {
+    let mut data = samples_bytes(&[1000, -1000]);
+    data.push(0x7F);
+    let mut chunks = Vec::new();
+    push_chunk(&mut chunks, b"fmt ", &fmt_body(1, 1, 8000, 16), true);
+    push_chunk(&mut chunks, b"data", &data, true);
+    let wav = riff_wrap(&chunks);
+    let prepared = prepare_wav_for_playback(&wav, 0.5).unwrap();
+    let out = data_of(&prepared.bytes);
+    assert_eq!(out.len(), 5);
+    assert_eq!(&out[..4], samples_bytes(&[500, -500]).as_slice());
+    assert_eq!(out[4], 0x7F, "不足一个样本的残余字节保持原样");
+    assert_eq!(prepared.bytes.len() % 2, 0, "奇数长度的块应补齐 1 个填充字节");
+    // 直接对奇数长度缓冲缩放也不会越界
+    let mut odd = vec![0x10, 0x00, 0x20];
+    scale_pcm16_in_place(&mut odd, 0.5);
+    assert_eq!(odd, vec![0x08, 0x00, 0x20]);
+}
+
+#[test]
+fn wav_odd_sized_chunks_before_data_are_skipped_with_and_without_padding() {
+    for pad in [true, false] {
+        let mut chunks = Vec::new();
+        push_chunk(&mut chunks, b"fmt ", &fmt_body(1, 1, 8000, 16), true);
+        push_chunk(&mut chunks, b"LIST", b"abc", pad);
+        push_chunk(&mut chunks, b"data", &samples_bytes(&[400, -400]), true);
+        let wav = riff_wrap(&chunks);
+        let p = prepare_wav_for_playback(&wav, 0.5).unwrap();
+        assert_eq!(samples_of(&p.bytes), vec![200, -200], "pad={pad}");
+        // 规整后不再带 LIST 元数据块
+        assert!(!p.bytes.windows(4).any(|w| w == b"LIST"));
+    }
+}
+
+#[test]
+fn wav_non_16bit_formats_play_unscaled() {
+    let raw: Vec<u8> = (0u8..24).collect();
+    for (format, bits, name) in [
+        (1u16, 8u16, "8-bit PCM"),
+        (1, 24, "24-bit PCM"),
+        (3, 32, "32-bit float"),
+        (7, 8, "mu-law"),
+    ] {
+        let mut chunks = Vec::new();
+        push_chunk(&mut chunks, b"fmt ", &fmt_body(format, 1, 8000, bits), true);
+        push_chunk(&mut chunks, b"data", &raw, true);
+        let wav = riff_wrap(&chunks);
+        let p = prepare_wav_for_playback(&wav, 0.3).unwrap();
+        assert!(!p.scaled, "{name} 不应缩放");
+        assert!(!p.format.supports_gain());
+        assert_eq!(data_of(&p.bytes), raw, "{name} 的样本应原样保留");
+    }
+    // 16-bit 但 6 声道：按约定只缩放单 / 双声道
+    let mut chunks = Vec::new();
+    push_chunk(&mut chunks, b"fmt ", &fmt_body(1, 6, 8000, 16), true);
+    push_chunk(&mut chunks, b"data", &samples_bytes(&[100; 6]), true);
+    let p = prepare_wav_for_playback(&riff_wrap(&chunks), 0.5).unwrap();
+    assert!(!p.scaled);
+}
+
+#[test]
+fn wav_extensible_pcm16_is_scaled() {
+    let mut fmt = fmt_body(0xFFFE, 1, 16000, 16);
+    fmt.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+    fmt.extend_from_slice(&16u16.to_le_bytes()); // valid bits
+    fmt.extend_from_slice(&4u32.to_le_bytes()); // channel mask
+    let mut guid = [0u8; 16];
+    guid[0] = 1; // KSDATAFORMAT_SUBTYPE_PCM
+    fmt.extend_from_slice(&guid);
+    let mut chunks = Vec::new();
+    push_chunk(&mut chunks, b"fmt ", &fmt, true);
+    push_chunk(&mut chunks, b"data", &samples_bytes(&[1000, -1000]), true);
+    let p = prepare_wav_for_playback(&riff_wrap(&chunks), 0.5).unwrap();
+    assert_eq!(p.format.sub_format, Some(1));
+    assert!(p.scaled);
+    assert_eq!(samples_of(&p.bytes), vec![500, -500]);
+}
+
+#[test]
+fn wav_streaming_header_lengths_are_normalized() {
+    // ★ 流式 WAV 把 RIFF 与 data 长度写成 0xFFFFFFFF；规整后必须是真实长度，系统才不会越界读
+    let mut chunks = Vec::new();
+    push_chunk(&mut chunks, b"fmt ", &fmt_body(1, 1, 8000, 16), true);
+    chunks.extend_from_slice(b"data");
+    chunks.extend_from_slice(&u32::MAX.to_le_bytes());
+    chunks.extend_from_slice(&samples_bytes(&[10, 20, 30]));
+    let mut wav = riff_wrap(&chunks);
+    wav[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    let layout = parse_wav(&wav).unwrap();
+    assert!(layout.data_truncated);
+    let p = prepare_wav_for_playback(&wav, 1.0).unwrap();
+    assert!(p.data_truncated);
+    let riff_len = u32::from_le_bytes([p.bytes[4], p.bytes[5], p.bytes[6], p.bytes[7]]) as usize;
+    assert_eq!(riff_len, p.bytes.len() - 8);
+    let again = parse_wav(&p.bytes).unwrap();
+    assert!(!again.data_truncated);
+    assert_eq!(samples_of(&p.bytes), vec![10, 20, 30]);
+}
+
+#[test]
+fn wav_rejects_garbage_and_incomplete_files() {
+    assert_eq!(parse_wav(b"RIFF"), Err(WavError::TooShort));
+    assert_eq!(parse_wav(b"RIFX\0\0\0\0WAVEfmt "), Err(WavError::NotRiff));
+    assert_eq!(parse_wav(b"RIFF\0\0\0\0AVI fmt "), Err(WavError::NotWave));
+    let mut only_data = Vec::new();
+    push_chunk(&mut only_data, b"data", &[1, 2], true);
+    assert_eq!(parse_wav(&riff_wrap(&only_data)), Err(WavError::MissingFmt));
+    let mut only_fmt = Vec::new();
+    push_chunk(&mut only_fmt, b"fmt ", &fmt_body(1, 1, 8000, 16), true);
+    assert_eq!(parse_wav(&riff_wrap(&only_fmt)), Err(WavError::MissingData));
+    let mut empty = only_fmt.clone();
+    push_chunk(&mut empty, b"data", &[], true);
+    assert_eq!(parse_wav(&riff_wrap(&empty)), Err(WavError::EmptyData));
+    let mut short_fmt = Vec::new();
+    push_chunk(&mut short_fmt, b"fmt ", &[1, 0, 1, 0], true);
+    push_chunk(&mut short_fmt, b"data", &[1, 2], true);
+    assert!(matches!(parse_wav(&riff_wrap(&short_fmt)), Err(WavError::BadFmt(_))));
+    let mut zero_ch = Vec::new();
+    push_chunk(&mut zero_ch, b"fmt ", &fmt_body(1, 0, 8000, 16), true);
+    push_chunk(&mut zero_ch, b"data", &[1, 2], true);
+    assert!(matches!(parse_wav(&riff_wrap(&zero_ch)), Err(WavError::BadFmt(_))));
+    assert!(WavError::MissingData.message_zh().contains("data"));
+    assert!(prepare_wav_for_playback(b"{\"ok\":false}", 1.0).is_err());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 配置宽容解析与部分更新
+// ═════════════════════════════════════════════════════════════════════════════
+
+const CONTRACT_CONFIG: &str = r#"{
+  "enabled": true, "volume": 70, "playOn": "auto", "cooldownSec": 3,
+  "events": {
+    "attention": { "enabled": true, "sound": { "mode": "chime", "text": "需要你来处理一下", "phraseId": null } },
+    "done":      { "enabled": true, "minTurnSec": 5, "sound": { "mode": "chime", "text": "任务完成了", "phraseId": null } }
+  },
+  "tts": {
+    "engine": "local",
+    "local": { "voice": "", "rate": 0 },
+    "api":   { "baseUrl": "", "model": "tts-1", "voice": "alloy", "format": "wav", "hasKey": false }
+  },
+  "cache": { "maxEntries": 200, "maxMB": 50 }
+}"#;
+
+#[test]
+fn config_contract_example_equals_defaults() {
+    let v: Value = serde_json::from_str(CONTRACT_CONFIG).unwrap();
+    assert_eq!(NotifyConfig::from_value(&v), NotifyConfig::default());
+    // 序列化：密钥标记不外发，maxMB 键名保持约定写法
+    let out = serde_json::to_value(NotifyConfig::default()).unwrap();
+    assert!(out["tts"]["api"].get("hasKey").is_none());
+    assert_eq!(out["cache"]["maxMB"], json!(50));
+    assert_eq!(out["events"]["done"]["minTurnSec"], json!(5));
+    assert!(out["events"]["attention"].get("minTurnSec").is_none());
+    assert_eq!(out["playOn"], json!("auto"));
+}
+
+#[test]
+fn config_missing_fields_fall_back_to_contract_defaults() {
+    assert_eq!(NotifyConfig::from_value(&json!({})), NotifyConfig::default());
+    assert_eq!(NotifyConfig::from_value(&Value::Null), NotifyConfig::default());
+    let partial = NotifyConfig::from_value(&json!({
+        "volume": 30,
+        "events": { "done": { "enabled": false } },
+        "tts": { "api": { "hasKey": true } }
+    }));
+    assert_eq!(partial.volume, 30);
+    assert!(partial.enabled);
+    assert!(!partial.events.done.enabled);
+    assert_eq!(partial.events.done.min_turn_sec, Some(DEFAULT_DONE_MIN_TURN_SEC));
+    assert_eq!(partial.events.done.sound.text, DEFAULT_DONE_TEXT);
+    assert_eq!(partial.events.attention.sound.text, DEFAULT_ATTENTION_TEXT);
+    assert_eq!(partial.events.attention.min_turn_sec, None);
+    assert!(partial.tts.api.has_key);
+    assert_eq!(partial.tts.api.model, "tts-1");
+    assert_eq!(partial.cache.max_entries, 200);
+}
+
+#[test]
+fn config_ignores_unknown_fields_and_bad_types() {
+    let c = NotifyConfig::from_value(&json!({
+        "volume": "abc",
+        "cooldownSec": 4.6,
+        "playOn": "NATIVE",
+        "unknownTopLevel": { "x": 1 },
+        "events": {
+            "attention": { "enabled": "false", "sound": { "mode": "TTS", "text": "请看一下", "phraseId": "p1", "extra": true } },
+            "done": "not-an-object",
+            "future": { "enabled": true }
+        },
+        "tts": { "engine": 5, "local": { "rate": 99, "voice": null }, "api": [] },
+        "cache": { "maxEntries": -3, "maxMB": "12" }
+    }));
+    assert_eq!(c.volume, DEFAULT_VOLUME);
+    assert_eq!(c.cooldown_sec, 5);
+    assert_eq!(c.play_on, "native");
+    assert!(!c.events.attention.enabled);
+    assert_eq!(c.events.attention.sound.mode, "tts");
+    assert_eq!(c.events.attention.sound.phrase_id.as_deref(), Some("p1"));
+    assert_eq!(c.events.done, NotifyConfig::default().events.done);
+    assert_eq!(c.tts.engine, "5");
+    assert_eq!(c.tts.local.rate, TTS_RATE_MAX);
+    assert_eq!(c.tts.local.voice, "");
+    assert_eq!(c.cache.max_entries, 0);
+    assert_eq!(c.cache.max_mb, 12);
+    // 音量越界钳到 100
+    assert_eq!(NotifyConfig::from_value(&json!({ "volume": 250 })).volume, 100);
+    // 兼容 { ok, config } 包装
+    let wrapped = NotifyConfig::from_value(&json!({ "ok": true, "config": { "volume": 15 } }));
+    assert_eq!(wrapped.volume, 15);
+    assert!(NotifyConfig::looks_like_config(&json!({ "ok": true, "config": { "volume": 15 } })));
+    assert!(!NotifyConfig::looks_like_config(&json!({ "ok": true })));
+}
+
+#[test]
+fn config_patch_contains_only_changed_fields() {
+    let server = NotifyConfig::default();
+    let mut draft = server.clone();
+    assert!(draft.patch_against(&server).is_none());
+    draft.volume = 35;
+    draft.events.done.sound.mode = "phrase".into();
+    draft.events.done.sound.phrase_id = Some("abc".into());
+    draft.tts.api.has_key = true; // 只读标记，不应进入补丁
+    let patch = draft.patch_against(&server).unwrap();
+    assert_eq!(
+        patch,
+        json!({ "volume": 35, "events": { "done": { "sound": { "mode": "phrase", "phraseId": "abc" } } } })
+    );
+    let mut p = json!({});
+    json_set_path(&mut p, &["tts", "api", "key"], json!("k"));
+    assert_eq!(p, json!({ "tts": { "api": { "key": "k" } } }));
+    assert_eq!(json_diff(&json!({"a": 1}), &json!({"a": 1, "b": 2})), Some(json!({"b": 2})));
+}
+
+#[test]
+fn voices_phrases_and_tts_results_parse_leniently() {
+    let voices = NotifyVoices::from_value(&json!({
+        "available": true,
+        "local": [ { "name": "Microsoft Huihui", "culture": "zh-CN", "gender": "Female" }, { "culture": "x" }, "bad" ]
+    }));
+    assert!(voices.available);
+    assert_eq!(voices.local.len(), 1);
+    assert!(voices.local[0].label_zh().contains("女声"));
+    assert!(!NotifyVoices::from_value(&json!({ "available": false })).available);
+
+    let list = parse_phrase_list(&json!({ "items": [
+        { "id": "abcdef0123456789", "name": "", "text": "这一步需要你确认一下，谢谢配合", "engine": "local",
+          "bytes": "2048", "durationMs": 1500.4, "createdAt": 1733240000, "lastUsedAt": "2026-12-03T10:00:00.5+08:00",
+          "uses": 3, "pinned": "true" },
+        { "id": "../etc", "text": "非法 id 应被跳过" },
+        { "name": "缺 id" }
+    ]}));
+    assert_eq!(list.len(), 1);
+    let p = &list[0];
+    assert_eq!(p.bytes, 2048);
+    assert_eq!(p.duration_ms, 1500);
+    assert!(p.pinned);
+    assert_eq!(p.created_at_ms, Some(1_733_240_000_000));
+    assert_eq!(p.last_used_at_ms, Some(1_796_263_200_500));
+    assert_eq!(p.display_name(), "这一步需要你确认一下，谢谢配合");
+    assert_eq!(audio_path_for_id(&p.id).as_deref(), Some("/api/notify/audio/abcdef0123456789"));
+    assert_eq!(parse_phrase_list(&json!([{ "id": "a1" }])).len(), 1);
+    assert!(NotifyPhrase::from_response(&json!({ "ok": true, "item": { "id": "b2" } })).is_some());
+
+    let tts = NotifyTtsResult::from_value(&json!({ "id": "0123456789abcdef", "cached": true })).unwrap();
+    assert_eq!(tts.url, "/api/notify/audio/0123456789abcdef");
+    assert!(NotifyTtsResult::from_value(&json!({ "id": "../x" })).is_none());
+
+    assert_eq!(parse_iso8601_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(parse_iso8601_ms("1970-01-02"), Some(86_400_000));
+    assert_eq!(parse_iso8601_ms("2026-12-03T10:00:00Z"), Some(1_796_292_000_000));
+    assert_eq!(parse_iso8601_ms("garbage"), None);
+    assert_eq!(relative_time_zh(0, 10_000), "刚刚");
+    assert_eq!(relative_time_zh(0, 7_200_000), "2 小时前");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 重连退避、序号去重、缓存
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn backoff_doubles_caps_and_resets() {
+    let mut b = Backoff::new(Duration::from_secs(1), Duration::from_secs(15));
+    let seq: Vec<u64> = (0..6).map(|_| b.next_delay().as_secs()).collect();
+    assert_eq!(seq, vec![1, 2, 4, 8, 15, 15]);
+    b.reset();
+    assert_eq!(b.next_delay(), Duration::from_secs(1));
+}
+
+fn ev(seq: u64, ts: i64) -> NotifyEvent {
+    NotifyEvent {
+        seq,
+        ts,
+        kind: "done".into(),
+        sink: "native".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn seq_tracker_baseline_gap_fill_dedupe_and_restart() {
+    let now = now_ms();
+    let mut t = SeqTracker::default();
+    // 第一次轮询只建立基线，不重放历史
+    assert!(t.accept_poll(vec![ev(4, now), ev(5, now)], Some(5), now, 120_000).is_empty());
+    assert_eq!(t.last_seq(), Some(5));
+    // 实时事件
+    assert!(t.accept_live(&ev(6, now)));
+    assert!(!t.accept_live(&ev(6, now)), "同一事件不应处理两次");
+    // 断线期间漏掉 7、8；8 已过期
+    let gap = t.accept_poll(vec![ev(6, now), ev(7, now), ev(8, now - 600_000)], Some(8), now, 120_000);
+    assert_eq!(gap.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![7]);
+    assert_eq!(t.last_seq(), Some(8));
+    // 内核重启：序号回退，补处理重启后的新事件
+    let restarted = t.accept_poll(vec![ev(1, now + 1)], Some(1), now, 120_000);
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(t.last_seq(), Some(1));
+    // 重启后的实时事件即使 seq 与旧事件相同也能处理（去重键含时间戳）
+    assert!(t.accept_live(&ev(7, now + 2)));
+}
+
+#[test]
+fn audio_cache_lru_respects_entry_and_byte_limits() {
+    let mut c = AudioCache::new(2, 100);
+    assert!(c.insert("a".into(), Arc::new(vec![0; 40])));
+    assert!(c.insert("b".into(), Arc::new(vec![0; 40])));
+    assert!(c.get("a").is_some()); // a 变成最近使用
+    assert!(c.insert("c".into(), Arc::new(vec![0; 10])));
+    assert!(c.contains("a") && c.contains("c") && !c.contains("b"));
+    assert!(c.insert("d".into(), Arc::new(vec![0; 90])));
+    assert_eq!(c.total_bytes(), 100);
+    assert!(c.contains("c") && c.contains("d") && !c.contains("a"));
+    assert!(!c.insert("huge".into(), Arc::new(vec![0; 101])), "单条超过总上限不缓存");
+    assert!(c.get("missing").is_none());
+    assert_eq!(c.len(), 2);
+}
+
+#[test]
+fn http_failures_are_described_in_chinese() {
+    use http::StatusCode;
+    let e = describe_http_failure(
+        StatusCode::BAD_REQUEST,
+        "{\"ok\":false,\"error\":\"音量必须在 0 到 100 之间\"}".as_bytes(),
+        "保存提示音设置",
+    );
+    assert_eq!(e, "保存提示音设置失败：音量必须在 0 到 100 之间");
+    let e = describe_http_failure(StatusCode::UNAUTHORIZED, b"{\"error\":\"missing-or-bad-token\"}", "读取提示音设置");
+    assert!(e.contains("鉴权未通过"));
+    let e = describe_http_failure(StatusCode::NOT_FOUND, b"", "订阅提示音事件流");
+    assert!(e.contains("HTTP 404"));
+    let e = describe_http_failure(StatusCode::INTERNAL_SERVER_ERROR, b"oops", "删除常用语音");
+    assert!(e.starts_with("删除常用语音失败：内核内部错误"));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 回环假内核：事件流、轮询兜底、设置接口
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn service_stream_filters_sink_scales_volume_and_caches_audio() {
+    let wav = pcm16_wav(1, &[1000, -1000, 20000, -20001, 7]);
+    let streams = Arc::new(AtomicUsize::new(0));
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let (s2, d2, w2) = (Arc::clone(&streams), Arc::clone(&downloads), wav.clone());
+    let kernel = FakeKernel::start(move |req| {
+        if req.path.starts_with("/api/notify/stream") {
+            let frames = if s2.fetch_add(1, Ordering::SeqCst) == 0 {
+                vec![
+                    ": ping\n\n".to_string(),
+                    sse_frame(&notify_json(11, "done", "native", "任务完成 A", "/api/notify/chime/done", 50)),
+                    sse_frame(&notify_json(12, "done", "web", "只给网页端", "/api/notify/chime/done", 50)),
+                    sse_frame(&notify_json(13, "attention", "all", "需要处理 C", "/api/notify/chime/done", 100)),
+                ]
+            } else {
+                vec![": ping\n\n".to_string()]
+            };
+            Reply::Sse {
+                frames,
+                hold: Duration::from_millis(1500),
+            }
+        } else if req.path.starts_with("/api/notify/recent") {
+            Reply::Json(200, r#"{"items":[],"seq":0}"#.to_string())
+        } else if req.path == "/api/notify/chime/done" {
+            d2.fetch_add(1, Ordering::SeqCst);
+            Reply::Bytes(200, "audio/wav", w2.clone())
+        } else {
+            Reply::Json(404, r#"{"ok":false,"error":"not found"}"#.to_string())
+        }
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(
+        &kernel.base(),
+        Some("tok-notify-123".into()),
+        None,
+        PlaybackBackend::Capture(tx),
+        fast_opts(),
+    )
+    .unwrap();
+
+    let clips = collect_clips(&rx, 2, Duration::from_secs(8));
+    assert_eq!(clips.len(), 2, "native 与 all 两条应各播放一次");
+    assert_eq!(samples_of(&clips[0]), vec![500, -500, 10000, -10001, 4]);
+    assert_eq!(samples_of(&clips[1]), vec![1000, -1000, 20000, -20001, 7]);
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "web 事件不应播放");
+    assert_eq!(downloads.load(Ordering::SeqCst), 1, "第二次播放应命中内存缓存");
+
+    let titles: Vec<String> = svc
+        .take_visible_toasts(Instant::now())
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, vec!["任务完成 A".to_string(), "需要处理 C".to_string()]);
+    let snap = svc.status_snapshot();
+    assert_eq!(snap.events_seen, 3);
+    assert_eq!(snap.events_handled, 2);
+    assert_eq!(snap.downloads, 1);
+    assert_eq!(snap.cache_hits, 1);
+    assert!(snap.connects >= 1);
+
+    let reqs = kernel.requests();
+    let stream_req = reqs
+        .iter()
+        .find(|r| r.path.starts_with("/api/notify/stream"))
+        .unwrap();
+    assert_eq!(stream_req.method, "GET");
+    assert_eq!(stream_req.path, "/api/notify/stream?client=native");
+    assert_eq!(stream_req.header("x-soul-token"), Some("tok-notify-123"));
+    assert!(stream_req.header("accept").unwrap_or("").contains("text/event-stream"));
+    let audio_req = reqs
+        .iter()
+        .find(|r| r.path == "/api/notify/chime/done")
+        .unwrap();
+    assert_eq!(audio_req.header("x-soul-token"), Some("tok-notify-123"));
+    svc.shutdown();
+    assert_eq!(svc.status_snapshot().status, StreamStatus::Stopped);
+}
+
+#[test]
+fn service_reconnects_after_stream_drop() {
+    let streams = Arc::new(AtomicUsize::new(0));
+    let s2 = Arc::clone(&streams);
+    let kernel = FakeKernel::start(move |req| {
+        if req.path.starts_with("/api/notify/stream") {
+            s2.fetch_add(1, Ordering::SeqCst);
+            // 立即结束：模拟内核断开
+            Reply::Sse {
+                frames: vec![": ping\n\n".to_string()],
+                hold: Duration::from_millis(0),
+            }
+        } else if req.path.starts_with("/api/notify/recent") {
+            Reply::Json(200, r#"{"items":[],"seq":0}"#.to_string())
+        } else {
+            Reply::Json(404, "{}".to_string())
+        }
+    });
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while streams.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(streams.load(Ordering::SeqCst) >= 3, "断线后应按退避自动重连");
+    assert!(svc.status_snapshot().connects >= 3);
+    // 未配置令牌时不发送鉴权头
+    assert!(kernel.requests().iter().all(|r| r.header("x-soul-token").is_none()));
+    svc.shutdown();
+}
+
+#[test]
+fn service_falls_back_to_polling_when_stream_is_unavailable() {
+    let wav = pcm16_wav(1, &[1200, -1200]);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (p2, w2) = (Arc::clone(&polls), wav.clone());
+    let kernel = FakeKernel::start(move |req| {
+        if req.path.starts_with("/api/notify/stream") {
+            Reply::Json(404, r#"{"ok":false,"error":"not found"}"#.to_string())
+        } else if req.path.starts_with("/api/notify/recent") {
+            let n = p2.fetch_add(1, Ordering::SeqCst);
+            let after: u64 = req
+                .path
+                .split("after=")
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut all = vec![notify_json(1, "done", "native", "历史事件", "/api/notify/chime/done", 100)];
+            if n >= 1 {
+                all.push(notify_json(2, "done", "native", "轮询到的新事件", "/api/notify/chime/done", 100));
+            }
+            let latest = all.len() as u64;
+            let items: Vec<Value> = all
+                .into_iter()
+                .filter(|v| v["seq"].as_u64().unwrap() > after)
+                .collect();
+            Reply::Json(200, json!({ "items": items, "seq": latest }).to_string())
+        } else if req.path == "/api/notify/chime/done" {
+            Reply::Bytes(200, "audio/wav", w2.clone())
+        } else {
+            Reply::Json(404, "{}".to_string())
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let clips = collect_clips(&rx, 1, Duration::from_secs(6));
+    assert_eq!(clips.len(), 1, "应通过轮询补到新事件并播放");
+    assert_eq!(samples_of(&clips[0]), vec![1200, -1200]);
+    assert!(rx.recv_timeout(Duration::from_millis(400)).is_err(), "历史事件不应重放");
+    let titles: Vec<String> = svc
+        .take_visible_toasts(Instant::now())
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, vec!["轮询到的新事件".to_string()]);
+    let snap = svc.status_snapshot();
+    assert!(snap.last_error.unwrap_or_default().contains("HTTP 404"));
+    assert!(polls.load(Ordering::SeqCst) >= 2);
+    svc.shutdown();
+}
+
+#[test]
+fn toasts_start_counting_when_shown_and_expire_after_ttl() {
+    let kernel = FakeKernel::start(|_| Reply::Json(404, "{}".to_string()));
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.push_toast_for_test(Some(NotifyKind::Done), "任务完成", "回合正常结束");
+    let first = Instant::now();
+    let visible = svc.take_visible_toasts(first);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].shown_at, Some(first), "从第一次显示开始计时");
+    assert_eq!(svc.take_visible_toasts(first + Duration::from_secs(5)).len(), 1);
+    assert!(
+        svc.take_visible_toasts(first + Duration::from_secs(7)).is_empty(),
+        "超过显示时长后应自动消失"
+    );
+    svc.shutdown();
+}
+
+#[test]
+fn service_backs_off_slowly_when_token_is_rejected() {
+    let kernel = FakeKernel::start(|req| {
+        if req.path.starts_with("/api/notify/") {
+            Reply::Json(401, r#"{"ok":false,"error":"missing-or-bad-token"}"#.to_string())
+        } else {
+            Reply::Json(404, "{}".to_string())
+        }
+    });
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), Some("bad".into()), None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while svc.status_snapshot().status != StreamStatus::AuthFailed && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(svc.status_snapshot().status, StreamStatus::AuthFailed);
+    assert!(svc.status_snapshot().last_error.unwrap_or_default().contains("鉴权未通过"));
+    std::thread::sleep(Duration::from_millis(300));
+    svc.shutdown();
+    // ★ 令牌被拒时不按 60ms 间隔狂轮询：慢速重试间隔（测试里 400ms）内只各请求一次左右
+    let reqs = kernel.requests();
+    let streams = reqs.iter().filter(|r| r.path.starts_with("/api/notify/stream")).count();
+    let polls = reqs.iter().filter(|r| r.path.starts_with("/api/notify/recent")).count();
+    assert!(streams <= 3, "事件流重试过于频繁: {streams}");
+    assert!(polls <= 3, "轮询过于频繁: {polls}");
+}
+
+#[test]
+fn system_playback_stop_is_silent_and_safe() {
+    // 只调用「停止」（空指针），不会发出任何声音；用来确认 winmm 导入与调用约定在本机可用
+    PlaybackBackend::System.stop();
+    PlaybackBackend::System.stop();
+}
+
+#[test]
+fn service_settings_commands_roundtrip_with_chinese_errors() {
+    let wav = pcm16_wav(1, &[800, -800]);
+    let kernel = FakeKernel::start(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p.starts_with("/api/notify/stream") => {
+                Reply::Json(404, r#"{"ok":false}"#.to_string())
+            }
+            ("GET", p) if p.starts_with("/api/notify/recent") => Reply::Json(404, "{}".to_string()),
+            ("GET", "/api/notify/config") => Reply::Json(
+                200,
+                r#"{"enabled":true,"volume":40,"unknownTopLevel":{"x":1},"events":{"done":{"enabled":false}},"tts":{"api":{"hasKey":true}}}"#.to_string(),
+            ),
+            ("POST", "/api/notify/config") => Reply::Json(
+                400,
+                r#"{"ok":false,"error":"音量必须在 0 到 100 之间"}"#.to_string(),
+            ),
+            ("POST", "/api/notify/tts") => Reply::Json(
+                200,
+                r#"{"id":"0123456789abcdef","cached":false,"bytes":48,"durationMs":3,"url":"/api/notify/audio/0123456789abcdef"}"#.to_string(),
+            ),
+            ("GET", "/api/notify/audio/0123456789abcdef") => Reply::Bytes(200, "audio/wav", wav.clone()),
+            ("POST", "/api/notify/phrases") => Reply::Json(
+                200,
+                r#"{"id":"abcdef0123456789","name":"确认提醒","text":"请确认","pinned":true}"#.to_string(),
+            ),
+            ("GET", "/api/notify/phrases") => Reply::Json(
+                200,
+                r#"{"items":[{"id":"abcdef0123456789","name":"确认提醒","text":"请确认","engine":"local","uses":2,"pinned":true}]}"#.to_string(),
+            ),
+            ("DELETE", "/api/notify/phrases/abcdef0123456789") => Reply::Json(200, r#"{"ok":true}"#.to_string()),
+            ("POST", "/api/notify/test") => Reply::Json(200, r#"{"ok":true}"#.to_string()),
+            ("GET", "/api/notify/voices") => Reply::Json(401, r#"{"ok":false,"error":"missing-or-bad-token"}"#.to_string()),
+            _ => Reply::Json(404, "{}".to_string()),
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), Some("tok".into()), None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let wait = Duration::from_secs(5);
+    let mut inbox = UiInbox::default();
+
+    // 1. 读取：缺字段取默认，未知字段忽略
+    svc.send(NotifyCommand::FetchConfig);
+    let Some(NotifyUiEvent::Config(Ok(cfg))) = inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::Config(_))) else {
+        panic!("应收到配置");
+    };
+    assert_eq!(cfg.volume, 40);
+    assert!(!cfg.events.done.enabled);
+    assert_eq!(cfg.events.done.min_turn_sec, Some(5));
+    assert!(cfg.tts.api.has_key);
+    assert_eq!(cfg.events.attention, NotifyConfig::default().events.attention);
+
+    // 2. 保存被 400 拒绝：中文错误，且请求体只含改动字段
+    svc.send(NotifyCommand::SaveConfig(json!({ "volume": 120 })));
+    let Some(NotifyUiEvent::ConfigSaved(Err(e))) = inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::ConfigSaved(_))) else {
+        panic!("应收到保存失败");
+    };
+    assert_eq!(e, "保存提示音设置失败：音量必须在 0 到 100 之间");
+
+    // 3. 401：中文鉴权提示
+    svc.send(NotifyCommand::FetchVoices);
+    let Some(NotifyUiEvent::Voices(Err(e))) = inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::Voices(_))) else {
+        panic!("应收到语音列表失败");
+    };
+    assert!(e.contains("鉴权未通过"), "{e}");
+
+    // 4. 语音播报试听：先合成再按音量播放
+    svc.send(NotifyCommand::PreviewTts {
+        text: "你好".into(),
+        engine: Some("local".into()),
+        voice: None,
+        volume: 50,
+    });
+    let Some(NotifyUiEvent::Played { result: Ok(report), .. }) =
+        inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::Played { .. }))
+    else {
+        panic!("应收到试听结果");
+    };
+    assert!(report.scaled && !report.from_cache);
+    let clip = rx.recv_timeout(wait).unwrap();
+    assert_eq!(samples_of(&clip), vec![400, -400]);
+
+    // 5. 新增常用语音：返回条目后自动刷新列表
+    svc.send(NotifyCommand::AddPhrase {
+        text: "请确认".into(),
+        name: Some("确认提醒".into()),
+        engine: Some("local".into()),
+        voice: Some(String::new()),
+    });
+    let Some(NotifyUiEvent::PhraseAdded(Ok(Some(p)))) =
+        inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::PhraseAdded(_)))
+    else {
+        panic!("应收到新增结果");
+    };
+    assert_eq!(p.id, "abcdef0123456789");
+    let Some(NotifyUiEvent::Phrases(Ok(list))) = inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::Phrases(_))) else {
+        panic!("新增后应刷新列表");
+    };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].pinned);
+
+    // 6. 删除：非法 id 在本地拦截，合法 id 走 DELETE
+    svc.send(NotifyCommand::DeletePhrase { id: "../config".into() });
+    let Some(NotifyUiEvent::PhraseDeleted { result: Err(e), .. }) =
+        inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::PhraseDeleted { .. }))
+    else {
+        panic!("应拦截非法 id");
+    };
+    assert!(e.contains("不合法"));
+    svc.send(NotifyCommand::DeletePhrase { id: "abcdef0123456789".into() });
+    let Some(NotifyUiEvent::PhraseDeleted { result, .. }) =
+        inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::PhraseDeleted { .. }))
+    else {
+        panic!("应收到删除结果");
+    };
+    assert!(result.is_ok());
+
+    // 7. 发送测试提示
+    svc.send(NotifyCommand::SendTest { kind: NotifyKind::Attention });
+    let Some(NotifyUiEvent::TestSent { result, .. }) = inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::TestSent { .. })) else {
+        panic!("应收到测试结果");
+    };
+    assert!(result.is_ok());
+
+    let reqs = kernel.requests();
+    let save = reqs.iter().find(|r| r.method == "POST" && r.path == "/api/notify/config").unwrap();
+    assert_eq!(save.json(), json!({ "volume": 120 }));
+    assert_eq!(save.header("x-soul-token"), Some("tok"));
+    let tts = reqs.iter().find(|r| r.path == "/api/notify/tts").unwrap();
+    assert_eq!(tts.json(), json!({ "text": "你好", "engine": "local" }));
+    let add = reqs.iter().find(|r| r.method == "POST" && r.path == "/api/notify/phrases").unwrap();
+    assert_eq!(add.json(), json!({ "text": "请确认", "name": "确认提醒", "engine": "local" }));
+    let test = reqs.iter().find(|r| r.path == "/api/notify/test").unwrap();
+    assert_eq!(test.json(), json!({ "kind": "attention" }));
+    assert!(!reqs.iter().any(|r| r.path.contains("..")), "非法 id 不应发出请求");
+    svc.shutdown();
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 文案与源码零豆腐块审计
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn notify_labels_and_sources_have_no_tofu_symbols() {
+    use crate::ui_kit::check_text_no_tofu_symbols;
+    for (_, label) in PLAY_ON_OPTIONS.iter().chain(SOUND_MODES.iter()).chain(TTS_ENGINES.iter()) {
+        assert!(check_text_no_tofu_symbols(label), "{label}");
+    }
+    for kind in NotifyKind::ALL {
+        assert!(check_text_no_tofu_symbols(kind.label_zh()));
+        assert!(check_text_no_tofu_symbols(kind.default_title_zh()));
+        assert!(check_text_no_tofu_symbols(kind.default_text()));
+    }
+    let sources: &[(&str, &str)] = &[
+        ("notify/mod.rs", include_str!("mod.rs")),
+        ("notify/models.rs", include_str!("models.rs")),
+        ("notify/player.rs", include_str!("player.rs")),
+        ("notify/service.rs", include_str!("service.rs")),
+        ("notify/sse.rs", include_str!("sse.rs")),
+        ("notify/wav.rs", include_str!("wav.rs")),
+    ];
+    for &(name, src) in sources {
+        for (i, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                check_text_no_tofu_symbols(code),
+                "{name} 第 {} 行检出易乱码符号: {}",
+                i + 1,
+                code.trim()
+            );
+        }
+    }
+}

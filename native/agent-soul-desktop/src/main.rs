@@ -8,6 +8,7 @@ mod galaxy;
 mod lifecycle;
 mod live2d;
 mod models;
+mod notify;
 mod panels;
 mod self_check;
 mod settings_panel;
@@ -290,6 +291,8 @@ impl AgentSoulApp {
         api.attach_egui_ctx(cc.egui_ctx.clone());
         hotkey_service.attach_egui_ctx(cc.egui_ctx.clone());
         tray_icon.attach_egui_ctx(cc.egui_ctx.clone());
+        // 提示音与语音播报：后台订阅内核事件流（断线退避重连，连不上时轮询兜底）
+        notify::init(&cfg.base_url, cfg.token.clone(), cc.egui_ctx.clone());
 
         let mut live2d_state = Live2DState::default();
         live2d_state.sync_theme(saved_theme);
