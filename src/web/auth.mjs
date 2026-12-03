@@ -159,6 +159,8 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/echo/hmm' || p.indexOf('/api/echo/hmm/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if (p === '/api/echo/graph/enrich' && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/storage' || p.indexOf('/api/storage/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  // ★ 2026-12：Powertools —— GET（概览 / 事件 / 价格 / 实时）只读不设卡；POST 价格表会写盘，要 token
+  if ((p === '/api/powertools' || p.indexOf('/api/powertools/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   // /api/ark/*（含 GET /api/ark/verify）统一纳入鉴权，防止无 token 探测本机目录
   if (p === '/api/ark' || p.indexOf('/api/ark/') === 0) return true;
   return false;

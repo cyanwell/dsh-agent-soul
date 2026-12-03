@@ -1118,6 +1118,14 @@ const PAGE_OF = {
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
 
+      // ★ 2026-12（设计稿融合）：Powertools 仪表盘 /powertools、共享样式 /onyx.css、概览侧栏组件
+      //   /overview-sidebar.* 与 /api/powertools/* 都交给独立模块 —— 路由表只在这里挂一处。
+      //   页面照其他页面走 injectPage(PAGE_INJECT) 注入 token；鉴权已在上面的 needsAuth 统一判过。
+      if (p === '/powertools' || p === '/powertools.html' || p === '/onyx.css' || p.startsWith('/overview-sidebar.') || p === '/api/powertools' || p.startsWith('/api/powertools/')) {
+        const { handlePowertoolsHttp } = await import('../powertools/http.mjs');
+        if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPage(h, PAGE_INJECT) })) return;
+      }
+
       // ★ 2026-11-11：three.js 走本地 vendor。
       // ★ 2026-11-13：从「白名单两个文件名」放宽到「vendor 下的 .js」——
       //   星系页要用 three 的后处理链（postprocessing/ + shaders/ 共 8 个模块），

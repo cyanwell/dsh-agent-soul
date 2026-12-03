@@ -1,0 +1,254 @@
+// Powertools 聚合（371 格热力图 / 32 桶健康轨 / 环比 / 分布）与请求事件查询（筛选 / 分页 / cacheDrop）。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createRequestStore, localDateKey, isCacheDrop, CACHE_DROP } from '../src/powertools/store.mjs';
+import { normalizeRecord } from '../src/powertools/telemetry.mjs';
+import { computeOverview, queryEvents, formatCompact, formatUsd, HEATMAP_CELLS, HEALTH_BUCKETS } from '../src/powertools/aggregate.mjs';
+import { defaultPricing } from '../src/powertools/pricing.mjs';
+
+const H = 3600 * 1000;
+const D = 24 * H;
+// 固定在一个本地日期的中午，避免跨日边界让断言随运行时间漂移
+const NOW = new Date(2026, 11, 3, 12, 0, 0).getTime();
+
+function rec(over) {
+  return normalizeRecord({
+    ts: NOW - H, status: 'ok', source: 'harness', sessionId: 's1', provider: 'deepseek-official', model: 'deepseek-chat',
+    inputTokens: 1000, outputTokens: 100, cacheReadTokens: 800, cacheWriteTokens: 0, durationMs: 2000, latencyMs: 500,
+    ...over,
+  });
+}
+
+function storeWith(records) {
+  const s = createRequestStore({ now: () => NOW });
+  for (const r of records) s.add(r);
+  return s;
+}
+
+const PRICED = {
+  ...defaultPricing(),
+  models: [{
+    group: 'DeepSeek', model: 'deepseek-chat', thinkingTags: [], note: '', url: '', discountUntil: '',
+    standard: { input: 1, cacheRead: 0.1, cacheWrite: null, output: 2 }, discount: null,
+  }],
+};
+
+test('overview：371 格热力图，最后一格是今天，level 0–4；24h/7d/30d 的 series 段数', () => {
+  const store = storeWith([
+    rec({ ts: NOW - H }),
+    rec({ ts: NOW - 2 * H }),
+    rec({ ts: NOW - 3 * D }),
+    rec({ ts: NOW - 300 * D, model: 'old-model' }),
+  ]);
+  const ov = computeOverview({ store, pricing: defaultPricing(), range: '7d', now: NOW });
+  assert.equal(ov.heatmap.cells.length, HEATMAP_CELLS);
+  assert.equal(ov.heatmap.cells.at(-1).date, localDateKey(NOW));
+  assert.equal(ov.heatmap.cells[0].date, localDateKey(new Date(2026, 11, 3 - 370, 12).getTime()));
+  const today = ov.heatmap.cells.at(-1);
+  assert.equal(today.requests, 2);
+  assert.equal(today.level, 4);
+  assert.equal(ov.heatmap.max, 2);
+  const old = ov.heatmap.cells.find((c) => c.date === localDateKey(NOW - 300 * D));
+  assert.equal(old.requests, 1);
+  assert.equal(old.level, 2, 'ceil(1/2×4)=2');
+  assert.ok(ov.heatmap.cells.every((c) => c.level >= 0 && c.level <= 4));
+  assert.ok(ov.heatmap.cells.filter((c) => c.requests === 0).every((c) => c.level === 0));
+  assert.deepEqual(ov.heatmap.axis.map((a) => a.index), [0, 92, 185, 278, 370]);
+  for (const [range, n] of [['24h', 24], ['7d', 28], ['30d', 30]]) {
+    const o = computeOverview({ store, pricing: defaultPricing(), range, now: NOW });
+    assert.equal(o.range, range);
+    for (const k of o.kpis.filter((x) => x.key !== 'cost')) assert.equal(k.series.length, n, range + ' ' + k.key);
+  }
+});
+
+test('overview：KPI 环比、健康轨 32 桶与 state、分布占比', () => {
+  const cur = [
+    rec({ ts: NOW - 1 * H }),
+    rec({ ts: NOW - 2 * H, status: 'error', inputTokens: null, outputTokens: null, cacheReadTokens: null }),
+    rec({ ts: NOW - 2 * H + 60000 }),
+    rec({ ts: NOW - 30 * H, model: 'other-model', provider: 'mockp' }),
+    rec({ ts: NOW - 50 * H, status: 'aborted', inputTokens: null, outputTokens: null, cacheReadTokens: null }),
+    rec({ ts: NOW - 5 * D }),
+  ];
+  const prev = [rec({ ts: NOW - 8 * D }), rec({ ts: NOW - 9 * D }), rec({ ts: NOW - 10 * D }), rec({ ts: NOW - 13 * D })];
+  const store = storeWith([...prev, ...cur, rec({ ts: NOW - 20 * D })]);
+  const ov = computeOverview({ store, pricing: defaultPricing(), range: '7d', now: NOW });
+  const k = Object.fromEntries(ov.kpis.map((x) => [x.key, x]));
+  assert.equal(k.requests.value, 6);
+  assert.equal(k.requests.deltaPct, 50, '6 vs 4 → +50%');
+  assert.equal(k.requests.ok, 4);
+  assert.equal(k.requests.error, 1);
+  assert.equal(k.requests.aborted, 1);
+  assert.equal(k.tokens.value, 4 * 1100);
+  assert.equal(k.tokens.deltaPct, 0, '4400 vs 4400');
+  assert.equal(k.tokens.display, '4.4K');
+  assert.equal(ov.cacheHitRatio, 0.8);
+  // 没有价格 → 花费未定价（null），series 为空，unpriced 计数
+  assert.equal(k.cost.value, null);
+  assert.equal(k.cost.display, '未定价');
+  assert.deepEqual(k.cost.series, []);
+  assert.equal(k.cost.unpriced, 4);
+
+  assert.equal(ov.health.length, 2);
+  for (const h of ov.health) assert.equal(h.buckets.length, HEALTH_BUCKETS);
+  const ds = ov.health.find((h) => h.model === 'deepseek-chat');
+  assert.equal(ds.provider, 'deepseek-official');
+  assert.equal(ds.okRatio, 0.75, '3 ok / (3 ok + 1 error)');
+  const states = ds.buckets.map((b) => b.state);
+  assert.ok(states.includes('mixed'), '同一桶里有成功也有错误 → mixed');
+  assert.ok(states.includes('empty'));
+  const sumBuckets = ds.buckets.reduce((n, b) => n + b.ok + b.error + b.aborted, 0);
+  assert.equal(sumBuckets, 5);
+  assert.equal(ds.buckets[0].start, NOW - 7 * D);
+  assert.equal(ds.buckets[31].end, NOW);
+
+  assert.equal(ov.distribution.length, 2);
+  const share = ov.distribution.reduce((n, d) => n + d.share, 0);
+  assert.ok(Math.abs(share - 1) < 1e-3);
+  assert.equal(ov.distribution[0].model, 'deepseek-chat');
+  assert.equal(ov.distribution[0].requests, 5);
+  assert.equal(ov.empty, false);
+});
+
+test('overview：有定价时按当前价格表现算花费，环比与单次均价', () => {
+  const store = storeWith([rec({ ts: NOW - H }), rec({ ts: NOW - 2 * H }), rec({ ts: NOW - 8 * D })]);
+  const ov = computeOverview({ store, pricing: PRICED, range: '7d', now: NOW });
+  const cost = ov.kpis.find((x) => x.key === 'cost');
+  // 每条：未命中 200×1 + 命中 800×0.1 + 输出 100×2 = 480 → $0.00048
+  assert.equal(cost.value, 0.00096);
+  assert.equal(cost.priced, 2);
+  assert.equal(cost.unpriced, 0);
+  assert.equal(cost.deltaPct, 100);
+  assert.equal(cost.avgUsd, 0.00048);
+  assert.equal(cost.series.length, 28);
+  assert.equal(ov.distribution[0].costUsd, 0.00096);
+  assert.equal(ov.distribution[0].costShare, 1);
+  const today = ov.heatmap.cells.at(-1);
+  assert.equal(today.costUsd, 0.00096);
+});
+
+test('overview：空库给体面的空结构', () => {
+  const ov = computeOverview({ store: createRequestStore({ now: () => NOW }), pricing: defaultPricing(), range: '24h', now: NOW });
+  assert.equal(ov.empty, true);
+  assert.equal(ov.heatmap.cells.length, 371);
+  assert.equal(ov.heatmap.max, 0);
+  assert.deepEqual(ov.health, []);
+  assert.deepEqual(ov.distribution, []);
+  assert.equal(ov.kpis.find((x) => x.key === 'cost').value, 0);
+  assert.equal(ov.kpis[0].deltaPct, null, '上一个区间为 0 时不给环比');
+  assert.equal(ov.cacheHitRatio, null);
+});
+
+test('events：倒序、按模型 / 结果 / 来源 / 关键字筛选，before 游标分页不重不漏', () => {
+  const recs = [];
+  for (let i = 0; i < 7; i++) recs.push(rec({ ts: NOW - (10 - i) * 60000, model: i % 2 ? 'm-odd' : 'm-even', sessionId: 'sess-' + (i < 4 ? 'a' : 'b') }));
+  recs.push(rec({ ts: NOW - 60000, status: 'error', source: 'huanqi', error: 'HTTP 429：rate limited', model: 'm-odd' }));
+  const store = storeWith(recs);
+  const all = queryEvents({ store, pricing: defaultPricing(), limit: 50 });
+  assert.equal(all.items.length, 8);
+  for (let i = 1; i < all.items.length; i++) assert.ok(all.items[i - 1].ts >= all.items[i].ts, '按时间倒序');
+  assert.equal(all.nextBefore, null);
+  assert.deepEqual(all.models.sort(), ['m-even', 'm-odd']);
+  assert.ok(all.sources.includes('huanqi'));
+  assert.ok(all.items.every((x) => 'costUsd' in x && 'cacheDrop' in x));
+
+  assert.equal(queryEvents({ store, pricing: null, model: 'm-even' }).items.length, 4);
+  assert.equal(queryEvents({ store, pricing: null, status: 'error' }).items.length, 1);
+  assert.equal(queryEvents({ store, pricing: null, source: 'huanqi' }).items.length, 1);
+  assert.equal(queryEvents({ store, pricing: null, q: '错误' }).items.length, 1, '中文结果标签也能搜');
+  assert.equal(queryEvents({ store, pricing: null, q: 'SESS-B' }).items.length, 3, '会话 id 大小写不敏感');
+  assert.equal(queryEvents({ store, pricing: null, q: 'rate limited' }).items.length, 1, '多个词都要命中');
+
+  const seen = [];
+  let before = '';
+  let pages = 0;
+  do {
+    const page = queryEvents({ store, pricing: null, limit: 3, before });
+    seen.push(...page.items.map((x) => x.id));
+    before = page.nextBefore;
+    pages++;
+  } while (before && pages < 10);
+  assert.equal(pages, 3);
+  assert.equal(new Set(seen).size, 8);
+  assert.deepEqual(seen, all.items.map((x) => x.id));
+});
+
+test('events：before 指向已经滚出内存的 id 时按 id 里的时间继续往前翻', () => {
+  const store = storeWith([rec({ ts: NOW - 3 * 60000 }), rec({ ts: NOW - 2 * 60000 }), rec({ ts: NOW - 60000 })]);
+  const evicted = 'pt_' + (NOW - 90000).toString(36) + '_00zzabc';
+  const page = queryEvents({ store, pricing: null, before: evicted });
+  assert.deepEqual(page.items.map((x) => x.ts), [NOW - 2 * 60000, NOW - 3 * 60000]);
+  assert.equal(queryEvents({ store, pricing: null, before: 'garbage' }).items.length, 0);
+});
+
+test('cacheDrop：同会话同来源同模型、15 分钟内从 ≥75% 掉到 <40% 且输入够大才算', () => {
+  const t0 = NOW - 60 * 60000;
+  const store = storeWith([
+    rec({ ts: t0, inputTokens: 10000, cacheReadTokens: 9000 }),                       // 90%
+    rec({ ts: t0 + 60000, inputTokens: 10000, cacheReadTokens: 1000 }),               // 10% → 骤降
+    rec({ ts: t0 + 2 * 60000, inputTokens: 10000, cacheReadTokens: 9500 }),           // 95%，恢复
+    rec({ ts: t0 + 3 * 60000, inputTokens: 500, cacheReadTokens: 0 }),                // 输入太小，不算
+    rec({ ts: t0 + 4 * 60000, inputTokens: 10000, cacheReadTokens: 9500 }),           // 95%
+    rec({ ts: t0 + 25 * 60000, inputTokens: 10000, cacheReadTokens: 0 }),             // 隔了 21 分钟，缓存过期不算
+    rec({ ts: t0 + 26 * 60000, inputTokens: 10000, cacheReadTokens: 9000 }),          // 90%
+    rec({ ts: t0 + 27 * 60000, inputTokens: 10000, cacheReadTokens: 0, model: 'x' }), // 换了模型，不算
+    rec({ ts: t0 + 28 * 60000, inputTokens: 10000, cacheReadTokens: 0, source: 'huanqi' }), // 不同来源，不算
+    rec({ ts: t0 + 29 * 60000, inputTokens: 10000, cacheReadTokens: 0, sessionId: 's2' }),  // 不同会话，不算
+  ]);
+  const flags = store.records().map((r) => r.cacheDrop);
+  assert.deepEqual(flags, [false, true, false, false, false, false, false, false, false, false]);
+  const drops = queryEvents({ store, pricing: null, cacheDrop: true });
+  assert.equal(drops.items.length, 1);
+  assert.equal(drops.items[0].cacheHitRatio, 0.1);
+  assert.equal(queryEvents({ store, pricing: null, q: '骤降' }).items.length, 1);
+  assert.equal(isCacheDrop({ ratio: 0.75, ts: 0 }, { cacheHitRatio: 0.39, inputTokens: CACHE_DROP.minInput, ts: 1 }), true);
+  assert.equal(isCacheDrop({ ratio: 0.74, ts: 0 }, { cacheHitRatio: 0.1, inputTokens: 5000, ts: 1 }), false);
+});
+
+test('落盘：按月文件，回填只读快照长度、不重复计数，超过 13 个月的文件被清掉', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-pt-store-'));
+  try {
+    const ptDir = path.join(dir, 'powertools');
+    fs.mkdirSync(ptDir, { recursive: true });
+    const d = new Date(NOW);
+    const old = new Date(d.getFullYear(), d.getMonth() - 13, 15);
+    const oldName = 'requests-' + old.getFullYear() + String(old.getMonth() + 1).padStart(2, '0') + '.jsonl';
+    fs.writeFileSync(path.join(ptDir, oldName), JSON.stringify(rec({ ts: old.getTime() })) + '\n');
+    const keep = new Date(d.getFullYear(), d.getMonth() - 12, 15);
+    const keepName = 'requests-' + keep.getFullYear() + String(keep.getMonth() + 1).padStart(2, '0') + '.jsonl';
+    fs.writeFileSync(path.join(ptDir, keepName), JSON.stringify(rec({ ts: keep.getTime() })) + '\nnot json\n');
+
+    const s1 = createRequestStore({ now: () => NOW });
+    s1.add(rec({ ts: NOW - 5000 }));           // 绑定目录之前的记录：绑定时补写
+    const loading = s1.attachDir(dir);
+    s1.add(rec({ ts: NOW - 1000 }));           // 回填期间的新记录
+    await loading;
+    assert.ok(!fs.existsSync(path.join(ptDir, oldName)), '13 个月以前的文件应被删除');
+    assert.ok(fs.existsSync(path.join(ptDir, keepName)), '第 13 个月的文件保留');
+    assert.equal(s1.records().length, 3, '回填 1 条 + 内存 2 条，不重复');
+    assert.deepEqual(s1.records().map((r) => r.ts), [keep.getTime(), NOW - 5000, NOW - 1000]);
+
+    const s2 = createRequestStore({ now: () => NOW });
+    await s2.attachDir(dir);
+    assert.equal(s2.records().length, 3, '坏行跳过，新进程回填到同样的 3 条');
+    const ov = computeOverview({ store: s2, pricing: null, range: '24h', now: NOW });
+    assert.equal(ov.kpis[0].value, 2);
+    assert.equal(ov.heatmap.cells.at(-1).requests, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('格式化：紧凑数字与美元', () => {
+  assert.equal(formatCompact(35130000), '35.13M');
+  assert.equal(formatCompact(169610), '169.61K');
+  assert.equal(formatCompact(2400), '2.4K');
+  assert.equal(formatCompact(363), '363');
+  assert.equal(formatUsd(16.081), '$16.08');
+  assert.equal(formatUsd(0.00048), '$0.0005');
+  assert.equal(formatUsd(null), '—');
+});
