@@ -832,6 +832,68 @@ test('11. 同一个 LlmClient 上并发调用：用量按调用独立记账（ch
   }
 });
 
+// ─── 12. 迟到的纠偏 ──────────────────────────────────────────────────────────
+
+test('12. 最后一次模型调用期间到达的纠偏：不丢 —— 落盘原文后再走一步回应它；旧式循环没消费的挂回待办队列', async () => {
+  const dir = makeTmpDir('as-tail-late-steer-');
+  try {
+    const store = new SessionStore(dir);
+    const calls = [];
+    let rt;
+    let sid;
+    let k = 0;
+    const llm = {
+      async chatRetry(messages, _s, _d, _t, callOpts) {
+        k++;
+        calls.push({ messages: structuredClone(messages), tail: callOpts && callOpts.runtimeTail ? callOpts.runtimeTail.text : '' });
+        // 第 1 次调用就是「最后一次」（直接给出最终回答）—— 纠偏恰好在它生成期间到达
+        if (k === 1) {
+          rt.steer(sid, '顺便把结论写成三条');
+          return { text: '结论：一切正常。', reasoning: '', toolCalls: [] };
+        }
+        return { text: '1. 正常 2. 无告警 3. 无需处理', reasoning: '', toolCalls: [] };
+      },
+    };
+    const loop = new AgentLoop({ store, llm, tools: new ToolRegistry(), config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    rt = createHarnessRuntime({ store, loop, tools: new ToolRegistry() });
+    sid = store.create(dir, null, { id: 's_late_steer' }).id;
+    const events = [];
+    const out = await rt.runTurn(sid, '看看系统状态', { onEvent: (ev) => events.push(ev) });
+    assert.equal(out.ok, true);
+    assert.equal(calls.length, 2, '迟到的纠偏让回合多走一步');
+    assert.equal(out.text, '1. 正常 2. 无告警 3. 无需处理', '回合的最终回复回应了纠偏');
+    const lastBody = calls[1].messages;
+    assert.deepEqual(lastBody[lastBody.length - 1], { role: 'user', content: '顺便把结论写成三条' }, '纠偏原文作为最新 user 进正文');
+    assert.equal(lastBody[lastBody.length - 2].content, '结论：一切正常。', '上一步的回答原样留在正文里');
+    assert.ok(calls[1].tail.includes('插话纠偏'), '纠偏提示在下一次请求的包尾');
+    assert.equal(JSON.stringify(lastBody).includes('插话纠偏'), false);
+    assert.ok(events.some((e) => e.kind === 'steer_applied' && e.step === 2));
+    assert.equal(out.appliedSteers.length, 1);
+    assert.equal(rt.view().pendingSteerSessions.length, 0, '没有残留在待办队列里');
+
+    // 旧式循环（不消费纠偏）：回合结束时队列里剩的纠偏挂回待办，下一回合第 1 步照常交给循环
+    let seenNext = null;
+    let round = 0;
+    const mockLoop = {
+      async turn(s, _onEvent, turnOpts) {
+        round++;
+        if (round === 1) { rt2.steer(s, '晚到的一句'); return { text: 'ok', steps: 1 }; }
+        seenNext = turnOpts.consumeSteers().map((x) => x.text);
+        return { text: 'ok2', steps: 1 };
+      },
+    };
+    const rt2 = createHarnessRuntime({ store, loop: mockLoop });
+    const sid2 = store.create(dir, null, { id: 's_late_steer_mock' }).id;
+    assert.equal((await rt2.runTurn(sid2, '第一句')).ok, true);
+    assert.deepEqual(rt2.view().pendingSteerSessions, [{ sessionId: sid2, queueDepth: 1 }], '挂回待办队列，不静默丢弃');
+    assert.ok(store.load(sid2).frames.some((f) => f.type === FRAME.EVENT && f.kind === 'harness-steer-carried'));
+    assert.equal((await rt2.runTurn(sid2, '第二句')).ok, true);
+    assert.deepEqual(seenNext, ['晚到的一句']);
+  } finally {
+    rmDir(dir);
+  }
+});
+
 // ─── 13. 运行时上下文进包尾、信封不可伪造、排障留底 ─────────────────────────
 
 test('13. runtimeContext 进包尾（不进 system、不落盘）；段内信封标记被转义；lastRuntimeTail 留底最近一次包尾', async () => {

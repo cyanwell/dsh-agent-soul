@@ -671,6 +671,34 @@ export class AgentLoop {
       } catch { /* 附注丢了也绝不影响工具执行 */ }
     };
 
+    // ★ 实时 Steer 纠偏：把队列里的插话落盘为新的 FRAME.USER（append-only，不改写旧历史前缀），返回落了几条。
+    //   包尾改造：落盘的只有用户插话原文（它是对话正文，steer:true 标记来源）；
+    //   「这是执行中途的纠偏、请立即调整」这句提示只进下一次请求的包尾（见 steerNoteFor）。
+    const applySteers = async (atStep) => {
+      if (!consumeSteersFn) return 0;
+      try {
+        const rawSteers = await Promise.resolve(consumeSteersFn());
+        const texts = normalizeSteerTexts(rawSteers);
+        if (!texts.length) return 0;
+        this.store.append(sessionId, FRAME.USER, {
+          text: texts.join('\n'),
+          steer: true,
+        });
+        emit({ kind: 'steer_applied', sessionId, step: atStep, count: texts.length, texts });
+        return texts.length;
+      } catch { return 0; }   // 纠偏消费异常绝不炸主循环
+    };
+    const steerNoteFor = (count) => (count > 0
+      ? {
+          id: 'steer',
+          title: '插话纠偏',
+          text: '用户插话纠偏 ' + count + ' 条（已作为最新的用户消息记入对话）。'
+            + '请先据此调整当前计划与下一步动作，再继续执行；不要忽略，也不要延后处理。',
+        }
+      : null);
+    // 回合本该结束时才到的纠偏（见循环末尾）：已落盘，提示带进下一步的包尾
+    let lateSteerCount = 0;
+
     while (steps < stepCap) {
       if (signal && signal.aborted) {
         return finishAborted('before-step');
@@ -685,30 +713,9 @@ export class AgentLoop {
         ...(unlimited ? { safetyCap: stepCap } : {}),
       });
 
-      // ★ 实时 Steer 纠偏消费：每步开始前消费纠偏消息并 append 为新的 FRAME.USER（append-only，不改写旧历史前缀！）
-      //   包尾改造：落盘的只有用户插话原文（它是对话正文，steer:true 标记来源）；
-      //   「这是执行中途的纠偏、请立即调整」这句提示只进本次请求的包尾。
-      let steerTailNote = null;
-      if (consumeSteersFn) {
-        try {
-          const rawSteers = await Promise.resolve(consumeSteersFn());
-          const texts = normalizeSteerTexts(rawSteers);
-          if (texts.length) {
-            const joined = texts.join('\n');
-            this.store.append(sessionId, FRAME.USER, {
-              text: joined,
-              steer: true,
-            });
-            steerTailNote = {
-              id: 'steer',
-              title: '插话纠偏',
-              text: '用户插话纠偏 ' + texts.length + ' 条（已作为最新的用户消息记入对话）。'
-                + '请先据此调整当前计划与下一步动作，再继续执行；不要忽略，也不要延后处理。',
-            };
-            emit({ kind: 'steer_applied', sessionId, step: steps, count: texts.length, texts });
-          }
-        } catch { /* 纠偏消费异常绝不炸主循环 */ }
-      }
+      // ★ 实时 Steer 纠偏消费：每步开始前消费（见 applySteers）；上一步末尾才到的纠偏已落盘，这里一并提示
+      const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
+      lateSteerCount = 0;
 
       // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
@@ -1385,7 +1392,16 @@ export class AgentLoop {
         continue;
       }
 
-      // 没有工具调用、器官也没否决 → 这一回合真的结束了
+      // ★ 回合本该在这里结束，但最后一次模型调用期间又到了纠偏：它还在队列里，直接返回就会丢
+      //   （回合一结束，调用方的回合状态与队列随之作废）。落盘后再走一步，让模型回应这条插话；
+      //   步数用完时它也已在历史里，续跑或下一回合照样看得到。
+      const lateSteers = await applySteers(steps + 1);
+      if (lateSteers > 0) {
+        lateSteerCount = lateSteers;
+        continue;
+      }
+
+      // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
       return { text: lastText, steps, maxSteps };
     }
 
