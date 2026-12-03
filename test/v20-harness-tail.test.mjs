@@ -1,0 +1,735 @@
+// Harness 上传报文「包尾」改造：正文（静态系统提示 + tools + 落盘历史）只追加，临时注入全部在包尾。
+//
+// 覆盖：构建器与一次切片 / 三协议报文里包尾都在最后 / 连续多步正文前缀逐字节只追加 /
+//       落盘历史与压缩输入无包尾残留 / 包尾为空不发信封 / 包尾接在工具结果之后 /
+//       重试与降级重发包尾仍在最后 / Anthropic 断点位置 / 纠偏与换气提示的去向 / 量化对比。
+// ★ 全部本地：LLM 一律是 127.0.0.1 mock 或内存假对象，不连任何外部服务。
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+import { SessionStore } from '../src/session/store.mjs';
+import { FRAME } from '../src/session/frame.mjs';
+import { ToolRegistry } from '../src/tools/registry.mjs';
+import { AgentLoop } from '../src/agent/loop.mjs';
+import { createHarnessRuntime } from '../src/harness/session-runtime.mjs';
+import { registerSoulToolsBridge } from '../src/harness/soul-tools-bridge.mjs';
+import {
+  assembleSixSlotMessages,
+  compactNativeSession,
+  prepareHarnessContext,
+} from '../src/agent/context-manager.mjs';
+import { LlmClient, toGeminiRequest } from '../src/llm/client.mjs';
+import { setMcpToolDeps } from '../src/adapters/mcp-tools.mjs';
+import {
+  RUNTIME_TAIL_OPEN,
+  RUNTIME_TAIL_CLOSE,
+  RUNTIME_TAIL_PREAMBLE,
+  buildRuntimeTail,
+  attachRuntimeTail,
+  cutRuntimeTail,
+  readRuntimeTailMeta,
+  hasRuntimeTailResidue,
+} from '../src/agent/runtime-tail.mjs';
+import { runPrefixBench } from '../tools/harness-tail-prefix-bench.mjs';
+
+// ─── 工具函数 ────────────────────────────────────────────────────────────────
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function rmDir(dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+function startCaptureServer(handler) {
+  return new Promise((resolve, reject) => {
+    const bodies = [];
+    const srv = http.createServer(async (req, res) => {
+      let raw = '';
+      for await (const c of req) raw += c;
+      let body = {};
+      try { body = JSON.parse(raw || '{}'); } catch { body = {}; }
+      bodies.push(body);
+      handler(req, res, body, bodies.length - 1);
+    });
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      resolve({
+        url: 'http://127.0.0.1:' + srv.address().port,
+        bodies,
+        close: () => {
+          srv.closeAllConnections?.();
+          return new Promise((r) => srv.close(() => r()));
+        },
+      });
+    });
+  });
+}
+
+function openaiText(res, text) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: text } }] }) + '\n\n');
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function openaiTool(res, id, name, args) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  res.write('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name, arguments: JSON.stringify(args || {}) } }] } }] }) + '\n\n');
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function anthropicText(res, text) {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  res.write('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n');
+  res.write('event: content_block_delta\ndata: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }) + '\n\n');
+  res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+  res.end();
+}
+
+function countCacheControl(v) {
+  if (Array.isArray(v)) return v.reduce((a, x) => a + countCacheControl(x), 0);
+  if (v && typeof v === 'object') {
+    let n = Object.prototype.hasOwnProperty.call(v, 'cache_control') ? 1 : 0;
+    for (const [k, x] of Object.entries(v)) if (k !== 'cache_control') n += countCacheControl(x);
+    return n;
+  }
+  return 0;
+}
+
+function stripCacheControl(v) {
+  if (Array.isArray(v)) return v.map(stripCacheControl);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) if (k !== 'cache_control') out[k] = stripCacheControl(x);
+    return out;
+  }
+  return v;
+}
+
+/** 校验用：按信封在线上报文里的位置切掉包尾（生产代码按 tailStart 切；服务端只能看信封位置）。 */
+function cutWireTail(body, protocol) {
+  const msgs = stripCacheControl(body.messages || []);
+  const last = msgs[msgs.length - 1];
+  if (!last) return msgs;
+  if (protocol === 'openai' && typeof last.content === 'string') {
+    const idx = last.content.indexOf(RUNTIME_TAIL_OPEN);
+    assert.ok(idx >= 0, '最后一条消息必须带包尾');
+    if (idx === 0) return msgs.slice(0, -1);
+    assert.equal(last.content.slice(idx - 2, idx), '\n\n');
+    return [...msgs.slice(0, -1), { ...last, content: last.content.slice(0, idx - 2) }];
+  }
+  const blocks = Array.isArray(last.content) ? last.content : [];
+  const tailBlock = blocks[blocks.length - 1];
+  assert.ok(tailBlock && String(tailBlock.text || '').startsWith(RUNTIME_TAIL_OPEN), '最后一个块必须是包尾');
+  if (blocks.length === 1) return msgs.slice(0, -1);
+  return [...msgs.slice(0, -1), { ...last, content: blocks.slice(0, -1) }];
+}
+
+function lastWireText(body) {
+  const last = body.messages[body.messages.length - 1];
+  if (typeof last.content === 'string') return last.content;
+  return String(last.content[last.content.length - 1].text || '');
+}
+
+const SAMPLE_TAIL = buildRuntimeTail([
+  { id: 'runtime-state', title: '本轮时空与运行态', text: '现在：2026-12-03 10:00\n【水位】还剩 800K' },
+  { id: 'hmm-chain', text: '===== ECHO 动态推理链（chain-t · 阶段 v1） =====\n主证据门牌：log:s#seq=3' },
+]);
+
+const TOOLS = [
+  { type: 'function', function: { name: 'read_file', description: '读文件', parameters: { type: 'object', properties: { path: { type: 'string' } } } } },
+  { type: 'function', function: { name: 'grep_files', description: '搜文件', parameters: { type: 'object', properties: { q: { type: 'string' } } } } },
+];
+
+const BODY_AFTER_TOOLS = [
+  { role: 'system', content: '静态系统提示：人设与规则。' },
+  { role: 'user', content: '帮我看看日志。' },
+  {
+    role: 'assistant',
+    content: '',
+    tool_calls: [
+      { id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.log"}' } },
+      { id: 'c2', type: 'function', function: { name: 'grep_files', arguments: '{"q":"ERROR"}' } },
+    ],
+  },
+  { role: 'tool', tool_call_id: 'c1', content: 'line1\nline2' },
+  { role: 'tool', tool_call_id: 'c2', content: '{"hits":2}' },
+];
+
+// ─── 1. 构建器 ───────────────────────────────────────────────────────────────
+
+test('1. 包尾构建器：统一信封、空包尾不发信封、按包尾起点一次切片、组装不改正文', () => {
+  assert.equal(buildRuntimeTail([]), null);
+  assert.equal(buildRuntimeTail([null, '', { id: 'x', text: '   ' }]), null, '全空段 → 不发信封');
+
+  const tail = buildRuntimeTail([
+    { id: 'runtime-state', title: '本轮时空与运行态', text: '现在：2026-12-03 10:00' },
+    { id: 'hmm-chain', text: '===== ECHO 动态推理链 =====\n门牌 log:s#seq=3' },
+    { id: 'hmm-chain', text: '===== ECHO 动态推理链 =====\n门牌 log:s#seq=3' },
+  ]);
+  assert.ok(tail.text.startsWith(RUNTIME_TAIL_OPEN + '\n' + RUNTIME_TAIL_PREAMBLE));
+  assert.ok(tail.text.endsWith(RUNTIME_TAIL_CLOSE));
+  assert.deepEqual(tail.sections.map((s) => s.id), ['runtime-state', 'hmm-chain'], '完全重复的段只留一份，顺序不变');
+  assert.ok(tail.text.indexOf('===== 本轮时空与运行态 =====') < tail.text.indexOf('ECHO 动态推理链'));
+  assert.equal(tail.text.split(RUNTIME_TAIL_OPEN).length - 1, 1);
+
+  const body = [{ role: 'system', content: 'S' }, { role: 'user', content: 'Q' }];
+  const frozen = JSON.stringify(body);
+  const none = attachRuntimeTail(body, null);
+  assert.equal(none.tailStart, -1);
+  assert.equal(none.messages, body, '没有包尾时请求就是正文本身');
+
+  const req = attachRuntimeTail(body, tail);
+  assert.equal(req.tailStart, body.length, '包尾起点 = 正文长度');
+  assert.deepEqual(req.messages[req.tailStart], { role: 'user', content: tail.text });
+  assert.equal(JSON.stringify(body), frozen, '组装请求不得改动正文数组与消息');
+  const cut = cutRuntimeTail(req.messages, req.tailStart);
+  assert.deepEqual(cut, body, '按包尾起点一次切片 = 原正文');
+  assert.equal(hasRuntimeTailResidue(cut), false);
+  assert.equal(hasRuntimeTailResidue(req.messages), true);
+
+  // 调用方给纯字符串 / 已带信封的字符串 / 不完整对象，也都归一成恰好一层信封
+  const fromStr = attachRuntimeTail(body, '现在：x');
+  assert.ok(fromStr.messages[2].content.startsWith(RUNTIME_TAIL_OPEN + '\n' + RUNTIME_TAIL_PREAMBLE));
+  const fromWrapped = attachRuntimeTail(body, tail.text);
+  assert.equal(fromWrapped.messages[2].content, tail.text, '已带信封的不再套第二层');
+  const fromBad = attachRuntimeTail(body, { kind: 'runtime-tail', text: '只有文本' });
+  assert.equal(fromBad.tail.sections.length, 1);
+  assert.equal(fromBad.messages[2].content.split(RUNTIME_TAIL_OPEN).length - 1, 1);
+});
+
+test('1b. 上下文装配（包尾模式）：system 只含 ①②③，素材 / 时空运行态 / 记忆召回 / 提醒全部进包尾且按序', () => {
+  const r = assembleSixSlotMessages({
+    persona: '【SLOT1】人设',
+    manual: '【SLOT2】规则',
+    index: '【SLOT3】慢变索引',
+    historyMessages: [{ role: 'user', content: '本轮原话' }],
+    material: 'ECHO 主动联想片段',
+    ephemeralTail: '现在：2026-12-03 10:00',
+    ephemeralSystemAlerts: '===== 步数近限提醒 =====\n还剩 3 步',
+    tailSections: [{ id: 'questions', text: '===== 你问过的问题 =====\n·（还没答）问：要不要继续？' }],
+    runtimeTail: true,
+    maxTokens: 20000,
+  });
+  assert.equal(r.messages.length, 2);
+  assert.equal(r.messages[0].content, '【SLOT1】人设\n\n【SLOT2】规则\n\n【SLOT3】慢变索引', 'system 只含静态 ①②③');
+  assert.equal(r.messages[1].content, '本轮原话', '历史 user 原样，不并入任何临时内容');
+  const t = r.runtimeTail.text;
+  const order = ['现在：', '你问过的问题', 'ECHO 主动联想片段', '步数近限提醒'].map((s) => t.indexOf(s));
+  assert.ok(order.every((x) => x > 0), '四类临时内容都在包尾');
+  assert.deepEqual([...order].sort((a, b) => a - b), order, '顺序：时空运行态 → 记忆/状态 → 素材 → 提醒');
+  assert.equal(hasRuntimeTailResidue(r.messages), false, '正文里没有包尾');
+  assert.ok(r.sixSlotBreakdown.material > 0, '⑤ 的观测口径 = 整个包尾');
+
+  // 预算裁剪照旧：先砍素材，再砍时空运行态，提醒与记忆段不砍
+  const tight = assembleSixSlotMessages({
+    persona: 'P', manual: 'M', index: 'I',
+    historyMessages: [{ role: 'user', content: '原话' }],
+    materialItems: [{ id: 'big', priority: 50, text: '大素材'.repeat(3000) }],
+    ephemeralTail: '时空'.repeat(3000),
+    ephemeralSystemAlerts: '===== 执行策略提醒 =====\n换个检索词',
+    tailSections: [{ id: 'hmm-chain', text: '===== ECHO 动态推理链 =====\n门牌' }],
+    runtimeTail: true,
+    maxTokens: 2000,
+  });
+  assert.deepEqual(tight.droppedMaterials, ['big', 'ephemeralTail']);
+  assert.ok(tight.runtimeTail.text.includes('执行策略提醒'));
+  assert.ok(tight.runtimeTail.text.includes('ECHO 动态推理链'));
+  assert.equal(tight.runtimeTail.text.includes('大素材'), false);
+
+  // 不开包尾模式时保持旧行为（素材并入最后一条 user，提醒拼进 system）
+  const legacy = assembleSixSlotMessages({
+    persona: 'P', manual: 'M', index: 'I',
+    historyMessages: [{ role: 'user', content: '原话' }],
+    material: '素材', ephemeralSystemAlerts: '提醒', maxTokens: 20000,
+  });
+  assert.ok(legacy.messages[0].content.endsWith('提醒'));
+  assert.ok(legacy.messages[1].content.includes('素材'));
+  assert.equal(legacy.runtimeTail, null);
+});
+
+// ─── 2~4. 三协议报文 ─────────────────────────────────────────────────────────
+
+test('2. OpenAI / DeepSeek 报文：包尾永远在最后；正文末是 user 时并入、工具结果之后单独一条；无连续 user；元数据不外发', () => {
+  const cli = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+
+  // A：回合开头（正文最后一条是 user）→ 并进这条 user 的末尾
+  const bodyA = [{ role: 'system', content: '静态系统提示' }, { role: 'user', content: '帮我看看日志' }];
+  const plainA = cli.buildOpenAIBody(bodyA, TOOLS, cli.resolveProfile({}));
+  const wireA = cli.buildOpenAIBody(bodyA, TOOLS, cli.resolveProfile({ runtimeTail: SAMPLE_TAIL }));
+  assert.equal(wireA.messages.length, 2);
+  const metaA = readRuntimeTailMeta(wireA);
+  assert.equal(metaA.protocol, 'openai');
+  assert.equal(metaA.mode, 'merged-text');
+  assert.equal(metaA.tailStart, 2);
+  assert.equal(wireA.messages[1].content.slice(metaA.charOffset), SAMPLE_TAIL.text, '按记录的起点切出来的就是包尾');
+  assert.equal(wireA.messages[1].content.slice(0, metaA.charOffset - 2), '帮我看看日志', '包尾之前是原文，逐字节不变');
+  assert.deepEqual(wireA.messages[0], plainA.messages[0]);
+  assert.equal(JSON.stringify(wireA).includes('charOffset'), false, '包尾元数据不随报文发出');
+  assert.equal(readRuntimeTailMeta(plainA), null);
+  assert.equal(JSON.stringify(plainA).includes(RUNTIME_TAIL_OPEN), false, '没有包尾时报文与改造前一致，不发信封');
+  assert.equal(bodyA[1].content, '帮我看看日志', '不得改动调用方的正文对象');
+
+  // B：工具结果之后 → 包尾单独一条 user 接在 tool 后面
+  const wireB = cli.buildOpenAIBody(BODY_AFTER_TOOLS, TOOLS, cli.resolveProfile({ runtimeTail: SAMPLE_TAIL }));
+  const plainB = cli.buildOpenAIBody(BODY_AFTER_TOOLS, TOOLS, cli.resolveProfile({}));
+  assert.equal(wireB.messages.length, BODY_AFTER_TOOLS.length + 1);
+  assert.equal(wireB.messages[wireB.messages.length - 2].role, 'tool');
+  assert.deepEqual(wireB.messages[wireB.messages.length - 1], { role: 'user', content: SAMPLE_TAIL.text });
+  assert.equal(readRuntimeTailMeta(wireB).mode, 'message');
+  assert.equal(readRuntimeTailMeta(wireB).wireIndex, BODY_AFTER_TOOLS.length);
+  assert.deepEqual(wireB.messages.slice(0, -1), plainB.messages, '包尾之前的正文与无包尾报文逐条相同');
+  assert.deepEqual(wireB.tools, plainB.tools);
+
+  // C：多模态 user → 追加一个 text 块
+  const bodyC = [{ role: 'system', content: 'S' }, { role: 'user', content: [{ type: 'text', text: '看图' }, { type: 'image', data: 'QUJD', mediaType: 'image/png' }] }];
+  const wireC = cli.buildOpenAIBody(bodyC, TOOLS, cli.resolveProfile({ runtimeTail: SAMPLE_TAIL }));
+  const partsC = wireC.messages[1].content;
+  assert.equal(partsC.length, 3);
+  assert.equal(partsC[1].type, 'image_url');
+  assert.deepEqual(partsC[2], { type: 'text', text: SAMPLE_TAIL.text });
+  assert.equal(readRuntimeTailMeta(wireC).mode, 'merged-part');
+
+  for (const w of [wireA, wireB, wireC]) {
+    for (let i = 1; i < w.messages.length; i++) {
+      assert.ok(!(w.messages[i].role === 'user' && w.messages[i - 1].role === 'user'), '绝不产生连续两条 user');
+    }
+    assert.ok(lastWireText(w).endsWith(RUNTIME_TAIL_CLOSE), '包尾在最后');
+  }
+});
+
+test('3. Anthropic 报文：角色交替合法、包尾是最后一个块、断点 3 落在正文末尾而不在包尾', () => {
+  const cli = new LlmClient({ protocol: 'anthropic', apiKey: 'mock-k', model: 'claude-sonnet-4-5', stream: true });
+  const prof = (extra = {}) => ({ model: 'claude-sonnet-4-5', maxTokens: 4096, temperature: 0.7, reasoningEffort: 'off', promptCache: true, ...extra });
+  const alternates = (b) => {
+    assert.equal(b.messages[0].role, 'user');
+    for (let i = 1; i < b.messages.length; i++) assert.notEqual(b.messages[i].role, b.messages[i - 1].role, '角色必须交替');
+  };
+
+  // A：工具结果之后 → 包尾是工具结果所在 user 消息里的最后一个 text 块
+  const a = cli.body(BODY_AFTER_TOOLS, TOOLS, prof({ runtimeTail: SAMPLE_TAIL }));
+  alternates(a);
+  const lastA = a.messages[a.messages.length - 1];
+  assert.deepEqual(lastA.content.map((x) => x.type), ['tool_result', 'tool_result', 'text']);
+  assert.equal(lastA.content[2].text, SAMPLE_TAIL.text);
+  assert.equal(lastA.content[2].cache_control, undefined, '断点绝不落在包尾');
+  assert.deepEqual(lastA.content[1].cache_control, { type: 'ephemeral' }, '断点 3 = 正文末尾（最后一个工具结果）');
+  assert.deepEqual(a.system[0].cache_control, { type: 'ephemeral' }, '断点 1：system');
+  assert.equal(a.system[0].text.includes(RUNTIME_TAIL_OPEN), false, 'system 里没有包尾');
+  assert.deepEqual(a.tools[a.tools.length - 1].cache_control, { type: 'ephemeral' }, '断点 2：最后一个工具');
+  assert.equal(countCacheControl(a), 3, '一共 3 个断点');
+  const metaA = readRuntimeTailMeta(a);
+  assert.equal(metaA.mode, 'merged-block');
+  assert.deepEqual(metaA.bodyEndBreakpoint, { wireIndex: a.messages.length - 1, blockIndex: 1 });
+
+  // 正文前缀逐字节一致：去掉包尾块（和断点标记）= 无包尾时的正文
+  const plain = cli.body(BODY_AFTER_TOOLS, TOOLS, prof({ promptCache: false }));
+  const lastPlain = plain.messages[plain.messages.length - 1];
+  assert.deepEqual(stripCacheControl(a.messages.slice(0, -1)), plain.messages.slice(0, -1));
+  assert.deepEqual(stripCacheControl(lastA.content.slice(0, -1)), lastPlain.content);
+
+  // B：回合开头（正文最后一条是 user 文本）→ 同一条 user 里追加包尾块，断点在原文块上
+  const b = cli.body([{ role: 'system', content: 'S' }, { role: 'user', content: '帮我看看' }], TOOLS, prof({ runtimeTail: SAMPLE_TAIL }));
+  alternates(b);
+  assert.equal(b.messages.length, 1);
+  assert.deepEqual(b.messages[0].content.map((x) => x.type), ['text', 'text']);
+  assert.deepEqual(b.messages[0].content[0].cache_control, { type: 'ephemeral' });
+  assert.equal(b.messages[0].content[1].text, SAMPLE_TAIL.text);
+  assert.equal(b.messages[0].content[1].cache_control, undefined);
+
+  // C：正文以 assistant 收尾 → 包尾单独成一条 user，断点在 assistant 的最后一块
+  const c = cli.body([
+    { role: 'system', content: 'S' },
+    { role: 'user', content: '问' },
+    { role: 'assistant', content: '答' },
+  ], TOOLS, prof({ runtimeTail: SAMPLE_TAIL }));
+  alternates(c);
+  assert.equal(c.messages.length, 3);
+  assert.deepEqual(c.messages[2], { role: 'user', content: [{ type: 'text', text: SAMPLE_TAIL.text }] });
+  assert.deepEqual(c.messages[1].content[c.messages[1].content.length - 1].cache_control, { type: 'ephemeral' });
+  assert.equal(readRuntimeTailMeta(c).mode, 'message');
+
+  // D：关闭缓存（也是 cache_control 400 降级重发走的同一条路径）→ 没有断点，包尾仍在最后
+  const d = cli.body(BODY_AFTER_TOOLS, TOOLS, prof({ runtimeTail: SAMPLE_TAIL, promptCache: false }));
+  assert.equal(countCacheControl(d), 0);
+  assert.equal(lastWireText(d), SAMPLE_TAIL.text);
+
+  // 没有包尾时保持旧断点口径（倒数第二条消息）
+  const old = cli.body([
+    { role: 'system', content: 'S' }, { role: 'user', content: '一' }, { role: 'assistant', content: '二' }, { role: 'user', content: '三' },
+  ], TOOLS, prof());
+  assert.deepEqual(old.messages[1].content[0].cache_control, { type: 'ephemeral' });
+  assert.equal(old.messages[2].content[0].cache_control, undefined);
+  assert.equal(readRuntimeTailMeta(old), null);
+});
+
+test('4. Gemini 报文：包尾是最后一个 user part（在 functionResponse 之后），systemInstruction 只含正文', () => {
+  const g = toGeminiRequest(BODY_AFTER_TOOLS, TOOLS, { runtimeTail: SAMPLE_TAIL });
+  const last = g.contents[g.contents.length - 1];
+  assert.equal(last.role, 'user');
+  assert.ok(last.parts[0].functionResponse);
+  assert.ok(last.parts[1].functionResponse);
+  assert.deepEqual(last.parts[last.parts.length - 1], { text: SAMPLE_TAIL.text });
+  assert.equal(g.systemInstruction.parts[0].text.includes(RUNTIME_TAIL_OPEN), false);
+  const meta = readRuntimeTailMeta(g);
+  assert.equal(meta.protocol, 'gemini');
+  assert.equal(meta.partIndex, last.parts.length - 1);
+
+  const plain = toGeminiRequest(BODY_AFTER_TOOLS, TOOLS, {});
+  assert.equal(JSON.stringify(plain).includes(RUNTIME_TAIL_OPEN), false);
+  assert.deepEqual(g.contents.slice(0, -1), plain.contents.slice(0, -1));
+  assert.deepEqual(last.parts.slice(0, -1), plain.contents[plain.contents.length - 1].parts);
+});
+
+// ─── 5. 连续多步（真 AgentLoop + 真 LlmClient + 本地 mock）──────────────────
+
+test('5. 连续多步多回合：正文前缀逐字节只追加；system 恒定；包尾始终在最后、在工具结果之后；Anthropic 断点随正文末尾前移', async () => {
+  for (const protocol of ['openai', 'anthropic']) {
+    const r = await runPrefixBench({ protocol });
+    assert.equal(r.requests, r.expectedRequests, protocol + '：请求数与剧本一致');
+    const bodies = r.captured;
+
+    const sys0 = protocol === 'openai' ? bodies[0].messages[0].content : bodies[0].system[0].text;
+    for (const s of ['【此刻】', '现在：', 'ECHO', '你问过的问题', '步数近限提醒', '执行策略提醒', '插话纠偏', RUNTIME_TAIL_OPEN]) {
+      assert.equal(sys0.includes(s), false, protocol + '：system 里不得出现临时内容 ' + s);
+    }
+
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const sys = protocol === 'openai' ? b.messages[0].content : b.system[0].text;
+      assert.equal(sys, sys0, protocol + ' 第 ' + (i + 1) + ' 次请求的 system 必须逐字节不变');
+      assert.ok(lastWireText(b).endsWith(RUNTIME_TAIL_CLOSE), protocol + ' 第 ' + (i + 1) + ' 次请求：包尾在最后');
+      assert.equal(JSON.stringify(b).split(RUNTIME_TAIL_OPEN).length - 1, 1, '每次请求恰好一个包尾信封');
+      if (protocol === 'anthropic') {
+        assert.equal(countCacheControl(b), 3, 'Anthropic 每次 3 个断点');
+        const last = b.messages[b.messages.length - 1];
+        assert.equal(last.content[last.content.length - 1].cache_control, undefined, '断点不在包尾');
+      }
+    }
+
+    // 正文前缀只追加：第 i 次请求切掉包尾后，原样是第 i+1 次请求的前缀
+    for (let i = 0; i + 1 < bodies.length; i++) {
+      const cut = cutWireTail(bodies[i], protocol);
+      const next = stripCacheControl(bodies[i + 1].messages).slice(0, cut.length);
+      assert.deepEqual(next, cut, protocol + '：第 ' + (i + 1) + '→' + (i + 2) + ' 次请求正文必须只追加');
+    }
+
+    // 包尾接在工具结果之后（第 2 次请求：上一步是 read_chunk 工具）
+    const second = bodies[1];
+    if (protocol === 'openai') {
+      assert.equal(second.messages[second.messages.length - 2].role, 'tool');
+      assert.equal(second.messages[second.messages.length - 1].role, 'user');
+      assert.ok(second.messages[second.messages.length - 1].content.startsWith(RUNTIME_TAIL_OPEN));
+    } else {
+      const last = second.messages[second.messages.length - 1];
+      assert.deepEqual(last.content.map((x) => x.type), ['tool_result', 'text']);
+      assert.deepEqual(last.content[0].cache_control, { type: 'ephemeral' }, '断点 3 在工具结果上（正文末尾）');
+    }
+
+    // 临时注入确实到了包尾：近限提醒在第 3 步、换策略提醒与纠偏提示在回合 2
+    const tails = bodies.map(lastWireText);
+    assert.ok(tails[2].includes('步数近限提醒'));
+    assert.equal(tails[3].includes('步数近限提醒'), false, '近限提醒是一次性的');
+    assert.ok(tails.some((t) => t.includes('执行策略提醒')));
+    assert.ok(tails.some((t) => t.includes('插话纠偏')));
+    assert.ok(tails[5].includes('ECHO 动态推理链'), '回合 2 的 HMM 活跃链在包尾');
+    assert.ok(tails[5].includes('你问过的问题'), '回合 2 的问答状态在包尾');
+  }
+});
+
+// ─── 6. 落盘与压缩输入 ───────────────────────────────────────────────────────
+
+test('6. 落盘历史与压缩输入无包尾残留；纠偏只落原文；_hmmChain 回执改走包尾且只出现一次', async () => {
+  const dir = makeTmpDir('as-tail-persist-');
+  const prevQ = globalThis.__questionStore;
+  try {
+    const store = new SessionStore(dir);
+    const sid = store.create(dir, null, { id: 's_tail_persist' }).id;
+    store.append(sid, FRAME.USER, { text: '查一下当前会话的记忆脉搏' });
+
+    const tools = new ToolRegistry();
+    const bridge = registerSoulToolsBridge(tools, {});
+    let delivered = false;
+    setMcpToolDeps({
+      hmmDispatcher: {
+        consumePendingMcpDelta() {
+          if (delivered) return null;
+          delivered = true;
+          return { chainAction: 'loaded', chainId: 'chain-persist', stageVersion: 1, primaryPtr: 'log:' + sid + '#seq=1', primaryNodeId: 'w:1', loadedWeight: 0.9, snippet: '回执片段', reasoningTrace: [] };
+        },
+      },
+    });
+
+    const steerQueue = [];
+    const calls = [];
+    let n = 0;
+    const llm = {
+      async chatRetry(messages, _specs, _onDelta, _tries, callOpts) {
+        n++;
+        calls.push({ messages: structuredClone(messages), tail: callOpts && callOpts.runtimeTail ? callOpts.runtimeTail.text : '' });
+        if (n === 1) {
+          steerQueue.push('只看最近一条');
+          return { text: '', reasoning: '', toolCalls: [{ id: 'p1', name: 'soul_echo_pulse', args: { action: 'state', sessionId: sid } }] };
+        }
+        return { text: '看完了，链路正常。', reasoning: '', toolCalls: [] };
+      },
+    };
+    const loop = new AgentLoop({ store, llm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] }, context: { maxTokens: 60000 } } });
+    loop.__ctxMod = { renderContext: () => '现在：2026-12-03 10:00\n【水位】还剩 900K' };
+    loop.__selfLayer = { skeletonText: () => '静态骨架', liveText: () => '【此刻】2026-12-03 10:00' };
+    loop.__hmmDispatcher = { getLoadedChainBlock: () => '===== ECHO 动态推理链（chain-persist · 阶段 v1） =====\n主证据门牌：log:' + sid + '#seq=1' };
+    globalThis.__questionStore = { digest: () => ({ open: [{ question: '要不要顺便清缓存？' }], answered: [] }) };
+
+    const res = await loop.turn(sid, () => {}, { consumeSteers: () => steerQueue.splice(0) });
+    assert.equal(res.error, undefined);
+    assert.equal(calls.length, 2);
+
+    // _hmmChain：工具结果原样落盘（不带回执），回执只在下一次请求的包尾出现一次
+    const frames = store.load(sid).frames;
+    const toolResult = frames.find((f) => f.type === FRAME.TOOL_RESULT);
+    assert.ok(toolResult, '工具结果已落盘');
+    assert.equal(toolResult.content.includes('_hmmChain'), false, '回执不得写进会落盘的工具结果');
+    assert.equal(calls[0].tail.includes('_hmmChain'), false);
+    assert.ok(calls[1].tail.includes('ECHO 推理链回执（_hmmChain）'), '回执进了下一次请求的包尾');
+    assert.ok(calls[1].tail.includes('chain-persist'));
+
+    // 纠偏：落盘只是用户原文（steer:true），提示只在包尾
+    const steerFrame = frames.find((f) => f.type === FRAME.USER && f.steer === true);
+    assert.equal(steerFrame.text, '只看最近一条');
+    assert.ok(calls[1].tail.includes('插话纠偏'));
+    assert.ok(JSON.stringify(calls[1].messages).includes('只看最近一条'), '纠偏原文在正文里');
+    assert.equal(JSON.stringify(calls[1].messages).includes('插话纠偏'), false, '纠偏提示不进正文');
+
+    // 正文与落盘帧里没有任何包尾内容
+    for (const c of calls) {
+      assert.equal(hasRuntimeTailResidue(c.messages), false);
+      const s = JSON.stringify(c.messages);
+      for (const t of ['现在：', '【此刻】', 'ECHO 动态推理链', '你问过的问题']) assert.equal(s.includes(t), false, '正文不得含 ' + t);
+    }
+    assert.equal(hasRuntimeTailResidue(frames), false, '会话帧无包尾残留');
+    const framesText = JSON.stringify(frames);
+    for (const t of ['现在：', '【此刻】', 'ECHO 动态推理链', '你问过的问题', '插话纠偏', '[实时纠偏]']) {
+      assert.equal(framesText.includes(t), false, '会话帧不得含 ' + t);
+    }
+
+    // 压缩输入：检查点摘要基于帧生成，同样没有残留
+    const cmp = compactNativeSession({ store, sessionId: sid, reason: 'manual', keepTailFrames: 2, force: true });
+    assert.equal(cmp.ok, true);
+    assert.equal(cmp.compacted, true);
+    const summary = store.load(sid).frames.find((f) => f.seq === cmp.summarySeq);
+    assert.equal(hasRuntimeTailResidue(summary), false, '压缩摘要无包尾残留');
+    assert.equal(String(summary.text).includes('现在：'), false);
+
+    // 压缩后下一次请求的正文同样只有帧内容；包尾照旧单独生成
+    const next = prepareHarnessContext({ store, sessionId: sid, persona: 'P', manual: 'M', ephemeralTail: '现在：x', tools: [] });
+    assert.equal(hasRuntimeTailResidue(next.messages), false);
+    assert.ok(next.runtimeTail.text.includes('现在：x'));
+    bridge.dispose();
+  } finally {
+    setMcpToolDeps({});
+    if (prevQ === undefined) delete globalThis.__questionStore;
+    else globalThis.__questionStore = prevQ;
+    rmDir(dir);
+  }
+});
+
+test('6b. 换气重开提示：SYSTEM 帧只留档（transient），提示只进下一次请求的包尾，不进正文', async () => {
+  const dir = makeTmpDir('as-tail-void-');
+  try {
+    const store = new SessionStore(dir);
+    const sid = store.create(dir, null, { id: 's_tail_void' }).id;
+    store.append(sid, FRAME.USER, { text: '开始' });
+    const calls = [];
+    let n = 0;
+    const llm = {
+      async chatRetry(messages, _s, _d, _t, callOpts) {
+        n++;
+        calls.push({ messages: structuredClone(messages), tail: callOpts && callOpts.runtimeTail ? callOpts.runtimeTail.text : '' });
+        return n === 1 ? { text: '', reasoning: '想了想', toolCalls: [] } : { text: '好了', reasoning: '', toolCalls: [] };
+      },
+    };
+    const loop = new AgentLoop({ store, llm, tools: new ToolRegistry(), config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    let voided = false;
+    loop.organs.push({ name: 'void-once', endTurn: () => (voided ? undefined : ((voided = true), { voidTurn: true, reason: 'no-output' })) });
+    const res = await loop.turn(sid, () => {});
+    assert.equal(res.text, '好了');
+    assert.equal(calls.length, 2);
+    const voidFrame = store.load(sid).frames.find((f) => f.type === FRAME.SYSTEM);
+    assert.ok(voidFrame && voidFrame.transient === true && /换气/.test(voidFrame.text), '留档的 SYSTEM 帧标了 transient');
+    assert.equal(JSON.stringify(calls[1].messages).includes('[换气]'), false, '换气提示不进正文');
+    assert.ok(calls[1].tail.includes('[换气] 这一轮没有产出'), '换气提示在下一次请求的包尾');
+    assert.equal(calls[0].tail, '', '第一次请求没有任何临时注入 → 没有包尾');
+  } finally {
+    rmDir(dir);
+  }
+});
+
+// ─── 7. 包尾为空 ─────────────────────────────────────────────────────────────
+
+test('7. 包尾为空时不发信封：线上报文与正文完全一致', async () => {
+  const dir = makeTmpDir('as-tail-empty-');
+  const prevQ = globalThis.__questionStore;
+  delete globalThis.__questionStore;
+  let n = 0;
+  const srv = await startCaptureServer((_req, res) => {
+    n++;
+    if (n === 1) openaiTool(res, 'c1', 'echo_tool', { x: 1 });
+    else openaiText(res, '完成');
+  });
+  try {
+    const store = new SessionStore(dir);
+    const sid = store.create(dir, null, { id: 's_tail_empty' }).id;
+    store.append(sid, FRAME.USER, { text: '跑一下' });
+    const tools = new ToolRegistry();
+    tools.register({ name: 'echo_tool', description: '回声', parameters: { type: 'object', properties: { x: { type: 'integer' } } }, handler: ({ x }) => 'echo-' + x });
+    const llm = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+    const loop = new AgentLoop({ store, llm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    const res = await loop.turn(sid, () => {});
+    assert.equal(res.text, '完成');
+    assert.equal(srv.bodies.length, 2);
+    for (const b of srv.bodies) {
+      assert.equal(JSON.stringify(b).includes(RUNTIME_TAIL_OPEN), false, '没有临时注入就没有信封');
+      assert.equal(JSON.stringify(b).includes(RUNTIME_TAIL_PREAMBLE), false);
+    }
+    assert.deepEqual(srv.bodies[0].messages[srv.bodies[0].messages.length - 1], { role: 'user', content: '跑一下' });
+    assert.equal(srv.bodies[1].messages[srv.bodies[1].messages.length - 1].role, 'tool', '无包尾时正文以工具结果收尾');
+  } finally {
+    await srv.close();
+    if (prevQ !== undefined) globalThis.__questionStore = prevQ;
+    rmDir(dir);
+  }
+});
+
+// ─── 8. 重试与降级重发 ───────────────────────────────────────────────────────
+
+test('8. 重试与降级重发：每一次实际发出的报文包尾都在最后、正文一致', async () => {
+  // OpenAI / DeepSeek：500 → chatRetry 重试；400（stream_options 不支持）→ 剥字段降级重发；最后成功
+  let n = 0;
+  const srv = await startCaptureServer((_req, res) => {
+    n++;
+    if (n === 1) { res.writeHead(500); res.end('upstream busy'); return; }
+    if (n === 2) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'unknown parameter: stream_options' } }));
+      return;
+    }
+    openaiText(res, '降级后成功');
+  });
+  try {
+    const cli = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+    const out = await cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { runtimeTail: SAMPLE_TAIL });
+    assert.equal(out.text, '降级后成功');
+    assert.equal(srv.bodies.length, 3, '一次重试 + 一次降级重发');
+    assert.ok(srv.bodies[1].stream_options && !srv.bodies[2].stream_options, '第 3 次是剥掉 stream_options 的降级重发');
+    for (const b of srv.bodies) {
+      assert.deepEqual(b.messages[b.messages.length - 1], { role: 'user', content: SAMPLE_TAIL.text }, '包尾在最后（工具结果之后）');
+      assert.deepEqual(b.messages, srv.bodies[0].messages, '每次重发的正文 + 包尾完全一致');
+    }
+  } finally {
+    await srv.close();
+  }
+
+  // Anthropic：400（cache_control 不支持）→ 去断点重发；包尾仍在最后
+  let m = 0;
+  const asrv = await startCaptureServer((_req, res) => {
+    m++;
+    if (m === 1) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'cache_control is not supported on this gateway' } }));
+      return;
+    }
+    anthropicText(res, 'ok');
+  });
+  try {
+    const cli = new LlmClient({ protocol: 'anthropic', baseUrl: asrv.url, apiKey: 'mock-k', model: 'claude-sonnet-4-5', stream: true });
+    const out = await cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { runtimeTail: SAMPLE_TAIL });
+    assert.equal(out.text, 'ok');
+    assert.equal(asrv.bodies.length, 2);
+    assert.equal(countCacheControl(asrv.bodies[0]), 3);
+    assert.equal(countCacheControl(asrv.bodies[1]), 0, '降级重发不带断点');
+    for (const b of asrv.bodies) {
+      assert.equal(lastWireText(b), SAMPLE_TAIL.text, '包尾仍是最后一个块');
+      assert.deepEqual(stripCacheControl(b.messages), stripCacheControl(asrv.bodies[0].messages));
+    }
+  } finally {
+    await asrv.close();
+  }
+});
+
+// ─── 9. 插话纠偏不再进系统上下文 ────────────────────────────────────────────
+
+test('9. 插话纠偏：真 AgentLoop 自己消费纠偏，systemContext 不再抢先排空队列；旧式只调 systemContext() 的循环仍兼容', async () => {
+  const dir = makeTmpDir('as-tail-steer-');
+  try {
+    const store = new SessionStore(dir);
+    let seen = null;
+    const mockLoop = {
+      async turn(_sid, _onEvent, turnOpts) {
+        // 模拟纠偏恰好在取系统上下文之前到达
+        runtime.steer(sidA, '改用增量方案');
+        const ctx = await turnOpts.systemContext({ steersConsumedByLoop: true });
+        seen = { ctx, queued: turnOpts.peekSteers().map((s) => s.text), consumed: turnOpts.consumeSteers().map((s) => s.text) };
+        return { text: 'ok', steps: 1 };
+      },
+    };
+    const runtime = createHarnessRuntime({ store, loop: mockLoop });
+    const sidA = store.create(dir, null, { id: 's_steer_flag' }).id;
+    const r = await runtime.runTurn(sidA, '开始');
+    assert.equal(r.ok, true);
+    assert.equal(seen.ctx.includes('改用增量方案'), false, '纠偏不得进系统上下文');
+    assert.deepEqual(seen.queued, ['改用增量方案'], '纠偏留在队列里，等循环自己消费');
+    assert.deepEqual(seen.consumed, ['改用增量方案']);
+
+    // 真 AgentLoop + runtime：纠偏落盘为原文，提示只在包尾，system 不变
+    const tools = new ToolRegistry();
+    let release;
+    const gate = new Promise((x) => { release = x; });
+    tools.register({ name: 'slow_step', description: '慢步骤', handler: async () => { release(); await new Promise((x) => setTimeout(x, 20)); return 'done'; } });
+    const calls = [];
+    let k = 0;
+    const llm = {
+      async chatRetry(messages, _s, _d, _t, callOpts) {
+        k++;
+        calls.push({ messages: structuredClone(messages), tail: callOpts && callOpts.runtimeTail ? callOpts.runtimeTail.text : '' });
+        return k === 1 ? { text: '', reasoning: '', toolCalls: [{ id: 's1', name: 'slow_step', args: {} }] } : { text: '已调整', reasoning: '', toolCalls: [] };
+      },
+    };
+    const loop = new AgentLoop({ store, llm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    const rt = createHarnessRuntime({ store, loop, tools });
+    const sidB = store.create(dir, null, { id: 's_steer_real' }).id;
+    const p = rt.runTurn(sidB, '开始长任务');
+    await gate;
+    rt.steer(sidB, '改用极简 JSON 输出');
+    const out = await p;
+    assert.equal(out.ok, true);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].messages[0].content, calls[0].messages[0].content, 'system 不因纠偏而变化');
+    const lastUser = calls[1].messages[calls[1].messages.length - 1];
+    assert.deepEqual(lastUser, { role: 'user', content: '改用极简 JSON 输出' }, '纠偏原文作为最新 user 进正文');
+    assert.ok(calls[1].tail.includes('插话纠偏'));
+  } finally {
+    rmDir(dir);
+  }
+});
+
+// ─── 10. 量化对比 ────────────────────────────────────────────────────────────
+
+test('10. 量化：模拟多步多回合会话，相邻请求公共前缀占比（改造后）', async (t) => {
+  for (const protocol of ['openai', 'anthropic']) {
+    const r = await runPrefixBench({ protocol });
+    const pct = (x) => (x * 100).toFixed(1) + '%';
+    t.diagnostic(`${protocol}：全部 加权 ${pct(r.all.weightedRatio)} / 最低 ${pct(r.all.minRatio)}；回合内 加权 ${pct(r.withinTurn.weightedRatio)}；跨回合 加权 ${pct(r.crossTurn.weightedRatio)}；上一次请求复用 最低 ${pct(r.all.minReuse)}`);
+    // 新方案里，上一次请求只会丢掉它自己的包尾 → 复用率稳定在高位，跨回合也不再整段失效
+    assert.ok(r.all.minReuse >= 0.9, protocol + '：上一次请求的复用率最低也应 ≥ 90%，实际 ' + pct(r.all.minReuse));
+    assert.ok(r.crossTurn.minRatio >= 0.9, protocol + '：跨回合公共前缀占比应 ≥ 90%，实际 ' + pct(r.crossTurn.minRatio));
+    assert.ok(r.all.weightedRatio >= 0.85, protocol + '：整体加权公共前缀占比应 ≥ 85%，实际 ' + pct(r.all.weightedRatio));
+  }
+});

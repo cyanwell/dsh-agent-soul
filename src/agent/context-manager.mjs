@@ -14,10 +14,14 @@
 //   3. 整段检查点压缩（compactNativeSession）：
 //        · 超水位线或换气干预时，整段裁半、不动热尾与固定头，以 append-only 方式追加 summary 帧 + 审计 event 帧；
 //        · 下次 prepareHarnessContext 遇到最近检查点时直接从检查点 + 热尾装配，120~500 步长回合永不爆窗。
+//   4. 包尾（runtimeTail，见 ./runtime-tail.mjs）：
+//        · Harness 报文 = 正文（①②③ + ④ 历史，跨请求只追加）+ 包尾（⑤ 素材、时空运行态、记忆召回、提醒……）；
+//        · 包尾不再并进任何一条历史 user，也不再拼进 system —— 只在请求最后出现一次，下一次重新生成。
 
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
+import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -877,6 +881,8 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         msgs.push({ role: 'system', content: String(f.text || '') });
         break;
       case FRAME.SYSTEM:
+        // ★ 包尾改造：transient 的 SYSTEM 帧只留档（如换气重开提示），内容只进下一次请求的包尾，不进正文
+        if (f.transient === true) break;
         msgs.push({ role: 'system', content: String(f.text || '') });
         break;
       case FRAME.TOOL_CALL: {
@@ -1036,6 +1042,11 @@ function groupHistoryIntoTurns(historyMessages) {
  *   ④ history  （只追加；超预算时在砍完素材后按整轮从最老裁剪，保留 minHistoryTurns）
  *   ⑤ material （超预算最先按 priority 降序裁剪；并入最后一条 user / 本轮锚点 user，绝不产生连续两条 user）
  *   ⑥ input    （永不剪裁）
+ *
+ * ★ runtimeTail=true（Harness 包尾模式）：⑤ 素材、ephemeralTail、一次性提醒与 tailSections 全部进包尾，
+ *   messages 只含正文（system + 历史 + 显式 input），包尾由 buildRuntimeTail 生成并随 runtimeTail 返回；
+ *   预算口径照旧把包尾算进总量，裁剪顺序不变（先素材、再时空运行态、再最老历史）。
+ *   不传（默认 false）时保持旧行为：素材并入最后一条 user，提醒拼进 system。
  */
 export function assembleSixSlotMessages({
   persona = '',
@@ -1049,6 +1060,8 @@ export function assembleSixSlotMessages({
   input = null,
   inputImages = null,
   ephemeralSystemAlerts = '',
+  tailSections = [],
+  runtimeTail = false,
   maxTokens = DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens,
   minHistoryTurns = DEFAULT_CONTEXT_MANAGER_OPTS.minHistoryTurns,
 } = {}) {
@@ -1057,11 +1070,13 @@ export function assembleSixSlotMessages({
   const s3 = String(index || '').trim();
   const alerts = String(ephemeralSystemAlerts || '').trim();
   const tailText = String(ephemeralTail || '').trim();
+  const tailMode = runtimeTail === true;
 
   // Slot ① → ② → ③ 固定顺序拼装 system 消息（按变化频率升序，严禁混入动态时钟/水位，保护前缀缓存）
   const stableSystemParts = [s1, s2, s3].filter(Boolean);
   const stableSystemContent = stableSystemParts.join('\n\n');
-  const fullSystemContent = alerts
+  // ★ 包尾模式下一次性提醒不再拼进 system（那会让 system 起的整段前缀失效），改进包尾
+  const fullSystemContent = (alerts && !tailMode)
     ? (stableSystemContent ? `${stableSystemContent}\n\n${alerts}` : alerts)
     : stableSystemContent;
 
@@ -1098,6 +1113,8 @@ export function assembleSixSlotMessages({
   let keptTail = tailText;
   const droppedMaterials = [];
   let droppedHistoryMessages = 0;
+  const fixedTailSections = tailMode ? normalizeTailSections(tailSections) : [];
+  let builtTail = null;
 
   const budget = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
     ? Number(maxTokens)
@@ -1106,6 +1123,18 @@ export function assembleSixSlotMessages({
 
   const buildCurrent = () => {
     const matStr = keptMaterials.map((x) => x.text).join('\n\n');
+    if (tailMode) {
+      // ★ 包尾模式：正文只追加（历史原样 + 显式 input），临时内容统一交给包尾构建器
+      const dialog = keptHistory.map((m) => (m ? { ...m } : m)).filter(Boolean);
+      if (input !== null && input !== undefined) pushMergedUserMessage(dialog, String(input), inputImages);
+      builtTail = buildRuntimeTail([
+        keptTail ? { id: 'runtime-state', title: '本轮时空与运行态', text: keptTail } : null,
+        ...fixedTailSections,
+        matStr ? { id: 'material', title: '本轮背景素材', text: matStr } : null,
+        alerts ? { id: 'alerts', text: alerts } : null,
+      ]);
+      return [systemMsg, ...dialog];
+    }
     const effAnchor = (Number.isInteger(anchorUserIndex) && anchorUserIndex >= 0)
       ? anchorUserIndex - droppedHistoryMessages
       : -1;
@@ -1115,9 +1144,12 @@ export function assembleSixSlotMessages({
     });
     return [systemMsg, ...dialog];
   };
+  // 预算口径 = 正文 + 包尾（包尾也是这次请求要付的 token）
+  const measure = (msgs) => estimateContextTokens(msgs)
+    + (builtTail ? estimateMessageTokens({ role: 'user', content: builtTail.text }) : 0);
 
   let assembled = buildCurrent();
-  let totalTokens = estimateContextTokens(assembled);
+  let totalTokens = measure(assembled);
 
   // 预算裁剪第 1 顺位：砍 Slot ⑤ 素材（priority 大的先走；同优先级从后往前走）
   while (totalTokens > budget && keptMaterials.length > 0) {
@@ -1132,14 +1164,14 @@ export function assembleSixSlotMessages({
     const [removed] = keptMaterials.splice(dropIdx, 1);
     droppedMaterials.push(removed.id);
     assembled = buildCurrent();
-    totalTokens = estimateContextTokens(assembled);
+    totalTokens = measure(assembled);
   }
 
   if (totalTokens > budget && keptTail) {
     keptTail = '';
     droppedMaterials.push('ephemeralTail');
     assembled = buildCurrent();
-    totalTokens = estimateContextTokens(assembled);
+    totalTokens = measure(assembled);
   }
 
   // 预算裁剪第 2 顺位：整轮砍最老的 Slot ④ 历史（保留检查点首帧与至少 minTurns 轮，绝不动 ①②③⑥）
@@ -1159,7 +1191,7 @@ export function assembleSixSlotMessages({
       droppedHistoryMessages += dropped.length;
       keptHistory = [...leadingCheckpoints, ...turns.flat()];
       assembled = buildCurrent();
-      totalTokens = estimateContextTokens(assembled);
+      totalTokens = measure(assembled);
     }
   }
 
@@ -1185,8 +1217,11 @@ export function assembleSixSlotMessages({
     }
   }
 
-  const materialTokens = keptMaterials.reduce((acc, x) => acc + estimateTokens(x.text), 0)
-    + (keptTail ? estimateTokens(keptTail) : 0);
+  // 包尾模式下 Slot ⑤ 的观测口径 = 整个包尾（素材 + 时空运行态 + 记忆召回 + 提醒）
+  const materialTokens = tailMode
+    ? (builtTail ? estimateTokens(builtTail.text) : 0)
+    : keptMaterials.reduce((acc, x) => acc + estimateTokens(x.text), 0)
+      + (keptTail ? estimateTokens(keptTail) : 0);
 
   const sixSlotBreakdown = {
     persona: estimateTokens(s1),
@@ -1214,6 +1249,7 @@ export function assembleSixSlotMessages({
     systemPrefixHash: sha1Short(stableSystemContent),
     droppedMaterials,
     droppedHistoryMessages,
+    runtimeTail: builtTail,
   };
 }
 
@@ -1225,6 +1261,8 @@ export function assembleSixSlotMessages({
  *      只有达到 72% 水位触发整段检查点压缩时才切换新 epoch 一次性重建紧凑前缀；
  *      （显式传 prefixCacheMode='sliding-fold' 时可回退旧滑动窗口折卷策略）
  *   3. 按板栗「星枢」六槽位顺序拼装最终 messages，保前缀缓存且不产生连续两条 user。
+ *   4. 默认包尾模式（runtimeTail=true）：messages 只是正文；素材 / 时空运行态 / 提醒 / tailSections
+ *      交给包尾构建器，随 runtimeTail 返回，由 LlmClient 在报文最后接上（callOpts.runtimeTail）。
  */
 export function prepareHarnessContext({
   store,
@@ -1238,6 +1276,8 @@ export function prepareHarnessContext({
   anchorUserSeq = null,
   latestImages = null,
   ephemeralSystemAlerts = '',
+  tailSections = [],
+  runtimeTail = true,
   prefixCacheMode = DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode,
   stickyMaxToolChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars,
   stickyHeadChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyHeadChars,
@@ -1291,6 +1331,8 @@ export function prepareHarnessContext({
       ephemeralTail,
       anchorUserIndex: dialogMeta.anchorUserIndex,
       ephemeralSystemAlerts,
+      tailSections,
+      runtimeTail: runtimeTail !== false,
       maxTokens: budget,
       minHistoryTurns: 1,
     });
@@ -1355,5 +1397,7 @@ export function prepareHarnessContext({
     ...(prefixFingerprint ? { prefixFingerprint } : {}),
     droppedMaterials: pass.assembled.droppedMaterials,
     droppedHistoryMessages: pass.assembled.droppedHistoryMessages,
+    // 包尾（buildRuntimeTail 的产物；全空时为 null = 不发信封）。指纹只覆盖正文，包尾永远不进前缀统计。
+    runtimeTail: pass.assembled.runtimeTail || null,
   };
 }

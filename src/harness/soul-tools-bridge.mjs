@@ -86,6 +86,8 @@ export function registerSoulToolsBridge(toolRegistry, {
           sessionId: ctx && ctx.sessionId ? String(ctx.sessionId) : undefined,
           turnId: ctx && ctx.turnId ? String(ctx.turnId) : undefined,
           signal: ctx && ctx.signal ? ctx.signal : undefined,
+          // ★ 包尾：内嵌 Harness 的工具结果会落盘进历史，一次性回执（_hmmChain）改交给本回合包尾
+          runtimeTailSink: ctx && typeof ctx.runtimeTailSink === 'function' ? ctx.runtimeTailSink : undefined,
         });
       },
     });

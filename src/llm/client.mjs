@@ -18,6 +18,12 @@ import {
   normalizeReasoningEffort,
 } from './providers.mjs';
 import { canonicalizeTools } from '../agent/context-manager.mjs';
+import {
+  attachRuntimeTail,
+  cutRuntimeTail,
+  resolveRuntimeTail,
+  markRuntimeTail,
+} from '../agent/runtime-tail.mjs';
 
 export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
   low: 2048,
@@ -209,6 +215,49 @@ export function toOpenAIMessages(messages) {
   return out;
 }
 
+/**
+ * 包尾（OpenAI / DeepSeek 形状）：把包尾接在已转换好的正文消息最后。
+ * ★ 正文最后一条是 user 时并进这一条（字符串内容追加在原文之后、多模态内容追加一个 text 块），
+ *   不产生连续两条 user（DeepSeek reasoner / 严格模板会拒）；其余情况（tool / assistant / system）
+ *   追加一条独立 user —— 工具结果之后的包尾就落在工具结果后面。原消息对象一律不改，只换成新对象。
+ * @returns {{ wireIndex:number, mode:'message'|'merged-text'|'merged-part', charOffset?:number, partIndex?:number }}
+ */
+function appendTailToOpenAIMessages(out, tailText) {
+  const last = out.length ? out[out.length - 1] : null;
+  if (last && last.role === 'user') {
+    if (Array.isArray(last.content)) {
+      out[out.length - 1] = { ...last, content: [...last.content, { type: 'text', text: tailText }] };
+      return { wireIndex: out.length - 1, mode: 'merged-part', partIndex: last.content.length };
+    }
+    const base = String(last.content == null ? '' : last.content);
+    const sep = base ? '\n\n' : '';
+    out[out.length - 1] = { ...last, content: base + sep + tailText };
+    return { wireIndex: out.length - 1, mode: 'merged-text', charOffset: base.length + sep.length };
+  }
+  out.push({ role: 'user', content: tailText });
+  return { wireIndex: out.length - 1, mode: 'message' };
+}
+
+/**
+ * 包尾（Anthropic 形状）：包尾永远是最后一条消息的最后一个块；
+ * 断点 3 打在它之前最后一个非 thinking 块上 —— 也就是正文末尾，绝不落在包尾里。
+ */
+function markAnthropicBodyEndBreakpoint(msgs) {
+  for (let mi = msgs.length - 1; mi >= 0; mi--) {
+    const m = msgs[mi];
+    if (!m || !Array.isArray(m.content)) continue;
+    const start = mi === msgs.length - 1 ? m.content.length - 2 : m.content.length - 1;
+    for (let bi = start; bi >= 0; bi--) {
+      const blk = m.content[bi];
+      if (blk && typeof blk === 'object' && blk.type !== 'thinking' && blk.type !== 'redacted_thinking') {
+        m.content[bi] = { ...blk, cache_control: { type: 'ephemeral' } };
+        return { wireIndex: mi, blockIndex: bi };
+      }
+    }
+  }
+  return null;
+}
+
 /** 一次 SSE 读取：把 "event: x / data: {...}" 拆成 { event, data }。 */
 async function* sseEvents(resp) {
   const reader = resp.body.getReader();
@@ -341,8 +390,10 @@ export function toGeminiRequest(messages, tools, opts = {}) {
     if (last && last.role === role) { last.parts = last.parts.concat(parts); return; }
     contents.push({ role, parts });
   };
+  // ★ 包尾：作为最后一条 user 接在正文后（与前一个 user 回合合并成最后一个 part），systemInstruction 只含正文
+  const composed = attachRuntimeTail(messages || [], opts.runtimeTail);
 
-  for (const m of (messages || [])) {
+  for (const m of composed.messages) {
     if (!m) continue;
     if (m.role === 'system') {
       const s = Array.isArray(m.content)
@@ -431,6 +482,18 @@ export function toGeminiRequest(messages, tools, opts = {}) {
     });
   }
   if (decls.length) req.tools = [{ functionDeclarations: decls }];
+  if (composed.tail) {
+    const lastContent = contents[contents.length - 1];
+    markRuntimeTail(req, {
+      protocol: 'gemini',
+      tailStart: composed.tailStart,
+      wireIndex: contents.length - 1,
+      partIndex: lastContent ? lastContent.parts.length - 1 : 0,
+      mode: lastContent && lastContent.parts.length > 1 ? 'merged-part' : 'message',
+      chars: composed.tail.chars,
+      sections: composed.tail.sections.map((s) => s.id),
+    });
+  }
   return req;
 }
 
@@ -607,6 +670,8 @@ export class LlmClient {
       promptCacheKey: resolvedCacheKey,
       authStyle: resolvedAuthStyle,
       signal: c.signal || null,
+      // ★ 包尾（agent/runtime-tail.mjs）：只随单次调用走，由各协议的报文组装接在正文最后
+      runtimeTail: resolveRuntimeTail(c.runtimeTail),
     };
   }
 
@@ -887,13 +952,26 @@ export class LlmClient {
   /** 构造 OpenAI / DeepSeek 请求体（含规范化 tools[]、stream_options、思考强度与可选 prompt_cache_key）。 */
   buildOpenAIBody(messages, tools, profOverride) {
     const prof = profOverride || this.resolveProfile();
+    // ★ 包尾：请求 = 正文 + 包尾，按记下的包尾起点一次切开 —— 正文原样转换，包尾单独接在最后
+    const req = attachRuntimeTail(messages, prof.runtimeTail);
+    const wireMessages = toOpenAIMessages(cutRuntimeTail(req.messages, req.tailStart));
+    const tailPlacement = req.tail ? appendTailToOpenAIMessages(wireMessages, req.tail.text) : null;
     const body = {
       model: prof.model,
-      messages: toOpenAIMessages(messages),
+      messages: wireMessages,
       stream: this.stream,
       max_tokens: prof.maxTokens,
       temperature: prof.temperature,
     };
+    if (tailPlacement) {
+      markRuntimeTail(body, {
+        protocol: 'openai',
+        tailStart: req.tailStart,
+        ...tailPlacement,
+        chars: req.tail.chars,
+        sections: req.tail.sections.map((s) => s.id),
+      });
+    }
     if (this.stream) {
       body.stream_options = { include_usage: true };
     }
@@ -1058,7 +1136,8 @@ export class LlmClient {
    * 构造 Anthropic 请求体（含三处原生 cache_control: { type: 'ephemeral' } 断点 + 5 档思考强度预算）。
    *   断点 1：system block 数组尾部；
    *   断点 2：规范化 tools[] 最后一个工具定义；
-   *   断点 3：倒数第二条稳定历史消息（非最后一条）的最后一个非 thinking block。
+   *   断点 3：有包尾时打在正文末尾（包尾块之前最后一个非 thinking block，绝不落在包尾里）；
+   *          没有包尾时沿用旧口径：倒数第二条稳定历史消息（非最后一条）的最后一个非 thinking block。
    */
   body(messages, tools, profOverride) {
     const prof = profOverride || {
@@ -1069,14 +1148,20 @@ export class LlmClient {
       promptCache: this.promptCache,
     };
     const enableCache = prof.promptCache !== false && this.promptCache !== false;
-    const { system, messages: rawMsgs } = toAnthropicMessages(messages);
+    // ★ 包尾作为最后一条 user 接在正文后：toAnthropicMessages 会把它并进前一条 user（工具结果之后的文本块）
+    //   或单独成一条 user，角色交替始终合法，且包尾永远是最后一条消息的最后一个块。
+    const req = attachRuntimeTail(messages, prof.runtimeTail);
+    const { system, messages: rawMsgs } = toAnthropicMessages(req.messages);
 
-    // 拷贝消息并给倒数第二条稳定历史消息打 ephemeral 断点
+    // 拷贝消息并打 ephemeral 断点 3
     const msgs = rawMsgs.map((m) => ({
       role: m.role,
       content: Array.isArray(m.content) ? m.content.map((blk) => (blk && typeof blk === 'object' ? { ...blk } : blk)) : m.content,
     }));
-    if (enableCache && msgs.length >= 2) {
+    let bodyEndBreakpoint = null;
+    if (enableCache && req.tail) {
+      bodyEndBreakpoint = markAnthropicBodyEndBreakpoint(msgs);
+    } else if (enableCache && msgs.length >= 2) {
       const targetMsg = msgs[msgs.length - 2];
       if (targetMsg && Array.isArray(targetMsg.content) && targetMsg.content.length > 0) {
         for (let i = targetMsg.content.length - 1; i >= 0; i--) {
@@ -1121,6 +1206,20 @@ export class LlmClient {
       }
       b.tools = ts;
       b.tool_choice = { type: 'auto' };
+    }
+    if (req.tail && msgs.length) {
+      const lastMsg = msgs[msgs.length - 1];
+      const lastLen = Array.isArray(lastMsg.content) ? lastMsg.content.length : 1;
+      markRuntimeTail(b, {
+        protocol: 'anthropic',
+        tailStart: req.tailStart,
+        wireIndex: msgs.length - 1,
+        blockIndex: lastLen - 1,
+        mode: lastLen > 1 ? 'merged-block' : 'message',
+        bodyEndBreakpoint,
+        chars: req.tail.chars,
+        sections: req.tail.sections.map((s) => s.id),
+      });
     }
     return b;
   }
@@ -1255,6 +1354,7 @@ export class LlmClient {
       maxTokens: prof.maxTokens,
       temperature: prof.temperature,
       reasoningEffort: prof.reasoningEffort,
+      runtimeTail: prof.runtimeTail,
     });
     const resp = await fetch(this.endpoint(prof), {
       method: 'POST',
