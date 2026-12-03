@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createNotifyService } from '../src/notify/service.mjs';
+import { sanitizeLoaded } from '../src/notify/settings.mjs';
 import { tmpDir, rmDir, fakeLocalTts, fakeKeyStore, openSse, request, startNotifyOnlyServer, sleep, NATIVE_HEADERS } from './notify-helpers.mjs';
 
 function clock(start = 1_700_000_000_000) {
@@ -271,6 +272,52 @@ test('事件声音：语音播报合成成功 → audio 指向缓存；失败 �
     assert.equal(ev6.fallback, 'chime');
     assert.match(ev6.fallbackReason, /找不到/);
   } finally { await svc.dispose(); rmDir(dir); }
+});
+
+test('回退原因的日志说得准：常用语音被删不记成「语音失败」；合成失败、合成超时各说各的', async () => {
+  const dirs = [];
+  const mk = (extra) => { const d = tmpDir('ev-fblog'); dirs.push(d); const logs = []; return { logs, svc: makeService(d, { log: (m) => logs.push(m), ...extra }) }; };
+  const line = (logs, kind) => logs.filter((m) => m.startsWith(kind + ' → ')).at(-1) || '';
+  const a = mk({});
+  const b = mk({ localTts: fakeLocalTts({ fail: '本机语音合成失败：没有语音' }) });
+  const c = mk({ localTts: fakeLocalTts({ delayMs: 400 }), eventTtsTimeoutMs: 100 });
+  try {
+    await a.svc.updateConfig({ cooldownSec: 0 });
+    const ph = await a.svc.addPhrase({ text: '收工了' });
+    await a.svc.updateConfig({ events: { done: { sound: { mode: 'phrase', phraseId: ph.id } } } });
+    await a.svc.hub.emit({ kind: 'done' });
+    assert.doesNotMatch(line(a.logs, 'done'), /改用默认提示音/, '常用语音在的时候不回退');
+    await a.svc.removePhrase(ph.id);
+    await a.svc.hub.emit({ kind: 'done' });
+    assert.match(line(a.logs, 'done'), /常用语音找不到了.*改用默认提示音/);
+    assert.doesNotMatch(line(a.logs, 'done'), /合成/, '被删的常用语音不是「语音合成失败」');
+
+    await b.svc.updateConfig({ cooldownSec: 0, events: { attention: { sound: { mode: 'tts', text: '来一下' } } } });
+    await b.svc.hub.emit({ kind: 'attention' });
+    assert.match(line(b.logs, 'attention'), /语音合成失败，改用默认提示音/);
+
+    await c.svc.updateConfig({ cooldownSec: 0, events: { done: { sound: { mode: 'tts', text: '慢慢念' } } } });
+    await c.svc.hub.emit({ kind: 'done' });   // 预先合成还在路上（400 ms），事件只等 100 ms
+    assert.match(line(c.logs, 'done'), /语音合成超时，改用默认提示音/);
+    await sleep(450);
+  } finally {
+    for (const x of [a, b, c]) await x.svc.dispose();
+    for (const d of dirs) rmDir(d);
+  }
+});
+
+test('旧版 settings.json（没有第二轮新增的两项）读进来补默认值；手改坏的值退回默认', () => {
+  const s = sanitizeLoaded({ events: { done: { minTurnSec: 9 }, attention: { enabled: false } } });
+  assert.equal(s.events.attention.minTurnSec, 3);
+  assert.equal(s.events.attention.enabled, false);
+  assert.equal(s.events.done.minTurnSec, 9);
+  assert.equal(s.events.done.includeFederation, false);
+  const bad = sanitizeLoaded({ events: { attention: { minTurnSec: 'x' }, done: { includeFederation: 'yes' } } });
+  assert.equal(bad.events.attention.minTurnSec, 3);
+  assert.equal(bad.events.done.includeFederation, false);
+  const kept = sanitizeLoaded({ events: { attention: { minTurnSec: 0 }, done: { includeFederation: true } } });
+  assert.equal(kept.events.attention.minTurnSec, 0);
+  assert.equal(kept.events.done.includeFederation, true);
 });
 
 test('配置更新串行：几乎同时的两次部分更新都生效，不互相冲掉', async () => {

@@ -16,6 +16,14 @@
 import { EVENT_KINDS } from './settings.mjs';
 import { chimeUrl } from './chime.mjs';
 
+// ★ 回退原因的日志说法：按 resolveAudio 给的 fallbackCause 说准 —— 常用语音被删了不是「语音失败」
+const FALLBACK_LOG = Object.freeze({
+  'phrase-missing': '设定的常用语音找不到了（可能被删了），改用默认提示音',
+  'tts-timeout': '语音合成超时，改用默认提示音',
+  'tts-readonly': '只读模式下缓存里没有这句语音，改用默认提示音',
+  'tts-failed': '语音合成失败，改用默认提示音',
+});
+
 const clip = (s, n) => {
   const a = Array.from(String(s == null ? '' : s).replace(/\s+/g, ' ').trim());
   return a.length > n ? a.slice(0, n).join('') + '…' : a.join('');
@@ -178,7 +186,7 @@ export function createEventHub({
     try {
       audio = await resolveAudio(kind, s, { test });
     } catch (e) {
-      audio = { url: chimeUrl(kind), mode: 'chime', fallback: 'chime', fallbackReason: String((e && e.message) || e) };
+      audio = { url: chimeUrl(kind), mode: 'chime', fallback: 'chime', fallbackReason: String((e && e.message) || e), fallbackCause: 'resolve-error' };
     }
     const cur = getSettings();   // 合成可能花了几秒，这期间改过的音量 / 播放端以最新的为准
     seq += 1;
@@ -207,7 +215,8 @@ export function createEventHub({
     stats.emitted += 1;
     const line = 'data: ' + JSON.stringify(ev) + '\n\n';
     for (const c of [...clients]) write(c, line);
-    log(kind + ' → ' + ev.sink + '（第 ' + seq + ' 条' + (ev.fallback ? '，语音失败改用默认提示音' : '') + (test ? '，测试' : '') + '）');
+    const fb = ev.fallback ? '，' + (FALLBACK_LOG[audio.fallbackCause] || '声音没解析出来，改用默认提示音') : '';
+    log(kind + ' → ' + ev.sink + '（第 ' + seq + ' 条' + fb + (test ? '，测试' : '') + '）');
     return { emitted: true, event: ev };
   }
 

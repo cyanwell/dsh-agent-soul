@@ -4,7 +4,10 @@
 //   ① HTTP（http.mjs 调这里的方法）—— 设置页、原生端、网页播放器用；
 //   ② 挂钩（hooks.mjs 转进来的 attention / turnEnded）—— 内核自己判断「该响了」。
 // ★ 「别吵」写在这一层：
-//   · 回合结束只在用时 ≥ events.done.minTurnSec 时提示（人多半还盯着屏幕的短回合不响）；
+//   · 回合结束只在用时够长时提示（人多半还盯着屏幕的短回合不响）：做完按 events.done.minTurnSec，
+//     停下待处理按 events.attention.minTurnSec —— 两类各管各的；ask_user 提问不走这里，一律立即提醒；
+//   · 联邦投递（别的智能体投进来的消息，runTurn 的 opts.origin === 'federation'）触发的回合，
+//     做完默认不响（events.done.includeFederation 打开才响）；那一轮里的 ask_user、停下待处理照样响；
 //   · 同一回合里已经响过「需要操作」（比如中途 ask_user），结束时就不再补一声；
 //   · 子任务回合、被人手动中止 / 断开的回合不响；
 //   · 同类事件的冷却在事件中心里（events.mjs）。
@@ -69,6 +72,11 @@ export function classifyTurn(result, opts) {
   if (result.huanqiBreak) return { kind: 'attention', reason: 'huanqi-break' };
   if (result.ok === true) return { kind: 'done', reason: '' };
   return null;
+}
+
+/** 这一回合是不是联邦投递触发的（federation/session-router.mjs 调 runTurn 时带 origin:'federation'）。 */
+export function isFederationTurn(opts) {
+  return Boolean(opts && opts.origin === 'federation');
 }
 
 function withTimeout(promise, ms, message) {
@@ -146,6 +154,8 @@ export function createNotifyService({
   /**
    * 一次合成的计划：缓存键的各段 + 真正去合成的函数。参数在这一刻定死（之后改配置不影响这一次）。
    * rate：只对本机引擎有意义；不给就用配置里的（原生端的设置页先改草稿、后保存，试听要能带上草稿里的语速）。
+   * voice：undefined = 用配置里的；'' = 本机引擎的「系统默认」（**不是**「用已保存的语音」——
+   *   原生端试听草稿时语音选了「系统默认」，就明确传空字符串）。接口引擎没有「系统默认」，空字符串 400。
    */
   function ttsPlan({ text, engine, voice, rate: rateIn }) {
     const eng = engine || settings.tts.engine;
@@ -161,6 +171,7 @@ export function createNotifyService({
       };
     }
     const a = { ...settings.tts.api };
+    if (voice === '') throw httpError(400, 'BAD_VOICE', '接口引擎要指定音色：voice 不能是空字符串（不传 voice 才用设置里的音色）');
     const v = voice !== undefined ? voice : a.voice;
     return {
       parts: { engine: 'api', voice: v, rate: '', model: a.model, host: apiHostOf(a.baseUrl), text },
@@ -200,11 +211,15 @@ export function createNotifyService({
     return cache.getOrCreate(plan.parts, plan.synth, { pin, name });
   }
 
+  /**
+   * 事件该放的声音。回退时多给一个 fallbackCause（只给日志用、不进事件）：
+   *   phrase-missing（常用语音找不到）/ tts-timeout / tts-readonly / tts-failed —— 日志要说得准，别把「语音被删」记成「语音失败」。
+   */
   async function resolveAudio(kind, s) {
     const snd = s.events[kind].sound;
     if (snd.mode === 'phrase') {
       if (snd.phraseId && cache.has(snd.phraseId)) return { url: '/api/notify/audio/' + snd.phraseId, mode: 'phrase' };
-      return { url: chimeUrl(kind), mode: 'chime', fallback: 'chime', fallbackReason: '常用语音库里找不到这一条（可能被删了）' };
+      return { url: chimeUrl(kind), mode: 'chime', fallback: 'chime', fallbackReason: '常用语音库里找不到这一条（可能被删了）', fallbackCause: 'phrase-missing' };
     }
     if (snd.mode === 'tts' && snd.text) {
       try {
@@ -213,7 +228,9 @@ export function createNotifyService({
           '语音合成超过 ' + secs + ' 秒，这次先用默认提示音（合成完会缓存，下次直接用）');
         return { url: '/api/notify/audio/' + r.entry.id, mode: 'tts' };
       } catch (e) {
-        return { url: chimeUrl(kind), mode: 'chime', fallback: 'chime', fallbackReason: msgOf(e) };
+        const code = e && e.code;
+        const cause = code === 'TTS_TIMEOUT' ? 'tts-timeout' : (code === 'READONLY' ? 'tts-readonly' : 'tts-failed');
+        return { url: chimeUrl(kind), mode: 'chime', fallback: 'chime', fallbackReason: msgOf(e), fallbackCause: cause };
       }
     }
     return { url: chimeUrl(kind), mode: 'chime' };
@@ -408,9 +425,14 @@ export function createNotifyService({
   async function turnEnded({ sessionId = null, startedAt, endedAt, opts = null, result = null } = {}) {
     const cls = classifyTurn(result, opts);
     if (!cls) return { emitted: false, why: 'not-notifiable' };
+    const ev = settings.events;
+    // ★ 别的智能体投进来的消息触发的回合：做完默认不响（不是人交代的活）。停下待处理不在此列，照下面的规矩响
+    if (cls.kind === 'done' && isFederationTurn(opts) && !ev.done.includeFederation) return { emitted: false, why: 'federation' };
     const t0 = Number.isFinite(startedAt) ? startedAt : now();
     const durationMs = Number.isFinite(result.durationMs) ? result.durationMs : Math.max(0, (Number(endedAt) || now()) - t0);
-    if (durationMs < settings.events.done.minTurnSec * 1000) return { emitted: false, why: 'short-turn' };
+    // ★ 两类各管各的最短时长：做完按 done.minTurnSec，停下待处理按 attention.minTurnSec
+    const minSec = cls.kind === 'done' ? ev.done.minTurnSec : ev.attention.minTurnSec;
+    if (durationMs < minSec * 1000) return { emitted: false, why: 'short-turn' };
     if (hub.attentionSince(sessionId, t0)) return { emitted: false, why: 'attention-already-sent' };
     if (cls.kind === 'done') {
       const steps = Number(result.steps) > 0 ? '，' + Number(result.steps) + ' 步' : '';

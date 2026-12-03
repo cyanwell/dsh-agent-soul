@@ -1,9 +1,12 @@
 // 提示音 · 触发挂钩：模拟 Harness 回合结束（完成 / 停下待处理 / 中止 / 子任务）、模拟 ask_user 向用户提问。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { createHarnessRuntime } from '../src/harness/session-runtime.mjs';
+import { SessionStore } from '../src/session/store.mjs';
+import { createSessionRouter } from '../src/federation/session-router.mjs';
 import { registerAskTools } from '../src/tools/ask.mjs';
-import { createNotifyService, classifyTurn, formatDuration } from '../src/notify/service.mjs';
+import { createNotifyService, classifyTurn, formatDuration, isFederationTurn } from '../src/notify/service.mjs';
 import { setNotifyService, getNotifyService, withTurnNotify, notifyAttention, notifyTurnEnd } from '../src/notify/hooks.mjs';
 import { tmpDir, rmDir, fakeLocalTts, fakeKeyStore, sleep } from './notify-helpers.mjs';
 
@@ -90,8 +93,38 @@ test('回合停下等人处理（步数上限 / 死循环熔断 / 空转熔断 /
       assert.equal(r.event.reason, reason);
       assert.match(r.event.text, re);
       assert.ok(!r.event.text.includes('402'), '错误原文不进提示（可能带敏感信息）');
-    }, { events: { done: { minTurnSec: 0 } } });
+    }, { events: { attention: { minTurnSec: 0 } } });
   }
+});
+
+test('两类各管各的最短时长：停下待处理只看 attention.minTurnSec（默认 3），不再受 done.minTurnSec 约束；完成只看 done.minTurnSec', async () => {
+  // 停下待处理：done.minTurnSec 再大也不挡它
+  await withService(async ({ log }) => {
+    const rt = createHarnessRuntime({ store: fakeStore(), loop: mockLoop(async () => ({ text: '', steps: 10, maxStepsReached: true })) });
+    await rt.runTurn('sess-stop', null, {});
+    await waitFor(() => log.turn.length === 1);
+    assert.equal(log.turn[0].emitted, true);
+    assert.equal(log.turn[0].event.reason, 'max-steps');
+  }, { events: { done: { minTurnSec: 86400 }, attention: { minTurnSec: 0 } } });
+  // 完成：attention.minTurnSec 再大也不挡它
+  await withService(async ({ log }) => {
+    const rt = createHarnessRuntime({ store: fakeStore(), loop: mockLoop(async () => ({ text: 'ok', steps: 1 })) });
+    await rt.runTurn('sess-done2', null, {});
+    await waitFor(() => log.turn.length === 1);
+    assert.equal(log.turn[0].emitted, true);
+    assert.equal(log.turn[0].event.kind, 'done');
+  }, { events: { done: { minTurnSec: 0 }, attention: { minTurnSec: 86400 } } });
+  // 默认值（attention 3 秒）与边界：2.9 秒不响，3 秒响；ask_user 不受任何最短时长约束
+  await withService(async ({ svc, log }) => {
+    assert.equal(svc.settings.events.attention.minTurnSec, 3);
+    const stop = { ok: false, error: 'x' };
+    assert.deepEqual(await svc.turnEnded({ sessionId: 'a', result: { ...stop, durationMs: 2900 } }), { emitted: false, why: 'short-turn' });
+    assert.equal((await svc.turnEnded({ sessionId: 'b', result: { ...stop, durationMs: 3000 } })).emitted, true);
+    assert.deepEqual(await svc.turnEnded({ sessionId: 'c', result: { ok: true, durationMs: 4900 } }), { emitted: false, why: 'short-turn' }, 'done 默认 5 秒');
+    notifyAttention({ sessionId: 'd', source: 'ask_user', title: '智能体在等你回答', text: '马上要答案' });
+    await waitFor(() => log.attention.length === 1);
+    assert.equal(log.attention[0].emitted, true, 'ask_user 一律立即提醒');
+  }, { events: { done: { minTurnSec: 5 } } });
 });
 
 test('被人中止的回合不响；超时被停下的响 attention；忙（已有回合在跑）不算回合', async () => {
@@ -118,7 +151,49 @@ test('被人中止的回合不响；超时被停下的响 attention；忙（已�
     assert.equal(log.turn[2].event.kind, 'attention');
     assert.equal(log.turn[2].event.reason, 'timeout');
     if (release) release({ text: '' });
-  }, { events: { done: { minTurnSec: 0 } } });
+  }, { events: { done: { minTurnSec: 0 }, attention: { minTurnSec: 0 } } });
+});
+
+test('联邦投递触发的回合（真走 session-router → runTurn）：做完默认不响；打开 includeFederation 才响；那一轮里的 ask_user、停下待处理照样响', async () => {
+  const dir = tmpDir('fed');
+  try {
+    const store = new SessionStore(dir);
+    let script = async () => ({ text: '收到', steps: 2 });
+    const rt = createHarnessRuntime({ store, loop: mockLoop((...a) => script(...a)) });
+    const ws = path.join(dir, 'ws');
+    const router = createSessionRouter({ dataDir: dir, store, harnessRuntime: rt, config: { workspace: ws } });
+    const deliver = (n) => router.deliverToHostSession({ host: 'native', workspace: ws, sessionId: 'fed-missing-' + n, message: '请核对清单 ' + n, from: 'antigravity', awaitTurn: true });
+    await withService(async ({ svc, log }) => {
+      assert.equal(svc.settings.events.done.includeFederation, false, '默认不响');
+      const r1 = await deliver(1);
+      assert.equal(r1.turnTriggered, true, JSON.stringify(r1));
+      await waitFor(() => log.turn.length === 1);
+      assert.deepEqual(log.turn[0], { emitted: false, why: 'federation' });
+      // 同一个会话，从对话页来的回合（/api/turn 那条路，不带 origin）照常响
+      await rt.runTurn(r1.resolvedSessionId, null, {});
+      await waitFor(() => log.turn.length === 2);
+      assert.equal(log.turn[1].emitted, true);
+      assert.equal(log.turn[1].event.kind, 'done');
+      // 联邦回合里调 ask_user → 照样响
+      script = async (sid) => { notifyAttention({ sessionId: sid, source: 'ask_user', title: '智能体在等你回答', text: '要不要发版？' }); return { text: '我问了一下', steps: 1 }; };
+      await deliver(2);
+      await waitFor(() => log.turn.length === 3 && log.attention.length === 1);
+      assert.equal(log.attention[0].emitted, true, '联邦回合里的提问照样响');
+      // 联邦回合停下待处理（出错）→ 照样响
+      script = async () => ({ text: '', steps: 1, error: 'boom' });
+      await deliver(3);
+      await waitFor(() => log.turn.length === 4);
+      assert.equal(log.turn[3].emitted, true);
+      assert.equal(log.turn[3].event.reason, 'error');
+      // 打开 includeFederation → 做完也响
+      assert.equal((await svc.updateConfig({ events: { done: { includeFederation: true } } })).status, 200);
+      script = async () => ({ text: '收到', steps: 2 });
+      await deliver(4);
+      await waitFor(() => log.turn.length === 5);
+      assert.equal(log.turn[4].emitted, true);
+      assert.equal(log.turn[4].event.kind, 'done');
+    }, { events: { done: { minTurnSec: 0 }, attention: { minTurnSec: 0 } } });
+  } finally { rmDir(dir); }
 });
 
 test('子任务回合不响（spawnSubtask 走内部未包装的 runTurn）', async () => {
@@ -210,6 +285,9 @@ test('回合分类与时长文案', () => {
   assert.deepEqual(classifyTurn({ ok: true }), { kind: 'done', reason: '' });
   assert.equal(classifyTurn({ ok: false, aborted: true, reason: 'client_disconnected' }), null);
   assert.deepEqual(classifyTurn({ ok: false, aborted: true, reason: 'turn_timeout:50ms' }), { kind: 'attention', reason: 'timeout' });
+  assert.equal(isFederationTurn({ origin: 'federation' }), true);
+  assert.equal(isFederationTurn({}), false);
+  assert.equal(isFederationTurn(null), false);
   assert.equal(formatDuration(4200), '4 秒');
   assert.equal(formatDuration(120000), '2 分钟');
   assert.equal(formatDuration(125000), '2 分 5 秒');

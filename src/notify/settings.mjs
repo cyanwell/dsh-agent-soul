@@ -24,8 +24,10 @@ export function defaultSettings() {
     playOn: 'auto',
     cooldownSec: 3,
     events: {
-      attention: { enabled: true, sound: { mode: 'chime', text: '需要你来处理一下', phraseId: null } },
-      done: { enabled: true, minTurnSec: 5, sound: { mode: 'chime', text: '任务完成了', phraseId: null } },
+      // ★ attention.minTurnSec 只管「回合停下待处理」（步数上限 / 熔断 / 出错 / 超时）；ask_user 提问一律立即提醒
+      attention: { enabled: true, minTurnSec: 3, sound: { mode: 'chime', text: '需要你来处理一下', phraseId: null } },
+      // ★ includeFederation：别的智能体投进来的消息触发的回合，做完默认不响（那一轮里 ask_user 照样响）
+      done: { enabled: true, minTurnSec: 5, includeFederation: false, sound: { mode: 'chime', text: '任务完成了', phraseId: null } },
     },
     tts: {
       engine: 'local',
@@ -104,11 +106,13 @@ const LEAVES = new Map([
   ['playOn', enumLeaf('播放端', PLAY_ON, 'auto、native、web 或 both')],
   ['cooldownSec', intLeaf('冷却时间', 0, 3600, '秒')],
   ['events.attention.enabled', boolLeaf('「需要操作」提示的开关')],
+  ['events.attention.minTurnSec', intLeaf('「停下待处理」的回合最短时长', 0, 86400, '秒')],
   ['events.attention.sound.mode', soundMode],
   ['events.attention.sound.text', soundText],
   ['events.attention.sound.phraseId', phraseIdLeaf],
   ['events.done.enabled', boolLeaf('「任务完成」提示的开关')],
-  ['events.done.minTurnSec', intLeaf('回合最短时长', 0, 86400, '秒')],
+  ['events.done.minTurnSec', intLeaf('「任务完成」的回合最短时长', 0, 86400, '秒')],
+  ['events.done.includeFederation', boolLeaf('「别的智能体投来的消息做完也提示」')],
   ['events.done.sound.mode', soundMode],
   ['events.done.sound.text', soundText],
   ['events.done.sound.phraseId', phraseIdLeaf],

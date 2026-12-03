@@ -95,7 +95,7 @@ export function parseWav(buf) {
   if (sampleRate < 4000 || sampleRate > 384000) throw new Error('WAV 采样率不合理：' + sampleRate);
   const blockAlign = channels * (bitsPerSample / 8);
   const dataBytes = data.size - (data.size % blockAlign);
-  if (dataBytes <= 0) throw new Error('WAV 里没有声音数据');
+  if (dataBytes <= 0) { const e = new Error('WAV 里没有声音数据'); e.code = 'WAV_EMPTY'; throw e; }
   return {
     format, channels, sampleRate, bitsPerSample, blockAlign,
     dataOffset: data.offset,

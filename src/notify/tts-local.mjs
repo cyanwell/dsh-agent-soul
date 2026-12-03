@@ -43,6 +43,7 @@ export const SAPI_SCRIPT = [
   '      $synth.SetOutputToWaveStream($wav)',
   '      $synth.Speak([string]$req.text)',
   '      $synth.SetOutputToNull()',
+  "      if ($wav.Length -gt [int64]$req.maxBytes) { throw 'AS_TOO_LONG' }",
   "      [Console]::Out.Write('OK:' + [Convert]::ToBase64String($wav.ToArray()))",
   '    }',
   '  } finally { $synth.Dispose() }',
@@ -53,6 +54,10 @@ export const SAPI_SCRIPT = [
 ].join('\n');
 
 const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+// ★ 合成结果的上限（原始 WAV 字节）：在 PowerShell 里、转 base64 之前就判。
+//   500 字 + 最慢语速大约 7 分钟、18 MB；全是表情符号的 500 字能到 90 MB —— 不在这里拦的话，
+//   PowerShell 要先攒出上百 MB 的 base64 字符串，才被 stdout 的 32 MB 上限掐掉，最后只报一句「输出过大」。
+export const LOCAL_WAV_MAX_BYTES = 20 * 1024 * 1024;
 
 function codeErr(code, message) {
   const e = new Error(message);
@@ -69,7 +74,7 @@ export function buildSapiRequest({ op = 'speak', text = '', voice = '', rate = 0
   const t = String(text);
   return {
     script: SAPI_SCRIPT,
-    stdin: JSON.stringify({ op: 'speak', text: t, voice: String(voice || ''), rate: Math.trunc(Number(rate) || 0), preferZh: CJK_RE.test(t) }),
+    stdin: JSON.stringify({ op: 'speak', text: t, voice: String(voice || ''), rate: Math.trunc(Number(rate) || 0), preferZh: CJK_RE.test(t), maxBytes: LOCAL_WAV_MAX_BYTES }),
   };
 }
 
@@ -94,11 +99,16 @@ export function createLocalTts({
     const req = buildSapiRequest({ op: 'speak', text, voice, rate });
     const r = await run({ script: req.script, stdin: req.stdin, timeoutMs });
     const env = parseEnvelope(r);
+    if (!env.ok && env.error === 'AS_TOO_LONG') {
+      throw codeErr('TTS_FAILED', '本机合成出来的语音太长（超过 ' + Math.round(LOCAL_WAV_MAX_BYTES / 1048576) + ' MB，约 8 分钟）：把文字写短一些，或把语速调快');
+    }
     if (!env.ok) throw codeErr('TTS_FAILED', '本机语音合成失败：' + env.error);
     if (!env.data || !env.data.length) throw codeErr('TTS_FAILED', '本机语音合成失败：没有生成声音');
     try {
       return normalizeWav(env.data).buf;
     } catch (e) {
+      // ★ 只有标点、符号的文字（「。。。」）SAPI 会交回一段没有样本的 WAV：说人话，别说「WAV 不对」
+      if (e && e.code === 'WAV_EMPTY') throw codeErr('TTS_FAILED', '本机语音合成没念出任何声音：文字里可能只有标点或符号');
       throw codeErr('TTS_FAILED', '本机语音合成返回的 WAV 不对：' + String((e && e.message) || e));
     }
   }

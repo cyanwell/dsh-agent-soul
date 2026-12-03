@@ -69,6 +69,8 @@ test('路由：配置读写、鉴权、校验失败 400 且一个字都不写、
     assert.equal(r.json.volume, 70);
     assert.equal(r.json.playOn, 'auto');
     assert.equal(r.json.events.done.minTurnSec, 5);
+    assert.equal(r.json.events.attention.minTurnSec, 3, '第二轮新增：停下待处理的最短时长，默认 3');
+    assert.equal(r.json.events.done.includeFederation, false, '第二轮新增：联邦投递的回合做完默认不响');
     assert.deepEqual(r.json.events.attention.sound, { mode: 'chime', text: '需要你来处理一下', phraseId: null });
     assert.equal(r.json.tts.engine, 'local');
     assert.deepEqual(r.json.tts.local, { voice: '', rate: 0 });
@@ -83,10 +85,12 @@ test('路由：配置读写、鉴权、校验失败 400 且一个字都不写、
     r = await request(b.port, 'POST', '/api/notify/config', { body: { volume: 40 } });
     assert.equal(r.status, 401);
     // 有 token → 200，返回完整配置，磁盘上跟着变
-    r = await request(b.port, 'POST', '/api/notify/config', { body: { volume: 40, events: { done: { minTurnSec: 8 } } }, headers: b.auth });
+    r = await request(b.port, 'POST', '/api/notify/config', { body: { volume: 40, events: { done: { minTurnSec: 8, includeFederation: true }, attention: { minTurnSec: 0 } } }, headers: b.auth });
     assert.equal(r.status, 200);
     assert.equal(r.json.volume, 40);
     assert.equal(r.json.events.done.minTurnSec, 8);
+    assert.equal(r.json.events.done.includeFederation, true);
+    assert.equal(r.json.events.attention.minTurnSec, 0);
     assert.equal(r.json.playOn, 'auto', '没提的项不动');
     const file = path.join(b.dir, 'notify', 'settings.json');
     const disk1 = fs.readFileSync(file, 'utf8');
@@ -101,7 +105,12 @@ test('路由：配置读写、鉴权、校验失败 400 且一个字都不写、
       [{ events: { done: { sound: { mode: 'tts', text: '   ' } } } }, /播报文字是空的/],
       [{ events: { attention: { sound: { mode: 'phrase' } } } }, /还没指定是哪一条/],
       [{ events: { attention: { sound: { mode: 'phrase', phraseId: '0123456789abcdef' } } } }, /常用语音库里没有这一条/],
-      [{ events: { attention: { minTurnSec: 3 } } }, /没有这个配置项/],
+      [{ events: { attention: { includeFederation: true } } }, /没有这个配置项/],
+      [{ events: { attention: { minTurnSec: -1 } } }, /停下待处理.*0 到 86400/],
+      [{ events: { attention: { minTurnSec: 86401 } } }, /0 到 86400/],
+      [{ events: { attention: { minTurnSec: 2.5 } } }, /整数/],
+      [{ events: { done: { includeFederation: 'yes' } } }, /true 或 false/],
+      [{ events: { done: { includeFederation: 1 } } }, /true 或 false/],
       [{ tts: { engine: 'cloud' } }, /local（本机）或 api（接口）/],
       [{ tts: { local: { rate: 11 } } }, /语速/],
       [{ tts: { api: { baseUrl: 'ftp://x.example.com' } } }, /http/],
@@ -230,6 +239,25 @@ test('路由：/api/notify/tts 合成、缓存命中、参数校验；/voices �
       assert.equal(e.status, 400, 'rate=' + JSON.stringify(rate));
       assert.match(e.json.error, /语速/);
     }
+    // voice 的三种写法（原生端试听草稿时，语音选「系统默认」会明确传 "voice": ""）：
+    //   不传 / null = 用设置里存的；"" = 本机引擎的系统默认（不是「用存的」）；接口引擎传 "" 是 400
+    assert.equal((await request(b.port, 'POST', '/api/notify/config', { body: { tts: { local: { voice: 'Fake Huihui' } } }, headers: b.auth })).status, 200);
+    const saved = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '用哪个声音' }, headers: b.auth });
+    assert.equal(saved.status, 200, saved.text);
+    assert.equal(b.tts.calls.at(-1).voice, 'Fake Huihui', '不传 voice → 用设置里存的');
+    const sysDefault = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '用哪个声音', voice: '', rate: 2 }, headers: b.auth });
+    assert.equal(sysDefault.status, 200, sysDefault.text);
+    assert.equal(b.tts.calls.at(-1).voice, '', 'voice:"" → 系统默认，不是设置里存的 Fake Huihui');
+    assert.equal(b.tts.calls.at(-1).rate, 2);
+    assert.notEqual(sysDefault.json.id, saved.json.id, '系统默认与指定语音是两条缓存');
+    const nul = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '用哪个声音', voice: null }, headers: b.auth });
+    assert.equal(nul.json.id, saved.json.id, 'voice:null 与不传相同');
+    const ph = await request(b.port, 'POST', '/api/notify/phrases', { body: { text: '常用语也一样', voice: '' }, headers: b.auth });
+    assert.equal(ph.status, 200, ph.text);
+    assert.equal(ph.json.voice, '', '常用语音库：voice:"" 同样是系统默认');
+    const apiEmpty = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '你好', engine: 'api', voice: '' }, headers: b.auth });
+    assert.equal(apiEmpty.status, 400);
+    assert.match(apiEmpty.json.error, /接口引擎要指定音色/);
     // 接口引擎没配地址 → 400 说清楚
     const ne = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '你好', engine: 'api' }, headers: b.auth });
     assert.equal(ne.status, 400);
