@@ -368,14 +368,15 @@ export function createNotifyService({
     return buf;
   }
 
-  function stream(req, res, { client = 'web', after = null } = {}) {
-    const ok = hub.addClient(req, res, { client, after });
+  /** verified：请求带对了令牌（只影响 client=native 算不算「原生端在线」，见 events.mjs）。 */
+  function stream(req, res, { client = 'web', after = null, verified = false } = {}) {
+    const ok = hub.addClient(req, res, { client, after, verified });
     if (ok && !prewarmedOnce) { prewarmedOnce = true; prewarm(); }
     return ok;
   }
 
-  function recent({ after = 0, client = null } = {}) {
-    return hub.recent(after, client);
+  function recent({ after = 0, client = null, verified = false } = {}) {
+    return hub.recent(after, client, verified);
   }
 
   function test(kind) {

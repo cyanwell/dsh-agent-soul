@@ -117,13 +117,20 @@ function serveWebFile(res, name, head) {
 }
 
 /**
+ * @param {object} o
+ * @param {boolean|(() => boolean)} [o.tokenOk]  这个请求带没带对令牌（server.mjs 传 auth.ok 的结果）。
+ *   ★ 只读接口照旧不要令牌；它只决定 client=native 的连接 / 轮询算不算「原生端在线」。没传 = 不算。
  * @returns {Promise<boolean>} 总是 true（命中了提示音的路径就由这里负责回包）
  */
-export async function handleNotifyHttp(req, res, url, { config, service } = {}) {
+export async function handleNotifyHttp(req, res, url, { config, service, tokenOk = false } = {}) {
   const p = url.pathname;
   const m = String(req.method || 'GET').toUpperCase();
   const head = m === 'HEAD';
   const read = m === 'GET' || head;
+  const verifiedNative = (client) => {
+    if (client !== 'native') return false;
+    try { return (typeof tokenOk === 'function' ? tokenOk() : tokenOk) === true; } catch { return false; }
+  };
   try {
     if (Object.prototype.hasOwnProperty.call(WEB_FILES, p)) {
       if (!read) return methodNotAllowed(res, 'GET, HEAD');
@@ -192,7 +199,7 @@ export async function handleNotifyHttp(req, res, url, { config, service } = {}) 
         res.end();
         return true;
       }
-      if (!svc.stream(req, res, { client, after })) {
+      if (!svc.stream(req, res, { client, after, verified: verifiedNative(client) })) {
         return sendJson(res, 503, { ok: false, code: 'TOO_MANY_CLIENTS', error: '事件流的连接数满了，稍后再试（或改用 /api/notify/recent 轮询）' });
       }
       return true;
@@ -204,7 +211,7 @@ export async function handleNotifyHttp(req, res, url, { config, service } = {}) 
       if (after === undefined) return sendJson(res, 400, { ok: false, code: 'BAD_AFTER', error: 'after 要是非负整数' });
       const client = url.searchParams.get('client');
       if (client !== null && client !== 'web' && client !== 'native') return sendJson(res, 400, { ok: false, code: 'BAD_CLIENT', error: 'client 只能是 web 或 native' });
-      return sendJson(res, 200, svc.recent({ after, client }), head);
+      return sendJson(res, 200, svc.recent({ after, client, verified: verifiedNative(client) }), head);
     }
 
     if (a === 'test' && b === undefined) {

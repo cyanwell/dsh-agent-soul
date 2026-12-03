@@ -121,11 +121,18 @@ export function openSse(port, p, { headers = {} } = {}) {
   });
 }
 
+/** 只挂提示音路由的小服务器认的令牌（模仿 server.mjs 传进来的 auth.ok）。 */
+export const NOTIFY_TEST_TOKEN = 'notify-test-token-0123456789';
+export const NATIVE_HEADERS = Object.freeze({ 'X-Soul-Token': NOTIFY_TEST_TOKEN });
+
 /** 起一个只挂提示音路由的小服务器（不经过内核的鉴权层，专测提示音自己的行为）。 */
 export async function startNotifyOnlyServer(service) {
   const { handleNotifyHttp } = await import('../src/notify/http.mjs');
   const server = http.createServer((req, res) => {
-    handleNotifyHttp(req, res, new URL(req.url, 'http://127.0.0.1'), { service });
+    handleNotifyHttp(req, res, new URL(req.url, 'http://127.0.0.1'), {
+      service,
+      tokenOk: () => req.headers['x-soul-token'] === NOTIFY_TEST_TOKEN,
+    });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return {
