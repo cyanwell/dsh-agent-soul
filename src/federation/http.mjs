@@ -130,7 +130,9 @@ export async function handleFederationApi(req, res, pathname, { mesh, auth = nul
   }
 
   if (method === 'GET' && p === '/api/federation/messages') {
-    const limit = Number(url.searchParams.get('limit')) || 50;
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = (rawLimit === null || rawLimit === undefined || String(rawLimit).trim() === '') ? NaN : Number(rawLimit);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.max(1, Math.floor(parsedLimit)) : 50;
     const peer = url.searchParams.get('peer') || null;
     const kind = url.searchParams.get('kind') || null;
     const correlationId = url.searchParams.get('correlationId') || null;
@@ -146,7 +148,9 @@ export async function handleFederationApi(req, res, pathname, { mesh, auth = nul
       return true;
     }
     const unreadOnly = parseBoolParam(url.searchParams.get('unreadOnly'), true);
-    const limit = Number(url.searchParams.get('limit')) || 20;
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = (rawLimit === null || rawLimit === undefined || String(rawLimit).trim() === '') ? NaN : Number(rawLimit);
+    const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.max(1, Math.floor(parsedLimit)) : 20;
     const kind = url.searchParams.get('kind') || null;
     const includeWsDelivered = parseBoolParam(url.searchParams.get('includeWsDelivered'), false);
     // GET 严格只读：不自动 markRead，不写磁盘

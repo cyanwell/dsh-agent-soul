@@ -111,6 +111,7 @@ import { createBuiltinPluginDescriptors } from './plugins/index.mjs';
 import { registerCoderTools } from './harness/coder-tools.mjs';
 import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
 import { createHarnessRuntime } from './harness/session-runtime.mjs';
+import { registerSoulToolsBridge } from './harness/soul-tools-bridge.mjs';
 import { isHarnessPath, handleHarnessApi } from './harness/http.mjs';
 import { createDshHarnessPlugin } from './plugins/dsh-harness-plugin.mjs';
 import { createPeerWatchdogPlugin } from './plugins/peer-watchdog-plugin.mjs';
@@ -1223,7 +1224,18 @@ try {
             try { return fs.existsSync(f) && fs.statSync(f).size > 0 && !isJsonlRetired(f); } catch { return false; }
           });
           if (!hasPendingLegacy && ledgerService.stats().total === 0) {
-            await ledgerService.ensureFirstInstallSeed({ version: APP_VERSION }).catch(() => {});
+            try {
+              const seedRes = await ledgerService.ensureFirstInstallSeed({ version: APP_VERSION });
+              if (seedRes && seedRes.ok === false) {
+                console.warn('  [墨/SQLite] 首装种子写入未完成（不阻塞启动）：' + String(seedRes.code || seedRes.error || 'UNKNOWN').slice(0, 120));
+              }
+            } catch (seedErr) {
+              const safeSeedErr = String((seedErr && seedErr.message) || seedErr || 'unknown error')
+                .replace(/[A-Za-z]:\\[^\s"',;)]+/g, '<path>')
+                .replace(/\/(?:Users|home)\/[^\s"',;)]+/g, '<path>')
+                .slice(0, 140);
+              console.warn('  [墨/SQLite] 首装种子初始化失败（不阻塞启动）：' + safeSeedErr);
+            }
           }
         }
       }
@@ -1259,6 +1271,22 @@ loop.__hmmObserver = async ({ sessionId, text }) => {
     try { if (metaSt) metaSt.close(); } catch {}
   }
 };
+
+// ★ v1.5.0：内置完全体 Harness 工具桥接（42 个 soul_*/qq_* 工具 + 4 个 harness_* 编排工具 + 热重载插件动态工具）
+let soulToolsBridge = null;
+if (!(config.harness && config.harness.bridgeSoulTools === false)) {
+  try {
+    soulToolsBridge = registerSoulToolsBridge(tools, {
+      pluginHost,
+      harnessRuntime,
+      readonly: isSafeReadonlyOrManaged,
+      log: (m) => { if (!config.quiet) console.log('  [灵魂桥接] ' + m); },
+    });
+    globalThis.__soulToolsBridge = soulToolsBridge;
+  } catch (e) {
+    console.log('  [灵魂桥接] 初始化跳过（不影响核心服务）：' + String((e && e.message) || e).slice(0, 160));
+  }
+}
 
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
@@ -2022,6 +2050,7 @@ async function shutdown(reason) {
   try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
   try { await pluginHost.disposeAll(); } catch {}
   try { await mcpClientHub.disposeAll(); } catch {}
+  try { if (soulToolsBridge) soulToolsBridge.dispose(); } catch {}
   try { harnessRuntime.dispose('shutdown'); } catch {}
   try { disposeCoderTools(); } catch {}
   try { if (dshTurbo && dshTurbo.isAvailable()) await dshTurbo.stopProxy(1200); } catch {}

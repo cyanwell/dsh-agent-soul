@@ -298,6 +298,101 @@
     font-size: 12.5px;
     white-space: pre-wrap;
   }
+  .msg-row.notice { align-items: flex-start; }
+  .notice-card {
+    max-width: min(92%, 760px);
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: 12px;
+    border: 1px solid rgba(138, 196, 255, 0.28);
+    background: linear-gradient(135deg, rgba(18, 26, 44, 0.86), rgba(24, 22, 46, 0.82));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    color: var(--text-primary, #eef3ff);
+  }
+  .notice-card.warn {
+    border-color: rgba(245, 185, 113, 0.42);
+    background: rgba(245, 185, 113, 0.09);
+    color: #fde68a;
+  }
+  .notice-card.steer {
+    border-color: rgba(167, 139, 250, 0.38);
+    background: rgba(167, 139, 250, 0.09);
+    color: #ddd6fe;
+  }
+  .notice-card-body {
+    flex: 1;
+    min-width: 200px;
+    line-height: 1.55;
+  }
+  .step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-variant-numeric: tabular-nums;
+    border: 1px solid rgba(138, 196, 255, 0.36);
+    background: rgba(138, 196, 255, 0.12);
+    color: #bfe0ff;
+  }
+  .step-pill.warn {
+    border-color: rgba(245, 185, 113, 0.48);
+    background: rgba(245, 185, 113, 0.14);
+    color: #fde68a;
+  }
+  .composer-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .step-cap-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 4px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+  }
+  .step-cap-label {
+    font-size: 10.5px;
+    color: var(--text-muted, #8693ad);
+    padding: 0 5px 0 3px;
+  }
+  .step-cap-group button {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary, #b2bfd6);
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    padding: 2px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all .16s ease;
+  }
+  .step-cap-group button:hover {
+    color: var(--text-primary, #eef3ff);
+    background: rgba(138, 196, 255, 0.08);
+  }
+  .step-cap-group button.active {
+    color: var(--text-primary, #ffffff);
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.2), rgba(167, 139, 250, 0.16));
+  }
+  .as-btn-steer {
+    background: linear-gradient(135deg, rgba(167, 139, 250, 0.28), rgba(138, 196, 255, 0.24)) !important;
+    border-color: rgba(167, 139, 250, 0.55) !important;
+    color: #f3e8ff !important;
+  }
   .stream-cursor {
     display: inline-block;
     width: 7px;
@@ -708,6 +803,7 @@
         <div class="stage-meta" id="stageMeta">
           <span id="stageSid">尚未选择会话</span>
           <span id="stageEngine"></span>
+          <span class="step-pill" id="stepPill" style="display:none"></span>
         </div>
       </div>
       <div class="stage-actions">
@@ -724,11 +820,19 @@
       <div class="composer-box">
         <div class="composer-row">
           <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
-          <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:84px">发送</button>
-          <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none">中断</button>
+          <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
+          <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none;min-width:86px">⏹ 停止</button>
         </div>
         <div class="composer-foot">
-          <span id="composerHint">模型状态检测中…</span>
+          <div class="composer-left">
+            <div class="step-cap-group" id="stepCapGroup" title="单回合最大步数上限（自动保存到本地）">
+              <span class="step-cap-label">步数</span>
+              <button type="button" data-max-steps="120" class="active">120 步</button>
+              <button type="button" data-max-steps="300">300 步</button>
+              <button type="button" data-max-steps="0">∞ 无限</button>
+            </div>
+            <span id="composerHint">模型状态检测中…</span>
+          </div>
           <span id="composerState">SSE /api/turn · 实时流式</span>
         </div>
       </div>
@@ -834,6 +938,17 @@ initShell({
 
 const $ = (id) => document.getElementById(id);
 
+const MAX_STEPS_STORAGE_KEY = 'agentsoul.chat.maxSteps';
+function loadSavedMaxSteps() {
+  try {
+    const raw = localStorage.getItem(MAX_STEPS_STORAGE_KEY);
+    if (raw === null || raw === '') return 120;
+    const n = Number(raw);
+    if (n === 0 || n === 120 || n === 300) return n;
+  } catch {}
+  return 120;
+}
+
 const S = {
   sid: null,
   health: null,
@@ -845,10 +960,77 @@ const S = {
   searchMeta: null,
   busy: false,
   abortCtrl: null,
+  stopFallbackTimer: null,
+  maxSteps: loadSavedMaxSteps(),
+  curStep: 0,
+  curMaxSteps: 120,
   traces: [],
   modalCopyText: '',
   windowTokens: 131072,
 };
+
+function renderStepCapSelection() {
+  const grp = $('stepCapGroup');
+  if (!grp) return;
+  grp.querySelectorAll('button[data-max-steps]').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.maxSteps) === S.maxSteps);
+  });
+}
+
+function setMaxStepsPreference(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return;
+  S.maxSteps = Math.floor(n);
+  try { localStorage.setItem(MAX_STEPS_STORAGE_KEY, String(S.maxSteps)); } catch {}
+  renderStepCapSelection();
+  toast(S.maxSteps === 0 ? '已切换为 ∞ 无限续航模式（防失控安全兜底 500 步）' : ('单回合步数上限已设为 ' + S.maxSteps + ' 步'), 'ok');
+}
+
+function updateStepPill(step, maxSteps, warn = false) {
+  const pill = $('stepPill');
+  if (!pill) return;
+  if (!step || step <= 0) {
+    pill.style.display = 'none';
+    pill.classList.remove('warn');
+    return;
+  }
+  S.curStep = Number(step);
+  S.curMaxSteps = maxSteps !== undefined && maxSteps !== null ? Number(maxSteps) : S.maxSteps;
+  const capLabel = S.curMaxSteps === 0 ? '∞' : String(S.curMaxSteps);
+  pill.textContent = '步 ' + S.curStep + ' / ' + capLabel;
+  pill.style.display = '';
+  pill.classList.toggle('warn', Boolean(warn));
+  if (S.busy) {
+    $('composerState').textContent = '运行中 · 步 ' + S.curStep + ' / ' + capLabel + ' · 可插话纠偏';
+  }
+}
+
+function setRunningUi(running) {
+  S.busy = running;
+  const sendBtn = $('btnSend');
+  const abortBtn = $('btnAbort');
+  const inp = $('inp');
+  if (running) {
+    sendBtn.disabled = false;
+    sendBtn.textContent = '⚡ 插话';
+    sendBtn.classList.add('as-btn-steer');
+    sendBtn.title = '向运行中回合实时注入纠偏指令（Steer），下一步生效';
+    abortBtn.style.display = '';
+    abortBtn.disabled = false;
+    inp.placeholder = '运行中可随时插话纠偏…（Enter 实时注入 Steer，下一步生效）';
+    $('composerState').textContent = 'SSE 流式接收中…';
+  } else {
+    sendBtn.disabled = false;
+    sendBtn.textContent = '发送';
+    sendBtn.classList.remove('as-btn-steer');
+    sendBtn.title = '发送消息';
+    abortBtn.style.display = 'none';
+    abortBtn.disabled = false;
+    inp.placeholder = '输入消息…（Enter 发送，Shift+Enter 换行）';
+    $('composerState').textContent = 'SSE /api/turn · 实时流式';
+    updateStepPill(0, S.maxSteps, false);
+  }
+}
 
 function authHeaders(extra = {}) {
   const h = { ...extra };
@@ -1230,6 +1412,44 @@ function appendErrMsg(msg) {
   scrollMsgsBottom();
 }
 
+function appendNoticeCard(text, variant = '', actionBtn = null) {
+  const row = document.createElement('div');
+  row.className = 'msg-row notice';
+  const card = document.createElement('div');
+  card.className = 'notice-card' + (variant ? ' ' + variant : '');
+  const body = document.createElement('div');
+  body.className = 'notice-card-body';
+  body.textContent = String(text || '');
+  card.appendChild(body);
+  if (actionBtn) card.appendChild(actionBtn);
+  row.appendChild(card);
+  $('msgsView').appendChild(row);
+  scrollMsgsBottom();
+  return row;
+}
+
+function appendContinueCard(ev) {
+  const step = Number((ev && ev.step) || S.curStep || 0);
+  const maxSteps = ev && ev.maxSteps !== undefined ? Number(ev.maxSteps) : S.maxSteps;
+  const msg = (ev && ev.message) || (maxSteps === 0
+    ? ('无限续航已触及单回合安全兜底（' + step + ' 步），可一键继续续航。')
+    : ('当前回合已完成 ' + step + ' / ' + maxSteps + ' 步，阶段成果已保存，可一键无缝续跑。'));
+  const isUnlimited = S.maxSteps === 0;
+  const nextBudget = isUnlimited ? 0 : 80;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'as-btn as-btn-primary';
+  btn.style.cssText = 'padding:6px 13px;font-size:12px;flex:none';
+  btn.textContent = isUnlimited ? '▶ 继续续航 (∞)' : '▶ 继续执行 (+80 步)';
+  btn.addEventListener('click', () => {
+    if (S.busy) return;
+    btn.disabled = true;
+    btn.textContent = '已续跑 ✓';
+    runTurnStream({ continueTurn: true, overrideMaxSteps: nextBudget });
+  });
+  return appendNoticeCard(msg, '', btn);
+}
+
 async function openSession(id) {
   if (!id) return;
   S.sid = id;
@@ -1274,6 +1494,12 @@ async function openSession(id) {
       } else if (f.type === 'error') {
         appendErrMsg(f.message || '回合错误');
         S.traces.push({ kind: 'err', name: '错误', text: f.message || '', when: stamp(f) });
+      } else if (f.type === 'event' && f.kind === 'step-limit') {
+        appendContinueCard({ step: f.step, maxSteps: f.maxSteps, message: f.message });
+      } else if (f.type === 'event' && f.kind === 'loop-repeat-break') {
+        appendNoticeCard(f.reason || '智能死循环守卫已安全熔断', 'warn');
+      } else if (f.type === 'event' && (f.kind === 'turn-aborted' || f.kind === 'harness-abort')) {
+        appendNoticeCard('⏹ 回合已优雅停止（' + String(f.reason || 'aborted') + '）', 'warn');
       }
     }
     renderTraces();
@@ -1298,38 +1524,79 @@ async function createNewSession() {
   return null;
 }
 
-/* ── SSE /api/turn 流式发送 ── */
-async function sendMessage() {
+/* ── SSE /api/turn 流式发送 + 插话纠偏 Steer + 一键续跑 ── */
+async function sendSteer(text) {
+  const content = String(text || '').trim();
+  if (!content || !S.sid) return;
+  $('inp').value = '';
+  growInput();
+  try {
+    const r = await apiPost('/api/harness/steer', { sessionId: S.sid, text: content });
+    if (!r || r.ok === false) throw new Error((r && r.error) || '纠偏注入失败');
+    appendNoticeCard('⚡ 已发送实时纠偏（Steer，下一步生效）：' + content, 'steer');
+    pushTrace('tool', 'steer', content);
+    toast('纠偏指令已注入，将在下一步生效', 'ok');
+  } catch (e) {
+    toast('插话纠偏失败：' + ((e && e.message) || e), 'bad');
+  }
+}
+
+async function stopActiveTurn() {
+  if (!S.busy) return;
+  $('btnAbort').disabled = true;
+  $('composerState').textContent = '正在优雅停止当前回合…';
+  if (S.sid) {
+    apiPost('/api/harness/abort', { sessionId: S.sid, reason: 'user_clicked_stop' }).catch(() => null);
+  }
+  if (S.stopFallbackTimer) clearTimeout(S.stopFallbackTimer);
+  S.stopFallbackTimer = setTimeout(() => {
+    if (S.busy && S.abortCtrl) S.abortCtrl.abort();
+  }, 2500);
+}
+
+async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps = null } = {}) {
   if (S.busy) return;
-  const text = $('inp').value.trim();
-  if (!text) return;
+  const cleanText = String(text || '').trim();
+  if (!continueTurn && !cleanText) return;
 
   if (!S.sid) {
     const created = await createNewSession();
     if (!created) return;
   }
 
-  $('inp').value = '';
-  growInput();
-  S.busy = true;
-  $('btnSend').disabled = true;
-  $('btnAbort').style.display = '';
-  $('composerState').textContent = 'SSE 流式接收中…';
+  const effectiveMaxSteps = overrideMaxSteps !== null && overrideMaxSteps !== undefined
+    ? Number(overrideMaxSteps)
+    : S.maxSteps;
+
+  setRunningUi(true);
+  updateStepPill(1, effectiveMaxSteps, false);
 
   const empty = $('msgsView').querySelector('.as-empty');
   if (empty) empty.remove();
 
-  appendUserMsg(text, new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-  const ai = appendAiMsg({ streaming: true, ts: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
+  const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  if (cleanText) {
+    appendUserMsg(cleanText, nowStr);
+  } else if (continueTurn) {
+    appendNoticeCard('▶ 正在无缝续跑当前任务（预算 ' + (effectiveMaxSteps === 0 ? '∞ 无限' : (effectiveMaxSteps + ' 步')) + '）…', 'steer');
+  }
+  const ai = appendAiMsg({ streaming: true, ts: nowStr });
 
   const ctrl = new AbortController();
   S.abortCtrl = ctrl;
+  let abortedByServer = false;
 
   try {
+    const payload = {
+      sessionId: S.sid,
+      maxSteps: effectiveMaxSteps,
+      ...(cleanText ? { text: cleanText } : {}),
+      ...(continueTurn ? { continueTurn: true } : {}),
+    };
     const resp = await fetch('/api/turn', {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ sessionId: S.sid, text }),
+      body: JSON.stringify(payload),
       signal: ctrl.signal,
     });
     if (!resp.ok) {
@@ -1352,18 +1619,38 @@ async function sendMessage() {
         for (const l of lines) {
           let o;
           try { o = JSON.parse(l.slice(6)); } catch { continue; }
-          if (o.kind === 'delta' && o.type === 'text') {
+          if (o.kind === 'step') {
+            updateStepPill(o.step, o.maxSteps, false);
+          } else if (o.kind === 'step_warning') {
+            updateStepPill(o.step || S.curStep, o.maxSteps, true);
+            pushTrace('tool', '步数提醒', o.message || '接近步数上限');
+          } else if (o.kind === 'steer_applied') {
+            const txts = Array.isArray(o.texts) ? o.texts.join('；') : '';
+            appendNoticeCard('✓ 实时纠偏已在第 ' + (o.step || S.curStep || '?') + ' 步生效' + (txts ? '：' + txts : ''), 'steer');
+            pushTrace('res', 'steer_applied', txts || ('count=' + (o.count || 1)));
+          } else if (o.kind === 'delta' && o.type === 'text') {
             ai.addText(o.delta || '');
           } else if (o.kind === 'delta' && o.type === 'reasoning') {
             ai.addReasoning(o.delta || '');
           } else if (o.kind === 'text') {
             ai.setText(o.text || '');
           } else if (o.kind === 'tool') {
-            appendToolCard('tool_call', o.name || 'tool', JSON.stringify(o.args || {}, null, 2));
-            pushTrace('tool', o.name, JSON.stringify(o.args || {}));
+            const label = (o.name || 'tool') + (o.parallel ? ' · 并行' : '');
+            appendToolCard('tool_call', label, JSON.stringify(o.args || {}, null, 2));
+            pushTrace('tool', label, JSON.stringify(o.args || {}));
           } else if (o.kind === 'tool_result') {
-            appendToolCard('tool_result', o.name || '返回', o.content || '');
-            pushTrace('res', o.name || '返回', String(o.content || '').slice(0, 180));
+            const label = (o.name || '返回') + (o.parallel ? ' · 并行' : '');
+            appendToolCard('tool_result', label, o.content || '');
+            pushTrace('res', label, String(o.content || '').slice(0, 180));
+          } else if (o.kind === 'step_limit') {
+            appendContinueCard(o);
+            pushTrace('tool', 'step_limit', o.message || '到达步数上限，可一键续跑');
+          } else if (o.kind === 'loop_guard') {
+            appendNoticeCard('🛡 ' + (o.message || '智能死循环守卫已安全熔断'), 'warn');
+            pushTrace('err', 'loop_guard', o.message || '');
+          } else if (o.kind === 'aborted') {
+            abortedByServer = true;
+            pushTrace('err', 'aborted', o.reason || '已停止');
           } else if (o.kind === 'error') {
             appendErrMsg(o.message || '回合出错');
             pushTrace('err', '错误', o.message || '');
@@ -1371,25 +1658,39 @@ async function sendMessage() {
         }
       }
     }
-    ai.finish();
+    ai.finish(abortedByServer ? '⏹ 回合已按指令优雅停止。' : '');
+    if (abortedByServer) toast('回合已优雅停止', 'warn');
   } catch (e) {
     if (e && e.name === 'AbortError') {
-      ai.finish('已由用户中断本次流式接收（后端已落盘帧将在刷新后同步）。');
-      toast('已中断当前流式接收', 'warn');
+      ai.finish('⏹ 已中断本次流式接收（后端已落盘帧将在刷新后同步）。');
+      toast('已停止当前回合', 'warn');
     } else {
       ai.finish();
       appendErrMsg((e && e.message) || String(e));
       toast('发送失败：' + ((e && e.message) || e), 'bad');
     }
   } finally {
-    S.busy = false;
+    if (S.stopFallbackTimer) {
+      clearTimeout(S.stopFallbackTimer);
+      S.stopFallbackTimer = null;
+    }
     S.abortCtrl = null;
-    $('btnSend').disabled = false;
-    $('btnAbort').style.display = 'none';
-    $('composerState').textContent = 'SSE /api/turn · 实时流式';
+    setRunningUi(false);
     loadSessions();
     loadVitals();
   }
+}
+
+async function sendMessage() {
+  const text = $('inp').value.trim();
+  if (!text) return;
+  if (S.busy) {
+    await sendSteer(text);
+    return;
+  }
+  $('inp').value = '';
+  growInput();
+  await runTurnStream({ text, continueTurn: false });
 }
 
 /* ── 右栏：健康 / 体征（修正 % 单位 bug + 分口径标注）/ 待答 ── */
@@ -1409,7 +1710,11 @@ async function loadHealth() {
       $('mReady').innerHTML = '<span class="as-pill bad" style="padding:1px 7px;font-size:10.5px">未配模型</span>';
       $('composerHint').innerHTML = '未配置模型密钥，前往 <a href="/settings" style="color:var(--accent-ice,#8ac4ff)">设置</a> 或 <a href="/setup" style="color:var(--accent-ice,#8ac4ff)">首启向导</a> 接入';
     }
-    $('mTools').textContent = String((h.tools || []).length) + ' 个';
+    const allTools = Array.isArray(h.tools) ? h.tools : [];
+    const soulCount = allTools.filter((n) => n.startsWith('soul_') || n.startsWith('qq_')).length;
+    const harnessCount = allTools.filter((n) => n.startsWith('harness_')).length;
+    $('mTools').textContent = allTools.length + ' 个' + (soulCount ? ('（含灵魂 ' + soulCount + (harnessCount ? ' · 编排 ' + harnessCount : '') + '）') : '');
+    $('mTools').title = allTools.join(', ');
     const kr = h.kernel && h.kernel.ready;
     $('kernelPill').className = 'as-pill ' + (kr ? 'ok' : 'info');
     $('kernelPill').textContent = kr ? 'Rust 内核在线' : 'Node 引擎';
@@ -1531,7 +1836,13 @@ $('inp').addEventListener('keydown', (e) => {
   }
 });
 $('btnSend').addEventListener('click', sendMessage);
-$('btnAbort').addEventListener('click', () => { if (S.abortCtrl) S.abortCtrl.abort(); });
+$('btnAbort').addEventListener('click', stopActiveTurn);
+if ($('stepCapGroup')) {
+  $('stepCapGroup').querySelectorAll('button[data-max-steps]').forEach((btn) => {
+    btn.addEventListener('click', () => setMaxStepsPreference(Number(btn.dataset.maxSteps)));
+  });
+}
+renderStepCapSelection();
 $('btnNew').addEventListener('click', createNewSession);
 $('btnPrompt').addEventListener('click', showPromptPreview);
 $('btnToggleLeft').addEventListener('click', () => $('paneLeft').classList.toggle('open'));

@@ -44,6 +44,14 @@ function readJsonBody(req, maxBytes = 128 * 1024) {
   });
 }
 
+function clampInt(raw, fallback, min, max) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  if (min >= 1 && n <= 0) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
 function enrichRow(r) {
   if (!r || typeof r !== 'object') return r;
   return {
@@ -81,8 +89,7 @@ export async function handleLedgerHttp(req, res, deps = {}) {
       const type = (u.searchParams.get('type') || '').trim() || null;
       const since = (u.searchParams.get('since') || '').trim() || null;
       const q = (u.searchParams.get('q') || '').trim() || null;
-      const rawLimit = Number(u.searchParams.get('limit'));
-      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.floor(rawLimit)) : 60;
+      const limit = clampInt(u.searchParams.get('limit'), 60, 1, 200);
       const rows = svc.list({ type, limit, since, q }).map(enrichRow);
       const stats = svc.stats();
       sendJson(res, 200, {
@@ -114,7 +121,7 @@ export async function handleLedgerHttp(req, res, deps = {}) {
       const rawId = p === '/api/ledger/trace'
         ? u.searchParams.get('rowId')
         : decodeURIComponent(p.slice('/api/ledger/trace/'.length));
-      const rowId = Number(rawId);
+      const rowId = (rawId === null || rawId === undefined || String(rawId).trim() === '') ? NaN : Number(rawId);
       if (!Number.isInteger(rowId) || rowId <= 0) {
         sendJson(res, 400, { ok: false, code: 'INVALID_ROW_ID', message: 'rowId 必须是正整数' });
         return true;

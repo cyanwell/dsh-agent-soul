@@ -92,10 +92,15 @@ function writeSnapshot(name, sources) {
   fs.writeFileSync(p, JSON.stringify({ sources }) + '\n', { flag: 'wx' });
   return p;
 }
+let templateDbPath = null;
 function makeDb(name) {
   const dbPath = path.join(ROOT, name + '.sqlite');
-  const store = openMetaStore({ path: dbPath, mode: 'readwrite' });
-  try { store.migrate(); } finally { store.close(); }
+  if (!templateDbPath) {
+    templateDbPath = path.join(ROOT, '_template-v14.sqlite');
+    const store = openMetaStore({ path: templateDbPath, mode: 'readwrite' });
+    try { store.migrate(); } finally { store.close(); }
+  }
+  fs.copyFileSync(templateDbPath, dbPath);
   return dbPath;
 }
 function withDb(p, fn) { const s = openMetaStore({ path: p, mode: 'readwrite' }); try { return fn(s); } finally { s.close(); } }
@@ -107,15 +112,28 @@ function rowsFor(db, id) {
 }
 function echoRowCount(db, table) { return Number(db.prepare('SELECT COUNT(*) AS n FROM ' + table).get().n); }
 // 「TEMP 外面」的一个现存绝对文件。用途：TEMP_ONLY 判据必须对着真的外部路径断言，
-// 而这个仓库/自检本身可能就放在 TEMP 里（变异证明的副本就是这样）。
+// 而这个仓库/自检本身可能就放在 TEMP 里（变异证明的副本或容器核验环境就是这样）。
 function outsideTempFile() {
-  const root = fs.realpathSync(os.tmpdir()).toLowerCase();
-  const candidates = ['C:/Windows/win.ini', 'C:/Windows/System32/drivers/etc/hosts', 'C:/Windows/System32/notepad.exe'];
+  const root = fs.realpathSync(os.tmpdir());
+  const isInsideTemp = (target) => {
+    const rel = path.relative(root, target);
+    return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+  };
+  const candidates = [
+    'C:/Windows/win.ini',
+    'C:/Windows/System32/drivers/etc/hosts',
+    'C:/Windows/System32/notepad.exe',
+    '/etc/hosts',
+    '/etc/os-release',
+    '/etc/passwd',
+    process.execPath,
+  ];
   for (const c of candidates) {
-    if (!path.isAbsolute(c) || !fs.existsSync(c)) continue;
+    if (!c || !path.isAbsolute(c) || !fs.existsSync(c)) continue;
     let real;
     try { real = fs.realpathSync(c); } catch { continue; }
-    if (!real.toLowerCase().startsWith(root)) return real;
+    try { if (!fs.statSync(real).isFile()) continue; } catch { continue; }
+    if (!isInsideTemp(real)) return real;
   }
   return null;
 }

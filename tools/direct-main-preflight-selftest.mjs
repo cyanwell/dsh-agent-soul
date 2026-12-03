@@ -5,6 +5,48 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDirectMainPreflight } from '../src/util/direct-main-preflight.mjs';
 
+function isWithin(root, target) {
+  const rel = path.relative(root, target);
+  return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+}
+
+function findOutsideTempFile(tempRoot, preferred) {
+  const candidates = [
+    preferred,
+    process.execPath,
+    'C:\\Windows\\win.ini',
+    'C:\\Windows\\System32\\drivers\\etc\\hosts',
+    '/etc/hosts',
+    '/etc/os-release',
+    '/etc/passwd',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      const real = fs.realpathSync(path.resolve(c));
+      if (fs.statSync(real).isFile() && !isWithin(tempRoot, real)) return real;
+    } catch {}
+  }
+  return null;
+}
+
+function findOutsideTempDir(tempRoot, preferred) {
+  const candidates = [
+    preferred,
+    path.dirname(process.execPath),
+    'C:\\Windows',
+    '/etc',
+    '/usr',
+    '/bin',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      const real = fs.realpathSync(path.resolve(c));
+      if (fs.statSync(real).isDirectory() && !isWithin(tempRoot, real)) return real;
+    } catch {}
+  }
+  return null;
+}
+
 async function main() {
   const indexSource = fs.readFileSync(fileURLToPath(new URL('../src/index.mjs', import.meta.url)), 'utf8');
   const coreSource = fs.readFileSync(fileURLToPath(new URL('../src/core-entry.mjs', import.meta.url)), 'utf8');
@@ -73,18 +115,25 @@ async function main() {
     assert.equal(passed.paths.syncSourceRoot, syncSource);
     assert.equal(passed.paths.AGENT_SOUL_PREFLIGHT_CONFIG, configFile);
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PREFLIGHT_CONFIG: path.join(fixture, 'missing-config.json') })).code, 'config-path-missing', 'missing managed config rejected');
-    const outsideConfig = fileURLToPath(new URL('../src/config.mjs', import.meta.url));
+    const outsideConfig = findOutsideTempFile(tempRoot, fileURLToPath(new URL('../src/config.mjs', import.meta.url)));
+    assert.ok(outsideConfig, 'readable file outside TEMP must exist for outside-temp check');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PREFLIGHT_CONFIG: outsideConfig })).code, 'config-path-outside-temp', 'external config rejected');
+    const siblingConfig = path.join(fixture, 'sibling-config.json');
+    fs.writeFileSync(siblingConfig, JSON.stringify({ dataDir: 'data', workspace: '.' }), { flag: 'wx' });
+    assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PREFLIGHT_CONFIG: siblingConfig })).code, 'agent_soul_preflight_config-outside-isolated-root', 'sibling config inside TEMP but outside isolated home rejected');
     const siblingSource = path.join(fixture, 'sibling'); fs.mkdirSync(siblingSource);
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_SYNC_SOURCE_ROOT: siblingSource })).code, 'sync-source-root-outside-isolated-root', 'sync source must stay inside clone home');
     assert.deepEqual(passed.notValidated, ['persona']);
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: path.join(home, '..', 'missing') })).ok, false, 'traversal/nonexistent path rejected');
-    assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: path.resolve(fileURLToPath(new URL('..', import.meta.url))) })).code, 'data-path-outside-temp', 'existing outside-TEMP path rejected');
+    const outsideDir = findOutsideTempDir(tempRoot, path.resolve(fileURLToPath(new URL('..', import.meta.url))));
+    assert.ok(outsideDir, 'readable directory outside TEMP must exist for data-path-outside-temp check');
+    assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: outsideDir })).code, 'data-path-outside-temp', 'existing outside-TEMP path rejected');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_DATA: tempRoot })).code, 'agent_soul_data-outside-isolated-root', 'TEMP root itself cannot replace isolated data');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_MANAGER_MARKER: 'bad' })).code, 'manager-marker-invalid');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_MANAGER_SHELL_PID: '0' })).code, 'manager-parent-mismatch');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_PARENT: String(process.pid + 1) })).code, 'manager-parent-mismatch');
-    const outsideFile = fileURLToPath(new URL('../src/index.mjs', import.meta.url));
+    const outsideFile = findOutsideTempFile(tempRoot, fileURLToPath(new URL('../src/index.mjs', import.meta.url)));
+    assert.ok(outsideFile, 'readable file outside TEMP must exist for self-path-outside-temp check');
     assert.equal((await checkDirectMainPreflight({ ...valid, AGENT_SOUL_SELF: outsideFile })).code, 'self-path-outside-temp');
     console.log('direct-main-preflight-selftest: PASS (legacy, managed TEMP, malformed identity, missing/outside/traversal; static order)');
   } finally {

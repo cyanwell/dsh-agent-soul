@@ -41,8 +41,9 @@ function metaOf (e) {
  */
 export function eventsIngressPayload (runtime, opts = {}) {
   const now = opts.now || (() => Date.now())
-  const rawLimit = Number(opts.limit)
-  const limit = Math.max(1, Math.min(50, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 20))
+  const rawLimitParam = opts.limit
+  const rawLimit = (rawLimitParam === null || rawLimitParam === undefined || String(rawLimitParam).trim() === '') ? NaN : Number(rawLimitParam)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.max(1, Math.min(50, Math.floor(rawLimit))) : 20
 
   if (!runtime) {
     return {

@@ -39,6 +39,15 @@
   "mnemon": {
     "runtimeDir": null
   },
+  "echoLive": {
+    "enabled": false,
+    "intervalSec": 120
+  },
+  "ledger": {
+    "backend": "sqlite",
+    "autoMigrateJsonl": true,
+    "readonly": false
+  },
   "chat": {
     "enabled": false,
     "port": 8898,

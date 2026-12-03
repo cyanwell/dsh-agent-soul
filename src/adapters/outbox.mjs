@@ -719,8 +719,8 @@ export function createOutbox (opts = {}) {
 
   /** 给 /api/outbox 的形状。★ 只读视图：脱敏预览 + 计数，正文请回网关日志看。 */
   function view (limit) {
-    const raw = Number(limit)
-    const n = Number.isFinite(raw) && raw > 0 ? Math.min(50, Math.floor(raw)) : DEFAULT_RECENT
+    const raw = (limit === null || limit === undefined || String(limit).trim() === '') ? NaN : Number(limit)
+    const n = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.min(50, Math.floor(raw))) : DEFAULT_RECENT
     let host = ''
     try { host = new URL(baseUrl).host } catch { host = '' }
     return {

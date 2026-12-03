@@ -1,13 +1,24 @@
 use crate::config::{
     discover_assets, discover_cjk_font_paths, validate_target_url, LaunchConfig, APP_VERSION,
 };
+use crate::galaxy::GalaxyDimension;
 use crate::live2d::{HotspotZone, Live2DAction, Live2DState};
 use crate::models::{
     DualCoreStatusResponse, FederationPeersResponse, HarnessesResponse, HealthResponse,
     HostLinkState, PluginsViewResponse, SearchResponse, StatusResponse,
 };
-use crate::theme::{build_cjk_font_definitions, build_dark_visuals, palette};
-use egui::pos2;
+use crate::panels::PANEL_UI_LABELS;
+use crate::theme::{
+    build_cjk_font_definitions, build_dark_visuals, glass_card_frame, metric_tile, palette,
+    status_pill,
+};
+use crate::ui_kit::{
+    action_pill_button, check_text_no_tofu_symbols, glass_card, layer_dock_pill, nav_pill_button,
+    paint_glass_panel, paint_icon, paint_metric_ring, paint_sparkline, status_beacon,
+    toggle_pill_switch, IconKind,
+};
+use crate::{WorkspaceTab, CHROME_UI_LABELS};
+use egui::{pos2, vec2, Color32, RawInput, Rect};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -33,6 +44,62 @@ pub struct CheckEntry {
     pub name: &'static str,
     pub ok: bool,
     pub detail: String,
+}
+
+/// 感知亮度估算 (Rec.709, 0.0..=255.0)
+pub fn perceived_luma(c: Color32) -> f32 {
+    0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32
+}
+
+/// 无头验证全部 19 种矢量图标与核心玻璃组件可安全渲染并产出有效绘制图元。
+pub fn verify_headless_ui_kit_render() -> usize {
+    let ctx = egui::Context::default();
+    let mut toggle_val = true;
+    let output = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let p = ui.painter();
+            for (idx, kind) in IconKind::ALL.into_iter().enumerate() {
+                let c = pos2(24.0 + (idx % 10) as f32 * 24.0, 24.0 + (idx / 10) as f32 * 24.0);
+                paint_icon(p, c, 16.0, kind, palette::NEON_CYAN, 1.25);
+            }
+            paint_glass_panel(
+                p,
+                Rect::from_min_size(pos2(16.0, 80.0), vec2(220.0, 96.0)),
+                14.0,
+                palette::BG_GLASS_STRONG,
+                palette::ICE_BLUE,
+                true,
+            );
+            paint_metric_ring(
+                p,
+                pos2(60.0, 128.0),
+                28.0,
+                0.86,
+                palette::NEON_CYAN,
+                4.5,
+                "健康度",
+                "86%",
+            );
+            paint_sparkline(
+                p,
+                Rect::from_min_size(pos2(104.0, 108.0), vec2(118.0, 38.0)),
+                &[12.0, 15.0, 11.0, 18.0, 14.0, 10.0],
+                palette::ICE_BLUE,
+            );
+            glass_card(ui, Some(palette::VIOLET), |ui| {
+                let _ = nav_pill_button(ui, IconKind::Galaxy, "星系观测", true, palette::NEON_CYAN, 1.0);
+                let _ = action_pill_button(ui, Some(IconKind::RefreshSync), "同步遥测", palette::ICE_BLUE, true, 1.0);
+                status_beacon(ui, "Core :7310 · 12ms", palette::NEON_CYAN, true, 1.0);
+                let _ = layer_dock_pill(ui, "0 核球总览", palette::NEON_CYAN, true, palette::NEON_CYAN, 1.0);
+                let _ = toggle_pill_switch(ui, &mut toggle_val, "关窗停 Core", palette::NEON_CYAN);
+            });
+            glass_card_frame(Some(palette::ICE_BLUE)).show(ui, |ui| {
+                status_pill(ui, HostLinkState::Connected.label_zh(), palette::NEON_CYAN);
+                metric_tile(ui, "体征自检", "100%", "暗玻璃基准校验", palette::ICE_BLUE);
+            });
+        });
+    });
+    output.shapes.len()
 }
 
 /// 无头全套运行时自检（供 `--self-check` 与自动化 QA 验收使用，不弹出窗口，绝不泄露用户目录）。
@@ -131,7 +198,10 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let host_ok = HostLinkState::classify(true, true) == HostLinkState::Connected
         && HostLinkState::classify(false, true) == HostLinkState::InstalledOnly
         && HostLinkState::classify(false, false) == HostLinkState::NotInstalled
-        && HostLinkState::classify(false, true) != HostLinkState::Connected;
+        && HostLinkState::classify(false, true) != HostLinkState::Connected
+        && check_text_no_tofu_symbols(HostLinkState::Connected.label_zh())
+        && check_text_no_tofu_symbols(HostLinkState::InstalledOnly.label_zh())
+        && check_text_no_tofu_symbols(HostLinkState::NotInstalled.label_zh());
     checks.push(CheckEntry {
         name: "host_connected_vs_installed",
         ok: host_ok,
@@ -148,6 +218,43 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             assets.loaded_pose_count(),
             assets.nebula_bg.is_some(),
             assets.workshop_bg.is_some()
+        ),
+    });
+
+    // 8. 零豆腐块矢量图标库与深空暗色控件审计
+    let shapes_drawn = verify_headless_ui_kit_render();
+    let labels_clean = WorkspaceTab::ALL
+        .iter()
+        .all(|t| check_text_no_tofu_symbols(t.label_zh()))
+        && CHROME_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && GalaxyDimension::ALL
+            .iter()
+            .all(|d| check_text_no_tofu_symbols(d.short_zh()));
+    let dark_widgets_ok = [
+        visuals.widgets.noninteractive.bg_fill,
+        visuals.widgets.inactive.bg_fill,
+        visuals.widgets.inactive.weak_bg_fill,
+        visuals.widgets.hovered.bg_fill,
+        visuals.widgets.active.bg_fill,
+        visuals.widgets.open.bg_fill,
+        visuals.widgets.open.weak_bg_fill,
+    ]
+    .iter()
+    .all(|&c| perceived_luma(c) < 95.0);
+    checks.push(CheckEntry {
+        name: "ui_kit_no_tofu_and_dark_widgets",
+        ok: shapes_drawn > 0 && labels_clean && dark_widgets_ok,
+        detail: format!(
+            "icons={} shapes={} labels_clean={} dark_widgets={}",
+            IconKind::ALL.len(),
+            shapes_drawn,
+            labels_clean,
+            dark_widgets_ok
         ),
     });
 
@@ -409,5 +516,327 @@ mod tests {
         assert!(report.ok, "self-check 应全部通过: {:?}", report.checks);
         let serialized = serde_json::to_string(&report).unwrap();
         assert!(serialized.contains("\"ok\":true"));
+    }
+
+    #[test]
+    fn test_13_ui_kit_icons_and_no_tofu_labels() {
+        // 1. 全部 19 种矢量图标与核心玻璃组件可无头渲染，无 panic 且产出图元
+        assert_eq!(IconKind::ALL.len(), 19);
+        let shapes = verify_headless_ui_kit_render();
+        assert!(shapes > 0, "无头渲染 19 种矢量图标与玻璃组件应生成有效图元");
+
+        // 2. 易乱码 Unicode / Emoji 必须全部被拦截
+        for bad in [
+            "✦ AgentSoul",
+            "⌕ ECHO 检索",
+            "🛡 Harness / 双核",
+            "🦋 灵境 Live2D",
+            "🌌 星系视图",
+            "↻ 同步实时遥测",
+            "⇄ 切换",
+            "♥ 体征与宿主",
+            "⚡ 插件工坊",
+            "✧ 装饰",
+            "🔍 搜索",
+            "📸 快照",
+        ] {
+            assert!(
+                !check_text_no_tofu_symbols(bad),
+                "应拦截易乱码豆腐块文本: {bad}"
+            );
+        }
+
+        // 3. 主导航、Chrome 按钮、底部六层胶囊文本必须 100% 洁净无豆腐块风险
+        for tab in WorkspaceTab::ALL {
+            assert!(
+                check_text_no_tofu_symbols(tab.label_zh()),
+                "工作台导航标签含高风险符号: {}",
+                tab.label_zh()
+            );
+        }
+        for label in CHROME_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "Chrome 文案含高风险符号: {label}"
+            );
+        }
+        for dim in GalaxyDimension::ALL {
+            assert!(
+                check_text_no_tofu_symbols(dim.short_zh()),
+                "六层胶囊标签含高风险符号: {}",
+                dim.short_zh()
+            );
+        }
+    }
+
+    #[test]
+    fn test_14_glass_theme_no_white_widgets() {
+        let v = build_dark_visuals();
+        assert!(v.dark_mode);
+
+        let dark_surfaces: [(&str, Color32); 15] = [
+            ("panel_fill", v.panel_fill),
+            ("window_fill", v.window_fill),
+            ("faint_bg_color", v.faint_bg_color),
+            ("extreme_bg_color", v.extreme_bg_color),
+            ("code_bg_color", v.code_bg_color),
+            ("selection.bg_fill", v.selection.bg_fill),
+            ("noninteractive.bg_fill", v.widgets.noninteractive.bg_fill),
+            ("noninteractive.weak_bg_fill", v.widgets.noninteractive.weak_bg_fill),
+            ("inactive.bg_fill", v.widgets.inactive.bg_fill),
+            ("inactive.weak_bg_fill", v.widgets.inactive.weak_bg_fill),
+            ("hovered.bg_fill", v.widgets.hovered.bg_fill),
+            ("hovered.weak_bg_fill", v.widgets.hovered.weak_bg_fill),
+            ("active.bg_fill", v.widgets.active.bg_fill),
+            ("open.bg_fill", v.widgets.open.bg_fill),
+            ("open.weak_bg_fill", v.widgets.open.weak_bg_fill),
+        ];
+
+        for (name, col) in dark_surfaces {
+            let luma = perceived_luma(col);
+            assert!(
+                luma < 95.0,
+                "控件底色 {name} ({col:?}) 亮度 {luma:.1} 过高，必须处于深空暗色域，禁止白底/亮灰控件"
+            );
+        }
+
+        let primary_text = v.override_text_color.expect("应设置高对比主文本色");
+        assert!(
+            perceived_luma(primary_text) > 200.0,
+            "深空暗玻璃下主文字色亮度应高于 200"
+        );
+    }
+
+    #[test]
+    fn test_15_v150_echo_ledger_hmm_models_deserialize() {
+        use crate::models::{
+            EchoGraphResponse, EchoOpenResponse, EchoSearchResponse, HmmActionResponse,
+            HmmObserveResponse, HmmStateResponse, LedgerAppendResponse, LedgerListResponse,
+            LedgerStatsResponse, LedgerTraceResponse,
+        };
+
+        let echo_search_json = r#"{
+            "ok": true,
+            "engine": "echo-fts",
+            "query": "星系",
+            "surface": "both",
+            "scanPath": "fts5-words+summaries",
+            "workerOffloaded": true,
+            "counts": {"total": 2, "words": 1, "summaries": 1, "candidates": 18, "scanned": 18},
+            "results": [
+                {"surface": "words", "ptr": "log:demo-s1#seq=12", "session": "demo-s1", "seq": 12, "t": "2026-12-03T01:00:00Z", "role": "user", "snippet": "星系观测视角升级", "score": 0.92},
+                {"surface": "summaries", "ptr": "idx:cmp-01", "cmpId": "cmp-01", "t": "2026-12-03T01:05:00Z", "snippet": "摘要记录", "score": 0.85}
+            ],
+            "ms": 34
+        }"#;
+        let es: EchoSearchResponse = serde_json::from_str(echo_search_json).unwrap();
+        assert!(es.ok && es.worker_offloaded == Some(true) && es.results.len() == 2);
+        assert_eq!(es.counts.as_ref().unwrap().words, 1);
+
+        let echo_graph_json = r#"{
+            "ok": true,
+            "engine": "echo-graph",
+            "graphReady": true,
+            "graphNodes": 4820,
+            "results": [
+                {"nodeId": "w:101", "ptr": "log:demo-s1#seq=12", "score": 1.12, "snippet": "图联想片段", "ephemeralWeight": 0.44, "fromSeed": false, "edgeKind": "cooccur"}
+            ],
+            "ms": 48
+        }"#;
+        let eg: EchoGraphResponse = serde_json::from_str(echo_graph_json).unwrap();
+        assert!(eg.ok && eg.graph_ready && eg.graph_nodes == 4820);
+        assert_eq!(eg.results[0].ephemeral_weight, Some(0.44));
+
+        let echo_open_json = r#"{
+            "ok": true,
+            "kind": "word",
+            "ptr": "log:demo-s1#seq=12",
+            "word": {"text": "完整一手原文", "session": "demo-s1", "seq": 12, "t": "2026-12-03T01:00:00Z", "role": "user"},
+            "context": {
+                "before": [{"ptr": "log:demo-s1#seq=11", "seq": 11, "role": "assistant", "snippet": "前一句"}],
+                "after": [{"ptr": "log:demo-s1#seq=13", "seq": 13, "role": "assistant", "snippet": "后一句"}]
+            }
+        }"#;
+        let eo: EchoOpenResponse = serde_json::from_str(echo_open_json).unwrap();
+        assert!(eo.ok && eo.word.as_ref().unwrap().text == "完整一手原文");
+        assert_eq!(eo.context.as_ref().unwrap().before.len(), 1);
+        assert_eq!(eo.context.as_ref().unwrap().after.len(), 1);
+
+        let ledger_stats_json = r#"{
+            "ok": true,
+            "backend": "sqlite",
+            "total": 823,
+            "liveCount": 14,
+            "importedCount": 809,
+            "byType": {"fact": 320, "gain": 120, "shelved": 45, "loss": 30, "lead": 12, "promise": 18, "container": 200, "persona": 78},
+            "first": "2026-01-01T00:00:00+08:00",
+            "last": "2026-12-03T01:00:00+08:00",
+            "batches": 2,
+            "readonly": false
+        }"#;
+        let ls: LedgerStatsResponse = serde_json::from_str(ledger_stats_json).unwrap();
+        assert!(ls.ok && ls.total == 823 && ls.live_count == 14 && ls.imported_count == 809);
+
+        // 同时验证后端真实 `rows` 字段和 `items` 别名均可宽容反序列化
+        let ledger_list_rows = r#"{"ok":true,"rows":[{"rowId":823,"type":"fact","t":"2026-12-03T01:00:00+08:00","text":"SQLite 真源验证","ref":"墨:1","imported":false}],"total":823}"#;
+        let ll1: LedgerListResponse = serde_json::from_str(ledger_list_rows).unwrap();
+        assert!(ll1.ok && ll1.items.len() == 1 && ll1.items[0].row_id == 823);
+        assert_eq!(ll1.items[0].source_label(), "本机实时");
+
+        let ledger_list_items = r#"{"ok":true,"items":[{"rowId":10,"type":"gain","text":"示例","source":"imported"}],"total":823}"#;
+        let ll2: LedgerListResponse = serde_json::from_str(ledger_list_items).unwrap();
+        assert_eq!(ll2.items[0].source_label(), "imported");
+
+        let reject_ref = r#"{"ok":false,"code":"INVALID_REF","message":"非法 ref 门牌格式"}"#;
+        let ar1: LedgerAppendResponse = serde_json::from_str(reject_ref).unwrap();
+        assert!(!ar1.ok && ar1.code.as_deref() == Some("INVALID_REF"));
+
+        let reject_promise = r#"{"ok":false,"code":"PROMISE_HUMAN_REQUIRED","message":"写入 promise 必须人工确认"}"#;
+        let ar2: LedgerAppendResponse = serde_json::from_str(reject_promise).unwrap();
+        assert!(!ar2.ok && ar2.code.as_deref() == Some("PROMISE_HUMAN_REQUIRED"));
+
+        let trace_json = r#"{"ok":true,"traced":true,"targetKind":"echo-word","ref":"log:demo-s1#seq=12","text":"溯源命中文本"}"#;
+        let tr: LedgerTraceResponse = serde_json::from_str(trace_json).unwrap();
+        assert!(tr.ok && tr.traced && tr.best_text() == Some("溯源命中文本"));
+
+        let hmm_state_json = r#"{
+            "ok": true,
+            "sessions": [{"sessionId": "desktop-live", "turn": 3, "activeNodeCount": 14, "lastPushedPtr": "log:demo-s1#seq=12"}],
+            "config": {"pushThreshold": 0.72, "minTurnsForPush": 2}
+        }"#;
+        let hs: HmmStateResponse = serde_json::from_str(hmm_state_json).unwrap();
+        assert!(hs.ok && hs.sessions.len() == 1);
+
+        let hmm_obs_json = r#"{
+            "ok": true,
+            "sessionId": "desktop-live",
+            "turn": 2,
+            "topicShifted": false,
+            "topicSimilarity": 0.68,
+            "reclaimedCount": 1,
+            "activeNodeCount": 9,
+            "graphReady": true,
+            "pushed": {
+                "ptr": "log:demo-s1#seq=12",
+                "nodeId": "w:101",
+                "ephemeralWeight": 0.84,
+                "turnsAccumulated": 2,
+                "snippet": "聚焦推送片段",
+                "reasoningTrace": [
+                    {"turn": 1, "nodeId": "w:99", "kind": "seed", "delta": 0.36, "terms": ["星系"]},
+                    {"turn": 2, "nodeId": "w:101", "kind": "spread-1hop", "viaEdge": "adjacent", "edgeWeight": 0.9, "delta": 0.48}
+                ]
+            },
+            "topCandidates": [{"nodeId": "w:101", "ptr": "log:demo-s1#seq=12", "ephemeralWeight": 0.84, "turnsAccumulated": 2}]
+        }"#;
+        let ho: HmmObserveResponse = serde_json::from_str(hmm_obs_json).unwrap();
+        assert!(ho.ok && !ho.topic_shifted && (ho.continuity - 0.68).abs() < 1e-6 && ho.reclaimed == 1);
+        let pushed = ho.pushed.as_ref().unwrap();
+        assert_eq!(pushed.reasoning_trace.len(), 2);
+
+        let ack_json = r#"{"ok":true,"acknowledged":true,"updated":1,"ptr":"log:demo-s1#seq=12"}"#;
+        let ha: HmmActionResponse = serde_json::from_str(ack_json).unwrap();
+        assert!(ha.ok && ha.acknowledged == Some(true) && ha.updated == Some(1));
+    }
+
+    #[test]
+    fn test_16_panels_zero_tofu_and_headless_render() {
+        use crate::api::{ApiHub, EchoSurface, SearchMode};
+        use crate::panels::{
+            render_dualcore_panel, render_echo_panel, render_federation_panel,
+            render_plugins_panel, render_vital_panel, EchoSubTab, PanelsState, PANEL_UI_LABELS,
+        };
+
+        // 1. 五大工作台所有静态标签、子页名、引擎名必须 100% 洁净零豆腐块风险
+        for label in PANEL_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "panels.rs 标签含高风险易乱码符号: {label}"
+            );
+        }
+        for sub in EchoSubTab::ALL {
+            assert!(
+                check_text_no_tofu_symbols(sub.label_zh()),
+                "ECHO 子页标签含高风险符号: {}",
+                sub.label_zh()
+            );
+        }
+        for m in SearchMode::ALL {
+            assert!(
+                check_text_no_tofu_symbols(m.label_zh()),
+                "检索模式标签含高风险符号: {}",
+                m.label_zh()
+            );
+        }
+        for sf in EchoSurface::ALL {
+            assert!(
+                check_text_no_tofu_symbols(sf.label_zh()),
+                "检索面标签含高风险符号: {}",
+                sf.label_zh()
+            );
+        }
+
+        // 2. 源码级零豆腐块断言：panels.rs 所有代码（不含注释）严禁出现禁用 Emoji / 箭头符号
+        let src = include_str!("panels.rs");
+        for (line_no, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            assert!(
+                check_text_no_tofu_symbols(line),
+                "panels.rs 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
+                line_no + 1,
+                trimmed
+            );
+        }
+
+        // 3. 无头实际渲染全部 5 大工作台（含 ECHO 全部 3 个子页），验证零 panic 且产出有效图元
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut state = PanelsState::default();
+        let latency_hist = vec![14.0_f32, 18.0, 12.0, 21.0, 15.0];
+        let ctx = egui::Context::default();
+
+        for sub in EchoSubTab::ALL {
+            state.echo_sub_tab = sub;
+            let out = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_echo_panel(ui, &api, &mut state, 1.2);
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "无头渲染 ECHO 子页 {:?} 应生成有效图元",
+                sub
+            );
+        }
+
+        let out_vital = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_vital_panel(ui, &api, true, Some(15), &latency_hist, None, None, None, 1.2);
+            });
+        });
+        assert!(!out_vital.shapes.is_empty());
+
+        let out_plugins = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_plugins_panel(ui, &api, &mut state, 1.2);
+            });
+        });
+        assert!(!out_plugins.shapes.is_empty());
+
+        let out_dc = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_dualcore_panel(ui, &api, &mut state, 1.2);
+            });
+        });
+        assert!(!out_dc.shapes.is_empty());
+
+        let out_fed = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_federation_panel(ui, &api, &mut state, 1.2);
+            });
+        });
+        assert!(!out_fed.shapes.is_empty());
     }
 }

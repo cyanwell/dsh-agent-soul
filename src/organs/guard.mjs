@@ -1129,8 +1129,10 @@ function maskSecrets(s) {
 }
 
 function clampInt(v, dflt, min, max) {
+  if (v === null || v === undefined || String(v).trim() === '') return dflt;
   const n = Number(v);
-  if (!Number.isFinite(n) || n <= 0) return dflt;
+  if (!Number.isFinite(n)) return dflt;
+  if (min >= 1 && n <= 0) return dflt;
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 

@@ -1,8 +1,11 @@
 use crate::config::validate_target_url;
 use crate::models::{
-    DshTurboStatusResponse, DualCoreStatusResponse, FederationMessagesResponse,
-    FederationPeersResponse, FederationSendRequest, HarnessStatusResponse, HarnessesResponse,
-    HealthResponse, PluginSnapshotsResponse, PluginsViewResponse, SearchResponse, StatusResponse,
+    DshTurboStatusResponse, DualCoreStatusResponse, EchoGraphResponse, EchoOpenResponse,
+    EchoSearchResponse, FederationMessagesResponse, FederationPeersResponse, FederationSendRequest,
+    HarnessStatusResponse, HarnessesResponse, HealthResponse, HmmActionResponse,
+    HmmObserveResponse, HmmStateResponse, LedgerAppendRequest, LedgerAppendResponse,
+    LedgerListResponse, LedgerStatsResponse, LedgerTraceResponse, PluginSnapshotsResponse,
+    PluginsViewResponse, SearchResponse, StatusResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -18,17 +21,62 @@ use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchMode {
-    Auto,
-    KernelSessions,
-    EchoMemory,
+    EchoFts,
+    EchoGraph,
+    SessionFrames,
+    RustKernel,
 }
 
 impl SearchMode {
+    pub const ALL: [Self; 4] = [
+        Self::EchoFts,
+        Self::EchoGraph,
+        Self::SessionFrames,
+        Self::RustKernel,
+    ];
+
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Auto => "智能双引擎",
-            Self::KernelSessions => "Rust 会话极速检索",
-            Self::EchoMemory => "ECHO 记忆库检索",
+            Self::EchoFts => "ECHO 词/摘要真索引",
+            Self::EchoGraph => "ECHO 图记忆联想",
+            Self::SessionFrames => "会话帧库 /api/search",
+            Self::RustKernel => "Rust 2-gram",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::EchoFts => "FTS5",
+            Self::EchoGraph => "GRAPH",
+            Self::SessionFrames => "FRAME",
+            Self::RustKernel => "RUST",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoSurface {
+    Both,
+    Words,
+    Summaries,
+}
+
+impl EchoSurface {
+    pub const ALL: [Self; 3] = [Self::Both, Self::Words, Self::Summaries];
+
+    pub fn as_param(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Words => "words",
+            Self::Summaries => "summaries",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Both => "全部表面",
+            Self::Words => "原始词句",
+            Self::Summaries => "压缩摘要",
         }
     }
 }
@@ -46,6 +94,31 @@ pub enum ApiEvent {
         result: Result<SearchResponse, String>,
         client_ms: u64,
     },
+    EchoSearch {
+        endpoint: String,
+        result: Result<EchoSearchResponse, String>,
+        client_ms: u64,
+    },
+    EchoGraph {
+        endpoint: String,
+        result: Result<EchoGraphResponse, String>,
+        client_ms: u64,
+    },
+    EchoOpen {
+        ptr: String,
+        result: Result<EchoOpenResponse, String>,
+    },
+    LedgerStats(Result<LedgerStatsResponse, String>),
+    LedgerList(Result<LedgerListResponse, String>),
+    LedgerAppend(Result<LedgerAppendResponse, String>),
+    LedgerTrace {
+        row_id: i64,
+        result: Result<LedgerTraceResponse, String>,
+    },
+    HmmState(Result<HmmStateResponse, String>),
+    HmmObserve(Result<HmmObserveResponse, String>),
+    HmmAck(Result<HmmActionResponse, String>),
+    HmmReset(Result<HmmActionResponse, String>),
     Plugins(Result<PluginsViewResponse, String>),
     PluginSnapshots(Result<PluginSnapshotsResponse, String>),
     PluginAction {
@@ -185,7 +258,143 @@ impl ApiHub {
         });
     }
 
-    pub fn search_echo(&self, query: String, mode: SearchMode, limit: usize) {
+    /// 统一 4 路检索引擎入口：
+    /// - `EchoFts`       -> `GET /api/echo/search?q=...&surface=...&limit=...`
+    /// - `EchoGraph`     -> `GET /api/echo/graph?q=...&limit=...&session=...`
+    /// - `SessionFrames` -> `GET /api/search?q=...&limit=...`
+    /// - `RustKernel`    -> `GET /api/kernel/search` (fallback `/api/sessions/search`)
+    pub fn search_unified(
+        &self,
+        query: String,
+        mode: SearchMode,
+        surface: EchoSurface,
+        limit: usize,
+        hmm_session: Option<String>,
+    ) {
+        match mode {
+            SearchMode::EchoFts => self.search_echo_fts(query, surface, limit),
+            SearchMode::EchoGraph => self.search_echo_graph(query, limit.min(25), hmm_session),
+            SearchMode::SessionFrames | SearchMode::RustKernel => {
+                self.search_legacy_frames(query, mode, limit)
+            }
+        }
+    }
+
+    pub fn search_echo_fts(&self, query: String, surface: EchoSurface, limit: usize) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let t0 = Instant::now();
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("q", &query)
+                .append_pair("surface", surface.as_param())
+                .append_pair("limit", &limit.clamp(1, 50).to_string())
+                .finish();
+            let ep = format!("/api/echo/search?{encoded}");
+            let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(10)).await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<EchoSearchResponse>(&body) {
+                    Ok(parsed) => {
+                        if status.is_success() || parsed.error.is_some() || parsed.hint.is_some() {
+                            Ok(parsed)
+                        } else {
+                            Err(extract_error_text(status, &body))
+                        }
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析 ECHO 真索引响应失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::EchoSearch {
+                endpoint: ep,
+                result: res,
+                client_ms: t0.elapsed().as_millis() as u64,
+            });
+        });
+    }
+
+    pub fn search_echo_graph(&self, query: String, limit: usize, hmm_session: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let t0 = Instant::now();
+            let ep = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("q", &query);
+                ser.append_pair("limit", &limit.clamp(1, 50).to_string());
+                if let Some(s) = hmm_session.as_deref().filter(|v| !v.trim().is_empty()) {
+                    ser.append_pair("session", s.trim());
+                }
+                format!("/api/echo/graph?{}", ser.finish())
+            };
+            let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(8)).await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<EchoGraphResponse>(&body) {
+                    Ok(parsed) => {
+                        if status.is_success() || parsed.error.is_some() {
+                            Ok(parsed)
+                        } else {
+                            Err(extract_error_text(status, &body))
+                        }
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析 ECHO 图记忆响应失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::EchoGraph {
+                endpoint: ep,
+                result: res,
+                client_ms: t0.elapsed().as_millis() as u64,
+            });
+        });
+    }
+
+    pub fn open_echo_ptr(&self, ptr: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("ptr", &ptr)
+                .append_pair("context", "3")
+                .finish();
+            let ep = format!("/api/echo/open?{encoded}");
+            let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(6)).await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<EchoOpenResponse>(&body) {
+                    Ok(parsed) => {
+                        if status.is_success() || parsed.error.is_some() {
+                            Ok(parsed)
+                        } else {
+                            Err(extract_error_text(status, &body))
+                        }
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析一手原文失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::EchoOpen { ptr, result: res });
+        });
+    }
+
+    fn search_legacy_frames(&self, query: String, mode: SearchMode, limit: usize) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
@@ -196,20 +405,11 @@ impl ApiHub {
                 .finish();
 
             let candidates: Vec<String> = match mode {
-                SearchMode::KernelSessions => vec![
+                SearchMode::RustKernel => vec![
                     format!("/api/kernel/search?{encoded}"),
                     format!("/api/sessions/search?{encoded}"),
                 ],
-                SearchMode::EchoMemory => vec![
-                    format!("/api/echo/search?{encoded}"),
-                    format!("/api/search?{encoded}"),
-                ],
-                SearchMode::Auto => vec![
-                    format!("/api/kernel/search?{encoded}"),
-                    format!("/api/sessions/search?{encoded}"),
-                    format!("/api/echo/search?{encoded}"),
-                    format!("/api/search?{encoded}"),
-                ],
+                _ => vec![format!("/api/search?{encoded}")],
             };
 
             let mut used_ep = candidates[0].clone();
@@ -218,16 +418,18 @@ impl ApiHub {
 
             for ep in candidates {
                 used_ep = ep.clone();
-                match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(6)).await {
+                match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(9)).await {
                     Ok((status, body)) if status.is_success() => {
                         match serde_json::from_slice::<SearchResponse>(&body) {
                             Ok(mut parsed) => {
                                 if parsed.engine.is_none() {
-                                    parsed.engine = Some(if ep.contains("sessions") || ep.contains("kernel") {
-                                        "rust-sessions".to_string()
-                                    } else {
-                                        "echo-fts".to_string()
-                                    });
+                                    parsed.engine = Some(
+                                        if ep.contains("sessions") || ep.contains("kernel") {
+                                            "rust-2gram".to_string()
+                                        } else {
+                                            "session-frames".to_string()
+                                        },
+                                    );
                                 }
                                 final_res = Some(parsed);
                                 break;
@@ -237,16 +439,9 @@ impl ApiHub {
                             }
                         }
                     }
-                    Ok((status, body)) if status == StatusCode::NOT_FOUND => {
-                        let _ = body;
-                        continue;
-                    }
+                    Ok((status, _)) if status == StatusCode::NOT_FOUND => continue,
                     Ok((status, body)) => {
                         last_err = extract_error_text(status, &body);
-                        // 503（例如索引未开）时在 Auto 模式下继续尝试另一条引擎
-                        if mode == SearchMode::Auto && status == StatusCode::SERVICE_UNAVAILABLE {
-                            continue;
-                        }
                         break;
                     }
                     Err(e) => {
@@ -261,6 +456,261 @@ impl ApiHub {
                 result: final_res.ok_or(last_err),
                 client_ms: t0.elapsed().as_millis() as u64,
             });
+        });
+    }
+
+    // ── v1.5.0 SQLite《墨》主动记忆账本 (/api/ledger/*) ─────────────────────
+
+    pub fn fetch_ledger_stats(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res =
+                get_json::<LedgerStatsResponse>(&cfg, "/api/ledger/stats", Duration::from_secs(5))
+                    .await;
+            let _ = tx.send(ApiEvent::LedgerStats(res));
+        });
+    }
+
+    pub fn fetch_ledger_list(
+        &self,
+        limit: usize,
+        filter_type: Option<String>,
+        query: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let ep = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("limit", &limit.clamp(1, 200).to_string());
+                if let Some(t) = filter_type.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ser.append_pair("type", t.trim());
+                }
+                if let Some(q) = query.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ser.append_pair("q", q.trim());
+                }
+                format!("/api/ledger/list?{}", ser.finish())
+            };
+            let res = get_json::<LedgerListResponse>(&cfg, &ep, Duration::from_secs(5)).await;
+            let _ = tx.send(ApiEvent::LedgerList(res));
+        });
+    }
+
+    pub fn append_ledger(&self, req: LedgerAppendRequest) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let payload = serde_json::to_vec(&req).unwrap_or_default();
+            let res = match http_request(
+                &cfg,
+                Method::POST,
+                "/api/ledger/append",
+                Some(payload),
+                Duration::from_secs(6),
+            )
+            .await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<LedgerAppendResponse>(&body) {
+                    Ok(mut parsed) => {
+                        if !status.is_success() && parsed.ok {
+                            parsed.ok = false;
+                        }
+                        if !parsed.ok && parsed.error.is_none() {
+                            parsed.error = Some(extract_error_text(status, &body));
+                        }
+                        Ok(parsed)
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析写入《墨》响应失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::LedgerAppend(res));
+        });
+    }
+
+    pub fn trace_ledger(&self, row_id: i64) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let ep = format!("/api/ledger/trace/{row_id}");
+            let res = match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(6)).await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<LedgerTraceResponse>(&body) {
+                    Ok(parsed) => Ok(parsed),
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析门牌溯源失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::LedgerTrace {
+                row_id,
+                result: res,
+            });
+        });
+    }
+
+    // ── v1.5.0 HMM 图脉冲 · Top-1 主动推送 (/api/echo/hmm/*) ────────────────
+
+    pub fn fetch_hmm_state(&self, session: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let ep = match session.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sid) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("session", sid.trim())
+                        .finish();
+                    format!("/api/echo/hmm/state?{qs}")
+                }
+                None => "/api/echo/hmm/state".to_string(),
+            };
+            let res = get_json::<HmmStateResponse>(&cfg, &ep, Duration::from_secs(5)).await;
+            let _ = tx.send(ApiEvent::HmmState(res));
+        });
+    }
+
+    pub fn observe_hmm(&self, session_id: String, text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let payload = serde_json::to_vec(&json!({
+                "sessionId": session_id,
+                "text": text,
+            }))
+            .unwrap_or_default();
+            let res = match http_request(
+                &cfg,
+                Method::POST,
+                "/api/echo/hmm/observe",
+                Some(payload),
+                Duration::from_secs(8),
+            )
+            .await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<HmmObserveResponse>(&body) {
+                    Ok(parsed) => {
+                        if status.is_success() || parsed.error.is_some() {
+                            Ok(parsed)
+                        } else {
+                            Err(extract_error_text(status, &body))
+                        }
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析 HMM 观测响应失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::HmmObserve(res));
+        });
+    }
+
+    pub fn ack_hmm(
+        &self,
+        session_id: String,
+        ptr: Option<String>,
+        node_id: Option<String>,
+        sid: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let mut body_obj = serde_json::Map::new();
+            body_obj.insert("sessionId".into(), json!(session_id));
+            if let Some(p) = ptr.filter(|s| !s.trim().is_empty()) {
+                body_obj.insert("ptr".into(), json!(p));
+            }
+            if let Some(n) = node_id.filter(|s| !s.trim().is_empty()) {
+                body_obj.insert("nodeId".into(), json!(n));
+            }
+            if let Some(s) = sid.filter(|s| !s.trim().is_empty()) {
+                body_obj.insert("sid".into(), json!(s));
+            }
+            let payload = serde_json::to_vec(&Value::Object(body_obj)).unwrap_or_default();
+            let res = match http_request(
+                &cfg,
+                Method::POST,
+                "/api/echo/hmm/ack",
+                Some(payload),
+                Duration::from_secs(6),
+            )
+            .await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<HmmActionResponse>(&body) {
+                    Ok(mut parsed) => {
+                        if !status.is_success() && parsed.ok {
+                            parsed.ok = false;
+                        }
+                        if !parsed.ok && parsed.error.is_none() {
+                            parsed.error = Some(extract_error_text(status, &body));
+                        }
+                        Ok(parsed)
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析 HMM 采纳响应失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::HmmAck(res));
+        });
+    }
+
+    pub fn reset_hmm(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let payload = serde_json::to_vec(&json!({ "sessionId": session_id })).unwrap_or_default();
+            let res = match http_request(
+                &cfg,
+                Method::POST,
+                "/api/echo/hmm/reset",
+                Some(payload),
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok((status, body)) => match serde_json::from_slice::<HmmActionResponse>(&body) {
+                    Ok(mut parsed) => {
+                        if !status.is_success() && parsed.ok {
+                            parsed.ok = false;
+                        }
+                        if !parsed.ok && parsed.error.is_none() {
+                            parsed.error = Some(extract_error_text(status, &body));
+                        }
+                        Ok(parsed)
+                    }
+                    Err(e) => {
+                        if !status.is_success() {
+                            Err(extract_error_text(status, &body))
+                        } else {
+                            Err(format!("解析 HMM 重置响应失败: {e}"))
+                        }
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::HmmReset(res));
         });
     }
 
@@ -665,13 +1115,23 @@ fn encode_segment(s: &str) -> String {
 
 fn extract_error_text(status: StatusCode, body: &[u8]) -> String {
     if let Ok(v) = serde_json::from_slice::<Value>(body) {
-        if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+        let code_prefix = v
+            .get("code")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|c| format!("[{c}] "))
+            .unwrap_or_default();
+        if let Some(err) = v
+            .get("error")
+            .or_else(|| v.get("message"))
+            .and_then(|x| x.as_str())
+        {
             let hint = v
                 .get("hint")
                 .and_then(|x| x.as_str())
                 .map(|h| format!(" ({h})"))
                 .unwrap_or_default();
-            return format!("HTTP {} · {err}{hint}", status.as_u16());
+            return format!("HTTP {} · {code_prefix}{err}{hint}", status.as_u16());
         }
     }
     format!("HTTP {}", status.as_u16())

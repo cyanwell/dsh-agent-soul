@@ -393,6 +393,15 @@ export const DEFAULTS = {
     listenPort: 3081,
     upstreamPort: 3080,
   },
+
+  // 原生完全体 Harness 引擎配置（步数续航 / 智能死循环守卫 / 只读并发 / 灵魂全工具桥接）
+  harness: {
+    maxSteps: 120,
+    softWrapMargin: 4,
+    loopRepeatLimit: 4,
+    parallelReadOnlyTools: true,
+    bridgeSoulTools: true,
+  },
 };
 
 function deepMerge(base, patch) {

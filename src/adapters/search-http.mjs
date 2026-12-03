@@ -135,8 +135,13 @@ export function handleSearchEndpoint (req, res, opts) {
   if (!q) { reply(400, { ok: false, error: '缺 q 参数' }); return true }
   if (q.length > 64) { reply(400, { ok: false, error: 'q 太长（上限 64 字符）' }); return true }
 
-  const rawLimit = Number(u.searchParams.get('limit'))
-  const limit = Math.max(1, Math.min(MAX_LIMIT, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : DEFAULT_LIMIT))
+  const rawLimit = u.searchParams.get('limit')
+  const limit = (() => {
+    if (rawLimit === null || rawLimit === undefined || String(rawLimit).trim() === '') return DEFAULT_LIMIT
+    const n = Number(rawLimit)
+    if (!Number.isFinite(n) || n <= 0) return DEFAULT_LIMIT
+    return Math.max(1, Math.min(MAX_LIMIT, Math.floor(n)))
+  })()
 
   // ★ 命中缓存就直接回 —— 连同 took_ms 一起复用（那个值是这次真实花的时间，
   //   不是缓存的时间；调用方看 took_ms 是为了判断"这条路快不快"，不是"这次等了几毫秒"）。

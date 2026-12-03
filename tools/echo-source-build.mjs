@@ -1426,11 +1426,21 @@ export function readEchoIndexJsonl(abs, label, allowedFieldSets, opts) {
   return { path: abs, bytes: bytes.length, finalLf, rows };
 }
 
-// files.jsonl → 每个源一条记录。Windows path identity is separator- and case-insensitive.
+const WIN_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
+function isAbsoluteEchoPath(value) {
+  return typeof value === 'string' && value.length > 0 && (path.posix.isAbsolute(value) || WIN_DRIVE_ABS_RE.test(value));
+}
+function resolveEchoLogicalPath(value) {
+  if (WIN_DRIVE_ABS_RE.test(value)) return toPosix(path.win32.resolve(value));
+  if (value.startsWith('/')) return path.posix.resolve(value);
+  return toPosix(path.resolve(value));
+}
+
+// files.jsonl → 每个源一条记录。Windows drive path identity is separator- and case-insensitive across platforms.
 function canonicalEchoLogPath(value) {
-  if (typeof value !== 'string' || value.length === 0 || !path.isAbsolute(value)) fail('log path must be a non-empty absolute path: ' + JSON.stringify(value));
-  const canonical = toPosix(path.resolve(value));
-  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  if (!isAbsoluteEchoPath(value)) fail('log path must be a non-empty absolute path: ' + JSON.stringify(value));
+  const canonical = resolveEchoLogicalPath(value);
+  return (process.platform === 'win32' || WIN_DRIVE_ABS_RE.test(canonical)) ? canonical.toLowerCase() : canonical;
 }
 // ★ 导出给 per-source 导入用：那边**不许**再写第二份派生（同一份日志两个 id = 静默的身份分叉）。
 export function echoOneLogSourcePath(selectedLogPath) {
@@ -1445,14 +1455,14 @@ function readEchoIndexFiles(abs) {
     const where = 'files.jsonl line ' + row.line;
     const o = row.obj;
     if (typeof o.file !== 'string' || o.file.length === 0) fail(where + ': file must be a non-empty path');
-    if (!path.isAbsolute(o.file)) fail(where + ': file must be an absolute path: ' + o.file);
+    if (!isAbsoluteEchoPath(o.file)) fail(where + ': file must be an absolute path: ' + o.file);
     if (typeof o.key !== 'string' || o.key.length === 0) fail(where + ': key must be a non-empty string');
     if (!Number.isSafeInteger(o.nextByte) || o.nextByte < 0) fail(where + ': nextByte must be a non-negative safe integer (it is the consumed offset, not the file length)');
     if (o.ws !== null && (typeof o.ws !== 'string' || o.ws.length === 0)) fail(where + ': ws must be a non-empty string or null');
     if (typeof o.sid !== 'string' || !SESSION_RE.test(o.sid)) fail(where + ': sid must be ptr-safe ([A-Za-z0-9._~-]{1,128})');
     for (const k of ['nSum', 'nWord']) if (!Number.isSafeInteger(o[k]) || o[k] < 0) fail(where + ': ' + k + ' must be a non-negative safe integer');
     for (const k of ['sumOut', 'wordOut']) if (typeof o[k] !== 'string' || o[k].length === 0) fail(where + ': ' + k + ' must be a non-empty path');
-    const id = toPosix(path.resolve(o.file));
+    const id = resolveEchoLogicalPath(o.file);
     if (byPath.has(id)) fail(where + ': source path is declared twice (' + o.file + '); a source identity must stay unique');
     byPath.set(id, { id, file: o.file, key: o.key, nextByte: o.nextByte, ws: o.ws, sid: o.sid, nSum: o.nSum, nWord: o.nWord, line: row.line });
     totalNextByte += o.nextByte;
@@ -1483,7 +1493,7 @@ function collectEchoIndexFeed(options) {
     const declared = files.rows.filter((r) => canonicalEchoLogPath(r.obj.file) === selectedCanonical);
     if (declared.length === 0) fail('selectedLogPath is not declared in files.jsonl: ' + o.selectedLogPath);
     if (declared.length !== 1) fail('selectedLogPath must match exactly one files.jsonl row: ' + o.selectedLogPath + ' (found ' + declared.length + ')');
-    const original = files.byPath.get(toPosix(path.resolve(declared[0].obj.file)));
+    const original = files.byPath.get(resolveEchoLogicalPath(declared[0].obj.file));
     if (!original) fail('selectedLogPath manifest row could not be resolved to its canonical source');
     const syntheticPath = echoOneLogSourcePath(o.selectedLogPath);
     const selectedSource = { ...original, id: syntheticPath };
@@ -1562,7 +1572,7 @@ function collectEchoIndexFeed(options) {
     if (row.truncated === true || row.truncated === 1) { truncatedExcluded += 1; bump(excludedByType, 'truncated:' + row.kind); continue; }
     if (!row.text.trim()) fail(where + ': eligible ' + role + ' row carries blank text; an empty word is not citable and the importer refuses it');
     if (row.log === null) fail(where + ': row declares no log; the source join is pinned by files.jsonl and is never inferred');
-    const rawSourceId = toPosix(path.resolve(row.log));
+    const rawSourceId = resolveEchoLogicalPath(row.log);
     const sourceId = sourceIdentityByRawPath.get(canonicalEchoLogPath(row.log)) || rawSourceId;
     const source = files.byPath.get(sourceId);
     if (source === undefined) fail(where + ': log ' + JSON.stringify(row.log) + ' has no files.jsonl record (the source join is pinned, never guessed)');
@@ -1601,7 +1611,7 @@ function collectEchoIndexFeed(options) {
     if (typeof row.summary !== 'string' || row.summary.length === 0) fail(where + ': summary must be a non-empty string');
     if (!row.manifest || typeof row.manifest !== 'object' || Array.isArray(row.manifest)) fail(where + ': manifest must be a JSON object');
     if (row.log === null) fail(where + ': summary declares no log; the source join is pinned by files.jsonl and is never inferred');
-    const rawSourceId = toPosix(path.resolve(row.log));
+    const rawSourceId = resolveEchoLogicalPath(row.log);
     const sourceId = sourceIdentityByRawPath.get(canonicalEchoLogPath(row.log)) || rawSourceId;
     const source = files.byPath.get(sourceId);
     if (source === undefined) fail(where + ': log ' + JSON.stringify(row.log) + ' has no files.jsonl record (the source join is pinned, never guessed)');
@@ -1837,7 +1847,7 @@ export function buildFromEchoIndexFiles(options) {
   for (const [label, p] of Object.entries(inputs)) {
     if (isSameOrWithin(outReal, fs.realpathSync(p))) fail(label + ' must not live inside outDir (the output triplet is written as one group): ' + p);
   }
-  if (toPosix(path.resolve(sourcePath)) === toPosix(outReal)) fail('sourcePath collides with the output directory: ' + sourcePath);
+  if (resolveEchoLogicalPath(sourcePath) === toPosix(outReal)) fail('sourcePath collides with the output directory: ' + sourcePath);
 
   const collected = collectEchoIndexFeed({ ...inputs, selectedLogPath: o.selectedLogPath, allowDanglingSrcSeq });
   if (o.selectedLogPath !== undefined && collected.report.selectedSource && sourcePath !== collected.report.selectedSource.sourcePath) {

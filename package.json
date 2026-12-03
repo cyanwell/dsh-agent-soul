@@ -1,6 +1,6 @@
 {
   "name": "agent-soul",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
   "description": "agent-soul v4 —— 从 DSH 解耦出来的灵魂层运行时。会话 / 事件 / 记忆 / 人格，自带，任何 harness 都能接。",
@@ -11,6 +11,10 @@
   "scripts": {
     "start": "node src/index.mjs",
     "check": "node --check src/index.mjs && node --check src/core-entry.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:selftests": "node tools/run-selftests-gate.mjs",
+    "build:kernel": "cargo build --release --manifest-path native/agent-soul-kernel/Cargo.toml",
+    "build:desktop": "cargo build --release --manifest-path native/agent-soul-desktop/Cargo.toml",
     "privacy:check": "node .githooks/privacy-guard.mjs --check-repo",
     "privacy:fix": "node .githooks/privacy-guard.mjs --fix-repo"
   },

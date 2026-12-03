@@ -1,3 +1,6 @@
 # Windows 批处理必须是 CRLF：LF 换行的 .cmd 在 goto / 标签上会出错，不能依赖每个人的 core.autocrlf
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+# 测试夹具字节保真：防止 Git core.autocrlf 改写 CRLF / 无尾换行 / BOM / 非法 UTF-8 夹具字节
+tools/fixtures/** -text

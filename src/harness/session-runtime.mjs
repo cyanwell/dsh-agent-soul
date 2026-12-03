@@ -301,6 +301,23 @@ export function createHarnessRuntime({
     const initialSteers = pendingSteers.has(sid) ? pendingSteers.get(sid).splice(0) : [];
     pendingSteers.delete(sid);
 
+    const rawMaxSteps = opts && opts.maxSteps !== undefined
+      ? opts.maxSteps
+      : (opts && opts.turnOpts && opts.turnOpts.maxSteps !== undefined ? opts.turnOpts.maxSteps : undefined);
+    const hasExplicitMaxSteps = rawMaxSteps !== undefined && rawMaxSteps !== null && rawMaxSteps !== ''
+      && Number.isFinite(Number(rawMaxSteps)) && Number(rawMaxSteps) >= 0;
+    const explicitMaxSteps = hasExplicitMaxSteps ? Math.floor(Number(rawMaxSteps)) : undefined;
+    const defaultMaxSteps = (() => {
+      const cfg = loop && loop.config;
+      const cands = [cfg && cfg.harness && cfg.harness.maxSteps, cfg && cfg.agent && cfg.agent.maxSteps];
+      for (const c of cands) {
+        if (c !== undefined && c !== null && c !== '' && Number.isFinite(Number(c)) && Number(c) >= 0) {
+          return Math.floor(Number(c));
+        }
+      }
+      return 120;
+    })();
+
     const turnState = {
       turnId,
       sessionId: sid,
@@ -311,6 +328,10 @@ export function createHarnessRuntime({
       startedAtIso: new Date().toISOString(),
       updatedAt: Date.now(),
       step: 0,
+      steps: 0,
+      maxSteps: hasExplicitMaxSteps ? explicitMaxSteps : defaultMaxSteps,
+      stepFromEvent: false,
+      abortedEmitted: false,
       abortController,
       abortReason: null,
       abortFrameWritten: false,
@@ -328,7 +349,22 @@ export function createHarnessRuntime({
       turnState.eventsCount++;
       turnState.updatedAt = Date.now();
       if (ev && ev.kind) turnState.lastEventKind = String(ev.kind);
-      if (ev && Number.isFinite(ev.step)) turnState.step = ev.step;
+      if (ev && ev.kind === 'step') {
+        turnState.stepFromEvent = true;
+        if (Number.isFinite(ev.step)) {
+          turnState.step = ev.step;
+          turnState.steps = ev.step;
+        }
+        if (ev.maxSteps !== undefined && Number.isFinite(Number(ev.maxSteps))) {
+          turnState.maxSteps = Number(ev.maxSteps);
+        }
+      } else if (ev && Number.isFinite(ev.step)) {
+        turnState.step = ev.step;
+        turnState.steps = ev.step;
+      }
+      if (ev && ev.kind === 'aborted') {
+        turnState.abortedEmitted = true;
+      }
       if (typeof opts?.onEvent === 'function') {
         try { opts.onEvent(ev); } catch { /* 不让观测回调中断回合 */ }
       }
@@ -338,7 +374,10 @@ export function createHarnessRuntime({
     const baseSystemContext = opts ? opts.systemContext : null;
 
     const dynamicSystemContext = async () => {
-      turnState.step = Math.max(turnState.step + 1, 1);
+      if (!turnState.stepFromEvent) {
+        turnState.step = Math.max(turnState.step + 1, 1);
+        turnState.steps = turnState.step;
+      }
       turnState.updatedAt = Date.now();
       const parts = [];
       if (typeof baseSystemContext === 'function') {
@@ -348,17 +387,20 @@ export function createHarnessRuntime({
         parts.push(baseSystemContext.trim());
       }
 
+      // 兼容仅调用 systemContext() 的旧 mockLoop；真 AgentLoop 已在每步前通过 consumeSteers 排空队列
       const drained = consumeSteersFromTurn(turnState);
       if (drained.length) {
-        const lines = drained.map((s, idx) => (idx + 1) + '. ' + s.text);
+        const texts = drained.map((s) => s.text);
+        const lines = texts.map((t, idx) => (idx + 1) + '. ' + t);
         parts.push('===== 实时纠偏指令（Steer） =====\n' + lines.join('\n'));
-        emitUserEvent({ kind: 'steer_applied', sessionId: sid, turnId, count: drained.length });
+        emitUserEvent({ kind: 'steer_applied', sessionId: sid, turnId, count: drained.length, texts });
       }
       return parts.join('\n\n');
     };
 
     const turnOpts = {
       ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+      ...(hasExplicitMaxSteps ? { maxSteps: explicitMaxSteps } : {}),
       tools: activeTools,
       signal: abortController.signal,
       llmCall: {
@@ -366,12 +408,14 @@ export function createHarnessRuntime({
         signal: abortController.signal,
       },
       systemContext: dynamicSystemContext,
+      consumeSteers: () => consumeSteersFromTurn(turnState),
       drainSteers: () => consumeSteersFromTurn(turnState),
       peekSteers: () => turnState.steerQueue.slice(),
       harness: {
         turnId,
         sessionId: sid,
         signal: abortController.signal,
+        consumeSteers: () => consumeSteersFromTurn(turnState),
         drainSteers: () => consumeSteersFromTurn(turnState),
         peekSteers: () => turnState.steerQueue.slice(),
       },
@@ -405,19 +449,23 @@ export function createHarnessRuntime({
 
       const durationMs = Date.now() - turnState.startedAt;
 
-      if (outcome.__aborted || abortController.signal.aborted) {
-        const why = turnState.abortReason || outcome.reason || 'aborted';
+      if (outcome.__aborted || abortController.signal.aborted || (outcome.res && outcome.res.aborted)) {
+        const why = turnState.abortReason || outcome.reason || (outcome.res && outcome.res.reason) || 'aborted';
         turnState.status = 'aborted';
         writeAbortFrameOnce(turnState, why);
         stats.abortedTurns++;
-        emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, reason: why });
+        if (!turnState.abortedEmitted) {
+          emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, step: turnState.steps, maxSteps: turnState.maxSteps, reason: why });
+        }
         return {
           ok: false,
           aborted: true,
           reason: why,
           sessionId: sid,
           turnId,
-          steps: turnState.step,
+          text: String((outcome.res && outcome.res.text) || ''),
+          steps: Number((outcome.res && outcome.res.steps) || turnState.steps),
+          maxSteps: turnState.maxSteps,
           durationMs,
           appliedSteers: turnState.appliedSteers.slice(),
         };
@@ -433,7 +481,8 @@ export function createHarnessRuntime({
           sessionId: sid,
           turnId,
           text: String(res.text || ''),
-          steps: Number(res.steps) || turnState.step,
+          steps: Number(res.steps) || turnState.steps,
+          maxSteps: res.maxSteps !== undefined ? res.maxSteps : turnState.maxSteps,
           durationMs,
           error: String(res.error),
           appliedSteers: turnState.appliedSteers.slice(),
@@ -448,9 +497,13 @@ export function createHarnessRuntime({
         sessionId: sid,
         turnId,
         text: String(res.text || ''),
-        steps: Number(res.steps) || turnState.step,
+        steps: Number(res.steps) || turnState.steps,
+        maxSteps: res.maxSteps !== undefined ? res.maxSteps : turnState.maxSteps,
         durationMs,
         appliedSteers: turnState.appliedSteers.slice(),
+        ...(res.maxStepsReached ? { maxStepsReached: true, canContinue: res.canContinue !== false } : {}),
+        ...(res.safetyCap !== undefined ? { safetyCap: res.safetyCap } : {}),
+        ...(res.loopGuardTriggered ? { loopGuardTriggered: true, repeatCount: res.repeatCount, reason: res.reason } : {}),
         ...(res.huanqiBreak ? { huanqiBreak: res.huanqiBreak } : {}),
       };
     } catch (err) {
@@ -544,6 +597,7 @@ export function createHarnessRuntime({
     background = false,
     onEvent = null,
     timeoutMs = 0,
+    maxSteps = undefined,
     cwd = process.cwd(),
     systemContext = '',
     llmCall = null,
@@ -610,6 +664,7 @@ export function createHarnessRuntime({
       subtaskId,
       onEvent,
       timeoutMs,
+      ...(maxSteps !== undefined ? { maxSteps } : {}),
       systemContext,
       llmCall,
     }).then((turnRes) => {
@@ -724,6 +779,8 @@ export function createHarnessRuntime({
       startedAt: t.startedAtIso,
       elapsedMs: now - t.startedAt,
       step: t.step,
+      steps: t.steps,
+      maxSteps: t.maxSteps,
       pendingSteersCount: t.steerQueue.length,
       appliedSteersCount: t.appliedSteers.length,
       eventsCount: t.eventsCount,

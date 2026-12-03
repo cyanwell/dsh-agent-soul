@@ -440,6 +440,22 @@ data/
 
 ## 更新记录
 
+### 1.5.1 v4（2026-12-03）
+- **原生 Rust GPU 桌面端旗舰 UI 重构、内置完全体 Harness（解除 12 步硬限 + 全量 75+ 灵魂/插件工具桥接）与 1.5.0 外部核验全项清零**：
+  - **原生 Rust GPU 桌面端高定美学重制（`AgentSoulNative.exe`）**：
+    - 新建 `ui_kit.rs` 全套 19 种 `egui::Painter` 抗锯齿矢量图标与「墨曜极光 Obsidian Aurora v2」暗玻璃组件库，**彻底消除 Windows `msyh.ttc` 下的所有 `□` 豆腐块符号与白底/刺眼纯色默认控件**（单测源码级静态门禁 + 控件亮度门禁）。
+    - **3D 透视星系舞台（`galaxy.rs`）**：重构为 26 层连续指数衰减体积辉光星核 + 双层反向星盘刻线 + 60° 黄金相位分布的 3D 倾斜透视 Z-Depth 分层星轨 + 10 节彗尾光点 + 4 轮防重叠玻璃标签 + 140 颗三层视差星尘；新增底部共享 Soul 六层（`0 核球总览 · Ⅰ–Ⅵ`）一镜到底胶囊 Dock、丝滑镜头推拉与右侧半透明毛玻璃层详情滑出抽屉。
+    - **Live2D 二级物理编舞舞台（`live2d.rs`）**：升级 7 节点二级耦合阻尼弹簧物理 + 36×3 共享顶点单 draw-call GPU Mesh 解剖学柔变形 + 300ms 光学交叉淡入淡出 + 20 层体积极光背光与 3D 月辉法阵 + 5 套多阶段连贯编舞与蓝紫双螺旋晶蝶阵，与 Soul 六层光谱一镜到底联动。
+    - **五大工作台全面高定化并接通 v1.5.0 全部接口（`panels.rs` / `models.rs` / `api.rs`）**：体征环形仪表与实时延迟火花折线、ECHO 四路真检索与原文抽屉、SQLite《墨》主动记忆分类流/受控写入/双向溯源、HMM 图脉冲 Top-1 主推卡与可视化推理链时间轴、GPU 矢量双核拓扑星轨画布与跨平台联邦星际节点连线画布。
+  - **内置完全体 Harness（真正可用的双核引擎）**：
+    - 彻底移除 `src/agent/loop.mjs` 的 `MAX_STEPS = 12` 硬上限，默认升级为 **120 步**（支持 `config.harness.maxSteps` / 请求级覆盖 / `0` 无限续航 + 500 步防失控兜底）；新增智能重复死循环守卫（先温和提醒换策略、持续无进展再熔断）、近限 3 步温柔提示、结构化 `step_limit` 一键续跑回执、只读工具批并发执行、以及完整 `AbortSignal` 优雅中止与实时 `Steer` 纠偏注入。
+    - 新增 `src/harness/soul-tools-bridge.mjs`：将 AgentSoul v4 全部 42 个 `soul_*` / `qq_*` 工具（ECHO 检索、SQLite《墨》读写溯源、HMM 脉冲、人格/自我/换气/跨平台联邦）、4 个原生多会话编排工具（`harness_spawn_subtask` / `list_subtasks` / `steer` / `abort`）以及热重载插件动态工具完整桥接进原生 Harness（工具面升级至 75+），100% 复用 `write-manifest.mjs` 与只读/人签安全闸门。
+    - `POST /api/turn` 全面路由至 `harnessRuntime.runTurn()`；对话页 `/chat` 新增 `120 步 / 300 步 / ∞ 无限` 切换胶囊、流式实时步数胶囊、运行中 `⚡ 插话` 与 `⏹ 停止`、以及 `▶ 继续执行 (+80 步)` / `(∞)` 一键无缝续跑。
+  - **1.5.0 外部核验全项清零与跨平台工程加固**：
+    - 全仓 10 处 `clampInt` 修复（彻底根治 `limit=null` 静默被夹成 `1` 的 P0 Bug，并补强不传 `limit`/`context` 的硬单测）；
+    - 新增 `.gitattributes` 锁定 `tools/fixtures/** -text` 保障 CRLF 字节保真；修复 Linux 容器下 `direct-main-preflight-selftest` 与 `echo-index-source-snapshot-import-selftest` 跨平台路径断言；
+    - 补齐 `package.json` 测试/构建脚本（`npm test` / `build:kernel` / `build:desktop`，开发测试前需先编译 `native/agent-soul-kernel`）与 `config.release.json` 的 `echoLive`/`ledger` 默认模板段；首装种子失败改为脱敏警告日志不再静默吞错。
+
 ### 1.5.0 v4（2026-12-03）
 - **原生 Rust GPU 桌面端、SQLite 主动记忆《墨》、HMM 图脉冲单条主动推送与全量工程加固正式版**：
   - **纯原生 Rust GPU 桌面客户端（`native/agent-soul-desktop` → `bin/AgentSoulNative.exe`）**：基于 `eframe/egui`（OpenGL GPU 渲染）+ `tokio/hyper` 打造，**零 WebView2、零浏览器套壳、零外部 MinGW DLL 依赖**（~9.8 MB），自带 Windows 系统中文字体加载（`msyh.ttc`）、Windows JobObject 进程树生命周期管理（支持取消「关窗停 Core」时主动清除 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）、6 大实连 API 工作台与 `--self-check` 无头自检，`findUserPathsInBinary` 零路径泄露。

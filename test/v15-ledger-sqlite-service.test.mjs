@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { openMetaStore } from '../src/db/index.mjs';
+import { handleLedgerHttp } from '../src/web/ledger-http.mjs';
 import {
   inspectLedgerMigration,
   migrateLedgerJsonlToSqlite,
@@ -602,6 +604,65 @@ test('5. ensureFirstInstallSeed 首装自动种 container + fact，二次调用�
       svc.close();
     }
   } finally {
+    cleanupTmpDir(dir);
+  }
+});
+
+test('6. handleLedgerHttp /api/ledger/list 缺省 limit 回退默认返回全部命中，绝不截断成 1 条', async () => {
+  const dir = makeTmpDir('as-v15-ledger-http-');
+  const dbPath = path.join(dir, 'meta.sqlite');
+  const svc = createLedgerService({ dbPath, defaultSessionId: LEAD_SESSION });
+  const server = http.createServer(async (req, res) => {
+    const handled = await handleLedgerHttp(req, res, { ledgerService: svc, readonly: false });
+    if (!handled) {
+      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false }));
+    }
+  });
+  const getJson = (port, reqPath) => new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port, path: reqPath }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+    }).on('error', reject);
+  });
+
+  try {
+    for (let i = 1; i <= 5; i += 1) {
+      const r = await svc.append({ type: 'fact', text: '分页默认验证事实 #' + i });
+      assert.equal(r.ok, true);
+    }
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    // 不传 limit：必须返回全部 5 条（> 1）
+    const rDefault = await getJson(port, '/api/ledger/list');
+    assert.equal(rDefault.status, 200);
+    assert.equal(rDefault.json.ok, true);
+    assert.equal(rDefault.json.total, 5);
+    assert.equal(rDefault.json.count, 5);
+    assert.equal(rDefault.json.rows.length, 5);
+
+    // 缺失/空串/0/负数/非数字 limit：一律回退默认值 60 并返回全部 5 条
+    for (const bad of ['', '0', '-2', 'abc']) {
+      const rBad = await getJson(port, '/api/ledger/list?limit=' + encodeURIComponent(bad));
+      assert.equal(rBad.status, 200);
+      assert.equal(rBad.json.count, 5, `limit=${JSON.stringify(bad)} 应返回全部 5 条`);
+      assert.equal(rBad.json.rows.length, 5);
+    }
+
+    // 显式合法正数与正小数边界
+    const rTwo = await getJson(port, '/api/ledger/list?limit=2');
+    assert.equal(rTwo.status, 200);
+    assert.equal(rTwo.json.count, 2);
+    assert.equal(rTwo.json.rows.length, 2);
+
+    const rFrac = await getJson(port, '/api/ledger/list?limit=0.5');
+    assert.equal(rFrac.status, 200);
+    assert.equal(rFrac.json.count, 1, '正小数 0.5 应安全夹到 min=1 而非 0');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    svc.close();
     cleanupTmpDir(dir);
   }
 });

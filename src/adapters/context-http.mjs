@@ -655,7 +655,9 @@ export async function handleContextApi (req, res, o) {
       const u = new URL(req.url, 'http://x')
       const sessionId = String(u.searchParams.get('sessionId') || '').trim()
       if (!sessionId) { sendJson(res, 400, { ok: false, error: '缺 sessionId' }); return true }
-      const limit = Number(u.searchParams.get('limit') || 0) || undefined
+      const rawLimit = u.searchParams.get('limit')
+      const parsedLimit = (rawLimit === null || rawLimit === undefined || String(rawLimit).trim() === '') ? NaN : Number(rawLimit)
+      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.max(1, Math.floor(parsedLimit)) : undefined
       const r = await dispatch.candidates({ sessionId, limit })
       // ★ B：过滤掉已经清过的（它们还在日志里，但上下文里已被替换）
       if (r && r.ok && Array.isArray(r.items)) {

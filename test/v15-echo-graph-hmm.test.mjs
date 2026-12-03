@@ -13,7 +13,7 @@ import {
   computeTopicSimilarity,
   createEchoGraphHmmTracker,
 } from '../src/db/echo-graph-hmm.mjs';
-import { handleEchoQueryHttp, isEchoQueryPath } from '../src/web/echo-query-http.mjs';
+import { handleEchoQueryHttp, isEchoQueryPath, clampInt } from '../src/web/echo-query-http.mjs';
 import { classifyOnnxLoadError, createBgeEmbedder, buildModelFingerprint } from '../tools/echo-embed.mjs';
 
 const sha256 = (text) => createHash('sha256').update(String(text), 'utf8').digest('hex');
@@ -523,6 +523,40 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     assert.equal(rSentinel.json.engine, 'echo-fts');
     assert.equal(rSentinel.json.results.length, 0, '/api/echo/search 绝不能命中仅在 frame_fts 里的记录');
 
+    // 4a-0. P0 回归锁定：clampInt(null/''/0/负数) 不得把默认 limit 夹成 1，且 min=0 允许显式传 '0'
+    assert.equal(clampInt(null, 20, 1, 100), 20);
+    assert.equal(clampInt(undefined, 10, 1, 50), 10);
+    assert.equal(clampInt('', 20, 1, 100), 20);
+    assert.equal(clampInt('   ', 20, 1, 100), 20);
+    assert.equal(clampInt('abc', 20, 1, 100), 20);
+    assert.equal(clampInt('0', 20, 1, 100), 20);
+    assert.equal(clampInt('-5', 20, 1, 100), 20);
+    assert.equal(clampInt('12', 20, 1, 100), 12);
+    assert.equal(clampInt('999', 20, 1, 100), 100);
+    assert.equal(clampInt(null, 3, 0, 10), 3);
+    assert.equal(clampInt('', 3, 0, 10), 3);
+    assert.equal(clampInt('0', 3, 0, 10), 0);
+
+    // 不传 limit 请求 /api/echo/search：必须返回全部多条命中（3 条 words + 1 条 summary = 4），绝不静默截断成 1 条
+    const rDefaultAll = await httpReq(port, 'GET', '/api/echo/search?q=' + encodeURIComponent('辊压'));
+    assert.equal(rDefaultAll.status, 200);
+    assert.equal(rDefaultAll.json.ok, true);
+    assert.equal(rDefaultAll.json.counts.words, 3, '不传 limit 时 words 应返回全部 3 条命中');
+    assert.equal(rDefaultAll.json.counts.summaries, 1, '不传 limit 时 summaries 应返回全部 1 条命中');
+    assert.equal(rDefaultAll.json.counts.total, 4, '不传 limit 时 total 必须等于全部命中数 4（> 1）');
+    assert.equal(rDefaultAll.json.results.length, 4, '不传 limit 时 results.length 必须等于全部命中数 4（> 1）');
+
+    for (const badLimit of ['', '0', '-3', 'abc']) {
+      const rFallback = await httpReq(
+        port,
+        'GET',
+        '/api/echo/search?q=' + encodeURIComponent('辊压') + '&surface=words&limit=' + encodeURIComponent(badLimit),
+      );
+      assert.equal(rFallback.status, 200);
+      assert.equal(rFallback.json.counts.total, 3, `limit=${JSON.stringify(badLimit)} 应回退默认并返回全部 3 条`);
+      assert.equal(rFallback.json.results.length, 3);
+    }
+
     const rWords = await httpReq(port, 'GET', '/api/echo/search?q=' + encodeURIComponent('辊压') + '&surface=words&limit=10');
     assert.equal(rWords.status, 200);
     assert.equal(rWords.json.ok, true);
@@ -541,7 +575,13 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     assert.equal(rBadSurf.status, 400);
     assert.equal(rBadSurf.json.code, 'INVALID_INPUT');
 
-    // 4b. GET /api/echo/graph —— 真走 echoGraphSearch，支持 4 字中文短语并带边权重、ptr、snippet
+    // 4b. GET /api/echo/graph —— 不传 limit 时必须返回全部多条命中（> 1），绝不再被 clampInt(null) 截断成 1 条
+    const rGraphDefault = await httpReq(port, 'GET', '/api/echo/graph?q=' + encodeURIComponent('硅胶发泡'));
+    assert.equal(rGraphDefault.status, 200);
+    assert.equal(rGraphDefault.json.ok, true);
+    assert.equal(rGraphDefault.json.engine, 'echo-graph');
+    assert.ok(rGraphDefault.json.results.length >= 2, '不传 limit 时 /api/echo/graph 必须返回多条命中，实际 ' + rGraphDefault.json.results.length);
+
     const rGraph = await httpReq(port, 'GET', '/api/echo/graph?q=' + encodeURIComponent('硅胶发泡') + '&limit=5');
     assert.equal(rGraph.status, 200);
     assert.equal(rGraph.json.ok, true);
@@ -551,7 +591,18 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     assert.ok(rGraph.json.results.every((x) => typeof x.ptr === 'string' && typeof x.edgeWeight === 'number'));
     assert.ok(rGraph.json.results.some((x) => typeof x.snippet === 'string' && x.snippet.includes('硅胶')));
 
-    // 4c. GET /api/echo/open —— 真调 echoOpen + 上下文邻居 + ack 鉴权守护
+    // 4c. GET /api/echo/open —— 真调 echoOpen + 缺省 context=3 vs 显式 context=0 + ack 鉴权守护
+    const rOpenDefaultCtx = await httpReq(port, 'GET', '/api/echo/open?ptr=' + encodeURIComponent('log:session-silicone-lab#seq=3'));
+    assert.equal(rOpenDefaultCtx.status, 200);
+    assert.equal(rOpenDefaultCtx.json.ok, true);
+    assert.equal(rOpenDefaultCtx.json.context.before.length, 2, '不传 context 时默认半径 3 应返回前 2 条邻居，而非 0');
+    assert.equal(rOpenDefaultCtx.json.context.after.length, 1, '不传 context 时默认半径 3 应返回后 1 条邻居，而非 0');
+
+    const rOpenZeroCtx = await httpReq(port, 'GET', '/api/echo/open?ptr=' + encodeURIComponent('log:session-silicone-lab#seq=3') + '&context=0');
+    assert.equal(rOpenZeroCtx.status, 200);
+    assert.equal(rOpenZeroCtx.json.context.before.length, 0, '显式传 context=0 必须合法返回 0 条邻居');
+    assert.equal(rOpenZeroCtx.json.context.after.length, 0, '显式传 context=0 必须合法返回 0 条邻居');
+
     const rOpenWord = await httpReq(port, 'GET', '/api/echo/open?ptr=' + encodeURIComponent('log:session-silicone-lab#seq=3') + '&context=2');
     assert.equal(rOpenWord.status, 200);
     assert.equal(rOpenWord.json.ok, true);

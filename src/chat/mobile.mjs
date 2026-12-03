@@ -519,7 +519,11 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
         }
         const file = path.join(store.dir(r.id), 'frames.jsonl');
         const tail = tailFrames(file, S.tailBytes);
-        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || S.recentLimit));
+        const rawLimit = url.searchParams.get('limit');
+        const parsedLimit = (rawLimit === null || rawLimit === undefined || String(rawLimit).trim() === '') ? NaN : Number(rawLimit);
+        const limit = Number.isFinite(parsedLimit) && parsedLimit > 0
+          ? Math.min(200, Math.max(1, Math.floor(parsedLimit)))
+          : Math.min(200, Math.max(1, S.recentLimit));
         const afterRaw = url.searchParams.get('after');
         const beforeRaw = url.searchParams.get('before');
         const after = afterRaw != null && afterRaw !== '' ? Number(afterRaw) : null;

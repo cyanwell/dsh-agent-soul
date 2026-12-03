@@ -212,6 +212,7 @@ const CFG_RESTART_WHY = {
   soul: '书房索引第一次用到时建好并常驻，不会自己重建。',
   server: '监听地址在 server.listen() 那一刻定死；SessionStore 也只在启动时拿一次数据目录。',
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
+  harness: '默认步数上限与死循环守卫在启动时读取配置；对话页可随时按单回合实时覆盖步数上限。',
 };
 
 /**
@@ -395,6 +396,20 @@ const CFG_GROUPS = [
         note: '单次请求最多等多久。超时就按 read-fail 处理（面板写读不到），不拖住整页。' },
       { key: 'integrations.staleMs', label: '过期窗', type: 'int', min: 1000, max: 600000, unit: 'ms', restart: true,
         note: '上次读到的值最多还能顶多久；过了这个窗口就退回 unavailable / unreachable —— 不拿旧数冒充实况。' },
+    ],
+  },
+  {
+    id: 'harness', name: '原生 Harness 引擎',
+    note: '内置完全体 AgentLoop 的默认步数上限、死循环守卫、只读并发与灵魂全工具桥接。',
+    fields: [
+      { key: 'harness.maxSteps', label: '单回合步数上限', type: 'int', min: 0, max: 500, unit: 'steps', restart: true,
+        note: '默认 120 步；填 0 进入无限续航模式（内置 500 步防失控兜底）。对话页支持单回合实时切换。' },
+      { key: 'harness.loopRepeatLimit', label: '死循环提醒阈值', type: 'int', min: 0, max: 50, unit: 'times', restart: true,
+        note: '连续多次以完全相同的工具与参数调用且无新进展时先提醒换策略，再持续 2 次安全熔断；0 表示关闭。' },
+      { key: 'harness.parallelReadOnlyTools', label: '只读工具并发批处理', type: 'bool', restart: true,
+        note: '同轮多个纯只读工具调用并行执行并严格按原顺序落帧，含写工具时自动保持串行。' },
+      { key: 'harness.bridgeSoulTools', label: '桥接全部灵魂工具', type: 'bool', restart: true,
+        note: '自动将全部 42 个 AgentSoul v4 MCP 工具、多会话编排工具与热重载插件工具接入内置 Harness。' },
     ],
   },
 ];
@@ -1699,7 +1714,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const u = new URL(req.url, 'http://x');
         const wantSid = u.searchParams.get('session') || '';
         const wantKind = u.searchParams.get('kind') || '';
-        const lim = Math.max(1, Math.min(200, Number(u.searchParams.get('limit')) || 30));
+        const rawLim = u.searchParams.get('limit');
+        const parsedLim = (rawLim === null || rawLim === undefined || String(rawLim).trim() === '') ? NaN : Number(rawLim);
+        const lim = Number.isFinite(parsedLim) && parsedLim > 0 ? Math.max(1, Math.min(200, Math.floor(parsedLim))) : 30;
         try {
           if (kernel && kernel.isReady && kernel.isReady()) {
             const kd = await kernel.diagnose({ session: wantSid, kind: wantKind, limit: lim, cached: false }, 8000).catch(() => null);
@@ -1951,7 +1968,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           apiKeyRef: refDesc.kind === 'empty' ? null : refDesc.display,
           apiKeyRefKind: refDesc.kind,
           apiKeyRefValid: refDesc.valid,
-          tools: [...tools.tools.keys()],
+          tools: (() => {
+            try {
+              if (globalThis.__soulToolsBridge && typeof globalThis.__soulToolsBridge.syncPluginTools === 'function') {
+                globalThis.__soulToolsBridge.syncPluginTools();
+              }
+            } catch { /* ignore */ }
+            return [...tools.tools.keys()];
+          })(),
+          harness: {
+            maxSteps: (config && config.harness && config.harness.maxSteps !== undefined) ? config.harness.maxSteps : 120,
+            parallelReadOnlyTools: !(config && config.harness && config.harness.parallelReadOnlyTools === false),
+            bridgeSoulTools: !(config && config.harness && config.harness.bridgeSoulTools === false),
+          },
           sessions: fastSessions,
       // ★★★ 2026-11-21：把「无宿主」与「有宿主但无会话」分开（用户报告 #1 的建议 2）。
       //
@@ -2301,8 +2330,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       // —— 读会话帧（支持 ?tail=200 高速尾读，优先走 Rust 内核或轻量尾读，不把 347MB 整文件载入 V8 堆） ——
       const mFrames = p.match(/^\/api\/session\/([\w-]+)\/frames$/);
       if (mFrames && req.method === 'GET') {
-        const tailParam = url.searchParams.get('tail') || url.searchParams.get('limit');
-        const wantTail = tailParam ? Math.max(1, Math.min(2000, Number(tailParam) || 200)) : 0;
+        const tailParam = url.searchParams.get('tail') ?? url.searchParams.get('limit');
+        const wantTail = (() => {
+          if (tailParam === null || tailParam === undefined || String(tailParam).trim() === '') return 0;
+          const n = Number(tailParam);
+          if (!Number.isFinite(n) || n <= 0) return 200;
+          return Math.max(1, Math.min(2000, Math.floor(n)));
+        })();
         if (wantTail > 0) {
           if (kernel && kernel.isReady && kernel.isReady() && typeof kernel.readRecentFrames === 'function') {
             const kr = await kernel.readRecentFrames(mFrames[1], { limit: wantTail, tail: true, timeoutMs: 2500 }).catch(() => null);
@@ -2488,28 +2522,109 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
     if (p === '/api/turn' && req.method === 'POST') {
         const body = await readBody(req);
-        const sessionId = body.sessionId;
-        const text = String(body.text || '').trim();
-        if (!sessionId || !text) return json(res, 400, { error: '缺 sessionId 或 text' });
+        const sessionId = String((body && body.sessionId) || '').trim();
+        const continueTurn = Boolean(body && body.continueTurn === true);
+        const text = String((body && body.text) || '').trim();
+        if (!sessionId || (!continueTurn && !text)) {
+          return json(res, 400, { error: '缺 sessionId 或 text' });
+        }
+
+        const rawMaxSteps = body ? body.maxSteps : undefined;
+        let hasMaxSteps = false;
+        let parsedMaxSteps = undefined;
+        if (rawMaxSteps !== undefined && rawMaxSteps !== null && rawMaxSteps !== '') {
+          const n = Number(rawMaxSteps);
+          if (!Number.isFinite(n) || n < 0) {
+            return json(res, 400, { error: 'maxSteps 必须为非负整数（0 表示无限续航）' });
+          }
+          hasMaxSteps = true;
+          parsedMaxSteps = Math.floor(n);
+        }
+
         const s = store.load(sessionId);
         if (!s) return json(res, 404, { error: '会话不存在' });
 
-        store.append(sessionId, FRAME.USER, { text });
+        if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(sessionId)) {
+          return json(res, 409, {
+            ok: false,
+            busy: true,
+            error: '该会话已有正在运行的回合（可调用 /api/harness/steer 插话纠偏或 /api/harness/abort 停止）',
+          });
+        }
+
+        if (text) {
+          store.append(sessionId, FRAME.USER, continueTurn ? { text, continueTurn: true } : { text });
+        } else if (continueTurn) {
+          store.append(sessionId, FRAME.USER, {
+            text: '请继续执行上一步未完成的任务，沿当前进度无缝推进。',
+            continueTurn: true,
+          });
+        }
+
+        const effectiveMaxSteps = hasMaxSteps
+          ? parsedMaxSteps
+          : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120);
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
           'Connection': 'keep-alive',
         });
-        const send = (obj) => { try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* 客户端断了 */ } };
-        send({ kind: 'start', sessionId });
+        const send = (obj) => {
+          if (res.writableEnded || res.destroyed) return;
+          try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* 客户端断了 */ }
+        };
+        send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
 
-        try {
-          await loop.turn(sessionId, (e) => send(e));
-        } catch (e) {
-          send({ kind: 'error', message: String((e && e.message) || e) });
+        let turnOutcome = null;
+        if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
+          // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
+          const onResClose = () => {
+            if (!res.writableEnded) {
+              try { harnessRuntime.abort(sessionId, 'client_disconnected', { cascade: false }); } catch { /* ignore */ }
+            }
+          };
+          res.on('close', onResClose);
+          try {
+            turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
+              ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+              onEvent: (e) => send(e),
+            });
+          } catch (e) {
+            send({ kind: 'error', message: String((e && e.message) || e) });
+          } finally {
+            try { res.off('close', onResClose); } catch { /* ignore */ }
+          }
+        } else {
+          const fallbackAc = new AbortController();
+          const onResClose = () => {
+            if (!res.writableEnded) {
+              try { fallbackAc.abort('client_disconnected'); } catch { /* ignore */ }
+            }
+          };
+          res.on('close', onResClose);
+          try {
+            turnOutcome = await loop.turn(sessionId, (e) => send(e), {
+              ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+              signal: fallbackAc.signal,
+            });
+          } catch (e) {
+            send({ kind: 'error', message: String((e && e.message) || e) });
+          } finally {
+            try { res.off('close', onResClose); } catch { /* ignore */ }
+          }
         }
-        send({ kind: 'end' });
+
+        send({
+          kind: 'end',
+          sessionId,
+          steps: turnOutcome && Number.isFinite(Number(turnOutcome.steps)) ? Number(turnOutcome.steps) : undefined,
+          maxSteps: turnOutcome && turnOutcome.maxSteps !== undefined ? turnOutcome.maxSteps : effectiveMaxSteps,
+          maxStepsReached: Boolean(turnOutcome && turnOutcome.maxStepsReached),
+          canContinue: Boolean(turnOutcome && turnOutcome.canContinue),
+          aborted: Boolean(turnOutcome && turnOutcome.aborted),
+          loopGuardTriggered: Boolean(turnOutcome && turnOutcome.loopGuardTriggered),
+        });
         return res.end();
       }
 

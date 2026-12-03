@@ -217,9 +217,11 @@ function checkAuth(req, res, url, deps) {
   return false;
 }
 
-function clampInt(raw, fallback, min, max) {
+export function clampInt(raw, fallback, min, max) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
+  if (min >= 1 && n <= 0) return fallback;
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
@@ -533,7 +535,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const hmmSession = String(url.searchParams.get('session') || '').trim() || null;
     const echoSourceId = String(url.searchParams.get('echoSourceId') || '').trim() || undefined;
     const echoSession = String(url.searchParams.get('echoSession') || '').trim() || undefined;
-    const halfLifeDays = url.searchParams.get('halfLifeDays') ? clampInt(url.searchParams.get('halfLifeDays'), 180, 1, 3650) : undefined;
+    const rawHalfLife = url.searchParams.get('halfLifeDays');
+    const halfLifeDays = rawHalfLife !== null && rawHalfLife.trim() !== ''
+      ? clampInt(rawHalfLife, 180, 1, 3650)
+      : undefined;
 
     const opened = openReadonlyMeta(deps, metaDbPath);
     if (!opened.store) {

@@ -1,9 +1,13 @@
-// 回合驱动 —— 一次对话怎么走完
+// 回合驱动 —— AgentSoul v4 原生完全体 Harness 引擎
 //
-// ★ 这是解耦里唯一「没有参考实现」的部分。设计取最小闭环：
-//   组装上下文 → 调模型 → 有工具就执行再调 → 没有就结束。
-//   每一步都写帧（写入即索引）。
+// ★ 核心能力：
+//   1. 解除 12 步硬编码上限：默认 120 步，支持三级覆盖与 maxSteps===0 无限续航模式（内置 500 步安全兜底）；
+//   2. 智能死循环守卫：追踪 toolName + canonicalArgsHash 与工具进展，连续重复先温和提醒换策略，执迷不悟再安全熔断；
+//   3. 近限温柔提醒 + 结构化续跑回执（step_limit / canContinue:true），支持前端一键无缝续跑；
+//   4. 真正的 AbortSignal 优雅中断 + 实时 Steer 纠偏注入 + 实时步数进度事件；
+//   5. 无副作用只读工具 Promise.all 并发批处理，同时严格按原调用顺序落帧与合并 tool_calls 消息。
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FRAME } from '../session/frame.mjs';
@@ -12,22 +16,157 @@ import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
 import { DeclWindow } from './decl-window.mjs';
 
-const MAX_STEPS = 12;   // 一次回合内最多的「模型调用」次数，防死循环
+export const DEFAULT_MAX_STEPS = 120;
+export const HARD_SAFETY_CAP = 500;
+export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
+
+/** 明确无副作用的只读工具白名单（仅白名单内工具允许同批并发执行） */
+export const READ_ONLY_PARALLEL_TOOLS = new Set([
+  // 内置文件与工作区只读检索
+  'read_file',
+  'read_file_range',
+  'list_dir',
+  'glob',
+  'glob_files',
+  'grep',
+  'grep_files',
+  'workspace_status',
+  // ECHO / 记忆 / 账本 / 体检只读工具
+  'soul_echo_search',
+  'soul_echo_graph',
+  'soul_echo_open',
+  'soul_echo_stats',
+  'soul_echo_semantic_search',
+  'soul_echo_window_search',
+  'soul_ledger',
+  'soul_ledger_trace',
+  'soul_recall',
+  'soul_self',
+  'soul_persona',
+  'soul_sessions',
+  'soul_frame',
+  'soul_query',
+  'soul_grep',
+  'soul_file',
+  'soul_skill',
+  'soul_context',
+  'soul_autonomy',
+  'soul_mnemon',
+  'soul_health',
+  'soul_diagnose',
+  'soul_federation_peers',
+  'soul_federation_inbox',
+  'soul_echo_pulse',
+  // 原生编排只读观测
+  'harness_list_subtasks',
+]);
+
+function isParallelReadOnlyCall(call) {
+  if (!call || typeof call.name !== 'string') return false;
+  const name = call.name;
+  if (!READ_ONLY_PARALLEL_TOOLS.has(name)) return false;
+  const args = (call.args && typeof call.args === 'object') ? call.args : {};
+  // 部分工具在显式带写参数时降级为串行执行，兼顾速度与绝对安全
+  if (name === 'soul_echo_graph' && args.track === true) return false;
+  if (name === 'soul_ledger' && String(args.action || '').toLowerCase() === 'write') return false;
+  if (name === 'soul_federation_inbox' && (args.markRead === true || Boolean(args.ackMessageId))) return false;
+  if (name === 'soul_echo_pulse' && String(args.action || 'state').toLowerCase() !== 'state') return false;
+  return true;
+}
+
+function parseNonNegativeInt(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.floor(n);
+}
+
+function parsePositiveInt(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.floor(n);
+}
+
+/**
+ * 解析回合步数上限：
+ *   优先级：turnOpts.maxSteps > config.harness?.maxSteps > config.agent?.maxSteps > DEFAULT_MAX_STEPS (120)
+ *   当解析结果为 0 时进入无限续航模式，仅以 HARD_SAFETY_CAP (500) 作防失控兜底。
+ */
+export function resolveStepBudget(turnOpts = {}, config = {}) {
+  const candidates = [
+    turnOpts && turnOpts.maxSteps,
+    config && config.harness && config.harness.maxSteps,
+    config && config.agent && config.agent.maxSteps,
+  ];
+  let requested = null;
+  for (const c of candidates) {
+    const parsed = parseNonNegativeInt(c);
+    if (parsed !== null) {
+      requested = parsed;
+      break;
+    }
+  }
+  if (requested === null) requested = DEFAULT_MAX_STEPS;
+
+  if (requested === 0) {
+    const safetyCap = parsePositiveInt(
+      (turnOpts && turnOpts.hardSafetyCap) ?? (config && config.harness && config.harness.hardSafetyCap),
+      HARD_SAFETY_CAP
+    );
+    return { unlimited: true, maxSteps: 0, stepCap: safetyCap };
+  }
+  return { unlimited: false, maxSteps: requested, stepCap: requested };
+}
+
+function canonicalizeValue(val) {
+  if (val === null || val === undefined) return String(val);
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) return '[' + val.map(canonicalizeValue).join(',') + ']';
+  const keys = Object.keys(val).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalizeValue(val[k])).join(',') + '}';
+}
+
+function shortSha1(text) {
+  return crypto.createHash('sha1').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+function buildBatchCallSignature(toolCalls) {
+  return (toolCalls || [])
+    .map((c) => String(c.name || '') + ':' + shortSha1(canonicalizeValue(c.args || {})))
+    .join('|');
+}
+
+function buildBatchResultSignature(results) {
+  return shortSha1(
+    (results || [])
+      .map((r) => (r.ok ? '1:' : '0:') + String(r.content || '').slice(0, 4000))
+      .join('\u0000')
+  );
+}
+
+function normalizeSteerTexts(items) {
+  if (!Array.isArray(items) || !items.length) return [];
+  const out = [];
+  for (const item of items) {
+    const t = typeof item === 'string'
+      ? item.trim()
+      : String((item && item.text) == null ? '' : item.text).trim();
+    if (t) out.push(t);
+  }
+  return out;
+}
 
 export class AgentLoop {
   constructor({ store, llm, tools, config }) {
     this.store = store;
     this.llm = llm;
     this.tools = tools;
-    this.config = config;
+    this.config = config || {};
     this.personaCache = null;
     /** 器官钩子：每次模型调用前后会被通知。见 organs/ 目录。 */
     this.organs = [];
     // ★ 换气的跨轮窗口：连续 3 轮推理多样性都收敛 → 判退化。
-    //   它和流式守卫（process-guard）是两件事，不能互相替代：
-    //     · 流式：这一轮里多样性已经极低 → **就地切**（止损）
-    //     · 跨轮：连续 3 轮都低 → **判它是陷进去了**（定性）
-    //   流式拿不到「连续几轮」，跨轮拿不到「流还没结束」。
     this.declWindow = new DeclWindow(this.config.huanqi && this.config.huanqi.declWindowOptions);
   }
 
@@ -35,7 +174,7 @@ export class AgentLoop {
   personaText() {
     // 有 PersonaLayer 就用它（分层 + 可见裁剪）；否则退回旧的文件拼接
     if (this.personaLayer) {
-      try { return this.personaLayer.render().text; } catch (e) { /* 退回 */ }
+      try { return this.personaLayer.render().text; } catch { /* 退回 */ }
     }
     const files = (this.config.persona && this.config.persona.files) || [];
     if (!files.length) return '';
@@ -51,7 +190,7 @@ export class AgentLoop {
     return text;
   }
 
-  /** 把帧转成 OpenAI 消息 */
+  /** 把帧转成 OpenAI 消息（自动合并连续并发 TOOL_CALL 帧以符合 OpenAI/Anthropic 批调用协议） */
   #framesToMessages(frames) {
     const msgs = [];
     for (const f of frames) {
@@ -62,19 +201,23 @@ export class AgentLoop {
         case FRAME.ASSISTANT:
           msgs.push({ role: 'assistant', content: f.text || '' });
           break;
-        // ★ 2026-11-11：折叠摘要进消息流。用 system 而不是 assistant ——
-        //   它**不是模型说过的话**，是系统告诉它「前面那段被折起来了，门牌在此」。
-        //   冒充 assistant 会让模型以为自己讲过一段总结，那是在替它编记忆。
         case 'summary':
           msgs.push({ role: 'system', content: String(f.text || '') });
           break;
-        case FRAME.TOOL_CALL:
-          msgs.push({
-            role: 'assistant',
-            content: '',
-            tool_calls: [{ id: f.callId, type: 'function', function: { name: f.name, arguments: JSON.stringify(f.args || {}) } }],
-          });
+        case FRAME.TOOL_CALL: {
+          const tc = {
+            id: f.callId,
+            type: 'function',
+            function: { name: f.name, arguments: JSON.stringify(f.args || {}) },
+          };
+          const prev = msgs.length ? msgs[msgs.length - 1] : null;
+          if (prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls) && !prev.content) {
+            prev.tool_calls.push(tc);
+          } else {
+            msgs.push({ role: 'assistant', content: '', tool_calls: [tc] });
+          }
           break;
+        }
         case FRAME.TOOL_RESULT:
           msgs.push({ role: 'tool', tool_call_id: f.callId, content: String(f.content ?? '') });
           break;
@@ -85,11 +228,8 @@ export class AgentLoop {
     return msgs;
   }
 
-  /** 组装 system prompt */
   /**
    * 拼系统提示。
-   * ★ 2026-11-07 加了一个参数：sessionId —— 因为要算「这个会话的上下文用了多少」。
-   *   不传也能跑（退化到不写水位那一段），**绝不让算水位这件事影响对话本身**。
    */
   systemPrompt(sessionId, opts = {}) {
     const p = this.personaText();
@@ -99,7 +239,6 @@ export class AgentLoop {
     const toolLine = reg && reg.tools && reg.tools.size
       ? '\n\n可用工具：' + [...reg.tools.keys()].join('、')
       : '\n\n当前没有注册任何工具。';
-    const extraCtx = opts && opts.extraSystemContext ? '\n\n' + String(opts.extraSystemContext).trim() : '';
     let ctx = '';
     try {
       const { renderContext, usedTokens } = this.__ctxMod || {};
@@ -107,11 +246,6 @@ export class AgentLoop {
         ctx = '\n\n===== 此刻 =====\n' + renderContext({
           at: new Date(),
           idleMs: this.__idleMs,
-          // ★★ 2026-11-11 修一个会误导模型的致命读数：
-          //   原来 usedTokens 数的是「人格 + **全部帧**」，而实际喂给模型的是**预算折叠之后**的那部分。
-          //   实测本会话：它报 252.6%，而真正发出去的只有 keptTokens 那么多 ——
-          //   模型看到「★★★ 还剩 0」会自己开始省着说话，那是纯粹的坏信息。
-          //   现在：跑过一轮就用 __lastBudget 的实测值；没跑过才退回全量估算。
           usedTokens: (() => {
             const b = this.__lastBudget;
             if (b && this.__budgetSession === sessionId) {
@@ -123,12 +257,7 @@ export class AgentLoop {
           watermark: this.config && this.config.context && this.config.context.watermark,
         });
       }
-    } catch { ctx = ''; }   // ★ 算不出来就不写这一段，绝不影响对话
-    // ★★ 2026-11-11（ask_user 的第二半，也是它唯一算数的一半）：
-    //   把「你问过的问题 / 人给的答案」放回上下文。
-    //   没有这一段，ask_user 就是个假工具 —— 问了没人看，答案回来了没人读。
-    //   ★ 只放最近 3 条已回答 + 所有还没答的：多了会挤占人格与此刻的预算。
-    //   ★ 算不出来或没接上，就整段不写 —— 绝不影响对话（与上面 ctx 同一条纪律）。
+    } catch { ctx = ''; }
     let qs = '';
     try {
       const st = globalThis.__questionStore;
@@ -143,12 +272,6 @@ export class AgentLoop {
         }
       }
     } catch { qs = ''; }
-    // ★★★ 2026-11-17（开发者要求把 self 注入搬进 v4）：**自我层排在人格之前**。
-    //   顺序不是随手拍：
-    //     ① 自我层的骨架段**每轮不变** —— 它越靠前，prefix cache 命中的部分越长；
-    //     ② 活体段（此刻 / 距上次 / 本容器）随它变，但只影响它自己那一小截；
-    //     ③ 人格 / 长期约定放在后面：它也是稳定内容，但不该压过「我是谁、硬线在哪」。
-    //   ★ 装配失败一律不写这一段（与 ctx / qs 同一条纪律：**绝不影响对话本身**）。
     let selfLayer = '';
     try {
       const sl = this.__selfLayer;
@@ -167,30 +290,143 @@ export class AgentLoop {
 
   /**
    * 跑一个回合。用户消息已经写进会话（调用方负责）。
-   * @returns { text, steps }
+   * @returns { text, steps, maxSteps?, maxStepsReached?, canContinue?, aborted?, loopGuardTriggered?, error? }
    */
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
     const activeTools = (turnOpts && turnOpts.tools) || this.tools;
-    const llmCallOpts = (turnOpts && turnOpts.llmCall) || undefined;
+    const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || undefined;
+    const signal = (turnOpts && turnOpts.signal) || (baseLlmCallOpts && baseLlmCallOpts.signal) || null;
+    const llmCallOpts = signal
+      ? { ...(baseLlmCallOpts || {}), signal }
+      : baseLlmCallOpts;
+
+    const budget = resolveStepBudget(turnOpts, this.config);
+    const { unlimited, maxSteps, stepCap } = budget;
+
+    const rawRepeatLimit = turnOpts && turnOpts.loopRepeatLimit !== undefined
+      ? turnOpts.loopRepeatLimit
+      : (this.config && this.config.harness && this.config.harness.loopRepeatLimit);
+    const repeatLimit = rawRepeatLimit === false || rawRepeatLimit === 0
+      ? 0
+      : parsePositiveInt(rawRepeatLimit, DEFAULT_LOOP_REPEAT_LIMIT);
+
+    const allowParallel = turnOpts && turnOpts.parallelReadOnlyTools !== undefined
+      ? Boolean(turnOpts.parallelReadOnlyTools)
+      : (this.config && this.config.harness && this.config.harness.parallelReadOnlyTools !== undefined
+        ? Boolean(this.config.harness.parallelReadOnlyTools)
+        : true);
+
+    const consumeSteersFn = (turnOpts && typeof turnOpts.consumeSteers === 'function')
+      ? turnOpts.consumeSteers
+      : null;
+
     let steps = 0;
     let lastText = '';
+    let nearLimitNotified = false;
 
-    while (steps < MAX_STEPS) {
+    // 智能死循环守卫状态
+    let lastCallSig = null;
+    let lastResSig = null;
+    let repeatStreak = 0;
+    let repeatWarnedForSig = null;
+    let pendingRepeatHint = '';
+
+    const finishAborted = (stage, partialText = '') => {
+      const reason = String((signal && signal.reason) || 'aborted');
+      try {
+        this.store.append(sessionId, FRAME.EVENT, {
+          kind: 'turn-aborted',
+          step: steps,
+          stage,
+          reason,
+        });
+      } catch { /* ignore */ }
+      emit({ kind: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
+      return {
+        text: partialText || lastText,
+        steps,
+        maxSteps,
+        aborted: true,
+        reason,
+      };
+    };
+
+    const callLlmWithAbort = (messages, specs, onDelta) => {
+      const llmPromise = Promise.resolve().then(() => this.llm.chatRetry(messages, specs, onDelta, 3, llmCallOpts));
+      if (!signal) return llmPromise;
+      if (signal.aborted) {
+        llmPromise.catch(() => {});
+        const err = new Error('turn aborted');
+        err.__turnAborted = true;
+        return Promise.reject(err);
+      }
+      // 防止 abort 抢先返回时底层迟到 reject 造成 UnhandledPromiseRejection
+      llmPromise.catch(() => {});
+      let onAbort;
+      const abortPromise = new Promise((_, reject) => {
+        onAbort = () => {
+          const err = new Error(String(signal.reason || 'aborted'));
+          err.__turnAborted = true;
+          reject(err);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      return Promise.race([llmPromise, abortPromise]).finally(() => {
+        if (onAbort) {
+          try { signal.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+        }
+      });
+    };
+
+    const ctxCfg = (this.config && this.config.context) || {};
+    const maxFramesCfg = ctxCfg.maxFrames || 60;
+    const maxTokensCfg = ctxCfg.maxTokens || 40000;
+    const keepTailCfg = ctxCfg.keepTailFrames || 10;
+
+    while (steps < stepCap) {
+      if (signal && signal.aborted) {
+        return finishAborted('before-step');
+      }
+
       steps++;
+      emit({
+        kind: 'step',
+        step: steps,
+        maxSteps,
+        unlimited,
+        ...(unlimited ? { safetyCap: stepCap } : {}),
+      });
 
-      // ★★ 2026-11-11：**按 token 取帧，不按条数**。
-      //   原来 `recent(sessionId, 60)` 只取最近 60 条 —— 而一帧可以是 40 字节，也可以是 4 MB
-      //   （实测最长会话 5,164 帧 / 11.3 MB / 约 515 万 token）。**按条数取帧 = 假装有预算。**
-      //   budgetFrames 从尾部往前累加，超预算的老帧折叠成一条带门牌的摘要，尾部永远保留。
-      const raw = this.store.recent(sessionId, this.config.context.maxFrames);
+      // ★ 实时 Steer 纠偏消费：每步开始前先消费纠偏消息、写会话帧并注入当前步上下文
+      let steerBlock = '';
+      if (consumeSteersFn) {
+        try {
+          const rawSteers = await Promise.resolve(consumeSteersFn());
+          const texts = normalizeSteerTexts(rawSteers);
+          if (texts.length) {
+            const joined = texts.join('\n');
+            this.store.append(sessionId, FRAME.USER, {
+              text: '[实时纠偏] ' + joined,
+              steer: true,
+            });
+            steerBlock = '===== 实时纠偏指令（Steer） =====\n'
+              + '用户在任务进行中刚刚发来实时纠偏，请立刻按以下最新要求调整本步与后续操作：\n'
+              + texts.map((t, i) => (i + 1) + '. ' + t).join('\n');
+            emit({ kind: 'steer_applied', sessionId, step: steps, count: texts.length, texts });
+          }
+        } catch { /* 纠偏消费异常绝不炸主循环 */ }
+      }
+
+      // ★ 按 token 预算取帧
+      const raw = this.store.recent(sessionId, maxFramesCfg);
       const bud = budgetFrames(raw, {
-        maxTokens: this.config.context.maxTokens,
-        keepTail: this.config.context.keepTailFrames,
+        maxTokens: maxTokensCfg,
+        keepTail: keepTailCfg,
         sessionId,
       });
-      this.__lastBudget = bud;   // 给 /api/vitals 与调试看
-      this.__budgetSession = sessionId;   // ★ 水位读数要认会话：不同会话的预算不能混用
+      this.__lastBudget = bud;
+      this.__budgetSession = sessionId;
 
       // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅推送 Top-1 最强相关记忆 + 推理溯源链）
       let proactiveMemoryBlock = '';
@@ -225,10 +461,36 @@ export class AgentLoop {
         } catch { /* 图脉冲异常绝不影响主对话 */ }
       }
 
+      // ★ 近限温柔提醒（有限步数模式，剩余 3 步时触发一次性轻提示）
+      let nearLimitBlock = '';
+      if (!unlimited && stepCap > 3 && !nearLimitNotified && (stepCap - steps) === 3) {
+        nearLimitNotified = true;
+        const warnText = '当前回合还剩 3 步，如任务未完可先整理阶段成果，用户可一键继续执行。';
+        nearLimitBlock = '===== 步数近限提醒 =====\n' + warnText;
+        emit({ kind: 'step_warning', step: steps, maxSteps, remaining: 3, message: warnText });
+      }
+
+      // ★ 死循环守卫一次性温和提醒
+      let repeatHintBlock = '';
+      if (pendingRepeatHint) {
+        repeatHintBlock = '===== 执行策略提醒 =====\n' + pendingRepeatHint;
+        pendingRepeatHint = '';
+      }
+
       const rawExtraCtx = typeof turnOpts?.systemContext === 'function'
         ? await Promise.resolve(turnOpts.systemContext()).catch(() => '')
         : (turnOpts?.systemContext || '');
-      const extraSystemContext = [rawExtraCtx, proactiveMemoryBlock].filter((s) => s && String(s).trim()).join('\n\n');
+
+      const extraSystemContext = [
+        rawExtraCtx,
+        proactiveMemoryBlock,
+        steerBlock,
+        nearLimitBlock,
+        repeatHintBlock,
+      ].filter((s) => s && String(s).trim()).join('\n\n');
+
+      // 先取 specs()，确保动态热重载插件工具先完成同步再拼入 systemPrompt
+      const specs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
       const sysPrompt = this.systemPrompt(sessionId, { tools: activeTools, extraSystemContext });
       const userImages = Array.isArray(turnOpts?.latestImages) && steps === 1 ? turnOpts.latestImages : null;
       const msgs = this.#framesToMessages(bud.frames);
@@ -241,31 +503,27 @@ export class AgentLoop {
         }
       }
       const messages = [{ role: 'system', content: sysPrompt }, ...msgs];
-      const specs = activeTools.specs();
+
+      if (signal && signal.aborted) {
+        return finishAborted('before-llm');
+      }
 
       // ★ 器官观察点：调用前
       const obs = { step: steps, sessionId, text: '', reasoning: '', hasOutput: false };
       for (const o of this.organs) { try { o.beforeCall && o.beforeCall(obs); } catch {} }
 
-      // ★★★ 换气（过程判据）：**监视推理过程**，而不是等结果（开发者 2026-11-13）。
-      //
-      //   「模型天然倾向最编辑的方向输出，而被污染的上下文会引导它把推理往重复的几个字上循环，
-      //    因为**模型是猜字机**……后面模型也学会了挤一点点正文、一点点工具调用，
-      //    就**绕开了换气的检测**……**换气不应该只检测结果，而是监视过程。**」
-      //
-      //   ★ 结果判据（这轮有没有正文/工具）太便宜 —— 挤一句话就过了。
-      //   ★ 过程绕不开：**要产生任何输出，都必须先走过那段推理。**
+      // ★ 换气（过程判据）：监视推理过程
       const guard = (this.config.huanqi && this.config.huanqi.processGuard !== false)
         ? createProcessGuard(this.config.huanqi && this.config.huanqi.processGuardOptions)
         : null;
 
       let result;
       try {
-        result = await this.llm.chatRetry(messages, specs, (ch) => {
+        result = await callLlmWithAbort(messages, specs, (ch) => {
+          if (signal && signal.aborted) return;
           if (ch.type === 'text') obs.text += ch.delta;
           if (ch.type === 'reasoning') obs.reasoning += ch.delta;
           emit({ kind: 'delta', ...ch });
-          // ★ 过程守卫：每累积 N 字符推理看一次，命中就地切（不是等它写完）
           if (guard && ch.type === 'reasoning') {
             const v = guard.push(ch.delta);
             if (v && v.shouldBreak) {
@@ -274,28 +532,31 @@ export class AgentLoop {
               throw err;
             }
           }
-        }, 3, llmCallOpts);
-        // ★★ 流结束补一刀：`push` 只在「距上次检查已满 checkEveryChars」时才判，
-        //   **剩余不足那次间隔的尾部就永远判不到**（实测：310 字的推理最后一次检查停在 200 字）。
-        //   所以流正常结束时，要显式再看一次。
+        });
         if (guard) {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
         }
       } catch (e) {
-        // ★ 被换气掐断：**不是错误**，是一次主动的切断。
-        //   chatRetry 已经选择不重试（client.mjs 的 __huanqiBreak 分支），
-        //   这里也不落 ERROR 帧 —— 否则「它坏了」和「我切了」会混成一件事。
+        if ((e && (e.__turnAborted || e.name === 'AbortError')) || (signal && signal.aborted)) {
+          if (obs.text || obs.reasoning) {
+            try {
+              this.store.append(sessionId, FRAME.ASSISTANT, {
+                text: obs.text || '',
+                ...(obs.reasoning ? { reasoning: obs.reasoning } : {}),
+              });
+            } catch { /* ignore */ }
+          }
+          return finishAborted('during-llm', obs.text || '');
+        }
         if (e && e.__huanqiBreak) {
           const d = e.detail || {};
-          // 掐断前已经产出的部分不丢
           if (obs.text || obs.reasoning) {
             this.store.append(sessionId, FRAME.ASSISTANT, {
               text: obs.text || '',
               ...(obs.reasoning ? { reasoning: obs.reasoning } : {}),
             });
           }
-          // 留痕：让 /organs、日记、检索都能看见「这一轮被切过」
           this.store.append(sessionId, FRAME.EVENT, {
             kind: 'huanqi-break',
             step: steps,
@@ -305,15 +566,22 @@ export class AgentLoop {
             repeatRatio: d.repeatRatio || 0,
           });
           emit({ kind: 'huanqi-break', reason: d.reason || null, chars: d.chars || 0 });
-          // ★ 掐断后**结束这一轮**，不继续 while：
-          //   污染还在上下文里，接着跑只会再撞一次（而且下一轮的帧更脏）。
-          //   治病（purge）是调用方的事 —— 这里只负责「切准、留痕、说清」。
-          return { text: obs.text || lastText, steps, huanqiBreak: d };
+          return { text: obs.text || lastText, steps, maxSteps, huanqiBreak: d };
         }
         const msg = String((e && e.message) || e);
         this.store.append(sessionId, FRAME.ERROR, { message: msg });
         emit({ kind: 'error', message: msg });
-        return { text: lastText, steps, error: msg };
+        return { text: lastText, steps, maxSteps, error: msg };
+      }
+
+      if (signal && signal.aborted) {
+        if (result && (result.text || result.reasoning)) {
+          this.store.append(sessionId, FRAME.ASSISTANT, {
+            text: result.text || '',
+            ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+          });
+        }
+        return finishAborted('after-llm', (result && result.text) || '');
       }
 
       // 落 assistant 帧（有正文或有推理都记）
@@ -325,14 +593,9 @@ export class AgentLoop {
         if (result.text) { lastText = result.text; emit({ kind: 'text', text: result.text }); }
       }
 
-      // ★★★ 换气 · 跨轮判据（2026-11-13 标定完成）：
-      //   开发者：「模型会因为上下文的污染，而把推理**收敛到最后几个字的循环**。」
-      //   三个大会话（294/85/73MB，24179 条推理）交叉验证：
-      //     真退化 多样性 0.02~0.08 · 正常 p50 = 0.42~0.60
-      //   **判据只有一条：多样性收敛。**
+      // ★ 换气 · 跨轮判据
       const declHit = this.declWindow.push(sessionId, obs.reasoning);
       if (declHit && declHit.shouldReport) {
-        // ★ 三档：观察 / 预警 / 干预。**只在升档或重新武装时落痕**，不每轮都喊。
         this.store.append(sessionId, FRAME.EVENT, {
           kind: 'huanqi-decl-' + declHit.level,
           step: steps,
@@ -344,13 +607,10 @@ export class AgentLoop {
         });
         emit({ kind: 'huanqi-decl-' + declHit.level, median: declHit.median, window: declHit.window });
 
-        // ★★★ 干预：过红线就调内嵌 LLM 检测上下文 + 精准修复（开发者 2026-11-13 定）。
-        //   **不等熔断** —— 熔断意味着整轮预算已经烧掉了。
-        //   ★ 异步跑，不阻塞主循环（诊断要调一次 LLM，可能几秒）。
         if (declHit.level === 'intervene' && this.huanqiIntervene && !this.__intervening) {
-          this.__intervening = true
-          const sid = sessionId
-          const why = { median: declHit.median, window: declHit.window, chars: declHit.chars }
+          this.__intervening = true;
+          const sid = sessionId;
+          const why = { median: declHit.median, window: declHit.window, chars: declHit.chars };
           Promise.resolve()
             .then(() => this.huanqiIntervene({ sessionId: sid }))
             .then((res) => {
@@ -362,19 +622,20 @@ export class AgentLoop {
                   ranges: res && res.ranges ? res.ranges.length : 0,
                   reason: res && res.reason,
                   trigger: why,
-                })
-                emit({ kind: 'huanqi-intervene-result', stage: res && res.stage, ok: res && res.ok })
+                });
+                emit({ kind: 'huanqi-intervene-result', stage: res && res.stage, ok: res && res.ok });
               } catch {}
             })
             .catch((e) => {
-              try { this.store.append(sid, FRAME.ERROR, { message: '换气干预失败：' + String((e && e.message) || e).slice(0, 200) }) } catch {}
+              try { this.store.append(sid, FRAME.ERROR, { message: '换气干预失败：' + String((e && e.message) || e).slice(0, 200) }); } catch {}
             })
-            .finally(() => { this.__intervening = false })
+            .finally(() => { this.__intervening = false; });
         }
       }
 
-      // ★ 器官观察点：调用后（huanqi 在这里判「这一步是不是白烧了」）
-      obs.hasOutput = Boolean(result.text) || result.toolCalls.length > 0;
+      // ★ 器官观察点：调用后
+      const toolCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
+      obs.hasOutput = Boolean(result.text) || toolCalls.length > 0;
       for (const o of this.organs) {
         try {
           const v = o.afterCall && o.afterCall(obs);
@@ -382,28 +643,149 @@ export class AgentLoop {
             const msg = '[换气] ' + (v.reason || '判定这一轮是废的') + '，已中断';
             this.store.append(sessionId, FRAME.ERROR, { message: msg });
             emit({ kind: 'error', message: msg });
-            return { text: lastText, steps, error: msg };
+            return { text: lastText, steps, maxSteps, error: msg };
           }
         } catch {}
       }
 
-      // 有工具调用 → 执行 → 继续循环
-      if (result.toolCalls.length) {
-        for (const call of result.toolCalls) {
-          this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
-          emit({ kind: 'tool', name: call.name, args: call.args });
-
-          const r = await activeTools.execute(call.name, call.args, { sessionId });
-          const content = r.ok ? r.content : ('[失败] ' + (r.reason || r.error || '未知'));
-
-          this.store.append(sessionId, FRAME.TOOL_RESULT, { callId: call.id, name: call.name, content });
-          emit({ kind: 'tool_result', name: call.name, ok: r.ok, content: content.slice(0, 400) });
+      // 有工具调用 → 执行（只读全批支持并发，含写工具严格串行） → 死循环守卫 → 继续循环
+      if (toolCalls.length) {
+        if (signal && signal.aborted) {
+          return finishAborted('before-tools');
         }
+
+        const canParallel = allowParallel && toolCalls.length > 1 && toolCalls.every(isParallelReadOnlyCall);
+        const batchOutcomes = [];
+
+        if (canParallel) {
+          // 1. 按原调用顺序全部落 TOOL_CALL 帧并推 UI 事件
+          for (const call of toolCalls) {
+            this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
+            emit({ kind: 'tool', callId: call.id, name: call.name, args: call.args, parallel: true });
+          }
+          // 2. Promise.all 并发执行
+          const rawResults = await Promise.all(
+            toolCalls.map((call) =>
+              Promise.resolve()
+                .then(() => activeTools.execute(call.name, call.args, { sessionId, signal }))
+                .catch((err) => ({ ok: false, error: String((err && err.message) || err) }))
+            )
+          );
+          // 3. 严格按原调用顺序落 TOOL_RESULT 帧
+          for (let i = 0; i < toolCalls.length; i++) {
+            const call = toolCalls[i];
+            const r = rawResults[i] || { ok: false, error: '未知工具返回' };
+            const content = r.ok ? String(r.content ?? '') : ('[失败] ' + (r.reason || r.error || '未知'));
+            this.store.append(sessionId, FRAME.TOOL_RESULT, { callId: call.id, name: call.name, content });
+            emit({ kind: 'tool_result', callId: call.id, name: call.name, ok: Boolean(r.ok), content: content.slice(0, 400), parallel: true });
+            batchOutcomes.push({ ok: Boolean(r.ok), content });
+          }
+          if (signal && signal.aborted) {
+            return finishAborted('after-tools');
+          }
+        } else {
+          for (const call of toolCalls) {
+            if (signal && signal.aborted) {
+              return finishAborted('during-tools');
+            }
+            this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
+            emit({ kind: 'tool', callId: call.id, name: call.name, args: call.args });
+
+            let r;
+            try {
+              r = await activeTools.execute(call.name, call.args, { sessionId, signal });
+            } catch (err) {
+              r = { ok: false, error: String((err && err.message) || err) };
+            }
+            const content = r.ok ? String(r.content ?? '') : ('[失败] ' + (r.reason || r.error || '未知'));
+            this.store.append(sessionId, FRAME.TOOL_RESULT, { callId: call.id, name: call.name, content });
+            emit({ kind: 'tool_result', callId: call.id, name: call.name, ok: Boolean(r.ok), content: content.slice(0, 400) });
+            batchOutcomes.push({ ok: Boolean(r.ok), content });
+
+            if (signal && signal.aborted) {
+              return finishAborted('during-tools');
+            }
+          }
+        }
+
+        // ★ 智能死循环守卫：追踪连续相同工具+参数签名且无新进展
+        if (repeatLimit > 0) {
+          const callSig = buildBatchCallSignature(toolCalls);
+          const resSig = buildBatchResultSignature(batchOutcomes);
+          const allFailed = batchOutcomes.length > 0 && batchOutcomes.every((x) => !x.ok);
+
+          if (callSig === lastCallSig) {
+            if (resSig === lastResSig || allFailed) {
+              repeatStreak += 1;
+            } else {
+              // 虽调用同参数，但成功获得不同新输出（如轮询后台作业进度变化）→ 视为有进展，不误杀
+              repeatStreak = 1;
+              lastResSig = resSig;
+              repeatWarnedForSig = null;
+            }
+          } else {
+            lastCallSig = callSig;
+            lastResSig = resSig;
+            repeatStreak = 1;
+            repeatWarnedForSig = null;
+          }
+
+          const toolNames = [...new Set(toolCalls.map((c) => c.name))];
+          if (repeatStreak >= repeatLimit + 2) {
+            const reason = `智能死循环守卫已安全熔断：连续 ${repeatStreak} 次以完全相同的参数调用工具（${toolNames.join('、')}）且无新进展，已停止以防空转。`;
+            this.store.append(sessionId, FRAME.EVENT, {
+              kind: 'loop-repeat-break',
+              step: steps,
+              repeatCount: repeatStreak,
+              limit: repeatLimit,
+              tools: toolNames,
+              reason,
+            });
+            emit({
+              kind: 'loop_guard',
+              step: steps,
+              maxSteps,
+              repeatCount: repeatStreak,
+              limit: repeatLimit,
+              tools: toolNames,
+              message: reason,
+            });
+            return {
+              text: lastText,
+              steps,
+              maxSteps,
+              loopGuardTriggered: true,
+              repeatCount: repeatStreak,
+              reason,
+            };
+          }
+
+          if (repeatStreak >= repeatLimit && repeatWarnedForSig !== callSig) {
+            repeatWarnedForSig = callSig;
+            pendingRepeatHint = `你已连续 ${repeatStreak} 次使用完全相同的工具与参数（${toolNames.join('、')}）且未产生新进展。请立即更换检索词、换用其它工具、或者直接基于已有结果给出总结，不要继续重复同一调用。`;
+            this.store.append(sessionId, FRAME.EVENT, {
+              kind: 'loop-repeat-warn',
+              step: steps,
+              repeatCount: repeatStreak,
+              limit: repeatLimit,
+              tools: toolNames,
+            });
+            emit({
+              kind: 'loop_repeat_warn',
+              step: steps,
+              maxSteps,
+              repeatCount: repeatStreak,
+              limit: repeatLimit,
+              tools: toolNames,
+              message: pendingRepeatHint,
+            });
+          }
+        }
+
         continue;   // 再调一次模型
       }
 
-      // ★ 器官闸门：没有工具调用不等于「做完了」。
-      //   一个只吐推理、正文为空的调用，是废轮 —— 器官可以说「这一轮不算」。
+      // ★ 器官闸门：没有工具调用不等于「做完了」
       let voided = null;
       for (const o of this.organs) {
         try {
@@ -414,16 +796,41 @@ export class AgentLoop {
       if (voided) {
         emit({ kind: 'void', reason: voided.reason || '废轮', step: steps });
         this.store.append(sessionId, FRAME.SYSTEM, { text: '[换气] 这一轮没有产出，重开（' + (voided.reason || '') + '）' });
-        continue;   // 再调一次，不计入「回合结束」
+        continue;
       }
 
       // 没有工具调用、器官也没否决 → 这一回合真的结束了
-      return { text: lastText, steps };
+      return { text: lastText, steps, maxSteps };
     }
 
-    const msg = '回合步数超过上限 ' + MAX_STEPS + '，已中断';
-    this.store.append(sessionId, FRAME.ERROR, { message: msg });
-    emit({ kind: 'error', message: msg });
-    return { text: lastText, steps, error: msg };
+    // 到达步数上限（结构化友好停顿 + 一键无缝续跑回执）
+    const limitMessage = unlimited
+      ? `无限续航模式已触及单回合防失控安全上限（${steps} / ${stepCap} 步），阶段成果已保存，可一键继续续航。`
+      : `当前回合已达到步数上限（${steps} / ${maxSteps} 步），阶段成果已保存，可一键继续执行。`;
+
+    this.store.append(sessionId, FRAME.EVENT, {
+      kind: 'step-limit',
+      step: steps,
+      maxSteps,
+      ...(unlimited ? { safetyCap: stepCap } : {}),
+      canContinue: true,
+      message: limitMessage,
+    });
+    emit({
+      kind: 'step_limit',
+      step: steps,
+      maxSteps,
+      ...(unlimited ? { safetyCap: stepCap } : {}),
+      canContinue: true,
+      message: limitMessage,
+    });
+    return {
+      text: lastText,
+      steps,
+      maxSteps,
+      ...(unlimited ? { safetyCap: stepCap } : {}),
+      maxStepsReached: true,
+      canContinue: true,
+    };
   }
 }
