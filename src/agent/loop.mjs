@@ -958,8 +958,11 @@ export class AgentLoop {
       }
 
       // ★ v2.0.0：每步推送精确 Prompt Prefix Cache 遥测事件（含服务端实测缓存命中率 + 本地逐字节指纹稳定性 + 六槽位分布）
+      // ★ LlmClient 每次都回 usage（拿不到时为 null，按调用独立记账）；只有不带 usage 字段的旧式适配器
+      //   才退回读客户端的「最近一次用量」—— 否则同一客户端上并发的另一次调用的用量会被记到这一步头上。
       const stepUsage = (result && result.usage)
-        || (this.llm && this.llm.stat && this.llm.stat.usage && this.llm.stat.usageSeq === this.llm.stat.callSeq
+        || (result && result.usage === undefined
+          && this.llm && this.llm.stat && this.llm.stat.usage && this.llm.stat.usageSeq === this.llm.stat.callSeq
           ? this.llm.stat.usage
           : null);
       const usageTelemetry = stepUsage ? {

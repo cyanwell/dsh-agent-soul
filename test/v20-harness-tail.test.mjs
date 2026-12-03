@@ -36,6 +36,8 @@ import {
   hasRuntimeTailResidue,
 } from '../src/agent/runtime-tail.mjs';
 import { runPrefixBench } from '../tools/harness-tail-prefix-bench.mjs';
+import { setRequestStore } from '../src/powertools/telemetry.mjs';
+import { createRequestStore } from '../src/powertools/store.mjs';
 
 // ─── 工具函数 ────────────────────────────────────────────────────────────────
 
@@ -731,5 +733,101 @@ test('10. 量化：模拟多步多回合会话，相邻请求公共前缀占比�
     assert.ok(r.all.minReuse >= 0.9, protocol + '：上一次请求的复用率最低也应 ≥ 90%，实际 ' + pct(r.all.minReuse));
     assert.ok(r.crossTurn.minRatio >= 0.9, protocol + '：跨回合公共前缀占比应 ≥ 90%，实际 ' + pct(r.crossTurn.minRatio));
     assert.ok(r.all.weightedRatio >= 0.85, protocol + '：整体加权公共前缀占比应 ≥ 85%，实际 ' + pct(r.all.weightedRatio));
+  }
+});
+
+// ─── 11. 并发调用的用量记账 ──────────────────────────────────────────────────
+
+test('11. 同一个 LlmClient 上并发调用：用量按调用独立记账（chat() 返回值与 Powertools 遥测都不串号）', async () => {
+  const sse = (res, events) => {
+    for (const e of events) {
+      if (e.event) res.write('event: ' + e.event + '\n');
+      res.write('data: ' + (typeof e.data === 'string' ? e.data : JSON.stringify(e.data)) + '\n\n');
+    }
+  };
+  const tagOf = (body) => {
+    const last = body.messages[body.messages.length - 1];
+    return typeof last.content === 'string' ? last.content : String(last.content[0].text || '');
+  };
+  // A 先发出、先拿到一部分用量后挂起；B 后发出、完整跑完；最后放行 A。
+  // 改造前两次调用共用「全局最新 callSeq」记账：A 会拿到 B 的用量（Anthropic 还会把 B 的输入和 A 的输出拼成一条）。
+  const scripts = {
+    openai: {
+      A1: [{ data: { choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } } }],
+      A2: [{ data: { choices: [{ delta: { content: 'a' } }] } }, { data: '[DONE]' }],
+      B: [
+        { data: { choices: [{ delta: { content: 'b' } }] } },
+        { data: { choices: [], usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 220 } } },
+        { data: '[DONE]' },
+      ],
+    },
+    anthropic: {
+      A1: [{ event: 'message_start', data: { type: 'message_start', message: { usage: { input_tokens: 100 } } } }],
+      A2: [
+        { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a' } } },
+        { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 10 } } },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+      B: [
+        { event: 'message_start', data: { type: 'message_start', message: { usage: { input_tokens: 200 } } } },
+        { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'b' } } },
+        { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 20 } } },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+    },
+  };
+
+  for (const protocol of ['openai', 'anthropic']) {
+    const telemetry = createRequestStore();
+    const prevStore = setRequestStore(telemetry);
+    let releaseA;
+    const holdA = new Promise((r) => { releaseA = r; });
+    let markA;
+    const aSentUsage = new Promise((r) => { markA = r; });
+    const s = scripts[protocol];
+    const srv = await startCaptureServer(async (_req, res, body) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      if (tagOf(body) === 'A') {
+        sse(res, s.A1);
+        markA();
+        await holdA;
+        sse(res, s.A2);
+      } else {
+        sse(res, s.B);
+      }
+      res.end();
+    });
+    try {
+      const cli = protocol === 'anthropic'
+        ? new LlmClient({ protocol: 'anthropic', baseUrl: srv.url, apiKey: 'mock-k', model: 'claude-sonnet-4-5', stream: true })
+        : new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+      const pA = cli.chat([{ role: 'user', content: 'A' }], [], null);
+      await aSentUsage;
+      await new Promise((r) => setTimeout(r, 30));   // 让 A 的用量分片先被客户端读到
+      const outB = await cli.chat([{ role: 'user', content: 'B' }], [], null);
+      releaseA();
+      const outA = await pA;
+
+      assert.equal(outA.text, 'a');
+      assert.equal(outB.text, 'b');
+      assert.equal(outA.usage.outputTokens, 10, protocol + '：A 的输出用量是自己的');
+      assert.equal(outB.usage.outputTokens, 20, protocol + '：B 的输出用量是自己的');
+      if (protocol === 'openai') {
+        assert.equal(outA.usage.inputTokens, 100);
+        assert.equal(outB.usage.inputTokens, 200);
+      } else {
+        // Anthropic 的有效输入口径 = input + cache_read + cache_write（这里没有缓存）
+        assert.equal(outA.usage.inputTokens, 100, 'A 的输入不被 B 的 message_start 覆盖');
+        assert.equal(outB.usage.inputTokens, 200);
+      }
+      // 遥测与返回值同源：每次调用一条，各记各的
+      const recs = telemetry.records().map((r) => [r.inputTokens, r.outputTokens]).sort((x, y) => x[0] - y[0]);
+      assert.deepEqual(recs, [[100, 10], [200, 20]], protocol + '：Powertools 遥测不串号');
+      assert.equal(cli.stats().usage.status, 'ok', 'stats() 照旧展示最近一次记到的用量');
+    } finally {
+      releaseA();
+      setRequestStore(prevStore);
+      await srv.close();
+    }
   }
 });
