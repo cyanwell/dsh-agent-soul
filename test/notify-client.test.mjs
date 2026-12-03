@@ -17,7 +17,7 @@ const SRC = fs.readFileSync(path.join(HERE, '..', 'src', 'web', 'notify-client.j
 
 const settle = async (n = 12) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
 
-function createBrowser({ start = 1_700_000_000_400 } = {}) {
+function createBrowser({ start = 1_700_000_000_400, storage = true } = {}) {
   const b = {
     now: start,
     timers: [],
@@ -118,7 +118,6 @@ function createBrowser({ start = 1_700_000_000_400 } = {}) {
       BroadcastChannel: FakeBC,
       EventSource: FakeES,
       AudioContext: FakeAC,
-      localStorage: { getItem: (k) => (b.storage.has(k) ? b.storage.get(k) : null), setItem: (k, v) => { b.storage.set(k, String(v)); } },
       fetch: (url) => {
         page.fetches.push(String(url));
         const u = String(url);
@@ -136,6 +135,13 @@ function createBrowser({ start = 1_700_000_000_400 } = {}) {
       addEventListener: (t, fn) => { (page.winListeners[t] ||= []).push(fn); },
       removeEventListener: (t, fn) => { page.winListeners[t] = (page.winListeners[t] || []).filter((f) => f !== fn); },
     };
+    const ls = {
+      getItem: (k) => (b.storage.has(k) ? b.storage.get(k) : null),
+      setItem: (k, v) => { b.storage.set(k, String(v)); },
+      removeItem: (k) => { b.storage.delete(k); },
+    };
+    // storage:false = 浏览器禁了本站的存储（例如「阻止所有 Cookie」）：一碰 localStorage 就抛错
+    Object.defineProperty(ctx, 'localStorage', { get() { if (!storage) throw new Error('SecurityError: Access is denied for this document.'); return ls; } });
     ctx.window = ctx;
     vm.createContext(ctx);
     vm.runInContext(SRC, ctx, { filename: 'notify-client.js' });
@@ -305,6 +311,21 @@ test('领头页的事件流断了：自己重连（带 after）；连续失败�
   assert.equal(A.played.length, 2);
   es.open();
   assert.equal(A.api.status().polling, false, '事件流恢复后停掉轮询');
+});
+
+test('浏览器禁了 localStorage（「阻止所有 Cookie」）：跨页认领做不了，只由领头页出声，不会开几个页面响几遍', async () => {
+  const b = createBrowser({ storage: false });
+  const A = await b.openPage('A');
+  const B = await b.openPage('B');
+  const C = await b.openPage('C');
+  for (const p of [A, B, C]) await p.click();
+  const es = b.liveStreams()[0];
+  es.open();
+  es.send(b.ev(1));
+  await b.advance(3000);
+  assert.deepEqual(A.played, ['/api/notify/chime/done'], '领头页放');
+  assert.equal(totalPlayed(b), 1, '只响一次');
+  assert.deepEqual([B, C].map((p) => p.api.status().lastSeq), [1, 1], '跟随页照样收到事件（设置页的状态行要用）');
 });
 
 test('没有 Web Locks（例如局域网地址、不是安全上下文）：各页面改成 4 秒一次的短轮询', async () => {

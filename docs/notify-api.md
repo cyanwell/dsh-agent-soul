@@ -243,6 +243,7 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 - 自动播放限制：在用户第一次点击 / 按键时解锁 AudioContext。还没解锁就来了提示音 → 记下这一条，左下角弹一个小提示「点一下页面即可开启声音」（一分钟最多一次，8 秒自动消失，右下角留给页面自己的 toast），解锁后补放 15 秒内的那一条。
 - 同一条事件只由一个页面出声：Web Locks + localStorage 跨页认领。已解锁声音的页面当场认领；没解锁的等 1.1 秒以上再认领（可见的先于后台的）——后台页的定时器会被浏览器压到约 1 秒一次，等得不够久的话，能出声的后台页会输给出不了声的前台页。
 - 去重与认领都认 `(seq, ts)`：内核 seq 倒退之后（只读模式、`state.json` 丢失）ts 更新的新事件照样响，同一条重放不响。
+- 浏览器禁了本站的 localStorage（例如「阻止所有 Cookie」）时跨页认领做不了：只由领头页出声，跟随页只收事件不出声（否则开几个页面响几遍）。
 - 领头页断线自己重连（带 `after=<最后的 seq>` 补发），连续失败先用 `/api/notify/recent` 轮询顶着。
 - 只播放 `/api/notify/` 下的地址。对外暴露 `window.AgentSoulNotify`：`play(url, volume)`、`unlock()`、`onEvent(fn)`、`status()`（含 `role`：leader / follower / poll）。
 - 2026-12-03 在无界面 Edge 里实测：三个页面只占一条事件流；只有点过页面的那个出声，其余页面不响也不弹提示；关掉领头页后另一个页面接手。复核时补了 `test/notify-client.test.mjs`，在 `node:vm` 里模拟多页面把这些行为固定下来（见 §10）。
@@ -279,7 +280,7 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 | `test/notify-tts.test.mjs` | 接口地址拼接（/v1 不重复）、请求体与鉴权头、流式 WAV 规整、超时、HTTP 错误不带密钥、非 WAV、连不上（全部本地 mock，不连外网）；本机合成的命令构造与转义、信封解析、非 Windows、找不到 PowerShell、语音清单强制刷新的下限；真跑 SAPI（语音名带引号 / 分号 / 反斜杠、四句并发；非 Windows 或 `AGENT_SOUL_TEST_NO_SAPI=1` 跳过）；超时后进程确实被杀；密钥存储（环境变量、SecretStore 只走 stdin、无 DPAPI 拒绝落明文、真跑 DPAPI 往返） |
 | `test/notify-events.test.mjs` | SSE 推送与字段、心跳、断开清理、sink 路由（含轮询算在线）、没带对令牌的 `client=native` 不算在线、冷却、开关、轮询与 seq 落盘、断线补发、语音失败 / 超时 / 常用语音被删的回退 |
 | `test/notify-routes.test.mjs` | 走真的 `createServer`：鉴权判据、读不要令牌写要、`client=native` 的令牌判定（头与 `?token=`）、校验 400 且不写盘、密钥只写不读、Host 白名单、404 / 405、提示音与音频、`/tts`、`/voices`、常用语音库、测试事件、待回答页在假 DOM 里点「是」后带令牌送达真 `/api/answer`、两个网页脚本的语法与页面引入 |
-| `test/notify-client.test.mjs` | 网页播放器在 `node:vm` 里模拟多个同源页面（Web Locks、BroadcastChannel、localStorage、带后台节流的虚拟定时器）：只连一条事件流、领头页关掉后接手并带 `after`、补发不重复响、seq 倒退、认领顺序、都没解锁时只一个页面提示且点一下补放、断线重连与轮询兜底、无 Web Locks 退回短轮询 |
+| `test/notify-client.test.mjs` | 网页播放器在 `node:vm` 里模拟多个同源页面（Web Locks、BroadcastChannel、localStorage、带后台节流的虚拟定时器）：只连一条事件流、领头页关掉后接手并带 `after`、补发不重复响、seq 倒退、认领顺序、都没解锁时只一个页面提示且点一下补放、断线重连与轮询兜底、localStorage 被禁时只领头页出声、无 Web Locks 退回短轮询 |
 | `test/notify-hooks.test.mjs` | 模拟回合结束（完成、太短、停下待处理的四种原因、被人中止、超时、忙、子任务）、模拟 `ask_user` 提问（含被宪章拦下）、同一回合已提醒过不再补完成音、挂钩口自身的健壮性 |
 
 ```powershell

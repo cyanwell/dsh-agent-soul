@@ -60,6 +60,16 @@
 
   var hasLocks = false;
   try { hasLocks = Boolean(navigator.locks && typeof navigator.locks.request === 'function'); } catch (e) { hasLocks = false; }
+  // ★ 跨页认领靠 localStorage。浏览器禁了它（例如对本站「阻止所有 Cookie」）时，每个页面都会以为是自己认领到的、
+  //   开几个页面就响几遍 —— 这时只让领头页出声，跟随页不出声。
+  var storageOk = (function () {
+    try {
+      var k = CLAIM_KEY + '.probe';
+      window.localStorage.setItem(k, '1');
+      window.localStorage.removeItem(k);
+      return true;
+    } catch (e) { return false; }
+  })();
   var bc = null;
   try { if (typeof BroadcastChannel === 'function') bc = new BroadcastChannel(CHANNEL); } catch (e) { bc = null; }
 
@@ -282,6 +292,7 @@
     if (ev.sink !== 'web' && ev.sink !== 'all') return;
     if (typeof ev.ts === 'number' && Math.abs(Date.now() - ev.ts) > STALE_MS) return;
     if (!ev.audio || !safeUrl(ev.audio.url)) return;
+    if (!storageOk && state.role === 'follower') return;
     var go = function () {
       claim(ev.seq, ev.ts).then(function (mine) { if (mine) play(ev.audio.url, ev.audio.volume); });
     };
