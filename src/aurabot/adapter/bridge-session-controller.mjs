@@ -120,7 +120,10 @@ export function createBridgeSessionController (control, opts = {}) {
     if (typeof payload === 'string') return payload.trim() ? [{ type: 'text', text: payload }] : []
     if (!payload || typeof payload !== 'object') return []
     if (Array.isArray(payload.content) && payload.content.length) {
-      return payload.content.filter((b) => b && typeof b === 'object' && typeof b.type === 'string')
+      // ★ 包尾标记 ephemeral 只有 v4 原生接管认；跨进程交给 DSH 时去掉，块照旧是一块普通文字（不给宿主多一个不认识的字段）
+      return payload.content
+        .filter((b) => b && typeof b === 'object' && typeof b.type === 'string')
+        .map((b) => { if (b.ephemeral === undefined) return b; const { ephemeral, ...rest } = b; return rest })
     }
     if (typeof payload.text === 'string' && payload.text.trim()) return [{ type: 'text', text: payload.text }]
     return []

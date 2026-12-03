@@ -133,7 +133,8 @@ export function createNativeAttachments() {
       for (const b of content) {
         if (!b || typeof b !== 'object') continue;
         if (b.type === 'text') {
-          out.push({ type: 'text', text: String(b.text || '') });
+          // ★ ephemeral（如记忆召回）原样带过去：投递时由会话句柄分流进包尾，不进用户消息
+          out.push({ type: 'text', text: String(b.text || ''), ...(b.ephemeral === true ? { ephemeral: true } : {}) });
         } else if (b.type === 'image') {
           const data = String(b.data || b.base64 || '').trim();
           if (data) out.push({ type: 'image', data, mediaType: String(b.mediaType || 'image/png'), name: b.name || 'image' });
@@ -281,6 +282,8 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     let queue = Promise.resolve();
     let activeAbort = null;
     const steerQueue = [];
+    // ★ Harness 包尾：本回合投递里标了 ephemeral 的文字（记忆召回等），只进本回合每次请求的包尾
+    let turnEphemeral = [];
 
     const isToolBlocked = (name) => {
       const n = String(name || '').trim();
@@ -381,16 +384,32 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         : [{ type: 'text', text: String((payload && payload.text) || payload || '') }];
       const texts = [];
       const images = [];
+      let ephemeral = [];
       for (const b of blocks) {
         if (!b) continue;
-        if (b.type === 'text' && b.text != null) texts.push(String(b.text));
-        else if (b.type === 'image' || b.type === 'image_url') images.push(b);
+        if (b.type === 'text' && b.text != null) {
+          // ★ Harness 包尾：模块标了 ephemeral 的文字（记忆召回「你记得这些事…」）只对这一次投递有效 ——
+          //   不并进用户消息、不落盘，由 runtimeContext 带进本回合请求的包尾，下一回合重新召回。
+          if (b.ephemeral === true) {
+            const t = String(b.text).trim();
+            if (t) ephemeral.push(t);
+          } else {
+            texts.push(String(b.text));
+          }
+        } else if (b.type === 'image' || b.type === 'image_url') images.push(b);
       }
-      return { text: texts.join('\n').trim(), images, blocks };
+      let text = texts.join('\n').trim();
+      // 没有正文、也没有图可依附时照旧当正文（不因为分流把一条消息变成空消息丢掉）
+      if (!text && !images.length && ephemeral.length) {
+        text = ephemeral.join('\n');
+        ephemeral = [];
+      }
+      return { text, images, blocks, ephemeral };
     }
 
-    async function runTurn({ text, images, source }) {
+    async function runTurn({ text, images, source, ephemeral }) {
       const turn = ++turnCounter;
+      turnEphemeral = Array.isArray(ephemeral) ? ephemeral.slice() : [];
       store.append(sessionId, FRAME.USER, {
         text: text || (images.length ? '[图片]' : ''),
         ...(source ? { source } : {}),
@@ -427,6 +446,8 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
             if (v && String(v).trim()) parts.push(String(v));
           } catch {}
         }
+        // 本回合投递（含中途插话）带来的一次性内容：记忆召回等，排在模块上下文之后
+        if (turnEphemeral.length) parts.push(turnEphemeral.join('\n'));
         return parts.join('\n\n');
       };
 
@@ -541,6 +562,8 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         const parsed = extractPayloadParts(payload);
         if (activeAbort && !activeAbort.signal.aborted && parsed.text && !parsed.images.length) {
           steerQueue.push(parsed.text);
+          // 插话自带的记忆召回进本回合之后各步的包尾（只留最近几条，不越攒越多）
+          if (parsed.ephemeral.length) turnEphemeral = [...turnEphemeral, ...parsed.ephemeral].slice(-4);
           return Promise.resolve({ ok: true, steered: true, sessionId });
         }
         return this.followup(payload);
