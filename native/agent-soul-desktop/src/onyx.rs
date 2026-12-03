@@ -473,6 +473,8 @@ pub enum OnyxIcon {
     Check,
     Plus,
     Trash,
+    /// 设置：八齿齿轮 + 中心圆（与网页侧栏「设置」导航行同形）
+    Gear,
 }
 
 /// 按 24×24 viewBox 绘制图标。`stroke_vb` 是 viewBox 单位的线宽（设计稿 1.5~2.0），
@@ -688,6 +690,19 @@ pub fn paint_onyx_icon(
                 (5.0, 6.0),
             ]);
             line(&[(9.0, 6.0), (9.0, 3.5), (15.0, 3.5), (15.0, 6.0)]);
+        }
+        OnyxIcon::Gear => {
+            // 8 个齿：齿顶半径 10、齿根半径 7.4；齿顶与齿根各占一段角度，围成一条闭合折线
+            let mut rim = Vec::with_capacity(8 * 4);
+            for k in 0..8 {
+                let a = k as f32 * TAU / 8.0;
+                for (da, r) in [(-0.36, 7.4), (-0.17, 10.0), (0.17, 10.0), (0.36, 7.4)] {
+                    let ang = a + da;
+                    rim.push((12.0 + ang.cos() * r, 12.0 + ang.sin() * r));
+                }
+            }
+            closed(&rim);
+            closed(&arc(12.0, 12.0, 3.0, 0.0, TAU, 20));
         }
     }
 }

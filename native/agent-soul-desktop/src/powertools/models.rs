@@ -329,14 +329,16 @@ pub struct RequestEvent {
     pub http_status: Option<u64>,
     #[serde(deserialize_with = "lenient::opt_string")]
     pub error: Option<String>,
-    #[serde(deserialize_with = "lenient::u64_or_zero")]
-    pub input_tokens: u64,
-    #[serde(deserialize_with = "lenient::u64_or_zero")]
-    pub output_tokens: u64,
-    #[serde(deserialize_with = "lenient::u64_or_zero")]
-    pub cache_read_tokens: u64,
-    #[serde(deserialize_with = "lenient::u64_or_zero")]
-    pub cache_write_tokens: u64,
+    /// ★ 四个用量字段在服务商没回报时为 `null`（docs 1.2 节）：保留 `None`，界面显示「--」，
+    ///   不能折成 0 —— 「没回报」和「真的是 0」是两回事（如报错请求、只回工具调用的流）。
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub input_tokens: Option<u64>,
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub output_tokens: Option<u64>,
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub cache_write_tokens: Option<u64>,
     #[serde(deserialize_with = "lenient::opt_f64")]
     pub cache_hit_ratio: Option<f64>,
     #[serde(deserialize_with = "lenient::bool_or_false")]
@@ -449,6 +451,18 @@ impl PriceModel {
             || lower(d.output, std.output)
             || lower(d.cache_read, std.cache_read)
             || lower(d.cache_write, std.cache_write)
+    }
+
+    /// 附加字段 `discountUntil`（`YYYY-MM-DD`，docs 4 节）折成标签用的 `MM/DD`；缺失或格式不对为 `None`。
+    pub fn discount_until_md(&self) -> Option<String> {
+        let raw = self.extra.get("discountUntil")?.as_str()?.trim();
+        let mut it = raw.split('-');
+        let (y, m, d) = (it.next()?, it.next()?, it.next()?);
+        if it.next().is_some() || y.len() != 4 || !y.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let (m, d) = (m.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
+        ((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| format!("{m:02}/{d:02}"))
     }
 
     /// 没有任何单价（例如编排模型按实际执行模型计价）。
