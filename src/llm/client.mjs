@@ -24,6 +24,7 @@ import {
   resolveRuntimeTail,
   markRuntimeTail,
 } from '../agent/runtime-tail.mjs';
+import { tapLlmRequest } from '../powertools/telemetry.mjs';
 
 export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
   low: 2048,
@@ -912,6 +913,9 @@ export class LlmClient {
     this.stat.callSeq++;
     this.stat.calls++;
     this.stat.lastCallAt = new Date(t0).toISOString();
+    // ★ Powertools 请求遥测：只观察时间 / 用量 / 结果，不碰提示词与回复；记账出错不影响调用
+    const tap = tapLlmRequest(this, callOpts, onDelta);
+    onDelta = tap.onDelta;
     try {
       const prof = this.resolveProfile(callOpts);
       if (!prof.baseUrl || !prof.apiKey) {
@@ -939,12 +943,14 @@ export class LlmClient {
             totalTokens: this.stat.usage.totalTokens,
           }
         : null;
+      tap.ok(usage);
       return { ...r, usage };
     } catch (e) {
       this.stat.failures++;
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastError = safeErrorText(e);
       this.stat.lastErrorAt = new Date().toISOString();
+      tap.fail(e);
       throw e;
     }
   }

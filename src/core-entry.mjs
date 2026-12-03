@@ -114,6 +114,7 @@ import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
 import { createHarnessRuntime } from './harness/session-runtime.mjs';
 import { registerSoulToolsBridge } from './harness/soul-tools-bridge.mjs';
 import { isHarnessPath, handleHarnessApi } from './harness/http.mjs';
+import { initPowertools } from './powertools/index.mjs';
 import { createDshHarnessPlugin } from './plugins/dsh-harness-plugin.mjs';
 import { createPeerWatchdogPlugin } from './plugins/peer-watchdog-plugin.mjs';
 import { createFederationMesh } from './federation/mesh.mjs';
@@ -339,6 +340,12 @@ globalThis.__harnessRuntime = harnessRuntime;
 //   只建对象（读一下 <dataDir>/notify/settings.json），不起子进程、不碰网络；建不起来不影响内核。
 try { (await import('./notify/index.mjs')).installNotify({ config }); }
 catch (e) { if (!config.quiet) console.log('  [提示音] 没接上（不影响服务）：' + String((e && e.message) || e).slice(0, 160)); }
+// ★ 2026-12：Powertools（设计稿融合）—— 请求遥测落盘 + 概览侧栏实时状态。只观察回合与请求，不改行为；
+//   只读模式只回填历史、不写盘。
+initPowertools({
+  dataDir: config.dataDir, persist: !readonlyEnabled(), loop, harnessRuntime, jobManager, questionStore, todoStore, sessionStore: store,
+  log: (m) => { if (!config.quiet) console.log('  [Powertools] ' + m); },
+});
 
 // ★ 一个示范守卫：拒绝在工作区外写文件（单调守卫，只否决）
 tools.guard((exec) => {

@@ -3738,5 +3738,15 @@
     });
     hmmPoller.start();
   </script>
+
+  <!-- ★ 2026-12（设计稿融合）：概览侧栏 —— 右下角「概览」按钮展开，可固定；导航行打开 Powertools 仪表盘。
+       零依赖组件，样式只用 Onyx Token；详情抽屉展开时侧栏让到抽屉左边，收起时避开「展开详情」按钮。 -->
+  <link rel="stylesheet" href="/onyx.css">
+  <link rel="stylesheet" href="/overview-sidebar.css">
+  <style>
+    body { --ov-dock-top: calc(var(--topbar-h) + 14px); --ov-dock-right: calc(min(372px, calc(100vw - 28px)) + 26px); }
+    body.drawer-collapsed { --ov-dock-top: calc(var(--topbar-h) + 58px); --ov-dock-right: 20px; }
+  </style>
+  <script src="/overview-sidebar.js" data-autostart defer></script>
 </body>
 </html>

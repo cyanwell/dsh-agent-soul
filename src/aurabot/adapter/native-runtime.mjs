@@ -11,6 +11,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
+// ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
+import { withRequestContext } from '../../powertools/telemetry.mjs';
 
 const normPath = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase();
 
@@ -430,7 +432,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       let res;
       try {
         // 共享完全体 Harness 步数预算、六槽位上下文管理、换气双栖自愈与全量工具集
-        res = await loop.turn(sessionId, (ev) => {
+        res = await withRequestContext({ source: 'chat' }, () => loop.turn(sessionId, (ev) => {
           if (ev && ev.kind === 'context_compacted') {
             log(`[aurabot-native] 会话 ${sessionId.slice(0, 14)} 触发换气压缩（${ev.reason}），节省约 ${ev.savedTokens || 0} tokens`);
           }
@@ -441,7 +443,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
           llmCall: modelSelection ? { ...modelSelection } : undefined,
           signal: abortController.signal,
           consumeSteers,
-        });
+        }));
       } finally {
         if (activeAbort === abortController) activeAbort = null;
       }
