@@ -1123,7 +1123,7 @@ const PAGE_OF = {
       //   页面照其他页面走 injectPage(PAGE_INJECT) 注入 token；鉴权已在上面的 needsAuth 统一判过。
       if (p === '/powertools' || p === '/powertools.html' || p === '/onyx.css' || p.startsWith('/overview-sidebar.') || p === '/api/powertools' || p.startsWith('/api/powertools/')) {
         const { handlePowertoolsHttp } = await import('../powertools/http.mjs');
-        if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPage(h, PAGE_INJECT) })) return;
+        if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPage(h, PAGE_INJECT), tokenOk: () => auth.ok(req, url) })) return;
       }
 
       // ★ 2026-11-11：three.js 走本地 vendor。
