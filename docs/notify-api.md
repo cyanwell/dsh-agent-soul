@@ -110,7 +110,8 @@
 请求 `{ "text": "…", "engine"?: "local"|"api", "voice"?: "…", "save"?: false, "name"?: "…" }`；
 返回 `{ "id": "<16 位十六进制>", "cached": true, "bytes": 12345, "durationMs": 900, "url": "/api/notify/audio/<id>" }`，增补 `engine`、`pinned`、`name`。
 
-- `engine` / `voice` 不给就用配置里的；语速、接口地址 / 模型取当前配置。
+- `engine` / `voice` 不给就用配置里的；接口地址 / 模型取当前配置。
+- 增补 `rate`（-10–10 整数，只对本机引擎有意义）：不给就用配置里的语速。原生端设置页是「先改草稿、再保存」，试听草稿里的语速要靠它；`POST /api/notify/phrases` 同样认。
 - `save: true`：同时存进常用语音库并固定（`name` 为名字，不给就取文字前 24 字）。
 - 文字 ≤ 500 字。缓存命中时不需要引擎可用（离线也能拿到合成过的）。
 

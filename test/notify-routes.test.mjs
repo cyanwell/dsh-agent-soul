@@ -220,6 +220,16 @@ test('路由：/api/notify/tts 合成、缓存命中、参数校验；/voices �
       assert.ok(/[\u4e00-\u9fff]/.test(e.json.error), '中文错误：' + e.json.error);
     }
     assert.equal((await request(b.port, 'POST', '/api/notify/tts', { body: { text: '五百字以内' + 'x'.repeat(490) }, headers: b.auth })).status, 200, '500 字以内可以');
+    // 增补 rate：原生端设置页先改草稿再保存，试听要能带上草稿里的语速；语速不同 = 不同的缓存条目
+    const fast = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '任务完成了', rate: 5 }, headers: b.auth });
+    assert.equal(fast.status, 200, fast.text);
+    assert.notEqual(fast.json.id, r.json.id);
+    assert.equal(b.tts.calls.at(-1).rate, 5);
+    for (const rate of [11, -11, 1.5, '3']) {
+      const e = await request(b.port, 'POST', '/api/notify/tts', { body: { text: 'ok', rate }, headers: b.auth });
+      assert.equal(e.status, 400, 'rate=' + JSON.stringify(rate));
+      assert.match(e.json.error, /语速/);
+    }
     // 接口引擎没配地址 → 400 说清楚
     const ne = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '你好', engine: 'api' }, headers: b.auth });
     assert.equal(ne.status, 400);
