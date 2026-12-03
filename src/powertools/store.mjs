@@ -23,6 +23,13 @@ export const DAY_RETENTION = 400;
 /** 缓存骤降判据：同一会话、同一来源、同一模型，15 分钟内从 ≥75% 掉到 <40%，且这次输入 ≥1024 token。 */
 export const CACHE_DROP = Object.freeze({ high: 0.75, low: 0.40, windowMs: 15 * 60 * 1000, minInput: 1024 });
 
+/**
+ * 「发出前就失败」的错误文案（client.mjs 的 chat() 在 fetch 之前抛的）：没配 key / baseUrl、不认识的协议。
+ * ★ 这类调用根本没到服务商，不能算「模型不健康」—— 记录上标 preflight，聚合时单独计数。
+ *   旧版本落盘的行没有 preflight 字段，回填时按同一条文案补判。
+ */
+export const PREFLIGHT_ERROR_RE = /^(?:LLM 未配置|未知协议)/;
+
 const FILE_RE = /^requests-(\d{4})(\d{2})\.jsonl$/;
 
 function pad2(n) { return n < 10 ? '0' + n : String(n); }
@@ -41,13 +48,15 @@ function monthIndex(year, month1) { return year * 12 + (month1 - 1); }
 
 export function emptyCounters() {
   return {
-    requests: 0, ok: 0, error: 0, aborted: 0,
+    requests: 0, ok: 0, error: 0, aborted: 0, preflight: 0,
     usage: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
     hitInput: 0, hitRead: 0,
   };
 }
 
 export function addCounters(c, rec) {
+  // ★ 发出前就失败的调用不是一次「模型请求」：不进请求数 / 成功率 / 健康轨，只单独计数
+  if (rec.preflight) { c.preflight++; return c; }
   c.requests++;
   if (rec.status === 'ok') c.ok++;
   else if (rec.status === 'aborted') c.aborted++;
@@ -86,6 +95,9 @@ function fromDisk(o) {
   if (!o || typeof o !== 'object') return null;
   if (typeof o.id !== 'string' || !Number.isFinite(o.ts)) return null;
   const num = (v) => (Number.isFinite(v) && v >= 0 ? v : null);
+  const status = o.status === 'ok' || o.status === 'aborted' ? o.status : 'error';
+  const httpStatus = Number.isInteger(o.httpStatus) ? o.httpStatus : null;
+  const error = typeof o.error === 'string' ? o.error.slice(0, 200) : null;
   return {
     id: o.id.slice(0, 64),
     ts: o.ts,
@@ -94,9 +106,10 @@ function fromDisk(o) {
     provider: typeof o.provider === 'string' ? o.provider.slice(0, 80) : null,
     model: typeof o.model === 'string' ? o.model.slice(0, 120) : null,
     thinking: typeof o.thinking === 'string' ? o.thinking.slice(0, 10) : null,
-    status: o.status === 'ok' || o.status === 'aborted' ? o.status : 'error',
-    httpStatus: Number.isInteger(o.httpStatus) ? o.httpStatus : null,
-    error: typeof o.error === 'string' ? o.error.slice(0, 200) : null,
+    status,
+    httpStatus,
+    error,
+    preflight: status === 'error' && httpStatus == null && (o.preflight === true || PREFLIGHT_ERROR_RE.test(error || '')),
     inputTokens: num(o.inputTokens),
     outputTokens: num(o.outputTokens),
     cacheReadTokens: num(o.cacheReadTokens),

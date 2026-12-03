@@ -8,6 +8,7 @@
 //     level 0 = 当天没有请求；1–4 = ceil(请求数 / 最大值 × 4)，对应设计稿的四档主色。
 //   · health：每个模型 32 个时间桶，覆盖所选 range；最多给请求数前 8 的模型。
 //   · 花费按**当前**价格表与口径现算；没定价的模型不进花费，计数放在 unpriced。
+//   · 发出前就失败的调用（preflight：没配 key 等）不算请求、不进成功率和健康轨，单独给 preflight 计数。
 
 import { emptyCounters, mergeCounters, localDateKey } from './store.mjs';
 import { resolveRates, costOfTokens, costOfRecord } from './pricing.mjs';
@@ -149,7 +150,7 @@ export function computeOverview({ store, pricing, range = '7d', now = Date.now()
     {
       key: 'requests', label: '请求', value: T.requests, display: formatCount(T.requests),
       deltaPct: deltaPct(T.requests, P.requests), series: series.map((s) => s.requests),
-      ok: T.ok, error: T.error, aborted: T.aborted,
+      ok: T.ok, error: T.error, aborted: T.aborted, preflight: T.preflight,
     },
     {
       key: 'tokens', label: 'Token', value: tokens, display: formatCompact(tokens),
@@ -192,8 +193,8 @@ export function computeOverview({ store, pricing, range = '7d', now = Date.now()
   for (const c of cells) c.level = c.requests > 0 && max > 0 ? Math.min(4, Math.max(1, Math.ceil((c.requests / max) * 4))) : 0;
   const axis = [0, 92, 185, 278, 370].map((index) => ({ index, label: mmdd(cells[index].date) }));
 
-  // ── 32 桶健康轨：请求数前 8 的模型 ──
-  const ranked = [...cur.entries()].sort((a, b) => b[1].requests - a[1].requests);
+  // ── 32 桶健康轨：请求数前 8 的模型（只有发出前失败的模型不算有请求，不上榜） ──
+  const ranked = [...cur.entries()].filter(([, c]) => c.requests > 0).sort((a, b) => b[1].requests - a[1].requests);
   const healthRows = ranked.slice(0, HEALTH_MAX_MODELS).map(([model, c]) => {
     const rail = health.get(model) || Array.from({ length: HEALTH_BUCKETS }, () => ({ ok: 0, error: 0, aborted: 0 }));
     const judged = c.ok + c.error;
@@ -238,7 +239,7 @@ export function computeOverview({ store, pricing, range = '7d', now = Date.now()
     healthOkRatio: judgedAll > 0 ? Math.round((T.ok / judgedAll) * 10000) / 10000 : null,
     distribution,
     totals: {
-      requests: T.requests, ok: T.ok, error: T.error, aborted: T.aborted,
+      requests: T.requests, ok: T.ok, error: T.error, aborted: T.aborted, preflight: T.preflight,
       inputTokens: T.input, outputTokens: T.output, cacheReadTokens: T.cacheRead, cacheWriteTokens: T.cacheWrite,
       costUsd: costValue, priced: T.priced, unpriced: T.unpriced,
     },
@@ -259,6 +260,7 @@ function haystack(r) {
   return [
     r.model, r.provider, r.source, SOURCE_LABEL[r.source], r.sessionId, r.status, STATUS_LABEL[r.status],
     r.thinking, r.error, r.httpStatus, r.cacheDrop ? '骤降 缓存异常 cachedrop' : '',
+    r.preflight ? '未发出 发出前失败 preflight' : '',
   ].filter((x) => x != null && x !== '').join(' ').toLowerCase();
 }
 

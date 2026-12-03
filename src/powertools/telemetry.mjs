@@ -3,6 +3,9 @@
 // ★ 挂钩只有一处：src/llm/client.mjs 的 chat() 开头取一个 tap，成功调 tap.ok()，失败 / 中止调 tap.fail()。
 //   chatRetry() 每次重试都会再进一次 chat()，所以每次重试各记一条。
 //   客户端内部「网关不认扩展字段 → 剥掉重发一次」的那次协商并入同一条记录（对调用方是同一次调用）。
+//   进 chat() 时信号**已经**中止的不记：fetch 会立刻拒绝，根本没有请求发出去
+//   （chatRetry 对中止也会退避重试，不拦的话一次中止会记成 3 条）。
+//   发出前就失败的（没配 key、协议不认）照记一条 error，但标 preflight —— 聚合时不算「模型不健康」。
 //
 // ★ 只观察，不改行为：
 //   · onDelta 只是被包一层记首包时间，原样转发（换气掐断 HuanqiBreak 照样从回调里抛出去）；
@@ -16,7 +19,7 @@
 //   也可以在 callOpts.telemetry 里显式给，优先级更高。
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createRequestStore } from './store.mjs';
+import { createRequestStore, PREFLIGHT_ERROR_RE } from './store.mjs';
 
 export const SOURCES = Object.freeze(['harness', 'chat', 'huanqi', 'autonomy', 'other']);
 export const THINKING_LEVELS = Object.freeze(['off', 'low', 'medium', 'high', 'max']);
@@ -89,6 +92,8 @@ const REDACT_RULES = [
 ];
 
 const QUOTED = [
+  // 服务商回显了包尾（运行时附注）的：信封开头之后一律折叠
+  [/<runtime_tail>[\s\S]*/g, '<runtime_tail>…'],
   [/"[^"\n]{24,}"/g, '"…"'],
   [/'[^'\n]{24,}'/g, "'…'"],
   [/“[^”\n]{24,}”/g, '“…”'],
@@ -153,6 +158,13 @@ function classify(err, signal) {
   return 'error';
 }
 
+/** 发出前就失败（请求没到服务商）：没配 key / baseUrl、协议不认。 */
+export function isPreflightError(err) {
+  if (!err) return false;
+  if (err.__preflight === true) return true;
+  return PREFLIGHT_ERROR_RE.test(String((typeof err === 'object' && err.message) || err || ''));
+}
+
 const nn = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
 
 /** 规整一条记录（recordRequest 的入口也走这里，测试可以直接喂半成品）。 */
@@ -187,6 +199,8 @@ export function normalizeRecord(raw) {
     status,
     httpStatus,
     error: status === 'ok' ? null : (r.error ? String(r.error).slice(0, 200) : null),
+    // 发出前就失败：只对 error 且拿不到 HTTP 码的记录成立
+    preflight: status === 'error' && httpStatus == null && r.preflight === true,
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
@@ -224,15 +238,19 @@ const NOOP_TAP = (onDelta) => ({ onDelta, ok() {}, fail() {} });
  */
 export function tapLlmRequest(client, callOpts, onDelta) {
   try {
+    const signal = callOpts && typeof callOpts === 'object' && callOpts.signal ? callOpts.signal : null;
+    // ★ 进来时就已中止：fetch 立刻拒绝，没有请求发出去 —— 不记（见文件头）
+    if (signal && signal.aborted) return NOOP_TAP(onDelta);
     const t0 = Date.now();
     const ctx = currentRequestContext() || {};
     const explicit = callOpts && typeof callOpts === 'object' && callOpts.telemetry && typeof callOpts.telemetry === 'object'
       ? cleanCtx(callOpts.telemetry)
       : {};
+    // ★ 只为取供应商 / 模型 / 思考深度：包尾不带进来（不碰内容，也省一次包尾归一）
+    const probeOpts = callOpts && typeof callOpts === 'object' && callOpts.runtimeTail ? { ...callOpts, runtimeTail: null } : callOpts;
     let prof = null;
-    try { prof = client && typeof client.resolveProfile === 'function' ? client.resolveProfile(callOpts) : null; } catch { prof = null; }
+    try { prof = client && typeof client.resolveProfile === 'function' ? client.resolveProfile(probeOpts) : null; } catch { prof = null; }
     const callSeq = client && client.stat ? client.stat.callSeq : null;
-    const signal = callOpts && typeof callOpts === 'object' && callOpts.signal ? callOpts.signal : null;
     const store = defaultStore;
     const entry = {
       id: newId(t0),
@@ -258,6 +276,7 @@ export function tapLlmRequest(client, callOpts, onDelta) {
       let u = usageFrom(usage);
       if (!u && client && client.stat && client.stat.usage && client.stat.usageSeq === callSeq) u = usageFrom(client.stat.usage);
       const latencyMs = stream && entry.firstDeltaAt != null ? entry.firstDeltaAt - t0 : null;
+      const preflight = status === 'error' && entry.firstDeltaAt == null && isPreflightError(err);
       recordRequest({
         id: entry.id,
         ts: t0,
@@ -271,8 +290,10 @@ export function tapLlmRequest(client, callOpts, onDelta) {
         //   已经收到过增量 / 流内报错 = 响应头早已是 200；网络错误、发出前中止拿不到 → null。
         httpStatus: status === 'ok'
           ? 200
-          : (httpStatusOf(err) || (entry.firstDeltaAt != null || /流错误/.test(String((err && err.message) || '')) ? 200 : null)),
+          : preflight ? null
+            : (httpStatusOf(err) || (entry.firstDeltaAt != null || /流错误/.test(String((err && err.message) || '')) ? 200 : null)),
         error: status === 'ok' ? null : summarizeError(err, status),
+        preflight,
         ...(u || {}),
         latencyMs,
         durationMs: t1 - t0,

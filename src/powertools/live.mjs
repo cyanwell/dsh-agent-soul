@@ -470,7 +470,7 @@ export function createLiveTracker({
     if (sid) {
       for (let i = recs.length - 1; i >= 0 && count < 2000; i--) {
         const r = recs[i];
-        if (r.sessionId !== sid) continue;
+        if (r.sessionId !== sid || r.preflight) continue;   // 发出前就失败的不算这个会话的一次请求
         count++;
         if (!last && r.inputTokens != null) last = r;
         if (last && count >= 2) break;

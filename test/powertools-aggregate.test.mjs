@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createRequestStore, localDateKey, isCacheDrop, CACHE_DROP } from '../src/powertools/store.mjs';
+import { createRequestStore, localDateKey, isCacheDrop, CACHE_DROP, monthFileName as monthFileFor } from '../src/powertools/store.mjs';
 import { normalizeRecord } from '../src/powertools/telemetry.mjs';
 import { computeOverview, queryEvents, formatCompact, formatUsd, HEATMAP_CELLS, HEALTH_BUCKETS } from '../src/powertools/aggregate.mjs';
 import { defaultPricing } from '../src/powertools/pricing.mjs';
@@ -129,6 +129,73 @@ test('overview：有定价时按当前价格表现算花费，环比与单次均
   assert.equal(ov.distribution[0].costShare, 1);
   const today = ov.heatmap.cells.at(-1);
   assert.equal(today.costUsd, 0.00096);
+});
+
+test('overview：热力图每格的 costUsd —— 有定价给数，没定价或当天没请求为 null', () => {
+  const store = storeWith([rec({ ts: NOW - H }), rec({ ts: NOW - 2 * D, model: 'unpriced-model' })]);
+  const priced = computeOverview({ store, pricing: PRICED, range: '7d', now: NOW });
+  const day = (ov, ts) => ov.heatmap.cells.find((c) => c.date === localDateKey(ts));
+  assert.equal(day(priced, NOW).costUsd, 0.00048);
+  assert.equal(day(priced, NOW - 2 * D).costUsd, null, '只有未定价模型的那天 → null，不是 0');
+  assert.equal(day(priced, NOW - 5 * D).costUsd, null, '没请求的那天 → null');
+  assert.equal(priced.heatmap.maxCostUsd, 0.00048);
+  const unpriced = computeOverview({ store, pricing: defaultPricing(), range: '7d', now: NOW });
+  assert.ok(unpriced.heatmap.cells.every((c) => c.costUsd === null), '空价格表 → 全部 null（原生端据此禁用「费用」页）');
+  assert.ok(unpriced.heatmap.cells.every((c) => 'costUsd' in c));
+});
+
+test('preflight（没配 key 等发出前失败）：不算请求、不进成功率 / 健康轨 / 分布，单独计数，事件里照样能查到', () => {
+  const pre = (over) => rec({ status: 'error', httpStatus: null, error: 'LLM 未配置：缺 baseUrl 或 apiKey（provider=x）', preflight: true,
+    inputTokens: null, outputTokens: null, cacheReadTokens: null, durationMs: 0, latencyMs: null, ...over });
+  const store = storeWith([
+    rec({ ts: NOW - H }),
+    rec({ ts: NOW - 2 * H, status: 'error', httpStatus: 500, error: 'HTTP 500', inputTokens: null, outputTokens: null, cacheReadTokens: null }),
+    pre({ ts: NOW - 3 * H }), pre({ ts: NOW - 3 * H + 1000 }),
+    pre({ ts: NOW - 4 * H, model: 'never-sent-model' }),
+  ]);
+  const ov = computeOverview({ store, pricing: defaultPricing(), range: '24h', now: NOW });
+  const k = ov.kpis[0];
+  assert.equal(k.value, 2, '请求数不含发出前失败');
+  assert.equal(k.ok, 1);
+  assert.equal(k.error, 1, '错误只算服务商那条');
+  assert.equal(k.preflight, 3);
+  assert.equal(ov.totals.preflight, 3);
+  assert.equal(ov.healthOkRatio, 0.5);
+  assert.deepEqual(ov.health.map((h) => h.model), ['deepseek-chat'], '只有发出前失败的模型不上健康轨');
+  const errBuckets = ov.health[0].buckets.reduce((n, b) => n + b.error, 0);
+  assert.equal(errBuckets, 1);
+  assert.deepEqual(ov.distribution.map((d) => d.model), ['deepseek-chat']);
+  assert.equal(ov.heatmap.cells.at(-1).requests, 2);
+  // 只有发出前失败 → 概览算空，但 preflight 计数还在（界面据此提示去配置）
+  const onlyPre = computeOverview({ store: storeWith([pre({ ts: NOW - H })]), pricing: null, range: '24h', now: NOW });
+  assert.equal(onlyPre.empty, true);
+  assert.equal(onlyPre.totals.preflight, 1);
+  // 事件表照常列出，可按「未发出」搜到，结果仍是 error
+  assert.equal(queryEvents({ store, pricing: null, status: 'error' }).items.length, 4);
+  const hit = queryEvents({ store, pricing: null, q: '未发出' }).items;
+  assert.equal(hit.length, 3);
+  assert.ok(hit.every((x) => x.preflight === true && x.httpStatus === null));
+});
+
+test('回填：旧版本落盘的「LLM 未配置」行没有 preflight 字段，按文案补判', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-pt-pre-'));
+  try {
+    const ptDir = path.join(dir, 'powertools');
+    fs.mkdirSync(ptDir, { recursive: true });
+    const { preflight, ...legacy } = rec({ ts: NOW - H, status: 'error', httpStatus: null, error: 'LLM 未配置：缺 baseUrl 或 apiKey（provider=deepseek）', inputTokens: null, outputTokens: null, cacheReadTokens: null });
+    const net = rec({ ts: NOW - H + 1, status: 'error', httpStatus: null, error: 'fetch failed', inputTokens: null, outputTokens: null, cacheReadTokens: null });
+    const http = rec({ ts: NOW - H + 2, status: 'error', httpStatus: 401, error: 'HTTP 401：LLM 未配置 key', inputTokens: null, outputTokens: null, cacheReadTokens: null });
+    assert.equal(preflight, false);
+    fs.writeFileSync(path.join(ptDir, monthFileFor(NOW)), [legacy, net, http].map((x) => JSON.stringify(x)).join('\n') + '\n');
+    const s = createRequestStore({ now: () => NOW });
+    await s.attachDir(dir);
+    assert.deepEqual(s.records().map((r) => r.preflight), [true, false, false], '网络错误和带 HTTP 码的都不是 preflight');
+    const ov = computeOverview({ store: s, pricing: null, range: '24h', now: NOW });
+    assert.equal(ov.kpis[0].value, 2);
+    assert.equal(ov.kpis[0].preflight, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('overview：空库给体面的空结构', () => {
