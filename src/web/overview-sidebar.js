@@ -681,11 +681,12 @@
         byName[g].push(q);
       });
       var WIN = { context: '占用', cache: '命中' };
+      var TIP = { context: '上下文占用', cache: '前缀缓存命中', spend5h: '近 5 小时花费', spendWeek: '本周花费' };
       body.innerHTML = groups.map(function (g) {
         return '<div class="pt-ov-quota-row"><span class="pt-quota-name">' + esc(g) + '</span><span class="pt-ov-quota-pills">'
           + byName[g].map(function (q) {
             var tone = q.level === 'error' ? 'critical' : q.level === 'warn' ? 'warning' : 'ok';
-            var tip = q.label + '：' + q.display
+            var tip = (TIP[q.key] || (q.label + (q.window ? ' · ' + q.window : ''))) + '：' + q.display
               + (q.key === 'context' && q.used != null ? '（' + q.used + (q.limit ? ' / ' + q.limit : '') + ' token' + (q.model ? ' · ' + q.model : '') + '）' : '')
               + (q.key === 'context' && q.limit == null && q.used != null ? ' · 上下文窗口未知' : '')
               + (q.unpriced ? ' · 另有 ' + q.unpriced + ' 次请求未定价' : '');

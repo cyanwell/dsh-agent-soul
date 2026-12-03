@@ -496,18 +496,20 @@ export function createLiveTracker({
       if (last && last.cacheDrop) level = 'error';
       else if (ratio != null && ratio < 0.4 && count >= 2) level = 'warn';
       quotas.push({
-        key: 'cache', group: '缓存', label: '前缀缓存', window: '', used: last ? last.cacheReadTokens : null,
+        key: 'cache', group: '缓存', label: '缓存', window: '', used: last ? last.cacheReadTokens : null,
         limit: last ? last.inputTokens : null, pct: ratio, level,
         display: ratio != null ? Math.round(ratio * 100) + '%' : '—',
       });
     }
     // ③ 花费：价格表里有定价才给（近 5 小时 / 本周，按当前口径现算，全局不分会话）
+    // ★ label 是行名（= group）：按 label 分行的客户端（原生端）也会把 5h / 周 两个胶囊并排放进同一行「花费」，
+    //   与设计稿「组名 + 5h / 周 胶囊」一致；两个胶囊靠 window 区分。
     const pricing = getPricing();
     if (pricing && Array.isArray(pricing.models) && pricing.models.length) {
       const s5 = spendSince(store, pricing, at - 5 * 3600 * 1000, at);
       const sw = spendSince(store, pricing, weekStart(at), at);
-      quotas.push({ key: 'spend5h', group: '花费', label: '近 5 小时花费', window: '5h', used: s5.usd, limit: null, pct: null, level: 'ok', display: formatUsd(s5.usd), unpriced: s5.unpriced });
-      quotas.push({ key: 'spendWeek', group: '花费', label: '本周花费', window: '周', used: sw.usd, limit: null, pct: null, level: 'ok', display: formatUsd(sw.usd), unpriced: sw.unpriced });
+      quotas.push({ key: 'spend5h', group: '花费', label: '花费', window: '5h', used: s5.usd, limit: null, pct: null, level: 'ok', display: formatUsd(s5.usd), unpriced: s5.unpriced });
+      quotas.push({ key: 'spendWeek', group: '花费', label: '花费', window: '周', used: sw.usd, limit: null, pct: null, level: 'ok', display: formatUsd(sw.usd), unpriced: sw.unpriced });
     }
     return quotas;
   }
