@@ -11,7 +11,10 @@
  *   所以用 Web Locks 选一个「领头」页面连事件流，收到的事件经 BroadcastChannel 转给同一浏览器里的其它页面；
  *   领头页关掉后，排队的下一个页面自动接手。没有 Web Locks（例如用局域网地址打开、不是安全上下文）就改用短轮询。
  * ★ 同一条事件只由一个页面出声：用 Web Locks + localStorage 跨页「认领」。
- *   已经解锁声音的页面先认领，可见的页面先于后台页面 —— 免得认领到一个出不了声、用户又看不见的页面。
+ *   已经解锁声音的页面当场认领；没解锁的等 1.1 秒以上再认领（可见的先于后台的）——
+ *   后台页面的定时器会被浏览器压到约 1 秒一次，等得不够久的话，一个能出声的后台页面会输给一个出不了声的前台页面。
+ * ★ 去重认 (seq, ts) 而不是只认 seq：内核的 seq 可能倒退（只读模式不落盘、state.json 丢了、写盘前崩了），
+ *   只认 seq 的话，倒退之后的新事件会被当成旧的、一直不响到刷新页面为止。原生端也是这么判的。
  * ★ 令牌：读事件流和音频都是只读接口，不需要令牌；需要时按现有页面的方式取 window.__SOUL_TOKEN（服务端同源注入），
  *   放在请求头里，绝不拼进地址。
  * ★ 断线：自己重连（带上最后收到的 seq，内核补发 60 秒内错过的）；连续连不上时先用 /api/notify/recent 轮询顶着。
@@ -23,6 +26,7 @@
 
   var STALE_MS = 30000;            // 比这更旧的事件不放（重连补发 / 轮询拿到的老事件）
   var PENDING_MS = 15000;          // 被拦下的那一条，解锁后多久之内还补放
+  var LOCKED_CLAIM_DELAY_MS = 1100; // 没解锁声音的页面晚这么久再认领（> 后台定时器约 1 秒的节流）
   var CLAIM_KEY = 'agentsoul.notify.played';
   var CLAIM_FRESH_MS = 120000;
   var POLL_MS = 4000;
@@ -37,6 +41,7 @@
     role: 'starting',              // leader（连事件流）/ follower（听领头页转发）/ poll（各自短轮询）
     ctx: null,
     lastSeq: 0,
+    lastTs: 0,
     es: null,
     retry: 0,
     reconnectTimer: null,
@@ -55,6 +60,16 @@
 
   var hasLocks = false;
   try { hasLocks = Boolean(navigator.locks && typeof navigator.locks.request === 'function'); } catch (e) { hasLocks = false; }
+  // ★ 跨页认领靠 localStorage。浏览器禁了它（例如对本站「阻止所有 Cookie」）时，每个页面都会以为是自己认领到的、
+  //   开几个页面就响几遍 —— 这时只让领头页出声，跟随页不出声。
+  var storageOk = (function () {
+    try {
+      var k = CLAIM_KEY + '.probe';
+      window.localStorage.setItem(k, '1');
+      window.localStorage.removeItem(k);
+      return true;
+    } catch (e) { return false; }
+  })();
   var bc = null;
   try { if (typeof BroadcastChannel === 'function') bc = new BroadcastChannel(CHANNEL); } catch (e) { bc = null; }
 
@@ -231,15 +246,21 @@
   function readClaim() {
     try {
       var j = JSON.parse(window.localStorage.getItem(CLAIM_KEY) || 'null');
-      return j && typeof j.seq === 'number' && Date.now() - j.at < CLAIM_FRESH_MS ? j.seq : 0;
-    } catch (e) { return 0; }
+      return j && typeof j.seq === 'number' && Date.now() - j.at < CLAIM_FRESH_MS ? j : null;
+    } catch (e) { return null; }
   }
 
-  function claim(seq) {
+  /** 这一条（或更新的）是不是已经有页面认领过。★ 内核 seq 倒退后的新事件 ts 更新，不算认领过。 */
+  function claimedAlready(c, seq, ts) {
+    if (!c || c.seq < seq) return false;
+    return typeof c.ts !== 'number' || typeof ts !== 'number' || c.ts >= ts;
+  }
+
+  function claim(seq, ts) {
     if (typeof seq !== 'number') return Promise.resolve(true);
     var check = function () {
-      if (readClaim() >= seq) return false;
-      try { window.localStorage.setItem(CLAIM_KEY, JSON.stringify({ seq: seq, at: Date.now() })); } catch (e) { /* 存不了就当自己认领了 */ }
+      if (claimedAlready(readClaim(), seq, ts)) return false;
+      try { window.localStorage.setItem(CLAIM_KEY, JSON.stringify({ seq: seq, ts: ts, at: Date.now() })); } catch (e) { /* 存不了就当自己认领了 */ }
       return true;
     };
     if (hasLocks) {
@@ -248,28 +269,35 @@
     return Promise.resolve(check());
   }
 
-  /** 认领前等一小会儿：已解锁声音的页面先上，可见的先于后台的。 */
+  /** 认领前等多久：已解锁声音的页面当场认领；没解锁的等 1.1 秒以上（可见的先于后台的）。 */
   function claimDelay() {
-    var unlocked = Boolean(state.ctx && state.ctx.state === 'running');
-    var visible = document.visibilityState !== 'hidden';
-    return (unlocked ? 0 : 150) + (visible ? 0 : 60);
+    if (state.ctx && state.ctx.state === 'running') return 0;
+    return LOCKED_CLAIM_DELAY_MS + (document.visibilityState === 'hidden' ? 100 : 0);
+  }
+
+  /** 见过这一条了吗：seq 不大于最后一条、且 ts 也不比它新。seq 倒退但 ts 更新 = 内核重启过的新事件。 */
+  function seenBefore(ev) {
+    if (typeof ev.seq !== 'number' || ev.seq > state.lastSeq) return false;
+    return !(typeof ev.ts === 'number' && ev.ts > state.lastTs);
   }
 
   // —— 事件 ——
   function handleEvent(ev) {
     if (!ev || ev.type !== 'notify') return;
-    if (typeof ev.seq === 'number') {
-      if (ev.seq <= state.lastSeq) return;
-      state.lastSeq = ev.seq;
-    }
+    if (seenBefore(ev)) return;
+    if (typeof ev.seq === 'number') state.lastSeq = ev.seq;
+    if (typeof ev.ts === 'number' && ev.ts > state.lastTs) state.lastTs = ev.ts;
     state.lastEvent = ev;
     state.listeners.slice().forEach(function (fn) { try { fn(ev); } catch (e) { /* 监听者的错不影响播放 */ } });
     if (ev.sink !== 'web' && ev.sink !== 'all') return;
     if (typeof ev.ts === 'number' && Math.abs(Date.now() - ev.ts) > STALE_MS) return;
     if (!ev.audio || !safeUrl(ev.audio.url)) return;
-    setTimeout(function () {
-      claim(ev.seq).then(function (mine) { if (mine) play(ev.audio.url, ev.audio.volume); });
-    }, claimDelay());
+    if (!storageOk && state.role === 'follower') return;
+    var go = function () {
+      claim(ev.seq, ev.ts).then(function (mine) { if (mine) play(ev.audio.url, ev.audio.volume); });
+    };
+    var wait = claimDelay();
+    if (wait > 0) setTimeout(go, wait); else go();
   }
 
   /** 领头页收到事件：先转给同一浏览器里的其它页面，再自己处理。 */

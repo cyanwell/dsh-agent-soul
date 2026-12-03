@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createNotifyService } from '../src/notify/service.mjs';
-import { tmpDir, rmDir, fakeLocalTts, fakeKeyStore, openSse, request, startNotifyOnlyServer, sleep } from './notify-helpers.mjs';
+import { tmpDir, rmDir, fakeLocalTts, fakeKeyStore, openSse, request, startNotifyOnlyServer, sleep, NATIVE_HEADERS } from './notify-helpers.mjs';
 
 function clock(start = 1_700_000_000_000) {
   let t = start;
@@ -68,7 +68,7 @@ test('按播放端路由：auto 有原生端连着 → native；native / web / b
     let r = await svc.test('done');
     assert.equal(r.event.sink, 'web');
 
-    const native = await openSse(srv.port, '/api/notify/stream?client=native');
+    const native = await openSse(srv.port, '/api/notify/stream?client=native', { headers: NATIVE_HEADERS });
     await native.waitFor((s) => s.comments.includes('connected'));
     r = await svc.test('done');
     assert.equal(r.event.sink, 'native', 'auto：原生端连着就只给原生端');
@@ -85,12 +85,42 @@ test('按播放端路由：auto 有原生端连着 → native；native / web / b
     assert.equal((await svc.test('done')).event.sink, 'web', '原生端断开后回到网页端');
 
     // 原生端只轮询不连流：20 秒内算在线
-    const rr = await request(srv.port, 'GET', '/api/notify/recent?after=0&client=native');
+    const rr = await request(srv.port, 'GET', '/api/notify/recent?after=0&client=native', { headers: NATIVE_HEADERS });
     assert.equal(rr.status, 200);
     assert.equal((await svc.test('done')).event.sink, 'native');
     now.advance(25000);
     assert.equal((await svc.test('done')).event.sink, 'web', '轮询超过 20 秒没来 = 不在线');
     web.close();
+  } finally { await srv.close(); await svc.dispose(); rmDir(dir); }
+});
+
+test('冒充原生端：没带对令牌的 client=native（连流 / 轮询）照样收事件，但不算在线、改不了 auto 的路由', async () => {
+  const dir = tmpDir('ev-spoof');
+  const logs = [];
+  const svc = makeService(dir, { log: (m) => logs.push(m) });
+  const srv = await startNotifyOnlyServer(svc);
+  try {
+    await svc.updateConfig({ cooldownSec: 0 });
+    const fake = await openSse(srv.port, '/api/notify/stream?client=native');
+    await fake.waitFor((s) => s.comments.includes('connected'));
+    const wrong = await openSse(srv.port, '/api/notify/stream?client=native', { headers: { 'X-Soul-Token': 'wrong-token' } });
+    await wrong.waitFor((s) => s.comments.includes('connected'));
+    assert.deepEqual(svc.hub.counts(), { web: 0, native: 0, nativeUnverified: 2 });
+    let r = await svc.test('done');
+    assert.equal(r.event.sink, 'web', '没带对令牌的「原生端」不让 auto 改由它放');
+    await fake.waitFor((s) => s.events.some((e) => e.seq === r.event.seq));   // 但事件照样收得到（只读接口不要令牌）
+    // 跨站页面用 <img> / no-cors fetch 就能发出的 GET 轮询，也不算「原生端在轮询」
+    assert.equal((await request(srv.port, 'GET', '/api/notify/recent?after=0&client=native')).status, 200);
+    r = await svc.test('done');
+    assert.equal(r.event.sink, 'web');
+    assert.equal(svc.status().nativePolling, false);
+    assert.equal(svc.status().clients.nativeUnverified, 2, '状态里单独数出来，设置页能提示');
+    assert.equal(logs.filter((m) => /没带对令牌/.test(m)).length, 1, '日志限流：一分钟内只记一行');
+    // 带对令牌的才算
+    const real = await openSse(srv.port, '/api/notify/stream?client=native', { headers: NATIVE_HEADERS });
+    await real.waitFor((s) => s.comments.includes('connected'));
+    assert.equal((await svc.test('done')).event.sink, 'native');
+    fake.close(); wrong.close(); real.close();
   } finally { await srv.close(); await svc.dispose(); rmDir(dir); }
 });
 

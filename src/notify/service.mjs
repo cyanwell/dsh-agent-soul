@@ -100,6 +100,11 @@ function optVoice(v) {
   if (typeof v !== 'string' || v.length > 200 || CTRL_RE.test(v)) throw httpError(400, 'BAD_VOICE', 'voice 要是不超过 200 个字符的单行文字');
   return v.trim();
 }
+function optRate(v) {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < -10 || v > 10) throw httpError(400, 'BAD_RATE', 'rate（语速）要是 -10 到 10 之间的整数');
+  return v;
+}
 function optName(v) {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== 'string' || CTRL_RE.test(v)) throw httpError(400, 'BAD_NAME', 'name 要是单行文字');
@@ -138,12 +143,15 @@ export function createNotifyService({
   const keys = keyStore || createKeyStore({ root: root || dataDir });
   const local = localTts || createLocalTts();
 
-  /** 一次合成的计划：缓存键的各段 + 真正去合成的函数。参数在这一刻定死（之后改配置不影响这一次）。 */
-  function ttsPlan({ text, engine, voice }) {
+  /**
+   * 一次合成的计划：缓存键的各段 + 真正去合成的函数。参数在这一刻定死（之后改配置不影响这一次）。
+   * rate：只对本机引擎有意义；不给就用配置里的（原生端的设置页先改草稿、后保存，试听要能带上草稿里的语速）。
+   */
+  function ttsPlan({ text, engine, voice, rate: rateIn }) {
     const eng = engine || settings.tts.engine;
     if (eng === 'local') {
       const v = voice !== undefined ? voice : settings.tts.local.voice;
-      const rate = settings.tts.local.rate;
+      const rate = rateIn !== undefined ? rateIn : settings.tts.local.rate;
       return {
         parts: { engine: 'local', voice: v, rate: String(rate), model: '', host: '', text },
         synth: async () => {
@@ -187,8 +195,8 @@ export function createNotifyService({
   });
 
   /** 合成（或命中缓存）。命中时不需要引擎可用 —— 离线也能放已经合成过的。 */
-  function synthesize({ text, engine, voice, pin = false, name } = {}) {
-    const plan = ttsPlan({ text, engine, voice });
+  function synthesize({ text, engine, voice, rate, pin = false, name } = {}) {
+    const plan = ttsPlan({ text, engine, voice, rate });
     return cache.getOrCreate(plan.parts, plan.synth, { pin, name });
   }
 
@@ -298,9 +306,10 @@ export function createNotifyService({
     const text = needText(body.text);
     const engine = optEngine(body.engine);
     const voice = optVoice(body.voice);
+    const rate = optRate(body.rate);
     const save = body.save === true;
     const name = save ? optName(body.name) : undefined;
-    const { entry, cached } = await synthesize({ text, engine, voice, pin: save, name });
+    const { entry, cached } = await synthesize({ text, engine, voice, rate, pin: save, name });
     return {
       id: entry.id,
       cached,
@@ -322,7 +331,8 @@ export function createNotifyService({
     const name = optName(body.name);
     const engine = optEngine(body.engine);
     const voice = optVoice(body.voice);
-    const { entry, cached } = await synthesize({ text, engine, voice, pin: true, name });
+    const rate = optRate(body.rate);
+    const { entry, cached } = await synthesize({ text, engine, voice, rate, pin: true, name });
     return { ...phraseView(entry), cached };
   }
 
@@ -368,14 +378,15 @@ export function createNotifyService({
     return buf;
   }
 
-  function stream(req, res, { client = 'web', after = null } = {}) {
-    const ok = hub.addClient(req, res, { client, after });
+  /** verified：请求带对了令牌（只影响 client=native 算不算「原生端在线」，见 events.mjs）。 */
+  function stream(req, res, { client = 'web', after = null, verified = false } = {}) {
+    const ok = hub.addClient(req, res, { client, after, verified });
     if (ok && !prewarmedOnce) { prewarmedOnce = true; prewarm(); }
     return ok;
   }
 
-  function recent({ after = 0, client = null } = {}) {
-    return hub.recent(after, client);
+  function recent({ after = 0, client = null, verified = false } = {}) {
+    return hub.recent(after, client, verified);
   }
 
   function test(kind) {

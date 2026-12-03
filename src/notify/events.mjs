@@ -5,6 +5,10 @@
 // ★ sink 在发出那一刻算好：playOn=auto 时，有原生端连着事件流（或 20 秒内带 client=native 轮询过）
 //   就只给原生端放，否则网页端放；native / web / both 照字面。客户端只在 sink 是自己或 all 时出声。
 //   所有连着的客户端都收到同一条（各自按 sink 决定响不响）—— 这样设置页还能看到「刚才那条给了谁」。
+// ★ 「原生端在线」只认带对令牌的（verified）：事件流和轮询本身是只读接口、不要令牌（接口约定），
+//   但「谁算原生端」会改变 auto 的路由 —— 不认令牌的话，本机任意进程、甚至跨站网页的一个
+//   no-cors 请求（`fetch(…?client=native, {mode:'no-cors'})` 能一直挂着）都能冒充原生端，让网页端从此不响。
+//   没带对令牌的 client=native 照样能连、照样收事件，只是不算在线（状态里单独计数 nativeUnverified）。
 // ★ 冷却按类：同一类在 cooldownSec 秒内只发一次；被冷却挡掉的不占 seq。测试事件不受总开关与冷却约束。
 // ★ seq 落盘（<dataDir>/notify/state.json）：内核重启后接着往上数，轮询的客户端不会被「seq 倒退」卡住。
 // ★ 心跳：每 15 秒一行注释 `: ping`；连接一断立刻从名单里摘掉，心跳定时器在没人连着时停掉。
@@ -36,15 +40,29 @@ export function createEventHub({
   const lastEmitAt = { attention: -Infinity, done: -Infinity };
   const attentionAt = new Map();     // sessionId → 最近一次「需要操作」的时间（回合结束时用来去重）
   let lastNativePollAt = -Infinity;
+  let lastUnverifiedLogAt = -Infinity;
   let beat = null;
   let lastEvent = null;
   const stats = { emitted: 0, suppressed: { disabled: 0, kindDisabled: 0, cooldown: 0 } };
 
+  /** native 只数带对令牌的；自称原生端、令牌不对的单独数（不参与路由）。 */
   function counts() {
     let web = 0;
     let native = 0;
-    for (const c of clients) { if (c.kind === 'native') native += 1; else web += 1; }
-    return { web, native };
+    let nativeUnverified = 0;
+    for (const c of clients) {
+      if (c.kind !== 'native') web += 1;
+      else if (c.verified) native += 1;
+      else nativeUnverified += 1;
+    }
+    return { web, native, nativeUnverified };
+  }
+
+  function noteUnverifiedNative(what) {
+    const t = now();
+    if (t - lastUnverifiedLogAt < 60000) return;
+    lastUnverifiedLogAt = t;
+    log('有客户端以 client=native ' + what + '，但没带对令牌：不算原生端在线（auto 仍由网页端放）');
   }
 
   function nativeOnline() {
@@ -81,9 +99,11 @@ export function createEventHub({
 
   /**
    * 接上一个 SSE 客户端。超出人数上限返回 false（调用方回 503）。
-   * @param {{ client: 'web'|'native', after: number|null }} o  after：补发 seq 更大、且 60 秒内的事件（断线重连用）
+   * @param {{ client: 'web'|'native', after: number|null, verified?: boolean }} o
+   *   after：补发 seq 更大、且 60 秒内的事件（断线重连用）；
+   *   verified：带对了令牌（只对 client=native 有意义：没带对的不算原生端在线）
    */
-  function addClient(req, res, { client = 'web', after = null } = {}) {
+  function addClient(req, res, { client = 'web', after = null, verified = false } = {}) {
     if (clients.size >= maxClients) return false;
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -92,7 +112,9 @@ export function createEventHub({
       'X-Accel-Buffering': 'no',
     });
     try { if (req && req.socket) { req.socket.setNoDelay(true); req.socket.setTimeout(0); } } catch { /* ignore */ }
-    const c = { res, kind: client === 'native' ? 'native' : 'web', since: now() };
+    const kind = client === 'native' ? 'native' : 'web';
+    const c = { res, kind, verified: kind === 'native' && verified === true, since: now() };
+    if (kind === 'native' && !c.verified) noteUnverifiedNative('连事件流');
     clients.add(c);
     res.on('close', () => drop(c));
     res.on('error', () => drop(c));
@@ -107,9 +129,15 @@ export function createEventHub({
     return true;
   }
 
-  /** 轮询兜底：seq 比 after 大的事件（环形缓冲里最多 ringSize 条）。after 比当前 seq 还大 = 内核的状态丢过，按 0 算。 */
-  function recent(after = 0, client = null) {
-    if (client === 'native') lastNativePollAt = now();
+  /**
+   * 轮询兜底：seq 比 after 大的事件（环形缓冲里最多 ringSize 条）。after 比当前 seq 还大 = 内核的状态丢过，按 0 算。
+   * ★ client=native 且带对令牌（verified）才记成「原生端在轮询」—— 一个 <img src> 就能发出的 GET 不该改路由。
+   */
+  function recent(after = 0, client = null, verified = false) {
+    if (client === 'native') {
+      if (verified === true) lastNativePollAt = now();
+      else noteUnverifiedNative('轮询');
+    }
     const a = Number(after) > seq ? 0 : Number(after) || 0;
     return { items: ring.filter((ev) => ev.seq > a), seq };
   }

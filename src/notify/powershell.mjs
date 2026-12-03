@@ -34,8 +34,9 @@ export function powershellArgs(script) {
 }
 
 /**
- * @returns {Promise<{ code:number, stdout:Buffer, stderr:string, timedOut:boolean, overflow:boolean }>}
+ * @returns {Promise<{ code:number, stdout:Buffer, stderr:string, timedOut:boolean, overflow:boolean, notFound:boolean }>}
  *   从不 reject：起不来 / 超时 / 输出过大都折成结果，由调用方决定怎么报。
+ *   notFound：powershell.exe 根本不存在（ENOENT）——报一句人话，别让用户去猜 spawn 是什么。
  */
 export function runPowerShell({ script, stdin = '', timeoutMs = 30000, maxBytes = 32 * 1024 * 1024, spawnImpl = spawn, exe } = {}) {
   return new Promise((resolve) => {
@@ -45,19 +46,24 @@ export function runPowerShell({ script, stdin = '', timeoutMs = 30000, maxBytes 
     let finished = false;
     let timedOut = false;
     let overflow = false;
+    let notFound = false;
     let child;
     let timer = null;
     const finish = (code) => {
       if (finished) return;
       finished = true;
       if (timer) clearTimeout(timer);
-      resolve({ code, stdout: Buffer.concat(chunks), stderr: errText.slice(-4000), timedOut, overflow });
+      resolve({ code, stdout: Buffer.concat(chunks), stderr: errText.slice(-4000), timedOut, overflow, notFound });
+    };
+    const onSpawnError = (e) => {
+      if (e && e.code === 'ENOENT') notFound = true;
+      errText += String((e && e.message) || e);
+      finish(-1);
     };
     try {
       child = spawnImpl(exe || powershellExe(), powershellArgs(script), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) {
-      errText = String((e && e.message) || e);
-      finish(-1);
+      onSpawnError(e);
       return;
     }
     timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch { /* ignore */ } finish(-1); }, timeoutMs);
@@ -69,7 +75,7 @@ export function runPowerShell({ script, stdin = '', timeoutMs = 30000, maxBytes 
       chunks.push(d);
     });
     child.stderr.on('data', (d) => { if (errText.length < 16000) errText += d; });
-    child.on('error', (e) => { errText += String((e && e.message) || e); finish(-1); });
+    child.on('error', onSpawnError);
     child.on('close', (code) => finish(code == null ? -1 : code));
     try {
       child.stdin.on('error', () => { /* 子进程先退出时写管道会 EPIPE，结果以退出码为准 */ });
@@ -88,6 +94,7 @@ function firstStderrLine(s) {
 /** 解析脚本的单行信封。 */
 export function parseEnvelope(r) {
   if (!r) return { ok: false, error: '没有结果' };
+  if (r.notFound) return { ok: false, error: '找不到 PowerShell（本机语音合成要用 Windows 自带的 powershell.exe；可改用「接口」引擎）' };
   if (r.timedOut) return { ok: false, error: '超时（PowerShell 没在限定时间内返回）' };
   if (r.overflow) return { ok: false, error: '输出过大' };
   const text = Buffer.isBuffer(r.stdout) ? r.stdout.toString('latin1') : String(r.stdout || '');

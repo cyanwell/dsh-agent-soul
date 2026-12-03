@@ -1206,9 +1206,10 @@ const PAGE_OF = {
       // —— 提示音与语音播报：/api/notify/* 与 /notify-client.js、/notify-settings.js ——
       // ★ 整块交给 src/notify/http.mjs（接口约定见 docs/notify-api.md）。鉴权与 Host 白名单在上面已经判过：
       //   写操作的判据在 auth.mjs 的 needsAuth。动态 import：不在这里多挂一行顶层 import。
+      //   tokenOk：只读接口不要令牌，但 client=native 要带对令牌才算「原生端在线」（防冒充改路由）。
       if (/^\/(?:api\/notify(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
         const { handleNotifyHttp } = await import('../notify/http.mjs');
-        await handleNotifyHttp(req, res, url, { config });
+        await handleNotifyHttp(req, res, url, { config, tokenOk: () => auth.ok(req, url) });
         return;
       }
 

@@ -78,6 +78,7 @@ export function createLocalTts({
   run = runPowerShell,
   timeoutMs = 30000,
   voicesTtlMs = 5 * 60 * 1000,
+  refreshFloorMs = 3000,
   now = Date.now,
 } = {}) {
   let voicesMemo = null;      // { at, value }
@@ -115,15 +116,20 @@ export function createLocalTts({
     return { available: true, local };
   }
 
-  /** 本机语音清单（5 分钟缓存：每次开设置页都起一个 PowerShell 不值得）。 */
+  /**
+   * 本机语音清单（5 分钟缓存：每次开设置页都起一个 PowerShell 不值得）。
+   * ★ 强制刷新也至少隔 refreshFloorMs：GET 不要令牌，跨站页面一个 <img src=…?refresh=1> 循环
+   *   就能让内核一个接一个地起 PowerShell。人点「刷新」不会快到这个程度。
+   */
   async function voices({ refresh = false } = {}) {
     if (!available()) return { available: false, local: [], error: '本机语音合成只支持 Windows' };
-    if (!refresh && voicesMemo && now() - voicesMemo.at < voicesTtlMs) return voicesMemo.value;
+    const fresh = voicesMemo && now() - voicesMemo.fetchedAt < refreshFloorMs;
+    if (voicesMemo && (fresh || (!refresh && now() - voicesMemo.at < voicesTtlMs))) return voicesMemo.value;
     if (voicesInflight) return voicesInflight;
     voicesInflight = listVoices()
       .then((value) => {
         // 失败的结果只记 10 秒：装好语音包再点「刷新」就能看到，不用等 5 分钟
-        voicesMemo = { at: value.available ? now() : now() - voicesTtlMs + 10000, value };
+        voicesMemo = { at: value.available ? now() : now() - voicesTtlMs + 10000, fetchedAt: now(), value };
         return value;
       })
       .finally(() => { voicesInflight = null; });

@@ -4,10 +4,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { speechUrl, apiHostOf, synthApi, redactSecret } from '../src/notify/tts-api.mjs';
 import { buildSapiRequest, createLocalTts, SAPI_SCRIPT } from '../src/notify/tts-local.mjs';
-import { powershellArgs, parseEnvelope } from '../src/notify/powershell.mjs';
+import { powershellArgs, parseEnvelope, runPowerShell } from '../src/notify/powershell.mjs';
 import { createKeyStore, secretFileOf, DPAPI_SCRIPT, TTS_KEY_ENV } from '../src/notify/secret.mjs';
 import { parseWav } from '../src/notify/wav.mjs';
 import { toneWav, tmpDir, rmDir, sleep } from './notify-helpers.mjs';
@@ -174,7 +175,8 @@ test('本机合成：信封解析、失败与超时的中文报错；非 Windows
     if (req.voice === 'bad') return { code: 1, stdout: Buffer.from('ERR:' + Buffer.from('未安装匹配的语音').toString('base64')), stderr: '' };
     return { code: 0, stdout: Buffer.from('OK:' + toneWav({ ms: 200 }).toString('base64')), stderr: '' };
   };
-  const tts = createLocalTts({ platform: 'win32', run: fakeRun });
+  let clockMs = 1_700_000_000_000;
+  const tts = createLocalTts({ platform: 'win32', run: fakeRun, now: () => clockMs });
   assert.equal(tts.available(), true);
   const wav = await tts.synth({ text: '测试', voice: '', rate: -2 });
   assert.equal(parseWav(wav).durationMs, 200);
@@ -186,7 +188,17 @@ test('本机合成：信封解析、失败与超时的中文报错；非 Windows
   await tts.voices();
   assert.equal(runs.length, n, '语音清单有缓存');
   await tts.voices({ refresh: true });
+  assert.equal(runs.length, n, '强制刷新也至少隔 3 秒（GET 不要令牌，跨站 <img> 循环刷不出一串 PowerShell）');
+  clockMs += 3100;
+  await tts.voices({ refresh: true });
+  assert.equal(runs.length, n + 1, '隔够了就真的重列');
+  await Promise.all([tts.voices({ refresh: true }), tts.voices({ refresh: true })]);
   assert.equal(runs.length, n + 1);
+
+  // powershell.exe 不存在：一句人话，不是「spawn … ENOENT」
+  const missing = await runPowerShell({ script: "Write-Output 'x'", exe: path.join(os.tmpdir(), 'no-such-dir-' + process.pid, 'powershell.exe'), timeoutMs: 5000 });
+  assert.equal(missing.notFound, true);
+  assert.match(parseEnvelope(missing).error, /找不到 PowerShell/);
 
   const linux = createLocalTts({ platform: 'linux', run: async () => { throw new Error('不该被调用'); } });
   assert.equal(linux.available(), false);
@@ -205,6 +217,27 @@ test('本机合成（真跑 Windows SAPI）：列出语音、合成一句带引�
   assert.equal(info.bitsPerSample, 16);
   assert.ok(info.durationMs > 200, '合成出了声音：' + info.durationMs + 'ms');
   await assert.rejects(tts.synth({ text: 'x', voice: '不存在的语音 xyz' }), /本机语音合成失败/);
+  // 语音名里的引号 / 分号 / 反斜杠只是一个找不到的名字，不会被当成命令
+  await assert.rejects(tts.synth({ text: 'x', voice: 'Huihui"; calc; "\\' }), /未安装匹配的语音|不能设置语音|本机语音合成失败/);
+  // 并发：几句不同的话同时合成，各起各的进程，互不干扰
+  const many = await Promise.all(['一', '二', '三', '四'].map((t) => tts.synth({ text: '并发第' + t + '句' })));
+  for (const w of many) assert.ok(parseWav(w).durationMs > 100);
+});
+
+test('PowerShell 超时：真的把进程杀掉，不留残余（Windows）', { skip: process.platform !== 'win32' ? '只在 Windows 上跑' : false }, async () => {
+  let child = null;
+  const { spawn } = await import('node:child_process');
+  const t0 = Date.now();
+  const r = await runPowerShell({
+    script: 'Start-Sleep -Seconds 30',
+    timeoutMs: 1500,
+    spawnImpl: (...a) => { child = spawn(...a); return child; },
+  });
+  assert.equal(r.timedOut, true);
+  assert.ok(Date.now() - t0 < 6000, '按时返回');
+  assert.match(parseEnvelope(r).error, /超时/);
+  for (let i = 0; i < 100 && child.exitCode === null && child.signalCode === null; i++) await sleep(20);
+  assert.throws(() => process.kill(child.pid, 0), (e) => e.code === 'ESRCH', '进程已经不在了');
 });
 
 test('密钥存储：环境变量优先；SecretStore.exe 那条路密钥只走 stdin；没有 DPAPI 时拒绝、绝不落明文', async () => {
