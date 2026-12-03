@@ -20,7 +20,7 @@ use super::sidebar::{
 use super::widgets::tabular_runs;
 use super::*;
 use crate::chat_panel::ChatPanelState;
-use crate::onyx::{alpha, color_mix, mix, ONYX_DARK, ONYX_LIGHT};
+use crate::onyx::{alpha, color_mix, css_rgba, css_unmultiply, mix, ONYX_DARK, ONYX_LIGHT};
 use crate::theme::{set_active_theme, ThemeId};
 use crate::ui_kit::check_text_no_tofu_symbols;
 use egui::{pos2, vec2, Color32, Pos2, Rect};
@@ -894,30 +894,40 @@ fn test_15_onyx_tokens_and_color_mix() {
     // success 78% + foreground：#95BD86；error 78% + foreground：#F06B6B
     assert!(rgb_close(t.success_text(), 0x95BD86, 0), "{:?}", t.success_text());
     assert!(rgb_close(t.error_text(), 0xF06B6B, 0), "{:?}", t.error_text());
-    // 额度胶囊叠在卡片上实测 #2E2E32
+    // 额度胶囊叠在卡片上实测 #2E2E32：按 egui_glow 的 gamma 空间预乘混合（src + dst * (1 - a)）验算
     let pill = t.quota_pill();
-    let [pr, pg, pb, pa] = pill.to_srgba_unmultiplied();
+    let [pr, pg, pb, pa] = pill.to_array();
     let a = pa as f32 / 255.0;
-    let [cr, cg, cb, _] = t.card.to_srgba_unmultiplied();
-    let over = |x: u8, y: u8| (x as f32 * a + y as f32 * (1.0 - a)).round() as u8;
+    let [cr, cg, cb, _] = t.card.to_array();
+    let over = |x: u8, y: u8| (x as f32 + y as f32 * (1.0 - a)).round() as u8;
     let composite = Color32::from_rgb(over(pr, cr), over(pg, cg), over(pb, cb));
-    assert!(rgb_close(composite, 0x2E2E32, 2), "{composite:?}");
+    assert!(rgb_close(composite, 0x2E2E32, 1), "{composite:?}");
+    // 8% 面积图叠在卡片上应只比卡片略亮（浏览器同款合成，不会被线性预乘放大）
+    let fill = alpha(t.primary, 0.08);
+    let [fr, fg, fb, fa] = fill.to_array();
+    let fa = fa as f32 / 255.0;
+    let blue = (fb as f32 + cb as f32 * (1.0 - fa)).round() as i32;
+    let css_blue = (227.0 * 0.08 + cb as f32 * 0.92).round() as i32;
+    assert!((blue - css_blue).abs() <= 2, "8% 面积：{blue} vs CSS {css_blue}");
+    let _ = (fr, fg);
 
     // color-mix 语义
     assert_eq!(mix(Color32::WHITE, Color32::BLACK, 1.0), Color32::WHITE);
     assert_eq!(mix(Color32::WHITE, Color32::BLACK, 0.0), Color32::BLACK);
     let half = mix(Color32::from_rgb(200, 0, 0), Color32::from_rgb(0, 0, 100), 0.5);
     assert_eq!(half.to_srgba_unmultiplied(), [100, 0, 50, 255]);
-    // 与透明混合只改不透明度（egui 内部按预乘存储，低透明度下 RGB 允许少量量化误差）
+    // 与透明混合只改不透明度（gamma 空间预乘存储，低透明度下 RGB 允许少量量化误差）
     let a16 = alpha(t.primary, 0.16);
-    let [r, g, b, aa] = a16.to_srgba_unmultiplied();
-    assert!(rgb_close(Color32::from_rgb(r, g, b), 0x2F71E3, 8));
-    assert_eq!(aa, 41);
+    let [r, g, b, aa] = css_unmultiply(a16);
+    assert!(rgb_close(Color32::from_rgb(r as u8, g as u8, b as u8), 0x2F71E3, 8));
+    assert!((aa - 0.16).abs() < 0.01);
+    assert_eq!(css_unmultiply(css_rgba(200.0, 100.0, 50.0, 1.0)), [200.0, 100.0, 50.0, 1.0]);
+    assert_eq!(css_rgba(255.0, 255.0, 255.0, 0.5).to_array(), [128, 128, 128, 128]);
     // 百分比之和小于 100：归一后整体乘以和 / 100 的不透明度
     let partial = color_mix(Color32::from_rgb(255, 0, 0), 30.0, Color32::from_rgb(0, 0, 255), Some(30.0));
-    let [r, _, b, a] = partial.to_srgba_unmultiplied();
-    assert!((r as i32 - 128).abs() <= 3 && (b as i32 - 128).abs() <= 3);
-    assert!((a as i32 - 153).abs() <= 1);
+    let [r, _, b, a] = css_unmultiply(partial);
+    assert!((r - 128.0).abs() <= 2.0 && (b - 128.0).abs() <= 2.0);
+    assert!((a - 0.6).abs() < 0.01);
     // 浅色回退值直接取表
     assert_eq!(ONYX_LIGHT.success_text(), ONYX_LIGHT.success);
     assert!(rgb_close(ONYX_LIGHT.head_bg(), 0xF5F5F7, 0));
@@ -1114,6 +1124,50 @@ fn test_18_unsupported_kernel_backs_off_without_spamming() {
     let out = frame(&mut ui, time + 1.0);
     assert!(!out.shapes.is_empty());
     assert!(!ui.dashboard.overview.wants_auto_fetch(time + 10_000.0, 60.0));
+}
+
+#[test]
+fn test_21_orb_only_animates_when_visible() {
+    let ctx = egui::Context::default();
+    let chat = ChatPanelState::default();
+    let mut ui = PowertoolsUi::offline();
+    ui.sidebar.poll.next_at = f64::MAX;
+    let mut live = sample_live();
+    live.orb.mode = "working".into();
+    ui.sidebar.live = Some(live);
+    ui.sidebar.pinned = true;
+    let mut time = 5.0;
+    let mut frame = |ui: &mut PowertoolsUi| {
+        time += 0.016;
+        let out = ctx.run(raw_at(time), |ctx| {
+            let _ = ui.show_sidebar(ctx, &chat, 1.0);
+            egui::CentralPanel::default().show(ctx, |_| {});
+        });
+        assert!(!out.shapes.is_empty());
+    };
+    // 「任务进度」收起：球不可见，不推进动画
+    ui.sidebar.open_progress = false;
+    frame(&mut ui);
+    let frozen = ui.sidebar.orb().particles().to_vec();
+    for _ in 0..10 {
+        frame(&mut ui);
+    }
+    assert_eq!(ui.sidebar.orb().mode(), OrbMode::Working);
+    assert_eq!(frozen, ui.sidebar.orb().particles(), "不可见时不占 CPU 推进动画");
+    // 展开后恢复推进
+    ui.sidebar.open_progress = true;
+    for _ in 0..5 {
+        frame(&mut ui);
+    }
+    assert_ne!(frozen, ui.sidebar.orb().particles(), "可见后继续动画");
+    // 取消固定：细栏常驻迷你球，即使卡片里的区块收起也继续推进
+    ui.sidebar.pinned = false;
+    ui.sidebar.open_progress = false;
+    let before = ui.sidebar.orb().particles().to_vec();
+    for _ in 0..5 {
+        frame(&mut ui);
+    }
+    assert_ne!(before, ui.sidebar.orb().particles());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

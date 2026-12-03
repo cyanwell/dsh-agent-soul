@@ -4,7 +4,7 @@
 //!   静态终态（完成 / 待命 / 已停止 / 报错）收敛到 `maxDelta < 0.004` 且视差归零后停帧，
 //!   之后不再请求重绘，空闲时不占 CPU。
 
-use crate::onyx::OnyxTokens;
+use crate::onyx::{css_rgba, OnyxTokens};
 use egui::{pos2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke};
 use std::f32::consts::{PI, TAU};
 use std::sync::OnceLock;
@@ -490,9 +490,8 @@ impl OrbState {
         let unit = size / 44.0;
         let mono = tokens.orb_mono();
         let [mr, mg, mb, _] = mono.to_array();
-        let rgba = |a: f32| -> Color32 {
-            Color32::from_rgba_unmultiplied(mr, mg, mb, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
-        };
+        // 与 Canvas `rgba(244,244,246,a)` 同一合成模型（gamma 空间预乘），粒子明暗与设计稿一致
+        let rgba = |a: f32| -> Color32 { css_rgba(mr as f32, mg as f32, mb as f32, a) };
         let dark = tokens.dark;
         let tilted = self.tilt_x.abs() > 1e-5 || self.tilt_y.abs() > 1e-5;
 

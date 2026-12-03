@@ -1619,25 +1619,36 @@ impl Dashboard {
             }
         });
 
-        // 分页
+        // 分页：左侧页码说明，右侧上一页 / 下一页
         let page = self.page_index();
         let has_next = data.next_before.is_some();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            let info = format!(
-                "第 {page} 页 · 本页 {} 条{}",
-                data.items.len(),
-                if self.events.loading { " · 加载中" } else { "" }
-            );
-            let (r, _) = ui.allocate_exact_size(vec2((w - 200.0).max(120.0), 30.0), Sense::hover());
-            paint_tabular(ui.painter(), pos2(r.left(), r.center().y), Align2::LEFT_CENTER, &info, 12.0, t.muted_foreground);
-            if secondary_button(ui, t, "上一页", page > 1 && !self.events.loading).clicked() {
-                self.intents.push(Intent::EventsPage(-1));
-            }
-            if secondary_button(ui, t, "下一页", has_next && !self.events.loading).clicked() {
-                self.intents.push(Intent::EventsPage(1));
-            }
-        });
+        let loading = self.events.loading;
+        let (row, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        let info = format!(
+            "第 {page} 页 · 本页 {} 条{}",
+            data.items.len(),
+            if loading { " · 加载中" } else { "" }
+        );
+        paint_tabular(
+            ui.painter(),
+            pos2(row.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            &info,
+            12.0,
+            t.muted_foreground,
+        );
+        let mut pager = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        pager.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        if secondary_button(&mut pager, t, "下一页", has_next && !loading).clicked() {
+            self.intents.push(Intent::EventsPage(1));
+        }
+        if secondary_button(&mut pager, t, "上一页", page > 1 && !loading).clicked() {
+            self.intents.push(Intent::EventsPage(-1));
+        }
     }
 
     // ═════════════════════════════════════════════════════════════════════
@@ -1653,74 +1664,22 @@ impl Dashboard {
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| "USD".to_string());
 
-        // 顶部操作行
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            let controls_w = 360.0;
-            let (r, _) = ui.allocate_exact_size(vec2((w - controls_w).max(140.0), 30.0), Sense::hover());
-            ui.painter().text(
-                pos2(r.left(), r.center().y),
-                Align2::LEFT_CENTER,
-                format!("每百万 Token 单价 ({currency})"),
-                sans(12.0),
-                t.muted_foreground,
-            );
-            let editing = self.draft.is_some();
-            if !editing {
-                if let Some(tb) = &table {
-                    if let Some(i) = segmented(ui, "pt_price_mode", t, &["正式标准价", "含 API 优惠"], if discount { 1 } else { 0 }) {
-                        let mode = if i == 1 { "discount" } else { "standard" };
-                        let mut local = tb.clone();
-                        local.mode = mode.to_string();
-                        self.pricing.data = Some(local);
-                        self.intents.push(Intent::PostPricing(json!({ "mode": mode })));
-                    }
-                }
-                let label = if self.pricing.loading && !self.price_saving {
-                    "正在拉取..."
-                } else {
-                    "重新拉取价格"
-                };
-                if secondary_button(ui, t, label, !self.pricing.loading).clicked() {
-                    self.intents.push(Intent::FetchPricing);
-                }
-                if table.is_some() && secondary_button(ui, t, "编辑", !self.pricing.loading).clicked() {
-                    if let Some(tb) = &table {
-                        self.draft = Some(PriceDraft::from_table(tb, discount));
-                    }
-                }
-            } else {
-                let valid = self.draft.as_ref().map(|d| d.is_valid()).unwrap_or(false);
-                if secondary_button(ui, t, "添加模型", !self.price_saving).clicked() {
-                    if let Some(d) = self.draft.as_mut() {
-                        d.rows.push(PriceDraftRow {
-                            group: String::new(),
-                            model: String::new(),
-                            tags: String::new(),
-                            prices: Default::default(),
-                            origin: None,
-                        });
-                    }
-                }
-                if secondary_button(ui, t, "取消", !self.price_saving).clicked() {
-                    self.draft = None;
-                }
-                let save_label = if self.price_saving { "正在保存..." } else { "保存" };
-                if primary_button(ui, t, save_label, valid && !self.price_saving).clicked() {
-                    if let (Some(d), Some(tb)) = (&self.draft, &table) {
-                        match d.to_table(tb) {
-                            Ok(full) => {
-                                let body = serde_json::to_value(&full).unwrap_or_else(|_| json!({}));
-                                self.intents.push(Intent::PostPricing(body));
-                            }
-                            Err(e) => {
-                                self.price_notice = Some((e, false, now + 5.0));
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        // 顶部操作行：左侧口径说明，右侧控件靠右排列（right_to_left 布局下按从右到左的顺序添加）
+        let (row, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        ui.painter().text(
+            pos2(row.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            format!("每百万 Token 单价 ({currency})"),
+            sans(12.0),
+            t.muted_foreground,
+        );
+        let mut bar = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        bar.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        self.pricing_toolbar(&mut bar, t, table.as_ref(), discount, now);
 
         if let Some((msg, ok, _)) = &self.price_notice {
             let col = if *ok { t.success_text() } else { t.error_text() };
@@ -1731,6 +1690,82 @@ impl Dashboard {
             self.fetch_state_placeholder(ui, t, StateFor::Pricing);
             return;
         };
+        self.pricing_body(ui, t, table, discount, w);
+    }
+
+    /// 价格页右上角控件：浏览态（口径开关 / 重新拉取 / 编辑）与编辑态（添加模型 / 取消 / 保存）。
+    fn pricing_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        t: &OnyxTokens,
+        table: Option<&PricingTable>,
+        discount: bool,
+        now: f64,
+    ) {
+        if self.draft.is_none() {
+            if table.is_some() && secondary_button(ui, t, "编辑", !self.pricing.loading).clicked() {
+                if let Some(tb) = &table {
+                    self.draft = Some(PriceDraft::from_table(tb, discount));
+                }
+            }
+            let label = if self.pricing.loading && !self.price_saving {
+                "正在拉取..."
+            } else {
+                "重新拉取价格"
+            };
+            if secondary_button(ui, t, label, !self.pricing.loading).clicked() {
+                self.intents.push(Intent::FetchPricing);
+            }
+            if let Some(tb) = &table {
+                if let Some(i) = segmented(
+                    ui,
+                    "pt_price_mode",
+                    t,
+                    &["正式标准价", "含 API 优惠"],
+                    if discount { 1 } else { 0 },
+                ) {
+                    let mode = if i == 1 { "discount" } else { "standard" };
+                    let mut local = (*tb).clone();
+                    local.mode = mode.to_string();
+                    self.pricing.data = Some(local);
+                    self.intents.push(Intent::PostPricing(json!({ "mode": mode })));
+                }
+            }
+        } else {
+            let valid = self.draft.as_ref().map(|d| d.is_valid()).unwrap_or(false);
+            let save_label = if self.price_saving { "正在保存..." } else { "保存" };
+            if primary_button(ui, t, save_label, valid && !self.price_saving).clicked() {
+                if let (Some(d), Some(tb)) = (&self.draft, &table) {
+                    match d.to_table(tb) {
+                        Ok(full) => {
+                            let body = serde_json::to_value(&full).unwrap_or_else(|_| json!({}));
+                            self.intents.push(Intent::PostPricing(body));
+                        }
+                        Err(e) => {
+                            self.price_notice = Some((e, false, now + 5.0));
+                        }
+                    }
+                }
+            }
+            if secondary_button(ui, t, "取消", !self.price_saving).clicked() {
+                self.draft = None;
+            }
+            if secondary_button(ui, t, "添加模型", !self.price_saving).clicked() {
+                if let Some(d) = self.draft.as_mut() {
+                    d.rows.push(PriceDraftRow {
+                        group: String::new(),
+                        model: String::new(),
+                        tags: String::new(),
+                        prices: Default::default(),
+                        origin: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// 价格页正文：错误横幅、编辑表或只读表、空表引导与表尾说明。
+    fn pricing_body(&mut self, ui: &mut Ui, t: &OnyxTokens, table: PricingTable, discount: bool, w: f32) {
         if let Some(err) = &self.pricing.error {
             error_banner(ui, t, &format!("刷新失败，显示的是上次数据：{}", err.summary()));
         }
@@ -1739,12 +1774,10 @@ impl Dashboard {
             if draft.discount {
                 muted_line(ui, t, "正在编辑「含 API 优惠」口径：只填写有优惠的单价，留空表示沿用标准价。");
             } else {
-                muted_line(ui, t, "正在编辑「正式标准价」：单价单位为每百万 Token 美元，留空表示未定价。不要编造价格。");
+                muted_line(ui, t, "正在编辑「正式标准价」：单价单位为每百万 Token 美元，留空表示未定价；请以服务商官方价格为准。");
             }
-            let keep = paint_price_editor(ui, t, &mut draft, &table, w);
-            if keep {
-                self.draft = Some(draft);
-            }
+            paint_price_editor(ui, t, &mut draft, &table, w);
+            self.draft = Some(draft);
             return;
         }
 
@@ -2403,6 +2436,8 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
     let num_w = ((w - 260.0) / 4.0).clamp(70.0, 130.0);
     let model_w = w - num_w * 4.0;
     let heads = ["模型", "输入", "输出", "缓存读取", "缓存写入"];
+    // 表格行之间靠 1px 底线分隔，不继承外层 14px 的块间距
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let (hr, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
     let p = ui.painter().clone();
     let mut x = hr.left();
@@ -2504,8 +2539,8 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
     }
 }
 
-/// 价格编辑表格；返回 `false` 表示草稿已被丢弃（当前实现总是保留，由按钮控制）。
-fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table: &PricingTable, w: f32) -> bool {
+/// 价格编辑表格（草稿的保存 / 取消由顶部按钮控制）。
+fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table: &PricingTable, w: f32) {
     let errors = draft.row_errors();
     let pad = 8.0;
     let del_w = 36.0;
@@ -2574,9 +2609,11 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
                         ui.add_space(8.0);
                         let invalid = parse_price(&row.prices[k]).is_err();
                         let hint = if hints[k].is_empty() { "-".to_string() } else { hints[k].clone() };
+                        // 每列严格占 num_w（左右各留 pad），与表头逐列对齐
                         ui.horizontal(|ui| {
                             ui.add_space(pad);
                             number_field(ui, Id::new(("pt_price_val", ri, k)), t, &mut row.prices[k], num_w - pad * 2.0, invalid, &hint);
+                            ui.add_space(pad);
                         });
                     });
                 }
@@ -2610,5 +2647,4 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
     if let Some(i) = remove {
         draft.rows.remove(i);
     }
-    true
 }

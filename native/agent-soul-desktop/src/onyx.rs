@@ -218,6 +218,27 @@ impl OnyxTokens {
 // color-mix 与不透明度
 // ═════════════════════════════════════════════════════════════════════════════
 
+/// 按浏览器的合成模型构造颜色：sRGB（gamma）空间的直通色 `rgb`（0..=255）与不透明度 `a`（0..=1）。
+///
+/// ★ egui 的 `Color32::from_rgba_unmultiplied` 在线性空间预乘，而 egui_glow 关闭 `FRAMEBUFFER_SRGB`、
+///   在 gamma 空间按预乘色混合；两者叠加会让低不透明度的颜色比浏览器亮一倍左右（8% 的面积图会变成近 20%）。
+///   这里直接在 gamma 空间预乘，屏幕上的合成结果与设计稿（CSS）一致。
+pub fn css_rgba(r: f32, g: f32, b: f32, a: f32) -> Color32 {
+    let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+    let q = |v: f32| (v.clamp(0.0, 255.0) * a).round() as u8;
+    Color32::from_rgba_premultiplied(q(r), q(g), q(b), (a * 255.0).round() as u8)
+}
+
+/// [`css_rgba`] 的逆运算：取出 gamma 空间的直通色 `(r, g, b)`（0..=255）与不透明度（0..=1）。
+pub fn css_unmultiply(c: Color32) -> [f32; 4] {
+    let [r, g, b, a] = c.to_array();
+    if a == 0 {
+        return [0.0; 4];
+    }
+    let af = a as f32 / 255.0;
+    [r as f32 / af, g as f32 / af, b as f32 / af, af]
+}
+
 /// 复刻 CSS `color-mix(in srgb, a pa%, b pb%)`：
 /// - `pb` 省略时取 `100 - pa`；
 /// - 两个百分比之和不是 100 时先按比例归一；和小于 100 时，结果再整体乘以 `和 / 100` 的不透明度；
@@ -234,23 +255,18 @@ pub fn color_mix(a: Color32, pa: f32, b: Color32, pb: Option<f32>) -> Color32 {
     }
     let (wa, wb) = (pa / sum, pb / sum);
     let alpha_mult = (sum / 100.0).min(1.0);
-    let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
-    let [br, bg, bb, ba] = b.to_srgba_unmultiplied();
-    let (fa, fb) = (aa as f32 / 255.0, ba as f32 / 255.0);
+    let [ar, ag, ab, fa] = css_unmultiply(a);
+    let [br, bg, bb, fb] = css_unmultiply(b);
     let out_a = fa * wa + fb * wb;
     if out_a <= f32::EPSILON {
         return Color32::TRANSPARENT;
     }
-    let ch = |x: u8, y: u8| -> u8 {
-        ((x as f32 * fa * wa + y as f32 * fb * wb) / out_a)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgba_unmultiplied(
+    let ch = |x: f32, y: f32| -> f32 { ((x * fa * wa + y * fb * wb) / out_a).round() };
+    css_rgba(
         ch(ar, br),
         ch(ag, bg),
         ch(ab, bb),
-        (out_a * alpha_mult * 255.0).round().clamp(0.0, 255.0) as u8,
+        out_a * alpha_mult,
     )
 }
 

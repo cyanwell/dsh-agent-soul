@@ -34,6 +34,8 @@ pub const RAIL_W: f32 = 40.0;
 const EDGE: f32 = 12.0;
 /// 时间线最多显示的最近步骤数。
 const TRAIL_MAX: usize = 12;
+/// 区块正文左右缩进：`.pt-ov-sec` 内边距 4 + `.pt-ov-body` 内边距 8。
+const BODY_INSET: f32 = 12.0;
 
 /// 侧栏宽度：常规 320px；窗口 `<= 1120px` 时收到 `clamp(220px, 28vw, 320px)`。
 pub fn sidebar_width(viewport_w: f32) -> f32 {
@@ -593,17 +595,28 @@ impl OverviewSidebar {
             live_age_ms,
         );
 
-        // 状态球推进：动画态 30fps 足够细腻；终态收敛期间全速，收敛后停帧不再请求重绘
-        if self.step_orb(view.mode, now) {
-            if view.mode.is_animated() {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            } else {
-                ctx.request_repaint();
+        // 状态球推进：动画态 30fps 足够细腻；终态收敛期间全速，收敛后停帧不再请求重绘。
+        // ★ 只在球真正可见时推进（细栏总显示迷你球；卡片里要「任务进度」展开才显示），看不见就不占 CPU。
+        let card_visible = self.pinned || now < self.peek_until;
+        let orb_visible = !self.pinned || self.open_progress;
+        if orb_visible {
+            if self.step_orb(view.mode, now) {
+                if view.mode.is_animated() {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                } else {
+                    ctx.request_repaint();
+                }
             }
+        } else {
+            self.orb.set_mode(view.mode);
+            self.orb_clock = None;
         }
-        // 运行中的时间线信标与计时需要持续刷新
+        // 运行中的时间线信标与计时需要持续刷新（同样只在可见时）
         let running_trail = view.trail.iter().any(|r| r.status == TrailStatus::Running);
-        if running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()) {
+        if card_visible
+            && self.open_progress
+            && (running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()))
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
@@ -1309,12 +1322,14 @@ impl OverviewSidebar {
             return;
         }
         let w = ui.available_width();
-        let inner_w = w - 16.0;
+        // `.pt-ov-sec` 内边距 4 + `.pt-ov-body` 左右内边距 8：正文左右各缩进 12px
+        let inset = BODY_INSET;
+        let inner_w = w - inset * 2.0;
         ui.add_space(4.0);
 
         // 头部：40×40 状态球 + 标题 / 副标题
         let (head, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-        let orb_rect = Rect::from_min_size(pos2(head.left() + 8.0, head.top()), vec2(40.0, 40.0));
+        let orb_rect = Rect::from_min_size(pos2(head.left() + inset, head.top()), vec2(40.0, 40.0));
         let orb_resp = ui.interact(orb_rect, Id::new("pt_overview_orb"), Sense::hover());
         let rel = orb_resp.hover_pos().map(|pos| {
             (
@@ -1331,7 +1346,7 @@ impl OverviewSidebar {
         orb_resp.on_hover_text(format!("任务进度 · {}", view.mode.label_zh()));
 
         let text_left = orb_rect.right() + 10.0;
-        let text_w = (head.right() - 8.0 - text_left).max(20.0);
+        let text_w = (head.right() - inset - text_left).max(20.0);
         let title_col = if view.title_warn { t.warning } else { t.foreground };
         let title_g = trunc_galley(p, &view.title, sans(13.0), title_col, text_w);
         let sub_g = view
@@ -1352,8 +1367,9 @@ impl OverviewSidebar {
             let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
             let g = trunc_galley(ui.painter(), hint, sans(11.0), opacity(t.muted_foreground, 0.9), inner_w);
             ui.painter()
-                .galley(pos2(r.left() + 8.0, r.center().y - g.size().y * 0.5), g, t.muted_foreground);
-            ui.allocate_rect(r, Sense::hover()).on_hover_text(hint.as_str());
+                .galley(pos2(r.left() + inset, r.center().y - g.size().y * 0.5), g, t.muted_foreground);
+            ui.interact(r, Id::new("pt_overview_hint"), Sense::hover())
+                .on_hover_text(hint.as_str());
         }
 
         // 工具调用竖向时间线
@@ -1362,7 +1378,7 @@ impl OverviewSidebar {
             if view.hidden_earlier > 0 {
                 let (r, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
                 ui.painter().text(
-                    pos2(r.left() + 12.0, r.center().y),
+                    pos2(r.left() + inset + 4.0, r.center().y),
                     Align2::LEFT_CENTER,
                     format!("更早的 {} 步已折叠", view.hidden_earlier),
                     sans(11.0),
@@ -1379,7 +1395,7 @@ impl OverviewSidebar {
         let p = ui.painter();
         paint_tabular(
             p,
-            pos2(foot.left() + 8.0, foot.center().y),
+            pos2(foot.left() + inset, foot.center().y),
             Align2::LEFT_CENTER,
             &format!("工具调用 {}", view.tool_calls),
             11.5,
@@ -1388,7 +1404,7 @@ impl OverviewSidebar {
         if let Some(ms) = view.elapsed_ms {
             paint_tabular(
                 p,
-                pos2(foot.right() - 8.0, foot.center().y),
+                pos2(foot.right() - inset, foot.center().y),
                 Align2::RIGHT_CENTER,
                 &format!("用时 {}", clock(ms)),
                 11.5,
@@ -1407,8 +1423,8 @@ impl OverviewSidebar {
         let total_h = n as f32 * row_h + (n.saturating_sub(1)) as f32 * gap;
         let (outer, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
         let rect = Rect::from_min_max(
-            pos2(outer.left() + 8.0, outer.top()),
-            pos2(outer.right() - 8.0, outer.bottom()),
+            pos2(outer.left() + BODY_INSET, outer.top()),
+            pos2(outer.right() - BODY_INSET, outer.bottom()),
         );
         let line_x = rect.left() + 10.0;
         if rect.height() > 22.0 {
