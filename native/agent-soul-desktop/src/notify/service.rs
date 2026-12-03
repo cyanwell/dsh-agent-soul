@@ -1428,11 +1428,17 @@ impl PlayQueue {
             }
             return;
         }
-        if self
+        if let Some(same) = self
             .events
-            .iter()
-            .any(|j| j.url == job.url && j.volume == job.volume)
+            .iter_mut()
+            .find(|j| j.url == job.url && j.volume == job.volume)
         {
+            // ★ 合并时取较晚的过期时刻：补回的旧事件排在队里、又来了一条同样的新事件，
+            //   不能因为旧那条先过期，把新事件的声音也一起丢掉
+            same.expires_at = match (same.expires_at, job.expires_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                _ => None,
+            };
             self.skipped += 1;
             return;
         }

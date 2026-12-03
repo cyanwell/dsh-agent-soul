@@ -1768,6 +1768,16 @@ fn play_queue_merges_caps_backlog_and_keeps_latest_preview() {
     assert_eq!(q.preview.as_ref().unwrap().label.as_deref(), Some("b"), "连续试听只放最后一次");
     assert_eq!(q.skipped, 3);
     assert_eq!(q.events.len(), 3, "试听不占事件队列");
+
+    // 合并时取较晚的过期时刻：补回的旧事件快过期了，又来一条同样的新事件，新事件的声音不能跟着丢
+    let now = Instant::now();
+    let mut q = PlayQueue::default();
+    q.push(PlayJob::event_until("/api/notify/chime/done".into(), 70, now + Duration::from_secs(1)), 3);
+    q.push(PlayJob::event_until("/api/notify/chime/done".into(), 70, now + Duration::from_secs(30)), 3);
+    assert_eq!(q.events.len(), 1);
+    assert_eq!(q.events[0].expires_at, Some(now + Duration::from_secs(30)));
+    q.push(PlayJob::event_until("/api/notify/chime/done".into(), 70, now + Duration::from_secs(5)), 3);
+    assert_eq!(q.events[0].expires_at, Some(now + Duration::from_secs(30)), "不会被更早的缩短");
 }
 
 #[test]
