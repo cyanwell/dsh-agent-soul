@@ -198,6 +198,30 @@ test('回填：旧版本落盘的「LLM 未配置」行没有 preflight 字段�
   }
 });
 
+test('回填分块读：块边界切在行中间、切在多字节字符中间，结果与整块读一致', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-pt-chunk-'));
+  try {
+    const ptDir = path.join(dir, 'powertools');
+    fs.mkdirSync(ptDir, { recursive: true });
+    const lines = [];
+    for (let i = 0; i < 40; i++) {
+      lines.push(JSON.stringify(rec({ ts: NOW - (50 - i) * 60000, sessionId: '会话-' + i, status: i % 7 ? 'ok' : 'error', error: i % 7 ? null : 'HTTP 500：服务端出错了「重试」', inputTokens: i % 7 ? 1000 : null })));
+    }
+    fs.writeFileSync(path.join(ptDir, monthFileFor(NOW)), lines.join('\n') + '\n' + '{"id":"pt_half","ts":1');   // 末尾半行
+    const whole = createRequestStore({ now: () => NOW });
+    await whole.attachDir(dir, { persist: false });
+    for (const chunk of [1, 7, 64, 333]) {
+      const s = createRequestStore({ now: () => NOW, readChunk: chunk });
+      await s.attachDir(dir, { persist: false });
+      assert.equal(s.records().length, 40, 'chunk=' + chunk);
+      assert.deepEqual(s.records().map((r) => r.sessionId), whole.records().map((r) => r.sessionId), 'chunk=' + chunk);
+      assert.equal(s.records()[0].error, 'HTTP 500：服务端出错了「重试」');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('overview：空库给体面的空结构', () => {
   const ov = computeOverview({ store: createRequestStore({ now: () => NOW }), pricing: defaultPricing(), range: '24h', now: NOW });
   assert.equal(ov.empty, true);

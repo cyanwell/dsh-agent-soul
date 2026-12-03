@@ -13,8 +13,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 export const RING_SIZE = 5000;
+const READ_CHUNK = 4 * 1024 * 1024;
 export const RETENTION_MONTHS = 13;
 export const SLOT_MS = 5 * 60 * 1000;
 export const SLOT_RETENTION_MS = 62 * 24 * 3600 * 1000;
@@ -144,6 +146,7 @@ const dropKey = (rec) => (rec.sessionId ? rec.sessionId + '\u0001' + rec.source 
  * @param {string|null} [opts.dataDir]   不给 = 只在内存里（测试、只读模式）
  * @param {boolean} [opts.persist=true]  false = 只回填不写盘
  * @param {Function} [opts.now]
+ * @param {number} [opts.readChunk]      回填每次读多少字节（测试用小块验证跨块的行）
  */
 export function createRequestStore({
   dataDir = null,
@@ -152,6 +155,7 @@ export function createRequestStore({
   retentionMonths = RETENTION_MONTHS,
   now = () => Date.now(),
   log = () => {},
+  readChunk = READ_CHUNK,
 } = {}) {
   let dir = null;
   let writable = false;
@@ -250,33 +254,44 @@ export function createRequestStore({
     const files = [...snapshot.keys()].sort();
     const hist = [];
     let n = 0;
+    const ingest = (line) => {
+      if (!line.trim()) return;
+      let rec = null;
+      try { rec = fromDisk(JSON.parse(line)); } catch { rec = null; }
+      if (!rec) return;
+      aggregate(rec);
+      rememberForDrop(rec);
+      hist.push(rec);
+      if (hist.length > ringSize * 2) hist.splice(0, hist.length - ringSize);
+      n++;
+    };
     for (const name of files) {
       const size = snapshot.get(name);
       if (!size) continue;
-      let text = '';
+      // ★ 分块读（默认 4MB 一块）：重度使用时一个月的文件可能上百 MB，不整块读进内存。
+      //   StringDecoder 保证多字节字符跨块不被截断；跨块的半行留到下一块拼上。
       let fh = null;
       try {
         fh = await fs.promises.open(path.join(dir, name), 'r');
-        const buf = Buffer.alloc(size);
-        const { bytesRead } = await fh.read(buf, 0, size, 0);
-        text = buf.subarray(0, bytesRead).toString('utf8');
+        const buf = Buffer.alloc(Math.max(1, Math.min(readChunk, size)));
+        const decoder = new StringDecoder('utf8');
+        let pos = 0;
+        let carry = '';
+        while (pos < size) {
+          const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, size - pos), pos);
+          if (!bytesRead) break;
+          pos += bytesRead;
+          const lines = (carry + decoder.write(buf.subarray(0, bytesRead))).split('\n');
+          carry = lines.pop();
+          const before = n;
+          for (const line of lines) ingest(line);
+          if (Math.floor(n / 4000) !== Math.floor(before / 4000)) await new Promise((r) => setImmediate(r));
+        }
+        ingest(carry + decoder.end());
       } catch (e) {
         log('请求记录回填跳过 ' + name + '：' + String((e && e.message) || e).slice(0, 120));
-        continue;
       } finally {
         if (fh) await fh.close().catch(() => {});
-      }
-      const lines = text.split('\n');
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let rec = null;
-        try { rec = fromDisk(JSON.parse(line)); } catch { rec = null; }
-        if (!rec) continue;
-        aggregate(rec);
-        rememberForDrop(rec);
-        hist.push(rec);
-        if (hist.length > ringSize * 2) hist.splice(0, hist.length - ringSize);
-        if (++n % 4000 === 0) await new Promise((r) => setImmediate(r));
       }
     }
     const merged = hist.slice(-ringSize).concat(ring);
