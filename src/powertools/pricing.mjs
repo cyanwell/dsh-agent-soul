@@ -20,6 +20,8 @@ const MAX_TAGS = 8;
 const MAX_NOTES = 10;
 
 const EMPTY_HINT = '价格表默认留空：仓库里没有可核实的官方价格。请按服务商官网填写每百万 token 的美元单价，未定价模型的花费显示为「—」。';
+/** GET 响应附带的只读字段：POST 时原样带回就忽略（不报「不认识的字段」）。 */
+const READ_ONLY_FIELDS = new Set(['source', 'updatedAt', 'seenModels']);
 
 /** 默认价格表：空表（不编造价格）。 */
 export function defaultPricing() {
@@ -106,9 +108,12 @@ export function applyPricingPatch(current, body) {
     const base = normalizeStored(current);
     const next = { ...base, models: base.models.slice(), notes: base.notes.slice() };
     const known = new Set(['currency', 'mode', 'models', 'notes']);
-    const unknown = Object.keys(body).filter((k) => !known.has(k));
+    // ★ GET 响应里的只读字段原样回传时忽略：原生端按「保留未知字段」把整张表回写，
+    //   不能因为它带回了 source / updatedAt / seenModels 就整表 400
+    const keys = Object.keys(body).filter((k) => !READ_ONLY_FIELDS.has(k));
+    const unknown = keys.filter((k) => !known.has(k));
     if (unknown.length) throw new PricingError('不认识的字段：' + unknown.slice(0, 5).join(', '), unknown[0]);
-    if (!Object.keys(body).length) throw new PricingError('请求体为空：至少给出 mode、models 或 notes 之一');
+    if (!keys.length) throw new PricingError('请求体为空：至少给出 mode、models 或 notes 之一');
     if (body.currency !== undefined) {
       if (String(body.currency).toUpperCase() !== 'USD') throw new PricingError('currency 目前只支持 USD', 'currency');
       next.currency = 'USD';
@@ -131,7 +136,8 @@ export function applyPricingPatch(current, body) {
     }
     if (body.notes !== undefined) {
       if (!Array.isArray(body.notes)) throw new PricingError('notes 必须是字符串数组', 'notes');
-      next.notes = body.notes.map((n) => cleanText(n, 200)).filter(Boolean).slice(0, MAX_NOTES);
+      // 「价格表默认留空」是读的时候追加的系统提示，回写时不当成用户备注存下来
+      next.notes = body.notes.map((n) => cleanText(n, 200)).filter((n) => n && n !== EMPTY_HINT).slice(0, MAX_NOTES);
     }
     return { ok: true, table: next };
   } catch (e) {

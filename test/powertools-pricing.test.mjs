@@ -86,6 +86,34 @@ test('校验：负数 / 超界 / 重复模型 / 未知字段 / 非法口径与�
   assert.equal(ok.table.models[0].discount, null, '全空的优惠价收成 null');
 });
 
+test('整表回写：把 GET 的响应原样 POST 回来（带 source / updatedAt / seenModels）也能存；系统提示不被存成备注', () => {
+  const dir = tmp();
+  try {
+    const p = createPricingStore({ dataDir: dir });
+    // ① 空表时 GET 的 notes 里有「默认留空」提示；客户端整表回写时会把它原样带回来
+    const empty = { ...p.view(), seenModels: [{ model: 'm', requests: 3, thinking: [], priced: false }] };
+    assert.ok(empty.notes.some((n) => /默认留空/.test(n)));
+    const r1 = p.update({ ...empty, models: [ROW] });
+    assert.equal(r1.ok, true, r1.error);
+    assert.ok(!r1.table.notes.some((n) => /默认留空/.test(n)), '系统提示不该被当成用户备注存下来');
+    // ② 再 GET 一次（带 updatedAt / source=file），改一个价格整表回写
+    const got = { ...p.view(), seenModels: [] };
+    assert.equal(got.source, 'file');
+    assert.ok(Number.isFinite(got.updatedAt));
+    got.models[0].standard.input = 0.3;
+    got.notes = ['自己写的备注'];
+    const r2 = p.update(got);
+    assert.equal(r2.ok, true, r2.error);
+    assert.equal(r2.table.models[0].standard.input, 0.3);
+    assert.deepEqual(r2.table.notes, ['自己写的备注']);
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, 'powertools', 'pricing.json'), 'utf8'));
+    assert.ok(!('seenModels' in disk) && !('source' in disk), '只读字段不落盘');
+    // ③ 真正不认识的字段仍然拒绝；只带只读字段 = 空体
+    assert.equal(applyPricingPatch(defaultPricing(), { ...got, evil: 1 }).field, 'evil');
+    assert.equal(applyPricingPatch(defaultPricing(), { source: 'file', updatedAt: 1 }).ok, false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('花费：缓存读取单独计价，缓存写入留空按输入价；优惠口径逐字段回退', () => {
   const table = { ...defaultPricing(), models: [normalizeStored({ models: [ROW] }).models[0]] };
   const std = resolveRates(table, 'DEEPSEEK-CHAT');
