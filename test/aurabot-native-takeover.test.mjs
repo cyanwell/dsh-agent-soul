@@ -7,6 +7,7 @@ import path from 'node:path';
 import { SessionStore } from '../src/session/store.mjs';
 import { ToolRegistry } from '../src/tools/registry.mjs';
 import { AgentLoop } from '../src/agent/loop.mjs';
+import { hasRuntimeTailResidue } from '../src/agent/runtime-tail.mjs';
 import {
   createNativeWorkspaceRegistry,
   createNativeSessionController,
@@ -109,6 +110,12 @@ test('native SessionController executes Aurabot tools, context and per-chat mode
       order: 905,
       text: () => '【群聊背景】今天天气晴',
     });
+    // 写死的文字（不是每轮现算的函数）= 跨请求稳定的规则，留在 system 正文里
+    agent.ctx.systemPrompt.context({
+      name: 'qq-rules',
+      order: 100,
+      text: '【群规】不要刷屏',
+    });
 
     ctrl.agents.selectForNextRequest(agent, { provider: 'gemini', model: 'gemini-2.5-flash', reasoningEffort: 'low' });
 
@@ -129,7 +136,17 @@ test('native SessionController executes Aurabot tools, context and per-chat mode
     assert.equal(firstCall.callOpts.model, 'gemini-2.5-flash');
     assert.ok(firstCall.specs.some((s) => s.function.name === 'qq_ping'));
     assert.ok(!firstCall.specs.some((s) => s.function.name === 'denied_tool_example'));
-    assert.match(firstCall.messages[0].content, /今天天气晴/);
+    // Harness 包尾：每轮现算的模块上下文（text 是函数）进本次请求的包尾，不进 system（否则一变就打穿 QQ 会话前缀）；
+    // 写死的规则文字留在 system 正文。两次请求的 system 逐字节相同，包尾每次重新生成。
+    assert.match(firstCall.callOpts.runtimeTail.text, /今天天气晴/);
+    assert.doesNotMatch(firstCall.messages[0].content, /今天天气晴/);
+    assert.match(firstCall.messages[0].content, /不要刷屏/);
+    assert.doesNotMatch(firstCall.callOpts.runtimeTail.text, /不要刷屏/);
+    assert.equal(seenCalls.length, 2);
+    assert.equal(seenCalls[1].messages[0].content, firstCall.messages[0].content);
+    assert.match(seenCalls[1].callOpts.runtimeTail.text, /今天天气晴/);
+    assert.equal(hasRuntimeTailResidue(seenCalls[1].messages), false, '正文里没有包尾');
+    assert.equal(hasRuntimeTailResidue(store.load(created.sessionId).frames), false, 'QQ 会话落盘帧无包尾残留');
     assert.ok(Array.isArray(firstCall.messages[1].content));
     assert.equal(firstCall.messages[1].content[1].type, 'image');
 

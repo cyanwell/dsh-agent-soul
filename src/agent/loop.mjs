@@ -30,6 +30,8 @@ import { DeclWindow } from './decl-window.mjs';
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
 export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
+/** 包尾排障留底最多保留的会话数（只在内存里，超出按最久未更新淘汰）。 */
+const LAST_RUNTIME_TAIL_SESSIONS = 32;
 
 /** 明确无副作用的只读工具白名单（仅白名单内工具允许同批并发执行） */
 export const READ_ONLY_PARALLEL_TOOLS = new Set([
@@ -218,6 +220,35 @@ export class AgentLoop {
     this.__sessionModelConfigs = new Map();
     this.__sessionPrefixFingerprints = new Map();
     this.__sessionEngineSnapshots = new Map();
+    // ★ 包尾排障回显：每个会话最近一次实际随请求发出的包尾（只在内存、不落盘，按会话数封顶）
+    this.__lastRuntimeTails = new Map();
+  }
+
+  /**
+   * 读某会话最近一次随请求发出的包尾（排障回显用，如 /api/prompt）。
+   * ★ 包尾只对那一次请求有效、不进历史；这里只是内存里的一份留底，进程重启即无。
+   * @returns {null | { text:string, chars:number, sections:string[], step:number, at:string }}
+   *   还没发过请求返回 null；最近一次请求没有包尾时 text 为空串。
+   */
+  lastRuntimeTail(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const rec = sid ? this.__lastRuntimeTails.get(sid) : null;
+    return rec ? { ...rec, sections: rec.sections.slice() } : null;
+  }
+
+  #rememberRuntimeTail(sessionId, tail, step) {
+    try {
+      const map = this.__lastRuntimeTails;
+      map.delete(sessionId);
+      map.set(sessionId, {
+        text: tail ? String(tail.text || '') : '',
+        chars: tail ? Number(tail.chars) || 0 : 0,
+        sections: tail && Array.isArray(tail.sections) ? tail.sections.map((s) => String((s && s.id) || '')) : [],
+        step,
+        at: new Date().toISOString(),
+      });
+      while (map.size > LAST_RUNTIME_TAIL_SESSIONS) map.delete(map.keys().next().value);
+    } catch { /* 留底失败不影响回合 */ }
   }
 
   /** 按会话保存模型 / 供应商 / 思考强度偏好（供对话台与 SessionRuntime 透传）。 */
@@ -750,6 +781,16 @@ export class AgentLoop {
         ? await Promise.resolve(turnOpts.material()).catch(() => '')
         : (turnOpts?.material || '');
 
+      // ★ 包尾改造：调用方的「每轮运行时上下文」（如 Aurabot 模块的记忆印象、心情、N 分钟前做过的事……）
+      //   随时间与对话变化 —— 放进 ③ 一变就让 system 起的整段前缀失效，所以进包尾（不参与预算裁剪，和 ③ 一样常驻）。
+      //   systemContext / sessionIndex 只放跨请求稳定的规则与索引。
+      const rawRuntimeCtx = typeof turnOpts?.runtimeContext === 'function'
+        ? await Promise.resolve().then(() => turnOpts.runtimeContext()).catch(() => '')
+        : (turnOpts?.runtimeContext || '');
+      const runtimeCtxSection = rawRuntimeCtx && String(rawRuntimeCtx).trim()
+        ? { id: 'runtime-context', title: '本轮运行时上下文', text: String(rawRuntimeCtx) }
+        : null;
+
       // 先取 specs() 并按工具名+schema 键字典序规范化，确保工具表跨轮跨重启 100% 逐字节一致
       const rawSpecs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
       const canonicalSpecs = canonicalizeTools(rawSpecs);
@@ -772,9 +813,11 @@ export class AgentLoop {
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
       // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：
-      //   记忆召回（HMM 活跃链）/ 问答状态 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）→ 插话纠偏提示
+      //   记忆召回（HMM 活跃链）/ 问答状态 → 调用方的运行时上下文 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）
+      //   → 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        runtimeCtxSection,
         ...pendingTailNotes,
         steerTailNote,
       ].filter(Boolean);
@@ -842,6 +885,7 @@ export class AgentLoop {
 
       const messages = prepared.messages;   // 只是正文；包尾 prepared.runtimeTail 随 callOpts 走
       const runtimeTail = prepared.runtimeTail || null;
+      this.#rememberRuntimeTail(sessionId, runtimeTail, steps);
       const currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
       const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
       const stability = analyzePrefixCacheStability(prevFp, currFp);
