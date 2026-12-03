@@ -127,7 +127,10 @@ test('报错 / 中止 / 等待确认 / 待命', async () => {
 
   const idle = tracker.snapshot('nobody');
   assert.equal(idle.orb.mode, 'idle');
-  assert.equal(idle.task, null);
+  assert.equal(idle.orb.since, null);
+  assert.equal(idle.task.status, 'idle', 'task 永远是对象，空闲时 status=idle');
+  assert.equal(idle.task.headline, '待命');
+  assert.equal(idle.task.startedAt, null);
   assert.deepEqual(idle.timeline, []);
   for (const m of ['complete', 'idle', 'stopped', 'error', 'solving', 'searching', 'working', 'composing', 'connecting', 'breathing']) {
     assert.ok(ORB_MODES.includes(m));

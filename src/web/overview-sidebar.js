@@ -591,7 +591,7 @@
       if (mode === 'breathing') titleEl.setAttribute('data-phase', 'warning');
       else if (mode === 'error') titleEl.setAttribute('data-phase', 'error');
       else titleEl.removeAttribute('data-phase');
-      var subText = t ? (t.detail || t.title || '') : '还没有正在进行的任务';
+      var subText = t && t.status !== 'idle' ? (t.detail || t.title || '') : '还没有正在进行的任务';
       subEl.textContent = subText;
       subEl.title = subText;
       subEl.hidden = !subText;

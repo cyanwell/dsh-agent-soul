@@ -263,8 +263,16 @@
   - 终态是回合结束时间；
   - `breathing` 是提问时间；
   - `idle` 为 `null`。
-- `task.status` 取 `running` / `done` / `error` / `aborted` / `waiting`（等待用户）/ `idle`。没有任何信息时 `task` 为 `null`。
+- `task.status` 取 `running` / `done` / `error` / `aborted` / `waiting`（等待用户）/ `idle`。
+- `task` 永远是对象。没有任何回合信息时，`status` 为 `idle`、`title` 为空串、`startedAt` 为 `null`。整个响应里可能为 `null` 的只有「确实拿不到」的值：
+  - 顶层 `sessionId`：本机还没有任何 Harness 会话；
+  - `orb.since`：`idle` 时；
+  - `task.startedAt` / `endedAt`；
+  - 额度胶囊里未知的 `used` / `limit` / `pct`；
+  - `background[].progress`。
 - 附加字段：`task.headline`，即标题行文案，如「正在执行：read_file」「子代理协作中（2 个）」「等待模型响应」；`task.detail`，即报错摘要或待回答的问题。
+- `subagents[].status` 取 `running` / `done` / `stopped` / `error`。
+- `background[].status` 也取这四个值：退出码非 0、超时都算 `error`，被杀算 `stopped`。
 
 ### 5.3 timeline
 

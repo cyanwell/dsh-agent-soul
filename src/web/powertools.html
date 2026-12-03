@@ -1019,7 +1019,7 @@
     function promoTag(row, mode) {
       if (mode !== 'discount' || !row.discount) return '';
       const until = row.discountUntil ? row.discountUntil.slice(5).replace('-', '/') : '';
-      return '<span class="pt-price-promo-tag">API 优惠' + (until ? '至 ' + until : '') + '</span>';
+      return '<span class="pt-price-promo-tag">API 优惠' + (until ? '至 ' + esc(until) : '') + '</span>';
     }
 
     function renderPriceView() {
@@ -1148,7 +1148,8 @@
       btn.disabled = true;
       msg.textContent = '正在保存…';
       msg.removeAttribute('data-tone');
-      const r = await apiPost('/api/powertools/pricing', { models });
+      // ★ 编辑时切过口径只改了视图 —— 保存时把看到的口径一起存下，避免「看到的」和「算花费用的」不一致
+      const r = await apiPost('/api/powertools/pricing', { models, mode: price.viewMode });
       btn.disabled = false;
       if (r && r.ok === false) {
         const field = r.data && r.data.field;

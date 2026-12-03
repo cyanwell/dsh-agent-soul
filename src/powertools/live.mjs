@@ -552,22 +552,21 @@ export function createLiveTracker({
       : t.status === 'running' ? 'running'
         : mode === 'breathing' ? 'waiting'
           : t.status;
-    const task = t || mode === 'breathing'
-      ? {
-          title: t ? t.title : '等待你的回答',
-          status: taskStatus,
-          headline: headlineOf(mode, t, { children, questions }),
-          detail: mode === 'breathing' && questions[0] ? oneLine(questions[0].question, 120)
-            : (t && t.status === 'error' ? t.lastError : null),
-          startedAt: t ? t.startedAt : null,
-          endedAt: t ? t.endedAt : null,
-          elapsedMs: t ? (t.endedAt || at) - t.startedAt : 0,
-          steps: t ? t.steps : 0,
-          maxSteps: t ? t.maxSteps : null,
-          toolCalls: t ? t.toolCalls : 0,
-          progress: sid ? progressOf(sid) : null,
-        }
-      : null;
+    // ★ task 永远是对象（原生端按约定并行反序列化，不给它 null 的整块）；没有回合信息时 status = idle
+    const task = {
+      title: t ? t.title : (mode === 'breathing' ? '等待你的回答' : ''),
+      status: taskStatus,
+      headline: headlineOf(mode, t, { children, questions }),
+      detail: mode === 'breathing' && questions[0] ? oneLine(questions[0].question, 120)
+        : (t && t.status === 'error' ? t.lastError : null),
+      startedAt: t ? t.startedAt : null,
+      endedAt: t ? t.endedAt : null,
+      elapsedMs: t ? (t.endedAt || at) - t.startedAt : 0,
+      steps: t ? t.steps : 0,
+      maxSteps: t ? t.maxSteps : null,
+      toolCalls: t ? t.toolCalls : 0,
+      progress: sid ? progressOf(sid) : null,
+    };
     return {
       sessionId: sid || null,
       source: t ? t.source : null,
