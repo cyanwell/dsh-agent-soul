@@ -4,7 +4,8 @@
 use super::models::*;
 use super::panel::{
     api_endpoint_unsaved, busy_note, fallback_note, render_notify_settings_with,
-    render_toasts_with, toast_bounds, toasts_should_yield, volume_preview_step, FlashArea,
+    render_toasts_with, toast_area_id, toast_bounds, toasts_should_yield, toasts_yield_now,
+    volume_preview_step, FlashArea,
     NotifySettingsState, VolumeSliderInput, CACHE_MAX_ENTRIES_RANGE, CACHE_MAX_MB_RANGE,
     COOLDOWN_SEC_RANGE, MIN_TURN_SEC_RANGE, NOTIFY_UI_LABELS,
 };
@@ -2427,11 +2428,16 @@ fn toasts_yield_when_pointer_rests_on_an_overlapping_overlay() {
         })
     };
     let _ = frame(vec![]);
+    assert!(!toasts_yield_now(&ctx), "鼠标不在任何浮层上：不让");
     let out = frame(vec![egui::Event::PointerMoved(egui::pos2(1000.0, 300.0))]);
     assert!(!out.shapes.is_empty());
     assert_eq!(ctx.layer_id_at(egui::pos2(1000.0, 300.0)).map(|l| l.id), Some(peek));
-    let toast_rect = ctx.memory(|m| m.area_rect(egui::Id::new("agentsoul_notify_toasts"))).unwrap();
+    let toast_rect = ctx.memory(|m| m.area_rect(toast_area_id())).unwrap();
     assert!(ctx.memory(|m| m.area_rect(peek)).unwrap().intersects(toast_rect));
+    assert!(toasts_yield_now(&ctx), "鼠标停在与提示重叠的浮出卡片上：提示淡出让路");
+    // 鼠标移到中央区（背景层）：恢复
+    let _ = frame(vec![egui::Event::PointerMoved(egui::pos2(300.0, 300.0))]);
+    assert!(!toasts_yield_now(&ctx));
     svc.shutdown();
 }
 

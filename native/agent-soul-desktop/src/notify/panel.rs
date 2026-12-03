@@ -1801,6 +1801,26 @@ pub(crate) fn toast_bounds(screen: egui::Rect, available: egui::Rect) -> egui::R
     }
 }
 
+/// 角落提示所在的区域 id。
+pub(crate) fn toast_area_id() -> Id {
+    Id::new("agentsoul_notify_toasts")
+}
+
+/// 这一帧角落提示要不要淡出让路。
+///
+/// ★ 提示不拦截点击；鼠标移到上面时淡到很低的不透明度，不挡住下面的内容。
+///   鼠标停在别的浮层上（例如细栏悬停浮出的概览卡片、仪表盘浮窗），而那个浮层和提示叠在一起时也一样淡出：
+///   提示画在最上层，不让开的话会盖住人正在看的那张卡片的下半截。
+pub(crate) fn toasts_yield_now(ctx: &egui::Context) -> bool {
+    let area_id = toast_area_id();
+    let pointer = ctx.pointer_hover_pos();
+    let hovered_overlay = pointer
+        .and_then(|p| ctx.layer_id_at(p))
+        .filter(|l| l.order != Order::Background && l.id != area_id)
+        .and_then(|l| ctx.memory(|m| m.area_rect(l.id)));
+    toasts_should_yield(pointer, ctx.memory(|m| m.area_rect(area_id)), hovered_overlay)
+}
+
 /// 提示该不该淡出让路：鼠标在提示上，或鼠标所在的别的浮层与提示有重叠。
 pub(crate) fn toasts_should_yield(
     pointer: Option<egui::Pos2>,
@@ -1826,23 +1846,10 @@ pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService
     if toasts.is_empty() {
         return;
     }
-    let area_id = Id::new("agentsoul_notify_toasts");
+    let area_id = toast_area_id();
     let bounds = toast_bounds(ctx.screen_rect(), ctx.available_rect());
     let width = (bounds.width() - 2.0 * TOAST_MARGIN).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
-    // ★ 提示不拦截点击；鼠标移到上面时淡到很低的不透明度，不挡住下面的内容。
-    //   鼠标停在别的浮层上（例如细栏悬停浮出的概览卡片、仪表盘浮窗），而那个浮层和提示叠在一起时也一样淡出：
-    //   提示画在最上层，不让开的话会盖住人正在看的那张卡片的下半截。
-    let pointer = ctx.pointer_hover_pos();
-    let hovered_overlay = pointer
-        .and_then(|p| ctx.layer_id_at(p))
-        .filter(|l| l.order != Order::Background && l.id != area_id)
-        .and_then(|l| ctx.memory(|m| m.area_rect(l.id)));
-    let hovered = toasts_should_yield(
-        pointer,
-        ctx.memory(|m| m.area_rect(area_id)),
-        hovered_overlay,
-    );
-    let hover_factor = if hovered { 0.2 } else { 1.0 };
+    let hover_factor = if toasts_yield_now(ctx) { 0.2 } else { 1.0 };
     let anim_time = ctx.input(|i| i.time) as f32;
     let ttl = TOAST_TTL.as_secs_f32();
     egui::Area::new(area_id)
