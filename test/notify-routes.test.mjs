@@ -14,6 +14,7 @@ import { LlmClient } from '../src/llm/client.mjs';
 import { AgentLoop } from '../src/agent/loop.mjs';
 import { needsAuth } from '../src/web/auth.mjs';
 import { installNotify, uninstallNotify } from '../src/notify/index.mjs';
+import { registerAskTools } from '../src/tools/ask.mjs';
 import { tmpDir, rmDir, fakeLocalTts, fakeKeyStore, request, openSse } from './notify-helpers.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -298,6 +299,119 @@ test('路由：测试事件要 token、kind 校验；事件流与轮询都是只
     assert.ok(r.json.items.some((e) => e.test === true));
     assert.equal(typeof r.json.seq, 'number');
   } finally { await b.close(); }
+});
+
+test('路由：client=native 要带对内核令牌（X-Soul-Token 头或 ?token=）才算原生端在线；不带照样能连', async () => {
+  const b = await boot();
+  try {
+    const fake = await openSse(b.port, '/api/notify/stream?client=native');
+    assert.equal(fake.status, 200, '只读接口照旧不要令牌');
+    await fake.waitFor((s) => s.comments.includes('connected'));
+    let st = (await request(b.port, 'GET', '/api/notify/status')).json;
+    assert.deepEqual(st.clients, { web: 0, native: 0, nativeUnverified: 1 });
+    assert.equal(st.sinkNow, 'web');
+    const real = await openSse(b.port, '/api/notify/stream?client=native', { headers: b.auth });
+    await real.waitFor((s) => s.comments.includes('connected'));
+    st = (await request(b.port, 'GET', '/api/notify/status')).json;
+    assert.equal(st.clients.native, 1);
+    assert.equal(st.sinkNow, 'native');
+    real.close();
+    fake.close();
+    for (let i = 0; i < 50 && b.svc.hub.counts().native; i++) await new Promise((r) => setTimeout(r, 20));
+    // 轮询：?token= 也认（与内核其它接口同一个判据）
+    assert.equal((await request(b.port, 'GET', '/api/notify/recent?client=native')).status, 200);
+    assert.equal((await request(b.port, 'GET', '/api/notify/status')).json.nativePolling, false);
+    const tok = encodeURIComponent(b.auth['X-Soul-Token']);
+    assert.equal((await request(b.port, 'GET', '/api/notify/recent?client=native&token=' + tok)).status, 200);
+    assert.equal((await request(b.port, 'GET', '/api/notify/status')).json.nativePolling, true);
+  } finally { await b.close(); }
+});
+
+/** 极简假 DOM：够 ask.html 的内联脚本跑起来（建卡片、找按钮、禁用按钮）。 */
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.stubs = new Map();   // innerHTML 里的子元素：按选择器按需造
+    this.className = '';
+    this.textContent = '';
+    this.disabled = false;
+    this._html = '';
+    this.classList = { add() {}, remove() {} };
+  }
+  set innerHTML(v) { this._html = String(v); this.children = []; this.stubs = new Map(); }
+  get innerHTML() { return this._html; }
+  appendChild(c) { this.children.push(c); return c; }
+  querySelector(sel) {
+    if (!this.stubs.has(sel)) this.stubs.set(sel, new FakeEl(sel === 'textarea' ? 'textarea' : 'button'));
+    return this.stubs.get(sel);
+  }
+  querySelectorAll(tag) {
+    const out = [];
+    const walk = (e) => {
+      for (const c of [...e.children, ...e.stubs.values()]) { if (c.tagName === tag.toUpperCase()) out.push(c); walk(c); }
+    };
+    walk(this);
+    return out;
+  }
+  focus() {}
+}
+
+test('待回答页 /ask：页面拿到注入的令牌，点「是」后 /api/answer 带着令牌送达（以前没带，一律 401）', async () => {
+  const b = await boot();
+  const prevStore = globalThis.__questionStore;
+  try {
+    const tools = new Map();
+    const store = registerAskTools({ register: (s) => tools.set(s.name, s) }, { dataDir: b.dir });
+    const q = store.add('sess-ask-page', { question: '要不要先备份？', urgency: 'block', delivered: true, stage: 'delivered' });
+    globalThis.__questionStore = store;
+
+    const page = await request(b.port, 'GET', '/ask');
+    assert.equal(page.status, 200);
+    const scripts = [...page.text.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    assert.ok(scripts.some((s) => /window\.__SOUL_TOKEN=/.test(s)), '页面注入了令牌');
+
+    const sent = [];
+    const alerts = [];
+    const els = { nopen: new FakeEl('b'), openBox: new FakeEl('div'), doneBox: new FakeEl('div') };
+    const ctx = {
+      document: { getElementById: (id) => els[id] || null, createElement: (t) => new FakeEl(t) },
+      setInterval: () => 0,
+      alert: (m) => alerts.push(String(m)),
+      // 页面自己的 fetch 原样打到真内核（走真的鉴权）
+      fetch: async (p, opt = {}) => {
+        sent.push({ path: p, headers: { ...(opt.headers || {}) } });
+        const r = await request(b.port, opt.method || 'GET', p, { body: opt.body, headers: opt.headers || {} });
+        return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.json };
+      },
+    };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    for (const s of scripts) vm.runInContext(s, ctx);
+
+    const waitUntil = async (pred, ms = 3000) => {
+      const t0 = Date.now();
+      while (!pred()) { if (Date.now() - t0 > ms) throw new Error('等待超时：' + JSON.stringify({ sent, alerts })); await new Promise((r) => setTimeout(r, 10)); }
+    };
+    await waitUntil(() => els.openBox.children.length === 1);
+    assert.equal(els.nopen.textContent, '1');
+    const yes = els.openBox.querySelectorAll('button').find((x) => x.textContent === '是');
+    assert.ok(yes, '卡片上有「是」按钮');
+    yes.onclick();
+    await waitUntil(() => store.digestAll().answered.length === 1 || alerts.length > 0);
+    assert.deepEqual(alerts, [], '没有弹「没送出去」');
+    const post = sent.find((x) => x.path === '/api/answer');
+    assert.equal(post.headers['X-Soul-Token'], b.auth['X-Soul-Token'], '回答带着页面注入的令牌');
+    const ans = store.digestAll().answered[0];
+    assert.equal(ans.id, q.id);
+    assert.equal(ans.answer, '是');
+    // 反证：不带令牌确实会被挡（证明上面那一下是令牌起的作用）
+    const bare = await request(b.port, 'POST', '/api/answer', { body: { questionId: q.id, text: '否' } });
+    assert.equal(bare.status, 401);
+  } finally {
+    globalThis.__questionStore = prevStore;
+    await b.close();
+  }
 });
 
 test('网页脚本：/notify-client.js 与 /notify-settings.js 由内核提供；语法无误；设置页的 import 都对得上', async () => {
