@@ -8,6 +8,7 @@ mod galaxy;
 mod lifecycle;
 mod live2d;
 mod models;
+mod notify;
 mod panels;
 mod self_check;
 mod settings_panel;
@@ -290,6 +291,8 @@ impl AgentSoulApp {
         api.attach_egui_ctx(cc.egui_ctx.clone());
         hotkey_service.attach_egui_ctx(cc.egui_ctx.clone());
         tray_icon.attach_egui_ctx(cc.egui_ctx.clone());
+        // 提示音与语音播报：后台订阅内核事件流（断线退避重连，连不上时轮询兜底）
+        notify::init(&cfg.base_url, cfg.token.clone(), cc.egui_ctx.clone());
 
         let mut live2d_state = Live2DState::default();
         live2d_state.sync_theme(saved_theme);
@@ -3005,6 +3008,7 @@ impl eframe::App for AgentSoulApp {
         self.elapsed += dt;
         self.drain_api_events(ctx);
         self.poll_periodic();
+        notify::panel::render_notify_toasts(ctx);
 
         // 1. 消费全局 Alt+Space 热键 / 应用内 Alt+Space / 系统托盘激活 / 设置画廊主题切换
         if self.hotkey_service.take_triggered() {
