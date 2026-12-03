@@ -798,7 +798,14 @@ export class LlmClient {
     };
   }
 
-  #recordUsage(protocol, raw) {
+  /**
+   * 记一次调用的用量。
+   * ★ acc = 本次 chat() 自己的用量账本（{ seq, usage }）：同一个客户端上并发调用时，
+   *   各调用的流式分片（Anthropic 的 message_start / message_delta 分两次到）只合并进自己的账本，
+   *   不再按「全局最新 callSeq」记 —— 否则 A 的用量会记到后开始的 B 头上，chat() 返回值与遥测一起串号。
+   *   this.stat.usage 仍是「最近一次记到的用量」（stats() 展示用），usageSeq 记的是它所属调用的序号。
+   */
+  #recordUsage(protocol, raw, acc = null) {
     if (!raw || typeof raw !== 'object') return;
     const pick = (...vals) => { for (const v of vals) if (Number.isFinite(v)) return v; return null; };
     const prompt = pick(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount);
@@ -818,8 +825,10 @@ export class LlmClient {
     const total = pick(raw.total_tokens, raw.totalTokenCount);
     if (prompt == null && completion == null && total == null && cacheRead == null && cacheWrite == null) return;
 
-    const seq = this.stat.callSeq;
-    const prev = (this.stat.usage && this.stat.usageSeq === seq) ? this.stat.usage : null;
+    const seq = acc ? acc.seq : this.stat.callSeq;
+    const prev = acc
+      ? acc.usage
+      : ((this.stat.usage && this.stat.usageSeq === seq) ? this.stat.usage : null);
     const rawInput = prompt != null ? prompt : (prev ? prev._rawInputTokens : null);
     const outTok = completion != null ? completion : (prev ? prev.outputTokens : null);
     const readTok = cacheRead != null ? cacheRead : (prev ? prev.cacheReadTokens : 0);
@@ -847,7 +856,7 @@ export class LlmClient {
       ? total
       : ((effectiveInput != null && outTok != null) ? effectiveInput + outTok : (prev ? prev.totalTokens : null));
 
-    this.stat.usage = {
+    const rec = {
       protocol,
       _rawInputTokens: rawInput,
       inputTokens: effectiveInput,
@@ -861,6 +870,8 @@ export class LlmClient {
       totalTokens: totalTok,
       at: new Date().toISOString(),
     };
+    if (acc) acc.usage = rec;
+    this.stat.usage = rec;
     this.stat.usageSeq = seq;
   }
 
@@ -913,6 +924,8 @@ export class LlmClient {
     this.stat.callSeq++;
     this.stat.calls++;
     this.stat.lastCallAt = new Date(t0).toISOString();
+    // ★ 本次调用自己的用量账本：并发调用各记各的（见 #recordUsage）
+    const usageAcc = { seq: this.stat.callSeq, usage: null };
     // ★ Powertools 请求遥测：只观察时间 / 用量 / 结果，不碰提示词与回复；记账出错不影响调用
     const tap = tapLlmRequest(this, callOpts, onDelta);
     onDelta = tap.onDelta;
@@ -924,23 +937,24 @@ export class LlmClient {
         else throw new Error('LLM 未配置：缺 baseUrl 或 apiKey（provider=' + prof.id + '）');
       }
       let r;
-      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof);
-      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof);
-      else r = await this.#chatOpenAI(messages, tools, onDelta, prof);
+      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof, usageAcc);
+      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof, usageAcc);
+      else r = await this.#chatOpenAI(messages, tools, onDelta, prof, usageAcc);
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastOkAt = new Date().toISOString();
-      const usage = (this.stat.usage && this.stat.usageSeq === this.stat.callSeq)
+      const u = usageAcc.usage;
+      const usage = u
         ? {
-            protocol: this.stat.usage.protocol,
-            inputTokens: this.stat.usage.inputTokens,
-            outputTokens: this.stat.usage.outputTokens,
-            promptTokens: this.stat.usage.promptTokens,
-            completionTokens: this.stat.usage.completionTokens,
-            cacheReadTokens: this.stat.usage.cacheReadTokens,
-            cacheWriteTokens: this.stat.usage.cacheWriteTokens,
-            cacheMissTokens: this.stat.usage.cacheMissTokens,
-            cacheHitRatio: this.stat.usage.cacheHitRatio,
-            totalTokens: this.stat.usage.totalTokens,
+            protocol: u.protocol,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+            promptTokens: u.promptTokens,
+            completionTokens: u.completionTokens,
+            cacheReadTokens: u.cacheReadTokens,
+            cacheWriteTokens: u.cacheWriteTokens,
+            cacheMissTokens: u.cacheMissTokens,
+            cacheHitRatio: u.cacheHitRatio,
+            totalTokens: u.totalTokens,
           }
         : null;
       tap.ok(usage);
@@ -1012,7 +1026,7 @@ export class LlmClient {
     return body;
   }
 
-  async #chatOpenAI(messages, tools, onDelta, prof) {
+  async #chatOpenAI(messages, tools, onDelta, prof, usageAcc = null) {
     let body = this.buildOpenAIBody(messages, tools, prof);
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
@@ -1066,7 +1080,7 @@ export class LlmClient {
 
     if (!this.stream) {
       const j = await resp.json();
-      if (j && j.usage) this.#recordUsage('openai', j.usage);
+      if (j && j.usage) this.#recordUsage('openai', j.usage, usageAcc);
       const msg = j && j.choices && j.choices[0] && j.choices[0].message ? j.choices[0].message : {};
       const text = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
@@ -1104,7 +1118,7 @@ export class LlmClient {
 
         let json;
         try { json = JSON.parse(data); } catch { continue; }
-        if (json.usage) this.#recordUsage('openai', json.usage);
+        if (json.usage) this.#recordUsage('openai', json.usage, usageAcc);
         const ch = json.choices && json.choices[0];
         if (!ch) continue;
         const d = ch.delta || {};
@@ -1230,7 +1244,7 @@ export class LlmClient {
     return b;
   }
 
-  async #chatAnthropic(messages, tools, onDelta, prof) {
+  async #chatAnthropic(messages, tools, onDelta, prof, usageAcc = null) {
     let body = this.body(messages, tools, prof);
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
@@ -1259,7 +1273,7 @@ export class LlmClient {
 
     if (!this.stream) {
       const j = await resp.json();
-      this.#recordUsage('anthropic', j && j.usage);
+      this.#recordUsage('anthropic', j && j.usage, usageAcc);
       return fromAnthropicMessage(j, onDelta);
     }
 
@@ -1279,11 +1293,11 @@ export class LlmClient {
         throw new Error('LLM 流错误：' + String(msg).slice(0, 300));
       }
       if (t === 'message_start') {
-        this.#recordUsage('anthropic', (j.message && j.message.usage) || j.usage);
+        this.#recordUsage('anthropic', (j.message && j.message.usage) || j.usage, usageAcc);
         continue;
       }
       if (t === 'message_delta') {
-        this.#recordUsage('anthropic', j.usage);
+        this.#recordUsage('anthropic', j.usage, usageAcc);
         continue;
       }
       if (t === 'content_block_start') {
@@ -1355,7 +1369,7 @@ export class LlmClient {
     return { text, reasoning, toolCalls };
   }
 
-  async #chatGemini(messages, tools, onDelta, prof) {
+  async #chatGemini(messages, tools, onDelta, prof, usageAcc = null) {
     const body = toGeminiRequest(messages, tools, {
       maxTokens: prof.maxTokens,
       temperature: prof.temperature,
@@ -1403,7 +1417,7 @@ export class LlmClient {
 
     if (!this.stream) {
       const j = await resp.json();
-      if (j && j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata);
+      if (j && j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata, usageAcc);
       consumeCandidate(j && j.candidates && j.candidates[0]);
       return { text, reasoning, toolCalls };
     }
@@ -1414,7 +1428,7 @@ export class LlmClient {
       let j;
       try { j = JSON.parse(data); } catch { continue; }
       if (j.error) throw new Error('LLM 流错误：' + String(j.error.message || JSON.stringify(j.error)).slice(0, 300));
-      if (j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata);
+      if (j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata, usageAcc);
       if (Array.isArray(j.candidates) && j.candidates[0]) consumeCandidate(j.candidates[0]);
     }
     return { text, reasoning, toolCalls };

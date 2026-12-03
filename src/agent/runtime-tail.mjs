@@ -29,6 +29,15 @@ function cleanText(v) {
 }
 
 /**
+ * 段内文本里出现信封标记时换成全角尖括号（如工具读到了本文件源码、记忆里存着一段旧报文、QQ 群友故意发的）：
+ * 一个包尾里只有构建器生成的那一对信封，段内文本既不能提前闭合包尾、也不能伪造出一段「包尾之外」的正文。
+ * ★ 切除从来不靠找信封（按 tailStart 切），这里只管模型读到的边界不被搅乱。
+ */
+function neutralizeEnvelope(s) {
+  return s.split(RUNTIME_TAIL_OPEN).join('＜runtime_tail＞').split(RUNTIME_TAIL_CLOSE).join('＜/runtime_tail＞');
+}
+
+/**
  * 归一包尾分段：丢掉空段、去掉完全重复的段，保持调用方给的顺序。
  * 段的形状：{ id, title?, text }；也接受纯字符串（当作一段无标题附注）。
  */
@@ -39,10 +48,10 @@ export function normalizeTailSections(sections) {
     if (!raw) continue;
     const item = typeof raw === 'string' ? { id: 'note', text: raw } : raw;
     if (typeof item !== 'object') continue;
-    const text = cleanText(item.text);
+    const text = neutralizeEnvelope(cleanText(item.text));
     if (!text) continue;
     const id = cleanText(item.id) || ('section-' + out.length);
-    const title = cleanText(item.title);
+    const title = neutralizeEnvelope(cleanText(item.title));
     const key = id + '\u0000' + title + '\u0000' + text;
     if (seen.has(key)) continue;
     seen.add(key);

@@ -30,6 +30,8 @@ import { DeclWindow } from './decl-window.mjs';
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
 export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
+/** 包尾排障留底最多保留的会话数（只在内存里，超出按最久未更新淘汰）。 */
+const LAST_RUNTIME_TAIL_SESSIONS = 32;
 
 /** 明确无副作用的只读工具白名单（仅白名单内工具允许同批并发执行） */
 export const READ_ONLY_PARALLEL_TOOLS = new Set([
@@ -218,6 +220,35 @@ export class AgentLoop {
     this.__sessionModelConfigs = new Map();
     this.__sessionPrefixFingerprints = new Map();
     this.__sessionEngineSnapshots = new Map();
+    // ★ 包尾排障回显：每个会话最近一次实际随请求发出的包尾（只在内存、不落盘，按会话数封顶）
+    this.__lastRuntimeTails = new Map();
+  }
+
+  /**
+   * 读某会话最近一次随请求发出的包尾（排障回显用，如 /api/prompt）。
+   * ★ 包尾只对那一次请求有效、不进历史；这里只是内存里的一份留底，进程重启即无。
+   * @returns {null | { text:string, chars:number, sections:string[], step:number, at:string }}
+   *   还没发过请求返回 null；最近一次请求没有包尾时 text 为空串。
+   */
+  lastRuntimeTail(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const rec = sid ? this.__lastRuntimeTails.get(sid) : null;
+    return rec ? { ...rec, sections: rec.sections.slice() } : null;
+  }
+
+  #rememberRuntimeTail(sessionId, tail, step) {
+    try {
+      const map = this.__lastRuntimeTails;
+      map.delete(sessionId);
+      map.set(sessionId, {
+        text: tail ? String(tail.text || '') : '',
+        chars: tail ? Number(tail.chars) || 0 : 0,
+        sections: tail && Array.isArray(tail.sections) ? tail.sections.map((s) => String((s && s.id) || '')) : [],
+        step,
+        at: new Date().toISOString(),
+      });
+      while (map.size > LAST_RUNTIME_TAIL_SESSIONS) map.delete(map.keys().next().value);
+    } catch { /* 留底失败不影响回合 */ }
   }
 
   /** 按会话保存模型 / 供应商 / 思考强度偏好（供对话台与 SessionRuntime 透传）。 */
@@ -640,6 +671,34 @@ export class AgentLoop {
       } catch { /* 附注丢了也绝不影响工具执行 */ }
     };
 
+    // ★ 实时 Steer 纠偏：把队列里的插话落盘为新的 FRAME.USER（append-only，不改写旧历史前缀），返回落了几条。
+    //   包尾改造：落盘的只有用户插话原文（它是对话正文，steer:true 标记来源）；
+    //   「这是执行中途的纠偏、请立即调整」这句提示只进下一次请求的包尾（见 steerNoteFor）。
+    const applySteers = async (atStep) => {
+      if (!consumeSteersFn) return 0;
+      try {
+        const rawSteers = await Promise.resolve(consumeSteersFn());
+        const texts = normalizeSteerTexts(rawSteers);
+        if (!texts.length) return 0;
+        this.store.append(sessionId, FRAME.USER, {
+          text: texts.join('\n'),
+          steer: true,
+        });
+        emit({ kind: 'steer_applied', sessionId, step: atStep, count: texts.length, texts });
+        return texts.length;
+      } catch { return 0; }   // 纠偏消费异常绝不炸主循环
+    };
+    const steerNoteFor = (count) => (count > 0
+      ? {
+          id: 'steer',
+          title: '插话纠偏',
+          text: '用户插话纠偏 ' + count + ' 条（已作为最新的用户消息记入对话）。'
+            + '请先据此调整当前计划与下一步动作，再继续执行；不要忽略，也不要延后处理。',
+        }
+      : null);
+    // 回合本该结束时才到的纠偏（见循环末尾）：已落盘，提示带进下一步的包尾
+    let lateSteerCount = 0;
+
     while (steps < stepCap) {
       if (signal && signal.aborted) {
         return finishAborted('before-step');
@@ -654,30 +713,9 @@ export class AgentLoop {
         ...(unlimited ? { safetyCap: stepCap } : {}),
       });
 
-      // ★ 实时 Steer 纠偏消费：每步开始前消费纠偏消息并 append 为新的 FRAME.USER（append-only，不改写旧历史前缀！）
-      //   包尾改造：落盘的只有用户插话原文（它是对话正文，steer:true 标记来源）；
-      //   「这是执行中途的纠偏、请立即调整」这句提示只进本次请求的包尾。
-      let steerTailNote = null;
-      if (consumeSteersFn) {
-        try {
-          const rawSteers = await Promise.resolve(consumeSteersFn());
-          const texts = normalizeSteerTexts(rawSteers);
-          if (texts.length) {
-            const joined = texts.join('\n');
-            this.store.append(sessionId, FRAME.USER, {
-              text: joined,
-              steer: true,
-            });
-            steerTailNote = {
-              id: 'steer',
-              title: '插话纠偏',
-              text: '用户插话纠偏 ' + texts.length + ' 条（已作为最新的用户消息记入对话）。'
-                + '请先据此调整当前计划与下一步动作，再继续执行；不要忽略，也不要延后处理。',
-            };
-            emit({ kind: 'steer_applied', sessionId, step: steps, count: texts.length, texts });
-          }
-        } catch { /* 纠偏消费异常绝不炸主循环 */ }
-      }
+      // ★ 实时 Steer 纠偏消费：每步开始前消费（见 applySteers）；上一步末尾才到的纠偏已落盘，这里一并提示
+      const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
+      lateSteerCount = 0;
 
       // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
@@ -750,6 +788,16 @@ export class AgentLoop {
         ? await Promise.resolve(turnOpts.material()).catch(() => '')
         : (turnOpts?.material || '');
 
+      // ★ 包尾改造：调用方的「每轮运行时上下文」（如 Aurabot 模块的记忆印象、心情、N 分钟前做过的事……）
+      //   随时间与对话变化 —— 放进 ③ 一变就让 system 起的整段前缀失效，所以进包尾（不参与预算裁剪，和 ③ 一样常驻）。
+      //   systemContext / sessionIndex 只放跨请求稳定的规则与索引。
+      const rawRuntimeCtx = typeof turnOpts?.runtimeContext === 'function'
+        ? await Promise.resolve().then(() => turnOpts.runtimeContext()).catch(() => '')
+        : (turnOpts?.runtimeContext || '');
+      const runtimeCtxSection = rawRuntimeCtx && String(rawRuntimeCtx).trim()
+        ? { id: 'runtime-context', title: '本轮运行时上下文', text: String(rawRuntimeCtx) }
+        : null;
+
       // 先取 specs() 并按工具名+schema 键字典序规范化，确保工具表跨轮跨重启 100% 逐字节一致
       const rawSpecs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
       const canonicalSpecs = canonicalizeTools(rawSpecs);
@@ -772,9 +820,11 @@ export class AgentLoop {
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
       // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：
-      //   记忆召回（HMM 活跃链）/ 问答状态 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）→ 插话纠偏提示
+      //   记忆召回（HMM 活跃链）/ 问答状态 → 调用方的运行时上下文 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）
+      //   → 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        runtimeCtxSection,
         ...pendingTailNotes,
         steerTailNote,
       ].filter(Boolean);
@@ -842,6 +892,7 @@ export class AgentLoop {
 
       const messages = prepared.messages;   // 只是正文；包尾 prepared.runtimeTail 随 callOpts 走
       const runtimeTail = prepared.runtimeTail || null;
+      this.#rememberRuntimeTail(sessionId, runtimeTail, steps);
       const currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
       const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
       const stability = analyzePrefixCacheStability(prevFp, currFp);
@@ -958,8 +1009,11 @@ export class AgentLoop {
       }
 
       // ★ v2.0.0：每步推送精确 Prompt Prefix Cache 遥测事件（含服务端实测缓存命中率 + 本地逐字节指纹稳定性 + 六槽位分布）
+      // ★ LlmClient 每次都回 usage（拿不到时为 null，按调用独立记账）；只有不带 usage 字段的旧式适配器
+      //   才退回读客户端的「最近一次用量」—— 否则同一客户端上并发的另一次调用的用量会被记到这一步头上。
       const stepUsage = (result && result.usage)
-        || (this.llm && this.llm.stat && this.llm.stat.usage && this.llm.stat.usageSeq === this.llm.stat.callSeq
+        || (result && result.usage === undefined
+          && this.llm && this.llm.stat && this.llm.stat.usage && this.llm.stat.usageSeq === this.llm.stat.callSeq
           ? this.llm.stat.usage
           : null);
       const usageTelemetry = stepUsage ? {
@@ -1338,7 +1392,16 @@ export class AgentLoop {
         continue;
       }
 
-      // 没有工具调用、器官也没否决 → 这一回合真的结束了
+      // ★ 回合本该在这里结束，但最后一次模型调用期间又到了纠偏：它还在队列里，直接返回就会丢
+      //   （回合一结束，调用方的回合状态与队列随之作废）。落盘后再走一步，让模型回应这条插话；
+      //   步数用完时它也已在历史里，续跑或下一回合照样看得到。
+      const lateSteers = await applySteers(steps + 1);
+      if (lateSteers > 0) {
+        lateSteerCount = lateSteers;
+        continue;
+      }
+
+      // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
       return { text: lastText, steps, maxSteps };
     }
 

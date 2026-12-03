@@ -296,10 +296,12 @@ test('Patch #8: promptContexts are scoped by sessionId across ctx, bridge contro
     const store = new SessionStore(tmpDir)
     const tools = new ToolRegistry()
     const seenSystems = []
+    const seenTails = []
     const fakeLlm = {
       ready: () => true,
-      chatRetry: async (messages) => {
+      chatRetry: async (messages, _specs, _onDelta, _tries, callOpts) => {
         seenSystems.push(messages[0].content)
+        seenTails.push(String((callOpts && callOpts.runtimeTail && callOpts.runtimeTail.text) || ''))
         return { text: '好的', reasoning: '', toolCalls: [] }
       },
     }
@@ -330,10 +332,15 @@ test('Patch #8: promptContexts are scoped by sessionId across ctx, bridge contro
     agentB.ctx.systemPrompt.context({ name: 'aurabot-context', order: 905, sessionId: sB.sessionId, text: () => '【B私聊上下文】' })
 
     await agentB.followup({ content: [{ type: 'text', text: '你好' }] })
-    assert.match(seenSystems[0], /原生全局/)
-    assert.match(seenSystems[0], /B私聊上下文/)
-    assert.doesNotMatch(seenSystems[0], /A群规则/)
-    assert.doesNotMatch(seenSystems[0], /仅限其他会话/)
+    // Harness 包尾：这些上下文每轮现算（text 是函数），进 B 这次请求的包尾而不是 system；
+    // 断言意图不变 —— 隔离照旧：B 只看到全局 + 自己的，看不到 A 的和别的会话的（包尾、system 两处都不能有）。
+    assert.match(seenTails[0], /原生全局/)
+    assert.match(seenTails[0], /B私聊上下文/)
+    for (const seen of [seenTails[0], seenSystems[0]]) {
+      assert.doesNotMatch(seen, /A群规则/)
+      assert.doesNotMatch(seen, /仅限其他会话/)
+    }
+    assert.doesNotMatch(seenSystems[0], /原生全局|B私聊上下文/, '每轮现算的上下文不进 system（会打穿前缀缓存）')
     nativeAb.ctx.dispose()
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })

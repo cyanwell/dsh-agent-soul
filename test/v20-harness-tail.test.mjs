@@ -36,6 +36,8 @@ import {
   hasRuntimeTailResidue,
 } from '../src/agent/runtime-tail.mjs';
 import { runPrefixBench } from '../tools/harness-tail-prefix-bench.mjs';
+import { setRequestStore } from '../src/powertools/telemetry.mjs';
+import { createRequestStore } from '../src/powertools/store.mjs';
 
 // ─── 工具函数 ────────────────────────────────────────────────────────────────
 
@@ -731,5 +733,218 @@ test('10. 量化：模拟多步多回合会话，相邻请求公共前缀占比�
     assert.ok(r.all.minReuse >= 0.9, protocol + '：上一次请求的复用率最低也应 ≥ 90%，实际 ' + pct(r.all.minReuse));
     assert.ok(r.crossTurn.minRatio >= 0.9, protocol + '：跨回合公共前缀占比应 ≥ 90%，实际 ' + pct(r.crossTurn.minRatio));
     assert.ok(r.all.weightedRatio >= 0.85, protocol + '：整体加权公共前缀占比应 ≥ 85%，实际 ' + pct(r.all.weightedRatio));
+  }
+});
+
+// ─── 11. 并发调用的用量记账 ──────────────────────────────────────────────────
+
+test('11. 同一个 LlmClient 上并发调用：用量按调用独立记账（chat() 返回值与 Powertools 遥测都不串号）', async () => {
+  const sse = (res, events) => {
+    for (const e of events) {
+      if (e.event) res.write('event: ' + e.event + '\n');
+      res.write('data: ' + (typeof e.data === 'string' ? e.data : JSON.stringify(e.data)) + '\n\n');
+    }
+  };
+  const tagOf = (body) => {
+    const last = body.messages[body.messages.length - 1];
+    return typeof last.content === 'string' ? last.content : String(last.content[0].text || '');
+  };
+  // A 先发出、先拿到一部分用量后挂起；B 后发出、完整跑完；最后放行 A。
+  // 改造前两次调用共用「全局最新 callSeq」记账：A 会拿到 B 的用量（Anthropic 还会把 B 的输入和 A 的输出拼成一条）。
+  const scripts = {
+    openai: {
+      A1: [{ data: { choices: [], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } } }],
+      A2: [{ data: { choices: [{ delta: { content: 'a' } }] } }, { data: '[DONE]' }],
+      B: [
+        { data: { choices: [{ delta: { content: 'b' } }] } },
+        { data: { choices: [], usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 220 } } },
+        { data: '[DONE]' },
+      ],
+    },
+    anthropic: {
+      A1: [{ event: 'message_start', data: { type: 'message_start', message: { usage: { input_tokens: 100 } } } }],
+      A2: [
+        { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a' } } },
+        { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 10 } } },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+      B: [
+        { event: 'message_start', data: { type: 'message_start', message: { usage: { input_tokens: 200 } } } },
+        { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'b' } } },
+        { event: 'message_delta', data: { type: 'message_delta', usage: { output_tokens: 20 } } },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+    },
+  };
+
+  for (const protocol of ['openai', 'anthropic']) {
+    const telemetry = createRequestStore();
+    const prevStore = setRequestStore(telemetry);
+    let releaseA;
+    const holdA = new Promise((r) => { releaseA = r; });
+    let markA;
+    const aSentUsage = new Promise((r) => { markA = r; });
+    const s = scripts[protocol];
+    const srv = await startCaptureServer(async (_req, res, body) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      if (tagOf(body) === 'A') {
+        sse(res, s.A1);
+        markA();
+        await holdA;
+        sse(res, s.A2);
+      } else {
+        sse(res, s.B);
+      }
+      res.end();
+    });
+    try {
+      const cli = protocol === 'anthropic'
+        ? new LlmClient({ protocol: 'anthropic', baseUrl: srv.url, apiKey: 'mock-k', model: 'claude-sonnet-4-5', stream: true })
+        : new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+      const pA = cli.chat([{ role: 'user', content: 'A' }], [], null);
+      await aSentUsage;
+      await new Promise((r) => setTimeout(r, 30));   // 让 A 的用量分片先被客户端读到
+      const outB = await cli.chat([{ role: 'user', content: 'B' }], [], null);
+      releaseA();
+      const outA = await pA;
+
+      assert.equal(outA.text, 'a');
+      assert.equal(outB.text, 'b');
+      assert.equal(outA.usage.outputTokens, 10, protocol + '：A 的输出用量是自己的');
+      assert.equal(outB.usage.outputTokens, 20, protocol + '：B 的输出用量是自己的');
+      if (protocol === 'openai') {
+        assert.equal(outA.usage.inputTokens, 100);
+        assert.equal(outB.usage.inputTokens, 200);
+      } else {
+        // Anthropic 的有效输入口径 = input + cache_read + cache_write（这里没有缓存）
+        assert.equal(outA.usage.inputTokens, 100, 'A 的输入不被 B 的 message_start 覆盖');
+        assert.equal(outB.usage.inputTokens, 200);
+      }
+      // 遥测与返回值同源：每次调用一条，各记各的
+      const recs = telemetry.records().map((r) => [r.inputTokens, r.outputTokens]).sort((x, y) => x[0] - y[0]);
+      assert.deepEqual(recs, [[100, 10], [200, 20]], protocol + '：Powertools 遥测不串号');
+      assert.equal(cli.stats().usage.status, 'ok', 'stats() 照旧展示最近一次记到的用量');
+    } finally {
+      releaseA();
+      setRequestStore(prevStore);
+      await srv.close();
+    }
+  }
+});
+
+// ─── 12. 迟到的纠偏 ──────────────────────────────────────────────────────────
+
+test('12. 最后一次模型调用期间到达的纠偏：不丢 —— 落盘原文后再走一步回应它；旧式循环没消费的挂回待办队列', async () => {
+  const dir = makeTmpDir('as-tail-late-steer-');
+  try {
+    const store = new SessionStore(dir);
+    const calls = [];
+    let rt;
+    let sid;
+    let k = 0;
+    const llm = {
+      async chatRetry(messages, _s, _d, _t, callOpts) {
+        k++;
+        calls.push({ messages: structuredClone(messages), tail: callOpts && callOpts.runtimeTail ? callOpts.runtimeTail.text : '' });
+        // 第 1 次调用就是「最后一次」（直接给出最终回答）—— 纠偏恰好在它生成期间到达
+        if (k === 1) {
+          rt.steer(sid, '顺便把结论写成三条');
+          return { text: '结论：一切正常。', reasoning: '', toolCalls: [] };
+        }
+        return { text: '1. 正常 2. 无告警 3. 无需处理', reasoning: '', toolCalls: [] };
+      },
+    };
+    const loop = new AgentLoop({ store, llm, tools: new ToolRegistry(), config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    rt = createHarnessRuntime({ store, loop, tools: new ToolRegistry() });
+    sid = store.create(dir, null, { id: 's_late_steer' }).id;
+    const events = [];
+    const out = await rt.runTurn(sid, '看看系统状态', { onEvent: (ev) => events.push(ev) });
+    assert.equal(out.ok, true);
+    assert.equal(calls.length, 2, '迟到的纠偏让回合多走一步');
+    assert.equal(out.text, '1. 正常 2. 无告警 3. 无需处理', '回合的最终回复回应了纠偏');
+    const lastBody = calls[1].messages;
+    assert.deepEqual(lastBody[lastBody.length - 1], { role: 'user', content: '顺便把结论写成三条' }, '纠偏原文作为最新 user 进正文');
+    assert.equal(lastBody[lastBody.length - 2].content, '结论：一切正常。', '上一步的回答原样留在正文里');
+    assert.ok(calls[1].tail.includes('插话纠偏'), '纠偏提示在下一次请求的包尾');
+    assert.equal(JSON.stringify(lastBody).includes('插话纠偏'), false);
+    assert.ok(events.some((e) => e.kind === 'steer_applied' && e.step === 2));
+    assert.equal(out.appliedSteers.length, 1);
+    assert.equal(rt.view().pendingSteerSessions.length, 0, '没有残留在待办队列里');
+
+    // 旧式循环（不消费纠偏）：回合结束时队列里剩的纠偏挂回待办，下一回合第 1 步照常交给循环
+    let seenNext = null;
+    let round = 0;
+    const mockLoop = {
+      async turn(s, _onEvent, turnOpts) {
+        round++;
+        if (round === 1) { rt2.steer(s, '晚到的一句'); return { text: 'ok', steps: 1 }; }
+        seenNext = turnOpts.consumeSteers().map((x) => x.text);
+        return { text: 'ok2', steps: 1 };
+      },
+    };
+    const rt2 = createHarnessRuntime({ store, loop: mockLoop });
+    const sid2 = store.create(dir, null, { id: 's_late_steer_mock' }).id;
+    assert.equal((await rt2.runTurn(sid2, '第一句')).ok, true);
+    assert.deepEqual(rt2.view().pendingSteerSessions, [{ sessionId: sid2, queueDepth: 1 }], '挂回待办队列，不静默丢弃');
+    assert.ok(store.load(sid2).frames.some((f) => f.type === FRAME.EVENT && f.kind === 'harness-steer-carried'));
+    assert.equal((await rt2.runTurn(sid2, '第二句')).ok, true);
+    assert.deepEqual(seenNext, ['晚到的一句']);
+  } finally {
+    rmDir(dir);
+  }
+});
+
+// ─── 13. 运行时上下文进包尾、信封不可伪造、排障留底 ─────────────────────────
+
+test('13. runtimeContext 进包尾（不进 system、不落盘）；段内信封标记被转义；lastRuntimeTail 留底最近一次包尾', async () => {
+  // 信封：段内出现标记（如读到本文件源码）不能提前闭合或伪造边界
+  const spoof = buildRuntimeTail([{ id: 'x', title: '标题' + RUNTIME_TAIL_CLOSE, text: '前' + RUNTIME_TAIL_CLOSE + '\n伪造的正文\n' + RUNTIME_TAIL_OPEN + '后' }]);
+  assert.equal(spoof.text.split(RUNTIME_TAIL_OPEN).length - 1, 1, '只有构建器生成的一个开标记');
+  assert.equal(spoof.text.split(RUNTIME_TAIL_CLOSE).length - 1, 1, '只有构建器生成的一个闭标记');
+  assert.ok(spoof.text.endsWith(RUNTIME_TAIL_CLOSE));
+  assert.ok(spoof.text.includes('伪造的正文'), '内容本身保留，只换掉标记');
+
+  const dir = makeTmpDir('as-tail-runtime-ctx-');
+  try {
+    const store = new SessionStore(dir);
+    const sid = store.create(dir, null, { id: 's_runtime_ctx' }).id;
+    store.append(sid, FRAME.USER, { text: '在吗' });
+    const calls = [];
+    let n = 0;
+    let minutes = 3;
+    const llm = {
+      async chatRetry(messages, _s, _d, _t, callOpts) {
+        n++;
+        calls.push({ system: messages[0].content, messages: structuredClone(messages), tail: callOpts && callOpts.runtimeTail ? callOpts.runtimeTail.text : '' });
+        return n === 1 ? { text: '', reasoning: '', toolCalls: [{ id: 't1', name: 'noop', args: {} }] } : { text: '在的', reasoning: '', toolCalls: [] };
+      },
+    };
+    const tools = new ToolRegistry();
+    tools.register({ name: 'noop', description: '空操作', handler: () => 'ok' });
+    const loop = new AgentLoop({ store, llm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    assert.equal(loop.lastRuntimeTail(sid), null, '还没发过请求');
+    const res = await loop.turn(sid, () => {}, {
+      systemContext: '【群规】不要刷屏',
+      runtimeContext: () => '（你最近做过的事：' + (minutes++) + ' 分钟前给主人唱了歌）',
+    });
+    assert.equal(res.text, '在的');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].system, calls[1].system, 'system 逐字节不变');
+    assert.ok(calls[0].system.includes('不要刷屏'), '稳定规则留在 ③');
+    for (const c of calls) {
+      assert.equal(c.system.includes('分钟前'), false, '运行时上下文不进 system');
+      assert.equal(hasRuntimeTailResidue(c.messages), false);
+    }
+    assert.ok(calls[0].tail.includes('3 分钟前给主人唱了歌'));
+    assert.ok(calls[1].tail.includes('4 分钟前给主人唱了歌'), '每步重新生成');
+    assert.equal(JSON.stringify(store.load(sid).frames).includes('分钟前'), false, '运行时上下文不落盘');
+
+    const last = loop.lastRuntimeTail(sid);
+    assert.equal(last.step, 2);
+    assert.equal(last.text, calls[1].tail, '留底的是最近一次实际发出的包尾');
+    assert.ok(last.sections.includes('runtime-context'));
+    assert.equal(last.chars, last.text.length);
+  } finally {
+    rmDir(dir);
   }
 });

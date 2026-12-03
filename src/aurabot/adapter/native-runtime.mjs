@@ -398,21 +398,32 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       emit(session, { type: 'user/message', data: { source: source || { kind: 'aurabot' } } });
       emit(session, { type: 'turn/start', data: { turn } });
 
-      const systemContext = () => {
+      // ★ Harness 包尾：模块上下文按「每轮现算」与「写死的文字」分两路 ——
+      //   · text 是函数（每轮现算：记忆印象、心情、N 分钟前做过的事、正在说话的人……）与宿主全局上下文
+      //     → runtimeContext → 本次请求的包尾，下一次重新生成，不进 system、不进历史；
+      //   · text 是固定字符串 → systemContext → Slot ③，跨请求逐字节稳定，留在正文里吃前缀缓存。
+      const scopedContexts = () => {
         const curSid = normSid(sessionId);
-        const ordered = [...promptContexts.values()]
+        return [...promptContexts.values()]
           .filter((item) => !item.sessionId || item.sessionId === curSid)
           .sort((a, b) => (a.order || 0) - (b.order || 0));
+      };
+      const systemContext = () => scopedContexts()
+        .filter((item) => typeof item.text === 'string' && item.text.trim())
+        .map((item) => item.text)
+        .join('\n\n');
+      const runtimeContext = () => {
         const parts = [];
         if (typeof renderContext === 'function') {
           try {
-            const globalScoped = String(renderContext(curSid) || '').trim();
+            const globalScoped = String(renderContext(normSid(sessionId)) || '').trim();
             if (globalScoped) parts.push(globalScoped);
           } catch {}
         }
-        for (const item of ordered) {
+        for (const item of scopedContexts()) {
+          if (typeof item.text !== 'function') continue;
           try {
-            const v = typeof item.text === 'function' ? item.text() : item.text;
+            const v = item.text();
             if (v && String(v).trim()) parts.push(String(v));
           } catch {}
         }
@@ -439,6 +450,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         }, {
           tools: filteredToolView,
           systemContext,
+          runtimeContext,
           latestImages: images,
           llmCall: modelSelection ? { ...modelSelection } : undefined,
           signal: abortController.signal,

@@ -2694,7 +2694,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       if (!sid) return json(res, 400, { ok: false, error: '没有会话' });
       let text = '';
       try { text = loop.systemPrompt(sid) || ''; } catch (e) { return json(res, 500, { ok: false, error: String((e && e.message) || e) }); }
-      return json(res, 200, { ok: true, sessionId: sid, chars: text.length, head: text.slice(0, 1200) });
+      // ★ Harness 包尾：时间、记忆召回、提醒等临时注入不在 system 里，单独回显该会话最近一次请求的包尾（不进历史）
+      let tail = null;
+      try { tail = typeof loop.lastRuntimeTail === 'function' ? loop.lastRuntimeTail(sid) : null; } catch { tail = null; }
+      const runtimeTail = tail
+        ? { chars: tail.chars, sections: tail.sections, step: tail.step, at: tail.at, head: tail.text.slice(0, 1200), note: '包尾：只随那一次请求发出，不写入历史，下一次请求重新生成' }
+        : null;
+      return json(res, 200, { ok: true, sessionId: sid, chars: text.length, head: text.slice(0, 1200), runtimeTail });
     }
 
     // —— 2026-11-11：ask_user 的两个口 ——

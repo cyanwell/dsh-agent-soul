@@ -649,6 +649,28 @@ export function createHarnessRuntime({
       if (onAbortListener) {
         try { abortController.signal.removeEventListener('abort', onAbortListener); } catch { /* ignore */ }
       }
+      // ★ 回合收尾时队列里还剩的纠偏（循环没来得及消费：步数用完、守卫熔断、出错，或不消费纠偏的旧式循环）
+      //   不能随回合状态一起静默丢掉：挂回待办队列，下一回合第 1 步照常落盘。
+      //   用户主动中止的回合保持原样不转（中止就是不要这一轮了）。
+      if (turnState.steerQueue.length && !abortController.signal.aborted) {
+        const left = turnState.steerQueue.splice(0);
+        let q = pendingSteers.get(sid);
+        if (!q) {
+          q = [];
+          pendingSteers.set(sid, q);
+        }
+        q.unshift(...left);
+        for (const item of left) {
+          safeAppendFrame(store, sid, FRAME.EVENT, {
+            kind: 'harness-steer-carried',
+            turnId,
+            steerId: item.id,
+            mode: 'queued',
+            at: new Date().toISOString(),
+          });
+        }
+        logger('[harness-runtime] 回合结束时还有 ' + left.length + ' 条纠偏未消费，已挂回待办队列 ' + sid.slice(0, 16));
+      }
       if (activeTurns.get(sid) === turnState) {
         activeTurns.delete(sid);
       }
