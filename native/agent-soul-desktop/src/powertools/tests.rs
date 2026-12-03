@@ -14,8 +14,8 @@ use super::format::*;
 use super::models::*;
 use super::orb::{damping_factor, particle_target, OrbMode, OrbState, ORB_N, SETTLE_EPS};
 use super::sidebar::{
-    build_progress_view, group_quotas, quota_ratio, sidebar_width, BadgeTone, LocalTurn,
-    TrailStatus,
+    build_progress_view, group_quotas, quota_ratio, quota_text, quota_tooltip, quota_window,
+    sidebar_width, BadgeTone, LocalTurn, TrailStatus,
 };
 use super::widgets::tabular_runs;
 use super::*;
@@ -575,12 +575,20 @@ fn test_10_poll_scheduler_backoff_and_fetchable() {
     assert!(s.due(0.0));
     s.mark_sent(0.0);
     assert!(!s.due(0.5), "在途时不重复发");
-    s.on_success(1.0, true);
+    s.on_success_after(1.0, PollScheduler::FAST_SECS);
     assert!(approx(s.next_at, 2.0, 1e-9), "回合进行中 1 秒一次");
     assert!(!s.due(1.5) && s.due(2.0));
     s.mark_sent(2.0);
-    s.on_success(2.0, false);
+    s.on_success_after(2.0, PollScheduler::IDLE_SECS);
     assert!(approx(s.next_at, 7.0, 1e-9), "空闲 5 秒一次");
+    // 异常间隔被夹住：既不会 0 秒刷屏，也不会一停几小时
+    let mut c = PollScheduler::default();
+    c.on_success_after(0.0, 0.0);
+    assert!(approx(c.next_at, 0.5, 1e-9));
+    c.on_success_after(0.0, 1e9);
+    assert!(approx(c.next_at, 60.0, 1e-9));
+    c.on_success_after(0.0, f64::NAN);
+    assert!(approx(c.next_at, PollScheduler::IDLE_SECS, 1e-9));
 
     let expect = [5.0, 10.0, 20.0, 40.0, 60.0, 60.0];
     for (i, e) in expect.iter().enumerate() {
@@ -605,7 +613,7 @@ fn test_10_poll_scheduler_backoff_and_fetchable() {
         1e-9
     ));
     s.mark_sent(150.0);
-    s.on_success(150.0, false);
+    s.on_success_after(150.0, PollScheduler::IDLE_SECS);
     assert!(!s.unsupported && s.failures == 0);
     s.poke(151.0);
     assert!(approx(s.next_at, 151.0, 1e-9), "正常时 poke 立即取数");
@@ -693,6 +701,7 @@ fn test_11_classify_response_and_events_query() {
         source: String::new(),
         limit: 50,
         before: Some("r3".into()),
+        ..Default::default()
     };
     let qs = q.to_query_string();
     assert!(
@@ -700,9 +709,41 @@ fn test_11_classify_response_and_events_query() {
         "{qs}"
     );
     assert!(!qs.contains("status=") && !qs.contains("source="));
+    assert!(!qs.contains("sessionId=") && !qs.contains("cacheDrop="));
     assert!(qs.ends_with("limit=50&before=r3"));
     let q0 = EventsQuery::default();
     assert_eq!(q0.to_query_string(), "limit=1");
+
+    // 附加参数 sessionId / cacheDrop=1；limit 夹到内核上限 200（超出内核直接 400）
+    let q = EventsQuery {
+        session_id: " s 1&x ".into(),
+        cache_drop: true,
+        limit: 500,
+        ..Default::default()
+    };
+    assert_eq!(
+        q.to_query_string(),
+        "sessionId=s+1%26x&cacheDrop=1&limit=200"
+    );
+
+    // q 超过 200 个 UTF-16 码元或含控制字符时内核会 400：本端先截断、换掉控制字符
+    let long = EventsQuery {
+        q: format!("a\tb{}", "骤".repeat(300)),
+        ..Default::default()
+    };
+    let qs = long.to_query_string();
+    let sent: String = url::form_urlencoded::parse(qs.as_bytes())
+        .find(|(k, _)| k == "q")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+    assert!(sent.encode_utf16().count() <= 200);
+    assert!(!sent.chars().any(char::is_control));
+    assert!(sent.starts_with("a b"));
+    assert_eq!(
+        super::client::clip_utf16("ab\u{1F600}c", 3),
+        "ab",
+        "不切开代理对"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -923,11 +964,23 @@ fn test_14_price_draft_validation_and_roundtrip() {
         out.models[0].extra.contains_key("officialUrl"),
         "保存时保留内核新增字段"
     );
-    assert!(out.extra.contains_key("updatedAt"));
     assert_eq!(out.models[2].model, "glm-4");
     assert_eq!(out.models[2].standard.as_ref().unwrap().output, Some(2.0));
     assert!(out.models[1].standard.is_none(), "全空行仍保持未定价");
-    assert_eq!(out.notes, table.notes);
+    // ★ 真正发出去的 POST 体：只含内核白名单里的顶层字段，行内新增字段保留
+    let body = out.to_post_body();
+    let keys: Vec<&str> = body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, vec!["mode", "models"], "不回传 updatedAt / notes");
+    assert_eq!(
+        body["models"][0]["officialUrl"],
+        "https://example.invalid/pricing"
+    );
+    assert_eq!(body["models"][2]["model"], "glm-4");
 
     // 优惠口径：只编辑显式优惠价，留空回退标准价
     let mut dd = PriceDraft::from_table(&table, true);
@@ -1067,9 +1120,18 @@ fn test_16_prefs_roundtrip_preserves_other_keys() {
     .unwrap();
 
     let mut ui = PowertoolsUi::new("http://127.0.0.1:9", None, &dir);
-    assert!(ui.sidebar.pinned, "默认固定");
-    ui.sidebar.pinned = false;
+    assert_eq!(ui.sidebar.pinned_pref, None, "没选过就按窗口宽度自适应");
+    // 只改了别的偏好：不能顺手把「当前默认的固定状态」当成用户选择写进去
     ui.sidebar.open_quota = false;
+    ui.sidebar.prefs_dirty = true;
+    ui.save_prefs_if_dirty();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("desktop-prefs.json")).unwrap())
+            .unwrap();
+    assert!(raw["powertools"].get("sidebarPinned").is_none(), "{raw}");
+    assert_eq!(raw["powertools"]["sections"]["quota"], false);
+
+    ui.sidebar.pinned_pref = Some(false);
     ui.dashboard.tab = DashTab::Pricing;
     ui.dashboard.range = RangeKey::D30;
     ui.sidebar.prefs_dirty = true;
@@ -1082,6 +1144,7 @@ fn test_16_prefs_roundtrip_preserves_other_keys() {
     assert_eq!(raw["powertools"]["range"], "30d");
 
     let again = PowertoolsUi::new("http://127.0.0.1:9", None, &dir);
+    assert_eq!(again.sidebar.pinned_pref, Some(false));
     assert!(!again.sidebar.pinned);
     assert!(!again.sidebar.open_quota);
     assert_eq!(again.dashboard.tab, DashTab::Pricing);
@@ -1093,7 +1156,7 @@ fn test_16_prefs_roundtrip_preserves_other_keys() {
     // 坏偏好不影响启动
     let mut ui = PowertoolsUi::offline();
     ui.apply_prefs(&serde_json::json!({"sidebarPinned":"yes","sections":7,"range":"1y"}));
-    assert!(ui.sidebar.pinned);
+    assert_eq!(ui.sidebar.pinned_pref, None);
     assert_eq!(ui.dashboard.range, RangeKey::D7);
 }
 
@@ -1122,7 +1185,7 @@ fn test_17_headless_render_sidebar_and_dashboard_all_states() {
     for theme in ThemeId::ALL {
         set_active_theme(theme);
         for pinned in [true, false] {
-            ui.sidebar.pinned = pinned;
+            ui.sidebar.pinned_pref = Some(pinned);
             ui.sidebar.open_subagents = true;
             ui.sidebar.open_background = true;
             let out = ctx.run(raw_at(time), |ctx| {
@@ -1133,7 +1196,7 @@ fn test_17_headless_render_sidebar_and_dashboard_all_states() {
             assert!(!out.shapes.is_empty(), "侧栏（pinned={pinned}）应出图");
         }
         // 10 种状态球模式逐一渲染
-        ui.sidebar.pinned = true;
+        ui.sidebar.pinned_pref = Some(true);
         for m in OrbMode::ALL {
             let mut live = sample_live();
             live.orb.mode = m.as_str().to_string();
@@ -1267,7 +1330,7 @@ fn test_21_orb_only_animates_when_visible() {
     let mut live = sample_live();
     live.orb.mode = "working".into();
     ui.sidebar.live = Some(live);
-    ui.sidebar.pinned = true;
+    ui.sidebar.pinned_pref = Some(true);
     let mut time = 5.0;
     let mut frame = |ui: &mut PowertoolsUi| {
         time += 0.016;
@@ -1297,7 +1360,7 @@ fn test_21_orb_only_animates_when_visible() {
     }
     assert_ne!(frozen, ui.sidebar.orb().particles(), "可见后继续动画");
     // 取消固定：细栏常驻迷你球，即使卡片里的区块收起也继续推进
-    ui.sidebar.pinned = false;
+    ui.sidebar.pinned_pref = Some(false);
     ui.sidebar.open_progress = false;
     let before = ui.sidebar.orb().particles().to_vec();
     for _ in 0..5 {
@@ -1485,4 +1548,732 @@ fn test_20_zero_tofu_labels_and_sources() {
             );
         }
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 15. 按内核实际形状（docs/powertools-api.md 与真内核联调）校验：附加字段、可空字段、分组与显示
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 回合进行中：带 active / polling / headline / toolCalls / 待办进度，额度带 group / display，花费类 pct 为 null。
+const LIVE_KERNEL_RUNNING_JSON: &str = r#"{ "sessionId": "sess-k1", "source": "harness", "parentSessionId": null, "active": true,
+  "orb": { "mode": "working", "since": 1796270004700, "label": "执行工具" },
+  "task": { "title": "整理接口", "status": "running", "headline": "正在执行：read_file 等 2 个", "detail": null,
+            "startedAt": 1796270000000, "endedAt": null, "elapsedMs": 5000, "steps": 4, "maxSteps": 120, "toolCalls": 61,
+            "progress": { "done": 1, "total": 4, "pct": 0.25, "current": "写接口" } },
+  "timeline": [ { "id": "t1", "kind": "tool", "name": "read_file", "status": "running", "startedAt": 1796270004700, "durationMs": 300, "detail": "src/a.mjs" } ],
+  "subagents": [], "background": [ { "id": "job-1", "title": "npm run build", "status": "running", "progress": null, "elapsedMs": 2000, "exitCode": null } ],
+  "quotas": [
+    { "key": "context", "group": "上下文", "label": "上下文", "window": "", "used": 58800, "limit": 131072, "pct": 0.4486, "level": "ok", "display": "45%", "model": "deepseek-chat" },
+    { "key": "cache", "group": "缓存", "label": "前缀缓存", "window": "", "used": 2000, "limit": 56000, "pct": 0.0357, "level": "error", "display": "4%" },
+    { "key": "spend5h", "group": "花费", "label": "近 5 小时花费", "window": "5h", "used": 1.234, "limit": null, "pct": null, "level": "ok", "display": "$1.23", "unpriced": 3 },
+    { "key": "spendWeek", "group": "花费", "label": "本周花费", "window": "周", "used": 1234.5, "limit": null, "pct": null, "level": "ok", "display": "$1234.50", "unpriced": 0 } ],
+  "questions": [], "polling": { "activeMs": 1000, "idleMs": 5000 }, "generatedAt": 1796270005000 }"#;
+
+/// 回合已结束、等用户回答：active 为 false，task.status = waiting，detail 是问题原文。
+const LIVE_KERNEL_BREATHING_JSON: &str = r#"{ "sessionId": "sess-k1", "active": false,
+  "orb": { "mode": "breathing", "since": 1796270100000, "label": "等待确认" },
+  "task": { "title": "整理接口", "status": "waiting", "headline": "等待你的回答", "detail": "要不要把旧接口一起删掉？",
+            "startedAt": 1796270000000, "endedAt": 1796270090000, "elapsedMs": 90000, "steps": 6, "toolCalls": 3, "progress": null },
+  "timeline": [], "subagents": [], "background": [], "quotas": [],
+  "questions": [ { "id": "q1", "question": "要不要把旧接口一起删掉？", "urgency": "normal", "askedAt": "2026-12-03T00:00:00Z" } ],
+  "polling": { "activeMs": 1000, "idleMs": 5000 }, "generatedAt": 1796270200000 }"#;
+
+/// 本机还没有任何 Harness 会话：顶层 sessionId、orb.since、task.startedAt / endedAt、额度的 used / limit / pct 都为 null。
+const LIVE_KERNEL_IDLE_JSON: &str = r#"{ "sessionId": null, "source": null, "parentSessionId": null, "active": false,
+  "orb": { "mode": "idle", "since": null, "label": "待命" },
+  "task": { "title": "", "status": "idle", "headline": "待命", "detail": null, "startedAt": null, "endedAt": null,
+            "elapsedMs": 0, "steps": 0, "maxSteps": null, "toolCalls": 0, "progress": null },
+  "timeline": [], "subagents": [], "background": [],
+  "quotas": [ { "key": "context", "group": "上下文", "label": "上下文", "window": "", "used": null, "limit": null, "pct": null, "level": "ok", "display": "—", "model": null },
+              { "key": "cache", "group": "缓存", "label": "前缀缓存", "window": "", "used": null, "limit": null, "pct": null, "level": "ok", "display": "—" } ],
+  "questions": [], "polling": { "activeMs": 1000, "idleMs": 5000 }, "generatedAt": 1796270000000 }"#;
+
+/// GET /pricing 的实际形状：表上多了 source / updatedAt / seenModels，行上多了 discountUntil / url；
+/// 空表时 notes 里混有内核追加的系统提示。
+const PRICING_KERNEL_JSON: &str = r#"{ "currency": "USD", "mode": "standard",
+  "models": [ { "group": "DeepSeek", "model": "deepseek-chat", "thinkingTags": ["High"],
+                "standard": { "input": 0.27, "cacheRead": 0.07, "cacheWrite": null, "output": 1.1 },
+                "discount": null, "discountUntil": "2026-12-31", "url": "https://example.invalid/pricing", "note": "" } ],
+  "notes": [], "source": "file", "updatedAt": 1796270000000,
+  "seenModels": [ { "model": "glm-4", "provider": "zhipu", "requests": 12, "thinking": ["high"], "priced": false } ] }"#;
+
+#[test]
+fn test_22_kernel_live_shapes_quotas_progress_and_polling() {
+    let live: LiveResponse = serde_json::from_str(LIVE_KERNEL_RUNNING_JSON).unwrap();
+    assert_eq!(live.active, Some(true));
+    assert!(live.turn_active());
+    assert!(approx(live.poll_interval_secs(true), 1.0, 1e-9));
+    assert!(approx(live.poll_interval_secs(false), 5.0, 1e-9));
+    let task = live.task.as_ref().expect("task 永远是对象");
+    assert_eq!(task.tool_calls, Some(61));
+    assert_eq!(task.progress.as_ref().unwrap().ratio(), Some(0.25));
+
+    // 额度：按 group 分组，花费一行并排两颗胶囊；花费类 pct 为 null → 不画底条、文字取 display
+    let groups = group_quotas(&live.quotas);
+    let names: Vec<&str> = groups.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["上下文", "缓存", "花费"]);
+    assert_eq!(groups[2].1.len(), 2, "5h 与本周并排在同一行");
+    let spend = &live.quotas[2];
+    assert_eq!(quota_ratio(spend), None);
+    assert_eq!(quota_text(spend), "$1.23");
+    assert_eq!(quota_window(spend), "5h");
+    assert_eq!(quota_text(&live.quotas[3]), "$1234.50");
+    assert!(quota_tooltip("花费", spend).contains("另有 3 次请求未定价"));
+    let ctx_q = &live.quotas[0];
+    assert_eq!(quota_text(ctx_q), "45%");
+    assert_eq!(quota_window(ctx_q), "占用");
+    assert!(
+        approx(quota_ratio(ctx_q).unwrap(), 0.4486, 1e-9),
+        "pct 即底条填充比例"
+    );
+    let tip = quota_tooltip("上下文", ctx_q);
+    assert!(
+        tip.contains("58800 / 131072 token") && tip.contains("deepseek-chat"),
+        "{tip}"
+    );
+    let cache_q = &live.quotas[1];
+    assert_eq!(quota_window(cache_q), "命中");
+    assert_eq!(
+        quota_tone(quota_ratio(cache_q), &cache_q.level),
+        QuotaTone::Critical
+    );
+    for q in &live.quotas {
+        assert!(check_text_no_tofu_symbols(&quota_tooltip("x", q)));
+    }
+
+    // 任务进度：标题取 headline，工具调用取 toolCalls（时间线只有 1 条），徽章给待办完成/总数，带点阵条
+    let now_ms = 1_796_270_010_000.0;
+    let v = build_progress_view(Some(&live), None, &LocalTurn::default(), now_ms, 1000.0);
+    assert_eq!(v.title, "正在执行：read_file 等 2 个");
+    assert_eq!(v.sub.as_deref(), Some("整理接口"));
+    assert_eq!(v.tool_calls, 61);
+    assert_eq!((v.badge.as_str(), v.badge_tone), ("1/4", BadgeTone::Active));
+    let dots = v.dots.as_ref().expect("有待办就画点阵条");
+    assert!(approx(dots.ratio, 0.25, 1e-9));
+    assert!(dots.tooltip.contains("正在：写接口"));
+    assert_eq!(v.elapsed_ms, Some(6000.0), "回合进行中按数据年龄外推");
+
+    // 等待用户：active=false → 慢轮询；用时不再外推；副标题是问题原文
+    let wait: LiveResponse = serde_json::from_str(LIVE_KERNEL_BREATHING_JSON).unwrap();
+    assert!(!wait.turn_active(), "等用户回答时不必每秒轮询");
+    let v = build_progress_view(Some(&wait), None, &LocalTurn::default(), now_ms, 120_000.0);
+    assert_eq!(v.mode, OrbMode::Breathing);
+    assert_eq!(v.title, "等待你的回答");
+    assert_eq!(v.sub.as_deref(), Some("要不要把旧接口一起删掉？"));
+    assert_eq!(v.elapsed_ms, Some(90_000.0), "回合已结束，用时不随轮询增长");
+    assert!(v.dots.is_none());
+
+    // 从没有会话：可空字段全为 null 也能解析；不显示「用时 0:00」，额度显示占位
+    let idle: LiveResponse = serde_json::from_str(LIVE_KERNEL_IDLE_JSON).unwrap();
+    assert!(idle.session_id.is_none() && idle.orb.since.is_none());
+    assert!(!idle.turn_active());
+    let v = build_progress_view(Some(&idle), None, &LocalTurn::default(), now_ms, 0.0);
+    assert_eq!(v.title, "待命");
+    assert_eq!(v.elapsed_ms, None);
+    assert_eq!(v.badge, "0");
+    assert_eq!(quota_ratio(&idle.quotas[0]), None);
+    assert_eq!(quota_text(&idle.quotas[0]), "—");
+
+    // 旧内核没有 active 时仍按状态推断
+    let mut legacy = live.clone();
+    legacy.active = None;
+    assert!(legacy.turn_active());
+    // 内核给的轮询间隔异常时夹住
+    let mut odd = live.clone();
+    odd.polling = Some(LivePolling {
+        active_ms: Some(1.0),
+        idle_ms: Some(9e9),
+    });
+    assert!(approx(odd.poll_interval_secs(true), 0.5, 1e-9));
+    assert!(approx(odd.poll_interval_secs(false), 60.0, 1e-9));
+}
+
+#[test]
+fn test_23_pricing_post_body_matches_kernel_whitelist() {
+    let table: PricingTable = serde_json::from_str(PRICING_KERNEL_JSON).unwrap();
+    // 原样序列化会带上内核拒收的字段（这正是修复前「保存永远 400」的原因）
+    let raw = serde_json::to_value(&table).unwrap();
+    for k in ["source", "updatedAt", "seenModels"] {
+        assert!(raw.get(k).is_some(), "GET 视图里确实有 {k}");
+    }
+    let mut d = PriceDraft::from_table(&table, false);
+    d.rows.push(PriceDraftRow {
+        group: "Zhipu".into(),
+        model: "glm-4".into(),
+        tags: "High".into(),
+        prices: ["1".into(), "2".into(), String::new(), String::new()],
+        origin: None,
+    });
+    let body = d.to_table(&table).unwrap().to_post_body();
+    let obj = body.as_object().unwrap();
+    let allowed = ["currency", "mode", "models", "notes"];
+    assert!(obj.keys().all(|k| allowed.contains(&k.as_str())), "{body}");
+    assert!(
+        obj.get("notes").is_none(),
+        "不回传 notes，免得把系统提示落盘"
+    );
+    assert_eq!(body["mode"], "standard");
+    let m0 = &body["models"][0];
+    assert_eq!(
+        m0["discountUntil"], "2026-12-31",
+        "整表替换时保留优惠截止日"
+    );
+    assert_eq!(m0["url"], "https://example.invalid/pricing");
+    assert_eq!(m0["standard"]["input"], 0.27);
+    assert_eq!(body["models"][1]["standard"]["output"], 2.0);
+    assert_eq!(body["models"][1]["discount"], serde_json::Value::Null);
+    // 口径非法时不下发 mode（由内核保留原口径）
+    let mut odd = table.clone();
+    odd.mode = "weird".into();
+    assert!(odd.to_post_body().get("mode").is_none());
+}
+
+#[test]
+fn test_24_sidebar_pin_defaults_to_window_width_until_user_chooses() {
+    use super::sidebar::{default_pinned, AUTO_PIN_MIN_WIDTH};
+    assert!(!default_pinned(1360.0), "1360 宽默认收成细栏，不挤对话中栏");
+    assert!(default_pinned(AUTO_PIN_MIN_WIDTH) && default_pinned(1920.0));
+
+    let ctx = egui::Context::default();
+    let chat = ChatPanelState::default();
+    let mut ui = PowertoolsUi::offline();
+    ui.sidebar.poll.next_at = f64::MAX;
+    let run = |ui: &mut PowertoolsUi, w: f32, time: f64| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 900.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            let _ = ui.show_sidebar(ctx, &chat, 1.0);
+            egui::CentralPanel::default().show(ctx, |_| {});
+        })
+    };
+    run(&mut ui, 1360.0, 1.0);
+    assert!(!ui.sidebar.pinned);
+    run(&mut ui, 1680.0, 1.1);
+    assert!(ui.sidebar.pinned, "宽窗默认固定");
+    assert_eq!(ui.sidebar.pinned_pref, None, "自适应默认不算用户选择");
+    // 用户手动选择后以用户为准，不再随宽度变化
+    ui.sidebar.pinned_pref = Some(false);
+    run(&mut ui, 1920.0, 1.2);
+    assert!(!ui.sidebar.pinned);
+    ui.sidebar.pinned_pref = Some(true);
+    run(&mut ui, 1100.0, 1.3);
+    assert!(ui.sidebar.pinned);
+}
+
+#[test]
+fn test_25_full_page_url_and_browser_fallback() {
+    use super::dashboard::full_page_url;
+    assert_eq!(
+        full_page_url("http://127.0.0.1:27450", DashTab::Requests).as_deref(),
+        Some("http://127.0.0.1:27450/powertools#requests")
+    );
+    assert_eq!(
+        full_page_url("http://localhost:7310/", DashTab::Pricing).as_deref(),
+        Some("http://localhost:7310/powertools#pricing")
+    );
+    // 非回环、带凭据、带空白的地址一律不拼
+    for bad in [
+        "http://example.com:7310",
+        "http://user:pw@127.0.0.1:7310",
+        "http://127.0.0.1:7310/?token=x y",
+        "https://127.0.0.1:7310",
+    ] {
+        assert!(full_page_url(bad, DashTab::Overview).is_none(), "{bad}");
+    }
+
+    let ctx = egui::Context::default();
+    let frame = |ui: &mut PowertoolsUi, time: f64| {
+        ctx.run(raw_at(time), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        })
+    };
+    let wait_open = |ui: &mut PowertoolsUi, mut time: f64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.dashboard.opening_full_page() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            time += 0.016;
+            frame(ui, time);
+        }
+        time
+    };
+
+    // 打得开：不最大化，给出成功提示
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.opener = |url| {
+        assert_eq!(url, "http://127.0.0.1:7310/powertools#overview");
+        Ok(())
+    };
+    ui.dashboard.request_full_page();
+    frame(&mut ui, 1.0);
+    let t = wait_open(&mut ui, 1.0);
+    assert!(!ui.dashboard.opening_full_page());
+    assert!(!ui.dashboard.maximized);
+    assert_eq!(
+        ui.dashboard.page_notice_text(),
+        Some("已在浏览器打开完整页")
+    );
+    let _ = frame(&mut ui, t + 10.0);
+    assert!(
+        ui.dashboard.page_notice_text().is_none(),
+        "提示到期自动消失"
+    );
+
+    // 打不开：退回应用内最大化，并说明原因
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.opener = |_| Err("没有默认浏览器".into());
+    ui.dashboard.request_full_page();
+    frame(&mut ui, 1.0);
+    wait_open(&mut ui, 1.0);
+    assert!(ui.dashboard.maximized, "打不开浏览器时应用内铺满");
+    assert!(ui
+        .dashboard
+        .page_notice_text()
+        .unwrap()
+        .contains("没有默认浏览器"));
+    assert!(check_text_no_tofu_symbols(
+        ui.dashboard.page_notice_text().unwrap()
+    ));
+}
+
+#[test]
+fn test_26_heat_levels_cost_metric_and_kpi_counts() {
+    use super::dashboard::{heat_levels, kpi_ok_error, HeatMetric};
+    let cells = vec![
+        HeatCell {
+            date: "2026-12-01".into(),
+            requests: 4,
+            tokens: 1000,
+            level: Some(4),
+            cost_usd: None,
+        },
+        HeatCell {
+            date: "2026-12-02".into(),
+            requests: 1,
+            tokens: 4000,
+            level: Some(1),
+            cost_usd: Some(2.0),
+        },
+        HeatCell {
+            date: "2026-12-03".into(),
+            requests: 2,
+            tokens: 0,
+            level: Some(2),
+            cost_usd: Some(0.5),
+        },
+    ];
+    let slots: Vec<Option<&HeatCell>> = cells.iter().map(Some).collect();
+    assert_eq!(heat_levels(&slots, HeatMetric::Requests), vec![4, 1, 2]);
+    assert_eq!(heat_levels(&slots, HeatMetric::Tokens), vec![1, 4, 0]);
+    assert_eq!(
+        heat_levels(&slots, HeatMetric::Cost),
+        vec![0, 4, 1],
+        "未定价的日子画空格"
+    );
+    // 费用 / Token 全为 0：一片空格，不借请求数的档位
+    let unpriced: Vec<HeatCell> = cells
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.cost_usd = None;
+            c.tokens = 0;
+            c
+        })
+        .collect();
+    let s2: Vec<Option<&HeatCell>> = unpriced.iter().map(Some).collect();
+    assert_eq!(heat_levels(&s2, HeatMetric::Cost), vec![0, 0, 0]);
+    assert_eq!(heat_levels(&s2, HeatMetric::Tokens), vec![0, 0, 0]);
+    // 旧内核只给 level：请求指标兜底用它
+    let legacy: Vec<HeatCell> = cells
+        .iter()
+        .cloned()
+        .map(|mut c| {
+            c.requests = 0;
+            c
+        })
+        .collect();
+    let s3: Vec<Option<&HeatCell>> = legacy.iter().map(Some).collect();
+    assert_eq!(heat_levels(&s3, HeatMetric::Requests), vec![4, 1, 2]);
+
+    // 成功 / 错误数：优先 requests KPI 的附加字段（健康轨只含前 8 个模型）
+    let mut ov = sample_overview();
+    assert_eq!(kpi_ok_error(&ov), (5, 1), "旧形状退回健康轨加总");
+    let req = ov.kpis.iter_mut().find(|k| k.key == "requests").unwrap();
+    req.ok = Some(140);
+    req.error = Some(9);
+    assert_eq!(kpi_ok_error(&ov), (140, 9));
+
+    // 附加 KPI 字段：cost 的 priced / avgUsd，tokens 的 input / output / cacheRead
+    let cost: KpiItem = serde_json::from_str(
+        r#"{"key":"cost","value":0.06,"display":"$0.06","unpriced":12,"priced":28,"avgUsd":0.002143}"#,
+    )
+    .unwrap();
+    assert_eq!((cost.priced, cost.unpriced), (Some(28), Some(12)));
+    assert_eq!(cost.avg_usd, Some(0.002143));
+    let tok: KpiItem = serde_json::from_str(
+        r#"{"key":"tokens","value":638400,"input":614400,"output":24000,"cacheRead":400000,"cacheWrite":0}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (tok.input, tok.output, tok.cache_read),
+        (Some(614400), Some(24000), Some(400000))
+    );
+}
+
+#[test]
+fn test_27_cache_quota_drills_into_session_cache_drops() {
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open_cache_drops(Some(" sess-k1 "));
+    assert!(ui.dashboard.open && ui.dashboard.tab == DashTab::Requests);
+    let q = ui.dashboard.events_query();
+    assert_eq!(q.session_id, "sess-k1");
+    assert!(q.cache_drop);
+    assert!(q
+        .to_query_string()
+        .starts_with("sessionId=sess-k1&cacheDrop=1&limit=50"));
+    // 无头渲染：带会话筛选与骤降筛选的请求事件页正常出图
+    let ctx = egui::Context::default();
+    ui.dashboard.events.data = Some(sample_events());
+    ui.dashboard.events.fetched_at = Some(1.0);
+    let out = ctx.run(raw_at(1.0), |ctx| {
+        egui::CentralPanel::default().show(ctx, |_| {});
+        ui.show_dashboard(ctx);
+    });
+    assert!(!out.shapes.is_empty());
+}
+
+fn repaint_delay(out: &egui::FullOutput) -> Duration {
+    out.viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.repaint_delay)
+        .unwrap_or(Duration::MAX)
+}
+
+#[test]
+fn test_28_idle_has_no_polling_or_continuous_repaint() {
+    // ① 不在 Chat 工作台（主程序不挂侧栏）、仪表盘关着：不发请求、不请求重绘
+    let ctx = egui::Context::default();
+    let mut ui = PowertoolsUi::offline();
+    let mut time = 1.0;
+    let mut last = None;
+    for _ in 0..5 {
+        time += 0.5;
+        last = Some(ctx.run(raw_at(time), |ctx| {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        }));
+    }
+    assert_eq!(repaint_delay(&last.unwrap()), Duration::MAX, "零重绘");
+    assert_eq!(ui.next_seq, 0, "零请求");
+
+    // ② Chat 工作台、窄窗默认收成细栏、球已停帧、live 刚取到：只在下次轮询时醒一次，不连续重绘
+    let chat = ChatPanelState::default();
+    let mut ui = PowertoolsUi::offline();
+    let idle: LiveResponse = serde_json::from_str(LIVE_KERNEL_IDLE_JSON).unwrap();
+    let mut out = None;
+    for i in 0..8 {
+        time += 0.2;
+        if i == 0 {
+            // 首帧发出请求后，用真实形状的空闲回包顶替离线回包
+            out = Some(ctx.run(raw_at(time), |ctx| {
+                let _ = ui.show_sidebar(ctx, &chat, 1.0);
+                egui::CentralPanel::default().show(ctx, |_| {});
+            }));
+            while ui.client.try_recv().is_some() {}
+            let seq = ui.sidebar.live_seq_for_test();
+            ui.sidebar.accept_live(seq, Ok(idle.clone()), time);
+            continue;
+        }
+        out = Some(ctx.run(raw_at(time), |ctx| {
+            let _ = ui.show_sidebar(ctx, &chat, 1.0);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        }));
+    }
+    assert!(!ui.sidebar.pinned, "1360 宽默认细栏");
+    assert!(ui.sidebar.orb().is_settled());
+    let d = repaint_delay(&out.unwrap());
+    assert!(
+        d >= Duration::from_millis(3000),
+        "空闲时只为 5 秒一次的轮询醒来，不能持续重绘：{d:?}"
+    );
+    assert_eq!(ui.next_seq, 1, "5 秒内不重复轮询");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 16. 真内核联调（默认忽略）：在隔离环境里起集成分支内核后手动运行
+//     AS_PT_FIXTURE_DIR=<录下的响应目录> cargo test ... -- --ignored real_kernel
+//     AS_PT_BASE_URL=http://127.0.0.1:27450 AS_PT_TOKEN=<隔离数据目录里的测试令牌>
+//     录到的响应不入库；这里只放解析与断言逻辑。
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn fixture(dir: &std::path::Path, name: &str) -> Option<(StatusCode, Vec<u8>)> {
+    let body = std::fs::read(dir.join(format!("{name}.body"))).ok()?;
+    let code: u16 = std::fs::read_to_string(dir.join(format!("{name}.status")))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((StatusCode::from_u16(code).ok()?, body))
+}
+
+#[test]
+#[ignore = "需要先在隔离环境里录真内核响应，设置 AS_PT_FIXTURE_DIR"]
+fn real_kernel_recorded_fixtures_parse() {
+    let root =
+        std::path::PathBuf::from(std::env::var("AS_PT_FIXTURE_DIR").expect("AS_PT_FIXTURE_DIR"));
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let tag = dir.file_name().unwrap().to_string_lossy().to_string();
+        for range in ["overview-24h", "overview-7d", "overview-30d"] {
+            let (st, body) = fixture(&dir, range).expect(range);
+            let ov: OverviewResponse = classify_response(st, &body).expect(range);
+            assert_eq!(ov.heatmap.cells.len(), 371, "{tag}/{range}");
+            assert_eq!(ov.kpis.len(), 3);
+            let req = ov.kpi("requests").unwrap();
+            assert!(
+                req.ok.is_some() && req.error.is_some(),
+                "{tag}: 附加 ok/error"
+            );
+            let tok = ov.kpi("tokens").unwrap();
+            assert!(tok.input.is_some() && tok.output.is_some() && tok.cache_read.is_some());
+            let cost_k = ov.kpi("cost").unwrap();
+            assert!(cost_k.priced.is_some() && cost_k.unpriced.is_some());
+            let cost = ov.kpi("cost").unwrap();
+            if cost.value.is_none() {
+                assert_eq!(cost.display.as_deref(), Some("未定价"));
+            }
+            // 有已定价的花费，热力图就一定带 costUsd（「费用」页可用）；全未定价时整列为 null
+            let has_cost = ov.heatmap.cells.iter().any(|c| c.cost_usd.is_some());
+            if cost.value.unwrap_or(0.0) > 0.0 {
+                assert!(has_cost, "{tag}/{range}");
+            }
+            if cost.priced == Some(0) && cost.unpriced.unwrap_or(0) > 0 && range == "overview-30d" {
+                assert!(!has_cost, "{tag}: 全未定价时 costUsd 为 null");
+            }
+            checked += 1;
+        }
+        let (st, body) = fixture(&dir, "overview-badrange").unwrap();
+        assert!(matches!(
+            classify_response::<OverviewResponse>(st, &body),
+            Err(FetchError::Http { status: 400, .. })
+        ));
+        for name in [
+            "events",
+            "events-page1",
+            "events-error",
+            "events-cachedrop",
+            "events-session",
+            "events-session-drop",
+        ] {
+            let (st, body) = fixture(&dir, name).expect(name);
+            let ev: EventsResponse = classify_response(st, &body).expect(name);
+            if name.contains("cachedrop") || name.ends_with("-drop") {
+                assert!(ev.items.iter().all(|e| e.cache_drop), "{tag}/{name}");
+            }
+            if name.contains("session") {
+                assert!(ev.items.iter().all(|e| e.session_id == "sess-fixture-a"));
+            }
+            if name == "events-error" {
+                assert!(ev.items.iter().all(|e| e.status == "error"));
+            }
+            checked += 1;
+        }
+        if let Some((st, body)) = fixture(&dir, "events-page2") {
+            let (st1, body1) = fixture(&dir, "events-page1").unwrap();
+            let p1: EventsResponse = classify_response(st1, &body1).unwrap();
+            let p2: EventsResponse = classify_response(st, &body).unwrap();
+            assert!(p1.next_before.is_some());
+            assert!(
+                p1.items
+                    .iter()
+                    .all(|a| p2.items.iter().all(|b| a.id != b.id)),
+                "翻页不重复"
+            );
+        }
+        let (st, body) = fixture(&dir, "events-badlimit").unwrap();
+        assert!(matches!(
+            classify_response::<EventsResponse>(st, &body),
+            Err(FetchError::Http { status: 400, .. })
+        ));
+        let (st, body) = fixture(&dir, "pricing").unwrap();
+        let pr: PricingTable = classify_response(st, &body).unwrap();
+        let post = pr.to_post_body();
+        assert!(post.get("seenModels").is_none() && post.get("source").is_none());
+        for name in ["live", "live-session", "live-unknown"] {
+            let (st, body) = fixture(&dir, name).expect(name);
+            let live: LiveResponse = classify_response(st, &body).expect(name);
+            assert!(live.task.is_some(), "{tag}/{name}: task 永远是对象");
+            assert!(live.active.is_some() && live.polling.is_some());
+            for (g, items) in group_quotas(&live.quotas) {
+                assert!(!g.is_empty() && !items.is_empty());
+                for q in items {
+                    assert!(q.display.is_some(), "{tag}/{name}: 额度都带 display");
+                    assert!(!quota_text(q).is_empty());
+                    if q.key.starts_with("spend") {
+                        assert_eq!(quota_ratio(q), None);
+                        assert!(quota_text(q).starts_with('$'));
+                    }
+                }
+            }
+            let v = build_progress_view(Some(&live), None, &LocalTurn::default(), 0.0, 0.0);
+            assert!(!v.title.is_empty());
+            checked += 1;
+        }
+        let (st, body) = fixture(&dir, "unknown-route").unwrap();
+        assert_eq!(
+            classify_response::<LiveResponse>(st, &body).unwrap_err(),
+            FetchError::Unsupported,
+            "404 归为接口不存在"
+        );
+        let (st, body) = fixture(&dir, "pricing-post-noauth").unwrap();
+        assert!(matches!(
+            classify_response::<PricingTable>(st, &body),
+            Err(FetchError::Http { status: 401, .. })
+        ));
+        eprintln!("{tag}: ok");
+    }
+    assert!(checked > 0, "目录里没有录到的响应");
+}
+
+fn wait_pt_event(client: &PtClient) -> PtEvent {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(ev) = client.try_recv() {
+            return ev;
+        }
+        assert!(Instant::now() < deadline, "等内核回包超时");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn pricing_result(ev: PtEvent) -> Result<PricingTable, FetchError> {
+    match ev {
+        PtEvent::Pricing { result, .. } => result,
+        other => panic!("意外的回包：{other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "需要在隔离环境里起真内核，设置 AS_PT_BASE_URL 与 AS_PT_TOKEN"]
+fn real_kernel_pricing_save_and_live_spend_quotas() {
+    let base = std::env::var("AS_PT_BASE_URL").expect("AS_PT_BASE_URL");
+    let token = std::env::var("AS_PT_TOKEN").ok();
+    let client = PtClient::new(&base, token);
+
+    client.request(1, PtRequest::PricingGet);
+    let table = pricing_result(wait_pt_event(&client)).expect("GET pricing");
+    assert!(table.extra.contains_key("seenModels"));
+
+    // 修复前的做法：GET 回来的整张表原样 POST → 内核 400「不认识的字段」
+    client.request(
+        2,
+        PtRequest::PricingPost {
+            body: serde_json::to_value(&table).unwrap(),
+        },
+    );
+    match pricing_result(wait_pt_event(&client)) {
+        Err(FetchError::Http { status, message }) => {
+            assert_eq!(status, 400);
+            assert!(message.contains("不认识的字段"), "{message}");
+        }
+        other => panic!("旧请求体应被拒：{other:?}"),
+    }
+
+    // 修复后：只发白名单字段 → 200，返回完整表
+    let mut d = PriceDraft::from_table(&table, false);
+    if !d.rows.iter().any(|r| r.model == "deepseek-chat") {
+        d.rows.push(PriceDraftRow {
+            group: "DeepSeek".into(),
+            model: "deepseek-chat".into(),
+            tags: "High".into(),
+            prices: ["0.27".into(), "1.1".into(), "0.07".into(), String::new()],
+            origin: None,
+        });
+    }
+    let body = d.to_table(&table).unwrap().to_post_body();
+    client.request(3, PtRequest::PricingPost { body });
+    let saved = pricing_result(wait_pt_event(&client)).expect("新请求体保存成功");
+    assert!(saved.models.iter().any(|m| m.model == "deepseek-chat"));
+    assert!(
+        saved.notes.is_empty(),
+        "空表引导提示没有被当成用户备注落盘：{:?}",
+        saved.notes
+    );
+
+    // 定价后：overview 有花费、热力图有 costUsd（启用「费用」页）、live 出现花费胶囊
+    client.request(4, PtRequest::Overview { range: "7d".into() });
+    let ov = match wait_pt_event(&client) {
+        PtEvent::Overview { result, .. } => result.expect("overview"),
+        other => panic!("{other:?}"),
+    };
+    let cost = ov.kpi("cost").unwrap();
+    assert!(cost.value.unwrap_or(0.0) > 0.0 && cost.priced.unwrap_or(0) > 0);
+    assert!(ov.heatmap.cells.iter().any(|c| c.cost_usd.is_some()));
+
+    client.request(
+        5,
+        PtRequest::Live {
+            session_id: Some("sess-fixture-a".into()),
+        },
+    );
+    let live = match wait_pt_event(&client) {
+        PtEvent::Live { result, .. } => result.expect("live"),
+        other => panic!("{other:?}"),
+    };
+    let groups = group_quotas(&live.quotas);
+    let spend = groups
+        .iter()
+        .find(|(g, _)| g == "花费")
+        .expect("有定价后出现花费一行");
+    assert_eq!(spend.1.len(), 2, "5h 与本周并排");
+    for q in &spend.1 {
+        assert!(quota_text(q).starts_with('$'), "{q:?}");
+        assert_eq!(quota_ratio(q), None);
+    }
+
+    client.request(
+        6,
+        PtRequest::Events(EventsQuery {
+            session_id: "sess-fixture-a".into(),
+            cache_drop: true,
+            limit: 50,
+            ..Default::default()
+        }),
+    );
+    let ev = match wait_pt_event(&client) {
+        PtEvent::Events { result, .. } => result.expect("events"),
+        other => panic!("{other:?}"),
+    };
+    assert!(!ev.items.is_empty() && ev.items.iter().all(|e| e.cache_drop));
+    assert!(ev.items.iter().all(|e| e.cost_usd.is_some()));
+
+    // 切口径的部分更新照常可用
+    client.request(
+        7,
+        PtRequest::PricingPost {
+            body: serde_json::json!({ "mode": "discount" }),
+        },
+    );
+    assert!(pricing_result(wait_pt_event(&client))
+        .unwrap()
+        .is_discount());
+    client.request(
+        8,
+        PtRequest::PricingPost {
+            body: serde_json::json!({ "mode": "standard" }),
+        },
+    );
+    assert!(!pricing_result(wait_pt_event(&client))
+        .unwrap()
+        .is_discount());
 }

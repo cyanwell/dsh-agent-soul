@@ -35,6 +35,15 @@ const TRAIL_MAX: usize = 12;
 /// 区块正文左右缩进：`.pt-ov-sec` 内边距 4 + `.pt-ov-body` 内边距 8。
 const BODY_INSET: f32 = 12.0;
 
+/// 用户没有手动固定 / 取消固定过时，窗口至少这么宽才默认固定侧栏。
+/// ★ 固定时侧栏连外边距占 332px：1360px 的窗口里对话中栏会被挤掉四分之一，所以窄窗默认收成 40px 细栏（悬停浮出）。
+pub const AUTO_PIN_MIN_WIDTH: f32 = 1500.0;
+
+/// 没有用户偏好时的默认固定状态（按窗口宽度自适应）。
+pub fn default_pinned(viewport_w: f32) -> bool {
+    viewport_w >= AUTO_PIN_MIN_WIDTH
+}
+
 /// 侧栏宽度：常规 320px；窗口 `<= 1120px` 时收到 `clamp(220px, 28vw, 320px)`。
 pub fn sidebar_width(viewport_w: f32) -> f32 {
     if viewport_w <= 1120.0 {
@@ -129,6 +138,16 @@ pub struct ProgressView {
     pub tool_calls: usize,
     pub elapsed_ms: Option<f64>,
     pub hint: Option<String>,
+    /// 待办进度（`task.progress`）：有待办才画 20 格点阵条与右侧百分比
+    pub dots: Option<DotsView>,
+}
+
+/// 20 格点阵进度条的显示内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DotsView {
+    pub ratio: f64,
+    pub state: DotBarState,
+    pub tooltip: String,
 }
 
 fn kind_label(kind: &str) -> &'static str {
@@ -200,6 +219,7 @@ pub fn build_progress_view(
             tool_calls: local.tool_count,
             elapsed_ms: None,
             hint,
+            dots: None,
         };
     };
 
@@ -226,54 +246,88 @@ pub fn build_progress_view(
         .as_ref()
         .map(|t| t.title.trim().to_string())
         .filter(|s| !s.is_empty());
+    // 内核给的报错摘要 / 待回答的问题
+    let task_detail = live
+        .task
+        .as_ref()
+        .and_then(|t| t.detail.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let headline = live
+        .task
+        .as_ref()
+        .and_then(|t| t.headline.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let title = match mode {
-        OrbMode::Complete => "已完成".to_string(),
-        OrbMode::Idle => "待命".to_string(),
-        OrbMode::Stopped => "已停止".to_string(),
-        OrbMode::Error => "执行异常".to_string(),
-        OrbMode::Solving => match since_s {
-            Some(s) => format!("正在思考 ({:.0}s)", s.floor()),
-            None => "正在思考".to_string(),
-        },
-        OrbMode::Searching => match &running_tool {
-            Some(n) => format!("正在检索：{n}"),
-            None => "正在检索".to_string(),
-        },
-        OrbMode::Working => match &running_tool {
-            Some(n) => format!("正在执行：{n}"),
-            None => "正在执行工具".to_string(),
-        },
-        OrbMode::Composing => "正在生成回复".to_string(),
-        OrbMode::Connecting => {
-            if running_subagents > 0 {
-                format!("子智能体运行中（{running_subagents} 个）")
-            } else {
-                "等待模型响应".to_string()
-            }
+    // ★ 新内核给了 `task.headline` 就用它（与网页侧栏同一份文案，如「正在执行：a 等 2 个」「正在停止」）；
+    //   思考 / 生成 / 等待模型这类长阶段在回合进行中再补上已持续的秒数。旧内核没有 headline 时本地推导。
+    let title = if let Some(h) = headline {
+        let timed = matches!(
+            mode,
+            OrbMode::Solving | OrbMode::Composing | OrbMode::Connecting
+        ) && live.turn_active();
+        match since_s {
+            Some(s) if timed => format!("{h} ({:.0}s)", s.floor()),
+            _ => h,
         }
-        OrbMode::Breathing => match &task_title {
-            Some(tt) => format!("等待操作确认：{tt}"),
-            None => "等待操作确认".to_string(),
-        },
+    } else {
+        match mode {
+            OrbMode::Complete => "已完成".to_string(),
+            OrbMode::Idle => "待命".to_string(),
+            OrbMode::Stopped => "已停止".to_string(),
+            OrbMode::Error => "执行异常".to_string(),
+            OrbMode::Solving => match since_s {
+                Some(s) => format!("正在思考 ({:.0}s)", s.floor()),
+                None => "正在思考".to_string(),
+            },
+            OrbMode::Searching => match &running_tool {
+                Some(n) => format!("正在检索：{n}"),
+                None => "正在检索".to_string(),
+            },
+            OrbMode::Working => match &running_tool {
+                Some(n) => format!("正在执行：{n}"),
+                None => "正在执行工具".to_string(),
+            },
+            OrbMode::Composing => "正在生成回复".to_string(),
+            OrbMode::Connecting => {
+                if running_subagents > 0 {
+                    format!("子智能体运行中（{running_subagents} 个）")
+                } else {
+                    "等待模型响应".to_string()
+                }
+            }
+            OrbMode::Breathing => match &task_title {
+                Some(tt) => format!("等待操作确认：{tt}"),
+                None => "等待操作确认".to_string(),
+            },
+        }
     };
     let sub = match mode {
-        OrbMode::Breathing => Some("需要你确认后继续".to_string()),
-        OrbMode::Error => live
-            .timeline
-            .iter()
-            .rev()
-            .find(|t| is_error_status(&t.status) || t.kind.eq_ignore_ascii_case("error"))
-            .map(|t| {
-                if t.detail.trim().is_empty() {
-                    t.name.clone()
-                } else {
-                    t.detail.clone()
-                }
+        // 等待用户：优先显示内核给的问题原文
+        OrbMode::Breathing => task_detail
+            .clone()
+            .or_else(|| Some("需要你确认后继续".to_string())),
+        OrbMode::Error => task_detail
+            .clone()
+            .or_else(|| {
+                live.timeline
+                    .iter()
+                    .rev()
+                    .find(|t| is_error_status(&t.status) || t.kind.eq_ignore_ascii_case("error"))
+                    .map(|t| {
+                        if t.detail.trim().is_empty() {
+                            t.name.clone()
+                        } else {
+                            t.detail.clone()
+                        }
+                    })
+                    .filter(|s| !s.trim().is_empty())
             })
-            .filter(|s| !s.trim().is_empty())
             .or(task_title.clone()),
-        _ => task_title.clone(),
+        _ => task_detail.clone().or(task_title.clone()),
     };
 
     let total = live.timeline.len();
@@ -320,14 +374,29 @@ pub fn build_progress_view(
         })
         .collect();
 
+    // 时间线最多 50 条：内核给了 toolCalls 就用它，否则数时间线里的工具步骤
     let tool_calls = live
-        .timeline
-        .iter()
-        .filter(|t| t.kind.eq_ignore_ascii_case("tool"))
-        .count();
+        .task
+        .as_ref()
+        .and_then(|t| t.tool_calls)
+        .map(|n| n.min(usize::MAX as u64) as usize)
+        .unwrap_or_else(|| {
+            live.timeline
+                .iter()
+                .filter(|t| t.kind.eq_ignore_ascii_case("tool"))
+                .count()
+        });
     let elapsed_ms = live.task.as_ref().and_then(|task| {
         let base = task.elapsed_ms.filter(|e| e.is_finite() && *e >= 0.0);
-        if is_running_status(&task.status) {
+        // 没有任何回合（status = idle、startedAt = null、elapsedMs = 0）时不显示「用时 0:00」
+        if task.started_at.filter(|s| *s > 0.0).is_none() && base.unwrap_or(0.0) <= 0.0 {
+            return None;
+        }
+        // 只有回合真在跑才按数据年龄外推；等待用户回答（waiting）时回合已结束，用时不再增长
+        let running = live.active.unwrap_or_else(|| {
+            is_running_status(&task.status) && !task.status.trim().eq_ignore_ascii_case("waiting")
+        });
+        if running {
             match base {
                 Some(e) => Some(e + live_age_ms.max(0.0)),
                 None => task
@@ -340,11 +409,40 @@ pub fn build_progress_view(
         }
     });
 
+    let progress = live
+        .task
+        .as_ref()
+        .and_then(|t| t.progress.as_ref())
+        .and_then(|p| p.ratio().map(|r| (p, r)));
+    let dots = progress.map(|(p, ratio)| DotsView {
+        ratio,
+        state: match mode {
+            OrbMode::Error => DotBarState::Error,
+            OrbMode::Breathing => DotBarState::Warning,
+            _ => DotBarState::Running,
+        },
+        tooltip: match p
+            .current
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cur) => format!("待办 {} / {} · 正在：{cur}", p.done, p.total),
+            None => format!("待办 {} / {}", p.done, p.total),
+        },
+    });
+
+    // 徽章：有待办给「完成/总数」，否则给步数（旧内核没有 steps 时退回时间线条数）
+    let count = match (progress, live.task.as_ref().and_then(|t| t.steps)) {
+        (Some((p, _)), _) => format!("{}/{}", p.done, p.total),
+        (None, Some(steps)) => steps.to_string(),
+        (None, None) => total.to_string(),
+    };
     let (badge, badge_tone) = match mode {
         OrbMode::Breathing => ("等待确认".to_string(), BadgeTone::Warning),
         OrbMode::Error => ("错误".to_string(), BadgeTone::Critical),
-        m if m.is_animated() => (total.to_string(), BadgeTone::Active),
-        _ => (total.to_string(), BadgeTone::Default),
+        m if m.is_animated() => (count, BadgeTone::Active),
+        _ => (count, BadgeTone::Default),
     };
 
     ProgressView {
@@ -359,18 +457,22 @@ pub fn build_progress_view(
         tool_calls,
         elapsed_ms,
         hint: None,
+        dots,
     }
 }
 
-/// 额度按 `label` 分组成行（同名的 5h / 周 等窗口并排成胶囊），保持首次出现的顺序。
+/// 额度按 `group`（缺失时按 `label`、再缺按 `key`）分组成行，同组的 5h / 周 等窗口并排成胶囊，保持首次出现的顺序。
+///
+/// ★ 内核的花费两项 `label` 分别是「近 5 小时花费」「本周花费」，`group` 都是「花费」；
+///   按 `label` 分组会拆成两行、各挂一颗胶囊，失去设计稿「同一行并排对齐」的意义。
 pub fn group_quotas(quotas: &[QuotaItem]) -> Vec<(String, Vec<&QuotaItem>)> {
     let mut out: Vec<(String, Vec<&QuotaItem>)> = Vec::new();
     for q in quotas {
-        let name = if q.label.trim().is_empty() {
-            q.key.trim().to_string()
-        } else {
-            q.label.trim().to_string()
-        };
+        let name = [q.group.trim(), q.label.trim(), q.key.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_string();
         match out.iter_mut().find(|(n, _)| *n == name) {
             Some((_, items)) => items.push(q),
             None => out.push((name, vec![q])),
@@ -379,14 +481,45 @@ pub fn group_quotas(quotas: &[QuotaItem]) -> Vec<(String, Vec<&QuotaItem>)> {
     out
 }
 
-/// 额度胶囊的比例：优先 `pct`，否则 `used / limit`。
+/// 额度胶囊底条的填充比例：约定里 `pct` 就是「胶囊底条的填充比例」（docs 5.4 节）。
+/// 新内核给了 `display` 却把 `pct` 置空（花费类），表示「没有比例可画」，此时不拿 `used / limit` 去猜；
+/// 只有旧形状（既没有 `pct` 也没有 `display`）才退回 `used / limit`。
 pub fn quota_ratio(q: &QuotaItem) -> Option<f64> {
     if let Some(p) = q.pct.filter(|p| p.is_finite()) {
         return Some(super::format::normalize_ratio(p).clamp(0.0, 1.0));
     }
+    if q.display.is_some() {
+        return None;
+    }
     match (q.used, q.limit) {
         (Some(u), Some(l)) if l > 0.0 => Some((u / l).clamp(0.0, 1.0)),
         _ => None,
+    }
+}
+
+/// 胶囊右侧的文字：优先内核给的 `display`（如 `42%`、`$1.23`、`120K`），否则按比例显示整数百分比。
+pub fn quota_text(q: &QuotaItem) -> String {
+    match q
+        .display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(d) => d.to_string(),
+        None => quota_ratio(q).map(pct0).unwrap_or_else(|| "--".to_string()),
+    }
+}
+
+/// 胶囊左侧的窗口词：内核给了 `window`（5h / 周）就用它；上下文、缓存两项没有窗口，按 key 补「占用」「命中」。
+pub fn quota_window(q: &QuotaItem) -> String {
+    let w = q.window.trim();
+    if !w.is_empty() {
+        return w.to_string();
+    }
+    match q.key.trim() {
+        "context" => "占用".to_string(),
+        "cache" => "命中".to_string(),
+        _ => String::new(),
     }
 }
 
@@ -395,14 +528,21 @@ pub fn quota_ratio(q: &QuotaItem) -> Option<f64> {
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// 侧栏动作：大部分在 Powertools 内部消化，切换工作台的交给主程序。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarAction {
     OpenDashboard(DashTab),
+    /// 点「缓存」额度：打开请求事件，只看该会话的缓存骤降（`sessionId` + `cacheDrop=1`）
+    OpenCacheDrops(Option<String>),
+    /// 「更多」菜单：用系统浏览器打开内核的 /powertools 完整页
+    OpenFullPage,
     OpenPlugins,
 }
 
 pub struct OverviewSidebar {
+    /// 本帧实际是否固定：`pinned_pref` 有值时取它，否则按窗口宽度取默认（见 [`default_pinned`]）
     pub pinned: bool,
+    /// 用户手动选择过的固定状态；只有它会写进偏好文件
+    pub pinned_pref: Option<bool>,
     pub open_subagents: bool,
     pub open_background: bool,
     pub open_progress: bool,
@@ -426,7 +566,8 @@ pub struct OverviewSidebar {
 impl Default for OverviewSidebar {
     fn default() -> Self {
         Self {
-            pinned: true,
+            pinned: false,
+            pinned_pref: None,
             open_subagents: false,
             open_background: false,
             open_progress: true,
@@ -462,6 +603,12 @@ impl OverviewSidebar {
         &self.orb
     }
 
+    /// 测试用：当前在途 live 请求的序号。
+    #[cfg(test)]
+    pub fn live_seq_for_test(&self) -> u64 {
+        self.live_seq
+    }
+
     /// 接收 live 回包（过期序号直接丢弃）。回合进行中（本地流式或内核报告运行中）切到 1 秒快轮询。
     pub fn accept_live(&mut self, seq: u64, result: Result<LiveResponse, FetchError>, now: f64) {
         if seq != self.live_seq {
@@ -470,7 +617,8 @@ impl OverviewSidebar {
         match result {
             Ok(live) => {
                 let fast = self.last_streaming || live.turn_active();
-                self.poll.on_success(now, fast);
+                self.poll
+                    .on_success_after(now, live.poll_interval_secs(fast));
                 self.live = Some(live);
                 self.live_error = None;
                 self.live_at = now;
@@ -525,11 +673,21 @@ impl OverviewSidebar {
         self.poll.wait_secs(now)
     }
 
+    /// 用户手动固定 / 取消固定：记成偏好，此后不再随窗口宽度自动切换。
     fn set_pinned(&mut self, pinned: bool) {
-        if self.pinned != pinned {
-            self.pinned = pinned;
+        self.pinned = pinned;
+        if self.pinned_pref != Some(pinned) {
+            self.pinned_pref = Some(pinned);
             self.prefs_dirty = true;
         }
+    }
+
+    /// 本帧的固定状态：用户选过就听用户的，否则按窗口宽度自适应。
+    pub fn resolve_pinned(&mut self, viewport_w: f32) -> bool {
+        self.pinned = self
+            .pinned_pref
+            .unwrap_or_else(|| default_pinned(viewport_w));
+        self.pinned
     }
 
     fn set_all_sections(&mut self, open: bool) {
@@ -572,6 +730,8 @@ impl OverviewSidebar {
         let now = ctx.input(|i| i.time);
         let now_ms = wall_ms();
         let local = LocalTurn::from_chat(chat);
+        let viewport_w = ctx.screen_rect().width();
+        self.resolve_pinned(viewport_w);
 
         if let Some(wait) = self.tick_poll(
             client,
@@ -621,7 +781,6 @@ impl OverviewSidebar {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
-        let viewport_w = ctx.screen_rect().width();
         let card_w = sidebar_width(viewport_w);
         let panel_bg = crate::theme::active_palette().bg_void;
         let mut action = None;
@@ -812,7 +971,9 @@ impl OverviewSidebar {
                 self.subagents_section(ui, t);
                 self.background_section(ui, t);
                 self.progress_section(ui, t, view, now);
-                self.quota_section(ui, t);
+                if let Some(a) = self.quota_section(ui, t) {
+                    action = Some(a);
+                }
                 ui.add_space(4.0);
             });
 
@@ -910,8 +1071,9 @@ impl OverviewSidebar {
                                 && self.open_background
                                 && self.open_progress
                                 && self.open_quota;
-                            let items: [(&str, u8); 3] = [
+                            let items: [(&str, u8); 4] = [
                                 ("打开 Powertools 仪表盘", 0),
+                                ("在浏览器打开完整页", 3),
                                 (
                                     if all_open {
                                         "全部收起"
@@ -953,6 +1115,7 @@ impl OverviewSidebar {
                                             ))
                                         }
                                         1 => self.set_all_sections(!all_open),
+                                        3 => action = Some(SidebarAction::OpenFullPage),
                                         _ => {
                                             let next = !self.pinned;
                                             self.set_pinned(next);
@@ -1054,7 +1217,7 @@ impl OverviewSidebar {
                 );
             }
             if resp.clicked() {
-                action = Some(*act);
+                action = Some(act.clone());
             }
         }
         action
@@ -1395,7 +1558,22 @@ impl OverviewSidebar {
         orb_resp.on_hover_text(format!("任务进度 · {}", view.mode.label_zh()));
 
         let text_left = orb_rect.right() + 10.0;
-        let text_w = (head.right() - inset - text_left).max(20.0);
+        // `.pt-progress-pct`：有待办进度时标题行右端显示百分比（11.5px / 500 / muted）
+        let pct_w = match &view.dots {
+            Some(d) => {
+                let r = paint_tabular(
+                    p,
+                    pos2(head.right() - inset, head.center().y),
+                    Align2::RIGHT_CENTER,
+                    &pct0(d.ratio),
+                    11.5,
+                    t.muted_foreground,
+                );
+                r.width() + 10.0
+            }
+            None => 0.0,
+        };
+        let text_w = (head.right() - inset - pct_w - text_left).max(20.0);
         let title_col = if view.title_warn {
             t.warning
         } else {
@@ -1413,6 +1591,29 @@ impl OverviewSidebar {
         y += title_h + 1.0;
         if let Some(g) = sub_g {
             p.galley(pos2(text_left, y), g, t.muted_foreground);
+        }
+        if let Some(sub) = view.sub.as_deref() {
+            // 副标题可能是被截断的问题原文或报错摘要：悬停看全文
+            let sub_rect = Rect::from_min_max(pos2(text_left, head.top()), head.max);
+            ui.interact(
+                sub_rect,
+                Id::new("pt_overview_progress_sub"),
+                Sense::hover(),
+            )
+            .on_hover_text(format!("{}\n{sub}", view.title));
+        }
+
+        // 20 格点阵进度条（仅有待办进度时显示）：`.pt-progress-top` 内 7px 间距
+        if let Some(d) = &view.dots {
+            ui.add_space(7.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 13.0), Sense::hover());
+            let bar = Rect::from_min_max(
+                pos2(r.left() + inset, r.top()),
+                pos2(r.right() - inset, r.bottom()),
+            );
+            paint_dot_progress(ui.painter(), t, bar, d.ratio as f32, d.state);
+            ui.interact(bar, Id::new("pt_overview_dots"), Sense::hover())
+                .on_hover_text(d.tooltip.as_str());
         }
 
         if let Some(hint) = &view.hint {
@@ -1567,12 +1768,13 @@ impl OverviewSidebar {
         }
     }
 
-    fn quota_section(&mut self, ui: &mut Ui, t: &OnyxTokens) {
+    fn quota_section(&mut self, ui: &mut Ui, t: &OnyxTokens) -> Option<SidebarAction> {
         let quotas: Vec<QuotaItem> = self
             .live
             .as_ref()
             .map(|l| l.quotas.clone())
             .unwrap_or_default();
+        let session = self.live.as_ref().and_then(|l| l.session_id.clone());
         let groups = group_quotas(&quotas);
         let worst = quotas
             .iter()
@@ -1600,14 +1802,15 @@ impl OverviewSidebar {
             self.prefs_dirty = true;
         }
         if !self.open_quota {
-            return;
+            return None;
         }
         ui.add_space(2.0);
         if groups.is_empty() {
             Self::empty_row(ui, t, "暂无额度数据");
             ui.add_space(4.0);
-            return;
+            return None;
         }
+        let mut action = None;
         let w = ui.available_width();
         for (gi, (name, items)) in groups.iter().enumerate() {
             let (outer, _) = ui.allocate_exact_size(vec2(w, 33.0), Sense::hover());
@@ -1615,7 +1818,23 @@ impl OverviewSidebar {
                 pos2(outer.left() + 4.0, outer.top() + 1.0),
                 pos2(outer.right() - 4.0, outer.bottom() - 1.0),
             );
-            let resp = ui.interact(r, Id::new(("pt_overview_quota", gi)), Sense::hover());
+            // 「缓存」一行可点：下钻到该会话的缓存骤降请求
+            let drill = items.iter().any(|q| q.key.trim() == "cache");
+            let resp = ui.interact(
+                r,
+                Id::new(("pt_overview_quota", gi)),
+                if drill {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            if drill && resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if drill && resp.clicked() {
+                action = Some(SidebarAction::OpenCacheDrops(session.clone()));
+            }
             let p = ui.painter();
             if resp.hovered() {
                 p.rect_filled(r, CornerRadius::same(8), alpha(t.secondary, 0.8));
@@ -1645,9 +1864,13 @@ impl OverviewSidebar {
                 }
                 tip.push_str(&quota_tooltip(name, q));
             }
+            if drill {
+                tip.push_str("\n点击查看本会话的缓存骤降请求");
+            }
             resp.on_hover_text(tip);
         }
         ui.add_space(4.0);
+        action
     }
 }
 
@@ -1668,21 +1891,51 @@ fn status_zh(status: &str) -> &'static str {
     }
 }
 
-fn quota_tooltip(name: &str, q: &QuotaItem) -> String {
-    let win = if q.window.trim().is_empty() {
-        String::new()
+/// 胶囊悬停说明：「近 5 小时花费：$1.23 · 另有 3 次请求未定价」「上下文：42%（55,000 / 131,072 token · deepseek-chat）」。
+pub fn quota_tooltip(name: &str, q: &QuotaItem) -> String {
+    let label = if q.label.trim().is_empty() {
+        let win = q.window.trim();
+        if win.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}（{win}）")
+        }
     } else {
-        format!("（{}）", q.window.trim())
+        q.label.trim().to_string()
     };
-    let ratio = quota_ratio(q).map(pct0).unwrap_or_else(|| "--".to_string());
-    match (q.used, q.limit) {
-        (Some(u), Some(l)) if l > 0.0 => format!(
-            "{name}{win}：{ratio}（{} / {}）",
-            super::format::trim_decimals(u, 2),
-            super::format::trim_decimals(l, 2)
-        ),
-        _ => format!("{name}{win}：{ratio}"),
+    let mut s = format!("{label}：{}", quota_text(q));
+    if q.key.trim() == "context" {
+        if let Some(u) = q.used {
+            let model = q
+                .model
+                .as_deref()
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default();
+            match q.limit.filter(|l| *l > 0.0) {
+                Some(l) => s.push_str(&format!(
+                    "（{} / {} token{model}）",
+                    super::format::trim_decimals(u, 0),
+                    super::format::trim_decimals(l, 0)
+                )),
+                None => s.push_str(&format!(
+                    "（{} token{model} · 上下文窗口未知）",
+                    super::format::trim_decimals(u, 0)
+                )),
+            }
+        }
+    } else if q.display.is_none() {
+        if let (Some(u), Some(l)) = (q.used, q.limit.filter(|l| *l > 0.0)) {
+            s.push_str(&format!(
+                "（{} / {}）",
+                super::format::trim_decimals(u, 2),
+                super::format::trim_decimals(l, 2)
+            ));
+        }
     }
+    if let Some(n) = q.unpriced.filter(|n| *n > 0) {
+        s.push_str(&format!(" · 另有 {n} 次请求未定价"));
+    }
+    s
 }
 
 /// 72×21 额度微胶囊：左弱右强 + 贴底 2px 进度条（`<10%` critical / `<25%` warning）。
@@ -1695,7 +1948,12 @@ fn paint_quota_pill(p: &egui::Painter, t: &OnyxTokens, rect: Rect, q: &QuotaItem
         QuotaTone::Critical => (t.error_text(), t.error),
     };
     p.rect_filled(rect, CornerRadius::same(6), t.quota_pill());
-    let win = q.window.trim();
+    let win = quota_window(q);
+    let win_w = if win.is_empty() {
+        0.0
+    } else {
+        super::widgets::text_width(p, &win, sans(10.5)) + 4.0
+    };
     if !win.is_empty() {
         let wr = Rect::from_min_max(
             pos2(rect.left() + 6.0, rect.top()),
@@ -1705,18 +1963,29 @@ fn paint_quota_pill(p: &egui::Painter, t: &OnyxTokens, rect: Rect, q: &QuotaItem
             p,
             wr,
             Align2::LEFT_CENTER,
-            win,
+            &win,
             sans(10.5),
             t.muted_foreground,
         );
     }
-    let text = ratio.map(pct0).unwrap_or_else(|| "--".to_string());
+    // 金额类文字可能比百分比长（如 `$1234.56`）：放不下时逐级缩小字号，保证不压到窗口词
+    let text = quota_text(q);
+    let room = (rect.width() - 12.0 - win_w).max(12.0);
+    let tab_w = |size: f32| {
+        p.layout_job(super::widgets::tabular_job(&text, size, fg))
+            .size()
+            .x
+    };
+    let mut size = 11.0_f32;
+    while size > 8.5 && tab_w(size) > room {
+        size -= 0.5;
+    }
     paint_tabular(
         p,
         pos2(rect.right() - 6.0, rect.center().y),
         Align2::RIGHT_CENTER,
         &text,
-        11.0,
+        size,
         fg,
     );
     if let Some(r) = ratio {

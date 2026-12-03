@@ -13,8 +13,8 @@ use super::format::{
     secs, tok_per_sec, unit_price, usd, usd_opt, CacheTone, HEAT_AXIS_TICKS, HEAT_COLS, HEAT_ROWS,
 };
 use super::models::{
-    is_error_status, DistItem, EventsResponse, HealthRow, KpiItem, OverviewResponse, PriceModel,
-    PriceSet, PricingTable, RequestEvent,
+    is_error_status, DistItem, EventsResponse, HealthRow, HeatCell, KpiItem, OverviewResponse,
+    PriceModel, PriceSet, PricingTable, RequestEvent,
 };
 use super::widgets::{
     card_frame, clamp_galley, empty_state, muted_line, number_field, onyx_select, paint_tabular,
@@ -270,6 +270,20 @@ pub fn donut_segments(values: &[f64]) -> Vec<DonutSeg> {
     out
 }
 
+/// 区间内全部模型的成功 / 错误数：优先 `requests` KPI 的附加字段 `ok` / `error`；
+/// 旧内核没有时才把健康轨各桶加总（健康轨只含请求数前 8 的模型，会漏算）。
+pub fn kpi_ok_error(data: &OverviewResponse) -> (u64, u64) {
+    if let Some(k) = data.kpi("requests") {
+        if let (Some(ok), Some(err)) = (k.ok, k.error) {
+            return (ok, err);
+        }
+    }
+    data.health.iter().fold((0u64, 0u64), |(a, b), r| {
+        let (o, e) = r.totals();
+        (a.saturating_add(o), b.saturating_add(e))
+    })
+}
+
 /// 价格输入：空串 = 未定价；可带 `$` 前缀；必须是非负有限数。
 pub fn parse_price(raw: &str) -> Result<Option<f64>, ()> {
     let s = raw.trim().trim_start_matches('$').trim();
@@ -313,6 +327,9 @@ pub fn bucket_tone(state: &str, ok: u64, error: u64) -> BucketTone {
     }
 }
 
+/// 结果下拉里「缓存骤降」项的取值（不下发给内核的 status，而是换成 `cacheDrop=1`）。
+const STATUS_CACHE_DROP: &str = "cacheDrop";
+
 fn source_label(s: &str) -> String {
     match s.trim().to_ascii_lowercase().as_str() {
         "harness" => "Harness".to_string(),
@@ -330,6 +347,69 @@ fn wall_ms() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 弹出完整页：用系统默认浏览器打开内核的 /powertools
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 完整页地址：`http://<内核回环地址>/powertools#<页签>`。
+///
+/// ★ 令牌不进 URL：`/powertools` 由内核同源注入令牌（docs 7 节），URL 里带令牌会进浏览器历史与同步。
+/// ★ 地址再过一遍 `validate_target_url`：只放行本机回环 http，杜绝凭据、空白与控制字符被拼进去。
+pub fn full_page_url(base_url: &str, tab: DashTab) -> Option<String> {
+    let base = crate::config::validate_target_url(base_url).ok()?;
+    Some(format!("{base}/powertools#{}", tab.as_str()))
+}
+
+/// 打开网址的实现（测试里替换成桩，绝不真的拉起浏览器）。
+pub type UrlOpener = fn(&str) -> Result<(), String>;
+
+/// 用系统默认浏览器打开网址。Windows 走 `ShellExecuteW`（windows-sys 已启用 `Win32_UI_Shell`），不经命令行拼接。
+#[cfg(all(windows, not(test)))]
+pub fn system_open_url(url: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (op, file) = (wide("open"), wide(url));
+    // SAFETY: 两个以 NUL 结尾的 UTF-16 缓冲在调用期间存活；其余指针参数按文档传空。
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    // 文档约定：返回值大于 32 表示成功，否则是错误码
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "系统没有可用的默认浏览器（ShellExecute 错误码 {code}）"
+        ))
+    }
+}
+
+#[cfg(all(not(windows), not(test)))]
+pub fn system_open_url(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 单元测试与无头渲染：一律报「打不开」，走应用内兜底，不碰真实浏览器。
+#[cfg(test)]
+pub fn system_open_url(_url: &str) -> Result<(), String> {
+    Err("测试环境不打开浏览器".to_string())
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -469,6 +549,7 @@ enum Intent {
     FetchPricing,
     PostPricing(Value),
     SwitchTab(DashTab),
+    OpenFullPage,
 }
 
 pub struct Dashboard {
@@ -476,6 +557,12 @@ pub struct Dashboard {
     pub tab: DashTab,
     pub maximized: bool,
     pub prefs_dirty: bool,
+    /// 打开浏览器的实现（测试替换成桩）
+    pub opener: UrlOpener,
+    /// 后台打开浏览器的结果（`ShellExecuteW` 可能慢，不在界面线程上等）
+    open_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    /// 页面级提示（文字、是否成功、到期时间）
+    page_notice: Option<(String, bool, f64)>,
     pos: Option<Pos2>,
     indicator: TabIndicator,
     spin_until: f64,
@@ -489,6 +576,10 @@ pub struct Dashboard {
     pub ev_model: String,
     pub ev_source: String,
     pub ev_status: String,
+    /// 附加筛选：只看某个会话（由侧栏「缓存」额度下钻带入，可在筛选栏清除）
+    pub ev_session: String,
+    /// 附加筛选：只看缓存骤降
+    pub ev_cache_drop: bool,
     /// 每一页使用的 `before` 游标（第 1 页为 `None`）
     ev_cursors: Vec<Option<String>>,
     pub events: Fetchable<EventsResponse>,
@@ -509,6 +600,9 @@ impl Default for Dashboard {
             tab: DashTab::Overview,
             maximized: false,
             prefs_dirty: false,
+            opener: system_open_url,
+            open_rx: None,
+            page_notice: None,
             pos: None,
             indicator: TabIndicator::default(),
             spin_until: 0.0,
@@ -522,6 +616,8 @@ impl Default for Dashboard {
             ev_model: String::new(),
             ev_source: String::new(),
             ev_status: "all".to_string(),
+            ev_session: String::new(),
+            ev_cache_drop: false,
             ev_cursors: vec![None],
             events: Fetchable::default(),
             known_models: Vec::new(),
@@ -549,14 +645,105 @@ impl Dashboard {
         self.ev_cursors.len()
     }
 
-    fn events_query(&self) -> EventsQuery {
+    /// 打开「请求事件」并只看某个会话的缓存骤降（侧栏「缓存」额度告警时的下钻）。
+    pub fn open_cache_drops(&mut self, session_id: Option<&str>) {
+        self.open_tab(DashTab::Requests);
+        self.ev_session = session_id.map(str::trim).unwrap_or_default().to_string();
+        self.ev_cache_drop = true;
+        self.intents.push(Intent::FetchEvents { reset: true });
+    }
+
+    pub(crate) fn events_query(&self) -> EventsQuery {
         EventsQuery {
             q: self.ev_query_sent.clone(),
             model: self.ev_model.clone(),
             status: self.ev_status.clone(),
             source: self.ev_source.clone(),
+            session_id: self.ev_session.clone(),
+            cache_drop: self.ev_cache_drop,
             limit: 50,
             before: self.ev_cursors.last().cloned().flatten(),
+        }
+    }
+
+    /// 弹出完整页：先试系统浏览器（后台线程，不卡界面）；地址不合法或打不开时退回应用内最大化。
+    fn open_full_page(&mut self, base_url: &str, ctx: &egui::Context, now: f64) {
+        if self.open_rx.is_some() {
+            return;
+        }
+        let Some(url) = full_page_url(base_url, self.tab) else {
+            self.fallback_maximize("内核地址不是本机回环地址", now);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = self.opener;
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("as-powertools-open".to_string())
+            .spawn(move || {
+                let _ = tx.send(opener(&url));
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.open_rx = Some(rx),
+            Err(e) => self.fallback_maximize(&e.to_string(), now),
+        }
+    }
+
+    /// 请求「在浏览器打开完整页」（与顶栏按钮相同，本帧末尾执行）。
+    #[allow(dead_code)]
+    pub fn request_full_page(&mut self) {
+        self.intents.push(Intent::OpenFullPage);
+    }
+
+    /// 当前的页面级提示（测试与无头渲染检查用）。
+    #[allow(dead_code)]
+    pub fn page_notice_text(&self) -> Option<&str> {
+        self.page_notice.as_ref().map(|(s, _, _)| s.as_str())
+    }
+
+    /// 是否还在等后台打开浏览器的结果。
+    #[allow(dead_code)]
+    pub fn opening_full_page(&self) -> bool {
+        self.open_rx.is_some()
+    }
+
+    /// 从侧栏「更多」菜单直接在浏览器打开完整页（仪表盘浮窗可以是关着的）。
+    pub fn open_full_page_now(&mut self, base_url: &str, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        self.open_full_page(base_url, ctx, now);
+    }
+
+    fn fallback_maximize(&mut self, reason: &str, now: f64) {
+        // 浏览器打不开时退回应用内：浮窗即使关着也打开并铺满
+        self.open = true;
+        self.maximized = true;
+        self.page_notice = Some((
+            format!("没能用浏览器打开完整页（{reason}），已在应用内展开"),
+            false,
+            now + 6.0,
+        ));
+    }
+
+    /// 收取后台打开浏览器的结果。
+    fn poll_open_result(&mut self, now: f64) {
+        let Some(rx) = &self.open_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.open_rx = None;
+                self.page_notice = Some(("已在浏览器打开完整页".to_string(), true, now + 3.0));
+            }
+            Ok(Err(e)) => {
+                self.open_rx = None;
+                self.fallback_maximize(&e, now);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.open_rx = None;
+                self.fallback_maximize("打开浏览器的线程意外退出", now);
+            }
         }
     }
 
@@ -675,10 +862,11 @@ impl Dashboard {
         client.request(*seq, PtRequest::PricingPost { body });
     }
 
-    fn run_intents(&mut self, client: &PtClient, seq: &mut u64, now: f64) {
+    fn run_intents(&mut self, ctx: &egui::Context, client: &PtClient, seq: &mut u64, now: f64) {
         let intents = std::mem::take(&mut self.intents);
         for it in intents {
             match it {
+                Intent::OpenFullPage => self.open_full_page(client.base_url(), ctx, now),
                 Intent::FetchOverview => self.fetch_overview(client, seq),
                 Intent::FetchEvents { reset } => {
                     if reset {
@@ -774,6 +962,9 @@ impl Dashboard {
     // ═════════════════════════════════════════════════════════════════════
 
     pub fn show(&mut self, ctx: &egui::Context, client: &PtClient, seq: &mut u64) {
+        if self.open_rx.is_some() {
+            self.poll_open_result(ctx.input(|i| i.time));
+        }
         if !self.open {
             return;
         }
@@ -852,6 +1043,17 @@ impl Dashboard {
                                 let content_w = (size.x - 32.0).max(200.0);
                                 ui.set_width(content_w);
                                 ui.spacing_mut().item_spacing = vec2(8.0, 14.0);
+                                if let Some((msg, ok, _)) = self.page_notice.clone() {
+                                    if ok {
+                                        ui.label(
+                                            egui::RichText::new(msg)
+                                                .font(sans(12.0))
+                                                .color(t.success_text()),
+                                        );
+                                    } else {
+                                        error_banner(ui, t, &msg);
+                                    }
+                                }
                                 match self.tab {
                                     DashTab::Overview => self.overview_tab(ui, t, content_w),
                                     DashTab::Requests => self.events_tab(ui, t, content_w, now),
@@ -874,20 +1076,25 @@ impl Dashboard {
             // 切页签等动作在本帧末尾才生效，补一帧让滑块指示器开始动画
             ctx.request_repaint();
         }
-        self.run_intents(client, seq, now);
+        self.run_intents(ctx, client, seq, now);
         if self.ev_query_changed_at.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        if self.current_loading() || now < self.spin_until || self.indicator.animating(now) {
+        if self.indicator.animating(now) {
             ctx.request_repaint();
+        } else if self.current_loading() || now < self.spin_until {
+            // 刷新图标转圈 30fps 足够，等回包期间不必满帧重绘
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
-        if let Some((_, _, until)) = &self.price_notice {
-            if now >= *until {
-                self.price_notice = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                    (*until - now).max(0.05),
-                ));
+        for notice in [&mut self.price_notice, &mut self.page_notice] {
+            if let Some((_, _, until)) = notice {
+                if now >= *until {
+                    *notice = None;
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        (*until - now).max(0.05),
+                    ));
+                }
             }
         }
     }
@@ -994,11 +1201,12 @@ impl Dashboard {
             }
         }
 
-        // 右：刷新 / 完整页 / 关闭
+        // 右：刷新 / 应用内最大化 / 浏览器打开完整页 / 关闭
         let mut closed = false;
         let right = rect.right() - 14.0;
         let close_rect = Rect::from_center_size(pos2(right - 14.0, cy), vec2(28.0, 28.0));
-        let max_rect = close_rect.translate(vec2(-31.0, 0.0));
+        let page_rect = close_rect.translate(vec2(-31.0, 0.0));
+        let max_rect = page_rect.translate(vec2(-31.0, 0.0));
         let refresh_rect = max_rect.translate(vec2(-31.0, 0.0));
         let spin = if self.current_loading() || now < self.spin_until {
             ((now * 360.0 / 0.65) % 360.0) as f32
@@ -1014,10 +1222,29 @@ impl Dashboard {
         let (icon, tip) = if self.maximized {
             (OnyxIcon::Restore, "还原为浮窗")
         } else {
-            (OnyxIcon::External, "展开为完整页")
+            (OnyxIcon::Maximize, "在应用内铺满窗口")
         };
         if tool_button(&mut child, t, icon, 14.0, 0.0, tip).clicked() {
             self.maximized = !self.maximized;
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(page_rect));
+        let opening = self.open_rx.is_some();
+        if tool_button(
+            &mut child,
+            t,
+            OnyxIcon::External,
+            14.0,
+            0.0,
+            if opening {
+                "正在打开浏览器..."
+            } else {
+                "在浏览器打开完整页"
+            },
+        )
+        .clicked()
+            && !opening
+        {
+            self.intents.push(Intent::OpenFullPage);
         }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(close_rect));
         if tool_button(&mut child, t, OnyxIcon::Close, 14.0, 0.0, "关闭（Esc）").clicked() {
@@ -1143,14 +1370,11 @@ impl Dashboard {
         let total_h = card_h * rows as f32 + gap * (rows as f32 - 1.0);
         let (area, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
 
-        let (ok_sum, err_sum) = data.health.iter().fold((0u64, 0u64), |(a, b), r| {
-            let (o, e) = r.totals();
-            (a + o, b + e)
-        });
         let req = data.kpi("requests");
         let tok = data.kpi("tokens");
         let cost = data.kpi("cost");
         let req_n = req.and_then(|k| k.value).unwrap_or(0.0);
+        let (ok_sum, err_sum) = kpi_ok_error(data);
 
         for i in 0..3 {
             let (c, r) = if single { (0, i) } else { (i, 0) };
@@ -1169,29 +1393,46 @@ impl Dashboard {
                     }];
                     if self.kpi_card(ui, t, rect, "请求次数", OnyxIcon::Requests, req, &lines) {
                         self.ev_status = "error".to_string();
+                        // 骤降只出现在成功请求上，和「错误」同时勾选必然为空
+                        self.ev_cache_drop = false;
                         self.intents.push(Intent::SwitchTab(DashTab::Requests));
                         self.intents.push(Intent::FetchEvents { reset: true });
                     }
                 }
                 1 => {
-                    let lines = match data.cache_hit_ratio {
-                        Some(r) => vec![KpiLine::Cache(r)],
-                        None => vec![KpiLine::Text("缓存命中率暂无数据".to_string())],
-                    };
+                    let mut lines = Vec::new();
+                    if let Some((i, o)) = tok.and_then(|k| k.input.zip(k.output)) {
+                        lines.push(KpiLine::Text(format!(
+                            "{} 输入 / {} 输出",
+                            compact_count(i as f64),
+                            compact_count(o as f64)
+                        )));
+                    }
+                    lines.push(match data.cache_hit_ratio {
+                        Some(r) => KpiLine::Cache(r, tok.and_then(|k| k.cache_read)),
+                        None => KpiLine::Text("缓存命中率暂无数据".to_string()),
+                    });
                     self.kpi_card(ui, t, rect, "累计 Token", OnyxIcon::Tokens, tok, &lines);
                 }
                 _ => {
                     let mut lines = Vec::new();
                     match cost.and_then(|k| k.value) {
                         Some(v) if req_n > 0.0 => {
-                            let unpriced = cost.and_then(|k| k.unpriced).unwrap_or(0) as f64;
-                            let priced = (req_n - unpriced).max(0.0);
-                            let avg = if priced > 0.0 { v / priced } else { 0.0 };
+                            // ★ 内核口径：priced / unpriced 只数「有用量」的请求（报错没用量的不算），
+                            //   不能拿总请求数减 unpriced；新内核直接给 priced 与 avgUsd。
+                            let unpriced = cost.and_then(|k| k.unpriced).unwrap_or(0);
+                            let priced = cost
+                                .and_then(|k| k.priced)
+                                .unwrap_or_else(|| (req_n as u64).saturating_sub(unpriced));
+                            let avg = cost.and_then(|k| k.avg_usd).unwrap_or(if priced > 0 {
+                                v / priced as f64
+                            } else {
+                                0.0
+                            });
                             lines.push(KpiLine::Text(format!("单次均价 {}", usd(avg))));
-                            if unpriced > 0.0 {
+                            if unpriced > 0 {
                                 lines.push(KpiLine::Text(format!(
-                                    "已定价 {} / {} 次请求",
-                                    priced as u64, req_n as u64
+                                    "已定价 {priced} 次 · 未定价 {unpriced} 次"
                                 )));
                             }
                         }
@@ -1341,7 +1582,7 @@ impl Dashboard {
                         }
                     }
                 }
-                KpiLine::Cache(r) => {
+                KpiLine::Cache(r, read) => {
                     let tone = cache_tone(Some(*r), false);
                     let r0 = paint_tabular(
                         &p,
@@ -1357,7 +1598,7 @@ impl Dashboard {
                         CacheTone::Drop => t.error_text(),
                         CacheTone::Neutral => t.foreground,
                     };
-                    paint_tabular(
+                    let r1 = paint_tabular(
                         &p,
                         pos2(r0.right() + 4.0, line_rect.center().y),
                         Align2::LEFT_CENTER,
@@ -1365,6 +1606,16 @@ impl Dashboard {
                         12.0,
                         col,
                     );
+                    if let Some(n) = read {
+                        paint_tabular(
+                            &p,
+                            pos2(r1.right() + 4.0, line_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &format!("({})", compact_count(*n as f64)),
+                            12.0,
+                            t.muted_foreground,
+                        );
+                    }
                 }
                 KpiLine::Text(s) => {
                     paint_tabular(
@@ -1474,10 +1725,7 @@ impl Dashboard {
     }
 
     fn health_card(&mut self, ui: &mut Ui, t: &OnyxTokens, data: &OverviewResponse, w: f32) {
-        let (ok_sum, err_sum) = data.health.iter().fold((0u64, 0u64), |(a, b), r| {
-            let (o, e) = r.totals();
-            (a + o, b + e)
-        });
+        let (ok_sum, err_sum) = kpi_ok_error(data);
         let overall = if ok_sum + err_sum > 0 {
             format!("{} 成功", pct0(ok_sum as f64 / (ok_sum + err_sum) as f64))
         } else {
@@ -1641,28 +1889,57 @@ impl Dashboard {
                 self.ev_source = v;
                 filters_changed = true;
             }
+            // ★ 「缓存骤降」并进结果下拉：骤降只会出现在成功的请求上（docs 3.2），
+            //   选它 = status 不限 + cacheDrop=1，不必再占一个控件位。
             let statuses: Vec<(String, String)> = [
                 ("all", "全部结果"),
                 ("ok", "成功"),
                 ("error", "错误"),
                 ("aborted", "中止"),
+                (STATUS_CACHE_DROP, "缓存骤降"),
             ]
             .iter()
             .map(|(v, l)| (v.to_string(), l.to_string()))
             .collect();
-            if let Some(v) = onyx_select(
-                ui,
-                "pt_ev_status",
-                t,
-                &self.ev_status,
-                &statuses,
-                120.0,
-                120.0,
-            ) {
-                self.ev_status = v;
+            let current = if self.ev_cache_drop {
+                STATUS_CACHE_DROP
+            } else {
+                self.ev_status.as_str()
+            };
+            if let Some(v) = onyx_select(ui, "pt_ev_status", t, current, &statuses, 120.0, 120.0) {
+                if v == STATUS_CACHE_DROP {
+                    self.ev_cache_drop = true;
+                    self.ev_status = "all".to_string();
+                } else {
+                    self.ev_cache_drop = false;
+                    self.ev_status = v;
+                }
                 filters_changed = true;
             }
         });
+        if !self.ev_session.is_empty() {
+            // 会话筛选（由侧栏下钻带入）：显示并允许清除
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                let label = format!("只看会话 {}", self.ev_session);
+                let (r, _) = ui.allocate_exact_size(
+                    vec2((w - 90.0).clamp(120.0, 520.0), 30.0),
+                    Sense::hover(),
+                );
+                text_in(
+                    ui.painter(),
+                    r,
+                    Align2::LEFT_CENTER,
+                    &label,
+                    sans(12.0),
+                    t.muted_foreground,
+                );
+                if secondary_button(ui, t, "清除", true).clicked() {
+                    self.ev_session.clear();
+                    filters_changed = true;
+                }
+            });
+        }
         if filters_changed {
             self.ev_query_sent = self.ev_query.trim().to_string();
             self.ev_query_changed_at = None;
@@ -1827,8 +2104,8 @@ impl Dashboard {
                 if let (Some(d), Some(tb)) = (&self.draft, &table) {
                     match d.to_table(tb) {
                         Ok(full) => {
-                            let body = serde_json::to_value(&full).unwrap_or_else(|_| json!({}));
-                            self.intents.push(Intent::PostPricing(body));
+                            // ★ 不能把 GET 回来的整张表原样 POST：内核拒收 source / updatedAt / seenModels 等字段
+                            self.intents.push(Intent::PostPricing(full.to_post_body()));
                         }
                         Err(e) => {
                             self.price_notice = Some((e, false, now + 5.0));
@@ -1925,8 +2202,12 @@ enum StateFor {
 
 /// KPI 卡明细行。
 enum KpiLine {
-    Counts { ok: u64, err: u64 },
-    Cache(f64),
+    Counts {
+        ok: u64,
+        err: u64,
+    },
+    /// 缓存命中率与缓存读取 Token 数（新内核给 `cacheRead`）
+    Cache(f64, Option<u64>),
     Text(String),
     Link(String),
 }
@@ -2006,6 +2287,35 @@ fn paint_spark(p: &egui::Painter, t: &OnyxTokens, rect: Rect, series: &[f64]) {
     p.add(Shape::line(pts, Stroke::new(1.5_f32, t.primary)));
 }
 
+/// 热力图每格的档位（0 = 空格，1..=4 四档主色），按所选指标相对本图最大值分档。
+///
+/// ★ 内核的 `level` 是按请求数分档的：只在「请求」指标下、且请求数全为 0（旧内核只给 level）时拿来兜底。
+///   Token / 费用指标全为 0 时就该是一片空格，不能借请求数的档位冒充用量；
+///   费用指标下未定价的日子（`costUsd` 为 null）也画成空格，悬停说明里再标「未定价」。
+pub fn heat_levels(slots: &[Option<&HeatCell>], metric: HeatMetric) -> Vec<u8> {
+    let value_of = |c: &HeatCell| -> f64 {
+        match metric {
+            HeatMetric::Tokens => c.tokens as f64,
+            HeatMetric::Requests => c.requests as f64,
+            HeatMetric::Cost => c.cost_usd.unwrap_or(0.0),
+        }
+    };
+    let max = slots
+        .iter()
+        .flatten()
+        .map(|c| value_of(c))
+        .fold(0.0_f64, f64::max);
+    let use_kernel_level = metric == HeatMetric::Requests && max <= 0.0;
+    slots
+        .iter()
+        .map(|slot| match slot {
+            Some(c) if use_kernel_level => c.level.unwrap_or(0).min(4) as u8,
+            Some(c) => heat_level(value_of(c), max),
+            None => 0,
+        })
+        .collect()
+}
+
 /// 371 格热力图（7 行 × 53 列，按列填充）+ 底部 5 等分时间轴。
 fn paint_heatmap(
     ui: &mut Ui,
@@ -2020,23 +2330,11 @@ fn paint_heatmap(
     let (rect, resp) = ui.allocate_exact_size(vec2(grid_w, grid_h + 22.0), Sense::hover());
     let grid = Rect::from_min_size(rect.min, vec2(grid_w, grid_h));
     let slots = heat_skeleton(&data.heatmap.cells);
-    let value_of = |c: &super::models::HeatCell| -> f64 {
-        match metric {
-            HeatMetric::Tokens => c.tokens as f64,
-            HeatMetric::Requests => c.requests as f64,
-            HeatMetric::Cost => c.cost_usd.unwrap_or(0.0),
-        }
-    };
-    let max = slots
-        .iter()
-        .flatten()
-        .map(|c| value_of(c))
-        .fold(0.0_f64, f64::max);
-    let use_kernel_level = max <= 0.0;
+    let levels = heat_levels(&slots, metric);
     let p = ui.painter();
     let hover = resp.hover_pos();
     let mut hovered: Option<usize> = None;
-    for (i, slot) in slots.iter().enumerate() {
+    for (i, &level) in levels.iter().enumerate() {
         let (col, row) = super::format::heat_cell_grid_pos(i);
         let mut r = Rect::from_min_size(
             pos2(
@@ -2045,11 +2343,6 @@ fn paint_heatmap(
             ),
             vec2(cell, cell),
         );
-        let level = match slot {
-            Some(c) if use_kernel_level => c.level.unwrap_or(0).min(4) as u8,
-            Some(c) => heat_level(value_of(c), max),
-            None => 0,
-        };
         if hover
             .map(|h| r.expand(gap * 0.5).contains(h))
             .unwrap_or(false)
@@ -2089,6 +2382,8 @@ fn paint_heatmap(
                 );
                 if let Some(cost) = c.cost_usd {
                     s.push_str(&format!(" · {}", usd(cost)));
+                } else if metric == HeatMetric::Cost && c.requests > 0 {
+                    s.push_str(" · 未定价");
                 }
                 s
             }

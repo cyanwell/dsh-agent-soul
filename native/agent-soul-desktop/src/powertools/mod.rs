@@ -64,8 +64,18 @@ pub(crate) const POWERTOOLS_UI_LABELS: &[&str] = &[
     "需要你确认后继续",
     "内核未提供 /api/powertools/live，以下为本地对话状态",
     "刷新数据",
-    "展开为完整页",
+    "在浏览器打开完整页",
+    "正在打开浏览器...",
+    "已在浏览器打开完整页",
+    "在应用内铺满窗口",
     "还原为浮窗",
+    "缓存骤降",
+    "只看会话",
+    "清除",
+    "点击查看本会话的缓存骤降请求",
+    "上下文窗口未知",
+    "占用",
+    "命中",
     "关闭（Esc）",
     "最近 24 小时",
     "最近 7 天",
@@ -205,6 +215,15 @@ impl PowertoolsUi {
                 self.dashboard.open_tab(tab);
                 None
             }
+            Some(SidebarAction::OpenCacheDrops(session)) => {
+                self.dashboard.open_cache_drops(session.as_deref());
+                None
+            }
+            Some(SidebarAction::OpenFullPage) => {
+                self.dashboard
+                    .open_full_page_now(self.client.base_url(), ctx);
+                None
+            }
             Some(SidebarAction::OpenPlugins) => Some(PowertoolsNav::Plugins),
             None => None,
         };
@@ -222,8 +241,8 @@ impl PowertoolsUi {
     // ── 偏好持久化 ─────────────────────────────────────────────────────────
     fn prefs_value(&self) -> serde_json::Value {
         let s = &self.sidebar;
-        serde_json::json!({
-            "sidebarPinned": s.pinned,
+        // ★ 只有用户手动固定 / 取消固定过才写 sidebarPinned；否则省略，下次启动继续按窗口宽度自适应。
+        let mut v = serde_json::json!({
             "sections": {
                 "subagents": s.open_subagents,
                 "background": s.open_background,
@@ -237,12 +256,17 @@ impl PowertoolsUi {
                 HeatMetric::Requests => "requests",
                 HeatMetric::Cost => "cost",
             },
-        })
+        });
+        if let (Some(p), Some(obj)) = (s.pinned_pref, v.as_object_mut()) {
+            obj.insert("sidebarPinned".to_string(), serde_json::Value::Bool(p));
+        }
+        v
     }
 
     pub(crate) fn apply_prefs(&mut self, v: &serde_json::Value) {
         let b = |key: &str| v.get(key).and_then(|x| x.as_bool());
         if let Some(p) = b("sidebarPinned") {
+            self.sidebar.pinned_pref = Some(p);
             self.sidebar.pinned = p;
         }
         if let Some(sec) = v.get("sections") {
