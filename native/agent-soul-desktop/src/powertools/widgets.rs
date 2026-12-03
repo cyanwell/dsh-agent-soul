@@ -177,9 +177,17 @@ pub fn icon_button_at(
             opacity(alpha(t.foreground, 0.08), hov),
         );
     }
-    let base = if active { t.foreground } else { t.muted_foreground };
+    let base = if active {
+        t.foreground
+    } else {
+        t.muted_foreground
+    };
     let col = mix(t.foreground, base, hov);
-    let op = if active { 0.85 + 0.15 * hov } else { 0.55 + 0.45 * hov };
+    let op = if active {
+        0.85 + 0.15 * hov
+    } else {
+        0.55 + 0.45 * hov
+    };
     paint_onyx_icon(
         p,
         rect.center(),
@@ -215,7 +223,11 @@ pub fn tool_button(
     }
     let p = ui.painter();
     if hov > 0.01 {
-        p.rect_filled(rect, CornerRadius::same(7), opacity(alpha(t.secondary, 0.75), hov));
+        p.rect_filled(
+            rect,
+            CornerRadius::same(7),
+            opacity(alpha(t.secondary, 0.75), hov),
+        );
     }
     paint_onyx_icon(
         p,
@@ -234,7 +246,11 @@ pub fn tool_button(
 pub fn secondary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool) -> Response {
     let font = sans(12.0);
     let w = text_width(ui.painter(), label, font.clone()) + 22.0;
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 30.0), sense);
     let hov = if enabled {
         ui.ctx()
@@ -272,7 +288,11 @@ pub fn secondary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool)
 pub fn primary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool) -> Response {
     let font = sans(12.0);
     let w = text_width(ui.painter(), label, font.clone()) + 24.0;
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 30.0), sense);
     let hov = if enabled {
         ui.ctx()
@@ -323,14 +343,22 @@ pub fn paint_tag(
     style: TagStyle,
     height: f32,
 ) -> Rect {
-    let font = sans(if style == TagStyle::Danger { 10.0 } else { 11.0 });
+    let font = sans(if style == TagStyle::Danger {
+        10.0
+    } else {
+        11.0
+    });
     let tw = text_width(painter, text, font.clone());
     let pad = if style == TagStyle::Promo { 6.0 } else { 5.0 };
     let rect = Rect::from_min_size(at, vec2((tw + pad * 2.0).ceil(), height));
     let cr = CornerRadius::same(4);
     let (fill, stroke, fg) = match style {
         TagStyle::Outline => (Color32::TRANSPARENT, Some(t.border), t.muted_foreground),
-        TagStyle::Primary => (alpha(t.primary, 0.16), None, mix(t.primary, t.foreground, 0.8)),
+        TagStyle::Primary => (
+            alpha(t.primary, 0.16),
+            None,
+            mix(t.primary, t.foreground, 0.8),
+        ),
         TagStyle::Promo => (
             alpha(t.warning, 0.14),
             Some(alpha(t.warning, 0.34)),
@@ -429,7 +457,10 @@ pub fn segmented(
     let mut x = rect.left() + 2.0;
     let mut clicked = None;
     for (i, label) in labels.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(widths[i], rect.height() - 4.0));
+        let r = Rect::from_min_size(
+            pos2(x, rect.top() + 2.0),
+            vec2(widths[i], rect.height() - 4.0),
+        );
         x += widths[i] + 2.0;
         let resp = ui.interact(r, Id::new(("pt_segmented", id_salt, i)), Sense::click());
         let active = i == selected;
@@ -475,7 +506,8 @@ pub fn onyx_select(
         .find(|(v, _)| v == selected_value)
         .map(|(_, l)| l.as_str())
         .unwrap_or(selected_value);
-    let w = (text_width(ui.painter(), current, font.clone()) + 10.0 + 30.0).clamp(min_w, max_w.max(min_w));
+    let w = (text_width(ui.painter(), current, font.clone()) + 10.0 + 30.0)
+        .clamp(min_w, max_w.max(min_w));
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 34.0), Sense::click());
     let open = ui.memory(|m| m.is_popup_open(popup_id));
     let hov = ui
@@ -497,7 +529,14 @@ pub fn onyx_select(
             pos2(rect.left() + 10.0, rect.top()),
             pos2(rect.right() - 26.0, rect.bottom()),
         );
-        text_in(p, text_rect, Align2::LEFT_CENTER, current, font.clone(), t.foreground);
+        text_in(
+            p,
+            text_rect,
+            Align2::LEFT_CENTER,
+            current,
+            font.clone(),
+            t.foreground,
+        );
         paint_onyx_icon(
             p,
             pos2(rect.right() - 13.0, rect.center().y),
@@ -557,7 +596,11 @@ pub fn onyx_select(
                                         Align2::LEFT_CENTER,
                                         label,
                                         sans(12.5),
-                                        if sel { t.foreground } else { t.secondary_foreground },
+                                        if sel {
+                                            t.foreground
+                                        } else {
+                                            t.secondary_foreground
+                                        },
                                     );
                                     if sel {
                                         paint_onyx_icon(
@@ -750,9 +793,22 @@ pub fn empty_state(
                 let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
                 ui.painter()
                     .rect_filled(r, CornerRadius::same(10), t.icon_box());
-                paint_onyx_icon(ui.painter(), r.center(), 18.0, icon, t.primary, 1.9, 0.0, false);
+                paint_onyx_icon(
+                    ui.painter(),
+                    r.center(),
+                    18.0,
+                    icon,
+                    t.primary,
+                    1.9,
+                    0.0,
+                    false,
+                );
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(title).font(sans(13.5)).color(t.foreground));
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(sans(13.5))
+                        .color(t.foreground),
+                );
                 if !detail.is_empty() {
                     ui.add_space(2.0);
                     ui.label(

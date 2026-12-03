@@ -62,7 +62,9 @@ pub mod lenient {
         Ok(match Value::deserialize(d)? {
             Value::Bool(b) => b,
             Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
-            Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+            Value::String(s) => {
+                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+            }
             _ => false,
         })
     }
@@ -70,7 +72,10 @@ pub mod lenient {
     /// 数值数组：非数字元素按 0 处理，保持下标（sparkline 的时间桶位置）不错位。
     pub fn vec_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
         Ok(match Value::deserialize(d)? {
-            Value::Array(items) => items.iter().map(|v| value_to_f64(v).unwrap_or(0.0)).collect(),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| value_to_f64(v).unwrap_or(0.0))
+                .collect(),
             _ => Vec::new(),
         })
     }

@@ -626,7 +626,8 @@ impl Dashboard {
                     self.price_notice = Some((msg.to_string(), true, now + 3.0));
                 }
                 Err(e) => {
-                    self.price_notice = Some((format!("保存失败：{}", e.summary()), false, now + 6.0));
+                    self.price_notice =
+                        Some((format!("保存失败：{}", e.summary()), false, now + 6.0));
                     // 保存失败不覆盖当前表、不进错误页；标记过期，下一帧从内核重新拉取，撤销本地乐观改动
                     self.pricing.loading = false;
                     self.pricing.fetched_at = None;
@@ -728,7 +729,8 @@ impl Dashboard {
     fn auto_fetch(&mut self, client: &PtClient, seq: &mut u64, now: f64) {
         match self.tab {
             DashTab::Overview => {
-                let range_changed = self.overview_range != Some(self.range) && !self.overview.loading;
+                let range_changed =
+                    self.overview_range != Some(self.range) && !self.overview.loading;
                 if range_changed || self.overview.wants_auto_fetch(now, 60.0) {
                     self.fetch_overview(client, seq);
                 }
@@ -783,7 +785,10 @@ impl Dashboard {
 
         let screen = ctx.screen_rect();
         let (pos, size) = if self.maximized {
-            (screen.min + vec2(12.0, 12.0), screen.size() - vec2(24.0, 24.0))
+            (
+                screen.min + vec2(12.0, 12.0),
+                screen.size() - vec2(24.0, 24.0),
+            )
         } else {
             let w = (screen.width() - 24.0).min(940.0).max(320.0);
             let h = (screen.height() * 0.76)
@@ -880,7 +885,9 @@ impl Dashboard {
             if now >= *until {
                 self.price_notice = None;
             } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64((*until - now).max(0.05)));
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    (*until - now).max(0.05),
+                ));
             }
         }
     }
@@ -902,7 +909,11 @@ impl Dashboard {
             },
             t.head_bg(),
         );
-        p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, t.border));
+        p.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.border),
+        );
 
         // 左：品牌
         let cy = rect.center().y;
@@ -943,7 +954,10 @@ impl Dashboard {
         let mut tab_rects = Vec::with_capacity(widths.len());
         let mut x = track.left() + 3.0;
         for wv in &widths {
-            tab_rects.push(Rect::from_min_size(pos2(x, track.top() + 3.0), vec2(*wv, tab_h)));
+            tab_rects.push(Rect::from_min_size(
+                pos2(x, track.top() + 3.0),
+                vec2(*wv, tab_h),
+            ));
             x += wv + 2.0;
         }
         let active = self.tab.index();
@@ -968,7 +982,13 @@ impl Dashboard {
             } else {
                 t.muted_foreground
             };
-            p.text(tab_rects[i].center(), Align2::CENTER_CENTER, tab.label_zh(), font.clone(), col);
+            p.text(
+                tab_rects[i].center(),
+                Align2::CENTER_CENTER,
+                tab.label_zh(),
+                font.clone(),
+                col,
+            );
             if resp.clicked() && i != active {
                 self.intents.push(Intent::SwitchTab(*tab));
             }
@@ -1064,7 +1084,11 @@ impl Dashboard {
             return;
         };
         if let Some(err) = &self.overview.error {
-            error_banner(ui, t, &format!("刷新失败，显示的是上次数据：{}", err.summary()));
+            error_banner(
+                ui,
+                t,
+                &format!("刷新失败，显示的是上次数据：{}", err.summary()),
+            );
         }
 
         self.kpi_row(ui, t, &data, w);
@@ -1172,7 +1196,9 @@ impl Dashboard {
                             }
                         }
                         Some(_) => lines.push(KpiLine::Text("单次均价 --".to_string())),
-                        None => lines.push(KpiLine::Link("尚未定价，去「价格」页填写单价".to_string())),
+                        None => {
+                            lines.push(KpiLine::Link("尚未定价，去「价格」页填写单价".to_string()))
+                        }
                     }
                     if self.kpi_card(ui, t, rect, "费用", OnyxIcon::Receipt, cost, &lines) {
                         self.intents.push(Intent::SwitchTab(DashTab::Pricing));
@@ -1207,9 +1233,19 @@ impl Dashboard {
             pos2(rect.right() - 16.0, rect.bottom() - 15.0),
         );
         // 顶行：指标名（含环比）+ 图标盒
-        let icon_box = Rect::from_min_size(pos2(inner.right() - 28.0, inner.top()), vec2(28.0, 28.0));
+        let icon_box =
+            Rect::from_min_size(pos2(inner.right() - 28.0, inner.top()), vec2(28.0, 28.0));
         p.rect_filled(icon_box, CornerRadius::same(8), t.icon_box());
-        paint_onyx_icon(&p, icon_box.center(), 15.0, icon, t.primary, 1.9, 0.0, false);
+        paint_onyx_icon(
+            &p,
+            icon_box.center(),
+            15.0,
+            icon,
+            t.primary,
+            1.9,
+            0.0,
+            false,
+        );
         let label_text = match kpi.and_then(|k| k.delta_pct) {
             Some(d) => format!("{label} · 较上期 {}", delta_pct(d)),
             None => label.to_string(),
@@ -1218,11 +1254,19 @@ impl Dashboard {
             pos2(inner.left(), inner.top()),
             pos2(icon_box.left() - 8.0, icon_box.bottom()),
         );
-        let g = ui
-            .painter()
-            .layout_job(super::widgets::tabular_job(&label_text, 12.0, t.muted_foreground));
+        let g = ui.painter().layout_job(super::widgets::tabular_job(
+            &label_text,
+            12.0,
+            t.muted_foreground,
+        ));
         let lg = if g.size().x > label_rect.width() {
-            trunc_galley(&p, &label_text, sans(12.0), t.muted_foreground, label_rect.width())
+            trunc_galley(
+                &p,
+                &label_text,
+                sans(12.0),
+                t.muted_foreground,
+                label_rect.width(),
+            )
         } else {
             g
         };
@@ -1282,7 +1326,10 @@ impl Dashboard {
                         t.error_text(),
                     );
                     if *err > 0 {
-                        let hit = Rect::from_min_max(pos2(c2.x - 4.0, line_rect.top()), pos2(r2.right(), line_rect.bottom()));
+                        let hit = Rect::from_min_max(
+                            pos2(c2.x - 4.0, line_rect.top()),
+                            pos2(r2.right(), line_rect.bottom()),
+                        );
                         let resp = ui
                             .interact(hit, Id::new(("pt_kpi_err", li)), Sense::click())
                             .on_hover_text("查看错误请求");
@@ -1472,7 +1519,10 @@ impl Dashboard {
             let inner_w = w - 2.0 - 32.0;
             for (ri, row) in data.health.iter().take(8).enumerate() {
                 let (r, _) = ui.allocate_exact_size(vec2(w - 2.0, 26.0), Sense::hover());
-                let rr = Rect::from_min_max(pos2(r.left() + 16.0, r.top()), pos2(r.left() + 16.0 + inner_w, r.bottom()));
+                let rr = Rect::from_min_max(
+                    pos2(r.left() + 16.0, r.top()),
+                    pos2(r.left() + 16.0 + inner_w, r.bottom()),
+                );
                 if let Some(model) = paint_health_row(ui, t, rr, row, ri, name_w, pct_w) {
                     drill = Some(model);
                 }
@@ -1552,13 +1602,22 @@ impl Dashboard {
             let selects_w = 150.0 + 130.0 + 120.0 + 8.0 * 3.0;
             let search_w = (w - selects_w).max(176.0);
             let before = self.ev_query.clone();
-            search_box(ui, "pt_ev_search", t, &mut self.ev_query, "搜索事件（模型、错误、会话）", search_w);
+            search_box(
+                ui,
+                "pt_ev_search",
+                t,
+                &mut self.ev_query,
+                "搜索事件（模型、错误、会话）",
+                search_w,
+            );
             if self.ev_query != before {
                 self.ev_query_changed_at = Some(now);
             }
             let mut models: Vec<(String, String)> = vec![(String::new(), "全部模型".to_string())];
             models.extend(self.known_models.iter().map(|m| (m.clone(), m.clone())));
-            if let Some(v) = onyx_select(ui, "pt_ev_model", t, &self.ev_model, &models, 150.0, 150.0) {
+            if let Some(v) =
+                onyx_select(ui, "pt_ev_model", t, &self.ev_model, &models, 150.0, 150.0)
+            {
                 self.ev_model = v;
                 filters_changed = true;
             }
@@ -1570,7 +1629,15 @@ impl Dashboard {
                 }
             }
             sources.extend(src_list.iter().map(|s| (s.clone(), source_label(s))));
-            if let Some(v) = onyx_select(ui, "pt_ev_source", t, &self.ev_source, &sources, 130.0, 130.0) {
+            if let Some(v) = onyx_select(
+                ui,
+                "pt_ev_source",
+                t,
+                &self.ev_source,
+                &sources,
+                130.0,
+                130.0,
+            ) {
                 self.ev_source = v;
                 filters_changed = true;
             }
@@ -1583,7 +1650,15 @@ impl Dashboard {
             .iter()
             .map(|(v, l)| (v.to_string(), l.to_string()))
             .collect();
-            if let Some(v) = onyx_select(ui, "pt_ev_status", t, &self.ev_status, &statuses, 120.0, 120.0) {
+            if let Some(v) = onyx_select(
+                ui,
+                "pt_ev_status",
+                t,
+                &self.ev_status,
+                &statuses,
+                120.0,
+                120.0,
+            ) {
                 self.ev_status = v;
                 filters_changed = true;
             }
@@ -1599,7 +1674,11 @@ impl Dashboard {
             return;
         };
         if let Some(err) = &self.events.error {
-            error_banner(ui, t, &format!("刷新失败，显示的是上次数据：{}", err.summary()));
+            error_banner(
+                ui,
+                t,
+                &format!("刷新失败，显示的是上次数据：{}", err.summary()),
+            );
         }
 
         let off = local_offset_minutes();
@@ -1682,7 +1761,11 @@ impl Dashboard {
         self.pricing_toolbar(&mut bar, t, table.as_ref(), discount, now);
 
         if let Some((msg, ok, _)) = &self.price_notice {
-            let col = if *ok { t.success_text() } else { t.error_text() };
+            let col = if *ok {
+                t.success_text()
+            } else {
+                t.error_text()
+            };
             ui.label(egui::RichText::new(msg).font(sans(12.0)).color(col));
         }
 
@@ -1703,7 +1786,8 @@ impl Dashboard {
         now: f64,
     ) {
         if self.draft.is_none() {
-            if table.is_some() && secondary_button(ui, t, "编辑", !self.pricing.loading).clicked() {
+            if table.is_some() && secondary_button(ui, t, "编辑", !self.pricing.loading).clicked()
+            {
                 if let Some(tb) = &table {
                     self.draft = Some(PriceDraft::from_table(tb, discount));
                 }
@@ -1728,12 +1812,17 @@ impl Dashboard {
                     let mut local = (*tb).clone();
                     local.mode = mode.to_string();
                     self.pricing.data = Some(local);
-                    self.intents.push(Intent::PostPricing(json!({ "mode": mode })));
+                    self.intents
+                        .push(Intent::PostPricing(json!({ "mode": mode })));
                 }
             }
         } else {
             let valid = self.draft.as_ref().map(|d| d.is_valid()).unwrap_or(false);
-            let save_label = if self.price_saving { "正在保存..." } else { "保存" };
+            let save_label = if self.price_saving {
+                "正在保存..."
+            } else {
+                "保存"
+            };
             if primary_button(ui, t, save_label, valid && !self.price_saving).clicked() {
                 if let (Some(d), Some(tb)) = (&self.draft, &table) {
                     match d.to_table(tb) {
@@ -1765,14 +1854,29 @@ impl Dashboard {
     }
 
     /// 价格页正文：错误横幅、编辑表或只读表、空表引导与表尾说明。
-    fn pricing_body(&mut self, ui: &mut Ui, t: &OnyxTokens, table: PricingTable, discount: bool, w: f32) {
+    fn pricing_body(
+        &mut self,
+        ui: &mut Ui,
+        t: &OnyxTokens,
+        table: PricingTable,
+        discount: bool,
+        w: f32,
+    ) {
         if let Some(err) = &self.pricing.error {
-            error_banner(ui, t, &format!("刷新失败，显示的是上次数据：{}", err.summary()));
+            error_banner(
+                ui,
+                t,
+                &format!("刷新失败，显示的是上次数据：{}", err.summary()),
+            );
         }
 
         if let Some(mut draft) = self.draft.take() {
             if draft.discount {
-                muted_line(ui, t, "正在编辑「含 API 优惠」口径：只填写有优惠的单价，留空表示沿用标准价。");
+                muted_line(
+                    ui,
+                    t,
+                    "正在编辑「含 API 优惠」口径：只填写有优惠的单价，留空表示沿用标准价。",
+                );
             } else {
                 muted_line(ui, t, "正在编辑「正式标准价」：单价单位为每百万 Token 美元，留空表示未定价；请以服务商官方价格为准。");
             }
@@ -1839,7 +1943,11 @@ fn error_banner(ui: &mut Ui, t: &OnyxTokens, text: &str) {
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(text).font(sans(12.0)).color(t.error_text()));
+            ui.label(
+                egui::RichText::new(text)
+                    .font(sans(12.0))
+                    .color(t.error_text()),
+            );
         });
 }
 
@@ -1847,7 +1955,13 @@ fn error_banner(ui: &mut Ui, t: &OnyxTokens, text: &str) {
 fn paint_spark(p: &egui::Painter, t: &OnyxTokens, rect: Rect, series: &[f64]) {
     let vals: Vec<f32> = series
         .iter()
-        .map(|v| if v.is_finite() { v.max(0.0) as f32 } else { 0.0 })
+        .map(|v| {
+            if v.is_finite() {
+                v.max(0.0) as f32
+            } else {
+                0.0
+            }
+        })
         .collect();
     if vals.len() < 2 {
         p.hline(
@@ -1893,7 +2007,13 @@ fn paint_spark(p: &egui::Painter, t: &OnyxTokens, rect: Rect, series: &[f64]) {
 }
 
 /// 371 格热力图（7 行 × 53 列，按列填充）+ 底部 5 等分时间轴。
-fn paint_heatmap(ui: &mut Ui, t: &OnyxTokens, data: &OverviewResponse, metric: HeatMetric, grid_w: f32) {
+fn paint_heatmap(
+    ui: &mut Ui,
+    t: &OnyxTokens,
+    data: &OverviewResponse,
+    metric: HeatMetric,
+    grid_w: f32,
+) {
     let gap = 4.0;
     let cell = ((grid_w - gap * (HEAT_COLS as f32 - 1.0)) / HEAT_COLS as f32).max(7.0);
     let grid_h = cell * HEAT_ROWS as f32 + gap * (HEAT_ROWS as f32 - 1.0);
@@ -1930,7 +2050,10 @@ fn paint_heatmap(ui: &mut Ui, t: &OnyxTokens, data: &OverviewResponse, metric: H
             Some(c) => heat_level(value_of(c), max),
             None => 0,
         };
-        if hover.map(|h| r.expand(gap * 0.5).contains(h)).unwrap_or(false) {
+        if hover
+            .map(|h| r.expand(gap * 0.5).contains(h))
+            .unwrap_or(false)
+        {
             hovered = Some(i);
             r = r.expand(cell * 0.09);
         }
@@ -1988,8 +2111,19 @@ fn paint_health_row(
     let p = ui.painter().clone();
     let name_rect = Rect::from_min_size(rect.min, vec2(name_w, rect.height()));
     let name_resp = ui.interact(name_rect, Id::new(("pt_health_name", ri)), Sense::click());
-    let name_col = if name_resp.hovered() { t.foreground } else { t.secondary_foreground };
-    text_in(&p, name_rect, Align2::LEFT_CENTER, &row.model, sans(12.0), name_col);
+    let name_col = if name_resp.hovered() {
+        t.foreground
+    } else {
+        t.secondary_foreground
+    };
+    text_in(
+        &p,
+        name_rect,
+        Align2::LEFT_CENTER,
+        &row.model,
+        sans(12.0),
+        name_col,
+    );
     if name_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -2021,7 +2155,11 @@ fn paint_health_row(
             pos2(rail.left() + i as f32 * (cw + gap), rect.center().y - 8.0),
             vec2(cw, 16.0),
         );
-        let bucket = if i < pad { None } else { row.buckets.get(skip + i - pad) };
+        let bucket = if i < pad {
+            None
+        } else {
+            row.buckets.get(skip + i - pad)
+        };
         let tone = bucket
             .map(|b| bucket_tone(&b.state, b.ok, b.error))
             .unwrap_or(BucketTone::Empty);
@@ -2032,7 +2170,10 @@ fn paint_health_row(
             BucketTone::Empty => t.secondary,
         };
         p.rect_filled(r, CornerRadius::same(3), color);
-        if hover.map(|h| r.expand(gap * 0.5).contains(h)).unwrap_or(false) {
+        if hover
+            .map(|h| r.expand(gap * 0.5).contains(h))
+            .unwrap_or(false)
+        {
             let off = local_offset_minutes();
             tip = Some(match bucket {
                 Some(b) => format!(
@@ -2094,8 +2235,13 @@ fn dist_card(ui: &mut Ui, t: &OnyxTokens, card_w: f32, card: &DistCard<'_>) {
 
 /// 分布卡：128px 环图 + 图例（前 5 项 + 其他）。
 fn paint_distribution(ui: &mut Ui, t: &OnyxTokens, w: f32, card: &DistCard<'_>) {
-    let (items, total_text, unit, fmt, empty) =
-        (card.items, card.total_text.as_str(), card.unit, card.fmt, card.empty);
+    let (items, total_text, unit, fmt, empty) = (
+        card.items,
+        card.total_text.as_str(),
+        card.unit,
+        card.fmt,
+        card.empty,
+    );
     let mut sorted: Vec<(String, f64)> = items
         .iter()
         .filter(|(_, v)| v.is_finite() && *v > 0.0)
@@ -2109,7 +2255,10 @@ fn paint_distribution(ui: &mut Ui, t: &OnyxTokens, w: f32, card: &DistCard<'_>) 
     }
     let (area, resp) = ui.allocate_exact_size(vec2(w, 128.0 + 18.0), Sense::hover());
     let p = ui.painter();
-    let donut_rect = Rect::from_min_size(pos2(area.left() + 16.0, area.top() + 2.0), vec2(128.0, 128.0));
+    let donut_rect = Rect::from_min_size(
+        pos2(area.left() + 16.0, area.top() + 2.0),
+        vec2(128.0, 128.0),
+    );
     let c = donut_rect.center();
     let scale = 128.0 / 200.0;
     let radius = 78.0 * scale;
@@ -2117,7 +2266,13 @@ fn paint_distribution(ui: &mut Ui, t: &OnyxTokens, w: f32, card: &DistCard<'_>) 
     p.circle_stroke(c, radius, Stroke::new(stroke_w, t.donut_track()));
 
     if sorted.is_empty() {
-        p.text(c, Align2::CENTER_CENTER, "--", mono(16.0), t.muted_foreground);
+        p.text(
+            c,
+            Align2::CENTER_CENTER,
+            "--",
+            mono(16.0),
+            t.muted_foreground,
+        );
         p.text(
             pos2(donut_rect.right() + 16.0, c.y),
             Align2::LEFT_CENTER,
@@ -2144,7 +2299,11 @@ fn paint_distribution(ui: &mut Ui, t: &OnyxTokens, w: f32, card: &DistCard<'_>) 
         })
     });
     for (i, s) in segs.iter().enumerate() {
-        let col = if hovered_seg == Some(i) { t.chart[i % 5] } else { t.chart_soft(i) };
+        let col = if hovered_seg == Some(i) {
+            t.chart[i % 5]
+        } else {
+            t.chart_soft(i)
+        };
         let steps = ((s.sweep / TAU) * 96.0).ceil().max(2.0) as usize;
         let pts: Vec<Pos2> = (0..=steps)
             .map(|k| {
@@ -2154,8 +2313,21 @@ fn paint_distribution(ui: &mut Ui, t: &OnyxTokens, w: f32, card: &DistCard<'_>) 
             .collect();
         p.add(Shape::line(pts, Stroke::new(stroke_w, col)));
     }
-    paint_tabular(p, c + vec2(0.0, -6.0), Align2::CENTER_CENTER, total_text, 16.0, t.foreground);
-    p.text(c + vec2(0.0, 11.0), Align2::CENTER_CENTER, unit, sans(11.0), t.muted_foreground);
+    paint_tabular(
+        p,
+        c + vec2(0.0, -6.0),
+        Align2::CENTER_CENTER,
+        total_text,
+        16.0,
+        t.foreground,
+    );
+    p.text(
+        c + vec2(0.0, 11.0),
+        Align2::CENTER_CENTER,
+        unit,
+        sans(11.0),
+        t.muted_foreground,
+    );
 
     // 图例
     let legend_left = donut_rect.right() + 16.0;
@@ -2173,8 +2345,19 @@ fn paint_distribution(ui: &mut Ui, t: &OnyxTokens, w: f32, card: &DistCard<'_>) 
             pos2(r.left() + 14.0, r.top()),
             pos2(r.right() - share_w - 10.0 - val_w - 10.0, r.bottom()),
         );
-        let name_col = if hovered_seg == Some(i) { t.foreground } else { t.secondary_foreground };
-        text_in(p, name_rect, Align2::LEFT_CENTER, name, sans(12.0), name_col);
+        let name_col = if hovered_seg == Some(i) {
+            t.foreground
+        } else {
+            t.secondary_foreground
+        };
+        text_in(
+            p,
+            name_rect,
+            Align2::LEFT_CENTER,
+            name,
+            sans(12.0),
+            name_col,
+        );
         paint_tabular(
             p,
             pos2(r.right() - share_w - 10.0, r.center().y),
@@ -2218,7 +2401,11 @@ pub fn events_column_widths(table_w: f32) -> [f32; 9] {
     let fixed: f32 = EV_COLS.iter().map(|c| c.1).sum();
     let mut out = [0.0; 9];
     for (i, c) in EV_COLS.iter().enumerate() {
-        out[i] = if c.1 > 0.0 { c.1 } else { (table_w - fixed).max(114.0) };
+        out[i] = if c.1 > 0.0 {
+            c.1
+        } else {
+            (table_w - fixed).max(114.0)
+        };
     }
     out
 }
@@ -2226,7 +2413,11 @@ pub fn events_column_widths(table_w: f32) -> [f32; 9] {
 fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table_w: f32, off: i32) {
     let widths = events_column_widths(table_w);
     let total_w: f32 = widths.iter().sum();
-    let rows_h = if items.is_empty() { 64.0 } else { items.len() as f32 * 46.0 };
+    let rows_h = if items.is_empty() {
+        64.0
+    } else {
+        items.len() as f32 * 46.0
+    };
     let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 36.0 + rows_h), Sense::hover());
     let p = ui.painter().clone();
     let pad = 11.0;
@@ -2234,18 +2425,27 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
     // 表头
     let mut x = rect.left();
     for (i, (title, _, right)) in EV_COLS.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(x + pad, rect.top()), vec2(widths[i] - pad * 2.0, 36.0));
+        let cell =
+            Rect::from_min_size(pos2(x + pad, rect.top()), vec2(widths[i] - pad * 2.0, 36.0));
         text_in(
             &p,
             cell,
-            if *right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+            if *right {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            },
             title,
             sans(12.0),
             t.muted_foreground,
         );
         x += widths[i];
     }
-    p.hline(rect.x_range(), rect.top() + 35.5, Stroke::new(1.0_f32, t.border));
+    p.hline(
+        rect.x_range(),
+        rect.top() + 35.5,
+        Stroke::new(1.0_f32, t.border),
+    );
 
     if items.is_empty() {
         p.text(
@@ -2268,7 +2468,15 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
         let tone = cache_tone(ev.cache_hit_ratio, ev.cache_drop);
         let hovered = hover.map(|h| row.contains(h)).unwrap_or(false);
         if tone == CacheTone::Drop {
-            p.rect_filled(row, CornerRadius::ZERO, if hovered { alpha(t.error, 0.13) } else { t.drop_row() });
+            p.rect_filled(
+                row,
+                CornerRadius::ZERO,
+                if hovered {
+                    alpha(t.error, 0.13)
+                } else {
+                    t.drop_row()
+                },
+            );
             p.rect_filled(
                 Rect::from_min_size(row.min, vec2(3.0, row.height())),
                 CornerRadius::ZERO,
@@ -2278,30 +2486,61 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
             p.rect_filled(row, CornerRadius::ZERO, t.row_hover());
         }
         if ri + 1 < items.len() {
-            p.hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0_f32, t.border));
+            p.hline(
+                row.x_range(),
+                row.bottom() - 0.5,
+                Stroke::new(1.0_f32, t.border),
+            );
         }
         let mut x = row.left();
         let cells: Vec<Rect> = widths
             .iter()
             .map(|w| {
-                let r = Rect::from_min_size(pos2(x + pad, row.top()), vec2(w - pad * 2.0, row.height()));
+                let r = Rect::from_min_size(
+                    pos2(x + pad, row.top()),
+                    vec2(w - pad * 2.0, row.height()),
+                );
                 x += w;
                 r
             })
             .collect();
 
         // 1 时间
-        let time_text = ev.ts.map(|ms| fmt_datetime(ms, off)).unwrap_or_else(|| "--".to_string());
-        let g = trunc_galley(&p, &time_text, mono(11.5), t.muted_foreground, cells[0].width());
-        p.galley(pos2(cells[0].left(), cells[0].center().y - g.size().y * 0.5), g, t.muted_foreground);
+        let time_text = ev
+            .ts
+            .map(|ms| fmt_datetime(ms, off))
+            .unwrap_or_else(|| "--".to_string());
+        let g = trunc_galley(
+            &p,
+            &time_text,
+            mono(11.5),
+            t.muted_foreground,
+            cells[0].width(),
+        );
+        p.galley(
+            pos2(cells[0].left(), cells[0].center().y - g.size().y * 0.5),
+            g,
+            t.muted_foreground,
+        );
 
         // 2 模型（最多两行）+ 思考深度
         let model_text = match &ev.thinking {
             Some(th) if !th.eq_ignore_ascii_case("off") => format!("{} ({})", ev.model, th),
             _ => ev.model.clone(),
         };
-        let g = clamp_galley(&p, &model_text, sans(13.0), t.foreground, cells[1].width(), 2);
-        p.galley(pos2(cells[1].left(), cells[1].center().y - g.size().y * 0.5), g, t.foreground);
+        let g = clamp_galley(
+            &p,
+            &model_text,
+            sans(13.0),
+            t.foreground,
+            cells[1].width(),
+            2,
+        );
+        p.galley(
+            pos2(cells[1].left(), cells[1].center().y - g.size().y * 0.5),
+            g,
+            t.foreground,
+        );
 
         // 3 结果
         let (dot, label, col) = match ev.status.trim().to_ascii_lowercase().as_str() {
@@ -2320,7 +2559,10 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
         );
 
         // 4 速度 / 延迟（双行）
-        let speed = ev.tokens_per_sec.map(tok_per_sec).unwrap_or_else(|| "--".to_string());
+        let speed = ev
+            .tokens_per_sec
+            .map(tok_per_sec)
+            .unwrap_or_else(|| "--".to_string());
         let latency = ev.latency_ms.map(secs).unwrap_or_else(|| "--".to_string());
         paint_tabular(
             &p,
@@ -2340,7 +2582,11 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
         );
 
         // 5 输入 / 6 缓存读取 / 8 输出
-        for (ci, v) in [(4usize, ev.input_tokens), (5, ev.cache_read_tokens), (7, ev.output_tokens)] {
+        for (ci, v) in [
+            (4usize, ev.input_tokens),
+            (5, ev.cache_read_tokens),
+            (7, ev.output_tokens),
+        ] {
             paint_tabular(
                 &p,
                 pos2(cells[ci].right(), cells[ci].center().y),
@@ -2352,7 +2598,10 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
         }
 
         // 7 缓存命中率（cacheTone）
-        let hit_text = ev.cache_hit_ratio.map(pct1).unwrap_or_else(|| "--".to_string());
+        let hit_text = ev
+            .cache_hit_ratio
+            .map(pct1)
+            .unwrap_or_else(|| "--".to_string());
         let hit_col = match tone {
             CacheTone::High => t.success_text(),
             CacheTone::Low => t.warning,
@@ -2406,12 +2655,20 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
         );
 
         if hovered {
-            let mut s = format!("{}\n{} · {}", time_text, model_text, source_label(&ev.source));
+            let mut s = format!(
+                "{}\n{} · {}",
+                time_text,
+                model_text,
+                source_label(&ev.source)
+            );
             if let Some(d) = ev.duration_ms {
                 s.push_str(&format!("\n总耗时 {}", secs(d)));
             }
             if ev.cache_write_tokens > 0 {
-                s.push_str(&format!("\n缓存写入 {}", compact_count(ev.cache_write_tokens as f64)));
+                s.push_str(&format!(
+                    "\n缓存写入 {}",
+                    compact_count(ev.cache_write_tokens as f64)
+                ));
             }
             if let Some(code) = ev.http_status {
                 s.push_str(&format!("\nHTTP {code}"));
@@ -2447,14 +2704,22 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
         text_in(
             &p,
             cell,
-            if i == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
+            if i == 0 {
+                Align2::LEFT_CENTER
+            } else {
+                Align2::RIGHT_CENTER
+            },
             h,
             sans(12.0),
             t.muted_foreground,
         );
         x += cw;
     }
-    p.hline(hr.x_range(), hr.bottom() - 0.5, Stroke::new(1.0_f32, t.border));
+    p.hline(
+        hr.x_range(),
+        hr.bottom() - 0.5,
+        Stroke::new(1.0_f32, t.border),
+    );
 
     let groups: std::collections::BTreeSet<&str> = table
         .models
@@ -2473,11 +2738,19 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
             p.text(
                 pos2(gr.left() + pad, gr.center().y),
                 Align2::LEFT_CENTER,
-                if m.group.trim().is_empty() { "未分组" } else { m.group.trim() },
+                if m.group.trim().is_empty() {
+                    "未分组"
+                } else {
+                    m.group.trim()
+                },
                 sans(12.0),
                 t.foreground,
             );
-            p.hline(gr.x_range(), gr.bottom() - 0.5, Stroke::new(1.0_f32, t.border));
+            p.hline(
+                gr.x_range(),
+                gr.bottom() - 0.5,
+                Stroke::new(1.0_f32, t.border),
+            );
         }
         let has_tags = !m.thinking_tags.is_empty() || (discount && m.has_discount());
         let row_h = if has_tags { 58.0 } else { 40.0 };
@@ -2486,9 +2759,23 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
             p.rect_filled(row, CornerRadius::ZERO, t.row_hover());
         }
         // 模型名 + 微标签
-        let name_top = if has_tags { row.top() + 10.0 } else { row.center().y - 8.0 };
-        let name_rect = Rect::from_min_size(pos2(row.left() + pad, name_top), vec2(model_w - pad * 2.0, 17.0));
-        text_in(&p, name_rect, Align2::LEFT_CENTER, &m.model, sans(13.0), t.foreground);
+        let name_top = if has_tags {
+            row.top() + 10.0
+        } else {
+            row.center().y - 8.0
+        };
+        let name_rect = Rect::from_min_size(
+            pos2(row.left() + pad, name_top),
+            vec2(model_w - pad * 2.0, 17.0),
+        );
+        text_in(
+            &p,
+            name_rect,
+            Align2::LEFT_CENTER,
+            &m.model,
+            sans(13.0),
+            t.foreground,
+        );
         if has_tags {
             let mut tx = row.left() + pad;
             let ty = name_top + 17.0 + 6.0;
@@ -2513,7 +2800,14 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
                 pos2(row.left() + model_w + pad, row.top()),
                 pos2(row.right() - pad, row.bottom()),
             );
-            text_in(&p, cell, Align2::RIGHT_CENTER, note, sans(12.0), t.muted_foreground);
+            text_in(
+                &p,
+                cell,
+                Align2::RIGHT_CENTER,
+                note,
+                sans(12.0),
+                t.muted_foreground,
+            );
         } else {
             let eff = m.effective(discount);
             let vals = [eff.input, eff.output, eff.cache_read, eff.cache_write];
@@ -2525,7 +2819,11 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
                     Align2::RIGHT_CENTER,
                     &unit_price(v),
                     13.0,
-                    if v.is_some() { t.foreground } else { t.muted_foreground },
+                    if v.is_some() {
+                        t.foreground
+                    } else {
+                        t.muted_foreground
+                    },
                 );
                 x += num_w;
             }
@@ -2534,13 +2832,23 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
             }
         }
         if mi + 1 < n {
-            p.hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0_f32, t.border));
+            p.hline(
+                row.x_range(),
+                row.bottom() - 0.5,
+                Stroke::new(1.0_f32, t.border),
+            );
         }
     }
 }
 
 /// 价格编辑表格（草稿的保存 / 取消由顶部按钮控制）。
-fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table: &PricingTable, w: f32) {
+fn paint_price_editor(
+    ui: &mut Ui,
+    t: &OnyxTokens,
+    draft: &mut PriceDraft,
+    table: &PricingTable,
+    w: f32,
+) {
     let errors = draft.row_errors();
     let pad = 8.0;
     let del_w = 36.0;
@@ -2550,7 +2858,14 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
     card_frame(t).show(ui, |ui| {
         ui.set_width(w - 2.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        let heads = ["模型 / 分组 / 思考深度", "输入", "输出", "缓存读取", "缓存写入", ""];
+        let heads = [
+            "模型 / 分组 / 思考深度",
+            "输入",
+            "输出",
+            "缓存读取",
+            "缓存写入",
+            "",
+        ];
         let (hr, _) = ui.allocate_exact_size(vec2(w - 2.0, 34.0), Sense::hover());
         let p = ui.painter().clone();
         let mut x = hr.left();
@@ -2560,18 +2875,29 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
                 5 => del_w,
                 _ => num_w,
             };
-            let cell = Rect::from_min_size(pos2(x + pad, hr.top()), vec2((cw - pad * 2.0).max(1.0), 34.0));
+            let cell = Rect::from_min_size(
+                pos2(x + pad, hr.top()),
+                vec2((cw - pad * 2.0).max(1.0), 34.0),
+            );
             text_in(
                 &p,
                 cell,
-                if i == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER },
+                if i == 0 {
+                    Align2::LEFT_CENTER
+                } else {
+                    Align2::RIGHT_CENTER
+                },
                 h,
                 sans(12.0),
                 t.muted_foreground,
             );
             x += cw;
         }
-        p.hline(hr.x_range(), hr.bottom() - 0.5, Stroke::new(1.0_f32, t.border));
+        p.hline(
+            hr.x_range(),
+            hr.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.border),
+        );
         for (ri, row) in draft.rows.iter_mut().enumerate() {
             let base_std = row
                 .origin
@@ -2592,15 +2918,43 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
                     ui.add_space(8.0);
                     let fw = model_w - pad * 2.0;
                     let name_err = row.model.trim().is_empty();
-                    text_field(ui, Id::new(("pt_price_model", ri)), t, &mut row.model, fw, name_err, "模型名，如 deepseek-chat");
+                    text_field(
+                        ui,
+                        Id::new(("pt_price_model", ri)),
+                        t,
+                        &mut row.model,
+                        fw,
+                        name_err,
+                        "模型名，如 deepseek-chat",
+                    );
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
                         let half = (fw - 6.0) * 0.5;
-                        text_field(ui, Id::new(("pt_price_group", ri)), t, &mut row.group, half, false, "分组，如 DeepSeek");
-                        text_field(ui, Id::new(("pt_price_tags", ri)), t, &mut row.tags, half, false, "思考深度，如 Low, High");
+                        text_field(
+                            ui,
+                            Id::new(("pt_price_group", ri)),
+                            t,
+                            &mut row.group,
+                            half,
+                            false,
+                            "分组，如 DeepSeek",
+                        );
+                        text_field(
+                            ui,
+                            Id::new(("pt_price_tags", ri)),
+                            t,
+                            &mut row.tags,
+                            half,
+                            false,
+                            "思考深度，如 Low, High",
+                        );
                     });
                     if let Some(Some(err)) = errors.get(ri) {
-                        ui.label(egui::RichText::new(err).font(sans(11.0)).color(t.error_text()));
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(sans(11.0))
+                                .color(t.error_text()),
+                        );
                     }
                 });
                 ui.add_space(pad);
@@ -2608,11 +2962,23 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
                     ui.vertical(|ui| {
                         ui.add_space(8.0);
                         let invalid = parse_price(&row.prices[k]).is_err();
-                        let hint = if hints[k].is_empty() { "-".to_string() } else { hints[k].clone() };
+                        let hint = if hints[k].is_empty() {
+                            "-".to_string()
+                        } else {
+                            hints[k].clone()
+                        };
                         // 每列严格占 num_w（左右各留 pad），与表头逐列对齐
                         ui.horizontal(|ui| {
                             ui.add_space(pad);
-                            number_field(ui, Id::new(("pt_price_val", ri, k)), t, &mut row.prices[k], num_w - pad * 2.0, invalid, &hint);
+                            number_field(
+                                ui,
+                                Id::new(("pt_price_val", ri, k)),
+                                t,
+                                &mut row.prices[k],
+                                num_w - pad * 2.0,
+                                invalid,
+                                &hint,
+                            );
                             ui.add_space(pad);
                         });
                     });
@@ -2620,18 +2986,35 @@ fn paint_price_editor(ui: &mut Ui, t: &OnyxTokens, draft: &mut PriceDraft, table
                 ui.vertical(|ui| {
                     ui.add_space(8.0);
                     let (r, resp) = ui.allocate_exact_size(vec2(del_w, 26.0), Sense::click());
-                    let col = if resp.hovered() { t.error } else { t.muted_foreground };
+                    let col = if resp.hovered() {
+                        t.error
+                    } else {
+                        t.muted_foreground
+                    };
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    paint_onyx_icon(ui.painter(), r.center(), 15.0, OnyxIcon::Trash, col, 1.8, 0.0, false);
+                    paint_onyx_icon(
+                        ui.painter(),
+                        r.center(),
+                        15.0,
+                        OnyxIcon::Trash,
+                        col,
+                        1.8,
+                        0.0,
+                        false,
+                    );
                     if resp.on_hover_text("删除这一行").clicked() {
                         remove = Some(ri);
                     }
                 });
             });
             let (sep, _) = ui.allocate_exact_size(vec2(w - 2.0, 1.0), Sense::hover());
-            ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0_f32, t.border));
+            ui.painter().hline(
+                sep.x_range(),
+                sep.center().y,
+                Stroke::new(1.0_f32, t.border),
+            );
         }
         if draft.rows.is_empty() {
             let (r, _) = ui.allocate_exact_size(vec2(w - 2.0, 44.0), Sense::hover());

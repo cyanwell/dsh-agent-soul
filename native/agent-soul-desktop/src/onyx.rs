@@ -6,9 +6,7 @@
 //! ★ 只服务新组件，不改动既有的双世界主题（`theme.rs`）。
 
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
-use egui::{
-    pos2, vec2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Style,
-};
+use egui::{pos2, vec2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Style};
 use std::f32::consts::{PI, TAU};
 
 /// 一套 Onyx 语义色板。深色是主题本体，浅色是设计稿给出的回退值。
@@ -224,7 +222,11 @@ impl OnyxTokens {
 ///   在 gamma 空间按预乘色混合；两者叠加会让低不透明度的颜色比浏览器亮一倍左右（8% 的面积图会变成近 20%）。
 ///   这里直接在 gamma 空间预乘，屏幕上的合成结果与设计稿（CSS）一致。
 pub fn css_rgba(r: f32, g: f32, b: f32, a: f32) -> Color32 {
-    let a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
+    let a = if a.is_finite() {
+        a.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let q = |v: f32| (v.clamp(0.0, 255.0) * a).round() as u8;
     Color32::from_rgba_premultiplied(q(r), q(g), q(b), (a * 255.0).round() as u8)
 }
@@ -244,7 +246,11 @@ pub fn css_unmultiply(c: Color32) -> [f32; 4] {
 /// - 两个百分比之和不是 100 时先按比例归一；和小于 100 时，结果再整体乘以 `和 / 100` 的不透明度；
 /// - 在 sRGB 空间做预乘 Alpha 的线性插值（与浏览器的 `in srgb` 插值一致）。
 pub fn color_mix(a: Color32, pa: f32, b: Color32, pb: Option<f32>) -> Color32 {
-    let pa = if pa.is_finite() { pa.clamp(0.0, 100.0) } else { 0.0 };
+    let pa = if pa.is_finite() {
+        pa.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     let pb = pb
         .filter(|v| v.is_finite())
         .unwrap_or(100.0 - pa)
@@ -262,12 +268,7 @@ pub fn color_mix(a: Color32, pa: f32, b: Color32, pb: Option<f32>) -> Color32 {
         return Color32::TRANSPARENT;
     }
     let ch = |x: f32, y: f32| -> f32 { ((x * fa * wa + y * fb * wb) / out_a).round() };
-    css_rgba(
-        ch(ar, br),
-        ch(ag, bg),
-        ch(ab, bb),
-        out_a * alpha_mult,
-    )
+    css_rgba(ch(ar, br), ch(ag, bg), ch(ab, bb), out_a * alpha_mult)
 }
 
 /// `color-mix(in srgb, a t, b)`，`t` 取 0.0..=1.0。
@@ -282,7 +283,11 @@ pub fn alpha(c: Color32, a: f32) -> Color32 {
 
 /// 元素级 `opacity`（例如标题默认 0.5、悬停 1.0）。
 pub fn opacity(c: Color32, o: f32) -> Color32 {
-    let f = if o.is_finite() { o.clamp(0.0, 1.0) } else { 1.0 };
+    let f = if o.is_finite() {
+        o.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     c.gamma_multiply(f)
 }
 
@@ -386,7 +391,10 @@ pub fn paint_linear_gradient_rect(
         mix(c1, c0, (t / stop).min(1.0))
     };
 
-    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    let r = radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
     let outline = rounded_rect_points(rect, r, 6);
     let mut mesh = Mesh::default();
     let c = rect.center();
@@ -482,7 +490,10 @@ pub fn paint_onyx_icon(
     let map = |x: f32, y: f32| -> Pos2 {
         let dx = (x - 12.0) * s;
         let dy = (y - 12.0) * s;
-        pos2(center.x + dx * cos - dy * sin, center.y + dx * sin + dy * cos)
+        pos2(
+            center.x + dx * cos - dy * sin,
+            center.y + dx * sin + dy * cos,
+        )
     };
     let stroke = Stroke::new((stroke_vb * s).max(0.9), color);
     let line = |pts: &[(f32, f32)]| {
@@ -660,7 +671,14 @@ pub fn paint_onyx_icon(
         }
         OnyxIcon::Trash => {
             line(&[(3.0, 6.0), (21.0, 6.0)]);
-            line(&[(19.0, 6.0), (18.0, 20.0), (16.5, 21.5), (7.5, 21.5), (6.0, 20.0), (5.0, 6.0)]);
+            line(&[
+                (19.0, 6.0),
+                (18.0, 20.0),
+                (16.5, 21.5),
+                (7.5, 21.5),
+                (6.0, 20.0),
+                (5.0, 6.0),
+            ]);
             line(&[(9.0, 6.0), (9.0, 3.5), (15.0, 3.5), (15.0, 6.0)]);
         }
     }

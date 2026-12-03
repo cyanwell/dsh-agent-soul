@@ -100,12 +100,18 @@ impl EventsQuery {
 /// 投递给后台的请求。
 #[derive(Debug, Clone)]
 pub enum PtRequest {
-    Live { session_id: Option<String> },
-    Overview { range: String },
+    Live {
+        session_id: Option<String>,
+    },
+    Overview {
+        range: String,
+    },
     Events(EventsQuery),
     PricingGet,
     /// 整表或部分更新（例如 `{"mode":"discount"}`）
-    PricingPost { body: Value },
+    PricingPost {
+        body: Value,
+    },
 }
 
 /// 后台回送的结果，`seq` 用于丢弃过期响应。
@@ -236,7 +242,11 @@ async fn execute(cfg: &ApiClientConfig, seq: u64, req: PtRequest) -> PtEvent {
     const GET_TIMEOUT: Duration = Duration::from_secs(8);
     match req {
         PtRequest::Live { session_id } => {
-            let path = match session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let path = match session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 Some(sid) => format!("/api/powertools/live?sessionId={}", encode(sid)),
                 None => "/api/powertools/live".to_string(),
             };
@@ -254,8 +264,14 @@ async fn execute(cfg: &ApiClientConfig, seq: u64, req: PtRequest) -> PtEvent {
             PtEvent::Events { seq, result }
         }
         PtRequest::PricingGet => {
-            let result =
-                fetch_json(cfg, Method::GET, "/api/powertools/pricing", None, GET_TIMEOUT).await;
+            let result = fetch_json(
+                cfg,
+                Method::GET,
+                "/api/powertools/pricing",
+                None,
+                GET_TIMEOUT,
+            )
+            .await;
             PtEvent::Pricing {
                 seq,
                 saved: false,
@@ -403,7 +419,12 @@ impl PollScheduler {
         self.in_flight = false;
         self.failures = 0;
         self.unsupported = false;
-        self.next_at = now + if fast { Self::FAST_SECS } else { Self::IDLE_SECS };
+        self.next_at = now
+            + if fast {
+                Self::FAST_SECS
+            } else {
+                Self::IDLE_SECS
+            };
     }
 
     pub fn on_failure(&mut self, now: f64, err: &FetchError) {
@@ -489,8 +510,8 @@ impl<T> Fetchable<T> {
             Err(e) => {
                 self.failures = self.failures.saturating_add(1);
                 let n = self.failures.min(16) as i32;
-                self.retry_at = now
-                    + (Self::RETRY_BASE_SECS * 2f64.powi(n - 1)).min(Self::RETRY_MAX_SECS);
+                self.retry_at =
+                    now + (Self::RETRY_BASE_SECS * 2f64.powi(n - 1)).min(Self::RETRY_MAX_SECS);
                 self.error = Some(e);
             }
         }
@@ -498,7 +519,10 @@ impl<T> Fetchable<T> {
     }
 
     pub fn unsupported(&self) -> bool {
-        self.error.as_ref().map(|e| e.is_unsupported()).unwrap_or(false)
+        self.error
+            .as_ref()
+            .map(|e| e.is_unsupported())
+            .unwrap_or(false)
     }
 
     /// 从未成功拉取，或距上次成功超过 `max_age` 秒。

@@ -8,9 +8,7 @@
 
 use super::client::{FetchError, PollScheduler, PtClient, PtRequest};
 use super::format::{clock, pct0, quota_tone, secs, QuotaTone};
-use super::models::{
-    is_done_status, is_error_status, is_running_status, LiveResponse, QuotaItem,
-};
+use super::models::{is_done_status, is_error_status, is_running_status, LiveResponse, QuotaItem};
 use super::orb::{OrbMode, OrbState};
 use super::widgets::{paint_tabular, popup_shadow, trunc_galley};
 use super::DashTab;
@@ -21,8 +19,8 @@ use crate::onyx::{
 use crate::ui_kit::{paint_icon, IconKind};
 use egui::epaint::RectShape;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin,
-    Order, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
+    Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
 };
 use std::time::Duration;
 
@@ -180,9 +178,9 @@ pub fn build_progress_view(
             Some(FetchError::Unsupported) => {
                 Some("内核未提供 /api/powertools/live，以下为本地对话状态".to_string())
             }
-            Some(e @ (FetchError::Network(_) | FetchError::Http { .. } | FetchError::Decode(_))) => {
-                Some(format!("{}，稍后自动重试", e.summary()))
-            }
+            Some(
+                e @ (FetchError::Network(_) | FetchError::Http { .. } | FetchError::Decode(_)),
+            ) => Some(format!("{}，稍后自动重试", e.summary())),
             Some(FetchError::Offline) => Some("后台取数通道不可用".to_string()),
             None => None,
         };
@@ -497,7 +495,10 @@ impl OverviewSidebar {
         session: Option<&str>,
         streaming: bool,
     ) -> Option<f64> {
-        let session = session.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let session = session
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if session != self.live_session {
             // 切换会话：旧数据作废，立刻取新会话
             self.live_session = session.clone();
@@ -668,10 +669,7 @@ impl OverviewSidebar {
             // 悬停细栏或浮出卡片时保持显示，移开 0.35s 后退隐。
             // ★ 用分层感知的 contains_pointer：仪表盘浮窗等上层盖住细栏时不会误触发浮出。
             let popup_open = ctx.memory(|m| m.is_popup_open(Id::new("pt_overview_more_popup")));
-            if self.rail_hovered
-                || self.peek_hovered
-                || (popup_open && now < self.peek_until)
-            {
+            if self.rail_hovered || self.peek_hovered || (popup_open && now < self.peek_until) {
                 self.peek_until = now + 0.35;
             }
             let want = now < self.peek_until;
@@ -705,7 +703,12 @@ impl OverviewSidebar {
     }
 
     // ── 取消固定时的 40px 细栏 ────────────────────────────────────────────
-    fn rail_ui(&mut self, ui: &mut Ui, t: &OnyxTokens, view: &ProgressView) -> Option<SidebarAction> {
+    fn rail_ui(
+        &mut self,
+        ui: &mut Ui,
+        t: &OnyxTokens,
+        view: &ProgressView,
+    ) -> Option<SidebarAction> {
         let (rect, rail_resp) = ui.allocate_exact_size(vec2(RAIL_W, 104.0), Sense::hover());
         self.rail_rect = Some(rect);
         self.rail_hovered = rail_resp.contains_pointer();
@@ -717,7 +720,8 @@ impl OverviewSidebar {
             Stroke::new(1.0_f32, t.border),
             StrokeKind::Inside,
         );
-        let orb_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(26.0, 26.0));
+        let orb_rect =
+            Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(26.0, 26.0));
         self.orb.paint(p, orb_rect, t);
         let tone_col = match view.badge_tone {
             BadgeTone::Active => Some(t.primary),
@@ -731,7 +735,8 @@ impl OverviewSidebar {
         let hover_resp = ui.interact(orb_rect, Id::new("pt_rail_orb"), Sense::hover());
         hover_resp.on_hover_text(format!("概览：{}", view.title));
 
-        let btn_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0), vec2(24.0, 24.0));
+        let btn_rect =
+            Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0), vec2(24.0, 24.0));
         let expand = super::widgets::icon_button_at(
             ui,
             btn_rect,
@@ -746,7 +751,8 @@ impl OverviewSidebar {
         if expand.clicked() {
             self.set_pinned(true);
         }
-        let dash_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 84.0), vec2(24.0, 24.0));
+        let dash_rect =
+            Rect::from_center_size(pos2(rect.center().x, rect.top() + 84.0), vec2(24.0, 24.0));
         let dash = super::widgets::icon_button_at(
             ui,
             dash_rect,
@@ -839,7 +845,8 @@ impl OverviewSidebar {
             sans(12.0),
             opacity(t.foreground, 0.52),
         );
-        let more_rect = Rect::from_center_size(pos2(rect.right() - 8.0 - 11.0, cy), vec2(22.0, 22.0));
+        let more_rect =
+            Rect::from_center_size(pos2(rect.right() - 8.0 - 11.0, cy), vec2(22.0, 22.0));
         let pin_rect = more_rect.translate(vec2(-24.0, 0.0));
 
         let pin_rot = ui.ctx().animate_value_with_time(
@@ -905,7 +912,14 @@ impl OverviewSidebar {
                                 && self.open_quota;
                             let items: [(&str, u8); 3] = [
                                 ("打开 Powertools 仪表盘", 0),
-                                (if all_open { "全部收起" } else { "全部展开" }, 1),
+                                (
+                                    if all_open {
+                                        "全部收起"
+                                    } else {
+                                        "全部展开"
+                                    },
+                                    1,
+                                ),
                                 (
                                     if self.pinned {
                                         "取消固定侧栏"
@@ -919,7 +933,8 @@ impl OverviewSidebar {
                                 let (r, resp) =
                                     ui.allocate_exact_size(vec2(180.0, 28.0), Sense::click());
                                 if resp.hovered() {
-                                    ui.painter().rect_filled(r, CornerRadius::same(6), t.secondary);
+                                    ui.painter()
+                                        .rect_filled(r, CornerRadius::same(6), t.secondary);
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }
                                 ui.painter().text(
@@ -932,7 +947,11 @@ impl OverviewSidebar {
                                 if resp.clicked() {
                                     close = true;
                                     match code {
-                                        0 => action = Some(SidebarAction::OpenDashboard(DashTab::Overview)),
+                                        0 => {
+                                            action = Some(SidebarAction::OpenDashboard(
+                                                DashTab::Overview,
+                                            ))
+                                        }
                                         1 => self.set_all_sections(!all_open),
                                         _ => {
                                             let next = !self.pinned;
@@ -1100,7 +1119,14 @@ impl OverviewSidebar {
             };
             let op = base_op + (1.0 - base_op) * hov;
             p.rect_filled(br, CornerRadius::same(7), opacity(bg, op));
-            paint_tabular(p, br.center(), Align2::CENTER_CENTER, badge, 10.0, opacity(fg, op));
+            paint_tabular(
+                p,
+                br.center(),
+                Align2::CENTER_CENTER,
+                badge,
+                10.0,
+                opacity(fg, op),
+            );
         }
         paint_onyx_icon(
             p,
@@ -1115,14 +1141,25 @@ impl OverviewSidebar {
         resp.clicked()
     }
 
-    fn sub_list_row(ui: &mut Ui, t: &OnyxTokens, key: (&str, usize), title: &str, meta: &str, meta_col: Color32) {
+    fn sub_list_row(
+        ui: &mut Ui,
+        t: &OnyxTokens,
+        key: (&str, usize),
+        title: &str,
+        meta: &str,
+        meta_col: Color32,
+    ) {
         let w = ui.available_width();
         let (outer, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
         let r = Rect::from_min_max(
             pos2(outer.left() + 8.0, outer.top() + 1.0),
             pos2(outer.right() - 8.0, outer.bottom() - 1.0),
         );
-        let resp = ui.interact(r, Id::new(("pt_overview_sub", key.0, key.1)), Sense::hover());
+        let resp = ui.interact(
+            r,
+            Id::new(("pt_overview_sub", key.0, key.1)),
+            Sense::hover(),
+        );
         let p = ui.painter();
         if resp.hovered() {
             p.rect_filled(r, CornerRadius::same(7), t.nav_hover());
@@ -1141,7 +1178,11 @@ impl OverviewSidebar {
             p,
             title,
             sans(12.0),
-            if resp.hovered() { t.foreground } else { t.secondary_foreground },
+            if resp.hovered() {
+                t.foreground
+            } else {
+                t.secondary_foreground
+            },
             title_rect.width(),
         );
         p.galley(
@@ -1214,7 +1255,11 @@ impl OverviewSidebar {
                     ("subagent", i),
                     title,
                     meta,
-                    if *running { t.primary } else { t.muted_foreground },
+                    if *running {
+                        t.primary
+                    } else {
+                        t.muted_foreground
+                    },
                 );
             }
             ui.add_space(4.0);
@@ -1277,7 +1322,11 @@ impl OverviewSidebar {
                     ("background", i),
                     title,
                     meta,
-                    if *running { t.primary } else { t.muted_foreground },
+                    if *running {
+                        t.primary
+                    } else {
+                        t.muted_foreground
+                    },
                 );
                 if let Some(pv) = prog {
                     let w = ui.available_width();
@@ -1347,7 +1396,11 @@ impl OverviewSidebar {
 
         let text_left = orb_rect.right() + 10.0;
         let text_w = (head.right() - inset - text_left).max(20.0);
-        let title_col = if view.title_warn { t.warning } else { t.foreground };
+        let title_col = if view.title_warn {
+            t.warning
+        } else {
+            t.foreground
+        };
         let title_g = trunc_galley(p, &view.title, sans(13.0), title_col, text_w);
         let sub_g = view
             .sub
@@ -1365,9 +1418,18 @@ impl OverviewSidebar {
         if let Some(hint) = &view.hint {
             ui.add_space(7.0);
             let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
-            let g = trunc_galley(ui.painter(), hint, sans(11.0), opacity(t.muted_foreground, 0.9), inner_w);
-            ui.painter()
-                .galley(pos2(r.left() + inset, r.center().y - g.size().y * 0.5), g, t.muted_foreground);
+            let g = trunc_galley(
+                ui.painter(),
+                hint,
+                sans(11.0),
+                opacity(t.muted_foreground, 0.9),
+                inner_w,
+            );
+            ui.painter().galley(
+                pos2(r.left() + inset, r.center().y - g.size().y * 0.5),
+                g,
+                t.muted_foreground,
+            );
             ui.interact(r, Id::new("pt_overview_hint"), Sense::hover())
                 .on_hover_text(hint.as_str());
         }
@@ -1470,7 +1532,11 @@ impl OverviewSidebar {
             let label_left = r.left() + 4.0 + 12.0 + 8.0;
             let label_right = r.right() - 6.0 - dur_w - if dur_w > 0.0 { 8.0 } else { 0.0 };
             let running = row.status == TrailStatus::Running;
-            let label_col = if running { t.foreground } else { t.secondary_foreground };
+            let label_col = if running {
+                t.foreground
+            } else {
+                t.secondary_foreground
+            };
             let g = trunc_galley(
                 p,
                 &row.label,
@@ -1478,7 +1544,11 @@ impl OverviewSidebar {
                 label_col,
                 (label_right - label_left).max(10.0),
             );
-            p.galley(pos2(label_left, r.center().y - g.size().y * 0.5), g, label_col);
+            p.galley(
+                pos2(label_left, r.center().y - g.size().y * 0.5),
+                g,
+                label_col,
+            );
             if !row.dur.is_empty() {
                 paint_tabular(
                     p,
@@ -1486,7 +1556,11 @@ impl OverviewSidebar {
                     Align2::RIGHT_CENTER,
                     &row.dur,
                     dur_font,
-                    if running { t.primary } else { t.muted_foreground },
+                    if running {
+                        t.primary
+                    } else {
+                        t.muted_foreground
+                    },
                 );
             }
             resp.on_hover_text(row.tooltip.as_str());
@@ -1552,7 +1626,14 @@ impl OverviewSidebar {
                 pos2(r.left() + 8.0, r.top()),
                 pos2(r.right() - 8.0 - pills_w - 8.0, r.bottom()),
             );
-            super::widgets::text_in(p, name_rect, Align2::LEFT_CENTER, name, sans(12.0), t.foreground);
+            super::widgets::text_in(
+                p,
+                name_rect,
+                Align2::LEFT_CENTER,
+                name,
+                sans(12.0),
+                t.foreground,
+            );
             let mut x = r.right() - 8.0 - pills_w;
             let mut tip = String::new();
             for q in items.iter().take(3) {
@@ -1620,7 +1701,14 @@ fn paint_quota_pill(p: &egui::Painter, t: &OnyxTokens, rect: Rect, q: &QuotaItem
             pos2(rect.left() + 6.0, rect.top()),
             pos2(rect.center().x + 6.0, rect.bottom()),
         );
-        super::widgets::text_in(p, wr, Align2::LEFT_CENTER, win, sans(10.5), t.muted_foreground);
+        super::widgets::text_in(
+            p,
+            wr,
+            Align2::LEFT_CENTER,
+            win,
+            sans(10.5),
+            t.muted_foreground,
+        );
     }
     let text = ratio.map(pct0).unwrap_or_else(|| "--".to_string());
     paint_tabular(
@@ -1663,7 +1751,13 @@ pub enum DotBarState {
 }
 
 /// `.pt-dot-progress`：13px 高底槽 + 百分比填充 + 右端 2px 前沿光标 + 20 颗 2.5px 圆点。
-pub fn paint_dot_progress(p: &egui::Painter, t: &OnyxTokens, rect: Rect, pct: f32, state: DotBarState) {
+pub fn paint_dot_progress(
+    p: &egui::Painter,
+    t: &OnyxTokens,
+    rect: Rect,
+    pct: f32,
+    state: DotBarState,
+) {
     let pct = pct.clamp(0.0, 1.0);
     p.rect_filled(rect, CornerRadius::same(6), alpha(t.foreground, 0.035));
     p.rect_stroke(
@@ -1698,10 +1792,7 @@ pub fn paint_dot_progress(p: &egui::Painter, t: &OnyxTokens, rect: Rect, pct: f3
         if !full {
             let edge_h = rect.height() * 0.62;
             p.rect_filled(
-                Rect::from_center_size(
-                    pos2(fr.right() - 1.0, rect.center().y),
-                    vec2(2.0, edge_h),
-                ),
+                Rect::from_center_size(pos2(fr.right() - 1.0, rect.center().y), vec2(2.0, edge_h)),
                 CornerRadius::same(1),
                 alpha(t.foreground, 0.62),
             );

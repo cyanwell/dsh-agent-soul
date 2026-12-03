@@ -108,7 +108,11 @@ fn approx(a: f64, b: f64, eps: f64) -> bool {
 
 fn rgb_close(c: Color32, hex: u32, tol: i32) -> bool {
     let [r, g, b, _] = c.to_srgba_unmultiplied();
-    let (er, eg, eb) = ((hex >> 16) as i32 & 255, (hex >> 8) as i32 & 255, hex as i32 & 255);
+    let (er, eg, eb) = (
+        (hex >> 16) as i32 & 255,
+        (hex >> 8) as i32 & 255,
+        hex as i32 & 255,
+    );
     (r as i32 - er).abs() <= tol && (g as i32 - eg).abs() <= tol && (b as i32 - eb).abs() <= tol
 }
 
@@ -200,15 +204,21 @@ fn test_02_contract_json_missing_fields_default_and_unknown_ignored() {
     assert_eq!(ev.models, vec!["a", "3"]);
     assert!(ev.sources.is_empty());
 
-    let kpi: KpiItem =
-        serde_json::from_str(r#"{"key":"tokens","value":null,"series":[1,null,"3","x"],"unpriced":-2}"#)
-            .unwrap();
+    let kpi: KpiItem = serde_json::from_str(
+        r#"{"key":"tokens","value":null,"series":[1,null,"3","x"],"unpriced":-2}"#,
+    )
+    .unwrap();
     assert_eq!(kpi.value, None);
-    assert_eq!(kpi.series, vec![1.0, 0.0, 3.0, 0.0], "非数字按 0 保持桶位置");
+    assert_eq!(
+        kpi.series,
+        vec![1.0, 0.0, 3.0, 0.0],
+        "非数字按 0 保持桶位置"
+    );
     assert_eq!(kpi.unpriced, None);
 
     // heatmap 不是对象 / task 形状不符时回退默认
-    let ov: OverviewResponse = serde_json::from_str(r#"{"heatmap":[1,2,3],"health":{"x":1}}"#).unwrap();
+    let ov: OverviewResponse =
+        serde_json::from_str(r#"{"heatmap":[1,2,3],"health":{"x":1}}"#).unwrap();
     assert!(ov.heatmap.cells.is_empty() && ov.health.is_empty());
     let live: LiveResponse =
         serde_json::from_str(r#"{"task":"oops","orb":null,"quotas":[{"pct":"0.3"}]}"#).unwrap();
@@ -224,8 +234,14 @@ fn test_03_pricing_roundtrip_keeps_unknown_fields() {
     assert!(pr.models[0].extra.contains_key("officialUrl"));
     let v = serde_json::to_value(&pr).unwrap();
     assert_eq!(v["updatedAt"], serde_json::json!(1796256000000u64));
-    assert_eq!(v["models"][0]["officialUrl"], "https://example.invalid/pricing");
-    assert_eq!(v["models"][0]["standard"]["cacheWrite"], serde_json::Value::Null);
+    assert_eq!(
+        v["models"][0]["officialUrl"],
+        "https://example.invalid/pricing"
+    );
+    assert_eq!(
+        v["models"][0]["standard"]["cacheWrite"],
+        serde_json::Value::Null
+    );
     assert_eq!(v["models"][0]["thinkingTags"][1], "High");
     let back: PricingTable = serde_json::from_value(v).unwrap();
     assert_eq!(back, pr);
@@ -280,10 +296,19 @@ fn test_04_number_formatting() {
 
 #[test]
 fn test_05_tabular_runs_and_local_time() {
-    assert_eq!(tabular_runs("工具调用 4"), vec![("工具调用 ", false), ("4", true)]);
-    assert_eq!(tabular_runs("191.4 tok/s"), vec![("191.4", true), (" tok/s", false)]);
+    assert_eq!(
+        tabular_runs("工具调用 4"),
+        vec![("工具调用 ", false), ("4", true)]
+    );
+    assert_eq!(
+        tabular_runs("191.4 tok/s"),
+        vec![("191.4", true), (" tok/s", false)]
+    );
     assert_eq!(tabular_runs("$0.08"), vec![("$0.08", true)]);
-    assert_eq!(tabular_runs("用时 5:15"), vec![("用时 ", false), ("5:15", true)]);
+    assert_eq!(
+        tabular_runs("用时 5:15"),
+        vec![("用时 ", false), ("5:15", true)]
+    );
     assert_eq!(tabular_runs("Gemini"), vec![("Gemini", false)]);
     assert!(tabular_runs("").is_empty());
 
@@ -377,7 +402,11 @@ fn test_07_threshold_tones() {
     assert_eq!(cache_tone(Some(0.40), false), CacheTone::Neutral);
     assert_eq!(cache_tone(Some(0.399), false), CacheTone::Low);
     assert_eq!(cache_tone(Some(0.025), false), CacheTone::Low);
-    assert_eq!(cache_tone(Some(0.0), false), CacheTone::Neutral, "0% 无异常时用普通色");
+    assert_eq!(
+        cache_tone(Some(0.0), false),
+        CacheTone::Neutral,
+        "0% 无异常时用普通色"
+    );
     assert_eq!(cache_tone(None, false), CacheTone::Neutral);
     assert_eq!(cache_tone(Some(0.99), true), CacheTone::Drop, "骤降优先");
     assert_eq!(cache_tone(Some(87.8), false), CacheTone::High);
@@ -391,7 +420,11 @@ fn test_07_threshold_tones() {
     assert_eq!(quota_tone(Some(0.87), ""), QuotaTone::Ok);
     assert_eq!(quota_tone(Some(0.24), ""), QuotaTone::Warning);
     assert_eq!(quota_tone(Some(0.09), ""), QuotaTone::Critical);
-    assert_eq!(quota_tone(Some(0.9), "warn"), QuotaTone::Warning, "内核 level 优先");
+    assert_eq!(
+        quota_tone(Some(0.9), "warn"),
+        QuotaTone::Warning,
+        "内核 level 优先"
+    );
     assert_eq!(quota_tone(Some(0.01), "ok"), QuotaTone::Ok);
     assert_eq!(quota_tone(None, "error"), QuotaTone::Critical);
     assert_eq!(quota_tone(None, ""), QuotaTone::Ok);
@@ -466,7 +499,8 @@ fn test_08_orb_damping_convergence_and_stop_frame() {
     assert!(tx.abs() < 0.002 && ty.abs() < 0.002);
     for (i, pt) in orb.particles().iter().enumerate() {
         let tg = particle_target(OrbMode::Complete, i, 0.0);
-        let d = (pt.x - tg.x).abs() + (pt.y - tg.y).abs() + (pt.z - tg.z).abs() + (pt.a - tg.a).abs();
+        let d =
+            (pt.x - tg.x).abs() + (pt.y - tg.y).abs() + (pt.z - tg.z).abs() + (pt.a - tg.a).abs();
         assert!(d < SETTLE_EPS * 1.5, "粒子 {i} 未收敛：{d}");
     }
     assert!(orb.channels().check > 0.99 && orb.channels().edge < 0.01);
@@ -565,7 +599,11 @@ fn test_10_poll_scheduler_backoff_and_fetchable() {
     s.mark_sent(22.0);
     s.on_failure(22.0, &FetchError::Unsupported);
     assert!(s.unsupported);
-    assert!(approx(s.next_at, 22.0 + PollScheduler::UNSUPPORTED_RETRY_SECS, 1e-9));
+    assert!(approx(
+        s.next_at,
+        22.0 + PollScheduler::UNSUPPORTED_RETRY_SECS,
+        1e-9
+    ));
     s.mark_sent(150.0);
     s.on_success(150.0, false);
     assert!(!s.unsupported && s.failures == 0);
@@ -603,7 +641,10 @@ fn test_10_poll_scheduler_backoff_and_fetchable() {
     f.accept(5, Err(FetchError::Unsupported), 102.0);
     assert_eq!(f.data, Some(9), "失败不丢已有数据");
     assert!(f.unsupported());
-    assert!(!f.wants_auto_fetch(10_000.0, 60.0), "接口不存在时不自动重试");
+    assert!(
+        !f.wants_auto_fetch(10_000.0, 60.0),
+        "接口不存在时不自动重试"
+    );
 }
 
 #[test]
@@ -632,13 +673,18 @@ fn test_11_classify_response_and_events_query() {
     );
     let r: Result<OverviewResponse, _> =
         classify_response(StatusCode::OK, br#"{"ok":false,"error":"invalid range"}"#);
-    assert!(matches!(r.unwrap_err(), FetchError::Http { status: 200, .. }));
+    assert!(matches!(
+        r.unwrap_err(),
+        FetchError::Http { status: 200, .. }
+    ));
     let r: Result<OverviewResponse, _> = classify_response(StatusCode::OK, b"[1,2]");
     assert!(matches!(r.unwrap_err(), FetchError::Decode(_)));
     let r: Result<OverviewResponse, _> = classify_response(StatusCode::OK, b"{oops");
     assert!(matches!(r.unwrap_err(), FetchError::Decode(_)));
     assert!(FetchError::Unsupported.summary().contains("Powertools"));
-    assert!(check_text_no_tofu_symbols(&FetchError::Network("x".into()).summary()));
+    assert!(check_text_no_tofu_symbols(
+        &FetchError::Network("x".into()).summary()
+    ));
 
     let q = EventsQuery {
         q: " 骤降 a&b ".into(),
@@ -649,7 +695,10 @@ fn test_11_classify_response_and_events_query() {
         before: Some("r3".into()),
     };
     let qs = q.to_query_string();
-    assert!(qs.starts_with("q=%E9%AA%A4%E9%99%8D+a%26b&model=deepseek-chat"), "{qs}");
+    assert!(
+        qs.starts_with("q=%E9%AA%A4%E9%99%8D+a%26b&model=deepseek-chat"),
+        "{qs}"
+    );
     assert!(!qs.contains("status=") && !qs.contains("source="));
     assert!(qs.ends_with("limit=50&before=r3"));
     let q0 = EventsQuery::default();
@@ -694,7 +743,10 @@ fn test_12_progress_view_and_quota_grouping() {
     wait.orb.mode = "breathing".into();
     let v = build_progress_view(Some(&wait), None, &local, now_ms, 0.0);
     assert!(v.title_warn && v.title.starts_with("等待操作确认"));
-    assert_eq!((v.badge.as_str(), v.badge_tone), ("等待确认", BadgeTone::Warning));
+    assert_eq!(
+        (v.badge.as_str(), v.badge_tone),
+        ("等待确认", BadgeTone::Warning)
+    );
 
     let mut err = live.clone();
     err.orb.mode = "error".into();
@@ -713,7 +765,10 @@ fn test_12_progress_view_and_quota_grouping() {
     let mut think = live.clone();
     think.orb.mode = "solving".into();
     think.orb.since = Some(now_ms - 12_400.0);
-    assert_eq!(build_progress_view(Some(&think), None, &local, now_ms, 0.0).title, "正在思考 (12s)");
+    assert_eq!(
+        build_progress_view(Some(&think), None, &local, now_ms, 0.0).title,
+        "正在思考 (12s)"
+    );
 
     let mut long = live.clone();
     long.timeline = (0..15)
@@ -739,7 +794,13 @@ fn test_12_progress_view_and_quota_grouping() {
         tool_count: 4,
         step: 2,
     };
-    let v = build_progress_view(None, Some(&FetchError::Unsupported), &local_busy, now_ms, 0.0);
+    let v = build_progress_view(
+        None,
+        Some(&FetchError::Unsupported),
+        &local_busy,
+        now_ms,
+        0.0,
+    );
     assert_eq!(v.mode, OrbMode::Working);
     assert_eq!(v.title, "正在执行：read_file");
     assert!(v.hint.as_deref().unwrap().contains("/api/powertools/live"));
@@ -775,7 +836,10 @@ fn test_12_progress_view_and_quota_grouping() {
     };
     assert_eq!(quota_ratio(&q), Some(0.75));
     assert_eq!(quota_ratio(&QuotaItem::default()), None);
-    assert_eq!(quota_tone(quota_ratio(&live.quotas[3]), &live.quotas[3].level), QuotaTone::Critical);
+    assert_eq!(
+        quota_tone(quota_ratio(&live.quotas[3]), &live.quotas[3].level),
+        QuotaTone::Critical
+    );
 
     // 侧栏宽度：常规 320，窄窗 clamp(220, 28vw, 320)
     assert_eq!(sidebar_width(1360.0), 320.0);
@@ -792,7 +856,10 @@ fn test_13_donut_segments_and_event_columns() {
     let segs = donut_segments(&[3.0, 1.0]);
     assert_eq!(segs.len(), 2);
     assert!(approx(segs[0].share, 0.75, 1e-9) && approx(segs[1].share, 0.25, 1e-9));
-    assert!((segs[0].start - (-std::f32::consts::FRAC_PI_2 + 1.5 / 78.0)).abs() < 1e-5, "12 点钟起、留半个间隙");
+    assert!(
+        (segs[0].start - (-std::f32::consts::FRAC_PI_2 + 1.5 / 78.0)).abs() < 1e-5,
+        "12 点钟起、留半个间隙"
+    );
     let circ = std::f32::consts::TAU;
     let total: f32 = segs.iter().map(|s| s.sweep).sum::<f32>() + 2.0 * 3.0 / 78.0;
     assert!((total - circ).abs() < 1e-4, "扫角 + 间隙 = 整圆");
@@ -807,7 +874,11 @@ fn test_13_donut_segments_and_event_columns() {
     assert_eq!(w[1], 114.0);
     assert!((w.iter().sum::<f32>() - 840.0).abs() < 1e-3);
     assert_eq!(events_column_widths(1000.0)[1], 274.0);
-    assert_eq!(events_column_widths(500.0)[1], 114.0, "窄于 840 时横向滚动而不是挤压");
+    assert_eq!(
+        events_column_widths(500.0)[1],
+        114.0,
+        "窄于 840 时横向滚动而不是挤压"
+    );
     assert_eq!([w[0], w[2], w[3], w[8]], [148.0, 74.0, 98.0, 78.0]);
 }
 
@@ -828,7 +899,10 @@ fn test_14_price_draft_validation_and_roundtrip() {
     let table = sample_pricing();
     let mut d = PriceDraft::from_table(&table, false);
     assert_eq!(d.rows.len(), 2);
-    assert_eq!(d.rows[0].prices, ["0.27", "1.1", "0.07", ""].map(String::from));
+    assert_eq!(
+        d.rows[0].prices,
+        ["0.27", "1.1", "0.07", ""].map(String::from)
+    );
     assert_eq!(d.rows[0].tags, "Low, High");
     assert!(d.is_valid());
     d.rows[0].prices[3] = "0.5".into();
@@ -841,8 +915,14 @@ fn test_14_price_draft_validation_and_roundtrip() {
     });
     let out = d.to_table(&table).unwrap();
     assert_eq!(out.models.len(), 3);
-    assert_eq!(out.models[0].standard.as_ref().unwrap().cache_write, Some(0.5));
-    assert!(out.models[0].extra.contains_key("officialUrl"), "保存时保留内核新增字段");
+    assert_eq!(
+        out.models[0].standard.as_ref().unwrap().cache_write,
+        Some(0.5)
+    );
+    assert!(
+        out.models[0].extra.contains_key("officialUrl"),
+        "保存时保留内核新增字段"
+    );
     assert!(out.extra.contains_key("updatedAt"));
     assert_eq!(out.models[2].model, "glm-4");
     assert_eq!(out.models[2].standard.as_ref().unwrap().output, Some(2.0));
@@ -890,10 +970,22 @@ fn test_15_onyx_tokens_and_color_mix() {
     assert!(rgb_close(t.primary, 0x2F71E3, 0));
     // 设计稿实测值：顶栏 #1E1D22、时间线竖线 #404044（公式推导允许 ±1 的取整差）
     assert!(rgb_close(t.head_bg(), 0x1E1D22, 1), "{:?}", t.head_bg());
-    assert!(rgb_close(t.trail_line(), 0x404044, 1), "{:?}", t.trail_line());
+    assert!(
+        rgb_close(t.trail_line(), 0x404044, 1),
+        "{:?}",
+        t.trail_line()
+    );
     // success 78% + foreground：#95BD86；error 78% + foreground：#F06B6B
-    assert!(rgb_close(t.success_text(), 0x95BD86, 0), "{:?}", t.success_text());
-    assert!(rgb_close(t.error_text(), 0xF06B6B, 0), "{:?}", t.error_text());
+    assert!(
+        rgb_close(t.success_text(), 0x95BD86, 0),
+        "{:?}",
+        t.success_text()
+    );
+    assert!(
+        rgb_close(t.error_text(), 0xF06B6B, 0),
+        "{:?}",
+        t.error_text()
+    );
     // 额度胶囊叠在卡片上实测 #2E2E32：按 egui_glow 的 gamma 空间预乘混合（src + dst * (1 - a)）验算
     let pill = t.quota_pill();
     let [pr, pg, pb, pa] = pill.to_array();
@@ -908,23 +1000,45 @@ fn test_15_onyx_tokens_and_color_mix() {
     let fa = fa as f32 / 255.0;
     let blue = (fb as f32 + cb as f32 * (1.0 - fa)).round() as i32;
     let css_blue = (227.0 * 0.08 + cb as f32 * 0.92).round() as i32;
-    assert!((blue - css_blue).abs() <= 2, "8% 面积：{blue} vs CSS {css_blue}");
+    assert!(
+        (blue - css_blue).abs() <= 2,
+        "8% 面积：{blue} vs CSS {css_blue}"
+    );
     let _ = (fr, fg);
 
     // color-mix 语义
     assert_eq!(mix(Color32::WHITE, Color32::BLACK, 1.0), Color32::WHITE);
     assert_eq!(mix(Color32::WHITE, Color32::BLACK, 0.0), Color32::BLACK);
-    let half = mix(Color32::from_rgb(200, 0, 0), Color32::from_rgb(0, 0, 100), 0.5);
+    let half = mix(
+        Color32::from_rgb(200, 0, 0),
+        Color32::from_rgb(0, 0, 100),
+        0.5,
+    );
     assert_eq!(half.to_srgba_unmultiplied(), [100, 0, 50, 255]);
     // 与透明混合只改不透明度（gamma 空间预乘存储，低透明度下 RGB 允许少量量化误差）
     let a16 = alpha(t.primary, 0.16);
     let [r, g, b, aa] = css_unmultiply(a16);
-    assert!(rgb_close(Color32::from_rgb(r as u8, g as u8, b as u8), 0x2F71E3, 8));
+    assert!(rgb_close(
+        Color32::from_rgb(r as u8, g as u8, b as u8),
+        0x2F71E3,
+        8
+    ));
     assert!((aa - 0.16).abs() < 0.01);
-    assert_eq!(css_unmultiply(css_rgba(200.0, 100.0, 50.0, 1.0)), [200.0, 100.0, 50.0, 1.0]);
-    assert_eq!(css_rgba(255.0, 255.0, 255.0, 0.5).to_array(), [128, 128, 128, 128]);
+    assert_eq!(
+        css_unmultiply(css_rgba(200.0, 100.0, 50.0, 1.0)),
+        [200.0, 100.0, 50.0, 1.0]
+    );
+    assert_eq!(
+        css_rgba(255.0, 255.0, 255.0, 0.5).to_array(),
+        [128, 128, 128, 128]
+    );
     // 百分比之和小于 100：归一后整体乘以和 / 100 的不透明度
-    let partial = color_mix(Color32::from_rgb(255, 0, 0), 30.0, Color32::from_rgb(0, 0, 255), Some(30.0));
+    let partial = color_mix(
+        Color32::from_rgb(255, 0, 0),
+        30.0,
+        Color32::from_rgb(0, 0, 255),
+        Some(30.0),
+    );
     let [r, _, b, a] = css_unmultiply(partial);
     assert!((r - 128.0).abs() <= 2.0 && (b - 128.0).abs() <= 2.0);
     assert!((a - 0.6).abs() < 0.01);
@@ -946,7 +1060,11 @@ fn test_16_prefs_roundtrip_preserves_other_keys() {
         .unwrap_or(0);
     let dir = std::env::temp_dir().join(format!("as-pt-prefs-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("desktop-prefs.json"), r#"{"theme":"deepseek-whale"}"#).unwrap();
+    std::fs::write(
+        dir.join("desktop-prefs.json"),
+        r#"{"theme":"deepseek-whale"}"#,
+    )
+    .unwrap();
 
     let mut ui = PowertoolsUi::new("http://127.0.0.1:9", None, &dir);
     assert!(ui.sidebar.pinned, "默认固定");
@@ -957,7 +1075,8 @@ fn test_16_prefs_roundtrip_preserves_other_keys() {
     ui.sidebar.prefs_dirty = true;
     ui.save_prefs_if_dirty();
     let raw: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("desktop-prefs.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(dir.join("desktop-prefs.json")).unwrap())
+            .unwrap();
     assert_eq!(raw["theme"], "deepseek-whale", "保留主题偏好");
     assert_eq!(raw["powertools"]["sidebarPinned"], false);
     assert_eq!(raw["powertools"]["range"], "30d");
@@ -1108,8 +1227,14 @@ fn test_18_unsupported_kernel_backs_off_without_spamming() {
         let out = frame(&mut ui, time);
         assert!(!out.shapes.is_empty());
     }
-    assert_eq!(ui.dashboard.overview.failures, 1, "仪表盘失败后按退避重试，不刷屏");
-    assert_eq!(ui.sidebar.poll.failures, 1, "侧栏 live 失败后按退避重试，不刷屏");
+    assert_eq!(
+        ui.dashboard.overview.failures, 1,
+        "仪表盘失败后按退避重试，不刷屏"
+    );
+    assert_eq!(
+        ui.sidebar.poll.failures, 1,
+        "侧栏 live 失败后按退避重试，不刷屏"
+    );
     assert!(ui.sidebar.live.is_none());
     // 过了退避期才再试一次
     time += 11.0;
@@ -1119,11 +1244,18 @@ fn test_18_unsupported_kernel_backs_off_without_spamming() {
     assert_eq!(ui.sidebar.poll.failures, 2);
 
     // 接口不存在：仪表盘显示提示页、不再自动重试；侧栏 live 用本地状态兜底
-    ui.dashboard.overview.accept(ui.dashboard.overview.seq, Err(FetchError::Unsupported), time);
+    ui.dashboard.overview.accept(
+        ui.dashboard.overview.seq,
+        Err(FetchError::Unsupported),
+        time,
+    );
     assert!(ui.dashboard.overview.unsupported());
     let out = frame(&mut ui, time + 1.0);
     assert!(!out.shapes.is_empty());
-    assert!(!ui.dashboard.overview.wants_auto_fetch(time + 10_000.0, 60.0));
+    assert!(!ui
+        .dashboard
+        .overview
+        .wants_auto_fetch(time + 10_000.0, 60.0));
 }
 
 #[test]
@@ -1153,7 +1285,11 @@ fn test_21_orb_only_animates_when_visible() {
         frame(&mut ui);
     }
     assert_eq!(ui.sidebar.orb().mode(), OrbMode::Working);
-    assert_eq!(frozen, ui.sidebar.orb().particles(), "不可见时不占 CPU 推进动画");
+    assert_eq!(
+        frozen,
+        ui.sidebar.orb().particles(),
+        "不可见时不占 CPU 推进动画"
+    );
     // 展开后恢复推进
     ui.sidebar.open_progress = true;
     for _ in 0..5 {
@@ -1175,7 +1311,9 @@ fn test_21_orb_only_animates_when_visible() {
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let mut raw = Vec::new();
     let mut buf = [0u8; 2048];
     loop {
@@ -1239,19 +1377,17 @@ fn test_19_real_loopback_live_pricing_post_and_unsupported() {
         seen
     });
 
-    let client = PtClient::new(&format!("http://127.0.0.1:{port}"), Some("test-token-pt".into()));
+    let client = PtClient::new(
+        &format!("http://127.0.0.1:{port}"),
+        Some("test-token-pt".into()),
+    );
     client.request(
         1,
         PtRequest::Live {
             session_id: Some("s 1&x".into()),
         },
     );
-    client.request(
-        2,
-        PtRequest::Overview {
-            range: "7d".into(),
-        },
-    );
+    client.request(2, PtRequest::Overview { range: "7d".into() });
     client.request(
         3,
         PtRequest::PricingPost {
@@ -1293,8 +1429,13 @@ fn test_19_real_loopback_live_pricing_post_and_unsupported() {
         .iter()
         .find(|r| r.contains("/api/powertools/live"))
         .expect("live 请求");
-    assert!(live_req.starts_with("GET /api/powertools/live?sessionId=s+1%26x HTTP/1.1"), "{live_req}");
-    assert!(live_req.to_ascii_lowercase().contains("x-soul-token: test-token-pt"));
+    assert!(
+        live_req.starts_with("GET /api/powertools/live?sessionId=s+1%26x HTTP/1.1"),
+        "{live_req}"
+    );
+    assert!(live_req
+        .to_ascii_lowercase()
+        .contains("x-soul-token: test-token-pt"));
     let post = seen
         .iter()
         .find(|r| r.starts_with("POST /api/powertools/pricing"))
@@ -1309,7 +1450,10 @@ fn test_19_real_loopback_live_pricing_post_and_unsupported() {
 #[test]
 fn test_20_zero_tofu_labels_and_sources() {
     for label in POWERTOOLS_UI_LABELS {
-        assert!(check_text_no_tofu_symbols(label), "Powertools 文案含易乱码符号: {label}");
+        assert!(
+            check_text_no_tofu_symbols(label),
+            "Powertools 文案含易乱码符号: {label}"
+        );
     }
     for tab in DashTab::ALL {
         assert!(check_text_no_tofu_symbols(tab.label_zh()));

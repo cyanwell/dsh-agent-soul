@@ -178,13 +178,13 @@ impl PowertoolsUi {
         while let Some(ev) = self.client.try_recv() {
             match ev {
                 PtEvent::Live { seq, result } => self.sidebar.accept_live(seq, result, now),
-                PtEvent::Overview { seq, result } => self.dashboard.accept_overview(seq, result, now),
+                PtEvent::Overview { seq, result } => {
+                    self.dashboard.accept_overview(seq, result, now)
+                }
                 PtEvent::Events { seq, result } => self.dashboard.accept_events(seq, result, now),
-                PtEvent::Pricing {
-                    seq,
-                    saved,
-                    result,
-                } => self.dashboard.accept_pricing(seq, saved, result, now),
+                PtEvent::Pricing { seq, saved, result } => {
+                    self.dashboard.accept_pricing(seq, saved, result, now)
+                }
             }
         }
     }

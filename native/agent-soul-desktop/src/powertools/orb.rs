@@ -222,7 +222,11 @@ pub fn particle_target(mode: OrbMode, i: usize, t: f32) -> Particle {
             let outer = i < 84;
             let (idx, cnt) = if outer { (i, 84) } else { (i - 84, 44) };
             let ang = (idx as f32 / cnt as f32) * TAU + if outer { t * 0.22 } else { -t * 0.3 };
-            let rad = if outer { 0.98 + b * 0.07 } else { 0.66 - b * 0.05 };
+            let rad = if outer {
+                0.98 + b * 0.07
+            } else {
+                0.66 - b * 0.05
+            };
             let visible = idx % 2 == 0;
             let (x, y, z) = rot3(
                 ang.cos() * rad,
@@ -329,7 +333,11 @@ pub struct OrbChannels {
 impl OrbChannels {
     pub fn target(mode: OrbMode) -> OrbChannels {
         OrbChannels {
-            edge: if mode == OrbMode::Connecting { 1.0 } else { 0.0 },
+            edge: if mode == OrbMode::Connecting {
+                1.0
+            } else {
+                0.0
+            },
             check: if mode == OrbMode::Complete { 1.0 } else { 0.0 },
             stop: if mode == OrbMode::Stopped { 1.0 } else { 0.0 },
             err: if mode == OrbMode::Error { 1.0 } else { 0.0 },
@@ -432,7 +440,11 @@ impl OrbState {
         if self.settled {
             return false;
         }
-        let dt = if dt.is_finite() { dt.clamp(0.001, 0.05) } else { 0.016 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.001, 0.05)
+        } else {
+            0.016
+        };
         let animated = self.mode.is_animated();
         if animated {
             self.t += dt;
@@ -445,7 +457,13 @@ impl OrbState {
         let mut max_delta = 0.0_f32;
         for (i, pt) in self.particles.iter_mut().enumerate() {
             let tg = particle_target(self.mode, i, self.t);
-            let (dx, dy, dz, da, dr) = (tg.x - pt.x, tg.y - pt.y, tg.z - pt.z, tg.a - pt.a, tg.r - pt.r);
+            let (dx, dy, dz, da, dr) = (
+                tg.x - pt.x,
+                tg.y - pt.y,
+                tg.z - pt.z,
+                tg.a - pt.a,
+                tg.r - pt.r,
+            );
             pt.x += dx * k;
             pt.y += dy * k;
             pt.z += dz * k;
@@ -534,7 +552,9 @@ impl OrbState {
                 let (a0, pa) = (&self.particles[i], &projected[i]);
                 for j in (i + 1)..26.min(ORB_N) {
                     let b0 = &self.particles[j];
-                    let dist = ((a0.x - b0.x).powi(2) + (a0.y - b0.y).powi(2) + (a0.z - b0.z).powi(2)).sqrt();
+                    let dist =
+                        ((a0.x - b0.x).powi(2) + (a0.y - b0.y).powi(2) + (a0.z - b0.z).powi(2))
+                            .sqrt();
                     if dist < 0.95 {
                         let pb = &projected[j];
                         let fade = (1.0 - dist / 0.95)
