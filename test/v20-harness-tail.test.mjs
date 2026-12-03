@@ -195,6 +195,15 @@ test('1. 包尾构建器：统一信封、空包尾不发信封、按包尾起�
   assert.deepEqual(cut, body, '按包尾起点一次切片 = 原正文');
   assert.equal(hasRuntimeTailResidue(cut), false);
   assert.equal(hasRuntimeTailResidue(req.messages), true);
+
+  // 调用方给纯字符串 / 已带信封的字符串 / 不完整对象，也都归一成恰好一层信封
+  const fromStr = attachRuntimeTail(body, '现在：x');
+  assert.ok(fromStr.messages[2].content.startsWith(RUNTIME_TAIL_OPEN + '\n' + RUNTIME_TAIL_PREAMBLE));
+  const fromWrapped = attachRuntimeTail(body, tail.text);
+  assert.equal(fromWrapped.messages[2].content, tail.text, '已带信封的不再套第二层');
+  const fromBad = attachRuntimeTail(body, { kind: 'runtime-tail', text: '只有文本' });
+  assert.equal(fromBad.tail.sections.length, 1);
+  assert.equal(fromBad.messages[2].content.split(RUNTIME_TAIL_OPEN).length - 1, 1);
 });
 
 test('1b. 上下文装配（包尾模式）：system 只含 ①②③，素材 / 时空运行态 / 记忆召回 / 提醒全部进包尾且按序', () => {

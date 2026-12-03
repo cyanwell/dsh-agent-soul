@@ -92,7 +92,7 @@ export function resolveRuntimeTail(raw) {
     return buildRuntimeTail([{ id: 'note', text: s }]);
   }
   if (typeof raw === 'object' && typeof raw.text === 'string' && raw.text.trim()) {
-    if (raw.kind === 'runtime-tail') return raw;
+    if (raw.kind === 'runtime-tail' && Array.isArray(raw.sections) && Number.isFinite(raw.chars)) return raw;
     return resolveRuntimeTail(raw.text);
   }
   return null;
