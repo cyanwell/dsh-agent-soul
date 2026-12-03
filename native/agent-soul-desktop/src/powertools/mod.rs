@@ -32,7 +32,7 @@ pub(crate) const POWERTOOLS_UI_LABELS: &[&str] = &[
     "请求事件",
     "价格",
     "仪表盘",
-    "插件",
+    "设置",
     "子智能体",
     "后台任务",
     "任务进度",
@@ -128,12 +128,19 @@ pub(crate) const POWERTOOLS_UI_LABELS: &[&str] = &[
     "重试",
     "暂无数据",
     "缓存写入",
+    "部分失败",
+    "用量：服务商没有回报",
+    "有请求但还没定价",
+    "加入价格表并填写",
+    "加入已用模型",
+    "从已用的模型开始填写",
 ];
 
 /// 需要主程序切换工作台的导航动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowertoolsNav {
-    Plugins,
+    /// 侧栏导航行「设置」：切到设置工作台
+    Settings,
 }
 
 /// 持久化在 `desktop-prefs.json` 里的键（与主题偏好共存，读改写时保留其它字段）。
@@ -200,35 +207,45 @@ impl PowertoolsUi {
     }
 
     /// Harness 对话台右侧挂载「概览」侧栏（须在 `CentralPanel` 之前调用）。
+    /// 返回需要主程序处理的导航（目前只有「设置」→ 切到设置工作台）。
+    /// `_elapsed` 保留给主程序挂钩的既有签名，侧栏图标不再需要动画时钟。
     pub fn show_sidebar(
         &mut self,
         ctx: &egui::Context,
         chat: &ChatPanelState,
-        elapsed: f32,
+        _elapsed: f32,
     ) -> Option<PowertoolsNav> {
         self.pump(ctx);
         let action = self
             .sidebar
-            .show(ctx, &self.client, &mut self.next_seq, chat, elapsed);
-        let nav = match action {
-            Some(SidebarAction::OpenDashboard(tab)) => {
+            .show(ctx, &self.client, &mut self.next_seq, chat);
+        let nav = action.and_then(|a| self.route(a, ctx));
+        self.save_prefs_if_dirty();
+        nav
+    }
+
+    /// 侧栏动作的去向：仪表盘相关的就地处理，切工作台的交给主程序。
+    pub(crate) fn route(
+        &mut self,
+        action: SidebarAction,
+        ctx: &egui::Context,
+    ) -> Option<PowertoolsNav> {
+        match action {
+            SidebarAction::OpenDashboard(tab) => {
                 self.dashboard.open_tab(tab);
                 None
             }
-            Some(SidebarAction::OpenCacheDrops(session)) => {
+            SidebarAction::OpenCacheDrops(session) => {
                 self.dashboard.open_cache_drops(session.as_deref());
                 None
             }
-            Some(SidebarAction::OpenFullPage) => {
+            SidebarAction::OpenFullPage => {
                 self.dashboard
                     .open_full_page_now(self.client.base_url(), ctx);
                 None
             }
-            Some(SidebarAction::OpenPlugins) => Some(PowertoolsNav::Plugins),
-            None => None,
-        };
-        self.save_prefs_if_dirty();
-        nav
+            SidebarAction::OpenSettings => Some(PowertoolsNav::Settings),
+        }
     }
 
     /// 仪表盘浮窗（任意工作台都可打开；关闭时零开销）。
@@ -329,7 +346,15 @@ impl PowertoolsUi {
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        obj.insert(PREFS_KEY.to_string(), self.prefs_value());
+        // ★ `powertools` 子对象也是合并写：本版本不认识的子键（更新版本写进去的）原样保留
+        let mut mine = obj
+            .get(PREFS_KEY)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let serde_json::Value::Object(cur) = self.prefs_value() {
+            mine.extend(cur);
+        }
+        obj.insert(PREFS_KEY.to_string(), serde_json::Value::Object(mine));
         let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)) else {
             return;
         };

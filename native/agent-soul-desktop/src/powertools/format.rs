@@ -219,17 +219,25 @@ pub enum QuotaTone {
     Critical,
 }
 
-/// 内核给了 `level` 就以它为准；否则按余量阈值（`<10%` critical、`<25%` warning）。
-pub fn quota_tone(pct: Option<f64>, level: &str) -> QuotaTone {
+/// 额度胶囊色调。内核给了 `level` 就以它为准（docs 5.4：颜色以 `level` 为准）。
+///
+/// ★ 只有没给 `level` 的旧形状才按 `pct` 兜底。`pct` 是「胶囊底条的填充比例」——上下文是占用、缓存是命中，
+///   不是设计稿的「剩余额度」，所以不能套「剩余 <10% / <25%」直接比 `pct`（那样占用 9% 会被画成红色）：
+///   - 占用类（上下文、旧形状的预算用量）：占用 ≥90% critical、≥75% warning，即余量 <10% / <25%，与内核同口径；
+///   - 缓存命中：命中越高越好，而「首条没命中」「骤降」只有内核判断得了，客户端不自行着色。
+pub fn quota_tone(key: &str, pct: Option<f64>, level: &str) -> QuotaTone {
     match level.trim().to_ascii_lowercase().as_str() {
         "error" | "critical" | "danger" => return QuotaTone::Critical,
         "warn" | "warning" => return QuotaTone::Warning,
         "ok" | "normal" | "good" => return QuotaTone::Ok,
         _ => {}
     }
+    if key.trim().eq_ignore_ascii_case("cache") {
+        return QuotaTone::Ok;
+    }
     match pct.filter(|p| p.is_finite()).map(normalize_ratio) {
-        Some(p) if p < 0.10 => QuotaTone::Critical,
-        Some(p) if p < 0.25 => QuotaTone::Warning,
+        Some(p) if p >= 0.90 => QuotaTone::Critical,
+        Some(p) if p >= 0.75 => QuotaTone::Warning,
         _ => QuotaTone::Ok,
     }
 }

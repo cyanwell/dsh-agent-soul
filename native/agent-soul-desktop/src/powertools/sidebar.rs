@@ -16,7 +16,6 @@ use crate::chat_panel::ChatPanelState;
 use crate::onyx::{
     alpha, apply_onyx_style, mix, opacity, paint_onyx_icon, sans, OnyxIcon, OnyxTokens,
 };
-use crate::ui_kit::{paint_icon, IconKind};
 use egui::epaint::RectShape;
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Order,
@@ -535,7 +534,36 @@ pub enum SidebarAction {
     OpenCacheDrops(Option<String>),
     /// 「更多」菜单：用系统浏览器打开内核的 /powertools 完整页
     OpenFullPage,
-    OpenPlugins,
+    /// 导航行「设置」：交给主程序切到设置工作台（网页端对应 `/settings`）
+    OpenSettings,
+}
+
+/// 概览侧栏的 4 个导航行：（图标、文案、右侧是否带箭头、动作）。
+///
+/// ★ 两端统一（R2 约定第 3 条）：「仪表盘」「请求事件」「价格」打开仪表盘对应页签，
+///   「设置」离开对话台去设置工作台，所以像网页端一样右附箭头。
+pub fn nav_rows_spec() -> [(OnyxIcon, &'static str, bool, SidebarAction); 4] {
+    [
+        (
+            OnyxIcon::Sliders,
+            "仪表盘",
+            false,
+            SidebarAction::OpenDashboard(DashTab::Overview),
+        ),
+        (
+            OnyxIcon::Activity,
+            "请求事件",
+            false,
+            SidebarAction::OpenDashboard(DashTab::Requests),
+        ),
+        (
+            OnyxIcon::Receipt,
+            "价格",
+            false,
+            SidebarAction::OpenDashboard(DashTab::Pricing),
+        ),
+        (OnyxIcon::Gear, "设置", true, SidebarAction::OpenSettings),
+    ]
 }
 
 pub struct OverviewSidebar {
@@ -724,7 +752,6 @@ impl OverviewSidebar {
         client: &PtClient,
         next_seq: &mut u64,
         chat: &ChatPanelState,
-        elapsed: f32,
     ) -> Option<SidebarAction> {
         let t = crate::onyx::onyx();
         let now = ctx.input(|i| i.time);
@@ -732,15 +759,21 @@ impl OverviewSidebar {
         let local = LocalTurn::from_chat(chat);
         let viewport_w = ctx.screen_rect().width();
         self.resolve_pinned(viewport_w);
+        // ★ 窗口最小化（含收进托盘）时看不见侧栏：不轮询、不推进状态球、不排重绘，
+        //   与网页组件「页面隐藏时暂停」一致。eframe 最小化时仍会按请求的间隔跑帧，不停的话
+        //   等用户回答（breathing 动画态）的几个小时里会一直 30fps 空转。还原窗口时下一帧立即补取。
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
 
-        if let Some(wait) = self.tick_poll(
-            client,
-            next_seq,
-            now,
-            chat.selected_session_id.as_deref(),
-            chat.streaming,
-        ) {
-            ctx.request_repaint_after(Duration::from_secs_f64(wait.clamp(0.05, 300.0)));
+        if !hidden {
+            if let Some(wait) = self.tick_poll(
+                client,
+                next_seq,
+                now,
+                chat.selected_session_id.as_deref(),
+                chat.streaming,
+            ) {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait.clamp(0.05, 300.0)));
+            }
         }
 
         let live_age_ms = if self.live.is_some() {
@@ -758,8 +791,8 @@ impl OverviewSidebar {
 
         // 状态球推进：动画态 30fps 足够细腻；终态收敛期间全速，收敛后停帧不再请求重绘。
         // ★ 只在球真正可见时推进（细栏总显示迷你球；卡片里要「任务进度」展开才显示），看不见就不占 CPU。
-        let card_visible = self.pinned || now < self.peek_until;
-        let orb_visible = !self.pinned || self.open_progress;
+        let card_visible = !hidden && (self.pinned || now < self.peek_until);
+        let orb_visible = !hidden && (!self.pinned || self.open_progress);
         if orb_visible {
             if self.step_orb(view.mode, now) {
                 if view.mode.is_animated() {
@@ -798,7 +831,7 @@ impl OverviewSidebar {
                 }))
                 .show(ctx, |ui| {
                     let max_h = ui.available_height();
-                    if let Some(a) = self.card_ui(ui, t, &view, now, card_w, max_h, elapsed) {
+                    if let Some(a) = self.card_ui(ui, t, &view, now, card_w, max_h) {
                         action = Some(a);
                     }
                 });
@@ -847,7 +880,7 @@ impl OverviewSidebar {
                         .fixed_pos(pos)
                         .show(ctx, |ui| {
                             ui.multiply_opacity(fade);
-                            self.card_ui(ui, t, &view, now, card_w, max_h, elapsed)
+                            self.card_ui(ui, t, &view, now, card_w, max_h)
                         });
                     self.peek_hovered = area.response.contains_pointer();
                     if let Some(a) = area.inner {
@@ -930,7 +963,6 @@ impl OverviewSidebar {
     }
 
     // ── 320px 概览卡片 ───────────────────────────────────────────────────
-    #[allow(clippy::too_many_arguments)]
     fn card_ui(
         &mut self,
         ui: &mut Ui,
@@ -939,7 +971,6 @@ impl OverviewSidebar {
         now: f64,
         card_w: f32,
         max_h: f32,
-        elapsed: f32,
     ) -> Option<SidebarAction> {
         let origin = ui.cursor().min;
         let max_rect = Rect::from_min_size(origin, vec2(card_w, max_h.max(120.0)));
@@ -965,7 +996,7 @@ impl OverviewSidebar {
             .show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.set_width(card_w);
-                if let Some(a) = self.nav_rows(ui, t, elapsed) {
+                if let Some(a) = self.nav_rows(ui, t) {
                     action = Some(a);
                 }
                 self.subagents_section(ui, t);
@@ -1135,33 +1166,8 @@ impl OverviewSidebar {
         action
     }
 
-    fn nav_rows(&mut self, ui: &mut Ui, t: &OnyxTokens, elapsed: f32) -> Option<SidebarAction> {
-        #[derive(Clone, Copy)]
-        enum NavIcon {
-            Onyx(OnyxIcon),
-            Plugin,
-        }
-        let rows: [(NavIcon, &str, bool, SidebarAction); 4] = [
-            (
-                NavIcon::Onyx(OnyxIcon::Sliders),
-                "仪表盘",
-                false,
-                SidebarAction::OpenDashboard(DashTab::Overview),
-            ),
-            (
-                NavIcon::Onyx(OnyxIcon::Activity),
-                "请求事件",
-                false,
-                SidebarAction::OpenDashboard(DashTab::Requests),
-            ),
-            (
-                NavIcon::Onyx(OnyxIcon::Receipt),
-                "价格",
-                false,
-                SidebarAction::OpenDashboard(DashTab::Pricing),
-            ),
-            (NavIcon::Plugin, "插件", true, SidebarAction::OpenPlugins),
-        ];
+    fn nav_rows(&mut self, ui: &mut Ui, t: &OnyxTokens) -> Option<SidebarAction> {
+        let rows = nav_rows_spec();
         let w = ui.available_width();
         let total_h = 2.0 + 32.0 * rows.len() as f32 + (rows.len() - 1) as f32 + 6.0;
         let (area, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
@@ -1184,19 +1190,7 @@ impl OverviewSidebar {
             }
             let fg = mix(t.foreground, t.secondary_foreground, hov);
             let icon_c = pos2(r.left() + 8.0 + 8.0, r.center().y);
-            match icon {
-                NavIcon::Onyx(k) => {
-                    paint_onyx_icon(p, icon_c, 15.0, *k, opacity(fg, 0.88), 1.6, 0.0, false)
-                }
-                NavIcon::Plugin => paint_icon(
-                    p,
-                    icon_c,
-                    15.0,
-                    IconKind::PluginCube,
-                    opacity(fg, 0.88),
-                    elapsed,
-                ),
-            }
+            paint_onyx_icon(p, icon_c, 15.0, *icon, opacity(fg, 0.88), 1.6, 0.0, false);
             p.text(
                 pos2(r.left() + 8.0 + 16.0 + 10.0, r.center().y),
                 Align2::LEFT_CENTER,
@@ -1778,7 +1772,7 @@ impl OverviewSidebar {
         let groups = group_quotas(&quotas);
         let worst = quotas
             .iter()
-            .map(|q| quota_tone(quota_ratio(q), &q.level))
+            .map(|q| quota_tone(&q.key, quota_ratio(q), &q.level))
             .fold(QuotaTone::Ok, |acc, x| match (acc, x) {
                 (QuotaTone::Critical, _) | (_, QuotaTone::Critical) => QuotaTone::Critical,
                 (QuotaTone::Warning, _) | (_, QuotaTone::Warning) => QuotaTone::Warning,
@@ -1938,10 +1932,10 @@ pub fn quota_tooltip(name: &str, q: &QuotaItem) -> String {
     s
 }
 
-/// 72×21 额度微胶囊：左弱右强 + 贴底 2px 进度条（`<10%` critical / `<25%` warning）。
+/// 72×21 额度微胶囊：左弱右强 + 贴底 2px 进度条；色调取内核的 `level`（见 [`quota_tone`]）。
 fn paint_quota_pill(p: &egui::Painter, t: &OnyxTokens, rect: Rect, q: &QuotaItem) {
     let ratio = quota_ratio(q);
-    let tone = quota_tone(ratio, &q.level);
+    let tone = quota_tone(&q.key, ratio, &q.level);
     let (fg, bar) = match tone {
         QuotaTone::Ok => (t.foreground, t.primary),
         QuotaTone::Warning => (t.warning, t.warning),

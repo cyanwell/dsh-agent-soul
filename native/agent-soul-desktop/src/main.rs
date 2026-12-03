@@ -3144,10 +3144,9 @@ impl eframe::App for AgentSoulApp {
         // ── Powertools：Harness 对话台右侧「概览」侧栏（须先于 CentralPanel 挂载） ──
         if self.tab == WorkspaceTab::Chat
             && self.powertools.show_sidebar(ctx, &self.chat, self.elapsed)
-                == Some(powertools::PowertoolsNav::Plugins)
+                == Some(powertools::PowertoolsNav::Settings)
         {
-            self.plugins_hub_tab = PluginsHubSubTab::Plugins;
-            self.switch_to_tab(WorkspaceTab::PluginsHub);
+            self.switch_to_tab(WorkspaceTab::Settings);
         }
 
         // ── 主工作区 ────────────────────────────────────────────────────────

@@ -87,7 +87,7 @@ const LIVE_JSON: &str = r#"{ "sessionId": "s1",
   "quotas": [ { "key": "context", "label": "上下文", "window": "", "used": 42000, "limit": 100000, "pct": 0.42, "level": "ok" },
               { "key": "cache", "label": "前缀缓存", "window": "", "pct": 0.96, "level": "ok" },
               { "key": "cost5h", "label": "花费", "window": "5h", "used": 1.2, "limit": 10, "pct": 0.12, "level": "warn" },
-              { "key": "costWeek", "label": "花费", "window": "周", "used": 9.5, "limit": 10, "pct": 0.05, "level": "" } ] }"#;
+              { "key": "costWeek", "label": "花费", "window": "周", "used": 9.5, "limit": 10, "pct": 0.95, "level": "" } ] }"#;
 
 fn sample_overview() -> OverviewResponse {
     serde_json::from_str(OVERVIEW_JSON).expect("overview")
@@ -195,8 +195,9 @@ fn test_02_contract_json_missing_fields_default_and_unknown_ignored() {
     let it = &ev.items[0];
     assert_eq!(it.id, "7");
     assert_eq!(it.ts, Some(1796271751000.0));
-    assert_eq!(it.input_tokens, 4110);
-    assert_eq!(it.output_tokens, 0);
+    assert_eq!(it.input_tokens, Some(4110));
+    assert_eq!(it.output_tokens, None, "null 保留为「没回报」，不折成 0");
+    assert_eq!(it.cache_read_tokens, None, "缺字段同样是没回报");
     assert_eq!(it.cache_hit_ratio, Some(0.5));
     assert!(it.cache_drop);
     assert_eq!(it.cost_usd, None);
@@ -417,21 +418,55 @@ fn test_07_threshold_tones() {
     assert!(!cost_is_high(None));
     assert!(!cost_is_high(Some(f64::NAN)));
 
-    assert_eq!(quota_tone(Some(0.87), ""), QuotaTone::Ok);
-    assert_eq!(quota_tone(Some(0.24), ""), QuotaTone::Warning);
-    assert_eq!(quota_tone(Some(0.09), ""), QuotaTone::Critical);
+    // 没给 level 的旧形状：pct 是底条填充比例（占用），占用高才告警（docs 5.4）
     assert_eq!(
-        quota_tone(Some(0.9), "warn"),
+        quota_tone("context", Some(0.09), ""),
+        QuotaTone::Ok,
+        "占用 9% 是健康的，不能按「剩余 9%」画红"
+    );
+    assert_eq!(quota_tone("context", Some(0.74), ""), QuotaTone::Ok);
+    assert_eq!(quota_tone("context", Some(0.75), ""), QuotaTone::Warning);
+    assert_eq!(quota_tone("context", Some(0.87), ""), QuotaTone::Warning);
+    assert_eq!(quota_tone("context", Some(0.90), ""), QuotaTone::Critical);
+    assert_eq!(
+        quota_tone("context", Some(96.0), ""),
+        QuotaTone::Critical,
+        "百分数形态"
+    );
+    assert_eq!(
+        quota_tone("budget", Some(0.95), ""),
+        QuotaTone::Critical,
+        "旧形状的预算用量同口径"
+    );
+    // 缓存命中越高越好；首条 / 骤降只有内核判得了，客户端不自行着色
+    assert_eq!(quota_tone("cache", Some(0.03), ""), QuotaTone::Ok);
+    assert_eq!(quota_tone("cache", Some(0.99), ""), QuotaTone::Ok);
+    // 内核 level 永远优先
+    assert_eq!(
+        quota_tone("context", Some(0.1), "warn"),
         QuotaTone::Warning,
         "内核 level 优先"
     );
-    assert_eq!(quota_tone(Some(0.01), "ok"), QuotaTone::Ok);
-    assert_eq!(quota_tone(None, "error"), QuotaTone::Critical);
-    assert_eq!(quota_tone(None, ""), QuotaTone::Ok);
+    assert_eq!(quota_tone("context", Some(0.99), "ok"), QuotaTone::Ok);
+    assert_eq!(quota_tone("cache", Some(0.9), "error"), QuotaTone::Critical);
+    assert_eq!(quota_tone("spend5h", None, "error"), QuotaTone::Critical);
+    assert_eq!(quota_tone("spend5h", None, ""), QuotaTone::Ok);
 
+    // 健康轨：R2 约定按比例分档，mixed 单独成 warning 档
     assert_eq!(bucket_tone("ok", 3, 0), BucketTone::Ok);
-    assert_eq!(bucket_tone("mixed", 2, 1), BucketTone::Error, "含错误优先");
-    assert_eq!(bucket_tone("", 0, 2), BucketTone::Error);
+    assert_eq!(bucket_tone("mixed", 9, 1), BucketTone::Mixed);
+    assert_eq!(
+        bucket_tone("mixed", 0, 0),
+        BucketTone::Mixed,
+        "没计数时信内核"
+    );
+    assert_eq!(bucket_tone("error", 1, 3), BucketTone::Error);
+    assert_eq!(
+        bucket_tone("", 0, 2),
+        BucketTone::Error,
+        "旧形状：含错误即 error"
+    );
+    assert_eq!(bucket_tone("", 5, 1), BucketTone::Error, "旧形状不推 mixed");
     assert_eq!(bucket_tone("empty", 0, 0), BucketTone::Empty);
     assert_eq!(bucket_tone("pending", 0, 0), BucketTone::Pending);
 }
@@ -877,9 +912,17 @@ fn test_12_progress_view_and_quota_grouping() {
     };
     assert_eq!(quota_ratio(&q), Some(0.75));
     assert_eq!(quota_ratio(&QuotaItem::default()), None);
+    // costWeek：level 为空的旧形状，用量 95% → 余量不足一成
+    let week = &live.quotas[3];
     assert_eq!(
-        quota_tone(quota_ratio(&live.quotas[3]), &live.quotas[3].level),
+        quota_tone(&week.key, quota_ratio(week), &week.level),
         QuotaTone::Critical
+    );
+    // cost5h：内核给了 warn 就以它为准
+    let h5 = &live.quotas[2];
+    assert_eq!(
+        quota_tone(&h5.key, quota_ratio(h5), &h5.level),
+        QuotaTone::Warning
     );
 
     // 侧栏宽度：常规 320，窄窗 clamp(220, 28vw, 320)
@@ -932,6 +975,9 @@ fn test_14_price_draft_validation_and_roundtrip() {
     assert!(parse_price("-1").is_err());
     assert!(parse_price("abc").is_err());
     assert!(parse_price("1e400").is_err());
+    // 与内核 MAX_PRICE_USD 同口径：超过 10000 在本端就标红，不等保存时 400
+    assert_eq!(parse_price("10000"), Ok(Some(10000.0)));
+    assert!(parse_price("10000.01").is_err());
     assert_eq!(
         split_tags("Low, High\u{FF0C}XHigh/Max  Medium\u{3001}Turbo"),
         vec!["Low", "High", "XHigh", "Max", "Medium", "Turbo"]
@@ -1634,7 +1680,7 @@ fn test_22_kernel_live_shapes_quotas_progress_and_polling() {
     let cache_q = &live.quotas[1];
     assert_eq!(quota_window(cache_q), "命中");
     assert_eq!(
-        quota_tone(quota_ratio(cache_q), &cache_q.level),
+        quota_tone(&cache_q.key, quota_ratio(cache_q), &cache_q.level),
         QuotaTone::Critical
     );
     for q in &live.quotas {
@@ -2006,6 +2052,540 @@ fn test_28_idle_has_no_polling_or_continuous_repaint() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// 第二轮复核：导航行统一、健康轨 mixed、Token 空值、最小化停帧、偏好合并写
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 一帧侧栏（可带输入事件），返回本帧交给主程序的导航。
+fn sidebar_frame(
+    ctx: &egui::Context,
+    ui: &mut PowertoolsUi,
+    chat: &ChatPanelState,
+    time: &mut f64,
+    raw: egui::RawInput,
+) -> (Option<PowertoolsNav>, egui::FullOutput) {
+    *time += 0.016;
+    let mut raw = raw;
+    raw.time = Some(*time);
+    let mut nav = None;
+    let out = ctx.run(raw, |ctx| {
+        if let Some(n) = ui.show_sidebar(ctx, chat, 1.0) {
+            nav = Some(n);
+        }
+        egui::CentralPanel::default().show(ctx, |_| {});
+    });
+    (nav, out)
+}
+
+/// 在 `pos` 处完整点一下（移入、按下、抬起三帧），返回期间交给主程序的导航。
+fn sidebar_click(
+    ctx: &egui::Context,
+    ui: &mut PowertoolsUi,
+    chat: &ChatPanelState,
+    time: &mut f64,
+    screen: Rect,
+    pos: Pos2,
+) -> Option<PowertoolsNav> {
+    let press = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut nav = None;
+    for ev in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![ev],
+            ..Default::default()
+        };
+        nav = nav.or(sidebar_frame(ctx, ui, chat, time, raw).0);
+    }
+    nav
+}
+
+/// 渲染仪表盘直到浮窗完全显示：egui 的窗口首帧只做尺寸测量不出图、随后淡入，
+/// 所以隔 1 秒跑几帧，取最后一帧（颜色不再被淡入透明度稀释）。
+fn dashboard_settled_frame(ui: &mut PowertoolsUi, screen: Rect) -> egui::FullOutput {
+    let ctx = egui::Context::default();
+    let mut out = None;
+    for i in 0..4 {
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(1.0 + i as f64),
+            ..Default::default()
+        };
+        out = Some(ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        }));
+    }
+    out.unwrap()
+}
+
+/// 同一个 egui 上下文里连续渲染仪表盘，可以按文字找到控件并真点一下。
+struct DashHarness {
+    ctx: egui::Context,
+    time: f64,
+    screen: Rect,
+}
+
+impl DashHarness {
+    fn new() -> Self {
+        Self {
+            ctx: egui::Context::default(),
+            time: 1.0,
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0)),
+        }
+    }
+
+    fn frame(
+        &mut self,
+        ui: &mut PowertoolsUi,
+        dt: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        self.time += dt;
+        let raw = egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        })
+    }
+
+    /// 等浮窗淡入完成后，找到文字正好是 `label` 的控件并点它；找不到返回 false。
+    fn click_text(&mut self, ui: &mut PowertoolsUi, label: &str) -> bool {
+        let mut out = self.frame(ui, 1.0, vec![]);
+        for _ in 0..2 {
+            out = self.frame(ui, 1.0, vec![]);
+        }
+        let Some(pos) = find_text(&out, label) else {
+            return false;
+        };
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(ui, 0.016, vec![egui::Event::PointerMoved(pos)]);
+        self.frame(ui, 0.016, vec![press(true)]);
+        self.frame(ui, 0.016, vec![press(false)]);
+        true
+    }
+}
+
+/// 找到文字为 `label` 的文本形状，返回其中心点。
+fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    fn walk(s: &egui::Shape, label: &str) -> Option<Pos2> {
+        match s {
+            egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, label)),
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|cs| walk(&cs.shape, label))
+}
+
+/// 递归收集一帧里所有矩形的填充色与文字。
+fn collect_shapes(out: &egui::FullOutput) -> (Vec<Color32>, Vec<String>) {
+    fn walk(s: &egui::Shape, fills: &mut Vec<Color32>, texts: &mut Vec<String>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, fills, texts)),
+            egui::Shape::Rect(r) => fills.push(r.fill),
+            egui::Shape::Text(t) => texts.push(t.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    let (mut fills, mut texts) = (Vec::new(), Vec::new());
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut fills, &mut texts);
+    }
+    (fills, texts)
+}
+
+#[test]
+fn test_29_nav_rows_unified_and_settings_switches_workbench() {
+    use super::sidebar::{nav_rows_spec, SidebarAction};
+    // R2 约定第 3 条：两端统一为这四行
+    let spec = nav_rows_spec();
+    let labels: Vec<&str> = spec.iter().map(|r| r.1).collect();
+    assert_eq!(labels, vec!["仪表盘", "请求事件", "价格", "设置"]);
+    assert_eq!(spec[0].3, SidebarAction::OpenDashboard(DashTab::Overview));
+    assert_eq!(spec[1].3, SidebarAction::OpenDashboard(DashTab::Requests));
+    assert_eq!(spec[2].3, SidebarAction::OpenDashboard(DashTab::Pricing));
+    assert_eq!(spec[3].3, SidebarAction::OpenSettings);
+    assert!(spec[3].2 && !spec[0].2, "只有离开对话台的「设置」带箭头");
+    for (_, label, _, _) in &spec {
+        assert!(POWERTOOLS_UI_LABELS.contains(label) && check_text_no_tofu_symbols(label));
+    }
+    assert!(
+        !POWERTOOLS_UI_LABELS.contains(&"插件"),
+        "旧的「插件」行已移除"
+    );
+
+    // 路由：「设置」交给主程序、不开仪表盘；其余三行就地打开仪表盘对应页签
+    let ctx = egui::Context::default();
+    let mut ui = PowertoolsUi::offline();
+    assert_eq!(
+        ui.route(SidebarAction::OpenSettings, &ctx),
+        Some(PowertoolsNav::Settings)
+    );
+    assert!(!ui.dashboard.open);
+
+    // 无头真点击：先渲染一帧拿到导航行的位置，再逐行点
+    let chat = ChatPanelState::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+    let mut ui = PowertoolsUi::offline();
+    ui.sidebar.poll.next_at = f64::MAX;
+    ui.sidebar.pinned_pref = Some(true);
+    let mut time = 1.0;
+    let raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    sidebar_frame(&ctx, &mut ui, &chat, &mut time, raw);
+    let row = |i: usize| {
+        ctx.read_response(egui::Id::new(("pt_overview_nav", i)))
+            .map(|r| r.rect)
+            .expect("导航行已渲染")
+    };
+    let rows: Vec<Rect> = (0..4).map(row).collect();
+    assert!(
+        rows.windows(2)
+            .all(|w| (w[1].top() - w[0].top() - 33.0).abs() < 0.5),
+        "行距 33px"
+    );
+    assert!(
+        rows.iter().all(|r| (r.height() - 32.0).abs() < 0.5),
+        "行高 32px"
+    );
+
+    let nav = sidebar_click(&ctx, &mut ui, &chat, &mut time, screen, rows[3].center());
+    assert_eq!(
+        nav,
+        Some(PowertoolsNav::Settings),
+        "点「设置」切到设置工作台"
+    );
+    assert!(!ui.dashboard.open, "点「设置」不打开仪表盘");
+
+    let nav = sidebar_click(&ctx, &mut ui, &chat, &mut time, screen, rows[1].center());
+    assert_eq!(nav, None);
+    assert!(ui.dashboard.open && ui.dashboard.tab == DashTab::Requests);
+    ui.dashboard.open = false;
+    let nav = sidebar_click(&ctx, &mut ui, &chat, &mut time, screen, rows[2].center());
+    assert_eq!(nav, None);
+    assert!(ui.dashboard.open && ui.dashboard.tab == DashTab::Pricing);
+    ui.dashboard.open = false;
+    sidebar_click(&ctx, &mut ui, &chat, &mut time, screen, rows[0].center());
+    assert!(ui.dashboard.open && ui.dashboard.tab == DashTab::Overview);
+}
+
+/// R2 内核的健康轨形状：同一个模型里 ok / mixed / error / empty 各一桶，外加一桶上一版内核
+/// 「有错也有成功就给 mixed」的错误过半桶。
+const OVERVIEW_HEALTH_R2_JSON: &str = r#"{ "range": "24h", "kpis": [],
+  "health": [ { "model": "deepseek-chat", "provider": "deepseek", "okRatio": 0.7,
+    "buckets": [ { "start": 1, "ok": 5, "error": 0, "state": "ok" },
+                 { "start": 2, "ok": 9, "error": 1, "state": "mixed" },
+                 { "start": 3, "ok": 1, "error": 3, "state": "error" },
+                 { "start": 4, "ok": 0, "error": 0, "state": "empty" },
+                 { "start": 5, "ok": 1, "error": 9, "state": "mixed" } ] } ] }"#;
+
+#[test]
+fn test_30_health_mixed_bucket_paints_warning() {
+    use super::dashboard::bucket_color;
+    let t = &ONYX_DARK;
+    let ok = bucket_color(t, BucketTone::Ok);
+    let mixed = bucket_color(t, BucketTone::Mixed);
+    let err = bucket_color(t, BucketTone::Error);
+    // 半透明色是 gamma 空间预乘的：按 CSS 合成模型还原直通色再比色相
+    let [r, g, b, a] = css_unmultiply(mixed);
+    assert!(
+        (r - 245.0).abs() <= 2.0 && (g - 158.0).abs() <= 2.0 && (b - 11.0).abs() <= 2.0,
+        "mixed 用 --warning #F59E0B：{mixed:?}"
+    );
+    assert!((a - 0.75).abs() < 0.01);
+    assert_eq!(mixed.a(), ok.a(), "透明度与成功格相同");
+    assert!(rgb_close(err, 0xEF4444, 0) && err.a() == 255);
+
+    let ov: OverviewResponse = serde_json::from_str(OVERVIEW_HEALTH_R2_JSON).unwrap();
+    let tones: Vec<BucketTone> = ov.health[0]
+        .buckets
+        .iter()
+        .map(|b| bucket_tone(&b.state, b.ok, b.error))
+        .collect();
+    assert_eq!(
+        tones,
+        vec![
+            BucketTone::Ok,
+            BucketTone::Mixed,
+            BucketTone::Error,
+            BucketTone::Empty,
+            BucketTone::Error
+        ],
+        "最后一桶是上一版内核的 mixed，错误过半按 error 画"
+    );
+
+    // 真渲染：概览页的健康轨里画出了 warning 格，且只有一格
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Overview;
+    ui.dashboard.range = RangeKey::H24;
+    ui.dashboard.overview_range = Some(RangeKey::H24);
+    ui.dashboard.overview.data = Some(ov);
+    ui.dashboard.overview.fetched_at = Some(1.0);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1600.0));
+    let out = dashboard_settled_frame(&mut ui, screen);
+    let (fills, _) = collect_shapes(&out);
+    assert_eq!(
+        fills.iter().filter(|c| **c == mixed).count(),
+        1,
+        "一格 mixed"
+    );
+    assert_eq!(fills.iter().filter(|c| **c == err).count(), 2, "两格 error");
+    assert_eq!(fills.iter().filter(|c| **c == ok).count(), 1, "一格 ok");
+}
+
+#[test]
+fn test_31_events_null_tokens_show_placeholder_not_zero() {
+    use super::dashboard::token_cell;
+    let t = &ONYX_DARK;
+    assert_eq!(token_cell(None, t), ("--".to_string(), t.muted_foreground));
+    assert_eq!(token_cell(Some(0), t).0, "0", "真的是 0 就显示 0");
+    assert_eq!(token_cell(Some(4110), t).0, "4.11K");
+
+    // 内核形状：报错请求四个用量全是 null；其余列有值
+    let ev: EventsResponse = serde_json::from_str(
+        r#"{ "items": [ { "id": "e1", "ts": 1796271751000, "source": "harness", "model": "deepseek-chat",
+             "status": "error", "httpStatus": 429, "error": "rate limited",
+             "inputTokens": null, "outputTokens": null, "cacheReadTokens": null, "cacheWriteTokens": null,
+             "cacheHitRatio": 0.5, "latencyMs": 300, "durationMs": 900, "tokensPerSec": 10, "costUsd": 0.5 } ] }"#,
+    )
+    .unwrap();
+    let it = &ev.items[0];
+    assert!(it.input_tokens.is_none() && it.output_tokens.is_none());
+    assert!(it.cache_read_tokens.is_none() && it.cache_write_tokens.is_none());
+
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Requests;
+    ui.dashboard.events.data = Some(ev);
+    // 远未过期：多帧渲染期间不触发自动刷新（离线客户端的回包会把数据换成错误态）
+    ui.dashboard.events.fetched_at = Some(1e9);
+    let out = dashboard_settled_frame(
+        &mut ui,
+        Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0)),
+    );
+    let (_, texts) = collect_shapes(&out);
+    assert_eq!(
+        texts.iter().filter(|s| s.as_str() == "--").count(),
+        3,
+        "输入 / 缓存读取 / 输出三列显示占位：{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|s| s == "0"),
+        "不能把 null 画成 0：{texts:?}"
+    );
+}
+
+#[test]
+fn test_32_minimized_window_pauses_polling_and_orb() {
+    let ctx = egui::Context::default();
+    let chat = ChatPanelState::default();
+    let mut ui = PowertoolsUi::offline();
+    let mut live: LiveResponse = serde_json::from_str(LIVE_KERNEL_BREATHING_JSON).unwrap();
+    live.active = Some(false);
+    ui.sidebar.live = Some(live);
+    ui.sidebar.pinned_pref = Some(false); // 细栏：迷你球常显
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0));
+    let raw = |minimized: bool| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some(v) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+            v.minimized = Some(minimized);
+        }
+        raw
+    };
+    let mut time = 1.0;
+    let before = ui.sidebar.orb().particles().to_vec();
+    let mut last = None;
+    for _ in 0..12 {
+        last = Some(sidebar_frame(&ctx, &mut ui, &chat, &mut time, raw(true)).1);
+    }
+    assert_eq!(ui.next_seq, 0, "最小化时不轮询 live");
+    assert_eq!(before, ui.sidebar.orb().particles(), "最小化时不推进状态球");
+    assert_eq!(
+        repaint_delay(&last.unwrap()),
+        Duration::MAX,
+        "最小化时不排重绘"
+    );
+
+    // 还原：下一帧立即补取 live，等待确认的呼吸动画恢复 30fps
+    let (_, out) = sidebar_frame(&ctx, &mut ui, &chat, &mut time, raw(false));
+    assert_eq!(ui.next_seq, 1, "还原后立即补取");
+    assert!(repaint_delay(&out) <= Duration::from_millis(40));
+}
+
+#[test]
+fn test_33_prefs_merge_keeps_unknown_powertools_subkeys() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("as-pt-prefs2-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("desktop-prefs.json"),
+        r#"{"theme":"deepseek-whale","notify":{"volume":0.3},"powertools":{"futureKey":42,"range":"24h"}}"#,
+    )
+    .unwrap();
+    let mut ui = PowertoolsUi::new("http://127.0.0.1:9", None, &dir);
+    assert_eq!(ui.dashboard.range, RangeKey::H24);
+    ui.dashboard.range = RangeKey::D30;
+    ui.dashboard.prefs_dirty = true;
+    ui.save_prefs_if_dirty();
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("desktop-prefs.json")).unwrap())
+            .unwrap();
+    assert_eq!(raw["theme"], "deepseek-whale");
+    assert_eq!(raw["notify"]["volume"], 0.3, "其他模块的键不受影响");
+    assert_eq!(raw["powertools"]["futureKey"], 42, "本版本不认识的子键保留");
+    assert_eq!(raw["powertools"]["range"], "30d");
+    assert!(raw["powertools"].get("sidebarPinned").is_none());
+    assert!(
+        !dir.join("desktop-prefs.json.pt.tmp").exists(),
+        "临时文件已换名"
+    );
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_34_pricing_promo_tag_shows_discount_until() {
+    let mut table: PricingTable = serde_json::from_str(PRICING_KERNEL_JSON).unwrap();
+    assert_eq!(
+        table.models[0].discount_until_md().as_deref(),
+        Some("12/31")
+    );
+    let mut bad = table.models[0].clone();
+    for v in ["2026/12/31", "", "2026-13-01", "26-12-31"] {
+        bad.extra
+            .insert("discountUntil".into(), serde_json::Value::String(v.into()));
+        assert_eq!(bad.discount_until_md(), None, "{v}");
+    }
+    // 优惠口径 + 命中优惠价：价格页画出「API 优惠至 12/31」
+    table.mode = "discount".into();
+    table.models[0].discount = Some(PriceSet {
+        input: Some(0.135),
+        ..Default::default()
+    });
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Pricing;
+    ui.dashboard.pricing.data = Some(table);
+    ui.dashboard.pricing.fetched_at = Some(1e9);
+    let out = dashboard_settled_frame(
+        &mut ui,
+        Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0)),
+    );
+    let (_, texts) = collect_shapes(&out);
+    assert!(texts.iter().any(|s| s == "API 优惠至 12/31"), "{texts:?}");
+}
+
+#[test]
+fn test_35_pricing_adds_seen_unpriced_models_in_one_click() {
+    let table: PricingTable = serde_json::from_str(PRICING_KERNEL_JSON).unwrap();
+    let seen = table.unpriced_seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].model.as_str(), seen[0].requests), ("glm-4", 12));
+
+    // 已定价的、空名的、旧内核没有 seenModels 的都不算
+    let mut t2 = table.clone();
+    t2.extra.insert(
+        "seenModels".into(),
+        serde_json::json!([
+            { "model": "deepseek-chat", "requests": 40, "thinking": [], "priced": true },
+            { "model": " ", "requests": 1, "priced": false },
+            { "model": "GLM-4", "requests": 3, "thinking": ["high", "off", "max"], "priced": false },
+            7
+        ]),
+    );
+    assert_eq!(t2.unpriced_seen().len(), 1);
+    assert!(sample_pricing().unpriced_seen().is_empty());
+
+    // 加进草稿：标准价口径，原有行保留，思考深度首字母大写，忽略大小写去重
+    let mut d = PriceDraft::with_seen(&t2);
+    assert!(!d.discount);
+    let models: Vec<&str> = d.rows.iter().map(|r| r.model.as_str()).collect();
+    assert_eq!(models, vec!["deepseek-chat", "GLM-4"]);
+    assert_eq!(d.rows[1].tags, "High, Max");
+    assert_eq!(d.rows[1].origin, None);
+    assert_eq!(d.append_seen(&t2.unpriced_seen()), 0, "再加一次不重复");
+    d.rows[1].prices = ["1".into(), "2".into(), String::new(), String::new()];
+    let body = d.to_table(&t2).unwrap().to_post_body();
+    assert_eq!(body["models"][1]["model"], "GLM-4");
+    assert_eq!(
+        body["models"][1]["thinkingTags"],
+        serde_json::json!(["High", "Max"])
+    );
+    assert!(body.get("seenModels").is_none());
+
+    // 无头真点击：空表 + 有已用模型 → 「从已用的 1 个模型开始填写」→ 草稿里就是 glm-4
+    let mut empty = table.clone();
+    empty.models.clear();
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Pricing;
+    ui.dashboard.pricing.data = Some(empty);
+    ui.dashboard.pricing.fetched_at = Some(1e9);
+    let mut h = DashHarness::new();
+    assert!(h.click_text(&mut ui, "从已用的 1 个模型开始填写"));
+    let draft = ui.dashboard.draft.as_ref().expect("点了就进编辑态");
+    assert_eq!(draft.rows.len(), 1);
+    assert_eq!(
+        (draft.rows[0].model.as_str(), draft.rows[0].tags.as_str()),
+        ("glm-4", "High")
+    );
+
+    // 非空表：提示行 + 「加入价格表并填写」
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Pricing;
+    ui.dashboard.pricing.data = Some(table);
+    ui.dashboard.pricing.fetched_at = Some(1e9);
+    let mut h = DashHarness::new();
+    let out = h.frame(&mut ui, 1.0, vec![]);
+    let out2 = h.frame(&mut ui, 1.0, vec![]);
+    let (_, texts) = collect_shapes(&out2);
+    drop(out);
+    assert!(
+        texts
+            .iter()
+            .any(|s| s == "有请求但还没定价：glm-4（12 次）"),
+        "{texts:?}"
+    );
+    assert!(h.click_text(&mut ui, "加入价格表并填写"));
+    let models: Vec<String> = ui
+        .dashboard
+        .draft
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.model.clone())
+        .collect();
+    assert_eq!(models, vec!["deepseek-chat", "glm-4"]);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // 16. 真内核联调（默认忽略）：在隔离环境里起集成分支内核后手动运行
 //     AS_PT_FIXTURE_DIR=<录下的响应目录> cargo test ... -- --ignored real_kernel
 //     AS_PT_BASE_URL=http://127.0.0.1:27450 AS_PT_TOKEN=<隔离数据目录里的测试令牌>
@@ -2060,6 +2640,17 @@ fn real_kernel_recorded_fixtures_parse() {
             if cost.priced == Some(0) && cost.unpriced.unwrap_or(0) > 0 && range == "overview-30d" {
                 assert!(!has_cost, "{tag}: 全未定价时 costUsd 为 null");
             }
+            // 健康轨按 R2 约定上色：错误占比 >= 0.5 画 error、低于 0.5 画 mixed（新旧内核都成立）
+            for row in &ov.health {
+                for b in &row.buckets {
+                    let tone = bucket_tone(&b.state, b.ok, b.error);
+                    if b.error > 0 && b.error * 2 >= b.ok + b.error {
+                        assert_eq!(tone, BucketTone::Error, "{tag}/{range}: {b:?}");
+                    } else if b.error > 0 {
+                        assert_eq!(tone, BucketTone::Mixed, "{tag}/{range}: {b:?}");
+                    }
+                }
+            }
             checked += 1;
         }
         let (st, body) = fixture(&dir, "overview-badrange").unwrap();
@@ -2085,6 +2676,15 @@ fn real_kernel_recorded_fixtures_parse() {
             }
             if name == "events-error" {
                 assert!(ev.items.iter().all(|e| e.status == "error"));
+                // 报错请求没有用量：四个 Token 字段保留为空，表格显示「--」而不是 0
+                for e in ev.items.iter().filter(|e| e.http_status == Some(429)) {
+                    assert!(
+                        e.input_tokens.is_none() && e.output_tokens.is_none(),
+                        "{e:?}"
+                    );
+                    let t = &ONYX_DARK;
+                    assert_eq!(super::dashboard::token_cell(e.input_tokens, t).0, "--");
+                }
             }
             checked += 1;
         }
@@ -2145,6 +2745,93 @@ fn real_kernel_recorded_fixtures_parse() {
     assert!(checked > 0, "目录里没有录到的响应");
 }
 
+/// 真内核端到端：真的 `PowertoolsUi`（后台运行时 + 侧栏 + 仪表盘）无头跑帧，直到 live 与三页数据都取到，
+/// 再检查实际绘制：报错行的 Token 列画成「--」。
+#[test]
+#[ignore = "需要在隔离环境里起真内核并写入 sess-fixture-a 的请求记录，设置 AS_PT_BASE_URL"]
+fn real_kernel_headless_ui_end_to_end() {
+    let base = std::env::var("AS_PT_BASE_URL").expect("AS_PT_BASE_URL");
+    let token = std::env::var("AS_PT_TOKEN").ok();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("as-pt-e2e-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ui = PowertoolsUi::new(&base, token, &dir);
+    let mut chat = ChatPanelState::default();
+    chat.selected_session_id = Some("sess-fixture-a".into());
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+    let mut time = 1.0;
+    let mut run = |ui: &mut PowertoolsUi, dt: f64| {
+        time += dt;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            let _ = ui.show_sidebar(ctx, &chat, 1.0);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        })
+    };
+    fn wait_until(
+        ui: &mut PowertoolsUi,
+        run: &mut impl FnMut(&mut PowertoolsUi, f64) -> egui::FullOutput,
+        what: &str,
+        done: impl Fn(&PowertoolsUi) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(ui) {
+            assert!(Instant::now() < deadline, "等 {what} 超时");
+            std::thread::sleep(Duration::from_millis(20));
+            run(ui, 0.05);
+        }
+    }
+
+    ui.dashboard.open_tab(DashTab::Overview);
+    wait_until(&mut ui, &mut run, "live + overview", |ui| {
+        ui.sidebar.live.is_some() && ui.dashboard.overview.data.is_some()
+    });
+    assert!(ui.sidebar.live_error.is_none() && ui.dashboard.overview.error.is_none());
+    let live = ui.sidebar.live.clone().unwrap();
+    assert_eq!(live.session_id.as_deref(), Some("sess-fixture-a"));
+    assert!(group_quotas(&live.quotas)
+        .iter()
+        .any(|(g, _)| g == "上下文"));
+    let ov = ui.dashboard.overview.data.clone().unwrap();
+    assert_eq!(ov.heatmap.cells.len(), 371);
+
+    ui.dashboard.open_tab(DashTab::Requests);
+    wait_until(&mut ui, &mut run, "events", |ui| {
+        ui.dashboard.events.data.is_some()
+    });
+    let events = ui.dashboard.events.data.clone().unwrap();
+    assert!(
+        events.items.iter().any(|e| e.input_tokens.is_none()),
+        "夹具里有报错行"
+    );
+    let mut last = None;
+    for _ in 0..3 {
+        last = Some(run(&mut ui, 1.0));
+    }
+    let (_, texts) = collect_shapes(&last.unwrap());
+    assert!(
+        texts.iter().any(|s| s == "--"),
+        "报错行的 Token 列画成「--」"
+    );
+
+    ui.dashboard.open_tab(DashTab::Pricing);
+    wait_until(&mut ui, &mut run, "pricing", |ui| {
+        ui.dashboard.pricing.data.is_some()
+    });
+    assert!(ui.dashboard.pricing.error.is_none());
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn wait_pt_event(client: &PtClient) -> PtEvent {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -2174,11 +2861,21 @@ fn real_kernel_pricing_save_and_live_spend_quotas() {
     let table = pricing_result(wait_pt_event(&client)).expect("GET pricing");
     assert!(table.extra.contains_key("seenModels"));
 
-    // 修复前的做法：GET 回来的整张表原样 POST → 内核 400「不认识的字段」
+    // GET 回来的整张表原样 POST：第一轮内核复核后只读字段（source / updatedAt / seenModels）被忽略，
+    // 空表引导提示也不落盘，所以同样保存成功；本端实际只发白名单字段（见下），两种请求体内核都收。
     client.request(
         2,
         PtRequest::PricingPost {
             body: serde_json::to_value(&table).unwrap(),
+        },
+    );
+    let echoed = pricing_result(wait_pt_event(&client)).expect("原样回写被接受");
+    assert_eq!(echoed.models.len(), table.models.len());
+    // 表上不认识的字段仍然拒收（只放过三个只读字段）
+    client.request(
+        20,
+        PtRequest::PricingPost {
+            body: serde_json::json!({ "mode": "standard", "bogus": 1 }),
         },
     );
     match pricing_result(wait_pt_event(&client)) {
@@ -2186,7 +2883,7 @@ fn real_kernel_pricing_save_and_live_spend_quotas() {
             assert_eq!(status, 400);
             assert!(message.contains("不认识的字段"), "{message}");
         }
-        other => panic!("旧请求体应被拒：{other:?}"),
+        other => panic!("未知字段应被拒：{other:?}"),
     }
 
     // 修复后：只发白名单字段 → 200，返回完整表

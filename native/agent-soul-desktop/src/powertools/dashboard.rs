@@ -14,7 +14,7 @@ use super::format::{
 };
 use super::models::{
     is_error_status, DistItem, EventsResponse, HealthRow, HeatCell, KpiItem, OverviewResponse,
-    PriceModel, PriceSet, PricingTable, RequestEvent,
+    PriceModel, PriceSet, PricingTable, RequestEvent, SeenModel,
 };
 use super::widgets::{
     card_frame, clamp_galley, empty_state, muted_line, number_field, onyx_select, paint_tabular,
@@ -284,14 +284,17 @@ pub fn kpi_ok_error(data: &OverviewResponse) -> (u64, u64) {
     })
 }
 
-/// 价格输入：空串 = 未定价；可带 `$` 前缀；必须是非负有限数。
+/// 单价上限（每百万 Token 美元）：内核 `MAX_PRICE_USD`，超出整表 400（docs 4 节）。
+pub const MAX_UNIT_PRICE: f64 = 10_000.0;
+
+/// 价格输入：空串 = 未定价；可带 `$` 前缀；必须是 0–10000 的有限数（与内核校验同口径，免得保存时才被拒）。
 pub fn parse_price(raw: &str) -> Result<Option<f64>, ()> {
     let s = raw.trim().trim_start_matches('$').trim();
     if s.is_empty() || s == "-" {
         return Ok(None);
     }
     match s.parse::<f64>() {
-        Ok(v) if v.is_finite() && v >= 0.0 => Ok(Some(v)),
+        Ok(v) if v.is_finite() && (0.0..=MAX_UNIT_PRICE).contains(&v) => Ok(Some(v)),
         _ => Err(()),
     }
 }
@@ -309,14 +312,31 @@ pub fn split_tags(raw: &str) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BucketTone {
     Error,
+    /// 有错误但错误占比低于一半：warning 色，透明度与成功格相同
+    Mixed,
     Ok,
     Pending,
     Empty,
 }
 
+/// 单桶色调。
+///
+/// ★ 两端约定（R2 第 2 条）：内核按桶内比例给 `state`——没有请求 `empty`、没有错误 `ok`、
+///   错误 ÷（成功 + 错误）≥ 0.5 为 `error`、低于 0.5 为 `mixed`。`mixed` 用 warning 色。
+/// ★ 上一版内核只要「有错也有成功」就给 `mixed`：这里按同一公式再核一次计数，
+///   错误过半仍画成 error，新旧内核同一桶的颜色一致。
+/// ★ 内核没给 `mixed`（更早的形状、`state` 缺失）时保持原逻辑：含错误即 error。
 pub fn bucket_tone(state: &str, ok: u64, error: u64) -> BucketTone {
     let s = state.trim().to_ascii_lowercase();
-    if error > 0 || s == "error" || s == "mixed" {
+    if s == "mixed" {
+        let total = ok.saturating_add(error);
+        return if total > 0 && error.saturating_mul(2) >= total {
+            BucketTone::Error
+        } else {
+            BucketTone::Mixed
+        };
+    }
+    if error > 0 || s == "error" {
         BucketTone::Error
     } else if ok > 0 || s == "ok" {
         BucketTone::Ok
@@ -375,7 +395,28 @@ pub fn system_open_url(url: &str) -> Result<(), String> {
             .chain(std::iter::once(0))
             .collect::<Vec<u16>>()
     };
+    // ★ 微软文档要求调用 ShellExecute 前先在本线程初始化 COM（协议处理程序可能经 COM / DDE 激活）。
+    //   这里只为这一处声明 ole32 的两个函数，不为此改 Cargo.toml 的 windows-sys features；
+    //   本线程是专门开的一次性线程，用完即反初始化。
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *const core::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    // 调用方已保证 url 是「本机回环 http 地址 + /powertools#页签」（见 full_page_url），这里再兜一道
+    if !url.starts_with("http://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("地址不是本机 http 网址".to_string());
+    }
     let (op, file) = (wide("open"), wide(url));
+    // SAFETY: 保留参数按文档传空；返回 S_OK / S_FALSE（>= 0）时须配对 CoUninitialize。
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
     // SAFETY: 两个以 NUL 结尾的 UTF-16 缓冲在调用期间存活；其余指针参数按文档传空。
     let code = unsafe {
         ShellExecuteW(
@@ -387,6 +428,10 @@ pub fn system_open_url(url: &str) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     } as isize;
+    if hr >= 0 {
+        // SAFETY: 与上面成功的 CoInitializeEx 配对，在同一线程调用。
+        unsafe { CoUninitialize() };
+    }
     // 文档约定：返回值大于 32 表示成功，否则是错误码
     if code > 32 {
         Ok(())
@@ -481,7 +526,7 @@ impl PriceDraft {
                     return Some("模型名重复".to_string());
                 }
                 if r.prices.iter().any(|p| parse_price(p).is_err()) {
-                    return Some("单价需为非负数字，留空表示未定价".to_string());
+                    return Some("单价需为 0 到 10000 之间的数字，留空表示未定价".to_string());
                 }
                 None
             })
@@ -490,6 +535,51 @@ impl PriceDraft {
 
     pub fn is_valid(&self) -> bool {
         self.row_errors().iter().all(Option::is_none)
+    }
+
+    /// 把草稿里还没有的已用模型追加成空价行（模型名忽略大小写去重，思考深度首字母大写，与网页端一致）。
+    /// 返回追加了几行。
+    pub fn append_seen(&mut self, seen: &[SeenModel]) -> usize {
+        let mut have: std::collections::HashSet<String> = self
+            .rows
+            .iter()
+            .map(|r| r.model.trim().to_ascii_lowercase())
+            .collect();
+        let mut added = 0;
+        for s in seen {
+            let model = s.model.trim();
+            if model.is_empty() || !have.insert(model.to_ascii_lowercase()) {
+                continue;
+            }
+            let tags: Vec<String> = s
+                .thinking
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("off"))
+                .map(|t| {
+                    let mut c = t.chars();
+                    c.next()
+                        .map(|f| f.to_uppercase().chain(c).collect())
+                        .unwrap_or_default()
+                })
+                .collect();
+            self.rows.push(PriceDraftRow {
+                group: String::new(),
+                model: model.to_string(),
+                tags: tags.join(", "),
+                prices: Default::default(),
+                origin: None,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    /// 「从已用模型开始填写 / 加入价格表并填写」：按标准价口径打开草稿（新模型先得有标准价），并追加已用未定价模型。
+    pub fn with_seen(table: &PricingTable) -> Self {
+        let mut d = Self::from_table(table, false);
+        d.append_seen(&table.unpriced_seen());
+        d
     }
 
     /// 合成要 POST 的整张价格表：沿用原表的其它字段（含内核新增的未知字段）。
@@ -2127,6 +2217,18 @@ impl Dashboard {
                     });
                 }
             }
+            // 草稿里还缺已用未定价的模型时，给一个一键补齐（标准价草稿才给：新模型得先有标准价）
+            let seen = table.map(|tb| tb.unpriced_seen()).unwrap_or_default();
+            let missing = match &self.draft {
+                Some(d) if !d.discount && !seen.is_empty() => d.clone().append_seen(&seen),
+                _ => 0,
+            };
+            if missing > 0 && secondary_button(ui, t, "加入已用模型", !self.price_saving).clicked()
+            {
+                if let Some(d) = self.draft.as_mut() {
+                    d.append_seen(&seen);
+                }
+            }
         }
     }
 
@@ -2162,26 +2264,71 @@ impl Dashboard {
             return;
         }
 
+        // ★ 内核附带的 seenModels：有请求但还没定价的模型可以一键加入草稿（docs 4 节，与网页端一致），
+        //   免得用户手敲模型名——名字要和请求记录忽略大小写对上才算得出费用。
+        let seen = table.unpriced_seen();
         if table.models.is_empty() {
+            let label = if seen.is_empty() {
+                "添加模型".to_string()
+            } else {
+                format!("从已用的 {} 个模型开始填写", seen.len())
+            };
             if empty_state(
                 ui,
                 t,
                 OnyxIcon::Receipt,
                 "还没有价格数据",
                 "内核没有内置这些模型的价格。点「编辑」添加模型与单价（每百万 Token 美元），未定价的请求费用显示为 -。",
-                Some("添加模型"),
+                Some(label.as_str()),
             ) {
-                let mut d = PriceDraft::from_table(&table, discount);
-                d.rows.push(PriceDraftRow {
-                    group: String::new(),
-                    model: String::new(),
-                    tags: String::new(),
-                    prices: Default::default(),
-                    origin: None,
-                });
+                let d = if seen.is_empty() {
+                    let mut d = PriceDraft::from_table(&table, discount);
+                    d.rows.push(PriceDraftRow {
+                        group: String::new(),
+                        model: String::new(),
+                        tags: String::new(),
+                        prices: Default::default(),
+                        origin: None,
+                    });
+                    d
+                } else {
+                    PriceDraft::with_seen(&table)
+                };
                 self.draft = Some(d);
             }
         } else {
+            if !seen.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                    let names: Vec<String> = seen
+                        .iter()
+                        .take(6)
+                        .map(|s| format!("{}（{} 次）", s.model.trim(), s.requests))
+                        .collect();
+                    let text = format!(
+                        "有请求但还没定价：{}{}",
+                        names.join("、"),
+                        if seen.len() > 6 { " 等" } else { "" }
+                    );
+                    let btn_w = 132.0;
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2((w - btn_w - 10.0).max(120.0), 30.0),
+                        Sense::hover(),
+                    );
+                    text_in(
+                        ui.painter(),
+                        r,
+                        Align2::LEFT_CENTER,
+                        &text,
+                        sans(12.0),
+                        t.muted_foreground,
+                    );
+                    if secondary_button(ui, t, "加入价格表并填写", !self.pricing.loading).clicked()
+                    {
+                        self.draft = Some(PriceDraft::with_seen(&table));
+                    }
+                });
+            }
             card_frame(t).show(ui, |ui| {
                 ui.set_width(w - 2.0);
                 paint_price_table(ui, t, &table, discount, w - 2.0);
@@ -2393,6 +2540,18 @@ fn paint_heatmap(
     }
 }
 
+/// 健康轨格子的填充色：成功 `--success` 0.75、部分失败 `--warning` 0.75（与成功格同透明度）、
+/// 报错 `--error` 不透明、仅记录未完成 `primary 22% + secondary`、无请求 `--secondary`。
+pub fn bucket_color(t: &OnyxTokens, tone: BucketTone) -> Color32 {
+    match tone {
+        BucketTone::Error => t.error,
+        BucketTone::Mixed => opacity(t.warning, 0.75),
+        BucketTone::Ok => opacity(t.success, 0.75),
+        BucketTone::Pending => t.health_pending(),
+        BucketTone::Empty => t.secondary,
+    }
+}
+
 /// 健康轨一行：模型名 135px | 32 桶状态轨 | 成功率 44px。点击模型名返回该模型（下钻到请求事件）。
 fn paint_health_row(
     ui: &mut Ui,
@@ -2458,12 +2617,7 @@ fn paint_health_row(
         let tone = bucket
             .map(|b| bucket_tone(&b.state, b.ok, b.error))
             .unwrap_or(BucketTone::Empty);
-        let color = match tone {
-            BucketTone::Error => t.error,
-            BucketTone::Ok => opacity(t.success, 0.75),
-            BucketTone::Pending => t.health_pending(),
-            BucketTone::Empty => t.secondary,
-        };
+        let color = bucket_color(t, tone);
         p.rect_filled(r, CornerRadius::same(3), color);
         if hover
             .map(|h| r.expand(gap * 0.5).contains(h))
@@ -2472,12 +2626,17 @@ fn paint_health_row(
             let off = local_offset_minutes();
             tip = Some(match bucket {
                 Some(b) => format!(
-                    "{}成功 {} · 错误 {}",
+                    "{}成功 {} · 错误 {}{}",
                     b.start
                         .map(|s| format!("{} 起 · ", fmt_ymd_hm(s, off)))
                         .unwrap_or_default(),
                     b.ok,
-                    b.error
+                    b.error,
+                    if tone == BucketTone::Mixed {
+                        " · 部分失败"
+                    } else {
+                        ""
+                    }
                 ),
                 None => "无请求".to_string(),
             });
@@ -2705,6 +2864,14 @@ pub fn events_column_widths(table_w: f32) -> [f32; 9] {
     out
 }
 
+/// 事件表的 Token 单元格：有值显示紧凑计数（`4.11K`），服务商没回报（`null`）显示弱化的「--」。
+pub fn token_cell(v: Option<u64>, t: &OnyxTokens) -> (String, Color32) {
+    match v {
+        Some(n) => (compact_count(n as f64), t.foreground),
+        None => ("--".to_string(), t.muted_foreground),
+    }
+}
+
 fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table_w: f32, off: i32) {
     let widths = events_column_widths(table_w);
     let total_w: f32 = widths.iter().sum();
@@ -2876,19 +3043,20 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
             t.muted_foreground,
         );
 
-        // 5 输入 / 6 缓存读取 / 8 输出
+        // 5 输入 / 6 缓存读取 / 8 输出：服务商没回报（null）显示「--」，不冒充 0
         for (ci, v) in [
             (4usize, ev.input_tokens),
             (5, ev.cache_read_tokens),
             (7, ev.output_tokens),
         ] {
+            let (text, col) = token_cell(v, t);
             paint_tabular(
                 &p,
                 pos2(cells[ci].right(), cells[ci].center().y),
                 Align2::RIGHT_CENTER,
-                &compact_count(v as f64),
+                &text,
                 13.0,
-                t.foreground,
+                col,
             );
         }
 
@@ -2959,11 +3127,11 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
             if let Some(d) = ev.duration_ms {
                 s.push_str(&format!("\n总耗时 {}", secs(d)));
             }
-            if ev.cache_write_tokens > 0 {
-                s.push_str(&format!(
-                    "\n缓存写入 {}",
-                    compact_count(ev.cache_write_tokens as f64)
-                ));
+            if let Some(w) = ev.cache_write_tokens.filter(|w| *w > 0) {
+                s.push_str(&format!("\n缓存写入 {}", compact_count(w as f64)));
+            }
+            if ev.input_tokens.is_none() && ev.output_tokens.is_none() {
+                s.push_str("\n用量：服务商没有回报");
             }
             if let Some(code) = ev.http_status {
                 s.push_str(&format!("\nHTTP {code}"));
@@ -3082,7 +3250,12 @@ fn paint_price_table(ui: &mut Ui, t: &OnyxTokens, table: &PricingTable, discount
                 }
             }
             if discount && m.has_discount() {
-                paint_tag(&p, t, pos2(tx, ty), "API 优惠", TagStyle::Promo, 18.0);
+                // 设计稿：限时优惠追加琥珀色「API 优惠至 MM/DD」；内核没给截止日就只写「API 优惠」
+                let promo = match m.discount_until_md() {
+                    Some(md) => format!("API 优惠至 {md}"),
+                    None => "API 优惠".to_string(),
+                };
+                paint_tag(&p, t, pos2(tx, ty), &promo, TagStyle::Promo, 18.0);
             }
         }
         if m.is_unpriced() {
