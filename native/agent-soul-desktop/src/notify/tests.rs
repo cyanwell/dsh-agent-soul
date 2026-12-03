@@ -3,12 +3,15 @@
 
 use super::models::*;
 use super::panel::{
-    render_notify_settings_with, render_toasts_with, NotifySettingsState, NOTIFY_UI_LABELS,
+    busy_note, fallback_note, render_notify_settings_with, render_toasts_with, toast_bounds,
+    volume_preview_step, FlashArea, NotifySettingsState, VolumeSliderInput,
+    CACHE_MAX_ENTRIES_RANGE, CACHE_MAX_MB_RANGE, COOLDOWN_SEC_RANGE, MIN_TURN_SEC_RANGE,
+    NOTIFY_UI_LABELS,
 };
 use super::player::{AudioCache, PlaybackBackend};
 use super::service::{
-    describe_http_failure, Backoff, NotifyCommand, NotifyOptions, NotifyService, NotifyUiEvent,
-    SeqTracker, StreamStatus,
+    describe_http_failure, recent_poll_path, Backoff, NotifyCommand, NotifyOptions, NotifyService,
+    NotifyUiEvent, PlayJob, PlayQueue, SeqTracker, StreamStatus,
 };
 use super::sse::{is_notify_event_type, SseItem, SseParser};
 use super::wav::*;
@@ -278,6 +281,10 @@ fn fast_opts() -> NotifyOptions {
         stale_after_ms: 120_000,
         cache_max_entries: 16,
         cache_max_bytes: 4 * 1024 * 1024,
+        play_gap: Duration::from_millis(20),
+        play_hold_max: Duration::from_secs(3),
+        event_play_max_wait: Duration::from_secs(10),
+        event_backlog_max: 3,
     }
 }
 
@@ -464,7 +471,8 @@ fn notify_event_parses_contract_example() {
         ev.audio,
         Some(NotifyAudio {
             url: "/api/notify/chime/done".into(),
-            volume: Some(70)
+            volume: Some(70),
+            mode: None,
         })
     );
     assert_eq!(ev.ts, 1_733_240_000_000);
@@ -1129,6 +1137,21 @@ fn service_falls_back_to_polling_when_stream_is_unavailable() {
     let snap = svc.status_snapshot();
     assert!(snap.last_error.unwrap_or_default().contains("HTTP 404"));
     assert!(polls.load(Ordering::SeqCst) >= 2);
+    // ★ 轮询必须带 client=native：内核据此把只轮询的原生端算作在线，auto 才会把事件路由给本端
+    let recent: Vec<String> = kernel
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.starts_with("/api/notify/recent"))
+        .map(|r| r.path)
+        .collect();
+    assert!(!recent.is_empty());
+    assert!(
+        recent
+            .iter()
+            .all(|p| p.starts_with("/api/notify/recent?client=native&after=")),
+        "{recent:?}"
+    );
+    assert!(recent.iter().any(|p| p.ends_with("after=1")), "补轮询应带上已见过的序号: {recent:?}");
     svc.shutdown();
 }
 
@@ -1531,4 +1554,398 @@ fn notify_labels_and_sources_have_no_tofu_symbols() {
             );
         }
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 复核补充：对齐 docs/notify-api.md 的增补字段、播放排队、退出、角落提示避让
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn poll_path_always_identifies_native_client() {
+    assert_eq!(recent_poll_path(None), "/api/notify/recent?client=native&after=0");
+    assert_eq!(recent_poll_path(Some(42)), "/api/notify/recent?client=native&after=42");
+}
+
+#[test]
+fn notify_event_parses_doc_example_with_additive_fields() {
+    // docs/notify-api.md 第 6 节的事件形状：audio.mode、source、test、fallback + fallbackReason，sessionId 可为 null
+    let line = r#"{"type":"notify","seq":7,"kind":"done","sessionId":null,"title":"测试提示音","text":"这是一条测试","audio":{"url":"/api/notify/chime/done","volume":70,"mode":"chime"},"sink":"native","ts":1733240000000,"source":"test","fallback":"chime","fallbackReason":"常用语音库里找不到这一条\n（可能被删了）","test":true}"#;
+    let ev = NotifyEvent::from_json_str(line).unwrap();
+    assert_eq!(ev.session_id, "");
+    assert_eq!(ev.audio.as_ref().unwrap().mode.as_deref(), Some("chime"));
+    assert_eq!(ev.source, "test");
+    assert!(ev.test);
+    assert_eq!(ev.fallback.as_deref(), Some("chime"));
+    assert_eq!(
+        ev.fallback_reason.as_deref(),
+        Some("常用语音库里找不到这一条 （可能被删了）"),
+        "原因压成单行"
+    );
+    // 没有回退时即使带了原因也不采用；mode 统一小写
+    let ev = NotifyEvent::from_json_str(
+        r#"{"type":"notify","kind":"attention","fallbackReason":"x","audio":{"url":"/api/notify/audio/0123456789abcdef","mode":"TTS"}}"#,
+    )
+    .unwrap();
+    assert!(ev.fallback_reason.is_none());
+    assert_eq!(ev.audio.unwrap().mode.as_deref(), Some("tts"));
+    assert!(!ev.test);
+    // 超长原因截断到 160 字
+    let long = "很".repeat(400);
+    let ev = NotifyEvent::from_value(&json!({ "type": "notify", "kind": "done", "fallback": "chime", "fallbackReason": long })).unwrap();
+    assert_eq!(ev.fallback_reason.unwrap().chars().count(), 160);
+}
+
+#[test]
+fn phrase_items_use_iso_times_null_last_used_and_kernel_url() {
+    let list = parse_phrase_list(&json!({ "items": [
+        { "id": "00112233aabbccdd", "name": "复核", "text": "请确认", "engine": "local", "voice": "",
+          "bytes": 1000, "durationMs": 900, "createdAt": "2026-12-03T10:00:00.000Z", "lastUsedAt": null,
+          "uses": 0, "pinned": true, "url": "/api/notify/audio/00112233aabbccdd" },
+        { "id": "ffeeddccbbaa0099", "text": "旧内核没有 url" }
+    ]}));
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].created_at_ms, Some(1_796_292_000_000));
+    assert_eq!(list[0].last_used_at_ms, None);
+    assert_eq!(list[0].audio_url().as_deref(), Some("/api/notify/audio/00112233aabbccdd"));
+    assert_eq!(list[1].url, None);
+    assert_eq!(list[1].audio_url().as_deref(), Some("/api/notify/audio/ffeeddccbbaa0099"));
+}
+
+#[test]
+fn config_key_source_is_read_only_and_voices_error_is_kept() {
+    let cfg = NotifyConfig::from_value(&json!({ "tts": { "api": { "hasKey": true, "keySource": "ENV" } } }));
+    assert_eq!(cfg.tts.api.key_source, "env");
+    let as_json = serde_json::to_value(&cfg).unwrap();
+    assert!(as_json["tts"]["api"].get("keySource").is_none(), "只读字段不序列化");
+    assert!(as_json["tts"]["api"].get("hasKey").is_none());
+    let mut draft = cfg.clone();
+    draft.volume = 10;
+    assert_eq!(draft.patch_against(&cfg).unwrap(), json!({ "volume": 10 }));
+
+    let v = NotifyVoices::from_value(&json!({ "available": false, "local": [], "error": "  不是 Windows  " }));
+    assert!(!v.available);
+    assert_eq!(v.error.as_deref(), Some("不是 Windows"));
+}
+
+#[test]
+fn settings_state_follows_kernel_readonly_key_fields() {
+    let mut st = NotifySettingsState::default();
+    st.apply(NotifyUiEvent::Config(Ok(NotifyConfig::from_value(&json!({ "volume": 60 })))), 1.0);
+    st.draft.volume = 30; // 改到一半
+    st.apply(
+        NotifyUiEvent::Config(Ok(NotifyConfig::from_value(&json!({
+            "volume": 60, "tts": { "api": { "hasKey": true, "keySource": "dpapi" } }
+        })))),
+        2.0,
+    );
+    assert_eq!(st.draft.volume, 30, "草稿不被吞掉");
+    assert!(st.draft.tts.api.has_key);
+    assert_eq!(st.draft.tts.api.key_source, "dpapi");
+    st.draft.volume = 60; // 改回原值
+    assert!(!st.is_dirty(), "只读字段跟随内核，改回原值后不应再算有改动");
+}
+
+#[test]
+fn numeric_ranges_match_kernel_validation() {
+    // 与内核 src/notify/settings.mjs 的校验一致（真内核联调测试里还会逐个边界实测一遍）
+    assert_eq!(COOLDOWN_SEC_RANGE, 0..=3600);
+    assert_eq!(MIN_TURN_SEC_RANGE, 0..=86_400);
+    assert_eq!(CACHE_MAX_ENTRIES_RANGE, 1..=10_000);
+    assert_eq!(CACHE_MAX_MB_RANGE, 1..=2048);
+}
+
+#[test]
+fn fallback_note_uses_kernel_reason_instead_of_blaming_tts() {
+    assert_eq!(fallback_note(None), "设定的提示内容暂时用不了，已改用默认提示音");
+    assert_eq!(fallback_note(Some("   ")), fallback_note(None));
+    let n = fallback_note(Some("常用语音库里找不到这一条（可能被删了）"));
+    assert!(n.contains("找不到这一条") && n.contains("默认提示音"), "{n}");
+    assert!(!n.contains("语音合成失败"));
+    assert!(fallback_note(Some(&"长".repeat(300))).chars().count() < 90);
+}
+
+#[test]
+fn volume_preview_is_debounced_and_never_fires_while_dragging() {
+    let i = VolumeSliderInput::default();
+    // 拖动中不试听，松手试听一次
+    let drag = VolumeSliderInput { dragged: true, changed: true, ..i };
+    assert_eq!(volume_preview_step(drag, None, 1.0), (None, false));
+    let stop = VolumeSliderInput { drag_stopped: true, ..i };
+    assert_eq!(volume_preview_step(stop, Some(9.0), 1.1), (None, true));
+    // 键盘连调：每次变化都往后推，停手之后只响一次
+    let key = VolumeSliderInput { changed: true, ..i };
+    let (due, now) = volume_preview_step(key, None, 2.0);
+    assert!(!now);
+    let d1 = due.unwrap();
+    assert!(d1 > 2.0);
+    let (due, now) = volume_preview_step(key, due, 2.1);
+    assert!(!now && due.unwrap() > d1);
+    let (same, now) = volume_preview_step(i, due, 2.2);
+    assert!(!now);
+    assert_eq!(same, due);
+    assert_eq!(volume_preview_step(i, due, 5.0), (None, true));
+    assert_eq!(volume_preview_step(i, None, 6.0), (None, false));
+    // 单击滑轨后按住不放：一直顺延到松开
+    let (d, _) = volume_preview_step(key, None, 7.0);
+    let held = VolumeSliderInput { pointer_down: true, ..i };
+    let (d2, now) = volume_preview_step(held, d, 9.0);
+    assert!(!now && d2.unwrap() > 9.0);
+}
+
+#[test]
+fn busy_note_shows_pending_preview_and_never_sticks_on_a_stopped_service() {
+    let mut st = NotifySettingsState::default();
+    assert_eq!(busy_note(&st, FlashArea::Events), None);
+    st.previewing = Some("语音播报".into());
+    assert!(busy_note(&st, FlashArea::Events).unwrap().contains("正在准备试听"));
+    assert_eq!(busy_note(&st, FlashArea::Library), None, "只在发起试听的那一节显示");
+    st.apply(
+        NotifyUiEvent::Played {
+            label: "语音播报".into(),
+            result: Err("合成试听语音失败：x".into()),
+        },
+        1.0,
+    );
+    assert_eq!(busy_note(&st, FlashArea::Events), None);
+    st.testing = Some(NotifyKind::Done);
+    assert!(busy_note(&st, FlashArea::Events).unwrap().contains("任务完成时"));
+
+    // 服务已停止：命令发不出去时不显示「正在准备试听」，而是直接给出中文提示
+    let kernel = FakeKernel::start(|_| Reply::Json(404, "{}".to_string()));
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.shutdown();
+    let mut st = NotifySettingsState::default();
+    st.preview_chime(Some(&svc), NotifyKind::Done, FlashArea::Overview, 1.0);
+    assert!(st.previewing.is_none());
+    let f = st.flash.as_ref().unwrap();
+    assert!(!f.ok && f.area == FlashArea::Overview && f.text.contains("已停止"), "{f:?}");
+}
+
+#[test]
+fn play_queue_merges_caps_backlog_and_keeps_latest_preview() {
+    let mut q = PlayQueue::default();
+    assert!(q.is_empty());
+    let ev = |url: &str, vol: u32| PlayJob::event(url.to_string(), vol);
+    q.push(ev("/api/notify/chime/done", 70), 3);
+    q.push(ev("/api/notify/chime/done", 70), 3); // 同一段声音合并
+    q.push(ev("/api/notify/chime/done", 40), 3); // 音量不同不合并
+    q.push(ev("/api/notify/chime/attention", 70), 3);
+    q.push(ev("/api/notify/audio/0123456789abcdef", 70), 3); // 超出积压上限，挤掉最旧的
+    let left: Vec<(String, u32)> = q.events.iter().map(|j| (j.url.clone(), j.volume)).collect();
+    assert_eq!(
+        left,
+        vec![
+            ("/api/notify/chime/done".to_string(), 40),
+            ("/api/notify/chime/attention".to_string(), 70),
+            ("/api/notify/audio/0123456789abcdef".to_string(), 70),
+        ]
+    );
+    assert_eq!(q.skipped, 2);
+    q.push(PlayJob::preview("/api/notify/chime/done".into(), 10, "a".into()), 3);
+    q.push(PlayJob::preview("/api/notify/chime/done".into(), 20, "b".into()), 3);
+    assert_eq!(q.preview.as_ref().unwrap().label.as_deref(), Some("b"), "连续试听只放最后一次");
+    assert_eq!(q.skipped, 3);
+    assert_eq!(q.events.len(), 3, "试听不占事件队列");
+}
+
+#[test]
+fn wav_duration_is_estimated_from_byte_rate() {
+    let wav = pcm16_wav(1, &vec![0i16; 4000]); // 8000 Hz 单声道 16-bit：4000 个样本 = 500 ms
+    let p = prepare_wav_for_playback(&wav, 1.0).unwrap();
+    assert_eq!(p.duration, Duration::from_millis(500));
+    // 头里的 nAvgBytesPerSec 写坏成 0 时按 采样率 x 块对齐 估算
+    let mut broken = wav.clone();
+    broken[28..32].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(prepare_wav_for_playback(&broken, 1.0).unwrap().duration, Duration::from_millis(500));
+}
+
+/// 8000 Hz 单声道、指定时长的 16-bit PCM。
+fn pcm16_wav_ms(ms: u32, level: i16) -> Vec<u8> {
+    pcm16_wav(1, &vec![level; (8 * ms) as usize])
+}
+
+#[test]
+fn service_plays_event_sounds_one_after_another_and_merges_duplicates() {
+    let long = pcm16_wav_ms(400, 1000);
+    let short = pcm16_wav(1, &[3000, -3000]);
+    let kernel = FakeKernel::start(move |req| {
+        if req.path.starts_with("/api/notify/stream") {
+            Reply::Sse {
+                frames: vec![
+                    sse_frame(&notify_json(1, "attention", "native", "需要处理", "/api/notify/chime/attention", 100)),
+                    sse_frame(&notify_json(2, "done", "native", "完成 1", "/api/notify/chime/done", 100)),
+                    sse_frame(&notify_json(3, "done", "native", "完成 2", "/api/notify/chime/done", 100)),
+                ],
+                hold: Duration::from_secs(3),
+            }
+        } else if req.path.starts_with("/api/notify/recent") {
+            Reply::Json(200, r#"{"items":[],"seq":0}"#.to_string())
+        } else if req.path == "/api/notify/chime/attention" {
+            Reply::Bytes(200, "audio/wav", long.clone())
+        } else if req.path == "/api/notify/chime/done" {
+            Reply::Bytes(200, "audio/wav", short.clone())
+        } else {
+            Reply::Json(404, "{}".to_string())
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("第一条应播放");
+    let t1 = Instant::now();
+    assert_eq!(samples_of(&first).len(), 3200);
+    let second = rx.recv_timeout(Duration::from_secs(5)).expect("第二条应在第一条放完后播放");
+    let gap = t1.elapsed();
+    assert_eq!(samples_of(&second), vec![3000, -3000]);
+    assert!(gap >= Duration::from_millis(350), "不应掐断上一条（只隔了 {gap:?}）");
+    assert!(gap < Duration::from_secs(2), "也不应拖太久（{gap:?}）");
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "排队中两条相同的完成提示音应合并成一次"
+    );
+    assert_eq!(svc.status_snapshot().plays_skipped, 1);
+    assert_eq!(svc.status_snapshot().plays, 2);
+    assert_eq!(svc.take_visible_toasts(Instant::now()).len(), 3, "提示条一条不少");
+    svc.shutdown();
+}
+
+#[test]
+fn service_preview_interrupts_a_long_event_sound_immediately() {
+    let long = pcm16_wav_ms(2000, 1000);
+    let phrase = pcm16_wav(1, &[5000, -5000]);
+    let kernel = FakeKernel::start(move |req| {
+        if req.path.starts_with("/api/notify/stream") {
+            Reply::Sse {
+                frames: vec![sse_frame(&notify_json(1, "attention", "native", "需要处理", "/api/notify/chime/attention", 100))],
+                hold: Duration::from_secs(4),
+            }
+        } else if req.path.starts_with("/api/notify/recent") {
+            Reply::Json(200, r#"{"items":[],"seq":0}"#.to_string())
+        } else if req.path == "/api/notify/chime/attention" {
+            Reply::Bytes(200, "audio/wav", long.clone())
+        } else if req.path == "/api/notify/audio/0123456789abcdef" {
+            Reply::Bytes(200, "audio/wav", phrase.clone())
+        } else {
+            Reply::Json(404, "{}".to_string())
+        }
+    });
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let mut inbox = UiInbox::default();
+    rx.recv_timeout(Duration::from_secs(5)).expect("事件提示音应播放");
+    let t = Instant::now();
+    svc.send(NotifyCommand::PlayPhrase {
+        id: "0123456789abcdef".into(),
+        url: Some("/api/notify/audio/0123456789abcdef".into()),
+        label: "常用语音「复核」".into(),
+        volume: 100,
+    });
+    let clip = rx.recv_timeout(Duration::from_secs(3)).expect("试听应播放");
+    assert_eq!(samples_of(&clip), vec![5000, -5000]);
+    assert!(t.elapsed() < Duration::from_millis(600), "试听不应等 2 秒的事件提示音放完（{:?}）", t.elapsed());
+    let Some(NotifyUiEvent::Played { label, result: Ok(r) }) =
+        inbox.wait(&svc, Duration::from_secs(3), |e| matches!(e, NotifyUiEvent::Played { .. }))
+    else {
+        panic!("应回报试听结果");
+    };
+    assert_eq!(label, "常用语音「复核」");
+    assert_eq!(r.duration_ms, 0);
+    // 内核给的地址不在 /api/notify/ 之下：拒绝，不发请求
+    svc.send(NotifyCommand::PlayPhrase {
+        id: "0123456789abcdef".into(),
+        url: Some("/api/config".into()),
+        label: "坏地址".into(),
+        volume: 100,
+    });
+    let Some(NotifyUiEvent::Played { result: Err(e), .. }) =
+        inbox.wait(&svc, Duration::from_secs(3), |e| matches!(e, NotifyUiEvent::Played { .. }))
+    else {
+        panic!("应拒绝不在白名单里的地址");
+    };
+    assert!(e.contains("/api/notify/"), "{e}");
+    assert!(!kernel.requests().iter().any(|r| r.path == "/api/config"));
+    svc.shutdown();
+}
+
+#[test]
+fn shutdown_is_bounded_even_with_requests_in_flight() {
+    let kernel = FakeKernel::start(|req| {
+        if req.path.starts_with("/api/notify/stream") || req.path == "/api/notify/tts" {
+            // 一直不回完：模拟卡住的事件流与合成
+            Reply::Sse {
+                frames: vec![],
+                hold: Duration::from_secs(8),
+            }
+        } else if req.path.starts_with("/api/notify/recent") {
+            Reply::Json(200, r#"{"items":[],"seq":0}"#.to_string())
+        } else {
+            Reply::Json(404, "{}".to_string())
+        }
+    });
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.send(NotifyCommand::PreviewTts {
+        text: "卡住的合成".into(),
+        engine: None,
+        voice: None,
+        volume: 50,
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !kernel.requests().iter().any(|r| r.path == "/api/notify/tts") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = Instant::now();
+    assert!(svc.shutdown_within(Duration::from_secs(3)), "后台线程应能结束");
+    assert!(t.elapsed() < Duration::from_millis(1500), "关闭不应被在途请求拖住（{:?}）", t.elapsed());
+    assert_eq!(svc.status_snapshot().status, StreamStatus::Stopped);
+    assert!(!svc.send(NotifyCommand::FetchConfig), "关闭后不再接受命令");
+    svc.shutdown(); // 幂等
+}
+
+#[test]
+fn toast_bounds_prefer_area_left_by_panels() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+    let avail = egui::Rect::from_min_max(egui::pos2(0.0, 48.0), egui::pos2(980.0, 770.0));
+    assert_eq!(toast_bounds(screen, avail), avail);
+    // 剩下的区域太窄、或不合法时退回整个窗口
+    let narrow = egui::Rect::from_min_max(egui::pos2(0.0, 48.0), egui::pos2(150.0, 770.0));
+    assert_eq!(toast_bounds(screen, narrow), screen);
+    assert_eq!(toast_bounds(screen, egui::Rect::NOTHING), screen);
+}
+
+#[test]
+fn toasts_stay_clear_of_right_side_panel_and_bottom_bar() {
+    let kernel = FakeKernel::start(|_| Reply::Json(404, "{}".to_string()));
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.push_toast_for_test(Some(NotifyKind::Done), "任务完成", "这一轮做完了");
+    svc.push_toast_for_test(Some(NotifyKind::Attention), "需要你来处理", "智能体在等你回答");
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+        ..Default::default()
+    };
+    // 模拟主窗口：底部状态栏 + 右侧概览侧栏（SidePanel::right）+ 中央区，最后才画提示
+    for _ in 0..3 {
+        let _ = ctx.run(input.clone(), |ctx| {
+            egui::TopBottomPanel::bottom("t_bottom_status")
+                .exact_height(30.0)
+                .show(ctx, |_| {});
+            egui::SidePanel::right("t_overview_sidebar")
+                .resizable(false)
+                .exact_width(300.0)
+                .show(ctx, |_| {});
+            egui::CentralPanel::default().show(ctx, |_| {});
+            render_toasts_with(ctx, Some(&svc));
+        });
+    }
+    let rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("agentsoul_notify_toasts")))
+        .expect("应记录角落提示的区域");
+    let side_left = 1280.0 - 300.0;
+    assert!(rect.right() <= side_left + 0.5, "提示不应压在右侧侧栏上：{rect:?}，侧栏左缘 {side_left}");
+    assert!(rect.right() > side_left - 60.0, "仍应贴着右下角：{rect:?}");
+    assert!(rect.bottom() <= 800.0 - 30.0 + 0.5, "提示不应压在底部状态栏上：{rect:?}");
+    assert!(rect.width() >= 200.0 && rect.height() > 40.0);
+    svc.shutdown();
 }

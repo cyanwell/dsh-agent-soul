@@ -3032,7 +3032,6 @@ impl eframe::App for AgentSoulApp {
         self.elapsed += dt;
         self.drain_api_events(ctx);
         self.poll_periodic();
-        notify::panel::render_notify_toasts(ctx);
 
         // 1. 消费全局 Alt+Space 热键 / 应用内 Alt+Space / 系统托盘激活 / 设置画廊主题切换
         if self.hotkey_service.take_triggered() {
@@ -3134,6 +3133,7 @@ impl eframe::App for AgentSoulApp {
             if self.lingxi_open {
                 self.render_lingxi_launcher_overlay(ctx);
             }
+            notify::panel::render_notify_toasts(ctx);
             return;
         }
 
@@ -3299,6 +3299,9 @@ impl eframe::App for AgentSoulApp {
         // ── Powertools 仪表盘浮窗（任意工作台可开，关闭时零开销） ──────────
         self.powertools.show_dashboard(ctx);
 
+        // 提示音角落提示：放在所有面板之后，只占面板之外区域的右下角（不压右侧概览侧栏与底部状态栏）
+        notify::panel::render_notify_toasts(ctx);
+
         // ── Alt+Space 灵犀极速唤起命令浮层 ─────────────────────────────────
         if self.lingxi_open {
             self.render_lingxi_launcher_overlay(ctx);
@@ -3317,6 +3320,8 @@ impl eframe::App for AgentSoulApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 提示音：断开事件流、停掉后台线程与正在放的声音（最多等 1.5 秒）
+        notify::shutdown();
         if self.lifecycle.is_spawned_by_self() {
             if self.lifecycle.stop_on_exit {
                 self.api.request_graceful_shutdown_blocking();

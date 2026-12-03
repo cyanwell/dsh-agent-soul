@@ -90,11 +90,28 @@ pub(crate) const NOTIFY_UI_LABELS: &[&str] = &[
     "内核未提供提示音接口",
     "内核鉴权未通过，请检查令牌",
     "提示音服务未启动",
-    "语音合成失败，已改用默认提示音",
+    "设定的提示内容暂时用不了，已改用默认提示音",
+    "已改用默认提示音：",
+    API_URL_NOTE,
+    KEY_FROM_ENV_NOTE,
 ];
 
 const FLASH_SECS: f32 = 5.0;
 const CONFIRM_SECS: f32 = 4.0;
+/// 单击滑轨或键盘微调音量后，停手这么久再试听。
+const VOLUME_PREVIEW_SETTLE_SECS: f32 = 0.35;
+
+// 数值输入的范围，与内核 `src/notify/settings.mjs` 的校验一致
+pub(crate) const COOLDOWN_SEC_RANGE: std::ops::RangeInclusive<u32> = 0..=3600;
+pub(crate) const MIN_TURN_SEC_RANGE: std::ops::RangeInclusive<u32> = 0..=86_400;
+pub(crate) const CACHE_MAX_ENTRIES_RANGE: std::ops::RangeInclusive<u32> = 1..=10_000;
+pub(crate) const CACHE_MAX_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=2048;
+
+/// 接口地址的说明，与内核 `speechUrl()` 的拼接规则一致。
+pub(crate) const API_URL_NOTE: &str = "请求发往「接口地址/v1/audio/speech」，需要返回 WAV；地址已以 /v1 结尾时不会重复拼接，也可以直接填完整的 /v1/audio/speech 地址。";
+
+/// 内核优先用环境变量里的密钥（`keySource = env`）。
+pub(crate) const KEY_FROM_ENV_NOTE: &str = "当前使用的是环境变量 AGENT_SOUL_TTS_KEY 里的密钥，它优先于这里保存的密钥；要换密钥请改环境变量。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashArea {
@@ -144,6 +161,10 @@ pub struct NotifySettingsState {
     pub loading_config: bool,
     pub saving: bool,
     save_kind: SaveKind,
+    /// 从哪一节点的「保存设置」，保存结果就提示在哪一节。
+    save_area: FlashArea,
+    /// 单击滑轨或键盘微调音量后，到这个时刻还没再动就试听一次（防连响）。
+    volume_preview_due: Option<f32>,
     pub adding_phrase: bool,
     pub busy_phrase_ids: BTreeSet<String>,
     pub previewing: Option<String>,
@@ -174,6 +195,8 @@ impl Default for NotifySettingsState {
             loading_config: false,
             saving: false,
             save_kind: SaveKind::Full,
+            save_area: FlashArea::Save,
+            volume_preview_due: None,
             adding_phrase: false,
             busy_phrase_ids: BTreeSet::new(),
             previewing: None,
@@ -234,6 +257,9 @@ impl NotifySettingsState {
                 let pristine = self.server.as_ref().map_or(true, |s| *s == self.draft);
                 if pristine {
                     self.draft = cfg.clone();
+                } else {
+                    // 只读字段总跟内核走，免得改回原值后仍因它们不同而一直显示「有未保存的修改」
+                    sync_readonly_fields(&mut self.draft, &cfg);
                 }
                 self.server = Some(cfg);
             }
@@ -246,18 +272,23 @@ impl NotifySettingsState {
                 match self.save_kind {
                     SaveKind::Full => {
                         self.draft = cfg.clone();
-                        self.flash(FlashArea::Save, "提示音设置已保存", true, elapsed);
+                        self.flash(self.save_area, "提示音设置已保存", true, elapsed);
                     }
                     SaveKind::ClearKey => {
-                        self.draft.tts.api.has_key = cfg.tts.api.has_key;
-                        self.flash(FlashArea::Save, "已清除在线 API 密钥", true, elapsed);
+                        sync_readonly_fields(&mut self.draft, &cfg);
+                        let msg = if cfg.tts.api.has_key {
+                            "已清除保存的密钥；当前仍有来自环境变量的密钥在用"
+                        } else {
+                            "已清除在线 API 密钥"
+                        };
+                        self.flash(FlashArea::Save, msg, true, elapsed);
                     }
                 }
                 self.server = Some(cfg);
             }
             NotifyUiEvent::ConfigSaved(Err(e)) => {
                 self.saving = false;
-                self.flash(FlashArea::Save, e, false, elapsed);
+                self.flash(self.save_area, e, false, elapsed);
             }
             NotifyUiEvent::Voices(Ok(v)) => {
                 self.voices = Some(v);
@@ -395,16 +426,18 @@ impl NotifySettingsState {
         Ok(Some(patch))
     }
 
-    fn submit_save(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
+    /// 提交保存；`area` 是点了哪一节的「保存设置」，结果提示就显示在那一节。
+    fn submit_save(&mut self, svc: Option<&NotifyService>, area: FlashArea, elapsed: f32) {
+        self.save_area = area;
         let Some(svc) = svc else {
-            self.flash(FlashArea::Save, "提示音服务未启动，无法保存", false, elapsed);
+            self.flash(area, "提示音服务未启动，无法保存", false, elapsed);
             return;
         };
         match self.build_save_patch() {
-            Err(e) => self.flash(FlashArea::Save, e, false, elapsed),
+            Err(e) => self.flash(area, e, false, elapsed),
             Ok(None) => {
                 self.key_input.clear();
-                self.flash(FlashArea::Save, "没有需要保存的修改", true, elapsed);
+                self.flash(area, "没有需要保存的修改", true, elapsed);
             }
             Ok(Some(patch)) => {
                 // ★ 密钥只写不读：一经提交立即从界面状态清除，不论保存成败
@@ -417,6 +450,7 @@ impl NotifySettingsState {
     }
 
     fn clear_saved_key(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
+        self.save_area = FlashArea::Save;
         let Some(svc) = svc else {
             self.flash(FlashArea::Save, "提示音服务未启动，无法清除密钥", false, elapsed);
             return;
@@ -435,7 +469,7 @@ impl NotifySettingsState {
         self.show_key = false;
     }
 
-    fn preview_chime(
+    pub(crate) fn preview_chime(
         &mut self,
         svc: Option<&NotifyService>,
         kind: NotifyKind,
@@ -446,12 +480,29 @@ impl NotifySettingsState {
             self.flash(area, "提示音服务未启动，无法试听", false, elapsed);
             return;
         };
-        self.preview_area = area;
-        self.previewing = Some("默认提示音".to_string());
-        svc.send(NotifyCommand::PreviewChime {
+        let cmd = NotifyCommand::PreviewChime {
             kind,
             volume: self.draft.volume,
-        });
+        };
+        self.start_preview(svc, area, "默认提示音".to_string(), cmd, elapsed);
+    }
+
+    /// 发出试听命令；只有真的交给了后台才显示「正在准备试听」，免得服务已停止时一直挂着。
+    fn start_preview(
+        &mut self,
+        svc: &NotifyService,
+        area: FlashArea,
+        label: String,
+        cmd: NotifyCommand,
+        elapsed: f32,
+    ) {
+        self.preview_area = area;
+        if svc.send(cmd) {
+            self.previewing = Some(label);
+        } else {
+            self.previewing = None;
+            self.flash(area, "提示音服务已停止，无法试听", false, elapsed);
+        }
     }
 
     /// 按草稿里该事件的提示内容试听（音量、引擎、音色都用草稿值）。
@@ -478,14 +529,13 @@ impl NotifySettingsState {
                     return;
                 };
                 let (engine, voice) = self.draft.engine_and_voice();
-                self.preview_area = FlashArea::Events;
-                self.previewing = Some("语音播报".to_string());
-                svc.send(NotifyCommand::PreviewTts {
+                let cmd = NotifyCommand::PreviewTts {
                     text,
                     engine: Some(engine),
                     voice,
                     volume: self.draft.volume,
-                });
+                };
+                self.start_preview(svc, FlashArea::Events, "语音播报".to_string(), cmd, elapsed);
             }
             "phrase" => {
                 let Some(id) = rule.sound.phrase_id.clone() else {
@@ -496,19 +546,18 @@ impl NotifySettingsState {
                     self.flash(FlashArea::Events, "提示音服务未启动，无法试听", false, elapsed);
                     return;
                 };
-                let label = self
-                    .phrases
-                    .iter()
-                    .find(|p| p.id == id)
+                let found = self.phrases.iter().find(|p| p.id == id);
+                let label = found
                     .map(|p| format!("常用语音「{}」", p.display_name()))
                     .unwrap_or_else(|| "常用语音".to_string());
-                self.preview_area = FlashArea::Events;
-                self.previewing = Some(label.clone());
-                svc.send(NotifyCommand::PlayPhrase {
+                let url = found.and_then(NotifyPhrase::audio_url);
+                let cmd = NotifyCommand::PlayPhrase {
                     id,
-                    label,
+                    url,
+                    label: label.clone(),
                     volume: self.draft.volume,
-                });
+                };
+                self.start_preview(svc, FlashArea::Events, label, cmd, elapsed);
             }
             _ => self.preview_chime(svc, kind, FlashArea::Events, elapsed),
         }
@@ -519,9 +568,10 @@ impl NotifySettingsState {
             self.flash(FlashArea::Events, "提示音服务未启动，无法发送测试提示", false, elapsed);
             return;
         };
-        self.testing = Some(kind);
-        svc.send(NotifyCommand::SendTest { kind });
-        if self.is_dirty() {
+        self.testing = svc.send(NotifyCommand::SendTest { kind }).then_some(kind);
+        if self.testing.is_none() {
+            self.flash(FlashArea::Events, "提示音服务已停止，无法发送测试提示", false, elapsed);
+        } else if self.is_dirty() {
             self.flash(
                 FlashArea::Events,
                 "测试提示按内核里已保存的设置发出；当前修改还没保存",
@@ -562,18 +612,18 @@ impl NotifySettingsState {
 
     fn apply_phrase_action(&mut self, a: PhraseAction, svc: Option<&NotifyService>, elapsed: f32) {
         match a {
-            PhraseAction::Play { id, label } => {
+            PhraseAction::Play { id, url, label } => {
                 let Some(svc) = svc else {
                     self.flash(FlashArea::Library, "提示音服务未启动，无法播放", false, elapsed);
                     return;
                 };
-                self.preview_area = FlashArea::Library;
-                self.previewing = Some(label.clone());
-                svc.send(NotifyCommand::PlayPhrase {
+                let cmd = NotifyCommand::PlayPhrase {
                     id,
-                    label,
+                    url,
+                    label: label.clone(),
                     volume: self.draft.volume,
-                });
+                };
+                self.start_preview(svc, FlashArea::Library, label, cmd, elapsed);
             }
             PhraseAction::TogglePin { id, pinned } => {
                 if let Some(svc) = svc {
@@ -629,13 +679,56 @@ impl NotifySettingsState {
     }
 }
 
+/// 音量滑块本帧的交互。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct VolumeSliderInput {
+    pub drag_stopped: bool,
+    pub dragged: bool,
+    pub changed: bool,
+    pub pointer_down: bool,
+}
+
+/// 音量试听的节流：返回 `(新的待试听时刻, 这一帧是否立刻试听)`。
+///
+/// ★ 拖动中不试听，松手才试听一次；单击滑轨或键盘微调时，停手 [`VOLUME_PREVIEW_SETTLE_SECS`] 再试听一次，
+///   按住方向键连续调也不会一声接一声地响（声音都在内存缓存里，也不会反复下载）。
+pub(crate) fn volume_preview_step(
+    input: VolumeSliderInput,
+    due: Option<f32>,
+    elapsed: f32,
+) -> (Option<f32>, bool) {
+    if input.drag_stopped {
+        return (None, true);
+    }
+    if input.dragged {
+        return (None, false);
+    }
+    if input.changed || (due.is_some() && input.pointer_down) {
+        return (Some(elapsed + VOLUME_PREVIEW_SETTLE_SECS), false);
+    }
+    match due {
+        Some(t) if elapsed >= t => (None, true),
+        other => (other, false),
+    }
+}
+
+/// 只读字段（密钥是否存在、来源）不由界面编辑，总跟内核当前值一致。
+fn sync_readonly_fields(draft: &mut NotifyConfig, server: &NotifyConfig) {
+    draft.tts.api.has_key = server.tts.api.has_key;
+    draft.tts.api.key_source = server.tts.api.key_source.clone();
+}
+
 enum RuleAction {
     Preview,
     SendTest,
 }
 
 enum PhraseAction {
-    Play { id: String, label: String },
+    Play {
+        id: String,
+        url: Option<String>,
+        label: String,
+    },
     TogglePin { id: String, pinned: bool },
     StartRename { id: String, name: String },
     CommitRename,
@@ -680,6 +773,7 @@ fn render_overview_section(
     let mut preview_volume = false;
     let mut reload = false;
     let mut reconnect = false;
+    let mut save = false;
     glass_section_box(ui, palette::AMBER, |ui| {
         ui.horizontal_wrapped(|ui| {
             section_title(ui, IconKind::Play, palette::AMBER, "提示音与语音播报", elapsed);
@@ -752,6 +846,16 @@ fn render_overview_section(
             {
                 reconnect = true;
             }
+            // ★ 开关、音量、播放端都在这一节，「保存设置」却在第三节底部：有改动时这里也给一个，免得改完忘了存
+            if state.has_pending_changes() && state.server.is_some() {
+                let label = if state.saving { "保存中..." } else { "保存设置" };
+                if action_pill_button(ui, Some(IconKind::Check), label, palette::NEON_CYAN, true, elapsed)
+                    .clicked()
+                    && !state.saving
+                {
+                    save = true;
+                }
+            }
         });
 
         ui.add_space(10.0);
@@ -782,14 +886,27 @@ fn render_overview_section(
                     .strong()
                     .color(tp.text_primary),
             );
-            // ★ 松手（含单击滑轨）时试听；键盘微调时每次变化都试听
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                preview_volume = true;
-            }
+            let (due, now) = volume_preview_step(
+                VolumeSliderInput {
+                    drag_stopped: resp.drag_stopped(),
+                    dragged: resp.dragged(),
+                    changed: resp.changed(),
+                    pointer_down: resp.is_pointer_button_down_on(),
+                },
+                state.volume_preview_due,
+                elapsed,
+            );
+            state.volume_preview_due = due;
+            preview_volume |= now;
             if mini_chip(ui, "试听", false, palette::AMBER).clicked() {
+                state.volume_preview_due = None;
                 preview_volume = true;
             }
         });
+        if let Some(due) = state.volume_preview_due {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f32((due - elapsed).max(0.01)));
+        }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("播放端：").size(12.0).color(tp.text_secondary));
@@ -809,7 +926,7 @@ fn render_overview_section(
             ui.label(RichText::new("同类提示冷却").size(12.0).color(tp.text_secondary));
             ui.add(
                 egui::DragValue::new(&mut state.draft.cooldown_sec)
-                    .range(0..=3600)
+                    .range(COOLDOWN_SEC_RANGE)
                     .suffix(" 秒"),
             );
             ui.label(
@@ -822,6 +939,9 @@ fn render_overview_section(
     });
     if reload {
         state.request_reload();
+    }
+    if save {
+        state.submit_save(svc, FlashArea::Overview, elapsed);
     }
     if reconnect {
         if let Some(svc) = svc {
@@ -902,7 +1022,7 @@ fn render_event_rule_card(
                     ui.label(RichText::new("回合至少持续").size(11.5).color(tp.text_secondary));
                     let mut secs = rule.min_turn_sec.unwrap_or(DEFAULT_DONE_MIN_TURN_SEC);
                     if ui
-                        .add(egui::DragValue::new(&mut secs).range(0..=3600).suffix(" 秒"))
+                        .add(egui::DragValue::new(&mut secs).range(MIN_TURN_SEC_RANGE).suffix(" 秒"))
                         .changed()
                     {
                         rule.min_turn_sec = Some(secs);
@@ -1069,7 +1189,7 @@ fn render_engine_section(
                     &mut cols[0],
                     "接口地址",
                     &mut state.draft.tts.api.base_url,
-                    "OpenAI 兼容服务的基础地址，例如 https://api.openai.com/v1",
+                    "https://api.openai.com/v1（填到 /v1 或只填域名都行）",
                     false,
                 );
                 labeled_input_box(
@@ -1080,6 +1200,11 @@ fn render_engine_section(
                     false,
                 );
             });
+            ui.label(
+                RichText::new(API_URL_NOTE)
+                    .size(11.0)
+                    .color(tp.text_muted),
+            );
             ui.add_space(6.0);
             ui.columns(2, |cols| {
                 labeled_input_box(
@@ -1119,6 +1244,13 @@ fn render_engine_section(
                         .color(tp.text_muted),
                 );
             });
+            if state.draft.tts.api.key_source == "env" {
+                ui.label(
+                    RichText::new(KEY_FROM_ENV_NOTE)
+                        .size(11.0)
+                        .color(palette::AMBER),
+                );
+            }
             let uses_tts = NotifyKind::ALL
                 .iter()
                 .any(|k| state.draft.rule(*k).sound.mode == "tts");
@@ -1169,11 +1301,12 @@ fn render_engine_section(
             if let Some(e) = &state.voices_error {
                 ui.label(RichText::new(e.as_str()).size(11.0).color(palette::SOFT_RED));
             } else if state.voices.is_some() && !available {
-                ui.label(
-                    RichText::new("本机语音合成不可用（只在 Windows 上提供），可以改用在线 API。")
-                        .size(11.0)
-                        .color(palette::AMBER),
-                );
+                let mut msg =
+                    "本机语音合成不可用（只在 Windows 上提供），可以改用在线 API。".to_string();
+                if let Some(why) = state.voices.as_ref().and_then(|v| v.error.as_deref()) {
+                    msg.push_str(&format!("原因：{}", truncate_chars(why, 120)));
+                }
+                ui.label(RichText::new(msg).size(11.0).color(palette::AMBER));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1199,14 +1332,15 @@ fn render_engine_section(
                     .size(11.5)
                     .color(tp.text_secondary),
             );
+            // ★ 范围与内核校验一致（条数 1–10000、大小 1–2048 MB），超出的值保存时会被 400 拒绝
             ui.add(
                 egui::DragValue::new(&mut state.draft.cache.max_entries)
-                    .range(0..=100_000)
+                    .range(CACHE_MAX_ENTRIES_RANGE)
                     .suffix(" 条"),
             );
             ui.add(
                 egui::DragValue::new(&mut state.draft.cache.max_mb)
-                    .range(0..=100_000)
+                    .range(CACHE_MAX_MB_RANGE)
                     .suffix(" MB"),
             );
         });
@@ -1238,7 +1372,7 @@ fn render_engine_section(
         render_flash(ui, state, FlashArea::Save, elapsed);
     });
     if save_clicked {
-        state.submit_save(svc, elapsed);
+        state.submit_save(svc, FlashArea::Save, elapsed);
     }
     if revert_clicked {
         state.revert();
@@ -1469,6 +1603,7 @@ fn render_phrase_row(
                 if mini_chip(ui, "播放", false, accent).clicked() {
                     actions.push(PhraseAction::Play {
                         id: p.id.clone(),
+                        url: p.audio_url(),
                         label: format!("常用语音「{}」", p.display_name()),
                     });
                 }
@@ -1511,9 +1646,30 @@ fn render_phrase_row(
 // ── 渲染：右下角提示 ──────────────────────────────────────────────────────────
 
 /// 每帧调用：在界面右下角显示提示事件（不拦截点击，鼠标移上去会淡出，几秒后自动消失）。
+///
+/// ★ 要在本帧所有面板（顶栏、底栏、右侧 Powertools 概览侧栏等）都布局完之后调用：
+///   提示只摆在面板之外剩下的区域（`ctx.available_rect()`）的右下角，不压在侧栏、状态栏上。
 pub fn render_notify_toasts(ctx: &egui::Context) {
     render_toasts_with(ctx, super::service());
 }
+
+/// 提示条可以摆放的区域：面板之外剩下的区域；太窄（例如窗口被拖得很小）时退回整个窗口。
+pub(crate) fn toast_bounds(screen: egui::Rect, available: egui::Rect) -> egui::Rect {
+    let usable = available.is_finite()
+        && available.is_positive()
+        && screen.contains_rect(available.shrink(0.5))
+        && available.width() >= TOAST_MIN_WIDTH + 2.0 * TOAST_MARGIN
+        && available.height() >= 80.0;
+    if usable {
+        available
+    } else {
+        screen
+    }
+}
+
+const TOAST_MARGIN: f32 = 14.0;
+const TOAST_MIN_WIDTH: f32 = 200.0;
+const TOAST_MAX_WIDTH: f32 = 320.0;
 
 pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService>) {
     let Some(svc) = svc else {
@@ -1525,8 +1681,8 @@ pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService
         return;
     }
     let area_id = Id::new("agentsoul_notify_toasts");
-    let screen = ctx.screen_rect();
-    let width = (screen.width() - 32.0).clamp(200.0, 320.0);
+    let bounds = toast_bounds(ctx.screen_rect(), ctx.available_rect());
+    let width = (bounds.width() - 2.0 * TOAST_MARGIN).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
     // ★ 提示不拦截点击；鼠标移到上面时淡到很低的不透明度，不挡住下面的内容
     let hovered = ctx
         .pointer_hover_pos()
@@ -1537,7 +1693,8 @@ pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService
     let ttl = TOAST_TTL.as_secs_f32();
     egui::Area::new(area_id)
         .order(Order::Tooltip)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -40.0))
+        .constrain_to(bounds)
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-TOAST_MARGIN, -TOAST_MARGIN))
         .interactable(false)
         .show(ctx, |ui| {
             ui.set_min_width(width);
@@ -1593,7 +1750,7 @@ fn paint_toast_card(ui: &mut Ui, t: &NotifyToast, width: f32, progress: f32, ani
             }
             if t.fallback {
                 ui.label(
-                    RichText::new("语音合成失败，已改用默认提示音")
+                    RichText::new(fallback_note(t.fallback_reason.as_deref()))
                         .size(10.5)
                         .color(tp.text_muted),
                 );
@@ -1610,6 +1767,16 @@ fn paint_toast_card(ui: &mut Ui, t: &NotifyToast, width: f32, progress: f32, ani
             [pos2(x0, y), pos2(x0 + (r.width() - 24.0) * remain, y)],
             Stroke::new(1.5_f32, palette::with_alpha(accent, 170)),
         );
+    }
+}
+
+/// 回退提示：内核给了原因就带上（例如常用语音被删、合成超时），没给时用通用说法。
+///
+/// ★ 回退不一定是「语音合成失败」：选的常用语音被删了也会回退，所以不能写死成合成失败。
+pub(crate) fn fallback_note(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => format!("已改用默认提示音：{}", truncate_chars(r, 60)),
+        None => "设定的提示内容暂时用不了，已改用默认提示音".to_string(),
     }
 }
 
@@ -1632,7 +1799,28 @@ fn input_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         .show(ui, add_contents);
 }
 
+/// 这一节有没有在等后台结果（试听要现场合成时可能要几秒）；返回要显示的说明。
+pub(crate) fn busy_note(state: &NotifySettingsState, area: FlashArea) -> Option<String> {
+    if let Some(label) = state.previewing.as_deref().filter(|_| state.preview_area == area) {
+        return Some(format!("正在准备试听：{}...", truncate_chars(label, 40)));
+    }
+    if area == FlashArea::Events {
+        if let Some(kind) = state.testing {
+            return Some(format!("正在请求内核发送「{}」测试提示...", kind.label_zh()));
+        }
+    }
+    None
+}
+
 fn render_flash(ui: &mut Ui, state: &NotifySettingsState, area: FlashArea, elapsed: f32) {
+    if let Some(note) = busy_note(state, area) {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(note)
+                .size(11.0)
+                .color(active_palette().text_muted),
+        );
+    }
     let Some(f) = &state.flash else {
         return;
     };
@@ -1693,7 +1881,7 @@ fn stream_status_view(snap: Option<&NotifyStatusSnapshot>) -> (String, Color32, 
 
 fn play_on_hint(play_on: &str) -> String {
     match play_on {
-        "auto" => "自动：原生桌面端连着事件流时只由原生端播放，否则由网页端播放".to_string(),
+        "auto" => "自动：原生桌面端在线（连着事件流，或正在轮询兜底）时只由原生端播放，否则由网页端播放".to_string(),
         "native" => "只在原生桌面端播放".to_string(),
         "web" => "只在网页端播放，原生桌面端不提示".to_string(),
         "both" => "原生桌面端和网页端都播放".to_string(),

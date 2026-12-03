@@ -336,6 +336,9 @@ pub struct NotifyTtsApi {
     /// ★ 密钥只写不读：内核只回 `hasKey`，保存时永不回传（不参与序列化与差异比较）。
     #[serde(skip_serializing)]
     pub has_key: bool,
+    /// 密钥来源标签（内核增补字段 `keySource`）：`dpapi` / `env` / `none`，只读、不回传。
+    #[serde(skip_serializing)]
+    pub key_source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -392,6 +395,7 @@ impl Default for NotifyConfig {
                     voice: "alloy".to_string(),
                     format: "wav".to_string(),
                     has_key: false,
+                    key_source: String::new(),
                 },
             },
             cache: NotifyCacheConfig {
@@ -466,6 +470,9 @@ impl NotifyConfig {
                 }
                 if let Some(b) = json_bool(a, "hasKey") {
                     c.tts.api.has_key = b;
+                }
+                if let Some(s) = json_str(a, "keySource") {
+                    c.tts.api.key_source = s.trim().to_ascii_lowercase();
                 }
             }
         }
@@ -600,6 +607,8 @@ pub struct NotifyAudio {
     pub url: String,
     /// 0–100；缺省时按 [`DEFAULT_VOLUME`] 播放。
     pub volume: Option<u32>,
+    /// 实际用的声音（内核增补字段 `audio.mode`）：`chime` / `tts` / `phrase`；旧内核不带时为 `None`。
+    pub mode: Option<String>,
 }
 
 /// 事件流里的一条提示事件（`type: "notify"`）。
@@ -613,8 +622,14 @@ pub struct NotifyEvent {
     pub audio: Option<NotifyAudio>,
     pub sink: String,
     pub ts: i64,
-    /// TTS 合成失败回退到 chime 时为 `Some("chime")`。
+    /// 语音播报失败或常用语音找不到、已回退默认提示音时为 `Some("chime")`。
     pub fallback: Option<String>,
+    /// 回退的中文原因（内核增补字段 `fallbackReason`，≤ 160 字）。
+    pub fallback_reason: Option<String>,
+    /// 事件来源（内核增补字段 `source`）：`turn` / `ask_user` / `test`。
+    pub source: String,
+    /// 设置页「发送测试提示」发出的事件（内核增补字段 `test`）。
+    pub test: bool,
 }
 
 impl NotifyEvent {
@@ -637,7 +652,18 @@ impl NotifyEvent {
             Some(NotifyAudio {
                 url,
                 volume: json_u64(a, "volume").map(|n| n.min(100) as u32),
+                mode: json_str(a, "mode")
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .filter(|m| !m.is_empty()),
             })
+        });
+        let fallback = json_str(o, "fallback").filter(|s| !s.trim().is_empty());
+        // ★ 只在确实回退时才带原因；原因来自内核，按单行、限长处理后才进界面
+        let fallback_reason = fallback.as_ref().and_then(|_| {
+            json_str(o, "fallbackReason")
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(160).collect::<String>())
         });
         Some(Self {
             seq: json_u64(o, "seq").unwrap_or(0),
@@ -651,7 +677,13 @@ impl NotifyEvent {
             audio,
             sink: json_str(o, "sink").unwrap_or_default(),
             ts: json_i64(o, "ts").unwrap_or(0),
-            fallback: json_str(o, "fallback").filter(|s| !s.trim().is_empty()),
+            fallback,
+            fallback_reason,
+            source: json_str(o, "source")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase(),
+            test: json_bool(o, "test").unwrap_or(false),
         })
     }
 
@@ -724,6 +756,8 @@ impl NotifyVoice {
 pub struct NotifyVoices {
     pub available: bool,
     pub local: Vec<NotifyVoice>,
+    /// 不可用的原因（内核增补字段 `error`）。
+    pub error: Option<String>,
 }
 
 impl NotifyVoices {
@@ -754,6 +788,9 @@ impl NotifyVoices {
         Self {
             available: json_bool(o, "available").unwrap_or(!local.is_empty()),
             local,
+            error: json_str(o, "error")
+                .map(|s| s.trim().chars().take(200).collect::<String>())
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -772,6 +809,8 @@ pub struct NotifyPhrase {
     pub last_used_at_ms: Option<i64>,
     pub uses: u64,
     pub pinned: bool,
+    /// 音频地址（内核增补字段 `url`）；旧内核不带时按 id 拼出 `/api/notify/audio/<id>`。
+    pub url: Option<String>,
 }
 
 impl NotifyPhrase {
@@ -793,7 +832,15 @@ impl NotifyPhrase {
             last_used_at_ms: json_time_ms(o, "lastUsedAt"),
             uses: json_u64(o, "uses").unwrap_or(0),
             pinned: json_bool(o, "pinned").unwrap_or(false),
+            url: json_str(o, "url")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         })
+    }
+
+    /// 播放用的地址：优先用内核给的 `url`，没有时按 id 拼；最终仍要过 [`resolve_audio_path`] 的白名单。
+    pub fn audio_url(&self) -> Option<String> {
+        self.url.clone().or_else(|| audio_path_for_id(&self.id))
     }
 
     /// 兼容直接返回条目，或包在 `item` / `phrase` 里。

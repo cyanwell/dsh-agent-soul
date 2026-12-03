@@ -2,8 +2,10 @@
 //!
 //! - 事件流：`GET /api/notify/stream?client=native`（SSE）。断线按指数退避重连；
 //!   退避等待期间轮询 `/api/notify/recent?after=<seq>` 兜底；每次连上后补一次轮询，补齐断线期间漏掉的事件。
+//!   轮询一律带 `client=native`：内核据此把只轮询、没连上事件流的原生端也算作在线（`playOn=auto` 时才会路由给本端）。
 //! - 只处理 `sink` 为 `native` 或 `all` 的事件：推一条界面角落提示，并把 `audio.url` 交给播放队列。
 //! - 播放队列串行执行：取音频（内存缓存）→ 规整 WAV、按事件音量缩放 → 系统播放。
+//!   事件提示音依次放、不互相掐断（见 [`PlayQueue`]）；设置页试听立即打断当前声音。
 //! - 设置页的读写、试听、常用语音库操作也在这里异步执行，结果经通道回到界面线程。
 
 use super::models::{
@@ -31,6 +33,18 @@ use tokio::sync::{mpsc, Notify};
 use url::Url;
 
 pub const STREAM_PATH: &str = "/api/notify/stream?client=native";
+
+/// 轮询兜底的地址。
+///
+/// ★ 必须带 `client=native`：内核只把「连着事件流」或「20 秒内带 client=native 轮询过」的原生端算作在线，
+///   不带的话事件流断开期间 `playOn=auto` 的事件会路由给网页端（`sink=web`），本端轮询到了也不该响。
+/// ★ 事件流本身不带 `after=`：每次连上后都会补一次轮询（覆盖面比内核的 60 秒补发窗口更大），两条来源按 `(seq, ts)` 去重。
+pub(crate) fn recent_poll_path(after: Option<u64>) -> String {
+    format!("/api/notify/recent?client=native&after={}", after.unwrap_or(0))
+}
+
+/// 退出时最多等后台线程这么久，免得一条卡住的请求拖住窗口关闭。
+const SHUTDOWN_JOIN_MAX: Duration = Duration::from_millis(1500);
 /// 角落提示显示时长。
 pub const TOAST_TTL: Duration = Duration::from_secs(6);
 /// 同时显示的提示条数上限。
@@ -59,6 +73,14 @@ pub struct NotifyOptions {
     pub stale_after_ms: i64,
     pub cache_max_entries: usize,
     pub cache_max_bytes: usize,
+    /// 两条事件提示音之间留的空隙。
+    pub play_gap: Duration,
+    /// 当前声音最多「护住」这么久：更长的语音播报放到这里后，下一条事件提示音可以打断它。
+    pub play_hold_max: Duration,
+    /// 事件提示音排队超过这个时长就不再补放（提示条照常显示）。
+    pub event_play_max_wait: Duration,
+    /// 事件提示音最多积压的条数，多出来的丢掉最旧的。
+    pub event_backlog_max: usize,
 }
 
 impl Default for NotifyOptions {
@@ -76,6 +98,10 @@ impl Default for NotifyOptions {
             stale_after_ms: 120_000,
             cache_max_entries: 64,
             cache_max_bytes: 24 * 1024 * 1024,
+            play_gap: Duration::from_millis(250),
+            play_hold_max: Duration::from_secs(12),
+            event_play_max_wait: Duration::from_secs(30),
+            event_backlog_max: 3,
         }
     }
 }
@@ -116,6 +142,8 @@ pub enum NotifyCommand {
     },
     PlayPhrase {
         id: String,
+        /// 条目里内核给的 `url`（没有时按 id 拼）。
+        url: Option<String>,
         label: String,
         volume: u32,
     },
@@ -138,6 +166,8 @@ pub struct PlayReport {
     pub scaled: bool,
     pub muted: bool,
     pub note: Option<String>,
+    /// 估算的播放时长（毫秒）。
+    pub duration_ms: u64,
 }
 
 /// 后台服务回给设置页的结果。
@@ -198,6 +228,8 @@ pub struct NotifyStatusSnapshot {
     pub last_event_title: Option<String>,
     pub last_event_at: Option<Instant>,
     pub plays: u64,
+    /// 排队时被合并、挤掉或过期而没有放的提示音 / 试听次数。
+    pub plays_skipped: u64,
     pub last_play_error: Option<String>,
     pub last_play_note: Option<String>,
     pub cache_entries: usize,
@@ -213,8 +245,10 @@ pub struct NotifyToast {
     pub kind: Option<NotifyKind>,
     pub title: String,
     pub text: String,
-    /// TTS 失败已回退到默认提示音。
+    /// 语音播报失败或常用语音找不到，已回退到默认提示音。
     pub fallback: bool,
+    /// 回退原因（内核给的中文说明，可能为空）。
+    pub fallback_reason: Option<String>,
     pub created: Instant,
     /// 第一次真正画到屏幕上的时刻（从这时开始计显示时长）。
     pub shown_at: Option<Instant>,
@@ -357,28 +391,53 @@ impl NotifyService {
                 title: title.to_string(),
                 text: text.to_string(),
                 fallback: false,
+                fallback_reason: None,
                 created: Instant::now(),
                 shown_at: None,
             });
         });
     }
 
-    /// 停止后台线程（幂等）。
+    /// 停止后台线程并停掉正在放的声音（幂等）。
+    ///
+    /// ★ 最多等 [`SHUTDOWN_JOIN_MAX`]：后台的请求都是异步的，收到关闭命令后几毫秒内就会退出；
+    ///   万一卡住也不拖住窗口关闭，线程随进程结束。
     pub fn shutdown(&self) {
+        self.shutdown_within(SHUTDOWN_JOIN_MAX);
+    }
+
+    /// 同 [`Self::shutdown`]，可指定最长等待；返回后台线程是否已经结束。
+    pub fn shutdown_within(&self, max_wait: Duration) -> bool {
         if self.inner.shutdown.swap(true, Ordering::SeqCst) {
-            return;
+            return self
+                .thread
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none();
         }
         let _ = self.cmd_tx.send(Cmd::Shutdown);
         self.inner.wake.notify_one();
-        let handle = self
-            .thread
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
+        let mut slot = self.thread.lock().unwrap_or_else(|p| p.into_inner());
+        let finished = match slot.take() {
+            Some(h) => {
+                let deadline = Instant::now() + max_wait;
+                while !h.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                    true
+                } else {
+                    // 放回去：句柄被丢弃只是分离线程，不会阻塞
+                    *slot = Some(h);
+                    false
+                }
+            }
+            None => true,
+        };
+        drop(slot);
         self.inner.backend.stop();
+        finished
     }
 }
 
@@ -402,15 +461,18 @@ fn run_service_thread(inner: Arc<Inner>, cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
             return;
         }
     };
+    let inner2 = Arc::clone(&inner);
     rt.block_on(async move {
         let (play_tx, play_rx) = mpsc::unbounded_channel::<PlayJob>();
-        let player = tokio::spawn(player_loop(Arc::clone(&inner), play_rx));
-        let stream = tokio::spawn(stream_loop(Arc::clone(&inner), play_tx.clone()));
-        command_loop(Arc::clone(&inner), cmd_rx, play_tx).await;
+        let player = tokio::spawn(player_loop(Arc::clone(&inner2), play_rx));
+        let stream = tokio::spawn(stream_loop(Arc::clone(&inner2), play_tx.clone()));
+        command_loop(Arc::clone(&inner2), cmd_rx, play_tx).await;
         stream.abort();
         player.abort();
-        inner.update(|s| s.snap.status = StreamStatus::Stopped);
     });
+    // ★ 设置页发起、还在途中的请求（合成最长 60 秒）随运行时一起取消；不无限等阻塞任务
+    rt.shutdown_timeout(Duration::from_millis(300));
+    inner.update(|s| s.snap.status = StreamStatus::Stopped);
 }
 
 async fn command_loop(
@@ -429,25 +491,33 @@ async fn command_loop(
         match cmd {
             NotifyCommand::ReconnectNow => inner.wake.notify_one(),
             NotifyCommand::PreviewChime { kind, volume } => {
-                let _ = play_tx.send(PlayJob {
-                    url: kind.chime_path().to_string(),
+                let _ = play_tx.send(PlayJob::preview(
+                    kind.chime_path().to_string(),
                     volume,
-                    label: Some(format!("{}的默认提示音", kind.label_zh())),
-                });
+                    format!("{}的默认提示音", kind.label_zh()),
+                ));
             }
-            NotifyCommand::PlayPhrase { id, label, volume } => match audio_path_for_id(&id) {
-                Some(url) => {
-                    let _ = play_tx.send(PlayJob {
-                        url,
-                        volume,
-                        label: Some(label),
-                    });
+            NotifyCommand::PlayPhrase {
+                id,
+                url,
+                label,
+                volume,
+            } => {
+                // ★ 优先用条目里内核给的地址；它和事件里的地址一样，播放前还要过本机 /api/notify/ 白名单
+                let url = url
+                    .map(|u| u.trim().to_string())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| audio_path_for_id(&id));
+                match url {
+                    Some(url) => {
+                        let _ = play_tx.send(PlayJob::preview(url, volume, label));
+                    }
+                    None => inner.emit_ui(NotifyUiEvent::Played {
+                        label,
+                        result: Err("常用语音的 id 不合法，无法播放".to_string()),
+                    }),
                 }
-                None => inner.emit_ui(NotifyUiEvent::Played {
-                    label,
-                    result: Err("常用语音的 id 不合法，无法播放".to_string()),
-                }),
-            },
+            }
             other => {
                 let inner2 = Arc::clone(&inner);
                 let play_tx2 = play_tx.clone();
@@ -613,11 +683,7 @@ async fn run_api_command(
             {
                 Ok(v) => match NotifyTtsResult::from_value(&v) {
                     Some(r) => {
-                        let _ = play_tx.send(PlayJob {
-                            url: r.url,
-                            volume,
-                            label: Some(label),
-                        });
+                        let _ = play_tx.send(PlayJob::preview(r.url, volume, label));
                     }
                     None => inner.emit_ui(NotifyUiEvent::Played {
                         label,
@@ -1155,10 +1221,7 @@ async fn poll_recent_once(
     tracker: &mut SeqTracker,
     play_tx: &mpsc::UnboundedSender<PlayJob>,
 ) -> PollOutcome {
-    let path = format!(
-        "/api/notify/recent?after={}",
-        tracker.last_seq().unwrap_or(0)
-    );
+    let path = recent_poll_path(tracker.last_seq());
     match http_request(&inner.api, Method::GET, &path, None, inner.opts.connect_timeout).await {
         Ok((status, body)) if status.is_success() => {
             let Ok(v) = serde_json::from_slice::<Value>(&body) else {
@@ -1213,6 +1276,7 @@ fn handle_event(inner: &Inner, ev: NotifyEvent, play_tx: &mpsc::UnboundedSender<
             title,
             text: ev.text.trim().to_string(),
             fallback: ev.fallback.is_some(),
+            fallback_reason: ev.fallback_reason.clone(),
             created: now,
             shown_at: None,
         });
@@ -1221,35 +1285,145 @@ fn handle_event(inner: &Inner, ev: NotifyEvent, play_tx: &mpsc::UnboundedSender<
         }
     });
     if let Some(audio) = &ev.audio {
-        let _ = play_tx.send(PlayJob {
-            url: audio.url.clone(),
-            volume: audio.volume.unwrap_or(DEFAULT_VOLUME),
-            label: None,
-        });
+        let _ = play_tx.send(PlayJob::event(
+            audio.url.clone(),
+            audio.volume.unwrap_or(DEFAULT_VOLUME),
+        ));
     }
     inner.repaint();
 }
 
 // ── 播放队列 ──────────────────────────────────────────────────────────────────
 
-struct PlayJob {
-    url: String,
-    volume: u32,
+#[derive(Debug, Clone)]
+pub(crate) struct PlayJob {
+    pub(crate) url: String,
+    pub(crate) volume: u32,
     /// 设置页发起的试听带标签，结果回报给界面；事件触发的播放为 `None`。
-    label: Option<String>,
+    pub(crate) label: Option<String>,
+    pub(crate) queued_at: Instant,
+}
+
+impl PlayJob {
+    pub(crate) fn event(url: String, volume: u32) -> Self {
+        Self {
+            url,
+            volume,
+            label: None,
+            queued_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn preview(url: String, volume: u32, label: String) -> Self {
+        Self {
+            url,
+            volume,
+            label: Some(label),
+            queued_at: Instant::now(),
+        }
+    }
+}
+
+/// 播放队列里待放的声音。
+///
+/// ★ `PlaySoundW` 一个进程同一时刻只能放一个声音，新调用会立刻掐断旧的。所以不能来一条放一条：
+///   - 事件提示音依次放：等上一条放完再放下一条；排队时同一段声音（地址与音量都相同）合并成一次，
+///     最多积压 `backlog_max` 条（再多就丢最旧的），免得断线重连补回一串事件时连响一长串；
+///   - 设置页的试听是用户刚点的，优先放、立即打断当前声音；连续点多次（例如用键盘微调音量）只放最后一次。
+#[derive(Debug, Default)]
+pub(crate) struct PlayQueue {
+    pub(crate) preview: Option<PlayJob>,
+    pub(crate) events: VecDeque<PlayJob>,
+    /// 被合并、挤掉而没有放的条数。
+    pub(crate) skipped: u64,
+}
+
+impl PlayQueue {
+    pub(crate) fn push(&mut self, job: PlayJob, backlog_max: usize) {
+        if job.label.is_some() {
+            if self.preview.replace(job).is_some() {
+                self.skipped += 1;
+            }
+            return;
+        }
+        if self
+            .events
+            .iter()
+            .any(|j| j.url == job.url && j.volume == job.volume)
+        {
+            self.skipped += 1;
+            return;
+        }
+        self.events.push_back(job);
+        while self.events.len() > backlog_max.max(1) {
+            self.events.pop_front();
+            self.skipped += 1;
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.preview.is_none() && self.events.is_empty()
+    }
 }
 
 async fn player_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<PlayJob>) {
     let mut cache = AudioCache::new(inner.opts.cache_max_entries, inner.opts.cache_max_bytes);
-    while let Some(job) = rx.recv().await {
+    let mut queue = PlayQueue::default();
+    let backlog = inner.opts.event_backlog_max;
+    // 当前声音预计放完（再加一点空隙）的时刻：下一条事件提示音等到这之后再放
+    let mut busy_until: Option<Instant> = None;
+    loop {
+        if queue.is_empty() {
+            match rx.recv().await {
+                Some(job) => queue.push(job, backlog),
+                None => break,
+            }
+        }
+        while let Ok(job) = rx.try_recv() {
+            queue.push(job, backlog);
+        }
         if inner.is_shutdown() {
             break;
         }
+        let job = match queue.preview.take() {
+            Some(job) => job,
+            None => {
+                if let Some(wait) = busy_until.and_then(|t| t.checked_duration_since(Instant::now())) {
+                    // ★ 等的同时继续收新任务：期间来了试听就先放试听，来了事件就进队合并
+                    match tokio::time::timeout(wait, rx.recv()).await {
+                        Ok(Some(job)) => {
+                            queue.push(job, backlog);
+                            continue;
+                        }
+                        Ok(None) => break,
+                        Err(_) => {}
+                    }
+                }
+                busy_until = None;
+                match queue.events.pop_front() {
+                    Some(job) => job,
+                    None => continue,
+                }
+            }
+        };
+        if job.label.is_none() && job.queued_at.elapsed() > inner.opts.event_play_max_wait {
+            // 排队太久的事件提示音不再补放（角落提示已经显示过）
+            queue.skipped += 1;
+            inner.update(|s| s.snap.plays_skipped = queue.skipped);
+            continue;
+        }
         let result = play_job(&inner, &mut cache, &job).await;
-        let (entries, bytes) = (cache.len(), cache.total_bytes());
+        if let Ok(r) = &result {
+            if !r.muted {
+                let hold = Duration::from_millis(r.duration_ms).min(inner.opts.play_hold_max);
+                busy_until = Some(Instant::now() + hold + inner.opts.play_gap);
+            }
+        }
+        let (entries, bytes, skipped) = (cache.len(), cache.total_bytes(), queue.skipped);
         inner.update(|s| {
             s.snap.cache_entries = entries;
             s.snap.cache_bytes = bytes;
+            s.snap.plays_skipped = skipped;
             match &result {
                 Ok(r) => {
                     if !r.muted {
@@ -1292,6 +1466,7 @@ async fn play_job(
             scaled: false,
             muted: true,
             note: Some("音量为 0，已静音".to_string()),
+            duration_ms: 0,
         });
     }
     let (raw, from_cache) = match cache.get(&path) {
@@ -1318,6 +1493,7 @@ async fn play_job(
         None
     };
     let bytes = prepared.bytes.len();
+    let duration_ms = prepared.duration.as_millis().min(u64::MAX as u128) as u64;
     inner.backend.play(prepared.bytes)?;
     Ok(PlayReport {
         bytes,
@@ -1325,6 +1501,7 @@ async fn play_job(
         scaled: prepared.scaled,
         muted: false,
         note,
+        duration_ms,
     })
 }
 
