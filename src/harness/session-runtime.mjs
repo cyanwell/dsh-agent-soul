@@ -466,7 +466,7 @@ export function createHarnessRuntime({
     const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState);
     const baseSystemContext = opts ? opts.systemContext : null;
 
-    const dynamicSystemContext = async () => {
+    const dynamicSystemContext = async (info) => {
       if (!turnState.stepFromEvent) {
         turnState.step = Math.max(turnState.step + 1, 1);
         turnState.steps = turnState.step;
@@ -479,6 +479,10 @@ export function createHarnessRuntime({
       } else if (typeof baseSystemContext === 'string' && baseSystemContext.trim()) {
         parts.push(baseSystemContext.trim());
       }
+
+      // ★ 包尾改造：真 AgentLoop 自己在每步开头消费纠偏（落盘原文 + 包尾提示），会传 steersConsumedByLoop；
+      //   这时绝不能在这里抢先排空队列 —— 否则纠偏会被塞进系统上下文（打穿前缀、只出现一步）。
+      if (info && info.steersConsumedByLoop === true) return parts.join('\n\n');
 
       // 兼容仅调用 systemContext() 的旧 mockLoop；真 AgentLoop 已在每步前通过 consumeSteers 排空队列
       const drained = consumeSteersFromTurn(turnState);
@@ -943,6 +947,8 @@ export function createHarnessRuntime({
         cacheWriteTokens: usage ? (usage.cacheWriteTokens ?? 0) : 0,
         cacheMissTokens: usage ? (usage.cacheMissTokens ?? null) : null,
         cacheHitRatio: usage ? (usage.cacheHitRatio ?? 0) : null,
+        // 最近一次请求的包尾（只有大小与分段 id，不含内容）；prefix* 指纹只覆盖正文
+        runtimeTail: (tele && tele.runtimeTail) || null,
       },
       subtasks: tree,
       subtaskCounts,
