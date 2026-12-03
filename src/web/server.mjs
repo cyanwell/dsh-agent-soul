@@ -1195,6 +1195,15 @@ const PAGE_OF = {
         }, buf, isHead);
       }
 
+      // —— 提示音与语音播报：/api/notify/* 与 /notify-client.js、/notify-settings.js ——
+      // ★ 整块交给 src/notify/http.mjs（接口约定见 docs/notify-api.md）。鉴权与 Host 白名单在上面已经判过：
+      //   写操作的判据在 auth.mjs 的 needsAuth。动态 import：不在这里多挂一行顶层 import。
+      if (/^\/(?:api\/notify(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
+        const { handleNotifyHttp } = await import('../notify/http.mjs');
+        await handleNotifyHttp(req, res, url, { config });
+        return;
+      }
+
       // —— 仪表盘 · 数据可视化（全部真实读数，不写死一个） ——
       // —— 活体：我现在在等谁 / 刚判了什么 ——
       // ★ 2026-11-07：这三样以前面板上看不到，所以「宪章 pass 了却没传到」

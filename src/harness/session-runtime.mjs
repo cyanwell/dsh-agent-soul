@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
 import { normalizeReasoningEffort, REASONING_EFFORT_LEVELS } from '../llm/providers.mjs';
+import { withTurnNotify } from '../notify/hooks.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -1012,7 +1013,8 @@ export function createHarnessRuntime({
 
   return {
     activeTurns,
-    runTurn,
+    // ★ 提示音挂钩：对外的回合结束后通知一次（完成 / 停下待处理）；内部子任务直接调未包装的 runTurn，不响
+    runTurn: withTurnNotify(runTurn),
     steer,
     consumeSteers,
     abort,
