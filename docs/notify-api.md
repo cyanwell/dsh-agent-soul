@@ -53,8 +53,8 @@
   "playOn": "auto",
   "cooldownSec": 3,
   "events": {
-    "attention": { "enabled": true, "sound": { "mode": "chime", "text": "需要你来处理一下", "phraseId": null } },
-    "done":      { "enabled": true, "minTurnSec": 5, "sound": { "mode": "chime", "text": "任务完成了", "phraseId": null } }
+    "attention": { "enabled": true, "minTurnSec": 3, "sound": { "mode": "chime", "text": "需要你来处理一下", "phraseId": null } },
+    "done":      { "enabled": true, "minTurnSec": 5, "includeFederation": false, "sound": { "mode": "chime", "text": "任务完成了", "phraseId": null } }
   },
   "tts": {
     "engine": "local",
@@ -67,6 +67,8 @@
 
 `tts.api.keySource`（增补）：`dpapi` / `env` / `none`，只是来源标签。
 
+`events.attention.minTurnSec`、`events.done.includeFederation`（增补，第二轮两端共同约定，见 `wt/R2-DECISIONS.md`）：旧的 `settings.json` 里没有这两项时按默认值补上；原生端设置页由原生端分支按同一份约定加上。
+
 | 字段 | 默认 | 取值 |
 |---|---|---|
 | `enabled` | `true` | 布尔。`false` 时不发任何事件（测试按钮除外） |
@@ -74,7 +76,9 @@
 | `playOn` | `auto` | `auto` / `native` / `web` / `both`，见 §6 |
 | `cooldownSec` | `3` | 0–3600 整数；同一类事件在这么多秒内只发一次 |
 | `events.*.enabled` | `true` | 布尔 |
-| `events.done.minTurnSec` | `5` | 0–86400 整数；回合用时不到这么多秒不提示（见 §7） |
+| `events.attention.minTurnSec` | `3` | 0–86400 整数；只管「回合停下待处理」（步数上限、熔断、出错、超时停下）：回合用时不到这么多秒不提示。`ask_user` 提问不受它约束，一律立即提示（见 §7） |
+| `events.done.minTurnSec` | `5` | 0–86400 整数；只管「任务完成」：回合用时不到这么多秒不提示（见 §7） |
+| `events.done.includeFederation` | `false` | 布尔；联邦投递（别的智能体投进来的消息）触发的回合，做完要不要提示。这类回合里调 `ask_user`、或停下待处理，照样提示（见 §7） |
 | `events.*.sound.mode` | `chime` | `chime`（默认提示音）/ `tts`（把 `text` 合成播报）/ `phrase`（常用语音库里 `phraseId` 那一条） |
 | `events.*.sound.text` | 见上 | ≤ 500 字（按码点数）；`mode=tts` 时不能为空 |
 | `events.*.sound.phraseId` | `null` | `null` 或 16 位十六进制；`mode=phrase` 时必须存在于库里 |
@@ -110,16 +114,20 @@
 请求 `{ "text": "…", "engine"?: "local"|"api", "voice"?: "…", "save"?: false, "name"?: "…" }`；
 返回 `{ "id": "<16 位十六进制>", "cached": true, "bytes": 12345, "durationMs": 900, "url": "/api/notify/audio/<id>" }`，增补 `engine`、`pinned`、`name`。
 
-- `engine` / `voice` 不给就用配置里的；接口地址 / 模型取当前配置。
+- `engine` 不给就用配置里的；接口地址 / 模型取当前配置。
+- `voice` 三种写法（`POST /api/notify/phrases` 同样）：
+  - 不给或 `null`：用配置里存的（本机取 `tts.local.voice`，接口取 `tts.api.voice`）；
+  - `""`（空字符串）：本机引擎的**系统默认**语音（念中文时自动换成已安装的中文语音），**不是**「用已保存的语音」。原生端设置页试听草稿时，语音选的是「系统默认」就明确传 `"voice": ""`；
+  - 接口引擎传 `""` 回 400（接口没有「系统默认」，也不悄悄换成存的音色）。
 - 增补 `rate`（-10–10 整数，只对本机引擎有意义）：不给就用配置里的语速。原生端设置页是「先改草稿、再保存」，试听草稿里的语速要靠它；`POST /api/notify/phrases` 同样认。
 - `save: true`：同时存进常用语音库并固定（`name` 为名字，不给就取文字前 24 字）。
 - 文字 ≤ 500 字。缓存命中时不需要引擎可用（离线也能拿到合成过的）。
 
 | 状态码 | 什么时候 |
 |---|---|
-| 400 | 参数不对（空文字、超长、engine 不认识、voice 含换行…）；接口引擎还没填地址 |
+| 400 | 参数不对（空文字、超长、engine 不认识、voice 含换行、接口引擎的 voice 是空字符串…）；接口引擎还没填地址 |
 | 503 | 本机引擎不可用（非 Windows） |
-| 500 | 本机合成失败（例如语音名不存在，原因原样带回） |
+| 500 | 本机合成失败（例如语音名不存在，原因原样带回）；文字里只有标点或符号、念不出声音；合成结果超过 20 MB（约 8 分钟，500 字配最慢语速、或满篇表情符号才会到） |
 | 502 | 接口合成失败：连不上、HTTP 错误（带状态码与对方的错误说明）、返回的不是 WAV |
 | 504 | 接口超时（默认 20 秒，含收完音频） |
 
@@ -167,7 +175,7 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 | `source`（增补） | `turn`（回合结束）/ `ask_user` / `test` |
 | `reason`（增补） | 回合停下待处理的原因：`max-steps` / `loop-guard` / `huanqi-break` / `error` / `timeout` |
 | `fallback` | 语音播报失败（或常用语音找不到）时为 `"chime"`，`audio.url` 已换成默认提示音 |
-| `fallbackReason`（增补） | 回退的中文原因 |
+| `fallbackReason`（增补） | 回退的中文原因。内核日志里按原因分开说：常用语音找不到（被删了）/ 语音合成超时 / 只读模式下缓存里没有 / 语音合成失败 —— 常用语音被删不记成「语音失败」 |
 | `test`（增补） | 测试事件为 `true` |
 
 - `client` 缺省为 `web`；其它值 400。增补 `?after=<seq>`：重连时补发 seq 更大、且 60 秒内的事件（不带 after 不补发旧事件）。
@@ -202,6 +210,7 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 |---|---|---|
 | `src/harness/session-runtime.mjs`：`createHarnessRuntime()` 返回对象里的 `runTurn` | `runTurn: withTurnNotify(runTurn)` + 一行 import | 回合结束后调 `notifyTurnEnd()`，由服务分类 |
 | `src/tools/ask.mjs`：`ask_user` 把问题登记好之后（未被宪章拦下的那条路） | 一行调用 + 一行 import | `attention`，标题「智能体在等你回答」，正文是问题 |
+| `src/federation/session-router.mjs`：`deliverNative()` 里触发回合的那一行 | `runTurn(sid, null, {})` → `runTurn(sid, null, { origin: 'federation' })` | 不发；只是标明「这一回合是联邦投递触发的」，`runTurn` 本身不认这个字段 |
 | `src/core-entry.mjs`：Harness 运行态建好之后 | 4 行：`installNotify({ config })` | 内核启动即挂上服务（路由第一次被访问时也会幂等地装一次） |
 | `src/web/server.mjs`：路由链里静态脚本之后 | 一块 9 行：命中 `/api/notify/*`、`/notify-client.js`、`/notify-settings.js` 就整体交给 `src/notify/http.mjs` | — |
 | `src/web/auth.mjs` | 一行判据 | 写操作要令牌 |
@@ -221,13 +230,16 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 
 「别吵」的规矩：
 
-- **回合用时 < `events.done.minTurnSec` 不发**（完成和停下待处理都按这一条，设置页两张卡片上都写明了）：短回合里人多半还盯着屏幕；没配模型时每轮秒错，也不会每发一句就响一次。`ask_user` 的提问不受它约束。
+- **两类各管各的最短回合时长**（第二轮起；设置页两张卡片各有一格）：短回合里人多半还盯着屏幕；没配模型时每轮秒错，也不会每发一句就响一次。
+  - 正常做完：回合用时 < `events.done.minTurnSec`（默认 5 秒）不发；
+  - 停下待处理（步数上限、熔断、出错、超时停下）：回合用时 < `events.attention.minTurnSec`（默认 3 秒）不发，**不再**受 `events.done.minTurnSec` 约束；
+  - `ask_user` 的提问不走这里，一律立即提示，不受任何最短时长约束。
+- **联邦投递的回合做完默认不响**：别的智能体把消息投进来（`session-router.mjs` 的 `deliverNative()`）触发的回合带 `origin:'federation'`，`events.done.includeFederation` 为 `false`（默认）时做完不发「任务完成」——那不是人交代的活。这类回合里调 `ask_user`、或者停下待处理，照样提示。会话正在跑、投递被注入进当前回合（steer）的，那一回合本来就不是联邦投递触发的，照常按「任务完成」处理。
 - **同一回合里已经响过「需要操作」**（例如中途 `ask_user`），回合结束就不再补一声。
 - **子任务回合不发**：`spawnSubtask` 在运行态内部直接调的是没包装的 `runTurn`。
 - 只挂在 Harness 回合上：QQ（Aurabot）、手机通道、`delegate` 工具这些直接调 `loop.turn()` 的后台回合不响。走 Harness 的有对话页的 `/api/turn` 与联邦投递。
   - 这是有意的取舍：QQ / 手机通道的人不在电脑前，桌面响了没人听、在场的人反被打扰；`delegate` 是父回合的一部分，父回合结束时会响。
   - 但这些回合里的 `ask_user` 照样响「需要你操作」：问题登记在本机的待回答页，要人到电脑前回答。
-  - 联邦投递（别的智能体把消息投进来）会触发 Harness 回合，做完照样按「任务完成」提示。
 - 同类事件在 `cooldownSec` 内只发一次（被挡下的不占 seq）；`enabled:false` 时不发任何事件。
 
 关于「工具授权 / 确认」：查过 Harness 与工具注册表，现在**没有**「等人批准再执行工具」的流程（`tools.guard` 只会直接否决，不会停下来问人），所以没有挂钩点；以后加了这种流程，在等待的那一刻调一次 `notifyAttention()` 即可。宪章拦下的 `ask_user` 问题不响（问题没送出去，模型会换个问法）。
@@ -241,19 +253,29 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 - 订阅 `/api/notify/stream?client=web`；收到 `sink` 为 `web` / `all` 的事件，用 WebAudio 播放并按 `volume/100` 缩放；跳过 30 秒前的旧事件。
 - **一个浏览器只连一条事件流**：浏览器对同一主机最多开 6 条 HTTP/1.1 连接（所有标签页合计），每个页面各挂一条长连接，开到第 6 个页面别的请求就全卡住。所以用 Web Locks 选一个「领头」页面连事件流，事件经 BroadcastChannel 转给同一浏览器里的其它页面；领头页关掉后排队的下一个页面接手。没有 Web Locks（例如用局域网地址打开、不是安全上下文）时改用 4 秒一次的短轮询。
 - 自动播放限制：在用户第一次点击 / 按键时解锁 AudioContext。还没解锁就来了提示音 → 记下这一条，左下角弹一个小提示「点一下页面即可开启声音」（一分钟最多一次，8 秒自动消失，右下角留给页面自己的 toast），解锁后补放 15 秒内的那一条。
-- 同一条事件只由一个页面出声：Web Locks + localStorage 跨页认领。已解锁声音的页面当场认领；没解锁的等 1.1 秒以上再认领（可见的先于后台的）——后台页的定时器会被浏览器压到约 1 秒一次，等得不够久的话，能出声的后台页会输给出不了声的前台页。
+- 同一条事件只由一个页面出声：**每条事件一把 Web Lock**（名字带 seq 与 ts，`ifAvailable`），先拿到的页面出声并攥 60 秒，别的页面拿不到就不响。已解锁声音的页面当场认领；没解锁的等 1.1 秒以上再认领（可见的先于后台的）——后台页的定时器会被浏览器压到约 1 秒一次，等得不够久的话，能出声的后台页会输给出不了声的前台页。
+  - 第一轮用的是「一把锁排队 + 锁里读写 localStorage」。localStorage 在页面之间不是强一致的（Chromium 各渲染进程各有一份缓存、别的页面的改动异步同步过来），两个都已解锁、当场认领的页面会都读到「还没人认领」。第二轮复核在无界面 Edge 里开 4–5 个都解锁的页面、每轮发 8–10 条事件实测：旧写法两轮里有一轮 10 条响了 13 次，新写法四轮都正好一条一次。
 - 去重与认领都认 `(seq, ts)`：内核 seq 倒退之后（只读模式、`state.json` 丢失）ts 更新的新事件照样响，同一条重放不响。
-- 浏览器禁了本站的 localStorage（例如「阻止所有 Cookie」）时跨页认领做不了：只由领头页出声，跟随页只收事件不出声（否则开几个页面响几遍）。
+- 浏览器阻止本站 Cookie 时，**localStorage 和 Web Locks 一起被拒**（无界面 Edge 实测：两者都 `SecurityError`，BroadcastChannel 照常能用），所以没有领头页，各页面各自 4 秒一次短轮询：
+  - 认领后经 BroadcastChannel 广播「这一条我放了」，别的页面就不再响；每个页面的轮询相位随机错开，同时打开的几个页面（浏览器恢复会话）不会一直撞在同一毫秒。实测 3 个页面、6 条事件：修之前响 47 次（每个页面各响一遍、还把半分钟内的旧事件补放一遍），修之后 6 次。
+  - 第一轮写的「只由领头页出声」在真浏览器里用不上：锁被拒，根本选不出领头页。
+- 短轮询的页面第一次拿到数据只记下进度，不把打开页面之前（半分钟内）的旧事件补放一遍——和事件流不带 `after` 时一致。
 - 领头页断线自己重连（带 `after=<最后的 seq>` 补发），连续失败先用 `/api/notify/recent` 轮询顶着。
 - 只播放 `/api/notify/` 下的地址。对外暴露 `window.AgentSoulNotify`：`play(url, volume)`、`unlock()`、`onEvent(fn)`、`status()`（含 `role`：leader / follower / poll）。
 - 2026-12-03 在无界面 Edge 里实测：三个页面只占一条事件流；只有点过页面的那个出声，其余页面不响也不弹提示；关掉领头页后另一个页面接手。复核时补了 `test/notify-client.test.mjs`，在 `node:vm` 里模拟多页面把这些行为固定下来（见 §10）。
 - 已知边界：领头页被浏览器冻结（不是关掉）时，它攥着锁、事件转不出去。按 Chromium 冻结后台页的规则，持有 Web Lock 的页面不在冻结之列，所以预计不会发生；复核时没有在真浏览器里复现，别的浏览器也没核实。同一台机器用两个不同地址（`localhost` 与 `127.0.0.1`）各开页面，算两个「浏览器」，各响一次。
 
-`ask.html`（待回答页）提交回答时带上同源注入的令牌（`X-Soul-Token`）：`/api/answer` 要令牌，原来不带，「提示音响了 → 去回答」断在最后一步。注意 `server.mjs` 的 `injectPage()` 用「令牌名 + 空白 + 等号」判断页面是否自己给令牌赋过值，页面里写「令牌名 === …」会被误认成赋值而不再注入——要先取到变量里再判。
+`ask.html`（待回答页）：
+
+- 提交回答时带上同源注入的令牌（`X-Soul-Token`）：`/api/answer` 要令牌，原来不带，「提示音响了 → 去回答」断在最后一步。
+- 页面开着的时候令牌换了（`data/token.txt` 被删、内核换了数据目录；内核重启本身不换令牌）：401 时重新 GET 一次本页（和打开页面时拿令牌是同一条路，不是新开的口），用新令牌再送一次，写好的回答不用重打。新令牌只放在页面的局部变量里，不给 `window.__SOUL_TOKEN` 赋值。
+- 10 秒一次的自动刷新原来会整块重建卡片，「自己写…」框里写了一半的回答会被冲掉；现在框开着或正在送出时只更新计数。
+
+`server.mjs` 的 `injectPage()` 判断「页面自己给令牌赋过值、不用再注入」的正则是 `/window\.__SOUL_TOKEN\s*=(?!=)/`：只认赋值，`==` / `===` 这类比较不算（第二轮改的；原来比较也被当成赋值，页面就拿不到令牌）。
 
 ### 设置页一节 `src/web/notify-settings.js`（ES 模块）
 
-渲染进 `settings.html` 的 `#sec-notify`：总开关；音量滑块（松手时用新音量试听一声）；播放端；冷却时间；两类事件各自的开关、内容（默认提示音 / 语音播报文字 / 常用语音）、试听、「发一条测试提示」；合成引擎切换（本机：语音下拉、语速；接口：地址、模型、音色、密钥只写不读）；常用语音库（列表、播放、固定 / 取消固定、改名、删除、新增）与缓存上限。改一项存一项、立刻生效，不进页面底部的 config.json 保存栏。
+渲染进 `settings.html` 的 `#sec-notify`：总开关；音量滑块（松手时用新音量试听一声）；播放端；冷却时间；两类事件各自的开关、最短回合时长（「需要你操作」那张只管停下待处理）、内容（默认提示音 / 语音播报文字 / 常用语音）、试听、「发一条测试提示」；「任务完成」那张还有「别的智能体投来的消息（联邦投递）做完也提示」；数字框清空不当 0 存，退回原值；合成引擎切换（本机：语音下拉、语速；接口：地址、模型、音色、密钥只写不读）；常用语音库（列表、播放、固定 / 取消固定、改名、删除、新增）与缓存上限。改一项存一项、立刻生效，不进页面底部的 config.json 保存栏。
 
 两个脚本放在 `src/web/` 顶层而不是 `shared/`：发版的 htmlpatch 只收 `src/web` 顶层的 html / css / js，放进 `shared/` 的话只打界面补丁的用户会拿到引用了却不存在的脚本。
 
@@ -277,11 +299,11 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 |---|---|
 | `test/notify-wav-chime.test.mjs` | 提示音 RIFF 头与各段长度、16-bit PCM、峰值不削顶、首尾为 0、相邻样本无跳变、上扬 / 下行；流式头规整、24 位 / 浮点转换、坏文件报错 |
 | `test/notify-cache.test.mjs` | 缓存键与 id、命中不再合成、并发只合成一次、失败不进缓存、按条数 / 大小的 LRU 淘汰、固定与被引用的不淘汰、刚合成的不淘汰、改名 / 固定 / 删除、重开读回、索引损坏的恢复、只读模式 |
-| `test/notify-tts.test.mjs` | 接口地址拼接（/v1 不重复）、请求体与鉴权头、流式 WAV 规整、超时、HTTP 错误不带密钥、非 WAV、连不上（全部本地 mock，不连外网）；本机合成的命令构造与转义、信封解析、非 Windows、找不到 PowerShell、语音清单强制刷新的下限；真跑 SAPI（语音名带引号 / 分号 / 反斜杠、四句并发；非 Windows 或 `AGENT_SOUL_TEST_NO_SAPI=1` 跳过）；超时后进程确实被杀；密钥存储（环境变量、SecretStore 只走 stdin、无 DPAPI 拒绝落明文、真跑 DPAPI 往返） |
-| `test/notify-events.test.mjs` | SSE 推送与字段、心跳、断开清理、sink 路由（含轮询算在线）、没带对令牌的 `client=native` 不算在线、冷却、开关、轮询与 seq 落盘、断线补发、语音失败 / 超时 / 常用语音被删的回退 |
-| `test/notify-routes.test.mjs` | 走真的 `createServer`：鉴权判据、读不要令牌写要、`client=native` 的令牌判定（头与 `?token=`）、校验 400 且不写盘、密钥只写不读、Host 白名单、404 / 405、提示音与音频、`/tts`、`/voices`、常用语音库、测试事件、待回答页在假 DOM 里点「是」后带令牌送达真 `/api/answer`、两个网页脚本的语法与页面引入 |
-| `test/notify-client.test.mjs` | 网页播放器在 `node:vm` 里模拟多个同源页面（Web Locks、BroadcastChannel、localStorage、带后台节流的虚拟定时器）：只连一条事件流、领头页关掉后接手并带 `after`、补发不重复响、seq 倒退、认领顺序、都没解锁时只一个页面提示且点一下补放、断线重连与轮询兜底、localStorage 被禁时只领头页出声、无 Web Locks 退回短轮询 |
-| `test/notify-hooks.test.mjs` | 模拟回合结束（完成、太短、停下待处理的四种原因、被人中止、超时、忙、子任务）、模拟 `ask_user` 提问（含被宪章拦下）、同一回合已提醒过不再补完成音、挂钩口自身的健壮性 |
+| `test/notify-tts.test.mjs` | 接口地址拼接（/v1 不重复）、请求体与鉴权头、流式 WAV 规整、超时、HTTP 错误不带密钥、非 WAV、连不上（全部本地 mock，不连外网）；本机合成的命令构造与转义、信封解析、非 Windows、找不到 PowerShell、语音清单强制刷新的下限、异常输入（只有标点念不出声、结果太长）；真跑 SAPI（语音名带引号 / 分号 / 反斜杠、四句并发、只有标点、表情符号、孤立代理项、像 SSML 的尖括号；非 Windows 或 `AGENT_SOUL_TEST_NO_SAPI=1` 跳过）；超时后进程确实被杀；密钥存储（环境变量、SecretStore 只走 stdin、无 DPAPI 拒绝落明文、真跑 DPAPI 往返） |
+| `test/notify-events.test.mjs` | SSE 推送与字段、心跳、断开清理、sink 路由（含轮询算在线）、没带对令牌的 `client=native` 不算在线、冷却、开关、轮询与 seq 落盘、断线补发、语音失败 / 超时 / 常用语音被删的回退及各自的日志说法、旧版配置补上第二轮新增的两项 |
+| `test/notify-routes.test.mjs` | 走真的 `createServer`：鉴权判据、读不要令牌写要、`client=native` 的令牌判定（头与 `?token=`）、校验 400 且不写盘（含第二轮新增两项的默认值与校验）、密钥只写不读、Host 白名单、404 / 405、提示音与音频、`/tts`（含 `voice` 的三种写法）、`/voices`、常用语音库、测试事件、待回答页在假 DOM 里点「是」后带令牌送达真 `/api/answer`（含令牌换过后重取、自动刷新不冲掉正在写的回答）、`injectPage()` 只认赋值、两个网页脚本的语法与页面引入 |
+| `test/notify-client.test.mjs` | 网页播放器在 `node:vm` 里模拟多个同源页面（Web Locks、BroadcastChannel、localStorage、带后台节流的虚拟定时器）：只连一条事件流、领头页关掉后接手并带 `after`、补发不重复响、seq 倒退、认领顺序、都没解锁时只一个页面提示且点一下补放、断线重连与轮询兜底、localStorage 不强一致（各页面各有缓存）时两个已解锁页面同时认领也只响一次、localStorage 被禁、Web Locks 与 localStorage 一起被拒时短轮询 + 广播认领、短轮询不补放打开前的旧事件、无 Web Locks 退回短轮询 |
+| `test/notify-hooks.test.mjs` | 模拟回合结束（完成、太短、停下待处理的四种原因、被人中止、超时、忙、子任务）、两类各自的最短时长与边界、联邦投递（真走 `session-router` → `runTurn`：默认做完不响、打开才响、提问与停下待处理照样响）、模拟 `ask_user` 提问（含被宪章拦下）、同一回合已提醒过不再补完成音、挂钩口自身的健壮性 |
 
 ```powershell
 node --test --test-reporter=tap test/notify-*.test.mjs
