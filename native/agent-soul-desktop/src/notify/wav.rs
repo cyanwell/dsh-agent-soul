@@ -27,11 +27,28 @@ pub struct WavFormat {
     pub sub_format: Option<u16>,
     pub channels: u16,
     pub sample_rate: u32,
+    /// fmt 块里的 `nAvgBytesPerSec`（写坏时为 0，用 采样率 × 块对齐 兜底）。
+    pub avg_bytes_per_sec: u32,
     pub block_align: u16,
     pub bits_per_sample: u16,
 }
 
 impl WavFormat {
+    /// 每秒字节数：优先用头里声明的，缺失时按 采样率 × 块对齐 估算。
+    pub fn byte_rate(&self) -> u64 {
+        if self.avg_bytes_per_sec > 0 {
+            self.avg_bytes_per_sec as u64
+        } else {
+            self.sample_rate as u64 * self.block_align as u64
+        }
+    }
+
+    /// 按数据长度估算播放时长（用于排队播放时等上一条放完）。
+    pub fn duration_of(&self, data_bytes: usize) -> std::time::Duration {
+        let rate = self.byte_rate().max(1);
+        std::time::Duration::from_millis((data_bytes as u64).saturating_mul(1000) / rate)
+    }
+
     pub fn effective_format(&self) -> u16 {
         if self.format_tag == WAVE_FORMAT_EXTENSIBLE {
             self.sub_format.unwrap_or(0)
@@ -189,6 +206,7 @@ fn parse_fmt(b: &[u8]) -> Result<WavFormat, WavError> {
     let format_tag = u16_at(b, 0);
     let channels = u16_at(b, 2);
     let sample_rate = u32_at(b, 4);
+    let avg_bytes_per_sec = u32_at(b, 8);
     let block_align = u16_at(b, 12);
     let bits_per_sample = u16_at(b, 14);
     if channels == 0 {
@@ -211,6 +229,7 @@ fn parse_fmt(b: &[u8]) -> Result<WavFormat, WavError> {
         sub_format,
         channels,
         sample_rate,
+        avg_bytes_per_sec,
         block_align,
         bits_per_sample,
     })
@@ -226,6 +245,8 @@ pub struct PreparedWav {
     /// 缩放后被钳位的样本数。
     pub clipped_samples: usize,
     pub data_truncated: bool,
+    /// 按实际数据长度估算的播放时长。
+    pub duration: std::time::Duration,
 }
 
 /// 音量 0–100 → 线性增益 0.0–1.0（按约定 `volume / 100`）。
@@ -285,6 +306,7 @@ pub fn prepare_wav_for_playback(src: &[u8], gain: f32) -> Result<PreparedWav, Wa
         scaled,
         clipped_samples,
         data_truncated: layout.data_truncated,
+        duration: layout.format.duration_of(data_body.len()),
     })
 }
 

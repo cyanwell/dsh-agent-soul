@@ -48,3 +48,13 @@ pub fn init(base_url: &str, token: Option<String>, ctx: egui::Context) {
 pub fn service() -> Option<&'static NotifyService> {
     SERVICE.get()
 }
+
+/// 应用退出时调用：停掉后台线程与正在放的声音（幂等，最多等 1.5 秒）。
+///
+/// ★ 服务放在 `static` 里，Rust 不会替静态变量调用 Drop，所以要由主窗口的 `on_exit` 显式关闭；
+///   否则事件流连接与后台线程只能等进程被系统回收，正在放的语音也会被硬切断。
+pub fn shutdown() {
+    if let Some(svc) = SERVICE.get() {
+        svc.shutdown();
+    }
+}
