@@ -4,12 +4,11 @@
 //! - [`service`]：后台线程订阅 `GET /api/notify/stream?client=native`（SSE），断线指数退避重连，
 //!   连不上事件流时退回轮询 `/api/notify/recent`；只处理 `sink` 为 `native` 或 `all` 的事件；
 //! - [`wav`] + [`player`]：按 `audio.url` 取 WAV，按事件音量缩放 16-bit PCM，经 winmm `PlaySoundW` 异步播放；
+//! - [`panel`]：设置页「提示音与语音播报」子页与界面右下角不打扰的事件提示；
 //! - [`models`] / [`sse`]：接口数据的宽容解析与增量 SSE 解析。
 
-// ★ 设置子页接入前，部分接口（设置读写、试听、提示列表）暂时只有测试在用；接入设置页的下一个提交移除本行。
-#![allow(dead_code)]
-
 pub mod models;
+pub mod panel;
 pub mod player;
 pub mod service;
 pub mod sse;

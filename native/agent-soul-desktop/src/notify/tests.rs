@@ -2,6 +2,9 @@
 //! 以及用本机回环假内核跑通的事件流 / 轮询兜底 / 设置接口链路（播放走 Capture 后端，不出声）。
 
 use super::models::*;
+use super::panel::{
+    render_notify_settings_with, render_toasts_with, NotifySettingsState, NOTIFY_UI_LABELS,
+};
 use super::player::{AudioCache, PlaybackBackend};
 use super::service::{
     describe_http_failure, Backoff, NotifyCommand, NotifyOptions, NotifyService, NotifyUiEvent,
@@ -1320,12 +1323,186 @@ fn service_settings_commands_roundtrip_with_chinese_errors() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// 界面：设置子页状态、无头渲染、角落提示
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn settings_state_hydrates_tracks_dirty_and_builds_minimal_patch() {
+    let mut st = NotifySettingsState::default();
+    assert!(st.build_save_patch().is_err(), "未读到内核配置时不应保存");
+    let server = NotifyConfig::from_value(&json!({ "volume": 60, "tts": { "api": { "hasKey": true } } }));
+    st.apply(NotifyUiEvent::Config(Ok(server.clone())), 1.0);
+    assert_eq!(st.draft, server);
+    assert!(!st.is_dirty());
+    assert_eq!(st.build_save_patch().unwrap(), None);
+
+    st.draft.volume = 25;
+    st.key_input = "  sk-test-value  ".into();
+    assert!(st.is_dirty() && st.has_pending_changes());
+    let patch = st.build_save_patch().unwrap().unwrap();
+    assert_eq!(patch, json!({ "volume": 25, "tts": { "api": { "key": "sk-test-value" } } }));
+
+    // 改到一半时内核配置刷新：不吞掉草稿
+    st.apply(NotifyUiEvent::Config(Ok(NotifyConfig::from_value(&json!({ "volume": 61 })))), 2.0);
+    assert_eq!(st.draft.volume, 25);
+    assert_eq!(st.server.as_ref().unwrap().volume, 61);
+
+    // 校验：语音播报缺文字、常用语音未选择
+    st.draft.events.attention.sound.mode = "tts".into();
+    st.draft.events.attention.sound.text = "   ".into();
+    assert!(st.validate().unwrap_err().contains("请填写播报文字"));
+    st.draft.events.attention.sound.text = "x".repeat(MAX_TTS_TEXT_CHARS + 1);
+    assert!(st.validate().unwrap_err().contains("上限"));
+    st.draft.events.attention.sound.text = "请看一下".into();
+    st.draft.events.done.sound.mode = "phrase".into();
+    assert!(st.validate().unwrap_err().contains("常用语音"));
+    st.draft.events.done.sound.phrase_id = Some("abc".into());
+    assert!(st.validate().is_ok());
+
+    // 保存成功后草稿与基准一致
+    let saved = st.draft.clone();
+    st.apply(NotifyUiEvent::ConfigSaved(Ok(saved.clone())), 3.0);
+    assert_eq!(st.server.as_ref(), Some(&saved));
+    assert!(!st.is_dirty());
+    assert!(st.flash.as_ref().is_some_and(|f| f.ok));
+    st.apply(NotifyUiEvent::ConfigSaved(Err("保存提示音设置失败：x".into())), 4.0);
+    assert!(st.flash.as_ref().is_some_and(|f| !f.ok && f.text.contains("保存提示音设置失败")));
+}
+
+fn rich_state() -> NotifySettingsState {
+    let mut st = NotifySettingsState::default();
+    let mut cfg = NotifyConfig::default();
+    cfg.events.attention.sound.mode = "tts".into();
+    cfg.events.done.sound.mode = "phrase".into();
+    cfg.events.done.sound.phrase_id = Some("gone".into());
+    cfg.tts.api.has_key = true;
+    st.apply(NotifyUiEvent::Config(Ok(cfg)), 0.5);
+    st.apply(
+        NotifyUiEvent::Voices(Ok(NotifyVoices::from_value(&json!({
+            "available": true, "local": [{ "name": "Microsoft Huihui", "culture": "zh-CN", "gender": "Female" }]
+        })))),
+        0.5,
+    );
+    st.apply(
+        NotifyUiEvent::Phrases(Ok(parse_phrase_list(&json!({ "items": [
+            { "id": "p1", "name": "确认提醒", "text": "请确认一下", "engine": "local", "durationMs": 900, "uses": 1, "lastUsedAt": now_ms(), "pinned": true },
+            { "id": "p2", "text": "任务做完了", "engine": "api", "voice": "alloy" }
+        ]})))),
+        0.5,
+    );
+    st.rename = Some(("p2".into(), "完成".into()));
+    st.confirm_delete = Some(("p1".into(), 99.0));
+    st
+}
+
+#[test]
+fn settings_tab_renders_headless_in_every_branch_without_service() {
+    let ctx = egui::Context::default();
+    let mut st = NotifySettingsState::default();
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_notify_settings_with(ui, &mut st, None, 1.0);
+        });
+    });
+    assert!(!out.shapes.is_empty(), "空状态下应能渲染");
+
+    let mut rich = rich_state();
+    for engine in ["local", "api", "unknown"] {
+        rich.draft.tts.engine = engine.into();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    render_notify_settings_with(ui, &mut rich, None, 1.0);
+                });
+            });
+        });
+        assert!(!out.shapes.is_empty(), "引擎 {engine} 分支应能渲染");
+    }
+    // 没有服务时，任何操作都只给出中文提示，不会崩溃
+    assert!(rich.flash.is_none());
+}
+
+#[test]
+fn phrase_and_test_results_update_flash_and_rename_state() {
+    let mut st = rich_state();
+    st.apply(
+        NotifyUiEvent::PhraseAdded(Ok(Some(NotifyPhrase {
+            id: "p3".into(),
+            name: "新语音".into(),
+            ..Default::default()
+        }))),
+        1.0,
+    );
+    assert!(st.flash.as_ref().unwrap().text.contains("新语音"));
+    st.apply(
+        NotifyUiEvent::PhraseDeleted {
+            id: "p1".into(),
+            result: Err("删除常用语音失败：HTTP 500".into()),
+        },
+        1.0,
+    );
+    assert!(!st.flash.as_ref().unwrap().ok);
+    st.apply(
+        NotifyUiEvent::Phrases(Ok(vec![NotifyPhrase {
+            id: "p1".into(),
+            ..Default::default()
+        }])),
+        1.0,
+    );
+    assert!(st.rename.is_none(), "被删条目的改名状态应清除");
+    st.apply(
+        NotifyUiEvent::TestSent {
+            kind: NotifyKind::Done,
+            result: Ok(()),
+        },
+        1.0,
+    );
+    assert!(st.flash.as_ref().unwrap().text.contains("任务完成时"));
+}
+
+#[test]
+fn toasts_render_headless_without_intercepting_input() {
+    let kernel = FakeKernel::start(|_| Reply::Json(404, "{}".to_string()));
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.push_toast_for_test(Some(NotifyKind::Attention), "需要你来处理", "智能体在等你确认授权");
+    svc.push_toast_for_test(None, "测试提示音", "");
+
+    let ctx = egui::Context::default();
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        render_toasts_with(ctx, Some(&svc));
+    });
+    assert!(!out.shapes.is_empty(), "角落提示应产出图元");
+    let rect = ctx
+        .memory(|m| m.area_rect(egui::Id::new("agentsoul_notify_toasts")))
+        .expect("应记录角落提示的区域");
+    // 鼠标移到提示上：提示不参与命中测试，鼠标仍属于下面的界面（同时走一遍悬停淡出分支）
+    let hover = egui::RawInput {
+        events: vec![egui::Event::PointerMoved(rect.center())],
+        ..Default::default()
+    };
+    let out = ctx.run(hover, |ctx| render_toasts_with(ctx, Some(&svc)));
+    assert!(!out.shapes.is_empty());
+    assert!(!ctx.is_pointer_over_area(), "角落提示不应拦截鼠标");
+    assert!(!ctx.wants_pointer_input());
+    assert_eq!(svc.take_visible_toasts(Instant::now()).len(), 2);
+
+    // 没有服务时什么都不画
+    let out = ctx.run(egui::RawInput::default(), |ctx| render_toasts_with(ctx, None));
+    assert!(out.shapes.is_empty());
+    svc.shutdown();
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // 文案与源码零豆腐块审计
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[test]
 fn notify_labels_and_sources_have_no_tofu_symbols() {
     use crate::ui_kit::check_text_no_tofu_symbols;
+    for label in NOTIFY_UI_LABELS {
+        assert!(check_text_no_tofu_symbols(label), "文案含易乱码符号: {label}");
+    }
     for (_, label) in PLAY_ON_OPTIONS.iter().chain(SOUND_MODES.iter()).chain(TTS_ENGINES.iter()) {
         assert!(check_text_no_tofu_symbols(label), "{label}");
     }
@@ -1337,6 +1514,7 @@ fn notify_labels_and_sources_have_no_tofu_symbols() {
     let sources: &[(&str, &str)] = &[
         ("notify/mod.rs", include_str!("mod.rs")),
         ("notify/models.rs", include_str!("models.rs")),
+        ("notify/panel.rs", include_str!("panel.rs")),
         ("notify/player.rs", include_str!("player.rs")),
         ("notify/service.rs", include_str!("service.rs")),
         ("notify/sse.rs", include_str!("sse.rs")),

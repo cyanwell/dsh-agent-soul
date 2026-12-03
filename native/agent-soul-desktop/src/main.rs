@@ -3008,6 +3008,7 @@ impl eframe::App for AgentSoulApp {
         self.elapsed += dt;
         self.drain_api_events(ctx);
         self.poll_periodic();
+        notify::panel::render_notify_toasts(ctx);
 
         // 1. 消费全局 Alt+Space 热键 / 应用内 Alt+Space / 系统托盘激活 / 设置画廊主题切换
         if self.hotkey_service.take_triggered() {
