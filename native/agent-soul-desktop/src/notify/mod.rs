@@ -52,7 +52,9 @@ pub fn service() -> Option<&'static NotifyService> {
 /// 应用退出时调用：停掉后台线程与正在放的声音（幂等，最多等 1.5 秒）。
 ///
 /// ★ 服务放在 `static` 里，Rust 不会替静态变量调用 Drop，所以要由主窗口的 `on_exit` 显式关闭；
-///   否则事件流连接与后台线程只能等进程被系统回收，正在放的语音也会被硬切断。
+///   否则事件流连接与后台线程只能等进程被系统回收。
+/// ★ 退出时还在排队的事件提示音直接丢弃、正在放的也停掉：窗口都关了，再响一声只会让人困惑；
+///   在进程退出前主动停掉 `PlaySoundW`，也免得系统在卸载 winmm 时还在读播放缓冲。
 pub fn shutdown() {
     if let Some(svc) = SERVICE.get() {
         svc.shutdown();

@@ -43,6 +43,9 @@ pub(crate) fn recent_poll_path(after: Option<u64>) -> String {
     format!("/api/notify/recent?client=native&after={}", after.unwrap_or(0))
 }
 
+/// 事件的播放窗口：事件发出（`ts`）超过 30 秒还没放出来就不再放、不再弹提示（与网页端播放器一致）。
+pub const EVENT_PLAY_WINDOW_MS: i64 = 30_000;
+
 /// 退出时最多等后台线程这么久，免得一条卡住的请求拖住窗口关闭。
 const SHUTDOWN_JOIN_MAX: Duration = Duration::from_millis(1500);
 /// 角落提示显示时长。
@@ -69,7 +72,8 @@ pub struct NotifyOptions {
     /// 连接保持超过这个时长再断开，退避从头算起。
     pub healthy_after: Duration,
     pub audio_timeout: Duration,
-    /// 轮询补到的事件超过这个时长就不再提示。
+    /// 事件的播放窗口（毫秒，从事件的 `ts` 算起）：轮询补到的事件超过这个时长就只记数，不播放也不弹提示；
+    /// 排队等着放的事件提示音过了这个时刻也不再补放。与网页端播放器一致（30 秒）。
     pub stale_after_ms: i64,
     pub cache_max_entries: usize,
     pub cache_max_bytes: usize,
@@ -95,7 +99,7 @@ impl Default for NotifyOptions {
             idle_timeout: Duration::from_secs(45),
             healthy_after: Duration::from_secs(20),
             audio_timeout: Duration::from_secs(20),
-            stale_after_ms: 120_000,
+            stale_after_ms: EVENT_PLAY_WINDOW_MS,
             cache_max_entries: 64,
             cache_max_bytes: 24 * 1024 * 1024,
             play_gap: Duration::from_millis(250),
@@ -116,11 +120,14 @@ pub enum NotifyCommand {
     SaveConfig(Value),
     FetchVoices,
     FetchPhrases,
+    /// `engine` / `voice` / `rate` 为 `None` 时不发、由内核用已保存的配置；
+    /// `voice` 为 `Some("")` 时照发空串（本机引擎的「系统默认语音」）。
     AddPhrase {
         text: String,
         name: Option<String>,
         engine: Option<String>,
         voice: Option<String>,
+        rate: Option<i32>,
     },
     UpdatePhrase {
         id: String,
@@ -134,10 +141,12 @@ pub enum NotifyCommand {
         kind: NotifyKind,
         volume: u32,
     },
+    /// 参数含义同 [`NotifyCommand::AddPhrase`]。
     PreviewTts {
         text: String,
         engine: Option<String>,
         voice: Option<String>,
+        rate: Option<i32>,
         volume: u32,
     },
     PlayPhrase {
@@ -225,6 +234,8 @@ pub struct NotifyStatusSnapshot {
     pub connects: u64,
     pub events_seen: u64,
     pub events_handled: u64,
+    /// 轮询补回时已超出播放窗口、只记数没有播放也没弹提示的本端事件。
+    pub events_stale: u64,
     pub last_event_title: Option<String>,
     pub last_event_at: Option<Instant>,
     pub plays: u64,
@@ -578,12 +589,12 @@ async fn run_api_command(
             name,
             engine,
             voice,
+            rate,
         } => {
             let mut body = Map::new();
             body.insert("text".into(), json!(text.trim()));
             insert_non_empty(&mut body, "name", name);
-            insert_non_empty(&mut body, "engine", engine);
-            insert_non_empty(&mut body, "voice", voice);
+            insert_synth_params(&mut body, engine, voice, rate);
             let res = api_json(
                 inner,
                 Method::POST,
@@ -664,13 +675,13 @@ async fn run_api_command(
             text,
             engine,
             voice,
+            rate,
             volume,
         } => {
             let label = "语音播报试听".to_string();
             let mut body = Map::new();
             body.insert("text".into(), json!(text.trim()));
-            insert_non_empty(&mut body, "engine", engine);
-            insert_non_empty(&mut body, "voice", voice);
+            insert_synth_params(&mut body, engine, voice, rate);
             match api_json(
                 inner,
                 Method::POST,
@@ -721,6 +732,25 @@ fn insert_non_empty(body: &mut Map<String, Value>, key: &str, v: Option<String>)
         if !s.is_empty() {
             body.insert(key.to_string(), json!(s));
         }
+    }
+}
+
+/// 合成参数（`POST /api/notify/tts`、`POST /api/notify/phrases`）。
+///
+/// ★ `voice` 只要给了就照发，空串也发：内核把 `""` 当「系统默认语音」，而省略时会改用已保存的语音，
+///   设置页草稿里选了「系统默认」却试听到已保存的语音就不对了。`rate` 同理，给了就发。
+fn insert_synth_params(
+    body: &mut Map<String, Value>,
+    engine: Option<String>,
+    voice: Option<String>,
+    rate: Option<i32>,
+) {
+    insert_non_empty(body, "engine", engine);
+    if let Some(v) = voice {
+        body.insert("voice".into(), json!(v.trim()));
+    }
+    if let Some(r) = rate {
+        body.insert("rate".into(), json!(r));
     }
 }
 
@@ -811,6 +841,8 @@ pub(crate) fn describe_http_failure(status: StatusCode, body: &[u8], what: &str)
             "{what}失败：{}",
             detail.unwrap_or_else(|| format!("请求未通过内核校验（HTTP {code}）"))
         ),
+        // ★ 503 不是内核出错：事件流连接数满了、本机语音合成不可用（非 Windows）都回 503
+        503 => format!("{what}失败：内核暂时无法提供（HTTP 503）{suffix}"),
         c if c >= 500 => format!("{what}失败：内核内部错误（HTTP {code}）{suffix}"),
         _ => format!("{what}失败：HTTP {code}{suffix}"),
     }
@@ -956,6 +988,8 @@ impl Backoff {
 pub(crate) struct SeqTracker {
     last_seq: Option<u64>,
     recent: VecDeque<(u64, i64)>,
+    /// 轮询补回时已超出播放窗口而跳过的本端事件数（只记数）。
+    stale_skipped: u64,
 }
 
 impl SeqTracker {
@@ -963,6 +997,10 @@ impl SeqTracker {
 
     pub(crate) fn last_seq(&self) -> Option<u64> {
         self.last_seq
+    }
+
+    pub(crate) fn stale_skipped(&self) -> u64 {
+        self.stale_skipped
     }
 
     fn remember(&mut self, key: (u64, i64)) {
@@ -1018,7 +1056,11 @@ impl SeqTracker {
                 continue;
             }
             self.remember(key);
+            // ★ 超出播放窗口的旧事件只记数：不播放、不弹提示（记进去重表，下次也不会再捡起来）
             if it.ts > 0 && now_ms - it.ts > stale_after_ms {
+                if it.is_for_native() {
+                    self.stale_skipped += 1;
+                }
                 continue;
             }
             out.push(it);
@@ -1229,6 +1271,8 @@ async fn poll_recent_once(
             };
             let (items, latest) = parse_recent(&v);
             let fresh = tracker.accept_poll(items, latest, now_ms(), inner.opts.stale_after_ms);
+            let stale = tracker.stale_skipped();
+            inner.update(|s| s.snap.events_stale = stale);
             for ev in fresh {
                 handle_event(inner, ev, play_tx);
             }
@@ -1285,12 +1329,40 @@ fn handle_event(inner: &Inner, ev: NotifyEvent, play_tx: &mpsc::UnboundedSender<
         }
     });
     if let Some(audio) = &ev.audio {
-        let _ = play_tx.send(PlayJob::event(
+        let expires_at = event_play_deadline(
+            now,
+            ev.ts,
+            now_ms(),
+            inner.opts.stale_after_ms,
+            inner.opts.event_play_max_wait,
+        );
+        let _ = play_tx.send(PlayJob::event_until(
             audio.url.clone(),
             audio.volume.unwrap_or(DEFAULT_VOLUME),
+            expires_at,
         ));
     }
     inner.repaint();
+}
+
+/// 事件提示音最晚什么时候还能放：排队最多等 `max_wait`，而且不超出事件的播放窗口（`ts + window_ms`）。
+///
+/// ★ 轮询补回的事件可能已经过去二十多秒，再在队里等一段长语音就超出 30 秒了；按事件的 `ts` 封顶，
+///   和「超过 30 秒的旧事件不播放」是同一个口径。`ts` 缺失（0）或比本机时钟还新时只按排队时长算。
+pub(crate) fn event_play_deadline(
+    now: Instant,
+    ts_ms: i64,
+    now_ms: i64,
+    window_ms: i64,
+    max_wait: Duration,
+) -> Instant {
+    let by_queue = now + max_wait;
+    if ts_ms <= 0 {
+        return by_queue;
+    }
+    let left_ms = window_ms.saturating_sub(now_ms.saturating_sub(ts_ms).max(0));
+    let by_window = now + Duration::from_millis(left_ms.max(0) as u64);
+    by_queue.min(by_window)
 }
 
 // ── 播放队列 ──────────────────────────────────────────────────────────────────
@@ -1301,16 +1373,22 @@ pub(crate) struct PlayJob {
     pub(crate) volume: u32,
     /// 设置页发起的试听带标签，结果回报给界面；事件触发的播放为 `None`。
     pub(crate) label: Option<String>,
-    pub(crate) queued_at: Instant,
+    /// 事件提示音过了这个时刻还没轮到就不再补放（试听不过期）。
+    pub(crate) expires_at: Option<Instant>,
 }
 
 impl PlayJob {
+    #[cfg(test)]
     pub(crate) fn event(url: String, volume: u32) -> Self {
+        Self::event_until(url, volume, Instant::now() + NotifyOptions::default().event_play_max_wait)
+    }
+
+    pub(crate) fn event_until(url: String, volume: u32, expires_at: Instant) -> Self {
         Self {
             url,
             volume,
             label: None,
-            queued_at: Instant::now(),
+            expires_at: Some(expires_at),
         }
     }
 
@@ -1319,8 +1397,12 @@ impl PlayJob {
             url,
             volume,
             label: Some(label),
-            queued_at: Instant::now(),
+            expires_at: None,
         }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|t| now > t)
     }
 }
 
@@ -1406,8 +1488,8 @@ async fn player_loop(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<PlayJob>
                 }
             }
         };
-        if job.label.is_none() && job.queued_at.elapsed() > inner.opts.event_play_max_wait {
-            // 排队太久的事件提示音不再补放（角落提示已经显示过）
+        if job.expired(Instant::now()) {
+            // 排队太久、或已超出事件播放窗口的提示音不再补放（角落提示已经显示过）
             queue.skipped += 1;
             inner.update(|s| s.snap.plays_skipped = queue.skipped);
             continue;

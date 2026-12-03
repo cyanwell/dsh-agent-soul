@@ -3,15 +3,16 @@
 
 use super::models::*;
 use super::panel::{
-    busy_note, fallback_note, render_notify_settings_with, render_toasts_with, toast_bounds,
-    volume_preview_step, FlashArea, NotifySettingsState, VolumeSliderInput,
-    CACHE_MAX_ENTRIES_RANGE, CACHE_MAX_MB_RANGE, COOLDOWN_SEC_RANGE, MIN_TURN_SEC_RANGE,
-    NOTIFY_UI_LABELS,
+    api_endpoint_unsaved, busy_note, fallback_note, render_notify_settings_with,
+    render_toasts_with, toast_bounds, toasts_should_yield, volume_preview_step, FlashArea,
+    NotifySettingsState, VolumeSliderInput, CACHE_MAX_ENTRIES_RANGE, CACHE_MAX_MB_RANGE,
+    COOLDOWN_SEC_RANGE, MIN_TURN_SEC_RANGE, NOTIFY_UI_LABELS,
 };
 use super::player::{AudioCache, PlaybackBackend};
 use super::service::{
-    describe_http_failure, recent_poll_path, Backoff, NotifyCommand, NotifyOptions, NotifyService,
-    NotifyUiEvent, PlayJob, PlayQueue, SeqTracker, StreamStatus,
+    describe_http_failure, event_play_deadline, recent_poll_path, Backoff, NotifyCommand,
+    NotifyOptions, NotifyService, NotifyUiEvent, PlayJob, PlayQueue, SeqTracker, StreamStatus,
+    EVENT_PLAY_WINDOW_MS,
 };
 use super::sse::{is_notify_event_type, SseItem, SseParser};
 use super::wav::*;
@@ -278,7 +279,7 @@ fn fast_opts() -> NotifyOptions {
         idle_timeout: Duration::from_secs(5),
         healthy_after: Duration::from_secs(5),
         audio_timeout: Duration::from_secs(3),
-        stale_after_ms: 120_000,
+        stale_after_ms: EVENT_PLAY_WINDOW_MS,
         cache_max_entries: 16,
         cache_max_bytes: 4 * 1024 * 1024,
         play_gap: Duration::from_millis(20),
@@ -774,7 +775,12 @@ fn config_contract_example_equals_defaults() {
     assert!(out["tts"]["api"].get("hasKey").is_none());
     assert_eq!(out["cache"]["maxMB"], json!(50));
     assert_eq!(out["events"]["done"]["minTurnSec"], json!(5));
-    assert!(out["events"]["attention"].get("minTurnSec").is_none());
+    // R2 约定新增的两项：默认值 3 秒 / false；约定 v1 的示例里没有它们，所以内核字段标记都为假
+    assert_eq!(out["events"]["attention"]["minTurnSec"], json!(3));
+    assert_eq!(out["events"]["done"]["includeFederation"], json!(false));
+    assert!(out["events"]["attention"].get("includeFederation").is_none());
+    assert!(out.get("kernelFields").is_none(), "内核字段标记不序列化");
+    assert_eq!(NotifyConfig::default().kernel_fields, NotifyKernelFields::default());
     assert_eq!(out["playOn"], json!("auto"));
 }
 
@@ -793,7 +799,9 @@ fn config_missing_fields_fall_back_to_contract_defaults() {
     assert_eq!(partial.events.done.min_turn_sec, Some(DEFAULT_DONE_MIN_TURN_SEC));
     assert_eq!(partial.events.done.sound.text, DEFAULT_DONE_TEXT);
     assert_eq!(partial.events.attention.sound.text, DEFAULT_ATTENTION_TEXT);
-    assert_eq!(partial.events.attention.min_turn_sec, None);
+    assert_eq!(partial.events.attention.min_turn_sec, Some(DEFAULT_ATTENTION_MIN_TURN_SEC));
+    assert_eq!(partial.events.done.include_federation, Some(DEFAULT_DONE_INCLUDE_FEDERATION));
+    assert!(!partial.kernel_fields.attention_min_turn && !partial.kernel_fields.done_include_federation);
     assert!(partial.tts.api.has_key);
     assert_eq!(partial.tts.api.model, "tts-1");
     assert_eq!(partial.cache.max_entries, 200);
@@ -934,6 +942,7 @@ fn seq_tracker_baseline_gap_fill_dedupe_and_restart() {
     let gap = t.accept_poll(vec![ev(6, now), ev(7, now), ev(8, now - 600_000)], Some(8), now, 120_000);
     assert_eq!(gap.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![7]);
     assert_eq!(t.last_seq(), Some(8));
+    assert_eq!(t.stale_skipped(), 1, "过期的只记数");
     // 内核重启：序号回退，补处理重启后的新事件
     let restarted = t.accept_poll(vec![ev(1, now + 1)], Some(1), now, 120_000);
     assert_eq!(restarted.len(), 1);
@@ -973,6 +982,13 @@ fn http_failures_are_described_in_chinese() {
     assert!(e.contains("HTTP 404"));
     let e = describe_http_failure(StatusCode::INTERNAL_SERVER_ERROR, b"oops", "删除常用语音");
     assert!(e.starts_with("删除常用语音失败：内核内部错误"));
+    // 503（事件流连接数满、本机合成不可用）不是内核出错，带上内核给的原因
+    let e = describe_http_failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{\"ok\":false,\"error\":\"事件流的连接数满了\"}".as_bytes(),
+        "订阅提示音事件流",
+    );
+    assert!(e.contains("HTTP 503") && e.contains("连接数满了") && !e.contains("内部错误"), "{e}");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1273,11 +1289,12 @@ fn service_settings_commands_roundtrip_with_chinese_errors() {
     };
     assert!(e.contains("鉴权未通过"), "{e}");
 
-    // 4. 语音播报试听：先合成再按音量播放
+    // 4. 语音播报试听：先合成再按音量播放；草稿里的语速照发，语音为空（系统默认）也明确发空串
     svc.send(NotifyCommand::PreviewTts {
         text: "你好".into(),
         engine: Some("local".into()),
-        voice: None,
+        voice: Some(String::new()),
+        rate: Some(-3),
         volume: 50,
     });
     let Some(NotifyUiEvent::Played { result: Ok(report), .. }) =
@@ -1295,6 +1312,7 @@ fn service_settings_commands_roundtrip_with_chinese_errors() {
         name: Some("确认提醒".into()),
         engine: Some("local".into()),
         voice: Some(String::new()),
+        rate: Some(2),
     });
     let Some(NotifyUiEvent::PhraseAdded(Ok(Some(p)))) =
         inbox.wait(&svc, wait,|e| matches!(e, NotifyUiEvent::PhraseAdded(_)))
@@ -1336,9 +1354,12 @@ fn service_settings_commands_roundtrip_with_chinese_errors() {
     assert_eq!(save.json(), json!({ "volume": 120 }));
     assert_eq!(save.header("x-soul-token"), Some("tok"));
     let tts = reqs.iter().find(|r| r.path == "/api/notify/tts").unwrap();
-    assert_eq!(tts.json(), json!({ "text": "你好", "engine": "local" }));
+    assert_eq!(tts.json(), json!({ "text": "你好", "engine": "local", "voice": "", "rate": -3 }));
     let add = reqs.iter().find(|r| r.method == "POST" && r.path == "/api/notify/phrases").unwrap();
-    assert_eq!(add.json(), json!({ "text": "请确认", "name": "确认提醒", "engine": "local" }));
+    assert_eq!(
+        add.json(),
+        json!({ "text": "请确认", "name": "确认提醒", "engine": "local", "voice": "", "rate": 2 })
+    );
     let test = reqs.iter().find(|r| r.path == "/api/notify/test").unwrap();
     assert_eq!(test.json(), json!({ "kind": "attention" }));
     assert!(!reqs.iter().any(|r| r.path.contains("..")), "非法 id 不应发出请求");
@@ -1888,6 +1909,7 @@ fn shutdown_is_bounded_even_with_requests_in_flight() {
         text: "卡住的合成".into(),
         engine: None,
         voice: None,
+        rate: None,
         volume: 50,
     });
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1951,6 +1973,459 @@ fn toasts_stay_clear_of_right_side_panel_and_bottom_bar() {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// 第二轮：R2 约定的两个新增字段、试听带草稿参数、30 秒播放窗口、细栏 / 伴随态下的角落提示
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 一帧里画出来的所有文字（用来确认渲染走的是哪个分支）。
+fn painted_text(out: &egui::FullOutput) -> String {
+    fn walk(s: &egui::Shape, acc: &mut String) {
+        match s {
+            egui::Shape::Text(t) => {
+                acc.push_str(t.galley.text());
+                acc.push('\n');
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|x| walk(x, acc)),
+            _ => {}
+        }
+    }
+    let mut acc = String::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut acc);
+    }
+    acc
+}
+
+#[test]
+fn config_r2_fields_default_when_missing_and_follow_kernel_when_present() {
+    // 旧内核没有这两项：数值取约定默认值（3 秒 / false），并记下「内核没给」
+    let old = NotifyConfig::from_value(&serde_json::from_str::<Value>(CONTRACT_CONFIG).unwrap());
+    assert_eq!(old.events.attention.min_turn_sec, Some(DEFAULT_ATTENTION_MIN_TURN_SEC));
+    assert_eq!(old.events.done.include_federation, Some(DEFAULT_DONE_INCLUDE_FEDERATION));
+    assert_eq!(old.kernel_fields, NotifyKernelFields::default());
+    // 新内核：照内核给的值
+    let new = NotifyConfig::from_value(&json!({ "events": {
+        "attention": { "minTurnSec": 12, "includeFederation": true },
+        "done": { "minTurnSec": 7, "includeFederation": true }
+    }}));
+    assert_eq!(new.events.attention.min_turn_sec, Some(12));
+    assert_eq!(new.events.attention.include_federation, None, "attention 没有这一项，内核带了也不认");
+    assert_eq!(new.events.done.min_turn_sec, Some(7));
+    assert_eq!(new.events.done.include_federation, Some(true));
+    assert!(new.kernel_fields.attention_min_turn && new.kernel_fields.done_include_federation);
+    // 类型不对按没给处理：不崩、取默认、也不当成内核支持
+    let bad = NotifyConfig::from_value(&json!({ "events": {
+        "attention": { "minTurnSec": "abc" }, "done": { "includeFederation": "maybe" }
+    }}));
+    assert_eq!(bad.events.attention.min_turn_sec, Some(DEFAULT_ATTENTION_MIN_TURN_SEC));
+    assert_eq!(bad.events.done.include_federation, Some(false));
+    assert_eq!(bad.kernel_fields, NotifyKernelFields::default());
+    let huge = NotifyConfig::from_value(&json!({ "events": { "attention": { "minTurnSec": 1e9 } } }));
+    assert_eq!(huge.events.attention.min_turn_sec, Some(86_400));
+}
+
+#[test]
+fn patch_never_sends_r2_fields_the_kernel_did_not_report() {
+    // 旧内核：只改了它不认识的两项 → 什么都不发（否则整次保存被「没有这个配置项」拒掉）
+    let old_server = NotifyConfig::default();
+    let mut draft = old_server.clone();
+    draft.events.attention.min_turn_sec = Some(10);
+    draft.events.done.include_federation = Some(true);
+    assert_eq!(draft.patch_against(&old_server), None);
+    draft.volume = 20;
+    assert_eq!(draft.patch_against(&old_server), Some(json!({ "volume": 20 })));
+
+    // 新内核：照常发
+    let new_server = NotifyConfig::from_value(&json!({ "events": {
+        "attention": { "minTurnSec": 3 }, "done": { "includeFederation": false }
+    }}));
+    let mut draft = new_server.clone();
+    assert_eq!(draft.patch_against(&new_server), None);
+    draft.events.attention.min_turn_sec = Some(10);
+    draft.events.done.include_federation = Some(true);
+    assert_eq!(
+        draft.patch_against(&new_server),
+        Some(json!({ "events": { "attention": { "minTurnSec": 10 }, "done": { "includeFederation": true } } }))
+    );
+
+    // 删字段时顺手删掉变空的上层对象
+    let mut v = json!({ "events": { "attention": { "minTurnSec": 1 } }, "volume": 2 });
+    assert!(json_remove_path(&mut v, &["events", "attention", "minTurnSec"]));
+    assert_eq!(v, json!({ "volume": 2 }));
+    assert!(!json_remove_path(&mut v, &["events", "done", "x"]));
+    assert_eq!(v, json!({ "volume": 2 }));
+}
+
+#[test]
+fn settings_tab_shows_r2_controls_only_when_kernel_reports_them() {
+    let ctx = egui::Context::default();
+    let old_cfg = NotifyConfig::default();
+    let new_cfg = NotifyConfig::from_value(&json!({ "events": {
+        "attention": { "minTurnSec": 8 }, "done": { "includeFederation": true }
+    }}));
+    for (cfg, is_new) in [(old_cfg, false), (new_cfg, true)] {
+        let mut st = NotifySettingsState::default();
+        st.apply(NotifyUiEvent::Config(Ok(cfg.clone())), 0.0);
+        let mut text = String::new();
+        for _ in 0..2 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_notify_settings_with(ui, &mut st, None, 1.0);
+                });
+            });
+            text = painted_text(&out);
+        }
+        assert_eq!(text.contains("停下待处理时，回合至少持续"), is_new, "{text}");
+        assert_eq!(text.contains("联邦投递的回合完成时也提示"), is_new);
+        assert_eq!(text.contains(super::panel::ATTENTION_MIN_TURN_LEGACY_NOTE), !is_new);
+        assert_eq!(text.contains(super::panel::FEDERATION_LEGACY_NOTE), !is_new);
+        assert!(!text.contains("等待确认或授权"), "内核没有工具授权流程，文案不应这样写");
+        assert!(!st.is_dirty(), "只渲染不应产生改动: {:?}", st.draft.patch_against(&cfg));
+    }
+}
+
+#[test]
+fn save_rejected_for_an_unknown_field_keeps_draft_and_shows_reason() {
+    // 半新不旧的内核：读配置时给了新字段，保存时却不认 —— 这一端照样不崩，草稿留着，提示内核的原因
+    let kernel = FakeKernel::start(|req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/notify/config") => Reply::Json(
+            200,
+            r#"{"volume":70,"events":{"attention":{"minTurnSec":3},"done":{"includeFederation":false}}}"#.into(),
+        ),
+        ("POST", "/api/notify/config") => Reply::Json(
+            400,
+            r#"{"ok":false,"error":"没有这个配置项：events.attention.minTurnSec","errors":[{"field":"events.attention.minTurnSec","message":"没有这个配置项：events.attention.minTurnSec"}]}"#.into(),
+        ),
+        (_, p) if p.starts_with("/api/notify/recent") => Reply::Json(200, r#"{"items":[],"seq":0}"#.into()),
+        _ => Reply::Json(404, "{}".into()),
+    });
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), Some("tok".into()), None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let mut st = NotifySettingsState::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.server.is_none() && Instant::now() < deadline {
+        st.pump(Some(&svc), 0.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(st.server.as_ref().is_some_and(|s| s.kernel_fields.attention_min_turn));
+    st.draft.events.attention.min_turn_sec = Some(20);
+    st.submit_save(Some(&svc), FlashArea::Save, 1.0);
+    assert!(st.saving);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while st.saving && Instant::now() < deadline {
+        st.pump(Some(&svc), 1.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!st.saving);
+    let f = st.flash.clone().expect("应提示保存结果");
+    assert!(!f.ok && f.area == FlashArea::Save && f.text.contains("没有这个配置项"), "{f:?}");
+    assert_eq!(st.draft.events.attention.min_turn_sec, Some(20), "草稿保留");
+    assert!(st.is_dirty());
+    let save = kernel
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path == "/api/notify/config")
+        .unwrap();
+    assert_eq!(save.json(), json!({ "events": { "attention": { "minTurnSec": 20 } } }));
+    svc.shutdown();
+}
+
+#[test]
+fn synth_params_carry_draft_voice_and_rate() {
+    let mut c = NotifyConfig::default();
+    c.tts.local.voice = "  ".into();
+    c.tts.local.rate = 4;
+    assert_eq!(
+        c.synth_params().unwrap(),
+        NotifySynthParams { engine: "local".into(), voice: String::new(), rate: Some(4) },
+        "本机：语音为空也照发空串，语速照发"
+    );
+    c.tts.engine = String::new();
+    assert_eq!(c.synth_params().unwrap().engine, "local");
+    c.tts.engine = "api".into();
+    c.tts.api.voice = " nova ".into();
+    assert_eq!(
+        c.synth_params().unwrap(),
+        NotifySynthParams { engine: "api".into(), voice: "nova".into(), rate: None },
+        "接口：音色照发，不带语速"
+    );
+    c.tts.api.voice = String::new();
+    assert!(c.synth_params().unwrap_err().contains("音色"));
+}
+
+#[test]
+fn panel_preview_and_new_phrase_use_draft_voice_and_rate() {
+    let wav = pcm16_wav(1, &[100, -100]);
+    let kernel = FakeKernel::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/api/notify/tts") => Reply::Json(
+            200,
+            r#"{"id":"0123456789abcdef","url":"/api/notify/audio/0123456789abcdef"}"#.into(),
+        ),
+        ("GET", "/api/notify/audio/0123456789abcdef") => Reply::Bytes(200, "audio/wav", wav.clone()),
+        ("POST", "/api/notify/phrases") => Reply::Json(200, r#"{"id":"abcdef0123456789","pinned":true}"#.into()),
+        ("GET", "/api/notify/phrases") => Reply::Json(200, r#"{"items":[]}"#.into()),
+        (_, p) if p.starts_with("/api/notify/recent") => Reply::Json(200, r#"{"items":[],"seq":0}"#.into()),
+        _ => Reply::Json(404, "{}".into()),
+    });
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let mut st = NotifySettingsState::default();
+    // 内核里存的是慧慧、语速 0；草稿改成「系统默认语音」、语速 4，还没保存
+    st.apply(
+        NotifyUiEvent::Config(Ok(NotifyConfig::from_value(&json!({
+            "tts": { "local": { "voice": "Microsoft Huihui Desktop", "rate": 0 } },
+            "events": { "attention": { "sound": { "mode": "tts", "text": "请看一下" } } }
+        })))),
+        0.0,
+    );
+    st.draft.tts.local.voice = String::new();
+    st.draft.tts.local.rate = 4;
+    st.preview_rule(Some(&svc), NotifyKind::Attention, 1.0);
+    assert!(st.previewing.is_some());
+    st.new_phrase_text = "常用的一句".into();
+    st.submit_add_phrase(Some(&svc), 1.0);
+    assert!(st.adding_phrase);
+    let find = |method: &str, path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(r) = kernel.requests().into_iter().find(|r| r.method == method && r.path == path) {
+                return r;
+            }
+            assert!(Instant::now() < deadline, "没有收到 {method} {path}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!(
+        find("POST", "/api/notify/tts").json(),
+        json!({ "text": "请看一下", "engine": "local", "voice": "", "rate": 4 })
+    );
+    assert_eq!(
+        find("POST", "/api/notify/phrases").json(),
+        json!({ "text": "常用的一句", "engine": "local", "voice": "", "rate": 4 })
+    );
+
+    // 在线 API 的音色为空：本地拦下、不发请求
+    st.draft.tts.engine = "api".into();
+    st.draft.tts.api.voice = "  ".into();
+    st.previewing = None;
+    st.preview_rule(Some(&svc), NotifyKind::Attention, 2.0);
+    assert!(st.previewing.is_none());
+    assert!(st.flash.as_ref().is_some_and(|f| !f.ok && f.text.contains("音色")), "{:?}", st.flash);
+    std::thread::sleep(Duration::from_millis(150));
+    let tts_posts = kernel.requests().iter().filter(|r| r.path == "/api/notify/tts").count();
+    assert_eq!(tts_posts, 1);
+
+    // 接口地址 / 模型改了没保存：试听用的是已保存的，界面要提醒
+    assert!(!api_endpoint_unsaved(&st));
+    st.draft.tts.api.base_url = "https://tts.example.invalid/v1".into();
+    assert!(api_endpoint_unsaved(&st));
+    svc.shutdown();
+}
+
+#[test]
+fn event_play_deadline_caps_by_queue_wait_and_event_age() {
+    let now = Instant::now();
+    let t = now_ms();
+    let max = Duration::from_secs(30);
+    let w = EVENT_PLAY_WINDOW_MS;
+    assert_eq!(w, 30_000, "与网页端播放器一致");
+    assert_eq!(event_play_deadline(now, 0, t, w, max), now + max, "没有 ts：只按排队时长");
+    assert_eq!(event_play_deadline(now, t, t, w, max), now + max);
+    assert_eq!(event_play_deadline(now, t - 25_000, t, w, max), now + Duration::from_secs(5));
+    assert_eq!(event_play_deadline(now, t - 45_000, t, w, max), now, "已经超出窗口");
+    assert_eq!(event_play_deadline(now, t + 60_000, t, w, max), now + max, "ts 比本机时钟还新：只按排队时长");
+    assert_eq!(
+        event_play_deadline(now, t - 1_000, t, w, Duration::from_secs(10)),
+        now + Duration::from_secs(10)
+    );
+    assert_eq!(NotifyOptions::default().stale_after_ms, 30_000);
+}
+
+/// 只轮询的假内核：第一次轮询给基线（seq=1），之后返回 `later()` 给的事件（每次现算 ts）。
+fn polling_kernel(later: impl Fn(i64) -> Vec<Value> + Send + Sync + 'static, audio: Vec<(&'static str, Vec<u8>)>) -> FakeKernel {
+    let polls = Arc::new(AtomicUsize::new(0));
+    FakeKernel::start(move |req| {
+        if req.path.starts_with("/api/notify/stream") {
+            Reply::Json(404, r#"{"ok":false}"#.into())
+        } else if req.path.starts_with("/api/notify/recent") {
+            let n = polls.fetch_add(1, Ordering::SeqCst);
+            let after: u64 = req.path.split("after=").nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+            if n == 0 {
+                return Reply::Json(200, r#"{"items":[],"seq":1}"#.into());
+            }
+            let all = later(now_ms());
+            let latest = all.iter().filter_map(|v| v["seq"].as_u64()).max().unwrap_or(1);
+            let items: Vec<Value> = all.into_iter().filter(|v| v["seq"].as_u64().unwrap() > after).collect();
+            Reply::Json(200, json!({ "items": items, "seq": latest }).to_string())
+        } else if let Some((_, w)) = audio.iter().find(|(p, _)| *p == req.path) {
+            Reply::Bytes(200, "audio/wav", w.clone())
+        } else {
+            Reply::Json(404, "{}".into())
+        }
+    })
+}
+
+fn with_ts(mut v: Value, ts: i64) -> Value {
+    v["ts"] = json!(ts);
+    v
+}
+
+#[test]
+fn polled_events_older_than_30s_are_only_counted_not_played() {
+    let chime = pcm16_wav(1, &[900, -900]);
+    let kernel = polling_kernel(
+        |now| {
+            vec![
+                with_ts(notify_json(2, "done", "native", "31 秒前的完成", "/api/notify/chime/done", 100), now - 31_000),
+                with_ts(notify_json(3, "done", "web", "网页端的旧事件", "/api/notify/chime/done", 100), now - 31_000),
+                with_ts(notify_json(4, "attention", "native", "刚才的提醒", "/api/notify/chime/attention", 100), now - 5_000),
+            ]
+        },
+        vec![("/api/notify/chime/attention", chime.clone()), ("/api/notify/chime/done", chime)],
+    );
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let clips = collect_clips(&rx, 1, Duration::from_secs(5));
+    assert_eq!(clips.len(), 1, "30 秒内的那条应播放");
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "超过 30 秒的不播放");
+    let titles: Vec<String> = svc.take_visible_toasts(Instant::now()).into_iter().map(|t| t.title).collect();
+    assert_eq!(titles, vec!["刚才的提醒".to_string()], "超过 30 秒的也不弹提示");
+    let snap = svc.status_snapshot();
+    assert_eq!(snap.events_stale, 1, "只记本端的过期事件");
+    assert_eq!(snap.events_handled, 1);
+    assert!(!kernel.requests().iter().any(|r| r.path == "/api/notify/chime/done"), "过期的连音频都不下载");
+    svc.shutdown();
+}
+
+#[test]
+fn queued_event_sound_is_dropped_once_its_30s_window_passes() {
+    let long = pcm16_wav_ms(1500, 1000);
+    let short = pcm16_wav(1, &[3000, -3000]);
+    // 一次补回两条：一条刚发出的长语音，一条 29 秒前的短提示音 —— 后者排在长语音后面，轮到它时已超出 30 秒
+    let kernel = polling_kernel(
+        |now| {
+            vec![
+                with_ts(notify_json(2, "attention", "native", "刚发出的", "/api/notify/chime/attention", 100), now),
+                with_ts(notify_json(3, "done", "native", "29 秒前的", "/api/notify/chime/done", 100), now - 29_000),
+            ]
+        },
+        vec![("/api/notify/chime/attention", long), ("/api/notify/chime/done", short)],
+    );
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("长语音应播放");
+    assert_eq!(samples_of(&first).len(), 12_000);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(2500)).is_err(),
+        "排在长语音后面、已超出 30 秒窗口的提示音不应补放"
+    );
+    let snap = svc.status_snapshot();
+    assert_eq!(snap.plays, 1);
+    assert_eq!(snap.plays_skipped, 1);
+    assert_eq!(svc.take_visible_toasts(Instant::now()).len(), 2, "两条收到时都还在窗口内，提示条照常显示");
+    svc.shutdown();
+}
+
+fn toast_rect_after_frames(screen: egui::Vec2, layout: impl Fn(&egui::Context), svc: &NotifyService) -> egui::Rect {
+    let ctx = egui::Context::default();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        let _ = ctx.run(input.clone(), |ctx| {
+            layout(ctx);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            render_toasts_with(ctx, Some(svc));
+        });
+    }
+    ctx.memory(|m| m.area_rect(egui::Id::new("agentsoul_notify_toasts")))
+        .expect("应记录角落提示的区域")
+}
+
+#[test]
+fn toasts_fit_companion_window_and_thin_rail_layouts() {
+    let kernel = FakeKernel::start(|_| Reply::Json(404, "{}".to_string()));
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.push_toast_for_test(Some(NotifyKind::Done), "任务完成", "这一轮做完了");
+    svc.push_toast_for_test(Some(NotifyKind::Attention), "需要你来处理", "智能体在等你回答");
+
+    // 伴随态：380x540 的置顶小窗，顶部控制条 40、底部速聊条 92（与 main.rs 的伴随态布局一致）
+    let rect = toast_rect_after_frames(
+        egui::vec2(380.0, 540.0),
+        |ctx| {
+            egui::TopBottomPanel::top("c_top").exact_height(40.0).show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("c_quick_chat").exact_height(92.0).show(ctx, |_| {});
+        },
+        &svc,
+    );
+    assert!(rect.top() >= 40.0 - 0.5, "不压顶部控制条：{rect:?}");
+    assert!(rect.bottom() <= 540.0 - 92.0 + 0.5, "不压底部速聊条：{rect:?}");
+    assert!(rect.left() >= -0.5 && rect.right() <= 380.0 + 0.5, "不出窗口：{rect:?}");
+    assert!(rect.width() >= 200.0 && rect.right() > 380.0 - 40.0, "仍贴右下角：{rect:?}");
+
+    // 细栏：概览侧栏取消固定后是右侧一条窄 SidePanel，提示摆在它左边
+    let rail_w = 52.0;
+    let rect = toast_rect_after_frames(
+        egui::vec2(1280.0, 800.0),
+        |ctx| {
+            egui::TopBottomPanel::bottom("t_bottom_status").exact_height(30.0).show(ctx, |_| {});
+            egui::SidePanel::right("t_overview_rail").resizable(false).exact_width(rail_w).show(ctx, |_| {});
+        },
+        &svc,
+    );
+    assert!(rect.right() <= 1280.0 - rail_w + 0.5, "不压细栏：{rect:?}");
+    assert!(rect.right() > 1280.0 - rail_w - 40.0, "仍贴着细栏：{rect:?}");
+    assert!(rect.bottom() <= 800.0 - 30.0 + 0.5);
+    svc.shutdown();
+}
+
+#[test]
+fn toasts_yield_when_pointer_rests_on_an_overlapping_overlay() {
+    let toasts = egui::Rect::from_min_max(egui::pos2(900.0, 600.0), egui::pos2(1220.0, 760.0));
+    // 细栏悬停浮出的概览卡片，下半截和提示叠在一起
+    let card = egui::Rect::from_min_max(egui::pos2(880.0, 40.0), egui::pos2(1220.0, 700.0));
+    let short_card = egui::Rect::from_min_max(egui::pos2(880.0, 40.0), egui::pos2(1220.0, 500.0));
+    assert!(toasts_should_yield(Some(egui::pos2(1000.0, 300.0)), Some(toasts), Some(card)));
+    assert!(!toasts_should_yield(Some(egui::pos2(1000.0, 300.0)), Some(toasts), Some(short_card)), "不重叠的浮层不用让");
+    assert!(toasts_should_yield(Some(egui::pos2(1000.0, 700.0)), Some(toasts), None), "鼠标就在提示上");
+    assert!(!toasts_should_yield(None, Some(toasts), Some(card)));
+    assert!(!toasts_should_yield(Some(egui::pos2(1.0, 1.0)), None, Some(card)));
+
+    // 无头：提示不参与命中测试，鼠标所在的层是那张浮出卡片
+    let kernel = FakeKernel::start(|_| Reply::Json(404, "{}".to_string()));
+    let (tx, _rx) = mpsc::channel();
+    let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
+    svc.push_toast_for_test(Some(NotifyKind::Done), "任务完成", "这一轮做完了");
+    let ctx = egui::Context::default();
+    let peek = egui::Id::new("t_overview_peek");
+    let frame = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            egui::Area::new(peek)
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(880.0, 40.0))
+                .show(ctx, |ui| {
+                    ui.allocate_space(egui::vec2(340.0, 740.0));
+                });
+            render_toasts_with(ctx, Some(&svc));
+        })
+    };
+    let _ = frame(vec![]);
+    let out = frame(vec![egui::Event::PointerMoved(egui::pos2(1000.0, 300.0))]);
+    assert!(!out.shapes.is_empty());
+    assert_eq!(ctx.layer_id_at(egui::pos2(1000.0, 300.0)).map(|l| l.id), Some(peek));
+    let toast_rect = ctx.memory(|m| m.area_rect(egui::Id::new("agentsoul_notify_toasts"))).unwrap();
+    assert!(ctx.memory(|m| m.area_rect(peek)).unwrap().intersects(toast_rect));
+    svc.shutdown();
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // 真内核联调（默认跳过；夹具与令牌都不进仓库）
 //
 // 在隔离环境里起好集成分支的内核后：
@@ -1985,6 +2460,8 @@ fn real_kernel_fixtures_parse() {
     let cfg = NotifyConfig::from_value(&v);
     let mut want = NotifyConfig::default();
     want.tts.api.key_source = "none".into();
+    // 新旧内核都要过：新增字段给没给由内核决定，数值都应是约定默认值
+    want.kernel_fields = cfg.kernel_fields;
     assert_eq!(cfg, want, "真内核的默认配置应与约定默认值一致");
     let saved = NotifyConfig::from_value(&fixture_json("config-saved.json"));
     assert_eq!(saved.events.attention.sound.mode, "tts");
@@ -2164,6 +2641,32 @@ fn real_kernel_live_service_roundtrip() {
     svc.send(NotifyCommand::SaveConfig(json!({ "cooldownSec": 3, "events": { "done": { "minTurnSec": 5 } }, "cache": { "maxEntries": 200, "maxMB": 50 } })));
     assert!(matches!(inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))), Some(NotifyUiEvent::ConfigSaved(Ok(_)))));
 
+    // R2 新增的两项：新内核接受并回显；旧内核把整次保存拒掉（中文原因），这一端不崩，设置页也不会发这两项
+    let new_fields = cfg.kernel_fields.attention_min_turn && cfg.kernel_fields.done_include_federation;
+    svc.send(NotifyCommand::SaveConfig(json!({
+        "events": { "attention": { "minTurnSec": MIN_TURN_SEC_RANGE.end() }, "done": { "includeFederation": true } }
+    })));
+    let Some(NotifyUiEvent::ConfigSaved(r)) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))) else {
+        panic!("没有保存结果");
+    };
+    if new_fields {
+        let c = r.expect("新内核应接受两个新增字段");
+        assert_eq!(c.events.attention.min_turn_sec, Some(*MIN_TURN_SEC_RANGE.end()));
+        assert_eq!(c.events.done.include_federation, Some(true));
+        svc.send(NotifyCommand::SaveConfig(json!({ "events": { "attention": { "minTurnSec": MIN_TURN_SEC_RANGE.end() + 1 } } })));
+        assert!(matches!(inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))), Some(NotifyUiEvent::ConfigSaved(Err(_)))));
+        svc.send(NotifyCommand::SaveConfig(json!({ "events": { "attention": { "minTurnSec": 3 }, "done": { "includeFederation": false } } })));
+        assert!(matches!(inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))), Some(NotifyUiEvent::ConfigSaved(Ok(_)))));
+    } else {
+        let e = r.expect_err("旧内核不认识新增字段");
+        assert!(e.contains("没有这个配置项"), "{e}");
+        let mut st = NotifySettingsState::default();
+        st.apply(NotifyUiEvent::Config(Ok(cfg.clone())), 0.0);
+        st.draft.events.attention.min_turn_sec = Some(9);
+        st.draft.events.done.include_federation = Some(true);
+        assert_eq!(st.build_save_patch().unwrap(), None, "旧内核时设置页不发这两项");
+    }
+
     svc.send(NotifyCommand::FetchVoices);
     let Some(NotifyUiEvent::Voices(Ok(voices))) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::Voices(_))) else {
         panic!("读取语音列表失败");
@@ -2184,7 +2687,8 @@ fn real_kernel_live_service_roundtrip() {
 
     // 语音播报试听（本机合成）
     if voices.available {
-        svc.send(NotifyCommand::PreviewTts { text: "联调试听".into(), engine: Some("local".into()), voice: None, volume: 60 });
+        // 草稿口径：语音为空（系统默认）照发空串，语速照发
+        svc.send(NotifyCommand::PreviewTts { text: "联调试听".into(), engine: Some("local".into()), voice: Some(String::new()), rate: Some(2), volume: 60 });
         let Some(NotifyUiEvent::Played { result, .. }) = inbox.wait(&svc, Duration::from_secs(60), |e| matches!(e, NotifyUiEvent::Played { .. })) else {
             panic!("没有试听结果");
         };
@@ -2193,7 +2697,7 @@ fn real_kernel_live_service_roundtrip() {
         rx.recv_timeout(wait).expect("试听应播放");
 
         // 常用语音：新增 → 列表 → 播放（用内核给的 url）→ 改名 → 删除
-        svc.send(NotifyCommand::AddPhrase { text: "联调常用语音".into(), name: Some("联调".into()), engine: Some("local".into()), voice: None });
+        svc.send(NotifyCommand::AddPhrase { text: "联调常用语音".into(), name: Some("联调".into()), engine: Some("local".into()), voice: Some(String::new()), rate: Some(0) });
         let Some(NotifyUiEvent::PhraseAdded(Ok(Some(p)))) = inbox.wait(&svc, Duration::from_secs(60), |e| matches!(e, NotifyUiEvent::PhraseAdded(_))) else {
             panic!("新增常用语音失败");
         };

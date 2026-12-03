@@ -4,13 +4,14 @@
 //! 「保存设置」时只提交与内核当前值不同的字段；API 密钥只写不读，提交后立刻从界面状态清除。
 
 use super::models::{
-    json_set_path, relative_time_zh, NotifyConfig, NotifyEventRule, NotifyKind, NotifyPhrase,
-    NotifyVoices, DEFAULT_DONE_MIN_TURN_SEC, MAX_TTS_TEXT_CHARS, PLAY_ON_OPTIONS, SOUND_MODES,
-    TTS_ENGINES, TTS_RATE_MAX, TTS_RATE_MIN,
+    json_set_path, relative_time_zh, NotifyConfig, NotifyEventRule, NotifyKernelFields,
+    NotifyKind, NotifyPhrase, NotifyVoices, DEFAULT_ATTENTION_MIN_TURN_SEC,
+    DEFAULT_DONE_INCLUDE_FEDERATION, DEFAULT_DONE_MIN_TURN_SEC, MAX_TTS_TEXT_CHARS,
+    PLAY_ON_OPTIONS, SOUND_MODES, TTS_ENGINES, TTS_RATE_MAX, TTS_RATE_MIN,
 };
 use super::service::{
     NotifyCommand, NotifyService, NotifyStatusSnapshot, NotifyToast, NotifyUiEvent, StreamStatus,
-    TOAST_TTL,
+    EVENT_PLAY_WINDOW_MS, TOAST_TTL,
 };
 use crate::settings_panel::{glass_section_box, labeled_input_box, mini_badge, mini_chip};
 use crate::theme::{active_palette, palette};
@@ -42,6 +43,14 @@ pub(crate) const NOTIFY_UI_LABELS: &[&str] = &[
     "任务完成时提示",
     "回合至少持续",
     "才提示",
+    "停下待处理时，回合至少持续",
+    "才提醒",
+    "智能体提问总是立即提醒，不受这个时长约束",
+    ATTENTION_MIN_TURN_LEGACY_NOTE,
+    "联邦投递的回合完成时也提示",
+    "别的智能体投进来的消息触发的回合；这类回合里智能体向你提问时照样提醒",
+    FEDERATION_LEGACY_NOTE,
+    API_PREVIEW_USES_SAVED_NOTE,
     "提示内容：",
     "默认提示音",
     "语音播报",
@@ -109,6 +118,15 @@ pub(crate) const CACHE_MAX_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=2048;
 
 /// 接口地址的说明，与内核 `speechUrl()` 的拼接规则一致。
 pub(crate) const API_URL_NOTE: &str = "请求发往「接口地址/v1/audio/speech」，需要返回 WAV；地址已以 /v1 结尾时不会重复拼接，也可以直接填完整的 /v1/audio/speech 地址。";
+
+/// 旧内核没有 `events.attention.minTurnSec`：停下待处理的提醒沿用「任务完成」的回合最短时长。
+pub(crate) const ATTENTION_MIN_TURN_LEGACY_NOTE: &str = "当前内核还不支持单独设置：停下待处理的提醒沿用下面「任务完成时」的回合最短时长；智能体提问总是立即提醒。";
+
+/// 旧内核没有 `events.done.includeFederation`：联邦投递的回合完成时照样提示。
+pub(crate) const FEDERATION_LEGACY_NOTE: &str = "当前内核还不支持这一项：联邦投递（别的智能体投进来的消息）触发的回合，完成时照样会提示。";
+
+/// 接口引擎的试听由内核按已保存的接口地址、模型与密钥合成（请求里只带文字、引擎和音色）。
+pub(crate) const API_PREVIEW_USES_SAVED_NOTE: &str = "试听和新增常用语音用的是已保存的接口地址与模型；这两项改了要先点「保存设置」才会生效。";
 
 /// 内核优先用环境变量里的密钥（`keySource = env`）。
 pub(crate) const KEY_FROM_ENV_NOTE: &str = "当前使用的是环境变量 AGENT_SOUL_TTS_KEY 里的密钥，它优先于这里保存的密钥；要换密钥请改环境变量。";
@@ -427,7 +445,7 @@ impl NotifySettingsState {
     }
 
     /// 提交保存；`area` 是点了哪一节的「保存设置」，结果提示就显示在那一节。
-    fn submit_save(&mut self, svc: Option<&NotifyService>, area: FlashArea, elapsed: f32) {
+    pub(crate) fn submit_save(&mut self, svc: Option<&NotifyService>, area: FlashArea, elapsed: f32) {
         self.save_area = area;
         let Some(svc) = svc else {
             self.flash(area, "提示音服务未启动，无法保存", false, elapsed);
@@ -506,7 +524,7 @@ impl NotifySettingsState {
     }
 
     /// 按草稿里该事件的提示内容试听（音量、引擎、音色都用草稿值）。
-    fn preview_rule(&mut self, svc: Option<&NotifyService>, kind: NotifyKind, elapsed: f32) {
+    pub(crate) fn preview_rule(&mut self, svc: Option<&NotifyService>, kind: NotifyKind, elapsed: f32) {
         let rule = self.draft.rule(kind).clone();
         match rule.sound.mode.as_str() {
             "tts" => {
@@ -528,11 +546,19 @@ impl NotifySettingsState {
                     self.flash(FlashArea::Events, "提示音服务未启动，无法试听", false, elapsed);
                     return;
                 };
-                let (engine, voice) = self.draft.engine_and_voice();
+                // ★ 引擎、语音、语速都按草稿：语音为空（系统默认）也明确发空串，不让内核换成已保存的
+                let p = match self.draft.synth_params() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.flash(FlashArea::Events, e, false, elapsed);
+                        return;
+                    }
+                };
                 let cmd = NotifyCommand::PreviewTts {
                     text,
-                    engine: Some(engine),
-                    voice,
+                    engine: Some(p.engine),
+                    voice: Some(p.voice),
+                    rate: p.rate,
                     volume: self.draft.volume,
                 };
                 self.start_preview(svc, FlashArea::Events, "语音播报".to_string(), cmd, elapsed);
@@ -581,7 +607,7 @@ impl NotifySettingsState {
         }
     }
 
-    fn submit_add_phrase(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
+    pub(crate) fn submit_add_phrase(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
         let text = self.new_phrase_text.trim().to_string();
         if text.is_empty() {
             self.flash(FlashArea::Library, "请先输入要合成的文字", false, elapsed);
@@ -600,14 +626,24 @@ impl NotifySettingsState {
             self.flash(FlashArea::Library, "提示音服务未启动，无法新增", false, elapsed);
             return;
         };
-        let (engine, voice) = self.draft.engine_and_voice();
+        let p = match self.draft.synth_params() {
+            Ok(p) => p,
+            Err(e) => {
+                self.flash(FlashArea::Library, e, false, elapsed);
+                return;
+            }
+        };
         let name = Some(self.new_phrase_name.trim().to_string()).filter(|s| !s.is_empty());
         self.adding_phrase = svc.send(NotifyCommand::AddPhrase {
             text,
             name,
-            engine: Some(engine),
-            voice,
+            engine: Some(p.engine),
+            voice: Some(p.voice),
+            rate: p.rate,
         });
+        if !self.adding_phrase {
+            self.flash(FlashArea::Library, "提示音服务已停止，无法新增", false, elapsed);
+        }
     }
 
     fn apply_phrase_action(&mut self, a: PhraseAction, svc: Option<&NotifyService>, elapsed: f32) {
@@ -712,10 +748,11 @@ pub(crate) fn volume_preview_step(
     }
 }
 
-/// 只读字段（密钥是否存在、来源）不由界面编辑，总跟内核当前值一致。
+/// 只读字段（密钥是否存在、来源、内核给了哪些新增字段）不由界面编辑，总跟内核当前值一致。
 fn sync_readonly_fields(draft: &mut NotifyConfig, server: &NotifyConfig) {
     draft.tts.api.has_key = server.tts.api.has_key;
     draft.tts.api.key_source = server.tts.api.key_source.clone();
+    draft.kernel_fields = server.kernel_fields;
 }
 
 enum RuleAction {
@@ -798,6 +835,13 @@ fn render_overview_section(
                 );
                 if let (Some(t), Some(at)) = (&s.last_event_title, s.last_event_at) {
                     line.push_str(&format!("；最近一条「{}」，{}", truncate_chars(t, 24), ago_zh(at)));
+                }
+                if s.events_stale > 0 {
+                    line.push_str(&format!(
+                        "；断线期间补回的 {} 条已超过 {} 秒，没有播放",
+                        s.events_stale,
+                        EVENT_PLAY_WINDOW_MS / 1000
+                    ));
                 }
                 ui.label(RichText::new(line).size(11.0).color(tp.text_muted));
                 if !matches!(s.status, StreamStatus::Connected { .. }) {
@@ -968,16 +1012,17 @@ fn render_events_section(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("需要你处理：智能体向你提问、等待确认或授权、回合因需要人来处理而停下。任务完成：Harness 回合正常结束且用时达到下限。")
+            RichText::new("需要你处理：智能体向你提问（立即提醒），或回合因到了步数上限、熔断、出错、超时而停下。任务完成：Harness 回合正常结束且用时达到下限。")
                 .size(11.5)
                 .color(tp.text_secondary),
         );
         ui.add_space(8.0);
         {
             let NotifySettingsState { draft, phrases, .. } = &mut *state;
+            let fields = draft.kernel_fields;
             for kind in NotifyKind::ALL {
                 let rule = draft.rule_mut(kind);
-                if let Some(a) = render_event_rule_card(ui, kind, rule, phrases, elapsed) {
+                if let Some(a) = render_event_rule_card(ui, kind, rule, fields, phrases, elapsed) {
                     actions.push((kind, a));
                 }
                 ui.add_space(8.0);
@@ -997,6 +1042,7 @@ fn render_event_rule_card(
     ui: &mut Ui,
     kind: NotifyKind,
     rule: &mut NotifyEventRule,
+    fields: NotifyKernelFields,
     phrases: &[NotifyPhrase],
     elapsed: f32,
 ) -> Option<RuleAction> {
@@ -1030,6 +1076,7 @@ fn render_event_rule_card(
                     ui.label(RichText::new("才提示").size(11.5).color(tp.text_secondary));
                 }
             });
+            render_rule_extra_fields(ui, kind, rule, fields);
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("提示内容：").size(11.5).color(tp.text_secondary));
@@ -1151,6 +1198,78 @@ fn render_event_rule_card(
     action
 }
 
+/// 两类事件各自的新增规则（R2 约定）：「需要你处理」的停下待处理最短时长、「任务完成」是否包括联邦投递。
+///
+/// ★ 内核读配置时没给这一项（旧内核）：不给控件，只写明旧内核实际怎么做；保存时也不会发这一项。
+fn render_rule_extra_fields(
+    ui: &mut Ui,
+    kind: NotifyKind,
+    rule: &mut NotifyEventRule,
+    fields: NotifyKernelFields,
+) {
+    let tp = active_palette();
+    match kind {
+        NotifyKind::Attention => {
+            ui.add_space(4.0);
+            if !fields.attention_min_turn {
+                ui.label(
+                    RichText::new(ATTENTION_MIN_TURN_LEGACY_NOTE)
+                        .size(10.8)
+                        .color(tp.text_muted),
+                );
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("停下待处理时，回合至少持续")
+                        .size(11.5)
+                        .color(tp.text_secondary),
+                );
+                let mut secs = rule.min_turn_sec.unwrap_or(DEFAULT_ATTENTION_MIN_TURN_SEC);
+                if ui
+                    .add(egui::DragValue::new(&mut secs).range(MIN_TURN_SEC_RANGE).suffix(" 秒"))
+                    .on_hover_text("到了步数上限、熔断、出错、超时而停下的回合，用时不到这么久不提醒（人多半还盯着屏幕）")
+                    .changed()
+                {
+                    rule.min_turn_sec = Some(secs);
+                }
+                ui.label(RichText::new("才提醒").size(11.5).color(tp.text_secondary));
+            });
+            ui.label(
+                RichText::new("智能体提问总是立即提醒，不受这个时长约束")
+                    .size(10.8)
+                    .color(tp.text_muted),
+            );
+        }
+        NotifyKind::Done => {
+            ui.add_space(4.0);
+            if !fields.done_include_federation {
+                ui.label(
+                    RichText::new(FEDERATION_LEGACY_NOTE)
+                        .size(10.8)
+                        .color(tp.text_muted),
+                );
+                return;
+            }
+            let before = rule
+                .include_federation
+                .unwrap_or(DEFAULT_DONE_INCLUDE_FEDERATION);
+            let mut on = before;
+            ui.horizontal_wrapped(|ui| {
+                toggle_pill_switch(ui, &mut on, "联邦投递的回合完成时也提示", kind_accent(kind));
+            });
+            if on != before {
+                rule.include_federation = Some(on);
+            }
+            ui.label(
+                RichText::new("别的智能体投进来的消息触发的回合；这类回合里智能体向你提问时照样提醒")
+                    .size(10.8)
+                    .color(tp.text_muted),
+            );
+        }
+    }
+}
+
 fn render_engine_section(
     ui: &mut Ui,
     state: &mut NotifySettingsState,
@@ -1205,6 +1324,13 @@ fn render_engine_section(
                     .size(11.0)
                     .color(tp.text_muted),
             );
+            if api_endpoint_unsaved(state) {
+                ui.label(
+                    RichText::new(API_PREVIEW_USES_SAVED_NOTE)
+                        .size(11.0)
+                        .color(palette::AMBER),
+                );
+            }
             ui.add_space(6.0);
             ui.columns(2, |cols| {
                 labeled_input_box(
@@ -1382,6 +1508,14 @@ fn render_engine_section(
     }
 }
 
+/// 接口地址或模型改了还没保存：内核合成时只认已保存的这两项（试听请求里带不上）。
+pub(crate) fn api_endpoint_unsaved(state: &NotifySettingsState) -> bool {
+    state.server.as_ref().is_some_and(|s| {
+        s.tts.api.base_url.trim() != state.draft.tts.api.base_url.trim()
+            || s.tts.api.model.trim() != state.draft.tts.api.model.trim()
+    })
+}
+
 fn render_key_input(ui: &mut Ui, key_input: &mut String, show_key: &mut bool, has_key: bool) {
     let tp = active_palette();
     ui.vertical(|ui| {
@@ -1434,7 +1568,7 @@ fn render_library_section(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("合成过的语音存在本机，重复使用时不再合成；固定的条目永不被缓存淘汰。新增时使用上方当前选择的引擎与音色。")
+            RichText::new("合成过的语音存在本机，重复使用时不再合成；固定的条目永不被缓存淘汰。新增时使用上方当前选择的引擎、音色与语速。")
                 .size(11.5)
                 .color(tp.text_secondary),
         );
@@ -1667,6 +1801,18 @@ pub(crate) fn toast_bounds(screen: egui::Rect, available: egui::Rect) -> egui::R
     }
 }
 
+/// 提示该不该淡出让路：鼠标在提示上，或鼠标所在的别的浮层与提示有重叠。
+pub(crate) fn toasts_should_yield(
+    pointer: Option<egui::Pos2>,
+    toasts: Option<egui::Rect>,
+    hovered_overlay: Option<egui::Rect>,
+) -> bool {
+    let (Some(p), Some(t)) = (pointer, toasts) else {
+        return false;
+    };
+    t.contains(p) || hovered_overlay.is_some_and(|o| o.intersects(t))
+}
+
 const TOAST_MARGIN: f32 = 14.0;
 const TOAST_MIN_WIDTH: f32 = 200.0;
 const TOAST_MAX_WIDTH: f32 = 320.0;
@@ -1683,11 +1829,19 @@ pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService
     let area_id = Id::new("agentsoul_notify_toasts");
     let bounds = toast_bounds(ctx.screen_rect(), ctx.available_rect());
     let width = (bounds.width() - 2.0 * TOAST_MARGIN).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
-    // ★ 提示不拦截点击；鼠标移到上面时淡到很低的不透明度，不挡住下面的内容
-    let hovered = ctx
-        .pointer_hover_pos()
-        .zip(ctx.memory(|m| m.area_rect(area_id)))
-        .is_some_and(|(p, r)| r.contains(p));
+    // ★ 提示不拦截点击；鼠标移到上面时淡到很低的不透明度，不挡住下面的内容。
+    //   鼠标停在别的浮层上（例如细栏悬停浮出的概览卡片、仪表盘浮窗），而那个浮层和提示叠在一起时也一样淡出：
+    //   提示画在最上层，不让开的话会盖住人正在看的那张卡片的下半截。
+    let pointer = ctx.pointer_hover_pos();
+    let hovered_overlay = pointer
+        .and_then(|p| ctx.layer_id_at(p))
+        .filter(|l| l.order != Order::Background && l.id != area_id)
+        .and_then(|l| ctx.memory(|m| m.area_rect(l.id)));
+    let hovered = toasts_should_yield(
+        pointer,
+        ctx.memory(|m| m.area_rect(area_id)),
+        hovered_overlay,
+    );
     let hover_factor = if hovered { 0.2 } else { 1.0 };
     let anim_time = ctx.input(|i| i.time) as f32;
     let ttl = TOAST_TTL.as_secs_f32();
