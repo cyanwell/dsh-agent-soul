@@ -2122,6 +2122,77 @@ fn dashboard_settled_frame(ui: &mut PowertoolsUi, screen: Rect) -> egui::FullOut
     out.unwrap()
 }
 
+/// 同一个 egui 上下文里连续渲染仪表盘，可以按文字找到控件并真点一下。
+struct DashHarness {
+    ctx: egui::Context,
+    time: f64,
+    screen: Rect,
+}
+
+impl DashHarness {
+    fn new() -> Self {
+        Self {
+            ctx: egui::Context::default(),
+            time: 1.0,
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(1360.0, 860.0)),
+        }
+    }
+
+    fn frame(
+        &mut self,
+        ui: &mut PowertoolsUi,
+        dt: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        self.time += dt;
+        let raw = egui::RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        })
+    }
+
+    /// 等浮窗淡入完成后，找到文字正好是 `label` 的控件并点它；找不到返回 false。
+    fn click_text(&mut self, ui: &mut PowertoolsUi, label: &str) -> bool {
+        let mut out = self.frame(ui, 1.0, vec![]);
+        for _ in 0..2 {
+            out = self.frame(ui, 1.0, vec![]);
+        }
+        let Some(pos) = find_text(&out, label) else {
+            return false;
+        };
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(ui, 0.016, vec![egui::Event::PointerMoved(pos)]);
+        self.frame(ui, 0.016, vec![press(true)]);
+        self.frame(ui, 0.016, vec![press(false)]);
+        true
+    }
+}
+
+/// 找到文字为 `label` 的文本形状，返回其中心点。
+fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    fn walk(s: &egui::Shape, label: &str) -> Option<Pos2> {
+        match s {
+            egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, label)),
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        }
+    }
+    out.shapes.iter().find_map(|cs| walk(&cs.shape, label))
+}
+
 /// 递归收集一帧里所有矩形的填充色与文字。
 fn collect_shapes(out: &egui::FullOutput) -> (Vec<Color32>, Vec<String>) {
     fn walk(s: &egui::Shape, fills: &mut Vec<Color32>, texts: &mut Vec<String>) {
@@ -2429,6 +2500,91 @@ fn test_34_pricing_promo_tag_shows_discount_until() {
     assert!(texts.iter().any(|s| s == "API 优惠至 12/31"), "{texts:?}");
 }
 
+#[test]
+fn test_35_pricing_adds_seen_unpriced_models_in_one_click() {
+    let table: PricingTable = serde_json::from_str(PRICING_KERNEL_JSON).unwrap();
+    let seen = table.unpriced_seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].model.as_str(), seen[0].requests), ("glm-4", 12));
+
+    // 已定价的、空名的、旧内核没有 seenModels 的都不算
+    let mut t2 = table.clone();
+    t2.extra.insert(
+        "seenModels".into(),
+        serde_json::json!([
+            { "model": "deepseek-chat", "requests": 40, "thinking": [], "priced": true },
+            { "model": " ", "requests": 1, "priced": false },
+            { "model": "GLM-4", "requests": 3, "thinking": ["high", "off", "max"], "priced": false },
+            7
+        ]),
+    );
+    assert_eq!(t2.unpriced_seen().len(), 1);
+    assert!(sample_pricing().unpriced_seen().is_empty());
+
+    // 加进草稿：标准价口径，原有行保留，思考深度首字母大写，忽略大小写去重
+    let mut d = PriceDraft::with_seen(&t2);
+    assert!(!d.discount);
+    let models: Vec<&str> = d.rows.iter().map(|r| r.model.as_str()).collect();
+    assert_eq!(models, vec!["deepseek-chat", "GLM-4"]);
+    assert_eq!(d.rows[1].tags, "High, Max");
+    assert_eq!(d.rows[1].origin, None);
+    assert_eq!(d.append_seen(&t2.unpriced_seen()), 0, "再加一次不重复");
+    d.rows[1].prices = ["1".into(), "2".into(), String::new(), String::new()];
+    let body = d.to_table(&t2).unwrap().to_post_body();
+    assert_eq!(body["models"][1]["model"], "GLM-4");
+    assert_eq!(
+        body["models"][1]["thinkingTags"],
+        serde_json::json!(["High", "Max"])
+    );
+    assert!(body.get("seenModels").is_none());
+
+    // 无头真点击：空表 + 有已用模型 → 「从已用的 1 个模型开始填写」→ 草稿里就是 glm-4
+    let mut empty = table.clone();
+    empty.models.clear();
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Pricing;
+    ui.dashboard.pricing.data = Some(empty);
+    ui.dashboard.pricing.fetched_at = Some(1e9);
+    let mut h = DashHarness::new();
+    assert!(h.click_text(&mut ui, "从已用的 1 个模型开始填写"));
+    let draft = ui.dashboard.draft.as_ref().expect("点了就进编辑态");
+    assert_eq!(draft.rows.len(), 1);
+    assert_eq!(
+        (draft.rows[0].model.as_str(), draft.rows[0].tags.as_str()),
+        ("glm-4", "High")
+    );
+
+    // 非空表：提示行 + 「加入价格表并填写」
+    let mut ui = PowertoolsUi::offline();
+    ui.dashboard.open = true;
+    ui.dashboard.tab = DashTab::Pricing;
+    ui.dashboard.pricing.data = Some(table);
+    ui.dashboard.pricing.fetched_at = Some(1e9);
+    let mut h = DashHarness::new();
+    let out = h.frame(&mut ui, 1.0, vec![]);
+    let out2 = h.frame(&mut ui, 1.0, vec![]);
+    let (_, texts) = collect_shapes(&out2);
+    drop(out);
+    assert!(
+        texts
+            .iter()
+            .any(|s| s == "有请求但还没定价：glm-4（12 次）"),
+        "{texts:?}"
+    );
+    assert!(h.click_text(&mut ui, "加入价格表并填写"));
+    let models: Vec<String> = ui
+        .dashboard
+        .draft
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.model.clone())
+        .collect();
+    assert_eq!(models, vec!["deepseek-chat", "glm-4"]);
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 16. 真内核联调（默认忽略）：在隔离环境里起集成分支内核后手动运行
 //     AS_PT_FIXTURE_DIR=<录下的响应目录> cargo test ... -- --ignored real_kernel
@@ -2484,6 +2640,17 @@ fn real_kernel_recorded_fixtures_parse() {
             if cost.priced == Some(0) && cost.unpriced.unwrap_or(0) > 0 && range == "overview-30d" {
                 assert!(!has_cost, "{tag}: 全未定价时 costUsd 为 null");
             }
+            // 健康轨按 R2 约定上色：错误占比 >= 0.5 画 error、低于 0.5 画 mixed（新旧内核都成立）
+            for row in &ov.health {
+                for b in &row.buckets {
+                    let tone = bucket_tone(&b.state, b.ok, b.error);
+                    if b.error > 0 && b.error * 2 >= b.ok + b.error {
+                        assert_eq!(tone, BucketTone::Error, "{tag}/{range}: {b:?}");
+                    } else if b.error > 0 {
+                        assert_eq!(tone, BucketTone::Mixed, "{tag}/{range}: {b:?}");
+                    }
+                }
+            }
             checked += 1;
         }
         let (st, body) = fixture(&dir, "overview-badrange").unwrap();
@@ -2509,6 +2676,15 @@ fn real_kernel_recorded_fixtures_parse() {
             }
             if name == "events-error" {
                 assert!(ev.items.iter().all(|e| e.status == "error"));
+                // 报错请求没有用量：四个 Token 字段保留为空，表格显示「--」而不是 0
+                for e in ev.items.iter().filter(|e| e.http_status == Some(429)) {
+                    assert!(
+                        e.input_tokens.is_none() && e.output_tokens.is_none(),
+                        "{e:?}"
+                    );
+                    let t = &ONYX_DARK;
+                    assert_eq!(super::dashboard::token_cell(e.input_tokens, t).0, "--");
+                }
             }
             checked += 1;
         }
@@ -2567,6 +2743,93 @@ fn real_kernel_recorded_fixtures_parse() {
         eprintln!("{tag}: ok");
     }
     assert!(checked > 0, "目录里没有录到的响应");
+}
+
+/// 真内核端到端：真的 `PowertoolsUi`（后台运行时 + 侧栏 + 仪表盘）无头跑帧，直到 live 与三页数据都取到，
+/// 再检查实际绘制：报错行的 Token 列画成「--」。
+#[test]
+#[ignore = "需要在隔离环境里起真内核并写入 sess-fixture-a 的请求记录，设置 AS_PT_BASE_URL"]
+fn real_kernel_headless_ui_end_to_end() {
+    let base = std::env::var("AS_PT_BASE_URL").expect("AS_PT_BASE_URL");
+    let token = std::env::var("AS_PT_TOKEN").ok();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("as-pt-e2e-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ui = PowertoolsUi::new(&base, token, &dir);
+    let mut chat = ChatPanelState::default();
+    chat.selected_session_id = Some("sess-fixture-a".into());
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+    let mut time = 1.0;
+    let mut run = |ui: &mut PowertoolsUi, dt: f64| {
+        time += dt;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            ..Default::default()
+        };
+        ctx.run(raw, |ctx| {
+            let _ = ui.show_sidebar(ctx, &chat, 1.0);
+            egui::CentralPanel::default().show(ctx, |_| {});
+            ui.show_dashboard(ctx);
+        })
+    };
+    fn wait_until(
+        ui: &mut PowertoolsUi,
+        run: &mut impl FnMut(&mut PowertoolsUi, f64) -> egui::FullOutput,
+        what: &str,
+        done: impl Fn(&PowertoolsUi) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(ui) {
+            assert!(Instant::now() < deadline, "等 {what} 超时");
+            std::thread::sleep(Duration::from_millis(20));
+            run(ui, 0.05);
+        }
+    }
+
+    ui.dashboard.open_tab(DashTab::Overview);
+    wait_until(&mut ui, &mut run, "live + overview", |ui| {
+        ui.sidebar.live.is_some() && ui.dashboard.overview.data.is_some()
+    });
+    assert!(ui.sidebar.live_error.is_none() && ui.dashboard.overview.error.is_none());
+    let live = ui.sidebar.live.clone().unwrap();
+    assert_eq!(live.session_id.as_deref(), Some("sess-fixture-a"));
+    assert!(group_quotas(&live.quotas)
+        .iter()
+        .any(|(g, _)| g == "上下文"));
+    let ov = ui.dashboard.overview.data.clone().unwrap();
+    assert_eq!(ov.heatmap.cells.len(), 371);
+
+    ui.dashboard.open_tab(DashTab::Requests);
+    wait_until(&mut ui, &mut run, "events", |ui| {
+        ui.dashboard.events.data.is_some()
+    });
+    let events = ui.dashboard.events.data.clone().unwrap();
+    assert!(
+        events.items.iter().any(|e| e.input_tokens.is_none()),
+        "夹具里有报错行"
+    );
+    let mut last = None;
+    for _ in 0..3 {
+        last = Some(run(&mut ui, 1.0));
+    }
+    let (_, texts) = collect_shapes(&last.unwrap());
+    assert!(
+        texts.iter().any(|s| s == "--"),
+        "报错行的 Token 列画成「--」"
+    );
+
+    ui.dashboard.open_tab(DashTab::Pricing);
+    wait_until(&mut ui, &mut run, "pricing", |ui| {
+        ui.dashboard.pricing.data.is_some()
+    });
+    assert!(ui.dashboard.pricing.error.is_none());
+    drop(ui);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn wait_pt_event(client: &PtClient) -> PtEvent {

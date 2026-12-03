@@ -373,9 +373,39 @@ pub struct PricingTable {
     pub extra: Map<String, Value>,
 }
 
+/// GET / POST 价格表附带的只读字段 `seenModels` 的一项：最近请求里出现过的模型（docs 4 节）。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SeenModel {
+    #[serde(deserialize_with = "lenient::string")]
+    pub model: String,
+    #[serde(deserialize_with = "lenient::u64_or_zero")]
+    pub requests: u64,
+    /// 用过的思考深度（内核已去掉 `off`），如 `["high"]`
+    #[serde(deserialize_with = "lenient::vec_string")]
+    pub thinking: Vec<String>,
+    /// 按当前价格表能否算出单价
+    #[serde(deserialize_with = "lenient::bool_or_false")]
+    pub priced: bool,
+}
+
 impl PricingTable {
     pub fn is_discount(&self) -> bool {
         self.mode.trim().eq_ignore_ascii_case("discount")
+    }
+
+    /// 「有请求但还没定价」的模型，保持内核给的顺序（按请求数倒序）。旧内核没有 `seenModels` 时为空。
+    pub fn unpriced_seen(&self) -> Vec<SeenModel> {
+        self.extra
+            .get("seenModels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<SeenModel>(v.clone()).ok())
+                    .filter(|s| !s.priced && !s.model.trim().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// 整表保存的 POST 请求体。

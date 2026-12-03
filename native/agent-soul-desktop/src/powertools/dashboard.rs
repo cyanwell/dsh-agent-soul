@@ -14,7 +14,7 @@ use super::format::{
 };
 use super::models::{
     is_error_status, DistItem, EventsResponse, HealthRow, HeatCell, KpiItem, OverviewResponse,
-    PriceModel, PriceSet, PricingTable, RequestEvent,
+    PriceModel, PriceSet, PricingTable, RequestEvent, SeenModel,
 };
 use super::widgets::{
     card_frame, clamp_galley, empty_state, muted_line, number_field, onyx_select, paint_tabular,
@@ -535,6 +535,51 @@ impl PriceDraft {
 
     pub fn is_valid(&self) -> bool {
         self.row_errors().iter().all(Option::is_none)
+    }
+
+    /// 把草稿里还没有的已用模型追加成空价行（模型名忽略大小写去重，思考深度首字母大写，与网页端一致）。
+    /// 返回追加了几行。
+    pub fn append_seen(&mut self, seen: &[SeenModel]) -> usize {
+        let mut have: std::collections::HashSet<String> = self
+            .rows
+            .iter()
+            .map(|r| r.model.trim().to_ascii_lowercase())
+            .collect();
+        let mut added = 0;
+        for s in seen {
+            let model = s.model.trim();
+            if model.is_empty() || !have.insert(model.to_ascii_lowercase()) {
+                continue;
+            }
+            let tags: Vec<String> = s
+                .thinking
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("off"))
+                .map(|t| {
+                    let mut c = t.chars();
+                    c.next()
+                        .map(|f| f.to_uppercase().chain(c).collect())
+                        .unwrap_or_default()
+                })
+                .collect();
+            self.rows.push(PriceDraftRow {
+                group: String::new(),
+                model: model.to_string(),
+                tags: tags.join(", "),
+                prices: Default::default(),
+                origin: None,
+            });
+            added += 1;
+        }
+        added
+    }
+
+    /// 「从已用模型开始填写 / 加入价格表并填写」：按标准价口径打开草稿（新模型先得有标准价），并追加已用未定价模型。
+    pub fn with_seen(table: &PricingTable) -> Self {
+        let mut d = Self::from_table(table, false);
+        d.append_seen(&table.unpriced_seen());
+        d
     }
 
     /// 合成要 POST 的整张价格表：沿用原表的其它字段（含内核新增的未知字段）。
@@ -2172,6 +2217,18 @@ impl Dashboard {
                     });
                 }
             }
+            // 草稿里还缺已用未定价的模型时，给一个一键补齐（标准价草稿才给：新模型得先有标准价）
+            let seen = table.map(|tb| tb.unpriced_seen()).unwrap_or_default();
+            let missing = match &self.draft {
+                Some(d) if !d.discount && !seen.is_empty() => d.clone().append_seen(&seen),
+                _ => 0,
+            };
+            if missing > 0 && secondary_button(ui, t, "加入已用模型", !self.price_saving).clicked()
+            {
+                if let Some(d) = self.draft.as_mut() {
+                    d.append_seen(&seen);
+                }
+            }
         }
     }
 
@@ -2207,26 +2264,71 @@ impl Dashboard {
             return;
         }
 
+        // ★ 内核附带的 seenModels：有请求但还没定价的模型可以一键加入草稿（docs 4 节，与网页端一致），
+        //   免得用户手敲模型名——名字要和请求记录忽略大小写对上才算得出费用。
+        let seen = table.unpriced_seen();
         if table.models.is_empty() {
+            let label = if seen.is_empty() {
+                "添加模型".to_string()
+            } else {
+                format!("从已用的 {} 个模型开始填写", seen.len())
+            };
             if empty_state(
                 ui,
                 t,
                 OnyxIcon::Receipt,
                 "还没有价格数据",
                 "内核没有内置这些模型的价格。点「编辑」添加模型与单价（每百万 Token 美元），未定价的请求费用显示为 -。",
-                Some("添加模型"),
+                Some(label.as_str()),
             ) {
-                let mut d = PriceDraft::from_table(&table, discount);
-                d.rows.push(PriceDraftRow {
-                    group: String::new(),
-                    model: String::new(),
-                    tags: String::new(),
-                    prices: Default::default(),
-                    origin: None,
-                });
+                let d = if seen.is_empty() {
+                    let mut d = PriceDraft::from_table(&table, discount);
+                    d.rows.push(PriceDraftRow {
+                        group: String::new(),
+                        model: String::new(),
+                        tags: String::new(),
+                        prices: Default::default(),
+                        origin: None,
+                    });
+                    d
+                } else {
+                    PriceDraft::with_seen(&table)
+                };
                 self.draft = Some(d);
             }
         } else {
+            if !seen.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+                    let names: Vec<String> = seen
+                        .iter()
+                        .take(6)
+                        .map(|s| format!("{}（{} 次）", s.model.trim(), s.requests))
+                        .collect();
+                    let text = format!(
+                        "有请求但还没定价：{}{}",
+                        names.join("、"),
+                        if seen.len() > 6 { " 等" } else { "" }
+                    );
+                    let btn_w = 132.0;
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2((w - btn_w - 10.0).max(120.0), 30.0),
+                        Sense::hover(),
+                    );
+                    text_in(
+                        ui.painter(),
+                        r,
+                        Align2::LEFT_CENTER,
+                        &text,
+                        sans(12.0),
+                        t.muted_foreground,
+                    );
+                    if secondary_button(ui, t, "加入价格表并填写", !self.pricing.loading).clicked()
+                    {
+                        self.draft = Some(PriceDraft::with_seen(&table));
+                    }
+                });
+            }
             card_frame(t).show(ui, |ui| {
                 ui.set_width(w - 2.0);
                 paint_price_table(ui, t, &table, discount, w - 2.0);
