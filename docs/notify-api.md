@@ -37,6 +37,7 @@
 
 - **Host 白名单**：两层监听最前面的 `hostAllowed()` 照旧生效（外来 Host 回 421，防 DNS 重绑定）。
 - **读**（`GET` / `HEAD`）：和其它只读 `/api/*` 同级，不要令牌。事件流、轮询、配置、提示音、缓存音频、语音清单、常用语音列表、状态都在这一类。
+  - 例外的只有一件事、而且不挡请求：`client=native` 的事件流 / 轮询要**带对内核令牌**（`X-Soul-Token` 头，或 `?token=`，判据与其它接口同一个 `auth.ok`）才算「原生端在线」、才影响 `auto` 的路由。没带对的照样能连、照样收事件，只是不算在线（见 §6、§9）。
 - **写**（`POST` / `DELETE` / 其它）：和 `POST /api/config` 同级，要令牌（`X-Soul-Token` 头）。判据加在 `src/web/auth.mjs` 的 `needsAuth()` 里一行：`/api/notify` 前缀下非 GET/HEAD 一律要令牌。内外两层（`core-entry.mjs` 的外层闸、`server.mjs` 的内层闸）都用这同一个函数。
 - 只读模式（`AGENT_SOUL_READONLY=1`）：写接口不在写面清单里，被只读闸挡下（403）；服务自己也不写盘（不存 seq、不合成新语音、事件里的语音播报只用缓存命中，否则回退默认提示音）。
 - 网页拿令牌：页面同源注入的 `window.__SOUL_TOKEN`（`server.mjs` 的 `PAGE_INJECT`）。设置页用现有的 `/shared/api.js` 自动带上；播放器只读不写，需要时放在请求头里，绝不拼进地址。
@@ -176,13 +177,13 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 
 | `playOn` | sink |
 |---|---|
-| `auto` | 有原生端连着事件流，**或 20 秒内带 `client=native` 轮询过** → `native`；否则 `web` |
+| `auto` | 有**带对令牌的**原生端连着事件流，**或 20 秒内带 `client=native` 和令牌轮询过** → `native`；否则 `web` |
 | `native` / `web` | 照字面 |
 | `both` | `all` |
 
 ### 轮询兜底：`GET /api/notify/recent?after=<seq>`
 
-返回 `{ "items": [...], "seq": <最新 seq> }`，items 是环形缓冲（最近 100 条）里 seq 比 after 大的。after 缺省按 0；不是非负整数 400；比当前 seq 还大（内核状态丢过）按 0 算。增补 `client=native|web`：原生端只轮询不连流时带上 `client=native`，它才算「在线」。客户端应跳过 `ts` 太旧的事件（网页播放器跳过 30 秒前的）。
+返回 `{ "items": [...], "seq": <最新 seq> }`，items 是环形缓冲（最近 100 条）里 seq 比 after 大的。after 缺省按 0；不是非负整数 400；比当前 seq 还大（内核状态丢过）按 0 算。增补 `client=native|web`：原生端只轮询不连流时带上 `client=native`（并带令牌），它才算「在线」。客户端应跳过 `ts` 太旧的事件（网页播放器跳过 30 秒前的），并按 `(seq, ts)` 去重：seq 可能倒退（只读模式不落盘、`state.json` 丢了），倒退之后的新事件 ts 更新。
 
 ### 测试：`POST /api/notify/test`（要令牌）
 
@@ -190,7 +191,7 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 
 ### 状态：`GET /api/notify/status`（增补，`GET /api/notify` 同）
 
-连接数（web / native）、原生端是否在轮询、当前 sink、seq、最近一条事件、各类被挡下的计数、合成引擎可用性、密钥有没有与存在哪、缓存条数与大小。设置页用它显示「原生端在线 · 现在由原生端放」。
+连接数（`clients: { web, native, nativeUnverified }`：`native` 只数带对令牌的，`nativeUnverified` 是自称原生端、令牌不对的）、原生端是否在轮询、当前 sink、seq、最近一条事件、各类被挡下的计数、合成引擎可用性、密钥有没有与存在哪、缓存条数与大小。设置页用它显示「原生端在线 · 现在由原生端放」，有 `nativeUnverified` 时另起一句说明。
 
 ## 7. 触发时机与挂钩点
 
@@ -219,10 +220,13 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 
 「别吵」的规矩：
 
-- **回合用时 < `events.done.minTurnSec` 不发**（完成和停下待处理都按这一条）：短回合里人多半还盯着屏幕；没配模型时每轮秒错，也不会每发一句就响一次。
+- **回合用时 < `events.done.minTurnSec` 不发**（完成和停下待处理都按这一条，设置页两张卡片上都写明了）：短回合里人多半还盯着屏幕；没配模型时每轮秒错，也不会每发一句就响一次。`ask_user` 的提问不受它约束。
 - **同一回合里已经响过「需要操作」**（例如中途 `ask_user`），回合结束就不再补一声。
 - **子任务回合不发**：`spawnSubtask` 在运行态内部直接调的是没包装的 `runTurn`。
 - 只挂在 Harness 回合上：QQ（Aurabot）、手机通道、`delegate` 工具这些直接调 `loop.turn()` 的后台回合不响。走 Harness 的有对话页的 `/api/turn` 与联邦投递。
+  - 这是有意的取舍：QQ / 手机通道的人不在电脑前，桌面响了没人听、在场的人反被打扰；`delegate` 是父回合的一部分，父回合结束时会响。
+  - 但这些回合里的 `ask_user` 照样响「需要你操作」：问题登记在本机的待回答页，要人到电脑前回答。
+  - 联邦投递（别的智能体把消息投进来）会触发 Harness 回合，做完照样按「任务完成」提示。
 - 同类事件在 `cooldownSec` 内只发一次（被挡下的不占 seq）；`enabled:false` 时不发任何事件。
 
 关于「工具授权 / 确认」：查过 Harness 与工具注册表，现在**没有**「等人批准再执行工具」的流程（`tools.guard` 只会直接否决，不会停下来问人），所以没有挂钩点；以后加了这种流程，在等待的那一刻调一次 `notifyAttention()` 即可。宪章拦下的 `ask_user` 问题不响（问题没送出去，模型会换个问法）。
@@ -236,10 +240,14 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 - 订阅 `/api/notify/stream?client=web`；收到 `sink` 为 `web` / `all` 的事件，用 WebAudio 播放并按 `volume/100` 缩放；跳过 30 秒前的旧事件。
 - **一个浏览器只连一条事件流**：浏览器对同一主机最多开 6 条 HTTP/1.1 连接（所有标签页合计），每个页面各挂一条长连接，开到第 6 个页面别的请求就全卡住。所以用 Web Locks 选一个「领头」页面连事件流，事件经 BroadcastChannel 转给同一浏览器里的其它页面；领头页关掉后排队的下一个页面接手。没有 Web Locks（例如用局域网地址打开、不是安全上下文）时改用 4 秒一次的短轮询。
 - 自动播放限制：在用户第一次点击 / 按键时解锁 AudioContext。还没解锁就来了提示音 → 记下这一条，左下角弹一个小提示「点一下页面即可开启声音」（一分钟最多一次，8 秒自动消失，右下角留给页面自己的 toast），解锁后补放 15 秒内的那一条。
-- 同一条事件只由一个页面出声：Web Locks + localStorage 跨页认领；已解锁声音的页面先认领、可见的先于后台的，免得认领到一个出不了声、用户又看不见的页面。
+- 同一条事件只由一个页面出声：Web Locks + localStorage 跨页认领。已解锁声音的页面当场认领；没解锁的等 1.1 秒以上再认领（可见的先于后台的）——后台页的定时器会被浏览器压到约 1 秒一次，等得不够久的话，能出声的后台页会输给出不了声的前台页。
+- 去重与认领都认 `(seq, ts)`：内核 seq 倒退之后（只读模式、`state.json` 丢失）ts 更新的新事件照样响，同一条重放不响。
 - 领头页断线自己重连（带 `after=<最后的 seq>` 补发），连续失败先用 `/api/notify/recent` 轮询顶着。
 - 只播放 `/api/notify/` 下的地址。对外暴露 `window.AgentSoulNotify`：`play(url, volume)`、`unlock()`、`onEvent(fn)`、`status()`（含 `role`：leader / follower / poll）。
-- 2026-12-03 在无界面 Edge 里实测：三个页面只占一条事件流；只有点过页面的那个出声，其余页面不响也不弹提示；关掉领头页后另一个页面接手。
+- 2026-12-03 在无界面 Edge 里实测：三个页面只占一条事件流；只有点过页面的那个出声，其余页面不响也不弹提示；关掉领头页后另一个页面接手。复核时补了 `test/notify-client.test.mjs`，在 `node:vm` 里模拟多页面把这些行为固定下来（见 §10）。
+- 已知边界：领头页被浏览器冻结（不是关掉）时，它攥着锁、事件转不出去。按 Chromium 冻结后台页的规则，持有 Web Lock 的页面不在冻结之列，所以预计不会发生；复核时没有在真浏览器里复现，别的浏览器也没核实。同一台机器用两个不同地址（`localhost` 与 `127.0.0.1`）各开页面，算两个「浏览器」，各响一次。
+
+`ask.html`（待回答页）提交回答时带上同源注入的令牌（`X-Soul-Token`）：`/api/answer` 要令牌，原来不带，「提示音响了 → 去回答」断在最后一步。注意 `server.mjs` 的 `injectPage()` 用「令牌名 + 空白 + 等号」判断页面是否自己给令牌赋过值，页面里写「令牌名 === …」会被误认成赋值而不再注入——要先取到变量里再判。
 
 ### 设置页一节 `src/web/notify-settings.js`（ES 模块）
 
@@ -255,8 +263,11 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 - **WAV 统一规整成 16-bit PCM**：接口按流式返回的 WAV 头里长度常是 `0xFFFFFFFF` / 0；采样格式也不一。规整后播放端只需认一种。
 - **事件里的语音播报**：合成最多等 15 秒，超时或失败回退默认提示音（带 `fallback`），合成本身不取消，做完进缓存，下一次直接命中；改配置与第一个客户端连上时预先合成。
 - **seq 落盘**：内核重启后接着往上数，轮询的客户端不会被「seq 倒退」卡住；万一状态丢了，`after` 比当前大按 0 算。
-- **原生端在线的判定**包含轮询：只轮询、不连事件流的原生端带上 `client=native`，`auto` 也能正确路由。
-- **未鉴权的事件流**：与 `/api/questions` 等只读接口同级（内容也同级）。跨站网页读不到（没有 CORS），DNS 重绑定被 Host 白名单挡下；本机进程本来就读得到 `token.txt`。代价是本机任意进程能以 `client=native` 连上、让 `auto` 改由原生端放——这是约定定下的口径，留作已知取舍。
+- **原生端在线的判定**包含轮询：只轮询、不连事件流的原生端带上 `client=native`（和令牌），`auto` 也能正确路由。
+- **事件流的鉴权**：读事件仍与 `/api/questions` 等只读接口同级、不要令牌（约定的口径；内容也同级）。跨站网页读不到内容（没有 CORS），DNS 重绑定被 Host 白名单挡下。
+  - 但「谁算原生端在线」要带对令牌（复核时改的）。原来不认令牌，代价不止「本机任意进程能冒充」：跨站网页用一个 `fetch('http://127.0.0.1:7310/api/notify/stream?client=native', {mode:'no-cors'})`（读不到内容，但连接能一直挂着）或每 15 秒一个 `<img src=…/recent?client=native>`，就能让 `auto` 一直判「原生端在线」、网页端从此不响。
+  - 带令牌的原生端不受影响（原生端所有请求都带 `X-Soul-Token`）；拿不到令牌的原生端照样能收事件，`native` / `both` 照常响，只有 `auto` 不算它，设置页会提示。
+  - 仍然存在的：本机能读 `token.txt` 的进程可以冒充（它本来就能做更多事）；本机进程能占满 32 个连接让别人 503（本机拒绝服务，不处理）。
 
 ## 10. 测试
 
@@ -264,9 +275,10 @@ data: {"type":"notify","seq":12,"kind":"done","sessionId":"…","title":"任务�
 |---|---|
 | `test/notify-wav-chime.test.mjs` | 提示音 RIFF 头与各段长度、16-bit PCM、峰值不削顶、首尾为 0、相邻样本无跳变、上扬 / 下行；流式头规整、24 位 / 浮点转换、坏文件报错 |
 | `test/notify-cache.test.mjs` | 缓存键与 id、命中不再合成、并发只合成一次、失败不进缓存、按条数 / 大小的 LRU 淘汰、固定与被引用的不淘汰、刚合成的不淘汰、改名 / 固定 / 删除、重开读回、索引损坏的恢复、只读模式 |
-| `test/notify-tts.test.mjs` | 接口地址拼接（/v1 不重复）、请求体与鉴权头、流式 WAV 规整、超时、HTTP 错误不带密钥、非 WAV、连不上（全部本地 mock，不连外网）；本机合成的命令构造与转义、信封解析、非 Windows；真跑 SAPI（非 Windows 或 `AGENT_SOUL_TEST_NO_SAPI=1` 跳过）；密钥存储（环境变量、SecretStore 只走 stdin、无 DPAPI 拒绝落明文、真跑 DPAPI 往返） |
-| `test/notify-events.test.mjs` | SSE 推送与字段、心跳、断开清理、sink 路由（含轮询算在线）、冷却、开关、轮询与 seq 落盘、断线补发、语音失败 / 超时 / 常用语音被删的回退 |
-| `test/notify-routes.test.mjs` | 走真的 `createServer`：鉴权判据、读不要令牌写要、校验 400 且不写盘、密钥只写不读、Host 白名单、404 / 405、提示音与音频、`/tts`、`/voices`、常用语音库、测试事件、两个网页脚本的语法与页面引入 |
+| `test/notify-tts.test.mjs` | 接口地址拼接（/v1 不重复）、请求体与鉴权头、流式 WAV 规整、超时、HTTP 错误不带密钥、非 WAV、连不上（全部本地 mock，不连外网）；本机合成的命令构造与转义、信封解析、非 Windows、找不到 PowerShell、语音清单强制刷新的下限；真跑 SAPI（语音名带引号 / 分号 / 反斜杠、四句并发；非 Windows 或 `AGENT_SOUL_TEST_NO_SAPI=1` 跳过）；超时后进程确实被杀；密钥存储（环境变量、SecretStore 只走 stdin、无 DPAPI 拒绝落明文、真跑 DPAPI 往返） |
+| `test/notify-events.test.mjs` | SSE 推送与字段、心跳、断开清理、sink 路由（含轮询算在线）、没带对令牌的 `client=native` 不算在线、冷却、开关、轮询与 seq 落盘、断线补发、语音失败 / 超时 / 常用语音被删的回退 |
+| `test/notify-routes.test.mjs` | 走真的 `createServer`：鉴权判据、读不要令牌写要、`client=native` 的令牌判定（头与 `?token=`）、校验 400 且不写盘、密钥只写不读、Host 白名单、404 / 405、提示音与音频、`/tts`、`/voices`、常用语音库、测试事件、待回答页在假 DOM 里点「是」后带令牌送达真 `/api/answer`、两个网页脚本的语法与页面引入 |
+| `test/notify-client.test.mjs` | 网页播放器在 `node:vm` 里模拟多个同源页面（Web Locks、BroadcastChannel、localStorage、带后台节流的虚拟定时器）：只连一条事件流、领头页关掉后接手并带 `after`、补发不重复响、seq 倒退、认领顺序、都没解锁时只一个页面提示且点一下补放、断线重连与轮询兜底、无 Web Locks 退回短轮询 |
 | `test/notify-hooks.test.mjs` | 模拟回合结束（完成、太短、停下待处理的四种原因、被人中止、超时、忙、子任务）、模拟 `ask_user` 提问（含被宪章拦下）、同一回合已提醒过不再补完成音、挂钩口自身的健壮性 |
 
 ```powershell

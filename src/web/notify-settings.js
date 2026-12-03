@@ -13,7 +13,8 @@ const host = document.getElementById('sec-notify');
 const KINDS = ['attention', 'done'];
 const KIND_LABEL = { attention: '需要你操作时', done: '任务完成时' };
 const KIND_HINT = {
-  attention: '智能体向你提问（ask_user），或回合停下等你处理（到步数上限、反复调用被熔断、出错）时提示。',
+  attention: '智能体向你提问（ask_user）时提示；回合停下等你处理（到步数上限、反复调用被熔断、出错、超时）也提示，'
+    + '但这一种和「任务完成」共用那张卡片里的最短回合时长（太短的回合人多半还盯着屏幕）。',
   done: '一轮任务正常做完时提示。回合很短（人多半还盯着屏幕）就不响。',
 };
 const MODE_LABEL = { chime: '默认提示音', tts: '语音播报', phrase: '常用语音' };
@@ -86,7 +87,7 @@ function eventCard(kind) {
     + '<label class="nt-inline" style="font-size:12.5px;cursor:pointer"><input type="checkbox" data-ev="enabled"> 启用</label></div>'
     + '<div class="nt-hint">' + KIND_HINT[kind] + '</div>'
     + (kind === 'done'
-      ? '<label class="nt-inline" style="font-size:12.5px">回合至少 <input type="number" class="as-input nt-num" min="0" max="86400" step="1" data-ev="minTurnSec"> 秒才提示</label>'
+      ? '<label class="nt-inline" style="font-size:12.5px" title="回合停下待处理的提醒也按这一条">回合至少 <input type="number" class="as-input nt-num" min="0" max="86400" step="1" data-ev="minTurnSec"> 秒才提示（停下待处理的也按这个）</label>'
       : '')
     + '<div class="as-segmented" role="radiogroup" aria-label="提示内容">'
     + Object.keys(MODE_LABEL).map((m) => '<button type="button" data-mode="' + m + '">' + MODE_LABEL[m] + '</button>').join('')
@@ -218,7 +219,9 @@ function fillStatus() {
   const note = $('routeNote');
   if (note && st) {
     const web = (st.clients && st.clients.web) || 0;
+    const unverified = (st.clients && st.clients.nativeUnverified) || 0;
     note.textContent = '连着事件流的网页端 ' + web + ' 个（同一个浏览器不管开几个页面只占一条）、原生端 ' + ((st.clients && st.clients.native) || 0) + ' 个。同一条提示在同一个浏览器里只由一个页面出声。'
+      + (unverified ? ' 另有 ' + unverified + ' 个自称原生端的连接没带对内核令牌，不算在线（原生端读不到 data/token.txt 时会这样）。' : '')
       + (st.lastEvent ? ' 最近一条：' + st.lastEvent.title + ' → ' + (SINK_LABEL[st.lastEvent.sink] || st.lastEvent.sink) + '。' : '');
   }
   const cs = $('cacheStat');
