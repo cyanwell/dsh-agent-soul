@@ -1,0 +1,346 @@
+// 提示音 · 路由：走真的 createServer（Host 白名单 → needsAuth 鉴权 → /api/notify/* 那一块），
+// 测鉴权、参数校验、密钥只写不读、声音接口、常用语音库，以及两个网页脚本。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createServer } from '../src/web/server.mjs';
+import { SessionStore } from '../src/session/store.mjs';
+import { ToolRegistry } from '../src/tools/registry.mjs';
+import { LlmClient } from '../src/llm/client.mjs';
+import { AgentLoop } from '../src/agent/loop.mjs';
+import { needsAuth } from '../src/web/auth.mjs';
+import { installNotify, uninstallNotify } from '../src/notify/index.mjs';
+import { tmpDir, rmDir, fakeLocalTts, fakeKeyStore, request, openSse } from './notify-helpers.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const WEB = path.join(HERE, '..', 'src', 'web');
+const SECRET = 'mock-route-key-abcdef123456';
+
+async function boot() {
+  const dir = tmpDir('routes');
+  const config = {
+    host: '127.0.0.1', port: 0, dataDir: dir, quiet: true, __managedTemp: true,
+    llm: { protocol: 'openai', baseUrl: 'http://127.0.0.1:9', apiKey: '', model: 'mock' },
+    context: { maxFrames: 20, windowTokens: 128000 },
+  };
+  // ★ 先按同一个 dataDir 装好带假引擎 / 假密钥库的服务；路由第一次访问时拿到的就是它
+  const keys = fakeKeyStore();
+  const tts = fakeLocalTts();
+  const svc = installNotify({ config, keyStore: keys, localTts: tts });
+  const store = new SessionStore(dir);
+  const tools = new ToolRegistry();
+  const loop = new AgentLoop({ store, llm: new LlmClient(config.llm), tools, config });
+  const srv = createServer({ store, loop, tools, config });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const token = fs.readFileSync(path.join(dir, 'token.txt'), 'utf8').trim();
+  const auth = { 'X-Soul-Token': token };
+  const close = async () => {
+    srv.closeAllConnections?.();
+    await new Promise((r) => srv.close(r));
+    await uninstallNotify(config);
+    rmDir(dir);
+  };
+  return { dir, config, svc, keys, tts, port, auth, close };
+}
+
+test('鉴权判据：/api/notify 的读不要 token，写（POST / DELETE / PUT）要 token', () => {
+  for (const p of ['/api/notify/config', '/api/notify/stream', '/api/notify/recent', '/api/notify/chime/done', '/api/notify/audio/0123456789abcdef', '/api/notify/voices', '/api/notify/phrases', '/api/notify/status']) {
+    assert.equal(needsAuth(p, 'GET'), false, 'GET ' + p);
+    assert.equal(needsAuth(p, 'HEAD'), false, 'HEAD ' + p);
+  }
+  for (const [m, p] of [['POST', '/api/notify/config'], ['POST', '/api/notify/tts'], ['POST', '/api/notify/test'], ['POST', '/api/notify/phrases'], ['POST', '/api/notify/phrases/0123456789abcdef'], ['DELETE', '/api/notify/phrases/0123456789abcdef'], ['PUT', '/api/notify/config'], ['POST', '/api/notify']]) {
+    assert.equal(needsAuth(p, m), true, m + ' ' + p);
+  }
+  assert.equal(needsAuth('/api/notifyx', 'POST'), false, '前缀匹配不误伤别的路径');
+});
+
+test('路由：配置读写、鉴权、校验失败 400 且一个字都不写、密钥只写不读', async () => {
+  const b = await boot();
+  try {
+    let r = await request(b.port, 'GET', '/api/notify/config');
+    assert.equal(r.status, 200);
+    for (const k of ['enabled', 'volume', 'playOn', 'cooldownSec', 'events', 'tts', 'cache']) assert.ok(k in r.json, '配置里有 ' + k);
+    assert.equal(r.json.volume, 70);
+    assert.equal(r.json.playOn, 'auto');
+    assert.equal(r.json.events.done.minTurnSec, 5);
+    assert.deepEqual(r.json.events.attention.sound, { mode: 'chime', text: '需要你来处理一下', phraseId: null });
+    assert.equal(r.json.tts.engine, 'local');
+    assert.deepEqual(r.json.tts.local, { voice: '', rate: 0 });
+    assert.equal(r.json.tts.api.model, 'tts-1');
+    assert.equal(r.json.tts.api.voice, 'alloy');
+    assert.equal(r.json.tts.api.format, 'wav');
+    assert.equal(r.json.tts.api.hasKey, false);
+    assert.ok(!('key' in r.json.tts.api));
+    assert.deepEqual(r.json.cache, { maxEntries: 200, maxMB: 50 });
+
+    // 没 token → 401（被内核的鉴权层挡下，根本到不了提示音模块）
+    r = await request(b.port, 'POST', '/api/notify/config', { body: { volume: 40 } });
+    assert.equal(r.status, 401);
+    // 有 token → 200，返回完整配置，磁盘上跟着变
+    r = await request(b.port, 'POST', '/api/notify/config', { body: { volume: 40, events: { done: { minTurnSec: 8 } } }, headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.volume, 40);
+    assert.equal(r.json.events.done.minTurnSec, 8);
+    assert.equal(r.json.playOn, 'auto', '没提的项不动');
+    const file = path.join(b.dir, 'notify', 'settings.json');
+    const disk1 = fs.readFileSync(file, 'utf8');
+    assert.equal(JSON.parse(disk1).volume, 40);
+
+    // 校验失败：400 + 中文说明，一个字都不写（同一请求里合法的 playOn 也不生效）
+    for (const [body, re] of [
+      [{ volume: 101 }, /音量要是 0 到 100/],
+      [{ volume: 50.5 }, /整数/],
+      [{ playOn: 'phone' }, /播放端只能是/],
+      [{ events: { done: { sound: { mode: 'beep' } } } }, /提示内容只能是/],
+      [{ events: { done: { sound: { mode: 'tts', text: '   ' } } } }, /播报文字是空的/],
+      [{ events: { attention: { sound: { mode: 'phrase' } } } }, /还没指定是哪一条/],
+      [{ events: { attention: { sound: { mode: 'phrase', phraseId: '0123456789abcdef' } } } }, /常用语音库里没有这一条/],
+      [{ events: { attention: { minTurnSec: 3 } } }, /没有这个配置项/],
+      [{ tts: { engine: 'cloud' } }, /local（本机）或 api（接口）/],
+      [{ tts: { local: { rate: 11 } } }, /语速/],
+      [{ tts: { api: { baseUrl: 'ftp://x.example.com' } } }, /http/],
+      [{ tts: { api: { baseUrl: 'https://user:pass@api.example.com' } } }, /不要带账号密码/],
+      [{ tts: { api: { format: 'mp3' } } }, /只支持 wav/],
+      [{ tts: { api: { key: 'has space inside' } } }, /不能有空格/],
+      [{ nope: 1, playOn: 'web' }, /没有这个配置项：nope/],
+      [[1, 2], /JSON 对象/],
+    ]) {
+      r = await request(b.port, 'POST', '/api/notify/config', { body, headers: b.auth });
+      assert.equal(r.status, 400, JSON.stringify(body));
+      assert.equal(r.json.ok, false);
+      assert.match(r.json.error, re, JSON.stringify(body) + ' → ' + r.json.error);
+      assert.ok(Array.isArray(r.json.errors) && r.json.errors.length >= 1);
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), disk1, '校验失败时磁盘一个字都没变');
+    r = await request(b.port, 'POST', '/api/notify/config', { body: '{坏的 json', headers: b.auth });
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /不是合法的 JSON/);
+
+    // 密钥：只写不读
+    r = await request(b.port, 'POST', '/api/notify/config', { body: { tts: { api: { key: SECRET, baseUrl: 'https://api.example.com/v1' } } }, headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.tts.api.hasKey, true);
+    assert.equal(r.json.tts.api.keySource, 'dpapi');
+    assert.ok(!r.text.includes(SECRET), '响应里没有密钥');
+    assert.equal(b.keys.value, SECRET, '交给了密钥库');
+    assert.ok(!fs.readFileSync(file, 'utf8').includes(SECRET), 'settings.json 里没有密钥');
+    r = await request(b.port, 'GET', '/api/notify/config');
+    assert.ok(!r.text.includes(SECRET));
+    assert.equal(r.json.tts.api.hasKey, true);
+    // 客户端把整份配置（带只读的 hasKey / keySource）原样 POST 回来也不报错
+    r = await request(b.port, 'POST', '/api/notify/config', { body: r.json, headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.equal(b.keys.value, SECRET, '原样回传不会动到密钥');
+    r = await request(b.port, 'POST', '/api/notify/config', { body: { tts: { api: { key: '' } } }, headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.tts.api.hasKey, false, '空字符串 = 清除');
+    assert.equal(b.keys.value, '');
+  } finally { await b.close(); }
+});
+
+test('路由：Host 白名单照旧生效；未知子路径 404；方法不对 405', async () => {
+  const b = await boot();
+  try {
+    let r = await request(b.port, 'GET', '/api/notify/config', { host: 'evil.example.com' });
+    assert.equal(r.status, 421, 'DNS 重绑定的 Host 被挡');
+    r = await request(b.port, 'GET', '/api/notify/nope');
+    assert.equal(r.status, 404);
+    assert.match(r.json.error, /没有这个提示音接口/);
+    r = await request(b.port, 'PUT', '/api/notify/config', { body: {} });
+    assert.equal(r.status, 401, '写方法先过鉴权');
+    r = await request(b.port, 'PUT', '/api/notify/config', { body: {}, headers: b.auth });
+    assert.equal(r.status, 405);
+    assert.match(String(r.headers.allow), /POST/);
+    r = await request(b.port, 'GET', '/api/notify/tts');
+    assert.equal(r.status, 405);
+    r = await request(b.port, 'GET', '/api/notify/status');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+    assert.equal(r.json.tts.localAvailable, true);
+  } finally { await b.close(); }
+});
+
+test('路由：默认提示音与缓存音频（audio/wav、HEAD 不带体、编号校验）', async () => {
+  const b = await boot();
+  try {
+    for (const kind of ['attention', 'done']) {
+      const r = await request(b.port, 'GET', '/api/notify/chime/' + kind);
+      assert.equal(r.status, 200);
+      assert.equal(r.headers['content-type'], 'audio/wav');
+      assert.equal(r.buf.toString('ascii', 0, 4), 'RIFF');
+      assert.equal(Number(r.headers['content-length']), r.buf.length);
+      const h = await request(b.port, 'HEAD', '/api/notify/chime/' + kind);
+      assert.equal(h.status, 200);
+      assert.equal(h.buf.length, 0);
+      assert.equal(h.headers['content-length'], r.headers['content-length']);
+    }
+    assert.equal((await request(b.port, 'GET', '/api/notify/chime/beep')).status, 404);
+    assert.equal((await request(b.port, 'GET', '/api/notify/audio/../../token')).status, 404);
+    let r = await request(b.port, 'GET', '/api/notify/audio/not-an-id');
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /格式不对/);
+    r = await request(b.port, 'GET', '/api/notify/audio/0123456789abcdef');
+    assert.equal(r.status, 404);
+  } finally { await b.close(); }
+});
+
+test('路由：/api/notify/tts 合成、缓存命中、参数校验；/voices 列表', async () => {
+  const b = await boot();
+  try {
+    let r = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '任务完成了' } });
+    assert.equal(r.status, 401);
+    r = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '任务完成了' }, headers: b.auth });
+    assert.equal(r.status, 200, r.text);
+    assert.match(r.json.id, /^[0-9a-f]{16}$/);
+    assert.equal(r.json.cached, false);
+    assert.ok(r.json.bytes > 44);
+    assert.ok(r.json.durationMs > 0);
+    assert.equal(r.json.url, '/api/notify/audio/' + r.json.id);
+    const again = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '任务完成了' }, headers: b.auth });
+    assert.equal(again.json.cached, true);
+    assert.equal(again.json.id, r.json.id);
+    assert.equal(b.tts.calls.length, 1, '同一句只合成一次');
+    const a = await request(b.port, 'GET', r.json.url);
+    assert.equal(a.status, 200);
+    assert.equal(a.headers['content-type'], 'audio/wav');
+
+    for (const [body, code] of [
+      [{ text: '' }, 400], [{ text: '   ' }, 400], [{ text: 'x'.repeat(501) }, 400], [{ text: 123 }, 400],
+      [{ text: 'ok', engine: 'cloud' }, 400], [{ text: 'ok', voice: 'a\nb' }, 400], [{}, 400],
+    ]) {
+      const e = await request(b.port, 'POST', '/api/notify/tts', { body, headers: b.auth });
+      assert.equal(e.status, code, JSON.stringify(body));
+      assert.equal(e.json.ok, false);
+      assert.ok(/[\u4e00-\u9fff]/.test(e.json.error), '中文错误：' + e.json.error);
+    }
+    assert.equal((await request(b.port, 'POST', '/api/notify/tts', { body: { text: '五百字以内' + 'x'.repeat(490) }, headers: b.auth })).status, 200, '500 字以内可以');
+    // 接口引擎没配地址 → 400 说清楚
+    const ne = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '你好', engine: 'api' }, headers: b.auth });
+    assert.equal(ne.status, 400);
+    assert.match(ne.json.error, /还没填语音接口地址/);
+
+    const v = await request(b.port, 'GET', '/api/notify/voices');
+    assert.equal(v.status, 200);
+    assert.equal(v.json.available, true);
+    assert.deepEqual(v.json.local[0], { name: 'Fake Huihui', culture: 'zh-CN', gender: 'Female' });
+  } finally { await b.close(); }
+});
+
+test('路由：常用语音库 增 / 查 / 改名 / 取消固定 / 删；写操作要 token', async () => {
+  const b = await boot();
+  try {
+    let r = await request(b.port, 'POST', '/api/notify/phrases', { body: { text: '老板，活干完了', name: '收工' }, headers: b.auth });
+    assert.equal(r.status, 200, r.text);
+    const id = r.json.id;
+    assert.equal(r.json.pinned, true, '新增即固定');
+    assert.equal(r.json.name, '收工');
+    for (const k of ['id', 'name', 'text', 'engine', 'voice', 'bytes', 'durationMs', 'createdAt', 'lastUsedAt', 'uses', 'pinned']) assert.ok(k in r.json, k);
+    r = await request(b.port, 'GET', '/api/notify/phrases');
+    assert.equal(r.json.items.length, 1);
+    assert.equal(r.json.items[0].id, id);
+    // /api/notify/tts save:true 也进库并固定
+    const s = await request(b.port, 'POST', '/api/notify/tts', { body: { text: '开工了', save: true, name: '开工' }, headers: b.auth });
+    assert.equal(s.json.pinned, true);
+    r = await request(b.port, 'GET', '/api/notify/phrases');
+    assert.equal(r.json.items.length, 2);
+
+    assert.equal((await request(b.port, 'POST', '/api/notify/phrases/' + id, { body: { pinned: false } })).status, 401);
+    assert.equal((await request(b.port, 'DELETE', '/api/notify/phrases/' + id)).status, 401);
+    r = await request(b.port, 'POST', '/api/notify/phrases/' + id, { body: { pinned: false, name: '下班' }, headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.pinned, false);
+    assert.equal(r.json.name, '下班');
+    for (const [body, re] of [[{ pinned: 'yes' }, /pinned/], [{ color: 'red' }, /没有这个字段/], [{}, /没有要改的/], [{ name: 'x'.repeat(61) }, /最多 60 字/]]) {
+      const e = await request(b.port, 'POST', '/api/notify/phrases/' + id, { body, headers: b.auth });
+      assert.equal(e.status, 400, JSON.stringify(body));
+      assert.match(e.json.error, re);
+    }
+    assert.equal((await request(b.port, 'POST', '/api/notify/phrases/fedcba9876543210', { body: { pinned: true }, headers: b.auth })).status, 404);
+    assert.equal((await request(b.port, 'POST', '/api/notify/phrases/bad-id', { body: { pinned: true }, headers: b.auth })).status, 400);
+    assert.equal((await request(b.port, 'POST', '/api/notify/phrases', { body: { text: '' }, headers: b.auth })).status, 400);
+
+    // 被事件用着的常用语音，删除时说明被谁用着
+    r = await request(b.port, 'POST', '/api/notify/config', { body: { events: { done: { sound: { mode: 'phrase', phraseId: id } } } }, headers: b.auth });
+    assert.equal(r.status, 200);
+    r = await request(b.port, 'DELETE', '/api/notify/phrases/' + id, { headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json, { ok: true, id, referencedBy: ['done'] });
+    assert.equal((await request(b.port, 'DELETE', '/api/notify/phrases/' + id, { headers: b.auth })).status, 404);
+  } finally { await b.close(); }
+});
+
+test('路由：测试事件要 token、kind 校验；事件流与轮询都是只读、不要 token', async () => {
+  const b = await boot();
+  try {
+    const c = await openSse(b.port, '/api/notify/stream?client=web');
+    assert.equal(c.status, 200, '事件流不要 token');
+    await c.waitFor((s) => s.comments.includes('connected'));
+    assert.equal((await request(b.port, 'POST', '/api/notify/test', { body: { kind: 'done' } })).status, 401);
+    let r = await request(b.port, 'POST', '/api/notify/test', { body: { kind: 'beep' }, headers: b.auth });
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /attention|done/);
+    r = await request(b.port, 'POST', '/api/notify/test', { body: { kind: 'done' }, headers: b.auth });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.event.title, '测试提示音');
+    assert.equal(r.json.event.test, true);
+    await c.waitFor((s) => s.events.some((e) => e.seq === r.json.event.seq));
+    const ev = c.events.find((e) => e.seq === r.json.event.seq);
+    assert.equal(ev.kind, 'done');
+    assert.equal(ev.audio.url, '/api/notify/chime/done');
+    c.close();
+    r = await request(b.port, 'GET', '/api/notify/recent?after=0');
+    assert.equal(r.status, 200);
+    assert.ok(r.json.items.some((e) => e.test === true));
+    assert.equal(typeof r.json.seq, 'number');
+  } finally { await b.close(); }
+});
+
+test('网页脚本：/notify-client.js 与 /notify-settings.js 由内核提供；语法无误；设置页的 import 都对得上', async () => {
+  const b = await boot();
+  try {
+    for (const name of ['notify-client.js', 'notify-settings.js']) {
+      const r = await request(b.port, 'GET', '/' + name);
+      assert.equal(r.status, 200, name);
+      assert.match(String(r.headers['content-type']), /javascript/);
+      assert.equal(r.text, fs.readFileSync(path.join(WEB, name), 'utf8'));
+      assert.equal((await request(b.port, 'POST', '/' + name, { headers: b.auth })).status, 405);
+    }
+  } finally { await b.close(); }
+  // 播放器：经典脚本（零依赖）
+  const client = fs.readFileSync(path.join(WEB, 'notify-client.js'), 'utf8');
+  assert.doesNotThrow(() => new vm.Script(client, { filename: 'notify-client.js' }));
+  assert.doesNotMatch(client, /^\s*import\s/m, '播放器零依赖，不 import 任何东西');
+  assert.match(client, /\/api\/notify\/stream\?client=web/);
+  assert.match(client, /__SOUL_TOKEN/);
+  // 设置页模块：node --check（ESM）+ 命名导入都存在
+  const settings = fs.readFileSync(path.join(WEB, 'notify-settings.js'), 'utf8');
+  const tmp = tmpDir('websyntax');
+  try {
+    const f = path.join(tmp, 'check.mjs');
+    fs.writeFileSync(f, settings, 'utf8');
+    execFileSync(process.execPath, ['--check', f], { stdio: 'pipe' });
+  } finally { rmDir(tmp); }
+  const api = fs.readFileSync(path.join(WEB, 'shared', 'api.js'), 'utf8');
+  const shell = fs.readFileSync(path.join(WEB, 'shared', 'shell.js'), 'utf8');
+  for (const m of settings.matchAll(/import\s*\{([^}]+)\}\s*from\s*'([^']+)'/g)) {
+    const src = m[2] === '/shared/api.js' ? api : (m[2] === '/shared/shell.js' ? shell : null);
+    assert.ok(src, '只从 api.js / shell.js 导入：' + m[2]);
+    for (const name of m[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+      assert.match(src, new RegExp('export\\s+(?:async\\s+)?function\\s+' + name + '\\b'), m[2] + ' 导出 ' + name);
+    }
+  }
+  // 页面引入
+  for (const page of ['galaxy.html', 'shell.html', 'settings.html', 'ask.html']) {
+    const html = fs.readFileSync(path.join(WEB, page), 'utf8');
+    assert.match(html, /<script src="\/notify-client\.js" defer><\/script>/, page + ' 引入了播放器');
+  }
+  const set = fs.readFileSync(path.join(WEB, 'settings.html'), 'utf8');
+  assert.match(set, /id="sec-notify"/);
+  assert.match(set, /<script type="module" src="\/notify-settings\.js"><\/script>/);
+  assert.match(set, /href="#sec-notify"/);
+});

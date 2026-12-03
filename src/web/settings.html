@@ -362,6 +362,7 @@
       <a href="#sec-providers" class="active">模型与供应商</a>
       <a href="#sec-harnesses">五平台宿主接入</a>
       <a href="#sec-persona-viz">人格层预算</a>
+      <a href="#sec-notify">提示音与语音播报</a>
       <div class="set-nav-sep"></div>
       <div class="set-nav-title">参数分组</div>
       <div id="groupNavLinks"></div>
@@ -421,6 +422,9 @@
         </div>
         <div id="personaVizBody"><div class="as-empty">加载人格层统计中…</div></div>
       </section>
+
+      <!-- 提示音与语音播报：内容由 /notify-settings.js 渲染，走 /api/notify/config（改完即时生效，不进底部保存栏） -->
+      <section class="as-card sec-anchor" id="sec-notify"><div class="as-empty">加载提示音设置中…</div></section>
 
       <!-- 4. 完整 config.json 分组表单 -->
       <div id="configGroupsHost" style="display:flex;flex-direction:column;gap:18px">
@@ -1128,5 +1132,7 @@ $('btnRefreshHarnesses').addEventListener('click', async () => {
 
 loadAll();
 </script>
+<script src="/notify-client.js" defer></script>
+<script type="module" src="/notify-settings.js"></script>
 </body>
 </html>
