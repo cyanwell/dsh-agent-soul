@@ -28,7 +28,8 @@ export const CACHE_DROP = Object.freeze({ high: 0.75, low: 0.40, windowMs: 15 * 
 /**
  * 「发出前就失败」的错误文案（client.mjs 的 chat() 在 fetch 之前抛的）：没配 key / baseUrl、不认识的协议。
  * ★ 这类调用根本没到服务商，不能算「模型不健康」—— 记录上标 preflight，聚合时单独计数。
- *   旧版本落盘的行没有 preflight 字段，回填时按同一条文案补判。
+ *   旧版本落盘的行没有 preflight 字段，回填时按同一条文案补判；带了字段（true / false）的行以字段为准。
+ *   网络断开、DNS 失败、连接被拒这类错误不在此列：请求已经尝试发出，照常算一次 error。
  */
 export const PREFLIGHT_ERROR_RE = /^(?:LLM 未配置|未知协议)/;
 
@@ -111,7 +112,9 @@ function fromDisk(o) {
     status,
     httpStatus,
     error,
-    preflight: status === 'error' && httpStatus == null && (o.preflight === true || PREFLIGHT_ERROR_RE.test(error || '')),
+    // ★ 新版本每行都写了 preflight（true / false），以它为准；只有旧版本没这个字段的行才按文案补判
+    preflight: status === 'error' && httpStatus == null
+      && (typeof o.preflight === 'boolean' ? o.preflight : PREFLIGHT_ERROR_RE.test(error || '')),
     inputTokens: num(o.inputTokens),
     outputTokens: num(o.outputTokens),
     cacheReadTokens: num(o.cacheReadTokens),
