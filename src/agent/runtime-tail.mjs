@@ -32,9 +32,11 @@ function cleanText(v) {
  * 段内文本里出现信封标记时换成全角尖括号（如工具读到了本文件源码、记忆里存着一段旧报文、QQ 群友故意发的）：
  * 一个包尾里只有构建器生成的那一对信封，段内文本既不能提前闭合包尾、也不能伪造出一段「包尾之外」的正文。
  * ★ 切除从来不靠找信封（按 tailStart 切），这里只管模型读到的边界不被搅乱。
+ * ★ 大小写、标签内空格的变体（如 `</RUNTIME_TAIL >`、`< runtime_tail>`）模型同样会当成标签读，一并换掉。
  */
+const ENVELOPE_MARK_RE = /<\s*(\/?)\s*runtime_tail\s*>/gi;
 function neutralizeEnvelope(s) {
-  return s.split(RUNTIME_TAIL_OPEN).join('＜runtime_tail＞').split(RUNTIME_TAIL_CLOSE).join('＜/runtime_tail＞');
+  return s.replace(ENVELOPE_MARK_RE, (_m, slash) => '＜' + slash + 'runtime_tail＞');
 }
 
 /**

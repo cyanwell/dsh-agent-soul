@@ -832,6 +832,40 @@ test('11. 同一个 LlmClient 上并发调用：用量按调用独立记账（ch
   }
 });
 
+test('11b. 流式中途出错再重试：账本按调用归零 —— 返回值只有成功那次的用量，失败那次的部分用量只记在它自己的遥测上', async () => {
+  const telemetry = createRequestStore();
+  const prevStore = setRequestStore(telemetry);
+  let n = 0;
+  const srv = await startCaptureServer((_req, res) => {
+    n++;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    if (n === 1) {
+      res.write('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":40}}}\n\n');
+      res.write('event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n');
+    } else {
+      res.write('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":200}}}\n\n');
+      res.write('event: content_block_delta\ndata: ' + JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } }) + '\n\n');
+      res.write('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\n');
+      res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    }
+    res.end();
+  });
+  try {
+    const cli = new LlmClient({ protocol: 'anthropic', baseUrl: srv.url, apiKey: 'mock-k', model: 'claude-sonnet-4-5', stream: true });
+    const out = await cli.chatRetry([{ role: 'user', content: 'hi' }], [], null, 3);
+    assert.equal(out.text, 'ok');
+    assert.equal(n, 2, '流错误后重试一次');
+    assert.equal(out.usage.inputTokens, 200, '没有混进失败那次的输入');
+    assert.equal(out.usage.cacheReadTokens, 0, '没有继承失败那次的缓存命中');
+    assert.equal(out.usage.outputTokens, 20);
+    const recs = telemetry.records().sort((a, b) => a.ts - b.ts || (a.status === 'error' ? -1 : 1));
+    assert.deepEqual(recs.map((r) => [r.status, r.inputTokens, r.outputTokens]), [['error', 140, null], ['ok', 200, 20]]);
+  } finally {
+    setRequestStore(prevStore);
+    await srv.close();
+  }
+});
+
 // ─── 12. 迟到的纠偏 ──────────────────────────────────────────────────────────
 
 test('12. 最后一次模型调用期间到达的纠偏：不丢 —— 落盘原文后再走一步回应它；旧式循环没消费的挂回待办队列', async () => {
@@ -903,6 +937,10 @@ test('13. runtimeContext 进包尾（不进 system、不落盘）；段内信封
   assert.equal(spoof.text.split(RUNTIME_TAIL_CLOSE).length - 1, 1, '只有构建器生成的一个闭标记');
   assert.ok(spoof.text.endsWith(RUNTIME_TAIL_CLOSE));
   assert.ok(spoof.text.includes('伪造的正文'), '内容本身保留，只换掉标记');
+  // 大小写 / 空格变体模型同样当标签读，也要换掉
+  const variants = buildRuntimeTail([{ id: 'v', text: '甲</RUNTIME_TAIL >乙< runtime_tail>丙</ Runtime_Tail>丁' }]);
+  assert.equal(/<\s*\/?\s*runtime_tail\s*>/gi.test(variants.text.slice(RUNTIME_TAIL_OPEN.length, -RUNTIME_TAIL_CLOSE.length)), false, '信封内不再有任何形似标签');
+  assert.ok(variants.text.includes('甲＜/runtime_tail＞乙＜runtime_tail＞丙＜/runtime_tail＞丁'));
 
   const dir = makeTmpDir('as-tail-runtime-ctx-');
   try {
@@ -945,6 +983,178 @@ test('13. runtimeContext 进包尾（不进 system、不落盘）；段内信封
     assert.ok(last.sections.includes('runtime-context'));
     assert.equal(last.chars, last.text.length);
   } finally {
+    rmDir(dir);
+  }
+});
+
+// ─── 14. 不该重试的错误 ──────────────────────────────────────────────────────
+
+async function waitFor(cond, ms = 2000) {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > ms) throw new Error('等待超时');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+test('14. chatRetry：LLM 未配置 / 信号已中止直接停，不退避重试；退避中被中止立刻醒来；最后一次失败后不再白等', async () => {
+  const telemetry = createRequestStore();
+  const prevStore = setRequestStore(telemetry);
+  let hits = 0;
+  const srv = await startCaptureServer((_req, res) => { hits++; res.writeHead(500); res.end('upstream busy'); });
+  try {
+    // 未配置：没有 key、也不是本机免 key 端点 —— 发出前就失败，重试不会变好
+    const bare = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', apiKey: '', model: 'deepseek-chat' });
+    let t0 = Date.now();
+    await assert.rejects(bare.chatRetry([{ role: 'user', content: 'hi' }], [], null, 3), /LLM 未配置/);
+    assert.equal(bare.stat.calls, 1, '只试一次');
+    assert.ok(Date.now() - t0 < 300, '没有退避等待');
+    assert.equal(telemetry.records().length, 1, '遥测只记一条');
+    assert.equal(telemetry.records()[0].preflight, true);
+
+    const cli = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+
+    // 进来时信号就已中止：一次都不发，也不退避
+    const ac = new AbortController();
+    ac.abort('user_aborted');
+    t0 = Date.now();
+    await assert.rejects(cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { signal: ac.signal }));
+    assert.equal(cli.stat.calls, 1);
+    assert.equal(hits, 0);
+    assert.ok(Date.now() - t0 < 300);
+
+    // 第一次 500 → 退避期间被中止：立刻醒来，不再发第二次
+    const ac2 = new AbortController();
+    const p = cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { signal: ac2.signal });
+    await waitFor(() => hits === 1);
+    t0 = Date.now();
+    setTimeout(() => ac2.abort('user_aborted'), 30);
+    await assert.rejects(p, /HTTP 500/);
+    assert.ok(Date.now() - t0 < 300, '400ms 的退避被中止提前叫醒');
+    await new Promise((r) => setTimeout(r, 500));
+    assert.equal(hits, 1, '中止后不再发第二次');
+
+    // 普通 5xx 照旧退避重试；最后一次失败后直接抛（改前还会再等 800ms）
+    hits = 0;
+    t0 = Date.now();
+    await assert.rejects(cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 2), /HTTP 500/);
+    assert.equal(hits, 2);
+    assert.ok(Date.now() - t0 < 1150, '只退避一次');
+  } finally {
+    setRequestStore(prevStore);
+    await srv.close();
+  }
+});
+
+// ─── 15. 严格聊天模板兜底 ────────────────────────────────────────────────────
+
+test('15. 严格聊天模板：服务商拒收「工具结果 → user」时，包尾并进最后一条工具结果重发一次，并按地址 + 模型记住', async () => {
+  const REJECT = JSON.stringify({ object: 'error', type: 'BadRequestError', message: 'After the optional system message, conversation roles must alternate user/assistant/user/assistant/...' });
+  const strict = (res, body) => {
+    const msgs = body.messages || [];
+    const last = msgs[msgs.length - 1];
+    const prev = msgs[msgs.length - 2];
+    if (last && last.role === 'user' && prev && prev.role === 'tool') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(REJECT);
+      return true;
+    }
+    return false;
+  };
+  const srv = await startCaptureServer((_req, res, body) => { if (!strict(res, body)) openaiText(res, '好的'); });
+  try {
+    const cli = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'mistral-small', stream: true });
+    const out = await cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { runtimeTail: SAMPLE_TAIL });
+    assert.equal(out.text, '好的');
+    assert.equal(srv.bodies.length, 2, '被拒一次 + 并进工具结果重发一次');
+    const [rejected, fixed] = srv.bodies;
+    assert.equal(rejected.messages[rejected.messages.length - 1].role, 'user', '第一次照常是独立一条 user');
+    const last = fixed.messages[fixed.messages.length - 1];
+    assert.equal(last.role, 'tool', '重发时工具结果之后不再多接一条 user');
+    assert.equal(last.tool_call_id, 'c2');
+    assert.equal(last.content, '{"hits":2}\n\n' + SAMPLE_TAIL.text, '包尾接在工具结果原文之后');
+    assert.deepEqual(fixed.messages.slice(0, -1), rejected.messages.slice(0, -2), '包尾之前的正文逐条不变');
+    assert.ok(fixed.stream_options, '只挪了包尾，扩展字段不动');
+
+    // 记住了：同一地址 + 模型的下一次请求直接并，不再先吃一次 400
+    const out2 = await cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { runtimeTail: SAMPLE_TAIL });
+    assert.equal(out2.text, '好的');
+    assert.equal(srv.bodies.length, 3);
+    const direct = cli.buildOpenAIBody(BODY_AFTER_TOOLS, TOOLS, cli.resolveProfile({ runtimeTail: SAMPLE_TAIL }));
+    const meta = readRuntimeTailMeta(direct);
+    assert.equal(meta.mode, 'merged-tool');
+    assert.equal(meta.wireIndex, BODY_AFTER_TOOLS.length - 1);
+    assert.equal(direct.messages[meta.wireIndex].content.slice(meta.charOffset), SAMPLE_TAIL.text, '按记录的起点切出来的就是包尾');
+    // 不受影响的：没有包尾的请求、正文末是 user 的请求、别的模型
+    assert.equal(JSON.stringify(cli.buildOpenAIBody(BODY_AFTER_TOOLS, TOOLS, cli.resolveProfile({}))).includes(RUNTIME_TAIL_OPEN), false);
+    const atStart = cli.buildOpenAIBody([{ role: 'system', content: 'S' }, { role: 'user', content: '问' }], TOOLS, cli.resolveProfile({ runtimeTail: SAMPLE_TAIL }));
+    assert.equal(readRuntimeTailMeta(atStart).mode, 'merged-text');
+    const other = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'other-model', stream: true });
+    assert.equal(readRuntimeTailMeta(other.buildOpenAIBody(BODY_AFTER_TOOLS, TOOLS, other.resolveProfile({ runtimeTail: SAMPLE_TAIL }))).mode, 'message');
+  } finally {
+    await srv.close();
+  }
+
+  // 不是角色顺序的报错：不挪包尾，照旧走原来的降级与报错
+  const srv2 = await startCaptureServer((_req, res) => {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'model not found' } }));
+  });
+  try {
+    const cli = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv2.url, apiKey: 'mock-k', model: 'mistral-small', stream: true });
+    await assert.rejects(cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { runtimeTail: SAMPLE_TAIL }), /HTTP 400: \{"error":\{"message":"model not found"/);
+    for (const b of srv2.bodies) assert.equal(b.messages[b.messages.length - 1].role, 'user', '包尾位置不动');
+  } finally {
+    await srv2.close();
+  }
+
+  // 并进工具结果也没用（还是被拒）：不记住，下一次照常发独立的包尾
+  const srv3 = await startCaptureServer((_req, res) => {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(REJECT);
+  });
+  try {
+    const cli = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv3.url, apiKey: 'mock-k', model: 'gemma', stream: true });
+    await assert.rejects(cli.chatRetry(BODY_AFTER_TOOLS, TOOLS, null, 3, { runtimeTail: SAMPLE_TAIL }), /HTTP 400/);
+    assert.equal(srv3.bodies[1].messages[srv3.bodies[1].messages.length - 1].role, 'tool', '确实并进工具结果试过一次');
+    assert.equal(readRuntimeTailMeta(cli.buildOpenAIBody(BODY_AFTER_TOOLS, TOOLS, cli.resolveProfile({ runtimeTail: SAMPLE_TAIL }))).mode, 'message');
+  } finally {
+    await srv3.close();
+  }
+});
+
+// ─── 16. 服务商回显请求 ──────────────────────────────────────────────────────
+
+test('16. 服务商报错回显了请求：回显出来的包尾不进错误消息，FRAME.ERROR 与统计里没有包尾残留', async () => {
+  const dir = makeTmpDir('as-tail-echo-');
+  const srv = await startCaptureServer((_req, res, body) => {
+    const echo = JSON.stringify(body.messages[body.messages.length - 1]);
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    // 第一次原样回显；降级重发那次按 Go 网关的写法把 < > 转义成 \u003c \u003e
+    res.end(srv.bodies.length === 1
+      ? JSON.stringify({ error: { message: 'invalid message: ' + echo } })
+      : '{"error":{"message":"invalid message: ' + JSON.stringify(echo).slice(1, -1).replace(/</g, '\\u003c').replace(/>/g, '\\u003e') + '"}}');
+  });
+  try {
+    const store = new SessionStore(dir);
+    const sid = store.create(dir, null, { id: 's_tail_echo' }).id;
+    store.append(sid, FRAME.USER, { text: '跑一下' });
+    const llm = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
+    const loop = new AgentLoop({ store, llm, tools: new ToolRegistry(), config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    loop.__ctxMod = { renderContext: () => '现在：2026-12-03 10:00\n【只在包尾】这一段不该落盘' };
+    const res = await loop.turn(sid, () => {});
+    assert.ok(res.error, '回合以错误结束');
+    assert.equal(srv.bodies.length, 2, '一次原样 + 一次降级重发');
+    assert.ok(srv.bodies.every((b) => JSON.stringify(b).includes('只在包尾')), '请求里确实带着包尾');
+    const frames = store.load(sid).frames;
+    const errFrame = frames.find((f) => f.type === FRAME.ERROR);
+    assert.ok(errFrame && /HTTP 400/.test(errFrame.message));
+    assert.ok(errFrame.message.includes('回显的包尾已省略'));
+    assert.equal(hasRuntimeTailResidue(frames), false, 'FRAME.ERROR 无包尾残留');
+    assert.equal(JSON.stringify(frames).includes('只在包尾'), false);
+    assert.equal(/runtime_tail|只在包尾/.test(String(llm.stats().lastError)), false, '统计里的 lastError 同样没有');
+  } finally {
+    await srv.close();
     rmDir(dir);
   }
 });
