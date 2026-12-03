@@ -10,6 +10,10 @@ use serde_json::{Map, Value};
 pub const DEFAULT_VOLUME: u32 = 70;
 pub const DEFAULT_COOLDOWN_SEC: u32 = 3;
 pub const DEFAULT_DONE_MIN_TURN_SEC: u32 = 5;
+/// 「停下待处理」类提醒（步数上限、熔断、出错、超时）的回合最短时长默认值（`events.attention.minTurnSec`）。
+pub const DEFAULT_ATTENTION_MIN_TURN_SEC: u32 = 3;
+/// 联邦投递触发的回合完成时是否提示（`events.done.includeFederation`）默认值。
+pub const DEFAULT_DONE_INCLUDE_FEDERATION: bool = false;
 pub const DEFAULT_ATTENTION_TEXT: &str = "需要你来处理一下";
 pub const DEFAULT_DONE_TEXT: &str = "任务完成了";
 pub const MAX_TTS_TEXT_CHARS: usize = 500;
@@ -258,9 +262,13 @@ pub struct NotifySound {
 #[serde(rename_all = "camelCase")]
 pub struct NotifyEventRule {
     pub enabled: bool,
-    /// 只有 `done` 有：回合用时不少于该秒数才提示。
+    /// 回合用时不少于该秒数才提示：`done` 管「任务完成」，`attention` 只管「停下待处理」
+    /// （`ask_user` 提问一律立即提醒，不受它约束）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_turn_sec: Option<u32>,
+    /// 只有 `done` 有：联邦投递（别的智能体投进来的消息）触发的回合，完成时是否也提示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_federation: Option<bool>,
     pub sound: NotifySound,
 }
 
@@ -268,9 +276,13 @@ impl NotifyEventRule {
     fn default_for(kind: NotifyKind) -> Self {
         Self {
             enabled: true,
-            min_turn_sec: match kind {
+            min_turn_sec: Some(match kind {
+                NotifyKind::Attention => DEFAULT_ATTENTION_MIN_TURN_SEC,
+                NotifyKind::Done => DEFAULT_DONE_MIN_TURN_SEC,
+            }),
+            include_federation: match kind {
                 NotifyKind::Attention => None,
-                NotifyKind::Done => Some(DEFAULT_DONE_MIN_TURN_SEC),
+                NotifyKind::Done => Some(DEFAULT_DONE_INCLUDE_FEDERATION),
             },
             sound: NotifySound {
                 mode: "chime".to_string(),
@@ -289,6 +301,12 @@ impl NotifyEventRule {
         }
         if let Some(n) = json_u64(o, "minTurnSec") {
             self.min_turn_sec = Some(n.min(86_400) as u32);
+        }
+        // 只有本来就有这一项的类别（done）才认，别的类别带了也忽略
+        if self.include_federation.is_some() {
+            if let Some(b) = json_bool(o, "includeFederation") {
+                self.include_federation = Some(b);
+            }
         }
         if let Some(s) = o.get("sound").and_then(Value::as_object) {
             if let Some(m) = json_str(s, "mode") {
@@ -357,6 +375,19 @@ pub struct NotifyCacheConfig {
     pub max_mb: u32,
 }
 
+/// 内核读配置时有没有给出后来新增的字段（旧内核没有）。
+///
+/// ★ 旧内核的 `POST /api/notify/config` 遇到不认识的字段会报「没有这个配置项」，并把整次保存都拒掉；
+///   而且旧内核的实际行为也和新字段的默认值对不上（停下待处理沿用 `done.minTurnSec`、联邦投递照样提示）。
+///   所以内核没给的字段：数值按约定默认值填上，界面不让改，保存时也不发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NotifyKernelFields {
+    /// `events.attention.minTurnSec`
+    pub attention_min_turn: bool,
+    /// `events.done.includeFederation`
+    pub done_include_federation: bool,
+}
+
 /// `GET /api/notify/config` 的完整配置。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -370,6 +401,19 @@ pub struct NotifyConfig {
     pub events: NotifyEventsConfig,
     pub tts: NotifyTtsConfig,
     pub cache: NotifyCacheConfig,
+    /// 内核给出了哪些新增字段（只读，不序列化）。
+    #[serde(skip)]
+    pub kernel_fields: NotifyKernelFields,
+}
+
+/// 合成一句语音（试听、新增常用语音）时发给内核的参数，取自设置页草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifySynthParams {
+    pub engine: String,
+    /// ★ 总是发出：本机引擎下空串表示「系统默认语音」，省略的话内核会改用已保存的语音。
+    pub voice: String,
+    /// 本机引擎的语速（-10–10）；接口引擎不用语速，为 `None`。
+    pub rate: Option<i32>,
 }
 
 impl Default for NotifyConfig {
@@ -402,6 +446,7 @@ impl Default for NotifyConfig {
                 max_entries: 200,
                 max_mb: 50,
             },
+            kernel_fields: NotifyKernelFields::default(),
         }
     }
 }
@@ -435,9 +480,17 @@ impl NotifyConfig {
         if let Some(ev) = o.get("events").and_then(Value::as_object) {
             if let Some(a) = ev.get("attention") {
                 c.events.attention.merge_from(a);
+                c.kernel_fields.attention_min_turn = a
+                    .as_object()
+                    .and_then(|a| json_u64(a, "minTurnSec"))
+                    .is_some();
             }
             if let Some(d) = ev.get("done") {
                 c.events.done.merge_from(d);
+                c.kernel_fields.done_include_federation = d
+                    .as_object()
+                    .and_then(|d| json_bool(d, "includeFederation"))
+                    .is_some();
             }
         }
         if let Some(t) = o.get("tts").and_then(Value::as_object) {
@@ -512,34 +565,51 @@ impl NotifyConfig {
         }
     }
 
-    /// 当前引擎下用于试听 / 新增常用语音的 `(engine, voice)`；`voice` 为空时交给内核用默认值。
-    pub fn engine_and_voice(&self) -> (String, Option<String>) {
-        let engine = if self.tts.engine.is_empty() {
-            "local".to_string()
-        } else {
-            self.tts.engine.clone()
+    /// 按草稿里的引擎、语音、语速生成试听 / 新增常用语音的合成参数。
+    ///
+    /// ★ 设置页是「先改草稿、再保存」，内核对没给的参数会用**已保存**的值，所以草稿里的值要明确带上：
+    ///   本机引擎的语音为空表示系统默认，也要发 `"voice": ""`；语速发草稿里的。
+    ///   接口引擎的音色不能为空（内核保存时也不接受空音色），为空时直接报错，不拿已保存的音色顶替。
+    pub fn synth_params(&self) -> Result<NotifySynthParams, String> {
+        let engine = match self.tts.engine.trim() {
+            "" => "local".to_string(),
+            e => e.to_string(),
         };
-        let voice = if engine == "api" {
-            &self.tts.api.voice
-        } else {
-            &self.tts.local.voice
-        };
-        let voice = voice.trim();
-        (
-            engine,
+        if engine == "api" {
+            let voice = self.tts.api.voice.trim();
             if voice.is_empty() {
-                None
-            } else {
-                Some(voice.to_string())
-            },
-        )
+                return Err("使用在线 API 合成时请先填写音色".to_string());
+            }
+            return Ok(NotifySynthParams {
+                engine,
+                voice: voice.to_string(),
+                rate: None,
+            });
+        }
+        Ok(NotifySynthParams {
+            engine,
+            voice: self.tts.local.voice.trim().to_string(),
+            rate: Some(self.tts.local.rate.clamp(TTS_RATE_MIN, TTS_RATE_MAX)),
+        })
     }
 
     /// 生成部分更新：只包含与 `server` 不同的字段（不含 `hasKey`）；没有差异时返回 `None`。
+    ///
+    /// ★ 内核读配置时没给的新增字段（见 [`NotifyKernelFields`]）一律不发：旧内核会因为一个不认识的字段拒掉整次保存。
     pub fn patch_against(&self, server: &NotifyConfig) -> Option<Value> {
         let old = serde_json::to_value(server).ok()?;
         let new = serde_json::to_value(self).ok()?;
-        json_diff(&old, &new)
+        let mut patch = json_diff(&old, &new)?;
+        if !server.kernel_fields.attention_min_turn {
+            json_remove_path(&mut patch, &["events", "attention", "minTurnSec"]);
+        }
+        if !server.kernel_fields.done_include_federation {
+            json_remove_path(&mut patch, &["events", "done", "includeFederation"]);
+        }
+        match &patch {
+            Value::Object(m) if m.is_empty() => None,
+            _ => Some(patch),
+        }
     }
 }
 
@@ -569,6 +639,27 @@ pub fn json_diff(old: &Value, new: &Value) -> Option<Value> {
         _ if old == new => None,
         _ => Some(new.clone()),
     }
+}
+
+/// 按路径删掉一个字段，并顺手删掉因此变空的上层对象；返回是否删到了。
+pub fn json_remove_path(root: &mut Value, path: &[&str]) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    let Value::Object(map) = root else {
+        return false;
+    };
+    if rest.is_empty() {
+        return map.remove(*first).is_some();
+    }
+    let Some(child) = map.get_mut(*first) else {
+        return false;
+    };
+    let removed = json_remove_path(child, rest);
+    if removed && child.as_object().is_some_and(Map::is_empty) {
+        map.remove(*first);
+    }
+    removed
 }
 
 /// 在 JSON 对象里按路径写入值（中间层不存在时自动建对象）。
