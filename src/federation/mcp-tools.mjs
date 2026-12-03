@@ -27,13 +27,17 @@ export const FEDERATION_MCP_TOOL_DEFS = Object.freeze([
           type: 'boolean',
           description: '可选：true 时同时返回跨平台通信边与统计拓扑（nodes/edges/stats）',
         },
+        includeWorkspaces: {
+          type: 'boolean',
+          description: '可选：true 时同时返回各宿主专属通信工作区与活跃会话路由映射',
+        },
       },
     },
   },
   {
     name: 'soul_federation_send',
     description:
-      '跨平台向其他宿主/实例发送协作消息、派发任务、交接上下文或全网广播。自动执行防环路校验（hops >= maxHops 或路由成环硬拒）与强制宪章脱敏闸（敏感凭据自动打码，绝不明文落盘或投递）。在线 WS 宿主优先直推并留存审计副本，被动 MCP 或离线平台写入持久化信箱。',
+      '跨平台向其他宿主/实例发送协作消息、派发任务、交接上下文或全网广播。支持指定 workspace / sessionId 真实投递到目标宿主（antigravity / dsh / native）对应工作区会话，目标会话不存在时自动在指定工作区拉起新会话自愈承接并返回 resolvedSessionId。自动执行防环路校验与强制宪章脱敏闸。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -44,6 +48,26 @@ export const FEDERATION_MCP_TOOL_DEFS = Object.freeze([
         toPeer: {
           type: 'string',
           description: '接收方节点 ID，或填 broadcast 向所有其他活跃平台扇出广播（自动排除发送方）',
+        },
+        workspace: {
+          type: 'string',
+          description: '可选：目标宿主专属通信工作区路径/标识（提供时启用真实会话路由与指定工作区自愈）',
+        },
+        projectId: {
+          type: 'string',
+          description: '可选：Antigravity 等宿主的 projectId（不填时优先取 workspace 或宿主默认配置）',
+        },
+        sessionId: {
+          type: 'string',
+          description: '可选：目标宿主的具体会话 ID；找不到/已归档且 autoHeal!=false 时自动在指定工作区拉起新会话承接',
+        },
+        autoHeal: {
+          type: 'boolean',
+          description: '可选：目标 sessionId 失效时是否在指定工作区自动拉起新会话自愈（默认 true）',
+        },
+        deliverToSession: {
+          type: 'boolean',
+          description: '可选：true 时强制通过跨宿主会话路由器直投到目标宿主活跃/默认会话',
         },
         kind: {
           type: 'string',
@@ -174,7 +198,7 @@ export function isFederationMcpTool(name) {
  * 分派执行 4 个联邦 MCP 工具。
  * 约定：若 name 不属于联邦工具返回 null；命中时返回 JSON 字符串（与 src/adapters/mcp-tools.mjs 一致）。
  */
-export async function handleFederationMcpTool(name, args, { mesh } = {}) {
+export async function handleFederationMcpTool(name, args, { mesh, sessionRouter = null } = {}) {
   const toolName = String(name || '');
   if (!TOOL_NAME_SET.has(toolName)) return null;
 
@@ -186,6 +210,7 @@ export async function handleFederationMcpTool(name, args, { mesh } = {}) {
     }, null, 2);
   }
 
+  const router = sessionRouter || (typeof mesh.getSessionRouter === 'function' ? mesh.getSessionRouter() : null) || globalThis.__sessionRouter || null;
   const a = args && typeof args === 'object' ? args : {};
 
   if (toolName === 'soul_federation_peers') {
@@ -198,6 +223,9 @@ export async function handleFederationMcpTool(name, args, { mesh } = {}) {
     };
     if (a.includeTopology === true) {
       out.topology = mesh.topology();
+    }
+    if (a.includeWorkspaces === true && router && typeof router.getHostWorkspaces === 'function') {
+      out.workspaces = router.getHostWorkspaces();
     }
     return JSON.stringify(out, null, 2);
   }
@@ -215,6 +243,12 @@ export async function handleFederationMcpTool(name, args, { mesh } = {}) {
       hops: a.hops,
       maxHops: a.maxHops,
       routeTrace: a.routeTrace,
+      workspace: a.workspace,
+      projectId: a.projectId,
+      workspaceId: a.workspaceId,
+      sessionId: a.sessionId,
+      autoHeal: a.autoHeal,
+      deliverToSession: a.deliverToSession,
     });
     return JSON.stringify(res, null, 2);
   }

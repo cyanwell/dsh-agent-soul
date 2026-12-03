@@ -451,8 +451,9 @@ async function finish(baseTree, baseCfgHash, prodLedger0, baseFramesHash, baseFr
   //   ★ 别把它当成"只读漏了"：K2/K3/K4 仍然盯着 sync-state / ledger / autonomy 这三样真账。
   // ★ 2026-11-11：token.txt 进白名单 —— 它是 auth 层自己写的「本次进程的门票」，
   //   和 _index.cache 同一类：本地运行产物，不是用户数据，也不碰生产记忆。
-  const ALLOWED = new Set(['_index.cache', '_index.fp', 'shutdown.log', 'echo-sentinel.json', 'token.txt']);
-  check('K1', '临时 data 只有白名单新增（_index.cache / _index.fp / shutdown.log / echo-sentinel.json / token.txt）',
+  // ★ _index.cache.stamp 是 store.saveIndexCache() 与 _index.cache / _index.fp 同批生成的伴生指纹文件。
+  const ALLOWED = new Set(['_index.cache', '_index.cache.stamp', '_index.fp', 'shutdown.log', 'echo-sentinel.json', 'token.txt']);
+  check('K1', '临时 data 只有白名单新增（_index.cache / _index.cache.stamp / _index.fp / shutdown.log / echo-sentinel.json / token.txt）',
     added.every((k) => ALLOWED.has(k)) && removed.length === 0 && changed.length === 0,
     { added, removed, changed });
   check('K2', '没有 sync-state.json', !('sync-state.json' in afterTree), Object.keys(afterTree));

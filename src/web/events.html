@@ -248,6 +248,52 @@
       <div class="as-empty">读取内置 Aurabot Native 运行状态…</div>
     </div>
 
+    <div class="as-card" id="abQqConnectCard" style="margin-bottom:14px">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:15px">QQ / OneBot 通道一键打通</strong>
+            <span class="as-pill info" id="qqProbePill">未探测</span>
+          </div>
+          <div id="qqProbeHint" style="margin-top:6px;font-size:12.5px;color:var(--text-secondary,#b2bfd6);line-height:1.6">
+            自动探测本机 OneBot / SnowLuma 网关（HTTP + 正向 WS），识别在线/鉴权/未扫码/离线四态并一键原子写入配置与热重连。
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;flex:none">
+          <button class="as-btn as-btn-ghost" id="btnQqProbe" type="button">探测状态</button>
+          <button class="as-btn as-btn-primary" id="btnQqConnect" type="button">一键打通 QQ / OneBot 连接</button>
+        </div>
+      </div>
+
+      <div id="qqProbeDetail" style="margin-top:10px;display:none"></div>
+
+      <details style="margin-top:10px">
+        <summary style="cursor:pointer;font-size:12px;color:var(--text-muted,#8693ad);user-select:none">
+          高级参数（留空则自动发现默认端口与 SNOW_CFG 配置）
+        </summary>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px">
+          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
+            OneBot HTTP 地址
+            <input class="as-input" id="qqHttpUrl" type="text" placeholder="如 http://127.0.0.1:3002">
+          </label>
+          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
+            OneBot 正向 WS 地址
+            <input class="as-input" id="qqWsUrl" type="text" placeholder="如 ws://127.0.0.1:3003/">
+          </label>
+          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
+            Access Token（仅驻留内存）
+            <input class="as-input" id="qqToken" type="password" placeholder="可选，绝不写明文进 config.json" autocomplete="off">
+          </label>
+          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
+            OneBot 配置文件路径（可选）
+            <input class="as-input" id="qqOnebotCfgPath" type="text" placeholder="可选 JSON 路径（留空读 SNOW_CFG）">
+          </label>
+        </div>
+      </details>
+
+      <div id="qqConnectSteps" style="margin-top:10px;display:none"></div>
+    </div>
+
     <div class="as-grid-3" id="abDiagGrid" style="margin-bottom:14px">
       <div class="as-card as-skeleton" style="min-height:140px"></div>
       <div class="as-card as-skeleton" style="min-height:140px"></div>
@@ -650,6 +696,122 @@ async function loadAurabot() {
   $('abDiagGrid').innerHTML = obCard + qqCard + profileCard;
 }
 
+/* ── 3b. QQ / OneBot 探诊与一键打通连接 ── */
+const QQ_STATUS_META = {
+  ready: { label: '网关与 QQ 已就绪', cls: 'ok' },
+  auth_failed: { label: 'Token 鉴权失败 (401/403)', cls: 'bad' },
+  not_logged_in: { label: '网关在线 · QQ 未扫码登录', cls: 'warn' },
+  gateway_offline: { label: '网关离线 (ECONNREFUSED)', cls: 'bad' },
+};
+
+function renderQqProbeResult(probe) {
+  const pill = $('qqProbePill');
+  const hintEl = $('qqProbeHint');
+  const detailEl = $('qqProbeDetail');
+  if (!probe || !probe.status) {
+    pill.className = 'as-pill bad';
+    pill.textContent = '探测异常';
+    hintEl.textContent = (probe && probe.error) || '探诊接口暂不可用';
+    detailEl.style.display = 'none';
+    return;
+  }
+  const meta = QQ_STATUS_META[probe.status] || { label: probe.status, cls: 'info' };
+  pill.className = 'as-pill ' + meta.cls;
+  pill.textContent = meta.label;
+  hintEl.textContent = probe.hint || '';
+
+  const httpInfo = probe.http || {};
+  const wsInfo = probe.ws || {};
+  const loginInfo = probe.login || {};
+  detailEl.style.display = 'block';
+  detailEl.innerHTML =
+    '<div class="kv-line"><span class="k">HTTP 网关</span><span class="v">' +
+      escapeHtml(httpInfo.url || '—') + ' · ' + (httpInfo.reachable ? ('连通 (' + (httpInfo.statusCode || 200) + ')') : ('未通 (' + escapeHtml(httpInfo.error || 'offline') + ')')) +
+    '</span></div>' +
+    '<div class="kv-line"><span class="k">正向 WS 端口</span><span class="v">' +
+      escapeHtml(wsInfo.url || '—') + ' · ' + (wsInfo.reachable ? '连通' : ('未通 (' + escapeHtml(wsInfo.error || 'offline') + ')')) +
+    '</span></div>' +
+    '<div class="kv-line"><span class="k">QQ 登录态</span><span class="v">' +
+      (loginInfo.loggedIn ? ('已登录 · ' + escapeHtml(loginInfo.nickname || loginInfo.userId || 'OK')) : '未登录') +
+    '</span></div>' +
+    '<div class="kv-line"><span class="k">Token 凭据</span><span class="v">' +
+      (probe.hasToken ? ('已加载（脱敏 · ' + escapeHtml(probe.tokenSource || 'mem') + '）') : '无') +
+    '</span></div>';
+}
+
+function renderQqConnectSteps(steps) {
+  const host = $('qqConnectSteps');
+  if (!Array.isArray(steps) || !steps.length) {
+    host.style.display = 'none';
+    return;
+  }
+  host.style.display = 'block';
+  host.innerHTML = steps.map((s) => (
+    '<div class="kv-line">' +
+      '<span class="k"><span class="as-pill ' + (s.ok ? 'ok' : 'warn') + '" style="margin-right:6px">' + (s.ok ? '✓' : '!') + '</span>' + escapeHtml(s.id || 'step') + '</span>' +
+      '<span class="v" style="font-family:inherit">' + escapeHtml(s.detail || '') + '</span>' +
+    '</div>'
+  )).join('');
+}
+
+async function runQqProbe(silent = false) {
+  const btn = $('btnQqProbe');
+  if (btn) btn.disabled = true;
+  try {
+    const qs = new URLSearchParams();
+    const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
+    const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
+    const cfgP = ($('qqOnebotCfgPath') && $('qqOnebotCfgPath').value || '').trim();
+    if (hUrl) qs.set('httpUrl', hUrl);
+    if (wUrl) qs.set('wsUrl', wUrl);
+    if (cfgP) qs.set('onebotConfigPath', cfgP);
+    const url = '/api/aurabot/qq-probe' + (qs.toString() ? '?' + qs.toString() : '');
+    const res = await apiGet(url, { timeoutMs: 10000 });
+    renderQqProbeResult(res);
+    if (!silent) {
+      toast(res && res.status === 'ready' ? 'QQ / OneBot 网关已就绪' : ((res && res.hint) || '探测完成'), res && res.status === 'ready' ? 'ok' : 'warn');
+    }
+  } catch (err) {
+    renderQqProbeResult({ status: 'gateway_offline', hint: '探测请求异常：' + err.message });
+    if (!silent) toast('探测失败：' + err.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runQqConnect() {
+  const btn = $('btnQqConnect');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {};
+    const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
+    const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
+    const tok = ($('qqToken') && $('qqToken').value || '').trim();
+    const cfgP = ($('qqOnebotCfgPath') && $('qqOnebotCfgPath').value || '').trim();
+    if (hUrl) payload.httpUrl = hUrl;
+    if (wUrl) payload.wsUrl = wUrl;
+    if (tok) payload.token = tok;
+    if (cfgP) payload.onebotConfigPath = cfgP;
+
+    const res = await apiPost('/api/aurabot/qq-connect', payload, { timeoutMs: 15000 });
+    if (res && res.probe) renderQqProbeResult(res.probe);
+    if (res && res.steps) renderQqConnectSteps(res.steps);
+
+    if (res && res.ok && res.connected) {
+      if ($('qqToken')) $('qqToken').value = '';
+      toast('QQ / OneBot 通道已一键打通并热重连！', 'ok');
+      await loadAurabot();
+    } else {
+      const msg = (res && (res.hint || res.why || res.error)) || '通道未就绪，请按上方指引排查';
+      toast(msg, 'warn');
+    }
+  } catch (err) {
+    toast('一键打通失败：' + err.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ── 事件绑定 ── */
 document.querySelectorAll('#evTabs .as-tab').forEach((b) => {
   b.addEventListener('click', () => switchTab(b.dataset.tab, true));
@@ -658,6 +820,9 @@ window.addEventListener('hashchange', () => {
   const h = location.hash.replace(/^#/, '');
   if (TABS.has(h)) switchTab(h, false);
 });
+
+$('btnQqProbe').addEventListener('click', () => runQqProbe(false));
+$('btnQqConnect').addEventListener('click', () => runQqConnect());
 
 $('btnToggleEmbed').addEventListener('click', () => {
   S.embedOpen = !S.embedOpen;

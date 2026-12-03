@@ -177,3 +177,9 @@ export class HuanqiDetector {
   reset() { this.stalled = 0; this.lastGrams = null; }
   stats() { return { stalled: this.stalled, threshold: this.stallThreshold, observed: this.history.length }; }
 }
+
+export {
+  classifyHuanqiTargetSession,
+  createAmphibiousHuanqiIntervener,
+  handleHarnessCompactApi,
+} from './huanqi-native-compact.mjs';

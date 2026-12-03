@@ -89,14 +89,16 @@ let backoffMs = 1000;
 let reconnectTimer = null;
 let stopping = false;
 
-function buildHello() {
-  // ★ 2026-12-02：显式声明 Antigravity 真实能力矩阵 —— 支持只读状态/会话感知/MCP，
+export function buildHello() {
+  // ★ 2026-12-02：显式声明 Antigravity 真实能力矩阵 —— 支持只读状态/会话感知/MCP/会话投递与自愈，
   //   明确声明不支持 events/subscribe、followup、context/surgery，消除虚假故障计数风暴。
   const capabilities = {
     mcp: true,
     sessionSync: true,
     hostStatus: true,
     controlChannel: true,
+    sessionDeliver: true,
+    'agy-session/deliver': true,
     eventsSubscribe: false,
     'events/subscribe': false,
     events: false,
@@ -120,7 +122,7 @@ function buildHello() {
       capabilities,
       runtime: 'antigravity',
       bridgePort: BRIDGE_PORT,
-      note: 'Antigravity SQLite + transcript + ConversationService bridge (read-only status/session + MCP)',
+      note: 'Antigravity SQLite + transcript + ConversationService bridge (status/session/deliver + MCP)',
     },
   };
 }
@@ -160,38 +162,326 @@ function sendState(via) {
   return ws.send(msg);
 }
 
-async function callConversationService(method, body) {
-  if (!runtime.lsAddress || !runtime.csrfToken) {
+export async function callConversationService(method, body, opts = {}) {
+  const rt = opts.runtime || runtime;
+  const fetchFn = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : fetch;
+  if (!rt.lsAddress || !rt.csrfToken) {
     const err = new Error('ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN unavailable in bridge memory');
     err.stage = 'ls_unavailable';
+    err.code = 'LS_UNAVAILABLE';
     throw err;
   }
-  const url = `http://${runtime.lsAddress}/product.v1.ConversationService/${method}`;
-  const res = await fetch(url, {
+  const url = `http://${rt.lsAddress}/product.v1.ConversationService/${method}`;
+  const res = await fetchFn(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Connect-Protocol-Version': '1',
-      'x-antigravity-csrf-token': runtime.csrfToken,
+      'x-antigravity-csrf-token': rt.csrfToken,
     },
     body: JSON.stringify(body || {}),
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(Number(opts.timeoutMs) || 8000),
   });
   const text = await res.text();
   if (!res.ok) {
     const err = new Error(`ConversationService/${method} HTTP ${res.status}: ${text.slice(0, 200)}`);
     err.stage = 'ls_http_error';
+    err.status = res.status;
+    err.responseText = text.slice(0, 400);
     throw err;
   }
   return text ? JSON.parse(text) : {};
 }
 
-async function handleExec(msg) {
-  const { id, cap, action, args = {} } = msg;
-  const reply = (ok, payload) => {
-    if (!ws || !ws.open) return;
-    ws.send({ type: 'result', id, ok, ...payload });
+function isConversationArchivedOrInvalid(conv) {
+  if (!conv || typeof conv !== 'object') return true;
+  const target = conv.conversation && typeof conv.conversation === 'object' ? conv.conversation : conv;
+  if (target.archived === true || target.deleted === true || target.isArchived === true) return true;
+  const st = String(target.status || target.state || '').trim().toLowerCase();
+  return st === 'archived' || st === 'deleted' || st === 'closed' || st === 'expired';
+}
+
+function isMissingConversationError(err) {
+  if (!err) return false;
+  if (Number(err.status) === 404) return true;
+  const msg = String(err.message || '') + ' ' + String(err.responseText || '');
+  return /\b404\b|not[_ -]?found|no[_ -]?such|does not exist|archived|deleted|unknown conversation/i.test(msg);
+}
+
+/**
+ * Antigravity 会话真实投递与自愈拉起：
+ *   1. 若 lsAddress / csrfToken 未就绪，诚实回传 { ok: false, delivered: false, stage: 'ls_unavailable' }；
+ *   2. 若指定了 sessionId，先调 GetConversation 校验会话是否存在且未归档，存在且支持直推时优先 UpdateConversation 投递；
+ *   3. 若目标会话不存在/已归档/无法直推且 autoHeal !== false，自动在指定 projectId/工作区调用 CreateConversation
+ *      携带上下文说明 + 原消息 prompt 拉起全新会话承接，回传结构化自愈回执！
+ */
+export async function deliverAgySession(args = {}, deps = {}) {
+  const a = args && typeof args === 'object' ? args : {};
+  const rt = deps.runtime || runtime;
+  const callSvc = typeof deps.callService === 'function'
+    ? deps.callService
+    : (method, body) => callConversationService(method, body, { runtime: rt, fetchImpl: deps.fetchImpl, timeoutMs: deps.timeoutMs });
+
+  const requestedSessionId = String(a.sessionId || a.conversationId || '').trim();
+  const rawCid = requestedSessionId.replace(/^agy-/, '').trim();
+  const workspace = String(a.workspace || '').trim();
+  const targetProjectId = String(a.projectId || workspace || rt.projectId || '').trim();
+  const promptText = String(a.message ?? a.text ?? '').trim();
+  const autoHeal = a.autoHeal !== false;
+
+  if (!promptText) {
+    return {
+      ok: false,
+      delivered: false,
+      healed: false,
+      stage: 'args',
+      code: 'EMPTY_MESSAGE',
+      requestedSessionId: requestedSessionId || null,
+      originalSessionId: requestedSessionId || null,
+      resolvedSessionId: null,
+      workspace: workspace || null,
+      projectId: targetProjectId || null,
+      error: 'missing message/text for agy-session/deliver',
+    };
+  }
+
+  if (!deps.callService && (!rt.lsAddress || !rt.csrfToken)) {
+    return {
+      ok: false,
+      delivered: false,
+      healed: false,
+      stage: 'ls_unavailable',
+      code: 'LS_UNAVAILABLE',
+      requestedSessionId: requestedSessionId || null,
+      originalSessionId: requestedSessionId || null,
+      resolvedSessionId: null,
+      workspace: workspace || null,
+      projectId: targetProjectId || null,
+      error: 'ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN unavailable in bridge memory',
+    };
+  }
+
+  let healReason = '';
+
+  if (rawCid) {
+    let conv = null;
+    let getErr = null;
+    try {
+      conv = await callSvc('GetConversation', { conversationId: rawCid });
+    } catch (e) {
+      getErr = e;
+    }
+
+    if (getErr) {
+      if (getErr.stage === 'ls_unavailable') {
+        return {
+          ok: false,
+          delivered: false,
+          healed: false,
+          stage: 'ls_unavailable',
+          code: 'LS_UNAVAILABLE',
+          requestedSessionId,
+          originalSessionId: requestedSessionId,
+          resolvedSessionId: null,
+          workspace: workspace || null,
+          projectId: targetProjectId || null,
+          error: getErr.message || 'LS unavailable',
+        };
+      }
+      const missing = isMissingConversationError(getErr);
+      if (!autoHeal) {
+        return {
+          ok: false,
+          delivered: false,
+          healed: false,
+          stage: missing ? 'session_not_found' : (getErr.stage || 'ls_http_error'),
+          code: missing ? 'SESSION_NOT_FOUND' : 'AGY_GET_FAILED',
+          requestedSessionId,
+          originalSessionId: requestedSessionId,
+          resolvedSessionId: null,
+          workspace: workspace || null,
+          projectId: targetProjectId || null,
+          error: getErr.message || String(getErr),
+        };
+      }
+      healReason = missing ? 'session-not-found' : 'get-conversation-failed';
+    } else if (isConversationArchivedOrInvalid(conv)) {
+      if (!autoHeal) {
+        return {
+          ok: false,
+          delivered: false,
+          healed: false,
+          stage: 'session_archived',
+          code: 'SESSION_ARCHIVED',
+          requestedSessionId,
+          originalSessionId: requestedSessionId,
+          resolvedSessionId: null,
+          workspace: workspace || null,
+          projectId: targetProjectId || null,
+          error: `conversation ${rawCid} is archived or inactive`,
+        };
+      }
+      healReason = 'session-archived';
+    } else {
+      // 目标会话存在且活跃：优先尝试通过 UpdateConversation 直推该会话
+      try {
+        const updBody = {
+          conversationId: rawCid,
+          prompt: [{ text: promptText }],
+          ...(a.title ? { title: String(a.title).slice(0, 120) } : {}),
+          ...(a.metadata && typeof a.metadata === 'object' ? { metadata: a.metadata } : {}),
+        };
+        const upd = await callSvc('UpdateConversation', updBody);
+        if (upd && upd.ok === false) {
+          throw new Error(upd.error || upd.reason || 'UpdateConversation rejected prompt delivery');
+        }
+        rt.conversationId = rawCid;
+        if (typeof deps.onStateUpdated === 'function') deps.onStateUpdated('agy-session-deliver');
+        const convObj = conv.conversation && typeof conv.conversation === 'object' ? conv.conversation : conv;
+        return {
+          ok: true,
+          delivered: true,
+          healed: false,
+          healAction: null,
+          healReason: null,
+          requestedSessionId,
+          originalSessionId: requestedSessionId,
+          resolvedSessionId: rawCid,
+          workspace: workspace || null,
+          projectId: targetProjectId || convObj?.projectId || null,
+          method: 'UpdateConversation',
+          data: upd,
+        };
+      } catch (updErr) {
+        if (updErr && updErr.stage === 'ls_unavailable') {
+          return {
+            ok: false,
+            delivered: false,
+            healed: false,
+            stage: 'ls_unavailable',
+            code: 'LS_UNAVAILABLE',
+            requestedSessionId,
+            originalSessionId: requestedSessionId,
+            resolvedSessionId: null,
+            workspace: workspace || null,
+            projectId: targetProjectId || null,
+            error: updErr.message || 'LS unavailable',
+          };
+        }
+        if (!autoHeal) {
+          return {
+            ok: false,
+            delivered: false,
+            healed: false,
+            stage: (updErr && updErr.stage) || 'deliver_failed',
+            code: 'AGY_UPDATE_FAILED',
+            requestedSessionId,
+            originalSessionId: requestedSessionId,
+            resolvedSessionId: null,
+            workspace: workspace || null,
+            projectId: targetProjectId || null,
+            error: (updErr && updErr.message) || String(updErr),
+          };
+        }
+        healReason = 'direct-deliver-unsupported';
+      }
+    }
+  } else {
+    if (!autoHeal) {
+      return {
+        ok: false,
+        delivered: false,
+        healed: false,
+        stage: 'args',
+        code: 'SESSION_REQUIRED',
+        requestedSessionId: null,
+        originalSessionId: null,
+        resolvedSessionId: null,
+        workspace: workspace || null,
+        projectId: targetProjectId || null,
+        error: 'missing sessionId and autoHeal is disabled',
+      };
+    }
+    healReason = 'no-session-specified';
+  }
+
+  // 自愈链路：在指定 projectId / 工作区拉起全新 Antigravity 会话并立即执行 prompt
+  const healContextNote = rawCid
+    ? `[AgentSoul 跨平台自愈承接] 目标会话 ${requestedSessionId} 不可用（${healReason}），已在指定工作区 ${workspace || targetProjectId || 'default'} 自动拉起新会话承接：\n\n`
+    : '';
+  const createBody = {
+    ...(targetProjectId ? { projectId: targetProjectId } : {}),
+    title: String(a.title || (a.from ? `[${a.from}] 跨平台协作` : 'AgentSoul 跨平台协作')).slice(0, 120),
+    tags: Array.isArray(a.tags) && a.tags.length
+      ? a.tags.map((t) => String(t)).slice(0, 12)
+      : ['agent-soul', 'federation', ...(a.kind ? [String(a.kind)] : [])],
+    prompt: [{ text: healContextNote + promptText }],
   };
+
+  try {
+    const created = await callSvc('CreateConversation', createBody);
+    const createdId = String(
+      created?.id || created?.conversationId || created?.conversation?.id || ''
+    ).trim();
+    if (!createdId) {
+      return {
+        ok: false,
+        delivered: false,
+        healed: false,
+        stage: 'create_missing_id',
+        code: 'CREATE_MISSING_ID',
+        requestedSessionId: requestedSessionId || null,
+        originalSessionId: requestedSessionId || null,
+        resolvedSessionId: null,
+        workspace: workspace || null,
+        projectId: targetProjectId || null,
+        error: 'CreateConversation returned no conversation id',
+        data: created,
+      };
+    }
+    rt.conversationId = createdId;
+    if (targetProjectId && !rt.projectId) rt.projectId = targetProjectId;
+    if (typeof deps.onStateUpdated === 'function') deps.onStateUpdated('agy-session-deliver');
+    return {
+      ok: true,
+      delivered: true,
+      healed: true,
+      healAction: 'created-in-workspace',
+      healReason: healReason || 'created-new-session',
+      requestedSessionId: requestedSessionId || null,
+      originalSessionId: requestedSessionId || null,
+      resolvedSessionId: createdId,
+      workspace: workspace || null,
+      projectId: targetProjectId || created?.projectId || null,
+      method: 'CreateConversation',
+      data: created,
+    };
+  } catch (createErr) {
+    return {
+      ok: false,
+      delivered: false,
+      healed: false,
+      stage: (createErr && createErr.stage) || 'create_failed',
+      code: (createErr && createErr.code) || 'AGY_CREATE_FAILED',
+      requestedSessionId: requestedSessionId || null,
+      originalSessionId: requestedSessionId || null,
+      resolvedSessionId: null,
+      workspace: workspace || null,
+      projectId: targetProjectId || null,
+      error: (createErr && createErr.message) || String(createErr),
+    };
+  }
+}
+
+export async function handleExec(msg, deps = {}) {
+  const { id, cap, action, args = {} } = msg;
+  const replyFn = typeof deps.reply === 'function'
+    ? deps.reply
+    : (ok, payload) => {
+        if (!ws || !ws.open) return;
+        ws.send({ type: 'result', id, ok, ...payload });
+      };
+  const reply = (ok, payload) => replyFn(ok, payload);
   try {
     if (cap === 'agy-sessions' && action === 'list') {
       const r = listAntigravityConversations(defaultAntigravityRoot());
@@ -220,13 +510,20 @@ async function handleExec(msg) {
     if (cap === 'agy-session' && action === 'get') {
       const cid = String(args.conversationId || runtime.conversationId || '').replace(/^agy-/, '').trim();
       if (!cid) return reply(false, { error: 'missing conversationId', stage: 'args' });
-      const data = await callConversationService('GetConversation', { conversationId: cid });
+      const data = await callConversationService('GetConversation', { conversationId: cid }, deps);
       return reply(true, { data });
     }
     if (cap === 'agy-session' && action === 'create') {
       const body = { ...(args || {}) };
       if (!body.projectId && runtime.projectId) body.projectId = runtime.projectId;
-      const data = await callConversationService('CreateConversation', body);
+      const data = await callConversationService('CreateConversation', body, deps);
+      return reply(true, { data });
+    }
+    if (cap === 'agy-session' && action === 'deliver') {
+      const data = await deliverAgySession(args, {
+        ...deps,
+        onStateUpdated: deps.onStateUpdated || ((via) => { try { sendState(via); } catch {} }),
+      });
       return reply(true, { data });
     }
     return reply(false, {

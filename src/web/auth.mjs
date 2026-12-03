@@ -84,6 +84,9 @@ export const GUARDED = [
   '/api/index/sync',
   // ★ 2026-12-02：首启向导（status 列出本机目录与宿主；save / complete 写配置与标记文件）
   '/api/setup',
+  // ★ v1.6：Aurabot QQ 一键打通连接（写 config.json + 热重连）与原生 Harness 手动换气压缩（写检查点帧）
+  '/api/aurabot/qq-connect',
+  '/api/harness/compact',
 ];
 
 export function needsAuth(pathname, method, req) {
@@ -130,6 +133,7 @@ export function needsAuth(pathname, method, req) {
   //     **拿不到 same-origin**。所以判同源恰好挡住该挡的。
   //   ★ 不带这个头的（curl / 本机脚本）**照旧要 token** —— 它们才是真需要凭证的调用方。
   //     伪造这个头需要有在本机执行的能力，而那时他本来就能读 token.txt。**边界没松。**
+  if (p === '/aurabot/api/qq-connect' && m === 'POST') return true;
   if (p === '/aurabot/api' || p.indexOf('/aurabot/api/') === 0) {
     const hh = (req && req.headers) || {};
     const sf = String(hh['sec-fetch-site'] || '').toLowerCase();

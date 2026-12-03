@@ -440,6 +440,22 @@ data/
 
 ## 更新记录
 
+### 1.6.0 v4（2026-12-03）
+- **原生 Rust GPU 桌面端成为默认主程序（100% 全功能对齐 + 视觉美学精雕）与四大后端核心引擎大升级**：
+  - **原生 Rust GPU 桌面端晋升默认主程序（`AgentSoulNative.exe`）**：
+    - **全 8 页 100% 主程序对齐**：统一 7 栏主导航（星系·灵境 / 对话 / 体征 / ECHO / 事件 / 插件·双核 / 设置），原生实装真 SSE 逐帧流式 `/api/turn` 对话台（75+ 工具、120/300/∞ 步数切换、实时 Steer 插话 / Abort 中止 / 一键续跑、换气一键整理、`ask_user` 内联卡片）、体征 3 子页（含换气双栖与自主治理）、ECHO 全 6 子页（4 路真检索 / SQLite《墨》/ HMM 活跃会话 5 态窗口 / 索引自动同步 / 15 项诊断哨兵 / 日记沉浸阅读器）、事件中心（Aurabot QQ 一键打通 / Waker / Ask / 入出站）、插件·双核·联邦（含原生 MCP Client Hub 增删改查与跨平台指定工作区/会话自愈投递）、设置页（13+ LLM DPAPI 加密 / 5 大宿主一键复制与专属工作区 / 6 位手机配对码 / 首启 3 步向导），底部保留 `Web 面板` 浏览器回退入口。
+    - **原生应用主程序基建**：`build.rs` 通过 MinGW `windres` 将官方 256×256 图标嵌入 PE `.exe` 资源 + 窗口图标；新增 Windows 单实例互斥锁（`Local\AgentSoulNative.SingleInstance`）自动拉起已有窗口防双开；零硬编码动态探测 OneBot 配置；`Setup.cs` / `Installer.cs` / `tools/make-dist.mjs` 全面将 `AgentSoulNative.exe` 升格为默认安装主程序与桌面/开始菜单快捷方式目标（保留传统 `AgentSoul.exe` 作为回退）。
+    - **旗舰级视觉美学精雕（Obsidian Aurora v3）**：双色竖向微渐变水晶暗玻璃、140–180ms 丝滑阻尼悬停与激活极光条、全站四季极光氛围底光与 160ms 切页淡入、赤道天文仪刻度环与立体球面高光星系、Live2D 斜向月辉体积光束与 24 颗浮升星萤、左侧 3px 8 类语义光条、雷达同心环双核拓扑与联邦星图画布、6 枚独立发光数字配对瓦片与纯矢量 4 步进度轨道；0 豆腐块、0 路径泄露、0 编译警告。
+  - **Aurabot QQ 一键打通连接 + 完全体 Harness 承接 + `migration v12` 兼容修复**：
+    - 新增 `src/aurabot/qq-connect.mjs`（`GET /api/aurabot/qq-probe` 四态精准探测 `ready / not_logged_in / auth_failed / gateway_offline` + `POST /api/aurabot/qq-connect` 一键探测、补全白名单/环境令牌、原子落盘并热重连 OneBot WS + HTTP），彻底消除配置不齐导致的 `ECONNREFUSED` / `giveup` 报错循环；
+    - Aurabot 原生回合全面承接完全体内置 Harness（动态共享热重载 75+ 工具面与完整步数预算）；`src/db/schema.mjs` 兼容历史合法 `v12` 校验和且保持对篡改的严格拒绝。
+  - **内置 Harness 上下文管理 + 双栖换气自愈（融合星枢六槽位架构）**：
+    - 新增 `src/agent/context-manager.mjs` 与 `src/organs/huanqi-native-compact.mjs`（`POST /api/harness/compact`）：采用严格升序变化频率六槽位（`persona → manual → index → history → material → input`）保障 KV 前缀缓存逐字节稳定；历史超 2400 字符大段 `TOOL_RESULT` 自动折卷为 `v4log:<sid>#seq=<n>` 可回溯门牌（磁盘原文与最近 6 帧热尾 100% 无损）；水位达 72% 自动触发整段检查点压缩；换气引擎实现**双栖自愈**（自动识别 `native` 内置会话走本地压缩续接，DSH 宿主会话保持既有手术链路）。
+  - **跨平台指定工作区 / 会话 ID 真实投递与缺失自愈链路（Antigravity + DSH + Native）**：
+    - 新增 `src/federation/session-router.mjs`、升级 `plugins/agy-agent-soul-bridge/index.mjs` 与 `src/federation/{mesh,http,mcp-tools}.mjs`（`GET/POST /api/federation/workspaces`、`POST /api/federation/deliver`、`soul_federation_send` 扩展）；支持为每个宿主配置专属通信工作区，按 `host + workspace + sessionId` 真实投递；目标会话不存在或已归档时自动在目标工作区拉起新会话承接并持久化更新路由（宿主离线时诚实入队，只读模式严格硬拒 `SOUL_READONLY`）。
+  - **HMM 每活跃会话独立观察/投递窗口与动态推理链**：
+    - 升级 `src/db/echo-graph-hmm.mjs` 与新建 `src/organs/hmm-active-dispatcher.mjs`：为每个活跃会话（Native / DSH / Antigravity）绑定独立 `SessionObservationWindow` 五态机（`observing → loaded → held → updated → unloaded`）；话题持续期间进入 `held` 态保持 **0 重复注入且上下文前缀逐字节稳定**，仅在出现阶段性成果或链网显著演进时推进至 `updated` 刷新推理链，更换话题瞬间自动衰减回收（`unloaded`），并真实投递至当前活跃会话。
+
 ### 1.5.1 v4（2026-12-03）
 - **原生 Rust GPU 桌面端旗舰 UI 重构、内置完全体 Harness（解除 12 步硬限 + 全量 75+ 灵魂/插件工具桥接）与 1.5.0 外部核验全项清零**：
   - **原生 Rust GPU 桌面端高定美学重制（`AgentSoulNative.exe`）**：

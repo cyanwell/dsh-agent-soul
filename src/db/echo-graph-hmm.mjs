@@ -41,12 +41,15 @@ export const DEFAULT_HMM_CONFIG = Object.freeze({
   pushThreshold: 0.72,
   minTurnsForPush: 2,
   cooldownTurns: 4,
+  milestoneDeltaThreshold: 0.22,
+  chainSwitchMargin: 0.08,
   topCandidatesLimit: 5,
   maxSessions: 64,
   maxNodesPerSession: 256,
   maxTopicTerms: 36,
   maxTraceEntries: 16,
   maxPushHistory: 12,
+  maxDeliveryHistory: 20,
   idleTtlMs: 30 * 60 * 1000,
   snippetMaxChars: 320,
   halfLifeDays: 180,
@@ -393,8 +396,11 @@ function normalizeConfig(opts) {
   merged.maxTurnDelta = Math.max(0.1, Math.min(merged.maxWeight, merged.maxTurnDelta));
   merged.minTurnsForPush = Math.max(1, Math.min(10, Math.floor(merged.minTurnsForPush)));
   merged.cooldownTurns = Math.max(1, Math.min(50, Math.floor(merged.cooldownTurns)));
+  merged.milestoneDeltaThreshold = Math.max(0.05, Math.min(1.5, merged.milestoneDeltaThreshold));
+  merged.chainSwitchMargin = Math.max(0.01, Math.min(1.0, merged.chainSwitchMargin));
   merged.maxSessions = Math.max(1, Math.min(512, Math.floor(merged.maxSessions)));
   merged.maxNodesPerSession = Math.max(8, Math.min(2048, Math.floor(merged.maxNodesPerSession)));
+  merged.maxDeliveryHistory = Math.max(4, Math.min(100, Math.floor(merged.maxDeliveryHistory)));
   return Object.freeze(merged);
 }
 
@@ -487,6 +493,8 @@ export function createEchoGraphHmmTracker(opts = {}) {
     }
     s = {
       sessionId: id,
+      host: null,
+      workspace: null,
       turn: 0,
       topicEpoch: 1,
       topicShifts: 0,
@@ -499,11 +507,24 @@ export function createEchoGraphHmmTracker(opts = {}) {
       weights: new Map(),       // nodeKey -> NodeActivation
       traceArchive: new Map(),  // 近期被回收但仍可能被上游边引用的最小溯源缓存（有界）
       pushedCooldown: new Map(), // nodeKey / ptrKey -> lastPushedTurn
+      windowState: 'observing', // 'observing' | 'loaded' | 'held' | 'updated' | 'unloaded'
+      activeChain: null,        // 当前装载到该会话的最强动态推理链（同话题无进展时静默驻留）
+      lastUnloadedChain: null,  // 最近一次因话题切换被卸载的链条摘要
+      deliveryHistory: [],      // 真实投递历史（由调度器记账，有界）
       lastPushed: null,
       pushHistory: [],
     };
     sessions.set(id, s);
     return s;
+  }
+
+  function snapshotActiveChain(chain) {
+    if (!chain) return null;
+    return {
+      ...chain,
+      reasoningTrace: Array.isArray(chain.reasoningTrace) ? chain.reasoningTrace.map((s) => ({ ...s })) : [],
+      sourceTerms: Array.isArray(chain.sourceTerms) ? chain.sourceTerms.slice() : [],
+    };
   }
 
   function appendTrace(act, entry) {
@@ -554,10 +575,53 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
   }
 
-  function observeTurn({ sessionId, text, metaDb = null, graphDb = null, nowMs = Date.now(), echoSourceId = null } = {}) {
+  function hydratePushForCandidate(session, cand, metaDb, tsNow, turn, { chainId, stageVersion, chainAction }) {
+    const rawTrace = buildReasoningTrace(session, cand.key, null, cfg.maxTraceEntries);
+    const snippetTargets = [{ sid: cand.sid, nodeId: cand.nodeId }];
+    for (const step of rawTrace) {
+      const stepAct = session.weights.get(nodeKeyOf(cand.sid, step.nodeId)) || session.traceArchive.get(nodeKeyOf(cand.sid, step.nodeId));
+      snippetTargets.push({ sid: stepAct ? stepAct.sid : cand.sid, nodeId: step.nodeId });
+    }
+    const snippetsMap = fetchSnippetsForNodes(metaDb, snippetTargets, cfg.snippetMaxChars);
+    const reasoningTrace = buildReasoningTrace(session, cand.key, snippetsMap, cfg.maxTraceEntries);
+    return {
+      chainId,
+      stageVersion,
+      chainAction,
+      nodeId: cand.nodeId,
+      sid: cand.sid,
+      session: cand.session,
+      seq: cand.seq,
+      ptr: cand.ptr,
+      kind: cand.kind,
+      ephemeralWeight: cand.ephemeralWeight,
+      baseScore: cand.baseScore,
+      totalScore: cand.totalScore,
+      turnsAccumulated: cand.turnsAccumulated,
+      snippet: snippetsMap.get(cand.key) || null,
+      reasoningTrace,
+      pushedAt: new Date(tsNow).toISOString(),
+      turn,
+      acknowledged: false,
+    };
+  }
+
+  function observeTurn({
+    sessionId,
+    text,
+    metaDb = null,
+    graphDb = null,
+    nowMs = Date.now(),
+    echoSourceId = null,
+    milestone = false,
+    host = null,
+    workspace = null,
+  } = {}) {
     const t0 = Date.now();
     const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
     const session = touchSession(sessionId, tsNow);
+    if (host) session.host = String(host).trim();
+    if (workspace) session.workspace = String(workspace).trim();
     session.turn += 1;
     const turn = session.turn;
 
@@ -722,12 +786,27 @@ export function createEchoGraphHmmTracker(opts = {}) {
       && simInfo.similarity < cfg.topicShiftThreshold
       && overlapCount === 0;
 
-    // 4. 驻留衰减或话题切换自动回收
+    // 4. 驻留衰减或话题切换自动卸载旧推理链 + 回收旧临时权重
     let reclaimedCount = 0;
+    let unloadedChain = null;
     if (topicShifted) {
       session.topicShifts += 1;
       session.topicEpoch += 1;
       session.topicBag.clear();
+      if (session.activeChain) {
+        unloadedChain = {
+          chainId: session.activeChain.chainId,
+          stageVersion: session.activeChain.stageVersion,
+          primaryNodeId: session.activeChain.primaryNodeId,
+          primaryPtr: session.activeChain.primaryPtr,
+          turnsHeld: session.activeChain.turnsHeld,
+          unloadedAtTurn: turn,
+          unloadedAt: new Date(tsNow).toISOString(),
+          reason: 'topic-shifted',
+        };
+        session.lastUnloadedChain = unloadedChain;
+        session.activeChain = null;
+      }
       for (const [k, act] of Array.from(session.weights.entries())) {
         act.ephemeralWeight = round6(act.ephemeralWeight * cfg.shiftReclaimFactor);
         act.shiftedOut = true;
@@ -982,52 +1061,133 @@ export function createEchoGraphHmmTracker(opts = {}) {
       cooledDown: c.cooledDown,
     }));
 
-    const best = ranked.find((c) => c.ephemeralWeight >= cfg.pushThreshold && c.turnsAccumulated >= cfg.minTurnsForPush && !c.cooledDown) || null;
+    // 9b. 每个活跃会话的动态推理链窗口 5 态决策：
+    //   observing（未达阈值）→ loaded（首次装载最强链条）→ held（话题维持中静默驻留、绝不重复注入）
+    //   → updated（显式 milestone / 跃迁更高权新证据 / 权重净增达 milestoneDeltaThreshold）→ unloaded（话题切换卸载）
     let pushed = null;
+    let chainAction = 'observing';
+    let shouldDeliver = false;
+    let updateReason = null;
 
-    if (best) {
-      session.pushedCooldown.set(best.key, turn);
-      session.pushedCooldown.set('ptr:' + best.ptr, turn);
+    const recordPushForSession = (cand, nextChainId, nextStageVersion, actionName, sourceTermsList) => {
+      session.pushedCooldown.set(cand.key, turn);
+      session.pushedCooldown.set('ptr:' + cand.ptr, turn);
       session.totalPushes += 1;
-
-      // 先收集推送节点 + 推理链上所有涉及节点，一次性回取原文片段
-      const rawTrace = buildReasoningTrace(session, best.key, null, cfg.maxTraceEntries);
-      const snippetTargets = [{ sid: best.sid, nodeId: best.nodeId }];
-      for (const step of rawTrace) {
-        const stepAct = session.weights.get(nodeKeyOf(best.sid, step.nodeId)) || session.traceArchive.get(nodeKeyOf(best.sid, step.nodeId));
-        snippetTargets.push({ sid: stepAct ? stepAct.sid : best.sid, nodeId: step.nodeId });
-      }
-      const snippetsMap = fetchSnippetsForNodes(metaDb, snippetTargets, cfg.snippetMaxChars);
-      const reasoningTrace = buildReasoningTrace(session, best.key, snippetsMap, cfg.maxTraceEntries);
-
-      pushed = {
-        nodeId: best.nodeId,
-        sid: best.sid,
-        session: best.session,
-        seq: best.seq,
-        ptr: best.ptr,
-        kind: best.kind,
-        ephemeralWeight: best.ephemeralWeight,
-        baseScore: best.baseScore,
-        totalScore: best.totalScore,
-        turnsAccumulated: best.turnsAccumulated,
-        snippet: snippetsMap.get(best.key) || null,
-        reasoningTrace,
-        pushedAt: new Date(tsNow).toISOString(),
-        turn,
-        acknowledged: false,
-      };
-
-      session.lastPushed = pushed;
-      session.pushHistory.push(pushed);
+      const p = hydratePushForCandidate(session, cand, metaDb, tsNow, turn, {
+        chainId: nextChainId,
+        stageVersion: nextStageVersion,
+        chainAction: actionName,
+      });
+      session.lastPushed = p;
+      session.pushHistory.push(p);
       if (session.pushHistory.length > cfg.maxPushHistory) {
         session.pushHistory.splice(0, session.pushHistory.length - cfg.maxPushHistory);
       }
+      const prevDeliveredCount = session.activeChain ? session.activeChain.deliveredCount : 0;
+      const prevLoadedAtTurn = session.activeChain && actionName === 'updated' ? session.activeChain.loadedAtTurn : turn;
+      const prevLoadedAt = session.activeChain && actionName === 'updated' ? session.activeChain.loadedAt : p.pushedAt;
+      session.activeChain = {
+        chainId: nextChainId,
+        topicEpoch: session.topicEpoch,
+        stageVersion: nextStageVersion,
+        primaryNodeId: cand.nodeId,
+        primaryPtr: cand.ptr,
+        primarySid: cand.sid,
+        primarySession: cand.session,
+        primarySeq: cand.seq,
+        loadedWeight: cand.ephemeralWeight,
+        currentWeight: cand.ephemeralWeight,
+        totalScore: cand.totalScore,
+        turnsAccumulated: cand.turnsAccumulated,
+        loadedAtTurn: prevLoadedAtTurn,
+        lastUpdatedTurn: turn,
+        turnsHeld: 0,
+        snippet: p.snippet,
+        reasoningTrace: p.reasoningTrace,
+        sourceTerms: sourceTermsList,
+        deliveredCount: prevDeliveredCount + 1,
+        loadedAt: prevLoadedAt,
+        updatedAt: p.pushedAt,
+      };
+      return p;
+    };
+
+    if (!session.activeChain) {
+      const best = ranked.find((c) => c.ephemeralWeight >= cfg.pushThreshold && c.turnsAccumulated >= cfg.minTurnsForPush && !c.cooledDown) || null;
+      if (best) {
+        chainAction = 'loaded';
+        shouldDeliver = true;
+        updateReason = 'threshold-reached';
+        const chainId = `chain-e${session.topicEpoch}-${best.nodeId}`;
+        pushed = recordPushForSession(best, chainId, 1, 'loaded', Array.from(new Set(terms)).slice(0, 12));
+      } else if (unloadedChain) {
+        chainAction = 'unloaded';
+        shouldDeliver = false;
+      } else {
+        chainAction = 'observing';
+        shouldDeliver = false;
+      }
+    } else {
+      // 话题维持中且已装载 activeChain：仅在阶段性成果 / 显著演进时动态更新，否则保持静默驻留（held，零重复注入！）
+      const curChain = session.activeChain;
+      const curKey = nodeKeyOf(curChain.primarySid, curChain.primaryNodeId);
+      const curCand = ranked.find((c) => c.key === curKey) || null;
+      const curWeight = curCand
+        ? curCand.ephemeralWeight
+        : round6((session.weights.get(curKey) && session.weights.get(curKey).ephemeralWeight) || 0);
+      const curTotalScore = curCand ? curCand.totalScore : curWeight;
+      curChain.currentWeight = curWeight;
+      const weightDelta = round6(curWeight - curChain.loadedWeight);
+
+      const altBest = ranked.find((c) => (
+        c.ptr !== curChain.primaryPtr
+        && c.ephemeralWeight >= cfg.pushThreshold
+        && c.turnsAccumulated >= cfg.minTurnsForPush
+        && !c.cooledDown
+      )) || null;
+
+      let updateTarget = null;
+      if (milestone === true) {
+        if (altBest && altBest.totalScore >= curTotalScore) {
+          updateTarget = altBest;
+          updateReason = 'explicit-milestone-promoted';
+        } else if (curCand) {
+          updateTarget = curCand;
+          updateReason = 'explicit-milestone';
+        } else if (ranked.length > 0) {
+          updateTarget = ranked[0];
+          updateReason = 'explicit-milestone-top';
+        }
+      } else if (altBest && altBest.totalScore >= round6(curTotalScore + cfg.chainSwitchMargin)) {
+        updateTarget = altBest;
+        updateReason = 'stronger-node-promotion';
+      } else if (curCand && !curCand.cooledDown && curWeight >= cfg.pushThreshold && weightDelta >= cfg.milestoneDeltaThreshold) {
+        updateTarget = curCand;
+        updateReason = 'weight-milestone-delta';
+      }
+
+      if (updateTarget) {
+        chainAction = 'updated';
+        shouldDeliver = true;
+        const nextStage = curChain.stageVersion + 1;
+        const mergedTerms = Array.from(new Set([...(curChain.sourceTerms || []), ...terms])).slice(0, 16);
+        pushed = recordPushForSession(updateTarget, curChain.chainId, nextStage, 'updated', mergedTerms);
+      } else {
+        // 维持期间绝不反复重复注入：保持 activeChain 原文本与版本稳定驻留！
+        chainAction = 'held';
+        shouldDeliver = false;
+        pushed = null;
+        curChain.turnsHeld += 1;
+      }
     }
+
+    session.windowState = chainAction;
 
     return {
       ok: true,
       sessionId: session.sessionId,
+      host: session.host,
+      workspace: session.workspace,
       turn,
       terms,
       topicEpoch: session.topicEpoch,
@@ -1038,6 +1198,13 @@ export function createEchoGraphHmmTracker(opts = {}) {
       activeNodeCount: session.weights.size,
       graphReady: graphHealth.ready,
       ...(hasMeta ? {} : { degraded: 'meta-unavailable' }),
+      windowState: session.windowState,
+      chainAction,
+      shouldDeliver,
+      stageVersion: session.activeChain ? session.activeChain.stageVersion : 0,
+      updateReason,
+      activeChain: snapshotActiveChain(session.activeChain),
+      unloadedChain,
       topCandidates,
       pushed,
       ms: Date.now() - t0,
@@ -1051,12 +1218,19 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return {
         exists: false,
         sessionId: id,
+        host: null,
+        workspace: null,
         turn: 0,
         topicEpoch: 0,
         topicShifts: 0,
         totalPushes: 0,
         totalAcks: 0,
         totalReclaimedNodes: 0,
+        windowState: 'observing',
+        stageVersion: 0,
+        activeChain: null,
+        lastUnloadedChain: null,
+        deliveryHistory: [],
         activeTopicTerms: [],
         activeNodeCount: 0,
         hotNodes: [],
@@ -1089,12 +1263,19 @@ export function createEchoGraphHmmTracker(opts = {}) {
     return {
       exists: true,
       sessionId: session.sessionId,
+      host: session.host,
+      workspace: session.workspace,
       turn: session.turn,
       topicEpoch: session.topicEpoch,
       topicShifts: session.topicShifts,
       totalPushes: session.totalPushes,
       totalAcks: session.totalAcks,
       totalReclaimedNodes: session.totalReclaimedNodes,
+      windowState: session.windowState,
+      stageVersion: session.activeChain ? session.activeChain.stageVersion : 0,
+      activeChain: snapshotActiveChain(session.activeChain),
+      lastUnloadedChain: session.lastUnloadedChain ? { ...session.lastUnloadedChain } : null,
+      deliveryHistory: session.deliveryHistory.slice(-cfg.maxDeliveryHistory),
       activeTopicTerms: Array.from(session.topicBag.keys()),
       activeNodeCount: session.weights.size,
       hotNodes,
@@ -1102,6 +1283,34 @@ export function createEchoGraphHmmTracker(opts = {}) {
       pushHistory: session.pushHistory.slice(-5),
       lastActiveAt: new Date(session.lastActiveAt).toISOString(),
     };
+  }
+
+  function getActiveChain(sessionId) {
+    const id = String(sessionId == null ? '' : sessionId).trim() || 'default';
+    const session = sessions.get(id);
+    return session ? snapshotActiveChain(session.activeChain) : null;
+  }
+
+  function setSessionMeta(sessionId, { host, workspace } = {}, nowMs = Date.now()) {
+    const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const session = touchSession(sessionId, tsNow);
+    if (host !== undefined && host !== null && String(host).trim()) session.host = String(host).trim();
+    if (workspace !== undefined && workspace !== null && String(workspace).trim()) session.workspace = String(workspace).trim();
+    return { sessionId: session.sessionId, host: session.host, workspace: session.workspace };
+  }
+
+  function recordDelivery(sessionId, deliveryRecord = {}, nowMs = Date.now()) {
+    const tsNow = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const session = touchSession(sessionId, tsNow);
+    const entry = {
+      ...deliveryRecord,
+      recordedAt: deliveryRecord.recordedAt || new Date(tsNow).toISOString(),
+    };
+    session.deliveryHistory.push(entry);
+    if (session.deliveryHistory.length > cfg.maxDeliveryHistory) {
+      session.deliveryHistory.splice(0, session.deliveryHistory.length - cfg.maxDeliveryHistory);
+    }
+    return entry;
   }
 
   function getEphemeralWeightsMap(sessionId) {
@@ -1123,12 +1332,18 @@ export function createEchoGraphHmmTracker(opts = {}) {
     for (const s of sessions.values()) {
       items.push({
         sessionId: s.sessionId,
+        host: s.host,
+        workspace: s.workspace,
         turn: s.turn,
         topicEpoch: s.topicEpoch,
         topicShifts: s.topicShifts,
         totalPushes: s.totalPushes,
         totalAcks: s.totalAcks,
         totalReclaimedNodes: s.totalReclaimedNodes,
+        windowState: s.windowState,
+        stageVersion: s.activeChain ? s.activeChain.stageVersion : 0,
+        activeChain: snapshotActiveChain(s.activeChain),
+        deliveryHistory: s.deliveryHistory.slice(-5),
         activeNodeCount: s.weights.size,
         activeTopicTerms: Array.from(s.topicBag.keys()).slice(0, 10),
         lastPushedPtr: s.lastPushed ? s.lastPushed.ptr : null,
@@ -1261,6 +1476,9 @@ export function createEchoGraphHmmTracker(opts = {}) {
     config: cfg,
     observeTurn,
     getSessionState,
+    getActiveChain,
+    setSessionMeta,
+    recordDelivery,
     getEphemeralWeightsMap,
     listSessions,
     acknowledgePush,

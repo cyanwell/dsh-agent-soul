@@ -11,7 +11,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FRAME } from '../session/frame.mjs';
-import { budgetFrames, estimateTokens } from './context-budget.mjs';
+import { estimateTokens } from './context-budget.mjs';
+import { prepareHarnessContext, compactNativeSession } from './context-manager.mjs';
+import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
 import { DeclWindow } from './decl-window.mjs';
@@ -229,21 +232,70 @@ export class AgentLoop {
   }
 
   /**
-   * 拼系统提示。
+   * 拆出板栗「星枢」六槽位中的前三个稳定系统槽位（① persona / ② manual / ③ index）
+   * 与动态时钟水位上下文（归入 Slot ⑤ material，避免打穿前缀缓存）。
    */
-  systemPrompt(sessionId, opts = {}) {
+  #buildSixSlotParts(sessionId, opts = {}) {
     const p = this.personaText();
+    let selfLayer = '';
+    try {
+      const sl = this.__selfLayer;
+      if (sl && typeof sl.render === 'function') {
+        selfLayer = sl.render({
+          at: new Date(),
+          sessionId,
+          gapMinutes: Number.isFinite(this.__idleMs) ? Math.round(this.__idleMs / 60000) : undefined,
+          lastNote: this.__lastNote,
+        });
+      }
+    } catch { selfLayer = ''; }
+
+    // Slot ① persona：SELF + 人格 / 长期约定（几乎不变，永不剪裁）
+    const personaParts = [];
+    if (selfLayer) personaParts.push('===== 自我层（SELF） =====\n' + selfLayer);
+    if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
+    const slotPersona = personaParts.join('\n\n');
+
+    // Slot ② manual：基础行为协议 + 工具清单（随工具集慢变，永不剪裁）
     const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
       '需要调用工具时直接调用；不需要时直接用中文回答。';
     const reg = (opts && opts.tools) || this.tools;
     const toolLine = reg && reg.tools && reg.tools.size
       ? '\n\n可用工具：' + [...reg.tools.keys()].join('、')
       : '\n\n当前没有注册任何工具。';
-    let ctx = '';
+    const slotManual = base + toolLine;
+
+    // Slot ③ index：慢变会话索引 / 稳定背景上下文 / 问题状态（维持期间逐字节不变）
+    const indexParts = [];
+    if (opts && opts.sessionIndex && String(opts.sessionIndex).trim()) {
+      indexParts.push(String(opts.sessionIndex).trim());
+    }
+    try {
+      const st = globalThis.__questionStore;
+      if (st && typeof st.digest === 'function') {
+        const d = st.digest(sessionId);
+        const rows = [];
+        for (const q of d.answered || []) rows.push('·（已回答）问：' + q.question + '　→ 答：' + q.answer);
+        for (const q of d.open || []) rows.push('·（还没答）问：' + q.question);
+        if (rows.length) {
+          indexParts.push(
+            '===== 你问过的问题 =====\n' + rows.join('\n')
+            + '\n（★ 答案是**人给的**，可以当事实用；还没答的不要自己替他答。）'
+          );
+        }
+      }
+    } catch { /* ignore */ }
+    if (opts && opts.extraSystemContext && String(opts.extraSystemContext).trim()) {
+      indexParts.push(String(opts.extraSystemContext).trim());
+    }
+    const slotIndex = indexParts.join('\n\n');
+
+    // 动态时空上下文（每分钟变动，归入 Slot ⑤ material，保护 ①②③ 前缀缓存！）
+    let dynamicCtx = '';
     try {
       const { renderContext, usedTokens } = this.__ctxMod || {};
       if (renderContext) {
-        ctx = '\n\n===== 此刻 =====\n' + renderContext({
+        dynamicCtx = '===== 此刻 =====\n' + renderContext({
           at: new Date(),
           idleMs: this.__idleMs,
           usedTokens: (() => {
@@ -257,35 +309,19 @@ export class AgentLoop {
           watermark: this.config && this.config.context && this.config.context.watermark,
         });
       }
-    } catch { ctx = ''; }
-    let qs = '';
-    try {
-      const st = globalThis.__questionStore;
-      if (st && typeof st.digest === 'function') {
-        const d = st.digest(sessionId);
-        const rows = [];
-        for (const q of d.answered || []) rows.push('·（已回答）问：' + q.question + '　→ 答：' + q.answer);
-        for (const q of d.open || []) rows.push('·（还没答）问：' + q.question);
-        if (rows.length) {
-          qs = '\n\n===== 你问过的问题 =====\n' + rows.join('\n')
-            + '\n（★ 答案是**人给的**，可以当事实用；还没答的不要自己替他答。）';
-        }
-      }
-    } catch { qs = ''; }
-    let selfLayer = '';
-    try {
-      const sl = this.__selfLayer;
-      if (sl && typeof sl.render === 'function') {
-        selfLayer = sl.render({
-          at: new Date(),
-          sessionId,
-          gapMinutes: Number.isFinite(this.__idleMs) ? Math.round(this.__idleMs / 60000) : undefined,
-          lastNote: this.__lastNote,
-        });
-      }
-    } catch { selfLayer = ''; }
-    const selfBlock = selfLayer ? '\n\n===== 自我层（SELF） =====\n' + selfLayer : '';
-    return base + toolLine + selfBlock + ctx + qs + (p ? '\n\n===== 人格 / 长期约定 =====' + p : '') + (opts && opts.extraSystemContext ? '\n\n' + String(opts.extraSystemContext).trim() : '');
+    } catch { dynamicCtx = ''; }
+
+    return { slotPersona, slotManual, slotIndex, dynamicCtx };
+  }
+
+  /**
+   * 拼系统提示（兼容既有直接调用方，按 ① persona → ② manual → ③ index 顺序拼装）。
+   */
+  systemPrompt(sessionId, opts = {}) {
+    const parts = this.#buildSixSlotParts(sessionId, opts);
+    return [parts.slotPersona, parts.slotManual, parts.slotIndex, parts.dynamicCtx]
+      .filter((s) => s && String(s).trim())
+      .join('\n\n');
   }
 
   /**
@@ -381,8 +417,21 @@ export class AgentLoop {
 
     const ctxCfg = (this.config && this.config.context) || {};
     const maxFramesCfg = ctxCfg.maxFrames || 60;
-    const maxTokensCfg = ctxCfg.maxTokens || 40000;
-    const keepTailCfg = ctxCfg.keepTailFrames || 10;
+    const maxTokensCfg = Number(turnOpts && turnOpts.maxTokens) > 0
+      ? Number(turnOpts.maxTokens)
+      : (ctxCfg.maxTokens || 40000);
+    const keepTailCfg = Number(turnOpts && turnOpts.keepTailFrames) > 0
+      ? Number(turnOpts.keepTailFrames)
+      : (ctxCfg.keepTailFrames || 12);
+    const keepRawTailCfg = (turnOpts && turnOpts.keepRawTail !== undefined)
+      ? Number(turnOpts.keepRawTail)
+      : (ctxCfg.keepRawTail !== undefined ? Number(ctxCfg.keepRawTail) : 6);
+    const foldToolCharsCfg = (turnOpts && turnOpts.foldToolChars !== undefined)
+      ? Number(turnOpts.foldToolChars)
+      : (ctxCfg.foldToolChars !== undefined ? Number(ctxCfg.foldToolChars) : 2400);
+    const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
+      ? Number(turnOpts.compactWatermarkRatio)
+      : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
 
     while (steps < stepCap) {
       if (signal && signal.aborted) {
@@ -398,7 +447,7 @@ export class AgentLoop {
         ...(unlimited ? { safetyCap: stepCap } : {}),
       });
 
-      // ★ 实时 Steer 纠偏消费：每步开始前先消费纠偏消息、写会话帧并注入当前步上下文
+      // ★ 实时 Steer 纠偏消费：每步开始前先消费纠偏消息、写会话帧并注入当前步上下文（Slot ⑤）
       let steerBlock = '';
       if (consumeSteersFn) {
         try {
@@ -418,24 +467,15 @@ export class AgentLoop {
         } catch { /* 纠偏消费异常绝不炸主循环 */ }
       }
 
-      // ★ 按 token 预算取帧
-      const raw = this.store.recent(sessionId, maxFramesCfg);
-      const bud = budgetFrames(raw, {
-        maxTokens: maxTokensCfg,
-        keepTail: keepTailCfg,
-        sessionId,
-      });
-      this.__lastBudget = bud;
-      this.__budgetSession = sessionId;
-
-      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅推送 Top-1 最强相关记忆 + 推理溯源链）
+      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅推送 Top-1 最强相关记忆 + 推理溯源链；严格保持钩子签名不变）
       let proactiveMemoryBlock = '';
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
         try {
+          const tailForHmm = this.store.recent(sessionId, 24);
           let latestUserText = '';
-          for (let i = bud.frames.length - 1; i >= 0; i--) {
-            if (bud.frames[i] && bud.frames[i].type === FRAME.USER && bud.frames[i].text) {
-              latestUserText = String(bud.frames[i].text);
+          for (let i = tailForHmm.length - 1; i >= 0; i--) {
+            if (tailForHmm[i] && tailForHmm[i].type === FRAME.USER && tailForHmm[i].text) {
+              latestUserText = String(tailForHmm[i].text);
               break;
             }
           }
@@ -481,28 +521,83 @@ export class AgentLoop {
         ? await Promise.resolve(turnOpts.systemContext()).catch(() => '')
         : (turnOpts?.systemContext || '');
 
-      const extraSystemContext = [
-        rawExtraCtx,
+      const rawSessionIndex = typeof turnOpts?.sessionIndex === 'function'
+        ? await Promise.resolve(turnOpts.sessionIndex()).catch(() => '')
+        : (turnOpts?.sessionIndex || '');
+
+      const rawMaterial = typeof turnOpts?.material === 'function'
+        ? await Promise.resolve(turnOpts.material()).catch(() => '')
+        : (turnOpts?.material || '');
+
+      // 先取 specs()，确保动态热重载插件工具先完成同步再拼入六槽位 Slot ② manual
+      const specs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
+      const headerSlots = this.#buildSixSlotParts(sessionId, {
+        tools: activeTools,
+        sessionIndex: rawSessionIndex,
+        extraSystemContext: rawExtraCtx,
+      });
+
+      const slotMaterial = [
+        headerSlots.dynamicCtx,
         proactiveMemoryBlock,
         steerBlock,
+        rawMaterial,
+      ].filter((s) => s && String(s).trim()).join('\n\n');
+
+      const ephemeralSystemAlerts = [
         nearLimitBlock,
         repeatHintBlock,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
-      // 先取 specs()，确保动态热重载插件工具先完成同步再拼入 systemPrompt
-      const specs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
-      const sysPrompt = this.systemPrompt(sessionId, { tools: activeTools, extraSystemContext });
       const userImages = Array.isArray(turnOpts?.latestImages) && steps === 1 ? turnOpts.latestImages : null;
-      const msgs = this.#framesToMessages(bud.frames);
-      if (userImages && userImages.length && msgs.length) {
-        for (let mi = msgs.length - 1; mi >= 0; mi--) {
-          if (msgs[mi].role === 'user' && typeof msgs[mi].content === 'string') {
-            msgs[mi] = { ...msgs[mi], content: [{ type: 'text', text: msgs[mi].content }, ...userImages] };
-            break;
-          }
-        }
+
+      // ★ 六槽位防爆窗上下文准备：历史大段 TOOL_RESULT 留门牌折卷 + 超水位线自动整段检查点压缩
+      const prepared = prepareHarnessContext({
+        store: this.store,
+        sessionId,
+        persona: headerSlots.slotPersona,
+        manual: headerSlots.slotManual,
+        index: headerSlots.slotIndex,
+        material: slotMaterial,
+        materialItems: Array.isArray(turnOpts?.materialItems) ? turnOpts.materialItems : [],
+        latestImages: userImages,
+        ephemeralSystemAlerts,
+        maxFrames: Math.max(maxFramesCfg, 160),
+        maxTokens: maxTokensCfg,
+        keepTailFrames: keepTailCfg,
+        keepRawTail: keepRawTailCfg,
+        foldToolChars: foldToolCharsCfg,
+        compactWatermarkRatio: watermarkRatioCfg,
+        autoCompact: turnOpts?.autoCompact !== false,
+        readonly: readonlyEnabled(),
+      });
+
+      this.__lastBudget = {
+        frames: prepared.frames,
+        kept: prepared.frames.length,
+        keptTokens: prepared.keptTokens,
+        totalTokens: prepared.totalTokens,
+        watermarkRatio: prepared.watermarkRatio,
+        foldedTools: prepared.foldedTools,
+      };
+      this.__budgetSession = sessionId;
+
+      if (prepared.compacted && prepared.compacted.compacted) {
+        emit({
+          kind: 'context_compacted',
+          sessionId,
+          step: steps,
+          savedTokens: prepared.compacted.savedTokens,
+          summarySeq: prepared.compacted.summarySeq,
+          coveredFromSeq: prepared.compacted.coveredFromSeq,
+          coveredToSeq: prepared.compacted.coveredToSeq,
+          compactedFrames: prepared.compacted.compactedFrames,
+          ptr: prepared.compacted.ptr,
+          reason: 'watermark',
+        });
       }
-      const messages = [{ role: 'system', content: sysPrompt }, ...msgs];
+
+      const messages = prepared.messages;
 
       if (signal && signal.aborted) {
         return finishAborted('before-llm');
@@ -566,7 +661,47 @@ export class AgentLoop {
             repeatRatio: d.repeatRatio || 0,
           });
           emit({ kind: 'huanqi-break', reason: d.reason || null, chars: d.chars || 0 });
-          return { text: obs.text || lastText, steps, maxSteps, huanqiBreak: d };
+
+          // ★ 换气双栖自愈：流式过程判据掐断时，若为原生内嵌会话则原地检查点压缩隔离污染段
+          let nativeCompact = null;
+          try {
+            if (
+              turnOpts?.autoCompactOnHuanqiBreak !== false
+              && !readonlyEnabled()
+              && classifyHuanqiTargetSession({ store: this.store, sessionId }).kind === 'native'
+            ) {
+              const cRes = compactNativeSession({
+                store: this.store,
+                sessionId,
+                reason: 'huanqi-break',
+                keepTailFrames: Math.min(keepTailCfg, 8),
+                force: true,
+              });
+              if (cRes && cRes.ok && cRes.compacted) {
+                nativeCompact = cRes;
+                emit({
+                  kind: 'context_compacted',
+                  sessionId,
+                  step: steps,
+                  savedTokens: cRes.savedTokens,
+                  summarySeq: cRes.summarySeq,
+                  coveredFromSeq: cRes.coveredFromSeq,
+                  coveredToSeq: cRes.coveredToSeq,
+                  compactedFrames: cRes.compactedFrames,
+                  ptr: cRes.ptr,
+                  reason: 'huanqi-break',
+                });
+              }
+            }
+          } catch { /* 自愈压缩失败绝不掩盖原始 huanqiBreak */ }
+
+          return {
+            text: obs.text || lastText,
+            steps,
+            maxSteps,
+            huanqiBreak: d,
+            ...(nativeCompact ? { nativeCompact } : {}),
+          };
         }
         const msg = String((e && e.message) || e);
         this.store.append(sessionId, FRAME.ERROR, { message: msg });
@@ -584,6 +719,10 @@ export class AgentLoop {
         return finishAborted('after-llm', (result && result.text) || '');
       }
 
+      if (!obs.reasoning && result && result.reasoning) {
+        obs.reasoning = String(result.reasoning);
+      }
+
       // 落 assistant 帧（有正文或有推理都记）
       if (result.text || result.reasoning) {
         this.store.append(sessionId, FRAME.ASSISTANT, {
@@ -593,7 +732,7 @@ export class AgentLoop {
         if (result.text) { lastText = result.text; emit({ kind: 'text', text: result.text }); }
       }
 
-      // ★ 换气 · 跨轮判据
+      // ★ 换气 · 跨轮判据 + 双栖原地自愈
       const declHit = this.declWindow.push(sessionId, obs.reasoning);
       if (declHit && declHit.shouldReport) {
         this.store.append(sessionId, FRAME.EVENT, {
@@ -607,29 +746,104 @@ export class AgentLoop {
         });
         emit({ kind: 'huanqi-decl-' + declHit.level, median: declHit.median, window: declHit.window });
 
-        if (declHit.level === 'intervene' && this.huanqiIntervene && !this.__intervening) {
-          this.__intervening = true;
+        if (declHit.level === 'intervene' && !this.__intervening) {
           const sid = sessionId;
           const why = { median: declHit.median, window: declHit.window, chars: declHit.chars };
-          Promise.resolve()
-            .then(() => this.huanqiIntervene({ sessionId: sid }))
-            .then((res) => {
-              try {
-                this.store.append(sid, FRAME.EVENT, {
-                  kind: 'huanqi-intervene-result',
-                  stage: res && res.stage,
-                  ok: res && res.ok,
-                  ranges: res && res.ranges ? res.ranges.length : 0,
-                  reason: res && res.reason,
-                  trigger: why,
+          if (typeof this.huanqiIntervene === 'function') {
+            this.__intervening = true;
+            Promise.resolve()
+              .then(() => this.huanqiIntervene({ sessionId: sid, reason: 'huanqi-intervene' }))
+              .then((res) => {
+                try {
+                  this.store.append(sid, FRAME.EVENT, {
+                    kind: 'huanqi-intervene-result',
+                    mode: res && res.mode,
+                    stage: res && res.stage,
+                    ok: res && res.ok,
+                    ranges: res && res.ranges ? res.ranges.length : 0,
+                    summarySeq: res && res.summarySeq,
+                    savedTokens: res && res.savedTokens,
+                    reason: res && res.reason,
+                    trigger: why,
+                  });
+                  if (res && res.compacted) {
+                    emit({
+                      kind: 'context_compacted',
+                      sessionId: sid,
+                      step: steps,
+                      savedTokens: res.savedTokens,
+                      summarySeq: res.summarySeq,
+                      coveredFromSeq: res.coveredFromSeq,
+                      coveredToSeq: res.coveredToSeq,
+                      compactedFrames: res.compactedFrames,
+                      ptr: res.ptr,
+                      reason: 'huanqi-intervene',
+                    });
+                  }
+                  emit({
+                    kind: 'huanqi-intervene-result',
+                    mode: res && res.mode,
+                    stage: res && res.stage,
+                    ok: res && res.ok,
+                    summarySeq: res && res.summarySeq,
+                    savedTokens: res && res.savedTokens,
+                  });
+                } catch {}
+              })
+              .catch((e) => {
+                try { this.store.append(sid, FRAME.ERROR, { message: '换气干预失败：' + String((e && e.message) || e).slice(0, 200) }); } catch {}
+              })
+              .finally(() => { this.__intervening = false; });
+          } else if (!readonlyEnabled() && classifyHuanqiTargetSession({ store: this.store, sessionId: sid }).kind === 'native') {
+            // ★ 无外部宿主干预器时，对原生内嵌 Harness 会话直接同步完成检查点原地自愈压缩
+            this.__intervening = true;
+            try {
+              const cRes = compactNativeSession({
+                store: this.store,
+                sessionId: sid,
+                reason: 'huanqi-intervene',
+                keepTailFrames: keepTailCfg,
+                force: true,
+              });
+              this.store.append(sid, FRAME.EVENT, {
+                kind: 'huanqi-intervene-result',
+                mode: 'native',
+                stage: cRes && cRes.compacted ? 'native-compacted' : 'native-skip',
+                ok: Boolean(cRes && cRes.ok),
+                ranges: cRes && cRes.compacted ? 1 : 0,
+                summarySeq: cRes && cRes.summarySeq,
+                savedTokens: cRes && cRes.savedTokens,
+                reason: cRes && cRes.compacted ? '内嵌 Harness 换气跨轮自愈压缩完成' : (cRes && cRes.reason),
+                trigger: why,
+              });
+              if (cRes && cRes.compacted) {
+                emit({
+                  kind: 'context_compacted',
+                  sessionId: sid,
+                  step: steps,
+                  savedTokens: cRes.savedTokens,
+                  summarySeq: cRes.summarySeq,
+                  coveredFromSeq: cRes.coveredFromSeq,
+                  coveredToSeq: cRes.coveredToSeq,
+                  compactedFrames: cRes.compactedFrames,
+                  ptr: cRes.ptr,
+                  reason: 'huanqi-intervene',
                 });
-                emit({ kind: 'huanqi-intervene-result', stage: res && res.stage, ok: res && res.ok });
-              } catch {}
-            })
-            .catch((e) => {
-              try { this.store.append(sid, FRAME.ERROR, { message: '换气干预失败：' + String((e && e.message) || e).slice(0, 200) }); } catch {}
-            })
-            .finally(() => { this.__intervening = false; });
+              }
+              emit({
+                kind: 'huanqi-intervene-result',
+                mode: 'native',
+                stage: cRes && cRes.compacted ? 'native-compacted' : 'native-skip',
+                ok: Boolean(cRes && cRes.ok),
+                summarySeq: cRes && cRes.summarySeq,
+                savedTokens: cRes && cRes.savedTokens,
+              });
+            } catch (e) {
+              try { this.store.append(sid, FRAME.ERROR, { message: '换气原生自愈失败：' + String((e && e.message) || e).slice(0, 200) }); } catch {}
+            } finally {
+              this.__intervening = false;
+            }
+          }
         }
       }
 

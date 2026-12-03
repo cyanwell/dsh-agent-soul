@@ -773,7 +773,16 @@ export const MIGRATIONS = Object.freeze([
       'd271f71b2585688e578b67e88575b8127af9529a967542e7b8bedbed3534d8f8',
     ]),
   }),
-  Object.freeze({ version: 12, name: 'echo-sentence-window-vectors', sql: MIGRATION_012_SQL }),
+  Object.freeze({
+    version: 12,
+    name: 'echo-sentence-window-vectors',
+    sql: MIGRATION_012_SQL,
+    // Pre-sanitization equivalent SQL digest (differs only by one redacted actor label in a `--` SQL comment;
+    // DDL for echo_word_windows and its index is byte-for-byte identical).
+    legacyChecksums: Object.freeze([
+      '0402f5b0bddce4363be6f6e1d3d7f45ed52cc1f183e095b53b5b7f269fb9517b',
+    ]),
+  }),
   Object.freeze({ version: 13, name: 'echo-word-content-class', sql: MIGRATION_013_SQL, after: backfillEchoContentClass }),
   Object.freeze({ version: 14, name: 'echo-window-mutation-state', sql: MIGRATION_014_SQL }),
 ]);

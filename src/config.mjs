@@ -378,6 +378,36 @@ export const DEFAULTS = {
   federation: {
     enabled: true,
     maxHops: 3,
+    // 各宿主专属通信工作区与默认承接会话映射（投递找不到会话 ID 时可在指定工作区自动拉起新会话自愈）
+    hostWorkspaces: {
+      antigravity: {
+        workspace: '',
+        projectId: '',
+        defaultSessionId: '',
+        autoHeal: true,
+      },
+      dsh: {
+        workspace: '',
+        workspaceId: '',
+        defaultSessionId: '',
+        autoHeal: true,
+      },
+      native: {
+        workspace: '',
+        defaultSessionId: '',
+        autoHeal: true,
+      },
+    },
+  },
+
+  // ECHO 图记忆 HMM 活跃会话观察与动态推理链投递窗口
+  hmm: {
+    enabled: true,
+    autoDeliverToHosts: false,
+    autoDeliverHosts: ['dsh', 'antigravity'],
+    milestoneDeltaThreshold: 0.22,
+    deliveryDebounceMs: 1200,
+    maxDeliveryHistory: 20,
   },
 
   // 双核互备自愈看护（严格遵守 read-only-proposal；默认不自动拉起，需显式开启）

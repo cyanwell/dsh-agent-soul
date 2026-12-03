@@ -147,7 +147,8 @@ static class Program
         InstallOptions o = new InstallOptions();
         o.Target = target;
         o.NoShortcut = op.ContainsKey("noshortcut");
-        o.StartMenuRoot = op.ContainsKey("startmenuroot") ? Path.GetFullPath(op["startmenuroot"]) : DefaultStartMenu();
+        o.CustomStartMenuRoot = op.ContainsKey("startmenuroot");
+        o.StartMenuRoot = o.CustomStartMenuRoot ? Path.GetFullPath(op["startmenuroot"]) : DefaultStartMenu();
         o.ProviderId = op.ContainsKey("provider") ? op["provider"] : "deepseek-official";
         o.ProviderName = op.ContainsKey("providername") ? op["providername"] : "DeepSeek官方";
         o.Protocol = op.ContainsKey("protocol") ? op["protocol"] : "openai";
@@ -192,13 +193,27 @@ static class Program
     static int Uninstall(string target, Dictionary<string, string> op)
     {
         bool purge = op.ContainsKey("purge");
-        string smRoot = op.ContainsKey("startmenuroot") ? Path.GetFullPath(op["startmenuroot"]) : DefaultStartMenu();
-        string lnk = Path.Combine(Path.Combine(smRoot, PRODUCT), PRODUCT + ".lnk");
+        bool customSm = op.ContainsKey("startmenuroot");
+        string smRoot = customSm ? Path.GetFullPath(op["startmenuroot"]) : DefaultStartMenu();
+        string folder = Path.Combine(smRoot, PRODUCT);
+        string[] smLinks = new string[]
+        {
+            Path.Combine(folder, PRODUCT + ".lnk"),
+            Path.Combine(folder, PRODUCT + " (WebView2 兼容版).lnk"),
+            Path.Combine(folder, PRODUCT + " Native (Rust).lnk")
+        };
         try
         {
-            if (File.Exists(lnk)) { File.Delete(lnk); Console.WriteLine("removed shortcut = " + lnk); }
-            string folder = Path.GetDirectoryName(lnk);
+            for (int i = 0; i < smLinks.Length; i++)
+            {
+                if (File.Exists(smLinks[i])) { File.Delete(smLinks[i]); Console.WriteLine("removed shortcut = " + smLinks[i]); }
+            }
             if (Directory.Exists(folder) && Directory.GetFileSystemEntries(folder).Length == 0) Directory.Delete(folder);
+            if (!customSm)
+            {
+                string desktopLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), PRODUCT + ".lnk");
+                if (File.Exists(desktopLnk)) { File.Delete(desktopLnk); Console.WriteLine("removed desktop-shortcut = " + desktopLnk); }
+            }
         }
         catch (Exception ex) { Console.WriteLine("[warn] shortcut: " + ex.Message); }
 
@@ -484,12 +499,29 @@ static class Program
             if (o.ConfigureLlm) WriteConfig(o);
             WriteIntegrations(o);   // ★ 无条件：静默装也要有「书在哪里」
 
-            // ④ 快捷方式
+            // ④ 快捷方式（主入口优先原生 Rust GPU 桌面端 AgentSoulNative.exe，缺失时自动回退 AgentSoul.exe）
+            string primaryExe = ResolvePrimaryExe(o.Target);
+            string legacyExe = Path.Combine(o.Target, PRODUCT + ".exe");
+            bool hasLegacyFallback = FileNonEmpty(legacyExe) && !string.Equals(Path.GetFullPath(primaryExe), Path.GetFullPath(legacyExe), StringComparison.OrdinalIgnoreCase);
             if (!o.NoShortcut)
             {
-                string lnk = MakeShortcut(o.StartMenuRoot, Path.Combine(o.Target, PRODUCT + ".exe"));
+                string lnk = MakeShortcut(o.StartMenuRoot, primaryExe);
                 Console.WriteLine("shortcut = " + lnk);
                 Console.WriteLine("shortcut-target = " + ReadShortcutTarget(lnk));
+                if (hasLegacyFallback)
+                {
+                    string fallbackLnk = MakeNamedShortcut(Path.Combine(o.StartMenuRoot, PRODUCT), PRODUCT + " (WebView2 兼容版).lnk", legacyExe, "AgentSoul - WebView2 compatibility shell");
+                    Console.WriteLine("shortcut-fallback = " + fallbackLnk);
+                }
+                if (!o.CustomStartMenuRoot)
+                {
+                    string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                    if (!string.IsNullOrEmpty(desktopDir))
+                    {
+                        string dtLnk = MakeNamedShortcut(desktopDir, PRODUCT + ".lnk", primaryExe, "AgentSoul - Native GPU Desktop");
+                        Console.WriteLine("desktop-shortcut = " + dtLnk);
+                    }
+                }
             }
             else Console.WriteLine("shortcut = (skipped: /NoShortcut)");
 
@@ -521,6 +553,7 @@ static class Program
             info.AppendLine("version = " + version);
             info.AppendLine("installed-at = " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             info.AppendLine("install-root = " + o.Target);
+            info.AppendLine("primary-exe = " + primaryExe);
             info.AppendLine("setup-exe = " + SafeExePath());
             info.AppendLine("versions = " + Join(ListVersions(o.Target)));
             info.AppendLine("startmenu-root = " + o.StartMenuRoot);
@@ -539,8 +572,8 @@ static class Program
             info.AppendLine("rollback = edit app" + Path.DirectorySeparatorChar + "current.txt back to an older version, or run:");
             info.AppendLine("           " + SafeExePath() + " /Rollback=<version> /D=" + o.Target);
             WriteAllTextSafe(Path.Combine(o.Target, "install-info.txt"), info.ToString());
-            LogLine(o.Target, "install-done version=" + version + " llm=" + (o.ConfigureLlm ? (NormalizeProtocol(o.Protocol) + " " + o.ProviderId) : "未配置"));
-            Console.WriteLine("done. launch: " + Path.Combine(o.Target, PRODUCT + ".exe"));
+            LogLine(o.Target, "install-done version=" + version + " primary=" + Path.GetFileName(primaryExe) + " llm=" + (o.ConfigureLlm ? (NormalizeProtocol(o.Protocol) + " " + o.ProviderId) : "未配置"));
+            Console.WriteLine("done. launch: " + primaryExe);
         }
         catch (Exception)
         {
@@ -972,12 +1005,38 @@ static class Program
         return list;
     }
 
-    // ── 快捷方式 ────────────────────────────────────────────────────────────
+    // ── 主程序解析与快捷方式 ────────────────────────────────────────────────
+    static bool FileNonEmpty(string path)
+    {
+        try { return !string.IsNullOrEmpty(path) && File.Exists(path) && new FileInfo(path).Length > 0; }
+        catch { return false; }
+    }
+
+    /// 优先返回原生 Rust GPU 主程序 AgentSoulNative.exe；缺失时回退至兼容 WebView2 壳 AgentSoul.exe。
+    public static string ResolvePrimaryExe(string target)
+    {
+        if (string.IsNullOrEmpty(target)) return "AgentSoulNative.exe";
+        string nativeExe = Path.Combine(target, "AgentSoulNative.exe");
+        if (FileNonEmpty(nativeExe)) return nativeExe;
+        return Path.Combine(target, PRODUCT + ".exe");
+    }
+
     static string MakeShortcut(string smRoot, string exePath)
     {
         string folder = Path.Combine(smRoot, PRODUCT);
+        try
+        {
+            string oldNativeLnk = Path.Combine(folder, PRODUCT + " Native (Rust).lnk");
+            if (File.Exists(oldNativeLnk)) File.Delete(oldNativeLnk);
+        }
+        catch { }
+        return MakeNamedShortcut(folder, PRODUCT + ".lnk", exePath, "AgentSoul - soul layer runtime");
+    }
+
+    static string MakeNamedShortcut(string folder, string fileName, string exePath, string description)
+    {
         Directory.CreateDirectory(folder);
-        string lnk = Path.Combine(folder, PRODUCT + ".lnk");
+        string lnk = Path.Combine(folder, fileName);
         string workDir = Path.GetDirectoryName(exePath);
 
         Type t = Type.GetTypeFromProgID("WScript.Shell");
@@ -991,7 +1050,7 @@ static class Program
             sct.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { exePath });
             sct.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
             sct.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { exePath + ",0" });
-            sct.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { "AgentSoul - soul layer runtime" });
+            sct.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { description });
             sct.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, new object[] { });
         }
         finally
@@ -1142,6 +1201,7 @@ class InstallOptions
     public string ExistingSoulRoot = "";
     public string Target = "";
     public string StartMenuRoot = "";
+    public bool CustomStartMenuRoot = false;
     public string ProviderId = "deepseek-official";
     public string ProviderName = "DeepSeek官方";
     public string Protocol = "openai";
@@ -1175,11 +1235,13 @@ class Wizard : Form
     TextBox tbDir;
     TextBox tbProvider, tbProviderName, tbBaseUrl, tbKey, tbModel;
     ComboBox cbProtocol;
-    CheckBox ckShow;
+    CheckBox ckShow, ckLaunch;
     TextBox txtLog;
     ProgressBar bar;
     int step = 1;
     bool installing = false;
+    bool installSucceeded = false;
+    string installedTargetDir = "";
     string lastProtocolDefault = "https://api.deepseek.com";
 
     public Wizard(Dictionary<string, string> op, string target)
@@ -1520,6 +1582,14 @@ class Wizard : Form
         bar.Minimum = 0;
         bar.Maximum = 100;
         p3.Controls.Add(bar);
+
+        ckLaunch = new CheckBox();
+        ckLaunch.Text = "安装完成后立即启动 AgentSoul（优先原生 Rust GPU 桌面端）";
+        ckLaunch.Location = new Point(24, 390);
+        ckLaunch.Size = new Size(520, 24);
+        ckLaunch.Checked = true;
+        ckLaunch.Visible = false;
+        p3.Controls.Add(ckLaunch);
     }
 
     // ── 步骤切换 / 校验 ─────────────────────────────────────────────────────
@@ -1595,7 +1665,28 @@ class Wizard : Form
             StartInstall();
             return;
         }
+        if (installSucceeded && ckLaunch != null && ckLaunch.Checked)
+        {
+            LaunchPrimaryApp(installedTargetDir);
+        }
         Close();
+    }
+
+    void LaunchPrimaryApp(string targetDir)
+    {
+        try
+        {
+            string exe = Program.ResolvePrimaryExe(targetDir);
+            if (!File.Exists(exe)) exe = Path.Combine(targetDir, "AgentSoul.exe");
+            if (File.Exists(exe))
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(exe);
+                psi.WorkingDirectory = targetDir;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+        }
+        catch { }
     }
 
     string ValidatePage2()
@@ -1648,7 +1739,8 @@ class Wizard : Form
 
         InstallOptions o = new InstallOptions();
         o.Target = tbDir.Text.Trim();
-        o.StartMenuRoot = op.ContainsKey("startmenuroot")
+        o.CustomStartMenuRoot = op.ContainsKey("startmenuroot");
+        o.StartMenuRoot = o.CustomStartMenuRoot
             ? Path.GetFullPath(op["startmenuroot"])
             : Environment.GetFolderPath(Environment.SpecialFolder.Programs);
         o.ProviderId = tbProvider.Text.Trim();
@@ -1693,10 +1785,13 @@ class Wizard : Form
         {
             bar.Value = 100;
             lblPage3Head.Text = "安装完成";
-            lblStep.Text = "第 3 步 / 共 3 步 · 完成";
+            lblStep.Text = "第 4 步 / 共 4 步 · 完成";
             AppendLine("");
             AppendLine("──── 结果 ────");
             foreach (string s in Summary(o)) AppendLine(s);
+            installSucceeded = true;
+            installedTargetDir = o.Target;
+            if (ckLaunch != null) ckLaunch.Visible = true;
             btnNext.Text = "完成";
             btnNext.Enabled = true;
             btnBack.Enabled = false;   // 装完了，退回改配置没有意义（要改就重跑向导）
@@ -1730,7 +1825,9 @@ class Wizard : Form
             : Program.NormalizeBaseUrl(o.BaseUrl, o.Protocol)));
         s.Add("模型      " + o.Model);
         s.Add("API Key   已用 Windows DPAPI（CurrentUser）加密保存；config.json 里只有 dpapi:" + o.ProviderId);
-        s.Add("下一步    从开始菜单打开 AgentSoul（或直接运行安装根下的 AgentSoul.exe）");
+        string primaryName = Path.GetFileName(Program.ResolvePrimaryExe(o.Target));
+        s.Add("主程序    " + primaryName + (string.Equals(primaryName, "AgentSoulNative.exe", StringComparison.OrdinalIgnoreCase) ? "（原生 Rust GPU 桌面端；兼容回退：AgentSoul.exe）" : ""));
+        s.Add("下一步    从开始菜单或桌面打开 AgentSoul（或直接运行安装根下的 " + primaryName + "）");
         return s;
     }
 

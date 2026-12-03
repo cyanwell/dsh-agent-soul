@@ -22,6 +22,21 @@ export function handleAurabotApi (req, res, o) {
 
   const routes = (o && o.routes) || new Map()
   const log = (o && o.log) || (() => {})
+  // ★ 支持从 Aurabot 面板直接触发核心 QQ 一键探测/打通路由（/aurabot/api/qq-probe 与 /aurabot/api/qq-connect）
+  if (o && typeof o.qqConnectHandler === 'function' && (p === AURABOT_API_PREFIX + '/qq-probe' || p === AURABOT_API_PREFIX + '/qq-connect')) {
+    const mappedPath = p === AURABOT_API_PREFIX + '/qq-probe' ? '/api/aurabot/qq-probe' : '/api/aurabot/qq-connect'
+    Promise.resolve(o.qqConnectHandler(req, res, mappedPath)).catch((e) => {
+      log('[aurabot] ' + p + ' 抛错: ' + String((e && e.message) || e))
+      if (!res.writableEnded && !res.headersSent) {
+        const body = JSON.stringify({ ok: false, error: String((e && e.message) || e).slice(0, 400), path: p })
+        try {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) })
+          res.end(body)
+        } catch {}
+      }
+    })
+    return true
+  }
   // ★★ 2026-11-12：两种路由都要认。
   //   精确（kind='exact'）：直接按完整路径查。
   //   前缀（kind='prefix'）：host.js 注册了一个 PREFIX 前缀路由，**模块的接口全走它**

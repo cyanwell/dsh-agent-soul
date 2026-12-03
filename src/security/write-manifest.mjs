@@ -345,6 +345,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/federation/send': '跨平台发送协作消息并追加 federation/messages.jsonl',
   'POST /api/federation/reply': '回复跨平台消息并签收原消息',
   'POST /api/federation/ack': '签收联邦消息并落盘状态变更',
+  'POST /api/federation/deliver': '按目标宿主+工作区+会话 ID 真实投递消息（找不到会话时可在指定工作区自愈拉起新会话）',
+  'POST /api/federation/workspaces': '配置跨平台宿主专属通信工作区与默认承接会话映射',
   'POST /api/harness/steer': '向活跃原生会话注入实时 Steer 纠偏指令',
   'POST /api/harness/abort': '优雅中止活跃原生会话并追加中止帧',
   'POST /api/harness/mcp-servers': '动态添加并连接外部 MCP Server',
@@ -359,6 +361,9 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/hmm/observe': '向会话级 HMM 图脉冲推进一轮观测（返回 Top-1 主动推送与推理链）',
   'POST /api/echo/hmm/ack': '确认采纳推送记忆，记入 echo-graph.db gn.calls + 1',
   'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
+  // ★ v1.6.0：Aurabot QQ 一键打通连接与内嵌 Harness 换气检查点压缩写面
+  'POST /api/aurabot/qq-connect': '一键打通 Aurabot QQ / OneBot 连接：原子写 config.json 并热重连入出站通道',
+  'POST /api/harness/compact': '对指定原生 Harness 会话执行换气检查点压缩：只追加写入 summary 与审计事件帧',
 };
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -415,12 +420,14 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/setup/status', '/api/chat/status', '/api/index/status', '/api/resources', '/api/capabilities',
   '/api/harnesses', '/api/sessions/search', '/api/avatars',
   '/api/plugins', '/api/plugins/snapshots', '/api/harness/status',
-  '/api/federation/peers', '/api/federation/topology', '/api/federation/messages', '/api/federation/inbox',
+  '/api/federation/peers', '/api/federation/topology', '/api/federation/messages', '/api/federation/inbox', '/api/federation/workspaces',
   '/api/p/dsh/status', '/api/p/watchdog/status', '/api/p/soul-echo-telemetry/status',
   '/api/dsh-turbo/status',
   // ★ v1.5.0：《墨》SQLite 主动记忆与 ECHO 真检索 / HMM 图脉冲只读面
   '/api/ledger/list', '/api/ledger/stats', '/api/ledger/migration-status', '/api/ledger/trace',
   '/api/echo/search', '/api/echo/graph', '/api/echo/open', '/api/echo/hmm/state',
+  // ★ v1.6.0：Aurabot QQ / OneBot 只读四态探诊（0 写盘，不回显 token）
+  '/api/aurabot/qq-probe',
 ];
 
 /**

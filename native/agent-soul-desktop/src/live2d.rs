@@ -1,7 +1,8 @@
 use crate::config::{discover_assets, AssetManifest};
 use crate::galaxy::GalaxyDimension;
+use crate::models::{AvatarInfo, AvatarsListResponse};
 use crate::theme::palette;
-use egui::epaint::{Mesh, Vertex};
+use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Painter, Pos2, Rect, Sense,
     Shape, Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions, Ui, Vec2,
@@ -9,6 +10,10 @@ use egui::{
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::path::Path;
+
+/// 形象条目类型别名（直接对齐 `models::AvatarInfo`）
+#[allow(dead_code)]
+pub type AvatarEntry = AvatarInfo;
 
 /// Live2D 舞台的 7 大快捷动作态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -406,6 +411,7 @@ pub struct Live2DState {
     show_choreo_bar: bool,
     show_hotspot_hints: bool,
     double_helix_until: f32,
+    speech_shown_at: f32,
     last_focused_dim: Option<GalaxyDimension>,
     focus_shift: f32,
     aura_rgb: [f32; 3],
@@ -413,6 +419,13 @@ pub struct Live2DState {
     particles: Vec<StageParticle>,
     orbiters: Vec<OrbitButterfly>,
     rng_state: u64,
+
+    // 角色形象切换浮窗状态（对齐 /api/avatars，供 main.rs 异步切换形象与重载立绘纹理）
+    pub avatar_picker_open: bool,
+    pub available_avatars: Vec<AvatarInfo>,
+    pub active_avatar_id: String,
+    #[allow(dead_code)]
+    pub pending_select_avatar: Option<String>,
 }
 
 impl Default for Live2DState {
@@ -472,6 +485,7 @@ impl Default for Live2DState {
             show_choreo_bar: true,
             show_hotspot_hints: false,
             double_helix_until: 0.0,
+            speech_shown_at: 0.0,
             last_focused_dim: None,
             focus_shift: 0.0,
             aura_rgb: [base_aura.r() as f32, base_aura.g() as f32, base_aura.b() as f32],
@@ -479,6 +493,11 @@ impl Default for Live2DState {
             particles: Vec::new(),
             orbiters,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+
+            avatar_picker_open: false,
+            available_avatars: Vec::new(),
+            active_avatar_id: "default".to_string(),
+            pending_select_avatar: None,
         }
     }
 }
@@ -487,6 +506,23 @@ impl Live2DState {
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 同步 `/api/avatars` 返回的可用形象列表与当前激活形象 ID。
+    #[allow(dead_code)]
+    pub fn apply_avatars_list(&mut self, resp: &AvatarsListResponse) {
+        if !resp.avatars.is_empty() {
+            self.available_avatars = resp.avatars.clone();
+        }
+        if !resp.active_id.trim().is_empty() {
+            self.active_avatar_id = resp.active_id.clone();
+        }
+    }
+
+    /// 取出用户在形象选择浮窗中选中的待切换形象 ID，供 `main.rs` 触发 `api.select_avatar`。
+    #[allow(dead_code)]
+    pub fn take_pending_avatar_select(&mut self) -> Option<String> {
+        self.pending_select_avatar.take()
     }
 
     fn next_rand(&mut self) -> f32 {
@@ -541,6 +577,7 @@ impl Live2DState {
     pub fn speak(&mut self, text: impl Into<String>, duration_sec: f32) {
         let dur = duration_sec.max(1.2);
         self.talk_until = self.talk_until.max(self.elapsed + dur.min(2.6));
+        self.speech_shown_at = self.elapsed;
         self.speech = Some((text.into(), self.elapsed + dur));
     }
 
@@ -1059,6 +1096,20 @@ impl Live2DTextureBank {
         }
     }
 
+    /// 切换角色形象前清空旧立绘纹理槽（保留星云与工坊背景纹理），准备重载新形象立绘。
+    #[allow(dead_code)]
+    pub fn reset_avatar_textures(&mut self) {
+        self.textures.clear();
+    }
+
+    /// 覆盖写入指定槽位的新形象立绘纹理（供形象切换后实时换装）。
+    #[allow(dead_code)]
+    pub fn replace_http_texture(&mut self, ctx: &egui::Context, key: &'static str, bytes: &[u8]) {
+        if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280) {
+            self.textures.insert(key, tex);
+        }
+    }
+
     pub fn loaded_count(&self) -> usize {
         self.textures.len()
     }
@@ -1175,11 +1226,15 @@ pub fn render_live2d_stage(
 
     // 当 focused_dim 激活时立绘优雅左移，为右侧毛玻璃抽屉腾出宽敞视觉空间
     let shift_x = -rect.width() * 0.135 * state.focus_shift;
-    let stage_center = pos2(rect.center().x + shift_x, rect.center().y - 16.0);
+    let stage_center = pos2(rect.center().x + shift_x, rect.center().y - 20.0);
     let halo_r = rect.width().min(rect.height()) * 0.35;
-    let foot_center = pos2(stage_center.x, rect.bottom() - 82.0);
+    let foot_center = pos2(stage_center.x, rect.bottom() - 96.0);
 
-    // 3. 20 层连续体积极光背光 + 脚底 3D 倾斜月辉星盘阵 + 扩散光波
+    // 2b. 斜向月辉极光体积光束（3 道柔和摇曳）+ 24 颗自下而上浮升微光星萤（位于星云图与立绘之间）
+    draw_volumetric_aurora_beams(&painter, rect, stage_center, anim_t, aura);
+    draw_rising_starfireflies(&painter, rect, stage_center, anim_t, aura);
+
+    // 3. 20 层连续体积极光背光 + 立体 3D 透视月辉星盘法阵 + 扩散光波
     draw_volumetric_lunar_backdrop(
         &painter,
         stage_center,
@@ -1209,7 +1264,7 @@ pub fn render_live2d_stage(
     }
 
     // 5. 36 切片解剖学网格形变立绘 + 300ms 光学交叉淡入淡出 + 轮廓星辉背光
-    let max_h = (rect.height() - 116.0).clamp(240.0, 740.0);
+    let max_h = (rect.height() - 126.0).clamp(240.0, 740.0);
     let blend_ease = smoothstep(0.0, 1.0, state.action_blend);
     let transition_pop = 1.0 + 0.016 * (blend_ease * PI).sin();
 
@@ -1222,7 +1277,7 @@ pub fn render_live2d_stage(
 
         let base_center = pos2(
             stage_center.x + state.body_sway.pos * 4.5 + state.look_x * 6.0,
-            rect.bottom() - 80.0 - h * 0.5,
+            rect.bottom() - 92.0 - h * 0.5,
         );
         let r = Rect::from_center_size(base_center, vec2(w, h));
 
@@ -1351,7 +1406,7 @@ pub fn render_live2d_stage(
     draw_stage_status_card(&painter, rect, state, bank, aura, focused_dim, anim_t);
     draw_speech_bubble(&painter, rect, draw_rect, state, aura);
 
-    // 8. 交互控件区（全自绘高定暗玻璃胶囊，绝不用丑陋默认按钮，点击优先于背景响应）
+    // 8. 交互控件区（全自绘高定暗玻璃胶囊，零默认按钮，全量丝滑悬停微光过渡）
     let mut triggered_action: Option<Live2DAction> = None;
     let mut ui_consumed_click = false;
 
@@ -1381,8 +1436,13 @@ pub fn render_live2d_stage(
         triggered_action = choreo_action;
     }
 
+    // 8b+. 左下角「剧情连招」旁「切换形象」暗玻璃按钮与半透明毛玻璃形象选择浮窗
+    if render_avatar_picker_dock(ui, &painter, rect, stage_center, state, anim_t) {
+        ui_consumed_click = true;
+    }
+
     // 8c. 右下角「热点指引」暗玻璃开关按钮
-    if render_hotspot_toggle(ui, &painter, rect, bar_rect, state) {
+    if render_hotspot_toggle(ui, &painter, rect, bar_rect, state, anim_t) {
         ui_consumed_click = true;
     }
 
@@ -1578,7 +1638,140 @@ fn draw_deformed_grid_texture(painter: &Painter, tex_id: TextureId, grid: &Defor
     painter.add(Shape::mesh(mesh));
 }
 
-// ── 体积背光、3D 月辉星盘法阵、双螺旋晶蝶阵 ──────────────────────────────────────
+// ── 体积背光、斜向月辉极光体积光束、浮升星萤、3D 月辉星盘法阵、双螺旋晶蝶阵 ─────────
+
+/// 3 道极柔和（alpha 10~22）斜向月辉极光体积光束（位于星云图与立绘之间，随时间与光谱色缓慢摇曳呼吸）。
+fn draw_volumetric_aurora_beams(
+    painter: &Painter,
+    rect: Rect,
+    stage_center: Pos2,
+    t: f32,
+    aura: Color32,
+) {
+    let moon_white = Color32::from_rgb(0xEE, 0xF5, 0xFF);
+    let specs: [(f32, f32, f32, f32, f32, Color32); 3] = [
+        (
+            -0.18,
+            0.26,
+            0.095,
+            0.34,
+            19.0,
+            lerp_color(moon_white, aura, 0.55),
+        ),
+        (
+            -0.02,
+            0.31,
+            0.125,
+            -0.27,
+            16.0,
+            lerp_color(aura, palette::ICE_BLUE, 0.45),
+        ),
+        (
+            0.13,
+            0.23,
+            0.085,
+            0.22,
+            13.0,
+            lerp_color(aura, palette::VIOLET, 0.52),
+        ),
+    ];
+
+    let w = rect.width().max(320.0);
+    let y0 = rect.top() - 18.0;
+    let y1 = rect.bottom() - 48.0;
+    let span_y = (y1 - y0).max(120.0);
+    let rows = 5usize;
+
+    for (idx, (x_off_frac, slant, half_w_frac, speed, peak_alpha, col)) in specs.into_iter().enumerate() {
+        let fi = idx as f32;
+        let sway = (t * speed + fi * 1.9).sin() * (w * 0.024);
+        let breathe = 0.72 + 0.28 * ((t * (0.55 + fi * 0.16) + fi * 1.3).sin() * 0.5 + 0.5);
+        let alpha_peak = (peak_alpha * breathe).clamp(10.0, 22.0);
+
+        let top_x = stage_center.x + x_off_frac * w + sway;
+        let base_hw = (w * half_w_frac).clamp(44.0, 175.0);
+
+        // 5 行 × 3 列（左羽化透明 / 中轴体积光峰值 / 右羽化透明）平滑体积光柱 Mesh
+        let mut mesh = Mesh::default();
+        mesh.vertices.reserve((rows + 1) * 3);
+        for r in 0..=rows {
+            let v = r as f32 / rows as f32;
+            let py = y0 + v * span_y;
+            let cx = top_x + v * span_y * slant + (t * 0.45 + v * 2.1 + fi).sin() * 6.0;
+            let hw = base_hw * (0.68 + v * 0.72);
+            // 纵向软包络：顶部淡入 -> 中上段最柔亮 -> 底部自然消散
+            let v_env = smoothstep(0.0, 0.24, v) * (1.0 - smoothstep(0.58, 1.0, v));
+            let row_a = (alpha_peak * v_env).round().clamp(0.0, 22.0) as u8;
+            let c_mid = with_alpha(col, row_a);
+            let c_edge = Color32::TRANSPARENT;
+
+            mesh.vertices.push(Vertex { pos: pos2(cx - hw, py), uv: WHITE_UV, color: c_edge });
+            mesh.vertices.push(Vertex { pos: pos2(cx, py), uv: WHITE_UV, color: c_mid });
+            mesh.vertices.push(Vertex { pos: pos2(cx + hw, py), uv: WHITE_UV, color: c_edge });
+        }
+        for r in 0..rows {
+            let r0 = (r * 3) as u32;
+            let r1 = ((r + 1) * 3) as u32;
+            mesh.add_triangle(r0, r0 + 1, r1 + 1);
+            mesh.add_triangle(r0, r1 + 1, r1);
+            mesh.add_triangle(r0 + 1, r0 + 2, r1 + 2);
+            mesh.add_triangle(r0 + 1, r1 + 2, r1 + 1);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// 24 颗自下而上缓慢浮升的微光星萤光粒（营造灵境梦幻立体景深）。
+fn draw_rising_starfireflies(
+    painter: &Painter,
+    rect: Rect,
+    stage_center: Pos2,
+    t: f32,
+    aura: Color32,
+) {
+    let spread_x = (rect.width() * 0.46).clamp(180.0, 560.0);
+    let rise_h = (rect.height() - 96.0).max(180.0);
+    let start_y = rect.bottom() - 62.0;
+
+    for i in 0..24 {
+        let fi = i as f32;
+        let speed = 0.036 + (i % 6) as f32 * 0.0085;
+        let phase_u = (fi * 0.618_034 + t * speed).fract();
+        let lane = ((fi * 0.754_877_6).fract() * 2.0 - 1.0) * spread_x;
+        let sway = (t * (0.75 + (i % 5) as f32 * 0.18) + fi * 1.9).sin() * (14.0 + (i % 4) as f32 * 6.0);
+        let px = (stage_center.x + lane + sway).clamp(rect.left() + 18.0, rect.right() - 18.0);
+        let py = start_y - phase_u * rise_h;
+
+        let life_env = (phase_u * PI).sin().powf(0.85);
+        let shimmer = 0.52 + 0.48 * ((t * (2.2 + (i % 5) as f32 * 0.45) + fi * 2.3).sin() * 0.5 + 0.5);
+        let intensity = life_env * shimmer;
+        if intensity < 0.04 {
+            continue;
+        }
+
+        let base_col = match i % 4 {
+            0 => lerp_color(aura, palette::STARLIGHT, 0.35),
+            1 => palette::ICE_BLUE,
+            2 => palette::NEON_CYAN,
+            _ => palette::VIOLET,
+        };
+        let core_r = 1.25 + (i % 3) as f32 * 0.55;
+        let halo_r = core_r * 3.8;
+        let halo_a = (intensity * 46.0) as u8;
+        let mid_a = (intensity * 135.0) as u8;
+        let core_a = (intensity * 220.0) as u8;
+
+        let p = pos2(px, py);
+        // 亮萤附带柔和向上飘逸微光尾
+        if i % 4 == 0 {
+            let tail_p = pos2(px - sway * 0.06, py + 11.0 + core_r * 3.0);
+            painter.line_segment([p, tail_p], mk_stroke(1.0, with_alpha(base_col, halo_a)));
+        }
+        painter.circle_filled(p, halo_r, with_alpha(base_col, halo_a));
+        painter.circle_filled(p, core_r * 1.65, with_alpha(base_col, mid_a));
+        painter.circle_filled(p, core_r, Color32::from_rgba_unmultiplied(244, 250, 255, core_a));
+    }
+}
 
 fn draw_volumetric_lunar_backdrop(
     painter: &Painter,
@@ -1637,41 +1830,145 @@ fn draw_volumetric_lunar_backdrop(
         painter.circle_stroke(c, rr, mk_stroke(1.8 * (1.0 - p * 0.5), with_alpha(ring.color, a)));
     }
 
-    // 4. 脚底倾斜 3D 透视月辉星盘阵
-    let disk_rx = radius * 0.86;
-    let disk_ry = disk_rx * 0.24;
-    for k in (0..6).rev() {
-        let kt = k as f32 / 5.0;
-        let rx = disk_rx * (0.45 + kt * 0.65);
-        let ry = disk_ry * (0.45 + kt * 0.65);
-        let a = ((1.0 - kt).powf(2.0) * 24.0) as u8;
-        draw_ellipse_filled_approx(painter, foot_c, rx, ry, with_alpha(aura, a));
+    // 4. 立体月辉星盘法阵（柔和边缘辉光 + 双层逆向刻线 + 内接星纹 + 透视深度星轨节点）
+    let disk_rx = radius * 0.90;
+    let disk_ry = disk_rx * 0.245;
+
+    // 4a. 8 层平滑边缘体积辉光底晕
+    for k in (0..8).rev() {
+        let kt = k as f32 / 7.0;
+        let rx = disk_rx * (0.36 + kt * 0.78);
+        let ry = disk_ry * (0.36 + kt * 0.78);
+        let col = if kt < 0.45 {
+            lerp_color(moon_white, aura, kt / 0.45)
+        } else {
+            lerp_color(aura, palette::VIOLET, (kt - 0.45) / 0.55)
+        };
+        let a = ((1.0 - kt).powf(2.1) * 26.0) as u8;
+        if a > 0 {
+            draw_ellipse_filled_approx(painter, foot_c, rx, ry, with_alpha(col, a));
+        }
     }
+
+    // 外缘柔光扩散圈（双层宽细叠合，形成边缘辉光）
+    draw_ellipse_stroke(
+        painter,
+        foot_c,
+        disk_rx * 1.04,
+        disk_ry * 1.04,
+        mk_stroke(4.8, with_alpha(aura, 24)),
+        64,
+    );
     draw_ellipse_stroke(
         painter,
         foot_c,
         disk_rx,
         disk_ry,
-        mk_stroke(1.2, with_alpha(aura, 115)),
+        mk_stroke(1.3, with_alpha(lerp_color(aura, moon_white, 0.25), 145)),
+        64,
+    );
+    draw_ellipse_stroke(
+        painter,
+        foot_c,
+        disk_rx * 0.87,
+        disk_ry * 0.87,
+        mk_stroke(0.85, with_alpha(aura, 74)),
         56,
     );
     draw_ellipse_stroke(
         painter,
         foot_c,
-        disk_rx * 0.74,
-        disk_ry * 0.74,
-        mk_stroke(0.9, with_alpha(palette::VIOLET, 95)),
-        44,
+        disk_rx * 0.68,
+        disk_ry * 0.68,
+        mk_stroke(1.0, with_alpha(palette::VIOLET, 108)),
+        48,
     );
-    // 法阵 12 刻度脉冲星点
-    for i in 0..12 {
-        let a = (i as f32 / 12.0) * TAU - t * 0.35;
-        let p0 = pos2(foot_c.x + a.cos() * disk_rx * 0.76, foot_c.y + a.sin() * disk_ry * 0.76);
-        let p1 = pos2(foot_c.x + a.cos() * disk_rx * 0.98, foot_c.y + a.sin() * disk_ry * 0.98);
-        painter.line_segment([p0, p1], mk_stroke(1.0, with_alpha(aura, 110)));
-        if i % 2 == 0 {
-            draw_vector_four_star(painter, p1, 3.6, with_alpha(moon_white, 195));
+    draw_ellipse_stroke(
+        painter,
+        foot_c,
+        disk_rx * 0.44,
+        disk_ry * 0.44,
+        mk_stroke(0.8, with_alpha(aura, 64)),
+        36,
+    );
+
+    // 4b. 内接慢旋双三角透视星盘法纹（极淡几何线，高级不抢镜）
+    let hex_rot = t * 0.14;
+    for tri in 0..2 {
+        let mut pts = Vec::with_capacity(4);
+        let base = hex_rot + tri as f32 * (PI / 3.0);
+        for v in 0..=3 {
+            let a = base + (v % 3) as f32 * (TAU / 3.0);
+            pts.push(pos2(
+                foot_c.x + a.cos() * disk_rx * 0.68,
+                foot_c.y + a.sin() * disk_ry * 0.68,
+            ));
         }
+        let col = if tri == 0 {
+            with_alpha(aura, 48)
+        } else {
+            with_alpha(palette::VIOLET, 44)
+        };
+        painter.add(Shape::line(pts, mk_stroke(0.85, col)));
+    }
+
+    // 4c. 外层顺时针 36 道精密刻度 + 12 道长刻度
+    let cw = t * 0.24;
+    for i in 0..36 {
+        let a = (i as f32 / 36.0) * TAU + cw;
+        let major = i % 3 == 0;
+        let depth_vis = 0.58 + 0.42 * (a.sin() * 0.5 + 0.5);
+        let inner_k = if major { 0.86 } else { 0.92 };
+        let p0 = pos2(foot_c.x + a.cos() * disk_rx * inner_k, foot_c.y + a.sin() * disk_ry * inner_k);
+        let p1 = pos2(foot_c.x + a.cos() * disk_rx * 1.00, foot_c.y + a.sin() * disk_ry * 1.00);
+        let col = if major {
+            with_alpha(lerp_color(aura, moon_white, 0.35), (145.0 * depth_vis) as u8)
+        } else {
+            with_alpha(aura, (72.0 * depth_vis) as u8)
+        };
+        painter.line_segment([p0, p1], mk_stroke(if major { 1.1 } else { 0.75 }, col));
+    }
+
+    // 4d. 中层逆时针旋转星轨弧段（12 段精细虚弧）+ 逆向内圈短刻度
+    let ccw = -t * 0.34;
+    for i in 0..12 {
+        let a0 = (i as f32 / 12.0) * TAU + ccw;
+        let a1 = a0 + 0.29;
+        let mut arc = Vec::with_capacity(7);
+        for s in 0..=6 {
+            let th = a0 + (a1 - a0) * (s as f32 / 6.0);
+            arc.push(pos2(
+                foot_c.x + th.cos() * disk_rx * 0.78,
+                foot_c.y + th.sin() * disk_ry * 0.78,
+            ));
+        }
+        let col = if i % 2 == 0 {
+            with_alpha(palette::VIOLET, 128)
+        } else {
+            with_alpha(aura, 112)
+        };
+        painter.add(Shape::line(arc, mk_stroke(1.15, col)));
+
+        // 内核 12 道逆向微刻度
+        let p0 = pos2(foot_c.x + a0.cos() * disk_rx * 0.44, foot_c.y + a0.sin() * disk_ry * 0.44);
+        let p1 = pos2(foot_c.x + a0.cos() * disk_rx * 0.54, foot_c.y + a0.sin() * disk_ry * 0.54);
+        painter.line_segment([p0, p1], mk_stroke(0.85, with_alpha(moon_white, 78)));
+    }
+
+    // 4e. 细密星轨发光节点（外环 6 颗顺行 + 中环 4 颗逆行，随 3D 透视深度调节亮度与尺寸）
+    for i in 0..6 {
+        let a = (i as f32 / 6.0) * TAU + cw * 1.15;
+        let persp = 0.72 + 0.44 * (a.sin() * 0.5 + 0.5);
+        let p = pos2(foot_c.x + a.cos() * disk_rx * 1.00, foot_c.y + a.sin() * disk_ry * 1.00);
+        painter.circle_filled(p, 6.2 * persp, with_alpha(aura, (54.0 * persp) as u8));
+        draw_vector_four_star(painter, p, 3.8 * persp, with_alpha(moon_white, (215.0 * persp).min(245.0) as u8));
+    }
+    for i in 0..4 {
+        let a = (i as f32 / 4.0) * TAU + ccw * 1.45 + 0.4;
+        let persp = 0.70 + 0.45 * (a.sin() * 0.5 + 0.5);
+        let p = pos2(foot_c.x + a.cos() * disk_rx * 0.68, foot_c.y + a.sin() * disk_ry * 0.68);
+        painter.circle_filled(p, 5.2 * persp, with_alpha(palette::VIOLET, (66.0 * persp) as u8));
+        painter.circle_filled(p, 2.0 * persp, with_alpha(moon_white, (220.0 * persp).min(245.0) as u8));
     }
 }
 
@@ -1886,37 +2183,81 @@ fn draw_speech_bubble(
     state: &Live2DState,
     aura: Color32,
 ) {
-    let Some((text, _)) = &state.speech else {
+    let Some((text, expire_at)) = &state.speech else {
         return;
     };
-    let bubble_w = (text.chars().count() as f32 * 13.0 + 38.0).clamp(188.0, 410.0);
-    let target_x = (draw_rect.right() - 12.0).clamp(
-        rect.left() + bubble_w * 0.5 + 16.0,
-        (rect.right() - bubble_w * 0.5 - 18.0).max(rect.left() + bubble_w * 0.5 + 16.0),
+    // 细腻进入 / 退出过渡（0.24s 缓动淡入+微上浮，临近结束 0.35s 缓动淡出）
+    let age = (state.elapsed - state.speech_shown_at).max(0.0);
+    let enter_raw = if state.speech_shown_at <= 0.001 && state.elapsed > 0.24 {
+        1.0
+    } else {
+        (age / 0.24).clamp(0.0, 1.0)
+    };
+    let enter = 1.0 - (1.0 - enter_raw).powi(3);
+    let remain = (*expire_at - state.elapsed).max(0.0);
+    let exit = (remain / 0.35).clamp(0.0, 1.0);
+    let vis = (enter * exit).clamp(0.0, 1.0);
+    if vis <= 0.02 {
+        return;
+    }
+
+    let drawer_guard = 344.0 * state.focus_shift;
+    let right_limit = (rect.right() - 18.0 - drawer_guard).max(rect.left() + 260.0);
+    let max_w = (right_limit - rect.left() - 32.0).clamp(188.0, 420.0);
+    let est_w: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 7.0 } else { 12.6 })
+        .sum();
+    let bubble_w = (est_w + 42.0).clamp(188.0, max_w);
+    let max_chars = ((bubble_w - 38.0) / 12.4).floor().max(12.0) as usize;
+    let display_txt = truncate_l2d_label(text, max_chars);
+
+    let min_cx = rect.left() + bubble_w * 0.5 + 16.0;
+    let max_cx = (right_limit - bubble_w * 0.5).max(min_cx);
+    let target_x = (draw_rect.right() - 10.0).clamp(min_cx, max_cx);
+    let lift_y = (1.0 - enter) * 9.0;
+    let target_y = (draw_rect.top() + 56.0).max(rect.top() + 86.0) + lift_y;
+    let bubble_rect = Rect::from_center_size(pos2(target_x, target_y), vec2(bubble_w, 44.0));
+
+    let bg_a = (230.0 * vis).round() as u8;
+    draw_aurora_glass_card(painter, bubble_rect, aura, bg_a);
+
+    // 底部柔和极光描边（双层溢光细线，突出台词气泡悬浮精致感）
+    let bot_y = bubble_rect.bottom() - 1.0;
+    let bot_inset = (bubble_rect.width() * 0.12).clamp(14.0, 36.0);
+    painter.line_segment(
+        [pos2(bubble_rect.left() + bot_inset, bot_y), pos2(bubble_rect.right() - bot_inset, bot_y)],
+        mk_stroke(3.2, with_alpha(aura, (52.0 * vis) as u8)),
     );
-    let target_y = (draw_rect.top() + 52.0).max(rect.top() + 50.0);
-    let bubble_rect = Rect::from_center_size(pos2(target_x, target_y), vec2(bubble_w, 42.0));
-
-    draw_aurora_glass_card(painter, bubble_rect, aura, 228);
-
-    // 左侧极光竖装饰条
     painter.line_segment(
         [
-            pos2(bubble_rect.left() + 10.0, bubble_rect.top() + 11.0),
-            pos2(bubble_rect.left() + 10.0, bubble_rect.bottom() - 11.0),
+            pos2(bubble_rect.left() + bot_inset + 6.0, bot_y),
+            pos2(bubble_rect.right() - bot_inset - 6.0, bot_y),
         ],
-        mk_stroke(2.2, aura),
+        mk_stroke(1.25, with_alpha(lerp_color(aura, palette::STARLIGHT, 0.35), (190.0 * vis) as u8)),
     );
+
+    // 左侧极光竖装饰光柱（带微外晕）
+    let bar_x = bubble_rect.left() + 11.0;
+    painter.line_segment(
+        [pos2(bar_x, bubble_rect.top() + 11.0), pos2(bar_x, bubble_rect.bottom() - 11.0)],
+        mk_stroke(4.8, with_alpha(aura, (44.0 * vis) as u8)),
+    );
+    painter.line_segment(
+        [pos2(bar_x, bubble_rect.top() + 11.0), pos2(bar_x, bubble_rect.bottom() - 11.0)],
+        mk_stroke(2.2, with_alpha(aura, (235.0 * vis) as u8)),
+    );
+
     painter.text(
-        pos2(bubble_rect.left() + 20.0, bubble_rect.center().y),
+        pos2(bubble_rect.left() + 22.0, bubble_rect.center().y),
         Align2::LEFT_CENTER,
-        text,
+        display_txt,
         FontId::proportional(12.2),
-        palette::TEXT_PRIMARY,
+        with_alpha(palette::STARLIGHT, (245.0 * vis) as u8),
     );
 }
 
-/// 底部 7 态动作暗玻璃胶囊条（全自绘矢量交互，零默认灰白按钮）。
+/// 底部 7 态动作暗玻璃胶囊条（全自绘矢量交互，丝滑悬停微光过渡，与 Soul 六层 Dock 零重叠）。
 fn render_bottom_action_bar(
     ui: &mut Ui,
     painter: &Painter,
@@ -1926,19 +2267,21 @@ fn render_bottom_action_bar(
     aura: Color32,
 ) -> (Rect, Option<Live2DAction>, bool) {
     let count = Live2DAction::ALL.len();
-    let bar_w = 560.0_f32.min(rect.width() - 32.0);
-    let cx = anchor_x.clamp(
-        rect.left() + bar_w * 0.5 + 16.0,
-        (rect.right() - bar_w * 0.5 - 16.0).max(rect.left() + bar_w * 0.5 + 16.0),
-    );
-    let bar_rect = Rect::from_center_size(pos2(cx, rect.bottom() - 32.0), vec2(bar_w, 44.0));
+    let max_bar_w = if rect.width() >= 1600.0 { 596.0_f32 } else { 548.0_f32 };
+    let bar_w = max_bar_w.min((rect.width() - 36.0).max(340.0));
+    let right_guard = 126.0_f32;
+    let min_cx = rect.left() + bar_w * 0.5 + 16.0;
+    let max_cx = (rect.right() - bar_w * 0.5 - right_guard).max(min_cx);
+    let cx = anchor_x.clamp(min_cx, max_cx);
+    // 稳居 [bottom - 52, bottom - 10]，与上方 bottom - 64 的六层 Dock 保留 12px 呼吸空隙
+    let bar_rect = Rect::from_center_size(pos2(cx, rect.bottom() - 31.0), vec2(bar_w, 42.0));
 
-    draw_aurora_glass_pill(painter, bar_rect, aura, 224);
+    draw_aurora_glass_pill(painter, bar_rect, aura, 228);
 
-    let pad_x = 10.0;
+    let pad_x = 9.0;
     let gap = 6.0;
-    let btn_w = ((bar_w - pad_x * 2.0 - gap * (count - 1) as f32) / count as f32).max(46.0);
-    let btn_h = 30.0;
+    let btn_w = ((bar_w - pad_x * 2.0 - gap * (count - 1) as f32) / count as f32).max(44.0);
+    let btn_h = 28.0;
     let y0 = bar_rect.center().y - btn_h * 0.5;
 
     let mut chosen = None;
@@ -1949,50 +2292,78 @@ fn render_bottom_action_bar(
         let br = Rect::from_min_size(pos2(x0, y0), vec2(btn_w, btn_h));
         let resp = ui.interact(br, ui.id().with(("l2d_act", i)), Sense::click());
         let selected = state.action == *act;
-        let hovered = resp.hovered();
         let col = act.aura_color();
 
-        if hovered {
+        if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let fill = if selected {
-            with_alpha(col, 48)
-        } else if hovered {
-            with_alpha(col, 24)
-        } else {
-            Color32::from_rgba_unmultiplied(16, 23, 38, 120)
-        };
-        let border = if selected {
-            mk_stroke(1.2, with_alpha(col, 210))
-        } else if hovered {
-            mk_stroke(1.0, with_alpha(col, 130))
-        } else {
-            mk_stroke(0.8, Color32::from_rgba_unmultiplied(148, 179, 255, 36))
-        };
+        let hov = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("l2d_act_hov"), resp.hovered(), 0.14);
+        let sel = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("l2d_act_sel"), selected, 0.18);
+        let emphasis = sel.max(hov * 0.72);
 
-        painter.rect_filled(br, CornerRadius::same(15), fill);
-        painter.rect_stroke(br, CornerRadius::same(15), border, StrokeKind::Inside);
-
-        if selected {
-            painter.line_segment(
-                [pos2(br.left() + 12.0, br.top() + 1.0), pos2(br.right() - 12.0, br.top() + 1.0)],
-                mk_stroke(1.4, col),
+        // 悬停/选中柔和外微光
+        if emphasis > 0.04 {
+            painter.rect_filled(
+                br.expand(1.5),
+                CornerRadius::same(15),
+                with_alpha(col, (34.0 * emphasis) as u8),
             );
         }
 
+        let fill_col = lerp_color(
+            Color32::from_rgb(0x10, 0x17, 0x26),
+            col,
+            0.05 + 0.14 * hov + 0.18 * sel,
+        );
+        let fill_a = (128.0 + 70.0 * hov + 96.0 * sel).clamp(128.0, 236.0) as u8;
+        let border_col = lerp_color(
+            Color32::from_rgb(0x3B, 0x4E, 0x72),
+            col,
+            (0.20 + 0.55 * hov + 0.80 * sel).clamp(0.0, 1.0),
+        );
+        let border_a = (62.0 + 92.0 * hov + 148.0 * sel).clamp(62.0, 224.0) as u8;
+        let border_w = 0.85 + 0.20 * hov + 0.35 * sel;
+
+        painter.rect_filled(br, CornerRadius::same(14), with_alpha(fill_col, fill_a));
+        painter.rect_stroke(
+            br,
+            CornerRadius::same(14),
+            mk_stroke(border_w, with_alpha(border_col, border_a)),
+            StrokeKind::Inside,
+        );
+
+        // 顶部柔和极光微折射丝 & 底部选中短流光条
+        if emphasis > 0.05 {
+            painter.line_segment(
+                [pos2(br.left() + 11.0, br.top() + 1.0), pos2(br.right() - 11.0, br.top() + 1.0)],
+                mk_stroke(1.15, with_alpha(lerp_color(palette::STARLIGHT, col, 0.4), (150.0 * emphasis) as u8)),
+            );
+        }
+        if sel > 0.04 {
+            let glow_w = (br.width() * 0.44 * sel).max(10.0 * sel);
+            let glow_bar = Rect::from_center_size(
+                pos2(br.center().x, br.bottom() - 2.0),
+                vec2(glow_w, 2.0),
+            );
+            painter.rect_filled(glow_bar, CornerRadius::same(2), with_alpha(col, (225.0 * sel) as u8));
+        }
+
+        let txt_col = if sel > 0.5 {
+            palette::STARLIGHT
+        } else {
+            lerp_color(palette::TEXT_SECONDARY, lerp_color(col, palette::STARLIGHT, 0.45), hov)
+        };
         painter.text(
             br.center(),
             Align2::CENTER_CENTER,
             act.label_zh(),
             FontId::proportional(11.6),
-            if selected {
-                palette::TEXT_PRIMARY
-            } else if hovered {
-                col
-            } else {
-                palette::TEXT_SECONDARY
-            },
+            txt_col,
         );
 
         if resp.clicked() {
@@ -2004,7 +2375,7 @@ fn render_bottom_action_bar(
     (bar_rect, chosen, any_clicked)
 }
 
-/// 左下角「剧情连招」矢量按钮与 5 套多阶段编舞胶囊组。
+/// 左下角「剧情连招」矢量按钮与 5 套多阶段编舞胶囊组（全丝滑悬停微光过渡）。
 fn render_choreography_dock(
     ui: &mut Ui,
     painter: &Painter,
@@ -2016,7 +2387,7 @@ fn render_choreography_dock(
     let mut consumed = false;
     let mut triggered_action = None;
 
-    // 主切换胶囊：「剧情连招」+ 手绘播放三角图标
+    // 主切换胶囊：「剧情连招」+ 手绘播放三角图标（稳居左下安全区 x=[16, 126]，与六层 Dock 零重叠）
     let toggle_r = Rect::from_min_size(pos2(rect.left() + 16.0, rect.bottom() - 104.0), vec2(110.0, 30.0));
     let toggle_resp = ui.interact(toggle_r, ui.id().with("l2d_choreo_toggle"), Sense::click());
     let active_choreo = state.active_choreography();
@@ -2027,38 +2398,53 @@ fn render_choreography_dock(
     if toggle_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+
+    let toggle_hov = ui
+        .ctx()
+        .animate_bool_with_time(toggle_resp.id.with("l2d_ch_tog_hov"), toggle_resp.hovered(), 0.14);
+    let toggle_open = ui
+        .ctx()
+        .animate_bool_with_time(toggle_resp.id.with("l2d_ch_tog_open"), state.show_choreo_bar, 0.14);
+    let toggle_glow = toggle_hov.max(toggle_open * 0.8);
+
+    if toggle_glow > 0.04 {
+        painter.rect_filled(
+            toggle_r.expand(2.0),
+            CornerRadius::same(16),
+            with_alpha(accent, (32.0 * toggle_glow) as u8),
+        );
+    }
     draw_aurora_glass_pill(
         painter,
         toggle_r,
         accent,
-        if toggle_resp.hovered() || state.show_choreo_bar {
-            234
-        } else {
-            205
-        },
+        (206.0 + 30.0 * toggle_glow) as u8,
     );
     draw_vector_play_icon(
         painter,
         pos2(toggle_r.left() + 18.0, toggle_r.center().y),
         5.0,
-        accent,
+        lerp_color(accent, palette::STARLIGHT, 0.25 * toggle_hov),
     );
     painter.text(
         pos2(toggle_r.left() + 30.0, toggle_r.center().y),
         Align2::LEFT_CENTER,
         "剧情连招",
         FontId::proportional(11.5),
-        palette::TEXT_PRIMARY,
+        lerp_color(palette::TEXT_PRIMARY, palette::STARLIGHT, toggle_glow),
     );
     if toggle_resp.clicked() {
         state.show_choreo_bar = !state.show_choreo_bar;
+        if state.show_choreo_bar {
+            state.avatar_picker_open = false;
+        }
         consumed = true;
     }
 
     // 展开的 5 套编舞垂直胶囊列表（紧贴在按钮上方）
     if state.show_choreo_bar {
-        let item_w = 132.0;
-        let item_h = 27.0;
+        let item_w = 136.0;
+        let item_h = 28.0;
         let gap = 6.0;
         for (i, cid) in ChoreographyId::ALL.iter().rev().enumerate() {
             let y = toggle_r.top() - 8.0 - (i as f32 + 1.0) * item_h - i as f32 * gap;
@@ -2074,55 +2460,68 @@ fn render_choreography_dock(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
 
-            painter.rect_filled(
-                ir,
-                CornerRadius::same(13),
-                if is_playing {
-                    with_alpha(col, 44)
-                } else if resp.hovered() {
-                    Color32::from_rgba_unmultiplied(18, 26, 44, 224)
-                } else {
-                    Color32::from_rgba_unmultiplied(11, 16, 28, 202)
-                },
+            let hov = ui
+                .ctx()
+                .animate_bool_with_time(resp.id.with("l2d_ch_item_hov"), resp.hovered(), 0.14);
+            let play_anim = ui
+                .ctx()
+                .animate_bool_with_time(resp.id.with("l2d_ch_item_play"), is_playing, 0.16);
+            let glow = play_anim.max(hov * 0.78);
+
+            if glow > 0.04 {
+                painter.rect_filled(
+                    ir.expand(1.5),
+                    CornerRadius::same(15),
+                    with_alpha(col, (28.0 * glow) as u8),
+                );
+            }
+            let fill_c = lerp_color(
+                Color32::from_rgb(0x0B, 0x10, 0x1C),
+                col,
+                0.04 + 0.11 * hov + 0.16 * play_anim,
             );
+            let fill_a = (204.0 + 24.0 * hov + 26.0 * play_anim).min(238.0) as u8;
+            let bd_a = (84.0 + 92.0 * hov + 130.0 * play_anim).min(226.0) as u8;
+
+            painter.rect_filled(ir, CornerRadius::same(14), with_alpha(fill_c, fill_a));
             painter.rect_stroke(
                 ir,
-                CornerRadius::same(13),
-                mk_stroke(
-                    if is_playing { 1.2 } else { 0.85 },
-                    with_alpha(col, if is_playing { 215 } else if resp.hovered() { 155 } else { 78 }),
-                ),
+                CornerRadius::same(14),
+                mk_stroke(0.85 + 0.35 * glow, with_alpha(col, bd_a)),
                 StrokeKind::Inside,
             );
+            if glow > 0.05 {
+                painter.line_segment(
+                    [pos2(ir.left() + 12.0, ir.top() + 1.0), pos2(ir.right() - 12.0, ir.top() + 1.0)],
+                    mk_stroke(1.0, with_alpha(lerp_color(palette::STARLIGHT, col, 0.45), (120.0 * glow) as u8)),
+                );
+            }
 
             // 播放进度流光底线
             if let Some((_, _, _, prog)) = active_choreo.filter(|(id, _, _, _)| id == cid) {
                 let pw = (ir.width() - 20.0) * prog;
                 painter.line_segment(
                     [pos2(ir.left() + 10.0, ir.bottom() - 2.0), pos2(ir.left() + 10.0 + pw, ir.bottom() - 2.0)],
-                    mk_stroke(1.8, col),
+                    mk_stroke(2.0, col),
                 );
             }
 
             // 左侧小星芒或呼吸点
-            let dot_p = pos2(ir.left() + 14.0, ir.center().y);
+            let dot_p = pos2(ir.left() + 15.0, ir.center().y);
             if is_playing {
                 let pulse = 0.65 + 0.35 * (t * 5.0).sin().abs();
                 draw_vector_four_star(painter, dot_p, 4.4 * pulse, col);
             } else {
-                painter.circle_filled(dot_p, 2.4, with_alpha(col, 195));
+                painter.circle_filled(dot_p, 4.2, with_alpha(col, (48.0 * hov) as u8));
+                painter.circle_filled(dot_p, 2.4 + 0.5 * hov, with_alpha(col, (195.0 + 50.0 * hov) as u8));
             }
 
             painter.text(
-                pos2(ir.left() + 25.0, ir.center().y),
+                pos2(ir.left() + 26.0, ir.center().y),
                 Align2::LEFT_CENTER,
                 cid.label_zh(),
                 FontId::proportional(11.2),
-                if is_playing || resp.hovered() {
-                    palette::TEXT_PRIMARY
-                } else {
-                    palette::TEXT_SECONDARY
-                },
+                lerp_color(palette::TEXT_SECONDARY, palette::STARLIGHT, glow),
             );
 
             if resp.clicked() {
@@ -2136,13 +2535,416 @@ fn render_choreography_dock(
     (consumed, triggered_action)
 }
 
-/// 右下角「热点指引」暗玻璃胶囊开关。
+/// 左下角「剧情连招」旁「切换形象」暗玻璃按钮与半透明毛玻璃形象选择浮窗（全丝滑悬停微光过渡，对齐 `/api/avatars`）。
+fn render_avatar_picker_dock(
+    ui: &mut Ui,
+    painter: &Painter,
+    rect: Rect,
+    stage_center: Pos2,
+    state: &mut Live2DState,
+    t: f32,
+) -> bool {
+    let mut consumed = false;
+    let btn_w = 108.0;
+    let btn_h = 30.0;
+    let btn_x = rect.left() + 134.0;
+    if btn_x + btn_w > rect.right() - 16.0 {
+        return false;
+    }
+    let toggle_r = Rect::from_min_size(pos2(btn_x, rect.bottom() - 104.0), vec2(btn_w, btn_h));
+    let toggle_resp = ui.interact(toggle_r, ui.id().with("l2d_avatar_picker_toggle"), Sense::click());
+    let accent = if state.avatar_picker_open {
+        palette::NEON_CYAN
+    } else {
+        palette::ICE_BLUE
+    };
+
+    if toggle_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let tog_hov = ui
+        .ctx()
+        .animate_bool_with_time(toggle_resp.id.with("l2d_av_tog_hov"), toggle_resp.hovered(), 0.14);
+    let tog_open = ui
+        .ctx()
+        .animate_bool_with_time(toggle_resp.id.with("l2d_av_tog_open"), state.avatar_picker_open, 0.14);
+    let tog_glow = tog_hov.max(tog_open);
+
+    if tog_glow > 0.04 {
+        painter.rect_filled(
+            toggle_r.expand(2.0),
+            CornerRadius::same(16),
+            with_alpha(accent, (32.0 * tog_glow) as u8),
+        );
+    }
+    draw_aurora_glass_pill(
+        painter,
+        toggle_r,
+        accent,
+        (208.0 + 30.0 * tog_glow) as u8,
+    );
+    draw_vector_avatar_icon(
+        painter,
+        pos2(toggle_r.left() + 18.0, toggle_r.center().y),
+        6.0,
+        lerp_color(accent, palette::STARLIGHT, 0.25 * tog_hov),
+    );
+    painter.text(
+        pos2(toggle_r.left() + 31.0, toggle_r.center().y),
+        Align2::LEFT_CENTER,
+        "切换形象",
+        FontId::proportional(11.5),
+        lerp_color(palette::TEXT_PRIMARY, palette::STARLIGHT, tog_glow),
+    );
+
+    if toggle_resp.clicked() {
+        state.avatar_picker_open = !state.avatar_picker_open;
+        if state.avatar_picker_open {
+            state.show_choreo_bar = false;
+        }
+        consumed = true;
+    }
+
+    if !state.avatar_picker_open {
+        return consumed;
+    }
+
+    // 构造展示条目：优先使用 /api/avatars 下发的全量列表，空时优雅回退内置默认形象卡
+    let fallback_list: Vec<AvatarInfo> = if state.available_avatars.is_empty() {
+        vec![AvatarInfo {
+            id: if state.active_avatar_id.trim().is_empty() {
+                "default".to_string()
+            } else {
+                state.active_avatar_id.clone()
+            },
+            name: "墨曜月灵 · 默认形象".to_string(),
+            subtitle: "36 切片柔变 · 7 节点弹簧原生守护".to_string(),
+            kind: "layered-2d".to_string(),
+            builtin: true,
+            ..Default::default()
+        }]
+    } else {
+        state.available_avatars.clone()
+    };
+
+    let visible_count = fallback_list.len().min(6);
+    let card_h = 48.0_f32;
+    let card_gap = 6.0_f32;
+    let header_h = 38.0_f32;
+    let footer_h = 26.0_f32;
+    let pad_y = 12.0_f32;
+    let popup_w = 278.0_f32.min((rect.width() - 32.0).max(210.0));
+    let raw_h = header_h
+        + pad_y * 2.0
+        + visible_count as f32 * card_h
+        + (visible_count.saturating_sub(1) as f32) * card_gap
+        + footer_h;
+    let max_h = (toggle_r.top() - rect.top() - 78.0).clamp(150.0, 386.0);
+    let popup_h = raw_h.min(max_h);
+    let popup_x = (rect.left() + 16.0).min((rect.right() - popup_w - 16.0).max(rect.left() + 16.0));
+    let popup_y = (toggle_r.top() - popup_h - 10.0).max(rect.top() + 68.0);
+    let popup_r = Rect::from_min_size(pos2(popup_x, popup_y), vec2(popup_w, popup_h));
+
+    // 拦截浮窗区域点击，避免点穿触发背景立绘热点
+    let bg_resp = ui.interact(popup_r, ui.id().with("l2d_avatar_picker_bg"), Sense::click());
+    if bg_resp.clicked() {
+        consumed = true;
+    }
+
+    draw_aurora_glass_card(painter, popup_r, palette::NEON_CYAN, 238);
+
+    // 浮窗顶栏：标题 + 数量徽章 + 矢量关闭按钮
+    let title_y = popup_r.top() + 22.0;
+    draw_vector_four_star(
+        painter,
+        pos2(popup_r.left() + 18.0, title_y),
+        4.6,
+        palette::NEON_CYAN,
+    );
+    painter.text(
+        pos2(popup_r.left() + 29.0, title_y),
+        Align2::LEFT_CENTER,
+        "角色形象切换",
+        FontId::proportional(12.8),
+        palette::STARLIGHT,
+    );
+    let cnt_badge = Rect::from_min_size(pos2(popup_r.left() + 114.0, title_y - 9.0), vec2(52.0, 18.0));
+    painter.rect_filled(cnt_badge, CornerRadius::same(9), with_alpha(palette::ICE_BLUE, 30));
+    painter.rect_stroke(
+        cnt_badge,
+        CornerRadius::same(9),
+        mk_stroke(0.9, with_alpha(palette::ICE_BLUE, 120)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        cnt_badge.center(),
+        Align2::CENTER_CENTER,
+        format!("{} 款", fallback_list.len()),
+        FontId::proportional(10.0),
+        palette::ICE_BLUE,
+    );
+
+    let close_r = Rect::from_center_size(pos2(popup_r.right() - 20.0, title_y), vec2(20.0, 20.0));
+    let close_resp = ui.interact(close_r, ui.id().with("l2d_avatar_picker_close"), Sense::click());
+    if close_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let close_hov = ui
+        .ctx()
+        .animate_bool_with_time(close_resp.id.with("l2d_av_close_hov"), close_resp.hovered(), 0.14);
+    let close_bg = lerp_color(Color32::from_rgb(0x12, 0x1A, 0x2A), palette::SOFT_RED, 0.34 * close_hov);
+    painter.circle_filled(close_r.center(), 9.5, with_alpha(close_bg, (182.0 + 48.0 * close_hov) as u8));
+    let cd = 3.8;
+    let c_col = lerp_color(palette::TEXT_SECONDARY, palette::STARLIGHT, close_hov);
+    painter.line_segment(
+        [close_r.center() + vec2(-cd, -cd), close_r.center() + vec2(cd, cd)],
+        mk_stroke(1.3, c_col),
+    );
+    painter.line_segment(
+        [close_r.center() + vec2(cd, -cd), close_r.center() + vec2(-cd, cd)],
+        mk_stroke(1.3, c_col),
+    );
+    if close_resp.clicked() {
+        state.avatar_picker_open = false;
+        consumed = true;
+        return consumed;
+    }
+
+    // 顶部分割微光线
+    painter.line_segment(
+        [
+            pos2(popup_r.left() + 12.0, popup_r.top() + header_h),
+            pos2(popup_r.right() - 12.0, popup_r.top() + header_h),
+        ],
+        mk_stroke(0.9, Color32::from_rgba_unmultiplied(148, 179, 255, 42)),
+    );
+
+    // 形象卡片列表
+    let mut y_cursor = popup_r.top() + header_h + 10.0;
+    let list_bottom_limit = popup_r.bottom() - footer_h - 4.0;
+    for (idx, av) in fallback_list.iter().enumerate() {
+        if y_cursor + card_h > list_bottom_limit + 2.0 {
+            break;
+        }
+        let item_r = Rect::from_min_size(
+            pos2(popup_r.left() + 12.0, y_cursor),
+            vec2(popup_r.width() - 24.0, card_h),
+        );
+        let resp = ui.interact(
+            item_r,
+            ui.id().with(("l2d_avatar_item", idx, &av.id)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let is_active = av.id == state.active_avatar_id
+            || (state.active_avatar_id.is_empty() && av.id == "default");
+        let item_col = avatar_accent_color(av, idx);
+        let hov = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("l2d_av_item_hov"), resp.hovered(), 0.14);
+        let act_anim = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("l2d_av_item_act"), is_active, 0.16);
+        let hi = act_anim.max(hov * 0.78);
+
+        if hi > 0.04 {
+            painter.rect_filled(
+                item_r.expand(1.4),
+                CornerRadius::same(12),
+                with_alpha(if is_active { palette::NEON_CYAN } else { item_col }, (26.0 * hi) as u8),
+            );
+        }
+
+        let base_c = lerp_color(
+            Color32::from_rgb(0x0C, 0x12, 0x20),
+            if is_active { palette::NEON_CYAN } else { item_col },
+            0.03 + 0.10 * hov + 0.16 * act_anim,
+        );
+        let fill = with_alpha(base_c, (200.0 + 26.0 * hov + 28.0 * act_anim).min(236.0) as u8);
+        let bd_col = if is_active {
+            palette::NEON_CYAN
+        } else {
+            lerp_color(Color32::from_rgb(0x4A, 0x5E, 0x82), item_col, 0.35 + 0.65 * hov)
+        };
+        let bd_a = (68.0 + 108.0 * hov + 150.0 * act_anim).min(224.0) as u8;
+        let border = mk_stroke(0.9 + 0.35 * hi, with_alpha(bd_col, bd_a));
+
+        painter.rect_filled(item_r, CornerRadius::same(11), fill);
+        painter.rect_stroke(item_r, CornerRadius::same(11), border, StrokeKind::Inside);
+
+        // 左侧色环徽标
+        let disc_c = pos2(item_r.left() + 22.0, item_r.center().y);
+        if is_active {
+            let pulse = 0.65 + 0.35 * (t * 3.8).sin().abs();
+            painter.circle_filled(disc_c, 13.0 * pulse, with_alpha(palette::NEON_CYAN, 44));
+        } else if hov > 0.05 {
+            painter.circle_filled(disc_c, 12.6, with_alpha(item_col, (38.0 * hov) as u8));
+        }
+        painter.circle_filled(disc_c, 10.5, with_alpha(item_col, (48.0 + 28.0 * hov) as u8));
+        painter.circle_stroke(disc_c, 10.5, mk_stroke(1.2, item_col));
+        draw_vector_avatar_icon(painter, disc_c, 5.2, palette::STARLIGHT);
+
+        let display_name = if av.name.trim().is_empty() {
+            av.id.as_str()
+        } else {
+            av.name.as_str()
+        };
+        let kind_lbl = if av.builtin {
+            "内置"
+        } else if av.kind.trim().is_empty() {
+            "自定义"
+        } else {
+            av.kind.as_str()
+        };
+        let sub_text = if av.subtitle.trim().is_empty() {
+            format!("ID: {} · {}", av.id, kind_lbl)
+        } else {
+            av.subtitle.clone()
+        };
+
+        painter.text(
+            pos2(item_r.left() + 40.0, item_r.top() + 15.0),
+            Align2::LEFT_CENTER,
+            truncate_l2d_label(display_name, 16),
+            FontId::proportional(12.2),
+            lerp_color(palette::TEXT_PRIMARY, palette::STARLIGHT, hi),
+        );
+        painter.text(
+            pos2(item_r.left() + 40.0, item_r.bottom() - 14.0),
+            Align2::LEFT_CENTER,
+            truncate_l2d_label(&sub_text, 22),
+            FontId::proportional(10.2),
+            palette::TEXT_MUTED,
+        );
+
+        // 右侧状态徽章（「当前」或类型胶囊）
+        let tag_txt = if is_active { "当前" } else { kind_lbl };
+        let tag_col = if is_active {
+            palette::NEON_CYAN
+        } else {
+            item_col
+        };
+        let tag_r = Rect::from_min_size(pos2(item_r.right() - 52.0, item_r.top() + 8.0), vec2(44.0, 17.0));
+        painter.rect_filled(tag_r, CornerRadius::same(8), with_alpha(tag_col, 32));
+        painter.rect_stroke(
+            tag_r,
+            CornerRadius::same(8),
+            mk_stroke(0.85, with_alpha(tag_col, 130)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            tag_r.center(),
+            Align2::CENTER_CENTER,
+            truncate_l2d_label(tag_txt, 6),
+            FontId::proportional(9.5),
+            tag_col,
+        );
+
+        if resp.clicked() {
+            consumed = true;
+            if !is_active {
+                state.active_avatar_id = av.id.clone();
+                state.pending_select_avatar = Some(av.id.clone());
+                state.pulse_rings.push(StagePulseRing {
+                    age: 0.0,
+                    max_age: 1.15,
+                    color: item_col,
+                });
+                state.spawn_stardust(stage_center, 14);
+                state.speak(format!("正在切换形象「{display_name}」，星辉重构中……"), 3.2);
+            }
+            state.avatar_picker_open = false;
+            break;
+        }
+
+        y_cursor += card_h + card_gap;
+    }
+
+    // 浮窗底部状态说明
+    let foot_txt = if state.available_avatars.is_empty() {
+        "等待 /api/avatars 同步全部形象"
+    } else if state.available_avatars.len() > visible_count {
+        "已展示前 6 款形象 · 点击即刻切换"
+    } else {
+        "点击任意形象即刻切换并重载立绘"
+    };
+    painter.text(
+        pos2(popup_r.center().x, popup_r.bottom() - 13.0),
+        Align2::CENTER_CENTER,
+        foot_txt,
+        FontId::proportional(10.0),
+        palette::TEXT_MUTED,
+    );
+
+    consumed
+}
+
+fn avatar_accent_color(av: &AvatarInfo, idx: usize) -> Color32 {
+    if let Some(hex) = av
+        .palette
+        .as_ref()
+        .and_then(|v| v.get("accent").or_else(|| v.get("primary")))
+        .and_then(|x| x.as_str())
+    {
+        if let Some(c) = parse_hex_color(hex) {
+            return c;
+        }
+    }
+    match idx % 4 {
+        0 => palette::NEON_CYAN,
+        1 => palette::VIOLET,
+        2 => palette::ICE_BLUE,
+        _ => palette::ROSE_GOLD,
+    }
+}
+
+fn parse_hex_color(s: &str) -> Option<Color32> {
+    let h = s.trim().strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(Color32::from_rgb(r, g, b))
+}
+
+fn truncate_l2d_label(s: &str, max_chars: usize) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 纯矢量人像轮廓微图标（零 Emoji、零豆腐块）
+fn draw_vector_avatar_icon(painter: &Painter, center: Pos2, r: f32, color: Color32) {
+    let head_c = pos2(center.x, center.y - r * 0.34);
+    painter.circle_stroke(head_c, r * 0.42, mk_stroke(1.25, color));
+    let shoulders = [
+        pos2(center.x - r * 0.78, center.y + r * 0.72),
+        pos2(center.x - r * 0.56, center.y + r * 0.24),
+        pos2(center.x, center.y + r * 0.14),
+        pos2(center.x + r * 0.56, center.y + r * 0.24),
+        pos2(center.x + r * 0.78, center.y + r * 0.72),
+    ];
+    painter.add(Shape::line(shoulders.to_vec(), mk_stroke(1.25, color)));
+}
+
+/// 右下角「热点指引」暗玻璃胶囊开关（丝滑悬停微光过渡，与 7 态动作条和六层 Dock 零重叠）。
 fn render_hotspot_toggle(
     ui: &mut Ui,
     painter: &Painter,
     rect: Rect,
     bar_rect: Rect,
     state: &mut Live2DState,
+    t: f32,
 ) -> bool {
     let btn_w = 102.0;
     let btn_h = 30.0;
@@ -2150,42 +2952,49 @@ fn render_hotspot_toggle(
     if x + btn_w > rect.right() - 6.0 {
         return false;
     }
-    let r = Rect::from_min_size(pos2(x, rect.bottom() - 47.0), vec2(btn_w, btn_h));
+    let r = Rect::from_min_size(pos2(x, rect.bottom() - 46.0), vec2(btn_w, btn_h));
     let resp = ui.interact(r, ui.id().with("l2d_hotspot_hint"), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let col = if state.show_hotspot_hints {
-        palette::NEON_CYAN
-    } else {
-        palette::ICE_BLUE
-    };
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("l2d_hs_hov"), resp.hovered(), 0.14);
+    let act = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("l2d_hs_act"), state.show_hotspot_hints, 0.14);
+    let glow = act.max(hov * 0.85);
+    let col = lerp_color(palette::ICE_BLUE, palette::NEON_CYAN, act);
+
+    if glow > 0.04 {
+        painter.rect_filled(
+            r.expand(2.0),
+            CornerRadius::same(16),
+            with_alpha(col, (32.0 * glow) as u8),
+        );
+    }
     draw_aurora_glass_pill(
         painter,
         r,
         col,
-        if state.show_hotspot_hints || resp.hovered() {
-            232
-        } else {
-            198
-        },
+        (200.0 + 36.0 * glow) as u8,
     );
 
-    // 手绘矢量准星图标
+    // 手绘矢量准星图标（开启或悬停时带柔和脉冲光环）
     let ic = pos2(r.left() + 17.0, r.center().y);
-    painter.circle_stroke(ic, 5.2, mk_stroke(1.1, col));
-    painter.circle_filled(ic, 1.8, col);
+    if act > 0.1 {
+        let pulse = 0.6 + 0.4 * (t * 3.6).sin().abs();
+        painter.circle_filled(ic, 7.6, with_alpha(col, (48.0 * pulse * act) as u8));
+    }
+    painter.circle_stroke(ic, 5.2, mk_stroke(1.15, col));
+    painter.circle_filled(ic, 1.9, lerp_color(col, palette::STARLIGHT, 0.4 * glow));
     painter.text(
         pos2(r.left() + 28.0, r.center().y),
         Align2::LEFT_CENTER,
         "热点指引",
         FontId::proportional(11.2),
-        if state.show_hotspot_hints {
-            col
-        } else {
-            palette::TEXT_SECONDARY
-        },
+        lerp_color(palette::TEXT_SECONDARY, lerp_color(col, palette::STARLIGHT, 0.45), glow),
     );
 
     if resp.clicked() {
@@ -2220,40 +3029,91 @@ fn draw_ambient_starfield(painter: &Painter, rect: Rect, t: f32, focus_shift: f3
 }
 
 fn draw_aurora_glass_card(painter: &Painter, rect: Rect, accent: Color32, bg_alpha: u8) {
+    let alpha_scale = bg_alpha as f32 / 255.0;
+    // 双层深空柔和投影
     painter.rect_filled(
-        rect.expand(2.0),
-        CornerRadius::same(15),
-        Color32::from_rgba_unmultiplied(4, 7, 14, (bg_alpha as f32 * 0.4) as u8),
+        rect.expand2(vec2(3.0, 3.5)).translate(vec2(0.0, 3.0)),
+        CornerRadius::same(16),
+        Color32::from_rgba_unmultiplied(3, 5, 11, (72.0 * alpha_scale) as u8),
     );
+    painter.rect_filled(
+        rect.expand(1.5).translate(vec2(0.0, 1.5)),
+        CornerRadius::same(14),
+        Color32::from_rgba_unmultiplied(4, 7, 14, (104.0 * alpha_scale) as u8),
+    );
+    // 主暗玻璃圆角底 + 双层微渐变面
     painter.rect_filled(
         rect,
         CornerRadius::same(13),
-        Color32::from_rgba_unmultiplied(11, 16, 28, bg_alpha),
+        Color32::from_rgba_unmultiplied(10, 15, 27, bg_alpha),
     );
-    let margin = (rect.width() * 0.14).min(34.0);
-    painter.line_segment(
-        [pos2(rect.left() + margin, rect.top() + 1.0), pos2(rect.right() - margin, rect.top() + 1.0)],
-        mk_stroke(1.5, with_alpha(accent, (bg_alpha as f32 * 0.72) as u8)),
-    );
+    if rect.width() > 20.0 && rect.height() > 16.0 {
+        let inner = rect.shrink(2.0);
+        let top_c = with_alpha(
+            lerp_color(Color32::from_rgb(0x16, 0x22, 0x3A), accent, 0.14),
+            (86.0 * alpha_scale) as u8,
+        );
+        let bot_c = Color32::from_rgba_unmultiplied(6, 10, 19, (64.0 * alpha_scale) as u8);
+        let mut grad = Mesh::default();
+        grad.vertices.push(Vertex { pos: inner.left_top(), uv: WHITE_UV, color: top_c });
+        grad.vertices.push(Vertex { pos: inner.right_top(), uv: WHITE_UV, color: top_c });
+        grad.vertices.push(Vertex { pos: inner.left_bottom(), uv: WHITE_UV, color: bot_c });
+        grad.vertices.push(Vertex { pos: inner.right_bottom(), uv: WHITE_UV, color: bot_c });
+        grad.add_triangle(0, 1, 3);
+        grad.add_triangle(0, 3, 2);
+        painter.add(Shape::mesh(grad));
+
+        let margin = (rect.width() * 0.12).clamp(12.0, 34.0);
+        let y_top = rect.top() + 1.0;
+        painter.line_segment(
+            [pos2(rect.left() + margin, y_top), pos2(rect.right() - margin, y_top)],
+            mk_stroke(2.4, with_alpha(accent, (44.0 * alpha_scale) as u8)),
+        );
+        painter.line_segment(
+            [pos2(rect.left() + margin + 6.0, y_top), pos2(rect.right() - margin - 6.0, y_top)],
+            mk_stroke(1.0, with_alpha(lerp_color(palette::STARLIGHT, accent, 0.45), (165.0 * alpha_scale) as u8)),
+        );
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::same(13),
-        mk_stroke(1.0, with_alpha(accent, (bg_alpha as f32 * 0.48) as u8)),
+        mk_stroke(1.0, with_alpha(accent, (124.0 * alpha_scale) as u8)),
         StrokeKind::Inside,
     );
+    if rect.width() > 8.0 && rect.height() > 8.0 {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            CornerRadius::same(12),
+            mk_stroke(0.75, Color32::from_rgba_unmultiplied(226, 236, 255, (18.0 * alpha_scale) as u8)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 fn draw_aurora_glass_pill(painter: &Painter, rect: Rect, accent: Color32, bg_alpha: u8) {
+    let alpha_scale = bg_alpha as f32 / 255.0;
     let r = (rect.height() * 0.5).clamp(8.0, 22.0) as u8;
+    painter.rect_filled(
+        rect.expand2(vec2(1.5, 2.0)).translate(vec2(0.0, 2.0)),
+        CornerRadius::same(r.saturating_add(1)),
+        Color32::from_rgba_unmultiplied(3, 5, 11, (76.0 * alpha_scale) as u8),
+    );
     painter.rect_filled(
         rect,
         CornerRadius::same(r),
         Color32::from_rgba_unmultiplied(11, 16, 28, bg_alpha),
     );
+    if rect.width() > 36.0 {
+        let inset = (rect.height() * 0.45).clamp(10.0, 22.0);
+        painter.line_segment(
+            [pos2(rect.left() + inset, rect.top() + 1.0), pos2(rect.right() - inset, rect.top() + 1.0)],
+            mk_stroke(1.0, with_alpha(lerp_color(palette::STARLIGHT, accent, 0.45), (105.0 * alpha_scale) as u8)),
+        );
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::same(r),
-        mk_stroke(1.0, with_alpha(accent, (bg_alpha as f32 * 0.52) as u8)),
+        mk_stroke(1.0, with_alpha(accent, (132.0 * alpha_scale) as u8)),
         StrokeKind::Inside,
     );
 }
@@ -2515,5 +3375,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_avatar_picker_state_and_headless_render() {
+        let mut st = Live2DState::default();
+        assert!(!st.avatar_picker_open);
+        assert_eq!(st.active_avatar_id, "default");
+        assert!(st.available_avatars.is_empty());
+        assert!(st.pending_select_avatar.is_none());
+
+        let resp = AvatarsListResponse {
+            ok: true,
+            active_id: "aurora-mage".to_string(),
+            stage_mode: "live2d".to_string(),
+            avatars: vec![
+                AvatarInfo {
+                    id: "default".to_string(),
+                    name: "墨曜月灵".to_string(),
+                    subtitle: "默认原生守护".to_string(),
+                    kind: "layered-2d".to_string(),
+                    builtin: true,
+                    ..Default::default()
+                },
+                AvatarInfo {
+                    id: "aurora-mage".to_string(),
+                    name: "极光星使".to_string(),
+                    subtitle: "自定义导入形象".to_string(),
+                    kind: "live2d".to_string(),
+                    builtin: false,
+                    ..Default::default()
+                },
+            ],
+            error: None,
+        };
+        st.apply_avatars_list(&resp);
+        assert_eq!(st.available_avatars.len(), 2);
+        assert_eq!(st.active_avatar_id, "aurora-mage");
+
+        // 展开形象选择浮窗并执行无头渲染，验证零 panic 且生成图元
+        st.avatar_picker_open = true;
+        let mut bank = Live2DTextureBank::new(None);
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_live2d_stage(ui, &mut st, &mut bank, 1.5, 0.016, None);
+            });
+        });
+        assert!(!out.shapes.is_empty());
+
+        st.pending_select_avatar = Some("default".to_string());
+        assert_eq!(st.take_pending_avatar_select().as_deref(), Some("default"));
+        assert!(st.take_pending_avatar_select().is_none());
     }
 }

@@ -119,12 +119,13 @@ for (const f of ['AgentSoul.exe', 'AgentSoul.exe.config', 'Microsoft.Web.WebView
   if (!fs.existsSync(s)) die('壳缺文件: ' + f);
   fs.copyFileSync(s, path.join(STAGE, f));
 }
-// 原生 Rust GPU 桌面客户端（零 WebView2 依赖）：存在即并列打入安装根目录
+// 原生 Rust GPU 桌面主程序（零 WebView2 依赖）：必选主程序打入安装根目录；AgentSoul.exe 保留为可选 WebView2 兼容回退
 const NATIVE_DESKTOP_BIN = path.join(DEV, 'bin', 'AgentSoulNative.exe');
-if (fs.existsSync(NATIVE_DESKTOP_BIN)) {
-  fs.copyFileSync(NATIVE_DESKTOP_BIN, path.join(STAGE, 'AgentSoulNative.exe'));
-  log('  + 原生 Rust GPU 桌面端：AgentSoulNative.exe（' + (fs.statSync(NATIVE_DESKTOP_BIN).size / 1048576).toFixed(2) + ' MB）');
+if (!fs.existsSync(NATIVE_DESKTOP_BIN)) {
+  die('缺少原生 Rust GPU 主程序: ' + NATIVE_DESKTOP_BIN + '（请先编译 native/agent-soul-desktop 并复制到 bin/AgentSoulNative.exe）');
 }
+fs.copyFileSync(NATIVE_DESKTOP_BIN, path.join(STAGE, 'AgentSoulNative.exe'));
+log('  + 主程序（原生 Rust GPU 桌面端）：AgentSoulNative.exe（' + (fs.statSync(NATIVE_DESKTOP_BIN).size / 1048576).toFixed(2) + ' MB）');
 // 法律声明与许可证：优先从仓库根复制，其次回退到 SHELL
 for (const legal of ['LICENSE', 'THIRD-PARTY-NOTICES.txt']) {
   const sDev = path.join(DEV, legal);
@@ -227,7 +228,7 @@ for (const sub of ['app', 'plugins']) {
 }
 
 // ── ①d 自家二进制路径泄露检查 + 可选 Authenticode 签名 ──
-const OWN_BINARIES = ['AgentSoul.exe', 'AgentSoulNative.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
+const OWN_BINARIES = ['AgentSoulNative.exe', 'AgentSoul.exe', 'runtime/SecretStore.exe', 'app/' + VER + '/bin/agent-soul-kernel.exe']
   .map((r) => path.join(STAGE, r)).filter((p) => fs.existsSync(p));
 {
   const leaks = [];
@@ -313,6 +314,7 @@ const verifiedPatchEntries = assertPosixZipEntries(HTMLPATCH);
 log('  ✓ ZIP Central Directory 校验通过：portable.zip ' + verifiedZipEntries.length + ' 条 / htmlpatch.zip ' + verifiedPatchEntries.length + ' 条，均 0 条反斜杠');
 
 const inZip = [
+  'AgentSoulNative.exe',
   'AgentSoul.exe',
   'AgentSoul.exe.config',
   'LICENSE',
@@ -324,6 +326,7 @@ const inZip = [
   'app/' + VER + '/src/aurabot/src/host.js',
 ];
 for (const f of inZip) if (!verifiedZipEntries.includes(f)) die('便携包缺关键文件: ' + f);
+log('  ✓ 默认主程序已入包：AgentSoulNative.exe（保留 AgentSoul.exe 作为 WebView2 兼容回退）');
 if (fs.existsSync(path.join(DEV, 'bin', 'agent-soul-kernel.exe'))) {
   const kernelEntry = 'app/' + VER + '/bin/agent-soul-kernel.exe';
   if (!verifiedZipEntries.includes(kernelEntry)) die('便携包缺随包 Rust 内核: ' + kernelEntry);

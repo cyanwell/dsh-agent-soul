@@ -56,6 +56,8 @@ import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
+import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
+import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
 // ★★ 2026-11-12：session 能力的出口。上一轮宿主已经举手（caps 里有 session、notWired 为空），
 //   而这边 createSessionDispatch 写好了却**一处调用都没有** —— 门开了、门外没路。
 //   这里给它一条具体的路，判据分两半：
@@ -801,7 +803,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null }) {
   // ★ overview 缓存：首次采集要 3.2 秒（1006 个会话建索引），开页面等这么久不可接受。
   //   30 秒内的重复请求直接回缓存；?fresh=1 强制重算。
   let ovCache = null, ovAt = 0;
@@ -1925,6 +1927,23 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       if (p === '/api/aurabot/status' && req.method === 'GET') {
         const st = typeof aurabotStatus === 'function' ? aurabotStatus() : { builtin: true, state: 'unknown', ready: false };
         return json(res, 200, { ok: true, ...st });
+      }
+      if (isAurabotQqConnectPath(p)) {
+        await handleAurabotQqConnectApi(req, res, p, {
+          config,
+          configPath: (qqConnectDeps && qqConnectDeps.configPath) || path.join(appRoot(), 'config.json'),
+          eventsIngress,
+          ...(qqConnectDeps || {}),
+        });
+        return;
+      }
+      if (p === '/api/harness/compact') {
+        await handleHarnessCompactApi(req, res, p, {
+          store,
+          harnessRuntime,
+          log: (m) => { if (!config.quiet) console.log('  ' + m); },
+        });
+        return;
       }
       if (p === '/api/harnesses' && req.method === 'GET') {
         return json(res, 200, getHarnessesOverview({ controlHub: control, config, port: actualPort, host: config.host }));

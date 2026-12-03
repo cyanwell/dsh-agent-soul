@@ -23,6 +23,7 @@ import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { echoGraphSearch, inspectGraphHealth, ackGraphCalls } from '../db/echo-graph.mjs';
 import { createEchoGraphHmmTracker } from '../db/echo-graph-hmm.mjs';
+import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -99,9 +100,17 @@ const ECHO_QUERY_PATH_SET = new Set([
 
 let _defaultTracker = null;
 function getTracker(deps) {
+  if (deps && deps.hmmDispatcher && deps.hmmDispatcher.tracker) return deps.hmmDispatcher.tracker;
   if (deps && deps.hmmTracker) return deps.hmmTracker;
   if (!_defaultTracker) _defaultTracker = createEchoGraphHmmTracker();
   return _defaultTracker;
+}
+
+function getDispatcher(deps, tracker) {
+  if (deps && deps.hmmDispatcher) return deps.hmmDispatcher;
+  const g = globalThis.__hmmActiveDispatcher;
+  if (g && g.tracker === tracker) return g;
+  return null;
 }
 
 export function isEchoQueryPath(pathname) {
@@ -716,20 +725,27 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   // ── 4. GET /api/echo/hmm/state ───────────────────────────────────────────
   if (p === '/api/echo/hmm/state') {
     if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const dispatcher = getDispatcher(deps, tracker);
     const session = String(url.searchParams.get('session') || '').trim();
     if (session) {
+      const statePayload = dispatcher && typeof dispatcher.getWindowState === 'function'
+        ? dispatcher.getWindowState(session)
+        : tracker.getSessionState(session);
       sendJson(res, 200, {
         ok: true,
         engine: 'echo-graph-hmm',
-        ...tracker.getSessionState(session),
+        ...statePayload,
         config: tracker.config,
         ms: Date.now() - t0,
       }, isHead);
       return true;
     }
+    const listPayload = dispatcher && typeof dispatcher.listWindows === 'function'
+      ? dispatcher.listWindows()
+      : tracker.listSessions();
     sendJson(res, 200, {
       engine: 'echo-graph-hmm',
-      ...tracker.listSessions(),
+      ...listPayload,
       config: tracker.config,
       ms: Date.now() - t0,
     }, isHead);
@@ -753,18 +769,68 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     }
     const echoSourceId = body.echoSourceId ? String(body.echoSourceId).trim() : null;
     const nowMs = body.nowMs !== undefined && Number.isFinite(Number(body.nowMs)) ? Number(body.nowMs) : Date.now();
+    const milestone = body.milestone === true;
+    const host = body.host ? String(body.host).trim() : null;
+    const workspace = body.workspace ? String(body.workspace).trim() : null;
+    const projectId = body.projectId ? String(body.projectId).trim() : null;
+    const workspaceId = body.workspaceId ? String(body.workspaceId).trim() : null;
+    const deliver = body.deliver !== undefined ? Boolean(body.deliver) : undefined;
+    const autoHeal = body.autoHeal !== undefined ? Boolean(body.autoHeal) : true;
+    const forceDeliver = body.forceDeliver === true;
+
+    if (deliver === true && isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        engine: 'echo-graph-hmm',
+        error: '只读模式下禁止向外部宿主会话触发真实投递',
+      });
+      return true;
+    }
+
+    let dispatcher = getDispatcher(deps, tracker);
+    if (!dispatcher && deliver === true && (deps.sessionRouter || globalThis.__sessionRouter)) {
+      dispatcher = createHmmActiveDispatcher({
+        tracker,
+        sessionRouter: deps.sessionRouter || globalThis.__sessionRouter,
+        config: deps.config || {},
+      });
+    }
 
     const opened = openReadonlyMeta(deps, metaDbPath);
     const graph = openGraphHandle(deps, graphDbPath, 'readonly');
     try {
-      const receipt = tracker.observeTurn({
-        sessionId,
-        text,
-        metaDb: opened.store ? opened.store.db : null,
-        graphDb: graph.db,
-        nowMs,
-        echoSourceId,
-      });
+      const receipt = dispatcher && typeof dispatcher.observeAndDeliver === 'function'
+        ? await dispatcher.observeAndDeliver({
+            sessionId,
+            text,
+            host,
+            workspace,
+            projectId,
+            workspaceId,
+            milestone,
+            deliver,
+            autoHeal,
+            forceDeliver,
+            metaDb: opened.store ? opened.store.db : null,
+            graphDb: graph.db,
+            nowMs,
+            echoSourceId,
+          })
+        : tracker.observeTurn({
+            sessionId,
+            text,
+            metaDb: opened.store ? opened.store.db : null,
+            graphDb: graph.db,
+            nowMs,
+            echoSourceId,
+            milestone,
+            host,
+            workspace,
+          });
       sendJson(res, 200, Object.assign({ engine: 'echo-graph-hmm' }, receipt));
       return true;
     } finally {
@@ -835,7 +901,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
     const resetAll = body.all === true;
     const sessionId = resetAll ? '*' : (String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default');
-    const result = tracker.resetSession(sessionId);
+    const dispatcher = getDispatcher(deps, tracker);
+    const result = dispatcher && typeof dispatcher.resetWindow === 'function'
+      ? dispatcher.resetWindow(sessionId)
+      : tracker.resetSession(sessionId);
     sendJson(res, 200, Object.assign({ engine: 'echo-graph-hmm', ms: Date.now() - t0 }, result));
     return true;
   }

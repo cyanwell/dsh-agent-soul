@@ -1,0 +1,925 @@
+// src/aurabot/qq-connect.mjs —— Aurabot QQ / OneBot 一键探诊与通道打通引擎
+//
+// ★ 安全与隐私底线：
+//   1. 零硬编码：绝不硬编码任何本机用户名、盘符路径、QQ 号或 token；
+//   2. 零密钥泄露：token 仅驻留进程内存或环境变量，绝不写明文进 config.json，绝不在任何 API 响应或日志中回显明文；
+//   3. 严格只读守卫：AGENT_SOUL_READONLY=1 时 connectQqOneClick 直接 403 SOUL_READONLY 拒绝写盘；
+//   4. 精准四态归类：ready | auth_failed | not_logged_in | gateway_offline，避免用户面对 ECONNREFUSED 刷屏无从下手。
+
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { readonlyEnabled, rejection } from '../security/write-manifest.mjs';
+
+export const DEFAULT_HTTP_CANDIDATES = Object.freeze([
+  'http://127.0.0.1:3002',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5700',
+]);
+
+export const DEFAULT_WS_CANDIDATES = Object.freeze([
+  'ws://127.0.0.1:3003/',
+  'ws://127.0.0.1:3001/',
+  'ws://127.0.0.1:6700/',
+]);
+
+export const DEFAULT_ONEBOT_TOKEN_ENV = 'AGENT_SOUL_ONEBOT_TOKEN';
+
+const DEFAULT_PROBE_TIMEOUT_MS = 2000;
+const MAX_BODY_BYTES = 256 * 1024;
+
+function normalizeHttpUrl(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return (u.origin + u.pathname).replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function normalizeWsUrl(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return '';
+    return u.origin + (u.pathname || '/');
+  } catch {
+    return '';
+  }
+}
+
+function normalizeHostForLocal(host) {
+  const h = String(host || '').trim();
+  if (!h || h === '0.0.0.0' || h === '::' || h === '[::]') return '127.0.0.1';
+  return h;
+}
+
+function redactSecret(text, secrets = []) {
+  let s = String(text == null ? '' : text);
+  for (const sec of secrets) {
+    if (sec && String(sec).length >= 4 && s.includes(String(sec))) {
+      s = s.split(String(sec)).join('***');
+    }
+  }
+  s = s.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi, '$1***');
+  s = s.replace(/(access_token=)[^&\s"']+/gi, '$1***');
+  return s;
+}
+
+function uniqueStrings(items) {
+  const seen = new Set();
+  const out = [];
+  for (const x of items) {
+    const v = String(x || '').trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+/**
+ * 内部读取 OneBot / SnowLuma JSON 配置文件（仅读取显式传入路径或 SNOW_CFG 环境变量，绝不猜本机路径）。
+ * 返回值中的 _httpToken / _wsToken 仅供本模块内存使用，对外 API 绝不透出。
+ */
+function parseOneBotConfigInternal(filePath, env = process.env) {
+  const target = String(filePath || (env && env.SNOW_CFG) || '').trim();
+  if (!target) return null;
+  try {
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return null;
+    const raw = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+    if (!raw || typeof raw !== 'object') return null;
+
+    const nets = raw.networks || raw.network || {};
+    const httpList = Array.isArray(nets.httpServers) ? nets.httpServers : [];
+    const wsList = Array.isArray(nets.wsServers)
+      ? nets.wsServers
+      : (Array.isArray(nets.websocketServers) ? nets.websocketServers : []);
+
+    const h = httpList.find((x) => x && x.enable !== false) || httpList[0] || null;
+    const w = wsList.find((x) => x && x.enable !== false) || wsList[0] || null;
+
+    const hPath = h && h.path && h.path !== '/' ? String(h.path) : '';
+    const wPath = w && w.path ? String(w.path) : '/';
+    const httpUrl = h && h.port
+      ? normalizeHttpUrl(`http://${normalizeHostForLocal(h.host)}:${h.port}${hPath}`)
+      : normalizeHttpUrl(h && h.url);
+    const wsUrl = w && w.port
+      ? normalizeWsUrl(`ws://${normalizeHostForLocal(w.host)}:${w.port}${wPath.startsWith('/') ? wPath : '/' + wPath}`)
+      : normalizeWsUrl(w && w.url);
+
+    const httpToken = String((h && (h.accessToken ?? h.token ?? h.access_token)) || '').trim();
+    const wsToken = String((w && (w.accessToken ?? w.token ?? w.access_token)) || '').trim();
+    const anyToken = httpToken || wsToken || String(raw.accessToken || raw.token || '').trim();
+
+    return {
+      source: filePath ? 'param' : 'env:SNOW_CFG',
+      httpUrl,
+      wsUrl,
+      hasToken: Boolean(anyToken),
+      _httpToken: httpToken || anyToken,
+      _wsToken: wsToken || anyToken,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 对外脱敏版 OneBot 配置读取（绝不暴露明文 token）。 */
+export function readOneBotConfigFile(filePath, env = process.env) {
+  const parsed = parseOneBotConfigInternal(filePath, env);
+  if (!parsed) return null;
+  return {
+    source: parsed.source,
+    httpUrl: parsed.httpUrl,
+    wsUrl: parsed.wsUrl,
+    hasToken: parsed.hasToken,
+  };
+}
+
+/** TCP 探测 WS 端口是否有人监听（零字节写入，纯连通性检查）。 */
+export function tcpProbeUrl(rawUrl, { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS } = {}) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || ''));
+  } catch {
+    return Promise.resolve({ reachable: false, latencyMs: 0, error: 'INVALID_URL' });
+  }
+  const host = u.hostname;
+  const port = Number(u.port || (u.protocol === 'wss:' || u.protocol === 'https:' ? 443 : 80));
+  if (!host || !Number.isFinite(port) || port <= 0 || port > 65535) {
+    return Promise.resolve({ reachable: false, latencyMs: 0, error: 'INVALID_PORT' });
+  }
+
+  const t0 = Date.now();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (reachable, error = null) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve({ reachable, latencyMs: Date.now() - t0, error });
+    };
+    const sock = net.createConnection({ host, port });
+    sock.setTimeout(Math.max(200, Number(timeoutMs) || DEFAULT_PROBE_TIMEOUT_MS), () => finish(false, 'TIMEOUT'));
+    sock.once('connect', () => finish(true, null));
+    sock.once('error', (err) => finish(false, String((err && err.code) || (err && err.message) || 'CONNECT_ERROR')));
+  });
+}
+
+async function probeSingleHttpGateway(httpUrl, { token = '', timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
+  const t0 = Date.now();
+  const base = normalizeHttpUrl(httpUrl);
+  if (!base) {
+    return {
+      url: String(httpUrl || ''),
+      reachable: false,
+      statusCode: 0,
+      latencyMs: 0,
+      authFailed: false,
+      loggedIn: false,
+      userId: '',
+      nickname: '',
+      error: 'INVALID_URL',
+    };
+  }
+
+  const doFetch = async (method) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, Math.max(300, Number(timeoutMs) || DEFAULT_PROBE_TIMEOUT_MS));
+    try {
+      const headers = { accept: 'application/json' };
+      if (token) headers.authorization = 'Bearer ' + token;
+      const init = { method, headers, signal: ctrl.signal };
+      if (method === 'POST') {
+        headers['content-type'] = 'application/json';
+        init.body = '{}';
+      }
+      return await fetchImpl(base + '/get_login_info', init);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res;
+  try {
+    res = await doFetch('GET');
+    // 部分 OneBot 实现仅允许 POST /get_login_info
+    if (res && res.status === 405) {
+      res = await doFetch('POST');
+    }
+  } catch (err) {
+    const isAbort = Boolean(err && err.name === 'AbortError');
+    const code = isAbort
+      ? 'TIMEOUT'
+      : String((err && err.cause && err.cause.code) || (err && err.code) || (err && err.message) || 'FETCH_FAILED');
+    return {
+      url: base,
+      reachable: false,
+      statusCode: 0,
+      latencyMs: Date.now() - t0,
+      authFailed: false,
+      loggedIn: false,
+      userId: '',
+      nickname: '',
+      error: redactSecret(code, [token]),
+    };
+  }
+
+  const latencyMs = Date.now() - t0;
+  const statusCode = Number(res && res.status) || 0;
+
+  let rawText = '';
+  try { rawText = await res.text(); } catch { rawText = ''; }
+  let body = null;
+  try { body = rawText ? JSON.parse(rawText) : null; } catch { body = null; }
+
+  const retcode = body && body.retcode != null && Number.isFinite(Number(body.retcode)) ? Number(body.retcode) : null;
+  const statusStr = body && typeof body.status === 'string' ? body.status.trim().toLowerCase() : '';
+  const wording = body && (body.wording || body.msg || body.message) ? String(body.wording || body.msg || body.message) : '';
+
+  const authFailed = statusCode === 401
+    || statusCode === 403
+    || retcode === 1403
+    || (statusCode >= 400 && /(?:unauthori[sz]ed|forbidden|invalid.*token|access.?token)/i.test(wording));
+
+  if (authFailed) {
+    return {
+      url: base,
+      reachable: true,
+      statusCode,
+      latencyMs,
+      authFailed: true,
+      loggedIn: false,
+      userId: '',
+      nickname: '',
+      error: redactSecret(wording || `HTTP ${statusCode}`, [token]),
+    };
+  }
+
+  const okPayload = res.ok && body && typeof body === 'object' && (statusStr === 'ok' || retcode === 0);
+  const data = okPayload && body.data && typeof body.data === 'object' ? body.data : null;
+  const rawUid = data && data.user_id != null ? String(data.user_id).trim() : '';
+  const validUid = Boolean(rawUid && rawUid !== '0' && rawUid !== 'null' && rawUid !== 'undefined');
+  const nickname = data && data.nickname != null ? String(data.nickname).trim() : '';
+
+  return {
+    url: base,
+    reachable: true,
+    statusCode,
+    latencyMs,
+    authFailed: false,
+    loggedIn: validUid,
+    userId: validUid ? rawUid : '',
+    nickname: validUid ? nickname : '',
+    error: validUid
+      ? null
+      : redactSecret(wording || (res.ok ? 'NOT_LOGGED_IN' : `HTTP ${statusCode}`), [token]),
+  };
+}
+
+async function probeQqGatewayInternal({
+  config = {},
+  onebotConfigPath = '',
+  httpUrl = '',
+  wsUrl = '',
+  token = '',
+  tokenEnv = '',
+  env = process.env,
+  timeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+  tcpProbeImpl = tcpProbeUrl,
+  discoverFallback = false,
+} = {}) {
+  const cfgIngOb = (config && config.events && config.events.ingress && config.events.ingress.onebot) || {};
+  const cfgEgOb = (config && config.events && config.events.egress && config.events.egress.onebot) || {};
+
+  const parsedObCfg = parseOneBotConfigInternal(onebotConfigPath, env);
+
+  const explicitHttp = normalizeHttpUrl(httpUrl);
+  const explicitWs = normalizeWsUrl(wsUrl);
+  const configHttp = normalizeHttpUrl(cfgEgOb.httpUrl);
+  const configWs = normalizeWsUrl(cfgIngOb.wsUrl);
+  const obCfgHttp = parsedObCfg ? parsedObCfg.httpUrl : '';
+  const obCfgWs = parsedObCfg ? parsedObCfg.wsUrl : '';
+
+  const httpCandidates = explicitHttp && !discoverFallback
+    ? [explicitHttp]
+    : uniqueStrings([explicitHttp, configHttp, obCfgHttp, ...DEFAULT_HTTP_CANDIDATES]);
+
+  const wsCandidates = explicitWs && !discoverFallback
+    ? [explicitWs]
+    : uniqueStrings([explicitWs, configWs, obCfgWs, ...DEFAULT_WS_CANDIDATES]);
+
+  // Token 优先级：显式参数 > OneBot 配置文件 > config 指定的 tokenEnv > 默认环境变量
+  const resolvedTokenEnv = String(
+    tokenEnv || cfgEgOb.tokenEnv || cfgIngOb.tokenEnv || ''
+  ).trim();
+  const envToken = resolvedTokenEnv && env ? String(env[resolvedTokenEnv] || '').trim() : '';
+  const defaultEnvToken = env ? String(env[DEFAULT_ONEBOT_TOKEN_ENV] || env.ONEBOT_TOKEN || '').trim() : '';
+
+  let secretToken = '';
+  let tokenSource = 'none';
+  if (String(token || '').trim()) {
+    secretToken = String(token).trim();
+    tokenSource = 'param';
+  } else if (parsedObCfg && (parsedObCfg._httpToken || parsedObCfg._wsToken)) {
+    secretToken = parsedObCfg._httpToken || parsedObCfg._wsToken;
+    tokenSource = 'onebot-config';
+  } else if (envToken) {
+    secretToken = envToken;
+    tokenSource = 'config-env';
+  } else if (defaultEnvToken) {
+    secretToken = defaultEnvToken;
+    tokenSource = 'env';
+  }
+
+  let selectedHttp = null;
+  const triedHttp = [];
+  for (const cand of httpCandidates) {
+    const r = await probeSingleHttpGateway(cand, { token: secretToken, timeoutMs, fetchImpl });
+    triedHttp.push({ url: r.url, reachable: r.reachable, statusCode: r.statusCode, error: r.error });
+    if (r.reachable) {
+      selectedHttp = r;
+      break;
+    }
+    if (!selectedHttp) selectedHttp = r;
+  }
+
+  let selectedWs = null;
+  const triedWs = [];
+  for (const cand of wsCandidates) {
+    const r = await tcpProbeImpl(cand, { timeoutMs });
+    const entry = { url: cand, reachable: Boolean(r && r.reachable), latencyMs: Number(r && r.latencyMs) || 0, error: (r && r.error) || null };
+    triedWs.push(entry);
+    if (entry.reachable) {
+      selectedWs = entry;
+      break;
+    }
+    if (!selectedWs) selectedWs = entry;
+  }
+
+  // 精准四态归类：ready | auth_failed | not_logged_in | gateway_offline
+  let status = 'gateway_offline';
+  let substatus = null;
+  let hint = '';
+  let nextAction = 'start_gateway';
+
+  if (!selectedHttp || !selectedHttp.reachable) {
+    status = 'gateway_offline';
+    substatus = selectedHttp && selectedHttp.error === 'TIMEOUT' ? 'timeout' : 'http_offline';
+    hint = '未检测到运行中的 OneBot / SnowLuma HTTP 网关（ECONNREFUSED / 超时）。请先启动 OneBot / SnowLuma / NapCat 网关并开启 HTTP 与正向 WS 服务。';
+    nextAction = 'start_gateway';
+  } else if (selectedHttp.authFailed) {
+    status = 'auth_failed';
+    substatus = selectedHttp.statusCode ? `http_${selectedHttp.statusCode}` : 'auth_error';
+    hint = '网关端口已连通，但 Token 鉴权失败（HTTP 401/403）。请核对 OneBot / SnowLuma 配置中的 accessToken，或填入正确 Token 后重试。';
+    nextAction = 'check_token';
+  } else if (!selectedHttp.loggedIn) {
+    status = 'not_logged_in';
+    substatus = 'qq_not_logged_in';
+    hint = 'OneBot / SnowLuma 网关已启动，但 QQ 尚未登录（get_login_info 未返回有效 user_id）。请在网关界面扫码登录 QQ 后再点击重试。';
+    nextAction = 'scan_qq_login';
+  } else if (!selectedWs || !selectedWs.reachable) {
+    status = 'gateway_offline';
+    substatus = 'ws_offline';
+    hint = 'HTTP 网关已登录 QQ，但正向 WebSocket 端口未连通。请在 OneBot / SnowLuma 网关中启用正向 WS 服务（默认 3003 / 3001 / 6700）后重试。';
+    nextAction = 'enable_ws';
+  } else {
+    status = 'ready';
+    substatus = null;
+    hint = `QQ 网关已完全就绪（账号 ${selectedHttp.nickname || selectedHttp.userId}，HTTP 与正向 WS 双通）。`;
+    nextAction = 'ready';
+  }
+
+  const configSource = explicitHttp || explicitWs
+    ? 'explicit'
+    : (parsedObCfg && (selectedHttp?.url === obCfgHttp || selectedWs?.url === obCfgWs))
+      ? 'onebot-config'
+      : (configHttp && selectedHttp?.url === configHttp)
+        ? 'config.json'
+        : (selectedHttp && selectedHttp.reachable)
+          ? 'discovered'
+          : 'default';
+
+  const publicProbe = {
+    ok: status === 'ready',
+    status,
+    substatus,
+    http: {
+      url: selectedHttp ? selectedHttp.url : (httpCandidates[0] || ''),
+      reachable: Boolean(selectedHttp && selectedHttp.reachable),
+      statusCode: selectedHttp ? selectedHttp.statusCode : 0,
+      latencyMs: selectedHttp ? selectedHttp.latencyMs : 0,
+      error: selectedHttp ? selectedHttp.error : 'NO_CANDIDATE',
+    },
+    ws: {
+      url: selectedWs ? selectedWs.url : (wsCandidates[0] || ''),
+      reachable: Boolean(selectedWs && selectedWs.reachable),
+      latencyMs: selectedWs ? selectedWs.latencyMs : 0,
+      error: selectedWs ? selectedWs.error : 'NO_CANDIDATE',
+    },
+    login: {
+      loggedIn: Boolean(selectedHttp && selectedHttp.loggedIn),
+      userId: selectedHttp ? selectedHttp.userId : '',
+      nickname: selectedHttp ? selectedHttp.nickname : '',
+    },
+    hasToken: Boolean(secretToken),
+    tokenEnv: resolvedTokenEnv || (secretToken ? DEFAULT_ONEBOT_TOKEN_ENV : ''),
+    tokenSource,
+    configSource,
+    onebotConfigLoaded: Boolean(parsedObCfg),
+    candidatesTried: {
+      http: triedHttp,
+      ws: triedWs,
+    },
+    hint,
+    nextAction,
+    probedAt: new Date().toISOString(),
+  };
+
+  return { probe: publicProbe, secretToken };
+}
+
+/**
+ * 探诊 QQ / OneBot 网关（纯只读，0 写盘，绝不回显明文 token）。
+ */
+export async function probeQqGateway(opts = {}) {
+  const { probe } = await probeQqGatewayInternal(opts);
+  return probe;
+}
+
+function writeJsonAtomic(filePath, data) {
+  const abs = path.resolve(String(filePath));
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const tmp = `${abs}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, abs);
+}
+
+/**
+ * 一键打通 Aurabot QQ / OneBot 连接：
+ *   1. 只读模式下直接 403 SOUL_READONLY 拒绝；
+ *   2. 自动探测 OneBot HTTP/WS 与登录状态；
+ *   3. 内存注入 token 环境变量（绝不写明文进 config.json）；
+ *   4. 原子更新 config.json（.tmp → rename）；
+ *   5. 热刷新 outbox 并重置 eventsIngress giveup 退避立刻拉起 WS 重连。
+ */
+export async function connectQqOneClick({
+  config = {},
+  configPath = '',
+  eventsIngress = null,
+  outbox = null,
+  aurabot = null,
+  options = {},
+  env = process.env,
+  onReloadIngress = null,
+  onReloadOutbox = null,
+  fetchImpl = globalThis.fetch,
+  tcpProbeImpl = tcpProbeUrl,
+} = {}) {
+  if (readonlyEnabled()) {
+    return {
+      ...rejection('http', {
+        key: 'POST /api/aurabot/qq-connect',
+        why: 'AGENT_SOUL_READONLY=1：只读模式下禁止写 config.json 或重连 QQ 通道',
+      }, { method: 'POST', path: '/api/aurabot/qq-connect' }),
+      httpStatus: 403,
+      connected: false,
+      steps: [],
+    };
+  }
+
+  const opts = options && typeof options === 'object' ? options : {};
+  const steps = [];
+
+  // Step 1: 探诊网关
+  const { probe, secretToken } = await probeQqGatewayInternal({
+    config,
+    onebotConfigPath: opts.onebotConfigPath || '',
+    httpUrl: opts.httpUrl || '',
+    wsUrl: opts.wsUrl || '',
+    token: opts.token || '',
+    tokenEnv: opts.tokenEnv || '',
+    env,
+    timeoutMs: opts.timeoutMs || DEFAULT_PROBE_TIMEOUT_MS,
+    fetchImpl,
+    tcpProbeImpl,
+    discoverFallback: Boolean(opts.discoverFallback),
+  });
+
+  steps.push({
+    id: 'probe_gateway',
+    ok: probe.status === 'ready',
+    status: probe.status,
+    detail: probe.hint,
+  });
+
+  const forceWrite = Boolean(opts.forceWrite);
+  if (probe.status !== 'ready' && !forceWrite) {
+    return {
+      ok: false,
+      httpStatus: 200,
+      connected: false,
+      status: probe.status,
+      substatus: probe.substatus,
+      steps,
+      probe,
+      nextAction: probe.nextAction,
+      hint: probe.hint,
+    };
+  }
+
+  const finalHttpUrl = normalizeHttpUrl(opts.httpUrl) || probe.http.url;
+  const finalWsUrl = normalizeWsUrl(opts.wsUrl) || probe.ws.url;
+  if (!finalHttpUrl || !finalWsUrl) {
+    steps.push({ id: 'validate_endpoints', ok: false, detail: '缺少有效的 HTTP 或 WS 地址' });
+    return {
+      ok: false,
+      httpStatus: 400,
+      connected: false,
+      status: probe.status,
+      steps,
+      probe,
+      nextAction: 'start_gateway',
+      hint: '请提供有效的 OneBot HTTP 与正向 WS 地址。',
+    };
+  }
+
+  // Step 2: 内存环境变量注入 Token（config.json 仅保存 tokenEnv 名称，绝不落明文！）
+  const requestedTokenEnv = String(
+    opts.tokenEnv
+    || (config.events && config.events.ingress && config.events.ingress.onebot && config.events.ingress.onebot.tokenEnv)
+    || (config.events && config.events.egress && config.events.egress.onebot && config.events.egress.onebot.tokenEnv)
+    || (secretToken ? DEFAULT_ONEBOT_TOKEN_ENV : '')
+  ).trim();
+  const effectiveTokenEnv = /^[A-Za-z_][A-Za-z0-9_]*$/.test(requestedTokenEnv) ? requestedTokenEnv : '';
+
+  if (secretToken && effectiveTokenEnv && env) {
+    env[effectiveTokenEnv] = secretToken;
+    steps.push({
+      id: 'inject_token_env',
+      ok: true,
+      detail: `已将鉴权凭据注入进程内存环境变量 ${effectiveTokenEnv}（不写明文入磁盘配置）`,
+    });
+  } else {
+    steps.push({
+      id: 'inject_token_env',
+      ok: true,
+      detail: effectiveTokenEnv ? `沿用环境变量引用 ${effectiveTokenEnv}` : '网关无须 Token（未设置 tokenEnv）',
+    });
+  }
+
+  // Step 3: 原子更新 config.json（.tmp → rename）并同步刷新内存 config
+  const cfgEvents = (config.events && typeof config.events === 'object') ? config.events : {};
+  const cfgIng = (cfgEvents.ingress && typeof cfgEvents.ingress === 'object') ? cfgEvents.ingress : {};
+  const cfgIngOb = (cfgIng.onebot && typeof cfgIng.onebot === 'object') ? cfgIng.onebot : {};
+  const cfgEg = (cfgEvents.egress && typeof cfgEvents.egress === 'object') ? cfgEvents.egress : {};
+  const cfgEgOb = (cfgEg.onebot && typeof cfgEg.onebot === 'object') ? cfgEg.onebot : {};
+  const cfgAb = (config.aurabot && typeof config.aurabot === 'object') ? config.aurabot : {};
+
+  const nextIngressOnebot = {
+    ...cfgIngOb,
+    wsUrl: finalWsUrl,
+    tokenEnv: effectiveTokenEnv,
+    ...(probe.login.userId ? { selfId: String(probe.login.userId) } : {}),
+  };
+  const nextEgressOnebot = {
+    ...cfgEgOb,
+    httpUrl: finalHttpUrl,
+    tokenEnv: effectiveTokenEnv,
+  };
+
+  // 更新内存中的 config 对象
+  config.events = {
+    ...cfgEvents,
+    ingress: {
+      ...cfgIng,
+      mode: 'direct-ws',
+      onebot: nextIngressOnebot,
+    },
+    egress: {
+      ...cfgEg,
+      mode: 'onebot-http',
+      onebot: nextEgressOnebot,
+    },
+  };
+  config.aurabot = {
+    ...cfgAb,
+    enabled: true,
+    runtime: 'native',
+  };
+
+  if (configPath) {
+    let diskCfg = {};
+    try {
+      if (fs.existsSync(configPath)) {
+        diskCfg = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')) || {};
+      }
+    } catch {
+      diskCfg = {};
+    }
+    const diskEvents = (diskCfg.events && typeof diskCfg.events === 'object') ? diskCfg.events : {};
+    const diskIng = (diskEvents.ingress && typeof diskEvents.ingress === 'object') ? diskEvents.ingress : {};
+    const diskIngOb = (diskIng.onebot && typeof diskIng.onebot === 'object') ? diskIng.onebot : {};
+    const diskEg = (diskEvents.egress && typeof diskEvents.egress === 'object') ? diskEvents.egress : {};
+    const diskEgOb = (diskEg.onebot && typeof diskEg.onebot === 'object') ? diskEg.onebot : {};
+    const diskAb = (diskCfg.aurabot && typeof diskCfg.aurabot === 'object') ? diskCfg.aurabot : {};
+
+    const nextDiskCfg = {
+      ...diskCfg,
+      events: {
+        ...diskEvents,
+        ingress: {
+          ...diskIng,
+          mode: 'direct-ws',
+          onebot: {
+            ...diskIngOb,
+            wsUrl: finalWsUrl,
+            tokenEnv: effectiveTokenEnv,
+            ...(probe.login.userId ? { selfId: String(probe.login.userId) } : {}),
+          },
+        },
+        egress: {
+          ...diskEg,
+          mode: 'onebot-http',
+          onebot: {
+            ...diskEgOb,
+            httpUrl: finalHttpUrl,
+            tokenEnv: effectiveTokenEnv,
+          },
+        },
+      },
+      aurabot: {
+        ...diskAb,
+        enabled: true,
+        runtime: 'native',
+      },
+    };
+
+    try {
+      writeJsonAtomic(configPath, nextDiskCfg);
+      steps.push({
+        id: 'write_config',
+        ok: true,
+        detail: '已原子更新 config.json（events.ingress=direct-ws、events.egress=onebot-http、aurabot.runtime=native）',
+      });
+    } catch (err) {
+      const msg = redactSecret(String((err && err.message) || err), [secretToken]);
+      steps.push({ id: 'write_config', ok: false, detail: '原子写 config.json 失败：' + msg });
+      return {
+        ok: false,
+        httpStatus: 500,
+        connected: false,
+        status: probe.status,
+        steps,
+        probe,
+        nextAction: 'check_permissions',
+        hint: '写入 config.json 失败：' + msg,
+      };
+    }
+  } else {
+    steps.push({ id: 'write_config', ok: true, detail: '未提供 configPath，已仅更新内存运行配置' });
+  }
+
+  // Step 4: 热刷新出站口 Outbox
+  let outboxRefreshed = false;
+  try {
+    if (typeof onReloadOutbox === 'function') {
+      await Promise.resolve(onReloadOutbox({
+        mode: 'onebot-http',
+        httpUrl: finalHttpUrl,
+        tokenEnv: effectiveTokenEnv,
+        config,
+      }));
+      outboxRefreshed = true;
+    } else if (outbox && typeof outbox.reconfigure === 'function') {
+      await Promise.resolve(outbox.reconfigure({ mode: 'onebot-http', baseUrl: finalHttpUrl, tokenEnv: effectiveTokenEnv }));
+      outboxRefreshed = true;
+    } else if (outbox && typeof outbox.reload === 'function') {
+      await Promise.resolve(outbox.reload({ mode: 'onebot-http', baseUrl: finalHttpUrl, tokenEnv: effectiveTokenEnv }));
+      outboxRefreshed = true;
+    }
+    steps.push({
+      id: 'refresh_outbox',
+      ok: true,
+      refreshed: outboxRefreshed,
+      detail: outboxRefreshed
+        ? `已热刷新出站通道 Outbox → ${finalHttpUrl}`
+        : '配置已写入，出站口将在重启或下次刷新时生效',
+    });
+  } catch (err) {
+    steps.push({
+      id: 'refresh_outbox',
+      ok: false,
+      detail: '出站通道热刷新失败：' + redactSecret(String((err && err.message) || err), [secretToken]),
+    });
+  }
+
+  // Step 5: 热重连入站 WS（重置 giveup 退避并拉起连接）
+  let ingressReconnected = false;
+  try {
+    if (typeof onReloadIngress === 'function') {
+      await Promise.resolve(onReloadIngress({
+        mode: 'direct-ws',
+        wsUrl: finalWsUrl,
+        tokenEnv: effectiveTokenEnv,
+        selfId: probe.login.userId || '',
+        config,
+      }));
+      ingressReconnected = true;
+    } else if (eventsIngress && typeof eventsIngress.reconnect === 'function') {
+      await Promise.resolve(eventsIngress.reconnect({ wsUrl: finalWsUrl, tokenEnv: effectiveTokenEnv }));
+      ingressReconnected = true;
+    } else if (eventsIngress && typeof eventsIngress.restart === 'function') {
+      await Promise.resolve(eventsIngress.restart({ wsUrl: finalWsUrl, tokenEnv: effectiveTokenEnv }));
+      ingressReconnected = true;
+    } else if (eventsIngress && typeof eventsIngress.stop === 'function' && typeof eventsIngress.start === 'function') {
+      eventsIngress.stop('qq-connect-reconnect', { finalSnapshot: false });
+      await Promise.resolve(eventsIngress.start());
+      ingressReconnected = true;
+    }
+    steps.push({
+      id: 'reconnect_ingress',
+      ok: true,
+      reconnected: ingressReconnected,
+      detail: ingressReconnected
+        ? `已重置入站退避并拉起正向 WS 连接 → ${finalWsUrl}`
+        : '入站配置已写入，重启 Core 后立即生效',
+    });
+  } catch (err) {
+    steps.push({
+      id: 'reconnect_ingress',
+      ok: false,
+      detail: '入站 WS 热重连失败：' + redactSecret(String((err && err.message) || err), [secretToken]),
+    });
+  }
+
+  // Step 6: 可选通知 Aurabot 运行时刷新（不阻断主回执）
+  if (aurabot && typeof aurabot.refreshGateway === 'function') {
+    try {
+      await Promise.resolve(aurabot.refreshGateway({ httpUrl: finalHttpUrl, wsUrl: finalWsUrl }));
+      steps.push({ id: 'notify_aurabot', ok: true, detail: '已通知内置 Aurabot 同步最新网关端点' });
+    } catch { /* ignore */ }
+  }
+
+  const connected = probe.status === 'ready';
+  return {
+    ok: true,
+    httpStatus: 200,
+    connected,
+    status: probe.status,
+    substatus: probe.substatus,
+    steps,
+    config: {
+      ingressMode: 'direct-ws',
+      wsUrl: finalWsUrl,
+      egressMode: 'onebot-http',
+      httpUrl: finalHttpUrl,
+      tokenEnv: effectiveTokenEnv,
+      hasToken: Boolean(secretToken),
+      selfId: probe.login.userId || '',
+      aurabotEnabled: true,
+      aurabotRuntime: 'native',
+    },
+    probe,
+    nextAction: connected ? 'connected' : probe.nextAction,
+    hint: connected
+      ? `QQ / OneBot 通道已一键打通（${probe.login.nickname || probe.login.userId}），入站 WS 与出站 HTTP 均已就绪！`
+      : `配置已保存，但通道尚未完全就绪：${probe.hint}`,
+  };
+}
+
+function sendJson(res, code, obj, headOnly = false) {
+  if (!res || res.writableEnded || res.headersSent) return;
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(headOnly ? undefined : body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (c) => {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(String(c));
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        try { req.destroy(); } catch {}
+        reject(new Error('请求体超过上限'));
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (!total) return resolve({});
+      try {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return resolve(parsed);
+        reject(new Error('请求体必须是 JSON 对象'));
+      } catch {
+        reject(new Error('JSON 解析失败'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+export function isAurabotQqConnectPath(pathname) {
+  const p = String(pathname || '');
+  return p === '/api/aurabot/qq-probe' || p === '/api/aurabot/qq-connect';
+}
+
+/**
+ * HTTP 路由处理器：
+ *   - GET  /api/aurabot/qq-probe   （只读探诊，0 写盘，绝不回显 token）
+ *   - POST /api/aurabot/qq-connect （一键打通，拒只读）
+ */
+export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
+  const p = String(pathname || '');
+  if (!isAurabotQqConnectPath(p)) return false;
+
+  const method = String((req && req.method) || 'GET').toUpperCase();
+
+  if (p === '/api/aurabot/qq-probe') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { ok: false, error: '只支持 GET /api/aurabot/qq-probe' });
+      return true;
+    }
+    let u = null;
+    try { u = new URL(req.url, 'http://localhost'); } catch { u = null; }
+    const sp = u ? u.searchParams : new URLSearchParams();
+    try {
+      const probe = await probeQqGateway({
+        config: deps.config || {},
+        onebotConfigPath: sp.get('onebotConfigPath') || '',
+        httpUrl: sp.get('httpUrl') || '',
+        wsUrl: sp.get('wsUrl') || '',
+        tokenEnv: sp.get('tokenEnv') || '',
+        env: deps.env || process.env,
+        timeoutMs: Number(sp.get('timeoutMs')) || DEFAULT_PROBE_TIMEOUT_MS,
+        fetchImpl: deps.fetchImpl || globalThis.fetch,
+        tcpProbeImpl: deps.tcpProbeImpl || tcpProbeUrl,
+      });
+      sendJson(res, 200, probe, method === 'HEAD');
+    } catch (err) {
+      sendJson(res, 500, { ok: false, status: 'gateway_offline', error: String((err && err.message) || err).slice(0, 200) }, method === 'HEAD');
+    }
+    return true;
+  }
+
+  // POST /api/aurabot/qq-connect
+  if (method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '只支持 POST /api/aurabot/qq-connect' });
+    return true;
+  }
+  if (readonlyEnabled()) {
+    sendJson(
+      res,
+      403,
+      rejection('http', {
+        key: 'POST /api/aurabot/qq-connect',
+        why: 'AGENT_SOUL_READONLY=1：只读模式下禁止写 config.json 或重连 QQ 通道',
+      }, { method: 'POST', path: '/api/aurabot/qq-connect' })
+    );
+    return true;
+  }
+
+  let body;
+  try {
+    body = req.body && typeof req.body === 'object' ? req.body : await readJsonBody(req);
+  } catch (err) {
+    sendJson(res, 400, { ok: false, error: String((err && err.message) || err) });
+    return true;
+  }
+
+  try {
+    const result = await connectQqOneClick({
+      config: deps.config || {},
+      configPath: deps.configPath || '',
+      eventsIngress: typeof deps.getEventsIngress === 'function' ? deps.getEventsIngress() : (deps.eventsIngress || null),
+      outbox: typeof deps.getOutbox === 'function' ? deps.getOutbox() : (deps.outbox || null),
+      aurabot: typeof deps.getAurabot === 'function' ? deps.getAurabot() : (deps.aurabot || null),
+      options: body,
+      env: deps.env || process.env,
+      onReloadIngress: deps.onReloadIngress || null,
+      onReloadOutbox: deps.onReloadOutbox || null,
+      fetchImpl: deps.fetchImpl || globalThis.fetch,
+      tcpProbeImpl: deps.tcpProbeImpl || tcpProbeUrl,
+    });
+    const code = result.httpStatus || (result.ok ? 200 : 400);
+    const { httpStatus: _ignored, ...payload } = result;
+    sendJson(res, code, payload);
+  } catch (err) {
+    sendJson(res, 500, { ok: false, connected: false, error: String((err && err.message) || err).slice(0, 200) });
+  }
+  return true;
+}

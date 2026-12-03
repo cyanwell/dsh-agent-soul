@@ -202,6 +202,7 @@ function makeSanitizer(guardRedact) {
 export function createFederationMesh({
   dataDir = null,
   control = null,
+  sessionRouter = null,
   harnessesProvider = null,
   guardRedact = null,
   onMessage = null,
@@ -213,6 +214,7 @@ export function createFederationMesh({
   wsTimeoutMs = DEFAULT_WS_TIMEOUT_MS,
   nowFn = Date.now,
 } = {}) {
+  let routerRef = sessionRouter || null;
   const fedDir = dataDir ? path.join(path.resolve(dataDir), 'federation') : null;
   const messagesFile = fedDir ? path.join(fedDir, 'messages.jsonl') : null;
   const peersFile = fedDir ? path.join(fedDir, 'peers.json') : null;
@@ -787,17 +789,74 @@ export function createFederationMesh({
     // 发送方活跃记账
     touchPeerActivity(fromPeer);
 
-    // 双通道投递：在线 WS 宿主优先直推 + 同步留存审计副本
-    const wsHost = findLiveWsHost(toPeer);
-    if (wsHost) {
-      envelope.delivery.wsHostId = wsHost.id;
-      const wsRes = await tryWsDeliver(wsHost, envelope);
-      if (wsRes.delivered) {
-        envelope.status = 'delivered-ws';
-        envelope.delivery.channel = 'ws-push';
-        envelope.delivery.wsDelivered = true;
-      } else {
-        envelope.delivery.fallbackReason = wsRes.reason || 'ws-fallback';
+    // 真实会话路由优先通道：当绑定了 sessionRouter 且请求指定了目标会话/工作区或显式 deliverToSession=true
+    let sessionDelivery = null;
+    const wantSessionDeliver = Boolean(
+      routerRef
+      && typeof routerRef.deliverToHostSession === 'function'
+      && input.skipSessionRouter !== true
+      && (input.deliverToSession === true || input.sessionId || input.workspace || input.projectId)
+    );
+    if (wantSessionDeliver) {
+      try {
+        const sRes = await routerRef.deliverToHostSession({
+          host: toPeer,
+          workspace: input.workspace,
+          projectId: input.projectId,
+          workspaceId: input.workspaceId,
+          sessionId: input.sessionId,
+          message: envelope.body,
+          title: envelope.title,
+          from: fromPeer,
+          kind,
+          autoHeal: input.autoHeal,
+          metadata: input.metadata || envelope.payload,
+          correlationId: envelope.correlationId,
+          skipInboxFallback: true,
+        });
+        sessionDelivery = sRes;
+        if (sRes && sRes.ok === true && sRes.delivered === true) {
+          envelope.status = 'delivered-session';
+          envelope.delivery.channel = 'host-session';
+          envelope.delivery.sessionDelivered = true;
+          envelope.delivery.sessionDelivery = {
+            host: sRes.host,
+            channel: sRes.channel || null,
+            workspace: sRes.workspace || null,
+            originalSessionId: sRes.originalSessionId || null,
+            resolvedSessionId: sRes.resolvedSessionId || null,
+            healed: Boolean(sRes.healed),
+            healAction: sRes.healAction || null,
+          };
+        } else {
+          envelope.delivery.fallbackReason = (sRes && (sRes.code || sRes.stage || sRes.error)) || 'session-deliver-fallback';
+          envelope.delivery.sessionDelivery = sRes ? {
+            ok: false,
+            code: sRes.code || null,
+            stage: sRes.stage || null,
+            workspace: sRes.workspace || null,
+            originalSessionId: sRes.originalSessionId || null,
+            resolvedSessionId: sRes.resolvedSessionId || null,
+          } : null;
+        }
+      } catch (e) {
+        envelope.delivery.fallbackReason = redactHome(String((e && e.message) || e)).slice(0, 200);
+      }
+    }
+
+    // 双通道投递：若未通过真实会话直投成功，在线 WS 宿主优先直推 federation/deliver + 同步留存审计副本
+    if (envelope.status !== 'delivered-session') {
+      const wsHost = findLiveWsHost(toPeer);
+      if (wsHost) {
+        envelope.delivery.wsHostId = wsHost.id;
+        const wsRes = await tryWsDeliver(wsHost, envelope);
+        if (wsRes.delivered) {
+          envelope.status = 'delivered-ws';
+          envelope.delivery.channel = 'ws-push';
+          envelope.delivery.wsDelivered = true;
+        } else {
+          envelope.delivery.fallbackReason = wsRes.reason || envelope.delivery.fallbackReason || 'ws-fallback';
+        }
       }
     }
 
@@ -820,6 +879,12 @@ export function createFederationMesh({
       status: envelope.status,
       deliveredVia: envelope.delivery.channel,
       redacted: envelope.redacted,
+      ...(sessionDelivery ? {
+        sessionDelivery,
+        healed: Boolean(sessionDelivery.healed),
+        resolvedSessionId: sessionDelivery.resolvedSessionId || null,
+        workspace: sessionDelivery.workspace || null,
+      } : {}),
       message: envelope,
     };
   }
@@ -1180,6 +1245,12 @@ export function createFederationMesh({
     getMessage(id) {
       const m = messageById.get(String(id || ''));
       return m ? { ...m } : null;
+    },
+    setSessionRouter(router) {
+      routerRef = router || null;
+    },
+    getSessionRouter() {
+      return routerRef;
     },
     files: Object.freeze({
       dir: fedDir,

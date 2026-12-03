@@ -5,12 +5,16 @@
 //   GET  /api/federation/topology      只读：跨平台协作星图拓扑（nodes / edges / stats / recentMessages）
 //   GET  /api/federation/messages      只读：最近脱敏消息记录（支持 ?limit=&peer=&kind=&correlationId=）
 //   GET  /api/federation/inbox?peer=   只读：查询指定平台信箱（支持 ?peer=<id>&unreadOnly=true&limit=20&kind=）
+//   GET  /api/federation/workspaces    只读：查看各宿主专属通信工作区配置与活跃会话路由映射
+//   POST /api/federation/workspaces    需 token + 非只读：配置宿主专属通信工作区与默认会话
+//   POST /api/federation/deliver       需 token + 非只读：按目标宿主+工作区+会话 ID 真实投递（含自愈拉起）
 //   POST /api/federation/register      需 token：平台节点签到注册
 //   POST /api/federation/send          需 token：跨平台发送消息 / 派任务 / 交接 / 广播
 //   POST /api/federation/reply         需 token：回复消息并自动路由回源平台
 //   POST /api/federation/ack           需 token：签收消息已读已处理
 
 import crypto from 'node:crypto';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB 上限
 
@@ -92,11 +96,14 @@ export function isFederationPath(pathname) {
  * 联邦 HTTP 路由处理器。
  * 约定：路径属于 /api/federation/* 时处理并返回 true，否则返回 false。
  */
-export async function handleFederationApi(req, res, pathname, { mesh, auth = null } = {}) {
+export async function handleFederationApi(req, res, pathname, { mesh, sessionRouter = null, auth = null, readonly = undefined } = {}) {
   const p = String(pathname || '');
   if (!isFederationPath(p)) return false;
 
-  if (!mesh) {
+  const router = sessionRouter || (mesh && typeof mesh.getSessionRouter === 'function' ? mesh.getSessionRouter() : null) || globalThis.__sessionRouter || null;
+  const isReadonly = typeof readonly === 'boolean' ? readonly : readonlyEnabled();
+
+  if (!mesh && p !== '/api/federation/workspaces' && p !== '/api/federation/deliver') {
     sendJson(res, 503, { ok: false, code: 'FEDERATION_UNAVAILABLE', error: '联邦通信总线未初始化' });
     return true;
   }
@@ -114,9 +121,29 @@ export async function handleFederationApi(req, res, pathname, { mesh, auth = nul
       });
       return true;
     }
+    if (isReadonly) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止跨平台联邦写入或真实会话投递',
+      });
+      return true;
+    }
   }
 
   // ── 只读 GET 路由（严禁落盘副作用） ─────────────────────────────────────
+
+  if (method === 'GET' && p === '/api/federation/workspaces') {
+    if (!router) {
+      sendJson(res, 503, { ok: false, code: 'SESSION_ROUTER_UNAVAILABLE', error: '跨宿主会话路由器未初始化' });
+      return true;
+    }
+    sendJson(res, 200, router.getHostWorkspaces());
+    return true;
+  }
 
   if (method === 'GET' && p === '/api/federation/peers') {
     const peers = mesh.listPeers();
@@ -159,7 +186,57 @@ export async function handleFederationApi(req, res, pathname, { mesh, auth = nul
     return true;
   }
 
-  // ── 写操作 POST 路由（需 token） ─────────────────────────────────────────
+  // ── 写操作 POST 路由（需 token + 非只读） ─────────────────────────────────
+
+  if (method === 'POST' && p === '/api/federation/workspaces') {
+    if (!router) {
+      sendJson(res, 503, { ok: false, code: 'SESSION_ROUTER_UNAVAILABLE', error: '跨宿主会话路由器未初始化' });
+      return true;
+    }
+    let body;
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, error: String((e && e.message) || e) }); return true; }
+
+    if (body.hostWorkspaces && typeof body.hostWorkspaces === 'object' && !Array.isArray(body.hostWorkspaces)) {
+      const updated = {};
+      for (const [hostKey, spec] of Object.entries(body.hostWorkspaces)) {
+        const r = router.configureHostWorkspace(hostKey, spec);
+        if (!r.ok) {
+          sendJson(res, r.code === 'SOUL_READONLY' ? 403 : 400, r);
+          return true;
+        }
+        updated[r.host] = r.config;
+      }
+      sendJson(res, 200, { ok: true, updated, ...router.getHostWorkspaces() });
+      return true;
+    }
+
+    const host = body.host || body.targetHost || '';
+    const r = router.configureHostWorkspace(host, body);
+    const code = r.ok ? 200 : (r.code === 'SOUL_READONLY' ? 403 : 400);
+    sendJson(res, code, r.ok ? { ...r, ...router.getHostWorkspaces() } : r);
+    return true;
+  }
+
+  if (method === 'POST' && p === '/api/federation/deliver') {
+    if (!router) {
+      sendJson(res, 503, { ok: false, code: 'SESSION_ROUTER_UNAVAILABLE', error: '跨宿主会话路由器未初始化' });
+      return true;
+    }
+    let body;
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, error: String((e && e.message) || e) }); return true; }
+    const result = await router.deliverToHostSession(body);
+    const code = result.ok
+      ? 200
+      : (result.code === 'SOUL_READONLY'
+        ? 403
+        : (result.code === 'HOST_OFFLINE' || result.stage === 'ls_unavailable'
+          ? 503
+          : (result.code === 'SESSION_NOT_FOUND' ? 404 : 400)));
+    sendJson(res, code, result);
+    return true;
+  }
 
   if (method === 'POST' && p === '/api/federation/register') {
     let body;

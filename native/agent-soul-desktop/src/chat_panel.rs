@@ -1,0 +1,3912 @@
+use crate::api::{ApiExtEvent, ApiHub};
+use crate::models::{
+    HealthResponse, PromptPreviewResponse, QuestionItem, SessionFrame, SessionMeta,
+    StatusResponse, TurnStreamEvent,
+};
+use crate::theme::palette;
+use crate::ui_kit::{
+    action_pill_button, paint_fading_hairline, paint_glass_panel, paint_glass_panel_into_slot,
+    paint_icon, paint_pill_tray_into_slot, paint_radial_glow, paint_vertical_fading_hairline,
+    status_beacon, IconKind,
+};
+use egui::text::LayoutJob;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
+    Margin, Modifiers, Order, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind,
+    TextFormat, Ui,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// 供零豆腐块自检审计的对话工作台固定中文标签（严禁任何易乱码 Unicode / Emoji 符号）
+#[allow(dead_code)]
+pub(crate) const CHAT_PANEL_UI_LABELS: &[&str] = &[
+    "+ 新会话",
+    "按时间",
+    "按标题",
+    "仅 v4",
+    "Prompt 预览",
+    "换气整理",
+    "深度思考 / 推理过程",
+    "继续执行 (+80 步)",
+    "继续续航 (无限)",
+    "120 步",
+    "300 步",
+    "无限续航",
+    "停止",
+    "发送",
+    "插话纠偏",
+    "实时体征",
+    "待你拍板 ask_user",
+    "实时工具轨迹",
+    "系统提示词预览",
+    "复制全文",
+    "关闭",
+    "帮我排查当前体征与记忆状态",
+    "检索 ECHO 里的关键脉络",
+    "梳理今天的工作待办",
+    "复制代码",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSortMode {
+    ByTime,
+    ByTitle,
+    V4Only,
+}
+
+impl SessionSortMode {
+    pub const ALL: [Self; 3] = [Self::ByTime, Self::ByTitle, Self::V4Only];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::ByTime => "按时间",
+            Self::ByTitle => "按标题",
+            Self::V4Only => "仅 v4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepBudget {
+    Preset120,
+    Preset300,
+    Unlimited,
+}
+
+impl StepBudget {
+    pub const ALL: [Self; 3] = [Self::Preset120, Self::Preset300, Self::Unlimited];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Preset120 => "120 步",
+            Self::Preset300 => "300 步",
+            Self::Unlimited => "无限续航",
+        }
+    }
+
+    pub fn to_max_steps(self) -> Option<u32> {
+        match self {
+            Self::Preset120 => Some(120),
+            Self::Preset300 => Some(300),
+            Self::Unlimited => Some(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Warn,
+    Error,
+    Success,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatEntry {
+    User {
+        text: String,
+        time: Option<String>,
+        is_steer: bool,
+    },
+    Assistant {
+        text: String,
+        reasoning: String,
+        reasoning_open: bool,
+        streaming: bool,
+        time: Option<String>,
+    },
+    ToolCall {
+        call_id: Option<String>,
+        name: String,
+        args_summary: String,
+        result_summary: Option<String>,
+        ok: Option<bool>,
+        parallel: bool,
+        expanded: bool,
+    },
+    HmmPush {
+        ptr: String,
+        snippet: String,
+        weight: f64,
+        topic_shifted: bool,
+    },
+    SystemNotice {
+        kind: NoticeKind,
+        title: String,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct StepLimitBanner {
+    pub step: u32,
+    pub max_steps: u32,
+    pub can_continue: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolTraceEntry {
+    pub call_id: Option<String>,
+    pub name: String,
+    pub summary: String,
+    pub ok: Option<bool>,
+    pub parallel: bool,
+}
+
+/// 原生流式对话 & 完全体 Harness 工作台状态
+pub struct ChatPanelState {
+    pub initialized: bool,
+
+    // 左栏：会话列表
+    pub sessions: Vec<SessionMeta>,
+    pub sessions_loading: bool,
+    pub sessions_error: Option<String>,
+    pub session_filter: String,
+    pub session_sort: SessionSortMode,
+    pub selected_session_id: Option<String>,
+    pub selected_session_title: Option<String>,
+    pub frames_loading: bool,
+    pub frames_error: Option<String>,
+
+    // 中栏：对话消息流 & 真 SSE 实时流态
+    pub messages: Vec<ChatEntry>,
+    pub streaming: bool,
+    pub streaming_session_id: Option<String>,
+    pub current_step: u32,
+    pub active_max_steps: u32,
+    pub active_unlimited: bool,
+    pub active_safety_cap: Option<u32>,
+    pub step_budget: StepBudget,
+    pub step_limit_banner: Option<StepLimitBanner>,
+    pub auto_scroll_bottom: bool,
+
+    // 输入坞与控制动作
+    pub input_text: String,
+    pub pending_first_message: Option<String>,
+    pub create_session_busy: bool,
+    pub steer_busy: bool,
+    pub abort_busy: bool,
+    pub compact_busy: bool,
+    pub last_compact_note: Option<String>,
+
+    // Prompt 预览暗玻璃模态窗
+    pub prompt_modal_open: bool,
+    pub prompt_loading: bool,
+    pub prompt_preview: Option<PromptPreviewResponse>,
+    pub prompt_error: Option<String>,
+    pub prompt_copied_until: f32,
+
+    // 右栏：待拍板 ask_user + 实时工具轨迹
+    pub open_questions: Vec<QuestionItem>,
+    pub questions_loading: bool,
+    pub question_drafts: BTreeMap<String, String>,
+    pub answering_question_id: Option<String>,
+    pub tool_trace: Vec<ToolTraceEntry>,
+    pub known_tool_count: Option<usize>,
+}
+
+impl Default for ChatPanelState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            sessions: Vec::new(),
+            sessions_loading: false,
+            sessions_error: None,
+            session_filter: String::new(),
+            session_sort: SessionSortMode::ByTime,
+            selected_session_id: None,
+            selected_session_title: None,
+            frames_loading: false,
+            frames_error: None,
+            messages: Vec::new(),
+            streaming: false,
+            streaming_session_id: None,
+            current_step: 0,
+            active_max_steps: 120,
+            active_unlimited: false,
+            active_safety_cap: None,
+            step_budget: StepBudget::Preset120,
+            step_limit_banner: None,
+            auto_scroll_bottom: false,
+            input_text: String::new(),
+            pending_first_message: None,
+            create_session_busy: false,
+            steer_busy: false,
+            abort_busy: false,
+            compact_busy: false,
+            last_compact_note: None,
+            prompt_modal_open: false,
+            prompt_loading: false,
+            prompt_preview: None,
+            prompt_error: None,
+            prompt_copied_until: 0.0,
+            open_questions: Vec::new(),
+            questions_loading: false,
+            question_drafts: BTreeMap::new(),
+            answering_question_id: None,
+            tool_trace: Vec::new(),
+            known_tool_count: None,
+        }
+    }
+}
+
+impl ChatPanelState {
+    /// 首次进入工作台时自动发起会话与待答问题拉取。
+    pub fn ensure_loaded(&mut self, api: &ApiHub) {
+        if !self.initialized {
+            self.initialized = true;
+            self.sessions_loading = true;
+            self.questions_loading = true;
+            api.fetch_sessions();
+            api.fetch_questions();
+        }
+    }
+
+    /// 消费 `ApiExtEvent` 并更新对话面板实时状态，按需返回 Toast `(消息文本, ok)`。
+    pub fn apply_ext_event(&mut self, ev: &ApiExtEvent) -> Option<(String, bool)> {
+        match ev {
+            ApiExtEvent::Sessions(res) => {
+                self.sessions_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.sessions = list.sessions.clone();
+                        self.sessions_error = list.error.clone();
+                        if let Some(sel) = self.selected_session_id.clone() {
+                            if let Some(meta) = self.sessions.iter().find(|s| s.id == sel) {
+                                self.selected_session_title = display_session_title(meta);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.sessions_error = Some(e.clone());
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::SessionCreated(res) => {
+                self.create_session_busy = false;
+                match res {
+                    Ok(resp) => {
+                        if let Some(hdr) = &resp.session {
+                            let sid = hdr.id.clone();
+                            self.selected_session_id = Some(sid.clone());
+                            self.selected_session_title = Some(format!("新会话 ({})", short_id(&sid)));
+                            self.messages.clear();
+                            self.tool_trace.clear();
+                            self.step_limit_banner = None;
+                            self.frames_error = None;
+                            // 将新会话置于列表前端以便立即可见
+                            if !self.sessions.iter().any(|s| s.id == sid) {
+                                self.sessions.insert(
+                                    0,
+                                    SessionMeta {
+                                        id: sid.clone(),
+                                        title: Some("新会话".to_string()),
+                                        cwd: hdr.cwd.clone(),
+                                        persona: hdr.persona.clone(),
+                                        created_at: hdr.t.clone(),
+                                        mtime: None,
+                                        bytes: Some(0),
+                                        frames: Some(0),
+                                    },
+                                );
+                            }
+                            return Some((format!("已创建新会话 {}", short_id(&sid)), true));
+                        }
+                        if let Some(err) = &resp.error {
+                            return Some((format!("新建会话失败: {err}"), false));
+                        }
+                        Some(("新建会话完成".to_string(), true))
+                    }
+                    Err(e) => Some((format!("新建会话失败: {e}"), false)),
+                }
+            }
+
+            ApiExtEvent::SessionFrames { session_id, result } => {
+                if self.selected_session_id.as_deref() != Some(session_id.as_str()) {
+                    return None;
+                }
+                self.frames_loading = false;
+                match result {
+                    Ok(resp) => {
+                        if let Some(err) = &resp.error {
+                            self.frames_error = Some(err.clone());
+                            return Some((format!("加载历史帧失败: {err}"), false));
+                        }
+                        self.frames_error = None;
+                        if !self.streaming {
+                            let (entries, traces) = build_entries_from_frames(&resp.frames);
+                            self.messages = entries;
+                            self.tool_trace = traces;
+                            self.auto_scroll_bottom = true;
+                        }
+                    }
+                    Err(e) => {
+                        self.frames_error = Some(e.clone());
+                        return Some((format!("加载会话帧失败: {e}"), false));
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::TurnStream(sev) => self.apply_turn_stream_event(sev),
+
+            ApiExtEvent::TurnSteer(res) => {
+                self.steer_busy = false;
+                match res {
+                    Ok(r) if r.ok => {
+                        let depth = r.queue_depth.unwrap_or(1);
+                        Some((format!("已注入插话纠偏指令 (队列深度 {depth})"), true))
+                    }
+                    Ok(r) => Some((
+                        r.error
+                            .clone()
+                            .unwrap_or_else(|| "插话纠偏未生效".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("插话纠偏失败: {e}"), false)),
+                }
+            }
+
+            ApiExtEvent::TurnAbort(res) => {
+                self.abort_busy = false;
+                match res {
+                    Ok(r) if r.ok && r.aborted => {
+                        self.streaming = false;
+                        self.finish_streaming_assistant();
+                        Some(("已请求优雅停止当前回合".to_string(), true))
+                    }
+                    Ok(r) if r.ok => Some(("当前会话无运行中回合".to_string(), true)),
+                    Ok(r) => Some((
+                        r.error
+                            .clone()
+                            .unwrap_or_else(|| "停止回合失败".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("停止回合失败: {e}"), false)),
+                }
+            }
+
+            ApiExtEvent::PromptPreview(res) => {
+                self.prompt_loading = false;
+                match res {
+                    Ok(p) => {
+                        if let Some(err) = &p.error {
+                            self.prompt_error = Some(err.clone());
+                            self.prompt_preview = None;
+                        } else {
+                            self.prompt_error = None;
+                            self.prompt_preview = Some(p.clone());
+                        }
+                    }
+                    Err(e) => {
+                        self.prompt_error = Some(e.clone());
+                        self.prompt_preview = None;
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::HarnessCompact(res) => {
+                self.compact_busy = false;
+                match res {
+                    Ok(r) if r.ok && r.compacted => {
+                        let note = format!(
+                            "换气整理完成: 压缩 {} 帧，节省约 {} tokens",
+                            r.compacted_frames, r.saved_tokens
+                        );
+                        self.last_compact_note = Some(note.clone());
+                        self.messages.push(ChatEntry::SystemNotice {
+                            kind: NoticeKind::Success,
+                            title: "换气检查点压缩已完成".to_string(),
+                            detail: format!(
+                                "{} (保留尾帧 {} 条{})",
+                                note,
+                                r.kept_tail_frames,
+                                r.ptr
+                                    .as_deref()
+                                    .map(|p| format!(", 门牌 {p}"))
+                                    .unwrap_or_default()
+                            ),
+                        });
+                        self.auto_scroll_bottom = true;
+                        Some((note, true))
+                    }
+                    Ok(r) if r.ok => {
+                        let note = r
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "当前上下文窗口健康，无需压缩".to_string());
+                        self.last_compact_note = Some(note.clone());
+                        Some((note, true))
+                    }
+                    Ok(r) => {
+                        let msg = r
+                            .error
+                            .clone()
+                            .or_else(|| r.reason.clone())
+                            .unwrap_or_else(|| "换气整理失败".to_string());
+                        Some((msg, false))
+                    }
+                    Err(e) => Some((format!("换气整理失败: {e}"), false)),
+                }
+            }
+
+            ApiExtEvent::Questions(res) => {
+                self.questions_loading = false;
+                if let Ok(q) = res {
+                    self.open_questions = q.open.clone();
+                }
+                None
+            }
+
+            ApiExtEvent::QuestionAnswered { id, result } => {
+                if self.answering_question_id.as_deref() == Some(id.as_str()) {
+                    self.answering_question_id = None;
+                }
+                match result {
+                    Ok(r) if r.ok => {
+                        self.open_questions.retain(|q| q.id != *id);
+                        self.question_drafts.remove(id);
+                        Some(("已提交拍板回复，Agent 将继续推进".to_string(), true))
+                    }
+                    Ok(r) => Some((
+                        r.error
+                            .clone()
+                            .unwrap_or_else(|| "提交拍板回复失败".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("提交拍板回复失败: {e}"), false)),
+                }
+            }
+
+            _ => None,
+        }
+    }
+
+    fn apply_turn_stream_event(&mut self, sev: &TurnStreamEvent) -> Option<(String, bool)> {
+        match sev {
+            TurnStreamEvent::Start {
+                session_id,
+                max_steps,
+                continue_turn: _,
+            } => {
+                self.streaming = true;
+                self.abort_busy = false;
+                if !session_id.is_empty() {
+                    self.streaming_session_id = Some(session_id.clone());
+                    if self.selected_session_id.is_none() {
+                        self.selected_session_id = Some(session_id.clone());
+                    }
+                }
+                self.current_step = 0;
+                let ms = max_steps.unwrap_or(120);
+                self.active_max_steps = ms;
+                self.active_unlimited = ms == 0;
+                self.step_limit_banner = None;
+                self.ensure_streaming_assistant();
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::Step {
+                step,
+                max_steps,
+                unlimited,
+                safety_cap,
+            } => {
+                self.streaming = true;
+                self.current_step = *step;
+                self.active_max_steps = *max_steps;
+                self.active_unlimited = *unlimited || *max_steps == 0;
+                self.active_safety_cap = *safety_cap;
+                None
+            }
+
+            TurnStreamEvent::Delta { delta_type, delta } => {
+                if delta.is_empty() {
+                    return None;
+                }
+                self.streaming = true;
+                self.ensure_streaming_assistant();
+                if let Some(ChatEntry::Assistant {
+                    text, reasoning, ..
+                }) = self.messages.last_mut()
+                {
+                    if delta_type.eq_ignore_ascii_case("reasoning")
+                        || delta_type.eq_ignore_ascii_case("thinking")
+                    {
+                        reasoning.push_str(delta);
+                    } else {
+                        text.push_str(delta);
+                    }
+                }
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::Text { text } => {
+                if text.is_empty() {
+                    return None;
+                }
+                self.ensure_streaming_assistant();
+                if let Some(ChatEntry::Assistant {
+                    text: cur_text, ..
+                }) = self.messages.last_mut()
+                {
+                    if cur_text.is_empty() {
+                        *cur_text = text.clone();
+                    }
+                }
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::Tool {
+                call_id,
+                name,
+                args,
+                parallel,
+            } => {
+                self.finish_streaming_assistant_if_nonempty();
+                let args_summary = summarize_json(args, 260);
+                self.messages.push(ChatEntry::ToolCall {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    args_summary: args_summary.clone(),
+                    result_summary: None,
+                    ok: None,
+                    parallel: *parallel,
+                    expanded: false,
+                });
+                self.push_tool_trace(ToolTraceEntry {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    summary: if args_summary.is_empty() {
+                        "调用执行中...".to_string()
+                    } else {
+                        truncate_chars(&args_summary, 72)
+                    },
+                    ok: None,
+                    parallel: *parallel,
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::ToolResult {
+                call_id,
+                name,
+                ok,
+                content,
+                parallel,
+            } => {
+                let res_summary = truncate_chars(content.trim(), 900);
+                let mut matched = false;
+                for entry in self.messages.iter_mut().rev() {
+                    if let ChatEntry::ToolCall {
+                        call_id: cid,
+                        name: tname,
+                        result_summary,
+                        ok: tok,
+                        ..
+                    } = entry
+                    {
+                        let id_match = call_id.is_some() && cid == call_id;
+                        let name_match = call_id.is_none() && tname == name && tok.is_none();
+                        if id_match || name_match {
+                            *result_summary = Some(res_summary.clone());
+                            *tok = Some(*ok);
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched {
+                    self.messages.push(ChatEntry::ToolCall {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        args_summary: String::new(),
+                        result_summary: Some(res_summary.clone()),
+                        ok: Some(*ok),
+                        parallel: *parallel,
+                        expanded: false,
+                    });
+                }
+
+                // 同步更新右栏工具轨迹
+                let mut trace_updated = false;
+                for tr in self.tool_trace.iter_mut().rev() {
+                    let id_match = call_id.is_some() && tr.call_id == *call_id;
+                    let name_match = tr.name == *name && tr.ok.is_none();
+                    if id_match || name_match {
+                        tr.ok = Some(*ok);
+                        if !res_summary.is_empty() {
+                            tr.summary = truncate_chars(&res_summary, 72);
+                        }
+                        trace_updated = true;
+                        break;
+                    }
+                }
+                if !trace_updated {
+                    self.push_tool_trace(ToolTraceEntry {
+                        call_id: call_id.clone(),
+                        name: name.clone(),
+                        summary: truncate_chars(&res_summary, 72),
+                        ok: Some(*ok),
+                        parallel: *parallel,
+                    });
+                }
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::SteerApplied { count, texts, step } => {
+                let detail = if texts.is_empty() {
+                    format!(
+                        "已于第 {} 步注入 {} 条插话纠偏指令",
+                        step.unwrap_or(self.current_step),
+                        count
+                    )
+                } else {
+                    texts.join(" | ")
+                };
+                self.messages.push(ChatEntry::SystemNotice {
+                    kind: NoticeKind::Info,
+                    title: format!("插话纠偏已生效 ({count})"),
+                    detail,
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::StepWarning {
+                step,
+                max_steps,
+                remaining,
+                message,
+            } => {
+                let detail = message.clone().unwrap_or_else(|| {
+                    format!(
+                        "当前第 {step} / {} 步，剩余 {remaining} 步预算",
+                        max_steps.unwrap_or(self.active_max_steps)
+                    )
+                });
+                self.messages.push(ChatEntry::SystemNotice {
+                    kind: NoticeKind::Warn,
+                    title: "步数预算接近上限".to_string(),
+                    detail,
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::StepLimit {
+                step,
+                max_steps,
+                can_continue,
+                message,
+            } => {
+                self.finish_streaming_assistant();
+                let msg = message.clone().unwrap_or_else(|| {
+                    format!(
+                        "已到达本轮步数预算上限 ({step} / {max_steps} 步)，已安全暂停等待你的指令。"
+                    )
+                });
+                self.step_limit_banner = Some(StepLimitBanner {
+                    step: *step,
+                    max_steps: *max_steps,
+                    can_continue: *can_continue,
+                    message: msg,
+                });
+                self.auto_scroll_bottom = true;
+                Some((format!("已达 {step} 步预算上限，可一键继续续航"), true))
+            }
+
+            TurnStreamEvent::HmmPush {
+                ptr,
+                snippet,
+                weight,
+                node_id: _,
+                topic_shifted,
+            } => {
+                self.messages.push(ChatEntry::HmmPush {
+                    ptr: ptr.clone(),
+                    snippet: snippet.clone(),
+                    weight: *weight,
+                    topic_shifted: *topic_shifted,
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::HuanqiBreak { reason, chars } => {
+                let extra = chars
+                    .map(|c| format!(" (检测长度 {c} 字符)"))
+                    .unwrap_or_default();
+                self.messages.push(ChatEntry::SystemNotice {
+                    kind: NoticeKind::Warn,
+                    title: "换气护栏触发".to_string(),
+                    detail: format!("{reason}{extra}"),
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::LoopGuard {
+                step,
+                repeat_count,
+                tools,
+                message,
+                is_break,
+            } => {
+                let title = if *is_break {
+                    format!("死循环安全熔断 (重复 {repeat_count} 次)")
+                } else {
+                    format!("死循环预警 (重复 {repeat_count} 次)")
+                };
+                let tool_str = if tools.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [工具: {}]", tools.join(", "))
+                };
+                let step_str = step.map(|s| format!("第 {s} 步: ")).unwrap_or_default();
+                self.messages.push(ChatEntry::SystemNotice {
+                    kind: if *is_break {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Warn
+                    },
+                    title,
+                    detail: format!("{step_str}{message}{tool_str}"),
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::Aborted {
+                step,
+                stage,
+                reason,
+            } => {
+                self.streaming = false;
+                self.abort_busy = false;
+                self.finish_streaming_assistant();
+                let st = step.map(|s| format!("第 {s} 步 ")).unwrap_or_default();
+                let sg = stage
+                    .as_deref()
+                    .map(|v| format!("({v}) "))
+                    .unwrap_or_default();
+                self.messages.push(ChatEntry::SystemNotice {
+                    kind: NoticeKind::Warn,
+                    title: "回合已中止".to_string(),
+                    detail: format!("{st}{sg}{reason}"),
+                });
+                self.auto_scroll_bottom = true;
+                None
+            }
+
+            TurnStreamEvent::Error { message } => {
+                self.finish_streaming_assistant();
+                self.messages.push(ChatEntry::SystemNotice {
+                    kind: NoticeKind::Error,
+                    title: "流式执行异常".to_string(),
+                    detail: message.clone(),
+                });
+                self.auto_scroll_bottom = true;
+                Some((format!("对话流错误: {}", truncate_chars(message, 80)), false))
+            }
+
+            TurnStreamEvent::End {
+                session_id,
+                steps,
+                max_steps,
+                max_steps_reached,
+                can_continue,
+                aborted: _,
+                loop_guard_triggered: _,
+            } => {
+                self.streaming = false;
+                self.abort_busy = false;
+                self.finish_streaming_assistant();
+                if let Some(s) = steps {
+                    self.current_step = *s;
+                }
+                if let Some(ms) = max_steps {
+                    self.active_max_steps = *ms;
+                }
+                if *max_steps_reached && *can_continue && self.step_limit_banner.is_none() {
+                    let s = steps.unwrap_or(self.current_step);
+                    let ms = max_steps.unwrap_or(self.active_max_steps);
+                    self.step_limit_banner = Some(StepLimitBanner {
+                        step: s,
+                        max_steps: ms,
+                        can_continue: true,
+                        message: format!(
+                            "已到达本轮步数上限 ({s} / {ms} 步)，点击下方按钮无缝继续执行。"
+                        ),
+                    });
+                }
+                if let Some(sid) = session_id {
+                    if self.selected_session_id.is_none() && !sid.is_empty() {
+                        self.selected_session_id = Some(sid.clone());
+                    }
+                }
+                self.auto_scroll_bottom = true;
+                None
+            }
+        }
+    }
+
+    fn ensure_streaming_assistant(&mut self) {
+        let already = matches!(
+            self.messages.last(),
+            Some(ChatEntry::Assistant {
+                streaming: true,
+                ..
+            })
+        );
+        if !already {
+            self.messages.push(ChatEntry::Assistant {
+                text: String::new(),
+                reasoning: String::new(),
+                reasoning_open: false,
+                streaming: true,
+                time: None,
+            });
+        }
+    }
+
+    fn finish_streaming_assistant(&mut self) {
+        if let Some(ChatEntry::Assistant {
+            text,
+            reasoning,
+            streaming,
+            ..
+        }) = self.messages.last_mut()
+        {
+            *streaming = false;
+            if text.is_empty() && reasoning.is_empty() {
+                self.messages.pop();
+            }
+        }
+    }
+
+    fn finish_streaming_assistant_if_nonempty(&mut self) {
+        if let Some(ChatEntry::Assistant {
+            text,
+            reasoning,
+            streaming,
+            ..
+        }) = self.messages.last_mut()
+        {
+            *streaming = false;
+            if text.is_empty() && reasoning.is_empty() {
+                self.messages.pop();
+            }
+        }
+    }
+
+    fn push_tool_trace(&mut self, item: ToolTraceEntry) {
+        self.tool_trace.push(item);
+        if self.tool_trace.len() > 16 {
+            let drain_n = self.tool_trace.len() - 16;
+            self.tool_trace.drain(0..drain_n);
+        }
+    }
+
+    /// 触发发送消息或流式插话纠偏。
+    fn trigger_send_or_steer(&mut self, api: &ApiHub) {
+        let trimmed = self.input_text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if self.streaming {
+            if let Some(sid) = self
+                .streaming_session_id
+                .clone()
+                .or_else(|| self.selected_session_id.clone())
+            {
+                self.input_text.clear();
+                self.steer_busy = true;
+                self.messages.push(ChatEntry::User {
+                    text: trimmed.clone(),
+                    time: Some("实时插话".to_string()),
+                    is_steer: true,
+                });
+                self.auto_scroll_bottom = true;
+                api.steer_turn(sid, trimmed);
+            }
+            return;
+        }
+
+        if let Some(sid) = self.selected_session_id.clone() {
+            self.input_text.clear();
+            self.launch_user_turn(api, sid, trimmed);
+        } else {
+            // 尚未选中会话时，先静默创建会话并暂存首句待发送
+            self.input_text.clear();
+            self.pending_first_message = Some(trimmed);
+            self.create_session_busy = true;
+            api.create_session(None);
+        }
+    }
+
+    fn launch_user_turn(&mut self, api: &ApiHub, sid: String, text: String) {
+        self.step_limit_banner = None;
+        self.messages.push(ChatEntry::User {
+            text: text.clone(),
+            time: None,
+            is_steer: false,
+        });
+        self.messages.push(ChatEntry::Assistant {
+            text: String::new(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            streaming: true,
+            time: None,
+        });
+        self.streaming = true;
+        self.streaming_session_id = Some(sid.clone());
+        self.current_step = 0;
+        let ms = self.step_budget.to_max_steps();
+        self.active_max_steps = ms.unwrap_or(120);
+        self.active_unlimited = ms == Some(0);
+        self.auto_scroll_bottom = true;
+        api.start_turn_stream(sid, Some(text), ms, false);
+    }
+
+    fn continue_after_step_limit(&mut self, api: &ApiHub, max_steps: Option<u32>) {
+        let Some(sid) = self
+            .streaming_session_id
+            .clone()
+            .or_else(|| self.selected_session_id.clone())
+        else {
+            return;
+        };
+        self.step_limit_banner = None;
+        self.streaming = true;
+        self.streaming_session_id = Some(sid.clone());
+        self.active_max_steps = max_steps.unwrap_or(80);
+        self.active_unlimited = max_steps == Some(0);
+        self.ensure_streaming_assistant();
+        self.auto_scroll_bottom = true;
+        api.start_turn_stream(sid, None, max_steps, true);
+    }
+}
+
+/// 渲染原生真 SSE 流式对话 & 完全体 Harness 三栏墨曜极光工作台。
+pub fn render_chat_panel(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    health: Option<&HealthResponse>,
+    status: Option<&StatusResponse>,
+    elapsed: f32,
+) {
+    state.ensure_loaded(api);
+
+    // 若之前自动创建了会话并挂起了首句，立即发出首轮流式请求
+    if let (Some(sid), Some(first_msg)) = (
+        state.selected_session_id.clone(),
+        state.pending_first_message.take(),
+    ) {
+        if !state.streaming {
+            state.launch_user_turn(api, sid, first_msg);
+        }
+    }
+
+    let avail = ui.available_size();
+    let total_w = avail.x.max(640.0);
+    let total_h = avail.y.max(440.0);
+    let gap = 10.0_f32;
+
+    // 宽屏严格左 236px + 右 252px；极窄窗口下优雅压缩以保中栏可读
+    let (left_w, right_w) = if total_w >= 960.0 {
+        (236.0_f32, 252.0_f32)
+    } else if total_w >= 820.0 {
+        (208.0_f32, 224.0_f32)
+    } else {
+        (188.0_f32, 200.0_f32)
+    };
+    let center_w = (total_w - left_w - right_w - gap * 2.0).max(280.0);
+
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // ── 左栏：暗玻璃会话导航列 (236px) ─────────────────────────────────
+        ui.allocate_ui_with_layout(
+            vec2(left_w, total_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                render_left_sessions_column(ui, api, state, left_w, total_h, elapsed);
+            },
+        );
+
+        // ── 中栏：主对话流 + 底部控制坞 ───────────────────────────────────
+        ui.allocate_ui_with_layout(
+            vec2(center_w, total_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                render_center_chat_column(ui, api, state, health, center_w, total_h, elapsed);
+            },
+        );
+
+        // ── 右栏：实时体征 + 待你拍板 ask_user + 实时工具轨迹 (252px) ───────
+        ui.allocate_ui_with_layout(
+            vec2(right_w, total_h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                render_right_telemetry_column(
+                    ui, api, state, health, status, right_w, total_h, elapsed,
+                );
+            },
+        );
+    });
+
+    // ── Prompt 预览暗玻璃模态窗 ───────────────────────────────────────────
+    if state.prompt_modal_open {
+        render_prompt_preview_modal(ui.ctx(), api, state, elapsed);
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 左栏：会话列表与筛选排序
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_left_sessions_column(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    width: f32,
+    height: f32,
+    elapsed: f32,
+) {
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    paint_glass_panel(
+        ui.painter(),
+        rect,
+        14.0,
+        palette::BG_GLASS_STRONG,
+        palette::ICE_BLUE,
+        true,
+    );
+
+    let inner_rect = rect.shrink(12.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+
+    // 顶行：+ 新会话 主胶囊 + 矢量刷新
+    child.horizontal(|ui| {
+        if action_pill_button(
+            ui,
+            Some(IconKind::Sparkles),
+            if state.create_session_busy {
+                "创建中..."
+            } else {
+                "+ 新会话"
+            },
+            palette::NEON_CYAN,
+            true,
+            elapsed,
+        )
+        .clicked()
+            && !state.create_session_busy
+        {
+            state.create_session_busy = true;
+            api.create_session(None);
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let refresh_resp = action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                "",
+                palette::ICE_BLUE,
+                false,
+                elapsed,
+            );
+            if refresh_resp.on_hover_text("刷新会话列表").clicked() {
+                state.sessions_loading = true;
+                api.fetch_sessions();
+            }
+        });
+    });
+
+    child.add_space(8.0);
+
+    // 过滤输入框（暗墨玻璃输入槽）
+    Frame::NONE
+        .fill(palette::BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(9, 6))
+        .show(&mut child, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.session_filter)
+                    .frame(false)
+                    .hint_text("过滤会话标题或 ID...")
+                    .desired_width(f32::INFINITY),
+            );
+        });
+
+    child.add_space(7.0);
+
+    // 排序切换胶囊收纳于深空内凹玻璃托盘：按时间 / 按标题 / 仅 v4
+    let sort_slot = child.painter().add(Shape::Noop);
+    let sort_inner = Frame::NONE
+        .inner_margin(Margin::symmetric(4, 3))
+        .show(&mut child, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for mode in SessionSortMode::ALL {
+                    let active = state.session_sort == mode;
+                    if mini_chip_button(ui, mode.label_zh(), active, palette::ICE_BLUE).clicked() {
+                        state.session_sort = mode;
+                    }
+                }
+            });
+        });
+    paint_pill_tray_into_slot(
+        child.painter(),
+        sort_slot,
+        sort_inner.response.rect,
+        10.0,
+        palette::ICE_BLUE,
+    );
+
+    child.add_space(6.0);
+
+    // 会话计数与错误提示
+    let filtered = filter_and_sort_sessions(&state.sessions, &state.session_filter, state.session_sort);
+    child.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("共 {} 条会话", filtered.len()))
+                .size(11.0)
+                .color(palette::TEXT_MUTED),
+        );
+        if state.sessions_loading {
+            ui.label(
+                RichText::new("同步中...")
+                    .size(11.0)
+                    .color(palette::ICE_BLUE),
+            );
+        }
+    });
+    if let Some(err) = &state.sessions_error {
+        child.add_space(4.0);
+        child.label(
+            RichText::new(truncate_chars(err, 80))
+                .size(11.0)
+                .color(palette::SOFT_RED),
+        );
+    }
+
+    child.add_space(6.0);
+
+    // 可滚动会话列表
+    let mut clicked_session: Option<(String, Option<String>)> = None;
+    ScrollArea::vertical()
+        .id_salt("chat_sessions_scroll")
+        .auto_shrink([false; 2])
+        .show(&mut child, |ui| {
+            if filtered.is_empty() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("暂无匹配会话")
+                            .size(12.5)
+                            .color(palette::TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("点击上方「+ 新会话」或在输入框直接发送消息")
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                });
+                return;
+            }
+
+            for meta in &filtered {
+                let is_selected = state.selected_session_id.as_deref() == Some(meta.id.as_str());
+                let is_running = state.streaming
+                    && state.streaming_session_id.as_deref() == Some(meta.id.as_str());
+                let title = display_session_title(meta)
+                    .unwrap_or_else(|| format!("会话 {}", short_id(&meta.id)));
+                let time_str = format_session_time(meta);
+                let badge = if let Some(fr) = meta.frames {
+                    format!("{fr} 帧")
+                } else if let Some(b) = meta.bytes {
+                    format_bytes_brief(b)
+                } else {
+                    short_id(&meta.id)
+                };
+
+                if render_session_row(ui, &title, &time_str, &badge, is_selected, is_running, elapsed)
+                    .clicked()
+                {
+                    clicked_session = Some((meta.id.clone(), Some(title)));
+                }
+                ui.add_space(5.0);
+            }
+        });
+
+    if let Some((sid, title)) = clicked_session {
+        if state.selected_session_id.as_deref() != Some(sid.as_str()) {
+            state.selected_session_id = Some(sid.clone());
+            state.selected_session_title = title;
+            state.step_limit_banner = None;
+            state.frames_loading = true;
+            state.frames_error = None;
+            api.fetch_session_frames(sid, 300);
+        }
+    }
+
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+fn render_session_row(
+    ui: &mut Ui,
+    title: &str,
+    time_str: &str,
+    badge: &str,
+    selected: bool,
+    running: bool,
+    elapsed: f32,
+) -> egui::Response {
+    let w = ui.available_width().max(120.0);
+    let h = 52.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("sess_hov"), resp.hovered(), 0.14);
+    let sel = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("sess_sel"), selected, 0.18);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(11);
+        let fill = if sel > 0.04 {
+            palette::mix_color(palette::BG_GLASS_ACTIVE, palette::ICE_BLUE, 0.17 * sel + 0.05 * hov, 232)
+        } else {
+            palette::mix_color(palette::BG_CARD, palette::BG_GLASS_HOVER, hov, (172.0 + 52.0 * hov) as u8)
+        };
+        let stroke_col = if sel > 0.04 {
+            palette::with_alpha(palette::ICE_BLUE, (95.0 + 105.0 * sel + 20.0 * hov).min(235.0) as u8)
+        } else {
+            palette::mix_color(palette::BORDER_SUBTLE, palette::ICE_BLUE, 0.45 * hov, (80.0 + 60.0 * hov) as u8)
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+
+        // 选中态左侧发光极光冰蓝竖条 + 顶部微高光
+        if sel > 0.03 {
+            let bar_h = (rect.height() - 16.0) * sel;
+            let bar = Rect::from_center_size(
+                pos2(rect.left() + 3.5, rect.center().y),
+                vec2(2.8, bar_h.max(6.0)),
+            );
+            p.rect_filled(
+                bar.expand2(vec2(1.4, 1.2)),
+                CornerRadius::same(3),
+                palette::with_alpha(palette::ICE_BLUE, (65.0 * sel) as u8),
+            );
+            p.rect_filled(bar, CornerRadius::same(2), palette::with_alpha(palette::ICE_BLUE, (240.0 * sel) as u8));
+            paint_fading_hairline(
+                p,
+                rect.left() + 10.0,
+                rect.right() - 10.0,
+                rect.top() + 1.0,
+                1.0,
+                palette::with_alpha(palette::STARLIGHT, (52.0 * sel) as u8),
+            );
+        }
+
+        // 标题行
+        let title_trimmed = truncate_chars(title, 20);
+        p.text(
+            pos2(rect.left() + 11.0, rect.top() + 10.0),
+            Align2::LEFT_TOP,
+            title_trimmed,
+            FontId::proportional(12.5),
+            if selected {
+                palette::STARLIGHT
+            } else {
+                palette::TEXT_PRIMARY
+            },
+        );
+
+        // 运行中呼吸光点
+        if running {
+            let pulse = 0.5 + 0.5 * (elapsed * 3.6).sin();
+            let c = pos2(rect.right() - 12.0, rect.top() + 16.0);
+            p.circle_filled(c, 4.5 + pulse * 2.0, palette::with_alpha(palette::NEON_CYAN, 70));
+            p.circle_filled(c, 2.6, palette::NEON_CYAN);
+        }
+
+        // 底行：更新时间 + 帧数微徽章
+        p.text(
+            pos2(rect.left() + 11.0, rect.bottom() - 10.0),
+            Align2::LEFT_BOTTOM,
+            time_str,
+            FontId::proportional(10.5),
+            palette::TEXT_MUTED,
+        );
+
+        let badge_galley = p.layout_no_wrap(
+            badge.to_string(),
+            FontId::proportional(10.0),
+            if selected {
+                palette::ICE_BLUE
+            } else {
+                palette::TEXT_SECONDARY
+            },
+        );
+        let bw = badge_galley.size().x + 10.0;
+        let bh = 16.0_f32;
+        let brect = Rect::from_min_size(
+            pos2(rect.right() - bw - 8.0, rect.bottom() - bh - 7.0),
+            vec2(bw, bh),
+        );
+        p.rect_filled(
+            brect,
+            CornerRadius::same(8),
+            palette::with_alpha(palette::BG_INPUT, 210),
+        );
+        p.rect_stroke(
+            brect,
+            CornerRadius::same(8),
+            Stroke::new(
+                0.8_f32,
+                if selected {
+                    palette::with_alpha(palette::ICE_BLUE, 120)
+                } else {
+                    palette::BORDER_GLASS
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        p.galley(
+            pos2(
+                brect.center().x - badge_galley.size().x * 0.5,
+                brect.center().y - badge_galley.size().y * 0.5,
+            ),
+            badge_galley,
+            if selected {
+                palette::ICE_BLUE
+            } else {
+                palette::TEXT_SECONDARY
+            },
+        );
+    }
+
+    resp
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 中栏：顶栏 + 真 SSE 滚动消息流 + StepLimit 暂停卡 + 输入控制坞
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_center_chat_column(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    health: Option<&HealthResponse>,
+    width: f32,
+    height: f32,
+    elapsed: f32,
+) {
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    paint_glass_panel(
+        ui.painter(),
+        rect,
+        14.0,
+        palette::BG_GLASS,
+        palette::NEON_CYAN,
+        true,
+    );
+
+    let inner = rect.shrink(12.0);
+    let top_bar_h = 46.0_f32;
+    let dock_h = 144.0_f32;
+    let stream_h = (inner.height() - top_bar_h - dock_h - 16.0).max(160.0);
+
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+
+    // ── 1. 中栏顶部操作条 ───────────────────────────────────────────────────
+    let top_rect = Rect::from_min_size(child.cursor().min, vec2(inner.width(), top_bar_h));
+    paint_glass_panel(
+        child.painter(),
+        top_rect,
+        11.0,
+        palette::BG_GLASS_STRONG,
+        palette::ICE_BLUE,
+        false,
+    );
+    {
+        let mut top_ui = child.new_child(
+            egui::UiBuilder::new()
+                .max_rect(top_rect.shrink2(vec2(12.0, 6.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let title = state
+            .selected_session_title
+            .clone()
+            .or_else(|| {
+                state
+                    .selected_session_id
+                    .as_deref()
+                    .map(|s| format!("会话 {}", short_id(s)))
+            })
+            .unwrap_or_else(|| "原生 Harness 流式对话".to_string());
+
+        let (ic_rect, _) = top_ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+        paint_icon(
+            top_ui.painter(),
+            ic_rect.center(),
+            17.0,
+            IconKind::BrandOrb,
+            palette::NEON_CYAN,
+            elapsed,
+        );
+        top_ui.label(
+            RichText::new(truncate_chars(&title, 26))
+                .size(14.0)
+                .strong()
+                .color(palette::STARLIGHT),
+        );
+
+        top_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 模型状态徽章
+            let (model_label, model_col, pulse) = match health {
+                Some(h) if h.llm_usable.unwrap_or(h.llm_ready.unwrap_or(false)) => (
+                    truncate_chars(h.model.as_deref().unwrap_or("LLM 就绪"), 22),
+                    palette::NEON_CYAN,
+                    state.streaming,
+                ),
+                Some(h) => (
+                    truncate_chars(h.model.as_deref().unwrap_or("模型未就绪"), 22),
+                    palette::AMBER,
+                    false,
+                ),
+                None => ("等待 Core".to_string(), palette::TEXT_MUTED, false),
+            };
+            status_beacon(ui, &model_label, model_col, pulse, elapsed);
+
+            // 换气整理按钮
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.compact_busy {
+                    "整理中..."
+                } else {
+                    "换气整理"
+                },
+                palette::AURORA_TEAL,
+                false,
+                elapsed,
+            )
+            .clicked()
+                && !state.compact_busy
+            {
+                if let Some(sid) = state.selected_session_id.clone() {
+                    state.compact_busy = true;
+                    api.trigger_harness_compact(sid);
+                }
+            }
+
+            // Prompt 预览按钮
+            if action_pill_button(
+                ui,
+                Some(IconKind::Layers),
+                "Prompt 预览",
+                palette::VIOLET,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.prompt_modal_open = true;
+                state.prompt_loading = true;
+                state.prompt_error = None;
+                api.fetch_prompt_preview(state.selected_session_id.clone());
+            }
+        });
+    }
+    child.allocate_rect(top_rect, Sense::hover());
+    child.add_space(8.0);
+
+    // ── 2. 中央滚动消息流 ───────────────────────────────────────────────────
+    let stream_rect = Rect::from_min_size(child.cursor().min, vec2(inner.width(), stream_h));
+    {
+        let mut stream_ui = child.new_child(
+            egui::UiBuilder::new()
+                .max_rect(stream_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+
+        ScrollArea::vertical()
+            .id_salt("chat_message_stream_scroll")
+            .auto_shrink([false; 2])
+            .stick_to_bottom(true)
+            .show(&mut stream_ui, |ui| {
+                if state.frames_loading {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("正在从内核高速加载历史会话帧...")
+                                .size(13.0)
+                                .color(palette::ICE_BLUE),
+                        );
+                    });
+                    return;
+                }
+
+                if let Some(err) = &state.frames_error {
+                    render_notice_card(
+                        ui,
+                        NoticeKind::Error,
+                        "会话历史加载失败",
+                        err,
+                        elapsed,
+                    );
+                    ui.add_space(8.0);
+                }
+
+                let mut quick_prompt_clicked: Option<&'static str> = None;
+                if state.messages.is_empty() {
+                    quick_prompt_clicked = render_empty_chat_hero(ui, health, elapsed);
+                } else {
+                    for (idx, entry) in state.messages.iter_mut().enumerate() {
+                        render_chat_entry(ui, idx, entry, elapsed);
+                        ui.add_space(10.0);
+                    }
+                }
+                if let Some(prompt_text) = quick_prompt_clicked {
+                    state.input_text = prompt_text.to_string();
+                    state.trigger_send_or_steer(api);
+                }
+
+                // StepLimit 醒目琥珀极光暂停卡 + 一键续跑双主胶囊
+                let mut continue_action: Option<Option<u32>> = None;
+                if let Some(banner) = &state.step_limit_banner {
+                    continue_action = render_step_limit_card(ui, banner, state.streaming, elapsed);
+                    ui.add_space(8.0);
+                }
+                if let Some(next_steps) = continue_action {
+                    state.continue_after_step_limit(api, next_steps);
+                }
+
+                if state.auto_scroll_bottom {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                    state.auto_scroll_bottom = false;
+                }
+            });
+    }
+    child.allocate_rect(stream_rect, Sense::hover());
+    child.add_space(8.0);
+
+    // ── 3. 底部输入与步数控制坞 ─────────────────────────────────────────────
+    let dock_rect = Rect::from_min_size(child.cursor().min, vec2(inner.width(), dock_h));
+    render_chat_input_dock(&mut child, api, state, dock_rect, elapsed);
+
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+fn render_empty_chat_hero(
+    ui: &mut Ui,
+    health: Option<&HealthResponse>,
+    elapsed: f32,
+) -> Option<&'static str> {
+    const QUICK_PROMPTS: [(&str, &str, IconKind, Color32); 3] = [
+        (
+            "帮我排查当前体征与记忆状态",
+            "体检水位 · 内核状态 · 记忆索引",
+            IconKind::VitalPulse,
+            palette::NEON_CYAN,
+        ),
+        (
+            "检索 ECHO 里的关键脉络",
+            "图联想召回 · FTS5 全文直达",
+            IconKind::SearchEcho,
+            palette::ICE_BLUE,
+        ),
+        (
+            "梳理今天的工作待办",
+            "聚焦优先级 · 拆解推进步骤",
+            IconKind::Sparkles,
+            palette::VIOLET,
+        ),
+    ];
+
+    let mut picked: Option<&'static str> = None;
+    ui.add_space(26.0);
+    let card_w = (ui.available_width() - 32.0).clamp(280.0, 580.0);
+
+    ui.vertical_centered(|ui| {
+        let hero_slot = ui.painter().add(Shape::Noop);
+        let hero_inner = Frame::NONE
+            .inner_margin(Margin::symmetric(24, 22))
+            .show(ui, |ui| {
+                ui.set_width(card_w - 48.0);
+                ui.vertical_centered(|ui| {
+                    // 居中呼吸发光 BrandOrb（多层径向极光外晕）
+                    let (orb_rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+                    let breath = 0.5 + 0.5 * (elapsed * 1.8).sin();
+                    paint_radial_glow(
+                        ui.painter(),
+                        orb_rect.center(),
+                        34.0 + breath * 10.0,
+                        palette::NEON_CYAN,
+                        (38.0 + 22.0 * breath) as u8,
+                    );
+                    paint_radial_glow(
+                        ui.painter(),
+                        orb_rect.center(),
+                        22.0 + breath * 5.0,
+                        palette::ICE_BLUE,
+                        (44.0 + 18.0 * breath) as u8,
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        orb_rect.center(),
+                        40.0,
+                        IconKind::BrandOrb,
+                        palette::NEON_CYAN,
+                        elapsed,
+                    );
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("AgentSoul v4 原生流式对话台")
+                            .size(18.0)
+                            .strong()
+                            .color(palette::STARLIGHT),
+                    );
+                    ui.add_space(5.0);
+                    let model_hint = health
+                        .and_then(|h| h.model.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|m| format!("当前模型 {m} · 真 SSE 逐字流式 · 实时插话纠偏 · 无限续航"))
+                        .unwrap_or_else(|| {
+                            "深空暗玻璃原生工作台 · 真 SSE 逐字流式 · 深度思考折叠 · 工具轨迹追踪"
+                                .to_string()
+                        });
+                    ui.label(
+                        RichText::new(model_hint)
+                            .size(12.0)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+
+                    ui.add_space(14.0);
+                    let sep_y = ui.cursor().min.y;
+                    let sx = ui.cursor().min.x;
+                    let sw = ui.available_width();
+                    paint_fading_hairline(
+                        ui.painter(),
+                        sx + 16.0,
+                        sx + sw - 16.0,
+                        sep_y,
+                        1.0,
+                        palette::mix_color(palette::BORDER_GLASS, palette::NEON_CYAN, 0.35, 110),
+                    );
+                    ui.add_space(14.0);
+
+                    ui.label(
+                        RichText::new("快速开始 · 点击任一灵感胶囊即刻对话")
+                            .size(11.0)
+                            .color(palette::TEXT_MUTED),
+                    );
+                    ui.add_space(9.0);
+
+                    for (prompt, subtitle, icon, accent) in QUICK_PROMPTS {
+                        if render_quick_prompt_pill(ui, prompt, subtitle, icon, accent, elapsed)
+                            .clicked()
+                        {
+                            picked = Some(prompt);
+                        }
+                        ui.add_space(7.0);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("或直接在下方输入指令，Enter 发送 · Shift+Enter 换行")
+                            .size(10.8)
+                            .color(palette::TEXT_MUTED),
+                    );
+                });
+            });
+
+        let rect = hero_inner.response.rect;
+        paint_glass_panel_into_slot(
+            ui.painter(),
+            hero_slot,
+            rect,
+            18.0,
+            palette::BG_GLASS_STRONG,
+            palette::NEON_CYAN,
+            true,
+        );
+    });
+
+    picked
+}
+
+fn render_quick_prompt_pill(
+    ui: &mut Ui,
+    prompt: &str,
+    subtitle: &str,
+    icon: IconKind,
+    accent: Color32,
+    elapsed: f32,
+) -> egui::Response {
+    let w = ui.available_width().clamp(220.0, 520.0);
+    let h = 48.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("qprompt_hov"), resp.hovered(), 0.14);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(12);
+
+        if hov > 0.02 {
+            p.rect_filled(
+                rect.expand(1.6),
+                CornerRadius::same(13),
+                palette::with_alpha(accent, (26.0 * hov) as u8),
+            );
+        }
+
+        let fill = palette::mix_color(
+            palette::BG_CARD,
+            accent,
+            0.05 + 0.11 * hov,
+            (204.0 + 30.0 * hov) as u8,
+        );
+        let border = palette::mix_color(
+            palette::BORDER_GLASS,
+            accent,
+            0.25 + 0.65 * hov,
+            (118.0 + 95.0 * hov) as u8,
+        );
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+
+        // 顶部渐隐极光高光线
+        if hov > 0.05 {
+            paint_fading_hairline(
+                p,
+                rect.left() + 14.0,
+                rect.right() - 14.0,
+                rect.top() + 1.0,
+                1.0,
+                palette::mix_color(palette::STARLIGHT, accent, 0.45, (115.0 * hov) as u8),
+            );
+        }
+
+        // 左侧圆环矢量微标
+        let icon_c = pos2(rect.left() + 24.0, rect.center().y);
+        p.circle_filled(
+            icon_c,
+            13.0,
+            palette::with_alpha(accent, (28.0 + 30.0 * hov) as u8),
+        );
+        p.circle_stroke(
+            icon_c,
+            13.0,
+            Stroke::new(1.0_f32, palette::with_alpha(accent, (95.0 + 95.0 * hov) as u8)),
+        );
+        paint_icon(p, icon_c, 13.5, icon, accent, elapsed);
+
+        // 主文案与副说明
+        p.text(
+            pos2(rect.left() + 46.0, rect.top() + 10.0),
+            Align2::LEFT_TOP,
+            prompt,
+            FontId::proportional(13.0),
+            palette::mix_color(palette::TEXT_PRIMARY, palette::STARLIGHT, hov, 255),
+        );
+        p.text(
+            pos2(rect.left() + 46.0, rect.bottom() - 9.0),
+            Align2::LEFT_BOTTOM,
+            subtitle,
+            FontId::proportional(10.5),
+            palette::TEXT_MUTED,
+        );
+
+        // 右侧矢量箭头（悬停时微微右移 + 亮起）
+        let arrow_c = pos2(rect.right() - 18.0 + hov * 2.5, rect.center().y);
+        paint_icon(
+            p,
+            arrow_c,
+            12.0,
+            IconKind::ChevronRight,
+            palette::mix_color(palette::TEXT_MUTED, accent, 0.35 + 0.65 * hov, 255),
+            elapsed,
+        );
+    }
+
+    resp
+}
+
+fn render_chat_entry(ui: &mut Ui, idx: usize, entry: &mut ChatEntry, elapsed: f32) {
+    let max_bubble_w = (ui.available_width() * 0.86).max(220.0);
+
+    match entry {
+        ChatEntry::User {
+            text,
+            time,
+            is_steer,
+        } => {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let accent = if *is_steer {
+                    palette::AMBER
+                } else {
+                    palette::ICE_BLUE
+                };
+                let bg = if *is_steer {
+                    palette::mix_color(palette::BG_ELEVATED, palette::AMBER, 0.16, 232)
+                } else {
+                    palette::mix_color(palette::BG_ELEVATED, palette::AURORA_INDIGO, 0.24, 234)
+                };
+
+                let slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
+                    .inner_margin(Margin::symmetric(15, 11))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_bubble_w);
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            if *is_steer || time.is_some() {
+                                ui.horizontal(|ui| {
+                                    if *is_steer {
+                                        mini_tag(ui, "插话纠偏", palette::AMBER);
+                                    }
+                                    if let Some(ts) = time.as_deref() {
+                                        ui.label(
+                                            RichText::new(ts)
+                                                .size(10.5)
+                                                .color(palette::TEXT_MUTED),
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                            ui.label(
+                                RichText::new(text.as_str())
+                                    .size(13.2)
+                                    .color(palette::STARLIGHT),
+                            );
+                        });
+                    });
+
+                paint_glass_panel_into_slot(
+                    ui.painter(),
+                    slot,
+                    inner.response.rect,
+                    14.0,
+                    bg,
+                    accent,
+                    true,
+                );
+            });
+        }
+
+        ChatEntry::Assistant {
+            text,
+            reasoning,
+            reasoning_open,
+            streaming,
+            time,
+        } => {
+            let glow_slot = ui.painter().add(Shape::Noop);
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE
+                .inner_margin(Margin {
+                    left: 17,
+                    right: 15,
+                    top: 12,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(max_bubble_w);
+                    ui.horizontal(|ui| {
+                        // 带极光圆环底座的矢量角色微标
+                        let (ic_r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        let role_col = if *streaming {
+                            palette::NEON_CYAN
+                        } else {
+                            palette::ICE_BLUE
+                        };
+                        ui.painter().circle_filled(
+                            ic_r.center(),
+                            9.5,
+                            palette::with_alpha(role_col, 30),
+                        );
+                        ui.painter().circle_stroke(
+                            ic_r.center(),
+                            9.5,
+                            Stroke::new(0.9_f32, palette::with_alpha(role_col, 130)),
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            ic_r.center(),
+                            12.5,
+                            if *streaming {
+                                IconKind::BrandOrb
+                            } else {
+                                IconKind::Sparkles
+                            },
+                            role_col,
+                            elapsed,
+                        );
+                        ui.label(
+                            RichText::new("AgentSoul")
+                                .size(12.0)
+                                .strong()
+                                .color(palette::NEON_CYAN),
+                        );
+                        if *streaming {
+                            mini_tag(ui, "流式生成中", palette::NEON_CYAN);
+                        }
+                        if let Some(ts) = time.as_deref() {
+                            ui.label(
+                                RichText::new(ts)
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+
+                    // 可折叠「深度思考 / 推理过程」灰紫微光块
+                    if !reasoning.is_empty() {
+                        ui.add_space(7.0);
+                        render_reasoning_fold(ui, idx, reasoning, reasoning_open, elapsed);
+                    }
+
+                    ui.add_space(7.0);
+                    if text.is_empty() && *streaming {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("正在组织回复")
+                                    .size(12.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            paint_stream_cursor(ui, elapsed);
+                        });
+                    } else if !text.is_empty() {
+                        render_markdown_message(ui, idx, text, elapsed);
+                        if *streaming {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(2.0);
+                                paint_stream_cursor(ui, elapsed);
+                            });
+                        }
+                    }
+                });
+
+            let rect = inner.response.rect;
+            let accent = if *streaming {
+                palette::NEON_CYAN
+            } else {
+                palette::ICE_BLUE
+            };
+            let fill = palette::mix_color(palette::BG_CARD, accent, 0.045, 232);
+
+            // 流式生成中：外围柔和呼吸极光边框光晕
+            if *streaming {
+                let pulse = 0.5 + 0.5 * (elapsed * 3.2).sin();
+                let halo_shapes = vec![
+                    Shape::rect_filled(
+                        rect.expand(3.2),
+                        CornerRadius::same(17),
+                        palette::with_alpha(palette::NEON_CYAN, (16.0 + 20.0 * pulse) as u8),
+                    ),
+                    Shape::rect_stroke(
+                        rect.expand(1.0),
+                        CornerRadius::same(15),
+                        Stroke::new(
+                            1.25_f32,
+                            palette::with_alpha(palette::NEON_CYAN, (96.0 + 84.0 * pulse) as u8),
+                        ),
+                        StrokeKind::Outside,
+                    ),
+                ];
+                ui.painter().set(glow_slot, Shape::Vec(halo_shapes));
+            }
+
+            paint_glass_panel_into_slot(ui.painter(), bg_slot, rect, 14.0, fill, accent, true);
+
+            // 助手气泡左侧极细渐隐极光能量丝（静息柔亮、流式态呼吸脉动）
+            if rect.height() > 26.0 {
+                let energy_alpha = if *streaming {
+                    let pulse = 0.5 + 0.5 * (elapsed * 3.6).sin();
+                    (155.0 + 85.0 * pulse) as u8
+                } else {
+                    150
+                };
+                paint_vertical_fading_hairline(
+                    ui.painter(),
+                    rect.left() + 4.0,
+                    rect.top() + 10.0,
+                    rect.bottom() - 10.0,
+                    2.4,
+                    palette::with_alpha(accent, energy_alpha),
+                );
+            }
+        }
+
+        ChatEntry::ToolCall {
+            call_id: _,
+            name,
+            args_summary,
+            result_summary,
+            ok,
+            parallel,
+            expanded,
+        } => {
+            let (status_col, status_label) = match ok {
+                None => (palette::AMBER, "执行中"),
+                Some(true) => (palette::NEON_CYAN, "成功"),
+                Some(false) => (palette::SOFT_RED, "失败"),
+            };
+
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let bg = palette::mix_color(palette::BG_CARD, status_col, 0.055, 224);
+            let inner = Frame::NONE
+                .inner_margin(Margin {
+                    left: 15,
+                    right: 12,
+                    top: 9,
+                    bottom: 9,
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(max_bubble_w);
+                    let hdr = ui.horizontal(|ui| {
+                        // 矢量状态脉冲点
+                        let (dot_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                        if ok.is_none() {
+                            let p = 0.5 + 0.5 * (elapsed * 4.0).sin();
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                5.0 + p * 2.2,
+                                palette::with_alpha(status_col, 78),
+                            );
+                        } else {
+                            ui.painter().circle_filled(
+                                dot_r.center(),
+                                4.6,
+                                palette::with_alpha(status_col, 38),
+                            );
+                        }
+                        ui.painter().circle_filled(dot_r.center(), 3.0, status_col);
+
+                        let (ic_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            ic_r.center(),
+                            13.0,
+                            IconKind::PluginCube,
+                            palette::ICE_BLUE,
+                            elapsed,
+                        );
+
+                        ui.label(
+                            RichText::new(name.as_str())
+                                .size(12.0)
+                                .monospace()
+                                .strong()
+                                .color(palette::STARLIGHT),
+                        );
+                        mini_tag(ui, status_label, status_col);
+                        if *parallel {
+                            mini_tag(ui, "并发", palette::VIOLET);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if *expanded { "收起" } else { "展开详情" })
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        });
+                    });
+                    if hdr
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *expanded = !*expanded;
+                    }
+
+                    if *expanded {
+                        ui.add_space(7.0);
+                        if !args_summary.is_empty() {
+                            ui.label(
+                                RichText::new("调用参数")
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.add_space(3.0);
+                            Frame::NONE
+                                .fill(palette::CODE_SURFACE)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    palette::with_alpha(palette::ICE_BLUE, 76),
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(args_summary.as_str())
+                                            .size(11.2)
+                                            .monospace()
+                                            .color(palette::TEXT_SECONDARY),
+                                    );
+                                });
+                        }
+                        if let Some(res_txt) = result_summary.as_deref() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("工具返回")
+                                    .size(10.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                            ui.add_space(3.0);
+                            Frame::NONE
+                                .fill(palette::CODE_SURFACE)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    palette::with_alpha(status_col, 88),
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(if res_txt.is_empty() {
+                                            "(空返回)"
+                                        } else {
+                                            res_txt
+                                        })
+                                        .size(11.2)
+                                        .monospace()
+                                        .color(palette::TEXT_PRIMARY),
+                                    );
+                                });
+                        }
+                    }
+                });
+
+            let rect = inner.response.rect;
+            paint_glass_panel_into_slot(ui.painter(), bg_slot, rect, 11.0, bg, status_col, false);
+
+            // 左侧 3px 语义发光状态色条（成功翠青 / 失败柔红 / 执行中呼吸琥珀）
+            if rect.height() > 16.0 {
+                let bar = Rect::from_min_size(
+                    pos2(rect.left() + 3.0, rect.top() + 7.0),
+                    vec2(3.0, (rect.height() - 14.0).max(6.0)),
+                );
+                let glow_a = if ok.is_none() {
+                    let p = 0.5 + 0.5 * (elapsed * 4.0).sin();
+                    (46.0 + 54.0 * p) as u8
+                } else {
+                    44
+                };
+                ui.painter().rect_filled(
+                    bar.expand2(vec2(1.8, 1.5)),
+                    CornerRadius::same(3),
+                    palette::with_alpha(status_col, glow_a),
+                );
+                ui.painter().rect_filled(bar, CornerRadius::same(2), status_col);
+            }
+        }
+
+        ChatEntry::HmmPush {
+            ptr,
+            snippet,
+            weight,
+            topic_shifted,
+        } => {
+            let bg = palette::mix_color(palette::BG_CARD, palette::VIOLET, 0.14, 218);
+            let bd = palette::with_alpha(palette::VIOLET, 130);
+            Frame::NONE
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, bd))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_bubble_w);
+                    ui.horizontal_wrapped(|ui| {
+                        let (ic_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            ic_r.center(),
+                            13.0,
+                            IconKind::Sparkles,
+                            palette::VIOLET,
+                            elapsed,
+                        );
+                        ui.label(
+                            RichText::new("HMM 主动联想推送")
+                                .size(11.5)
+                                .strong()
+                                .color(palette::VIOLET),
+                        );
+                        mini_tag(ui, &format!("权重 {:.2}", weight), palette::AURORA_TEAL);
+                        if *topic_shifted {
+                            mini_tag(ui, "话题切换", palette::AMBER);
+                        }
+                        if !ptr.is_empty() {
+                            ui.label(
+                                RichText::new(ptr.as_str())
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+                    if !snippet.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(truncate_chars(snippet, 220))
+                                .size(12.0)
+                                .color(palette::TEXT_PRIMARY),
+                        );
+                    }
+                });
+        }
+
+        ChatEntry::SystemNotice {
+            kind,
+            title,
+            detail,
+        } => {
+            render_notice_card(ui, *kind, title, detail, elapsed);
+        }
+    }
+}
+
+/// 轻量原生 Markdown 排版渲染器（标题字阶 / 深空冰蓝代码块 + 复制 / 引用块 / 矢量圆点列表 / 行内代码与加粗）
+fn render_markdown_message(ui: &mut Ui, entry_idx: usize, text: &str, elapsed: f32) {
+    let mut in_code = false;
+    let mut code_lang = String::new();
+    let mut code_buf = String::new();
+    let mut code_block_idx = 0usize;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_code {
+                in_code = true;
+                code_lang = rest.trim().to_string();
+                code_buf.clear();
+            } else {
+                render_markdown_code_block(
+                    ui,
+                    entry_idx,
+                    code_block_idx,
+                    &code_lang,
+                    &code_buf,
+                    elapsed,
+                );
+                code_block_idx += 1;
+                in_code = false;
+                code_lang.clear();
+                code_buf.clear();
+            }
+            continue;
+        }
+
+        if in_code {
+            if !code_buf.is_empty() {
+                code_buf.push('\n');
+            }
+            code_buf.push_str(raw_line);
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            ui.add_space(5.0);
+            continue;
+        }
+
+        // Markdown 标题 (# / ## / ###)
+        if let Some(h3) = trimmed.strip_prefix("### ") {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(h3.trim())
+                    .size(13.8)
+                    .strong()
+                    .color(palette::ICE_BLUE),
+            );
+            ui.add_space(2.0);
+            continue;
+        }
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(h2.trim())
+                    .size(14.8)
+                    .strong()
+                    .color(palette::STARLIGHT),
+            );
+            let y = ui.cursor().min.y;
+            let x0 = ui.cursor().min.x;
+            paint_fading_hairline(
+                ui.painter(),
+                x0,
+                x0 + ui.available_width().min(320.0),
+                y,
+                1.0,
+                palette::with_alpha(palette::ICE_BLUE, 72),
+            );
+            ui.add_space(3.0);
+            continue;
+        }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            ui.add_space(7.0);
+            ui.label(
+                RichText::new(h1.trim())
+                    .size(16.2)
+                    .strong()
+                    .color(palette::STARLIGHT),
+            );
+            let y = ui.cursor().min.y;
+            let x0 = ui.cursor().min.x;
+            paint_fading_hairline(
+                ui.painter(),
+                x0,
+                x0 + ui.available_width().min(380.0),
+                y,
+                1.1,
+                palette::with_alpha(palette::NEON_CYAN, 96),
+            );
+            ui.add_space(4.0);
+            continue;
+        }
+
+        // 引用块 (> ...)
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            let q_slot = ui.painter().add(Shape::Noop);
+            let q_inner = Frame::NONE
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 10,
+                    top: 5,
+                    bottom: 5,
+                })
+                .show(ui, |ui| {
+                    ui.label(build_inline_markdown_job(quote, 12.6, palette::TEXT_SECONDARY));
+                });
+            let qr = q_inner.response.rect;
+            ui.painter().set(
+                q_slot,
+                Shape::Vec(vec![
+                    Shape::rect_filled(
+                        qr,
+                        CornerRadius::same(7),
+                        palette::with_alpha(palette::BG_INPUT, 155),
+                    ),
+                    Shape::rect_filled(
+                        Rect::from_min_size(
+                            pos2(qr.left() + 2.0, qr.top() + 3.0),
+                            vec2(2.5, (qr.height() - 6.0).max(4.0)),
+                        ),
+                        CornerRadius::same(2),
+                        palette::with_alpha(palette::NEON_CYAN, 195),
+                    ),
+                ]),
+            );
+            ui.add_space(3.0);
+            continue;
+        }
+
+        // 无序列表 (- / * )：纯矢量发光圆点（零豆腐块）
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            ui.horizontal_top(|ui| {
+                ui.add_space(4.0);
+                let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                let c = pos2(dot_r.center().x, dot_r.top() + 8.5);
+                ui.painter()
+                    .circle_filled(c, 3.8, palette::with_alpha(palette::NEON_CYAN, 42));
+                ui.painter().circle_filled(c, 2.2, palette::NEON_CYAN);
+                ui.label(build_inline_markdown_job(item, 13.0, palette::TEXT_PRIMARY));
+            });
+            ui.add_space(2.0);
+            continue;
+        }
+
+        // 有序列表 (1. / 2. ...)
+        if let Some((num_lbl, item_body)) = split_ordered_list_item(trimmed) {
+            ui.horizontal_top(|ui| {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(num_lbl)
+                        .size(12.2)
+                        .monospace()
+                        .strong()
+                        .color(palette::ICE_BLUE),
+                );
+                ui.label(build_inline_markdown_job(
+                    item_body,
+                    13.0,
+                    palette::TEXT_PRIMARY,
+                ));
+            });
+            ui.add_space(2.0);
+            continue;
+        }
+
+        // 普通段落（支持行内 `code` 与 **加粗**）
+        ui.label(build_inline_markdown_job(
+            raw_line,
+            13.0,
+            palette::TEXT_PRIMARY,
+        ));
+    }
+
+    // 流式输出尚未闭合代码块时，优雅实时渲染当前代码块内容
+    if in_code && !code_buf.is_empty() {
+        render_markdown_code_block(ui, entry_idx, code_block_idx, &code_lang, &code_buf, elapsed);
+    }
+}
+
+fn split_ordered_list_item(trimmed: &str) -> Option<(&str, &str)> {
+    let dot_idx = trimmed.find(". ")?;
+    if dot_idx == 0 || dot_idx > 3 {
+        return None;
+    }
+    let prefix = &trimmed[..dot_idx];
+    if prefix.chars().all(|c| c.is_ascii_digit()) {
+        Some((&trimmed[..=dot_idx], &trimmed[dot_idx + 2..]))
+    } else {
+        None
+    }
+}
+
+fn build_inline_markdown_job(line: &str, font_size: f32, base_color: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let normal_fmt = TextFormat {
+        font_id: FontId::proportional(font_size),
+        color: base_color,
+        ..Default::default()
+    };
+    let bold_fmt = TextFormat {
+        font_id: FontId::proportional(font_size + 0.2),
+        color: palette::STARLIGHT,
+        ..Default::default()
+    };
+    let code_fmt = TextFormat {
+        font_id: FontId::monospace((font_size - 1.0).max(10.5)),
+        color: palette::ICE_BLUE,
+        background: palette::with_alpha(palette::CODE_SURFACE, 235),
+        ..Default::default()
+    };
+
+    let mut rest = line;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+
+        let next_special = match (next_code, next_bold) {
+            (Some(c), Some(b)) => {
+                if c < b {
+                    Some((c, '`'))
+                } else {
+                    Some((b, '*'))
+                }
+            }
+            (Some(c), None) => Some((c, '`')),
+            (None, Some(b)) => Some((b, '*')),
+            (None, None) => None,
+        };
+
+        let Some((pos, kind)) = next_special else {
+            job.append(rest, 0.0, normal_fmt.clone());
+            break;
+        };
+
+        if pos > 0 {
+            job.append(&rest[..pos], 0.0, normal_fmt.clone());
+        }
+
+        if kind == '`' {
+            let after = &rest[pos + 1..];
+            if let Some(end) = after.find('`') {
+                if end > 0 {
+                    job.append(&format!(" {} ", &after[..end]), 0.0, code_fmt.clone());
+                }
+                rest = &after[end + 1..];
+            } else {
+                job.append("`", 0.0, normal_fmt.clone());
+                rest = after;
+            }
+        } else {
+            let after = &rest[pos + 2..];
+            if let Some(end) = after.find("**") {
+                if end > 0 {
+                    job.append(&after[..end], 0.0, bold_fmt.clone());
+                }
+                rest = &after[end + 2..];
+            } else {
+                job.append("**", 0.0, normal_fmt.clone());
+                rest = after;
+            }
+        }
+    }
+    job
+}
+
+fn render_markdown_code_block(
+    ui: &mut Ui,
+    entry_idx: usize,
+    block_idx: usize,
+    lang: &str,
+    code: &str,
+    elapsed: f32,
+) {
+    ui.add_space(5.0);
+    let copy_id = Id::new(("chat_md_code_copied", entry_idx, block_idx));
+    let copied_until: f32 = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(copy_id).unwrap_or(-1.0));
+    let is_copied = elapsed < copied_until;
+
+    Frame::NONE
+        .fill(palette::CODE_SURFACE)
+        .stroke(Stroke::new(
+            1.0_f32,
+            palette::with_alpha(palette::ICE_BLUE, 92),
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).min(480.0).max(160.0));
+            ui.horizontal(|ui| {
+                let lang_lbl = if lang.is_empty() { "code" } else { lang };
+                ui.label(
+                    RichText::new(lang_lbl)
+                        .size(10.5)
+                        .monospace()
+                        .color(palette::ICE_BLUE),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if mini_chip_button(
+                        ui,
+                        if is_copied { "已复制" } else { "复制代码" },
+                        is_copied,
+                        if is_copied {
+                            palette::NEON_CYAN
+                        } else {
+                            palette::ICE_BLUE
+                        },
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(code.to_string());
+                        ui.ctx().data_mut(|d| d.insert_temp(copy_id, elapsed + 1.8));
+                    }
+                });
+            });
+            let sep_y = ui.cursor().min.y + 2.0;
+            let sx = ui.cursor().min.x;
+            paint_fading_hairline(
+                ui.painter(),
+                sx,
+                sx + ui.available_width(),
+                sep_y,
+                1.0,
+                palette::with_alpha(palette::ICE_BLUE, 56),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(code)
+                    .size(11.6)
+                    .monospace()
+                    .color(palette::STARLIGHT),
+            );
+        });
+    ui.add_space(5.0);
+}
+
+fn render_reasoning_fold(
+    ui: &mut Ui,
+    _idx: usize,
+    reasoning: &str,
+    open: &mut bool,
+    elapsed: f32,
+) {
+    let bg = palette::mix_color(palette::BG_INPUT, palette::VIOLET, 0.08, 220);
+    let bd = palette::with_alpha(palette::VIOLET, 88);
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, bd))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let hdr = ui.horizontal(|ui| {
+                let (ic_r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ic_r.center(),
+                    11.5,
+                    IconKind::ChevronRight,
+                    palette::VIOLET,
+                    elapsed,
+                );
+                ui.label(
+                    RichText::new("深度思考 / 推理过程")
+                        .size(11.5)
+                        .strong()
+                        .color(palette::VIOLET),
+                );
+                let char_count = reasoning.chars().count();
+                ui.label(
+                    RichText::new(format!("({char_count} 字)"))
+                        .size(10.5)
+                        .color(palette::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(if *open { "收起" } else { "展开" })
+                            .size(10.5)
+                            .color(palette::TEXT_SECONDARY),
+                    );
+                });
+            });
+            if hdr
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                *open = !*open;
+            }
+            if *open {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new(reasoning)
+                        .size(11.5)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            }
+        });
+}
+
+fn paint_stream_cursor(ui: &mut Ui, elapsed: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(6.0, 14.0), Sense::hover());
+    let alpha = (110.0 + 135.0 * (elapsed * 5.2).sin().abs()) as u8;
+    let bar = Rect::from_center_size(rect.center(), vec2(2.6, 13.0));
+    ui.painter().rect_filled(
+        bar.expand(1.2),
+        CornerRadius::same(2),
+        palette::with_alpha(palette::NEON_CYAN, alpha / 3),
+    );
+    ui.painter().rect_filled(
+        bar,
+        CornerRadius::same(1),
+        palette::with_alpha(palette::NEON_CYAN, alpha),
+    );
+}
+
+fn render_notice_card(
+    ui: &mut Ui,
+    kind: NoticeKind,
+    title: &str,
+    detail: &str,
+    elapsed: f32,
+) {
+    let (accent, icon) = match kind {
+        NoticeKind::Info => (palette::ICE_BLUE, IconKind::Sparkles),
+        NoticeKind::Warn => (palette::AMBER, IconKind::Warn),
+        NoticeKind::Error => (palette::SOFT_RED, IconKind::Error),
+        NoticeKind::Success => (palette::NEON_CYAN, IconKind::Check),
+    };
+    let bg = palette::mix_color(palette::BG_CARD, accent, 0.11, 215);
+    let bd = palette::with_alpha(accent, 128);
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, bd))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (ic_r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                paint_icon(ui.painter(), ic_r.center(), 13.5, icon, accent, elapsed);
+                ui.label(RichText::new(title).size(12.0).strong().color(accent));
+            });
+            if !detail.is_empty() {
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(detail)
+                        .size(11.5)
+                        .color(palette::TEXT_SECONDARY),
+                );
+            }
+        });
+}
+
+fn render_step_limit_card(
+    ui: &mut Ui,
+    banner: &StepLimitBanner,
+    streaming: bool,
+    elapsed: f32,
+) -> Option<Option<u32>> {
+    let mut picked: Option<Option<u32>> = None;
+    let bg = palette::mix_color(palette::BG_ELEVATED, palette::AMBER, 0.16, 236);
+    let bd = palette::with_alpha(palette::AMBER, 190);
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.2_f32, bd))
+        .corner_radius(CornerRadius::same(13))
+        .inner_margin(Margin::same(13))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (ic_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ic_r.center(),
+                    15.5,
+                    IconKind::Warn,
+                    palette::AMBER,
+                    elapsed,
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "步数预算已暂停 (第 {} / {} 步)",
+                        banner.step, banner.max_steps
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(palette::AMBER),
+                );
+            });
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(banner.message.as_str())
+                    .size(12.0)
+                    .color(palette::TEXT_PRIMARY),
+            );
+            if banner.can_continue && !streaming {
+                ui.add_space(9.0);
+                ui.horizontal_wrapped(|ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Play),
+                        "继续执行 (+80 步)",
+                        palette::AMBER,
+                        true,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        picked = Some(Some(80));
+                    }
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Sparkles),
+                        "继续续航 (无限)",
+                        palette::NEON_CYAN,
+                        true,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        picked = Some(Some(0));
+                    }
+                });
+            }
+        });
+    picked
+}
+
+fn render_chat_input_dock(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    dock_rect: Rect,
+    elapsed: f32,
+) {
+    let dock_accent = if state.streaming {
+        palette::AMBER
+    } else {
+        palette::ICE_BLUE
+    };
+    paint_glass_panel(
+        ui.painter(),
+        dock_rect,
+        14.0,
+        palette::BG_GLASS_STRONG,
+        dock_accent,
+        true,
+    );
+
+    let mut dock_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(dock_rect.shrink2(vec2(14.0, 10.0)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+
+    // 顶行：精致紧凑凹槽托盘内的步数档位胶囊 + 流式实时步数与停止按钮
+    dock_ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("步数预算")
+                .size(11.0)
+                .color(palette::TEXT_MUTED),
+        );
+        let budget_slot = ui.painter().add(Shape::Noop);
+        let budget_inner = Frame::NONE
+            .inner_margin(Margin::symmetric(4, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for b in StepBudget::ALL {
+                        let active = state.step_budget == b;
+                        let accent = if b == StepBudget::Unlimited {
+                            palette::NEON_CYAN
+                        } else {
+                            palette::ICE_BLUE
+                        };
+                        if mini_chip_button(ui, b.label_zh(), active, accent).clicked() {
+                            state.step_budget = b;
+                        }
+                    }
+                });
+            });
+        paint_pill_tray_into_slot(
+            ui.painter(),
+            budget_slot,
+            budget_inner.response.rect,
+            11.0,
+            dock_accent,
+        );
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if state.streaming {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Close),
+                    if state.abort_busy { "停止中..." } else { "停止" },
+                    palette::SOFT_RED,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.abort_busy
+                {
+                    if let Some(sid) = state
+                        .streaming_session_id
+                        .clone()
+                        .or_else(|| state.selected_session_id.clone())
+                    {
+                        state.abort_busy = true;
+                        api.abort_turn(sid, Some("user_aborted".to_string()));
+                    }
+                }
+
+                let step_text = if state.active_unlimited || state.active_max_steps == 0 {
+                    format!("第 {} 步 · 无限", state.current_step.max(1))
+                } else {
+                    format!(
+                        "第 {} / {} 步",
+                        state.current_step.max(1),
+                        state.active_max_steps
+                    )
+                };
+                status_beacon(ui, &step_text, palette::NEON_CYAN, true, elapsed);
+            } else if let Some(note) = state.last_compact_note.as_deref() {
+                ui.label(
+                    RichText::new(truncate_chars(note, 34))
+                        .size(10.5)
+                        .color(palette::AURORA_TEAL),
+                );
+            }
+        });
+    });
+
+    dock_ui.add_space(8.0);
+
+    // 底行：宽敞圆润暗玻璃输入槽（聚焦时双层冰蓝柔和外晕）+ 发送 / 插话纠偏 主胶囊
+    let input_id = Id::new("chat_composer_multiline_input");
+    let has_focus = dock_ui.ctx().memory(|m| m.has_focus(input_id));
+    let focus_anim = dock_ui
+        .ctx()
+        .animate_bool_with_time(input_id.with("focus_glow"), has_focus, 0.16);
+    let mut trigger_submit = false;
+    if has_focus {
+        let shift_down = dock_ui.input(|i| i.modifiers.shift);
+        if !shift_down && dock_ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            trigger_submit = true;
+        }
+    }
+
+    let send_btn_w = 108.0_f32;
+    let input_w = (dock_ui.available_width() - send_btn_w - 12.0).max(160.0);
+    let input_h = (dock_ui.available_height()).clamp(56.0, 82.0);
+
+    dock_ui.horizontal_top(|ui| {
+        let box_rect = Rect::from_min_size(ui.cursor().min, vec2(input_w, input_h));
+        let focus_col = if state.streaming {
+            palette::AMBER
+        } else {
+            palette::ICE_BLUE
+        };
+
+        // 聚焦时叠加双层柔和极光外晕
+        if focus_anim > 0.02 {
+            let breath = 0.85 + 0.15 * (elapsed * 2.4).sin();
+            ui.painter().rect_filled(
+                box_rect.expand(4.2),
+                CornerRadius::same(16),
+                palette::with_alpha(focus_col, (18.0 * focus_anim * breath) as u8),
+            );
+            ui.painter().rect_filled(
+                box_rect.expand(2.0),
+                CornerRadius::same(14),
+                palette::with_alpha(focus_col, (34.0 * focus_anim * breath) as u8),
+            );
+        }
+
+        let box_fill = palette::mix_color(palette::BG_INPUT, focus_col, 0.04 * focus_anim, 245);
+        let box_bd = palette::mix_color(
+            palette::BORDER_GLASS,
+            focus_col,
+            0.18 + 0.72 * focus_anim,
+            (150.0 + 75.0 * focus_anim) as u8,
+        );
+        ui.painter()
+            .rect_filled(box_rect, CornerRadius::same(12), box_fill);
+        ui.painter().rect_stroke(
+            box_rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0 + 0.25 * focus_anim, box_bd),
+            StrokeKind::Inside,
+        );
+        if focus_anim > 0.05 && box_rect.width() > 36.0 {
+            paint_fading_hairline(
+                ui.painter(),
+                box_rect.left() + 14.0,
+                box_rect.right() - 14.0,
+                box_rect.top() + 1.1,
+                1.0,
+                palette::mix_color(palette::STARLIGHT, focus_col, 0.45, (112.0 * focus_anim) as u8),
+            );
+        }
+        {
+            let mut ed_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(box_rect.shrink2(vec2(12.0, 8.0)))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            ScrollArea::vertical()
+                .id_salt("chat_composer_scroll")
+                .auto_shrink([false; 2])
+                .show(&mut ed_ui, |ui| {
+                    let hint = if state.streaming {
+                        "流式运行中: 输入内容按 Enter 即时插话纠偏 (Shift+Enter 换行)..."
+                    } else {
+                        "输入对话指令，按 Enter 发送，Shift+Enter 换行..."
+                    };
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.input_text)
+                            .id(input_id)
+                            .frame(false)
+                            .hint_text(hint)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+        }
+        ui.allocate_rect(box_rect, Sense::hover());
+
+        ui.vertical(|ui| {
+            ui.add_space(9.0);
+            let can_send = !state.input_text.trim().is_empty() && !state.steer_busy;
+            let (btn_label, btn_icon, btn_accent) = if state.streaming {
+                (
+                    if state.steer_busy {
+                        "纠偏中..."
+                    } else {
+                        "插话纠偏"
+                    },
+                    IconKind::Sparkles,
+                    palette::AMBER,
+                )
+            } else {
+                ("发送", IconKind::Play, palette::NEON_CYAN)
+            };
+            let resp = action_pill_button(
+                ui,
+                Some(btn_icon),
+                btn_label,
+                btn_accent,
+                can_send,
+                elapsed,
+            );
+            if resp.clicked() && can_send {
+                trigger_submit = true;
+            }
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new("Shift+Enter 换行")
+                    .size(10.0)
+                    .color(palette::TEXT_MUTED),
+            );
+        });
+    });
+
+    if trigger_submit {
+        state.trigger_send_or_steer(api);
+    }
+
+    ui.allocate_rect(dock_rect, Sense::hover());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 右栏：实时体征 + 待你拍板 ask_user + 实时工具轨迹 (252px)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_right_telemetry_column(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    health: Option<&HealthResponse>,
+    status: Option<&StatusResponse>,
+    width: f32,
+    height: f32,
+    elapsed: f32,
+) {
+    let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    paint_glass_panel(
+        ui.painter(),
+        rect,
+        14.0,
+        palette::BG_GLASS_STRONG,
+        palette::VIOLET,
+        true,
+    );
+
+    let inner = rect.shrink(12.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+
+    ScrollArea::vertical()
+        .id_salt("chat_right_telemetry_scroll")
+        .auto_shrink([false; 2])
+        .show(&mut child, |ui| {
+            // ── 1. 实时体征卡 ───────────────────────────────────────────────
+            render_section_title(ui, IconKind::VitalPulse, "实时体征", palette::ICE_BLUE, elapsed);
+            ui.add_space(6.0);
+            Frame::NONE
+                .fill(palette::with_alpha(palette::BG_CARD, 210))
+                .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    let model = health
+                        .and_then(|h| h.model.as_deref())
+                        .unwrap_or("未配置");
+                    let proto = health
+                        .and_then(|h| h.protocol.as_deref())
+                        .unwrap_or("--");
+                    let node_mem = status
+                        .and_then(|s| s.core.as_ref())
+                        .and_then(|c| c.rss_mb)
+                        .map(|m| format!("{m:.1} MB"))
+                        .unwrap_or_else(|| "--".to_string());
+                    let rust_mem = health
+                        .and_then(|h| h.kernel.as_ref())
+                        .and_then(|k| k.rss_mb)
+                        .map(|m| format!("{m:.1} MB"))
+                        .unwrap_or_else(|| "--".to_string());
+                    let sessions_cnt = health
+                        .and_then(|h| h.sessions)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| state.sessions.len().to_string());
+                    let tool_cnt = state
+                        .known_tool_count
+                        .map(|n| format!("{n} 个"))
+                        .unwrap_or_else(|| format!("本轮 {} 次", state.tool_trace.len()));
+
+                    kv_row(ui, "模型", &truncate_chars(model, 22), palette::NEON_CYAN);
+                    kv_row(ui, "协议", proto, palette::ICE_BLUE);
+                    kv_row(ui, "工具调用", &tool_cnt, palette::VIOLET);
+                    kv_row(ui, "Node 内存", &node_mem, palette::TEXT_PRIMARY);
+                    kv_row(ui, "Rust 内核", &rust_mem, palette::AURORA_TEAL);
+                    kv_row(ui, "实时会话", &sessions_cnt, palette::STARLIGHT);
+                });
+
+            ui.add_space(12.0);
+
+            // ── 2. 待你拍板 ask_user 卡片 ──────────────────────────────────
+            ui.horizontal(|ui| {
+                render_section_title(
+                    ui,
+                    IconKind::Warn,
+                    "待你拍板 ask_user",
+                    if state.open_questions.is_empty() {
+                        palette::TEXT_SECONDARY
+                    } else {
+                        palette::AMBER
+                    },
+                    elapsed,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if mini_chip_button(ui, "刷新", false, palette::ICE_BLUE).clicked() {
+                        state.questions_loading = true;
+                        api.fetch_questions();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if state.open_questions.is_empty() {
+                Frame::NONE
+                    .fill(palette::with_alpha(palette::BG_CARD, 175))
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(if state.questions_loading {
+                                "正在同步待拍板队列..."
+                            } else {
+                                "暂无待你拍板的问题"
+                            })
+                            .size(11.5)
+                            .color(palette::TEXT_MUTED),
+                        );
+                    });
+            } else {
+                let mut submit_answer: Option<(String, String)> = None;
+                for q in &state.open_questions {
+                    let urgency_col = if q.urgency.eq_ignore_ascii_case("block") {
+                        palette::SOFT_RED
+                    } else {
+                        palette::AMBER
+                    };
+                    Frame::NONE
+                        .fill(palette::mix_color(palette::BG_CARD, urgency_col, 0.10, 224))
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(urgency_col, 130)))
+                        .corner_radius(CornerRadius::same(11))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                mini_tag(
+                                    ui,
+                                    if q.urgency.is_empty() {
+                                        "待回复"
+                                    } else {
+                                        q.urgency.as_str()
+                                    },
+                                    urgency_col,
+                                );
+                                if let Some(sid) = q.session_id.as_deref() {
+                                    ui.label(
+                                        RichText::new(short_id(sid))
+                                            .size(10.0)
+                                            .monospace()
+                                            .color(palette::TEXT_MUTED),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(q.question.as_str())
+                                    .size(12.0)
+                                    .strong()
+                                    .color(palette::STARLIGHT),
+                            );
+                            if !q.detail.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(truncate_chars(&q.detail, 120))
+                                        .size(11.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                            }
+
+                            let draft = state.question_drafts.entry(q.id.clone()).or_default();
+                            if !q.options.is_empty() {
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for opt in &q.options {
+                                        if mini_chip_button(
+                                            ui,
+                                            &truncate_chars(opt, 18),
+                                            draft == opt,
+                                            palette::ICE_BLUE,
+                                        )
+                                        .clicked()
+                                        {
+                                            *draft = opt.clone();
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(5.0);
+                            Frame::NONE
+                                .fill(palette::BG_INPUT)
+                                .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(draft)
+                                            .frame(false)
+                                            .hint_text("输入你的拍板回复...")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                            ui.add_space(5.0);
+                            let busy = state.answering_question_id.as_deref() == Some(q.id.as_str());
+                            let can_reply = !draft.trim().is_empty() && !busy;
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Check),
+                                if busy { "提交中..." } else { "提交拍板" },
+                                palette::NEON_CYAN,
+                                can_reply,
+                                elapsed,
+                            )
+                            .clicked()
+                                && can_reply
+                            {
+                                submit_answer = Some((q.id.clone(), draft.trim().to_string()));
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+                if let Some((qid, ans)) = submit_answer {
+                    state.answering_question_id = Some(qid.clone());
+                    api.answer_question(qid, ans);
+                }
+            }
+
+            ui.add_space(12.0);
+
+            // ── 3. 实时工具轨迹时间轴（最近 16 条）──────────────────────────
+            render_section_title(
+                ui,
+                IconKind::PluginCube,
+                "实时工具轨迹",
+                palette::VIOLET,
+                elapsed,
+            );
+            ui.add_space(6.0);
+            if state.tool_trace.is_empty() {
+                Frame::NONE
+                    .fill(palette::with_alpha(palette::BG_CARD, 175))
+                    .stroke(Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("尚未记录工具调用")
+                                .size(11.5)
+                                .color(palette::TEXT_MUTED),
+                        );
+                    });
+            } else {
+                for tr in state.tool_trace.iter().rev() {
+                    let dot_col = match tr.ok {
+                        None => palette::AMBER,
+                        Some(true) => palette::NEON_CYAN,
+                        Some(false) => palette::SOFT_RED,
+                    };
+                    Frame::NONE
+                        .fill(palette::with_alpha(palette::BG_CARD, 200))
+                        .stroke(Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (dr, _) =
+                                    ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                                ui.painter().circle_filled(dr.center(), 3.0, dot_col);
+                                ui.label(
+                                    RichText::new(truncate_chars(&tr.name, 20))
+                                        .size(11.5)
+                                        .monospace()
+                                        .strong()
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                            });
+                            if !tr.summary.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(tr.summary.as_str())
+                                        .size(10.5)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Prompt 预览暗玻璃模态窗
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_prompt_preview_modal(
+    ctx: &egui::Context,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    elapsed: f32,
+) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(Id::new("chat_prompt_preview_overlay"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            // 深空暗幕遮罩
+            let backdrop = ui.allocate_rect(screen, Sense::click());
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0x04, 0x06, 0x0C, 0xB8),
+            );
+
+            let modal_w = (screen.width() * 0.72).clamp(480.0, 820.0);
+            let modal_h = (screen.height() * 0.74).clamp(360.0, 620.0);
+            let modal_rect = Rect::from_center_size(screen.center(), vec2(modal_w, modal_h));
+
+            if backdrop.clicked() {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    if !modal_rect.contains(pos) {
+                        state.prompt_modal_open = false;
+                    }
+                }
+            }
+
+            paint_glass_panel(
+                ui.painter(),
+                modal_rect,
+                16.0,
+                palette::BG_GLASS_STRONG,
+                palette::VIOLET,
+                true,
+            );
+
+            let mut m_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(modal_rect.shrink(18.0))
+                    .layout(Layout::top_down(Align::Min)),
+            );
+
+            // 头部
+            m_ui.horizontal(|ui| {
+                let (ic_r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ic_r.center(),
+                    17.0,
+                    IconKind::Layers,
+                    palette::VIOLET,
+                    elapsed,
+                );
+                ui.label(
+                    RichText::new("系统提示词预览")
+                        .size(16.0)
+                        .strong()
+                        .color(palette::STARLIGHT),
+                );
+                if let Some(p) = &state.prompt_preview {
+                    mini_tag(ui, &format!("{} 字符", p.chars), palette::ICE_BLUE);
+                    if let Some(sid) = p.session_id.as_deref() {
+                        mini_tag(ui, &short_id(sid), palette::AURORA_TEAL);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Close),
+                        "关闭",
+                        palette::TEXT_SECONDARY,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.prompt_modal_open = false;
+                    }
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        "刷新",
+                        palette::ICE_BLUE,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.prompt_loading = true;
+                        api.fetch_prompt_preview(state.selected_session_id.clone());
+                    }
+                    if let Some(p) = &state.prompt_preview {
+                        let copied = elapsed < state.prompt_copied_until;
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Check),
+                            if copied { "已复制" } else { "复制全文" },
+                            palette::NEON_CYAN,
+                            true,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            ctx.copy_text(p.head.clone());
+                            state.prompt_copied_until = elapsed + 2.0;
+                        }
+                    }
+                });
+            });
+
+            m_ui.add_space(10.0);
+
+            Frame::NONE
+                .fill(palette::BG_INPUT)
+                .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                .corner_radius(CornerRadius::same(11))
+                .inner_margin(Margin::same(12))
+                .show(&mut m_ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("prompt_preview_body_scroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            if state.prompt_loading {
+                                ui.label(
+                                    RichText::new("正在向 Core 拉取当前组装的系统提示词...")
+                                        .size(13.0)
+                                        .color(palette::ICE_BLUE),
+                                );
+                            } else if let Some(err) = &state.prompt_error {
+                                ui.label(
+                                    RichText::new(format!("获取失败: {err}"))
+                                        .size(12.5)
+                                        .color(palette::SOFT_RED),
+                                );
+                            } else if let Some(p) = &state.prompt_preview {
+                                ui.label(
+                                    RichText::new(p.head.as_str())
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(palette::TEXT_PRIMARY),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("暂无系统提示词内容")
+                                        .size(12.5)
+                                        .color(palette::TEXT_MUTED),
+                                );
+                            }
+                        });
+                });
+        });
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 内部数据转换与微型 UI 原语
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn render_section_title(
+    ui: &mut Ui,
+    icon: IconKind,
+    title: &str,
+    accent: Color32,
+    elapsed: f32,
+) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+        paint_icon(ui.painter(), r.center(), 14.0, icon, accent, elapsed);
+        ui.label(
+            RichText::new(title)
+                .size(12.5)
+                .strong()
+                .color(palette::STARLIGHT),
+        );
+    });
+}
+
+fn kv_row(ui: &mut Ui, key: &str, val: &str, val_col: Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(key).size(11.0).color(palette::TEXT_MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(val).size(11.5).strong().color(val_col));
+        });
+    });
+}
+
+fn mini_tag(ui: &mut Ui, text: &str, color: Color32) {
+    let bg = palette::mix_color(palette::BG_CARD, color, 0.16, 215);
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(0.8_f32, palette::with_alpha(color, 130)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.0).strong().color(color));
+        });
+}
+
+fn mini_chip_button(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
+    let font = FontId::proportional(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, palette::TEXT_PRIMARY);
+    let w = (galley.size().x + 16.0).ceil();
+    let h = 22.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("mchip_hov"), resp.hovered(), 0.14);
+    let act = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("mchip_act"), active, 0.16);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(10);
+        let fill = if act > 0.03 {
+            palette::mix_color(palette::BG_GLASS_ACTIVE, accent, 0.22 * act + 0.05 * hov, 232)
+        } else {
+            palette::mix_color(palette::BG_CARD, palette::BG_GLASS_HOVER, hov, (176.0 + 48.0 * hov) as u8)
+        };
+        let border = if act > 0.03 {
+            palette::with_alpha(accent, (110.0 + 95.0 * act) as u8)
+        } else {
+            palette::mix_color(palette::BORDER_GLASS, accent, 0.45 * hov, (118.0 + 55.0 * hov) as u8)
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        let tc = palette::mix_color(
+            palette::TEXT_SECONDARY,
+            palette::STARLIGHT,
+            (act + hov * 0.75).clamp(0.0, 1.0),
+            255,
+        );
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            tc,
+        );
+    }
+    resp
+}
+
+fn filter_and_sort_sessions<'a>(
+    sessions: &'a [SessionMeta],
+    filter: &str,
+    sort: SessionSortMode,
+) -> Vec<&'a SessionMeta> {
+    let q = filter.trim().to_ascii_lowercase();
+    let mut out: Vec<&SessionMeta> = sessions
+        .iter()
+        .filter(|s| {
+            if sort == SessionSortMode::V4Only && s.id.starts_with("session-") {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            let title_hit = s
+                .title
+                .as_deref()
+                .map(|t| t.to_ascii_lowercase().contains(&q))
+                .unwrap_or(false);
+            title_hit || s.id.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    match sort {
+        SessionSortMode::ByTime | SessionSortMode::V4Only => {
+            out.sort_by(|a, b| {
+                let ta = session_sort_ts(a);
+                let tb = session_sort_ts(b);
+                tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+        SessionSortMode::ByTitle => {
+            out.sort_by(|a, b| {
+                let ta = a.title.as_deref().unwrap_or(&a.id).to_ascii_lowercase();
+                let tb = b.title.as_deref().unwrap_or(&b.id).to_ascii_lowercase();
+                ta.cmp(&tb)
+            });
+        }
+    }
+    out
+}
+
+fn session_sort_ts(s: &SessionMeta) -> f64 {
+    if let Some(m) = s.mtime {
+        return m;
+    }
+    if let Some(v) = &s.created_at {
+        if let Some(n) = v.as_f64() {
+            return n;
+        }
+    }
+    0.0
+}
+
+fn display_session_title(meta: &SessionMeta) -> Option<String> {
+    meta.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn format_session_time(meta: &SessionMeta) -> String {
+    if let Some(v) = &meta.created_at {
+        if let Some(s) = v.as_str() {
+            if s.len() >= 16 {
+                return s[5..16].replace('T', " ");
+            }
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    if let Some(ms) = meta.mtime {
+        if ms > 1_000_000_000.0 {
+            let secs = if ms > 10_000_000_000.0 {
+                (ms / 1000.0) as u64
+            } else {
+                ms as u64
+            };
+            let mins = (secs / 60) % 60;
+            let hrs = (secs / 3600) % 24;
+            return format!("UTC {hrs:02}:{mins:02}");
+        }
+    }
+    "刚刚".to_string()
+}
+
+fn format_bytes_brief(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn short_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 14 {
+        id.to_string()
+    } else {
+        let head: String = chars[..10].iter().collect();
+        format!("{head}...")
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let clean = s.replace('\r', "");
+    let mut out = String::new();
+    for (i, ch) in clean.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn summarize_json(v: &Value, max_chars: usize) -> String {
+    if v.is_null() {
+        return String::new();
+    }
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    truncate_chars(&raw, max_chars)
+}
+
+fn build_entries_from_frames(frames: &[SessionFrame]) -> (Vec<ChatEntry>, Vec<ToolTraceEntry>) {
+    let mut entries = Vec::new();
+    let mut traces = Vec::new();
+
+    for f in frames {
+        let ft = f.frame_type.as_str();
+        let ts = f
+            .t
+            .as_str()
+            .map(|s| {
+                if s.len() >= 19 {
+                    s[11..19].to_string()
+                } else {
+                    s.to_string()
+                }
+            });
+
+        match ft {
+            "user" => {
+                let txt = f.content_text();
+                if !txt.trim().is_empty() {
+                    entries.push(ChatEntry::User {
+                        text: txt,
+                        time: ts,
+                        is_steer: f.steer.unwrap_or(false),
+                    });
+                }
+            }
+            "assistant" => {
+                let txt = f.content_text();
+                let reasoning = f.reasoning.clone().unwrap_or_default();
+                if !txt.trim().is_empty() || !reasoning.trim().is_empty() {
+                    entries.push(ChatEntry::Assistant {
+                        text: txt,
+                        reasoning,
+                        reasoning_open: false,
+                        streaming: false,
+                        time: ts,
+                    });
+                }
+            }
+            "tool_call" | "tool" => {
+                let name = f
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "tool".to_string());
+                let args_summary = f
+                    .args
+                    .as_ref()
+                    .map(|v| summarize_json(v, 260))
+                    .unwrap_or_default();
+                entries.push(ChatEntry::ToolCall {
+                    call_id: f.call_id.clone(),
+                    name: name.clone(),
+                    args_summary: args_summary.clone(),
+                    result_summary: None,
+                    ok: None,
+                    parallel: false,
+                    expanded: false,
+                });
+                traces.push(ToolTraceEntry {
+                    call_id: f.call_id.clone(),
+                    name,
+                    summary: truncate_chars(&args_summary, 72),
+                    ok: None,
+                    parallel: false,
+                });
+            }
+            "tool_result" => {
+                let name = f.name.clone().unwrap_or_else(|| "tool".to_string());
+                let res_txt = truncate_chars(&f.content_text(), 900);
+                let mut matched = false;
+                for item in entries.iter_mut().rev() {
+                    if let ChatEntry::ToolCall {
+                        call_id,
+                        name: tname,
+                        result_summary,
+                        ok,
+                        ..
+                    } = item
+                    {
+                        let id_ok = f.call_id.is_some() && *call_id == f.call_id;
+                        let name_ok = f.call_id.is_none() && *tname == name && ok.is_none();
+                        if id_ok || name_ok {
+                            *result_summary = Some(res_txt.clone());
+                            *ok = Some(true);
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched {
+                    entries.push(ChatEntry::ToolCall {
+                        call_id: f.call_id.clone(),
+                        name: name.clone(),
+                        args_summary: String::new(),
+                        result_summary: Some(res_txt.clone()),
+                        ok: Some(true),
+                        parallel: false,
+                        expanded: false,
+                    });
+                }
+                for tr in traces.iter_mut().rev() {
+                    let id_ok = f.call_id.is_some() && tr.call_id == f.call_id;
+                    let name_ok = tr.name == name && tr.ok.is_none();
+                    if id_ok || name_ok {
+                        tr.ok = Some(true);
+                        if !res_txt.is_empty() {
+                            tr.summary = truncate_chars(&res_txt, 72);
+                        }
+                        break;
+                    }
+                }
+            }
+            "summary" | "compact" => {
+                let txt = f.content_text();
+                entries.push(ChatEntry::SystemNotice {
+                    kind: NoticeKind::Info,
+                    title: "换气检查点摘要".to_string(),
+                    detail: truncate_chars(&txt, 260),
+                });
+            }
+            "event" => {
+                if let Some(k) = f.kind.as_deref() {
+                    if k.contains("huanqi") || k.contains("compact") || k.contains("steer") {
+                        entries.push(ChatEntry::SystemNotice {
+                            kind: NoticeKind::Info,
+                            title: format!("会话事件: {k}"),
+                            detail: truncate_chars(&f.content_text(), 220),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if traces.len() > 16 {
+        let drop_n = traces.len() - 16;
+        traces.drain(0..drop_n);
+    }
+    (entries, traces)
+}

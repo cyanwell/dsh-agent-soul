@@ -1,13 +1,21 @@
+use crate::api::ApiHub;
+use crate::chat_panel::{render_chat_panel, ChatPanelState, CHAT_PANEL_UI_LABELS};
 use crate::config::{
-    discover_assets, discover_cjk_font_paths, validate_target_url, LaunchConfig, APP_VERSION,
+    discover_assets, discover_cjk_font_paths, load_embedded_app_icon, validate_target_url,
+    LaunchConfig, APP_VERSION,
 };
+use crate::events_panel::{render_events_panel, EventsPanelState, EVENTS_PANEL_UI_LABELS};
 use crate::galaxy::GalaxyDimension;
 use crate::live2d::{HotspotZone, Live2DAction, Live2DState};
 use crate::models::{
     DualCoreStatusResponse, FederationPeersResponse, HarnessesResponse, HealthResponse,
     HostLinkState, PluginsViewResponse, SearchResponse, StatusResponse,
 };
-use crate::panels::PANEL_UI_LABELS;
+use crate::panels::{render_vital_panel, PANEL_UI_LABELS};
+use crate::settings_panel::{
+    render_settings_panel, render_setup_wizard_overlay, SettingsPanelState,
+    SETTINGS_PANEL_UI_LABELS,
+};
 use crate::theme::{
     build_cjk_font_definitions, build_dark_visuals, glass_card_frame, metric_tile, palette,
     status_pill,
@@ -17,7 +25,7 @@ use crate::ui_kit::{
     paint_glass_panel, paint_icon, paint_metric_ring, paint_sparkline, status_beacon,
     toggle_pill_switch, IconKind,
 };
-use crate::{WorkspaceTab, CHROME_UI_LABELS};
+use crate::{PluginsHubSubTab, WorkspaceTab, CHROME_UI_LABELS};
 use egui::{pos2, vec2, Color32, RawInput, Rect};
 use serde::Serialize;
 
@@ -100,6 +108,52 @@ pub fn verify_headless_ui_kit_render() -> usize {
         });
     });
     output.shapes.len()
+}
+
+/// 在 `--self-check` 运行时实跑一次主程序新增面板与体征兼容入口的无头渲染验证（零网络请求）。
+fn verify_headless_primary_panels_render(base_url: &str) -> bool {
+    let Ok(api) = ApiHub::new(base_url.to_string(), None) else {
+        return false;
+    };
+    let ctx = egui::Context::default();
+    let latency = [12.0_f32, 15.0, 11.0];
+
+    let out_vital = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_vital_panel(ui, &api, true, Some(12), &latency, None, None, None, 1.0);
+        });
+    });
+
+    let mut chat_state = ChatPanelState::default();
+    chat_state.initialized = true;
+    let out_chat = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_chat_panel(ui, &api, &mut chat_state, None, None, 1.0);
+        });
+    });
+
+    let mut events_state = EventsPanelState::default();
+    events_state.initialized = true;
+    let out_events = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_events_panel(ui, &api, &mut events_state, 1.0);
+        });
+    });
+
+    let mut settings_state = SettingsPanelState::default();
+    settings_state.initialized = true;
+    settings_state.wizard_open = true;
+    let out_settings = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_settings_panel(ui, &api, &mut settings_state, None, 1.0);
+        });
+        render_setup_wizard_overlay(ctx, &api, &mut settings_state, None, 1.0);
+    });
+
+    !out_vital.shapes.is_empty()
+        && !out_chat.shapes.is_empty()
+        && !out_events.shapes.is_empty()
+        && !out_settings.shapes.is_empty()
 }
 
 /// 无头全套运行时自检（供 `--self-check` 与自动化 QA 验收使用，不弹出窗口，绝不泄露用户目录）。
@@ -255,6 +309,51 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             shapes_drawn,
             labels_clean,
             dark_widgets_ok
+        ),
+    });
+
+    // 9. 官方内置应用图标解码 + 全 7 大主工作台 1:1 对齐、无头实渲染与零豆腐块审计
+    let icon_opt = load_embedded_app_icon();
+    let icon_ok = icon_opt
+        .as_ref()
+        .map(|ic| {
+            ic.width > 0
+                && ic.height > 0
+                && ic.rgba.len() == (ic.width as usize) * (ic.height as usize) * 4
+        })
+        .unwrap_or(false);
+    let (icon_w, icon_h) = icon_opt
+        .as_ref()
+        .map(|ic| (ic.width, ic.height))
+        .unwrap_or((0, 0));
+    let tabs_parity_ok = WorkspaceTab::ALL.len() == 7 && PluginsHubSubTab::ALL.len() == 3;
+    let ext_panels_clean = WorkspaceTab::ALL
+        .iter()
+        .all(|t| check_text_no_tofu_symbols(t.label_zh()))
+        && PluginsHubSubTab::ALL
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s.label_zh()))
+        && CHAT_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && EVENTS_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && SETTINGS_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s));
+    let headless_panels_ok = verify_headless_primary_panels_render(&cfg.base_url);
+    checks.push(CheckEntry {
+        name: "primary_app_icon_and_full_parity",
+        ok: icon_ok && tabs_parity_ok && ext_panels_clean && headless_panels_ok,
+        detail: format!(
+            "icon={}x{} tabs={} plugins_hub_subtabs={} ext_labels_clean={} headless_panels={}",
+            icon_w,
+            icon_h,
+            WorkspaceTab::ALL.len(),
+            PluginsHubSubTab::ALL.len(),
+            ext_panels_clean,
+            headless_panels_ok
         ),
     });
 
@@ -838,5 +937,213 @@ mod tests {
             });
         });
         assert!(!out_fed.shapes.is_empty());
+    }
+
+    #[test]
+    fn test_17_full_primary_app_zero_tofu_and_all_panels_headless() {
+        use crate::api::ApiHub;
+        use crate::chat_panel::{render_chat_panel, ChatPanelState, CHAT_PANEL_UI_LABELS};
+        use crate::events_panel::{
+            render_events_panel, EventsPanelState, EventsSubTab, EVENTS_PANEL_UI_LABELS,
+        };
+        use crate::panels::{render_vital_panel_with_state, PanelsState, VitalSubTab};
+        use crate::settings_panel::{
+            render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
+            SETTINGS_PANEL_UI_LABELS,
+        };
+
+        // 1. 校验 7 大主导航、PluginsHub 3 子页与三联新面板全部静态文案 100% 零豆腐块
+        assert_eq!(WorkspaceTab::ALL.len(), 7);
+        assert_eq!(PluginsHubSubTab::ALL.len(), 3);
+        for tab in WorkspaceTab::ALL {
+            assert!(
+                check_text_no_tofu_symbols(tab.label_zh()),
+                "主导航标签含易乱码符号: {}",
+                tab.label_zh()
+            );
+        }
+        for sub in PluginsHubSubTab::ALL {
+            assert!(
+                check_text_no_tofu_symbols(sub.label_zh()),
+                "插件·双核子页标签含易乱码符号: {}",
+                sub.label_zh()
+            );
+        }
+        for label in CHAT_PANEL_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "chat_panel.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in EVENTS_PANEL_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "events_panel.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in SETTINGS_PANEL_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "settings_panel.rs 标签含易乱码符号: {label}"
+            );
+        }
+
+        // 2. 官方应用图标与 9/9 自检全量通过校验
+        let icon = load_embedded_app_icon().expect("官方内嵌图标应成功解码");
+        assert!(icon.width >= 64 && icon.height >= 64);
+        let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
+        let cfg = LaunchConfig::parse_from(&args, |_| None).unwrap();
+        let report = run_self_check(&cfg);
+        assert!(report.ok, "9 项自检应全部通过: {:?}", report.checks);
+        assert_eq!(report.checks.len(), 9, "应包含完整 9 项主程序自检");
+        assert!(report
+            .checks
+            .iter()
+            .any(|c| c.name == "primary_app_icon_and_full_parity" && c.ok));
+
+        // 3. 无头 egui::Context 真实渲染 chat_panel / events_panel / settings_panel / setup_wizard / vital 3子页
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let ctx = egui::Context::default();
+
+        let mut chat_state = ChatPanelState::default();
+        chat_state.initialized = true;
+        let out_chat = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_chat_panel(ui, &api, &mut chat_state, None, None, 1.2);
+            });
+        });
+        assert!(!out_chat.shapes.is_empty(), "无头渲染 chat_panel 应产出有效图元");
+
+        let mut events_state = EventsPanelState::default();
+        events_state.initialized = true;
+        for sub in EventsSubTab::ALL {
+            events_state.sub_tab = sub;
+            let out_ev = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_events_panel(ui, &api, &mut events_state, 1.2);
+                });
+            });
+            assert!(
+                !out_ev.shapes.is_empty(),
+                "无头渲染 events_panel 子页 {:?} 应产出有效图元",
+                sub
+            );
+        }
+
+        let mut settings_state = SettingsPanelState::default();
+        settings_state.initialized = true;
+        for sub in SettingsSubTab::ALL {
+            settings_state.sub_tab = sub;
+            let out_set = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings_panel(ui, &api, &mut settings_state, None, 1.2);
+                });
+            });
+            assert!(
+                !out_set.shapes.is_empty(),
+                "无头渲染 settings_panel 子页 {:?} 应产出有效图元",
+                sub
+            );
+        }
+
+        settings_state.wizard_open = true;
+        for step in 0u8..3u8 {
+            settings_state.wizard_step = step;
+            let out_wiz = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |_ui| {});
+                render_setup_wizard_overlay(ctx, &api, &mut settings_state, None, 1.2);
+            });
+            assert!(
+                !out_wiz.shapes.is_empty(),
+                "无头渲染首启向导第 {step} 步应产出有效图元"
+            );
+        }
+
+        let mut panels_state = PanelsState::default();
+        let latency_hist = vec![12.0_f32, 16.0, 14.0];
+        for vsub in VitalSubTab::ALL {
+            panels_state.vital_sub_tab = vsub;
+            let out_vital = ctx.run(RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_vital_panel_with_state(
+                        ui,
+                        &api,
+                        &mut panels_state,
+                        true,
+                        Some(14),
+                        &latency_hist,
+                        None,
+                        None,
+                        None,
+                        1.2,
+                    );
+                });
+            });
+            assert!(
+                !out_vital.shapes.is_empty(),
+                "无头渲染 Vital 子页 {:?} 应产出有效图元",
+                vsub
+            );
+        }
+    }
+
+    #[test]
+    fn test_18_ext_event_dispatch_and_primary_app_contracts() {
+        use crate::api::ApiExtEvent;
+        use crate::chat_panel::ChatPanelState;
+        use crate::events_panel::EventsPanelState;
+        use crate::live2d::Live2DState;
+        use crate::models::{
+            AvatarInfo, AvatarsListResponse, SetupStatusResponse, TurnStreamEvent,
+        };
+        use crate::panels::PanelsState;
+        use crate::settings_panel::SettingsPanelState;
+
+        let mut chat = ChatPanelState::default();
+        let mut events = EventsPanelState::default();
+        let mut settings = SettingsPanelState::default();
+        let mut panels = PanelsState::default();
+        let mut live2d = Live2DState::default();
+
+        // 1. 验证未完成首启的 SetupStatus 可正常被 SettingsPanelState 接管
+        let setup_ev = ApiExtEvent::SetupStatus(Ok(SetupStatusResponse {
+            ok: true,
+            completed: false,
+            ..Default::default()
+        }));
+        let _ = settings.apply_ext_event(&setup_ev);
+        assert!(settings.setup_status.as_ref().map(|s| !s.completed).unwrap_or(false));
+
+        // 2. 验证 Avatars 事件同步到 Live2DState 与 PanelsState
+        let av_ev = ApiExtEvent::Avatars(Ok(AvatarsListResponse {
+            ok: true,
+            active_id: "procedural-ink".to_string(),
+            stage_mode: "live2d".to_string(),
+            avatars: vec![AvatarInfo {
+                id: "procedural-ink".to_string(),
+                name: "青瓷星灵".to_string(),
+                kind: "procedural-rig".to_string(),
+                builtin: true,
+                ..Default::default()
+            }],
+            error: None,
+        }));
+        let _ = panels.apply_ext_event(&av_ev);
+        if let ApiExtEvent::Avatars(Ok(ref resp)) = av_ev {
+            live2d.apply_avatars_list(resp);
+        }
+        assert_eq!(live2d.active_avatar_id, "procedural-ink");
+        assert_eq!(live2d.available_avatars.len(), 1);
+
+        // 3. 验证并行只读工具流式帧进入 ChatPanelState 并被 tool_trace 记录
+        let tool_ev = ApiExtEvent::TurnStream(TurnStreamEvent::Tool {
+            call_id: Some("call-ro-1".to_string()),
+            name: "soul_echo_search".to_string(),
+            args: json!({"q": "星系"}),
+            parallel: true,
+        });
+        let _ = chat.apply_ext_event(&tool_ev);
+        let _ = events.apply_ext_event(&tool_ev);
+        assert!(chat.tool_trace.iter().any(|t| t.name == "soul_echo_search" && t.parallel));
     }
 }

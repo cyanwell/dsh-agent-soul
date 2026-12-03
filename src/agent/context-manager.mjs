@@ -1,0 +1,955 @@
+// src/agent/context-manager.mjs —— 内嵌 Harness 六槽位上下文管理与检查点压缩引擎
+//
+// ★ 设计融合：
+//   1. 严格按变化频率升序的「六槽位」结构（最大化 Prompt Cache 前缀命中率）：
+//        ① persona  ：SELF / 人格与长期约定（几乎不变，永不剪裁）
+//        ② manual   ：基础行为协议与工具说明书（随工具集慢变，永不剪裁）
+//        ③ index    ：会话索引 / 持久背景上下文 / 活跃 HMM 链条驻留槽（慢变，逐字节稳定，永不剪裁）
+//        ④ history  ：过往对话与工具轨迹（只追加；历史大段 TOOL_RESULT 留门牌折卷；遇到检查点 summary 直接续接）
+//        ⑤ material ：本轮变化素材 / 刚注入的 Steer 纠偏 / 本轮动态增量（并入最后一条 user，绝不产生连续两条 user）
+//        ⑥ input    ：本轮原话（永不剪裁）
+//   2. AgentSoul 门牌铁律：
+//        · 折卷旧 TOOL_RESULT 只发生在发送给模型前的内存投影，磁盘原始 frames.jsonl 100% 完整无损；
+//        · 折卷块与检查点摘要必带门牌 v4log:<sessionId>#seq=<seq>（或 seq=<from>-<to>），随时可回取一手原文。
+//   3. 整段检查点压缩（compactNativeSession）：
+//        · 超水位线或换气干预时，整段裁半、不动热尾与固定头，以 append-only 方式追加 summary 帧 + 审计 event 帧；
+//        · 下次 prepareHarnessContext 遇到最近检查点时直接从检查点 + 热尾装配，120~500 步长回合永不爆窗。
+
+import crypto from 'node:crypto';
+import { FRAME } from '../session/frame.mjs';
+import { estimateTokens, frameTokens } from './context-budget.mjs';
+
+export const SIX_SLOT_ORDER = Object.freeze([
+  'persona',
+  'manual',
+  'index',
+  'history',
+  'material',
+  'input',
+]);
+
+export const SUMMARY_FRAME_TYPE = FRAME.SUMMARY || 'summary';
+
+export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
+  keepRawTail: 6,
+  foldToolChars: 2400,
+  foldHeadChars: 600,
+  foldTailChars: 300,
+  keepTailFrames: 12,
+  compactRatio: 0.5,
+  compactWatermarkRatio: 0.72,
+  maxTokens: 40000,
+  minHistoryTurns: 1,
+});
+
+const INJECT_NOISE_RE = /^(?:Current runtime context|Current DeepSeek Harness|Image-gen workbench canvas|【此刻】|【本轮背景素材】|=====|>\s*⛬)/i;
+
+function clamp(n, lo, hi) {
+  if (!Number.isFinite(n)) return lo;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function sha1Short(text) {
+  return crypto.createHash('sha1').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
+}
+
+/** 估算消息数组的总 token 数（保守偏高，兼容字符串与多模态数组）。 */
+export function estimateMessageTokens(msg) {
+  if (!msg) return 0;
+  let chars = 0;
+  if (typeof msg.content === 'string') {
+    chars += msg.content.length;
+  } else if (Array.isArray(msg.content)) {
+    for (const part of msg.content) {
+      if (!part) continue;
+      if (part.type === 'text' && part.text != null) chars += String(part.text).length;
+      else if (part.type === 'image' || part.type === 'image_url') chars += 512;
+    }
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (!tc) continue;
+      chars += String((tc.function && tc.function.name) || '').length;
+      chars += String((tc.function && tc.function.arguments) || '').length;
+    }
+  }
+  return Math.ceil(chars / 2.2) + 4;
+}
+
+export function estimateContextTokens(messages) {
+  if (!Array.isArray(messages)) return 0;
+  let total = 0;
+  for (const m of messages) total += estimateMessageTokens(m);
+  return total;
+}
+
+/**
+ * 历史大段 TOOL_RESULT 门牌折卷（纯内存投影，绝不改写磁盘原始帧）。
+ * 规则：距尾部超过 keepRawTail 帧且字符数 > foldToolChars 的旧 TOOL_RESULT，
+ * 折卷为「前 600 字 + 省略提示 + 门牌 v4log:<sessionId>#seq=<seq> + 后 300 字」。
+ */
+export function foldOldToolResultFrames(frames, opts = {}) {
+  const list = Array.isArray(frames) ? frames : [];
+  const sessionId = String(opts.sessionId || 'unknown');
+  const keepRawTail = Number.isFinite(Number(opts.keepRawTail))
+    ? Math.max(0, Math.floor(Number(opts.keepRawTail)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.keepRawTail;
+  const foldToolChars = Number.isFinite(Number(opts.foldToolChars))
+    ? Math.max(200, Math.floor(Number(opts.foldToolChars)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.foldToolChars;
+  const headChars = Number.isFinite(Number(opts.foldHeadChars))
+    ? Math.max(100, Math.floor(Number(opts.foldHeadChars)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.foldHeadChars;
+  const tailChars = Number.isFinite(Number(opts.foldTailChars))
+    ? Math.max(80, Math.floor(Number(opts.foldTailChars)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.foldTailChars;
+
+  const cutoff = Math.max(0, list.length - keepRawTail);
+  let foldedCount = 0;
+  let savedChars = 0;
+  const foldedPtrs = [];
+
+  const out = list.map((f, idx) => {
+    if (!f || idx >= cutoff || f.type !== FRAME.TOOL_RESULT) return f;
+    const raw = String(f.content ?? '');
+    if (raw.length <= foldToolChars || raw.length <= headChars + tailChars + 64) return f;
+
+    const omitted = raw.length - headChars - tailChars;
+    const seqPart = f.seq == null ? '?' : String(f.seq);
+    const ptr = `v4log:${sessionId}#seq=${seqPart}`;
+    const head = raw.slice(0, headChars);
+    const tail = raw.slice(raw.length - tailChars);
+    const foldedText = [
+      head,
+      '',
+      `[... 历史工具输出已折卷（原文 ${raw.length} 字符，省略中间 ${omitted} 字符）· 门牌 ${ptr} ...]`,
+      `> 原文 100% 保留在磁盘会话帧中，如需精确回取请调用 soul_frame / soul_query 读取 ${ptr}`,
+      '',
+      tail,
+    ].join('\n');
+
+    foldedCount += 1;
+    savedChars += Math.max(0, raw.length - foldedText.length);
+    foldedPtrs.push(ptr);
+    return {
+      ...f,
+      content: foldedText,
+      __folded: true,
+      __origChars: raw.length,
+      __ptr: ptr,
+    };
+  });
+
+  return {
+    frames: out,
+    foldedCount,
+    savedChars,
+    savedTokens: Math.ceil(savedChars / 2.2),
+    foldedPtrs,
+  };
+}
+
+/** 仅保留参与模型对话轨迹的有效帧类型。 */
+const DIALOG_FRAME_TYPES = new Set([
+  FRAME.USER,
+  FRAME.ASSISTANT,
+  FRAME.TOOL_CALL,
+  FRAME.TOOL_RESULT,
+  FRAME.SYSTEM,
+  SUMMARY_FRAME_TYPE,
+]);
+
+/**
+ * 选出从最近检查点 summary 帧开始的活跃窗口帧。
+ * - 支持 append-only 检查点格式（带有 coveredToSeq：把检查点放在首部，后接 seq > coveredToSeq 的全部热尾与后续新帧）；
+ * - 兼容内联老式 summary 帧（无 coveredToSeq：从该 summary 帧位置往后全部保留）。
+ * - 保证返回窗口不以孤立的 TOOL_RESULT 开头（防 API 400）。
+ */
+export function selectActiveWindowFrames(frames) {
+  const list = (Array.isArray(frames) ? frames : []).filter((f) => f && f.type !== FRAME.SESSION);
+  if (!list.length) return { frames: [], checkpoint: null, skippedBeforeCheckpoint: 0 };
+
+  let lastSummaryIdx = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i] && list[i].type === SUMMARY_FRAME_TYPE) {
+      lastSummaryIdx = i;
+      break;
+    }
+  }
+
+  let selected;
+  let checkpoint = null;
+  let skippedBeforeCheckpoint = 0;
+
+  if (lastSummaryIdx < 0) {
+    selected = list.filter((f) => DIALOG_FRAME_TYPES.has(f.type));
+  } else {
+    checkpoint = list[lastSummaryIdx];
+    const coveredToSeq = Number(checkpoint.coveredToSeq);
+    if (Number.isFinite(coveredToSeq)) {
+      const after = [];
+      for (const f of list) {
+        if (!f || f === checkpoint) continue;
+        if (f.type === SUMMARY_FRAME_TYPE) {
+          skippedBeforeCheckpoint += 1;
+          continue;
+        }
+        if (Number.isFinite(Number(f.seq)) && Number(f.seq) <= coveredToSeq) {
+          if (DIALOG_FRAME_TYPES.has(f.type)) skippedBeforeCheckpoint += 1;
+          continue;
+        }
+        if (DIALOG_FRAME_TYPES.has(f.type)) after.push(f);
+      }
+      // 剔除开头可能残留的孤立 TOOL_RESULT（无对应前置 TOOL_CALL）
+      while (after.length && after[0].type === FRAME.TOOL_RESULT) {
+        after.shift();
+      }
+      selected = [checkpoint, ...after];
+    } else {
+      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter((f) => DIALOG_FRAME_TYPES.has(f.type)).length;
+      const after = list.slice(lastSummaryIdx + 1).filter((f) => DIALOG_FRAME_TYPES.has(f.type));
+      while (after.length && after[0].type === FRAME.TOOL_RESULT) {
+        after.shift();
+      }
+      selected = [checkpoint, ...after];
+    }
+  }
+
+  return { frames: selected, checkpoint, skippedBeforeCheckpoint };
+}
+
+function cleanSnippet(text, maxLen = 140) {
+  const s = String(text || '')
+    .replace(/【本轮背景素材】[\s\S]*?【本轮背景素材结束】/g, ' ')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s || INJECT_NOISE_RE.test(s)) return '';
+  return s.length > maxLen ? s.slice(0, maxLen) + '…' : s;
+}
+
+/**
+ * 确定性提取被压缩段的结构化摘要（零外部依赖、不调 LLM、忠实原文 + 完整门牌）。
+ */
+export function buildCheckpointSummaryText({
+  sessionId,
+  frames,
+  tailFrames = [],
+  reason = 'manual',
+  coveredFromSeq = null,
+  coveredToSeq = null,
+  now = new Date(),
+} = {}) {
+  const list = Array.isArray(frames) ? frames : [];
+  const seqs = list.map((f) => Number(f && f.seq)).filter((n) => Number.isFinite(n));
+  const from = Number.isFinite(Number(coveredFromSeq))
+    ? Number(coveredFromSeq)
+    : (seqs.length ? seqs[0] : 0);
+  const to = Number.isFinite(Number(coveredToSeq))
+    ? Number(coveredToSeq)
+    : (seqs.length ? seqs[seqs.length - 1] : from);
+
+  const ptr = `v4log:${sessionId || 'unknown'}#seq=${from}-${to}`;
+  const at = now.toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+
+  const userNotes = [];
+  const assistantNotes = [];
+  const toolStats = new Map(); // name -> { calls, ok, fail, sample }
+  const openItems = [];
+
+  for (const f of list) {
+    if (!f) continue;
+    if (f.type === SUMMARY_FRAME_TYPE && f.text) {
+      const prevLine = String(f.text).split('\n').find((l) => l.includes('门牌') || l.includes('v4log:'));
+      if (prevLine) assistantNotes.push('继承前序检查点：' + prevLine.trim().slice(0, 120));
+    } else if (f.type === FRAME.USER) {
+      const s = cleanSnippet(f.text, 120);
+      if (s) {
+        userNotes.push(s);
+        if (/[？?]|请|需要|修复|实现|待|继续|下一步/.test(s)) {
+          openItems.push(`用户诉求 (seq=${f.seq ?? '?'}): ${s.slice(0, 100)}`);
+        }
+      }
+    } else if (f.type === FRAME.ASSISTANT) {
+      const s = cleanSnippet(f.text, 120);
+      if (s) assistantNotes.push(s);
+    } else if (f.type === FRAME.TOOL_CALL) {
+      const name = String(f.name || 'unknown');
+      const cur = toolStats.get(name) || { calls: 0, ok: 0, fail: 0, sample: '' };
+      cur.calls += 1;
+      toolStats.set(name, cur);
+    } else if (f.type === FRAME.TOOL_RESULT) {
+      const name = String(f.name || 'unknown');
+      const cur = toolStats.get(name) || { calls: 0, ok: 0, fail: 0, sample: '' };
+      const body = String(f.content ?? '');
+      const failed = body.startsWith('[失败]');
+      if (failed) {
+        cur.fail += 1;
+        openItems.push(`工具失败 ${name} (seq=${f.seq ?? '?'}): ${cleanSnippet(body, 90)}`);
+      } else {
+        cur.ok += 1;
+      }
+      if (!cur.sample) cur.sample = cleanSnippet(body, 70);
+      toolStats.set(name, cur);
+    }
+  }
+
+  const doneLines = [];
+  for (const u of userNotes.slice(-4)) doneLines.push('  · 用户：' + u);
+  for (const a of assistantNotes.slice(-4)) doneLines.push('  · 助手：' + a);
+  if (!doneLines.length) doneLines.push('  · （前段主要为工具调用或控制帧，详见门牌原文）');
+
+  const toolLines = [];
+  for (const [name, st] of toolStats.entries()) {
+    toolLines.push(`  · ${name} ×${st.calls}（成功 ${st.ok} / 失败 ${st.fail}）${st.sample ? '：' + st.sample : ''}`);
+  }
+  if (!toolLines.length) {
+    toolLines.push('  · 本段未执行工具调用（其中表述仅属讨论，未经工具实证）。');
+  }
+
+  const openLines = openItems.slice(-4).map((x) => '  · ' + x);
+  if (!openLines.length) {
+    openLines.push('  · （截至 ' + at + ' 无显式失败项，请以热尾最新对话为准）');
+  }
+
+  const tailStartSeq = Array.isArray(tailFrames) && tailFrames.length ? tailFrames[0].seq : null;
+  const nextStepHint = reason === 'huanqi-intervene' || reason === 'huanqi-break'
+    ? '换气已隔离前段重复/退化推理污染，请勿重复旧路径，直接切换策略基于下方热尾推进核心目标。'
+    : (tailStartSeq != null
+      ? `下方紧接未压缩热尾（自 seq=${tailStartSeq} 起），请无缝延续当前任务。`
+      : '请结合最新用户输入继续推进。');
+
+  return [
+    `> ⛬ 内嵌 Harness 检查点摘要（原因：${reason} · 截至 ${at}）`,
+    `【涉及门牌范围】${ptr}（压缩 ${list.length} 帧；原文 100% 保留在只追加帧日志，可用 soul_frame / soul_query 按 seq 精确回取）`,
+    '【已完成 / 对话脉络】',
+    ...doneLines,
+    '【工具与事实证据】',
+    ...toolLines.slice(0, 10),
+    '【开放未决项】',
+    ...openLines,
+    `【建议下一步】${nextStepHint}`,
+  ].join('\n');
+}
+
+/**
+ * 调整切点：禁止把一对 TOOL_CALL 和它的 TOOL_RESULT 拆散，确保热尾开头不是孤立 TOOL_RESULT。
+ */
+function findSafeCutIndex(activeFrames, targetCut, minTail) {
+  const n = activeFrames.length;
+  let cut = clamp(Math.floor(targetCut), 1, Math.max(1, n - minTail));
+
+  // 如果热尾第一帧是 TOOL_RESULT，往前找对应的 TOOL_CALL 一并划入热尾（若退到 0 则改为往后跳过这批 TOOL_RESULT）
+  if (cut < n && activeFrames[cut] && activeFrames[cut].type === FRAME.TOOL_RESULT) {
+    let back = cut;
+    while (back > 0 && (activeFrames[back].type === FRAME.TOOL_RESULT || activeFrames[back].type === FRAME.TOOL_CALL)) {
+      back--;
+    }
+    if (back > 0) {
+      // back 停在 TOOL_CALL 之前的最后一帧，于是新切点为 back + 1（把整组 TOOL_CALL+TOOL_RESULT 留给热尾）
+      const cand = back + 1;
+      if (cand >= 1 && cand <= n - 1 && activeFrames[cand].type !== FRAME.TOOL_RESULT) {
+        return cand;
+      }
+    }
+    let fwd = cut;
+    while (fwd < n && activeFrames[fwd].type === FRAME.TOOL_RESULT) {
+      fwd++;
+    }
+    if (fwd < n) return fwd;
+  }
+  return cut;
+}
+
+/**
+ * 对原生内嵌 Harness 会话执行整段检查点压缩（append-only，绝不改写历史帧）。
+ *
+ * @param {object} opts
+ * @param {object} opts.store          SessionStore 实例
+ * @param {string} opts.sessionId
+ * @param {string} [opts.reason='manual']
+ * @param {number} [opts.keepTailFrames=12]
+ * @param {number} [opts.ratio=0.5]
+ * @param {number} [opts.maxFrames=400]
+ * @param {boolean} [opts.force=false]
+ * @param {boolean} [opts.dryRun=false]
+ */
+export function compactNativeSession({
+  store,
+  sessionId,
+  reason = 'manual',
+  keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
+  ratio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
+  maxFrames = 400,
+  force = false,
+  dryRun = false,
+} = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!store || !sid) {
+    return { ok: false, compacted: false, error: 'compactNativeSession 需要有效的 store 与 sessionId' };
+  }
+
+  let rawFrames = null;
+  try {
+    if (typeof store.tailFrames === 'function') {
+      const t = store.tailFrames(sid, Math.max(60, Number(maxFrames) || 400));
+      rawFrames = t ? t.frames : null;
+    } else if (typeof store.recent === 'function') {
+      rawFrames = store.recent(sid, Math.max(60, Number(maxFrames) || 400));
+    } else if (typeof store.load === 'function') {
+      const s = store.load(sid);
+      rawFrames = s ? s.frames : null;
+    }
+  } catch (e) {
+    return { ok: false, compacted: false, error: '读取会话帧失败：' + String((e && e.message) || e) };
+  }
+
+  if (!rawFrames) {
+    return { ok: false, compacted: false, code: 'NOT_FOUND', error: '会话不存在：' + sid };
+  }
+
+  const { frames: active } = selectActiveWindowFrames(rawFrames);
+  const totalActive = active.length;
+  let keepTail = Math.max(2, Math.floor(Number(keepTailFrames) || DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames));
+  if (force && totalActive >= 4 && totalActive <= keepTail) {
+    keepTail = Math.max(2, Math.floor(totalActive / 2));
+  }
+
+  if (totalActive <= keepTail) {
+    return {
+      ok: true,
+      compacted: false,
+      dryRun: Boolean(dryRun),
+      sessionId: sid,
+      reason: 'below-min-frames',
+      activeFrames: totalActive,
+      keepTailFrames: keepTail,
+      savedTokens: 0,
+    };
+  }
+
+  const safeRatio = clamp(Number(ratio) || DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio, 0.2, 0.85);
+  const desiredCut = Math.max(1, Math.min(totalActive - keepTail, Math.ceil(totalActive * safeRatio)));
+  const cut = findSafeCutIndex(active, desiredCut, Math.min(keepTail, Math.max(1, totalActive - 1)));
+  if (cut <= 0 || cut >= totalActive) {
+    return {
+      ok: true,
+      compacted: false,
+      dryRun: Boolean(dryRun),
+      sessionId: sid,
+      reason: 'no-safe-cut-point',
+      activeFrames: totalActive,
+      keepTailFrames: keepTail,
+      savedTokens: 0,
+    };
+  }
+
+  const toCompact = active.slice(0, cut);
+  const tailKept = active.slice(cut);
+
+  // 计算覆盖的 seq 区间：若首条本身是前序检查点，继承其 coveredFromSeq 保持全链可溯源
+  const firstFrame = toCompact[0];
+  const lastFrame = toCompact[toCompact.length - 1];
+  const coveredFromSeq = (firstFrame && firstFrame.type === SUMMARY_FRAME_TYPE && Number.isFinite(Number(firstFrame.coveredFromSeq)))
+    ? Number(firstFrame.coveredFromSeq)
+    : (Number.isFinite(Number(firstFrame && firstFrame.seq)) ? Number(firstFrame.seq) : 0);
+  const coveredToSeq = (lastFrame && lastFrame.type === SUMMARY_FRAME_TYPE && Number.isFinite(Number(lastFrame.coveredToSeq)))
+    ? Number(lastFrame.coveredToSeq)
+    : (Number.isFinite(Number(lastFrame && lastFrame.seq)) ? Number(lastFrame.seq) : coveredFromSeq);
+  const tailStartSeq = tailKept.length && Number.isFinite(Number(tailKept[0].seq))
+    ? Number(tailKept[0].seq)
+    : null;
+
+  const beforeTokens = active.reduce((acc, f) => acc + frameTokens(f), 0);
+  const tailTokens = tailKept.reduce((acc, f) => acc + frameTokens(f), 0);
+  const now = new Date();
+  const summaryText = buildCheckpointSummaryText({
+    sessionId: sid,
+    frames: toCompact,
+    tailFrames: tailKept,
+    reason,
+    coveredFromSeq,
+    coveredToSeq,
+    now,
+  });
+  const summaryTokens = estimateTokens(summaryText);
+  const afterTokens = summaryTokens + tailTokens;
+  const savedTokens = Math.max(0, beforeTokens - afterTokens);
+  const ptr = `v4log:${sid}#seq=${coveredFromSeq}-${coveredToSeq}`;
+
+  if (dryRun) {
+    return {
+      ok: true,
+      compacted: false,
+      dryRun: true,
+      sessionId: sid,
+      reason: String(reason || 'manual'),
+      wouldCompactFrames: toCompact.length,
+      keptTailFrames: tailKept.length,
+      coveredFromSeq,
+      coveredToSeq,
+      tailStartSeq,
+      beforeTokens,
+      afterTokens,
+      savedTokens,
+      ptr,
+      preview: summaryText.slice(0, 600),
+    };
+  }
+
+  const summaryFrame = store.append(sid, SUMMARY_FRAME_TYPE, {
+    text: summaryText,
+    kind: 'native-checkpoint',
+    reason: String(reason || 'manual'),
+    coveredFromSeq,
+    coveredToSeq,
+    tailStartSeq,
+    compactedFrames: toCompact.length,
+    keptTailFrames: tailKept.length,
+    beforeTokens,
+    afterTokens,
+    savedTokens,
+    ptr,
+    createdAt: now.toISOString(),
+  });
+
+  const eventFrame = store.append(sid, FRAME.EVENT, {
+    kind: 'huanqi-native-compact',
+    reason: String(reason || 'manual'),
+    summarySeq: summaryFrame.seq,
+    coveredFromSeq,
+    coveredToSeq,
+    tailStartSeq,
+    compactedFrames: toCompact.length,
+    keptTailFrames: tailKept.length,
+    beforeTokens,
+    afterTokens,
+    savedTokens,
+    ptr,
+    text: `[换气检查点压缩] reason=${reason} 压缩 ${toCompact.length} 帧 (${ptr})，节省约 ${savedTokens} tokens，检查点 seq=${summaryFrame.seq}`,
+  });
+
+  return {
+    ok: true,
+    compacted: true,
+    dryRun: false,
+    sessionId: sid,
+    reason: String(reason || 'manual'),
+    summarySeq: summaryFrame.seq,
+    eventSeq: eventFrame.seq,
+    coveredFromSeq,
+    coveredToSeq,
+    tailStartSeq,
+    compactedFrames: toCompact.length,
+    keptTailFrames: tailKept.length,
+    beforeTokens,
+    afterTokens,
+    savedTokens,
+    ptr,
+  };
+}
+
+/** 合并相邻同角色 user 消息（绝不产生连续两条 user，保护协议合法性与多模态块）。 */
+function pushMergedUserMessage(msgs, text, images = null) {
+  const txt = String(text == null ? '' : text);
+  const imgs = Array.isArray(images) && images.length ? images : null;
+  const prev = msgs.length ? msgs[msgs.length - 1] : null;
+  if (prev && prev.role === 'user') {
+    if (Array.isArray(prev.content)) {
+      const blocks = prev.content.slice();
+      if (txt) {
+        const firstText = blocks.findIndex((b) => b && b.type === 'text');
+        if (firstText >= 0) {
+          blocks[firstText] = { ...blocks[firstText], text: [blocks[firstText].text, txt].filter(Boolean).join('\n\n') };
+        } else {
+          blocks.unshift({ type: 'text', text: txt });
+        }
+      }
+      if (imgs) blocks.push(...imgs);
+      prev.content = blocks;
+    } else if (imgs) {
+      const combinedText = [String(prev.content || ''), txt].filter(Boolean).join('\n\n');
+      prev.content = [{ type: 'text', text: combinedText }, ...imgs];
+    } else {
+      prev.content = [String(prev.content || ''), txt].filter(Boolean).join('\n\n');
+    }
+    return;
+  }
+
+  if (imgs) {
+    msgs.push({ role: 'user', content: [{ type: 'text', text: txt }, ...imgs] });
+  } else {
+    msgs.push({ role: 'user', content: txt });
+  }
+}
+
+/** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
+export function framesToDialogMessages(frames, { latestImages = null } = {}) {
+  const list = Array.isArray(frames) ? frames : [];
+  const msgs = [];
+  for (const f of list) {
+    if (!f) continue;
+    switch (f.type) {
+      case FRAME.USER:
+        pushMergedUserMessage(msgs, f.text || '');
+        break;
+      case FRAME.ASSISTANT:
+        msgs.push({ role: 'assistant', content: f.text || '' });
+        break;
+      case SUMMARY_FRAME_TYPE:
+        msgs.push({ role: 'system', content: String(f.text || '') });
+        break;
+      case FRAME.SYSTEM:
+        msgs.push({ role: 'system', content: String(f.text || '') });
+        break;
+      case FRAME.TOOL_CALL: {
+        const tc = {
+          id: f.callId,
+          type: 'function',
+          function: { name: f.name, arguments: JSON.stringify(f.args || {}) },
+        };
+        const prev = msgs.length ? msgs[msgs.length - 1] : null;
+        if (prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls) && !prev.content) {
+          prev.tool_calls.push(tc);
+        } else {
+          msgs.push({ role: 'assistant', content: '', tool_calls: [tc] });
+        }
+        break;
+      }
+      case FRAME.TOOL_RESULT:
+        msgs.push({ role: 'tool', tool_call_id: f.callId, content: String(f.content ?? '') });
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (Array.isArray(latestImages) && latestImages.length && msgs.length) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'user') {
+        if (typeof msgs[i].content === 'string') {
+          msgs[i] = { ...msgs[i], content: [{ type: 'text', text: msgs[i].content }, ...latestImages] };
+        } else if (Array.isArray(msgs[i].content)) {
+          msgs[i] = { ...msgs[i], content: [...msgs[i].content, ...latestImages] };
+        }
+        break;
+      }
+    }
+  }
+  return msgs;
+}
+
+/** 将 Slot ⑤ material 并入最后一条 user 消息（或当尾部是 tool/assistant 时追加为唯一尾 user）。 */
+function mergeMaterialIntoTail(messages, materialText, explicitInput = null, explicitInputImages = null) {
+  const out = messages.map((m) => (m ? { ...m } : m)).filter(Boolean);
+  const mat = String(materialText || '').trim();
+  const hasExplicitInput = explicitInput !== null && explicitInput !== undefined;
+
+  if (hasExplicitInput) {
+    const body = mat
+      ? `【本轮背景素材】\n${mat}\n【本轮背景素材结束】\n\n${String(explicitInput)}`
+      : String(explicitInput);
+    pushMergedUserMessage(out, body, explicitInputImages);
+    return out;
+  }
+
+  if (!mat) return out;
+
+  const matBlock = `【本轮背景素材】\n${mat}\n【本轮背景素材结束】`;
+  const last = out.length ? out[out.length - 1] : null;
+  if (last && last.role === 'user') {
+    if (typeof last.content === 'string') {
+      last.content = last.content ? `${matBlock}\n\n${last.content}` : matBlock;
+    } else if (Array.isArray(last.content)) {
+      const blocks = last.content.slice();
+      const idx = blocks.findIndex((b) => b && b.type === 'text');
+      if (idx >= 0) {
+        blocks[idx] = {
+          ...blocks[idx],
+          text: blocks[idx].text ? `${matBlock}\n\n${blocks[idx].text}` : matBlock,
+        };
+      } else {
+        blocks.unshift({ type: 'text', text: matBlock });
+      }
+      last.content = blocks;
+    }
+    return out;
+  }
+
+  // 尾部是 tool 或 assistant 时（例如多步工具调用中间步），不改写历史旧 user（保护前缀缓存），
+  // 也不可能产生连续两条 user，因此在尾部作为单条 user 附入本轮素材。
+  out.push({ role: 'user', content: matBlock });
+  return out;
+}
+
+/** 把历史消息切分成「整轮单元」，确保裁剪历史时整轮裁切且不拆散 tool_calls/tool 对。 */
+function groupHistoryIntoTurns(historyMessages) {
+  const groups = [];
+  let current = [];
+  for (const m of historyMessages) {
+    if (!m) continue;
+    if (m.role === 'user' && current.length > 0) {
+      groups.push(current);
+      current = [m];
+    } else {
+      current.push(m);
+    }
+  }
+  if (current.length) groups.push(current);
+  return groups;
+}
+
+/**
+ * 严格按星枢六槽位顺序拼装模型请求消息数组，并按星枢 §7 顺序做预算裁剪：
+ *   ① persona  （永不剪裁）
+ *   ② manual   （永不剪裁）
+ *   ③ index    （慢变常驻，永不剪裁）
+ *   ④ history  （只追加；超预算时在砍完素材后按整轮从最老裁剪，保留 minHistoryTurns）
+ *   ⑤ material （超预算最先按 priority 降序裁剪；并入最后一条 user，绝不产生连续两条 user）
+ *   ⑥ input    （永不剪裁）
+ */
+export function assembleSixSlotMessages({
+  persona = '',
+  manual = '',
+  index = '',
+  historyMessages = [],
+  material = '',
+  materialItems = [],
+  input = null,
+  inputImages = null,
+  ephemeralSystemAlerts = '',
+  maxTokens = DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens,
+  minHistoryTurns = DEFAULT_CONTEXT_MANAGER_OPTS.minHistoryTurns,
+} = {}) {
+  const s1 = String(persona || '').trim();
+  const s2 = String(manual || '').trim();
+  const s3 = String(index || '').trim();
+  const alerts = String(ephemeralSystemAlerts || '').trim();
+
+  // Slot ① → ② → ③ 固定顺序拼装 system 消息（按变化频率升序，保护前缀缓存）
+  const stableSystemParts = [s1, s2, s3].filter(Boolean);
+  const stableSystemContent = stableSystemParts.join('\n\n');
+  const fullSystemContent = alerts
+    ? (stableSystemContent ? `${stableSystemContent}\n\n${alerts}` : alerts)
+    : stableSystemContent;
+
+  const systemMsg = { role: 'system', content: fullSystemContent };
+
+  // 归一 Slot ⑤ 素材条目列表（支持带 priority 的多块素材 + 单个字符串 material）
+  const normalizedItems = [];
+  if (Array.isArray(materialItems)) {
+    for (let i = 0; i < materialItems.length; i++) {
+      const item = materialItems[i];
+      if (!item) continue;
+      const text = typeof item === 'string' ? item.trim() : String(item.text || '').trim();
+      if (!text) continue;
+      normalizedItems.push({
+        id: (typeof item === 'object' && item.id) ? String(item.id) : `mat-${i}`,
+        priority: (typeof item === 'object' && Number.isFinite(Number(item.priority))) ? Number(item.priority) : 50,
+        order: i,
+        text,
+      });
+    }
+  }
+  const extraMat = String(material || '').trim();
+  if (extraMat) {
+    normalizedItems.push({
+      id: 'material',
+      priority: 10,
+      order: normalizedItems.length,
+      text: extraMat,
+    });
+  }
+
+  let keptMaterials = normalizedItems.slice();
+  let keptHistory = Array.isArray(historyMessages) ? historyMessages.slice() : [];
+  const droppedMaterials = [];
+  let droppedHistoryMessages = 0;
+
+  const budget = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
+    ? Number(maxTokens)
+    : DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens;
+  const minTurns = Math.max(0, Math.floor(Number(minHistoryTurns) ?? DEFAULT_CONTEXT_MANAGER_OPTS.minHistoryTurns));
+
+  const buildCurrent = () => {
+    const matStr = keptMaterials.map((x) => x.text).join('\n\n');
+    const dialog = mergeMaterialIntoTail(keptHistory, matStr, input, inputImages);
+    return [systemMsg, ...dialog];
+  };
+
+  let assembled = buildCurrent();
+  let totalTokens = estimateContextTokens(assembled);
+
+  // 预算裁剪第 1 顺位：砍 Slot ⑤ 素材（priority 大的先走；同优先级从后往前走）
+  while (totalTokens > budget && keptMaterials.length > 0) {
+    let dropIdx = 0;
+    for (let i = 1; i < keptMaterials.length; i++) {
+      const a = keptMaterials[i];
+      const b = keptMaterials[dropIdx];
+      if (a.priority > b.priority || (a.priority === b.priority && a.order > b.order)) {
+        dropIdx = i;
+      }
+    }
+    const [removed] = keptMaterials.splice(dropIdx, 1);
+    droppedMaterials.push(removed.id);
+    assembled = buildCurrent();
+    totalTokens = estimateContextTokens(assembled);
+  }
+
+  // 预算裁剪第 2 顺位：整轮砍最老的 Slot ④ 历史（保留检查点首帧与至少 minTurns 轮，绝不动 ①②③⑥）
+  if (totalTokens > budget && keptHistory.length > 1) {
+    const leadingCheckpoints = [];
+    let bodyStart = 0;
+    while (bodyStart < keptHistory.length && keptHistory[bodyStart] && keptHistory[bodyStart].role === 'system') {
+      leadingCheckpoints.push(keptHistory[bodyStart]);
+      bodyStart++;
+    }
+    const turns = groupHistoryIntoTurns(keptHistory.slice(bodyStart));
+    const effectiveMinTurns = (input !== null && input !== undefined)
+      ? Math.max(minTurns, 0)
+      : Math.max(minTurns, 1); // 无独立 input 时，history 最后一轮包含 Slot ⑥ input，绝不能裁光
+    while (totalTokens > budget && turns.length > effectiveMinTurns) {
+      const dropped = turns.shift();
+      droppedHistoryMessages += dropped.length;
+      keptHistory = [...leadingCheckpoints, ...turns.flat()];
+      assembled = buildCurrent();
+      totalTokens = estimateContextTokens(assembled);
+    }
+  }
+
+  const slotTokens = {
+    persona: estimateTokens(s1),
+    manual: estimateTokens(s2),
+    index: estimateTokens(s3),
+    history: keptHistory.reduce((acc, m) => acc + estimateMessageTokens(m), 0),
+    material: keptMaterials.reduce((acc, x) => acc + estimateTokens(x.text), 0),
+    input: input != null ? estimateTokens(String(input)) : 0,
+    total: totalTokens,
+  };
+
+  return {
+    messages: assembled,
+    slotOrder: SIX_SLOT_ORDER,
+    slotTokens,
+    totalTokens,
+    budgetTokens: budget,
+    watermarkRatio: budget > 0 ? totalTokens / budget : 0,
+    stableSystemPrefix: stableSystemContent,
+    systemPrefixHash: sha1Short(stableSystemContent),
+    droppedMaterials,
+    droppedHistoryMessages,
+  };
+}
+
+/**
+ * 一站式内嵌 Harness 上下文准备入口（供 AgentLoop 每步调用）：
+ *   1. 读取最近窗口并从最新检查点 summary 起步；
+ *   2. 对距尾超过 keepRawTail 且超长 > foldToolChars 的旧 TOOL_RESULT 做留门牌折卷（不改磁盘）；
+ *   3. 按水位线（默认 0.72）自动触发 compactNativeSession 整段检查点压缩；
+ *   4. 按板栗「星枢」六槽位顺序拼装最终 messages，保前缀缓存且不产生连续两条 user。
+ */
+export function prepareHarnessContext({
+  store,
+  sessionId,
+  persona = '',
+  manual = '',
+  index = '',
+  material = '',
+  materialItems = [],
+  latestImages = null,
+  ephemeralSystemAlerts = '',
+  maxFrames = 160,
+  maxTokens = DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens,
+  keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
+  keepRawTail = DEFAULT_CONTEXT_MANAGER_OPTS.keepRawTail,
+  foldToolChars = DEFAULT_CONTEXT_MANAGER_OPTS.foldToolChars,
+  compactWatermarkRatio = DEFAULT_CONTEXT_MANAGER_OPTS.compactWatermarkRatio,
+  compactRatio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
+  autoCompact = true,
+  readonly = false,
+} = {}) {
+  const sid = String(sessionId || '');
+  const fetchLimit = Math.max(60, Number(maxFrames) || 160);
+  const budget = Math.max(2000, Number(maxTokens) || DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens);
+  const watermark = clamp(
+    Number(compactWatermarkRatio) || DEFAULT_CONTEXT_MANAGER_OPTS.compactWatermarkRatio,
+    0.4,
+    0.98
+  );
+
+  const loadAndProject = () => {
+    const raw = (store && typeof store.recent === 'function')
+      ? store.recent(sid, fetchLimit)
+      : [];
+    const win = selectActiveWindowFrames(raw);
+    const folded = foldOldToolResultFrames(win.frames, {
+      sessionId: sid,
+      keepRawTail,
+      foldToolChars,
+    });
+    const historyMessages = framesToDialogMessages(folded.frames, { latestImages });
+    const assembled = assembleSixSlotMessages({
+      persona,
+      manual,
+      index,
+      historyMessages,
+      material,
+      materialItems,
+      ephemeralSystemAlerts,
+      maxTokens: budget,
+      minHistoryTurns: 1,
+    });
+    return { raw, win, folded, assembled };
+  };
+
+  let pass = loadAndProject();
+  let compacted = null;
+
+  // 水位线超限自动触发整段检查点压缩（不破坏原帧，只追加 summary + event）
+  const activeCount = pass.win.frames.length;
+  const tailKeep = Math.max(2, Math.floor(Number(keepTailFrames) || DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames));
+  if (
+    autoCompact
+    && !readonly
+    && store
+    && sid
+    && pass.assembled.watermarkRatio >= watermark
+    && activeCount > tailKeep
+  ) {
+    const cRes = compactNativeSession({
+      store,
+      sessionId: sid,
+      reason: 'watermark',
+      keepTailFrames: tailKeep,
+      ratio: compactRatio,
+      maxFrames: Math.max(fetchLimit, 400),
+    });
+    if (cRes && cRes.ok && cRes.compacted) {
+      compacted = cRes;
+      pass = loadAndProject();
+    }
+  }
+
+  return {
+    messages: pass.assembled.messages,
+    frames: pass.folded.frames,
+    checkpoint: pass.win.checkpoint,
+    skippedBeforeCheckpoint: pass.win.skippedBeforeCheckpoint,
+    foldedTools: {
+      count: pass.folded.foldedCount,
+      savedChars: pass.folded.savedChars,
+      savedTokens: pass.folded.savedTokens,
+      ptrs: pass.folded.foldedPtrs,
+    },
+    compacted,
+    keptTokens: pass.assembled.slotTokens.history,
+    totalTokens: pass.assembled.totalTokens,
+    budgetTokens: budget,
+    watermarkRatio: pass.assembled.watermarkRatio,
+    slotOrder: SIX_SLOT_ORDER,
+    slotTokens: pass.assembled.slotTokens,
+    systemPrefixHash: pass.assembled.systemPrefixHash,
+    droppedMaterials: pass.assembled.droppedMaterials,
+    droppedHistoryMessages: pass.assembled.droppedHistoryMessages,
+  };
+}

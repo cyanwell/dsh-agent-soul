@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createSyncRuntime } from './sync/core.mjs';
 import { readDshSession, readDshSessionAsync, readDshSessionTail, toFrames } from './migrate/dsh.mjs';
 import { ControlHub } from './control/hub.mjs';
-import { loadConfig, loadManagedConfig, resolvePath, ROOT, personaFilesOf, devPathOr, devFileOr } from './config.mjs';
+import { loadConfig, loadManagedConfig, resolvePath, appRoot, ROOT, personaFilesOf, devPathOr, devFileOr } from './config.mjs';
 
 // ★ 2026-11-21（#12）：启动横幅的版本号**必须来自 package.json**，
 //   不能手写 —— 原来这里写死 v0.1.0，而 package.json 是 1.0.73，差了整条版本线。
@@ -51,7 +51,8 @@ import { check, checkPanel, redactBody, deliverPanelNotice } from './organs/guar
 import { EventBus } from './events/bus.mjs';
 import { Scheduler } from './events/scheduler.mjs';
 import { PersonaLayer } from './persona/layer.mjs';
-import { HuanqiDetector, STALL } from './organs/huanqi.mjs';
+import { HuanqiDetector, STALL, createAmphibiousHuanqiIntervener, handleHarnessCompactApi } from './organs/huanqi.mjs';
+import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from './aurabot/qq-connect.mjs';
 import { Autonomy } from './organs/autonomy.mjs';
 // ★ 2026-11-10 D 切片：自主的「投给谁、投到没有」从本文件搬到这里 —— 它需要 control hub，
 //   而本文件只负责接线（顺序见下面「自主投递」那一段）。
@@ -116,7 +117,9 @@ import { isHarnessPath, handleHarnessApi } from './harness/http.mjs';
 import { createDshHarnessPlugin } from './plugins/dsh-harness-plugin.mjs';
 import { createPeerWatchdogPlugin } from './plugins/peer-watchdog-plugin.mjs';
 import { createFederationMesh } from './federation/mesh.mjs';
+import { createSessionRouter } from './federation/session-router.mjs';
 import { isFederationPath, handleFederationApi } from './federation/http.mjs';
+import { createHmmActiveDispatcher } from './organs/hmm-active-dispatcher.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -529,6 +532,14 @@ const control = new ControlHub({
     rec.lastState = st;
     try { degradation.observe(rec.id, rec.host, st); }
     catch (e) { /* 判断失败不许把控制通道带下去（hub.broadcast 同一条规矩） */ }
+    try {
+      if (st && st.sessionId && globalThis.__hmmActiveDispatcher && typeof globalThis.__hmmActiveDispatcher.touchHostSession === 'function') {
+        globalThis.__hmmActiveDispatcher.touchHostSession(rec.host, st.sessionId, {
+          workspace: st.workspace || (rec.meta && rec.meta.workspace) || '',
+          title: st.sessionTitle || null,
+        });
+      }
+    } catch { /* HMM 窗口登记失败不许影响控制通道 */ }
   },
 });
 
@@ -556,26 +567,22 @@ const sessionDispatch = createSessionDispatch({
 //   创建对象本身零副作用：不发消息、不连网、不建目录；send() 才会碰网络。
 const _egress = (config.events && config.events.egress) || {};
 const _egressOb = _egress.onebot || {};
-const outbox = createOutbox({
-  // ★★★ 2026-11-24：**模式也传进去** —— 出站口自己就先挡一道，与「有没有 httpUrl」无关。
-  //   在这之前这里只传 baseUrl，于是 managed 配置那种「mode=off 但留着 httpUrl」
-  //   在出站口眼里和「开着的」一模一样：开关关着，消息照样发得出去。
-  //   现在判据落回它该在的地方：**这只手自己知道能不能发**，不靠每个调用点记得先看一眼。
-  mode: _egress.mode,
-  baseUrl: _egressOb.httpUrl || '',
-  tokenEnv: _egressOb.tokenEnv || '',
-  timeoutMs: _egressOb.timeoutMs,
-  dedupeTtlMs: _egressOb.dedupeTtlMs,
-  env: process.env,
-  log: (m) => { if (!config.quiet) console.log('  ' + m); },
-});
-
-// ★★ 交给「事件层回复投递器」的那一份，同样由 mode 决定（与 aurabot 那处是同一个判据函数）。
-//   为什么给 null 而不是给一个「关着的出站口」：events/index.mjs 的判据是
-//   `_replySourceReady && opts.outbox` —— 它拿到 null 就**根本不建 responder**。
-//   建一个「会失败的 responder」和「没有 responder」在日志里很像，但前者还留着一条
-//   「再试一次也许就出去了」的路；而 mode=off 的语义是**这只手不存在**，不是「它今天心情不好」。
-const eventsOutbox = selectOutbox(_egress.mode, outbox);
+function buildOutboxFromConfig() {
+  const eg = (config.events && config.events.egress) || {};
+  const egOb = eg.onebot || {};
+  return createOutbox({
+    // ★★★ 2026-11-24：**模式也传进去** —— 出站口自己就先挡一道，与「有没有 httpUrl」无关。
+    mode: eg.mode,
+    baseUrl: egOb.httpUrl || '',
+    tokenEnv: egOb.tokenEnv || '',
+    timeoutMs: egOb.timeoutMs,
+    dedupeTtlMs: egOb.dedupeTtlMs,
+    env: process.env,
+    log: (m) => { if (!config.quiet) console.log('  ' + m); },
+  });
+}
+let outbox = buildOutboxFromConfig();
+let eventsOutbox = selectOutbox(_egress.mode, outbox);
 if (!eventsOutbox) {
   console.log('  事件层不接出站口（events.egress.mode=' + String(_egress.mode || 'off')
     + '）：她的回复只投不回 —— 不建 responder，也不回落 OneBot client');
@@ -633,7 +640,8 @@ async function deliverToLead ({ rec, verdict, why }) {
   }
 }
 
-const eventsIngress = createEventsIngress({
+function buildEventsIngress() {
+  return createEventsIngress({
   config,
   env: process.env,
   // ★★ 2026-11-13（架构收敛）：把控制通道交给 events —— 回复读取要能走 bridge。
@@ -695,7 +703,24 @@ const eventsIngress = createEventsIngress({
       if (!config.quiet) console.log('  [charter] 回执写失败：' + String((e && e.message) || e));
     }
   },
-});
+  });
+}
+let eventsIngress = buildEventsIngress();
+
+function reloadOutboxForQqConnect() {
+  try { if (outbox && typeof outbox.close === 'function') outbox.close(); } catch {}
+  outbox = buildOutboxFromConfig();
+  const egMode = (config.events && config.events.egress && config.events.egress.mode) || 'off';
+  eventsOutbox = selectOutbox(egMode, outbox);
+  return outbox;
+}
+
+function reloadEventsIngressForQqConnect() {
+  try { if (eventsIngress && typeof eventsIngress.stop === 'function') eventsIngress.stop('qq-connect-reload', { finalSnapshot: false }); } catch {}
+  eventsIngress = buildEventsIngress();
+  try { eventsIngress.start(); } catch {}
+  return eventsIngress;
+}
 
 // —— 自主投递规则（接线，判据在 organs/autonomy-host.mjs）——
 //
@@ -838,27 +863,16 @@ globalThis.__targetedCleanup = cleanup;
 //
 //   ★ cleanup 失败时**如实回报**（organs/cleanup.mjs 的判据：没有宿主回执就不算成功）。
 //   ★ 挂到 loop 上，由它在那一步之后异步调 —— 诊断要一次 LLM 调用，不能阻塞主循环。
-loop.huanqiIntervene = async ({ sessionId, dryRun }) => {
+const dshHuanqiIntervene = async ({ sessionId, dryRun }) => {
   const { intervene } = await import('./agent/huanqi-intervene.mjs');
   return intervene({
     sessionId,
     store,
     llm,
-    // ★★ 2026-11-13：改走 bridge 的 context/purge（不再走 pruner）。
-    //   实测已通：purged ok, seq 18972 → newSeq 19079。
-    //   ★ 签名适配：intervene 传 {sessionId, startSeq, endSeq, reason}，
-    //     而 dispatch.purge 要 {sessionId, items:[{seq, reason}]}。
     purge: async ({ sessionId: sid, startSeq, endSeq, reason }) => {
-      // ★ dryRun 时只诊断不修（手动触发接口默认 dryRun=true，安全第一）
       if (dryRun) return { ok: true, dryRun: true, note: 'dryRun：只诊断，没有真的清' }
       const seq = Number(startSeq)
       if (!Number.isFinite(seq)) return { ok: false, error: '没有可用的 seq' }
-      // ★ 一次只清一条（ranges 可能给区间，但 purge 是逐条替换）
-      // ★★ 2026-11-16（架构收敛第 3 批）：「清过的别再清」那条记录**从这里补上**。
-      //   以前只有 /api/huanqi/context/purge 那个 HTTP 入口记（task B），而自动巡视/手动
-      //   干预走的是**这一条** —— 它们清成功了却不记，于是 candidates 一回一回把同一段再列出来，
-      //   下一轮干预还可能再清一次。现在两条路都记，且记账用的是同一个函数（判据只有一份）。
-      //   ★ 只记 ok:true 的：失败回执不算清过；记了就等于骗下一轮的自己。
       const out = await sessionDispatch.purge({
         sessionId: sid,
         items: [{ seq, reason: String(reason || '换气干预').slice(0, 80) }],
@@ -869,7 +883,6 @@ loop.huanqiIntervene = async ({ sessionId, dryRun }) => {
           const mk = markPurgedFromReceipt(sid, out)
           if (mk.skipped) console.log('  [换气干预] ' + mk.skipped + ' 条回执没有可用 seq，没记（不猜）')
         } catch (e) {
-          // 记账失败不许让这次清理看起来失败 —— 但要说出来，不许静默
           console.log('  [换气干预] 已清的 seq 没记上：' + String((e && e.message) || e).slice(0, 120))
         }
       }
@@ -878,6 +891,14 @@ loop.huanqiIntervene = async ({ sessionId, dryRun }) => {
     log: (m) => { if (!config.quiet) console.log('  [换气干预] ' + m); },
   });
 };
+// ★ 换气双栖自愈：DSH 外部宿主会话走 bridge context/purge；v4 内嵌 Harness 会话原地检查点压缩自愈！
+loop.huanqiIntervene = createAmphibiousHuanqiIntervener({
+  store,
+  harnessRuntime,
+  dshIntervene: dshHuanqiIntervene,
+  defaultKeepTailFrames: (config.context && config.context.keepTailFrames) || 12,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
 // ★ 把干预接给 HTTP 入口（/api/huanqi/intervene）
 setIntervener(loop.huanqiIntervene);
 // ★ 2026-11-13：把宿主扫描接给自动巡视（/api/huanqi/auto，心跳调它）。
@@ -1110,7 +1131,7 @@ const indexAutoSync = (managedPreflight || readonlyEnabled()) ? null : createInd
 
 const isSafeReadonlyOrManaged = managedPreflight || readonlyEnabled();
 
-// ★ v1.4.0：跨平台联邦协作总线（Federation Mesh）
+// ★ v1.4.0 / v1.6.0：跨平台联邦协作总线（Federation Mesh）+ 跨宿主真实会话自愈路由器（SessionRouter）
 const federationMesh = createFederationMesh({
   dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
   control,
@@ -1121,7 +1142,20 @@ const federationMesh = createFederationMesh({
   },
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
+const sessionRouter = createSessionRouter({
+  config,
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  control,
+  federationMesh,
+  store,
+  harnessRuntime,
+  loop,
+  readonly: () => readonlyEnabled(),
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+federationMesh.setSessionRouter(sessionRouter);
 globalThis.__federationMesh = federationMesh;
+globalThis.__sessionRouter = sessionRouter;
 
 // ★ v1.4.0：微内核热加载插件宿主（一切皆插件：含 DSH 反转外置插件 + 双核互备看护 + 遥测示范）
 const dshHarnessPlugin = createDshHarnessPlugin({
@@ -1247,9 +1281,22 @@ try {
 }
 globalThis.__ledgerService = ledgerService;
 
-const hmmTracker = createEchoGraphHmmTracker();
+const hmmTracker = createEchoGraphHmmTracker(config.hmm && typeof config.hmm === 'object' ? {
+  milestoneDeltaThreshold: config.hmm.milestoneDeltaThreshold,
+  maxDeliveryHistory: config.hmm.maxDeliveryHistory,
+} : {});
 globalThis.__echoHmmTracker = hmmTracker;
-loop.__hmmObserver = async ({ sessionId, text }) => {
+const hmmDispatcher = createHmmActiveDispatcher({
+  tracker: hmmTracker,
+  sessionRouter,
+  control,
+  config,
+  bus,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+globalThis.__hmmActiveDispatcher = hmmDispatcher;
+loop.__hmmDispatcher = hmmDispatcher;
+loop.__hmmObserver = async ({ sessionId, text, milestone = false }) => {
   if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
   const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
   let metaSt = null;
@@ -1259,11 +1306,15 @@ loop.__hmmObserver = async ({ sessionId, text }) => {
     if (fs.existsSync(graphPath)) {
       graphDb = openExternalReadonly(graphPath);
     }
-    const pulse = hmmTracker.observeTurn({ sessionId, text, metaDb: metaSt.db, graphDb });
-    if (pulse && pulse.pushed && bus && typeof bus.emit === 'function') {
-      bus.emit('echo:proactive-push', { sessionId, pushed: pulse.pushed, topicShifted: pulse.topicShifted }).catch(() => {});
-    }
-    return pulse;
+    return await hmmDispatcher.observeAndDeliver({
+      sessionId,
+      text,
+      host: 'native',
+      workspace,
+      milestone: Boolean(milestone),
+      metaDb: metaSt.db,
+      graphDb,
+    });
   } catch {
     return null;
   } finally {
@@ -1517,13 +1568,37 @@ server.on('request', (req, res) => {
       return;
     }
     if (isFederationPath(p0)) {
-      Promise.resolve(handleFederationApi(req, res, p0, { mesh: federationMesh }))
+      Promise.resolve(handleFederationApi(req, res, p0, {
+        mesh: federationMesh,
+        sessionRouter,
+        readonly: readonlyEnabled(),
+      }))
         .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (p0 === '/api/harness/compact') {
+      Promise.resolve(handleHarnessCompactApi(req, res, p0, {
+        store,
+        harnessRuntime,
+        log: (m) => { if (!config.quiet) console.log('  ' + m); },
+      })).catch(() => { try { res.destroy(); } catch {} });
       return;
     }
     if (isHarnessPath(p0)) {
       Promise.resolve(handleHarnessApi(req, res, p0, { harnessRuntime, mcpHub: mcpClientHub }))
         .catch(() => { try { res.destroy(); } catch {} });
+      return;
+    }
+    if (isAurabotQqConnectPath(p0)) {
+      Promise.resolve(handleAurabotQqConnectApi(req, res, p0, {
+        config,
+        configPath: path.join(appRoot(), 'config.json'),
+        getEventsIngress: () => eventsIngress,
+        getOutbox: () => outbox,
+        getAurabot: () => aurabot,
+        onReloadOutbox: reloadOutboxForQqConnect,
+        onReloadIngress: reloadEventsIngressForQqConnect,
+      })).catch(() => { try { res.destroy(); } catch {} });
       return;
     }
     if (isDshTurboPath(p0)) {
@@ -1580,7 +1655,19 @@ server.on('request', (req, res) => {
       webDir: path.join(HERE, 'web'),
       aurabotDir: path.join(HERE, 'aurabot'),
     })) return;
-    if (aurabot && handleAurabotApi(req, res, { routes: aurabot.routes, log: (m) => { if (!config.quiet) console.log(m) } })) return;
+    if (aurabot && handleAurabotApi(req, res, {
+      routes: aurabot.routes,
+      log: (m) => { if (!config.quiet) console.log(m) },
+      qqConnectHandler: (rq, rs, mapped) => handleAurabotQqConnectApi(rq, rs, mapped, {
+        config,
+        configPath: path.join(appRoot(), 'config.json'),
+        getEventsIngress: () => eventsIngress,
+        getOutbox: () => outbox,
+        getAurabot: () => aurabot,
+        onReloadOutbox: reloadOutboxForQqConnect,
+        onReloadIngress: reloadEventsIngressForQqConnect,
+      }),
+    })) return;
     if (handleAurabotStatus(req, res, {})) return;
   } catch {
     // 端点自己出错不许把正常路由带下去；落到下面照常处理（会被当未知路由 404）

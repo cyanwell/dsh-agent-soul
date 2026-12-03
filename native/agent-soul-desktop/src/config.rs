@@ -395,3 +395,55 @@ pub fn discover_assets(app_root: Option<&Path>) -> AssetManifest {
         ]),
     }
 }
+
+/// 编译期内嵌的官方应用图标（256x256 PNG），避免依赖外部磁盘路径或默认系统白纸图标。
+const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../build/assets/agentsoul-256.png");
+
+/// 将编译期内嵌的官方图标 PNG 解码为 RGBA8 `egui::IconData`，
+/// 供主程序入口 `ViewportBuilder::default().with_icon(...)` 挂载窗口与任务栏图标。
+#[allow(dead_code)]
+pub fn load_embedded_app_icon() -> Option<egui::IconData> {
+    decode_icon_png(EMBEDDED_APP_ICON_PNG)
+}
+
+fn decode_icon_png(bytes: &[u8]) -> Option<egui::IconData> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_valid_rgba8() {
+        let icon = load_embedded_app_icon().expect("embedded agentsoul-256.png must decode");
+        assert_eq!(icon.width, 256, "official icon width should be 256px");
+        assert_eq!(icon.height, 256, "official icon height should be 256px");
+        assert_eq!(
+            icon.rgba.len(),
+            (icon.width as usize) * (icon.height as usize) * 4,
+            "RGBA8 buffer byte length must match width * height * 4"
+        );
+        let visible_pixels = icon.rgba.chunks_exact(4).filter(|px| px[3] > 0).count();
+        assert!(
+            visible_pixels > 1024,
+            "official icon must contain non-transparent artwork pixels"
+        );
+    }
+
+    #[test]
+    fn decode_icon_png_rejects_invalid_bytes() {
+        assert!(decode_icon_png(b"").is_none());
+        assert!(decode_icon_png(b"not-a-valid-png").is_none());
+    }
+}

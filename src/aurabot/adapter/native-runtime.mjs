@@ -170,7 +170,7 @@ function adaptAurabotTool(spec) {
  * 创建 v4 原生 Aurabot SessionController + Agents 句柄池。
  * 每个 QQ 会话在 SessionStore 中有自己的真实容器，跑在 v4 的 AgentLoop 上。
  */
-export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, log = () => {} }) {
+export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, harnessRuntime = null, log = () => {} }) {
   const handles = new Map(); // sessionId -> agent handle
   const normSid = (sid) => String(sid || '').replace(/^session-/, '').trim();
 
@@ -187,12 +187,9 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     if (existing) return existing;
 
     const perSessionTools = new ToolRegistry();
-    // 可选继承核心工具与守卫（尊重 denied filter）
-    if (baseTools && baseTools.tools) {
-      for (const [, t] of baseTools.tools) {
-        try { perSessionTools.register(t); } catch {}
-      }
-      for (const g of baseTools.guards || []) {
+    // 继承核心守卫（动态工具集在下方 filteredToolView 中实时合并 baseTools，确保热重载插件与 MCP 工具即时可见）
+    if (baseTools && Array.isArray(baseTools.guards)) {
+      for (const g of baseTools.guards) {
         try { perSessionTools.guard(g); } catch {}
       }
     }
@@ -202,28 +199,67 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
     let modelSelection = null;
     let turnCounter = 0;
     let queue = Promise.resolve();
+    let activeAbort = null;
+    const steerQueue = [];
 
     const filteredToolView = {
       get tools() {
         const m = new Map();
+        if (baseTools && baseTools.tools) {
+          for (const [k, v] of baseTools.tools) {
+            if (!denied.has(k)) m.set(k, v);
+          }
+        }
         for (const [k, v] of perSessionTools.tools) {
           if (!denied.has(k)) m.set(k, v);
         }
         return m;
       },
       specs() {
-        return [...this.tools.values()].map((t) => ({
-          type: 'function',
-          function: {
-            name: t.name,
-            description: t.description || '',
-            parameters: t.parameters || { type: 'object', properties: {} },
-          },
-        }));
+        // 先触发 baseTools.specs() 以同步热重载插件/MCP 工具，再合并会话专属工具并过滤 denied
+        const byName = new Map();
+        if (baseTools && typeof baseTools.specs === 'function') {
+          try {
+            for (const sp of baseTools.specs()) {
+              const name = sp && sp.function && sp.function.name;
+              if (name && !denied.has(name)) byName.set(name, sp);
+            }
+          } catch {}
+        } else if (baseTools && baseTools.tools) {
+          for (const [k, t] of baseTools.tools) {
+            if (denied.has(k)) continue;
+            byName.set(k, {
+              type: 'function',
+              function: {
+                name: t.name,
+                description: t.description || '',
+                parameters: t.parameters || { type: 'object', properties: {} },
+              },
+            });
+          }
+        }
+        for (const [k, t] of perSessionTools.tools) {
+          if (denied.has(k)) continue;
+          byName.set(k, {
+            type: 'function',
+            function: {
+              name: t.name,
+              description: t.description || '',
+              parameters: t.parameters || { type: 'object', properties: {} },
+            },
+          });
+        }
+        return [...byName.values()];
       },
       execute(name, args, ctx) {
         if (denied.has(name)) return Promise.resolve({ ok: false, error: '工具已被当前会话策略禁用：' + name });
-        return perSessionTools.execute(name, args, ctx);
+        if (perSessionTools.tools.has(name)) {
+          return perSessionTools.execute(name, args, ctx);
+        }
+        if (baseTools && typeof baseTools.execute === 'function') {
+          return baseTools.execute(name, args, ctx);
+        }
+        return Promise.resolve({ ok: false, error: '未知工具：' + name });
       },
     };
 
@@ -283,19 +319,41 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         return parts.join('\n\n');
       };
 
-      const res = await loop.turn(sessionId, undefined, {
-        tools: filteredToolView,
-        systemContext,
-        latestImages: images,
-        llmCall: modelSelection ? { ...modelSelection } : undefined,
-      });
+      const abortController = new AbortController();
+      activeAbort = abortController;
+      const consumeSteers = () => {
+        const localBatch = steerQueue.length ? steerQueue.splice(0) : [];
+        const runtimeBatch = (harnessRuntime && typeof harnessRuntime.consumeSteers === 'function')
+          ? harnessRuntime.consumeSteers(sessionId)
+          : [];
+        return [...localBatch, ...runtimeBatch];
+      };
+
+      let res;
+      try {
+        // 共享完全体 Harness 步数预算、六槽位上下文管理、换气双栖自愈与全量工具集
+        res = await loop.turn(sessionId, (ev) => {
+          if (ev && ev.kind === 'context_compacted') {
+            log(`[aurabot-native] 会话 ${sessionId.slice(0, 14)} 触发换气压缩（${ev.reason}），节省约 ${ev.savedTokens || 0} tokens`);
+          }
+        }, {
+          tools: filteredToolView,
+          systemContext,
+          latestImages: images,
+          llmCall: modelSelection ? { ...modelSelection } : undefined,
+          signal: abortController.signal,
+          consumeSteers,
+        });
+      } finally {
+        if (activeAbort === abortController) activeAbort = null;
+      }
 
       const replyText = String((res && res.text) || '');
       emit(session, {
         type: 'assistant/message',
         data: {
           turn,
-          interrupted: Boolean(res && res.huanqiBreak),
+          interrupted: Boolean(res && (res.huanqiBreak || res.aborted)),
           message: { content: replyText ? [{ type: 'text', text: replyText }] : [] },
         },
       });
@@ -304,12 +362,19 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         data: {
           turn,
           reason: {
-            kind: res && res.error ? 'error' : 'completed',
+            kind: res && res.error ? 'error' : (res && res.aborted ? 'aborted' : 'completed'),
             ...(res && res.error ? { error: res.error } : {}),
           },
         },
       });
-      return { ok: !(res && res.error), turn, text: replyText };
+      return {
+        ok: !(res && res.error) && !(res && res.aborted),
+        turn,
+        text: replyText,
+        steps: res && res.steps,
+        maxSteps: res && res.maxSteps,
+        ...(res && res.maxStepsReached ? { maxStepsReached: true, canContinue: true } : {}),
+      };
     }
 
     const agent = {
@@ -361,7 +426,19 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         return task;
       },
       steer(payload) {
+        const parsed = extractPayloadParts(payload);
+        if (activeAbort && !activeAbort.signal.aborted && parsed.text && !parsed.images.length) {
+          steerQueue.push(parsed.text);
+          return Promise.resolve({ ok: true, steered: true, sessionId });
+        }
         return this.followup(payload);
+      },
+      abort(reason = 'aurabot_abort') {
+        if (activeAbort && !activeAbort.signal.aborted) {
+          try { activeAbort.abort(String(reason)); } catch {}
+          return { ok: true, aborted: true, sessionId };
+        }
+        return { ok: false, aborted: false, sessionId };
       },
     };
 

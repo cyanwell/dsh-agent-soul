@@ -234,11 +234,23 @@ static class Program
 
         WriteOut("");
         WriteOut("✓ 安装完成（版本 " + res.Version + "）");
-        WriteOut("  程序：" + Path.Combine(dir, "AgentSoul.exe"));
+        WriteOut("  主程序：" + ResolvePrimaryExe(dir));
+        string legacyWebExe = Path.Combine(dir, "AgentSoul.exe");
+        if (FileNonEmpty(Path.Combine(dir, "AgentSoulNative.exe")) && FileNonEmpty(legacyWebExe))
+            WriteOut("  兼容壳：" + legacyWebExe + "（可选 WebView2 回退）");
         WriteOut("  数据：" + res.DataDir);
         WriteOut("  现有内容：" + DescribeData(res.DataDir));
         WriteOut("  卸载：运行 \"" + Path.Combine(dir, "uninstall.exe") + "\" 或 设置→应用→AgentSoul");
         return 0;
+    }
+
+    /// 优先返回原生 Rust GPU 主程序 AgentSoulNative.exe；若缺失则自动回退至兼容 WebView2 壳 AgentSoul.exe。
+    public static string ResolvePrimaryExe(string dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return "AgentSoulNative.exe";
+        string nativeExe = Path.Combine(dir, "AgentSoulNative.exe");
+        if (FileNonEmpty(nativeExe)) return nativeExe;
+        return Path.Combine(dir, "AgentSoul.exe");
     }
 
     public static bool SamePath(string a, string b)
@@ -285,6 +297,7 @@ static class Program
         try
         {
             if (!Directory.Exists(dir)) return false;
+            if (File.Exists(Path.Combine(dir, "AgentSoulNative.exe"))) return true;
             if (File.Exists(Path.Combine(dir, "AgentSoul.exe"))) return true;
             if (File.Exists(Path.Combine(dir, "install-info.txt"))) return true;
             if (File.Exists(Path.Combine(Path.Combine(dir, "app"), "current.txt"))) return true;
@@ -621,9 +634,14 @@ static class Program
             // ③ 校验核心文件完整性后再原子切换 app/current.txt
             report(86, "正在校验核心文件完整性…");
             string verDir = Path.Combine(appDir, newVer);
+            string nativeExePath = Path.Combine(dir, "AgentSoulNative.exe");
+            string legacyExePath = Path.Combine(dir, "AgentSoul.exe");
+            if (!FileNonEmpty(nativeExePath) && !FileNonEmpty(legacyExePath))
+                throw new IOException("安装校验失败：主程序缺失或为空 — " + nativeExePath + " / " + legacyExePath);
+            if (File.Exists(nativeExePath) && !FileNonEmpty(nativeExePath))
+                throw new IOException("安装校验失败：原生主程序文件为空 — " + nativeExePath);
             string[] mustHave = new string[]
             {
-                Path.Combine(dir, "AgentSoul.exe"),
                 Path.Combine(Path.Combine(dir, "runtime"), "node.exe"),
                 Path.Combine(Path.Combine(verDir, "src"), "index.mjs"),
                 Path.Combine(Path.Combine(verDir, "src"), "core-entry.mjs")
@@ -677,7 +695,7 @@ static class Program
                     k.SetValue("Publisher", "cyanwell");
                     k.SetValue("InstallLocation", dir);
                     k.SetValue("UninstallString", "\"" + Path.Combine(dir, "uninstall.exe") + "\" /uninstall");
-                    k.SetValue("DisplayIcon", Path.Combine(dir, "AgentSoul.exe"));
+                    k.SetValue("DisplayIcon", ResolvePrimaryExe(dir));
                     k.SetValue("NoModify", 1, RegistryValueKind.DWord);
                     k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                     long kb = 0;
@@ -696,6 +714,7 @@ static class Program
             StringBuilder info = new StringBuilder();
             info.AppendLine("install-root=" + dir);
             info.AppendLine("version=" + newVer);
+            info.AppendLine("primary-exe=" + Path.GetFileName(ResolvePrimaryExe(dir)));
             info.AppendLine("installed-at=" + DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss"));
             info.AppendLine("data=" + activeData);
             info.AppendLine("upgraded=" + (upgrading ? "yes" : "no"));
@@ -857,22 +876,26 @@ static class Program
 
     static void MakeShortcuts(string dir)
     {
-        string exe = Path.Combine(dir, "AgentSoul.exe");
-        string nativeExe = Path.Combine(dir, "AgentSoulNative.exe");
-        string nativeCmd = File.Exists(nativeExe)
-            ? ("$pn = '" + nativeExe.Replace("'", "''") + "'; $sn = $ws.CreateShortcut((Join-Path $d1 'AgentSoul Native (Rust).lnk')); $sn.TargetPath = $pn; $sn.WorkingDirectory = $wd; $sn.Save(); ")
+        string primaryExe = ResolvePrimaryExe(dir);
+        string legacyExe = Path.Combine(dir, "AgentSoul.exe");
+        bool hasLegacyFallback = FileNonEmpty(legacyExe) && !SamePath(primaryExe, legacyExe);
+        string legacyCmd = hasLegacyFallback
+            ? ("$pl = '" + legacyExe.Replace("'", "''") + "'; " +
+               "$sl = $ws.CreateShortcut((Join-Path $d1 'AgentSoul (WebView2 兼容版).lnk')); " +
+               "$sl.TargetPath = $pl; $sl.WorkingDirectory = $wd; $sl.IconLocation = ($pl + ',0'); $sl.Save(); ")
             : "";
         string ps =
             "$ws = New-Object -ComObject WScript.Shell; " +
-            "$p1 = '" + exe.Replace("'", "''") + "'; " +
+            "$p1 = '" + primaryExe.Replace("'", "''") + "'; " +
             "$wd = '" + dir.Replace("'", "''") + "'; " +
             "$sm = [Environment]::GetFolderPath('Programs'); " +
             "$d1 = Join-Path $sm 'AgentSoul'; " +
             "New-Item -ItemType Directory -Force -Path $d1 | Out-Null; " +
-            "$s = $ws.CreateShortcut((Join-Path $d1 'AgentSoul.lnk')); $s.TargetPath = $p1; $s.WorkingDirectory = $wd; $s.Save(); " +
-            nativeCmd +
+            "$oldNative = Join-Path $d1 'AgentSoul Native (Rust).lnk'; if (Test-Path -LiteralPath $oldNative) { Remove-Item -LiteralPath $oldNative -Force -ErrorAction SilentlyContinue }; " +
+            "$s = $ws.CreateShortcut((Join-Path $d1 'AgentSoul.lnk')); $s.TargetPath = $p1; $s.WorkingDirectory = $wd; $s.IconLocation = ($p1 + ',0'); $s.Save(); " +
+            legacyCmd +
             "$dt = [Environment]::GetFolderPath('Desktop'); " +
-            "$s2 = $ws.CreateShortcut((Join-Path $dt 'AgentSoul.lnk')); $s2.TargetPath = $p1; $s2.WorkingDirectory = $wd; $s2.Save();";
+            "$s2 = $ws.CreateShortcut((Join-Path $dt 'AgentSoul.lnk')); $s2.TargetPath = $p1; $s2.WorkingDirectory = $wd; $s2.IconLocation = ($p1 + ',0'); $s2.Save();";
         ProcessStartInfo psi = new ProcessStartInfo("powershell", "-NoProfile -ExecutionPolicy Bypass -Command \"" + ps + "\"");
         psi.CreateNoWindow = true;
         psi.UseShellExecute = false;
@@ -1095,7 +1118,7 @@ class SetupWizardForm : Form
         {
             _lblBadge.Text = "● 全新干净安装模式 · 无需管理员权限";
             _lblBadge.ForeColor = Color.FromArgb(100, 172, 255);
-            _lblDesc.Text = "未检测到旧版本，将干净安装到所选目录（无需管理员权限）。\r\n包含完整 AgentSoul v4 桌面壳、内置向量模型、Rust 内核与原生模块。";
+            _lblDesc.Text = "未检测到旧版本，将干净安装到所选目录（无需管理员权限）。\r\n包含 AgentSoul v4 原生 Rust GPU 桌面主程序、内置向量模型、Rust 内核与兼容回退壳。";
             _lblDataInfo.Text = "所有配置与记忆数据独立存放在安装目录内，卸载时默认保留用户数据。";
             _txtDir.ReadOnly = false;
             _btnBrowse.Text = "浏览…";
@@ -1246,7 +1269,8 @@ class SetupWizardForm : Form
     {
         try
         {
-            string exe = Path.Combine(_installedDir, "AgentSoul.exe");
+            string exe = Program.ResolvePrimaryExe(_installedDir);
+            if (!File.Exists(exe)) exe = Path.Combine(_installedDir, "AgentSoul.exe");
             if (File.Exists(exe))
             {
                 ProcessStartInfo psi = new ProcessStartInfo(exe);

@@ -48,6 +48,12 @@ pub mod palette {
     pub const STARLIGHT: Color32 = Color32::from_rgb(0xE2, 0xEC, 0xFF);     // #E2ECFF
     pub const SHADOW_DEEP: Color32 = Color32::from_rgba_premultiplied(1, 3, 7, 184);
 
+    // ── Obsidian Aurora v3 凹槽托盘、水晶反光与代码块深空表面 ──────────────
+    pub const BG_TRAY: Color32 = Color32::from_rgba_premultiplied(7, 11, 20, 228);
+    pub const BORDER_TRAY: Color32 = Color32::from_rgba_premultiplied(36, 52, 78, 128);
+    pub const CODE_SURFACE: Color32 = Color32::from_rgb(0x07, 0x0B, 0x15);  // #070B15
+    pub const DEEP_OCEAN: Color32 = Color32::from_rgb(0x4E, 0x8F, 0xF5);    // #4E8FF5
+
     /// 返回修改 Alpha 通道后的颜色（自动还原非预乘 RGB，避免对半透明色二次变暗）。
     #[inline]
     pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
@@ -66,6 +72,16 @@ pub mod palette {
         let g = (ag as f32 * inv + bg as f32 * k).round() as u8;
         let bl = (ab as f32 * inv + bb as f32 * k).round() as u8;
         Color32::from_rgba_unmultiplied(r, g, bl, alpha)
+    }
+
+    /// 对 RGB 通道施加细微偏移（用于黑曜石暗玻璃竖向星辉微渐变，自动钳制 0..=255）。
+    #[inline]
+    pub fn shift_rgb(c: Color32, dr: i16, dg: i16, db: i16, alpha: u8) -> Color32 {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        let nr = (r as i16 + dr).clamp(0, 255) as u8;
+        let ng = (g as i16 + dg).clamp(0, 255) as u8;
+        let nb = (b as i16 + db).clamp(0, 255) as u8;
+        Color32::from_rgba_unmultiplied(nr, ng, nb, alpha)
     }
 }
 
@@ -164,7 +180,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.visuals = build_dark_visuals();
 
     // 清晰排版字阶与呼吸间距
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(19.0));
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(19.5));
     style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
     style.text_styles.insert(TextStyle::Button, FontId::proportional(12.5));
     style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
@@ -172,11 +188,13 @@ pub fn apply_theme(ctx: &egui::Context) {
 
     style.spacing.item_spacing = vec2(10.0, 8.0);
     style.spacing.button_padding = vec2(12.0, 6.0);
-    style.spacing.window_margin = Margin::same(14);
+    style.spacing.window_margin = Margin::same(16);
     style.spacing.interact_size = vec2(36.0, 26.0);
-    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.bar_width = 5.5;
     style.spacing.scroll.bar_inner_margin = 4.0;
     style.spacing.scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll.handle_min_length = 28.0;
+    style.spacing.scroll.floating = true;
 
     ctx.set_style(style);
 }
