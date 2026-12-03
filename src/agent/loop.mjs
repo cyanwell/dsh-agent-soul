@@ -676,6 +676,9 @@ export class AgentLoop {
     //   「这是执行中途的纠偏、请立即调整」这句提示只进下一次请求的包尾（见 steerNoteFor）。
     const applySteers = async (atStep) => {
       if (!consumeSteersFn) return 0;
+      // ★ 回合已中止：不再从队列里取、不落盘（中止就是不要这一轮了；剩下的纠偏由调用方按中止处理）。
+      //   否则「最后一次调用刚回来、用户就点了中止」时，迟到的纠偏会被写进历史却没有任何回应。
+      if (signal && signal.aborted) return 0;
       try {
         const rawSteers = await Promise.resolve(consumeSteersFn());
         const texts = normalizeSteerTexts(rawSteers);

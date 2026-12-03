@@ -1158,3 +1158,38 @@ test('16. 服务商报错回显了请求：回显出来的包尾不进错误消�
     rmDir(dir);
   }
 });
+
+// ─── 17. 中止后的纠偏 ────────────────────────────────────────────────────────
+
+test('17. 用户中止的回合：最后一次调用刚回来就被中止时，队列里的纠偏不落盘，也不挂到下一回合', async () => {
+  const dir = makeTmpDir('as-tail-abort-steer-');
+  try {
+    const store = new SessionStore(dir);
+    // 直接用 AgentLoop：器官闸门里模拟「纠偏到了、紧接着用户点了中止」
+    const sid = store.create(dir, null, { id: 's_abort_steer_loop' }).id;
+    store.append(sid, FRAME.USER, { text: '开始' });
+    const ac = new AbortController();
+    const queue = [];
+    const llm = { async chatRetry() { return { text: '完成', reasoning: '', toolCalls: [] }; } };
+    const loop = new AgentLoop({ store, llm, tools: new ToolRegistry(), config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    loop.organs.push({ name: 'abort-at-end', endTurn: () => { queue.push('再补一句'); ac.abort('user_aborted'); return undefined; } });
+    await loop.turn(sid, () => {}, { signal: ac.signal, consumeSteers: () => queue.splice(0) });
+    assert.equal(store.load(sid).frames.some((f) => f.type === FRAME.USER && f.steer === true), false, '中止后不落纠偏');
+    assert.deepEqual(queue, ['再补一句'], '纠偏留在队列里，交给调用方按中止处理');
+
+    // 经 HarnessRuntime：中止的回合照旧丢弃剩下的纠偏（不挂回待办队列）
+    let rt;
+    const sid2 = store.create(dir, null, { id: 's_abort_steer_rt' }).id;
+    const llm2 = { async chatRetry() { return { text: '完成', reasoning: '', toolCalls: [] }; } };
+    const loop2 = new AgentLoop({ store, llm: llm2, tools: new ToolRegistry(), config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    loop2.organs.push({ name: 'abort-at-end', endTurn: () => { rt.steer(sid2, '再补一句'); rt.abort(sid2, 'user_aborted'); return undefined; } });
+    rt = createHarnessRuntime({ store, loop: loop2, tools: new ToolRegistry() });
+    const out = await rt.runTurn(sid2, '开始');
+    assert.equal(out.aborted, true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(store.load(sid2).frames.some((f) => f.type === FRAME.USER && f.steer === true), false);
+    assert.deepEqual(rt.view().pendingSteerSessions, [], '中止的回合不转纠偏');
+  } finally {
+    rmDir(dir);
+  }
+});
