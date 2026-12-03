@@ -7,7 +7,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createServer } from '../src/web/server.mjs';
+import { createServer, injectPage } from '../src/web/server.mjs';
 import { SessionStore } from '../src/session/store.mjs';
 import { ToolRegistry } from '../src/tools/registry.mjs';
 import { LlmClient } from '../src/llm/client.mjs';
@@ -365,22 +365,32 @@ test('路由：client=native 要带对内核令牌（X-Soul-Token 头或 ?token=
   } finally { await b.close(); }
 });
 
-/** 极简假 DOM：够 ask.html 的内联脚本跑起来（建卡片、找按钮、禁用按钮）。 */
+/** 极简假 DOM：够 ask.html 的内联脚本跑起来（建卡片、找按钮、禁用按钮、开合「自己写…」框）。 */
 class FakeEl {
   constructor(tag) {
     this.tagName = String(tag).toUpperCase();
     this.children = [];
     this.stubs = new Map();   // innerHTML 里的子元素：按选择器按需造
-    this.className = '';
+    this._cls = new Set();
     this.textContent = '';
     this.disabled = false;
+    this.value = '';
     this._html = '';
-    this.classList = { add() {}, remove() {} };
+    this.classList = { add: (c) => this._cls.add(c), remove: (c) => this._cls.delete(c), contains: (c) => this._cls.has(c) };
   }
+  set className(v) { this._cls = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get className() { return [...this._cls].join(' '); }
   set innerHTML(v) { this._html = String(v); this.children = []; this.stubs = new Map(); }
   get innerHTML() { return this._html; }
   appendChild(c) { this.children.push(c); return c; }
   querySelector(sel) {
+    // 「.a.b」这种按状态找的：只在真挂上的子元素里找，找不到就是 null
+    const want = sel.startsWith('.') ? sel.split('.').filter(Boolean) : null;
+    if (want) {
+      const walk = (e) => { for (const c of e.children) { if (want.every((w) => c._cls.has(w))) return c; const r = walk(c); if (r) return r; } return null; };
+      const hit = walk(this);
+      if (hit || want.length > 1) return hit;
+    }
     if (!this.stubs.has(sel)) this.stubs.set(sel, new FakeEl(sel === 'textarea' ? 'textarea' : 'button'));
     return this.stubs.get(sel);
   }
@@ -409,36 +419,43 @@ test('待回答页 /ask：页面拿到注入的令牌，点「是」后 /api/ans
     const scripts = [...page.text.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
     assert.ok(scripts.some((s) => /window\.__SOUL_TOKEN=/.test(s)), '页面注入了令牌');
 
-    const sent = [];
-    const alerts = [];
-    const els = { nopen: new FakeEl('b'), openBox: new FakeEl('div'), doneBox: new FakeEl('div') };
-    const ctx = {
-      document: { getElementById: (id) => els[id] || null, createElement: (t) => new FakeEl(t) },
-      setInterval: () => 0,
-      alert: (m) => alerts.push(String(m)),
-      // 页面自己的 fetch 原样打到真内核（走真的鉴权）
-      fetch: async (p, opt = {}) => {
-        sent.push({ path: p, headers: { ...(opt.headers || {}) } });
-        const r = await request(b.port, opt.method || 'GET', p, { body: opt.body, headers: opt.headers || {} });
-        return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.json };
-      },
+    /** 在假 DOM 里跑一遍页面脚本。tokenOverride：模拟「页面打开之后内核的令牌换了」（页面手里是旧的）。 */
+    const runPage = (tokenOverride) => {
+      const env = { sent: [], alerts: [], tick: null, els: { nopen: new FakeEl('b'), openBox: new FakeEl('div'), doneBox: new FakeEl('div') } };
+      const ctx = {
+        document: { getElementById: (id) => env.els[id] || null, createElement: (t) => new FakeEl(t) },
+        location: { pathname: '/ask' },
+        setInterval: (fn) => { env.tick = fn; return 0; },
+        alert: (m) => env.alerts.push(String(m)),
+        // 页面自己的 fetch 原样打到真内核（走真的鉴权）
+        fetch: async (p, opt = {}) => {
+          env.sent.push({ path: p, method: opt.method || 'GET', headers: { ...(opt.headers || {}) } });
+          const r = await request(b.port, opt.method || 'GET', p, { body: opt.body, headers: opt.headers || {} });
+          return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.json, text: async () => r.text };
+        },
+      };
+      ctx.window = ctx;
+      vm.createContext(ctx);
+      for (const s of scripts) {
+        vm.runInContext(tokenOverride ? s.replace(/(window\.__SOUL_TOKEN=)"[^"]*"/, '$1' + JSON.stringify(tokenOverride)) : s, ctx);
+      }
+      return env;
     };
-    ctx.window = ctx;
-    vm.createContext(ctx);
-    for (const s of scripts) vm.runInContext(s, ctx);
-
-    const waitUntil = async (pred, ms = 3000) => {
+    const waitUntil = async (pred, env, ms = 3000) => {
       const t0 = Date.now();
-      while (!pred()) { if (Date.now() - t0 > ms) throw new Error('等待超时：' + JSON.stringify({ sent, alerts })); await new Promise((r) => setTimeout(r, 10)); }
+      while (!pred()) { if (Date.now() - t0 > ms) throw new Error('等待超时：' + JSON.stringify({ sent: env.sent, alerts: env.alerts })); await new Promise((r) => setTimeout(r, 10)); }
     };
-    await waitUntil(() => els.openBox.children.length === 1);
-    assert.equal(els.nopen.textContent, '1');
-    const yes = els.openBox.querySelectorAll('button').find((x) => x.textContent === '是');
+    const buttonOf = (env, text) => env.els.openBox.querySelectorAll('button').find((x) => x.textContent === text);
+
+    const p1 = runPage();
+    await waitUntil(() => p1.els.openBox.children.length === 1, p1);
+    assert.equal(p1.els.nopen.textContent, '1');
+    const yes = buttonOf(p1, '是');
     assert.ok(yes, '卡片上有「是」按钮');
     yes.onclick();
-    await waitUntil(() => store.digestAll().answered.length === 1 || alerts.length > 0);
-    assert.deepEqual(alerts, [], '没有弹「没送出去」');
-    const post = sent.find((x) => x.path === '/api/answer');
+    await waitUntil(() => store.digestAll().answered.length === 1 || p1.alerts.length > 0, p1);
+    assert.deepEqual(p1.alerts, [], '没有弹「没送出去」');
+    const post = p1.sent.find((x) => x.path === '/api/answer');
     assert.equal(post.headers['X-Soul-Token'], b.auth['X-Soul-Token'], '回答带着页面注入的令牌');
     const ans = store.digestAll().answered[0];
     assert.equal(ans.id, q.id);
@@ -446,10 +463,63 @@ test('待回答页 /ask：页面拿到注入的令牌，点「是」后 /api/ans
     // 反证：不带令牌确实会被挡（证明上面那一下是令牌起的作用）
     const bare = await request(b.port, 'POST', '/api/answer', { body: { questionId: q.id, text: '否' } });
     assert.equal(bare.status, 401);
+
+    // 页面开着的时候令牌换了：401 → 重新取一次本页拿新令牌 → 再送一次，写好的回答不用重打
+    const q2 = store.add('sess-ask-page', { question: '换个目录？', delivered: true, stage: 'delivered' });
+    const p2 = runPage('stale-token-0123456789abcdefghij');
+    await waitUntil(() => p2.els.openBox.children.length === 1, p2);
+    buttonOf(p2, '否').onclick();
+    await waitUntil(() => store.digestAll().answered.some((x) => x.id === q2.id) || p2.alerts.length > 0, p2);
+    assert.deepEqual(p2.alerts, [], '令牌换过也送达了');
+    const posts = p2.sent.filter((x) => x.path === '/api/answer');
+    assert.equal(posts.length, 2, '先用旧令牌被挡，再用新令牌送一次');
+    assert.equal(posts[0].headers['X-Soul-Token'], 'stale-token-0123456789abcdefghij');
+    assert.equal(posts[1].headers['X-Soul-Token'], b.auth['X-Soul-Token']);
+    assert.ok(p2.sent.some((x) => x.path === '/ask' && x.method === 'GET'), '新令牌取自本页（同源 GET），没有新开口子');
+
+    // 「自己写…」框开着时，10 秒一次的自动刷新不许把写了一半的回答冲掉
+    store.add('sess-ask-page', { question: '用哪个端口？', delivered: true, stage: 'delivered' });
+    const p3 = runPage();
+    await waitUntil(() => p3.els.openBox.children.length === 1, p3);
+    const card = p3.els.openBox.children[0];
+    buttonOf(p3, '自己写…').onclick();
+    const box = card.querySelector('.custom.open');
+    assert.ok(box, '框打开了');
+    box.querySelector('textarea').value = '27520，别占 7310';
+    store.add('sess-ask-page', { question: '又来一个问题', delivered: true, stage: 'delivered' });
+    const before = p3.sent.length;
+    p3.tick();
+    await waitUntil(() => p3.els.nopen.textContent === '2', p3);
+    assert.ok(p3.sent.length > before, '自动刷新照常取数');
+    assert.equal(p3.els.openBox.children[0], card, '卡片没被重建');
+    assert.equal(card.querySelector('.custom.open').querySelector('textarea').value, '27520，别占 7310', '写了一半的回答还在');
+    card.querySelector('.custom.open').querySelector('.b-cancel').onclick();   // 收起后恢复刷新
+    await waitUntil(() => p3.els.openBox.children.length === 2, p3);
   } finally {
     globalThis.__questionStore = prevStore;
     await b.close();
   }
+});
+
+test('injectPage()：只把「给令牌赋值」当成页面自带令牌；== / === 这类比较不算，照样注入；注入一次之后不再重复', () => {
+  const snip = '<script>window.__SOUL_TOKEN="t0ken";</script>';
+  const wrap = (js) => '<html><head></head><body><script>' + js + '</script></body></html>';
+  for (const js of [
+    "if (typeof window.__SOUL_TOKEN === 'string') go()",
+    'if (window.__SOUL_TOKEN == null) go()',
+    'if (window.__SOUL_TOKEN===x) go()',
+    'if (window.__SOUL_TOKEN !== undefined) go()',
+    'var t = window.__SOUL_TOKEN || ""',
+  ]) {
+    const out = injectPage(wrap(js), snip);
+    assert.ok(out.includes(snip), '比较 / 读取不算赋值，要注入：' + js);
+    assert.equal(injectPage(out, snip), out, '注入过一次就不再注入：' + js);
+  }
+  for (const js of ["window.__SOUL_TOKEN = 'mine'", "window.__SOUL_TOKEN='mine'", "window.__SOUL_TOKEN\n  = 'mine'"]) {
+    assert.equal(injectPage(wrap(js), snip), wrap(js), '页面自己赋过值就不注入：' + JSON.stringify(js));
+  }
+  assert.equal(injectPage('<p>没有 head</p>', snip), snip + '<p>没有 head</p>');
+  assert.equal(injectPage(null, snip), null);
 });
 
 test('网页脚本：/notify-client.js 与 /notify-settings.js 由内核提供；语法无误；设置页的 import 都对得上', async () => {

@@ -13,9 +13,15 @@ const host = document.getElementById('sec-notify');
 const KINDS = ['attention', 'done'];
 const KIND_LABEL = { attention: '需要你操作时', done: '任务完成时' };
 const KIND_HINT = {
-  attention: '智能体向你提问（ask_user）时提示；回合停下等你处理（到步数上限、反复调用被熔断、出错、超时）也提示，'
-    + '但这一种和「任务完成」共用那张卡片里的最短回合时长（太短的回合人多半还盯着屏幕）。',
-  done: '一轮任务正常做完时提示。回合很短（人多半还盯着屏幕）就不响。',
+  attention: '智能体向你提问（ask_user）时立即提示；回合停下等你处理（到步数上限、反复调用被熔断、出错、超时）也提示，'
+    + '太短的回合不响（人多半还盯着屏幕）。',
+  done: '一轮任务正常做完时提示。回合很短（人多半还盯着屏幕）就不响；'
+    + '别的智能体投进来的消息（联邦投递）触发的回合，默认做完不响。',
+};
+// 两张卡片各自的「最短回合时长」与说明（attention 那条只管停下待处理，提问不受它约束）
+const MIN_TURN_LABEL = {
+  attention: { before: '停下待处理时，回合至少', after: '秒才提示（提问一律立即提示）', title: '只管到步数上限、熔断、出错、超时停下的那种；ask_user 提问不受它约束' },
+  done: { before: '回合至少', after: '秒才提示', title: '只管「任务完成」' },
 };
 const MODE_LABEL = { chime: '默认提示音', tts: '语音播报', phrase: '常用语音' };
 const SINK_LABEL = { native: '原生端', web: '网页端', all: '两端' };
@@ -86,8 +92,11 @@ function eventCard(kind) {
     + '<div class="nt-card-head"><strong>' + KIND_LABEL[kind] + '</strong>'
     + '<label class="nt-inline" style="font-size:12.5px;cursor:pointer"><input type="checkbox" data-ev="enabled"> 启用</label></div>'
     + '<div class="nt-hint">' + KIND_HINT[kind] + '</div>'
+    + '<label class="nt-inline" style="font-size:12.5px" title="' + MIN_TURN_LABEL[kind].title + '">' + MIN_TURN_LABEL[kind].before
+    + ' <input type="number" class="as-input nt-num" min="0" max="86400" step="1" data-ev="minTurnSec"> ' + MIN_TURN_LABEL[kind].after + '</label>'
     + (kind === 'done'
-      ? '<label class="nt-inline" style="font-size:12.5px" title="回合停下待处理的提醒也按这一条">回合至少 <input type="number" class="as-input nt-num" min="0" max="86400" step="1" data-ev="minTurnSec"> 秒才提示（停下待处理的也按这个）</label>'
+      ? '<label class="nt-inline" style="font-size:12.5px;cursor:pointer" title="events.done.includeFederation：这类回合里调用 ask_user 提问照样会响">'
+        + '<input type="checkbox" data-ev="includeFederation"> 别的智能体投来的消息（联邦投递）做完也提示</label>'
       : '')
     + '<div class="as-segmented" role="radiogroup" aria-label="提示内容">'
     + Object.keys(MODE_LABEL).map((m) => '<button type="button" data-mode="' + m + '">' + MODE_LABEL[m] + '</button>').join('')
@@ -195,6 +204,8 @@ function fillEvents() {
     card.querySelector('[data-ev="enabled"]').checked = Boolean(ev.enabled);
     const mt = card.querySelector('[data-ev="minTurnSec"]');
     if (mt) mt.value = String(ev.minTurnSec);
+    const fed = card.querySelector('[data-ev="includeFederation"]');
+    if (fed) fed.checked = Boolean(ev.includeFederation);
     const mode = S.pendingPhraseMode[kind] ? 'phrase' : ev.sound.mode;
     card.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
     card.querySelectorAll('[data-pane]').forEach((p) => { p.hidden = p.dataset.pane !== mode; });
@@ -340,6 +351,18 @@ function eventPatch(kind, ev) {
   return { events: { [kind]: ev } };
 }
 
+/** 数字框的值。★ 清空了不能当 0 存（Number('') 是 0，冷却、最短时长会被悄悄改成 0）—— 退回服务端的值。 */
+function numFrom(e) {
+  const s = String(e.target.value).trim();
+  if (s === '') { fillAll(); return null; }
+  return Number(s);
+}
+
+/** 数字框 change 时保存：mk(数) → 部分更新。 */
+function onNumber(el, mk) {
+  el.addEventListener('change', (e) => { const v = numFrom(e); if (v !== null) save(mk(v)); });
+}
+
 async function preview(kind) {
   const card = host.querySelector('.nt-card[data-kind="' + kind + '"]');
   const active = card.querySelector('[data-mode].active');
@@ -384,15 +407,17 @@ function wire() {
     await save({ volume: v });
   });
   $('playOn').addEventListener('change', (e) => save({ playOn: e.target.value }));
-  $('cooldownSec').addEventListener('change', (e) => save({ cooldownSec: Number(e.target.value) }));
-  $('maxEntries').addEventListener('change', (e) => save({ cache: { maxEntries: Number(e.target.value) } }));
-  $('maxMB').addEventListener('change', (e) => save({ cache: { maxMB: Number(e.target.value) } }));
+  onNumber($('cooldownSec'), (v) => ({ cooldownSec: v }));
+  onNumber($('maxEntries'), (v) => ({ cache: { maxEntries: v } }));
+  onNumber($('maxMB'), (v) => ({ cache: { maxMB: v } }));
 
   for (const kind of KINDS) {
     const card = host.querySelector('.nt-card[data-kind="' + kind + '"]');
     card.querySelector('[data-ev="enabled"]').addEventListener('change', (e) => save(eventPatch(kind, { enabled: e.target.checked })));
     const mt = card.querySelector('[data-ev="minTurnSec"]');
-    if (mt) mt.addEventListener('change', (e) => save(eventPatch(kind, { minTurnSec: Number(e.target.value) })));
+    if (mt) onNumber(mt, (v) => eventPatch(kind, { minTurnSec: v }));
+    const fed = card.querySelector('[data-ev="includeFederation"]');
+    if (fed) fed.addEventListener('change', (e) => save(eventPatch(kind, { includeFederation: e.target.checked })));
     card.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', async () => {
       const mode = b.dataset.mode;
       const snd = S.cfg.events[kind].sound;
