@@ -459,9 +459,21 @@
 
     function syncOrbPause() { orb.setPaused(!state.open || document.visibilityState === 'hidden'); }
 
+    // ★ 告诉挂载页「面板开着、有多宽」：<html data-ov-open> + --ov-panel-w。
+    //   星系页的 HMM 联想浮层和面板默认停在同一个角，靠它把浮层让到面板左边，两个都看得见。
+    var docEl = document.documentElement;
+    function publishDock() {
+      if (state.open) {
+        docEl.setAttribute('data-ov-open', '');
+        if (panel.offsetWidth) docEl.style.setProperty('--ov-panel-w', panel.offsetWidth + 'px');
+      } else docEl.removeAttribute('data-ov-open');
+    }
+    try { new ResizeObserver(function () { if (state.open) publishDock(); }).observe(panel); } catch (e) { /* 老浏览器：用默认 320px */ }
+
     function setOpen(next, persist) {
       state.open = !!next;
       panel.hidden = !state.open;
+      publishDock();
       launcher.setAttribute('aria-expanded', String(state.open));
       if (!state.open) { menu.hidden = true; moreBtn.setAttribute('aria-expanded', 'false'); }
       if (persist !== false) lsSet(LS_OPEN, state.open ? '1' : '0');
@@ -634,6 +646,8 @@
             + '<span class="pt-trail-dot-wrap" aria-hidden="true"><span class="pt-trail-dot"></span></span>'
             + '<span class="pt-trail-label">' + label + '</span><span class="pt-trail-dur">' + esc(dur) + '</span></div>';
         }).join('');
+      // 待命（本进程里这个会话还没有回合）时脚标没有意义，整行收起
+      root.querySelector('.pt-progress-foot').hidden = !t || t.status === 'idle';
       root.querySelector('[data-foot="tools"]').textContent = '工具调用 ' + (t ? t.toolCalls || 0 : 0);
       root.querySelector('[data-foot="elapsed"]').textContent = t && t.startedAt ? '用时 ' + clock(liveElapsed(t)) : '';
     }
@@ -714,7 +728,10 @@
       var headers = { Accept: 'application/json' };
       var tok = window.__SOUL_TOKEN;
       if (typeof tok === 'string' && tok) headers['X-Soul-Token'] = tok;
-      fetch(url, { headers: headers, cache: 'no-store' })
+      // ★ 内核卡住时请求可能一直不回：10 秒掐断，按失败走 5 秒后重试 —— 否则 inflight 永远是 true，轮询就停了
+      var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      var killer = ctrl ? setTimeout(function () { ctrl.abort(); }, 10000) : 0;
+      fetch(url, { headers: headers, cache: 'no-store', signal: ctrl ? ctrl.signal : undefined })
         .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
         .then(function (d) {
           state.data = d;
@@ -729,7 +746,7 @@
           render();
           schedule(5000);
         })
-        .then(function () { state.inflight = false; });
+        .then(function () { clearTimeout(killer); state.inflight = false; });
     }
     document.addEventListener('visibilitychange', function () {
       syncOrbPause();
