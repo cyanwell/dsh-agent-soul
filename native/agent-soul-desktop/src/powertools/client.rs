@@ -61,6 +61,17 @@ fn clip(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// 按 UTF-16 码元截断（与内核 `v.length` 同口径），不切开代理对。
+pub fn clip_utf16(s: &str, max_units: usize) -> String {
+    let mut used = 0;
+    s.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= max_units
+        })
+        .collect()
+}
+
 /// 请求事件页的查询参数。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventsQuery {
@@ -68,15 +79,26 @@ pub struct EventsQuery {
     pub model: String,
     pub status: String,
     pub source: String,
+    /// 附加参数：只看某个会话（精确匹配）
+    pub session_id: String,
+    /// 附加参数：只看缓存骤降（下发 `cacheDrop=1`）
+    pub cache_drop: bool,
     pub limit: u32,
     pub before: Option<String>,
 }
 
 impl EventsQuery {
-    /// 生成 `?q=..&model=..`：空值与 `all` 不下发，`limit` 缺省 50。
+    /// 内核 `limit` 只收 1–200，超出直接 400（docs 3 节）。
+    pub const MAX_LIMIT: u32 = 200;
+
+    /// `q` 的上限（内核按 JS 字符串长度即 UTF-16 码元计，超出或含控制字符直接 400）。
+    pub const MAX_Q_UTF16: usize = 200;
+
+    /// 生成 `?q=..&model=..`：空值与 `all` 不下发，`limit` 夹在 1–200。
     pub fn to_query_string(&self) -> String {
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
-        let q = self.q.trim();
+        let q = clip_utf16(&self.q.replace(char::is_control, " "), Self::MAX_Q_UTF16);
+        let q = q.trim();
         if !q.is_empty() {
             ser.append_pair("q", q);
         }
@@ -89,7 +111,14 @@ impl EventsQuery {
                 ser.append_pair(k, v);
             }
         }
-        ser.append_pair("limit", &self.limit.max(1).min(500).to_string());
+        let sid = self.session_id.trim();
+        if !sid.is_empty() {
+            ser.append_pair("sessionId", sid);
+        }
+        if self.cache_drop {
+            ser.append_pair("cacheDrop", "1");
+        }
+        ser.append_pair("limit", &self.limit.clamp(1, Self::MAX_LIMIT).to_string());
         if let Some(b) = self.before.as_deref().filter(|b| !b.trim().is_empty()) {
             ser.append_pair("before", b.trim());
         }
@@ -180,6 +209,11 @@ impl PtClient {
                 *g = Some(ctx.clone());
             }
         }
+    }
+
+    /// 内核地址（启动时已由 `config::validate_target_url` 校验为本机回环）。
+    pub fn base_url(&self) -> &str {
+        &self.cfg.base_url
     }
 
     pub fn try_recv(&self) -> Option<PtEvent> {
@@ -415,16 +449,20 @@ impl PollScheduler {
         self.sent_at = now;
     }
 
-    pub fn on_success(&mut self, now: f64, fast: bool) {
+    /// 成功后按给定间隔（秒）排下一次：间隔来自 [`LiveResponse::poll_interval_secs`]
+    /// （内核 `polling` 优先，缺省回合中 [`Self::FAST_SECS`]、空闲 [`Self::IDLE_SECS`]），这里再夹一次 0.5–60 秒。
+    ///
+    /// [`LiveResponse::poll_interval_secs`]: super::models::LiveResponse::poll_interval_secs
+    pub fn on_success_after(&mut self, now: f64, interval_secs: f64) {
         self.in_flight = false;
         self.failures = 0;
         self.unsupported = false;
-        self.next_at = now
-            + if fast {
-                Self::FAST_SECS
-            } else {
-                Self::IDLE_SECS
-            };
+        let interval = if interval_secs.is_finite() {
+            interval_secs.clamp(0.5, 60.0)
+        } else {
+            Self::IDLE_SECS
+        };
+        self.next_at = now + interval;
     }
 
     pub fn on_failure(&mut self, now: f64, err: &FetchError) {

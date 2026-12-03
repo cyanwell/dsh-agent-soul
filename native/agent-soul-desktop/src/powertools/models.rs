@@ -69,6 +69,20 @@ pub mod lenient {
         })
     }
 
+    /// 可选布尔：缺失、`null` 或认不出的值为 `None`（区分「内核没说」和「明确为假」）。
+    pub fn opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+        Ok(match Value::deserialize(d)? {
+            Value::Bool(b) => Some(b),
+            Value::Number(n) => n.as_f64().map(|x| x != 0.0),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
     /// 数值数组：非数字元素按 0 处理，保持下标（sparkline 的时间桶位置）不错位。
     pub fn vec_f64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
         Ok(match Value::deserialize(d)? {
@@ -175,9 +189,27 @@ pub struct KpiItem {
     pub delta_pct: Option<f64>,
     #[serde(deserialize_with = "lenient::vec_f64")]
     pub series: Vec<f64>,
-    /// 仅 `cost`：没有定价的请求数
+    /// 仅 `cost`：有用量但没有定价的请求数
     #[serde(deserialize_with = "lenient::opt_u64")]
     pub unpriced: Option<u64>,
+    /// 附加（docs/powertools-api.md 2 节）仅 `cost`：已定价的请求数
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub priced: Option<u64>,
+    /// 附加，仅 `cost`：已定价请求的单次均价
+    #[serde(deserialize_with = "lenient::opt_f64")]
+    pub avg_usd: Option<f64>,
+    /// 附加，仅 `requests`：区间内全部模型的成功 / 错误数（健康轨只含前 8 个模型，不能拿来累加）
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub ok: Option<u64>,
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub error: Option<u64>,
+    /// 附加，仅 `tokens`：输入（含缓存）/ 输出 / 缓存读取，供卡片明细「34.96M 输入 / 169.61K 输出」
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub input: Option<u64>,
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub output: Option<u64>,
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub cache_read: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -343,6 +375,26 @@ impl PricingTable {
     pub fn is_discount(&self) -> bool {
         self.mode.trim().eq_ignore_ascii_case("discount")
     }
+
+    /// 整表保存的 POST 请求体。
+    ///
+    /// ★ 内核只认 `currency` / `mode` / `models` / `notes` 四个顶层字段，多一个就 400（docs 4 节）；
+    ///   GET 回来的 `source`、`updatedAt`、`seenModels` 一律不回传。
+    /// ★ `notes` 不回传：GET 视图里混有内核追加的系统提示（空表引导），回传会把它当用户备注落盘；
+    ///   省略时内核保留原备注。
+    /// ★ 行内的未知字段（`discountUntil`、`url` 等）原样保留：`models` 是整表替换，丢了就被抹掉。
+    pub fn to_post_body(&self) -> Value {
+        let mut body = Map::new();
+        let mode = self.mode.trim().to_ascii_lowercase();
+        if mode == "standard" || mode == "discount" {
+            body.insert("mode".to_string(), Value::String(mode));
+        }
+        body.insert(
+            "models".to_string(),
+            serde_json::to_value(&self.models).unwrap_or_else(|_| Value::Array(Vec::new())),
+        );
+        Value::Object(body)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -449,11 +501,50 @@ pub struct LiveResponse {
     pub background: Vec<BackgroundItem>,
     #[serde(deserialize_with = "lenient::vec_of")]
     pub quotas: Vec<QuotaItem>,
+    /// 附加：回合是否在进行（内核以它决定 1 秒 / 5 秒轮询）；旧内核没有这个字段时为 `None`
+    #[serde(deserialize_with = "lenient::opt_bool")]
+    pub active: Option<bool>,
+    /// 附加：内核建议的轮询间隔
+    #[serde(deserialize_with = "lenient::opt_of")]
+    pub polling: Option<LivePolling>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LivePolling {
+    #[serde(deserialize_with = "lenient::opt_f64")]
+    pub active_ms: Option<f64>,
+    #[serde(deserialize_with = "lenient::opt_f64")]
+    pub idle_ms: Option<f64>,
 }
 
 impl LiveResponse {
+    /// 下次轮询的间隔（秒）：优先用内核给的 `polling`，夹在 0.5–60 秒之间，防止异常值刷屏或停摆。
+    pub fn poll_interval_secs(&self, fast: bool) -> f64 {
+        use super::client::PollScheduler;
+        let fallback = if fast {
+            PollScheduler::FAST_SECS
+        } else {
+            PollScheduler::IDLE_SECS
+        };
+        let hint = match &self.polling {
+            Some(p) if fast => p.active_ms,
+            Some(p) => p.idle_ms,
+            None => None,
+        };
+        hint.filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| (ms / 1000.0).clamp(0.5, 60.0))
+            .unwrap_or(fallback)
+    }
+
     /// 回合是否仍在进行（决定 1 秒快轮询还是 5 秒慢轮询）。
+    ///
+    /// ★ 内核给了 `active` 就以它为准：等待用户回答（`breathing` / `waiting`）时回合已经结束，
+    ///   `active` 为 false，按空闲频率轮询即可，不必在用户离开座位的几个小时里每秒问一次。
     pub fn turn_active(&self) -> bool {
+        if let Some(a) = self.active {
+            return a;
+        }
         let task_running = self
             .task
             .as_ref()
@@ -489,6 +580,47 @@ pub struct LiveTask {
     pub elapsed_ms: Option<f64>,
     #[serde(deserialize_with = "lenient::opt_u64")]
     pub steps: Option<u64>,
+    /// 附加：标题行文案，如「正在执行：read_file」「子代理协作中（2 个）」
+    #[serde(deserialize_with = "lenient::opt_string")]
+    pub headline: Option<String>,
+    /// 附加：报错摘要或待回答的问题
+    #[serde(deserialize_with = "lenient::opt_string")]
+    pub detail: Option<String>,
+    /// 附加：本回合的工具调用次数（时间线最多 50 条，不能拿来数）
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub tool_calls: Option<u64>,
+    /// 附加：待办进度（`todo` 工具），没有待办为 `None`
+    #[serde(deserialize_with = "lenient::opt_of")]
+    pub progress: Option<TaskProgress>,
+}
+
+/// `task.progress`：待办完成度，侧栏据此画 20 格点阵进度条。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TaskProgress {
+    #[serde(deserialize_with = "lenient::u64_or_zero")]
+    pub done: u64,
+    #[serde(deserialize_with = "lenient::u64_or_zero")]
+    pub total: u64,
+    #[serde(deserialize_with = "lenient::opt_f64")]
+    pub pct: Option<f64>,
+    #[serde(deserialize_with = "lenient::opt_string")]
+    pub current: Option<String>,
+}
+
+impl TaskProgress {
+    /// 完成比例 0..=1：优先 `pct`，否则 `done / total`；没有待办时为 `None`。
+    pub fn ratio(&self) -> Option<f64> {
+        if self.total == 0 {
+            return None;
+        }
+        let r = self
+            .pct
+            .filter(|p| p.is_finite())
+            .map(super::format::normalize_ratio)
+            .unwrap_or(self.done as f64 / self.total as f64);
+        Some(r.clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -543,8 +675,20 @@ pub struct BackgroundItem {
 pub struct QuotaItem {
     #[serde(deserialize_with = "lenient::string")]
     pub key: String,
+    /// 附加：侧栏按它分组成行（如「花费」一行并排 5h / 周两颗胶囊）；缺失时按 `label` 分组
+    #[serde(deserialize_with = "lenient::string")]
+    pub group: String,
     #[serde(deserialize_with = "lenient::string")]
     pub label: String,
+    /// 附加：胶囊右侧的文字（花费类 `pct` 为 null，只能靠它显示 `$1.23`）
+    #[serde(deserialize_with = "lenient::opt_string")]
+    pub display: Option<String>,
+    /// 附加：花费类窗口内未定价的请求数
+    #[serde(deserialize_with = "lenient::opt_u64")]
+    pub unpriced: Option<u64>,
+    /// 附加：上下文占用对应的模型
+    #[serde(deserialize_with = "lenient::opt_string")]
+    pub model: Option<String>,
     #[serde(deserialize_with = "lenient::string")]
     pub window: String,
     #[serde(deserialize_with = "lenient::opt_f64")]
