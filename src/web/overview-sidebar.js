@@ -7,7 +7,7 @@
      <script src="/overview-sidebar.js" data-autostart defer></script>
    或手动：window.AgentSoulOverview.mount({ sessionId: () => '...', defaultOpen: false })
 
-   ★ 数据：GET /api/powertools/live（回合进行中每秒一次，空闲时每 5 秒一次；页面隐藏时暂停）。
+   ★ 数据：GET /api/powertools/live（面板展开、回合进行中每秒一次，其余 5 秒一次；页面隐藏时暂停）。
    ★ 128 粒子 3D 状态球：10 种状态，指数阻尼 k = 1 − e^(−dt·6.2)；终态收敛后退出 rAF，
      面板收起或页面隐藏时也停帧 —— 不在后台空转 CPU。
    ★ 入口：右下角常驻「概览」按钮；面板可折叠、可固定（📌，记在 localStorage）。
@@ -347,10 +347,11 @@
     gear: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>'
   };
 
+  // ★ 导航行文案两端统一（原生端侧栏同四行）：仪表盘 → 概览页签；请求事件 / 价格 → 对应页签；设置 → /settings
   var NAV = [
-    { tab: 'overview', label: 'Powertools 仪表盘', icon: 'dash' },
+    { tab: 'overview', label: '仪表盘', icon: 'dash', title: '打开 Powertools 仪表盘' },
     { tab: 'requests', label: '请求事件', icon: 'list' },
-    { tab: 'pricing', label: '价格表', icon: 'price' },
+    { tab: 'pricing', label: '价格', icon: 'price' },
     { href: '/settings', label: '设置', icon: 'gear', chev: true }
   ];
 
@@ -381,7 +382,7 @@
       + '<div class="ov-scroll">'
       + '<nav class="ov-nav" aria-label="概览快捷导航">' + NAV.map(function (n) {
         var href = n.href || ('/powertools#' + n.tab);
-        return '<a class="ov-nav-row" href="' + href + '"' + (n.tab ? ' data-tab="' + n.tab + '"' : '') + '>'
+        return '<a class="ov-nav-row" href="' + href + '"' + (n.tab ? ' data-tab="' + n.tab + '"' : '') + (n.title ? ' title="' + n.title + '"' : '') + '>'
           + '<span class="ov-nav-icon">' + ICON[n.icon] + '</span><span class="ov-nav-label">' + n.label + '</span>'
           + (n.chev ? '<svg class="ov-nav-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"></polyline></svg>' : '')
           + '</a>';
@@ -452,6 +453,7 @@
       data: null,
       receivedAt: 0,
       timer: 0,
+      tick: 0,
       inflight: false,
       failures: 0,
       lastFocus: null
@@ -478,7 +480,11 @@
       if (!state.open) { menu.hidden = true; moreBtn.setAttribute('aria-expanded', 'false'); }
       if (persist !== false) lsSet(LS_OPEN, state.open ? '1' : '0');
       syncOrbPause();
-      if (state.open) render();
+      if (state.open) {
+        render();
+        // 收起时是 5 秒一轮：展开的那一刻手里的数据可能是几秒前的，回合进行中就立刻补一轮
+        if (state.data && state.data.active && Date.now() - state.receivedAt > 1000) poll();
+      } else tickLauncher();
     }
 
     function setPinned(v) {
@@ -699,11 +705,20 @@
       }).join('');
     }
 
+    // 面板收起、回合进行中：入口按钮上的用时每秒本地走一跳（只改文字，不发请求）
+    function tickLauncher() {
+      clearTimeout(state.tick);
+      state.tick = 0;
+      if (state.open || document.visibilityState === 'hidden' || !state.data || !state.data.active) return;
+      state.tick = setTimeout(function () { renderLauncher(state.data); tickLauncher(); }, 1000);
+    }
+
     function render() {
       var d = state.data;
       renderLauncher(d);
       if (!state.open) {
         if (d) orb.setMode(d.orb.mode);
+        tickLauncher();
         return;
       }
       renderProgress(d);
@@ -715,7 +730,13 @@
       off.textContent = state.failures >= 2 ? '暂时连不上内核，显示的是上一次的数据。' : '';
     }
 
-    // —— 轮询：回合进行中 1 秒，空闲 5 秒；页面隐藏时暂停 ——
+    // —— 轮询：面板展开时回合进行中 1 秒、空闲 5 秒；面板收起（只剩入口按钮）一律 5 秒，
+    //    与原生端细栏模式同频；页面隐藏时暂停 ——
+    function nextDelay(d) {
+      var p = (d && d.polling) || {};
+      var idle = p.idleMs || 5000;
+      return state.open && d && d.active ? (p.activeMs || 1000) : idle;
+    }
     function schedule(ms) {
       clearTimeout(state.timer);
       if (document.visibilityState === 'hidden') return;
@@ -739,8 +760,7 @@
           state.receivedAt = Date.now();
           state.failures = 0;
           render();
-          var p = d.polling || {};
-          schedule(d.active ? (p.activeMs || 1000) : (p.idleMs || 5000));
+          schedule(nextDelay(d));
         })
         .catch(function () {
           state.failures++;
@@ -751,7 +771,7 @@
     }
     document.addEventListener('visibilitychange', function () {
       syncOrbPause();
-      if (document.visibilityState === 'hidden') clearTimeout(state.timer);
+      if (document.visibilityState === 'hidden') { clearTimeout(state.timer); clearTimeout(state.tick); state.tick = 0; }
       else poll();
     });
     // 主题切换（shell.js 改 html[data-theme]）→ 粒子换色

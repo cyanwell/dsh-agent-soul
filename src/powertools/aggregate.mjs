@@ -7,6 +7,7 @@
 //   · heatmap：固定 371 格（53 周 × 7 天），最后一格是今天（本地时区），与 range 无关。
 //     level 0 = 当天没有请求；1–4 = ceil(请求数 / 最大值 × 4)，对应设计稿的四档主色。
 //   · health：每个模型 32 个时间桶，覆盖所选 range；最多给请求数前 8 的模型。
+//     桶的 state 按错误占比分档（见 bucketState）：ok / mixed（< 50%）/ error（≥ 50%）/ empty。
 //   · 花费按**当前**价格表与口径现算；没定价的模型不进花费，计数放在 unpriced。
 //   · 发出前就失败的调用（preflight：没配 key 等）不算请求、不进成功率和健康轨，单独给 preflight 计数。
 
@@ -95,11 +96,21 @@ function localDateAt(now, daysAgo) {
 
 function mmdd(dateKey) { return dateKey.slice(5, 7) + '/' + dateKey.slice(8, 10); }
 
-function bucketState(b) {
-  if (b.error > 0 && b.ok > 0) return 'mixed';
-  if (b.error > 0) return 'error';
-  if (b.ok > 0) return 'ok';
-  return 'empty';
+/** 健康轨分档：桶内错误占比达到这个值记 error，低于它记 mixed（两端约定，原生端按同一档渲染）。 */
+export const HEALTH_ERROR_SHARE = 0.5;
+
+/**
+ * 健康轨单桶的 state：
+ *   没有成功也没有错误 → empty（中止不算成败，只有中止的桶也是 empty，桶上的 aborted 计数照给）；
+ *   没有错误 → ok；错误 ÷（成功 + 错误）≥ 0.5 → error；低于 0.5 → mixed。
+ * ★ 以前「有错就红」：一个桶里 30 次成功、1 次 429 也画成红格，看不出是偶发还是真挂了。
+ */
+export function bucketState(b) {
+  const ok = (b && b.ok) || 0;
+  const error = (b && b.error) || 0;
+  if (ok + error === 0) return 'empty';
+  if (error === 0) return 'ok';
+  return error / (ok + error) >= HEALTH_ERROR_SHARE ? 'error' : 'mixed';
 }
 
 /**

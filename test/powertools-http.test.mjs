@@ -11,7 +11,7 @@ import { SessionStore } from '../src/session/store.mjs';
 import { ToolRegistry } from '../src/tools/registry.mjs';
 import { LlmClient } from '../src/llm/client.mjs';
 import { AgentLoop } from '../src/agent/loop.mjs';
-import { resetPowertools } from '../src/powertools/index.mjs';
+import { resetPowertools, getPowertools } from '../src/powertools/index.mjs';
 import { getRequestStore, recordRequest } from '../src/powertools/telemetry.mjs';
 
 function request(port, method, p, { headers = {}, body = null } = {}) {
@@ -53,7 +53,7 @@ test.before(async () => {
   const srv = createServer({ store, loop, tools, config, llm });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const token = fs.readFileSync(path.join(dir, 'token.txt'), 'utf8').trim();
-  ctx = { dir, srv, port: srv.address().port, token };
+  ctx = { dir, srv, port: srv.address().port, token, store };
 });
 
 test.after(async () => {
@@ -93,6 +93,29 @@ test('共享样式与侧栏组件可取', async () => {
   assert.equal(scss.status, 200);
   const miss = await request(ctx.port, 'GET', '/overview-sidebar.map');
   assert.notEqual(miss.status, 200);
+});
+
+test('两端约定落到网页端：侧栏导航四行文案与去向、健康轨 mixed 用 warning 色', async () => {
+  // ★ 原生端侧栏按同一份文案实现（R2 约定第 3 条），这里守住网页端不走样
+  const js = (await request(ctx.port, 'GET', '/overview-sidebar.js')).text;
+  const nav = /var NAV = \[([\s\S]*?)\];/.exec(js);
+  assert.ok(nav, '侧栏组件里应有 NAV 表');
+  const rows = [...nav[1].matchAll(/\{([^}]*)\}/g)].map((m) => ({
+    label: (/label: '([^']+)'/.exec(m[1]) || [])[1],
+    tab: (/tab: '([^']+)'/.exec(m[1]) || [])[1] || null,
+    href: (/href: '([^']+)'/.exec(m[1]) || [])[1] || null,
+  }));
+  assert.deepEqual(rows.map((r) => r.label), ['仪表盘', '请求事件', '价格', '设置']);
+  assert.deepEqual(rows.map((r) => r.tab || r.href), ['overview', 'requests', 'pricing', '/settings']);
+  // 仪表盘页里真有这三个页签
+  const page = (await request(ctx.port, 'GET', '/powertools')).text;
+  for (const tab of ['overview', 'requests', 'pricing']) assert.match(page, new RegExp('data-tab="' + tab + '"'));
+  // 健康轨：mixed = warning 色、透明度与成功格相同；error = error 色
+  const rule = (state) => (new RegExp('\\.pt-health-cell\\[data-state="' + state + '"\\]\\s*\\{([^}]*)\\}').exec(page) || [])[1] || '';
+  assert.match(rule('mixed'), /background:\s*var\(--warning\)/);
+  assert.match(rule('error'), /background:\s*var\(--error\)/);
+  const opacity = (s) => (/opacity:\s*([\d.]+)/.exec(s) || [])[1];
+  assert.equal(opacity(rule('mixed')), opacity(rule('ok')), 'mixed 透明度与成功格相同');
 });
 
 test('鉴权：GET 只读不设卡，POST 价格表要 token；方法不对 405', async () => {
@@ -208,6 +231,37 @@ test('接口形状：overview 默认 7d / 371 格；events 按价格表算 costU
   assert.ok(Array.isArray(live.json.quotas) && live.json.quotas.some((q) => q.key === 'context'));
   const liveSid = await request(ctx.port, 'GET', '/api/powertools/live?sessionId=s-http');
   assert.equal(liveSid.json.sessionId, 's-http');
+});
+
+test('live：不带 token 只给状态不给内容（标题、工具参数、提问都清空）；带 token 拿完整数据', async () => {
+  const SECRET_TITLE = '帮我看看 TITLE-MARKER-3b9e 这个文件';
+  const SECRET_PATH = 'private/PATH-MARKER-77aa.txt';
+  // 先让路由把单例装起来（同一个 loop / 会话存储），再在它上面开一个进行中的回合
+  await request(ctx.port, 'GET', '/api/powertools/live', { headers: { 'X-Soul-Token': ctx.token } });
+  ctx.store.create(ctx.dir, null, { id: 's-redact' });
+  ctx.store.append('s-redact', 'user', { text: SECRET_TITLE });
+  const pt = getPowertools();
+  const turn = pt.live.begin('s-redact');
+  turn.event({ kind: 'tool', name: 'read_file', callId: 'c1', args: { path: SECRET_PATH } });
+
+  const anon = await request(ctx.port, 'GET', '/api/powertools/live?sessionId=s-redact');
+  assert.equal(anon.status, 200, '读照旧不设卡');
+  assert.equal(anon.json.redacted, true);
+  assert.equal(anon.json.orb.mode, 'searching', '状态照给（read_file 是检索类工具）');
+  assert.equal(anon.json.active, true);
+  assert.equal(anon.json.timeline.length, 1);
+  assert.equal(anon.json.timeline[0].name, 'read_file');
+  assert.equal(anon.json.task.title, '');
+  assert.ok(!anon.text.includes('TITLE-MARKER-3b9e') && !anon.text.includes('PATH-MARKER-77aa'), '不带 token 的响应里不能有会话内容');
+
+  const bad = await request(ctx.port, 'GET', '/api/powertools/live?sessionId=s-redact', { headers: { 'X-Soul-Token': 'wrong' } });
+  assert.equal(bad.json.redacted, true, '错 token 等同没带');
+
+  const full = await request(ctx.port, 'GET', '/api/powertools/live?sessionId=s-redact', { headers: { 'X-Soul-Token': ctx.token } });
+  assert.equal(full.json.redacted, undefined);
+  assert.match(full.json.task.title, /TITLE-MARKER-3b9e/);
+  assert.equal(full.json.timeline[0].detail, SECRET_PATH);
+  turn.end({ steps: 1 }, null);
 });
 
 test('Host 白名单照旧：外来 Host 被拒', async () => {

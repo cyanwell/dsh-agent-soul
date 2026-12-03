@@ -214,6 +214,8 @@
     .pt-empty .pt-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
     .pt-inline-empty { padding: 4px 16px 16px; }
     .pt-error-note { color: var(--pt-error-text); }
+    .pt-empty[data-tone="error"] { border-color: color-mix(in srgb, var(--error) 35%, var(--border)); }
+    .pt-empty[data-tone="error"] .pt-empty-icon { color: var(--pt-error-text); background: color-mix(in srgb, var(--error) 12%, var(--card)); }
 
     /* —— KPI 卡 —— */
     .pt-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
@@ -266,7 +268,9 @@
     .pt-health-rail { display: grid; grid-template-columns: repeat(32, 1fr); gap: 3px; }
     .pt-health-cell { height: 16px; border-radius: 3px; background: var(--secondary); }
     .pt-health-cell[data-state="ok"] { background: var(--success); opacity: 0.75; }
-    .pt-health-cell[data-state="error"], .pt-health-cell[data-state="mixed"] { background: var(--error); opacity: 1; }
+    /* 分档：错误占比 < 50% 是 mixed（warning 色，透明度同成功格），≥ 50% 才是 error */
+    .pt-health-cell[data-state="mixed"] { background: var(--warning); opacity: 0.75; }
+    .pt-health-cell[data-state="error"] { background: var(--error); opacity: 1; }
     .pt-health-cell[data-state="recorded"] { background: var(--pt-recorded); opacity: 1; }
     .pt-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -308,6 +312,7 @@
     .pt-mini-tag { display: inline-flex; align-items: center; height: 16px; padding: 0 5px; margin-left: 5px; border-radius: 4px; border: 1px solid var(--border); font-size: 10.5px; color: var(--muted-foreground); vertical-align: 1px; white-space: nowrap; }
     .pt-mini-tag[data-kind="source"] { border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent); }
     .pt-err-line { font-size: 11.5px; color: var(--pt-error-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+    .pt-err-line[data-muted] { color: var(--muted-foreground); }
     .pt-speed { color: var(--foreground); }
     .pt-cache-hit[data-tone="high"] { color: var(--pt-success-text); font-weight: 500; }
     .pt-cache-hit[data-tone="low"] { color: var(--warning); }
@@ -814,6 +819,8 @@
       $('heatAxis').innerHTML = ov.heatmap.axis.map((a) => '<span>' + esc(a.label) + '</span>').join('');
     }
 
+    // 健康轨分档（内核 aggregate.mjs 的 bucketState）：mixed = 错误占比 < 50%，error = ≥ 50%
+    const HEALTH_LABEL = { mixed: '偶有错误', error: '错误居多' };
     function renderHealth(ov) {
       $('healthTotal').textContent = ov.healthOkRatio == null ? '暂无请求' : (ov.healthOkRatio * 100).toFixed(ov.healthOkRatio === 1 ? 0 : 1) + '% 成功';
       if (!ov.health.length) {
@@ -823,8 +830,10 @@
       $('healthRows').innerHTML = ov.health.map((m) => {
         const cells = m.buckets.map((b) => {
           const state = b.state === 'empty' && b.aborted > 0 ? 'recorded' : b.state;
+          const judged = b.ok + b.error;
+          const errShare = b.error && judged ? '（' + HEALTH_LABEL[b.state] + '，错误率 ' + Math.round((b.error / judged) * 100) + '%）' : '';
           const tipText = hm(b.start) + ' – ' + hm(b.end) + '\n'
-            + (b.ok + b.error + b.aborted ? b.ok + ' 成功 · ' + b.error + ' 错误' + (b.aborted ? ' · ' + b.aborted + ' 中止' : '') : '无请求');
+            + (b.ok + b.error + b.aborted ? b.ok + ' 成功 · ' + b.error + ' 错误' + (b.aborted ? ' · ' + b.aborted + ' 中止' : '') + errShare : '无请求');
           return '<span class="pt-health-cell" data-state="' + state + '" data-tip="' + esc(tipText) + '"></span>';
         }).join('');
         const rate = m.okRatio == null ? '—' : (m.okRatio * 100).toFixed(m.okRatio === 1 ? 0 : 1) + '%';
@@ -912,11 +921,19 @@
       renderDistribution(ov);
     }
 
+    // 读失败（内核没起、重启中、超时）：头一次就失败时整页是空壳，给一张说明卡；之前读到过就保留旧数据，只在顶部提示
+    function errorCard(title, err) {
+      return '<div class="pt-empty" data-tone="error" role="alert"><span class="pt-empty-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="12" y1="8" x2="12" y2="12.5"></line><line x1="12" y1="16" x2="12" y2="16"></line></svg></span>'
+        + '<div><h3>' + esc(title) + '</h3><p class="pt-muted">' + esc(err || '未知错误') + '。内核可能没在运行或正在重启，稍后会自动重试，也可以点右上角刷新。</p></div></div>';
+    }
+
     async function loadOverview() {
       const range = $('rangeSel').value;
       const r = await apiGet('/api/powertools/overview?range=' + encodeURIComponent(range));
-      if (r && r.ok === false) {
-        $('rangeNote').innerHTML = '<span class="pt-error-note">读取失败：' + esc(r.error || '未知错误') + '</span>';
+      if (!r || r.ok === false || !Array.isArray(r.kpis)) {
+        const err = (r && r.error) || '返回的数据不完整';
+        $('rangeNote').innerHTML = '<span class="pt-error-note">读取失败：' + esc(err) + '</span>';
+        if (!overview) $('ovNotice').innerHTML = errorCard('读不到概览数据', err);
         return;
       }
       renderOverview(r);
@@ -963,7 +980,8 @@
       const cost = x.costUsd;
       return '<tr class="' + (x.cacheDrop ? 'pt-cache-drop-row' : '') + '" title="' + esc(title) + '">'
         + '<td class="pt-date">' + esc(dt(x.ts)) + '</td>'
-        + '<td><div class="pt-model-cell">' + esc(x.model || '未知模型') + think + src + pre + '</div>' + (x.error ? '<div class="pt-err-line">' + esc(x.error) + '</div>' : '') + '</td>'
+        // 中止是用户 / 换气主动掐断，不是故障：摘要用弱化色，红字只留给错误
+        + '<td><div class="pt-model-cell">' + esc(x.model || '未知模型') + think + src + pre + '</div>' + (x.error ? '<div class="pt-err-line"' + (x.status === 'error' ? '' : ' data-muted') + '>' + esc(x.error) + '</div>' : '') + '</td>'
         + '<td><span class="pt-status" data-state="' + state + '"><span class="pt-status-dot"></span>' + STATUS_LABEL[x.status] + '</span></td>'
         + '<td class="numeric"><span class="pt-speed">' + speed + '</span><div class="pt-muted">' + lat + '</div></td>'
         + '<td class="numeric">' + compact(x.inputTokens) + '</td>'
@@ -1198,11 +1216,18 @@
       price.viewMode = mode;
       setModeButtons(mode);
       if (price.editing) { renderPricing(); return; }
+      let failed = null;
       if (price.table && price.table.mode !== mode) {
         const r = await apiPost('/api/powertools/pricing', { mode });
-        if (r && r.ok !== false) price.table = r;
+        if (r && r.ok !== false && Array.isArray(r.models)) price.table = r;
+        else {
+          // ★ 没存上（只读模式 403、令牌失效 401、内核没响应）：按钮退回内核里实际生效的口径，不假装切过去了
+          failed = (r && r.error) || '未知错误';
+          price.viewMode = price.table.mode || 'standard';
+        }
       }
       renderPricing();
+      if (failed) $('priceNotes').insertAdjacentHTML('afterbegin', '<div class="pt-error-note">口径没切换成功：' + esc(failed) + '</div>');
     }));
     $('priceReloadBtn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -1216,8 +1241,15 @@
     async function loadPricing(force = false) {
       if (price.editing && !force) return;
       const r = await apiGet('/api/powertools/pricing');
-      if (r && r.ok === false) {
-        $('priceNotes').innerHTML = '<span class="pt-error-note">读取失败：' + esc(r.error || '未知错误') + '</span>';
+      if (!r || r.ok === false || !Array.isArray(r.models)) {
+        const err = (r && r.error) || '返回的数据不完整';
+        if (price.table) $('priceNotes').innerHTML = '<span class="pt-error-note">读取失败：' + esc(err) + '</span>';
+        else {
+          // 还没读到过表：别留一个只有表头的空表格
+          $('priceCard').hidden = true;
+          $('priceNotes').innerHTML = '';
+          $('priceSeen').innerHTML = errorCard('读不到价格表', err);
+        }
         return;
       }
       price.table = r;

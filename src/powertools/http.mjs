@@ -8,7 +8,8 @@
 //   GET  /api/powertools/events       请求事件（?q&model&status&source&sessionId&cacheDrop&limit&before）
 //   GET  /api/powertools/pricing      价格表
 //   POST /api/powertools/pricing      保存价格表（整张或部分，如 { "mode": "discount" }）
-//   GET  /api/powertools/live         概览侧栏实时状态（?sessionId=，省略 = 最近活跃的 Harness 会话）
+//   GET  /api/powertools/live         概览侧栏实时状态（?sessionId=，省略 = 最近活跃的 Harness 会话；
+//                                     不带 token 时只给状态，标题 / 提问 / 工具参数等内容字段清空）
 //
 // ★ 所有 GET 都不写盘（价格表没有文件时返回默认空表，不顺手创建）。
 
@@ -132,7 +133,8 @@ function serveFile(req, res, file, type, transform) {
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
  * @param {URL} url
- * @param {object} deps  { config, llm, loop, harnessRuntime, store, injectHtml, powertools?, webDir? }
+ * @param {object} deps  { config, llm, loop, harnessRuntime, store, injectHtml, tokenOk?, powertools?, webDir? }
+ *   tokenOk() —— 这次请求是否带了正确的 token（server.mjs 给）；不给按「没带」处理，live 只出状态不出内容
  * @returns {Promise<boolean>} 命中并处理了返回 true
  */
 export async function handlePowertoolsHttp(req, res, url, deps = {}) {
@@ -195,13 +197,41 @@ export async function handlePowertoolsHttp(req, res, url, deps = {}) {
       if (!isRead) return bad(req, res, '只支持 GET', null, 405);
       const r = textParam(sp, 'sessionId', 200);
       if (r.error) return bad(req, res, r.error, 'sessionId');
-      return sendJson(req, res, 200, pt.live.snapshot(r.value || null));
+      const snap = pt.live.snapshot(r.value || null);
+      // ★ 读照旧不设卡，但没带 token 的只给状态、不给内容（见 redactLive）。两端客户端都带 token，拿到的是完整数据。
+      const authed = typeof deps.tokenOk === 'function' ? Boolean(deps.tokenOk()) : false;
+      return sendJson(req, res, 200, authed ? snap : redactLive(snap));
     }
 
     return bad(req, res, '未知 Powertools 路由：' + p, null, 404);
   } catch (e) {
     return sendJson(req, res, 500, { ok: false, error: String((e && e.message) || e).slice(0, 200) });
   }
+}
+
+/**
+ * 没带 token 的 live 读：形状不变，带内容的字段清空 ——
+ *   回合标题（用户消息的头 60 字）、报错摘要 / 待回答的问题、待办正文、工具参数（路径 / 命令）、
+ *   子代理任务和后台命令。会话内容在内核里本来就要 token（GET /api/session/* 设卡），这里不能开个侧门。
+ *   状态、阶段、计时、计数、额度照给：本机脚本不带 token 也能看「在不在忙」。
+ */
+export function redactLive(snap) {
+  if (!snap || typeof snap !== 'object') return snap;
+  const task = snap.task ? {
+    ...snap.task,
+    title: '',
+    detail: null,
+    progress: snap.task.progress ? { ...snap.task.progress, current: null } : null,
+  } : snap.task;
+  return {
+    ...snap,
+    task,
+    timeline: (snap.timeline || []).map((e) => ({ ...e, detail: '' })),
+    subagents: (snap.subagents || []).map((s) => ({ ...s, title: '子代理' })),
+    background: (snap.background || []).map((b) => ({ ...b, title: '后台任务' })),
+    questions: (snap.questions || []).map((q) => ({ ...q, question: '' })),
+    redacted: true,
+  };
 }
 
 /** 价格页「已用但未定价」的模型：最近记录里出现过、按当前价格表算不出单价的。 */

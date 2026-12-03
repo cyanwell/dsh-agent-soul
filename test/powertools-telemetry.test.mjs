@@ -230,6 +230,40 @@ test('发出前就失败（没配 key）：记 error、httpStatus=null、preflig
   } finally { restore(); }
 });
 
+test('网络层失败（连接被拒、连接中途断开）不是 preflight：请求确实尝试发出了，记普通 error、照常进健康轨', async () => {
+  const { store, restore } = freshStore();
+  try {
+    // ① 连接被拒：先占一个端口再关掉，保证那里没人监听
+    const probe = http.createServer();
+    await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+    const deadPort = probe.address().port;
+    await new Promise((r) => probe.close(r));
+    await assert.rejects(() => client('http://127.0.0.1:' + deadPort + '/v1').chat([{ role: 'user', content: PROMPT_MARK }], [], null));
+    // ② 服务商收到请求后直接断开连接（网关崩溃 / 中途掉线）
+    let hits = 0;
+    await withMockServer((req, res) => { hits++; req.socket.destroy(); }, async (base) => {
+      await assert.rejects(() => client(base).chat([{ role: 'user', content: PROMPT_MARK }], [], null));
+    });
+    assert.equal(hits, 1, '第二种情况服务商确实收到了请求');
+    const recs = store.records();
+    assert.equal(recs.length, 2);
+    for (const r of recs) {
+      assert.equal(r.status, 'error');
+      assert.equal(r.httpStatus, null);
+      assert.equal(r.preflight, false, '网络错误不能被当成「没发出去」：' + r.error);
+      assert.ok(r.error && !r.error.includes(PROMPT_MARK));
+    }
+    // 聚合：两条都算错误，进成功率与健康轨
+    const { computeOverview } = await import('../src/powertools/aggregate.mjs');
+    const ov = computeOverview({ store, pricing: null, range: '24h', now: Date.now() + 1000 });
+    assert.equal(ov.kpis[0].value, 2);
+    assert.equal(ov.kpis[0].error, 2);
+    assert.equal(ov.kpis[0].preflight, 0);
+    assert.equal(ov.health[0].buckets.reduce((n, b) => n + b.error, 0), 2);
+    assert.ok(ov.health[0].buckets.some((b) => b.state === 'error'));
+  } finally { restore(); }
+});
+
 test('包尾：报文里有，遥测记录与落盘文件里都没有；服务商回显的包尾在错误摘要里折叠', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-pt-tail-'));
   const store = createRequestStore();

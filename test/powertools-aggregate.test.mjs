@@ -7,7 +7,7 @@ import path from 'node:path';
 
 import { createRequestStore, localDateKey, isCacheDrop, CACHE_DROP, monthFileName as monthFileFor } from '../src/powertools/store.mjs';
 import { normalizeRecord } from '../src/powertools/telemetry.mjs';
-import { computeOverview, queryEvents, formatCompact, formatUsd, HEATMAP_CELLS, HEALTH_BUCKETS } from '../src/powertools/aggregate.mjs';
+import { computeOverview, queryEvents, formatCompact, formatUsd, HEATMAP_CELLS, HEALTH_BUCKETS, bucketState, HEALTH_ERROR_SHARE } from '../src/powertools/aggregate.mjs';
 import { defaultPricing } from '../src/powertools/pricing.mjs';
 
 const H = 3600 * 1000;
@@ -114,6 +114,49 @@ test('overview：KPI 环比、健康轨 32 桶与 state、分布占比', () => {
   assert.equal(ov.empty, false);
 });
 
+test('健康轨分档：按桶内错误占比给 ok / mixed / error / empty（中止不算成败，preflight 不计入）', () => {
+  // 纯判定
+  const cases = [
+    [{ ok: 0, error: 0, aborted: 0 }, 'empty'],
+    [{ ok: 0, error: 0, aborted: 3 }, 'empty'],
+    [{ ok: 5, error: 0, aborted: 0 }, 'ok'],
+    [{ ok: 5, error: 0, aborted: 2 }, 'ok'],
+    [{ ok: 9, error: 1, aborted: 0 }, 'mixed'],
+    [{ ok: 3, error: 2, aborted: 9 }, 'mixed', '中止不进分母：2 / 5 < 0.5'],
+    [{ ok: 1, error: 1, aborted: 0 }, 'error', '恰好 0.5 记 error'],
+    [{ ok: 2, error: 3, aborted: 0 }, 'error'],
+    [{ ok: 0, error: 4, aborted: 0 }, 'error'],
+  ];
+  for (const [b, want, why] of cases) assert.equal(bucketState(b), want, why || JSON.stringify(b));
+  assert.equal(HEALTH_ERROR_SHARE, 0.5);
+
+  // 经 overview 的整条链路：24h 区间一个桶 45 分钟，四个桶各放一种情况
+  const W = (24 * H) / HEALTH_BUCKETS;
+  const at = (bucket, k) => NOW - 24 * H + bucket * W + 60000 + k * 1000;
+  const err = { status: 'error', httpStatus: 500, error: 'HTTP 500', inputTokens: null, outputTokens: null, cacheReadTokens: null };
+  const pre = { status: 'error', httpStatus: null, error: 'LLM 未配置：缺 baseUrl 或 apiKey（provider=x）', preflight: true, inputTokens: null, outputTokens: null, cacheReadTokens: null };
+  const store = storeWith([
+    // 桶 2：30 成功 + 1 错误 → mixed（以前会画成红格）
+    ...Array.from({ length: 30 }, (_, k) => rec({ ts: at(2, k) })), rec({ ts: at(2, 40), ...err }),
+    // 桶 5：1 成功 + 1 错误 → error
+    rec({ ts: at(5, 0) }), rec({ ts: at(5, 1), ...err }),
+    // 桶 8：1 成功 + 3 次发出前失败 → 仍是 ok
+    rec({ ts: at(8, 0) }), rec({ ts: at(8, 1), ...pre }), rec({ ts: at(8, 2), ...pre }), rec({ ts: at(8, 3), ...pre }),
+    // 桶 11：只有中止 → empty，aborted 计数照给
+    rec({ ts: at(11, 0), status: 'aborted', inputTokens: null, outputTokens: null, cacheReadTokens: null }),
+  ]);
+  const ov = computeOverview({ store, pricing: defaultPricing(), range: '24h', now: NOW });
+  const b = ov.health[0].buckets;
+  assert.equal(b[2].state, 'mixed');
+  assert.deepEqual([b[2].ok, b[2].error], [30, 1]);
+  assert.equal(b[5].state, 'error');
+  assert.equal(b[8].state, 'ok');
+  assert.equal(b[8].error, 0, 'preflight 不进健康轨');
+  assert.equal(b[11].state, 'empty');
+  assert.equal(b[11].aborted, 1);
+  assert.ok(b.every((x) => ['ok', 'mixed', 'error', 'empty'].includes(x.state)));
+});
+
 test('overview：有定价时按当前价格表现算花费，环比与单次均价', () => {
   const store = storeWith([rec({ ts: NOW - H }), rec({ ts: NOW - 2 * H }), rec({ ts: NOW - 8 * D })]);
   const ov = computeOverview({ store, pricing: PRICED, range: '7d', now: NOW });
@@ -185,13 +228,20 @@ test('回填：旧版本落盘的「LLM 未配置」行没有 preflight 字段�
     const { preflight, ...legacy } = rec({ ts: NOW - H, status: 'error', httpStatus: null, error: 'LLM 未配置：缺 baseUrl 或 apiKey（provider=deepseek）', inputTokens: null, outputTokens: null, cacheReadTokens: null });
     const net = rec({ ts: NOW - H + 1, status: 'error', httpStatus: null, error: 'fetch failed', inputTokens: null, outputTokens: null, cacheReadTokens: null });
     const http = rec({ ts: NOW - H + 2, status: 'error', httpStatus: 401, error: 'HTTP 401：LLM 未配置 key', inputTokens: null, outputTokens: null, cacheReadTokens: null });
+    // 新版本写了 preflight=false 的行：文案碰巧也像，但以字段为准（字段是记账时按真实错误对象判的）
+    const explicitNo = rec({ ts: NOW - H + 3, status: 'error', httpStatus: null, error: 'LLM 未配置：缺 baseUrl 或 apiKey（provider=x）', inputTokens: null, outputTokens: null, cacheReadTokens: null });
+    const dns = rec({ ts: NOW - H + 4, status: 'error', httpStatus: null, error: 'fetch failed', inputTokens: null, outputTokens: null, cacheReadTokens: null });
+    const { preflight: _p, ...dnsLegacy } = dns;
     assert.equal(preflight, false);
-    fs.writeFileSync(path.join(ptDir, monthFileFor(NOW)), [legacy, net, http].map((x) => JSON.stringify(x)).join('\n') + '\n');
+    assert.equal(explicitNo.preflight, false);
+    fs.writeFileSync(path.join(ptDir, monthFileFor(NOW)), [legacy, net, http, explicitNo, dnsLegacy].map((x) => JSON.stringify(x)).join('\n') + '\n');
     const s = createRequestStore({ now: () => NOW });
     await s.attachDir(dir);
-    assert.deepEqual(s.records().map((r) => r.preflight), [true, false, false], '网络错误和带 HTTP 码的都不是 preflight');
+    assert.deepEqual(s.records().map((r) => r.preflight), [true, false, false, false, false],
+      '网络错误、带 HTTP 码的、字段明确为 false 的都不是 preflight；旧行的网络错误也不会被补判成 preflight');
     const ov = computeOverview({ store: s, pricing: null, range: '24h', now: NOW });
-    assert.equal(ov.kpis[0].value, 2);
+    assert.equal(ov.kpis[0].value, 4);
+    assert.equal(ov.kpis[0].error, 4, '网络错误照常算错误');
     assert.equal(ov.kpis[0].preflight, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
