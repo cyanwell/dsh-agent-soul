@@ -335,6 +335,10 @@ const harnessRuntime = createHarnessRuntime({
 });
 globalThis.__mcpClientHub = mcpClientHub;
 globalThis.__harnessRuntime = harnessRuntime;
+// ★ 提示音与语音播报：内核侧事件中心（挂钩在 harness/session-runtime.mjs 与 tools/ask.mjs，见 docs/notify-api.md）。
+//   只建对象（读一下 <dataDir>/notify/settings.json），不起子进程、不碰网络；建不起来不影响内核。
+try { (await import('./notify/index.mjs')).installNotify({ config }); }
+catch (e) { if (!config.quiet) console.log('  [提示音] 没接上（不影响服务）：' + String((e && e.message) || e).slice(0, 160)); }
 
 // ★ 一个示范守卫：拒绝在工作区外写文件（单调守卫，只否决）
 tools.guard((exec) => {

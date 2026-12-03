@@ -159,6 +159,8 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/echo/hmm' || p.indexOf('/api/echo/hmm/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if (p === '/api/echo/graph/enrich' && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/storage' || p.indexOf('/api/storage/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  // ★ 提示音与语音播报（docs/notify-api.md）：读与其它只读 /api/* 同级；写（改设置 / 合成 / 增删常用语音 / 测试）与 POST /api/config 同级
+  if ((p === '/api/notify' || p.indexOf('/api/notify/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   // /api/ark/*（含 GET /api/ark/verify）统一纳入鉴权，防止无 token 探测本机目录
   if (p === '/api/ark' || p.indexOf('/api/ark/') === 0) return true;
   return false;
