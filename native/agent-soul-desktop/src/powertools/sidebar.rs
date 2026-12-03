@@ -1,0 +1,1704 @@
+//! Harness 对话台右侧 320px「概览」侧栏（设计稿第 3 节 Part I）。
+//!
+//! 结构：顶栏（标题 + Pin + More）→ 4 个导航行 → 折叠区块（子智能体 / 后台任务 / 任务进度 / 当前额度）。
+//! - 固定（Pin）时作为右侧停靠栏占位；取消固定后收成 40px 细栏，鼠标悬停细栏时浮出整张卡片，移开自动退隐。
+//! - 区块标题与徽章默认 0.5 不透明、箭头默认隐身，悬停 150ms 内浮现（「默认退隐、悬停浮现」）。
+//! - 任务进度里是 40×40 的 128 粒子 3D 状态球 + 镂空隔离环时间线；额度是 72×21 的贴底 2px 进度微胶囊。
+//! - 数据来自 `/api/powertools/live`：回合进行中每秒一次、空闲 5 秒一次，后台线程取数，失败退避。
+
+use super::client::{FetchError, PollScheduler, PtClient, PtRequest};
+use super::format::{clock, pct0, quota_tone, secs, QuotaTone};
+use super::models::{
+    is_done_status, is_error_status, is_running_status, LiveResponse, QuotaItem,
+};
+use super::orb::{OrbMode, OrbState};
+use super::widgets::{paint_tabular, popup_shadow, trunc_galley};
+use super::DashTab;
+use crate::chat_panel::ChatPanelState;
+use crate::onyx::{
+    alpha, apply_onyx_style, mix, opacity, paint_onyx_icon, sans, OnyxIcon, OnyxTokens,
+};
+use crate::ui_kit::{paint_icon, IconKind};
+use egui::epaint::RectShape;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Layout, Margin,
+    Order, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
+};
+use std::time::Duration;
+
+/// 卡片标准宽度。
+pub const CARD_W: f32 = 320.0;
+/// 取消固定后的细栏宽度。
+pub const RAIL_W: f32 = 40.0;
+/// 与对话台三栏一致的外边距。
+const EDGE: f32 = 12.0;
+/// 时间线最多显示的最近步骤数。
+const TRAIL_MAX: usize = 12;
+
+/// 侧栏宽度：常规 320px；窗口 `<= 1120px` 时收到 `clamp(220px, 28vw, 320px)`。
+pub fn sidebar_width(viewport_w: f32) -> f32 {
+    if viewport_w <= 1120.0 {
+        (viewport_w * 0.28).clamp(220.0, CARD_W)
+    } else {
+        CARD_W
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 视图模型（纯数据，便于单测）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 区块徽章色调。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadgeTone {
+    Default,
+    Active,
+    Warning,
+    Critical,
+}
+
+/// 时间线节点状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailStatus {
+    Complete,
+    Running,
+    Error,
+    Neutral,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrailRow {
+    pub label: String,
+    pub tooltip: String,
+    pub dur: String,
+    pub status: TrailStatus,
+}
+
+/// 本地对话状态（内核没有 live 接口时的兜底来源）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LocalTurn {
+    pub streaming: bool,
+    pub running_tool: Option<String>,
+    pub waiting_user: bool,
+    pub tool_count: usize,
+    pub step: u32,
+}
+
+impl LocalTurn {
+    pub fn from_chat(chat: &ChatPanelState) -> Self {
+        let running_tool = chat
+            .tool_trace
+            .last()
+            .filter(|t| t.ok.is_none() && chat.streaming)
+            .map(|t| t.name.clone());
+        Self {
+            streaming: chat.streaming,
+            running_tool,
+            waiting_user: chat.step_limit_banner.is_some() || !chat.open_questions.is_empty(),
+            tool_count: chat.tool_trace.len(),
+            step: chat.current_step,
+        }
+    }
+
+    pub fn orb_mode(&self) -> OrbMode {
+        if self.streaming {
+            if self.running_tool.is_some() {
+                OrbMode::Working
+            } else {
+                OrbMode::Composing
+            }
+        } else if self.waiting_user {
+            OrbMode::Breathing
+        } else {
+            OrbMode::Idle
+        }
+    }
+}
+
+/// 「任务进度」区块的全部显示内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgressView {
+    pub mode: OrbMode,
+    pub title: String,
+    pub title_warn: bool,
+    pub sub: Option<String>,
+    pub badge: String,
+    pub badge_tone: BadgeTone,
+    pub trail: Vec<TrailRow>,
+    pub hidden_earlier: usize,
+    pub tool_calls: usize,
+    pub elapsed_ms: Option<f64>,
+    pub hint: Option<String>,
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "think" | "thinking" | "reasoning" => "思考",
+        "reply" | "text" => "回复",
+        "compact" => "压缩上下文",
+        "error" => "错误",
+        _ => "",
+    }
+}
+
+fn trail_status(status: &str) -> TrailStatus {
+    if is_running_status(status) {
+        TrailStatus::Running
+    } else if is_error_status(status) {
+        TrailStatus::Error
+    } else if is_done_status(status) {
+        TrailStatus::Complete
+    } else {
+        TrailStatus::Neutral
+    }
+}
+
+/// 由 live 数据（或本地兜底）推导「任务进度」视图。
+/// `now_ms` 为当前墙钟毫秒，`live_age_ms` 为这份 live 数据距今多久（用于本地外推运行中的计时）。
+pub fn build_progress_view(
+    live: Option<&LiveResponse>,
+    live_err: Option<&FetchError>,
+    local: &LocalTurn,
+    now_ms: f64,
+    live_age_ms: f64,
+) -> ProgressView {
+    let Some(live) = live else {
+        // 没有 live 数据：用本地对话状态兜底，并说明原因
+        let mode = local.orb_mode();
+        let title = match mode {
+            OrbMode::Working => match &local.running_tool {
+                Some(n) => format!("正在执行：{n}"),
+                None => "正在执行工具".to_string(),
+            },
+            OrbMode::Composing => "正在生成回复".to_string(),
+            OrbMode::Breathing => "等待你的确认".to_string(),
+            _ => "待命".to_string(),
+        };
+        let hint = match live_err {
+            Some(FetchError::Unsupported) => {
+                Some("内核未提供 /api/powertools/live，以下为本地对话状态".to_string())
+            }
+            Some(e @ (FetchError::Network(_) | FetchError::Http { .. } | FetchError::Decode(_))) => {
+                Some(format!("{}，稍后自动重试", e.summary()))
+            }
+            Some(FetchError::Offline) => Some("后台取数通道不可用".to_string()),
+            None => None,
+        };
+        return ProgressView {
+            mode,
+            title,
+            title_warn: mode == OrbMode::Breathing,
+            sub: None,
+            badge: local.tool_count.to_string(),
+            badge_tone: if local.streaming {
+                BadgeTone::Active
+            } else {
+                BadgeTone::Default
+            },
+            trail: Vec::new(),
+            hidden_earlier: 0,
+            tool_calls: local.tool_count,
+            elapsed_ms: None,
+            hint,
+        };
+    };
+
+    let mode = OrbMode::from_api(&live.orb.mode);
+    let running_tool = live
+        .timeline
+        .iter()
+        .rev()
+        .find(|t| is_running_status(&t.status) && t.kind.eq_ignore_ascii_case("tool"))
+        .map(|t| t.name.clone())
+        .filter(|n| !n.trim().is_empty());
+    let running_subagents = live
+        .subagents
+        .iter()
+        .filter(|s| is_running_status(&s.status))
+        .count();
+    let since_s = live
+        .orb
+        .since
+        .filter(|s| *s > 0.0)
+        .map(|s| ((now_ms - s) / 1000.0).max(0.0));
+    let task_title = live
+        .task
+        .as_ref()
+        .map(|t| t.title.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let title = match mode {
+        OrbMode::Complete => "已完成".to_string(),
+        OrbMode::Idle => "待命".to_string(),
+        OrbMode::Stopped => "已停止".to_string(),
+        OrbMode::Error => "执行异常".to_string(),
+        OrbMode::Solving => match since_s {
+            Some(s) => format!("正在思考 ({:.0}s)", s.floor()),
+            None => "正在思考".to_string(),
+        },
+        OrbMode::Searching => match &running_tool {
+            Some(n) => format!("正在检索：{n}"),
+            None => "正在检索".to_string(),
+        },
+        OrbMode::Working => match &running_tool {
+            Some(n) => format!("正在执行：{n}"),
+            None => "正在执行工具".to_string(),
+        },
+        OrbMode::Composing => "正在生成回复".to_string(),
+        OrbMode::Connecting => {
+            if running_subagents > 0 {
+                format!("子智能体运行中（{running_subagents} 个）")
+            } else {
+                "等待模型响应".to_string()
+            }
+        }
+        OrbMode::Breathing => match &task_title {
+            Some(tt) => format!("等待操作确认：{tt}"),
+            None => "等待操作确认".to_string(),
+        },
+    };
+    let sub = match mode {
+        OrbMode::Breathing => Some("需要你确认后继续".to_string()),
+        OrbMode::Error => live
+            .timeline
+            .iter()
+            .rev()
+            .find(|t| is_error_status(&t.status) || t.kind.eq_ignore_ascii_case("error"))
+            .map(|t| {
+                if t.detail.trim().is_empty() {
+                    t.name.clone()
+                } else {
+                    t.detail.clone()
+                }
+            })
+            .filter(|s| !s.trim().is_empty())
+            .or(task_title.clone()),
+        _ => task_title.clone(),
+    };
+
+    let total = live.timeline.len();
+    let skip = total.saturating_sub(TRAIL_MAX);
+    let trail: Vec<TrailRow> = live
+        .timeline
+        .iter()
+        .skip(skip)
+        .map(|item| {
+            let status = trail_status(&item.status);
+            let kind_zh = kind_label(&item.kind);
+            let name = item.name.trim();
+            let detail = item.detail.trim();
+            let head = if !name.is_empty() {
+                name.to_string()
+            } else if !kind_zh.is_empty() {
+                kind_zh.to_string()
+            } else {
+                item.kind.clone()
+            };
+            let label = if detail.is_empty() {
+                head.clone()
+            } else {
+                format!("{head} {detail}")
+            };
+            let dur = if status == TrailStatus::Running {
+                match item.started_at.filter(|s| *s > 0.0) {
+                    Some(st) => secs((now_ms - st).max(0.0)),
+                    None => "执行中".to_string(),
+                }
+            } else {
+                item.duration_ms.map(secs).unwrap_or_default()
+            };
+            let mut tooltip = label.clone();
+            if !kind_zh.is_empty() && !name.is_empty() {
+                tooltip = format!("[{kind_zh}] {tooltip}");
+            }
+            TrailRow {
+                label,
+                tooltip,
+                dur,
+                status,
+            }
+        })
+        .collect();
+
+    let tool_calls = live
+        .timeline
+        .iter()
+        .filter(|t| t.kind.eq_ignore_ascii_case("tool"))
+        .count();
+    let elapsed_ms = live.task.as_ref().and_then(|task| {
+        let base = task.elapsed_ms.filter(|e| e.is_finite() && *e >= 0.0);
+        if is_running_status(&task.status) {
+            match base {
+                Some(e) => Some(e + live_age_ms.max(0.0)),
+                None => task
+                    .started_at
+                    .filter(|s| *s > 0.0)
+                    .map(|s| (now_ms - s).max(0.0)),
+            }
+        } else {
+            base
+        }
+    });
+
+    let (badge, badge_tone) = match mode {
+        OrbMode::Breathing => ("等待确认".to_string(), BadgeTone::Warning),
+        OrbMode::Error => ("错误".to_string(), BadgeTone::Critical),
+        m if m.is_animated() => (total.to_string(), BadgeTone::Active),
+        _ => (total.to_string(), BadgeTone::Default),
+    };
+
+    ProgressView {
+        mode,
+        title,
+        title_warn: mode == OrbMode::Breathing,
+        sub,
+        badge,
+        badge_tone,
+        trail,
+        hidden_earlier: skip,
+        tool_calls,
+        elapsed_ms,
+        hint: None,
+    }
+}
+
+/// 额度按 `label` 分组成行（同名的 5h / 周 等窗口并排成胶囊），保持首次出现的顺序。
+pub fn group_quotas(quotas: &[QuotaItem]) -> Vec<(String, Vec<&QuotaItem>)> {
+    let mut out: Vec<(String, Vec<&QuotaItem>)> = Vec::new();
+    for q in quotas {
+        let name = if q.label.trim().is_empty() {
+            q.key.trim().to_string()
+        } else {
+            q.label.trim().to_string()
+        };
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, items)) => items.push(q),
+            None => out.push((name, vec![q])),
+        }
+    }
+    out
+}
+
+/// 额度胶囊的比例：优先 `pct`，否则 `used / limit`。
+pub fn quota_ratio(q: &QuotaItem) -> Option<f64> {
+    if let Some(p) = q.pct.filter(|p| p.is_finite()) {
+        return Some(super::format::normalize_ratio(p).clamp(0.0, 1.0));
+    }
+    match (q.used, q.limit) {
+        (Some(u), Some(l)) if l > 0.0 => Some((u / l).clamp(0.0, 1.0)),
+        _ => None,
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 侧栏状态
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 侧栏动作：大部分在 Powertools 内部消化，切换工作台的交给主程序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarAction {
+    OpenDashboard(DashTab),
+    OpenPlugins,
+}
+
+pub struct OverviewSidebar {
+    pub pinned: bool,
+    pub open_subagents: bool,
+    pub open_background: bool,
+    pub open_progress: bool,
+    pub open_quota: bool,
+    pub prefs_dirty: bool,
+    pub poll: PollScheduler,
+    pub live: Option<LiveResponse>,
+    pub live_error: Option<FetchError>,
+    live_seq: u64,
+    live_at: f64,
+    live_session: Option<String>,
+    last_streaming: bool,
+    orb: OrbState,
+    orb_clock: Option<f64>,
+    peek_until: f64,
+    peek_hovered: bool,
+    rail_hovered: bool,
+    rail_rect: Option<Rect>,
+}
+
+impl Default for OverviewSidebar {
+    fn default() -> Self {
+        Self {
+            pinned: true,
+            open_subagents: false,
+            open_background: false,
+            open_progress: true,
+            open_quota: true,
+            prefs_dirty: false,
+            poll: PollScheduler::default(),
+            live: None,
+            live_error: None,
+            live_seq: 0,
+            live_at: 0.0,
+            live_session: None,
+            last_streaming: false,
+            orb: OrbState::new(OrbMode::Idle),
+            orb_clock: None,
+            peek_until: 0.0,
+            peek_hovered: false,
+            rail_hovered: false,
+            rail_rect: None,
+        }
+    }
+}
+
+fn wall_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+impl OverviewSidebar {
+    #[allow(dead_code)]
+    pub fn orb(&self) -> &OrbState {
+        &self.orb
+    }
+
+    /// 接收 live 回包（过期序号直接丢弃）。回合进行中（本地流式或内核报告运行中）切到 1 秒快轮询。
+    pub fn accept_live(&mut self, seq: u64, result: Result<LiveResponse, FetchError>, now: f64) {
+        if seq != self.live_seq {
+            return;
+        }
+        match result {
+            Ok(live) => {
+                let fast = self.last_streaming || live.turn_active();
+                self.poll.on_success(now, fast);
+                self.live = Some(live);
+                self.live_error = None;
+                self.live_at = now;
+            }
+            Err(e) => {
+                self.poll.on_failure(now, &e);
+                // 接口不存在或连不上时丢弃旧数据，避免展示过期状态
+                if e.is_unsupported() || matches!(e, FetchError::Network(_) | FetchError::Offline) {
+                    self.live = None;
+                }
+                self.live_error = Some(e);
+            }
+        }
+    }
+
+    /// 按调度发起轮询；返回下次需要被唤醒的等待秒数。
+    pub fn tick_poll(
+        &mut self,
+        client: &PtClient,
+        next_seq: &mut u64,
+        now: f64,
+        session: Option<&str>,
+        streaming: bool,
+    ) -> Option<f64> {
+        let session = session.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if session != self.live_session {
+            // 切换会话：旧数据作废，立刻取新会话
+            self.live_session = session.clone();
+            self.live = None;
+            self.live_seq = 0;
+            self.poll.in_flight = false;
+            self.poll.poke(now);
+        }
+        if streaming != self.last_streaming {
+            self.last_streaming = streaming;
+            self.poll.poke(now);
+        }
+        if self.poll.due(now) {
+            *next_seq += 1;
+            self.live_seq = *next_seq;
+            self.poll.mark_sent(now);
+            client.request(
+                self.live_seq,
+                PtRequest::Live {
+                    session_id: session,
+                },
+            );
+        }
+        self.poll.wait_secs(now)
+    }
+
+    fn set_pinned(&mut self, pinned: bool) {
+        if self.pinned != pinned {
+            self.pinned = pinned;
+            self.prefs_dirty = true;
+        }
+    }
+
+    fn set_all_sections(&mut self, open: bool) {
+        self.open_subagents = open;
+        self.open_background = open;
+        self.open_progress = open;
+        self.open_quota = open;
+        self.prefs_dirty = true;
+    }
+
+    /// 推进状态球一帧（仅在侧栏可见时调用），返回是否仍需重绘。
+    fn step_orb(&mut self, mode: OrbMode, now: f64) -> bool {
+        self.orb.set_mode(mode);
+        if self.orb.is_settled() {
+            self.orb_clock = None;
+            return false;
+        }
+        let dt = match self.orb_clock {
+            Some(prev) => (now - prev) as f32,
+            None => 0.016,
+        };
+        self.orb_clock = Some(now);
+        let more = self.orb.step(dt);
+        if !more {
+            self.orb_clock = None;
+        }
+        more
+    }
+
+    /// 每帧挂载：固定时是右侧停靠栏，取消固定时是细栏 + 悬停浮出卡片。必须在 `CentralPanel` 之前调用。
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        client: &PtClient,
+        next_seq: &mut u64,
+        chat: &ChatPanelState,
+        elapsed: f32,
+    ) -> Option<SidebarAction> {
+        let t = crate::onyx::onyx();
+        let now = ctx.input(|i| i.time);
+        let now_ms = wall_ms();
+        let local = LocalTurn::from_chat(chat);
+
+        if let Some(wait) = self.tick_poll(
+            client,
+            next_seq,
+            now,
+            chat.selected_session_id.as_deref(),
+            chat.streaming,
+        ) {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait.clamp(0.05, 300.0)));
+        }
+
+        let live_age_ms = if self.live.is_some() {
+            ((now - self.live_at) * 1000.0).max(0.0)
+        } else {
+            0.0
+        };
+        let view = build_progress_view(
+            self.live.as_ref(),
+            self.live_error.as_ref(),
+            &local,
+            now_ms,
+            live_age_ms,
+        );
+
+        // 状态球推进：动画态 30fps 足够细腻；终态收敛期间全速，收敛后停帧不再请求重绘
+        if self.step_orb(view.mode, now) {
+            if view.mode.is_animated() {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // 运行中的时间线信标与计时需要持续刷新
+        let running_trail = view.trail.iter().any(|r| r.status == TrailStatus::Running);
+        if running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        let viewport_w = ctx.screen_rect().width();
+        let card_w = sidebar_width(viewport_w);
+        let panel_bg = crate::theme::active_palette().bg_void;
+        let mut action = None;
+
+        if self.pinned {
+            egui::SidePanel::right("pt_overview_sidebar")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_width(card_w + EDGE)
+                .frame(Frame::NONE.fill(panel_bg).inner_margin(Margin {
+                    left: 0,
+                    right: EDGE as i8,
+                    top: EDGE as i8,
+                    bottom: EDGE as i8,
+                }))
+                .show(ctx, |ui| {
+                    let max_h = ui.available_height();
+                    if let Some(a) = self.card_ui(ui, t, &view, now, card_w, max_h, elapsed) {
+                        action = Some(a);
+                    }
+                });
+            self.peek_until = 0.0;
+            self.peek_hovered = false;
+            self.rail_hovered = false;
+            self.rail_rect = None;
+        } else {
+            let mut rail_max_h = 0.0;
+            egui::SidePanel::right("pt_overview_rail")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_width(RAIL_W + EDGE)
+                .frame(Frame::NONE.fill(panel_bg).inner_margin(Margin {
+                    left: 0,
+                    right: EDGE as i8,
+                    top: EDGE as i8,
+                    bottom: EDGE as i8,
+                }))
+                .show(ctx, |ui| {
+                    rail_max_h = ui.available_height();
+                    if let Some(a) = self.rail_ui(ui, t, &view) {
+                        action = Some(a);
+                    }
+                });
+
+            // 悬停细栏或浮出卡片时保持显示，移开 0.35s 后退隐。
+            // ★ 用分层感知的 contains_pointer：仪表盘浮窗等上层盖住细栏时不会误触发浮出。
+            let popup_open = ctx.memory(|m| m.is_popup_open(Id::new("pt_overview_more_popup")));
+            if self.rail_hovered
+                || self.peek_hovered
+                || (popup_open && now < self.peek_until)
+            {
+                self.peek_until = now + 0.35;
+            }
+            let want = now < self.peek_until;
+            let fade = ctx.animate_bool_with_time(Id::new("pt_overview_peek_fade"), want, 0.15);
+            if want {
+                ctx.request_repaint_after(Duration::from_secs_f64(
+                    (self.peek_until - now).clamp(0.02, 0.4),
+                ));
+            }
+            if fade > 0.01 {
+                if let Some(rail) = self.rail_rect {
+                    let pos = pos2(rail.left() - 8.0 - card_w + (1.0 - fade) * 8.0, rail.top());
+                    let max_h = rail_max_h.max(200.0);
+                    let area = egui::Area::new(Id::new("pt_overview_peek"))
+                        .order(Order::Foreground)
+                        .fixed_pos(pos)
+                        .show(ctx, |ui| {
+                            ui.multiply_opacity(fade);
+                            self.card_ui(ui, t, &view, now, card_w, max_h, elapsed)
+                        });
+                    self.peek_hovered = area.response.contains_pointer();
+                    if let Some(a) = area.inner {
+                        action = Some(a);
+                    }
+                }
+            } else {
+                self.peek_hovered = false;
+            }
+        }
+        action
+    }
+
+    // ── 取消固定时的 40px 细栏 ────────────────────────────────────────────
+    fn rail_ui(&mut self, ui: &mut Ui, t: &OnyxTokens, view: &ProgressView) -> Option<SidebarAction> {
+        let (rect, rail_resp) = ui.allocate_exact_size(vec2(RAIL_W, 104.0), Sense::hover());
+        self.rail_rect = Some(rect);
+        self.rail_hovered = rail_resp.contains_pointer();
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(12), t.card);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0_f32, t.border),
+            StrokeKind::Inside,
+        );
+        let orb_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(26.0, 26.0));
+        self.orb.paint(p, orb_rect, t);
+        let tone_col = match view.badge_tone {
+            BadgeTone::Active => Some(t.primary),
+            BadgeTone::Warning => Some(t.warning),
+            BadgeTone::Critical => Some(t.error),
+            BadgeTone::Default => None,
+        };
+        if let Some(c) = tone_col {
+            p.circle_filled(pos2(rect.center().x + 10.0, rect.top() + 12.0), 3.0, c);
+        }
+        let hover_resp = ui.interact(orb_rect, Id::new("pt_rail_orb"), Sense::hover());
+        hover_resp.on_hover_text(format!("概览：{}", view.title));
+
+        let btn_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 56.0), vec2(24.0, 24.0));
+        let expand = super::widgets::icon_button_at(
+            ui,
+            btn_rect,
+            Id::new("pt_rail_expand"),
+            t,
+            OnyxIcon::ChevronLeft,
+            14.0,
+            false,
+            0.0,
+            "展开并固定概览侧栏",
+        );
+        if expand.clicked() {
+            self.set_pinned(true);
+        }
+        let dash_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 84.0), vec2(24.0, 24.0));
+        let dash = super::widgets::icon_button_at(
+            ui,
+            dash_rect,
+            Id::new("pt_rail_dashboard"),
+            t,
+            OnyxIcon::Sliders,
+            14.0,
+            false,
+            0.0,
+            "打开 Powertools 仪表盘",
+        );
+        if dash.clicked() {
+            return Some(SidebarAction::OpenDashboard(DashTab::Overview));
+        }
+        None
+    }
+
+    // ── 320px 概览卡片 ───────────────────────────────────────────────────
+    #[allow(clippy::too_many_arguments)]
+    fn card_ui(
+        &mut self,
+        ui: &mut Ui,
+        t: &OnyxTokens,
+        view: &ProgressView,
+        now: f64,
+        card_w: f32,
+        max_h: f32,
+        elapsed: f32,
+    ) -> Option<SidebarAction> {
+        let origin = ui.cursor().min;
+        let max_rect = Rect::from_min_size(origin, vec2(card_w, max_h.max(120.0)));
+        let bg_idx = ui.painter().add(Shape::Noop);
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(max_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        apply_onyx_style(child.style_mut(), t);
+        child.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        child.set_clip_rect(max_rect.intersect(ui.clip_rect()));
+
+        let mut action = None;
+        if let Some(a) = self.top_bar(&mut child, t, card_w) {
+            action = Some(a);
+        }
+        let body_max_h = (max_rect.height() - 36.0).max(60.0);
+        ScrollArea::vertical()
+            .id_salt("pt_overview_card_scroll")
+            .max_height(body_max_h)
+            .auto_shrink([false, true])
+            .show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.set_width(card_w);
+                if let Some(a) = self.nav_rows(ui, t, elapsed) {
+                    action = Some(a);
+                }
+                self.subagents_section(ui, t);
+                self.background_section(ui, t);
+                self.progress_section(ui, t, view, now);
+                self.quota_section(ui, t);
+                ui.add_space(4.0);
+            });
+
+        let used = child.min_rect();
+        let card_rect = Rect::from_min_size(
+            origin,
+            vec2(card_w, used.height().clamp(36.0, max_rect.height())),
+        );
+        ui.painter().set(
+            bg_idx,
+            RectShape::new(
+                card_rect,
+                CornerRadius::same(12),
+                t.card,
+                Stroke::new(1.0_f32, t.border),
+                StrokeKind::Inside,
+            ),
+        );
+        ui.advance_cursor_after_rect(card_rect);
+        action
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui, t: &OnyxTokens, w: f32) -> Option<SidebarAction> {
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+        let cy = rect.top() + 20.0;
+        ui.painter().text(
+            pos2(rect.left() + 12.0, cy),
+            Align2::LEFT_CENTER,
+            "概览",
+            sans(12.0),
+            opacity(t.foreground, 0.52),
+        );
+        let more_rect = Rect::from_center_size(pos2(rect.right() - 8.0 - 11.0, cy), vec2(22.0, 22.0));
+        let pin_rect = more_rect.translate(vec2(-24.0, 0.0));
+
+        let pin_rot = ui.ctx().animate_value_with_time(
+            Id::new("pt_overview_pin_rot"),
+            if self.pinned { 0.0 } else { 35.0 },
+            0.14,
+        );
+        let pin = super::widgets::icon_button_at(
+            ui,
+            pin_rect,
+            Id::new("pt_overview_pin"),
+            t,
+            OnyxIcon::Pin,
+            13.0,
+            self.pinned,
+            pin_rot,
+            if self.pinned {
+                "取消固定（收成细栏，悬停浮现）"
+            } else {
+                "固定概览面板"
+            },
+        );
+        if pin.clicked() {
+            let next = !self.pinned;
+            self.set_pinned(next);
+        }
+
+        let popup_id = Id::new("pt_overview_more_popup");
+        let more = super::widgets::icon_button_at(
+            ui,
+            more_rect,
+            Id::new("pt_overview_more"),
+            t,
+            OnyxIcon::More,
+            14.0,
+            false,
+            0.0,
+            "更多",
+        );
+        if more.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        let mut action = None;
+        if ui.memory(|m| m.is_popup_open(popup_id)) {
+            let pos = pos2(more_rect.right() - 188.0, more_rect.bottom() + 4.0);
+            let mut close = false;
+            let area = egui::Area::new(popup_id)
+                .order(Order::Foreground)
+                .fixed_pos(pos)
+                .show(ui.ctx(), |ui| {
+                    apply_onyx_style(ui.style_mut(), t);
+                    Frame::NONE
+                        .fill(t.card)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(4))
+                        .shadow(popup_shadow())
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                            let all_open = self.open_subagents
+                                && self.open_background
+                                && self.open_progress
+                                && self.open_quota;
+                            let items: [(&str, u8); 3] = [
+                                ("打开 Powertools 仪表盘", 0),
+                                (if all_open { "全部收起" } else { "全部展开" }, 1),
+                                (
+                                    if self.pinned {
+                                        "取消固定侧栏"
+                                    } else {
+                                        "固定侧栏"
+                                    },
+                                    2,
+                                ),
+                            ];
+                            for (label, code) in items {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(180.0, 28.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(r, CornerRadius::same(6), t.secondary);
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                ui.painter().text(
+                                    pos2(r.left() + 8.0, r.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    sans(12.5),
+                                    t.secondary_foreground,
+                                );
+                                if resp.clicked() {
+                                    close = true;
+                                    match code {
+                                        0 => action = Some(SidebarAction::OpenDashboard(DashTab::Overview)),
+                                        1 => self.set_all_sections(!all_open),
+                                        _ => {
+                                            let next = !self.pinned;
+                                            self.set_pinned(next);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+            if close
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (more.clicked_elsewhere() && area.response.clicked_elsewhere())
+            {
+                ui.memory_mut(|m| m.close_popup());
+            }
+        }
+        action
+    }
+
+    fn nav_rows(&mut self, ui: &mut Ui, t: &OnyxTokens, elapsed: f32) -> Option<SidebarAction> {
+        #[derive(Clone, Copy)]
+        enum NavIcon {
+            Onyx(OnyxIcon),
+            Plugin,
+        }
+        let rows: [(NavIcon, &str, bool, SidebarAction); 4] = [
+            (
+                NavIcon::Onyx(OnyxIcon::Sliders),
+                "仪表盘",
+                false,
+                SidebarAction::OpenDashboard(DashTab::Overview),
+            ),
+            (
+                NavIcon::Onyx(OnyxIcon::Activity),
+                "请求事件",
+                false,
+                SidebarAction::OpenDashboard(DashTab::Requests),
+            ),
+            (
+                NavIcon::Onyx(OnyxIcon::Receipt),
+                "价格",
+                false,
+                SidebarAction::OpenDashboard(DashTab::Pricing),
+            ),
+            (NavIcon::Plugin, "插件", true, SidebarAction::OpenPlugins),
+        ];
+        let w = ui.available_width();
+        let total_h = 2.0 + 32.0 * rows.len() as f32 + (rows.len() - 1) as f32 + 6.0;
+        let (area, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
+        let mut action = None;
+        for (i, (icon, label, chevron, act)) in rows.iter().enumerate() {
+            let r = Rect::from_min_size(
+                pos2(area.left() + 4.0, area.top() + 2.0 + i as f32 * 33.0),
+                vec2(w - 8.0, 32.0),
+            );
+            let resp = ui.interact(r, Id::new(("pt_overview_nav", i)), Sense::click());
+            let hov = ui
+                .ctx()
+                .animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let p = ui.painter();
+            if hov > 0.01 {
+                p.rect_filled(r, CornerRadius::same(8), opacity(t.nav_hover(), hov));
+            }
+            let fg = mix(t.foreground, t.secondary_foreground, hov);
+            let icon_c = pos2(r.left() + 8.0 + 8.0, r.center().y);
+            match icon {
+                NavIcon::Onyx(k) => {
+                    paint_onyx_icon(p, icon_c, 15.0, *k, opacity(fg, 0.88), 1.6, 0.0, false)
+                }
+                NavIcon::Plugin => paint_icon(
+                    p,
+                    icon_c,
+                    15.0,
+                    IconKind::PluginCube,
+                    opacity(fg, 0.88),
+                    elapsed,
+                ),
+            }
+            p.text(
+                pos2(r.left() + 8.0 + 16.0 + 10.0, r.center().y),
+                Align2::LEFT_CENTER,
+                *label,
+                sans(13.5),
+                fg,
+            );
+            if *chevron {
+                paint_onyx_icon(
+                    p,
+                    pos2(r.right() - 8.0 - 7.0, r.center().y),
+                    14.0,
+                    OnyxIcon::ChevronRight,
+                    opacity(t.muted_foreground, 0.72),
+                    1.8,
+                    0.0,
+                    false,
+                );
+            }
+            if resp.clicked() {
+                action = Some(*act);
+            }
+        }
+        action
+    }
+
+    /// 通用折叠区块头（`.pt-ov-sec` + `.pt-ov-toggle`）。返回是否被点击。
+    fn section_header(
+        ui: &mut Ui,
+        t: &OnyxTokens,
+        key: &str,
+        title: &str,
+        badge: &str,
+        tone: BadgeTone,
+        expanded: bool,
+    ) -> bool {
+        let w = ui.available_width();
+        let (outer, _) = ui.allocate_exact_size(vec2(w, 33.0), Sense::hover());
+        let toggle = Rect::from_min_max(
+            pos2(outer.left() + 4.0, outer.top() + 5.0),
+            pos2(outer.right() - 4.0, outer.bottom() - 4.0),
+        );
+        let resp = ui.interact(toggle, Id::new(("pt_overview_sec", key)), Sense::click());
+        let hov = ui.ctx().animate_bool_with_time(
+            resp.id.with("hov"),
+            resp.hovered() || resp.has_focus(),
+            0.15,
+        );
+        let rot = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("rot"), expanded, 0.15);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let p = ui.painter();
+        p.hline(
+            outer.x_range(),
+            outer.top() + 0.5,
+            Stroke::new(1.0_f32, t.border),
+        );
+        let title_font = sans(12.0);
+        let title_w = super::widgets::text_width(p, title, title_font.clone());
+        let tx = toggle.left() + 8.0;
+        p.text(
+            pos2(tx, toggle.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            title_font,
+            opacity(t.foreground, 0.5 + 0.5 * hov),
+        );
+        if !badge.is_empty() {
+            let bfont = sans(10.0);
+            let bw = super::widgets::text_width(p, badge, bfont.clone()) + 12.0;
+            let br = Rect::from_min_size(
+                pos2(tx + title_w + 6.0, toggle.center().y - 7.0),
+                vec2(bw.ceil(), 14.0),
+            );
+            let (bg, fg, base_op) = match tone {
+                BadgeTone::Default => (t.border, t.foreground, 0.5),
+                BadgeTone::Active => (alpha(t.primary, 0.16), t.primary, 0.9),
+                BadgeTone::Warning => (alpha(t.warning, 0.18), t.warning, 0.95),
+                BadgeTone::Critical => (alpha(t.error, 0.16), t.error_text(), 0.95),
+            };
+            let op = base_op + (1.0 - base_op) * hov;
+            p.rect_filled(br, CornerRadius::same(7), opacity(bg, op));
+            paint_tabular(p, br.center(), Align2::CENTER_CENTER, badge, 10.0, opacity(fg, op));
+        }
+        paint_onyx_icon(
+            p,
+            pos2(toggle.right() - 6.0 - 7.5, toggle.center().y),
+            15.0,
+            OnyxIcon::ChevronRight,
+            opacity(mix(t.secondary_foreground, t.muted_foreground, hov), hov),
+            1.8,
+            90.0 * rot,
+            false,
+        );
+        resp.clicked()
+    }
+
+    fn sub_list_row(ui: &mut Ui, t: &OnyxTokens, key: (&str, usize), title: &str, meta: &str, meta_col: Color32) {
+        let w = ui.available_width();
+        let (outer, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        let r = Rect::from_min_max(
+            pos2(outer.left() + 8.0, outer.top() + 1.0),
+            pos2(outer.right() - 8.0, outer.bottom() - 1.0),
+        );
+        let resp = ui.interact(r, Id::new(("pt_overview_sub", key.0, key.1)), Sense::hover());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(7), t.nav_hover());
+        }
+        let meta_font_size = 11.0;
+        let meta_w = if meta.is_empty() {
+            0.0
+        } else {
+            super::widgets::text_width(p, meta, crate::onyx::mono(meta_font_size)) + 4.0
+        };
+        let title_rect = Rect::from_min_max(
+            pos2(r.left() + 8.0, r.top()),
+            pos2(r.right() - 8.0 - meta_w - 8.0, r.bottom()),
+        );
+        let g = trunc_galley(
+            p,
+            title,
+            sans(12.0),
+            if resp.hovered() { t.foreground } else { t.secondary_foreground },
+            title_rect.width(),
+        );
+        p.galley(
+            pos2(title_rect.left(), r.center().y - g.size().y * 0.5),
+            g,
+            t.secondary_foreground,
+        );
+        if !meta.is_empty() {
+            paint_tabular(
+                p,
+                pos2(r.right() - 8.0, r.center().y),
+                Align2::RIGHT_CENTER,
+                meta,
+                meta_font_size,
+                meta_col,
+            );
+        }
+        resp.on_hover_text(title);
+    }
+
+    fn subagents_section(&mut self, ui: &mut Ui, t: &OnyxTokens) {
+        let items: Vec<(String, String, bool)> = self
+            .live
+            .as_ref()
+            .map(|l| {
+                l.subagents
+                    .iter()
+                    .map(|s| {
+                        let running = is_running_status(&s.status);
+                        let meta = match s.elapsed_ms {
+                            Some(ms) if running => clock(ms),
+                            _ => status_zh(&s.status).to_string(),
+                        };
+                        let title = if s.title.trim().is_empty() {
+                            s.id.clone()
+                        } else {
+                            s.title.clone()
+                        };
+                        (title, meta, running)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let any_running = items.iter().any(|(_, _, r)| *r);
+        if Self::section_header(
+            ui,
+            t,
+            "subagents",
+            "子智能体",
+            &items.len().to_string(),
+            if any_running {
+                BadgeTone::Active
+            } else {
+                BadgeTone::Default
+            },
+            self.open_subagents,
+        ) {
+            self.open_subagents = !self.open_subagents;
+            self.prefs_dirty = true;
+        }
+        if self.open_subagents {
+            ui.add_space(2.0);
+            if items.is_empty() {
+                Self::empty_row(ui, t, "暂无子智能体");
+            }
+            for (i, (title, meta, running)) in items.iter().enumerate() {
+                Self::sub_list_row(
+                    ui,
+                    t,
+                    ("subagent", i),
+                    title,
+                    meta,
+                    if *running { t.primary } else { t.muted_foreground },
+                );
+            }
+            ui.add_space(4.0);
+        }
+    }
+
+    fn background_section(&mut self, ui: &mut Ui, t: &OnyxTokens) {
+        let items: Vec<(String, String, bool, Option<f64>)> = self
+            .live
+            .as_ref()
+            .map(|l| {
+                l.background
+                    .iter()
+                    .map(|b| {
+                        let running = is_running_status(&b.status);
+                        let prog = b
+                            .progress
+                            .map(super::format::normalize_ratio)
+                            .map(|p| p.clamp(0.0, 1.0));
+                        let meta = match prog {
+                            Some(p) => pct0(p),
+                            None => status_zh(&b.status).to_string(),
+                        };
+                        let title = if b.title.trim().is_empty() {
+                            b.id.clone()
+                        } else {
+                            b.title.clone()
+                        };
+                        (title, meta, running, prog)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let any_running = items.iter().any(|(_, _, r, _)| *r);
+        if Self::section_header(
+            ui,
+            t,
+            "background",
+            "后台任务",
+            &items.len().to_string(),
+            if any_running {
+                BadgeTone::Active
+            } else {
+                BadgeTone::Default
+            },
+            self.open_background,
+        ) {
+            self.open_background = !self.open_background;
+            self.prefs_dirty = true;
+        }
+        if self.open_background {
+            ui.add_space(2.0);
+            if items.is_empty() {
+                Self::empty_row(ui, t, "暂无后台任务");
+            }
+            for (i, (title, meta, running, prog)) in items.iter().enumerate() {
+                Self::sub_list_row(
+                    ui,
+                    t,
+                    ("background", i),
+                    title,
+                    meta,
+                    if *running { t.primary } else { t.muted_foreground },
+                );
+                if let Some(pv) = prog {
+                    let w = ui.available_width();
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 17.0), Sense::hover());
+                    let bar = Rect::from_min_max(
+                        pos2(r.left() + 16.0, r.top() + 1.0),
+                        pos2(r.right() - 16.0, r.top() + 14.0),
+                    );
+                    paint_dot_progress(ui.painter(), t, bar, *pv as f32, DotBarState::Running);
+                }
+            }
+            ui.add_space(4.0);
+        }
+    }
+
+    fn empty_row(ui: &mut Ui, t: &OnyxTokens, text: &str) {
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+        ui.painter().text(
+            pos2(r.left() + 16.0, r.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            sans(11.5),
+            t.muted_foreground,
+        );
+    }
+
+    fn progress_section(&mut self, ui: &mut Ui, t: &OnyxTokens, view: &ProgressView, now: f64) {
+        if Self::section_header(
+            ui,
+            t,
+            "progress",
+            "任务进度",
+            &view.badge,
+            view.badge_tone,
+            self.open_progress,
+        ) {
+            self.open_progress = !self.open_progress;
+            self.prefs_dirty = true;
+        }
+        if !self.open_progress {
+            return;
+        }
+        let w = ui.available_width();
+        let inner_w = w - 16.0;
+        ui.add_space(4.0);
+
+        // 头部：40×40 状态球 + 标题 / 副标题
+        let (head, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+        let orb_rect = Rect::from_min_size(pos2(head.left() + 8.0, head.top()), vec2(40.0, 40.0));
+        let orb_resp = ui.interact(orb_rect, Id::new("pt_overview_orb"), Sense::hover());
+        let rel = orb_resp.hover_pos().map(|pos| {
+            (
+                (pos.x - orb_rect.left()) / orb_rect.width() * 2.0 - 1.0,
+                (pos.y - orb_rect.top()) / orb_rect.height() * 2.0 - 1.0,
+            )
+        });
+        self.orb.set_pointer(rel);
+        if rel.is_some() && view.mode.is_animated() {
+            ui.ctx().request_repaint();
+        }
+        let p = ui.painter();
+        self.orb.paint(p, orb_rect, t);
+        orb_resp.on_hover_text(format!("任务进度 · {}", view.mode.label_zh()));
+
+        let text_left = orb_rect.right() + 10.0;
+        let text_w = (head.right() - 8.0 - text_left).max(20.0);
+        let title_col = if view.title_warn { t.warning } else { t.foreground };
+        let title_g = trunc_galley(p, &view.title, sans(13.0), title_col, text_w);
+        let sub_g = view
+            .sub
+            .as_ref()
+            .map(|s| trunc_galley(p, s, sans(11.5), t.muted_foreground, text_w));
+        let block_h = title_g.size().y + sub_g.as_ref().map(|g| g.size().y + 1.0).unwrap_or(0.0);
+        let mut y = head.center().y - block_h * 0.5;
+        let title_h = title_g.size().y;
+        p.galley(pos2(text_left, y), title_g, title_col);
+        y += title_h + 1.0;
+        if let Some(g) = sub_g {
+            p.galley(pos2(text_left, y), g, t.muted_foreground);
+        }
+
+        if let Some(hint) = &view.hint {
+            ui.add_space(7.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+            let g = trunc_galley(ui.painter(), hint, sans(11.0), opacity(t.muted_foreground, 0.9), inner_w);
+            ui.painter()
+                .galley(pos2(r.left() + 8.0, r.center().y - g.size().y * 0.5), g, t.muted_foreground);
+            ui.allocate_rect(r, Sense::hover()).on_hover_text(hint.as_str());
+        }
+
+        // 工具调用竖向时间线
+        if !view.trail.is_empty() {
+            ui.add_space(8.0);
+            if view.hidden_earlier > 0 {
+                let (r, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+                ui.painter().text(
+                    pos2(r.left() + 12.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("更早的 {} 步已折叠", view.hidden_earlier),
+                    sans(11.0),
+                    opacity(t.muted_foreground, 0.8),
+                );
+                ui.add_space(2.0);
+            }
+            Self::trail(ui, t, &view.trail, now);
+        }
+
+        // 底部双端统计脚标
+        ui.add_space(8.0);
+        let (foot, _) = ui.allocate_exact_size(vec2(w, 16.0), Sense::hover());
+        let p = ui.painter();
+        paint_tabular(
+            p,
+            pos2(foot.left() + 8.0, foot.center().y),
+            Align2::LEFT_CENTER,
+            &format!("工具调用 {}", view.tool_calls),
+            11.5,
+            t.muted_foreground,
+        );
+        if let Some(ms) = view.elapsed_ms {
+            paint_tabular(
+                p,
+                pos2(foot.right() - 8.0, foot.center().y),
+                Align2::RIGHT_CENTER,
+                &format!("用时 {}", clock(ms)),
+                11.5,
+                t.muted_foreground,
+            );
+        }
+        ui.add_space(6.0);
+    }
+
+    /// 镂空隔离环时间线：竖线 `left 9.5px / top 11 / bottom 11`，6×6 圆点外套 2.5px 画布底色环切断竖线。
+    fn trail(ui: &mut Ui, t: &OnyxTokens, rows: &[TrailRow], now: f64) {
+        let w = ui.available_width();
+        let n = rows.len();
+        let row_h = 24.0;
+        let gap = 2.0;
+        let total_h = n as f32 * row_h + (n.saturating_sub(1)) as f32 * gap;
+        let (outer, _) = ui.allocate_exact_size(vec2(w, total_h), Sense::hover());
+        let rect = Rect::from_min_max(
+            pos2(outer.left() + 8.0, outer.top()),
+            pos2(outer.right() - 8.0, outer.bottom()),
+        );
+        let line_x = rect.left() + 10.0;
+        if rect.height() > 22.0 {
+            ui.painter().vline(
+                line_x,
+                (rect.top() + 11.0)..=(rect.bottom() - 11.0),
+                Stroke::new(1.0_f32, t.trail_line()),
+            );
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let r = Rect::from_min_size(
+                pos2(rect.left(), rect.top() + i as f32 * (row_h + gap)),
+                vec2(rect.width(), row_h),
+            );
+            let resp = ui.interact(r, Id::new(("pt_overview_trail", i)), Sense::hover());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(r, CornerRadius::same(7), t.nav_hover());
+            }
+            let c = pos2(line_x, r.center().y);
+            let dot_col = match row.status {
+                TrailStatus::Complete => t.success,
+                TrailStatus::Running => t.primary,
+                TrailStatus::Error => t.error,
+                TrailStatus::Neutral => t.muted_foreground,
+            };
+            if row.status == TrailStatus::Running {
+                // pt-beacon：外圈从 2.5px 扩到 7px 并淡出，1.6s 一周期
+                let phase = ((now % 1.6) / 1.6) as f32;
+                let k = (phase / 0.75).min(1.0);
+                let spread = 2.5 + (7.0 - 2.5) * k;
+                p.circle_filled(c, 3.0 + spread, alpha(t.primary, 0.45 * (1.0 - k)));
+            }
+            p.circle_filled(c, 3.0 + 2.5, t.background);
+            p.circle_filled(c, 3.0, dot_col);
+
+            let dur_font = 11.0;
+            let dur_w = if row.dur.is_empty() {
+                0.0
+            } else {
+                super::widgets::text_width(p, &row.dur, crate::onyx::mono(dur_font)) + 2.0
+            };
+            let label_left = r.left() + 4.0 + 12.0 + 8.0;
+            let label_right = r.right() - 6.0 - dur_w - if dur_w > 0.0 { 8.0 } else { 0.0 };
+            let running = row.status == TrailStatus::Running;
+            let label_col = if running { t.foreground } else { t.secondary_foreground };
+            let g = trunc_galley(
+                p,
+                &row.label,
+                sans(12.0),
+                label_col,
+                (label_right - label_left).max(10.0),
+            );
+            p.galley(pos2(label_left, r.center().y - g.size().y * 0.5), g, label_col);
+            if !row.dur.is_empty() {
+                paint_tabular(
+                    p,
+                    pos2(r.right() - 6.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    &row.dur,
+                    dur_font,
+                    if running { t.primary } else { t.muted_foreground },
+                );
+            }
+            resp.on_hover_text(row.tooltip.as_str());
+        }
+    }
+
+    fn quota_section(&mut self, ui: &mut Ui, t: &OnyxTokens) {
+        let quotas: Vec<QuotaItem> = self
+            .live
+            .as_ref()
+            .map(|l| l.quotas.clone())
+            .unwrap_or_default();
+        let groups = group_quotas(&quotas);
+        let worst = quotas
+            .iter()
+            .map(|q| quota_tone(quota_ratio(q), &q.level))
+            .fold(QuotaTone::Ok, |acc, x| match (acc, x) {
+                (QuotaTone::Critical, _) | (_, QuotaTone::Critical) => QuotaTone::Critical,
+                (QuotaTone::Warning, _) | (_, QuotaTone::Warning) => QuotaTone::Warning,
+                _ => QuotaTone::Ok,
+            });
+        let tone = match worst {
+            QuotaTone::Critical => BadgeTone::Critical,
+            QuotaTone::Warning => BadgeTone::Warning,
+            QuotaTone::Ok => BadgeTone::Default,
+        };
+        if Self::section_header(
+            ui,
+            t,
+            "quota",
+            "当前额度",
+            &groups.len().to_string(),
+            tone,
+            self.open_quota,
+        ) {
+            self.open_quota = !self.open_quota;
+            self.prefs_dirty = true;
+        }
+        if !self.open_quota {
+            return;
+        }
+        ui.add_space(2.0);
+        if groups.is_empty() {
+            Self::empty_row(ui, t, "暂无额度数据");
+            ui.add_space(4.0);
+            return;
+        }
+        let w = ui.available_width();
+        for (gi, (name, items)) in groups.iter().enumerate() {
+            let (outer, _) = ui.allocate_exact_size(vec2(w, 33.0), Sense::hover());
+            let r = Rect::from_min_max(
+                pos2(outer.left() + 4.0, outer.top() + 1.0),
+                pos2(outer.right() - 4.0, outer.bottom() - 1.0),
+            );
+            let resp = ui.interact(r, Id::new(("pt_overview_quota", gi)), Sense::hover());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(r, CornerRadius::same(8), alpha(t.secondary, 0.8));
+            }
+            let pills_n = items.len().min(3);
+            let pills_w = pills_n as f32 * 72.0 + pills_n.saturating_sub(1) as f32 * 6.0;
+            let name_rect = Rect::from_min_max(
+                pos2(r.left() + 8.0, r.top()),
+                pos2(r.right() - 8.0 - pills_w - 8.0, r.bottom()),
+            );
+            super::widgets::text_in(p, name_rect, Align2::LEFT_CENTER, name, sans(12.0), t.foreground);
+            let mut x = r.right() - 8.0 - pills_w;
+            let mut tip = String::new();
+            for q in items.iter().take(3) {
+                let pill = Rect::from_min_size(pos2(x, r.center().y - 10.5), vec2(72.0, 21.0));
+                paint_quota_pill(p, t, pill, q);
+                x += 78.0;
+                if !tip.is_empty() {
+                    tip.push('\n');
+                }
+                tip.push_str(&quota_tooltip(name, q));
+            }
+            resp.on_hover_text(tip);
+        }
+        ui.add_space(4.0);
+    }
+}
+
+fn status_zh(status: &str) -> &'static str {
+    if is_running_status(status) {
+        "运行中"
+    } else if is_error_status(status) {
+        "失败"
+    } else if is_done_status(status) {
+        "已完成"
+    } else {
+        match status.trim().to_ascii_lowercase().as_str() {
+            "aborted" | "stopped" | "cancelled" | "canceled" => "已停止",
+            "idle" => "空闲",
+            "queued" => "排队中",
+            _ => "未知",
+        }
+    }
+}
+
+fn quota_tooltip(name: &str, q: &QuotaItem) -> String {
+    let win = if q.window.trim().is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", q.window.trim())
+    };
+    let ratio = quota_ratio(q).map(pct0).unwrap_or_else(|| "--".to_string());
+    match (q.used, q.limit) {
+        (Some(u), Some(l)) if l > 0.0 => format!(
+            "{name}{win}：{ratio}（{} / {}）",
+            super::format::trim_decimals(u, 2),
+            super::format::trim_decimals(l, 2)
+        ),
+        _ => format!("{name}{win}：{ratio}"),
+    }
+}
+
+/// 72×21 额度微胶囊：左弱右强 + 贴底 2px 进度条（`<10%` critical / `<25%` warning）。
+fn paint_quota_pill(p: &egui::Painter, t: &OnyxTokens, rect: Rect, q: &QuotaItem) {
+    let ratio = quota_ratio(q);
+    let tone = quota_tone(ratio, &q.level);
+    let (fg, bar) = match tone {
+        QuotaTone::Ok => (t.foreground, t.primary),
+        QuotaTone::Warning => (t.warning, t.warning),
+        QuotaTone::Critical => (t.error_text(), t.error),
+    };
+    p.rect_filled(rect, CornerRadius::same(6), t.quota_pill());
+    let win = q.window.trim();
+    if !win.is_empty() {
+        let wr = Rect::from_min_max(
+            pos2(rect.left() + 6.0, rect.top()),
+            pos2(rect.center().x + 6.0, rect.bottom()),
+        );
+        super::widgets::text_in(p, wr, Align2::LEFT_CENTER, win, sans(10.5), t.muted_foreground);
+    }
+    let text = ratio.map(pct0).unwrap_or_else(|| "--".to_string());
+    paint_tabular(
+        p,
+        pos2(rect.right() - 6.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        &text,
+        11.0,
+        fg,
+    );
+    if let Some(r) = ratio {
+        let w = (rect.width() * r as f32).clamp(0.0, rect.width());
+        if w > 0.5 {
+            let full = w >= rect.width() - 0.5;
+            let bar_rect = Rect::from_min_max(
+                pos2(rect.left(), rect.bottom() - 2.0),
+                pos2(rect.left() + w, rect.bottom()),
+            );
+            p.rect_filled(
+                bar_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 2,
+                    se: if full { 2 } else { 0 },
+                },
+                bar,
+            );
+        }
+    }
+}
+
+/// 20 格点阵进度条状态。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DotBarState {
+    Running,
+    Warning,
+    Error,
+}
+
+/// `.pt-dot-progress`：13px 高底槽 + 百分比填充 + 右端 2px 前沿光标 + 20 颗 2.5px 圆点。
+pub fn paint_dot_progress(p: &egui::Painter, t: &OnyxTokens, rect: Rect, pct: f32, state: DotBarState) {
+    let pct = pct.clamp(0.0, 1.0);
+    p.rect_filled(rect, CornerRadius::same(6), alpha(t.foreground, 0.035));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, alpha(t.border, 0.8)),
+        StrokeKind::Inside,
+    );
+    let fill_col = match state {
+        DotBarState::Running => alpha(t.foreground, 0.13),
+        DotBarState::Warning => alpha(t.warning, 0.20),
+        DotBarState::Error => alpha(t.error, 0.18),
+    };
+    let fill_w = rect.width() * pct;
+    if fill_w > 0.5 {
+        let full = pct >= 0.999;
+        let fr = Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+        p.rect_filled(
+            fr,
+            if full {
+                CornerRadius::same(6)
+            } else {
+                CornerRadius {
+                    nw: 5,
+                    sw: 5,
+                    ne: 2,
+                    se: 2,
+                }
+            },
+            fill_col,
+        );
+        if !full {
+            let edge_h = rect.height() * 0.62;
+            p.rect_filled(
+                Rect::from_center_size(
+                    pos2(fr.right() - 1.0, rect.center().y),
+                    vec2(2.0, edge_h),
+                ),
+                CornerRadius::same(1),
+                alpha(t.foreground, 0.62),
+            );
+        }
+    }
+    let cell = rect.width() / 20.0;
+    for i in 0..20 {
+        let filled = pct >= 0.999 || (pct > 0.0 && ((i as f32 + 0.5) / 20.0) <= pct);
+        let c = pos2(rect.left() + cell * (i as f32 + 0.5), rect.center().y);
+        p.circle_filled(
+            c,
+            1.25,
+            alpha(t.foreground, if filled { 0.58 } else { 0.22 }),
+        );
+    }
+}
