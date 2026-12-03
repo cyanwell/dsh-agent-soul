@@ -805,7 +805,7 @@ async function writeFileAtomic(file, text) {
 //   不新建第二套宿主：配置、协议、key 来源、运行统计都跟对话主链路共用一份。
 /** Inject page credentials only when the HTML lacks an actual token assignment. */
 export function injectPage(html, pageInject = '') {
-  if (typeof html !== 'string' || /window\.__SOUL_TOKEN\s*=/.test(html)) return html
+  if (typeof html !== 'string' || /window\.__SOUL_TOKEN\s*=(?!=)/.test(html)) return html
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 

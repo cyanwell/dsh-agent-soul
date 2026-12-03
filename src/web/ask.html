@@ -133,7 +133,7 @@
     var ta = box.querySelector('textarea');
 
     bm.onclick = function () { box.classList.add('open'); ta.focus(); };
-    box.querySelector('.b-cancel').onclick = function () { box.classList.remove('open'); };
+    box.querySelector('.b-cancel').onclick = function () { box.classList.remove('open'); load(); };
     box.querySelector('.b-send').onclick = function () { send(q.id, ta.value, el); };
 
     by.onclick = function () { send(q.id, '是', el); };
@@ -143,29 +143,64 @@
 
   // ★ /api/answer 要令牌（auth.mjs 的 GUARDED）。令牌照其它页面的取法：服务端同源注入的 window.__SOUL_TOKEN，
   //   放在 X-Soul-Token 头里（不拼进地址）。以前这里没带，回答一律被 401 挡下 ——「提示音响了 → 去回答」这条路是断的。
-  // ★ 只能这样先取到变量里再判：server.mjs 的 injectPage() 看到页面里有「令牌名 + 空白 + 等号」就认为页面
-  //   自己赋过值、不再注入 —— 写成「令牌名 === 'string'」会被它误认，页面反而拿不到令牌。
+  // ★ 页面开着的时候令牌换了（data/token.txt 被删、内核换了数据目录）：401 时重新取一次本页（同源 GET，
+  //   和打开页面时拿到令牌是同一条路，不是新开的口），用新令牌再送一次 —— 已经写好的回答不用重打。
+  //   新令牌只放在本地变量里：不给那个全局赋值（injectPage() 认的就是「给它赋值」，页面里写了就不再注入）；
+  //   下面那个正则里点号带了反斜杠，字面上不是「令牌名 + 等号」，也不会被它误认。
+  var freshToken = '';
+  function token() {
+    if (freshToken) return freshToken;
+    var t = window.__SOUL_TOKEN;
+    return typeof t === 'string' ? t : '';
+  }
+  function refetchToken() {
+    return fetch(location.pathname, { cache: 'no-store' }).then(function (r) { return r.ok ? r.text() : ''; }).then(function (html) {
+      var m = /window\.__SOUL_TOKEN=("[^"]*")/.exec(String(html || ''));
+      var t = '';
+      try { t = m ? JSON.parse(m[1]) : ''; } catch (e) { t = ''; }
+      if (t && t !== token()) { freshToken = t; return true; }
+      return false;
+    }, function () { return false; });
+  }
+  function postAnswer(id, text) {
+    var headers = { 'content-type': 'application/json' };
+    var tok = token();
+    if (tok) headers['X-Soul-Token'] = tok;
+    return fetch('/api/answer', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({ questionId: id, text: String(text).trim(), by: 'ask-page' })
+    });
+  }
+
+  var sending = 0;
   function send(id, text, el) {
     if (!text || !String(text).trim()) return;
     var btns = el.querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) btns[i].disabled = true;
-    var headers = { 'content-type': 'application/json' };
-    var tok = window.__SOUL_TOKEN;
-    if (typeof tok === 'string' && tok) headers['X-Soul-Token'] = tok;
-    fetch('/api/answer', {
-      method: 'POST',
-      headers: headers,
-      body: JSON.stringify({ questionId: id, text: String(text).trim(), by: 'ask-page' })
+    sending += 1;
+    postAnswer(id, text).then(function (r) {
+      if (r.status !== 401) return r;
+      return refetchToken().then(function (changed) { return changed ? postAnswer(id, text) : r; });
     }).then(function (r) {
-      if (r.status === 401) throw new Error('令牌不对或已过期（内核重启过？）—— 刷新本页再试');
+      if (r.status === 401) throw new Error('令牌不对：内核的令牌（data/token.txt）换过了 —— 刷新本页再试');
       return r.json();
     }).then(function (j) {
       if (!j || !j.ok) throw new Error((j && j.error) || '回答没写进去');
+      sending -= 1;
+      var box = el.querySelector('.custom');
+      if (box) box.classList.remove('open');
       load();
     }).catch(function (e) {
+      sending -= 1;
       for (var i = 0; i < btns.length; i++) btns[i].disabled = false;
       alert('没送出去：' + e.message);
     });
+  }
+
+  // ★ 自动刷新不许冲掉正在写的回答：有「自己写…」框开着、或者正在送出时，只更新计数、不重建卡片
+  function editing() {
+    return sending > 0 || Boolean(openBox.querySelector('.custom.open'));
   }
 
   function load() {
@@ -173,6 +208,7 @@
       var open = (j && j.open) || [];
       var answered = (j && j.answered) || [];
       nopen.textContent = String(open.length);
+      if (editing()) return;
       openBox.innerHTML = '';
       doneBox.innerHTML = '';
       if (!open.length) {
@@ -189,7 +225,7 @@
   }
 
   load();
-  setInterval(load, 10000);
+  setInterval(function () { load(); }, 10000);
 })();
 </script>
 </body>

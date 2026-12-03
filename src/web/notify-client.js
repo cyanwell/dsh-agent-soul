@@ -10,7 +10,10 @@
  *   每个页面各挂一条长连接的话，开到第 6 个页面别的请求就全卡住了。
  *   所以用 Web Locks 选一个「领头」页面连事件流，收到的事件经 BroadcastChannel 转给同一浏览器里的其它页面；
  *   领头页关掉后，排队的下一个页面自动接手。没有 Web Locks（例如用局域网地址打开、不是安全上下文）就改用短轮询。
- * ★ 同一条事件只由一个页面出声：用 Web Locks + localStorage 跨页「认领」。
+ * ★ 同一条事件只由一个页面出声：每条事件一把 Web Lock（ifAvailable），先拿到的页面出声、攥一分钟，别的页面拿不到就不响。
+ *   锁由浏览器统一管、跨页面强一致；localStorage 不是（各页面各有缓存、改动异步同步过去），只在没有 Web Locks 的短轮询那条路上用。
+ *   浏览器阻止本站 Cookie 时，Web Locks 和 localStorage 一起被拒（BroadcastChannel 还能用）：各页面各自短轮询，
+ *   认领后经 BroadcastChannel 广播「这一条我放了」，别的页面就不再响。
  *   已经解锁声音的页面当场认领；没解锁的等 1.1 秒以上再认领（可见的先于后台的）——
  *   后台页面的定时器会被浏览器压到约 1 秒一次，等得不够久的话，一个能出声的后台页面会输给一个出不了声的前台页面。
  * ★ 去重认 (seq, ts) 而不是只认 seq：内核的 seq 可能倒退（只读模式不落盘、state.json 丢了、写盘前崩了），
@@ -29,6 +32,7 @@
   var LOCKED_CLAIM_DELAY_MS = 1100; // 没解锁声音的页面晚这么久再认领（> 后台定时器约 1 秒的节流）
   var CLAIM_KEY = 'agentsoul.notify.played';
   var CLAIM_FRESH_MS = 120000;
+  var CLAIM_HOLD_MS = 60000;       // 认领到的那把锁攥多久（> STALE_MS：过了这么久的事件本来就不放了）
   var POLL_MS = 4000;
   var MAX_BUFFERS = 24;
   var AUDIO_PREFIX = '/api/notify/';
@@ -42,6 +46,7 @@
     ctx: null,
     lastSeq: 0,
     lastTs: 0,
+    synced: false,                 // 和内核对上过（事件流连上过 / 轮询成功过一次）：之前的旧事件不补放
     es: null,
     retry: 0,
     reconnectTimer: null,
@@ -60,16 +65,6 @@
 
   var hasLocks = false;
   try { hasLocks = Boolean(navigator.locks && typeof navigator.locks.request === 'function'); } catch (e) { hasLocks = false; }
-  // ★ 跨页认领靠 localStorage。浏览器禁了它（例如对本站「阻止所有 Cookie」）时，每个页面都会以为是自己认领到的、
-  //   开几个页面就响几遍 —— 这时只让领头页出声，跟随页不出声。
-  var storageOk = (function () {
-    try {
-      var k = CLAIM_KEY + '.probe';
-      window.localStorage.setItem(k, '1');
-      window.localStorage.removeItem(k);
-      return true;
-    } catch (e) { return false; }
-  })();
   var bc = null;
   try { if (typeof BroadcastChannel === 'function') bc = new BroadcastChannel(CHANNEL); } catch (e) { bc = null; }
 
@@ -256,17 +251,53 @@
     return typeof c.ts !== 'number' || typeof ts !== 'number' || c.ts >= ts;
   }
 
+  // 别的页面经 BroadcastChannel 说过「这一条我放了」的（只在没有 Web Locks 时用；只留最近几十条）
+  var bcClaims = [];
+  function noteBcClaim(d) {
+    if (!d || typeof d.seq !== 'number') return;
+    bcClaims.push({ seq: d.seq, ts: d.ts });
+    if (bcClaims.length > 50) bcClaims.shift();
+  }
+  function claimedViaBc(seq, ts) {
+    return bcClaims.some(function (c) { return c.seq === seq && c.ts === ts; });
+  }
+
+  /**
+   * 没有 Web Locks 时的认领（短轮询那条路）：localStorage 里记最后认领的那一条，并经 BroadcastChannel 告诉别的页面。
+   * ★ 浏览器「阻止 Cookie」时 localStorage 和 Web Locks 一起被拒（2026-12 用无界面 Edge 实测：两者都 SecurityError，
+   *   BroadcastChannel 照常能用）—— 各页面各自短轮询，只有这条广播能让它们知道「别的页面已经放过了」。
+   *   各页面轮询的时刻是错开的（打开的时间不同），先拿到的那个认领并广播，后拿到的就不再响。
+   */
+  function claimWithoutLocks(seq, ts) {
+    if (claimedViaBc(seq, ts) || claimedAlready(readClaim(), seq, ts)) return false;
+    try { window.localStorage.setItem(CLAIM_KEY, JSON.stringify({ seq: seq, ts: ts, at: Date.now() })); } catch (e) { /* 存不了就靠下面的广播 */ }
+    noteBcClaim({ seq: seq, ts: ts });
+    if (bc) { try { bc.postMessage({ t: 'claimed', seq: seq, ts: ts }); } catch (e) { /* 广播不出去就算了 */ } }
+    return true;
+  }
+
+  /**
+   * 认领一条事件：认领到的页面才出声。
+   * ★ 有 Web Locks：每条事件一把锁（名字带 seq 与 ts），ifAvailable —— 拿到的页面出声并攥 CLAIM_HOLD_MS，
+   *   其余页面拿不到（回调收到 null）就不响。锁的归属由浏览器统一判，跨页面强一致。
+   *   以前是「一把锁排队 + 锁里读写 localStorage」：localStorage 在页面之间不是强一致的
+   *   （Chromium 各渲染进程各有一份缓存、别的页面的改动异步同步过来；Firefox 一个任务里读的是快照），
+   *   两个都已解锁、当场认领的页面可能都读到「还没人认领」，一条响两遍；浏览器禁了 localStorage 时
+   *   只能退成「只让领头页出声」，领头页没被点过就谁都不响。
+   */
   function claim(seq, ts) {
     if (typeof seq !== 'number') return Promise.resolve(true);
-    var check = function () {
-      if (claimedAlready(readClaim(), seq, ts)) return false;
-      try { window.localStorage.setItem(CLAIM_KEY, JSON.stringify({ seq: seq, ts: ts, at: Date.now() })); } catch (e) { /* 存不了就当自己认领了 */ }
-      return true;
-    };
-    if (hasLocks) {
-      try { return navigator.locks.request(PLAY_LOCK, check).catch(check); } catch (e) { /* 退回无锁版本 */ }
-    }
-    return Promise.resolve(check());
+    if (!hasLocks) return Promise.resolve(claimWithoutLocks(seq, ts));
+    return new Promise(function (resolve) {
+      var name = PLAY_LOCK + ':' + seq + ':' + (typeof ts === 'number' ? ts : '');
+      try {
+        navigator.locks.request(name, { ifAvailable: true }, function (lock) {
+          if (!lock) { resolve(false); return false; }
+          resolve(true);
+          return new Promise(function (r) { setTimeout(r, CLAIM_HOLD_MS); });
+        }).catch(function () { resolve(claimWithoutLocks(seq, ts)); });
+      } catch (e) { resolve(claimWithoutLocks(seq, ts)); }
+    });
   }
 
   /** 认领前等多久：已解锁声音的页面当场认领；没解锁的等 1.1 秒以上（可见的先于后台的）。 */
@@ -281,18 +312,22 @@
     return !(typeof ev.ts === 'number' && ev.ts > state.lastTs);
   }
 
+  function markSeen(ev) {
+    if (!ev || ev.type !== 'notify') return;
+    if (typeof ev.seq === 'number') state.lastSeq = ev.seq;
+    if (typeof ev.ts === 'number' && ev.ts > state.lastTs) state.lastTs = ev.ts;
+  }
+
   // —— 事件 ——
   function handleEvent(ev) {
     if (!ev || ev.type !== 'notify') return;
     if (seenBefore(ev)) return;
-    if (typeof ev.seq === 'number') state.lastSeq = ev.seq;
-    if (typeof ev.ts === 'number' && ev.ts > state.lastTs) state.lastTs = ev.ts;
+    markSeen(ev);
     state.lastEvent = ev;
     state.listeners.slice().forEach(function (fn) { try { fn(ev); } catch (e) { /* 监听者的错不影响播放 */ } });
     if (ev.sink !== 'web' && ev.sink !== 'all') return;
     if (typeof ev.ts === 'number' && Math.abs(Date.now() - ev.ts) > STALE_MS) return;
     if (!ev.audio || !safeUrl(ev.audio.url)) return;
-    if (!storageOk && state.role === 'follower') return;
     var go = function () {
       claim(ev.seq, ev.ts).then(function (mine) { if (mine) play(ev.audio.url, ev.audio.volume); });
     };
@@ -309,7 +344,8 @@
   }
 
   function stopPolling() {
-    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    // clearTimeout / clearInterval 清的是同一张表：错开相位的那个一次性定时器也清得掉
+    if (state.pollTimer) { clearTimeout(state.pollTimer); clearInterval(state.pollTimer); state.pollTimer = null; }
   }
 
   function startPolling() {
@@ -317,11 +353,27 @@
     var tick = function () {
       fetch('/api/notify/recent?client=web&after=' + state.lastSeq, { cache: 'no-store', headers: headers(), credentials: 'same-origin' })
         .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (j) { if (j && Array.isArray(j.items)) j.items.forEach(dispatch); })
+        .then(function (j) {
+          if (!j || !Array.isArray(j.items)) return;
+          // ★ 页面刚打开、还没和内核对上过：第一次只记下进度，不把打开之前的旧事件（30 秒内的）补放一遍 ——
+          //   和事件流不带 after 时一致。以前每开一个页面，就把半分钟内响过的提示音再放一遍。
+          if (!state.synced) {
+            state.synced = true;
+            j.items.forEach(markSeen);
+            if (typeof j.seq === 'number' && j.seq > state.lastSeq) state.lastSeq = j.seq;
+            return;
+          }
+          j.items.forEach(dispatch);
+        })
         .catch(function () { /* 内核没起来时不吵，下一轮再试 */ });
     };
     tick();
-    state.pollTimer = setInterval(tick, POLL_MS);
+    // ★ 每个页面的轮询相位随机错开：同时打开的几个页面（浏览器恢复会话）不会一直在同一毫秒拿到同一条、同时认领
+    state.pollTimer = setTimeout(function () {
+      if (!state.pollTimer) return;
+      tick();
+      state.pollTimer = setInterval(tick, POLL_MS);
+    }, Math.floor(Math.random() * POLL_MS));
   }
 
   function connect() {
@@ -336,7 +388,7 @@
       return;
     }
     state.es = es;
-    es.onopen = function () { state.retry = 0; stopPolling(); };
+    es.onopen = function () { state.retry = 0; state.synced = true; stopPolling(); };
     es.onmessage = function (m) {
       var ev = null;
       try { ev = JSON.parse(m.data); } catch (e) { ev = null; }
@@ -363,22 +415,28 @@
   });
 
   function start() {
+    if (bc) {
+      bc.onmessage = function (m) {
+        var d = m && m.data;
+        if (!d) return;
+        if (d.t === 'event') handleEvent(d.ev);
+        else if (d.t === 'claimed') noteBcClaim(d);
+      };
+    }
     if (!hasLocks || !bc) {
       state.role = 'poll';
       startPolling();
       return;
     }
     state.role = 'follower';
-    bc.onmessage = function (m) {
-      var d = m && m.data;
-      if (d && d.t === 'event') handleEvent(d.ev);
-    };
     // ★ 拿到锁就一直攥着（回调返回一个永远不完成的 Promise），页面关掉时浏览器自动放锁，排队的下一个页面接手
     navigator.locks.request(LEADER_LOCK, function () {
       state.role = 'leader';
       connect();
       return new Promise(function () {});
     }).catch(function () {
+      // 锁被拒（浏览器阻止了本站的存储）：之后认领也不再去试锁
+      hasLocks = false;
       state.role = 'poll';
       startPolling();
     });

@@ -7,10 +7,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { speechUrl, apiHostOf, synthApi, redactSecret } from '../src/notify/tts-api.mjs';
-import { buildSapiRequest, createLocalTts, SAPI_SCRIPT } from '../src/notify/tts-local.mjs';
+import { buildSapiRequest, createLocalTts, SAPI_SCRIPT, LOCAL_WAV_MAX_BYTES } from '../src/notify/tts-local.mjs';
 import { powershellArgs, parseEnvelope, runPowerShell } from '../src/notify/powershell.mjs';
 import { createKeyStore, secretFileOf, DPAPI_SCRIPT, TTS_KEY_ENV } from '../src/notify/secret.mjs';
-import { parseWav } from '../src/notify/wav.mjs';
+import { parseWav, encodePcm16Wav } from '../src/notify/wav.mjs';
 import { toneWav, tmpDir, rmDir, sleep } from './notify-helpers.mjs';
 
 const SKIP_SAPI = process.platform !== 'win32' || process.env.AGENT_SOUL_TEST_NO_SAPI === '1';
@@ -204,6 +204,38 @@ test('本机合成：信封解析、失败与超时的中文报错；非 Windows
   assert.equal(linux.available(), false);
   await assert.rejects(linux.synth({ text: 'x' }), (e) => e.code === 'TTS_UNAVAILABLE' && /只支持 Windows/.test(e.message));
   assert.equal((await linux.voices()).available, false);
+});
+
+test('本机合成的异常输入：只有标点（没念出声音）、结果太长，都报人话；上限在 PowerShell 转 base64 之前就判', async () => {
+  const req = JSON.parse(buildSapiRequest({ op: 'speak', text: '你好' }).stdin);
+  assert.equal(req.maxBytes, LOCAL_WAV_MAX_BYTES, '上限作为数据走 stdin，不进命令行');
+  assert.ok(LOCAL_WAV_MAX_BYTES * 4 / 3 + 16 < 32 * 1024 * 1024, '上限转成 base64 后仍在 stdout 的 32 MB 以内，「太长」一定先于「输出过大」');
+  const iCheck = SAPI_SCRIPT.indexOf('$req.maxBytes');
+  assert.ok(iCheck > 0 && iCheck < SAPI_SCRIPT.indexOf('ToBase64String($wav'), '先判大小、再转 base64');
+  assert.doesNotThrow(() => powershellArgs(SAPI_SCRIPT), '加的那一行也没有双引号与反斜杠');
+
+  const silent = encodePcm16Wav(new Float32Array(0), { sampleRate: 22050, channels: 1 });
+  const tts = createLocalTts({
+    platform: 'win32',
+    run: async ({ stdin }) => {
+      const r = JSON.parse(stdin);
+      if (r.text === 'long') return { code: 1, stdout: Buffer.from('ERR:' + Buffer.from('AS_TOO_LONG').toString('base64')), stderr: '' };
+      return { code: 0, stdout: Buffer.from('OK:' + silent.toString('base64')), stderr: '' };
+    },
+  });
+  await assert.rejects(tts.synth({ text: '。。。！' }), (e) => e.code === 'TTS_FAILED' && /没念出任何声音.*标点或符号/.test(e.message));
+  await assert.rejects(tts.synth({ text: 'long' }), (e) => e.code === 'TTS_FAILED' && /太长.*写短一些.*语速调快/.test(e.message));
+});
+
+test('本机合成（真跑 Windows SAPI）：异常输入 —— 只有标点报人话；表情符号、孤立代理项、像 SSML 的尖括号都当普通文字念', { skip: SKIP_SAPI ? '非 Windows 或设置了 AGENT_SOUL_TEST_NO_SAPI=1' : false }, async (t) => {
+  const tts = createLocalTts();
+  const v = await tts.voices({ refresh: true });
+  if (!v.available || !v.local.length) { t.skip('本机没有可用的 SAPI 语音：' + (v.error || '空列表')); return; }
+  await assert.rejects(tts.synth({ text: '。。。！' }), /没念出任何声音/);
+  for (const text of ['😀😀', 'ab\ud800cd', '<speak>hi</speak> & <b>']) {
+    const info = parseWav(await tts.synth({ text }));
+    assert.ok(info.durationMs > 100, JSON.stringify(text) + ' → ' + info.durationMs + 'ms');
+  }
 });
 
 test('本机合成（真跑 Windows SAPI）：列出语音、合成一句带引号的中文', { skip: SKIP_SAPI ? '非 Windows 或设置了 AGENT_SOUL_TEST_NO_SAPI=1' : false }, async (t) => {
