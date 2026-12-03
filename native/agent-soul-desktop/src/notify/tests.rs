@@ -1949,3 +1949,325 @@ fn toasts_stay_clear_of_right_side_panel_and_bottom_bar() {
     assert!(rect.width() >= 200.0 && rect.height() > 40.0);
     svc.shutdown();
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 真内核联调（默认跳过；夹具与令牌都不进仓库）
+//
+// 在隔离环境里起好集成分支的内核后：
+//   1. 用录制脚本把 /api/notify/* 的真实响应存到一个临时目录，然后
+//      $env:AS_NOTIFY_FIXTURES='<目录>'; cargo test ... real_kernel_fixtures -- --ignored
+//   2. $env:AS_NOTIFY_LIVE_BASE='http://127.0.0.1:<端口>'; $env:AS_NOTIFY_LIVE_TOKEN_FILE='<dataDir>\token.txt'
+//      cargo test ... real_kernel_live -- --ignored --test-threads=1
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn fixture_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(
+        std::env::var("AS_NOTIFY_FIXTURES").expect("请设置 AS_NOTIFY_FIXTURES 指向录制好的夹具目录"),
+    )
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    let p = fixture_dir().join(name);
+    std::fs::read(&p).unwrap_or_else(|e| panic!("读取夹具 {} 失败: {e}", p.display()))
+}
+
+fn fixture_json(name: &str) -> Value {
+    serde_json::from_slice(&fixture_bytes(name)).unwrap_or_else(|e| panic!("夹具 {name} 不是 JSON: {e}"))
+}
+
+#[test]
+#[ignore = "需要先从真内核录制夹具：设置 AS_NOTIFY_FIXTURES"]
+fn real_kernel_fixtures_parse() {
+    let base = "http://127.0.0.1:7310";
+    // 配置：默认值与约定一致；只读的密钥字段读得到
+    let v = fixture_json("config-default.json");
+    assert!(NotifyConfig::looks_like_config(&v));
+    let cfg = NotifyConfig::from_value(&v);
+    let mut want = NotifyConfig::default();
+    want.tts.api.key_source = "none".into();
+    assert_eq!(cfg, want, "真内核的默认配置应与约定默认值一致");
+    let saved = NotifyConfig::from_value(&fixture_json("config-saved.json"));
+    assert_eq!(saved.events.attention.sound.mode, "tts");
+    assert_eq!(saved.events.attention.sound.text, "需要你来看一下");
+    assert_eq!(saved.events.done.sound.mode, "phrase");
+    assert!(saved.events.done.sound.phrase_id.as_deref().is_some_and(valid_audio_id));
+    assert_eq!(NotifyConfig::from_value(&fixture_json("config-volume55.json")).volume, 55);
+    let bad = fixture_bytes("config-400.json");
+    let msg = describe_http_failure(http::StatusCode::BAD_REQUEST, &bad, "保存提示音设置");
+    assert!(msg.starts_with("保存提示音设置失败：音量要是 0 到 100 之间的整数"), "{msg}");
+
+    // 语音列表
+    let voices = NotifyVoices::from_value(&fixture_json("voices.json"));
+    assert!(voices.available);
+    assert!(!voices.local.is_empty() && voices.local.iter().all(|x| !x.name.is_empty()));
+
+    // 合成结果
+    let tts = NotifyTtsResult::from_value(&fixture_json("tts.json")).unwrap();
+    assert_eq!(tts.url, format!("/api/notify/audio/{}", tts.id));
+    assert!(tts.bytes > 0 && tts.duration_ms > 0);
+    assert!(resolve_audio_path(&tts.url, base).is_ok());
+
+    // 常用语音：新增、改、列表（ISO 时间、url）
+    let added = NotifyPhrase::from_response(&fixture_json("phrase-add.json")).unwrap();
+    assert!(added.pinned);
+    assert!(added.created_at_ms.is_some() && added.last_used_at_ms.is_some());
+    assert_eq!(added.url.as_deref(), Some(format!("/api/notify/audio/{}", added.id).as_str()));
+    let updated = NotifyPhrase::from_response(&fixture_json("phrase-update.json")).unwrap();
+    assert_eq!(updated.id, added.id);
+    assert!(!updated.pinned);
+    let list = parse_phrase_list(&fixture_json("phrases.json"));
+    assert!(list.len() >= 2);
+    for p in &list {
+        assert!(p.created_at_ms.is_some_and(|t| t > 1_700_000_000_000), "{p:?}");
+        let url = p.audio_url().unwrap();
+        assert_eq!(resolve_audio_path(&url, base).unwrap(), url);
+    }
+    assert_eq!(fixture_json("phrase-delete.json")["ok"], json!(true));
+
+    // 音频：真内核出的 WAV 都能规整、缩放，时长与 durationMs 吻合
+    let wav = fixture_bytes("audio-phrase.wav");
+    let layout = parse_wav(&wav).unwrap();
+    assert!(layout.format.supports_gain());
+    let prepared = prepare_wav_for_playback(&wav, 0.5).unwrap();
+    assert!(prepared.scaled);
+    let diff = (prepared.duration.as_millis() as i64 - added.duration_ms as i64).abs();
+    assert!(diff <= 30, "估算时长 {:?} 与内核 durationMs {} 不符", prepared.duration, added.duration_ms);
+    for name in ["chime-attention.wav", "chime-done.wav"] {
+        let w = fixture_bytes(name);
+        let p = prepare_wav_for_playback(&w, 0.7).unwrap();
+        assert!(p.scaled && p.clipped_samples == 0, "{name}");
+        assert!(p.duration > Duration::from_millis(300) && p.duration < Duration::from_secs(3), "{name}");
+    }
+
+    // 事件流：原始字节任意切分都解析出 4 条（chime / tts / phrase / 常用语音被删后的回退）
+    let raw = fixture_bytes("stream.txt");
+    for step in [1usize, 3, 7, 64, raw.len()] {
+        let mut parser = SseParser::new();
+        let mut items = Vec::new();
+        for chunk in raw.chunks(step) {
+            items.extend(parser.push(chunk));
+        }
+        assert!(items.iter().any(|i| *i == SseItem::Comment("connected".into())));
+        let events: Vec<NotifyEvent> = events_only(&items)
+            .into_iter()
+            .filter(|(t, _, _)| is_notify_event_type(t))
+            .filter_map(|(_, d, _)| NotifyEvent::from_json_str(&d))
+            .collect();
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2, 3, 4], "切分 {step}");
+        let modes: Vec<Option<String>> = events
+            .iter()
+            .map(|e| e.audio.as_ref().and_then(|a| a.mode.clone()))
+            .collect();
+        assert_eq!(
+            modes,
+            vec![Some("chime".into()), Some("tts".into()), Some("phrase".into()), Some("chime".into())]
+        );
+        for e in &events {
+            assert!(e.is_for_native() && e.test && e.source == "test");
+            assert_eq!(e.audio.as_ref().unwrap().volume, Some(70));
+            assert!(resolve_audio_path(&e.audio.as_ref().unwrap().url, base).is_ok());
+        }
+        assert!(events[..3].iter().all(|e| e.fallback.is_none()));
+        assert_eq!(events[3].fallback.as_deref(), Some("chime"));
+        assert!(events[3].fallback_reason.as_deref().unwrap_or("").contains("常用语音"));
+    }
+
+    // 轮询：after 与 seq
+    let (items, latest) = parse_recent(&fixture_json("recent.json"));
+    assert_eq!(items.len(), 4);
+    assert_eq!(latest, Some(4));
+    let (items, latest) = parse_recent(&fixture_json("recent-after2.json"));
+    assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(latest, Some(4));
+    let mut tracker = SeqTracker::default();
+    assert!(tracker.accept_poll(items, latest, now_ms(), 120_000).is_empty(), "第一次只建基线");
+    assert_eq!(tracker.last_seq(), Some(4));
+    // 带 client=native 轮询之后，内核把原生端算作在线
+    let st = fixture_json("status-polling.json");
+    assert_eq!(st["nativePolling"], json!(true));
+    assert_eq!(st["clients"]["native"], json!(0));
+    assert_eq!(st["sinkNow"], json!("native"));
+}
+
+/// 不经服务直接发一个只读 GET（看内核状态用）。
+fn live_get(base: &str, path: &str) -> Value {
+    let addr = base.trim_start_matches("http://");
+    let mut s = TcpStream::connect(addr).expect("连接内核");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    serde_json::from_str(body).unwrap_or(Value::Null)
+}
+
+#[test]
+#[ignore = "需要隔离环境里起好的真内核：设置 AS_NOTIFY_LIVE_BASE 与 AS_NOTIFY_LIVE_TOKEN_FILE"]
+fn real_kernel_live_service_roundtrip() {
+    let base = std::env::var("AS_NOTIFY_LIVE_BASE").expect("AS_NOTIFY_LIVE_BASE");
+    let token_file = std::env::var("AS_NOTIFY_LIVE_TOKEN_FILE").expect("AS_NOTIFY_LIVE_TOKEN_FILE");
+    let token = std::fs::read_to_string(token_file).expect("读取令牌文件").trim().to_string();
+    let wait = Duration::from_secs(20);
+
+    // ── 1. 连上事件流，设置接口全链路 ──
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&base, Some(token.clone()), None, PlaybackBackend::Capture(tx), NotifyOptions::default()).unwrap();
+    let deadline = Instant::now() + wait;
+    while !matches!(svc.status_snapshot().status, StreamStatus::Connected { .. }) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(svc.status_snapshot().status, StreamStatus::Connected { .. }), "{:?}", svc.status_snapshot());
+    let st = live_get(&base, "/api/notify/status");
+    assert_eq!(st["clients"]["native"], json!(1), "内核应看到一个原生端连接: {st}");
+    let mut inbox = UiInbox::default();
+
+    svc.send(NotifyCommand::FetchConfig);
+    let Some(NotifyUiEvent::Config(Ok(cfg))) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::Config(_))) else {
+        panic!("读取配置失败");
+    };
+    let original_volume = cfg.volume;
+    // 恢复成普通提示音，免得受前面录制时的设置影响
+    svc.send(NotifyCommand::SaveConfig(json!({
+        "volume": 40, "playOn": "auto",
+        "events": { "attention": { "sound": { "mode": "chime" } }, "done": { "sound": { "mode": "chime" } } }
+    })));
+    let Some(NotifyUiEvent::ConfigSaved(Ok(saved))) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))) else {
+        panic!("保存配置失败");
+    };
+    assert_eq!(saved.volume, 40);
+
+    // 界面上的数值范围与内核校验逐个边界对一遍
+    let lo = json!({ "cooldownSec": COOLDOWN_SEC_RANGE.start(), "events": { "done": { "minTurnSec": MIN_TURN_SEC_RANGE.start() } },
+                     "cache": { "maxEntries": CACHE_MAX_ENTRIES_RANGE.start(), "maxMB": CACHE_MAX_MB_RANGE.start() } });
+    let hi = json!({ "cooldownSec": COOLDOWN_SEC_RANGE.end(), "events": { "done": { "minTurnSec": MIN_TURN_SEC_RANGE.end() } },
+                     "cache": { "maxEntries": CACHE_MAX_ENTRIES_RANGE.end(), "maxMB": CACHE_MAX_MB_RANGE.end() } });
+    for ok in [lo, hi] {
+        svc.send(NotifyCommand::SaveConfig(ok.clone()));
+        let Some(NotifyUiEvent::ConfigSaved(r)) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))) else {
+            panic!("没有保存结果");
+        };
+        assert!(r.is_ok(), "边界值 {ok} 应被内核接受: {r:?}");
+    }
+    for bad in [
+        json!({ "cooldownSec": COOLDOWN_SEC_RANGE.end() + 1 }),
+        json!({ "events": { "done": { "minTurnSec": MIN_TURN_SEC_RANGE.end() + 1 } } }),
+        json!({ "cache": { "maxEntries": CACHE_MAX_ENTRIES_RANGE.start() - 1 } }),
+        json!({ "cache": { "maxMB": CACHE_MAX_MB_RANGE.end() + 1 } }),
+    ] {
+        svc.send(NotifyCommand::SaveConfig(bad.clone()));
+        let Some(NotifyUiEvent::ConfigSaved(r)) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))) else {
+            panic!("没有保存结果");
+        };
+        assert!(r.is_err(), "越界值 {bad} 应被内核拒绝");
+    }
+    svc.send(NotifyCommand::SaveConfig(json!({ "cooldownSec": 3, "events": { "done": { "minTurnSec": 5 } }, "cache": { "maxEntries": 200, "maxMB": 50 } })));
+    assert!(matches!(inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_))), Some(NotifyUiEvent::ConfigSaved(Ok(_)))));
+
+    svc.send(NotifyCommand::FetchVoices);
+    let Some(NotifyUiEvent::Voices(Ok(voices))) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::Voices(_))) else {
+        panic!("读取语音列表失败");
+    };
+    assert!(voices.available || voices.error.is_some());
+
+    // 测试事件：经事件流到达、按音量 40 播放、右下角出提示
+    while rx.try_recv().is_ok() {}
+    svc.send(NotifyCommand::SendTest { kind: NotifyKind::Done });
+    assert!(matches!(
+        inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::TestSent { .. })),
+        Some(NotifyUiEvent::TestSent { result: Ok(()), .. })
+    ));
+    let clip = rx.recv_timeout(wait).expect("测试事件应经事件流播放");
+    assert!(parse_wav(&clip).unwrap().format.supports_gain());
+    let toasts = svc.take_visible_toasts(Instant::now());
+    assert!(toasts.iter().any(|t| t.title == "测试提示音" && t.kind == Some(NotifyKind::Done)), "{toasts:?}");
+
+    // 语音播报试听（本机合成）
+    if voices.available {
+        svc.send(NotifyCommand::PreviewTts { text: "联调试听".into(), engine: Some("local".into()), voice: None, volume: 60 });
+        let Some(NotifyUiEvent::Played { result, .. }) = inbox.wait(&svc, Duration::from_secs(60), |e| matches!(e, NotifyUiEvent::Played { .. })) else {
+            panic!("没有试听结果");
+        };
+        let r = result.expect("试听应成功");
+        assert!(r.scaled && r.duration_ms > 200);
+        rx.recv_timeout(wait).expect("试听应播放");
+
+        // 常用语音：新增 → 列表 → 播放（用内核给的 url）→ 改名 → 删除
+        svc.send(NotifyCommand::AddPhrase { text: "联调常用语音".into(), name: Some("联调".into()), engine: Some("local".into()), voice: None });
+        let Some(NotifyUiEvent::PhraseAdded(Ok(Some(p)))) = inbox.wait(&svc, Duration::from_secs(60), |e| matches!(e, NotifyUiEvent::PhraseAdded(_))) else {
+            panic!("新增常用语音失败");
+        };
+        assert!(p.pinned && p.url.is_some() && p.created_at_ms.is_some());
+        let Some(NotifyUiEvent::Phrases(Ok(list))) = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::Phrases(_))) else {
+            panic!("新增后应刷新列表");
+        };
+        assert!(list.iter().any(|x| x.id == p.id));
+        svc.send(NotifyCommand::PlayPhrase { id: p.id.clone(), url: p.audio_url(), label: "联调".into(), volume: 80 });
+        assert!(matches!(
+            inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::Played { .. })),
+            Some(NotifyUiEvent::Played { result: Ok(_), .. })
+        ));
+        svc.send(NotifyCommand::UpdatePhrase { id: p.id.clone(), name: Some("联调改名".into()), pinned: None });
+        assert!(matches!(
+            inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::PhraseUpdated { .. })),
+            Some(NotifyUiEvent::PhraseUpdated { result: Ok(()), .. })
+        ));
+        svc.send(NotifyCommand::DeletePhrase { id: p.id.clone() });
+        assert!(matches!(
+            inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::PhraseDeleted { .. })),
+            Some(NotifyUiEvent::PhraseDeleted { result: Ok(()), .. })
+        ));
+    }
+    assert!(svc.shutdown_within(Duration::from_secs(3)));
+    drop(svc);
+
+    // ── 2. 事件流连不上（32 个连接占满 → 503）：退回轮询，带 client=native 仍算在线，事件照样路由到本端 ──
+    let deadline = Instant::now() + wait;
+    while live_get(&base, "/api/notify/status")["clients"]["native"] != json!(0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let addr = base.trim_start_matches("http://").to_string();
+    let mut hogs = Vec::new();
+    for _ in 0..64 {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        write!(s, "GET /api/notify/stream?client=web HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        hogs.push(s);
+        let st = live_get(&base, "/api/notify/status");
+        let n = st["clients"]["web"].as_u64().unwrap_or(0) + st["clients"]["native"].as_u64().unwrap_or(0);
+        if n >= 32 {
+            break;
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let svc = NotifyService::start(&base, Some(token), None, PlaybackBackend::Capture(tx), NotifyOptions::default()).unwrap();
+    let deadline = Instant::now() + wait;
+    while !matches!(svc.status_snapshot().status, StreamStatus::Waiting { polling: true, .. }) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        matches!(svc.status_snapshot().status, StreamStatus::Waiting { polling: true, .. }),
+        "事件流满员时应退回轮询: {:?}",
+        svc.status_snapshot()
+    );
+    let st = live_get(&base, "/api/notify/status");
+    assert_eq!(st["clients"]["native"], json!(0), "{st}");
+    assert_eq!(st["nativePolling"], json!(true), "带 client=native 轮询应被算作在线: {st}");
+    assert_eq!(st["sinkNow"], json!("native"), "{st}");
+    let mut inbox = UiInbox::default();
+    svc.send(NotifyCommand::SendTest { kind: NotifyKind::Attention });
+    assert!(matches!(
+        inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::TestSent { .. })),
+        Some(NotifyUiEvent::TestSent { result: Ok(()), .. })
+    ));
+    rx.recv_timeout(wait).expect("轮询兜底期间的事件也应路由到原生端并播放");
+    // 腾出连接后自动连回事件流
+    drop(hogs);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !matches!(svc.status_snapshot().status, StreamStatus::Connected { .. }) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(svc.status_snapshot().status, StreamStatus::Connected { .. }), "{:?}", svc.status_snapshot());
+    svc.send(NotifyCommand::SaveConfig(json!({ "volume": original_volume })));
+    let _ = inbox.wait(&svc, wait, |e| matches!(e, NotifyUiEvent::ConfigSaved(_)));
+    assert!(svc.shutdown_within(Duration::from_secs(3)));
+}
