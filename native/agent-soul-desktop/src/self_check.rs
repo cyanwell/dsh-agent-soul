@@ -443,6 +443,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && SettingsSubTab::ALL.len() == 5;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
+        .chain(WorkspaceTab::PLUGIN_TABS.iter())
         .all(|t| check_text_no_tofu_symbols(t.label_zh()))
         && PluginsHubSubTab::ALL
             .iter()
@@ -765,10 +766,10 @@ mod tests {
 
     #[test]
     fn test_13_ui_kit_icons_and_no_tofu_labels() {
-        // 1. 全部 21 种矢量图标与核心玻璃组件在双世界主题下均可无头渲染，无 panic 且产出图元
-        assert_eq!(IconKind::ALL.len(), 21);
+        // 1. 全部 23 种矢量图标与核心玻璃组件在双世界主题下均可无头渲染，无 panic 且产出图元
+        assert_eq!(IconKind::ALL.len(), 23);
         let shapes = verify_headless_ui_kit_render();
-        assert!(shapes > 0, "无头渲染 21 种矢量图标与玻璃组件应生成有效图元");
+        assert!(shapes > 0, "无头渲染 23 种矢量图标与玻璃组件应生成有效图元");
 
         // 2. 易乱码 Unicode / Emoji 必须全部被拦截
         for bad in [

@@ -30,10 +30,12 @@ pub enum IconKind {
     Layers,
     Whale,
     ArkShield,
+    EyeDejaVu,
+    CommitteeGroup,
 }
 
 impl IconKind {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::BrandOrb,
         Self::Galaxy,
         Self::Butterfly,
@@ -55,6 +57,8 @@ impl IconKind {
         Self::Layers,
         Self::Whale,
         Self::ArkShield,
+        Self::EyeDejaVu,
+        Self::CommitteeGroup,
     ];
 }
 
@@ -503,6 +507,63 @@ pub fn paint_icon(
                 r * 0.28,
                 palette::with_alpha(palette::STARLIGHT, 230),
             );
+        }
+
+        IconKind::EyeDejaVu => {
+            // 既视感纯矢量双弧慧眼 + 呼吸虹膜光环 + 高光瞳点
+            let mut upper = Vec::with_capacity(13);
+            let mut lower = Vec::with_capacity(13);
+            for i in 0..=12 {
+                let t = i as f32 / 12.0;
+                let x = -r * 0.90 + t * r * 1.80;
+                let arch = (t * PI).sin() * r * 0.58;
+                upper.push(center + vec2(x, -arch));
+                lower.push(center + vec2(x, arch));
+            }
+            let mut eye_poly = upper.clone();
+            for p in lower.iter().rev().skip(1) {
+                eye_poly.push(*p);
+            }
+            painter.add(Shape::convex_polygon(
+                eye_poly,
+                palette::with_alpha(color, 34),
+                Stroke::NONE,
+            ));
+            painter.add(Shape::line(upper, stroke));
+            painter.add(Shape::line(lower, stroke));
+            let pulse = 1.0 + (elapsed * 2.0).sin() * 0.06;
+            painter.circle_filled(center, r * 0.34 * pulse, palette::with_alpha(color, 95));
+            painter.circle_stroke(center, r * 0.34 * pulse, stroke);
+            painter.circle_filled(
+                center + vec2(-r * 0.10, -r * 0.08),
+                (r * 0.12).max(1.2),
+                palette::STARLIGHT,
+            );
+        }
+
+        IconKind::CommitteeGroup => {
+            // 智能体委员会纯矢量三席圆桌议事徽章（主席中枢 + 左右委员 + 联动星弧）
+            let head_c = center + vec2(0.0, -r * 0.34);
+            let head_l = center + vec2(-r * 0.56, -r * 0.14);
+            let head_r = center + vec2(r * 0.56, -r * 0.14);
+
+            // 左右委员肩弧与头部
+            painter.circle_filled(head_l, r * 0.21, palette::with_alpha(color, 46));
+            painter.circle_stroke(head_l, r * 0.21, soft_stroke);
+            let sh_l = arc_points(center + vec2(-r * 0.56, r * 0.56), r * 0.34, PI * 1.12, PI * 1.88, 8);
+            painter.add(Shape::line(sh_l, soft_stroke));
+
+            painter.circle_filled(head_r, r * 0.21, palette::with_alpha(color, 46));
+            painter.circle_stroke(head_r, r * 0.21, soft_stroke);
+            let sh_r = arc_points(center + vec2(r * 0.56, r * 0.56), r * 0.34, PI * 1.12, PI * 1.88, 8);
+            painter.add(Shape::line(sh_r, soft_stroke));
+
+            // 中心主席头部与肩弧（前景突出）
+            painter.circle_filled(head_c, r * 0.28, palette::with_alpha(color, 72));
+            painter.circle_stroke(head_c, r * 0.28, stroke);
+            let sh_c = arc_points(center + vec2(0.0, r * 0.64), r * 0.44, PI * 1.14, PI * 1.86, 10);
+            painter.add(Shape::line(sh_c, stroke));
+            painter.circle_filled(head_c + vec2(0.0, -r * 0.03), (r * 0.09).max(1.1), palette::STARLIGHT);
         }
     }
 }

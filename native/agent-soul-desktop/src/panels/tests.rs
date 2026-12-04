@@ -798,6 +798,8 @@ fn test_05_panels_source_zero_tofu_symbols() {
         ("panels/vital_panel.rs", include_str!("vital_panel.rs")),
         ("panels/plugins_panel.rs", include_str!("plugins_panel.rs")),
         ("panels/federation_panel.rs", include_str!("federation_panel.rs")),
+        ("panels/dejavu_panel.rs", include_str!("dejavu_panel.rs")),
+        ("panels/committee_panel.rs", include_str!("committee_panel.rs")),
     ];
     for &(file_name, src) in sources {
         for (line_no, line) in src.lines().enumerate() {
@@ -814,4 +816,97 @@ fn test_05_panels_source_zero_tofu_symbols() {
             );
         }
     }
+}
+
+#[test]
+fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
+    use super::committee_panel::{compute_state_machine_rects, COMMITTEE_MAIN_STATES};
+    use crate::models::{
+        CommitteeGraphResponse, CommitteeOverviewResponse, DejaVuCardsResponse,
+        DejaVuContinuityStatusResponse, DejaVuStatusResponse,
+    };
+
+    // 1. 验证既视感 3.0 与智能体委员会 JSON 反序列化
+    let dv_st: DejaVuStatusResponse = serde_json::from_str(
+        r#"{"ok":true,"engine":{"ready":true,"device":"dml","activeCardsLoaded":36},"worker":{"enabled":true,"running":false,"llmReady":true,"stats":{"rounds":5}},"counts":{"active":36,"archived":2,"seeds":1,"events":12}}"#,
+    )
+    .unwrap();
+    assert!(dv_st.ok && dv_st.counts.active == 36);
+
+    let dv_cards: DejaVuCardsResponse = serde_json::from_str(
+        r#"{"ok":true,"count":1,"cards":[{"cardId":"bc:demo","topic":"测试主题","scope":"仅测试","cardKind":"status","status":"active","currentText":"现状测试文本","updatedAt":"2026-12-04T00:00:00Z","confirmCount":2,"conflictScore":1.2,"threshold":3.5,"pendingText":"待定新动向","evidencePtrs":["log:s1#seq=1"],"history":[{"id":1,"cardId":"bc:demo","text":"旧版","validFrom":"2026-12-01","validUntil":"2026-12-04","reason":"flip"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(dv_cards.cards.len(), 1);
+
+    let dv_cont: DejaVuContinuityStatusResponse = serde_json::from_str(
+        r#"{"ok":true,"arm":{"armed":true,"mode":"latest_tail","targetHost":"antigravity","sourceSummary":"最近主会话热尾","estTokens":620},"remainingSec":1200,"mainSessions":[{"sessionId":"agy-s1","host":"antigravity","cleanTurns":5,"lastAt":"2026-12-04T00:00:00Z","lastUserPreview":"继续推进"}],"logs":[]}"#,
+    )
+    .unwrap();
+    assert!(dv_cont.arm.armed && dv_cont.main_sessions.len() == 1);
+
+    let cm_ov: CommitteeOverviewResponse = serde_json::from_str(
+        r#"{"ok":true,"total":1,"hosts":{"dsh":{"online":true},"antigravity":{"online":false}},"committees":[{"committeeId":"cm_1","swarmId":"sw_1","phase":"EXECUTING","deliberationMode":"blind_then_debate","acceptanceProfile":"standard","topic":"架构评审","memberCount":3}]}"#,
+    )
+    .unwrap();
+    assert_eq!(cm_ov.committees.len(), 1);
+
+    let cm_g: CommitteeGraphResponse = serde_json::from_str(
+        r#"{"ok":true,"schemaVersion":1,"rev":"2026-12-03T15:07:06.341Z|0|89|0|24","generatedAt":"2026-12-04T04:17:42.905Z","stateMachine":{"states":["OPEN","EXECUTING"],"currentPhase":"EXECUTING","phaseHistory":[{"from":null,"to":"OPEN","reason":"convene","at":"2026-12-04T00:00:00Z"},{"from":"OPEN","to":"EXECUTING","reason":"start","at":"2026-12-04T00:05:00Z"}]},"committee":{"committeeId":"cm_1","swarmId":"sw_1","phase":"EXECUTING","sealed":false,"identityRevealed":true,"topic":"架构评审","question":"方案选择","deliberationMode":"blind_then_debate","acceptanceProfile":"standard","memberCount":3},"discussion":{"sealed":false,"phase":"EXECUTING","activeRound":1,"maxRounds":2,"claims":[{"claimId":"C1","status":"open","text":"采用独立插件方案"}],"warnings":[]},"sessions":[{"key":"chair","name":"chair","role":"chair","tier":1,"status":"waiting","host":"external","budget":{"usedTurns":1,"maxTurns":20},"placement":{"mainNode":"phase:EXECUTING"}},{"key":"anon-1","role":null,"tier":null,"status":null,"placement":{"mainNode":null}}],"dag":{"dagId":"dag_1","waves":[{"wave":0,"nodes":["n1"]}],"nodes":[{"id":"n1","title":"实现模块","status":"running","ownerMember":"m1","dependsOn":[],"readOnly":false,"writeScope":["src/"],"attempts":1,"reworkCount":0,"report":{"status":null,"summary":"进行中","handoffConclusion":null}}],"activeLocks":[{"nodeId":"n1","scopes":["src/"],"ownerMember":"m1","stale":false,"isWildcard":false}],"waitingLock":[{"nodeId":"n2","ownerMember":"m2","writeScope":["src/"],"blockedBy":["n1"],"since":"2026-12-04T00:05:00Z"}]},"forensic":{"passed":true,"changedFiles":["src/a.mjs"],"scopeViolations":[],"cheatSignals":[],"commandResults":[{"command":"node --test","ok":true,"exitCode":0,"durationMs":120}]},"board":[{"seq":1,"channel":null,"kind":null,"agent":"chair","text":"启动执行"}],"attentions":[{"id":"att1","kind":"stall","agent":"eng-1","summary":"无进展","acked":false}],"hosts":null}"#,
+    )
+    .unwrap();
+    assert_eq!(cm_g.state_machine.current_phase, "EXECUTING");
+    assert_eq!(cm_g.rev, "2026-12-03T15:07:06.341Z|0|89|0|24");
+    assert_eq!(cm_g.dag.as_ref().unwrap().waves.len(), 1);
+    assert_eq!(cm_g.dag.as_ref().unwrap().active_locks[0].display_scope(), "src/");
+    assert_eq!(cm_g.dag.as_ref().unwrap().waiting_lock.len(), 1);
+    assert_eq!(cm_g.attentions[0].member.as_deref(), Some("eng-1"));
+
+    // 2. 验证 14 态矢量状态机布局坐标有限且无负宽高
+    let rects = compute_state_machine_rects(Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 162.0)));
+    assert_eq!(rects.len(), COMMITTEE_MAIN_STATES.len());
+    for (_, r) in &rects {
+        assert!(r.width() > 20.0 && r.height() >= 36.0);
+    }
+
+    // 3. 双主题无头渲染既视感 3.0 与智能体委员会全子页
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let mut state = PanelsState::default();
+    state.dejavu_loaded = true;
+    state.committee_loaded = true;
+    state.apply_ext_event(&ApiExtEvent::DejaVuStatus(Ok(dv_st)));
+    state.apply_ext_event(&ApiExtEvent::DejaVuCards(Ok(dv_cards)));
+    state.apply_ext_event(&ApiExtEvent::DejaVuContinuityStatus(Ok(dv_cont)));
+    state.apply_ext_event(&ApiExtEvent::CommitteeOverview(Ok(cm_ov)));
+    state.committee_selected_id = Some("cm_1".to_string());
+    state.apply_ext_event(&ApiExtEvent::CommitteeGraph {
+        committee_id: "cm_1".to_string(),
+        result: Ok(cm_g),
+    });
+
+    let ctx = egui::Context::default();
+    for theme in ThemeId::ALL {
+        set_active_theme(theme);
+        for sub in DejaVuSubTab::ALL {
+            assert!(check_text_no_tofu_symbols(sub.label_zh()));
+            state.dejavu_sub_tab = sub;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_dejavu_panel(ui, &api, &mut state, 1.2);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+        for sub in CommitteeSubTab::ALL {
+            assert!(check_text_no_tofu_symbols(sub.label_zh()));
+            state.committee_sub_tab = sub;
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_committee_panel(ui, &api, &mut state, 1.2);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+    }
+    set_active_theme(ThemeId::YanqingObsidian);
 }

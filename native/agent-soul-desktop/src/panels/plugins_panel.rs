@@ -296,7 +296,56 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         }
 
                                         ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let native_panel = p
+                                                .ui
+                                                .as_ref()
+                                                .and_then(|u| u.native_panel.as_deref())
+                                                .or(match p.id.as_str() {
+                                                    "dejavu" => Some("dejavu"),
+                                                    "agent-committee" => Some("committee"),
+                                                    _ => None,
+                                                });
+                                            if p.status == "active" {
+                                                if let Some(np) = native_panel {
+                                                    if action_pill_button(
+                                                        ui,
+                                                        Some(if np == "dejavu" {
+                                                            IconKind::EyeDejaVu
+                                                        } else {
+                                                            IconKind::CommitteeGroup
+                                                        }),
+                                                        "打开工作台",
+                                                        palette::NEON_CYAN,
+                                                        true,
+                                                        elapsed,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        state.pending_open_tab =
+                                                            Some(np.to_string());
+                                                    }
+                                                }
+                                                if let Some(web_url) = p
+                                                    .ui
+                                                    .as_ref()
+                                                    .and_then(|u| u.web_url.as_deref())
+                                                {
+                                                    if action_pill_button(
+                                                        ui,
+                                                        Some(IconKind::Galaxy),
+                                                        "Web 面板",
+                                                        tp.accent_primary,
+                                                        false,
+                                                        elapsed,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        state.pending_open_url =
+                                                            Some(web_url.to_string());
+                                                    }
+                                                }
+                                            }
                                             if action_pill_button(
                                                 ui,
                                                 Some(IconKind::RefreshSync),
