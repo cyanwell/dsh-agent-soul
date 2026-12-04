@@ -20,7 +20,7 @@
    - 支持三种来源：**最近主会话热尾** / **指定认识卡跨会话原文链** / **指定历史主会话**，所见即所得预览并可装填前微调。
    - 四道防抢铁闸：SQLite `BEGIN IMMEDIATE` 原子消费锁 + 新会话真身判据 + 子代理/委员会首句拦截 + 可选目标宿主锁定（`antigravity` / `dsh` / `soul` / `any`）。
    - **与 Harness `<runtime_tail>`（PR #39）的双通道分工**：
-     - **新会话初始化（`dejavuContinuity`）**：属于**常驻上下文段**（以 `summary` 帧 `kind='dejavu-continuity'` 置顶于历史头部并豁免检查点截断），留在正文前缀中享受完整前缀缓存，**绝不进 `<runtime_tail>`**。
+     - **新会话初始化（`dejavuContinuity`）**：仅在首轮一次性注入并作为**普通对话历史上下文**（并入首轮 `user` 轮次，不进 `<runtime_tail>`、不升格为常驻 `system`），之后与其余对话历史完全等同，触发压缩检查点或预算裁剪时按普通历史正常压缩。
      - **认识卡主动推送（`dejavu-card`）**：通过 `ctx.registerTailProvider` 接入 Harness **`<runtime_tail>` 临时包尾**（每回合仅步骤 1 召回一次并整回合冻结，不落盘、不污染历史、零破坏前缀缓存，下一回合自动失效；旧版无此钩子的宿主自动兼容跳过）。
 4. **自带 Web 面板 + 原生 GPU 工作台 + MCP 工具**
    - Web 面板：`GET /api/p/dejavu/ui`（及 `/dejavu` 兼容入口）。

@@ -1,5 +1,7 @@
 // 插件双通道适配测试（基于 PR #39 <runtime_tail> 包尾架构）：
-//   1. 新会话记忆初始化（dejavuContinuity / summary kind='dejavu-continuity'）属于常驻正文前缀，绝不进 <runtime_tail>；
+//   1. 新会话记忆初始化（dejavuContinuity）仅首轮一次性注入，作为普通对话上下文并入首轮 user 轮次
+//      （不进 <runtime_tail>，不升格为常驻 system / leadingCheckpoint），与其余历史等同，
+//      在触发检查点压缩（compactNativeSession）或预算裁剪时被正常压缩/淘汰；
 //   2. 认识卡主动推送等临时记忆通过 PluginHost.registerTailProvider 进 <runtime_tail>，绝不落盘、不破坏前缀缓存；
 //   3. 插件卸载/停用时 tailProvider 100% 清理，异常与超时严格 fail-open。
 
@@ -14,6 +16,12 @@ import { SessionStore } from '../src/session/store.mjs';
 import { FRAME } from '../src/session/frame.mjs';
 import { ToolRegistry } from '../src/tools/registry.mjs';
 import { AgentLoop } from '../src/agent/loop.mjs';
+import {
+  assembleSixSlotMessages,
+  compactNativeSession,
+  prepareHarnessContext,
+} from '../src/agent/context-manager.mjs';
+import { toAnthropicMessages } from '../src/llm/client.mjs';
 import {
   RUNTIME_TAIL_OPEN,
   RUNTIME_TAIL_CLOSE,
@@ -94,7 +102,7 @@ test('PluginHost: registerTailProvider 收集、超时/异常 fail-open 与卸�
   assert.deepEqual(afterDispose, []);
 });
 
-test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动推送进 <runtime_tail> 且零破缓存', async () => {
+test('AgentLoop + PluginHost: 初始化一次性注入并入普通历史、认识卡仅进 <runtime_tail> 且压缩检查点正常压缩初始化', async () => {
   const dir = makeTmpDir();
   try {
     const store = new SessionStore(dir);
@@ -123,7 +131,7 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
           };
         }
         return {
-          text: llmCalls.length === 2 ? '薄荷状态已确认。' : '收到，继续下一项。',
+          text: `第 ${llmCalls.length} 次回复：已收到并继续推进。`,
           reasoning: '',
           toolCalls: [],
           usage: { inputTokens: 260, outputTokens: 24, cacheReadTokens: 200 },
@@ -142,6 +150,10 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
       },
     });
 
+    const INIT_UNIQUE_SENTINEL = 'UNIQUE_CONTINUITY_LONG_BODY_DETAIL_V3';
+    const INIT_LONG_TEXT = '【会话接续 · 既视感 3.0 真实记忆初始化】上次我们详细讨论了阳台水培薄荷的补光支架方案与营养液配比，'
+      + '并记录了连续多轮的历史原文细节用于无缝衔接上下文。'.repeat(4)
+      + INIT_UNIQUE_SENTINEL + '。';
     let continuityCalls = 0;
     let recallCalls = 0;
     const host = createPluginHost({ loop });
@@ -157,7 +169,7 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
             return {
               ok: true,
               injected: true,
-              text: `【会话接续 · 既视感 3.0 真实记忆初始化】(${h}/${sessionId}) 上次我们聊到阳台薄荷补光支架。`,
+              text: `${INIT_LONG_TEXT} (${h}/${sessionId})`,
             };
           },
         });
@@ -192,10 +204,19 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
       const call = llmCalls[i];
       const bodyStr = JSON.stringify(call.messages);
       const tailText = call.runtimeTail ? call.runtimeTail.text : '';
-      // 1) 新会话初始化在常驻正文里，绝不进包尾
-      assert.match(bodyStr, /既视感 3\.0 真实记忆初始化/, `step ${i + 1} 正文必须包含常驻会话初始化`);
-      assert.equal(call.messages[1].role, 'system', '初始化帧应置顶于历史头部作为常驻 system 段');
+      // 1) 新会话初始化并入首轮 user 消息（与普通历史等同），不进 system 也不进 <runtime_tail>
+      assert.equal(call.messages[0].role, 'system');
+      assert.doesNotMatch(String(call.messages[0].content), /既视感 3\.0 真实记忆初始化/, '初始化内容不得写进顶层 system');
+      assert.equal(call.messages[1].role, 'user', '初始化应与首条用户消息合并为普通 user 轮次，绝不升格为 role=system');
+      assert.match(String(call.messages[1].content), /既视感 3\.0 真实记忆初始化/, `step ${i + 1} 首轮 user 应包含一次性初始化内容`);
+      assert.match(String(call.messages[1].content), /水培薄荷和补光支架方案/, `step ${i + 1} 首轮 user 保留人类原话`);
       assert.doesNotMatch(tailText, /既视感 3\.0 真实记忆初始化/, '会话初始化绝不得进入 <runtime_tail>');
+      // Anthropic 协议转换也必须把初始化留在对话 messages[0] 而非顶层 system
+      const anth = toAnthropicMessages(call.messages);
+      assert.doesNotMatch(String(anth.system || ''), /既视感 3\.0 真实记忆初始化/, 'Anthropic 顶层 system 不得携带一次性初始化');
+      assert.equal(anth.messages[0].role, 'user');
+      assert.match(JSON.stringify(anth.messages[0]), /既视感 3\.0 真实记忆初始化/);
+
       // 2) 认识卡主动推送只在 <runtime_tail> 里，绝不污染正文
       assert.doesNotMatch(bodyStr, /\[既视感\] 0\.91/, `step ${i + 1} 正文绝不得包含临时认识卡推送`);
       assert.equal(hasRuntimeTailResidue(call.messages), false, '正文无包尾信封残留');
@@ -221,13 +242,15 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
     const lastTail1 = loop.lastRuntimeTail(sessionId);
     assert.ok(lastTail1 && lastTail1.sections.includes('dejavu-card'));
 
-    // 5) 落盘帧：包含常驻初始化 summary 帧，绝不包含认识卡推送或包尾信封
+    // 5) 落盘帧：以 FRAME.SYSTEM(kind='dejavu-continuity') 留档（不是 summary 检查点），绝不包含认识卡推送或包尾信封
     const framesAfterTurn1 = store.load(sessionId).frames;
-    assert.equal(framesAfterTurn1.some((f) => f.type === 'summary' && f.kind === 'dejavu-continuity'), true);
+    const initFrame = framesAfterTurn1.find((f) => f.type === FRAME.SYSTEM && f.kind === 'dejavu-continuity');
+    assert.ok(initFrame, '初始化应落盘为 FRAME.SYSTEM(kind=dejavu-continuity)');
+    assert.equal(framesAfterTurn1.some((f) => f.type === 'summary' && f.kind === 'dejavu-continuity'), false);
     assert.equal(JSON.stringify(framesAfterTurn1).includes('[既视感] 0.91'), false, '认识卡推送绝不落盘');
     assert.equal(hasRuntimeTailResidue(framesAfterTurn1), false, '落盘帧无包尾残留');
 
-    // 6) 第 2 回合（不触发认识卡）：常驻初始化仍在正文头部且前缀只追加，上回合的认识卡已自动从包尾消失
+    // 6) 第 2 回合（不触发认识卡）：初始化正常留在首轮历史中且前缀只追加，上回合认识卡从包尾消失
     store.append(sessionId, FRAME.USER, { text: '好的，接下来顺便看看今天的日程安排吧。' });
     const r2 = await loop.turn(sessionId, (ev) => events.push(ev));
     assert.equal(r2.steps, 1);
@@ -238,7 +261,7 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
     const turn2 = llmCalls[2];
     const turn2BodyStr = JSON.stringify(turn2.messages);
     const turn2TailText = turn2.runtimeTail ? turn2.runtimeTail.text : '';
-    assert.match(turn2BodyStr, /既视感 3\.0 真实记忆初始化/, '第 2 回合常驻初始化仍在正文中');
+    assert.match(turn2BodyStr, /既视感 3\.0 真实记忆初始化/, '压缩前第 2 回合初始化正常留在普通历史中');
     assert.deepEqual(
       turn2.messages.slice(0, llmCalls[1].messages.length),
       llmCalls[1].messages,
@@ -247,6 +270,79 @@ test('AgentLoop + PluginHost: 新会话初始化常驻正文、认识卡主动�
     assert.doesNotMatch(turn2TailText, /\[既视感\] 0\.91/, '上一回合的认识卡推送不得残留到下一回合包尾');
     const telemetries2 = events.filter((e) => e && e.type === 'cache_telemetry');
     assert.equal(telemetries2[2].prefixStable, true, '跨回合正文前缀缓存保持稳定');
+
+    // 7) 预算裁剪验证：预算紧张时，首轮（含初始化上下文）按普通老轮次被正常裁剪，绝不被当成 leadingCheckpoint 钉死
+    const trimmed = assembleSixSlotMessages({
+      persona: '人设',
+      manual: '说明',
+      index: '',
+      historyMessages: [
+        { role: 'user', content: `【会话接续 · 既视感 3.0 真实记忆初始化】${'旧初始化背景细节'.repeat(80)}\n\n首轮问题` },
+        { role: 'assistant', content: '首轮回复内容'.repeat(20) },
+        { role: 'user', content: '最新一轮问题' },
+        { role: 'assistant', content: '最新一轮回复' },
+      ],
+      runtimeTail: true,
+      maxTokens: 200,
+      minHistoryTurns: 1,
+    });
+    assert.ok(trimmed.droppedHistoryMessages >= 2, '预算紧张时包含初始化的首轮应像普通老轮次一样被裁剪');
+    assert.equal(
+      JSON.stringify(trimmed.messages).includes('旧初始化背景细节'),
+      false,
+      '被裁剪的初始化内容不得作为 leadingCheckpoint 永久滞留',
+    );
+
+    // 8) 压缩检查点验证：多轮后触发 compactNativeSession，初始化帧必须与其他早期上下文一起被正常压缩
+    for (let t = 3; t <= 6; t++) {
+      store.append(sessionId, FRAME.USER, { text: `第 ${t} 轮正常对话内容：推进项目模块 ${t} 的设计与验收。` });
+      await loop.turn(sessionId, () => {});
+    }
+    const cmp = compactNativeSession({
+      store,
+      sessionId,
+      reason: 'watermark-test',
+      keepTailFrames: 4,
+      ratio: 0.6,
+      force: true,
+    });
+    assert.equal(cmp.ok, true);
+    assert.equal(cmp.compacted, true, '应成功生成压缩检查点');
+    assert.ok(
+      cmp.coveredFromSeq <= initFrame.seq && initFrame.seq <= cmp.coveredToSeq,
+      `初始化帧 seq=${initFrame.seq} 必须落入压缩覆盖区间 [${cmp.coveredFromSeq}, ${cmp.coveredToSeq}]`,
+    );
+
+    // 压缩后发起新一轮：活跃窗口应从新检查点开始，原始初始化全文已被正常压缩出活跃上下文（不再原文滞留）
+    store.append(sessionId, FRAME.USER, { text: '压缩之后继续推进下一步吧。' });
+    const preparedAfterCompact = prepareHarnessContext({
+      store,
+      sessionId,
+      persona: '人设',
+      manual: '说明',
+      index: '',
+      runtimeTail: true,
+      autoCompact: false,
+    });
+    assert.equal(
+      JSON.stringify(preparedAfterCompact.messages).includes(INIT_UNIQUE_SENTINEL),
+      false,
+      '触发压缩检查点后，原始初始化正文应已被正常压缩，不再常驻活跃上下文',
+    );
+    assert.match(
+      JSON.stringify(preparedAfterCompact.messages),
+      /内嵌 Harness 检查点摘要/,
+      '压缩后活跃上下文应由标准检查点摘要承接',
+    );
+
+    await loop.turn(sessionId, () => {});
+    const postCompactCall = llmCalls[llmCalls.length - 1];
+    assert.equal(
+      JSON.stringify(postCompactCall.messages).includes(INIT_UNIQUE_SENTINEL),
+      false,
+      '压缩后实际发往 LLM 的正文中也不得残留未压缩的初始化原文',
+    );
+    assert.equal(continuityCalls, 1, '压缩后仍是同一老会话，绝不重新触发初始化注入');
 
     await host.disposeAll();
   } finally {

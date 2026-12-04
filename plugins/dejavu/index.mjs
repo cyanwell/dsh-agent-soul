@@ -106,7 +106,8 @@ export async function activate(ctx) {
   });
 
   // 1. 注册共享服务（供宿主 AgentLoop 与其他插件按需消费）
-  //    - dejavuContinuity：新会话记忆初始化，作为常驻上下文段（summary 帧 kind='dejavu-continuity'）进入正文前缀，不进 <runtime_tail>
+  //    - dejavuContinuity：新会话记忆初始化，仅首次一次性注入并作为普通对话上下文留在历史中
+  //      （不进 <runtime_tail>，不升格为常驻 system，触发压缩检查点或预算裁剪时与其他历史等同被正常压缩）
   ctx.registerService('dejavu', { engine, worker, continuity, dbPath, metaPath });
   ctx.registerService('dejavuContinuity', continuity);
 
