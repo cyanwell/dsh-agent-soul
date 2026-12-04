@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentSoul · 智能体委员会监控</title>
+<!-- 复用全局设计系统；插件样式为可选增强（404 不影响本页） -->
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<link rel="stylesheet" href="/api/p/agent-committee/assets/styles.css">
+<style>
+  /* 仅本页的极少量布局补丁，不污染全局 */
+  #committee-root { min-height: 40vh; }
+  .cm-fallback-card { max-width: 560px; margin: 32px auto; }
+  /* 降级文案用换行分行（纯 textContent 写入，不拆子类） */
+  .cm-fallback-card .as-empty { white-space: pre-line; }
+  .cm-fallback-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; justify-content: center; }
+</style>
+</head>
+<body>
+<!-- 极薄壳：主体只留挂载点，真正的监控 UI 由插件 app.mjs 动态挂载 -->
+<main class="as-page" id="committee-root">
+  <div class="as-card as-empty">
+    <div>正在加载智能体委员会监控…</div>
+  </div>
+</main>
+
+<script type="module">
+  // 1) 先统一 AppShell（顶栏导航）；失败也不影响下面的降级
+  try {
+    const { initShell } = await import('/shared/shell.js');
+    initShell({ active: 'committee', title: 'AgentSoul · 智能体委员会监控' });
+  } catch (err) {
+    console.warn('[committee] shell init failed:', err);
+  }
+
+  const root = document.getElementById('committee-root');
+
+  // 插件未启用 / 资源 404 / 模块抛错 时，渲染整洁的降级提示（绝不抛未捕获异常）
+  function renderFallback(reason) {
+    if (!root) return;
+    root.replaceChildren();
+    const card = document.createElement('div');
+    card.className = 'as-card cm-fallback-card';
+
+    // 复用项目既有空态约定 .as-empty / .as-empty.error（components.css:976 / :994），不自造 title/desc 子类
+    const empty = document.createElement('div');
+    empty.className = 'as-empty error';
+    const lines = [
+      '智能体委员会监控暂不可用',
+      '插件 agent-committee 未启用或前端资源加载失败。启用插件后刷新本页即可；不影响 AgentSoul 其他功能。',
+    ];
+    if (reason) lines.push(String(reason).slice(0, 240)); // 错误信息截断 240 字
+    empty.textContent = lines.join('\n'); // 纯 textContent 写入，绝不 innerHTML
+
+    const actions = document.createElement('div');
+    actions.className = 'cm-fallback-actions';
+    const btnPlugins = document.createElement('a');
+    btnPlugins.className = 'as-btn as-btn-ghost';
+    btnPlugins.href = '/plugins';
+    btnPlugins.textContent = '返回「插件·双核」';
+    const btnHome = document.createElement('a');
+    btnHome.className = 'as-btn as-btn-ghost';
+    btnHome.href = '/';
+    btnHome.textContent = '回到星系首页';
+    actions.append(btnPlugins, btnHome);
+
+    card.append(empty, actions);
+    root.append(card);
+  }
+
+  // 2) 动态挂载插件 UI：8s 超时兜底，任何失败都走降级
+  try {
+    const mod = await Promise.race([
+      import('/api/p/agent-committee/assets/app.mjs'),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('插件前端加载超时（8s）')), 8000)),
+    ]);
+    // 宽容解析挂载导出名：UI 节点可能导出 mount / default / 模块本身即函数
+    const mount =
+      mod.mountCommitteeMonitor || mod.mount || mod.default || (typeof mod === 'function' ? mod : null);
+    if (typeof mount !== 'function') {
+      throw new Error('插件 app.mjs 未导出可用的 mount 函数（期望 mountCommitteeMonitor / mount / default）');
+    }
+    await mount(root);
+  } catch (err) {
+    console.warn('[committee] plugin UI unavailable:', err);
+    renderFallback(err && err.message ? err.message : '资源加载失败');
+  }
+</script>
+</body>
+</html>
