@@ -44,6 +44,8 @@ import { FRAME } from '../session/frame.mjs';
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
 import { createChatPairing, presentedChatTokens, chatCookieHeader } from './pairing.mjs';
 import { hostAllowed, originAllowed, rejectHost } from '../web/host-guard.mjs';
+// ★ 2026-12：Powertools 请求遥测按来源归类 —— 手机通道的回合记为 source=chat
+import { withRequestContext } from '../powertools/telemetry.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PHONE_HTML = path.join(HERE, '..', 'web', 'phone.html');
@@ -336,7 +338,7 @@ function makeTurnQueue({ store, loop, onError }) {
 
   const runOne = async (sid, text) => {
     try {
-      await loop.turn(sid, () => {});
+      await withRequestContext({ source: 'chat' }, () => loop.turn(sid, () => {}));
       return { ok: true };
     } catch (e) {
       const msg = String((e && e.message) || e);

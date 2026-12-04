@@ -14,6 +14,9 @@
 //  ③ **单段最长 60 帧**：超了取最近的那段 —— 污染最可能发生在刚过去的地方。
 // ============================================================================
 
+// ★ 2026-12：Powertools 请求遥测按来源归类 —— 这里发出的调用记为 source=huanqi
+import { withRequestContext } from '../powertools/telemetry.mjs'
+
 const MAX_FRAMES_PER_CALL = 60
 const MAX_CHARS_PER_FRAME = 1200
 
@@ -184,7 +187,7 @@ export async function analyzeContext (o) {
   ]
   let raw = ''
   try {
-    const r = await llm.chat(messages, [], null)
+    const r = await withRequestContext({ source: 'huanqi' }, () => llm.chat(messages, [], null))
     // ★ chat 可能返回字符串，也可能是 {content} / {text} —— 三种都认
     raw = typeof r === 'string' ? r : String((r && (r.content || r.text)) || '')
   } catch (e) {

@@ -1,0 +1,105 @@
+/* ============================================================================
+   Onyx 共享设计 Token —— Powertools 仪表盘与概览侧栏共用（设计稿规格 1.1 节）
+   ----------------------------------------------------------------------------
+   ★ 只挂在 .onyx 作用域下，不碰全局 :root —— 星系页等老页面有自己的 tokens.css，
+     两套变量名不冲突，也不会被这里覆盖。
+   ★ 深色为默认；页面切到宣纸主题（html[data-theme="paper"]，与 shell.js 同一个开关）时
+     自动换成浅色回退值。派生色一律用 color-mix() 从基色算，不手写散落色值。
+   ============================================================================ */
+
+.onyx {
+  color-scheme: dark;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* —— 三阶冷紫灰明度梯 + 1px 细骨架 —— */
+  --background: #050507;
+  --card: #18171D;
+  --border: #303035;
+  --secondary: #323137;
+
+  /* —— 文字层次 —— */
+  --foreground: #F4F4F6;
+  --foreground-strong: #FFFFFF;
+  --secondary-foreground: #EAEBF1;
+  --muted-foreground: #A2A3AC;
+
+  /* —— 语义色 —— */
+  --primary: #2F71E3;
+  --success: #7AAE66;
+  --warning: #F59E0B;
+  --error: #EF4444;
+  --ring: var(--primary);
+
+  /* —— 图表五色（环图按 82% oklab 与卡片底混色） —— */
+  --chart-1: #3B82F6;
+  --chart-2: #7AAE66;
+  --chart-3: #A78BFA;
+  --chart-4: #F59E0B;
+  --chart-5: #F472B6;
+
+  /* —— 派生（公式与规格一致） —— */
+  --pt-success-text: color-mix(in srgb, var(--success) 78%, var(--foreground));
+  --pt-error-text: color-mix(in srgb, var(--error) 78%, var(--foreground));
+  --pt-head-bg: color-mix(in srgb, var(--secondary) 24%, var(--card));
+  --pt-trail-line: color-mix(in srgb, var(--border) 100%, var(--foreground) 8%);
+  --pt-badge-bg: color-mix(in srgb, var(--border) 50%, transparent);
+  --pt-pill-bg: color-mix(in srgb, var(--secondary) 85%, transparent);
+  --pt-recorded: color-mix(in srgb, var(--primary) 22%, var(--secondary));
+
+  /* —— 粒子球基色（Canvas 读这个值；rgb 三元组） —— */
+  --pt-orb-rgb: 244, 244, 246;
+
+  /* —— 动效 —— */
+  --motion-fast: 120ms;
+  --motion-base: 150ms;
+  --motion-enter: 180ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 浅色回退：宣纸主题 / 显式浅色 */
+[data-theme="paper"].onyx,
+[data-theme="paper"] .onyx,
+[data-theme="light"].onyx,
+[data-theme="light"] .onyx,
+.onyx[data-onyx-theme="light"] {
+  color-scheme: light;
+  --background: #F7F7F9;
+  --card: #FFFFFF;
+  --border: #E4E4E8;
+  --secondary: #ECECF0;
+  --foreground: #18181B;
+  --foreground-strong: #09090B;
+  --secondary-foreground: #27272A;
+  --muted-foreground: #71717A;
+  --primary: #2563EB;
+  --success: #16A34A;
+  --warning: #D97706;
+  --error: #DC2626;
+  --chart-1: #2563EB;
+  --chart-2: #16A34A;
+  --chart-3: #8B5CF6;
+  --chart-4: #F59E0B;
+  --chart-5: #EC4899;
+  --pt-success-text: #16A34A;
+  --pt-error-text: #DC2626;
+  --pt-head-bg: #F5F5F7;
+  --pt-trail-line: #D6D6DC;
+  --pt-orb-rgb: 24, 24, 27;
+}
+
+/* 全链路等宽数字（规格工艺 8） */
+.onyx .tabular,
+.onyx [data-tabular] {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .onyx {
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+    --motion-enter: 0ms;
+  }
+}

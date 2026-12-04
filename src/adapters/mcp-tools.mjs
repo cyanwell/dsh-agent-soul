@@ -1251,7 +1251,7 @@ function attachHmmChainDeltaIfNeeded(name, args, rawResult, ctx = {}) {
       ? chain.reasoningTrace
       : (Array.isArray(delta.reasoningTrace) ? delta.reasoningTrace : (Array.isArray(delta.trace) ? delta.trace : []));
     const snippetRaw = chain.snippet ?? delta.snippet ?? null;
-    parsed._hmmChain = {
+    const receipt = {
       action,
       chainId: chain.chainId || delta.chainId || null,
       stageVersion: Number(chain.stageVersion ?? delta.stageVersion ?? 1),
@@ -1266,6 +1266,20 @@ function attachHmmChainDeltaIfNeeded(name, args, rawResult, ctx = {}) {
         ptr: (s && s.ptr) || null,
       })),
     };
+    // ★ 包尾改造：内嵌 Harness 调用（带 runtimeTailSink）时，工具结果会原样落盘进会话历史 ——
+    //   回执是一次性的临时注入，不跟着进正文：改交给本回合包尾（下一次请求带一次），工具结果保持原样。
+    //   外部宿主经 MCP 调用（没有 sink）照旧附着在回执里。
+    if (ctx && typeof ctx.runtimeTailSink === 'function') {
+      try {
+        ctx.runtimeTailSink({
+          id: 'hmm-chain-receipt',
+          title: 'ECHO 推理链回执（_hmmChain）',
+          text: '随 ' + name + ' 的读类回执附带：' + JSON.stringify(receipt),
+        });
+      } catch { /* 交不出去就算了，工具结果不受影响 */ }
+      return rawResult;
+    }
+    parsed._hmmChain = receipt;
     return JSON.stringify(parsed, null, 2);
   } catch {
     return rawResult;

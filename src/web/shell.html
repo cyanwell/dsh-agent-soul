@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
+<script src="/notify-client.js" defer></script>
 <style>
   html, body {
     height: 100%;
@@ -1810,12 +1811,41 @@ async function showPromptPreview() {
     const r = await apiGet('/api/prompt' + q);
     if (!r || !r.ok) throw new Error((r && r.error) || '无法读取 Prompt');
     const head = String(r.head || '');
-    const meta = '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;color:var(--text-muted,#8693ad)">' +
-      '<span>会话：<code>' + escapeHtml(r.sessionId || '—') + '</code></span>' +
-      '<span>总长度：<strong>' + formatNum(r.chars || 0) + '</strong> 字符</span>' +
-      '<span>（安全预览前 1,200 字符）</span>' +
-    '</div>';
-    openModal('System Prompt 预览', meta + '<pre class="prompt-pre">' + escapeHtml(head) + '</pre>', head);
+    const metaRow = (items) => '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;color:var(--text-muted,#8693ad)">' +
+      items.filter(Boolean).join('') + '</div>';
+    const meta = metaRow([
+      '<span>会话：<code>' + escapeHtml(r.sessionId || '—') + '</code></span>',
+      '<span>总长度：<strong>' + formatNum(r.chars || 0) + '</strong> 字符</span>',
+      '<span>（安全预览前 1,200 字符）</span>',
+    ]);
+    // ★ Harness 包尾：时间、记忆召回、提醒这类临时注入不在 system 里，单独显示该会话最近一次请求的包尾
+    const t = r.runtimeTail;
+    const tailNote = (t && t.note) || '包尾：只随那一次请求发出，不写入历史，下一次请求重新生成';
+    const tailTitle = '<div style="margin:18px 0 8px;font-size:13px;font-weight:600;color:var(--text-primary,#e4edff)">包尾（运行时附注）</div>';
+    let tailHtml;
+    let tailHead = '';
+    if (t && Number(t.chars) > 0) {
+      tailHead = String(t.head || '');
+      const sections = Array.isArray(t.sections) && t.sections.length
+        ? t.sections.map((s) => '<code>' + escapeHtml(String(s)) + '</code>').join(' ')
+        : '—';
+      let at = '';
+      try { at = t.at ? new Date(t.at).toLocaleTimeString('zh-CN', { hour12: false }) : ''; } catch {}
+      tailHtml = tailTitle + metaRow([
+        '<span>大小：<strong>' + formatNum(t.chars) + '</strong> 字符</span>',
+        '<span>分段：' + sections + '</span>',
+        t.step ? '<span>最近一次：第 ' + escapeHtml(String(t.step)) + ' 步' + (at ? '（' + escapeHtml(at) + '）' : '') + '</span>' : '',
+        Number(t.chars) > tailHead.length ? '<span>（安全预览前 1,200 字符）</span>' : '',
+      ]) +
+        '<div style="margin-bottom:8px;font-size:12px;color:var(--text-muted,#8693ad)">' + escapeHtml(tailNote) + '</div>' +
+        '<pre class="prompt-pre">' + escapeHtml(tailHead) + '</pre>';
+    } else {
+      tailHtml = tailTitle + '<div style="font-size:12px;color:var(--text-muted,#8693ad)">' +
+        escapeHtml(t ? '最近一次请求没有临时注入，没有发包尾。' : '这个会话还没发过请求（或内核重启过），暂时没有包尾可看。') +
+        '包尾只随单次请求发出，不写入历史。</div>';
+    }
+    const copy = tailHead ? head + '\n\n' + tailHead : head;
+    openModal('System Prompt 预览', meta + '<pre class="prompt-pre">' + escapeHtml(head) + '</pre>' + tailHtml, copy);
   } catch (e) {
     openModal('System Prompt 预览', '<div class="as-empty">读取失败：' + escapeHtml(e.message) + '</div>', '');
   }

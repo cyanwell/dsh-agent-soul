@@ -158,11 +158,13 @@ test('2. 近限温柔提醒 (remaining===3) + 结构化 step_limit 续跑回执 
     });
 
     const seenSysPrompts = [];
+    const seenTails = [];
     let callN = 0;
     const mockLlm = {
-      async chatRetry(messages) {
+      async chatRetry(messages, _specs, _onDelta, _tries, callOpts) {
         callN++;
         seenSysPrompts.push(String(messages[0]?.content || ''));
+        seenTails.push(String((callOpts && callOpts.runtimeTail && callOpts.runtimeTail.text) || ''));
         return {
           text: '阶段进度 ' + callN,
           reasoning: '',
@@ -175,9 +177,10 @@ test('2. 近限温柔提醒 (remaining===3) + 结构化 step_limit 续跑回执 
     const events = [];
     const res = await loop.turn(sid, (ev) => events.push(ev), { maxSteps: 6 });
 
-    // 第 3 步 remaining===3，应注入一次性近限温柔提醒
-    assert.ok(seenSysPrompts[2].includes('当前回合还剩 3 步'), '第 3 步应注入近限轻提示');
-    assert.ok(!seenSysPrompts[3].includes('当前回合还剩 3 步'), '近限轻提示应为一次性');
+    // 第 3 步 remaining===3，应注入一次性近限温柔提醒（包尾改造：提醒进本次请求的包尾，不再拼进 system）
+    assert.ok(seenTails[2].includes('当前回合还剩 3 步'), '第 3 步应在包尾注入近限轻提示');
+    assert.ok(!seenTails[3].includes('当前回合还剩 3 步'), '近限轻提示应为一次性');
+    assert.ok(seenSysPrompts.every((s) => !s.includes('当前回合还剩 3 步')), '近限提示不得进入 system（会打穿前缀缓存）');
     assert.ok(events.some((e) => e.kind === 'step_warning' && e.remaining === 3));
 
     // 第 6 步结束返回结构化 step_limit，而非报错中断
@@ -255,11 +258,13 @@ test('3. 智能死循环守卫：同参无进展先温和提示后安全熔断�
     });
 
     const seenSys = [];
+    const seenTails = [];
     let n = 0;
     const stuckLlm = {
-      async chatRetry(messages) {
+      async chatRetry(messages, _specs, _onDelta, _tries, callOpts) {
         n++;
         seenSys.push(String(messages[0]?.content || ''));
+        seenTails.push(String((callOpts && callOpts.runtimeTail && callOpts.runtimeTail.text) || ''));
         // 交替打乱参数键顺序，验证 canonicalArgsHash 等价识别
         const args = n % 2 === 0 ? { b: 2, a: 1 } : { a: 1, b: 2 };
         return {
@@ -280,7 +285,9 @@ test('3. 智能死循环守卫：同参无进展先温和提示后安全熔断�
     assert.equal(res.steps, 6);
     assert.ok(events.some((e) => e.kind === 'loop_repeat_warn' && e.repeatCount === 4));
     assert.ok(events.some((e) => e.kind === 'loop_guard' && e.repeatCount === 6));
-    assert.ok(seenSys[4].includes('请立即更换检索词'), '第 5 步应收到温和换策略提示');
+    // 包尾改造：换策略提示进本次请求的包尾，不再拼进 system
+    assert.ok(seenTails[4].includes('请立即更换检索词'), '第 5 步应在包尾收到温和换策略提示');
+    assert.ok(seenSys.every((s) => !s.includes('请立即更换检索词')), '换策略提示不得进入 system（会打穿前缀缓存）');
 
     // 对照组：同参数但每次返回有新进展（如轮询后台进度）绝不误杀
     const sidProg = store.create(dataDir, null, { id: 's_progress_ok' }).id;

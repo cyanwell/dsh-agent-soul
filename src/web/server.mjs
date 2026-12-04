@@ -805,7 +805,7 @@ async function writeFileAtomic(file, text) {
 //   不新建第二套宿主：配置、协议、key 来源、运行统计都跟对话主链路共用一份。
 /** Inject page credentials only when the HTML lacks an actual token assignment. */
 export function injectPage(html, pageInject = '') {
-  if (typeof html !== 'string' || /window\.__SOUL_TOKEN\s*=/.test(html)) return html
+  if (typeof html !== 'string' || /window\.__SOUL_TOKEN\s*=(?!=)/.test(html)) return html
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
@@ -1118,6 +1118,14 @@ const PAGE_OF = {
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
 
+      // ★ 2026-12（设计稿融合）：Powertools 仪表盘 /powertools、共享样式 /onyx.css、概览侧栏组件
+      //   /overview-sidebar.* 与 /api/powertools/* 都交给独立模块 —— 路由表只在这里挂一处。
+      //   页面照其他页面走 injectPage(PAGE_INJECT) 注入 token；鉴权已在上面的 needsAuth 统一判过。
+      if (p === '/powertools' || p === '/powertools.html' || p === '/onyx.css' || p.startsWith('/overview-sidebar.') || p === '/api/powertools' || p.startsWith('/api/powertools/')) {
+        const { handlePowertoolsHttp } = await import('../powertools/http.mjs');
+        if (await handlePowertoolsHttp(req, res, url, { config, loop, harnessRuntime, store, injectHtml: (h) => injectPage(h, PAGE_INJECT), tokenOk: () => auth.ok(req, url) })) return;
+      }
+
       // ★ 2026-11-11：three.js 走本地 vendor。
       // ★ 2026-11-13：从「白名单两个文件名」放宽到「vendor 下的 .js」——
       //   星系页要用 three 的后处理链（postprocessing/ + shaders/ 共 8 个模块），
@@ -1193,6 +1201,16 @@ const PAGE_OF = {
           'Content-Length': buf.length,
           'Cache-Control': 'no-cache',
         }, buf, isHead);
+      }
+
+      // —— 提示音与语音播报：/api/notify/* 与 /notify-client.js、/notify-settings.js ——
+      // ★ 整块交给 src/notify/http.mjs（接口约定见 docs/notify-api.md）。鉴权与 Host 白名单在上面已经判过：
+      //   写操作的判据在 auth.mjs 的 needsAuth。动态 import：不在这里多挂一行顶层 import。
+      //   tokenOk：只读接口不要令牌，但 client=native 要带对令牌才算「原生端在线」（防冒充改路由）。
+      if (/^\/(?:api\/notify(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
+        const { handleNotifyHttp } = await import('../notify/http.mjs');
+        await handleNotifyHttp(req, res, url, { config, tokenOk: () => auth.ok(req, url) });
+        return;
       }
 
       // —— 仪表盘 · 数据可视化（全部真实读数，不写死一个） ——
@@ -2677,7 +2695,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       if (!sid) return json(res, 400, { ok: false, error: '没有会话' });
       let text = '';
       try { text = loop.systemPrompt(sid) || ''; } catch (e) { return json(res, 500, { ok: false, error: String((e && e.message) || e) }); }
-      return json(res, 200, { ok: true, sessionId: sid, chars: text.length, head: text.slice(0, 1200) });
+      // ★ Harness 包尾：时间、记忆召回、提醒等临时注入不在 system 里，单独回显该会话最近一次请求的包尾（不进历史）
+      let tail = null;
+      try { tail = typeof loop.lastRuntimeTail === 'function' ? loop.lastRuntimeTail(sid) : null; } catch { tail = null; }
+      const runtimeTail = tail
+        ? { chars: tail.chars, sections: tail.sections, step: tail.step, at: tail.at, head: tail.text.slice(0, 1200), note: '包尾：只随那一次请求发出，不写入历史，下一次请求重新生成' }
+        : null;
+      return json(res, 200, { ok: true, sessionId: sid, chars: text.length, head: text.slice(0, 1200), runtimeTail });
     }
 
     // —— 2026-11-11：ask_user 的两个口 ——

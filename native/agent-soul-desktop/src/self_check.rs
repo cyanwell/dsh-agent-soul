@@ -440,7 +440,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         .unwrap_or((0, 0));
     let tabs_parity_ok = WorkspaceTab::ALL.len() == 7
         && PluginsHubSubTab::ALL.len() == 3
-        && SettingsSubTab::ALL.len() == 4;
+        && SettingsSubTab::ALL.len() == 5;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
         .all(|t| check_text_no_tofu_symbols(t.label_zh()))
@@ -1163,7 +1163,7 @@ mod tests {
         }
 
         // 2. 官方应用图标与 10/10 双世界自检全量通过校验
-        assert_eq!(SettingsSubTab::ALL.len(), 4);
+        assert_eq!(SettingsSubTab::ALL.len(), 5);
         let icon = load_embedded_app_icon().expect("官方内嵌图标应成功解码");
         assert!(icon.width >= 64 && icon.height >= 64);
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];

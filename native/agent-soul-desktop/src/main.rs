@@ -8,11 +8,15 @@ mod galaxy;
 mod lifecycle;
 mod live2d;
 mod models;
+mod notify;
 mod panels;
 mod self_check;
 mod settings_panel;
 mod theme;
 mod ui_kit;
+// Powertools 设计稿融合：Onyx Token + 概览侧栏 + 仪表盘浮窗
+mod onyx;
+mod powertools;
 
 use api::{ApiEvent, ApiExtEvent, ApiHub, EchoSurface};
 use chat_panel::{render_chat_panel, ChatEntry, ChatPanelState};
@@ -268,6 +272,7 @@ struct AgentSoulApp {
     events: EventsPanelState,
     settings: SettingsPanelState,
     toast: Option<Toast>,
+    powertools: powertools::PowertoolsUi,
 }
 
 impl AgentSoulApp {
@@ -290,6 +295,8 @@ impl AgentSoulApp {
         api.attach_egui_ctx(cc.egui_ctx.clone());
         hotkey_service.attach_egui_ctx(cc.egui_ctx.clone());
         tray_icon.attach_egui_ctx(cc.egui_ctx.clone());
+        // 提示音与语音播报：后台订阅内核事件流（断线退避重连，连不上时轮询兜底）
+        notify::init(&cfg.base_url, cfg.token.clone(), cc.egui_ctx.clone());
 
         let mut live2d_state = Live2DState::default();
         live2d_state.sync_theme(saved_theme);
@@ -322,6 +329,9 @@ impl AgentSoulApp {
                 api.fetch_avatar_asset_fallback(key, fname);
             }
         }
+
+        let powertools =
+            powertools::PowertoolsUi::new(&cfg.base_url, cfg.token.clone(), &prefs_dir);
 
         Self {
             cfg,
@@ -365,6 +375,7 @@ impl AgentSoulApp {
             events: EventsPanelState::default(),
             settings: SettingsPanelState::default(),
             toast: None,
+            powertools,
         }
     }
 
@@ -1377,6 +1388,7 @@ impl AgentSoulApp {
                 } else {
                     362.0_f32
                 };
+                let est_right_w = est_right_w + 118.0; // Powertools 入口按钮
                 let ideal_left_gap = ((avail_w - est_nav_w) * 0.5 - est_brand_w).max(4.0);
                 let max_safe_gap = (avail_w - est_brand_w - est_nav_w - est_right_w).max(4.0);
                 let lead_gap = ideal_left_gap.min(max_safe_gap).clamp(4.0, 120.0);
@@ -1484,6 +1496,21 @@ impl AgentSoulApp {
                         {
                             self.sync_realtime_now();
                             self.show_toast("已触发实时遥测同步", true);
+                        }
+
+                        // Powertools 仪表盘入口（概览 / 请求事件 / 价格）
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::VitalPulse),
+                            "Powertools",
+                            tp.accent_secondary,
+                            self.powertools.dashboard_open(),
+                            self.elapsed,
+                        )
+                        .on_hover_text("Powertools 仪表盘：请求遥测、用量热力图、模型健康与价格")
+                        .clicked()
+                        {
+                            self.powertools.toggle_dashboard();
                         }
 
                         let core_badge = if self.online {
@@ -3106,12 +3133,21 @@ impl eframe::App for AgentSoulApp {
             if self.lingxi_open {
                 self.render_lingxi_launcher_overlay(ctx);
             }
+            notify::panel::render_notify_toasts(ctx);
             return;
         }
 
         // ── 顶部墨曜玻璃导航栏 & 底部极简状态栏 ────────────────────────────
         self.render_top_chrome(ctx);
         self.render_bottom_chrome(ctx);
+
+        // ── Powertools：Harness 对话台右侧「概览」侧栏（须先于 CentralPanel 挂载） ──
+        if self.tab == WorkspaceTab::Chat
+            && self.powertools.show_sidebar(ctx, &self.chat, self.elapsed)
+                == Some(powertools::PowertoolsNav::Settings)
+        {
+            self.switch_to_tab(WorkspaceTab::Settings);
+        }
 
         // ── 主工作区 ────────────────────────────────────────────────────────
         let tp = active_palette();
@@ -3259,6 +3295,12 @@ impl eframe::App for AgentSoulApp {
             self.render_floating_layer_drawer(ctx, rect, dock_bottom_pad);
         }
 
+        // ── Powertools 仪表盘浮窗（任意工作台可开，关闭时零开销） ──────────
+        self.powertools.show_dashboard(ctx);
+
+        // 提示音角落提示：放在所有面板之后，只占面板之外区域的右下角（不压右侧概览侧栏与底部状态栏）
+        notify::panel::render_notify_toasts(ctx);
+
         // ── Alt+Space 灵犀极速唤起命令浮层 ─────────────────────────────────
         if self.lingxi_open {
             self.render_lingxi_launcher_overlay(ctx);
@@ -3277,6 +3319,8 @@ impl eframe::App for AgentSoulApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // 提示音：断开事件流、停掉后台线程与正在放的声音（最多等 1.5 秒）
+        notify::shutdown();
         if self.lifecycle.is_spawned_by_self() {
             if self.lifecycle.stop_on_exit {
                 self.api.request_graceful_shutdown_blocking();

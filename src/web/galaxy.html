@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/shared/base.css">
   <link rel="stylesheet" href="/shared/components.css">
   <script type="importmap">{"imports":{"three":"/vendor/three.module.min.js"}}</script>
+  <script src="/notify-client.js" defer></script>
   <style>
     /* ── 双舞台全屏容器（星系背景层 + Live2D 前景层） ─────────────────────── */
     body.as-fullscreen {
@@ -3737,5 +3738,21 @@
     });
     hmmPoller.start();
   </script>
+
+  <!-- ★ 2026-12（设计稿融合）：概览侧栏 —— 右下角「概览」按钮展开，可固定；导航行打开 Powertools 仪表盘。
+       零依赖组件，样式只用 Onyx Token；详情抽屉展开时侧栏让到抽屉左边，收起时避开「展开详情」按钮。 -->
+  <link rel="stylesheet" href="/onyx.css">
+  <link rel="stylesheet" href="/overview-sidebar.css">
+  <style>
+    body { --ov-dock-top: calc(var(--topbar-h) + 14px); --ov-dock-right: calc(min(372px, calc(100vw - 28px)) + 26px); }
+    body.drawer-collapsed { --ov-dock-top: calc(var(--topbar-h) + 58px); --ov-dock-right: 20px; }
+    /* 概览面板展开时（<html data-ov-open>，宽度 --ov-panel-w 由组件给出），HMM 联想浮层让到面板左边 ——
+       两者默认停在同一个角，不让的话面板会把浮层整个盖住。 */
+    html[data-ov-open] body .hmm-capsule {
+      right: calc(var(--ov-dock-right) + var(--ov-panel-w, 320px) + 12px);
+      width: min(352px, max(240px, calc(100vw - var(--ov-dock-right) - var(--ov-panel-w, 320px) - 28px)));
+    }
+  </style>
+  <script src="/overview-sidebar.js" data-autostart defer></script>
 </body>
 </html>

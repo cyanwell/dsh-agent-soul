@@ -18,12 +18,14 @@ export default {
 
     api.context(({ chat, sessionId }) => (chat.kind === 'system' ? '' : memory.contextFor(chat, sessionId)))
     // #79：随消息变化的相关记忆放在「交给她的内容」里，不放进每轮都会追加的运行时上下文快照
+    // ephemeral：这块只对这一次投递有效。原生接管（v4 Harness）会把它分流进这次请求的包尾 ——
+    // 不写进用户消息、不落盘，下一条消息重新召回；不认这个标记的宿主照旧把它当一块普通文字。
     api.on('prompt', (content, info) => {
       try {
         if (!info || !info.chat || info.chat.kind === 'system' || !Array.isArray(content)) return content
         const hint = memory.recallHint(info.chat, info.queryText || '', info.prevText || '')
         if (!hint) return content
-        return [{ type: 'text', text: hint }, ...content]
+        return [{ type: 'text', text: hint, ephemeral: true }, ...content]
       } catch (error) { return content }
     })
     api.every(60_000, () => memory.tick(), '整理记忆')

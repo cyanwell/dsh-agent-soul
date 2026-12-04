@@ -1125,7 +1125,8 @@ export function createSessionRouter({
         if (canRun) {
           turnTriggered = true;
           channel = 'native-turn';
-          const p = Promise.resolve().then(() => harnessRuntime.runTurn(resolvedSid, null, {}));
+          // origin：标明这一回合是联邦投递触发的（提示音据此默认不响「任务完成」，见 docs/notify-api.md §7）
+          const p = Promise.resolve().then(() => harnessRuntime.runTurn(resolvedSid, null, { origin: 'federation' }));
           if (awaitTurn === true) {
             try { turnResult = await p; } catch (e) { turnResult = { ok: false, error: redactHome(String(e.message || e)) }; }
           } else {

@@ -5,6 +5,7 @@ use crate::models::{
     LlmModelInfo, LlmProviderInfo, PairingCodeResponse, PairingStatusResponse,
     SetupStatusResponse, SoulArkResponse,
 };
+use crate::notify::panel::{render_notify_settings_tab, NotifySettingsState};
 use crate::theme::{active_palette, active_theme, palette, ThemeId};
 use crate::ui_kit::{
     action_pill_button, nav_pill_button, paint_fading_hairline, paint_glass_panel,
@@ -55,6 +56,7 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "演练预检 (Dry Run)",
     "执行恢复",
     "零凭据泄露认证",
+    "提示音与语音播报",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,14 +65,16 @@ pub enum SettingsSubTab {
     HostsAndWorkspaces,
     MobilePairing,
     SoulArk,
+    Notify,
 }
 
 impl SettingsSubTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ModelAndCore,
         Self::HostsAndWorkspaces,
         Self::MobilePairing,
         Self::SoulArk,
+        Self::Notify,
     ];
 
     pub fn label_zh(self) -> &'static str {
@@ -79,6 +83,7 @@ impl SettingsSubTab {
             Self::HostsAndWorkspaces => "5 大平台宿主接入 & 专属工作区",
             Self::MobilePairing => "手机配对与远程通道",
             Self::SoulArk => "灵魂方舟",
+            Self::Notify => "提示音与语音播报",
         }
     }
 
@@ -88,6 +93,7 @@ impl SettingsSubTab {
             Self::HostsAndWorkspaces => IconKind::FederationMesh,
             Self::MobilePairing => IconKind::Lock,
             Self::SoulArk => IconKind::ArkShield,
+            Self::Notify => IconKind::Play,
         }
     }
 
@@ -97,6 +103,7 @@ impl SettingsSubTab {
             Self::HostsAndWorkspaces => palette::NEON_CYAN,
             Self::MobilePairing => palette::VIOLET,
             Self::SoulArk => palette::AURORA_TEAL,
+            Self::Notify => palette::AMBER,
         }
     }
 }
@@ -188,6 +195,9 @@ pub struct SettingsPanelState {
     pub ark_last_verify: Option<SoulArkResponse>,
     pub ark_import_busy: bool,
     pub ark_last_import: Option<SoulArkResponse>,
+
+    // 提示音与语音播报子页（见 notify/panel.rs）
+    pub notify: NotifySettingsState,
 }
 
 impl Default for SettingsPanelState {
@@ -254,6 +264,7 @@ impl Default for SettingsPanelState {
             ark_last_verify: None,
             ark_import_busy: false,
             ark_last_import: None,
+            notify: NotifySettingsState::default(),
         }
     }
 }
@@ -861,6 +872,9 @@ pub fn render_settings_panel(
                 }
                 SettingsSubTab::MobilePairing => render_mobile_pairing_tab(ui, api, state, elapsed),
                 SettingsSubTab::SoulArk => render_soul_ark_tab(ui, api, state, elapsed),
+                SettingsSubTab::Notify => {
+                    render_notify_settings_tab(ui, &mut state.notify, elapsed)
+                }
             }
 
             ui.add_space(18.0);
@@ -985,6 +999,7 @@ fn render_settings_subtabs(
                                 api.fetch_pairing_status();
                             }
                             SettingsSubTab::SoulArk => {}
+                            SettingsSubTab::Notify => state.notify.request_reload(),
                         }
                     }
                 }
@@ -3061,7 +3076,7 @@ fn collect_model_suggestions(state: &SettingsPanelState) -> Vec<String> {
     out
 }
 
-fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+pub(crate) fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
@@ -3075,7 +3090,7 @@ fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mu
     paint_glass_panel_into_slot(ui.painter(), slot, rect, 14.0, fill, accent, true);
 }
 
-fn labeled_input_box(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
+pub(crate) fn labeled_input_box(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
     let tp = active_palette();
     ui.vertical(|ui| {
         ui.label(
@@ -3101,7 +3116,7 @@ fn labeled_input_box(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, sec
     });
 }
 
-fn mini_badge(ui: &mut Ui, text: &str, color: Color32) {
+pub(crate) fn mini_badge(ui: &mut Ui, text: &str, color: Color32) {
     Frame::NONE
         .fill(palette::mix_color(palette::BG_CARD, color, 0.16, 215))
         .stroke(Stroke::new(0.8_f32, palette::with_alpha(color, 130)))
@@ -3112,7 +3127,7 @@ fn mini_badge(ui: &mut Ui, text: &str, color: Color32) {
         });
 }
 
-fn mini_chip(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
+pub(crate) fn mini_chip(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
     let font = FontId::proportional(11.5);
     let galley = ui
         .painter()
