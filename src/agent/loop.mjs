@@ -351,7 +351,11 @@ export class AgentLoop {
           msgs.push({ role: 'assistant', content: f.text || '' });
           break;
         case 'summary':
-          msgs.push({ role: 'system', content: String(f.text || '') });
+          if (f.kind === 'dejavu-continuity') {
+            msgs.unshift({ role: 'system', content: String(f.text || '') });
+          } else {
+            msgs.push({ role: 'system', content: String(f.text || '') });
+          }
           break;
         case FRAME.TOOL_CALL: {
           const tc = {
@@ -555,6 +559,32 @@ export class AgentLoop {
     let steps = 0;
     let lastText = '';
     let nearLimitNotified = false;
+
+    // 既视感 3.0 插件解耦接入：仅在已启用提供 dejavuContinuity 服务的插件、且当前会话尚无 ASSISTANT 帧时尝试一次性消费
+    const continuitySvc = this.__dejavuContinuity
+      || (globalThis.__pluginHost && typeof globalThis.__pluginHost.getService === 'function'
+        ? globalThis.__pluginHost.getService('dejavuContinuity')
+        : null);
+    if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
+      try {
+        const existing = this.store.recent(sessionId, 40);
+        const hasAssistant = existing.some((f) => f && f.type === FRAME.ASSISTANT);
+        const hasInit = existing.some((f) => f && f.kind === 'dejavu-continuity');
+        if (!hasAssistant && !hasInit) {
+          const firstUser = existing.find((f) => f && f.type === FRAME.USER);
+          const firstUserText = firstUser ? String(firstUser.text || '') : '';
+          const r = continuitySvc.consume({
+            host: 'soul',
+            sessionId,
+            isNewSession: true,
+            firstUserText,
+          });
+          if (r && r.injected && r.text) {
+            this.store.append(sessionId, 'summary', { kind: 'dejavu-continuity', text: r.text });
+          }
+        }
+      } catch { /* 初始化失败绝不阻塞正常对话 */ }
+    }
 
     // 智能死循环守卫状态
     let lastCallSig = null;

@@ -445,7 +445,8 @@ export function selectActiveWindowFrames(frames) {
 
   let lastSummaryIdx = -1;
   for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i] && list[i].type === SUMMARY_FRAME_TYPE) {
+    // 既视感 3.0 新会话初始化帧（kind='dejavu-continuity'）不是压缩检查点，不得截断它前面的首条 USER 帧
+    if (list[i] && list[i].type === SUMMARY_FRAME_TYPE && list[i].kind !== 'dejavu-continuity') {
       lastSummaryIdx = i;
       break;
     }
@@ -878,7 +879,12 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         msgs.push({ role: 'assistant', content: f.text || '' });
         break;
       case SUMMARY_FRAME_TYPE:
-        msgs.push({ role: 'system', content: String(f.text || '') });
+        if (f.kind === 'dejavu-continuity') {
+          msgs.unshift({ role: 'system', content: String(f.text || '') });
+          if (anchorUserIndex >= 0) anchorUserIndex += 1;
+        } else {
+          msgs.push({ role: 'system', content: String(f.text || '') });
+        }
         break;
       case FRAME.SYSTEM:
         // ★ 包尾改造：transient 的 SYSTEM 帧只留档（如换气重开提示），内容只进下一次请求的包尾，不进正文
