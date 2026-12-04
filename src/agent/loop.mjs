@@ -560,10 +560,12 @@ export class AgentLoop {
     let lastText = '';
     let nearLimitNotified = false;
 
-    // 既视感 3.0 插件解耦接入：仅在已启用提供 dejavuContinuity 服务的插件、且当前会话尚无 ASSISTANT 帧时尝试一次性消费
+    // 既视感 3.0 插件解耦接入：新会话初始化属于常驻上下文段（落盘 summary 帧、留在正文前缀，绝不进 <runtime_tail>），
+    // 仅在已启用提供 dejavuContinuity 服务的插件、且当前会话尚无 ASSISTANT 帧时尝试一次性消费
+    const pluginHost = this.__pluginHost || globalThis.__pluginHost || null;
     const continuitySvc = this.__dejavuContinuity
-      || (globalThis.__pluginHost && typeof globalThis.__pluginHost.getService === 'function'
-        ? globalThis.__pluginHost.getService('dejavuContinuity')
+      || (pluginHost && typeof pluginHost.getService === 'function'
+        ? pluginHost.getService('dejavuContinuity')
         : null);
     if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
       try {
@@ -686,6 +688,8 @@ export class AgentLoop {
       frozenAt: turnFrozenAt,
     }).ephemeralTail;
     let frozenProactiveMemoryBlock = '';
+    // 插件包尾提供者（如既视感认识卡主动推送）：每回合仅步骤 1 触发一次并整回合冻结，只进 <runtime_tail>、不落盘
+    let frozenPluginTailSections = [];
 
     // ★ 包尾改造：回合内跨步传递的一次性附注（工具读类回执 _hmmChain、换气重开提示……）。
     //   只进「下一次」请求的包尾，交出去就清空 —— 绝不写进工具结果或会话历史。
@@ -750,45 +754,67 @@ export class AgentLoop {
       const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
       lateSteerCount = 0;
 
-      // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
-      if (steps === 1 && typeof this.__hmmObserver === 'function') {
-        try {
-          const tailForHmm = this.store.recent(sessionId, 24);
+      // ★ v1.5.0 & 插件包尾：步骤 1 读取最新用户发言，一次触发 HMM 主动联想与插件包尾提供者（如既视感认识卡主动推送）
+      //   并在整回合内冻结（避免多步工具循环内反复重算或丢失；全部走 <runtime_tail>，绝不落盘、不破坏前缀缓存）
+      if (steps === 1) {
+        const hasHmm = typeof this.__hmmObserver === 'function';
+        const hasPluginTail = Boolean(pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function');
+        if (hasHmm || hasPluginTail) {
           let latestUserText = '';
-          for (let i = tailForHmm.length - 1; i >= 0; i--) {
-            if (tailForHmm[i] && tailForHmm[i].type === FRAME.USER && tailForHmm[i].text) {
-              latestUserText = String(tailForHmm[i].text);
-              break;
-            }
-          }
-          if (latestUserText.trim()) {
-            const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
-            if (pulse && pulse.pushed) {
-              const p = pulse.pushed;
-              // 活跃推理链已经在包尾里（hmm-chain 段）时不重复推送同一条记忆
-              const chainAlreadyInTail = Boolean(
-                this.__hmmDispatcher
-                && typeof this.__hmmDispatcher.getLoadedChainBlock === 'function'
-                && String(this.__hmmDispatcher.getLoadedChainBlock(sessionId) || '').trim()
-              );
-              if (!chainAlreadyInTail) {
-                const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
-                  ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
-                      `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
-                    ).join('\n')
-                  : '  (直达种子高权激活)';
-                frozenProactiveMemoryBlock = [
-                  '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
-                  `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
-                  p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
-                  '可追溯推理链：\n' + traceLines,
-                  '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
-                ].filter(Boolean).join('\n');
+          try {
+            const tailForTurn = this.store.recent(sessionId, 24);
+            for (let i = tailForTurn.length - 1; i >= 0; i--) {
+              if (tailForTurn[i] && tailForTurn[i].type === FRAME.USER && tailForTurn[i].text) {
+                latestUserText = String(tailForTurn[i].text);
+                break;
               }
-              emit({ type: 'echo_proactive_push', sessionId, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
             }
+          } catch { /* ignore */ }
+
+          if (hasHmm && latestUserText.trim()) {
+            try {
+              const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
+              if (pulse && pulse.pushed) {
+                const p = pulse.pushed;
+                // 活跃推理链已经在包尾里（hmm-chain 段）时不重复推送同一条记忆
+                const chainAlreadyInTail = Boolean(
+                  this.__hmmDispatcher
+                  && typeof this.__hmmDispatcher.getLoadedChainBlock === 'function'
+                  && String(this.__hmmDispatcher.getLoadedChainBlock(sessionId) || '').trim()
+                );
+                if (!chainAlreadyInTail) {
+                  const traceLines = Array.isArray(p.reasoningTrace) && p.reasoningTrace.length
+                    ? p.reasoningTrace.slice(0, 6).map((s, idx) =>
+                        `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}${s.viaEdge ? ' --(' + s.viaEdge + ')-->' : ''} ${s.ptr || ''}${s.terms && s.terms.length ? ' {' + s.terms.slice(0, 3).join(',') + '}' : ''}`
+                      ).join('\n')
+                    : '  (直达种子高权激活)';
+                  frozenProactiveMemoryBlock = [
+                    '===== ECHO 图记忆主动联想（Top-1 专注单推） =====',
+                    `门牌：${p.ptr || p.nodeId}（会话临时权重 ${Number(p.ephemeralWeight || 0).toFixed(2)}，连续 ${p.turnsAccumulated || 1} 轮抬升）`,
+                    p.snippet ? `关联原文摘要：${String(p.snippet).slice(0, 280)}` : '',
+                    '可追溯推理链：\n' + traceLines,
+                    '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
+                  ].filter(Boolean).join('\n');
+                }
+                emit({ type: 'echo_proactive_push', sessionId, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
+              }
+            } catch { /* 图脉冲异常绝不影响主对话 */ }
           }
-        } catch { /* 图脉冲异常绝不影响主对话 */ }
+
+          if (hasPluginTail) {
+            try {
+              const sections = await pluginHost.collectRuntimeTailSections({
+                sessionId,
+                step: steps,
+                latestUserText,
+                host: 'soul',
+              });
+              if (Array.isArray(sections) && sections.length) {
+                frozenPluginTailSections = sections;
+              }
+            } catch { /* 插件包尾提供者异常绝不影响主对话 */ }
+          }
+        }
       }
 
       // ★ 近限温柔提醒（有限步数模式，剩余 3 步时触发一次性轻提示）
@@ -853,10 +879,11 @@ export class AgentLoop {
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
       // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：
-      //   记忆召回（HMM 活跃链）/ 问答状态 → 调用方的运行时上下文 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）
-      //   → 插话纠偏提示
+      //   记忆召回（HMM 活跃链）/ 问答状态 → 插件包尾（既视感认识卡等）→ 调用方的运行时上下文
+      //   → 上一步留下的一次性附注（_hmmChain 回执、换气重开）→ 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        ...frozenPluginTailSections,
         runtimeCtxSection,
         ...pendingTailNotes,
         steerTailNote,
