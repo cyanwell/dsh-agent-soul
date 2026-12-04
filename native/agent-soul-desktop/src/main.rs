@@ -35,8 +35,9 @@ use models::{
     TurnStreamEvent,
 };
 use panels::{
-    render_dualcore_panel, render_echo_panel, render_federation_panel, render_plugins_panel,
-    render_vital_panel_with_state, EchoSubTab, PanelsState, VitalSubTab,
+    render_committee_panel, render_dejavu_panel, render_dualcore_panel, render_echo_panel,
+    render_federation_panel, render_plugins_panel, render_vital_panel_with_state, EchoSubTab,
+    PanelsState, VitalSubTab,
 };
 use settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
@@ -64,7 +65,9 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "对话",
     "体征",
     "ECHO",
+    "既视感",
     "事件",
+    "委员会",
     "插件·双核",
     "设置",
     "微内核插件工坊",
@@ -101,7 +104,9 @@ pub(crate) enum WorkspaceTab {
     Chat,       // ② 原生真 SSE 流式对话 & 完全体 Harness
     Vital,      // ③ 体征全景 / 换气自愈 / 自主运行
     Echo,       // ④ ECHO 记忆检索 / 《墨》 / HMM / 索引 / 体检 / 日记
+    DejaVu,     // 扩展工作台：既视感 3.0 认识卡与新会话初始化（插件激活时动态显现）
     Events,     // ⑤ Aurabot QQ / 唤醒台账 / 向你提问 / 事件出站
+    Committee,  // 扩展工作台：智能体委员会与 Swarm 监控台（插件激活时动态显现）
     PluginsHub, // ⑥ 插件工坊 / 双核自愈 & MCP Hub / 跨平台联邦星图
     Settings,   // ⑦ 13+ LLM DPAPI 配置 / 5 大宿主 / 手机配对
 }
@@ -117,13 +122,17 @@ impl WorkspaceTab {
         Self::Settings,
     ];
 
+    pub(crate) const PLUGIN_TABS: [Self; 2] = [Self::DejaVu, Self::Committee];
+
     pub(crate) fn label_zh(self) -> &'static str {
         match self {
             Self::Stage => "星系·灵境",
             Self::Chat => "对话",
             Self::Vital => "体征",
             Self::Echo => "ECHO",
+            Self::DejaVu => "既视感",
             Self::Events => "事件",
+            Self::Committee => "委员会",
             Self::PluginsHub => "插件·双核",
             Self::Settings => "设置",
         }
@@ -135,7 +144,9 @@ impl WorkspaceTab {
             Self::Chat => IconKind::Sparkles,
             Self::Vital => IconKind::VitalPulse,
             Self::Echo => IconKind::SearchEcho,
+            Self::DejaVu => IconKind::EyeDejaVu,
             Self::Events => IconKind::Layers,
+            Self::Committee => IconKind::CommitteeGroup,
             Self::PluginsHub => IconKind::PluginCube,
             Self::Settings => IconKind::Lock,
         }
@@ -147,20 +158,24 @@ impl WorkspaceTab {
             Self::Chat => palette::ICE_BLUE,
             Self::Vital => palette::AURORA_TEAL,
             Self::Echo => palette::VIOLET,
+            Self::DejaVu => palette::NEON_CYAN,
             Self::Events => palette::AMBER,
+            Self::Committee => palette::ROSE_GOLD,
             Self::PluginsHub => palette::ROSE_GOLD,
             Self::Settings => palette::ICE_BLUE,
         }
     }
 
-    /// 各非星系工作台对应的深空氛围底光主题色（全站 7 页浑然一体）
+    /// 各非星系工作台对应的深空氛围底光主题色
     fn backdrop_accent(self) -> Color32 {
         match self {
             Self::Stage => palette::NEON_CYAN,
             Self::Chat => palette::mix_color(palette::ICE_BLUE, palette::VIOLET, 0.36, 255),
             Self::Vital => palette::NEON_CYAN,
             Self::Echo => palette::DEEP_OCEAN,
+            Self::DejaVu => palette::mix_color(palette::NEON_CYAN, palette::ICE_BLUE, 0.44, 255),
             Self::Events => palette::mix_color(palette::AMBER, palette::VIOLET, 0.42, 255),
+            Self::Committee => palette::mix_color(palette::ROSE_GOLD, palette::VIOLET, 0.42, 255),
             Self::PluginsHub => {
                 palette::mix_color(palette::AURORA_TEAL, palette::AURORA_INDIGO, 0.46, 255)
             }
@@ -304,6 +319,8 @@ impl AgentSoulApp {
         api.fetch_hmm_state(None);
         api.fetch_avatars();
         api.fetch_setup_status();
+        // 启动即探一次已装插件清单，以便动态点亮「既视感」「委员会」等已激活插件工作台
+        api.fetch_plugins();
 
         // 若本地目录缺某张立绘 PNG，异步走 /api/avatars/asset/default/<name>.png 优雅补齐
         let fallback_pairs: [(&'static str, &'static str, bool); 9] = [
@@ -432,6 +449,33 @@ impl AgentSoulApp {
         if let Some(d) = dim {
             self.last_drawer_dim = Some(d);
         }
+    }
+
+    fn is_plugin_active(&self, id: &str) -> bool {
+        self.panels
+            .plugins
+            .as_ref()
+            .map(|pv| pv.plugins.iter().any(|p| p.id == id && p.status == "active"))
+            .unwrap_or(false)
+    }
+
+    /// 计算当前顶栏应展示的工作台标签：7 大核心工作台 + 已激活插件工作台（未安装时保持简洁 7 页）
+    fn visible_workspace_tabs(&self) -> Vec<WorkspaceTab> {
+        let mut tabs = Vec::with_capacity(9);
+        tabs.push(WorkspaceTab::Stage);
+        tabs.push(WorkspaceTab::Chat);
+        tabs.push(WorkspaceTab::Vital);
+        tabs.push(WorkspaceTab::Echo);
+        if self.is_plugin_active("dejavu") || self.tab == WorkspaceTab::DejaVu {
+            tabs.push(WorkspaceTab::DejaVu);
+        }
+        tabs.push(WorkspaceTab::Events);
+        if self.is_plugin_active("agent-committee") || self.tab == WorkspaceTab::Committee {
+            tabs.push(WorkspaceTab::Committee);
+        }
+        tabs.push(WorkspaceTab::PluginsHub);
+        tabs.push(WorkspaceTab::Settings);
+        tabs
     }
 
     fn fetch_plugins_hub_subtab(&self, sub: PluginsHubSubTab) {
@@ -576,8 +620,24 @@ impl AgentSoulApp {
                     }
                 }
             }
+            WorkspaceTab::DejaVu => {
+                self.panels.dejavu_loaded = true;
+                self.api.fetch_dejavu_status();
+                self.api.fetch_dejavu_cards();
+                self.api.fetch_dejavu_continuity_status();
+                self.api.fetch_dejavu_seeds();
+                self.api.fetch_dejavu_events(80);
+            }
             WorkspaceTab::Events => {
                 self.events.ensure_loaded(&self.api);
+            }
+            WorkspaceTab::Committee => {
+                self.panels.committee_loaded = true;
+                self.api.fetch_committee_overview();
+                self.api.fetch_swarm_overview();
+                if let Some(cid) = self.panels.committee_selected_id.clone() {
+                    self.api.fetch_committee_graph(cid);
+                }
             }
             WorkspaceTab::PluginsHub => {
                 self.fetch_plugins_hub_subtab(self.plugins_hub_tab);
@@ -647,8 +707,22 @@ impl AgentSoulApp {
                     self.api.fetch_graph_topology(None, None);
                 }
             },
+            WorkspaceTab::DejaVu => {
+                self.api.fetch_dejavu_status();
+                self.api.fetch_dejavu_cards();
+                self.api.fetch_dejavu_continuity_status();
+                self.api.fetch_dejavu_seeds();
+                self.api.fetch_dejavu_events(80);
+            }
             WorkspaceTab::Events => {
                 self.events.refresh_all(&self.api);
+            }
+            WorkspaceTab::Committee => {
+                self.api.fetch_committee_overview();
+                self.api.fetch_swarm_overview();
+                if let Some(cid) = self.panels.committee_selected_id.clone() {
+                    self.api.fetch_committee_graph(cid);
+                }
             }
             WorkspaceTab::PluginsHub => {
                 self.fetch_plugins_hub_subtab(self.plugins_hub_tab);
@@ -1273,6 +1347,15 @@ impl AgentSoulApp {
                 } if r.ok => {
                     self.api.fetch_mcp_hub_status();
                 }
+                ApiExtEvent::DejaVuAction {
+                    result: Ok(ref r), ..
+                } if r.ok => {
+                    self.api.fetch_dejavu_status();
+                    self.api.fetch_dejavu_cards();
+                    self.api.fetch_dejavu_continuity_status();
+                    self.api.fetch_dejavu_seeds();
+                    self.api.fetch_dejavu_events(80);
+                }
                 _ => {}
             }
         }
@@ -1306,10 +1389,23 @@ impl AgentSoulApp {
                     self.api.fetch_index_status();
                 }
             }
+            WorkspaceTab::DejaVu => {
+                self.api.fetch_dejavu_status();
+                self.api.fetch_dejavu_continuity_status();
+            }
             WorkspaceTab::Events => {
                 self.api.fetch_aurabot_status();
                 self.api.fetch_waker();
                 self.api.fetch_questions();
+            }
+            WorkspaceTab::Committee => {
+                if self.panels.committee_auto_refresh {
+                    self.api.fetch_committee_overview();
+                    self.api.fetch_swarm_overview();
+                    if let Some(cid) = self.panels.committee_selected_id.clone() {
+                        self.api.fetch_committee_graph(cid);
+                    }
+                }
             }
             WorkspaceTab::PluginsHub => match self.plugins_hub_tab {
                 PluginsHubSubTab::Plugins => {
@@ -1368,10 +1464,12 @@ impl AgentSoulApp {
                     palette::mix_color(tp.accent_secondary, active_accent, 0.52, 148),
                 );
 
-                // 估算左右区域宽度，使中间 7 大主导航凹槽托盘在宽屏下自然视觉居中，窄屏不重叠
+                // 估算左右区域宽度，使中间主导航凹槽托盘在宽屏下自然视觉居中，窄屏不重叠
+                let visible_tabs = self.visible_workspace_tabs();
+                let extra_tabs = visible_tabs.len().saturating_sub(7) as f32;
                 let avail_w = ui.available_width();
                 let est_brand_w = 182.0_f32;
-                let est_nav_w = 594.0_f32;
+                let est_nav_w = 594.0_f32 + extra_tabs * 78.0;
                 let est_right_w = if self.lifecycle.is_spawned_by_self() {
                     456.0_f32
                 } else {
@@ -1442,7 +1540,7 @@ impl AgentSoulApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                for tab in WorkspaceTab::ALL {
+                                for &tab in &visible_tabs {
                                     let active = self.tab == tab;
                                     if nav_pill_button(
                                         ui,
@@ -2238,7 +2336,8 @@ impl AgentSoulApp {
                         ui.add_space(5.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for tab in WorkspaceTab::ALL {
+                            let visible_tabs = self.visible_workspace_tabs();
+                            for tab in visible_tabs {
                                 if nav_pill_button(
                                     ui,
                                     tab.icon(),
@@ -3220,8 +3319,14 @@ impl eframe::App for AgentSoulApp {
                     WorkspaceTab::Echo => {
                         render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed)
                     }
+                    WorkspaceTab::DejaVu => {
+                        render_dejavu_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                    }
                     WorkspaceTab::Events => {
                         render_events_panel(ui, &self.api, &mut self.events, self.elapsed)
+                    }
+                    WorkspaceTab::Committee => {
+                        render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed)
                     }
                     WorkspaceTab::PluginsHub => self.render_plugins_hub_workspace(ctx, ui),
                     WorkspaceTab::Settings => render_settings_panel(
@@ -3250,6 +3355,26 @@ impl eframe::App for AgentSoulApp {
         // 每帧消费 Live2D 原生形象切换器选中的待切换角色 ID
         if let Some(avatar_id) = self.live2d_state.take_pending_avatar_select() {
             self.api.select_avatar(avatar_id, None);
+        }
+
+        // 每帧消费插件工作台卡片触发的「打开工作台 / 打开 Web 面板」跳转请求
+        if let Some(target) = self.panels.pending_open_tab.take() {
+            match target.as_str() {
+                "dejavu" => self.switch_to_tab(WorkspaceTab::DejaVu),
+                "committee" => self.switch_to_tab(WorkspaceTab::Committee),
+                _ => {}
+            }
+        }
+        if let Some(rel_url) = self.panels.pending_open_url.take() {
+            let base = self.cfg.base_url.trim_end_matches('/');
+            let full = if rel_url.starts_with("http://") || rel_url.starts_with("https://") {
+                rel_url
+            } else {
+                format!("{base}{rel_url}")
+            };
+            if let Err(e) = open_local_url_in_browser(&full) {
+                self.show_toast(format!("打开浏览器失败: {e}"), false);
+            }
         }
 
         // ── 舞台悬浮 Chrome（仅在双舞台首页叠加） ─────────────────────────
