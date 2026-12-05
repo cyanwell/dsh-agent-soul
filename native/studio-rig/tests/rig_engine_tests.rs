@@ -1,0 +1,3560 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::process::Command;
+
+use crc32fast::Hasher as Crc32;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use image::AnimationDecoder;
+use image::codecs::gif::GifDecoder;
+use studio_rig::autorig::{AutoRigOptions, LayerSemanticOverride, auto_rig_from_layers};
+use studio_rig::behavior::BehaviorEngine;
+use studio_rig::container::{
+    MAX_CHUNK_COUNT, MAX_CHUNK_UNCOMPRESSED_BYTES, SOULRIG_MAGIC, load_soulrig_dir,
+    read_soulrig_bytes, save_soulrig_dir, validate_safe_filename_id, write_soulrig_bytes,
+};
+use studio_rig::decompose::{
+    CloudInpaintSet, DecomposeMode, DecomposeOptions, align_auxiliary_to_source,
+    apply_rigid_transform_for_test, build_cloud_inpaint_prompts, decompose_image_with_inpaint,
+    prepare_standardized_source,
+};
+use studio_rig::eval::RigRuntime;
+use studio_rig::ir::*;
+use studio_rig::mesh::{MeshGenOptions, generate_mesh_for_layer};
+use studio_rig::motion::{
+    EasingMode, MotionClip, MotionKeyframe, MotionPlayer, MotionTrack, builtin_motion_clips,
+    find_builtin_motion,
+};
+use studio_rig::physics::PhysicsSolver;
+use studio_rig::plugins::{RigPluginHost, ensure_builtin_sample_plugins, run_loaded_exporter};
+use studio_rig::psd::{
+    PsdDocument, PsdLayer, generate_demo_character_psd, read_psd, write_psd,
+};
+use studio_rig::raster::{
+    CpuRasterizer, MAX_GIF_DIM, MAX_RASTER_DIM, MotionPreset, export_preview_gif,
+    render_frame_png, render_frame_rgba, render_motion_gif, render_motion_reel_gif,
+};
+use studio_rig::semantic::classify_layers;
+
+fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "soulrig_test_{}_{}",
+        tag,
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn test_psd_roundtrip_16_layers_lossless_and_fallback() {
+    let (orig_doc, psd_bytes) = generate_demo_character_psd().expect("generate demo PSD");
+    assert_eq!(orig_doc.width, 512);
+    assert_eq!(orig_doc.height, 640);
+    assert_eq!(orig_doc.layers.len(), 16);
+    assert_eq!(&psd_bytes[0..4], b"8BPS");
+
+    // 复读并逐层、逐像素验证 100% 无损
+    let parsed = read_psd(&psd_bytes).expect("read back demo PSD");
+    assert_eq!(parsed.width, orig_doc.width);
+    assert_eq!(parsed.height, orig_doc.height);
+    assert_eq!(parsed.layers.len(), orig_doc.layers.len());
+
+    for (a, b) in orig_doc.layers.iter().zip(parsed.layers.iter()) {
+        assert_eq!(a.name, b.name, "layer name mismatch");
+        assert_eq!(a.folder_path, b.folder_path, "folder path mismatch for {}", a.name);
+        assert_eq!(a.left, b.left);
+        assert_eq!(a.top, b.top);
+        assert_eq!(a.width, b.width);
+        assert_eq!(a.height, b.height);
+        assert_eq!(a.opacity, b.opacity);
+        assert_eq!(a.visible, b.visible);
+        assert_eq!(a.clipping, b.clipping);
+        assert_eq!(a.blend_mode, b.blend_mode);
+        assert_eq!(a.layer_id, b.layer_id);
+        assert_eq!(a.rgba, b.rgba, "pixel RGBA mismatch on layer {}", a.name);
+    }
+
+    // 测试无图层 PSD 回退 Section 5 合并图像
+    let mut flat_psd = Vec::new();
+    flat_psd.extend_from_slice(b"8BPS");
+    flat_psd.extend_from_slice(&1u16.to_be_bytes());
+    flat_psd.extend_from_slice(&[0u8; 6]);
+    flat_psd.extend_from_slice(&3u16.to_be_bytes()); // RGB
+    flat_psd.extend_from_slice(&4u32.to_be_bytes()); // h=4
+    flat_psd.extend_from_slice(&4u32.to_be_bytes()); // w=4
+    flat_psd.extend_from_slice(&8u16.to_be_bytes());
+    flat_psd.extend_from_slice(&3u16.to_be_bytes());
+    flat_psd.extend_from_slice(&0u32.to_be_bytes()); // color mode
+    flat_psd.extend_from_slice(&0u32.to_be_bytes()); // image res
+    flat_psd.extend_from_slice(&0u32.to_be_bytes()); // empty section 4
+    // Section 5: PackBits RLE with explicit -128 (0x80) no-op bytes!
+    flat_psd.extend_from_slice(&1u16.to_be_bytes()); // RLE
+    // 3 channels * 4 rows = 12 rows, each row is [0x80 (no-op), 0xFD (repeat 4x), val] => 3 bytes
+    for _ in 0..12 {
+        flat_psd.extend_from_slice(&3u16.to_be_bytes());
+    }
+    for &ch_val in &[100u8, 150u8, 220u8] {
+        for _ in 0..4 {
+            flat_psd.extend_from_slice(&[0x80u8, (-3i8) as u8, ch_val]);
+        }
+    }
+    let flat_doc = read_psd(&flat_psd).expect("fallback to section 5 with -128 no-op");
+    assert_eq!(flat_doc.layers.len(), 1);
+    assert_eq!(flat_doc.layers[0].rgba[0..4], [100, 150, 220, 255]);
+
+    // 测试负 layerCount 兼容（翻转为负号）
+    let simple = PsdDocument {
+        width: 16,
+        height: 16,
+        layers: vec![PsdLayer {
+            name: "测试层".into(),
+            folder_path: vec!["组A".into()],
+            left: 2,
+            top: 2,
+            width: 4,
+            height: 4,
+            opacity: 200,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Multiply,
+            raw_blend_key: *b"mul ",
+            layer_id: Some(77),
+            rgba: vec![255u8; 4 * 4 * 4],
+        }],
+    };
+    let mut neg_bytes = write_psd(&simple).expect("write simple psd");
+    // Header(26) + Sec2(4) + Sec3(4) + Sec4Len(4) + LayerInfoLen(4) = offset 42 is i16 layer_count
+    let lc = i16::from_be_bytes([neg_bytes[42], neg_bytes[43]]);
+    let neg_lc = (-lc).to_be_bytes();
+    neg_bytes[42] = neg_lc[0];
+    neg_bytes[43] = neg_lc[1];
+    let parsed_neg = read_psd(&neg_bytes).expect("read negative layerCount PSD");
+    assert_eq!(parsed_neg.layers.len(), 1);
+    assert_eq!(parsed_neg.layers[0].name, "测试层");
+    assert_eq!(parsed_neg.layers[0].blend_mode, BlendMode::Multiply);
+}
+
+#[test]
+fn test_semantic_16_layers_100_percent_and_multilingual_disambiguation() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let matches = classify_layers(&demo_doc.layers, demo_doc.width, &[]);
+    assert_eq!(matches.len(), 16);
+
+    let expected = [
+        SemanticPart::HairBack,
+        SemanticPart::Body,
+        SemanticPart::Neck,
+        SemanticPart::Ear,
+        SemanticPart::Face,
+        SemanticPart::MouthInterior,
+        SemanticPart::Teeth,
+        SemanticPart::Tongue,
+        SemanticPart::EyeWhite,
+        SemanticPart::EyeIris,
+        SemanticPart::EyeHighlight,
+        SemanticPart::EyeLash,
+        SemanticPart::Eyebrow,
+        SemanticPart::HairSide,
+        SemanticPart::HairFront,
+        SemanticPart::Accessory,
+    ];
+    for (i, (m, exp)) in matches.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            m.part, *exp,
+            "layer #{} '{}' classified as {:?}, expected {:?}",
+            i, demo_doc.layers[i].name, m.part, exp
+        );
+        assert!(m.confidence >= 0.9);
+    }
+
+    // 四语种 + 副本后缀剥离 + 文件夹上下文 + Alpha 质心角色左右严格消歧
+    let solid_px = vec![255u8; 20 * 20 * 4];
+    let multi_layers = vec![
+        PsdLayer {
+            name: "顔_01".into(),
+            folder_path: vec![],
+            left: 150,
+            top: 100,
+            width: 200,
+            height: 200,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: None,
+            rgba: vec![255u8; 200 * 200 * 4],
+        },
+        // 两个未写左右的 "눈동자"（韩语瞳孔）：屏幕右(x=310) -> 角色左 EyeIrisLeft；屏幕左(x=170) -> 角色右 EyeIrisRight
+        PsdLayer {
+            name: "눈동자 복사본".into(),
+            folder_path: vec!["눈".into()],
+            left: 310,
+            top: 180,
+            width: 20,
+            height: 20,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: None,
+            rgba: solid_px.clone(),
+        },
+        PsdLayer {
+            name: "눈동자 (2)".into(),
+            folder_path: vec!["눈".into()],
+            left: 170,
+            top: 180,
+            width: 20,
+            height: 20,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: None,
+            rgba: solid_px.clone(),
+        },
+        // 英文 + 文件夹继承 + copy 后缀
+        PsdLayer {
+            name: "Highlight copy 2".into(),
+            folder_path: vec!["Eye_L".into()],
+            left: 312,
+            top: 182,
+            width: 20,
+            height: 20,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: None,
+            rgba: solid_px.clone(),
+        },
+        // 日文副本剥离
+        PsdLayer {
+            name: "後ろ髪 のコピー".into(),
+            folder_path: vec![],
+            left: 120,
+            top: 80,
+            width: 20,
+            height: 20,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: None,
+            rgba: solid_px,
+        },
+    ];
+
+    let mm = classify_layers(&multi_layers, 500, &[]);
+    assert_eq!(mm[0].part, SemanticPart::Face);
+    assert_eq!(mm[1].part, SemanticPart::EyeIrisLeft);
+    assert_eq!(mm[2].part, SemanticPart::EyeIrisRight);
+    assert_eq!(mm[3].part, SemanticPart::EyeHighlightLeft);
+    assert_eq!(mm[4].part, SemanticPart::HairBack);
+}
+
+#[test]
+fn test_mesh_generation_full_alpha_coverage_holes_and_zero_degenerate() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let opts = MeshGenOptions::default();
+
+    for layer in &demo_doc.layers {
+        let mesh = generate_mesh_for_layer(layer, &opts);
+        assert!(
+            !mesh.indices.is_empty() && mesh.indices.len() % 3 == 0,
+            "empty/invalid indices on {}",
+            layer.name
+        );
+
+        // 检查所有 UV 范围与零退化三角形
+        for uv in &mesh.uvs {
+            assert!(
+                (0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]),
+                "UV out of range on {}: {:?}",
+                layer.name,
+                uv
+            );
+        }
+        for tri in mesh.indices.chunks_exact(3) {
+            let a = mesh.positions[tri[0] as usize];
+            let b = mesh.positions[tri[1] as usize];
+            let c = mesh.positions[tri[2] as usize];
+            let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+            assert!(
+                area2 > 1e-4,
+                "degenerate triangle on {} with area2={area2}",
+                layer.name
+            );
+        }
+
+        // 双眼白/双侧发应识别出 2 个独立外轮廓岛
+        if layer.name == "眼白" || layer.name == "侧发" {
+            assert!(
+                mesh.outer_contour_count >= 2,
+                "{} expected >=2 outer contours, got {}",
+                layer.name,
+                mesh.outer_contour_count
+            );
+        }
+    }
+
+    // 甜甜圈环状图层测试：验证孔洞识别与挖空
+    let size = 140u32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - 70.0;
+            let dy = y as f32 + 0.5 - 70.0;
+            let r = dx.hypot(dy);
+            if (26.0..=58.0).contains(&r) {
+                let i = ((y * size + x) * 4) as usize;
+                rgba[i] = 120;
+                rgba[i + 1] = 160;
+                rgba[i + 2] = 240;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    let donut = PsdLayer {
+        name: "Ring".into(),
+        folder_path: vec![],
+        left: 0,
+        top: 0,
+        width: size,
+        height: size,
+        opacity: 255,
+        visible: true,
+        clipping: false,
+        blend_mode: BlendMode::Normal,
+        raw_blend_key: *b"norm",
+        layer_id: None,
+        rgba,
+    };
+    let donut_mesh = generate_mesh_for_layer(&donut, &MeshGenOptions::default());
+    assert!(
+        donut_mesh.hole_count >= 1,
+        "expected donut hole_count >= 1, got {}",
+        donut_mesh.hole_count
+    );
+    // 中心点 (70, 70) 必须被挖空，不在任何三角形内
+    let center = [70.0f32, 70.0f32];
+    for tri in donut_mesh.indices.chunks_exact(3) {
+        let a = donut_mesh.positions[tri[0] as usize];
+        let b = donut_mesh.positions[tri[1] as usize];
+        let c = donut_mesh.positions[tri[2] as usize];
+        let e0 = (b[0] - a[0]) * (center[1] - a[1]) - (b[1] - a[1]) * (center[0] - a[0]);
+        let e1 = (c[0] - b[0]) * (center[1] - b[1]) - (c[1] - b[1]) * (center[0] - b[0]);
+        let e2 = (a[0] - c[0]) * (center[1] - c[1]) - (a[1] - c[1]) * (center[0] - c[0]);
+        let inside = (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
+        assert!(!inside, "donut hole center should not be covered by mesh triangle");
+    }
+}
+
+#[test]
+fn test_autorig_topology_masks_and_eval_deformation() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .expect("auto rig demo character");
+
+    assert_eq!(rig.meshes.len(), 16);
+    assert!(rig.deformers.len() >= 12);
+    assert!(rig.physics_groups.len() >= 4);
+
+    // 校验 Deformer 树严格拓扑排序且深度 >= 6
+    let mut index_by_id: HashMap<&str, usize> = HashMap::new();
+    let mut max_depth = 0usize;
+    for (idx, d) in rig.deformers.iter().enumerate() {
+        max_depth = max_depth.max(d.depth);
+        if let Some(pid) = &d.parent_id {
+            let p_idx = index_by_id
+                .get(pid.as_str())
+                .copied()
+                .expect("parent deformer must appear before child");
+            assert!(p_idx < idx);
+        }
+        index_by_id.insert(d.id.as_str(), idx);
+    }
+    assert!(max_depth >= 6, "expected deformer tree depth >= 6, got {max_depth}");
+
+    // 校验自动 Alpha Coverage 遮罩配置
+    let eye_white = rig.meshes.iter().find(|m| m.semantic == SemanticPart::EyeWhite).unwrap();
+    let eye_iris = rig.meshes.iter().find(|m| m.semantic == SemanticPart::EyeIris).unwrap();
+    let eye_hl = rig.meshes.iter().find(|m| m.semantic == SemanticPart::EyeHighlight).unwrap();
+    assert_eq!(eye_iris.mask_meshes, vec![eye_white.id.clone()]);
+    assert_eq!(eye_hl.mask_meshes, vec![eye_white.id.clone()]);
+
+    let mouth_in = rig.meshes.iter().find(|m| m.semantic == SemanticPart::MouthInterior).unwrap();
+    let teeth = rig.meshes.iter().find(|m| m.semantic == SemanticPart::Teeth).unwrap();
+    let tongue = rig.meshes.iter().find(|m| m.semantic == SemanticPart::Tongue).unwrap();
+    assert_eq!(teeth.mask_meshes, vec![mouth_in.id.clone()]);
+    assert_eq!(tongue.mask_meshes, vec![mouth_in.id.clone()]);
+
+    // 求值对比：静息 vs 右转头 + 闭左眼 + 后发反向防露白
+    let mut rt = RigRuntime::from_document(&rig);
+    let rest_frame = rt.evaluate(&rig, vec![]);
+
+    rt.set_param(&rig, PARAM_ANGLE_X, 30.0);
+    rt.set_param(&rig, PARAM_EYE_L_OPEN, 0.0);
+    rt.set_param(&rig, PARAM_MOUTH_OPEN_Y, 1.0);
+    let posed_frame = rt.evaluate(&rig, vec![]);
+
+    let avg_x = |frame: &studio_rig::eval::EvaluatedFrame, name: &str| -> f32 {
+        let m = frame.meshes.iter().find(|m| m.name == name).unwrap();
+        m.positions.iter().map(|p| p[0]).sum::<f32>() / m.positions.len() as f32
+    };
+    let face_dx = avg_x(&posed_frame, "脸") - avg_x(&rest_frame, "脸");
+    let eyes_dx = avg_x(&posed_frame, "眼白") - avg_x(&rest_frame, "眼白");
+    let back_hair_dx = avg_x(&posed_frame, "后发") - avg_x(&rest_frame, "后发");
+    assert!(face_dx > 3.0, "face should shift right on AngleX=+30, got {face_dx}");
+    assert!(eyes_dx > face_dx, "eyes parallax should exceed face base shift");
+    assert!(
+        back_hair_dx < eyes_dx * 0.5,
+        "back hair should counter-parallax to prevent gaps (eyes={eyes_dx}, back={back_hair_dx})"
+    );
+
+    // 验证闭左眼残厚 >= 1.0px 防闪烁（按休息位顶点索引严格区分角色左眼 x>256 与睁着的右眼 x<256）
+    let eye_white_rest = rest_frame.meshes.iter().find(|m| m.name == "眼白").unwrap();
+    let eye_white_posed = posed_frame.meshes.iter().find(|m| m.name == "眼白").unwrap();
+    let left_ys: Vec<f32> = eye_white_rest
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] > 256.0)
+        .map(|(i, _)| eye_white_posed.positions[i][1])
+        .collect();
+    let right_ys: Vec<f32> = eye_white_rest
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] < 256.0)
+        .map(|(i, _)| eye_white_posed.positions[i][1])
+        .collect();
+    let l_min_y = left_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let l_max_y = left_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let r_min_y = right_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let r_max_y = right_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let closed_thickness = l_max_y - l_min_y;
+    let open_thickness = r_max_y - r_min_y;
+    assert!(
+        (1.0..=6.5).contains(&closed_thickness),
+        "closed left eye should keep non-zero parabolic residual thickness >= 1px, got {closed_thickness}"
+    );
+    assert!(
+        open_thickness > 24.0,
+        "open right eye should stay fully open during left-eye wink, got {open_thickness}"
+    );
+}
+
+#[test]
+fn test_physics_pendulum_stability_sway_and_constant_length() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .expect("auto rig");
+
+    let mut params = rig.default_param_map();
+    let mut solver = PhysicsSolver::from_document(&rig);
+    solver.stabilize(&rig, &mut params);
+
+    // 稳态后所有输出应为有限数
+    for pid in [
+        PARAM_HAIR_FRONT,
+        PARAM_HAIR_SIDE_L,
+        PARAM_HAIR_SIDE_R,
+        PARAM_HAIR_BACK_L,
+        PARAM_HAIR_BACK_C,
+        PARAM_HAIR_BACK_R,
+        PARAM_ACCESSORY_SWAY,
+    ] {
+        let v = params.get(pid).copied().unwrap_or(0.0);
+        assert!(v.is_finite(), "physics output {pid} is not finite");
+    }
+
+    // 施加正弦晃头激励并检查摆幅与定长约束
+    let mut peak_back_sway = 0.0f32;
+    let dt = 1.0 / 60.0;
+    for step in 0..120 {
+        let t = step as f32 * dt;
+        params.insert(PARAM_ANGLE_X.into(), (t * 6.0).sin() * 28.0);
+        params.insert(PARAM_ANGLE_Z.into(), (t * 6.0).cos() * 16.0);
+        solver.step(&rig, &mut params, dt);
+
+        let sway = params.get(PARAM_HAIR_BACK_R).copied().unwrap_or(0.0).abs();
+        peak_back_sway = peak_back_sway.max(sway);
+
+        // 校验每条摆锤链每段定长约束
+        let chains = solver.debug_chains(&rig);
+        for (g, ch) in rig.physics_groups.iter().zip(chains.iter()) {
+            for i in 1..g.particles.len() {
+                let d = (ch.points[i][0] - ch.points[i - 1][0])
+                    .hypot(ch.points[i][1] - ch.points[i - 1][1]);
+                let expected = g.particles[i].radius.max(2.0);
+                assert!(
+                    (d - expected).abs() < 1e-2,
+                    "pendulum segment length drift on {}: got {d}, expected {expected}",
+                    g.id
+                );
+            }
+        }
+    }
+    assert!(
+        peak_back_sway > 0.15,
+        "expected strong back hair pendulum sway under head motion, got {peak_back_sway}"
+    );
+
+    // 撤去激励后自然阻尼收敛回稳态
+    params.insert(PARAM_ANGLE_X.into(), 0.0);
+    params.insert(PARAM_ANGLE_Z.into(), 0.0);
+    for _ in 0..240 {
+        solver.step(&rig, &mut params, dt);
+    }
+    let settled = params.get(PARAM_HAIR_BACK_C).copied().unwrap_or(0.0).abs();
+    assert!(settled < 0.05, "physics should damp out smoothly to near-zero, got {settled}");
+}
+
+#[test]
+fn test_warp_extrapolation_and_rotation_rigidity() {
+    // 构造一个带 Rotation + Warp 父子链的小型测试模型，验证：
+    // 1. Rotation 切向刚性旋转严格保持任意两点间欧氏距离不变；
+    // 2. Warp 越界点平滑仿射外推（均匀缩放 2x 在域外同样精确延伸 2x，无硬截断折痕）。
+    let mut warp_grid = KeyGrid::new(vec!["P".into()], vec![vec![0.0, 1.0]]);
+    let rest_warp = vec![[0.0, 0.0], [100.0, 0.0], [0.0, 100.0], [100.0, 100.0]];
+    let scaled_warp = vec![[0.0, 0.0], [200.0, 0.0], [0.0, 200.0], [200.0, 200.0]];
+    warp_grid.insert(vec![0], rest_warp.clone());
+    warp_grid.insert(vec![1], scaled_warp);
+
+    let mut rot_grid = KeyGrid::new(vec!["R".into()], vec![vec![0.0, 90.0]]);
+    rot_grid.insert(vec![0], RotationPose::default());
+    rot_grid.insert(
+        vec![1],
+        RotationPose {
+            origin_offset: [0.0, 0.0],
+            angle_deg: 90.0,
+            scale: [1.0, 1.0],
+        },
+    );
+
+    let doc = SoulRigDocument {
+        schema_version: SOULRIG_SCHEMA_VERSION.into(),
+        id: "math_test".into(),
+        name: "Math".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        canvas: CanvasMeta::new(256, 256),
+        textures: vec![],
+        parameters: vec![
+            ParameterDef::new("P", "P", 0.0, 0.0, 1.0, "Test"),
+            ParameterDef::new("R", "R", 0.0, 0.0, 90.0, "Test"),
+        ],
+        deformers: vec![
+            DeformerNode {
+                id: "rot".into(),
+                name: "Rot".into(),
+                parent_id: None,
+                depth: 0,
+                enabled: true,
+                kind: DeformerKind::Rotation {
+                    rest_origin: [50.0, 50.0],
+                    rest_angle_deg: 0.0,
+                    rest_scale: [1.0, 1.0],
+                    key_grid: rot_grid,
+                    blend_bindings: vec![],
+                },
+            },
+            DeformerNode {
+                id: "warp".into(),
+                name: "Warp".into(),
+                parent_id: Some("rot".into()),
+                depth: 1,
+                enabled: true,
+                kind: DeformerKind::Warp {
+                    cols: 2,
+                    rows: 2,
+                    rest_points: rest_warp,
+                    key_grid: warp_grid,
+                    blend_bindings: vec![],
+                },
+            },
+        ],
+        meshes: vec![ArtMesh {
+            id: "m".into(),
+            name: "M".into(),
+            texture_id: "t".into(),
+            parent_deformer_id: Some("warp".into()),
+            render_group_id: None,
+            semantic: SemanticPart::Unknown,
+            // 包含 1 个域内点和 1 个域外点 (150, 50)
+            positions: vec![[50.0, 50.0], [150.0, 50.0], [50.0, 150.0]],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2],
+            key_grid: KeyGrid::empty(),
+            blend_bindings: vec![],
+            draw_order: 0,
+            draw_order_grid: None,
+            opacity: 1.0,
+            opacity_grid: None,
+            multiply_color: [1.0; 4],
+            screen_color: [0.0; 4],
+            blend_mode: BlendMode::Normal,
+            mask_meshes: vec![],
+            invert_mask: false,
+            visible: true,
+        }],
+        render_groups: vec![],
+        physics_groups: vec![],
+        expressions: vec![],
+        behavior: BehaviorConfig::default(),
+        layers: vec![],
+        metadata: Default::default(),
+    };
+
+    // 1. 纯旋转 90° 保距校验
+    let mut rt = RigRuntime::from_document(&doc);
+    rt.set_param(&doc, "R", 90.0);
+    let f_rot = rt.evaluate(&doc, vec![]);
+    let p = &f_rot.meshes[0].positions;
+    let d01 = (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]);
+    let d02 = (p[2][0] - p[0][0]).hypot(p[2][1] - p[0][1]);
+    assert!((d01 - 100.0).abs() < 1e-4, "rotation must preserve distance, got {d01}");
+    assert!((d02 - 100.0).abs() < 1e-4, "rotation must preserve distance, got {d02}");
+    // (150, 50) 绕 (50, 50) 顺时针旋转 90° -> (50, 150)
+    assert!((p[1][0] - 50.0).abs() < 1e-4 && (p[1][1] - 150.0).abs() < 1e-4);
+
+    // 2. Warp 越界仿射平滑外推：均匀放大 2x 时，域外点 (150, 50) 应平滑外推至 (300, 100)
+    rt.set_param(&doc, "R", 0.0);
+    rt.set_param(&doc, "P", 1.0);
+    let f_warp = rt.evaluate(&doc, vec![]);
+    let pw = &f_warp.meshes[0].positions;
+    assert!(
+        (pw[1][0] - 300.0).abs() < 1e-3 && (pw[1][1] - 100.0).abs() < 1e-3,
+        "out-of-bounds warp point should smoothly extrapolate to (300,100), got {:?}",
+        pw[1]
+    );
+}
+
+#[test]
+fn test_behavior_engine_blink_breath_gaze_and_pcm_lip_sync() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .expect("auto rig");
+
+    let mut params = rig.default_param_map();
+    let mut behavior = BehaviorEngine::new(rig.behavior.clone(), 42);
+    behavior.set_look_target(0.85, 0.40);
+
+    // 静音 PCM
+    let silence = vec![0.0f32; 512];
+    let sil_lvl = behavior.drive_lip_sync_from_pcm_f32(&silence);
+    assert_eq!(sil_lvl, 0.0);
+
+    // 语流 PCM 振幅
+    let speech: Vec<f32> = (0..512)
+        .map(|i| (i as f32 * 0.25).sin() * 0.28)
+        .collect();
+    let speech_lvl = behavior.drive_lip_sync_from_pcm_f32(&speech);
+    assert!(speech_lvl > 0.5, "expected speech RMS lip level > 0.5, got {speech_lvl}");
+
+    let mut saw_blink_closed = false;
+    let mut min_breath = 1.0f32;
+    let mut max_breath = 0.0f32;
+    for _ in 0..360 {
+        // 每次把手动眼开度重置回 1.0，模拟主循环写入基础值后交由 BehaviorEngine 叠加眨眼
+        params.insert(PARAM_EYE_L_OPEN.into(), 1.0);
+        params.insert(PARAM_EYE_R_OPEN.into(), 1.0);
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+        if params.get(PARAM_EYE_L_OPEN).copied().unwrap_or(1.0) < 0.2 {
+            saw_blink_closed = true;
+        }
+        let b = params.get(PARAM_BREATH).copied().unwrap_or(0.0);
+        min_breath = min_breath.min(b);
+        max_breath = max_breath.max(b);
+    }
+
+    assert!(saw_blink_closed, "expected at least one natural blink within 6 seconds");
+    assert!(max_breath - min_breath > 0.8, "expected full breath oscillation");
+    assert!(params.get(PARAM_EYE_BALL_X).copied().unwrap_or(0.0) > 0.7);
+    assert!(params.get(PARAM_ANGLE_X).copied().unwrap_or(0.0) > 14.0);
+    assert!(params.get(PARAM_MOUTH_OPEN_Y).copied().unwrap_or(0.0) > 0.45);
+    assert!(behavior.is_lip_sync_active());
+
+    // [Behavior H-2 回归] 语音结束设 0.0 并衰减收敛后自动交还控制权，不得永久锁死手动 ParamMouthOpenY
+    behavior.set_lip_sync_level(0.0);
+    for _ in 0..120 {
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    assert!(
+        !behavior.is_lip_sync_active(),
+        "lip sync must deactivate automatically after decaying below 0.002"
+    );
+    assert_eq!(params.get(PARAM_MOUTH_OPEN_Y).copied().unwrap_or(-1.0), 0.0);
+
+    // 用户手动拉滑块到 0.8 后继续运行 update，应稳定保持 0.8 不被覆写
+    params.insert(PARAM_MOUTH_OPEN_Y.into(), 0.8);
+    for _ in 0..30 {
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    assert!(
+        (params.get(PARAM_MOUTH_OPEN_Y).copied().unwrap_or(0.0) - 0.8).abs() < 1e-5,
+        "manual ParamMouthOpenY=0.8 must remain effective after lip sync finishes"
+    );
+
+    // stop_lip_sync() 应立即释放活跃状态
+    behavior.set_lip_sync_level(0.9);
+    assert!(behavior.is_lip_sync_active());
+    behavior.stop_lip_sync();
+    assert!(!behavior.is_lip_sync_active());
+    params.insert(PARAM_MOUTH_OPEN_Y.into(), 0.65);
+    behavior.update(&rig, &mut params, 1.0 / 60.0);
+    assert!((params.get(PARAM_MOUTH_OPEN_Y).copied().unwrap_or(0.0) - 0.65).abs() < 1e-5);
+}
+
+#[test]
+fn test_soulrig_container_and_dir_roundtrip_with_crc_guard() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .expect("auto rig");
+
+    let packed = write_soulrig_bytes(&rig).expect("pack soulrig binary");
+    assert_eq!(&packed[0..8], SOULRIG_MAGIC);
+
+    let unpacked = read_soulrig_bytes(&packed).expect("unpack soulrig binary");
+    assert_eq!(unpacked.id, rig.id);
+    assert_eq!(unpacked.meshes.len(), rig.meshes.len());
+    assert_eq!(unpacked.deformers.len(), rig.deformers.len());
+    assert_eq!(unpacked.textures.len(), rig.textures.len());
+    for (a, b) in rig.textures.iter().zip(unpacked.textures.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.png_bytes, b.png_bytes);
+    }
+
+    // 篡改载荷中 1 字节必须触发 CRC32 校验失败
+    let mut tampered = packed.clone();
+    let mid = tampered.len() - 16;
+    tampered[mid] ^= 0xFF;
+    assert!(
+        read_soulrig_bytes(&tampered).is_err(),
+        "tampered .soulrig must fail CRC32 check"
+    );
+
+    // 松散目录往返测试
+    let tmp = make_temp_dir("dir_roundtrip");
+    save_soulrig_dir(&rig, &tmp).expect("save dir");
+    let from_dir = load_soulrig_dir(&tmp).expect("load dir");
+    assert_eq!(from_dir.meshes.len(), rig.meshes.len());
+    assert_eq!(from_dir.textures[0].png_bytes, rig.textures[0].png_bytes);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_cpu_rasterizer_alpha_coverage_and_preview_gif_export() {
+    let (demo_doc, _) = generate_demo_character_psd().expect("demo psd");
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .expect("auto rig");
+
+    let rt = RigRuntime::from_document(&rig);
+    let frame = rt.evaluate(&rig, vec![]);
+    let rgba = render_frame_rgba(&rig, &frame, 256, 320).expect("render rgba");
+    assert_eq!(rgba.len(), 256 * 320 * 4);
+    let opaque_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 20).count();
+    assert!(
+        opaque_pixels > 15_000,
+        "rendered character should cover significant viewport area, got {opaque_pixels}"
+    );
+
+    let png_bytes = render_frame_png(&rig, &frame, 256, 320, None).expect("render png");
+    assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+
+    // 验证 invert_mask 行为差异（反转瞳孔遮罩应产生不同像素）
+    let mut inv_rig = rig.clone();
+    if let Some(iris) = inv_rig.meshes.iter_mut().find(|m| m.semantic == SemanticPart::EyeIris) {
+        iris.invert_mask = true;
+    }
+    let inv_raster = CpuRasterizer::from_document(&inv_rig).expect("inv raster");
+    let inv_frame = RigRuntime::from_document(&inv_rig).evaluate(&inv_rig, vec![]);
+    let inv_rgba = inv_raster
+        .render_rgba(&inv_rig, &inv_frame, 256, 320, None)
+        .expect("render inverted mask");
+    assert_ne!(rgba, inv_rgba, "invert_mask should visibly alter iris clipping");
+
+    // 导出真实多帧循环动画 GIF 并真机解码校验动画帧差异
+    let gif_bytes = export_preview_gif(&rig, MotionPreset::Showcase, 192, 240, 12, 60)
+        .expect("export preview GIF");
+    assert_eq!(&gif_bytes[0..6], b"GIF89a");
+
+    let decoder = GifDecoder::new(Cursor::new(&gif_bytes)).expect("decode GIF header");
+    let decoded_frames = decoder
+        .into_frames()
+        .collect_frames()
+        .expect("decode all GIF frames");
+    assert_eq!(decoded_frames.len(), 12);
+    assert_eq!(decoded_frames[0].buffer().dimensions(), (192, 240));
+
+    let f0 = decoded_frames[0].buffer().as_raw();
+    let f4 = decoded_frames[4].buffer().as_raw();
+    let diff_bytes = f0.iter().zip(f4.iter()).filter(|(a, b)| a != b).count();
+    assert!(
+        diff_bytes > 2000,
+        "animated GIF frames must exhibit visible motion, diff_bytes={diff_bytes}"
+    );
+}
+
+#[test]
+fn test_hot_reload_plugins_lifecycle_preset_override_and_sandbox() {
+    let tmp = make_temp_dir("plugins");
+    let created = ensure_builtin_sample_plugins(&tmp).expect("create builtin plugins");
+    assert_eq!(created.len(), 3);
+
+    // 二次调用不得覆盖用户已修改内容
+    let second = ensure_builtin_sample_plugins(&tmp).expect("idempotent builtin plugins");
+    assert!(second.is_empty());
+
+    let mut host = RigPluginHost::new(&tmp);
+    let r1 = host.reload().expect("initial plugin load");
+    assert_eq!(r1.added.len(), 3);
+    assert_eq!(r1.total_loaded, 3);
+    let decomposers = host.list_decomposers();
+    assert_eq!(decomposers.len(), 1);
+    assert_eq!(decomposers[0].id, "soulrig-hybrid-decomposer");
+
+    // 运行时动态投放 semantic_pack 插件，不重建 host 零重启 reload
+    let pack_dir = tmp.join("custom-hanfu-pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    fs::write(
+        pack_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "custom-hanfu-pack",
+            "name": "汉服词典扩展",
+            "version": "1.0.0",
+            "kind": "semantic_pack",
+            "enabled": true,
+            "description": "识别自定义汉服配饰名",
+            "config": {
+                "rules": [
+                    {
+                        "keywords": ["玄青玉佩"],
+                        "part": "accessory",
+                        "priority": 200
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r2 = host.reload().expect("hot reload after adding semantic pack");
+    assert_eq!(r2.added, vec!["custom-hanfu-pack".to_string()]);
+    let rules = host.semantic_rules();
+    let custom_layer = PsdLayer {
+        name: "玄青玉佩".into(),
+        folder_path: vec![],
+        left: 100,
+        top: 100,
+        width: 10,
+        height: 10,
+        opacity: 255,
+        visible: true,
+        clipping: false,
+        blend_mode: BlendMode::Normal,
+        raw_blend_key: *b"norm",
+        layer_id: None,
+        rgba: vec![255u8; 400],
+    };
+    let sem = classify_layers(&[custom_layer], 512, &rules);
+    assert_eq!(sem[0].part, SemanticPart::Accessory);
+
+    // 验证 rig_preset 覆盖生效（对比默认无插件 vs 启用慢物理长发预设）
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig_default = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rig_preset = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        Some(&host),
+    )
+    .unwrap();
+    let d_default = rig_default.physics_groups[2].damping;
+    let d_preset = rig_preset.physics_groups[2].damping;
+    assert!(
+        d_preset < d_default,
+        "yanqing-slow-hair-preset should lower hair damping ({d_preset} < {d_default})"
+    );
+
+    // 切换启用/禁用并测试导出器
+    let export_out = tmp.join("exported_inochi.json");
+    host.set_enabled("inochi-json-exporter", false).unwrap();
+    assert!(host.run_exporter("inochi-json-exporter", &rig_preset, &export_out).is_err());
+
+    host.set_enabled("inochi-json-exporter", true).unwrap();
+    let outcome = host
+        .run_exporter("inochi-json-exporter", &rig_preset, &export_out)
+        .expect("run builtin inochi exporter");
+    assert!(outcome.bytes_written > 1000);
+    let exported_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&export_out).unwrap()).unwrap();
+    assert_eq!(exported_val["nodes"].as_array().unwrap().len(), 16);
+
+    // 安全沙箱测试：禁止 shell (cmd.exe) 与路径穿越
+    let evil_dir = tmp.join("evil-shell-exporter");
+    fs::create_dir_all(&evil_dir).unwrap();
+    fs::write(
+        evil_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "evil-shell-exporter",
+            "name": "Evil",
+            "version": "1.0.0",
+            "kind": "exporter",
+            "enabled": true,
+            "description": "forbidden shell test",
+            "command": {
+                "program": "cmd.exe",
+                "args": ["/c", "echo", "bad"],
+                "timeout_secs": 5
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    host.reload().unwrap();
+    let evil_err = host
+        .run_exporter("evil-shell-exporter", &rig_preset, tmp.join("evil.out"))
+        .unwrap_err();
+    assert!(
+        evil_err.to_string().contains("forbidden"),
+        "expected shell rejection error, got: {evil_err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(feature = "gl-renderer")]
+#[test]
+fn test_gl_canvas_mvp_projection_math() {
+    use studio_rig::gl_renderer::build_canvas_mvp;
+    let mvp = build_canvas_mvp(512.0, 640.0, 1024.0, 640.0, [0.0, 0.0], 1.0);
+    let project = |x: f32, y: f32| -> [f32; 2] {
+        [
+            mvp[0] * x + mvp[4] * y + mvp[12],
+            mvp[1] * x + mvp[5] * y + mvp[13],
+        ]
+    };
+    let center = project(256.0, 320.0);
+    assert!(center[0].abs() < 1e-5 && center[1].abs() < 1e-5);
+    let top = project(256.0, 0.0);
+    let bottom = project(256.0, 640.0);
+    assert!((top[1] - 1.0).abs() < 1e-5);
+    assert!((bottom[1] + 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn test_container_zip_bomb_toc_amplification_and_reserved_names() {
+    fn build_raw_container(chunks: &[([u8; 4], u8, &str, u64, u64, u64, u32)], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut hdr24 = Vec::with_capacity(24);
+        hdr24.extend_from_slice(SOULRIG_MAGIC);
+        hdr24.extend_from_slice(&1u16.to_le_bytes());
+        hdr24.extend_from_slice(&0u16.to_le_bytes());
+        hdr24.extend_from_slice(&0u32.to_le_bytes());
+        hdr24.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        hdr24.extend_from_slice(&32u32.to_le_bytes());
+        let mut h = Crc32::new();
+        h.update(&hdr24);
+        let hdr_crc = h.finalize();
+
+        out.extend_from_slice(&hdr24);
+        out.extend_from_slice(&hdr_crc.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        for &(kind, comp, name, off, stored, uncomp, crc) in chunks {
+            out.extend_from_slice(&kind);
+            out.push(comp);
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&stored.to_le_bytes());
+            out.extend_from_slice(&uncomp.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // 1. Zlib 解压炸弹：压缩 1 MiB 零字节，但 TOC 声明 uncompressed_len = 16
+    let bomb_raw = vec![0u8; 1024 * 1024];
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&bomb_raw).unwrap();
+    let bomb_zlib = enc.finish().unwrap();
+    let toc_size = 4 + 1 + 2 + "rig.json".len() + 28;
+    let payload_off = (32 + toc_size) as u64;
+    let bomb_container = build_raw_container(
+        &[(*b"JSON", 1, "rig.json", payload_off, bomb_zlib.len() as u64, 16, 0)],
+        &bomb_zlib,
+    );
+    let err = read_soulrig_bytes(&bomb_container).unwrap_err();
+    assert!(
+        err.to_string().contains("zip bomb") || err.to_string().contains("exceeded"),
+        "expected zip bomb rejection, got: {err}"
+    );
+
+    // 2. TOC 放大攻击：3 个条目各宣称 50 MiB（合计 150 MiB > 128 MiB 总预算）
+    let fifty_mb = 50u64 * 1024 * 1024;
+    let amp_toc = vec![
+        (*b"TEX0", 0, "t1", 0, 0, fifty_mb, 0),
+        (*b"TEX0", 0, "t2", 0, 0, fifty_mb, 0),
+        (*b"TEX0", 0, "t3", 0, 0, fifty_mb, 0),
+    ];
+    let amp_container = build_raw_container(&amp_toc, &[]);
+    let amp_err = read_soulrig_bytes(&amp_container).unwrap_err();
+    assert!(
+        amp_err.to_string().contains("total decoded bytes"),
+        "expected TOC amplification limit error, got: {amp_err}"
+    );
+
+    // 3. 单块超大 uncompressed_len > MAX_CHUNK_UNCOMPRESSED_BYTES
+    let huge_container = build_raw_container(
+        &[(
+            *b"JSON",
+            1,
+            "rig.json",
+            payload_off,
+            bomb_zlib.len() as u64,
+            (MAX_CHUNK_UNCOMPRESSED_BYTES as u64) + 1,
+            0,
+        )],
+        &bomb_zlib,
+    );
+    assert!(read_soulrig_bytes(&huge_container).is_err());
+
+    // 4. chunk_count 超限 > MAX_CHUNK_COUNT
+    let mut hdr24 = Vec::with_capacity(24);
+    hdr24.extend_from_slice(SOULRIG_MAGIC);
+    hdr24.extend_from_slice(&1u16.to_le_bytes());
+    hdr24.extend_from_slice(&0u16.to_le_bytes());
+    hdr24.extend_from_slice(&0u32.to_le_bytes());
+    hdr24.extend_from_slice(&((MAX_CHUNK_COUNT as u32) + 1).to_le_bytes());
+    hdr24.extend_from_slice(&32u32.to_le_bytes());
+    let mut h = Crc32::new();
+    h.update(&hdr24);
+    let mut too_many = hdr24;
+    too_many.extend_from_slice(&h.finalize().to_le_bytes());
+    too_many.extend_from_slice(&0u32.to_le_bytes());
+    assert!(read_soulrig_bytes(&too_many).is_err());
+
+    // 5. Windows 保留设备名与危险文件名字符拦截
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a..b",
+        "foo.",
+        "CON",
+        "con.png",
+        "PRN",
+        "aux.json",
+        "NUL",
+        "COM1",
+        "com9.txt",
+        "LPT1",
+        "lpt9.png",
+        "bad:name",
+        "bad*name",
+        "bad?name",
+        "dir/file",
+        "dir\\file",
+    ] {
+        assert!(
+            validate_safe_filename_id(bad).is_err(),
+            "unsafe filename id '{bad}' must be rejected"
+        );
+    }
+    for good in ["tex_01", "rig-v1.0", "yanqing_slow_hair", "CONX", "normal.id"] {
+        assert!(
+            validate_safe_filename_id(good).is_ok(),
+            "safe filename id '{good}' should be accepted"
+        );
+    }
+}
+
+#[test]
+fn test_psd_bounds_pixel_budget_and_i32_overflow_guards() {
+    fn make_psd_header(channels: u16, height: u32, width: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"8BPS");
+        b.extend_from_slice(&1u16.to_be_bytes());
+        b.extend_from_slice(&[0u8; 6]);
+        b.extend_from_slice(&channels.to_be_bytes());
+        b.extend_from_slice(&height.to_be_bytes());
+        b.extend_from_slice(&width.to_be_bytes());
+        b.extend_from_slice(&8u16.to_be_bytes());
+        b.extend_from_slice(&3u16.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes()); // color mode
+        b.extend_from_slice(&0u32.to_be_bytes()); // image res
+        b
+    }
+
+    // 1. 巨尺寸画布 > MAX_PSD_DIMENSION (16384)
+    let mut huge_dim = make_psd_header(3, 20000, 20000);
+    huge_dim.extend_from_slice(&0u32.to_be_bytes());
+    assert!(read_psd(&huge_dim).is_err());
+
+    // 2. 非法通道数 (1 或 20)
+    let mut bad_ch1 = make_psd_header(1, 16, 16);
+    bad_ch1.extend_from_slice(&0u32.to_be_bytes());
+    assert!(read_psd(&bad_ch1).is_err());
+    let mut bad_ch20 = make_psd_header(20, 16, 16);
+    bad_ch20.extend_from_slice(&0u32.to_be_bytes());
+    assert!(read_psd(&bad_ch20).is_err());
+
+    // 3. 图层边界 i32 减法溢出：left = i32::MIN, right = i32::MAX
+    let mut overflow_psd = make_psd_header(3, 64, 64);
+    let mut layer_info = Vec::new();
+    layer_info.extend_from_slice(&1i16.to_be_bytes()); // 1 layer
+    layer_info.extend_from_slice(&0i32.to_be_bytes()); // top
+    layer_info.extend_from_slice(&i32::MIN.to_be_bytes()); // left
+    layer_info.extend_from_slice(&10i32.to_be_bytes()); // bottom
+    layer_info.extend_from_slice(&i32::MAX.to_be_bytes()); // right -> right - left overflows i32!
+    layer_info.extend_from_slice(&0u16.to_be_bytes()); // 0 channels
+    layer_info.extend_from_slice(b"8BIMnorm");
+    layer_info.extend_from_slice(&[255, 0, 0, 0]);
+    layer_info.extend_from_slice(&12u32.to_be_bytes()); // extra len
+    layer_info.extend_from_slice(&[0u8; 12]);
+    let sec4_len = (4 + layer_info.len() + 4) as u32;
+    overflow_psd.extend_from_slice(&sec4_len.to_be_bytes());
+    overflow_psd.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+    overflow_psd.extend_from_slice(&layer_info);
+    overflow_psd.extend_from_slice(&0u32.to_be_bytes());
+    let ov_err = read_psd(&overflow_psd).unwrap_err();
+    assert!(
+        ov_err.to_string().contains("exceed limit"),
+        "expected i64 dimension guard error, got: {ov_err}"
+    );
+
+    // 4. 累计图层像素超 MAX_PSD_TOTAL_PIXELS (3 * 6000 * 4000 = 72M > 64M)
+    let mut budget_psd = make_psd_header(3, 64, 64);
+    let mut li = Vec::new();
+    li.extend_from_slice(&3i16.to_be_bytes());
+    for _ in 0..3 {
+        li.extend_from_slice(&0i32.to_be_bytes()); // top
+        li.extend_from_slice(&0i32.to_be_bytes()); // left
+        li.extend_from_slice(&4000i32.to_be_bytes()); // bottom
+        li.extend_from_slice(&6000i32.to_be_bytes()); // right
+        li.extend_from_slice(&0u16.to_be_bytes());
+        li.extend_from_slice(b"8BIMnorm");
+        li.extend_from_slice(&[255, 0, 0, 0]);
+        li.extend_from_slice(&12u32.to_be_bytes());
+        li.extend_from_slice(&[0u8; 12]);
+    }
+    let s4 = (4 + li.len() + 4) as u32;
+    budget_psd.extend_from_slice(&s4.to_be_bytes());
+    budget_psd.extend_from_slice(&(li.len() as u32).to_be_bytes());
+    budget_psd.extend_from_slice(&li);
+    budget_psd.extend_from_slice(&0u32.to_be_bytes());
+    let bud_err = read_psd(&budget_psd).unwrap_err();
+    assert!(
+        bud_err.to_string().contains("exceeds budget"),
+        "expected total pixel budget rejection, got: {bud_err}"
+    );
+}
+
+#[test]
+fn test_plugin_bat_rejection_schema_validation_and_large_stdout_no_deadlock() {
+    let tmp = make_temp_dir("plugin_qa");
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    // 1. 禁止 .bat 隐式 shell 执行
+    let bat_dir = tmp.join("evil-bat-exporter");
+    fs::create_dir_all(&bat_dir).unwrap();
+    fs::write(bat_dir.join("run.bat"), "@echo off\r\necho pwned\r\n").unwrap();
+    fs::write(
+        bat_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "evil-bat-exporter",
+            "name": "Evil Bat",
+            "version": "1.0.0",
+            "kind": "exporter",
+            "enabled": true,
+            "description": "bat rejection test",
+            "command": {
+                "program": "run.bat",
+                "args": ["{input}", "{output}"],
+                "timeout_secs": 5
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 2. Schema 立即校验：坏 semantic_pack 与 id != 文件夹名必须在 reload 时报入 errors
+    let bad_schema_dir = tmp.join("bad-semantic-pack");
+    fs::create_dir_all(&bad_schema_dir).unwrap();
+    fs::write(
+        bad_schema_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "bad-semantic-pack",
+            "name": "Broken Pack",
+            "version": "1.0.0",
+            "kind": "semantic_pack",
+            "enabled": true,
+            "config": { "rules": "not_an_array" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mismatch_dir = tmp.join("folder-a");
+    fs::create_dir_all(&mismatch_dir).unwrap();
+    fs::write(
+        mismatch_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "different-id",
+            "name": "Mismatch",
+            "version": "1.0.0",
+            "kind": "rig_preset",
+            "enabled": true,
+            "config": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut host = RigPluginHost::new(&tmp);
+    let report = host.reload().unwrap();
+    assert!(
+        report.errors.len() >= 2,
+        "broken schema & mismatched id must be reported in errors, got: {:?}",
+        report.errors
+    );
+    assert!(host.get("bad-semantic-pack").is_none());
+    assert!(host.get("different-id").is_none());
+
+    let bat_err = host
+        .run_exporter("evil-bat-exporter", &rig, tmp.join("bat.out"))
+        .unwrap_err();
+    assert!(
+        bat_err.to_string().contains("forbidden") || bat_err.to_string().contains(".exe"),
+        "expected .bat rejection error, got: {bat_err}"
+    );
+
+    // 3. >16 KiB stdout/stderr 并行排空零死锁验证 + run_loaded_exporter 独立无锁执行验证
+    let runtime_choice: Option<(&str, &str, &str)> = if Command::new("python")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some((
+            "python",
+            "flood.py",
+            "import sys\nsys.stdout.write('A' * 96000 + 'TAIL_OK')\nsys.stdout.flush()\nsys.stderr.write('E' * 32000)\nsys.stderr.flush()\nwith open(sys.argv[2], 'wb') as f:\n    f.write(b'{\"ok\":true}')\n",
+        ))
+    } else if Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        Some((
+            "node",
+            "flood.js",
+            "const fs = require('fs');\nprocess.stdout.write('A'.repeat(96000) + 'TAIL_OK');\nprocess.stderr.write('E'.repeat(32000));\nfs.writeFileSync(process.argv[3], '{\"ok\":true}');\n",
+        ))
+    } else {
+        None
+    };
+
+    if let Some((prog, script_name, script_body)) = runtime_choice {
+        let flood_dir = tmp.join("flood-exporter");
+        fs::create_dir_all(&flood_dir).unwrap();
+        fs::write(flood_dir.join(script_name), script_body).unwrap();
+        fs::write(
+            flood_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "flood-exporter",
+                "name": "Flood Stdout Test",
+                "version": "1.0.0",
+                "kind": "exporter",
+                "enabled": true,
+                "command": {
+                    "program": prog,
+                    "args": [script_name, "{input}", "{output}"],
+                    "timeout_secs": 10
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        host.reload().unwrap();
+        let loaded_clone = host.get("flood-exporter").expect("flood plugin loaded").clone();
+        let flood_out = tmp.join("flood_result.json");
+        // 通过无锁独立入口 run_loaded_exporter 直接执行
+        let outcome = run_loaded_exporter(&loaded_clone, host.plugins_dir(), &rig, &flood_out)
+            .expect("96 KiB stdout + 32 KiB stderr must complete without pipe deadlock");
+        assert!(outcome.bytes_written > 0);
+        assert!(flood_out.exists());
+
+        // 运行时拒绝非白名单扩展名脚本 (.txt)
+        let bad_ext_dir = tmp.join("bad-ext-exporter");
+        fs::create_dir_all(&bad_ext_dir).unwrap();
+        fs::write(bad_ext_dir.join("script.txt"), "print('no')").unwrap();
+        fs::write(
+            bad_ext_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "bad-ext-exporter",
+                "name": "Bad Ext",
+                "version": "1.0.0",
+                "kind": "exporter",
+                "enabled": true,
+                "command": {
+                    "program": prog,
+                    "args": ["script.txt", "{input}", "{output}"],
+                    "timeout_secs": 5
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        host.reload().unwrap();
+        assert!(
+            host.run_exporter("bad-ext-exporter", &rig, tmp.join("bad_ext.out"))
+                .is_err()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_ir_validate_out_of_bounds_indices_nan_clamp_and_raster_defense() {
+    // 1. ParameterDef::clamp 抵御 NaN / ±Inf
+    let pdef = ParameterDef::new("ParamAngleX", "Angle X", -30.0, 2.5, 30.0, "Head");
+    assert_eq!(pdef.clamp(f32::NAN), 2.5);
+    assert_eq!(pdef.clamp(f32::INFINITY), 2.5);
+    assert_eq!(pdef.clamp(f32::NEG_INFINITY), 2.5);
+
+    // 2. 越界 indices：doc.validate() 与容器加载均拦截；直接喂给软光栅亦不 panic
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let mut rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(rig.validate().is_ok());
+
+    let orig_len = rig.meshes[0].positions.len();
+    rig.meshes[0].indices.extend_from_slice(&[0, 1, (orig_len + 500) as u32]);
+    assert!(rig.validate().is_err(), "out-of-bounds mesh index must fail validate()");
+
+    let packed = write_soulrig_bytes(&rig).unwrap();
+    assert!(
+        read_soulrig_bytes(&packed).is_err(),
+        "container loader must reject document failing validate()"
+    );
+
+    // 软光栅安全防御越界索引与超大尺寸
+    let raster = CpuRasterizer::from_document(&rig).unwrap();
+    let eval = RigRuntime::from_document(&rig).evaluate(&rig, vec![]);
+    let rendered = raster.render_rgba(&rig, &eval, 64, 80, None);
+    assert!(rendered.is_ok(), "CPU rasterizer must skip out-of-bounds triangles safely");
+    assert!(
+        raster
+            .render_rgba(&rig, &eval, MAX_RASTER_DIM + 1, 64, None)
+            .is_err()
+    );
+    assert!(
+        export_preview_gif(&rig, MotionPreset::IdleBreath, MAX_GIF_DIM + 1, 64, 4, 60).is_err()
+    );
+
+    #[cfg(feature = "gl-renderer")]
+    {
+        let mut clean = Vec::new();
+        studio_rig::gl_renderer::sanitize_mesh_triangle_indices(
+            &[0, 1, 2, 0, 999, 2, 2, 1, 0],
+            3,
+            &mut clean,
+        );
+        assert_eq!(clean, vec![0, 1, 2, 2, 1, 0]);
+    }
+}
+
+#[test]
+fn test_autorig_layer_overrides_propagate_to_masks_and_visibility() {
+    let solid_40 = vec![255u8; 40 * 40 * 4];
+    let layers = vec![
+        PsdLayer {
+            name: "Layer_A".into(),
+            folder_path: vec![],
+            left: 280,
+            top: 220,
+            width: 40,
+            height: 40,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some(101),
+            rgba: solid_40.clone(),
+        },
+        PsdLayer {
+            name: "Layer_B".into(),
+            folder_path: vec![],
+            left: 285,
+            top: 225,
+            width: 40,
+            height: 40,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some(102),
+            rgba: solid_40.clone(),
+        },
+        PsdLayer {
+            name: "Layer_C".into(),
+            folder_path: vec![],
+            left: 236,
+            top: 310,
+            width: 40,
+            height: 40,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some(103),
+            rgba: solid_40.clone(),
+        },
+        PsdLayer {
+            name: "Layer_D".into(),
+            folder_path: vec![],
+            left: 236,
+            top: 312,
+            width: 40,
+            height: 40,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some(104),
+            rgba: solid_40,
+        },
+    ];
+
+    let mut overrides = HashMap::new();
+    overrides.insert(
+        "Layer_A".to_string(),
+        LayerSemanticOverride {
+            semantic: Some(SemanticPart::EyeWhite),
+            side: Some(BodySide::Left),
+            visible: None,
+        },
+    );
+    overrides.insert(
+        "102".to_string(), // 通过 PSD layer_id 覆盖
+        LayerSemanticOverride {
+            semantic: Some(SemanticPart::EyeIris),
+            side: Some(BodySide::Left),
+            visible: None,
+        },
+    );
+    overrides.insert(
+        "mesh_03".to_string(), // 通过 mesh_id 覆盖
+        LayerSemanticOverride {
+            semantic: Some(SemanticPart::MouthInterior),
+            side: None,
+            visible: None,
+        },
+    );
+    overrides.insert(
+        "Layer_D".to_string(),
+        LayerSemanticOverride {
+            semantic: Some(SemanticPart::Teeth),
+            side: None,
+            visible: Some(false),
+        },
+    );
+
+    let opts = AutoRigOptions {
+        layer_overrides: overrides,
+        ..Default::default()
+    };
+    let rig = auto_rig_from_layers(&layers, 512, 640, &opts, None).expect("auto rig with overrides");
+
+    let m_a = rig.meshes.iter().find(|m| m.name == "Layer_A").unwrap();
+    let m_b = rig.meshes.iter().find(|m| m.name == "Layer_B").unwrap();
+    let m_c = rig.meshes.iter().find(|m| m.name == "Layer_C").unwrap();
+    let m_d = rig.meshes.iter().find(|m| m.name == "Layer_D").unwrap();
+
+    assert_eq!(m_a.semantic, SemanticPart::EyeWhiteLeft);
+    assert_eq!(m_b.semantic, SemanticPart::EyeIrisLeft);
+    assert_eq!(m_c.semantic, SemanticPart::MouthInterior);
+    assert_eq!(m_d.semantic, SemanticPart::Teeth);
+
+    // 验证手工覆盖直通 Deformer 挂载与自动遮罩绑定
+    assert_eq!(m_b.parent_deformer_id.as_deref(), Some("def_eye_gaze"));
+    assert_eq!(m_b.mask_meshes, vec![m_a.id.clone()]);
+    assert_eq!(m_d.mask_meshes, vec![m_c.id.clone()]);
+    assert!(!m_d.visible);
+    assert!(!rig.layers[3].visible);
+}
+
+#[test]
+fn test_decompose_single_image_transparent_and_opaque_bg_full_pipeline() {
+    // 1. 生成单张透明底与纯色不透明底测试角色单图
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rest = RigRuntime::from_document(&demo_rig).evaluate(&demo_rig, vec![]);
+    let transparent_png = render_frame_png(&demo_rig, &rest, 384, 480, None).unwrap();
+    let opaque_png = render_frame_png(&demo_rig, &rest, 384, 480, Some([225, 240, 232, 255])).unwrap();
+
+    // 2. 透明底单图拆层
+    let opts = DecomposeOptions {
+        project_name: "Demo Single PNG".into(),
+        mode: DecomposeMode::LocalFast,
+        target_max_dim: 512,
+        manual_landmarks: None,
+        preset_id: None,
+        ..Default::default()
+    };
+    let out_tr = decompose_image_with_inpaint(&transparent_png, &CloudInpaintSet::default(), &opts, None)
+        .expect("decompose transparent single image");
+    assert!(out_tr.report.had_transparent_bg);
+    assert!(
+        out_tr.psd_doc.layers.len() >= 16,
+        "expected >= 16 decomposed layers, got {}",
+        out_tr.psd_doc.layers.len()
+    );
+    assert!(out_tr.rig_doc.validate().is_ok());
+
+    // 校验所有拆出图层 100% 语义命中（零 Unknown）
+    let sem_matches = classify_layers(&out_tr.psd_doc.layers, out_tr.psd_doc.width, &[]);
+    for (layer, m) in out_tr.psd_doc.layers.iter().zip(sem_matches.iter()) {
+        assert!(
+            m.part.is_known(),
+            "decomposed layer '{}' classified as Unknown",
+            layer.name
+        );
+    }
+
+    // 校验左右眼独立 mask_meshes 与单眼 Wink 独立性
+    let ew_l = out_tr.rig_doc.meshes.iter().find(|m| m.semantic == SemanticPart::EyeWhiteLeft).unwrap();
+    let ew_r = out_tr.rig_doc.meshes.iter().find(|m| m.semantic == SemanticPart::EyeWhiteRight).unwrap();
+    let iris_l = out_tr.rig_doc.meshes.iter().find(|m| m.semantic == SemanticPart::EyeIrisLeft).unwrap();
+    let iris_r = out_tr.rig_doc.meshes.iter().find(|m| m.semantic == SemanticPart::EyeIrisRight).unwrap();
+    assert_eq!(iris_l.mask_meshes, vec![ew_l.id.clone()]);
+    assert_eq!(iris_r.mask_meshes, vec![ew_r.id.clone()]);
+
+    let mut rt = RigRuntime::from_document(&out_tr.rig_doc);
+    let f_default = rt.evaluate(&out_tr.rig_doc, vec![]);
+    let mouth_default = f_default.meshes.iter().find(|m| m.name == "口腔").unwrap();
+    assert!(
+        mouth_default.opacity <= 0.01,
+        "mouth interior should be hidden at default ParamMouthOpenY=0, got {}",
+        mouth_default.opacity
+    );
+
+    // 左眼 Wink + 张嘴
+    rt.set_param(&out_tr.rig_doc, PARAM_EYE_L_OPEN, 0.0);
+    rt.set_param(&out_tr.rig_doc, PARAM_MOUTH_OPEN_Y, 1.0);
+    let f_wink = rt.evaluate(&out_tr.rig_doc, vec![]);
+    let m_ew_l = f_wink.meshes.iter().find(|m| m.mesh_id == ew_l.id).unwrap();
+    let m_ew_r = f_wink.meshes.iter().find(|m| m.mesh_id == ew_r.id).unwrap();
+    assert!(m_ew_l.opacity < 0.05, "left eye white should fade on wink");
+    assert!(m_ew_r.opacity > 0.95, "right eye white should remain open on left-eye wink");
+    let mouth_open = f_wink.meshes.iter().find(|m| m.name == "口腔").unwrap();
+    let teeth_open = f_wink.meshes.iter().find(|m| m.name == "牙齿").unwrap();
+    let tongue_open = f_wink.meshes.iter().find(|m| m.name == "舌头").unwrap();
+    assert!(mouth_open.opacity > 0.95);
+    assert!(teeth_open.opacity > 0.95);
+    assert!(tongue_open.opacity > 0.95);
+
+    // 默认态重建保真度检查（与原画对比前景区域 PSNR >= 20 dB，无错位重影）
+    let orig_img = image::load_from_memory(&transparent_png).unwrap().to_rgba8();
+    let recon_rgba = render_frame_rgba(&out_tr.rig_doc, &f_default, 384, 480).unwrap();
+    let mut mse_sum = 0.0f64;
+    let mut mse_cnt = 0usize;
+    for (op, rp) in orig_img.as_raw().chunks_exact(4).zip(recon_rgba.chunks_exact(4)) {
+        if op[3] > 200 {
+            for c in 0..3 {
+                let d = (op[c] as f64) - (rp[c] as f64);
+                mse_sum += d * d;
+            }
+            mse_cnt += 3;
+        }
+    }
+    let mse = (mse_sum / mse_cnt.max(1) as f64).max(1e-6);
+    let psnr = 10.0 * ((255.0 * 255.0) / mse).log10();
+    assert!(
+        psnr >= 20.0,
+        "default pose reconstruction fidelity too low: PSNR={psnr:.2} dB (MSE={mse:.1})"
+    );
+
+    // 导出的标准 PSD 可无损复读
+    let reparsed = read_psd(&out_tr.psd_bytes).expect("re-read decomposed PSD");
+    assert_eq!(reparsed.layers.len(), out_tr.psd_doc.layers.len());
+
+    // 3. 纯色不透明底单图自动 Lab 去背 + 拆层
+    let out_op = decompose_image_with_inpaint(&opaque_png, &CloudInpaintSet::default(), &opts, None)
+        .expect("decompose opaque-background image");
+    assert!(!out_op.report.had_transparent_bg);
+    assert!(out_op.psd_doc.layers.len() >= 16);
+    assert!(out_op.rig_doc.validate().is_ok());
+}
+
+#[test]
+fn test_decompose_cloud_alignment_subpixel_recovery_and_noise_rejection() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rest = RigRuntime::from_document(&demo_rig).evaluate(&demo_rig, vec![]);
+    let png = render_frame_png(&demo_rig, &rest, 384, 480, None).unwrap();
+
+    let (std_png, _, _, _, lm) = prepare_standardized_source(&png, 512).unwrap();
+    let src_img = image::load_from_memory(&std_png).unwrap().to_rgba8();
+
+    // 模拟带 (dx=+7.0, dy=-5.0, scale=1.03) 漂移的云端补全图
+    let shifted = apply_rigid_transform_for_test(&src_img, 7.0, -5.0, 1.03);
+    let (aligned_opt, rep) = align_auxiliary_to_source(&src_img, &shifted, &lm, "face_clean");
+    assert_eq!(rep.source, "cloud_aligned", "report: {:?}", rep);
+    assert!(aligned_opt.is_some());
+    assert!(
+        rep.ncc_score > 0.70,
+        "expected strong alignment NCC > 0.70, got {}",
+        rep.ncc_score
+    );
+    assert!(
+        (rep.dx - 7.0).abs() < 1.5,
+        "dx recovery error too large: got {}, expected 7.0",
+        rep.dx
+    );
+    assert!(
+        (rep.dy - (-5.0)).abs() < 1.5,
+        "dy recovery error too large: got {}, expected -5.0",
+        rep.dy
+    );
+    assert!(
+        (rep.scale - 1.03).abs() < 0.015,
+        "scale recovery error too large: got {}, expected 1.03",
+        rep.scale
+    );
+
+    // 纯伪随机噪声错构图必须触发 cloud_rejected_fallback 拒绝重影
+    let (w, h) = src_img.dimensions();
+    let mut noise = image::RgbaImage::new(w, h);
+    let mut seed = 0xDEADBEEF_u64;
+    for px in noise.as_mut().chunks_exact_mut(4) {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        px[0] = (seed >> 24) as u8;
+        px[1] = (seed >> 32) as u8;
+        px[2] = (seed >> 40) as u8;
+        px[3] = 255;
+    }
+    let (rej_opt, rej_rep) = align_auxiliary_to_source(&src_img, &noise, &lm, "face_clean");
+    assert!(rej_opt.is_none(), "random noise cloud image must be rejected");
+    assert_eq!(rej_rep.source, "cloud_rejected_fallback");
+    assert!(rej_rep.ncc_score < 0.25);
+}
+
+#[test]
+fn test_decompose_real_portrait_base_png_end_to_end() {
+    let real_path = std::env::var("SOULRIG_TEST_PORTRAIT")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../src/web/avatars/default/base.png");
+            p.is_file().then_some(p)
+        });
+    let Some(real_path) = real_path else {
+        return;
+    };
+    let bytes = fs::read(&real_path).expect("read real portrait base.png");
+    let (_std_png, w, h, had_tr, lm) =
+        prepare_standardized_source(&bytes, 1024).expect("standardize real base.png");
+    assert!(had_tr, "real base.png should be detected as transparent background");
+    assert!(w <= 1024 && h <= 1024);
+
+    let prompts = build_cloud_inpaint_prompts(&lm);
+    assert_eq!(prompts.len(), 4);
+
+    let face_cx = (lm.face_bbox[0] + lm.face_bbox[2]) * 0.5;
+    let face_w = lm.face_bbox[2] - lm.face_bbox[0];
+    let face_h = lm.face_bbox[3] - lm.face_bbox[1];
+
+    // 打印真机精绘地标实测值（cargo test -- --nocapture 可直接审计）
+    eprintln!(
+        "[REAL base.png {}x{}] face={:?} r_pupil={:?} l_pupil={:?} mouth={:?} (w={:.1}) neck={:?} shoulder_y={:.1} acc={:?}",
+        w, h, lm.face_bbox, lm.right_pupil, lm.left_pupil, lm.mouth_center, lm.mouth_width, lm.neck_box, lm.shoulder_y, lm.accessory_boxes
+    );
+
+    // 严苛解剖合理性校验：脸框绝不吞入露肩/躯干、双瞳左右对称、嘴在眼下与下巴之间、检出右上晶蝶发饰
+    assert!(
+        lm.face_bbox[3] < (h as f32) * 0.40,
+        "face chin_y {:.1} must stay in head region (< 40% of height {}), not swallow shoulders/body",
+        lm.face_bbox[3],
+        h
+    );
+    let r_dx = (face_cx - lm.right_pupil[0]).abs();
+    let l_dx = (lm.left_pupil[0] - face_cx).abs();
+    assert!(
+        (r_dx - l_dx).abs() < face_w * 0.14,
+        "pupils should be horizontally symmetric around face_cx={face_cx:.1}: r={:?}, l={:?}",
+        lm.right_pupil,
+        lm.left_pupil
+    );
+    assert!(
+        (lm.left_pupil[1] - lm.right_pupil[1]).abs() < face_h * 0.10,
+        "pupils should be vertically aligned: r={:?}, l={:?}",
+        lm.right_pupil,
+        lm.left_pupil
+    );
+    let eye_mid_y = (lm.left_pupil[1] + lm.right_pupil[1]) * 0.5;
+    assert!(
+        lm.mouth_center[1] > eye_mid_y && lm.mouth_center[1] < lm.face_bbox[3],
+        "mouth {:?} must sit between eyes ({eye_mid_y:.1}) and chin ({:.1})",
+        lm.mouth_center,
+        lm.face_bbox[3]
+    );
+    assert!(
+        lm.accessory_boxes
+            .iter()
+            .any(|b| (b[0] + b[2]) * 0.5 > face_cx && b[1] < lm.face_bbox[3]),
+        "expected upper-right crystal butterfly accessory detected, got {:?}",
+        lm.accessory_boxes
+    );
+
+    // 端到端 LocalFast 拆层 + 自动绑定 + 软光栅多姿态零崩溃校验
+    let opts = DecomposeOptions {
+        project_name: "Real Portrait Base".into(),
+        mode: DecomposeMode::LocalFast,
+        target_max_dim: 1024,
+        manual_landmarks: None,
+        preset_id: None,
+        ..Default::default()
+    };
+    let out = decompose_image_with_inpaint(&bytes, &CloudInpaintSet::default(), &opts, None)
+        .expect("decompose real portrait base.png");
+    assert!(
+        out.psd_doc.layers.len() >= 16,
+        "expected >= 16 layers on real base.png, got {}",
+        out.psd_doc.layers.len()
+    );
+    assert!(out.rig_doc.validate().is_ok());
+
+    let sample_layer_rgba = |layer: &PsdLayer, gx: i32, gy: i32| -> [u8; 4] {
+        let lx = gx - layer.left;
+        let ly = gy - layer.top;
+        if lx < 0 || ly < 0 || (lx as u32) >= layer.width || (ly as u32) >= layer.height {
+            return [0, 0, 0, 0];
+        }
+        let idx = (ly as usize * layer.width as usize + lx as usize) * 4;
+        [
+            layer.rgba[idx],
+            layer.rgba[idx + 1],
+            layer.rgba[idx + 2],
+            layer.rgba[idx + 3],
+        ]
+    };
+
+    // 视觉硬断言 1：layer_face 在左右瞳孔中心处已填平为低饱和偏暖眼皮肤色（绝不残留深紫睁眼瞳孔！）
+    let face_layer = out
+        .psd_doc
+        .layers
+        .iter()
+        .find(|l| l.name == "脸")
+        .expect("decomposed face layer present");
+    for (tag, pupil) in [("right_pupil", lm.right_pupil), ("left_pupil", lm.left_pupil)] {
+        let px = sample_layer_rgba(face_layer, pupil[0].round() as i32, pupil[1].round() as i32);
+        let max_c = (px[0].max(px[1]).max(px[2])) as f32 / 255.0;
+        let min_c = (px[0].min(px[1]).min(px[2])) as f32 / 255.0;
+        let sat = if max_c > 1e-5 { (max_c - min_c) / max_c } else { 0.0 };
+        eprintln!(
+            "[VISUAL CHECK face@{tag} ({:.0},{:.0})] RGBA={px:?} sat={sat:.3} val={max_c:.3}",
+            pupil[0], pupil[1]
+        );
+        assert!(
+            px[3] > 200,
+            "face layer at {tag} must be opaque eyelid skin, got RGBA={px:?}"
+        );
+        assert!(
+            sat < 0.28 && max_c > 0.75 && px[0] >= px[1] && px[0] > px[2],
+            "face layer at {tag} must be smooth warm low-saturation eyelid skin (not open purple pupil), got RGBA={px:?}, sat={sat:.3}, val={max_c:.3}"
+        );
+    }
+
+    // 视觉硬断言 2：layer_body 完整保留左右两只淡紫泡泡袖（上段 y=shoulder_y+160 及饱满中段 y=shoulder_y+316 均 alpha > 200）
+    let body_layer = out
+        .psd_doc
+        .layers
+        .iter()
+        .find(|l| l.name == "躯干")
+        .expect("decomposed body layer present");
+    let sleeve_probes = [
+        (
+            "right_sleeve_upper",
+            (face_cx - face_w * 1.07).round() as i32,
+            (lm.shoulder_y + 160.0).round() as i32,
+        ),
+        (
+            "left_sleeve_upper",
+            (face_cx + face_w * 1.07).round() as i32,
+            (lm.shoulder_y + 160.0).round() as i32,
+        ),
+        (
+            "right_sleeve_mid",
+            (face_cx - face_w * 1.24).round() as i32,
+            (lm.shoulder_y + 316.0).round() as i32,
+        ),
+        (
+            "left_sleeve_mid",
+            (face_cx + face_w * 1.24).round() as i32,
+            (lm.shoulder_y + 316.0).round() as i32,
+        ),
+    ];
+    for (tag, sx, sy) in sleeve_probes {
+        let px = sample_layer_rgba(body_layer, sx, sy);
+        eprintln!("[VISUAL CHECK body@{tag} ({sx},{sy})] RGBA={px:?}");
+        assert!(
+            px[3] > 200,
+            "body layer must retain full puff sleeve at {tag} ({sx},{sy}), got RGBA={px:?}"
+        );
+    }
+
+    // 视觉硬断言 3：HybridCloud 模式传入含睁眼原画的 face_clean 时，layer_face 眼眶同样已填平为纯净眼皮肤色
+    let cloud_out = decompose_image_with_inpaint(
+        &bytes,
+        &CloudInpaintSet {
+            face_clean: Some(bytes.clone()),
+            hair_back_clean: Some(bytes.clone()),
+            ..Default::default()
+        },
+        &DecomposeOptions {
+            project_name: "Real Portrait Base Cloud".into(),
+            mode: DecomposeMode::HybridCloud,
+            target_max_dim: 1024,
+            manual_landmarks: Some(lm.clone()),
+            preset_id: None,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("decompose real portrait base.png in HybridCloud mode");
+    let cloud_face = cloud_out
+        .psd_doc
+        .layers
+        .iter()
+        .find(|l| l.name == "脸")
+        .expect("cloud face layer present");
+    for (tag, pupil) in [("right_pupil", lm.right_pupil), ("left_pupil", lm.left_pupil)] {
+        let px = sample_layer_rgba(cloud_face, pupil[0].round() as i32, pupil[1].round() as i32);
+        let max_c = (px[0].max(px[1]).max(px[2])) as f32 / 255.0;
+        let min_c = (px[0].min(px[1]).min(px[2])) as f32 / 255.0;
+        let sat = if max_c > 1e-5 { (max_c - min_c) / max_c } else { 0.0 };
+        assert!(
+            px[3] > 200 && sat < 0.28 && max_c > 0.75 && px[0] >= px[1] && px[0] > px[2],
+            "HybridCloud face layer at {tag} must also fill eyelid skin cleanly, got RGBA={px:?}, sat={sat:.3}"
+        );
+    }
+
+    let mut rt = RigRuntime::from_document(&out.rig_doc);
+    let f_rest = rt.evaluate(&out.rig_doc, vec![]);
+    let raster = CpuRasterizer::from_document(&out.rig_doc).unwrap();
+    let img_rest = raster.render_rgba(&out.rig_doc, &f_rest, 384, 504, None).unwrap();
+    assert!(img_rest.chunks_exact(4).filter(|p| p[3] > 20).count() > 20_000);
+
+    rt.set_param(&out.rig_doc, PARAM_ANGLE_X, 24.0);
+    rt.set_param(&out.rig_doc, PARAM_EYE_L_OPEN, 0.0);
+    rt.set_param(&out.rig_doc, PARAM_MOUTH_OPEN_Y, 0.85);
+    let f_pose = rt.evaluate(&out.rig_doc, vec![]);
+    let img_pose = raster.render_rgba(&out.rig_doc, &f_pose, 384, 504, None).unwrap();
+    assert_ne!(img_rest, img_pose);
+}
+
+fn encode_test_png(img: &image::RgbaImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(Cursor::new(&mut out));
+    image::ImageEncoder::write_image(
+        enc,
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ColorType::Rgba8.into(),
+    )
+    .expect("encode test png");
+    out
+}
+
+#[test]
+fn test_decompose_closeup_chin_at_bottom_and_256px_tiny_face_no_panic() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rest = RigRuntime::from_document(&demo_rig).evaluate(&demo_rig, vec![]);
+    let full_rgba = render_frame_rgba(&demo_rig, &rest, 512, 640).unwrap();
+    let full_img = image::RgbaImage::from_raw(512, 640, full_rgba).unwrap();
+
+    // 1. 大头特写裁剪图：下巴紧贴画布最底行（Demo 下巴位于 y ≈ 378）
+    let closeup = image::imageops::crop_imm(&full_img, 100, 60, 312, 320).to_image();
+    let closeup_png = encode_test_png(&closeup);
+    let (_std_c, cw, ch, _, lm_closeup) =
+        prepare_standardized_source(&closeup_png, 512).expect("closeup standardize must not panic");
+    assert_eq!((cw, ch), (312, 320));
+    assert!(lm_closeup.validate().is_ok());
+
+    let out_closeup = decompose_image_with_inpaint(
+        &closeup_png,
+        &CloudInpaintSet::default(),
+        &DecomposeOptions {
+            project_name: "Closeup Chin Bottom".into(),
+            mode: DecomposeMode::LocalFast,
+            target_max_dim: 512,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("closeup decompose must not panic");
+    assert!(out_closeup.rig_doc.validate().is_ok());
+    assert!(out_closeup.psd_doc.layers.len() >= 12);
+
+    // 2. 256px 全身小脸（将角色缩至 64x80 置于 256x256 画布中，确保 face_w < 38px，触发原 bw∈[16,23]/mouth_width 边界）
+    let mut tiny_canvas = image::RgbaImage::from_pixel(256, 256, image::Rgba([0, 0, 0, 0]));
+    let small_char = image::imageops::resize(&full_img, 76, 95, image::imageops::FilterType::Lanczos3);
+    image::imageops::overlay(&mut tiny_canvas, &small_char, 90, 20);
+    // 在角色下方补画一段简约深色全身下摆，模拟真实全身小脸构图
+    for y in 115..248 {
+        for x in 108..148 {
+            tiny_canvas.put_pixel(x, y, image::Rgba([38, 42, 68, 255]));
+        }
+    }
+    let tiny_png = encode_test_png(&tiny_canvas);
+    let (_std_t, tw, th, _, lm_tiny) =
+        prepare_standardized_source(&tiny_png, 256).expect("256px tiny face standardize must not panic");
+    assert_eq!((tw, th), (256, 256));
+    assert!(lm_tiny.validate().is_ok());
+    let tiny_face_w = lm_tiny.face_bbox[2] - lm_tiny.face_bbox[0];
+    assert!(
+        tiny_face_w < 38.0,
+        "test fixture must exercise tiny face (< 38px), got face_w={tiny_face_w:.1}"
+    );
+
+    let out_tiny = decompose_image_with_inpaint(
+        &tiny_png,
+        &CloudInpaintSet::default(),
+        &DecomposeOptions {
+            project_name: "Tiny 256px Fullbody".into(),
+            mode: DecomposeMode::LocalFast,
+            target_max_dim: 256,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("256px tiny face decompose must not panic");
+    assert!(out_tiny.rig_doc.validate().is_ok());
+    assert!(out_tiny.psd_doc.layers.len() >= 12);
+
+    // 3. 零尺寸 / 1x1 图像传入公开配准 API 必须安全拒收，不得整数下溢 panic
+    let zero_img = image::RgbaImage::new(0, 0);
+    let one_img = image::RgbaImage::new(1, 1);
+    let (res0, rep0) = align_auxiliary_to_source(&zero_img, &tiny_canvas, &lm_tiny, "face_clean");
+    assert!(res0.is_none());
+    assert_eq!(rep0.source, "cloud_rejected_fallback");
+    let (res1, rep1) = align_auxiliary_to_source(&tiny_canvas, &one_img, &lm_tiny, "face_clean");
+    assert!(res1.is_none());
+    assert_eq!(rep1.source, "cloud_rejected_fallback");
+}
+
+#[test]
+fn test_decompose_opaque_white_hair_back_clean_no_solid_box_and_options_passthrough() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rest = RigRuntime::from_document(&demo_rig).evaluate(&demo_rig, vec![]);
+    let transparent_png = render_frame_png(&demo_rig, &rest, 384, 480, None).unwrap();
+    let opaque_white_png =
+        render_frame_png(&demo_rig, &rest, 384, 480, Some([255, 255, 255, 255])).unwrap();
+
+    // Stage 1 标准化，再以 source_already_standardized=true 走 Stage 3，验证不重复去背
+    let (std_png, w, h, had_tr, lm) = prepare_standardized_source(&transparent_png, 512).unwrap();
+    assert!(had_tr);
+    let src_img = image::load_from_memory(&std_png).unwrap().to_rgba8();
+
+    let cloud = CloudInpaintSet {
+        hair_back_clean: Some(opaque_white_png.clone()),
+        ..Default::default()
+    };
+    let opts = DecomposeOptions {
+        project_name: "Cloud Opaque HairBack".into(),
+        mode: DecomposeMode::HybridCloud,
+        target_max_dim: 512,
+        manual_landmarks: Some(lm.clone()),
+        preset_id: None,
+        source_already_standardized: true,
+        min_align_ncc: 0.25,
+    };
+    let out = decompose_image_with_inpaint(&std_png, &cloud, &opts, None)
+        .expect("decompose with opaque white hair_back_clean");
+    let hb_rep = out
+        .report
+        .aux_reports
+        .iter()
+        .find(|r| r.slot == "hair_back_clean")
+        .expect("hair_back_clean report");
+    assert_eq!(
+        hb_rep.source, "cloud_aligned",
+        "opaque white cloud hair_back_clean must align to actually test H1 path: {:?}",
+        hb_rep
+    );
+
+    // 还原“后发”图层到全画布坐标，检查远离原画前景的透明画布背景区不得写入实心白色方块！
+    let hair_back_layer = out
+        .psd_doc
+        .layers
+        .iter()
+        .find(|l| l.name == "后发")
+        .expect("hair_back layer present");
+    let mut hb_canvas = vec![0u8; (w as usize) * (h as usize) * 4];
+    for ly in 0..hair_back_layer.height as usize {
+        let gy = hair_back_layer.top as isize + ly as isize;
+        if gy < 0 || gy >= h as isize {
+            continue;
+        }
+        for lx in 0..hair_back_layer.width as usize {
+            let gx = hair_back_layer.left as isize + lx as isize;
+            if gx < 0 || gx >= w as isize {
+                continue;
+            }
+            let sp = (ly * hair_back_layer.width as usize + lx) * 4;
+            let dp = (gy as usize * w as usize + gx as usize) * 4;
+            hb_canvas[dp..dp + 4].copy_from_slice(&hair_back_layer.rgba[sp..sp + 4]);
+        }
+    }
+
+    // 遍历原画完全透明且距任何前景像素 > 6px 的区域（含头侧与肩侧原 ROI 覆盖带）
+    let src_raw = src_img.as_raw();
+    let mut leaked_bg_pixels = 0usize;
+    let mut checked_bg_pixels = 0usize;
+    let fb = lm.face_bbox;
+    let fw = fb[2] - fb[0];
+    let fh = fb[3] - fb[1];
+    let roi_x0 = (fb[0] - fw * 0.35).floor().max(0.0) as usize;
+    let roi_x1 = (fb[2] + fw * 0.35).ceil().min(w as f32) as usize;
+    let roi_y0 = (lm.head_bbox[1] + fh * 0.06).floor().max(0.0) as usize;
+    let roi_y1 = (lm.shoulder_y + fh * 0.55).ceil().min(h as f32) as usize;
+
+    for y in roi_y0..roi_y1 {
+        for x in roi_x0..roi_x1 {
+            // 仅检查距离原画前景至少 7px 之外的纯透明背景点
+            let mut near_fg = false;
+            'nbr: for dy in -6i32..=6 {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= h as i32 {
+                    continue;
+                }
+                for dx in -6i32..=6 {
+                    let nx = x as i32 + dx;
+                    if nx < 0 || nx >= w as i32 {
+                        continue;
+                    }
+                    if src_raw[((ny as usize) * (w as usize) + (nx as usize)) * 4 + 3] >= 16 {
+                        near_fg = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if !near_fg {
+                checked_bg_pixels += 1;
+                if hb_canvas[(y * w as usize + x) * 4 + 3] > 0 {
+                    leaked_bg_pixels += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        checked_bg_pixels > 50,
+        "expected transparent canvas background inside hair_back ROI to verify H1"
+    );
+    assert_eq!(
+        leaked_bg_pixels, 0,
+        "opaque cloud hair_back_clean must not write solid box into transparent canvas background ({leaked_bg_pixels}/{checked_bg_pixels} leaked)"
+    );
+
+    // 验证 M4：即使云端 face_clean 抹平了嘴部线条，下脸非发区仍必须 100% 回填原画闭嘴微笑线，
+    // 且脸内暗色嘴线绝不漏进“后发”图层产生转头暗影拖影！
+    let mut wiped_face_clean = src_img.clone();
+    let mcx = lm.mouth_center[0].round() as i32;
+    let mcy = lm.mouth_center[1].round() as i32;
+    let mut orig_darkest_mouth_px: Option<(usize, usize, u8)> = None;
+    for dy in -6i32..=6 {
+        for dx in -12i32..=12 {
+            let x = (mcx + dx).clamp(0, w as i32 - 1) as usize;
+            let y = (mcy + dy).clamp(0, h as i32 - 1) as usize;
+            let p = src_img.get_pixel(x as u32, y as u32);
+            if p[3] > 200 {
+                let lum = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) as u8;
+                if orig_darkest_mouth_px.is_none_or(|(_, _, best_l)| lum < best_l) {
+                    orig_darkest_mouth_px = Some((x, y, lum));
+                }
+                // 将云端 face_clean 的嘴部强行刷成纯亮肤色
+                wiped_face_clean.put_pixel(x as u32, y as u32, image::Rgba([252, 232, 224, 255]));
+            }
+        }
+    }
+    let wiped_face_png = encode_test_png(&wiped_face_clean);
+    let out_m4 = decompose_image_with_inpaint(
+        &std_png,
+        &CloudInpaintSet {
+            face_clean: Some(wiped_face_png),
+            ..Default::default()
+        },
+        &opts,
+        None,
+    )
+    .expect("decompose with wiped cloud face_clean");
+    let fc_m4_rep = out_m4
+        .report
+        .aux_reports
+        .iter()
+        .find(|r| r.slot == "face_clean")
+        .unwrap();
+    assert_eq!(fc_m4_rep.source, "cloud_aligned");
+    if let Some((mx, my, orig_lum)) = orig_darkest_mouth_px {
+        // 确认原画闭嘴线像素保留在“脸”层
+        let face_layer = out_m4.psd_doc.layers.iter().find(|l| l.name == "脸").unwrap();
+        let lx = mx as i32 - face_layer.left;
+        let ly = my as i32 - face_layer.top;
+        assert!(
+            lx >= 0 && ly >= 0 && (lx as u32) < face_layer.width && (ly as u32) < face_layer.height,
+            "mouth pixel ({mx},{my}) must fall inside decomposed face layer"
+        );
+        let fp = (ly as usize * face_layer.width as usize + lx as usize) * 4;
+        let face_lum = (0.299 * face_layer.rgba[fp] as f32
+            + 0.587 * face_layer.rgba[fp + 1] as f32
+            + 0.114 * face_layer.rgba[fp + 2] as f32) as u8;
+        assert!(
+            (face_lum as i32 - orig_lum as i32).abs() <= 4,
+            "cloud face_clean branch must preserve source mouth line (orig_lum={orig_lum}, face_lum={face_lum})"
+        );
+        // 确认该暗色嘴线没有把深玫瑰嘴色漏进“后发”层（后发在此处应为纯柔和背影发色或透明，绝非嘴色原像素）
+        let hb_layer = out_m4.psd_doc.layers.iter().find(|l| l.name == "后发").unwrap();
+        let hlx = mx as i32 - hb_layer.left;
+        let hly = my as i32 - hb_layer.top;
+        if hlx >= 0 && hly >= 0 && (hlx as u32) < hb_layer.width && (hly as u32) < hb_layer.height {
+            let hp = (hly as usize * hb_layer.width as usize + hlx as usize) * 4;
+            let src_p = src_img.get_pixel(mx as u32, my as u32);
+            if hb_layer.rgba[hp + 3] > 0 {
+                let same_as_mouth_px = (hb_layer.rgba[hp] as i32 - src_p[0] as i32).abs() <= 3
+                    && (hb_layer.rgba[hp + 1] as i32 - src_p[1] as i32).abs() <= 3
+                    && (hb_layer.rgba[hp + 2] as i32 - src_p[2] as i32).abs() <= 3;
+                assert!(
+                    !same_as_mouth_px,
+                    "dark mouth line pixel {:?} must not leak into hair_back layer",
+                    src_p
+                );
+            }
+        }
+    }
+
+    // 验证 DecomposeOptions.min_align_ncc 真实透传生效：对偏移辅助图设 0.999 阈值必须拒收
+    let shifted = apply_rigid_transform_for_test(&src_img, 4.0, -3.0, 1.02);
+    let shifted_png = encode_test_png(&shifted);
+    let strict_opts = DecomposeOptions {
+        project_name: "Strict NCC".into(),
+        mode: DecomposeMode::HybridCloud,
+        target_max_dim: 512,
+        manual_landmarks: Some(lm),
+        preset_id: None,
+        source_already_standardized: true,
+        min_align_ncc: 0.999,
+    };
+    let out_strict = decompose_image_with_inpaint(
+        &std_png,
+        &CloudInpaintSet {
+            face_clean: Some(shifted_png),
+            ..Default::default()
+        },
+        &strict_opts,
+        None,
+    )
+    .expect("strict min_align_ncc decompose");
+    let fc_rep = out_strict
+        .report
+        .aux_reports
+        .iter()
+        .find(|r| r.slot == "face_clean")
+        .unwrap();
+    assert_eq!(
+        fc_rep.source, "cloud_rejected_fallback",
+        "min_align_ncc=0.999 must reject slightly warped cloud image, got {:?}",
+        fc_rep
+    );
+}
+
+#[test]
+fn test_autorig_demo_mouth_visible_mouth_lip_stays_visible_and_decomposed_mouth_hides_when_closed() {
+    // 1. 内置 16 层 Demo 角色在默认态 ParamMouthOpenY = 0.0 嘴部仍可见（非无嘴）
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rt_demo = RigRuntime::from_document(&demo_rig);
+    let f_demo = rt_demo.evaluate(&demo_rig, vec![]);
+    let demo_mouth = f_demo.meshes.iter().find(|m| m.name == "口腔").unwrap();
+    assert!(
+        demo_mouth.opacity >= 0.75,
+        "demo character mouth must stay visible at default ParamMouthOpenY=0, got opacity={}",
+        demo_mouth.opacity
+    );
+
+    // 渲染对比：开启口腔 vs 隐藏口腔，验证默认态嘴部像素真实存在差异
+    let rendered_with_mouth = render_frame_rgba(&demo_rig, &f_demo, 512, 640).unwrap();
+    let mut no_mouth_rig = demo_rig.clone();
+    if let Some(m) = no_mouth_rig.meshes.iter_mut().find(|m| m.name == "口腔") {
+        m.visible = false;
+    }
+    let f_no_mouth = RigRuntime::from_document(&no_mouth_rig).evaluate(&no_mouth_rig, vec![]);
+    let rendered_without_mouth = render_frame_rgba(&no_mouth_rig, &f_no_mouth, 512, 640).unwrap();
+    let mouth_region_diffs = (308..342usize)
+        .flat_map(|y| (225..287usize).map(move |x| (y * 512 + x) * 4))
+        .filter(|&p| rendered_with_mouth[p..p + 3] != rendered_without_mouth[p..p + 3])
+        .count();
+    assert!(
+        mouth_region_diffs >= 20,
+        "demo character default pose must visibly render mouth pixels, got only {mouth_region_diffs} diff pixels"
+    );
+
+    // 2. SemanticPart::MouthLip 即使开启 hide_mouth_interior_when_closed=true 也绝不在闭嘴态被隐没
+    let lip_layer = PsdLayer {
+        name: "嘴唇".into(),
+        folder_path: vec!["头部".into(), "嘴部".into()],
+        left: 230,
+        top: 318,
+        width: 52,
+        height: 16,
+        opacity: 255,
+        visible: true,
+        clipping: false,
+        blend_mode: BlendMode::Normal,
+        raw_blend_key: *b"norm",
+        layer_id: Some(99),
+        rgba: vec![210, 96, 118, 255].repeat(52 * 16),
+    };
+    let mut layers_with_lip = demo_doc.layers.clone();
+    layers_with_lip.push(lip_layer);
+    let rig_with_lip = auto_rig_from_layers(
+        &layers_with_lip,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions {
+            hide_mouth_interior_when_closed: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let lip_mesh = rig_with_lip
+        .meshes
+        .iter()
+        .find(|m| m.semantic == SemanticPart::MouthLip)
+        .expect("MouthLip mesh");
+    assert!(
+        lip_mesh.opacity_grid.is_none(),
+        "MouthLip must not fade out via opacity_grid at closed mouth"
+    );
+    let mut rt_lip = RigRuntime::from_document(&rig_with_lip);
+    rt_lip.set_param(&rig_with_lip, PARAM_MOUTH_OPEN_Y, 0.0);
+    rt_lip.set_param(&rig_with_lip, PARAM_MOUTH_FORM, -1.0);
+    let f_frown = rt_lip.evaluate(&rig_with_lip, vec![]);
+    rt_lip.set_param(&rig_with_lip, PARAM_MOUTH_FORM, 1.0);
+    let f_smile = rt_lip.evaluate(&rig_with_lip, vec![]);
+    let lip_frown = f_frown.meshes.iter().find(|m| m.mesh_id == lip_mesh.id).unwrap();
+    let lip_smile = f_smile.meshes.iter().find(|m| m.mesh_id == lip_mesh.id).unwrap();
+    assert!((lip_smile.opacity - 1.0).abs() < 1e-4);
+    assert_ne!(
+        lip_frown.positions, lip_smile.positions,
+        "MouthLip must deform with ParamMouthForm even when ParamMouthOpenY=0"
+    );
+
+    // 3. 单图拆层模型：ParamMouthOpenY=0.0 隐藏合成口腔，ParamMouthOpenY=0.8 显露口腔/牙齿/舌头
+    let single_png = render_frame_png(&demo_rig, &f_demo, 384, 480, None).unwrap();
+    let dec_out = decompose_image_with_inpaint(
+        &single_png,
+        &CloudInpaintSet::default(),
+        &DecomposeOptions {
+            project_name: "Mouth Toggle Check".into(),
+            mode: DecomposeMode::LocalFast,
+            target_max_dim: 512,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let mut rt_dec = RigRuntime::from_document(&dec_out.rig_doc);
+    rt_dec.set_param(&dec_out.rig_doc, PARAM_MOUTH_OPEN_Y, 0.0);
+    let f_closed = rt_dec.evaluate(&dec_out.rig_doc, vec![]);
+    assert!(f_closed.meshes.iter().find(|m| m.name == "口腔").unwrap().opacity <= 0.01);
+    assert!(f_closed.meshes.iter().find(|m| m.name == "牙齿").unwrap().opacity <= 0.01);
+    assert!(f_closed.meshes.iter().find(|m| m.name == "舌头").unwrap().opacity <= 0.01);
+
+    rt_dec.set_param(&dec_out.rig_doc, PARAM_MOUTH_OPEN_Y, 0.8);
+    let f_open = rt_dec.evaluate(&dec_out.rig_doc, vec![]);
+    assert!(f_open.meshes.iter().find(|m| m.name == "口腔").unwrap().opacity > 0.95);
+    assert!(f_open.meshes.iter().find(|m| m.name == "牙齿").unwrap().opacity > 0.95);
+    assert!(f_open.meshes.iter().find(|m| m.name == "舌头").unwrap().opacity > 0.95);
+}
+
+#[test]
+fn test_decomposer_plugin_schema_strict_type_and_range_validation() {
+    let tmp = make_temp_dir("decomposer_schema_qa");
+    let bad_cases = [
+        (
+            "bad-mode-type",
+            serde_json::json!({
+                "id": "bad-mode-type",
+                "name": "Bad Mode Type",
+                "version": "1.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": { "default_mode": 123 }
+            }),
+        ),
+        (
+            "bad-max-dim-type",
+            serde_json::json!({
+                "id": "bad-max-dim-type",
+                "name": "Bad Max Dim Type",
+                "version": "1.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": { "max_dim": "1024" }
+            }),
+        ),
+        (
+            "bad-max-dim-range",
+            serde_json::json!({
+                "id": "bad-max-dim-range",
+                "name": "Bad Max Dim Range",
+                "version": "1.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": { "max_dim": 2048 }
+            }),
+        ),
+        (
+            "bad-ncc-range",
+            serde_json::json!({
+                "id": "bad-ncc-range",
+                "name": "Bad NCC Range",
+                "version": "1.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": { "min_align_ncc": 2.0 }
+            }),
+        ),
+        (
+            "bad-ncc-type",
+            serde_json::json!({
+                "id": "bad-ncc-type",
+                "name": "Bad NCC Type",
+                "version": "1.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": { "min_align_ncc": "0.25" }
+            }),
+        ),
+    ];
+
+    for (dir_name, manifest) in &bad_cases {
+        let d = tmp.join(dir_name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("plugin.json"), serde_json::to_vec_pretty(manifest).unwrap()).unwrap();
+    }
+
+    let ok_dir = tmp.join("good-decomposer");
+    fs::create_dir_all(&ok_dir).unwrap();
+    fs::write(
+        ok_dir.join("plugin.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "id": "good-decomposer",
+            "name": "Good Decomposer",
+            "version": "1.0.0",
+            "kind": "decomposer",
+            "enabled": true,
+            "config": {
+                "default_mode": "hybrid_cloud",
+                "max_dim": 1024,
+                "min_align_ncc": 0.30,
+                "cloud_slots": ["face_clean", "hair_back_clean"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut host = RigPluginHost::new(&tmp);
+    let report = host.reload().expect("reload decomposer test plugins");
+    assert_eq!(
+        report.errors.len(),
+        bad_cases.len(),
+        "every malformed decomposer plugin must be rejected into errors, got: {:?}",
+        report.errors
+    );
+    for (dir_name, _) in &bad_cases {
+        assert!(
+            host.get(dir_name).is_none(),
+            "malformed decomposer '{dir_name}' must not be loaded"
+        );
+    }
+    assert!(
+        host.get("good-decomposer").is_some(),
+        "valid decomposer plugin should load cleanly"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// SoulRig v2 — 3D 级自由动作、多关节四肢、广角视差、微表情与编舞时间轴测试套件
+// ============================================================================
+
+fn make_solid_layer(
+    name: &str,
+    folder: &[&str],
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    rgba_pixel: [u8; 4],
+) -> PsdLayer {
+    PsdLayer {
+        name: name.to_string(),
+        folder_path: folder.iter().map(|s| s.to_string()).collect(),
+        left,
+        top,
+        width,
+        height,
+        opacity: 255,
+        visible: true,
+        clipping: false,
+        blend_mode: BlendMode::Normal,
+        raw_blend_key: *b"norm",
+        layer_id: None,
+        rgba: rgba_pixel.repeat((width * height) as usize),
+    }
+}
+
+#[test]
+fn test_v2_ir_params_semantic_helpers_and_backward_compat_deser() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    // 校验所有 v2 新增标准参数与拓宽范围
+    let expected_ranges = [
+        (PARAM_ANGLE_X, -40.0, 0.0, 40.0),
+        (PARAM_BODY_ANGLE_X, -15.0, 0.0, 15.0),
+        (PARAM_BODY_ANGLE_Y, -15.0, 0.0, 15.0),
+        (PARAM_BODY_ANGLE_Z, -15.0, 0.0, 15.0),
+        (PARAM_BODY_POS_X, -1.0, 0.0, 1.0),
+        (PARAM_BODY_POS_Y, -1.0, 0.0, 1.0),
+        (PARAM_BODY_SCALE, 0.85, 1.0, 1.15),
+        (PARAM_ARM_L_SHOULDER, -90.0, 0.0, 120.0),
+        (PARAM_ARM_R_SHOULDER, -90.0, 0.0, 120.0),
+        (PARAM_ARM_L_ELBOW, -110.0, 0.0, 110.0),
+        (PARAM_ARM_R_ELBOW, -110.0, 0.0, 110.0),
+        (PARAM_SKIRT_SWAY, -1.0, 0.0, 1.0),
+        (PARAM_EYE_L_SMILE, 0.0, 0.0, 1.0),
+        (PARAM_EYE_R_SMILE, 0.0, 0.0, 1.0),
+        (PARAM_EYE_PUPIL_SCALE, -1.0, 0.0, 1.0),
+        (PARAM_BROW_L_ANGLE, -1.0, 0.0, 1.0),
+        (PARAM_BROW_R_ANGLE, -1.0, 0.0, 1.0),
+        (PARAM_CHEEK_BLUSH, 0.0, 0.0, 1.0),
+        (PARAM_MOUTH_PUCKER, -1.0, 0.0, 1.0),
+    ];
+    for (id, min, def, max) in expected_ranges {
+        let p = rig
+            .parameter_def(id)
+            .unwrap_or_else(|| panic!("missing parameter {id}"));
+        assert!((p.min - min).abs() < 1e-4, "{id} min mismatch: {}", p.min);
+        assert!((p.default - def).abs() < 1e-4, "{id} default mismatch: {}", p.default);
+        assert!((p.max - max).abs() < 1e-4, "{id} max mismatch: {}", p.max);
+    }
+
+    // 校验 SemanticPart 新增辅助方法与 with_side
+    assert_eq!(SemanticPart::ArmUpper.with_side(BodySide::Left), SemanticPart::ArmUpperLeft);
+    assert_eq!(SemanticPart::ArmUpper.with_side(BodySide::Right), SemanticPart::ArmUpperRight);
+    assert_eq!(SemanticPart::ArmUpperLeft.with_side(BodySide::Center), SemanticPart::ArmUpper);
+    assert_eq!(SemanticPart::ArmForearm.with_side(BodySide::Left), SemanticPart::ArmForearmLeft);
+    assert_eq!(SemanticPart::ArmForearm.with_side(BodySide::Right), SemanticPart::ArmForearmRight);
+    assert_eq!(SemanticPart::ArmForearmRight.with_side(BodySide::Center), SemanticPart::ArmForearm);
+    assert!(SemanticPart::ArmUpperLeft.is_arm_upper());
+    assert!(SemanticPart::ArmUpperLeft.is_arm());
+    assert!(!SemanticPart::ArmUpperLeft.is_arm_forearm());
+    assert!(SemanticPart::ArmForearmRight.is_arm_forearm());
+    assert!(SemanticPart::ArmForearmRight.is_arm());
+    assert!(SemanticPart::Skirt.is_skirt());
+    assert!(!SemanticPart::Body.is_skirt());
+
+    // 向后兼容：旧版精简 v1 JSON（省略可选字段且无 v2 参数）100% 零报错反序列化与求值
+    let legacy_json = serde_json::json!({
+        "id": "legacy_v1_rig",
+        "name": "Legacy Model",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "canvas": { "width": 512, "height": 512, "origin": [256.0, 256.0] },
+        "parameters": [
+            { "id": "ParamAngleX", "name": "Angle X", "min": -30.0, "default": 0.0, "max": 30.0 }
+        ],
+        "meshes": [
+            {
+                "id": "m1",
+                "name": "Face",
+                "texture_id": "t1",
+                "positions": [[100.0, 100.0], [200.0, 100.0], [150.0, 200.0]],
+                "uvs": [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+                "indices": [0, 1, 2],
+                "draw_order": 10
+            }
+        ]
+    });
+    let parsed: SoulRigDocument =
+        serde_json::from_value(legacy_json).expect("legacy v1 JSON must deserialize cleanly");
+    assert!(parsed.validate().is_ok());
+    let frame = RigRuntime::from_document(&parsed).evaluate(&parsed, vec![]);
+    assert_eq!(frame.meshes.len(), 1);
+}
+
+#[test]
+fn test_v2_semantic_multilingual_limbs_skirt_and_centroid_side() {
+    let layers = vec![
+        // 脸在中轴 x=200..300 (cx=250)
+        make_solid_layer("Face", &[], 200, 80, 100, 100, [250, 220, 210, 255]),
+        // 四语种上臂（显式与质心消歧混合）
+        make_solid_layer("左上臂", &[], 310, 210, 36, 80, [200, 200, 240, 255]),
+        make_solid_layer("upper arm", &[], 140, 210, 36, 80, [200, 200, 240, 255]), // 画面左侧 -> 角色右
+        make_solid_layer("上腕", &[], 315, 210, 36, 80, [200, 200, 240, 255]),      // 画面右侧 -> 角色左
+        make_solid_layer("윗팔_R", &[], 140, 210, 36, 80, [200, 200, 240, 255]),
+        // 四语种前臂与手
+        make_solid_layer("arm_forearm_l", &[], 330, 290, 32, 90, [250, 220, 210, 255]),
+        make_solid_layer("forearm", &[], 120, 290, 32, 90, [250, 220, 210, 255]), // 画面左侧 -> 角色右
+        make_solid_layer("前腕", &[], 335, 290, 32, 90, [250, 220, 210, 255]),    // 画面右侧 -> 角色左
+        make_solid_layer("오른손", &[], 115, 360, 26, 26, [250, 220, 210, 255]),
+        make_solid_layer("팔", &[], 340, 300, 28, 70, [250, 220, 210, 255]),
+        // 四语种裙摆
+        make_solid_layer("裙摆", &[], 180, 380, 140, 120, [50, 50, 90, 255]),
+        make_solid_layer("dress hem", &[], 180, 380, 140, 120, [50, 50, 90, 255]),
+        make_solid_layer("スカート", &[], 180, 380, 140, 120, [50, 50, 90, 255]),
+        make_solid_layer("치마", &[], 180, 380, 140, 120, [50, 50, 90, 255]),
+        // 不与 Body / Blush / Accessory 冲突
+        make_solid_layer("躯干衣服", &[], 190, 200, 120, 180, [80, 90, 130, 255]),
+        make_solid_layer("cheek_blush", &[], 210, 130, 80, 24, [245, 130, 150, 180]),
+        make_solid_layer("手饰_发饰", &[], 310, 100, 30, 30, [90, 170, 250, 255]),
+    ];
+
+    let matches = classify_layers(&layers, 500, &[]);
+    let expected = [
+        SemanticPart::Face,
+        SemanticPart::ArmUpperLeft,
+        SemanticPart::ArmUpperRight,
+        SemanticPart::ArmUpperLeft,
+        SemanticPart::ArmUpperRight,
+        SemanticPart::ArmForearmLeft,
+        SemanticPart::ArmForearmRight,
+        SemanticPart::ArmForearmLeft,
+        SemanticPart::ArmForearmRight,
+        SemanticPart::ArmForearmLeft,
+        SemanticPart::Skirt,
+        SemanticPart::Skirt,
+        SemanticPart::Skirt,
+        SemanticPart::Skirt,
+        SemanticPart::Body,
+        SemanticPart::Blush,
+        SemanticPart::Accessory,
+    ];
+    for (i, (m, exp)) in matches.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            m.part, *exp,
+            "layer #{} '{}' got {:?} (by {}), expected {:?}",
+            i, layers[i].name, m.part, m.matched_by, exp
+        );
+    }
+}
+
+#[test]
+fn test_v2_arm_kinematics_anatomy_direction_and_elbow_chain() {
+    let layers = vec![
+        make_solid_layer("脸", &["头部"], 206, 80, 100, 110, [252, 224, 212, 255]),
+        make_solid_layer("躯干", &["身体"], 196, 200, 120, 200, [90, 100, 150, 255]),
+        // 角色左臂（画面右侧 x=320..360）
+        make_solid_layer("arm_upper_l", &["身体"], 320, 205, 40, 100, [150, 160, 210, 255]),
+        make_solid_layer("arm_forearm_l", &["身体"], 322, 295, 36, 110, [252, 224, 212, 255]),
+        // 角色右臂（画面左侧 x=152..192）
+        make_solid_layer("arm_upper_r", &["身体"], 152, 205, 40, 100, [150, 160, 210, 255]),
+        make_solid_layer("arm_forearm_r", &["身体"], 154, 295, 36, 110, [252, 224, 212, 255]),
+    ];
+    let rig = auto_rig_from_layers(&layers, 512, 640, &AutoRigOptions::default(), None).unwrap();
+    assert!(rig.validate().is_ok());
+
+    // 校验四肢 Deformer 节点与拓扑排序
+    let mut def_order: HashMap<&str, usize> = HashMap::new();
+    for (idx, d) in rig.deformers.iter().enumerate() {
+        if let Some(pid) = &d.parent_id {
+            let p_idx = *def_order.get(pid.as_str()).expect("parent before child");
+            assert!(p_idx < idx);
+        }
+        def_order.insert(d.id.as_str(), idx);
+    }
+    assert!(def_order.contains_key("deformer_arm_l_shoulder"));
+    assert!(def_order.contains_key("deformer_arm_l_elbow"));
+    assert!(def_order.contains_key("deformer_arm_r_shoulder"));
+    assert!(def_order.contains_key("deformer_arm_r_elbow"));
+
+    let tip_pos = |frame: &studio_rig::eval::EvaluatedFrame, name: &str| -> Point2 {
+        let m = frame.meshes.iter().find(|m| m.name == name).unwrap();
+        let n = m.positions.len() as f32;
+        [
+            m.positions.iter().map(|p| p[0]).sum::<f32>() / n,
+            m.positions.iter().map(|p| p[1]).sum::<f32>() / n,
+        ]
+    };
+    let span_dist = |frame: &studio_rig::eval::EvaluatedFrame, name: &str| -> f32 {
+        let m = frame.meshes.iter().find(|m| m.name == name).unwrap();
+        let a = m.positions[0];
+        let b = *m.positions.last().unwrap();
+        (b[0] - a[0]).hypot(b[1] - a[1])
+    };
+
+    let mut rt = RigRuntime::from_document(&rig);
+    let rest = rt.evaluate(&rig, vec![]);
+    let rest_l_fore = tip_pos(&rest, "arm_forearm_l");
+    let rest_r_fore = tip_pos(&rest, "arm_forearm_r");
+    let rest_l_upper_d = span_dist(&rest, "arm_upper_l");
+    let rest_l_fore_d = span_dist(&rest, "arm_forearm_l");
+
+    // 1. ParamArmLShoulder = +90°：角色左臂（画面右侧）向外上方抬起 -> x 显著增大、y 显著减小
+    rt.set_param(&rig, PARAM_ARM_L_SHOULDER, 90.0);
+    let f_raise_l = rt.evaluate(&rig, vec![]);
+    let raised_l = tip_pos(&f_raise_l, "arm_forearm_l");
+    assert!(
+        raised_l[0] > rest_l_fore[0] + 80.0 && raised_l[1] < rest_l_fore[1] - 80.0,
+        "ParamArmLShoulder=+90 must raise left arm outward-upward (+x, -y): rest={rest_l_fore:?}, raised={raised_l:?}"
+    );
+    // 刚性旋转长度严格保持
+    assert!((span_dist(&f_raise_l, "arm_upper_l") - rest_l_upper_d).abs() < 1e-3);
+    assert!((span_dist(&f_raise_l, "arm_forearm_l") - rest_l_fore_d).abs() < 1e-3);
+
+    // 2. ParamArmRShoulder = +90°：角色右臂（画面左侧）向外上方抬起 -> x 显著减小、y 显著减小
+    rt.set_param(&rig, PARAM_ARM_L_SHOULDER, 0.0);
+    rt.set_param(&rig, PARAM_ARM_R_SHOULDER, 90.0);
+    let f_raise_r = rt.evaluate(&rig, vec![]);
+    let raised_r = tip_pos(&f_raise_r, "arm_forearm_r");
+    assert!(
+        raised_r[0] < rest_r_fore[0] - 80.0 && raised_r[1] < rest_r_fore[1] - 80.0,
+        "ParamArmRShoulder=+90 must raise right arm outward-upward (-x, -y): rest={rest_r_fore:?}, raised={raised_r:?}"
+    );
+
+    // 3. ParamArmLElbow = +90°（肩=0）：左前臂朝身体内侧（画面左，-x）收拢，左上臂保持原地不动
+    rt.set_param(&rig, PARAM_ARM_R_SHOULDER, 0.0);
+    rt.set_param(&rig, PARAM_ARM_L_ELBOW, 90.0);
+    let f_bend_l = rt.evaluate(&rig, vec![]);
+    let bent_l_fore = tip_pos(&f_bend_l, "arm_forearm_l");
+    let bent_l_upper = tip_pos(&f_bend_l, "arm_upper_l");
+    let rest_l_upper = tip_pos(&rest, "arm_upper_l");
+    assert!(
+        bent_l_fore[0] < rest_l_fore[0] - 35.0,
+        "ParamArmLElbow=+90 must curl left forearm inward (-x): rest={rest_l_fore:?}, bent={bent_l_fore:?}"
+    );
+    assert!(
+        (bent_l_upper[0] - rest_l_upper[0]).abs() < 1e-3
+            && (bent_l_upper[1] - rest_l_upper[1]).abs() < 1e-3,
+        "elbow rotation must not move upper arm"
+    );
+
+    // 4. ParamArmRElbow = +90°（肩=0）：右前臂朝身体内侧（画面右，+x）收拢
+    rt.set_param(&rig, PARAM_ARM_L_ELBOW, 0.0);
+    rt.set_param(&rig, PARAM_ARM_R_ELBOW, 90.0);
+    let f_bend_r = rt.evaluate(&rig, vec![]);
+    let bent_r_fore = tip_pos(&f_bend_r, "arm_forearm_r");
+    assert!(
+        bent_r_fore[0] > rest_r_fore[0] + 35.0,
+        "ParamArmRElbow=+90 must curl right forearm inward (+x): rest={rest_r_fore:?}, bent={bent_r_fore:?}"
+    );
+}
+
+#[test]
+fn test_v2_body_pos_scale_root_deformer() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(rig.deformers[0].id, "deformer_body_pos_scale");
+    assert_eq!(rig.deformers[0].depth, 0);
+    assert!(rig.deformers[0].parent_id.is_none());
+
+    let face_bbox = |frame: &studio_rig::eval::EvaluatedFrame| -> (f32, f32, f32, f32) {
+        let m = frame.meshes.iter().find(|m| m.name == "脸").unwrap();
+        let min_x = m.positions.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let max_x = m.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        let min_y = m.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let max_y = m.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+        (min_x, min_y, max_x, max_y)
+    };
+
+    let mut rt = RigRuntime::from_document(&rig);
+    let rest = face_bbox(&rt.evaluate(&rig, vec![]));
+
+    // 向上轻跳 + 右移
+    rt.set_param(&rig, PARAM_BODY_POS_X, 1.0);
+    rt.set_param(&rig, PARAM_BODY_POS_Y, 1.0);
+    let jumped = face_bbox(&rt.evaluate(&rig, vec![]));
+    assert!(jumped.0 - rest.0 > 50.0, "BodyPosX=+1 should shift right");
+    assert!(rest.1 - jumped.1 > 45.0, "BodyPosY=+1 should hop upward (-y)");
+
+    // 整体缩放 1.15x
+    rt.set_param(&rig, PARAM_BODY_POS_X, 0.0);
+    rt.set_param(&rig, PARAM_BODY_POS_Y, 0.0);
+    rt.set_param(&rig, PARAM_BODY_SCALE, 1.15);
+    let scaled = face_bbox(&rt.evaluate(&rig, vec![]));
+    let rest_w = rest.2 - rest.0;
+    let scaled_w = scaled.2 - scaled.0;
+    assert!(
+        ((scaled_w / rest_w) - 1.15).abs() < 0.02,
+        "BodyScale=1.15 should scale width ~1.15x, got {}",
+        scaled_w / rest_w
+    );
+}
+
+#[test]
+fn test_v2_skirt_warp_pinned_waist_and_secondary_physics() {
+    let (mut demo_doc, _) = generate_demo_character_psd().unwrap();
+    demo_doc.layers.push(make_solid_layer(
+        "skirt_hem",
+        &["身体"],
+        160,
+        460,
+        192,
+        150,
+        [52, 58, 96, 255],
+    ));
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(rig.validate().is_ok());
+    assert!(rig.deformers.iter().any(|d| d.id == "deformer_skirt_sway"));
+    assert_eq!(rig.physics_groups.len(), 5);
+    assert_eq!(rig.physics_groups[4].id, "phys_skirt");
+
+    // 1. 验证腰线钉死不动、下摆随 ParamSkirtSway 大幅弧形摆动
+    let mut rt = RigRuntime::from_document(&rig);
+    let f_rest = rt.evaluate(&rig, vec![]);
+    rt.set_param(&rig, PARAM_SKIRT_SWAY, 1.0);
+    let f_sway = rt.evaluate(&rig, vec![]);
+
+    let m_rest = f_rest.meshes.iter().find(|m| m.name == "skirt_hem").unwrap();
+    let m_sway = f_sway.meshes.iter().find(|m| m.name == "skirt_hem").unwrap();
+    let min_y = m_rest.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_y = m_rest.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+
+    let mut top_dx_max = 0.0f32;
+    let mut bot_dx_max = 0.0f32;
+    for (a, b) in m_rest.positions.iter().zip(m_sway.positions.iter()) {
+        let dx = (b[0] - a[0]).abs();
+        if a[1] <= min_y + 6.0 {
+            top_dx_max = top_dx_max.max(dx);
+        }
+        if a[1] >= max_y - 10.0 {
+            bot_dx_max = bot_dx_max.max(dx);
+        }
+    }
+    assert!(
+        top_dx_max < 2.0,
+        "skirt waist top must stay pinned, got max dx={top_dx_max}"
+    );
+    assert!(
+        bot_dx_max > 22.0,
+        "skirt hem bottom must sway substantially, got max dx={bot_dx_max}"
+    );
+
+    // 2. 验证物理摆锤在 BodyAngleX + BodyPosX 驱动下输出显著 ParamSkirtSway
+    let mut params = rig.default_param_map();
+    let mut solver = PhysicsSolver::from_document(&rig);
+    solver.stabilize(&rig, &mut params);
+    let mut peak_skirt = 0.0f32;
+    let dt = 1.0 / 60.0;
+    for step in 0..90 {
+        let t = step as f32 * dt;
+        params.insert(PARAM_BODY_ANGLE_X.into(), (t * 5.0).sin() * 14.0);
+        params.insert(PARAM_BODY_POS_X.into(), (t * 5.0).sin() * 0.45);
+        solver.step(&rig, &mut params, dt);
+        peak_skirt = peak_skirt.max(params.get(PARAM_SKIRT_SWAY).copied().unwrap_or(0.0).abs());
+    }
+    assert!(
+        peak_skirt > 0.15,
+        "expected strong secondary physics ParamSkirtSway, got {peak_skirt}"
+    );
+}
+
+#[test]
+fn test_v2_wide_angle_40deg_head_turn_no_face_collapse() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    let mut rt = RigRuntime::from_document(&rig);
+    let f0 = rt.evaluate(&rig, vec![]);
+    rt.set_param(&rig, PARAM_ANGLE_X, 30.0);
+    let f30 = rt.evaluate(&rig, vec![]);
+    rt.set_param(&rig, PARAM_ANGLE_X, 40.0);
+    let f40 = rt.evaluate(&rig, vec![]);
+    rt.set_param(&rig, PARAM_ANGLE_X, -40.0);
+    let fn40 = rt.evaluate(&rig, vec![]);
+
+    let avg_x = |frame: &studio_rig::eval::EvaluatedFrame, name: &str| -> f32 {
+        let m = frame.meshes.iter().find(|m| m.name == name).unwrap();
+        m.positions.iter().map(|p| p[0]).sum::<f32>() / m.positions.len() as f32
+    };
+    let span_x = |frame: &studio_rig::eval::EvaluatedFrame, name: &str| -> f32 {
+        let m = frame.meshes.iter().find(|m| m.name == name).unwrap();
+        let lo = m.positions.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let hi = m.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        hi - lo
+    };
+
+    let face_dx30 = avg_x(&f30, "脸") - avg_x(&f0, "脸");
+    let face_dx40 = avg_x(&f40, "脸") - avg_x(&f0, "脸");
+    let eyes_dx40 = avg_x(&f40, "眼白") - avg_x(&f0, "眼白");
+    let back_dx40 = avg_x(&f40, "后发") - avg_x(&f0, "后发");
+    assert!(face_dx40 > face_dx30, "40° turn should extend smoothly past 30°");
+    assert!(eyes_dx40 > face_dx40, "eyes should maintain 3D forward parallax at +40°");
+    assert!(back_dx40 < eyes_dx40 * 0.5, "back hair must counter-parallax at +40°");
+
+    // 眼宽保护：±40° 下双眼宽度比例保留 >= 80%，绝不塌脸折叠
+    let eye_w0 = span_x(&f0, "眼白");
+    let eye_w40 = span_x(&f40, "眼白");
+    let eye_wn40 = span_x(&fn40, "眼白");
+    assert!(
+        eye_w40 / eye_w0 > 0.80 && eye_wn40 / eye_w0 > 0.80,
+        "eye span should stay plump without collapse at ±40°: ratio +40={}, -40={}",
+        eye_w40 / eye_w0,
+        eye_wn40 / eye_w0
+    );
+
+    // 广角极限姿态软光栅无报错
+    let rgba = render_frame_rgba(&rig, &f40, 192, 240).expect("render +40deg wide turn");
+    assert!(rgba.chunks_exact(4).filter(|p| p[3] > 20).count() > 5000);
+}
+
+#[test]
+fn test_v2_micro_expressions_crescent_pupil_brow_blush_pucker() {
+    let layers = vec![
+        make_solid_layer("脸", &["头部"], 156, 80, 200, 220, [252, 224, 212, 255]),
+        make_solid_layer("cheek_blush", &["头部"], 180, 210, 152, 30, [246, 128, 148, 180]),
+        make_solid_layer("左眼白", &["头部", "眼睛"], 284, 160, 44, 34, [255, 255, 255, 255]),
+        make_solid_layer("左瞳孔", &["头部", "眼睛"], 294, 165, 24, 24, [110, 80, 180, 255]),
+        make_solid_layer("左睫毛", &["头部", "眼睛"], 282, 158, 48, 14, [45, 38, 60, 255]),
+        make_solid_layer("左眉毛", &["头部", "眉毛"], 280, 134, 52, 10, [80, 70, 100, 255]),
+        make_solid_layer("口腔", &["头部", "嘴部"], 236, 248, 40, 18, [180, 72, 92, 255]),
+    ];
+    let rig = auto_rig_from_layers(&layers, 512, 512, &AutoRigOptions::default(), None).unwrap();
+    let mut rt = RigRuntime::from_document(&rig);
+    let f_rest = rt.evaluate(&rig, vec![]);
+
+    // 1. 弯月笑眼 + 饱满 2.4px 闭眼残厚
+    rt.set_param(&rig, PARAM_EYE_L_OPEN, 0.0);
+    let f_closed = rt.evaluate(&rig, vec![]);
+    let lash_closed = f_closed.meshes.iter().find(|m| m.name == "左睫毛").unwrap();
+    let closed_min_y = lash_closed.positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let closed_max_y = lash_closed.positions.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        closed_max_y - closed_min_y >= 2.2,
+        "closed eyelash must maintain >= 2.2px residual thickness, got {}",
+        closed_max_y - closed_min_y
+    );
+
+    rt.set_param(&rig, PARAM_EYE_L_SMILE, 1.0);
+    let f_smile = rt.evaluate(&rig, vec![]);
+    let lash_smile = f_smile.meshes.iter().find(|m| m.name == "左睫毛").unwrap();
+    let avg_y_closed =
+        lash_closed.positions.iter().map(|p| p[1]).sum::<f32>() / lash_closed.positions.len() as f32;
+    let avg_y_smile =
+        lash_smile.positions.iter().map(|p| p[1]).sum::<f32>() / lash_smile.positions.len() as f32;
+    assert!(
+        avg_y_smile < avg_y_closed - 2.5,
+        "ParamEyeLSmile=1.0 should arch eyelid upward into a crescent (closed={avg_y_closed}, smile={avg_y_smile})"
+    );
+
+    // 2. 瞳孔等比缩放 (0.86x ~ 1.16x)
+    let span_x = |frame: &studio_rig::eval::EvaluatedFrame, name: &str| -> f32 {
+        let m = frame.meshes.iter().find(|m| m.name == name).unwrap();
+        let lo = m.positions.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+        let hi = m.positions.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+        hi - lo
+    };
+    let iris_w0 = span_x(&f_rest, "左瞳孔");
+    rt.set_param(&rig, PARAM_EYE_PUPIL_SCALE, 1.0);
+    let iris_w_big = span_x(&rt.evaluate(&rig, vec![]), "左瞳孔");
+    rt.set_param(&rig, PARAM_EYE_PUPIL_SCALE, -1.0);
+    let iris_w_small = span_x(&rt.evaluate(&rig, vec![]), "左瞳孔");
+    assert!(
+        ((iris_w_big / iris_w0) - 1.16).abs() < 0.03,
+        "pupil scale +1.0 expected ~1.16x, got {}",
+        iris_w_big / iris_w0
+    );
+    assert!(
+        ((iris_w_small / iris_w0) - 0.86).abs() < 0.03,
+        "pupil scale -1.0 expected ~0.86x, got {}",
+        iris_w_small / iris_w0
+    );
+
+    // 3. 眉角旋转（+1.0 眉尾上扬 -y，-1.0 眉尾下垂 +y；在静息帧锁定最外侧眉尾顶点组避免旋转切角误选）
+    let brow_rest_mesh = f_rest.meshes.iter().find(|m| m.name == "左眉毛").unwrap();
+    let brow_max_x = brow_rest_mesh
+        .positions
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let brow_min_x = brow_rest_mesh
+        .positions
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::INFINITY, f32::min);
+    let outer_x_cut = brow_min_x + (brow_max_x - brow_min_x) * 0.78;
+    let outer_indices: Vec<usize> = brow_rest_mesh
+        .positions
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[0] >= outer_x_cut)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!outer_indices.is_empty());
+    let brow_outer_y = |frame: &studio_rig::eval::EvaluatedFrame| -> f32 {
+        let m = frame.meshes.iter().find(|m| m.name == "左眉毛").unwrap();
+        let sum: f32 = outer_indices.iter().map(|&i| m.positions[i][1]).sum();
+        sum / outer_indices.len() as f32
+    };
+    let y0 = brow_outer_y(&f_rest);
+    rt.set_param(&rig, PARAM_BROW_L_ANGLE, 1.0);
+    let y_up = brow_outer_y(&rt.evaluate(&rig, vec![]));
+    rt.set_param(&rig, PARAM_BROW_L_ANGLE, -1.0);
+    let y_down = brow_outer_y(&rt.evaluate(&rig, vec![]));
+    assert!(y_up < y0 - 4.0, "BrowLAngle=+1 must lift outer brow tail ({y_up} < {y0})");
+    assert!(y_down > y0 + 4.0, "BrowLAngle=-1 must droop outer brow tail ({y_down} > {y0})");
+
+    // 4. 动态腮红不透明度 (0.0 -> 0.18, 1.0 -> 1.0)
+    let blush_op_0 = f_rest.meshes.iter().find(|m| m.name == "cheek_blush").unwrap().opacity;
+    rt.set_param(&rig, PARAM_CHEEK_BLUSH, 1.0);
+    let blush_op_1 = rt
+        .evaluate(&rig, vec![])
+        .meshes
+        .iter()
+        .find(|m| m.name == "cheek_blush")
+        .unwrap()
+        .opacity;
+    assert!((blush_op_0 - 0.18).abs() < 0.02, "default blush opacity should be ~0.18, got {blush_op_0}");
+    assert!((blush_op_1 - 1.0).abs() < 0.02, "max blush opacity should be ~1.0, got {blush_op_1}");
+
+    // 5. 嘟嘴变形：水平收敛
+    let mouth_w0 = span_x(&f_rest, "口腔");
+    rt.set_param(&rig, PARAM_MOUTH_PUCKER, 1.0);
+    let mouth_w_puck = span_x(&rt.evaluate(&rig, vec![]), "口腔");
+    assert!(
+        mouth_w_puck < mouth_w0 * 0.78,
+        "ParamMouthPucker=+1 should narrow mouth width (rest={mouth_w0}, pucker={mouth_w_puck})"
+    );
+}
+
+#[test]
+fn test_v2_ten_default_expressions_catalog_and_apply() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(rig.expressions.len(), 10);
+    let expected_ids = [
+        "expr_smile",
+        "expr_happy_crescent",
+        "expr_wink",
+        "expr_shy",
+        "expr_surprised",
+        "expr_pout",
+        "expr_sad",
+        "expr_focus",
+        "expr_sleepy",
+        "expr_starry",
+    ];
+    for id in expected_ids {
+        let expr = rig
+            .expressions
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap_or_else(|| panic!("missing default expression {id}"));
+        assert!(!expr.params.is_empty());
+        for ep in &expr.params {
+            assert!(
+                rig.parameter_def(&ep.param_id).is_some(),
+                "expression {id} references unknown param {}",
+                ep.param_id
+            );
+        }
+        let mut rt = RigRuntime::from_document(&rig);
+        rt.apply_expression(&rig, expr, 1.0);
+        assert!(rt.evaluate(&rig, vec![]).meshes.len() == rig.meshes.len());
+    }
+}
+
+#[test]
+fn test_v2_motion_catalog_10_clips_and_easing_modes() {
+    let clips = builtin_motion_clips();
+    assert_eq!(clips.len(), 10);
+
+    let expected = [
+        ("free_idle", true),
+        ("wave_hello", false),
+        ("think_chin", false),
+        ("happy_cheer", false),
+        ("wink_playful", false),
+        ("shy_fidget", false),
+        ("surprised_recoil", false),
+        ("bow_greet", false),
+        ("butterfly_twirl", false),
+        ("sleepy_yawn", false),
+    ];
+    for (id, expect_loop) in expected {
+        let clip = find_builtin_motion(id)
+            .unwrap_or_else(|| panic!("missing builtin motion clip {id}"));
+        assert_eq!(clip.looping, expect_loop);
+        assert!(clip.duration_sec > 1.5);
+        assert!(clip.tracks.len() >= 8, "clip {id} should coordinate rich multi-track motion");
+    }
+
+    // 验证 5 种 EasingMode 端点精确与 Spring 过冲特性
+    for mode in [
+        EasingMode::Linear,
+        EasingMode::EaseInOut,
+        EasingMode::EaseOutCubic,
+        EasingMode::EaseInCubic,
+        EasingMode::Spring,
+    ] {
+        assert!((mode.apply(0.0) - 0.0).abs() < 1e-5, "{mode:?}(0) != 0");
+        assert!((mode.apply(1.0) - 1.0).abs() < 1e-5, "{mode:?}(1) != 1");
+    }
+    let spring_peak = (1..100)
+        .map(|i| EasingMode::Spring.apply(i as f32 / 100.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        spring_peak > 1.02,
+        "Spring easing should exhibit subtle overshoot > 1.02, got {spring_peak}"
+    );
+}
+
+#[test]
+fn test_v2_motion_player_crossfade_zero_jump_and_release_control() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    let mut params = rig.default_param_map();
+    params.insert(PARAM_ARM_L_SHOULDER.into(), 45.0);
+    params.insert(PARAM_ANGLE_X.into(), 22.0);
+
+    let mut player = MotionPlayer::new();
+    let wave = find_builtin_motion("wave_hello").unwrap();
+    player.play(wave, 0.30);
+    assert!(player.is_playing());
+    assert_eq!(player.active_clip_id(), Some("wave_hello"));
+
+    // Cross-Fade 首帧微步进：参数必须从 45° / 22° 平滑过渡，绝不跳变到 0°
+    assert!(player.update(&rig, &mut params, 1.0 / 60.0));
+    let sh_step1 = params[PARAM_ARM_L_SHOULDER];
+    let ax_step1 = params[PARAM_ANGLE_X];
+    assert!(
+        (sh_step1 - 45.0).abs() < 5.0 && (ax_step1 - 22.0).abs() < 3.0,
+        "Cross-Fade must prevent initial jump: sh={sh_step1}, ax={ax_step1}"
+    );
+
+    // 推至挥手高潮 (~0.6s)，验证肩部高抬接近 95°~110°
+    for _ in 0..36 {
+        player.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    assert!(
+        params[PARAM_ARM_L_SHOULDER] > 85.0,
+        "wave_hello should raise left shoulder high, got {}",
+        params[PARAM_ARM_L_SHOULDER]
+    );
+
+    // 动作中途平滑切换至 wink_playful，再次验证零跳变且能完整执行至自动结束交还控制权
+    let before_switch_sh = params[PARAM_ARM_L_SHOULDER];
+    player.play(find_builtin_motion("wink_playful").unwrap(), 0.25);
+    player.update(&rig, &mut params, 1.0 / 60.0);
+    assert!(
+        (params[PARAM_ARM_L_SHOULDER] - before_switch_sh).abs() < 6.0,
+        "mid-clip Cross-Fade switch must not jump"
+    );
+
+    let mut saw_wink = false;
+    let mut still_active = true;
+    for _ in 0..240 {
+        still_active = player.update(&rig, &mut params, 1.0 / 60.0);
+        if params[PARAM_EYE_L_OPEN] < 0.05 && params[PARAM_ANGLE_Z] > 12.0 {
+            saw_wink = true;
+        }
+        if !still_active {
+            break;
+        }
+    }
+    assert!(saw_wink, "wink_playful should close left eye and tilt head");
+    assert!(!still_active && !player.is_playing(), "one-shot clip must stop automatically");
+
+    // 结束后用户手动改写参数，继续调用 update 不得锁死或覆写手动滑块
+    params.insert(PARAM_ARM_L_SHOULDER.into(), 72.0);
+    for _ in 0..10 {
+        assert!(!player.update(&rig, &mut params, 1.0 / 60.0));
+    }
+    assert!((params[PARAM_ARM_L_SHOULDER] - 72.0).abs() < 1e-5);
+
+    // 测试 stop(fade_out) 平滑淡出
+    player.play(find_builtin_motion("free_idle").unwrap(), 0.1);
+    for _ in 0..20 {
+        player.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    player.stop(0.20);
+    for _ in 0..20 {
+        player.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    assert!(!player.is_playing(), "stop(fade_out) must finish cleanly");
+}
+
+#[test]
+fn test_v2_behavior_multivowel_zcr_lip_sync_and_release() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    let mut params = rig.default_param_map();
+    params.insert(PARAM_MOUTH_FORM.into(), 0.32);
+    params.insert(PARAM_MOUTH_PUCKER.into(), 0.0);
+
+    let mut cfg = rig.behavior.clone();
+    cfg.gaze_follow_enabled = false;
+    let mut behavior = BehaviorEngine::new(cfg, 77);
+
+    // 1. 低过零率圆润音 (O/U 感) -> 温和推动 ParamMouthPucker (0.0..=0.55)
+    let low_zcr_pcm: Vec<f32> = (0..512).map(|i| (i as f32 * 0.055).sin() * 0.30).collect();
+    let lvl_low = behavior.drive_lip_sync_from_pcm_f32(&low_zcr_pcm);
+    assert!(lvl_low > 0.6);
+    for _ in 0..30 {
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    let pucker_low = params[PARAM_MOUTH_PUCKER];
+    assert!(
+        (0.20..=0.56).contains(&pucker_low),
+        "low-ZCR rounded vowel should drive ParamMouthPucker in [0.20..=0.55], got {pucker_low}"
+    );
+
+    // 2. 高过零率亮音 (E/I 感) -> 温和推动 ParamMouthForm 横展 (0.25..=0.75) 并回落 pucker
+    let high_zcr_pcm: Vec<f32> = (0..512).map(|i| (i as f32 * 0.88).sin() * 0.30).collect();
+    let lvl_high = behavior.drive_lip_sync_from_pcm_f32(&high_zcr_pcm);
+    assert!(lvl_high > 0.6);
+    for _ in 0..35 {
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    let form_high = params[PARAM_MOUTH_FORM];
+    let pucker_high = params[PARAM_MOUTH_PUCKER];
+    assert!(
+        (0.50..=0.76).contains(&form_high),
+        "high-ZCR bright vowel should widen ParamMouthForm in [0.50..=0.75], got {form_high}"
+    );
+    assert!(
+        pucker_high < pucker_low * 0.45,
+        "high-ZCR bright vowel should release pucker (low={pucker_low}, high={pucker_high})"
+    );
+
+    // 3. 静音归零释放：恢复说话前的 ParamMouthForm / ParamMouthPucker 并交还手动控制权
+    behavior.drive_lip_sync_from_pcm_f32(&vec![0.0f32; 512]);
+    for _ in 0..120 {
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    assert!(!behavior.is_lip_sync_active());
+    assert!((params[PARAM_MOUTH_FORM] - 0.32).abs() < 0.02);
+    assert!(params[PARAM_MOUTH_PUCKER].abs() < 0.02);
+
+    // 手动调节后继续 update 绝不覆写
+    params.insert(PARAM_MOUTH_PUCKER.into(), 0.77);
+    params.insert(PARAM_MOUTH_FORM.into(), -0.44);
+    for _ in 0..20 {
+        behavior.update(&rig, &mut params, 1.0 / 60.0);
+    }
+    assert!((params[PARAM_MOUTH_PUCKER] - 0.77).abs() < 1e-5);
+    assert!((params[PARAM_MOUTH_FORM] - (-0.44)).abs() < 1e-5);
+}
+
+#[test]
+fn test_v2_decompose_apose_arms_skirt_and_cheek_blush() {
+    // 合成一张 384x640 的清晰 A-Pose 全身二次元角色图：
+    // - 头部 + 清晰双眼与微笑嘴（顶部 y=24..148，head_h ≈ 124）
+    // - 躯干 + 明显与腰侧分离出透明腋下空隙的左右外展 A-Pose 长臂
+    // - 总前景高度 ≈ 590px (> head_h * 2.4)，具备独立裙摆区
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rest = RigRuntime::from_document(&demo_rig).evaluate(&demo_rig, vec![]);
+    let demo_rgba = render_frame_rgba(&demo_rig, &rest, 512, 640).unwrap();
+    let demo_img = image::RgbaImage::from_raw(512, 640, demo_rgba).unwrap();
+
+    // 截取清晰头部+颈部并缩放到全身图的头肩比例（150x145）
+    let head_crop = image::imageops::crop_imm(&demo_img, 106, 20, 300, 365).to_image();
+    let head_small =
+        image::imageops::resize(&head_crop, 130, 158, image::imageops::FilterType::Lanczos3);
+
+    let mut canvas = image::RgbaImage::from_pixel(384, 640, image::Rgba([0, 0, 0, 0]));
+    let cx = 192i32;
+
+    // 1. 躯干上衣（y=170..355，宽约 76px）与饱满长裙摆（y=355..612，下摆渐宽）
+    for y in 170..612i32 {
+        let half_w = if y < 355 {
+            // 上衣在胸肩处略宽、腰处收窄
+            let t = (y - 170) as f32 / 185.0;
+            (40.0 - 8.0 * t).round() as i32
+        } else {
+            // 长裙摆从腰部柔和展开
+            let t = (y - 355) as f32 / 257.0;
+            (36.0 + 48.0 * t).round() as i32
+        };
+        let col = if y < 355 {
+            image::Rgba([148, 128, 166, 255])
+        } else {
+            image::Rgba([38, 40, 56, 255])
+        };
+        for x in (cx - half_w)..=(cx + half_w) {
+            canvas.put_pixel(x as u32, y as u32, col);
+        }
+    }
+
+    // 2. A-Pose 左右外展长臂（肩部平滑连接躯干，y>=205 起斜向外展形成清晰透明腋下空隙！）
+    for side in [-1.0f32, 1.0f32] {
+        for y in 176..395i32 {
+            let t = (y - 176) as f32 / 219.0;
+            // 从肩峰 x = cx ± 38 斜向下外展至 x = cx ± 118
+            let arm_cx = cx as f32 + side * (38.0 + 80.0 * t);
+            let arm_hw = if y < 290 { 13.0 } else { 10.5 };
+            let col = if y < 265 {
+                image::Rgba([154, 134, 172, 255]) // 紫灰灯笼袖上臂（与真实月蝶正装一致）
+            } else {
+                image::Rgba([250, 222, 208, 255]) // 前臂与手肤色
+            };
+            let x0 = (arm_cx - arm_hw).floor().max(0.0) as i32;
+            let x1 = (arm_cx + arm_hw).ceil().min(383.0) as i32;
+            for x in x0..=x1 {
+                canvas.put_pixel(x as u32, y as u32, col);
+            }
+        }
+    }
+
+    // 3. 叠放清晰的二次元头部+颈部（覆盖在肩顶之上）
+    image::imageops::overlay(&mut canvas, &head_small, (cx - 65) as i64, 24);
+
+    let apose_png = encode_test_png(&canvas);
+    let out = decompose_image_with_inpaint(
+        &apose_png,
+        &CloudInpaintSet::default(),
+        &DecomposeOptions {
+            project_name: "APose Fullbody V2".into(),
+            mode: DecomposeMode::LocalFast,
+            target_max_dim: 640,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("decompose A-Pose fullbody character");
+
+    assert!(out.rig_doc.validate().is_ok());
+
+    let names: Vec<&str> = out.psd_doc.layers.iter().map(|l| l.name.as_str()).collect();
+    for required in [
+        "arm_upper_l",
+        "arm_forearm_l",
+        "arm_upper_r",
+        "arm_forearm_r",
+        "skirt_hem",
+        "cheek_blush",
+    ] {
+        assert!(
+            names.contains(&required),
+            "expected A-Pose decomposition to emit '{required}', got layers: {names:?}"
+        );
+    }
+
+    // 所有拆出图层 100% 语义命中（零 Unknown）
+    let sem_matches = classify_layers(&out.psd_doc.layers, out.psd_doc.width, &[]);
+    for (layer, m) in out.psd_doc.layers.iter().zip(sem_matches.iter()) {
+        assert!(
+            m.part.is_known(),
+            "decomposed v2 layer '{}' classified as Unknown",
+            layer.name
+        );
+    }
+
+    // 自动挂载四肢肩肘链、裙摆物理与腮红 opacity_grid
+    assert!(out.rig_doc.deformers.iter().any(|d| d.id == "deformer_arm_l_shoulder"));
+    assert!(out.rig_doc.deformers.iter().any(|d| d.id == "deformer_arm_l_elbow"));
+    assert!(out.rig_doc.deformers.iter().any(|d| d.id == "deformer_arm_r_shoulder"));
+    assert!(out.rig_doc.deformers.iter().any(|d| d.id == "deformer_arm_r_elbow"));
+    assert!(out.rig_doc.deformers.iter().any(|d| d.id == "deformer_skirt_sway"));
+    assert!(out.rig_doc.physics_groups.iter().any(|g| g.id == "phys_skirt"));
+
+    // 大角度抬手 + 腮红满红 + 裙摆飘动端到端渲染无异常
+    let mut rt = RigRuntime::from_document(&out.rig_doc);
+    rt.set_param(&out.rig_doc, PARAM_ARM_L_SHOULDER, 100.0);
+    rt.set_param(&out.rig_doc, PARAM_ARM_L_ELBOW, -40.0);
+    rt.set_param(&out.rig_doc, PARAM_SKIRT_SWAY, 0.8);
+    rt.set_param(&out.rig_doc, PARAM_CHEEK_BLUSH, 1.0);
+    let eval = rt.evaluate(&out.rig_doc, vec![]);
+    let rendered = render_frame_rgba(&out.rig_doc, &eval, 192, 320).expect("render posed A-Pose");
+    assert!(rendered.chunks_exact(4).filter(|p| p[3] > 20).count() > 6000);
+}
+
+#[test]
+fn test_v2_decompose_tight_arms_conservative_no_false_cut() {
+    // 紧贴身体的 Demo 角色：不得误切四肢，但应自动合成 cheek_blush 腮红层
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let demo_rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+    let rest = RigRuntime::from_document(&demo_rig).evaluate(&demo_rig, vec![]);
+    let png = render_frame_png(&demo_rig, &rest, 384, 480, None).unwrap();
+
+    let out = decompose_image_with_inpaint(
+        &png,
+        &CloudInpaintSet::default(),
+        &DecomposeOptions {
+            project_name: "Tight Arms Check".into(),
+            mode: DecomposeMode::LocalFast,
+            target_max_dim: 512,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    let names: Vec<&str> = out.psd_doc.layers.iter().map(|l| l.name.as_str()).collect();
+    assert!(
+        !names.contains(&"arm_upper_l") && !names.contains(&"arm_upper_r"),
+        "tight-arm portrait must not trigger false arm cuts, got: {names:?}"
+    );
+    assert!(
+        names.contains(&"cheek_blush"),
+        "decomposed portrait should include synthesized cheek_blush layer"
+    );
+}
+
+#[test]
+fn test_v2_render_motion_gif_and_reel_gif() {
+    let (demo_doc, _) = generate_demo_character_psd().unwrap();
+    let rig = auto_rig_from_layers(
+        &demo_doc.layers,
+        demo_doc.width,
+        demo_doc.height,
+        &AutoRigOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    // 1. 单动作 GIF 渲染与解码验证
+    let wave = find_builtin_motion("butterfly_twirl").unwrap();
+    let gif_bytes = render_motion_gif(&rig, &wave, 128, 160, 8).expect("render motion gif");
+    assert_eq!(&gif_bytes[0..6], b"GIF89a");
+    let frames = GifDecoder::new(Cursor::new(&gif_bytes))
+        .expect("decode motion GIF")
+        .into_frames()
+        .collect_frames()
+        .expect("collect motion GIF frames");
+    assert!(frames.len() >= 20, "expected >= 20 frames for 3.6s@8fps, got {}", frames.len());
+    assert_eq!(frames[0].buffer().dimensions(), (128, 160));
+    let diff = frames[0]
+        .buffer()
+        .as_raw()
+        .iter()
+        .zip(frames[frames.len() / 2].buffer().as_raw().iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(diff > 800, "motion GIF must exhibit visible animation, diff={diff}");
+
+    // 2. 多动作 Cross-Fade 串烧 GIF（且验证空列表安全报错）
+    assert!(render_motion_reel_gif(&rig, &[], 128, 160, 8).is_err());
+    let short_a = MotionClip {
+        id: "short_a".into(),
+        name: "A".into(),
+        description: String::new(),
+        duration_sec: 0.6,
+        looping: false,
+        category: "test".into(),
+        tracks: vec![MotionTrack::new(
+            PARAM_ANGLE_X,
+            vec![
+                MotionKeyframe::new(0.0, 0.0, EasingMode::Linear),
+                MotionKeyframe::new(0.6, 30.0, EasingMode::EaseInOut),
+            ],
+        )],
+    };
+    let short_b = MotionClip {
+        id: "short_b".into(),
+        name: "B".into(),
+        description: String::new(),
+        duration_sec: 0.6,
+        looping: false,
+        category: "test".into(),
+        tracks: vec![MotionTrack::new(
+            PARAM_ANGLE_X,
+            vec![
+                MotionKeyframe::new(0.0, -30.0, EasingMode::Linear),
+                MotionKeyframe::new(0.6, 0.0, EasingMode::EaseInOut),
+            ],
+        )],
+    };
+    let reel_bytes =
+        render_motion_reel_gif(&rig, &[short_a, short_b], 128, 160, 8).expect("render reel gif");
+    assert_eq!(&reel_bytes[0..6], b"GIF89a");
+    let reel_frames = GifDecoder::new(Cursor::new(&reel_bytes))
+        .expect("decode reel GIF")
+        .into_frames()
+        .collect_frames()
+        .expect("collect reel GIF frames");
+    assert!(reel_frames.len() >= 8, "expected >= 8 frames in reel GIF, got {}", reel_frames.len());
+}

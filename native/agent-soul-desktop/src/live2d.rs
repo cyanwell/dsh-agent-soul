@@ -1,6 +1,7 @@
 use crate::config::{discover_assets, resolve_code_dir, AssetManifest};
 use crate::galaxy::GalaxyDimension;
 use crate::models::{AvatarInfo, AvatarsListResponse};
+use crate::soulrig_stage::{SoulRigActiveSummary, SoulRigStageController};
 use crate::theme::{active_palette, active_theme, palette, ThemeId, ThemePalette};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
@@ -846,6 +847,13 @@ impl Live2DState {
     pub fn speak(&mut self, text: impl Into<String>, duration_sec: f32) {
         let dur = duration_sec.max(1.2);
         self.talk_until = self.talk_until.max(self.elapsed + dur.min(2.6));
+        self.speech_shown_at = self.elapsed;
+        self.speech = Some((text.into(), self.elapsed + dur));
+    }
+
+    /// 仅展示文字气泡而不推高 `talk_until`（用于真实 PCM 试声与停播提示，防止通道 A 反抢假张嘴）。
+    pub fn show_bubble_silent(&mut self, text: impl Into<String>, duration_secs: f32) {
+        let dur = duration_secs.max(1.2);
         self.speech_shown_at = self.elapsed;
         self.speech = Some((text.into(), self.elapsed + dur));
     }
@@ -1930,6 +1938,7 @@ fn load_texture_from_bytes(
 /// - 9 节点双世界差异化二级弹簧物理（长卷发垂坠/黑裙柔摆 vs 鲸尾二次谐波摇曳/顶部呆毛弹性回弹）
 /// - 真实生命感三件套：2.8–5.2s 随机 135ms 自然眨眼（含偶发连眨）+ 流式实时口型驱动 + 柔和光标视线跟随与空闲回正
 /// - HMM 线索递送互动：Theme A 飞出蓝紫晶蝶群 / Theme B 跃出晶莹小蓝鲸与气泡环 + 可点击线索轻语气泡
+#[allow(dead_code)]
 pub fn render_live2d_stage(
     ui: &mut Ui,
     state: &mut Live2DState,
@@ -1937,6 +1946,19 @@ pub fn render_live2d_stage(
     elapsed: f32,
     dt: f32,
     focused_dim: Option<GalaxyDimension>,
+) -> Option<Live2DAction> {
+    render_live2d_stage_with_soulrig(ui, state, bank, elapsed, dt, focused_dim, None)
+}
+
+/// 渲染双世界灵境原生 GPU 舞台（支持 Phase 3 纯 Rust 60fps SoulRig 骨骼活体无缝插入，缺失/无 GL 时 100% 回退 36 切片立绘）。
+pub fn render_live2d_stage_with_soulrig(
+    ui: &mut Ui,
+    state: &mut Live2DState,
+    bank: &mut Live2DTextureBank,
+    elapsed: f32,
+    dt: f32,
+    focused_dim: Option<GalaxyDimension>,
+    mut soulrig: Option<&mut SoulRigStageController>,
 ) -> Option<Live2DAction> {
     let cur_theme = active_theme();
     let tp = active_palette();
@@ -2100,12 +2122,41 @@ pub fn render_live2d_stage(
         }
     }
 
-    // 5. 36 切片解剖学网格形变立绘 + 300ms 动作/主题双通道光学交叉淡入 + 眨眼 + 流式口型
+    // 5. Phase 3 原生实时 SoulRig 60fps 骨骼活体（OpenGL PaintCallback）优先，无模型/切回立绘/无 GL 100% 优雅回退 36 切片 PNG
     let max_h = (rect.height() - 122.0).clamp(240.0, 740.0);
     let blend_ease = smoothstep(0.0, 1.0, state.action_blend);
     let transition_pop = 1.0 + 0.016 * (blend_ease * PI).sin() + 0.018 * (theme_ease * PI).sin();
 
-    let draw_rect = if let Some(tex) = bank.texture_for_action(state.action) {
+    let mut soulrig_painted_rect: Option<Rect> = None;
+    if let Some(sr) = soulrig.as_deref_mut() {
+        if sr.is_render_active() {
+            let r = sr.compute_stage_draw_rect(rect, stage_center, state);
+            // 角色贴身轮廓微光背衬（8 层椭圆柔辉，令 60fps 骨骼活体与双世界星盘无缝融合）
+            for k in (0..8).rev() {
+                let kt = k as f32 / 7.0;
+                let glow_r = r.width() * (0.34 + kt * 0.34);
+                let ga = ((1.0 - kt).powf(2.2) * 16.0) as u8;
+                painter.circle_filled(
+                    pos2(r.center().x, r.top() + r.height() * 0.42),
+                    glow_r,
+                    with_alpha(aura, ga),
+                );
+            }
+            if sr.paint_gl_stage(&painter, rect, r, state, step_dt) {
+                if state.show_hotspot_hints {
+                    draw_hotspot_guides(&painter, r, anim_t, Vec2::ZERO, cur_theme);
+                }
+                soulrig_painted_rect = Some(r);
+            }
+        } else if sr.is_voice_playing() {
+            // 切片立绘模式下点击「试声对口型」时同样推进 PCM 实时口型
+            sr.tick_voice_only(state, step_dt);
+        }
+    }
+
+    let draw_rect = if let Some(r) = soulrig_painted_rect {
+        r
+    } else if let Some(tex) = bank.texture_for_action(state.action) {
         let tex_size = tex.size_vec2();
         let aspect = (tex_size.x / tex_size.y.max(1.0)).clamp(0.42, 1.42);
         let h = max_h * transition_pop;
@@ -2307,7 +2358,20 @@ pub fn render_live2d_stage(
     draw_stage_particles(&painter, &state.particles);
 
     // 7. 左上角极简暗玻璃状态卡 + 角色台词气泡 + 可点击 HMM 线索轻语气泡
-    draw_stage_status_card(&painter, rect, state, bank, aura, focused_dim, anim_t);
+    let soulrig_summary = soulrig
+        .as_deref()
+        .filter(|sr| sr.is_render_active())
+        .and_then(SoulRigStageController::active_summary);
+    draw_stage_status_card(
+        &painter,
+        rect,
+        state,
+        bank,
+        soulrig_summary.as_ref(),
+        aura,
+        focused_dim,
+        anim_t,
+    );
     draw_speech_bubble(&painter, rect, draw_rect, state, aura);
 
     // 8. 交互控件区（全自绘高定暗玻璃胶囊，零默认按钮，全量丝滑悬停微光过渡）
@@ -2323,6 +2387,26 @@ pub fn render_live2d_stage(
         render_bottom_action_bar(ui, &painter, rect, stage_center.x, state, aura);
     if let Some(act) = bar_action {
         state.set_action(act);
+        if let Some(sr) = soulrig.as_deref_mut() {
+            sr.set_action(act);
+            match act {
+                Live2DAction::Happy => {
+                    let _ = sr.play_motion("happy_cheer");
+                }
+                Live2DAction::Butterfly => {
+                    let _ = sr.play_motion("butterfly_twirl");
+                }
+                Live2DAction::Think => {
+                    let _ = sr.play_motion("think_chin");
+                }
+                Live2DAction::Sleepy => {
+                    let _ = sr.play_motion("sleepy_yawn");
+                }
+                Live2DAction::Idle | Live2DAction::Focus | Live2DAction::Alert => {
+                    sr.stop_motion();
+                }
+            }
+        }
         if act == Live2DAction::Butterfly {
             if cur_theme == ThemeId::DeepSeekWhale {
                 state.spawn_whale_leap(stage_center, 4);
@@ -2342,19 +2426,56 @@ pub fn render_live2d_stage(
         ui_consumed_click = true;
     }
 
-    // 8b. 左下角「剧情连招」5 套多阶段编舞控制面板
-    let (choreo_clicked, choreo_action) =
-        render_choreography_dock(ui, &painter, rect, stage_center, state, anim_t);
+    // 8b. 底部三枚舞台扩展按钮几何统一规划（主窗右置避让六层 Dock；伴随态窄屏紧凑单行零折行）
+    let dock_layout = compute_stage_dock_button_layout(rect, state.focus_shift);
+
+    // 8b-1. 「剧情连招」5 套多阶段编舞控制面板
+    let (choreo_clicked, choreo_action) = render_choreography_dock(
+        ui,
+        &painter,
+        rect,
+        dock_layout.choreo_rect,
+        stage_center,
+        state,
+        anim_t,
+    );
     if choreo_clicked {
         ui_consumed_click = true;
     }
-    if choreo_action.is_some() {
-        triggered_action = choreo_action;
+    if let Some(act) = choreo_action {
+        if let Some(sr) = soulrig.as_deref_mut() {
+            sr.set_action(act);
+        }
+        triggered_action = Some(act);
     }
 
-    // 8b+. 左下角「剧情连招」旁「切换形象」暗玻璃按钮与半透明毛玻璃形象选择浮窗
-    if render_avatar_picker_dock(ui, &painter, rect, stage_center, state, anim_t) {
+    // 8b-2. 「切换形象」暗玻璃按钮与半透明毛玻璃形象选择浮窗（含 SoulRig 活体开关/模型切换/工坊同步）
+    if render_avatar_picker_dock(
+        ui,
+        &painter,
+        rect,
+        dock_layout.avatar_rect,
+        stage_center,
+        state,
+        soulrig.as_deref_mut(),
+        anim_t,
+    ) {
         ui_consumed_click = true;
+    }
+
+    // 8b-3. 「试声对口型」精致暗玻璃按钮（主窗位于右侧安全区，伴随态紧凑单行齐平）
+    if let Some(sr) = soulrig.as_deref_mut() {
+        if render_voice_test_dock(
+            ui,
+            &painter,
+            rect,
+            dock_layout.voice_rect,
+            state,
+            sr,
+            anim_t,
+        ) {
+            ui_consumed_click = true;
+        }
     }
 
     // 8c. 右下角「热点指引」暗玻璃开关按钮
@@ -2362,7 +2483,7 @@ pub fn render_live2d_stage(
         ui_consumed_click = true;
     }
 
-    // 9. 立绘交互热点点击响应（摸头害羞 / 晶蝶或鲸鳍发饰 / 轻点身体）
+    // 9. 立绘/骨骼活体交互热点点击响应（摸头害羞 / 晶蝶或鲸鳍发饰 / 轻点身体）
     if !ui_consumed_click && response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             if draw_rect.contains(pos) {
@@ -2371,6 +2492,10 @@ pub fn render_live2d_stage(
                 if let Some(zone) = Live2DState::hit_test_hotspot(nx, ny) {
                     let prev_act = state.action;
                     state.trigger_hotspot(zone, pos);
+                    if let Some(sr) = soulrig.as_deref_mut() {
+                        sr.trigger_hotspot(zone);
+                        sr.set_action(state.action);
+                    }
                     if state.action != prev_act {
                         triggered_action = Some(state.action);
                     }
@@ -2426,12 +2551,26 @@ pub fn render_live2d_stage(
         }
     }
 
-    // 300ms 主题换场过渡中持续保持流畅 60fps
-    if state.theme_transition < 0.999 {
-        ui.ctx().request_repaint();
+    // 窗口失焦降频至 500ms；主题换场/动作过渡/眨眼/编舞/流式吐字/SoulRig 活跃物理口型保持 60fps(16ms)；聚焦待机 30fps(33ms)
+    let focused = ui.ctx().input(|i| i.focused);
+    let soulrig_60fps = soulrig
+        .as_deref()
+        .is_some_and(SoulRigStageController::needs_60fps);
+    let active_60fps = state.theme_transition < 0.999
+        || state.streaming_speaking
+        || response.dragged()
+        || state.action_blend < 0.999
+        || state.blink_phase > 0.0
+        || state.choreo.is_some()
+        || soulrig_60fps;
+    let delay = if !focused {
+        std::time::Duration::from_millis(500)
+    } else if active_60fps {
+        std::time::Duration::from_millis(16)
     } else {
-        ui.ctx().request_repaint();
-    }
+        std::time::Duration::from_millis(33)
+    };
+    ui.ctx().request_repaint_after(delay);
     triggered_action
 }
 
@@ -3431,12 +3570,17 @@ fn draw_stage_status_card(
     rect: Rect,
     state: &Live2DState,
     bank: &Live2DTextureBank,
+    soulrig_info: Option<&SoulRigActiveSummary>,
     aura: Color32,
     focused_dim: Option<GalaxyDimension>,
     t: f32,
 ) {
     let tp = active_palette();
-    let card_w = 296.0_f32.min(rect.width() * 0.45);
+    let card_w = if rect.width() < 460.0 {
+        (rect.width() - 32.0).clamp(210.0, 286.0)
+    } else {
+        296.0_f32.min(rect.width() * 0.45)
+    };
     let card_h = 68.0;
     let card = Rect::from_min_size(rect.left_top() + vec2(16.0, 14.0), vec2(card_w, card_h));
     draw_aurora_glass_card(painter, card, aura, 218);
@@ -3459,12 +3603,20 @@ fn draw_stage_status_card(
         tp.text_primary,
     );
 
-    // 右上小徽章：当前联动维度光谱 or 物理引擎标识
-    let badge_txt = focused_dim
-        .map(|d| d.short_zh())
-        .unwrap_or("9节点物理");
-    let badge_col = focused_dim.map(|d| d.base_color()).unwrap_or(aura);
-    let badge = Rect::from_min_size(pos2(card.right() - 74.0, card.top() + 10.0), vec2(62.0, 19.0));
+    // 右上小徽章：当前联动维度光谱 or 活体/物理引擎标识
+    let (badge_txt, badge_col) = if let Some(dim) = focused_dim {
+        (dim.short_zh(), dim.base_color())
+    } else if soulrig_info.is_some() {
+        ("SoulRig 活体", palette::NEON_CYAN)
+    } else {
+        ("9节点物理", aura)
+    };
+    let badge_w = if soulrig_info.is_some() && focused_dim.is_none() {
+        76.0
+    } else {
+        62.0
+    };
+    let badge = Rect::from_min_size(pos2(card.right() - badge_w - 12.0, card.top() + 10.0), vec2(badge_w, 19.0));
     painter.rect_filled(badge, CornerRadius::same(9), with_alpha(badge_col, 34));
     painter.rect_stroke(
         badge,
@@ -3480,8 +3632,26 @@ fn draw_stage_status_card(
         badge_col,
     );
 
-    // 第二行：实时编舞进度或纹理数
-    let sub_line = if let Some((cid, step, total, _)) = state.active_choreography() {
+    // 第二行：SoulRig 活体遥测或编舞/切片立绘状态
+    let sub_line = if let Some(info) = soulrig_info {
+        if let Some((cid, step, total, _)) = state.active_choreography() {
+            format!("剧情连招: {} ({step}/{total}) · 60fps 骨骼", cid.label_zh())
+        } else if state.streaming_speaking {
+            format!(
+                "语音口型同步 · {} 网格 · {:.0} FPS",
+                info.mesh_count,
+                info.fps_ema.clamp(1.0, 240.0)
+            )
+        } else {
+            format!(
+                "{} · {} 网格 · {} 物理 · {:.0} FPS",
+                truncate_l2d_label(&info.name, 7),
+                info.mesh_count,
+                info.physics_count,
+                info.fps_ema.clamp(1.0, 240.0)
+            )
+        }
+    } else if let Some((cid, step, total, _)) = state.active_choreography() {
         format!("剧情连招: {} ({step}/{total}) · 36 切片柔变", cid.label_zh())
     } else if state.streaming_speaking {
         format!(
@@ -3744,6 +3914,116 @@ fn draw_speech_bubble(
     );
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StageDockButtonLayout {
+    pub choreo_rect: Rect,
+    pub avatar_rect: Rect,
+    pub voice_rect: Rect,
+}
+
+/// 统一规划底部三枚舞台交互按钮几何：
+/// - 主窗模式（宽 `>= 520px`）：左下放「剧情连招」「切换形象」，「试声对口型」移至右侧安全区（右下热点指引正上方），
+///   完全避开中央 `soul_six_layer_dock`，宽屏且右侧抽屉展开时同步平滑左移避让；
+/// - 伴随态模式（宽 `< 520px`）：三枚按钮单行自适应紧凑排布（320px 下各自约 93px + 6px 间距，总宽 <= 292px），
+///   绝不折行到 `bottom - 140` 撞进编舞列表或形象浮窗区。
+pub(crate) fn compute_stage_dock_button_layout(
+    rect: Rect,
+    focus_shift: f32,
+) -> StageDockButtonLayout {
+    let btn_h = 30.0_f32;
+    let y = rect.bottom() - 104.0;
+
+    if rect.width() < 520.0 {
+        let pad_x = 14.0_f32;
+        let gap = 6.0_f32;
+        let avail = (rect.width() - pad_x * 2.0 - gap * 2.0).max(180.0);
+        let btn_w = (avail / 3.0).clamp(60.0, 108.0);
+        let x0 = rect.left() + pad_x;
+        let x1 = x0 + btn_w + gap;
+        let x2 = x1 + btn_w + gap;
+        StageDockButtonLayout {
+            choreo_rect: Rect::from_min_size(pos2(x0, y), vec2(btn_w, btn_h)),
+            avatar_rect: Rect::from_min_size(pos2(x1, y), vec2(btn_w, btn_h)),
+            voice_rect: Rect::from_min_size(pos2(x2, y), vec2(btn_w, btn_h)),
+        }
+    } else {
+        let (left_pad, choreo_w, avatar_w, left_gap) = if rect.width() < 1100.0 {
+            (12.0_f32, 88.0_f32, 88.0_f32, 6.0_f32)
+        } else {
+            (16.0_f32, 110.0_f32, 108.0_f32, 8.0_f32)
+        };
+        let choreo_rect =
+            Rect::from_min_size(pos2(rect.left() + left_pad, y), vec2(choreo_w, btn_h));
+        let avatar_rect = Rect::from_min_size(
+            pos2(choreo_rect.right() + left_gap, y),
+            vec2(avatar_w, btn_h),
+        );
+
+        let voice_w = 104.0_f32;
+        let right_edge_x = rect.right() - voice_w - 16.0;
+        let dock_right_safe = rect.center().x + 305.0;
+        let final_drawer_avoid_x = rect.right() - 344.0 - voice_w - 16.0;
+        let can_avoid_drawer = final_drawer_avoid_x >= dock_right_safe;
+        let voice_x = if can_avoid_drawer && focus_shift > 0.01 {
+            rect.right() - 344.0 * focus_shift.clamp(0.0, 1.0) - voice_w - 16.0
+        } else {
+            right_edge_x
+        };
+        let voice_rect = Rect::from_min_size(pos2(voice_x, y), vec2(voice_w, btn_h));
+        StageDockButtonLayout {
+            choreo_rect,
+            avatar_rect,
+            voice_rect,
+        }
+    }
+}
+
+/// 计算「切换形象」浮窗外框几何，严格保证 `popup_r.bottom() <= toggle_r.top() - 8.0`（即使在 320x440 最小伴随态下也绝不压盖底部按钮）。
+pub(crate) fn compute_avatar_picker_popup_rect(rect: Rect, toggle_r: Rect, raw_h: f32) -> Rect {
+    let popup_w = 296.0_f32.min((rect.width() - 32.0).max(220.0));
+    let gap_above_toggle = 8.0_f32;
+    let top_margin = if rect.height() < 360.0 || rect.width() < 520.0 {
+        12.0_f32
+    } else {
+        64.0_f32
+    };
+    let min_top = rect.top() + top_margin;
+    let max_bottom = toggle_r.top() - gap_above_toggle;
+    let avail_h = (max_bottom - min_top).max(64.0);
+    let max_h = avail_h.min(468.0);
+    let popup_h = raw_h.clamp(64.0, max_h);
+    let popup_x = (rect.left() + 16.0).min((rect.right() - popup_w - 16.0).max(rect.left() + 16.0));
+    let popup_y = (max_bottom - popup_h).max(min_top);
+    Rect::from_min_size(pos2(popup_x, popup_y), vec2(popup_w, popup_h))
+}
+
+/// 计算底部 7 态动作条外框与单枚按钮参数（兼容 320px/380px 窄伴随态与全宽度主窗，零按钮溢出）。
+pub(crate) fn compute_bottom_action_bar_metrics(
+    rect: Rect,
+    anchor_x: f32,
+) -> (Rect, f32, f32, f32) {
+    let count = Live2DAction::ALL.len();
+    let ultra_narrow = rect.width() < 380.0;
+    let max_bar_w = if rect.width() >= 1600.0 { 596.0_f32 } else { 548.0_f32 };
+    let bar_w = if ultra_narrow {
+        max_bar_w.min((rect.width() - 16.0).max(296.0))
+    } else {
+        max_bar_w.min((rect.width() - 36.0).max(304.0))
+    };
+    let left_margin = if ultra_narrow { 8.0_f32 } else { 16.0_f32 };
+    let right_guard = if ultra_narrow { 8.0_f32 } else { 126.0_f32 };
+    let min_cx = rect.left() + bar_w * 0.5 + left_margin;
+    let max_cx = (rect.right() - bar_w * 0.5 - right_guard).max(min_cx);
+    let cx = anchor_x.clamp(min_cx, max_cx);
+    // 稳居 [bottom - 52, bottom - 10]，与上方 bottom - 64 的六层 Dock 保留 12px 呼吸空隙
+    let bar_rect = Rect::from_center_size(pos2(cx, rect.bottom() - 31.0), vec2(bar_w, 42.0));
+
+    let pad_x = if ultra_narrow { 6.0_f32 } else { 9.0_f32 };
+    let gap = if ultra_narrow { 4.0_f32 } else { 6.0_f32 };
+    let btn_w = ((bar_w - pad_x * 2.0 - gap * (count - 1) as f32) / count as f32).max(38.0);
+    (bar_rect, pad_x, gap, btn_w)
+}
+
 /// 底部 7 态动作暗玻璃胶囊条（双世界色板联动、全自绘矢量交互、零重叠）。
 fn render_bottom_action_bar(
     ui: &mut Ui,
@@ -3754,21 +4034,10 @@ fn render_bottom_action_bar(
     aura: Color32,
 ) -> (Rect, Option<Live2DAction>, bool) {
     let tp = active_palette();
-    let count = Live2DAction::ALL.len();
-    let max_bar_w = if rect.width() >= 1600.0 { 596.0_f32 } else { 548.0_f32 };
-    let bar_w = max_bar_w.min((rect.width() - 36.0).max(340.0));
-    let right_guard = 126.0_f32;
-    let min_cx = rect.left() + bar_w * 0.5 + 16.0;
-    let max_cx = (rect.right() - bar_w * 0.5 - right_guard).max(min_cx);
-    let cx = anchor_x.clamp(min_cx, max_cx);
-    // 稳居 [bottom - 52, bottom - 10]，与上方 bottom - 64 的六层 Dock 保留 12px 呼吸空隙
-    let bar_rect = Rect::from_center_size(pos2(cx, rect.bottom() - 31.0), vec2(bar_w, 42.0));
+    let (bar_rect, pad_x, gap, btn_w) = compute_bottom_action_bar_metrics(rect, anchor_x);
 
     draw_aurora_glass_pill(painter, bar_rect, aura, 228);
 
-    let pad_x = 9.0;
-    let gap = 6.0;
-    let btn_w = ((bar_w - pad_x * 2.0 - gap * (count - 1) as f32) / count as f32).max(44.0);
     let btn_h = 28.0;
     let y0 = bar_rect.center().y - btn_h * 0.5;
 
@@ -3868,6 +4137,7 @@ fn render_choreography_dock(
     ui: &mut Ui,
     painter: &Painter,
     rect: Rect,
+    toggle_r: Rect,
     stage_center: Pos2,
     state: &mut Live2DState,
     t: f32,
@@ -3875,8 +4145,6 @@ fn render_choreography_dock(
     let mut consumed = false;
     let mut triggered_action = None;
 
-    // 主切换胶囊：「剧情连招」+ 手绘播放三角图标（稳居左下安全区 x=[16, 126]，与六层 Dock 零重叠）
-    let toggle_r = Rect::from_min_size(pos2(rect.left() + 16.0, rect.bottom() - 104.0), vec2(110.0, 30.0));
     let toggle_resp = ui.interact(toggle_r, ui.id().with("l2d_choreo_toggle"), Sense::click());
     let active_choreo = state.active_choreography();
     let accent = active_choreo
@@ -3908,17 +4176,18 @@ fn render_choreography_dock(
         accent,
         (206.0 + 30.0 * toggle_glow) as u8,
     );
+    let tight = toggle_r.width() < 102.0;
     draw_vector_play_icon(
         painter,
-        pos2(toggle_r.left() + 18.0, toggle_r.center().y),
-        5.0,
+        pos2(toggle_r.left() + if tight { 13.0 } else { 18.0 }, toggle_r.center().y),
+        if tight { 4.4 } else { 5.0 },
         lerp_color(accent, palette::STARLIGHT, 0.25 * toggle_hov),
     );
     painter.text(
-        pos2(toggle_r.left() + 30.0, toggle_r.center().y),
+        pos2(toggle_r.left() + if tight { 23.0 } else { 30.0 }, toggle_r.center().y),
         Align2::LEFT_CENTER,
         "剧情连招",
-        FontId::proportional(11.5),
+        FontId::proportional(if tight { 10.8 } else { 11.5 }),
         lerp_color(palette::TEXT_PRIMARY, palette::STARLIGHT, toggle_glow),
     );
     if toggle_resp.clicked() {
@@ -4023,25 +4292,27 @@ fn render_choreography_dock(
     (consumed, triggered_action)
 }
 
-/// 左下角「剧情连招」旁「切换形象」暗玻璃按钮与半透明毛玻璃形象选择浮窗（全丝滑悬停微光过渡，对齐 `/api/avatars`）。
+/// 左下角「剧情连招」旁「切换形象」暗玻璃按钮与半透明毛玻璃形象选择浮窗（融合 SoulRig 60fps 活体开关/模型切换/工坊同步 + `/api/avatars` 切片立绘）。
+#[allow(clippy::too_many_arguments)]
 fn render_avatar_picker_dock(
     ui: &mut Ui,
     painter: &Painter,
     rect: Rect,
+    toggle_r: Rect,
     stage_center: Pos2,
     state: &mut Live2DState,
+    mut soulrig: Option<&mut SoulRigStageController>,
     t: f32,
 ) -> bool {
     let mut consumed = false;
-    let btn_w = 108.0;
-    let btn_h = 30.0;
-    let btn_x = rect.left() + 134.0;
-    if btn_x + btn_w > rect.right() - 16.0 {
+    if toggle_r.right() > rect.right() - 6.0 {
         return false;
     }
-    let toggle_r = Rect::from_min_size(pos2(btn_x, rect.bottom() - 104.0), vec2(btn_w, btn_h));
     let toggle_resp = ui.interact(toggle_r, ui.id().with("l2d_avatar_picker_toggle"), Sense::click());
-    let accent = if state.avatar_picker_open {
+    let rig_active = soulrig
+        .as_deref()
+        .is_some_and(SoulRigStageController::is_render_active);
+    let accent = if state.avatar_picker_open || rig_active {
         palette::NEON_CYAN
     } else {
         palette::ICE_BLUE
@@ -4072,17 +4343,18 @@ fn render_avatar_picker_dock(
         accent,
         (208.0 + 30.0 * tog_glow) as u8,
     );
+    let tight = toggle_r.width() < 102.0;
     draw_vector_avatar_icon(
         painter,
-        pos2(toggle_r.left() + 18.0, toggle_r.center().y),
-        6.0,
+        pos2(toggle_r.left() + if tight { 14.0 } else { 18.0 }, toggle_r.center().y),
+        if tight { 5.2 } else { 6.0 },
         lerp_color(accent, palette::STARLIGHT, 0.25 * tog_hov),
     );
     painter.text(
-        pos2(toggle_r.left() + 31.0, toggle_r.center().y),
+        pos2(toggle_r.left() + if tight { 24.0 } else { 31.0 }, toggle_r.center().y),
         Align2::LEFT_CENTER,
         "切换形象",
-        FontId::proportional(11.5),
+        FontId::proportional(if tight { 10.8 } else { 11.5 }),
         lerp_color(palette::TEXT_PRIMARY, palette::STARLIGHT, tog_glow),
     );
 
@@ -4090,6 +4362,9 @@ fn render_avatar_picker_dock(
         state.avatar_picker_open = !state.avatar_picker_open;
         if state.avatar_picker_open {
             state.show_choreo_bar = false;
+            if let Some(sr) = soulrig.as_deref_mut() {
+                sr.rescan_and_autoload();
+            }
         }
         consumed = true;
     }
@@ -4098,7 +4373,7 @@ fn render_avatar_picker_dock(
         return consumed;
     }
 
-    // 构造展示条目：优先使用 /api/avatars 下发的全量列表，空时优雅回退内置默认形象卡
+    // 构造切片立绘展示条目：优先使用 /api/avatars 下发的全量列表，空时优雅回退内置默认形象卡
     let fallback_list: Vec<AvatarInfo> = if state.available_avatars.is_empty() {
         vec![AvatarInfo {
             id: if state.active_avatar_id.trim().is_empty() {
@@ -4116,23 +4391,34 @@ fn render_avatar_picker_dock(
         state.available_avatars.clone()
     };
 
-    let visible_count = fallback_list.len().min(6);
+    let rig_models_count = soulrig
+        .as_deref()
+        .map(|sr| sr.discovered_models().len().min(3))
+        .unwrap_or(0);
+    let rig_section_h = if soulrig.is_some() {
+        let rows_h = if rig_models_count == 0 {
+            24.0
+        } else {
+            rig_models_count as f32 * 30.0 + (rig_models_count.saturating_sub(1) as f32) * 4.0
+        };
+        26.0 + 30.0 + rows_h + 14.0
+    } else {
+        0.0
+    };
+
+    let visible_count = fallback_list.len().min(if soulrig.is_some() { 4 } else { 6 });
     let card_h = 48.0_f32;
     let card_gap = 6.0_f32;
     let header_h = 38.0_f32;
     let footer_h = 26.0_f32;
     let pad_y = 12.0_f32;
-    let popup_w = 278.0_f32.min((rect.width() - 32.0).max(210.0));
     let raw_h = header_h
         + pad_y * 2.0
+        + rig_section_h
         + visible_count as f32 * card_h
         + (visible_count.saturating_sub(1) as f32) * card_gap
         + footer_h;
-    let max_h = (toggle_r.top() - rect.top() - 78.0).clamp(150.0, 386.0);
-    let popup_h = raw_h.min(max_h);
-    let popup_x = (rect.left() + 16.0).min((rect.right() - popup_w - 16.0).max(rect.left() + 16.0));
-    let popup_y = (toggle_r.top() - popup_h - 10.0).max(rect.top() + 68.0);
-    let popup_r = Rect::from_min_size(pos2(popup_x, popup_y), vec2(popup_w, popup_h));
+    let popup_r = compute_avatar_picker_popup_rect(rect, toggle_r, raw_h);
 
     // 拦截浮窗区域点击，避免点穿触发背景立绘热点
     let bg_resp = ui.interact(popup_r, ui.id().with("l2d_avatar_picker_bg"), Sense::click());
@@ -4157,6 +4443,11 @@ fn render_avatar_picker_dock(
         FontId::proportional(12.8),
         palette::STARLIGHT,
     );
+    let total_badge_cnt = fallback_list.len()
+        + soulrig
+            .as_deref()
+            .map(|sr| sr.discovered_models().len())
+            .unwrap_or(0);
     let cnt_badge = Rect::from_min_size(pos2(popup_r.left() + 114.0, title_y - 9.0), vec2(52.0, 18.0));
     painter.rect_filled(cnt_badge, CornerRadius::same(9), with_alpha(palette::ICE_BLUE, 30));
     painter.rect_stroke(
@@ -4168,7 +4459,7 @@ fn render_avatar_picker_dock(
     painter.text(
         cnt_badge.center(),
         Align2::CENTER_CENTER,
-        format!("{} 款", fallback_list.len()),
+        format!("{total_badge_cnt} 款"),
         FontId::proportional(10.0),
         palette::ICE_BLUE,
     );
@@ -4208,9 +4499,219 @@ fn render_avatar_picker_dock(
         mk_stroke(0.9, Color32::from_rgba_unmultiplied(148, 179, 255, 42)),
     );
 
-    // 形象卡片列表
     let mut y_cursor = popup_r.top() + header_h + 10.0;
     let list_bottom_limit = popup_r.bottom() - footer_h - 4.0;
+
+    // ── SoulRig 60fps 骨骼活体专属控制与模型切换区块 ──
+    if let Some(sr) = soulrig.as_deref_mut() {
+        let sec_left = popup_r.left() + 12.0;
+        let sec_w = popup_r.width() - 24.0;
+
+        // 标题行 + 「从工坊同步活体」按钮
+        painter.text(
+            pos2(sec_left + 2.0, y_cursor + 10.0),
+            Align2::LEFT_CENTER,
+            "SoulRig 60fps 骨骼活体",
+            FontId::proportional(11.0),
+            palette::NEON_CYAN,
+        );
+        let sync_w = 104.0_f32.min((sec_w * 0.44).max(76.0));
+        let sync_r = Rect::from_min_size(pos2(sec_left + sec_w - sync_w, y_cursor), vec2(sync_w, 20.0));
+        let sync_resp = ui.interact(sync_r, ui.id().with("l2d_soulrig_studio_sync"), Sense::click());
+        if sync_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let sync_hov = ui
+            .ctx()
+            .animate_bool_with_time(sync_resp.id.with("l2d_sr_sync_hov"), sync_resp.hovered(), 0.14);
+        let sync_busy = sr.is_sync_busy();
+        let sync_col = if sync_busy { palette::AMBER } else { palette::ICE_BLUE };
+        painter.rect_filled(
+            sync_r,
+            CornerRadius::same(10),
+            with_alpha(lerp_color(Color32::from_rgb(0x10, 0x18, 0x28), sync_col, 0.14 + 0.14 * sync_hov), 220),
+        );
+        painter.rect_stroke(
+            sync_r,
+            CornerRadius::same(10),
+            mk_stroke(0.9, with_alpha(sync_col, (125.0 + 95.0 * sync_hov) as u8)),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            sync_r.center(),
+            Align2::CENTER_CENTER,
+            if sync_busy { "同步中…" } else { "从工坊同步活体" },
+            FontId::proportional(9.8),
+            lerp_color(sync_col, palette::STARLIGHT, sync_hov * 0.6),
+        );
+        if sync_resp.clicked() {
+            consumed = true;
+            if let Err(err) = sr.start_studio_sync() {
+                state.speak(format!("工坊同步未能启动：{err}"), 3.6);
+            }
+        }
+        y_cursor += 24.0;
+
+        // 双态模式切换胶囊：「60fps 活体」 / 「切片立绘」
+        let half_w = (sec_w - 6.0) * 0.5;
+        let live_btn_r = Rect::from_min_size(pos2(sec_left, y_cursor), vec2(half_w, 24.0));
+        let slice_btn_r = Rect::from_min_size(pos2(sec_left + half_w + 6.0, y_cursor), vec2(half_w, 24.0));
+        let live_resp = ui.interact(live_btn_r, ui.id().with("l2d_mode_soulrig"), Sense::click());
+        let slice_resp = ui.interact(slice_btn_r, ui.id().with("l2d_mode_slice"), Sense::click());
+        if live_resp.hovered() || slice_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let is_live_on = sr.is_enabled() && sr.has_document();
+        for (br, lbl, active, col) in [
+            (live_btn_r, "60fps 活体", is_live_on, palette::NEON_CYAN),
+            (slice_btn_r, "切片立绘", !is_live_on, palette::VIOLET),
+        ] {
+            let fill = if active {
+                with_alpha(lerp_color(Color32::from_rgb(0x0E, 0x16, 0x26), col, 0.22), 232)
+            } else {
+                with_alpha(Color32::from_rgb(0x0C, 0x12, 0x20), 192)
+            };
+            let bd = if active {
+                mk_stroke(1.1, with_alpha(col, 215))
+            } else {
+                mk_stroke(0.85, with_alpha(palette::TEXT_MUTED, 95))
+            };
+            painter.rect_filled(br, CornerRadius::same(11), fill);
+            painter.rect_stroke(br, CornerRadius::same(11), bd, StrokeKind::Inside);
+            painter.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::proportional(10.6),
+                if active { palette::STARLIGHT } else { palette::TEXT_SECONDARY },
+            );
+        }
+        if live_resp.clicked() {
+            consumed = true;
+            sr.set_enabled(true);
+            if sr.has_document() {
+                state.speak("已切换至 SoulRig 60fps 骨骼活体模式。", 2.8);
+            } else {
+                state.speak("未发现本地 .soulrig 模型，可点击「从工坊同步活体」。", 3.6);
+            }
+        } else if slice_resp.clicked() {
+            consumed = true;
+            sr.set_enabled(false);
+            state.speak("已切回 36 切片柔变立绘模式。", 2.8);
+        }
+        y_cursor += 30.0;
+
+        // 本地已发现的 .soulrig 模型切换条目（最多显示 3 款）
+        let models_snap = sr.discovered_models().to_vec();
+        let active_path_snap = sr.active_model_path().map(Path::to_path_buf);
+        if models_snap.is_empty() {
+            let note = if let Some(gl_err) = sr.gl_error_message() {
+                truncate_l2d_label(&gl_err, 26)
+            } else {
+                "暂未发现 .soulrig，可点击右上从工坊同步".to_string()
+            };
+            painter.text(
+                pos2(sec_left + 4.0, y_cursor + 10.0),
+                Align2::LEFT_CENTER,
+                note,
+                FontId::proportional(10.0),
+                palette::TEXT_MUTED,
+            );
+            y_cursor += 22.0;
+        } else {
+            let mut select_model_path: Option<(PathBuf, String)> = None;
+            for (midx, entry) in models_snap.iter().take(3).enumerate() {
+                if y_cursor + 28.0 > list_bottom_limit {
+                    break;
+                }
+                let mr = Rect::from_min_size(pos2(sec_left, y_cursor), vec2(sec_w, 28.0));
+                let mresp = ui.interact(
+                    mr,
+                    ui.id().with(("l2d_sr_model", midx, &entry.id)),
+                    Sense::click(),
+                );
+                if mresp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let m_active = is_live_on
+                    && active_path_snap
+                        .as_ref()
+                        .is_some_and(|p| p == &entry.path);
+                let m_hov = ui
+                    .ctx()
+                    .animate_bool_with_time(mresp.id.with("l2d_srm_hov"), mresp.hovered(), 0.14);
+                let mcol = if m_active { palette::NEON_CYAN } else { palette::ICE_BLUE };
+                painter.rect_filled(
+                    mr,
+                    CornerRadius::same(9),
+                    with_alpha(
+                        lerp_color(Color32::from_rgb(0x0D, 0x15, 0x24), mcol, if m_active { 0.18 } else { 0.08 * m_hov }),
+                        216,
+                    ),
+                );
+                painter.rect_stroke(
+                    mr,
+                    CornerRadius::same(9),
+                    mk_stroke(if m_active { 1.05 } else { 0.85 }, with_alpha(mcol, if m_active { 195 } else { (82.0 + 96.0 * m_hov) as u8 })),
+                    StrokeKind::Inside,
+                );
+                let kb = (entry.size_bytes as f64) / 1024.0;
+                painter.text(
+                    pos2(mr.left() + 10.0, mr.center().y),
+                    Align2::LEFT_CENTER,
+                    format!("{} ({kb:.0} KB)", truncate_l2d_label(&entry.name, 14)),
+                    FontId::proportional(10.6),
+                    if m_active { palette::STARLIGHT } else { palette::TEXT_PRIMARY },
+                );
+                let badge_r = Rect::from_min_size(pos2(mr.right() - 44.0, mr.center().y - 8.0), vec2(36.0, 16.0));
+                painter.rect_filled(badge_r, CornerRadius::same(7), with_alpha(mcol, 32));
+                painter.text(
+                    badge_r.center(),
+                    Align2::CENTER_CENTER,
+                    if m_active { "当前" } else { "切换" },
+                    FontId::proportional(9.2),
+                    mcol,
+                );
+                if mresp.clicked() {
+                    consumed = true;
+                    select_model_path = Some((entry.path.clone(), entry.name.clone()));
+                }
+                y_cursor += 32.0;
+            }
+            if let Some((path, mname)) = select_model_path {
+                match sr.load_model_from_path(&path) {
+                    Ok(()) => {
+                        sr.set_enabled(true);
+                        state.pulse_rings.push(StagePulseRing {
+                            age: 0.0,
+                            max_age: 1.15,
+                            color: palette::NEON_CYAN,
+                        });
+                        state.spawn_stardust(stage_center, 14);
+                        state.speak(format!("已切换至 60fps 骨骼活体「{mname}」！"), 3.2);
+                        state.avatar_picker_open = false;
+                        return consumed;
+                    }
+                    Err(err) => {
+                        state.speak(format!("加载活体模型失败：{err}"), 3.6);
+                    }
+                }
+            }
+        }
+
+        // 区块分隔线
+        y_cursor += 3.0;
+        painter.line_segment(
+            [pos2(sec_left, y_cursor), pos2(sec_left + sec_w, y_cursor)],
+            mk_stroke(0.85, Color32::from_rgba_unmultiplied(148, 179, 255, 38)),
+        );
+        y_cursor += 8.0;
+    }
+
+    // 切片立绘形象卡片列表
+    let rig_taking_stage = soulrig
+        .as_deref()
+        .is_some_and(|sr| sr.is_enabled() && sr.has_document());
     for (idx, av) in fallback_list.iter().enumerate() {
         if y_cursor + card_h > list_bottom_limit + 2.0 {
             break;
@@ -4228,8 +4729,9 @@ fn render_avatar_picker_dock(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        let is_active = av.id == state.active_avatar_id
-            || (state.active_avatar_id.is_empty() && av.id == "default");
+        let is_active = !rig_taking_stage
+            && (av.id == state.active_avatar_id
+                || (state.active_avatar_id.is_empty() && av.id == "default"));
         let item_col = avatar_accent_color(av, idx);
         let hov = ui
             .ctx()
@@ -4334,6 +4836,9 @@ fn render_avatar_picker_dock(
 
         if resp.clicked() {
             consumed = true;
+            if let Some(sr) = soulrig.as_deref_mut() {
+                sr.set_enabled(false);
+            }
             if !is_active {
                 state.active_avatar_id = av.id.clone();
                 state.pending_select_avatar = Some(av.id.clone());
@@ -4354,11 +4859,11 @@ fn render_avatar_picker_dock(
 
     // 浮窗底部状态说明
     let foot_txt = if state.available_avatars.is_empty() {
-        "等待 /api/avatars 同步全部形象"
+        "支持 60fps 骨骼活体与切片立绘秒级切换"
     } else if state.available_avatars.len() > visible_count {
-        "已展示前 6 款形象 · 点击即刻切换"
+        "点击活体模型或立绘卡片即刻切换"
     } else {
-        "点击任意形象即刻切换并重载立绘"
+        "点击任意形象即刻切换并重载舞台"
     };
     painter.text(
         pos2(popup_r.center().x, popup_r.bottom() - 13.0),
@@ -4369,6 +4874,119 @@ fn render_avatar_picker_dock(
     );
 
     consumed
+}
+
+/// 「试声对口型」精致暗玻璃按钮：请求本机 `:8899` 原声试听并实时驱动 PCM 口型，播放中点击立即停止。
+/// 主窗模式位于右侧安全区（热点指引正上方），伴随态紧凑单行齐平，彻底零遮挡。
+fn render_voice_test_dock(
+    ui: &mut Ui,
+    painter: &Painter,
+    rect: Rect,
+    r: Rect,
+    state: &mut Live2DState,
+    soulrig: &mut SoulRigStageController,
+    t: f32,
+) -> bool {
+    if r.top() < rect.top() + 86.0 || r.right() > rect.right() - 4.0 {
+        return false;
+    }
+
+    let resp = ui.interact(r, ui.id().with("l2d_soulrig_voice_test"), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let playing = soulrig.is_voice_playing();
+    let busy = soulrig.is_tts_busy();
+    let accent = if playing {
+        palette::NEON_CYAN
+    } else if busy {
+        palette::AMBER
+    } else {
+        palette::VIOLET
+    };
+
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("l2d_vt_hov"), resp.hovered(), 0.14);
+    let act = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("l2d_vt_act"), playing || busy, 0.16);
+    let glow = act.max(hov * 0.85);
+
+    if glow > 0.04 {
+        painter.rect_filled(
+            r.expand(2.0),
+            CornerRadius::same(16),
+            with_alpha(accent, (32.0 * glow) as u8),
+        );
+    }
+    draw_aurora_glass_pill(painter, r, accent, (206.0 + 32.0 * glow) as u8);
+
+    let level = if playing {
+        soulrig.lip_level().max(0.22)
+    } else if busy {
+        0.35 + 0.25 * (t * 6.0).sin().abs()
+    } else {
+        0.18
+    };
+    let tight = r.width() < 100.0;
+    draw_vector_wave_icon(
+        painter,
+        pos2(r.left() + if tight { 13.0 } else { 17.0 }, r.center().y),
+        level,
+        t,
+        lerp_color(accent, palette::STARLIGHT, 0.3 * glow),
+    );
+    let label = if playing {
+        "停止试声"
+    } else if busy {
+        "合成中…"
+    } else {
+        "试声对口型"
+    };
+    painter.text(
+        pos2(r.left() + if tight { 23.0 } else { 29.0 }, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(if tight { 10.4 } else { 11.2 }),
+        lerp_color(palette::TEXT_PRIMARY, palette::STARLIGHT, glow),
+    );
+
+    if resp.clicked() {
+        if playing {
+            soulrig.stop_audio();
+            if !state.streaming_speaking {
+                state.talk_until = 0.0;
+                state.mouth_val = 0.0;
+            }
+            state.show_bubble_silent("已停止试声对口型。", 2.2);
+        } else if !busy {
+            if let Err(err) = soulrig.start_voice_test(None) {
+                state.show_bubble_silent(format!("试声启动失败：{err}"), 3.4);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 纯矢量 3 柱声波微图标（零 Emoji、零豆腐块，随口型振幅实时律动）。
+fn draw_vector_wave_icon(painter: &Painter, center: Pos2, level: f32, t: f32, color: Color32) {
+    let lv = level.clamp(0.0, 1.0);
+    let heights = [
+        3.2 + lv * (4.2 + 2.0 * (t * 9.5).sin().abs()),
+        4.6 + lv * (6.2 + 2.2 * (t * 12.2 + 1.1).sin().abs()),
+        3.2 + lv * (4.2 + 2.0 * (t * 10.4 + 2.2).sin().abs()),
+    ];
+    for (i, h) in heights.into_iter().enumerate() {
+        let x = center.x + (i as f32 - 1.0) * 3.8;
+        let half = h * 0.5;
+        painter.line_segment(
+            [pos2(x, center.y - half), pos2(x, center.y + half)],
+            mk_stroke(1.65, color),
+        );
+    }
 }
 
 fn avatar_accent_color(av: &AvatarInfo, idx: usize) -> Color32 {
@@ -5294,5 +5912,142 @@ mod tests {
 
         // 还原默认主题避免影响其他并发单测
         set_active_theme(ThemeId::YanqingObsidian);
+    }
+
+    #[test]
+    fn test_h2_show_bubble_silent_never_pushes_talk_until_or_fake_mouth() {
+        let mut st = Live2DState::default();
+        st.talk_until = 0.0;
+        st.mouth_val = 0.0;
+        st.streaming_speaking = false;
+
+        st.show_bubble_silent("已停止试声对口型。", 2.2);
+        assert!(st.speech.is_some(), "静默气泡应正常展示文本");
+        assert_eq!(st.talk_until, 0.0, "show_bubble_silent 绝不得推高 talk_until");
+
+        for _ in 0..30 {
+            st.tick(0.016);
+        }
+        assert_eq!(
+            st.mouth_val, 0.0,
+            "停播后仅展示静默气泡期间 mouth_val 必须保持 0，绝不反抢假张嘴"
+        );
+    }
+
+    #[test]
+    fn test_h3_and_l5_stage_dock_and_action_bar_zero_overlap_across_viewports() {
+        // 1. 伴随态（320 / 340 / 365 / 380 / 480px）：三枚按钮严格单行排布、互不重叠、绝不折行至 bottom - 140
+        for w in [320.0_f32, 340.0, 365.0, 380.0, 480.0] {
+            let rect = Rect::from_min_size(pos2(0.0, 40.0), vec2(w, 408.0));
+            let layout = compute_stage_dock_button_layout(rect, 0.0);
+            assert!(
+                (layout.choreo_rect.top() - (rect.bottom() - 104.0)).abs() < 0.01
+                    && (layout.avatar_rect.top() - layout.choreo_rect.top()).abs() < 0.01
+                    && (layout.voice_rect.top() - layout.choreo_rect.top()).abs() < 0.01,
+                "宽 {w}px 伴随态三枚按钮必须单行齐平于 bottom - 104，禁止折行到 bottom - 140"
+            );
+            assert!(layout.choreo_rect.left() >= rect.left() + 8.0);
+            assert!(layout.choreo_rect.right() + 4.0 <= layout.avatar_rect.left());
+            assert!(layout.avatar_rect.right() + 4.0 <= layout.voice_rect.left());
+            assert!(
+                layout.voice_rect.right() <= rect.right() - 8.0,
+                "宽 {w}px 伴随态试声按钮右缘不得溢出舞台: {:?}",
+                layout.voice_rect
+            );
+            if (w - 320.0).abs() < 0.1 {
+                let total_span = layout.voice_rect.right() - layout.choreo_rect.left();
+                assert!(
+                    total_span <= 292.5,
+                    "320px 最小宽下三枚按钮总跨度应 <= 292px，实测 {total_span}"
+                );
+            }
+
+            // L-5: 7 枚底部动作按钮在 320px / 380px 下全部严格落在 bar_rect 与舞台内，零微溢
+            let (bar_rect, pad_x, gap, btn_w) =
+                compute_bottom_action_bar_metrics(rect, rect.center().x);
+            let last_right = bar_rect.left()
+                + pad_x
+                + (Live2DAction::ALL.len() - 1) as f32 * (btn_w + gap)
+                + btn_w;
+            assert!(
+                last_right <= bar_rect.right() + 0.5,
+                "宽 {w}px 下第 7 动作按钮右缘 ({last_right}) 不得溢出 bar_rect ({})",
+                bar_rect.right()
+            );
+            assert!(
+                bar_rect.left() >= rect.left() && bar_rect.right() <= rect.right() + 0.5,
+                "宽 {w}px 下 bar_rect 不得溢出舞台: {bar_rect:?}"
+            );
+        }
+
+        // 1b. 最小伴随态高度 320x308 与标准伴随态 380x408 下展开「切换形象」浮窗，必须与三枚底部按钮零压盖
+        for (w, h) in [(320.0_f32, 308.0_f32), (380.0, 408.0), (1024.0, 680.0)] {
+            let rect = Rect::from_min_size(pos2(0.0, 40.0), vec2(w, h));
+            let layout = compute_stage_dock_button_layout(rect, 0.0);
+            let popup_r = compute_avatar_picker_popup_rect(rect, layout.avatar_rect, 320.0);
+            assert!(
+                popup_r.top() >= rect.top() + 10.0,
+                "{w}x{h} 形象浮窗顶边越界: {popup_r:?}"
+            );
+            assert!(
+                popup_r.bottom() <= layout.avatar_rect.top() - 7.9,
+                "{w}x{h} 形象浮窗底边({})必须严格高于底部按钮顶边({})至少 8px",
+                popup_r.bottom(),
+                layout.avatar_rect.top()
+            );
+            assert!(!popup_r.intersects(layout.choreo_rect));
+            assert!(!popup_r.intersects(layout.avatar_rect));
+            assert!(!popup_r.intersects(layout.voice_rect));
+        }
+
+        // 2. 主窗模式（1024 / 1120 / 1240 / 1360 / 1440 / 1920px，抽屉收起与展开）：
+        // 试声与左侧按钮均与中央 soul_six_layer_dock 真实微软雅黑安全包络（总宽 610px / 半宽 305px）零重叠，
+        // 且抽屉动画过程（focus_shift 0.0 -> 1.0）连续无瞬移跳变
+        for w in [1024.0_f32, 1120.0, 1240.0, 1360.0, 1440.0, 1920.0] {
+            let rect = Rect::from_min_size(pos2(0.0, 56.0), vec2(w, 680.0));
+            let dock_est = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 83.0),
+                vec2(610.0, 38.0),
+            );
+            let mut prev_voice_x: Option<f32> = None;
+            for step in 0..=20 {
+                let focus_shift = step as f32 / 20.0;
+                let layout = compute_stage_dock_button_layout(rect, focus_shift);
+                if let Some(px) = prev_voice_x {
+                    assert!(
+                        (layout.voice_rect.left() - px).abs() <= 20.0,
+                        "宽 {w}px 抽屉动画 focus={focus_shift} 试声按钮发生瞬移: prev={px} -> cur={}",
+                        layout.voice_rect.left()
+                    );
+                }
+                prev_voice_x = Some(layout.voice_rect.left());
+                assert!(
+                    !layout.voice_rect.intersects(dock_est),
+                    "宽 {w}px (focus={focus_shift}) 试声按钮 {:?} 与六层 Dock {:?} 发生重叠",
+                    layout.voice_rect,
+                    dock_est
+                );
+                assert!(
+                    !layout.choreo_rect.intersects(dock_est),
+                    "宽 {w}px 剧情连招按钮与六层 Dock 重叠"
+                );
+                assert!(
+                    !layout.avatar_rect.intersects(dock_est),
+                    "宽 {w}px 切换形象按钮与六层 Dock 重叠"
+                );
+                assert!(layout.voice_rect.right() <= rect.right() - 12.0);
+                // 与底部热点指引按钮 [bottom - 46, bottom - 16] 垂直无交集
+                let hotspot_est = Rect::from_min_size(
+                    pos2(rect.right() - 102.0 - 16.0, rect.bottom() - 46.0),
+                    vec2(102.0, 30.0),
+                );
+                assert!(!layout.voice_rect.intersects(hotspot_est));
+            }
+            // 1920px 宽屏抽屉展开时，试声按钮应避开右侧 344px 抽屉区
+            if w >= 1900.0 {
+                let open_layout = compute_stage_dock_button_layout(rect, 1.0);
+                assert!(open_layout.voice_rect.right() <= rect.right() - 344.0);
+            }
+        }
     }
 }

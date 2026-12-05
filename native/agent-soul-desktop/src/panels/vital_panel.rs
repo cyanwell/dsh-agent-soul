@@ -269,17 +269,76 @@ fn render_vital_overview_subtab(
                             .size(11.5)
                             .color(tp.text_secondary),
                     );
-                    let kernel_txt = match health.and_then(|h| h.kernel.as_ref()) {
-                        Some(k) if k.ready => format!(
-                            "Rust Kernel 就绪 · {} 行",
-                            k.rows
-                                .map(|r| r.to_string())
-                                .unwrap_or_else(|| "—".into())
-                        ),
-                        Some(_) => "Rust Kernel 未就绪".to_string(),
-                        None => "Rust Kernel 无读数".to_string(),
-                    };
-                    ui.label(RichText::new(kernel_txt).size(11.0).color(tp.text_muted));
+                    let kernel_opt = health.and_then(|h| h.kernel.as_ref());
+                    let (kernel_txt, kernel_col, kernel_err_full): (String, Color32, Option<&str>) =
+                        match kernel_opt {
+                            Some(k) => {
+                                let err_opt = k
+                                    .last_error
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+                                let rows_txt = k
+                                    .rows
+                                    .map(|r| format!("{r} 行"))
+                                    .unwrap_or_else(|| "— 行".to_string());
+                                if k.building == Some(true) {
+                                    (
+                                        format!("Rust Kernel 构建索引中… ({rows_txt})"),
+                                        tp.accent_secondary,
+                                        err_opt,
+                                    )
+                                } else if k.ready && k.built == Some(false) {
+                                    let brief = err_opt
+                                        .map(|e| format!(" · {}", truncate_chars(e, 22)))
+                                        .unwrap_or_default();
+                                    (
+                                        format!("Rust Kernel 未完成建库 ({rows_txt}){brief}"),
+                                        palette::AMBER,
+                                        err_opt,
+                                    )
+                                } else if k.ready {
+                                    if let Some(err) = err_opt {
+                                        (
+                                            format!(
+                                                "Rust Kernel 就绪 · {rows_txt} (异常: {})",
+                                                truncate_chars(err, 20)
+                                            ),
+                                            palette::AMBER,
+                                            Some(err),
+                                        )
+                                    } else {
+                                        (
+                                            format!("Rust Kernel 就绪 · {rows_txt}"),
+                                            palette::NEON_CYAN,
+                                            None,
+                                        )
+                                    }
+                                } else if let Some(err) = err_opt {
+                                    (
+                                        format!(
+                                            "Rust Kernel 未就绪 · {}",
+                                            truncate_chars(err, 22)
+                                        ),
+                                        palette::SOFT_RED,
+                                        Some(err),
+                                    )
+                                } else if k.built == Some(false) {
+                                    (
+                                        format!("Rust Kernel 未完成建库 ({rows_txt})"),
+                                        palette::AMBER,
+                                        None,
+                                    )
+                                } else {
+                                    ("Rust Kernel 未就绪".to_string(), palette::AMBER, None)
+                                }
+                            }
+                            None => ("Rust Kernel 无读数".to_string(), tp.text_muted, None),
+                        };
+                    let kernel_resp = ui.label(RichText::new(kernel_txt).size(11.0).color(kernel_col));
+                    if let Some(full_err) = kernel_err_full {
+                        kernel_resp.on_hover_text(format!("Rust Kernel 最近异常原文:\n{full_err}"));
+                    }
                     let aura_txt = health
                         .and_then(|h| h.aurabot.as_ref())
                         .and_then(|a| a.state.as_deref())
@@ -1822,12 +1881,17 @@ fn compute_vital_health(
         return (0.0, "离线".to_string(), palette::SOFT_RED);
     }
     let mut score = 0.55_f32;
-    if health
-        .and_then(|h| h.kernel.as_ref())
-        .map(|k| k.ready)
-        .unwrap_or(false)
-    {
-        score += 0.15;
+    if let Some(k) = health.and_then(|h| h.kernel.as_ref()) {
+        let has_err = k
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if k.ready && k.built != Some(false) && k.building != Some(true) && !has_err {
+            score += 0.15;
+        } else if k.ready || k.building == Some(true) {
+            score += 0.07;
+        }
     }
     if health.and_then(|h| h.llm_usable).unwrap_or(false) {
         score += 0.10;
@@ -2073,5 +2137,68 @@ fn watermark_color(pct: f64) -> Color32 {
         palette::AMBER
     } else {
         palette::NEON_CYAN
+    }
+}
+
+#[cfg(test)]
+mod vital_p1_tests {
+    use super::*;
+    use crate::models::KernelHealth;
+
+    #[test]
+    fn test_vital_health_distinguishes_kernel_built_false_and_building() {
+        let mut h_built = HealthResponse {
+            ok: true,
+            llm_usable: Some(true),
+            kernel: Some(KernelHealth {
+                available: true,
+                ready: true,
+                built: Some(true),
+                building: Some(false),
+                rows: Some(12000),
+                last_error: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (r_full, _, _) = compute_vital_health(true, Some(&h_built), None);
+
+        // ready: true 但 built: false 不得享有完整建库健康分
+        h_built.kernel.as_mut().unwrap().built = Some(false);
+        h_built.kernel.as_mut().unwrap().last_error = Some("index build interrupted".to_string());
+        let (r_unbuilt, _, _) = compute_vital_health(true, Some(&h_built), None);
+        assert!(
+            r_unbuilt < r_full,
+            "unbuilt kernel ({r_unbuilt}) must score lower than fully built kernel ({r_full})"
+        );
+
+        // 无头渲染所有三种 kernel 状态（building / built:false+error / ready+built:true）
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let ctx = egui::Context::default();
+        for (built, building, err) in [
+            (Some(false), Some(true), None),
+            (Some(false), Some(false), Some("FTS rebuild pending".to_string())),
+            (Some(true), Some(false), None),
+        ] {
+            let h = HealthResponse {
+                ok: true,
+                kernel: Some(KernelHealth {
+                    available: true,
+                    ready: true,
+                    rows: Some(42),
+                    built,
+                    building,
+                    last_error: err,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_vital_panel(ui, &api, true, Some(10), &[10.0, 12.0], Some(&h), None, None, 1.0);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
     }
 }

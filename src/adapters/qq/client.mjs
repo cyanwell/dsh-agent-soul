@@ -75,13 +75,40 @@ export function createQqClient(opts = {}) {
   const httpUrl = String(opts.httpUrl || '').trim().replace(/\/+$/, '');
   const env = opts.env || process.env;
   const tokenEnv = String(opts.tokenEnv || '').trim();
-  const token = tokenEnv ? String(env[tokenEnv] == null ? '' : env[tokenEnv]).trim() : '';
+  const tokenProvider = typeof opts.tokenProvider === 'function' ? opts.tokenProvider : null;
+  const hasTokenHint = opts.hasToken === true;
   const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : DEFAULT_TIMEOUT_MS;
   const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
   const fetchImpl = typeof opts.fetchImpl === 'function'
     ? opts.fetchImpl
     : (url, init) => globalThis.fetch(url, init);
-  const redact = makeRedactor(token);
+  const readEnvToken = () => (tokenEnv ? String(env[tokenEnv] == null ? '' : env[tokenEnv]).trim() : '');
+  const resolveTokenAsync = async () => {
+    const fromEnv = readEnvToken();
+    if (fromEnv) return fromEnv;
+    if (tokenProvider) {
+      try {
+        const provided = await tokenProvider();
+        if (typeof provided === 'string' && provided.trim()) return provided.trim();
+      } catch { /* tokenProvider 异常不向上抛明文，交由上游鉴权失败反馈 */ }
+    }
+    return '';
+  };
+  const hasTokenNow = () => {
+    if (readEnvToken()) return true;
+    if (tokenProvider) {
+      try {
+        const provided = tokenProvider();
+        if (typeof provided === 'string') return Boolean(provided.trim());
+        // 异步 tokenProvider 避免在同步 view() 里产生未捕获 rejection
+        if (provided && typeof provided.then === 'function') {
+          provided.catch(() => {});
+          return hasTokenHint;
+        }
+      } catch { /* ignore */ }
+    }
+    return hasTokenHint;
+  };
   const counters = { calls: 0, ok: 0, failed: 0, lastAt: null };
   const iso = (ms) => new Date(ms).toISOString();
 
@@ -95,6 +122,8 @@ export function createQqClient(opts = {}) {
       return failure('QQ_UNCONFIGURED', '没有配置 OneBot httpUrl —— 这条客户端没接线，一个请求都没发');
     }
 
+    const token = await resolveTokenAsync();
+    const redact = makeRedactor(token);
     const init = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -117,7 +146,7 @@ export function createQqClient(opts = {}) {
       // ★ 超时和网络错必须分开报：两者的处置完全不同（一个查慢，一个查通）。
       return aborted
         ? failure('QQ_TIMEOUT', '网关 ' + timeoutMs + 'ms 内没回（' + act + '）')
-        : failure('QQ_NETWORK', '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : '') + '（' + act + '）');
+        : failure('QQ_NETWORK', '网络错误：' + redact(String((e && e.message) || e)) + (cause ? '（' + redact(String(cause)) + '）' : '') + '（' + act + '）');
     } finally {
       clearTimeout(timer);
     }
@@ -154,7 +183,7 @@ export function createQqClient(opts = {}) {
     return {
       mode: httpUrl ? 'on' : 'off',
       configured: Boolean(httpUrl),
-      tokenSet: Boolean(token),
+      tokenSet: hasTokenNow(),
       httpUrl,
       lastAt: counters.lastAt,
       calls: counters.calls,

@@ -172,6 +172,20 @@ function configFile() { return path.join(appRoot(), 'config.json'); }
  *   所以宁可多一层管道，也不让 key 出现在 argv 里。
  * ★ 失败只回状态和一句原因 —— 原因里绝不带秘密本体。
  */
+/** 把供应商 ID 规范化为合法 DPAPI 槽位名（严格匹配 /^[a-z][a-z0-9_-]*$/）。 */
+function normalizeDpapiProviderId(raw) {
+  let s = String(raw == null ? '' : raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!s) return '';
+  if (!/^[a-z]/.test(s)) s = 'p-' + s;
+  s = s.slice(0, 64);
+  return /^[a-z][a-z0-9_-]*$/.test(s) ? s : '';
+}
+
 function runSecretStore(argv, stdinText) {
   const exe = secretStorePath(appRoot());
   if (!fs.existsSync(exe)) return { ok: false, error: '秘密组件不存在：' + exe };
@@ -809,7 +823,8 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null, secretStoreRunner = null }) {
+  const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
   const extractMetaPath = (info) => (
     typeof info === 'string'
@@ -2389,6 +2404,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
         const errors = [];
         const clean = {};
+        const pendingSecrets = [];
         let dpapiSecretSaved = false;   // 这一次请求里有没有把 key 写进 DPAPI（影响回执文案）
 
         // ① 未知键先拦 —— 打错一个字母不该被悄悄忽略
@@ -2396,7 +2412,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (!CFG_FIELD_INDEX.has(k)) errors.push({ field: k, message: '没有这个参数（字段表里没登记）' });
         }
 
-        // ② 逐字段校验，全部收齐再返回 —— 不做「改一个报一个」
+        // ② 逐字段纯校验（零副作用），全部收齐再返回 —— 不做「边校验边写 DPAPI」
         for (const [key, raw] of Object.entries(patch)) {
           const fd = CFG_FIELD_INDEX.get(key);
           if (!fd) continue;
@@ -2404,21 +2420,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (fd.type === 'secret') {
             // ★ 凭据单独一条路：null = 明确清除；空串/空白 = 拒。
             //   错误信息里绝不回显提交上来的内容，一个字都不带。
-            //
-            // ★ 1.0.2：如果 config.json 里已经配了 dpapi 引用，这把 key **不写进 config** ——
-            //   交给安装根里的 SecretStore.exe 用 DPAPI 收起来，配置里只留引用。
-            //   判据取自磁盘（before），不是内存里那份对象：别人刚手改过也要跟得上。
-            const pre = readConfigFile();
-            const preRef = (pre && pre.data && pre.data.llm && typeof pre.data.llm.apiKeyRef === 'string')
-              ? pre.data.llm.apiKeyRef.trim() : '';
-            const dpapiProvider = /^dpapi:/i.test(preRef) ? preRef.slice(6).trim() : '';
-
             if (raw === null) {
-              if (dpapiProvider) {
-                const del = await runSecretStore(['delete', '--provider', dpapiProvider]);
-                if (!del.ok) { errors.push({ field: key, message: '清不掉 DPAPI 里的秘密：' + del.error }); continue; }
-              }
-              clean[key] = '';
+              pendingSecrets.push({ key, raw: null, value: null });
               continue;
             }
             if (typeof raw !== 'string') { errors.push({ field: key, message: 'API Key 必须是文本' }); continue; }
@@ -2426,14 +2429,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             if (!s) { errors.push({ field: key, message: 'API Key 不能是空白；要清除请提交 null' }); continue; }
             if (/\s/.test(s)) { errors.push({ field: key, message: 'API Key 里不能有空格或换行' }); continue; }
             if (s.length > 512) { errors.push({ field: key, message: 'API Key 太长（超过 512 字符）' }); continue; }
-            if (dpapiProvider) {
-              const st = await runSecretStore(['set', '--provider', dpapiProvider], s);
-              if (!st.ok) { errors.push({ field: key, message: '写不进 DPAPI：' + st.error }); continue; }
-              clean[key] = '';           // ★ 明文一个字都不落进 config.json
-              dpapiSecretSaved = true;
-              continue;
-            }
-            clean[key] = s;
+            pendingSecrets.push({ key, raw, value: s });
             continue;
           }
 
@@ -2442,11 +2438,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           else clean[key] = normalizeField(fd, raw);
         }
 
-        if (!Object.keys(clean).length && !errors.length) {
+        if (!Object.keys(clean).length && !pendingSecrets.length && !errors.length) {
           errors.push({ field: '(patch)', message: '没有要改的项' });
         }
 
-        // ★ 校验没过就到此为止 —— 一个字都不写盘。这条是硬规矩。
+        // ★ 校验没过就到此为止 —— 一个字都不写盘，也不碰 DPAPI。这条是硬规矩。
         if (errors.length) {
           return json(res, 400, {
             ok: false, written: false, wrote: false,
@@ -2480,6 +2476,106 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             ok: false, written: false, tookMs: Date.now() - t0,
             errors: [{ field: 'organs.degradation.watchAt', message: '观察档分数（' + effWatch + '）必须严格小于干预档分数（' + effIntervene + '）' }],
           });
+        }
+
+        // ③-b 全部校验通过后再写 DPAPI 凭据：严格防串味，绝不把新供应商的 Key 覆写进旧供应商的 DPAPI 槽位！
+        if (pendingSecrets.length) {
+          const secretErrors = [];
+          const preRef = (before.data && before.data.llm && typeof before.data.llm.apiKeyRef === 'string')
+            ? before.data.llm.apiKeyRef.trim() : '';
+          const preRefDesc = describeApiKeyRef(preRef);
+          const preDpapiSlot = (preRefDesc.valid && preRefDesc.kind === 'dpapi') ? preRef.slice(6).trim() : '';
+          const preProviderDisk = (before.data && before.data.llm && typeof before.data.llm.provider === 'string')
+            ? before.data.llm.provider.trim() : '';
+          const effectivePreProvider = preProviderDisk || (config && config.llm && config.llm.provider) || DEFAULTS.llm.provider || '';
+          const hasExplicitRef = Object.prototype.hasOwnProperty.call(clean, 'llm.apiKeyRef');
+
+          for (const sec of pendingSecrets) {
+            let dpapiProvider = '';
+            let switchedWithoutExplicitRef = false;
+            let explicitEnvRef = false;
+
+            if (hasExplicitRef) {
+              // 优先采用本次 patch 提交并已过白名单校验的 llm.apiKeyRef
+              const explicitRef = clean['llm.apiKeyRef'] == null ? '' : String(clean['llm.apiKeyRef']).trim();
+              const expDesc = describeApiKeyRef(explicitRef);
+              if (expDesc.valid && expDesc.kind === 'dpapi') {
+                dpapiProvider = explicitRef.slice(6).trim();
+              } else if (expDesc.valid && expDesc.kind === 'env') {
+                explicitEnvRef = true;
+              }
+            } else if (preDpapiSlot) {
+              // 未显式提交 llm.apiKeyRef 但切换了 llm.provider：自动推导 dpapi:<safeNewProvider> 并同步写入 clean['llm.apiKeyRef']
+              const nextProvider = Object.prototype.hasOwnProperty.call(clean, 'llm.provider') && clean['llm.provider'] != null
+                ? String(clean['llm.provider']).trim()
+                : '';
+              const normNext = normalizeDpapiProviderId(nextProvider);
+              const normPre = normalizeDpapiProviderId(effectivePreProvider);
+              const providerChanged = Boolean(nextProvider && nextProvider !== effectivePreProvider);
+              const oldSlotMatchesOldProvider = Boolean(normPre && preDpapiSlot === normPre);
+              if (providerChanged) {
+                switchedWithoutExplicitRef = true;
+                if (!normNext) {
+                  if (sec.raw !== null) {
+                    secretErrors.push({
+                      field: 'llm.apiKeyRef',
+                      message: '切换至非 ASCII 供应商名称时必须显式提供合法的 llm.apiKeyRef（如 dpapi:<id>），拒绝覆写旧 DPAPI 槽位',
+                    });
+                    continue;
+                  }
+                  dpapiProvider = '';
+                } else if (oldSlotMatchesOldProvider || normNext !== preDpapiSlot) {
+                  dpapiProvider = normNext;
+                } else {
+                  dpapiProvider = preDpapiSlot;
+                }
+              } else {
+                dpapiProvider = preDpapiSlot;
+              }
+            }
+
+            if (sec.raw === null) {
+              if (dpapiProvider && !switchedWithoutExplicitRef) {
+                const del = await execSecretStore(['delete', '--provider', dpapiProvider]);
+                if (!del.ok) { secretErrors.push({ field: sec.key, message: '清不掉 DPAPI 里的秘密：' + del.error }); continue; }
+              }
+              if (switchedWithoutExplicitRef) {
+                clean['llm.apiKeyRef'] = '';
+              }
+              clean[sec.key] = '';
+              continue;
+            }
+
+            if (explicitEnvRef) {
+              secretErrors.push({
+                field: sec.key,
+                message: '已指定 env:* 环境变量引用时不可同时提交明文 API Key（请直接设置对应环境变量或改用 dpapi:<providerId>）',
+              });
+              continue;
+            }
+
+            if (dpapiProvider) {
+              const st = await execSecretStore(['set', '--provider', dpapiProvider], sec.value);
+              if (!st.ok) { secretErrors.push({ field: sec.key, message: '写不进 DPAPI：' + st.error }); continue; }
+              clean[sec.key] = '';           // ★ 明文一个字都不落进 config.json
+              dpapiSecretSaved = true;
+              if (switchedWithoutExplicitRef) {
+                clean['llm.apiKeyRef'] = 'dpapi:' + dpapiProvider;
+              }
+              continue;
+            }
+            clean[sec.key] = sec.value;
+          }
+
+          if (secretErrors.length) {
+            return json(res, 400, {
+              ok: false, written: false, wrote: false,
+              tookMs: Date.now() - t0,
+              errors: secretErrors,
+              note: '凭据写入失败 —— 一个字都没写盘',
+              file: before.file,
+            });
+          }
         }
 
         // ★ 必须拷贝。直接改 before.data 会让下面「改前 → 改后」的对照两头都变成新值 ——
@@ -2543,16 +2639,50 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           changed.push(item);
         }
         const matchAll = verify.every((x) => x.match);
-        const restartRequired = changed.filter((c) => c.restart);
 
         // ★ 写成功但读回对不上 —— 必须报出来，不能报成功。
         if (!matchAll) {
+          const restartRequired = changed.filter((c) => c.restart);
           return json(res, 500, {
             ok: false, written: true, tookMs: Date.now() - t0,
             errors: [{ field: 'config.json', message: '写盘后读回的值与提交的不一致（可能被别的程序改过）' }],
-            verify, changed, file: before.file,
+            verify, changed, restartRequired, file: before.file,
           });
         }
+
+        // ★ P1-4：原子写盘并通过读回核对后，若改了任意 llm.* 字段，立即重新加载含 DPAPI 解密的 fresh.llm 并热生效
+        const touchedLlmKeys = Object.keys(clean).filter((k) => k.startsWith('llm.'));
+        let llmHotReloaded = false;
+        if (touchedLlmKeys.length > 0 && llm && typeof llm.reconfigure === 'function') {
+          try {
+            const fresh = loadConfig(before.file);
+            if (fresh && fresh.llm) {
+              // 先成功热重载 llm 实例，再同步替换 config.llm，避免 reconfigure 抛错导致双态分裂
+              llm.reconfigure(fresh.llm);
+              if (config && typeof config === 'object') {
+                config.llm = fresh.llm;
+              }
+              llmHotReloaded = true;
+              for (const item of changed) {
+                if (item.key && item.key.startsWith('llm.')) {
+                  item.restart = false;
+                  item.hotReloaded = true;
+                }
+              }
+            }
+          } catch {
+            // 热重载异常时不伪造热生效标记，保持 restart: true 让运维可见
+          }
+        }
+
+        const restartRequired = changed.filter((c) => c.restart);
+        const restartNote = restartRequired.length
+          ? (llmHotReloaded
+              ? '模型配置已实时热生效；其余项已落盘，但进程里还是旧值 —— 重启后生效'
+              : '这些项已经落盘，但进程里还是旧值 —— 重启后生效')
+          : (llmHotReloaded
+              ? '模型配置已实时热生效（无需重启）'
+              : '没有需要重启的项');
 
         return json(res, 200, {
           ok: true,
@@ -2566,9 +2696,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           mtime: back.mtime,
           changed,
           restartRequired,
-          restartNote: restartRequired.length
-            ? '这些项已经落盘，但进程里还是旧值 —— 重启后生效'
-            : '没有需要重启的项',
+          restartNote,
           readBack: { checked: verify.length, match: matchAll },
           groups: back.groups,
           stats: back.stats,

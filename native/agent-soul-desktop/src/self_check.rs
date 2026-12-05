@@ -16,6 +16,7 @@ use crate::settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
     SETTINGS_PANEL_UI_LABELS,
 };
+use crate::soulrig_stage::SOULRIG_STAGE_UI_LABELS;
 use crate::theme::{
     active_theme, apply_theme_for, build_cjk_font_definitions, build_dark_visuals,
     build_visuals_for, glass_card_frame, metric_tile, palette, set_active_theme, status_pill,
@@ -458,6 +459,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && SETTINGS_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && SOULRIG_STAGE_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s));
     let headless_panels_ok = verify_headless_primary_panels_render(&cfg.base_url);
@@ -1160,6 +1164,12 @@ mod tests {
             assert!(
                 check_text_no_tofu_symbols(label),
                 "settings_panel.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in SOULRIG_STAGE_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "soulrig_stage.rs 标签含易乱码符号: {label}"
             );
         }
 

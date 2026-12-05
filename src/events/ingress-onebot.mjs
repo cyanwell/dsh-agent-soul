@@ -36,6 +36,9 @@ export function createOneBotIngress (opts = {}) {
     // ★ 2026-11-12：快速重连额度用完之后，转成这个间隔的低频复查。
     //   0 = 关掉慢复查（恢复旧行为：giveup 就彻底停，等人工 restart）。
     slowRetryMs = 60000,
+    // ★ 2026-12-04：连接成功并稳定存活超过该时长后，将内部连续重连计数清零（累计 counters.reconnects 不清零），
+    //   防止 SnowLuma 90s 静默踢断导致累计 3 次后永久跌入 60s 慢复查。
+    stableResetMs = 15000,
     backoffMs = [250, 500, 1000],
     selfId: cfgSelfId = '',
     bootId,
@@ -89,8 +92,17 @@ export function createOneBotIngress (opts = {}) {
 
   let ws = null
   let timer = null
+  let stableTimer = null
+  let consecutiveReconnects = 0
   let bootFrame = 0
   let stopped = false
+
+  function clearStableTimer () {
+    if (stableTimer !== null) {
+      clearTimeout(stableTimer)
+      stableTimer = null
+    }
+  }
 
   const note = (code, detail) => {
     const row = store && store.pushError ? store.pushError(code, redact(detail)) : { t: new Date(now()).toISOString(), code, detail: redact(detail) }
@@ -131,6 +143,7 @@ export function createOneBotIngress (opts = {}) {
     try { token = String((await tokenProvider()) || '') } catch (e) {
       note('TOKEN_UNAVAILABLE', String(e && e.message || e))
     }
+    if (stopped) return
     if (!url) { note('NO_ENDPOINT', '没有端点：不猜端口，必须显式给 wsUrl'); state.state = WS_STATES.disabled; return }
 
     const full = token
@@ -147,10 +160,26 @@ export function createOneBotIngress (opts = {}) {
     ws = sock
 
     sock.onopen = () => {
+      if (stopped || ws !== sock) {
+        try { sock.close() } catch { /* ignore */ }
+        return
+      }
       state.state = WS_STATES.connected
       state.connected = true
       state.lastError = null
       bootFrame = 0
+      clearStableTimer()
+      if (stableResetMs > 0) {
+        stableTimer = setTimeout(() => {
+          stableTimer = null
+          if (!stopped && ws === sock && state.connected) {
+            consecutiveReconnects = 0
+          }
+        }, stableResetMs)
+        if (stableTimer.unref) stableTimer.unref()
+      } else {
+        consecutiveReconnects = 0
+      }
       log('[onebot] connected ' + safeWsUrl(url))
       if (typeof onFlush === 'function') onFlush()
     }
@@ -178,6 +207,7 @@ export function createOneBotIngress (opts = {}) {
     const fail = (why, code) => {
       if (settled) return
       settled = true
+      clearStableTimer()
       if (ws === sock) ws = null
       state.connected = false
       if (stopped || state.state === WS_STATES.giveup) return
@@ -191,7 +221,7 @@ export function createOneBotIngress (opts = {}) {
   function schedule () {
     clearTimeout(timer)
     if (stopped || state.state === WS_STATES.giveup) return
-    if (counters.reconnects >= maxReconnect) {
+    if (consecutiveReconnects >= maxReconnect) {
       // ★★ 2026-11-12：giveup **不再等于永久放弃**。
       //
       //   一夜之间踩了两次：网关重启（或随 DSH 一起被关）只要超过几秒，
@@ -223,10 +253,11 @@ export function createOneBotIngress (opts = {}) {
       return
     }
     // ★ 走到这里说明还在快速重连的额度内；giveup 之后走的是下面那条慢复查。
+    consecutiveReconnects++
     counters.reconnects++
     state.state = WS_STATES.reconnecting
-    const wait = backoffMs[Math.min(counters.reconnects - 1, backoffMs.length - 1)]
-    log('[onebot] ' + wait + 'ms 后第 ' + counters.reconnects + '/' + maxReconnect + ' 次重连')
+    const wait = backoffMs[Math.min(consecutiveReconnects - 1, backoffMs.length - 1)]
+    log('[onebot] ' + wait + 'ms 后第 ' + consecutiveReconnects + '/' + maxReconnect + ' 次重连（累计 ' + counters.reconnects + '）')
     timer = setTimeout(() => { connect().catch((e) => note('RECONNECT_FAILED', String(e && e.message || e))) }, wait)
     if (timer.unref) timer.unref()
   }
@@ -368,10 +399,17 @@ export function createOneBotIngress (opts = {}) {
 
   return {
     id: 'onebot',
-    start () { stopped = false; state.stoppedAt = null; return connect().catch((e) => note('CONNECT_THROWN', String(e && e.message || e))) },
+    start () {
+      stopped = false
+      state.stoppedAt = null
+      clearStableTimer()
+      consecutiveReconnects = 0
+      return connect().catch((e) => note('CONNECT_THROWN', String(e && e.message || e)))
+    },
     stop () {
       stopped = true
       state.stoppedAt = new Date(now()).toISOString()
+      clearStableTimer()
       clearTimeout(timer)
       // ★ 用 stopped 而不是 disabled："关掉了"和"从来没启用"在状态里必须能分开，
       //   否则离线快照会把它读成「未启用」—— 那会掩盖「它刚才还在收」。

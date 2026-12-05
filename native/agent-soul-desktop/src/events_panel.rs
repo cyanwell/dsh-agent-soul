@@ -3,7 +3,7 @@ use crate::models::{
     AurabotStatusResponse, EventsResponse, OutboxResponse, QqConnectResponse, QqProbeResponse,
     QuestionItem, QuestionsResponse, WakerDecideRequest, WakerItem, WakerResponse,
 };
-use crate::theme::palette;
+use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
     action_pill_button, nav_pill_button, paint_fading_hairline, paint_glass_panel,
     paint_glass_panel_into_slot, paint_icon, paint_pill_tray, paint_pill_tray_into_slot,
@@ -138,6 +138,7 @@ pub struct EventsPanelState {
     pub probe_busy: bool,
     pub connect_busy: bool,
     pub refreshing: bool,
+    pub pending_post_connect_refresh: bool,
     pub last_error: Option<String>,
 
     // Aurabot QQ 一键打通可选高级参数（严格空默认，零本机路径/QQ硬编码）
@@ -175,6 +176,7 @@ impl Default for EventsPanelState {
             probe_busy: false,
             connect_busy: false,
             refreshing: false,
+            pending_post_connect_refresh: false,
             last_error: None,
             show_advanced_qq: false,
             qq_http_url: String::new(),
@@ -210,6 +212,15 @@ impl EventsPanelState {
         api.fetch_questions();
         api.fetch_events();
         api.fetch_outbox();
+    }
+
+    pub fn flush_pending_refresh(&mut self, api: &ApiHub) {
+        if self.pending_post_connect_refresh {
+            self.pending_post_connect_refresh = false;
+            api.fetch_events();
+            api.fetch_outbox();
+            api.fetch_aurabot_status();
+        }
     }
 
     /// 消费 `ApiExtEvent` 并更新事件中心数据，返回可选 Toast `(消息, ok)`。
@@ -254,6 +265,9 @@ impl EventsPanelState {
                             self.qq_probe = Some(p.clone());
                         }
                         self.qq_connect = Some(r.clone());
+                        if r.ok {
+                            self.pending_post_connect_refresh = true;
+                        }
                         let msg = if !r.hint.is_empty() {
                             r.hint.clone()
                         } else if let Some(err) = &r.error {
@@ -371,6 +385,7 @@ pub fn render_events_panel(
     elapsed: f32,
 ) {
     state.ensure_loaded(api);
+    state.flush_pending_refresh(api);
 
     ScrollArea::vertical()
         .id_salt("events_panel_main_scroll")
@@ -406,14 +421,15 @@ fn render_panel_banner(
     state: &mut EventsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
     let w = ui.available_width().max(320.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
     paint_glass_panel(
         ui.painter(),
         rect,
         14.0,
-        palette::BG_GLASS_STRONG,
-        palette::NEON_CYAN,
+        tp.bg_glass_strong,
+        tp.accent_highlight,
         true,
     );
 
@@ -428,7 +444,7 @@ fn render_panel_banner(
         ic_r.center(),
         26.0,
         IconKind::Butterfly,
-        palette::NEON_CYAN,
+        tp.accent_highlight,
         elapsed,
     );
     inner.add_space(6.0);
@@ -437,12 +453,12 @@ fn render_panel_banner(
             RichText::new("事件、唤醒、拍板与 Aurabot QQ 中心")
                 .size(16.5)
                 .strong()
-                .color(palette::STARLIGHT),
+                .color(tp.text_primary),
         );
         ui.label(
             RichText::new("统一掌控内置 Aurabot QQ 一键打通、唤醒审批、ask_user 拍板与事件入出站总线")
                 .size(11.5)
-                .color(palette::TEXT_SECONDARY),
+                .color(tp.text_secondary),
         );
     });
 
@@ -451,7 +467,7 @@ fn render_panel_banner(
             ui,
             Some(IconKind::RefreshSync),
             if state.refreshing { "同步中..." } else { "刷新全部" },
-            palette::ICE_BLUE,
+            tp.accent_secondary,
             true,
             elapsed,
         )
@@ -463,6 +479,7 @@ fn render_panel_banner(
 }
 
 fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
+    let tp = active_palette();
     let waker_pending = state.waker.as_ref().map(|w| w.counts.act).unwrap_or(0);
     let open_q_cnt = state.questions.as_ref().map(|q| q.open.len()).unwrap_or(0);
 
@@ -475,7 +492,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
         Some(ab) if ab.unconfigured == Some(true) => (
             "未配置".to_string(),
             "待打通网关".to_string(),
-            palette::TEXT_MUTED,
+            tp.text_muted,
         ),
         Some(ab) if ab.error.as_deref().map(|s| !s.is_empty()).unwrap_or(false) => (
             "异常".to_string(),
@@ -489,7 +506,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
             ab.mode.clone().unwrap_or_else(|| "builtin".to_string()),
             palette::AMBER,
         ),
-        None => ("等待遥测".to_string(), "未拉取".to_string(), palette::TEXT_MUTED),
+        None => ("等待遥测".to_string(), "未拉取".to_string(), tp.text_muted),
     };
 
     let (qq_val, qq_col) = qq_status_badge_color(state.qq_probe.as_ref());
@@ -568,7 +585,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
             if open_q_cnt > 0 {
                 palette::SOFT_RED
             } else {
-                palette::ICE_BLUE
+                tp.accent_secondary
             },
             IconKind::Warn,
         ),
@@ -584,20 +601,20 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
             "事件总数",
             event_total.to_string(),
             format!("接入模式: {event_sub}"),
-            palette::ICE_BLUE,
+            tp.accent_secondary,
             IconKind::Layers,
         ),
         (
             "出站记录数",
             outbox_cnt.to_string(),
             format!("出站通道: {outbox_sub}"),
-            palette::VIOLET,
+            tp.accent_primary,
             IconKind::FederationMesh,
         ),
     ];
 
     let total_w = ui.available_width().max(320.0);
-    let cols = if total_w >= 960.0 {
+    let cols = if total_w >= 1180.0 {
         6
     } else if total_w >= 540.0 {
         3
@@ -616,7 +633,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
                     ui.painter(),
                     rect,
                     12.0,
-                    palette::mix_color(palette::BG_CARD, *accent, 0.05, 228),
+                    palette::mix_color(tp.bg_card, *accent, 0.05, 228),
                     *accent,
                     true,
                 );
@@ -631,7 +648,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
                     ui.label(
                         RichText::new(*title)
                             .size(11.0)
-                            .color(palette::TEXT_MUTED),
+                            .color(tp.text_muted),
                     );
                 });
                 c_ui.add_space(4.0);
@@ -645,7 +662,7 @@ fn render_six_kpi_strip(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
                 c_ui.label(
                     RichText::new(sub.as_str())
                         .size(10.5)
-                        .color(palette::TEXT_SECONDARY),
+                        .color(tp.text_secondary),
                 );
             }
         });
@@ -796,6 +813,7 @@ fn compute_qq_four_steps(state: &EventsPanelState) -> [QqTrackStepState; 4] {
 }
 
 fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: f32) {
+    let tp = active_palette();
     const LABELS: [&str; 4] = ["1 端口探测", "2 鉴权核验", "3 配置落盘", "4 通道重连"];
     let states = compute_qq_four_steps(state);
 
@@ -830,10 +848,10 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
         }
         let seg_col = match (states[i], states[i + 1]) {
             (QqTrackStepState::Done, QqTrackStepState::Done) => palette::NEON_CYAN,
-            (QqTrackStepState::Done, QqTrackStepState::Active) => palette::ICE_BLUE,
+            (QqTrackStepState::Done, QqTrackStepState::Active) => tp.accent_secondary,
             (QqTrackStepState::Done, QqTrackStepState::Warn) => palette::AMBER,
             (QqTrackStepState::Done, QqTrackStepState::Failed) => palette::SOFT_RED,
-            _ => palette::with_alpha(palette::BORDER_GLASS, 165),
+            _ => palette::with_alpha(tp.border_glass, 165),
         };
         if states[i] == QqTrackStepState::Done {
             p.line_segment([a, b], Stroke::new(4.2_f32, palette::with_alpha(seg_col, 34)));
@@ -848,10 +866,10 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
         let st = states[idx];
         let col = match st {
             QqTrackStepState::Done => palette::NEON_CYAN,
-            QqTrackStepState::Active => palette::ICE_BLUE,
+            QqTrackStepState::Active => tp.accent_secondary,
             QqTrackStepState::Warn => palette::AMBER,
             QqTrackStepState::Failed => palette::SOFT_RED,
-            QqTrackStepState::Pending => palette::TEXT_MUTED,
+            QqTrackStepState::Pending => tp.text_muted,
         };
 
         if st == QqTrackStepState::Active {
@@ -866,12 +884,12 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
         }
 
         let node_fill = match st {
-            QqTrackStepState::Done => palette::mix_color(palette::BG_ELEVATED, col, 0.34, 245),
-            QqTrackStepState::Active => palette::mix_color(palette::BG_ELEVATED, col, 0.28, 245),
+            QqTrackStepState::Done => palette::mix_color(tp.bg_elevated, col, 0.34, 245),
+            QqTrackStepState::Active => palette::mix_color(tp.bg_elevated, col, 0.28, 245),
             QqTrackStepState::Warn | QqTrackStepState::Failed => {
-                palette::mix_color(palette::BG_CARD, col, 0.24, 240)
+                palette::mix_color(tp.bg_card, col, 0.24, 240)
             }
-            QqTrackStepState::Pending => palette::BG_CARD,
+            QqTrackStepState::Pending => tp.bg_card,
         };
         p.circle_filled(c, 9.5, node_fill);
         p.circle_stroke(
@@ -880,7 +898,7 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
             Stroke::new(
                 1.2_f32,
                 if st == QqTrackStepState::Pending {
-                    palette::BORDER_GLASS
+                    tp.border_glass
                 } else {
                     col
                 },
@@ -890,10 +908,10 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
 
         match st {
             QqTrackStepState::Done => {
-                paint_icon(p, c, 10.5, IconKind::Check, palette::STARLIGHT, elapsed);
+                paint_icon(p, c, 10.5, IconKind::Check, tp.text_primary, elapsed);
             }
             QqTrackStepState::Failed => {
-                paint_icon(p, c, 9.5, IconKind::Close, palette::STARLIGHT, elapsed);
+                paint_icon(p, c, 9.5, IconKind::Close, tp.text_primary, elapsed);
             }
             QqTrackStepState::Warn => {
                 p.text(
@@ -901,7 +919,7 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
                     Align2::CENTER_CENTER,
                     "!",
                     FontId::proportional(11.5),
-                    palette::STARLIGHT,
+                    tp.text_primary,
                 );
             }
             _ => {
@@ -911,19 +929,19 @@ fn render_qq_connect_step_track(ui: &mut Ui, state: &EventsPanelState, elapsed: 
                     (idx + 1).to_string(),
                     FontId::proportional(10.5),
                     if st == QqTrackStepState::Active {
-                        palette::STARLIGHT
+                        tp.text_primary
                     } else {
-                        palette::TEXT_MUTED
+                        tp.text_muted
                     },
                 );
             }
         }
 
         let lbl_col = match st {
-            QqTrackStepState::Done | QqTrackStepState::Active => palette::STARLIGHT,
+            QqTrackStepState::Done | QqTrackStepState::Active => tp.text_primary,
             QqTrackStepState::Warn => palette::AMBER,
             QqTrackStepState::Failed => palette::SOFT_RED,
-            QqTrackStepState::Pending => palette::TEXT_MUTED,
+            QqTrackStepState::Pending => tp.text_muted,
         };
         p.text(
             pos2(c.x, label_y),
@@ -941,6 +959,7 @@ fn render_aurabot_qq_tab(
     state: &mut EventsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
     let (qq_label, qq_col) = qq_status_badge_color(state.qq_probe.as_ref());
     let hero_accent = qq_hero_accent(state.qq_probe.as_ref());
     let qq_ready = state
@@ -970,7 +989,7 @@ fn render_aurabot_qq_tab(
                 ui.painter().circle_filled(
                     ir.center(),
                     16.5,
-                    palette::mix_color(palette::BG_CARD, hero_accent, 0.22, 232),
+                    palette::mix_color(tp.bg_card, hero_accent, 0.22, 232),
                 );
                 ui.painter().circle_stroke(
                     ir.center(),
@@ -993,7 +1012,7 @@ fn render_aurabot_qq_tab(
                             RichText::new("Aurabot Native 与 QQ / OneBot 一键打通中心")
                                 .size(16.0)
                                 .strong()
-                                .color(palette::STARLIGHT),
+                                .color(tp.text_primary),
                         );
                         status_beacon(ui, qq_label, qq_col, qq_ready, elapsed);
                         if let Some(ab) = &state.aurabot {
@@ -1012,9 +1031,9 @@ fn render_aurabot_qq_tab(
                                 ui,
                                 &ab_txt,
                                 if ab.ready {
-                                    palette::ICE_BLUE
+                                    tp.accent_secondary
                                 } else {
-                                    palette::TEXT_MUTED
+                                    tp.text_muted
                                 },
                                 ab.ready,
                                 elapsed,
@@ -1038,7 +1057,7 @@ fn render_aurabot_qq_tab(
                     ui.label(
                         RichText::new(hint_text)
                             .size(12.2)
-                            .color(palette::TEXT_SECONDARY),
+                            .color(tp.text_secondary),
                     );
                 });
             });
@@ -1056,7 +1075,7 @@ fn render_aurabot_qq_tab(
                     let http_col = if http_ok {
                         palette::NEON_CYAN
                     } else {
-                        palette::TEXT_MUTED
+                        tp.text_muted
                     };
                     sub_metric_card(
                         &mut cols[0],
@@ -1081,7 +1100,7 @@ fn render_aurabot_qq_tab(
                     let ws_col = if ws_ok {
                         palette::NEON_CYAN
                     } else {
-                        palette::TEXT_MUTED
+                        tp.text_muted
                     };
                     sub_metric_card(
                         &mut cols[1],
@@ -1149,7 +1168,7 @@ fn render_aurabot_qq_tab(
                 sx + ui.available_width() - 8.0,
                 sep_y,
                 1.0,
-                palette::mix_color(palette::BORDER_GLASS, hero_accent, 0.36, 118),
+                palette::mix_color(tp.border_glass, hero_accent, 0.36, 118),
             );
             ui.add_space(12.0);
 
@@ -1248,8 +1267,8 @@ fn render_aurabot_qq_tab(
             if state.show_advanced_qq {
                 ui.add_space(12.0);
                 Frame::NONE
-                    .fill(palette::with_alpha(palette::BG_INPUT, 222))
-                    .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                    .fill(palette::with_alpha(tp.bg_input, 222))
+                    .stroke(Stroke::new(1.0_f32, tp.border_glass))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
@@ -1258,7 +1277,7 @@ fn render_aurabot_qq_tab(
                                 "全部字段均为可选项。留空时由后端自动从现有 config.json 或标准回环端口探测；Token 仅注入进程内存环境变量，绝不落盘明文。",
                             )
                             .size(11.0)
-                            .color(palette::TEXT_MUTED),
+                            .color(tp.text_muted),
                         );
                         ui.add_space(9.0);
 
@@ -1300,7 +1319,7 @@ fn render_aurabot_qq_tab(
                             ui.label(
                                 RichText::new("可选临时 Access Token (仅内存注入)")
                                     .size(11.0)
-                                    .color(palette::TEXT_SECONDARY),
+                                    .color(tp.text_secondary),
                             );
                             if mini_toggle_chip(
                                 ui,
@@ -1315,8 +1334,8 @@ fn render_aurabot_qq_tab(
                         });
                         ui.add_space(4.0);
                         Frame::NONE
-                            .fill(palette::BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                            .fill(tp.bg_card)
+                            .stroke(Stroke::new(1.0_f32, tp.border_glass))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(9, 6))
                             .show(ui, |ui| {
@@ -1340,7 +1359,7 @@ fn render_aurabot_qq_tab(
         });
 
     let hero_rect = hero_inner.response.rect;
-    let hero_fill = palette::mix_color(palette::BG_GLASS_STRONG, hero_accent, 0.065, 236);
+    let hero_fill = palette::mix_color(tp.bg_glass_strong, hero_accent, 0.065, 236);
     paint_glass_panel_into_slot(
         ui.painter(),
         hero_slot,
@@ -1391,7 +1410,7 @@ fn render_aurabot_qq_tab(
                     RichText::new("QQ / OneBot 一键打通执行轨迹")
                         .size(14.5)
                         .strong()
-                        .color(palette::STARLIGHT),
+                        .color(tp.text_primary),
                 );
                 status_beacon(
                     ui,
@@ -1411,7 +1430,7 @@ fn render_aurabot_qq_tab(
                         palette::SOFT_RED
                     };
                     Frame::NONE
-                        .fill(palette::mix_color(palette::BG_CARD, scol, 0.07, 215))
+                        .fill(palette::mix_color(tp.bg_card, scol, 0.07, 215))
                         .stroke(Stroke::new(1.0_f32, palette::with_alpha(scol, 105)))
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(Margin::symmetric(11, 7))
@@ -1444,7 +1463,7 @@ fn render_aurabot_qq_tab(
                                 ui.label(
                                     RichText::new(step.detail.as_str())
                                         .size(12.0)
-                                        .color(palette::TEXT_PRIMARY),
+                                        .color(tp.text_primary),
                                 );
                             });
                         });
@@ -1455,7 +1474,7 @@ fn render_aurabot_qq_tab(
             ui.add_space(6.0);
             let next_guide = qq_next_action_guide_zh(&conn.next_action, &conn.hint);
             Frame::NONE
-                .fill(palette::mix_color(palette::BG_ELEVATED, accent, 0.12, 225))
+                .fill(palette::mix_color(tp.bg_elevated, accent, 0.12, 225))
                 .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 145)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 9))
@@ -1470,7 +1489,7 @@ fn render_aurabot_qq_tab(
                     ui.label(
                         RichText::new(next_guide)
                             .size(12.5)
-                            .color(palette::STARLIGHT),
+                            .color(tp.text_primary),
                     );
                 });
         });
@@ -1487,13 +1506,14 @@ fn render_waker_tab(
     state: &mut EventsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
     glass_section_box(ui, palette::AMBER, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("唤醒台账五视图")
                     .size(14.5)
                     .strong()
-                    .color(palette::STARLIGHT),
+                    .color(tp.text_primary),
             );
             let filter_slot = ui.painter().add(Shape::Noop);
             let filter_inner = Frame::NONE
@@ -1568,7 +1588,7 @@ fn render_waker_tab(
             ui.label(
                 RichText::new(reason)
                     .size(12.5)
-                    .color(palette::TEXT_MUTED),
+                    .color(tp.text_muted),
             );
             return;
         }
@@ -1579,7 +1599,7 @@ fn render_waker_tab(
             let accent = if can_decide {
                 palette::AMBER
             } else {
-                palette::ICE_BLUE
+                tp.accent_secondary
             };
             accent_item_card(ui, accent, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -1591,10 +1611,10 @@ fn render_waker_tab(
                             })
                             .size(13.5)
                             .strong()
-                            .color(palette::STARLIGHT),
+                            .color(tp.text_primary),
                         );
                         if let Some(tier) = item.tier.as_deref() {
-                            mini_badge(ui, tier, palette::VIOLET);
+                            mini_badge(ui, tier, tp.accent_primary);
                         }
                         if let Some(stage) = item.stage.as_deref() {
                             mini_badge(ui, stage, accent);
@@ -1614,7 +1634,7 @@ fn render_waker_tab(
                         RichText::new(meta_line)
                             .size(11.0)
                             .monospace()
-                            .color(palette::TEXT_MUTED),
+                            .color(tp.text_muted),
                     );
                     if let Some(note) = item
                         .note
@@ -1626,7 +1646,7 @@ fn render_waker_tab(
                         ui.label(
                             RichText::new(note)
                                 .size(12.0)
-                                .color(palette::TEXT_SECONDARY),
+                                .color(tp.text_secondary),
                         );
                     }
 
@@ -1635,8 +1655,8 @@ fn render_waker_tab(
                         let note_buf = state.waker_notes.entry(item.key.clone()).or_default();
                         ui.horizontal(|ui| {
                             Frame::NONE
-                                .fill(palette::BG_INPUT)
-                                .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                                .fill(tp.bg_input)
+                                .stroke(Stroke::new(1.0_f32, tp.border_glass))
                                 .corner_radius(CornerRadius::same(9))
                                 .inner_margin(Margin::symmetric(9, 6))
                                 .show(ui, |ui| {
@@ -1709,6 +1729,7 @@ fn render_questions_tab(
     state: &mut EventsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
     let open_list: Vec<QuestionItem> = state
         .questions
         .as_ref()
@@ -1721,20 +1742,20 @@ fn render_questions_tab(
         .unwrap_or_default();
 
     // 待答问题区
-    glass_section_box(ui, palette::VIOLET, |ui| {
+    glass_section_box(ui, tp.accent_primary, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("待你拍板的问题 ({})", open_list.len()))
                     .size(14.5)
                     .strong()
-                    .color(palette::STARLIGHT),
+                    .color(tp.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
                     "刷新问题",
-                    palette::VIOLET,
+                    tp.accent_primary,
                     false,
                     elapsed,
                 )
@@ -1750,7 +1771,7 @@ fn render_questions_tab(
             ui.label(
                 RichText::new("当前没有等待你拍板的 ask_user 问题。")
                     .size(12.5)
-                    .color(palette::TEXT_MUTED),
+                    .color(tp.text_muted),
             );
         } else {
             let mut submit_item: Option<(String, String)> = None;
@@ -1772,13 +1793,13 @@ fn render_questions_tab(
                                 urg_col,
                             );
                             if let Some(sid) = q.session_id.as_deref() {
-                                mini_badge(ui, &format!("会话 {sid}"), palette::ICE_BLUE);
+                                mini_badge(ui, &format!("会话 {sid}"), tp.accent_secondary);
                             }
                             if let Some(at) = q.asked_at.as_deref() {
                                 ui.label(
                                     RichText::new(at)
                                         .size(10.5)
-                                        .color(palette::TEXT_MUTED),
+                                        .color(tp.text_muted),
                                 );
                             }
                         });
@@ -1787,14 +1808,14 @@ fn render_questions_tab(
                             RichText::new(q.question.as_str())
                                 .size(13.8)
                                 .strong()
-                                .color(palette::STARLIGHT),
+                                .color(tp.text_primary),
                         );
                         if !q.detail.is_empty() {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(q.detail.as_str())
                                     .size(12.0)
-                                    .color(palette::TEXT_SECONDARY),
+                                    .color(tp.text_secondary),
                             );
                         }
 
@@ -1805,10 +1826,10 @@ fn render_questions_tab(
                                 ui.label(
                                     RichText::new("建议选项:")
                                         .size(11.0)
-                                        .color(palette::TEXT_MUTED),
+                                        .color(tp.text_muted),
                                 );
                                 for opt in &q.options {
-                                    if mini_toggle_chip(ui, opt, draft == opt, palette::ICE_BLUE)
+                                    if mini_toggle_chip(ui, opt, draft == opt, tp.accent_secondary)
                                         .clicked()
                                     {
                                         *draft = opt.clone();
@@ -1819,8 +1840,8 @@ fn render_questions_tab(
 
                         ui.add_space(8.0);
                         Frame::NONE
-                            .fill(palette::BG_INPUT)
-                            .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+                            .fill(tp.bg_input)
+                            .stroke(Stroke::new(1.0_f32, tp.border_glass))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(11, 8))
                             .show(ui, |ui| {
@@ -1860,25 +1881,25 @@ fn render_questions_tab(
 
     // 历史已答问题区
     ui.add_space(12.0);
-    glass_section_box(ui, palette::ICE_BLUE, |ui| {
+    glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.label(
             RichText::new(format!("历史已答记录 ({})", answered_list.len()))
                 .size(14.0)
                 .strong()
-                .color(palette::STARLIGHT),
+                .color(tp.text_primary),
         );
         ui.add_space(8.0);
         if answered_list.is_empty() {
             ui.label(
                 RichText::new("暂无历史已答记录")
                     .size(12.0)
-                    .color(palette::TEXT_MUTED),
+                    .color(tp.text_muted),
             );
         } else {
             for q in answered_list.iter().take(20) {
                 Frame::NONE
-                    .fill(palette::with_alpha(palette::BG_CARD, 200))
-                    .stroke(Stroke::new(1.0_f32, palette::BORDER_SUBTLE))
+                    .fill(palette::with_alpha(tp.bg_card, 200))
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 100)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
@@ -1888,7 +1909,7 @@ fn render_questions_tab(
                                 RichText::new(q.question.as_str())
                                     .size(12.5)
                                     .strong()
-                                    .color(palette::TEXT_PRIMARY),
+                                    .color(tp.text_primary),
                             );
                         });
                         if let Some(ans) = q.answer.as_deref() {
@@ -1903,7 +1924,7 @@ fn render_questions_tab(
                             ui.label(
                                 RichText::new(format!("时间: {at}"))
                                     .size(10.5)
-                                    .color(palette::TEXT_MUTED),
+                                    .color(tp.text_muted),
                             );
                         }
                     });
@@ -1923,19 +1944,20 @@ fn render_bus_outbox_tab(
     state: &mut EventsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("入站事件接入与出站通道实时时间轴")
                 .size(13.5)
                 .strong()
-                .color(palette::STARLIGHT),
+                .color(tp.text_primary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
                 "刷新事件与出站",
-                palette::ICE_BLUE,
+                tp.accent_secondary,
                 false,
                 elapsed,
             )
@@ -1950,13 +1972,13 @@ fn render_bus_outbox_tab(
 
     ui.columns(2, |cols| {
         // 左列：事件总线与接入时间轴
-        glass_section_box(&mut cols[0], palette::ICE_BLUE, |ui| {
+        glass_section_box(&mut cols[0], tp.accent_secondary, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("入站事件总线")
                         .size(14.0)
                         .strong()
-                        .color(palette::STARLIGHT),
+                        .color(tp.text_primary),
                 );
                 if let Some(ig) = state.events.as_ref().and_then(|e| e.ingress.as_ref()) {
                     let col = if ig.connected {
@@ -1964,7 +1986,7 @@ fn render_bus_outbox_tab(
                     } else if ig.enabled {
                         palette::AMBER
                     } else {
-                        palette::TEXT_MUTED
+                        tp.text_muted
                     };
                     let txt = if ig.connected {
                         "WS 已连通"
@@ -1988,7 +2010,7 @@ fn render_bus_outbox_tab(
                             ig.last_source.as_deref().unwrap_or("--")
                         ))
                         .size(11.0)
-                        .color(palette::TEXT_SECONDARY),
+                        .color(tp.text_secondary),
                     );
                     if let Some(err) = ig.last_error.as_deref().filter(|s| !s.is_empty()) {
                         ui.label(
@@ -2004,28 +2026,28 @@ fn render_bus_outbox_tab(
                             ui.label(
                                 RichText::new("暂无入站事件记录")
                                     .size(12.0)
-                                    .color(palette::TEXT_MUTED),
+                                    .color(tp.text_muted),
                             );
                         } else {
                             for it in bucket.items.iter().rev().take(24) {
-                                accent_item_card(ui, palette::ICE_BLUE, |ui| {
+                                accent_item_card(ui, tp.accent_secondary, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         mini_badge(
                                             ui,
                                             it.source.as_deref().unwrap_or("event"),
-                                            palette::ICE_BLUE,
+                                            tp.accent_secondary,
                                         );
                                         mini_badge(
                                             ui,
                                             it.event_type.as_deref().unwrap_or("msg"),
-                                            palette::VIOLET,
+                                            tp.accent_primary,
                                         );
                                         if let Some(seq) = it.seq {
                                             ui.label(
                                                 RichText::new(format!("#{seq}"))
                                                     .size(10.5)
                                                     .monospace()
-                                                    .color(palette::TEXT_MUTED),
+                                                    .color(tp.text_muted),
                                             );
                                         }
                                     });
@@ -2035,7 +2057,7 @@ fn render_bus_outbox_tab(
                                             RichText::new(ptr)
                                                 .size(11.0)
                                                 .monospace()
-                                                .color(palette::TEXT_SECONDARY),
+                                                .color(tp.text_secondary),
                                         );
                                     }
                                 });
@@ -2049,7 +2071,7 @@ fn render_bus_outbox_tab(
                             RichText::new(truncate_chars(&val.to_string(), 140))
                                 .size(11.0)
                                 .monospace()
-                                .color(palette::TEXT_SECONDARY),
+                                .color(tp.text_secondary),
                         );
                         ui.add_space(4.0);
                     }
@@ -2057,32 +2079,32 @@ fn render_bus_outbox_tab(
                     ui.label(
                         RichText::new("暂无事件总线记录")
                             .size(12.0)
-                            .color(palette::TEXT_MUTED),
+                            .color(tp.text_muted),
                     );
                 }
             } else {
                 ui.label(
                     RichText::new("正在同步事件总线数据...")
                         .size(12.0)
-                        .color(palette::TEXT_MUTED),
+                        .color(tp.text_muted),
                 );
             }
         });
 
         // 右列：出站记录时间轴
-        glass_section_box(&mut cols[1], palette::VIOLET, |ui| {
+        glass_section_box(&mut cols[1], tp.accent_primary, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("出站投递通道 (Outbox)")
                         .size(14.0)
                         .strong()
-                        .color(palette::STARLIGHT),
+                        .color(tp.text_primary),
                 );
                 if let Some(ob) = &state.outbox {
                     let col = if ob.configured && !ob.closed {
                         palette::NEON_CYAN
                     } else {
-                        palette::TEXT_MUTED
+                        tp.text_muted
                     };
                     let txt = if ob.configured && !ob.closed {
                         "已就绪"
@@ -2108,7 +2130,7 @@ fn render_bus_outbox_tab(
                                 .unwrap_or("off")
                         ))
                         .size(11.0)
-                        .color(palette::TEXT_SECONDARY),
+                        .color(tp.text_secondary),
                     );
                 }
                 ui.add_space(8.0);
@@ -2116,7 +2138,7 @@ fn render_bus_outbox_tab(
                     ui.label(
                         RichText::new("暂无最近出站投递记录")
                             .size(12.0)
-                            .color(palette::TEXT_MUTED),
+                            .color(tp.text_muted),
                     );
                 } else {
                     for rec in ob.recent.iter().rev().take(24) {
@@ -2142,14 +2164,14 @@ fn render_bus_outbox_tab(
                                         RichText::new(act)
                                             .size(11.0)
                                             .monospace()
-                                            .color(palette::TEXT_PRIMARY),
+                                            .color(tp.text_primary),
                                     );
                                 }
                                 if let Some(at) = rec.at.as_deref() {
                                     ui.label(
                                         RichText::new(at)
                                             .size(10.0)
-                                            .color(palette::TEXT_MUTED),
+                                            .color(tp.text_muted),
                                     );
                                 }
                             });
@@ -2158,7 +2180,7 @@ fn render_bus_outbox_tab(
                                 ui.label(
                                     RichText::new(truncate_chars(prev, 120))
                                         .size(11.5)
-                                        .color(palette::TEXT_SECONDARY),
+                                        .color(tp.text_secondary),
                                 );
                             }
                             if let Some(err) = rec.error.as_deref().filter(|s| !s.is_empty()) {
@@ -2177,7 +2199,7 @@ fn render_bus_outbox_tab(
                 ui.label(
                     RichText::new("正在同步出站通道数据...")
                         .size(12.0)
-                        .color(palette::TEXT_MUTED),
+                        .color(tp.text_muted),
                 );
             }
         });
@@ -2189,11 +2211,12 @@ fn render_bus_outbox_tab(
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn qq_status_badge_color(probe: Option<&QqProbeResponse>) -> (&'static str, Color32) {
+    let tp = active_palette();
     match probe.map(|p| p.status.as_str()) {
         Some("ready") => ("已打通在线", palette::NEON_CYAN),
         Some("not_logged_in") => ("待扫码登录", palette::AMBER),
         Some("auth_failed") => ("Token 认证失败", palette::SOFT_RED),
-        _ => ("网关未启动", palette::TEXT_MUTED),
+        _ => ("网关未启动", tp.text_muted),
     }
 }
 
@@ -2243,6 +2266,7 @@ fn qq_next_action_guide_zh(next_action: &str, hint: &str) -> String {
 }
 
 fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin::same(16))
@@ -2251,12 +2275,13 @@ fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mu
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let fill = palette::mix_color(palette::BG_CARD, accent, 0.045, 232);
+    let fill = palette::mix_color(tp.bg_card, accent, 0.045, 232);
     paint_glass_panel_into_slot(ui.painter(), slot, rect, 14.0, fill, accent, true);
 }
 
 /// 带左侧 3px 语义极光色条与舒展呼吸留白的暗玻璃子项卡片（Waker / Ask / 入站 / 出站统一复用）
 fn accent_item_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
+    let tp = active_palette();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin {
@@ -2270,8 +2295,8 @@ fn accent_item_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let fill = palette::mix_color(palette::BG_CARD, accent, 0.055, 222);
-    let border = palette::mix_color(palette::BORDER_GLASS, accent, 0.34, 132);
+    let fill = palette::mix_color(tp.bg_card, accent, 0.055, 222);
+    let border = palette::mix_color(tp.border_glass, accent, 0.34, 132);
     let bar = Rect::from_min_size(
         pos2(rect.left() + 3.0, rect.top() + 8.0),
         vec2(3.0, (rect.height() - 16.0).max(8.0)),
@@ -2297,14 +2322,15 @@ fn accent_item_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut
 }
 
 fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: Color32) {
+    let tp = active_palette();
     Frame::NONE
-        .fill(palette::mix_color(palette::BG_INPUT, accent, 0.06, 225))
+        .fill(palette::mix_color(tp.bg_input, accent, 0.06, 225))
         .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 95)))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_min_width((ui.available_width() - 4.0).max(120.0));
-            ui.label(RichText::new(title).size(11.0).color(palette::TEXT_MUTED));
+            ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
             ui.add_space(3.0);
             ui.label(RichText::new(value).size(14.5).strong().color(accent));
             ui.add_space(2.0);
@@ -2312,22 +2338,23 @@ fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: 
                 RichText::new(truncate_chars(detail, 44))
                     .size(10.5)
                     .monospace()
-                    .color(palette::TEXT_SECONDARY),
+                    .color(tp.text_secondary),
             );
         });
 }
 
 fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
+    let tp = active_palette();
     ui.vertical(|ui| {
         ui.label(
             RichText::new(label)
                 .size(11.0)
-                .color(palette::TEXT_SECONDARY),
+                .color(tp.text_secondary),
         );
         ui.add_space(3.0);
         Frame::NONE
-            .fill(palette::BG_CARD)
-            .stroke(Stroke::new(1.0_f32, palette::BORDER_GLASS))
+            .fill(tp.bg_card)
+            .stroke(Stroke::new(1.0_f32, tp.border_glass))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {
@@ -2343,8 +2370,9 @@ fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret:
 }
 
 fn mini_badge(ui: &mut Ui, text: &str, color: Color32) {
+    let tp = active_palette();
     Frame::NONE
-        .fill(palette::mix_color(palette::BG_CARD, color, 0.16, 215))
+        .fill(palette::mix_color(tp.bg_card, color, 0.16, 215))
         .stroke(Stroke::new(0.8_f32, palette::with_alpha(color, 130)))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(7, 2))
@@ -2354,10 +2382,11 @@ fn mini_badge(ui: &mut Ui, text: &str, color: Color32) {
 }
 
 fn mini_toggle_chip(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
+    let tp = active_palette();
     let font = FontId::proportional(11.5);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, palette::TEXT_PRIMARY);
+        .layout_no_wrap(label.to_string(), font, tp.text_primary);
     let w = (galley.size().x + 18.0).ceil();
     let h = 24.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
@@ -2373,15 +2402,17 @@ fn mini_toggle_chip(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let cr = CornerRadius::same(11);
+        let active_base = palette::mix_color(tp.bg_elevated, tp.accent_primary, 0.12, 240);
+        let hover_base = palette::mix_color(tp.bg_elevated, tp.accent_secondary, 0.08, 232);
         let fill = if act > 0.03 {
-            palette::mix_color(palette::BG_GLASS_ACTIVE, accent, 0.22 * act + 0.05 * hov, 232)
+            palette::mix_color(active_base, accent, 0.22 * act + 0.05 * hov, 232)
         } else {
-            palette::mix_color(palette::BG_CARD, palette::BG_GLASS_HOVER, hov, (182.0 + 45.0 * hov) as u8)
+            palette::mix_color(tp.bg_card, hover_base, hov, (182.0 + 45.0 * hov) as u8)
         };
         let border = if act > 0.03 {
             palette::with_alpha(accent, (112.0 + 95.0 * act) as u8)
         } else {
-            palette::mix_color(palette::BORDER_GLASS, accent, 0.45 * hov, (118.0 + 55.0 * hov) as u8)
+            palette::mix_color(tp.border_glass, accent, 0.45 * hov, (118.0 + 55.0 * hov) as u8)
         };
         p.rect_filled(rect, cr, fill);
         p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
@@ -2392,8 +2423,8 @@ fn mini_toggle_chip(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> 
             ),
             galley,
             palette::mix_color(
-                palette::TEXT_SECONDARY,
-                palette::STARLIGHT,
+                tp.text_secondary,
+                tp.text_primary,
                 (act + hov * 0.75).clamp(0.0, 1.0),
                 255,
             ),
@@ -2422,4 +2453,53 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod events_p0_tests {
+    use super::*;
+    use crate::theme::{apply_theme_for, set_active_theme, ThemeId};
+
+    #[test]
+    fn test_qq_connect_success_arms_kpi_refresh_and_narrow_1024px_render() {
+        let mut st = EventsPanelState::default();
+        assert!(!st.pending_post_connect_refresh);
+
+        let resp = QqConnectResponse {
+            ok: true,
+            connected: true,
+            status: "ready".to_string(),
+            hint: "QQ 网关已打通".to_string(),
+            ..Default::default()
+        };
+        let toast = st.apply_ext_event(&ApiExtEvent::QqConnect(Ok(resp)));
+        assert_eq!(toast.map(|(_, ok)| ok), Some(true));
+        assert!(
+            st.pending_post_connect_refresh,
+            "QqConnect success must arm automatic events/outbox/aurabot refresh"
+        );
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        st.initialized = true;
+        st.flush_pending_refresh(&api);
+        assert!(!st.pending_post_connect_refresh);
+
+        // 在 1024px 窄窗下双主题渲染 6 联 KPI 卡（应走 3x2 排布无 panic）
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 700.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_events_panel(ui, &api, &mut st, 1.0);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+        set_active_theme(ThemeId::YanqingObsidian);
+    }
 }

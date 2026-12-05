@@ -1,0 +1,3606 @@
+//! AgentSoul v4 Native Phase 3 原生实时 SoulRig 活体舞台控制器。
+//!
+//! 职责：
+//! - 相对/配置化自动发现本地 `*.soulrig` 活体模型（`src/web/avatars/soulrig/` 与 `<data_dir>/avatars/soulrig/`），
+//!   优先默认装载 `yanqing-live.soulrig` 或任意有效 `.soulrig` 模型；
+//! - 后台线程免阻塞拉取本机 Creative Studio Core（默认 `http://127.0.0.1:47321/api/v1/agent/rigs` 与
+//!   `/api/v1/agent/rigs/{id}/export/soulrig`，严格回环校验、不传 `Origin` 头）并原子写盘热重载；
+//! - 基于 `eframe::egui_glow::CallbackFn` + `SoulRigGlRenderer` 的 60fps OpenGL 实时渲染，
+//!   同时适配主舞台与 380x540 伴随态，退出时经 `destroy_gl` 完整释放 GPU 资源，无 GL/无模型时零 panic 回退；
+//! - 全维度生命联动：鼠标追视、7 态 `Live2DAction` 平滑表情（先按模型参数区间限幅防永不收敛）、
+//!   摸头/晶蝶发饰/轻点热点物理脉冲、SSE 实时口型通道 A + 本机 `:8899` TTS 真声 WAV 播放与 PCM RMS 口型通道 B。
+
+use std::collections::HashMap;
+use std::env;
+use std::f32::consts::PI;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::Bytes;
+use egui::{pos2, vec2, Painter, Rect, Vec2};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use studio_rig::behavior::BehaviorEngine;
+use studio_rig::container::read_soulrig_bytes;
+use studio_rig::eval::{EvaluatedFrame, RigRuntime};
+use studio_rig::gl_renderer::{DebugOverlayOptions, GlViewport, SoulRigGlRenderer};
+use studio_rig::ir::{
+    SoulRigDocument, PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z, PARAM_BODY_ANGLE_X,
+    PARAM_BODY_ANGLE_Y, PARAM_BODY_ANGLE_Z, PARAM_BROW_L_Y, PARAM_BROW_R_Y, PARAM_CHEEK_BLUSH,
+    PARAM_EYE_BALL_X, PARAM_EYE_BALL_Y, PARAM_EYE_L_OPEN, PARAM_EYE_L_SMILE, PARAM_EYE_R_OPEN,
+    PARAM_EYE_R_SMILE, PARAM_MOUTH_FORM, PARAM_MOUTH_OPEN_Y,
+};
+use studio_rig::motion::{find_builtin_motion, MotionPlayer};
+use studio_rig::physics::PhysicsSolver;
+use studio_rig::raster::CpuRasterizer;
+use tokio::net::TcpStream;
+use url::Url;
+
+use crate::config::resolve_code_dir;
+use crate::live2d::{HotspotZone, Live2DAction, Live2DState};
+
+pub const DEFAULT_STUDIO_ORIGIN: &str = "http://127.0.0.1:47321";
+pub const DEFAULT_TTS_ORIGIN: &str = "http://127.0.0.1:8899";
+pub const PREFERRED_SOULRIG_FILENAME: &str = "yanqing-live.soulrig";
+
+const STUDIO_ORIGIN_ENV: &str = "AGENT_SOUL_STUDIO_ORIGIN";
+const TTS_ORIGIN_ENV: &str = "AGENT_SOUL_TTS_ORIGIN";
+const TTS_PORT_ENV: &str = "AGENT_SOUL_TTS_PORT";
+
+const MAX_JSON_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SOULRIG_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TTS_WAV_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WAV_FRAMES: usize = 48_000 * 300;
+const DEFAULT_VOICE_TEST_LINE: &str = "月曜星辉已就位，实时骨骼与语音口型同步运行正常。";
+
+static ATOMIC_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 供零豆腐块与文本规范审计的 SoulRig 舞台静态文案清单。
+pub const SOULRIG_STAGE_UI_LABELS: &[&str] = &[
+    "SoulRig 60fps 骨骼活体",
+    "60fps 活体",
+    "切片立绘",
+    "从工坊同步活体",
+    "同步中…",
+    "试声对口型",
+    "停止试声",
+    "合成中…",
+    "骨骼活体已就绪",
+    "当前",
+    "切换",
+];
+
+// ============================================================================
+// 本地模型清单与后台事件模型
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SoulRigModelEntry {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub is_preferred: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SoulRigActiveSummary {
+    pub name: String,
+    pub mesh_count: usize,
+    pub physics_count: usize,
+    pub fps_ema: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedWavAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// 播放用 16-bit 交错有符号 PCM
+    pub pcm_i16: Vec<i16>,
+    /// 口型驱动用单声道归一化 `f32` (`[-1.0, 1.0]`)
+    pub mono_f32: Vec<f32>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StudioRigSummary {
+    id: String,
+    name: String,
+    updated_at: String,
+}
+
+enum StageBgEvent {
+    StudioSyncFinished(Result<StudioSyncPayload, String>),
+    VoiceTestFinished(Result<DecodedWavAudio, String>),
+}
+
+struct StudioSyncPayload {
+    saved_path: PathBuf,
+    doc: SoulRigDocument,
+    byte_len: usize,
+}
+
+struct LipSyncSession {
+    mono_f32: Vec<f32>,
+    sample_rate: u32,
+    duration_ms: u64,
+    started_at: Instant,
+    audio_player: Option<PcmPlaybackHandle>,
+}
+
+impl LipSyncSession {
+    fn is_audio_active(&self) -> bool {
+        self.audio_player
+            .as_ref()
+            .is_some_and(PcmPlaybackHandle::is_playing)
+    }
+
+    fn is_finished(&self) -> bool {
+        if self.audio_player.is_some() {
+            !self.is_audio_active()
+        } else {
+            self.mono_f32.is_empty()
+                || self.elapsed_ms() >= self.duration_ms.saturating_add(60)
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        if let Some(player) = &self.audio_player {
+            if player.is_playing() {
+                return player.position_ms();
+            }
+        }
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn sample_window_at(&self, elapsed_ms: u64) -> Option<&[f32]> {
+        if self.mono_f32.is_empty() || elapsed_ms >= self.duration_ms.saturating_add(60) {
+            return None;
+        }
+        let center = ((elapsed_ms as u128 * self.sample_rate as u128) / 1000) as usize;
+        if center >= self.mono_f32.len() {
+            return None;
+        }
+        let window_samples = ((self.sample_rate as usize) * 32 / 1000).max(256);
+        let start = center.saturating_sub(window_samples / 2);
+        let end = (start + window_samples).min(self.mono_f32.len());
+        Some(&self.mono_f32[start..end])
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut player) = self.audio_player.take() {
+            player.stop();
+        }
+    }
+}
+
+impl Drop for LipSyncSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ============================================================================
+// 严格回环 HTTP 安全校验（防 SSRF / 凭据注入 / CRLF 注入）
+// ============================================================================
+
+/// 校验本机回环 HTTP origin（仅允许 `http://127.0.0.1[:port]` / `localhost` / `[::1]`，拒绝外网、非 http、内嵌凭据、非根路径/查询/锚点）。
+pub fn validate_loopback_http_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("本机服务地址不能为空".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("本机服务地址包含非法空白或控制字符".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("本机服务地址解析失败: {e}"))?;
+    if parsed.scheme() != "http" {
+        return Err(format!(
+            "安全限制：仅允许本机 http 协议（拒绝 {}）",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("安全限制：地址禁止包含内嵌用户名或密码".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("安全限制：基础地址禁止附加查询参数或片段".to_string());
+    }
+    if !parsed.path().is_empty() && parsed.path() != "/" {
+        return Err("安全限制：基础地址禁止包含额外路径前缀".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "本机服务地址缺少主机名".to_string())?
+        .to_ascii_lowercase();
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1";
+    if !is_loopback {
+        return Err(format!(
+            "安全限制：仅允许本机回环地址 (127.0.0.1 / localhost / ::1)，拒绝 {host}"
+        ));
+    }
+    let port = match parsed.port() {
+        Some(p) => p,
+        None => {
+            // `url::Url` 会把 http 默认端口 `:80` 归一化为 `port() == None`；仅当原始 authority 显式声明 `:80` 时放行
+            let after_scheme = trimmed.get(7..).unwrap_or("");
+            let authority = after_scheme.split('/').next().unwrap_or("");
+            if authority.ends_with(":80") && parsed.port_or_known_default() == Some(80) {
+                80
+            } else {
+                return Err("安全限制：必须显式指定本机服务端口".to_string());
+            }
+        }
+    };
+    if port == 0 {
+        return Err("安全限制：端口不能为 0".to_string());
+    }
+    Ok(format!("http://{host}:{port}"))
+}
+
+pub fn resolve_studio_origin() -> Result<String, String> {
+    if let Ok(raw) = env::var(STUDIO_ORIGIN_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return validate_loopback_http_origin(trimmed);
+        }
+    }
+    validate_loopback_http_origin(DEFAULT_STUDIO_ORIGIN)
+}
+
+pub fn resolve_tts_origin() -> Result<String, String> {
+    if let Ok(raw) = env::var(TTS_ORIGIN_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return validate_loopback_http_origin(trimmed);
+        }
+    }
+    if let Ok(port_raw) = env::var(TTS_PORT_ENV) {
+        let trimmed = port_raw.trim();
+        if !trimmed.is_empty() {
+            let port = trimmed
+                .parse::<u16>()
+                .map_err(|_| format!("无效的本机 TTS 端口配置: {trimmed}"))?;
+            if port == 0 {
+                return Err("本机 TTS 端口不能为 0".to_string());
+            }
+            return validate_loopback_http_origin(&format!("http://127.0.0.1:{port}"));
+        }
+    }
+    validate_loopback_http_origin(DEFAULT_TTS_ORIGIN)
+}
+
+// ============================================================================
+// 相对/配置化 `*.soulrig` 发现与安全原子落盘
+// ============================================================================
+
+fn collect_soulrig_search_dirs(app_root: Option<&Path>, data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    if let Ok(env_data) = env::var("AGENT_SOUL_DATA") {
+        let d = env_data.trim();
+        if !d.is_empty() {
+            push_unique(PathBuf::from(d).join("avatars").join("soulrig"));
+        }
+    }
+    if let Some(dd) = data_dir {
+        push_unique(dd.join("avatars").join("soulrig"));
+    }
+    if let Some(root) = app_root {
+        let code_dir = resolve_code_dir(root);
+        push_unique(code_dir.join("src").join("web").join("avatars").join("soulrig"));
+        if code_dir != root {
+            push_unique(root.join("src").join("web").join("avatars").join("soulrig"));
+        }
+        push_unique(root.join("data").join("avatars").join("soulrig"));
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                push_unique(dir.join("src").join("web").join("avatars").join("soulrig"));
+                push_unique(dir.join("data").join("avatars").join("soulrig"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                let code_dir = resolve_code_dir(dir);
+                push_unique(code_dir.join("src").join("web").join("avatars").join("soulrig"));
+                push_unique(dir.join("src").join("web").join("avatars").join("soulrig"));
+                push_unique(dir.join("avatars").join("soulrig"));
+                push_unique(dir.join("data").join("avatars").join("soulrig"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    dirs
+}
+
+fn resolve_soulrig_save_dir(app_root: Option<&Path>, data_dir: Option<&Path>) -> PathBuf {
+    if let Some(root) = app_root {
+        let code_dir = resolve_code_dir(root);
+        let web_dir = code_dir.join("src").join("web");
+        if web_dir.is_dir() {
+            return web_dir.join("avatars").join("soulrig");
+        }
+        let root_web = root.join("src").join("web");
+        if root_web.is_dir() {
+            return root_web.join("avatars").join("soulrig");
+        }
+        return root.join("data").join("avatars").join("soulrig");
+    }
+    if let Some(dd) = data_dir {
+        return dd.join("avatars").join("soulrig");
+    }
+    if let Ok(env_data) = env::var("AGENT_SOUL_DATA") {
+        let d = env_data.trim();
+        if !d.is_empty() {
+            return PathBuf::from(d).join("avatars").join("soulrig");
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let web_dir = cwd.join("src").join("web");
+        if web_dir.is_dir() {
+            return web_dir.join("avatars").join("soulrig");
+        }
+        return cwd.join("data").join("avatars").join("soulrig");
+    }
+    PathBuf::from("avatars").join("soulrig")
+}
+
+/// 在给定目录列表中扫描 `*.soulrig` 文件（优先 `yanqing-live.soulrig`，其余按更新时间降序）。
+pub fn discover_soulrig_models_in_dirs(dirs: &[PathBuf]) -> Vec<SoulRigModelEntry> {
+    let mut found: Vec<(SoulRigModelEntry, SystemTime)> = Vec::new();
+    let mut seen_keys: Vec<PathBuf> = Vec::new();
+
+    for dir in dirs {
+        let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let path = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if meta.len() == 0 || meta.len() > MAX_SOULRIG_DOWNLOAD_BYTES as u64 {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("soulrig") {
+                continue;
+            }
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen_keys.contains(&canon) {
+                continue;
+            }
+            seen_keys.push(canon);
+
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model.soulrig");
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("soulrig")
+                .to_string();
+            let is_preferred = file_name.eq_ignore_ascii_case(PREFERRED_SOULRIG_FILENAME);
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+            found.push((
+                SoulRigModelEntry {
+                    id: stem.clone(),
+                    name: stem,
+                    path,
+                    size_bytes: meta.len(),
+                    is_preferred,
+                },
+                modified,
+            ));
+        }
+    }
+
+    found.sort_by(|a, b| {
+        b.0.is_preferred
+            .cmp(&a.0.is_preferred)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    found.into_iter().map(|(entry, _)| entry).collect()
+}
+
+pub fn discover_soulrig_models(
+    app_root: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Vec<SoulRigModelEntry> {
+    let dirs = collect_soulrig_search_dirs(app_root, data_dir);
+    discover_soulrig_models_in_dirs(&dirs)
+}
+
+fn sanitize_soulrig_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let mut collapsed = String::with_capacity(trimmed.len());
+    let mut prev_dash = false;
+    for ch in trimmed.chars().take(64) {
+        if ch == '-' {
+            if !prev_dash {
+                collapsed.push('-');
+                prev_dash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_dash = false;
+        }
+    }
+    let stem = collapsed.trim_matches('-');
+    if stem.is_empty() || is_windows_reserved_name(stem) {
+        "studio-live".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn choose_synced_filename(project_id: &str, project_name: &str) -> String {
+    let lower_id = project_id.to_ascii_lowercase();
+    let lower_name = project_name.to_ascii_lowercase();
+    if lower_id == "yanqing-live"
+        || lower_id.contains("yanqing")
+        || lower_name.contains("yanqing")
+    {
+        return PREFERRED_SOULRIG_FILENAME.to_string();
+    }
+    let stem = sanitize_soulrig_stem(project_id);
+    format!("{stem}.soulrig")
+}
+
+/// 原子写盘（拒绝符号链接父目录与目标、拒绝已存在目录、写 `.part` 并安全替换、失败自动清理 `.part`）。
+pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<usize, String> {
+    if dest.as_os_str().is_empty() {
+        return Err("写入目标路径为空".to_string());
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("安全限制：拒绝通过符号链接写入文件".to_string());
+            }
+            if meta.is_dir() {
+                return Err("写入失败：目标路径是目录而非文件".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取目标文件状态失败: {e}")),
+    }
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        // 拒绝任何已有祖先目录或直接父目录为符号链接
+        let mut cur: Option<&Path> = Some(parent);
+        while let Some(anc) = cur {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            match fs::symlink_metadata(anc) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        return Err("安全限制：拒绝向符号链接目录写入文件".to_string());
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cur = anc.parent();
+                }
+                Err(e) => return Err(format!("读取目标父目录状态失败: {e}")),
+            }
+        }
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+        let parent_meta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("校验目标父目录状态失败: {e}"))?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err("安全限制：目标父目录必须是有效的非符号链接目录".to_string());
+        }
+    }
+
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "目标文件名无效".to_string())?;
+    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let part_path = parent.join(format!(".{file_name}.{pid}.{seq}.part"));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+            .map_err(|e| format!("创建临时文件失败: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("刷盘临时文件失败: {e}"))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    if fs::rename(&part_path, dest).is_ok() {
+        return Ok(bytes.len());
+    }
+
+    // Windows 覆盖已存在文件时安全换入（先用 symlink_metadata 确认非符号链接普通文件，挪为 .bak，再 rename，失败则回滚）
+    let bak_path = parent.join(format!(".{file_name}.{pid}.{seq}.bak"));
+    let had_existing = match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&part_path);
+                return Err("安全限制：拒绝覆盖符号链接目标文件".to_string());
+            }
+            if !meta.is_file() {
+                let _ = fs::remove_file(&part_path);
+                return Err("写入失败：目标路径不是普通文件".to_string());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("读取目标文件状态失败: {e}"));
+        }
+    };
+    if had_existing {
+        if let Err(e) = fs::rename(dest, &bak_path) {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!("替换旧模型文件失败: {e}"));
+        }
+    }
+    match fs::rename(&part_path, dest) {
+        Ok(()) => {
+            if had_existing {
+                let _ = fs::remove_file(&bak_path);
+            }
+            Ok(bytes.len())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            if had_existing {
+                let _ = fs::rename(&bak_path, dest);
+            }
+            Err(format!("原子落盘重命名失败: {e}"))
+        }
+    }
+}
+
+// ============================================================================
+// 本机回环 HTTP 客户端（基于 hyper 1.x + tokio，零 Origin 头，严格上限与超时）
+// ============================================================================
+
+async fn loopback_http_request(
+    origin: &str,
+    method: Method,
+    path_and_query: &str,
+    content_type: Option<&str>,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<(StatusCode, Vec<u8>), String> {
+    let safe_origin = validate_loopback_http_origin(origin)?;
+    let parsed = Url::parse(&safe_origin).map_err(|e| format!("地址解析失败: {e}"))?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "缺少端口号".to_string())?;
+    let connect_addr = format!("{host}:{port}");
+    let host_header = format!("{host}:{port}");
+
+    let fut = async move {
+        let stream = TcpStream::connect(&connect_addr)
+            .await
+            .map_err(|e| format!("无法连接本机服务 {connect_addr}: {e}"))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("本机 HTTP 握手失败: {e}"))?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let payload = body.unwrap_or_default();
+        // 严禁附加 Origin 请求头（满足本机 Agent 通道安全守卫）
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header("Host", host_header)
+            .header("Accept", "*/*")
+            .header("Connection", "close");
+
+        if let Some(ct) = content_type {
+            builder = builder.header("Content-Type", ct);
+        }
+
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| format!("构造 HTTP 请求失败: {e}"))?;
+
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("发送 HTTP 请求失败: {e}"))?;
+        let status = resp.status();
+
+        let mut resp_body = resp.into_body();
+        let mut collected = Vec::new();
+        while let Some(frame_res) = resp_body.frame().await {
+            let frame = frame_res.map_err(|e| format!("读取响应流失败: {e}"))?;
+            if let Some(chunk) = frame.data_ref() {
+                if collected.len().saturating_add(chunk.len()) > max_response_bytes {
+                    return Err(format!(
+                        "响应体积超过安全上限 ({max_response_bytes} 字节)"
+                    ));
+                }
+                collected.extend_from_slice(chunk);
+            }
+        }
+        Ok::<(StatusCode, Vec<u8>), String>((status, collected))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("本机服务响应超时 ({}s)", timeout.as_secs()))?
+}
+
+fn run_single_thread_async<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建异步运行时失败: {e}"))?;
+    rt.block_on(fut)
+}
+
+fn parse_studio_rigs_json(bytes: &[u8]) -> Result<Vec<StudioRigSummary>, String> {
+    let val: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("解析工坊模型列表 JSON 失败: {e}"))?;
+    let data = val.get("data").unwrap_or(&val);
+    let arr = data
+        .get("projects")
+        .or_else(|| data.get("rigs"))
+        .or_else(|| if data.is_array() { Some(data) } else { None })
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "工坊响应中缺少工程列表字段".to_string())?;
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let updated_at = item
+            .get("updatedAt")
+            .or_else(|| item.get("updated_at"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        out.push(StudioRigSummary {
+            id: id.to_string(),
+            name,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+fn pick_best_studio_rig(list: &[StudioRigSummary]) -> Option<&StudioRigSummary> {
+    if list.is_empty() {
+        return None;
+    }
+    let rig_priority = |item: &StudioRigSummary| -> u8 {
+        let lower_id = item.id.to_ascii_lowercase();
+        let lower_name = item.name.to_ascii_lowercase();
+        if lower_id == "yanqing-live"
+            || lower_id.contains("yanqing")
+            || lower_name.contains("yanqing")
+        {
+            2
+        } else if lower_id.contains("live") || lower_name.contains("live") {
+            1
+        } else {
+            0
+        }
+    };
+    let mut ranked: Vec<&StudioRigSummary> = list.iter().collect();
+    ranked.sort_by(|a, b| {
+        rig_priority(b)
+            .cmp(&rig_priority(a))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ranked.into_iter().next()
+}
+
+/// 纯 RFC 3986 path-segment 百分号编码（拒绝空、`.`、`..`、`/`、`\` 与控制字符；空格编码为 `%20` 而非 `+`）。
+fn encode_uri_segment(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw == "." || raw == ".." {
+        return Err("安全限制：非法的工程路径标识符".to_string());
+    }
+    if raw
+        .chars()
+        .any(|c| c == '/' || c == '\\' || c.is_control())
+    {
+        return Err("安全限制：工程路径标识符包含非法分隔符或控制字符".to_string());
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    Ok(out)
+}
+
+fn sync_latest_from_studio_blocking(
+    origin: &str,
+    save_dir: &Path,
+) -> Result<StudioSyncPayload, String> {
+    let safe_origin = validate_loopback_http_origin(origin)?;
+    run_single_thread_async(async move {
+        let (list_status, list_bytes) = loopback_http_request(
+            &safe_origin,
+            Method::GET,
+            "/api/v1/agent/rigs",
+            None,
+            None,
+            Duration::from_secs(8),
+            MAX_JSON_LIST_BYTES,
+        )
+        .await?;
+        if !list_status.is_success() {
+            return Err(format!(
+                "Creative Studio 返回 HTTP {}，无法读取活体工程列表",
+                list_status.as_u16()
+            ));
+        }
+
+        let rigs = parse_studio_rigs_json(&list_bytes)?;
+        let target = pick_best_studio_rig(&rigs)
+            .ok_or_else(|| "Creative Studio 中尚未创建任何 SoulRig 工程".to_string())?;
+
+        let encoded_id = encode_uri_segment(&target.id)?;
+        let export_path = format!("/api/v1/agent/rigs/{encoded_id}/export/soulrig");
+        let (dl_status, soulrig_bytes) = loopback_http_request(
+            &safe_origin,
+            Method::GET,
+            &export_path,
+            None,
+            None,
+            Duration::from_secs(25),
+            MAX_SOULRIG_DOWNLOAD_BYTES,
+        )
+        .await?;
+        if !dl_status.is_success() {
+            return Err(format!(
+                "导出工程「{}」失败 (HTTP {})",
+                target.name,
+                dl_status.as_u16()
+            ));
+        }
+        if soulrig_bytes.is_empty() {
+            return Err("Creative Studio 返回了空的 .soulrig 字节流".to_string());
+        }
+
+        // 先在内存中做完整 CRC32 与拓扑校验，确认有效后再原子落盘
+        let doc = read_soulrig_bytes(&soulrig_bytes)
+            .map_err(|e| format!("校验 .soulrig 模型失败: {e}"))?;
+
+        let file_name = choose_synced_filename(&target.id, &doc.name);
+        let dest_path = save_dir.join(file_name);
+        let byte_len = write_bytes_atomic(&dest_path, &soulrig_bytes)?;
+
+        Ok(StudioSyncPayload {
+            saved_path: dest_path,
+            doc,
+            byte_len,
+        })
+    })
+}
+
+fn fetch_local_tts_wav_blocking(origin: &str, text: &str) -> Result<DecodedWavAudio, String> {
+    let safe_origin = validate_loopback_http_origin(origin)?;
+    let payload = serde_json::to_vec(&json!({
+        "model": "tts-1",
+        "voice": "yanqing",
+        "input": text,
+        "response_format": "wav",
+    }))
+    .map_err(|e| format!("序列化 TTS 请求失败: {e}"))?;
+
+    run_single_thread_async(async move {
+        let (status, wav_bytes) = loopback_http_request(
+            &safe_origin,
+            Method::POST,
+            "/v1/audio/speech",
+            Some("application/json; charset=utf-8"),
+            Some(payload),
+            Duration::from_secs(30),
+            MAX_TTS_WAV_BYTES,
+        )
+        .await?;
+
+        if !status.is_success() {
+            return Err(format!(
+                "本机语音服务返回 HTTP {}，请确认 TTS 引擎状态",
+                status.as_u16()
+            ));
+        }
+        if wav_bytes.is_empty() {
+            return Err("本机语音服务返回了空的 WAV 数据".to_string());
+        }
+        decode_wav_pcm(&wav_bytes)
+    })
+}
+
+// ============================================================================
+// 纯 Rust RIFF/WAVE PCM 解码器（支持 8/16/24/32-bit PCM 与 32-bit Float）
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum WavFormatKind {
+    PcmU8,
+    PcmI16,
+    PcmI24,
+    PcmI32,
+    Float32,
+}
+
+#[derive(Clone, Copy)]
+struct WavFmt {
+    channels: u16,
+    sample_rate: u32,
+    kind: WavFormatKind,
+    bytes_per_sample: usize,
+}
+
+fn parse_wav_fmt(payload: &[u8]) -> Result<WavFmt, String> {
+    if payload.len() < 16 {
+        return Err("WAV fmt 块过短".to_string());
+    }
+    let format_tag = u16::from_le_bytes([payload[0], payload[1]]);
+    let channels = u16::from_le_bytes([payload[2], payload[3]]);
+    let sample_rate = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let bits_per_sample = u16::from_le_bytes([payload[14], payload[15]]);
+
+    if channels == 0 || channels > 8 {
+        return Err(format!("不支持的 WAV 声道数: {channels}"));
+    }
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(format!("不支持的 WAV 采样率: {sample_rate}"));
+    }
+
+    let effective_tag = if format_tag == 0xFFFE && payload.len() >= 40 {
+        u16::from_le_bytes([payload[24], payload[25]])
+    } else {
+        format_tag
+    };
+
+    let (kind, bytes_per_sample) = match (effective_tag, bits_per_sample) {
+        (1, 8) => (WavFormatKind::PcmU8, 1),
+        (1, 16) => (WavFormatKind::PcmI16, 2),
+        (1, 24) => (WavFormatKind::PcmI24, 3),
+        (1, 32) => (WavFormatKind::PcmI32, 4),
+        (3, 32) => (WavFormatKind::Float32, 4),
+        _ => {
+            return Err(format!(
+                "不支持的 WAV 编码格式 (tag={effective_tag}, bits={bits_per_sample})"
+            ));
+        }
+    };
+
+    Ok(WavFmt {
+        channels,
+        sample_rate,
+        kind,
+        bytes_per_sample,
+    })
+}
+
+#[inline]
+fn decode_sample_f32(raw: &[u8], kind: WavFormatKind) -> f32 {
+    match kind {
+        WavFormatKind::PcmU8 => ((raw[0] as f32) - 128.0) / 128.0,
+        WavFormatKind::PcmI16 => i16::from_le_bytes([raw[0], raw[1]]) as f32 / 32768.0,
+        WavFormatKind::PcmI24 => {
+            let sign_ext = if raw[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+            let v = i32::from_le_bytes([raw[0], raw[1], raw[2], sign_ext]);
+            (v as f32 / 8_388_608.0).clamp(-1.0, 1.0)
+        }
+        WavFormatKind::PcmI32 => {
+            (i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64 / 2_147_483_648.0) as f32
+        }
+        WavFormatKind::Float32 => {
+            let v = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// 纯 Rust 零依赖解析 RIFF/WAVE PCM 字节，产出播放用 16-bit PCM 与口型用单声道 `f32` 序列。
+pub fn decode_wav_pcm(bytes: &[u8]) -> Result<DecodedWavAudio, String> {
+    if bytes.len() > MAX_TTS_WAV_BYTES {
+        return Err(format!(
+            "WAV 音频体积超过安全上限 ({} > {MAX_TTS_WAV_BYTES} 字节)",
+            bytes.len()
+        ));
+    }
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("无效的 WAV 音频头（缺少 RIFF/WAVE 标识）".to_string());
+    }
+
+    let mut offset = 12usize;
+    let mut fmt_opt: Option<WavFmt> = None;
+    let mut data_opt: Option<&[u8]> = None;
+
+    while offset < bytes.len() {
+        if bytes.len() - offset < 8 {
+            if fmt_opt.is_some() && data_opt.is_some() {
+                break;
+            }
+            return Err("WAV chunk 头部截断".to_string());
+        }
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        offset += 8;
+
+        let remaining = bytes.len() - offset;
+        let payload_len = if id == b"data" && size == (u32::MAX as usize) {
+            remaining
+        } else if size > remaining {
+            return Err("WAV chunk 长度超出文件范围".to_string());
+        } else {
+            size
+        };
+
+        let payload = &bytes[offset..offset + payload_len];
+        match id {
+            b"fmt " => fmt_opt = Some(parse_wav_fmt(payload)?),
+            b"data" => data_opt = Some(payload),
+            _ => {}
+        }
+
+        let padded = payload_len.saturating_add(payload_len & 1);
+        offset = offset.saturating_add(padded);
+    }
+
+    let fmt = fmt_opt.ok_or_else(|| "WAV 缺少 fmt 块".to_string())?;
+    let data = data_opt.ok_or_else(|| "WAV 缺少 data 块".to_string())?;
+    let frame_stride = fmt
+        .bytes_per_sample
+        .checked_mul(fmt.channels as usize)
+        .ok_or_else(|| "WAV 帧步长计算溢出".to_string())?;
+    if frame_stride == 0 {
+        return Err("WAV 帧步长为 0".to_string());
+    }
+    let frames = data.len() / frame_stride;
+    if frames == 0 {
+        return Err("WAV 音频为空（0 采样帧）".to_string());
+    }
+    if frames > MAX_WAV_FRAMES {
+        return Err(format!(
+            "WAV 采样帧数超过安全上限 ({frames} > {MAX_WAV_FRAMES})"
+        ));
+    }
+
+    let out_channels: u16 = if fmt.channels == 1 { 1 } else { 2 };
+    let pcm_cap = frames
+        .checked_mul(out_channels as usize)
+        .ok_or_else(|| "WAV PCM 缓冲区容量计算溢出".to_string())?;
+    let mut pcm_i16 = Vec::with_capacity(pcm_cap);
+    let mut mono_f32 = Vec::with_capacity(frames);
+
+    for f in 0..frames {
+        let base = f * frame_stride;
+        if fmt.channels == 1 {
+            let s = decode_sample_f32(&data[base..base + fmt.bytes_per_sample], fmt.kind)
+                .clamp(-1.0, 1.0);
+            mono_f32.push(s);
+            pcm_i16.push((s * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+        } else {
+            let mut sum = 0.0_f32;
+            let mut left = 0.0_f32;
+            let mut right = 0.0_f32;
+            for ch in 0..(fmt.channels as usize) {
+                let off = base + ch * fmt.bytes_per_sample;
+                let s = decode_sample_f32(&data[off..off + fmt.bytes_per_sample], fmt.kind)
+                    .clamp(-1.0, 1.0);
+                if ch == 0 {
+                    left = s;
+                } else if ch == 1 {
+                    right = s;
+                }
+                sum += s;
+            }
+            let mono = (sum / fmt.channels as f32).clamp(-1.0, 1.0);
+            mono_f32.push(mono);
+            pcm_i16.push((left * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+            pcm_i16.push((right * 32767.0).round().clamp(-32768.0, 32767.0) as i16);
+        }
+    }
+
+    let duration_ms = ((frames as u64).saturating_mul(1000)) / (fmt.sample_rate as u64).max(1);
+    Ok(DecodedWavAudio {
+        sample_rate: fmt.sample_rate,
+        channels: out_channels,
+        pcm_i16,
+        mono_f32,
+        duration_ms: duration_ms.max(1),
+    })
+}
+
+/// 生成一段纯离线多音节模拟语流 PCM（供单元测试与离线验证使用）。
+#[cfg(test)]
+pub fn synthesize_simulated_speech_pcm(sample_rate: u32, duration_sec: f32) -> Vec<f32> {
+    use std::f32::consts::TAU;
+    let sr = sample_rate.max(8_000) as f32;
+    let total = (sr * duration_sec.clamp(0.4, 8.0)).round() as usize;
+    let mut out = Vec::with_capacity(total);
+    const SYLLABLES: [(f32, f32, f32); 8] = [
+        (0.08, 0.30, 0.48),
+        (0.36, 0.62, 0.62),
+        (0.72, 0.96, 0.42),
+        (1.04, 1.32, 0.68),
+        (1.42, 1.66, 0.50),
+        (1.80, 2.08, 0.64),
+        (2.16, 2.42, 0.46),
+        (2.50, 2.78, 0.56),
+    ];
+    for i in 0..total {
+        let t = i as f32 / sr;
+        let mut env = 0.0_f32;
+        for &(s, e, amp) in &SYLLABLES {
+            if t >= s && t <= e {
+                let u = (t - s) / (e - s).max(1e-4);
+                let shape = (u * PI).sin().powf(0.8);
+                env = env.max(shape * amp);
+            }
+        }
+        let carrier = (TAU * 235.0 * t).sin() * 0.65 + (TAU * 470.0 * t).sin() * 0.35;
+        out.push((carrier * env).clamp(-1.0, 1.0));
+    }
+    out
+}
+
+// ============================================================================
+// 轻量纯 Rust Windows `winmm.dll` 实时流式 PCM 播放器（非 Windows / 无声卡优雅静默时钟）
+// ============================================================================
+
+struct PcmPlaybackHandle {
+    stop_flag: Arc<AtomicBool>,
+    playing: Arc<AtomicBool>,
+    pos_ms: Arc<AtomicU64>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PcmPlaybackHandle {
+    fn spawn(
+        sample_rate: u32,
+        channels: u16,
+        pcm_i16: Vec<i16>,
+        duration_ms: u64,
+        repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(AtomicBool::new(true));
+        let pos_ms = Arc::new(AtomicU64::new(0));
+
+        let stop_bg = Arc::clone(&stop_flag);
+        let playing_bg = Arc::clone(&playing);
+        let pos_bg = Arc::clone(&pos_ms);
+
+        let worker = thread::Builder::new()
+            .name("agentsoul-winmm-tts".to_string())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    match winmm_player::play_pcm_stream(
+                        sample_rate,
+                        channels,
+                        &pcm_i16,
+                        &stop_bg,
+                        &pos_bg,
+                    ) {
+                        winmm_player::WinMmPlayOutcome::OpenFailed => {
+                            run_silent_realtime_clock(duration_ms, &stop_bg, &pos_bg);
+                        }
+                        winmm_player::WinMmPlayOutcome::Completed
+                        | winmm_player::WinMmPlayOutcome::DeviceLostMidStream => {}
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (sample_rate, channels, pcm_i16);
+                    run_silent_realtime_clock(duration_ms, &stop_bg, &pos_bg);
+                }
+                playing_bg.store(false, Ordering::Release);
+                if let Ok(guard) = repaint_ctx.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .ok();
+
+        if worker.is_none() {
+            playing.store(false, Ordering::Release);
+        }
+
+        Self {
+            stop_flag,
+            playing,
+            pos_ms,
+            worker,
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire)
+    }
+
+    fn position_ms(&self) -> u64 {
+        self.pos_ms.load(Ordering::Acquire)
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        self.playing.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for PcmPlaybackHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_silent_realtime_clock(duration_ms: u64, stop_flag: &AtomicBool, pos_ms: &AtomicU64) {
+    let started = Instant::now();
+    while !stop_flag.load(Ordering::Acquire) {
+        let elapsed = started.elapsed().as_millis() as u64;
+        pos_ms.store(elapsed.min(duration_ms), Ordering::Release);
+        if elapsed >= duration_ms {
+            break;
+        }
+        thread::sleep(Duration::from_millis(12));
+    }
+}
+
+#[cfg(windows)]
+mod winmm_player {
+    use std::ffi::c_void;
+    use std::mem::{offset_of, size_of};
+    use std::ptr::{self, addr_of};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    type HWaveOut = *mut c_void;
+    type MmResult = u32;
+
+    const MMSYSERR_NOERROR: MmResult = 0;
+    const WAVERR_STILLPLAYING: MmResult = 33;
+    const WAVE_MAPPER: u32 = u32::MAX;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const CALLBACK_NULL: u32 = 0;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const WHDR_PREPARED: u32 = 0x0000_0002;
+    const RING_SLOTS: usize = 3;
+    const MAX_CHANNELS: u16 = 8;
+    const UNPREPARE_RETRY_ATTEMPTS: usize = 20;
+    const UNPREPARE_RETRY_SLEEP_MS: u64 = 5;
+
+    pub(super) enum WinMmPlayOutcome {
+        /// 正常播完或收到外部主动停止信号
+        Completed,
+        /// `waveOutOpen` 失败（系统无可用音频设备或被独占），可回退静默实时时钟
+        OpenFailed,
+        /// 播放中途音频设备丢失/写入失败，直接收尾不倒带从 0 重播
+        DeviceLostMidStream,
+    }
+
+    /// 对应 Win32 `WAVEFORMATEX`：
+    /// - Win32 SDK 在 `#pragma pack(1)` 下精确为 18 字节，各字段偏移为 0/2/4/8/12/14/16；
+    /// - Rust `#[repr(C)]` 下因最大字段对齐为 4 (`u32`)，`size_of::<WaveFormatEx>()` 为 20 字节（末 2 字节尾填充），
+    ///   前 18 字节布局与 Win32 `WAVEFORMATEX` 逐字节完全一致，`waveOutOpen` 在 `WAVE_FORMAT_PCM` (`cb_size == 0`) 下仅读取前 18 字节。
+    #[repr(C)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    impl WaveHdr {
+        fn zeroed() -> Self {
+            Self {
+                lp_data: ptr::null_mut(),
+                dw_buffer_length: 0,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: 0,
+                dw_loops: 0,
+                lp_next: ptr::null_mut(),
+                reserved: 0,
+            }
+        }
+    }
+
+    const _: () = {
+        assert!(size_of::<WaveFormatEx>() == 20);
+        assert!(offset_of!(WaveFormatEx, w_format_tag) == 0);
+        assert!(offset_of!(WaveFormatEx, n_channels) == 2);
+        assert!(offset_of!(WaveFormatEx, n_samples_per_sec) == 4);
+        assert!(offset_of!(WaveFormatEx, n_avg_bytes_per_sec) == 8);
+        assert!(offset_of!(WaveFormatEx, n_block_align) == 12);
+        assert!(offset_of!(WaveFormatEx, w_bits_per_sample) == 14);
+        assert!(offset_of!(WaveFormatEx, cb_size) == 16);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(size_of::<WaveHdr>() == 48);
+            assert!(offset_of!(WaveHdr, lp_data) == 0);
+            assert!(offset_of!(WaveHdr, dw_buffer_length) == 8);
+            assert!(offset_of!(WaveHdr, dw_bytes_recorded) == 12);
+            assert!(offset_of!(WaveHdr, dw_user) == 16);
+            assert!(offset_of!(WaveHdr, dw_flags) == 24);
+            assert!(offset_of!(WaveHdr, dw_loops) == 28);
+            assert!(offset_of!(WaveHdr, lp_next) == 32);
+            assert!(offset_of!(WaveHdr, reserved) == 40);
+        }
+
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert!(size_of::<WaveHdr>() == 32);
+            assert!(offset_of!(WaveHdr, lp_data) == 0);
+            assert!(offset_of!(WaveHdr, dw_buffer_length) == 4);
+            assert!(offset_of!(WaveHdr, dw_bytes_recorded) == 8);
+            assert!(offset_of!(WaveHdr, dw_user) == 12);
+            assert!(offset_of!(WaveHdr, dw_flags) == 16);
+            assert!(offset_of!(WaveHdr, dw_loops) == 20);
+            assert!(offset_of!(WaveHdr, lp_next) == 24);
+            assert!(offset_of!(WaveHdr, reserved) == 28);
+        }
+    };
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveOutOpen(
+            phwo: *mut HWaveOut,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> MmResult;
+        fn waveOutPrepareHeader(hwo: HWaveOut, pwh: *mut WaveHdr, cbwh: u32) -> MmResult;
+        fn waveOutUnprepareHeader(hwo: HWaveOut, pwh: *mut WaveHdr, cbwh: u32) -> MmResult;
+        fn waveOutWrite(hwo: HWaveOut, pwh: *mut WaveHdr, cbwh: u32) -> MmResult;
+        fn waveOutReset(hwo: HWaveOut) -> MmResult;
+        fn waveOutClose(hwo: HWaveOut) -> MmResult;
+    }
+
+    /// 音频环形槽位：PCM 缓冲区经 `Box::into_raw` 转为裸指针管理，确保 `in_flight == true` 期间
+    /// 绝不产生 `Box<[i16]>` / `&mut [i16]` 的 Rust `noalias`/`Unique` 别名。
+    struct Slot {
+        hdr: *mut WaveHdr,
+        buf_ptr: *mut i16,
+        buf_len: usize,
+        in_flight: bool,
+        prepared: bool,
+    }
+
+    struct WaveOutGuard {
+        handle: HWaveOut,
+        slots: Vec<Slot>,
+    }
+
+    impl Drop for WaveOutGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = waveOutReset(self.handle);
+                let hdr_size = size_of::<WaveHdr>() as u32;
+                let mut slot_reclaimable = vec![false; self.slots.len()];
+
+                // 有界轮询等待驱动归还全部已提交缓冲（WHDR_DONE）并成功 unprepare（兼容 WAVERR_STILLPLAYING）
+                for attempt in 0..UNPREPARE_RETRY_ATTEMPTS {
+                    let mut all_settled = true;
+                    for (idx, slot) in self.slots.iter_mut().enumerate() {
+                        if slot_reclaimable[idx] {
+                            continue;
+                        }
+                        if slot.hdr.is_null() {
+                            slot_reclaimable[idx] = true;
+                            continue;
+                        }
+                        let flags = ptr::read_volatile(addr_of!((*slot.hdr).dw_flags));
+                        let driver_done = !slot.in_flight || (flags & WHDR_DONE) != 0;
+                        if !driver_done {
+                            all_settled = false;
+                            continue;
+                        }
+                        let needs_unprepare = slot.prepared || (flags & WHDR_PREPARED) != 0;
+                        if needs_unprepare {
+                            let res = waveOutUnprepareHeader(self.handle, slot.hdr, hdr_size);
+                            if res == MMSYSERR_NOERROR {
+                                slot.prepared = false;
+                                slot.in_flight = false;
+                                slot_reclaimable[idx] = true;
+                            } else if res == WAVERR_STILLPLAYING {
+                                all_settled = false;
+                            } else {
+                                // 非 STILLPLAYING 错误时复核 WHDR_PREPARED；未确认解除则保守跳过回收，绝不 UAF
+                                let post_flags = ptr::read_volatile(addr_of!((*slot.hdr).dw_flags));
+                                if (post_flags & WHDR_PREPARED) == 0 && !slot.in_flight {
+                                    slot.prepared = false;
+                                    slot_reclaimable[idx] = true;
+                                } else {
+                                    all_settled = false;
+                                }
+                            }
+                        } else {
+                            slot.in_flight = false;
+                            slot_reclaimable[idx] = true;
+                        }
+                    }
+                    if all_settled {
+                        break;
+                    }
+                    if attempt + 1 < UNPREPARE_RETRY_ATTEMPTS {
+                        thread::sleep(Duration::from_millis(UNPREPARE_RETRY_SLEEP_MS));
+                    }
+                }
+
+                // `waveOutClose` 同样对 `WAVERR_STILLPLAYING` 做有界轮询重试
+                for attempt in 0..UNPREPARE_RETRY_ATTEMPTS {
+                    let close_res = waveOutClose(self.handle);
+                    if close_res == MMSYSERR_NOERROR || close_res != WAVERR_STILLPLAYING {
+                        break;
+                    }
+                    for (idx, slot) in self.slots.iter_mut().enumerate() {
+                        if !slot_reclaimable[idx] && !slot.hdr.is_null() {
+                            let flags = ptr::read_volatile(addr_of!((*slot.hdr).dw_flags));
+                            if !slot.in_flight || (flags & WHDR_DONE) != 0 {
+                                let ures = waveOutUnprepareHeader(self.handle, slot.hdr, hdr_size);
+                                if ures == MMSYSERR_NOERROR {
+                                    slot.prepared = false;
+                                    slot.in_flight = false;
+                                    slot_reclaimable[idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    if attempt + 1 < UNPREPARE_RETRY_ATTEMPTS {
+                        thread::sleep(Duration::from_millis(UNPREPARE_RETRY_SLEEP_MS));
+                    }
+                }
+
+                // 仅当确认驱动已归还且 unprepare 成功时才回收对应 hdr 与 buf；
+                // 极端驱动卡死场景宁可跳过回收也不触发 Use-After-Free。
+                for (idx, slot) in self.slots.iter_mut().enumerate() {
+                    if !slot_reclaimable[idx] {
+                        continue;
+                    }
+                    if !slot.hdr.is_null() {
+                        drop(Box::from_raw(slot.hdr));
+                        slot.hdr = ptr::null_mut();
+                    }
+                    if !slot.buf_ptr.is_null() {
+                        let raw_slice = ptr::slice_from_raw_parts_mut(slot.buf_ptr, slot.buf_len);
+                        drop(Box::from_raw(raw_slice));
+                        slot.buf_ptr = ptr::null_mut();
+                        slot.buf_len = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 流式播放 16-bit PCM；严格区分 `waveOutOpen` 失败（可回退静默时钟）与播放中途设备丢失（直接收尾不倒带）。
+    pub(super) fn play_pcm_stream(
+        sample_rate: u32,
+        channels: u16,
+        pcm_i16: &[i16],
+        stop_flag: &AtomicBool,
+        pos_ms: &AtomicU64,
+    ) -> WinMmPlayOutcome {
+        if pcm_i16.is_empty() || sample_rate == 0 || channels == 0 || channels > MAX_CHANNELS {
+            return WinMmPlayOutcome::Completed;
+        }
+        let block_align = channels.saturating_mul(2);
+        let fmt = WaveFormatEx {
+            w_format_tag: WAVE_FORMAT_PCM,
+            n_channels: channels,
+            n_samples_per_sec: sample_rate,
+            n_avg_bytes_per_sec: sample_rate.saturating_mul(block_align as u32),
+            n_block_align: block_align,
+            w_bits_per_sample: 16,
+            cb_size: 0,
+        };
+
+        let mut handle: HWaveOut = ptr::null_mut();
+        let open_res = unsafe {
+            waveOutOpen(
+                &mut handle,
+                WAVE_MAPPER,
+                &fmt,
+                0,
+                0,
+                CALLBACK_NULL,
+            )
+        };
+        if open_res != MMSYSERR_NOERROR || handle.is_null() {
+            return WinMmPlayOutcome::OpenFailed;
+        }
+
+        // 每块约 40ms 缓冲，兼顾低延迟停止响应与零卡顿
+        let chunk_frames = ((sample_rate as usize) / 25).clamp(512, 4096);
+        let chunk_samples = chunk_frames * (channels as usize);
+        let mut slots = Vec::with_capacity(RING_SLOTS);
+        for _ in 0..RING_SLOTS {
+            let boxed_slice: Box<[i16]> = vec![0i16; chunk_samples].into_boxed_slice();
+            let raw_slice: *mut [i16] = Box::into_raw(boxed_slice);
+            slots.push(Slot {
+                hdr: Box::into_raw(Box::new(WaveHdr::zeroed())),
+                buf_ptr: raw_slice as *mut i16,
+                buf_len: chunk_samples,
+                in_flight: false,
+                prepared: false,
+            });
+        }
+
+        let mut guard = WaveOutGuard { handle, slots };
+        let hdr_size = size_of::<WaveHdr>() as u32;
+        let total_samples = pcm_i16.len();
+        let total_frames = (total_samples / (channels as usize)).max(1);
+        let total_ms = ((total_frames as u64) * 1000) / (sample_rate as u64).max(1);
+        let mut cursor = 0usize;
+        let started = Instant::now();
+
+        loop {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+
+            let mut in_flight_count = 0usize;
+            for slot in &mut guard.slots {
+                if !slot.in_flight {
+                    continue;
+                }
+                let flags = unsafe { ptr::read_volatile(addr_of!((*slot.hdr).dw_flags)) };
+                if (flags & WHDR_DONE) != 0 {
+                    if slot.prepared {
+                        let ures = unsafe {
+                            waveOutUnprepareHeader(guard.handle, slot.hdr, hdr_size)
+                        };
+                        if ures == MMSYSERR_NOERROR {
+                            slot.prepared = false;
+                            slot.in_flight = false;
+                        } else if ures == WAVERR_STILLPLAYING {
+                            in_flight_count += 1;
+                        } else {
+                            return WinMmPlayOutcome::DeviceLostMidStream;
+                        }
+                    } else {
+                        slot.in_flight = false;
+                    }
+                } else {
+                    in_flight_count += 1;
+                }
+            }
+
+            for (idx, slot) in guard.slots.iter_mut().enumerate() {
+                if cursor >= total_samples || slot.in_flight || slot.prepared {
+                    continue;
+                }
+                let take = (total_samples - cursor).min(slot.buf_len);
+                // 仅在 `!slot.in_flight && !slot.prepared` 时创建极短生命周期切片写入 PCM
+                unsafe {
+                    let dst = std::slice::from_raw_parts_mut(slot.buf_ptr, take);
+                    dst.copy_from_slice(&pcm_i16[cursor..cursor + take]);
+                }
+                cursor += take;
+
+                let Some(byte_len) = take
+                    .checked_mul(size_of::<i16>())
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return WinMmPlayOutcome::DeviceLostMidStream;
+                };
+                let data_ptr = slot.buf_ptr as *mut u8;
+                unsafe {
+                    (*slot.hdr).lp_data = data_ptr;
+                    (*slot.hdr).dw_buffer_length = byte_len;
+                    (*slot.hdr).dw_bytes_recorded = 0;
+                    (*slot.hdr).dw_user = idx;
+                    (*slot.hdr).dw_flags = 0;
+                    (*slot.hdr).dw_loops = 0;
+                    (*slot.hdr).lp_next = ptr::null_mut();
+                    (*slot.hdr).reserved = 0;
+
+                    if waveOutPrepareHeader(guard.handle, slot.hdr, hdr_size) != MMSYSERR_NOERROR {
+                        return WinMmPlayOutcome::DeviceLostMidStream;
+                    }
+                    slot.prepared = true;
+
+                    if waveOutWrite(guard.handle, slot.hdr, hdr_size) != MMSYSERR_NOERROR {
+                        let ures = waveOutUnprepareHeader(guard.handle, slot.hdr, hdr_size);
+                        if ures == MMSYSERR_NOERROR {
+                            slot.prepared = false;
+                        }
+                        return WinMmPlayOutcome::DeviceLostMidStream;
+                    }
+                }
+                slot.in_flight = true;
+                in_flight_count += 1;
+            }
+
+            let elapsed = started.elapsed().as_millis() as u64;
+            pos_ms.store(elapsed.min(total_ms), Ordering::Release);
+
+            if cursor >= total_samples && in_flight_count == 0 {
+                pos_ms.store(total_ms, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        WinMmPlayOutcome::Completed
+    }
+}
+
+// ============================================================================
+// 7 态 `Live2DAction` 表情映射与热点瞬态脉冲状态
+// ============================================================================
+
+/// 返回 7 态动作对应的目标参数配置：
+/// - `base_expr`: 写入 `behavior.update` 前的基础表情参数（眼开度 / 眉毛 / 嘴型）；
+/// - `pose_delta`: 在 `behavior.update` 之后叠加到追视姿态上的头/身/眼球姿态增量（不与追视冲突）。
+fn action_expression_targets(action: Live2DAction) -> (&'static [(&'static str, f32)], &'static [(&'static str, f32)], f32) {
+    match action {
+        Live2DAction::Idle => (
+            &[
+                (PARAM_EYE_L_OPEN, 1.0),
+                (PARAM_EYE_R_OPEN, 1.0),
+                (PARAM_BROW_L_Y, 0.0),
+                (PARAM_BROW_R_Y, 0.0),
+                (PARAM_MOUTH_FORM, 0.28),
+                (PARAM_MOUTH_OPEN_Y, 0.0),
+            ],
+            &[
+                (PARAM_ANGLE_X, 0.0),
+                (PARAM_ANGLE_Y, 0.0),
+                (PARAM_ANGLE_Z, 0.0),
+                (PARAM_BODY_ANGLE_X, 0.0),
+                (PARAM_BODY_ANGLE_Y, 0.0),
+                (PARAM_BODY_ANGLE_Z, 0.0),
+                (PARAM_EYE_BALL_X, 0.0),
+                (PARAM_EYE_BALL_Y, 0.0),
+            ],
+            3.6,
+        ),
+        Live2DAction::Think => (
+            &[
+                (PARAM_EYE_L_OPEN, 0.84),
+                (PARAM_EYE_R_OPEN, 0.84),
+                (PARAM_BROW_L_Y, 0.28),
+                (PARAM_BROW_R_Y, -0.24),
+                (PARAM_MOUTH_FORM, -0.14),
+                (PARAM_MOUTH_OPEN_Y, 0.04),
+            ],
+            &[
+                (PARAM_ANGLE_X, 8.5),
+                (PARAM_ANGLE_Y, 5.5),
+                (PARAM_ANGLE_Z, -9.5),
+                (PARAM_BODY_ANGLE_X, 2.0),
+                (PARAM_BODY_ANGLE_Y, 1.0),
+                (PARAM_BODY_ANGLE_Z, -2.0),
+                (PARAM_EYE_BALL_X, 0.34),
+                (PARAM_EYE_BALL_Y, 0.36),
+            ],
+            4.0,
+        ),
+        Live2DAction::Happy => (
+            &[
+                (PARAM_EYE_L_OPEN, 0.74),
+                (PARAM_EYE_R_OPEN, 0.74),
+                (PARAM_BROW_L_Y, 0.42),
+                (PARAM_BROW_R_Y, 0.42),
+                (PARAM_MOUTH_FORM, 0.96),
+                (PARAM_MOUTH_OPEN_Y, 0.22),
+            ],
+            &[
+                (PARAM_ANGLE_X, 3.5),
+                (PARAM_ANGLE_Y, 3.0),
+                (PARAM_ANGLE_Z, 6.5),
+                (PARAM_BODY_ANGLE_X, 1.5),
+                (PARAM_BODY_ANGLE_Y, 1.5),
+                (PARAM_BODY_ANGLE_Z, 2.2),
+                (PARAM_EYE_BALL_X, 0.0),
+                (PARAM_EYE_BALL_Y, 0.06),
+            ],
+            3.0,
+        ),
+        Live2DAction::Alert => (
+            &[
+                (PARAM_EYE_L_OPEN, 1.0),
+                (PARAM_EYE_R_OPEN, 1.0),
+                (PARAM_BROW_L_Y, 0.84),
+                (PARAM_BROW_R_Y, 0.84),
+                (PARAM_MOUTH_FORM, -0.18),
+                (PARAM_MOUTH_OPEN_Y, 0.30),
+            ],
+            &[
+                (PARAM_ANGLE_X, 0.0),
+                (PARAM_ANGLE_Y, 7.5),
+                (PARAM_ANGLE_Z, -3.5),
+                (PARAM_BODY_ANGLE_X, 0.0),
+                (PARAM_BODY_ANGLE_Y, 2.4),
+                (PARAM_BODY_ANGLE_Z, -1.2),
+                (PARAM_EYE_BALL_X, 0.0),
+                (PARAM_EYE_BALL_Y, 0.14),
+            ],
+            2.4,
+        ),
+        Live2DAction::Focus => (
+            &[
+                (PARAM_EYE_L_OPEN, 0.92),
+                (PARAM_EYE_R_OPEN, 0.92),
+                (PARAM_BROW_L_Y, -0.26),
+                (PARAM_BROW_R_Y, -0.26),
+                (PARAM_MOUTH_FORM, 0.08),
+                (PARAM_MOUTH_OPEN_Y, 0.0),
+            ],
+            &[
+                (PARAM_ANGLE_X, 0.0),
+                (PARAM_ANGLE_Y, -5.5),
+                (PARAM_ANGLE_Z, 2.0),
+                (PARAM_BODY_ANGLE_X, 0.0),
+                (PARAM_BODY_ANGLE_Y, -3.8),
+                (PARAM_BODY_ANGLE_Z, 0.8),
+                (PARAM_EYE_BALL_X, 0.0),
+                (PARAM_EYE_BALL_Y, 0.16),
+            ],
+            3.3,
+        ),
+        Live2DAction::Butterfly => (
+            &[
+                (PARAM_EYE_L_OPEN, 0.86),
+                (PARAM_EYE_R_OPEN, 0.86),
+                (PARAM_BROW_L_Y, 0.46),
+                (PARAM_BROW_R_Y, 0.46),
+                (PARAM_MOUTH_FORM, 0.88),
+                (PARAM_MOUTH_OPEN_Y, 0.16),
+            ],
+            &[
+                (PARAM_ANGLE_X, -5.5),
+                (PARAM_ANGLE_Y, 5.0),
+                (PARAM_ANGLE_Z, 8.0),
+                (PARAM_BODY_ANGLE_X, -2.0),
+                (PARAM_BODY_ANGLE_Y, 1.8),
+                (PARAM_BODY_ANGLE_Z, 2.8),
+                (PARAM_EYE_BALL_X, -0.20),
+                (PARAM_EYE_BALL_Y, 0.22),
+            ],
+            3.1,
+        ),
+        Live2DAction::Sleepy => (
+            &[
+                (PARAM_EYE_L_OPEN, 0.34),
+                (PARAM_EYE_R_OPEN, 0.34),
+                (PARAM_BROW_L_Y, -0.32),
+                (PARAM_BROW_R_Y, -0.32),
+                (PARAM_MOUTH_FORM, 0.18),
+                (PARAM_MOUTH_OPEN_Y, 0.04),
+            ],
+            &[
+                (PARAM_ANGLE_X, 2.0),
+                (PARAM_ANGLE_Y, -11.5),
+                (PARAM_ANGLE_Z, 10.5),
+                (PARAM_BODY_ANGLE_X, 1.0),
+                (PARAM_BODY_ANGLE_Y, -2.6),
+                (PARAM_BODY_ANGLE_Z, 3.8),
+                (PARAM_EYE_BALL_X, 0.0),
+                (PARAM_EYE_BALL_Y, -0.22),
+            ],
+            5.4,
+        ),
+    }
+}
+
+#[derive(Debug, Default)]
+struct HotspotImpulseState {
+    age: f32,
+    duration: f32,
+    wind_x: f32,
+    wind_y: f32,
+    head_z_amp: f32,
+    head_y_amp: f32,
+    head_x_amp: f32,
+    body_z_amp: f32,
+    shy_smile: f32,
+    osc_freq: f32,
+}
+
+impl HotspotImpulseState {
+    fn is_active(&self) -> bool {
+        self.duration > 0.0 && self.age < self.duration
+    }
+
+    fn trigger(&mut self, zone: HotspotZone, sign: f32) {
+        self.age = 0.0;
+        match zone {
+            HotspotZone::HeadPat => {
+                self.duration = 2.1;
+                self.wind_x = -sign * 0.72;
+                self.wind_y = -0.10;
+                self.head_z_amp = sign * 11.5;
+                self.head_y_amp = -7.5;
+                self.head_x_amp = sign * 5.0;
+                self.body_z_amp = sign * 2.8;
+                self.shy_smile = 1.0;
+                self.osc_freq = 6.2;
+            }
+            HotspotZone::HairpinButterfly => {
+                self.duration = 2.4;
+                self.wind_x = 1.55;
+                self.wind_y = -0.18;
+                self.head_z_amp = -8.0;
+                self.head_y_amp = 6.0;
+                self.head_x_amp = -9.5;
+                self.body_z_amp = 3.2;
+                self.shy_smile = 0.75;
+                self.osc_freq = 4.8;
+            }
+            HotspotZone::Body => {
+                self.duration = 1.5;
+                self.wind_x = sign * 0.62;
+                self.wind_y = 0.0;
+                self.head_z_amp = sign * 4.5;
+                self.head_y_amp = 2.5;
+                self.head_x_amp = sign * 3.5;
+                self.body_z_amp = sign * 4.2;
+                self.shy_smile = 0.40;
+                self.osc_freq = 5.4;
+            }
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> (f32, f32, f32, f32, f32, f32, f32) {
+        if !self.is_active() {
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        self.age += dt;
+        if self.age >= self.duration {
+            self.duration = 0.0;
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let u = (self.age / self.duration).clamp(0.0, 1.0);
+        let env = (1.0 - u).powf(1.65);
+        let wind_env = (u * PI).sin().max(0.0) * (1.0 - u * 0.35);
+        let osc = (self.age * self.osc_freq).sin() * env;
+        let wx = self.wind_x * wind_env;
+        let wy = self.wind_y * wind_env;
+        let dz = self.head_z_amp * (0.45 * env + 0.55 * osc);
+        let dy = self.head_y_amp * env;
+        let dx = self.head_x_amp * osc;
+        let dbz = self.body_z_amp * osc;
+        let shy = self.shy_smile * env;
+        (wx, wy, dx, dy, dz, dbz, shy)
+    }
+}
+
+// ============================================================================
+// 主控制器 `SoulRigStageController`
+// ============================================================================
+
+pub struct SoulRigStageController {
+    app_root: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    has_gl: bool,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+
+    bg_tx: mpsc::Sender<StageBgEvent>,
+    bg_rx: mpsc::Receiver<StageBgEvent>,
+
+    /// 用户开关：是否启用 60fps 骨骼活体模式（发现模型时自动开启，可随时切回切片立绘）
+    enabled: bool,
+    discovered: Vec<SoulRigModelEntry>,
+    active_model_path: Option<PathBuf>,
+    active_model_id: Option<String>,
+    active_doc: Option<Arc<SoulRigDocument>>,
+
+    runtime: RigRuntime,
+    physics: PhysicsSolver,
+    behavior: BehaviorEngine,
+    motion_player: MotionPlayer,
+
+    // 7 态平滑表情状态（参数与姿态增量分别插值，均按模型边界限幅以保证有限步收敛）
+    current_action: Live2DAction,
+    expr_cur: HashMap<String, f32>,
+    expr_target: HashMap<String, f32>,
+    pose_cur: HashMap<String, f32>,
+    pose_target: HashMap<String, f32>,
+    expr_transitioning: bool,
+
+    // 热点物理与风力瞬态脉冲
+    hotspot_impulse: HotspotImpulseState,
+    hotspot_toggle_sign: f32,
+    butterfly_breeze_phase: f32,
+
+    // 双通道口型状态
+    sse_lip_driving: bool,
+    lip_sync_session: Option<LipSyncSession>,
+    lip_level_display: f32,
+
+    // 后台任务状态
+    sync_busy: bool,
+    tts_busy: bool,
+    last_status_note: Option<String>,
+
+    // OpenGL 渲染器（GL 线程懒初始化）与两级错误状态：
+    // - `gl_context_fatal_error`: GL 上下文 / 着色器编译等致命初始化失败（本会话永久禁用）
+    // - `gl_doc_render_error`: 单模型渲染损坏错误（切回完好 `.soulrig` 时自动重置恢复 60fps GL）
+    gl_renderer: Arc<Mutex<Option<SoulRigGlRenderer>>>,
+    gl_context_fatal_error: Arc<Mutex<Option<String>>>,
+    gl_doc_render_error: Arc<Mutex<Option<String>>>,
+
+    // CPU 无头软光栅缓存（供无头测试与检验）
+    cpu_rasterizer: Option<CpuRasterizer>,
+
+    // 实时帧率平滑统计与相机微动
+    fps_ema: f32,
+    last_frame_instant: Option<Instant>,
+}
+
+impl SoulRigStageController {
+    pub fn new(app_root: Option<&Path>, data_dir: Option<&Path>, has_gl: bool) -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let mut ctrl = Self {
+            app_root: app_root.map(Path::to_path_buf),
+            data_dir: data_dir.map(Path::to_path_buf),
+            has_gl,
+            repaint_ctx: Arc::new(Mutex::new(None)),
+            bg_tx,
+            bg_rx,
+            enabled: false,
+            discovered: Vec::new(),
+            active_model_path: None,
+            active_model_id: None,
+            active_doc: None,
+            runtime: RigRuntime::default(),
+            physics: PhysicsSolver::default(),
+            behavior: BehaviorEngine::default(),
+            motion_player: MotionPlayer::new(),
+            current_action: Live2DAction::Idle,
+            expr_cur: HashMap::new(),
+            expr_target: HashMap::new(),
+            pose_cur: HashMap::new(),
+            pose_target: HashMap::new(),
+            expr_transitioning: false,
+            hotspot_impulse: HotspotImpulseState::default(),
+            hotspot_toggle_sign: 1.0,
+            butterfly_breeze_phase: 0.0,
+            sse_lip_driving: false,
+            lip_sync_session: None,
+            lip_level_display: 0.0,
+            sync_busy: false,
+            tts_busy: false,
+            last_status_note: None,
+            gl_renderer: Arc::new(Mutex::new(None)),
+            gl_context_fatal_error: Arc::new(Mutex::new(None)),
+            gl_doc_render_error: Arc::new(Mutex::new(None)),
+            cpu_rasterizer: None,
+            fps_ema: 60.0,
+            last_frame_instant: None,
+        };
+        ctrl.rescan_and_autoload();
+        ctrl
+    }
+
+    pub fn attach_egui_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    /// 扫描所有候选目录的 `*.soulrig`；若尚未加载活体模型且发现有效模型，则自动设为默认活体模型。
+    pub fn rescan_and_autoload(&mut self) {
+        self.discovered =
+            discover_soulrig_models(self.app_root.as_deref(), self.data_dir.as_deref());
+
+        if self.active_doc.is_none() {
+            let candidates = self.discovered.clone();
+            for entry in candidates {
+                if self.load_model_from_path(&entry.path).is_ok() {
+                    self.enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 加载指定磁盘路径的 `.soulrig` 文件并安装到实时引擎（先经 `symlink_metadata` 拒绝符号链接并校验体积上限）。
+    pub fn load_model_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("读取 .soulrig 文件元数据失败: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("安全限制：拒绝加载符号链接形式的 .soulrig 模型".to_string());
+        }
+        if !meta.is_file() {
+            return Err("读取失败：目标路径不是普通文件".to_string());
+        }
+        if meta.len() == 0 {
+            return Err("读取失败：.soulrig 模型文件为空".to_string());
+        }
+        if meta.len() > MAX_SOULRIG_DOWNLOAD_BYTES as u64 {
+            return Err(format!(
+                "安全限制：.soulrig 文件体积超过上限 ({} > {MAX_SOULRIG_DOWNLOAD_BYTES} 字节)",
+                meta.len()
+            ));
+        }
+        let raw = fs::read(path).map_err(|e| format!("读取 .soulrig 文件失败: {e}"))?;
+        if raw.len() > MAX_SOULRIG_DOWNLOAD_BYTES {
+            return Err(format!(
+                "安全限制：.soulrig 文件体积超过上限 ({} > {MAX_SOULRIG_DOWNLOAD_BYTES} 字节)",
+                raw.len()
+            ));
+        }
+        let doc = read_soulrig_bytes(&raw).map_err(|e| format!("读取 .soulrig 模型失败: {e}"))?;
+        let model_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(doc.id.as_str())
+            .to_string();
+        let display_name = doc.name.clone();
+        self.install_document(doc, Some(path.to_path_buf()), Some(model_id));
+        if let Some(slot) = self.discovered.iter_mut().find(|m| m.path == path) {
+            if !display_name.trim().is_empty() {
+                slot.name = display_name;
+            }
+        }
+        Ok(())
+    }
+
+    /// 直接安装内存中的 `SoulRigDocument`（供工坊同步热重载与纯离线单元测试使用）。
+    pub fn install_document(
+        &mut self,
+        doc: SoulRigDocument,
+        path: Option<PathBuf>,
+        model_id: Option<String>,
+    ) {
+        self.runtime = RigRuntime::from_document(&doc);
+        self.physics = PhysicsSolver::from_document(&doc);
+        let mut init_params = doc.default_param_map();
+        self.physics.stabilize(&doc, &mut init_params);
+        self.behavior = BehaviorEngine::new(doc.behavior.clone(), 0x50A1_716E_2026_1204);
+        self.behavior.config.blink_enabled = true;
+        self.behavior.config.breath_enabled = true;
+        self.behavior.config.gaze_follow_enabled = true;
+
+        self.expr_cur.clear();
+        self.expr_target.clear();
+        self.pose_cur.clear();
+        self.pose_target.clear();
+        let (base_expr, pose_delta, breath_period) = action_expression_targets(self.current_action);
+        self.behavior.config.breath_period_sec = breath_period;
+        for &(pid, val) in base_expr {
+            let clamped = clamp_for_doc(&doc, pid, val);
+            self.expr_cur.insert(pid.to_string(), clamped);
+            self.expr_target.insert(pid.to_string(), clamped);
+        }
+        for &(pid, val) in pose_delta {
+            let clamped = clamp_for_doc(&doc, pid, val);
+            self.pose_cur.insert(pid.to_string(), clamped);
+            self.pose_target.insert(pid.to_string(), clamped);
+        }
+        self.expr_transitioning = false;
+        self.motion_player.stop(0.0);
+        self.cpu_rasterizer = None;
+        // 切换/安装新模型时自动清除单模型渲染异常，确保切回完好 `.soulrig` 立即恢复 60fps GL 渲染
+        if let Ok(mut doc_err) = self.gl_doc_render_error.lock() {
+            *doc_err = None;
+        }
+
+        self.active_model_id = model_id.or_else(|| Some(doc.id.clone()));
+        self.active_model_path = path;
+        self.active_doc = Some(Arc::new(doc));
+    }
+
+    /// 在 `eframe::App::on_exit(Some(gl))` 中释放全部 OpenGL 着色器/VAO/VBO/FBO/纹理句柄，零显存泄漏。
+    pub fn destroy_gl(&mut self, gl: &eframe::glow::Context) {
+        if let Ok(mut guard) = self.gl_renderer.lock() {
+            if let Some(renderer) = guard.take() {
+                renderer.destroy(gl);
+            }
+        }
+    }
+
+    /// 停止本地 PCM 语音播放并归零释放嘴部控制权。
+    pub fn stop_audio(&mut self) {
+        if let Some(mut sess) = self.lip_sync_session.take() {
+            sess.stop();
+        }
+        self.behavior.stop_lip_sync();
+        self.sse_lip_driving = false;
+        self.lip_level_display = 0.0;
+    }
+
+    /// 当舞台当前处于 36 切片回退态而用户点击「试声对口型」时，独立推进 PCM 时间窗并把口型振幅同步到 `Live2DState`。
+    pub fn tick_voice_only(&mut self, live2d_state: &mut Live2DState, dt_raw: f32) {
+        let dt = dt_raw.clamp(0.001, 0.05);
+        let mut finished = false;
+        if let Some(sess) = &self.lip_sync_session {
+            let elapsed_ms = sess.elapsed_ms();
+            if let Some(window) = sess.sample_window_at(elapsed_ms) {
+                let level = self.behavior.drive_lip_sync_from_pcm_f32(window);
+                let speed = if level > self.lip_level_display {
+                    24.0
+                } else {
+                    12.0
+                };
+                let alpha = 1.0 - (-speed * dt).exp();
+                self.lip_level_display += (level - self.lip_level_display) * alpha;
+                live2d_state.mouth_val = live2d_state.mouth_val.max(self.lip_level_display);
+            } else if sess.is_audio_active() {
+                // 底层声卡尾音缓冲仍在播放：仅平滑闭嘴，绝不提前 drop 播放句柄截断尾音
+                self.behavior.set_lip_sync_level(0.0);
+                self.lip_level_display *= (-12.0 * dt).exp();
+                if self.lip_level_display < 0.002 {
+                    self.lip_level_display = 0.0;
+                }
+            } else {
+                self.behavior.stop_lip_sync();
+                finished = true;
+            }
+        } else {
+            self.lip_level_display *= (-12.0 * dt).exp();
+            if self.lip_level_display < 0.002 {
+                self.lip_level_display = 0.0;
+            }
+        }
+        if finished {
+            self.lip_sync_session = None;
+            self.lip_level_display = 0.0;
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if enabled && self.active_doc.is_none() {
+            self.rescan_and_autoload();
+        }
+        self.enabled = enabled && self.active_doc.is_some();
+        if !self.enabled {
+            self.motion_player.stop(0.0);
+        }
+    }
+
+    pub fn has_document(&self) -> bool {
+        self.active_doc.is_some()
+    }
+
+    pub fn has_gl_error(&self) -> bool {
+        let fatal = self
+            .gl_context_fatal_error
+            .lock()
+            .ok()
+            .is_some_and(|e| e.is_some());
+        let doc_err = self
+            .gl_doc_render_error
+            .lock()
+            .ok()
+            .is_some_and(|e| e.is_some());
+        fatal || doc_err
+    }
+
+    pub fn gl_error_message(&self) -> Option<String> {
+        if let Ok(e) = self.gl_context_fatal_error.lock() {
+            if let Some(msg) = e.as_ref() {
+                return Some(msg.clone());
+            }
+        }
+        self.gl_doc_render_error.lock().ok().and_then(|e| e.clone())
+    }
+
+    /// 当且仅当用户开启活体、已加载有效 `.soulrig`、且存在健康 OpenGL 上下文时启用实时骨骼渲染；
+    /// 否则 100% 优雅回退至原有 36 切片 PNG 渲染器（含 `--self-check` 无头模式）。
+    pub fn is_render_active(&self) -> bool {
+        self.enabled && self.active_doc.is_some() && self.has_gl && !self.has_gl_error()
+    }
+
+    pub fn discovered_models(&self) -> &[SoulRigModelEntry] {
+        &self.discovered
+    }
+
+    pub fn active_model_path(&self) -> Option<&Path> {
+        self.active_model_path.as_deref()
+    }
+
+    pub fn active_summary(&self) -> Option<SoulRigActiveSummary> {
+        let doc = self.active_doc.as_ref()?;
+        Some(SoulRigActiveSummary {
+            name: doc.name.clone(),
+            mesh_count: doc.meshes.len(),
+            physics_count: doc.physics_groups.len(),
+            fps_ema: self.fps_ema,
+        })
+    }
+
+    pub fn is_sync_busy(&self) -> bool {
+        self.sync_busy
+    }
+
+    pub fn is_tts_busy(&self) -> bool {
+        self.tts_busy
+    }
+
+    pub fn is_voice_playing(&self) -> bool {
+        self.lip_sync_session.is_some()
+    }
+
+    pub fn lip_level(&self) -> f32 {
+        self.lip_level_display
+    }
+
+    #[allow(dead_code)]
+    pub fn last_status_note(&self) -> Option<&str> {
+        self.last_status_note.as_deref()
+    }
+
+    /// 判断当前是否需要 60fps(16ms) 高刷（口型同步 / 3D 动作编舞 / 表情平滑过渡 / 热点风力脉冲 / 蝶讯风暴）。
+    pub fn needs_60fps(&self) -> bool {
+        if self.lip_sync_session.is_some() {
+            return true;
+        }
+        self.is_render_active()
+            && (self.expr_transitioning
+                || self.motion_player.is_playing()
+                || self.hotspot_impulse.is_active()
+                || self.sse_lip_driving
+                || self.current_action == Live2DAction::Butterfly)
+    }
+
+    /// 触发 SoulRig v2 内置 3D 自由动作编舞（平滑 Cross-Fade 切入，零跳变）。
+    pub fn play_motion(&mut self, motion_id: &str) -> bool {
+        if let Some(clip) = find_builtin_motion(motion_id) {
+            self.motion_player.play(clip, 0.22);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 平滑淡出停止当前 3D 动作并交还自然追视与表情控制权。
+    pub fn stop_motion(&mut self) {
+        self.motion_player.stop(0.22);
+    }
+
+    #[allow(dead_code)]
+    pub fn active_motion_id(&self) -> Option<&str> {
+        self.motion_player.active_clip_id()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_motion_playing(&self) -> bool {
+        self.motion_player.is_playing()
+    }
+
+    /// 切换 7 态 `Live2DAction` 目标表情（先按模型参数区间 clamp 目标值，绝不永不收敛）。
+    pub fn set_action(&mut self, action: Live2DAction) {
+        if self.current_action == action && !self.expr_target.is_empty() {
+            return;
+        }
+        self.current_action = action;
+        let (base_expr, pose_delta, breath_period) = action_expression_targets(action);
+        self.behavior.config.breath_period_sec = breath_period;
+
+        if let Some(doc) = &self.active_doc {
+            for &(pid, val) in base_expr {
+                let clamped = clamp_for_doc(doc, pid, val);
+                self.expr_target.insert(pid.to_string(), clamped);
+                self.expr_cur
+                    .entry(pid.to_string())
+                    .or_insert_with(|| doc.parameter_def(pid).map(|p| p.default).unwrap_or(0.0));
+            }
+            for &(pid, val) in pose_delta {
+                let clamped = clamp_for_doc(doc, pid, val);
+                self.pose_target.insert(pid.to_string(), clamped);
+                self.pose_cur.entry(pid.to_string()).or_insert(0.0);
+            }
+            self.expr_transitioning = true;
+        }
+    }
+
+    /// 响应摸头 / 碰晶蝶发饰 / 轻点身体热点，注入风力与头动瞬态物理脉冲，并联动 3D 编舞微动作。
+    pub fn trigger_hotspot(&mut self, zone: HotspotZone) {
+        self.hotspot_toggle_sign = -self.hotspot_toggle_sign;
+        self.hotspot_impulse
+            .trigger(zone, self.hotspot_toggle_sign);
+        match zone {
+            HotspotZone::HeadPat => {
+                self.behavior.trigger_blink();
+                let _ = self.play_motion("shy_fidget");
+            }
+            HotspotZone::HairpinButterfly => {
+                let _ = self.play_motion("butterfly_twirl");
+            }
+            HotspotZone::Body => {
+                let _ = self.play_motion("wave_hello");
+            }
+        }
+    }
+
+    /// 后台线程从本机 Creative Studio Core 一键同步最新 `.soulrig` 活体模型并原子落盘热重载。
+    pub fn start_studio_sync(&mut self) -> Result<(), String> {
+        if self.sync_busy {
+            return Ok(());
+        }
+        let origin = resolve_studio_origin()?;
+        let save_dir =
+            resolve_soulrig_save_dir(self.app_root.as_deref(), self.data_dir.as_deref());
+        let tx = self.bg_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.sync_busy = true;
+        self.last_status_note = Some("正在从 Creative Studio 同步最新活体模型…".to_string());
+
+        thread::Builder::new()
+            .name("agentsoul-rig-sync".to_string())
+            .spawn(move || {
+                let res = sync_latest_from_studio_blocking(&origin, &save_dir);
+                let _ = tx.send(StageBgEvent::StudioSyncFinished(res));
+                if let Ok(guard) = repaint.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .map_err(|e| {
+                self.sync_busy = false;
+                format!("启动工坊同步线程失败: {e}")
+            })?;
+        Ok(())
+    }
+
+    /// 后台线程请求本机 `:8899/v1/audio/speech`（30s 超时，严格回环校验）播放原声并驱动实时 PCM 口型。
+    pub fn start_voice_test(&mut self, text: Option<&str>) -> Result<(), String> {
+        if self.tts_busy {
+            return Ok(());
+        }
+        let origin = resolve_tts_origin()?;
+        let line = text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_VOICE_TEST_LINE)
+            .to_string();
+        let tx = self.bg_tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.tts_busy = true;
+        self.last_status_note = Some("正在请求本机语音服务合成试听…".to_string());
+
+        thread::Builder::new()
+            .name("agentsoul-tts-test".to_string())
+            .spawn(move || {
+                let res = fetch_local_tts_wav_blocking(&origin, &line);
+                let _ = tx.send(StageBgEvent::VoiceTestFinished(res));
+                if let Ok(guard) = repaint.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .map_err(|e| {
+                self.tts_busy = false;
+                format!("启动试声线程失败: {e}")
+            })?;
+        Ok(())
+    }
+
+    /// 消费后台线程同步与 TTS 事件；返回可选 `(提示文本, 是否成功)` 供主窗 Toast 反馈。
+    pub fn poll(&mut self, live2d_state: &mut Live2DState) -> Option<(String, bool)> {
+        let mut toast: Option<(String, bool)> = None;
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                StageBgEvent::StudioSyncFinished(res) => {
+                    self.sync_busy = false;
+                    match res {
+                        Ok(payload) => {
+                            let name = payload.doc.name.clone();
+                            let meshes = payload.doc.meshes.len();
+                            let phys = payload.doc.physics_groups.len();
+                            let kb = (payload.byte_len as f64) / 1024.0;
+                            let stem = payload
+                                .saved_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("soulrig")
+                                .to_string();
+                            self.install_document(
+                                payload.doc,
+                                Some(payload.saved_path.clone()),
+                                Some(stem),
+                            );
+                            self.discovered = discover_soulrig_models(
+                                self.app_root.as_deref(),
+                                self.data_dir.as_deref(),
+                            );
+                            if let Some(slot) = self
+                                .discovered
+                                .iter_mut()
+                                .find(|m| m.path == payload.saved_path)
+                            {
+                                slot.name = name.clone();
+                            }
+                            self.enabled = true;
+                            let msg = format!(
+                                "已同步活体「{name}」({meshes} 网格 / {phys} 物理组, {kb:.0} KB)"
+                            );
+                            self.last_status_note = Some(msg.clone());
+                            live2d_state.speak("最新骨骼活体已热重载就位！", 3.4);
+                            toast = Some((msg, true));
+                        }
+                        Err(err) => {
+                            let msg = format!("工坊活体同步失败: {err}");
+                            self.last_status_note = Some(msg.clone());
+                            toast = Some((msg, false));
+                        }
+                    }
+                }
+                StageBgEvent::VoiceTestFinished(res) => {
+                    self.tts_busy = false;
+                    match res {
+                        Ok(audio) => {
+                            self.stop_audio();
+                            let duration_ms = audio.duration_ms;
+                            let player = PcmPlaybackHandle::spawn(
+                                audio.sample_rate,
+                                audio.channels,
+                                audio.pcm_i16,
+                                duration_ms,
+                                Arc::clone(&self.repaint_ctx),
+                            );
+                            self.lip_sync_session = Some(LipSyncSession {
+                                mono_f32: audio.mono_f32,
+                                sample_rate: audio.sample_rate,
+                                duration_ms,
+                                started_at: Instant::now(),
+                                audio_player: Some(player),
+                            });
+                            if !live2d_state.streaming_speaking {
+                                live2d_state.talk_until = 0.0;
+                                live2d_state.mouth_val = 0.0;
+                            }
+                            let sec = duration_ms as f32 / 1000.0;
+                            let msg = format!("原声试听开始 ({sec:.1} 秒)，实时 PCM 对口型中");
+                            self.last_status_note = Some(msg.clone());
+                            live2d_state.show_bubble_silent(DEFAULT_VOICE_TEST_LINE, sec.max(2.6));
+                            toast = Some((msg, true));
+                        }
+                        Err(err) => {
+                            let msg = format!("试声失败: {err}");
+                            self.last_status_note = Some(msg.clone());
+                            live2d_state.show_bubble_silent(
+                                "本机语音服务未响应，请先启动 :8899 TTS 服务。",
+                                3.8,
+                            );
+                            toast = Some((msg, false));
+                        }
+                    }
+                }
+            }
+        }
+        // 每帧检查并回收已播完的语音会话（即使用户切离 Live2D 舞台也可及时释放句柄与口型控制权）
+        if let Some(sess) = &self.lip_sync_session {
+            if sess.is_finished() {
+                self.lip_sync_session = None;
+                self.behavior.stop_lip_sync();
+                self.lip_level_display = 0.0;
+            }
+        }
+        toast
+    }
+
+    /// 按帧推进表情插值、鼠标追视、双通道口型与摆锤物理，输出本帧 `EvaluatedFrame`。
+    pub fn step_and_evaluate(
+        &mut self,
+        live2d_state: &Live2DState,
+        dt_raw: f32,
+    ) -> Option<EvaluatedFrame> {
+        let now = Instant::now();
+        let real_dt = self
+            .last_frame_instant
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        self.last_frame_instant = Some(now);
+        if real_dt > 0.0005 && real_dt < 0.5 {
+            let inst = (1.0 / real_dt).clamp(1.0, 240.0);
+            self.fps_ema = self.fps_ema * 0.90 + inst * 0.10;
+        }
+
+        let dt = dt_raw.clamp(0.001, 0.05);
+        self.set_action(live2d_state.action);
+        let doc = self.active_doc.as_ref()?.clone();
+
+        // 1. 7 态表情与姿态增量平滑插值（严格按模型参数区间先 clamp 目标值，有限步必收敛）
+        if self.expr_transitioning {
+            let k = 1.0 - (-8.5 * dt).exp();
+            let mut max_diff = 0.0_f32;
+            for (pid, &raw_target) in &self.expr_target {
+                let target = clamp_for_doc(&doc, pid, raw_target);
+                let cur = self
+                    .expr_cur
+                    .get(pid)
+                    .copied()
+                    .unwrap_or_else(|| doc.parameter_def(pid).map(|p| p.default).unwrap_or(0.0));
+                let next = clamp_for_doc(&doc, pid, cur + (target - cur) * k);
+                max_diff = max_diff.max((target - next).abs());
+                self.expr_cur.insert(pid.clone(), next);
+            }
+            for (pid, &raw_target) in &self.pose_target {
+                let target = clamp_for_doc(&doc, pid, raw_target);
+                let cur = self.pose_cur.get(pid).copied().unwrap_or(0.0);
+                let next = clamp_for_doc(&doc, pid, cur + (target - cur) * k);
+                max_diff = max_diff.max((target - next).abs());
+                self.pose_cur.insert(pid.clone(), next);
+            }
+            if max_diff < 0.003 {
+                for (pid, &raw_target) in &self.expr_target {
+                    self.expr_cur
+                        .insert(pid.clone(), clamp_for_doc(&doc, pid, raw_target));
+                }
+                for (pid, &raw_target) in &self.pose_target {
+                    self.pose_cur
+                        .insert(pid.clone(), clamp_for_doc(&doc, pid, raw_target));
+                }
+                self.expr_transitioning = false;
+            }
+        }
+
+        // 2. 鼠标平滑追视（live2d.rs Y 向下为正；BehaviorEngine Y 向上为正 -> 取反映射）
+        self.behavior
+            .set_look_target(live2d_state.look_x, -live2d_state.look_y);
+
+        // 3. 双通道口型同步：通道 B（真实 PCM WAV）优先；否则通道 A（SSE 对话 / 舞台台词）
+        let mut pcm_finished = false;
+        if let Some(sess) = &self.lip_sync_session {
+            self.sse_lip_driving = false;
+            let elapsed_ms = sess.elapsed_ms();
+            if let Some(window) = sess.sample_window_at(elapsed_ms) {
+                self.behavior.drive_lip_sync_from_pcm_f32(window);
+            } else if sess.is_audio_active() {
+                // 声卡尾音缓冲仍在播放，仅平滑闭嘴，绝不提前 drop 播放句柄截断尾音
+                self.behavior.set_lip_sync_level(0.0);
+            } else {
+                self.behavior.stop_lip_sync();
+                pcm_finished = true;
+            }
+        } else {
+            let sse_active = live2d_state.streaming_speaking || live2d_state.mouth_val > 0.015;
+            if sse_active {
+                self.behavior
+                    .set_lip_sync_level(live2d_state.mouth_val.clamp(0.0, 1.0));
+                self.sse_lip_driving = true;
+            } else if self.sse_lip_driving {
+                self.behavior.stop_lip_sync();
+                self.sse_lip_driving = false;
+            }
+        }
+        if pcm_finished {
+            self.lip_sync_session = None;
+        }
+
+        // 4. 热点瞬态物理脉冲与蝶讯微风
+        let (imp_wx, imp_wy, imp_dx, imp_dy, imp_dz, imp_dbz, imp_shy) =
+            self.hotspot_impulse.step(dt);
+        self.butterfly_breeze_phase += dt;
+        let action_wind_x = if self.current_action == Live2DAction::Butterfly
+            || live2d_state.elapsed < live2d_state.butterfly_storm_until
+        {
+            0.35 + 0.30 * (self.butterfly_breeze_phase * 2.4).sin()
+        } else {
+            0.05 * (self.butterfly_breeze_phase * 0.9).sin()
+        };
+        self.physics.set_wind(action_wind_x + imp_wx, imp_wy);
+
+        // 5. 分层合成帧参数：先基础表情 -> 自然行为(眨眼/呼吸/追视/口型) -> 叠加姿态偏移与热点脉冲 -> 摆锤物理
+        let mut frame_params = doc.default_param_map();
+        for (pid, &val) in &self.expr_cur {
+            frame_params.insert(pid.clone(), clamp_for_doc(&doc, pid, val));
+        }
+
+        // 热点害羞微笑温柔叠加（作用于眼开度与微笑弧，在眨眼之前写入以便眨眼自然衔接）
+        if imp_shy > 0.01 {
+            let eye_cap = 1.0 - 0.30 * imp_shy;
+            for pid in [PARAM_EYE_L_OPEN, PARAM_EYE_R_OPEN] {
+                let cur = frame_params.get(pid).copied().unwrap_or(1.0);
+                frame_params.insert(pid.to_string(), clamp_for_doc(&doc, pid, cur.min(eye_cap)));
+            }
+            let cur_form = frame_params.get(PARAM_MOUTH_FORM).copied().unwrap_or(0.0);
+            let shy_form = cur_form + (0.94 - cur_form) * imp_shy;
+            frame_params.insert(
+                PARAM_MOUTH_FORM.to_string(),
+                clamp_for_doc(&doc, PARAM_MOUTH_FORM, shy_form),
+            );
+            for pid in [PARAM_BROW_L_Y, PARAM_BROW_R_Y] {
+                let cur_b = frame_params.get(pid).copied().unwrap_or(0.0);
+                frame_params.insert(
+                    pid.to_string(),
+                    clamp_for_doc(&doc, pid, cur_b + 0.28 * imp_shy),
+                );
+            }
+            for (pid, target_v) in [
+                (PARAM_CHEEK_BLUSH, 0.72 * imp_shy),
+                (PARAM_EYE_L_SMILE, 0.68 * imp_shy),
+                (PARAM_EYE_R_SMILE, 0.68 * imp_shy),
+            ] {
+                if doc.parameter_def(pid).is_some() {
+                    let cur_v = frame_params.get(pid).copied().unwrap_or(0.0);
+                    frame_params.insert(pid.to_string(), clamp_for_doc(&doc, pid, cur_v.max(target_v)));
+                }
+            }
+        }
+
+        self.behavior.update(&doc, &mut frame_params, dt);
+
+        // 在追视输出之上叠加 7 态姿态偏移与热点头动脉冲（全部经模型区间 clamp）
+        let add_delta = |params: &mut HashMap<String, f32>, pid: &str, delta: f32| {
+            if delta.abs() <= 1e-5 {
+                return;
+            }
+            let base = params
+                .get(pid)
+                .copied()
+                .or_else(|| doc.parameter_def(pid).map(|p| p.default))
+                .unwrap_or(0.0);
+            params.insert(pid.to_string(), clamp_for_doc(&doc, pid, base + delta));
+        };
+        for (pid, &delta) in &self.pose_cur {
+            add_delta(&mut frame_params, pid, delta);
+        }
+        add_delta(&mut frame_params, PARAM_ANGLE_X, imp_dx);
+        add_delta(&mut frame_params, PARAM_ANGLE_Y, imp_dy);
+        add_delta(&mut frame_params, PARAM_ANGLE_Z, imp_dz);
+        add_delta(&mut frame_params, PARAM_BODY_ANGLE_Z, imp_dbz);
+
+        // 5b. 叠加 SoulRig v2 3D 动作时间轴：置于追视之后使 3D 转头/肢体/笑眼轨道不被鼠标追视抹平，
+        //     仅在真声/SSE 播报口型活跃时保护 PARAM_MOUTH_OPEN_Y 不被动作嘴型覆盖
+        let saved_lip_mouth = if self.behavior.is_lip_sync_active() {
+            frame_params.get(PARAM_MOUTH_OPEN_Y).copied()
+        } else {
+            None
+        };
+        self.motion_player.update(&doc, &mut frame_params, dt);
+        if let Some(m) = saved_lip_mouth {
+            frame_params.insert(PARAM_MOUTH_OPEN_Y.to_string(), m);
+        }
+
+        self.physics.step(&doc, &mut frame_params, dt);
+
+        self.lip_level_display = if self.behavior.is_lip_sync_active() {
+            self.behavior.current_lip_envelope()
+        } else {
+            let decayed = self.lip_level_display * (-12.0 * dt).exp();
+            if decayed < 0.002 {
+                0.0
+            } else {
+                decayed
+            }
+        };
+        self.runtime.params = frame_params;
+
+        let chains = self.physics.debug_chains(&doc);
+        Some(self.runtime.evaluate(&doc, chains))
+    }
+
+    /// 将当前帧以 60fps OpenGL `egui_glow::CallbackFn` 渲染到舞台 `draw_rect` 中。
+    /// 返回是否成功提交 GL 渲染回调（返回 `false` 时调用方立即无缝回退 36 切片 PNG 渲染器）。
+    pub fn paint_gl_stage(
+        &mut self,
+        painter: &Painter,
+        stage_rect: Rect,
+        draw_rect: Rect,
+        live2d_state: &Live2DState,
+        dt: f32,
+    ) -> bool {
+        if !self.is_render_active() {
+            return false;
+        }
+        let Some(evaluated) = self.step_and_evaluate(live2d_state, dt) else {
+            return false;
+        };
+        let Some(doc_arc) = self.active_doc.as_ref().map(Arc::clone) else {
+            return false;
+        };
+
+        // 为发丝与转头预留适度外扩视口并裁剪在舞台内，避免边缘裁切
+        let pad_x = (draw_rect.width() * 0.24).clamp(18.0, 140.0);
+        let pad_y = (draw_rect.height() * 0.08).clamp(10.0, 56.0);
+        let callback_rect = draw_rect
+            .expand2(vec2(pad_x, pad_y))
+            .intersect(stage_rect);
+        if callback_rect.width() < 4.0 || callback_rect.height() < 4.0 {
+            return false;
+        }
+
+        let cw = doc_arc.canvas.width.max(1) as f32;
+        let ch = doc_arc.canvas.height.max(1) as f32;
+        let fit_scale = (callback_rect.width() / cw).min(callback_rect.height() / ch);
+        let target_scale = (draw_rect.width() / cw).min(draw_rect.height() / ch);
+        let zoom = if fit_scale > 1e-5 {
+            (target_scale / fit_scale).clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+
+        // 将画布中心精确锚定到 draw_rect 中心并叠加轻微呼吸浮游与弹性轻弹
+        let offset = draw_rect.center() - callback_rect.center();
+        let float_y = -live2d_state.bounce * 8.0;
+        let pan_logical = [offset.x, offset.y + float_y];
+
+        let eval_arc = Arc::new(evaluated);
+        let renderer_arc = Arc::clone(&self.gl_renderer);
+        let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
+        let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
+
+        let callback = egui::PaintCallback {
+            rect: callback_rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    let vp = info.viewport_in_pixels();
+                    if vp.width_px <= 0 || vp.height_px <= 0 {
+                        return;
+                    }
+                    let Ok(mut guard) = renderer_arc.lock() else {
+                        return;
+                    };
+                    if guard.is_none() {
+                        match SoulRigGlRenderer::new(gl) {
+                            Ok(renderer) => *guard = Some(renderer),
+                            Err(err) => {
+                                if let Ok(mut e) = fatal_err_arc.lock() {
+                                    *e = Some(format!("SoulRig GL 初始化失败: {err}"));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(renderer) = guard.as_mut() {
+                        let gl_vp = GlViewport {
+                            x: vp.left_px,
+                            y: vp.from_bottom_px,
+                            width: vp.width_px,
+                            height: vp.height_px,
+                        };
+                        let pan_px = [
+                            pan_logical[0] * info.pixels_per_point,
+                            pan_logical[1] * info.pixels_per_point,
+                        ];
+                        if let Err(err) = renderer.render(
+                            gl,
+                            &doc_arc,
+                            &eval_arc,
+                            gl_vp,
+                            pan_px,
+                            zoom,
+                            DebugOverlayOptions::default(),
+                        ) {
+                            if let Ok(mut e) = doc_err_arc.lock() {
+                                *e = Some(format!("SoulRig GL 渲染异常: {err}"));
+                            }
+                        }
+                    }
+                },
+            )),
+        };
+
+        painter.add(callback);
+        true
+    }
+
+    /// 计算与主舞台及 380x540 伴随态均完美贴合的活体主体矩形（供渲染定位、热点命中和气泡锚点共享）。
+    pub fn compute_stage_draw_rect(
+        &self,
+        stage_rect: Rect,
+        stage_center: egui::Pos2,
+        live2d_state: &Live2DState,
+    ) -> Rect {
+        let aspect = self
+            .active_doc
+            .as_ref()
+            .map(|d| (d.canvas.width as f32 / d.canvas.height.max(1) as f32).clamp(0.45, 1.45))
+            .unwrap_or(0.8);
+        let compact = stage_rect.width() < 520.0 || stage_rect.height() < 520.0;
+        let bottom_reserve = if compact { 64.0 } else { 88.0 };
+        let max_h = if compact {
+            (stage_rect.height() - 82.0).clamp(180.0, 460.0)
+        } else {
+            (stage_rect.height() - 118.0).clamp(240.0, 740.0)
+        };
+        let max_w = if compact {
+            stage_rect.width() * 0.88
+        } else {
+            stage_rect.width() * 0.68
+        };
+
+        let w = (max_h * aspect).min(max_w);
+        let h = w / aspect;
+        let center_x = stage_center.x + live2d_state.body_sway.pos * 3.2 + live2d_state.look_x * 4.5;
+        let center_y = (stage_rect.bottom() - bottom_reserve - h * 0.5)
+            .clamp(stage_rect.top() + h * 0.5 + 10.0, stage_rect.bottom() - h * 0.5);
+        Rect::from_center_size(pos2(center_x, center_y), Vec2::new(w, h))
+    }
+
+    /// 纯离线 CPU 软光栅无头渲染（供单元测试与无头验证确认骨骼网格像素产出，零 GL 依赖）。
+    #[allow(dead_code)]
+    pub fn render_cpu_headless(
+        &mut self,
+        live2d_state: &Live2DState,
+        width: u32,
+        height: u32,
+        dt: f32,
+    ) -> Result<Vec<u8>, String> {
+        let evaluated = self
+            .step_and_evaluate(live2d_state, dt)
+            .ok_or_else(|| "尚未加载任何 SoulRig 活体模型".to_string())?;
+        let doc = self
+            .active_doc
+            .as_ref()
+            .ok_or_else(|| "尚未加载任何 SoulRig 活体模型".to_string())?
+            .clone();
+        if self.cpu_rasterizer.is_none() {
+            let raster = CpuRasterizer::from_document(&doc)
+                .map_err(|e| format!("初始化 CPU 软光栅失败: {e}"))?;
+            self.cpu_rasterizer = Some(raster);
+        }
+        let raster = self
+            .cpu_rasterizer
+            .as_ref()
+            .ok_or_else(|| "CPU 软光栅不可用".to_string())?;
+        raster
+            .render_rgba(&doc, &evaluated, width, height, None)
+            .map_err(|e| format!("CPU 软光栅渲染失败: {e}"))
+    }
+}
+
+#[inline]
+fn clamp_for_doc(doc: &SoulRigDocument, param_id: &str, value: f32) -> f32 {
+    doc.parameter_def(param_id)
+        .map(|p| p.clamp(value))
+        .unwrap_or(value)
+}
+
+// ============================================================================
+// 纯离线单元测试（零假绿、覆盖全链路核心能力与隐私门禁）
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::TAU;
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener};
+    use studio_rig::container::write_soulrig_bytes;
+
+    fn build_test_wav_16bit(sample_rate: u32, channels: u16, frames: usize, amp: f32) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(frames * (channels as usize) * 2);
+        for i in 0..frames {
+            let t = i as f32 / sample_rate as f32;
+            let s = ((TAU * 440.0 * t).sin() * amp * 32767.0).round() as i16;
+            for _ in 0..channels {
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let data_len = pcm.len() as u32;
+        let riff_len = 36 + data_len;
+        let block_align = channels * 2;
+        let byte_rate = sample_rate * (block_align as u32);
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_len.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        wav
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "agentsoul_soulrig_stage_{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn test_01_demo_rig_seven_actions_and_narrow_range_convergence() {
+        let (mut doc, _, _) = studio_rig::create_demo_rig("阶段三演示角色", None).unwrap();
+        // 故意收窄 ParamAngleZ 与 ParamMouthForm 范围，验证绝不会永不收敛
+        for p in &mut doc.parameters {
+            if p.id == PARAM_ANGLE_Z {
+                p.min = -4.0;
+                p.max = 4.0;
+            } else if p.id == PARAM_MOUTH_FORM {
+                p.min = -0.25;
+                p.max = 0.25;
+            }
+        }
+
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("demo-rig".to_string()));
+        ctrl.set_enabled(true);
+
+        let mut l2d = Live2DState::default();
+        for action in Live2DAction::ALL {
+            l2d.set_action(action);
+            ctrl.set_action(action);
+            let mut converged = false;
+            for _ in 0..160 {
+                let frame = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+                assert!(frame.is_some(), "动作 {:?} 求值应返回有效帧", action);
+                if !ctrl.expr_transitioning {
+                    converged = true;
+                    break;
+                }
+            }
+            assert!(
+                converged,
+                "动作 {:?} 应在窄参数边界模型下于有限帧内收敛",
+                action
+            );
+            let angle_z = ctrl.runtime.params.get(PARAM_ANGLE_Z).copied().unwrap_or(0.0);
+            assert!(
+                (-4.001..=4.001).contains(&angle_z),
+                "ParamAngleZ 必须严守模型范围 [-4, 4]: {angle_z}"
+            );
+            let mouth_form = ctrl
+                .runtime
+                .params
+                .get(PARAM_MOUTH_FORM)
+                .copied()
+                .unwrap_or(0.0);
+            assert!(
+                (-0.251..=0.251).contains(&mouth_form),
+                "ParamMouthForm 必须严守模型范围 [-0.25, 0.25]: {mouth_form}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_02_hotspot_physics_impulses_and_decay() {
+        let (doc, _, _) = studio_rig::create_demo_rig("热点脉冲角色", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("hotspot-demo".to_string()));
+        let l2d = Live2DState::default();
+
+        for zone in [
+            HotspotZone::HeadPat,
+            HotspotZone::HairpinButterfly,
+            HotspotZone::Body,
+        ] {
+            ctrl.trigger_hotspot(zone);
+            assert!(ctrl.hotspot_impulse.is_active());
+            let mut peak_wind = 0.0_f32;
+            let mut peak_angle_z = 0.0_f32;
+            for _ in 0..180 {
+                let frame = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0).unwrap();
+                assert!(!frame.meshes.is_empty());
+                peak_wind = peak_wind.max(ctrl.physics.global_wind[0].abs());
+                let az = ctrl
+                    .runtime
+                    .params
+                    .get(PARAM_ANGLE_Z)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .abs();
+                peak_angle_z = peak_angle_z.max(az);
+            }
+            assert!(
+                peak_wind > 0.35,
+                "热点 {:?} 应注入明显微风脉冲: {peak_wind}",
+                zone
+            );
+            assert!(
+                peak_angle_z > 1.5,
+                "热点 {:?} 应产生明显头动响应: {peak_angle_z}",
+                zone
+            );
+            assert!(
+                !ctrl.hotspot_impulse.is_active(),
+                "热点 {:?} 脉冲结束后应自动衰减归零",
+                zone
+            );
+        }
+    }
+
+    #[test]
+    fn test_03_sse_lip_sync_and_release_never_locks_mouth() {
+        let (doc, _, _) = studio_rig::create_demo_rig("SSE口型测试", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("sse-demo".to_string()));
+
+        let mut l2d = Live2DState::default();
+        l2d.talk_until = 0.0;
+        l2d.streaming_speaking = true;
+        l2d.mouth_val = 0.78;
+
+        for _ in 0..10 {
+            let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        }
+        assert!(ctrl.behavior.is_lip_sync_active());
+        let open_while_speaking = ctrl
+            .runtime
+            .params
+            .get(PARAM_MOUTH_OPEN_Y)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            open_while_speaking > 0.35,
+            "SSE 说话时应驱动张嘴: {open_while_speaking}"
+        );
+
+        // 停止说话 -> 必须调用 stop_lip_sync() 释放控制权
+        l2d.streaming_speaking = false;
+        l2d.mouth_val = 0.0;
+        let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        assert!(!ctrl.behavior.is_lip_sync_active());
+        assert!(!ctrl.sse_lip_driving);
+
+        // 切至 Alert（表情自带张嘴 0.30），验证嘴部参数不再被口型锁死为 0
+        l2d.set_action(Live2DAction::Alert);
+        for _ in 0..80 {
+            let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        }
+        let restored = ctrl
+            .runtime
+            .params
+            .get(PARAM_MOUTH_OPEN_Y)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            restored > 0.20,
+            "停播释放后表情嘴部开度应恢复可控，实测 {restored}"
+        );
+    }
+
+    #[test]
+    fn test_04_wav_pcm_decode_and_pcm_lip_sync_window() {
+        // 1. 单声道 24kHz 16-bit WAV 解码
+        let mono_wav = build_test_wav_16bit(24_000, 1, 2400, 0.75);
+        let decoded = decode_wav_pcm(&mono_wav).expect("16-bit mono WAV must decode");
+        assert_eq!(decoded.sample_rate, 24_000);
+        assert_eq!(decoded.channels, 1);
+        assert_eq!(decoded.mono_f32.len(), 2400);
+        assert_eq!(decoded.pcm_i16.len(), 2400);
+        assert!(decoded.duration_ms >= 90);
+
+        // 2. 立体声 48kHz 16-bit WAV 解码
+        let stereo_wav = build_test_wav_16bit(48_000, 2, 4800, 0.6);
+        let dec_st = decode_wav_pcm(&stereo_wav).expect("16-bit stereo WAV must decode");
+        assert_eq!(dec_st.channels, 2);
+        assert_eq!(dec_st.mono_f32.len(), 4800);
+        assert_eq!(dec_st.pcm_i16.len(), 9600);
+
+        // 3. 拒绝空帧与损坏头
+        let empty_wav = build_test_wav_16bit(24_000, 1, 0, 0.5);
+        assert!(decode_wav_pcm(&empty_wav).is_err());
+        assert!(decode_wav_pcm(b"NOT_A_WAV").is_err());
+
+        // 4. 真实 PCM 时间窗驱动 BehaviorEngine::drive_lip_sync_from_pcm_f32 并于播完释放
+        let (doc, _, _) = studio_rig::create_demo_rig("PCM口型测试", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("pcm-demo".to_string()));
+
+        let sim_pcm = synthesize_simulated_speech_pcm(24_000, 3.0);
+        ctrl.lip_sync_session = Some(LipSyncSession {
+            mono_f32: sim_pcm,
+            sample_rate: 24_000,
+            duration_ms: 3000,
+            started_at: Instant::now() - Duration::from_millis(1150),
+            audio_player: None,
+        });
+
+        let l2d = Live2DState::default();
+        for _ in 0..10 {
+            let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        }
+        assert!(ctrl.behavior.is_lip_sync_active());
+        let open_y = ctrl
+            .runtime
+            .params
+            .get(PARAM_MOUTH_OPEN_Y)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(open_y > 0.25, "PCM 音节窗应驱动明显张嘴: {open_y}");
+
+        // 令播放超时结束并校验彻底释放
+        if let Some(sess) = ctrl.lip_sync_session.as_mut() {
+            sess.started_at = Instant::now() - Duration::from_secs(10);
+        }
+        let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        assert!(ctrl.lip_sync_session.is_none());
+        assert!(!ctrl.behavior.is_lip_sync_active());
+    }
+
+    #[test]
+    fn test_05_loopback_validation_and_mock_studio_sync_no_origin_header() {
+        assert_eq!(
+            validate_loopback_http_origin("http://127.0.0.1:47321").unwrap(),
+            "http://127.0.0.1:47321"
+        );
+        assert_eq!(
+            validate_loopback_http_origin("http://localhost:8899/").unwrap(),
+            "http://localhost:8899"
+        );
+        assert_eq!(
+            validate_loopback_http_origin("http://[::1]:47321").unwrap(),
+            "http://[::1]:47321"
+        );
+        for bad in [
+            "https://127.0.0.1:47321",
+            "http://example.com:47321",
+            "http://192.168.1.5:47321",
+            "http://user:pass@127.0.0.1:47321",
+            "http://127.0.0.1:47321/api",
+            "http://127.0.0.1:47321?x=1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:47321\r\nEvil: 1",
+        ] {
+            assert!(
+                validate_loopback_http_origin(bad).is_err(),
+                "应拒绝不合法地址: {bad}"
+            );
+        }
+
+        // 启动本地 mock Creative Studio Core 验证完整拉取、无 Origin 头、CRC 校验、原子落盘与发现
+        let (demo_doc, _, _) = studio_rig::create_demo_rig("墨曜 · 实时活体", None).unwrap();
+        let soulrig_bytes = write_soulrig_bytes(&demo_doc).unwrap();
+        let payload_clone = soulrig_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let lower = req_text.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("\r\norigin:"),
+                    "同步请求严禁携带 Origin 头: {req_text}"
+                );
+
+                if idx == 0 {
+                    assert!(req_text.starts_with("GET /api/v1/agent/rigs "));
+                    let body = r#"{"requestId":"r1","status":"succeeded","data":{"projects":[{"id":"yanqing-live","name":"墨曜 · 实时活体","updatedAt":"2026-12-04T18:00:00Z"}]}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(req_text.starts_with("GET /api/v1/agent/rigs/yanqing-live/export/soulrig "));
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_clone.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).unwrap();
+                    sock.write_all(&payload_clone).unwrap();
+                }
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let tmp = make_temp_test_dir("sync");
+        let save_dir = tmp.join("avatars").join("soulrig");
+        let origin = format!("http://{addr}");
+        let synced =
+            sync_latest_from_studio_blocking(&origin, &save_dir).expect("mock studio sync ok");
+        server.join().unwrap();
+
+        assert!(synced.saved_path.ends_with(PREFERRED_SOULRIG_FILENAME));
+        assert!(synced.saved_path.is_file());
+        assert_eq!(synced.byte_len, soulrig_bytes.len());
+
+        let discovered = discover_soulrig_models_in_dirs(&[save_dir.clone()]);
+        assert_eq!(discovered.len(), 1);
+        assert!(discovered[0].is_preferred);
+
+        // 验证原子覆盖写盘不会残留 .part / .bak 文件
+        let n2 = write_bytes_atomic(&synced.saved_path, &soulrig_bytes).expect("overwrite ok");
+        assert_eq!(n2, soulrig_bytes.len());
+        let leftovers: Vec<_> = fs::read_dir(&save_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.ends_with(".part") || name.ends_with(".bak")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_06_headless_cpu_render_and_graceful_gl_fallback() {
+        let (doc, _, _) = studio_rig::create_demo_rig("CPU无头渲染角色", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("cpu-demo".to_string()));
+        ctrl.set_enabled(true);
+
+        // 无 GL 上下文时必须回退切片立绘（is_render_active == false），绝不 panic
+        assert!(!ctrl.is_render_active());
+
+        let mut l2d = Live2DState::default();
+        l2d.set_pointer_normalized(0.45, -0.25);
+        l2d.tick(0.02);
+
+        let rgba = ctrl
+            .render_cpu_headless(&l2d, 160, 200, 1.0 / 60.0)
+            .expect("CPU 无头渲染应成功");
+        assert_eq!(rgba.len(), 160 * 200 * 4);
+        let visible = rgba.chunks_exact(4).filter(|px| px[3] > 20).count();
+        assert!(visible > 400, "CPU 无头渲染应输出有效角色像素: {visible}");
+
+        // 主舞台与 380x540 伴随态视口计算均应合法非空
+        let full_stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(1360.0, 800.0));
+        let full_draw = ctrl.compute_stage_draw_rect(full_stage, full_stage.center(), &l2d);
+        assert!(full_draw.width() > 120.0 && full_draw.height() > 200.0);
+
+        let comp_stage = Rect::from_min_size(pos2(0.0, 40.0), vec2(380.0, 408.0));
+        let comp_draw = ctrl.compute_stage_draw_rect(comp_stage, comp_stage.center(), &l2d);
+        assert!(comp_draw.width() > 100.0 && comp_draw.height() > 150.0);
+        assert!(comp_draw.width() <= comp_stage.width() + 1.0);
+    }
+
+    #[test]
+    fn test_07_privacy_gate_and_zero_tofu_symbols() {
+        use crate::ui_kit::check_text_no_tofu_symbols;
+
+        for label in SOULRIG_STAGE_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "SoulRig UI 文案含高风险豆腐块字符: {label}"
+            );
+        }
+        assert!(check_text_no_tofu_symbols(DEFAULT_VOICE_TEST_LINE));
+
+        // 扫描本源文件严禁硬编码绝对路径或高风险豆腐块符号
+        let src_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("soulrig_stage.rs");
+        let src = fs::read_to_string(&src_path).expect("read soulrig_stage.rs");
+        let lower = src.to_ascii_lowercase();
+        let forbidden_a = format!("{}{}{}", 'c', ":\\", "users\\");
+        let forbidden_b = format!("{}{}{}", 'd', ":\\", "ai\\");
+        assert!(
+            !lower.contains(&forbidden_a) && !lower.contains(&forbidden_b),
+            "公开仓严禁硬编码本机绝对路径"
+        );
+        for (idx, line) in src.lines().enumerate() {
+            let code_part = line.split("//").next().unwrap_or("").trim();
+            if code_part.is_empty() {
+                continue;
+            }
+            assert!(
+                check_text_no_tofu_symbols(code_part),
+                "soulrig_stage.rs 第 {} 行检出易乱码符号: {}",
+                idx + 1,
+                code_part
+            );
+        }
+    }
+
+    #[test]
+    fn test_08_stage_with_soulrig_headless_main_and_companion() {
+        use crate::live2d::{render_live2d_stage_with_soulrig, Live2DTextureBank};
+
+        let (doc, _, _) = studio_rig::create_demo_rig("舞台集成测试", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("stage-demo".to_string()));
+        ctrl.set_enabled(true);
+
+        let mut l2d = Live2DState::default();
+        l2d.avatar_picker_open = true;
+        let mut bank = Live2DTextureBank::new(None);
+        let ctx = egui::Context::default();
+
+        for (w, h) in [(1360.0_f32, 800.0_f32), (380.0_f32, 408.0_f32)] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h)));
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_live2d_stage_with_soulrig(
+                        ui,
+                        &mut l2d,
+                        &mut bank,
+                        1.2,
+                        0.016,
+                        None,
+                        Some(&mut ctrl),
+                    );
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "尺寸 {w}x{h} 下无头集成渲染 SoulRig 舞台应产出有效图元"
+            );
+        }
+    }
+
+    #[test]
+    fn test_09_m1_wav_size_and_frame_limits() {
+        // 1. 超过 MAX_TTS_WAV_BYTES 直接在入口拒绝
+        let oversized = vec![0u8; MAX_TTS_WAV_BYTES + 1];
+        assert!(
+            decode_wav_pcm(&oversized).is_err(),
+            "超过 MAX_TTS_WAV_BYTES 的 WAV 必须被拒绝"
+        );
+
+        // 2. 8-bit 单声道 WAV：字节数低于 32MB，但帧数超过 MAX_WAV_FRAMES (48kHz * 300s) 必须被拒绝
+        let frames = MAX_WAV_FRAMES + 1;
+        let data_len = frames as u32;
+        let riff_len = 36u32 + data_len;
+        let mut wav = Vec::with_capacity(44 + frames);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_len.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // 1 ch
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes()); // 8-bit
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + frames, 128u8);
+        assert!(wav.len() <= MAX_TTS_WAV_BYTES);
+        let err = decode_wav_pcm(&wav).expect_err("超过 MAX_WAV_FRAMES 必须被拒绝");
+        assert!(err.contains("上限"), "错误提示应说明超过上限: {err}");
+    }
+
+    #[test]
+    fn test_10_m2_file_size_limit_and_atomic_write_guards() {
+        let tmp = make_temp_test_dir("m2_guard");
+        let huge_path = tmp.join("oversized.soulrig");
+        {
+            let f = fs::File::create(&huge_path).expect("create huge placeholder");
+            f.set_len(MAX_SOULRIG_DOWNLOAD_BYTES as u64 + 1)
+                .expect("set_len oversized");
+        }
+        let empty_path = tmp.join("empty.soulrig");
+        fs::write(&empty_path, b"").expect("create empty file");
+
+        // 发现与加载均必须拒绝超体积与空文件
+        let discovered = discover_soulrig_models_in_dirs(&[tmp.clone()]);
+        assert!(
+            discovered.is_empty(),
+            "超上限与空 .soulrig 不应出现在发现清单: {discovered:?}"
+        );
+
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        assert!(ctrl.load_model_from_path(&huge_path).is_err());
+        assert!(ctrl.load_model_from_path(&empty_path).is_err());
+
+        // write_bytes_atomic 拒绝写入已存在目录，且正常覆盖不残留临时文件
+        let sub_dir = tmp.join("dir_target");
+        fs::create_dir_all(&sub_dir).unwrap();
+        assert!(write_bytes_atomic(&sub_dir, b"abc").is_err());
+
+        let normal_file = tmp.join("ok.soulrig");
+        assert_eq!(write_bytes_atomic(&normal_file, b"v1").unwrap(), 2);
+        assert_eq!(write_bytes_atomic(&normal_file, b"v2-updated").unwrap(), 10);
+        assert_eq!(fs::read(&normal_file).unwrap(), b"v2-updated");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_11_m3_rfc3986_uri_segment_and_l3_explicit_port_80() {
+        // M-3: 合法字符与百分号编码（空格编 %20 而非 +）
+        assert_eq!(
+            encode_uri_segment("rig_01-a.b~Z").unwrap(),
+            "rig_01-a.b~Z"
+        );
+        assert_eq!(
+            encode_uri_segment("my rig 2026").unwrap(),
+            "my%20rig%202026"
+        );
+        assert!(
+            !encode_uri_segment("a b").unwrap().contains('+'),
+            "RFC 3986 path-segment 空格不得编码为 +"
+        );
+        assert_eq!(encode_uri_segment("墨曜").unwrap(), "%E5%A2%A8%E6%9B%9C");
+
+        // M-3: 拒绝危险路径段与控制字符
+        for bad in ["", ".", "..", "a/b", "a\\b", "id\r\nx", "id\0x", "\tbad"] {
+            assert!(
+                encode_uri_segment(bad).is_err(),
+                "应拒绝非法 URI 路径段: {bad:?}"
+            );
+        }
+
+        // L-3: 显式 :80 端口放行，未指定端口仍拒绝
+        assert_eq!(
+            validate_loopback_http_origin("http://127.0.0.1:80").unwrap(),
+            "http://127.0.0.1:80"
+        );
+        assert_eq!(
+            validate_loopback_http_origin("http://localhost:80/").unwrap(),
+            "http://localhost:80"
+        );
+        assert_eq!(
+            validate_loopback_http_origin("http://[::1]:80").unwrap(),
+            "http://[::1]:80"
+        );
+        assert!(
+            validate_loopback_http_origin("http://127.0.0.1").is_err(),
+            "未显式指定端口仍应拒绝"
+        );
+        assert!(
+            validate_loopback_http_origin("http://localhost/").is_err(),
+            "未显式指定端口仍应拒绝"
+        );
+    }
+
+    #[test]
+    fn test_12_m4_gl_doc_error_recovers_on_new_model_while_fatal_persists() {
+        let (doc_a, _, _) = studio_rig::create_demo_rig("模型A", None).unwrap();
+        let (doc_b, _, _) = studio_rig::create_demo_rig("模型B", None).unwrap();
+
+        let mut ctrl = SoulRigStageController::new(None, None, true);
+        ctrl.install_document(doc_a, None, Some("model-a".to_string()));
+        ctrl.set_enabled(true);
+        assert!(ctrl.is_render_active());
+
+        // 模拟单模型渲染损坏 -> 当前暂时回退，但切回完好模型 B 后立刻恢复 60fps GL
+        *ctrl.gl_doc_render_error.lock().unwrap() = Some("单模型纹理异常".to_string());
+        assert!(ctrl.has_gl_error());
+        assert!(!ctrl.is_render_active());
+
+        ctrl.install_document(doc_b.clone(), None, Some("model-b".to_string()));
+        assert!(!ctrl.has_gl_error(), "安装新模型必须清除单模型渲染错误");
+        assert!(ctrl.is_render_active(), "切回完好模型应立刻恢复 60fps GL 渲染");
+
+        // 模拟 GL 上下文/着色器致命错误 -> 换模型也不误恢复
+        *ctrl.gl_context_fatal_error.lock().unwrap() = Some("GL 着色器编译失败".to_string());
+        assert!(!ctrl.is_render_active());
+        ctrl.install_document(doc_b, None, Some("model-b2".to_string()));
+        assert!(ctrl.has_gl_error());
+        assert!(!ctrl.is_render_active());
+    }
+
+    #[test]
+    fn test_13_h2_tail_audio_not_truncated_and_m5_decay_and_poll_reclaim() {
+        let (doc, _, _) = studio_rig::create_demo_rig("尾音保护测试", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.install_document(doc, None, Some("tail-demo".to_string()));
+
+        // 1. H-2: 构造一个采样窗已越界、但底层 audio_player 仍在播最后尾音的会话
+        let playing_flag = Arc::new(AtomicBool::new(true));
+        let fake_player = PcmPlaybackHandle {
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            playing: Arc::clone(&playing_flag),
+            pos_ms: Arc::new(AtomicU64::new(5_000)),
+            worker: None,
+        };
+        let sim_pcm = synthesize_simulated_speech_pcm(24_000, 1.0);
+        ctrl.lip_sync_session = Some(LipSyncSession {
+            mono_f32: sim_pcm,
+            sample_rate: 24_000,
+            duration_ms: 1_000,
+            started_at: Instant::now() - Duration::from_secs(5),
+            audio_player: Some(fake_player),
+        });
+
+        let mut l2d = Live2DState::default();
+        // 驱动一帧 step_and_evaluate 与 tick_voice_only：声卡仍在播尾音，绝不能提前 drop 会话！
+        let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        assert!(
+            ctrl.lip_sync_session.is_some(),
+            "audio_player 仍在播尾音时绝不能提前 drop 会话截断尾音"
+        );
+        assert!(ctrl.is_voice_playing());
+
+        ctrl.tick_voice_only(&mut l2d, 1.0 / 60.0);
+        assert!(
+            ctrl.lip_sync_session.is_some(),
+            "tick_voice_only 在尾音播放期间也绝不能提前 drop 会话"
+        );
+
+        // 2. M-5: 音频播完后，即使不进入 step_and_evaluate，仅靠每帧必调的 poll() 也能回收会话并释放口型
+        playing_flag.store(false, Ordering::Release);
+        let _ = ctrl.poll(&mut l2d);
+        assert!(ctrl.lip_sync_session.is_none(), "poll() 应及时回收已播完的语音会话");
+        assert!(!ctrl.behavior.is_lip_sync_active(), "poll() 回收会话后应调用 stop_lip_sync()");
+
+        // 3. M-5: 验证 lip_level_display 指数衰减系数为 (-12.0 * dt).exp()，而非 1.0 - exp(...)
+        ctrl.lip_level_display = 0.80;
+        ctrl.tick_voice_only(&mut l2d, 1.0 / 60.0);
+        let expected = 0.80 * (-12.0_f32 / 60.0).exp();
+        assert!(
+            (ctrl.lip_level_display - expected).abs() < 0.01,
+            "lip_level_display 衰减应符合 exp(-12*dt)，期望 {expected:.4}，实测 {:.4}",
+            ctrl.lip_level_display
+        );
+        // 低于 0.002 精确归零
+        ctrl.lip_level_display = 0.0015;
+        ctrl.tick_voice_only(&mut l2d, 1.0 / 60.0);
+        assert_eq!(ctrl.lip_level_display, 0.0);
+    }
+
+    #[test]
+    fn test_14_v2_motion_player_and_hotspot_3d_triggers() {
+        let (doc, _, _) = studio_rig::create_demo_rig("3D动作联调测试", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, true);
+        ctrl.install_document(doc, None, Some("motion-demo".to_string()));
+        ctrl.set_enabled(true);
+
+        assert!(!ctrl.is_motion_playing());
+        assert!(ctrl.play_motion("wave_hello"));
+        assert!(ctrl.is_motion_playing());
+        assert_eq!(ctrl.active_motion_id(), Some("wave_hello"));
+        assert!(ctrl.needs_60fps(), "播放 3D 编舞动作期间应维持 60fps");
+
+        let l2d = Live2DState::default();
+        let frame = ctrl.step_and_evaluate(&l2d, 1.0 / 30.0);
+        assert!(frame.is_some());
+
+        ctrl.trigger_hotspot(HotspotZone::HairpinButterfly);
+        assert_eq!(ctrl.active_motion_id(), Some("butterfly_twirl"));
+
+        ctrl.trigger_hotspot(HotspotZone::HeadPat);
+        assert_eq!(ctrl.active_motion_id(), Some("shy_fidget"));
+
+        assert!(!ctrl.play_motion("unknown_motion_xyz"));
+        ctrl.stop_motion();
+        for _ in 0..20 {
+            let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 30.0);
+        }
+        assert!(!ctrl.is_motion_playing(), "淡出停止后应自动交还控制权");
+    }
+}

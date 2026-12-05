@@ -12,7 +12,13 @@
 
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
-import { normalizeReasoningEffort, REASONING_EFFORT_LEVELS } from '../llm/providers.mjs';
+import {
+  normalizeReasoningEffort,
+  REASONING_EFFORT_LEVELS,
+  listSelectableModels,
+  resolveProviderPreset,
+} from '../llm/providers.mjs';
+import { isKeylessProfile } from '../llm/client.mjs';
 import { withTurnNotify } from '../notify/hooks.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
@@ -93,6 +99,45 @@ export function createHarnessRuntime({
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
   const sessionTelemetry = new Map();
 
+  function isTargetProviderConfigured(targetProvider) {
+    const pid = String(targetProvider || '').trim();
+    if (!pid) return true;
+    const llm = loop && loop.llm;
+    const preset = resolveProviderPreset(pid);
+
+    if (llm && typeof llm.ready === 'function') {
+      if (llm.ready(pid)) return true;
+      if (preset && llm.ready(preset.id)) return true;
+      // 本地免 key 预设（ollama / lmstudio / vllm）：若未被显式禁用，视为已就绪
+      if (preset && isKeylessProfile(preset)) {
+        const disabledInMap = llm.providers instanceof Map && (
+          (llm.providers.has(preset.id) && llm.providers.get(preset.id)?.enabled === false)
+          || (llm.providers.has(pid) && llm.providers.get(pid)?.enabled === false)
+        );
+        if (!disabledInMap) return true;
+      }
+      return false;
+    }
+
+    const cfgLlm = loop && loop.config && loop.config.llm;
+    const hasRealCfg = Boolean(
+      cfgLlm && (
+        (typeof cfgLlm.apiKey === 'string' && cfgLlm.apiKey.trim())
+        || (typeof cfgLlm.apiKeyRef === 'string' && cfgLlm.apiKeyRef.trim())
+        || (cfgLlm.providers && typeof cfgLlm.providers === 'object' && Object.keys(cfgLlm.providers).length > 0)
+      )
+    );
+    if (hasRealCfg) {
+      const selectable = listSelectableModels({ llm: cfgLlm }, { includeUnconfigured: true });
+      const ids = new Set([pid, ...(preset ? [preset.id] : [])]);
+      const matched = selectable.filter((m) => m && ids.has(m.provider));
+      return matched.some((m) => m.configured === true);
+    }
+
+    // 极简测试 stub（无 ready() 且无真实配置）不阻断透传单测
+    return true;
+  }
+
   function setSessionModelConfig(sessionId, patch = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, error: 'setSessionModelConfig 需要非空 sessionId' };
@@ -114,6 +159,26 @@ export function createHarnessRuntime({
         next.reasoningEffort = eff;
       }
     }
+
+    // ★ P0-4：切换 provider / model 时校验目标供应商是否已配置 API Key（本地免 Key 端点放行），禁止假绿空切换
+    const changingProviderOrModel = (patch.provider !== undefined && String(patch.provider || '').trim() !== '')
+      || (patch.model !== undefined && String(patch.model || '').trim() !== '');
+    if (changingProviderOrModel) {
+      const llm = loop && loop.llm;
+      const targetProvider = next.provider
+        || (llm && llm.provider)
+        || (loop && loop.config && loop.config.llm && loop.config.llm.provider)
+        || '';
+      if (targetProvider && !isTargetProviderConfigured(targetProvider)) {
+        return {
+          ok: false,
+          code: 'PROVIDER_UNCONFIGURED',
+          provider: targetProvider,
+          error: '该供应商尚未配置 API Key，请先到设置页配置',
+        };
+      }
+    }
+
     next.updatedAt = new Date().toISOString();
     sessionModelConfigs.set(sid, next);
     if (loop && typeof loop.setSessionModelConfig === 'function') {
@@ -902,19 +967,33 @@ export function createHarnessRuntime({
     const sid = String(sessionId || '').trim();
     const activeTurn = sid ? activeTurns.get(sid) || null : null;
     const modelConfig = getSessionModelConfig(sid);
-    const loopSnap = (loop && typeof loop.getSessionEngineSnapshot === 'function')
+    const rawLoopSnap = (loop && typeof loop.getSessionEngineSnapshot === 'function')
       ? loop.getSessionEngineSnapshot(sid)
       : null;
+    const hasSampledSnap = (s) => Boolean(
+      s && (
+        s.at
+        || s.updatedAt
+        || Number(s.step) > 0
+        || s.usage
+        || Number(s.totalContextTokens) > 0
+        || s.prefixHash
+      )
+    );
+    const loopSnap = hasSampledSnap(rawLoopSnap) ? rawLoopSnap : null;
     const tele = (activeTurn && activeTurn.lastCacheTelemetry)
       || (sid ? sessionTelemetry.get(sid) : null)
       || loopSnap
       || null;
+    const hasTelemetry = tele != null || loopSnap != null;
 
-    const sixSlotBreakdown = (tele && tele.sixSlotBreakdown)
-      || (loopSnap && loopSnap.sixSlotBreakdown)
-      || { persona: 0, manual: 0, index: 0, history: 0, material: 0, input: 0 };
+    const rawSlots = hasTelemetry
+      ? ((tele && tele.sixSlotBreakdown) || (loopSnap && loopSnap.sixSlotBreakdown) || null)
+      : null;
 
-    const usage = (tele && tele.usage) || (loopSnap && loopSnap.usage) || null;
+    const usage = hasTelemetry
+      ? ((tele && tele.usage) || (loopSnap && loopSnap.usage) || null)
+      : null;
     const tree = sid ? buildSubtaskTree(sid) : [];
     const subtaskCounts = { total: 0, running: 0, done: 0, aborted: 0, failed: 0 };
     const countTree = (nodes) => {
@@ -943,36 +1022,41 @@ export function createHarnessRuntime({
           }
         : null,
       modelConfig,
-      sixSlotBreakdown: {
-        persona: Number(sixSlotBreakdown.persona) || 0,
-        manual: Number(sixSlotBreakdown.manual) || 0,
-        index: Number(sixSlotBreakdown.index) || 0,
-        history: Number(sixSlotBreakdown.history) || 0,
-        material: Number(sixSlotBreakdown.material) || 0,
-        input: Number(sixSlotBreakdown.input) || 0,
-      },
-      cache: {
-        prefixCacheMode: (tele && tele.prefixCacheMode) || 'sticky-epoch',
-        prefixStable: tele && tele.prefixStable !== undefined ? Boolean(tele.prefixStable) : true,
-        prefixMatchTokens: Number(tele && tele.prefixMatchTokens) || 0,
-        prefixMatchRatio: Number(tele && tele.prefixMatchRatio) || 0,
-        currPrefixRatio: Number(tele && tele.currPrefixRatio) || 0,
-        breakReason: (tele && tele.breakReason) || null,
-        prefixHash: (tele && tele.prefixHash) || null,
-        systemPrefixHash: (tele && tele.systemPrefixHash) || null,
-        toolsHash: (tele && tele.toolsHash) || null,
-        totalContextTokens: Number(tele && tele.totalContextTokens) || 0,
-        budgetTokens: Number(tele && tele.budgetTokens) || 40000,
-        watermarkRatio: Number(tele && tele.watermarkRatio) || 0,
-        inputTokens: usage ? (usage.inputTokens ?? null) : null,
-        outputTokens: usage ? (usage.outputTokens ?? null) : null,
-        cacheReadTokens: usage ? (usage.cacheReadTokens ?? 0) : 0,
-        cacheWriteTokens: usage ? (usage.cacheWriteTokens ?? 0) : 0,
-        cacheMissTokens: usage ? (usage.cacheMissTokens ?? null) : null,
-        cacheHitRatio: usage ? (usage.cacheHitRatio ?? 0) : null,
-        // 最近一次请求的包尾（只有大小与分段 id，不含内容）；prefix* 指纹只覆盖正文
-        runtimeTail: (tele && tele.runtimeTail) || null,
-      },
+      // ★ P0-2：无真实采样时如实返回 null，绝不捏造全 0 遥测与假「缓存 0% · 锁定」
+      sixSlotBreakdown: rawSlots
+        ? {
+            persona: Number(rawSlots.persona) || 0,
+            manual: Number(rawSlots.manual) || 0,
+            index: Number(rawSlots.index) || 0,
+            history: Number(rawSlots.history) || 0,
+            material: Number(rawSlots.material) || 0,
+            input: Number(rawSlots.input) || 0,
+          }
+        : null,
+      cache: hasTelemetry
+        ? {
+            prefixCacheMode: (tele && tele.prefixCacheMode) || 'sticky-epoch',
+            prefixStable: tele && tele.prefixStable !== undefined ? Boolean(tele.prefixStable) : true,
+            prefixMatchTokens: Number(tele && tele.prefixMatchTokens) || 0,
+            prefixMatchRatio: Number(tele && tele.prefixMatchRatio) || 0,
+            currPrefixRatio: Number(tele && tele.currPrefixRatio) || 0,
+            breakReason: (tele && tele.breakReason) || null,
+            prefixHash: (tele && tele.prefixHash) || null,
+            systemPrefixHash: (tele && tele.systemPrefixHash) || null,
+            toolsHash: (tele && tele.toolsHash) || null,
+            totalContextTokens: Number(tele && tele.totalContextTokens) || 0,
+            budgetTokens: Number(tele && tele.budgetTokens) || 40000,
+            watermarkRatio: Number(tele && tele.watermarkRatio) || 0,
+            inputTokens: usage ? (usage.inputTokens ?? null) : null,
+            outputTokens: usage ? (usage.outputTokens ?? null) : null,
+            cacheReadTokens: usage ? (usage.cacheReadTokens ?? 0) : 0,
+            cacheWriteTokens: usage ? (usage.cacheWriteTokens ?? 0) : 0,
+            cacheMissTokens: usage ? (usage.cacheMissTokens ?? null) : null,
+            cacheHitRatio: usage ? (usage.cacheHitRatio ?? 0) : null,
+            // 最近一次请求的包尾（只有大小与分段 id，不含内容）；prefix* 指纹只覆盖正文
+            runtimeTail: (tele && tele.runtimeTail) || null,
+          }
+        : null,
       subtasks: tree,
       subtaskCounts,
       updatedAt: (tele && (tele.at || tele.updatedAt)) || modelConfig.updatedAt || null,

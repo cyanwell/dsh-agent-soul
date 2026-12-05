@@ -1499,5 +1499,11 @@ fn paint_dualcore_topology_canvas(
         tp.text_secondary,
     );
 
-    ui.ctx().request_repaint();
+    let focused = ui.ctx().input(|i| i.focused);
+    let delay = if !focused {
+        std::time::Duration::from_millis(500)
+    } else {
+        std::time::Duration::from_millis(33)
+    };
+    ui.ctx().request_repaint_after(delay);
 }
