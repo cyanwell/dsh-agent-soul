@@ -1486,6 +1486,9 @@ if (managedPreflight) {
 //   ★ auth.mjs 的 GUARDED 仍然补全了（内层兜底）—— 两层都判，漏一层还有另一层。
 // ═══════════════════════════════════════════════════════════════════════
 const outerAuth = createAuth({ dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log('  [鉴权/外层] ' + m); } });
+if (pluginHost && typeof pluginHost.setAuthVerifier === 'function') {
+  pluginHost.setAuthVerifier(({ req, url }) => outerAuth.ok(req, url), { enforceWriteAuth: true });
+}
 const OPEN_PATHS = new Set(['/api/health', '/api/vitals', '/api/questions']);
 
 /** 外层闸：命中需要鉴权却没带对 token → 401。返回 true 表示「已处理，别再往下走」。 */

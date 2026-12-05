@@ -24,6 +24,8 @@
 //           该拦的放了 = 等于现在这样，只多一道延迟。**
 //   所以「说不清」必须落到 ask，不能落到 block。
 
+import crypto from 'node:crypto';
+
 /** 硬线类别 */
 export const LINES = ['credential', 'transaction', 'privacy', 'external-instruction', 'overreach'];
 
@@ -1875,3 +1877,484 @@ async function checkInner(req, opts, coreTrusted) {
     };
   }
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// 声明式 L1/L2/L3 能力分层闸门 + 代际绑定一次性审批票据（Clean-Room MIT）
+// ============================================================================
+// L1_READ_ONLY       : 只读 / 检索 / 观测（零写盘、零进程副作用）
+// L2_SCOPED_WRITE    : 受限作用域写入（工作区文件 / 记忆账本 / 会话配置）
+// L3_PRIVILEGED_EXEC : 特权执行（Shell / 进程 / 联邦投递 / 凭据 / 关停重启）
+//
+// 审批票据硬不变式：
+//   1. 每个 guard 实例启动时生成独立密码学随机 generation（重启自动作废旧票）；
+//   2. bumpGeneration(reason) 支持秒级全局吊销全部在途审批票；
+//   3. 每张票强绑定 { id, generation, action, scopeHash, level, expiresAt, used }；
+//   4. consumeApprovalTicket 同步原子一次性核销，拒绝跨代、过期、动作/作用域不匹配与重放。
+// ════════════════════════════════════════════════════════════════════════════
+
+export const CAPABILITY_LEVELS = Object.freeze({
+  L1: 'L1_READ_ONLY',
+  L2: 'L2_SCOPED_WRITE',
+  L3: 'L3_PRIVILEGED_EXEC',
+});
+
+export const CAPABILITY_TIER_RANK = Object.freeze({
+  L1_READ_ONLY: 1,
+  L2_SCOPED_WRITE: 2,
+  L3_PRIVILEGED_EXEC: 3,
+});
+
+const L1_ACTIONS = [
+  'read', 'read_file', 'list', 'list_dir', 'search', 'grep', 'find', 'observe', 'inspect', 'stat', 'status', 'health', 'view', 'probe', 'trace',
+  'soul_recall', 'soul_echo_search', 'soul_echo_open', 'soul_echo_stats', 'soul_echo_semantic_search', 'soul_echo_window_search',
+  'soul_grep', 'soul_context', 'soul_file', 'soul_frame', 'soul_persona', 'soul_sessions', 'soul_query', 'soul_health',
+  'soul_diagnose', 'soul_self', 'soul_mnemon', 'soul_skill', 'soul_autonomy', 'soul_guard', 'soul_ledger_trace',
+  'soul_federation_peers', 'soul_federation_inbox',
+  'qq_status', 'qq_list_groups', 'qq_get_group_members', 'qq_get_recent_messages', 'qq_get_unread_messages',
+  'qq_slang_query', 'qq_memory_query', 'qq_social_state',
+];
+
+const L2_ACTIONS = [
+  'write', 'write_file', 'edit_file', 'patch_file', 'create_file', 'mkdir', 'memory_write', 'config_write', 'workspace_write', 'session_write',
+  'soul_index', 'soul_compact', 'soul_ledger_append', 'soul_waker', 'soul_echo_graph', 'soul_echo_pulse',
+  'harness_compact', 'harness_steer', 'harness_model', 'storage_maintain', 'avatar_import', 'avatar_active',
+];
+
+const L3_ACTIONS = [
+  'exec', 'run_shell', 'shell', 'bash', 'powershell', 'cmd', 'spawn', 'job_start', 'process_kill', 'eval_code', 'sudo',
+  'shutdown', 'restart', 'context_purge', 'credential_read', 'credential_write', 'secret_access', 'env_dump',
+  'soul_ask_host', 'soul_cleanup', 'soul_federation_send', 'soul_federation_reply',
+  'federation_send', 'federation_deliver', 'ark_export', 'ark_import', 'plugin_install', 'plugin_load', 'plugin_enable',
+];
+
+const BUILTIN_CAPABILITY_REGISTRY = Object.freeze((() => {
+  const map = Object.create(null);
+  for (const a of L1_ACTIONS) map[a] = CAPABILITY_LEVELS.L1;
+  for (const a of L2_ACTIONS) map[a] = CAPABILITY_LEVELS.L2;
+  for (const a of L3_ACTIONS) map[a] = CAPABILITY_LEVELS.L3;
+  return map;
+})());
+
+export const CAPABILITY_ACTION_REGISTRY = BUILTIN_CAPABILITY_REGISTRY;
+
+/**
+ * 归一化能力等级（接受 'L1'|'L2'|'L3' 或完整等级常量）；无法识别返回 null（fail-closed）。
+ */
+export function normalizeCapabilityLevel(level) {
+  if (typeof level !== 'string') return null;
+  const s = level.trim().toUpperCase();
+  if (s === 'L1' || s === CAPABILITY_LEVELS.L1) return CAPABILITY_LEVELS.L1;
+  if (s === 'L2' || s === CAPABILITY_LEVELS.L2) return CAPABILITY_LEVELS.L2;
+  if (s === 'L3' || s === CAPABILITY_LEVELS.L3) return CAPABILITY_LEVELS.L3;
+  return null;
+}
+
+/**
+ * 声明式能力分级：优先查覆盖表与内建注册表，再按语义模式分级；
+ * 未知或畸形动作一律 fail-closed 归为 L3_PRIVILEGED_EXEC。
+ */
+export function classifyCapabilityLevel(action, overrides = null) {
+  const raw = typeof action === 'string' ? action.trim().toLowerCase() : '';
+  if (!raw) {
+    return {
+      action: '',
+      level: CAPABILITY_LEVELS.L3,
+      tier: 'L3',
+      known: false,
+      reason: 'empty-or-invalid-action-fail-closed',
+    };
+  }
+
+  if (overrides && typeof overrides === 'object' && Object.prototype.hasOwnProperty.call(overrides, raw)) {
+    const lv = normalizeCapabilityLevel(overrides[raw]);
+    if (lv) {
+      return {
+        action: raw,
+        level: lv,
+        tier: lv.slice(0, 2),
+        known: true,
+        reason: 'override-registry',
+      };
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(BUILTIN_CAPABILITY_REGISTRY, raw)) {
+    const lv = BUILTIN_CAPABILITY_REGISTRY[raw];
+    return {
+      action: raw,
+      level: lv,
+      tier: lv.slice(0, 2),
+      known: true,
+      reason: 'declarative-registry',
+    };
+  }
+
+  // 先按驼峰与分隔符拆词，确保未知复合动作（如 get_backdoor / open_shell_drop / readAndDelete / getWrite）
+  // 只要包含任意高危/破坏/写改令牌就一律 fail-closed 归入 L3_PRIVILEGED_EXEC，绝不落入宽松 L1 启发式。
+  const normalizedWords = String(action).replace(/([a-z0-9])([A-Z])/g, '$1_$2').trim().toLowerCase();
+  const tokens = normalizedWords.split(/[._:/\-\s]+/).filter(Boolean);
+  const L3_DANGEROUS_TOKENS = new Set([
+    'shell', 'exec', 'spawn', 'process', 'kill', 'shutdown', 'restart',
+    'federation', 'credential', 'credentials', 'secret', 'secrets', 'token', 'tokens',
+    'sudo', 'purge', 'eval', 'host_exec', 'system', 'install', 'uninstall',
+    'drop', 'delete', 'destroy', 'truncate', 'wipe', 'rm', 'unlink', 'remove',
+    'backdoor', 'hijack', 'impersonate', 'escalate', 'bypass', 'chmod', 'chown',
+    'modify', 'write', 'overwrite', 'inject', 'root', 'admin', 'cmd', 'bash',
+    'powershell', 'pwsh', 'sh', 'fork', 'daemon', 'grant', 'revoke', 'approve',
+  ]);
+  const L3_SUBSTRING_DANGER = /(?:backdoor|shell|exec|spawn|eval|drop|delete|destroy|truncate|wipe|hijack|impersonate|escalate|bypass|chmod|chown|modify|overwrite|inject|credential|secret|sudo|purge|shutdown|restart|federation|powershell|pwsh)/;
+  if (tokens.some((t) => L3_DANGEROUS_TOKENS.has(t)) || L3_SUBSTRING_DANGER.test(raw)) {
+    return { action: raw, level: CAPABILITY_LEVELS.L3, tier: 'L3', known: false, reason: 'heuristic-privileged' };
+  }
+  if (/(?:^|[._:/-])(edit|patch|create|update|append|save|set|compact|config|memory|ledger|workspace)(?:$|[._:/-])/.test(normalizedWords)) {
+    return { action: raw, level: CAPABILITY_LEVELS.L2, tier: 'L2', known: false, reason: 'heuristic-scoped-write' };
+  }
+  if (/(?:^|[._:/-])(read|get|list|search|find|query|open|stats|status|health|inspect|observe|trace|grep|recall|view|probe)(?:$|[._:/-])/.test(normalizedWords)) {
+    return { action: raw, level: CAPABILITY_LEVELS.L1, tier: 'L1', known: false, reason: 'heuristic-read-only' };
+  }
+
+  return {
+    action: raw,
+    level: CAPABILITY_LEVELS.L3,
+    tier: 'L3',
+    known: false,
+    reason: 'unknown-action-fail-closed',
+  };
+}
+
+function canonicalizeScopeValue(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') return val;
+  if (Array.isArray(val)) return val.map(canonicalizeScopeValue);
+  if (typeof val === 'object') {
+    const sorted = {};
+    for (const k of Object.keys(val).sort()) {
+      const v = val[k];
+      if (v === undefined) continue;
+      sorted[k] = canonicalizeScopeValue(v);
+    }
+    return sorted;
+  }
+  return String(val);
+}
+
+/**
+ * 计算作用域规范化 SHA-256 摘要（对象键顺序无关，用于一次性票据强绑定）。
+ */
+export function computeScopeHash(scope) {
+  const canonical = JSON.stringify(canonicalizeScopeValue(scope === undefined ? null : scope));
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function timingSafeHexEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length !== bb.length) return false;
+  try {
+    return crypto.timingSafeEqual(ba, bb);
+  } catch {
+    return false;
+  }
+}
+
+const DEFAULT_TICKET_TTL_MS = 60_000;
+const MAX_TICKET_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_TICKETS = 2048;
+
+/**
+ * 创建独立的代际绑定一次性审批票据闸门实例。
+ * 每个实例初始化时生成独立的密码学随机 generation，任何重启或 bumpGeneration 都立即作废旧票据。
+ */
+export function createApprovalTicketGate({
+  defaultTtlMs = DEFAULT_TICKET_TTL_MS,
+  maxTtlMs = MAX_TICKET_TTL_MS,
+  maxTickets = DEFAULT_MAX_TICKETS,
+  nowFn = Date.now,
+} = {}) {
+  const now = () => {
+    const t = Number(nowFn());
+    return Number.isFinite(t) ? t : Date.now();
+  };
+  const cap = Number.isInteger(maxTickets) && maxTickets > 0 ? maxTickets : DEFAULT_MAX_TICKETS;
+  const maxTtl = Number.isFinite(Number(maxTtlMs)) && Number(maxTtlMs) > 0 ? Number(maxTtlMs) : MAX_TICKET_TTL_MS;
+  const dfltTtl = Number.isFinite(Number(defaultTtlMs)) && Number(defaultTtlMs) > 0
+    ? Math.min(Number(defaultTtlMs), maxTtl)
+    : DEFAULT_TICKET_TTL_MS;
+
+  let currentGeneration = 'gen_' + crypto.randomBytes(16).toString('hex');
+  let generationSeq = 1;
+  const createdAt = now();
+  let lastBumpedAt = null;
+  let lastBumpReason = null;
+
+  /** @type {Map<string, object>} */
+  const tickets = new Map();
+
+  function pruneTicketsIfNeeded(ts) {
+    if (tickets.size < cap) return;
+    for (const [id, rec] of tickets) {
+      if (rec.used || ts >= rec.expiresAt || rec.generation !== currentGeneration) {
+        tickets.delete(id);
+        if (tickets.size < cap) return;
+      }
+    }
+    while (tickets.size >= cap) {
+      const oldest = tickets.keys().next().value;
+      if (oldest === undefined) break;
+      tickets.delete(oldest);
+    }
+  }
+
+  function getGeneration() {
+    return currentGeneration;
+  }
+
+  function generationInfo() {
+    return Object.freeze({
+      generation: currentGeneration,
+      seq: generationSeq,
+      createdAt,
+      lastBumpedAt,
+      lastBumpReason,
+    });
+  }
+
+  function bumpGeneration(reason = 'manual-revoke') {
+    const previousGeneration = currentGeneration;
+    currentGeneration = 'gen_' + crypto.randomBytes(16).toString('hex');
+    generationSeq += 1;
+    lastBumpedAt = now();
+    lastBumpReason = String(reason == null ? 'manual-revoke' : reason).slice(0, 160);
+    return Object.freeze({
+      generation: currentGeneration,
+      previousGeneration,
+      seq: generationSeq,
+      reason: lastBumpReason,
+      at: lastBumpedAt,
+    });
+  }
+
+  function issueApprovalTicket({
+    action,
+    scope = null,
+    level = null,
+    ttlMs = dfltTtl,
+    issuedBy = null,
+    reason = null,
+  } = {}) {
+    const normAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    if (!normAction) {
+      throw new TypeError('issueApprovalTicket requires a non-empty string action');
+    }
+    const rawTtl = Number(ttlMs);
+    if (!Number.isFinite(rawTtl) || rawTtl <= 0) {
+      throw new TypeError('issueApprovalTicket requires a positive finite ttlMs');
+    }
+    const effectiveTtl = Math.min(rawTtl, maxTtl);
+
+    let resolvedLevel;
+    if (level !== undefined && level !== null) {
+      resolvedLevel = normalizeCapabilityLevel(level);
+      if (!resolvedLevel) {
+        throw new TypeError('invalid capability level: ' + String(level));
+      }
+    } else {
+      resolvedLevel = classifyCapabilityLevel(normAction).level;
+    }
+
+    const ts = now();
+    pruneTicketsIfNeeded(ts);
+
+    const id = 'tkt_' + crypto.randomBytes(16).toString('hex');
+    const rec = {
+      id,
+      generation: currentGeneration,
+      action: normAction,
+      scopeHash: computeScopeHash(scope),
+      level: resolvedLevel,
+      issuedAt: ts,
+      expiresAt: ts + effectiveTtl,
+      used: false,
+      usedAt: null,
+      issuedBy: issuedBy == null ? null : String(issuedBy).slice(0, 80),
+      reason: reason == null ? null : String(reason).slice(0, 200),
+    };
+    tickets.set(id, rec);
+    return Object.freeze({ ...rec });
+  }
+
+  function consumeApprovalTicket(ticketId, { action, scope = null, requiredLevel = null } = {}) {
+    if (typeof ticketId !== 'string' || !ticketId.trim()) {
+      return { ok: false, valid: false, code: 'TICKET_INVALID_ID', reason: 'missing or malformed ticketId' };
+    }
+    const id = ticketId.trim();
+    const rec = tickets.get(id);
+    if (!rec) {
+      return { ok: false, valid: false, code: 'TICKET_NOT_FOUND', reason: 'approval ticket does not exist' };
+    }
+    if (rec.used === true) {
+      return { ok: false, valid: false, code: 'TICKET_REPLAYED', reason: 'approval ticket has already been consumed' };
+    }
+    if (!timingSafeHexEqual(rec.generation, currentGeneration)) {
+      return { ok: false, valid: false, code: 'TICKET_GENERATION_MISMATCH', reason: 'approval ticket belongs to a revoked or prior generation' };
+    }
+    const ts = now();
+    if (ts >= rec.expiresAt) {
+      return { ok: false, valid: false, code: 'TICKET_EXPIRED', reason: 'approval ticket TTL has expired' };
+    }
+
+    const normAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+    if (!normAction || normAction !== rec.action) {
+      return { ok: false, valid: false, code: 'TICKET_ACTION_MISMATCH', reason: 'approval ticket action does not match requested action' };
+    }
+
+    const reqScopeHash = computeScopeHash(scope);
+    if (!timingSafeHexEqual(reqScopeHash, rec.scopeHash)) {
+      return { ok: false, valid: false, code: 'TICKET_SCOPE_MISMATCH', reason: 'approval ticket scope does not match requested scope' };
+    }
+
+    if (requiredLevel !== undefined && requiredLevel !== null) {
+      const reqLv = normalizeCapabilityLevel(requiredLevel);
+      if (!reqLv) {
+        return { ok: false, valid: false, code: 'TICKET_INVALID_LEVEL', reason: 'unknown required capability level' };
+      }
+      if ((CAPABILITY_TIER_RANK[rec.level] || 0) < (CAPABILITY_TIER_RANK[reqLv] || 99)) {
+        return { ok: false, valid: false, code: 'TICKET_LEVEL_INSUFFICIENT', reason: 'ticket capability level is below required level' };
+      }
+    }
+
+    // 同步原子核销：防重放
+    rec.used = true;
+    rec.usedAt = ts;
+    return {
+      ok: true,
+      valid: true,
+      code: 'OK',
+      ticket: Object.freeze({ ...rec }),
+    };
+  }
+
+  function inspectApprovalTicket(ticketId) {
+    const rec = typeof ticketId === 'string' ? tickets.get(ticketId.trim()) : null;
+    if (!rec) return null;
+    const ts = now();
+    return Object.freeze({
+      ...rec,
+      generationMatches: timingSafeHexEqual(rec.generation, currentGeneration),
+      expired: ts >= rec.expiresAt,
+    });
+  }
+
+  function evaluateCapabilityGate({
+    action,
+    scope = null,
+    level = null,
+    maxAllowedLevel = CAPABILITY_LEVELS.L1,
+    ticketId = null,
+    overrides = null,
+  } = {}) {
+    const allowedLv = normalizeCapabilityLevel(maxAllowedLevel);
+    if (!allowedLv) {
+      return {
+        ok: false,
+        allowed: false,
+        code: 'INVALID_ALLOWED_LEVEL',
+        level: CAPABILITY_LEVELS.L3,
+        viaTicket: false,
+        requiresTicket: true,
+        reason: 'malformed maxAllowedLevel (fail-closed)',
+      };
+    }
+
+    const classified = classifyCapabilityLevel(action, overrides);
+    let requiredLv = classified.level;
+    if (level !== undefined && level !== null) {
+      const explicitLv = normalizeCapabilityLevel(level);
+      if (!explicitLv) {
+        return {
+          ok: false,
+          allowed: false,
+          code: 'INVALID_REQUIRED_LEVEL',
+          level: CAPABILITY_LEVELS.L3,
+          viaTicket: false,
+          requiresTicket: true,
+          reason: 'malformed required level (fail-closed)',
+        };
+      }
+      // 只能收紧不能放宽：取显式等级与分类等级中的更高者
+      requiredLv = (CAPABILITY_TIER_RANK[explicitLv] >= CAPABILITY_TIER_RANK[classified.level])
+        ? explicitLv
+        : classified.level;
+    }
+
+    if (CAPABILITY_TIER_RANK[requiredLv] <= CAPABILITY_TIER_RANK[allowedLv]) {
+      return {
+        ok: true,
+        allowed: true,
+        code: 'OK',
+        level: requiredLv,
+        maxAllowedLevel: allowedLv,
+        viaTicket: false,
+        requiresTicket: false,
+        reason: 'within-capability-tier',
+      };
+    }
+
+    if (ticketId) {
+      const consumed = consumeApprovalTicket(ticketId, { action, scope, requiredLevel: requiredLv });
+      if (consumed.ok) {
+        return {
+          ok: true,
+          allowed: true,
+          code: 'OK',
+          level: requiredLv,
+          maxAllowedLevel: allowedLv,
+          viaTicket: true,
+          requiresTicket: true,
+          ticket: consumed.ticket,
+          reason: 'approved-by-oneshot-ticket',
+        };
+      }
+      return {
+        ok: false,
+        allowed: false,
+        code: consumed.code,
+        level: requiredLv,
+        maxAllowedLevel: allowedLv,
+        viaTicket: false,
+        requiresTicket: true,
+        reason: consumed.reason,
+      };
+    }
+
+    return {
+      ok: false,
+      allowed: false,
+      code: 'CAPABILITY_APPROVAL_REQUIRED',
+      level: requiredLv,
+      maxAllowedLevel: allowedLv,
+      viaTicket: false,
+      requiresTicket: true,
+      reason: 'action requires ' + requiredLv + ' approval ticket (caller max: ' + allowedLv + ')',
+    };
+  }
+
+  return {
+    getGeneration,
+    generationInfo,
+    bumpGeneration,
+    issueApprovalTicket,
+    consumeApprovalTicket,
+    inspectApprovalTicket,
+    evaluateCapabilityGate,
+  };
+}
+
+const defaultApprovalGate = createApprovalTicketGate();
+
+export const getGuardGeneration = () => defaultApprovalGate.getGeneration();
+export const bumpGeneration = (reason) => defaultApprovalGate.bumpGeneration(reason);
+export const issueApprovalTicket = (opts) => defaultApprovalGate.issueApprovalTicket(opts);
+export const consumeApprovalTicket = (ticketId, ctx) => defaultApprovalGate.consumeApprovalTicket(ticketId, ctx);
+export const inspectApprovalTicket = (ticketId) => defaultApprovalGate.inspectApprovalTicket(ticketId);
+export const evaluateCapabilityGate = (opts) => defaultApprovalGate.evaluateCapabilityGate(opts);

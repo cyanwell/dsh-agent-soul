@@ -14,12 +14,37 @@ import { pathToFileURL } from 'node:url';
 import { ToolRegistry } from '../tools/registry.mjs';
 import { EventBus } from '../events/bus.mjs';
 import { redactHome } from '../util/redact-home.mjs';
+import {
+  runWasmPureCompute,
+  DEFAULT_WASM_TIMEOUT_MS,
+  DEFAULT_WASM_MAX_MEMORY_PAGES,
+} from './wasm-sandbox.mjs';
 
 export const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MAX_PLUGIN_LOGS = 50;
 const MAX_SNAPSHOTS = 20;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const ALLOWED_ENTRY_EXTS = new Set(['.mjs', '.js']);
+const ALLOWED_SANDBOX_MODES = new Set(['none', 'wasm']);
+const EMPTY_FROZEN_OBJECT = Object.freeze({});
+
+function normalizeSandboxMode(raw) {
+  const mode = String(raw == null ? 'none' : raw).trim().toLowerCase();
+  return ALLOWED_SANDBOX_MODES.has(mode) ? mode : 'none';
+}
+
+function normalizeWasmConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const timeoutMs = Number.isFinite(Number(src.timeoutMs))
+    ? Math.max(10, Math.min(30000, Math.floor(Number(src.timeoutMs))))
+    : DEFAULT_WASM_TIMEOUT_MS;
+  const maxMemoryPages = Number.isFinite(Number(src.maxMemoryPages))
+    ? Math.max(0, Math.min(4096, Math.floor(Number(src.maxMemoryPages))))
+    : DEFAULT_WASM_MAX_MEMORY_PAGES;
+  const allowPureMathImports = src.allowPureMathImports === true;
+  const exportsList = Array.isArray(src.exports) ? src.exports.map(String).filter(Boolean) : [];
+  return { timeoutMs, maxMemoryPages, allowPureMathImports, exports: exportsList };
+}
 
 /** 对外文本脱敏：替换用户目录、file:// 绝对路径和常见密钥模式 */
 export function sanitizePluginText(input, maxLen = 600) {
@@ -90,7 +115,7 @@ function isSubPath(rootDir, targetPath) {
 /**
  * 校验用户插件入口路径：严禁绝对路径、严禁路径穿越、严禁通过符号链接逃逸插件目录。
  */
-export function resolveSafeEntry(pluginDir, mainRel = 'index.mjs') {
+export function resolveSafeEntry(pluginDir, mainRel = 'index.mjs', opts = {}) {
   const rel = String(mainRel == null ? '' : mainRel).trim();
   if (!rel) throw new Error('插件 main 入口不能为空');
   if (path.isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) {
@@ -106,7 +131,14 @@ export function resolveSafeEntry(pluginDir, mainRel = 'index.mjs') {
     throw new Error('插件 main 路径逃逸出插件目录');
   }
   const ext = path.extname(abs).toLowerCase();
-  if (!ALLOWED_ENTRY_EXTS.has(ext)) {
+  const requireWasm = Boolean(opts && (opts.requireWasm === true || opts.sandbox === 'wasm'));
+  if (requireWasm) {
+    if (ext !== '.wasm') {
+      const err = new Error('sandbox=wasm 插件入口必须是 .wasm 文件，禁止加载 JS/ESM 模块');
+      err.code = 'SANDBOX_FORBIDDEN';
+      throw err;
+    }
+  } else if (!ALLOWED_ENTRY_EXTS.has(ext)) {
     throw new Error('插件入口必须是 .mjs 或 .js 文件');
   }
   if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
@@ -425,6 +457,9 @@ export class PluginHost {
     config = null,
     control = null,
     services = {},
+    authVerifier = null,
+    enforceWriteAuth = false,
+    readOnlyPostVerifier = null,
     log = () => {},
   } = {}) {
     this.dataDir = dataDir ? path.resolve(dataDir) : null;
@@ -444,6 +479,9 @@ export class PluginHost {
     this.bus = bus || new EventBus();
     this.config = config || {};
     this.control = control || null;
+    this._authVerifier = typeof authVerifier === 'function' ? authVerifier : null;
+    this._enforceWriteAuth = Boolean(enforceWriteAuth);
+    this._readOnlyPostVerifier = typeof readOnlyPostVerifier === 'function' ? readOnlyPostVerifier : null;
     this._log = typeof log === 'function' ? log : () => {};
 
     // 宿主注入的共享服务（只读暴露给插件 ctx.services）
@@ -594,6 +632,8 @@ export class PluginHost {
       existing.entryPath = hasEntryPath ? path.resolve(desc.entryPath) : existing.entryPath;
       existing.capabilities = Array.isArray(desc.capabilities) ? [...desc.capabilities] : [];
       existing.requires = Array.isArray(desc.requires) ? [...desc.requires] : [];
+      existing.sandbox = normalizeSandboxMode(desc.sandbox);
+      existing.wasm = normalizeWasmConfig(desc.wasm);
       existing.meta = (desc.meta && typeof desc.meta === 'object') ? { ...desc.meta } : {};
       if (moduleRef) existing.moduleRef = moduleRef;
       return existing;
@@ -606,6 +646,8 @@ export class PluginHost {
       description: String(desc.description || ''),
       category: String(desc.category || 'core'),
       source: 'builtin',
+      sandbox: normalizeSandboxMode(desc.sandbox),
+      wasm: normalizeWasmConfig(desc.wasm),
       capabilities: Array.isArray(desc.capabilities) ? [...desc.capabilities] : [],
       requires: Array.isArray(desc.requires) ? [...desc.requires] : [],
       meta: (desc.meta && typeof desc.meta === 'object') ? { ...desc.meta } : {},
@@ -683,10 +725,12 @@ export class PluginHost {
         continue;
       }
 
-      const mainRel = String(mf.main || 'index.mjs').trim();
+      const sandbox = normalizeSandboxMode(mf.sandbox);
+      const wasmConfig = normalizeWasmConfig(mf.wasm);
+      const mainRel = String(mf.main || (sandbox === 'wasm' ? 'index.wasm' : 'index.mjs')).trim();
       let absEntry;
       try {
-        absEntry = resolveSafeEntry(pluginDir, mainRel);
+        absEntry = resolveSafeEntry(pluginDir, mainRel, { requireWasm: sandbox === 'wasm' });
       } catch (e) {
         errors.push({ id, error: sanitizePluginText(e && e.message) });
         continue;
@@ -706,6 +750,8 @@ export class PluginHost {
         existing.version = String(mf.version || '0.1.0');
         existing.description = String(mf.description || '');
         existing.category = String(mf.category || 'custom');
+        existing.sandbox = sandbox;
+        existing.wasm = wasmConfig;
         existing.capabilities = capabilities;
         existing.requires = requires;
         if (mf.meta && typeof mf.meta === 'object') existing.meta = { ...mf.meta };
@@ -723,6 +769,8 @@ export class PluginHost {
           description: String(mf.description || ''),
           category: String(mf.category || 'custom'),
           source: 'user',
+          sandbox,
+          wasm: wasmConfig,
           capabilities,
           requires,
           meta: (mf.meta && typeof mf.meta === 'object') ? { ...mf.meta } : {},
@@ -805,8 +853,12 @@ export class PluginHost {
       const manifestPath = path.join(record.dirPath, 'plugin.json');
       if (fs.existsSync(manifestPath)) {
         const mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
-        const mainRel = String((mf && mf.main) || record.main || 'index.mjs').trim();
-        absEntry = resolveSafeEntry(record.dirPath, mainRel);
+        const nextSandbox = normalizeSandboxMode(mf && mf.sandbox);
+        const nextWasm = normalizeWasmConfig(mf && mf.wasm);
+        record.sandbox = nextSandbox;
+        record.wasm = nextWasm;
+        const mainRel = String((mf && mf.main) || record.main || (nextSandbox === 'wasm' ? 'index.wasm' : 'index.mjs')).trim();
+        absEntry = resolveSafeEntry(record.dirPath, mainRel, { requireWasm: nextSandbox === 'wasm' });
         record.entryPath = absEntry;
         record.main = mainRel;
         if (mf && mf.name) record.name = String(mf.name);
@@ -817,11 +869,45 @@ export class PluginHost {
         if (mf && Array.isArray(mf.requires)) record.requires = mf.requires.map(String);
         if (mf && mf.meta && typeof mf.meta === 'object') record.meta = { ...mf.meta };
       } else if (absEntry) {
-        absEntry = resolveSafeEntry(record.dirPath, record.main || 'index.mjs');
+        absEntry = resolveSafeEntry(record.dirPath, record.main || (record.sandbox === 'wasm' ? 'index.wasm' : 'index.mjs'), { requireWasm: record.sandbox === 'wasm' });
       }
     }
     if (!absEntry || !fs.existsSync(absEntry)) {
       throw new Error('插件入口文件不存在');
+    }
+    if (record.sandbox === 'wasm') {
+      if (path.extname(absEntry).toLowerCase() !== '.wasm') {
+        const err = new Error('sandbox=wasm 插件禁止通过主进程 ESM import() 加载非 .wasm 入口');
+        err.code = 'SANDBOX_FORBIDDEN';
+        throw err;
+      }
+      const wasmBytes = new Uint8Array(fs.readFileSync(absEntry));
+      const declaredExports = (record.wasm && Array.isArray(record.wasm.exports) && record.wasm.exports.length > 0)
+        ? record.wasm.exports
+        : ['main'];
+      return {
+        meta: { sandbox: 'wasm', exports: [...declaredExports] },
+        deactivate: null,
+        async activate(ctx) {
+          const toolPrefix = 'wasm_' + record.id.replace(/[^a-z0-9]+/g, '_');
+          for (const exportName of declaredExports) {
+            ctx.registerTool({
+              name: `${toolPrefix}_${exportName}`,
+              description: `Execute pure-compute WASM export ${exportName} from plugin ${record.id}`,
+              parameters: {
+                type: 'object',
+                properties: {
+                  args: { type: 'array', items: { type: 'number' }, description: 'Numeric arguments' },
+                },
+              },
+              handler: async (params = {}) => {
+                const args = Array.isArray(params && params.args) ? params.args : [];
+                return await ctx.runWasmPureCompute({ wasmBytes, exportName, args });
+              },
+            });
+          }
+        },
+      };
     }
     const cacheBustUrl = pathToFileURL(absEntry).href + '?v=' + (++this._rev) + '&t=' + Date.now();
     const mod = await import(cacheBustUrl);
@@ -874,6 +960,16 @@ export class PluginHost {
       }
     };
 
+    const isWasmSandbox = record.sandbox === 'wasm';
+    const wasmLimits = normalizeWasmConfig(record.wasm);
+    const assertNotWasmSandbox = (action) => {
+      if (isWasmSandbox) {
+        const err = new Error(`sandbox=wasm 纯计算插件禁止调用宿主权限接口 ${action}（${record.id}）`);
+        err.code = 'SANDBOX_FORBIDDEN';
+        throw err;
+      }
+    };
+
     const meta = Object.freeze({
       id: record.id,
       name: record.name,
@@ -881,6 +977,7 @@ export class PluginHost {
       description: record.description,
       category: record.category,
       source: record.source,
+      sandbox: record.sandbox || 'none',
       capabilities: Object.freeze([...(record.capabilities || [])]),
       requires: Object.freeze([...(record.requires || [])]),
       ...(record.meta || {}),
@@ -889,10 +986,28 @@ export class PluginHost {
     const api = {
       id: record.id,
       meta,
-      config: host.config,
-      dataDir: host.dataDir,
-      pluginDataDir: host.pluginsRootDir ? path.join(host.pluginsRootDir, record.id, 'data') : null,
-      services: host.hostServices,
+      sandbox: record.sandbox || 'none',
+      config: isWasmSandbox ? EMPTY_FROZEN_OBJECT : host.config,
+      dataDir: isWasmSandbox ? null : host.dataDir,
+      pluginDataDir: isWasmSandbox ? null : (host.pluginsRootDir ? path.join(host.pluginsRootDir, record.id, 'data') : null),
+      services: isWasmSandbox ? EMPTY_FROZEN_OBJECT : host.hostServices,
+
+      async runWasmPureCompute(spec = {}) {
+        assertAlive('runWasmPureCompute');
+        const s = spec && typeof spec === 'object' ? spec : {};
+        const reqTimeout = Number.isFinite(Number(s.timeoutMs)) ? Number(s.timeoutMs) : wasmLimits.timeoutMs;
+        const reqPages = Number.isFinite(Number(s.maxMemoryPages)) ? Number(s.maxMemoryPages) : wasmLimits.maxMemoryPages;
+        return await runWasmPureCompute({
+          wasmBytes: s.wasmBytes,
+          exportName: s.exportName,
+          args: s.args,
+          timeoutMs: isWasmSandbox ? Math.min(reqTimeout, wasmLimits.timeoutMs) : reqTimeout,
+          maxMemoryPages: isWasmSandbox ? Math.min(reqPages, wasmLimits.maxMemoryPages) : reqPages,
+          allowPureMathImports: isWasmSandbox
+            ? Boolean(wasmLimits.allowPureMathImports && s.allowPureMathImports)
+            : Boolean(s.allowPureMathImports),
+        });
+      },
 
       log(msg, level = 'info') {
         return host.#appendPluginLog(record, msg, level);
@@ -922,6 +1037,7 @@ export class PluginHost {
 
       registerGuard(fn) {
         assertAlive('registerGuard');
+        assertNotWasmSandbox('registerGuard');
         if (typeof fn !== 'function') throw new Error('registerGuard 需要函数');
         const unregister = host.tools.guard(fn);
         owned.guards.add(fn);
@@ -933,6 +1049,7 @@ export class PluginHost {
 
       registerMcpTool(spec) {
         assertAlive('registerMcpTool');
+        assertNotWasmSandbox('registerMcpTool');
         if (!spec || !spec.name || typeof spec.handler !== 'function') {
           throw new Error('registerMcpTool 需要 { name, handler }');
         }
@@ -958,17 +1075,26 @@ export class PluginHost {
         });
       },
 
-      registerRoute(methodOrSpec, patternArg, handlerArg) {
+      registerRoute(methodOrSpec, patternArg, handlerArg, routeOptsArg) {
         assertAlive('registerRoute');
+        assertNotWasmSandbox('registerRoute');
         let method = methodOrSpec;
         let pattern = patternArg;
         let handler = handlerArg;
         let description = '';
+        let allowPublicReadOnlyPost = false;
+        let readOnly = false;
         if (methodOrSpec && typeof methodOrSpec === 'object' && !(methodOrSpec instanceof RegExp) && !Array.isArray(methodOrSpec)) {
           method = methodOrSpec.method || 'GET';
           pattern = methodOrSpec.pattern || methodOrSpec.path;
           handler = methodOrSpec.handler;
           description = String(methodOrSpec.description || '');
+          allowPublicReadOnlyPost = methodOrSpec.allowPublicReadOnlyPost === true;
+          readOnly = methodOrSpec.readOnly === true;
+        } else if (routeOptsArg && typeof routeOptsArg === 'object') {
+          description = String(routeOptsArg.description || '');
+          allowPublicReadOnlyPost = routeOptsArg.allowPublicReadOnlyPost === true;
+          readOnly = routeOptsArg.readOnly === true;
         }
         if (typeof handler !== 'function') {
           throw new Error('registerRoute 需要 handler 函数');
@@ -985,6 +1111,8 @@ export class PluginHost {
           compiled,
           handler,
           description,
+          allowPublicReadOnlyPost,
+          readOnly,
         };
         host._routes.push(routeEntry);
         owned.routes.set(seq, { method: routeEntry.methodLabel, pattern: routeEntry.pattern });
@@ -997,6 +1125,7 @@ export class PluginHost {
 
       registerOrgan(organ) {
         assertAlive('registerOrgan');
+        assertNotWasmSandbox('registerOrgan');
         if (!organ || typeof organ !== 'object') {
           throw new Error('registerOrgan 需要器官对象');
         }
@@ -1014,6 +1143,7 @@ export class PluginHost {
 
       registerService(name, impl) {
         assertAlive('registerService');
+        assertNotWasmSandbox('registerService');
         const key = String(name || '').trim();
         if (!key) throw new Error('registerService 需要服务名');
         if (host._pluginServices.has(key)) {
@@ -1033,6 +1163,7 @@ export class PluginHost {
 
       registerTailProvider(spec) {
         assertAlive('registerTailProvider');
+        assertNotWasmSandbox('registerTailProvider');
         if (!spec || typeof spec.handler !== 'function') {
           throw new Error('registerTailProvider 需要 { id, handler }');
         }
@@ -1050,6 +1181,7 @@ export class PluginHost {
       },
 
       getService(name) {
+        if (isWasmSandbox) return undefined;
         const key = String(name || '').trim();
         if (!key) return undefined;
         const fromPlugin = host._pluginServices.get(key);
@@ -1062,6 +1194,7 @@ export class PluginHost {
 
       on(event, fn, opts) {
         assertAlive('on');
+        assertNotWasmSandbox('on');
         if (typeof fn !== 'function') throw new Error('ctx.on 需要回调函数');
         const guarded = async (ev) => {
           if (disposed) return;
@@ -1080,6 +1213,8 @@ export class PluginHost {
       },
 
       emit(event, payload, opts) {
+        assertAlive('emit');
+        assertNotWasmSandbox('emit');
         return host.bus.emit(event, payload, opts);
       },
 
@@ -1186,6 +1321,11 @@ export class PluginHost {
           const cur = host._pluginServices.get(svc);
           if (cur && cur.pluginId === record.id) host._pluginServices.delete(svc);
           owned.services.delete(svc);
+        }
+        for (const seq of [...owned.tailProviders]) {
+          const idx = host._tailProviders.findIndex((p) => p.seq === seq);
+          if (idx >= 0) host._tailProviders.splice(idx, 1);
+          owned.tailProviders.delete(seq);
         }
       },
     };
@@ -1703,18 +1843,37 @@ export class PluginHost {
     return best;
   }
 
-  /** 分发动态 HTTP 路由（返回 true 表示命中并已处理；false 表示未命中） */
-  async dispatchRoute(req, res, pathnameArg) {
+  /** 配置内核级插件写路由鉴权函数与策略。 */
+  setAuthVerifier(fn, { enforceWriteAuth, readOnlyPostVerifier } = {}) {
+    this._authVerifier = typeof fn === 'function' ? fn : null;
+    if (typeof enforceWriteAuth === 'boolean') this._enforceWriteAuth = enforceWriteAuth;
+    if (readOnlyPostVerifier !== undefined) {
+      this._readOnlyPostVerifier = typeof readOnlyPostVerifier === 'function' ? readOnlyPostVerifier : null;
+    }
+  }
+
+  /** 分发动态 HTTP 路由（含内核级非 GET/HEAD 写路由 fail-closed 鉴权；返回 true 表示命中并已处理；false 表示未命中） */
+  async dispatchRoute(req, res, pathnameArg, dispatchOpts = {}) {
+    const opts = dispatchOpts && typeof dispatchOpts === 'object' ? dispatchOpts : {};
     let u = null;
     let pathname = pathnameArg;
-    try {
-      u = new URL(req && req.url ? req.url : (pathnameArg || '/'), 'http://localhost');
-      if (!pathname) pathname = u.pathname;
-    } catch {
-      if (!pathname) return false;
+    if (pathnameArg instanceof URL) {
+      u = pathnameArg;
+      pathname = pathnameArg.pathname;
+    } else {
+      try {
+        u = new URL(req && req.url ? req.url : (pathnameArg || '/'), 'http://localhost');
+        if (!pathname) pathname = u.pathname;
+        else if (typeof pathname === 'string' && pathname.includes('?')) {
+          pathname = new URL(pathname, 'http://localhost').pathname;
+        }
+      } catch {
+        if (!pathname) return false;
+      }
     }
 
-    const hit = this.matchRoute(req && req.method, pathname);
+    const method = String((req && req.method) || 'GET').toUpperCase();
+    const hit = this.matchRoute(method, pathname);
     if (!hit) return false;
 
     const { route, matched } = hit;
@@ -1727,6 +1886,79 @@ export class PluginHost {
       req.query = query;
       req.params = matched.params || {};
     } catch {}
+
+    // Kernel-enforced write-route auth gate: executes BEFORE body read and BEFORE route.handler
+    const verifier = typeof opts.authVerifier === 'function' ? opts.authVerifier : this._authVerifier;
+    const enforceWriteAuth = Boolean(opts.enforceWriteAuth === true || this._enforceWriteAuth || verifier);
+    const isWriteMethod = method !== 'GET' && method !== 'HEAD';
+
+    if (enforceWriteAuth && isWriteMethod) {
+      const roVerifier = typeof opts.readOnlyPostVerifier === 'function'
+        ? opts.readOnlyPostVerifier
+        : this._readOnlyPostVerifier;
+      let exemptReadOnlyPost = false;
+      if (method === 'POST' && route.allowPublicReadOnlyPost === true && route.readOnly === true) {
+        if (typeof roVerifier === 'function') {
+          try {
+            exemptReadOnlyPost = Boolean(await roVerifier({
+              req, url: u, pathname, method, pluginId: route.pluginId, route,
+            }));
+          } catch {
+            exemptReadOnlyPost = false;
+          }
+        } else {
+          exemptReadOnlyPost = true;
+        }
+      }
+
+      if (!exemptReadOnlyPost) {
+        if (typeof verifier !== 'function') {
+          sendJsonResponse(res, 401, {
+            ok: false,
+            code: 'AUTH_REQUIRED',
+            pluginId: route.pluginId,
+            error: '写路由鉴权未配置认证器（fail-closed）',
+          });
+          return true;
+        }
+        let authResult = false;
+        try {
+          authResult = await verifier({
+            req,
+            url: u,
+            pathname,
+            method,
+            pluginId: route.pluginId,
+            route,
+          });
+        } catch (authErr) {
+          const rec = this._plugins.get(route.pluginId);
+          if (rec) {
+            this.#appendPluginLog(rec, '写路由鉴权异常（fail-closed 401）: ' + sanitizePluginText((authErr && authErr.message) || authErr), 'warn');
+          }
+          sendJsonResponse(res, 401, {
+            ok: false,
+            code: 'UNAUTHORIZED',
+            pluginId: route.pluginId,
+            error: '写路由鉴权异常，已按 fail-closed 拒绝',
+          });
+          return true;
+        }
+        const allowed = authResult === true || (authResult && typeof authResult === 'object' && authResult.ok === true);
+        if (!allowed) {
+          const reason = (authResult && typeof authResult === 'object' && authResult.error)
+            ? sanitizePluginText(authResult.error)
+            : '未通过写路由鉴权（401 Unauthorized）';
+          sendJsonResponse(res, 401, {
+            ok: false,
+            code: 'UNAUTHORIZED',
+            pluginId: route.pluginId,
+            error: reason,
+          });
+          return true;
+        }
+      }
+    }
 
     try {
       await readRequestBodyIfNeeded(req);
@@ -1770,6 +2002,11 @@ export class PluginHost {
     return true;
   }
 
+  /** dispatchHttp(req, res, url, opts) 便捷别名，统一走内核级路由分发与写路由鉴权。 */
+  async dispatchHttp(req, res, urlOrPathname, opts = {}) {
+    return await this.dispatchRoute(req, res, urlOrPathname, opts);
+  }
+
   /** 读取跨插件共享服务或宿主服务 */
   getService(name) {
     const key = String(name || '').trim();
@@ -1790,9 +2027,18 @@ export class PluginHost {
     const snapshot = this._tailProviders.slice();
     const settled = await Promise.all(snapshot.map(async (prov) => {
       let timer = null;
+      const providerPromise = Promise.resolve()
+        .then(() => prov.handler(queryCtx || {}))
+        .catch((e) => {
+          const rec = this._plugins.get(prov.pluginId);
+          if (rec) {
+            this.#appendPluginLog(rec, `tailProvider(${prov.id}) 异常: ` + sanitizePluginText((e && e.message) || e), 'warn');
+          }
+          return null;
+        });
       try {
         const res = await Promise.race([
-          Promise.resolve(prov.handler(queryCtx || {})),
+          providerPromise,
           new Promise((resolve) => {
             timer = setTimeout(() => resolve(null), prov.timeoutMs);
             if (timer && typeof timer.unref === 'function') timer.unref();
@@ -1866,6 +2112,7 @@ export class PluginHost {
       description: rec.description,
       category: rec.category,
       source: rec.source,
+      sandbox: rec.sandbox || 'none',
       enabled: Boolean(rec.enabled),
       status: rec.status,
       rev: rec.rev,

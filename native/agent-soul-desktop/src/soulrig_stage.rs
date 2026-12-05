@@ -26,6 +26,7 @@ use egui::{pos2, vec2, Painter, Rect, Vec2};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use studio_rig::behavior::BehaviorEngine;
 use studio_rig::container::read_soulrig_bytes;
@@ -75,7 +76,457 @@ pub const SOULRIG_STAGE_UI_LABELS: &[&str] = &[
     "骨骼活体已就绪",
     "当前",
     "切换",
+    "3D 编舞动作",
+    "停止动作",
+    "灵动待机",
+    "元气挥手",
+    "托腮思索",
+    "开心欢呼",
+    "俏皮眨眼",
+    "害羞脸红",
+    "惊讶后仰",
+    "优雅欠身",
+    "月蝶旋身",
+    "困倦哈欠",
+    "头顶轻抚",
+    "双颊轻戳",
+    "月蝶发饰",
+    "双肩轻拍",
 ];
+
+// ============================================================================
+// 全 10 套 SoulRig 3D 动作编舞规范（与 studio-rig::motion 100% 对齐）
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinMotionSpec {
+    pub id: &'static str,
+    pub short_zh: &'static str,
+    pub full_zh: &'static str,
+    pub accent_rgb: [u8; 3],
+}
+
+pub const BUILTIN_MOTION_SPECS: [BuiltinMotionSpec; 10] = [
+    BuiltinMotionSpec {
+        id: "free_idle",
+        short_zh: "待机",
+        full_zh: "灵动待机",
+        accent_rgb: [0x76, 0xA9, 0xFA],
+    },
+    BuiltinMotionSpec {
+        id: "wave_hello",
+        short_zh: "挥手",
+        full_zh: "元气挥手",
+        accent_rgb: [0x3D, 0xD9, 0xB3],
+    },
+    BuiltinMotionSpec {
+        id: "think_chin",
+        short_zh: "托腮",
+        full_zh: "托腮思索",
+        accent_rgb: [0xA7, 0x8B, 0xFA],
+    },
+    BuiltinMotionSpec {
+        id: "happy_cheer",
+        short_zh: "欢呼",
+        full_zh: "开心欢呼",
+        accent_rgb: [0x38, 0xBD, 0xF8],
+    },
+    BuiltinMotionSpec {
+        id: "wink_playful",
+        short_zh: "眨眼",
+        full_zh: "俏皮眨眼",
+        accent_rgb: [0xF4, 0xA8, 0xC4],
+    },
+    BuiltinMotionSpec {
+        id: "shy_fidget",
+        short_zh: "害羞",
+        full_zh: "害羞脸红",
+        accent_rgb: [0xFB, 0x71, 0x85],
+    },
+    BuiltinMotionSpec {
+        id: "surprised_recoil",
+        short_zh: "惊讶",
+        full_zh: "惊讶后仰",
+        accent_rgb: [0xF5, 0xB8, 0x41],
+    },
+    BuiltinMotionSpec {
+        id: "bow_greet",
+        short_zh: "欠身",
+        full_zh: "优雅欠身",
+        accent_rgb: [0x2D, 0xD4, 0xBF],
+    },
+    BuiltinMotionSpec {
+        id: "butterfly_twirl",
+        short_zh: "旋身",
+        full_zh: "月蝶旋身",
+        accent_rgb: [0xC4, 0xB5, 0xFD],
+    },
+    BuiltinMotionSpec {
+        id: "sleepy_yawn",
+        short_zh: "哈欠",
+        full_zh: "困倦哈欠",
+        accent_rgb: [0x81, 0x8C, 0xF8],
+    },
+];
+
+/// 悬浮桌宠与画中画高频快捷 5 动作（挥手 / 眨眼 / 旋身 / 害羞 / 托腮）
+pub const QUICK_COMPANION_MOTION_IDS: [&str; 5] = [
+    "wave_hello",
+    "wink_playful",
+    "butterfly_twirl",
+    "shy_fidget",
+    "think_chin",
+];
+
+pub fn find_motion_spec(id: &str) -> Option<&'static BuiltinMotionSpec> {
+    BUILTIN_MOTION_SPECS.iter().find(|m| m.id == id)
+}
+
+// ============================================================================
+// SurfCore #6 (Native 侧)：数据驱动皮肤与触控交互清单 (SkinInteractionManifest)
+// ============================================================================
+
+const MAX_SKIN_MANIFEST_BYTES: u64 = 512 * 1024;
+
+fn default_skin_manifest_version() -> u32 {
+    1
+}
+
+/// 单个归一化触控交互热点定义（`rect = [x0, y0, x1, y1]`，均在 `0.0..=1.0`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkinHitRegion {
+    pub id: String,
+    pub label: String,
+    pub rect: [f32; 4],
+    pub motion_id: String,
+    #[serde(default)]
+    pub whispers: Vec<String>,
+    #[serde(default)]
+    pub affinity_delta: i32,
+}
+
+impl SkinHitRegion {
+    pub fn contains_normalized(&self, nx: f32, ny: f32) -> bool {
+        if !nx.is_finite() || !ny.is_finite() {
+            return false;
+        }
+        let [rx0, ry0, rx1, ry1] = self.rect;
+        if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
+            return false;
+        }
+        let x0 = rx0.min(rx1);
+        let x1 = rx0.max(rx1);
+        let y0 = ry0.min(ry1);
+        let y1 = ry0.max(ry1);
+        nx >= x0 && nx <= x1 && ny >= y0 && ny <= y1
+    }
+}
+
+/// 数据驱动皮肤交互清单：自动探测同目录 `<model_stem>.manifest.json`，缺失或非法时回退内置 4 区清单。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SkinInteractionManifest {
+    #[serde(default = "default_skin_manifest_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub default_motion: Option<String>,
+    #[serde(default)]
+    pub regions: Vec<SkinHitRegion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkinInteractionOutcome {
+    pub region_id: String,
+    pub label: String,
+    pub motion_id: String,
+    pub whisper: String,
+    pub affinity_delta: i32,
+    pub total_affinity: i32,
+}
+
+impl Default for SkinInteractionManifest {
+    fn default() -> Self {
+        Self::builtin_default()
+    }
+}
+
+impl SkinInteractionManifest {
+    /// 内置 4 区域高定交互清单：月蝶发饰 / 头顶轻抚 / 双颊轻戳 / 双肩轻拍。
+    pub fn builtin_default() -> Self {
+        Self {
+            schema_version: 1,
+            default_motion: Some("free_idle".to_string()),
+            regions: vec![
+                SkinHitRegion {
+                    id: "hairpin_butterfly".to_string(),
+                    label: "月蝶发饰".to_string(),
+                    rect: [0.56, 0.06, 0.78, 0.24],
+                    motion_id: "butterfly_twirl".to_string(),
+                    whispers: vec![
+                        "月蝶发饰共鸣中，蓝紫星辉旋舞起翼！".to_string(),
+                        "晶蝶感受到你的触碰，轻振双翼回应你。".to_string(),
+                    ],
+                    affinity_delta: 3,
+                },
+                SkinHitRegion {
+                    id: "head_pat".to_string(),
+                    label: "头顶轻抚".to_string(),
+                    rect: [0.26, 0.03, 0.68, 0.21],
+                    motion_id: "shy_fidget".to_string(),
+                    whispers: vec![
+                        "唔……轻轻摸头会有点害羞的呢。".to_string(),
+                        "头顶信号满格，星辉暖暖的！".to_string(),
+                        "收到你的鼓励，今天也稳稳向前吧。".to_string(),
+                    ],
+                    affinity_delta: 2,
+                },
+                SkinHitRegion {
+                    id: "cheek_poke".to_string(),
+                    label: "双颊轻戳".to_string(),
+                    rect: [0.32, 0.21, 0.68, 0.34],
+                    motion_id: "wink_playful".to_string(),
+                    whispers: vec![
+                        "哎呀，别戳脸颊啦，会被看穿小心思的！".to_string(),
+                        "俏皮眨眼回敬你一下！".to_string(),
+                    ],
+                    affinity_delta: 2,
+                },
+                SkinHitRegion {
+                    id: "shoulder_tap".to_string(),
+                    label: "双肩轻拍".to_string(),
+                    rect: [0.20, 0.35, 0.80, 0.66],
+                    motion_id: "wave_hello".to_string(),
+                    whispers: vec![
+                        "在呢在呢！随时听候你的调度。".to_string(),
+                        "轻拍双肩收到，元气满满向你挥手！".to_string(),
+                        "优雅欠身致意，有什么新想法吗？".to_string(),
+                    ],
+                    affinity_delta: 1,
+                },
+            ],
+        }
+    }
+
+    /// 计算与指定 `.soulrig` 模型同目录对应的 `<model_stem>.manifest.json` 路径。
+    pub fn sidecar_path_for_model(model_path: &Path) -> Option<PathBuf> {
+        let stem = model_path.file_stem()?.to_str()?;
+        let parent = model_path.parent().unwrap_or_else(|| Path::new("."));
+        Some(parent.join(format!("{stem}.manifest.json")))
+    }
+
+    /// 尝试加载 `<model_stem>.manifest.json`（严格拒绝符号链接与超大文件），失败时优雅回退内置 4 区清单。
+    pub fn load_for_model(model_path: &Path) -> Self {
+        let Some(sidecar) = Self::sidecar_path_for_model(model_path) else {
+            return Self::builtin_default();
+        };
+        let Ok(meta) = fs::symlink_metadata(&sidecar) else {
+            return Self::builtin_default();
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_SKIN_MANIFEST_BYTES
+        {
+            return Self::builtin_default();
+        }
+        let Ok(raw) = fs::read_to_string(&sidecar) else {
+            return Self::builtin_default();
+        };
+        // 二次体积门禁：封死 stat 与 read 之间的 TOCTOU 窗口
+        if raw.is_empty() || (raw.len() as u64) > MAX_SKIN_MANIFEST_BYTES {
+            return Self::builtin_default();
+        }
+        match serde_json::from_str::<SkinInteractionManifest>(&raw) {
+            Ok(parsed) if !parsed.regions.is_empty() => parsed,
+            _ => Self::builtin_default(),
+        }
+    }
+
+    /// 归一化坐标 `(nx, ny)` 命中测试，返回首个匹配的交互区域。
+    pub fn hit_test(&self, nx: f32, ny: f32) -> Option<&SkinHitRegion> {
+        self.regions.iter().find(|r| r.contains_normalized(nx, ny))
+    }
+}
+
+// ============================================================================
+// 悬浮桌宠独立 OpenGL 渲染槽（隔离次级 Viewport GL 上下文，透明零黑框）
+// ============================================================================
+
+#[derive(Clone, Default)]
+pub struct FloatingRigGlSlot {
+    renderer: Arc<Mutex<Option<SoulRigGlRenderer>>>,
+    pending_destroy: Arc<Mutex<Vec<SoulRigGlRenderer>>>,
+    gl_error: Arc<Mutex<Option<String>>>,
+}
+
+impl FloatingRigGlSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.gl_error.lock().ok().is_some_and(|e| e.is_some())
+    }
+
+    pub fn has_pending_destroy(&self) -> bool {
+        self.pending_destroy
+            .lock()
+            .ok()
+            .is_some_and(|q| !q.is_empty())
+    }
+
+    /// 在透明悬浮桌宠视口中直接提交 Premultiplied-Alpha 60fps OpenGL 绘制回调（零不透明黑底）。
+    pub fn paint_transparent(
+        &self,
+        painter: &Painter,
+        viewport_rect: Rect,
+        draw_rect: Rect,
+        doc_arc: Arc<SoulRigDocument>,
+        eval_arc: Arc<EvaluatedFrame>,
+        float_y: f32,
+    ) -> bool {
+        if self.has_error() {
+            return false;
+        }
+        let pad_x = (draw_rect.width() * 0.22).clamp(12.0, 72.0);
+        let pad_y = (draw_rect.height() * 0.08).clamp(8.0, 36.0);
+        let callback_rect = draw_rect
+            .expand2(vec2(pad_x, pad_y))
+            .intersect(viewport_rect);
+        if callback_rect.width() < 4.0 || callback_rect.height() < 4.0 {
+            return false;
+        }
+
+        let cw = doc_arc.canvas.width.max(1) as f32;
+        let ch = doc_arc.canvas.height.max(1) as f32;
+        let fit_scale = (callback_rect.width() / cw).min(callback_rect.height() / ch);
+        let target_scale = (draw_rect.width() / cw).min(draw_rect.height() / ch);
+        let zoom = if fit_scale > 1e-5 {
+            (target_scale / fit_scale).clamp(0.1, 16.0)
+        } else {
+            1.0
+        };
+        let offset = draw_rect.center() - callback_rect.center();
+        let pan_logical = [offset.x, offset.y + float_y];
+
+        let renderer_arc = Arc::clone(&self.renderer);
+        let pending_arc = Arc::clone(&self.pending_destroy);
+        let err_arc = Arc::clone(&self.gl_error);
+
+        let callback = egui::PaintCallback {
+            rect: callback_rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    // 优先在共享 GL 上下文中回收任何已排队的旧渲染器资源，杜绝显存泄漏
+                    if let Ok(mut pending) = pending_arc.lock() {
+                        for r in pending.drain(..) {
+                            r.destroy(gl);
+                        }
+                    }
+                    let vp = info.viewport_in_pixels();
+                    if vp.width_px <= 0 || vp.height_px <= 0 {
+                        return;
+                    }
+                    let Ok(mut guard) = renderer_arc.lock() else {
+                        return;
+                    };
+                    if guard.is_none() {
+                        match SoulRigGlRenderer::new(gl) {
+                            Ok(r) => *guard = Some(r),
+                            Err(err) => {
+                                if let Ok(mut e) = err_arc.lock() {
+                                    *e = Some(format!("悬浮桌宠 GL 初始化失败: {err}"));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(renderer) = guard.as_mut() {
+                        let gl_vp = GlViewport {
+                            x: vp.left_px,
+                            y: vp.from_bottom_px,
+                            width: vp.width_px,
+                            height: vp.height_px,
+                        };
+                        let pan_px = [
+                            pan_logical[0] * info.pixels_per_point,
+                            pan_logical[1] * info.pixels_per_point,
+                        ];
+                        if let Err(err) = renderer.render(
+                            gl,
+                            &doc_arc,
+                            &eval_arc,
+                            gl_vp,
+                            pan_px,
+                            zoom,
+                            DebugOverlayOptions::default(),
+                        ) {
+                            if let Ok(mut e) = err_arc.lock() {
+                                *e = Some(format!("悬浮桌宠 GL 渲染异常: {err}"));
+                            }
+                        }
+                    }
+                },
+            )),
+        };
+
+        painter.add(callback);
+        true
+    }
+
+    /// 安排异步安全销毁：将当前活跃 `SoulRigGlRenderer` 移入 `pending_destroy`，
+    /// 绝不未经 `destroy(gl)` 直接 drop，等待主视口下一帧 GL 回调或 `destroy_gl` 释放显存。
+    pub fn schedule_release(&self) {
+        if let Ok(mut guard) = self.renderer.lock() {
+            if let Some(r) = guard.take() {
+                if let Ok(mut pending) = self.pending_destroy.lock() {
+                    pending.push(r);
+                }
+            }
+        }
+        if let Ok(mut err) = self.gl_error.lock() {
+            *err = None;
+        }
+    }
+
+    /// 在主视口提交轻量清理回调，在共享 OpenGL 上下文中调用 `renderer.destroy(gl)` 释放已关闭悬浮桌宠的 GPU 资源。
+    pub fn paint_drain_pending_destroy(&self, painter: &Painter, anchor: Rect) {
+        if !self.has_pending_destroy() {
+            return;
+        }
+        let pending_arc = Arc::clone(&self.pending_destroy);
+        let cleanup_rect = Rect::from_min_size(anchor.min, vec2(1.0, 1.0));
+        let callback = egui::PaintCallback {
+            rect: cleanup_rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, gl_painter| {
+                let gl = gl_painter.gl();
+                if let Ok(mut pending) = pending_arc.lock() {
+                    for r in pending.drain(..) {
+                        r.destroy(gl);
+                    }
+                }
+            })),
+        };
+        painter.add(callback);
+    }
+
+    /// 退出应用时在 `on_exit` 的 GL 上下文中彻底销毁全部活跃与待回收渲染器资源。
+    pub fn destroy_gl(&self, gl: &eframe::glow::Context) {
+        if let Ok(mut guard) = self.renderer.lock() {
+            if let Some(r) = guard.take() {
+                r.destroy(gl);
+            }
+        }
+        if let Ok(mut pending) = self.pending_destroy.lock() {
+            for r in pending.drain(..) {
+                r.destroy(gl);
+            }
+        }
+        if let Ok(mut err) = self.gl_error.lock() {
+            *err = None;
+        }
+    }
+}
 
 // ============================================================================
 // 本地模型清单与后台事件模型
@@ -1958,7 +2409,17 @@ pub struct SoulRigStageController {
     // 后台任务状态
     sync_busy: bool,
     tts_busy: bool,
+    pending_voice_line: Option<String>,
     last_status_note: Option<String>,
+
+    // SurfCore #6: 数据驱动皮肤交互清单与好感交互计数
+    interaction_manifest: SkinInteractionManifest,
+    affinity_score: i32,
+    manifest_hit_counts: HashMap<String, u32>,
+
+    // 跨视口帧求值缓存（同一渲染帧内主舞台 / Chat PiP / 悬浮桌宠复用求值结果，防双倍步进）
+    last_eval_frame_id: u64,
+    last_eval_frame: Option<Arc<EvaluatedFrame>>,
 
     // OpenGL 渲染器（GL 线程懒初始化）与两级错误状态：
     // - `gl_context_fatal_error`: GL 上下文 / 着色器编译等致命初始化失败（本会话永久禁用）
@@ -2008,7 +2469,13 @@ impl SoulRigStageController {
             lip_level_display: 0.0,
             sync_busy: false,
             tts_busy: false,
+            pending_voice_line: None,
             last_status_note: None,
+            interaction_manifest: SkinInteractionManifest::builtin_default(),
+            affinity_score: 0,
+            manifest_hit_counts: HashMap::new(),
+            last_eval_frame_id: 0,
+            last_eval_frame: None,
             gl_renderer: Arc::new(Mutex::new(None)),
             gl_context_fatal_error: Arc::new(Mutex::new(None)),
             gl_doc_render_error: Arc::new(Mutex::new(None)),
@@ -2076,6 +2543,12 @@ impl SoulRigStageController {
             .to_string();
         let display_name = doc.name.clone();
         self.install_document(doc, Some(path.to_path_buf()), Some(model_id));
+        self.interaction_manifest = SkinInteractionManifest::load_for_model(path);
+        if let Some(def_motion) = self.interaction_manifest.default_motion.clone() {
+            if def_motion != "free_idle" {
+                let _ = self.play_motion(&def_motion);
+            }
+        }
         if let Some(slot) = self.discovered.iter_mut().find(|m| m.path == path) {
             if !display_name.trim().is_empty() {
                 slot.name = display_name;
@@ -2119,6 +2592,8 @@ impl SoulRigStageController {
         self.expr_transitioning = false;
         self.motion_player.stop(0.0);
         self.cpu_rasterizer = None;
+        self.last_eval_frame = None;
+        self.last_eval_frame_id = 0;
         // 切换/安装新模型时自动清除单模型渲染异常，确保切回完好 `.soulrig` 立即恢复 60fps GL 渲染
         if let Ok(mut doc_err) = self.gl_doc_render_error.lock() {
             *doc_err = None;
@@ -2311,6 +2786,200 @@ impl SoulRigStageController {
         self.motion_player.is_playing()
     }
 
+    pub fn interaction_manifest(&self) -> &SkinInteractionManifest {
+        &self.interaction_manifest
+    }
+
+    #[allow(dead_code)]
+    pub fn set_interaction_manifest(&mut self, manifest: SkinInteractionManifest) {
+        self.interaction_manifest = manifest;
+    }
+
+    #[allow(dead_code)]
+    pub fn affinity_score(&self) -> i32 {
+        self.affinity_score
+    }
+
+    #[allow(dead_code)]
+    pub fn active_doc_arc(&self) -> Option<Arc<SoulRigDocument>> {
+        self.active_doc.as_ref().map(Arc::clone)
+    }
+
+    pub fn latest_evaluated_frame(&self) -> Option<(Arc<SoulRigDocument>, Arc<EvaluatedFrame>)> {
+        let doc = self.active_doc.as_ref().map(Arc::clone)?;
+        let eval = self.last_eval_frame.as_ref().map(Arc::clone)?;
+        Some((doc, eval))
+    }
+
+    /// 基于 `SkinInteractionManifest` 对归一化坐标 `(nx, ny)` 执行数据驱动触控交互，
+    /// 自动播放对应 3D 动作、施加物理风力脉冲并轮换返回轻语反馈。
+    pub fn interact_manifest_at(&mut self, nx: f32, ny: f32) -> Option<SkinInteractionOutcome> {
+        let region = self.interaction_manifest.hit_test(nx, ny)?.clone();
+        let hit_n = self
+            .manifest_hit_counts
+            .entry(region.id.clone())
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
+        let hit_count = *hit_n;
+
+        // 对内置标准区域保留灵动交替动作，同时严格尊重外部 manifest 自定义的 motion_id
+        let effective_motion = if region.id == "head_pat" && region.motion_id == "shy_fidget" && hit_count % 2 == 0 {
+            "happy_cheer".to_string()
+        } else if region.id == "shoulder_tap" && region.motion_id == "wave_hello" && hit_count % 2 == 0 {
+            "bow_greet".to_string()
+        } else {
+            region.motion_id.clone()
+        };
+
+        self.hotspot_toggle_sign = -self.hotspot_toggle_sign;
+        match region.id.as_str() {
+            "hairpin_butterfly" => {
+                self.hotspot_impulse
+                    .trigger(HotspotZone::HairpinButterfly, self.hotspot_toggle_sign);
+            }
+            "head_pat" | "cheek_poke" => {
+                self.behavior.trigger_blink();
+                self.hotspot_impulse
+                    .trigger(HotspotZone::HeadPat, self.hotspot_toggle_sign);
+            }
+            _ => {
+                self.hotspot_impulse
+                    .trigger(HotspotZone::Body, self.hotspot_toggle_sign);
+            }
+        }
+        let _ = self.play_motion(&effective_motion);
+
+        self.affinity_score = self.affinity_score.saturating_add(region.affinity_delta);
+        let whisper = if region.whispers.is_empty() {
+            format!("{} 互动响应中！", region.label)
+        } else {
+            let idx = ((hit_count as usize).saturating_sub(1)) % region.whispers.len();
+            region.whispers[idx].clone()
+        };
+
+        Some(SkinInteractionOutcome {
+            region_id: region.id,
+            label: region.label,
+            motion_id: effective_motion,
+            whisper,
+            affinity_delta: region.affinity_delta,
+            total_affinity: self.affinity_score,
+        })
+    }
+
+    /// 跨视口共享求值：同一帧 `frame_id` 内仅步进一次物理/行为/编舞并缓存结果，供主舞台、Chat PiP 与悬浮桌宠共享 60fps 帧。
+    pub fn evaluate_frame_shared(
+        &mut self,
+        frame_id: u64,
+        live2d_state: &Live2DState,
+        dt: f32,
+    ) -> Option<(Arc<SoulRigDocument>, Arc<EvaluatedFrame>)> {
+        let doc = self.active_doc.as_ref().map(Arc::clone)?;
+        if frame_id != 0 && self.last_eval_frame_id == frame_id {
+            if let Some(cached) = self.last_eval_frame.as_ref() {
+                return Some((doc, Arc::clone(cached)));
+            }
+        }
+        let evaluated = Arc::new(self.step_and_evaluate(live2d_state, dt)?);
+        self.last_eval_frame_id = frame_id;
+        self.last_eval_frame = Some(Arc::clone(&evaluated));
+        Some((doc, evaluated))
+    }
+
+    /// 在指定紧凑矩形内以 60fps OpenGL 渲染活体（专为 Chat 右侧伴随 PiP 画中画设计，同上下文零冲突）。
+    pub fn paint_gl_pip(
+        &mut self,
+        painter: &Painter,
+        frame_id: u64,
+        clip_rect: Rect,
+        draw_rect: Rect,
+        live2d_state: &Live2DState,
+        dt: f32,
+    ) -> bool {
+        if !self.is_render_active() {
+            return false;
+        }
+        let Some((doc_arc, eval_arc)) = self.evaluate_frame_shared(frame_id, live2d_state, dt) else {
+            return false;
+        };
+        let callback_rect = draw_rect.intersect(clip_rect);
+        if callback_rect.width() < 8.0 || callback_rect.height() < 8.0 {
+            return false;
+        }
+
+        let cw = doc_arc.canvas.width.max(1) as f32;
+        let ch = doc_arc.canvas.height.max(1) as f32;
+        let fit_scale = (callback_rect.width() / cw).min(callback_rect.height() / ch);
+        let target_scale = (draw_rect.width() / cw).min(draw_rect.height() / ch);
+        // 轻微聚焦半身/面部构图，让 PiP 画中画清晰突出表情与口型
+        let zoom = if fit_scale > 1e-5 {
+            ((target_scale / fit_scale) * 1.18).clamp(0.1, 16.0)
+        } else {
+            1.18
+        };
+        let offset = draw_rect.center() - callback_rect.center();
+        let pan_logical = [offset.x, offset.y + draw_rect.height() * 0.10 - live2d_state.bounce * 4.0];
+
+        let renderer_arc = Arc::clone(&self.gl_renderer);
+        let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
+        let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
+
+        let callback = egui::PaintCallback {
+            rect: callback_rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    let vp = info.viewport_in_pixels();
+                    if vp.width_px <= 0 || vp.height_px <= 0 {
+                        return;
+                    }
+                    let Ok(mut guard) = renderer_arc.lock() else {
+                        return;
+                    };
+                    if guard.is_none() {
+                        match SoulRigGlRenderer::new(gl) {
+                            Ok(renderer) => *guard = Some(renderer),
+                            Err(err) => {
+                                if let Ok(mut e) = fatal_err_arc.lock() {
+                                    *e = Some(format!("SoulRig GL 初始化失败: {err}"));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(renderer) = guard.as_mut() {
+                        let gl_vp = GlViewport {
+                            x: vp.left_px,
+                            y: vp.from_bottom_px,
+                            width: vp.width_px,
+                            height: vp.height_px,
+                        };
+                        let pan_px = [
+                            pan_logical[0] * info.pixels_per_point,
+                            pan_logical[1] * info.pixels_per_point,
+                        ];
+                        if let Err(err) = renderer.render(
+                            gl,
+                            &doc_arc,
+                            &eval_arc,
+                            gl_vp,
+                            pan_px,
+                            zoom,
+                            DebugOverlayOptions::default(),
+                        ) {
+                            if let Ok(mut e) = doc_err_arc.lock() {
+                                *e = Some(format!("SoulRig GL 渲染异常: {err}"));
+                            }
+                        }
+                    }
+                },
+            )),
+        };
+
+        painter.add(callback);
+        true
+    }
+
     /// 切换 7 态 `Live2DAction` 目标表情（先按模型参数区间 clamp 目标值，绝不永不收敛）。
     pub fn set_action(&mut self, action: Live2DAction) {
         if self.current_action == action && !self.expr_target.is_empty() {
@@ -2401,6 +3070,7 @@ impl SoulRigStageController {
         let tx = self.bg_tx.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.tts_busy = true;
+        self.pending_voice_line = Some(line.clone());
         self.last_status_note = Some("正在请求本机语音服务合成试听…".to_string());
 
         thread::Builder::new()
@@ -2496,13 +3166,19 @@ impl SoulRigStageController {
                                 live2d_state.mouth_val = 0.0;
                             }
                             let sec = duration_ms as f32 / 1000.0;
-                            let msg = format!("原声试听开始 ({sec:.1} 秒)，实时 PCM 对口型中");
+                            let msg = format!("原声朗读开始 ({sec:.1} 秒)，实时 PCM 对口型中");
                             self.last_status_note = Some(msg.clone());
-                            live2d_state.show_bubble_silent(DEFAULT_VOICE_TEST_LINE, sec.max(2.6));
+                            let spoken_line = self
+                                .pending_voice_line
+                                .take()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| DEFAULT_VOICE_TEST_LINE.to_string());
+                            live2d_state.show_bubble_silent(spoken_line, sec.max(2.6));
                             toast = Some((msg, true));
                         }
                         Err(err) => {
-                            let msg = format!("试声失败: {err}");
+                            self.pending_voice_line = None;
+                            let msg = format!("语音朗读失败: {err}");
                             self.last_status_note = Some(msg.clone());
                             live2d_state.show_bubble_silent(
                                 "本机语音服务未响应，请先启动 :8899 TTS 服务。",
@@ -2733,6 +3409,8 @@ impl SoulRigStageController {
         let Some(evaluated) = self.step_and_evaluate(live2d_state, dt) else {
             return false;
         };
+        let eval_arc = Arc::new(evaluated);
+        self.last_eval_frame = Some(Arc::clone(&eval_arc));
         let Some(doc_arc) = self.active_doc.as_ref().map(Arc::clone) else {
             return false;
         };
@@ -2762,7 +3440,6 @@ impl SoulRigStageController {
         let float_y = -live2d_state.bounce * 8.0;
         let pan_logical = [offset.x, offset.y + float_y];
 
-        let eval_arc = Arc::new(evaluated);
         let renderer_arc = Arc::clone(&self.gl_renderer);
         let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
         let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
@@ -3602,5 +4279,105 @@ mod tests {
             let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 30.0);
         }
         assert!(!ctrl.is_motion_playing(), "淡出停止后应自动交还控制权");
+    }
+
+    #[test]
+    fn test_15_all_10_builtin_motions_and_skin_interaction_manifest() {
+        // 1. 全 10 套内置 3D 动作规范均可被 studio-rig 解析、播放与稳定求值
+        assert_eq!(BUILTIN_MOTION_SPECS.len(), 10);
+        let (doc, _, _) = studio_rig::create_demo_rig("全10动作与皮肤清单测试", None).unwrap();
+        let mut ctrl = SoulRigStageController::new(None, None, true);
+        ctrl.install_document(doc, None, Some("manifest-demo".to_string()));
+        ctrl.set_enabled(true);
+
+        let l2d = Live2DState::default();
+        for spec in BUILTIN_MOTION_SPECS {
+            assert!(
+                find_motion_spec(spec.id).is_some(),
+                "内置动作清单应包含 {}",
+                spec.id
+            );
+            assert!(
+                ctrl.play_motion(spec.id),
+                "studio-rig 应能播放全部 10 个内置动作: {}",
+                spec.id
+            );
+            assert_eq!(ctrl.active_motion_id(), Some(spec.id));
+            let frame = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+            assert!(frame.is_some(), "动作 {} 求值应返回有效帧", spec.id);
+        }
+
+        // 2. 内置 4 区域 SkinInteractionManifest 精准命中测试与交替动作 + 好感累计
+        let manifest = SkinInteractionManifest::builtin_default();
+        assert_eq!(manifest.regions.len(), 4);
+        assert_eq!(
+            manifest.hit_test(0.64, 0.14).map(|r| r.id.as_str()),
+            Some("hairpin_butterfly")
+        );
+        assert_eq!(
+            manifest.hit_test(0.45, 0.10).map(|r| r.id.as_str()),
+            Some("head_pat")
+        );
+        assert_eq!(
+            manifest.hit_test(0.50, 0.27).map(|r| r.id.as_str()),
+            Some("cheek_poke")
+        );
+        assert_eq!(
+            manifest.hit_test(0.50, 0.48).map(|r| r.id.as_str()),
+            Some("shoulder_tap")
+        );
+        assert!(manifest.hit_test(0.02, 0.02).is_none());
+        assert!(manifest.hit_test(f32::NAN, 0.5).is_none());
+
+        let hit1 = ctrl.interact_manifest_at(0.45, 0.10).expect("命中头顶轻抚");
+        assert_eq!(hit1.region_id, "head_pat");
+        assert_eq!(hit1.motion_id, "shy_fidget");
+        assert_eq!(hit1.total_affinity, 2);
+
+        let hit2 = ctrl.interact_manifest_at(0.45, 0.10).expect("第二次命中头顶轻抚");
+        assert_eq!(hit2.motion_id, "happy_cheer");
+        assert_eq!(hit2.total_affinity, 4);
+
+        let hit3 = ctrl.interact_manifest_at(0.50, 0.27).expect("命中双颊轻戳");
+        assert_eq!(hit3.region_id, "cheek_poke");
+        assert_eq!(hit3.motion_id, "wink_playful");
+
+        let hit4 = ctrl.interact_manifest_at(0.64, 0.14).expect("命中月蝶发饰");
+        assert_eq!(hit4.region_id, "hairpin_butterfly");
+        assert_eq!(hit4.motion_id, "butterfly_twirl");
+
+        // 3. 外部 <model_stem>.manifest.json 自动加载与损坏 JSON 优雅回退
+        let tmp = make_temp_test_dir("skin_manifest");
+        let fake_model = tmp.join("custom-girl.soulrig");
+        let sidecar = tmp.join("custom-girl.manifest.json");
+        let custom_json = r#"{
+            "schema_version": 1,
+            "default_motion": "wave_hello",
+            "regions": [
+                {
+                    "id": "crown_star",
+                    "label": "星冠轻触",
+                    "rect": [0.35, 0.05, 0.65, 0.25],
+                    "motion_id": "bow_greet",
+                    "whispers": ["星冠回应你的呼唤。"],
+                    "affinity_delta": 5
+                }
+            ]
+        }"#;
+        fs::write(&sidecar, custom_json).expect("write sidecar manifest");
+        let loaded = SkinInteractionManifest::load_for_model(&fake_model);
+        assert_eq!(loaded.regions.len(), 1);
+        assert_eq!(loaded.default_motion.as_deref(), Some("wave_hello"));
+        assert_eq!(
+            loaded.hit_test(0.50, 0.15).map(|r| r.id.as_str()),
+            Some("crown_star")
+        );
+
+        // 损坏 JSON 自动回退内置 4 区清单
+        fs::write(&sidecar, "{ broken json ").expect("write broken json");
+        let fallback = SkinInteractionManifest::load_for_model(&fake_model);
+        assert_eq!(fallback.regions.len(), 4);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

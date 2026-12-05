@@ -8,11 +8,13 @@
 //   绝不留下"新指纹 + 旧偏移"这种看起来合法、实际会从错误位置续读的游标。
 // 任何一步失败都整笔回滚 —— 不存在"帧写进去了但游标没动"的中间态。
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { fail, CODES } from './errors.mjs';
 import { makePtr } from './ptr.mjs';
 import { relToSource, resolveFramePath } from './locator.mjs';
 import { ftsRowFor } from './search.mjs';
+import { openDatabase } from './engine.mjs';
+import { withSqliteWriteLease, resolveSqliteDbPath } from './meta-lock.mjs';
 import {
   assertAuthority,
   assertHash,
@@ -218,7 +220,29 @@ export function ingestRecord(db, record, options) {
 
   const ptr = makePtr(source.namespace, session.sessionId, frame.seq);
 
-  db.exec('BEGIN IMMEDIATE');
+  const inOuterTx = db.isTransaction === true;
+  const spName = inOuterTx ? 'ingest_rec_' + randomBytes(3).toString('hex') : null;
+  const rollbackTx = () => {
+    if (inOuterTx) {
+      db.exec('ROLLBACK TO SAVEPOINT ' + spName);
+      db.exec('RELEASE SAVEPOINT ' + spName);
+    } else {
+      db.exec('ROLLBACK');
+    }
+  };
+  const commitTx = () => {
+    if (inOuterTx) {
+      db.exec('RELEASE SAVEPOINT ' + spName);
+    } else {
+      db.exec('COMMIT');
+    }
+  };
+
+  if (inOuterTx) {
+    db.exec('SAVEPOINT ' + spName);
+  } else {
+    db.exec('BEGIN IMMEDIATE');
+  }
   try {
     // 先判指纹，再动任何表 —— 换文件却没 reset 的整笔请求不该留下 source/session 的 touch。
     assertFingerprintCompatible(db, source, cursor);
@@ -245,7 +269,7 @@ export function ingestRecord(db, record, options) {
     if (existing) {
       if (existing.content_hash === frame.contentHash) {
         // 严格 no-op：连 source/session 的 touch 一起回滚，库里没有任何一行被改。
-        db.exec('ROLLBACK');
+        rollbackTx();
         const resolved = resolveFramePath(source.rawPath, existing.raw_rel_path, existing.raw_path);
         return {
           status: 'noop',
@@ -309,7 +333,7 @@ export function ingestRecord(db, record, options) {
       );
     }
 
-    db.exec('COMMIT');
+    commitTx();
     const resolved = resolveFramePath(source.rawPath, frame.relPath, frame.rawPath);
     return {
       status: 'inserted',
@@ -329,7 +353,485 @@ export function ingestRecord(db, record, options) {
       ftsTokens: fts.tokenCount,
     };
   } catch (err) {
-    try { db.exec('ROLLBACK'); } catch (_) { /* 可能已回滚 */ }
+    try { rollbackTx(); } catch (_) { /* 可能已回滚 */ }
     throw err;
+  }
+}
+
+// ============================================================================
+// Two-Phase Ingest WAL Receipts (pending -> done | failed) + Crash Recovery
+// ============================================================================
+
+export const INGEST_RECEIPT_STATES = Object.freeze(['pending', 'done', 'failed']);
+
+const CREATE_INGEST_RECEIPTS_SQL = `
+CREATE TABLE IF NOT EXISTS ingest_receipts (
+  batch_id    TEXT PRIMARY KEY,
+  source_key  TEXT NOT NULL,
+  state       TEXT NOT NULL CHECK (state IN ('pending', 'done', 'failed')),
+  started_at  TEXT NOT NULL,
+  finished_at TEXT,
+  error_text  TEXT,
+  meta_json   TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_receipts_state
+  ON ingest_receipts (state, started_at);
+CREATE INDEX IF NOT EXISTS idx_ingest_receipts_source
+  ON ingest_receipts (source_key, started_at);
+`;
+
+function extractRawDb(dbOrStore) {
+  if (!dbOrStore || typeof dbOrStore !== 'object') return null;
+  if (typeof dbOrStore.exec === 'function' && typeof dbOrStore.prepare === 'function') return dbOrStore;
+  if (dbOrStore.db && typeof dbOrStore.db.exec === 'function' && typeof dbOrStore.db.prepare === 'function') {
+    return dbOrStore.db;
+  }
+  return null;
+}
+
+function hasTable(db, tableName) {
+  const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName);
+  return Boolean(row && row.name === tableName);
+}
+
+function parseMetaJson(raw) {
+  if (raw == null || raw === '') return {};
+  try {
+    const parsed = JSON.parse(String(raw));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function encodeMetaJson(meta) {
+  if (meta == null) return '{}';
+  try {
+    return JSON.stringify(meta);
+  } catch {
+    fail(CODES.INVALID_INPUT, 'ingest receipt meta must be JSON-serializable');
+  }
+}
+
+function mapReceiptRow(row) {
+  if (!row) return null;
+  return {
+    batchId: row.batch_id,
+    sourceKey: row.source_key,
+    state: row.state,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at === undefined ? null : row.finished_at,
+    errorText: row.error_text === undefined ? null : row.error_text,
+    metaJson: row.meta_json || '{}',
+    meta: parseMetaJson(row.meta_json),
+  };
+}
+
+/** Idempotently create the durable `ingest_receipts` WAL ledger table. */
+export function ensureIngestReceiptsTable(dbOrStore) {
+  const db = extractRawDb(dbOrStore);
+  if (!db) fail(CODES.INVALID_INPUT, 'ensureIngestReceiptsTable requires a SQLite database handle');
+  db.exec(CREATE_INGEST_RECEIPTS_SQL);
+  return true;
+}
+
+/** Read a single ingest receipt by batch_id (null if missing or table not initialized). */
+export function getIngestReceipt(dbOrStore, batchId) {
+  const db = extractRawDb(dbOrStore);
+  if (!db) fail(CODES.INVALID_INPUT, 'getIngestReceipt requires a SQLite database handle');
+  const id = String(batchId || '').trim();
+  if (!id) fail(CODES.INVALID_INPUT, 'batchId must be a non-empty string');
+  if (!hasTable(db, 'ingest_receipts')) return null;
+  const row = db.prepare(
+    'SELECT batch_id, source_key, state, started_at, finished_at, error_text, meta_json FROM ingest_receipts WHERE batch_id = ?',
+  ).get(id);
+  return mapReceiptRow(row);
+}
+
+/** List ingest receipts filtered optionally by state and/or sourceKey. */
+export function listIngestReceipts(dbOrStore, opts = {}) {
+  const db = extractRawDb(dbOrStore);
+  if (!db) fail(CODES.INVALID_INPUT, 'listIngestReceipts requires a SQLite database handle');
+  if (!hasTable(db, 'ingest_receipts')) return [];
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const clauses = [];
+  const params = [];
+  if (o.state !== undefined && o.state !== null) {
+    const st = String(o.state);
+    if (!INGEST_RECEIPT_STATES.includes(st)) {
+      fail(CODES.INVALID_INPUT, 'invalid ingest receipt state: ' + st);
+    }
+    clauses.push('state = ?');
+    params.push(st);
+  }
+  if (o.sourceKey !== undefined && o.sourceKey !== null) {
+    clauses.push('source_key = ?');
+    params.push(String(o.sourceKey));
+  }
+  const limit = Number.isFinite(Number(o.limit)) ? Math.max(1, Math.min(1000, Math.floor(Number(o.limit)))) : 200;
+  const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+  const sql = 'SELECT batch_id, source_key, state, started_at, finished_at, error_text, meta_json FROM ingest_receipts'
+    + where + ' ORDER BY started_at ASC, batch_id ASC LIMIT ?';
+  params.push(limit);
+  return db.prepare(sql).all(...params).map(mapReceiptRow);
+}
+
+/**
+ * Phase 1 of two-phase WAL ingest: durably record `state = 'pending'` inside a SQLite
+ * single-writer lease BEFORE applying batch mutations.
+ */
+export async function beginIngestReceipt(dbOrPath, spec = {}) {
+  const s = spec && typeof spec === 'object' ? spec : {};
+  const batchId = String(s.batchId || ('batch_' + Date.now() + '_' + randomBytes(4).toString('hex'))).trim();
+  const sourceKey = String(s.sourceKey || 'default').trim();
+  if (!batchId) fail(CODES.INVALID_INPUT, 'beginIngestReceipt requires a non-empty batchId');
+  if (!sourceKey) fail(CODES.INVALID_INPUT, 'beginIngestReceipt requires a non-empty sourceKey');
+  const now = s.now ? String(s.now) : new Date().toISOString();
+  const metaJson = encodeMetaJson(s.meta || {});
+
+  const leaseOpts = {
+    owner: 'ingest-receipt:begin',
+    allowNested: true,
+    ...(s.leaseOpts && typeof s.leaseOpts === 'object' ? s.leaseOpts : {}),
+  };
+
+  return await withSqliteWriteLease(dbOrPath, (lease) => {
+    const db = lease.db;
+    ensureIngestReceiptsTable(db);
+    const existing = db.prepare(
+      'SELECT batch_id, source_key, state, started_at, finished_at, error_text, meta_json FROM ingest_receipts WHERE batch_id = ?',
+    ).get(batchId);
+
+    if (existing && existing.state === 'done') {
+      return { ok: true, alreadyDone: true, resumed: false, created: false, receipt: mapReceiptRow(existing) };
+    }
+
+    if (existing) {
+      db.prepare(
+        'UPDATE ingest_receipts SET source_key = ?, state = ?, started_at = ?, finished_at = NULL, error_text = NULL, meta_json = ? WHERE batch_id = ?',
+      ).run(sourceKey, 'pending', now, metaJson, batchId);
+      const updated = getIngestReceipt(db, batchId);
+      return { ok: true, alreadyDone: false, resumed: true, created: false, receipt: updated };
+    }
+
+    db.prepare(
+      'INSERT INTO ingest_receipts (batch_id, source_key, state, started_at, finished_at, error_text, meta_json) VALUES (?, ?, ?, ?, NULL, NULL, ?)',
+    ).run(batchId, sourceKey, 'pending', now, metaJson);
+    const created = getIngestReceipt(db, batchId);
+    return { ok: true, alreadyDone: false, resumed: false, created: true, receipt: created };
+  }, leaseOpts);
+}
+
+/**
+ * Phase 2 completion helper: atomically transition a receipt to `'done'` or `'failed'`.
+ * When invoked with a `db` already inside an active write lease transaction, transitions
+ * atomically with the caller's batch writes.
+ */
+export async function completeIngestReceipt(dbOrPath, batchId, spec = {}) {
+  const id = String(batchId || '').trim();
+  if (!id) fail(CODES.INVALID_INPUT, 'completeIngestReceipt requires a non-empty batchId');
+  const s = spec && typeof spec === 'object' ? spec : {};
+  const nextState = s.state === 'failed' ? 'failed' : 'done';
+  const now = s.now ? String(s.now) : new Date().toISOString();
+  const errText = s.error == null ? null : String(s.error).slice(0, 1000);
+
+  const leaseOpts = {
+    owner: 'ingest-receipt:complete',
+    allowNested: true,
+    ...(s.leaseOpts && typeof s.leaseOpts === 'object' ? s.leaseOpts : {}),
+  };
+
+  return await withSqliteWriteLease(dbOrPath, (lease) => {
+    const db = lease.db;
+    ensureIngestReceiptsTable(db);
+    const existing = db.prepare(
+      'SELECT batch_id, source_key, state, started_at, finished_at, error_text, meta_json FROM ingest_receipts WHERE batch_id = ?',
+    ).get(id);
+    if (!existing) {
+      fail(CODES.INVALID_INPUT, 'ingest receipt not found: ' + id, { batchId: id });
+    }
+    const mergedMeta = s.meta && typeof s.meta === 'object'
+      ? { ...parseMetaJson(existing.meta_json), ...s.meta }
+      : parseMetaJson(existing.meta_json);
+    const metaJson = encodeMetaJson(mergedMeta);
+
+    db.prepare(
+      'UPDATE ingest_receipts SET state = ?, finished_at = ?, error_text = ?, meta_json = ? WHERE batch_id = ?',
+    ).run(nextState, now, errText, metaJson, id);
+    return getIngestReceipt(db, id);
+  }, leaseOpts);
+}
+
+/**
+ * Two-phase durable batch ingest:
+ *   Phase 1: Acquire SQLite single-writer lease and commit `'pending'` receipt.
+ *   Phase 2: Acquire SQLite single-writer lease, apply all records (via `ingestRecord` or custom `applyBatch`),
+ *            and atomically mark receipt `'done'` in the SAME transaction before COMMIT.
+ *
+ * If the process crashes between Phase 1 and Phase 2 (or `markFailedOnError: false`), the receipt
+ * remains explicitly `'pending'` for `recoverPendingIngestReceipts(db)` to replay idempotently.
+ */
+export async function ingestBatchWithReceipts(dbOrPath, records, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const list = Array.isArray(records) ? records : [];
+  const batchId = String(o.batchId || ('batch_' + Date.now() + '_' + randomBytes(4).toString('hex'))).trim();
+  const sourceKey = String(
+    o.sourceKey
+    || (list[0] && list[0].source && list[0].source.sourceId)
+    || 'batch',
+  ).trim();
+  const now = o.now ? String(o.now) : new Date().toISOString();
+  const persistReplayPayload = o.persistReplayPayload !== false;
+
+  const baseMeta = {
+    ...(o.meta && typeof o.meta === 'object' ? o.meta : {}),
+    recordCount: list.length,
+  };
+  if (persistReplayPayload && typeof o.applyBatch !== 'function') {
+    baseMeta.records = list;
+  }
+
+  // Phase 1: durably commit 'pending' intent
+  const beginRes = await beginIngestReceipt(dbOrPath, {
+    batchId,
+    sourceKey,
+    meta: baseMeta,
+    now,
+    leaseOpts: o.leaseOpts,
+  });
+
+  if (beginRes.alreadyDone) {
+    return {
+      ok: true,
+      status: 'already_done',
+      batchId,
+      receipt: beginRes.receipt,
+      results: [],
+    };
+  }
+
+  if (typeof o.onPendingCommitted === 'function') {
+    await o.onPendingCommitted(beginRes.receipt);
+  }
+
+  // Phase 2: apply records + atomically transition receipt -> 'done' inside one exclusive transaction
+  const leaseOpts = {
+    owner: 'ingest-batch:' + batchId,
+    allowNested: true,
+    ...(o.leaseOpts && typeof o.leaseOpts === 'object' ? o.leaseOpts : {}),
+  };
+
+  try {
+    return await withSqliteWriteLease(dbOrPath, async (lease) => {
+      const db = lease.db;
+      ensureIngestReceiptsTable(db);
+      let results = [];
+      let extraDoneMeta = {};
+      if (typeof o.applyBatch === 'function') {
+        const customRes = await o.applyBatch(db, list, beginRes.receipt);
+        if (Array.isArray(customRes)) results = customRes;
+        else if (customRes && typeof customRes === 'object') {
+          results = Array.isArray(customRes.results) ? customRes.results : [];
+          if (customRes.meta && typeof customRes.meta === 'object') extraDoneMeta = customRes.meta;
+        }
+      } else {
+        for (const rec of list) {
+          results.push(ingestRecord(db, rec, {
+            now,
+            allowEchoSessionId: o.allowEchoSessionId === true,
+          }));
+        }
+      }
+
+      const inserted = results.filter((r) => r && r.status === 'inserted').length;
+      const noop = results.filter((r) => r && r.status === 'noop').length;
+      const doneAt = o.finishedAt ? String(o.finishedAt) : new Date().toISOString();
+      const doneMeta = {
+        ...baseMeta,
+        ...extraDoneMeta,
+        inserted,
+        noop,
+      };
+      // Release bulky replay payload once committed cleanly unless caller wants it kept
+      if (!o.keepReplayPayloadOnDone && 'records' in doneMeta) {
+        delete doneMeta.records;
+      }
+
+      db.prepare(
+        'UPDATE ingest_receipts SET state = ?, finished_at = ?, error_text = NULL, meta_json = ? WHERE batch_id = ?',
+      ).run('done', doneAt, encodeMetaJson(doneMeta), batchId);
+
+      const receipt = getIngestReceipt(db, batchId);
+      return {
+        ok: true,
+        status: 'done',
+        batchId,
+        receipt,
+        results,
+        inserted,
+        noop,
+      };
+    }, leaseOpts);
+  } catch (err) {
+    if (o.markFailedOnError !== false) {
+      try {
+        await completeIngestReceipt(dbOrPath, batchId, {
+          state: 'failed',
+          error: String((err && err.message) || err),
+          meta: { failedAt: new Date().toISOString() },
+          leaseOpts: o.leaseOpts,
+        });
+      } catch {
+        // Keep original batch error visible; receipt stays pending if DB itself is unreachable
+      }
+    }
+    throw err;
+  }
+}
+
+/**
+ * Reconcile / idempotently replay any `'pending'` WAL receipts left behind by a mid-ingest crash.
+ *
+ * Accepts a `DatabaseSync`, a `MetaStore` (`{ db }`), or a SQLite file path string.
+ */
+export async function recoverPendingIngestReceipts(dbOrPath, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const externalDb = extractRawDb(dbOrPath);
+  const ownsDb = !externalDb;
+  let db = externalDb;
+  if (ownsDb) {
+    const dbPath = resolveSqliteDbPath(dbOrPath);
+    db = openDatabase(dbPath, { readOnly: false });
+  }
+
+  try {
+    if (!hasTable(db, 'ingest_receipts')) {
+      return {
+        ok: true,
+        pendingFound: 0,
+        recovered: [],
+        reconciled: [],
+        failed: [],
+      };
+    }
+
+    const pending = listIngestReceipts(db, { state: 'pending', limit: o.limit || 500 });
+    const recovered = [];
+    const reconciled = [];
+    const failed = [];
+
+    if (pending.length === 0 || o.inspectOnly === true) {
+      return {
+        ok: true,
+        pendingFound: pending.length,
+        recovered,
+        reconciled: o.inspectOnly === true ? pending : reconciled,
+        failed,
+      };
+    }
+
+    const hasFramesTable = hasTable(db, 'frame_index');
+    const leaseOpts = {
+      owner: 'ingest-receipt:recover',
+      allowNested: true,
+      ...(o.leaseOpts && typeof o.leaseOpts === 'object' ? o.leaseOpts : {}),
+    };
+
+    for (const receipt of pending) {
+      const meta = receipt.meta || {};
+      const nowIso = o.now ? String(o.now) : new Date().toISOString();
+
+      try {
+        // Path 1: caller-supplied replay callback
+        if (typeof o.replay === 'function') {
+          await withSqliteWriteLease(db, async (lease) => {
+            const replayRes = await o.replay(receipt, lease.db);
+            const nextMeta = {
+              ...meta,
+              recoveredAt: nowIso,
+              recoveryMode: 'replayed',
+              ...(replayRes && typeof replayRes === 'object' ? { replaySummary: replayRes } : {}),
+            };
+            lease.db.prepare(
+              'UPDATE ingest_receipts SET state = ?, finished_at = ?, error_text = NULL, meta_json = ? WHERE batch_id = ?',
+            ).run('done', nowIso, encodeMetaJson(nextMeta), receipt.batchId);
+          }, leaseOpts);
+          recovered.push(getIngestReceipt(db, receipt.batchId));
+          continue;
+        }
+
+        // Path 2: embedded replayable frame records (idempotent via ingestRecord content_hash check)
+        if (Array.isArray(meta.records) && hasFramesTable) {
+          await withSqliteWriteLease(db, (lease) => {
+            let inserted = 0;
+            let noop = 0;
+            for (const rec of meta.records) {
+              const r = ingestRecord(lease.db, rec, {
+                now: nowIso,
+                allowEchoSessionId: o.allowEchoSessionId === true,
+              });
+              if (r.status === 'inserted') inserted += 1;
+              else if (r.status === 'noop') noop += 1;
+            }
+            const nextMeta = { ...meta, inserted, noop, recoveredAt: nowIso, recoveryMode: 'auto-replayed' };
+            delete nextMeta.records;
+            lease.db.prepare(
+              'UPDATE ingest_receipts SET state = ?, finished_at = ?, error_text = NULL, meta_json = ? WHERE batch_id = ?',
+            ).run('done', nowIso, encodeMetaJson(nextMeta), receipt.batchId);
+          }, leaseOpts);
+          recovered.push(getIngestReceipt(db, receipt.batchId));
+          continue;
+        }
+
+        // Path 3: expectedPtrs reconciliation against frame_index
+        if (Array.isArray(meta.expectedPtrs) && meta.expectedPtrs.length > 0 && hasFramesTable) {
+          const checkStmt = db.prepare('SELECT 1 AS ok FROM frame_index WHERE ptr = ? LIMIT 1');
+          const allPresent = meta.expectedPtrs.every((ptr) => Boolean(checkStmt.get(String(ptr))));
+          if (allPresent) {
+            await withSqliteWriteLease(db, (lease) => {
+              const nextMeta = { ...meta, recoveredAt: nowIso, recoveryMode: 'reconciled-complete' };
+              lease.db.prepare(
+                'UPDATE ingest_receipts SET state = ?, finished_at = ?, error_text = NULL, meta_json = ? WHERE batch_id = ?',
+              ).run('done', nowIso, encodeMetaJson(nextMeta), receipt.batchId);
+            }, leaseOpts);
+            recovered.push(getIngestReceipt(db, receipt.batchId));
+            continue;
+          }
+        }
+
+        // Path 4: unreplayable / incomplete pending receipt (e.g. external subprocess crash) -> mark failed for resync
+        await withSqliteWriteLease(db, (lease) => {
+          const nextMeta = { ...meta, recoveredAt: nowIso, recoveryMode: 'marked-failed-needs-resync' };
+          lease.db.prepare(
+            'UPDATE ingest_receipts SET state = ?, finished_at = ?, error_text = ?, meta_json = ? WHERE batch_id = ?',
+          ).run('failed', nowIso, 'recovered-incomplete-pending', encodeMetaJson(nextMeta), receipt.batchId);
+        }, leaseOpts);
+        reconciled.push(getIngestReceipt(db, receipt.batchId));
+      } catch (err) {
+        const errMsg = String((err && err.message) || err);
+        try {
+          await completeIngestReceipt(db, receipt.batchId, {
+            state: 'failed',
+            error: errMsg,
+            meta: { recoveredAt: nowIso, recoveryMode: 'replay-failed' },
+            leaseOpts,
+          });
+        } catch {}
+        failed.push({ batchId: receipt.batchId, error: errMsg });
+        if (o.throwOnError === true) throw err;
+      }
+    }
+
+    return {
+      ok: failed.length === 0,
+      pendingFound: pending.length,
+      recovered,
+      reconciled,
+      failed,
+    };
+  } finally {
+    if (ownsDb && db) {
+      try { db.close(); } catch {}
+    }
   }
 }

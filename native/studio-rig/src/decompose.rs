@@ -47,6 +47,7 @@ fn safe_clamp(val: f32, lo: f32, hi: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DecomposeMode {
+    IndustrialV3,
     #[default]
     HybridCloud,
     LocalFast,
@@ -154,6 +155,14 @@ pub struct CloudInpaintPromptSpec {
     pub prompt: String,
     pub negative_hint: String,
     pub focus_bbox: [f32; 4],
+}
+
+/// SoulRig v3 工业 31 层拆件 5 路遮挡完整底板规格。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndustrialPlatePromptSpec {
+    pub slot: String,
+    pub filename: String,
+    pub prompt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +298,100 @@ pub fn build_cloud_inpaint_prompts(landmarks: &AnimeFaceLandmarks) -> Vec<CloudI
     ]
 }
 
+/// 生成 SoulRig v3 工业 31 层拆件所需的 5 路遮挡完整底板提示词与标准文件名。
+///
+/// 槽位与文件名严格对齐 `seethrough-industrial-v3/plugin.json` 与
+/// `soulrig_v3_industrial_decomposer.py`：
+/// 1. `hair_back_complete`  -> `01_hair_back.png`
+/// 2. `head_clean_base`     -> `02_head_clean_base.png`
+/// 3. `torso_armless_clean` -> `03_torso_armless_clean.png`
+/// 4. `sclera_openmouth`    -> `04_sclera_openmouth.png`
+/// 5. `front_side_hair`     -> `05_front_side_hair.png`
+pub fn build_industrial_v3_plate_prompts() -> Vec<IndustrialPlatePromptSpec> {
+    vec![
+        IndustrialPlatePromptSpec {
+            slot: "hair_back_complete".to_string(),
+            filename: "01_hair_back.png".to_string(),
+            prompt: "Live2D Cubism industrial parts-separation layer: BACK HAIR ONLY PLATE. \
+Keep the EXACT same canvas framing, camera angle, scale, hair silhouette, crisp anime lineart, and hair colors as the reference image. \
+COMPLETELY REMOVE the face, eyes, ears, neck, torso, clothes, sleeves, arms, hands, front bangs, cheek side-locks, and hairclips. \
+Paint ONLY ONE complete, solid, continuous sheet of long back hair flowing smoothly from the crown down, fully and naturally inpainting \
+all hair strands and shadows across the middle area previously occluded by the head, body, and arms. \
+Zero white holes inside the hair mass, zero ghost outlines of clothes or arms, isolated cleanly on a pure flat #FFFFFF white background."
+                .to_string(),
+        },
+        IndustrialPlatePromptSpec {
+            slot: "head_clean_base".to_string(),
+            filename: "02_head_clean_base.png".to_string(),
+            prompt: "Live2D Cubism industrial parts-separation layer: CLEAN BALD FACELESS HEAD, EARS, NECK & CLAVICLE BASE PLATE. \
+Keep the EXACT same canvas framing, character pose, head position, jawline, ear positions, shoulders, clothes, sleeves, arms, and hands \
+in identical pixel positions for strict alignment, in identical anime art style. \
+COMPLETELY REMOVE ALL HAIR (front bangs, side locks, crown hair, back hair) and hair accessories so the head is completely smooth and bald \
+with a clean forehead, full scalp, and both ears completely visible. ALSO COMPLETELY ERASE the eyebrows, eyes, eyelashes, nose, and mouth \
+from the face so the entire face is a smooth, blank, uniform skin base with clean neck shadow extending smoothly into the collarbones and shoulders. \
+Pure flat #FFFFFF white background."
+                .to_string(),
+        },
+        IndustrialPlatePromptSpec {
+            slot: "torso_armless_clean".to_string(),
+            filename: "03_torso_armless_clean.png".to_string(),
+            prompt: "Live2D Cubism industrial parts-separation layer: CLEAN HAIRLESS ARMLESS TORSO & DRESS BASE PLATE. \
+Keep the EXACT same canvas framing, torso position, neck, shoulders, outfit bodice, waist, and skirt/lower wear in identical pixel alignment \
+and art style as the reference image. COMPLETELY REMOVE ALL HAIR (no front hair, no side locks on chest/shoulders, no back hair behind torso) \
+and COMPLETELY REMOVE BOTH SLEEVES, ARMS, AND HANDS from the shoulder joints outward. Cleanly complete bare shoulders, collarbones, \
+the outer torso/outfit edges, and skirt silhouette with zero hair strands and zero sleeve artifacts. Keep the bald head/face eyes & brows \
+cleanly unobstructed in the exact same position for registration. Pure flat #FFFFFF white background."
+                .to_string(),
+        },
+        IndustrialPlatePromptSpec {
+            slot: "sclera_openmouth".to_string(),
+            filename: "04_sclera_openmouth.png".to_string(),
+            prompt: "Live2D Cubism industrial parts-separation layer: CLEAN SCLERA (EYEBALL WHITES WITHOUT IRIS) & OPEN SMILE MOUTH REFERENCE PLATE. \
+Keep the EXACT same canvas framing, pose, hair, accessories, clothes, face contour, eyebrows, and upper/lower eyelash shapes in identical pixel-exact positions. \
+Make ONLY TWO surgical edits: (1) Inside BOTH eyes, completely erase the irises, pupils, and eye highlights, filling each open eye interior cleanly \
+with smooth pale-white sclera and subtle upper eyelid shadow while keeping crisp eyelashes unchanged. \
+(2) Replace the closed mouth with a cute open smiling anime mouth at the exact same mouth position, showing clean pink mouth interior, \
+tidy white upper teeth band, soft pink tongue, and crisp thin lip outline. Pure flat #FFFFFF white background."
+                .to_string(),
+        },
+        IndustrialPlatePromptSpec {
+            slot: "front_side_hair".to_string(),
+            filename: "05_front_side_hair.png".to_string(),
+            prompt: "Live2D Cubism industrial parts-separation layer: FRONT BANGS, CHEEK SIDE LOCKS & HAIR ACCESSORIES ONLY PLATE. \
+Keep the EXACT same canvas framing, scale, hair position, crisp anime lineart, and hair colors as the reference image. \
+COMPLETELY REMOVE the face, eyes, ears, neck, shoulders, torso, outfit, sleeves, arms, hands, AND COMPLETELY REMOVE the wide flowing long back hair \
+behind the shoulders and arms. Paint ONLY the foreground hair layers sitting IN FRONT of the face and chest: crown top hair, front bangs over forehead, \
+left and right cheek-framing side locks draping onto the collarbones/chest, and hair accessories. Every hair tip must end naturally with pointed tips, \
+zero hard crop lines, isolated cleanly on a pure flat #FFFFFF white background."
+                .to_string(),
+        },
+    ]
+}
+
+/// 为 SoulRig v3 工业 31 层产线准备标准化白底主图 (`00_master.png`)：
+/// 安全解码（防 OOM）→ 等比缩放到 `<= max_dim`（最高支持 2048）→ 透明背景与纯白 `#FFFFFF` 合成 → 无损 PNG。
+pub fn prepare_industrial_master_png(
+    image_bytes: &[u8],
+    max_dim: u32,
+) -> Result<(Vec<u8>, u32, u32, bool)> {
+    let clamped_max = max_dim.clamp(MIN_DECOMPOSE_TARGET_DIM, MAX_DECOMPOSE_TARGET_DIM);
+    let (mut img, had_transparent_bg) = decode_and_standardize(image_bytes, clamped_max)?;
+    if had_transparent_bg {
+        // See-through 工业拆件脚本以纯白 #FFFFFF 作为统一白幕参考，将透明背景铺白防止 RGB 转换变黑底
+        for px in img.pixels_mut() {
+            let a = px[3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            px[0] = (px[0] as f32 * a + 255.0 * inv).clamp(0.0, 255.0).round() as u8;
+            px[1] = (px[1] as f32 * a + 255.0 * inv).clamp(0.0, 255.0).round() as u8;
+            px[2] = (px[2] as f32 * a + 255.0 * inv).clamp(0.0, 255.0).round() as u8;
+            px[3] = 255;
+        }
+    }
+    let png = encode_rgba_png(&img)?;
+    let (w, h) = img.dimensions();
+    Ok((png, w, h, had_transparent_bg))
+}
+
 /// Stage 1 标准化源图预处理：
 /// 解码并做防 OOM 尺寸硬校验 → 等比缩放到 `<= max_dim` → 透明背景检测或纯 Rust 边缘泛洪 Lab 软抠图 →
 /// 半透明边缘颜色去溢净化 → 动漫面部解剖定位 → 输出标准化无损 RGBA PNG + 地标。
@@ -357,7 +460,10 @@ pub fn decompose_image_with_inpaint(
 
     // Stage 2 & 3：对各路云端补全图执行多尺度亚像素配准 + Reinhard 色彩校准 + 低 NCC 防重影熔断
     let mut aux_reports = Vec::with_capacity(4);
-    let use_cloud = options.mode == DecomposeMode::HybridCloud;
+    let use_cloud = matches!(
+        options.mode,
+        DecomposeMode::HybridCloud | DecomposeMode::IndustrialV3
+    );
     let min_align_ncc = if options.min_align_ncc.is_finite() {
         options.min_align_ncc.clamp(0.0, 1.0)
     } else {
@@ -5652,4 +5758,58 @@ pub fn apply_rigid_transform_for_test(img: &RgbaImage, dx: f32, dy: f32, scale: 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn industrial_v3_mode_serde_and_five_plate_prompts_match_contract() {
+        let mode_json = serde_json::to_string(&DecomposeMode::IndustrialV3).unwrap();
+        assert_eq!(mode_json, "\"industrial_v3\"");
+        let parsed: DecomposeMode = serde_json::from_str("\"industrial_v3\"").unwrap();
+        assert_eq!(parsed, DecomposeMode::IndustrialV3);
+
+        let prompts = build_industrial_v3_plate_prompts();
+        assert_eq!(prompts.len(), 5);
+        let pairs: Vec<(&str, &str)> = prompts
+            .iter()
+            .map(|p| (p.slot.as_str(), p.filename.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("hair_back_complete", "01_hair_back.png"),
+                ("head_clean_base", "02_head_clean_base.png"),
+                ("torso_armless_clean", "03_torso_armless_clean.png"),
+                ("sclera_openmouth", "04_sclera_openmouth.png"),
+                ("front_side_hair", "05_front_side_hair.png"),
+            ]
+        );
+        for spec in &prompts {
+            assert!(
+                spec.prompt.contains("#FFFFFF"),
+                "slot {} prompt must lock pure white background",
+                spec.slot
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_industrial_master_png_supports_2048_and_flattens_alpha_to_white() {
+        let mut img = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        for y in 20..44 {
+            for x in 20..44 {
+                img.put_pixel(x, y, Rgba([40, 80, 160, 255]));
+            }
+        }
+        let raw = encode_rgba_png(&img).unwrap();
+        let (out_png, w, h, had_tr) = prepare_industrial_master_png(&raw, 2048).unwrap();
+        assert_eq!((w, h), (64, 64));
+        assert!(had_tr);
+        let decoded = decode_safe_rgba(&out_png).unwrap();
+        assert_eq!(*decoded.get_pixel(0, 0), Rgba([255, 255, 255, 255]));
+        assert_eq!(*decoded.get_pixel(32, 32), Rgba([40, 80, 160, 255]));
+    }
 }

@@ -110,6 +110,8 @@ function yieldToLoop() {
 export class SessionStore {
   constructor(dataDir) {
     this.root = path.join(dataDir, 'sessions');
+    /** 归档会话目录（按需懒建，只读模式不写盘） */
+    this.archiveRoot = path.join(dataDir, 'sessions-archive');
     /** 数据目录（清单缓存放这儿，与 _index.cache 做邻居） */
     this.dataDir = dataDir;
     fs.mkdirSync(this.root, { recursive: true });
@@ -1291,6 +1293,199 @@ export class SessionStore {
       const h = this.fds.get(k);
       if (h) { try { fs.closeSync(h.fd); } catch {} this.fds.delete(k); }
     }
+  }
+
+  #validateSessionId(id) {
+    const sid = String(id == null ? '' : id).trim();
+    if (!sid || !/^[\w-]+$/.test(sid)) {
+      const err = new Error('非法会话 ID：仅允许字母、数字、下划线与连字符');
+      err.code = 'INVALID_SESSION_ID';
+      throw err;
+    }
+    return sid;
+  }
+
+  #resolveSafeSessionDir(baseRoot, id) {
+    const sid = this.#validateSessionId(id);
+    const rootAbs = path.resolve(baseRoot);
+    const targetAbs = path.resolve(rootAbs, sid);
+    const rel = path.relative(rootAbs, targetAbs);
+    if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+      const err = new Error('会话路径越界：' + sid);
+      err.code = 'PATH_TRAVERSAL';
+      throw err;
+    }
+    return { sid, rootAbs, targetAbs };
+  }
+
+  #assertNotSymlink(targetAbs, label = '会话目录') {
+    const lst = fs.lstatSync(targetAbs);
+    if (lst.isSymbolicLink()) {
+      const err = new Error('拒绝操作符号链接' + label);
+      err.code = 'SYMLINK_FORBIDDEN';
+      throw err;
+    }
+    return lst;
+  }
+
+  #invalidateSessionCaches(sid) {
+    this.cache.delete(sid);
+    this.ix.delete(sid);
+    this.dirtySessions.delete(sid);
+    this.listCache = null;
+    this.listAt = 0;
+    this.metaStamp = null;
+    this.ixDirty = true;
+    this.ixRev = (this.ixRev || 0) + 1;
+  }
+
+  /**
+   * 归档会话：先关闭写句柄，校验路径边界与符号链接后原子挪至 <dataDir>/sessions-archive/<id>，并清理全部缓存。
+   * @returns {boolean} 会话不存在返回 false；成功返回 true；路径非法/符号链接/目标冲突抛带 code 的 Error。
+   */
+  archive(id) {
+    const { sid, targetAbs: src } = this.#resolveSafeSessionDir(this.root, id);
+    const { rootAbs: arcRootAbs, targetAbs: dest } = this.#resolveSafeSessionDir(this.archiveRoot, sid);
+    if (!fs.existsSync(src)) return false;
+    const srcStat = this.#assertNotSymlink(src, '会话目录');
+    if (!srcStat.isDirectory()) return false;
+    if (fs.existsSync(arcRootAbs)) {
+      this.#assertNotSymlink(arcRootAbs, '归档根目录');
+    }
+    if (fs.existsSync(dest)) {
+      const err = new Error('归档箱中已存在同名会话：' + sid);
+      err.code = 'ARCHIVE_EXISTS';
+      throw err;
+    }
+    this.closeSession(sid);
+    fs.mkdirSync(arcRootAbs, { recursive: true });
+    fs.renameSync(src, dest);
+    this.#invalidateSessionCaches(sid);
+    return true;
+  }
+
+  /**
+   * 从归档箱恢复会话到 sessions/：校验路径边界与符号链接，目标不覆盖（已存在抛 SESSION_EXISTS）。
+   * @returns {boolean} 归档不存在返回 false；成功返回 true。
+   */
+  restore(id) {
+    const { sid, rootAbs: arcRootAbs, targetAbs: src } = this.#resolveSafeSessionDir(this.archiveRoot, id);
+    const { rootAbs: liveRootAbs, targetAbs: dest } = this.#resolveSafeSessionDir(this.root, sid);
+    if (fs.existsSync(arcRootAbs)) {
+      this.#assertNotSymlink(arcRootAbs, '归档根目录');
+    }
+    if (!fs.existsSync(src)) return false;
+    const srcStat = this.#assertNotSymlink(src, '归档会话目录');
+    if (!srcStat.isDirectory()) return false;
+    if (fs.existsSync(dest)) {
+      const err = new Error('会话已存在，未覆盖：' + sid);
+      err.code = 'SESSION_EXISTS';
+      throw err;
+    }
+    this.closeSession(sid);
+    fs.mkdirSync(liveRootAbs, { recursive: true });
+    fs.renameSync(src, dest);
+    this.#invalidateSessionCaches(sid);
+    return true;
+  }
+
+  /**
+   * 彻底删除会话目录（活跃区 sessions/；若 opts.includeArchived=true 且活跃区未命中则继续查归档箱）。
+   * 删除前必定先 closeSession 释放 Windows 句柄，并拒绝操作任何符号链接。
+   * @returns {boolean} 不存在返回 false；删除成功返回 true。
+   */
+  remove(id, opts = {}) {
+    const { sid, targetAbs: liveDir } = this.#resolveSafeSessionDir(this.root, id);
+    if (fs.existsSync(liveDir)) {
+      const st = this.#assertNotSymlink(liveDir, '会话目录');
+      if (!st.isDirectory()) return false;
+      this.closeSession(sid);
+      fs.rmSync(liveDir, { recursive: true, force: true });
+      this.#invalidateSessionCaches(sid);
+      return true;
+    }
+    if (opts && opts.includeArchived === true) {
+      return this.removeArchived(sid);
+    }
+    return false;
+  }
+
+  /** 彻底删除归档箱中的指定会话目录（校验边界 + 拒绝符号链接）。 */
+  removeArchived(id) {
+    const { sid, rootAbs: arcRootAbs, targetAbs: arcDir } = this.#resolveSafeSessionDir(this.archiveRoot, id);
+    if (fs.existsSync(arcRootAbs)) {
+      this.#assertNotSymlink(arcRootAbs, '归档根目录');
+    }
+    if (!fs.existsSync(arcDir)) return false;
+    const st = this.#assertNotSymlink(arcDir, '归档会话目录');
+    if (!st.isDirectory()) return false;
+    this.closeSession(sid);
+    fs.rmSync(arcDir, { recursive: true, force: true });
+    this.#invalidateSessionCaches(sid);
+    return true;
+  }
+
+  /**
+   * 列出 <dataDir>/sessions-archive/ 下的已归档会话（跳过符号链接与非法目录名，fd 必在 finally 关闭）。
+   * createdAt 优先读 header.t，回退 header.createdAt 与文件 mtimeMs，同时返回 mtime 与 bytes。
+   */
+  listArchived() {
+    const arcRootAbs = path.resolve(this.archiveRoot);
+    if (!fs.existsSync(arcRootAbs)) return [];
+    const rootLst = fs.lstatSync(arcRootAbs);
+    if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) return [];
+
+    const out = [];
+    let ents = [];
+    try {
+      ents = fs.readdirSync(arcRootAbs, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    for (const e of ents) {
+      if (e.isSymbolicLink() || !e.isDirectory()) continue;
+      if (!/^[\w-]+$/.test(e.name)) continue;
+      const dirAbs = path.resolve(arcRootAbs, e.name);
+      const rel = path.relative(arcRootAbs, dirAbs);
+      if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+      try {
+        if (fs.lstatSync(dirAbs).isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
+
+      let header = null;
+      let bytes = 0;
+      let fileMtimeMs = 0;
+      const fj = path.join(dirAbs, 'frames.jsonl');
+      const info = readFirstLineWithStat(fj);
+      if (info) {
+        bytes = info.size;
+        fileMtimeMs = info.mtimeMs;
+        if (info.line) {
+          try { header = JSON.parse(info.line); } catch { header = null; }
+        }
+      } else {
+        try { fileMtimeMs = fs.statSync(dirAbs).mtimeMs; } catch { fileMtimeMs = 0; }
+      }
+      const headerT = header && Number.isFinite(Number(header.t)) && Number(header.t) > 0 ? Number(header.t) : 0;
+      const headerCreated = header && Number.isFinite(Number(header.createdAt)) && Number(header.createdAt) > 0 ? Number(header.createdAt) : 0;
+      const mtime = Math.trunc(fileMtimeMs || headerT || headerCreated || 0);
+      const createdAt = Math.trunc(headerT || headerCreated || fileMtimeMs || 0);
+      out.push({
+        id: e.name,
+        title: header && header.title ? header.title : null,
+        cwd: header && header.cwd ? header.cwd : null,
+        preset: header && header.preset ? header.preset : null,
+        t: createdAt,
+        createdAt,
+        mtime,
+        bytes,
+        archived: true,
+      });
+    }
+    out.sort((a, b) => (b.mtime || b.createdAt || 0) - (a.mtime || a.createdAt || 0));
+    return out;
   }
 
   /** 关掉全部写句柄（进程退出前调） */

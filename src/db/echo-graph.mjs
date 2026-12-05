@@ -20,6 +20,15 @@
  */
 
 import { buildQueryPlan } from './search.mjs';
+import {
+  allowed,
+  isPrivilegedViewer,
+  redactForViewer,
+  resolveViewerOrDefault,
+  inferAudienceFromStorageRow,
+  DEFAULT_AUDIENCE,
+  DEFAULT_SCENE,
+} from '../security/audience-policy.mjs';
 
 export const MO_GRAPH_SID = 'mo';
 
@@ -159,8 +168,132 @@ function queryWordSeeds(metaDb, expr, seedLimit) {
   }
 }
 
+function optionalTableAudienceCols(db, table) {
+  if (!db || typeof db.prepare !== 'function') return '';
+  try {
+    const cols = new Set(db.prepare('PRAGMA table_info(' + table + ')').all().map((c) => c.name));
+    let extra = '';
+    if (cols.has('audience')) extra += ', audience';
+    if (cols.has('scene')) extra += ', scene';
+    return extra;
+  } catch {
+    return '';
+  }
+}
+
+function hasMoVisibilityTable(metaDb) {
+  if (!metaDb || typeof metaDb.prepare !== 'function') return false;
+  try {
+    const row = metaDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mo_ledger_visibility'").get();
+    return Boolean(row && row.name === 'mo_ledger_visibility');
+  } catch {
+    return false;
+  }
+}
+
+function loadNodeAudienceMap(metaDb, nodes, customResolver = null) {
+  const out = new Map();
+  if (!Array.isArray(nodes) || nodes.length === 0) return out;
+
+  const wordsBySid = new Map();
+  const sumsBySid = new Map();
+  const moIds = new Set();
+
+  for (const n of nodes) {
+    if (!n) continue;
+    const sid = String(n.sid || '');
+    const nid = String(n.node_id || n.nodeId || '');
+    if (!sid || !nid) continue;
+    if (nid.startsWith('mo:')) {
+      const rowId = Number(nid.slice(3));
+      if (Number.isInteger(rowId) && rowId > 0) moIds.add(rowId);
+    } else if (nid.startsWith('w:')) {
+      const ord = Number(nid.slice(2));
+      if (Number.isInteger(ord) && ord >= 0) {
+        if (!wordsBySid.has(sid)) wordsBySid.set(sid, new Set());
+        wordsBySid.get(sid).add(ord);
+      }
+    } else if (nid.startsWith('s:')) {
+      const cmp = nid.slice(2);
+      if (cmp) {
+        if (!sumsBySid.has(sid)) sumsBySid.set(sid, new Set());
+        sumsBySid.get(sid).add(cmp);
+      }
+    }
+  }
+
+  if (metaDb && typeof metaDb.prepare === 'function') {
+    if (moIds.size > 0 && hasMoVisibilityTable(metaDb)) {
+      const arr = Array.from(moIds);
+      const ph = arr.map(() => '?').join(',');
+      try {
+        const stmt = metaDb.prepare('SELECT row_id, audience, scene FROM mo_ledger_visibility WHERE row_id IN (' + ph + ')');
+        for (const r of stmt.all.apply(stmt, arr)) {
+          out.set(MO_GRAPH_SID + '\u0000mo:' + Number(r.row_id), {
+            audience: r.audience,
+            scene: r.scene || DEFAULT_SCENE,
+          });
+        }
+      } catch {}
+    }
+
+    const wExtra = optionalTableAudienceCols(metaDb, 'echo_words');
+    for (const [sid, ordSet] of wordsBySid) {
+      const ords = Array.from(ordSet);
+      if (!ords.length) continue;
+      const ph = ords.map(() => '?').join(',');
+      try {
+        const stmt = metaDb.prepare(
+          'SELECT word_ord, ws, session' + wExtra + ' FROM echo_words WHERE echo_source_id = ? AND word_ord IN (' + ph + ')'
+        );
+        for (const r of stmt.all.apply(stmt, [sid].concat(ords))) {
+          const rec = typeof customResolver === 'function' ? customResolver(r, 'word') : inferAudienceFromStorageRow(r);
+          out.set(sid + '\u0000w:' + Number(r.word_ord), rec);
+        }
+      } catch {}
+    }
+
+    const sExtra = optionalTableAudienceCols(metaDb, 'echo_summaries');
+    for (const [sid, cmpSet] of sumsBySid) {
+      const cmps = Array.from(cmpSet);
+      if (!cmps.length) continue;
+      const ph = cmps.map(() => '?').join(',');
+      try {
+        const stmt = metaDb.prepare(
+          'SELECT cmp_id, ws, session, full_json' + sExtra + ' FROM echo_summaries WHERE echo_source_id = ? AND cmp_id IN (' + ph + ')'
+        );
+        for (const r of stmt.all.apply(stmt, [sid].concat(cmps))) {
+          const rec = typeof customResolver === 'function' ? customResolver(r, 'summary') : inferAudienceFromStorageRow(r);
+          out.set(sid + '\u0000s:' + String(r.cmp_id), rec);
+        }
+      } catch {}
+    }
+  }
+
+  for (const n of nodes) {
+    if (!n) continue;
+    const sid = String(n.sid || '');
+    const nid = String(n.node_id || n.nodeId || '');
+    const k = sid + '\u0000' + nid;
+    if (!out.has(k)) {
+      if (typeof customResolver === 'function') {
+        const c = customResolver(n, n.kind || 'node');
+        if (c && typeof c === 'object') { out.set(k, c); continue; }
+      }
+      out.set(k, nid.startsWith('mo:')
+        ? { audience: DEFAULT_AUDIENCE, scene: DEFAULT_SCENE }
+        : inferAudienceFromStorageRow(n));
+    }
+  }
+  return out;
+}
+
 export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const o = opts || {};
+  const hasExplicitViewer = Object.prototype.hasOwnProperty.call(o, 'viewer') && o.viewer !== undefined;
+  const viewer = resolveViewerOrDefault(o.viewer);
+  const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
+  const customResolver = typeof o.recordAudienceResolver === 'function' ? o.recordAudienceResolver : null;
   const limit = Number(o.limit) || 5;
   const seedLimit = Number(o.seedLimit) || 30;
   const hopLimit = Number(o.hopLimit) || 500;
@@ -195,6 +328,8 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
   }
 
+  const wordExtraCols = optionalTableAudienceCols(metaDb, 'echo_words');
+  const wordTextCol = o.includeText ? ', text' : '';
   let wordRows = [];
   const seedScoreByKey = new Map();
   const seedScoreByRid = new Map();
@@ -215,7 +350,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       if (uniq.length === 0) continue;
       const ph = uniq.map(function () { return '?'; }).join(',');
       const stmt = metaDb.prepare(
-        'select rowid as rid, echo_source_id as sid, word_ord, session, seq, t' +
+        'select rowid as rid, echo_source_id as sid, word_ord, session, ws, seq, t' + wordTextCol + wordExtraCols +
         ' from echo_words where echo_source_id = ? and word_ord in (' + ph + ')'
       );
       const rows = stmt.all.apply(stmt, [sid].concat(uniq));
@@ -228,7 +363,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     const rids = seedRows.map(function (r) { return r.rid; });
     const ph = rids.map(function () { return '?'; }).join(',');
     const wordStmt = metaDb.prepare(
-      'select rowid as rid, echo_source_id as sid, word_ord, session, seq, t' +
+      'select rowid as rid, echo_source_id as sid, word_ord, session, ws, seq, t' + wordTextCol + wordExtraCols +
       ' from echo_words where rowid in (' + ph + ')'
     );
     wordRows = wordStmt.all.apply(wordStmt, rids);
@@ -238,6 +373,12 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
   }
   if (o.echoSession) {
     wordRows = wordRows.filter(function (w) { return w.session === o.echoSession; });
+  }
+  if (hasExplicitViewer) {
+    wordRows = wordRows.filter(function (w) {
+      const rec = customResolver ? customResolver(w, 'word') : inferAudienceFromStorageRow(w);
+      return allowed(rec, viewer);
+    });
   }
   if (wordRows.length === 0) {
     return { ok: true, query, seed: 0, expanded: 0, results: [], timings, totalMs: Date.now() - t0 };
@@ -351,6 +492,33 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     }
   }
 
+  // 隔离防泄露：显式传 viewer 时，二次核查所有已扩展图节点，防止跨边跳入私有 owner/self 或其他群节点
+  if (hasExplicitViewer && nodeMap.size > 0) {
+    const checkList = [];
+    for (const item of nodeMap.values()) {
+      checkList.push({
+        sid: item.sid,
+        node_id: item.node.node_id,
+        kind: item.node.kind,
+        session: item.node.session,
+      });
+    }
+    const audMap = loadNodeAudienceMap(metaDb, checkList, customResolver);
+    for (const k of Array.from(nodeMap.keys())) {
+      const policyRec = audMap.get(k);
+      if (!allowed(policyRec, viewer)) {
+        nodeMap.delete(k);
+      }
+    }
+  }
+
+  const wordTextMap = new Map();
+  if (o.includeText) {
+    for (const w of wordRows) {
+      if (w.text !== undefined) wordTextMap.set(keyOf(w.sid, 'w:' + w.word_ord), String(w.text));
+    }
+  }
+
   const dampMap = graphDb && graphHealth.schemaReady ? readGraphDampingMap(graphDb, touchedPairs) : new Map();
   const seedSessions = new Set(wordRows.map(function (w) { return w.session; }));
   const scored = [];
@@ -369,6 +537,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     const ew = hasEphemeral ? readEphemeralWeight(o.ephemeralWeights, item.sid, n.node_id) : 0;
     const rawScore = baseScore + (ew > 0 ? Math.min(1.0, ew) * ephemeralScale : 0);
     const score = damping < 1.0 ? rawScore * (0.5 + 0.5 * damping) : rawScore;
+    const rawText = wordTextMap.has(k) ? wordTextMap.get(k) : undefined;
     scored.push({
       sid: item.sid,
       ns: item.ns,
@@ -387,6 +556,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       edgeKind: edgeInfo ? edgeInfo.kind : (isSeed ? 'seed' : null),
       viaFrom: edgeInfo ? edgeInfo.fromNodeId : null,
       crossPlatform: Boolean(edgeInfo && (edgeInfo.crossPlatform || !seedSids.has(item.sid))),
+      ...(rawText !== undefined ? { text: nonOwner ? redactForViewer(rawText, viewer) : rawText } : {}),
     });
   }
   scored.sort(function (a, b) { return b.score - a.score; });
@@ -415,6 +585,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
         crossPlatform: x.crossPlatform,
         ...(x.damping < 1.0 ? { damping: Number(x.damping.toFixed(4)) } : {}),
         ...(x.viaFrom ? { fromNodeId: x.viaFrom } : {}),
+        ...(x.text !== undefined ? { text: x.text } : {}),
         ptr: ptr,
       };
       if (hasEphemeral) {
@@ -835,6 +1006,10 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
     : 480;
   const activeSessionId = opts.activeSessionId ? String(opts.activeSessionId).trim() : null;
   const hmmTracker = opts.hmmTracker || null;
+  const hasExplicitViewer = Object.prototype.hasOwnProperty.call(opts, 'viewer') && opts.viewer !== undefined;
+  const viewer = resolveViewerOrDefault(opts.viewer);
+  const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
+  const customResolver = typeof opts.recordAudienceResolver === 'function' ? opts.recordAudienceResolver : null;
 
   const health = inspectGraphHealth(graphDb);
   if (!health.schemaReady) {
@@ -1042,6 +1217,14 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
     } catch {}
   }
 
+  // 受众隔离：显式传 viewer 时先过滤 rawNodes，连带消除所有通往未授权节点的边
+  if (hasExplicitViewer && rawNodes.size > 0) {
+    const audMap = loadNodeAudienceMap(metaDb, Array.from(rawNodes.values()), customResolver);
+    for (const k of Array.from(rawNodes.keys())) {
+      if (!allowed(audMap.get(k), viewer)) rawNodes.delete(k);
+    }
+  }
+
   // 6. 拉取入选节点之间的全部内部边（优先高语义异构边，无悬空边，双向合并去重保方向信息）
   const sampledEdges = [];
   const edgeDedup = new Set();
@@ -1148,6 +1331,7 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
       2.0,
       Math.round((kindBase + callScore(calls) * 0.45 + Math.min(0.45, deg * 0.08) + Math.min(0.6, pulse * 0.5)) * damping * 10000) / 10000
     );
+    const rawLabel = labelMap.get(k) || ptr;
     return {
       id: sid + '::' + nodeId,
       sid,
@@ -1161,7 +1345,7 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
       damping: Math.round(damping * 10000) / 10000,
       degree: deg,
       weight: visualWeight,
-      label: labelMap.get(k) || ptr,
+      label: nonOwner ? redactForViewer(rawLabel, viewer) : rawLabel,
       ptr,
       activePulse: Math.round(pulse * 10000) / 10000,
       isPrimaryChain: k === primaryKey,

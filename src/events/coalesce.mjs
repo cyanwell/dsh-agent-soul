@@ -5,7 +5,7 @@
 //   · 帧（Envelope）：一条消息一行，append-only，永远不动。
 //   · 事件：把「同一段对话里连发的 N 帧」解释成「一次处理」。**可以从帧重算**。
 //
-// 所以本文件只有三件出口：DEFAULT_RULES / coalesce / eventIdOf。
+// 所以本文件只有四件出口：DEFAULT_RULES / kindOf / eventIdOf / coalesce。
 // 不 import fs、不取当前时间、不写日志 —— 时间由 opts.now 传进来。
 // 这样「实时」和「重算」两条路走的是同一段代码、给出同一个结果；
 // 一旦这里偷偷拿一次当前时间，两条路就会走出不同的边界。
@@ -44,6 +44,10 @@ export const DEFAULT_RULES = Object.freeze({
 })
 
 const RULE_KINDS = Object.freeze(['private', 'group', 'default'])
+const FUNNEL_TIER_RANK = Object.freeze({ direct: 4, mention: 3, poke: 2, ambient: 1, noise: 0 })
+const WS_SPLIT_RE = new RegExp('\\s+')
+const LEADING_HASH_CMD_RE = new RegExp('^[#＃][\\p{L}\\p{N}_/-]{1,36}(?:\\s|$)', 'u')
+const HASHTAG_TOKEN_RE = new RegExp('^[#＃][\\p{L}\\p{N}_-]{1,32}$', 'u')
 
 /** chatId → 规则档位。不认识的一律 'default'（不猜、不抛）。 */
 export function kindOf (chatId) {
@@ -95,17 +99,71 @@ function resolveRules (override) {
   return { ok: true, rules: out }
 }
 
+/** Pure deterministic 0-token `#` command/hashtag spam check (aligned with policy.mjs, no regex literal, no I/O, no clock). */
+function detectHashSpamPure (text, recentTexts, minHashtags, burstThreshold) {
+  const raw = String(text == null ? '' : text).trim()
+  if (!raw) return null
+  const startsHash = raw.startsWith('#') || raw.startsWith('＃')
+  const parts = raw.split(WS_SPLIT_RE).filter((p) => p.length > 0)
+  let tagCount = 0
+  for (let i = 0; i < parts.length; i++) {
+    if (HASHTAG_TOKEN_RE.test(parts[i])) tagCount += 1
+  }
+  if (startsHash && recentTexts.length > 0) {
+    let recentHash = 0
+    for (let i = 0; i < recentTexts.length; i++) {
+      const s = recentTexts[i]
+      if (s.startsWith('#') || s.startsWith('＃')) recentHash += 1
+    }
+    if (recentHash >= burstThreshold && LEADING_HASH_CMD_RE.test(raw)) return 'hash-command-burst'
+  }
+  if (LEADING_HASH_CMD_RE.test(raw)) return 'leading-hash-command'
+  if (tagCount >= minHashtags) return 'hashtag-spam'
+  return null
+}
+
+/** Pure deterministic 0-token Attention Funnel frame classifier (preserves empty-text poke & pure @mention). */
+function classifyFrameTierPure (f, recentTexts, funnelOpts) {
+  if (f.isSelf === true || f.fromSelf === true) return { tier: 'noise', reason: 'self-echo', emptyPassThrough: false }
+  const kind = String(f.kind || f.subType || f.sub_type || '').toLowerCase()
+  const isPoke = kind === 'poke' || f.isPoke === true
+  const isDirect = f.isDirect === true || kindOf(f.chatId) === 'private'
+  const isMention = f.isMention === true || f.mentioned === true || f.repliedToBot === true
+  const text = String(f.text == null ? '' : f.text).trim()
+
+  if (isPoke) return { tier: 'poke', reason: null, emptyPassThrough: true }
+  if (isDirect) {
+    if (text === '' && !isMention) return { tier: 'noise', reason: 'empty-text', emptyPassThrough: false }
+    return { tier: 'direct', reason: null, emptyPassThrough: false }
+  }
+  if (isMention) return { tier: 'mention', reason: null, emptyPassThrough: text === '' }
+  if (f.isSystem === true || text === '') return { tier: 'noise', reason: text === '' ? 'empty-text' : 'system-event', emptyPassThrough: false }
+
+  const minHashtags = Number.isFinite(Number(funnelOpts.minHashtags)) ? Math.max(2, Math.floor(Number(funnelOpts.minHashtags))) : 3
+  const burstThreshold = Number.isFinite(Number(funnelOpts.burstThreshold)) ? Math.max(1, Math.floor(Number(funnelOpts.burstThreshold))) : 2
+  const hashReason = detectHashSpamPure(text, recentTexts, minHashtags, burstThreshold)
+  if (hashReason) return { tier: 'noise', reason: hashReason, emptyPassThrough: false }
+
+  const wakeWords = Array.isArray(funnelOpts.wakeWords) ? funnelOpts.wakeWords : []
+  for (let i = 0; i < wakeWords.length; i++) {
+    const w = wakeWords[i]
+    if (w && text.includes(w)) return { tier: 'mention', reason: null, emptyPassThrough: false }
+  }
+  return { tier: 'ambient', reason: null, emptyPassThrough: false }
+}
+
 /**
  * 把帧合并成事件。
  *
  * frames  按 at 非递减排列的数组，每项至少 { id, chatId, at }（at = 毫秒时间戳）。
- *         其余字段一概不看、不假设。
+ *         其余字段一概不看、不假设（仅在 opts.funnel 显式开启时读取 text/kind/isMention 等漏斗字段）。
  * opts.now       —— 「现在」的毫秒（由调用方给）。不传 = 当作历史重算，所有事件都算已关闭。
  * opts.closedOnly —— true 时 events 里只放已关闭的事件，未关闭的只出现在 open。
  * opts.rules      —— 覆盖 DEFAULT_RULES，如 { group: { extendMs: 30000 } }；键只认 private/group/default。
+ * opts.funnel     —— 可选 0-token Attention Funnel（默认关闭以保持原输出字段严格兼容）。
  *
  * 返回：
- *   成功 { ok:true, events, open }
+ *   成功 { ok:true, events, open }（开启 opts.funnel 时额外带 droppedCount / dropped / droppedByReason）
  *        events —— 按 openedAt 升序（同 openedAt 按 chatId 排），每条
  *                  { id, chatId, frameIds, openedAt, closedAt, windowMs, rule }
  *                  closedAt === null 表示还没关（只在 closedOnly=false 时出现在 events 里）
@@ -156,6 +214,60 @@ export function coalesce (frames, opts = {}) {
   const now = hasNow ? o.now : Infinity
   const closedOnly = Boolean(o.closedOnly)
 
+  // 可选 0-token Attention Funnel 预处理（未传 opts.funnel 时零开销、零字段变化）
+  const funnelEnabled = Boolean(o.funnel)
+  const funnelOpts = o.funnel && typeof o.funnel === 'object' ? o.funnel : {}
+  let workingFrames = frames
+  const frameMetaById = funnelEnabled ? new Map() : null
+  const dropped = funnelEnabled ? [] : null
+  const droppedByReason = funnelEnabled ? {} : null
+
+  if (funnelEnabled) {
+    workingFrames = []
+    const recentTextsByChat = new Map()
+    const recentWindow = Number.isFinite(Number(funnelOpts.recentTextWindow))
+      ? Math.max(1, Math.floor(Number(funnelOpts.recentTextWindow)))
+      : 8
+
+    for (let i = 0; i < frames.length; i++) {
+      const f = frames[i]
+      const recentTexts = recentTextsByChat.get(f.chatId) || []
+      if (funnelOpts.fishBreaker && typeof funnelOpts.fishBreaker.record === 'function') {
+        funnelOpts.fishBreaker.record(f.chatId, f, f.at)
+      }
+      const cls = classifyFrameTierPure(f, recentTexts, funnelOpts)
+      const txt = String(f.text == null ? '' : f.text).trim()
+      if (txt) {
+        recentTexts.push(txt)
+        if (recentTexts.length > recentWindow) recentTexts.splice(0, recentTexts.length - recentWindow)
+        recentTextsByChat.set(f.chatId, recentTexts)
+      }
+
+      let dropReason = cls.tier === 'noise' ? (cls.reason || 'noise') : null
+      if (!dropReason && funnelOpts.fishBreaker && typeof funnelOpts.fishBreaker.isOpen === 'function') {
+        const ownerOverride = Boolean(f.fromOwner && (cls.tier === 'direct' || cls.tier === 'mention'))
+        if (!ownerOverride && funnelOpts.fishBreaker.isOpen(f.chatId, f.at)) {
+          dropReason = 'FISH_DENSITY_CIRCUIT_OPEN'
+        }
+      }
+      if (!dropReason && funnelOpts.turnGuard && typeof funnelOpts.turnGuard.isInFlight === 'function') {
+        const key = String(f.sessionId || f.chatId)
+        if (funnelOpts.turnGuard.isInFlight(key, f.at)) {
+          dropReason = 'TURN_IN_FLIGHT'
+        }
+      }
+
+      if (dropReason) {
+        dropped.push({ index: i, id: f.id, chatId: f.chatId, tier: cls.tier, reason: dropReason })
+        droppedByReason[dropReason] = (droppedByReason[dropReason] || 0) + 1
+        continue
+      }
+
+      frameMetaById.set(f.id, cls)
+      workingFrames.push(f)
+    }
+  }
+
   // —— 二、按 chatId 各自维护一个「当前窗口」：不同会话互不串味 ——
   const cur = new Map()   // chatId → { chatId, rule, openedAt, lastAt, deadline, windowMs, frameIds }
   const done = []         // 已落定的候选事件（内部对象，最后再排序/裁剪）
@@ -174,7 +286,7 @@ export function coalesce (frames, opts = {}) {
   }
 
   const settle = (b) => {
-    done.push({
+    const ev = {
       id: eventIdOf(b.frameIds),
       chatId: b.chatId,
       frameIds: b.frameIds.slice(),
@@ -182,11 +294,29 @@ export function coalesce (frames, opts = {}) {
       closedAt: b.deadline <= now ? b.deadline : null,
       windowMs: b.windowMs,
       rule: b.rule,
-    })
+    }
+    if (funnelEnabled) {
+      let bestTier = 'noise'
+      let bestRank = -1
+      let hasEmptyPassThrough = false
+      for (let i = 0; i < b.frameIds.length; i++) {
+        const meta = frameMetaById.get(b.frameIds[i])
+        const tier = meta ? meta.tier : 'ambient'
+        const rank = FUNNEL_TIER_RANK[tier] ?? 0
+        if (rank > bestRank) {
+          bestRank = rank
+          bestTier = tier
+        }
+        if (meta && meta.emptyPassThrough) hasEmptyPassThrough = true
+      }
+      ev.tier = bestTier
+      ev.hasEmptyPokeOrMention = hasEmptyPassThrough
+    }
+    done.push(ev)
   }
 
-  for (let i = 0; i < frames.length; i++) {
-    const f = frames[i]
+  for (let i = 0; i < workingFrames.length; i++) {
+    const f = workingFrames[i]
     const b = cur.get(f.chatId)
     if (!b) {
       cur.set(f.chatId, openWindow(f, kindOf(f.chatId)))
@@ -213,5 +343,15 @@ export function coalesce (frames, opts = {}) {
 
   const open = done.filter((e) => e.closedAt === null)
   const events = closedOnly ? done.filter((e) => e.closedAt !== null) : done
+  if (funnelEnabled) {
+    return {
+      ok: true,
+      events,
+      open: open.length === 0 ? null : open,
+      droppedCount: dropped.length,
+      dropped,
+      droppedByReason,
+    }
+  }
   return { ok: true, events, open: open.length === 0 ? null : open }
 }

@@ -104,6 +104,52 @@
 
 import { stableStringify, sha256hex } from '../events/envelope.mjs'
 
+export const OUTBOX_DELIVERY_STATES = Object.freeze({
+  PENDING: 'pending',
+  CONFIRMED: 'confirmed',
+  FAILED: 'failed',
+  UNCONFIRMED: 'unconfirmed',
+})
+
+const PRE_DISPATCH_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EADDRNOTAVAIL',
+  'ERR_INVALID_URL',
+  'ENETDOWN',
+])
+
+const AMBIGUOUS_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'EPIPE',
+  'ABORT_ERR',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CLOSED',
+  'UND_ERR_ABORTED',
+])
+
+/**
+ * 判定请求发出后的传输异常是否属于「投递结果不确定（in-flight ambiguous）」：
+ * - 连接未建立的明确错误（ECONNREFUSED / ENOTFOUND 等）→ false（可重试 failed）；
+ * - 发出后超时、主动 abort、中途断连（ECONNRESET / EPIPE / socket hang up / body drop）→ true（终态 unconfirmed，严禁自动重试）。
+ */
+export function isAmbiguousTransportError (err, { timedOut = false, abortedByClose = false } = {}) {
+  const code = String((err && (err.code || (err.cause && err.cause.code))) || '').trim().toUpperCase()
+  if (code && PRE_DISPATCH_ERROR_CODES.has(code)) return false
+  if (timedOut === true || abortedByClose === true) return true
+  const name = String((err && err.name) || '')
+  if (name === 'AbortError' || name === 'TimeoutError') return true
+  if (code && AMBIGUOUS_ERROR_CODES.has(code)) return true
+  const msg = String((err && err.message) || '') + ' ' + String((err && err.cause && err.cause.message) || '')
+  return /aborted|timeout|timed\s*out|socket\s*hang\s*up|econnreset|epipe|other\s*side\s*closed|premature\s*close|connection\s*reset|stream\s*closed|dropped/i.test(msg)
+}
+
 /**
  * act() 认的动作 —— **白名单，逐字相等**。
  *
@@ -378,10 +424,13 @@ export function createOutbox (opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : () => {}
   const redact = makeRedactor(token)
 
-  const counters = { sent: 0, deduped: 0, failed: 0, duplicateEventParts: 0, lastAt: null }
+  const counters = { sent: 0, deduped: 0, failed: 0, unconfirmed: 0, unconfirmedBlocked: 0, duplicateEventParts: 0, lastAt: null }
   const correlations = [] // Bounded volatile event/session/outboxMessageId trace; never written to disk.
   const correlationParts = new Map()
   const entries = new Map()       // 幂等表：key → { at, ok, retcode, messageId }
+  const unconfirmedRecords = new Map() // unconfirmedId → 终态待核对记录（严禁自动重试）
+  const unconfirmedByKey = new Map()   // send 幂等键 → unconfirmedId
+  let unconfirmedSeq = 0
   const recent = []               // 最近发送记录（新的在前，已脱敏）
   const inflight = new Set()      // 在途请求的 AbortController（close() 要能掐断）
   let closed = false
@@ -420,9 +469,114 @@ export function createOutbox (opts = {}) {
     const msg = redact(String(error == null ? '' : error)).slice(0, ERROR_MAX)
     counters.failed += 1
     counters.lastAt = iso(now())
-    record({ at: counters.lastAt, chatId: String(chatId || ''), action: action || null, ok: false, retcode: extra.retcode == null ? null : extra.retcode, messageId: null, deduped: false, error: msg, preview: extra.preview || '' })
+    const retryable = extra.retryable !== undefined ? Boolean(extra.retryable) : true
+    record({
+      at: counters.lastAt,
+      chatId: String(chatId || ''),
+      action: action || null,
+      ok: false,
+      state: OUTBOX_DELIVERY_STATES.FAILED,
+      retryable,
+      retcode: extra.retcode == null ? null : extra.retcode,
+      messageId: null,
+      deduped: false,
+      error: msg,
+      preview: extra.preview || '',
+    })
     log('[outbox] 失败 ' + (action || '-') + ' ' + String(chatId || '-') + '：' + msg)
-    return { ok: false, retcode: extra.retcode == null ? null : extra.retcode, messageId: null, deduped: false, error: msg }
+    return {
+      ok: false,
+      state: OUTBOX_DELIVERY_STATES.FAILED,
+      deliveryState: OUTBOX_DELIVERY_STATES.FAILED,
+      terminal: false,
+      retryable,
+      unconfirmed: false,
+      retcode: extra.retcode == null ? null : extra.retcode,
+      messageId: null,
+      deduped: false,
+      error: msg,
+    }
+  }
+
+  function pruneUnconfirmed () {
+    while (unconfirmedRecords.size > MAX_ENTRIES) {
+      const oldestId = unconfirmedRecords.keys().next().value
+      if (oldestId === undefined) break
+      const old = unconfirmedRecords.get(oldestId)
+      unconfirmedRecords.delete(oldestId)
+      if (old && old.key && unconfirmedByKey.get(old.key) === oldestId) {
+        unconfirmedByKey.delete(old.key)
+      }
+    }
+  }
+
+  /**
+   * 请求已发出但传输超时/中途断开 → 标记为不可自动重试的终态 'unconfirmed'，
+   * 留存脱敏核对元数据（act 动作严禁留任何参数），防止盲目重试引发重复消息风暴。
+   */
+  function markUnconfirmed (chatId, action, error, extra = {}) {
+    const msg = redact(String(error == null ? '' : error)).slice(0, ERROR_MAX)
+    const ts = now()
+    const tsIso = iso(ts)
+    unconfirmedSeq += 1
+    const unconfirmedId = 'unc_' + ts.toString(36) + '_' + unconfirmedSeq
+    counters.failed += 1
+    counters.unconfirmed += 1
+    counters.lastAt = tsIso
+
+    const rec = {
+      id: unconfirmedId,
+      key: extra.key || null,
+      chatId: String(chatId || ''),
+      action: action || null,
+      idempotencyKey: extra.idempotencyKey || null,
+      digest: extra.digest || null,
+      state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      terminal: true,
+      retryable: false,
+      reconciliationRequired: true,
+      dispatchedAt: extra.dispatchedAt ? iso(extra.dispatchedAt) : tsIso,
+      failedAt: tsIso,
+      reason: String(extra.reason || 'post-dispatch-transport-ambiguous'),
+      error: msg,
+      preview: extra.preview || '',
+      reconciled: false,
+      reconciliation: null,
+    }
+    unconfirmedRecords.set(unconfirmedId, rec)
+    if (rec.key) unconfirmedByKey.set(rec.key, unconfirmedId)
+    pruneUnconfirmed()
+
+    record({
+      at: tsIso,
+      chatId: rec.chatId,
+      action: rec.action,
+      ok: false,
+      state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      terminal: true,
+      retryable: false,
+      unconfirmedId,
+      retcode: null,
+      messageId: null,
+      deduped: false,
+      error: msg,
+      preview: rec.preview,
+    })
+    log('[outbox] 终态 unconfirmed（禁止自动重试）' + (action || '-') + ' ' + (rec.chatId || '-') + ' id=' + unconfirmedId + '：' + msg)
+    return {
+      ok: false,
+      state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      deliveryState: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+      terminal: true,
+      retryable: false,
+      unconfirmed: true,
+      unconfirmedId,
+      reconciliationRequired: true,
+      retcode: null,
+      messageId: null,
+      deduped: false,
+      error: msg,
+    }
   }
 
   /**
@@ -462,6 +616,52 @@ export function createOutbox (opts = {}) {
     const digest = digestOf(segs)
     const idem = String(sendOpts.idempotencyKey == null ? '' : sendOpts.idempotencyKey).trim() || digest
     const key = target.chatId + '\u0000' + digest + '\u0000' + idem
+
+    // ★ 终态 unconfirmed / discarded 拦截：前次已发出但结果未确认（或人工已标记 discarded 终态墓碑）时，严禁自动重试（0 次网络请求）
+    const existingUncId = unconfirmedByKey.get(key)
+    if (existingUncId) {
+      const uncRec = unconfirmedRecords.get(existingUncId)
+      if (uncRec && !uncRec.reconciled) {
+        counters.unconfirmedBlocked += 1
+        log('[outbox] 拦截 unconfirmed 重复重试 ' + target.action + ' ' + target.chatId + ' id=' + uncRec.id)
+        return {
+          ok: false,
+          state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          deliveryState: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          terminal: true,
+          retryable: false,
+          unconfirmed: true,
+          unconfirmedId: uncRec.id,
+          reconciliationRequired: true,
+          retcode: null,
+          messageId: null,
+          deduped: false,
+          error: '投递处于 unconfirmed 终态（禁止自动重试，请人工核对后处置）：' + uncRec.id,
+        }
+      }
+      if (uncRec && uncRec.reconciled && uncRec.reconciliation && uncRec.reconciliation.resolution === 'discarded') {
+        counters.unconfirmedBlocked += 1
+        log('[outbox] 拦截已废弃(discarded)终态墓碑重发 ' + target.action + ' ' + target.chatId + ' id=' + uncRec.id)
+        return {
+          ok: false,
+          code: 'UNCONFIRMED_DISCARDED',
+          state: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          deliveryState: OUTBOX_DELIVERY_STATES.UNCONFIRMED,
+          terminal: true,
+          retryable: false,
+          unconfirmed: true,
+          discarded: true,
+          unconfirmedId: uncRec.id,
+          reconciliationRequired: false,
+          retcode: null,
+          messageId: null,
+          deduped: false,
+          error: '投递已人工核对废弃（discarded 终态墓碑，禁止重发）：' + uncRec.id,
+        }
+      }
+      unconfirmedByKey.delete(key)
+    }
+
     // 表里只会有成功的那几次（失败要能被重试），所以「命中」就等于「上次真的发出去了」
     const hit = entries.get(key)
     if (hit) {
@@ -485,8 +685,10 @@ export function createOutbox (opts = {}) {
     //   落进这里的 8s 默认就是「同一句话迁移后更容易被判超时」—— 一个不会报错的行为回归。
     //   ★ 超时与 close() 共用同一个 abort —— 两套取消机制会让「关掉了还在发」成为可能
     const ctrl = new AbortController()
+    let timedOut = false
+    const dispatchedAt = now()
     inflight.add(ctrl)
-    const timer = setTimeout(() => { try { ctrl.abort() } catch { /* 已结束 */ } }, resolveTimeout(sendOpts.timeoutMs))
+    const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch { /* 已结束 */ } }, resolveTimeout(sendOpts.timeoutMs))
     init.signal = ctrl.signal
 
     let res
@@ -496,14 +698,38 @@ export function createOutbox (opts = {}) {
       // ★ 只报 message 会得到一句没用的 'fetch failed' —— 把 cause 的 code 带上，
       //   否则「连不上」和「被掐断」在日志里一模一样。
       const cause = e && e.cause && (e.cause.code || e.cause.message)
-      return fail(target.chatId, target.action, '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : ''), { preview: previewOf(segs) })
+      const errText = '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : '')
+      if (isAmbiguousTransportError(e, { timedOut, abortedByClose: closed })) {
+        return markUnconfirmed(target.chatId, target.action, errText, {
+          key,
+          idempotencyKey: idem,
+          digest,
+          dispatchedAt,
+          reason: timedOut ? 'post-dispatch-timeout' : (closed ? 'aborted-on-close' : 'post-dispatch-transport-drop'),
+          preview: previewOf(segs),
+        })
+      }
+      return fail(target.chatId, target.action, errText, { preview: previewOf(segs), retryable: true })
     } finally {
       clearTimeout(timer)
       inflight.delete(ctrl)
     }
 
     let text = ''
-    try { text = await res.text() } catch { text = '' }
+    try {
+      text = await res.text()
+    } catch (e) {
+      const cause = e && e.cause && (e.cause.code || e.cause.message)
+      const errText = '网络错误：响应体读取中断（' + String((e && e.message) || e) + (cause ? ' / ' + String(cause) : '') + '）'
+      return markUnconfirmed(target.chatId, target.action, errText, {
+        key,
+        idempotencyKey: idem,
+        digest,
+        dispatchedAt,
+        reason: 'response-stream-dropped',
+        preview: previewOf(segs),
+      })
+    }
     let body = null
     try { body = text ? JSON.parse(text) : null } catch { body = null }
 
@@ -555,22 +781,50 @@ export function createOutbox (opts = {}) {
     const init = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
     if (token) init.headers.authorization = 'Bearer ' + token
     const ctrl = new AbortController()
+    let timedOut = false
+    const dispatchedAt = now()
     // ★★ 在途请求必须登记：close() 靠 inflight 才能掐断它。
     //   以前 poke 没登记 —— close() 之后这条戳会一直挂到自己的定时器才结束，
     //   而「关掉了还在发」正是这口要保证不出现的事（send 早就守住了，poke 漏了）。
     inflight.add(ctrl)
-    const timer = setTimeout(() => { try { ctrl.abort() } catch { /* 已结束 */ } }, resolveTimeout(pokeOpts.timeoutMs))
+    const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch { /* 已结束 */ } }, resolveTimeout(pokeOpts.timeoutMs))
     init.signal = ctrl.signal
     let res
     let body2 = null
+    let phase = 'fetch'
     try {
       res = await fetchImpl(baseUrl + '/send_poke', init)
-      try { body2 = await res.json() } catch { body2 = null }
+      phase = 'body'
+      if (typeof res.text === 'function') {
+        const text = await res.text()
+        phase = 'parse'
+        try { body2 = text ? JSON.parse(text) : null } catch { body2 = null }
+      } else if (typeof res.json === 'function') {
+        try {
+          body2 = await res.json()
+        } catch (jsonErr) {
+          if (jsonErr && jsonErr.name === 'SyntaxError') body2 = null
+          else throw jsonErr
+        }
+      }
     } catch (e) {
-      // ★ 失败只走 fail()：它自己 += 1。以前这里先手动 += 1 再调 fail()，
-      //   一次失败记成两次 —— 面板上的 failed 会翻倍，而两个数都「看着有理由」。
+      // ★ 失败只走 fail() / markUnconfirmed()：避免计数翻倍；响应体读取断连与 send/act 统一落 unconfirmed 终态。
       const cause = e && e.cause && (e.cause.code || e.cause.message)
-      return fail(target.chatId, 'send_poke', '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : ''))
+      if (phase === 'body') {
+        const errText = '网络错误：响应体读取中断（' + String((e && e.message) || e) + (cause ? ' / ' + String(cause) : '') + '）'
+        return markUnconfirmed(target.chatId, 'send_poke', errText, {
+          dispatchedAt,
+          reason: timedOut ? 'post-dispatch-timeout' : (closed ? 'aborted-on-close' : 'response-stream-dropped'),
+        })
+      }
+      const errText = '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : '')
+      if (isAmbiguousTransportError(e, { timedOut, abortedByClose: closed })) {
+        return markUnconfirmed(target.chatId, 'send_poke', errText, {
+          dispatchedAt,
+          reason: timedOut ? 'post-dispatch-timeout' : (closed ? 'aborted-on-close' : 'post-dispatch-transport-drop'),
+        })
+      }
+      return fail(target.chatId, 'send_poke', errText, { retryable: true })
     } finally {
       // ★ 清理只在这里做一次（close() 已经 abort 过时，delete 是幂等的空操作）。
       clearTimeout(timer)
@@ -673,8 +927,10 @@ export function createOutbox (opts = {}) {
 
     // ★ 超时与 close() 共用同一个 abort，且在途请求必须登记 —— 否则 close() 掐不断它。
     const ctrl = new AbortController()
+    let timedOut = false
+    const dispatchedAt = now()
     inflight.add(ctrl)
-    const timer = setTimeout(() => { try { ctrl.abort() } catch { /* 已结束 */ } }, resolveActTimeoutMs(actOpts.timeoutMs))
+    const timer = setTimeout(() => { timedOut = true; try { ctrl.abort() } catch { /* 已结束 */ } }, resolveActTimeoutMs(actOpts.timeoutMs))
     init.signal = ctrl.signal
 
     let res
@@ -682,14 +938,32 @@ export function createOutbox (opts = {}) {
       res = await fetchImpl(baseUrl + '/' + name, init)
     } catch (e) {
       const cause = e && e.cause && (e.cause.code || e.cause.message)
-      return fail('', name, '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : ''))
+      const errText = '网络错误：' + String((e && e.message) || e) + (cause ? '（' + String(cause) + '）' : '')
+      if (isAmbiguousTransportError(e, { timedOut, abortedByClose: closed })) {
+        return markUnconfirmed('', name, errText, {
+          dispatchedAt,
+          reason: timedOut ? 'post-dispatch-timeout' : (closed ? 'aborted-on-close' : 'post-dispatch-transport-drop'),
+          preview: '',
+        })
+      }
+      return fail('', name, errText, { retryable: true })
     } finally {
       clearTimeout(timer)
       inflight.delete(ctrl)
     }
 
     let text = ''
-    try { text = await res.text() } catch { text = '' }
+    try {
+      text = await res.text()
+    } catch (e) {
+      const cause = e && e.cause && (e.cause.code || e.cause.message)
+      const errText = '网络错误：响应体读取中断（' + String((e && e.message) || e) + (cause ? ' / ' + String(cause) : '') + '）'
+      return markUnconfirmed('', name, errText, {
+        dispatchedAt,
+        reason: 'response-stream-dropped',
+        preview: '',
+      })
+    }
     let body = null
     try { body = text ? JSON.parse(text) : null } catch { body = null }
 
@@ -713,8 +987,109 @@ export function createOutbox (opts = {}) {
     return { ok: true, retcode: 0, data: body.data === undefined ? null : body.data }
   }
 
+  function listUnconfirmed ({ includeReconciled = false } = {}) {
+    const out = []
+    for (const rec of unconfirmedRecords.values()) {
+      if (!includeReconciled && rec.reconciled) continue
+      out.push({
+        id: rec.id,
+        chatId: rec.chatId,
+        action: rec.action,
+        idempotencyKey: rec.idempotencyKey,
+        state: rec.state,
+        terminal: rec.terminal,
+        retryable: rec.retryable,
+        reconciliationRequired: !rec.reconciled,
+        dispatchedAt: rec.dispatchedAt,
+        failedAt: rec.failedAt,
+        reason: rec.reason,
+        error: rec.error,
+        preview: rec.preview,
+        reconciled: rec.reconciled,
+        reconciliation: rec.reconciliation ? { ...rec.reconciliation } : null,
+      })
+    }
+    return out.reverse()
+  }
+
+  function getUnconfirmed (id) {
+    const rec = unconfirmedRecords.get(String(id || ''))
+    if (!rec) return null
+    return {
+      id: rec.id,
+      chatId: rec.chatId,
+      action: rec.action,
+      idempotencyKey: rec.idempotencyKey,
+      state: rec.state,
+      terminal: rec.terminal,
+      retryable: rec.retryable,
+      reconciliationRequired: !rec.reconciled,
+      dispatchedAt: rec.dispatchedAt,
+      failedAt: rec.failedAt,
+      reason: rec.reason,
+      error: rec.error,
+      preview: rec.preview,
+      reconciled: rec.reconciled,
+      reconciliation: rec.reconciliation ? { ...rec.reconciliation } : null,
+    }
+  }
+
+  /**
+   * 人工核对处置 unconfirmed 终态记录：
+   *   - 'confirmed'   ：人工确认对端已收到，记入幂等表防止重复发送；
+   *   - 'allow-retry' ：人工确认对端未收到，解除防重锁允许显式重试；
+   *   - 'discarded'   ：人工确认放弃，不再重试并归档。
+   */
+  function reconcileUnconfirmed (idOrKey, resolutionOrOpts = {}) {
+    const opts = typeof resolutionOrOpts === 'string' ? { resolution: resolutionOrOpts } : (resolutionOrOpts || {})
+    const { resolution, messageId = null, note = '', by = 'manual' } = opts
+    const res = String(resolution == null ? '' : resolution).trim().toLowerCase()
+    if (res !== 'confirmed' && res !== 'discarded' && res !== 'allow-retry') {
+      return { ok: false, code: 'INVALID_RESOLUTION', error: 'resolution 仅支持 confirmed | allow-retry | discarded' }
+    }
+    const targetId = unconfirmedRecords.has(String(idOrKey || ''))
+      ? String(idOrKey)
+      : (unconfirmedByKey.get(String(idOrKey || '')) || null)
+    const rec = targetId ? unconfirmedRecords.get(targetId) : null
+    if (!rec) {
+      return { ok: false, code: 'UNCONFIRMED_NOT_FOUND', error: '未找到指定 unconfirmed 记录: ' + String(idOrKey || '') }
+    }
+    const ts = now()
+    rec.reconciled = true
+    rec.reconciliationRequired = false
+    rec.discarded = res === 'discarded'
+    rec.reconciliation = {
+      resolution: res,
+      messageId: messageId == null ? null : messageId,
+      note: redact(String(note == null ? '' : note)).slice(0, 200),
+      by: String(by == null ? 'manual' : by).slice(0, 60),
+      at: iso(ts),
+    }
+    // 只有 allow-retry（显式允许重发）或 confirmed（转入 entries 幂等表）才解除 unconfirmedByKey；
+    // discarded 保留终态墓碑，防止同一 key 被重新发送！
+    if (res === 'allow-retry' || res === 'confirmed') {
+      if (rec.key && unconfirmedByKey.get(rec.key) === rec.id) {
+        unconfirmedByKey.delete(rec.key)
+      }
+    }
+    if (res === 'confirmed' && rec.key) {
+      entries.set(rec.key, { at: ts, ok: true, retcode: 0, messageId: messageId == null ? null : messageId })
+      prune()
+    }
+    log('[outbox] 人工核对 unconfirmed id=' + rec.id + ' resolution=' + res)
+    return { ok: true, record: getUnconfirmed(rec.id) }
+  }
+
   function stats () {
-    return { sent: counters.sent, deduped: counters.deduped, failed: counters.failed, duplicateEventParts: counters.duplicateEventParts, lastAt: counters.lastAt }
+    return {
+      sent: counters.sent,
+      deduped: counters.deduped,
+      failed: counters.failed,
+      unconfirmed: counters.unconfirmed,
+      unconfirmedBlocked: counters.unconfirmedBlocked,
+      duplicateEventParts: counters.duplicateEventParts,
+      lastAt: counters.lastAt,
+    }
   }
 
   /** 给 /api/outbox 的形状。★ 只读视图：脱敏预览 + 计数，正文请回网关日志看。 */
@@ -723,6 +1098,7 @@ export function createOutbox (opts = {}) {
     const n = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.min(50, Math.floor(raw))) : DEFAULT_RECENT
     let host = ''
     try { host = new URL(baseUrl).host } catch { host = '' }
+    const activeUnconfirmed = listUnconfirmed({ includeReconciled: false })
     return {
       port: OUTBOX_PORT.id,
       v: OUTBOX_PORT.v,
@@ -739,6 +1115,12 @@ export function createOutbox (opts = {}) {
       actions: OUTBOX_PORT.actions.slice(),
       stats: stats(),
       dedupe: { ttlMs, entries: entries.size },
+      unconfirmed: {
+        active: activeUnconfirmed.length,
+        total: counters.unconfirmed,
+        blockedRetries: counters.unconfirmedBlocked,
+        recent: activeUnconfirmed.slice(0, n),
+      },
       recent: recent.slice(0, n),
       correlation: { count: correlations.length, duplicateEventParts: counters.duplicateEventParts, recent: correlations.slice(0, Math.min(n, 64)) },
       note: 'recent为脱敏预览；correlation是内存中eventId/session哈希/messageId链，不含chatId或消息正文',
@@ -755,7 +1137,18 @@ export function createOutbox (opts = {}) {
     log('[outbox] 已关闭（计数保留，视图标记 closed）')
   }
 
-  const api = { send, poke, act, stats, close, view, config: Object.freeze({ host: (() => { try { return new URL(baseUrl).host } catch { return '' } })(), mode, timeoutMs, ttlMs, recentMax }) }
+  const api = {
+    send,
+    poke,
+    act,
+    stats,
+    close,
+    view,
+    listUnconfirmed,
+    getUnconfirmed,
+    reconcileUnconfirmed,
+    config: Object.freeze({ host: (() => { try { return new URL(baseUrl).host } catch { return '' } })(), mode, timeoutMs, ttlMs, recentMax }),
+  }
   if (opts.register !== false) current = api
   return api
 }
@@ -787,8 +1180,9 @@ export function outboxView (opts = {}) {
     host: '',
     tokenSet: false,
     actions: OUTBOX_PORT.actions.slice(),
-    stats: { sent: 0, deduped: 0, failed: 0, lastAt: null },
+    stats: { sent: 0, deduped: 0, failed: 0, unconfirmed: 0, unconfirmedBlocked: 0, lastAt: null },
     dedupe: { ttlMs: DEFAULT_TTL_MS, entries: 0 },
+    unconfirmed: { active: 0, total: 0, blockedRetries: 0, recent: [] },
     recent: [],
     reason: '出站口没有创建（core 未创建它）—— 这组 0 是「没接线」，不是「发过 0 条」',
     note: OUTBOX_PORT.note,

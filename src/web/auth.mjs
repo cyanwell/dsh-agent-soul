@@ -89,6 +89,26 @@ export const GUARDED = [
   '/api/harness/compact',
 ];
 
+/** 判定 HTTP 方法是否属于写/变更面（fail-closed：仅 GET / HEAD 视为只读，其余一律按写方法处理）。 */
+export function isWriteMethod(method) {
+  const m = String(method == null ? '' : method).trim().toUpperCase();
+  if (!m) return true;
+  return m !== 'GET' && m !== 'HEAD';
+}
+
+/**
+ * 统一插件写面鉴权判据（供 plugin-host.mjs 与外层 HTTP 鉴权共用同一份单一真相源）：
+ * 仅放行 /api/plugins* 与 /api/p* 下的只读 GET/HEAD，任意写方法一律要求宿主鉴权。
+ */
+export function requiresPluginWriteAuth(pathname, method) {
+  if (!isWriteMethod(method)) return false;
+  const p = String(pathname == null ? '' : pathname).trim().split('?')[0].replace(/\/{2,}/g, '/');
+  return p === '/api/plugins'
+    || p.indexOf('/api/plugins/') === 0
+    || p === '/api/p'
+    || p.indexOf('/api/p/') === 0;
+}
+
 export function needsAuth(pathname, method, req) {
   const p = String(pathname || '');
   const m = String(method || '').toUpperCase();
@@ -148,12 +168,12 @@ export function needsAuth(pathname, method, req) {
     if (sf === 'same-origin' || sf === 'none' || sameOriginByRef) return false;
     return true;
   }
-  if (p === '/api/sessions' && m === 'POST') return true;
-  if ((p === '/api/avatars' || p.indexOf('/api/avatars/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
-  if ((p === '/api/plugins' || p.indexOf('/api/plugins/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
-  if ((p === '/api/p' || p.indexOf('/api/p/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
-  // ★ PR #44 安全补强：既视感 /api/dejavu/* 兼容别名写面必须同级走宿主鉴权（仅保留只读 /recall 与 GET）
-  if ((p === '/api/dejavu' || p.indexOf('/api/dejavu/') === 0) && m !== 'GET' && m !== 'HEAD' && p !== '/api/dejavu/recall') return true;
+  if ((p === '/api/sessions' || p.indexOf('/api/sessions/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/llm' || p.indexOf('/api/llm/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/avatars' || p.indexOf('/api/avatars/') === 0) && isWriteMethod(m)) return true;
+  if (requiresPluginWriteAuth(p, m)) return true;
+  // ★ PR #44/#45 安全补强：既视感 /api/dejavu/* 与 /api/p/dejavu/* 统一口径（仅放行只读 GET/HEAD，全部非 GET/HEAD 请求均需宿主鉴权）
+  if ((p === '/api/dejavu' || p.indexOf('/api/dejavu/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/federation' || p.indexOf('/api/federation/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/harness' || p.indexOf('/api/harness/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;

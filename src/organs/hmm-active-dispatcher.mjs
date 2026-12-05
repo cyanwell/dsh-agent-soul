@@ -10,6 +10,16 @@
 
 import { normalizeHostId } from '../federation/session-router.mjs';
 import { SYSTEM_SEED_SESSION_ID } from './ledger-service.mjs';
+import {
+  allowed,
+  isPrivilegedViewer,
+  redactForViewer,
+  redactBeforePersist,
+  inferAudienceFromContext,
+  inferAudienceFromStorageRow,
+  DEFAULT_AUDIENCE,
+  DEFAULT_SCENE,
+} from '../security/audience-policy.mjs';
 
 const DEFAULT_DEBOUNCE_MS = 1200;
 const DEFAULT_MAX_HISTORY = 20;
@@ -68,15 +78,135 @@ function buildCompactMcpDelta(action, activeChain, stageVersion) {
   };
 }
 
+function parseSessionFromPtr(ptr) {
+  if (typeof ptr !== 'string') return '';
+  const m = /^(?:log|v4log):([^#\s]+)#seq=\d+$/.exec(ptr.trim());
+  return m ? m[1] : '';
+}
+
+function lookupNodePolicyFromMetaDb(metaDb, { sid, nodeId, ptr }) {
+  if (!metaDb || typeof metaDb.prepare !== 'function') return null;
+  const nid = String(nodeId || '');
+  const s = String(sid || '');
+  try {
+    if (nid.startsWith('mo:') || (typeof ptr === 'string' && ptr.startsWith('墨:'))) {
+      const rowId = nid.startsWith('mo:') ? Number(nid.slice(3)) : Number(String(ptr).slice(2));
+      if (Number.isInteger(rowId) && rowId > 0) {
+        const tbl = metaDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mo_ledger_visibility'").get();
+        if (tbl && tbl.name === 'mo_ledger_visibility') {
+          const r = metaDb.prepare('SELECT audience, scene FROM mo_ledger_visibility WHERE row_id = ?').get(rowId);
+          if (r) return { audience: r.audience, scene: r.scene || DEFAULT_SCENE };
+        }
+      }
+      return { audience: DEFAULT_AUDIENCE, scene: DEFAULT_SCENE };
+    }
+    if (nid.startsWith('w:') && s) {
+      const ord = Number(nid.slice(2));
+      if (Number.isInteger(ord) && ord >= 0) {
+        const cols = new Set(metaDb.prepare('PRAGMA table_info(echo_words)').all().map((c) => c.name));
+        const extra = (cols.has('audience') ? ', audience' : '') + (cols.has('scene') ? ', scene' : '');
+        const r = metaDb.prepare('SELECT ws, session' + extra + ' FROM echo_words WHERE echo_source_id = ? AND word_ord = ?').get(s, ord);
+        if (r) return inferAudienceFromStorageRow(r);
+      }
+    } else if (nid.startsWith('s:') && s) {
+      const cmp = nid.slice(2);
+      if (cmp) {
+        const cols = new Set(metaDb.prepare('PRAGMA table_info(echo_summaries)').all().map((c) => c.name));
+        const extra = (cols.has('audience') ? ', audience' : '') + (cols.has('scene') ? ', scene' : '');
+        const r = metaDb.prepare('SELECT ws, session, full_json' + extra + ' FROM echo_summaries WHERE echo_source_id = ? AND cmp_id = ?').get(s, cmp);
+        if (r) return inferAudienceFromStorageRow(r);
+      }
+    }
+  } catch { /* 只读探测失败回退默认最严格策略 */ }
+  return null;
+}
+
+function resolveChainNodePolicy(metaDb, nodeRef) {
+  if (!nodeRef || typeof nodeRef !== 'object') {
+    return { audience: DEFAULT_AUDIENCE, scene: DEFAULT_SCENE };
+  }
+  if (nodeRef.audience !== undefined && nodeRef.audience !== null) {
+    return {
+      audience: nodeRef.audience,
+      scene: nodeRef.scene !== undefined && nodeRef.scene !== null ? nodeRef.scene : DEFAULT_SCENE,
+    };
+  }
+  const sid = nodeRef.primarySid || nodeRef.sid || nodeRef.echoSourceId || '';
+  const nodeId = nodeRef.primaryNodeId || nodeRef.nodeId || '';
+  const ptr = nodeRef.primaryPtr || nodeRef.ptr || '';
+  const fromDb = lookupNodePolicyFromMetaDb(metaDb, { sid, nodeId, ptr });
+  if (fromDb) return fromDb;
+  const sess = nodeRef.session || parseSessionFromPtr(ptr);
+  return inferAudienceFromStorageRow({
+    ws: nodeRef.ws,
+    session: sess,
+    full_json: nodeRef.full_json,
+  });
+}
+
+function deriveEffectiveViewer({ viewer, scene, groupId, peerId, sessionId, win }) {
+  if (viewer !== undefined) {
+    return { enforced: true, viewer };
+  }
+  if (groupId !== undefined && groupId !== null && String(groupId).trim() !== '') {
+    return {
+      enforced: true,
+      viewer: { role: 'group', groupId: String(groupId).trim(), scene: scene || 'group' },
+    };
+  }
+  if (peerId !== undefined && peerId !== null && String(peerId).trim() !== '') {
+    return {
+      enforced: true,
+      viewer: { role: 'peer', peerId: String(peerId).trim(), scene: scene || 'federation' },
+    };
+  }
+  if (scene === 'group') {
+    const m = /^group:([^\s]+)$/.exec(String(sessionId || '').trim());
+    return {
+      enforced: true,
+      viewer: { role: 'group', groupId: m ? m[1] : null, scene: 'group' },
+    };
+  }
+  if (scene === 'federation') {
+    const m = /^peer:([^\s]+)$/.exec(String(sessionId || '').trim());
+    return {
+      enforced: true,
+      viewer: { role: 'peer', peerId: m ? m[1] : null, scene: 'federation' },
+    };
+  }
+  if (scene === 'public') {
+    return {
+      enforced: true,
+      viewer: { role: 'public', scene: 'direct' },
+    };
+  }
+  if (win && win.viewerEnforced) {
+    return { enforced: true, viewer: win.viewer };
+  }
+  return { enforced: false, viewer: undefined };
+}
+
 /**
  * 将 activeChain 渲染为逐字节稳定的动态推理链文本块。
  * 注意：故意不包含变动时间戳或 turnsHeld 等每轮跳变字段，
  * 以保证在 chainAction === 'held' 期间槽位文本 100% 逐字节稳定，保护前缀缓存。
+ * 可选传入 viewer：未授权受众返回空串，非 owner 视角自动执行 redactForViewer。
  */
-export function renderActiveChainBlock(activeChain) {
+export function renderActiveChainBlock(activeChain, viewer = undefined) {
   if (!activeChain || typeof activeChain !== 'object') return '';
-  const traceLines = Array.isArray(activeChain.reasoningTrace) && activeChain.reasoningTrace.length
-    ? activeChain.reasoningTrace.slice(0, 6).map((s, idx) => (
+  const enforced = viewer !== undefined;
+  if (enforced) {
+    const policyRec = resolveChainNodePolicy(null, activeChain);
+    if (!allowed(policyRec, viewer)) return '';
+  }
+  const nonOwner = enforced && !isPrivilegedViewer(viewer);
+  const rawTrace = Array.isArray(activeChain.reasoningTrace) ? activeChain.reasoningTrace : [];
+  const visibleTrace = enforced
+    ? rawTrace.filter((step) => allowed(resolveChainNodePolicy(null, step), viewer))
+    : rawTrace;
+
+  const traceLines = visibleTrace.length
+    ? visibleTrace.slice(0, 6).map((s, idx) => (
         `  ${idx + 1}. [轮#${s.turn ?? '?'}] ${s.nodeId || ''}`
         + (s.viaEdge ? ` --(${s.viaEdge})-->` : '')
         + ` ${s.ptr || ''}`
@@ -84,13 +214,18 @@ export function renderActiveChainBlock(activeChain) {
       )).join('\n')
     : '  (直达种子高权激活)';
 
-  return [
+  const rawSnippet = activeChain.snippet ? String(activeChain.snippet).slice(0, 280) : '';
+  const snippetText = nonOwner && rawSnippet ? redactForViewer(rawSnippet, viewer) : rawSnippet;
+
+  const block = [
     `===== ECHO 动态推理链（${activeChain.chainId || 'chain'} · 阶段 v${activeChain.stageVersion || 1}） =====`,
     `主证据门牌：${activeChain.primaryPtr || activeChain.primaryNodeId}（装载权重 ${Number(activeChain.loadedWeight || 0).toFixed(2)}，累计 ${activeChain.turnsAccumulated || 1} 轮抬升）`,
-    activeChain.snippet ? `关联原文摘要：${String(activeChain.snippet).slice(0, 280)}` : '',
+    snippetText ? `关联原文摘要：${snippetText}` : '',
     '可追溯推理链：\n' + traceLines,
     '（提示：当前话题维持期间该链条静默驻留不重复刷屏；出现阶段性进展时动态替换，切话题自动卸载；如需原文请按门牌调用 soul_echo_open。）',
   ].filter(Boolean).join('\n');
+
+  return nonOwner ? redactForViewer(block, viewer) : block;
 }
 
 export function createHmmActiveDispatcher({
@@ -159,8 +294,13 @@ export function createHmmActiveDispatcher({
         lastDeliveredSig: null,
         loadedChainBlock: '',
         loadedChainSig: null,
+        loadedChainPolicy: null,
+        viewerEnforced: false,
+        viewer: undefined,
+        scene: null,
         lastChainAction: 'observing',
         pendingMcpDelta: null,
+        pendingMcpPolicy: null,
         lastConsumedMcpSig: null,
         deliveryCount: 0,
         suppressedCount: 0,
@@ -262,6 +402,10 @@ export function createHmmActiveDispatcher({
     candidateText = null,
     candidateRef = null,
     candidateFeel = null,
+    viewer = undefined,
+    scene = undefined,
+    groupId = undefined,
+    peerId = undefined,
   } = {}) {
     const ts = Number.isFinite(Number(explicitNowMs)) ? Number(explicitNowMs) : nowMs();
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
@@ -272,11 +416,18 @@ export function createHmmActiveDispatcher({
     }, ts);
     win.lastObservedAt = ts;
 
+    const effective = deriveEffectiveViewer({ viewer, scene, groupId, peerId, sessionId: sid, win });
+    if (effective.enforced) {
+      win.viewerEnforced = true;
+      win.viewer = effective.viewer;
+      win.scene = scene || (effective.viewer && effective.viewer.scene) || win.scene;
+    }
+
     const effHost = normalizeHostId(host || win.host || 'native') || 'native';
     const effWorkspace = String(workspace ?? win.workspace ?? '').trim();
     const effProjectId = String(projectId ?? win.projectId ?? '').trim();
 
-    const pulse = tracker.observeTurn({
+    const rawPulse = tracker.observeTurn({
       sessionId: sid,
       text,
       metaDb,
@@ -286,36 +437,119 @@ export function createHmmActiveDispatcher({
       milestone: Boolean(milestone),
       host: effHost,
       workspace: effWorkspace || null,
+      ...(effective.enforced ? { viewer: effective.viewer } : {}),
     });
+
+    let pulse = rawPulse;
+    let activeChainPolicy = null;
+    if (effective.enforced) {
+      const nonOwner = !isPrivilegedViewer(effective.viewer);
+      const filterCandidateList = (list) => {
+        if (!Array.isArray(list)) return list;
+        return list
+          .filter((item) => allowed(resolveChainNodePolicy(metaDb, item), effective.viewer))
+          .map((item) => (nonOwner && item && item.snippet
+            ? { ...item, snippet: redactForViewer(item.snippet, effective.viewer) }
+            : item));
+      };
+
+      const filteredTop = filterCandidateList(rawPulse.topCandidates);
+      let nextActive = rawPulse.activeChain;
+      let nextPushed = rawPulse.pushed;
+      let isolated = false;
+
+      if (nextActive) {
+        activeChainPolicy = resolveChainNodePolicy(metaDb, nextActive);
+        if (!allowed(activeChainPolicy, effective.viewer)) {
+          isolated = true;
+          nextActive = null;
+          nextPushed = null;
+        } else {
+          const origTrace = Array.isArray(nextActive.reasoningTrace) ? nextActive.reasoningTrace : [];
+          const filteredTrace = origTrace.filter((step) => allowed(resolveChainNodePolicy(metaDb, step), effective.viewer));
+          nextActive = {
+            ...nextActive,
+            audience: activeChainPolicy.audience,
+            scene: activeChainPolicy.scene,
+            reasoningTrace: filteredTrace,
+            ...(nonOwner && nextActive.snippet ? { snippet: redactForViewer(nextActive.snippet, effective.viewer) } : {}),
+          };
+        }
+      }
+
+      if (nextPushed && !isolated) {
+        const pushPolicy = resolveChainNodePolicy(metaDb, nextPushed);
+        if (!allowed(pushPolicy, effective.viewer)) {
+          nextPushed = null;
+        } else if (nonOwner && nextPushed.snippet) {
+          nextPushed = { ...nextPushed, snippet: redactForViewer(nextPushed.snippet, effective.viewer) };
+        }
+      }
+
+      if (isolated) {
+        pulse = {
+          ...rawPulse,
+          activeChain: null,
+          pushed: null,
+          shouldDeliver: false,
+          chainAction: 'isolated',
+          isolated: true,
+          isolationReason: 'AUDIENCE_ISOLATED',
+          ...(filteredTop !== undefined ? { topCandidates: filteredTop } : {}),
+        };
+      } else {
+        pulse = {
+          ...rawPulse,
+          activeChain: nextActive,
+          pushed: nextPushed,
+          ...(filteredTop !== undefined ? { topCandidates: filteredTop } : {}),
+        };
+      }
+    }
 
     win.lastChainAction = pulse.chainAction;
 
     // 同步维护 Native / 通用稳定推理链文本槽位 + 无打扰 MCP 增量回执槽位
-    if (pulse.chainAction === 'loaded' || pulse.chainAction === 'updated') {
+    if (pulse.chainAction === 'isolated') {
+      win.loadedChainBlock = '';
+      win.loadedChainSig = null;
+      win.loadedChainPolicy = null;
+      win.pendingMcpDelta = null;
+      win.pendingMcpPolicy = null;
+      win.suppressedCount += 1;
+    } else if (pulse.chainAction === 'loaded' || pulse.chainAction === 'updated') {
       const nextSig = pulse.activeChain
         ? `${pulse.activeChain.chainId}:v${pulse.stageVersion}:${pulse.activeChain.primaryPtr}`
         : null;
+      const chainPolicy = activeChainPolicy || (pulse.activeChain ? resolveChainNodePolicy(metaDb, pulse.activeChain) : null);
       if (nextSig !== win.loadedChainSig) {
-        win.loadedChainBlock = renderActiveChainBlock(pulse.activeChain);
+        win.loadedChainBlock = renderActiveChainBlock(pulse.activeChain, effective.enforced ? effective.viewer : undefined);
         win.loadedChainSig = nextSig;
+        win.loadedChainPolicy = chainPolicy;
       }
       if (pulse.activeChain && nextSig && nextSig !== win.lastConsumedMcpSig) {
         win.pendingMcpDelta = buildCompactMcpDelta(pulse.chainAction, pulse.activeChain, pulse.stageVersion);
+        win.pendingMcpPolicy = chainPolicy;
       } else {
         win.pendingMcpDelta = null;
+        win.pendingMcpPolicy = null;
       }
     } else if (pulse.chainAction === 'held') {
       // 话题维持期间绝不改动 loadedChainBlock，亦不重复投递，且 MCP 增量回执严格返回 null！
       win.suppressedCount += 1;
       win.pendingMcpDelta = null;
+      win.pendingMcpPolicy = null;
     } else if (pulse.chainAction === 'unloaded') {
       win.loadedChainBlock = '';
       win.loadedChainSig = null;
+      win.loadedChainPolicy = null;
       win.lastDeliveredSig = null;
       win.pendingMcpDelta = null;
+      win.pendingMcpPolicy = null;
       win.lastConsumedMcpSig = null;
     } else {
       win.pendingMcpDelta = null;
+      win.pendingMcpPolicy = null;
     }
 
     let delivery = {
@@ -521,7 +755,7 @@ export function createHmmActiveDispatcher({
     // 候选《墨》自动提炼：窗口到达 updated（阶段性成果）或显式 extractCandidate 时产出结构化候选
     // 铁律：仅允许 fact / gain / loss，绝不自动生成已生效 promise，等待人工确认才写 SQLite！
     let extractedCandidate = null;
-    if (pulse.chainAction === 'updated' || wantExtractCandidate === true) {
+    if (!pulse.isolated && (pulse.chainAction === 'updated' || wantExtractCandidate === true)) {
       const extRes = extractCandidate({
         sessionId: sid,
         host: effHost,
@@ -532,6 +766,9 @@ export function createHmmActiveDispatcher({
         activeChain: pulse.activeChain,
         stageVersion: pulse.stageVersion,
         dedupeByStage: wantExtractCandidate !== true,
+        scene: scene || (effective.enforced && effective.viewer && effective.viewer.scene) || undefined,
+        groupId: groupId || (effective.enforced && effective.viewer && effective.viewer.groupId) || undefined,
+        peerId: peerId || (effective.enforced && effective.viewer && effective.viewer.peerId) || undefined,
         ts,
       });
       if (extRes && extRes.ok && extRes.candidate) {
@@ -560,6 +797,10 @@ export function createHmmActiveDispatcher({
     activeChain = null,
     stageVersion = null,
     dedupeByStage = false,
+    audience = undefined,
+    scene = undefined,
+    groupId = undefined,
+    peerId = undefined,
     ts = nowMs(),
   } = {}) {
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
@@ -574,11 +815,18 @@ export function createHmmActiveDispatcher({
 
     const win = windows.get(sid) || null;
     const chain = activeChain || (typeof tracker.getActiveChain === 'function' ? tracker.getActiveChain(sid) : null);
-    const bodyText = String(text || (chain && chain.snippet) || '').replace(/\s+/g, ' ').trim().slice(0, 320);
+    const bodyText = redactBeforePersist(String(text || (chain && chain.snippet) || '')).replace(/\s+/g, ' ').trim().slice(0, 320);
     if (!bodyText) {
       return { ok: false, code: 'EMPTY_CANDIDATE_TEXT', error: '候选《墨》正文不能为空' };
     }
 
+    const vis = inferAudienceFromContext({
+      audience,
+      scene: scene || (win && win.scene) || undefined,
+      groupId: groupId || (win && win.viewer && win.viewer.groupId) || undefined,
+      peerId: peerId || (win && win.viewer && win.viewer.peerId) || undefined,
+      source: sid,
+    });
     const finalType = CANDIDATE_MO_TYPES.includes(rawType) ? rawType : inferCandidateType(bodyText);
     const finalRef = normalizeCandidateRef(ref || (chain && chain.primaryPtr) || '', sid);
     const chainId = chain ? chain.chainId : null;
@@ -614,7 +862,9 @@ export function createHmmActiveDispatcher({
       type: finalType,
       text: bodyText,
       ref: finalRef,
-      feel: feel == null ? null : String(feel).trim().slice(0, 160) || null,
+      feel: feel == null ? null : redactBeforePersist(String(feel)).trim().slice(0, 160) || null,
+      audience: vis.audience,
+      scene: vis.scene,
       status: 'pending',
       chainId,
       stageVersion: ver,
@@ -629,20 +879,25 @@ export function createHmmActiveDispatcher({
     return { ok: true, deduplicated: false, candidate: { ...rec } };
   }
 
-  function listCandidates({ status = 'pending', sessionId = null, limit = 50 } = {}) {
+  function listCandidates({ status = 'pending', sessionId = null, limit = 50, viewer = undefined } = {}) {
     const wantStatus = String(status == null ? 'pending' : status).trim().toLowerCase();
     const wantSid = sessionId ? String(sessionId).trim() : null;
     const cap = Number.isFinite(Number(limit)) && Number(limit) > 0
       ? Math.max(1, Math.min(200, Math.floor(Number(limit))))
       : 50;
+    const hasViewer = viewer !== undefined;
+    const nonOwner = hasViewer && !isPrivilegedViewer(viewer);
 
     let pendingCount = 0;
     const matched = [];
     for (const c of candidates.values()) {
+      if (hasViewer && !allowed(c, viewer)) continue;
       if (c.status === 'pending') pendingCount += 1;
       if (wantStatus !== 'all' && c.status !== wantStatus) continue;
       if (wantSid && c.sessionId !== wantSid) continue;
-      matched.push({ ...c });
+      matched.push(nonOwner
+        ? { ...c, text: redactForViewer(c.text, viewer), feel: c.feel ? redactForViewer(c.feel, viewer) : null }
+        : { ...c });
     }
     matched.reverse();
     return {
@@ -824,39 +1079,57 @@ export function createHmmActiveDispatcher({
    *   - held / observing / unloaded 状态下严格返回 null（0 字节不占上下文）！
    */
   function consumePendingMcpDelta(sessionIdOrOpts) {
-    const rawSid = (sessionIdOrOpts && typeof sessionIdOrOpts === 'object')
-      ? sessionIdOrOpts.sessionId
-      : sessionIdOrOpts;
+    const isObj = Boolean(sessionIdOrOpts && typeof sessionIdOrOpts === 'object');
+    const rawSid = isObj ? sessionIdOrOpts.sessionId : sessionIdOrOpts;
+    const explicitViewer = isObj && Object.prototype.hasOwnProperty.call(sessionIdOrOpts, 'viewer')
+      ? sessionIdOrOpts.viewer
+      : undefined;
     const sid = String(rawSid == null ? '' : rawSid).trim() || 'default';
     const win = windows.get(sid) || null;
     const trackerState = typeof tracker.getSessionState === 'function' ? tracker.getSessionState(sid) : null;
-    const effectiveState = (trackerState && trackerState.exists && trackerState.windowState)
-      ? trackerState.windowState
-      : (win ? win.lastChainAction : 'observing');
+    const effectiveState = (win && win.lastChainAction === 'isolated')
+      ? 'isolated'
+      : ((trackerState && trackerState.exists && trackerState.windowState)
+        ? trackerState.windowState
+        : (win ? win.lastChainAction : 'observing'));
 
-    // 硬守卫：held / observing / unloaded 一律严格返回 null，0 字节不打扰上下文
+    // 硬守卫：held / observing / unloaded / isolated 一律严格返回 null，0 字节不打扰上下文
     if (effectiveState !== 'loaded' && effectiveState !== 'updated') {
       if (win) win.pendingMcpDelta = null;
       return null;
     }
 
+    const viewer = explicitViewer !== undefined ? explicitViewer : (win && win.viewerEnforced ? win.viewer : undefined);
+    const hasViewer = viewer !== undefined;
+    const nonOwner = hasViewer && !isPrivilegedViewer(viewer);
+
     if (win && win.pendingMcpDelta && win.pendingMcpDelta.sig !== win.lastConsumedMcpSig) {
+      if (hasViewer && !allowed(win.pendingMcpPolicy || resolveChainNodePolicy(null, win.pendingMcpDelta.payload), viewer)) {
+        return null;
+      }
       const delta = win.pendingMcpDelta;
       win.lastConsumedMcpSig = delta.sig;
       win.pendingMcpDelta = null;
-      return { ...delta.payload };
+      const payload = { ...delta.payload };
+      if (nonOwner && payload.snippet) payload.snippet = redactForViewer(payload.snippet, viewer);
+      return payload;
     }
 
     // 兜底：若调用方绕过 observeAndDeliver 直接调用了 tracker.observeTurn 进入 loaded/updated
     const activeChain = trackerState && trackerState.activeChain;
     if (activeChain) {
+      if (hasViewer && !allowed(resolveChainNodePolicy(null, activeChain), viewer)) {
+        return null;
+      }
       const built = buildCompactMcpDelta(effectiveState, activeChain, trackerState.stageVersion);
       if (built) {
         const targetWin = win || ensureWindow(sid, {}, nowMs());
         if (built.sig !== targetWin.lastConsumedMcpSig) {
           targetWin.lastConsumedMcpSig = built.sig;
           targetWin.pendingMcpDelta = null;
-          return { ...built.payload };
+          const payload = { ...built.payload };
+          if (nonOwner && payload.snippet) payload.snippet = redactForViewer(payload.snippet, viewer);
+          return payload;
         }
       }
     }
@@ -866,13 +1139,23 @@ export function createHmmActiveDispatcher({
 
   /**
    * 供 Native AgentLoop 读取的逐字节稳定推理链块（话题维持期间 0 变化，卸载后返回空串）。
+   * 可选传入 viewer：未授权受众返回空串，非 owner 视角自动脱敏。
    */
-  function getLoadedChainBlock(sessionId) {
+  function getLoadedChainBlock(sessionId, viewer = undefined) {
     const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
     const win = windows.get(sid);
-    if (win) return win.loadedChainBlock || '';
+    const effectiveViewer = viewer !== undefined ? viewer : (win && win.viewerEnforced ? win.viewer : undefined);
+    if (win) {
+      if (!win.loadedChainBlock) return '';
+      if (effectiveViewer !== undefined) {
+        const pol = win.loadedChainPolicy || { audience: DEFAULT_AUDIENCE, scene: DEFAULT_SCENE };
+        if (!allowed(pol, effectiveViewer)) return '';
+        if (!isPrivilegedViewer(effectiveViewer)) return redactForViewer(win.loadedChainBlock, effectiveViewer);
+      }
+      return win.loadedChainBlock || '';
+    }
     const active = typeof tracker.getActiveChain === 'function' ? tracker.getActiveChain(sid) : null;
-    return active ? renderActiveChainBlock(active) : '';
+    return active ? renderActiveChainBlock(active, effectiveViewer) : '';
   }
 
   function getWindowState(sessionId, ts = nowMs()) {

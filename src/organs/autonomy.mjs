@@ -30,6 +30,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { resolveTarget, TARGET_SOURCE } from './lead-target.mjs';
 
 /** 阶段 */
@@ -556,4 +557,420 @@ export class Autonomy {
     if (!this.config.enabled) return { ok: false, reason: '总开关关闭，手动也不许绕过' };
     return { ok: true, reason: '手动触发', phase: PHASE.AUTONOMOUS };
   }
+
+  /** 按需获取与本自主器官同目录的持久化意图队列（purpose-queue.json）。 */
+  getPurposeQueue(opts = {}) {
+    if (!this._purposeQueue) {
+      const dir = this.stateFile ? path.dirname(this.stateFile) : null;
+      this._purposeQueue = new PurposeQueue({ dataDir: dir, ...opts });
+    }
+    return this._purposeQueue;
+  }
+}
+
+// ============================================================================
+// Persistent Purpose Queue (crash-safe atomic JSON queue for multi-step intents)
+// ============================================================================
+
+export const PURPOSE_STATUSES = Object.freeze([
+  'pending',
+  'claimed',
+  'deferred',
+  'completed',
+  'expired',
+  'cancelled',
+]);
+
+const DEFAULT_PURPOSE_FILENAME = 'purpose-queue.json';
+const DEFAULT_PURPOSE_LEASE_MS = 5 * 60 * 1000;
+const DEFAULT_PURPOSE_MAX_ITEMS = 500;
+
+function writeJsonFileAtomicSync(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const content = JSON.stringify(data, null, 2) + '\n';
+  const tmpPath = filePath + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, 'wx');
+    fs.writeFileSync(fd, content, 'utf8');
+    try { fs.fsyncSync(fd); } catch {}
+    fs.closeSync(fd);
+    fd = null;
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (renameErr) {
+      // Windows antivirus / transient handle fallback: overwrite cleanly then remove tmp
+      fs.writeFileSync(filePath, content, 'utf8');
+      try { fs.unlinkSync(tmpPath); } catch {}
+      if (!fs.existsSync(filePath)) throw renameErr;
+    }
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function normalizePurposeSteps(steps) {
+  if (!Array.isArray(steps)) return [];
+  return steps.map((s, idx) => {
+    if (typeof s === 'string') {
+      return { id: 'step_' + (idx + 1), text: s.trim(), done: false, completedAt: null };
+    }
+    const obj = s && typeof s === 'object' ? s : {};
+    return {
+      id: String(obj.id || ('step_' + (idx + 1))),
+      text: String(obj.text || obj.title || '').trim(),
+      done: obj.done === true,
+      completedAt: obj.completedAt ?? null,
+    };
+  }).filter((s) => s.text.length > 0);
+}
+
+function clonePurposeItem(item) {
+  if (!item) return null;
+  return {
+    ...item,
+    steps: Array.isArray(item.steps) ? item.steps.map((s) => ({ ...s })) : [],
+    payload: item.payload && typeof item.payload === 'object' ? JSON.parse(JSON.stringify(item.payload)) : item.payload,
+  };
+}
+
+function comparePurposeOrder(a, b) {
+  if (b.priority !== a.priority) return b.priority - a.priority;
+  if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+  return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+}
+
+/**
+ * Crash-safe persistent queue for multi-step autonomous intents (`purpose-queue.json`).
+ * Supports priority ordering, `notBefore` scheduling, `expiresAt` expiration,
+ * claim leases (auto-reclaimed after crash), multi-step completion, and defer/list APIs.
+ */
+export class PurposeQueue {
+  constructor(opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (o.filePath) {
+      this.filePath = path.resolve(String(o.filePath));
+    } else if (o.dataDir) {
+      this.filePath = path.join(path.resolve(String(o.dataDir)), String(o.filename || DEFAULT_PURPOSE_FILENAME));
+    } else {
+      throw new TypeError('PurposeQueue requires dataDir or filePath');
+    }
+    this._now = typeof o.now === 'function' ? o.now : () => Date.now();
+    this._maxItems = Number.isFinite(Number(o.maxItems)) ? Math.max(10, Math.floor(Number(o.maxItems))) : DEFAULT_PURPOSE_MAX_ITEMS;
+    this._items = [];
+    this.reload();
+  }
+
+  #nowMs(override) {
+    return Number.isFinite(Number(override)) ? Math.floor(Number(override)) : this._now();
+  }
+
+  #save() {
+    if (this._items.length > this._maxItems) {
+      // Prune oldest terminal items first to keep disk file bounded without losing active intents.
+      const active = this._items.filter((x) => x.status === 'pending' || x.status === 'claimed' || x.status === 'deferred');
+      const terminal = this._items
+        .filter((x) => x.status === 'completed' || x.status === 'expired' || x.status === 'cancelled')
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      const room = Math.max(0, this._maxItems - active.length);
+      this._items = [...active, ...terminal.slice(0, room)];
+    }
+    writeJsonFileAtomicSync(this.filePath, {
+      schema: 'agent-soul/purpose-queue/v1',
+      updatedAt: new Date(this.#nowMs()).toISOString(),
+      items: this._items,
+    });
+  }
+
+  /** Reload queue state from disk (crash recovery / cross-restart verification). */
+  reload() {
+    if (!fs.existsSync(this.filePath)) {
+      this._items = [];
+      return this.list({ includeTerminal: true });
+    }
+    const raw = fs.readFileSync(this.filePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
+      throw new Error('PurposeQueue file is malformed: missing items array');
+    }
+    this._items = parsed.items.filter((x) => x && typeof x === 'object' && typeof x.id === 'string').map(clonePurposeItem);
+    return this.list({ includeTerminal: true });
+  }
+
+  #reconcileTimeState(t) {
+    let dirty = false;
+    for (const item of this._items) {
+      if (item.status === 'completed' || item.status === 'cancelled' || item.status === 'expired') continue;
+      if (Number.isFinite(item.expiresAt) && t >= item.expiresAt) {
+        item.status = 'expired';
+        item.claimedBy = null;
+        item.leaseUntil = null;
+        item.updatedAt = t;
+        dirty = true;
+        continue;
+      }
+      if (item.status === 'claimed' && Number.isFinite(item.leaseUntil) && t >= item.leaseUntil) {
+        item.status = 'pending';
+        item.claimedBy = null;
+        item.claimedAt = null;
+        item.leaseUntil = null;
+        item.updatedAt = t;
+        dirty = true;
+      }
+    }
+    if (dirty) this.#save();
+    return dirty;
+  }
+
+  /** Pure in-memory time-state projection (read-only: never mutates state or writes disk). */
+  #projectItem(item, t) {
+    const copy = clonePurposeItem(item);
+    if (!copy) return null;
+    if (copy.status === 'completed' || copy.status === 'cancelled' || copy.status === 'expired') {
+      return copy;
+    }
+    if (Number.isFinite(copy.expiresAt) && t >= copy.expiresAt) {
+      copy.status = 'expired';
+      copy.claimedBy = null;
+      copy.leaseUntil = null;
+      return copy;
+    }
+    if (copy.status === 'claimed' && Number.isFinite(copy.leaseUntil) && t >= copy.leaseUntil) {
+      copy.status = 'pending';
+      copy.claimedBy = null;
+      copy.claimedAt = null;
+      copy.leaseUntil = null;
+      return copy;
+    }
+    return copy;
+  }
+
+  /** Enqueue a new autonomous intent and persist atomically to disk. */
+  enqueue(spec = {}) {
+    const s = spec && typeof spec === 'object' ? spec : {};
+    const title = String(s.title || s.goal || '').trim();
+    if (!title) throw new TypeError('PurposeQueue.enqueue requires a non-empty title');
+    const t = this.#nowMs(s.now);
+    this.#reconcileTimeState(t);
+
+    const dedupeKey = s.dedupeKey != null && String(s.dedupeKey).trim() !== '' ? String(s.dedupeKey).trim() : null;
+    if (dedupeKey) {
+      const existing = this._items.find(
+        (x) => x.dedupeKey === dedupeKey && (x.status === 'pending' || x.status === 'claimed' || x.status === 'deferred'),
+      );
+      if (existing) return clonePurposeItem(existing);
+    }
+
+    const id = s.id ? String(s.id).trim() : ('purp_' + t + '_' + crypto.randomBytes(4).toString('hex'));
+    if (this._items.some((x) => x.id === id)) {
+      throw new Error('PurposeQueue item id already exists: ' + id);
+    }
+
+    const priority = Number.isFinite(Number(s.priority))
+      ? Math.max(0, Math.min(1000, Math.floor(Number(s.priority))))
+      : 50;
+    const notBefore = Number.isFinite(Number(s.notBefore)) ? Math.floor(Number(s.notBefore)) : null;
+    const expiresAt = Number.isFinite(Number(s.expiresAt)) ? Math.floor(Number(s.expiresAt)) : null;
+    const maxAttempts = Number.isFinite(Number(s.maxAttempts)) ? Math.max(1, Math.floor(Number(s.maxAttempts))) : 5;
+    const steps = normalizePurposeSteps(s.steps);
+
+    const item = {
+      id,
+      title: title.slice(0, 300),
+      kind: String(s.kind || 'task').trim().slice(0, 64) || 'task',
+      dedupeKey,
+      priority,
+      status: (expiresAt !== null && t >= expiresAt) ? 'expired' : 'pending',
+      steps,
+      currentStep: 0,
+      payload: s.payload === undefined ? null : JSON.parse(JSON.stringify(s.payload)),
+      notBefore,
+      expiresAt,
+      attempts: 0,
+      maxAttempts,
+      claimedBy: null,
+      claimedAt: null,
+      leaseUntil: null,
+      createdAt: t,
+      updatedAt: t,
+      completedAt: null,
+      result: null,
+      lastError: null,
+    };
+
+    this._items.push(item);
+    this.#save();
+    return clonePurposeItem(item);
+  }
+
+  /** Claim the highest-priority ready intent respecting `notBefore` and `expiresAt`. */
+  claim(opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const t = this.#nowMs(o.now);
+    const workerId = String(o.workerId || 'autonomy').trim() || 'autonomy';
+    const leaseMs = Number.isFinite(Number(o.leaseMs)) ? Math.max(1000, Math.floor(Number(o.leaseMs))) : DEFAULT_PURPOSE_LEASE_MS;
+    const kindFilter = o.kind != null ? String(o.kind).trim() : null;
+
+    this.#reconcileTimeState(t);
+
+    const eligible = this._items.filter((item) => {
+      if (item.status !== 'pending' && item.status !== 'deferred') return false;
+      if (kindFilter && item.kind !== kindFilter) return false;
+      if (Number.isFinite(item.notBefore) && t < item.notBefore) return false;
+      if (Number.isFinite(item.expiresAt) && t >= item.expiresAt) return false;
+      if (item.attempts >= item.maxAttempts) return false;
+      return true;
+    }).sort(comparePurposeOrder);
+
+    if (eligible.length === 0) return null;
+
+    const chosen = eligible[0];
+    chosen.status = 'claimed';
+    chosen.claimedBy = workerId;
+    chosen.claimedAt = t;
+    chosen.leaseUntil = t + leaseMs;
+    chosen.attempts += 1;
+    chosen.updatedAt = t;
+    this.#save();
+    return clonePurposeItem(chosen);
+  }
+
+  /** Complete an intent (or advance a single step when `opts.advanceStep: true` on multi-step items). */
+  complete(id, result = null, opts = {}) {
+    const key = String(id || '').trim();
+    const item = this._items.find((x) => x.id === key);
+    if (!item) return null;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const t = this.#nowMs(o.now);
+
+    if (o.advanceStep === true && Array.isArray(item.steps) && item.steps.length > 0) {
+      const idx = Number.isFinite(Number(o.stepIndex)) ? Math.floor(Number(o.stepIndex)) : item.currentStep;
+      if (idx >= 0 && idx < item.steps.length) {
+        item.steps[idx].done = true;
+        item.steps[idx].completedAt = t;
+      }
+      const nextUndone = item.steps.findIndex((s) => !s.done);
+      if (nextUndone >= 0) {
+        item.currentStep = nextUndone;
+        item.attempts = 0; // Reset per-step attempt budget so >maxAttempts multi-step tasks never stall
+        item.status = Number.isFinite(Number(o.nextNotBefore)) ? 'deferred' : 'pending';
+        if (Number.isFinite(Number(o.nextNotBefore))) item.notBefore = Math.floor(Number(o.nextNotBefore));
+        item.claimedBy = null;
+        item.claimedAt = null;
+        item.leaseUntil = null;
+        item.result = result === undefined ? item.result : result;
+        item.updatedAt = t;
+        this.#save();
+        return clonePurposeItem(item);
+      }
+      item.currentStep = item.steps.length;
+    } else if (Array.isArray(item.steps) && item.steps.length > 0) {
+      for (const s of item.steps) {
+        if (!s.done) {
+          s.done = true;
+          s.completedAt = t;
+        }
+      }
+      item.currentStep = item.steps.length;
+    }
+
+    item.status = 'completed';
+    item.completedAt = t;
+    item.claimedBy = null;
+    item.leaseUntil = null;
+    item.result = result === undefined ? null : result;
+    item.lastError = null;
+    item.updatedAt = t;
+    this.#save();
+    return clonePurposeItem(item);
+  }
+
+  /** Defer an intent to a later `notBefore` (or `now + delayMs`) and persist atomically. */
+  defer(id, opts = {}) {
+    const key = String(id || '').trim();
+    const item = this._items.find((x) => x.id === key);
+    if (!item) return null;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const t = this.#nowMs(o.now);
+    const delayMs = Number.isFinite(Number(o.delayMs)) ? Math.max(0, Math.floor(Number(o.delayMs))) : 60_000;
+    const nextNotBefore = Number.isFinite(Number(o.notBefore)) ? Math.floor(Number(o.notBefore)) : (t + delayMs);
+
+    item.status = (Number.isFinite(item.expiresAt) && t >= item.expiresAt) ? 'expired' : 'deferred';
+    item.notBefore = nextNotBefore;
+    if (Number.isFinite(Number(o.priority))) {
+      item.priority = Math.max(0, Math.min(1000, Math.floor(Number(o.priority))));
+    }
+    item.claimedBy = null;
+    item.claimedAt = null;
+    item.leaseUntil = null;
+    if (o.reason != null) item.lastError = String(o.reason).slice(0, 300);
+    item.updatedAt = t;
+    this.#save();
+    return clonePurposeItem(item);
+  }
+
+  /** Cancel an intent and persist atomically. */
+  cancel(id, reason = null, opts = {}) {
+    const key = String(id || '').trim();
+    const item = this._items.find((x) => x.id === key);
+    if (!item) return null;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const t = this.#nowMs(o.now);
+    item.status = 'cancelled';
+    item.claimedBy = null;
+    item.leaseUntil = null;
+    if (reason != null) item.lastError = String(reason).slice(0, 300);
+    item.updatedAt = t;
+    this.#save();
+    return clonePurposeItem(item);
+  }
+
+  /** Get a single item by id. */
+  get(id) {
+    const key = String(id || '').trim();
+    const item = this._items.find((x) => x.id === key);
+    return clonePurposeItem(item);
+  }
+
+  /** List intents sorted by priority DESC, createdAt ASC (pure read-only projection, zero disk writes). */
+  list(opts = {}) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const t = this.#nowMs(o.now);
+
+    const statusFilter = o.status != null ? (Array.isArray(o.status) ? new Set(o.status.map(String)) : new Set([String(o.status)])) : null;
+    const kindFilter = o.kind != null ? String(o.kind).trim() : null;
+    const includeTerminal = o.includeTerminal === true || o.includeExpired === true || statusFilter !== null;
+
+    return this._items
+      .map((item) => this.#projectItem(item, t))
+      .filter((item) => {
+        if (statusFilter && !statusFilter.has(item.status)) return false;
+        if (!includeTerminal && (item.status === 'completed' || item.status === 'expired' || item.status === 'cancelled')) {
+          return false;
+        }
+        if (kindFilter && item.kind !== kindFilter) return false;
+        return true;
+      })
+      .sort(comparePurposeOrder);
+  }
+
+  /** Return per-status summary counts (pure read-only projection, zero disk writes). */
+  stats(now) {
+    const t = this.#nowMs(now);
+    const counts = { total: this._items.length, pending: 0, claimed: 0, deferred: 0, completed: 0, expired: 0, cancelled: 0 };
+    for (const rawItem of this._items) {
+      const item = this.#projectItem(rawItem, t);
+      if (item.status in counts) counts[item.status] += 1;
+    }
+    return counts;
+  }
+}
+
+export function createPurposeQueue(opts = {}) {
+  return new PurposeQueue(opts);
 }

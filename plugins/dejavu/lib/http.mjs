@@ -3,9 +3,9 @@
  *
  * 安全策略（即使运行在未改核心的原生 AgentSoul 2.0.0 上也完整闭环）：
  *   1. 所有路由严格限定本机回环（127.0.0.1 / ::1）。
- *   2. 7 条写路由（cards/upsert|archive|rollback、seeds/delete、tick、continuity/arm|disarm）
- *      在插件层二次校验 <dataDir>/token.txt，防止 /api/dejavu/* 兼容别名被无鉴权写入。
- *   3. /recall 与 /continuity/consume 仅本机回环放行，供 DSH / Antigravity 薄壳低延迟调用。
+ *   2. 8 条写路由（cards/upsert|archive|rollback、seeds/delete、tick、continuity/arm|disarm|consume）
+ *      在插件层二次校验 <dataDir>/token.txt，防止 /api/dejavu/* 兼容别名被无鉴权写入或消费状态。
+ *   3. /recall 仅本机回环放行，供 DSH / Antigravity 薄壳低延迟只读召回。
  *   4. GET /api/p/dejavu/ui 与 GET /dejavu 返回内置 Web 管理面板，并在本机回环下同源注入 window.__SOUL_TOKEN。
  */
 
@@ -35,6 +35,7 @@ export const WRITE_SUBPATHS = new Set([
   '/tick',
   '/continuity/arm',
   '/continuity/disarm',
+  '/continuity/consume',
 ]);
 
 function sendJson(res, status, obj) {

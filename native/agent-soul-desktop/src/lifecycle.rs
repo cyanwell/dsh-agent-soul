@@ -1,5 +1,6 @@
 use crate::config::{load_embedded_app_icon, resolve_code_dir, LaunchConfig};
 use crate::theme::ThemeId;
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -472,28 +473,35 @@ impl GlobalHotkeyService {
                 });
 
             match spawn_res {
-                Ok(handle) => {
-                    let (registered, thread_id) = ready_rx
-                        .recv_timeout(Duration::from_millis(800))
-                        .unwrap_or((false, 0));
-                    if !registered {
-                        let _ = handle.join();
-                        return Self {
-                            triggered,
-                            repaint_ctx,
-                            registered: false,
-                            thread_id: 0,
-                            worker: None,
-                        };
-                    }
-                    Self {
+                Ok(handle) => match ready_rx.recv_timeout(Duration::from_millis(800)) {
+                    Ok((true, thread_id)) => Self {
                         triggered,
                         repaint_ctx,
                         registered: true,
                         thread_id,
                         worker: Some(handle),
+                    },
+                    Ok((false, _)) => {
+                        let _ = handle.join();
+                        Self {
+                            triggered,
+                            repaint_ctx,
+                            registered: false,
+                            thread_id: 0,
+                            worker: None,
+                        }
                     }
-                }
+                    Err(_) => {
+                        // 超时不阻塞主线程 join，避免启动卡死
+                        Self {
+                            triggered,
+                            repaint_ctx,
+                            registered: false,
+                            thread_id: 0,
+                            worker: None,
+                        }
+                    }
+                },
                 Err(_) => Self::disabled(),
             }
         }
@@ -548,8 +556,121 @@ const WM_TRAY_CALLBACK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_AP
 const TRAY_ICON_UID: u32 = 1;
 const TRAY_TOOLTIP_TEXT: &str = "AgentSoul v4 · Alt+Space 灵犀唤起";
 
+/// 原生系统托盘菜单动作（仅通过线程安全队列传递到主线程 `update()` 执行，绝不在 WndProc 中变更 egui 状态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    FocusMainWindow,
+    ToggleFloatingCompanion,
+    CycleTheme,
+    ExitApp,
+}
+
+pub const IDM_TRAY_FOCUS: u32 = 1001;
+pub const IDM_TRAY_FLOATING: u32 = 1002;
+pub const IDM_TRAY_THEME: u32 = 1003;
+pub const IDM_TRAY_EXIT: u32 = 1004;
+
+pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
+    (IDM_TRAY_FOCUS, "显示 / 聚焦主窗口", TrayAction::FocusMainWindow),
+    (
+        IDM_TRAY_FLOATING,
+        "唤出 / 收起透明悬浮桌宠",
+        TrayAction::ToggleFloatingCompanion,
+    ),
+    (IDM_TRAY_THEME, "切换视觉主题", TrayAction::CycleTheme),
+    (IDM_TRAY_EXIT, "退出 AgentSoul", TrayAction::ExitApp),
+];
+
+pub fn tray_command_id_to_action(cmd_id: u32) -> Option<TrayAction> {
+    TRAY_MENU_ITEMS
+        .iter()
+        .find(|(id, _, _)| *id == cmd_id)
+        .map(|(_, _, action)| *action)
+}
+
+fn encode_utf16_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 static TRAY_ACTIVATE_FLAG: AtomicBool = AtomicBool::new(false);
 static TRAY_REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+static TRAY_ACTION_QUEUE: OnceLock<Mutex<VecDeque<TrayAction>>> = OnceLock::new();
+
+fn enqueue_tray_action(action: TrayAction) {
+    let lock = TRAY_ACTION_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+    if let Ok(mut queue) = lock.lock() {
+        queue.push_back(action);
+    }
+    if action == TrayAction::FocusMainWindow {
+        TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
+        let _ = focus_current_process_native_window();
+    }
+    if let Some(ctx_lock) = TRAY_REPAINT_CTX.get() {
+        if let Ok(guard) = ctx_lock.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+/// 弹出原生 Win32 托盘右键菜单，RAII 守卫确保 `DestroyMenu` 100% 释放句柄零泄漏。
+#[cfg(windows)]
+unsafe fn show_tray_context_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+        TrackPopupMenu, HMENU, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_NULL,
+    };
+
+    struct PopupMenuGuard(HMENU);
+    impl Drop for PopupMenuGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyMenu(self.0);
+                }
+            }
+        }
+    }
+
+    let hmenu = CreatePopupMenu();
+    if hmenu.is_null() {
+        return;
+    }
+    let _menu_guard = PopupMenuGuard(hmenu);
+
+    for (idx, &(cmd_id, label, _)) in TRAY_MENU_ITEMS.iter().enumerate() {
+        if idx + 1 == TRAY_MENU_ITEMS.len() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+        }
+        let wide = encode_utf16_nul(label);
+        let _ = AppendMenuW(hmenu, MF_STRING, cmd_id as usize, wide.as_ptr());
+    }
+
+    let mut pt = POINT { x: 0, y: 0 };
+    let _ = GetCursorPos(&mut pt);
+    // MSDN 规范：TrackPopupMenu 前置顶宿主隐藏窗口，结束后投递 WM_NULL，确保点外部立刻关闭菜单
+    let _ = SetForegroundWindow(hwnd);
+    let selected = TrackPopupMenu(
+        hmenu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        ptr::null(),
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+
+    if selected > 0 {
+        if let Some(action) = tray_command_id_to_action(selected as u32) {
+            enqueue_tray_action(action);
+        }
+    }
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn tray_host_wnd_proc(
@@ -559,22 +680,16 @@ unsafe extern "system" fn tray_host_wnd_proc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_RBUTTONUP,
+        DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
     };
     match msg {
         WM_TRAY_CALLBACK => {
             let ev = (lparam as u32) & 0xFFFF;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK || ev == WM_RBUTTONUP {
-                TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
-                let _ = focus_current_process_native_window();
-                if let Some(lock) = TRAY_REPAINT_CTX.get() {
-                    if let Ok(guard) = lock.lock() {
-                        if let Some(ctx) = guard.as_ref() {
-                            ctx.request_repaint();
-                        }
-                    }
-                }
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                enqueue_tray_action(TrayAction::FocusMainWindow);
+            } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                show_tray_context_menu(hwnd);
             }
             0
         }
@@ -678,8 +793,8 @@ impl SystemTrayIcon {
                 NOTIFYICONDATAW,
             };
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW, RegisterClassW,
-                TranslateMessage, MSG, WNDCLASSW,
+                CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, GetMessageW,
+                RegisterClassW, TranslateMessage, MSG, WNDCLASSW,
             };
 
             let (ready_tx, ready_rx) = mpsc::channel::<(bool, usize)>();
@@ -746,6 +861,7 @@ impl SystemTrayIcon {
                     let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
                     let _ = ready_tx.send((added, hwnd as usize));
                     if !added {
+                        let _ = DestroyWindow(hwnd);
                         if owns_icon && !hicon.is_null() {
                             let _ = DestroyIcon(hicon);
                         }
@@ -765,20 +881,21 @@ impl SystemTrayIcon {
                 });
 
             match spawn_res {
-                Ok(handle) => {
-                    let (active, hwnd_raw) = ready_rx
-                        .recv_timeout(Duration::from_millis(1200))
-                        .unwrap_or((false, 0));
-                    if !active || hwnd_raw == 0 {
-                        let _ = handle.join();
-                        return Self::disabled();
-                    }
-                    Self {
+                Ok(handle) => match ready_rx.recv_timeout(Duration::from_millis(1200)) {
+                    Ok((true, hwnd_raw)) if hwnd_raw != 0 => Self {
                         active: true,
                         hwnd_raw,
                         worker: Some(handle),
+                    },
+                    Ok(_) => {
+                        let _ = handle.join();
+                        Self::disabled()
                     }
-                }
+                    Err(_) => {
+                        // 超时或信道断连时绝不在主线程无限阻塞 join
+                        Self::disabled()
+                    }
+                },
                 Err(_) => Self::disabled(),
             }
         }
@@ -795,8 +912,26 @@ impl SystemTrayIcon {
         }
     }
 
+    #[allow(dead_code)]
     pub fn take_activate_requested(&self) -> bool {
         TRAY_ACTIVATE_FLAG.swap(false, Ordering::SeqCst)
+    }
+
+    /// 排空全部待主线程处理的系统托盘点击/右键菜单动作。
+    pub fn drain_actions(&self) -> Vec<TrayAction> {
+        let mut out = Vec::new();
+        let lock = TRAY_ACTION_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+        if let Ok(mut queue) = lock.lock() {
+            while let Some(act) = queue.pop_front() {
+                out.push(act);
+            }
+        }
+        if TRAY_ACTIVATE_FLAG.swap(false, Ordering::SeqCst)
+            && !out.contains(&TrayAction::FocusMainWindow)
+        {
+            out.push(TrayAction::FocusMainWindow);
+        }
+        out
     }
 
     #[allow(dead_code)]
@@ -810,9 +945,13 @@ impl Drop for SystemTrayIcon {
         #[cfg(windows)]
         {
             use windows_sys::Win32::Foundation::HWND;
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                PostMessageW, WM_CANCELMODE, WM_CLOSE,
+            };
             if self.active && self.hwnd_raw != 0 {
                 unsafe {
+                    // 先发 WM_CANCELMODE 收起可能正在 TrackPopupMenu 模态阻塞的右键菜单，再发 WM_CLOSE
+                    let _ = PostMessageW(self.hwnd_raw as HWND, WM_CANCELMODE, 0, 0);
                     let _ = PostMessageW(self.hwnd_raw as HWND, WM_CLOSE, 0, 0);
                 }
             }
@@ -1472,15 +1611,38 @@ mod tests {
         // 1. 缺失文件优雅回退 YanqingObsidian
         assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::YanqingObsidian);
 
-        // 2. 保存 DeepSeekWhale 并读回验证
-        assert!(save_desktop_theme_pref(&tmp_dir, ThemeId::DeepSeekWhale).is_ok());
-        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::DeepSeekWhale);
-
-        // 3. 切回 YanqingObsidian 并验证
-        assert!(save_desktop_theme_pref(&tmp_dir, ThemeId::YanqingObsidian).is_ok());
-        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::YanqingObsidian);
+        // 2. 保存全部 4 主题并逐一读回验证
+        for theme in ThemeId::ALL {
+            assert!(save_desktop_theme_pref(&tmp_dir, theme).is_ok());
+            assert_eq!(load_desktop_theme_pref(&tmp_dir), theme);
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 3. 验证托盘右键菜单 4 项命令 ID 映射、UTF-16 NUL 结尾与零豆腐块
+        assert_eq!(TRAY_MENU_ITEMS.len(), 4);
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_FOCUS),
+            Some(TrayAction::FocusMainWindow)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_FLOATING),
+            Some(TrayAction::ToggleFloatingCompanion)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_THEME),
+            Some(TrayAction::CycleTheme)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_EXIT),
+            Some(TrayAction::ExitApp)
+        );
+        assert_eq!(tray_command_id_to_action(9999), None);
+        for &(_, label, _) in TRAY_MENU_ITEMS {
+            let wide = encode_utf16_nul(label);
+            assert_eq!(wide.last(), Some(&0u16));
+            assert!(crate::ui_kit::check_text_no_tofu_symbols(label));
+        }
 
         // 4. --self-check 模式安全跳过托盘与全局热键
         let hk = GlobalHotkeyService::start(true);
@@ -1490,6 +1652,7 @@ mod tests {
 
         let tray = SystemTrayIcon::start(true);
         assert!(!tray.is_active());
+        assert!(tray.drain_actions().is_empty());
         drop(tray);
     }
 }

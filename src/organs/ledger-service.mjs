@@ -21,6 +21,18 @@ import { openMetaStore, parsePtr } from '../db/index.mjs';
 import { withMetaWriteLock } from '../db/meta-lock.mjs';
 import { inspectLedgerMigration, isJsonlRetired, readRetiredReceipt, retiredReceiptPathFor } from '../db/ledger-migration.mjs';
 import { TYPES, LABEL, normId, localIso } from './ledger.mjs';
+import {
+  allowed,
+  isPrivilegedViewer,
+  isValidAudience,
+  isValidScene,
+  redactBeforePersist,
+  redactForViewer,
+  inferAudienceFromContext,
+  inferAudienceFromStorageRow,
+  DEFAULT_AUDIENCE,
+  DEFAULT_SCENE,
+} from '../security/audience-policy.mjs';
 
 export { TYPES, LABEL, normId };
 
@@ -173,6 +185,8 @@ function mapRow(r) {
   const legacyLine = legacyLineRaw == null ? null : Number(legacyLineRaw);
   const importBatchId = batchRaw == null ? null : Number(batchRaw);
   const byUserVal = r.by_user !== undefined ? Boolean(r.by_user) : Boolean(r.byUser);
+  const audience = r.audience != null && String(r.audience).trim() !== '' ? String(r.audience) : DEFAULT_AUDIENCE;
+  const scene = r.scene != null && String(r.scene).trim() !== '' ? String(r.scene) : DEFAULT_SCENE;
   return {
     rowId,
     t: r.t,
@@ -187,6 +201,19 @@ function mapRow(r) {
     legacyLine,
     importBatchId,
     imported: importBatchId !== null || legacyLine !== null,
+    audience,
+    scene,
+  };
+}
+
+function redactRowForNonOwner(row, viewer) {
+  if (!row) return null;
+  if (isPrivilegedViewer(viewer)) return row;
+  return {
+    ...row,
+    text: redactForViewer(row.text, viewer),
+    feel: row.feel == null ? null : redactForViewer(row.feel, viewer),
+    ref: row.ref && row.ref.startsWith('file:') ? redactForViewer(row.ref, viewer) : row.ref,
   };
 }
 
@@ -293,8 +320,52 @@ export function createLedgerService({
     return hasImportBatchCol;
   }
 
-  function selectColumns(db) {
-    return 'row_id, t, type, text, by, actor_session, ref, feel, by_user, legacy_line' + (hasImportBatch(db) ? ', import_batch_id' : '');
+  function hasVisibilityTable(db) {
+    try {
+      const row = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mo_ledger_visibility'").get();
+      return Boolean(row && row.name === 'mo_ledger_visibility');
+    } catch {
+      return false;
+    }
+  }
+
+  function ensureVisibilityTable(db) {
+    db.exec([
+      'CREATE TABLE IF NOT EXISTS mo_ledger_visibility (',
+      '  row_id INTEGER PRIMARY KEY,',
+      "  audience TEXT NOT NULL DEFAULT 'self',",
+      "  scene TEXT NOT NULL DEFAULT 'direct'",
+      ')',
+    ].join(' '));
+  }
+
+  function selectColumns(db, alias = '') {
+    const p = alias ? alias + '.' : '';
+    return p + 'row_id, ' + p + 't, ' + p + 'type, ' + p + 'text, ' + p + 'by, '
+      + p + 'actor_session, ' + p + 'ref, ' + p + 'feel, ' + p + 'by_user, ' + p + 'legacy_line'
+      + (hasImportBatch(db) ? ', ' + p + 'import_batch_id' : '');
+  }
+
+  function selectFromWithVisibility(db) {
+    if (hasVisibilityTable(db)) {
+      return 'SELECT ' + selectColumns(db, 'm') + ', v.audience AS audience, v.scene AS scene'
+        + ' FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id';
+    }
+    return 'SELECT ' + selectColumns(db, 'm') + ' FROM mo_ledger m';
+  }
+
+  function loadVisibilityMap(db) {
+    const map = new Map();
+    if (!hasVisibilityTable(db)) return map;
+    try {
+      for (const r of db.prepare('SELECT row_id, audience, scene FROM mo_ledger_visibility').all()) {
+        map.set(Number(r.row_id), {
+          audience: r.audience || DEFAULT_AUDIENCE,
+          scene: r.scene || DEFAULT_SCENE,
+        });
+      }
+    } catch { /* ignore */ }
+    return map;
   }
 
   function liveLeadSql(db) {
@@ -315,59 +386,110 @@ export function createLedgerService({
     file: resolvedDbPath || '',
     retiredJsonlFiles: [...retiredFiles],
 
-    /** 按条件列出账本条目（默认按 row_id 倒序，最新在前；100% 走 SQLite mo_ledger）。 */
-    list({ type = null, limit = 50, since = null, q = null } = {}) {
+    /** 按条件列出账本条目（默认按 row_id 倒序，最新在前；100% 走 SQLite mo_ledger，支持可选 viewer/audience/scene 隔离）。 */
+    list({ type = null, limit = 50, since = null, q = null, viewer = undefined, audience = null, scene = null } = {}) {
       const s = ensureStore();
       const db = s.db;
       const cap = Math.max(1, Math.min(100000, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 50));
       const where = [];
       const params = [];
       if (type !== undefined && type !== null && String(type).trim() !== '') {
-        where.push('type = ?');
+        where.push('m.type = ?');
         params.push(String(type));
       }
       if (since !== undefined && since !== null && String(since).trim() !== '') {
-        where.push('t >= ?');
+        where.push('m.t >= ?');
         params.push(String(since));
       }
       const needle = typeof q === 'string' && q.trim() !== '' ? q.trim() : null;
       if (needle !== null) {
         const lower = needle.toLowerCase();
-        where.push("(instr(lower(text), ?) > 0 OR instr(lower(coalesce(feel, '')), ?) > 0 OR instr(lower(coalesce(ref, '')), ?) > 0 OR instr(lower(by), ?) > 0)");
+        where.push("(instr(lower(m.text), ?) > 0 OR instr(lower(coalesce(m.feel, '')), ?) > 0 OR instr(lower(coalesce(m.ref, '')), ?) > 0 OR instr(lower(m.by), ?) > 0)");
         params.push(lower, lower, lower, lower);
       }
-      const sql = 'SELECT ' + selectColumns(db) + ' FROM mo_ledger'
+      const hasViewer = viewer !== undefined;
+      const wantAudience = audience != null && String(audience).trim() !== '' ? String(audience).trim() : null;
+      const wantScene = scene != null && String(scene).trim() !== '' ? String(scene).trim() : null;
+      const needsPostFilter = hasViewer || wantAudience !== null || wantScene !== null;
+
+      const sql = selectFromWithVisibility(db)
         + (where.length ? ' WHERE ' + where.join(' AND ') : '')
-        + ' ORDER BY row_id DESC LIMIT ?';
-      const rows = db.prepare(sql).all(...params, cap);
-      return rows.map(mapRow);
+        + ' ORDER BY m.row_id DESC'
+        + (needsPostFilter ? '' : ' LIMIT ?');
+      const rows = needsPostFilter
+        ? db.prepare(sql).all(...params)
+        : db.prepare(sql).all(...params, cap);
+
+      const mapped = rows.map(mapRow);
+      if (!needsPostFilter) return mapped;
+
+      const out = [];
+      for (const row of mapped) {
+        if (wantAudience !== null && row.audience !== wantAudience) continue;
+        if (wantScene !== null && row.scene !== wantScene) continue;
+        if (hasViewer && !allowed(row, viewer)) continue;
+        out.push(hasViewer ? redactRowForNonOwner(row, viewer) : row);
+        if (out.length >= cap) break;
+      }
+      return out;
     },
 
-    /** 全量账本条目（按 row_id 升序；兼容 yantai 等全量消费者）。 */
+    /** 全量账本条目（按 row_id 升序；兼容 yantai 等全量消费者，支持可选 viewer 过滤与脱敏）。 */
     all(options = {}) {
       const s = ensureStore();
-      return s.listLedgerAll(options).map(mapRow);
+      const visMap = loadVisibilityMap(s.db);
+      const hasViewer = options && Object.prototype.hasOwnProperty.call(options, 'viewer') && options.viewer !== undefined;
+      const viewer = hasViewer ? options.viewer : undefined;
+      const rows = s.listLedgerAll(options).map((r) => {
+        const mapped = mapRow(r);
+        const vis = visMap.get(mapped.rowId);
+        if (vis) {
+          mapped.audience = vis.audience;
+          mapped.scene = vis.scene;
+        }
+        return mapped;
+      });
+      if (!hasViewer) return rows;
+      return rows.filter((r) => allowed(r, viewer)).map((r) => redactRowForNonOwner(r, viewer));
     },
 
-    /** 按 row_id 精确读取单条《墨》记录。 */
-    getByRowId(rowId) {
+    /** 按 row_id 精确读取单条《墨》记录（支持可选 viewer 隔离）。 */
+    getByRowId(rowId, opts = {}) {
       const n = Number(rowId);
       if (!Number.isSafeInteger(n) || n < 1) return null;
       const s = ensureStore();
       const db = s.db;
-      const row = db.prepare('SELECT ' + selectColumns(db) + ' FROM mo_ledger WHERE row_id = ?').get(n);
-      return mapRow(row);
+      const row = db.prepare(selectFromWithVisibility(db) + ' WHERE m.row_id = ?').get(n);
+      const mapped = mapRow(row);
+      if (!mapped) return null;
+      const hasViewer = opts && Object.prototype.hasOwnProperty.call(opts, 'viewer') && opts.viewer !== undefined;
+      if (hasViewer) {
+        if (!allowed(mapped, opts.viewer)) return null;
+        return redactRowForNonOwner(mapped, opts.viewer);
+      }
+      return mapped;
     },
 
-    /** 反向溯源：按 ref / ECHO 门牌查找所有引用该门牌的《墨》记录。 */
-    findByRef(refOrPtr, { limit = 50 } = {}) {
+    /** 反向溯源：按 ref / ECHO 门牌查找所有引用该门牌的《墨》记录（支持可选 viewer 隔离）。 */
+    findByRef(refOrPtr, { limit = 50, viewer = undefined } = {}) {
       const target = String(refOrPtr == null ? '' : refOrPtr).trim();
       if (!target) return [];
       const s = ensureStore();
       const db = s.db;
       const cap = Math.max(1, Math.min(1000, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 50));
-      const rows = db.prepare('SELECT ' + selectColumns(db) + ' FROM mo_ledger WHERE ref = ? ORDER BY row_id DESC LIMIT ?').all(target, cap);
-      return rows.map(mapRow);
+      const hasViewer = viewer !== undefined;
+      const rows = hasViewer
+        ? db.prepare(selectFromWithVisibility(db) + ' WHERE m.ref = ? ORDER BY m.row_id DESC').all(target)
+        : db.prepare(selectFromWithVisibility(db) + ' WHERE m.ref = ? ORDER BY m.row_id DESC LIMIT ?').all(target, cap);
+      const mapped = rows.map(mapRow);
+      if (!hasViewer) return mapped;
+      const out = [];
+      for (const row of mapped) {
+        if (!allowed(row, viewer)) continue;
+        out.push(redactRowForNonOwner(row, viewer));
+        if (out.length >= cap) break;
+      }
+      return out;
     },
 
     /** 当前 live 主导（仅认 import_batch_id IS NULL 的本机 lead，历史导入 lead 永不参与）。 */
@@ -489,6 +611,11 @@ export function createLedgerService({
       allowPromise = false,
       delegated = false,
       t = undefined,
+      audience = undefined,
+      scene = undefined,
+      groupId = undefined,
+      peerId = undefined,
+      source = undefined,
     } = {}) {
       // ① 只读态最先拦截，绝不触碰锁与库
       if (effectiveReadonly) {
@@ -499,6 +626,23 @@ export function createLedgerService({
         };
       }
 
+      // ①b 显式受众/场景标签严格校验（fail-closed）
+      if (audience !== undefined && audience !== null && !isValidAudience(audience)) {
+        return {
+          ok: false,
+          code: 'INVALID_AUDIENCE',
+          message: '非法受众标签 audience: ' + JSON.stringify(audience),
+        };
+      }
+      if (scene !== undefined && scene !== null && !isValidScene(scene)) {
+        return {
+          ok: false,
+          code: 'INVALID_SCENE',
+          message: '非法场景标签 scene: ' + JSON.stringify(scene),
+        };
+      }
+      const vis = inferAudienceFromContext({ source, scene, groupId, peerId, audience });
+
       // ② 类型与正文校验
       if (typeof type !== 'string' || !TYPES.includes(type)) {
         return {
@@ -507,10 +651,12 @@ export function createLedgerService({
           message: '未知账本类型 ' + JSON.stringify(type) + '，允许：' + TYPES.join(' / '),
         };
       }
-      const body = String(text == null ? '' : text).trim();
-      if (!body) {
+      const rawBody = String(text == null ? '' : text).trim();
+      if (!rawBody) {
         return { ok: false, code: 'EMPTY', message: '账本正文 text 不能为空' };
       }
+      // 写前脱敏：持久化前强制屏蔽凭据密钥（sk-... / Bearer / token= / 私钥块）
+      const body = redactBeforePersist(rawBody);
 
       // ③ ref 门牌强校验（传入即严审；lead 必填）
       let normalizedRef = null;
@@ -562,7 +708,7 @@ export function createLedgerService({
         }
       }
 
-      const normalizedFeel = feel === undefined || feel === null ? null : String(feel);
+      const normalizedFeel = feel === undefined || feel === null ? null : redactBeforePersist(String(feel));
       const timestamp = typeof t === 'string' && t.trim() ? t.trim() : localIso(new Date());
 
       // ⑥ 受跨进程写锁保护的 SQLite 写入（第二道闸门由 SQLite 触发器执行）
@@ -586,7 +732,11 @@ export function createLedgerService({
             },
             { sessionId: sid },
           );
-          return s.db.prepare('SELECT ' + selectColumns(s.db) + ' FROM mo_ledger WHERE row_id = ?').get(res.rowId);
+          ensureVisibilityTable(s.db);
+          s.db.prepare(
+            'INSERT OR REPLACE INTO mo_ledger_visibility (row_id, audience, scene) VALUES (?, ?, ?)',
+          ).run(res.rowId, vis.audience, vis.scene);
+          return s.db.prepare(selectFromWithVisibility(s.db) + ' WHERE m.row_id = ?').get(res.rowId);
         });
         const row = mapRow(written);
         if (type === 'promise') row.humanApproved = true;
@@ -609,11 +759,13 @@ export function createLedgerService({
 
     /**
      * 墨 ⇄ ECHO 双向追溯：按 mo_ledger.row_id 解析 ref 门牌并回取一手原文与上下句上下文。
-     * 未命中或无门牌时诚实返回 traced: false + reason，绝不编造。
+     * 未命中或无门牌时诚实返回 traced: false + reason，绝不编造；传入 viewer 时强制双向隔离与脱敏。
      */
-    async traceRef(rowId, { echoStore = null, contextRadius = 2 } = {}) {
-      const row = service.getByRowId(rowId);
-      if (!row) {
+    async traceRef(rowId, { echoStore = null, contextRadius = 2, viewer = undefined } = {}) {
+      const hasViewer = viewer !== undefined;
+      const nonOwner = hasViewer && !isPrivilegedViewer(viewer);
+      const rawRow = service.getByRowId(rowId);
+      if (!rawRow) {
         return {
           ok: false,
           code: 'ROW_NOT_FOUND',
@@ -622,7 +774,17 @@ export function createLedgerService({
           reason: 'mo_ledger 中不存在 row_id=' + String(rowId),
         };
       }
-      if (!row.ref || !row.ref.trim()) {
+      if (hasViewer && !allowed(rawRow, viewer)) {
+        return {
+          ok: false,
+          code: 'ACCESS_DENIED',
+          rowId: Number(rowId),
+          traced: false,
+          reason: '当前视角无权访问该账本条目',
+        };
+      }
+      const row = hasViewer ? redactRowForNonOwner(rawRow, viewer) : rawRow;
+      if (!rawRow.ref || !rawRow.ref.trim()) {
         return {
           ok: true,
           row,
@@ -633,7 +795,7 @@ export function createLedgerService({
         };
       }
 
-      const parsed = parseLedgerRef(row.ref);
+      const parsed = parseLedgerRef(rawRow.ref);
       if (!parsed) {
         return {
           ok: true,
@@ -659,7 +821,38 @@ export function createLedgerService({
           };
         }
         try {
-          const opened = targetStore.echoOpen(parsed.ptr);
+          const opened = hasViewer ? targetStore.echoOpen(parsed.ptr, { viewer }) : targetStore.echoOpen(parsed.ptr);
+          let echoWordsVisCols = '';
+          if (targetStore.db) {
+            try {
+              const cols = targetStore.db.prepare('PRAGMA table_info(echo_words)').all();
+              const names = new Set(cols.map((c) => String(c.name || '').toLowerCase()));
+              if (names.has('audience')) echoWordsVisCols += ', audience';
+              if (names.has('scene')) echoWordsVisCols += ', scene';
+            } catch {}
+          }
+          if (hasViewer && opened && opened.word) {
+            let targetRowForPolicy = opened.word;
+            if (echoWordsVisCols && targetRowForPolicy.audience === undefined && targetStore.db && opened.source && opened.source.echoSourceId && opened.word.wordOrd !== undefined) {
+              try {
+                const visRow = targetStore.db.prepare('SELECT ws, session' + echoWordsVisCols + ' FROM echo_words WHERE echo_source_id = ? AND word_ord = ?')
+                  .get(opened.source.echoSourceId, Number(opened.word.wordOrd));
+                if (visRow) targetRowForPolicy = { ...targetRowForPolicy, ...visRow };
+              } catch {}
+            }
+            const targetPolicy = inferAudienceFromStorageRow(targetRowForPolicy);
+            if (!allowed(targetPolicy, viewer)) {
+              return {
+                ok: true,
+                row,
+                ref: row.ref,
+                parsedRef: parsed,
+                traced: false,
+                errorCode: 'ACCESS_DENIED',
+                reason: '当前视角无权追溯该 ECHO 目标记录',
+              };
+            }
+          }
           const radius = Math.max(0, Math.min(10, Number.isFinite(Number(contextRadius)) ? Math.trunc(Number(contextRadius)) : 2));
           let contextBefore = [];
           let contextAfter = [];
@@ -670,13 +863,13 @@ export function createLedgerService({
               const sess = opened.word.session;
               const seq = Number(opened.word.seq);
               const beforeRows = targetStore.db.prepare([
-                'SELECT seq, word_ord, t, role, kind, text',
+                'SELECT seq, word_ord, t, role, kind, text, ws, session' + echoWordsVisCols,
                 'FROM echo_words',
                 'WHERE echo_source_id = ? AND session = ? AND seq < ?',
                 'ORDER BY seq DESC LIMIT ?',
               ].join(' ')).all(sid, sess, seq, radius);
               const afterRows = targetStore.db.prepare([
-                'SELECT seq, word_ord, t, role, kind, text',
+                'SELECT seq, word_ord, t, role, kind, text, ws, session' + echoWordsVisCols,
                 'FROM echo_words',
                 'WHERE echo_source_id = ? AND session = ? AND seq > ?',
                 'ORDER BY seq ASC LIMIT ?',
@@ -688,15 +881,25 @@ export function createLedgerService({
                 t: w.t,
                 role: w.role,
                 kind: w.kind,
-                text: w.text,
+                text: nonOwner ? redactForViewer(w.text, viewer) : w.text,
               });
-              contextBefore = beforeRows.reverse().map(mapCtx);
-              contextAfter = afterRows.map(mapCtx);
+              const filterAllowed = (arr) => (hasViewer ? arr.filter((w) => allowed(inferAudienceFromStorageRow(w), viewer)) : arr);
+              contextBefore = filterAllowed(beforeRows.reverse()).map(mapCtx);
+              contextAfter = filterAllowed(afterRows).map(mapCtx);
             } catch {
               contextBefore = [];
               contextAfter = [];
             }
           }
+
+          const safeWord = opened.word
+            ? (nonOwner ? { ...opened.word, text: redactForViewer(opened.word.text, viewer) } : opened.word)
+            : null;
+          const safeSource = opened.source
+            ? (nonOwner && opened.source.sourcePath
+              ? { ...opened.source, sourcePath: redactForViewer(opened.source.sourcePath, viewer) }
+              : opened.source)
+            : null;
 
           return {
             ok: true,
@@ -706,9 +909,9 @@ export function createLedgerService({
             traced: true,
             targetKind: 'echo-word',
             ptr: parsed.ptr,
-            source: opened.source || null,
-            word: opened.word || null,
-            text: opened.word ? opened.word.text : null,
+            source: safeSource,
+            word: safeWord,
+            text: safeWord ? safeWord.text : null,
             contextBefore,
             contextAfter,
           };
@@ -730,9 +933,21 @@ export function createLedgerService({
       if (parsed.kind === 'mo') {
         const s = ensureStore();
         const db = s.db;
-        const byRowId = db.prepare('SELECT ' + selectColumns(db) + ' FROM mo_ledger WHERE row_id = ?').get(parsed.rowId);
+        const byRowId = db.prepare(selectFromWithVisibility(db) + ' WHERE m.row_id = ?').get(parsed.rowId);
         if (byRowId) {
           const targetRow = mapRow(byRowId);
+          if (hasViewer && !allowed(targetRow, viewer)) {
+            return {
+              ok: true,
+              row,
+              ref: row.ref,
+              parsedRef: parsed,
+              traced: false,
+              errorCode: 'ACCESS_DENIED',
+              reason: '当前视角无权追溯目标账本条目',
+            };
+          }
+          const safeTarget = hasViewer ? redactRowForNonOwner(targetRow, viewer) : targetRow;
           return {
             ok: true,
             row,
@@ -741,13 +956,25 @@ export function createLedgerService({
             traced: true,
             targetKind: 'mo-ledger',
             matchBy: 'row_id',
-            targetRow,
-            text: targetRow.text,
+            targetRow: safeTarget,
+            text: safeTarget.text,
           };
         }
-        const byLegacyLine = db.prepare('SELECT ' + selectColumns(db) + ' FROM mo_ledger WHERE legacy_line = ? ORDER BY row_id ASC LIMIT 1').get(parsed.rowId);
+        const byLegacyLine = db.prepare(selectFromWithVisibility(db) + ' WHERE m.legacy_line = ? ORDER BY m.row_id ASC LIMIT 1').get(parsed.rowId);
         if (byLegacyLine) {
           const targetRow = mapRow(byLegacyLine);
+          if (hasViewer && !allowed(targetRow, viewer)) {
+            return {
+              ok: true,
+              row,
+              ref: row.ref,
+              parsedRef: parsed,
+              traced: false,
+              errorCode: 'ACCESS_DENIED',
+              reason: '当前视角无权追溯目标历史账本条目',
+            };
+          }
+          const safeTarget = hasViewer ? redactRowForNonOwner(targetRow, viewer) : targetRow;
           return {
             ok: true,
             row,
@@ -756,8 +983,8 @@ export function createLedgerService({
             traced: true,
             targetKind: 'mo-ledger',
             matchBy: 'legacy_line',
-            targetRow,
-            text: targetRow.text,
+            targetRow: safeTarget,
+            text: safeTarget.text,
           };
         }
         return {
@@ -775,7 +1002,74 @@ export function createLedgerService({
         const targetStore = echoStore || ensureStore();
         if (targetStore && typeof targetStore.echoOpen === 'function') {
           try {
-            const opened = targetStore.echoOpen('idx:' + parsed.id);
+            const opened = hasViewer
+              ? targetStore.echoOpen('idx:' + parsed.id, { viewer })
+              : targetStore.echoOpen('idx:' + parsed.id);
+            if (hasViewer && opened && opened.summary) {
+              let targetSummaryForPolicy = opened.summary;
+              if (targetSummaryForPolicy.audience === undefined && targetStore.db && opened.source && opened.source.echoSourceId && opened.summary.cmpId) {
+                try {
+                  const cols = targetStore.db.prepare('PRAGMA table_info(echo_summaries)').all();
+                  const names = new Set(cols.map((c) => String(c.name || '').toLowerCase()));
+                  let extraVis = '';
+                  if (names.has('audience')) extraVis += ', audience';
+                  if (names.has('scene')) extraVis += ', scene';
+                  if (extraVis) {
+                    const visRow = targetStore.db.prepare('SELECT ws, session' + extraVis + ' FROM echo_summaries WHERE echo_source_id = ? AND cmp_id = ?')
+                      .get(opened.source.echoSourceId, String(opened.summary.cmpId));
+                    if (visRow) targetSummaryForPolicy = { ...targetSummaryForPolicy, ...visRow };
+                  }
+                } catch {}
+              }
+              const targetPolicy = inferAudienceFromStorageRow(targetSummaryForPolicy);
+              if (!allowed(targetPolicy, viewer)) {
+                return {
+                  ok: true,
+                  row,
+                  ref: row.ref,
+                  parsedRef: parsed,
+                  traced: false,
+                  errorCode: 'ACCESS_DENIED',
+                  reason: '当前视角无权追溯该 ECHO 摘要',
+                };
+              }
+            }
+            const redactJsonBlob = (raw) => {
+              if (raw == null) return raw;
+              const str = String(raw);
+              try {
+                const parsedObj = JSON.parse(str);
+                const walk = (v, depth) => {
+                  if (depth > 20 || v == null) return v;
+                  if (typeof v === 'string') return redactForViewer(v, viewer);
+                  if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+                  if (typeof v === 'object') {
+                    const out = {};
+                    for (const [k, val] of Object.entries(v)) out[k] = walk(val, depth + 1);
+                    return out;
+                  }
+                  return v;
+                };
+                return JSON.stringify(walk(parsedObj, 0));
+              } catch {
+                return redactForViewer(str, viewer);
+              }
+            };
+            const safeSummary = opened.summary
+              ? (nonOwner
+                ? {
+                    ...opened.summary,
+                    ...(opened.summary.summary != null ? { summary: redactForViewer(opened.summary.summary, viewer) } : {}),
+                    ...(opened.summary.fullJson != null ? { fullJson: redactJsonBlob(opened.summary.fullJson) } : {}),
+                    ...(opened.summary.full_json != null ? { full_json: redactJsonBlob(opened.summary.full_json) } : {}),
+                  }
+                : opened.summary)
+              : null;
+            const safeSource = opened.source
+              ? (nonOwner && opened.source.sourcePath
+                ? { ...opened.source, sourcePath: redactForViewer(opened.source.sourcePath, viewer) }
+                : opened.source)
+              : null;
             return {
               ok: true,
               row,
@@ -784,10 +1078,10 @@ export function createLedgerService({
               traced: true,
               targetKind: 'echo-summary',
               ptr: opened.ptr,
-              source: opened.source || null,
-              summary: opened.summary || null,
+              source: safeSource,
+              summary: safeSummary,
               srcSeqs: opened.srcSeqs || [],
-              text: opened.summary ? opened.summary.summary : null,
+              text: safeSummary ? safeSummary.summary : null,
             };
           } catch (err) {
             return {

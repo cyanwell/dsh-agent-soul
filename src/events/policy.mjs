@@ -18,6 +18,8 @@
 
 // 群聊回复策略：什么时候必回、什么时候插话、什么时候闭嘴。纯函数，便于测试。
 
+import { coalesce } from './coalesce.mjs'
+
 export const DEFAULT_GROUP_POLICY = {
   wakeWords: ['大肥鱼', '肥鱼'],
   interjectChance: 0.15, // 普通消息的基础插话概率（话题越相关越高，最高 80%）
@@ -111,4 +113,556 @@ export function decideGroupReply(p) {
   const chance = minRel > 0 ? Math.min(0.8, pol.interjectChance * (1 + 4 * rel)) : pol.interjectChance
   if (rand() < chance) return { reply: true, mode: 'interject', reason: `话题相关，插一句（相关度 ${rel.toFixed(2)}）` }
   return { reply: false, mode: 'none', reason: '这次不插话' }
+}
+
+// ============================================================================
+// 0-Token Attention Funnel (deterministic pre-LLM gating & loop prevention)
+// ============================================================================
+
+export const ATTENTION_TIERS = Object.freeze(['direct', 'mention', 'poke', 'ambient', 'noise'])
+export const TIER_PRIORITY = Object.freeze({
+  direct: 4,
+  mention: 3,
+  poke: 2,
+  ambient: 1,
+  noise: 0,
+})
+
+const LEADING_HASH_CMD_RE = /^[#＃][\p{L}\p{N}_/-]{1,36}(?:\s|$)/u
+const HASHTAG_TOKEN_RE = /(?:^|\s)[#＃][\p{L}\p{N}_-]{1,32}/gu
+
+/**
+ * Detect leading `#` bot-command or hashtag spam bursts in group chat.
+ * Pure deterministic 0-token filter.
+ */
+export function isHashCommandSpam(text, opts = {}) {
+  const raw = String(text == null ? '' : text).trim()
+  if (!raw) return { matched: false, kind: null, reason: null, hashtagCount: 0 }
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const minHashtags = Number.isFinite(Number(o.minHashtags)) ? Math.max(2, Math.floor(Number(o.minHashtags))) : 3
+  const burstThreshold = Number.isFinite(Number(o.burstThreshold)) ? Math.max(1, Math.floor(Number(o.burstThreshold))) : 2
+  const recentTexts = Array.isArray(o.recentTexts) ? o.recentTexts : []
+
+  const startsWithHash = raw.startsWith('#') || raw.startsWith('＃')
+  const isLeadingCmd = LEADING_HASH_CMD_RE.test(raw)
+  const tags = raw.match(HASHTAG_TOKEN_RE) || []
+
+  if (startsWithHash && recentTexts.length > 0) {
+    let recentHashCount = 0
+    for (const t of recentTexts) {
+      const s = String(t == null ? '' : t).trim()
+      if (s.startsWith('#') || s.startsWith('＃')) recentHashCount += 1
+    }
+    if (recentHashCount >= burstThreshold) {
+      return {
+        matched: true,
+        kind: 'burst',
+        reason: `leading # command burst (${recentHashCount + 1} in window)`,
+        hashtagCount: tags.length,
+      }
+    }
+  }
+
+  if (isLeadingCmd) {
+    return { matched: true, kind: 'command', reason: 'leading # bot command in group chat', hashtagCount: tags.length }
+  }
+  if (tags.length >= minHashtags) {
+    return {
+      matched: true,
+      kind: 'hashtag-spam',
+      reason: `hashtag spam (${tags.length} tags >= ${minHashtags})`,
+      hashtagCount: tags.length,
+    }
+  }
+  return { matched: false, kind: null, reason: null, hashtagCount: tags.length }
+}
+
+/**
+ * Explicitly identify empty-text pokes and pure @mentions so they are NEVER
+ * dropped as empty-text spam by downstream filters.
+ */
+export function isEmptyPokeOrMention(event) {
+  if (!event || typeof event !== 'object') return false
+  const kind = String(event.kind || event.subType || event.sub_type || '').toLowerCase()
+  const isPoke = kind === 'poke' || event.isPoke === true
+  const isMention = event.isMention === true || event.mentioned === true || event.repliedToBot === true
+  const text = String(event.text == null ? '' : event.text).trim()
+  if (isPoke) return true
+  if (isMention && text === '') return true
+  return false
+}
+
+/**
+ * Deterministic 0-token inbound event priority classifier.
+ *
+ * Returns one of: `'direct' | 'mention' | 'poke' | 'ambient' | 'noise'`.
+ */
+export function tierOf(event, opts = {}) {
+  if (!event || typeof event !== 'object') return 'noise'
+  if (event.isSelf === true || event.fromSelf === true) return 'noise'
+
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const kind = String(event.kind || event.subType || event.sub_type || '').toLowerCase()
+  const chatId = String(event.chatId || '')
+  const chatKind = String(
+    event.chatKind
+    || (chatId.startsWith('private:') ? 'private' : (chatId.startsWith('group:') ? 'group' : '')),
+  ).toLowerCase()
+  const text = String(event.text == null ? '' : event.text).trim()
+  const isPoke = kind === 'poke' || event.isPoke === true
+  const isDirect = event.isDirect === true || chatKind === 'private'
+  const isMention = event.isMention === true || event.mentioned === true || event.repliedToBot === true
+
+  // 1. Pokes always pass through as 'poke' even when text is empty.
+  if (isPoke) return 'poke'
+
+  // 2. Direct / private chat: empty non-poke message is noise; otherwise directly addressed.
+  if (isDirect) {
+    if (text === '' && !isMention) return 'noise'
+    return 'direct'
+  }
+
+  // 3. Directly addressed in group (@mention or reply to bot): pass through even if text is empty or starts with #.
+  if (isMention) return 'mention'
+
+  // 4. Non-addressed empty or system messages in group chat -> noise.
+  if (event.isSystem === true || text === '') return 'noise'
+
+  // 5. Group chat leading `#` bot-command / hashtag spam -> demote to 'noise' (since not directly addressed).
+  const hashCheck = isHashCommandSpam(text, o)
+  if (hashCheck.matched) return 'noise'
+
+  // 6. Optional wake-word hit in group chat -> 'mention'.
+  const wakeWords = Array.isArray(o.wakeWords)
+    ? o.wakeWords
+    : (o.policy && Array.isArray(o.policy.wakeWords) ? o.policy.wakeWords : [])
+  if (wakeWords.some((w) => w && text.includes(w))) return 'mention'
+
+  return 'ambient'
+}
+
+function isBotMessage(msg, botIdSet) {
+  if (!msg || typeof msg !== 'object') return false
+  if (msg.isBot === true || msg.fromBot === true || msg.automated === true) return true
+  const role = String(msg.role || '').toLowerCase()
+  if (role === 'assistant' || role === 'bot') return true
+  if (botIdSet && botIdSet.size > 0) {
+    const sid = msg.senderId != null ? String(msg.senderId) : (msg.userId != null ? String(msg.userId) : '')
+    if (sid && botIdSet.has(sid)) return true
+  }
+  return false
+}
+
+/**
+ * Pure sliding-window multi-bot density calculator (`fishDensity`).
+ * Trips when `total >= minMessages` and `botCount / total >= threshold`.
+ */
+export function computeFishDensity(messages, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const windowSize = Number.isFinite(Number(o.windowSize)) ? Math.max(1, Math.floor(Number(o.windowSize))) : 10
+  const windowMs = Number.isFinite(Number(o.windowMs)) ? Math.max(1000, Math.floor(Number(o.windowMs))) : 60_000
+  const minMessages = Number.isFinite(Number(o.minMessages)) ? Math.max(1, Math.floor(Number(o.minMessages))) : 5
+  const threshold = Number.isFinite(Number(o.threshold)) ? Math.max(0, Math.min(1, Number(o.threshold))) : 0.7
+  const now = Number.isFinite(Number(o.now)) ? Number(o.now) : null
+  const botIdSet = new Set((Array.isArray(o.botIds) ? o.botIds : []).map(String))
+
+  const raw = Array.isArray(messages) ? messages : []
+  let scoped = raw
+  if (now !== null) {
+    scoped = scoped.filter((m) => !Number.isFinite(m?.at) || (now - m.at) <= windowMs)
+  }
+  if (scoped.length > windowSize) {
+    scoped = scoped.slice(scoped.length - windowSize)
+  }
+
+  let botCount = 0
+  for (const m of scoped) {
+    if (isBotMessage(m, botIdSet)) botCount += 1
+  }
+  const total = scoped.length
+  const density = total > 0 ? Number((botCount / total).toFixed(4)) : 0
+  const tripped = total >= minMessages && density >= threshold
+  return { total, botCount, density, minMessages, threshold, tripped }
+}
+
+/**
+ * Per-channel sliding-window multi-bot loop circuit breaker (`fishDensity`).
+ * Prevents bots from ping-ponging and burning tokens in group chats.
+ */
+export function createFishDensityBreaker(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const windowSize = Number.isFinite(Number(o.windowSize)) ? Math.max(1, Math.floor(Number(o.windowSize))) : 10
+  const windowMs = Number.isFinite(Number(o.windowMs)) ? Math.max(1000, Math.floor(Number(o.windowMs))) : 60_000
+  const minMessages = Number.isFinite(Number(o.minMessages)) ? Math.max(1, Math.floor(Number(o.minMessages))) : 5
+  const threshold = Number.isFinite(Number(o.threshold)) ? Math.max(0, Math.min(1, Number(o.threshold))) : 0.7
+  const cooldownMs = Number.isFinite(Number(o.cooldownMs)) ? Math.max(1000, Math.floor(Number(o.cooldownMs))) : 120_000
+  const botIds = Array.isArray(o.botIds) ? o.botIds.map(String) : []
+  const nowFn = typeof o.now === 'function' ? o.now : () => Date.now()
+
+  const channels = new Map() // chatId -> { messages: [], openUntil: 0, trips: 0 }
+
+  function ensureChannel(chatId) {
+    const key = String(chatId || 'default')
+    let ch = channels.get(key)
+    if (!ch) {
+      ch = { messages: [], openUntil: 0, trips: 0 }
+      channels.set(key, ch)
+    }
+    return ch
+  }
+
+  function prune(ch, t) {
+    ch.messages = ch.messages.filter((m) => (t - m.at) <= windowMs)
+    if (ch.messages.length > windowSize) {
+      ch.messages.splice(0, ch.messages.length - windowSize)
+    }
+  }
+
+  function record(chatId, msg = {}, nowOverride) {
+    const t = Number.isFinite(Number(nowOverride)) ? Number(nowOverride) : nowFn()
+    const ch = ensureChannel(chatId)
+    const entry = {
+      at: Number.isFinite(Number(msg?.at)) ? Number(msg.at) : t,
+      isBot: Boolean(msg?.isBot || msg?.fromBot || msg?.automated),
+      role: msg?.role || null,
+      senderId: msg?.senderId ?? msg?.userId ?? null,
+    }
+    ch.messages.push(entry)
+    prune(ch, t)
+    const stats = computeFishDensity(ch.messages, { windowSize, windowMs, minMessages, threshold, now: t, botIds })
+    if (stats.tripped) {
+      const nextUntil = t + cooldownMs
+      if (nextUntil > ch.openUntil) ch.openUntil = nextUntil
+      ch.trips += 1
+    }
+    const open = t < ch.openUntil
+    return {
+      ...stats,
+      open,
+      openUntil: open ? ch.openUntil : null,
+      remainingMs: open ? Math.max(0, ch.openUntil - t) : 0,
+      trips: ch.trips,
+    }
+  }
+
+  function check(chatId, nowOverride) {
+    const t = Number.isFinite(Number(nowOverride)) ? Number(nowOverride) : nowFn()
+    const key = String(chatId || 'default')
+    const ch = channels.get(key)
+    if (!ch) {
+      return {
+        open: false,
+        openUntil: null,
+        remainingMs: 0,
+        total: 0,
+        botCount: 0,
+        density: 0,
+        minMessages,
+        threshold,
+        tripped: false,
+        trips: 0,
+      }
+    }
+    prune(ch, t)
+    const stats = computeFishDensity(ch.messages, { windowSize, windowMs, minMessages, threshold, now: t, botIds })
+    const open = t < ch.openUntil
+    return {
+      ...stats,
+      open,
+      openUntil: open ? ch.openUntil : null,
+      remainingMs: open ? Math.max(0, ch.openUntil - t) : 0,
+      trips: ch.trips,
+    }
+  }
+
+  function isOpen(chatId, nowOverride) {
+    return check(chatId, nowOverride).open
+  }
+
+  function reset(chatId) {
+    if (chatId === undefined) channels.clear()
+    else channels.delete(String(chatId))
+  }
+
+  return { record, check, isOpen, reset, snapshot: check }
+}
+
+/**
+ * Per-channel/session in-flight re-entrancy guard (`turnGuard`).
+ * Prevents overlapping duplicate wakeups while a turn is already executing.
+ */
+export function createTurnGuard(opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {}
+  const ttlMs = Number.isFinite(Number(o.ttlMs)) ? Math.max(100, Math.floor(Number(o.ttlMs))) : 120_000
+  const nowFn = typeof o.now === 'function' ? o.now : () => Date.now()
+  const active = new Map() // key -> { token, acquiredAt, expiresAt, meta }
+  let seq = 0
+
+  function evictExpired(t) {
+    for (const [k, entry] of active.entries()) {
+      if (t >= entry.expiresAt) active.delete(k)
+    }
+  }
+
+  function tryAcquire(key, meta = {}, nowOverride) {
+    const k = String(key || '').trim()
+    if (!k) throw new TypeError('turnGuard.tryAcquire requires a non-empty channel/session key')
+    const t = Number.isFinite(Number(nowOverride)) ? Number(nowOverride) : nowFn()
+    evictExpired(t)
+    const existing = active.get(k)
+    if (existing) {
+      return {
+        ok: false,
+        blocked: true,
+        reason: 'TURN_IN_FLIGHT',
+        key: k,
+        holder: { token: existing.token, acquiredAt: existing.acquiredAt, expiresAt: existing.expiresAt, meta: existing.meta },
+        release() { return false },
+      }
+    }
+    const token = 'turn_' + (++seq) + '_' + t
+    const entry = { token, acquiredAt: t, expiresAt: t + ttlMs, meta: meta && typeof meta === 'object' ? { ...meta } : {} }
+    active.set(k, entry)
+    let released = false
+    const release = () => {
+      if (released) return false
+      released = true
+      const cur = active.get(k)
+      if (cur && cur.token === token) {
+        active.delete(k)
+        return true
+      }
+      return false
+    }
+    return {
+      ok: true,
+      blocked: false,
+      reason: null,
+      key: k,
+      token,
+      acquiredAt: t,
+      expiresAt: entry.expiresAt,
+      release,
+    }
+  }
+
+  function release(key, token) {
+    const k = String(key || '').trim()
+    const cur = active.get(k)
+    if (!cur) return false
+    if (token !== undefined && cur.token !== token) return false
+    active.delete(k)
+    return true
+  }
+
+  function isInFlight(key, nowOverride) {
+    const k = String(key || '').trim()
+    if (!k) return false
+    const t = Number.isFinite(Number(nowOverride)) ? Number(nowOverride) : nowFn()
+    evictExpired(t)
+    return active.has(k)
+  }
+
+  async function run(key, fn, runOpts = {}) {
+    if (typeof fn !== 'function') throw new TypeError('turnGuard.run requires a callback function')
+    const guard = tryAcquire(key, runOpts.meta, runOpts.now)
+    if (!guard.ok) {
+      return { ok: false, skipped: 'TURN_IN_FLIGHT', key: guard.key, holder: guard.holder }
+    }
+    try {
+      const value = await fn(guard)
+      return { ok: true, value, key: guard.key, token: guard.token }
+    } finally {
+      guard.release()
+    }
+  }
+
+  function activeKeys(nowOverride) {
+    const t = Number.isFinite(Number(nowOverride)) ? Number(nowOverride) : nowFn()
+    evictExpired(t)
+    return [...active.keys()]
+  }
+
+  function clear() {
+    active.clear()
+  }
+
+  return { tryAcquire, release, isInFlight, run, activeKeys, clear }
+}
+
+/**
+ * End-to-end deterministic 0-token Attention Funnel decision.
+ */
+export function evaluateAttentionFunnel(event, ctx = {}) {
+  const c = ctx && typeof ctx === 'object' ? ctx : {}
+  const now = Number.isFinite(Number(c.now)) ? Number(c.now) : Date.now()
+  const tier = tierOf(event, c)
+  const emptyPassThrough = isEmptyPokeOrMention(event)
+  const hashSpam = isHashCommandSpam(event?.text, c)
+  const chatId = String(event?.chatId || c.chatId || '')
+  const channelKey = String(c.channelKey || event?.sessionId || chatId || '')
+
+  if (tier === 'noise') {
+    return {
+      pass: false,
+      tier,
+      action: 'drop',
+      reason: hashSpam.matched ? hashSpam.reason : 'noise-event',
+      emptyPassThrough: false,
+      hashSpam,
+      fishDensity: null,
+      inFlight: false,
+    }
+  }
+
+  let fishStatus = null
+  if (c.fishBreaker && typeof c.fishBreaker.check === 'function' && chatId) {
+    fishStatus = c.fishBreaker.check(chatId, now)
+  } else if (Array.isArray(c.recentMessages)) {
+    const stats = computeFishDensity(c.recentMessages, { ...c, now })
+    fishStatus = { ...stats, open: stats.tripped }
+  }
+
+  if (fishStatus && fishStatus.open) {
+    const ownerOverride = Boolean(event?.fromOwner && (tier === 'direct' || tier === 'mention'))
+    if (!ownerOverride) {
+      return {
+        pass: false,
+        tier,
+        action: 'cooldown',
+        reason: 'FISH_DENSITY_CIRCUIT_OPEN',
+        emptyPassThrough,
+        hashSpam,
+        fishDensity: fishStatus,
+        inFlight: false,
+      }
+    }
+  }
+
+  if (c.turnGuard && typeof c.turnGuard.isInFlight === 'function' && channelKey) {
+    if (c.turnGuard.isInFlight(channelKey, now)) {
+      return {
+        pass: false,
+        tier,
+        action: 'defer',
+        reason: 'TURN_IN_FLIGHT',
+        emptyPassThrough,
+        hashSpam,
+        fishDensity: fishStatus,
+        inFlight: true,
+      }
+    }
+  }
+
+  return {
+    pass: true,
+    tier,
+    action: 'wake',
+    reason: emptyPassThrough ? `empty-${tier}-passthrough` : `tier:${tier}`,
+    emptyPassThrough,
+    hashSpam,
+    fishDensity: fishStatus,
+    inFlight: false,
+  }
+}
+
+/**
+ * Filter inbound frames through the deterministic 0-token Attention Funnel.
+ */
+export function filterFramesByFunnel(frames, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {}
+  if (!Array.isArray(frames)) {
+    return { ok: false, code: 'BAD_FRAME', message: 'frames 必须是数组', kept: [], dropped: [], droppedByReason: {} }
+  }
+  const kept = []
+  const dropped = []
+  const droppedByReason = {}
+  const recentTextsByChat = new Map()
+  const recentWindow = Number.isFinite(Number(o.recentTextWindow)) ? Math.max(1, Math.floor(Number(o.recentTextWindow))) : 8
+
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i]
+    if (!f || typeof f !== 'object') {
+      dropped.push({ index: i, frame: f, tier: 'noise', reason: 'invalid-frame' })
+      droppedByReason['invalid-frame'] = (droppedByReason['invalid-frame'] || 0) + 1
+      continue
+    }
+    const chatId = String(f.chatId || '')
+    const recentTexts = recentTextsByChat.get(chatId) || []
+
+    if (o.fishBreaker && typeof o.fishBreaker.record === 'function' && chatId) {
+      o.fishBreaker.record(chatId, f, Number.isFinite(f.at) ? f.at : o.now)
+    }
+
+    const decision = evaluateAttentionFunnel(f, {
+      ...o,
+      now: Number.isFinite(f.at) ? f.at : o.now,
+      chatId,
+      recentTexts,
+    })
+
+    const txt = String(f.text == null ? '' : f.text).trim()
+    if (chatId && txt) {
+      recentTexts.push(txt)
+      if (recentTexts.length > recentWindow) recentTexts.splice(0, recentTexts.length - recentWindow)
+      recentTextsByChat.set(chatId, recentTexts)
+    }
+
+    if (!decision.pass) {
+      dropped.push({ index: i, id: f.id || null, chatId, tier: decision.tier, action: decision.action, reason: decision.reason })
+      droppedByReason[decision.reason] = (droppedByReason[decision.reason] || 0) + 1
+      continue
+    }
+
+    kept.push({ ...f, _funnelTier: decision.tier, _emptyPassThrough: decision.emptyPassThrough })
+  }
+
+  return { ok: true, kept, dropped, droppedByReason }
+}
+
+/**
+ * Filter frames via the 0-token Attention Funnel and coalesce surviving frames with tier annotations.
+ */
+export function coalesceWithFunnel(frames, opts = {}) {
+  const filtered = filterFramesByFunnel(frames, opts)
+  if (!filtered.ok) return filtered
+
+  const byId = new Map()
+  for (const f of filtered.kept) {
+    if (f && typeof f.id === 'string') byId.set(f.id, f)
+  }
+
+  const { funnel: _ignore, ...coalesceOpts } = opts && typeof opts === 'object' ? opts : {}
+  const res = coalesce(filtered.kept, coalesceOpts)
+  if (!res.ok) return res
+
+  const annotate = (ev) => {
+    let bestTier = 'noise'
+    let bestRank = -1
+    let hasEmptyPassThrough = false
+    const tiers = []
+    for (const fid of ev.frameIds) {
+      const f = byId.get(fid)
+      const t = (f && f._funnelTier) || 'ambient'
+      tiers.push(t)
+      const rank = TIER_PRIORITY[t] ?? 0
+      if (rank > bestRank) {
+        bestRank = rank
+        bestTier = t
+      }
+      if (f && f._emptyPassThrough) hasEmptyPassThrough = true
+    }
+    return { ...ev, tier: bestTier, tiers, hasEmptyPokeOrMention: hasEmptyPassThrough }
+  }
+
+  const events = res.events.map(annotate)
+  const open = res.open ? res.open.map(annotate) : null
+  return {
+    ok: true,
+    events,
+    open,
+    droppedCount: filtered.dropped.length,
+    dropped: filtered.dropped,
+    droppedByReason: filtered.droppedByReason,
+  }
 }

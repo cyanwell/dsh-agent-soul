@@ -6,6 +6,7 @@ use crate::config::{
 };
 use crate::events_panel::{render_events_panel, EventsPanelState, EVENTS_PANEL_UI_LABELS};
 use crate::galaxy::GalaxyDimension;
+use crate::lifecycle::TRAY_MENU_ITEMS;
 use crate::live2d::{discover_theme_assets, HotspotZone, Live2DAction, Live2DState};
 use crate::models::{
     DualCoreStatusResponse, FederationPeersResponse, HarnessesResponse, HealthResponse,
@@ -16,11 +17,13 @@ use crate::settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
     SETTINGS_PANEL_UI_LABELS,
 };
-use crate::soulrig_stage::SOULRIG_STAGE_UI_LABELS;
+use crate::soulrig_stage::{
+    SkinInteractionManifest, BUILTIN_MOTION_SPECS, SOULRIG_STAGE_UI_LABELS,
+};
 use crate::theme::{
     active_theme, apply_theme_for, build_cjk_font_definitions, build_dark_visuals,
     build_visuals_for, glass_card_frame, metric_tile, palette, set_active_theme, status_pill,
-    ThemeId,
+    wcag_contrast_ratio, ThemeId,
 };
 use crate::ui_kit::{
     action_pill_button, check_text_no_tofu_symbols, glass_card, layer_dock_pill, nav_pill_button,
@@ -265,25 +268,60 @@ fn check_visuals_dark_luma(v: &egui::Visuals) -> bool {
     v.dark_mode && surfaces_ok && text_ok
 }
 
+fn check_visuals_light_contrast(v: &egui::Visuals) -> bool {
+    let surfaces_ok = [
+        v.panel_fill,
+        v.window_fill,
+        v.faint_bg_color,
+        v.extreme_bg_color,
+        v.code_bg_color,
+        v.widgets.noninteractive.bg_fill,
+        v.widgets.inactive.bg_fill,
+    ]
+    .iter()
+    .all(|&c| perceived_luma(c) > 205.0);
+
+    let Some(text) = v.override_text_color else {
+        return false;
+    };
+    let text_dark = perceived_luma(text) < 60.0;
+    let contrast_panel = wcag_contrast_ratio(text, v.panel_fill) >= 7.0;
+    let contrast_window = wcag_contrast_ratio(text, v.window_fill) >= 7.0;
+    !v.dark_mode && surfaces_ok && text_dark && contrast_panel && contrast_window
+}
+
 /// 无头全套运行时自检（供 `--self-check` 与自动化 QA 验收使用，不弹出窗口，绝不泄露用户目录）。
 pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut checks = Vec::new();
 
-    // 1. 双世界暗玻璃主题构建与亮度基准校验（墨曜蝶影 + 大肥鱼·深海鲸歌）
+    // 1. 四套世界级主题构建与亮度/WCAG 对比度基准校验（3 暗 + 1 浅色宣纸琉璃 >= 7:1）
     let visuals = build_dark_visuals();
     let v_obsidian = build_visuals_for(ThemeId::YanqingObsidian);
     let v_whale = build_visuals_for(ThemeId::DeepSeekWhale);
+    let v_moon = build_visuals_for(ThemeId::MoonlightGlass);
+    let v_celadon = build_visuals_for(ThemeId::CeladonLight);
+    let celadon_contrast = v_celadon
+        .override_text_color
+        .map(|t| wcag_contrast_ratio(t, v_celadon.panel_fill))
+        .unwrap_or(0.0);
     let theme_ok = visuals.dark_mode
         && visuals.panel_fill == palette::BG_VOID
         && visuals.window_fill == palette::BG_CARD
+        && ThemeId::ALL.len() == 4
         && check_visuals_dark_luma(&v_obsidian)
         && check_visuals_dark_luma(&v_whale)
-        && v_obsidian.panel_fill != v_whale.panel_fill;
+        && check_visuals_dark_luma(&v_moon)
+        && check_visuals_light_contrast(&v_celadon)
+        && v_obsidian.panel_fill != v_whale.panel_fill
+        && v_obsidian.panel_fill != v_moon.panel_fill
+        && v_moon.panel_fill != v_whale.panel_fill
+        && v_celadon.panel_fill != v_obsidian.panel_fill;
     checks.push(CheckEntry {
         name: "theme_build",
         ok: theme_ok,
-        detail: "Dual-World dark glass themes verified (YanqingObsidian #080B12 + DeepSeekWhale #050E1E, all luma < 95)"
-            .to_string(),
+        detail: format!(
+            "4 themes verified: YanqingObsidian + DeepSeekWhale + MoonlightGlass (all dark luma < 95) + CeladonLight (light WCAG contrast {celadon_contrast:.1}:1 >= 7.0)"
+        ),
     });
 
     // 2. 中文字体发现与 FontDefinitions 注册校验
@@ -411,17 +449,23 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .all(|t| check_text_no_tofu_symbols(t.display_name()) && check_text_no_tofu_symbols(t.subtitle()))
         && SettingsSubTab::ALL
             .iter()
-            .all(|s| check_text_no_tofu_symbols(s.label_zh()));
-    let dark_widgets_ok = check_visuals_dark_luma(&v_obsidian) && check_visuals_dark_luma(&v_whale);
+            .all(|s| check_text_no_tofu_symbols(s.label_zh()))
+        && TRAY_MENU_ITEMS
+            .iter()
+            .all(|(_, s, _)| check_text_no_tofu_symbols(s));
+    let widgets_theme_ok = check_visuals_dark_luma(&v_obsidian)
+        && check_visuals_dark_luma(&v_whale)
+        && check_visuals_dark_luma(&v_moon)
+        && check_visuals_light_contrast(&v_celadon);
     checks.push(CheckEntry {
         name: "ui_kit_no_tofu_and_dark_widgets",
-        ok: shapes_drawn > 0 && labels_clean && dark_widgets_ok,
+        ok: shapes_drawn > 0 && labels_clean && widgets_theme_ok,
         detail: format!(
-            "icons={} dual_theme_shapes={} labels_clean={} dark_widgets={}",
+            "icons={} quad_theme_shapes={} labels_clean={} themes_visuals_ok={}",
             IconKind::ALL.len(),
             shapes_drawn,
             labels_clean,
-            dark_widgets_ok
+            widgets_theme_ok
         ),
     });
 
@@ -499,6 +543,45 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             theme_b_assets.pose_count(),
             theme_b_assets.backdrop.is_some(),
             dual_sm_ok
+        ),
+    });
+
+    // 11. 全 10 项 SoulRig 3D 动作编舞 + SurfCore #6 数据驱动 SkinInteractionManifest 命中自检
+    let all_10_motions_ok = BUILTIN_MOTION_SPECS.len() == 10
+        && BUILTIN_MOTION_SPECS.iter().all(|spec| {
+            studio_rig::motion::find_builtin_motion(spec.id).is_some()
+                && check_text_no_tofu_symbols(spec.full_zh)
+                && check_text_no_tofu_symbols(spec.short_zh)
+        });
+    let manifest = SkinInteractionManifest::builtin_default();
+    let manifest_roundtrip_ok = serde_json::to_string(&manifest)
+        .ok()
+        .and_then(|j| serde_json::from_str::<SkinInteractionManifest>(&j).ok())
+        .map(|m| m.regions.len() == 4)
+        .unwrap_or(false);
+    let manifest_hits_ok = manifest
+        .hit_test(0.66, 0.14)
+        .is_some_and(|r| r.id == "hairpin_butterfly" && r.motion_id == "butterfly_twirl")
+        && manifest
+            .hit_test(0.42, 0.12)
+            .is_some_and(|r| r.id == "head_pat" && r.motion_id == "shy_fidget")
+        && manifest
+            .hit_test(0.50, 0.27)
+            .is_some_and(|r| r.id == "cheek_poke" && r.motion_id == "wink_playful")
+        && manifest
+            .hit_test(0.50, 0.50)
+            .is_some_and(|r| r.id == "shoulder_tap" && r.motion_id == "wave_hello")
+        && manifest.hit_test(0.02, 0.98).is_none();
+    checks.push(CheckEntry {
+        name: "skin_manifest_and_10_motions",
+        ok: all_10_motions_ok && manifest_roundtrip_ok && manifest_hits_ok,
+        detail: format!(
+            "motions={} all_playable={} manifest_regions={} hit_test_ok={} json_roundtrip={}",
+            BUILTIN_MOTION_SPECS.len(),
+            all_10_motions_ok,
+            manifest.regions.len(),
+            manifest_hits_ok,
+            manifest_roundtrip_ok
         ),
     });
 
@@ -770,10 +853,10 @@ mod tests {
 
     #[test]
     fn test_13_ui_kit_icons_and_no_tofu_labels() {
-        // 1. 全部 23 种矢量图标与核心玻璃组件在双世界主题下均可无头渲染，无 panic 且产出图元
-        assert_eq!(IconKind::ALL.len(), 23);
+        // 1. 全部 27 种矢量图标与核心玻璃组件在 4 套主题下均可无头渲染，无 panic 且产出图元
+        assert_eq!(IconKind::ALL.len(), 27);
         let shapes = verify_headless_ui_kit_render();
-        assert!(shapes > 0, "无头渲染 23 种矢量图标与玻璃组件应生成有效图元");
+        assert!(shapes > 0, "无头渲染 27 种矢量图标与玻璃组件应生成有效图元");
 
         // 2. 易乱码 Unicode / Emoji 必须全部被拦截
         for bad in [
@@ -821,43 +904,76 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
+        assert_eq!(ThemeId::ALL.len(), 4);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
-            assert!(v.dark_mode, "主题 {:?} 必须为深色模式", theme);
-
-            let dark_surfaces: [(&str, Color32); 15] = [
-                ("panel_fill", v.panel_fill),
-                ("window_fill", v.window_fill),
-                ("faint_bg_color", v.faint_bg_color),
-                ("extreme_bg_color", v.extreme_bg_color),
-                ("code_bg_color", v.code_bg_color),
-                ("selection.bg_fill", v.selection.bg_fill),
-                ("noninteractive.bg_fill", v.widgets.noninteractive.bg_fill),
-                ("noninteractive.weak_bg_fill", v.widgets.noninteractive.weak_bg_fill),
-                ("inactive.bg_fill", v.widgets.inactive.bg_fill),
-                ("inactive.weak_bg_fill", v.widgets.inactive.weak_bg_fill),
-                ("hovered.bg_fill", v.widgets.hovered.bg_fill),
-                ("hovered.weak_bg_fill", v.widgets.hovered.weak_bg_fill),
-                ("active.bg_fill", v.widgets.active.bg_fill),
-                ("open.bg_fill", v.widgets.open.bg_fill),
-                ("open.weak_bg_fill", v.widgets.open.weak_bg_fill),
-            ];
-
-            for (name, col) in dark_surfaces {
-                let luma = perceived_luma(col);
+            if theme.is_light() {
+                assert!(!v.dark_mode, "浅色主题 {:?} 必须启用 Visuals::light()", theme);
+                let light_surfaces: [(&str, Color32); 5] = [
+                    ("panel_fill", v.panel_fill),
+                    ("window_fill", v.window_fill),
+                    ("faint_bg_color", v.faint_bg_color),
+                    ("extreme_bg_color", v.extreme_bg_color),
+                    ("code_bg_color", v.code_bg_color),
+                ];
+                for (name, col) in light_surfaces {
+                    let luma = perceived_luma(col);
+                    assert!(
+                        luma > 205.0,
+                        "浅色宣纸主题 {:?} 表面 {name} ({col:?}) 亮度 {luma:.1} 过暗",
+                        theme
+                    );
+                }
+                let primary_text = v.override_text_color.expect("浅色主题应设置墨色主文本");
                 assert!(
-                    luma < 95.0,
-                    "主题 {:?} 控件底色 {name} ({col:?}) 亮度 {luma:.1} 过高，必须处于深空暗色域，禁止白底/亮灰控件",
+                    perceived_luma(primary_text) < 60.0,
+                    "浅色主题 {:?} 主文字色应为高对比深墨色",
+                    theme
+                );
+                let ratio_panel = wcag_contrast_ratio(primary_text, v.panel_fill);
+                let ratio_window = wcag_contrast_ratio(primary_text, v.window_fill);
+                assert!(
+                    ratio_panel >= 7.0 && ratio_window >= 7.0,
+                    "浅色主题 {:?} WCAG 对比度不足 7:1 (panel={ratio_panel:.2}, window={ratio_window:.2})",
+                    theme
+                );
+            } else {
+                assert!(v.dark_mode, "深色主题 {:?} 必须为深色模式", theme);
+
+                let dark_surfaces: [(&str, Color32); 15] = [
+                    ("panel_fill", v.panel_fill),
+                    ("window_fill", v.window_fill),
+                    ("faint_bg_color", v.faint_bg_color),
+                    ("extreme_bg_color", v.extreme_bg_color),
+                    ("code_bg_color", v.code_bg_color),
+                    ("selection.bg_fill", v.selection.bg_fill),
+                    ("noninteractive.bg_fill", v.widgets.noninteractive.bg_fill),
+                    ("noninteractive.weak_bg_fill", v.widgets.noninteractive.weak_bg_fill),
+                    ("inactive.bg_fill", v.widgets.inactive.bg_fill),
+                    ("inactive.weak_bg_fill", v.widgets.inactive.weak_bg_fill),
+                    ("hovered.bg_fill", v.widgets.hovered.bg_fill),
+                    ("hovered.weak_bg_fill", v.widgets.hovered.weak_bg_fill),
+                    ("active.bg_fill", v.widgets.active.bg_fill),
+                    ("open.bg_fill", v.widgets.open.bg_fill),
+                    ("open.weak_bg_fill", v.widgets.open.weak_bg_fill),
+                ];
+
+                for (name, col) in dark_surfaces {
+                    let luma = perceived_luma(col);
+                    assert!(
+                        luma < 95.0,
+                        "主题 {:?} 控件底色 {name} ({col:?}) 亮度 {luma:.1} 过高，必须处于深空暗色域，禁止白底/亮灰控件",
+                        theme
+                    );
+                }
+
+                let primary_text = v.override_text_color.expect("应设置高对比主文本色");
+                assert!(
+                    perceived_luma(primary_text) > 200.0,
+                    "主题 {:?} 深空暗玻璃下主文字色亮度应高于 200",
                     theme
                 );
             }
-
-            let primary_text = v.override_text_color.expect("应设置高对比主文本色");
-            assert!(
-                perceived_luma(primary_text) > 200.0,
-                "主题 {:?} 深空暗玻璃下主文字色亮度应高于 200",
-                theme
-            );
         }
     }
 
@@ -1180,8 +1296,8 @@ mod tests {
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
         let cfg = LaunchConfig::parse_from(&args, |_| None).unwrap();
         let report = run_self_check(&cfg);
-        assert!(report.ok, "10 项自检应全部通过: {:?}", report.checks);
-        assert_eq!(report.checks.len(), 10, "应包含完整 10 项双世界旗舰主程序自检");
+        assert!(report.ok, "11 项自检应全部通过: {:?}", report.checks);
+        assert_eq!(report.checks.len(), 11, "应包含完整 11 项旗舰主程序自检");
         assert!(report
             .checks
             .iter()
@@ -1190,6 +1306,10 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "dual_theme_assets" && c.ok));
+        assert!(report
+            .checks
+            .iter()
+            .any(|c| c.name == "skin_manifest_and_10_motions" && c.ok));
 
         // 3. 无头 egui::Context 真实渲染 chat_panel / events_panel / settings_panel / setup_wizard / vital 3子页
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
@@ -1457,5 +1577,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_20_flagship_four_themes_manifest_and_ten_motions_contract() {
+        // 1. 4 套视觉主题闭环循环与短名/ID 往返
+        let mut cur = ThemeId::YanqingObsidian;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(ThemeId::from_str_id(cur.as_str()), cur);
+            assert!(check_text_no_tofu_symbols(cur.display_name()));
+            assert!(check_text_no_tofu_symbols(cur.short_label_zh()));
+            seen.push(cur);
+            cur = cur.next();
+        }
+        assert_eq!(cur, ThemeId::YanqingObsidian);
+        assert_eq!(seen.len(), 4);
+
+        // 2. 全部 10 项内置 3D 动作与 SkinInteractionManifest 4 区域合同
+        assert_eq!(BUILTIN_MOTION_SPECS.len(), 10);
+        for spec in BUILTIN_MOTION_SPECS {
+            assert!(
+                studio_rig::motion::find_builtin_motion(spec.id).is_some(),
+                "缺失内置 3D 动作: {}",
+                spec.id
+            );
+        }
+        let manifest = SkinInteractionManifest::builtin_default();
+        assert_eq!(manifest.regions.len(), 4);
+        assert_eq!(
+            manifest.hit_test(0.66, 0.14).map(|r| r.id.as_str()),
+            Some("hairpin_butterfly")
+        );
+        assert_eq!(
+            manifest.hit_test(0.42, 0.12).map(|r| r.id.as_str()),
+            Some("head_pat")
+        );
+        assert_eq!(
+            manifest.hit_test(0.50, 0.27).map(|r| r.id.as_str()),
+            Some("cheek_poke")
+        );
+        assert_eq!(
+            manifest.hit_test(0.50, 0.50).map(|r| r.id.as_str()),
+            Some("shoulder_tap")
+        );
     }
 }

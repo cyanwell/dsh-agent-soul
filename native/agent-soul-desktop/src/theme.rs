@@ -7,14 +7,18 @@ use std::fs;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-/// AgentSoul v4 Final（v2.0.0）双世界原生主题枚举：
-/// - `YanqingObsidian`：墨曜蝶影（冰蓝渐紫、蓝紫晶蝶银链、墨曜书房暖灯）
+/// AgentSoul v4 Final（v2.0.0）四界原生美学主题枚举：
+/// - `YanqingObsidian`：墨曜蝶影 · 暗夜极光（冰蓝渐紫、蓝紫晶蝶银链、墨曜书房暖灯）
 /// - `DeepSeekWhale`：大肥鱼 · 深海鲸歌（DeepSeek 钴蓝鲸尾、海沫丁达尔光、鎏金贝壳蕾丝）
+/// - `MoonlightGlass`：星穹月光 · 液态玻璃（深午夜靛紫虚空、冰蓝蝶紫虹彩玻璃边、银白星穹排版）
+/// - `CeladonLight`：月白青釉 · 浅色宣纸琉璃（温润月白宣纸面、宋青瓷翠与靛石板点缀、高对比墨韵排版）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeId {
     #[default]
     YanqingObsidian,
     DeepSeekWhale,
+    MoonlightGlass,
+    CeladonLight,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -44,12 +48,23 @@ pub struct ThemePalette {
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 2] = [ThemeId::YanqingObsidian, ThemeId::DeepSeekWhale];
+    pub const ALL: [ThemeId; 4] = [
+        ThemeId::YanqingObsidian,
+        ThemeId::DeepSeekWhale,
+        ThemeId::MoonlightGlass,
+        ThemeId::CeladonLight,
+    ];
+
+    pub fn is_light(self) -> bool {
+        matches!(self, ThemeId::CeladonLight)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             ThemeId::YanqingObsidian => "yanqing-obsidian",
             ThemeId::DeepSeekWhale => "deepseek-whale",
+            ThemeId::MoonlightGlass => "moonlight-glass",
+            ThemeId::CeladonLight => "celadon-light",
         }
     }
 
@@ -57,6 +72,10 @@ impl ThemeId {
         let s = raw.trim().to_ascii_lowercase();
         if s.contains("whale") || s.contains("deepseek") || s.contains("fish") || s.contains("鲸") {
             ThemeId::DeepSeekWhale
+        } else if s.contains("moonlight") || s.contains("glass") || s.contains("星穹") || s.contains("月光") {
+            ThemeId::MoonlightGlass
+        } else if s.contains("celadon") || s.contains("light") || s.contains("青釉") || s.contains("月白") || s.contains("宣纸") {
+            ThemeId::CeladonLight
         } else {
             ThemeId::YanqingObsidian
         }
@@ -66,6 +85,17 @@ impl ThemeId {
         match self {
             ThemeId::YanqingObsidian => "墨曜蝶影 · Obsidian",
             ThemeId::DeepSeekWhale => "大肥鱼 · 深海鲸歌",
+            ThemeId::MoonlightGlass => "星穹月光 · 液态玻璃",
+            ThemeId::CeladonLight => "月白青釉 · 浅色宣纸",
+        }
+    }
+
+    pub fn short_label_zh(self) -> &'static str {
+        match self {
+            ThemeId::YanqingObsidian => "蝶影",
+            ThemeId::DeepSeekWhale => "鲸歌",
+            ThemeId::MoonlightGlass => "月璃",
+            ThemeId::CeladonLight => "青釉",
         }
     }
 
@@ -73,6 +103,8 @@ impl ThemeId {
         match self {
             ThemeId::YanqingObsidian => "冰蓝紫发 · 晶蝶银链 · 墨曜天文书房",
             ThemeId::DeepSeekWhale => "钴蓝鲸尾 · 鎏金贝壳 · 深海极光水殿",
+            ThemeId::MoonlightGlass => "午夜靛紫 · 冰蓝蝶紫液态玻璃 · 星穹月晕",
+            ThemeId::CeladonLight => "温润宣纸 · 宋瓷影青琉璃 · 墨韵高对比",
         }
     }
 
@@ -80,6 +112,8 @@ impl ThemeId {
         match self {
             ThemeId::YanqingObsidian => "yanqing-obsidian",
             ThemeId::DeepSeekWhale => "deepseek-whale",
+            ThemeId::MoonlightGlass => "yanqing-obsidian",
+            ThemeId::CeladonLight => "yanqing-obsidian",
         }
     }
 
@@ -87,13 +121,17 @@ impl ThemeId {
         match self {
             ThemeId::YanqingObsidian => "bg-yanqing-sanctum.jpg",
             ThemeId::DeepSeekWhale => "bg-whale-abyss.jpg",
+            ThemeId::MoonlightGlass => "bg-yanqing-sanctum.jpg",
+            ThemeId::CeladonLight => "bg-yanqing-sanctum.jpg",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
             ThemeId::YanqingObsidian => ThemeId::DeepSeekWhale,
-            ThemeId::DeepSeekWhale => ThemeId::YanqingObsidian,
+            ThemeId::DeepSeekWhale => ThemeId::MoonlightGlass,
+            ThemeId::MoonlightGlass => ThemeId::CeladonLight,
+            ThemeId::CeladonLight => ThemeId::YanqingObsidian,
         }
     }
 
@@ -141,6 +179,48 @@ impl ThemeId {
                 text_secondary: Color32::from_rgb(0xA8, 0xC5, 0xE6),
                 text_muted: Color32::from_rgb(0x6D, 0x8F, 0xB8),
             },
+            ThemeId::MoonlightGlass => ThemePalette {
+                id: self,
+                bg_void: Color32::from_rgb(0x0A, 0x09, 0x1D),
+                bg_deep: Color32::from_rgb(0x05, 0x04, 0x12),
+                bg_card: Color32::from_rgb(0x13, 0x12, 0x2F),
+                bg_elevated: Color32::from_rgb(0x1C, 0x1B, 0x42),
+                bg_input: Color32::from_rgb(0x0E, 0x0D, 0x26),
+                bg_chrome: Color32::from_rgba_premultiplied(13, 12, 34, 236),
+                bg_glass: Color32::from_rgba_premultiplied(18, 17, 46, 206),
+                bg_glass_strong: Color32::from_rgba_premultiplied(21, 20, 52, 232),
+                bg_tray: Color32::from_rgba_premultiplied(10, 9, 28, 226),
+                border_glass: Color32::from_rgb(0x33, 0x35, 0x6B),
+                border_glow: Color32::from_rgba_premultiplied(147, 197, 253, 148),
+                accent_primary: Color32::from_rgb(0x9A, 0x8C, 0xFF),
+                accent_secondary: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                accent_highlight: Color32::from_rgb(0xC4, 0xB5, 0xFD),
+                accent_warm: Color32::from_rgb(0xF8, 0xFA, 0xFF),
+                text_primary: Color32::from_rgb(0xF5, 0xF8, 0xFF),
+                text_secondary: Color32::from_rgb(0xBC, 0xC8, 0xEE),
+                text_muted: Color32::from_rgb(0x7F, 0x8D, 0xBD),
+            },
+            ThemeId::CeladonLight => ThemePalette {
+                id: self,
+                bg_void: Color32::from_rgb(0xF3, 0xF7, 0xF4),
+                bg_deep: Color32::from_rgb(0xE1, 0xEB, 0xE6),
+                bg_card: Color32::from_rgb(0xFA, 0xFC, 0xFB),
+                bg_elevated: Color32::from_rgb(0xEC, 0xF3, 0xF0),
+                bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                bg_chrome: Color32::from_rgba_unmultiplied(245, 249, 247, 244),
+                bg_glass: Color32::from_rgba_unmultiplied(250, 253, 251, 232),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(253, 254, 253, 246),
+                bg_tray: Color32::from_rgba_unmultiplied(228, 238, 234, 238),
+                border_glass: Color32::from_rgb(0xBC, 0xD1, 0xC9),
+                border_glow: Color32::from_rgba_unmultiplied(31, 122, 110, 126),
+                accent_primary: Color32::from_rgb(0x1E, 0x7A, 0x6E),
+                accent_secondary: Color32::from_rgb(0x2B, 0x5E, 0x87),
+                accent_highlight: Color32::from_rgb(0x0E, 0x74, 0x90),
+                accent_warm: Color32::from_rgb(0xB4, 0x53, 0x09),
+                text_primary: Color32::from_rgb(0x12, 0x22, 0x26),
+                text_secondary: Color32::from_rgb(0x31, 0x49, 0x4E),
+                text_muted: Color32::from_rgb(0x55, 0x6D, 0x72),
+            },
         }
     }
 }
@@ -148,6 +228,8 @@ impl ThemeId {
 pub fn active_theme() -> ThemeId {
     match ACTIVE_THEME.load(Ordering::Relaxed) {
         1 => ThemeId::DeepSeekWhale,
+        2 => ThemeId::MoonlightGlass,
+        3 => ThemeId::CeladonLight,
         _ => ThemeId::YanqingObsidian,
     }
 }
@@ -160,8 +242,30 @@ pub fn set_active_theme(id: ThemeId) {
     let code = match id {
         ThemeId::YanqingObsidian => 0,
         ThemeId::DeepSeekWhale => 1,
+        ThemeId::MoonlightGlass => 2,
+        ThemeId::CeladonLight => 3,
     };
     ACTIVE_THEME.store(code, Ordering::Relaxed);
+}
+
+/// WCAG 2.1 相对亮度与对比度计算（供浅色宣纸与深色玻璃可读性门禁校验）。
+pub fn wcag_relative_luminance(c: Color32) -> f32 {
+    let to_lin = |v: u8| -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * to_lin(c.r()) + 0.7152 * to_lin(c.g()) + 0.0722 * to_lin(c.b())
+}
+
+pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let l1 = wcag_relative_luminance(fg);
+    let l2 = wcag_relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// 墨曜极光深色原生视觉色板（Obsidian Aurora v2 · 精确对齐 AgentSoul v4 设计规范）
@@ -333,25 +437,113 @@ pub fn build_dark_visuals() -> Visuals {
     v
 }
 
-/// 构建指定主题的深色 `egui::Visuals`（双世界均严格遵守暗玻璃亮度红线，杜绝白底/亮灰发白）。
+/// 构建指定主题的 `egui::Visuals`（3 深色玻璃主题严守暗玻璃亮度红线；`CeladonLight` 采用 `Visuals::light()` 与 >= 7:1 墨韵高对比度）。
 pub fn build_visuals_for(theme: ThemeId) -> Visuals {
     if theme == ThemeId::YanqingObsidian {
         return build_dark_visuals();
     }
     let tp = theme.palette();
+
+    if theme == ThemeId::CeladonLight {
+        let mut v = Visuals::light();
+        v.dark_mode = false;
+        v.override_text_color = Some(tp.text_primary);
+        v.panel_fill = tp.bg_void;
+        v.window_fill = tp.bg_card;
+        v.faint_bg_color = Color32::from_rgb(0xE8, 0xF1, 0xED);
+        v.extreme_bg_color = tp.bg_input;
+        v.code_bg_color = Color32::from_rgb(0xEC, 0xF3, 0xF0);
+        v.hyperlink_color = tp.accent_secondary;
+        v.warn_fg_color = tp.accent_warm;
+        v.error_fg_color = Color32::from_rgb(0xB9, 0x1C, 0x1C);
+
+        v.selection.bg_fill = Color32::from_rgba_unmultiplied(0xC6, 0xE6, 0xDF, 0xCC);
+        v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 0xC8));
+
+        v.window_corner_radius = CornerRadius::same(14);
+        v.window_stroke = Stroke::new(1.0_f32, tp.border_glass);
+        v.menu_corner_radius = CornerRadius::same(10);
+        v.window_shadow = Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x16, 0x35, 0x33, 0x24),
+        };
+        v.popup_shadow = Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0x16, 0x35, 0x33, 0x20),
+        };
+        v.text_cursor.stroke = Stroke::new(1.5_f32, tp.accent_primary);
+        v.resize_corner_size = 8.0;
+        v.clip_rect_margin = 4.0;
+        v.button_frame = true;
+        v.collapsing_header_frame = true;
+
+        v.widgets.noninteractive.bg_fill = tp.bg_card;
+        v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(0xEF, 0xF5, 0xF2);
+        v.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 165));
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_secondary);
+        v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
+        v.widgets.noninteractive.expansion = 0.0;
+
+        v.widgets.inactive.bg_fill = Color32::from_rgb(0xE9, 0xF2, 0xEE);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0xEE, 0xF5, 0xF2);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, tp.border_glass);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
+        v.widgets.inactive.corner_radius = CornerRadius::same(10);
+        v.widgets.inactive.expansion = 0.0;
+
+        v.widgets.hovered.bg_fill = Color32::from_rgb(0xDC, 0xEC, 0xE6);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xE3, 0xF0, 0xEB);
+        v.widgets.hovered.bg_stroke =
+            Stroke::new(1.1_f32, palette::with_alpha(tp.accent_primary, 0xCC));
+        v.widgets.hovered.fg_stroke = Stroke::new(1.1_f32, tp.text_primary);
+        v.widgets.hovered.corner_radius = CornerRadius::same(10);
+        v.widgets.hovered.expansion = 0.4;
+
+        v.widgets.active.bg_fill = Color32::from_rgb(0xCE, 0xE5, 0xDD);
+        v.widgets.active.weak_bg_fill = Color32::from_rgb(0xD7, 0xEA, 0xE3);
+        v.widgets.active.bg_stroke = Stroke::new(1.25_f32, tp.accent_primary);
+        v.widgets.active.fg_stroke = Stroke::new(1.2_f32, tp.text_primary);
+        v.widgets.active.corner_radius = CornerRadius::same(10);
+        v.widgets.active.expansion = 0.0;
+
+        v.widgets.open.bg_fill = Color32::from_rgb(0xE2, 0xEE, 0xE9);
+        v.widgets.open.weak_bg_fill = Color32::from_rgb(0xE8, 0xF2, 0xEE);
+        v.widgets.open.bg_stroke =
+            Stroke::new(1.1_f32, palette::with_alpha(tp.accent_secondary, 0xCC));
+        v.widgets.open.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
+        v.widgets.open.corner_radius = CornerRadius::same(10);
+        v.widgets.open.expansion = 0.0;
+
+        return v;
+    }
+
     let mut v = Visuals::dark();
     v.dark_mode = true;
     v.override_text_color = Some(tp.text_primary);
     v.panel_fill = tp.bg_void;
     v.window_fill = tp.bg_card;
-    v.faint_bg_color = Color32::from_rgb(0x0E, 0x20, 0x3D);
+    let is_moon = theme == ThemeId::MoonlightGlass;
+    v.faint_bg_color = if is_moon {
+        Color32::from_rgb(0x16, 0x15, 0x36)
+    } else {
+        Color32::from_rgb(0x0E, 0x20, 0x3D)
+    };
     v.extreme_bg_color = tp.bg_input;
     v.code_bg_color = tp.bg_input;
     v.hyperlink_color = tp.accent_secondary;
     v.warn_fg_color = tp.accent_highlight;
     v.error_fg_color = palette::SOFT_RED;
 
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x1D, 0x4E, 0x89, 0x8E);
+    v.selection.bg_fill = if is_moon {
+        Color32::from_rgba_unmultiplied(0x2F, 0x31, 0x6E, 0x96)
+    } else {
+        Color32::from_rgba_unmultiplied(0x1D, 0x4E, 0x89, 0x8E)
+    };
     v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_secondary, 0xC8));
 
     v.window_corner_radius = CornerRadius::same(14);
@@ -376,35 +568,73 @@ pub fn build_visuals_for(theme: ThemeId) -> Visuals {
     v.collapsing_header_frame = true;
 
     v.widgets.noninteractive.bg_fill = tp.bg_card;
-    v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(0x08, 0x15, 0x2B);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 140));
+    v.widgets.noninteractive.weak_bg_fill = if is_moon {
+        Color32::from_rgb(0x0E, 0x0D, 0x25)
+    } else {
+        Color32::from_rgb(0x08, 0x15, 0x2B)
+    };
+    v.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 140));
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_secondary);
     v.widgets.noninteractive.corner_radius = CornerRadius::same(10);
     v.widgets.noninteractive.expansion = 0.0;
 
-    v.widgets.inactive.bg_fill = Color32::from_rgb(0x0F, 0x22, 0x42);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x0D, 0x1E, 0x3A);
+    v.widgets.inactive.bg_fill = if is_moon {
+        Color32::from_rgb(0x18, 0x17, 0x3B)
+    } else {
+        Color32::from_rgb(0x0F, 0x22, 0x42)
+    };
+    v.widgets.inactive.weak_bg_fill = if is_moon {
+        Color32::from_rgb(0x14, 0x13, 0x33)
+    } else {
+        Color32::from_rgb(0x0D, 0x1E, 0x3A)
+    };
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, tp.border_glass);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
     v.widgets.inactive.corner_radius = CornerRadius::same(10);
     v.widgets.inactive.expansion = 0.0;
 
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x16, 0x30, 0x5A);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x13, 0x2A, 0x50);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.1_f32, palette::with_alpha(tp.accent_secondary, 0xCC));
+    v.widgets.hovered.bg_fill = if is_moon {
+        Color32::from_rgb(0x22, 0x21, 0x52)
+    } else {
+        Color32::from_rgb(0x16, 0x30, 0x5A)
+    };
+    v.widgets.hovered.weak_bg_fill = if is_moon {
+        Color32::from_rgb(0x1D, 0x1C, 0x47)
+    } else {
+        Color32::from_rgb(0x13, 0x2A, 0x50)
+    };
+    v.widgets.hovered.bg_stroke =
+        Stroke::new(1.1_f32, palette::with_alpha(tp.accent_secondary, 0xCC));
     v.widgets.hovered.fg_stroke = Stroke::new(1.1_f32, tp.accent_warm);
     v.widgets.hovered.corner_radius = CornerRadius::same(10);
     v.widgets.hovered.expansion = 0.4;
 
-    v.widgets.active.bg_fill = Color32::from_rgb(0x1B, 0x3B, 0x6E);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x17, 0x34, 0x61);
+    v.widgets.active.bg_fill = if is_moon {
+        Color32::from_rgb(0x2A, 0x28, 0x62)
+    } else {
+        Color32::from_rgb(0x1B, 0x3B, 0x6E)
+    };
+    v.widgets.active.weak_bg_fill = if is_moon {
+        Color32::from_rgb(0x24, 0x22, 0x56)
+    } else {
+        Color32::from_rgb(0x17, 0x34, 0x61)
+    };
     v.widgets.active.bg_stroke = Stroke::new(1.25_f32, tp.accent_highlight);
     v.widgets.active.fg_stroke = Stroke::new(1.2_f32, tp.accent_warm);
     v.widgets.active.corner_radius = CornerRadius::same(10);
     v.widgets.active.expansion = 0.0;
 
-    v.widgets.open.bg_fill = Color32::from_rgb(0x10, 0x24, 0x46);
-    v.widgets.open.weak_bg_fill = Color32::from_rgb(0x0E, 0x20, 0x3F);
+    v.widgets.open.bg_fill = if is_moon {
+        Color32::from_rgb(0x1A, 0x19, 0x40)
+    } else {
+        Color32::from_rgb(0x10, 0x24, 0x46)
+    };
+    v.widgets.open.weak_bg_fill = if is_moon {
+        Color32::from_rgb(0x16, 0x15, 0x38)
+    } else {
+        Color32::from_rgb(0x0E, 0x20, 0x3F)
+    };
     v.widgets.open.bg_stroke = Stroke::new(1.1_f32, palette::with_alpha(tp.accent_primary, 0xCC));
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
     v.widgets.open.corner_radius = CornerRadius::same(10);
@@ -549,13 +779,14 @@ pub fn metric_tile(
     subtitle: &str,
     accent: Color32,
 ) {
+    let tp = active_palette();
     glass_card_frame(Some(accent)).show(ui, |ui| {
         ui.set_min_width(184.0);
         ui.vertical(|ui| {
             ui.label(
                 egui::RichText::new(title)
                     .size(11.5)
-                    .color(palette::TEXT_MUTED),
+                    .color(tp.text_muted),
             );
             ui.add_space(4.0);
             ui.label(
@@ -568,7 +799,7 @@ pub fn metric_tile(
             ui.label(
                 egui::RichText::new(subtitle)
                     .size(11.0)
-                    .color(palette::TEXT_SECONDARY),
+                    .color(tp.text_secondary),
             );
         });
     });

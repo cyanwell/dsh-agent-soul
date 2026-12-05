@@ -1,8 +1,12 @@
 use crate::api::{ApiExtEvent, ApiHub};
+use crate::live2d::{Live2DAction, Live2DState, Live2DTextureBank};
 use crate::models::{
-    CacheTelemetrySnapshot, HarnessSubtaskItem, HealthResponse, PromptPreviewResponse,
+    CacheTelemetrySnapshot, HarnessSubtaskItem, HealthResponse, ImageView, PromptPreviewResponse,
     QuestionItem, SelectableModelsResponse, SessionEngineSnapshot, SessionFrame, SessionMeta,
     SetSessionModelRequest, SixSlotBreakdown, StatusResponse, TurnRequest, TurnStreamEvent,
+};
+use crate::soulrig_stage::{
+    find_motion_spec, SoulRigStageController, QUICK_COMPANION_MOTION_IDS,
 };
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
@@ -17,7 +21,10 @@ use egui::{
     TextFormat, Ui,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 /// 5 档思考强度配置（对应后端 `off / low / medium / high / max`）
 const REASONING_EFFORT_OPTIONS: [(&str, &str); 5] = [
@@ -76,7 +83,179 @@ pub(crate) const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "活跃子任务树",
     "暂无活跃子任务",
     "刷新引擎",
+    "灵境伴随",
+    "语音朗读",
+    "停止朗读",
+    "合成中…",
+    "悬浮",
+    "已悬浮",
+    "收起",
+    "展开",
+    "情绪联动",
+    "已归档",
+    "归档",
+    "恢复",
+    "删除",
+    "归档会话",
+    "删除会话",
+    "删除归档会话",
+    "恢复会话",
+    "贴图",
+    "待发送图片",
+    "图片预览",
 ];
+
+/// 根据助手回复内容语义自动匹配最具表现力的 3D 编舞动作与 Live2D 表情态。
+pub fn detect_reply_emotion_motion(text: &str) -> Option<(&'static str, Live2DAction)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let has_any = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
+
+    if has_any(&[
+        "竟然",
+        "居然",
+        "惊讶",
+        "没想到",
+        "出乎意料",
+        "惊艳",
+        "哇",
+        "surpris",
+        "whoa",
+        "unexpected",
+    ]) {
+        return Some(("surprised_recoil", Live2DAction::Alert));
+    }
+    if has_any(&[
+        "害羞",
+        "脸红",
+        "不好意思",
+        "谢谢你",
+        "多谢",
+        "一直都在",
+        "陪着你",
+        "陪伴",
+        "温暖",
+        "心动",
+        "shy",
+        "blush",
+        "thank you",
+    ]) {
+        return Some(("shy_fidget", Live2DAction::Happy));
+    }
+    if has_any(&[
+        "哈哈",
+        "嘻嘻",
+        "嘿嘿",
+        "眨眼",
+        "俏皮",
+        "开玩笑",
+        "彩蛋",
+        "小秘密",
+        "wink",
+        "playful",
+        "hehe",
+        "haha",
+    ]) {
+        return Some(("wink_playful", Live2DAction::Happy));
+    }
+    if has_any(&[
+        "蝴蝶",
+        "月蝶",
+        "月光",
+        "星穹",
+        "星海",
+        "优雅",
+        "翩翩",
+        "琉璃",
+        "butterfly",
+        "moonlight",
+        "graceful",
+    ]) {
+        return Some(("butterfly_twirl", Live2DAction::Butterfly));
+    }
+    if has_any(&[
+        "早安",
+        "晚安",
+        "你好",
+        "欢迎回来",
+        "早上好",
+        "晚上好",
+        "hello",
+        "good morning",
+        "good night",
+        "welcome back",
+    ]) {
+        return Some(("wave_hello", Live2DAction::Happy));
+    }
+    if has_any(&[
+        "完成",
+        "成功",
+        "通过",
+        "太棒",
+        "开心",
+        "祝贺",
+        "搞定",
+        "完美",
+        "恭喜",
+        "celebrat",
+        "congrat",
+        "awesome",
+        "all pass",
+    ]) {
+        return Some(("happy_cheer", Live2DAction::Happy));
+    }
+    if has_any(&[
+        "分析",
+        "思考",
+        "推理",
+        "排查",
+        "原因",
+        "建议",
+        "步骤",
+        "方案",
+        "架构",
+        "原理",
+        "analyz",
+        "think",
+        "investigat",
+        "architecture",
+    ]) {
+        return Some(("think_chin", Live2DAction::Think));
+    }
+    None
+}
+
+fn clean_reply_for_speech_or_whisper(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '`' | '*' | '#' | '>' | '[' | ']') {
+            continue;
+        }
+        let mapped = if ch.is_whitespace() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if raw.chars().count() > max_chars && !trimmed.is_empty() {
+        format!("{trimmed}…")
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionSortMode {
@@ -132,12 +311,235 @@ pub enum NoticeKind {
     Success,
 }
 
+/// 图片对话安全配额（与加固后端保持一致）
+pub const MAX_PENDING_IMAGES: usize = 6;
+pub const MAX_SINGLE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_TOTAL_IMAGES_BYTES: usize = 12 * 1024 * 1024;
+const MAX_CACHED_CHAT_TEXTURES: usize = 48;
+const MAX_INFLIGHT_IMG_DECODES: usize = 4;
+const MAX_DECODED_IMAGE_DIM: u32 = 12_000;
+const MAX_DECODED_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_CLIPBOARD_IMAGE_DIM: u32 = 2048;
+
+/// 对整段 base64 图像内容计算确定性 FNV-1a 64 位哈希（混入长度），
+/// 彻底避免前缀切片导致的 UTF-8 panic、进制溢出及等长前缀碰撞。
+pub fn image_content_hash(b64: &str) -> u64 {
+    let trimmed = b64.trim();
+    let bytes = trimmed.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= bytes.len() as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    h
+}
+
+/// 已发送或历史帧中的用户图片（不含纹理句柄，纹理统一由 `ChatPanelState` 有界 LRU 缓存管理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserImage {
+    pub media_type: String,
+    pub data: String,
+    pub size: [usize; 2],
+}
+
+/// 输入框上方等待发送的图片缩略图条目。
+pub struct PendingImage {
+    pub media_type: String,
+    pub data: String,
+    pub raw_bytes_len: usize,
+    pub thumb: egui::TextureHandle,
+    pub thumb_size: [usize; 2],
+}
+
+/// 统一放大预览灯箱状态（支持待发送缩略图与消息内历史图片）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLightbox {
+    Pending(usize),
+    Message { hash: u64, size: [usize; 2] },
+}
+
+/// 会话行操作菜单动作（活跃列表：归档 / 删除；归档箱：恢复 / 删除）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRowAction {
+    Archive,
+    Delete,
+    Restore,
+}
+
+enum ClipboardJobResult {
+    NoImage { silent: bool },
+    Ready {
+        media_type: String,
+        b64: String,
+        raw_bytes_len: usize,
+        color_image: egui::ColorImage,
+        size: [usize; 2],
+    },
+    Error(String),
+}
+
+struct DecodedImageJobResult {
+    hash: u64,
+    generation: u64,
+    color_image: Option<egui::ColorImage>,
+    size: [usize; 2],
+}
+
+/// RAII 并发解码线程计数器守卫，确保线程退出或异常时必然归还名额。
+struct InflightDecodeGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightDecodeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 安全解码历史消息中的 base64 图片：先校验图像尺寸头并施加内存上限，防范畸形图片解压炸弹。
+fn decode_chat_image_base64_safe(raw_b64: &str) -> Option<(egui::ColorImage, [usize; 2])> {
+    use base64::Engine as _;
+    let trimmed = raw_b64.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SINGLE_IMAGE_BYTES.saturating_mul(2) {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed.as_bytes())
+        .ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES.saturating_mul(2) {
+        return None;
+    }
+    let dim_reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = dim_reader.into_dimensions().ok()?;
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if w == 0
+        || h == 0
+        || w > MAX_DECODED_IMAGE_DIM
+        || h > MAX_DECODED_IMAGE_DIM
+        || pixels == 0
+        || pixels > MAX_DECODED_IMAGE_PIXELS
+    {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_PIXELS.saturating_mul(4));
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let rgba = img.to_rgba8();
+    let (rw, rh) = (rgba.width() as usize, rgba.height() as usize);
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    Some((
+        egui::ColorImage::from_rgba_unmultiplied([rw, rh], rgba.as_raw()),
+        [rw, rh],
+    ))
+}
+
+/// 仅在按下 `Ctrl+V` 且未按 `Alt` / `Shift` 时返回 `true`（兼容某些输入法下 egui 未下发 Key 事件的场景）。
+#[cfg(windows)]
+fn ctrl_v_physically_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
+    };
+    unsafe {
+        let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+        let v = (GetAsyncKeyState(VK_V as i32) as u16 & 0x8000) != 0;
+        let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+        let shift = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+        ctrl && v && !alt && !shift
+    }
+}
+
+#[cfg(not(windows))]
+fn ctrl_v_physically_down() -> bool {
+    false
+}
+
+/// 在后台线程读取系统剪贴板图片、必要时缩放并编码为 PNG + base64，同时生成 egui ColorImage。
+fn read_and_encode_clipboard_image_blocking(silent_if_no_image: bool) -> ClipboardJobResult {
+    use base64::Engine as _;
+    let Ok(mut cb) = arboard::Clipboard::new() else {
+        return ClipboardJobResult::NoImage {
+            silent: silent_if_no_image,
+        };
+    };
+    let Ok(img) = cb.get_image() else {
+        return ClipboardJobResult::NoImage {
+            silent: silent_if_no_image,
+        };
+    };
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 || w > 12_000 || h > 12_000 {
+        return ClipboardJobResult::Error("剪贴板图片尺寸超出支持范围".to_string());
+    }
+    let Some(buf) = image::RgbaImage::from_raw(w as u32, h as u32, img.bytes.into_owned()) else {
+        return ClipboardJobResult::Error("剪贴板位图缓冲区格式异常".to_string());
+    };
+    let mut dynimg = image::DynamicImage::ImageRgba8(buf);
+    if dynimg.width() > MAX_CLIPBOARD_IMAGE_DIM || dynimg.height() > MAX_CLIPBOARD_IMAGE_DIM {
+        dynimg = dynimg.resize(
+            MAX_CLIPBOARD_IMAGE_DIM,
+            MAX_CLIPBOARD_IMAGE_DIM,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+
+    let mut png: Vec<u8> = Vec::new();
+    {
+        let mut cursor = std::io::Cursor::new(&mut png);
+        if dynimg.write_to(&mut cursor, image::ImageFormat::Png).is_err() {
+            return ClipboardJobResult::Error("PNG 编码失败".to_string());
+        }
+    }
+    let media_type: &str;
+    let payload_bytes: Vec<u8>;
+    if png.len() <= MAX_SINGLE_IMAGE_BYTES {
+        media_type = "image/png";
+        payload_bytes = png;
+    } else {
+        // 若无损 PNG 仍超 4MB，自动降采一档保证单张不超后端 4MB 安全上限
+        let shrunk = dynimg.resize(1440, 1440, image::imageops::FilterType::Triangle);
+        let mut jpeg_or_png: Vec<u8> = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut jpeg_or_png);
+            let _ = shrunk.write_to(&mut cursor, image::ImageFormat::Jpeg);
+        }
+        if jpeg_or_png.is_empty() || jpeg_or_png.len() > MAX_SINGLE_IMAGE_BYTES {
+            return ClipboardJobResult::Error("单张图片压缩后仍超过 4 MB 上限，无法贴入".to_string());
+        }
+        dynimg = shrunk;
+        media_type = "image/jpeg";
+        payload_bytes = jpeg_or_png;
+    }
+
+    let rgba = dynimg.to_rgba8();
+    let (rw, rh) = (rgba.width() as usize, rgba.height() as usize);
+    let color_image = egui::ColorImage::from_rgba_unmultiplied([rw, rh], rgba.as_raw());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&payload_bytes);
+    ClipboardJobResult::Ready {
+        media_type: media_type.to_string(),
+        b64,
+        raw_bytes_len: payload_bytes.len(),
+        color_image,
+        size: [rw, rh],
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ChatEntry {
     User {
         text: String,
         time: Option<String>,
         is_steer: bool,
+        images: Vec<UserImage>,
     },
     Assistant {
         text: String,
@@ -254,10 +656,42 @@ pub struct ChatPanelState {
 
     // Live2D 实时流式口型能量包络（收到文字 delta 时脉冲突升，自然衰减）
     streaming_text_energy: f32,
+
+    // Chat 伴随灵境 PiP 与情绪自动驱动通道
+    pub companion_pip_expanded: bool,
+    pub pending_emotion_motion: Option<(&'static str, Live2DAction)>,
+    pub pending_companion_whisper: Option<String>,
+    pub pending_open_floating_companion: bool,
+    pub pending_companion_toast: Option<(String, bool)>,
+    last_emotion_analyzed_len: usize,
+
+    // 图片对话（异步非阻塞剪贴板读图 + 有界 LRU 纹理缓存 + 统一点击关闭灯箱）
+    pub pending_images: Vec<PendingImage>,
+    pub preview_lightbox: Option<ImageLightbox>,
+    clip_watch_armed: bool,
+    clip_busy: bool,
+    clip_tx: mpsc::Sender<ClipboardJobResult>,
+    clip_rx: mpsc::Receiver<ClipboardJobResult>,
+    image_texture_cache: Vec<(u64, egui::TextureHandle)>,
+    failed_image_hashes: HashSet<u64>,
+    decoding_image_hashes: HashSet<u64>,
+    inflight_decode_threads: Arc<AtomicUsize>,
+    image_cache_generation: u64,
+    img_decode_tx: mpsc::Sender<DecodedImageJobResult>,
+    img_decode_rx: mpsc::Receiver<DecodedImageJobResult>,
+
+    // 会话归档箱（活跃/归档切换 + 三点/右键菜单 + 归档只读横幅）
+    pub show_archived: bool,
+    pub archived_sessions: Vec<SessionMeta>,
+    pub viewing_archived_session: Option<SessionMeta>,
+    pub session_menu_id: Option<String>,
+    pub pending_session_action: Option<(String, SessionRowAction)>,
 }
 
 impl Default for ChatPanelState {
     fn default() -> Self {
+        let (clip_tx, clip_rx) = mpsc::channel();
+        let (img_decode_tx, img_decode_rx) = mpsc::channel();
         Self {
             initialized: false,
             sessions: Vec::new(),
@@ -311,6 +745,30 @@ impl Default for ChatPanelState {
             pending_engine_refresh: false,
             pending_open_settings: None,
             streaming_text_energy: 0.0,
+            companion_pip_expanded: true,
+            pending_emotion_motion: None,
+            pending_companion_whisper: None,
+            pending_open_floating_companion: false,
+            pending_companion_toast: None,
+            last_emotion_analyzed_len: 0,
+            pending_images: Vec::new(),
+            preview_lightbox: None,
+            clip_watch_armed: false,
+            clip_busy: false,
+            clip_tx,
+            clip_rx,
+            image_texture_cache: Vec::new(),
+            failed_image_hashes: HashSet::new(),
+            decoding_image_hashes: HashSet::new(),
+            inflight_decode_threads: Arc::new(AtomicUsize::new(0)),
+            image_cache_generation: 0,
+            img_decode_tx,
+            img_decode_rx,
+            show_archived: false,
+            archived_sessions: Vec::new(),
+            viewing_archived_session: None,
+            session_menu_id: None,
+            pending_session_action: None,
         }
     }
 }
@@ -406,6 +864,282 @@ impl ChatPanelState {
     /// 取出点击未配置模型触发的设置页直达请求，供 `main.rs` 消费并切换工作台。
     pub fn take_pending_open_settings(&mut self) -> Option<(Option<String>, String)> {
         self.pending_open_settings.take()
+    }
+
+    /// 取出对话情绪分析触发的 3D 动作与表情联动指令，供主循环同步到 SoulRig 与悬浮桌宠。
+    pub fn take_pending_emotion_motion(&mut self) -> Option<(&'static str, Live2DAction)> {
+        self.pending_emotion_motion.take()
+    }
+
+    /// 取出最近助手回复提炼出的伴随轻语（供悬浮桌宠头顶气泡同步呈现）。
+    pub fn take_pending_companion_whisper(&mut self) -> Option<String> {
+        self.pending_companion_whisper.take()
+    }
+
+    /// 取出 PiP 卡片上点击「悬浮」按钮触发的透明悬浮桌宠切换请求。
+    pub fn take_pending_open_floating_companion(&mut self) -> bool {
+        std::mem::take(&mut self.pending_open_floating_companion)
+    }
+
+    /// 取出 PiP 伴随语音/交互产生的 Toast 反馈。
+    pub fn take_pending_companion_toast(&mut self) -> Option<(String, bool)> {
+        self.pending_companion_toast.take()
+    }
+
+    /// 获取当前对话流中最近一条非空助手正文（供一键语音朗读使用）。
+    pub fn latest_assistant_reply_text(&self) -> Option<String> {
+        self.messages.iter().rev().find_map(|entry| match entry {
+            ChatEntry::Assistant { text, .. } => {
+                let cleaned = clean_reply_for_speech_or_whisper(text, 240);
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// 快捷键 `Ctrl+N` 入口：立即创建新对话会话（若无并发创建请求）。
+    pub fn trigger_new_session(&mut self, api: &ApiHub) {
+        self.ensure_loaded(api);
+        self.viewing_archived_session = None;
+        if !self.create_session_busy {
+            self.create_session_busy = true;
+            api.create_session(None);
+        }
+    }
+
+    /// 切换会话时释放有界 GPU 图片纹理缓存，并递增代数屏蔽上一会话的在途解码回调。
+    pub fn clear_session_image_cache(&mut self) {
+        self.image_texture_cache.clear();
+        self.failed_image_hashes.clear();
+        self.decoding_image_hashes.clear();
+        self.image_cache_generation = self.image_cache_generation.wrapping_add(1);
+        if matches!(self.preview_lightbox, Some(ImageLightbox::Message { .. })) {
+            self.preview_lightbox = None;
+        }
+    }
+
+    /// 将解码好的纹理压入有界 LRU 缓存（上限 `MAX_CACHED_CHAT_TEXTURES`）。
+    fn put_cached_chat_texture(&mut self, hash: u64, tex: egui::TextureHandle) {
+        if let Some(pos) = self.image_texture_cache.iter().position(|(k, _)| *k == hash) {
+            let _ = self.image_texture_cache.remove(pos);
+        }
+        self.image_texture_cache.push((hash, tex));
+        if self.image_texture_cache.len() > MAX_CACHED_CHAT_TEXTURES {
+            let overflow = self.image_texture_cache.len() - MAX_CACHED_CHAT_TEXTURES;
+            self.image_texture_cache.drain(0..overflow);
+        }
+    }
+
+    /// 只读查询缓存纹理（不调整 LRU 顺序，用于滚出屏幕的历史图片保持稳定布局高度）。
+    fn peek_cached_chat_texture(&self, hash: u64) -> Option<egui::TextureHandle> {
+        self.image_texture_cache
+            .iter()
+            .find(|(k, _)| *k == hash)
+            .map(|(_, tex)| tex.clone())
+    }
+
+    /// 命中可视图片时将其提升至 LRU 尾部，避免被屏幕外图片驱逐。
+    fn touch_cached_chat_texture(&mut self, hash: u64) {
+        if let Some(pos) = self.image_texture_cache.iter().position(|(k, _)| *k == hash) {
+            if pos + 1 < self.image_texture_cache.len() {
+                let entry = self.image_texture_cache.remove(pos);
+                self.image_texture_cache.push(entry);
+            }
+        }
+    }
+
+    fn lookup_cached_chat_texture(&mut self, hash: u64) -> Option<egui::TextureHandle> {
+        let pos = self.image_texture_cache.iter().position(|(k, _)| *k == hash)?;
+        let entry = self.image_texture_cache.remove(pos);
+        let tex = entry.1.clone();
+        self.image_texture_cache.push(entry);
+        Some(tex)
+    }
+
+    fn is_chat_image_failed(&self, hash: u64) -> bool {
+        self.failed_image_hashes.contains(&hash)
+    }
+
+    /// 仅针对当前可视区内的未缓存历史图片，按并发上限 `MAX_INFLIGHT_IMG_DECODES` 节流派发后台解码。
+    fn request_chat_image_decode_if_room(&mut self, ctx: &egui::Context, hash: u64, b64: &str) {
+        if self.failed_image_hashes.contains(&hash) || self.decoding_image_hashes.contains(&hash) {
+            return;
+        }
+        // 严格控制并发解码 OS 线程数，防止超长多图会话触发线程风暴
+        let cur_inflight = self.inflight_decode_threads.load(Ordering::SeqCst);
+        if cur_inflight >= MAX_INFLIGHT_IMG_DECODES
+            || self.decoding_image_hashes.len() >= MAX_INFLIGHT_IMG_DECODES
+        {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            return;
+        }
+        self.decoding_image_hashes.insert(hash);
+        self.inflight_decode_threads.fetch_add(1, Ordering::SeqCst);
+        let inflight = Arc::clone(&self.inflight_decode_threads);
+        let tx = self.img_decode_tx.clone();
+        let raw_b64 = b64.trim().to_string();
+        let generation = self.image_cache_generation;
+        let repaint_ctx = ctx.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("agentsoul-img-decode".to_string())
+            .spawn(move || {
+                let _guard = InflightDecodeGuard(inflight);
+                let decoded = decode_chat_image_base64_safe(&raw_b64);
+                let res = match decoded {
+                    Some((ci, size)) => DecodedImageJobResult {
+                        hash,
+                        generation,
+                        color_image: Some(ci),
+                        size,
+                    },
+                    None => DecodedImageJobResult {
+                        hash,
+                        generation,
+                        color_image: None,
+                        size: [0, 0],
+                    },
+                };
+                let _ = tx.send(res);
+                repaint_ctx.request_repaint();
+            });
+        if spawn_res.is_err() {
+            // 线程创建失败时立即归还计数与状态位，避免永久卡在“解码中...”
+            self.inflight_decode_threads.fetch_sub(1, Ordering::SeqCst);
+            self.decoding_image_hashes.remove(&hash);
+            ctx.request_repaint_after(Duration::from_millis(240));
+        }
+    }
+
+    /// 后台线程异步读取剪贴板图片并 PNG 编码（绝不阻塞 60fps UI 主线程）。
+    fn request_clipboard_image_async(&mut self, ctx: &egui::Context, silent_if_no_image: bool) {
+        if self.clip_busy {
+            return;
+        }
+        if self.pending_images.len() >= MAX_PENDING_IMAGES {
+            if !silent_if_no_image {
+                self.pending_companion_toast = Some((
+                    format!("单条消息最多附加 {MAX_PENDING_IMAGES} 张图片"),
+                    false,
+                ));
+            }
+            return;
+        }
+        self.clip_busy = true;
+        let tx = self.clip_tx.clone();
+        let repaint_ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("agentsoul-clip-img".to_string())
+            .spawn(move || {
+                let res = read_and_encode_clipboard_image_blocking(silent_if_no_image);
+                let _ = tx.send(res);
+                repaint_ctx.request_repaint();
+            })
+            .is_err()
+        {
+            self.clip_busy = false;
+        }
+    }
+
+    /// 安全删除第 `idx` 张待发送缩略图，并同步修正或关闭预览灯箱索引，防止越界/错图。
+    pub fn remove_pending_image(&mut self, idx: usize) {
+        if idx >= self.pending_images.len() {
+            return;
+        }
+        self.pending_images.remove(idx);
+        if let Some(ImageLightbox::Pending(cur)) = self.preview_lightbox {
+            if cur == idx {
+                self.preview_lightbox = None;
+            } else if cur > idx {
+                self.preview_lightbox = Some(ImageLightbox::Pending(cur - 1));
+            }
+        }
+    }
+
+    /// 每帧回收后台剪贴板编码与历史图片解码结果。
+    fn drain_async_image_workers(&mut self, ctx: &egui::Context) {
+        while let Ok(res) = self.clip_rx.try_recv() {
+            self.clip_busy = false;
+            match res {
+                ClipboardJobResult::NoImage { silent } => {
+                    if !silent {
+                        self.pending_companion_toast =
+                            Some(("剪贴板中没有可用图片".to_string(), false));
+                    }
+                }
+                ClipboardJobResult::Error(msg) => {
+                    self.pending_companion_toast = Some((msg, false));
+                }
+                ClipboardJobResult::Ready {
+                    media_type,
+                    b64,
+                    raw_bytes_len,
+                    color_image,
+                    size,
+                } => {
+                    if self.pending_images.len() >= MAX_PENDING_IMAGES {
+                        self.pending_companion_toast = Some((
+                            format!("单条消息最多附加 {MAX_PENDING_IMAGES} 张图片"),
+                            false,
+                        ));
+                        continue;
+                    }
+                    let cur_total: usize =
+                        self.pending_images.iter().map(|p| p.raw_bytes_len).sum();
+                    if cur_total.saturating_add(raw_bytes_len) > MAX_TOTAL_IMAGES_BYTES {
+                        self.pending_companion_toast = Some((
+                            "待发送图片总大小超过 12 MB 上限，请先移除部分图片".to_string(),
+                            false,
+                        ));
+                        continue;
+                    }
+                    let hash = image_content_hash(&b64);
+                    let tex = ctx.load_texture(
+                        format!("paste_thumb_{hash:016x}"),
+                        color_image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.pending_images.push(PendingImage {
+                        media_type,
+                        data: b64,
+                        raw_bytes_len,
+                        thumb: tex,
+                        thumb_size: size,
+                    });
+                }
+            }
+        }
+
+        while let Ok(res) = self.img_decode_rx.try_recv() {
+            // 忽略来自旧会话缓存代数的迟到解码结果，杜绝跨会话纹理串台
+            if res.generation != self.image_cache_generation {
+                continue;
+            }
+            self.decoding_image_hashes.remove(&res.hash);
+            if let Some(ci) = res.color_image {
+                let tex = ctx.load_texture(
+                    format!("chat_img_{:016x}", res.hash),
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.put_cached_chat_texture(res.hash, tex);
+                // 同步回填历史消息内图片的真实尺寸，便于灯箱精确缩放与稳定占位
+                for entry in &mut self.messages {
+                    if let ChatEntry::User { images, .. } = entry {
+                        for im in images {
+                            if image_content_hash(&im.data) == res.hash {
+                                im.size = res.size;
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.failed_image_hashes.insert(res.hash);
+            }
+        }
     }
 
     /// 判定一份缓存遥测快照是否已完成真实采样（兜底全 0 初始空快照，避免误亮红色 0% 与假 0 tok）。
@@ -519,6 +1253,101 @@ impl ChatPanelState {
                 None
             }
 
+            ApiExtEvent::SessionsArchived(res) => {
+                self.sessions_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.archived_sessions = list.sessions.clone();
+                        self.sessions_error = list.error.clone();
+                    }
+                    Err(e) => {
+                        self.sessions_error = Some(format!("读取归档箱失败: {e}"));
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::SessionArchived { session_id, result } => match result {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    self.sessions.retain(|s| s.id != *session_id);
+                    if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.selected_session_id = None;
+                        self.selected_session_title = None;
+                        self.messages.clear();
+                        self.tool_trace.clear();
+                        self.clear_session_image_cache();
+                    }
+                    Some((format!("已归档会话 {}", short_id(session_id)), true))
+                }
+                Ok(v) => {
+                    let err = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("服务端未确认归档成功");
+                    Some((format!("归档失败: {err}"), false))
+                }
+                Err(e) => Some((format!("归档失败: {e}"), false)),
+            },
+
+            ApiExtEvent::SessionRestored { session_id, result } => match result {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    self.archived_sessions.retain(|s| s.id != *session_id);
+                    if self
+                        .viewing_archived_session
+                        .as_ref()
+                        .is_some_and(|m| m.id == *session_id)
+                    {
+                        self.viewing_archived_session = None;
+                        self.show_archived = false;
+                    }
+                    Some((format!("已恢复会话 {}", short_id(session_id)), true))
+                }
+                Ok(v) => {
+                    let err = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("服务端未确认恢复成功");
+                    Some((format!("恢复失败: {err}"), false))
+                }
+                Err(e) => Some((format!("恢复失败: {e}"), false)),
+            },
+
+            ApiExtEvent::SessionDeleted { session_id, result } => match result {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    self.sessions.retain(|s| s.id != *session_id);
+                    self.archived_sessions.retain(|s| s.id != *session_id);
+                    if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.selected_session_id = None;
+                        self.selected_session_title = None;
+                        self.messages.clear();
+                        self.tool_trace.clear();
+                        self.clear_session_image_cache();
+                    }
+                    if self
+                        .viewing_archived_session
+                        .as_ref()
+                        .is_some_and(|m| m.id == *session_id)
+                    {
+                        self.viewing_archived_session = None;
+                    }
+                    Some((format!("已彻底删除会话 {}", short_id(session_id)), true))
+                }
+                Ok(v) => {
+                    let err = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("服务端未确认删除成功");
+                    Some((format!("删除失败: {err}"), false))
+                }
+                Err(e) => Some((format!("删除失败: {e}"), false)),
+            },
+
             ApiExtEvent::SessionCreated(res) => {
                 self.create_session_busy = false;
                 match res {
@@ -550,11 +1379,23 @@ impl ChatPanelState {
                             return Some((format!("已创建新会话 {}", short_id(&sid)), true));
                         }
                         if let Some(err) = &resp.error {
+                            if let Some(unsent) = self.pending_first_message.take() {
+                                if self.input_text.is_empty() && !unsent.is_empty() {
+                                    self.input_text = unsent;
+                                }
+                            }
                             return Some((format!("新建会话失败: {err}"), false));
                         }
                         Some(("新建会话完成".to_string(), true))
                     }
-                    Err(e) => Some((format!("新建会话失败: {e}"), false)),
+                    Err(e) => {
+                        if let Some(unsent) = self.pending_first_message.take() {
+                            if self.input_text.is_empty() && !unsent.is_empty() {
+                                self.input_text = unsent;
+                            }
+                        }
+                        Some((format!("新建会话失败: {e}"), false))
+                    }
                 }
             }
 
@@ -844,6 +1685,7 @@ impl ChatPanelState {
                 self.active_max_steps = ms;
                 self.active_unlimited = ms == 0;
                 self.step_limit_banner = None;
+                self.last_emotion_analyzed_len = 0;
                 self.ensure_streaming_assistant();
                 self.auto_scroll_bottom = true;
                 None
@@ -893,6 +1735,18 @@ impl ChatPanelState {
                         (0.56 + (chars_n as f32).min(12.0) * 0.032).clamp(0.52, 0.96)
                     };
                     self.streaming_text_energy = self.streaming_text_energy.max(boost);
+
+                    if let Some(ChatEntry::Assistant { text, .. }) = self.messages.last() {
+                        let cur_len = text.chars().count();
+                        if (self.last_emotion_analyzed_len == 0 && cur_len >= 12)
+                            || cur_len >= self.last_emotion_analyzed_len.saturating_add(120)
+                        {
+                            self.last_emotion_analyzed_len = cur_len;
+                            if let Some(emo) = detect_reply_emotion_motion(text) {
+                                self.pending_emotion_motion = Some(emo);
+                            }
+                        }
+                    }
                 }
                 self.auto_scroll_bottom = true;
                 None
@@ -1145,6 +1999,17 @@ impl ChatPanelState {
                 self.streaming = false;
                 self.abort_busy = false;
                 self.finish_streaming_assistant();
+                if let Some(latest_reply) = self.latest_assistant_reply_text() {
+                    if self.pending_emotion_motion.is_none() {
+                        if let Some(emo) = detect_reply_emotion_motion(&latest_reply) {
+                            self.pending_emotion_motion = Some(emo);
+                        }
+                    }
+                    let whisper = clean_reply_for_speech_or_whisper(&latest_reply, 42);
+                    if !whisper.is_empty() {
+                        self.pending_companion_whisper = Some(whisper);
+                    }
+                }
                 let st = step.map(|s| format!("第 {s} 步 ")).unwrap_or_default();
                 let sg = stage
                     .as_deref()
@@ -1182,6 +2047,17 @@ impl ChatPanelState {
                 self.streaming = false;
                 self.abort_busy = false;
                 self.finish_streaming_assistant();
+                if let Some(latest_reply) = self.latest_assistant_reply_text() {
+                    if self.pending_emotion_motion.is_none() {
+                        if let Some(emo) = detect_reply_emotion_motion(&latest_reply) {
+                            self.pending_emotion_motion = Some(emo);
+                        }
+                    }
+                    let whisper = clean_reply_for_speech_or_whisper(&latest_reply, 42);
+                    if !whisper.is_empty() {
+                        self.pending_companion_whisper = Some(whisper);
+                    }
+                }
                 if let Some(s) = steps {
                     self.current_step = *s;
                 }
@@ -1280,14 +2156,26 @@ impl ChatPanelState {
         }
     }
 
-    /// 触发发送消息或流式插话纠偏。
+    /// 触发发送消息（支持纯文本、纯图片或图文混排）或流式插话纠偏。
     fn trigger_send_or_steer(&mut self, api: &ApiHub) {
         let trimmed = self.input_text.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && self.pending_images.is_empty() {
+            return;
+        }
+        if self.viewing_archived_session.is_some() {
+            self.pending_companion_toast = Some((
+                "当前处于已归档会话只读视图，请先点击「恢复会话」后再发送消息".to_string(),
+                false,
+            ));
             return;
         }
 
         if self.streaming {
+            if trimmed.is_empty() {
+                self.pending_companion_toast =
+                    Some(("流式运行中插话纠偏需要输入文字指令".to_string(), false));
+                return;
+            }
             if let Some(sid) = self
                 .streaming_session_id
                 .clone()
@@ -1299,6 +2187,7 @@ impl ChatPanelState {
                     text: trimmed.clone(),
                     time: Some("实时插话".to_string()),
                     is_steer: true,
+                    images: Vec::new(),
                 });
                 self.auto_scroll_bottom = true;
                 api.steer_turn(sid, trimmed);
@@ -1310,11 +2199,13 @@ impl ChatPanelState {
             self.input_text.clear();
             self.launch_user_turn(api, sid, trimmed);
         } else {
-            // 尚未选中会话时，先静默创建会话并暂存首句待发送
+            // 尚未选中会话时，先静默创建会话并暂存首句（含纯图片空串）待发送
             self.input_text.clear();
             self.pending_first_message = Some(trimmed);
-            self.create_session_busy = true;
-            api.create_session(None);
+            if !self.create_session_busy {
+                self.create_session_busy = true;
+                api.create_session(None);
+            }
         }
     }
 
@@ -1330,10 +2221,32 @@ impl ChatPanelState {
 
     fn launch_user_turn(&mut self, api: &ApiHub, sid: String, text: String) {
         self.step_limit_banner = None;
+        self.viewing_archived_session = None;
+        let drained_pending = std::mem::take(&mut self.pending_images);
+        if matches!(self.preview_lightbox, Some(ImageLightbox::Pending(_))) {
+            self.preview_lightbox = None;
+        }
+        let mut sent_images: Vec<UserImage> = Vec::with_capacity(drained_pending.len());
+        let mut req_images: Vec<ImageView> = Vec::with_capacity(drained_pending.len());
+        for p in drained_pending {
+            let hash = image_content_hash(&p.data);
+            self.put_cached_chat_texture(hash, p.thumb);
+            req_images.push(ImageView {
+                media_type: p.media_type.clone(),
+                data: p.data.clone(),
+            });
+            sent_images.push(UserImage {
+                media_type: p.media_type,
+                data: p.data,
+                size: p.thumb_size,
+            });
+        }
+
         self.messages.push(ChatEntry::User {
             text: text.clone(),
             time: None,
             is_steer: false,
+            images: sent_images,
         });
         self.messages.push(ChatEntry::Assistant {
             text: String::new(),
@@ -1350,11 +2263,17 @@ impl ChatPanelState {
         self.active_unlimited = ms == Some(0);
         self.auto_scroll_bottom = true;
         self.enforce_reasoning_capability();
-        let req = TurnRequest::new(sid, Some(text), ms, false).with_model_override(
+        let opt_text = if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        };
+        let mut req = TurnRequest::new(sid, opt_text, ms, false).with_model_override(
             self.selected_provider.clone(),
             self.selected_model.clone(),
             Some(self.effective_reasoning_effort()),
         );
+        req.images = req_images;
         api.start_turn_stream_with_request(req);
     }
 
@@ -1383,7 +2302,17 @@ impl ChatPanelState {
     }
 }
 
-/// 渲染原生真 SSE 流式对话 & 完全体 Harness 三栏墨曜极光工作台。
+/// Chat 右侧实时 60fps SoulRig 伴随画中画上下文。
+pub struct ChatCompanionContext<'a> {
+    pub live2d: &'a mut Live2DState,
+    pub live2d_bank: &'a Live2DTextureBank,
+    pub soulrig: &'a mut SoulRigStageController,
+    pub frame_id: u64,
+    pub dt: f32,
+    pub floating_open: bool,
+}
+
+/// 渲染原生真 SSE 流式对话 & 完全体 Harness 三栏墨曜极光工作台（兼容无伴随 PiP 调用）。
 pub fn render_chat_panel(
     ui: &mut Ui,
     api: &ApiHub,
@@ -1392,15 +2321,29 @@ pub fn render_chat_panel(
     status: Option<&StatusResponse>,
     elapsed: f32,
 ) {
-    state.ensure_loaded(api);
+    render_chat_panel_with_companion(ui, api, state, health, status, elapsed, None);
+}
 
-    // 若之前自动创建了会话并挂起了首句，立即发出首轮流式请求
-    if let (Some(sid), Some(first_msg)) = (
-        state.selected_session_id.clone(),
-        state.pending_first_message.take(),
-    ) {
-        if !state.streaming {
-            state.launch_user_turn(api, sid, first_msg);
+/// 渲染原生真 SSE 流式对话工作台，并在右栏顶部嵌入实时 60fps SoulRig 伴随 PiP 与声波光环。
+pub fn render_chat_panel_with_companion(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    health: Option<&HealthResponse>,
+    status: Option<&StatusResponse>,
+    elapsed: f32,
+    mut companion: Option<ChatCompanionContext<'_>>,
+) {
+    state.ensure_loaded(api);
+    state.drain_async_image_workers(ui.ctx());
+
+    // 若之前自动创建了会话并挂起了首句（支持纯文字、纯图片或图文混排），
+    // 严格在非流式且会话 ID 已就绪时才 take，绝不因元组求值提前吞掉首句
+    if !state.streaming {
+        if let Some(sid) = state.selected_session_id.clone() {
+            if let Some(first_msg) = state.pending_first_message.take() {
+                state.launch_user_turn(api, sid, first_msg);
+            }
         }
     }
 
@@ -1449,21 +2392,32 @@ pub fn render_chat_panel(
             },
         );
 
-        // ── 右栏：实时体征 + 待你拍板 ask_user + 实时工具轨迹 (252px) ───────
+        // ── 右栏：60fps 灵境伴随 PiP + 实时体征 + ask_user + 工具轨迹 (252px) ──
         ui.allocate_ui_with_layout(
             vec2(right_w, total_h),
             Layout::top_down(Align::Min),
             |ui| {
                 render_right_telemetry_column(
-                    ui, api, state, health, status, right_w, total_h, elapsed,
+                    ui,
+                    api,
+                    state,
+                    health,
+                    status,
+                    right_w,
+                    total_h,
+                    elapsed,
+                    companion.as_mut(),
                 );
             },
         );
     });
 
-    // ── Prompt 预览暗玻璃模态窗 ───────────────────────────────────────────
+    // ── Prompt 预览暗玻璃模态窗与统一图片灯箱浮层 ─────────────────────────
     if state.prompt_modal_open {
         render_prompt_preview_modal(ui.ctx(), api, state, elapsed);
+    }
+    if state.preview_lightbox.is_some() {
+        render_image_lightbox_overlay(ui.ctx(), state, elapsed);
     }
 }
 
@@ -1553,7 +2507,7 @@ fn render_left_sessions_column(
 
     child.add_space(7.0);
 
-    // 排序切换胶囊收纳于深空内凹玻璃托盘：按时间 / 按标题 / 仅 v4
+    // 排序与归档箱切换胶囊收纳于深空内凹玻璃托盘：按时间 / 按标题 / 仅 v4 / 已归档
     let sort_slot = child.painter().add(Shape::Noop);
     let sort_inner = Frame::NONE
         .inner_margin(Margin::symmetric(4, 3))
@@ -1566,6 +2520,20 @@ fn render_left_sessions_column(
                         state.session_sort = mode;
                     }
                 }
+                if mini_chip_button(ui, "已归档", state.show_archived, palette::AMBER)
+                    .on_hover_text("切换查看会话归档箱（已归档会话可随时恢复或彻底删除）")
+                    .clicked()
+                {
+                    state.show_archived = !state.show_archived;
+                    state.session_menu_id = None;
+                    state.sessions_loading = true;
+                    if state.show_archived {
+                        api.fetch_archived_sessions();
+                    } else {
+                        state.viewing_archived_session = None;
+                        api.fetch_sessions();
+                    }
+                }
             });
         });
     paint_pill_tray_into_slot(
@@ -1573,18 +2541,36 @@ fn render_left_sessions_column(
         sort_slot,
         sort_inner.response.rect,
         10.0,
-        tp.accent_secondary,
+        if state.show_archived {
+            palette::AMBER
+        } else {
+            tp.accent_secondary
+        },
     );
 
     child.add_space(6.0);
 
     // 会话计数与错误提示
-    let filtered = filter_and_sort_sessions(&state.sessions, &state.session_filter, state.session_sort);
+    let source_sessions: &Vec<SessionMeta> = if state.show_archived {
+        &state.archived_sessions
+    } else {
+        &state.sessions
+    };
+    let filtered =
+        filter_and_sort_sessions(source_sessions, &state.session_filter, state.session_sort);
     child.horizontal(|ui| {
         ui.label(
-            RichText::new(format!("共 {} 条会话", filtered.len()))
-                .size(11.0)
-                .color(tp.text_muted),
+            RichText::new(if state.show_archived {
+                format!("归档箱 {} 条", filtered.len())
+            } else {
+                format!("共 {} 条会话", filtered.len())
+            })
+            .size(11.0)
+            .color(if state.show_archived {
+                palette::AMBER
+            } else {
+                tp.text_muted
+            }),
         );
         if state.sessions_loading {
             ui.label(
@@ -1605,8 +2591,11 @@ fn render_left_sessions_column(
 
     child.add_space(6.0);
 
-    // 可滚动会话列表
-    let mut clicked_session: Option<(String, Option<String>)> = None;
+    // 可滚动会话列表（活跃态与归档箱均支持三点菜单与右键菜单）
+    let mut clicked_session: Option<(SessionMeta, Option<String>)> = None;
+    let mut row_action: Option<(String, SessionRowAction)> = None;
+    let mut more_menu_id: Option<String> = None;
+    let in_archive = state.show_archived;
     ScrollArea::vertical()
         .id_salt("chat_sessions_scroll")
         .auto_shrink([false; 2])
@@ -1615,23 +2604,39 @@ fn render_left_sessions_column(
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("暂无匹配会话")
-                            .size(12.5)
-                            .color(tp.text_muted),
+                        RichText::new(if in_archive {
+                            "归档箱为空"
+                        } else {
+                            "暂无匹配会话"
+                        })
+                        .size(12.5)
+                        .color(tp.text_muted),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("点击上方「+ 新会话」或在输入框直接发送消息")
-                            .size(11.0)
-                            .color(tp.text_muted),
+                        RichText::new(if in_archive {
+                            "在会话行右键或点击三点按钮即可归档会话"
+                        } else {
+                            "点击上方「+ 新会话」或在输入框直接发送消息"
+                        })
+                        .size(11.0)
+                        .color(tp.text_muted),
                     );
                 });
                 return;
             }
 
             for meta in &filtered {
-                let is_selected = state.selected_session_id.as_deref() == Some(meta.id.as_str());
-                let is_running = state.streaming
+                let is_selected = if in_archive {
+                    state
+                        .viewing_archived_session
+                        .as_ref()
+                        .is_some_and(|a| a.id == meta.id)
+                } else {
+                    state.selected_session_id.as_deref() == Some(meta.id.as_str())
+                };
+                let is_running = !in_archive
+                    && state.streaming
                     && state.streaming_session_id.as_deref() == Some(meta.id.as_str());
                 let title = display_session_title(meta)
                     .unwrap_or_else(|| format!("会话 {}", short_id(&meta.id)));
@@ -1644,18 +2649,73 @@ fn render_left_sessions_column(
                     short_id(&meta.id)
                 };
 
-                if render_session_row(ui, &title, &time_str, &badge, is_selected, is_running, elapsed)
-                    .clicked()
-                {
-                    clicked_session = Some((meta.id.clone(), Some(title)));
+                let (row_resp, more_clicked) = render_session_row(
+                    ui,
+                    &title,
+                    &time_str,
+                    &badge,
+                    is_selected,
+                    is_running,
+                    elapsed,
+                );
+                if more_clicked {
+                    more_menu_id = Some(meta.id.clone());
+                }
+
+                // 右键上下文菜单严格区分活跃态（归档 / 删除）与归档箱（恢复 / 删除）
+                let mut ctx_picked: Option<SessionRowAction> = None;
+                let _ = row_resp.context_menu(|ui| {
+                    ui.set_min_width(120.0);
+                    if in_archive {
+                        if ui.button("恢复").clicked() {
+                            ctx_picked = Some(SessionRowAction::Restore);
+                            ui.close_menu();
+                        }
+                        if ui.button("删除").clicked() {
+                            ctx_picked = Some(SessionRowAction::Delete);
+                            ui.close_menu();
+                        }
+                    } else {
+                        if ui.button("归档").clicked() {
+                            ctx_picked = Some(SessionRowAction::Archive);
+                            ui.close_menu();
+                        }
+                        if ui.button("删除").clicked() {
+                            ctx_picked = Some(SessionRowAction::Delete);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if let Some(act) = ctx_picked {
+                    row_action = Some((meta.id.clone(), act));
+                } else if !more_clicked && row_resp.clicked() {
+                    clicked_session = Some(((*meta).clone(), Some(title)));
                 }
                 ui.add_space(5.0);
             }
         });
 
-    if let Some((sid, title)) = clicked_session {
-        if state.selected_session_id.as_deref() != Some(sid.as_str()) {
-            state.selected_session_id = Some(sid.clone());
+    if let Some(sid) = more_menu_id {
+        state.session_menu_id = Some(sid);
+    }
+    if let Some((sid, act)) = row_action {
+        state.pending_session_action = Some((sid, act));
+    }
+
+    if let Some((meta, title)) = clicked_session {
+        if state.show_archived {
+            // 归档会话只读提示：避免对已移入归档目录的会话触发 404 报错
+            state.viewing_archived_session = Some(meta.clone());
+            state.selected_session_title = title;
+            state.frames_loading = false;
+            state.frames_error = None;
+            state.step_limit_banner = None;
+            state.messages.clear();
+            state.tool_trace.clear();
+            state.clear_session_image_cache();
+        } else if state.selected_session_id.as_deref() != Some(meta.id.as_str()) {
+            state.viewing_archived_session = None;
+            state.selected_session_id = Some(meta.id.clone());
             state.selected_session_title = title;
             state.step_limit_banner = None;
             state.frames_loading = true;
@@ -1663,12 +2723,183 @@ fn render_left_sessions_column(
             state.last_cache_telemetry = None;
             state.engine_snapshot = None;
             state.engine_loading = true;
-            api.fetch_session_frames(sid.clone(), 300);
-            api.fetch_harness_engine(sid);
+            state.clear_session_image_cache();
+            api.fetch_session_frames(meta.id.clone(), 300);
+            api.fetch_harness_engine(meta.id);
+        }
+    }
+
+    // ── 会话操作三点浮层菜单（100% 遵循 active_palette 4 主题）──
+    if let Some(menu_id) = state.session_menu_id.clone() {
+        let mut picked: Option<SessionRowAction> = None;
+        let mut close = ui.ctx().input(|i| i.key_pressed(Key::Escape));
+        egui::Window::new("sess_more_menu")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(themed_chat_popup_frame())
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ui.ctx(), |ui| {
+                ui.set_min_width(164.0);
+                ui.label(
+                    RichText::new(truncate_chars(&format!("会话 {}", short_id(&menu_id)), 22))
+                        .size(11.0)
+                        .color(tp.text_muted),
+                );
+                ui.add_space(8.0);
+                if in_archive {
+                    if themed_popup_menu_item(ui, "恢复", palette::NEON_CYAN).clicked() {
+                        picked = Some(SessionRowAction::Restore);
+                    }
+                    ui.add_space(3.0);
+                    if themed_popup_menu_item(ui, "删除", palette::AMBER).clicked() {
+                        picked = Some(SessionRowAction::Delete);
+                    }
+                } else {
+                    if themed_popup_menu_item(ui, "归档", tp.accent_secondary).clicked() {
+                        picked = Some(SessionRowAction::Archive);
+                    }
+                    ui.add_space(3.0);
+                    if themed_popup_menu_item(ui, "删除", palette::AMBER).clicked() {
+                        picked = Some(SessionRowAction::Delete);
+                    }
+                }
+                ui.add_space(6.0);
+                if themed_popup_menu_item(ui, "取消", tp.text_muted).clicked() {
+                    close = true;
+                }
+            });
+        if let Some(act) = picked {
+            state.session_menu_id = None;
+            state.pending_session_action = Some((menu_id, act));
+        } else if close {
+            state.session_menu_id = None;
+        }
+    }
+
+    // ── 归档 / 删除确认浮层（恢复为安全可逆操作，立即执行）──
+    if let Some((pending_id, action)) = state.pending_session_action.clone() {
+        if action == SessionRowAction::Restore {
+            api.restore_session(pending_id);
+            state.pending_session_action = None;
+        } else {
+            let mut decision: Option<bool> = if ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
+                Some(false)
+            } else {
+                None
+            };
+            let (title, accent, body, warn) = match action {
+                SessionRowAction::Archive => (
+                    "归档会话",
+                    tp.accent_secondary,
+                    format!("将「{}」移入会话归档箱？", short_id(&pending_id)),
+                    "归档后将从活跃列表隐藏，文件保存至归档箱目录，随时可一键恢复。".to_string(),
+                ),
+                SessionRowAction::Delete => (
+                    if in_archive {
+                        "删除归档会话"
+                    } else {
+                        "删除会话"
+                    },
+                    palette::AMBER,
+                    format!("彻底删除「{}」？", short_id(&pending_id)),
+                    if in_archive {
+                        "此操作不可恢复，将从归档箱中永久移除该会话的全部帧与索引。".to_string()
+                    } else {
+                        "此操作不可恢复，将永久移除整个会话目录及其全部历史帧。".to_string()
+                    },
+                ),
+                SessionRowAction::Restore => unreachable!(),
+            };
+            egui::Window::new("sess_confirm_modal")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .frame(themed_chat_popup_frame())
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ui.ctx(), |ui| {
+                    ui.set_max_width(344.0);
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(2), accent);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(title)
+                                .size(15.0)
+                                .strong()
+                                .color(tp.text_primary),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(body).size(12.5).color(tp.text_primary));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(warn).size(11.2).color(tp.text_muted));
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if action_pill_button(ui, None, "确认", accent, true, elapsed).clicked() {
+                            decision = Some(true);
+                        }
+                        ui.add_space(8.0);
+                        if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed)
+                            .clicked()
+                        {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            if let Some(ok) = decision {
+                if ok {
+                    match action {
+                        SessionRowAction::Archive => api.archive_session(pending_id),
+                        SessionRowAction::Delete => api.delete_session(pending_id),
+                        SessionRowAction::Restore => api.restore_session(pending_id),
+                    }
+                }
+                state.pending_session_action = None;
+            }
         }
     }
 
     ui.allocate_rect(rect, Sense::hover());
+}
+
+fn themed_chat_popup_frame() -> Frame {
+    let tp = active_palette();
+    Frame::NONE
+        .fill(tp.bg_glass_strong)
+        .corner_radius(CornerRadius::same(14))
+        .stroke(Stroke::new(1.0_f32, tp.border_glow))
+        .inner_margin(Margin::symmetric(16, 14))
+}
+
+fn themed_popup_menu_item(ui: &mut Ui, label: &str, accent: Color32) -> egui::Response {
+    let tp = active_palette();
+    let w = ui.available_width().max(96.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("pm_hov"), resp.hovered(), 0.12);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if hov > 0.02 {
+            p.rect_filled(
+                rect,
+                CornerRadius::same(8),
+                palette::with_alpha(tp.bg_elevated, (220.0 * hov) as u8),
+            );
+        }
+        p.text(
+            pos2(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            if resp.hovered() { tp.text_primary } else { accent },
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn render_session_row(
@@ -1679,18 +2910,26 @@ fn render_session_row(
     selected: bool,
     running: bool,
     elapsed: f32,
-) -> egui::Response {
+) -> (egui::Response, bool) {
     let tp = active_palette();
     let w = ui.available_width().max(120.0);
     let h = 52.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if resp.hovered() {
+    let more_rect = Rect::from_center_size(
+        pos2(rect.right() - 17.0, rect.top() + 16.0),
+        vec2(22.0, 20.0),
+    );
+    let more_resp = ui.interact(more_rect, resp.id.with("sess_more"), Sense::click());
+    if resp.hovered() || more_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
     let hov = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("sess_hov"), resp.hovered(), 0.14);
+    let more_hov = ui
+        .ctx()
+        .animate_bool_with_time(more_resp.id.with("sess_more_hov"), more_resp.hovered(), 0.12);
     let sel = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("sess_sel"), selected, 0.18);
@@ -1737,7 +2976,7 @@ fn render_session_row(
         }
 
         // 标题行
-        let title_trimmed = truncate_chars(title, 20);
+        let title_trimmed = truncate_chars(title, 18);
         p.text(
             pos2(rect.left() + 11.0, rect.top() + 10.0),
             Align2::LEFT_TOP,
@@ -1750,8 +2989,9 @@ fn render_session_row(
             },
         );
 
-        // 运行中呼吸光点
-        if running {
+        // 运行中呼吸光点（悬停时让位给操作三点按钮）
+        let more_vis = hov.max(more_hov);
+        if running && more_vis < 0.25 {
             let pulse = 0.5 + 0.5 * (elapsed * 3.6).sin();
             let c = pos2(rect.right() - 12.0, rect.top() + 16.0);
             p.circle_filled(c, 4.5 + pulse * 2.0, palette::with_alpha(palette::NEON_CYAN, 70));
@@ -1812,9 +3052,38 @@ fn render_session_row(
                 tp.text_secondary
             },
         );
+
+        // 悬停浮现矢量三点操作按钮（4 主题适配，零 Unicode 豆腐块风险）
+        if more_vis > 0.06 {
+            let c = more_rect.center();
+            p.circle_filled(
+                c,
+                9.5,
+                palette::with_alpha(tp.bg_elevated, (220.0 * more_vis) as u8),
+            );
+            p.circle_stroke(
+                c,
+                9.5,
+                Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(tp.border_glow, (175.0 * more_vis) as u8),
+                ),
+            );
+            let dot_col = palette::with_alpha(
+                if more_resp.hovered() {
+                    tp.text_primary
+                } else {
+                    tp.text_secondary
+                },
+                (255.0 * more_vis) as u8,
+            );
+            for i in -1..=1 {
+                p.circle_filled(pos2(c.x + i as f32 * 4.2, c.y), 1.45, dot_col);
+            }
+        }
     }
 
-    resp
+    (resp, more_resp.clicked())
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1842,12 +3111,17 @@ fn render_center_chat_column(
     );
 
     let inner = rect.shrink(12.0);
-    // 1024px 窄窗保护：中栏窄宽下顶栏与输入坞自动舒展换行，确保零碰撞零叠字
+    // 1024px 窄窗保护：中栏窄宽下顶栏与输入坞自动舒展换行；存在待发送缩略图时自动扩展输入坞高度
     let narrow_top = inner.width() < 640.0;
     let narrow_dock = inner.width() < 560.0;
     let top_bar_h = if narrow_top { 76.0_f32 } else { 46.0_f32 };
-    let dock_h = if narrow_dock { 202.0_f32 } else { 178.0_f32 };
-    let stream_h = (inner.height() - top_bar_h - dock_h - 16.0).max(160.0);
+    let thumb_extra_h = if state.pending_images.is_empty() {
+        0.0_f32
+    } else {
+        56.0_f32
+    };
+    let dock_h = (if narrow_dock { 202.0_f32 } else { 178.0_f32 }) + thumb_extra_h;
+    let stream_h = (inner.height() - top_bar_h - dock_h - 16.0).max(140.0);
 
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -2080,13 +3354,23 @@ fn render_center_chat_column(
             .auto_shrink([false; 2])
             .stick_to_bottom(true)
             .show(&mut stream_ui, |ui| {
+                if let Some(archived_meta) = state.viewing_archived_session.clone() {
+                    let restore_clicked = render_archived_session_banner(ui, &archived_meta, elapsed);
+                    if restore_clicked {
+                        // 等待服务端确认 SessionRestored(ok == true) 后再退出只读归档视图
+                        api.restore_session(archived_meta.id.clone());
+                    }
+                    ui.add_space(10.0);
+                    return;
+                }
+
                 if state.frames_loading {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("正在从内核高速加载历史会话帧...")
                                 .size(13.0)
-                                .color(palette::ICE_BLUE),
+                                .color(tp.accent_secondary),
                         );
                     });
                     return;
@@ -2107,10 +3391,12 @@ fn render_center_chat_column(
                 if state.messages.is_empty() {
                     quick_prompt_clicked = render_empty_chat_hero(ui, health, elapsed);
                 } else {
-                    for (idx, entry) in state.messages.iter_mut().enumerate() {
-                        render_chat_entry(ui, idx, entry, elapsed);
+                    let mut entries = std::mem::take(&mut state.messages);
+                    for (idx, entry) in entries.iter_mut().enumerate() {
+                        render_chat_entry(ui, idx, entry, state, elapsed);
                         ui.add_space(10.0);
                     }
+                    state.messages = entries;
                 }
                 if let Some(prompt_text) = quick_prompt_clicked {
                     state.input_text = prompt_text.to_string();
@@ -2387,7 +3673,79 @@ fn render_quick_prompt_pill(
     resp
 }
 
-fn render_chat_entry(ui: &mut Ui, idx: usize, entry: &mut ChatEntry, elapsed: f32) {
+fn render_archived_session_banner(ui: &mut Ui, meta: &SessionMeta, elapsed: f32) -> bool {
+    let tp = active_palette();
+    let mut restore_clicked = false;
+    ui.add_space(16.0);
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width().min(540.0));
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(3.0, 18.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(2), palette::AMBER);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("已归档会话（只读提示）")
+                        .size(14.5)
+                        .strong()
+                        .color(tp.text_primary),
+                );
+                mini_tag(ui, "已归档", palette::AMBER);
+            });
+            ui.add_space(8.0);
+            let title = display_session_title(meta)
+                .unwrap_or_else(|| format!("会话 {}", short_id(&meta.id)));
+            ui.label(
+                RichText::new(format!(
+                    "「{title}」目前存放在归档箱中，无法直接继续发送消息。点击下方按钮即可一键恢复到活跃会话列表并加载完整历史。"
+                ))
+                .size(12.2)
+                .color(tp.text_secondary),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "恢复会话",
+                    palette::NEON_CYAN,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    restore_clicked = true;
+                }
+                ui.label(
+                    RichText::new(format!("ID: {}", short_id(&meta.id)))
+                        .size(10.5)
+                        .monospace()
+                        .color(tp.text_muted),
+                );
+            });
+        });
+    paint_glass_panel_into_slot(
+        ui.painter(),
+        slot,
+        inner.response.rect,
+        14.0,
+        palette::mix_color(tp.bg_card, palette::AMBER, 0.08, 224),
+        palette::AMBER,
+        true,
+    );
+    restore_clicked
+}
+
+fn render_chat_entry(
+    ui: &mut Ui,
+    idx: usize,
+    entry: &mut ChatEntry,
+    state: &mut ChatPanelState,
+    elapsed: f32,
+) {
     let tp = active_palette();
     let code_bg = palette::mix_color(tp.bg_deep, tp.bg_input, 0.45, 255);
     let max_bubble_w = (ui.available_width() * 0.86).max(220.0);
@@ -2397,6 +3755,7 @@ fn render_chat_entry(ui: &mut Ui, idx: usize, entry: &mut ChatEntry, elapsed: f3
             text,
             time,
             is_steer,
+            images,
         } => {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 let accent = if *is_steer {
@@ -2431,11 +3790,116 @@ fn render_chat_entry(ui: &mut Ui, idx: usize, entry: &mut ChatEntry, elapsed: f3
                                 });
                                 ui.add_space(4.0);
                             }
-                            ui.label(
-                                RichText::new(text.as_str())
-                                    .size(13.2)
-                                    .color(tp.text_primary),
-                            );
+                            if !text.trim().is_empty() {
+                                ui.label(
+                                    RichText::new(text.as_str())
+                                        .size(13.2)
+                                        .color(tp.text_primary),
+                                );
+                            }
+                            if !images.is_empty() {
+                                if !text.trim().is_empty() {
+                                    ui.add_space(6.0);
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    for im in images.iter() {
+                                        let hash = image_content_hash(&im.data);
+                                        let max_w = (max_bubble_w * 0.56).max(120.0);
+                                        if let Some(tex) = state.peek_cached_chat_texture(hash) {
+                                            let sz = tex.size_vec2();
+                                            let scale = (max_w / sz.x.max(1.0))
+                                                .min(200.0 / sz.y.max(1.0))
+                                                .min(1.0);
+                                            let disp = vec2(
+                                                (sz.x * scale).max(48.0),
+                                                (sz.y * scale).max(48.0),
+                                            );
+                                            let (r, resp) =
+                                                ui.allocate_exact_size(disp, Sense::click());
+                                            if ui.is_rect_visible(r) {
+                                                state.touch_cached_chat_texture(hash);
+                                                if resp.hovered() {
+                                                    ui.ctx()
+                                                        .set_cursor_icon(CursorIcon::PointingHand);
+                                                }
+                                                let p = ui.painter();
+                                                p.rect_filled(r, CornerRadius::same(8), tp.bg_input);
+                                                p.image(
+                                                    tex.id(),
+                                                    r,
+                                                    Rect::from_min_max(
+                                                        pos2(0.0, 0.0),
+                                                        pos2(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                                p.rect_stroke(
+                                                    r,
+                                                    CornerRadius::same(8),
+                                                    Stroke::new(1.0_f32, tp.border_glow),
+                                                    StrokeKind::Inside,
+                                                );
+                                                if resp.on_hover_text("双击放大预览").double_clicked()
+                                                {
+                                                    state.preview_lightbox =
+                                                        Some(ImageLightbox::Message {
+                                                            hash,
+                                                            size: [
+                                                                sz.x.round() as usize,
+                                                                sz.y.round() as usize,
+                                                            ],
+                                                        });
+                                                }
+                                            }
+                                        } else if state.is_chat_image_failed(hash) {
+                                            ui.label(
+                                                RichText::new("(图片解码失败)")
+                                                    .size(11.0)
+                                                    .color(palette::AMBER),
+                                            );
+                                        } else {
+                                            let est_disp = if im.size[0] > 0 && im.size[1] > 0 {
+                                                let sx = im.size[0] as f32;
+                                                let sy = im.size[1] as f32;
+                                                let scale = (max_w / sx.max(1.0))
+                                                    .min(200.0 / sy.max(1.0))
+                                                    .min(1.0);
+                                                vec2(
+                                                    (sx * scale).max(48.0),
+                                                    (sy * scale).max(48.0),
+                                                )
+                                            } else {
+                                                vec2(88.0, 64.0)
+                                            };
+                                            let (r, _) =
+                                                ui.allocate_exact_size(est_disp, Sense::hover());
+                                            if ui.is_rect_visible(r) {
+                                                state.request_chat_image_decode_if_room(
+                                                    ui.ctx(),
+                                                    hash,
+                                                    &im.data,
+                                                );
+                                                let p = ui.painter();
+                                                p.rect_filled(r, CornerRadius::same(8), tp.bg_input);
+                                                p.rect_stroke(
+                                                    r,
+                                                    CornerRadius::same(8),
+                                                    Stroke::new(1.0_f32, tp.border_glass),
+                                                    StrokeKind::Inside,
+                                                );
+                                                p.text(
+                                                    r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    "解码中...",
+                                                    FontId::proportional(10.5),
+                                                    tp.text_muted,
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         });
                     });
 
@@ -3616,14 +5080,130 @@ fn render_chat_input_dock(
 
     dock_ui.add_space(8.0);
 
-    // 底行：宽敞圆润暗玻璃输入槽（聚焦时双层冰蓝柔和外晕）+ 发送 / 插话纠偏 主胶囊
+    // 底行：宽敞圆润琉璃输入槽（聚焦时双层柔和外晕 + 安全 Ctrl+V 贴图 + 上方缩略图条）+ 发送主胶囊
     let input_id = Id::new("chat_composer_multiline_input");
     let has_focus = dock_ui.ctx().memory(|m| m.has_focus(input_id));
+    let any_overlay_open = state.prompt_modal_open
+        || state.model_picker_open
+        || state.session_menu_id.is_some()
+        || state.pending_session_action.is_some()
+        || state.preview_lightbox.is_some();
+
+    // 安全 Ctrl+V 贴图：仅在输入框拥有焦点且无浮层打开时监听；排除 Alt/Shift，且与 Event::Paste 同帧去重
+    let window_focused = dock_ui.ctx().input(|i| i.focused);
+    let paste_event_now = has_focus
+        && !any_overlay_open
+        && dock_ui
+            .ctx()
+            .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+    let phys_held = window_focused && has_focus && !any_overlay_open && ctrl_v_physically_down();
+    let phys_edge = phys_held && !state.clip_watch_armed;
+    state.clip_watch_armed = phys_held;
+    let mut triggered_paste_this_frame = false;
+    if paste_event_now && state.pending_images.len() < MAX_PENDING_IMAGES {
+        state.request_clipboard_image_async(dock_ui.ctx(), true);
+        triggered_paste_this_frame = true;
+    }
+    if !triggered_paste_this_frame && phys_edge && state.pending_images.len() < MAX_PENDING_IMAGES {
+        state.request_clipboard_image_async(dock_ui.ctx(), true);
+    }
+
+    // 输入槽正上方：待发送图片缩略图条（最多 6 张，悬停点 x 移除，双击打开灯箱）
+    if !state.pending_images.is_empty() {
+        let mut remove_at: Option<usize> = None;
+        let mut preview_at: Option<usize> = None;
+        dock_ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            for (idx, img) in state.pending_images.iter().enumerate() {
+                let side = 46.0_f32;
+                let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let p = ui.painter();
+                p.rect_filled(r, CornerRadius::same(8), tp.bg_input);
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0_f32, tp.border_glow),
+                    StrokeKind::Inside,
+                );
+                let [iw, ih] = img.thumb_size;
+                let scale = (side / iw.max(1) as f32).min(side / ih.max(1) as f32);
+                let dw = (iw as f32 * scale).max(1.0);
+                let dh = (ih as f32 * scale).max(1.0);
+                let dst = Rect::from_center_size(r.center(), vec2(dw, dh));
+                p.image(
+                    img.thumb.id(),
+                    dst,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+
+                // 右上角主题适配移除圆钮
+                let xr = Rect::from_center_size(
+                    pos2(r.right() - 5.0, r.top() + 5.0),
+                    vec2(14.0, 14.0),
+                );
+                let x_resp = ui.interact(xr, resp.id.with(("del", idx)), Sense::click());
+                if x_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let xc = if x_resp.hovered() {
+                    palette::AMBER
+                } else {
+                    palette::with_alpha(tp.bg_elevated, 232)
+                };
+                p.circle_filled(xr.center(), 6.8, xc);
+                p.circle_stroke(
+                    xr.center(),
+                    6.8,
+                    Stroke::new(0.9_f32, palette::with_alpha(tp.border_glass, 180)),
+                );
+                p.text(
+                    xr.center(),
+                    Align2::CENTER_CENTER,
+                    "x",
+                    FontId::proportional(9.0),
+                    if x_resp.hovered() {
+                        tp.bg_void
+                    } else {
+                        tp.text_primary
+                    },
+                );
+                if x_resp.on_hover_text("移除这张图片").clicked() {
+                    remove_at = Some(idx);
+                } else if resp.on_hover_text("双击放大预览").double_clicked() {
+                    preview_at = Some(idx);
+                }
+            }
+            ui.vertical(|ui| {
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {} 张",
+                        state.pending_images.len(),
+                        MAX_PENDING_IMAGES
+                    ))
+                    .size(10.5)
+                    .color(tp.text_muted),
+                );
+            });
+        });
+        if let Some(i) = preview_at {
+            state.preview_lightbox = Some(ImageLightbox::Pending(i));
+        }
+        if let Some(i) = remove_at {
+            state.remove_pending_image(i);
+        }
+        dock_ui.add_space(5.0);
+    }
+
     let focus_anim = dock_ui
         .ctx()
         .animate_bool_with_time(input_id.with("focus_glow"), has_focus, 0.16);
     let mut trigger_submit = false;
-    if has_focus {
+    if has_focus && !any_overlay_open {
         let shift_down = dock_ui.input(|i| i.modifiers.shift);
         if !shift_down && dock_ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             trigger_submit = true;
@@ -3632,7 +5212,7 @@ fn render_chat_input_dock(
 
     let send_btn_w = 108.0_f32;
     let input_w = (dock_ui.available_width() - send_btn_w - 12.0).max(160.0);
-    let input_h = (dock_ui.available_height()).clamp(52.0, 82.0);
+    let input_h = (dock_ui.available_height()).clamp(50.0, 82.0);
 
     dock_ui.horizontal_top(|ui| {
         let box_rect = Rect::from_min_size(ui.cursor().min, vec2(input_w, input_h));
@@ -3692,10 +5272,12 @@ fn render_chat_input_dock(
                 .id_salt("chat_composer_scroll")
                 .auto_shrink([false; 2])
                 .show(&mut ed_ui, |ui| {
-                    let hint = if state.streaming {
+                    let hint = if state.viewing_archived_session.is_some() {
+                        "已归档会话仅只读，请先点击上方「恢复会话」后再发送消息..."
+                    } else if state.streaming {
                         "流式运行中: 输入内容按 Enter 即时插话纠偏 (Shift+Enter 换行)..."
                     } else {
-                        "输入对话指令，按 Enter 发送，Shift+Enter 换行..."
+                        "输入对话指令，Enter 发送，Shift+Enter 换行，Ctrl+V 贴图..."
                     };
                     ui.add(
                         egui::TextEdit::multiline(&mut state.input_text)
@@ -3710,8 +5292,11 @@ fn render_chat_input_dock(
         ui.allocate_rect(box_rect, Sense::hover());
 
         ui.vertical(|ui| {
-            ui.add_space(9.0);
-            let can_send = !state.input_text.trim().is_empty() && !state.steer_busy;
+            ui.add_space(4.0);
+            let can_send = (!state.input_text.trim().is_empty()
+                || (!state.pending_images.is_empty() && !state.streaming))
+                && !state.steer_busy
+                && state.viewing_archived_session.is_none();
             let (btn_label, btn_icon, btn_accent) = if state.streaming {
                 (
                     if state.steer_busy {
@@ -3736,12 +5321,21 @@ fn render_chat_input_dock(
             if resp.clicked() && can_send {
                 trigger_submit = true;
             }
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new("Shift+Enter 换行")
-                    .size(10.0)
-                    .color(tp.text_muted),
-            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if mini_chip_button(
+                    ui,
+                    if state.clip_busy { "贴图中" } else { "贴图" },
+                    !state.pending_images.is_empty(),
+                    tp.accent_secondary,
+                )
+                .on_hover_text("从剪贴板粘贴图片（也可聚焦输入框直接按 Ctrl+V，最多 6 张）")
+                .clicked()
+                {
+                    state.request_clipboard_image_async(ui.ctx(), false);
+                }
+            });
         });
     });
 
@@ -3750,6 +5344,599 @@ fn render_chat_input_dock(
     }
 
     ui.allocate_rect(dock_rect, Sense::hover());
+}
+
+/// 全屏 4 主题琉璃图片灯箱（点击遮罩、点击图片本身、点关闭按钮或按 Esc 均可优雅关闭）。
+fn render_image_lightbox_overlay(
+    ctx: &egui::Context,
+    state: &mut ChatPanelState,
+    elapsed: f32,
+) {
+    let Some(target) = state.preview_lightbox else {
+        return;
+    };
+    let tp = active_palette();
+
+    let (title_label, tex_opt, size_vec) = match target {
+        ImageLightbox::Pending(idx) => {
+            if let Some(item) = state.pending_images.get(idx) {
+                let [w, h] = item.thumb_size;
+                (
+                    format!("待发送图片 · {w}x{h}"),
+                    Some(item.thumb.clone()),
+                    vec2(w.max(1) as f32, h.max(1) as f32),
+                )
+            } else {
+                state.preview_lightbox = None;
+                return;
+            }
+        }
+        ImageLightbox::Message { hash, size } => {
+            let tex = state.lookup_cached_chat_texture(hash);
+            let sz = tex
+                .as_ref()
+                .map(|t| t.size_vec2())
+                .unwrap_or_else(|| vec2(size[0].max(1) as f32, size[1].max(1) as f32));
+            (
+                format!("图片预览 · {:.0}x{:.0}", sz.x, sz.y),
+                tex,
+                sz,
+            )
+        }
+    };
+
+    let Some(tex) = tex_opt else {
+        state.preview_lightbox = None;
+        return;
+    };
+
+    let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    let screen = ctx.screen_rect();
+
+    // 全屏半透明点击关闭遮罩（Order::Foreground）
+    egui::Area::new(Id::new("chat_image_lightbox_backdrop"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (_, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                palette::with_alpha(tp.bg_void, 178),
+            );
+            if bg_resp.clicked() {
+                close = true;
+            }
+        });
+
+    let max_w = (screen.width() * 0.82).max(220.0);
+    let max_h = (screen.height() * 0.78).max(180.0);
+    let scale = (max_w / size_vec.x.max(1.0))
+        .min(max_h / size_vec.y.max(1.0))
+        .min(1.0);
+    let disp = vec2(
+        (size_vec.x * scale).max(80.0),
+        (size_vec.y * scale).max(80.0),
+    );
+
+    egui::Area::new(Id::new("chat_image_lightbox_card"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title_label)
+                                .size(12.5)
+                                .strong()
+                                .color(tp.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Close),
+                                "关闭",
+                                tp.text_secondary,
+                                false,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    let (img_rect, img_resp) = ui.allocate_exact_size(disp, Sense::click());
+                    if img_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter()
+                        .rect_filled(img_rect, CornerRadius::same(10), tp.bg_input);
+                    ui.painter().image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        img_rect,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0_f32, tp.border_glass),
+                        StrokeKind::Inside,
+                    );
+                    if img_resp.on_hover_text("点击图片或按 Esc 关闭预览").clicked() {
+                        close = true;
+                    }
+                });
+            paint_glass_panel_into_slot(
+                ui.painter(),
+                bg_slot,
+                inner.response.rect,
+                16.0,
+                tp.bg_glass_strong,
+                tp.accent_highlight,
+                true,
+            );
+        });
+
+    if close {
+        state.preview_lightbox = None;
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 右栏顶置：实时 60fps SoulRig 灵境伴随 PiP + 声波光环 (Voice Aura Ring)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn paint_voice_aura_ring(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    base_radius: f32,
+    energy: f32,
+    elapsed: f32,
+    primary: Color32,
+    secondary: Color32,
+    highlight: Color32,
+) {
+    let e = energy.clamp(0.0, 1.0);
+    let breath = 0.5 + 0.5 * (elapsed * 2.1).sin();
+
+    // 外层多层径向氛围光晕（随语流/PCM RMS 能量动态膨胀与提亮）
+    paint_radial_glow(
+        painter,
+        center,
+        base_radius * (1.28 + 0.24 * e + 0.05 * breath),
+        primary,
+        (24.0 + 48.0 * e + 10.0 * breath).clamp(16.0, 96.0) as u8,
+    );
+    paint_radial_glow(
+        painter,
+        center,
+        base_radius * (0.96 + 0.16 * e),
+        secondary,
+        (22.0 + 54.0 * e).clamp(14.0, 108.0) as u8,
+    );
+
+    // 内环与外环同心发光轨
+    let r_outer = base_radius + 4.0 + 8.5 * e + 1.8 * breath;
+    let r_inner = base_radius - 3.5 + 3.2 * e;
+    painter.circle_stroke(
+        center,
+        r_outer,
+        Stroke::new(
+            1.2 + 1.1 * e,
+            palette::with_alpha(secondary, (56.0 + 130.0 * e + 24.0 * breath).min(220.0) as u8),
+        ),
+    );
+    painter.circle_stroke(
+        center,
+        r_inner,
+        Stroke::new(
+            1.0 + 0.8 * e,
+            palette::with_alpha(primary, (48.0 + 110.0 * e).min(195.0) as u8),
+        ),
+    );
+
+    // 32 段谐波声纹弧：静止时呈月光细丝慢旋，说话/朗读时按多频波形实时起伏
+    let segments = 32usize;
+    let mut ring_pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let frac = (i % segments) as f32 / segments as f32;
+        let angle = frac * std::f32::consts::TAU + elapsed * (0.45 + 0.85 * e);
+        let wave1 = (angle * 3.0 - elapsed * 5.6).sin();
+        let wave2 = (angle * 5.0 + elapsed * 8.4).cos();
+        let harmonic = (0.55 * wave1 + 0.45 * wave2).abs();
+        let ripple = (1.2 + 0.8 * breath) + e * (4.5 + 9.5 * harmonic);
+        let r = base_radius + ripple;
+        ring_pts.push(pos2(center.x + angle.cos() * r, center.y + angle.sin() * r));
+    }
+    painter.add(Shape::line(
+        ring_pts,
+        Stroke::new(
+            1.35 + 1.25 * e,
+            palette::mix_color(
+                secondary,
+                highlight,
+                (0.28 + 0.62 * e).clamp(0.0, 1.0),
+                (78.0 + 158.0 * e + 26.0 * breath).min(242.0) as u8,
+            ),
+        ),
+    ));
+
+    // 2 道反向旋转的高光声波弧段
+    let arc_span = 0.55 + 0.65 * e;
+    for k in 0..2 {
+        let start = elapsed * (1.1 + 1.8 * e) * if k == 0 { 1.0 } else { -0.82 }
+            + (k as f32) * std::f32::consts::PI;
+        let arc_r = r_outer + 2.5 + (k as f32) * 2.5;
+        let steps = 14usize;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let a = start + arc_span * (s as f32 / steps as f32);
+            pts.push(pos2(center.x + a.cos() * arc_r, center.y + a.sin() * arc_r));
+        }
+        let col = if k == 0 { highlight } else { primary };
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(
+                1.6 + 1.0 * e,
+                palette::with_alpha(col, (68.0 + 162.0 * e).min(238.0) as u8),
+            ),
+        ));
+    }
+}
+
+fn render_companion_pip_card(
+    ui: &mut Ui,
+    state: &mut ChatPanelState,
+    comp: &mut ChatCompanionContext<'_>,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let voice_energy = state
+        .streaming_speech_energy()
+        .max(comp.soulrig.lip_level())
+        .clamp(0.0, 1.0);
+    let is_speaking =
+        state.is_streaming_output() || comp.soulrig.is_voice_playing() || voice_energy > 0.06;
+
+    // 标题行：灵境伴随 + 悬浮开关 + 折叠按钮
+    ui.horizontal(|ui| {
+        render_section_title(
+            ui,
+            IconKind::VoiceWave,
+            "灵境伴随",
+            if is_speaking {
+                tp.accent_highlight
+            } else {
+                tp.accent_secondary
+            },
+            elapsed,
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let fold_lbl = if state.companion_pip_expanded {
+                "收起"
+            } else {
+                "展开"
+            };
+            if mini_chip_button(ui, fold_lbl, false, tp.text_secondary).clicked() {
+                state.companion_pip_expanded = !state.companion_pip_expanded;
+            }
+            let float_lbl = if comp.floating_open {
+                "已悬浮"
+            } else {
+                "悬浮"
+            };
+            if mini_chip_button(ui, float_lbl, comp.floating_open, tp.accent_primary)
+                .on_hover_text("唤出或收起独立无边框透明悬浮桌宠 (Ctrl+Shift+C)")
+                .clicked()
+            {
+                state.pending_open_floating_companion = true;
+            }
+        });
+    });
+
+    if !state.companion_pip_expanded {
+        ui.add_space(4.0);
+        Frame::NONE
+            .fill(palette::with_alpha(tp.bg_card, 190))
+            .stroke(Stroke::new(1.0_f32, tp.border_glass))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(9, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let status_txt = if comp.soulrig.is_voice_playing() {
+                        "原声朗读对口型中"
+                    } else if state.streaming {
+                        "流式情绪联动中"
+                    } else {
+                        "60fps 灵境伴随待命中"
+                    };
+                    status_beacon(
+                        ui,
+                        status_txt,
+                        if is_speaking {
+                            tp.accent_highlight
+                        } else {
+                            tp.accent_secondary
+                        },
+                        is_speaking,
+                        elapsed,
+                    );
+                });
+            });
+        return;
+    }
+
+    ui.add_space(6.0);
+    let card_slot = ui.painter().add(Shape::Noop);
+    let inner_res = Frame::NONE
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            let stage_w = ui.available_width().max(150.0);
+            let stage_h = 148.0_f32;
+            let (stage_rect, stage_resp) =
+                ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
+            if stage_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+
+            // 鼠标追视与数据驱动皮肤区域点击互动
+            if let Some(pos) = stage_resp.hover_pos() {
+                let nx = ((pos.x - stage_rect.center().x) / (stage_rect.width() * 0.5))
+                    .clamp(-1.0, 1.0);
+                let ny = ((pos.y - stage_rect.center().y) / (stage_rect.height() * 0.5))
+                    .clamp(-1.0, 1.0);
+                comp.live2d.target_look_x = nx;
+                comp.live2d.target_look_y = ny;
+            }
+            if stage_resp.clicked() {
+                if let Some(pos) = stage_resp.interact_pointer_pos() {
+                    let nx = ((pos.x - stage_rect.left()) / stage_rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    let ny = ((pos.y - stage_rect.top()) / stage_rect.height().max(1.0))
+                        .clamp(0.0, 1.0);
+                    if let Some(outcome) = comp.soulrig.interact_manifest_at(nx, ny) {
+                        comp.live2d.speak(outcome.whisper, 3.6);
+                    } else {
+                        let _ = comp.soulrig.play_motion("wave_hello");
+                        comp.live2d.speak("我在这里听着呢，随时吩咐。", 3.0);
+                    }
+                }
+            }
+
+            let p = ui.painter();
+            let stage_cr = CornerRadius::same(11);
+            let stage_bg = palette::mix_color(tp.bg_deep, tp.accent_primary, 0.08, 224);
+            p.rect_filled(stage_rect, stage_cr, stage_bg);
+            p.rect_stroke(
+                stage_rect,
+                stage_cr,
+                Stroke::new(
+                    1.0_f32,
+                    palette::mix_color(
+                        tp.border_glass,
+                        tp.accent_highlight,
+                        0.22 + 0.58 * voice_energy,
+                        (126.0 + 96.0 * voice_energy).min(235.0) as u8,
+                    ),
+                ),
+                StrokeKind::Inside,
+            );
+
+            // 反应式声波光环 (Voice Aura Ring)
+            let ring_radius = (stage_rect.width().min(stage_rect.height()) * 0.36).clamp(36.0, 56.0);
+            paint_voice_aura_ring(
+                p,
+                stage_rect.center() + vec2(0.0, 2.0),
+                ring_radius,
+                voice_energy,
+                elapsed,
+                tp.accent_primary,
+                tp.accent_secondary,
+                tp.accent_highlight,
+            );
+
+            // 实时 60fps OpenGL SoulRig 渲染；无 GL / 无模型时优雅回退透明立绘或发光灵核
+            let gl_ok = comp.soulrig.paint_gl_pip(
+                p,
+                comp.frame_id,
+                ui.clip_rect().intersect(stage_rect),
+                stage_rect.shrink(3.0),
+                comp.live2d,
+                comp.dt,
+            );
+            if !gl_ok {
+                if let Some(tex) = comp.live2d_bank.texture_for_action(comp.live2d.action) {
+                    let ts = tex.size_vec2();
+                    let aspect = (ts.x / ts.y.max(1.0)).clamp(0.45, 1.8);
+                    let h = stage_rect.height() - 8.0;
+                    let w = (h * aspect).min(stage_rect.width() - 10.0);
+                    let img_rect = Rect::from_center_size(
+                        stage_rect.center() + vec2(0.0, 4.0 - comp.live2d.bounce * 3.0),
+                        vec2(w, h),
+                    );
+                    p.image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_icon(
+                        p,
+                        stage_rect.center(),
+                        34.0,
+                        IconKind::BrandOrb,
+                        tp.accent_highlight,
+                        elapsed,
+                    );
+                }
+            }
+
+            // 顶部情绪联动状态胶囊 + 实时能量微标
+            let mode_badge = if comp.soulrig.is_voice_playing() {
+                "PCM 对口型"
+            } else if state.is_streaming_output() {
+                "流式说话中"
+            } else if let Some(mid) = comp.soulrig.active_motion_id() {
+                find_motion_spec(mid).map(|s| s.full_zh).unwrap_or("3D 动作")
+            } else {
+                "情绪联动"
+            };
+            let badge_rect = Rect::from_min_size(
+                pos2(stage_rect.left() + 6.0, stage_rect.top() + 6.0),
+                vec2(72.0, 18.0),
+            );
+            p.rect_filled(
+                badge_rect,
+                CornerRadius::same(9),
+                palette::with_alpha(tp.bg_void, 178),
+            );
+            p.rect_stroke(
+                badge_rect,
+                CornerRadius::same(9),
+                Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(
+                        if is_speaking {
+                            tp.accent_highlight
+                        } else {
+                            tp.accent_secondary
+                        },
+                        136,
+                    ),
+                ),
+                StrokeKind::Inside,
+            );
+            p.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                mode_badge,
+                FontId::proportional(9.8),
+                if is_speaking {
+                    tp.accent_highlight
+                } else {
+                    tp.text_primary
+                },
+            );
+
+            // 底部柔和轻语条（若当前处于轻语气泡有效期内）
+            if let Some((line, expire_at)) = &comp.live2d.speech {
+                if comp.live2d.elapsed < *expire_at && !line.trim().is_empty() {
+                    let bar_rect = Rect::from_min_max(
+                        pos2(stage_rect.left() + 5.0, stage_rect.bottom() - 22.0),
+                        pos2(stage_rect.right() - 5.0, stage_rect.bottom() - 4.0),
+                    );
+                    p.rect_filled(
+                        bar_rect,
+                        CornerRadius::same(7),
+                        palette::with_alpha(tp.bg_void, 192),
+                    );
+                    p.text(
+                        bar_rect.center(),
+                        Align2::CENTER_CENTER,
+                        truncate_chars(line.trim(), 17),
+                        FontId::proportional(10.0),
+                        tp.text_primary,
+                    );
+                }
+            }
+
+            ui.add_space(7.0);
+
+            // 一键「语音朗读」+ 当前能量百分比读数
+            let tts_busy = comp.soulrig.is_tts_busy();
+            let tts_playing = comp.soulrig.is_voice_playing();
+            ui.horizontal(|ui| {
+                let (tts_lbl, tts_accent, tts_primary) = if tts_busy {
+                    ("合成中…", palette::AMBER, false)
+                } else if tts_playing {
+                    ("停止朗读", palette::SOFT_RED, true)
+                } else {
+                    ("语音朗读", tp.accent_secondary, true)
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::VoiceWave),
+                    tts_lbl,
+                    tts_accent,
+                    tts_primary,
+                    elapsed,
+                )
+                .on_hover_text("调用本机 :8899 语音服务朗读最近一条回复并驱动实时口型")
+                .clicked()
+                {
+                    if tts_playing {
+                        comp.soulrig.stop_audio();
+                        state.pending_companion_toast = Some(("已停止语音朗读".to_string(), true));
+                    } else if !tts_busy {
+                        let text = state.latest_assistant_reply_text();
+                        if let Err(err) = comp.soulrig.start_voice_test(text.as_deref()) {
+                            state.pending_companion_toast =
+                                Some((format!("语音朗读启动失败: {err}"), false));
+                        }
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let pct = (voice_energy * 100.0).round() as u32;
+                    ui.label(
+                        RichText::new(format!("声能 {pct}%"))
+                            .size(10.2)
+                            .monospace()
+                            .color(if is_speaking {
+                                tp.accent_highlight
+                            } else {
+                                tp.text_muted
+                            }),
+                    );
+                });
+            });
+
+            ui.add_space(6.0);
+
+            // 快捷 5 动作编舞胶囊（挥手 / 眨眼 / 旋身 / 害羞 / 托腮）
+            let cur_motion = comp.soulrig.active_motion_id().map(str::to_string);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for mid in QUICK_COMPANION_MOTION_IDS {
+                    let spec = find_motion_spec(mid);
+                    let lbl = spec.map(|s| s.short_zh).unwrap_or(mid);
+                    let active = cur_motion.as_deref() == Some(mid);
+                    if mini_chip_button(ui, lbl, active, tp.accent_primary)
+                        .on_hover_text(spec.map(|s| s.full_zh).unwrap_or(mid))
+                        .clicked()
+                    {
+                        if active {
+                            comp.soulrig.stop_motion();
+                        } else if comp.soulrig.play_motion(mid) {
+                            let label_zh = spec.map(|s| s.full_zh).unwrap_or(lbl);
+                            comp.live2d.speak(format!("为你演示「{label_zh}」！"), 2.8);
+                        }
+                    }
+                }
+            });
+        });
+
+    paint_glass_panel_into_slot(
+        ui.painter(),
+        card_slot,
+        inner_res.response.rect,
+        12.0,
+        palette::with_alpha(tp.bg_card, 212),
+        if is_speaking {
+            tp.accent_highlight
+        } else {
+            tp.accent_secondary
+        },
+        is_speaking,
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -3765,6 +5952,7 @@ fn render_right_telemetry_column(
     width: f32,
     height: f32,
     elapsed: f32,
+    companion: Option<&mut ChatCompanionContext<'_>>,
 ) {
     let tp = active_palette();
     let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
@@ -3788,6 +5976,12 @@ fn render_right_telemetry_column(
         .id_salt("chat_right_telemetry_scroll")
         .auto_shrink([false; 2])
         .show(&mut child, |ui| {
+            // ── 0. 实时 60fps SoulRig 灵境伴随 PiP + 声波光环卡 ─────────────
+            if let Some(comp) = companion {
+                render_companion_pip_card(ui, state, comp, elapsed);
+                ui.add_space(10.0);
+            }
+
             // ── 1. 实时体征卡 ───────────────────────────────────────────────
             ui.horizontal(|ui| {
                 render_section_title(ui, IconKind::VitalPulse, "实时体征", tp.accent_secondary, elapsed);
@@ -4530,11 +6724,27 @@ fn build_entries_from_frames(frames: &[SessionFrame]) -> (Vec<ChatEntry>, Vec<To
         match ft {
             "user" => {
                 let txt = f.content_text();
-                if !txt.trim().is_empty() {
+                let hist_images: Vec<UserImage> = f
+                    .images
+                    .iter()
+                    .filter(|im| !im.data.trim().is_empty())
+                    .map(|im| UserImage {
+                        media_type: if im.media_type.trim().is_empty() {
+                            "image/png".to_string()
+                        } else {
+                            im.media_type.clone()
+                        },
+                        data: im.data.clone(),
+                        size: [0, 0],
+                    })
+                    .collect();
+                // 同时保留纯文本、图文与纯图片历史用户帧
+                if !txt.trim().is_empty() || !hist_images.is_empty() {
                     entries.push(ChatEntry::User {
                         text: txt,
                         time: ts,
                         is_steer: f.steer.unwrap_or(false),
+                        images: hist_images,
                     });
                 }
             }
@@ -5601,5 +7811,382 @@ mod chat_p0_tests {
             toast_msg.contains("思考强度 [不支持 · 已关闭]"),
             "unexpected toast: {toast_msg}"
         );
+    }
+
+    #[test]
+    fn test_companion_emotion_detection_and_pip_render() {
+        assert_eq!(
+            detect_reply_emotion_motion("太棒了，所有单元测试全部通过！"),
+            Some(("happy_cheer", Live2DAction::Happy))
+        );
+        assert_eq!(
+            detect_reply_emotion_motion("让我们逐步分析这个架构的根本原因"),
+            Some(("think_chin", Live2DAction::Think))
+        );
+        assert_eq!(
+            detect_reply_emotion_motion("谢谢你一直陪伴，真让人有点害羞"),
+            Some(("shy_fidget", Live2DAction::Happy))
+        );
+        assert_eq!(
+            detect_reply_emotion_motion("哈哈，这里藏了一个俏皮的小彩蛋"),
+            Some(("wink_playful", Live2DAction::Happy))
+        );
+        assert_eq!(
+            detect_reply_emotion_motion("早安！欢迎回来继续今天的创作"),
+            Some(("wave_hello", Live2DAction::Happy))
+        );
+        assert_eq!(
+            detect_reply_emotion_motion("哇，这结果竟然这么惊艳！"),
+            Some(("surprised_recoil", Live2DAction::Alert))
+        );
+        assert_eq!(
+            detect_reply_emotion_motion("星穹月光下，翩翩蝴蝶掠过水面"),
+            Some(("butterfly_twirl", Live2DAction::Butterfly))
+        );
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut st = ChatPanelState::default();
+        st.initialized = true;
+        st.streaming = true;
+        st.streaming_text_energy = 0.78;
+        st.messages.push(ChatEntry::Assistant {
+            text: "太棒了，任务已圆满完成！".to_string(),
+            reasoning: String::new(),
+            reasoning_open: false,
+            streaming: false,
+            time: None,
+        });
+        assert!(st
+            .latest_assistant_reply_text()
+            .as_deref()
+            .is_some_and(|s| s.contains("任务已圆满完成")));
+
+        let mut live2d = Live2DState::default();
+        let live2d_bank = Live2DTextureBank::new(None);
+        let mut soulrig = SoulRigStageController::new(None, None, false);
+
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let comp = ChatCompanionContext {
+                        live2d: &mut live2d,
+                        live2d_bank: &live2d_bank,
+                        soulrig: &mut soulrig,
+                        frame_id: 1,
+                        dt: 0.016,
+                        floating_open: false,
+                    };
+                    render_chat_panel_with_companion(
+                        ui,
+                        &api,
+                        &mut st,
+                        None,
+                        None,
+                        1.5,
+                        Some(comp),
+                    );
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+        set_active_theme(ThemeId::YanqingObsidian);
+    }
+
+    #[test]
+    fn test_pr45_image_hash_pure_image_frames_and_provider_archive_contracts() {
+        use crate::models::{LlmProviderInfo, SessionsListResponse};
+
+        // 1. 图像内容哈希唯一性（同长度不同后缀绝不碰撞 + 多字节 UTF-8 安全无 panic）
+        let prefix = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+        let a = format!("{prefix}AAAAAA");
+        let b = format!("{prefix}AAAAAB");
+        assert_eq!(a.len(), b.len());
+        assert_ne!(image_content_hash(&a), image_content_hash(&b));
+        assert_eq!(image_content_hash(&format!("  {a}\n")), image_content_hash(&a));
+        let utf8_non_ascii = "你好世界测试多字节边界不崩溃";
+        assert_ne!(image_content_hash(utf8_non_ascii), 0);
+
+        // 2. 纯图片用户历史帧必须保留，不被空文本过滤丢弃
+        let pure_img_frame: SessionFrame = serde_json::from_str(
+            r#"{
+                "seq": 1,
+                "t": "2026-12-06T04:00:00Z",
+                "type": "user",
+                "text": "",
+                "images": [{"mediaType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="}]
+            }"#,
+        )
+        .expect("deserialize pure-image SessionFrame");
+        let (entries, _) = build_entries_from_frames(&[pure_img_frame]);
+        assert_eq!(entries.len(), 1);
+        match &entries[0] {
+            ChatEntry::User { text, images, .. } => {
+                assert!(text.is_empty());
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].media_type, "image/png");
+            }
+            other => panic!("expected ChatEntry::User, got {:?}", other),
+        }
+
+        // 3. 删除待发送缩略图时灯箱预览索引安全同步修正，绝不越界
+        let ctx = egui::Context::default();
+        let mut st = ChatPanelState::default();
+        for idx in 0..3 {
+            let tex = ctx.load_texture(
+                format!("t_{idx}"),
+                egui::ColorImage::example(),
+                egui::TextureOptions::LINEAR,
+            );
+            st.pending_images.push(PendingImage {
+                media_type: "image/png".to_string(),
+                data: format!("DATA_{idx}"),
+                raw_bytes_len: 128,
+                thumb: tex,
+                thumb_size: [16, 16],
+            });
+        }
+        st.preview_lightbox = Some(ImageLightbox::Pending(2));
+        st.remove_pending_image(0);
+        assert_eq!(st.preview_lightbox, Some(ImageLightbox::Pending(1)));
+        st.remove_pending_image(1);
+        assert_eq!(st.preview_lightbox, None);
+
+        // 4. 自定义供应商（custom / preset 标志）与归档会话列表反序列化契约
+        let builtin_p: LlmProviderInfo = serde_json::from_str(
+            r#"{"id":"dashscope","name":"阿里云百炼","protocol":"openai","preset":true,"custom":false,"createdAt":0}"#,
+        )
+        .unwrap();
+        let custom_p: LlmProviderInfo = serde_json::from_str(
+            r#"{"id":"my-relay","name":"自定义中转","protocol":"openai","preset":false,"custom":true,"createdAt":1765000000000,"models":["gpt-4o"]}"#,
+        )
+        .unwrap();
+        assert!(!builtin_p.is_custom_provider());
+        assert!(custom_p.is_custom_provider());
+        assert_eq!(custom_p.created_at, 1765000000000);
+
+        let arch_resp: SessionsListResponse = serde_json::from_str(
+            r#"{"ok":true,"sessions":[{"id":"sess-arch-1","title":"归档会话","frames":12}]}"#,
+        )
+        .unwrap();
+        assert_eq!(arch_resp.sessions.len(), 1);
+        assert_eq!(arch_resp.sessions[0].id, "sess-arch-1");
+    }
+
+    #[test]
+    fn test_session_archive_restore_delete_strict_ok_check() {
+        let mut st = ChatPanelState::default();
+        let active_meta = SessionMeta {
+            id: "sess-active-1".to_string(),
+            title: Some("活跃会话".to_string()),
+            cwd: None,
+            persona: None,
+            created_at: None,
+            mtime: None,
+            bytes: Some(128),
+            frames: Some(4),
+        };
+        let archived_meta = SessionMeta {
+            id: "sess-arch-2".to_string(),
+            title: Some("归档中会话".to_string()),
+            cwd: None,
+            persona: None,
+            created_at: None,
+            mtime: None,
+            bytes: Some(64),
+            frames: Some(2),
+        };
+        st.sessions.push(active_meta.clone());
+        st.archived_sessions.push(archived_meta.clone());
+        st.selected_session_id = Some(active_meta.id.clone());
+        st.messages.push(ChatEntry::User {
+            text: "保留消息".to_string(),
+            time: None,
+            is_steer: false,
+            images: Vec::new(),
+        });
+        st.viewing_archived_session = Some(archived_meta.clone());
+        st.show_archived = true;
+
+        // 1. ok: false 与缺失 ok 均必须判定为失败，且不得误删本地状态
+        for bad_payload in [
+            serde_json::json!({"ok": false, "busy": true, "error": "session busy"}),
+            serde_json::json!({"error": "missing ok field"}),
+            serde_json::json!({}),
+        ] {
+            let toast_arch = st.apply_ext_event(&ApiExtEvent::SessionArchived {
+                session_id: active_meta.id.clone(),
+                result: Ok(bad_payload.clone()),
+            });
+            assert!(matches!(toast_arch, Some((_, false))));
+            assert_eq!(st.sessions.len(), 1);
+            assert_eq!(st.selected_session_id.as_deref(), Some("sess-active-1"));
+            assert_eq!(st.messages.len(), 1);
+
+            let toast_rest = st.apply_ext_event(&ApiExtEvent::SessionRestored {
+                session_id: archived_meta.id.clone(),
+                result: Ok(bad_payload.clone()),
+            });
+            assert!(matches!(toast_rest, Some((_, false))));
+            assert_eq!(st.archived_sessions.len(), 1);
+            assert!(st.viewing_archived_session.is_some());
+            assert!(st.show_archived);
+
+            let toast_del = st.apply_ext_event(&ApiExtEvent::SessionDeleted {
+                session_id: active_meta.id.clone(),
+                result: Ok(bad_payload),
+            });
+            assert!(matches!(toast_del, Some((_, false))));
+            assert_eq!(st.sessions.len(), 1);
+            assert_eq!(st.messages.len(), 1);
+        }
+
+        // 2. 只有当 ok == true 时才真正提交状态切换
+        let ok_rest = st.apply_ext_event(&ApiExtEvent::SessionRestored {
+            session_id: archived_meta.id.clone(),
+            result: Ok(serde_json::json!({"ok": true})),
+        });
+        assert!(matches!(ok_rest, Some((_, true))));
+        assert!(st.archived_sessions.is_empty());
+        assert!(st.viewing_archived_session.is_none());
+        assert!(!st.show_archived);
+
+        let ok_arch = st.apply_ext_event(&ApiExtEvent::SessionArchived {
+            session_id: active_meta.id.clone(),
+            result: Ok(serde_json::json!({"ok": true})),
+        });
+        assert!(matches!(ok_arch, Some((_, true))));
+        assert!(st.sessions.is_empty());
+        assert!(st.selected_session_id.is_none());
+        assert!(st.messages.is_empty());
+    }
+
+    #[test]
+    fn test_pending_first_message_preserved_until_session_created() {
+        use crate::models::{SessionCreateResponse, SessionHeader};
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let ctx = egui::Context::default();
+        let mut st = ChatPanelState::default();
+        st.initialized = true;
+        st.selected_session_id = None;
+        st.pending_first_message = Some("第一条必须完整送达的消息".to_string());
+
+        // 在 selected_session_id 尚未返回期间连跑 3 帧渲染，绝不可提前 take 吞掉 pending_first_message
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_chat_panel(ui, &api, &mut st, None, None, 0.5);
+                });
+            });
+            assert_eq!(
+                st.pending_first_message.as_deref(),
+                Some("第一条必须完整送达的消息")
+            );
+            assert!(!st.streaming);
+        }
+
+        // SessionCreated 落地后，下一帧才会真正取出首句并发起流式回合
+        let _ = st.apply_ext_event(&ApiExtEvent::SessionCreated(Ok(SessionCreateResponse {
+            ok: Some(true),
+            session: Some(SessionHeader {
+                id: "sess-new-001".to_string(),
+                ..Default::default()
+            }),
+            error: None,
+        })));
+        assert_eq!(st.selected_session_id.as_deref(), Some("sess-new-001"));
+        assert_eq!(
+            st.pending_first_message.as_deref(),
+            Some("第一条必须完整送达的消息")
+        );
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_chat_panel(ui, &api, &mut st, None, None, 0.6);
+            });
+        });
+        assert!(st.pending_first_message.is_none());
+        assert!(st.streaming);
+        assert_eq!(st.messages.len(), 2);
+
+        // 若创建会话失败，pending_first_message 应安全回填到 input_text 而不滞留
+        let mut st_fail = ChatPanelState::default();
+        st_fail.pending_first_message = Some("断网重试草稿".to_string());
+        let _ = st_fail.apply_ext_event(&ApiExtEvent::SessionCreated(Err(
+            "connection refused".to_string(),
+        )));
+        assert!(st_fail.pending_first_message.is_none());
+        assert_eq!(st_fail.input_text, "断网重试草稿");
+    }
+
+    #[test]
+    fn test_history_image_decode_safety_and_generation_isolation() {
+        use base64::Engine as _;
+
+        // 1. 合法 1x1 PNG 可通过安全解码器
+        let mut tiny_png = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0x22, 0xD3, 0xEE, 0xFF]));
+            let dynimg = image::DynamicImage::ImageRgba8(img);
+            let mut cur = std::io::Cursor::new(&mut tiny_png);
+            dynimg.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        }
+        let b64_ok = base64::engine::general_purpose::STANDARD.encode(&tiny_png);
+        let decoded = decode_chat_image_base64_safe(&b64_ok).expect("valid 1x1 PNG must decode");
+        assert_eq!(decoded.1, [1, 1]);
+
+        // 2. 伪造超限 PNG IHDR (20000x20000) 必须在 into_dimensions 阶段就被安全拒绝
+        let mut bomb_png = tiny_png.clone();
+        bomb_png[16..20].copy_from_slice(&20_000_u32.to_be_bytes());
+        bomb_png[20..24].copy_from_slice(&20_000_u32.to_be_bytes());
+        let b64_bomb = base64::engine::general_purpose::STANDARD.encode(&bomb_png);
+        assert!(decode_chat_image_base64_safe(&b64_bomb).is_none());
+        assert!(decode_chat_image_base64_safe("not-valid-base64!!!").is_none());
+
+        // 3. 切换会话 clear_session_image_cache 后，旧代数的迟到解码结果会被安全丢弃
+        let ctx = egui::Context::default();
+        let mut st = ChatPanelState::default();
+        let old_gen = st.image_cache_generation;
+        let stale_hash = image_content_hash(&b64_ok);
+        st.clear_session_image_cache();
+        assert_ne!(st.image_cache_generation, old_gen);
+
+        st.img_decode_tx
+            .send(DecodedImageJobResult {
+                hash: stale_hash,
+                generation: old_gen,
+                color_image: Some(decoded.0.clone()),
+                size: [1, 1],
+            })
+            .unwrap();
+        st.drain_async_image_workers(&ctx);
+        assert!(st.peek_cached_chat_texture(stale_hash).is_none());
+
+        // 当前代数的结果会被正常载入缓存
+        st.img_decode_tx
+            .send(DecodedImageJobResult {
+                hash: stale_hash,
+                generation: st.image_cache_generation,
+                color_image: Some(decoded.0),
+                size: [1, 1],
+            })
+            .unwrap();
+        st.drain_async_image_workers(&ctx);
+        assert!(st.peek_cached_chat_texture(stale_hash).is_some());
     }
 }

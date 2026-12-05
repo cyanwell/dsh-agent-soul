@@ -22,15 +22,17 @@ use std::collections::BTreeMap;
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
 pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
-    "系统设置、双世界主题与灵魂方舟",
+    "系统设置、四界主题与灵魂方舟",
     "刷新配置",
     "模型与核心配置",
     "5 大平台宿主接入 & 专属工作区",
     "手机配对与远程通道",
     "灵魂方舟",
-    "双世界沉浸主题画廊",
+    "四界沉浸主题画廊",
     "墨曜蝶影 · Obsidian",
     "大肥鱼 · 深海鲸歌",
+    "星穹月光 · 液态玻璃",
+    "月白青釉 · 浅色宣纸",
     "当前世界",
     "切换至此世界",
     "保存并原子生效",
@@ -57,6 +59,19 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "执行恢复",
     "零凭据泄露认证",
     "提示音与语音播报",
+    "+ 新增自定义供应商",
+    "新增自定义供应商",
+    "编辑自定义供应商",
+    "获取可用模型",
+    "全选",
+    "取消全选",
+    "同步模型",
+    "刷新",
+    "管理快捷模型",
+    "删除自定义供应商",
+    "确认删除",
+    "全部加入",
+    "全部移除",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +144,24 @@ impl WorkspaceFormDraft {
     }
 }
 
+/// 严格对齐后端 `PROVIDER_ID_RE` (`^[a-z0-9][a-z0-9_-]{0,47}$`) 校验自定义供应商 ID。
+pub fn is_valid_custom_provider_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// 后端 `MAX_PROVIDER_MODELS = 200` 对齐上限。
+pub const MAX_SYNCED_PROVIDER_MODELS: usize = 200;
+
 /// 原生设置、5 大宿主一键接入、手机配对与首启 3 步向导状态
 pub struct SettingsPanelState {
     pub initialized: bool,
@@ -158,6 +191,29 @@ pub struct SettingsPanelState {
     pub saved_key_source: String,
     pub api_key_input: String,
     pub show_api_key: bool,
+
+    // 自定义供应商表单与端点可用模型探测 / 同步模型管理
+    pub custom_form_open: bool,
+    pub editing_custom_id: Option<String>,
+    pub custom_form_id: String,
+    pub custom_form_name: String,
+    pub custom_form_protocol: String,
+    pub custom_form_base_url: String,
+    pub custom_form_model: String,
+    pub custom_form_api_key: String,
+    pub custom_form_models: Vec<String>,
+    pub probed_models: Vec<String>,
+    pub probe_state: u8, // 0=空闲 1=探测中 2=成功 3=失败
+    pub probe_error: Option<String>,
+    pub custom_form_error: Option<String>,
+    pub custom_form_saving: bool,
+    pub pending_remove_provider: Option<String>,
+    pub sync_modal_open: bool,
+    pub managed_models: Vec<String>,
+    pub managed_model_input: String,
+    pub sync_models: Vec<String>,
+    pub sync_state: u8, // 0=空闲 1=拉取中 2=成功 3=失败
+    pub sync_error: Option<String>,
 
     pub harness_max_steps: u32, // 120 | 300 | 0(无限)
     pub harness_parallel_ro: bool,
@@ -246,6 +302,27 @@ impl Default for SettingsPanelState {
             saved_key_source: String::new(),
             api_key_input: String::new(),
             show_api_key: false,
+            custom_form_open: false,
+            editing_custom_id: None,
+            custom_form_id: String::new(),
+            custom_form_name: String::new(),
+            custom_form_protocol: "openai".to_string(),
+            custom_form_base_url: String::new(),
+            custom_form_model: String::new(),
+            custom_form_api_key: String::new(),
+            custom_form_models: Vec::new(),
+            probed_models: Vec::new(),
+            probe_state: 0,
+            probe_error: None,
+            custom_form_error: None,
+            custom_form_saving: false,
+            pending_remove_provider: None,
+            sync_modal_open: false,
+            managed_models: Vec::new(),
+            managed_model_input: String::new(),
+            sync_models: Vec::new(),
+            sync_state: 0,
+            sync_error: None,
             harness_max_steps: 120,
             harness_parallel_ro: true,
             harness_bridge_soul: true,
@@ -398,6 +475,132 @@ impl SettingsPanelState {
                     Err(e) => Some((format!("保存配置失败: {e}"), false)),
                 }
             }
+
+            ApiExtEvent::ProbeModels(res) => match res {
+                Ok(v) => {
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if ok {
+                        let mut ids: Vec<String> = v
+                            .get("models")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| {
+                                        x.as_str()
+                                            .or_else(|| x.get("id").and_then(|id| id.as_str()))
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        ids.truncate(MAX_SYNCED_PROVIDER_MODELS);
+                        if self.sync_modal_open {
+                            self.sync_models = ids.clone();
+                            self.sync_state = 2;
+                            self.sync_error = None;
+                        }
+                        if self.custom_form_open {
+                            self.probed_models = ids;
+                            self.probe_state = 2;
+                            self.probe_error = None;
+                        }
+                    } else {
+                        let msg = v
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("探测失败")
+                            .to_string();
+                        let hint = v
+                            .get("hint")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("（{s}）"))
+                            .unwrap_or_default();
+                        let full = format!("{msg}{hint}");
+                        if self.sync_modal_open {
+                            self.sync_error = Some(full.clone());
+                            self.sync_state = 3;
+                        }
+                        if self.custom_form_open {
+                            self.probe_error = Some(full);
+                            self.probe_state = 3;
+                        }
+                    }
+                    None
+                }
+                Err(e) => {
+                    let msg = format!("探测请求失败: {e}");
+                    if self.sync_modal_open {
+                        self.sync_error = Some(msg.clone());
+                        self.sync_state = 3;
+                    }
+                    if self.custom_form_open {
+                        self.probe_error = Some(msg);
+                        self.probe_state = 3;
+                    }
+                    None
+                }
+            },
+
+            ApiExtEvent::CustomProviderSaved(res) => {
+                self.custom_form_saving = false;
+                match res {
+                    Ok(v) => {
+                        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                            let msg = v
+                                .get("error")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("自定义供应商保存失败");
+                            self.custom_form_error = Some(msg.to_string());
+                            return Some((format!("自定义供应商操作失败: {msg}"), false));
+                        }
+                        self.custom_form_error = None;
+                        let removed = v.get("action").and_then(|a| a.as_str()) == Some("remove");
+                        if !removed {
+                            // 仅在服务端明确返回 ok: true 后才关闭并清空表单，失败时保留用户输入
+                            self.custom_form_open = false;
+                            self.editing_custom_id = None;
+                            self.custom_form_id.clear();
+                            self.custom_form_name.clear();
+                            self.custom_form_base_url.clear();
+                            self.custom_form_model.clear();
+                            self.custom_form_api_key.clear();
+                            self.custom_form_models.clear();
+                            self.probed_models.clear();
+                            self.probe_state = 0;
+                            self.probe_error = None;
+                        }
+                        Some((
+                            if removed {
+                                "已删除自定义供应商并同步模型列表".to_string()
+                            } else {
+                                "已保存自定义供应商并同步模型列表".to_string()
+                            },
+                            true,
+                        ))
+                    }
+                    Err(e) => {
+                        self.custom_form_error = Some(format!("操作失败: {e}"));
+                        Some((format!("自定义供应商操作失败: {e}"), false))
+                    }
+                }
+            }
+
+            ApiExtEvent::ProviderModelsSaved(res) => match res {
+                Ok(v) => {
+                    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                        let msg = v
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("保存快捷模型清单失败");
+                        return Some((format!("保存模型清单失败: {msg}"), false));
+                    }
+                    Some(("已保存快捷模型清单并刷新目录".to_string(), true))
+                }
+                Err(e) => Some((format!("保存模型清单失败: {e}"), false)),
+            },
 
             ApiExtEvent::LlmProviders(res) => {
                 self.providers_loading = false;
@@ -1137,6 +1340,779 @@ pub fn render_settings_panel(
 
             ui.add_space(18.0);
         });
+
+    // 自定义供应商新建/编辑弹窗、删除确认弹窗与「同步模型」管理弹窗（全部遵循 active_palette 4 主题）
+    if state.custom_form_open {
+        render_custom_provider_modal(ui.ctx(), api, state, elapsed);
+    }
+    if state.pending_remove_provider.is_some() {
+        render_confirm_remove_provider_modal(ui.ctx(), api, state, elapsed);
+    }
+    if state.sync_modal_open {
+        render_sync_models_modal(ui.ctx(), api, state, elapsed);
+    }
+}
+
+fn themed_modal_frame() -> Frame {
+    let tp = active_palette();
+    Frame::NONE
+        .fill(tp.bg_glass_strong)
+        .corner_radius(CornerRadius::same(14))
+        .stroke(Stroke::new(1.0_f32, tp.border_glow))
+        .inner_margin(Margin::symmetric(18, 16))
+}
+
+/// 4 主题高对比模型芯片（默认模型带主题高亮边框与底色，普通模型用玻璃卡片底色，点击移除）。
+fn render_removable_model_chip(ui: &mut Ui, model: &str, is_default: bool) -> egui::Response {
+    let tp = active_palette();
+    let label = if is_default {
+        format!("{model} (默认)")
+    } else {
+        model.to_string()
+    };
+    let text_col = if is_default {
+        tp.text_primary
+    } else {
+        tp.text_secondary
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, FontId::proportional(11.2), text_col);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(18.0, 9.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(9);
+        let accent = if is_default {
+            tp.accent_primary
+        } else {
+            tp.accent_secondary
+        };
+        let fill = if resp.hovered() {
+            palette::mix_color(tp.bg_elevated, palette::AMBER, 0.20, 238)
+        } else if is_default {
+            palette::mix_color(tp.bg_elevated, accent, 0.22, 236)
+        } else {
+            palette::with_alpha(tp.bg_card, 224)
+        };
+        let bd = if resp.hovered() {
+            palette::with_alpha(palette::AMBER, 190)
+        } else if is_default {
+            palette::with_alpha(accent, 190)
+        } else {
+            palette::with_alpha(tp.border_glass, 140)
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    resp.on_hover_text("点击移除该模型")
+}
+
+/// 新增 / 编辑自定义供应商弹窗（支持按协议探测可用模型、多选/全选、手动添加，完全适配 4 主题）。
+fn render_custom_provider_modal(
+    ctx: &egui::Context,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let mut open = true;
+    let mut submit = false;
+    let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+    egui::Window::new("custom_provider_form")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .frame(themed_modal_frame())
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(400.0);
+            ui.set_max_width(460.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if state.editing_custom_id.is_some() {
+                        "编辑自定义供应商"
+                    } else {
+                        "新增自定义供应商"
+                    })
+                    .size(15.0)
+                    .strong()
+                    .color(tp.text_primary),
+                );
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(if state.editing_custom_id.is_some() {
+                    "修改后点击保存立即生效；API Key 留空则沿用已保存凭据。"
+                } else {
+                    "保存后将作为自定义卡片加入供应商列表并同步至对话模型目录。"
+                })
+                .size(11.5)
+                .color(tp.text_muted),
+            );
+            ui.add_space(10.0);
+
+            let themed_field =
+                |ui: &mut Ui, label: &str, hint: &str, buf: &mut String, password: bool| {
+                    ui.label(RichText::new(label).size(11.5).color(tp.text_secondary));
+                    ui.add_space(3.0);
+                    Frame::NONE
+                        .fill(tp.bg_input)
+                        .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(buf)
+                                    .frame(false)
+                                    .password(password)
+                                    .hint_text(hint)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    ui.add_space(8.0);
+                };
+
+            if state.editing_custom_id.is_some() {
+                ui.label(
+                    RichText::new("ID（编辑时不可更改）")
+                        .size(11.5)
+                        .color(tp.text_secondary),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(state.custom_form_id.as_str())
+                        .size(12.5)
+                        .monospace()
+                        .color(tp.accent_secondary),
+                );
+                ui.add_space(8.0);
+            } else {
+                themed_field(
+                    ui,
+                    "ID（唯一标识，字母/数字/下划线/连字符）",
+                    "例如 my-relay",
+                    &mut state.custom_form_id,
+                    false,
+                );
+            }
+            themed_field(
+                ui,
+                "显示名称",
+                "例如 自定义中转站",
+                &mut state.custom_form_name,
+                false,
+            );
+            themed_field(
+                ui,
+                "Base URL",
+                "https://api.example.com/v1",
+                &mut state.custom_form_base_url,
+                false,
+            );
+            themed_field(
+                ui,
+                if state.editing_custom_id.is_some() {
+                    "API Key（留空表示沿用已保存凭据）"
+                } else {
+                    "API Key（免 Key 本地端点可留空）"
+                },
+                "输入 API Key...",
+                &mut state.custom_form_api_key,
+                true,
+            );
+
+            ui.label(
+                RichText::new("接口协议")
+                    .size(11.5)
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for pr in ["openai", "anthropic", "gemini"] {
+                    let active = state.custom_form_protocol.eq_ignore_ascii_case(pr);
+                    if mini_chip(ui, pr, active, tp.accent_secondary).clicked() {
+                        state.custom_form_protocol = pr.to_string();
+                    }
+                }
+            });
+            ui.add_space(9.0);
+
+            // 模型清单与按协议探测可用模型
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("模型清单（首个为默认模型）")
+                        .size(11.5)
+                        .color(tp.text_secondary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lbl = if state.probe_state == 1 {
+                        "获取中..."
+                    } else {
+                        "获取可用模型"
+                    };
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        lbl,
+                        tp.accent_primary,
+                        state.probe_state != 1,
+                        elapsed,
+                    )
+                    .on_hover_text("按当前协议向端点探测可用模型列表")
+                    .clicked()
+                        && state.probe_state != 1
+                    {
+                        state.probe_state = 1;
+                        state.probe_error = None;
+                        api.probe_models(
+                            state.custom_form_base_url.trim().to_string(),
+                            state.custom_form_api_key.trim().to_string(),
+                            state.custom_form_protocol.clone(),
+                            state.custom_form_id.trim().to_string(),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            match state.probe_state {
+                2 => {
+                    if state.probed_models.is_empty() {
+                        ui.label(
+                            RichText::new("端点未返回模型，可在下方手动添加。")
+                                .size(11.0)
+                                .color(palette::AMBER),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("探测到 {} 个模型", state.probed_models.len()))
+                                    .size(11.0)
+                                    .color(tp.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            let all_selected = !state.probed_models.is_empty()
+                                && state
+                                    .probed_models
+                                    .iter()
+                                    .all(|m| state.custom_form_models.contains(m));
+                            let chip = if all_selected { "取消全选" } else { "全选" };
+                            if mini_chip(ui, chip, all_selected, tp.accent_secondary).clicked() {
+                                if all_selected {
+                                    state.custom_form_models.clear();
+                                } else {
+                                    state.custom_form_models = state.probed_models.clone();
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ScrollArea::vertical()
+                            .id_salt("probe_models_scroll")
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                for m in state.probed_models.clone() {
+                                    let mut on = state.custom_form_models.contains(&m);
+                                    let txt = RichText::new(m.as_str())
+                                        .size(11.5)
+                                        .color(tp.text_primary);
+                                    if ui.checkbox(&mut on, txt).changed() {
+                                        if on {
+                                            if !state.custom_form_models.contains(&m) {
+                                                state.custom_form_models.push(m);
+                                            }
+                                        } else {
+                                            state.custom_form_models.retain(|x| x != &m);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                }
+                3 => {
+                    let msg = state
+                        .probe_error
+                        .clone()
+                        .unwrap_or_else(|| "探测失败".to_string());
+                    ui.label(RichText::new(msg).size(11.0).color(palette::AMBER));
+                    ui.label(
+                        RichText::new("也可直接在下方手动填写模型名称。")
+                            .size(10.5)
+                            .color(tp.text_muted),
+                    );
+                }
+                _ => {}
+            }
+
+            if !state.custom_form_models.is_empty() {
+                ui.add_space(6.0);
+                let mut remove_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                    for (i, m) in state.custom_form_models.iter().enumerate() {
+                        if render_removable_model_chip(ui, m, i == 0).clicked() {
+                            remove_idx = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = remove_idx {
+                    state.custom_form_models.remove(i);
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(tp.bg_input)
+                    .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.custom_form_model)
+                                .frame(false)
+                                .hint_text("手动输入模型名，例如 gpt-4o / deepseek-chat")
+                                .desired_width(260.0),
+                        );
+                    });
+                ui.add_space(6.0);
+                if action_pill_button(
+                    ui,
+                    None,
+                    "添加",
+                    tp.accent_secondary,
+                    !state.custom_form_model.trim().is_empty(),
+                    elapsed,
+                )
+                .clicked()
+                {
+                    let m = state.custom_form_model.trim().to_string();
+                    if !m.is_empty() && !state.custom_form_models.contains(&m) {
+                        state.custom_form_models.push(m);
+                    }
+                    state.custom_form_model.clear();
+                }
+            });
+
+            if let Some(err) = &state.custom_form_error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(err.as_str()).size(11.5).color(palette::SOFT_RED));
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let save_lbl = if state.custom_form_saving {
+                    "保存中..."
+                } else {
+                    "保存"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Check),
+                    save_lbl,
+                    tp.accent_highlight,
+                    !state.custom_form_saving,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.custom_form_saving
+                {
+                    submit = true;
+                }
+                ui.add_space(8.0);
+                if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed).clicked()
+                    && !state.custom_form_saving
+                {
+                    cancel = true;
+                }
+            });
+        });
+
+    if (cancel || !open) && !state.custom_form_saving {
+        state.custom_form_open = false;
+        state.editing_custom_id = None;
+        state.custom_form_error = None;
+        return;
+    }
+    if submit {
+        let id = state.custom_form_id.trim().to_string();
+        let name = state.custom_form_name.trim().to_string();
+        let base = state.custom_form_base_url.trim().to_string();
+        let proto = state.custom_form_protocol.clone();
+        let key = state.custom_form_api_key.trim().to_string();
+        let mut models = state.custom_form_models.clone();
+        let manual = state.custom_form_model.trim().to_string();
+        if !manual.is_empty() && !models.contains(&manual) {
+            models.push(manual);
+        }
+        models.truncate(MAX_SYNCED_PROVIDER_MODELS);
+        let default_model = models.first().cloned().unwrap_or_default();
+
+        let err: Option<String> = if id.is_empty() {
+            Some("ID 不能为空".to_string())
+        } else if !is_valid_custom_provider_id(&id) {
+            Some("ID 须以小写字母或数字开头，仅含小写字母、数字、下划线或连字符，且不超过 48 个字符".to_string())
+        } else if name.is_empty() {
+            Some("显示名称不能为空".to_string())
+        } else if !base.starts_with("http://") && !base.starts_with("https://") {
+            Some("Base URL 必须以 http:// 或 https:// 开头".to_string())
+        } else if models.is_empty() {
+            Some("请至少添加一个模型（可点击「获取可用模型」或手动输入）".to_string())
+        } else {
+            None
+        };
+
+        if let Some(e) = err {
+            state.custom_form_error = Some(e);
+        } else {
+            // 保持弹窗打开并进入保存态，待服务端明确返回 ok: true 再关闭并清空，失败时完整保留输入
+            state.custom_form_error = None;
+            state.custom_form_saving = true;
+            api.save_custom_provider(id, name, proto, base, default_model, models, key);
+        }
+    }
+}
+
+/// 删除自定义供应商二次确认弹窗（4 主题琉璃皮肤）。
+fn render_confirm_remove_provider_modal(
+    ctx: &egui::Context,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let Some(id) = state.pending_remove_provider.clone() else {
+        return;
+    };
+    let tp = active_palette();
+    let mut decision: Option<bool> = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        Some(false)
+    } else {
+        None
+    };
+
+    egui::Window::new("confirm_remove_provider")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .frame(themed_modal_frame())
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_max_width(348.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(2), palette::AMBER);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("删除自定义供应商")
+                        .size(15.0)
+                        .strong()
+                        .color(tp.text_primary),
+                );
+            });
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(format!("确定移除自定义供应商「{id}」？"))
+                    .size(12.5)
+                    .color(tp.text_primary),
+            );
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new("将从 llm.providers 配置中移除该条目，并同步刷新可选模型目录。")
+                    .size(11.0)
+                    .color(tp.text_muted),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if action_pill_button(ui, None, "确认删除", palette::AMBER, true, elapsed).clicked()
+                {
+                    decision = Some(true);
+                }
+                ui.add_space(8.0);
+                if action_pill_button(ui, None, "取消", tp.text_secondary, false, elapsed).clicked()
+                {
+                    decision = Some(false);
+                }
+            });
+        });
+
+    match decision {
+        Some(true) => {
+            api.remove_custom_provider(id);
+            state.pending_remove_provider = None;
+        }
+        Some(false) => state.pending_remove_provider = None,
+        None => {}
+    }
+}
+
+/// 「同步模型」管理弹窗：按协议探测当前端点可用模型，支持全选/多选/手动增删并保存至当前供应商（4 主题适配）。
+fn render_sync_models_modal(
+    ctx: &egui::Context,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut save = false;
+
+    egui::Window::new("sync_model_modal")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .frame(themed_modal_frame())
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.set_max_width(560.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("管理快捷模型")
+                        .size(15.0)
+                        .strong()
+                        .color(tp.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(ui, None, "关闭", tp.text_secondary, false, elapsed)
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    ui.add_space(6.0);
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Check),
+                        "保存",
+                        tp.accent_highlight,
+                        true,
+                        elapsed,
+                    )
+                    .on_hover_text("将当前模型清单保存到该供应商配置")
+                    .clicked()
+                    {
+                        save = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "管理「{}」的快捷模型清单；保存后将同步更新设置页与对话模型选择器。",
+                    if state.selected_provider.trim().is_empty() {
+                        "(未选中供应商)"
+                    } else {
+                        state.selected_provider.as_str()
+                    }
+                ))
+                .size(11.0)
+                .color(tp.text_muted),
+            );
+            ui.add_space(10.0);
+
+            ui.label(
+                RichText::new(format!("当前清单 · {} 个", state.managed_models.len()))
+                    .size(11.5)
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(4.0);
+            if state.managed_models.is_empty() {
+                ui.label(
+                    RichText::new("暂无已选模型，可从下方探测结果勾选或手动添加。")
+                        .size(11.0)
+                        .color(tp.text_muted),
+                );
+            } else {
+                let mut remove_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                    for (i, m) in state.managed_models.iter().enumerate() {
+                        if render_removable_model_chip(ui, m, i == 0).clicked() {
+                            remove_idx = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = remove_idx {
+                    state.managed_models.remove(i);
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("端点可用模型")
+                        .size(11.5)
+                        .color(tp.text_secondary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lbl = if state.sync_state == 1 {
+                        "拉取中..."
+                    } else {
+                        "刷新"
+                    };
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        lbl,
+                        tp.accent_secondary,
+                        state.sync_state != 1,
+                        elapsed,
+                    )
+                    .on_hover_text("重新向当前端点探测可用模型")
+                    .clicked()
+                        && state.sync_state != 1
+                    {
+                        state.sync_state = 1;
+                        state.sync_error = None;
+                        api.probe_models(
+                            state.base_url.trim().to_string(),
+                            String::new(),
+                            state.protocol.clone(),
+                            state.selected_provider.clone(),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            match state.sync_state {
+                1 => {
+                    ui.label(
+                        RichText::new("正在向端点探测可用模型列表…")
+                            .size(11.5)
+                            .color(tp.accent_secondary),
+                    );
+                }
+                2 => {
+                    if state.sync_models.is_empty() {
+                        ui.label(
+                            RichText::new("端点未返回模型，可在下方手动添加。")
+                                .size(11.0)
+                                .color(palette::AMBER),
+                        );
+                    } else {
+                        let all_in = state
+                            .sync_models
+                            .iter()
+                            .all(|m| state.managed_models.contains(m));
+                        ui.horizontal(|ui| {
+                            if mini_chip(
+                                ui,
+                                if all_in { "全部移除" } else { "全部加入" },
+                                all_in,
+                                tp.accent_secondary,
+                            )
+                            .clicked()
+                            {
+                                if all_in {
+                                    let probed = state.sync_models.clone();
+                                    state.managed_models.retain(|m| !probed.contains(m));
+                                } else {
+                                    for m in state.sync_models.clone() {
+                                        if !state.managed_models.contains(&m) {
+                                            state.managed_models.push(m);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ScrollArea::vertical()
+                            .id_salt("managed_models_scroll")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                for m in state.sync_models.clone() {
+                                    let mut on = state.managed_models.contains(&m);
+                                    let txt = RichText::new(m.as_str())
+                                        .size(11.5)
+                                        .color(tp.text_primary);
+                                    if ui.checkbox(&mut on, txt).changed() {
+                                        if on {
+                                            if !state.managed_models.contains(&m) {
+                                                state.managed_models.push(m);
+                                            }
+                                        } else {
+                                            state.managed_models.retain(|x| x != &m);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                }
+                3 => {
+                    let msg = state
+                        .sync_error
+                        .clone()
+                        .unwrap_or_else(|| "拉取失败".to_string());
+                    ui.label(RichText::new(msg).size(11.0).color(palette::AMBER));
+                }
+                _ => {}
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                Frame::NONE
+                    .fill(tp.bg_input)
+                    .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(9, 6))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.managed_model_input)
+                                .frame(false)
+                                .hint_text("手动添加模型名称...")
+                                .desired_width(260.0),
+                        );
+                    });
+                ui.add_space(6.0);
+                if action_pill_button(
+                    ui,
+                    None,
+                    "添加",
+                    tp.accent_secondary,
+                    !state.managed_model_input.trim().is_empty(),
+                    elapsed,
+                )
+                .clicked()
+                {
+                    let m = state.managed_model_input.trim().to_string();
+                    if !m.is_empty() && !state.managed_models.contains(&m) {
+                        state.managed_models.push(m);
+                    }
+                    state.managed_model_input.clear();
+                }
+            });
+        });
+
+    if save {
+        let provider = state.selected_provider.trim().to_string();
+        if !provider.is_empty() {
+            api.save_provider_models(provider, state.managed_models.clone());
+        }
+        state.sync_modal_open = false;
+    } else if close {
+        state.sync_modal_open = false;
+    }
 }
 
 fn render_settings_header(
@@ -1312,7 +2288,18 @@ fn render_model_core_tab(
                     .color(tp.text_muted),
             );
         } else {
-            let providers_snapshot = state.providers.clone();
+            let mut providers_snapshot = state.providers.clone();
+            // 内置预设在前，自定义供应商按创建时间排在末尾（基于服务端 custom / preset 标志，不硬编码内置 ID 表）
+            providers_snapshot.sort_by(|a, b| {
+                let (ac, bc) = (a.is_custom_provider(), b.is_custom_provider());
+                if ac != bc {
+                    return ac.cmp(&bc);
+                }
+                if ac && bc {
+                    return a.created_at.cmp(&b.created_at);
+                }
+                std::cmp::Ordering::Equal
+            });
             let avail_w = ui.available_width().max(300.0);
             let cols = ((avail_w / 188.0).floor() as usize).clamp(2, 5);
             let gap = 7.0_f32;
@@ -1323,12 +2310,138 @@ fn render_model_core_tab(
                     ui.spacing_mut().item_spacing.x = gap;
                     for p in chunk {
                         let selected = state.selected_provider == p.id;
-                        if render_provider_card(ui, p, selected, card_w).clicked() {
-                            state.select_provider(p, api);
+                        let card_resp = render_provider_card(ui, p, selected, card_w);
+                        let is_custom = p.is_custom_provider();
+                        let mut del_clicked = false;
+                        if is_custom {
+                            let del_rect = Rect::from_center_size(
+                                pos2(card_resp.rect.right() - 13.0, card_resp.rect.top() + 13.0),
+                                vec2(20.0, 18.0),
+                            );
+                            let del =
+                                ui.interact(del_rect, card_resp.id.with("prov_del"), Sense::click());
+                            let dc = del_rect.center();
+                            ui.painter().circle_filled(
+                                dc,
+                                7.2,
+                                if del.hovered() {
+                                    palette::AMBER
+                                } else {
+                                    palette::with_alpha(tp.bg_elevated, 224)
+                                },
+                            );
+                            ui.painter().circle_stroke(
+                                dc,
+                                7.2,
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 160)),
+                            );
+                            ui.painter().text(
+                                dc,
+                                Align2::CENTER_CENTER,
+                                "x",
+                                FontId::proportional(9.5),
+                                if del.hovered() {
+                                    tp.bg_void
+                                } else {
+                                    tp.text_primary
+                                },
+                            );
+                            if del.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if del.on_hover_text("删除该自定义供应商").clicked() {
+                                del_clicked = true;
+                                state.pending_remove_provider = Some(p.id.clone());
+                            }
+                        }
+                        if !del_clicked {
+                            if card_resp.double_clicked() && is_custom {
+                                state.editing_custom_id = Some(p.id.clone());
+                                state.custom_form_id = p.id.clone();
+                                state.custom_form_name = p.name.clone();
+                                state.custom_form_base_url = p.base_url.clone();
+                                state.custom_form_protocol = p.protocol.clone();
+                                state.custom_form_api_key.clear();
+                                state.custom_form_models = p.models.clone();
+                                state.custom_form_model.clear();
+                                state.probed_models.clear();
+                                state.probe_state = 0;
+                                state.probe_error = None;
+                                state.custom_form_error = None;
+                                state.custom_form_open = true;
+                            } else if card_resp.clicked() {
+                                state.select_provider(p, api);
+                            }
                         }
                     }
                 });
                 ui.add_space(7.0);
+            }
+
+            // 列表末尾：「+ 新增自定义供应商」卡片（100% 4 主题自适应）
+            ui.add_space(2.0);
+            let add_w = card_w.min(avail_w);
+            let (add_rect, add_resp) = ui.allocate_exact_size(vec2(add_w, 44.0), Sense::click());
+            let ah = ui
+                .ctx()
+                .animate_bool_with_time(add_resp.id.with("prov_add_hov"), add_resp.hovered(), 0.14);
+            if ui.is_rect_visible(add_rect) {
+                let p = ui.painter();
+                p.rect_filled(
+                    add_rect,
+                    CornerRadius::same(12),
+                    palette::mix_color(
+                        tp.bg_card,
+                        tp.bg_elevated,
+                        ah,
+                        (182.0 + 44.0 * ah) as u8,
+                    ),
+                );
+                p.rect_stroke(
+                    add_rect,
+                    CornerRadius::same(12),
+                    Stroke::new(
+                        1.0_f32,
+                        palette::mix_color(
+                            tp.border_glass,
+                            tp.accent_highlight,
+                            0.25 + 0.60 * ah,
+                            (140.0 + 75.0 * ah) as u8,
+                        ),
+                    ),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    add_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+ 新增自定义供应商",
+                    FontId::proportional(12.5),
+                    if add_resp.hovered() {
+                        tp.text_primary
+                    } else {
+                        tp.text_secondary
+                    },
+                );
+            }
+            if add_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if add_resp
+                .on_hover_text("新增自定义 OpenAI / Anthropic / Gemini 兼容端点（双击已有自定义卡片可编辑）")
+                .clicked()
+            {
+                state.custom_form_open = true;
+                state.custom_form_error = None;
+                state.editing_custom_id = None;
+                state.custom_form_id.clear();
+                state.custom_form_name.clear();
+                state.custom_form_base_url.clear();
+                state.custom_form_api_key.clear();
+                state.custom_form_models.clear();
+                state.custom_form_model.clear();
+                state.probed_models.clear();
+                state.probe_state = 0;
+                state.probe_error = None;
             }
         }
     });
@@ -1364,6 +2477,57 @@ fn render_model_core_tab(
             } else {
                 status_beacon(ui, "尚未配置 API Key", palette::AMBER, false, elapsed);
             }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "刷新",
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .on_hover_text("重新拉取当前模型配置、供应商列表与模型清单")
+                .clicked()
+                {
+                    api.fetch_config();
+                    api.fetch_llm_providers();
+                    api.fetch_models();
+                    if !state.selected_provider.trim().is_empty() {
+                        api.fetch_llm_models(Some(state.selected_provider.clone()));
+                    }
+                }
+                ui.add_space(6.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Layers),
+                    "同步模型",
+                    tp.accent_highlight,
+                    true,
+                    elapsed,
+                )
+                .on_hover_text("探测当前端点可用模型并管理该供应商快捷模型清单")
+                .clicked()
+                {
+                    state.sync_modal_open = true;
+                    state.sync_state = 1;
+                    state.sync_error = None;
+                    let cur_provider = state.selected_provider.clone();
+                    state.managed_models = state
+                        .providers
+                        .iter()
+                        .find(|p| p.id == cur_provider)
+                        .map(|p| p.models.clone())
+                        .unwrap_or_default();
+                    state.managed_model_input.clear();
+                    api.probe_models(
+                        state.base_url.trim().to_string(),
+                        String::new(),
+                        state.protocol.clone(),
+                        cur_provider,
+                    );
+                }
+            });
         });
 
         ui.add_space(8.0);
@@ -3554,7 +4718,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// v2.0.0 双世界沉浸主题画廊切换卡
+// v2.0.0 四界沉浸主题画廊切换卡
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn render_dual_theme_gallery_section(
@@ -3574,19 +4738,21 @@ fn render_dual_theme_gallery_section(
                 match cur {
                     ThemeId::YanqingObsidian => IconKind::Butterfly,
                     ThemeId::DeepSeekWhale => IconKind::Whale,
+                    ThemeId::MoonlightGlass => IconKind::MoonGlass,
+                    ThemeId::CeladonLight => IconKind::CeladonLeaf,
                 },
                 tp.accent_primary,
                 elapsed,
             );
             ui.label(
-                RichText::new("双世界沉浸主题画廊")
+                RichText::new("四界沉浸主题画廊")
                     .size(15.0)
                     .strong()
                     .color(tp.text_primary),
             );
             mini_badge(ui, cur.display_name(), tp.accent_secondary);
             ui.label(
-                RichText::new("点击切换即时热重载全站暗玻璃色板、Live2D 5 态立绘与专属舞台，并自动持久化保存")
+                RichText::new("点击切换或按 Ctrl+Shift+T 即时热重载全站琉璃色板、浅色宣纸与 Live2D 舞台，并自动持久化保存")
                     .size(11.0)
                     .color(tp.text_muted),
             );
@@ -3597,22 +4763,25 @@ fn render_dual_theme_gallery_section(
         if avail_w >= 620.0 {
             let gap = 12.0_f32;
             let card_w = ((avail_w - gap) * 0.5).max(260.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                if render_theme_world_card(ui, ThemeId::YanqingObsidian, cur, card_w, elapsed) {
-                    state.pending_theme_change = Some(ThemeId::YanqingObsidian);
-                }
-                if render_theme_world_card(ui, ThemeId::DeepSeekWhale, cur, card_w, elapsed) {
-                    state.pending_theme_change = Some(ThemeId::DeepSeekWhale);
-                }
-            });
-        } else {
-            if render_theme_world_card(ui, ThemeId::YanqingObsidian, cur, avail_w, elapsed) {
-                state.pending_theme_change = Some(ThemeId::YanqingObsidian);
+            for row in ThemeId::ALL.chunks(2) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for &tid in row {
+                        if render_theme_world_card(ui, tid, cur, card_w, elapsed) {
+                            state.pending_theme_change = Some(tid);
+                        }
+                    }
+                });
+                ui.add_space(10.0);
             }
-            ui.add_space(10.0);
-            if render_theme_world_card(ui, ThemeId::DeepSeekWhale, cur, avail_w, elapsed) {
-                state.pending_theme_change = Some(ThemeId::DeepSeekWhale);
+        } else {
+            for (idx, &tid) in ThemeId::ALL.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(10.0);
+                }
+                if render_theme_world_card(ui, tid, cur, avail_w, elapsed) {
+                    state.pending_theme_change = Some(tid);
+                }
             }
         }
     });
@@ -3663,6 +4832,30 @@ fn render_theme_world_card(
                 tpal.accent_primary,
                 tpal.accent_secondary,
                 tpal.accent_highlight,
+            ],
+        ),
+        ThemeId::MoonlightGlass => (
+            "星穹月光 · 液态玻璃",
+            "午夜靛紫 · 冰蓝蝶紫虹彩 · 星穹月晕",
+            "深邃午夜靛紫虚空搭配液态冰蓝与蝶紫虹彩玻璃描边、薄纱月晕高光与晶莹银白高对比排版。",
+            IconKind::MoonGlass,
+            [
+                tpal.bg_void,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.accent_highlight,
+            ],
+        ),
+        ThemeId::CeladonLight => (
+            "月白青釉 · 浅色宣纸",
+            "宋瓷影青 · 温润宣纸琉璃 · 墨韵高对比",
+            "明净月白宣纸与影青玉釉浅色玻璃表面，搭配宋瓷翠绿与靛石板点缀、超过 7:1 对比度的深墨排版。",
+            IconKind::CeladonLeaf,
+            [
+                tpal.bg_void,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.text_primary,
             ],
         ),
     };
@@ -4610,5 +5803,106 @@ mod settings_p0_tests {
         })));
         let patch3 = st.build_core_config_patch();
         assert!(!patch3.contains_key("harness.maxSteps"));
+    }
+
+    #[test]
+    fn test_pr45_custom_provider_and_sync_modals_four_themes_render() {
+        use crate::theme::{apply_theme_for, set_active_theme, ThemeId};
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut st = SettingsPanelState::default();
+        st.initialized = true;
+        st.selected_provider = "my-relay".to_string();
+        st.providers = vec![
+            LlmProviderInfo {
+                id: "deepseek-official".to_string(),
+                name: "DeepSeek 官方".to_string(),
+                protocol: "openai".to_string(),
+                preset: true,
+                custom: false,
+                ..Default::default()
+            },
+            LlmProviderInfo {
+                id: "my-relay".to_string(),
+                name: "自定义中转".to_string(),
+                protocol: "openai".to_string(),
+                base_url: "https://api.example.com/v1".to_string(),
+                models: vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()],
+                preset: false,
+                custom: true,
+                created_at: 1765000000000,
+                ..Default::default()
+            },
+        ];
+
+        // 校验 PROVIDER_ID_RE 严格规则与 200 模型截断上限
+        assert!(is_valid_custom_provider_id("a"));
+        assert!(is_valid_custom_provider_id("my-relay_01"));
+        assert!(is_valid_custom_provider_id(&"a".repeat(48)));
+        assert!(!is_valid_custom_provider_id(""));
+        assert!(!is_valid_custom_provider_id("MyRelay"));
+        assert!(!is_valid_custom_provider_id("_leading"));
+        assert!(!is_valid_custom_provider_id("-leading"));
+        assert!(!is_valid_custom_provider_id(&"a".repeat(49)));
+
+        // 模拟 ProbeModels 超过 200 个时严格截断至 200
+        let many_models: Vec<String> = (0..260).map(|i| format!("model-{i}")).collect();
+        st.custom_form_open = true;
+        st.sync_modal_open = true;
+        let _ = st.apply_ext_event(&ApiExtEvent::ProbeModels(Ok(json!({
+            "ok": true,
+            "models": many_models
+        }))));
+        assert_eq!(st.probe_state, 2);
+        assert_eq!(st.probed_models.len(), MAX_SYNCED_PROVIDER_MODELS);
+        assert_eq!(st.sync_state, 2);
+        assert_eq!(st.sync_models.len(), MAX_SYNCED_PROVIDER_MODELS);
+        st.custom_form_models = vec!["gpt-4o".to_string()];
+        st.managed_models = vec!["gpt-4o".to_string()];
+
+        // 缺 ok 字段或 ok=false 时，绝不误判为成功，且保留表单输入不关窗
+        st.custom_form_id = "my-relay".to_string();
+        st.custom_form_saving = true;
+        let toast_err = st.apply_ext_event(&ApiExtEvent::CustomProviderSaved(Ok(json!({
+            "error": "base_url_blocked"
+        }))));
+        assert!(toast_err.is_some_and(|(m, ok)| !ok && m.contains("base_url_blocked")));
+        assert!(!st.custom_form_saving);
+        assert!(st.custom_form_open, "保存失败时必须保持表单打开并保留输入");
+        assert_eq!(st.custom_form_id, "my-relay");
+
+        let toast_models_err = st.apply_ext_event(&ApiExtEvent::ProviderModelsSaved(Ok(json!({
+            "error": "too_many_models"
+        }))));
+        assert!(toast_models_err.is_some_and(|(_, ok)| !ok));
+
+        // 服务端明确返回 ok: true 时才关闭并清空表单
+        st.custom_form_saving = true;
+        let toast_saved = st.apply_ext_event(&ApiExtEvent::CustomProviderSaved(Ok(json!({
+            "ok": true,
+            "action": "save"
+        }))));
+        assert!(toast_saved.is_some_and(|(_, ok)| ok));
+        assert!(!st.custom_form_open);
+        assert!(st.custom_form_id.is_empty());
+
+        // 4 套主题下（含浅色 CeladonLight）无头渲染主设置页 + 自定义弹窗 + 同步模型弹窗均正常出图
+        st.custom_form_open = true;
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_settings_panel(ui, &api, &mut st, None, 1.0);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+        set_active_theme(ThemeId::YanqingObsidian);
     }
 }

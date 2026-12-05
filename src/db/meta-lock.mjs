@@ -15,10 +15,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { openDatabase } from './engine.mjs';
 
 const DEFAULT_WAIT_MS = 15000;
 const DEFAULT_POLL_MS = 80;
 const DEFAULT_STALE_MS = 10 * 60 * 1000;
+
+export const SQLITE_LEASE_DEFAULT_BUSY_TIMEOUT_MS = 5000;
+export const SQLITE_LEASE_DEFAULT_WAIT_MS = 15000;
+export const SQLITE_LEASE_DEFAULT_POLL_MS = 40;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -238,5 +243,295 @@ export async function withMetaWriteLock(dataDir, owner, fn, opts = {}) {
     return await fn(handle);
   } finally {
     releaseMetaWriteLock(handle);
+  }
+}
+
+// ============================================================================
+// OS-Level SQLite Single-Writer Lease (BEGIN EXCLUSIVE + PRAGMA busy_timeout)
+// ============================================================================
+// Eliminates stale PID lock-file races across concurrent Node processes:
+// SQLite acquires an OS-level exclusive write lock for the transaction and the
+// OS kernel releases it automatically if the owning process terminates abruptly.
+
+function unwrapSqliteDb(dbOrPath) {
+  if (dbOrPath && typeof dbOrPath === 'object') {
+    if (typeof dbOrPath.exec === 'function' && typeof dbOrPath.prepare === 'function') {
+      return { db: dbOrPath, dbPath: null, ownsConnection: false };
+    }
+    if (
+      dbOrPath.db
+      && typeof dbOrPath.db.exec === 'function'
+      && typeof dbOrPath.db.prepare === 'function'
+    ) {
+      return {
+        db: dbOrPath.db,
+        dbPath: typeof dbOrPath.path === 'string' ? dbOrPath.path : null,
+        ownsConnection: false,
+      };
+    }
+  }
+  return null;
+}
+
+/** Resolve a directory or database file path into the target SQLite file path. */
+export function resolveSqliteDbPath(dirOrDbPath) {
+  const raw = String(dirOrDbPath || '').trim();
+  if (!raw) throw new TypeError('resolveSqliteDbPath requires a non-empty directory or database path');
+  if (raw === ':memory:') return ':memory:';
+  const abs = path.resolve(raw);
+  if (isDbFilePath(abs)) return abs;
+  return path.join(abs, 'meta.sqlite');
+}
+
+/** Detect SQLite lock contention errors (SQLITE_BUSY / SQLITE_LOCKED). */
+export function isSqliteBusyError(err) {
+  if (!err) return false;
+  if (err.errcode === 5 || err.errcode === 6) return true;
+  if (err.code === 'SQLITE_BUSY' || err.code === 'STORE_BUSY' || err.code === 'SQLITE_LEASE_BUSY') return true;
+  const msg = String(err.message || '');
+  return /database(?: table)? is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg);
+}
+
+function readBusyTimeoutSafe(db) {
+  try {
+    const row = db.prepare('PRAGMA busy_timeout').get();
+    const val = row ? (row.timeout ?? row.busy_timeout) : null;
+    return Number.isFinite(Number(val)) ? Number(val) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Acquire an OS-level SQLite single-writer lease using `PRAGMA busy_timeout` + `BEGIN EXCLUSIVE`.
+ *
+ * @param {string|object} dbOrPath  SQLite file path, data directory, DatabaseSync instance, or MetaStore
+ * @param {object} [opts]
+ * @param {string} [opts.owner='sqlite-writer']
+ * @param {number} [opts.busyTimeoutMs=5000]   Per-attempt SQLite PRAGMA busy_timeout (ms)
+ * @param {number} [opts.waitMs=15000]         Total asynchronous retry budget (ms)
+ * @param {number} [opts.pollMs=40]            Backoff interval between retries (ms)
+ * @param {boolean} [opts.allowNested=false]   If given an external db already inside a transaction, use SAVEPOINT
+ * @param {boolean} [opts.registerExitCleanup=true]
+ */
+export async function acquireSqliteWriteLease(dbOrPath, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const owner = String(o.owner || 'sqlite-writer');
+  const busyTimeoutMs = Number.isFinite(Number(o.busyTimeoutMs))
+    ? Math.max(0, Math.floor(Number(o.busyTimeoutMs)))
+    : SQLITE_LEASE_DEFAULT_BUSY_TIMEOUT_MS;
+  const waitMs = Number.isFinite(Number(o.waitMs))
+    ? Math.max(0, Math.floor(Number(o.waitMs)))
+    : SQLITE_LEASE_DEFAULT_WAIT_MS;
+  const pollMs = Number.isFinite(Number(o.pollMs))
+    ? Math.max(10, Math.floor(Number(o.pollMs)))
+    : SQLITE_LEASE_DEFAULT_POLL_MS;
+  const allowNested = o.allowNested === true;
+  const registerExitCleanup = o.registerExitCleanup !== false;
+
+  const external = unwrapSqliteDb(dbOrPath);
+  const ownsConnection = !external;
+  const dbPath = external ? external.dbPath : resolveSqliteDbPath(dbOrPath);
+
+  let db = external ? external.db : null;
+  if (ownsConnection) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    db = openDatabase(dbPath, { readOnly: false });
+  }
+
+  const prevBusyTimeout = ownsConnection ? null : readBusyTimeoutSafe(db);
+  const savepointName = 'sqlite_lease_' + crypto.randomBytes(4).toString('hex');
+  const deadline = Date.now() + waitMs;
+  let lastBusyMsg = '';
+
+  const cleanupUnacquired = () => {
+    if (ownsConnection && db) {
+      try { db.close(); } catch {}
+      db = null;
+    } else if (!ownsConnection && prevBusyTimeout !== null) {
+      try { db.exec('PRAGMA busy_timeout = ' + Math.max(0, Math.floor(prevBusyTimeout))); } catch {}
+    }
+  };
+
+  while (true) {
+    const remainingMs = Math.max(0, deadline - Date.now());
+    const stepBusy = waitMs === 0 ? busyTimeoutMs : Math.min(busyTimeoutMs, Math.max(1, remainingMs));
+    let nestedSavepoint = false;
+
+    try {
+      db.exec('PRAGMA busy_timeout = ' + Math.max(0, Math.floor(stepBusy)));
+      if (!ownsConnection && db.isTransaction === true) {
+        if (!allowNested) {
+          const err = new Error('External SQLite connection is already inside a transaction');
+          err.code = 'SQLITE_LEASE_ALREADY_IN_TX';
+          throw err;
+        }
+        db.exec('SAVEPOINT ' + savepointName);
+        nestedSavepoint = true;
+      } else {
+        db.exec('BEGIN EXCLUSIVE');
+      }
+
+      const acquiredAt = Date.now();
+      const lease = {
+        ok: true,
+        kind: nestedSavepoint ? 'sqlite-savepoint' : 'sqlite-exclusive',
+        db,
+        dbPath,
+        owner,
+        acquiredAt,
+        iso: new Date(acquiredAt).toISOString(),
+        ownsConnection,
+        nested: nestedSavepoint,
+        released: false,
+        committed: false,
+        rolledBack: false,
+        _onExit: null,
+        commit() {
+          if (lease.released) return false;
+          lease.released = true;
+          if (lease._onExit) {
+            try { process.removeListener('exit', lease._onExit); } catch {}
+            lease._onExit = null;
+          }
+          try {
+            if (nestedSavepoint) {
+              db.exec('RELEASE SAVEPOINT ' + savepointName);
+            } else if (db.isTransaction !== false) {
+              db.exec('COMMIT');
+            }
+            lease.committed = true;
+            return true;
+          } catch (commitErr) {
+            try {
+              if (nestedSavepoint) {
+                db.exec('ROLLBACK TO SAVEPOINT ' + savepointName);
+                db.exec('RELEASE SAVEPOINT ' + savepointName);
+              } else if (db.isTransaction === true) {
+                db.exec('ROLLBACK');
+              }
+              lease.rolledBack = true;
+            } catch {}
+            throw commitErr;
+          } finally {
+            if (ownsConnection) {
+              try { db.close(); } catch {}
+            } else if (prevBusyTimeout !== null) {
+              try { db.exec('PRAGMA busy_timeout = ' + Math.max(0, Math.floor(prevBusyTimeout))); } catch {}
+            }
+          }
+        },
+        rollback() {
+          if (lease.released) return false;
+          lease.released = true;
+          if (lease._onExit) {
+            try { process.removeListener('exit', lease._onExit); } catch {}
+            lease._onExit = null;
+          }
+          try {
+            if (nestedSavepoint) {
+              db.exec('ROLLBACK TO SAVEPOINT ' + savepointName);
+              db.exec('RELEASE SAVEPOINT ' + savepointName);
+            } else if (db.isTransaction === true) {
+              db.exec('ROLLBACK');
+            }
+            lease.rolledBack = true;
+            return true;
+          } finally {
+            if (ownsConnection) {
+              try { db.close(); } catch {}
+            } else if (prevBusyTimeout !== null) {
+              try { db.exec('PRAGMA busy_timeout = ' + Math.max(0, Math.floor(prevBusyTimeout))); } catch {}
+            }
+          }
+        },
+        release(releaseOpts = {}) {
+          if (lease.released) return false;
+          if (releaseOpts && releaseOpts.rollback === true) return lease.rollback();
+          return lease.commit();
+        },
+      };
+
+      if (ownsConnection && registerExitCleanup) {
+        lease._onExit = () => { try { lease.rollback(); } catch {} };
+        try { process.once('exit', lease._onExit); } catch {}
+      }
+      return lease;
+    } catch (err) {
+      if (!isSqliteBusyError(err)) {
+        cleanupUnacquired();
+        throw err;
+      }
+      lastBusyMsg = String((err && err.message) || err);
+      if (Date.now() >= deadline) {
+        cleanupUnacquired();
+        return {
+          ok: false,
+          code: 'SQLITE_LEASE_BUSY',
+          kind: 'sqlite-exclusive',
+          db: null,
+          dbPath,
+          owner,
+          ownsConnection,
+          released: true,
+          committed: false,
+          rolledBack: false,
+          error: lastBusyMsg,
+          commit() { return false; },
+          rollback() { return false; },
+          release() { return false; },
+        };
+      }
+      const jitter = Math.floor(Math.random() * Math.min(20, pollMs));
+      await sleep(Math.min(pollMs + jitter, Math.max(5, deadline - Date.now())));
+    }
+  }
+}
+
+/**
+ * Run `fn(lease)` inside an OS-level SQLite `BEGIN EXCLUSIVE` single-writer lease.
+ * Commits automatically on success, rolls back cleanly in `finally` on error.
+ * Throws `err.code = 'SQLITE_LEASE_BUSY'` when the lease cannot be acquired in time.
+ *
+ * Supports both `(dbOrPath, fn, opts)` and `(dbOrPath, owner, fn, opts)`.
+ */
+export async function withSqliteWriteLease(dbOrPath, fnOrOwner, optsOrFn, maybeOpts) {
+  let fn;
+  let opts;
+  if (typeof fnOrOwner === 'function') {
+    fn = fnOrOwner;
+    opts = (optsOrFn && typeof optsOrFn === 'object') ? { ...optsOrFn } : {};
+  } else if (typeof fnOrOwner === 'string' && typeof optsOrFn === 'function') {
+    fn = optsOrFn;
+    opts = { ...(maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {}), owner: fnOrOwner };
+  } else {
+    throw new TypeError('withSqliteWriteLease requires a callback function');
+  }
+
+  const lease = await acquireSqliteWriteLease(dbOrPath, opts);
+  if (!lease.ok) {
+    const err = new Error(
+      `SQLite write lease busy (${lease.dbPath || 'external-db'}, owner=${lease.owner}): ${lease.error || 'database is locked'}`,
+    );
+    err.code = 'SQLITE_LEASE_BUSY';
+    err.dbPath = lease.dbPath;
+    err.owner = lease.owner;
+    throw err;
+  }
+
+  let succeeded = false;
+  try {
+    const result = await fn(lease);
+    if (!lease.released) lease.commit();
+    succeeded = true;
+    return result;
+  } finally {
+    if (!succeeded && !lease.released) {
+      try { lease.rollback(); } catch {}
+    } else if (!lease.released) {
+      try { lease.rollback(); } catch {}
+    }
   }
 }

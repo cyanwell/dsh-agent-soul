@@ -137,7 +137,7 @@ const REDACT_RULES = [
   [/\b(api[_-]?key|token|secret|password|passwd|key)\s*[=:]\s*[^\s,;'"}]+/gi, '$1=***'],
   [/https?:\/\/[^/\s@]+@/g, 'http://***@'],
 ];
-function safeErrorText(e) {
+export function safeErrorText(e) {
   let s = String((e && e.message) || e || '未知错误');
   for (const [re, rep] of REDACT_RULES) s = s.replace(re, rep);
   return s.slice(0, 300);
@@ -607,6 +607,8 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
     temperature: r.temperature == null ? 0.7 : Number(r.temperature),
     authStyle: explicitAuth || defaultAuthStyleFor(protocol),
     enabled: r.enabled !== false,
+    custom: Boolean(r.custom) && !preset,
+    createdAt: Number.isFinite(Number(r.createdAt)) && Number(r.createdAt) > 0 ? Number(r.createdAt) : 0,
   };
 }
 
@@ -679,6 +681,8 @@ export class LlmClient {
       temperature: nextTemperature,
       authStyle: nextAuthStyle,
       enabled: true,
+      custom: Boolean(o.custom),
+      createdAt: Number(o.createdAt || 0),
     }, nextExplicitAuthStyle);
     defaultProfile.baseUrl = nextBaseUrl;
     nextProviders.set(defaultProfile.id, defaultProfile);
@@ -840,6 +844,8 @@ export class LlmClient {
         active: p.id === this.provider,
         apiKeySource: p.apiKeySource || (p.apiKey ? 'config' : 'none'),
         preset: Boolean(resolveProviderPreset(p.id)),
+        custom: Boolean(p.custom),
+        createdAt: Number(p.createdAt || 0),
       });
     }
     for (const pre of PROVIDER_PRESETS) {
@@ -856,6 +862,8 @@ export class LlmClient {
         active: false,
         apiKeySource: 'none',
         preset: true,
+        custom: false,
+        createdAt: 0,
       });
     }
     return out;

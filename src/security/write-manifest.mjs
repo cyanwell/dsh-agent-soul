@@ -371,7 +371,33 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/storage/maintain': '对记忆库执行 ANALYZE / PRAGMA optimize 维护优化',
   'POST /api/ark/export': '导出 Soul Ark 脱敏可迁徙灵魂方舟包（严禁明文凭据）',
   'POST /api/ark/import': '从 Soul Ark 灵魂方舟校验并恢复至指定目录',
+  // ★ PR #45 安全后端：自定义模型供应商 / 快捷模型清单同步 / 端点探测写面
+  'POST /api/llm/probe-models': '按协议向指定模型端点发起模型探测（携带鉴权上下文与外呼请求）',
+  'POST /api/llm/custom-providers': '增/改/删自定义模型供应商（DPAPI 存密 + 原子写 config.json + 热重载）',
+  'POST /api/llm/provider-models': '更新指定供应商的快捷模型清单（原子写 config.json + 热重载）',
 };
+
+/** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
+export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
+  {
+    method: 'POST',
+    route: 'POST /api/sessions/:id/archive',
+    pattern: /^\/api\/sessions\/[^/]+\/archive$/,
+    why: '归档会话目录至 <dataDir>/sessions-archive/<id>',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/sessions/:id/restore',
+    pattern: /^\/api\/sessions\/[^/]+\/restore$/,
+    why: '从 <dataDir>/sessions-archive/<id> 恢复会话目录至 sessions/',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/sessions/:id',
+    pattern: /^\/api\/sessions\/[^/]+$/,
+    why: '彻底删除活跃或已归档的会话目录（不可恢复）',
+  },
+]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
 export const HTTP_CONTROL_ROUTES = {
@@ -457,6 +483,11 @@ export function classifyHttp(method, pathname) {
   }
   if (HTTP_WRITE_ROUTES[key]) {
     return { verdict: 'write', key, route: key, why: HTTP_WRITE_ROUTES[key] };
+  }
+  for (const spec of HTTP_WRITE_ROUTE_PATTERNS) {
+    if (spec.method === m && spec.pattern.test(p)) {
+      return { verdict: 'write', key, route: spec.route, why: spec.why };
+    }
   }
   if (HTTP_READ_METHODS.includes(m)) {
     const restricted = HTTP_METHOD_RESTRICTED[p];

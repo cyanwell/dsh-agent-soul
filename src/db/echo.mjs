@@ -57,6 +57,13 @@ import {
   resolveColdPtr,
   resolveLibraryDirFromMetaDb,
 } from './archive-shard.mjs';
+import {
+  allowed,
+  isPrivilegedViewer,
+  redactForViewer,
+  resolveViewerOrDefault,
+  inferAudienceFromStorageRow,
+} from '../security/audience-policy.mjs';
 
 export const ECHO_SURFACES = Object.freeze(['words', 'summaries', 'both']);
 export const ECHO_SEARCH_LIMIT_MAX = 500;
@@ -199,17 +206,18 @@ const SURFACE_SPECS = Object.freeze({
     // ★ 来源状态与 filters 仍在**这一层**判，所以批次内部的语义与旧写法完全一致。
     rowSql: [
       'select w.rowid as rid, w.echo_source_id as echo_source_id, w.word_ord as word_ord,',
-      '       w.session as session, w.seq as seq, w.t as t, w.kind as kind, w.content_class as content_class,',
-      '       w.text as raw_text',
+      '       w.session as session, w.ws as ws, w.seq as seq, w.t as t, w.kind as kind, w.content_class as content_class,',
+      '       w.text as raw_text%AUDIENCE_COLS%',
       'from echo_words w join echo_index_sources src on src.echo_source_id = w.echo_source_id and src.state=\'committed\'',
       'where w.rowid in (%RIDS%)',
     ].join(' '),
     rawSql: [
-      'select w.rowid as rid, w.echo_source_id as echo_source_id, w.word_ord as word_ord, w.session as session,',
-      '       w.seq as seq, w.t as t, w.kind as kind, w.content_class as content_class, w.text as raw_text',
+      'select w.rowid as rid, w.echo_source_id as echo_source_id, w.word_ord as word_ord, w.session as session, w.ws as ws,',
+      '       w.seq as seq, w.t as t, w.kind as kind, w.content_class as content_class, w.text as raw_text%AUDIENCE_COLS%',
       'from echo_words w join echo_index_sources src on src.echo_source_id = w.echo_source_id and src.state=\'committed\' where w.rowid > ?',
     ].join(' '),
     rawOrder: 'w.rowid',
+    table: 'echo_words',
   },
   summaries: {
     surface: 'summaries',
@@ -222,19 +230,20 @@ const SURFACE_SPECS = Object.freeze({
     ].join(' '),
     ftsOrder: 'score, f.echo_source_id, f.cmp_id',
     rowSql: [
-      'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session,',
+      'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session, s.ws as ws,',
       '       s.status as status, s.shadowed_tokens as shadowed_tokens, s.shadowed_chars as shadowed_chars,',
-      '       s.summary as raw_text',
+      '       s.summary as raw_text, s.full_json as full_json%AUDIENCE_COLS%',
       'from echo_summaries s join echo_index_sources src on src.echo_source_id = s.echo_source_id and src.state=\'committed\'',
       'where s.rowid in (%RIDS%)',
     ].join(' '),
     rawSql: [
-      'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session,',
+      'select s.rowid as rid, s.echo_source_id as echo_source_id, s.cmp_id as cmp_id, s.t as t, s.session as session, s.ws as ws,',
       '       s.status as status, s.shadowed_tokens as shadowed_tokens, s.shadowed_chars as shadowed_chars,',
-      '       s.summary as raw_text',
+      '       s.summary as raw_text, s.full_json as full_json%AUDIENCE_COLS%',
       'from echo_summaries s join echo_index_sources src on src.echo_source_id = s.echo_source_id and src.state=\'committed\' where s.rowid > ?',
     ].join(' '),
     rawOrder: 's.rowid',
+    table: 'echo_summaries',
   },
 });
 
@@ -263,17 +272,39 @@ function selectedAuthorities(db, sourceIds, snapshotId, sources) {
   return Array.from(sources.values()).filter((s) => s.state === 'committed').map((s) => s.authority);
 }
 
+function optionalAudienceSelectCols(db, table, alias) {
+  try {
+    const cols = new Set(db.prepare('PRAGMA table_info(' + table + ')').all().map((c) => c.name));
+    let extra = '';
+    if (cols.has('audience')) extra += ', ' + alias + '.audience as audience';
+    if (cols.has('scene')) extra += ', ' + alias + '.scene as scene';
+    return extra;
+  } catch {
+    return '';
+  }
+}
+
+function resolveRowPolicy(row, surface, ctx) {
+  if (ctx && typeof ctx.recordAudienceResolver === 'function') {
+    const custom = ctx.recordAudienceResolver(row, surface);
+    if (custom && typeof custom === 'object') return custom;
+  }
+  return inferAudienceFromStorageRow(row);
+}
+
 function mapHit(spec, row, ctx, score) {
   const src = ctx.sources.get(row.echo_source_id) || { namespace: null, sourcePath: null, sourceVersion: null, generation: null, state: null, authority: null };
+  const rawTextVal = ctx.nonOwner ? redactForViewer(row.raw_text, ctx.viewer) : row.raw_text;
+  const sourcePathVal = ctx.nonOwner && src.sourcePath ? redactForViewer(src.sourcePath, ctx.viewer) : src.sourcePath;
   const base = {
     surface: spec.surface,
     echoSourceId: row.echo_source_id,
-    sourcePath: src.sourcePath,
+    sourcePath: sourcePathVal,
     sourceVersion: src.sourceVersion,
     t: row.t,
     session: row.session,
-    snippet: String(row.raw_text).slice(0, 200),
-    rawText: row.raw_text,
+    snippet: String(rawTextVal).slice(0, 200),
+    rawText: rawTextVal,
     score: score === undefined ? null : score,
     matchMode: ctx.matchMode,
   };
@@ -321,6 +352,9 @@ function prepareFtsKeyStmt(db, spec) {
 function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
   const flt = filterSql(spec.alias, filters);
   const tail = flt.sql === '' ? '' : ' ' + flt.sql;
+  const audienceCols = optionalAudienceSelectCols(db, spec.table, spec.alias);
+  const rowSqlBase = spec.rowSql.replace('%AUDIENCE_COLS%', audienceCols);
+  const rawSqlBase = spec.rawSql.replace('%AUDIENCE_COLS%', audienceCols);
   if (plans.fts) {
     // 第一级：FTS 层排序取键 —— 只碰倒排索引，**不物化正文**。
     const keyStmt = prepareFtsKeyStmt(db, spec);
@@ -335,7 +369,7 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
       // 第二级：**只对这一批**取正文。来源状态与 filters 在这里判，
       //   所以在批次内部，语义与旧写法（过滤写在同一个 WHERE 里）完全一致。
       const rids = keys.map(function (k) { return Number(k.rid); });
-      const bodyStmt = db.prepare(spec.rowSql.replace('%RIDS%', rids.map(function () { return '?'; }).join(',')) + tail);
+      const bodyStmt = db.prepare(rowSqlBase.replace('%RIDS%', rids.map(function () { return '?'; }).join(',')) + tail);
       const bodyRows = bodyStmt.all.apply(bodyStmt, rids.concat(flt.params));
       const byRid = new Map();
       for (const b of bodyRows) byRid.set(Number(b.rid), b);
@@ -345,6 +379,7 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
         // content_class 在这里判（不放进 SQL）：它一进 WHERE，优化器就不再走 rowid 主键，
         // 改走 content_class 索引 → 覆盖整表，实测 331 ms vs 38 ms。
         if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
+        if (!allowed(resolveRowPolicy(row, spec.surface, ctx), ctx.viewer)) continue;
         if (!allTermsMatch(row.raw_text, needles)) continue;
         out.results.push(mapHit(spec, row, ctx, k.score));
         if (out.results.length >= limit) return out;
@@ -352,7 +387,7 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
       if (keys.length < ECHO_SEARCH_BATCH) { out.exhausted = true; return out; }
     }
   }
-  const stmt = db.prepare(spec.rawSql + tail + ' order by ' + spec.rawOrder + ' limit ?');
+  const stmt = db.prepare(rawSqlBase + tail + ' order by ' + spec.rawOrder + ' limit ?');
   let cursor = -1;
   for (;;) {
     const rows = stmt.all.apply(stmt, [cursor].concat(flt.params, [ECHO_SEARCH_BATCH]));
@@ -363,6 +398,7 @@ function scanSurface(db, spec, plans, needles, filters, limit, out, ctx) {
     for (const row of rows) {
       cursor = row.rid;
       if (spec.surface === 'words' && !filters.includeNonDialogue && row.content_class !== 'dialogue') continue;
+      if (!allowed(resolveRowPolicy(row, spec.surface, ctx), ctx.viewer)) continue;
       if (!allTermsMatch(row.raw_text, needles)) continue;
       out.results.push(mapHit(spec, row, ctx, null));
       if (out.results.length >= limit) return out;
@@ -394,7 +430,18 @@ export function searchEchoSurface(db, surface, terms, options) {
   });
   const plans = planTerms(norm);
   const needles = plans.plans.map(function (p) { return p.needle; });
-  const ctx = { sources, authorities, matchMode: norm.length === 1 ? plans.plans[0].matchMode : 'and' };
+  const hasExplicitViewer = Object.prototype.hasOwnProperty.call(o, 'viewer') && o.viewer !== undefined;
+  const viewer = resolveViewerOrDefault(o.viewer);
+  const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
+  const ctx = {
+    sources,
+    authorities,
+    matchMode: norm.length === 1 ? plans.plans[0].matchMode : 'and',
+    viewer,
+    hasExplicitViewer,
+    nonOwner,
+    recordAudienceResolver: typeof o.recordAudienceResolver === 'function' ? o.recordAudienceResolver : null,
+  };
   const out = {
     surface: spec.surface,
     authority: ctx.authorities.length === 1 ? ctx.authorities[0] : null,
@@ -440,10 +487,20 @@ export function searchEchoSurface(db, surface, terms, options) {
         const seen = new Set(out.results.map(function (r) { return r.echoSourceId + '|' + r.wordOrd; }));
         for (const hit of coldQuery.results) {
           if (hit.tier !== 'cold') continue;
+          if (!allowed(resolveRowPolicy(hit, 'words', ctx), viewer)) continue;
           const k = hit.echoSourceId + '|' + hit.wordOrd;
           if (seen.has(k)) continue;
           seen.add(k);
-          out.results.push(hit);
+          if (nonOwner) {
+            const redText = redactForViewer(hit.rawText != null ? hit.rawText : hit.snippet, viewer);
+            out.results.push(Object.assign({}, hit, {
+              rawText: redText,
+              snippet: String(redText).slice(0, 200),
+              ...(hit.sourcePath ? { sourcePath: redactForViewer(hit.sourcePath, viewer) } : {}),
+            }));
+          } else {
+            out.results.push(hit);
+          }
           if (out.results.length >= limit) break;
         }
         out.coldShardsScanned = coldQuery.shardsScanned;
@@ -469,6 +526,8 @@ export function searchEcho(db, options) {
     includeCold: o.includeCold,
     forceCold: o.forceCold,
     libraryDir: o.libraryDir,
+    viewer: o.viewer,
+    recordAudienceResolver: o.recordAudienceResolver,
   };
   if (surface === 'both') {
     const snapshotId = 'echo-both:' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2);
@@ -503,6 +562,78 @@ export function searchEcho(db, options) {
 // v2.0.0：热库未命中且目录存在季度冷分片时透明回取冷分片原文（100% 永不遗忘）。
 export function openEchoPtr(db, ptr, options) {
   const o = options || {};
+  const hasExplicitViewer = Object.prototype.hasOwnProperty.call(o, 'viewer') && o.viewer !== undefined;
+  const viewer = resolveViewerOrDefault(o.viewer);
+  const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
+
+  function enforceOpenViewerPolicy(resolvedPayload) {
+    if (!hasExplicitViewer) return resolvedPayload;
+    const rawRec = resolvedPayload.kind === 'summary'
+      ? (resolvedPayload.summary || {})
+      : (resolvedPayload.word || {});
+    let policyRow = rawRec;
+    if (resolvedPayload.kind === 'word' && rawRec && rawRec.audience === undefined && resolvedPayload.source && resolvedPayload.source.echoSourceId && rawRec.wordOrd !== undefined) {
+      try {
+        const extraCols = optionalAudienceSelectCols(db, 'echo_words', 'w');
+        if (extraCols || rawRec.ws === undefined) {
+          const dbRow = db.prepare('select w.ws as ws, w.session as session' + extraCols + ' from echo_words w where w.echo_source_id=? and w.word_ord=?').get(resolvedPayload.source.echoSourceId, Number(rawRec.wordOrd));
+          if (dbRow) policyRow = Object.assign({}, rawRec, dbRow);
+        }
+      } catch {}
+    } else if (resolvedPayload.kind === 'summary' && rawRec && rawRec.audience === undefined && resolvedPayload.source && resolvedPayload.source.echoSourceId && rawRec.cmpId) {
+      try {
+        const extraCols = optionalAudienceSelectCols(db, 'echo_summaries', 's');
+        if (extraCols || rawRec.ws === undefined) {
+          const dbRow = db.prepare('select s.ws as ws, s.session as session, s.full_json as full_json' + extraCols + ' from echo_summaries s where s.echo_source_id=? and s.cmp_id=?').get(resolvedPayload.source.echoSourceId, String(rawRec.cmpId));
+          if (dbRow) policyRow = Object.assign({}, rawRec, dbRow);
+        }
+      } catch {}
+    }
+    const policyRec = typeof o.recordAudienceResolver === 'function'
+      ? o.recordAudienceResolver(policyRow, resolvedPayload.kind)
+      : inferAudienceFromStorageRow(policyRow);
+    if (!allowed(policyRec, viewer)) {
+      fail('ECHO_ACCESS_DENIED', 'viewer is not permitted to open this ECHO pointer', { ptr });
+    }
+    if (!nonOwner) return resolvedPayload;
+    const cloned = Object.assign({}, resolvedPayload);
+    if (cloned.source && typeof cloned.source === 'object' && cloned.source.sourcePath) {
+      cloned.source = Object.assign({}, cloned.source, { sourcePath: redactForViewer(cloned.source.sourcePath, viewer) });
+    }
+    if (cloned.word && typeof cloned.word === 'object' && cloned.word.text != null) {
+      cloned.word = Object.assign({}, cloned.word, { text: redactForViewer(cloned.word.text, viewer) });
+    }
+    if (cloned.summary && typeof cloned.summary === 'object') {
+      const redactJsonBlob = (raw) => {
+        if (raw == null) return raw;
+        const str = String(raw);
+        try {
+          const parsed = JSON.parse(str);
+          const walk = (v, depth) => {
+            if (depth > 20 || v == null) return v;
+            if (typeof v === 'string') return redactForViewer(v, viewer);
+            if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+            if (typeof v === 'object') {
+              const out = {};
+              for (const [k, val] of Object.entries(v)) out[k] = walk(val, depth + 1);
+              return out;
+            }
+            return v;
+          };
+          return JSON.stringify(walk(parsed, 0));
+        } catch {
+          return redactForViewer(str, viewer);
+        }
+      };
+      const nextSum = Object.assign({}, cloned.summary);
+      if (nextSum.summary != null) nextSum.summary = redactForViewer(nextSum.summary, viewer);
+      if (nextSum.fullJson != null) nextSum.fullJson = redactJsonBlob(nextSum.fullJson);
+      if (nextSum.full_json != null) nextSum.full_json = redactJsonBlob(nextSum.full_json);
+      cloned.summary = nextSum;
+    }
+    return cloned;
+  }
+
   let resolved;
   try {
     resolved = resolveEchoPtr(db, ptr);
@@ -512,20 +643,20 @@ export function openEchoPtr(db, ptr, options) {
       if (libraryDir) {
         const cold = resolveColdPtr({ libraryDir, ptr, echoSourceId: o.echoSourceId || null });
         if (cold && cold.kind === 'word') {
-          return Object.assign({ ok: true }, cold, {
+          return enforceOpenViewerPolicy(Object.assign({ ok: true }, cold, {
             note: 'log: / v4log: 指向帧流的一条词行（来自只读季度冷归档分片）；两个命名空间永不互相解析',
-          });
+          }));
         }
       }
     }
     throw err;
   }
-  return Object.assign({ ok: true }, resolved, {
+  return enforceOpenViewerPolicy(Object.assign({ ok: true }, resolved, {
     // ★ 这句话是给调用方看的边界：idx: 不是帧门牌，永远不会被当成 log: 打开。
     note: resolved.kind === 'summary'
       ? 'idx: 指向 L4 摘要本身；srcSeqs 是它覆盖的帧序号（按源顺序，可能有重复），要开原文请用 log:/v4log: 门牌'
       : 'log: / v4log: 指向帧流的一条词行；两个命名空间永不互相解析',
-  });
+  }));
 }
 
 // ── 统计（诊断面：**不闸**，把问题报出来）──────────────────────────────────

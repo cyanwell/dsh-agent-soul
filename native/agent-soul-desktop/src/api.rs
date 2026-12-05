@@ -183,7 +183,23 @@ pub enum ApiExtEvent {
     TurnSteer(Result<HarnessSteerResponse, String>),
     TurnAbort(Result<HarnessAbortResponse, String>),
     Sessions(Result<SessionsListResponse, String>),
+    SessionsArchived(Result<SessionsListResponse, String>),
     SessionCreated(Result<SessionCreateResponse, String>),
+    SessionArchived {
+        session_id: String,
+        result: Result<Value, String>,
+    },
+    SessionRestored {
+        session_id: String,
+        result: Result<Value, String>,
+    },
+    SessionDeleted {
+        session_id: String,
+        result: Result<Value, String>,
+    },
+    ProbeModels(Result<Value, String>),
+    CustomProviderSaved(Result<Value, String>),
+    ProviderModelsSaved(Result<Value, String>),
     SessionFrames {
         session_id: String,
         result: Result<SessionFramesResponse, String>,
@@ -1399,6 +1415,211 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::SessionCreated(res));
+        });
+    }
+
+    /// 拉取已归档会话列表（`GET /api/sessions?archived=1`）。
+    pub fn fetch_archived_sessions(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = get_json::<SessionsListResponse>(
+                &cfg,
+                "/api/sessions?archived=1",
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SessionsArchived(res));
+        });
+    }
+
+    /// 归档会话至归档箱（`POST /api/sessions/<id>/archive`，可恢复）。
+    pub fn archive_session(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}/archive", encode_segment(&session_id));
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionArchived {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 从归档箱恢复会话到活跃列表（`POST /api/sessions/<id>/restore`）。
+    pub fn restore_session(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}/restore", encode_segment(&session_id));
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionRestored {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 彻底删除会话（`DELETE /api/sessions/<id>`，不可恢复）。
+    pub fn delete_session(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}", encode_segment(&session_id));
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::DELETE,
+                &ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionDeleted {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 按协议探测指定端点上的可用模型清单（`POST /api/llm/probe-models`）。
+    pub fn probe_models(
+        &self,
+        base_url: String,
+        api_key: String,
+        protocol: String,
+        provider: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = json!({
+                "baseUrl": base_url,
+                "apiKey": api_key,
+                "protocol": protocol,
+                "provider": provider,
+            });
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/llm/probe-models",
+                Some(serde_json::to_vec(&body).unwrap_or_default()),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ProbeModels(res));
+        });
+    }
+
+    /// 保存或更新自定义供应商（`POST /api/llm/custom-providers`，action=save）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_custom_provider(
+        &self,
+        id: String,
+        name: String,
+        protocol: String,
+        base_url: String,
+        model: String,
+        models: Vec<String>,
+        api_key: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut spec = serde_json::Map::new();
+            spec.insert("id".into(), json!(id));
+            spec.insert("name".into(), json!(name));
+            spec.insert("protocol".into(), json!(protocol));
+            spec.insert("baseUrl".into(), json!(base_url));
+            if !model.trim().is_empty() {
+                spec.insert("model".into(), json!(model));
+            }
+            if !models.is_empty() {
+                spec.insert("models".into(), json!(models));
+            }
+            if !api_key.trim().is_empty() {
+                spec.insert("apiKey".into(), json!(api_key));
+            }
+            let body = json!({ "action": "save", "spec": Value::Object(spec) });
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/llm/custom-providers",
+                Some(serde_json::to_vec(&body).unwrap_or_default()),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CustomProviderSaved(res));
+        });
+    }
+
+    /// 删除指定自定义供应商（`POST /api/llm/custom-providers`，action=remove）。
+    pub fn remove_custom_provider(&self, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = json!({ "action": "remove", "id": id });
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/llm/custom-providers",
+                Some(serde_json::to_vec(&body).unwrap_or_default()),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CustomProviderSaved(res));
+        });
+    }
+
+    /// 保存指定供应商的快捷模型清单（`POST /api/llm/provider-models`）。
+    pub fn save_provider_models(&self, provider: String, models: Vec<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = json!({ "provider": provider, "models": models });
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/llm/provider-models",
+                Some(serde_json::to_vec(&body).unwrap_or_default()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ProviderModelsSaved(res));
         });
     }
 
@@ -3241,6 +3462,24 @@ async fn run_turn_sse_stream(
         .filter(|s| !s.is_empty())
     {
         payload_obj.insert("reasoningEffort".into(), json!(eff));
+    }
+    if !req.images.is_empty() {
+        let arr: Vec<Value> = req
+            .images
+            .iter()
+            .filter(|im| !im.data.trim().is_empty())
+            .map(|im| {
+                let mt = if im.media_type.trim().is_empty() {
+                    "image/png"
+                } else {
+                    im.media_type.trim()
+                };
+                json!({ "mediaType": mt, "data": im.data.trim() })
+            })
+            .collect();
+        if !arr.is_empty() {
+            payload_obj.insert("images".into(), Value::Array(arr));
+        }
     }
     let payload = serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default();
 

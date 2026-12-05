@@ -31,6 +31,219 @@ export const FEDERATION_PRIORITIES = Object.freeze([
   'urgent',
 ]);
 
+export const CAPABILITY_AXES = Object.freeze([
+  'read',
+  'write',
+  'exec',
+  'federation',
+  'memory',
+  'tools',
+]);
+
+const CAPABILITY_AXIS_SET = new Set(CAPABILITY_AXES);
+
+export const FEDERATION_DELIVERY_STATES = Object.freeze({
+  QUEUED_INBOX: 'queued-inbox',
+  DELIVERED_WS: 'delivered-ws',
+  DELIVERED_SESSION: 'delivered-session',
+  ACKED: 'acked',
+  EXPIRED: 'expired',
+  UNCONFIRMED: 'unconfirmed',
+});
+
+/**
+ * 规范化对端 6 轴能力契约（read / write / exec / federation / memory / tools）。
+ * Fail-closed：未声明、缺失或非布尔 true 一律视为 false（不授权）。
+ */
+export function normalizeCapabilityContract(declared) {
+  const granted = {
+    read: false,
+    write: false,
+    exec: false,
+    federation: false,
+    memory: false,
+    tools: false,
+  };
+  if (!declared) return granted;
+  if (Array.isArray(declared) || declared instanceof Set) {
+    for (const item of declared) {
+      if (typeof item !== 'string') continue;
+      const ax = item.trim().toLowerCase();
+      if (CAPABILITY_AXIS_SET.has(ax)) granted[ax] = true;
+    }
+    return granted;
+  }
+  if (typeof declared === 'object') {
+    for (const [k, v] of Object.entries(declared)) {
+      const ax = String(k || '').trim().toLowerCase();
+      if (CAPABILITY_AXIS_SET.has(ax) && v === true) {
+        granted[ax] = true;
+      }
+    }
+  }
+  return granted;
+}
+
+/**
+ * 6 轴联邦能力校验（read / write / exec / federation / memory / tools）：
+ * Fail-closed —— 任何未知轴、畸形请求或契约中未授权的轴一律拒绝。
+ */
+export function validatePeerCapabilities(declared, requested) {
+  const granted = normalizeCapabilityContract(declared);
+  if (requested === null || requested === undefined || (typeof requested !== 'string' && typeof requested !== 'object')) {
+    return {
+      ok: false,
+      allowed: false,
+      code: 'INVALID_CAPABILITY_REQUEST',
+      axes: CAPABILITY_AXES,
+      granted,
+      requested: [],
+      denied: [],
+      unknownAxes: [],
+      reason: 'requested capabilities must be an axis name, array, Set, or boolean axis map',
+    };
+  }
+
+  const reqAxes = [];
+  const unknownAxes = [];
+  const seen = new Set();
+
+  if (typeof requested === 'string') {
+    const ax = requested.trim().toLowerCase();
+    if (!ax || !CAPABILITY_AXIS_SET.has(ax)) unknownAxes.push(requested);
+    else { seen.add(ax); reqAxes.push(ax); }
+  } else if (Array.isArray(requested) || requested instanceof Set) {
+    for (const item of requested) {
+      if (typeof item !== 'string' || !item.trim()) {
+        unknownAxes.push(String(item));
+        continue;
+      }
+      const ax = item.trim().toLowerCase();
+      if (!CAPABILITY_AXIS_SET.has(ax)) {
+        unknownAxes.push(item);
+        continue;
+      }
+      if (!seen.has(ax)) {
+        seen.add(ax);
+        reqAxes.push(ax);
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(requested)) {
+      const ax = String(k || '').trim().toLowerCase();
+      if (!CAPABILITY_AXIS_SET.has(ax)) {
+        if (v) unknownAxes.push(k);
+        continue;
+      }
+      if (typeof v !== 'boolean') {
+        unknownAxes.push(k + ':' + typeof v);
+        continue;
+      }
+      if (v === true && !seen.has(ax)) {
+        seen.add(ax);
+        reqAxes.push(ax);
+      }
+    }
+  }
+
+  if (unknownAxes.length > 0) {
+    return {
+      ok: false,
+      allowed: false,
+      code: 'UNKNOWN_CAPABILITY_AXIS',
+      axes: CAPABILITY_AXES,
+      granted,
+      requested: reqAxes,
+      denied: [],
+      unknownAxes,
+      reason: 'unknown or malformed capability axis: ' + unknownAxes.join(', '),
+    };
+  }
+
+  const denied = reqAxes.filter((ax) => granted[ax] !== true);
+  if (denied.length > 0) {
+    return {
+      ok: false,
+      allowed: false,
+      code: 'CAPABILITY_DENIED',
+      axes: CAPABILITY_AXES,
+      granted,
+      requested: reqAxes,
+      denied,
+      unknownAxes: [],
+      reason: 'peer capability contract does not grant requested axes: ' + denied.join(', '),
+    };
+  }
+
+  return {
+    ok: true,
+    allowed: true,
+    code: 'OK',
+    axes: CAPABILITY_AXES,
+    granted,
+    requested: reqAxes,
+    denied: [],
+    unknownAxes: [],
+    reason: 'all requested capability axes granted',
+  };
+}
+
+function normalizeAdapterId(raw, fallback = 'federation-mesh') {
+  const s = String(raw == null ? '' : raw).trim().toLowerCase().replace(/[^a-z0-9._:/-]+/g, '-').slice(0, 64);
+  return s || fallback;
+}
+
+/**
+ * 内核权威盖章信封来源（from.adapter）：
+ * 永远由受信任内核/传输身份覆盖写入 envelope.from.adapter，绝不信任调用方自报的 from.adapter；
+ * 若检测到自报与内核实测不符，自动打上 adapterSpoofAttempt 诊断标记。
+ */
+export function stampEnvelopeOrigin(envelope, {
+  kernelAdapter = 'federation-mesh',
+  fromPeer = null,
+  claimedAdapter = null,
+} = {}) {
+  const target = (envelope && typeof envelope === 'object') ? envelope : {};
+  const peer = normalizePeerId(fromPeer || target.fromPeer || (target.from && target.from.peer) || 'agent-soul') || 'agent-soul';
+  const stampedAdapter = normalizeAdapterId(kernelAdapter, 'federation-mesh');
+  const rawClaimed = claimedAdapter != null
+    ? claimedAdapter
+    : ((target.from && typeof target.from === 'object' && target.from.adapter != null)
+      ? target.from.adapter
+      : (target.fromAdapter != null ? target.fromAdapter : null));
+  const claimedStr = rawClaimed == null ? '' : String(rawClaimed).trim();
+  const spoofAttemptDetected = Boolean(claimedStr && normalizeAdapterId(claimedStr, '') !== stampedAdapter);
+
+  target.from = {
+    peer,
+    adapter: stampedAdapter,
+    stampedBy: 'kernel',
+    spoofAttemptDetected,
+    ...(spoofAttemptDetected ? { claimedAdapter: claimedStr.slice(0, 80) } : {}),
+  };
+
+  if (spoofAttemptDetected) {
+    target.diagnostics = {
+      ...(target.diagnostics && typeof target.diagnostics === 'object' ? target.diagnostics : {}),
+      adapterSpoofAttempt: true,
+      claimedFromAdapter: claimedStr.slice(0, 80),
+      stampedFromAdapter: stampedAdapter,
+    };
+  }
+
+  return {
+    envelope: target,
+    stampedAdapter,
+    spoofAttemptDetected,
+    claimedAdapter: spoofAttemptDetected ? claimedStr.slice(0, 80) : null,
+  };
+}
+
+function isAmbiguousWsFailure(reasonOrErr) {
+  const msg = String((reasonOrErr && (reasonOrErr.code || reasonOrErr.message)) || reasonOrErr || '');
+  return /timeout|timed\s*out|超时|aborted|econnreset|epipe|socket\s*hang\s*up|closed|unconfirmed|transport\s*drop/i.test(msg);
+}
+
 export const DEFAULT_MAX_HOPS = 3;
 const MAX_ALLOWED_HOPS = 10;
 const DEFAULT_MAX_RING_MESSAGES = 500;
@@ -207,6 +420,7 @@ export function createFederationMesh({
   guardRedact = null,
   onMessage = null,
   log = () => {},
+  kernelAdapter = 'federation-mesh',
   maxRingMessages = DEFAULT_MAX_RING_MESSAGES,
   maxDiskMessages = DEFAULT_MAX_DISK_MESSAGES,
   onlineWindowMs = DEFAULT_ONLINE_WINDOW_MS,
@@ -215,6 +429,8 @@ export function createFederationMesh({
   nowFn = Date.now,
 } = {}) {
   let routerRef = sessionRouter || null;
+  const defaultKernelAdapter = normalizeAdapterId(kernelAdapter, 'federation-mesh');
+  let adapterSpoofAttempts = 0;
   const fedDir = dataDir ? path.join(path.resolve(dataDir), 'federation') : null;
   const messagesFile = fedDir ? path.join(fedDir, 'messages.jsonl') : null;
   const peersFile = fedDir ? path.join(fedDir, 'peers.json') : null;
@@ -316,6 +532,9 @@ export function createFederationMesh({
             label: String(r.label || defaultLabelFor(id, inferPlatform(id, r.platform))).slice(0, 80),
             workspace: r.workspace ? redactHome(String(r.workspace)) : null,
             capabilities: normalizeCapabilities(r.capabilities),
+            capabilityContract: r.capabilityContract && typeof r.capabilityContract === 'object'
+              ? normalizeCapabilityContract(r.capabilityContract)
+              : normalizeCapabilityContract(r.capabilities),
             sessionId: r.sessionId ? String(r.sessionId).slice(0, 120) : null,
             transport: r.transport === 'ws-push' || r.transport === 'http' ? r.transport : 'mcp-inbox',
             registeredAt: r.registeredAt || null,
@@ -451,6 +670,12 @@ export function createFederationMesh({
     const caps = o.capabilities != null
       ? normalizeCapabilities(o.capabilities)
       : (prev && prev.capabilities && prev.capabilities.length ? prev.capabilities : defaultCapabilitiesFor(platform));
+    const capContractSource = o.capabilityContract !== undefined
+      ? o.capabilityContract
+      : (o.capabilityAxes !== undefined
+        ? o.capabilityAxes
+        : (o.capabilities !== undefined ? o.capabilities : (prev && prev.capabilityContract ? prev.capabilityContract : caps)));
+    const capabilityContract = normalizeCapabilityContract(capContractSource);
     const transport = (o.transport === 'ws-push' || o.transport === 'mcp-inbox' || o.transport === 'http')
       ? o.transport
       : ((prev && prev.transport) || 'mcp-inbox');
@@ -464,6 +689,7 @@ export function createFederationMesh({
       label: labelClean,
       workspace: workspaceClean,
       capabilities: caps,
+      capabilityContract,
       sessionId: o.sessionId != null ? String(o.sessionId).slice(0, 120) : (prev ? prev.sessionId : null),
       transport,
       registeredAt: (prev && prev.registeredAt) || ts,
@@ -642,12 +868,15 @@ export function createFederationMesh({
   }
 
   async function tryWsDeliver(wsHost, envelope) {
-    if (!wsHost || !control) return { delivered: false, reason: 'no-ws-host' };
+    if (!wsHost || !control) return { delivered: false, ambiguous: false, reason: 'no-ws-host' };
     try {
       if (typeof control.deliverFederation === 'function') {
         const res = await control.deliverFederation(wsHost.id, envelope);
-        if (res && res.ok === false) return { delivered: false, reason: res.reason || res.error || 'ws-deliver-failed' };
-        return { delivered: true, data: res ?? null };
+        if (res && res.ok === false) {
+          const reason = res.reason || res.error || res.code || 'ws-deliver-failed';
+          return { delivered: false, ambiguous: isAmbiguousWsFailure(res.code || reason), reason };
+        }
+        return { delivered: true, ambiguous: false, data: res ?? null };
       }
       if (typeof control.exec === 'function') {
         const caps = Array.isArray(wsHost.caps) ? wsHost.caps : [];
@@ -655,24 +884,39 @@ export function createFederationMesh({
         const canFed = caps.includes('federation') && !stubs.includes('federation');
         if (!canFed) {
           // 宿主未声明 federation 能力时不强行 exec，避免污染其 failures 计数，降级为信箱投递
-          return { delivered: false, reason: 'federation-cap-not-declared' };
+          return { delivered: false, ambiguous: false, reason: 'federation-cap-not-declared' };
         }
         const res = await control.exec(wsHost.id, 'federation', 'deliver', { message: envelope }, wsTimeoutMs);
         if (res && res.ok === false && res.unsupported === true) {
-          return { delivered: false, reason: res.reason || 'capability_unsupported' };
+          return { delivered: false, ambiguous: false, reason: res.reason || 'capability_unsupported' };
         }
         if (res && res.ok === false) {
-          return { delivered: false, reason: res.error || res.reason || 'ws-rejected' };
+          const reason = res.error || res.reason || res.code || 'ws-rejected';
+          return { delivered: false, ambiguous: isAmbiguousWsFailure(res.code || reason), reason };
         }
-        return { delivered: true, data: res ?? null };
+        return { delivered: true, ambiguous: false, data: res ?? null };
       }
-      return { delivered: false, reason: 'control-exec-unavailable' };
+      return { delivered: false, ambiguous: false, reason: 'control-exec-unavailable' };
     } catch (e) {
-      return { delivered: false, reason: redactHome(String((e && e.message) || e)).slice(0, 200) };
+      const reason = redactHome(String((e && e.message) || e)).slice(0, 200);
+      return { delivered: false, ambiguous: isAmbiguousWsFailure(e), reason };
     }
   }
 
-  async function deliverSingle(input) {
+  function resolveTrustedAdapter(fromPeer, kernelCtx) {
+    if (kernelCtx && typeof kernelCtx === 'object') {
+      const explicit = kernelCtx.adapter || kernelCtx.kernelAdapter;
+      if (typeof explicit === 'string' && explicit.trim()) {
+        return normalizeAdapterId(explicit, defaultKernelAdapter);
+      }
+    }
+    if (findLiveWsHost(fromPeer)) return 'ws-control';
+    const reg = registeredPeers.get(fromPeer);
+    if (reg && reg.transport) return normalizeAdapterId(reg.transport, defaultKernelAdapter);
+    return defaultKernelAdapter;
+  }
+
+  async function deliverSingle(input, kernelCtx = null) {
     const fromPeer = normalizePeerId(input.fromPeer || 'agent-soul');
     const toPeer = normalizePeerId(input.toPeer);
     if (!fromPeer) {
@@ -680,6 +924,38 @@ export function createFederationMesh({
     }
     if (!toPeer || toPeer === 'broadcast') {
       return { ok: false, code: 'INVALID_TARGET', error: '缺少合法的接收方 toPeer' };
+    }
+
+    // 6 轴能力校验（若请求声明了目标能力轴，必须严格依据服务端注册契约校验，绝不采信 input.declaredCapabilities，fail-closed）
+    const reqCaps = input.requestedCapabilities !== undefined
+      ? input.requestedCapabilities
+      : (input.requiredCapabilities !== undefined ? input.requiredCapabilities : input.capabilityAxes);
+    if (reqCaps !== undefined) {
+      const regPeer = registeredPeers.get(fromPeer) || null;
+      const hasTrustedDeclared = Boolean(
+        kernelCtx
+        && typeof kernelCtx === 'object'
+        && Object.prototype.hasOwnProperty.call(kernelCtx, 'declaredCapabilities')
+        && kernelCtx.declaredCapabilities !== undefined
+      );
+      const declaredContract = hasTrustedDeclared
+        ? kernelCtx.declaredCapabilities
+        : (regPeer ? (regPeer.capabilityContract || regPeer.capabilities) : null);
+      const capCheck = validatePeerCapabilities(declaredContract, reqCaps);
+      if (!capCheck.allowed) {
+        return {
+          ok: false,
+          code: capCheck.code,
+          allowed: false,
+          denied: capCheck.denied,
+          unknownAxes: capCheck.unknownAxes,
+          granted: capCheck.granted,
+          requested: capCheck.requested,
+          fromPeer,
+          toPeer,
+          error: '联邦 6 轴能力校验拒绝：' + capCheck.reason,
+        };
+      }
     }
 
     const maxHops = Number.isInteger(input.maxHops) && input.maxHops > 0
@@ -756,6 +1032,14 @@ export function createFederationMesh({
       : ('corr-' + crypto.randomBytes(6).toString('hex'));
     const routeTrace = [...new Set([...rawTrace, fromPeer])];
 
+    const trustedAdapter = resolveTrustedAdapter(fromPeer, kernelCtx);
+    const rawClaimedAdapter = (input.from && typeof input.from === 'object' && input.from.adapter != null)
+      ? input.from.adapter
+      : (input.fromAdapter != null ? input.fromAdapter : null);
+    const sanitizedClaimed = rawClaimedAdapter != null
+      ? sanitizer.sanitizeText(String(rawClaimedAdapter), 80).value
+      : null;
+
     const envelope = {
       id,
       correlationId,
@@ -785,6 +1069,19 @@ export function createFederationMesh({
       ackedAt: null,
       replyMessageId: null,
     };
+
+    // 内核强制盖章 from.adapter，覆写任何调用方伪造的自报适配器并记录诊断标记
+    const originStamp = stampEnvelopeOrigin(envelope, {
+      kernelAdapter: trustedAdapter,
+      fromPeer,
+      claimedAdapter: sanitizedClaimed,
+    });
+    if (originStamp.spoofAttemptDetected) {
+      adapterSpoofAttempts += 1;
+      log(
+        `[federation] 检测到伪造 from.adapter（claimed=${originStamp.claimedAdapter} -> stamped=${originStamp.stampedAdapter}，fromPeer=${fromPeer}）`,
+      );
+    }
 
     // 发送方活跃记账
     touchPeerActivity(fromPeer);
@@ -854,6 +1151,15 @@ export function createFederationMesh({
           envelope.status = 'delivered-ws';
           envelope.delivery.channel = 'ws-push';
           envelope.delivery.wsDelivered = true;
+        } else if (wsRes.ambiguous) {
+          // 请求发出后超时/断连：对端可能已收到，标为不可自动重试终态 unconfirmed（不降级重投信箱防重发风暴）
+          envelope.status = 'unconfirmed';
+          envelope.delivery.channel = 'ws-push';
+          envelope.delivery.wsDelivered = false;
+          envelope.delivery.terminal = true;
+          envelope.delivery.retryable = false;
+          envelope.delivery.reconciliationRequired = true;
+          envelope.delivery.fallbackReason = wsRes.reason || 'ws-post-dispatch-unconfirmed';
         } else {
           envelope.delivery.fallbackReason = wsRes.reason || envelope.delivery.fallbackReason || 'ws-fallback';
         }
@@ -873,12 +1179,19 @@ export function createFederationMesh({
     }
 
     return {
-      ok: true,
+      ok: envelope.status !== 'unconfirmed',
       id: envelope.id,
       correlationId: envelope.correlationId,
       status: envelope.status,
+      ...(envelope.status === 'unconfirmed' ? {
+        terminal: true,
+        retryable: false,
+        unconfirmed: true,
+        reconciliationRequired: true,
+      } : {}),
       deliveredVia: envelope.delivery.channel,
       redacted: envelope.redacted,
+      ...(envelope.diagnostics ? { diagnostics: envelope.diagnostics } : {}),
       ...(sessionDelivery ? {
         sessionDelivery,
         healed: Boolean(sessionDelivery.healed),
@@ -891,8 +1204,9 @@ export function createFederationMesh({
 
   /**
    * 跨平台发消息 / 派任务 / 广播。
+   * 可选第二参数 kernelCtx 仅由受信任内核层传入（如 { adapter: 'ws-control' }），用于权威盖章 from.adapter。
    */
-  async function sendMessage(msg = {}) {
+  async function sendMessage(msg = {}, kernelCtx = null) {
     const input = msg && typeof msg === 'object' ? msg : {};
     const fromPeer = normalizePeerId(input.fromPeer || 'agent-soul');
     const toPeer = normalizePeerId(input.toPeer);
@@ -942,9 +1256,9 @@ export function createFederationMesh({
             ...(input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload) ? input.payload : {}),
             _broadcast: true,
           },
-        });
+        }, kernelCtx);
         if (res.ok) envelopes.push(res.message);
-        else failed.push({ toPeer: peer.id, code: res.code, error: res.error });
+        else failed.push({ toPeer: peer.id, code: res.code || res.status, error: res.error || res.status });
       }
 
       return {
@@ -960,7 +1274,7 @@ export function createFederationMesh({
       };
     }
 
-    return deliverSingle(input);
+    return deliverSingle(input, kernelCtx);
   }
 
   /**
@@ -1062,7 +1376,7 @@ export function createFederationMesh({
   /**
    * 回复原消息并自动路由回原发送方 fromPeer（携带 correlationId 与 replyTo）。
    */
-  async function replyMessage(opts = {}) {
+  async function replyMessage(opts = {}, kernelCtx = null) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const mid = String(o.messageId || '').trim();
     if (!mid) return { ok: false, code: 'INVALID_MESSAGE_ID', error: '缺少 messageId' };
@@ -1091,9 +1405,11 @@ export function createFederationMesh({
       replyTo: orig.id,
       hops: nextHops,
       maxHops,
+      ...(o.from ? { from: o.from } : {}),
+      ...(o.fromAdapter != null ? { fromAdapter: o.fromAdapter } : {}),
       // 回复属于回程，不携带去程节点以允许 A -> B -> A，但受 hops < maxHops 防无限对话死循环
       routeTrace: [],
-    });
+    }, kernelCtx);
 
     if (!res.ok) return res;
 
@@ -1150,6 +1466,7 @@ export function createFederationMesh({
     let queuedInbox = 0;
     let ackedTotal = 0;
     let expiredTotal = 0;
+    let unconfirmedTotal = 0;
     let unreadTotal = 0;
 
     for (const m of messages) {
@@ -1163,6 +1480,8 @@ export function createFederationMesh({
         ackedTotal += 1;
       } else if (m.status === 'expired') {
         expiredTotal += 1;
+      } else if (m.status === 'unconfirmed') {
+        unconfirmedTotal += 1;
       }
 
       const ek = m.fromPeer + '->' + m.toPeer;
@@ -1228,9 +1547,55 @@ export function createFederationMesh({
         queuedInbox,
         ackedTotal,
         expiredTotal,
+        unconfirmedTotal,
+        adapterSpoofAttempts,
       },
       recentMessages,
     };
+  }
+
+  function validatePeerCapFor(peerIdOrDeclared, requested) {
+    if (typeof peerIdOrDeclared === 'string') {
+      const pid = normalizePeerId(peerIdOrDeclared);
+      const reg = pid ? registeredPeers.get(pid) : null;
+      return validatePeerCapabilities(reg ? (reg.capabilityContract || reg.capabilities) : null, requested);
+    }
+    return validatePeerCapabilities(peerIdOrDeclared, requested);
+  }
+
+  function listUnconfirmed() {
+    return messages.filter((m) => m.status === 'unconfirmed').map((m) => ({ ...m }));
+  }
+
+  function reconcileUnconfirmed(messageId, { resolution = 'confirmed', note = '', by = 'manual' } = {}) {
+    const mid = String(messageId || '').trim();
+    const m = messageById.get(mid);
+    if (!m) return { ok: false, code: 'MESSAGE_NOT_FOUND', error: '找不到消息: ' + mid };
+    if (m.status !== 'unconfirmed') {
+      return { ok: false, code: 'NOT_UNCONFIRMED', error: '消息当前状态不是 unconfirmed: ' + m.status };
+    }
+    const res = String(resolution || '').trim().toLowerCase();
+    if (res !== 'confirmed' && res !== 'discarded' && res !== 'requeue-inbox') {
+      return { ok: false, code: 'INVALID_RESOLUTION', error: 'resolution 仅支持 confirmed | discarded | requeue-inbox' };
+    }
+    const ts = nowIso();
+    const nextStatus = res === 'confirmed' ? 'acked' : (res === 'requeue-inbox' ? 'queued-inbox' : 'expired');
+    m.status = nextStatus;
+    if (m.delivery) {
+      m.delivery.reconciliationRequired = false;
+      m.delivery.reconciliation = {
+        resolution: res,
+        note: sanitizer.sanitizeText(String(note || ''), 200).value,
+        by: String(by || 'manual').slice(0, 60),
+        at: ts,
+      };
+    }
+    if (nextStatus === 'acked') {
+      if (!m.readAt) m.readAt = ts;
+      m.ackedAt = ts;
+    }
+    persistStatePatch({ _op: 'state-patch', messageId: mid, status: nextStatus, readAt: m.readAt, ackedAt: m.ackedAt });
+    return { ok: true, messageId: mid, status: m.status, message: { ...m } };
   }
 
   return {
@@ -1242,6 +1607,9 @@ export function createFederationMesh({
     replyMessage,
     listMessages,
     topology,
+    validatePeerCapabilities: validatePeerCapFor,
+    listUnconfirmed,
+    reconcileUnconfirmed,
     getMessage(id) {
       const m = messageById.get(String(id || ''));
       return m ? { ...m } : null;

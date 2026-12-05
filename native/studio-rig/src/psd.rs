@@ -2352,11 +2352,85 @@ struct IndustrialLayerEntry {
     folder_path: Vec<String>,
 }
 
+fn reject_symlink_and_canonicalize(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<std::path::PathBuf> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        RigError::Psd(format!(
+            "inspect {label} '{}' failed: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(RigError::Psd(format!(
+            "refusing symlink for {label} '{}'",
+            path.display()
+        )));
+    }
+    std::fs::canonicalize(path).map_err(|e| {
+        RigError::Psd(format!(
+            "canonicalize {label} '{}' failed: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn validate_industrial_layer_png_filename(file: &str) -> Result<()> {
+    if file.is_empty()
+        || file.chars().any(char::is_control)
+        || file.contains(':')
+        || file.contains('/')
+        || file.contains('\\')
+        || file == "."
+        || file == ".."
+        || file.contains("..")
+    {
+        return Err(RigError::Psd(format!(
+            "unsafe layer filename '{file}' in layers_manifest.json"
+        )));
+    }
+    let rel = std::path::Path::new(file);
+    let mut comps = rel.components();
+    let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none();
+    if !single_normal {
+        return Err(RigError::Psd(format!(
+            "layer filename '{file}' must be a single normal path component"
+        )));
+    }
+    let is_png = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err(RigError::Psd(format!(
+            "layer filename '{file}' must have .png extension"
+        )));
+    }
+    Ok(())
+}
+
 /// 读取 SoulRig v3 工业拆件产线目录 (`layers_manifest.json` + `layers/*.png`)，
 /// 严格按 Cubism 5 图层组与 Clipping 规范打包成无损标准 8-bit RGBA `.psd` 文件字节。
 pub fn pack_industrial_layers_dir_to_psd(dir: &std::path::Path) -> Result<(PsdDocument, Vec<u8>)> {
+    let canon_dir = reject_symlink_and_canonicalize(dir, "industrial layers root")?;
+    if !canon_dir.is_dir() {
+        return Err(RigError::Psd(format!(
+            "industrial layers root '{}' is not a directory",
+            dir.display()
+        )));
+    }
+
     let manifest_path = dir.join("layers_manifest.json");
-    let raw = std::fs::read(&manifest_path).map_err(|e| {
+    let canon_manifest = reject_symlink_and_canonicalize(&manifest_path, "layers_manifest.json")?;
+    if !canon_manifest.starts_with(&canon_dir) || !canon_manifest.is_file() {
+        return Err(RigError::Psd(format!(
+            "layers_manifest.json '{}' escapes industrial layers root or is not a regular file",
+            manifest_path.display()
+        )));
+    }
+    let raw = std::fs::read(&canon_manifest).map_err(|e| {
         RigError::Psd(format!(
             "read industrial layers_manifest.json failed ({}): {e}",
             manifest_path.display()
@@ -2383,36 +2457,106 @@ pub fn pack_industrial_layers_dir_to_psd(dir: &std::path::Path) -> Result<(PsdDo
     }
 
     let layers_dir = dir.join("layers");
+    let canon_layers_dir = reject_symlink_and_canonicalize(&layers_dir, "industrial layers dir")?;
+    if !canon_layers_dir.starts_with(&canon_dir) || !canon_layers_dir.is_dir() {
+        return Err(RigError::Psd(format!(
+            "industrial layers dir '{}' escapes root or is not a directory",
+            layers_dir.display()
+        )));
+    }
+
     let mut psd_layers = Vec::with_capacity(manifest.layers.len());
     let mut total_pixels: usize = 0;
 
     for entry in &manifest.layers {
-        // 安全门禁：禁止路径穿越
-        if entry.file.contains("..")
-            || entry.file.contains('/')
-            || entry.file.contains('\\')
-            || entry.file.is_empty()
-        {
+        // 安全门禁：单一 Normal .png 文件名、拒绝符号链接与路径越界、解码前先预检尺寸防 OOM 炸弹
+        validate_industrial_layer_png_filename(&entry.file)?;
+        let img_path = canon_layers_dir.join(&entry.file);
+        let canon_img = reject_symlink_and_canonicalize(&img_path, &entry.file)?;
+        if !canon_img.starts_with(&canon_layers_dir) || !canon_img.is_file() {
             return Err(RigError::Psd(format!(
-                "unsafe layer filename '{}' in layers_manifest.json",
+                "layer image '{}' escapes layers directory or is not a regular file",
                 entry.file
             )));
         }
-        let img_path = layers_dir.join(&entry.file);
-        let img = image::open(&img_path)
+
+        let probe_reader = image::ImageReader::open(&canon_img)
             .map_err(|e| {
                 RigError::Psd(format!(
                     "open layer PNG '{}' failed: {e}",
                     img_path.display()
                 ))
             })?
-            .to_rgba8();
-        let w = img.width();
-        let h = img.height();
-        total_pixels = total_pixels.saturating_add((w as usize).saturating_mul(h as usize));
+            .with_guessed_format()
+            .map_err(|e| {
+                RigError::Psd(format!(
+                    "detect layer PNG '{}' format failed: {e}",
+                    img_path.display()
+                ))
+            })?;
+        if probe_reader.format() != Some(image::ImageFormat::Png) {
+            return Err(RigError::Psd(format!(
+                "layer image '{}' must be a valid PNG file",
+                entry.file
+            )));
+        }
+        let (w, h) = probe_reader.into_dimensions().map_err(|e| {
+            RigError::Psd(format!(
+                "read layer PNG '{}' dimensions failed: {e}",
+                img_path.display()
+            ))
+        })?;
+        if w == 0 || h == 0 || w > MAX_PSD_DIMENSION || h > MAX_PSD_DIMENSION {
+            return Err(RigError::Psd(format!(
+                "industrial layer '{}' dimensions {}x{} exceed limit 1..={MAX_PSD_DIMENSION}",
+                entry.file, w, h
+            )));
+        }
+        let layer_pixels = (w as usize).checked_mul(h as usize).ok_or_else(|| {
+            RigError::Psd(format!(
+                "industrial layer '{}' pixel count overflow ({w}x{h})",
+                entry.file
+            ))
+        })?;
+        total_pixels = total_pixels.checked_add(layer_pixels).ok_or_else(|| {
+            RigError::Psd("industrial layers cumulative pixel count overflow".into())
+        })?;
         if total_pixels > MAX_PSD_TOTAL_PIXELS {
             return Err(RigError::Psd(format!(
                 "industrial layers exceed pixel budget ({total_pixels} > {MAX_PSD_TOTAL_PIXELS})"
+            )));
+        }
+
+        let img = image::ImageReader::open(&canon_img)
+            .map_err(|e| {
+                RigError::Psd(format!(
+                    "reopen layer PNG '{}' failed: {e}",
+                    img_path.display()
+                ))
+            })?
+            .with_guessed_format()
+            .map_err(|e| {
+                RigError::Psd(format!(
+                    "detect layer PNG '{}' format failed: {e}",
+                    img_path.display()
+                ))
+            })?
+            .decode()
+            .map_err(|e| {
+                RigError::Psd(format!(
+                    "decode layer PNG '{}' failed: {e}",
+                    img_path.display()
+                ))
+            })?
+            .to_rgba8();
+        if img.width() != w || img.height() != h {
+            return Err(RigError::Psd(format!(
+                "industrial layer '{}' decoded dimensions {}x{} mismatch header {}x{}",
+                entry.file,
+                img.width(),
+                img.height(),
+                w,
+                h
             )));
         }
         let folder_path = if !entry.folder_path.is_empty() {
@@ -2460,5 +2604,116 @@ fn default_cubism_folder_for_layer(name: &str) -> Vec<String> {
         vec!["头部".into()]
     } else {
         vec!["身体与四肢".into()]
+    }
+}
+
+#[cfg(test)]
+mod industrial_pack_security_tests {
+    use super::*;
+
+    /// 仅构造合法 PNG 签名 + IHDR 头部块 + 极小占位 IDAT 块（绝不分配真实像素缓冲），
+    /// 用于验证 `into_dimensions` 在真正像素解压之前就拦截超尺寸 / 超像素预算的 PNG 炸弹。
+    fn make_ihdr_only_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let push_chunk = |buf: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(tag);
+            buf.extend_from_slice(data);
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(tag);
+            hasher.update(data);
+            buf.extend_from_slice(&hasher.finalize().to_be_bytes());
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        // png crate 在读取头部时会确认存在 IDAT 块，但 `into_dimensions()` 不会解压其中的数据
+        push_chunk(&mut out, b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01");
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn pack_industrial_layers_rejects_bad_filenames_non_png_and_oversized_png_before_decode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "soulrig_psd_sec_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let layers = tmp.join("layers");
+        std::fs::create_dir_all(&layers).unwrap();
+
+        let write_manifest = |entries: serde_json::Value| {
+            let m = serde_json::json!({
+                "width": 512,
+                "height": 512,
+                "layers": entries
+            });
+            std::fs::write(
+                tmp.join("layers_manifest.json"),
+                serde_json::to_vec_pretty(&m).unwrap(),
+            )
+            .unwrap();
+        };
+
+        // 1. 拒绝含冒号的 ADS/驱动器前缀样式名 `a:b.png`
+        write_manifest(serde_json::json!([{
+            "index": 1, "name": "face", "file": "a:b.png", "left": 0, "top": 0
+        }]));
+        let err = pack_industrial_layers_dir_to_psd(&tmp).unwrap_err();
+        assert!(err.to_string().contains("unsafe layer filename"), "{err}");
+
+        // 2. 拒绝非 .png 扩展名 `layer.jpg`
+        std::fs::write(layers.join("layer.jpg"), b"not-a-png").unwrap();
+        write_manifest(serde_json::json!([{
+            "index": 1, "name": "face", "file": "layer.jpg", "left": 0, "top": 0
+        }]));
+        let err = pack_industrial_layers_dir_to_psd(&tmp).unwrap_err();
+        assert!(err.to_string().contains(".png"), "{err}");
+
+        // 3. 拒绝路径穿越与子目录
+        for bad in ["../escape.png", "sub/a.png", "sub\\a.png", "..", "."] {
+            write_manifest(serde_json::json!([{
+                "index": 1, "name": "face", "file": bad, "left": 0, "top": 0
+            }]));
+            assert!(
+                pack_industrial_layers_dir_to_psd(&tmp).is_err(),
+                "must reject {bad}"
+            );
+        }
+
+        // 4. 拒绝单边超过 MAX_PSD_DIMENSION 的 PNG 头部炸弹（无 IDAT 也不触发 OOM）
+        std::fs::write(layers.join("bomb_dim.png"), make_ihdr_only_png(20_000, 20_000)).unwrap();
+        write_manifest(serde_json::json!([{
+            "index": 1, "name": "face", "file": "bomb_dim.png", "left": 0, "top": 0
+        }]));
+        let err = pack_industrial_layers_dir_to_psd(&tmp).unwrap_err();
+        assert!(err.to_string().contains("exceed limit"), "{err}");
+
+        // 5. 拒绝多图层累计像素超过 MAX_PSD_TOTAL_PIXELS（10000x4000 * 2 = 80M > 64M）
+        // 第 1 张虽未超单边但无 IDAT，先写第 1 张为合法 1x1? 不，注意每层会在 decode 前就检查累计预算，
+        // 为验证“累计像素超预算在解码第 2 张前就被拒绝”，第 1 张给真实 4096x1（不，16000x2000 太大），
+        // 我们放第 1 张真实 8x8 PNG，第 2 张 IHDR=16000x4001（单边<=16384，单张 64,016,000 > 64,000,000）！
+        let tiny = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]));
+        tiny.save(layers.join("ok_tiny.png")).unwrap();
+        std::fs::write(
+            layers.join("bomb_budget.png"),
+            make_ihdr_only_png(16_000, 4_001),
+        )
+        .unwrap();
+        write_manifest(serde_json::json!([
+            { "index": 1, "name": "body", "file": "ok_tiny.png", "left": 0, "top": 0 },
+            { "index": 2, "name": "face", "file": "bomb_budget.png", "left": 0, "top": 0 }
+        ]));
+        let err = pack_industrial_layers_dir_to_psd(&tmp).unwrap_err();
+        assert!(err.to_string().contains("pixel budget"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

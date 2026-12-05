@@ -183,8 +183,67 @@ export function projectStickyToolResultFrames(frames, opts = {}) {
   };
 }
 
+function normalizeImageBlockForFingerprint(block) {
+  if (!block || typeof block !== 'object') return block;
+  if (block.type === 'image') {
+    const next = { ...block };
+    let changed = false;
+    if (typeof next.data === 'string' && next.data.length > 256) {
+      next.data = '__img_sha256:' + sha256Hex(next.data) + ':' + next.data.length;
+      changed = true;
+    }
+    if (typeof next.base64 === 'string' && next.base64.length > 256) {
+      next.base64 = '__img_sha256:' + sha256Hex(next.base64) + ':' + next.base64.length;
+      changed = true;
+    }
+    if (next.source && typeof next.source === 'object' && typeof next.source.data === 'string' && next.source.data.length > 256) {
+      next.source = {
+        ...next.source,
+        data: '__img_sha256:' + sha256Hex(next.source.data) + ':' + next.source.data.length,
+      };
+      changed = true;
+    }
+    return changed ? next : block;
+  }
+  if (block.type === 'image_url') {
+    const next = { ...block };
+    let changed = false;
+    if (typeof next.image_url === 'string' && next.image_url.length > 256 && next.image_url.startsWith('data:')) {
+      next.image_url = '__img_sha256:' + sha256Hex(next.image_url) + ':' + next.image_url.length;
+      changed = true;
+    } else if (
+      next.image_url
+      && typeof next.image_url === 'object'
+      && typeof next.image_url.url === 'string'
+      && next.image_url.url.length > 256
+      && next.image_url.url.startsWith('data:')
+    ) {
+      next.image_url = {
+        ...next.image_url,
+        url: '__img_sha256:' + sha256Hex(next.image_url.url) + ':' + next.image_url.url.length,
+      };
+      changed = true;
+    }
+    return changed ? next : block;
+  }
+  return block;
+}
+
+function prepareMessageForFingerprint(msg) {
+  if (!msg || typeof msg !== 'object') return {};
+  if (!Array.isArray(msg.content)) return msg;
+  let changed = false;
+  const nextContent = msg.content.map((b) => {
+    const nb = normalizeImageBlockForFingerprint(b);
+    if (nb !== b) changed = true;
+    return nb;
+  });
+  return changed ? { ...msg, content: nextContent } : msg;
+}
+
 /**
  * 计算本次模型请求的前缀 SHA-256 指纹链（覆盖规范化 tools[] 与逐条 messages[]）。
+ * 对超大 base64 图片块先折算短 SHA-256 摘要，避免每步重复 JSON.stringify 数 MB 原始图像。
  */
 export function computePrefixFingerprint(messages, tools = []) {
   const canonicalTools = canonicalizeTools(tools);
@@ -200,7 +259,7 @@ export function computePrefixFingerprint(messages, tools = []) {
 
   for (let i = 0; i < list.length; i++) {
     const m = list[i];
-    const canon = canonicalizeJsonValue(m || {});
+    const canon = canonicalizeJsonValue(prepareMessageForFingerprint(m));
     const rawJson = JSON.stringify(canon);
     const msgHash = sha256Hex(rawJson);
     const cumulativeHash = sha256Hex(prevCumHash + '\0' + msgHash);
@@ -544,12 +603,17 @@ export function buildCheckpointSummaryText({
       const s = cleanSnippet(f.text, 120);
       if (s) userNotes.push(s);
     } else if (f.type === FRAME.USER) {
+      const imgCount = Array.isArray(f.images)
+        ? f.images.filter((im) => im && (im.data || im.url || im.image_url)).length
+        : 0;
       const s = cleanSnippet(f.text, 120);
       if (s) {
-        userNotes.push(s);
+        userNotes.push(imgCount > 0 ? `${s} [附带 ${imgCount} 张图片]` : s);
         if (/[？?]|请|需要|修复|实现|待|继续|下一步/.test(s)) {
           openItems.push(`用户诉求 (seq=${f.seq ?? '?'}): ${s.slice(0, 100)}`);
         }
+      } else if (imgCount > 0) {
+        userNotes.push(`[附带 ${imgCount} 张图片]`);
       }
     } else if (f.type === FRAME.ASSISTANT) {
       const s = cleanSnippet(f.text, 120);
@@ -900,12 +964,51 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
   const msgs = [];
   let anchorUserIndex = -1;
   const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
+  const hasLatestImages = Array.isArray(latestImages) && latestImages.length > 0;
 
-  for (const f of list) {
+  // 仅保留最新一条带图 user 帧的全部图片（按数组下标定位，避免 seq 缺失时误判）；
+  // 当本轮显式传入 latestImages 时，丢弃历史帧里残留的旧图，只让本轮最新图片进入上下文。
+  let lastImgIndex = -1;
+  if (!hasLatestImages) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const fr = list[i];
+      if (
+        fr
+        && fr.type === FRAME.USER
+        && Array.isArray(fr.images)
+        && fr.images.some((im) => im && (im.data || im.url || im.image_url))
+      ) {
+        lastImgIndex = i;
+        break;
+      }
+    }
+  }
+
+  for (let idx = 0; idx < list.length; idx++) {
+    const f = list[idx];
     if (!f) continue;
     switch (f.type) {
       case FRAME.USER: {
-        pushMergedUserMessage(msgs, f.text || '');
+        let keepImgs = null;
+        if (idx === lastImgIndex && Array.isArray(f.images) && f.images.length) {
+          const restored = [];
+          for (const im of f.images) {
+            if (!im || typeof im !== 'object') continue;
+            if (im.type === 'image_url' && im.image_url) {
+              restored.push({ type: 'image_url', image_url: im.image_url });
+            } else if (im.data) {
+              restored.push({
+                type: 'image',
+                mediaType: String(im.mediaType || im.media_type || 'image/png'),
+                data: String(im.data),
+              });
+            } else if (im.url) {
+              restored.push({ type: 'image_url', image_url: { url: String(im.url) } });
+            }
+          }
+          if (restored.length) keepImgs = restored;
+        }
+        pushMergedUserMessage(msgs, f.text || '', keepImgs);
         if (targetSeq !== null && Number(f.seq) === targetSeq) {
           anchorUserIndex = msgs.length - 1;
         }
@@ -954,7 +1057,7 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
     }
   }
 
-  if (Array.isArray(latestImages) && latestImages.length && msgs.length) {
+  if (hasLatestImages && msgs.length) {
     let imgIdx = (anchorUserIndex >= 0 && msgs[anchorUserIndex] && msgs[anchorUserIndex].role === 'user')
       ? anchorUserIndex
       : -1;
@@ -964,10 +1067,15 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
       }
     }
     if (imgIdx >= 0) {
-      if (typeof msgs[imgIdx].content === 'string') {
-        msgs[imgIdx] = { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] };
-      } else if (Array.isArray(msgs[imgIdx].content)) {
-        msgs[imgIdx] = { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] };
+      // 去重：兼容 image 与 image_url 两种多模态块，避免同一张图重复叠加
+      const alreadyHasImages = Array.isArray(msgs[imgIdx].content)
+        && msgs[imgIdx].content.some((b) => b && (b.type === 'image' || b.type === 'image_url'));
+      if (!alreadyHasImages) {
+        if (typeof msgs[imgIdx].content === 'string') {
+          msgs[imgIdx] = { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] };
+        } else if (Array.isArray(msgs[imgIdx].content)) {
+          msgs[imgIdx] = { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] };
+        }
       }
     }
   }

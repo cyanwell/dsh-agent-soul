@@ -82,6 +82,22 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0x2D, 0xD4, 0xBF),        // 深海极光碧
                 Self::Events => Color32::from_rgb(0x60, 0xA5, 0xFA),     // 蔚蓝星潮
             },
+            ThemeId::MoonlightGlass => match self {
+                Self::Echo => Color32::from_rgb(0x7D, 0xD3, 0xFC),       // 星穹冰蓝
+                Self::Vital => Color32::from_rgb(0xA5, 0xB4, 0xFC),      // 月辉靛紫
+                Self::Capability => Color32::from_rgb(0xC4, 0xB5, 0xFD), // 蝶翼薰衣草
+                Self::Archive => Color32::from_rgb(0xBA, 0xE6, 0xFD),    // 液态玻璃青
+                Self::Ops => Color32::from_rgb(0x67, 0xE8, 0xF9),        // 寒月霜青
+                Self::Events => Color32::from_rgb(0xDD, 0xD6, 0xFE),     // 星纱银紫
+            },
+            ThemeId::CeladonLight => match self {
+                Self::Echo => Color32::from_rgb(0x2B, 0x5E, 0x87),       // 靛青石板
+                Self::Vital => Color32::from_rgb(0x1E, 0x7A, 0x6E),      // 宋青瓷翠
+                Self::Capability => Color32::from_rgb(0x5B, 0x4E, 0x9B), // 宣纸紫黛
+                Self::Archive => Color32::from_rgb(0x0E, 0x74, 0x90),    // 影青玉碧
+                Self::Ops => Color32::from_rgb(0x2E, 0x7D, 0x5B),        // 松烟翠绿
+                Self::Events => Color32::from_rgb(0xB4, 0x53, 0x09),     // 朱砂暖琥珀
+            },
         }
     }
 }
@@ -469,40 +485,51 @@ fn draw_deep_space_backdrop(
     tp: ThemePalette,
 ) {
     let is_whale = theme == ThemeId::DeepSeekWhale;
-    // 底层深空曜石 / 深海午夜蓝底色
+    let is_light = theme.is_light();
+    // 底层曜石 / 深海 / 星穹月光 / 月白宣纸底色
     painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
 
-    // 可选星云背景图（按 cover 居中裁切，零拉伸变形）
+    // 可选星云背景图（按 cover 居中裁切，零拉伸变形；浅色青釉主题极轻叠印保持明润宣纸观感）
     if let Some(bg) = telemetry.nebula_bg {
         let uv = cover_uv(rect, bg.size_vec2());
+        let bg_alpha = if is_light {
+            24
+        } else if is_whale {
+            56
+        } else {
+            86
+        };
         painter.image(
             bg.id(),
             rect,
             uv,
-            Color32::from_rgba_unmultiplied(255, 255, 255, if is_whale { 56 } else { 86 }),
+            Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha),
         );
-        let veil = if is_whale {
-            Color32::from_rgba_unmultiplied(5, 14, 30, 178)
-        } else {
-            Color32::from_rgba_unmultiplied(7, 10, 18, 150)
+        let veil = match theme {
+            ThemeId::DeepSeekWhale => Color32::from_rgba_unmultiplied(5, 14, 30, 178),
+            ThemeId::MoonlightGlass => Color32::from_rgba_unmultiplied(10, 9, 29, 166),
+            ThemeId::CeladonLight => Color32::from_rgba_unmultiplied(243, 247, 244, 214),
+            ThemeId::YanqingObsidian => Color32::from_rgba_unmultiplied(7, 10, 18, 150),
         };
         painter.rect_filled(rect, CornerRadius::ZERO, veil);
     }
 
-    // 大气散射柔云（Theme A 暗靛紫 / Theme B 深海钴蓝极光）
+    // 大气散射柔云（四界自适应）
     let max_r = rect.width().max(rect.height()) * 0.62;
     let tint = telemetry
         .focused_dim
         .map(|d| d.themed_color(theme))
-        .unwrap_or(if is_whale {
-            Color32::from_rgb(0x38, 0xBD, 0xF8)
-        } else {
-            palette::ICE_BLUE
+        .unwrap_or(match theme {
+            ThemeId::DeepSeekWhale => Color32::from_rgb(0x38, 0xBD, 0xF8),
+            ThemeId::MoonlightGlass => Color32::from_rgb(0x9A, 0x8C, 0xFF),
+            ThemeId::CeladonLight => Color32::from_rgb(0x1E, 0x7A, 0x6E),
+            ThemeId::YanqingObsidian => palette::ICE_BLUE,
         });
-    let deep_scatter = if is_whale {
-        Color32::from_rgb(0x0A, 0x24, 0x52)
-    } else {
-        Color32::from_rgb(0x1E, 0x1B, 0x4B)
+    let deep_scatter = match theme {
+        ThemeId::DeepSeekWhale => Color32::from_rgb(0x0A, 0x24, 0x52),
+        ThemeId::MoonlightGlass => Color32::from_rgb(0x23, 0x1D, 0x5B),
+        ThemeId::CeladonLight => Color32::from_rgb(0xD8, 0xEA, 0xE3),
+        ThemeId::YanqingObsidian => Color32::from_rgb(0x1E, 0x1B, 0x4B),
     };
     for i in (0..8).rev() {
         let t = i as f32 / 7.0;

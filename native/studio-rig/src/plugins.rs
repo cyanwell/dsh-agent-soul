@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -130,7 +130,14 @@ pub struct LoadedPlugin {
     pub manifest: RigPluginManifest,
     pub plugin_dir: PathBuf,
     pub manifest_path: PathBuf,
+    root_dir: PathBuf,
     fingerprint: FileFingerprint,
+}
+
+impl LoadedPlugin {
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +171,7 @@ pub struct DecomposerPluginInfo {
 #[derive(Debug, Clone)]
 pub struct RigPluginHost {
     plugins_dir: PathBuf,
+    extra_plugins_dirs: Vec<PathBuf>,
     plugins: BTreeMap<String, LoadedPlugin>,
 }
 
@@ -171,8 +179,15 @@ impl RigPluginHost {
     pub fn new(plugins_dir: impl Into<PathBuf>) -> Self {
         Self {
             plugins_dir: plugins_dir.into(),
+            extra_plugins_dirs: Vec::new(),
             plugins: BTreeMap::new(),
         }
+    }
+
+    /// 注册兼容次级插件扫描目录（仅当目录存在且非符号链接时扫描，主目录同 ID 优先）。
+    pub fn with_extra_plugins_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.extra_plugins_dirs.push(dir.into());
+        self
     }
 
     pub fn plugins_dir(&self) -> &Path {
@@ -191,68 +206,107 @@ impl RigPluginHost {
         self.plugins.get(id)
     }
 
-    /// 零重启扫描并热重载 `<plugins_dir>/<plugin-id>/plugin.json`。
+    /// 零重启扫描并热重载 `<plugins_dir>/<plugin-id>/plugin.json`（及可选兼容目录）。
     pub fn reload(&mut self) -> Result<PluginReloadReport> {
         if !self.plugins_dir.exists() {
             fs::create_dir_all(&self.plugins_dir)?;
         }
-        let canon_root = fs::canonicalize(&self.plugins_dir)?;
+        let canon_primary = fs::canonicalize(&self.plugins_dir)?;
 
-        let mut seen: HashMap<String, LoadedPlugin> = HashMap::new();
+        let mut scan_roots: Vec<PathBuf> = vec![canon_primary];
         let mut errors: Vec<String> = Vec::new();
-
-        for entry in fs::read_dir(&self.plugins_dir)? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    errors.push(format!("read_dir entry error: {e}"));
-                    continue;
-                }
-            };
-            let path = entry.path();
-            let dir_meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) => {
-                    errors.push(format!("{}: {e}", path.display()));
-                    continue;
-                }
-            };
-            if dir_meta.file_type().is_symlink() {
-                errors.push(format!(
-                    "{}: symlinked plugin directory is forbidden",
-                    path.display()
-                ));
-                continue;
-            }
-            if !dir_meta.is_dir() {
-                continue;
-            }
-            let manifest_path = path.join("plugin.json");
-            let manifest_meta = match fs::symlink_metadata(&manifest_path) {
+        for extra in &self.extra_plugins_dirs {
+            let meta = match fs::symlink_metadata(extra) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    errors.push(format!("{}: {e}", manifest_path.display()));
+                    errors.push(format!("{}: {e}", extra.display()));
                     continue;
                 }
             };
-            if manifest_meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() {
                 errors.push(format!(
-                    "{}: symlinked plugin.json is forbidden",
-                    manifest_path.display()
+                    "{}: symlinked extra plugins directory is forbidden",
+                    extra.display()
                 ));
                 continue;
             }
-            if !manifest_meta.is_file() {
+            if !meta.is_dir() {
                 continue;
             }
-
-            match read_plugin_entry(&canon_root, &path, &manifest_path) {
-                Ok(loaded) => {
-                    seen.insert(loaded.manifest.id.clone(), loaded);
+            match fs::canonicalize(extra) {
+                Ok(canon) => {
+                    if !scan_roots.iter().any(|r| r == &canon) {
+                        scan_roots.push(canon);
+                    }
                 }
+                Err(e) => errors.push(format!("{}: {e}", extra.display())),
+            }
+        }
+
+        let mut seen: HashMap<String, LoadedPlugin> = HashMap::new();
+
+        for canon_root in &scan_roots {
+            let entries = match fs::read_dir(canon_root) {
+                Ok(rd) => rd,
                 Err(e) => {
-                    errors.push(format!("{}: {e}", manifest_path.display()));
+                    errors.push(format!("{}: {e}", canon_root.display()));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        errors.push(format!("read_dir entry error: {e}"));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                let dir_meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        errors.push(format!("{}: {e}", path.display()));
+                        continue;
+                    }
+                };
+                if dir_meta.file_type().is_symlink() {
+                    errors.push(format!(
+                        "{}: symlinked plugin directory is forbidden",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if !dir_meta.is_dir() {
+                    continue;
+                }
+                let manifest_path = path.join("plugin.json");
+                let manifest_meta = match fs::symlink_metadata(&manifest_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        errors.push(format!("{}: {e}", manifest_path.display()));
+                        continue;
+                    }
+                };
+                if manifest_meta.file_type().is_symlink() {
+                    errors.push(format!(
+                        "{}: symlinked plugin.json is forbidden",
+                        manifest_path.display()
+                    ));
+                    continue;
+                }
+                if !manifest_meta.is_file() {
+                    continue;
+                }
+
+                match read_plugin_entry(canon_root, &path, &manifest_path) {
+                    Ok(loaded) => {
+                        seen.entry(loaded.manifest.id.clone()).or_insert(loaded);
+                    }
+                    Err(e) => {
+                        errors.push(format!("{}: {e}", manifest_path.display()));
+                    }
                 }
             }
         }
@@ -298,13 +352,12 @@ impl RigPluginHost {
 
     /// 切换插件启用状态并持久化写回其 `plugin.json`（写入前重验边界防 symlink 逃逸）。
     pub fn set_enabled(&mut self, plugin_id: &str, enabled: bool) -> Result<RigPluginManifest> {
-        let plugins_root = self.plugins_dir.clone();
         let entry = self
             .plugins
             .get_mut(plugin_id)
             .ok_or_else(|| RigError::Plugin(format!("plugin '{plugin_id}' not found")))?;
 
-        verify_plugin_boundaries(&plugins_root, &entry.plugin_dir, &entry.manifest_path)?;
+        verify_plugin_boundaries(&entry.root_dir, &entry.plugin_dir, &entry.manifest_path)?;
 
         let mut updated = entry.manifest.clone();
         updated.enabled = enabled;
@@ -389,7 +442,7 @@ impl RigPluginHost {
             .plugins
             .get(plugin_id)
             .ok_or_else(|| RigError::Plugin(format!("exporter plugin '{plugin_id}' not found")))?;
-        run_loaded_exporter(loaded, &self.plugins_dir, doc, output_path)
+        run_loaded_exporter(loaded, &loaded.root_dir, doc, output_path)
     }
 }
 
@@ -1011,25 +1064,27 @@ fn validate_plugin_manifest_schema(manifest: &RigPluginManifest, dir_name: &str)
                         manifest.id
                     ))
                 })?;
-                if !matches!(mode, "hybrid_cloud" | "local_fast") {
+                if !matches!(mode, "industrial_v3" | "hybrid_cloud" | "local_fast") {
                     return Err(RigError::Plugin(format!(
                         "decomposer '{}' unsupported default_mode '{mode}'",
                         manifest.id
                     )));
                 }
             }
-            if let Some(max_dim_val) = manifest.config.get("max_dim") {
-                let max_dim = max_dim_val.as_u64().ok_or_else(|| {
-                    RigError::Plugin(format!(
-                        "decomposer '{}' config.max_dim must be a positive integer",
-                        manifest.id
-                    ))
-                })?;
-                if !(256..=1536).contains(&max_dim) {
-                    return Err(RigError::Plugin(format!(
-                        "decomposer '{}' max_dim {max_dim} out of range 256..=1536",
-                        manifest.id
-                    )));
+            for dim_key in ["max_dim", "default_max_dim"] {
+                if let Some(max_dim_val) = manifest.config.get(dim_key) {
+                    let max_dim = max_dim_val.as_u64().ok_or_else(|| {
+                        RigError::Plugin(format!(
+                            "decomposer '{}' config.{dim_key} must be a positive integer",
+                            manifest.id
+                        ))
+                    })?;
+                    if !(256..=2048).contains(&max_dim) {
+                        return Err(RigError::Plugin(format!(
+                            "decomposer '{}' {dim_key} {max_dim} out of range 256..=2048",
+                            manifest.id
+                        )));
+                    }
                 }
             }
             if let Some(ncc_val) = manifest.config.get("min_align_ncc") {
@@ -1042,6 +1097,20 @@ fn validate_plugin_manifest_schema(manifest: &RigPluginManifest, dir_name: &str)
                 if !ncc.is_finite() || !(0.0..=1.0).contains(&ncc) {
                     return Err(RigError::Plugin(format!(
                         "decomposer '{}' config.min_align_ncc {ncc} out of range 0.0..=1.0",
+                        manifest.id
+                    )));
+                }
+            }
+            if let Some(engine_val) = manifest.config.get("industrial_engine") {
+                let engine = engine_val.as_str().ok_or_else(|| {
+                    RigError::Plugin(format!(
+                        "decomposer '{}' config.industrial_engine must be a string",
+                        manifest.id
+                    ))
+                })?;
+                if engine.trim().is_empty() {
+                    return Err(RigError::Plugin(format!(
+                        "decomposer '{}' config.industrial_engine must not be empty",
                         manifest.id
                     )));
                 }
@@ -1060,16 +1129,68 @@ fn validate_plugin_manifest_schema(manifest: &RigPluginManifest, dir_name: &str)
                             manifest.id
                         ))
                     })?;
-                    if !matches!(
-                        s,
-                        "face_clean" | "eyes_sclera_clean" | "mouth_open_ref" | "hair_back_clean"
-                    ) {
+                    if !is_valid_decomposer_cloud_slot(s) {
                         return Err(RigError::Plugin(format!(
                             "decomposer '{}' unknown cloud slot '{s}'",
                             manifest.id
                         )));
                     }
                 }
+            }
+            if let Some(prompts_val) = manifest.config.get("plate_prompts") {
+                let map = prompts_val.as_object().ok_or_else(|| {
+                    RigError::Plugin(format!(
+                        "decomposer '{}' config.plate_prompts must be a JSON object",
+                        manifest.id
+                    ))
+                })?;
+                for (slot, val) in map {
+                    if !is_valid_decomposer_cloud_slot(slot) {
+                        return Err(RigError::Plugin(format!(
+                            "decomposer '{}' unknown plate_prompts slot '{slot}'",
+                            manifest.id
+                        )));
+                    }
+                    let text = val.as_str().ok_or_else(|| {
+                        RigError::Plugin(format!(
+                            "decomposer '{}' plate_prompts.{slot} must be a string",
+                            manifest.id
+                        ))
+                    })?;
+                    if text.trim().is_empty() {
+                        return Err(RigError::Plugin(format!(
+                            "decomposer '{}' plate_prompts.{slot} must not be empty",
+                            manifest.id
+                        )));
+                    }
+                }
+            }
+            if let Some(py_val) = manifest.config.get("python_executable") {
+                validate_decomposer_tool_path_field(
+                    &manifest.id,
+                    "python_executable",
+                    py_val,
+                    true,
+                    None,
+                )?;
+            }
+            if let Some(script_val) = manifest.config.get("decomposer_script") {
+                validate_decomposer_tool_path_field(
+                    &manifest.id,
+                    "decomposer_script",
+                    script_val,
+                    false,
+                    Some("py"),
+                )?;
+            }
+            if let Some(ckpt_val) = manifest.config.get("sam_checkpoint") {
+                validate_decomposer_tool_path_field(
+                    &manifest.id,
+                    "sam_checkpoint",
+                    ckpt_val,
+                    false,
+                    None,
+                )?;
             }
         }
     }
@@ -1099,8 +1220,95 @@ fn read_plugin_entry(
         manifest,
         plugin_dir: canon_dir,
         manifest_path: canon_manifest,
+        root_dir: canon_root.to_path_buf(),
         fingerprint,
     })
+}
+
+pub fn path_contains_parent_dir(raw: &str) -> bool {
+    Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// 严格的 Python 可执行文件名白名单：
+/// 仅允许 `python`、`python.exe`、`python3`、`python3.exe` 或 `python3.<digits>` / `python3.<digits>.exe`。
+pub fn is_allowed_python_filename(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "python" | "python.exe" | "python3" | "python3.exe") {
+        return true;
+    }
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if let Some(minor) = stem.strip_prefix("python3.") {
+        !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+fn validate_decomposer_tool_path_field(
+    manifest_id: &str,
+    field: &str,
+    val: &serde_json::Value,
+    require_python_filename: bool,
+    required_ext: Option<&str>,
+) -> Result<()> {
+    let raw = val.as_str().ok_or_else(|| {
+        RigError::Plugin(format!(
+            "decomposer '{manifest_id}' config.{field} must be a string"
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(RigError::Plugin(format!(
+            "decomposer '{manifest_id}' config.{field} must be a non-empty string without control characters"
+        )));
+    }
+    if path_contains_parent_dir(trimmed) {
+        return Err(RigError::Plugin(format!(
+            "decomposer '{manifest_id}' config.{field} must not contain parent traversal ('..')"
+        )));
+    }
+    let p = Path::new(trimmed);
+    let file_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RigError::Plugin(format!(
+                "decomposer '{manifest_id}' config.{field} must specify a valid file name"
+            ))
+        })?;
+    if require_python_filename && !is_allowed_python_filename(file_name) {
+        return Err(RigError::Plugin(format!(
+            "decomposer '{manifest_id}' config.{field} '{file_name}' is not an allowed python executable"
+        )));
+    }
+    if let Some(ext_req) = required_ext {
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !ext.eq_ignore_ascii_case(ext_req) {
+            return Err(RigError::Plugin(format!(
+                "decomposer '{manifest_id}' config.{field} must have .{ext_req} extension"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_valid_decomposer_cloud_slot(slot: &str) -> bool {
+    matches!(
+        slot,
+        "face_clean"
+            | "eyes_sclera_clean"
+            | "mouth_open_ref"
+            | "hair_back_clean"
+            | "hair_back_complete"
+            | "head_clean_base"
+            | "torso_armless_clean"
+            | "sclera_openmouth"
+            | "front_side_hair"
+    )
 }
 
 /// 在 `plugins_dir` 中初始化三份声明式内置示例插件（仅当目录/清单不存在时写入，绝不覆盖用户修改）：
@@ -1179,4 +1387,227 @@ pub fn ensure_builtin_sample_plugins(plugins_dir: impl AsRef<Path>) -> Result<Ve
     }
 
     Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seethrough_industrial_v3_manifest_schema_validates_and_rejects_invalid_entries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "soulrig_plugins_v3_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let extra = tmp.join("extra_plugins");
+        let v3_dir = extra.join("seethrough-industrial-v3");
+        fs::create_dir_all(&v3_dir).unwrap();
+
+        let v3_manifest = serde_json::json!({
+            "id": "seethrough-industrial-v3",
+            "name": "See-through + 云端多Provider 31层 Live2D 工业拆件引擎 v3",
+            "version": "3.0.0",
+            "kind": "decomposer",
+            "enabled": true,
+            "description": "工业31层端云协同拆件引擎",
+            "config": {
+                "default_mode": "industrial_v3",
+                "industrial_engine": "seethrough_cloud_v3",
+                "default_max_dim": 1536,
+                "max_dim": 2048,
+                "min_align_ncc": 0.45,
+                "cloud_slots": [
+                    "hair_back_complete",
+                    "head_clean_base",
+                    "torso_armless_clean",
+                    "sclera_openmouth",
+                    "front_side_hair"
+                ],
+                "plate_prompts": {
+                    "hair_back_complete": "custom back hair prompt override"
+                },
+                "supports_provider_override": true
+            }
+        });
+        fs::write(
+            v3_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&v3_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // 也验证非法 mode / 非法 slot / 超界 max_dim 仍被严格拒绝
+        let bad_cases = [
+            (
+                "bad-v3-mode",
+                serde_json::json!({
+                    "id": "bad-v3-mode",
+                    "name": "Bad Mode",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "default_mode": "turbo_magic" }
+                }),
+            ),
+            (
+                "bad-v3-slot",
+                serde_json::json!({
+                    "id": "bad-v3-slot",
+                    "name": "Bad Slot",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "cloud_slots": ["hair_back_complete", "invented_slot"] }
+                }),
+            ),
+            (
+                "bad-v3-dim",
+                serde_json::json!({
+                    "id": "bad-v3-dim",
+                    "name": "Bad Dim",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "max_dim": 4096 }
+                }),
+            ),
+        ];
+        let primary = tmp.join("rig-plugins");
+        fs::create_dir_all(&primary).unwrap();
+        for (id, val) in &bad_cases {
+            let d = primary.join(id);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("plugin.json"), serde_json::to_vec_pretty(val).unwrap()).unwrap();
+        }
+
+        let mut host = RigPluginHost::new(&primary).with_extra_plugins_dir(&extra);
+        let report = host.reload().expect("reload plugins");
+        assert_eq!(report.errors.len(), bad_cases.len(), "errors: {:?}", report.errors);
+        assert!(host.get("seethrough-industrial-v3").is_some());
+        assert!(host.get("bad-v3-mode").is_none());
+        assert!(host.get("bad-v3-slot").is_none());
+        assert!(host.get("bad-v3-dim").is_none());
+
+        // 验证次级目录插件也能正常持久化切换启停
+        let toggled = host.set_enabled("seethrough-industrial-v3", false).unwrap();
+        assert!(!toggled.enabled);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decomposer_tool_paths_reject_parent_traversal_and_non_python_executables() {
+        let tmp = std::env::temp_dir().join(format!(
+            "soulrig_plugin_sec_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        assert!(is_allowed_python_filename("python"));
+        assert!(is_allowed_python_filename("python.exe"));
+        assert!(is_allowed_python_filename("python3"));
+        assert!(is_allowed_python_filename("python3.exe"));
+        assert!(is_allowed_python_filename("python3.11"));
+        assert!(is_allowed_python_filename("PYTHON3.12.EXE"));
+        assert!(!is_allowed_python_filename("mshta.exe"));
+        assert!(!is_allowed_python_filename("cmd.exe"));
+        assert!(!is_allowed_python_filename("python.bat"));
+        assert!(!is_allowed_python_filename("python3.exe.bat"));
+        assert!(!is_allowed_python_filename("python3."));
+        assert!(!is_allowed_python_filename("python3.11a.exe"));
+
+        let bad_cases = [
+            (
+                "bad-py-mshta",
+                serde_json::json!({
+                    "id": "bad-py-mshta",
+                    "name": "Bad Py",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "python_executable": "C:\\Windows\\System32\\mshta.exe" }
+                }),
+            ),
+            (
+                "bad-py-parent",
+                serde_json::json!({
+                    "id": "bad-py-parent",
+                    "name": "Bad Py Parent",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "python_executable": "D:\\AI\\venv\\..\\Scripts\\python.exe" }
+                }),
+            ),
+            (
+                "bad-script-parent",
+                serde_json::json!({
+                    "id": "bad-script-parent",
+                    "name": "Bad Script Parent",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "decomposer_script": "D:\\AI\\tools\\..\\evil.py" }
+                }),
+            ),
+            (
+                "bad-script-ext",
+                serde_json::json!({
+                    "id": "bad-script-ext",
+                    "name": "Bad Script Ext",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "decomposer_script": "D:\\AI\\tools\\run.bat" }
+                }),
+            ),
+            (
+                "bad-ckpt-parent",
+                serde_json::json!({
+                    "id": "bad-ckpt-parent",
+                    "name": "Bad Ckpt Parent",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "sam_checkpoint": "D:\\AI\\models\\..\\checkpoint.pt" }
+                }),
+            ),
+        ];
+
+        for (id, val) in &bad_cases {
+            let d = tmp.join(id);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("plugin.json"), serde_json::to_vec_pretty(val).unwrap()).unwrap();
+        }
+
+        let good_dir = tmp.join("good-v3-paths");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(
+            good_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "good-v3-paths",
+                "name": "Good V3 Paths",
+                "version": "3.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": {
+                    "default_mode": "industrial_v3",
+                    "python_executable": "D:\\AI\\comfyui\\.venv\\Scripts\\python3.11.exe",
+                    "decomposer_script": "D:\\AI\\tools\\see-through\\soulrig_v3_industrial_decomposer.py",
+                    "sam_checkpoint": "D:\\AI\\models\\seethrough\\checkpoint-18000.pt"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut host = RigPluginHost::new(&tmp);
+        let report = host.reload().expect("reload");
+        assert_eq!(report.errors.len(), bad_cases.len(), "errors: {:?}", report.errors);
+        for (id, _) in &bad_cases {
+            assert!(host.get(id).is_none(), "{id} must be rejected");
+        }
+        assert!(host.get("good-v3-paths").is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -3,6 +3,8 @@
 import { createRequire } from 'node:module';
 const require$ = createRequire(import.meta.url);
 import fs from 'node:fs';
+import dns from 'node:dns';
+import net from 'node:net';
 import { accept as wsAccept } from '../control/ws.mjs';
 import path from 'node:path';
 import http from 'node:http';
@@ -59,7 +61,8 @@ import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
-import { listSelectableModels, normalizeReasoningEffort } from '../llm/providers.mjs';
+import { listSelectableModels, normalizeReasoningEffort, resolveProviderPreset } from '../llm/providers.mjs';
+import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
 import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
 import { openDatabase, openExternalReadonly } from '../db/engine.mjs';
@@ -137,19 +140,269 @@ export function echoHealthSummary(store, unavailableReason = 'Store unavailable'
   }
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', c => {
+    let bytes = 0;
+    let rejected = false;
+    req.on('data', (c) => {
+      if (rejected) return;
+      bytes += Buffer.isBuffer(c) ? c.length : Buffer.byteLength(c);
+      if (bytes > maxBytes) {
+        rejected = true;
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
       raw += c;
-      if (raw.length > 8 * 1024 * 1024) { reject(new Error('请求体过大')); req.destroy(); }
     });
     req.on('end', () => {
+      if (rejected) return;
       if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); } catch (e) { reject(new Error('JSON 解析失败')); }
+      try { resolve(JSON.parse(raw)); } catch {
+        const err = new Error('JSON 解析失败');
+        err.statusCode = 400;
+        reject(err);
+      }
     });
-    req.on('error', reject);
+    req.on('error', (err) => { if (!rejected) reject(err); });
   });
+}
+
+// ── 图片直传校验（POST /api/turn）：魔数核对 + 张数/单张/总量硬顶，非法一律显式 400 ──
+const IMG_MAX_COUNT = 6;
+const IMG_MAX_SINGLE_BYTES = 4 * 1024 * 1024;
+const IMG_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function matchesImageMagicBytes(buf, mime) {
+  if (!Buffer.isBuffer(buf) || buf.length < 3) return false;
+  if (mime === 'image/png') {
+    return buf.length >= 8
+      && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+      && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+  }
+  if (mime === 'image/jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mime === 'image/gif') {
+    if (buf.length < 6) return false;
+    const hdr = buf.subarray(0, 6).toString('ascii');
+    return hdr === 'GIF87a' || hdr === 'GIF89a';
+  }
+  if (mime === 'image/webp') {
+    return buf.length >= 12
+      && buf.subarray(0, 4).toString('ascii') === 'RIFF'
+      && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  }
+  return false;
+}
+
+export function parseImages(raw) {
+  if (raw === undefined || raw === null) return { ok: true, images: [] };
+  if (!Array.isArray(raw)) return { ok: false, error: 'images 必须是数组' };
+  if (raw.length === 0) return { ok: true, images: [] };
+  if (raw.length > IMG_MAX_COUNT) {
+    return { ok: false, error: '单次最多附带 ' + IMG_MAX_COUNT + ' 张图片（收到 ' + raw.length + ' 张）' };
+  }
+  const out = [];
+  let totalDecodedBytes = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    const tag = '第 ' + (i + 1) + ' 张图片';
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: tag + '格式无效（必须是对象）' };
+    }
+    let mt = String(item.mediaType || item.media_type || '').trim().toLowerCase();
+    let data = String(item.data || '').trim();
+    if (!data) return { ok: false, error: tag + '缺少 base64 data' };
+    if (data.startsWith('data:')) {
+      const m = /^data:([^;,\s]+);base64,([\s\S]+)$/i.exec(data);
+      if (!m) return { ok: false, error: tag + ' data URI 格式无效（仅支持 base64）' };
+      if (!mt) mt = String(m[1] || '').trim().toLowerCase();
+      data = m[2];
+    }
+    if (!mt) mt = 'image/png';
+    if (mt === 'image/jpg') mt = 'image/jpeg';
+    if (!ALLOWED_IMAGE_MIMES.has(mt)) {
+      return { ok: false, error: tag + '不支持的媒体类型：' + mt + '（仅支持 png/jpeg/gif/webp）' };
+    }
+    data = data.replace(/\s+/g, '');
+    if (!data || data.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+      return { ok: false, error: tag + ' base64 编码无效' };
+    }
+    const approxBytes = Math.floor((data.length * 3) / 4);
+    if (approxBytes > IMG_MAX_SINGLE_BYTES + 4) {
+      return { ok: false, error: tag + '超过单张 4MB 解码上限' };
+    }
+    const buf = Buffer.from(data, 'base64');
+    if (buf.length === 0) return { ok: false, error: tag + '解码内容为空' };
+    if (buf.length > IMG_MAX_SINGLE_BYTES) {
+      return { ok: false, error: tag + '超过单张 4MB 解码上限' };
+    }
+    totalDecodedBytes += buf.length;
+    if (totalDecodedBytes > IMG_MAX_TOTAL_BYTES) {
+      return { ok: false, error: '附带图片总解码体积超过 12MB 上限' };
+    }
+    if (!matchesImageMagicBytes(buf, mt)) {
+      return { ok: false, error: tag + '魔数校验失败：二进制文件头与声明类型 ' + mt + ' 不匹配' };
+    }
+    out.push({ mediaType: mt, data });
+  }
+  return { ok: true, images: out };
+}
+
+// ── 自定义供应商校验 & 端点探测反 SSRF 护栏 ──
+const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const FORBIDDEN_PROVIDER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PROVIDER_MODELS = 200;
+const MAX_MODEL_ID_LEN = 160;
+const FORBIDDEN_PROBE_HOSTNAMES = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'metadata.azure.internal',
+  'instance-data',
+]);
+
+function isValidProviderId(id) {
+  return typeof id === 'string' && PROVIDER_ID_RE.test(id) && !FORBIDDEN_PROVIDER_KEYS.has(id);
+}
+
+function normalizeProviderModels(raw) {
+  if (!Array.isArray(raw)) return { ok: false, error: 'models 必须是数组' };
+  if (raw.length > MAX_PROVIDER_MODELS) {
+    return { ok: false, error: 'models 数量超过上限（最多 ' + MAX_PROVIDER_MODELS + ' 项）' };
+  }
+  const models = [];
+  const seen = new Set();
+  for (const m of raw) {
+    const v = String(m == null ? '' : m).trim();
+    if (!v) continue;
+    if (v.length > MAX_MODEL_ID_LEN) {
+      return { ok: false, error: '模型名过长（单条最多 ' + MAX_MODEL_ID_LEN + ' 字符）' };
+    }
+    if (/[\r\n\0]/.test(v)) {
+      return { ok: false, error: '模型名包含非法控制字符' };
+    }
+    if (!seen.has(v)) {
+      seen.add(v);
+      models.push(v);
+    }
+  }
+  return { ok: true, models };
+}
+
+function extractMappedIpv4(ip) {
+  const s = String(ip || '').trim().toLowerCase();
+  const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(s);
+  if (dotted && net.isIPv4(dotted[1])) return dotted[1];
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(s);
+  if (hex) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return [(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255].join('.');
+  }
+  return null;
+}
+
+function checkProbeIpForbidden(rawIp, { port = 80, selfPort = 0 } = {}) {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return '目标主机为空';
+  const mappedV4 = extractMappedIpv4(ip);
+  const v4 = net.isIPv4(ip) ? ip : mappedV4;
+  if (v4) {
+    const parts = v4.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0) return '禁止探测未指定地址（0.0.0.0/8）';
+    if (a === 169 && b === 254) return '禁止探测链路本地/云元数据地址（169.254.0.0/16）';
+    if (a === 100 && b >= 64 && b <= 127) return '禁止探测 CGNAT/云元数据地址（100.64.0.0/10）';
+    if (a >= 224) return '禁止探测多播或保留网段';
+    if (a === 127 && selfPort > 0 && port === selfPort) {
+      return '禁止回环探测 AgentSoul 自身监听端口';
+    }
+    return null;
+  }
+  if (net.isIPv6(ip)) {
+    const bare = ip.split('%')[0];
+    if (bare === '::' || /^(?:0+:){7}0+$/.test(bare)) return '禁止探测未指定 IPv6 地址（::）';
+    if (/^fe[89ab][0-9a-f]:/i.test(bare)) return '禁止探测 IPv6 链路本地地址（fe80::/10）';
+    if (/^ff[0-9a-f]{2}:/i.test(bare)) return '禁止探测 IPv6 多播地址';
+    if ((bare === '::1' || /^(?:0+:){7}0*1$/.test(bare)) && selfPort > 0 && port === selfPort) {
+      return '禁止回环探测 AgentSoul 自身监听端口';
+    }
+    return null;
+  }
+  return null;
+}
+
+async function validateProbeBaseUrl(rawBaseUrl, { selfPort = 0 } = {}) {
+  const raw = String(rawBaseUrl || '').trim();
+  if (!raw) return { ok: false, error: 'Base URL 不能为空' };
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return { ok: false, error: 'Base URL 格式无效' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { ok: false, error: 'Base URL 只支持 http:// 或 https://' };
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: 'Base URL 不允许内嵌用户名或密码' };
+  }
+  if (u.search || u.hash) {
+    return { ok: false, error: 'Base URL 不允许包含查询参数或锚点' };
+  }
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) return { ok: false, error: 'Base URL 缺少主机名' };
+  if (FORBIDDEN_PROBE_HOSTNAMES.has(host)) {
+    return { ok: false, error: '禁止探测云元数据域名：' + host };
+  }
+  const effectivePort = u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80);
+  if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) {
+    return { ok: false, error: 'Base URL 端口无效' };
+  }
+  if (host === 'localhost' || host.endsWith('.localhost')) {
+    if (selfPort > 0 && effectivePort === selfPort) {
+      return { ok: false, error: '禁止回环探测 AgentSoul 自身监听端口' };
+    }
+  } else if (net.isIP(host)) {
+    const blocked = checkProbeIpForbidden(host, { port: effectivePort, selfPort });
+    if (blocked) return { ok: false, error: blocked };
+  } else {
+    try {
+      const addrs = await dns.promises.lookup(host, { all: true });
+      for (const a of (Array.isArray(addrs) ? addrs : [])) {
+        const blocked = checkProbeIpForbidden(a && a.address, { port: effectivePort, selfPort });
+        if (blocked) return { ok: false, error: '域名解析命中受限地址：' + blocked };
+      }
+    } catch { /* DNS 解析失败交由后续 fetch 如实报网络不可达，不做 SSRF 放行 */ }
+  }
+  const cleanBaseUrl = (u.origin + u.pathname).replace(/\/+$/, '');
+  return { ok: true, url: u, origin: u.origin, cleanBaseUrl };
+}
+
+function validateCustomProviderBaseUrl(rawBaseUrl) {
+  const raw = String(rawBaseUrl || '').trim();
+  if (!raw) return { ok: false, error: 'Base URL 不能为空' };
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return { ok: false, error: 'Base URL 格式无效' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { ok: false, error: 'Base URL 必须 http:// 或 https:// 开头' };
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: 'Base URL 不允许内嵌用户名或密码' };
+  }
+  if (u.search || u.hash) {
+    return { ok: false, error: 'Base URL 不允许包含查询参数或锚点' };
+  }
+  return { ok: true, cleanBaseUrl: (u.origin + u.pathname).replace(/\/+$/, '') };
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -225,7 +478,7 @@ const CONFIG_ENV = {
  * ★ 不写「全部需要重启」这种糊话 —— 每条都说清是哪个对象在启动时把值拷走了。
  */
 const CFG_RESTART_WHY = {
-  llm: 'LlmClient 在启动时把地址 / 模型 / key 拷成自己的字段，之后不再回看配置文件。',
+  llm: '模型配置组支持通过 LlmClient.reconfigure() 原地热重载，修改后即时生效，无需重启。',
   context: '配置只在进程启动时 load 一次 —— 文件改了，进程里那份对象不会跟着变。',
   persona: '人格层在启动时把文件读进内存，预算也是那一刻的快照。',
   events: '调度器的 tick 间隔与两条规则在启动时定下。',
@@ -236,6 +489,9 @@ const CFG_RESTART_WHY = {
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
   harness: '默认步数上限与死循环守卫在启动时读取配置；对话页可随时按单回合实时覆盖步数上限。',
 };
+
+/** 支持原地热生效的配置组（GET /api/config 据此标注 restart: false，与 POST /api/config 的 llm.reconfigure 保持同一口径）。 */
+const HOT_RELOAD_GROUPS = new Set(['llm']);
 
 /**
  * 字段表 —— 参数页和设置页都由它渲染。
@@ -566,7 +822,7 @@ function loadEffective() {
 function describeField(fd, fileData, eff) {
   const out = {
     key: fd.key, label: fd.label, type: fd.type, note: fd.note,
-    restart: fd.restart !== false,
+    restart: fd.restart !== false && !HOT_RELOAD_GROUPS.has(fd.group),
     restartWhy: CFG_RESTART_WHY[fd.group] || '',
     wired: fd.wired !== false,
     envVar: CONFIG_ENV[fd.key] || null,
@@ -890,6 +1146,63 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   // ★★ 2026-11-11：最小鉴权。判据与路径清单在 web/auth.mjs ——
   //   只读不设卡，写/执行要 token。token 只在 <dataDir>/token.txt，不进 config。
   const auth = createAuth({ dataDir: config.dataDir, log: (m) => { if (!config.quiet) console.log('  [鉴权] ' + m); } });
+  if (pluginHost && typeof pluginHost.setAuthVerifier === 'function') {
+    pluginHost.setAuthVerifier(({ req, url }) => auth.ok(req, url), { enforceWriteAuth: true });
+  }
+
+  const LOOPBACK_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1']);
+  const isLoopbackReq = (req) => LOOPBACK_REMOTE_ADDRS.has(String((req && req.socket && req.socket.remoteAddress) || ''));
+  const invalidateSessionListCache = () => {
+    globalThis.__sessCache = null;
+    globalThis.__sessCacheAt = 0;
+  };
+  const reloadLlmFromConfigDisk = async (cfgPath) => {
+    try {
+      const fresh = loadConfig(cfgPath);
+      if (!fresh || !fresh.llm) return false;
+      // 注入测试用 secretStoreRunner 时，同步用 runner 解密未落盘的 dpapi 槽位，保持与生产 SecretStore.exe 同语义
+      if (typeof secretStoreRunner === 'function') {
+        if (!fresh.llm.apiKey && typeof fresh.llm.apiKeyRef === 'string' && fresh.llm.apiKeyRef.startsWith('dpapi:')) {
+          const topSlot = fresh.llm.apiKeyRef.slice(6).trim();
+          if (topSlot) {
+            const topGot = await execSecretStore(['get', '--provider', topSlot]);
+            if (topGot && topGot.ok && typeof topGot.out === 'string' && topGot.out.trim()) {
+              fresh.llm.apiKey = topGot.out.replace(/\r?\n$/, '');
+              fresh.llm.apiKeySource = fresh.llm.apiKeyRef;
+              delete fresh.llm.apiKeyRefError;
+            }
+          }
+        }
+        if (fresh.llm.providers && typeof fresh.llm.providers === 'object') {
+          for (const [pid, pSpec] of Object.entries(fresh.llm.providers)) {
+            if (!pSpec || typeof pSpec !== 'object') continue;
+            if (!pSpec.apiKey && typeof pSpec.apiKeyRef === 'string' && pSpec.apiKeyRef.startsWith('dpapi:')) {
+              const slot = pSpec.apiKeyRef.slice(6).trim();
+              if (!slot) continue;
+              const got = await execSecretStore(['get', '--provider', slot]);
+              if (got && got.ok && typeof got.out === 'string' && got.out.trim()) {
+                pSpec.apiKey = got.out.replace(/\r?\n$/, '');
+                pSpec.apiKeySource = pSpec.apiKeyRef;
+                delete pSpec.apiKeyRefError;
+              }
+            } else if (!pSpec.apiKey && !pSpec.apiKeyRef && pid === fresh.llm.provider && fresh.llm.apiKey) {
+              pSpec.apiKey = fresh.llm.apiKey;
+              pSpec.apiKeySource = fresh.llm.apiKeySource;
+            }
+          }
+        }
+      }
+      if (llm && typeof llm.reconfigure === 'function') {
+        llm.reconfigure(fresh.llm);
+      }
+      if (config && typeof config === 'object') {
+        config.llm = fresh.llm;
+      }
+      return Boolean(llm && typeof llm.reconfigure === 'function');
+    } catch {
+      return false;
+    }
+  };
 
 // ★★★ 2026-11-22（补 /aurabot 的 token 洞，顺带把注入收成一处）：
 //
@@ -2703,8 +3016,12 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
       }
 
-      // —— 会话列表 ——
+      // —— 会话列表（?archived=1 时列已归档会话） ——
       if (p === '/api/sessions' && req.method === 'GET') {
+        if (url.searchParams.get('archived') === '1') {
+          const archived = typeof store.listArchived === 'function' ? store.listArchived() : [];
+          return json(res, 200, { sessions: archived, archived: true });
+        }
         const nowMs = Date.now();
         if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
           if (kernel && kernel.isReady && kernel.isReady()) {
@@ -2724,7 +3041,422 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         // ★ 2026-11-10（R1）：cwd 的默认值不再由页面写死开发机路径。
         //   顺序：请求给的 → config.workspace → <安装根>/workspace。分发版永远落在安装根里。
         const h = store.create(body.cwd || config.workspace || path.join(appRoot(), 'workspace'), body.persona || null);
+        invalidateSessionListCache();
         return json(res, 200, { session: h });
+      }
+
+      // —— 保存指定供应商的模型清单（POST /api/llm/provider-models）——
+      if (p === '/api/llm/provider-models' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const providerId = String((body && body.provider) || '').trim();
+        if (!isValidProviderId(providerId)) {
+          return json(res, 400, { ok: false, error: 'provider ID 格式不合法（须为小写字母/数字开头，仅含小写字母、数字、_、-，1~48 位）' });
+        }
+        const parsedModels = normalizeProviderModels(body && body.models);
+        if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
+        const models = parsedModels.models;
+
+        const before = readConfigFile();
+        if (before.error) return json(res, 500, { ok: false, error: before.error });
+        const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
+        next.llm = (next.llm && typeof next.llm === 'object' && !Array.isArray(next.llm)) ? next.llm : {};
+        const prevDict = (next.llm.providers && typeof next.llm.providers === 'object' && !Array.isArray(next.llm.providers))
+          ? next.llm.providers
+          : {};
+        const dict = { ...prevDict };
+        const prev = Object.prototype.hasOwnProperty.call(dict, providerId) && dict[providerId] && typeof dict[providerId] === 'object'
+          ? dict[providerId]
+          : {};
+        dict[providerId] = {
+          ...prev,
+          provider: providerId,
+          models,
+          ...(prev.createdAt ? {} : { modelsUpdatedAt: Date.now() }),
+        };
+        next.llm.providers = dict;
+
+        try {
+          await writeFileAtomic(before.file, JSON.stringify(next, null, 2) + '\n');
+        } catch (e) {
+          return json(res, 500, { ok: false, error: '写入失败：' + safeErrorText(e) });
+        }
+        const hotReloaded = await reloadLlmFromConfigDisk(before.file);
+        return json(res, 200, { ok: true, provider: providerId, models, count: models.length, hotReloaded });
+      }
+
+      // —— 探测端点可用模型清单（POST /api/llm/probe-models，反 SSRF + 同源密钥隔离 + Gemini Header 鉴权）——
+      if (p === '/api/llm/probe-models' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const protocol = String((body && body.protocol) || 'openai').trim().toLowerCase();
+        if (protocol !== 'openai' && protocol !== 'anthropic' && protocol !== 'gemini') {
+          return json(res, 400, { ok: false, error: '协议只能是 openai / anthropic / gemini' });
+        }
+        const probeCheck = await validateProbeBaseUrl(body && body.baseUrl, { selfPort: Number(actualPort) || Number(config && config.port) || 0 });
+        if (!probeCheck.ok) {
+          return json(res, 400, { ok: false, error: probeCheck.error });
+        }
+
+        // ★ 绝不回退到全局 config.llm.apiKey！仅当显式指定 provider 且目标 origin 与该供应商已配置 baseUrl 的 origin 严格一致时才注入其已存密钥
+        let apiKey = String((body && body.apiKey) || '').trim();
+        if (!apiKey) {
+          const provId = String((body && body.provider) || '').trim();
+          if (provId && isValidProviderId(provId)) {
+            let savedSpec = null;
+            if (llm && llm.providers && typeof llm.providers.get === 'function' && llm.providers.has(provId)) {
+              savedSpec = llm.providers.get(provId);
+            } else if (config && config.llm && config.llm.providers && typeof config.llm.providers === 'object'
+              && Object.prototype.hasOwnProperty.call(config.llm.providers, provId)) {
+              savedSpec = config.llm.providers[provId];
+            } else if (config && config.llm && String(config.llm.provider || '').trim() === provId) {
+              savedSpec = {
+                baseUrl: config.llm.baseUrl || (resolveProviderPreset(provId) && resolveProviderPreset(provId).baseUrl) || '',
+                apiKey: config.llm.apiKey || '',
+              };
+            }
+            if (savedSpec && typeof savedSpec === 'object' && typeof savedSpec.apiKey === 'string' && savedSpec.apiKey.trim()) {
+              const savedBaseRaw = String(savedSpec.baseUrl || (resolveProviderPreset(provId) && resolveProviderPreset(provId).baseUrl) || '').trim();
+              if (savedBaseRaw) {
+                try {
+                  const savedOrigin = new URL(savedBaseRaw).origin;
+                  if (savedOrigin === probeCheck.origin) {
+                    apiKey = savedSpec.apiKey.trim();
+                  }
+                } catch { /* 无法确认 origin 严格一致 → 不注入任何密钥 */ }
+              }
+            }
+          }
+        }
+
+        const redactProbeErr = (rawErr) => {
+          let s = safeErrorText(rawErr);
+          if (apiKey && apiKey.length >= 4) s = s.split(apiKey).join('***');
+          return s;
+        };
+
+        const headers = { Accept: 'application/json' };
+        let targetUrl = '';
+        if (protocol === 'anthropic') {
+          targetUrl = probeCheck.cleanBaseUrl.endsWith('/v1')
+            ? (probeCheck.cleanBaseUrl + '/models')
+            : (probeCheck.cleanBaseUrl + '/v1/models');
+          if (apiKey) {
+            headers['x-api-key'] = apiKey;
+            headers['anthropic-version'] = '2023-06-01';
+          }
+        } else if (protocol === 'gemini') {
+          // ★ Gemini 密钥一律走 x-goog-api-key 请求头，绝不拼进 ?key= 查询串
+          targetUrl = probeCheck.cleanBaseUrl.endsWith('/v1beta')
+            ? (probeCheck.cleanBaseUrl + '/models')
+            : (probeCheck.cleanBaseUrl + '/v1beta/models');
+          if (apiKey) {
+            headers['x-goog-api-key'] = apiKey;
+          }
+        } else {
+          targetUrl = probeCheck.cleanBaseUrl + '/models';
+          if (apiKey) {
+            headers['Authorization'] = 'Bearer ' + apiKey;
+          }
+        }
+
+        const epUrl = new URL(targetUrl);
+        epUrl.username = '';
+        epUrl.password = '';
+        epUrl.search = '';
+        epUrl.hash = '';
+        const safeEndpoint = epUrl.toString();
+
+        let resp;
+        try {
+          resp = await fetch(targetUrl, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: AbortSignal.timeout(12000),
+          });
+        } catch (e) {
+          return json(res, 200, {
+            ok: false,
+            error: '连不上：' + redactProbeErr(e),
+            endpoint: safeEndpoint,
+            hint: '检查 Base URL 是否可达（已禁止自动重定向与受限地址探测）',
+          });
+        }
+        const readRespBounded = async (response, maxBytes = 2 * 1024 * 1024) => {
+          if (!response || !response.body || typeof response.body.getReader !== 'function') {
+            const txt = await response.text();
+            if (Buffer.byteLength(txt, 'utf8') > maxBytes) throw new Error('PROBE_BODY_TOO_LARGE');
+            return txt;
+          }
+          const reader = response.body.getReader();
+          const chunks = [];
+          let total = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                total += value.byteLength;
+                if (total > maxBytes) {
+                  try { await reader.cancel(); } catch {}
+                  throw new Error('PROBE_BODY_TOO_LARGE');
+                }
+                chunks.push(Buffer.from(value));
+              }
+            }
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          return Buffer.concat(chunks).toString('utf8');
+        };
+        if (!resp.ok) {
+          const t = await readRespBounded(resp, 256 * 1024).catch((e) =>
+            e && e.message === 'PROBE_BODY_TOO_LARGE' ? '[error body truncated >256KB]' : ''
+          );
+          return json(res, 200, {
+            ok: false,
+            error: '端点返回 HTTP ' + resp.status,
+            detail: redactProbeErr(t),
+            endpoint: safeEndpoint,
+            hint: resp.status === 401 || resp.status === 403
+              ? '鉴权没过 —— Key 可能不对，或这个端点不认这种鉴权头'
+              : (resp.status === 404 ? '这个地址下没有 models 端点' : ''),
+          });
+        }
+        let payload;
+        try {
+          const rawJson = await readRespBounded(resp, 2 * 1024 * 1024);
+          payload = JSON.parse(rawJson);
+        } catch (e) {
+          const msg = e && e.message === 'PROBE_BODY_TOO_LARGE'
+            ? '响应体超过 2MB 安全上限'
+            : '返回的不是 JSON';
+          return json(res, 200, { ok: false, error: msg, endpoint: safeEndpoint });
+        }
+
+        const rawList = Array.isArray(payload && payload.data)
+          ? payload.data
+          : (Array.isArray(payload && payload.models) ? payload.models : (Array.isArray(payload) ? payload : []));
+        const ids = [];
+        const seenIds = new Set();
+        for (const m of rawList) {
+          const rawId = typeof m === 'string'
+            ? m
+            : String((m && (m.id || m.name || m.model)) || '').trim();
+          if (!rawId) continue;
+          const clean = rawId.replace(/^models\//, '').trim();
+          if (clean && clean.length <= MAX_MODEL_ID_LEN && !seenIds.has(clean)) {
+            seenIds.add(clean);
+            ids.push(clean);
+            if (ids.length >= 500) break;
+          }
+        }
+        ids.sort();
+        return json(res, 200, { ok: true, models: ids, count: ids.length, endpoint: safeEndpoint });
+      }
+
+      // —— 自定义供应商：增 / 改 / 删（POST /api/llm/custom-providers，DPAPI 存密 + 原子写盘 + 热重载）——
+      if (p === '/api/llm/custom-providers' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const action = String((body && body.action) || 'save').trim().toLowerCase();
+        if (action !== 'save' && action !== 'remove') {
+          return json(res, 400, { ok: false, error: 'action 仅支持 save 或 remove' });
+        }
+
+        const before = readConfigFile();
+        if (before.error) return json(res, 500, { ok: false, error: before.error });
+        const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
+        next.llm = (next.llm && typeof next.llm === 'object' && !Array.isArray(next.llm)) ? next.llm : {};
+        const prevDict = (next.llm.providers && typeof next.llm.providers === 'object' && !Array.isArray(next.llm.providers))
+          ? next.llm.providers
+          : {};
+        const dict = { ...prevDict };
+
+        if (action === 'remove') {
+          const rid = String((body && body.id) || '').trim();
+          if (!isValidProviderId(rid)) {
+            return json(res, 400, { ok: false, error: 'id 格式不合法' });
+          }
+          if (resolveProviderPreset(rid)) {
+            return json(res, 400, { ok: false, error: '不能删除内置供应商：' + rid });
+          }
+          if (!Object.prototype.hasOwnProperty.call(dict, rid)) {
+            return json(res, 404, { ok: false, error: '没有这个自定义供应商' });
+          }
+          const existing = dict[rid];
+          if (existing && typeof existing.apiKeyRef === 'string' && existing.apiKeyRef.startsWith('dpapi:')) {
+            const slot = existing.apiKeyRef.slice(6).trim();
+            const hasStore = typeof secretStoreRunner === 'function' || fs.existsSync(secretStorePath(appRoot()));
+            if (slot && hasStore) {
+              await execSecretStore(['delete', '--provider', slot]).catch(() => null);
+            }
+          }
+          delete dict[rid];
+        } else {
+          const spec = (body && body.spec && typeof body.spec === 'object' && !Array.isArray(body.spec)) ? body.spec : {};
+          const id = String(spec.id || '').trim();
+          if (!isValidProviderId(id)) {
+            return json(res, 400, { ok: false, error: 'id 必须以小写字母或数字开头，仅含小写字母/数字/_/-，1~48 位，且禁用保留键名' });
+          }
+          if (resolveProviderPreset(id)) {
+            return json(res, 400, { ok: false, error: '不能占用内置供应商 id：' + id });
+          }
+          const name = String(spec.name || '').trim();
+          if (!name || name.length > 80) {
+            return json(res, 400, { ok: false, error: '名字不能为空且不超过 80 字符' });
+          }
+          const protocol = String(spec.protocol || 'openai').trim().toLowerCase();
+          if (protocol !== 'openai' && protocol !== 'anthropic' && protocol !== 'gemini') {
+            return json(res, 400, { ok: false, error: '协议只能是 openai / anthropic / gemini' });
+          }
+          const urlCheck = validateCustomProviderBaseUrl(spec.baseUrl);
+          if (!urlCheck.ok) {
+            return json(res, 400, { ok: false, error: urlCheck.error });
+          }
+          const modelId = String(spec.model || '').trim();
+          if (modelId.length > MAX_MODEL_ID_LEN || /[\r\n\0]/.test(modelId)) {
+            return json(res, 400, { ok: false, error: '默认模型名格式不合法' });
+          }
+          let modelsArr = [];
+          if (spec.models !== undefined) {
+            const parsedModels = normalizeProviderModels(spec.models);
+            if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
+            modelsArr = parsedModels.models;
+          }
+
+          const prev = Object.prototype.hasOwnProperty.call(dict, id) && dict[id] && typeof dict[id] === 'object'
+            ? dict[id]
+            : null;
+          const keyVal = String(spec.apiKey || '').trim();
+          if (keyVal && (/\s/.test(keyVal) || keyVal.length > 512)) {
+            return json(res, 400, { ok: false, error: 'API Key 不能包含空白字符且不超过 512 字符' });
+          }
+
+          let keyFields = {};
+          if (keyVal) {
+            const hasSecretStore = typeof secretStoreRunner === 'function' || fs.existsSync(secretStorePath(appRoot()));
+            if (hasSecretStore) {
+              const dpapiSlot = normalizeDpapiProviderId(id);
+              if (!dpapiSlot) {
+                return json(res, 400, { ok: false, error: '无法为该供应商推导合法 DPAPI 槽位名' });
+              }
+              const st = await execSecretStore(['set', '--provider', dpapiSlot], keyVal);
+              if (!st || !st.ok) {
+                return json(res, 400, { ok: false, error: '写不进 DPAPI：' + safeErrorText(st && st.error) });
+              }
+              keyFields = { apiKey: '', apiKeyRef: 'dpapi:' + dpapiSlot };
+            } else {
+              keyFields = { apiKey: keyVal, apiKeyRef: '' };
+            }
+          } else if (prev) {
+            if (prev.apiKeyRef) {
+              keyFields = { apiKey: '', apiKeyRef: prev.apiKeyRef };
+            } else if (prev.apiKey) {
+              keyFields = { apiKey: prev.apiKey };
+            }
+          }
+
+          dict[id] = {
+            provider: id,
+            providerName: name,
+            protocol,
+            baseUrl: urlCheck.cleanBaseUrl,
+            ...(modelId ? { model: modelId } : {}),
+            ...(modelsArr.length ? { models: modelsArr } : {}),
+            ...keyFields,
+            enabled: true,
+            custom: true,
+            createdAt: (prev && Number(prev.createdAt)) || Date.now(),
+          };
+        }
+
+        next.llm.providers = dict;
+        try {
+          await writeFileAtomic(before.file, JSON.stringify(next, null, 2) + '\n');
+        } catch (e) {
+          return json(res, 500, { ok: false, error: '写入失败：' + safeErrorText(e) });
+        }
+        const hotReloaded = await reloadLlmFromConfigDisk(before.file);
+        return json(res, 200, {
+          ok: true,
+          action,
+          providers: Object.keys(dict),
+          hotReloaded,
+          restartRequired: !hotReloaded,
+          restartNote: hotReloaded
+            ? '自定义供应商已原子落盘并原地热生效（无需重启）'
+            : '自定义供应商已落盘，重启后生效',
+        });
+      }
+
+      // —— 会话归档 / 恢复 / 彻底删除（仅本机 + 鉴权 + 活跃回合 409 防护 + 缓存失效）——
+      {
+        const mArchive = p.match(/^\/api\/sessions\/([^/]+)\/archive$/);
+        if (mArchive && req.method === 'POST') {
+          if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          let id = '';
+          try { id = decodeURIComponent(mArchive[1]); } catch { return json(res, 400, { ok: false, error: '非法会话 ID 编码' }); }
+          if (!/^[\w-]+$/.test(id)) return json(res, 400, { ok: false, error: '非法会话 ID' });
+          if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(id)) {
+            return json(res, 409, { ok: false, busy: true, error: '该会话有正在运行的回合，无法归档（请先停止回合）' });
+          }
+          try {
+            const ok = typeof store.archive === 'function' ? store.archive(id) : false;
+            if (!ok) return json(res, 404, { ok: false, error: '会话不存在或归档失败' });
+            invalidateSessionListCache();
+            return json(res, 200, { ok: true, archived: id });
+          } catch (e) {
+            const code = e && e.code;
+            const status = code === 'ARCHIVE_EXISTS' ? 409 : ((code === 'INVALID_SESSION_ID' || code === 'PATH_TRAVERSAL' || code === 'SYMLINK_FORBIDDEN') ? 400 : 500);
+            return json(res, status, { ok: false, code: code || 'ARCHIVE_FAILED', error: String((e && e.message) || e) });
+          }
+        }
+
+        const mRestore = p.match(/^\/api\/sessions\/([^/]+)\/restore$/);
+        if (mRestore && req.method === 'POST') {
+          if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          let id = '';
+          try { id = decodeURIComponent(mRestore[1]); } catch { return json(res, 400, { ok: false, error: '非法会话 ID 编码' }); }
+          if (!/^[\w-]+$/.test(id)) return json(res, 400, { ok: false, error: '非法会话 ID' });
+          try {
+            const ok = typeof store.restore === 'function' ? store.restore(id) : false;
+            if (!ok) return json(res, 404, { ok: false, error: '归档里没有这个会话' });
+            invalidateSessionListCache();
+            return json(res, 200, { ok: true, restored: id });
+          } catch (e) {
+            const code = e && e.code;
+            const status = code === 'SESSION_EXISTS' ? 409 : ((code === 'INVALID_SESSION_ID' || code === 'PATH_TRAVERSAL' || code === 'SYMLINK_FORBIDDEN') ? 400 : 500);
+            return json(res, status, { ok: false, code: code || 'RESTORE_FAILED', error: String((e && e.message) || e) });
+          }
+        }
+
+        const mDelete = p.match(/^\/api\/sessions\/([^/]+)$/);
+        if (mDelete && req.method === 'DELETE') {
+          if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          let id = '';
+          try { id = decodeURIComponent(mDelete[1]); } catch { return json(res, 400, { ok: false, error: '非法会话 ID 编码' }); }
+          if (!/^[\w-]+$/.test(id)) return json(res, 400, { ok: false, error: '非法会话 ID' });
+          if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(id)) {
+            return json(res, 409, { ok: false, busy: true, error: '该会话有正在运行的回合，无法删除（请先停止回合）' });
+          }
+          try {
+            let where = 'live';
+            let ok = typeof store.remove === 'function' ? store.remove(id) : false;
+            if (!ok && typeof store.removeArchived === 'function') {
+              ok = store.removeArchived(id);
+              if (ok) where = 'archive';
+            }
+            if (!ok) return json(res, 404, { ok: false, error: '会话不存在或删除失败' });
+            invalidateSessionListCache();
+            return json(res, 200, { ok: true, deleted: id, from: where });
+          } catch (e) {
+            const code = e && e.code;
+            const status = (code === 'INVALID_SESSION_ID' || code === 'PATH_TRAVERSAL' || code === 'SYMLINK_FORBIDDEN') ? 400 : 500;
+            return json(res, status, { ok: false, code: code || 'DELETE_FAILED', error: String((e && e.message) || e) });
+          }
+        }
       }
 
       // —— 读会话帧（支持 ?tail=200 高速尾读，优先走 Rust 内核或轻量尾读，不把 347MB 整文件载入 V8 堆） ——
@@ -2927,12 +3659,22 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     }
 
     if (p === '/api/turn' && req.method === 'POST') {
-        const body = await readBody(req);
+        const body = await readBody(req, 16 * 1024 * 1024);
         const sessionId = String((body && body.sessionId) || '').trim();
         const continueTurn = Boolean(body && body.continueTurn === true);
         const text = String((body && body.text) || '').trim();
-        if (!sessionId || (!continueTurn && !text)) {
-          return json(res, 400, { error: '缺 sessionId 或 text' });
+        const parsedImgs = parseImages(body && body.images);
+        if (!parsedImgs.ok) {
+          return json(res, 400, { ok: false, error: parsedImgs.error });
+        }
+        const images = parsedImgs.images;
+        const turnImages = images.map((im) => ({
+          type: 'image',
+          mediaType: im.mediaType,
+          data: im.data,
+        }));
+        if (!sessionId || (!continueTurn && !text && images.length === 0)) {
+          return json(res, 400, { error: '缺 sessionId 或 text/images' });
         }
 
         const rawMaxSteps = body ? body.maxSteps : undefined;
@@ -2958,8 +3700,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        if (text) {
-          store.append(sessionId, FRAME.USER, continueTurn ? { text, continueTurn: true } : { text });
+        if (text || images.length) {
+          const framePayload = { text };
+          if (images.length) framePayload.images = images;
+          if (continueTurn) framePayload.continueTurn = true;
+          store.append(sessionId, FRAME.USER, framePayload);
         } else if (continueTurn) {
           store.append(sessionId, FRAME.USER, {
             text: '请继续执行上一步未完成的任务，沿当前进度无缝推进。',
@@ -3003,6 +3748,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               ...(reqProvider ? { provider: reqProvider } : {}),
               ...(reqModel ? { model: reqModel } : {}),
               ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+              ...(turnImages.length ? { turnOpts: { latestImages: turnImages } } : {}),
               onEvent: (e) => send(e),
             });
           } catch (e) {
@@ -3024,6 +3770,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               ...(reqProvider ? { provider: reqProvider } : {}),
               ...(reqModel ? { model: reqModel } : {}),
               ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+              ...(turnImages.length ? { latestImages: turnImages } : {}),
               signal: fallbackAc.signal,
             });
           } catch (e) {
@@ -3070,7 +3817,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
       return json(res, 404, { error: '没有这个路由: ' + p });
     } catch (e) {
-      if (!res.headersSent) json(res, 500, { error: String((e && e.message) || e) });
+      const code = (e && Number.isInteger(e.statusCode) && e.statusCode >= 400 && e.statusCode < 600) ? e.statusCode : 500;
+      if (!res.headersSent) json(res, code, { ok: false, error: String((e && e.message) || e) });
       else try { res.end(); } catch { /* ignore */ }
     }
   });

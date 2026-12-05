@@ -215,7 +215,7 @@ const CMD_SHELL_META_RE = /[&|<>%!^;\r\n`$()]/;
 
 async function resolveWindowsCmdShim(bin) {
   const b = String(bin || '').trim();
-  if (!b || CMD_SHELL_META_RE.test(b)) return null;
+  if (!b || CMD_SHELL_META_RE.test(b) || b.includes('"')) return null;
   const exts = ['.cmd', '.bat'];
   const hasPathSep = b.includes('\\') || b.includes('/');
   const candidates = [];
@@ -249,7 +249,12 @@ async function resolveWindowsCmdShim(bin) {
 function quoteCmdSafeArg(arg) {
   const s = String(arg ?? '');
   if (CMD_SHELL_META_RE.test(s) || s.includes('"')) return null;
-  return /\s/.test(s) ? '"' + s + '"' : s;
+  if (/\s/.test(s)) {
+    // Reject trailing backslash inside quoted argument to prevent escaping the closing quote on Windows
+    if (s.endsWith('\\')) return null;
+    return '"' + s + '"';
+  }
+  return s;
 }
 
 export async function runVerifyCommand(cwd, command, timeoutMs = 60000) {
@@ -278,13 +283,15 @@ export async function runVerifyCommand(cwd, command, timeoutMs = 60000) {
     });
   } catch (e) {
     const code = e && e.code;
-    const canFallback = process.platform === 'win32' && !Number.isInteger(code) && (code === 'ENOENT' || code === 'EACCES');
+    const canFallback = process.platform === 'win32'
+      && !Number.isInteger(code)
+      && (code === 'ENOENT' || code === 'EACCES' || code === 'EINVAL');
     if (canFallback) {
       // 安全降级：严禁把原始命令串交给 cmd /c 解释 shell 元字符；
-      // 仅当目标确实解析为真实 .cmd/.bat 且全部参数无元字符/引号时才允许受控调用。
+      // 仅当目标确实解析为真实 .cmd/.bat 且全部参数无元字符/引号/尾反斜杠转义风险时才允许受控调用。
       const shimPath = await resolveWindowsCmdShim(bin);
       const safeArgs = [];
-      let safe = Boolean(shimPath) && !CMD_SHELL_META_RE.test(shimPath);
+      let safe = Boolean(shimPath) && !CMD_SHELL_META_RE.test(shimPath) && !shimPath.includes('"') && !shimPath.endsWith('\\');
       if (safe) {
         for (const a of args) {
           const q = quoteCmdSafeArg(a);

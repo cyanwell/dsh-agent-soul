@@ -2040,6 +2040,9 @@ pub struct SessionFrame {
     pub message: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
+    /// 该帧附带的用户图片（base64 内嵌视图）
+    #[serde(default)]
+    pub images: Vec<ImageView>,
     #[serde(default)]
     pub steer: Option<bool>,
     #[serde(default)]
@@ -2718,6 +2721,12 @@ pub struct LlmProviderInfo {
     pub base_url: String,
     #[serde(default)]
     pub default_model: String,
+    /// 是否用户自定义供应商（内置预设为 false）
+    #[serde(default)]
+    pub custom: bool,
+    /// 自定义供应商创建时间（毫秒，内置预设为 0）
+    #[serde(default)]
+    pub created_at: i64,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -2730,6 +2739,14 @@ pub struct LlmProviderInfo {
     pub api_key_source: Option<String>,
     #[serde(default)]
     pub preset: bool,
+}
+
+#[allow(dead_code)]
+impl LlmProviderInfo {
+    /// 依据服务端返回的 `custom` / `preset` 标志判定是否为自定义供应商，避免前端硬编码内置 ID 表。
+    pub fn is_custom_provider(&self) -> bool {
+        self.custom || !self.preset
+    }
 }
 
 #[allow(dead_code)]
@@ -4718,6 +4735,20 @@ pub struct TurnRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<String>,
+    /// 随消息一并发送的图片（base64 内嵌，空数组时不序列化以兼容历史请求体）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageView>,
+}
+
+/// 一张对话图片：媒体类型 + 纯 base64 数据（不含 data: 前缀）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageView {
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub data: String,
 }
 
 #[allow(dead_code)]
@@ -4736,6 +4767,7 @@ impl TurnRequest {
             provider: None,
             model: None,
             reasoning_effort: None,
+            images: Vec::new(),
         }
     }
 

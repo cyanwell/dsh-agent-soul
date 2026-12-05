@@ -24,9 +24,45 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { acquireEchoWindowLock, releaseEchoWindowLock } from './echo-window-vectorize-lock.mjs';
 import { acquireMetaWriteLock, releaseMetaWriteLock } from '../db/meta-lock.mjs';
+import {
+  beginIngestReceipt,
+  completeIngestReceipt,
+  recoverPendingIngestReceipts,
+} from '../db/ingest.mjs';
+
+const SQLITE_HEADER_PREFIX = 'SQLite format 3\0';
+
+function isValidSqliteFile(filePath) {
+  if (!filePath) return false;
+  let fd = null;
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size < 16) return false;
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const n = fs.readSync(fd, buf, 0, 16, 0);
+    return n === 16 && buf.toString('utf8') === SQLITE_HEADER_PREFIX;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/** Reconcile any crashed/pending WAL ingest receipts recorded for ECHO live sync. */
+export async function recoverEchoLiveReceipts(dbPath, opts = {}) {
+  if (!isValidSqliteFile(dbPath)) {
+    return { ok: true, skipped: 'db-not-ready', pendingFound: 0, recovered: [], reconciled: [], failed: [] };
+  }
+  return await recoverPendingIngestReceipts(dbPath, opts);
+}
 
 /** 回执文件：状态台 / 排障都读它。★ 只写这一个文件，不碰别的。 */
 export function receiptFileOf(dataDir) {
@@ -76,6 +112,10 @@ export function createEchoLive(o) {
   let stopped = false;
   let activeMetaLock = null;
   const lockWaitMs = Number.isFinite(Number(opts.lockWaitMs)) ? Math.max(0, Number(opts.lockWaitMs)) : 3000;
+  const enableWalReceipts = opts.enableWalReceipts !== false;
+  const walLeaseTimeoutMs = Number.isFinite(Number(opts.walLeaseTimeoutMs))
+    ? Math.max(50, Math.floor(Number(opts.walLeaseTimeoutMs)))
+    : 2000;
   const stats = {
     rounds: 0, imported: 0, unchanged: 0, failed: 0, lockSkipped: 0,
     lastCode: null, lastAt: null, lastMs: null, lastError: null,
@@ -83,6 +123,7 @@ export function createEchoLive(o) {
     vectorRuns: 0, vectorFailures: 0, lastVector: null,
     windowRuns: 0, windowFailures: 0, lastWindow: null,
     readyNotifiedAt: null,
+    walPendingRecovered: 0, lastWalBatchId: null, lastWalRecovery: null, lastWalReceiptError: null,
   };
   const releaseActiveMetaLock = () => {
     if (activeMetaLock) {
@@ -90,6 +131,54 @@ export function createEchoLive(o) {
       activeMetaLock = null;
     }
   };
+
+  async function recoverPendingReceipts(recoveryOpts = {}) {
+    if (!enableWalReceipts || !isValidSqliteFile(dbPath)) {
+      return { ok: true, skipped: 'db-not-ready', pendingFound: 0, recovered: [], reconciled: [], failed: [] };
+    }
+    try {
+      const res = await recoverPendingIngestReceipts(dbPath, {
+        leaseOpts: { waitMs: walLeaseTimeoutMs, busyTimeoutMs: Math.min(1000, walLeaseTimeoutMs) },
+        ...recoveryOpts,
+      });
+      const handled = (res.recovered ? res.recovered.length : 0) + (res.reconciled ? res.reconciled.length : 0);
+      if (handled > 0) stats.walPendingRecovered += handled;
+      stats.lastWalRecovery = {
+        at: new Date().toISOString(),
+        ok: res.ok,
+        pendingFound: res.pendingFound,
+        recovered: res.recovered ? res.recovered.length : 0,
+        reconciled: res.reconciled ? res.reconciled.length : 0,
+        failed: res.failed ? res.failed.length : 0,
+      };
+      if (res.pendingFound > 0) {
+        log('[echo-live] WAL pending receipts reconciled: found=' + res.pendingFound + ' recovered=' + (res.recovered?.length || 0) + ' markedFailed=' + (res.reconciled?.length || 0));
+      }
+      return res;
+    } catch (e) {
+      const msg = String((e && e.message) || e).slice(0, 200);
+      stats.lastWalReceiptError = msg;
+      log('[echo-live] WAL receipt recovery failed: ' + msg);
+      return { ok: false, error: msg, pendingFound: 0, recovered: [], reconciled: [], failed: [] };
+    }
+  }
+
+  async function finalizeWalReceipt(batchId, ok, summary = {}) {
+    if (!batchId || !enableWalReceipts || !isValidSqliteFile(dbPath)) return null;
+    try {
+      return await completeIngestReceipt(dbPath, batchId, {
+        state: ok ? 'done' : 'failed',
+        error: ok ? null : (summary.error || summary.code || 'sync-failed'),
+        meta: summary,
+        leaseOpts: { waitMs: walLeaseTimeoutMs, busyTimeoutMs: Math.min(1000, walLeaseTimeoutMs) },
+      });
+    } catch (e) {
+      const msg = String((e && e.message) || e).slice(0, 200);
+      stats.lastWalReceiptError = msg;
+      log('[echo-live] WAL receipt finalize failed (' + batchId + '): ' + msg);
+      return null;
+    }
+  }
 
   /**
    * 补向量：把这一轮新进的词写成 BGE 向量。
@@ -285,6 +374,27 @@ export function createEchoLive(o) {
     }
     activeMetaLock = metaLock;
 
+    // Two-phase WAL receipt Phase 1: reconcile any prior crashed pending batch and record 'pending' before spawning writer.
+    let walBatchId = null;
+    if (enableWalReceipts && isValidSqliteFile(dbPath)) {
+      await recoverPendingReceipts();
+      const candidateBatchId = 'echo-live-' + Date.now() + '-' + crypto.randomBytes(4).toString('hex');
+      try {
+        await beginIngestReceipt(dbPath, {
+          batchId: candidateBatchId,
+          sourceKey: 'echo-live:' + (path.basename(sourceRoot || 'default') || 'default'),
+          meta: { why: why || 'timer', pid: process.pid, round: stats.rounds + 1 },
+          leaseOpts: { waitMs: walLeaseTimeoutMs, busyTimeoutMs: Math.min(1000, walLeaseTimeoutMs) },
+        });
+        walBatchId = candidateBatchId;
+        stats.lastWalBatchId = walBatchId;
+      } catch (e) {
+        const msg = String((e && e.message) || e).slice(0, 200);
+        stats.lastWalReceiptError = msg;
+        log('[echo-live] WAL receipt begin failed (continuing sync): ' + msg);
+      }
+    }
+
     stats.rounds += 1;
     try { setPhase('echo-live'); } catch { /* ignore */ }
     const t0 = Date.now();
@@ -296,7 +406,7 @@ export function createEchoLive(o) {
       const finish = (r) => {
         if (settled) return;
         settled = true;
-        running = false;
+        // Keep running = true until vectorize/windowize, runV4Sync(), AND finalizeWalReceipt() complete.
         // 回执文件读完即删（失败路径也删，避免 tmp 里堆一堆半截文件）。
         try { fs.rmSync(receiptPath, { force: true }); } catch { /* ignore */ }
         child = null;
@@ -336,9 +446,64 @@ export function createEchoLive(o) {
         writeReceipt(rec);
         if (!rec.ok) log('[echo-live] ' + (rec.code || 'FAILED') + '（' + (rec.stage || '?') + '，' + ms + 'ms）：' + String(rec.error || '').slice(0, 200));
         else if (rec.code === 'IMPORTED') log('[echo-live] 第 ' + rec.generation + ' 代 · ' + rec.words + ' 词 · 读 ' + rec.bytesRead + 'B · ' + ms + 'ms');
+
+        const finalizeAndResolve = (walOk, walSummary, finalPayload, shouldGraphSync, writeExtraReceipt) => {
+          finalizeWalReceipt(walBatchId, walOk, walSummary)
+            .catch(() => null)
+            .finally(() => {
+              releaseActiveMetaLock();
+              running = false;
+              if (shouldGraphSync && graphPath && syncGraphOn) scheduleGraphSync();
+              if (writeExtraReceipt) {
+                try {
+                  const cur = lastReceipt() || {};
+                  cur.vector = stats.lastVector;
+                  cur.window = stats.lastWindow;
+                  writeReceipt(cur);
+                } catch { /* ignore */ }
+              }
+              resolve(finalPayload);
+            });
+        };
+
         // ★ 2026-11-20：同步成功且确实进了新词才补向量；全程在同一个 meta.sqlite 写锁保护下完成再释放。
         if (rec.ok && rec.code === 'IMPORTED' && vectorizeScriptPath) {
-          running = true; // 向量阶段仍算「在跑」：单飞判据必须覆盖整轮
+          const finishAll = () => {
+            runV4Sync().then((v4Res) => {
+              if (v4Res) {
+                stats.lastV4 = v4Res;
+                try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
+                if (v4Res.ok && v4Res.code === 'IMPORTED') {
+                  log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
+                }
+              }
+              finalizeAndResolve(
+                rec.ok,
+                {
+                  code: rec.code,
+                  generation: rec.generation,
+                  words: rec.words,
+                  ms: rec.ms,
+                  error: rec.error,
+                  v4Ok: v4Res ? v4Res.ok !== false : null,
+                },
+                Object.assign({}, rec, { walBatchId, vector: stats.lastVector, window: stats.lastWindow }),
+                Boolean((rec && rec.ok) || (v4Res && v4Res.ok)),
+                true,
+              );
+            }).catch((v4Err) => {
+              const errMsg = String((v4Err && v4Err.message) || v4Err || 'v4 sync rejected').slice(0, 200);
+              log('[echo-live] v4 同步异常：' + errMsg);
+              finalizeAndResolve(
+                false,
+                { code: 'V4_SYNC_ERROR', error: errMsg },
+                Object.assign({}, rec, { walBatchId, vector: stats.lastVector, window: stats.lastWindow }),
+                false,
+                true,
+              );
+            });
+          };
+
           vectorize().then((v) => {
             stats.vectorRuns += 1;
             if (!v.ok) stats.vectorFailures += 1;
@@ -353,26 +518,6 @@ export function createEchoLive(o) {
             if (!v.ok) log('[echo-live] 向量补跑失败（' + (v.code || '?') + '）：' + String(v.error || '').slice(0, 160));
             try { setPhase('running'); } catch { /* ignore */ }
             try { const cur = lastReceipt() || {}; cur.vector = stats.lastVector; writeReceipt(cur); } catch { /* ignore */ }
-            const finishAll = () => {
-              runV4Sync().then((v4Res) => {
-                if (v4Res) {
-                  stats.lastV4 = v4Res;
-                  try { const cur = lastReceipt() || {}; cur.v4 = v4Res; writeReceipt(cur); } catch {}
-                  if (v4Res.ok && v4Res.code === 'IMPORTED') {
-                    log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
-                  }
-                }
-                running = false;
-                releaseActiveMetaLock();
-                if (graphPath && syncGraphOn && ((rec && rec.ok) || (v4Res && v4Res.ok))) scheduleGraphSync();
-                try { const cur = lastReceipt() || {}; cur.vector = stats.lastVector; cur.window = stats.lastWindow; writeReceipt(cur); } catch { /* ignore */ }
-                resolve(Object.assign({}, rec, { vector: stats.lastVector, window: stats.lastWindow }));
-              }).catch(() => {
-                running = false;
-                releaseActiveMetaLock();
-                resolve(Object.assign({}, rec, { vector: stats.lastVector, window: stats.lastWindow }));
-              });
-            };
             if (!windowVectorizeScriptPath) { finishAll(); return; }
             windowize().then((w) => {
               stats.windowRuns += 1;
@@ -387,7 +532,29 @@ export function createEchoLive(o) {
               if (!w.ok) log('[echo-live] window vector failed (' + (w.code || '?') + '): ' + String(w.error || '').slice(0, 160));
               try { setPhase('running'); } catch { /* ignore */ }
               finishAll();
+            }).catch((wErr) => {
+              stats.windowRuns += 1;
+              stats.windowFailures += 1;
+              const errMsg = String((wErr && wErr.message) || wErr || 'windowize rejected').slice(0, 160);
+              stats.lastWindow = {
+                at: new Date().toISOString(), ok: false, code: 'WINDOW_EXCEPTION',
+                ms: null, windowsWritten: null, skipped: null, error: errMsg,
+              };
+              log('[echo-live] window vector exception: ' + errMsg);
+              try { setPhase('running'); } catch { /* ignore */ }
+              finishAll();
             });
+          }).catch((vErr) => {
+            stats.vectorRuns += 1;
+            stats.vectorFailures += 1;
+            const errMsg = String((vErr && vErr.message) || vErr || 'vectorize rejected').slice(0, 160);
+            stats.lastVector = {
+              at: new Date().toISOString(), ok: false, code: 'VECTOR_EXCEPTION',
+              ms: null, vectors: null, expected: null, complete: null, error: errMsg,
+            };
+            log('[echo-live] 向量补跑异常：' + errMsg);
+            try { setPhase('running'); } catch { /* ignore */ }
+            finishAll();
           });
           return;
         }
@@ -400,12 +567,30 @@ export function createEchoLive(o) {
               log('[echo-live] v4(agy) 第 ' + v4Res.generation + ' 代 · +' + (v4Res.tail?.words || 0) + ' 词 · ' + v4Res.ms + 'ms');
             }
           }
-          releaseActiveMetaLock();
-          if (graphPath && syncGraphOn && ((rec && rec.ok) || (v4Res && v4Res.ok))) scheduleGraphSync();
-          resolve(rec);
-        }).catch(() => {
-          releaseActiveMetaLock();
-          resolve(rec);
+          finalizeAndResolve(
+            rec.ok,
+            {
+              code: rec.code,
+              generation: rec.generation,
+              words: rec.words,
+              ms: rec.ms,
+              error: rec.error,
+              v4Ok: v4Res ? v4Res.ok !== false : null,
+            },
+            Object.assign({}, rec, { walBatchId }),
+            Boolean((rec && rec.ok) || (v4Res && v4Res.ok)),
+            false,
+          );
+        }).catch((v4Err) => {
+          const errMsg = String((v4Err && v4Err.message) || v4Err || 'v4 sync rejected').slice(0, 200);
+          log('[echo-live] v4 同步异常：' + errMsg);
+          finalizeAndResolve(
+            false,
+            { code: 'V4_SYNC_ERROR', error: errMsg },
+            Object.assign({}, rec, { walBatchId }),
+            false,
+            false,
+          );
         });
       };
 
@@ -488,5 +673,5 @@ export function createEchoLive(o) {
     };
   }
 
-  return { start, stop, runOnce, reevaluateReady, view, receiptFile };
+  return { start, stop, runOnce, reevaluateReady, view, receiptFile, recoverPendingReceipts };
 }
