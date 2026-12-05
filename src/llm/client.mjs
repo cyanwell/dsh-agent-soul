@@ -18,6 +18,14 @@ import {
   normalizeReasoningEffort,
 } from './providers.mjs';
 import { canonicalizeTools } from '../agent/context-manager.mjs';
+import {
+  attachRuntimeTail,
+  cutRuntimeTail,
+  resolveRuntimeTail,
+  markRuntimeTail,
+  readRuntimeTailMeta,
+} from '../agent/runtime-tail.mjs';
+import { tapLlmRequest } from '../powertools/telemetry.mjs';
 
 export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
   low: 2048,
@@ -122,6 +130,31 @@ function safeErrorText(e) {
 }
 
 /**
+ * 服务商报错正文 → 写进错误消息的摘录（≤500 字）。
+ * ★ 有的网关报错时会把请求原样回显：包尾（运行时附注）跟着进了错误消息，就会随 FRAME.ERROR 落盘、进统计。
+ *   这里把回显出来的包尾折叠掉（含 JSON 的 < 转义与 HTML 转义写法）。这不是切包尾 ——
+ *   请求进上下文仍只按 tailStart 一次切片；这里处理的是服务商回给我们的一段不可信文字。
+ */
+const TAIL_ECHO_RE = /(?:<|\\u003c|&lt;)runtime_tail(?:>|\\u003e|&gt;)[\s\S]*?(?:(?:<|\\u003c|&lt;)\/runtime_tail(?:>|\\u003e|&gt;)|$)/gi;
+function providerErrorExcerpt(t) {
+  return String(t == null ? '' : t).replace(TAIL_ECHO_RE, '〔回显的包尾已省略〕').slice(0, 500);
+}
+
+/** 发出前就注定失败、重试也不会变好的配置错误（与 Powertools 的 preflight 口径一致）。 */
+const PREFLIGHT_CONFIG_ERROR_RE = /^(?:LLM 未配置|未知协议)/;
+
+/** 可被 signal 提前叫醒的退避等待：中止后不再干等完整个退避间隔。 */
+function sleepUnlessAborted(ms, signal) {
+  if (!signal) return sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/**
  * 协议名归一化。不认识的写法抛错（不静默退回 openai）。
  */
 export function normalizeProtocol(p) {
@@ -207,6 +240,93 @@ export function toOpenAIMessages(messages) {
     });
   }
   return out;
+}
+
+/**
+ * 包尾（OpenAI / DeepSeek 形状）：把包尾接在已转换好的正文消息最后。
+ * ★ 正文最后一条是 user 时并进这一条（字符串内容追加在原文之后、多模态内容追加一个 text 块），
+ *   不产生连续两条 user（DeepSeek reasoner / 严格模板会拒）；其余情况（tool / assistant / system）
+ *   追加一条独立 user —— 工具结果之后的包尾就落在工具结果后面。原消息对象一律不改，只换成新对象。
+ * @returns {{ wireIndex:number, mode:'message'|'merged-text'|'merged-part', charOffset?:number, partIndex?:number }}
+ */
+function appendTailToOpenAIMessages(out, tailText) {
+  const last = out.length ? out[out.length - 1] : null;
+  if (last && last.role === 'user') {
+    if (Array.isArray(last.content)) {
+      out[out.length - 1] = { ...last, content: [...last.content, { type: 'text', text: tailText }] };
+      return { wireIndex: out.length - 1, mode: 'merged-part', partIndex: last.content.length };
+    }
+    const base = String(last.content == null ? '' : last.content);
+    const sep = base ? '\n\n' : '';
+    out[out.length - 1] = { ...last, content: base + sep + tailText };
+    return { wireIndex: out.length - 1, mode: 'merged-text', charOffset: base.length + sep.length };
+  }
+  out.push({ role: 'user', content: tailText });
+  return { wireIndex: out.length - 1, mode: 'message' };
+}
+
+/**
+ * 严格聊天模板的拒绝报文：少数本地模型（Mistral / Gemma 一类的 Jinja 模板、mistral-common 分词器）
+ * 要求工具结果之后只能是 assistant，见到「tool → user」就报错，例如
+ *   "After the optional system message, conversation roles must alternate user/assistant/..."
+ *   "Unexpected role 'user' after role 'tool'"
+ *   "Error rendering prompt with jinja template: ..."
+ * ★ 只认这类明确的「角色顺序 / 模板渲染」报错；别的 4xx/5xx 照旧走原来的处理。
+ */
+const STRICT_TEMPLATE_REJECT_RE = /roles must alternate|must alternate (?:between )?(?:user|roles)|after the optional system message|unexpected (?:message )?role|after role ['"]?tool|(?:jinja|chat[ _-]?template)[^\n]{0,80}(?:error|exception|fail|raise)|error rendering prompt/i;
+const STRICT_TEMPLATE_STATUSES = new Set([400, 422, 500]);
+
+function strictTemplateKey(prof) {
+  return String((prof && prof.baseUrl) || '') + '\n' + String((prof && prof.model) || '');
+}
+
+/**
+ * 严格模板兜底：把「工具结果之后单独一条 user」的包尾并进最后一条工具结果的文本末尾（不再多出一条 user）。
+ * ★ 只改线上报文：正文消息对象不动，元数据照旧记下包尾起点（mode = merged-tool / merged-tool-part）。
+ *   不适用（没有包尾、包尾不是单独一条、前一条不是 tool）时返回 null。
+ */
+function mergeTailIntoToolResult(body) {
+  const meta = readRuntimeTailMeta(body);
+  if (!meta || meta.protocol !== 'openai' || meta.mode !== 'message') return null;
+  const msgs = Array.isArray(body.messages) ? body.messages : [];
+  const ti = meta.wireIndex;
+  const tool = msgs[ti - 1];
+  const tailMsg = msgs[ti];
+  if (ti !== msgs.length - 1 || !tool || tool.role !== 'tool' || !tailMsg || typeof tailMsg.content !== 'string') return null;
+  let merged;
+  let placement;
+  if (Array.isArray(tool.content)) {
+    merged = { ...tool, content: [...tool.content, { type: 'text', text: tailMsg.content }] };
+    placement = { mode: 'merged-tool-part', partIndex: tool.content.length };
+  } else {
+    const base = String(tool.content == null ? '' : tool.content);
+    const sep = base ? '\n\n' : '';
+    merged = { ...tool, content: base + sep + tailMsg.content };
+    placement = { mode: 'merged-tool', charOffset: base.length + sep.length };
+  }
+  const next = { ...body, messages: [...msgs.slice(0, ti - 1), merged] };
+  markRuntimeTail(next, { ...meta, wireIndex: ti - 1, ...placement });
+  return next;
+}
+
+/**
+ * 包尾（Anthropic 形状）：包尾永远是最后一条消息的最后一个块；
+ * 断点 3 打在它之前最后一个非 thinking 块上 —— 也就是正文末尾，绝不落在包尾里。
+ */
+function markAnthropicBodyEndBreakpoint(msgs) {
+  for (let mi = msgs.length - 1; mi >= 0; mi--) {
+    const m = msgs[mi];
+    if (!m || !Array.isArray(m.content)) continue;
+    const start = mi === msgs.length - 1 ? m.content.length - 2 : m.content.length - 1;
+    for (let bi = start; bi >= 0; bi--) {
+      const blk = m.content[bi];
+      if (blk && typeof blk === 'object' && blk.type !== 'thinking' && blk.type !== 'redacted_thinking') {
+        m.content[bi] = { ...blk, cache_control: { type: 'ephemeral' } };
+        return { wireIndex: mi, blockIndex: bi };
+      }
+    }
+  }
+  return null;
 }
 
 /** 一次 SSE 读取：把 "event: x / data: {...}" 拆成 { event, data }。 */
@@ -341,8 +461,10 @@ export function toGeminiRequest(messages, tools, opts = {}) {
     if (last && last.role === role) { last.parts = last.parts.concat(parts); return; }
     contents.push({ role, parts });
   };
+  // ★ 包尾：作为最后一条 user 接在正文后（与前一个 user 回合合并成最后一个 part），systemInstruction 只含正文
+  const composed = attachRuntimeTail(messages || [], opts.runtimeTail);
 
-  for (const m of (messages || [])) {
+  for (const m of composed.messages) {
     if (!m) continue;
     if (m.role === 'system') {
       const s = Array.isArray(m.content)
@@ -431,6 +553,18 @@ export function toGeminiRequest(messages, tools, opts = {}) {
     });
   }
   if (decls.length) req.tools = [{ functionDeclarations: decls }];
+  if (composed.tail) {
+    const lastContent = contents[contents.length - 1];
+    markRuntimeTail(req, {
+      protocol: 'gemini',
+      tailStart: composed.tailStart,
+      wireIndex: contents.length - 1,
+      partIndex: lastContent ? lastContent.parts.length - 1 : 0,
+      mode: lastContent && lastContent.parts.length > 1 ? 'merged-part' : 'message',
+      chars: composed.tail.chars,
+      sections: composed.tail.sections.map((s) => s.id),
+    });
+  }
   return req;
 }
 
@@ -534,6 +668,9 @@ export class LlmClient {
     };
   }
 
+  /** 拒收「工具结果 → user」的严格模板端点（地址 + 模型）；记住后包尾直接并进工具结果，不再先吃一次 400。 */
+  #strictTailTemplates = new Set();
+
   /** 解析单次调用最终生效的供应商档案（支持传 provider / model / protocol / baseUrl / apiKey / reasoningEffort 覆盖）。 */
   resolveProfile(callOpts) {
     const c = callOpts && typeof callOpts === 'object' ? callOpts : null;
@@ -607,6 +744,8 @@ export class LlmClient {
       promptCacheKey: resolvedCacheKey,
       authStyle: resolvedAuthStyle,
       signal: c.signal || null,
+      // ★ 包尾（agent/runtime-tail.mjs）：只随单次调用走，由各协议的报文组装接在正文最后
+      runtimeTail: resolveRuntimeTail(c.runtimeTail),
     };
   }
 
@@ -732,7 +871,14 @@ export class LlmClient {
     };
   }
 
-  #recordUsage(protocol, raw) {
+  /**
+   * 记一次调用的用量。
+   * ★ acc = 本次 chat() 自己的用量账本（{ seq, usage }）：同一个客户端上并发调用时，
+   *   各调用的流式分片（Anthropic 的 message_start / message_delta 分两次到）只合并进自己的账本，
+   *   不再按「全局最新 callSeq」记 —— 否则 A 的用量会记到后开始的 B 头上，chat() 返回值与遥测一起串号。
+   *   this.stat.usage 仍是「最近一次记到的用量」（stats() 展示用），usageSeq 记的是它所属调用的序号。
+   */
+  #recordUsage(protocol, raw, acc = null) {
     if (!raw || typeof raw !== 'object') return;
     const pick = (...vals) => { for (const v of vals) if (Number.isFinite(v)) return v; return null; };
     const prompt = pick(raw.prompt_tokens, raw.input_tokens, raw.promptTokenCount);
@@ -752,8 +898,10 @@ export class LlmClient {
     const total = pick(raw.total_tokens, raw.totalTokenCount);
     if (prompt == null && completion == null && total == null && cacheRead == null && cacheWrite == null) return;
 
-    const seq = this.stat.callSeq;
-    const prev = (this.stat.usage && this.stat.usageSeq === seq) ? this.stat.usage : null;
+    const seq = acc ? acc.seq : this.stat.callSeq;
+    const prev = acc
+      ? acc.usage
+      : ((this.stat.usage && this.stat.usageSeq === seq) ? this.stat.usage : null);
     const rawInput = prompt != null ? prompt : (prev ? prev._rawInputTokens : null);
     const outTok = completion != null ? completion : (prev ? prev.outputTokens : null);
     const readTok = cacheRead != null ? cacheRead : (prev ? prev.cacheReadTokens : 0);
@@ -781,7 +929,7 @@ export class LlmClient {
       ? total
       : ((effectiveInput != null && outTok != null) ? effectiveInput + outTok : (prev ? prev.totalTokens : null));
 
-    this.stat.usage = {
+    const rec = {
       protocol,
       _rawInputTokens: rawInput,
       inputTokens: effectiveInput,
@@ -795,6 +943,8 @@ export class LlmClient {
       totalTokens: totalTok,
       at: new Date().toISOString(),
     };
+    if (acc) acc.usage = rec;
+    this.stat.usage = rec;
     this.stat.usageSeq = seq;
   }
 
@@ -847,6 +997,11 @@ export class LlmClient {
     this.stat.callSeq++;
     this.stat.calls++;
     this.stat.lastCallAt = new Date(t0).toISOString();
+    // ★ 本次调用自己的用量账本：并发调用各记各的（见 #recordUsage）
+    const usageAcc = { seq: this.stat.callSeq, usage: null };
+    // ★ Powertools 请求遥测：只观察时间 / 用量 / 结果，不碰提示词与回复；记账出错不影响调用
+    const tap = tapLlmRequest(this, callOpts, onDelta);
+    onDelta = tap.onDelta;
     try {
       const prof = this.resolveProfile(callOpts);
       if (!prof.baseUrl || !prof.apiKey) {
@@ -855,31 +1010,34 @@ export class LlmClient {
         else throw new Error('LLM 未配置：缺 baseUrl 或 apiKey（provider=' + prof.id + '）');
       }
       let r;
-      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof);
-      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof);
-      else r = await this.#chatOpenAI(messages, tools, onDelta, prof);
+      if (prof.protocol === 'anthropic') r = await this.#chatAnthropic(messages, tools, onDelta, prof, usageAcc);
+      else if (prof.protocol === 'gemini') r = await this.#chatGemini(messages, tools, onDelta, prof, usageAcc);
+      else r = await this.#chatOpenAI(messages, tools, onDelta, prof, usageAcc);
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastOkAt = new Date().toISOString();
-      const usage = (this.stat.usage && this.stat.usageSeq === this.stat.callSeq)
+      const u = usageAcc.usage;
+      const usage = u
         ? {
-            protocol: this.stat.usage.protocol,
-            inputTokens: this.stat.usage.inputTokens,
-            outputTokens: this.stat.usage.outputTokens,
-            promptTokens: this.stat.usage.promptTokens,
-            completionTokens: this.stat.usage.completionTokens,
-            cacheReadTokens: this.stat.usage.cacheReadTokens,
-            cacheWriteTokens: this.stat.usage.cacheWriteTokens,
-            cacheMissTokens: this.stat.usage.cacheMissTokens,
-            cacheHitRatio: this.stat.usage.cacheHitRatio,
-            totalTokens: this.stat.usage.totalTokens,
+            protocol: u.protocol,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+            promptTokens: u.promptTokens,
+            completionTokens: u.completionTokens,
+            cacheReadTokens: u.cacheReadTokens,
+            cacheWriteTokens: u.cacheWriteTokens,
+            cacheMissTokens: u.cacheMissTokens,
+            cacheHitRatio: u.cacheHitRatio,
+            totalTokens: u.totalTokens,
           }
         : null;
+      tap.ok(usage);
       return { ...r, usage };
     } catch (e) {
       this.stat.failures++;
       this.stat.lastLatencyMs = Date.now() - t0;
       this.stat.lastError = safeErrorText(e);
       this.stat.lastErrorAt = new Date().toISOString();
+      tap.fail(e);
       throw e;
     }
   }
@@ -887,13 +1045,26 @@ export class LlmClient {
   /** 构造 OpenAI / DeepSeek 请求体（含规范化 tools[]、stream_options、思考强度与可选 prompt_cache_key）。 */
   buildOpenAIBody(messages, tools, profOverride) {
     const prof = profOverride || this.resolveProfile();
+    // ★ 包尾：请求 = 正文 + 包尾，按记下的包尾起点一次切开 —— 正文原样转换，包尾单独接在最后
+    const req = attachRuntimeTail(messages, prof.runtimeTail);
+    const wireMessages = toOpenAIMessages(cutRuntimeTail(req.messages, req.tailStart));
+    const tailPlacement = req.tail ? appendTailToOpenAIMessages(wireMessages, req.tail.text) : null;
     const body = {
       model: prof.model,
-      messages: toOpenAIMessages(messages),
+      messages: wireMessages,
       stream: this.stream,
       max_tokens: prof.maxTokens,
       temperature: prof.temperature,
     };
+    if (tailPlacement) {
+      markRuntimeTail(body, {
+        protocol: 'openai',
+        tailStart: req.tailStart,
+        ...tailPlacement,
+        chars: req.tail.chars,
+        sections: req.tail.sections.map((s) => s.id),
+      });
+    }
     if (this.stream) {
       body.stream_options = { include_usage: true };
     }
@@ -925,10 +1096,14 @@ export class LlmClient {
       body.tools = canonTools;
       body.tool_choice = 'auto';
     }
+    // ★ 这个端点之前明确拒收过「工具结果 → user」：包尾直接并进最后一条工具结果（见 #chatOpenAI 的严格模板兜底）
+    if (tailPlacement && this.#strictTailTemplates.has(strictTemplateKey(prof))) {
+      return mergeTailIntoToolResult(body) || body;
+    }
     return body;
   }
 
-  async #chatOpenAI(messages, tools, onDelta, prof) {
+  async #chatOpenAI(messages, tools, onDelta, prof, usageAcc = null) {
     let body = this.buildOpenAIBody(messages, tools, prof);
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
@@ -940,6 +1115,26 @@ export class LlmClient {
     });
 
     let resp = await fetch(url, fetchOpts(body));
+
+    // ★ 严格聊天模板兜底（包尾改造的配套）：包尾在工具结果之后单独成一条 user，少数本地模型的模板会拒收。
+    //   只在服务商明确报「角色顺序 / 模板渲染」错时，把包尾并进最后一条工具结果重发一次；成功了按「地址 + 模型」记住，
+    //   之后的请求直接并（不再每步先吃一次 400）。不是这类错误就把报错原样交给下面的降级逻辑。
+    if (!resp.ok && STRICT_TEMPLATE_STATUSES.has(resp.status)) {
+      const merged = mergeTailIntoToolResult(body);
+      if (merged) {
+        const errText = await resp.text().catch(() => '');
+        if (STRICT_TEMPLATE_REJECT_RE.test(errText)) {
+          body = merged;
+          resp = await fetch(url, fetchOpts(body));
+          if (resp.ok) {
+            if (this.#strictTailTemplates.size >= 64) this.#strictTailTemplates.clear();
+            this.#strictTailTemplates.add(strictTemplateKey(prof));
+          }
+        } else {
+          resp = new Response(errText, { status: resp.status, statusText: resp.statusText, headers: resp.headers });
+        }
+      }
+    }
 
     // ★ 兼容中转站优雅降级：若上游不支持 stream_options / thinking / prompt_cache_key 报 400，
     //   精确剥离不支持的扩展字段后自动重试一次，绝不让用户对话直接报错失败。
@@ -971,18 +1166,18 @@ export class LlmClient {
         body = retryBody;
         resp = await fetch(url, fetchOpts(body));
       } else {
-        throw new Error('LLM HTTP 400: ' + errText.slice(0, 500));
+        throw new Error('LLM HTTP 400: ' + providerErrorExcerpt(errText));
       }
     }
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
-      throw new Error('LLM HTTP ' + resp.status + ': ' + t.slice(0, 500));
+      throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(t));
     }
 
     if (!this.stream) {
       const j = await resp.json();
-      if (j && j.usage) this.#recordUsage('openai', j.usage);
+      if (j && j.usage) this.#recordUsage('openai', j.usage, usageAcc);
       const msg = j && j.choices && j.choices[0] && j.choices[0].message ? j.choices[0].message : {};
       const text = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
@@ -1020,7 +1215,7 @@ export class LlmClient {
 
         let json;
         try { json = JSON.parse(data); } catch { continue; }
-        if (json.usage) this.#recordUsage('openai', json.usage);
+        if (json.usage) this.#recordUsage('openai', json.usage, usageAcc);
         const ch = json.choices && json.choices[0];
         if (!ch) continue;
         const d = ch.delta || {};
@@ -1058,7 +1253,8 @@ export class LlmClient {
    * 构造 Anthropic 请求体（含三处原生 cache_control: { type: 'ephemeral' } 断点 + 5 档思考强度预算）。
    *   断点 1：system block 数组尾部；
    *   断点 2：规范化 tools[] 最后一个工具定义；
-   *   断点 3：倒数第二条稳定历史消息（非最后一条）的最后一个非 thinking block。
+   *   断点 3：有包尾时打在正文末尾（包尾块之前最后一个非 thinking block，绝不落在包尾里）；
+   *          没有包尾时沿用旧口径：倒数第二条稳定历史消息（非最后一条）的最后一个非 thinking block。
    */
   body(messages, tools, profOverride) {
     const prof = profOverride || {
@@ -1069,14 +1265,20 @@ export class LlmClient {
       promptCache: this.promptCache,
     };
     const enableCache = prof.promptCache !== false && this.promptCache !== false;
-    const { system, messages: rawMsgs } = toAnthropicMessages(messages);
+    // ★ 包尾作为最后一条 user 接在正文后：toAnthropicMessages 会把它并进前一条 user（工具结果之后的文本块）
+    //   或单独成一条 user，角色交替始终合法，且包尾永远是最后一条消息的最后一个块。
+    const req = attachRuntimeTail(messages, prof.runtimeTail);
+    const { system, messages: rawMsgs } = toAnthropicMessages(req.messages);
 
-    // 拷贝消息并给倒数第二条稳定历史消息打 ephemeral 断点
+    // 拷贝消息并打 ephemeral 断点 3
     const msgs = rawMsgs.map((m) => ({
       role: m.role,
       content: Array.isArray(m.content) ? m.content.map((blk) => (blk && typeof blk === 'object' ? { ...blk } : blk)) : m.content,
     }));
-    if (enableCache && msgs.length >= 2) {
+    let bodyEndBreakpoint = null;
+    if (enableCache && req.tail) {
+      bodyEndBreakpoint = markAnthropicBodyEndBreakpoint(msgs);
+    } else if (enableCache && msgs.length >= 2) {
       const targetMsg = msgs[msgs.length - 2];
       if (targetMsg && Array.isArray(targetMsg.content) && targetMsg.content.length > 0) {
         for (let i = targetMsg.content.length - 1; i >= 0; i--) {
@@ -1122,10 +1324,24 @@ export class LlmClient {
       b.tools = ts;
       b.tool_choice = { type: 'auto' };
     }
+    if (req.tail && msgs.length) {
+      const lastMsg = msgs[msgs.length - 1];
+      const lastLen = Array.isArray(lastMsg.content) ? lastMsg.content.length : 1;
+      markRuntimeTail(b, {
+        protocol: 'anthropic',
+        tailStart: req.tailStart,
+        wireIndex: msgs.length - 1,
+        blockIndex: lastLen - 1,
+        mode: lastLen > 1 ? 'merged-block' : 'message',
+        bodyEndBreakpoint,
+        chars: req.tail.chars,
+        sections: req.tail.sections.map((s) => s.id),
+      });
+    }
     return b;
   }
 
-  async #chatAnthropic(messages, tools, onDelta, prof) {
+  async #chatAnthropic(messages, tools, onDelta, prof, usageAcc = null) {
     let body = this.body(messages, tools, prof);
     const url = this.endpoint(prof);
     const headers = this.headers(prof);
@@ -1143,18 +1359,18 @@ export class LlmClient {
         body = this.body(messages, tools, { ...prof, promptCache: false });
         resp = await send(body);
       } else {
-        throw new Error('LLM HTTP 400: ' + errText.slice(0, 500));
+        throw new Error('LLM HTTP 400: ' + providerErrorExcerpt(errText));
       }
     }
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
-      throw new Error('LLM HTTP ' + resp.status + ': ' + t.slice(0, 500));
+      throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(t));
     }
 
     if (!this.stream) {
       const j = await resp.json();
-      this.#recordUsage('anthropic', j && j.usage);
+      this.#recordUsage('anthropic', j && j.usage, usageAcc);
       return fromAnthropicMessage(j, onDelta);
     }
 
@@ -1171,14 +1387,14 @@ export class LlmClient {
 
       if (t === 'error') {
         const msg = (j.error && j.error.message) || data;
-        throw new Error('LLM 流错误：' + String(msg).slice(0, 300));
+        throw new Error('LLM 流错误：' + providerErrorExcerpt(msg).slice(0, 300));
       }
       if (t === 'message_start') {
-        this.#recordUsage('anthropic', (j.message && j.message.usage) || j.usage);
+        this.#recordUsage('anthropic', (j.message && j.message.usage) || j.usage, usageAcc);
         continue;
       }
       if (t === 'message_delta') {
-        this.#recordUsage('anthropic', j.usage);
+        this.#recordUsage('anthropic', j.usage, usageAcc);
         continue;
       }
       if (t === 'content_block_start') {
@@ -1250,11 +1466,12 @@ export class LlmClient {
     return { text, reasoning, toolCalls };
   }
 
-  async #chatGemini(messages, tools, onDelta, prof) {
+  async #chatGemini(messages, tools, onDelta, prof, usageAcc = null) {
     const body = toGeminiRequest(messages, tools, {
       maxTokens: prof.maxTokens,
       temperature: prof.temperature,
       reasoningEffort: prof.reasoningEffort,
+      runtimeTail: prof.runtimeTail,
     });
     const resp = await fetch(this.endpoint(prof), {
       method: 'POST',
@@ -1265,7 +1482,7 @@ export class LlmClient {
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
-      throw new Error('LLM HTTP ' + resp.status + ': ' + t.slice(0, 500));
+      throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(t));
     }
 
     let text = '';
@@ -1297,7 +1514,7 @@ export class LlmClient {
 
     if (!this.stream) {
       const j = await resp.json();
-      if (j && j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata);
+      if (j && j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata, usageAcc);
       consumeCandidate(j && j.candidates && j.candidates[0]);
       return { text, reasoning, toolCalls };
     }
@@ -1307,24 +1524,36 @@ export class LlmClient {
       if (!data || data === '[DONE]') continue;
       let j;
       try { j = JSON.parse(data); } catch { continue; }
-      if (j.error) throw new Error('LLM 流错误：' + String(j.error.message || JSON.stringify(j.error)).slice(0, 300));
-      if (j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata);
+      if (j.error) throw new Error('LLM 流错误：' + providerErrorExcerpt(j.error.message || JSON.stringify(j.error)).slice(0, 300));
+      if (j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata, usageAcc);
       if (Array.isArray(j.candidates) && j.candidates[0]) consumeCandidate(j.candidates[0]);
     }
     return { text, reasoning, toolCalls };
   }
 
-  /** 带退避的重试包装（换气掐断不重试）。 */
+  /**
+   * 带退避的重试包装。这几种直接停、不退避重试：
+   *   · 换气掐断（HuanqiBreak）；
+   *   · 信号已中止 —— 再试也是 fetch 立刻拒绝，只会多等几轮退避、多记几条遥测；
+   *   · LLM 未配置 / 未知协议 —— 配置不会在几百毫秒的退避里自己变好；
+   *   · 4xx（429 除外）。
+   * ★ 最后一次失败后不再白等一轮退避；退避等待中被中止也立刻醒来。
+   */
   async chatRetry(messages, tools, onDelta, tries = 3, callOpts) {
+    const signal = callOpts && typeof callOpts === 'object' && callOpts.signal ? callOpts.signal : null;
     let lastErr;
     for (let i = 0; i < tries; i++) {
       try { return await this.chat(messages, tools, onDelta, callOpts); }
       catch (e) {
         lastErr = e;
         if (e && e.__huanqiBreak) break;
+        if ((signal && signal.aborted) || (e && e.name === 'AbortError')) break;
         const msg = String(e && e.message);
+        if (PREFLIGHT_CONFIG_ERROR_RE.test(msg)) break;
         if (/HTTP 4\d\d/.test(msg) && !/HTTP 429/.test(msg)) break;
-        await sleep(400 * Math.pow(2, i));
+        if (i + 1 >= tries) break;
+        await sleepUnlessAborted(400 * Math.pow(2, i), signal);
+        if (signal && signal.aborted) break;
       }
     }
     throw lastErr;

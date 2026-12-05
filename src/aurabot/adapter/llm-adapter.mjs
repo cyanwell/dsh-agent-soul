@@ -5,6 +5,9 @@
 //   · 若对应 provider 没独立配 key 且未指定单独协议，则退回 v4 当前激活的 provider，保证后台任务不断链；
 //   · 若传入了独立 provider 但缺少 key，也由 LlmClient 如实报错或按配置降级。
 
+// ★ 2026-12：Powertools 请求遥测按来源归类 —— Aurabot 的直连调用记为 source=chat
+import { withRequestContext } from '../../powertools/telemetry.mjs';
+
 export function createAurabotLlm(local) {
   if (!local || typeof local.chat !== 'function') return null;
 
@@ -33,7 +36,7 @@ export function createAurabotLlm(local) {
       if (Number.isFinite(p.temperature)) callOpts.temperature = p.temperature;
       if (p.reasoningEffort) callOpts.reasoningEffort = String(p.reasoningEffort);
       try {
-        const r = await local.chat(messages, undefined, undefined, Object.keys(callOpts).length ? callOpts : undefined);
+        const r = await withRequestContext({ source: 'chat' }, () => local.chat(messages, undefined, undefined, Object.keys(callOpts).length ? callOpts : undefined));
         if (r && r.reasoning) yield { type: 'reasoning-delta', text: String(r.reasoning) };
         const text = String((r && (r.text || '')) || '');
         if (text) yield { type: 'text-delta', text };

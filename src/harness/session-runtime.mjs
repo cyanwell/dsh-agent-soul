@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import { FRAME } from '../session/frame.mjs';
 import { normalizeReasoningEffort, REASONING_EFFORT_LEVELS } from '../llm/providers.mjs';
+import { withTurnNotify } from '../notify/hooks.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -466,7 +467,7 @@ export function createHarnessRuntime({
     const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState);
     const baseSystemContext = opts ? opts.systemContext : null;
 
-    const dynamicSystemContext = async () => {
+    const dynamicSystemContext = async (info) => {
       if (!turnState.stepFromEvent) {
         turnState.step = Math.max(turnState.step + 1, 1);
         turnState.steps = turnState.step;
@@ -479,6 +480,10 @@ export function createHarnessRuntime({
       } else if (typeof baseSystemContext === 'string' && baseSystemContext.trim()) {
         parts.push(baseSystemContext.trim());
       }
+
+      // ★ 包尾改造：真 AgentLoop 自己在每步开头消费纠偏（落盘原文 + 包尾提示），会传 steersConsumedByLoop；
+      //   这时绝不能在这里抢先排空队列 —— 否则纠偏会被塞进系统上下文（打穿前缀、只出现一步）。
+      if (info && info.steersConsumedByLoop === true) return parts.join('\n\n');
 
       // 兼容仅调用 systemContext() 的旧 mockLoop；真 AgentLoop 已在每步前通过 consumeSteers 排空队列
       const drained = consumeSteersFromTurn(turnState);
@@ -643,6 +648,28 @@ export function createHarnessRuntime({
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (onAbortListener) {
         try { abortController.signal.removeEventListener('abort', onAbortListener); } catch { /* ignore */ }
+      }
+      // ★ 回合收尾时队列里还剩的纠偏（循环没来得及消费：步数用完、守卫熔断、出错，或不消费纠偏的旧式循环）
+      //   不能随回合状态一起静默丢掉：挂回待办队列，下一回合第 1 步照常落盘。
+      //   用户主动中止的回合保持原样不转（中止就是不要这一轮了）。
+      if (turnState.steerQueue.length && !abortController.signal.aborted) {
+        const left = turnState.steerQueue.splice(0);
+        let q = pendingSteers.get(sid);
+        if (!q) {
+          q = [];
+          pendingSteers.set(sid, q);
+        }
+        q.unshift(...left);
+        for (const item of left) {
+          safeAppendFrame(store, sid, FRAME.EVENT, {
+            kind: 'harness-steer-carried',
+            turnId,
+            steerId: item.id,
+            mode: 'queued',
+            at: new Date().toISOString(),
+          });
+        }
+        logger('[harness-runtime] 回合结束时还有 ' + left.length + ' 条纠偏未消费，已挂回待办队列 ' + sid.slice(0, 16));
       }
       if (activeTurns.get(sid) === turnState) {
         activeTurns.delete(sid);
@@ -943,6 +970,8 @@ export function createHarnessRuntime({
         cacheWriteTokens: usage ? (usage.cacheWriteTokens ?? 0) : 0,
         cacheMissTokens: usage ? (usage.cacheMissTokens ?? null) : null,
         cacheHitRatio: usage ? (usage.cacheHitRatio ?? 0) : null,
+        // 最近一次请求的包尾（只有大小与分段 id，不含内容）；prefix* 指纹只覆盖正文
+        runtimeTail: (tele && tele.runtimeTail) || null,
       },
       subtasks: tree,
       subtaskCounts,
@@ -1012,7 +1041,8 @@ export function createHarnessRuntime({
 
   return {
     activeTurns,
-    runTurn,
+    // ★ 提示音挂钩：对外的回合结束后通知一次（完成 / 停下待处理）；内部子任务直接调未包装的 runTurn，不响
+    runTurn: withTurnNotify(runTurn),
     steer,
     consumeSteers,
     abort,

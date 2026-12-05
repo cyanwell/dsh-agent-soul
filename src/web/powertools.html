@@ -1,0 +1,1292 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" class="onyx">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Powertools · AgentSoul</title>
+  <script>
+    /* 与 shell.js 同一个主题开关（as-theme）；嵌入模式（概览侧栏弹出的浮窗）去掉舞台外框 */
+    (function () {
+      try { if (localStorage.getItem('as-theme') === 'paper') document.documentElement.setAttribute('data-theme', 'paper'); } catch (e) {}
+      try { if (new URLSearchParams(location.search).get('embed') === '1') document.documentElement.classList.add('pt-embed'); } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/onyx.css" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+    [hidden] { display: none !important; }
+
+    /* —— 舞台：完整页居中放一个 940px 浮窗；嵌入模式铺满 —— */
+    .pt-stage {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 12px;
+    }
+    .pt-qp-shell {
+      width: min(940px, calc(100vw - 24px));
+      height: clamp(420px, 86vh, 820px);
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .pt-embed body { background: transparent; }
+    .pt-embed .pt-stage { padding: 0; min-height: 100vh; }
+    .pt-embed .pt-qp-shell { width: 100vw; height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
+
+    .pt-qp {
+      container-type: inline-size;
+      container-name: agy-qp;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      font-size: 13px;
+    }
+
+    /* —— 顶栏：品牌 + 胶囊滑块 Tabs + 动作 —— */
+    .pt-qp-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--pt-head-bg);
+      flex: none;
+    }
+    .pt-qp-brand { display: inline-flex; align-items: center; gap: 7px; flex: none; color: inherit; text-decoration: none; }
+    .pt-qp-title { font-size: 14px; font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; }
+    .pt-qp-tabs {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 9999px;
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--secondary) 48%, var(--card));
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+      --pt-tab-active-bg: var(--card);
+      --pt-tab-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+    }
+    .pt-qp-tabs::-webkit-scrollbar { display: none; }
+    .pt-qp-tabs[data-tab-indicator]::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto auto 0;
+      pointer-events: none;
+      width: var(--pt-tab-w, 0px);
+      height: var(--pt-tab-h, 0px);
+      transform: translate(var(--pt-tab-x, 0px), var(--pt-tab-y, 0px));
+      border-radius: 9999px;
+      background: var(--pt-tab-active-bg);
+      box-shadow: var(--pt-tab-active-shadow);
+    }
+    .pt-qp-tabs[data-tab-moving]::before {
+      transition: transform var(--motion-enter) var(--ease-out), width var(--motion-enter) var(--ease-out), height var(--motion-enter) var(--ease-out);
+    }
+    .pt-qp-tab {
+      position: relative;
+      z-index: 1;
+      border: 0;
+      background: transparent;
+      color: var(--muted-foreground);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      padding: 6px 11px;
+      border-radius: 9999px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color var(--motion-fast) ease;
+    }
+    .pt-qp-tab:hover, .pt-qp-tab[aria-current="page"] { color: var(--foreground); }
+    .pt-qp-tab:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+    .pt-qp-tabs:not([data-tab-indicator]) .pt-qp-tab[aria-current="page"] { background: var(--pt-tab-active-bg); box-shadow: var(--pt-tab-active-shadow); }
+    .pt-qp-actions { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+    .pt-icon-btn {
+      width: 28px;
+      height: 28px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--muted-foreground);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background var(--motion-fast) ease, color var(--motion-fast) ease;
+    }
+    .pt-icon-btn:hover { background: color-mix(in srgb, var(--secondary) 75%, transparent); color: var(--foreground); }
+    .pt-icon-btn:focus-visible { outline: 1px solid var(--ring); }
+    @keyframes pt-spin { to { transform: rotate(360deg); } }
+    .is-spinning svg { animation: pt-spin 650ms linear infinite; }
+    .pt-only-embed { display: none !important; }
+    .pt-embed .pt-only-embed { display: inline-flex !important; }
+    .pt-embed .pt-only-page { display: none !important; }
+
+    /* —— 内容滚动区 —— */
+    .pt-qp-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 14px 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      background: var(--card);
+      scrollbar-gutter: stable;
+    }
+    .pt-stack { display: flex; flex-direction: column; gap: 14px; }
+    .pt-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .pt-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .pt-muted { color: var(--muted-foreground); font-size: 12px; font-weight: 400; line-height: 1.45; }
+
+    .pt-card { border: 1px solid var(--border); border-radius: 12px; background: var(--card); overflow: hidden; min-width: 0; }
+    .pt-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px 10px; flex-wrap: wrap; }
+    .pt-card-head h2 { margin: 0; font-size: 14px; font-weight: 500; line-height: 1.35; }
+
+    .pt-field, .pt-search {
+      min-height: 34px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--card);
+      padding: 0 10px;
+      font-size: 13px;
+      line-height: 1.35;
+      color: var(--foreground);
+      font-family: inherit;
+    }
+    select.pt-field {
+      cursor: pointer;
+      outline: none;
+      padding-right: 26px;
+      appearance: none;
+      background-image: linear-gradient(45deg, transparent 50%, var(--muted-foreground) 50%), linear-gradient(135deg, var(--muted-foreground) 50%, transparent 50%);
+      background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
+      transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
+      max-width: 220px;
+    }
+    select.pt-field:hover { background-color: var(--secondary); border-color: color-mix(in srgb, var(--foreground) 20%, var(--border)); }
+    select.pt-field:focus-visible { border-color: var(--primary); }
+    select.pt-field option { background: var(--card); color: var(--foreground); }
+    .pt-search { display: flex; align-items: center; gap: 8px; min-width: min(176px, 100%); flex: 1; color: var(--muted-foreground); transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease; }
+    .pt-search:focus-within { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 16%, transparent); }
+    .pt-search input { min-width: 0; width: 100%; background: transparent; border: 0; outline: none; color: var(--foreground); font: inherit; }
+
+    /* —— 空状态 / 提示条 —— */
+    .pt-empty {
+      display: flex;
+      gap: 12px;
+      align-items: flex-start;
+      padding: 14px 16px;
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      background: color-mix(in srgb, var(--secondary) 16%, var(--card));
+    }
+    .pt-empty-icon { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; flex: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, var(--card)); }
+    .pt-empty h3 { margin: 0 0 3px; font-size: 13px; font-weight: 600; }
+    .pt-empty p { margin: 0; }
+    .pt-empty .pt-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+    .pt-inline-empty { padding: 4px 16px 16px; }
+    .pt-error-note { color: var(--pt-error-text); }
+    .pt-empty[data-tone="error"] { border-color: color-mix(in srgb, var(--error) 35%, var(--border)); }
+    .pt-empty[data-tone="error"] .pt-empty-icon { color: var(--pt-error-text); background: color-mix(in srgb, var(--error) 12%, var(--card)); }
+
+    /* —— KPI 卡 —— */
+    .pt-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .pt-card.pt-metric {
+      background: linear-gradient(155deg, color-mix(in srgb, var(--primary) 5%, var(--card)), var(--card) 70%);
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 168px;
+    }
+    .pt-metric-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .pt-metric-icon { width: 28px; height: 28px; display: grid; place-items: center; flex: none; color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, var(--card)); border-radius: 8px; }
+    .pt-value-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+    .pt-value { font-size: 26px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; color: var(--foreground-strong); }
+    .pt-value[data-unknown] { color: var(--muted-foreground); font-size: 20px; }
+    .pt-delta { font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .pt-metric-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+    .pt-status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .pt-status[data-state="success"] { color: var(--pt-success-text); }
+    .pt-status[data-state="error"] { color: var(--pt-error-text); }
+    .pt-status[data-state="aborted"] { color: var(--muted-foreground); }
+    .pt-status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
+    .pt-status[data-state="success"] .pt-status-dot { background: var(--success); }
+    .pt-status[data-state="error"] .pt-status-dot { background: var(--error); }
+    .pt-spark { width: 100%; height: 34px; display: block; color: var(--primary); margin-top: auto; overflow: visible; }
+
+    /* —— 迷你 Tabs（热力图指标） —— */
+    .pt-tabs { display: inline-flex; align-items: center; min-height: 30px; border: 1px solid var(--border); border-radius: 9999px; padding: 2px; gap: 2px; background: color-mix(in oklab, var(--secondary) 20%, transparent); }
+    .pt-tab { flex: none; display: inline-flex; align-items: center; justify-content: center; min-height: 24px; padding: 0 10px; border-radius: 9999px; border: 0; background: transparent; color: var(--secondary-foreground); font: inherit; font-size: 12px; cursor: pointer; transition: background var(--motion-fast) ease, color var(--motion-fast) ease; }
+    .pt-tab:hover:not([aria-current="page"]) { background: color-mix(in srgb, var(--foreground) 5%, transparent); }
+    .pt-tab[aria-current="page"] { background: var(--secondary); color: var(--foreground); font-weight: 500; }
+    .pt-tab:disabled { opacity: 0.4; cursor: not-allowed; }
+    .pt-tab:disabled:hover { background: transparent; }
+    .pt-heat-head-right { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pt-heat-legend { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; color: var(--muted-foreground); }
+    .pt-heat-legend i { width: 9px; height: 9px; border-radius: 2px; background: var(--secondary); display: inline-block; }
+
+    /* —— 371 格热力图 —— */
+    .pt-heat { padding: 0 16px 14px; display: flex; flex-direction: column; gap: 6px; overflow-x: auto; }
+    .pt-heat-grid { display: grid; gap: 4px; grid-template-rows: repeat(7, 1fr); grid-auto-flow: column; grid-auto-columns: minmax(7px, 1fr); min-width: 430px; aspect-ratio: 53 / 7; width: 100%; }
+    .pt-heat-cell { border-radius: 3px; min-width: 0; min-height: 7px; background: var(--secondary); transition: transform 100ms ease; }
+    .pt-heat-cell:hover { transform: scale(1.18); }
+    .pt-heat-axis { display: flex; align-items: center; justify-content: space-between; min-width: 430px; font-size: 10.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+    /* —— 32 桶健康轨 —— */
+    .pt-health { padding: 0 16px 16px; display: flex; flex-direction: column; gap: 10px; }
+    .pt-health-row { display: grid; grid-template-columns: 135px minmax(0, 1fr) 44px; align-items: center; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .pt-health-row > span:last-child { text-align: right; }
+    .pt-health-rail { display: grid; grid-template-columns: repeat(32, 1fr); gap: 3px; }
+    .pt-health-cell { height: 16px; border-radius: 3px; background: var(--secondary); }
+    .pt-health-cell[data-state="ok"] { background: var(--success); opacity: 0.75; }
+    /* 分档：错误占比 < 50% 是 mixed（warning 色，透明度同成功格），≥ 50% 才是 error */
+    .pt-health-cell[data-state="mixed"] { background: var(--warning); opacity: 0.75; }
+    .pt-health-cell[data-state="error"] { background: var(--error); opacity: 1; }
+    .pt-health-cell[data-state="recorded"] { background: var(--pt-recorded); opacity: 1; }
+    .pt-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* —— 分布环图 —— */
+    .pt-grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .pt-dist-card { padding: 2px 16px 16px; display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 16px; align-items: center; }
+    .pt-donut { position: relative; width: 128px; aspect-ratio: 1; }
+    .pt-donut svg { width: 100%; height: 100%; display: block; }
+    .pt-donut-track { stroke: color-mix(in srgb, var(--muted-foreground) 20%, transparent); }
+    .pt-donut-segment { stroke: color-mix(in oklab, var(--pt-chart) 82%, var(--card)); transition: stroke var(--motion-fast) ease-out; cursor: pointer; }
+    .pt-donut-segment:hover { stroke: var(--pt-chart); }
+    .pt-donut-total { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 2px; pointer-events: none; text-align: center; }
+    .pt-donut-total strong { font-size: 16px; font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+    .pt-dist-card-legend { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .pt-dist-card-row { display: grid; grid-template-columns: minmax(0, 1fr) max-content 42px; align-items: center; column-gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .pt-dist-card-row > span:not(:first-child) { text-align: right; white-space: nowrap; }
+    .pt-dist-card-share { font-size: 11px; color: var(--muted-foreground); }
+    .pt-distribution-model { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .pt-donut-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--pt-chart); flex: none; }
+    .pt-chart-0 { --pt-chart: var(--chart-1); }
+    .pt-chart-1 { --pt-chart: var(--chart-2); }
+    .pt-chart-2 { --pt-chart: var(--chart-3); }
+    .pt-chart-3 { --pt-chart: var(--chart-4); }
+    .pt-chart-4 { --pt-chart: var(--chart-5); }
+
+    /* —— 表格（请求事件 / 价格） —— */
+    .pt-table-wrap { overflow-x: auto; max-width: 100%; }
+    .pt-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; font-variant-numeric: tabular-nums; }
+    .pt-table thead tr { height: 36px; }
+    .pt-table th { font-size: 12px; color: var(--muted-foreground); font-weight: 400; white-space: nowrap; padding: 9px 11px; border-bottom: 1px solid var(--border); }
+    .pt-table td { padding: 9px 11px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    .pt-table tr:last-child td { border-bottom: 0; }
+    .pt-table .numeric { text-align: right; white-space: nowrap; }
+    .pt-requests { table-layout: fixed; min-width: 840px; }
+    .pt-requests tbody tr { height: 46px; transition: background var(--motion-fast) ease; }
+    .pt-requests tbody tr:hover { background: color-mix(in srgb, var(--secondary) 45%, transparent); }
+    .pt-date { white-space: nowrap; font-size: 12px; overflow: hidden; text-overflow: ellipsis; color: var(--muted-foreground); }
+    .pt-model-cell { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-all; }
+    .pt-mini-tag { display: inline-flex; align-items: center; height: 16px; padding: 0 5px; margin-left: 5px; border-radius: 4px; border: 1px solid var(--border); font-size: 10.5px; color: var(--muted-foreground); vertical-align: 1px; white-space: nowrap; }
+    .pt-mini-tag[data-kind="source"] { border-color: color-mix(in srgb, var(--primary) 40%, var(--border)); color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent); }
+    .pt-err-line { font-size: 11.5px; color: var(--pt-error-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }
+    .pt-err-line[data-muted] { color: var(--muted-foreground); }
+    .pt-speed { color: var(--foreground); }
+    .pt-cache-hit[data-tone="high"] { color: var(--pt-success-text); font-weight: 500; }
+    .pt-cache-hit[data-tone="low"] { color: var(--warning); }
+    .pt-cache-hit[data-tone="drop"] { color: var(--pt-error-text); font-weight: 600; }
+    .pt-cache-drop-row { background: color-mix(in srgb, var(--error) 8%, transparent); box-shadow: inset 3px 0 0 var(--error); }
+    .pt-cache-drop-row:hover { background: color-mix(in srgb, var(--error) 13%, transparent) !important; }
+    .pt-cache-drop-tag { display: inline-flex; align-items: center; padding: 0 5px; height: 15px; border-radius: 4px; font-size: 10px; font-weight: 600; line-height: 1; background: color-mix(in srgb, var(--error) 16%, transparent); color: var(--pt-error-text); margin-top: 2px; }
+    .pt-cost-val[data-high="true"] { color: var(--warning); font-weight: 600; }
+    .pt-pager { gap: 8px; }
+    .pt-pager-btns { display: inline-flex; align-items: center; gap: 8px; }
+    .pt-table-empty td { text-align: center; color: var(--muted-foreground); padding: 28px 12px; height: auto; }
+
+    /* —— 价格页 —— */
+    .pt-price-controls { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pt-price-mode { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 8px; border: 1px solid var(--border); background: color-mix(in srgb, var(--secondary) 45%, var(--card)); }
+    .pt-price-mode-btn { height: 24px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: var(--muted-foreground); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background var(--motion-fast) ease, color var(--motion-fast) ease; }
+    .pt-price-mode-btn:hover { color: var(--foreground); }
+    .pt-price-mode-btn[aria-pressed="true"] { background: var(--card); color: var(--foreground); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18); }
+    .pt-btn-sec, .pt-btn-pri { height: 30px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--border); background: var(--secondary); color: var(--foreground); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; transition: opacity var(--motion-fast) ease, background var(--motion-fast) ease; white-space: nowrap; }
+    .pt-btn-sec:hover { background: color-mix(in srgb, var(--secondary) 80%, var(--foreground) 10%); }
+    .pt-btn-pri { background: var(--primary); border-color: var(--primary); color: #fff; }
+    .pt-btn-pri:hover { background: color-mix(in srgb, var(--primary) 88%, #fff); }
+    .pt-btn-sec:disabled, .pt-btn-pri:disabled { opacity: 0.55; cursor: default; }
+    .pt-btn-sec:focus-visible, .pt-btn-pri:focus-visible, .pt-price-mode-btn:focus-visible, .pt-tab:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; }
+    .pt-price-model { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pt-efforts { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; align-items: center; }
+    .pt-effort { font-size: 11px; line-height: 16px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted-foreground); }
+    .pt-price-promo-tag { display: inline-flex; align-items: center; font-size: 10.5px; line-height: 16px; padding: 0 6px; border-radius: 4px; font-weight: 500; background: color-mix(in srgb, var(--warning) 14%, transparent); border: 1px solid color-mix(in srgb, var(--warning) 34%, transparent); color: var(--warning); }
+    .pt-group-row td { padding-top: 12px; padding-bottom: 6px; font-size: 11.5px; color: var(--muted-foreground); font-weight: 500; letter-spacing: 0.02em; background: color-mix(in srgb, var(--secondary) 18%, transparent); }
+    .pt-ext-link { color: var(--muted-foreground); display: inline-flex; align-items: center; justify-content: center; text-decoration: none; transition: color var(--motion-fast) ease; }
+    .pt-ext-link:hover { color: var(--foreground); }
+    .pt-pricing td { height: 46px; }
+    .pt-pricing .pt-in { width: 100%; height: 28px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--foreground); font: inherit; font-size: 12.5px; padding: 0 7px; font-variant-numeric: tabular-nums; }
+    .pt-pricing .pt-in.numeric { text-align: right; }
+    .pt-pricing .pt-in:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 16%, transparent); }
+    .pt-pricing .pt-in[aria-invalid="true"] { border-color: var(--error); box-shadow: 0 0 0 2px color-mix(in srgb, var(--error) 18%, transparent); }
+    .pt-pricing .pt-in-sub { margin-top: 5px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 5px; }
+    .pt-pricing .pt-in-sub .pt-in { height: 24px; font-size: 11.5px; }
+    .pt-row-del { color: var(--muted-foreground); }
+    .pt-row-del:hover { color: var(--pt-error-text); }
+    .pt-notes { display: flex; flex-direction: column; gap: 4px; }
+    .pt-seen { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--border)); background: color-mix(in srgb, var(--warning) 7%, transparent); }
+    .pt-edit-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .pt-edit-bar .pt-actions { display: inline-flex; gap: 8px; flex-wrap: wrap; }
+    .pt-status-msg[data-tone="error"] { color: var(--pt-error-text); }
+    .pt-status-msg[data-tone="ok"] { color: var(--pt-success-text); }
+
+    /* —— 浮动提示（热力图 / 健康轨 / sparkline 共用） —— */
+    .pt-tip {
+      position: fixed;
+      z-index: 50;
+      pointer-events: none;
+      max-width: 260px;
+      padding: 6px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: color-mix(in srgb, var(--card) 94%, var(--foreground) 6%);
+      color: var(--foreground);
+      font-size: 11.5px;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      opacity: 0;
+      transition: opacity 80ms ease;
+      white-space: pre-line;
+    }
+    .pt-tip[data-show] { opacity: 1; }
+
+    /* —— 容器查询（复刻 @container agy-qp） —— */
+    @container agy-qp (max-width: 620px) {
+      .pt-metrics, .pt-grid2 { grid-template-columns: 1fr; }
+      .pt-health-row { grid-template-columns: 108px minmax(0, 1fr) 38px; }
+      .pt-card.pt-metric { min-height: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .is-spinning svg { animation: none; }
+      .pt-heat-cell:hover { transform: none; }
+    }
+  </style>
+</head>
+<body>
+  <main class="pt-stage">
+    <section class="pt-qp-shell" aria-label="Powertools 仪表盘">
+      <div class="pt-qp">
+        <header class="pt-qp-head">
+          <a class="pt-qp-brand" href="/" title="返回星系">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line>
+              <line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line>
+              <line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line>
+              <line x1="2" y1="14" x2="6" y2="14"></line><line x1="10" y1="8" x2="14" y2="8"></line>
+              <line x1="18" y1="16" x2="22" y2="16"></line>
+            </svg>
+            <span class="pt-qp-title">Powertools</span>
+          </a>
+          <nav class="pt-qp-tabs" id="mainTabs" aria-label="仪表盘导航">
+            <button type="button" class="pt-qp-tab" data-tab="overview" aria-current="page">概览</button>
+            <button type="button" class="pt-qp-tab" data-tab="requests">请求事件</button>
+            <button type="button" class="pt-qp-tab" data-tab="pricing">价格</button>
+          </nav>
+          <div class="pt-qp-actions">
+            <button type="button" class="pt-icon-btn" id="refreshBtn" title="刷新数据" aria-label="刷新数据">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><polyline points="21 3 21 9 15 9"></polyline></svg>
+            </button>
+            <button type="button" class="pt-icon-btn pt-only-embed" id="popoutBtn" title="打开完整页" aria-label="打开完整页">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+            </button>
+            <button type="button" class="pt-icon-btn pt-only-embed" id="closeBtn" title="关闭（Esc）" aria-label="关闭">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>
+            </button>
+            <a class="pt-icon-btn pt-only-page" href="/" title="返回星系" aria-label="返回星系">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 7.5A9 6 28 1 0 4.6 16.5"></path><path d="M4.6 7.5A9 6 -28 1 1 19.4 16.5"></path></svg>
+            </a>
+          </div>
+        </header>
+
+        <div class="pt-qp-scroll" id="scrollPane">
+          <!-- ==================== 概览 ==================== -->
+          <div class="pt-stack" id="panel-overview">
+            <div class="pt-toolbar">
+              <select class="pt-field" id="rangeSel" aria-label="时间范围">
+                <option value="24h">最近 24 小时</option>
+                <option value="7d" selected>最近 7 天</option>
+                <option value="30d">最近 30 天</option>
+              </select>
+              <span class="pt-muted" id="rangeNote">正在读取…</span>
+            </div>
+            <div id="ovNotice"></div>
+            <div class="pt-metrics" id="kpiGrid"></div>
+            <section class="pt-card">
+              <div class="pt-card-head">
+                <h2>用量热力图</h2>
+                <div class="pt-heat-head-right">
+                  <span class="pt-heat-legend" aria-hidden="true">少<i></i><i style="background:var(--primary);opacity:.4"></i><i style="background:var(--primary);opacity:.6"></i><i style="background:var(--primary);opacity:.8"></i><i style="background:var(--primary)"></i>多</span>
+                  <div class="pt-tabs" id="heatTabs" role="group" aria-label="热力图指标">
+                    <button type="button" class="pt-tab" data-metric="tokens" aria-current="page">Token</button>
+                    <button type="button" class="pt-tab" data-metric="requests">请求</button>
+                    <button type="button" class="pt-tab" data-metric="cost">费用</button>
+                  </div>
+                </div>
+              </div>
+              <div class="pt-heat">
+                <div class="pt-heat-grid" id="heatGrid" role="img" aria-label="最近 371 天每天的用量"></div>
+                <div class="pt-heat-axis" id="heatAxis"></div>
+              </div>
+            </section>
+            <section class="pt-card">
+              <div class="pt-card-head">
+                <h2>模型健康时间线</h2>
+                <span class="pt-muted" id="healthTotal">—</span>
+              </div>
+              <div class="pt-health" id="healthRows"></div>
+            </section>
+            <div class="pt-grid2">
+              <section class="pt-card">
+                <div class="pt-card-head"><h2>Token 分布</h2></div>
+                <div class="pt-dist-card" id="distTokens"></div>
+              </section>
+              <section class="pt-card">
+                <div class="pt-card-head"><h2>费用分布</h2><span class="pt-muted" id="distCostNote"></span></div>
+                <div class="pt-dist-card" id="distCost"></div>
+              </section>
+            </div>
+          </div>
+
+          <!-- ==================== 请求事件 ==================== -->
+          <div class="pt-stack" id="panel-requests" hidden>
+            <div class="pt-toolbar">
+              <label class="pt-search">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+                <input type="search" id="reqSearch" placeholder="搜索模型、会话、错误…" aria-label="搜索事件" maxlength="200" />
+              </label>
+              <select class="pt-field" id="reqModel" aria-label="筛选模型"><option value="">全部模型</option></select>
+              <select class="pt-field" id="reqSource" aria-label="筛选来源">
+                <option value="">全部来源</option>
+                <option value="harness">Harness</option>
+                <option value="chat">对话</option>
+                <option value="huanqi">换气</option>
+                <option value="autonomy">自主</option>
+                <option value="other">其他</option>
+              </select>
+              <select class="pt-field" id="reqStatus" aria-label="筛选结果">
+                <option value="all">全部结果</option>
+                <option value="ok">成功</option>
+                <option value="error">错误</option>
+                <option value="aborted">中止</option>
+                <option value="drop">缓存骤降</option>
+              </select>
+            </div>
+            <div class="pt-card pt-table-wrap">
+              <table class="pt-table pt-requests">
+                <colgroup>
+                  <col style="width:148px" /><col /><col style="width:74px" /><col style="width:98px" />
+                  <col style="width:78px" /><col style="width:86px" /><col style="width:88px" />
+                  <col style="width:76px" /><col style="width:78px" />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th>时间</th><th>模型</th><th>结果</th>
+                    <th class="numeric">速度 / 延迟</th><th class="numeric">输入</th>
+                    <th class="numeric">缓存读取</th><th class="numeric">缓存命中率</th>
+                    <th class="numeric">输出</th><th class="numeric">费用</th>
+                  </tr>
+                </thead>
+                <tbody id="reqBody"></tbody>
+              </table>
+            </div>
+            <div class="pt-row pt-muted pt-pager">
+              <span id="reqInfo"></span>
+              <span class="pt-pager-btns">
+                <button type="button" class="pt-btn-sec" id="reqPrev" disabled>上一页</button>
+                <span id="reqPage">第 1 页</span>
+                <button type="button" class="pt-btn-sec" id="reqNext" disabled>下一页</button>
+              </span>
+            </div>
+          </div>
+
+          <!-- ==================== 价格 ==================== -->
+          <div class="pt-stack" id="panel-pricing" hidden>
+            <div class="pt-row pt-muted">
+              <span>每百万 Token 单价 (USD)</span>
+              <div class="pt-price-controls">
+                <div class="pt-price-mode" role="group" aria-label="费用估算口径">
+                  <button type="button" class="pt-price-mode-btn" data-mode="standard" aria-pressed="true">正式标准价</button>
+                  <button type="button" class="pt-price-mode-btn" data-mode="discount" aria-pressed="false">含 API 优惠</button>
+                </div>
+                <button type="button" class="pt-btn-sec" id="priceEditBtn">编辑价格</button>
+                <button type="button" class="pt-btn-sec" id="priceReloadBtn">重新载入</button>
+              </div>
+            </div>
+            <div class="pt-notes pt-muted" id="priceNotes"></div>
+            <div id="priceSeen"></div>
+            <div class="pt-card pt-table-wrap" id="priceCard">
+              <table class="pt-table pt-pricing">
+                <colgroup><col /><col style="width:96px" /><col style="width:96px" /><col style="width:104px" /><col style="width:104px" /><col style="width:44px" /></colgroup>
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th class="numeric">输入</th>
+                    <th class="numeric">输出</th>
+                    <th class="numeric">缓存读取</th>
+                    <th class="numeric">缓存写入</th>
+                    <th class="numeric" aria-label="官方价格链接"></th>
+                  </tr>
+                </thead>
+                <tbody id="priceBody"></tbody>
+              </table>
+            </div>
+            <div class="pt-edit-bar" id="priceEditBar" hidden>
+              <span class="pt-actions">
+                <button type="button" class="pt-btn-sec" id="priceAddBtn">添加一行</button>
+                <button type="button" class="pt-btn-sec" id="priceAddSeenBtn" hidden>加入已用模型</button>
+              </span>
+              <span class="pt-actions">
+                <span class="pt-muted pt-status-msg" id="priceMsg" role="status"></span>
+                <button type="button" class="pt-btn-sec" id="priceCancelBtn">取消</button>
+                <button type="button" class="pt-btn-pri" id="priceSaveBtn">保存</button>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <div class="pt-tip" id="ptTip" role="tooltip"></div>
+
+  <script type="module">
+    import { apiGet, apiPost, escapeHtml, createPoller } from '/shared/api.js';
+
+    const $ = (id) => document.getElementById(id);
+    const esc = escapeHtml;
+    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isEmbed = document.documentElement.classList.contains('pt-embed');
+
+    // ── 格式化（与内核 aggregate.mjs 同口径） ──
+    const trim = (x, d) => String(parseFloat(x.toFixed(d)));
+    function compact(n) {
+      if (n == null || !Number.isFinite(n)) return '—';
+      const a = Math.abs(n);
+      if (a >= 1e9) return trim(n / 1e9, 2) + 'B';
+      if (a >= 1e6) return trim(n / 1e6, 2) + 'M';
+      if (a >= 1e3) return trim(n / 1e3, 2) + 'K';
+      return String(Math.round(n));
+    }
+    function usd(v) {
+      if (v == null || !Number.isFinite(v)) return '—';
+      if (v === 0) return '$0.00';
+      if (Math.abs(v) < 0.01) return '$' + trim(v, 4);
+      return '$' + v.toFixed(2);
+    }
+    const pct1 = (r) => (r == null ? '—' : (r * 100).toFixed(1) + '%');
+    const secs = (ms) => (ms == null ? '—' : ms < 10000 ? (ms / 1000).toFixed(1) + 's' : Math.round(ms / 1000) + 's');
+    const pad = (n) => String(n).padStart(2, '0');
+    function dt(ts, withYear = true) {
+      const d = new Date(ts);
+      const day = (withYear ? d.getFullYear() + '-' : '') + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+      return day + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+    }
+    const hm = (ts) => { const d = new Date(ts); return pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+    const SOURCE_LABEL = { harness: 'Harness', chat: '对话', huanqi: '换气', autonomy: '自主', other: '其他' };
+    const STATUS_LABEL = { ok: '成功', error: '错误', aborted: '中止' };
+    const THINK_LABEL = { off: '', low: 'Low', medium: 'Medium', high: 'High', max: 'Max' };
+
+    // ── 浮动提示 ──
+    const tip = $('ptTip');
+    function showTip(text, ev) {
+      if (!text) return hideTip();
+      tip.textContent = text;
+      tip.setAttribute('data-show', '');
+      const pad2 = 12;
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      let x = ev.clientX + pad2, y = ev.clientY + pad2;
+      if (x + w > window.innerWidth - 6) x = ev.clientX - w - pad2;
+      if (y + h > window.innerHeight - 6) y = ev.clientY - h - pad2;
+      tip.style.left = Math.max(6, x) + 'px';
+      tip.style.top = Math.max(6, y) + 'px';
+    }
+    function hideTip() { tip.removeAttribute('data-show'); }
+    document.addEventListener('mouseover', (e) => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      if (el) showTip(el.getAttribute('data-tip'), e);
+    });
+    document.addEventListener('mousemove', (e) => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      if (el) showTip(el.getAttribute('data-tip'), e);
+    });
+    document.addEventListener('mouseout', (e) => {
+      const to = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('[data-tip]') : null;
+      if (!to) hideTip();
+    });
+
+    // ── 顶栏胶囊滑块 Tabs（positionTabIndicator + ResizeObserver） ──
+    const tabsNav = $('mainTabs');
+    const panels = { overview: $('panel-overview'), requests: $('panel-requests'), pricing: $('panel-pricing') };
+    let current = 'overview';
+    function positionTabIndicator(animate = false) {
+      const active = tabsNav.querySelector('[aria-current="page"]');
+      if (!active || !active.offsetWidth) return;
+      tabsNav.toggleAttribute('data-tab-moving', animate && tabsNav.hasAttribute('data-tab-indicator') && !reduced);
+      tabsNav.style.setProperty('--pt-tab-x', active.offsetLeft + 'px');
+      tabsNav.style.setProperty('--pt-tab-y', active.offsetTop + 'px');
+      tabsNav.style.setProperty('--pt-tab-w', active.offsetWidth + 'px');
+      tabsNav.style.setProperty('--pt-tab-h', active.offsetHeight + 'px');
+      tabsNav.setAttribute('data-tab-indicator', '');
+    }
+    function showTab(name, { animate = true, fromHash = false } = {}) {
+      if (!panels[name]) name = 'overview';
+      current = name;
+      tabsNav.querySelectorAll('.pt-qp-tab').forEach((b) => {
+        if (b.dataset.tab === name) b.setAttribute('aria-current', 'page');
+        else b.removeAttribute('aria-current');
+      });
+      positionTabIndicator(animate);
+      const swap = () => {
+        for (const [k, el] of Object.entries(panels)) el.hidden = k !== name;
+        $('scrollPane').scrollTop = 0;
+      };
+      if (animate && !reduced && document.startViewTransition) document.startViewTransition(swap);
+      else swap();
+      if (!fromHash && location.hash !== '#' + name) history.replaceState(null, '', location.pathname + location.search + '#' + name);
+      loadCurrent();
+    }
+    tabsNav.querySelectorAll('.pt-qp-tab').forEach((btn) => btn.addEventListener('click', () => showTab(btn.dataset.tab)));
+    new ResizeObserver(() => positionTabIndicator(false)).observe(tabsNav);
+    window.addEventListener('hashchange', () => showTab(location.hash.slice(1), { fromHash: true }));
+
+    // ── 嵌入模式：关闭 / 弹出完整页 ──
+    function closeEmbed() { try { parent.postMessage({ type: 'powertools:close' }, location.origin); } catch (e) {} }
+    $('closeBtn').addEventListener('click', closeEmbed);
+    $('popoutBtn').addEventListener('click', () => {
+      window.open('/powertools#' + current, '_blank', 'noopener');
+      closeEmbed();
+    });
+    document.addEventListener('keydown', (e) => { if (isEmbed && e.key === 'Escape') closeEmbed(); });
+    document.querySelector('.pt-qp-brand').addEventListener('click', (e) => { if (isEmbed) { e.preventDefault(); closeEmbed(); } });
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'as-theme') document.documentElement.setAttribute('data-theme', e.newValue === 'paper' ? 'paper' : 'dark');
+    });
+
+    // ================================================================
+    // 概览
+    // ================================================================
+    let overview = null;
+    let heatMetric = 'tokens';
+    const ICONS = {
+      requests: '<polyline points="17 2 21 6 17 10"></polyline><line x1="3" y1="6" x2="21" y2="6"></line><polyline points="7 22 3 18 7 14"></polyline><line x1="21" y1="18" x2="3" y2="18"></line>',
+      tokens: '<polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 12 12 17 22 12"></polyline><polyline points="2 17 12 22 22 17"></polyline>',
+      cost: '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"></path><path d="M8 7h8M8 11h8M8 15h5"></path>',
+    };
+    const KPI_TITLE = { requests: '请求次数', tokens: '累计 Token', cost: '费用' };
+
+    function cacheTone(r, drop) {
+      if (drop) return 'drop';
+      if (r == null) return 'neutral';
+      if (r >= 0.75) return 'high';
+      if (r > 0 && r < 0.4) return 'low';
+      return 'neutral';
+    }
+
+    function sparkSvg(series, key, win) {
+      const n = series.length;
+      if (!n) return '<svg class="pt-spark" viewBox="0 0 300 36" preserveAspectRatio="none" aria-hidden="true"></svg>';
+      const max = Math.max(...series, 0);
+      const pts = series.map((v, i) => {
+        const x = n === 1 ? 300 : (i / (n - 1)) * 300;
+        const y = max > 0 ? 34 - (v / max) * 30 : 34;
+        return x.toFixed(1) + ',' + y.toFixed(1);
+      }).join(' ');
+      return '<svg class="pt-spark" viewBox="0 0 300 36" preserveAspectRatio="none" data-spark="' + key + '" aria-hidden="true">'
+        + '<polygon points="0,36 ' + pts + ' 300,36" fill="currentColor" opacity="0.08"></polygon>'
+        + '<polyline points="' + pts + '" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"></polyline></svg>';
+    }
+
+    function deltaText(d) {
+      if (d == null) return '';
+      const arrow = d > 0 ? '▲' : d < 0 ? '▼' : '＝';
+      return '<span class="pt-delta" title="与上一个等长区间相比">' + arrow + ' ' + Math.abs(d).toFixed(1) + '%</span>';
+    }
+
+    function renderKpis(ov) {
+      const k = Object.fromEntries(ov.kpis.map((x) => [x.key, x]));
+      const card = (key, valueHtml, detailHtml) => {
+        const x = k[key];
+        return '<section class="pt-card pt-metric">'
+          + '<div class="pt-metric-label"><span class="pt-muted">' + KPI_TITLE[key] + '</span>'
+          + '<span class="pt-metric-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' + ICONS[key] + '</svg></span></div>'
+          + '<div class="pt-value-row">' + valueHtml + deltaText(x.deltaPct) + '</div>'
+          + '<div class="pt-muted">' + detailHtml + '</div>'
+          + sparkSvg(x.series || [], key) + '</section>';
+      };
+      const r = k.requests, t = k.tokens, c = k.cost;
+      const reqDetail = '<div class="pt-metric-counts">'
+        + '<span class="pt-status" data-state="success"><span class="pt-status-dot"></span>' + r.ok + ' 成功</span>'
+        + '<span class="pt-status" data-state="error"><span class="pt-status-dot"></span>' + r.error + ' 错误</span>'
+        + (r.aborted ? '<span class="pt-status" data-state="aborted"><span class="pt-status-dot"></span>' + r.aborted + ' 中止</span>' : '')
+        + (r.preflight ? '<span class="pt-status" data-state="aborted" title="没配 API Key 等原因，请求没发到服务商；不计入请求数和成功率"><span class="pt-status-dot"></span>' + r.preflight + ' 未发出</span>' : '')
+        + '</div>';
+      const tokDetail = '<div style="display:flex;flex-direction:column;gap:2px">'
+        + '<span>' + compact(t.input) + ' 输入 / ' + compact(t.output) + ' 输出</span>'
+        + '<span>缓存命中 <span class="pt-cache-hit" data-tone="' + cacheTone(t.cacheHitRatio, false) + '">' + pct1(t.cacheHitRatio) + '</span> (' + compact(t.cacheRead) + ')</span></div>';
+      let costDetail;
+      if (c.value == null) costDetail = '价格表里还没有这些模型的单价 · <a href="#pricing" style="color:var(--primary)">去填写</a>';
+      else if (!c.priced && !c.unpriced) costDetail = '这段时间没有产生用量';
+      else {
+        costDetail = '单次均价 ' + usd(c.avgUsd);
+        if (c.unpriced) costDetail += ' · 已定价 ' + c.priced + ' / ' + (c.priced + c.unpriced) + ' 次请求';
+      }
+      $('kpiGrid').innerHTML = card('requests', '<span class="pt-value">' + esc(r.display) + '</span>', reqDetail)
+        + card('tokens', '<span class="pt-value">' + esc(t.display) + '</span>', tokDetail)
+        + card('cost', '<span class="pt-value"' + (c.value == null ? ' data-unknown' : '') + '>' + esc(c.display) + '</span>', costDetail);
+      // sparkline 悬停：显示所在时间段的值
+      const R = ov.window;
+      document.querySelectorAll('#kpiGrid [data-spark]').forEach((svg) => {
+        const key = svg.getAttribute('data-spark');
+        const series = k[key].series || [];
+        if (!series.length) return;
+        svg.addEventListener('mousemove', (e) => {
+          const rect = svg.getBoundingClientRect();
+          const i = Math.max(0, Math.min(series.length - 1, Math.round(((e.clientX - rect.left) / rect.width) * (series.length - 1))));
+          const w = (R.end - R.start) / series.length;
+          const from = R.start + i * w;
+          const v = series[i];
+          const val = key === 'cost' ? usd(v) : key === 'tokens' ? compact(v) + ' Token' : v + ' 次';
+          showTip(hm(from) + ' – ' + hm(from + w) + '\n' + val, e);
+        });
+        svg.addEventListener('mouseleave', hideTip);
+      });
+    }
+
+    function heatValue(c, metric) {
+      if (metric === 'requests') return c.requests;
+      if (metric === 'cost') return c.costUsd || 0;
+      return c.tokens;
+    }
+
+    function renderHeatmap(ov) {
+      const cells = ov.heatmap.cells;
+      // 「费用」页只在有定价数据时可用（与原生端同一判据：任意一格带 costUsd）
+      const hasCost = cells.some((c) => c.costUsd != null);
+      const costTab = document.querySelector('#heatTabs [data-metric="cost"]');
+      costTab.disabled = !hasCost;
+      costTab.title = hasCost ? '' : '价格表里还没有这些模型的单价';
+      if (!hasCost && heatMetric === 'cost') {
+        heatMetric = 'tokens';
+        document.querySelectorAll('#heatTabs .pt-tab').forEach((b) => b.removeAttribute('aria-current'));
+        document.querySelector('#heatTabs [data-metric="tokens"]').setAttribute('aria-current', 'page');
+      }
+      const max = Math.max(...cells.map((c) => heatValue(c, heatMetric)), 0);
+      const frag = document.createDocumentFragment();
+      for (const c of cells) {
+        const v = heatValue(c, heatMetric);
+        const el = document.createElement('span');
+        el.className = 'pt-heat-cell';
+        if (v > 0 && max > 0) {
+          const level = Math.min(4, Math.max(1, Math.ceil((v / max) * 4)));
+          el.style.background = 'var(--primary)';
+          el.style.opacity = String(0.2 + (0.8 * level) / 4);
+        }
+        el.setAttribute('data-tip', c.date + '\n' + c.requests + ' 次请求 · ' + compact(c.tokens) + ' Token' + (c.costUsd != null ? ' · ' + usd(c.costUsd) : ''));
+        frag.appendChild(el);
+      }
+      const grid = $('heatGrid');
+      grid.replaceChildren(frag);
+      $('heatAxis').innerHTML = ov.heatmap.axis.map((a) => '<span>' + esc(a.label) + '</span>').join('');
+    }
+
+    // 健康轨分档（内核 aggregate.mjs 的 bucketState）：mixed = 错误占比 < 50%，error = ≥ 50%
+    const HEALTH_LABEL = { mixed: '偶有错误', error: '错误居多' };
+    function renderHealth(ov) {
+      $('healthTotal').textContent = ov.healthOkRatio == null ? '暂无请求' : (ov.healthOkRatio * 100).toFixed(ov.healthOkRatio === 1 ? 0 : 1) + '% 成功';
+      if (!ov.health.length) {
+        $('healthRows').innerHTML = '<div class="pt-muted">这段时间没有模型请求。</div>';
+        return;
+      }
+      $('healthRows').innerHTML = ov.health.map((m) => {
+        const cells = m.buckets.map((b) => {
+          const state = b.state === 'empty' && b.aborted > 0 ? 'recorded' : b.state;
+          const judged = b.ok + b.error;
+          const errShare = b.error && judged ? '（' + HEALTH_LABEL[b.state] + '，错误率 ' + Math.round((b.error / judged) * 100) + '%）' : '';
+          const tipText = hm(b.start) + ' – ' + hm(b.end) + '\n'
+            + (b.ok + b.error + b.aborted ? b.ok + ' 成功 · ' + b.error + ' 错误' + (b.aborted ? ' · ' + b.aborted + ' 中止' : '') + errShare : '无请求');
+          return '<span class="pt-health-cell" data-state="' + state + '" data-tip="' + esc(tipText) + '"></span>';
+        }).join('');
+        const rate = m.okRatio == null ? '—' : (m.okRatio * 100).toFixed(m.okRatio === 1 ? 0 : 1) + '%';
+        return '<div class="pt-health-row"><span class="pt-label" title="' + esc((m.provider ? m.provider + ' · ' : '') + m.model) + '">' + esc(m.model) + '</span>'
+          + '<div class="pt-health-rail">' + cells + '</div><span>' + rate + '</span></div>';
+      }).join('');
+    }
+
+    // 颜色跟模型走，不跟名次走：按请求数排出前 4 个模型固定 chart-1..4，其余并成「其他」用 chart-5
+    function colorMap(ov) {
+      const map = new Map();
+      ov.distribution.slice(0, 4).forEach((d, i) => map.set(d.model, i));
+      return map;
+    }
+
+    function donut(containerId, totalText, unit, slices, emptyText) {
+      const r = 78, C = 2 * Math.PI * r;
+      let offset = 0;
+      const total = slices.reduce((n, s) => n + s.value, 0);
+      const parts = total > 0 ? slices.filter((s) => s.value > 0) : [];
+      const circles = parts.map((s) => {
+        const share = s.value / total;
+        const len = share * C;
+        const gap = parts.length > 1 ? Math.min(3, len * 0.25) : 0;
+        const dash = Math.max(0, len - gap);
+        const start = offset + gap / 2;
+        offset += len;
+        return '<circle cx="100" cy="100" r="' + r + '" fill="none" stroke-width="12" class="pt-donut-segment pt-chart-' + s.color + '"'
+          + ' stroke-dasharray="' + dash.toFixed(2) + ' ' + Math.max(0, C - dash).toFixed(2) + '" stroke-dashoffset="' + (-start).toFixed(2) + '"'
+          + ' transform="rotate(-90 100 100)" data-tip="' + esc(s.name + '\n' + s.display + '（' + (share * 100).toFixed(1) + '%）') + '"></circle>';
+      }).join('');
+      const legend = parts.length
+        ? parts.map((s) => '<div class="pt-dist-card-row pt-chart-' + s.color + '"><span class="pt-distribution-model"><span class="pt-donut-dot"></span><span class="pt-label" title="' + esc(s.name) + '">' + esc(s.name) + '</span></span>'
+          + '<span>' + esc(s.display) + '</span><span class="pt-dist-card-share">' + ((s.value / total) * 100).toFixed(1) + '%</span></div>').join('')
+        : '<div class="pt-muted">' + emptyText + '</div>';
+      $(containerId).innerHTML = '<div class="pt-donut"><svg viewBox="0 0 200 200" role="img" aria-label="' + esc(unit) + '分布"><circle cx="100" cy="100" r="' + r + '" fill="none" stroke-width="12" class="pt-donut-track"></circle>' + circles + '</svg>'
+        + '<div class="pt-donut-total"><strong>' + esc(totalText) + '</strong><span class="pt-muted">' + esc(unit) + '</span></div></div>'
+        + '<div class="pt-dist-card-legend">' + legend + '</div>';
+    }
+
+    function renderDistribution(ov) {
+      const cmap = colorMap(ov);
+      const fold = (pick, fmt) => {
+        const out = [];
+        let other = 0;
+        for (const d of ov.distribution) {
+          const v = pick(d) || 0;
+          if (cmap.has(d.model)) out.push({ name: d.model, value: v, display: fmt(v), color: cmap.get(d.model) });
+          else other += v;
+        }
+        if (other > 0) out.push({ name: '其他', value: other, display: fmt(other), color: 4 });
+        return out;
+      };
+      const tok = fold((d) => d.tokens, compact);
+      const tokTotal = tok.reduce((n, s) => n + s.value, 0);
+      donut('distTokens', compact(tokTotal), 'Token', tok, '这段时间还没有用量数据。');
+      const cost = fold((d) => d.costUsd, usd);
+      const costTotal = cost.reduce((n, s) => n + s.value, 0);
+      const unpriced = ov.kpis.find((x) => x.key === 'cost').unpriced;
+      donut('distCost', costTotal > 0 ? usd(costTotal) : '—', '费用 (USD)', cost,
+        unpriced ? '价格表里还没有这些模型的单价，<a href="#pricing" style="color:var(--primary)">去填写</a>后自动计算。' : '这段时间没有花费。');
+      $('distCostNote').textContent = unpriced ? unpriced + ' 次请求未定价' : '';
+    }
+
+    function renderOverview(ov) {
+      overview = ov;
+      const R = ov.window;
+      const total = ov.totals.requests;
+      $('rangeNote').textContent = dt(R.start, true).slice(0, 16).replace(/-/g, '/') + ' – 现在（共 ' + total + ' 次请求'
+        + (ov.historyLoaded ? '' : '，历史记录还在载入') + '）';
+      const preflight = ov.totals.preflight || 0;
+      const emptyIcon = '<span class="pt-empty-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg></span>';
+      // ★ 一次都没发出去（多半是没配 API Key）和「还没用过」是两回事：前者给出去设置的入口
+      $('ovNotice').innerHTML = ov.empty && preflight
+        ? '<div class="pt-empty">' + emptyIcon + '<div><h3>' + esc(R.label) + '有 ' + preflight + ' 次调用没能发出去</h3>'
+          + '<p class="pt-muted">请求在发给服务商之前就失败了，多半是还没配置 API Key 或接口地址。这些调用不计入请求数和成功率，可以在「请求事件」里搜「未发出」查看。</p>'
+          + '<div class="pt-actions"><a class="pt-btn-pri" href="/settings" target="_top" style="display:inline-flex;align-items:center;text-decoration:none">去设置模型</a></div></div></div>'
+        : ov.empty
+          ? '<div class="pt-empty">' + emptyIcon
+            + '<div><h3>' + esc(R.label) + '还没有模型请求</h3><p class="pt-muted">AgentSoul 每次调用模型都会在这里记一笔：时间、用量、速度和结果 —— 不记提示词和回复。去星系页或对话页聊一句，再回来看看。</p></div></div>'
+          : '';
+      renderKpis(ov);
+      renderHeatmap(ov);
+      renderHealth(ov);
+      renderDistribution(ov);
+    }
+
+    // 读失败（内核没起、重启中、超时）：头一次就失败时整页是空壳，给一张说明卡；之前读到过就保留旧数据，只在顶部提示
+    function errorCard(title, err) {
+      return '<div class="pt-empty" data-tone="error" role="alert"><span class="pt-empty-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="12" y1="8" x2="12" y2="12.5"></line><line x1="12" y1="16" x2="12" y2="16"></line></svg></span>'
+        + '<div><h3>' + esc(title) + '</h3><p class="pt-muted">' + esc(err || '未知错误') + '。内核可能没在运行或正在重启，稍后会自动重试，也可以点右上角刷新。</p></div></div>';
+    }
+
+    async function loadOverview() {
+      const range = $('rangeSel').value;
+      const r = await apiGet('/api/powertools/overview?range=' + encodeURIComponent(range));
+      if (!r || r.ok === false || !Array.isArray(r.kpis)) {
+        const err = (r && r.error) || '返回的数据不完整';
+        $('rangeNote').innerHTML = '<span class="pt-error-note">读取失败：' + esc(err) + '</span>';
+        if (!overview) $('ovNotice').innerHTML = errorCard('读不到概览数据', err);
+        return;
+      }
+      renderOverview(r);
+    }
+    $('rangeSel').addEventListener('change', loadOverview);
+    document.querySelectorAll('#heatTabs .pt-tab').forEach((btn) => btn.addEventListener('click', () => {
+      document.querySelectorAll('#heatTabs .pt-tab').forEach((b) => b.removeAttribute('aria-current'));
+      btn.setAttribute('aria-current', 'page');
+      heatMetric = btn.dataset.metric;
+      if (overview) renderHeatmap(overview);
+    }));
+
+    // ================================================================
+    // 请求事件
+    // ================================================================
+    const req = { stack: [''], page: 0, next: null, timer: 0, modelsKnown: '' };
+
+    function eventsQuery() {
+      const sp = new URLSearchParams();
+      const q = $('reqSearch').value.trim();
+      if (q) sp.set('q', q);
+      if ($('reqModel').value) sp.set('model', $('reqModel').value);
+      if ($('reqSource').value) sp.set('source', $('reqSource').value);
+      const st = $('reqStatus').value;
+      if (st === 'drop') sp.set('cacheDrop', '1');
+      else if (st !== 'all') sp.set('status', st);
+      sp.set('limit', '50');
+      const before = req.stack[req.page];
+      if (before) sp.set('before', before);
+      return sp.toString();
+    }
+
+    function eventRow(x) {
+      const tone = cacheTone(x.cacheHitRatio, x.cacheDrop);
+      const state = x.status === 'ok' ? 'success' : x.status === 'error' ? 'error' : 'aborted';
+      const think = x.thinking && THINK_LABEL[x.thinking] ? '<span class="pt-mini-tag">' + THINK_LABEL[x.thinking] + '</span>' : '';
+      const src = x.source && x.source !== 'harness' ? '<span class="pt-mini-tag" data-kind="source">' + esc(SOURCE_LABEL[x.source] || x.source) + '</span>' : '';
+      const pre = x.preflight ? '<span class="pt-mini-tag" title="请求没发到服务商（如没配 API Key），不计入请求数和成功率">未发出</span>' : '';
+      const title = [dt(x.ts), (x.provider ? x.provider + ' · ' : '') + (x.model || '未知模型'), '来源：' + (SOURCE_LABEL[x.source] || x.source),
+        x.sessionId ? '会话：' + x.sessionId : '', x.httpStatus ? 'HTTP ' + x.httpStatus : '', '总耗时：' + secs(x.durationMs),
+        x.cacheWriteTokens ? '缓存写入：' + compact(x.cacheWriteTokens) : '', x.error ? '错误：' + x.error : ''].filter(Boolean).join('\n');
+      const speed = x.tokensPerSec != null ? (x.tokensPerSec >= 100 ? x.tokensPerSec.toFixed(1).replace(/\.0$/, '') : x.tokensPerSec.toFixed(1)) + ' tok/s' : '—';
+      const lat = x.latencyMs != null ? secs(x.latencyMs) : (x.durationMs != null ? '总 ' + secs(x.durationMs) : '—');
+      const cost = x.costUsd;
+      return '<tr class="' + (x.cacheDrop ? 'pt-cache-drop-row' : '') + '" title="' + esc(title) + '">'
+        + '<td class="pt-date">' + esc(dt(x.ts)) + '</td>'
+        // 中止是用户 / 换气主动掐断，不是故障：摘要用弱化色，红字只留给错误
+        + '<td><div class="pt-model-cell">' + esc(x.model || '未知模型') + think + src + pre + '</div>' + (x.error ? '<div class="pt-err-line"' + (x.status === 'error' ? '' : ' data-muted') + '>' + esc(x.error) + '</div>' : '') + '</td>'
+        + '<td><span class="pt-status" data-state="' + state + '"><span class="pt-status-dot"></span>' + STATUS_LABEL[x.status] + '</span></td>'
+        + '<td class="numeric"><span class="pt-speed">' + speed + '</span><div class="pt-muted">' + lat + '</div></td>'
+        + '<td class="numeric">' + compact(x.inputTokens) + '</td>'
+        + '<td class="numeric">' + compact(x.cacheReadTokens) + '</td>'
+        + '<td class="numeric"><span class="pt-cache-hit" data-tone="' + tone + '">' + pct1(x.cacheHitRatio) + '</span>'
+        + (x.cacheDrop ? '<div><span class="pt-cache-drop-tag">骤降</span></div>' : '') + '</td>'
+        + '<td class="numeric">' + compact(x.outputTokens) + '</td>'
+        + '<td class="numeric"><span class="pt-cost-val" data-high="' + (cost != null && cost >= 1 ? 'true' : 'false') + '"' + (cost == null ? ' title="未定价或没有用量"' : '') + '>' + usd(cost) + '</span></td>'
+        + '</tr>';
+    }
+
+    function fillModelOptions(models) {
+      const key = models.join('\u0001');
+      if (key === req.modelsKnown) return;
+      req.modelsKnown = key;
+      const sel = $('reqModel');
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">全部模型</option>' + models.map((m) => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('');
+      if (cur && models.includes(cur)) sel.value = cur;
+      else if (cur) { sel.insertAdjacentHTML('beforeend', '<option value="' + esc(cur) + '">' + esc(cur) + '</option>'); sel.value = cur; }
+    }
+
+    async function loadEvents() {
+      const r = await apiGet('/api/powertools/events?' + eventsQuery());
+      const body = $('reqBody');
+      if (r && r.ok === false) {
+        body.innerHTML = '<tr class="pt-table-empty"><td colspan="9"><span class="pt-error-note">读取失败：' + esc(r.error || '未知错误') + '</span></td></tr>';
+        return;
+      }
+      fillModelOptions(r.models || []);
+      const filtered = $('reqSearch').value.trim() || $('reqModel').value || $('reqSource').value || $('reqStatus').value !== 'all';
+      body.innerHTML = r.items.length ? r.items.map(eventRow).join('')
+        : '<tr class="pt-table-empty"><td colspan="9">' + (filtered ? '没有符合筛选条件的请求。' : r.total ? '这一页没有更多记录了。' : '还没有模型请求记录。每次调用模型都会在这里出现一行（不记提示词和回复）。') + '</td></tr>';
+      req.next = r.nextBefore;
+      $('reqPrev').disabled = req.page === 0;
+      $('reqNext').disabled = !r.nextBefore;
+      $('reqPage').textContent = '第 ' + (req.page + 1) + ' 页';
+      $('reqInfo').textContent = '内存里保留最近 ' + r.total + ' 条' + (r.total >= 5000 ? '（更早的只计入概览）' : '');
+    }
+    function resetPaging() { req.stack = ['']; req.page = 0; }
+    $('reqPrev').addEventListener('click', () => { if (req.page > 0) { req.page--; loadEvents(); } });
+    $('reqNext').addEventListener('click', () => {
+      if (!req.next) return;
+      req.stack = req.stack.slice(0, req.page + 1).concat([req.next]);
+      req.page++;
+      loadEvents();
+    });
+    ['reqModel', 'reqSource', 'reqStatus'].forEach((id) => $(id).addEventListener('change', () => { resetPaging(); loadEvents(); }));
+    $('reqSearch').addEventListener('input', () => {
+      clearTimeout(req.timer);
+      req.timer = setTimeout(() => { resetPaging(); loadEvents(); }, 250);
+    });
+
+    // ================================================================
+    // 价格
+    // ================================================================
+    const price = { table: null, editing: false, draft: [], viewMode: 'standard' };
+    const FIELDS = ['input', 'output', 'cacheRead', 'cacheWrite'];
+    const EXT_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>';
+    const TITLE_TAG = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : t);
+    const priceNum = (v) => (v == null ? '-' : '$' + String(parseFloat(Number(v).toFixed(6))));
+
+    function setModeButtons(mode) {
+      document.querySelectorAll('.pt-price-mode-btn').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+    }
+
+    function effective(row, mode) {
+      const std = row.standard || {};
+      const disc = row.discount || {};
+      const out = {};
+      for (const f of FIELDS) out[f] = mode === 'discount' && row.discount && disc[f] != null ? disc[f] : std[f];
+      return out;
+    }
+
+    function promoTag(row, mode) {
+      if (mode !== 'discount' || !row.discount) return '';
+      const until = row.discountUntil ? row.discountUntil.slice(5).replace('-', '/') : '';
+      return '<span class="pt-price-promo-tag">API 优惠' + (until ? '至 ' + esc(until) : '') + '</span>';
+    }
+
+    function renderPriceView() {
+      const t = price.table;
+      const mode = price.viewMode;
+      // 空表时下面的空状态卡已经说明了「默认留空」，内核追加的同义提示不再重复一遍
+      const notes = (t.notes || []).filter((n) => t.models.length || !/^价格表默认留空/.test(n));
+      $('priceNotes').innerHTML = notes.map((n) => '<div>' + esc(n) + '</div>').join('');
+      const unpricedSeen = (t.seenModels || []).filter((s) => !s.priced);
+      $('priceSeen').innerHTML = unpricedSeen.length && t.models.length
+        ? '<div class="pt-seen"><span class="pt-muted">有请求但还没定价：' + unpricedSeen.slice(0, 6).map((s) => esc(s.model) + '（' + s.requests + ' 次）').join('、') + (unpricedSeen.length > 6 ? ' 等' : '') + '</span>'
+          + '<button type="button" class="pt-btn-sec" data-act="add-seen">加入价格表并填写</button></div>'
+        : '';
+      if (!t.models.length) {
+        $('priceCard').hidden = true;
+        $('priceSeen').innerHTML = '<div class="pt-empty"><span class="pt-empty-icon" aria-hidden="true">' + EXT_SVG + '</span><div><h3>价格表还是空的</h3>'
+          + '<p class="pt-muted">AgentSoul 不替你编价格：请按服务商官网填写每百万 token 的美元单价。没定价的模型，花费会显示「—」，其余统计照常。</p>'
+          + '<div class="pt-actions">' + (unpricedSeen.length ? '<button type="button" class="pt-btn-pri" data-act="add-seen">从已用的 ' + unpricedSeen.length + ' 个模型开始填写</button>' : '')
+          + '<button type="button" class="pt-btn-sec" data-act="add-row">手动添加一行</button></div></div></div>';
+        return;
+      }
+      $('priceCard').hidden = false;
+      const groups = new Set(t.models.map((r) => r.group || ''));
+      const showGroups = groups.size > 1 || (groups.size === 1 && !groups.has(''));
+      let lastGroup = null;
+      $('priceBody').innerHTML = t.models.map((row) => {
+        let head = '';
+        if (showGroups && (row.group || '') !== lastGroup) {
+          lastGroup = row.group || '';
+          head = '<tr class="pt-group-row"><td colspan="6">' + esc(lastGroup || '未分组') + '</td></tr>';
+        }
+        const v = effective(row, mode);
+        const tags = (row.thinkingTags || []).map((e) => '<span class="pt-effort">' + esc(e) + '</span>').join('');
+        const promo = promoTag(row, mode);
+        const efforts = tags || promo ? '<div class="pt-efforts">' + tags + promo + '</div>' : '';
+        const note = row.note ? '<div class="pt-muted" style="margin-top:4px">' + esc(row.note) + '</div>' : '';
+        const link = row.url ? '<a class="pt-ext-link" href="' + esc(row.url) + '" target="_blank" rel="noopener noreferrer" aria-label="官方价格" title="官方价格">' + EXT_SVG + '</a>' : '';
+        return head + '<tr><td><div class="pt-price-model" title="' + esc(row.model) + '">' + esc(row.model) + '</div>' + efforts + note + '</td>'
+          + FIELDS.map((f) => '<td class="numeric">' + priceNum(v[f]) + '</td>').join('')
+          + '<td class="numeric">' + link + '</td></tr>';
+      }).join('');
+    }
+
+    function draftRow(r) {
+      return {
+        group: r.group || '', model: r.model || '', thinkingTags: (r.thinkingTags || []).slice(),
+        standard: { ...{ input: null, output: null, cacheRead: null, cacheWrite: null }, ...(r.standard || {}) },
+        discount: { ...{ input: null, output: null, cacheRead: null, cacheWrite: null }, ...(r.discount || {}) },
+        discountUntil: r.discountUntil || '', url: r.url || '', note: r.note || '',
+      };
+    }
+
+    const numStr = (v) => (v == null ? '' : String(v));
+    function renderPriceEdit() {
+      const mode = price.viewMode;
+      $('priceCard').hidden = false;
+      $('priceSeen').innerHTML = '';
+      const set = mode === 'discount' ? 'discount' : 'standard';
+      $('priceBody').innerHTML = price.draft.length ? price.draft.map((r, i) => {
+        const cells = FIELDS.map((f) => '<td class="numeric"><input class="pt-in numeric" inputmode="decimal" data-i="' + i + '" data-set="' + set + '" data-f="' + f + '"'
+          + ' data-field="models[' + i + '].' + set + '.' + f + '" value="' + esc(numStr(r[set][f])) + '" placeholder="' + (set === 'discount' && r.standard[f] != null ? esc(String(r.standard[f])) : f === 'cacheRead' || f === 'cacheWrite' ? '同输入' : '') + '" aria-label="' + f + '"></td>').join('');
+        return '<tr><td>'
+          + '<input class="pt-in" data-i="' + i + '" data-k="model" data-field="models[' + i + '].model" value="' + esc(r.model) + '" placeholder="模型 id（与请求里一致）" aria-label="模型">'
+          + '<div class="pt-in-sub"><input class="pt-in" data-i="' + i + '" data-k="tags" data-field="models[' + i + '].thinkingTags" value="' + esc(r.thinkingTags.join(', ')) + '" placeholder="思考深度标签，如 Low, High" aria-label="思考深度标签">'
+          + (set === 'discount'
+            ? '<input class="pt-in" data-i="' + i + '" data-k="discountUntil" data-field="models[' + i + '].discountUntil" value="' + esc(r.discountUntil) + '" placeholder="优惠截止 YYYY-MM-DD" aria-label="优惠截止">'
+            : '<input class="pt-in" data-i="' + i + '" data-k="group" data-field="models[' + i + '].group" value="' + esc(r.group) + '" placeholder="分组，如 DeepSeek" aria-label="分组">')
+          + '</div><div class="pt-in-sub" style="grid-template-columns:1fr"><input class="pt-in" data-i="' + i + '" data-k="url" data-field="models[' + i + '].url" value="' + esc(r.url) + '" placeholder="官方价格页（可选，https://…）" aria-label="官方价格页"></div></td>'
+          + cells + '<td class="numeric"><button type="button" class="pt-icon-btn pt-row-del" data-del="' + i + '" title="删除这一行" aria-label="删除这一行">✕</button></td></tr>';
+      }).join('') : '<tr class="pt-table-empty"><td colspan="6">还没有行。点「添加一行」开始。</td></tr>';
+    }
+
+    function renderPricing() {
+      if (!price.table) return;
+      setModeButtons(price.viewMode);
+      $('priceEditBar').hidden = !price.editing;
+      $('priceEditBtn').hidden = price.editing;
+      const unpricedSeen = (price.table.seenModels || []).filter((s) => !s.priced && !price.draft.some((d) => d.model.toLowerCase() === s.model.toLowerCase()));
+      $('priceAddSeenBtn').hidden = !(price.editing && unpricedSeen.length);
+      if (price.editing) renderPriceEdit();
+      else renderPriceView();
+    }
+
+    function startEdit(extraRows = []) {
+      price.editing = true;
+      price.draft = price.table.models.map(draftRow).concat(extraRows.map(draftRow));
+      $('priceMsg').textContent = '';
+      renderPricing();
+    }
+
+    function seenRows() {
+      const have = new Set((price.editing ? price.draft : price.table.models).map((r) => r.model.toLowerCase()));
+      return (price.table.seenModels || []).filter((s) => !s.priced && !have.has(s.model.toLowerCase()))
+        .map((s) => ({ model: s.model, group: '', thinkingTags: (s.thinking || []).map(TITLE_TAG) }));
+    }
+
+    $('panel-pricing').addEventListener('click', (e) => {
+      const act = e.target.closest('[data-act]');
+      if (act && act.dataset.act === 'add-seen') return startEdit(seenRows());
+      if (act && act.dataset.act === 'add-row') return startEdit([{ model: '' }]);
+      const del = e.target.closest('[data-del]');
+      if (del) { price.draft.splice(Number(del.dataset.del), 1); renderPricing(); }
+    });
+    $('panel-pricing').addEventListener('input', (e) => {
+      const el = e.target;
+      if (!el.matches || !el.matches('.pt-in')) return;
+      el.removeAttribute('aria-invalid');
+      const r = price.draft[Number(el.dataset.i)];
+      if (!r) return;
+      if (el.dataset.set) {
+        const raw = el.value.trim();
+        r[el.dataset.set][el.dataset.f] = raw === '' ? null : raw;
+      } else if (el.dataset.k === 'tags') r.thinkingTags = el.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      else r[el.dataset.k] = el.value;
+    });
+    $('priceEditBtn').addEventListener('click', () => startEdit());
+    $('priceAddBtn').addEventListener('click', () => { price.draft.push(draftRow({ model: '' })); renderPricing(); });
+    $('priceAddSeenBtn').addEventListener('click', () => { price.draft.push(...seenRows().map(draftRow)); renderPricing(); });
+    $('priceCancelBtn').addEventListener('click', () => { price.editing = false; price.draft = []; renderPricing(); });
+    $('priceSaveBtn').addEventListener('click', async () => {
+      const btn = $('priceSaveBtn');
+      const msg = $('priceMsg');
+      const models = price.draft.filter((r) => r.model.trim() || FIELDS.some((f) => r.standard[f] != null)).map((r) => {
+        const hasDisc = FIELDS.some((f) => r.discount[f] != null);
+        return { group: r.group, model: r.model, thinkingTags: r.thinkingTags, standard: r.standard, discount: hasDisc ? r.discount : null,
+          discountUntil: r.discountUntil, url: r.url, note: r.note };
+      });
+      btn.disabled = true;
+      msg.textContent = '正在保存…';
+      msg.removeAttribute('data-tone');
+      // ★ 编辑时切过口径只改了视图 —— 保存时把看到的口径一起存下，避免「看到的」和「算花费用的」不一致
+      const r = await apiPost('/api/powertools/pricing', { models, mode: price.viewMode });
+      btn.disabled = false;
+      if (r && r.ok === false) {
+        const field = r.data && r.data.field;
+        msg.textContent = '没保存：' + (r.error || '未知错误');
+        msg.setAttribute('data-tone', 'error');
+        if (field) {
+          const input = document.querySelector('[data-field="' + CSS.escape(field) + '"]') || document.querySelector('[data-field^="' + CSS.escape(field.replace(/\.[a-zA-Z]+$/, '')) + '"]');
+          if (input) { input.setAttribute('aria-invalid', 'true'); input.focus(); }
+        }
+        return;
+      }
+      price.table = r;
+      price.editing = false;
+      price.draft = [];
+      renderPricing();
+      msg.textContent = '已保存';
+      msg.setAttribute('data-tone', 'ok');
+      if (overview) loadOverview();
+    });
+    document.querySelectorAll('.pt-price-mode-btn').forEach((btn) => btn.addEventListener('click', async () => {
+      const mode = btn.dataset.mode;
+      price.viewMode = mode;
+      setModeButtons(mode);
+      if (price.editing) { renderPricing(); return; }
+      let failed = null;
+      if (price.table && price.table.mode !== mode) {
+        const r = await apiPost('/api/powertools/pricing', { mode });
+        if (r && r.ok !== false && Array.isArray(r.models)) price.table = r;
+        else {
+          // ★ 没存上（只读模式 403、令牌失效 401、内核没响应）：按钮退回内核里实际生效的口径，不假装切过去了
+          failed = (r && r.error) || '未知错误';
+          price.viewMode = price.table.mode || 'standard';
+        }
+      }
+      renderPricing();
+      if (failed) $('priceNotes').insertAdjacentHTML('afterbegin', '<div class="pt-error-note">口径没切换成功：' + esc(failed) + '</div>');
+    }));
+    $('priceReloadBtn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '正在载入…';
+      await loadPricing(true);
+      btn.disabled = false;
+      btn.textContent = '重新载入';
+    });
+
+    async function loadPricing(force = false) {
+      if (price.editing && !force) return;
+      const r = await apiGet('/api/powertools/pricing');
+      if (!r || r.ok === false || !Array.isArray(r.models)) {
+        const err = (r && r.error) || '返回的数据不完整';
+        if (price.table) $('priceNotes').innerHTML = '<span class="pt-error-note">读取失败：' + esc(err) + '</span>';
+        else {
+          // 还没读到过表：别留一个只有表头的空表格
+          $('priceCard').hidden = true;
+          $('priceNotes').innerHTML = '';
+          $('priceSeen').innerHTML = errorCard('读不到价格表', err);
+        }
+        return;
+      }
+      price.table = r;
+      price.viewMode = r.mode || 'standard';
+      if (force) { price.editing = false; price.draft = []; }
+      renderPricing();
+    }
+
+    // ================================================================
+    // 调度：只刷新当前页签；页面隐藏时暂停
+    // ================================================================
+    // ★ 上一次读取还没回来时切了页签：不能直接丢掉（新页签会一直空着），记一笔，回来后再读一次当前页签
+    let busy = false;
+    let again = false;
+    async function loadCurrent() {
+      if (busy) { again = true; return; }
+      busy = true;
+      try {
+        do {
+          again = false;
+          if (current === 'overview') await loadOverview();
+          else if (current === 'requests') await loadEvents();
+          else await loadPricing();
+        } while (again);
+      } finally { busy = false; }
+    }
+    $('refreshBtn').addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.classList.add('is-spinning');
+      if (current === 'pricing') await loadPricing(true);
+      else await loadCurrent();
+      setTimeout(() => btn.classList.remove('is-spinning'), 350);
+    });
+    createPoller(() => (current === 'overview' ? loadOverview() : current === 'requests' && req.page === 0 ? loadEvents() : null), 15000, { immediate: false }).start();
+
+    showTab(location.hash.slice(1) || 'overview', { animate: false, fromHash: true });
+    requestAnimationFrame(() => positionTabIndicator(false));
+  </script>
+</body>
+</html>

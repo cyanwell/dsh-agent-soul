@@ -1,0 +1,260 @@
+/* ============================================================================
+   概览侧栏组件（overview-sidebar.js 的样式）—— 设计稿 Part I：320px「概览」卡片
+   ----------------------------------------------------------------------------
+   ★ 全部限定在 .ov-root 下；颜色只用 onyx.css 的 Token（根节点带 .onyx）。
+   ★ 挂载页可以用这几个变量调位置（星系页让开右侧详情抽屉就靠它们）：
+       --ov-dock-top / --ov-dock-right       面板的右上角锚点
+       --ov-launcher-right / --ov-launcher-bottom   右下角「概览」入口按钮
+   ============================================================================ */
+
+.ov-root {
+  --ov-dock-top-v: var(--ov-dock-top, 64px);
+  --ov-dock-right-v: var(--ov-dock-right, 16px);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--foreground);
+  -webkit-font-smoothing: antialiased;
+}
+.ov-root *, .ov-root *::before, .ov-root *::after { box-sizing: border-box; }
+.ov-root [hidden] { display: none !important; }
+
+/* —— 入口按钮（明显的入口：右下角常驻） —— */
+.ov-root .ov-launcher {
+  position: fixed;
+  right: var(--ov-launcher-right, 16px);
+  bottom: var(--ov-launcher-bottom, 16px);
+  z-index: 46;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 12px 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--secondary-foreground);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  transition: background var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+.ov-root .ov-launcher:hover { color: var(--foreground); border-color: color-mix(in srgb, var(--foreground) 22%, var(--border)); }
+.ov-root .ov-launcher:focus-visible { outline: 1px solid var(--ring); outline-offset: 2px; }
+.ov-root .ov-launcher[aria-expanded="true"] { border-color: color-mix(in srgb, var(--primary) 55%, var(--border)); color: var(--foreground); }
+.ov-root .ov-launcher-sub { font-size: 11px; font-weight: 400; color: var(--muted-foreground); font-variant-numeric: tabular-nums; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-root .ov-launcher-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-foreground); flex: none; }
+.ov-root .ov-launcher-dot[data-tone="ok"] { background: var(--success); }
+.ov-root .ov-launcher-dot[data-tone="error"] { background: var(--error); }
+.ov-root .ov-launcher-dot[data-tone="warn"] { background: var(--warning); animation: ov-pulse 1.6s ease-out infinite; --ov-pulse: var(--warning); }
+.ov-root .ov-launcher-dot[data-tone="run"] { background: var(--primary); animation: ov-pulse 1.6s ease-out infinite; --ov-pulse: var(--primary); }
+@keyframes ov-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ov-pulse) 50%, transparent); }
+  75%, 100% { box-shadow: 0 0 0 6px transparent; }
+}
+
+/* —— 外壳卡片 .ov-panel —— */
+.ov-root .ov-panel {
+  position: fixed;
+  top: var(--ov-dock-top-v);
+  right: var(--ov-dock-right-v);
+  z-index: 45;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - var(--ov-dock-top-v) - 64px);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  user-select: none;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.5);
+  transition: right 300ms var(--ease-out), top 300ms var(--ease-out);
+}
+@media (max-width: 1120px) {
+  .ov-root .ov-panel { width: clamp(220px, 28vw, 320px); min-width: 268px; }
+}
+.ov-root .ov-scroll { overflow-y: auto; overflow-x: hidden; min-height: 0; flex: 1; scrollbar-width: thin; }
+
+/* 顶栏：标题 + Pin + 更多 */
+.ov-root .ov-topbar { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 4px 12px; min-height: 36px; flex: none; }
+.ov-root .ov-topbar-title { font-size: 12px; line-height: 16px; font-weight: 500; color: var(--foreground); opacity: 0.52; }
+.ov-root .ov-topbar-actions { display: inline-flex; align-items: center; gap: 2px; position: relative; }
+.ov-root .ov-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--muted-foreground); opacity: 0.55; cursor: pointer; outline: none;
+  transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+.ov-root .ov-icon-btn:hover { background: color-mix(in srgb, var(--foreground) 8%, transparent); color: var(--foreground); opacity: 1; }
+.ov-root .ov-icon-btn:focus-visible { box-shadow: 0 0 0 1.5px var(--border); opacity: 1; }
+.ov-root .ov-icon-btn[aria-pressed="true"] { color: var(--foreground); opacity: 0.85; }
+.ov-root .ov-pin-svg { width: 13px; height: 13px; display: block; transition: transform 140ms ease; transform: rotate(35deg); }
+.ov-root .ov-icon-btn[aria-pressed="true"] .ov-pin-svg { transform: rotate(0deg); }
+.ov-root .ov-menu {
+  position: absolute; top: 26px; right: 0; z-index: 2; min-width: 176px; padding: 4px;
+  border-radius: 9px; border: 1px solid var(--border); background: var(--card); box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+  display: flex; flex-direction: column; gap: 1px;
+}
+.ov-root .ov-menu button {
+  border: 0; background: transparent; color: var(--secondary-foreground); font: inherit; font-size: 12.5px; text-align: left;
+  padding: 6px 8px; border-radius: 6px; cursor: pointer;
+}
+.ov-root .ov-menu button:hover, .ov-root .ov-menu button:focus-visible { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); outline: none; }
+
+/* 主导航：4 行 32px，步距 33px */
+.ov-root .ov-nav { padding: 2px 4px 6px; display: flex; flex-direction: column; gap: 1px; }
+.ov-root .ov-nav-row {
+  display: flex; align-items: center; gap: 10px; width: 100%; height: 32px; padding: 0 8px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--secondary-foreground);
+  font: inherit; font-size: 13.5px; font-weight: 400; text-align: left; text-decoration: none; cursor: pointer; outline: none;
+  transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+.ov-root .ov-nav-row:hover { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); }
+.ov-root .ov-nav-row:focus-visible { box-shadow: 0 0 0 1px var(--ring); }
+.ov-root .ov-nav-icon { width: 16px; height: 16px; flex: none; display: inline-flex; align-items: center; justify-content: center; color: var(--secondary-foreground); opacity: 0.88; }
+.ov-root .ov-nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-root .ov-nav-chev { flex: none; color: var(--muted-foreground); opacity: 0.72; }
+
+/* —— 通用折叠区块 .pt-ov-sec：默认退隐、悬停浮现 —— */
+.ov-root .pt-ov-sec { padding: 4px; border-top: 1px solid var(--border); display: flex; flex-direction: column; }
+.ov-root .pt-ov-toggle {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 4px 6px 4px 8px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--foreground); font: inherit; text-align: left; cursor: pointer; outline: none;
+}
+.ov-root .pt-ov-toggle:focus-visible { box-shadow: 0 0 0 1px var(--ring); }
+.ov-root .pt-ov-title { font-size: 12px; line-height: 16px; font-weight: 500; opacity: 0.5; transition: opacity var(--motion-base) ease; }
+.ov-root .pt-ov-badge {
+  font-size: 10px; line-height: 1; font-weight: 500; padding: 2px 6px; border-radius: 9999px;
+  background: var(--border); color: var(--foreground); opacity: 0.5; font-variant-numeric: tabular-nums; white-space: nowrap;
+  transition: opacity var(--motion-base) ease;
+}
+.ov-root .pt-ov-badge[data-tone="active"] { background: color-mix(in srgb, var(--primary) 16%, transparent); color: var(--primary); opacity: 0.9; }
+.ov-root .pt-ov-badge[data-tone="warning"] { background: color-mix(in srgb, var(--warning) 18%, transparent); color: var(--warning); opacity: 0.95; }
+.ov-root .pt-ov-badge[data-tone="critical"] { background: color-mix(in srgb, var(--error) 16%, transparent); color: var(--pt-error-text); opacity: 0.95; }
+.ov-root .pt-ov-chev {
+  margin-left: auto; color: var(--muted-foreground); opacity: 0; transform: rotate(0deg); flex-shrink: 0;
+  transition: color var(--motion-base) ease, opacity var(--motion-base) ease, transform var(--motion-base) ease;
+}
+.ov-root .pt-ov-toggle[aria-expanded="true"] .pt-ov-chev { transform: rotate(90deg); }
+.ov-root .pt-ov-toggle:hover .pt-ov-title, .ov-root .pt-ov-toggle:focus-visible .pt-ov-title,
+.ov-root .pt-ov-toggle:hover .pt-ov-badge, .ov-root .pt-ov-toggle:focus-visible .pt-ov-badge { opacity: 1; }
+.ov-root .pt-ov-toggle:hover .pt-ov-chev, .ov-root .pt-ov-toggle:focus-visible .pt-ov-chev { opacity: 1; color: var(--secondary-foreground); }
+.ov-root .pt-ov-body { padding: 4px 8px 6px; display: flex; flex-direction: column; gap: 8px; }
+
+.ov-root .ov-sub-list { display: flex; flex-direction: column; gap: 2px; padding: 2px 4px 4px; }
+.ov-root .ov-sub-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 28px; padding: 0 8px; border-radius: 7px;
+  font-size: 12px; color: var(--secondary-foreground); transition: background var(--motion-fast) ease;
+}
+.ov-root .ov-sub-item:hover { background: color-mix(in srgb, var(--secondary) 68%, transparent); color: var(--foreground); }
+.ov-root .ov-sub-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-root .ov-sub-meta { flex: none; font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.ov-root .ov-sub-meta[data-tone="run"] { color: var(--primary); }
+.ov-root .ov-sub-meta[data-tone="error"] { color: var(--pt-error-text); }
+.ov-root .ov-sub-empty { padding: 4px 8px 6px; font-size: 11.5px; color: var(--muted-foreground); }
+
+/* —— 任务进度：粒子球 + 20 格点阵条 + 时间线 + 脚标 —— */
+.ov-root .pt-progress-top { display: flex; flex-direction: column; gap: 7px; }
+.ov-root .pt-progress-header { display: flex; align-items: center; gap: 10px; }
+.ov-root .pt-progress-orb { position: relative; flex: none; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; border-radius: 9999px; }
+.ov-root .pt-progress-orb canvas { display: block; width: 100%; height: 100%; }
+.ov-root .pt-progress-heading { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+.ov-root .pt-progress-title { font-size: 13px; line-height: 1.35; font-weight: 500; color: var(--foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-root .pt-progress-title[data-phase="warning"] { color: var(--warning); }
+.ov-root .pt-progress-title[data-phase="error"] { color: var(--pt-error-text); }
+.ov-root .pt-progress-sub { font-size: 11.5px; line-height: 1.35; color: var(--muted-foreground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-root .pt-progress-pct { flex: none; font-size: 11.5px; line-height: 1; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+
+.ov-root .pt-dot-progress {
+  position: relative; width: 100%; height: 13px; border-radius: 6px; overflow: hidden;
+  background: color-mix(in srgb, var(--foreground) 3.5%, transparent); border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+}
+.ov-root .pt-dot-progress-fill {
+  position: absolute; inset: 0 auto 0 0; border-radius: 5px 2px 2px 5px;
+  background: color-mix(in srgb, var(--foreground) 13%, transparent);
+  transition: width 260ms var(--ease-out), background-color 180ms ease;
+}
+.ov-root .pt-dot-progress-fill[data-full="true"] { border-radius: inherit; }
+.ov-root .pt-dot-progress[data-state="warning"] .pt-dot-progress-fill { background: color-mix(in srgb, var(--warning) 20%, transparent); }
+.ov-root .pt-dot-progress[data-state="error"] .pt-dot-progress-fill { background: color-mix(in srgb, var(--error) 18%, transparent); }
+.ov-root .pt-dot-progress-edge { position: absolute; right: 0; top: 50%; transform: translateY(-50%); width: 2px; height: 62%; border-radius: 1px; background: color-mix(in srgb, var(--foreground) 62%, transparent); }
+.ov-root .pt-dot-progress-dots { position: relative; z-index: 2; display: grid; grid-template-columns: repeat(20, 1fr); align-items: center; justify-items: center; width: 100%; height: 100%; }
+.ov-root .pt-dot-progress-pip { width: 2.5px; height: 2.5px; border-radius: 9999px; background: color-mix(in srgb, var(--foreground) 22%, transparent); transition: background-color 180ms ease; }
+.ov-root .pt-dot-progress-pip[data-filled="true"] { background: color-mix(in srgb, var(--foreground) 58%, transparent); }
+
+.ov-root .pt-trail { position: relative; display: flex; flex-direction: column; gap: 2px; }
+.ov-root .pt-trail::before { content: ""; position: absolute; left: 9.5px; top: 11px; bottom: 11px; width: 1px; background: var(--pt-trail-line); pointer-events: none; }
+.ov-root .pt-trail:empty::before { display: none; }
+.ov-root .pt-trail-node {
+  position: relative; display: flex; align-items: center; gap: 8px; min-height: 24px; padding: 2px 6px 2px 4px;
+  border-radius: 7px; font-size: 12px; min-width: 0; transition: background var(--motion-fast) ease;
+}
+.ov-root .pt-trail-node:hover { background: color-mix(in srgb, var(--secondary) 68%, transparent); }
+.ov-root .pt-trail-dot-wrap { position: relative; z-index: 1; width: 12px; height: 12px; flex: none; display: inline-flex; align-items: center; justify-content: center; }
+.ov-root .pt-trail-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted-foreground); box-shadow: 0 0 0 2.5px var(--background); }
+.ov-root .pt-trail-node[data-status="complete"] .pt-trail-dot { background: var(--success); }
+.ov-root .pt-trail-node[data-status="error"] .pt-trail-dot { background: var(--error); }
+.ov-root .pt-trail-node[data-status="running"] .pt-trail-dot {
+  background: var(--primary);
+  box-shadow: 0 0 0 2.5px var(--background), 0 0 0 5px color-mix(in srgb, var(--primary) 22%, transparent);
+  animation: pt-beacon 1.6s ease-out infinite;
+}
+@keyframes pt-beacon {
+  0% { box-shadow: 0 0 0 2.5px var(--background), 0 0 0 2.5px color-mix(in srgb, var(--primary) 45%, transparent); }
+  75%, 100% { box-shadow: 0 0 0 2.5px var(--background), 0 0 0 7px transparent; }
+}
+.ov-root .pt-trail-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--secondary-foreground); }
+.ov-root .pt-trail-label small { color: var(--muted-foreground); font-size: 11px; margin-left: 4px; }
+.ov-root .pt-trail-node[data-status="running"] .pt-trail-label { color: var(--foreground); font-weight: 500; }
+.ov-root .pt-trail-dur { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.ov-root .pt-trail-node[data-status="running"] .pt-trail-dur { color: var(--primary); }
+.ov-root .pt-trail-more { font-size: 11px; color: var(--muted-foreground); padding: 0 6px 0 24px; }
+
+.ov-root .pt-progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+/* —— 当前额度：72×21px 贴底进度微胶囊 —— */
+.ov-root .pt-ov-quota-body { padding: 2px 0 4px; display: flex; flex-direction: column; gap: 2px; }
+.ov-root .pt-ov-quota-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 5px 8px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--foreground); font: inherit; font-size: 12px;
+  text-align: left; transition: background var(--motion-fast) ease;
+}
+.ov-root .pt-ov-quota-row:hover { background: color-mix(in srgb, var(--secondary) 80%, transparent); }
+.ov-root .pt-quota-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-root .pt-ov-quota-pills { display: grid; grid-auto-flow: column; grid-auto-columns: 72px; gap: 6px; flex: none; font-variant-numeric: tabular-nums; }
+.ov-root .pt-ov-qpill {
+  position: relative; overflow: hidden; display: inline-flex; align-items: center; justify-content: space-between; gap: 4px;
+  width: 72px; height: 21px; padding: 0 6px; border-radius: 6px; font-size: 11px; white-space: nowrap;
+  background: var(--pt-pill-bg); color: var(--foreground);
+}
+.ov-root .pt-ov-qpill-win { font-size: 10.5px; color: var(--muted-foreground); }
+.ov-root .pt-ov-qpill-val { overflow: hidden; text-overflow: ellipsis; }
+.ov-root .pt-ov-qpill-bar { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--primary); transition: width 260ms var(--ease-out); }
+.ov-root .pt-ov-qpill[data-tone="warning"] { color: var(--warning); }
+.ov-root .pt-ov-qpill[data-tone="warning"] .pt-ov-qpill-bar { background: var(--warning); }
+.ov-root .pt-ov-qpill[data-tone="critical"] { color: var(--pt-error-text); }
+.ov-root .pt-ov-qpill[data-tone="critical"] .pt-ov-qpill-bar { background: var(--error); }
+
+.ov-root .ov-offline { padding: 6px 12px 8px; font-size: 11.5px; color: var(--warning); border-top: 1px solid var(--border); }
+
+/* —— 仪表盘浮窗（侧栏导航打开 /powertools?embed=1） —— */
+.ov-root .ov-dash-backdrop {
+  position: fixed; inset: 0; z-index: 72; display: flex; align-items: center; justify-content: center; padding: 12px;
+  background: color-mix(in srgb, var(--background) 55%, transparent);
+  backdrop-filter: blur(2px);
+}
+.ov-root .ov-dash-frame {
+  width: min(940px, calc(100vw - 24px)); height: clamp(420px, 82vh, 780px);
+  border-radius: 14px; border: 1px solid var(--border); background: var(--card); overflow: hidden;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+}
+.ov-root .ov-dash-frame iframe { width: 100%; height: 100%; border: 0; display: block; background: var(--card); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-root .pt-trail-dot, .ov-root .ov-launcher-dot { animation: none !important; }
+  .ov-root .pt-dot-progress-fill, .ov-root .pt-ov-qpill-bar, .ov-root .ov-panel { transition: none !important; }
+}
