@@ -15,6 +15,40 @@ import { loadConfig, appRoot, resolvePath, DEFAULTS, statusDirOf, wakerDelivered
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
 // ★ 2026-11-10：事件接入的只读口（不新开路由，并进现有的 GET /api/events）。
 import { eventsIngressPayload } from '../adapters/events-http.mjs';
+
+/**
+ * 解析 /api/turn 里的 images 字段。
+ *
+ * 形状：[{ mediaType: 'image/png', data: '<base64>' }]
+ * ★ 为什么不做上传落盘：LLM 客户端（src/llm/client.mjs）本来就吃 base64 内嵌图片
+ *   （image block: { type:'image', source:{ type:'base64', ... } }）。
+ *   独立版刻意砍掉了 /api/upload（见 chat/mobile.mjs 的注释），所以走内存直传最省事，
+ *   也不需要给附件目录再发明一套生命周期。
+ * ★ 上限：单张 8MB 解码后，最多 6 张 —— 够用，且不会把 frames.jsonl 撑爆成一坨。
+ */
+const IMG_MAX_COUNT = 6;
+const IMG_MAX_BYTES = 8 * 1024 * 1024;
+
+function parseImages(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out = [];
+  for (const item of raw.slice(0, IMG_MAX_COUNT)) {
+    if (!item || typeof item !== 'object') continue;
+    let mt = String(item.mediaType || item.media_type || '').trim().toLowerCase();
+    if (!mt) mt = 'image/png';
+    if (!/^image\/(png|jpe?g|gif|webp)$/.test(mt)) continue;
+    let data = String(item.data || '').trim();
+    if (!data) continue;
+    // 允许前端带 data:image/png;base64, 前缀
+    const comma = data.indexOf(',');
+    if (data.startsWith('data:') && comma > 0) data = data.slice(comma + 1);
+    if (!/^[A-Za-z0-9+/=\r\n]+$/.test(data)) continue;
+    const approxBytes = Math.floor((data.length * 3) / 4);
+    if (approxBytes > IMG_MAX_BYTES) continue;
+    out.push({ mediaType: mt, data });
+  }
+  return out;
+}
 // ★ 2026-11-11：出站的只读视图（发了几条 / 最近发了什么）。与 events 同一个形状：只读、脱敏。
 import { outboxView } from '../adapters/outbox.mjs';
 // ★ 2026-11-11：QQ 只读面的接线视图（/api/qq）。只读工具自己定义在 adapters/qq/ 里，
@@ -222,6 +256,16 @@ const CFG_RESTART_WHY = {
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
   harness: '默认步数上限与死循环守卫在启动时读取配置；对话页可随时按单回合实时覆盖步数上限。',
 };
+
+/**
+ * 已经做到热生效的配置组。
+ * ★ llm 组的字段改完由 POST /api/config 直接调用 LlmClient.reload() 原地生效，
+ *   因此**不再需要重启 Core** —— 这里把它们从「需重启」里摘出来，
+ *   界面就不会再误导用户去重启。
+ * ★ 其余组仍要求重启：context/persona/events/server 那些改动牵连调度器、
+ *   索引器、监听端口的重建，没有热重载路径。
+ */
+const HOT_RELOAD_GROUPS = new Set(['llm']);
 
 /**
  * 字段表 —— 参数页和设置页都由它渲染。
@@ -552,7 +596,7 @@ function loadEffective() {
 function describeField(fd, fileData, eff) {
   const out = {
     key: fd.key, label: fd.label, type: fd.type, note: fd.note,
-    restart: fd.restart !== false,
+    restart: fd.restart !== false && !HOT_RELOAD_GROUPS.has(fd.group),
     restartWhy: CFG_RESTART_WHY[fd.group] || '',
     wired: fd.wired !== false,
     envVar: CONFIG_ENV[fd.key] || null,
@@ -2527,6 +2571,24 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const matchAll = verify.every((x) => x.match);
         const restartRequired = changed.filter((c) => c.restart);
 
+        // ★ llm 组热生效：只碰 llm.* 的字段就重新读配置并原地 reload。
+        //   ★ 刻意**不**热重载其它组 —— 那些牵连调度器/索引器/端口重建，风险大于收益。
+        const hotReloaded = [];
+        const llmTouched = changed.some((c) =>
+          String((c && (c.field || c.key)) || '').startsWith('llm.'));
+        if (llmTouched) {
+          try {
+            const effNow = loadConfig(configFile());
+            const client = loop && loop.llm;
+            if (client && typeof client.reload === 'function') {
+              client.reload(effNow.llm || {});
+              hotReloaded.push('llm');
+            }
+          } catch (e) {
+            hotReloaded.push('llm(失败: ' + String((e && e.message) || e).slice(0, 80) + ')');
+          }
+        }
+
         // ★ 写成功但读回对不上 —— 必须报出来，不能报成功。
         if (!matchAll) {
           return json(res, 500, {
@@ -2557,8 +2619,45 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
       }
 
-      // —— 会话列表 ——
+      // —— 会话列表（?archived=1 时列已归档的那些）——
       if (p === '/api/sessions' && req.method === 'GET') {
+        const wantArchived = url.searchParams.get('archived') === '1';
+        if (wantArchived) {
+          // 归档区的会话不在 store.root 下，直接在磁盘上扫 sessions-archive/。
+          // 每个会话目录里 frames.jsonl 的首行就是 header（含 id/createdAt/cwd）。
+          const arcRoot = path.join(path.dirname(store.root), 'sessions-archive');
+          const out = [];
+          try {
+            const ents = fs.readdirSync(arcRoot, { withFileTypes: true });
+            for (const e of ents) {
+              if (!e.isDirectory()) continue;
+              const dir = path.join(arcRoot, e.name);
+              let header = null;
+              let bytes = 0;
+              try {
+                const fj = path.join(dir, 'frames.jsonl');
+                const st = fs.statSync(fj);
+                bytes = st.size;
+                const fd = fs.openSync(fj, 'r');
+                const buf = Buffer.alloc(4096);
+                const n = fs.readSync(fd, buf, 0, 4096, 0);
+                fs.closeSync(fd);
+                const first = buf.subarray(0, n).toString('utf8').split('\n')[0];
+                header = JSON.parse(first);
+              } catch {}
+              out.push({
+                id: e.name,
+                title: header && header.title ? header.title : null,
+                cwd: header && header.cwd ? header.cwd : null,
+                createdAt: header && header.createdAt ? header.createdAt : 0,
+                bytes,
+                archived: true,
+              });
+            }
+          } catch {}
+          out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          return json(res, 200, { sessions: out, archived: true });
+        }
         const nowMs = Date.now();
         if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
           if (kernel && kernel.isReady && kernel.isReady()) {
@@ -2579,6 +2678,328 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         //   顺序：请求给的 → config.workspace → <安装根>/workspace。分发版永远落在安装根里。
         const h = store.create(body.cwd || config.workspace || path.join(appRoot(), 'workspace'), body.persona || null);
         return json(res, 200, { session: h });
+      }
+
+      // —— 保存某个供应商的模型清单（增删快捷模型用）——
+      //   这里只管「这个供应商有哪些模型」，不管「现在用哪个」——
+      //   选哪个是设置页外面那排快捷芯片的事。
+      if (p === '/api/llm/provider-models' && req.method === 'POST') {
+        const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1'];
+        const addr = String((req.socket && req.socket.remoteAddress) || '');
+        if (LOOP.indexOf(addr) < 0) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const providerId = String((body && body.provider) || '').trim();
+        const modelsRaw = (body && body.models) || [];
+        if (!providerId) return json(res, 400, { ok: false, error: '缺 provider' });
+        if (!Array.isArray(modelsRaw)) return json(res, 400, { ok: false, error: 'models 必须是数组' });
+        const models = [];
+        for (const m of modelsRaw) {
+          const v = String(m || '').trim();
+          if (v && models.indexOf(v) < 0) models.push(v);
+        }
+
+        const cfgFile = path.join(appRoot(), 'config.json');
+        let cfgObj = {};
+        try {
+          cfgObj = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        } catch {
+          return json(res, 500, { ok: false, error: '读不到 config.json' });
+        }
+        cfgObj.llm = cfgObj.llm && typeof cfgObj.llm === 'object' ? cfgObj.llm : {};
+        const dict = (cfgObj.llm.providers && typeof cfgObj.llm.providers === 'object' && !Array.isArray(cfgObj.llm.providers))
+          ? cfgObj.llm.providers
+          : {};
+
+        const prev = dict[providerId] && typeof dict[providerId] === 'object' ? dict[providerId] : {};
+        // 内置供应商第一次被改时，补一条最小 spec（不覆盖它已有的字段）
+        dict[providerId] = {
+          ...prev,
+          provider: providerId,
+          models,
+          ...(prev.createdAt ? {} : { modelsUpdatedAt: Date.now() }),
+        };
+        cfgObj.llm.providers = dict;
+
+        try {
+          fs.writeFileSync(cfgFile, JSON.stringify(cfgObj, null, 2) + '\n', 'utf8');
+        } catch (e) {
+          return json(res, 500, { ok: false, error: '写入失败：' + String((e && e.message) || e) });
+        }
+        // 立刻让运行中的 LlmClient 跟上
+        try {
+          if (llm && typeof llm.reloadProviders === 'function') {
+            const reload = {};
+            for (const [k, v] of Object.entries(dict)) {
+              reload[k] = { ...v, apiKey: v.apiKey || (k === String((config && config.llm && config.llm.provider) || '') ? (config && config.llm && config.llm.apiKey) || '' : '') };
+            }
+            llm.reloadProviders(reload);
+          }
+        } catch { /* 内存同步失败不影响落盘 */ }
+
+        return json(res, 200, { ok: true, provider: providerId, models, count: models.length });
+      }
+
+      // —— 探测某个端点上可用的模型清单 ——
+      // 给「新增自定义供应商」表单用：填完 Base URL + Key 点一下就能把模型列表拉出来多选，
+      // 省得一个一个手打。拉不到也不要紧 —— 表单里始终保留手动输入。
+      //   POST /api/llm/probe-models { baseUrl, apiKey, protocol }
+      if (p === '/api/llm/probe-models' && req.method === 'POST') {
+        const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:7f00:1'];
+        const addr = String((req.socket && req.socket.remoteAddress) || '');
+        if (LOOP.indexOf(addr) < 0) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const baseUrl = String((body && body.baseUrl) || '').trim().replace(/\/+$/, '');
+        let apiKey = String((body && body.apiKey) || '').trim();
+        const protocol = String((body && body.protocol) || 'openai').trim().toLowerCase();
+        // ★ 前端拿不到明文 key（存在 DPAPI 里，界面只回「有没有配」）。
+        //   所以请求没显式给 key 时，用**配置层已经解好的**那把：
+        //   loadConfig() 会把 llm.apiKeyRef（dpapi:xxx / env:XXX）解析成明文塞进
+        //   config.llm.apiKey，只留内存、不落盘。这是唯一能拿到真值的入口。
+        if (!apiKey) {
+          try {
+            const provId = String((body && body.provider) || '');
+            const provSpec = provId && config && config.llm && config.llm.providers
+              ? config.llm.providers[provId]
+              : null;
+            apiKey = String((provSpec && provSpec.apiKey) || '')
+              || String((config && config.llm && config.llm.apiKey) || '');
+          } catch { /* 拿不到就当没 key */ }
+        }
+        if (!/^https?:\/\//i.test(baseUrl)) {
+          return json(res, 400, { ok: false, error: 'Base URL 必须 http(s):// 开头' });
+        }
+
+        // 按协议拼 models 端点
+        let url;
+        const headers = { Accept: 'application/json' };
+        if (protocol === 'anthropic') {
+          url = baseUrl + '/v1/models';
+          if (apiKey) {
+            headers['x-api-key'] = apiKey;
+            headers['anthropic-version'] = '2023-06-01';
+          }
+        } else if (protocol === 'gemini') {
+          url = baseUrl + '/v1beta/models' + (apiKey ? ('?key=' + encodeURIComponent(apiKey)) : '');
+        } else {
+          url = baseUrl + '/models';
+          if (apiKey) headers['Authorization'] = 'Bearer ' + apiKey;
+        }
+
+        let resp;
+        try {
+          resp = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(12000) });
+        } catch (e) {
+          return json(res, 200, {
+            ok: false,
+            error: '连不上：' + String((e && e.message) || e),
+            hint: '检查 Base URL 是否可达（本机中转也可能是协议/端口不对）',
+          });
+        }
+        if (!resp.ok) {
+          const t = await resp.text().catch(() => '');
+          return json(res, 200, {
+            ok: false,
+            error: '端点返回 HTTP ' + resp.status,
+            detail: String(t || '').slice(0, 300),
+            hint: resp.status === 401 || resp.status === 403
+              ? '鉴权没过 —— Key 可能不对，或这个端点不认这种鉴权头'
+              : (resp.status === 404 ? '这个地址下没有 models 端点' : ''),
+          });
+        }
+        let payload;
+        try {
+          payload = await resp.json();
+        } catch {
+          return json(res, 200, { ok: false, error: '返回的不是 JSON' });
+        }
+
+        // 三种常见形状都认
+        const raw = Array.isArray(payload && payload.data)
+          ? payload.data
+          : (Array.isArray(payload && payload.models) ? payload.models : (Array.isArray(payload) ? payload : []));
+        const ids = [];
+        for (const m of raw) {
+          const id = typeof m === 'string'
+            ? m
+            : String((m && (m.id || m.name || m.model)) || '').trim();
+          if (!id) continue;
+          // gemini 会返回 models/gemini-2.5-pro 这种，去掉前缀
+          const clean = id.replace(/^models\//, '');
+          if (clean && ids.indexOf(clean) < 0) ids.push(clean);
+        }
+        ids.sort();
+        return json(res, 200, { ok: true, models: ids, count: ids.length, endpoint: url });
+      }
+
+      // —— 自定义供应商：增 / 改 / 删 ——
+      // ★ 为什么不能走 /api/config：llm.providers 是字典结构，而 config 的
+      //   CFG_FIELD_INDEX 只登记扁平字段（打错一个字就拒）。这里单独开一条，
+      //   写进 config.json 的 llm.providers —— 后端的 listSelectableModels 本来就会
+      //   遍历这个字典（llm/providers.mjs:334），所以存进去就自动出现在供应商列表里。
+      if (p === '/api/llm/custom-providers' && req.method === 'POST') {
+        const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1'];
+        const addr = String((req.socket && req.socket.remoteAddress) || '');
+        if (LOOP.indexOf(addr) < 0) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const action = String((body && body.action) || 'save').trim();
+
+        const cfgFile = path.join(appRoot(), 'config.json');
+        let cfgObj = {};
+        try {
+          cfgObj = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        } catch {
+          return json(res, 500, { ok: false, error: '读不到 config.json' });
+        }
+        cfgObj.llm = cfgObj.llm && typeof cfgObj.llm === 'object' ? cfgObj.llm : {};
+        const dict = (cfgObj.llm.providers && typeof cfgObj.llm.providers === 'object' && !Array.isArray(cfgObj.llm.providers))
+          ? cfgObj.llm.providers
+          : {};
+
+        if (action === 'remove') {
+          const rid = String((body && body.id) || '').trim();
+          if (!rid) return json(res, 400, { ok: false, error: '缺 id' });
+          if (!dict[rid]) return json(res, 404, { ok: false, error: '没有这个自定义供应商' });
+          delete dict[rid];
+        } else {
+          const spec = (body && body.spec) || {};
+          const id = String(spec.id || '').trim();
+          if (!/^[A-Za-z0-9_-]{2,40}$/.test(id)) {
+            return json(res, 400, { ok: false, error: 'id 只能用字母数字下划线连字符，2~40 位' });
+          }
+          const name = String(spec.name || '').trim();
+          const baseUrl = String(spec.baseUrl || '').trim();
+          const protocol = String(spec.protocol || 'openai').trim().toLowerCase();
+          if (!name) return json(res, 400, { ok: false, error: '名字不能为空' });
+          if (!/^https?:\/\//i.test(baseUrl)) {
+            return json(res, 400, { ok: false, error: 'Base URL 必须 http(s):// 开头' });
+          }
+          if (['openai', 'anthropic', 'gemini'].indexOf(protocol) < 0) {
+            return json(res, 400, { ok: false, error: '协议只能是 openai / anthropic / gemini' });
+          }
+          const modelId = String(spec.model || '').trim();
+          // 内置预设的 id 不许占用（否则会盖掉官方那份）
+          const BUILTIN = ['deepseek-official', 'deepseek-anthropic', 'openai', 'anthropic', 'gemini'];
+          if (BUILTIN.indexOf(id) >= 0) {
+            return json(res, 400, { ok: false, error: '不能占用内置供应商 id：' + id });
+          }
+          const prev = dict[id] && typeof dict[id] === 'object' ? dict[id] : null;
+          const keyVal = String(spec.apiKey || '').trim();
+          const modelsArr = Array.isArray(spec.models)
+            ? spec.models.map((m) => String(m).trim()).filter(Boolean)
+            : [];
+          dict[id] = {
+            provider: id,
+            providerName: name,
+            protocol,
+            baseUrl,
+            ...(modelId ? { model: modelId } : {}),
+            ...(modelsArr.length ? { models: modelsArr } : {}),
+            // ★ 自定义供应商的 key 直接存在 llm.providers[id].apiKey 里（和顶层 llm.apiKey 同一套行为）。
+            //   留空时不写这条，保留上一次的 —— 否则编辑一下就把 key 抹了。
+            ...(keyVal ? { apiKey: keyVal } : (prev && prev.apiKey ? { apiKey: prev.apiKey } : {})),
+            enabled: true,
+            custom: true,
+            // 首次创建记时间，之后编辑保留原值 —— 前端靠它把自定义卡片按加入顺序排
+            createdAt: (prev && prev.createdAt) || Date.now(),
+          };
+        }
+
+        cfgObj.llm.providers = dict;
+        // ★ 立刻让运行中的 LlmClient 跟上 —— 否则设置页重拉清单还是旧的那份
+        //   （listProviders() 读的是内存 Map，不是磁盘 config.json）。
+        try {
+          if (action === 'remove') {
+            if (llm && typeof llm.removeProvider === 'function') llm.removeProvider(String((body && body.id) || '').trim());
+          } else if (llm && typeof llm.reloadProviders === 'function') {
+            llm.reloadProviders(dict);
+          }
+        } catch { /* 内存同步失败不影响落盘 */ }
+        try {
+          fs.writeFileSync(cfgFile, JSON.stringify(cfgObj, null, 2) + '\n', 'utf8');
+        } catch (e) {
+          return json(res, 500, { ok: false, error: '写入失败：' + String((e && e.message) || e) });
+        }
+        return json(res, 200, {
+          ok: true,
+          action,
+          providers: Object.keys(dict),
+          restartRequired: true,
+          restartNote: '供应商列表在下次请求时按 config.json 重新计算；当前会话模型已选定，需重选或重启才会切换',
+        });
+      }
+
+      // —— 会话归档 / 删除 ——      // —— 会话归档 / 删除 ——
+      // ★ 2026-12-06：给原生客户端的会话右键菜单用。
+      //   POST   /api/sessions/<id>/archive  归档（挪到 <dataDir>/sessions-archive/<id>，可恢复）
+      //   DELETE /api/sessions/<id>          彻底删除（不可恢复）
+      //   ★ 两者都只接受回环请求 —— 会话是主人自己的东西，不该让局域网里的人删。
+      {
+        const mArchive = p.match(/^\/api\/sessions\/([\w-]+)\/archive$/);
+        if (mArchive && req.method === 'POST') {
+          const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1'];
+          const addr = String((req.socket && req.socket.remoteAddress) || '');
+          if (LOOP.indexOf(addr) < 0) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          const id = decodeURIComponent(mArchive[1]);
+          let ok = false;
+          try {
+            ok = typeof store.archive === 'function' ? store.archive(id) : false;
+          } catch (e) {
+            return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+          }
+          if (!ok) return json(res, 404, { ok: false, error: '会话不存在或归档失败' });
+          return json(res, 200, { ok: true, archived: id });
+        }
+
+        // POST /api/sessions/<id>/restore —— 把归档的会话挪回 sessions/
+        const mRestore = p.match(/^\/api\/sessions\/([\w-]+)\/restore$/);
+        if (mRestore && req.method === 'POST') {
+          const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1'];
+          const addr = String((req.socket && req.socket.remoteAddress) || '');
+          if (LOOP.indexOf(addr) < 0) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          const id = decodeURIComponent(mRestore[1]);
+          const arcRoot = path.join(path.dirname(store.root), 'sessions-archive');
+          const src = path.join(arcRoot, id);
+          const dest = path.join(store.root, id);
+          if (!fs.existsSync(src)) return json(res, 404, { ok: false, error: '归档里没有这个会话' });
+          if (fs.existsSync(dest)) return json(res, 409, { ok: false, error: '会话已存在，未覆盖' });
+          try {
+            fs.renameSync(src, dest);
+          } catch (e) {
+            return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+          }
+          return json(res, 200, { ok: true, restored: id });
+        }
+
+        const mDelete = p.match(/^\/api\/sessions\/([\w-]+)$/);
+        if (mDelete && req.method === 'DELETE') {
+          const LOOP = ['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1'];
+          const addr = String((req.socket && req.socket.remoteAddress) || '');
+          if (LOOP.indexOf(addr) < 0) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          const id = decodeURIComponent(mDelete[1]);
+          let ok = false;
+          let where = 'live';
+          try {
+            ok = typeof store.remove === 'function' ? store.remove(id) : false;
+          } catch (e) {
+            return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+          }
+          // 正常区没有 → 去归档箱里找。归档的会话同样应该能被彻底删除。
+          if (!ok) {
+            const arcRoot = path.join(path.dirname(store.root), 'sessions-archive');
+            const arcDir = path.join(arcRoot, id);
+            if (fs.existsSync(arcDir)) {
+              try {
+                fs.rmSync(arcDir, { recursive: true, force: true });
+                ok = true;
+                where = 'archive';
+              } catch (e) {
+                return json(res, 500, { ok: false, error: String((e && e.message) || e) });
+              }
+            }
+          }
+          if (!ok) return json(res, 404, { ok: false, error: '会话不存在或删除失败' });
+          return json(res, 200, { ok: true, deleted: id, from: where });
+        }
       }
 
       // —— 读会话帧（支持 ?tail=200 高速尾读，优先走 Rust 内核或轻量尾读，不把 347MB 整文件载入 V8 堆） ——
@@ -2779,8 +3200,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const sessionId = String((body && body.sessionId) || '').trim();
         const continueTurn = Boolean(body && body.continueTurn === true);
         const text = String((body && body.text) || '').trim();
-        if (!sessionId || (!continueTurn && !text)) {
-          return json(res, 400, { error: '缺 sessionId 或 text' });
+        // ★ 图片：前端直接给 base64（不落盘、不走上传接口）。
+        //   形状：[{ mediaType: 'image/png', data: '<base64>' }]，上限见 maxBodyBytes。
+        const images = parseImages(body && body.images);
+        // ★ 图片进模型的通道是 turnOpts.latestImages，不是帧字段。
+        //   context-manager 会把它挂到「本轮锚点那条 user 消息」上，
+        //   多步工具循环里也不丢；形状按它期望的 content block。
+        const turnImages = images.map((im) => ({
+          type: 'image',
+          mediaType: im.mediaType,
+          data: im.data,
+        }));
+        if (!sessionId || (!continueTurn && !text && images.length === 0)) {
+          return json(res, 400, { error: '缺 sessionId 或 text/images' });
         }
 
         const rawMaxSteps = body ? body.maxSteps : undefined;
@@ -2806,8 +3238,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        if (text) {
-          store.append(sessionId, FRAME.USER, continueTurn ? { text, continueTurn: true } : { text });
+        if (text || images.length) {
+          const payload = { text };
+          if (images.length) payload.images = images;
+          if (continueTurn) payload.continueTurn = true;
+          store.append(sessionId, FRAME.USER, payload);
         } else if (continueTurn) {
           store.append(sessionId, FRAME.USER, {
             text: '请继续执行上一步未完成的任务，沿当前进度无缝推进。',
@@ -2851,6 +3286,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               ...(reqProvider ? { provider: reqProvider } : {}),
               ...(reqModel ? { model: reqModel } : {}),
               ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+              ...(turnImages.length ? { turnOpts: { latestImages: turnImages } } : {}),
               onEvent: (e) => send(e),
             });
           } catch (e) {

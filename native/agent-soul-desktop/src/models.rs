@@ -2027,6 +2027,9 @@ pub struct SessionFrame {
     pub message: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
+    /// 该帧附带的图片（用户发图时写进帧里）
+    #[serde(default)]
+    pub images: Vec<ImageView>,
     #[serde(default)]
     pub steer: Option<bool>,
     #[serde(default)]
@@ -2705,6 +2708,12 @@ pub struct LlmProviderInfo {
     pub base_url: String,
     #[serde(default)]
     pub default_model: String,
+    /// 是否用户自定义（内置预设为 false）
+    #[serde(default)]
+    pub custom: bool,
+    /// 创建时间（毫秒，自定义卡片排序用；内置为 0）
+    #[serde(default)]
+    pub created_at: i64,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -4705,6 +4714,21 @@ pub struct TurnRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<String>,
+    /// 随消息一起发的图片（base64 内嵌，不落盘）。
+    /// ★ 空数组时不序列化 —— 保持历史请求体形状完全不变。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageView>,
+}
+
+/// 一张待发送的图片：媒体类型 + base64 数据（不含 data: 前缀）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageView {
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub data: String,
 }
 
 #[allow(dead_code)]
@@ -4723,6 +4747,7 @@ impl TurnRequest {
             provider: None,
             model: None,
             reasoning_effort: None,
+            images: Vec::new(),
         }
     }
 
