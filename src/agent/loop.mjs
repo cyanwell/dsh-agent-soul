@@ -310,6 +310,16 @@ export class AgentLoop {
   /** 把帧转成 OpenAI 消息（自动合并连续并发 TOOL_CALL 帧以符合 OpenAI/Anthropic 批调用协议） */
   #framesToMessages(frames) {
     const msgs = [];
+    const mergeContinuityToUser = (txt) => {
+      const clean = String(txt || '').trim();
+      if (!clean) return;
+      const prev = msgs.length ? msgs[msgs.length - 1] : null;
+      if (prev && prev.role === 'user') {
+        prev.content = [clean, String(prev.content || '')].filter(Boolean).join('\n\n');
+      } else {
+        msgs.push({ role: 'user', content: clean });
+      }
+    };
     for (const f of frames) {
       switch (f.type) {
         case FRAME.USER:
@@ -319,7 +329,18 @@ export class AgentLoop {
           msgs.push({ role: 'assistant', content: f.text || '' });
           break;
         case 'summary':
-          msgs.push({ role: 'system', content: String(f.text || '') });
+          if (f.kind === 'dejavu-continuity') {
+            mergeContinuityToUser(f.text);
+          } else {
+            msgs.push({ role: 'system', content: String(f.text || '') });
+          }
+          break;
+        case FRAME.SYSTEM:
+          if (f.kind === 'dejavu-continuity') {
+            mergeContinuityToUser(f.text);
+          } else {
+            msgs.push({ role: 'system', content: String(f.text || '') });
+          }
           break;
         case FRAME.TOOL_CALL: {
           const tc = {
@@ -511,6 +532,35 @@ export class AgentLoop {
     let steps = 0;
     let lastText = '';
     let nearLimitNotified = false;
+
+    // 既视感 3.0 插件解耦接入：新会话初始化仅首轮一次性注入，以普通上下文帧落盘
+    // （FRAME.SYSTEM kind='dejavu-continuity'），并入首轮对话历史，与其余上下文等同，
+    // 在触发压缩检查点或预算裁剪时按普通历史正常压缩
+    const pluginHost = this.__pluginHost || globalThis.__pluginHost || null;
+    const continuitySvc = this.__dejavuContinuity
+      || (pluginHost && typeof pluginHost.getService === 'function'
+        ? pluginHost.getService('dejavuContinuity')
+        : null);
+    if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
+      try {
+        const existing = this.store.recent(sessionId, 40);
+        const hasAssistant = existing.some((f) => f && f.type === FRAME.ASSISTANT);
+        const hasInit = existing.some((f) => f && f.kind === 'dejavu-continuity');
+        if (!hasAssistant && !hasInit) {
+          const firstUser = existing.find((f) => f && f.type === FRAME.USER);
+          const firstUserText = firstUser ? String(firstUser.text || '') : '';
+          const r = continuitySvc.consume({
+            host: 'soul',
+            sessionId,
+            isNewSession: true,
+            firstUserText,
+          });
+          if (r && r.injected && r.text) {
+            this.store.append(sessionId, FRAME.SYSTEM, { kind: 'dejavu-continuity', text: r.text });
+          }
+        }
+      } catch { /* 初始化失败绝不阻塞正常对话 */ }
+    }
 
     // 智能死循环守卫状态
     let lastCallSig = null;

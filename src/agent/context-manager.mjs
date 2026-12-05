@@ -441,7 +441,8 @@ export function selectActiveWindowFrames(frames) {
 
   let lastSummaryIdx = -1;
   for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i] && list[i].type === SUMMARY_FRAME_TYPE) {
+    // 既视感 3.0 新会话初始化帧（kind='dejavu-continuity'）不是压缩检查点，不得截断它前面的首条 USER 帧
+    if (list[i] && list[i].type === SUMMARY_FRAME_TYPE && list[i].kind !== 'dejavu-continuity') {
       lastSummaryIdx = i;
       break;
     }
@@ -529,9 +530,15 @@ export function buildCheckpointSummaryText({
 
   for (const f of list) {
     if (!f) continue;
-    if (f.type === SUMMARY_FRAME_TYPE && f.text) {
+    if (f.type === SUMMARY_FRAME_TYPE && f.kind === 'dejavu-continuity' && f.text) {
+      const s = cleanSnippet(f.text, 120);
+      if (s) userNotes.push(s);
+    } else if (f.type === SUMMARY_FRAME_TYPE && f.text) {
       const prevLine = String(f.text).split('\n').find((l) => l.includes('门牌') || l.includes('v4log:'));
       if (prevLine) assistantNotes.push('继承前序检查点：' + prevLine.trim().slice(0, 120));
+    } else if (f.type === FRAME.SYSTEM && f.kind === 'dejavu-continuity' && f.text) {
+      const s = cleanSnippet(f.text, 120);
+      if (s) userNotes.push(s);
     } else if (f.type === FRAME.USER) {
       const s = cleanSnippet(f.text, 120);
       if (s) {
@@ -853,6 +860,36 @@ function pushMergedUserMessage(msgs, text, images = null) {
   }
 }
 
+/**
+ * 将一次性会话初始化上下文并入首条 user 消息前缀（或作为普通 user 消息入列）：
+ * 与其余对话历史完全等同，绝不升格为 role='system' 或 leadingCheckpoint，
+ * 以便跨协议留在对话正文且在预算裁剪 / 检查点压缩时被正常压缩。
+ */
+function prependToLastOrPushUser(msgs, text) {
+  const txt = String(text == null ? '' : text).trim();
+  if (!txt) return;
+  const prev = msgs.length ? msgs[msgs.length - 1] : null;
+  if (prev && prev.role === 'user') {
+    if (Array.isArray(prev.content)) {
+      const blocks = prev.content.slice();
+      const firstText = blocks.findIndex((b) => b && b.type === 'text');
+      if (firstText >= 0) {
+        blocks[firstText] = {
+          ...blocks[firstText],
+          text: [txt, blocks[firstText].text].filter(Boolean).join('\n\n'),
+        };
+      } else {
+        blocks.unshift({ type: 'text', text: txt });
+      }
+      prev.content = blocks;
+    } else {
+      prev.content = [txt, String(prev.content || '')].filter(Boolean).join('\n\n');
+    }
+    return;
+  }
+  pushMergedUserMessage(msgs, txt);
+}
+
 /** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
 export function framesToDialogWithMeta(frames, { latestImages = null, anchorUserSeq = null } = {}) {
   const list = Array.isArray(frames) ? frames : [];
@@ -874,9 +911,18 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         msgs.push({ role: 'assistant', content: f.text || '' });
         break;
       case SUMMARY_FRAME_TYPE:
-        msgs.push({ role: 'system', content: String(f.text || '') });
+        if (f.kind === 'dejavu-continuity') {
+          prependToLastOrPushUser(msgs, String(f.text || ''));
+        } else {
+          msgs.push({ role: 'system', content: String(f.text || '') });
+        }
         break;
       case FRAME.SYSTEM:
+        // 既视感 3.0 新会话初始化帧：只注入一次，作为普通对话上下文并入首轮 user 消息（与其余历史等同，可正常被压缩）
+        if (f.kind === 'dejavu-continuity') {
+          prependToLastOrPushUser(msgs, String(f.text || ''));
+          break;
+        }
         msgs.push({ role: 'system', content: String(f.text || '') });
         break;
       case FRAME.TOOL_CALL: {

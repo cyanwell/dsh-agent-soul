@@ -706,6 +706,7 @@ export class PluginHost {
         existing.category = String(mf.category || 'custom');
         existing.capabilities = capabilities;
         existing.requires = requires;
+        if (mf.meta && typeof mf.meta === 'object') existing.meta = { ...mf.meta };
         existing.dirPath = pluginDir;
         existing.main = mainRel;
         existing.entryPath = absEntry;
@@ -812,6 +813,7 @@ export class PluginHost {
         if (mf && mf.category) record.category = String(mf.category);
         if (mf && Array.isArray(mf.capabilities)) record.capabilities = mf.capabilities.map(String);
         if (mf && Array.isArray(mf.requires)) record.requires = mf.requires.map(String);
+        if (mf && mf.meta && typeof mf.meta === 'object') record.meta = { ...mf.meta };
       } else if (absEntry) {
         absEntry = resolveSafeEntry(record.dirPath, record.main || 'index.mjs');
       }
@@ -1783,6 +1785,15 @@ export class PluginHost {
     const services = owned ? [...owned.services] : [];
     const timers = rec.activeCtx ? rec.activeCtx.getTimerCount() : 0;
 
+    const rawUi = rec.meta && rec.meta.ui && typeof rec.meta.ui === 'object' ? rec.meta.ui : null;
+    const ui = rawUi
+      ? {
+          nativePanel: rawUi.nativePanel ? String(rawUi.nativePanel).slice(0, 48) : null,
+          webUrl: rawUi.webUrl && String(rawUi.webUrl).startsWith('/') ? String(rawUi.webUrl).slice(0, 160) : null,
+          navLabel: rawUi.navLabel ? String(rawUi.navLabel).slice(0, 32) : null,
+        }
+      : null;
+
     return {
       id: rec.id,
       name: rec.name,
@@ -1798,6 +1809,7 @@ export class PluginHost {
       diskBacked: Boolean(rec.entryPath),
       capabilities: [...(rec.capabilities || [])],
       requires: [...(rec.requires || [])],
+      ui,
       activatedAt: rec.activatedAt,
       lastReloadAt: rec.lastReloadAt,
       lastError: rec.lastError,
