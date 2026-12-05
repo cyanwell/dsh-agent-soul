@@ -152,6 +152,8 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/avatars' || p.indexOf('/api/avatars/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/plugins' || p.indexOf('/api/plugins/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/p' || p.indexOf('/api/p/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  // ★ PR #44 安全补强：既视感 /api/dejavu/* 兼容别名写面必须同级走宿主鉴权（仅保留只读 /recall 与 GET）
+  if ((p === '/api/dejavu' || p.indexOf('/api/dejavu/') === 0) && m !== 'GET' && m !== 'HEAD' && p !== '/api/dejavu/recall') return true;
   if ((p === '/api/federation' || p.indexOf('/api/federation/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/harness' || p.indexOf('/api/harness/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   if ((p === '/api/dsh-turbo' || p.indexOf('/api/dsh-turbo/') === 0) && m !== 'GET' && m !== 'HEAD') return true;

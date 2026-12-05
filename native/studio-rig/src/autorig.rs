@@ -53,6 +53,9 @@ pub struct AutoRigOptions {
     /// 默认 `false` 保持标准分层 PSD 与内置 16 层 Demo 角色静息态有嘴；
     /// 单图自动拆层因原画脸层已带闭口微笑线，置为 `true` 隐去合成口腔并在张嘴时丝滑浮现牙舌。
     pub hide_mouth_interior_when_closed: bool,
+    /// 工业双态嘴型开关：静息态由 `MouthLip` 呈现原画闭口微笑线并隐藏 `MouthInterior`，
+    /// 张嘴时 `MouthLip` 平滑淡出并由 `MouthInterior + Teeth + Tongue` 接管（默认 `false` 保持传统 PSD 兼容）。
+    pub industrial_dual_mouth: bool,
 }
 
 impl Default for AutoRigOptions {
@@ -64,6 +67,7 @@ impl Default for AutoRigOptions {
             preset_override: None,
             layer_overrides: HashMap::new(),
             hide_mouth_interior_when_closed: false,
+            industrial_dual_mouth: false,
         }
     }
 }
@@ -553,6 +557,17 @@ pub fn auto_rig_from_layers(
     let has_left_arm = arm_upper_l_rect.is_some() || arm_forearm_l_rect.is_some();
     let has_right_arm = arm_upper_r_rect.is_some() || arm_forearm_r_rect.is_some();
     let has_skirt = skirt_rect.is_some();
+    let has_neck = part_bounds.contains_key(&SemanticPart::Neck);
+
+    // 仅当调用方显式启用工业双态嘴型且图层具备独立 MouthInterior + 细长闭口微笑线 MouthLip 时开启交叉淡出
+    let dual_mouth_mode = options.industrial_dual_mouth
+        && match (
+            part_bounds.get(&SemanticPart::MouthInterior),
+            part_bounds.get(&SemanticPart::MouthLip),
+        ) {
+            (Some(mi), Some(ml)) => ml.height() < mi.height() * 0.78,
+            _ => false,
+        };
 
     let iris_l_center = part_bounds
         .get(&SemanticPart::EyeIrisLeft)
@@ -662,6 +677,12 @@ pub fn auto_rig_from_layers(
         deformers.push(def_skirt);
     }
 
+    // Depth 4: 颈部柔性跟随 Warp（底部钉死锁骨衣领，顶部藏于下巴后柔和随头微动，转头不断脖）
+    if has_neck {
+        let def_neck = build_neck_follow_deformer(neck_rect.expand(12.0, 12.0), face_rect, turn);
+        deformers.push(def_neck);
+    }
+
     // Depth 4: HeadRotation (绕颈颌交界处歪头)
     let head_pivot = [face_rect.cx(), neck_rect.y0 + neck_rect.height() * 0.25];
     let def_head_rot = DeformerNode {
@@ -732,27 +753,27 @@ pub fn auto_rig_from_layers(
     let def_eye_gaze = build_eye_gaze_deformer(eyes_rect.expand(16.0, 14.0));
     deformers.push(def_eye_gaze);
 
-    // Depth 6: MouthGroup
+    // Depth 6: MouthGroup（共享统一 3D 头部球面投影，与下巴/脸颊零漂移且保持自然前景立体视差）
     let def_mouth_group = build_facial_feature_parallax_deformer(
         "def_mouth_group",
         "MouthGroup",
         "def_head_container",
         mouth_rect.expand(16.0, 14.0),
         face_rect,
-        1.15 * turn,
-        1.10 * turn,
+        1.08,
+        turn,
     );
     deformers.push(def_mouth_group);
 
-    // Depth 6: BrowsGroup
+    // Depth 6: BrowsGroup（共享统一 3D 头部球面投影，与眼眶严格同步）
     let def_brows_group = build_facial_feature_parallax_deformer(
         "def_brows_group",
         "BrowsGroup",
         "def_head_container",
         brows_rect.expand(16.0, 12.0),
         face_rect,
-        1.08 * turn,
-        1.05 * turn,
+        1.14,
+        turn,
     );
     deformers.push(def_brows_group);
 
@@ -868,7 +889,8 @@ pub fn auto_rig_from_layers(
 
         // 挂载到拓扑 Deformer 树对应节点
         let parent_deformer_id = Some(
-            select_parent_deformer(sem, has_left_arm, has_right_arm, has_skirt).to_string(),
+            select_parent_deformer(sem, has_left_arm, has_right_arm, has_skirt, has_neck)
+                .to_string(),
         );
 
         let mut mesh = ArtMesh {
@@ -911,7 +933,8 @@ pub fn auto_rig_from_layers(
             mouth_rect,
             iris_l_center,
             iris_r_center,
-            options.hide_mouth_interior_when_closed,
+            options.hide_mouth_interior_when_closed || dual_mouth_mode,
+            dual_mouth_mode,
         );
 
         // 若 PSD 标记了 clipping 且存在明确基层，先记录基层（稍后也会按语义精确补齐眼白/口腔遮罩）
@@ -1032,7 +1055,7 @@ pub fn auto_rig_from_layers(
 
     let now = Utc::now().to_rfc3339();
     let mut metadata = BTreeMap::new();
-    metadata.insert("generator".into(), serde_json::json!("studio-rig.autorig.v2"));
+    metadata.insert("generator".into(), serde_json::json!("studio-rig.autorig.v3"));
     if let Some(pid) = applied_preset_id {
         metadata.insert("applied_rig_preset".into(), serde_json::json!(pid));
     }
@@ -1079,10 +1102,16 @@ fn select_parent_deformer(
     has_left_arm: bool,
     has_right_arm: bool,
     has_skirt: bool,
+    has_neck: bool,
 ) -> &'static str {
     match sem {
-        SemanticPart::Body | SemanticPart::Neck | SemanticPart::ArmUpper | SemanticPart::ArmForearm => {
-            "def_body_breath"
+        SemanticPart::Body | SemanticPart::ArmUpper | SemanticPart::ArmForearm => "def_body_breath",
+        SemanticPart::Neck => {
+            if has_neck {
+                "def_neck_follow"
+            } else {
+                "def_body_breath"
+            }
         }
         SemanticPart::ArmUpperLeft => {
             if has_left_arm {
@@ -1559,6 +1588,111 @@ fn build_skirt_sway_deformer(rect: RectF, amp: f32) -> DeformerNode {
     }
 }
 
+/// SoulRig v3 共享 3D 头部球面透视投影基准：
+/// 让脸颊、眼眶、眉毛、嘴巴、前刘海、侧发发根、月蝶发饰与后发全部服从同一套三维椭球旋转几何，
+/// 彻底消除 ±40° 广角转头时各图层「按不同公式各自漂移」导致的碎裂与错位！
+#[inline]
+fn project_head_sphere(
+    p: Point2,
+    face_rect: RectF,
+    z_depth: f32,
+    ax: f32,
+    ay: f32,
+    turn: f32,
+    edge_damp_strength: f32,
+) -> Point2 {
+    let cx = face_rect.cx();
+    let cy = face_rect.cy();
+    let rx = (face_rect.width() * 0.52).max(20.0);
+    let ry = (face_rect.height() * 0.54).max(20.0);
+
+    let u = (p[0] - cx) / rx;
+    let v = (p[1] - cy) / ry;
+
+    let yaw = ax * 0.19 * turn;
+    let pitch = ay * 0.145 * turn;
+
+    // 统一 3D 球面旋转：先绕 X (pitch)，再绕 Y (yaw)
+    let y1 = v * pitch.cos() - z_depth * pitch.sin();
+    let z1 = v * pitch.sin() + z_depth * pitch.cos();
+    let x2 = u * yaw.cos() + z1 * yaw.sin();
+
+    // 对宽出脸部边界的外围控制点平滑衰减边缘形变，防止网格反转折叠
+    let u_clamped = u.abs().min(1.35);
+    let v_clamped = v.abs().min(1.35);
+    let edge_damp_x = (1.0 - edge_damp_strength * u_clamped.powi(3) * 0.45).clamp(0.42, 1.0);
+    let edge_damp_y = (1.0 - edge_damp_strength * v_clamped.powi(3) * 0.35).clamp(0.50, 1.0);
+
+    let new_u = u + (x2 - u) * edge_damp_x;
+    let new_v = v + (y1 - v) * edge_damp_y;
+    [cx + new_u * rx, cy + new_v * ry]
+}
+
+/// 颈部柔性跟随 Warp（Depth 4，挂于 `def_body_breath` 下）：
+/// 底部锚死在锁骨与衣领上，顶部藏于下巴背后随头部转角柔和微动，大角度转头绝不断脖。
+fn build_neck_follow_deformer(rect: RectF, face_rect: RectF, turn: f32) -> DeformerNode {
+    let cols = 3;
+    let rows = 4;
+    let rest = make_rect_grid(rect, cols, rows);
+    let x_axis = vec![-40.0, 0.0, 40.0];
+    let y_axis = vec![-30.0, 0.0, 30.0];
+    let mut grid = KeyGrid::new(
+        vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
+        vec![x_axis.clone(), y_axis],
+    );
+    let shift_x = face_rect.width() * 0.036 * turn;
+    let shift_y = face_rect.height() * 0.022 * turn;
+
+    for (ix, &deg_x) in x_axis.iter().enumerate() {
+        let ax = wide_angle_x_factor(deg_x);
+        for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+            let mut pts = rest.clone();
+            for r in 0..rows {
+                // r = 0（下巴背后顶缘）跟随 100%，r = rows - 1（锁骨底缘）严格 0 位移
+                let top_w = (1.0 - r as f32 / (rows - 1) as f32).powf(1.45);
+                for c in 0..cols {
+                    let p = &mut pts[r * cols + c];
+                    p[0] += ax * shift_x * top_w;
+                    p[1] -= ay * shift_y * top_w;
+                }
+            }
+            grid.insert(vec![ix, iy], pts);
+        }
+    }
+
+    // 歪头时颈部顶端同步轻微侧摆
+    let tilt_dx = face_rect.width() * 0.028 * turn;
+    let mut tilt_delta = vec![[0.0f32, 0.0f32]; cols * rows];
+    for r in 0..rows {
+        let top_w = (1.0 - r as f32 / (rows - 1) as f32).powf(1.45);
+        for c in 0..cols {
+            tilt_delta[r * cols + c] = [tilt_dx * top_w, 0.0];
+        }
+    }
+
+    DeformerNode {
+        id: "def_neck_follow".into(),
+        name: "NeckFollow".into(),
+        parent_id: Some("def_body_breath".into()),
+        depth: 4,
+        enabled: true,
+        kind: DeformerKind::Warp {
+            cols,
+            rows,
+            rest_points: rest,
+            key_grid: grid,
+            blend_bindings: vec![BlendBinding {
+                id: "neck_tilt_follow".into(),
+                param_id: PARAM_ANGLE_Z.into(),
+                ref_value: 0.0,
+                peak_value: 30.0,
+                limit: BlendLimit::new(-1.0, 1.0),
+                delta: tilt_delta,
+            }],
+        },
+    }
+}
+
 fn build_head_container_deformer(rect: RectF, face_rect: RectF, turn: f32) -> DeformerNode {
     let cols = 3;
     let rows = 3;
@@ -1569,8 +1703,8 @@ fn build_head_container_deformer(rect: RectF, face_rect: RectF, turn: f32) -> De
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let shift_x = face_rect.width() * 0.045 * turn;
-    let shift_y = face_rect.height() * 0.042 * turn;
+    let shift_x = face_rect.width() * 0.030 * turn;
+    let shift_y = face_rect.height() * 0.028 * turn;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
@@ -1581,8 +1715,8 @@ fn build_head_container_deformer(rect: RectF, face_rect: RectF, turn: f32) -> De
                 for c in 0..cols {
                     let ur = c as f32 / (cols - 1) as f32 - 0.5;
                     let p = &mut pts[r * cols + c];
-                    p[0] += ax * shift_x - ax * ay * 3.0 * vr * turn;
-                    p[1] -= ay * shift_y + ax * ur * 4.0 * turn;
+                    p[0] += ax * shift_x - ax * ay * 2.2 * vr * turn;
+                    p[1] -= ay * shift_y + ax * ur * 2.8 * turn;
                 }
             }
             grid.insert(vec![ix, iy], pts);
@@ -1605,10 +1739,7 @@ fn build_head_container_deformer(rect: RectF, face_rect: RectF, turn: f32) -> De
     }
 }
 
-/// 护眼不塌脸广角 ±40° 伪 3D 转头：
-/// - 圆柱壳球面视差投影；
-/// - 近眼平顶保护带（在 ±40° 极值处自适应增强，避免鼻梁/眼眶向内塌陷）；
-/// - 斜角位姿使用统一 3D 球面旋转 `Ry(yaw) * Rx(pitch)` 共享投影面。
+/// 护眼不塌脸广角 ±40° 伪 3D 转头（SoulRig v3：与五官/前发/侧发完全同源的 3D 半椭球曲面）：
 fn build_face_nine_pose_deformer(rect: RectF, eyes_rect: RectF, turn: f32) -> DeformerNode {
     let cols = 5;
     let rows = 5;
@@ -1622,43 +1753,23 @@ fn build_face_nine_pose_deformer(rect: RectF, eyes_rect: RectF, turn: f32) -> De
 
     let cx = rect.cx();
     let cy = rect.cy();
-    let rx = rect.width() * 0.5;
-    let ry = rect.height() * 0.5;
+    let rx = (rect.width() * 0.52).max(20.0);
+    let ry = (rect.height() * 0.54).max(20.0);
     let eye_band_y = (eyes_rect.cy() - cy) / ry;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
         let wide_extra = ((deg_x.abs() - 30.0) / 10.0).clamp(0.0, 1.0);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
-            let yaw = ax * 0.17 * turn;
-            let pitch = ay * 0.15 * turn;
             let mut pts = rest.clone();
-
             for p in &mut pts {
                 let u = ((p[0] - cx) / rx).clamp(-1.0, 1.0);
                 let v = ((p[1] - cy) / ry).clamp(-1.0, 1.0);
-
-                // 单位半椭球表面深度
-                let z_base = (1.0 - 0.62 * u * u - 0.52 * v * v).max(0.08).sqrt();
-
-                // 近眼平顶保护：眼带处减缓横向曲率梯度，广角极值处加厚保护护眼不塌脸
+                let z_base = (1.0 - 0.62 * u * u - 0.52 * v * v).max(0.08).sqrt() * 0.78;
                 let eye_prox = (-((v - eye_band_y) / 0.30).powi(2)).exp();
                 let flat_strength = 0.14 + 0.08 * wide_extra;
-                let z = z_base * (1.0 - flat_strength * eye_prox) + flat_strength * eye_prox;
-
-                // 共享 3D 球面旋转投影：先绕 X (pitch)，再绕 Y (yaw)
-                let y1 = v * pitch.cos() - z * pitch.sin();
-                let z1 = v * pitch.sin() + z * pitch.cos();
-                let x2 = u * yaw.cos() + z1 * yaw.sin();
-                let _z2 = -u * yaw.sin() + z1 * yaw.cos();
-
-                // 轮廓边缘柔和收口（近边防反转折叠，广角 ±40° 更稳固）
-                let edge_damp = 1.0 - (0.28 + 0.08 * wide_extra) * u.abs().powi(3);
-                let new_u = u + (x2 - u) * edge_damp;
-                let new_v = v + (y1 - v) * (1.0 - 0.22 * v.abs().powi(3));
-
-                p[0] = cx + new_u * rx;
-                p[1] = cy + new_v * ry;
+                let z = z_base * (1.0 - flat_strength * eye_prox) + 0.78 * flat_strength * eye_prox;
+                *p = project_head_sphere(*p, rect, z, ax, ay, turn, 0.52 + 0.15 * wide_extra);
             }
             grid.insert(vec![ix, iy], pts);
         }
@@ -1680,9 +1791,9 @@ fn build_face_nine_pose_deformer(rect: RectF, eyes_rect: RectF, turn: f32) -> De
     }
 }
 
-/// 眼部视差根 Deformer（广角 ±40° 近眼平顶保护，保持双眼透视协调与大小舒适）
+/// 眼部视差根 Deformer（SoulRig v3：与 FaceNinePose 共享同一 3D 球面投影，眼白/睫毛/虹膜严格贴脸零错位！）
 fn build_eyes_root_deformer(rect: RectF, face_rect: RectF, turn: f32) -> DeformerNode {
-    let cols = 3;
+    let cols = 5;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
     let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
@@ -1691,22 +1802,18 @@ fn build_eyes_root_deformer(rect: RectF, face_rect: RectF, turn: f32) -> Deforme
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let shift_x = face_rect.width() * 0.125 * turn;
-    let shift_y = face_rect.height() * 0.095 * turn;
 
+    let cx = face_rect.cx();
+    let rx = (face_rect.width() * 0.52).max(20.0);
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for p in &mut pts {
-                let u = ((p[0] - rect.cx()) / (rect.width() * 0.5)).clamp(-1.0, 1.0);
-                // 远侧眼温和透视压缩，近侧眼保持平顶不挤压，±40° 限幅不畸变
-                let persp_x = (1.0 - 0.055 * (ax * u).max(0.0) * turn).clamp(0.86, 1.04);
-                let dx = (p[0] - rect.cx()) * persp_x + ax * shift_x;
-                let dy = (p[1] - rect.cy()) * (1.0 - 0.04 * ay.abs()) - ay * shift_y
-                    + ax * u * 3.5 * turn;
-                p[0] = rect.cx() + dx;
-                p[1] = rect.cy() + dy;
+                let u = ((p[0] - cx) / rx).clamp(-1.0, 1.0);
+                // 位于脸颊表面前方 3D 凸面深度 z≈1.14，保持清晰立体前景视差且远侧眼自然收窄不越出脸颊！
+                let z_eye = (1.0 - 0.32 * u * u).max(0.62).sqrt() * 1.12 + 0.08;
+                *p = project_head_sphere(*p, face_rect, z_eye, ax, ay, turn, 0.14);
             }
             grid.insert(vec![ix, iy], pts);
         }
@@ -1728,23 +1835,16 @@ fn build_eyes_root_deformer(rect: RectF, face_rect: RectF, turn: f32) -> Deforme
     }
 }
 
-/// 瞳孔宽补偿 Deformer（在广角 ±40° 侧转头时给予水平宽补偿，保持瞳孔晶莹圆润不扁）
-fn build_iris_preserve_deformer(rect: RectF, turn: f32) -> DeformerNode {
+/// 瞳孔保形 Deformer（SoulRig v3 修复：严禁绕鼻梁中心向外拉伸两眼间距！
+/// 保持与 `def_eyes_root` 及 `Eye_White` 100% 零偏移同步，彻底根治 35° 转头右眼瞳孔脱框！）
+fn build_iris_preserve_deformer(rect: RectF, _turn: f32) -> DeformerNode {
     let cols = 3;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-40.0, 0.0, 40.0];
     let mut grid = KeyGrid::new(vec![PARAM_ANGLE_X.into()], vec![x_axis.clone()]);
-    let cx = rect.cx();
-    for (ix, &deg_x) in x_axis.iter().enumerate() {
-        let ax = wide_angle_x_factor(deg_x);
-        let mut pts = rest.clone();
-        let comp = 1.0 + 0.05 * ax.abs() * turn;
-        for p in &mut pts {
-            let dx = p[0] - cx;
-            p[0] = cx + dx * comp + ax * 2.2 * turn;
-        }
-        grid.insert(vec![ix], pts);
+    for ix in 0..x_axis.len() {
+        grid.insert(vec![ix], rest.clone());
     }
 
     DeformerNode {
@@ -1763,13 +1863,15 @@ fn build_iris_preserve_deformer(rect: RectF, turn: f32) -> DeformerNode {
     }
 }
 
-/// 眼球视线跟随 Deformer (`ParamEyeBallX/Y`)
+/// 眼球视线跟随 Deformer (`ParamEyeBallX/Y`，按单眼眶尺寸严格限幅，配合 Eye_White Clipping Mask 永不脱框)
 fn build_eye_gaze_deformer(rect: RectF) -> DeformerNode {
     let cols = 2;
     let rows = 2;
     let rest = make_rect_grid(rect, cols, rows);
-    let range_x = (rect.width() * 0.075).clamp(6.0, 14.0);
-    let range_y = (rect.height() * 0.16).clamp(5.0, 11.0);
+    // 估算单眼宽度（约双眼总宽 30%），将视线移动控制在眼白安全区间内
+    let single_eye_w = (rect.width() * 0.30).max(20.0);
+    let range_x = (single_eye_w * 0.14).clamp(4.0, 11.0);
+    let range_y = (rect.height() * 0.14).clamp(3.0, 8.5);
 
     let mut grid = KeyGrid::new(
         vec![PARAM_EYE_BALL_X.into(), PARAM_EYE_BALL_Y.into()],
@@ -1808,8 +1910,8 @@ fn build_facial_feature_parallax_deformer(
     parent_id: &str,
     rect: RectF,
     face_rect: RectF,
-    parallax_x: f32,
-    parallax_y: f32,
+    z_depth: f32,
+    turn: f32,
 ) -> DeformerNode {
     let cols = 3;
     let rows = 3;
@@ -1820,17 +1922,13 @@ fn build_facial_feature_parallax_deformer(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let sx = face_rect.width() * 0.105 * parallax_x;
-    let sy = face_rect.height() * 0.088 * parallax_y;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for p in &mut pts {
-                let u = ((p[0] - rect.cx()) / (rect.width() * 0.5)).clamp(-1.0, 1.0);
-                p[0] += ax * sx - ax.abs() * u * 2.0;
-                p[1] -= ay * sy - ax * u * 2.5;
+                *p = project_head_sphere(*p, face_rect, z_depth, ax, ay, turn, 0.22);
             }
             grid.insert(vec![ix, iy], pts);
         }
@@ -1852,7 +1950,7 @@ fn build_facial_feature_parallax_deformer(
     }
 }
 
-/// 前发刘海 Deformer（广角视差 + 物理弧长弯曲 `ParamHairFront`）
+/// 前发刘海 Deformer（SoulRig v3：与头顶和眉眼共享统一 3D 球面投影 + 物理弧长弯曲 `ParamHairFront`）
 fn build_hair_front_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: f32) -> DeformerNode {
     let cols = 5;
     let rows = 4;
@@ -1863,8 +1961,6 @@ fn build_hair_front_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp:
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let sx = face_rect.width() * 0.115 * turn;
-    let sy = face_rect.height() * 0.08 * turn;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
@@ -1872,10 +1968,11 @@ fn build_hair_front_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp:
             let mut pts = rest.clone();
             for r in 0..rows {
                 let t = r as f32 / (rows - 1) as f32;
+                // 头顶冠部 z=0.90（稳贴头皮），额前发梢 z=1.20（恰在眉眼正前方形成柔和 3D 立体纵深！）
+                let z = 0.90 + 0.30 * t;
                 for c in 0..cols {
                     let p = &mut pts[r * cols + c];
-                    p[0] += ax * sx * (0.45 + 0.55 * t);
-                    p[1] -= ay * sy * (0.4 + 0.6 * t);
+                    *p = project_head_sphere(*p, face_rect, z, ax, ay, turn, 0.24);
                 }
             }
             grid.insert(vec![ix, iy], pts);
@@ -1883,7 +1980,7 @@ fn build_hair_front_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp:
     }
 
     // 物理弧长弯曲：头顶钉死(t=0)，发梢柔韧摆动且弧长保持
-    let sway_px = 18.0 * hair_amp;
+    let sway_px = 16.0 * hair_amp;
     let len_h = rect.height().max(40.0);
     let mut delta_pos = vec![[0.0f32, 0.0f32]; cols * rows];
     for r in 0..rows {
@@ -1918,7 +2015,7 @@ fn build_hair_front_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp:
     }
 }
 
-/// 侧发 Deformer（广角视差 + 左右鬓发独立物理错相弧长弯曲 `ParamHairSideL/R`）
+/// 侧发 Deformer（SoulRig v3：太阳穴发根与前发严格共享 3D 球面锁死零断层，发梢按重力平滑垂落胸前！）
 fn build_hair_side_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: f32) -> DeformerNode {
     let cols = 5;
     let rows = 5;
@@ -1929,8 +2026,6 @@ fn build_hair_side_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let sx = face_rect.width() * 0.08 * turn;
-    let sy = face_rect.height() * 0.05 * turn;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
@@ -1938,10 +2033,12 @@ fn build_hair_side_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
             let mut pts = rest.clone();
             for r in 0..rows {
                 let t = r as f32 / (rows - 1) as f32;
+                // 顶部发根(t=0)与前发/太阳穴同一球面深度 z=1.04，彻底消灭转头撕裂；
+                // 向下垂落至锁骨/胸前(t=1)柔和过渡至 z=0.44（重力下垂感！）
+                let z = 1.04 * (1.0 - t) + 0.44 * t;
                 for c in 0..cols {
                     let p = &mut pts[r * cols + c];
-                    p[0] += ax * sx * (0.65 - 0.25 * t);
-                    p[1] -= ay * sy * (0.7 - 0.2 * t);
+                    *p = project_head_sphere(*p, face_rect, z, ax, ay, turn, 0.32);
                 }
             }
             grid.insert(vec![ix, iy], pts);
@@ -1949,7 +2046,7 @@ fn build_hair_side_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
     }
 
     // L/R 独立区域权重（角色左在画面右 u > 0.5；角色右在画面左 u < 0.5）
-    let sway_px = 28.0 * hair_amp;
+    let sway_px = 26.0 * hair_amp;
     let len_h = rect.height().max(60.0);
     let mut delta_l = vec![[0.0f32, 0.0f32]; cols * rows];
     let mut delta_r = vec![[0.0f32, 0.0f32]; cols * rows];
@@ -2000,9 +2097,7 @@ fn build_hair_side_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
     }
 }
 
-/// 后发 Deformer：
-/// - 广角 ±40° 反向视差防露白（向转头反方向柔和移动并略展露白侧宽度）；
-/// - L / C / R 三区错相弧长弯曲 (`ParamHairBackL`, `ParamHairBackC`, `ParamHairBackR`)。
+/// 后发 Deformer（SoulRig v3：顶部冠点跟头顶球面衔接，中下部反向视差立体摆动，配合实心无洞后发零露白）
 fn build_hair_back_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: f32) -> DeformerNode {
     let cols = 5;
     let rows = 5;
@@ -2013,8 +2108,8 @@ fn build_hair_back_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let back_shift_x = -face_rect.width() * 0.105 * 0.40 * turn;
-    let back_shift_y = -face_rect.height() * 0.085 * 0.40 * turn;
+    let back_shift_x = -face_rect.width() * 0.095 * turn;
+    let back_shift_y = -face_rect.height() * 0.055 * turn;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
@@ -2023,14 +2118,15 @@ fn build_hair_back_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
             let mut pts = rest.clone();
             for r in 0..rows {
                 let t = r as f32 / (rows - 1) as f32;
+                // r = 0 顶部发冠微跟头部不脱壳，r > 0 柔和反向视差体现 3D 脑后景深
+                let rev_w = 0.45 + 0.55 * (1.0 - t).powf(0.8);
                 for c in 0..cols {
                     let u = c as f32 / (cols - 1) as f32 - 0.5;
                     let p = &mut pts[r * cols + c];
-                    // 防露白保护：反向视差 + 广角自适应横向延展兜底
                     let anti_gap_expand =
-                        ax.abs() * u * rect.width() * (0.04 + 0.025 * wide_extra) * turn;
-                    p[0] += ax * back_shift_x * (1.0 - 0.25 * t) + anti_gap_expand;
-                    p[1] -= ay * back_shift_y * (1.0 - 0.25 * t);
+                        ax.abs() * u * rect.width() * (0.03 + 0.02 * wide_extra) * turn;
+                    p[0] += ax * back_shift_x * rev_w * 0.42 + anti_gap_expand;
+                    p[1] -= ay * back_shift_y * rev_w * 0.42;
                 }
             }
             grid.insert(vec![ix, iy], pts);
@@ -2100,7 +2196,7 @@ fn build_hair_back_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
     }
 }
 
-/// 发饰 Deformer（广角随头微视差 + 双翼轻弹 `ParamAccessorySway`）
+/// 发饰 Deformer（SoulRig v3：与前发/侧发共享统一 3D 球面位置贴死发丝 + 双翼轻弹 `ParamAccessorySway`）
 fn build_accessory_deformer(rect: RectF, face_rect: RectF, turn: f32, acc_amp: f32) -> DeformerNode {
     let cols = 3;
     let rows = 3;
@@ -2111,16 +2207,13 @@ fn build_accessory_deformer(rect: RectF, face_rect: RectF, turn: f32, acc_amp: f
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
     );
-    let sx = face_rect.width() * 0.095 * turn;
-    let sy = face_rect.height() * 0.065 * turn;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for p in &mut pts {
-                p[0] += ax * sx;
-                p[1] -= ay * sy;
+                *p = project_head_sphere(*p, face_rect, 1.12, ax, ay, turn, 0.26);
             }
             grid.insert(vec![ix, iy], pts);
         }
@@ -2174,6 +2267,7 @@ fn apply_mesh_level_bindings(
     iris_l_center: Option<Point2>,
     iris_r_center: Option<Point2>,
     hide_mouth_interior_when_closed: bool,
+    dual_mouth_mode: bool,
 ) {
     let face_cx = face_rect.cx();
     match mesh.semantic {
@@ -2199,11 +2293,21 @@ fn apply_mesh_level_bindings(
             bind_bilateral_pupil_scale(mesh, face_cx, iris_l_center, iris_r_center);
         }
         SemanticPart::MouthInterior => {
-            bind_mouth_open_and_smile(mesh, mouth_rect, true, hide_mouth_interior_when_closed);
+            bind_mouth_open_and_smile(
+                mesh,
+                mouth_rect,
+                true,
+                hide_mouth_interior_when_closed,
+                dual_mouth_mode,
+            );
             bind_mouth_pucker(mesh, mouth_rect);
         }
         SemanticPart::MouthLip => {
-            bind_mouth_open_and_smile(mesh, mouth_rect, false, false);
+            if dual_mouth_mode {
+                bind_closed_smile_lip_crossfade(mesh, mouth_rect);
+            } else {
+                bind_mouth_open_and_smile(mesh, mouth_rect, false, false, false);
+            }
             bind_mouth_pucker(mesh, mouth_rect);
         }
         SemanticPart::Teeth => {
@@ -2259,7 +2363,13 @@ fn compute_eye_closed_positions(
     let height = (max_y - min_y).max(2.0);
     // 上眼睑下压为主：闭合基准线位于眼高 64% 偏下处
     let y_close = min_y + height * 0.64;
-    let min_half_thick = 1.2f32; // 总残厚保持 2.4px，确保闭合睫毛线条饱满清晰不发虚
+    // 分辨率自适应残厚：标准画布(eye height <= 52px)维持 1.2px(总残厚 ~4.8px 紧致贴合)；
+    // 2K 高清画布(eye height > 52px)平滑加厚至 2.4..3.8px，缩图渲染时弯月闭合睫毛依旧漆黑饱满不断线！
+    let min_half_thick = if height > 52.0 {
+        (height * 0.056).clamp(2.2, 3.8)
+    } else {
+        1.2f32
+    };
 
     let mut out = positions.to_vec();
     for p in &mut out {
@@ -2268,9 +2378,13 @@ fn compute_eye_closed_positions(
         }
         let nx = ((p[0] - cx) / half_w).clamp(-1.0, 1.0);
         // 轻微向上柔和拱弧曲线：中间微拱、眼角顺滑收口
-        let arch = (height * 0.068).clamp(1.6, 3.0) * (1.0 - nx * nx);
+        let arch = if height > 52.0 {
+            (height * 0.075).clamp(2.4, 4.6)
+        } else {
+            (height * 0.068).clamp(1.6, 3.0)
+        } * (1.0 - nx * nx);
         let target_line = y_close - arch;
-        // 将原有垂直坐标按比例压缩至 `±1.2px`（2.4px 残厚）
+        // 将原有垂直坐标按比例压缩至 `±min_half_thick`
         let rel = ((p[1] - min_y) / height) * 2.0 - 1.0; // -1..+1
         p[1] = target_line + rel * min_half_thick;
     }
@@ -2676,12 +2790,44 @@ fn bind_bilateral_eye_parabolic_close(mesh: &mut ArtMesh, face_cx: f32, is_white
     }
 }
 
+/// 工业双态闭口微笑线绑定：静息态 (`open = 0`) 100% 清晰展现原画微笑线并响应 `ParamMouthForm`，
+/// 张嘴 (`open = 0.06..0.22`) 时丝滑交叉淡出让位于完整手绘张口口腔，杜绝双嘴重影。
+fn bind_closed_smile_lip_crossfade(mesh: &mut ArtMesh, mouth_rect: RectF) {
+    let base = mesh.positions.clone();
+    let cx = mouth_rect.cx();
+    let half_w = (mouth_rect.width() * 0.5).max(8.0);
+    let mut grid = KeyGrid::new(vec![PARAM_MOUTH_FORM.into()], vec![vec![-1.0, 0.0, 1.0]]);
+    for (iform, &form) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+        let mut pts = base.clone();
+        for p in &mut pts {
+            let nx = ((p[0] - cx) / half_w).clamp(-1.0, 1.0);
+            let width_scale = 1.0 + 0.14 * form;
+            let corner_lift = -form * (half_w * 0.20).clamp(2.5, 6.5) * (nx * nx);
+            p[0] = cx + (p[0] - cx) * width_scale;
+            p[1] += corner_lift;
+        }
+        grid.insert(vec![iform], pts);
+    }
+    mesh.key_grid = grid;
+
+    let mut op = KeyGrid::new(
+        vec![PARAM_MOUTH_OPEN_Y.into()],
+        vec![vec![0.0, 0.06, 0.20, 1.0]],
+    );
+    op.insert(vec![0], 1.0);
+    op.insert(vec![1], 0.65);
+    op.insert(vec![2], 0.0);
+    op.insert(vec![3], 0.0);
+    mesh.opacity_grid = Some(op);
+}
+
 /// 口腔张合与微笑弧线 (`ParamMouthOpenY × ParamMouthForm`)
 fn bind_mouth_open_and_smile(
     mesh: &mut ArtMesh,
     mouth_rect: RectF,
     fade_low_open: bool,
     hide_mouth_interior_when_closed: bool,
+    dual_mouth_mode: bool,
 ) {
     let base = mesh.positions.clone();
     let cx = mouth_rect.cx();
@@ -2702,16 +2848,22 @@ fn bind_mouth_open_and_smile(
                 let ny = ((p[1] - cy) / half_h).clamp(-1.0, 1.0);
 
                 // 微笑时嘴角上扬并微展宽，撇嘴时嘴角下弯并微收窄（按嘴宽自适应分辨率）
-                let width_scale = 1.0 + 0.16 * form - 0.10 * open;
-                let corner_lift = -form * (half_w * 0.22).clamp(3.0, 7.5) * (nx * nx);
+                let width_scale = 1.0 + 0.14 * form - 0.06 * open;
+                let corner_lift = -form * (half_w * 0.20).clamp(2.5, 6.5) * (nx * nx);
 
-                // 开合垂直缩放：open=0 保留 1.2px 残厚，open=1 向下自然舒展
+                // 工业双态模式下 Mouth_Interior 本身已是完整手绘张口画幅，按自然幅度舒展防过度拉扯
                 let target_half_h = if open <= 0.01 {
                     0.65
+                } else if dual_mouth_mode {
+                    half_h * (0.36 + 0.72 * open)
                 } else {
                     half_h * (0.25 + 1.25 * open)
                 };
-                let jaw_drop = open * (half_h * 0.45).clamp(3.0, 9.0);
+                let jaw_drop = if dual_mouth_mode {
+                    open * (half_h * 0.16).clamp(1.5, 4.5)
+                } else {
+                    open * (half_h * 0.45).clamp(3.0, 9.0)
+                };
 
                 p[0] = cx + (p[0] - cx) * width_scale;
                 p[1] = cy + jaw_drop + corner_lift + ny * target_half_h;
@@ -2724,16 +2876,14 @@ fn bind_mouth_open_and_smile(
     if fade_low_open {
         let mut op = KeyGrid::new(
             vec![PARAM_MOUTH_OPEN_Y.into()],
-            vec![vec![0.0, 0.05, 0.16, 1.0]],
+            vec![vec![0.0, 0.06, 0.20, 1.0]],
         );
         if hide_mouth_interior_when_closed {
-            // 单图拆层：闭嘴时完全隐没合成口腔（0.0），保留脸层原画闭口微笑线；张嘴后迅速丝滑显现
             op.insert(vec![0], 0.0);
-            op.insert(vec![1], 0.60);
+            op.insert(vec![1], 0.55);
             op.insert(vec![2], 1.0);
             op.insert(vec![3], 1.0);
         } else {
-            // 标准分层 PSD / 内置 Demo 角色：闭嘴态保持嘴线柔和可见，杜绝“无嘴”
             op.insert(vec![0], 0.85);
             op.insert(vec![1], 0.92);
             op.insert(vec![2], 1.0);

@@ -855,11 +855,31 @@ export class AgentLoop {
         repeatHintBlock,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
+      // ★ 插件 <runtime_tail> 包尾提供者接线（如既视感 3.0 认识卡主动推送，只在首步采集并入本次请求末尾，不破坏前缀缓存）
+      let pluginTailSections = [];
+      if (steps === 1 && pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function') {
+        try {
+          const recentForTail = this.store.recent(sessionId, 20);
+          let latestUserText = '';
+          for (let i = recentForTail.length - 1; i >= 0; i--) {
+            if (recentForTail[i] && recentForTail[i].type === FRAME.USER) {
+              latestUserText = String(recentForTail[i].text || '');
+              break;
+            }
+          }
+          pluginTailSections = await pluginHost.collectRuntimeTailSections({
+            sessionId,
+            latestUserText,
+          });
+        } catch { pluginTailSections = []; }
+      }
+
       // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：
-      //   记忆召回（HMM 活跃链）/ 问答状态 → 调用方的运行时上下文 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）
+      //   记忆召回（HMM 活跃链）/ 问答状态 → 插件包尾段（如既视感认识卡）→ 调用方的运行时上下文 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）
       //   → 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        ...(Array.isArray(pluginTailSections) ? pluginTailSections : []),
         runtimeCtxSection,
         ...pendingTailNotes,
         steerTailNote,

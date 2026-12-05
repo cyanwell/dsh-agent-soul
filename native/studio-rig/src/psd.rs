@@ -2331,3 +2331,134 @@ pub fn generate_demo_character_psd() -> Result<(PsdDocument, Vec<u8>)> {
     let bytes = write_psd(&doc)?;
     Ok((doc, bytes))
 }
+
+#[derive(Debug, serde::Deserialize)]
+struct IndustrialLayerManifest {
+    width: u32,
+    height: u32,
+    layers: Vec<IndustrialLayerEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct IndustrialLayerEntry {
+    index: u32,
+    name: String,
+    file: String,
+    left: i32,
+    top: i32,
+    #[serde(default)]
+    clipping: bool,
+    #[serde(default)]
+    folder_path: Vec<String>,
+}
+
+/// 读取 SoulRig v3 工业拆件产线目录 (`layers_manifest.json` + `layers/*.png`)，
+/// 严格按 Cubism 5 图层组与 Clipping 规范打包成无损标准 8-bit RGBA `.psd` 文件字节。
+pub fn pack_industrial_layers_dir_to_psd(dir: &std::path::Path) -> Result<(PsdDocument, Vec<u8>)> {
+    let manifest_path = dir.join("layers_manifest.json");
+    let raw = std::fs::read(&manifest_path).map_err(|e| {
+        RigError::Psd(format!(
+            "read industrial layers_manifest.json failed ({}): {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: IndustrialLayerManifest = serde_json::from_slice(&raw)
+        .map_err(|e| RigError::Psd(format!("parse layers_manifest.json failed: {e}")))?;
+
+    if manifest.width == 0
+        || manifest.height == 0
+        || manifest.width > MAX_PSD_DIMENSION
+        || manifest.height > MAX_PSD_DIMENSION
+    {
+        return Err(RigError::Psd(format!(
+            "invalid industrial canvas size {}x{}",
+            manifest.width, manifest.height
+        )));
+    }
+    if manifest.layers.is_empty() || manifest.layers.len() > MAX_PSD_LAYER_COUNT {
+        return Err(RigError::Psd(format!(
+            "invalid industrial layer count {}",
+            manifest.layers.len()
+        )));
+    }
+
+    let layers_dir = dir.join("layers");
+    let mut psd_layers = Vec::with_capacity(manifest.layers.len());
+    let mut total_pixels: usize = 0;
+
+    for entry in &manifest.layers {
+        // 安全门禁：禁止路径穿越
+        if entry.file.contains("..")
+            || entry.file.contains('/')
+            || entry.file.contains('\\')
+            || entry.file.is_empty()
+        {
+            return Err(RigError::Psd(format!(
+                "unsafe layer filename '{}' in layers_manifest.json",
+                entry.file
+            )));
+        }
+        let img_path = layers_dir.join(&entry.file);
+        let img = image::open(&img_path)
+            .map_err(|e| {
+                RigError::Psd(format!(
+                    "open layer PNG '{}' failed: {e}",
+                    img_path.display()
+                ))
+            })?
+            .to_rgba8();
+        let w = img.width();
+        let h = img.height();
+        total_pixels = total_pixels.saturating_add((w as usize).saturating_mul(h as usize));
+        if total_pixels > MAX_PSD_TOTAL_PIXELS {
+            return Err(RigError::Psd(format!(
+                "industrial layers exceed pixel budget ({total_pixels} > {MAX_PSD_TOTAL_PIXELS})"
+            )));
+        }
+        let folder_path = if !entry.folder_path.is_empty() {
+            entry.folder_path.clone()
+        } else {
+            default_cubism_folder_for_layer(&entry.name)
+        };
+        psd_layers.push(PsdLayer {
+            name: entry.name.clone(),
+            folder_path,
+            left: entry.left,
+            top: entry.top,
+            width: w,
+            height: h,
+            opacity: 255,
+            visible: true,
+            clipping: entry.clipping,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some(entry.index),
+            rgba: img.into_raw(),
+        });
+    }
+
+    let doc = PsdDocument {
+        width: manifest.width,
+        height: manifest.height,
+        layers: psd_layers,
+    };
+    let bytes = write_psd(&doc)?;
+    Ok((doc, bytes))
+}
+
+fn default_cubism_folder_for_layer(name: &str) -> Vec<String> {
+    let low = name.to_ascii_lowercase();
+    if low.starts_with("hair_back") {
+        vec!["后发".into()]
+    } else if low.starts_with("hair_") || low.starts_with("accessory") {
+        vec!["前发与发饰".into()]
+    } else if low.starts_with("eye_") || low.starts_with("eyebrow") {
+        vec!["眼眉".into()]
+    } else if low.starts_with("mouth") || low == "teeth" || low == "tongue" {
+        vec!["口腔".into()]
+    } else if low == "face" || low.starts_with("ear_") || low == "nose" || low == "blush" {
+        vec!["头部".into()]
+    } else {
+        vec!["身体与四肢".into()]
+    }
+}

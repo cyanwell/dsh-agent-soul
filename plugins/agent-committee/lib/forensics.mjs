@@ -211,6 +211,47 @@ function toCommandResult(command, startedAt, extra = {}) {
  * 仅当 Windows 下可执行文件本身是 .cmd/.bat（如 npm）且直跑报 ENOENT 时，降级一次到 cmd，
  * 并用「整条命令再包一层引号」规避 cmd 剥引号问题。
  */
+const CMD_SHELL_META_RE = /[&|<>%!^;\r\n`$()]/;
+
+async function resolveWindowsCmdShim(bin) {
+  const b = String(bin || '').trim();
+  if (!b || CMD_SHELL_META_RE.test(b)) return null;
+  const exts = ['.cmd', '.bat'];
+  const hasPathSep = b.includes('\\') || b.includes('/');
+  const candidates = [];
+  if (hasPathSep) {
+    const lower = b.toLowerCase();
+    if (exts.some((e) => lower.endsWith(e))) {
+      candidates.push(b);
+    } else {
+      for (const e of exts) candidates.push(b + e);
+    }
+  } else {
+    const pathEntries = String(process.env.PATH || process.env.Path || '')
+      .split(';')
+      .map((s) => s.trim().replace(/^"|"$/g, ''))
+      .filter(Boolean);
+    const lower = b.toLowerCase();
+    const names = exts.some((e) => lower.endsWith(e)) ? [b] : exts.map((e) => b + e);
+    for (const dir of pathEntries) {
+      for (const name of names) candidates.push(path.join(dir, name));
+    }
+  }
+  for (const cand of candidates) {
+    try {
+      const st = await fs.stat(cand);
+      if (st.isFile()) return cand;
+    } catch {}
+  }
+  return null;
+}
+
+function quoteCmdSafeArg(arg) {
+  const s = String(arg ?? '');
+  if (CMD_SHELL_META_RE.test(s) || s.includes('"')) return null;
+  return /\s/.test(s) ? '"' + s + '"' : s;
+}
+
 export async function runVerifyCommand(cwd, command, timeoutMs = 60000) {
   const startedAt = Date.now();
   const raw = String(command || '').trim();
@@ -239,9 +280,29 @@ export async function runVerifyCommand(cwd, command, timeoutMs = 60000) {
     const code = e && e.code;
     const canFallback = process.platform === 'win32' && !Number.isInteger(code) && (code === 'ENOENT' || code === 'EACCES');
     if (canFallback) {
+      // 安全降级：严禁把原始命令串交给 cmd /c 解释 shell 元字符；
+      // 仅当目标确实解析为真实 .cmd/.bat 且全部参数无元字符/引号时才允许受控调用。
+      const shimPath = await resolveWindowsCmdShim(bin);
+      const safeArgs = [];
+      let safe = Boolean(shimPath) && !CMD_SHELL_META_RE.test(shimPath);
+      if (safe) {
+        for (const a of args) {
+          const q = quoteCmdSafeArg(a);
+          if (q === null) { safe = false; break; }
+          safeArgs.push(q);
+        }
+      }
+      if (!safe) {
+        return toCommandResult(raw, startedAt, {
+          ok: false,
+          exitCode: 126,
+          stderrTail: '安全拦截：Windows 命令降级仅允许无 shell 元字符的真实 .cmd/.bat 目标',
+          executionMode: 'blocked',
+        });
+      }
       try {
-        // 额外一层引号：cmd /d /s /c ""cmd" args" —— /s 只剥最外层引号，内层保留。
-        const wrapped = '"' + raw + '"';
+        const quotedShim = '"' + shimPath + '"';
+        const wrapped = '"' + [quotedShim, ...safeArgs].join(' ') + '"';
         const { stdout, stderr } = await execFileAsync(
           process.env.ComSpec || 'cmd.exe',
           ['/d', '/s', '/c', wrapped],

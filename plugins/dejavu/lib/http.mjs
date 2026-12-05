@@ -143,6 +143,7 @@ export function createDejaVuHttpHandler(deps = {}) {
     dataDir = '',
     uiHtmlPath = '',
     verifyToken = null,
+    allowUnauthenticatedForTest = false,
     log = () => {},
   } = deps;
 
@@ -151,7 +152,8 @@ export function createDejaVuHttpHandler(deps = {}) {
       return Boolean(verifyToken(req, urlObj));
     }
     const expected = readDiskToken(dataDir);
-    if (!expected) return true; // 无 token.txt 的独立单测环境放行
+    // 安全兜底（fail-closed）：未配置 token.txt 时默认拒绝写操作，仅显式测试开关允许放行
+    if (!expected) return allowUnauthenticatedForTest === true;
     const given = extractPresentedToken(req, urlObj);
     return timingSafeEqualStr(given, expected);
   }

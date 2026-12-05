@@ -464,10 +464,12 @@ export class PluginHost {
     this._mcpTools = new Map();       // toolName -> { pluginId, name, description, inputSchema, handler, readOnly }
     this._routes = [];                // [{ seq, pluginId, methods, compiled, pattern, handler, description }]
     this._pluginServices = new Map(); // serviceName -> { pluginId, impl }
+    this._tailProviders = [];         // [{ seq, pluginId, id, timeoutMs, handler }]
     this._fallbackOrgans = [];        // 若未注入 loop，本地维护器官清单以便验证清理
 
     this._rev = 0;
     this._routeSeq = 0;
+    this._tailProviderSeq = 0;
     this._state = this.#loadState();
     this._snapshots = this.#loadSnapshots();
 
@@ -839,6 +841,7 @@ export class PluginHost {
       guards: new Set(),
       organs: new Set(),
       services: new Set(),
+      tailProviders: new Set(),
       listeners: new Set(),
     };
     let disposed = false;
@@ -1025,6 +1028,24 @@ export class PluginHost {
           if (cur === entry) host._pluginServices.delete(key);
           owned.services.delete(key);
           host.bus.emit('plugin:service-disposed', { pluginId: record.id, service: key }).catch(() => {});
+        });
+      },
+
+      registerTailProvider(spec) {
+        assertAlive('registerTailProvider');
+        if (!spec || typeof spec.handler !== 'function') {
+          throw new Error('registerTailProvider 需要 { id, handler }');
+        }
+        const id = String(spec.id || `${record.id}-tail`).trim();
+        const timeoutMs = Math.max(100, Math.min(8000, Number(spec.timeoutMs) || 1200));
+        const seq = ++host._tailProviderSeq;
+        const entry = { seq, pluginId: record.id, id, timeoutMs, handler: spec.handler };
+        host._tailProviders.push(entry);
+        owned.tailProviders.add(seq);
+        return addDisposer(() => {
+          const idx = host._tailProviders.indexOf(entry);
+          if (idx >= 0) host._tailProviders.splice(idx, 1);
+          owned.tailProviders.delete(seq);
         });
       },
 
@@ -1759,6 +1780,50 @@ export class PluginHost {
       return this.hostServices[key];
     }
     return undefined;
+  }
+
+  /**
+   * 并行采集所有已注册插件的 <runtime_tail> 包尾分段（独立超时熔断，永不拖垮主对话循环）。
+   */
+  async collectRuntimeTailSections(queryCtx = {}) {
+    if (!Array.isArray(this._tailProviders) || this._tailProviders.length === 0) return [];
+    const snapshot = this._tailProviders.slice();
+    const settled = await Promise.all(snapshot.map(async (prov) => {
+      let timer = null;
+      try {
+        const res = await Promise.race([
+          Promise.resolve(prov.handler(queryCtx || {})),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), prov.timeoutMs);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
+        if (!res) return null;
+        if (typeof res === 'string') {
+          const text = res.trim();
+          return text ? { id: prov.id, text } : null;
+        }
+        if (typeof res === 'object' && res.text != null) {
+          const text = String(res.text).trim();
+          if (!text) return null;
+          return {
+            id: String(res.id || prov.id),
+            ...(res.title ? { title: String(res.title) } : {}),
+            text,
+          };
+        }
+        return null;
+      } catch (e) {
+        const rec = this._plugins.get(prov.pluginId);
+        if (rec) {
+          this.#appendPluginLog(rec, `tailProvider(${prov.id}) 异常: ` + sanitizePluginText((e && e.message) || e), 'warn');
+        }
+        return null;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }));
+    return settled.filter(Boolean);
   }
 
   /** 查看单个插件的隔离环形日志（已脱敏） */
