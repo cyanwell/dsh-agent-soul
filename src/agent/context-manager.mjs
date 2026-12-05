@@ -858,13 +858,46 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
   let anchorUserIndex = -1;
+  // ★ 先扫一遍，找到「最后一条带图的 user 帧」——
+  //   必须从后往前才算数：之前用「第一次遇到就锁定」的写法，
+  //   实际锁定的是**最老**那条带图帧，导致最近发的图反而丢了。
+  let lastImgSeq = null;
+  for (const fr of list) {
+    if (
+      fr &&
+      fr.type === FRAME.USER &&
+      Array.isArray(fr.images) &&
+      fr.images.length
+    ) {
+      lastImgSeq = Number(fr.seq) || 0;
+    }
+  }
   const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
 
   for (const f of list) {
     if (!f) continue;
     switch (f.type) {
       case FRAME.USER: {
-        pushMergedUserMessage(msgs, f.text || '');
+        // ★ 帧里如果有 images（历史轮次发过的图），要还原成 content block，
+        //   否则模型只在「发图那一轮」看得见，下一轮就忘图长什么样了。
+        //   ★ 只保留最近一张带图的帧 —— 历史图全带上会让每轮 token 爆掉，
+        //     而且旧图对当前对话基本没用。
+        const frameImgs = Array.isArray(f.images) && f.images.length
+          ? f.images
+              .filter((im) => im && im.data)
+              .map((im) => ({
+                type: 'image',
+                mediaType: String(im.mediaType || im.media_type || 'image/png'),
+                data: String(im.data),
+              }))
+          : null;
+        // 只给最新那条带图帧挂图，且**该帧里的所有图都挂上**
+        // （一次发 3 张就记 3 张，不能只记第一张）
+        const keepImgs =
+          frameImgs && lastImgSeq !== null && Number(f.seq) === lastImgSeq
+            ? frameImgs
+            : null;
+        pushMergedUserMessage(msgs, f.text || '', keepImgs);
         if (targetSeq !== null && Number(f.seq) === targetSeq) {
           anchorUserIndex = msgs.length - 1;
         }
@@ -912,10 +945,17 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
       }
     }
     if (imgIdx >= 0) {
-      if (typeof msgs[imgIdx].content === 'string') {
-        msgs[imgIdx] = { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] };
-      } else if (Array.isArray(msgs[imgIdx].content)) {
-        msgs[imgIdx] = { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] };
+      // ★ 去重：如果这条消息已经因为「历史帧还原」带上图了，就不要再叠一份 latestImages，
+      //   否则本轮那几张图会出现两遍（实测模型会把同一张图数两次）。
+      const alreadyHasImages =
+        Array.isArray(msgs[imgIdx].content) &&
+        msgs[imgIdx].content.some((b) => b && b.type === 'image');
+      if (!alreadyHasImages) {
+        if (typeof msgs[imgIdx].content === 'string') {
+          msgs[imgIdx] = { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] };
+        } else if (Array.isArray(msgs[imgIdx].content)) {
+          msgs[imgIdx] = { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] };
+        }
       }
     }
   }

@@ -464,6 +464,40 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
 
 export class LlmClient {
   /**
+   * 用新配置原地重建内部字段（热重载）。
+   *
+   * ★ 为什么要原地搬字段、而不是换一个新实例：
+   *   loop / tools / server 都持有**这个实例的引用**（AgentLoop 里 this.llm = llm）。
+   *   换新实例的话，它们会继续用旧的 —— 热重载就只是「换了个没人看的对象」。
+   *
+   * ★ 会话级模型覆盖不受影响：那存在 AgentLoop 的 __sessionModelConfigs 里
+   *   （按 sessionId 存 provider/model/reasoningEffort），与本类的全局默认值互不相干。
+   *   所以热重载只会改变「没做会话级覆盖的会话」用的默认模型。
+   *
+   * @param {object} opts 与构造函数同构的配置对象
+   * @returns {this}
+   */
+  reload(opts) {
+    const next = new LlmClient(opts);
+    this.protocol = next.protocol;
+    this.provider = next.provider;
+    this.providerName = next.providerName;
+    this.baseUrl = next.baseUrl;
+    this.apiKey = next.apiKey;
+    this.model = next.model;
+    this.maxTokens = next.maxTokens;
+    this.temperature = next.temperature;
+    this.reasoningEffort = next.reasoningEffort;
+    this.promptCache = next.promptCache;
+    this.promptCacheKey = next.promptCacheKey;
+    this._explicitAuthStyle = next._explicitAuthStyle;
+    this.authStyle = next.authStyle;
+    this.stream = next.stream;
+    this.providers = next.providers;
+    return this;
+  }
+
+  /**
    * @param {object} opts
    *   兼容单模型写法 { protocol, baseUrl, apiKey, model, maxTokens, temperature, authStyle, stream }
    *   并支持多供应商表 opts.providers ({ [id]: { protocol, baseUrl, apiKey, model, models, ... } } 或数组)
@@ -624,6 +658,36 @@ export class LlmClient {
   }
 
   /** 返回所有已配供应商与内置预设清单（绝不含密钥原文）。 */
+    /**
+     * 运行时重载 providers 字典 —— 自定义供应商增删后立刻生效，不用重启。
+     * ★ 走的是同一个 normalizeProviderProfile，所以和启动时加载的条目形状完全一致；
+     *   单条坏数据只跳过那一条，不炸整个列表。
+     * @returns {number} 实际写进去的条数
+     */
+    reloadProviders(providersObj) {
+        if (!providersObj || typeof providersObj !== 'object') return 0;
+        const entries = Array.isArray(providersObj)
+            ? providersObj.filter((x) => x && x.id).map((x) => [x.id, x])
+            : Object.entries(providersObj);
+        let n = 0;
+        for (const [id, spec] of entries) {
+            if (!spec || typeof spec !== 'object') continue;
+            try {
+                const prof = normalizeProviderProfile(id, spec, this._explicitAuthStyle);
+                this.providers.set(prof.id, prof);
+                n++;
+            } catch { /* 坏 provider 项跳过 */ }
+        }
+        return n;
+    }
+
+    /** 删掉一个 provider（只用于自定义的；内置的重新启动会回来）。 */
+    removeProvider(id) {
+        const key = String(id || '').trim();
+        if (!key) return false;
+        return this.providers.delete(key);
+    }
+
   listProviders() {
     const seen = new Set();
     const out = [];
@@ -641,6 +705,7 @@ export class LlmClient {
         active: p.id === this.provider,
         apiKeySource: p.apiKeySource || (p.apiKey ? 'config' : 'none'),
         preset: Boolean(resolveProviderPreset(p.id)),
+        createdAt: Number(p.createdAt || 0),
       });
     }
     for (const pre of PROVIDER_PRESETS) {
