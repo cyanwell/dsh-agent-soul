@@ -33,10 +33,22 @@ const NAV_ITEMS = [
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><path d="M11 8v6M8 11h6"/></svg>',
   },
   {
+    id: 'dejavu',
+    href: '/dejavu',
+    label: '既视感',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/></svg>',
+  },
+  {
     id: 'events',
     href: '/events',
     label: '事件',
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+  },
+  {
+    id: 'committee',
+    href: '/committee',
+    label: '委员会',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="9" cy="7" r="3.2"/><path d="M17 21v-2a4 4 0 0 0-3-3.87"/><path d="M14.5 4.2a3.2 3.2 0 0 1 0 6.1"/></svg>',
   },
   {
     id: 'plugins',
@@ -376,6 +388,41 @@ export function initShell({
 
   const poller = createPoller(refreshStatus, 12000, { immediate: true, pauseOnHidden: true });
   poller.start();
+
+  // 插件扩展页静默探测：插件未安装/未启用时自动隐藏对应顶栏入口，绝不阻塞主导航启动。
+  function probePluginNav(href, probeUrl, navId) {
+    const link = topbar.querySelector(`.as-nav-item[href="${href}"]`);
+    if (!link) return;
+    let settled = false;
+    let timer = null;
+    const hide = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (active !== navId) link.style.display = 'none';
+    };
+    try {
+      timer = setTimeout(hide, 2000);
+      fetch(probeUrl, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+        .then((res) => {
+          if (!res || !res.ok) {
+            hide();
+            return;
+          }
+          settled = true;
+          if (timer) clearTimeout(timer);
+        })
+        .catch(() => hide());
+    } catch {
+      hide();
+    }
+  }
+  probePluginNav('/dejavu', '/api/p/dejavu/status', 'dejavu');
+  probePluginNav('/committee', '/api/p/agent-committee/overview', 'committee');
 
   function setStageBadge(htmlOrText, opts = {}) {
     let slot = document.getElementById('as-topbar-extra');

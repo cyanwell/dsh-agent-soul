@@ -461,6 +461,19 @@ pub struct PluginItem {
     pub last_error: Option<String>,
     #[serde(default)]
     pub counts: PluginCounts,
+    #[serde(default)]
+    pub ui: Option<PluginUiMeta>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiMeta {
+    #[serde(default)]
+    pub native_panel: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub nav_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -5782,6 +5795,889 @@ impl<'de> Deserialize<'de> for SoulArkResponse {
             reason,
         })
     }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 8. 插件扩展工作台数据契约：既视感 3.0 (DejaVu) 与 智能体委员会 (Committee / Swarm)
+// ════════════════════════════════════════════════════════════════════════════
+
+fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn de_string_or_num<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Ok(other.to_string()),
+    }
+}
+
+fn de_dag_waves<'de, D>(d: D) -> Result<Vec<CommitteeDagWave>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WaveItem {
+        Obj(CommitteeDagWave),
+        Arr(Vec<String>),
+    }
+    let items = Option::<Vec<WaveItem>>::deserialize(d)?.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| match item {
+            WaveItem::Obj(w) => w,
+            WaveItem::Arr(nodes) => CommitteeDagWave { wave: idx, nodes },
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub engine: Option<DejaVuEngineStatus>,
+    #[serde(default)]
+    pub worker: Option<DejaVuWorkerStatus>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub counts: DejaVuCounts,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuEngineStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ready: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub device: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_cards_loaded: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stats: DejaVuEngineStats,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub params: DejaVuEngineParams,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuEngineStats {
+    #[serde(default)]
+    pub total_queries: u64,
+    #[serde(default)]
+    pub total_hits: u64,
+    #[serde(default)]
+    pub total_filtered: u64,
+    #[serde(default)]
+    pub total_cooled: u64,
+    #[serde(default)]
+    pub last_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuEngineParams {
+    #[serde(default)]
+    pub s1_min: f64,
+    #[serde(default)]
+    pub short_s1_min: f64,
+    #[serde(default)]
+    pub z_min: f64,
+    #[serde(default)]
+    pub t_max_status: f64,
+    #[serde(default)]
+    pub t_max_belief: f64,
+    #[serde(default)]
+    pub half_life_days: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuWorkerStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub llm_ready: bool,
+    #[serde(default)]
+    pub interval_sec: u64,
+    #[serde(default)]
+    pub idle_minutes: u64,
+    #[serde(default)]
+    pub stats: DejaVuWorkerStats,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuWorkerStats {
+    #[serde(default)]
+    pub rounds: u64,
+    #[serde(default)]
+    pub episodes_processed: u64,
+    #[serde(default)]
+    pub cards_updated: u64,
+    #[serde(default)]
+    pub cards_flipped: u64,
+    #[serde(default)]
+    pub seeds_added: u64,
+    #[serde(default)]
+    pub seeds_incubated: u64,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_code: Option<String>,
+    #[serde(default)]
+    pub watermark_rowid: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuCounts {
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub archived: usize,
+    #[serde(default)]
+    pub seeds: usize,
+    #[serde(default)]
+    pub events: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuCardsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cards: Vec<DejaVuCard>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuCard {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scope: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub current_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub updated_at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confirm_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conflict_score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub threshold: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pending_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pending_ptr: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub evidence_ptrs: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub history: Vec<DejaVuCardHistory>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuCardHistory {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub valid_from: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub valid_until: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub trigger_ptr: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuRecallResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hit: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub z: Option<f64>,
+    #[serde(default)]
+    pub gap12: Option<f64>,
+    #[serde(default)]
+    pub top: Option<DejaVuRecallTop>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuRecallTop {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub s1: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub z: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuSeedsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub seeds: Vec<DejaVuSeed>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuSeed {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub seed_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub seed_topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub note: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub trigger_ptr: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuEventsResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: Vec<DejaVuEvent>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuEvent {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub raw_relation: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub eff_relation: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hardness: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub delta_score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub score_after: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub threshold: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub candidate: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub trigger_ptr: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuContinuityStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub arm: DejaVuContinuityArm,
+    #[serde(default)]
+    pub remaining_sec: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub main_sessions: Vec<DejaVuMainSession>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub logs: Vec<DejaVuContinuityLog>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuContinuityArm {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub armed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub target_host: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source_summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub payload_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub est_tokens: u64,
+    #[serde(default)]
+    pub armed_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuMainSession {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub clean_turns: usize,
+    #[serde(default)]
+    pub last_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_user_preview: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuContinuityLog {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source_summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub chars: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub est_tokens: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub first_user_preview: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuContinuityPreviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source_summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub chars: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub est_tokens: u64,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DejaVuActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub deleted: Option<String>,
+    #[serde(default)]
+    pub result: Option<Value>,
+}
+
+// ── 智能体委员会 (Agent Committee) 与 Soul Swarm ─────────────────────────────
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hosts: HashMap<String, CommitteeHostInfo>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committees: Vec<CommitteeSummary>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeHostInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarm_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deliberation_mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub acceptance_profile: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default)]
+    pub chair: Option<CommitteeChair>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub member_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deliberation_round: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub discussion_round: usize,
+    #[serde(default)]
+    pub deliberation_outcome: Option<String>,
+    #[serde(default)]
+    pub audit_verdict: Option<String>,
+    #[serde(default)]
+    pub dag: Option<CommitteeDagBrief>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeChair {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub host: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagBrief {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub counts: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeGraphResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub rev: String,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state_machine: CommitteeStateMachine,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee: CommitteeGraphMeta,
+    #[serde(default)]
+    pub discussion: Option<CommitteeDiscussionView>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sessions: Vec<CommitteeSessionNode>,
+    #[serde(default)]
+    pub dag: Option<CommitteeDagGraph>,
+    #[serde(default)]
+    pub forensic: Option<CommitteeForensicReport>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub board: Vec<CommitteeBoardEntry>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attentions: Vec<CommitteeAttention>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hosts: HashMap<String, CommitteeHostInfo>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeStateMachine {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub states: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub current_phase: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub phase_history: Vec<CommitteePhaseTransition>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteePhaseTransition {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub to: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeGraphMeta {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarm_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub identity_revealed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub question: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deliberation_mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub acceptance_profile: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub member_count: usize,
+    #[serde(default)]
+    pub chair: Option<CommitteeChair>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDiscussionView {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default, alias = "round", deserialize_with = "de_null_default")]
+    pub active_round: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_rounds: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub claims: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub warnings: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeSessionNode {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub key: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tier: u8,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: bool,
+    #[serde(default)]
+    pub budget: Option<CommitteeSessionBudget>,
+    #[serde(default)]
+    pub placement: Option<CommitteeSessionPlacement>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeSessionBudget {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub used_turns: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_turns: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeSessionPlacement {
+    #[serde(default)]
+    pub main_node: Option<String>,
+    #[serde(default)]
+    pub dag_node_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagWave {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub wave: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagWaitingLock {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub node_id: String,
+    #[serde(default)]
+    pub owner_member: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub write_scope: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub blocked_by: Vec<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagGraph {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_id: String,
+    #[serde(default, deserialize_with = "de_dag_waves")]
+    pub waves: Vec<CommitteeDagWave>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub nodes: Vec<CommitteeDagNode>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_locks: Vec<CommitteeDagLock>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub waiting_lock: Vec<CommitteeDagWaitingLock>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagNode {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub owner_member: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub depends_on: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub read_only: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub write_scope: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attempts: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub rework_count: u64,
+    #[serde(default)]
+    pub assigned_engineer: Option<String>,
+    #[serde(default)]
+    pub report: Option<CommitteeDagNodeReport>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagNodeReport {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default)]
+    pub handoff_conclusion: Option<String>,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeDagLock {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub node_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scopes: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scope: String,
+    #[serde(default)]
+    pub owner_member: Option<String>,
+    #[serde(default)]
+    pub leased_at: Option<String>,
+    #[serde(default)]
+    pub age_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stale: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_wildcard: bool,
+}
+
+impl CommitteeDagLock {
+    pub fn display_scope(&self) -> String {
+        if !self.scopes.is_empty() {
+            self.scopes.join(", ")
+        } else if !self.scope.is_empty() {
+            self.scope.clone()
+        } else {
+            "*".to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeForensicReport {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub passed: bool,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub git_available: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub changed_files: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scope_violations: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cheat_signals: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub command_results: Vec<CommitteeForensicCmd>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeForensicCmd {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub command: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub exit_code: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeBoardEntry {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub seq: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channel: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitteeAttention {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub severity: String,
+    #[serde(default, alias = "agent")]
+    pub member: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub acked: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hosts: HashMap<String, CommitteeHostInfo>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarms: Vec<SwarmSummary>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub members_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub working_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub queued_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub board_seq: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: usize,
 }
 
 #[cfg(test)]

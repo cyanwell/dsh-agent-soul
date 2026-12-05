@@ -1,0 +1,977 @@
+// swarm-manager.mjs —— soul-swarm 通用多路并发核心服务。
+// 整合：board.jsonl 公共板 + roster 花名册 + 三道硬限流调度器（并发上限/最大深度/预算）+ 7 类 attention 监视器 + 跨宿主执行适配器。
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { SwarmBoard } from './board.mjs';
+import { SwarmRoster, normalizeMemberName, VALID_HOSTS } from './roster.mjs';
+import { SwarmMonitor } from './monitor.mjs';
+import {
+  createDshAdapter,
+  createAntigravityAdapter,
+  createSoulNativeAdapter,
+  createExternalAdapter,
+} from './adapters.mjs';
+
+const HARD_MAX_CONCURRENT = 12;
+const DEFAULT_MAX_CONCURRENT = 6;
+const DEFAULT_MAX_DEPTH = 3;
+const DEFAULT_MAX_TURNS = 20;
+const DEFAULT_MAX_TOKENS = 400000;
+
+function makeSwarmId() {
+  return 'sw_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
+}
+
+export class SwarmManager {
+  constructor({
+    dataDir,
+    controlHub = null,
+    harnessRuntime = null,
+    store = null,
+    emitEvent = null,
+    log = () => {},
+    adapters = null,
+    monitorIntervalMs = 15000,
+    stuckMs = 5 * 60 * 1000,
+    clock = () => Date.now(),
+  }) {
+    this.dataDir = path.resolve(dataDir);
+    this.swarmsDir = path.join(this.dataDir, 'swarms');
+    this.indexPath = path.join(this.dataDir, 'swarms-index.json');
+    this.controlHub = controlHub;
+    this.emitEvent = emitEvent;
+    this.log = log;
+    this.monitorIntervalMs = Math.max(0, Number(monitorIntervalMs) || 0);
+    this.stuckMs = stuckMs;
+    this.clock = clock;
+
+    this.adapters = adapters || {
+      dsh: createDshAdapter({ controlHub, log }),
+      antigravity: createAntigravityAdapter({ controlHub, log }),
+      soul: createSoulNativeAdapter({ harnessRuntime, store, log }),
+      external: createExternalAdapter(),
+    };
+
+    /** @type {Map<string, object>} swarmId -> runtime instance */
+    this.swarms = new Map();
+    /** @type {Set<Function>} */
+    this._boardListeners = new Set();
+    /** @type {Set<Function>} */
+    this._attentionListeners = new Set();
+    /** @type {Set<Function>} */
+    this._supervisionListeners = new Set();
+    /** @type {Map<string, Function>} `${swarmId}\0${memberName}` -> (member, newSessionId) => toolSpecs */
+    this._toolFactories = new Map();
+    this._indexWriteTail = Promise.resolve();
+    this._monitorTimer = null;
+  }
+
+  registerMemberToolFactory(swarmId, memberName, factory) {
+    const key = `${swarmId}\0${memberName}`;
+    if (typeof factory === 'function') this._toolFactories.set(key, factory);
+    else this._toolFactories.delete(key);
+  }
+
+  onBoardPost(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._boardListeners.add(fn);
+    return () => this._boardListeners.delete(fn);
+  }
+
+  onAttention(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._attentionListeners.add(fn);
+    return () => this._attentionListeners.delete(fn);
+  }
+
+  onSupervisionAction(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._supervisionListeners.add(fn);
+    return () => this._supervisionListeners.delete(fn);
+  }
+
+  adapterCapabilities() {
+    const out = {};
+    for (const [k, ad] of Object.entries(this.adapters)) {
+      out[k] = {
+        online: typeof ad.isOnline === 'function' ? Boolean(ad.isOnline()) : false,
+        capabilities: ad.capabilities || {},
+      };
+    }
+    return out;
+  }
+
+  async init() {
+    await mkdir(this.swarmsDir, { recursive: true });
+    try {
+      const raw = await readFile(this.indexPath, 'utf8');
+      const idx = JSON.parse(raw);
+      const list = Array.isArray(idx && idx.swarms) ? idx.swarms : [];
+      for (const meta of list) {
+        if (!meta || !meta.id) continue;
+        const inst = this._instantiateSwarm(meta);
+        await inst.board.load();
+        await inst.roster.load();
+        // 冷启动对账：上次重启前处于 working/spawning 的非外部成员标为 stopped，防止僵尸占并发槽
+        for (const m of inst.roster.list({ includeKilled: false })) {
+          if (m.host !== 'external' && (m.status === 'working' || m.status === 'spawning')) {
+            await inst.roster.update(m.name, { status: 'stopped' });
+            inst.monitor.raise({
+              kind: 'failure',
+              agent: m.name,
+              summary: `进程重启对账：成员 ${m.name} 上次未正常收口，已置为 stopped`,
+              detail: { coldRecovery: true, sessionId: m.sessionId, host: m.host },
+              dedupKey: `cold:${m.name}:${m.sessionId || 'none'}`,
+            });
+          }
+        }
+        this.swarms.set(meta.id, inst);
+      }
+    } catch {
+      // 首次启动无索引
+    }
+    if (this.monitorIntervalMs > 0) {
+      this._monitorTimer = setInterval(() => {
+        void this.tickAllMonitors().catch(() => {});
+      }, this.monitorIntervalMs);
+      this._monitorTimer.unref?.();
+    }
+    return this;
+  }
+
+  async _saveIndex() {
+    const payload = JSON.stringify({
+      version: 1,
+      updatedAt: new Date(this.clock()).toISOString(),
+      swarms: [...this.swarms.values()].map((s) => s.meta),
+    }, null, 2);
+    const tmp = this.indexPath + '.tmp-' + process.pid + '-' + Date.now();
+    const job = this._indexWriteTail.then(async () => {
+      await mkdir(this.dataDir, { recursive: true });
+      await writeFile(tmp, payload, 'utf8');
+      await rename(tmp, this.indexPath);
+    });
+    this._indexWriteTail = job.catch(() => {});
+    return job;
+  }
+
+  _instantiateSwarm(meta) {
+    const dir = path.join(this.swarmsDir, meta.id);
+    const board = new SwarmBoard(path.join(dir, 'board.jsonl'));
+    const roster = new SwarmRoster(path.join(dir, 'roster.json'));
+    const monitor = new SwarmMonitor({
+      swarmId: meta.id,
+      roster,
+      board,
+      stuckMs: meta.limits?.stuckMs || this.stuckMs,
+      clock: this.clock,
+      probeHostStatus: async (member) => {
+        const ad = this.adapters[member.host];
+        if (!ad || typeof ad.probeStatus !== 'function') return null;
+        return ad.probeStatus({ sessionId: member.sessionId });
+      },
+      readHostTrace: async (member, tailFrames) => {
+        const ad = this.adapters[member.host];
+        if (!ad || typeof ad.readRecentTrace !== 'function') return { ok: false, events: [] };
+        return ad.readRecentTrace({ sessionId: member.sessionId, tailFrames });
+      },
+      injectNudge: async (member, promptText, mode = 'steer') => {
+        const ad = this.adapters[member.host];
+        if (!ad) return { ok: false, code: 'UNKNOWN_HOST', mode };
+        let res;
+        if (mode === 'followup') {
+          res = await ad.followup({
+            sessionId: member.sessionId,
+            text: promptText,
+            provider: member.provider,
+            model: member.model,
+          });
+        } else {
+          res = await ad.steer({ sessionId: member.sessionId, text: promptText });
+        }
+        if (res && res.ok) {
+          const ch = member.meta?.supervision?.nodeId ? `dag:${member.meta.supervision.nodeId}` : 'general';
+          try {
+            await board.post({
+              agent: 'watchdog',
+              channel: ch,
+              mentions: [member.name],
+              kind: 'system',
+              text: `[监督注入 · ${mode} -> @${member.name}] ${promptText.split('\n')[0]}`,
+              meta: { event: 'supervision_nudge', mode, target: member.name },
+            });
+          } catch {}
+        }
+        return { ...(res || { ok: false }), mode };
+      },
+      breakTurn: async (member, reason) => {
+        const ad = this.adapters[member.host];
+        if (!ad || typeof ad.cancel !== 'function') return { ok: false, unsupported: true, code: 'CAPABILITY_UNSUPPORTED' };
+        return ad.cancel({ sessionId: member.sessionId, reason });
+      },
+      onAttention: (att) => {
+        if (typeof this.emitEvent === 'function') {
+          try { this.emitEvent('swarm:attention', att); } catch {}
+        }
+        for (const fn of this._attentionListeners) {
+          try { fn(att); } catch {}
+        }
+      },
+      onSupervisionAction: async (ev) => {
+        if (typeof this.emitEvent === 'function') {
+          try { this.emitEvent('swarm:supervision', ev); } catch {}
+        }
+        // 达到最大自动提醒次数仍不汇报时，在对应频道 @上级（第二级责任委员）介入接管
+        if (ev && ev.action === 'escalated') {
+          const targetParent = ev.ownerMember && roster.get('exec-' + ev.ownerMember)
+            ? ('exec-' + ev.ownerMember)
+            : (roster.get(ev.memberName)?.parent || ev.ownerMember || null);
+          if (targetParent) {
+            const ch = ev.nodeId ? `dag:${ev.nodeId}` : 'general';
+            try {
+              await this.post(meta.id, {
+                agent: 'watchdog',
+                channel: ch,
+                mentions: [targetParent],
+                kind: 'alert',
+                text: `@${targetParent} [工程师行为监督升级] 成员 @${ev.memberName}${ev.nodeId ? ` (节点 ${ev.nodeId})` : ''} 已提醒 ${ev.nudgeCount} 次仍未汇报（${ev.primary?.summary || '异常循环'}），已尝试中断当前回合并请您介入处置（steer / switch_model / cancel / escalate）。`,
+                meta: { event: 'supervision_escalated', memberName: ev.memberName, nodeId: ev.nodeId },
+                autoWake: true,
+              });
+            } catch {}
+          }
+        }
+        for (const fn of this._supervisionListeners) {
+          try { fn(ev); } catch {}
+        }
+      },
+      onMemberWaiting: async (member) => {
+        const sw = this.getSwarm(meta.id);
+        if (!sw || !member || member.killed) return;
+        await this._drainQueue(sw);
+        await this._wakeIfUnreadMention(sw, member.name);
+      },
+    });
+    return {
+      id: meta.id,
+      dir,
+      meta,
+      board,
+      roster,
+      monitor,
+      /** @type {Array<object>} 并发槽满时的排队任务 */
+      spawnQueue: [],
+    };
+  }
+
+  async createSwarm({
+    id = null,
+    title = '',
+    owner = null,
+    maxConcurrentAgents = DEFAULT_MAX_CONCURRENT,
+    maxNestingDepth = DEFAULT_MAX_DEPTH,
+    maxTurnsPerAgent = DEFAULT_MAX_TURNS,
+    maxTokensPerAgent = DEFAULT_MAX_TOKENS,
+    stuckMs = null,
+    meta: extraMeta = null,
+  } = {}) {
+    const swarmId = id ? String(id).trim() : makeSwarmId();
+    if (this.swarms.has(swarmId)) {
+      return { ok: false, code: 'DUPLICATE_SWARM', message: 'swarmId 已存在: ' + swarmId };
+    }
+    const maxConc = Math.max(1, Math.min(Number(maxConcurrentAgents) || DEFAULT_MAX_CONCURRENT, HARD_MAX_CONCURRENT));
+    const maxDepth = Math.max(1, Math.min(Number(maxNestingDepth) || DEFAULT_MAX_DEPTH, 5));
+    const now = new Date(this.clock()).toISOString();
+    const swarmMeta = {
+      id: swarmId,
+      title: String(title || swarmId).slice(0, 120),
+      owner: owner ? String(owner) : null,
+      status: 'active',
+      createdAt: now,
+      updatedAt: now,
+      limits: {
+        maxConcurrentAgents: maxConc,
+        maxNestingDepth: maxDepth,
+        maxTurnsPerAgent: Math.max(1, Number(maxTurnsPerAgent) || DEFAULT_MAX_TURNS),
+        maxTokensPerAgent: Math.max(1000, Number(maxTokensPerAgent) || DEFAULT_MAX_TOKENS),
+        stuckMs: Number(stuckMs) > 0 ? Number(stuckMs) : this.stuckMs,
+      },
+      ...(extraMeta && typeof extraMeta === 'object' ? { extra: extraMeta } : {}),
+    };
+
+    const inst = this._instantiateSwarm(swarmMeta);
+    await mkdir(inst.dir, { recursive: true });
+    await inst.roster.save();
+    this.swarms.set(swarmId, inst);
+    await this._saveIndex();
+
+    if (typeof this.emitEvent === 'function') {
+      try { this.emitEvent('swarm:created', { swarmId, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
+    }
+    return { ok: true, swarmId, meta: swarmMeta };
+  }
+
+  getSwarm(swarmId) {
+    return this.swarms.get(String(swarmId || '').trim()) || null;
+  }
+
+  listSwarms() {
+    return [...this.swarms.values()].map((s) => ({
+      id: s.id,
+      title: s.meta.title,
+      status: s.meta.status,
+      createdAt: s.meta.createdAt,
+      limits: s.meta.limits,
+      membersCount: s.roster.list({ includeKilled: false }).length,
+      workingCount: s.roster.workingCount(),
+      queuedCount: s.spawnQueue.length,
+      boardSeq: s.board.seq,
+      openAttentions: s.monitor.list({ includeAcked: false }).length,
+    }));
+  }
+
+  async setTitle(swarmId, title) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    sw.meta.title = String(title || '').trim().slice(0, 120) || sw.id;
+    sw.meta.updatedAt = new Date(this.clock()).toISOString();
+    await this._saveIndex();
+    return { ok: true, swarmId: sw.id, title: sw.meta.title };
+  }
+
+  /**
+   * 登记一个外部已存在会话（例如当前 Antigravity Gemini 4 Neon 书记会话），不占用活跃并发执行槽。
+   */
+  async registerExternalMember(swarmId, { name, role = 'chair', tier = 1, sessionId = null, model = null, host = 'external', meta = null }) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const norm = normalizeMemberName(name);
+    if (!norm) return { ok: false, code: 'BAD_MEMBER_NAME', message: '非法成员名: ' + name };
+    const existing = sw.roster.get(norm);
+    if (existing && !existing.killed) {
+      return { ok: true, member: existing, alreadyRegistered: true };
+    }
+    const member = await sw.roster.add({
+      name: norm,
+      role,
+      tier,
+      parent: null,
+      host: 'external',
+      sessionId: sessionId || ('ext-' + norm),
+      model: model || null,
+      wakeMode: 'poll',
+      status: 'waiting',
+      lastReadSeq: sw.board.seq,
+      meta: { ...(meta || {}), declaredHost: host },
+    });
+    return { ok: true, member };
+  }
+
+  /**
+   * 核心调度入口：执行三道硬限流校验（并发上限 / 最大深度 / 预算上限）并按指定宿主拉起成员。
+   */
+  async addMember(swarmId, spec) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+
+    const normName = normalizeMemberName(spec && spec.name);
+    if (!normName) {
+      return { ok: false, code: 'BAD_MEMBER_NAME', message: '成员名非法（需以字母或数字开头，仅含 a-zA-Z0-9_- 且不能为 all）' };
+    }
+
+    const host = VALID_HOSTS.includes(spec.host) ? spec.host : 'dsh';
+    const adapter = this.adapters[host];
+    if (!adapter) {
+      return { ok: false, code: 'UNKNOWN_HOST', message: '不支持的宿主类型: ' + host };
+    }
+
+    // 护栏 1：最大嵌套深度校验（绝不静默降级）
+    const parentName = spec.parent ? String(spec.parent).trim() : null;
+    if (parentName && !sw.roster.has(parentName)) {
+      return { ok: false, code: 'PARENT_NOT_FOUND', message: '指定的父级成员不在花名册中: ' + parentName };
+    }
+    const tier = Number.isInteger(spec.tier) && spec.tier >= 1
+      ? spec.tier
+      : sw.roster.depthOf(parentName);
+    if (tier > sw.meta.limits.maxNestingDepth) {
+      return {
+        ok: false,
+        code: 'MAX_DEPTH_EXCEEDED',
+        message: `超过最大嵌套深度限制 (${tier} > ${sw.meta.limits.maxNestingDepth})`,
+        limits: sw.meta.limits,
+      };
+    }
+
+    // 护栏 2：单人预算参数硬校验
+    const maxTurns = Number.isFinite(Number(spec.maxTurns)) && Number(spec.maxTurns) > 0
+      ? Math.min(Number(spec.maxTurns), sw.meta.limits.maxTurnsPerAgent * 2)
+      : sw.meta.limits.maxTurnsPerAgent;
+    const maxTokens = Number.isFinite(Number(spec.maxTokens)) && Number(spec.maxTokens) > 0
+      ? Math.min(Number(spec.maxTokens), sw.meta.limits.maxTokensPerAgent * 2)
+      : sw.meta.limits.maxTokensPerAgent;
+
+    // 护栏 3：并发上限检查（外部成员不占执行槽；queueIfFull=true 时入队，否则报类型化错）
+    if (host !== 'external' && sw.roster.workingCount() >= sw.meta.limits.maxConcurrentAgents) {
+      if (spec.queueIfFull) {
+        sw.spawnQueue.push({ ...spec, name: normName, host, parent: parentName, tier, maxTurns, maxTokens, queuedAt: new Date().toISOString() });
+        return {
+          ok: true,
+          queued: true,
+          queuePosition: sw.spawnQueue.length,
+          name: normName,
+          message: `并发槽已满 (${sw.roster.workingCount()}/${sw.meta.limits.maxConcurrentAgents})，已进入等待队列第 ${sw.spawnQueue.length} 位`,
+        };
+      }
+      return {
+        ok: false,
+        code: 'MAX_CONCURRENT_EXCEEDED',
+        message: `已达最大并发成员上限 (${sw.roster.workingCount()}/${sw.meta.limits.maxConcurrentAgents})`,
+        working: sw.roster.workingCount(),
+        maxConcurrentAgents: sw.meta.limits.maxConcurrentAgents,
+      };
+    }
+
+    if (host !== 'external' && typeof adapter.isOnline === 'function' && !adapter.isOnline()) {
+      return {
+        ok: false,
+        code: 'HOST_OFFLINE',
+        message: `目标宿主 ${host} 当前不在线`,
+      };
+    }
+
+    const sessionId = spec.sessionId || (`swarm-${sw.id}-${normName}-${Date.now().toString(36)}`);
+    let member;
+    try {
+      member = await sw.roster.add({
+        name: normName,
+        role: spec.role || 'worker',
+        tier,
+        parent: parentName,
+        host,
+        sessionId,
+        provider: spec.provider || null,
+        model: spec.model || null,
+        preset: spec.preset || null,
+        cwd: spec.cwd || null,
+        workspaceMode: spec.workspaceMode || 'shared',
+        lastReadSeq: sw.board.seq,
+        status: host === 'external' ? 'waiting' : 'spawning',
+        budget: { maxTurns, usedTurns: 0, maxTokens, usedTokens: 0 },
+        meta: spec.meta || {},
+      });
+    } catch (e) {
+      return { ok: false, code: (e && e.code) || 'ROSTER_ADD_FAILED', message: String((e && e.message) || e) };
+    }
+
+    // 写入任务指派板报（公开透明）
+    const brief = String(spec.brief || spec.prompt || '').trim();
+    if (brief) {
+      await sw.board.post({
+        agent: parentName || sw.meta.owner || 'coordinator',
+        channel: spec.channel || 'general',
+        mentions: [normName],
+        kind: 'directive',
+        text: `@${normName} ${brief}`,
+        meta: { event: 'spawn', role: member.role, tier: member.tier, host },
+      });
+    }
+
+    if (host === 'external') {
+      return { ok: true, swarmId: sw.id, member };
+    }
+
+    if (typeof spec.toolFactory === 'function') {
+      this.registerMemberToolFactory(sw.id, normName, spec.toolFactory);
+    }
+
+    const spawnTools = spec.tools || (typeof spec.toolFactory === 'function' ? spec.toolFactory(member, sessionId) : null);
+    const spawnRes = await adapter.spawn({
+      sessionId,
+      cwd: spec.cwd || null,
+      title: spec.title || `[Swarm/${normName}] ${sw.meta.title}`,
+      preset: spec.preset || null,
+      provider: spec.provider || null,
+      model: spec.model || null,
+      reasoningEffort: spec.reasoningEffort || null,
+      maxTokens: spec.maxOutputTokens || null,
+      tags: spec.tags || ['soul-swarm', sw.id],
+      projectId: spec.projectId || null,
+      tools: spawnTools || null,
+      prompt: spec.prompt || (brief ? `[Swarm ${sw.id} | 你是 @${normName} (${member.role})]\n${brief}` : null),
+    });
+
+    if (!spawnRes.ok) {
+      await sw.roster.update(normName, {
+        status: 'stopped',
+        lastError: spawnRes.message || spawnRes.code || 'spawn failed',
+      });
+      sw.monitor.raise({
+        kind: 'failure',
+        agent: normName,
+        summary: `成员 ${normName} 在 ${host} 拉起失败: ${spawnRes.message || spawnRes.code}`,
+        detail: spawnRes,
+        dedupKey: `spawnfail:${normName}`,
+      });
+      return { ok: false, code: spawnRes.code || 'SPAWN_FAILED', message: spawnRes.message || '拉起成员失败', member: sw.roster.get(normName) };
+    }
+
+    const updated = await sw.roster.update(normName, {
+      sessionId: spawnRes.sessionId || sessionId,
+      status: spawnRes.delivered ? 'working' : 'waiting',
+      lastReadSeq: sw.board.seq,
+      budget: { usedTurns: spawnRes.delivered ? 1 : 0 },
+    });
+
+    if (typeof this.emitEvent === 'function') {
+      try {
+        this.emitEvent('swarm:member-added', {
+          swarmId: sw.id,
+          name: normName,
+          host,
+          tier,
+          role: updated.role,
+          sessionId: updated.sessionId,
+        });
+      } catch {}
+    }
+
+    return { ok: true, swarmId: sw.id, member: updated, spawn: spawnRes };
+  }
+
+  /**
+   * 公共板发帖，并自动触发 @name 门铃唤醒处于 waiting 态的目标成员。
+   */
+  async post(swarmId, { agent, text, channel = 'general', mentions = [], kind = 'post', meta = null, autoWake = true }) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+
+    const entry = await sw.board.post({ agent, text, channel, mentions, kind, meta });
+
+    // 更新发帖者活跃时间；若发帖者启用了以 swarm_post 为汇报信号的监督，自动重置监督窗口
+    const author = sw.roster.get(entry.agent);
+    if (author && !author.killed) {
+      await sw.roster.update(author.name, { lastReadSeq: Math.max(author.lastReadSeq || 0, entry.seq) });
+      if (author.meta?.supervision?.enabled && author.meta.supervision.reportTool === 'swarm_post' && entry.kind !== 'system') {
+        try { await sw.monitor.resetSupervision(sw.roster.get(author.name), { pause: false }); } catch {}
+      }
+    }
+
+    if (typeof this.emitEvent === 'function') {
+      try {
+        this.emitEvent('swarm:board-post', {
+          swarmId: sw.id,
+          seq: entry.seq,
+          channel: entry.channel,
+          agent: entry.agent,
+          mentions: entry.mentions,
+          kind: entry.kind,
+        });
+      } catch {}
+    }
+    for (const fn of this._boardListeners) {
+      try { fn({ swarmId: sw.id, entry }); } catch {}
+    }
+
+    const woke = [];
+    if (autoWake && entry.mentions.length) {
+      for (const targetName of entry.mentions) {
+        if (targetName === entry.agent) continue;
+        const m = sw.roster.get(targetName);
+        if (!m || m.killed) continue;
+        if (m.status === 'waiting') {
+          const w = await this.wakeMember(sw.id, m.name, { triggerEntry: entry });
+          woke.push({ name: m.name, ...w });
+        } else {
+          woke.push({ name: m.name, ok: true, skipped: true, reason: 'member_status_' + m.status });
+        }
+      }
+    }
+
+    return { ok: true, swarmId: sw.id, entry, woke };
+  }
+
+  async wakeMember(swarmId, memberName, { triggerEntry = null, extraText = '', metaPatch = null } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + memberName };
+
+    // 预算硬检
+    if (m.budget && m.budget.usedTurns >= m.budget.maxTurns) {
+      sw.monitor.raise({
+        kind: 'quota',
+        agent: m.name,
+        summary: `拒绝唤醒 ${m.name}：已达轮次上限 (${m.budget.usedTurns}/${m.budget.maxTurns})`,
+        dedupKey: `quota:wake:${m.name}:${m.budget.maxTurns}`,
+      });
+      return { ok: false, code: 'QUOTA_EXCEEDED', message: `成员 ${m.name} 已达轮次上限` };
+    }
+
+    const unread = sw.board.read({ sinceSeq: m.lastReadSeq || 0, limit: 20 });
+    const lines = [
+      `[Swarm ${sw.id} 门铃唤醒 | @${m.name}]`,
+      ...unread.entries.map((e) => `#${e.seq} [${e.channel}] ${e.agent}: ${e.text}`),
+    ];
+    if (extraText) lines.push(String(extraText));
+    const wakeMsg = lines.join('\n');
+
+    if (m.host === 'external') {
+      return { ok: true, delivered: false, mode: 'poll', unreadCount: unread.entries.length };
+    }
+
+    const adapter = this.adapters[m.host];
+    if (!adapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知宿主: ' + m.host };
+
+    if (!adapter.capabilities?.followup) {
+      // 例如 Antigravity：明确返回 unsupported，并给父级发一条 fyi/decision，不假装唤醒
+      return {
+        ok: false,
+        unsupported: true,
+        code: 'CAPABILITY_UNSUPPORTED',
+        message: `宿主 ${m.host} 不支持 followup 唤醒已有会话`,
+        unreadCount: unread.entries.length,
+      };
+    }
+
+    // 并发槽校验
+    if (m.status !== 'working' && sw.roster.workingCount() >= sw.meta.limits.maxConcurrentAgents) {
+      return { ok: false, code: 'MAX_CONCURRENT_EXCEEDED', message: '并发槽已满，暂缓唤醒' };
+    }
+
+    const res = await adapter.followup({
+      sessionId: m.sessionId,
+      text: wakeMsg,
+      provider: m.provider,
+      model: m.model,
+    });
+    if (!res.ok) {
+      sw.monitor.raise({
+        kind: 'failure',
+        agent: m.name,
+        summary: `唤醒成员 ${m.name} 失败: ${res.message || res.code}`,
+        detail: res,
+        dedupKey: `wakefail:${m.name}:${triggerEntry ? triggerEntry.seq : Date.now()}`,
+      });
+      return res;
+    }
+
+    const patch = {
+      status: 'working',
+      lastReadSeq: unread.latestSeq,
+      budget: { usedTurns: (m.budget?.usedTurns || 0) + 1 },
+    };
+    // 复用会话时同步刷新 meta（phase/round 等），修复看板停留在旧阶段的 Bug
+    if (metaPatch && typeof metaPatch === 'object' && !Array.isArray(metaPatch)) {
+      patch.meta = { ...(m.meta && typeof m.meta === 'object' ? m.meta : {}), ...metaPatch };
+    }
+    await sw.roster.update(m.name, patch);
+    return { ok: true, delivered: true, latestSeq: unread.latestSeq, metaPatched: Boolean(patch.meta) };
+  }
+
+  async markMemberWaiting(swarmId, memberName, { usedTokensDelta = 0 } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND' };
+    const m = sw.roster.get(memberName);
+    if (!m || m.killed) return { ok: false, code: 'MEMBER_NOT_FOUND' };
+    await sw.roster.update(m.name, {
+      status: 'waiting',
+      budget: { usedTokens: (m.budget?.usedTokens || 0) + Math.max(0, Number(usedTokensDelta) || 0) },
+    });
+    await this._drainQueue(sw);
+    return { ok: true, member: sw.roster.get(m.name) };
+  }
+
+  async _drainQueue(sw) {
+    while (sw.spawnQueue.length > 0 && sw.roster.workingCount() < sw.meta.limits.maxConcurrentAgents) {
+      const next = sw.spawnQueue.shift();
+      try {
+        await this.addMember(sw.id, { ...next, queueIfFull: false });
+      } catch (e) {
+        this.log('drainQueue addMember failed: ' + String((e && e.message) || e), 'error');
+      }
+    }
+  }
+
+  async _wakeIfUnreadMention(sw, memberName) {
+    const m = sw.roster.get(memberName);
+    if (!m || m.killed || m.status !== 'waiting' || m.host === 'external') return;
+    const unread = sw.board.read({ sinceSeq: m.lastReadSeq || 0, limit: 30 });
+    const hasMention = unread.entries.some((e) =>
+      e.agent !== m.name
+      && e.kind !== 'system'
+      && Array.isArray(e.mentions)
+      && e.mentions.includes(m.name));
+    if (hasMention) {
+      try {
+        await this.wakeMember(sw.id, m.name);
+      } catch (e) {
+        this.log('wakeIfUnreadMention failed (' + m.name + '): ' + String((e && e.message) || e), 'error');
+      }
+    }
+  }
+
+  async readBoard(swarmId, { sinceSeq = 0, channel = null, agent = null, limit = 50, reader = null } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const res = sw.board.read({ sinceSeq, channel, agent, limit });
+    if (reader) {
+      const m = sw.roster.get(reader);
+      if (m && !m.killed && res.latestSeq > (m.lastReadSeq || 0)) {
+        await sw.roster.update(m.name, { lastReadSeq: res.latestSeq, keepActivityTime: true });
+      }
+    }
+    return { ok: true, swarmId: sw.id, ...res, channels: sw.board.channels() };
+  }
+
+  async steerMember(swarmId, memberName, text) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止' };
+    const adapter = this.adapters[m.host];
+    if (!adapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知宿主: ' + m.host };
+    const r = await adapter.steer({ sessionId: m.sessionId, text: String(text || '') });
+    if (r.ok) {
+      await sw.board.post({
+        agent: m.parent || 'coordinator',
+        channel: 'general',
+        mentions: [m.name],
+        kind: 'directive',
+        text: `[steer @${m.name}] ${String(text || '').slice(0, 600)}`,
+        meta: { event: 'steer' },
+      });
+    }
+    return r;
+  }
+
+  /**
+   * 换模型/换供应商续跑（针对配额耗尽或能力升级，不崩单会话缓存：DSH 上关闭旧句柄并带板报摘要开新续接会话）。
+   */
+  async switchModel(swarmId, memberName, { provider, model, host = null, reason = '' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m || m.killed) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到活跃成员: ' + memberName };
+    const newHost = host && VALID_HOSTS.includes(host) ? host : m.host;
+    const newProvider = provider ? String(provider).trim() : m.provider;
+    const newModel = model ? String(model).trim() : m.model;
+    if (!newModel) return { ok: false, code: 'BAD_MODEL', message: '必须提供新 model' };
+
+    // 先释放旧会话句柄（保留名册记录与历史 board）
+    const oldAdapter = this.adapters[m.host];
+    if (oldAdapter && m.host !== 'external' && m.sessionId) {
+      try { await oldAdapter.dispose({ sessionId: m.sessionId, cancelReason: 'model switched: ' + (reason || newModel), archive: false }); } catch {}
+    }
+
+    const recent = sw.board.read({ sinceSeq: Math.max(0, sw.board.seq - 15), limit: 15 }).entries;
+    const handoff = [
+      `[Swarm ${sw.id} 模型切换续跑 | @${m.name} (${m.role})]`,
+      `原模型: ${m.provider || '-'}/${m.model || '-'} -> 新模型: ${newProvider || '-'}/${newModel}`,
+      reason ? `切换原因: ${reason}` : '',
+      '--- 最近公共板摘录 ---',
+      ...recent.map((e) => `#${e.seq} [${e.channel}] ${e.agent}: ${e.text}`),
+      '请承接以上上下文继续推进你的职责。',
+    ].filter(Boolean).join('\n');
+
+    const newAdapter = this.adapters[newHost];
+    if (!newAdapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知新宿主: ' + newHost };
+    const newSid = `swarm-${sw.id}-${m.name}-m${Date.now().toString(36)}`;
+    const factory = this._toolFactories.get(`${sw.id}\0${m.name}`);
+    const reboundTools = (newHost === 'dsh' && typeof factory === 'function')
+      ? await Promise.resolve(factory(m, newSid))
+      : null;
+    const spawnRes = await newAdapter.spawn({
+      sessionId: newSid,
+      cwd: m.cwd,
+      title: `[Swarm/${m.name}·续] ${sw.meta.title}`,
+      preset: m.preset,
+      provider: newProvider,
+      model: newModel,
+      tools: reboundTools || null,
+      prompt: handoff,
+    });
+    if (!spawnRes.ok) {
+      await sw.roster.update(m.name, { status: 'stopped', lastError: spawnRes.message || spawnRes.code });
+      return spawnRes;
+    }
+
+    const updated = await sw.roster.update(m.name, {
+      host: newHost,
+      provider: newProvider,
+      model: newModel,
+      sessionId: spawnRes.sessionId || newSid,
+      status: spawnRes.delivered ? 'working' : 'waiting',
+      lastError: null,
+      budget: { maxTurns: (m.budget?.maxTurns || DEFAULT_MAX_TURNS) + 10 },
+      meta: { lastModelSwitch: { from: `${m.provider || '-'}/${m.model || '-'}`, to: `${newProvider || '-'}/${newModel}`, reason, at: new Date(this.clock()).toISOString() } },
+    });
+
+    await sw.board.post({
+      agent: m.parent || 'coordinator',
+      channel: 'general',
+      mentions: [m.name],
+      kind: 'system',
+      text: `已为 @${m.name} 切换模型至 ${newHost}:${newProvider || '-'}/${newModel}（${reason || '手动切换'}）`,
+    });
+
+    return { ok: true, swarmId: sw.id, member: updated };
+  }
+
+  async killMember(swarmId, memberName, { reason = 'killed by coordinator', archive = false, cascade = true } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+
+    const killedNames = [];
+    this._toolFactories.delete(`${sw.id}\0${m.name}`);
+    if (cascade) {
+      const children = sw.roster.childrenOf(m.name);
+      for (const child of children) {
+        const cr = await this.killMember(sw.id, child.name, { reason: `cascade from ${m.name}: ${reason}`, archive, cascade: true });
+        if (cr.ok && Array.isArray(cr.killed)) killedNames.push(...cr.killed);
+      }
+    }
+
+    if (!m.killed) {
+      const adapter = this.adapters[m.host];
+      if (adapter && m.sessionId) {
+        try { await adapter.dispose({ sessionId: m.sessionId, cancelReason: reason, archive }); } catch {}
+      }
+      await sw.roster.markKilled(m.name, reason);
+      killedNames.push(m.name);
+    }
+
+    await this._drainQueue(sw);
+    return { ok: true, swarmId: sw.id, killed: killedNames };
+  }
+
+  raiseAttention(swarmId, spec) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND' };
+    return { ok: true, ...sw.monitor.raise(spec) };
+  }
+
+  ackAttention(swarmId, attentionId, ackedBy = 'chair') {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const hit = sw.monitor.ack(attentionId, ackedBy);
+    if (!hit) return { ok: false, code: 'ATTENTION_NOT_FOUND', message: '找不到告警: ' + attentionId };
+    return { ok: true, attention: hit };
+  }
+
+  /**
+   * 手动或按需触发对指定成员的会话行为轨迹体检与汇报提示注入（融合换气 + 反重力节奏审查 + 重复测试检测）。
+   */
+  async superviseMember(swarmId, memberName, { force = false, injectNow = true, customPrompt = '' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + memberName };
+    if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + memberName };
+
+    // 如果该成员此前未显式配置 supervision，手动监督时按默认配置启用
+    if (!m.meta || !m.meta.supervision) {
+      await sw.roster.update(m.name, {
+        meta: {
+          supervision: {
+            enabled: true,
+            reportTool: m.role === 'engineer' ? 'dag_task_report' : 'swarm_post',
+            ownerMember: m.parent || null,
+            config: {},
+          },
+        },
+        keepActivityTime: true,
+      });
+    }
+
+    let hostStatus = null;
+    const ad = this.adapters[m.host];
+    if (ad && typeof ad.probeStatus === 'function' && m.sessionId) {
+      try {
+        const st = await ad.probeStatus({ sessionId: m.sessionId });
+        if (st && st.ok) hostStatus = st.status || null;
+      } catch {}
+    }
+
+    const res = await sw.monitor.superviseMember(sw.roster.get(m.name), {
+      hostStatus,
+      force: Boolean(force),
+      injectNow: injectNow !== false,
+      customPrompt: String(customPrompt || ''),
+    });
+    return { ok: true, swarmId: sw.id, memberName: m.name, ...res };
+  }
+
+  async resetMemberSupervision(swarmId, memberName, { pause = false, latestSeq = null } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND' };
+    const m = sw.roster.get(memberName);
+    if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND' };
+    const ok = await sw.monitor.resetSupervision(m, { pause, latestSeq });
+    return { ok, swarmId: sw.id, memberName: m.name, paused: Boolean(pause) };
+  }
+
+  getStatus(swarmId, { includeKilled = false, includeAcked = false, recentBoard = 12 } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    return {
+      ok: true,
+      swarm: sw.meta,
+      hosts: this.adapterCapabilities(),
+      counts: {
+        activeMembers: sw.roster.list({ includeKilled: false }).length,
+        working: sw.roster.workingCount(),
+        queued: sw.spawnQueue.length,
+        boardSeq: sw.board.seq,
+        openAttentions: sw.monitor.list({ includeAcked: false }).length,
+      },
+      roster: sw.roster.list({ includeKilled }),
+      // 等待队列投影：只暴露调度必需字段，绝不带出 prompt/tools 等大对象
+      queuedMembers: sw.spawnQueue.map((q) => ({
+        name: q.name || null,
+        role: q.role || 'worker',
+        tier: Number.isInteger(q.tier) ? q.tier : null,
+        parent: q.parent || null,
+        host: q.host || null,
+        model: q.model || null,
+        queuedAt: q.queuedAt || null,
+        meta: q.meta && typeof q.meta === 'object' ? { ...q.meta } : {},
+      })),
+      attentions: sw.monitor.list({ includeAcked }),
+      channels: sw.board.channels(),
+      recentBoard: sw.board.read({ sinceSeq: Math.max(0, sw.board.seq - recentBoard), limit: recentBoard }).entries,
+    };
+  }
+
+  async tickAllMonitors() {
+    const summary = [];
+    for (const sw of this.swarms.values()) {
+      if (sw.meta.status !== 'active') continue;
+      const beforeWorking = sw.roster.workingCount();
+      const raised = await sw.monitor.tick();
+      if (sw.roster.workingCount() < beforeWorking) {
+        await this._drainQueue(sw);
+      }
+      if (raised.length) summary.push({ swarmId: sw.id, raised });
+    }
+    return summary;
+  }
+
+  async dispose() {
+    if (this._monitorTimer) {
+      clearInterval(this._monitorTimer);
+      this._monitorTimer = null;
+    }
+    for (const ad of Object.values(this.adapters)) {
+      try { if (typeof ad.disposeAll === 'function') ad.disposeAll(); } catch {}
+    }
+    this._boardListeners.clear();
+    this._attentionListeners.clear();
+    this._supervisionListeners.clear();
+  }
+}

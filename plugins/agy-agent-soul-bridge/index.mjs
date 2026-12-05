@@ -35,6 +35,19 @@ const {
   toAgyFrames,
 } = await loadAntigravityModule();
 
+async function loadAgySyncModule() {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const cands = [path.resolve(here, '../../tools/agy-sync.mjs')];
+  try {
+    const ver = fs.readFileSync(path.resolve(here, '../../app/current.txt'), 'utf8').trim();
+    if (ver && !/[\\/]|\.\./.test(ver)) cands.push(path.resolve(here, '../../app', ver, 'tools/agy-sync.mjs'));
+  } catch {}
+  for (const c of cands) if (fs.existsSync(c)) return import(pathToFileURL(c).href);
+  return null;
+}
+const agySyncMod = await loadAgySyncModule();
+const syncAntigravity = agySyncMod && typeof agySyncMod.syncAntigravity === 'function' ? agySyncMod.syncAntigravity : null;
+
 const VERSION = '0.1.0';
 const TAG = '[agy-bridge]';
 const CONTROL_URL = process.env.SOUL_CONTROL_URL || 'ws://127.0.0.1:7310/control';
@@ -81,7 +94,30 @@ const runtime = {
   stepCount: null,
   stateVia: 'boot',
   lastStateAt: null,
+  lastSyncAt: null,
+  lastSyncFrames: 0,
+  lastSyncError: null,
 };
+
+let syncInFlight = false;
+async function runIncrementalAgySync(why = 'timer') {
+  if (!syncAntigravity || stopping || syncInFlight) return;
+  syncInFlight = true;
+  try {
+    const res = await syncAntigravity({ quiet: true, timeoutMs: 12000 });
+    runtime.lastSyncAt = new Date().toISOString();
+    runtime.lastSyncFrames = Number(res && res.framesWritten) || 0;
+    runtime.lastSyncError = null;
+    if (runtime.lastSyncFrames > 0) {
+      console.log(`${TAG} synced ${res.syncedConversations} conversations (+${runtime.lastSyncFrames} frames, via ${why})`);
+    }
+  } catch (e) {
+    runtime.lastSyncError = String((e && e.message) || e).slice(0, 200);
+    console.error(`${TAG} agy-sync failed (${why}): ${runtime.lastSyncError}`);
+  } finally {
+    syncInFlight = false;
+  }
+}
 
 let ws = null;
 let wsReady = false;
@@ -526,6 +562,19 @@ export async function handleExec(msg, deps = {}) {
       });
       return reply(true, { data });
     }
+    if (cap === 'agy-session' && action === 'update') {
+      const cid = String(args.conversationId || '').replace(/^agy-/, '').trim();
+      if (!cid) return reply(false, { error: 'missing conversationId', stage: 'args' });
+      const annotations = (args.annotations && typeof args.annotations === 'object') ? args.annotations : {};
+      const data = await callConversationService('UpdateConversation', { conversationId: cid, annotations }, deps);
+      return reply(true, { data });
+    }
+    if (cap === 'agy-session' && action === 'delete') {
+      const cid = String(args.conversationId || '').replace(/^agy-/, '').trim();
+      if (!cid) return reply(false, { error: 'missing conversationId', stage: 'args' });
+      const data = await callConversationService('DeleteConversation', { conversationId: cid }, deps);
+      return reply(true, { data });
+    }
     return reply(false, {
       unsupported: true,
       reason: 'capability_unsupported',
@@ -593,6 +642,9 @@ function startLocalIntake() {
         conversationId: runtime.conversationId,
         lsReady: !!(runtime.lsAddress && runtime.csrfToken),
         lastStateAt: runtime.lastStateAt,
+        lastSyncAt: runtime.lastSyncAt,
+        lastSyncFrames: runtime.lastSyncFrames,
+        lastSyncError: runtime.lastSyncError,
       }));
       return;
     }
@@ -641,17 +693,28 @@ if (isMain) {
   }
   const srv = startLocalIntake();
   let hb = null;
+  let syncTimer = null;
+  let bootSyncTimer = null;
+  const syncIntervalMs = Math.max(15000, Number(process.env.AGY_SYNC_INTERVAL_MS) || 60000);
   srv.listen(BRIDGE_PORT, '127.0.0.1', () => {
     connect();
     hb = setInterval(() => {
       if (ws && ws.open && wsReady) sendState('heartbeat');
     }, 30000);
     hb.unref?.();
+    if (syncAntigravity) {
+      bootSyncTimer = setTimeout(() => { runIncrementalAgySync('boot'); }, 5000);
+      bootSyncTimer.unref?.();
+      syncTimer = setInterval(() => { runIncrementalAgySync('interval'); }, syncIntervalMs);
+      syncTimer.unref?.();
+    }
   });
 
   const stop = () => {
     stopping = true;
     if (hb) clearInterval(hb);
+    if (syncTimer) clearInterval(syncTimer);
+    if (bootSyncTimer) clearTimeout(bootSyncTimer);
     if (reconnectTimer) clearTimeout(reconnectTimer);
     try { ws?.close(); } catch {}
     try { srv.close(); } catch {}

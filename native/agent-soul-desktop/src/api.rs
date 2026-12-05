@@ -21,6 +21,9 @@ use crate::models::{
     SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
     StorageMaintainResponse, TieredStorageHealthResponse, TurnRequest, TurnStreamEvent,
     VitalsResponse, WakerDecideRequest, WakerDecideResponse, WakerResponse,
+    CommitteeGraphResponse, CommitteeOverviewResponse, DejaVuActionResponse, DejaVuCardsResponse,
+    DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
+    DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, SwarmOverviewResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -278,6 +281,25 @@ pub enum ApiExtEvent {
     SoulArkExport(Result<SoulArkResponse, String>),
     SoulArkVerify(Result<SoulArkResponse, String>),
     SoulArkImport(Result<SoulArkResponse, String>),
+
+    // ── 8. 插件扩展工作台：既视感 3.0 与 智能体委员会 / Swarm ──
+    DejaVuStatus(Result<DejaVuStatusResponse, String>),
+    DejaVuCards(Result<DejaVuCardsResponse, String>),
+    DejaVuRecall(Result<DejaVuRecallResponse, String>),
+    DejaVuSeeds(Result<DejaVuSeedsResponse, String>),
+    DejaVuEvents(Result<DejaVuEventsResponse, String>),
+    DejaVuContinuityStatus(Result<DejaVuContinuityStatusResponse, String>),
+    DejaVuContinuityPreview(Result<DejaVuContinuityPreviewResponse, String>),
+    DejaVuAction {
+        action: String,
+        result: Result<DejaVuActionResponse, String>,
+    },
+    CommitteeOverview(Result<CommitteeOverviewResponse, String>),
+    CommitteeGraph {
+        committee_id: String,
+        result: Result<CommitteeGraphResponse, String>,
+    },
+    SwarmOverview(Result<SwarmOverviewResponse, String>),
 }
 
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
@@ -2805,6 +2827,222 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::SoulArkImport(res));
+        });
+    }
+
+    // ── 8. 插件扩展工作台：既视感 3.0 (DejaVu) 与 智能体委员会 (Committee / Swarm) ──
+
+    pub fn fetch_dejavu_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<DejaVuStatusResponse>(
+                &cfg,
+                Method::GET,
+                "/api/p/dejavu/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuStatus(res));
+        });
+    }
+
+    pub fn fetch_dejavu_cards(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<DejaVuCardsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/p/dejavu/cards?history=1",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuCards(res));
+        });
+    }
+
+    pub fn fetch_dejavu_seeds(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<DejaVuSeedsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/p/dejavu/seeds",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuSeeds(res));
+        });
+    }
+
+    pub fn fetch_dejavu_events(&self, limit: usize) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = format!("/api/p/dejavu/events?limit={}", limit.clamp(10, 200));
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<DejaVuEventsResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuEvents(res));
+        });
+    }
+
+    pub fn fetch_dejavu_continuity_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<DejaVuContinuityStatusResponse>(
+                &cfg,
+                Method::GET,
+                "/api/p/dejavu/continuity/status",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuContinuityStatus(res));
+        });
+    }
+
+    pub fn test_dejavu_recall(&self, text: String, dry_run: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "text": text,
+                "sessionId": "native-desktop-sandbox",
+                "dryRun": dry_run,
+                "skipCooldown": dry_run,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<DejaVuRecallResponse>(
+                &cfg,
+                Method::POST,
+                "/api/p/dejavu/recall",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuRecall(res));
+        });
+    }
+
+    pub fn preview_dejavu_continuity(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<DejaVuContinuityPreviewResponse>(
+                &cfg,
+                Method::POST,
+                "/api/p/dejavu/continuity/preview",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::DejaVuContinuityPreview(res));
+        });
+    }
+
+    pub fn dejavu_post_action(&self, action: &'static str, endpoint: &'static str, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let act = action.to_string();
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<DejaVuActionResponse>(
+                &cfg,
+                Method::POST,
+                endpoint,
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::DejaVuAction {
+                    action: act,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    pub fn fetch_committee_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<CommitteeOverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/p/agent-committee/overview",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CommitteeOverview(res));
+        });
+    }
+
+    pub fn fetch_committee_graph(&self, committee_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let cid = committee_id.trim().to_string();
+        let ep = format!("/api/p/agent-committee/committees/{cid}/graph");
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<CommitteeGraphResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::CommitteeGraph {
+                    committee_id: cid,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    pub fn fetch_swarm_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<SwarmOverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/p/soul-swarm/overview",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SwarmOverview(res));
         });
     }
 }

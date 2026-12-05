@@ -1,3 +1,5 @@
+mod committee_panel;
+mod dejavu_panel;
 mod echo_panel;
 mod echo_doctor_panel;
 mod echo_hmm_panel;
@@ -5,6 +7,8 @@ mod federation_panel;
 mod plugins_panel;
 mod vital_panel;
 
+pub use committee_panel::render_committee_panel;
+pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
 pub use federation_panel::render_federation_panel;
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
@@ -12,7 +16,9 @@ pub use vital_panel::{render_vital_panel, render_vital_panel_with_state};
 
 use crate::api::{ApiExtEvent, EchoSurface, SearchMode};
 use crate::models::{
-    AutonomyResponse, AvatarsListResponse, CleanupResponse, DiagnoseResponse, DiaryDocResponse,
+    AutonomyResponse, AvatarsListResponse, CleanupResponse, CommitteeGraphResponse,
+    CommitteeOverviewResponse, DejaVuCard, DejaVuContinuityStatusResponse, DejaVuEvent,
+    DejaVuRecallResponse, DejaVuSeed, DejaVuStatusResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
     EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
     EchoSentinelResponse, FederationDeliverResponse, FederationMessage, FederationPeer,
@@ -23,7 +29,7 @@ use crate::models::{
     IndexSyncTriggerResponse, LedgerAppendResponse, LedgerItem, LedgerStatsResponse,
     LedgerTraceResponse, McpHubActionResponse, McpHubStatusResponse, OrgansResponse,
     PluginSnapshot, PluginsViewResponse, SearchResponse, StorageMaintainResponse,
-    TieredStorageHealthResponse, VitalsResponse,
+    SwarmOverviewResponse, TieredStorageHealthResponse, VitalsResponse,
 };
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{paint_glass_panel_into_slot, paint_icon, IconKind};
@@ -160,6 +166,26 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "发送跨平台消息",
     "全网消息",
     "节点信箱",
+    // ⑥ 既视感 3.0 插件工作台
+    "既视感 3.0 认识卡与新会话初始化中枢",
+    "认识卡与召回测试",
+    "新会话记忆初始化",
+    "种子池与冲突审计",
+    "立即提炼一轮",
+    "打开 Web 面板",
+    "测试召回",
+    "新建认识卡",
+    "保存并重算向量",
+    "确认装填给下一个新会话",
+    "撤回装填",
+    // ⑦ 智能体委员会插件工作台
+    "智能体委员会与 Swarm 多路并发监控台",
+    "14 态状态机与审议",
+    "任务 DAG 与写域锁",
+    "Swarm 花名册与取证",
+    "刷新监控",
+    "打开 Web 监控",
+    "打开工作台",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +280,78 @@ impl VitalSubTab {
             Self::Overview => tp.accent_secondary,
             Self::Huanqi => palette::AMBER,
             Self::Autonomy => palette::NEON_CYAN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DejaVuSubTab {
+    Cards,
+    Continuity,
+    SeedsEvents,
+}
+
+impl DejaVuSubTab {
+    pub const ALL: [Self; 3] = [Self::Cards, Self::Continuity, Self::SeedsEvents];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Cards => "认识卡与召回测试",
+            Self::Continuity => "新会话记忆初始化",
+            Self::SeedsEvents => "种子池与冲突审计",
+        }
+    }
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::Cards => IconKind::EyeDejaVu,
+            Self::Continuity => IconKind::Sparkles,
+            Self::SeedsEvents => IconKind::Layers,
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Cards => palette::NEON_CYAN,
+            Self::Continuity => palette::AMBER,
+            Self::SeedsEvents => tp.accent_primary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitteeSubTab {
+    StateMachine,
+    Dag,
+    SwarmAudit,
+}
+
+impl CommitteeSubTab {
+    pub const ALL: [Self; 3] = [Self::StateMachine, Self::Dag, Self::SwarmAudit];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::StateMachine => "14 态状态机与审议",
+            Self::Dag => "任务 DAG 与写域锁",
+            Self::SwarmAudit => "Swarm 花名册与取证",
+        }
+    }
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::StateMachine => IconKind::Galaxy,
+            Self::Dag => IconKind::Layers,
+            Self::SwarmAudit => IconKind::CommitteeGroup,
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::StateMachine => palette::ROSE_GOLD,
+            Self::Dag => palette::ICE_BLUE,
+            Self::SwarmAudit => tp.accent_primary,
         }
     }
 }
@@ -575,6 +673,56 @@ pub struct PanelsState {
     // ── Live2D 形象列表快照（供 main.rs 消费同步） ─────────────────────────
     #[allow(dead_code)]
     pub avatars_list: Option<AvatarsListResponse>,
+
+    // ── 插件卡片跨页跳转 / 打开 Web 面板信号（由 main.rs 每帧消费） ──────────
+    pub pending_open_tab: Option<String>,
+    pub pending_open_url: Option<String>,
+
+    // ── 既视感 3.0 插件工作台状态 ──────────────────────────────────────────
+    pub dejavu_sub_tab: DejaVuSubTab,
+    pub dejavu_loaded: bool,
+    pub dejavu_busy: bool,
+    pub dejavu_error: Option<String>,
+    pub dejavu_status: Option<DejaVuStatusResponse>,
+    pub dejavu_cards: Vec<DejaVuCard>,
+    pub dejavu_seeds: Vec<DejaVuSeed>,
+    pub dejavu_events: Vec<DejaVuEvent>,
+    pub dejavu_continuity: Option<DejaVuContinuityStatusResponse>,
+    pub dejavu_recall_input: String,
+    pub dejavu_recall_dry_run: bool,
+    pub dejavu_recall_busy: bool,
+    pub dejavu_recall_result: Option<DejaVuRecallResponse>,
+    pub dejavu_search: String,
+    pub dejavu_filter: String,
+    pub dejavu_expanded_history: Option<String>,
+    pub dejavu_form_open: bool,
+    pub dejavu_edit_id: String,
+    pub dejavu_edit_topic: String,
+    pub dejavu_edit_kind: String,
+    pub dejavu_edit_scope: String,
+    pub dejavu_edit_text: String,
+    pub dejavu_init_mode: String,
+    pub dejavu_init_target_host: String,
+    pub dejavu_init_session_id: String,
+    pub dejavu_init_picked_cards: Vec<String>,
+    pub dejavu_init_turns: usize,
+    pub dejavu_init_max_chars: usize,
+    pub dejavu_init_ttl_min: u64,
+    pub dejavu_init_include_overview: bool,
+    pub dejavu_preview_busy: bool,
+    pub dejavu_preview_summary: String,
+    pub dejavu_preview_text: String,
+    pub dejavu_preview_tokens: u64,
+
+    // ── 智能体委员会 & Swarm 插件工作台状态 ────────────────────────────────
+    pub committee_sub_tab: CommitteeSubTab,
+    pub committee_loaded: bool,
+    pub committee_auto_refresh: bool,
+    pub committee_error: Option<String>,
+    pub committee_overview: Option<CommitteeOverviewResponse>,
+    pub swarm_overview: Option<SwarmOverviewResponse>,
+    pub committee_selected_id: Option<String>,
+    pub committee_graph: Option<CommitteeGraphResponse>,
 }
 
 impl Default for PanelsState {
@@ -725,6 +873,53 @@ impl Default for PanelsState {
             fed_last_deliver: None,
 
             avatars_list: None,
+
+            pending_open_tab: None,
+            pending_open_url: None,
+
+            dejavu_sub_tab: DejaVuSubTab::Cards,
+            dejavu_loaded: false,
+            dejavu_busy: false,
+            dejavu_error: None,
+            dejavu_status: None,
+            dejavu_cards: Vec::new(),
+            dejavu_seeds: Vec::new(),
+            dejavu_events: Vec::new(),
+            dejavu_continuity: None,
+            dejavu_recall_input: String::new(),
+            dejavu_recall_dry_run: true,
+            dejavu_recall_busy: false,
+            dejavu_recall_result: None,
+            dejavu_search: String::new(),
+            dejavu_filter: "active".to_string(),
+            dejavu_expanded_history: None,
+            dejavu_form_open: false,
+            dejavu_edit_id: String::new(),
+            dejavu_edit_topic: String::new(),
+            dejavu_edit_kind: "status".to_string(),
+            dejavu_edit_scope: String::new(),
+            dejavu_edit_text: String::new(),
+            dejavu_init_mode: "latest_tail".to_string(),
+            dejavu_init_target_host: "any".to_string(),
+            dejavu_init_session_id: String::new(),
+            dejavu_init_picked_cards: Vec::new(),
+            dejavu_init_turns: 4,
+            dejavu_init_max_chars: 2400,
+            dejavu_init_ttl_min: 30,
+            dejavu_init_include_overview: false,
+            dejavu_preview_busy: false,
+            dejavu_preview_summary: String::new(),
+            dejavu_preview_text: String::new(),
+            dejavu_preview_tokens: 0,
+
+            committee_sub_tab: CommitteeSubTab::StateMachine,
+            committee_loaded: false,
+            committee_auto_refresh: true,
+            committee_error: None,
+            committee_overview: None,
+            swarm_overview: None,
+            committee_selected_id: None,
+            committee_graph: None,
         }
     }
 }
@@ -1297,6 +1492,134 @@ impl PanelsState {
                     }
                 }
             }
+            // ── 插件扩展工作台：既视感 3.0 与 智能体委员会 / Swarm ──
+            ApiExtEvent::DejaVuStatus(res) => match res {
+                Ok(v) => {
+                    self.dejavu_error = v.error.clone();
+                    self.dejavu_status = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.dejavu_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::DejaVuCards(res) => match res {
+                Ok(v) => {
+                    self.dejavu_cards = v.cards.clone();
+                    None
+                }
+                Err(e) => {
+                    self.dejavu_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::DejaVuSeeds(res) => match res {
+                Ok(v) => {
+                    self.dejavu_seeds = v.seeds.clone();
+                    None
+                }
+                Err(_) => None,
+            },
+            ApiExtEvent::DejaVuEvents(res) => match res {
+                Ok(v) => {
+                    self.dejavu_events = v.events.clone();
+                    None
+                }
+                Err(_) => None,
+            },
+            ApiExtEvent::DejaVuContinuityStatus(res) => match res {
+                Ok(v) => {
+                    self.dejavu_continuity = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.dejavu_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::DejaVuRecall(res) => {
+                self.dejavu_recall_busy = false;
+                match res {
+                    Ok(v) => {
+                        self.dejavu_recall_result = Some(v.clone());
+                        None
+                    }
+                    Err(e) => Some((format!("既视感召回失败: {e}"), false)),
+                }
+            }
+            ApiExtEvent::DejaVuContinuityPreview(res) => {
+                self.dejavu_preview_busy = false;
+                match res {
+                    Ok(v) if v.ok => {
+                        self.dejavu_preview_summary = v.source_summary.clone();
+                        self.dejavu_preview_text = v.text.clone();
+                        self.dejavu_preview_tokens = v.est_tokens;
+                        Some((format!("已生成初始化预览 (~{} tok)", v.est_tokens), true))
+                    }
+                    Ok(v) => Some((
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| "生成新会话初始化预览失败".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("生成新会话初始化预览失败: {e}"), false)),
+                }
+            }
+            ApiExtEvent::DejaVuAction { action, result } => {
+                self.dejavu_busy = false;
+                match result {
+                    Ok(v) if v.ok => {
+                        let msg = match action.as_str() {
+                            "upsert" => "认识卡已保存并重算 CLS 向量",
+                            "archive" => "认识卡状态已更新",
+                            "rollback" => "认识卡已回滚到历史版本",
+                            "seed_delete" => "已删除候选种子",
+                            "tick" => "已完成一轮异步提炼扫描",
+                            "arm" => "已装填一次性新会话记忆",
+                            "disarm" => "已撤回装填并复位待命",
+                            _ => "既视感操作完成",
+                        };
+                        Some((msg.to_string(), true))
+                    }
+                    Ok(v) => Some((
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| format!("既视感操作失败 ({action})")),
+                        false,
+                    )),
+                    Err(e) => Some((format!("既视感操作失败 ({action}): {e}"), false)),
+                }
+            }
+            ApiExtEvent::CommitteeOverview(res) => match res {
+                Ok(v) => {
+                    self.committee_error = v.error.clone();
+                    self.committee_overview = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.committee_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::CommitteeGraph { result, .. } => match result {
+                Ok(v) => {
+                    self.committee_error = v.error.clone();
+                    self.committee_graph = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.committee_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::SwarmOverview(res) => match res {
+                Ok(v) => {
+                    self.swarm_overview = Some(v.clone());
+                    None
+                }
+                Err(_) => None,
+            },
             _ => None,
         }
     }
