@@ -2204,6 +2204,12 @@ export function apply (ctx, config) {
   }
 
   function pickLiveAgent (wantId) {
+    if (wantId && st.managedHandles && st.managedHandles.has(String(wantId))) {
+      const mh = st.managedHandles.get(String(wantId))
+      if (mh && mh.agent && typeof mh.agent.followup === 'function') {
+        return { agent: mh.agent, how: 'managedHandle(sessionId)' }
+      }
+    }
     const agents = ctx.get('agents')
     if (!agents) return { agent: null, why: 'agents 服务不可用' }
     const roots = (typeof agents.roots === 'function' ? agents.roots() : []) || []
@@ -2779,13 +2785,29 @@ export function apply (ctx, config) {
       if (action === 'steer') {
         /* ★ 2026-11-14（契约 §2.5）：句柄形态优先。给了 handleId 就只认它 ——
            句柄失效会抛 code:'handle/revoked'，**绝不退回按 sessionId 再猜一个**：
-           那会把「句柄已死」变成「悄悄投给了另一个 agent」，是最坏的一种成功。 */
-        const text = String(args.text ?? args.content ?? '')
+           那会把「句柄已死」变成「悄悄投给了另一个 agent」，是最坏的一种成功。
+           ★ 2026-12-03：DSH agent.steer() 与 followup() 一样需要结构化消息对象
+           { id, role, content: blocks, source: { kind, via, cmd } }；直接传裸字符串会
+           让 DSH 在读取 msg.source.kind 时抛 Cannot read properties of undefined (reading 'kind')。 */
+        const blocks = (() => {
+          if (Array.isArray(args.content) && args.content.length) {
+            return args.content.filter((b) => b && typeof b === 'object' && typeof b.type === 'string')
+          }
+          const t = String(args.text ?? (typeof args.content === 'string' ? args.content : '') ?? '').trim()
+          return t ? [{ type: 'text', text: t }] : []
+        })()
+        if (!blocks.length) throw execError('bad-request', 'session/steer 缺内容（text 或 content 块数组）', 'session/bad-request')
         const tgt = await resolveTarget(args, 'session/steer')
         if (typeof tgt.agent.steer !== 'function') {
           throw execError('unsupported', '这个会话的 agent 没有 steer（插话只在正在跑的那一轮有效）', 'session/steer-unsupported')
         }
-        return Promise.resolve(tgt.agent.steer(text)).then(() => ({
+        const steerMsg = {
+          id: 'soul-steer-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+          role: 'user',
+          content: blocks,
+          source: { kind: cfg.followupSource || 'agent-soul-v4', via: 'control-channel', cmd: String(m.id || '') },
+        }
+        return Promise.resolve(tgt.agent.steer(steerMsg)).then(() => ({
           delivered: true,
           sessionId: tgt.sessionId,
           action: 'steer',
@@ -2900,12 +2922,27 @@ export function apply (ctx, config) {
          handleId 失效 → ok:false + code:'handle/revoked'（**不许假装成功**）。 */
       if (action === 'followup' || action === 'say') return doFollowup(args, m.id)
       if (action === 'steer') {
-        const text = String(args.text ?? args.content ?? '')
+        /* ★ 2026-12-03：DSH agent.steer() 需要结构化消息对象 { id, role, content, source }，
+           不能传裸字符串，否则宿主在读取 msg.source.kind 时报错。 */
+        const blocks = (() => {
+          if (Array.isArray(args.content) && args.content.length) {
+            return args.content.filter((b) => b && typeof b === 'object' && typeof b.type === 'string')
+          }
+          const t = String(args.text ?? (typeof args.content === 'string' ? args.content : '') ?? '').trim()
+          return t ? [{ type: 'text', text: t }] : []
+        })()
+        if (!blocks.length) throw execError('bad-request', 'agent/steer 缺内容（text 或 content 块数组）', 'agent/bad-request')
         const tgt = await resolveTarget(args, 'agent/steer')
         if (typeof tgt.agent.steer !== 'function') {
           throw execError('unsupported', '这个会话的 agent 没有 steer（插话只在正在跑的那一轮有效）', 'agent/steer-unsupported')
         }
-        return Promise.resolve(tgt.agent.steer(text)).then(() => ({
+        const steerMsg = {
+          id: 'soul-steer-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+          role: 'user',
+          content: blocks,
+          source: { kind: cfg.followupSource || 'agent-soul-v4', via: 'control-channel', cmd: String(m.id || '') },
+        }
+        return Promise.resolve(tgt.agent.steer(steerMsg)).then(() => ({
           delivered: true,
           sessionId: tgt.sessionId,
           action: 'steer',
@@ -2949,13 +2986,14 @@ export function apply (ctx, config) {
         }
         st.toolDisposers.delete(key)
         let off
+        const invokerKey = String(args.invokerKey || toolName).trim() || toolName
         try {
           off = actx.tools.register({
             name: toolName,
             description: String(args.description || ''),
             parameters: args.parameters || { type: 'object', properties: {} },
             output: built.output,
-            execute: async (a) => invokeInV4(toolName, a, ms),
+            execute: async (a) => invokeInV4(invokerKey, a, ms),
           })
         } catch (e) {
           const msg = String((e && e.message) || e)
@@ -2972,6 +3010,7 @@ export function apply (ctx, config) {
         return {
           ok: true,
           name: toolName,
+          invokerKey,
           sessionId: sid,
           how: picked.how || null,
           output: { source: built.source, normalized: built.notes },
@@ -2995,8 +3034,214 @@ export function apply (ctx, config) {
         }
         return { ok: true, name: toolName, sessionId: sid || null, removed: removed > 0, removedCount: removed }
       }
+      if (action === 'create') {
+        const agents = ctx.get('agents')
+        if (!agents || typeof agents.create !== 'function') {
+          throw execError('unavailable', '宿主没有 agents.create（这个 DSH 版本不带，或还没就绪）', 'agent/unavailable')
+        }
+        const sid = String(args.sessionId || ('swarm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8))).trim()
+        if (!sid) throw execError('bad-request', 'agent/create 需要非空 sessionId', 'agent/bad-request')
+        const cwd = args.cwd ? String(args.cwd).trim() : ''
+        const title = args.title ? String(args.title).replace(/\s+/g, ' ').trim().slice(0, 80) : ''
+        const presetName = args.preset ? String(args.preset).trim() : ''
+        const rawOpts = (args.agentOptions && typeof args.agentOptions === 'object') ? args.agentOptions : {}
+        const agentOptions = {}
+        if (rawOpts.provider) agentOptions.provider = String(rawOpts.provider).trim()
+        if (rawOpts.model) agentOptions.model = String(rawOpts.model).trim()
+        if (rawOpts.reasoningEffort) agentOptions.reasoningEffort = String(rawOpts.reasoningEffort).trim()
+        if (Number.isFinite(Number(rawOpts.maxTokens)) && Number(rawOpts.maxTokens) > 0) agentOptions.maxTokens = Number(rawOpts.maxTokens)
+
+        const toolSpecs = Array.isArray(args.tools) ? args.tools : []
+        st.managedHandles = st.managedHandles || new Map()
+        st.managedMeta = st.managedMeta || new Map()
+        st.toolDisposers = st.toolDisposers || new Map()
+
+        if (st.managedHandles.has(sid)) {
+          throw execError('conflict', 'managed agent sessionId 已存在：' + sid, 'agent/duplicate', { sessionId: sid })
+        }
+
+        const toolsRegistered = []
+        const toolErrors = []
+        const metaRec = { sessionId: sid, createdAt: new Date().toISOString(), lastError: null, lastErrorAt: null, cwd: cwd || null, preset: presetName || null }
+        const createReq = {
+          sessionId: sid,
+          ...(cwd ? { meta: { cwd } } : {}),
+          ...(Object.keys(agentOptions).length ? { agentOptions } : {}),
+          setup: (agentCtx) => {
+            if (agentCtx && typeof agentCtx.on === 'function') {
+              agentCtx.on('agent/error', (ev) => {
+                const msg = String((ev && ev.error && ev.error.message) || (ev && ev.error) || 'agent turn error').slice(0, 400)
+                metaRec.lastError = msg
+                metaRec.lastErrorAt = new Date().toISOString()
+                warn('managed agent error @ ' + shortId(sid) + ': ' + msg)
+              })
+            }
+            if (agentCtx && agentCtx.tools && typeof agentCtx.tools.register === 'function') {
+              for (const ts of toolSpecs) {
+                if (!ts || !ts.name) continue
+                const tName = String(ts.name).trim()
+                const invKey = String(ts.invokerKey || tName).trim() || tName
+                const tMs = Number(ts.timeoutMs) > 0 ? Number(ts.timeoutMs) : 30000
+                try {
+                  const built = buildToolOutput(ts)
+                  const key = sid + '\u0000' + tName
+                  const old = st.toolDisposers.get(key)
+                  if (typeof old === 'function') { try { old() } catch {} }
+                  st.toolDisposers.delete(key)
+                  const off = agentCtx.tools.register({
+                    name: tName,
+                    description: String(ts.description || ''),
+                    parameters: ts.parameters || { type: 'object', properties: {} },
+                    output: built.output,
+                    execute: async (a) => invokeInV4(invKey, a, tMs),
+                  })
+                  st.toolDisposers.set(key, typeof off === 'function' ? off : () => {})
+                  toolsRegistered.push({ name: tName, invokerKey: invKey })
+                } catch (e) {
+                  toolErrors.push({ name: tName, error: String((e && e.message) || e).slice(0, 240) })
+                }
+              }
+            }
+          },
+        }
+
+        const handle = await agents.create(createReq)
+        st.managedHandles.set(sid, handle)
+        st.managedMeta.set(sid, metaRec)
+
+        let workspaceAttached = false
+        let workspaceId = null
+        if (cwd) {
+          try {
+            const reg = ctx.get('workspaceRegistry')
+            if (reg && typeof reg.resolveByPath === 'function') {
+              let ws = await reg.resolveByPath(cwd)
+              if (!ws && typeof reg.create === 'function') ws = await reg.create(cwd)
+              if (ws && typeof ws.attachSession === 'function') {
+                await ws.attachSession(sid)
+                workspaceAttached = true
+                workspaceId = ws.id || null
+              }
+            }
+          } catch (e) {
+            warn('agent/create attachSession 失败 (' + shortId(sid) + '): ' + String((e && e.message) || e))
+          }
+        }
+
+        let titleSet = false
+        if (title) {
+          try {
+            const titles = ctx.get('sessionTitle')
+            const sess = handle && handle.agent && handle.agent.session
+            if (titles && typeof titles.rename === 'function' && sess) {
+              titles.rename(sess, title)
+              titleSet = true
+            }
+          } catch (e) {
+            warn('agent/create rename 失败 (' + shortId(sid) + '): ' + String((e && e.message) || e))
+          }
+        }
+
+        let presetBound = false
+        let presetError = null
+        if (presetName) {
+          try {
+            const presets = ctx.get('agentPresets')
+            if (presets && typeof presets.select === 'function' && handle && handle.agent) {
+              await presets.select(handle.agent, presetName)
+              presetBound = true
+            } else {
+              presetError = 'agentPresets service unavailable'
+            }
+          } catch (e) {
+            presetError = String((e && e.message) || e).slice(0, 200)
+            warn('agent/create preset select 失败 (' + presetName + '): ' + presetError)
+          }
+        }
+
+        log('agent/create 已建：' + shortId(sid) + ' model=' + (agentOptions.provider || '-') + '/' + (agentOptions.model || '-') + ' preset=' + (presetName || '-') + ' tools=' + toolsRegistered.length)
+        return {
+          ok: true,
+          sessionId: sid,
+          agentOptions,
+          cwd: cwd || null,
+          workspaceAttached,
+          workspaceId,
+          title: title || null,
+          titleSet,
+          preset: presetName || null,
+          presetBound,
+          presetError,
+          toolsRegistered,
+          toolErrors: toolErrors.length ? toolErrors : undefined,
+        }
+      }
+      if (action === 'dispose') {
+        const sid = String(args.sessionId || '').trim()
+        if (!sid) throw execError('bad-request', 'agent/dispose 缺 args.sessionId', 'agent/bad-request')
+        const cancelReason = args.cancelReason ? String(args.cancelReason).slice(0, 200) : ''
+        const archive = Boolean(args.archive)
+        let toolsRemoved = 0
+        if (st.toolDisposers) {
+          for (const k of [...st.toolDisposers.keys()]) {
+            if (!k.startsWith(sid + '\u0000')) continue
+            const off = st.toolDisposers.get(k)
+            if (typeof off === 'function') { try { off(); toolsRemoved += 1 } catch {} }
+            st.toolDisposers.delete(k)
+          }
+        }
+        let disposedHandle = false
+        let cancelled = false
+        const handle = st.managedHandles ? st.managedHandles.get(sid) : null
+        if (handle) {
+          st.managedHandles.delete(sid)
+          if (cancelReason && handle.agent && typeof handle.agent.cancel === 'function') {
+            try { handle.agent.cancel({ kind: 'hook', reason: cancelReason }, { keepInbox: false }); cancelled = true } catch {}
+          }
+          try { if (typeof handle.dispose === 'function') { handle.dispose(); disposedHandle = true } } catch {}
+        } else if (cancelReason) {
+          const picked = pickLiveAgent(sid)
+          if (picked.agent && typeof picked.agent.cancel === 'function') {
+            try { picked.agent.cancel({ kind: 'hook', reason: cancelReason }, { keepInbox: false }); cancelled = true } catch {}
+          }
+        }
+        if (st.managedMeta) st.managedMeta.delete(sid)
+        let archived = false
+        if (archive) {
+          try {
+            const reg = ctx.get('workspaceRegistry')
+            if (reg && typeof reg.archiveSession === 'function') {
+              await reg.archiveSession(sid, { stopActivity: true })
+              archived = true
+            }
+          } catch (e) {
+            warn('agent/dispose archiveSession 失败 (' + shortId(sid) + '): ' + String((e && e.message) || e))
+          }
+        }
+        log('agent/dispose：' + shortId(sid) + ' disposed=' + disposedHandle + ' cancelled=' + cancelled + ' archived=' + archived + ' toolsRemoved=' + toolsRemoved)
+        return { ok: true, sessionId: sid, disposed: disposedHandle, cancelled, archived, toolsRemoved }
+      }
+      if (action === 'status') {
+        const sid = String(args.sessionId || '').trim()
+        if (!sid) throw execError('bad-request', 'agent/status 缺 args.sessionId', 'agent/bad-request')
+        const handle = st.managedHandles ? st.managedHandles.get(sid) : null
+        const meta = st.managedMeta ? st.managedMeta.get(sid) : null
+        const picked = handle && handle.agent ? { agent: handle.agent, how: 'managedHandle' } : pickLiveAgent(sid)
+        const live = Boolean(picked && picked.agent)
+        const status = live && typeof picked.agent.status === 'string' ? picked.agent.status : (live ? 'unknown' : 'offline')
+        return {
+          ok: true,
+          sessionId: sid,
+          managed: Boolean(handle),
+          live,
+          status,
+          how: picked ? picked.how || null : null,
+          lastError: meta ? meta.lastError : null,
+          lastErrorAt: meta ? meta.lastErrorAt : null,
+        }
+      }
       throw execError('bad-request',
-        'agent 只认 action = followup | steer | tool-register | tool-unregister（拿到 ' + JSON.stringify(action) + '）',
+        'agent 只认 action = followup | steer | tool-register | tool-unregister | create | dispose | status（拿到 ' + JSON.stringify(action) + '）',
         'agent/bad-request', { action })
     }
 
@@ -3482,6 +3727,19 @@ export function apply (ctx, config) {
   function stop () {
     disposed = true
     stopPing()
+    // ★ 释放由 bridge 托管的子 agent 句柄与转发工具，防止插件重载泄漏
+    if (st.toolDisposers) {
+      for (const off of st.toolDisposers.values()) { try { if (typeof off === 'function') off() } catch {} }
+      st.toolDisposers.clear()
+    }
+    if (st.managedHandles) {
+      for (const h of st.managedHandles.values()) {
+        try { if (h && h.agent && typeof h.agent.cancel === 'function') h.agent.cancel({ kind: 'hook', reason: 'bridge stop' }, { keepInbox: false }) } catch {}
+        try { if (h && typeof h.dispose === 'function') h.dispose() } catch {}
+      }
+      st.managedHandles.clear()
+    }
+    if (st.managedMeta) st.managedMeta.clear()
     // ★ 定时器与总线监听必须跟着插件一起拆 —— 否则热重载会累积出 N 个 5s 复验
     try { stopV2() } catch (e) { warn('拆 v2 失败（定时器可能残留一轮）：' + String((e && e.message) || e)) }
     if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = null }

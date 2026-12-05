@@ -46,6 +46,20 @@ async function handle(msg) {
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
 
   if (method === 'tools/list') {
+    if (!readonlyEnabled()) {
+      try {
+        await initP;
+        const route = await router.routeNow();
+        if (route === 'proxy') {
+          const r = await router.forward(msg);
+          if (r && typeof r === 'object' && r.result && Array.isArray(r.result.tools)) {
+            return r;
+          }
+        }
+      } catch {
+        // 主服务暂不可达时优雅回退到本地静态工具列表，绝不阻断宿主握手
+      }
+    }
     return { jsonrpc: '2.0', id, result: { tools: TOOLS.map(t => ({
       name: t.name, description: t.description, inputSchema: t.inputSchema,
     })) } };
@@ -56,16 +70,12 @@ async function handle(msg) {
     const args = (params && params.arguments) || {};
 
     // ★★ 2026-11-10（G2a）：显式只读 —— **不论路由是哪一种**，写 action 一律在本进程就拒。
-    //   为什么不等主服务去拒：代理那一支的写请求会原样转给 7310 的 /mcp，
-    //   而「本进程到底能不能写」不该由另一个进程的状态决定 —— 那正是双写事故的入口形状。
-    //   ★ 判据只有一个（src/security/write-manifest.mjs），这里不自己列清单。
-    //   ★ 拒绝体用 reason=UNAVAILABLE，**不用 rejectedBlock()** ——
-    //     那个函数生成的是 SOUL_OFFLINE（= 主服务不在线），而这里主服务在线，只是不许写。
-    // ★ 拼写错先报拼写错 —— 否则打错名字会显示成「只读拒绝」，人就去查模式了。
-    if (!TOOLS.some((t) => t.name === name)) {
-      return { jsonrpc: '2.0', id, error: { code: -32601, message: '没有这个工具: ' + name } };
-    }
+    // 非只读且 proxy 模式下允许热加载插件动态注册的 MCP 工具转发至主服务校验并执行；
+    // 只读模式（G1/G2a fail-closed）和离线/standalone 模式下仍严格以静态 TOOLS 为准。
     if (readonlyEnabled()) {
+      if (!TOOLS.some((t) => t.name === name)) {
+        return { jsonrpc: '2.0', id, error: { code: -32601, message: '没有这个工具: ' + name } };
+      }
       const c = classifyMcpCall(name, args);
       if (c.verdict !== 'read') return rejected(id, rejection('mcp', c, { transport: 'stdio' }));
     }
@@ -75,7 +85,7 @@ async function handle(msg) {
     try { await initP; route = await router.routeNow(); }
     catch { route = 'offline'; }
 
-    // ① 代理：整条转过去，本进程不碰任何文件
+    // ① 代理：整条转过去，本进程不碰任何文件（主服务 /mcp 会校验静态 + 插件动态工具全集）
     if (route === 'proxy') {
       try {
         const r = await router.forward(msg);
@@ -84,6 +94,10 @@ async function handle(msg) {
       } catch (e) {
         return rejected(id, hubDownBlock(router, name, e));
       }
+    }
+
+    if (!TOOLS.some((t) => t.name === name)) {
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: '没有这个工具: ' + name } };
     }
 
     // ② 离线：写工具**在进入 callTool 之前**就拒 —— 连 store 都不构造
