@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { readonlyEnabled, rejection } from '../security/write-manifest.mjs';
+import { createQqRuntime, setQqRuntime } from '../adapters/qq/tools.mjs';
 
 export const DEFAULT_HTTP_CANDIDATES = Object.freeze([
   'http://127.0.0.1:3002',
@@ -88,11 +89,16 @@ function uniqueStrings(items) {
 }
 
 /**
- * 内部读取 OneBot / SnowLuma JSON 配置文件（仅读取显式传入路径或 SNOW_CFG 环境变量，绝不猜本机路径）。
+ * 内部读取 OneBot / SnowLuma JSON 配置文件（仅读取显式传入路径、config.events.*.onebot.configPath 或 SNOW_CFG 环境变量，绝不猜本机路径）。
  * 返回值中的 _httpToken / _wsToken 仅供本模块内存使用，对外 API 绝不透出。
  */
-function parseOneBotConfigInternal(filePath, env = process.env) {
-  const target = String(filePath || (env && env.SNOW_CFG) || '').trim();
+function parseOneBotConfigInternal(filePath, env = process.env, config = null) {
+  const cfgPath = String(
+    (config && config.events && config.events.ingress && config.events.ingress.onebot && config.events.ingress.onebot.configPath)
+    || (config && config.events && config.events.egress && config.events.egress.onebot && config.events.egress.onebot.configPath)
+    || ''
+  ).trim();
+  const target = String(filePath || cfgPath || (env && env.SNOW_CFG) || '').trim();
   if (!target) return null;
   try {
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return null;
@@ -122,7 +128,8 @@ function parseOneBotConfigInternal(filePath, env = process.env) {
     const anyToken = httpToken || wsToken || String(raw.accessToken || raw.token || '').trim();
 
     return {
-      source: filePath ? 'param' : 'env:SNOW_CFG',
+      source: filePath ? 'param' : (cfgPath ? 'config:onebotConfigPath' : 'env:SNOW_CFG'),
+      configPath: target,
       httpUrl,
       wsUrl,
       hasToken: Boolean(anyToken),
@@ -132,6 +139,89 @@ function parseOneBotConfigInternal(filePath, env = process.env) {
   } catch {
     return null;
   }
+}
+
+/**
+ * 启动期只读辅助：若 config.events.*.onebot 配置了 tokenEnv + configPath（或 SNOW_CFG），
+ * 且进程环境变量尚未设置该 tokenEnv，则将 accessToken 只读加载进内存环境变量，避免直接双击桌面端启动丢凭据。
+ * 绝不回显明文、绝不写盘。
+ */
+export function hydrateOneBotTokenFromConfig(config = {}, env = process.env) {
+  if (!config || typeof config !== 'object' || !env || typeof env !== 'object') {
+    return { hydrated: false, tokenEnv: '', source: '' };
+  }
+  const ingOb = (config.events && config.events.ingress && config.events.ingress.onebot) || {};
+  const egOb = (config.events && config.events.egress && config.events.egress.onebot) || {};
+  const tokenEnv = String(ingOb.tokenEnv || egOb.tokenEnv || '').trim();
+  if (!tokenEnv || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tokenEnv)) {
+    return { hydrated: false, tokenEnv: '', source: '' };
+  }
+  if (String(env[tokenEnv] || '').trim()) {
+    return { hydrated: false, tokenEnv, source: 'env-present' };
+  }
+  const parsed = parseOneBotConfigInternal('', env, config);
+  const tok = parsed ? (parsed._wsToken || parsed._httpToken) : '';
+  if (!tok) {
+    return { hydrated: false, tokenEnv, source: '' };
+  }
+  env[tokenEnv] = tok;
+  return { hydrated: true, tokenEnv, source: parsed.source };
+}
+
+let _qqRuntimeSyncedFromEgress = false;
+
+/**
+ * 将 config.events.egress.onebot 与进程内 qqRuntime（/api/qq 与 8 个 qq_* 只读工具）自动同步。
+ *   · mode === 'onebot-http' 且 httpUrl 有效 → 创建并注入带动态 tokenProvider（兼容 env 与 configPath/SNOW_CFG）的 qqRuntime；
+ *   · mode 切回 'off' 或缺少有效 httpUrl → 同步复位 qqRuntime（绝不残留旧连接状态）。
+ * 绝不打印、回显或落盘任何明文 token。
+ */
+export function syncQqRuntimeFromConfig(config = {}, env = process.env) {
+  const safeEnv = (env && typeof env === 'object') ? env : process.env;
+  const eg = (config && config.events && config.events.egress && typeof config.events.egress === 'object')
+    ? config.events.egress
+    : {};
+  const egOb = (eg.onebot && typeof eg.onebot === 'object') ? eg.onebot : {};
+  const ingOb = (config && config.events && config.events.ingress && config.events.ingress.onebot && typeof config.events.ingress.onebot === 'object')
+    ? config.events.ingress.onebot
+    : {};
+  const mode = String(eg.mode || 'off').trim();
+  const httpUrl = normalizeHttpUrl(egOb.httpUrl);
+
+  if (mode === 'onebot-http' && httpUrl) {
+    try { hydrateOneBotTokenFromConfig(config, safeEnv); } catch { /* ignore */ }
+    const tokenEnv = String(egOb.tokenEnv || ingOb.tokenEnv || '').trim();
+    const tokenProvider = () => {
+      if (tokenEnv && safeEnv && String(safeEnv[tokenEnv] || '').trim()) {
+        return String(safeEnv[tokenEnv]).trim();
+      }
+      const parsed = parseOneBotConfigInternal('', safeEnv, config);
+      return parsed ? (parsed._httpToken || parsed._wsToken || '') : '';
+    };
+    setQqRuntime(createQqRuntime({
+      env: safeEnv,
+      onebot: {
+        httpUrl,
+        tokenEnv,
+        timeoutMs: egOb.timeoutMs,
+        tokenProvider,
+      },
+    }));
+    _qqRuntimeSyncedFromEgress = true;
+    return { synced: true, mode: 'on', httpUrl };
+  }
+
+  // egress 切回 off 或无有效 httpUrl：同步复位 qqRuntime，绝不残留旧运行时。
+  if (_qqRuntimeSyncedFromEgress || String(egOb.httpUrl || '').trim()) {
+    setQqRuntime(createQqRuntime({
+      env: safeEnv,
+      onebot: { httpUrl: '', tokenEnv: '' },
+    }));
+    _qqRuntimeSyncedFromEgress = false;
+  } else {
+    setQqRuntime(null);
+  }
+  return { synced: true, mode: 'off', httpUrl: '' };
 }
 
 /** 对外脱敏版 OneBot 配置读取（绝不暴露明文 token）。 */
@@ -484,7 +574,7 @@ async function probeQqGatewayInternal({
   const cfgIngOb = (config && config.events && config.events.ingress && config.events.ingress.onebot) || {};
   const cfgEgOb = (config && config.events && config.events.egress && config.events.egress.onebot) || {};
 
-  const parsedObCfg = parseOneBotConfigInternal(onebotConfigPath, env);
+  const parsedObCfg = parseOneBotConfigInternal(onebotConfigPath, env, config);
 
   const explicitHttp = normalizeHttpUrl(httpUrl);
   const explicitWs = normalizeWsUrl(wsUrl);
@@ -672,7 +762,7 @@ async function probeQqGatewayInternal({
     probedAt: new Date().toISOString(),
   };
 
-  return { probe: publicProbe, secretToken };
+  return { probe: publicProbe, secretToken, resolvedOnebotConfigPath: parsedObCfg ? parsedObCfg.configPath : '' };
 }
 
 /**
@@ -728,7 +818,7 @@ export async function connectQqOneClick({
   const steps = [];
 
   // Step 1: 探诊网关
-  const { probe, secretToken } = await probeQqGatewayInternal({
+  const { probe, secretToken, resolvedOnebotConfigPath } = await probeQqGatewayInternal({
     config,
     onebotConfigPath: opts.onebotConfigPath || '',
     httpUrl: opts.httpUrl || '',
@@ -812,16 +902,26 @@ export async function connectQqOneClick({
   const cfgEgOb = (cfgEg.onebot && typeof cfgEg.onebot === 'object') ? cfgEg.onebot : {};
   const cfgAb = (config.aurabot && typeof config.aurabot === 'object') ? config.aurabot : {};
 
+  const persistedObCfgPath = String(
+    opts.onebotConfigPath
+    || resolvedOnebotConfigPath
+    || cfgIngOb.configPath
+    || cfgEgOb.configPath
+    || ''
+  ).trim();
+
   const nextIngressOnebot = {
     ...cfgIngOb,
     wsUrl: finalWsUrl,
     tokenEnv: effectiveTokenEnv,
+    ...(persistedObCfgPath ? { configPath: persistedObCfgPath } : {}),
     ...(probe.login.userId ? { selfId: String(probe.login.userId) } : {}),
   };
   const nextEgressOnebot = {
     ...cfgEgOb,
     httpUrl: finalHttpUrl,
     tokenEnv: effectiveTokenEnv,
+    ...(persistedObCfgPath ? { configPath: persistedObCfgPath } : {}),
   };
 
   // 更新内存中的 config 对象
@@ -871,6 +971,7 @@ export async function connectQqOneClick({
             ...diskIngOb,
             wsUrl: finalWsUrl,
             tokenEnv: effectiveTokenEnv,
+            ...(persistedObCfgPath ? { configPath: persistedObCfgPath } : {}),
             ...(probe.login.userId ? { selfId: String(probe.login.userId) } : {}),
           },
         },
@@ -881,6 +982,7 @@ export async function connectQqOneClick({
             ...diskEgOb,
             httpUrl: finalHttpUrl,
             tokenEnv: effectiveTokenEnv,
+            ...(persistedObCfgPath ? { configPath: persistedObCfgPath } : {}),
           },
         },
       },
@@ -934,6 +1036,8 @@ export async function connectQqOneClick({
       await Promise.resolve(outbox.reload({ mode: 'onebot-http', baseUrl: finalHttpUrl, tokenEnv: effectiveTokenEnv }));
       outboxRefreshed = true;
     }
+    // 同步刷新 /api/qq 与 8 个 qq_* 工具的运行期接线（绝不回显或写盘明文 token）
+    try { syncQqRuntimeFromConfig(config, env); } catch { /* ignore */ }
     steps.push({
       id: 'refresh_outbox',
       ok: true,

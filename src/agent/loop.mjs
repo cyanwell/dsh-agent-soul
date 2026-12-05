@@ -258,32 +258,15 @@ export class AgentLoop {
     };
   }
 
-  /** 读取指定会话的实时引擎快照（六槽位 token、缓存命中率、模型与思考强度）。 */
+  /** 读取指定会话的实时引擎快照（六槽位 token、缓存命中率、模型与思考强度）；未采样过返回 null，不捏造全 0 遥测。 */
   getSessionEngineSnapshot(sessionId) {
     const sid = String(sessionId || '').trim();
     const snap = sid ? this.__sessionEngineSnapshots.get(sid) : null;
+    if (!snap) return null;
     const modelConfig = this.getSessionModelConfig(sid);
-    if (snap) {
-      return {
-        ...snap,
-        modelConfig,
-      };
-    }
     return {
-      sessionId: sid,
-      step: 0,
+      ...snap,
       modelConfig,
-      sixSlotBreakdown: { persona: 0, manual: 0, index: 0, history: 0, material: 0, input: 0 },
-      totalContextTokens: 0,
-      budgetTokens: (this.config && this.config.context && this.config.context.maxTokens) || 40000,
-      watermarkRatio: 0,
-      prefixStable: true,
-      prefixMatchTokens: 0,
-      prefixMatchRatio: 0,
-      currPrefixRatio: 0,
-      breakReason: null,
-      usage: null,
-      updatedAt: null,
     };
   }
 

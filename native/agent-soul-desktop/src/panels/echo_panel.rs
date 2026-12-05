@@ -1723,7 +1723,13 @@ fn render_starmap_3d_canvas(
             FontId::proportional(14.0),
             tp.text_secondary,
         );
-        ui.ctx().request_repaint();
+        let focused = ui.ctx().input(|i| i.focused);
+        let delay = if !focused {
+            std::time::Duration::from_millis(500)
+        } else {
+            std::time::Duration::from_millis(33)
+        };
+        ui.ctx().request_repaint_after(delay);
         return;
     };
 
@@ -1744,7 +1750,13 @@ fn render_starmap_3d_canvas(
             FontId::proportional(13.5),
             palette::AMBER,
         );
-        ui.ctx().request_repaint();
+        let focused = ui.ctx().input(|i| i.focused);
+        let delay = if !focused {
+            std::time::Duration::from_millis(500)
+        } else {
+            std::time::Duration::from_millis(33)
+        };
+        ui.ctx().request_repaint_after(delay);
         return;
     }
 
@@ -2044,7 +2056,18 @@ fn render_starmap_3d_canvas(
         palette::with_alpha(tp.text_muted, 210),
     );
 
-    ui.ctx().request_repaint();
+    let focused = ui.ctx().input(|i| i.focused);
+    let active_60fps = resp.dragged_by(egui::PointerButton::Primary)
+        || state.star_map.vel_yaw.abs() > 0.002
+        || state.star_map.vel_pitch.abs() > 0.002;
+    let delay = if !focused {
+        std::time::Duration::from_millis(500)
+    } else if active_60fps {
+        std::time::Duration::from_millis(16)
+    } else {
+        std::time::Duration::from_millis(33)
+    };
+    ui.ctx().request_repaint_after(delay);
 }
 
 fn paint_celestial_sphere_rings(

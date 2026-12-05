@@ -42,6 +42,20 @@ function isDeepSeekProfile(prof) {
   return id.includes('deepseek') || model.includes('deepseek') || base.includes('api.deepseek.com');
 }
 
+function isOfficialDeepSeekEndpoint(prof) {
+  if (!prof || !prof.baseUrl) return false;
+  try {
+    const host = new URL(String(prof.baseUrl)).hostname.toLowerCase();
+    return host === 'api.deepseek.com' || host.endsWith('.deepseek.com');
+  } catch {
+    return String(prof.baseUrl).toLowerCase().includes('api.deepseek.com');
+  }
+}
+
+function isDeepSeekV4OrFlashModel(model) {
+  return /deepseek[-_/]?v4|deepseek[-_/]?flash/i.test(String(model || ''));
+}
+
 function isNativeOpenAIProfile(prof) {
   if (!prof) return false;
   const id = String(prof.id || prof.provider || '').toLowerCase();
@@ -469,57 +483,6 @@ export class LlmClient {
    *   并支持多供应商表 opts.providers ({ [id]: { protocol, baseUrl, apiKey, model, models, ... } } 或数组)
    */
   constructor(opts) {
-    const o = opts || {};
-    this.protocol = normalizeProtocol(o.protocol);
-    this.provider = String(o.provider || (this.protocol === 'anthropic' ? 'anthropic' : this.protocol === 'gemini' ? 'gemini' : 'deepseek-official')).trim();
-    this.providerName = String(o.providerName || (resolveProviderPreset(this.provider)?.name) || this.provider);
-    this.baseUrl = normalizeBaseUrl(o.baseUrl, this.protocol, o.provider ? this.provider : undefined);
-    this.apiKey = o.apiKey || '';
-    this.model = o.model || 'deepseek-chat';
-    this.maxTokens = o.maxTokens == null ? 4096 : o.maxTokens;
-    this.temperature = o.temperature == null ? 0.7 : o.temperature;
-    this.reasoningEffort = normalizeReasoningEffort(o.reasoningEffort);
-    this.promptCache = o.promptCache !== false;
-    this.promptCacheKey = o.promptCacheKey ? String(o.promptCacheKey).trim() : '';
-    // ★ 2026-12-02 P1 修复：仅显式传了 authStyle 时才跨协议透传；否则按协议选默认值（Anthropic → 'x-api-key'）
-    this._explicitAuthStyle = o.authStyle != null && String(o.authStyle).trim()
-      ? String(o.authStyle).trim().toLowerCase()
-      : '';
-    this.authStyle = this._explicitAuthStyle || defaultAuthStyleFor(this.protocol);
-    this.stream = o.stream !== false;
-
-    this.providers = new Map();
-    const defaultProfile = normalizeProviderProfile(this.provider, {
-      provider: this.provider,
-      providerName: this.providerName,
-      protocol: this.protocol,
-      baseUrl: o.baseUrl,
-      apiKey: this.apiKey,
-      apiKeySource: o.apiKeySource || (this.apiKey ? 'config' : 'none'),
-      apiKeyRef: o.apiKeyRef || '',
-      model: this.model,
-      models: o.models,
-      maxTokens: this.maxTokens,
-      temperature: this.temperature,
-      authStyle: this.authStyle,
-      enabled: true,
-    }, this._explicitAuthStyle);
-    defaultProfile.baseUrl = this.baseUrl;
-    this.providers.set(defaultProfile.id, defaultProfile);
-
-    if (o.providers && typeof o.providers === 'object') {
-      const entries = Array.isArray(o.providers)
-        ? o.providers.filter((x) => x && x.id).map((x) => [x.id, x])
-        : Object.entries(o.providers);
-      for (const [id, spec] of entries) {
-        if (!spec || typeof spec !== 'object') continue;
-        try {
-          const prof = normalizeProviderProfile(id, spec, this._explicitAuthStyle);
-          this.providers.set(prof.id, prof);
-        } catch { /* 坏 provider 项跳过，不炸启动 */ }
-      }
-    }
-
     this.stat = {
       callSeq: 0,
       calls: 0,
@@ -531,6 +494,97 @@ export class LlmClient {
       lastErrorAt: null,
       usage: null,
       usageSeq: 0,
+    };
+    this.reconfigure(opts);
+  }
+
+  /**
+   * 原子热重载 LLM 客户端配置（协议 / 供应商 / 端点 / 密钥 / 模型 / 参数 / 多供应商档案）。
+   * ★ 完整保留 this.stat 运行统计；若新协议非法则先抛错，不把实例改到半残态。
+   */
+  reconfigure(nextLlmOpts) {
+    const o = nextLlmOpts || {};
+    const nextProtocol = normalizeProtocol(o.protocol);
+    const nextProvider = String(
+      o.provider || (nextProtocol === 'anthropic' ? 'anthropic' : nextProtocol === 'gemini' ? 'gemini' : 'deepseek-official')
+    ).trim();
+    const nextProviderName = String(o.providerName || (resolveProviderPreset(nextProvider)?.name) || nextProvider);
+    const nextBaseUrl = normalizeBaseUrl(o.baseUrl, nextProtocol, o.provider ? nextProvider : undefined);
+    const nextApiKey = o.apiKey || '';
+    const nextModel = o.model || 'deepseek-chat';
+    const nextMaxTokens = o.maxTokens == null ? 4096 : Number(o.maxTokens);
+    const nextTemperature = o.temperature == null ? 0.7 : Number(o.temperature);
+    const nextReasoningEffort = normalizeReasoningEffort(o.reasoningEffort);
+    const nextPromptCache = o.promptCache !== undefined
+      ? o.promptCache !== false
+      : (this.promptCache !== undefined ? this.promptCache : true);
+    const nextPromptCacheKey = o.promptCacheKey !== undefined
+      ? String(o.promptCacheKey || '').trim()
+      : (this.promptCacheKey || '');
+    // ★ 2026-12-02 P1 修复：仅显式传了 authStyle 时才跨协议透传；否则按协议选默认值（Anthropic → 'x-api-key'）
+    const nextExplicitAuthStyle = o.authStyle != null && String(o.authStyle).trim()
+      ? String(o.authStyle).trim().toLowerCase()
+      : '';
+    const nextAuthStyle = nextExplicitAuthStyle || defaultAuthStyleFor(nextProtocol);
+    const nextStream = o.stream !== undefined
+      ? o.stream !== false
+      : (this.stream !== undefined ? this.stream : true);
+
+    const nextProviders = new Map();
+    const defaultProfile = normalizeProviderProfile(nextProvider, {
+      provider: nextProvider,
+      providerName: nextProviderName,
+      protocol: nextProtocol,
+      baseUrl: o.baseUrl,
+      apiKey: nextApiKey,
+      apiKeySource: o.apiKeySource || (nextApiKey ? 'config' : 'none'),
+      apiKeyRef: o.apiKeyRef || '',
+      model: nextModel,
+      models: o.models,
+      maxTokens: nextMaxTokens,
+      temperature: nextTemperature,
+      authStyle: nextAuthStyle,
+      enabled: true,
+    }, nextExplicitAuthStyle);
+    defaultProfile.baseUrl = nextBaseUrl;
+    nextProviders.set(defaultProfile.id, defaultProfile);
+
+    if (o.providers && typeof o.providers === 'object') {
+      const entries = Array.isArray(o.providers)
+        ? o.providers.filter((x) => x && x.id).map((x) => [x.id, x])
+        : Object.entries(o.providers);
+      for (const [id, spec] of entries) {
+        if (!spec || typeof spec !== 'object') continue;
+        try {
+          const prof = normalizeProviderProfile(id, spec, nextExplicitAuthStyle);
+          nextProviders.set(prof.id, prof);
+        } catch { /* 坏 provider 项跳过，不炸启动或热重载 */ }
+      }
+    }
+
+    // 全部计算完成后一次性原子提交，保留 this.stat 不丢失
+    this.protocol = nextProtocol;
+    this.provider = nextProvider;
+    this.providerName = nextProviderName;
+    this.baseUrl = nextBaseUrl;
+    this.apiKey = nextApiKey;
+    this.model = nextModel;
+    this.maxTokens = nextMaxTokens;
+    this.temperature = nextTemperature;
+    this.reasoningEffort = nextReasoningEffort;
+    this.promptCache = nextPromptCache;
+    this.promptCacheKey = nextPromptCacheKey;
+    this._explicitAuthStyle = nextExplicitAuthStyle;
+    this.authStyle = nextAuthStyle;
+    this.stream = nextStream;
+    this.providers = nextProviders;
+
+    return {
+      ok: true,
+      provider: this.provider,
+      protocol: this.protocol,
+      model: this.model,
+      ready: this.ready(),
     };
   }
 
@@ -562,18 +616,19 @@ export class LlmClient {
       const preset = resolveProviderPreset(reqProvider);
       if (preset && this.providers.has(preset.id)) {
         baseProf = this.providers.get(preset.id);
-      } else if (c.apiKey || c.baseUrl) {
+      } else if (c.apiKey || c.baseUrl || (preset && isKeylessProfile(preset))) {
+        const resolvedId = (preset && preset.id) || reqProvider;
         const protocol = c.protocol ? normalizeProtocol(c.protocol) : (preset ? normalizeProtocol(preset.protocol) : this.protocol);
         baseProf = {
-          id: reqProvider,
+          id: resolvedId,
           name: (preset && preset.name) || reqProvider,
           protocol,
-          baseUrl: normalizeBaseUrl(c.baseUrl, protocol, reqProvider),
+          baseUrl: normalizeBaseUrl(c.baseUrl, protocol, resolvedId),
           apiKey: c.apiKey || '',
           model: c.model || (preset && preset.models[0] && preset.models[0].id) || this.model,
           maxTokens: this.maxTokens,
           temperature: this.temperature,
-          authStyle: this.authStyle,
+          authStyle: this._explicitAuthStyle || defaultAuthStyleFor(protocol),
         };
       }
     }
@@ -613,7 +668,12 @@ export class LlmClient {
   /** 是否至少有一个可用供应商（或默认配置已配 key；本机免 key 端点也算 —— 见 isKeylessProfile）。 */
   ready(providerId) {
     if (providerId) {
-      const p = this.providers.get(String(providerId));
+      const key = String(providerId).trim();
+      let p = this.providers.get(key);
+      if (!p) {
+        const preset = resolveProviderPreset(key);
+        if (preset) p = this.providers.get(preset.id);
+      }
       return Boolean(p && p.enabled && p.baseUrl && (p.apiKey || isKeylessProfile(p)));
     }
     if (this.baseUrl && (this.apiKey || isKeylessProfile({ id: this.provider, baseUrl: this.baseUrl, protocol: this.protocol }))) return true;
@@ -906,6 +966,13 @@ export class LlmClient {
           if (!isFixedReasoner) {
             body.thinking = { type: 'disabled' };
           }
+        } else if (isDeepSeekV4OrFlashModel(prof.model)) {
+          // DeepSeek V4 / V4.1 / Flash：透传细粒度 reasoning_effort（非官方兼容中转直接生效；
+          // 官方 api.deepseek.com 同步保留 thinking: { type: 'enabled' }，若任一参数报 400 由 #chatOpenAI 自动降级重试）。
+          body.reasoning_effort = eff === 'max' ? 'high' : eff;
+          if (isOfficialDeepSeekEndpoint(prof)) {
+            body.thinking = { type: 'enabled' };
+          }
         } else {
           body.thinking = { type: 'enabled' };
         }
@@ -941,28 +1008,61 @@ export class LlmClient {
 
     let resp = await fetch(url, fetchOpts(body));
 
-    // ★ 兼容中转站优雅降级：若上游不支持 stream_options / thinking / prompt_cache_key 报 400，
-    //   精确剥离不支持的扩展字段后自动重试一次，绝不让用户对话直接报错失败。
-    if (!resp.ok && resp.status === 400 && (body.stream_options || body.thinking || body.prompt_cache_key)) {
+    // ★ 兼容中转站优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key 报 400，
+    //   精确剥离不支持的扩展字段（DeepSeek reasoning_effort 单独报 400 时先回退为 thinking:{type:'enabled'}，若仍 400 再彻底剥离），
+    //   绝不让用户对话直接报错失败。
+    let fallbackToThinkingTried = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (resp.ok || resp.status !== 400) break;
+      if (!(body.stream_options || body.thinking || body.prompt_cache_key || body.reasoning_effort)) break;
+
       const errText = await resp.text().catch(() => '');
       const retryBody = { ...body };
+      const hadThinking = Boolean(retryBody.thinking);
       let stripped = false;
       const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected/i.test(errText);
-      if (retryBody.stream_options && (/stream_options|include_usage/i.test(errText) || genericUnknown)) {
+      const mentionsStreamOptions = /stream_options|include_usage/i.test(errText);
+      const mentionsThinking = /thinking/i.test(errText);
+      const mentionsReasoningEffort = /reasoning_effort|reasoning\s+effort/i.test(errText);
+      const mentionsPromptCacheKey = /prompt_cache_key/i.test(errText);
+      const mentionsSpecific = mentionsStreamOptions || mentionsThinking || mentionsReasoningEffort || mentionsPromptCacheKey;
+      const wildcardStrip = !mentionsSpecific && genericUnknown;
+
+      if (retryBody.stream_options && (mentionsStreamOptions || wildcardStrip)) {
         delete retryBody.stream_options;
         stripped = true;
       }
-      if (retryBody.thinking && (/thinking/i.test(errText) || genericUnknown)) {
+      if (hadThinking && (mentionsThinking || wildcardStrip)) {
         delete retryBody.thinking;
         stripped = true;
       }
-      if (retryBody.prompt_cache_key && (/prompt_cache_key/i.test(errText) || genericUnknown)) {
+      if (retryBody.reasoning_effort && (mentionsReasoningEffort || wildcardStrip)) {
+        delete retryBody.reasoning_effort;
+        stripped = true;
+        // 仅当错误明确指向 reasoning_effort 且原本未传 thinking 且错误未拒绝 thinking 时，DeepSeek 尝试降级回 thinking:{type:'enabled'}
+        const wantEff = normalizeReasoningEffort(prof.reasoningEffort);
+        if (
+          isDeepSeekProfile(prof)
+          && !hadThinking
+          && !retryBody.thinking
+          && !mentionsThinking
+          && mentionsReasoningEffort
+          && !fallbackToThinkingTried
+          && wantEff
+          && wantEff !== 'off'
+        ) {
+          retryBody.thinking = { type: 'enabled' };
+          fallbackToThinkingTried = true;
+        }
+      }
+      if (retryBody.prompt_cache_key && (mentionsPromptCacheKey || wildcardStrip)) {
         delete retryBody.prompt_cache_key;
         stripped = true;
       }
-      if (!stripped && (retryBody.stream_options || retryBody.thinking)) {
-        // 某些简陋网关只返回 "bad request" 而不指明字段名，仍优雅去掉扩展字段重试一次
+      if (!stripped && (retryBody.stream_options || retryBody.thinking || retryBody.reasoning_effort || retryBody.prompt_cache_key)) {
+        // 某些简陋网关只返回 "bad request" 而不指明字段名，仍优雅去掉全部扩展字段重试一次
         delete retryBody.stream_options;
+        delete retryBody.reasoning_effort;
         delete retryBody.thinking;
         delete retryBody.prompt_cache_key;
         stripped = true;

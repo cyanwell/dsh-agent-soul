@@ -11,6 +11,7 @@ mod models;
 mod panels;
 mod self_check;
 mod settings_panel;
+mod soulrig_stage;
 mod theme;
 mod ui_kit;
 
@@ -29,7 +30,7 @@ use lifecycle::{
     load_desktop_theme_pref, resolve_desktop_prefs_dir, save_desktop_theme_pref, CoreLifecycle,
     GlobalHotkeyService, SingleInstanceGuard, SingleInstanceOutcome, SystemTrayIcon,
 };
-use live2d::{render_live2d_stage, Live2DAction, Live2DState, Live2DTextureBank};
+use live2d::{render_live2d_stage_with_soulrig, Live2DAction, Live2DState, Live2DTextureBank};
 use models::{
     AvatarsListResponse, HarnessesResponse, HealthResponse, StatusLayer, StatusResponse,
     TurnStreamEvent,
@@ -41,6 +42,7 @@ use panels::{
 use settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
 };
+use soulrig_stage::SoulRigStageController;
 use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::process::Command;
@@ -155,16 +157,17 @@ impl WorkspaceTab {
 
     /// 各非星系工作台对应的深空氛围底光主题色（全站 7 页浑然一体）
     fn backdrop_accent(self) -> Color32 {
+        let tp = active_palette();
         match self {
-            Self::Stage => palette::NEON_CYAN,
-            Self::Chat => palette::mix_color(palette::ICE_BLUE, palette::VIOLET, 0.36, 255),
-            Self::Vital => palette::NEON_CYAN,
-            Self::Echo => palette::DEEP_OCEAN,
-            Self::Events => palette::mix_color(palette::AMBER, palette::VIOLET, 0.42, 255),
+            Self::Stage => tp.accent_highlight,
+            Self::Chat => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.36, 255),
+            Self::Vital => tp.accent_highlight,
+            Self::Echo => tp.accent_secondary,
+            Self::Events => palette::mix_color(palette::AMBER, tp.accent_primary, 0.42, 255),
             Self::PluginsHub => {
-                palette::mix_color(palette::AURORA_TEAL, palette::AURORA_INDIGO, 0.46, 255)
+                palette::mix_color(palette::AURORA_TEAL, tp.accent_primary, 0.46, 255)
             }
-            Self::Settings => palette::mix_color(palette::STARLIGHT, palette::ICE_BLUE, 0.58, 255),
+            Self::Settings => palette::mix_color(tp.text_primary, tp.accent_secondary, 0.58, 255),
         }
     }
 }
@@ -263,6 +266,7 @@ struct AgentSoulApp {
 
     live2d_state: Live2DState,
     live2d_bank: Live2DTextureBank,
+    soulrig: SoulRigStageController,
     panels: PanelsState,
     chat: ChatPanelState,
     events: EventsPanelState,
@@ -295,6 +299,15 @@ impl AgentSoulApp {
         live2d_state.sync_theme(saved_theme);
         let mut live2d_bank = Live2DTextureBank::new(cfg.app_root.as_deref());
         live2d_bank.sync_theme(&cc.egui_ctx, saved_theme);
+
+        // 初始化 Phase 3 原生实时 SoulRig 骨骼活体控制器（自动发现 *.soulrig 并按 GL 上下文安全启用）
+        let has_gl = cc.gl.is_some();
+        let soulrig = SoulRigStageController::new(
+            cfg.app_root.as_deref(),
+            Some(&prefs_dir),
+            has_gl,
+        );
+        soulrig.attach_egui_ctx(cc.egui_ctx.clone());
 
         // 启动时仅拉取核心基础遥测（避免启动风暴，各工作台在首次切换时懒加载）
         api.fetch_health();
@@ -360,6 +373,7 @@ impl AgentSoulApp {
             avatar_custom_active: false,
             live2d_state,
             live2d_bank,
+            soulrig,
             panels: PanelsState::default(),
             chat: ChatPanelState::default(),
             events: EventsPanelState::default(),
@@ -771,7 +785,7 @@ impl AgentSoulApp {
 
     fn dimension_status_color(&self, dim: GalaxyDimension) -> Color32 {
         if !self.online {
-            return palette::TEXT_MUTED;
+            return active_palette().text_muted;
         }
         match self
             .status
@@ -1247,6 +1261,14 @@ impl AgentSoulApp {
                 }
                 ApiExtEvent::ConfigSaved(Ok(ref save)) if save.ok => {
                     self.api.fetch_health();
+                    self.api.fetch_llm_providers();
+                    self.api.fetch_models();
+                }
+                ApiExtEvent::LlmProviders(Ok(_)) => {
+                    self.settings.flush_pending_requests(&self.api);
+                }
+                ApiExtEvent::QqConnect(Ok(ref r)) if r.ok => {
+                    self.events.flush_pending_refresh(&self.api);
                 }
                 ApiExtEvent::SetupSaved(Ok(ref s)) if s.ok => {
                     self.api.fetch_health();
@@ -1368,21 +1390,35 @@ impl AgentSoulApp {
                     palette::mix_color(tp.accent_secondary, active_accent, 0.52, 148),
                 );
 
-                // 估算左右区域宽度，使中间 7 大主导航凹槽托盘在宽屏下自然视觉居中，窄屏不重叠
+                // 估算左右区域宽度，使中间 7 大主导航凹槽托盘在宽屏下自然视觉居中，窄窗 (< 1280px / 1180px / 1024px) 自动紧凑化防碰撞
                 let avail_w = ui.available_width();
-                let est_brand_w = 182.0_f32;
-                let est_nav_w = 594.0_f32;
-                let est_right_w = if self.lifecycle.is_spawned_by_self() {
+                let compact = avail_w < 1280.0;
+                let ultra_compact = avail_w < 1180.0;
+                let est_brand_w = if ultra_compact { 124.0_f32 } else { 180.0_f32 };
+                let est_nav_w = if compact { 578.0_f32 } else { 588.0_f32 };
+                let est_right_w = if ultra_compact {
+                    if self.lifecycle.is_spawned_by_self() {
+                        246.0_f32
+                    } else {
+                        182.0_f32
+                    }
+                } else if compact {
+                    if self.lifecycle.is_spawned_by_self() {
+                        356.0_f32
+                    } else {
+                        238.0_f32
+                    }
+                } else if self.lifecycle.is_spawned_by_self() {
                     456.0_f32
                 } else {
                     362.0_f32
                 };
-                let ideal_left_gap = ((avail_w - est_nav_w) * 0.5 - est_brand_w).max(4.0);
-                let max_safe_gap = (avail_w - est_brand_w - est_nav_w - est_right_w).max(4.0);
-                let lead_gap = ideal_left_gap.min(max_safe_gap).clamp(4.0, 120.0);
+                let max_safe_gap = (avail_w - est_brand_w - est_nav_w - est_right_w).max(0.0);
+                let ideal_left_gap = ((avail_w - est_nav_w) * 0.5 - est_brand_w).max(0.0);
+                let lead_gap = ideal_left_gap.min(max_safe_gap).clamp(0.0, 120.0);
 
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 6.0 };
 
                     // 左侧品牌星核徽标（带柔和呼吸外晕）+ 精致字距标题 + 版本微胶囊
                     let (orb_rect, orb_resp) =
@@ -1418,19 +1454,24 @@ impl AgentSoulApp {
                         brand_col,
                         self.elapsed,
                     );
-                    if orb_resp.clicked() {
+                    if orb_resp
+                        .on_hover_text(format!("AgentSoul v{APP_VERSION} · 返回星系舞台总览"))
+                        .clicked()
+                    {
                         self.switch_to_tab(WorkspaceTab::Stage);
                         self.set_focused_dim(None);
                     }
 
                     ui.label(
                         RichText::new("AgentSoul")
-                            .size(15.5)
+                            .size(if ultra_compact { 14.5 } else { 15.5 })
                             .strong()
-                            .extra_letter_spacing(0.45)
+                            .extra_letter_spacing(if ultra_compact { 0.2 } else { 0.45 })
                             .color(tp.text_primary),
                     );
-                    render_version_chip(ui, APP_VERSION);
+                    if !ultra_compact {
+                        render_version_chip(ui, APP_VERSION);
+                    }
 
                     // 居中弹性间隔，将 7 大主导航托盘舒展推至视觉平衡中心
                     ui.add_space(lead_gap);
@@ -1438,10 +1479,10 @@ impl AgentSoulApp {
                     // 中间 7 大主工作台矢量胶囊统一收拢于深空内凹玻璃托盘内
                     let tray_slot = ui.painter().add(Shape::Noop);
                     let tray_inner = Frame::NONE
-                        .inner_margin(Margin::symmetric(5, 4))
+                        .inner_margin(Margin::symmetric(if compact { 3 } else { 5 }, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = if compact { 2.5 } else { 4.0 };
                                 for tab in WorkspaceTab::ALL {
                                     let active = self.tab == tab;
                                     if nav_pill_button(
@@ -1467,32 +1508,44 @@ impl AgentSoulApp {
                         active_accent,
                     );
 
-                    // 右侧遥测、双主题一键切换、伴随态与托管控制区
+                    // 右侧遥测、双主题一键切换、伴随态与托管控制区（< 1280px 紧凑化文案避免与导航栏碰撞）
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.spacing_mut().item_spacing.x = if compact { 4.5 } else { 7.0 };
 
                         if action_pill_button(
                             ui,
                             Some(IconKind::RefreshSync),
-                            "同步",
+                            if compact { "" } else { "同步" },
                             tp.accent_secondary,
                             false,
                             self.elapsed,
                         )
-                        .on_hover_text("立即向 Core 拉取最新实时遥测")
+                        .on_hover_text("同步：立即向 Core 拉取最新实时遥测")
                         .clicked()
                         {
                             self.sync_realtime_now();
                             self.show_toast("已触发实时遥测同步", true);
                         }
 
-                        let core_badge = if self.online {
+                        let core_badge_full = if self.online {
                             match self.last_latency_ms {
                                 Some(ms) => format!("Core :{} · {ms}ms", self.cfg.port),
                                 None => format!("Core :{} · 在线", self.cfg.port),
                             }
                         } else {
                             "Core 离线".to_string()
+                        };
+                        let core_badge = if compact {
+                            if self.online {
+                                match self.last_latency_ms {
+                                    Some(ms) => format!("{ms}ms"),
+                                    None => "在线".to_string(),
+                                }
+                            } else {
+                                "离线".to_string()
+                            }
+                        } else {
+                            core_badge_full.clone()
                         };
                         status_beacon(
                             ui,
@@ -1507,15 +1560,24 @@ impl AgentSoulApp {
                         );
 
                         // 迷你置顶伴随态按钮
+                        let comp_label = if ultra_compact {
+                            ""
+                        } else if compact {
+                            "迷你"
+                        } else {
+                            "伴随态"
+                        };
                         if action_pill_button(
                             ui,
                             Some(IconKind::Layers),
-                            "伴随态",
+                            comp_label,
                             tp.accent_secondary,
                             false,
                             self.elapsed,
                         )
-                        .on_hover_text("切换迷你置顶伴随态 (380x540 AlwaysOnTop)")
+                        .on_hover_text(format!(
+                            "切换迷你置顶伴随态 (380x540 AlwaysOnTop)\n{core_badge_full}"
+                        ))
                         .clicked()
                         {
                             toggle_companion = true;
@@ -1523,12 +1585,16 @@ impl AgentSoulApp {
 
                         // 一键双世界主题切换胶囊（墨曜蝶影 ⇄ 大肥鱼·深海鲸歌）
                         let (theme_icon, theme_short, theme_col) = match cur_theme {
-                            ThemeId::YanqingObsidian => {
-                                (IconKind::Butterfly, "蝶影", tp.accent_primary)
-                            }
-                            ThemeId::DeepSeekWhale => {
-                                (IconKind::Whale, "鲸歌", tp.accent_highlight)
-                            }
+                            ThemeId::YanqingObsidian => (
+                                IconKind::Butterfly,
+                                if ultra_compact { "" } else { "蝶影" },
+                                tp.accent_primary,
+                            ),
+                            ThemeId::DeepSeekWhale => (
+                                IconKind::Whale,
+                                if ultra_compact { "" } else { "鲸歌" },
+                                tp.accent_highlight,
+                            ),
                         };
                         let next_theme = cur_theme.next();
                         let theme_tip = format!(
@@ -1551,12 +1617,20 @@ impl AgentSoulApp {
                         }
 
                         if self.lifecycle.is_spawned_by_self() {
+                            let stop_lbl = if ultra_compact {
+                                "停"
+                            } else if compact {
+                                "停Core"
+                            } else {
+                                "关窗停 Core"
+                            };
                             toggle_pill_switch(
                                 ui,
                                 &mut self.lifecycle.stop_on_exit,
-                                "关窗停 Core",
+                                stop_lbl,
                                 palette::NEON_CYAN,
-                            );
+                            )
+                            .on_hover_text("关闭窗口时自动停止本客户端托管启动的 Core 进程");
                         }
                     });
                 });
@@ -1895,18 +1969,19 @@ impl AgentSoulApp {
                 });
             });
 
-        // 3. 中央 Live2D 全舞台（带双世界立绘、流式口型与主动记忆轻语气泡）
+        // 3. 中央 Live2D 全舞台（带 SoulRig 60fps 骨骼活体 / 双世界立绘、流式口型与主动记忆轻语气泡）
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(tp.bg_void).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
                 self.live2d_bank.ensure_loaded(ctx);
-                if let Some(act) = render_live2d_stage(
+                if let Some(act) = render_live2d_stage_with_soulrig(
                     ui,
                     &mut self.live2d_state,
                     &mut self.live2d_bank,
                     self.elapsed,
                     dt,
                     None,
+                    Some(&mut self.soulrig),
                 ) {
                     if self.live2d_state.action != act {
                         self.live2d_state.set_action(act);
@@ -2361,17 +2436,18 @@ impl AgentSoulApp {
 
                             render_kbd_chip(ui, "Tab");
 
+                            let tp = active_palette();
                             let (sep, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
                             ui.painter().line_segment(
                                 [sep.center_top(), sep.center_bottom()],
-                                Stroke::new(1.0_f32, palette::BORDER_SUBTLE),
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 96)),
                             );
 
                             if action_pill_button(
                                 ui,
                                 Some(IconKind::RefreshSync),
                                 "同步遥测",
-                                palette::ICE_BLUE,
+                                tp.accent_secondary,
                                 false,
                                 self.elapsed,
                             )
@@ -2387,7 +2463,7 @@ impl AgentSoulApp {
                     bg_slot,
                     inner.response.rect,
                     18.0,
-                    palette::BG_GLASS_STRONG,
+                    active_palette().bg_glass_strong,
                     accent,
                     true,
                 );
@@ -2396,10 +2472,11 @@ impl AgentSoulApp {
 
     /// 渲染底部悬浮 Soul 六层一镜到底快捷胶囊条（双舞台共享，自动避让底层动作条/HMM 胶囊，支持 0–6 / Esc）
     fn render_floating_layer_dock(&mut self, ctx: &egui::Context, stage_rect: Rect) -> f32 {
+        let tp = active_palette();
         let dock_accent = self
             .focused_dim
             .map(|d| d.base_color())
-            .unwrap_or(palette::NEON_CYAN);
+            .unwrap_or(tp.accent_highlight);
         // 自动避让：Galaxy 无 HMM 胶囊时贴底 14px；有 HMM 胶囊时上浮至 54px；Live2D 舞台平滑上浮至 64px 避开底部 7 态动作条
         let galaxy_pad = if self.extract_hmm_top_title().is_some() {
             54.0_f32
@@ -2432,7 +2509,7 @@ impl AgentSoulApp {
                                 "0 核球总览",
                                 overview_col,
                                 self.focused_dim.is_none(),
-                                palette::NEON_CYAN,
+                                tp.accent_highlight,
                                 self.elapsed,
                             )
                             .on_hover_text("回到核球总览 (快捷键 0 / Esc)")
@@ -2444,7 +2521,7 @@ impl AgentSoulApp {
                             let (sep, _) = ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
                             ui.painter().line_segment(
                                 [sep.center_top(), sep.center_bottom()],
-                                Stroke::new(1.0_f32, palette::BORDER_SUBTLE),
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 96)),
                             );
 
                             for (idx, dim) in GalaxyDimension::ALL.into_iter().enumerate() {
@@ -2476,7 +2553,7 @@ impl AgentSoulApp {
                     bg_slot,
                     inner.response.rect,
                     18.0,
-                    palette::BG_GLASS_STRONG,
+                    tp.bg_glass_strong,
                     dock_accent,
                     true,
                 );
@@ -2499,6 +2576,7 @@ impl AgentSoulApp {
             return;
         };
 
+        let tp = active_palette();
         let eased = ease_out_cubic(self.drawer_open_anim);
         let drawer_w = 328.0_f32.min((stage_rect.width() - 32.0).max(240.0));
         let top_pad = 64.0_f32;
@@ -2537,7 +2615,7 @@ impl AgentSoulApp {
                     ui.painter(),
                     drawer_rect,
                     16.0,
-                    palette::BG_GLASS_STRONG,
+                    tp.bg_glass_strong,
                     accent,
                     true,
                 );
@@ -2549,7 +2627,7 @@ impl AgentSoulApp {
                     drawer_rect.top() + 18.0,
                     drawer_rect.bottom() - 18.0,
                     1.15,
-                    palette::mix_color(palette::STARLIGHT, accent, 0.45, (148.0 * eased) as u8),
+                    palette::mix_color(tp.text_primary, accent, 0.45, (148.0 * eased) as u8),
                 );
 
                 Frame::NONE
@@ -2586,12 +2664,12 @@ impl AgentSoulApp {
                                     RichText::new(dim.short_zh())
                                         .size(14.5)
                                         .strong()
-                                        .color(palette::STARLIGHT),
+                                        .color(tp.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(dim.label())
                                         .size(11.0)
-                                        .color(palette::TEXT_MUTED),
+                                        .color(tp.text_muted),
                                 );
                             });
 
@@ -2600,7 +2678,7 @@ impl AgentSoulApp {
                                     ui,
                                     Some(IconKind::Close),
                                     "",
-                                    palette::TEXT_SECONDARY,
+                                    tp.text_secondary,
                                     false,
                                     self.elapsed,
                                 )
@@ -2651,7 +2729,7 @@ impl AgentSoulApp {
                                         ui.label(
                                             RichText::new(ms_text)
                                                 .size(11.0)
-                                                .color(palette::TEXT_SECONDARY),
+                                                .color(tp.text_secondary),
                                         );
                                         let note = layer_opt
                                             .as_ref()
@@ -2663,7 +2741,7 @@ impl AgentSoulApp {
                                         ui.label(
                                             RichText::new(note)
                                                 .size(11.0)
-                                                .color(palette::TEXT_MUTED),
+                                                .color(tp.text_muted),
                                         );
                                     });
                                 });
@@ -2673,7 +2751,7 @@ impl AgentSoulApp {
                             summary_slot,
                             summary_resp.response.rect,
                             12.0,
-                            palette::mix_color(palette::BG_CARD, accent, 0.06, 210),
+                            palette::mix_color(tp.bg_card, accent, 0.06, 210),
                             accent,
                             false,
                         );
@@ -2685,7 +2763,7 @@ impl AgentSoulApp {
                                 ui.label(
                                     RichText::new("Core 往返延迟曲线")
                                         .size(11.0)
-                                        .color(palette::TEXT_MUTED),
+                                        .color(tp.text_muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if let Some(ms) = self.last_latency_ms {
@@ -2733,7 +2811,7 @@ impl AgentSoulApp {
                                                 if item.na {
                                                     palette::AMBER
                                                 } else {
-                                                    palette::STARLIGHT
+                                                    tp.text_primary
                                                 },
                                                 accent,
                                             );
@@ -2766,7 +2844,7 @@ impl AgentSoulApp {
                                     ui.label(
                                         RichText::new("Core 当前离线，等待连接后自动同步真实指标。")
                                             .size(11.5)
-                                            .color(palette::TEXT_MUTED),
+                                            .color(tp.text_muted),
                                     );
                                 }
                             });
@@ -2780,7 +2858,7 @@ impl AgentSoulApp {
                             ui.cursor().min.x + ui.available_width() - 6.0,
                             sep_y,
                             1.0,
-                            palette::mix_color(palette::BORDER_GLASS, accent, 0.35, 110),
+                            palette::mix_color(tp.border_glass, accent, 0.35, 110),
                         );
                         ui.add_space(7.0);
                         ui.horizontal(|ui| {
@@ -2800,7 +2878,7 @@ impl AgentSoulApp {
                                 ui,
                                 None,
                                 "返回核球总览",
-                                palette::TEXT_SECONDARY,
+                                tp.text_secondary,
                                 false,
                                 self.elapsed,
                             )
@@ -2829,11 +2907,41 @@ impl AgentSoulApp {
         match dim {
             GalaxyDimension::Echo => {
                 if let Some(k) = h.and_then(|x| x.kernel.as_ref()) {
-                    rows.push((
-                        "Rust Native Kernel".to_string(),
-                        if k.ready { "就绪".to_string() } else { "未就绪".to_string() },
-                        k.rows.map(|r| format!("索引 {r} 行")),
-                    ));
+                    let err_opt = k
+                        .last_error
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let state_str = if k.building == Some(true) {
+                        "构建索引中…".to_string()
+                    } else if k.built == Some(false) {
+                        "未完成建库".to_string()
+                    } else if k.ready {
+                        if err_opt.is_some() {
+                            "就绪 (有异常)".to_string()
+                        } else {
+                            "就绪".to_string()
+                        }
+                    } else if err_opt.is_some() {
+                        "异常未就绪".to_string()
+                    } else {
+                        "未就绪".to_string()
+                    };
+                    let detail = match (k.rows, err_opt) {
+                        (Some(r), Some(err)) => {
+                            let brief: String = err.chars().take(24).collect();
+                            let suffix = if err.chars().count() > 24 { "..." } else { "" };
+                            Some(format!("索引 {r} 行 · {brief}{suffix}"))
+                        }
+                        (Some(r), None) => Some(format!("索引 {r} 行")),
+                        (None, Some(err)) => {
+                            let brief: String = err.chars().take(28).collect();
+                            let suffix = if err.chars().count() > 28 { "..." } else { "" };
+                            Some(format!("{brief}{suffix}"))
+                        }
+                        (None, None) => None,
+                    };
+                    rows.push(("Rust Native Kernel".to_string(), state_str, detail));
                 }
                 if let Some(sess) = h.and_then(|x| x.sessions) {
                     rows.push(("活跃会话容器".to_string(), format!("{sess} 个"), None));
@@ -3004,6 +3112,9 @@ impl eframe::App for AgentSoulApp {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.elapsed += dt;
         self.drain_api_events(ctx);
+        if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
+            self.show_toast(msg, ok);
+        }
         self.poll_periodic();
 
         // 1. 消费全局 Alt+Space 热键 / 应用内 Alt+Space / 系统托盘激活 / 设置画廊主题切换
@@ -3089,6 +3200,9 @@ impl eframe::App for AgentSoulApp {
             || self.tab_fade_anim < 0.999
         {
             ctx.request_repaint();
+        } else if self.soulrig.is_voice_playing() {
+            // 切离 Live2D 舞台期间仍保持轻量唤醒，确保播完第一时间由 poll() 回收会话并释放口型
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
 
         if let Some(t) = &self.toast {
@@ -3173,13 +3287,14 @@ impl eframe::App for AgentSoulApp {
                                     self.set_focused_dim(Some(dim));
                                 }
                             }
-                        } else if let Some(act) = render_live2d_stage(
+                        } else if let Some(act) = render_live2d_stage_with_soulrig(
                             ui,
                             &mut self.live2d_state,
                             &mut self.live2d_bank,
                             self.elapsed,
                             dt,
                             self.focused_dim,
+                            Some(&mut self.soulrig),
                         ) {
                             if self.live2d_state.action != act {
                                 self.live2d_state.set_action(act);
@@ -3252,6 +3367,16 @@ impl eframe::App for AgentSoulApp {
             self.api.select_avatar(avatar_id, None);
         }
 
+        // 消费对话页未配置模型触发的设置页直达请求
+        if let Some((provider_opt, msg)) = self.chat.take_pending_open_settings() {
+            self.show_toast(msg, false);
+            self.settings.sub_tab = SettingsSubTab::ModelAndCore;
+            self.switch_to_tab(WorkspaceTab::Settings);
+            if let Some(pid) = provider_opt {
+                self.settings.preselect_provider_by_id(&pid, &self.api);
+            }
+        }
+
         // ── 舞台悬浮 Chrome（仅在双舞台首页叠加） ─────────────────────────
         if let Some(rect) = stage_bounds {
             self.render_floating_stage_switcher(ctx, rect);
@@ -3276,7 +3401,11 @@ impl eframe::App for AgentSoulApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.soulrig.stop_audio();
+        if let Some(gl_ctx) = gl {
+            self.soulrig.destroy_gl(gl_ctx);
+        }
         if self.lifecycle.is_spawned_by_self() {
             if self.lifecycle.stop_on_exit {
                 self.api.request_graceful_shutdown_blocking();
@@ -3295,10 +3424,11 @@ fn paint_drawer_left_aura(painter: &egui::Painter, rect: Rect, accent: Color32, 
     if rect.height() < 24.0 || eased <= 0.02 {
         return;
     }
+    let tp = active_palette();
     let layers: [(f32, Color32); 3] = [
         (30.0, palette::with_alpha(accent, (24.0 * eased) as u8)),
-        (18.0, Color32::from_rgba_unmultiplied(0x02, 0x05, 0x0D, (78.0 * eased) as u8)),
-        (8.0, palette::mix_color(palette::BG_DEEP, accent, 0.16, (108.0 * eased) as u8)),
+        (18.0, palette::with_alpha(tp.bg_deep, (78.0 * eased) as u8)),
+        (8.0, palette::mix_color(tp.bg_deep, accent, 0.16, (108.0 * eased) as u8)),
     ];
     let y0 = rect.top() + 8.0;
     let y1 = rect.bottom() - 8.0;
@@ -3318,22 +3448,23 @@ fn paint_drawer_left_aura(painter: &egui::Painter, rect: Rect, accent: Color32, 
 }
 
 fn render_version_chip(ui: &mut Ui, version: &str) {
+    let tp = active_palette();
     let txt = format!("v{version}");
     let galley = ui
         .painter()
-        .layout_no_wrap(txt, FontId::proportional(10.5), palette::ICE_BLUE);
+        .layout_no_wrap(txt, FontId::proportional(10.5), tp.accent_secondary);
     let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(12.0, 5.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect_filled(
             rect,
             CornerRadius::same(9),
-            palette::mix_color(palette::BG_CARD, palette::ICE_BLUE, 0.14, 210),
+            palette::mix_color(tp.bg_card, tp.accent_secondary, 0.14, 210),
         );
         p.rect_stroke(
             rect,
             CornerRadius::same(9),
-            Stroke::new(1.0_f32, palette::with_alpha(palette::ICE_BLUE, 90)),
+            Stroke::new(1.0_f32, palette::with_alpha(tp.accent_secondary, 90)),
             StrokeKind::Inside,
         );
         p.galley(
@@ -3342,23 +3473,24 @@ fn render_version_chip(ui: &mut Ui, version: &str) {
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
-            palette::ICE_BLUE,
+            tp.accent_secondary,
         );
     }
 }
 
 fn render_kbd_chip(ui: &mut Ui, key_label: &str) {
+    let tp = active_palette();
     let galley = ui
         .painter()
-        .layout_no_wrap(key_label.to_string(), FontId::monospace(10.0), palette::TEXT_MUTED);
+        .layout_no_wrap(key_label.to_string(), FontId::monospace(10.0), tp.text_muted);
     let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(10.0, 5.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(6), palette::with_alpha(palette::BG_INPUT, 210));
+        p.rect_filled(rect, CornerRadius::same(6), palette::with_alpha(tp.bg_input, 210));
         p.rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.0_f32, palette::BORDER_SUBTLE),
+            Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 96)),
             StrokeKind::Inside,
         );
         p.galley(
@@ -3367,7 +3499,7 @@ fn render_kbd_chip(ui: &mut Ui, key_label: &str) {
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
-            palette::TEXT_MUTED,
+            tp.text_muted,
         );
     }
 }
@@ -3400,9 +3532,10 @@ fn render_micro_badge(
 }
 
 fn render_micro_dot(ui: &mut Ui) {
+    let tp = active_palette();
     let (rect, _) = ui.allocate_exact_size(vec2(6.0, 18.0), Sense::hover());
     ui.painter()
-        .circle_filled(rect.center(), 1.3, palette::with_alpha(palette::TEXT_MUTED, 110));
+        .circle_filled(rect.center(), 1.3, palette::with_alpha(tp.text_muted, 110));
 }
 
 fn render_bottom_link_pill(
@@ -3412,9 +3545,10 @@ fn render_bottom_link_pill(
     accent: Color32,
     elapsed: f32,
 ) -> egui::Response {
+    let tp = active_palette();
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(10.8), palette::TEXT_SECONDARY);
+        .layout_no_wrap(label.to_string(), FontId::proportional(10.8), tp.text_secondary);
     let w = (8.0 + 11.5 + 4.5 + galley.size().x + 9.0).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
     let hovered = resp.hovered();
@@ -3424,19 +3558,19 @@ fn render_bottom_link_pill(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let fill = if hovered {
-            palette::mix_color(palette::BG_CARD, accent, 0.18, 224)
+            palette::mix_color(tp.bg_card, accent, 0.18, 224)
         } else {
-            palette::with_alpha(palette::BG_INPUT, 175)
+            palette::with_alpha(tp.bg_input, 175)
         };
         let border = if hovered {
             palette::with_alpha(accent, 150)
         } else {
-            palette::BORDER_SUBTLE
+            palette::with_alpha(tp.border_glass, 96)
         };
         let txt_col = if hovered {
-            palette::STARLIGHT
+            tp.text_primary
         } else {
-            palette::TEXT_SECONDARY
+            tp.text_secondary
         };
         p.rect_filled(rect, CornerRadius::same(9), fill);
         p.rect_stroke(
@@ -3489,9 +3623,10 @@ fn open_local_url_in_browser(raw_url: &str) -> Result<(), String> {
 }
 
 fn render_toast_pill(ui: &mut Ui, icon: IconKind, text: &str, color: Color32, elapsed: f32) {
+    let tp = active_palette();
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), palette::STARLIGHT);
+        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), tp.text_primary);
     let w = (8.0 + 12.0 + 5.0 + galley.size().x + 10.0).ceil();
     let (rect, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -3499,7 +3634,7 @@ fn render_toast_pill(ui: &mut Ui, icon: IconKind, text: &str, color: Color32, el
         p.rect_filled(
             rect,
             CornerRadius::same(10),
-            palette::mix_color(palette::BG_CARD, color, 0.16, 228),
+            palette::mix_color(tp.bg_card, color, 0.16, 228),
         );
         p.rect_stroke(
             rect,
@@ -3511,7 +3646,7 @@ fn render_toast_pill(ui: &mut Ui, icon: IconKind, text: &str, color: Color32, el
         p.galley(
             pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
             galley,
-            palette::STARLIGHT,
+            tp.text_primary,
         );
     }
 }
@@ -3525,16 +3660,17 @@ fn render_drawer_metric_row(
     value_color: Color32,
     accent: Color32,
 ) {
+    let tp = active_palette();
     let is_alt = row_idx % 2 == 1;
     let fill = if is_alt {
-        palette::mix_color(palette::BG_CARD, accent, 0.055, 206)
+        palette::mix_color(tp.bg_card, accent, 0.055, 206)
     } else {
-        palette::with_alpha(palette::BG_INPUT, 188)
+        palette::with_alpha(tp.bg_input, 188)
     };
     let border = if is_alt {
-        palette::mix_color(palette::BORDER_GLASS, accent, 0.20, 108)
+        palette::mix_color(tp.border_glass, accent, 0.20, 108)
     } else {
-        palette::BORDER_SUBTLE
+        palette::with_alpha(tp.border_glass, 96)
     };
     Frame::NONE
         .fill(fill)
@@ -3556,7 +3692,7 @@ fn render_drawer_metric_row(
                     CornerRadius::same(2),
                     palette::with_alpha(accent, if is_alt { 215 } else { 155 }),
                 );
-                ui.label(RichText::new(label).size(11.5).color(palette::TEXT_SECONDARY));
+                ui.label(RichText::new(label).size(11.5).color(tp.text_secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(value)
@@ -3570,7 +3706,7 @@ fn render_drawer_metric_row(
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.add_space(9.0);
-                    ui.label(RichText::new(note).size(10.5).color(palette::TEXT_MUTED));
+                    ui.label(RichText::new(note).size(10.5).color(tp.text_muted));
                 });
             }
         });
@@ -3606,7 +3742,12 @@ fn compute_layer_health(
         return (0.0, "离线".to_string(), "Core 未连接", palette::SOFT_RED);
     }
     let Some(l) = layer else {
-        return (0.0, "待同步".to_string(), "等待 /api/status", palette::TEXT_MUTED);
+        return (
+            0.0,
+            "待同步".to_string(),
+            "等待 /api/status",
+            active_palette().text_muted,
+        );
     };
 
     let lvl = l.level.as_deref().unwrap_or("ok");

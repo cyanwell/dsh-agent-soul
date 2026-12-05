@@ -380,7 +380,19 @@ pub fn render_galaxy_stage(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    ui.ctx().request_repaint();
+    let focused = ui.ctx().input(|i| i.focused);
+    let active_60fps = response.dragged()
+        || hovered_idx.is_some()
+        || core_hovered
+        || (zoom > 0.01 && zoom < 0.99);
+    let delay = if !focused {
+        std::time::Duration::from_millis(500)
+    } else if active_60fps {
+        std::time::Duration::from_millis(16)
+    } else {
+        std::time::Duration::from_millis(33)
+    };
+    ui.ctx().request_repaint_after(delay);
     clicked_dim
 }
 

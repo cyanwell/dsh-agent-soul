@@ -983,6 +983,12 @@ fn draw_federation_star_map(
         tp.accent_primary,
     );
 
-    ui.ctx().request_repaint();
+    let focused = ui.ctx().input(|i| i.focused);
+    let delay = if !focused {
+        std::time::Duration::from_millis(500)
+    } else {
+        std::time::Duration::from_millis(33)
+    };
+    ui.ctx().request_repaint_after(delay);
     clicked
 }

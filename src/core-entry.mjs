@@ -52,7 +52,7 @@ import { EventBus } from './events/bus.mjs';
 import { Scheduler } from './events/scheduler.mjs';
 import { PersonaLayer } from './persona/layer.mjs';
 import { HuanqiDetector, STALL, createAmphibiousHuanqiIntervener, handleHarnessCompactApi } from './organs/huanqi.mjs';
-import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from './aurabot/qq-connect.mjs';
+import { isAurabotQqConnectPath, handleAurabotQqConnectApi, hydrateOneBotTokenFromConfig, syncQqRuntimeFromConfig } from './aurabot/qq-connect.mjs';
 import { Autonomy } from './organs/autonomy.mjs';
 // ★ 2026-11-10 D 切片：自主的「投给谁、投到没有」从本文件搬到这里 —— 它需要 control hub，
 //   而本文件只负责接线（顺序见下面「自主投递」那一段）。
@@ -566,6 +566,13 @@ const sessionDispatch = createSessionDispatch({
 //   为什么不按 mode=off 跳过创建：那样 /api/outbox 只能说「没创建」，
 //   而「没创建」「缺 baseUrl」「缺 token」「已就绪」是四种不同状态 —— 面板要能分开。
 //   创建对象本身零副作用：不发消息、不连网、不建目录；send() 才会碰网络。
+// ★ 2026-12-04：启动期只读加载 OneBot 凭据至内存环境变量（仅读 config.events.*.onebot.configPath 或 SNOW_CFG，绝不落明文）
+try {
+  const _hyd = hydrateOneBotTokenFromConfig(config, process.env);
+  if (_hyd && _hyd.hydrated && !config.quiet) {
+    console.log('  [events] 已从 OneBot 配置只读加载鉴权凭据至内存环境变量 ' + _hyd.tokenEnv);
+  }
+} catch {}
 const _egress = (config.events && config.events.egress) || {};
 const _egressOb = _egress.onebot || {};
 function buildOutboxFromConfig() {
@@ -584,6 +591,7 @@ function buildOutboxFromConfig() {
 }
 let outbox = buildOutboxFromConfig();
 let eventsOutbox = selectOutbox(_egress.mode, outbox);
+try { syncQqRuntimeFromConfig(config, process.env); } catch {}
 if (!eventsOutbox) {
   console.log('  事件层不接出站口（events.egress.mode=' + String(_egress.mode || 'off')
     + '）：她的回复只投不回 —— 不建 responder，也不回落 OneBot client');
@@ -713,6 +721,7 @@ function reloadOutboxForQqConnect() {
   outbox = buildOutboxFromConfig();
   const egMode = (config.events && config.events.egress && config.events.egress.mode) || 'off';
   eventsOutbox = selectOutbox(egMode, outbox);
+  try { syncQqRuntimeFromConfig(config, process.env); } catch {}
   return outbox;
 }
 

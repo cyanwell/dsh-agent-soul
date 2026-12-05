@@ -1,0 +1,22 @@
+[package]
+name = "studio-rig"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "SoulRig: pure Rust Clean-room 2D character rigging, PSD, mesh, physics, raster & OpenGL core engine"
+
+[features]
+default = []
+gl-renderer = ["dep:glow"]
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+glow = { version = "0.16", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }

@@ -140,9 +140,12 @@ test('2. P0-2 防回归：/api/harness/engine 与 /api/harness/model 在 handleH
     const jEng = await rEng.json();
     assert.equal(jEng.ok, true);
     assert.equal(jEng.sessionId, sid);
+    assert.equal(jEng.active, false);
     assert.equal(jEng.modelConfig.reasoningEffort, 'high');
-    assert.ok(jEng.sixSlotBreakdown);
-    assert.ok(jEng.cache);
+    // P0-2：未跑过回合（无采样）时必须如实返回 null，不捏造全 0 遥测
+    assert.equal(jEng.sixSlotBreakdown, null);
+    assert.equal(jEng.cache, null);
+    assert.deepEqual(jEng.subtasks, []);
   } finally {
     if (srv) await new Promise((r) => srv.close(r));
     fs.rmSync(dir, { recursive: true, force: true });

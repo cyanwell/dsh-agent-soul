@@ -52,8 +52,11 @@ export function createQqRuntime(opts = {}) {
   const client = createQqClient({
     httpUrl: onebot.httpUrl != null ? onebot.httpUrl : String(env.QQ_ONEBOT_URL || ''),
     tokenEnv: onebot.tokenEnv != null ? onebot.tokenEnv : String(env.QQ_ONEBOT_TOKEN_ENV || 'QQ_ONEBOT_TOKEN'),
+    tokenProvider: onebot.tokenProvider,
+    hasToken: onebot.hasToken,
     env,
     timeoutMs: onebot.timeoutMs,
+    fetchImpl: onebot.fetchImpl,
   });
   const consoleClient = createQqConsoleClient({
     baseUrl: bridge.baseUrl != null ? bridge.baseUrl : String(env.QQ_CONSOLE_URL || ''),
