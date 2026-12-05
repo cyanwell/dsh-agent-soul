@@ -1,0 +1,1209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentSoul · 既视感 3.0 认识卡与新会话初始化中枢</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .dv-hero {
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    border-radius: var(--radius-lg, 16px);
+    background: linear-gradient(145deg, rgba(18, 25, 44, 0.86), rgba(16, 20, 34, 0.72));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.26));
+    box-shadow: var(--shadow-glass, 0 14px 44px rgba(0, 0, 0, 0.36));
+  }
+  .dv-stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .dv-stat {
+    padding: 11px 13px;
+    border-radius: var(--radius-md, 12px);
+    background: rgba(10, 14, 24, 0.65);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    transition: border-color .2s ease, background .2s ease;
+  }
+  .dv-stat.clickable { cursor: pointer; }
+  .dv-stat.clickable:hover { border-color: var(--border-glow, rgba(138, 196, 255, 0.4)); }
+  .dv-stat.armed {
+    border-color: rgba(245, 185, 113, 0.72);
+    background: linear-gradient(145deg, rgba(64, 42, 16, 0.48), rgba(24, 18, 12, 0.65));
+  }
+  .dv-stat-label {
+    font-size: 11px;
+    color: var(--text-muted, #8693ad);
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .dv-stat-val {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text-primary, #eef3ff);
+    font-variant-numeric: tabular-nums;
+  }
+  .dv-stat.armed .dv-stat-val { color: #fbbf24; }
+  .dv-stat-sub {
+    font-size: 11px;
+    color: var(--text-secondary, #b2bfd6);
+    margin-top: 2px;
+  }
+  .dv-recall-box {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .dv-recall-box input[type="text"] {
+    flex: 1;
+    min-width: 240px;
+    height: 40px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+  .dv-recall-out {
+    margin-top: 10px;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: rgba(8, 12, 22, 0.72);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    font-size: 12.5px;
+    line-height: 1.55;
+    display: none;
+  }
+  .dv-recall-out.show { display: block; }
+  .dv-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .dv-arm-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #fbbf24;
+    margin-left: 5px;
+    box-shadow: 0 0 8px rgba(251, 191, 36, 0.85);
+    vertical-align: middle;
+  }
+  .dv-filter-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .dv-filter-row input {
+    width: 240px;
+    max-width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 12.5px;
+  }
+  .dv-card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+    gap: 12px;
+  }
+  .dv-card {
+    padding: 14px 15px;
+    border-radius: var(--radius-md, 13px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.74));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color .18s ease;
+  }
+  .dv-card:hover { border-color: var(--border-glow, rgba(138, 196, 255, 0.36)); }
+  .dv-card.warn { border-color: rgba(245, 185, 113, 0.55); }
+  .dv-card.picked { border-color: rgba(61, 217, 179, 0.65); }
+  .dv-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .dv-card-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text-primary, #eef3ff);
+  }
+  .dv-card-id {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11px;
+    color: var(--text-muted, #8693ad);
+  }
+  .dv-card-body {
+    font-size: 13px;
+    line-height: 1.62;
+    color: var(--text-primary, #e4ecfc);
+  }
+  .dv-card-scope {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-muted, #8c99b2);
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(8, 12, 22, 0.45);
+  }
+  .dv-meter-wrap { display: flex; flex-direction: column; gap: 4px; }
+  .dv-meter-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted, #8c99b2);
+    font-variant-numeric: tabular-nums;
+  }
+  .dv-meter-bar {
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+  .dv-meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #60a5fa, #3dd9b3);
+    transition: width .25s ease;
+  }
+  .dv-meter-fill.warn { background: linear-gradient(90deg, #f5b971, #f97316); }
+  .dv-pending {
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(245, 185, 113, 0.4);
+    background: rgba(245, 185, 113, 0.09);
+    color: #f8d49d;
+  }
+  .dv-ptrs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .dv-ptr {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border: 1px solid rgba(138, 196, 255, 0.28);
+    background: rgba(138, 196, 255, 0.09);
+    color: var(--accent-ice, #8ac4ff);
+    cursor: pointer;
+  }
+  .dv-card-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+  }
+  .dv-card-actions button { padding: 4px 9px; font-size: 11.5px; }
+  .dv-history {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.15));
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .dv-history.open { display: flex; }
+  .dv-hist-row {
+    font-size: 11.5px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(8, 12, 22, 0.55);
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .dv-tab-panel { display: none; }
+  .dv-tab-panel.active { display: block; }
+  .dv-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .dv-table th, .dv-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    vertical-align: top;
+  }
+  .dv-table th { color: var(--text-muted, #8693ad); font-weight: 500; font-size: 11.5px; }
+
+  /* ── 既视感 3.0：新会话初始化工作区 ── */
+  .dv-arm-banner {
+    padding: 13px 16px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md, 13px);
+    border: 1px solid rgba(245, 185, 113, 0.65);
+    background: linear-gradient(135deg, rgba(84, 52, 16, 0.42), rgba(20, 18, 24, 0.78));
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .dv-arm-banner.show { display: flex; }
+  .dv-init-grid {
+    display: grid;
+    grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+    gap: 14px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 960px) {
+    .dv-init-grid { grid-template-columns: 1fr; }
+  }
+  .dv-panel-box {
+    padding: 15px 16px;
+    border-radius: var(--radius-md, 13px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.74));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .dv-mode-group {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .dv-mode-btn {
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.18));
+    background: rgba(8, 12, 22, 0.6);
+    color: var(--text-secondary, #b2bfd6);
+    padding: 8px 6px;
+    border-radius: 9px;
+    font-size: 12px;
+    cursor: pointer;
+    text-align: center;
+    transition: all .18s ease;
+  }
+  .dv-mode-btn.active {
+    border-color: rgba(138, 196, 255, 0.6);
+    background: linear-gradient(135deg, rgba(118, 169, 250, 0.24), rgba(167, 139, 250, 0.18));
+    color: #fff;
+    font-weight: 500;
+  }
+  .dv-chip-list { display: flex; gap: 6px; flex-wrap: wrap; }
+  .dv-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    background: rgba(61, 217, 179, 0.14);
+    border: 1px solid rgba(61, 217, 179, 0.42);
+    color: #9ff3dd;
+  }
+  .dv-chip button {
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .dv-preview-area {
+    width: 100%;
+    min-height: 300px;
+    resize: vertical;
+    padding: 11px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.2));
+    background: rgba(7, 10, 18, 0.85);
+    color: var(--text-primary, #e4ecfc);
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-size: 12.5px;
+    line-height: 1.62;
+  }
+  .dv-ctl-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .dv-modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 7, 15, 0.72);
+    backdrop-filter: blur(5px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 1200;
+    padding: 16px;
+  }
+  .dv-modal-mask.open { display: flex; }
+  .dv-modal {
+    width: 540px;
+    max-width: 100%;
+    padding: 18px 20px;
+    border-radius: 16px;
+    background: #101625;
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.34));
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .dv-field { display: flex; flex-direction: column; gap: 4px; }
+  .dv-field label { font-size: 12px; color: var(--text-secondary, #b2bfd6); }
+  .dv-field input, .dv-field select, .dv-field textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    font-size: 13px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.2));
+    background: rgba(8, 12, 22, 0.8);
+    color: var(--text-primary, #eef3ff);
+  }
+  .dv-field textarea { min-height: 76px; resize: vertical; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="as-page">
+  <section class="dv-hero">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+      <div>
+        <h1 style="margin:0;font-size:19px">既视感 3.0 · 认识卡与新会话初始化中枢</h1>
+        <div id="dvSubtitle" style="font-size:12px;color:var(--text-muted,#8693ad);margin-top:3px">加载状态中…</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="as-btn as-btn-ghost" id="btnRefreshAll" type="button">刷新</button>
+        <button class="as-btn as-btn-ghost" id="btnManualTick" type="button">立即提炼一轮</button>
+        <button class="as-btn as-btn-primary" id="btnNewCard" type="button">+ 新建认识卡</button>
+      </div>
+    </div>
+
+    <div class="dv-stats">
+      <div class="dv-stat">
+        <div class="dv-stat-label">活跃认识卡</div>
+        <div class="dv-stat-val" id="stActive">—</div>
+        <div class="dv-stat-sub" id="stArchived">归档 —</div>
+      </div>
+      <div class="dv-stat clickable" id="statContinuityCard" title="点击切到新会话初始化工作区">
+        <div class="dv-stat-label">
+          <span>新会话初始化</span>
+          <button class="as-btn as-btn-ghost" id="btnQuickDisarm" type="button" style="display:none;padding:1px 6px;font-size:10.5px">撤回</button>
+        </div>
+        <div class="dv-stat-val" id="stArmState">待命</div>
+        <div class="dv-stat-sub" id="stArmSub">默认不自动注入</div>
+      </div>
+      <div class="dv-stat">
+        <div class="dv-stat-label">向量引擎</div>
+        <div class="dv-stat-val" id="stDevice">—</div>
+        <div class="dv-stat-sub" id="stLoaded">加载 — 张卡</div>
+      </div>
+      <div class="dv-stat">
+        <div class="dv-stat-label">异步提炼工人</div>
+        <div class="dv-stat-val" id="stWorker">—</div>
+        <div class="dv-stat-sub" id="stLlm">内置 LLM —</div>
+      </div>
+      <div class="dv-stat">
+        <div class="dv-stat-label">种子孵化池</div>
+        <div class="dv-stat-val" id="stSeeds">—</div>
+        <div class="dv-stat-sub" id="stEvents">审计事件 —</div>
+      </div>
+    </div>
+
+    <div class="dv-recall-box">
+      <input class="as-input" id="recallInput" type="text" placeholder="在线沙盒测试：输入一句用户发言，实测 BGE-CLS 既视感召回与 FilterV2 过滤…">
+      <label style="font-size:12px;color:var(--text-secondary,#b2bfd6);display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+        <input id="recallDryRun" type="checkbox" checked> dryRun（不记冷却）
+      </label>
+      <button class="as-btn as-btn-primary" id="btnTestRecall" type="button">测试召回</button>
+    </div>
+    <div id="recallOutput" class="dv-recall-out"></div>
+  </section>
+
+  <div class="dv-toolbar">
+    <div class="as-tabs" id="dvTabs">
+      <button class="as-tab active" data-tab="active" type="button">活跃认识卡</button>
+      <button class="as-tab" data-tab="continuity" type="button" id="tabContinuityBtn">新会话初始化</button>
+      <button class="as-tab" data-tab="archived" type="button">已归档</button>
+      <button class="as-tab" data-tab="seeds" type="button">种子孵化池</button>
+      <button class="as-tab" data-tab="events" type="button">冲突审计日志</button>
+    </div>
+  </div>
+
+  <!-- Tab 1: 活跃认识卡 -->
+  <section id="panel-active" class="dv-tab-panel active">
+    <div class="dv-filter-row">
+      <input class="as-input" id="cardSearch" type="text" placeholder="搜索主题、认识正文或边界…">
+      <select class="as-input" id="kindFilter" style="width:auto;height:34px;padding:0 10px">
+        <option value="all">全部类型</option>
+        <option value="status">动态 status</option>
+        <option value="belief">长期 belief</option>
+        <option value="warn">仅看冲突预警</option>
+      </select>
+      <span id="activeCountHint" style="font-size:12px;color:var(--text-muted,#8693ad)"></span>
+    </div>
+    <div id="activeCardsGrid" class="dv-card-grid"></div>
+  </section>
+
+  <!-- Tab 2: 新会话初始化（一次性装填） -->
+  <section id="panel-continuity" class="dv-tab-panel">
+    <div id="armActiveBanner" class="dv-arm-banner">
+      <div>
+        <div style="font-size:14px;font-weight:600;color:#fbbf24">已装填：仅对下一个符合条件的真实人类新会话注入一次</div>
+        <div id="armBannerMeta" style="font-size:12px;color:#f5d59c;margin-top:3px">—</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button class="as-btn as-btn-ghost" id="btnDisarmBanner" type="button">撤回装填</button>
+      </div>
+    </div>
+
+    <div class="dv-init-grid">
+      <div class="dv-panel-box">
+        <div>
+          <strong style="font-size:14px">1. 选择初始化来源</strong>
+          <div style="font-size:11.5px;color:var(--text-muted,#8693ad);margin-top:2px">默认只拉最近主会话热尾；也可点选指定认识卡串联跨会话原文，或手选任意主会话</div>
+        </div>
+
+        <div class="dv-mode-group" id="initModeGroup">
+          <button class="dv-mode-btn active" data-mode="latest_tail" type="button">最近主会话热尾</button>
+          <button class="dv-mode-btn" data-mode="cards" type="button">指定认识卡主题</button>
+          <button class="dv-mode-btn" data-mode="session" type="button">指定历史主会话</button>
+        </div>
+
+        <div id="initCardsBox" style="display:none;flex-direction:column;gap:8px">
+          <div style="font-size:12px;color:var(--text-secondary,#b2bfd6)">已选认识卡（最多 3 张，也可直接在「活跃认识卡」页点击「+ 用来初始化」）：</div>
+          <div id="pickedCardsChips" class="dv-chip-list"></div>
+          <div style="display:flex;gap:6px">
+            <select class="as-input" id="addCardSelect" style="flex:1;height:34px;padding:0 8px;font-size:12.5px"></select>
+            <button class="as-btn as-btn-ghost" id="btnAddPickedCard" type="button" style="padding:0 12px;font-size:12px">添加</button>
+          </div>
+        </div>
+
+        <div id="initSessionBox" style="display:none;flex-direction:column;gap:6px">
+          <label style="font-size:12px;color:var(--text-secondary,#b2bfd6)">选择历史主会话（已自动过滤委员会/Swarm 子代理）：</label>
+          <select class="as-input" id="initSessionSelect" style="height:36px;padding:0 8px;font-size:12.5px"></select>
+        </div>
+
+        <div class="dv-ctl-grid">
+          <div class="dv-field">
+            <label>目标宿主限定（防并发抢占）</label>
+            <select id="initTargetHost">
+              <option value="any">任意宿主（默认）</option>
+              <option value="antigravity">仅限 Antigravity</option>
+              <option value="dsh">仅限 DSH</option>
+              <option value="soul">仅限 AgentSoul 对话</option>
+            </select>
+          </div>
+          <div class="dv-field">
+            <label>装填有效期（TTL）</label>
+            <select id="initTtl">
+              <option value="15">15 分钟后自动失效</option>
+              <option value="30" selected>30 分钟后自动失效</option>
+              <option value="60">60 分钟后自动失效</option>
+              <option value="0">不自动过期（需手动撤回）</option>
+            </select>
+          </div>
+          <div class="dv-field" id="initTurnsWrap">
+            <label>热尾拉取轮数</label>
+            <select id="initTurns">
+              <option value="2">最近 2 轮</option>
+              <option value="4" selected>最近 4 轮（推荐）</option>
+              <option value="6">最近 6 轮</option>
+              <option value="8">最近 8 轮</option>
+            </select>
+          </div>
+          <div class="dv-field">
+            <label>总字符预算上限</label>
+            <select id="initMaxChars">
+              <option value="1600">约 1,600 字（精简）</option>
+              <option value="2400" selected>约 2,400 字（均衡）</option>
+              <option value="3200">约 3,200 字（详细）</option>
+              <option value="4200">约 4,200 字（长上下文）</option>
+            </select>
+          </div>
+        </div>
+
+        <label style="font-size:12px;color:var(--text-secondary,#b2bfd6);display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          <input id="initIncludeOverview" type="checkbox"> 附带近期活跃主线底图（最多 6 张动态认识卡，约 +330 tokens）
+        </label>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+          <button class="as-btn as-btn-ghost" id="btnPreviewInit" type="button" style="flex:1">生成 / 刷新预览</button>
+          <button class="as-btn as-btn-primary" id="btnArmOnce" type="button" style="flex:1.4">确认装填给下一个新会话</button>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.5">
+          安全说明：仅对全新人类主会话注入 1 次后自动复位待命；后台委员会、Swarm、器官子代理与已有回复的老会话均会被拦截，绝不抢吃。
+        </div>
+      </div>
+
+      <div class="dv-panel-box">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:14px">2. 注入内容实时预览（装填前可手动删改）</strong>
+          <span id="initPreviewStats" style="font-size:11.5px;color:var(--accent-ice,#8ac4ff);font-variant-numeric:tabular-nums">尚未生成预览</span>
+        </div>
+        <div id="initPreviewSource" style="font-size:11.5px;color:var(--text-muted,#8693ad)">点击左侧「生成 / 刷新预览」查看将要注入新会话的真实原文。</div>
+        <textarea id="initPreviewText" class="dv-preview-area" placeholder="这里会显示即将注入给下一个新会话的完整真实记忆文本，你可以在点击「确认装填」前任意微调…"></textarea>
+      </div>
+    </div>
+
+    <div class="as-card" style="overflow-x:auto">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <strong style="font-size:13.5px">最近新会话初始化消费审计日志</strong>
+        <span style="font-size:11.5px;color:var(--text-muted,#8693ad)">记录每一次真实注入的宿主、会话 ID 与体积</span>
+      </div>
+      <table class="dv-table">
+        <thead>
+          <tr><th>时间</th><th>宿主</th><th>新会话 ID</th><th>模式与来源</th><th>体量</th><th>触发首句</th></tr>
+        </thead>
+        <tbody id="continuityLogBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab 3: 已归档 -->
+  <section id="panel-archived" class="dv-tab-panel">
+    <div id="archivedCardsGrid" class="dv-card-grid"></div>
+  </section>
+
+  <!-- Tab 4: 种子孵化池 -->
+  <section id="panel-seeds" class="dv-tab-panel">
+    <div class="as-card" style="overflow-x:auto">
+      <table class="dv-table">
+        <thead>
+          <tr><th>候选主题</th><th>来源会话</th><th>候选摘记</th><th>创建时间</th><th>来源门牌</th><th>操作</th></tr>
+        </thead>
+        <tbody id="seedsBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab 5: 冲突审计日志 -->
+  <section id="panel-events" class="dv-tab-panel">
+    <div class="as-card" style="overflow-x:auto">
+      <table class="dv-table">
+        <thead>
+          <tr><th>时间</th><th>卡片</th><th>关系 / 立场</th><th>冲突变化</th><th>动作</th><th>说明与来源</th></tr>
+        </thead>
+        <tbody id="eventsBody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div id="cardModalMask" class="dv-modal-mask">
+  <div class="dv-modal">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <strong id="modalTitle" style="font-size:15px">新建认识卡</strong>
+      <button class="as-btn as-btn-ghost" id="btnCloseModal" type="button" style="padding:3px 9px;font-size:12px">关闭</button>
+    </div>
+    <div class="dv-field">
+      <label>cardId（留空自动生成，编辑时不可改）</label>
+      <input id="fCardId" type="text" placeholder="例如 bc:my-topic">
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 150px;gap:10px">
+      <div class="dv-field">
+        <label>主题（topic）</label>
+        <input id="fTopic" type="text" placeholder="例如 阳台水培薄荷">
+      </div>
+      <div class="dv-field">
+        <label>类型（cardKind）</label>
+        <select id="fKind">
+          <option value="status">status（动态状态）</option>
+          <option value="belief">belief（长期观点）</option>
+        </select>
+      </div>
+    </div>
+    <div class="dv-field">
+      <label>边界定义（scope，防止单卡变成黑洞）</label>
+      <input id="fScope" type="text" placeholder="仅记录……，不记录……">
+    </div>
+    <div class="dv-field">
+      <label>当前最新认识（currentText，建议 30~65 字）</label>
+      <textarea id="fText" placeholder="简练写下当前对该主题的最新认识"></textarea>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px">
+      <button class="as-btn as-btn-ghost" id="btnCancelModal" type="button">取消</button>
+      <button class="as-btn as-btn-primary" id="btnSaveCard" type="button">保存并重算向量</button>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { initShell, toast } from '/shared/shell.js';
+import { apiGet, apiPost, createPoller, escapeHtml, copyText } from '/shared/api.js';
+
+initShell({
+  active: 'dejavu',
+  title: '既视感 3.0',
+  subtitle: '认识卡常驻召回 · G7 冲突状态机 · 新会话一次性记忆初始化',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const S = {
+  tab: 'active',
+  cards: [],
+  seeds: [],
+  events: [],
+  status: null,
+  continuity: null,
+  initMode: 'latest_tail',
+  pickedCardIds: [],
+  lastPreviewSummary: '',
+  editingId: null,
+};
+
+function fmtTime(iso) {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch { return String(iso).slice(0, 16); }
+}
+
+function hostText(h) {
+  if (h === 'antigravity') return 'Antigravity';
+  if (h === 'dsh') return 'DSH';
+  if (h === 'soul') return 'AgentSoul';
+  if (h === 'any') return '任意宿主';
+  return h || '—';
+}
+
+function switchTab(t) {
+  S.tab = t;
+  document.querySelectorAll('#dvTabs .as-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
+  document.querySelectorAll('.dv-tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + t));
+  if (t === 'continuity' && !$('initPreviewText').value.trim()) {
+    refreshPreview(false);
+  }
+}
+
+async function loadStatus() {
+  const r = await apiGet('/api/p/dejavu/status');
+  if (!r || !r.ok) return;
+  S.status = r;
+  const eng = r.engine || {};
+  const wk = r.worker || {};
+  const c = r.counts || {};
+  const wkStats = wk.stats || {};
+  const params = eng.params || {};
+  $('stActive').textContent = String(c.active ?? 0);
+  $('stArchived').textContent = '归档 ' + (c.archived ?? 0);
+  $('stDevice').textContent = (eng.device || '待预热').toUpperCase();
+  $('stLoaded').textContent = '常驻 ' + (eng.activeCardsLoaded ?? 0) + ' 张卡';
+  $('stWorker').textContent = wk.running ? '提炼中…' : (wk.enabled ? '值守中' : '未启动');
+  $('stLlm').textContent = '内置 LLM：' + (wk.llmReady ? '就绪' : '未配置');
+  $('stSeeds').textContent = String(c.seeds ?? 0);
+  $('stEvents').textContent = '审计事件 ' + (c.events ?? 0);
+  $('dvSubtitle').textContent =
+    'G7 参数档 · 均衡阈值 s1≥' + (params.s1Min ?? 0.58) + ' / z≥' + (params.zMin ?? 3.1) +
+    ' · 已运行 ' + (wkStats.rounds ?? 0) + ' 轮' + (wkStats.lastRunAt ? ' · 上次 ' + fmtTime(wkStats.lastRunAt) : '');
+}
+
+async function loadContinuity() {
+  const r = await apiGet('/api/p/dejavu/continuity/status');
+  if (!r || !r.ok) return;
+  S.continuity = r;
+  const arm = r.arm || { armed: false };
+  const statCard = $('statContinuityCard');
+  const tabBtn = $('tabContinuityBtn');
+  const banner = $('armActiveBanner');
+
+  if (arm.armed) {
+    const remMin = r.remainingSec != null ? Math.max(1, Math.ceil(r.remainingSec / 60)) + ' 分钟' : '长期有效';
+    statCard.classList.add('armed');
+    $('stArmState').textContent = '已装填';
+    $('stArmSub').textContent = hostText(arm.targetHost) + ' · 剩 ' + remMin;
+    $('btnQuickDisarm').style.display = '';
+    tabBtn.innerHTML = '新会话初始化<span class="dv-arm-dot"></span>';
+    banner.classList.add('show');
+    $('armBannerMeta').textContent =
+      '目标宿主：' + hostText(arm.targetHost) +
+      ' ｜ 来源：' + (arm.sourceSummary || arm.mode) +
+      ' ｜ 约 ' + (arm.estTokens || 0) + ' tokens' +
+      ' ｜ 剩余：' + remMin;
+  } else {
+    statCard.classList.remove('armed');
+    $('stArmState').textContent = '待命';
+    $('stArmSub').textContent = '默认不自动注入';
+    $('btnQuickDisarm').style.display = 'none';
+    tabBtn.textContent = '新会话初始化';
+    banner.classList.remove('show');
+  }
+
+  // 主会话下拉列表
+  const mains = Array.isArray(r.mainSessions) ? r.mainSessions : [];
+  const prevSel = $('initSessionSelect').value;
+  $('initSessionSelect').innerHTML = mains.length
+    ? mains.map((m) => (
+        '<option value="' + escapeHtml(m.sessionId) + '">' +
+          '[' + escapeHtml(hostText(m.host)) + '] ' + fmtTime(m.lastAt) + ' · ' + m.cleanTurns + '轮 · ' + escapeHtml(m.lastUserPreview) +
+        '</option>'
+      )).join('')
+    : '<option value="">（暂无可用历史主会话）</option>';
+  if (prevSel && mains.some((m) => m.sessionId === prevSel)) {
+    $('initSessionSelect').value = prevSel;
+  }
+
+  // 消费审计日志
+  const logs = Array.isArray(r.logs) ? r.logs : [];
+  $('continuityLogBody').innerHTML = logs.length
+    ? logs.map((l) => (
+        '<tr>' +
+          '<td style="white-space:nowrap">' + fmtTime(l.at) + '</td>' +
+          '<td><span class="as-pill info">' + escapeHtml(hostText(l.host)) + '</span></td>' +
+          '<td style="font-family:var(--font-mono,monospace);font-size:11px">' + escapeHtml(String(l.sessionId || '').slice(0, 22)) + '</td>' +
+          '<td style="max-width:260px">' + escapeHtml(l.sourceSummary || l.mode) + '</td>' +
+          '<td style="white-space:nowrap;font-variant-numeric:tabular-nums">' + l.chars + '字 / ~' + l.estTokens + ' tok</td>' +
+          '<td style="max-width:240px;color:var(--text-secondary,#b2bfd6)">' + escapeHtml(l.firstUserPreview || '—') + '</td>' +
+        '</tr>'
+      )).join('')
+    : '<tr><td colspan="6" style="text-align:center;color:var(--text-muted,#8693ad);padding:18px">暂无新会话初始化消费记录</td></tr>';
+}
+
+function setInitMode(mode) {
+  S.initMode = mode;
+  document.querySelectorAll('#initModeGroup .dv-mode-btn').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  $('initCardsBox').style.display = mode === 'cards' ? 'flex' : 'none';
+  $('initSessionBox').style.display = mode === 'session' ? 'flex' : 'none';
+  $('initTurnsWrap').style.display = mode === 'cards' ? 'none' : 'flex';
+}
+
+function renderPickedCards() {
+  const active = S.cards.filter((c) => c.status === 'active');
+  $('addCardSelect').innerHTML = active.map((c) => (
+    '<option value="' + escapeHtml(c.cardId) + '">' + escapeHtml(c.topic) + '（' + escapeHtml(c.cardId) + '）</option>'
+  )).join('');
+
+  if (!S.pickedCardIds.length) {
+    $('pickedCardsChips').innerHTML = '<span style="font-size:11.5px;color:var(--text-muted,#8693ad)">尚未选择认识卡</span>';
+    return;
+  }
+  $('pickedCardsChips').innerHTML = S.pickedCardIds.map((id) => {
+    const c = S.cards.find((x) => x.cardId === id);
+    const label = c ? c.topic : id;
+    return '<span class="dv-chip">' + escapeHtml(label) + '<button type="button" data-rm="' + escapeHtml(id) + '" title="移除">×</button></span>';
+  }).join('');
+  $('pickedCardsChips').querySelectorAll('button[data-rm]').forEach((b) => {
+    b.addEventListener('click', () => {
+      S.pickedCardIds = S.pickedCardIds.filter((x) => x !== b.dataset.rm);
+      renderPickedCards();
+      renderCards();
+      if (S.initMode === 'cards' && S.pickedCardIds.length) refreshPreview(false);
+    });
+  });
+}
+
+function pickCardForInit(cardId) {
+  if (!S.pickedCardIds.includes(cardId)) {
+    if (S.pickedCardIds.length >= 3) S.pickedCardIds.shift();
+    S.pickedCardIds.push(cardId);
+  }
+  setInitMode('cards');
+  renderPickedCards();
+  renderCards();
+  switchTab('continuity');
+  refreshPreview(true);
+}
+
+async function refreshPreview(showToast = false) {
+  const body = {
+    mode: S.initMode,
+    sessionId: $('initSessionSelect').value || '',
+    cardIds: S.pickedCardIds,
+    turns: Number($('initTurns').value) || 4,
+    maxChars: Number($('initMaxChars').value) || 2400,
+    includeOverview: $('initIncludeOverview').checked,
+  };
+  if (body.mode === 'cards' && !body.cardIds.length) {
+    $('initPreviewSource').textContent = '请先选择 1~3 张认识卡后再生成预览。';
+    $('initPreviewStats').textContent = '等待选卡';
+    $('initPreviewText').value = '';
+    return;
+  }
+  $('initPreviewStats').textContent = '拉取图记忆中…';
+  const r = await apiPost('/api/p/dejavu/continuity/preview', body);
+  if (!r || !r.ok) {
+    $('initPreviewStats').textContent = '生成失败';
+    $('initPreviewSource').textContent = (r && r.error) || '无法生成预览';
+    if (showToast) toast((r && r.error) || '预览失败', 'warn');
+    return;
+  }
+  S.lastPreviewSummary = r.sourceSummary || '';
+  $('initPreviewText').value = r.text || '';
+  $('initPreviewSource').textContent = '来源：' + (r.sourceSummary || r.mode);
+  $('initPreviewStats').textContent = r.chars + ' 字符 · 约 ' + r.estTokens + ' tokens';
+  if (showToast) toast('预览已刷新（约 ' + r.estTokens + ' tokens）', 'ok');
+}
+
+async function doArmOnce() {
+  const txt = $('initPreviewText').value.trim();
+  const payload = {
+    mode: S.initMode,
+    targetHost: $('initTargetHost').value,
+    sessionId: $('initSessionSelect').value || '',
+    cardIds: S.pickedCardIds,
+    turns: Number($('initTurns').value) || 4,
+    maxChars: Number($('initMaxChars').value) || 2400,
+    includeOverview: $('initIncludeOverview').checked,
+    ttlMinutes: Number($('initTtl').value),
+    sourceSummary: S.lastPreviewSummary,
+    customText: txt || undefined,
+  };
+  $('btnArmOnce').disabled = true;
+  try {
+    const r = await apiPost('/api/p/dejavu/continuity/arm', payload);
+    if (r && r.ok) {
+      toast('已装填！下个新开的人类主会话将自动携带该记忆一次', 'ok');
+      await loadContinuity();
+    } else {
+      toast((r && r.error) || '装填失败', 'bad');
+    }
+  } finally {
+    $('btnArmOnce').disabled = false;
+  }
+}
+
+async function doDisarm() {
+  const r = await apiPost('/api/p/dejavu/continuity/disarm', {});
+  if (r && r.ok) {
+    toast('已撤回装填，回到待命状态', 'ok');
+    await loadContinuity();
+  } else {
+    toast((r && r.error) || '撤回失败', 'bad');
+  }
+}
+
+function renderCardHtml(c, isArchived) {
+  const th = Number(c.threshold || 3.5);
+  const sc = Number(c.conflictScore || 0);
+  const ratio = Math.min(100, Math.round((sc / Math.max(th, 0.1)) * 100));
+  const isWarn = !isArchived && sc >= th * 0.5 && c.pendingText;
+  const isPicked = S.pickedCardIds.includes(c.cardId);
+  const ptrs = Array.isArray(c.evidencePtrs) ? c.evidencePtrs : [];
+  const hist = Array.isArray(c.history) ? c.history : [];
+
+  return (
+    '<article class="dv-card' + (isWarn ? ' warn' : '') + (isPicked ? ' picked' : '') + '" data-cid="' + escapeHtml(c.cardId) + '">' +
+      '<div class="dv-card-head">' +
+        '<div>' +
+          '<div class="dv-card-title">' + escapeHtml(c.topic) + '</div>' +
+          '<div class="dv-card-id">' + escapeHtml(c.cardId) + ' · 确认 ' + (c.confirmCount || 0) + ' 次 · 更新 ' + fmtTime(c.updatedAt) + '</div>' +
+        '</div>' +
+        '<span class="as-pill ' + (c.cardKind === 'status' ? 'info' : 'ok') + '">' +
+          (c.cardKind === 'status' ? '动态 status' : '长期 belief') +
+        '</span>' +
+      '</div>' +
+      '<div class="dv-card-body">' + escapeHtml(c.currentText) + '</div>' +
+      '<div class="dv-card-scope">边界：' + escapeHtml(c.scope || '未设边界') + '</div>' +
+      '<div class="dv-meter-wrap">' +
+        '<div class="dv-meter-label">' +
+          '<span>冲突累积槽' + (isWarn ? ' · 预警' : '') + '</span>' +
+          '<span>' + sc.toFixed(2) + ' / ' + th.toFixed(2) + ' (' + ratio + '%)</span>' +
+        '</div>' +
+        '<div class="dv-meter-bar"><div class="dv-meter-fill' + (isWarn ? ' warn' : '') + '" style="width:' + ratio + '%"></div></div>' +
+      '</div>' +
+      (c.pendingText ? '<div class="dv-pending"><strong>待定新动向：</strong>' + escapeHtml(c.pendingText) + '</div>' : '') +
+      (ptrs.length ? '<div class="dv-ptrs">' + ptrs.map((p) => '<span class="dv-ptr" data-ptr="' + escapeHtml(p) + '" title="' + escapeHtml(p) + '（点击复制）">' + escapeHtml(p) + '</span>').join('') + '</div>' : '') +
+      '<div class="dv-card-actions">' +
+        (!isArchived ? '<button class="as-btn as-btn-ghost act-init-pick" type="button">' + (isPicked ? '✓ 已选初始化' : '+ 用来初始化') + '</button>' : '') +
+        '<button class="as-btn as-btn-ghost act-edit" type="button">编辑</button>' +
+        (isArchived
+          ? '<button class="as-btn as-btn-primary act-activate" type="button">重新激活</button>'
+          : '<button class="as-btn as-btn-ghost act-archive" type="button">归档</button>') +
+        (hist.length ? '<button class="as-btn as-btn-ghost act-hist" type="button">历史 (' + hist.length + ')</button>' : '') +
+      '</div>' +
+      (hist.length ? (
+        '<div class="dv-history">' +
+          hist.map((h) => (
+            '<div class="dv-hist-row">' +
+              '<div style="min-width:0;flex:1">' +
+                '<div style="color:var(--text-primary,#dde6f7);line-height:1.45">' + escapeHtml(h.text) + '</div>' +
+                '<div style="color:var(--text-muted,#8693ad);margin-top:2px">' + escapeHtml(h.reason || 'old') + ' · 截止 ' + fmtTime(h.validUntil) + '</div>' +
+              '</div>' +
+              '<button class="as-btn as-btn-ghost act-rollback" data-hid="' + h.id + '" type="button" style="flex:none;padding:3px 8px;font-size:11px">回滚此版</button>' +
+            '</div>'
+          )).join('') +
+        '</div>'
+      ) : '') +
+    '</article>'
+  );
+}
+
+function renderCards() {
+  const q = $('cardSearch').value.trim().toLowerCase();
+  const kf = $('kindFilter').value;
+  const activeAll = S.cards.filter((c) => c.status === 'active');
+  const archivedAll = S.cards.filter((c) => c.status !== 'active');
+
+  const activeList = activeAll.filter((c) => {
+    if (kf === 'status' && c.cardKind !== 'status') return false;
+    if (kf === 'belief' && c.cardKind !== 'belief') return false;
+    if (kf === 'warn' && !(Number(c.conflictScore || 0) >= Number(c.threshold || 3.5) * 0.5 && c.pendingText)) return false;
+    if (q) {
+      const hay = (c.topic + ' ' + c.currentText + ' ' + c.scope + ' ' + c.cardId).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $('activeCountHint').textContent = '显示 ' + activeList.length + ' / ' + activeAll.length + ' 张活跃卡';
+  $('activeCardsGrid').innerHTML = activeList.length
+    ? activeList.map((c) => renderCardHtml(c, false)).join('')
+    : '<div class="as-card"><div class="as-empty">没有符合条件的活跃认识卡</div></div>';
+
+  $('archivedCardsGrid').innerHTML = archivedAll.length
+    ? archivedAll.map((c) => renderCardHtml(c, true)).join('')
+    : '<div class="as-card"><div class="as-empty">当前没有已归档的认识卡</div></div>';
+
+  document.querySelectorAll('.dv-card').forEach((el) => {
+    const cid = el.dataset.cid;
+    const card = S.cards.find((x) => x.cardId === cid);
+    if (!card) return;
+    el.querySelectorAll('.dv-ptr').forEach((p) => {
+      p.addEventListener('click', async () => {
+        await copyText(p.dataset.ptr);
+        toast('已复制门牌：' + p.dataset.ptr, 'ok');
+      });
+    });
+    const btnPick = el.querySelector('.act-init-pick');
+    if (btnPick) btnPick.addEventListener('click', () => pickCardForInit(cid));
+    const btnEdit = el.querySelector('.act-edit');
+    if (btnEdit) btnEdit.addEventListener('click', () => openModal(card));
+    const btnArch = el.querySelector('.act-archive');
+    if (btnArch) btnArch.addEventListener('click', () => toggleArchive(cid, 'archived'));
+    const btnAct = el.querySelector('.act-activate');
+    if (btnAct) btnAct.addEventListener('click', () => toggleArchive(cid, 'active'));
+    const btnHist = el.querySelector('.act-hist');
+    const histBox = el.querySelector('.dv-history');
+    if (btnHist && histBox) btnHist.addEventListener('click', () => histBox.classList.toggle('open'));
+    el.querySelectorAll('.act-rollback').forEach((rb) => {
+      rb.addEventListener('click', () => doRollback(cid, Number(rb.dataset.hid)));
+    });
+  });
+}
+
+function renderSeeds() {
+  if (!S.seeds.length) {
+    $('seedsBody').innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted,#8693ad);padding:20px">孵化池为空（新长期话题跨越 2 个不同会话后会自动转正为认识卡）</td></tr>';
+    return;
+  }
+  $('seedsBody').innerHTML = S.seeds.map((s) => (
+    '<tr>' +
+      '<td><strong>' + escapeHtml(s.seedTopic || s.seedId) + '</strong></td>' +
+      '<td style="font-family:var(--font-mono,monospace);font-size:11px">' + escapeHtml(String(s.sessionId || '').slice(0, 18)) + '</td>' +
+      '<td style="max-width:340px;line-height:1.45">' + escapeHtml(s.note || '') + '</td>' +
+      '<td>' + fmtTime(s.createdAt) + '</td>' +
+      '<td style="font-family:var(--font-mono,monospace);font-size:11px;color:var(--accent-ice,#8ac4ff)">' + escapeHtml(s.triggerPtr || '—') + '</td>' +
+      '<td><button class="as-btn as-btn-ghost act-del-seed" data-sid="' + escapeHtml(s.seedId) + '" type="button" style="padding:3px 8px;font-size:11.5px">删除</button></td>' +
+    '</tr>'
+  )).join('');
+  document.querySelectorAll('.act-del-seed').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const r = await apiPost('/api/p/dejavu/seeds/delete', { seedId: b.dataset.sid });
+      if (r && r.ok) { toast('已删除种子', 'ok'); await loadAll(); }
+      else toast((r && r.error) || '删除失败', 'bad');
+    });
+  });
+}
+
+function renderEvents() {
+  if (!S.events.length) {
+    $('eventsBody').innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted,#8693ad);padding:20px">暂无异步提炼审计事件</td></tr>';
+    return;
+  }
+  $('eventsBody').innerHTML = S.events.map((e) => (
+    '<tr>' +
+      '<td style="white-space:nowrap">' + fmtTime(e.at) + '</td>' +
+      '<td style="font-family:var(--font-mono,monospace);font-size:11.5px">' + escapeHtml(e.cardId || '—') + '</td>' +
+      '<td>' + escapeHtml(e.rawRelation || '—') + (e.effRelation && e.effRelation !== e.rawRelation ? ' → ' + escapeHtml(e.effRelation) : '') + ' / ' + escapeHtml(e.hardness || '—') + '</td>' +
+      '<td style="font-variant-numeric:tabular-nums">+' + Number(e.deltaScore || 0).toFixed(2) + ' → ' + Number(e.scoreAfter || 0).toFixed(2) + ' / T=' + Number(e.threshold || 0).toFixed(2) + '</td>' +
+      '<td><span class="as-pill ' + (e.action === 'flip' ? 'warn' : 'info') + '">' + escapeHtml(e.action || '—') + '</span></td>' +
+      '<td style="max-width:340px">' + escapeHtml(e.candidate || '') + (e.triggerPtr ? '<div style="font-size:11px;color:var(--accent-ice,#8ac4ff);font-family:var(--font-mono,monospace)">' + escapeHtml(e.triggerPtr) + '</div>' : '') + '</td>' +
+    '</tr>'
+  )).join('');
+}
+
+async function loadAll() {
+  const [, , cs, ss, ev] = await Promise.all([
+    loadStatus(),
+    loadContinuity(),
+    apiGet('/api/p/dejavu/cards?history=1'),
+    apiGet('/api/p/dejavu/seeds'),
+    apiGet('/api/p/dejavu/events?limit=80'),
+  ]);
+  if (cs && cs.ok) S.cards = cs.cards || [];
+  if (ss && ss.ok) S.seeds = ss.seeds || [];
+  if (ev && ev.ok) S.events = ev.events || [];
+  renderPickedCards();
+  renderCards();
+  renderSeeds();
+  renderEvents();
+}
+
+function openModal(card = null) {
+  S.editingId = card ? card.cardId : null;
+  $('modalTitle').textContent = card ? ('编辑认识卡：' + card.topic) : '新建认识卡';
+  $('fCardId').value = card ? card.cardId : '';
+  $('fCardId').disabled = Boolean(card);
+  $('fTopic').value = card ? card.topic : '';
+  $('fKind').value = card ? card.cardKind : 'status';
+  $('fScope').value = card ? (card.scope || '') : '';
+  $('fText').value = card ? (card.currentText || '') : '';
+  $('cardModalMask').classList.add('open');
+}
+function closeModal() { $('cardModalMask').classList.remove('open'); }
+
+async function saveCard() {
+  const payload = {
+    cardId: S.editingId || $('fCardId').value.trim() || undefined,
+    topic: $('fTopic').value.trim(),
+    cardKind: $('fKind').value,
+    scope: $('fScope').value.trim(),
+    currentText: $('fText').value.trim(),
+  };
+  if (!payload.topic || !payload.currentText) {
+    toast('主题与最新认识均不能为空', 'warn');
+    return;
+  }
+  $('btnSaveCard').disabled = true;
+  try {
+    const r = await apiPost('/api/p/dejavu/cards/upsert', payload);
+    if (r && r.ok) {
+      toast('已保存并重算 CLS 向量', 'ok');
+      closeModal();
+      await loadAll();
+    } else {
+      toast((r && r.error) || '保存失败', 'bad');
+    }
+  } finally {
+    $('btnSaveCard').disabled = false;
+  }
+}
+
+async function toggleArchive(cardId, status) {
+  const r = await apiPost('/api/p/dejavu/cards/archive', { cardId, status });
+  if (r && r.ok) {
+    toast(status === 'active' ? '已重新激活' : '已归档', 'ok');
+    await loadAll();
+  } else {
+    toast((r && r.error) || '操作失败', 'bad');
+  }
+}
+
+async function doRollback(cardId, historyId) {
+  const r = await apiPost('/api/p/dejavu/cards/rollback', { cardId, historyId });
+  if (r && r.ok) {
+    toast('已回滚到选定历史版本', 'ok');
+    await loadAll();
+  } else {
+    toast((r && r.error) || '回滚失败', 'bad');
+  }
+}
+
+async function runRecallTest() {
+  const text = $('recallInput').value.trim();
+  if (!text) { toast('请先输入测试发言', 'warn'); return; }
+  const out = $('recallOutput');
+  out.classList.add('show');
+  out.textContent = '召回计算中…';
+  const r = await apiPost('/api/p/dejavu/recall', {
+    text,
+    sessionId: 'web-sandbox',
+    dryRun: $('recallDryRun').checked,
+    skipCooldown: $('recallDryRun').checked,
+  });
+  if (!r || !r.ok) {
+    out.innerHTML = '<span class="as-pill bad">失败</span> ' + escapeHtml((r && r.error) || '请求失败');
+    return;
+  }
+  if (r.hit) {
+    out.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+        '<span class="as-pill ok">命中</span>' +
+        '<span>s1=' + r.score + ' · z=' + r.z + ' · gap=' + r.gap12 + ' · ' + r.ms + 'ms</span>' +
+      '</div>' +
+      '<div style="color:var(--accent-ice,#9ad0ff);font-family:var(--font-mono,monospace);white-space:pre-wrap">' + escapeHtml(r.hint) + '</div>';
+  } else {
+    out.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+        '<span class="as-pill warn">未命中</span>' +
+        '<span>原因：<code>' + escapeHtml(r.reason || 'below_threshold') + '</code>' +
+        (r.top ? (' · 候选：' + escapeHtml(r.top.topic) + ' (s1=' + r.top.s1 + ', z=' + r.top.z + ')') : '') +
+        ' · ' + (r.ms ?? 0) + 'ms</span>' +
+      '</div>';
+  }
+}
+
+document.querySelectorAll('#dvTabs .as-tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+$('statContinuityCard').addEventListener('click', (e) => {
+  if (e.target && e.target.id === 'btnQuickDisarm') return;
+  switchTab('continuity');
+});
+$('btnQuickDisarm').addEventListener('click', (e) => { e.stopPropagation(); doDisarm(); });
+$('btnDisarmBanner').addEventListener('click', doDisarm);
+
+document.querySelectorAll('#initModeGroup .dv-mode-btn').forEach((b) => {
+  b.addEventListener('click', () => {
+    setInitMode(b.dataset.mode);
+    refreshPreview(false);
+  });
+});
+$('btnAddPickedCard').addEventListener('click', () => {
+  const id = $('addCardSelect').value;
+  if (!id) return;
+  if (!S.pickedCardIds.includes(id)) {
+    if (S.pickedCardIds.length >= 3) S.pickedCardIds.shift();
+    S.pickedCardIds.push(id);
+    renderPickedCards();
+    renderCards();
+    refreshPreview(false);
+  }
+});
+$('initSessionSelect').addEventListener('change', () => { if (S.initMode === 'session') refreshPreview(false); });
+$('initTurns').addEventListener('change', () => refreshPreview(false));
+$('initMaxChars').addEventListener('change', () => refreshPreview(false));
+$('initIncludeOverview').addEventListener('change', () => refreshPreview(false));
+$('btnPreviewInit').addEventListener('click', () => refreshPreview(true));
+$('btnArmOnce').addEventListener('click', doArmOnce);
+
+$('cardSearch').addEventListener('input', renderCards);
+$('kindFilter').addEventListener('change', renderCards);
+$('btnRefreshAll').addEventListener('click', async () => { await loadAll(); toast('已刷新', 'ok'); });
+$('btnNewCard').addEventListener('click', () => openModal(null));
+$('btnCloseModal').addEventListener('click', closeModal);
+$('btnCancelModal').addEventListener('click', closeModal);
+$('btnSaveCard').addEventListener('click', saveCard);
+$('btnTestRecall').addEventListener('click', runRecallTest);
+$('recallInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') runRecallTest(); });
+$('btnManualTick').addEventListener('click', async () => {
+  $('btnManualTick').disabled = true;
+  try {
+    const r = await apiPost('/api/p/dejavu/tick', {});
+    if (r && r.ok) {
+      toast('提炼完成：' + JSON.stringify(r.result || {}), 'ok');
+      await loadAll();
+    } else {
+      toast((r && r.error) || '提炼未执行', 'warn');
+    }
+  } finally {
+    $('btnManualTick').disabled = false;
+  }
+});
+
+loadAll();
+createPoller(() => Promise.all([loadStatus(), loadContinuity()]), 15000, { immediate: false }).start();
+</script>
+</body>
+</html>

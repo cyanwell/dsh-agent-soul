@@ -1,0 +1,7 @@
+{
+  "name": "dsh-dejavu-shell",
+  "version": "3.0.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Zero-dependency DSH thin shell for AgentSoul v4 DejaVu 3.0 plugin"
+}

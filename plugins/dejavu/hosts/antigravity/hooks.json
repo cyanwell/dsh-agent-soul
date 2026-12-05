@@ -1,0 +1,11 @@
+{
+  "dejavu-recall": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node pre-invocation.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}
