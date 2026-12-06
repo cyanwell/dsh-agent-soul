@@ -62,11 +62,71 @@ fn break_for(id: &str, f: &mut Fixture) {
             f.llm.ready = false;
             f.llm.reason = Some("还没有填 API Key".into());
         }
+        "sessions" => {
+            let d = root.join("sessions/s_0123456789abcdef");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("frames.jsonl"), b"{ broken header\n").unwrap();
+        }
+        "sandbox" => fs::write(root.join("workspace"), b"not a dir").map(|_| ()).unwrap_or_else(|_| {
+            fs::remove_dir_all(root.join("workspace")).unwrap();
+            fs::write(root.join("workspace"), b"not a dir").unwrap();
+        }),
+        "loop" => {
+            let s = crate::session::SessionStore::new(f.paths.clone());
+            let sid = s.create(None).unwrap().id;
+            let mut m = serde_json::Map::new();
+            m.insert("kind".into(), serde_json::json!("loop-repeat-break"));
+            s.append(&sid, crate::session::FrameType::Event, m).unwrap();
+        }
+        "clock" => {
+            let st = serde_json::json!({"schema": 1, "lastBeatWallMs": crate::session::frame::now_ms() + 3_600_000, "runsToday": 1});
+            fs::create_dir_all(root.join("hub/heartbeat")).unwrap();
+            fs::write(root.join("hub/heartbeat/state.json"), st.to_string()).unwrap();
+        }
+        "index" => {
+            let s = crate::session::SessionStore::new(f.paths.clone());
+            crate::echo::ngram::update(&f.paths, &s).unwrap();
+            let shard = root.join("hub/index/ngram/ledger/seg-000001.idx");
+            fs::write(shard, b"tampered\n").unwrap();
+        }
+        "self" => fs::write(root.join("hub/SELF.src.md"), "很长".repeat(5000)).unwrap(),
+        "heartbeat" => {
+            let st = serde_json::json!({"schema": 1, "runsToday": 1, "lastResult": {"ok": false, "atMs": 1, "failed": ["S4"]}});
+            fs::create_dir_all(root.join("hub/heartbeat")).unwrap();
+            fs::write(root.join("hub/heartbeat/state.json"), st.to_string()).unwrap();
+        }
+        "events" => {
+            fs::create_dir_all(root.join("events")).unwrap();
+            fs::write(root.join("events/errors.jsonl"), "{\"source\":\"lead-relay\",\"queueLine\":3,\"why\":\"解析不了\"}\n").unwrap();
+        }
+        "vital" => fs::remove_file(root.join("soul/30-状态/VITAL.md")).unwrap(),
         other => panic!("检查项 {other} 没有坏样本"),
     }
 }
 
-const WITH_FIXTURES: &[&str] = &["paths", "atomic", "install", "assets", "mo", "authority", "storage", "secrets", "net"];
+const WITH_FIXTURES: &[&str] = &[
+    "paths", "atomic", "install", "assets", "mo", "authority", "storage", "secrets", "net", "sessions", "sandbox", "loop", "clock", "index", "self", "heartbeat",
+    "events", "vital",
+];
+
+/// SANDBOX 判据⑤「负结论也要写下来」：每个 error / warn 都带 evidence，并且有诊断（说了什么、意味着什么、在哪、怎么修）。
+#[test]
+fn failures_carry_evidence() {
+    for id in WITH_FIXTURES.iter().filter(|id| **id != "storage") {
+        let mut f = good();
+        break_for(id, &mut f);
+        let item = status_of(&f, id, Mode::Fast, None);
+        assert_bad(&item);
+        assert!(!item.evidence.is_empty(), "{id} 的 {:?} 没带证据：{}", item.status, item.detail);
+        let d = diagnose(&item).unwrap_or_else(|| panic!("{id} 没有诊断"));
+        assert!(!d.says.is_empty() && !d.means.is_empty() && !d.fix.is_empty() && !d.look_at.is_empty(), "{id} 的诊断不全");
+        assert_eq!(d.locations, item.evidence);
+    }
+    // 注册表里每一项都有诊断文本
+    for c in REGISTRY {
+        assert!(p4::diagnosis_text(c.id).is_some(), "{} 没有诊断文本", c.id);
+    }
+}
 
 #[test]
 fn every_check_has_good_and_bad_fixture() {

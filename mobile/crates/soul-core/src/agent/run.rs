@@ -41,6 +41,8 @@ pub struct LoopConfig {
     pub repeat_limit: u32,
     pub parallel_readonly: bool,
     pub max_tokens: u64,
+    /// 回合开始时消费既视感续接装填。
+    pub continuity: bool,
 }
 
 impl Default for LoopConfig {
@@ -51,6 +53,7 @@ impl Default for LoopConfig {
             repeat_limit: DEFAULT_REPEAT_LIMIT,
             parallel_readonly: true,
             max_tokens: super::budget::DEFAULT_MAX_TOKENS,
+            continuity: true,
         }
     }
 }
@@ -72,11 +75,20 @@ pub struct TurnInput {
     pub origin: Origin,
     /// 调用方的「本轮运行时上下文」（进包尾，不参与裁剪）。
     pub runtime_context: Option<String>,
+    /// 取消算不算「放弃」：用户主动取消算（不再弹续跑）；自主回合到截止时间被停下不算，记为中断。
+    pub cancel_is_abandon: bool,
 }
 
 impl TurnInput {
     pub fn user(session_id: &str, text: &str) -> Self {
-        Self { session_id: session_id.into(), user_text: Some(text.into()), images: vec![], origin: Origin::User, runtime_context: None }
+        Self {
+            session_id: session_id.into(),
+            user_text: Some(text.into()),
+            images: vec![],
+            origin: Origin::User,
+            runtime_context: None,
+            cancel_is_abandon: true,
+        }
     }
 }
 
@@ -198,9 +210,12 @@ impl AgentLoop {
     }
 
     /// 中止：落 `turn-aborted` 事件；用户主动取消算「放弃」，顺手落处理记录，免得又弹「续跑 / 放弃」。
-    fn aborted(&self, sid: &str, acc: Acc, stage: &str) -> TurnResult {
-        let _ = self.append(sid, FrameType::Event, json!({"kind": "turn-aborted", "step": acc.steps, "stage": stage, "reason": "cancelled"}));
-        if let Ok(frames) = self.sessions.load(sid)
+    /// 自主回合到截止时间被停下（`abandon = false`）不落处理记录，留给用户选续跑或放弃。
+    fn aborted_with(&self, sid: &str, acc: Acc, stage: &str, abandon: bool) -> TurnResult {
+        let reason = if abandon { "cancelled" } else { "deadline" };
+        let _ = self.append(sid, FrameType::Event, json!({"kind": "turn-aborted", "step": acc.steps, "stage": stage, "reason": reason}));
+        if abandon
+            && let Ok(frames) = self.sessions.load(sid)
             && let Some(p) = turn::detect(&frames)
         {
             let _ = self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, Resolution::Abandon, "cancel"));
@@ -233,6 +248,7 @@ impl AgentLoop {
     /// 跑一个回合。永不 panic 到调用方：工具里的 panic 被拦下记为失败。
     pub async fn run(&self, input: TurnInput, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
         let sid = input.session_id.as_str();
+        let abandon = input.cancel_is_abandon;
         let mut acc = Acc { steps: 0, usage: LlmUsage::default(), calls: 0, last_text: String::new(), sample: None };
         if !self.sessions.exists(sid) {
             return self.finish(acc, Outcome::Failed { code: "NOT_FOUND".into(), detail: format!("没有这个会话：{sid}") });
@@ -249,6 +265,13 @@ impl AgentLoop {
             if let Err(e) = self.append(sid, FrameType::User, f) {
                 return self.finish(acc, Outcome::Failed { code: "STORE_WRITE_FAILED".into(), detail: e });
             }
+        }
+        // 既视感续接：进入步循环之前消费装填（先写帧并刷盘，再清装填）；整体只读时跳过
+        if self.config.continuity
+            && !self.env.whole_read_only
+            && let Err(e) = crate::continuity::consume(&self.env.paths, &self.sessions, sid, chrono::Local::now())
+        {
+            tracing::warn!("续接注入失败（不影响回合）：{e}");
         }
         let frames = match self.sessions.load(sid) {
             Ok(f) => f,
@@ -270,7 +293,7 @@ impl AgentLoop {
 
         while acc.steps < step_cap {
             if cancel.is_cancelled() {
-                return self.aborted(sid, acc, "before-step");
+                return self.aborted_with(sid, acc, "before-step", abandon);
             }
             acc.steps += 1;
             let step = acc.steps;
@@ -286,7 +309,7 @@ impl AgentLoop {
                 let q = TailQuery { session_id: sid.to_string(), latest_user_text: Self::latest_user(&frames).1 };
                 tokio::select! {
                     s = collect_sections(&self.providers, &q) => s,
-                    _ = cancel.cancelled() => return self.aborted(sid, acc, "before-llm"),
+                    _ = cancel.cancelled() => return self.aborted_with(sid, acc, "before-llm", abandon),
                 }
             } else {
                 Vec::new()
@@ -340,7 +363,7 @@ impl AgentLoop {
             });
 
             if cancel.is_cancelled() {
-                return self.aborted(sid, acc, "before-llm");
+                return self.aborted_with(sid, acc, "before-llm", abandon);
             }
             io.phase(Phase::Requesting { step });
             let req = LlmRequest { messages: assembled.messages, tools: specs.clone(), tail: assembled.tail.map(|t| t.text) };
@@ -379,9 +402,9 @@ impl AgentLoop {
                         }
                         let _ = self.append(sid, FrameType::Assistant, f);
                     }
-                    return self.aborted(sid, acc, "during-llm");
+                    return self.aborted_with(sid, acc, "during-llm", abandon);
                 }
-                Err(LlmFailure::Cancelled) => return self.aborted(sid, acc, "during-llm"),
+                Err(LlmFailure::Cancelled) => return self.aborted_with(sid, acc, "during-llm", abandon),
                 Err(LlmFailure::Unconfirmed { detail }) => {
                     let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": turn::UNCONFIRMED_CODE, "phase": "after-send"}));
                     return self.finish(acc, Outcome::Unconfirmed { detail });
@@ -415,7 +438,7 @@ impl AgentLoop {
                     }
                     let _ = self.append(sid, FrameType::Assistant, f);
                 }
-                return self.aborted(sid, acc, "after-llm");
+                return self.aborted_with(sid, acc, "after-llm", abandon);
             }
             if !reply.text.is_empty() || !reasoning.is_empty() {
                 let mut f = json!({"text": reply.text});
@@ -432,7 +455,7 @@ impl AgentLoop {
 
             if !reply.tool_calls.is_empty() {
                 if cancel.is_cancelled() {
-                    return self.aborted(sid, acc, "before-tools");
+                    return self.aborted_with(sid, acc, "before-tools", abandon);
                 }
                 let calls: Vec<ToolCallReq> = reply
                     .tool_calls
@@ -446,10 +469,10 @@ impl AgentLoop {
                     .collect();
                 let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel).await {
                     Ok(o) => o,
-                    Err(stage) => return self.aborted(sid, acc, stage),
+                    Err(stage) => return self.aborted_with(sid, acc, stage, abandon),
                 };
                 if cancel.is_cancelled() {
-                    return self.aborted(sid, acc, "after-tools");
+                    return self.aborted_with(sid, acc, "after-tools", abandon);
                 }
 
                 // 死循环守卫：同参数调用且没有新进展
@@ -706,4 +729,4 @@ fn dangling_tool_calls(frames: &[Frame]) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

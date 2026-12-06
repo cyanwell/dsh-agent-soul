@@ -1,0 +1,116 @@
+//! 运行时能力清单（DESIGN.md §2.6；照仓库 `web/capabilities.mjs` 的 12 个 id 与字段 `{id, name, needs, available, why}`）。
+//!
+//! **工具不许编造**（SANDBOX 判据③）：每一项可用与否、为什么不可用，都由传进来的探测结果 [`Probe`] 推出来，
+//! 不写死；探测结果变了，输出跟着变（`why_from_probe`）。可用时 `why` 为空。
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Probe {
+    /// 索引的 meta.json 在不在。
+    pub index_built: bool,
+    pub llm_ready: bool,
+    /// LLM 不可用的原因（来自供应商状态）。
+    pub llm_reason: Option<String>,
+    pub keyless: bool,
+    pub key_source: String,
+    pub provider: String,
+    pub model: String,
+    pub autonomy_enabled: bool,
+    /// Keystore 能不能用（密钥都解得开）。
+    pub keystore_ok: bool,
+    pub notifications_granted: bool,
+    /// 能不能挂前台服务保活回合。
+    pub foreground_service_ok: bool,
+    /// WorkManager 周期心跳是否已排期。
+    pub periodic_scheduled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capability {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub needs: &'static str,
+    pub available: bool,
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub items: Vec<Capability>,
+    pub llm_ready: bool,
+    pub keyless: bool,
+    pub key_source: String,
+    pub provider: String,
+    pub model: String,
+}
+
+fn f(id: &'static str, name: &'static str, needs: &'static str, available: bool, why: impl FnOnce() -> String) -> Capability {
+    Capability { id, name, needs, available, why: if available { None } else { Some(why()) } }
+}
+
+pub fn report(p: &Probe) -> Report {
+    let no_llm = || p.llm_reason.clone().unwrap_or_else(|| "还没配好模型（到设置里填 Key，或选本机免 key 的服务）".into());
+    let items = vec![
+        f("echo", "ECHO 记忆检索（词面 / 原文回取）", "index", p.index_built, || "索引还没建（心跳 S2 会自动建）".into()),
+        f("memory-graph", "ECHO 记忆图谱（联想检索）", "graph", false, || "P7：手机端还没做".into()),
+        f("semantic-search", "本地语义向量检索", "local-model", false, || "P7：手机端还没做".into()),
+        f("huanqi", "换气系统（由 LoopGuard 实现：步数上限与死循环熔断）", "none", true, String::new),
+        f("persona", "人格层与自我层（SELF.md / 书房 / 账本《墨》）", "none", true, String::new),
+        f("local-chat", "本地对话与代理回合", "llm", p.llm_ready, no_llm),
+        f("mobile-chat", "手机通道（局域网配对）", "host", false, || "需要桌面宿主：这就是手机本身".into()),
+        f("aurabot-native", "Aurabot Native（QQ 社交闭环）", "host", false, || "需要桌面宿主".into()),
+        f("rust-kernel", "Rust 原生内核（agent-soul-kernel）", "host", false, || "需要桌面宿主（手机端整个核心就是 Rust，不另挂内核）".into()),
+        f("hosts", "多平台宿主接入（DSH / Antigravity / Claude Code / Codex / OpenClaw）", "host", false, || "需要桌面宿主（仓库里永远标为可用，手机端改为不可用）".into()),
+        f("guard-fuzzy", "宪章审核 · 模糊判断层（规则层常驻，无需模型）", "llm", p.llm_ready, no_llm),
+        f("autonomy", "自主唤醒（后台定时，默认关闭）", "llm", p.autonomy_enabled && p.llm_ready, || {
+            if !p.autonomy_enabled { "默认关闭：在 设置 → 自主 中打开".into() } else { format!("开关已开，但{}", no_llm()) }
+        }),
+        // 手机端追加
+        f("keystore", "Android Keystore 密钥保管", "device", p.keystore_ok, || "有密钥解不开：需要重新输入（换机、恢复出厂或 Keystore 被清空）".into()),
+        f("notifications", "通知（回合进行中、等你回答）", "permission", p.notifications_granted, || "没有通知权限：回合照常跑，只是通知栏看不到".into()),
+        f("background-turns", "回合在后台继续（前台服务保活）", "device", p.foreground_service_ok, || "系统不让挂前台服务（例如 Android 15 的 dataSync 时长用完）".into()),
+        f("periodic-heartbeat", "定时心跳（WorkManager）", "device", p.periodic_scheduled, || "周期任务还没排期（打开 App 一次就会排上）".into()),
+    ];
+    Report { items, llm_ready: p.llm_ready, keyless: p.keyless, key_source: p.key_source.clone(), provider: p.provider.clone(), model: p.model.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get<'a>(r: &'a Report, id: &str) -> &'a Capability {
+        r.items.iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// 工具不许编造：探测结果变了，可用与否和原因跟着变；可用时 why 为空。
+    #[test]
+    fn why_from_probe() {
+        let mut p = Probe { index_built: false, llm_ready: false, llm_reason: Some("还没有填 API Key".into()), ..Default::default() };
+        let r = report(&p);
+        assert_eq!(r.items.len(), 16, "仓库 12 个 + 手机端 4 个");
+        let mut ids: Vec<&str> = r.items.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 16);
+        assert_eq!(get(&r, "local-chat").why.as_deref(), Some("还没有填 API Key"), "原因来自探测，不是写死的");
+        assert!(!get(&r, "echo").available && get(&r, "echo").why.is_some());
+        assert!(get(&r, "persona").available && get(&r, "persona").why.is_none());
+        assert!(!get(&r, "hosts").available, "手机端没有宿主");
+        // 探测变了，输出跟着变
+        p.llm_ready = true;
+        p.llm_reason = None;
+        p.index_built = true;
+        p.autonomy_enabled = true;
+        p.keystore_ok = true;
+        let r = report(&p);
+        for id in ["local-chat", "guard-fuzzy", "echo", "autonomy", "keystore"] {
+            assert!(get(&r, id).available && get(&r, id).why.is_none(), "{id}");
+        }
+        p.llm_reason = Some("密钥需要重新输入".into());
+        p.llm_ready = false;
+        let r = report(&p);
+        assert!(get(&r, "autonomy").why.as_deref().unwrap().contains("密钥需要重新输入"));
+        for c in &r.items {
+            assert_eq!(c.available, c.why.is_none(), "{}：可用时 why 为空，不可用时必须说原因", c.id);
+        }
+    }
+}

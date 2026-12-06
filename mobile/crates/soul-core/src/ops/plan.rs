@@ -240,18 +240,27 @@ mod tests {
         assert_eq!(n.id, Some("self-src"));
         assert_eq!(n.detail, ["还差 {助手名称}", "还差 {用户称呼}"]);
 
-        // 4. 写下自己的第一条账：账本这一步过了；索引跳过，体检通过，全部做完
+        // 4. 写下自己的第一条账：账本这一步过了；这一版有索引组件（P4 起），下一件是建索引
         ledger
             .append(AppendRequest { entry_type: "fact".into(), text: "第一条".into(), session_id: Some(USER.into()), ..Default::default() })
             .unwrap();
         let n = next(&paths, &ledger, &BUILTIN, &real);
+        assert_eq!(n.id, Some("index"), "{n:?}");
+        let skipped: Vec<_> = n.skipped.iter().map(|s| s.id).collect();
+        assert_eq!(skipped, ["self-src"]);
+
+        // 5. 建好索引：体检通过，全部做完；组件表里拿掉索引、索引也不在：这一步跳过而不是卡住
+        crate::echo::ngram::update(&paths, &crate::session::SessionStore::new(paths.clone())).unwrap();
+        let n = next(&paths, &ledger, &BUILTIN, &real);
+        assert!(n.done, "{n:?}");
+        fs::remove_file(paths.hub().join("index").join("meta.json")).unwrap();
+        let without: Vec<Component> = real.iter().filter(|c| c.slot != slot::ECHO_INDEX).cloned().collect();
+        let n = next(&paths, &ledger, &BUILTIN, &without);
         assert!(n.done, "{n:?}");
         let skipped: Vec<_> = n.skipped.iter().map(|s| s.id).collect();
         assert_eq!(skipped, ["self-src", "index"]);
-
-        // 5. 组件表里出现索引：索引这一步回来，下一件是建索引
         let n = next(&paths, &ledger, &BUILTIN, &with(&[slot::ECHO_INDEX]));
-        assert_eq!(n.id, Some("index"));
+        assert_eq!(n.id, Some("index"), "组件表里有索引、磁盘上没有：下一件是建索引");
 
         // 6. 磁盘上删掉一个骨架目录：下一件回到搭骨架
         fs::remove_dir_all(paths.root().join("soul/90-历代根会话")).unwrap();
@@ -265,6 +274,7 @@ mod tests {
         ledger
             .append(AppendRequest { entry_type: "fact".into(), text: "x".into(), session_id: Some(USER.into()), ..Default::default() })
             .unwrap();
+        crate::echo::ngram::update(&paths, &crate::session::SessionStore::new(paths.clone())).unwrap();
         fs::remove_file(paths.install_marker()).unwrap();
         // install.json 没了：第 1 步就挡住
         let n = next(&paths, &ledger, &BUILTIN, &components());
