@@ -1,14 +1,15 @@
-//! 引擎对象（DESIGN.md §5.3）。P0 只实现 `open`、`info` 和调试接口。
+//! 引擎对象（DESIGN.md §5.3）。已实现：P0 的 `open`、`info`、调试接口；P1 的账本、骨架、快检。
 //!
 //! 调试接口在所有构建里都存在，但由运行期开关 `EngineConfig.debug_tools` 控制：为 false 时一律拒绝。
 //! 这样 debug 和 release 的 .so 导出同一套接口，生成的 Kotlin 绑定也一致（§5.7）。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use soul_core::{clock, components, fsx, install_marker, paths::Paths};
+use soul_core::ledger::{AppendRequest, Ledger, LedgerEntry, SeedInfo};
+use soul_core::{clock, doctor, fsx, ops, paths::Paths};
 
 use crate::callbacks::{EngineEvents, SecretCipher, TurnObserver};
 use crate::dispatch::Dispatcher;
@@ -28,6 +29,10 @@ pub const DEMO_TEXT: &str = "你好，灵魂。这是一段来自 Rust 核心的
 pub const DEMO_CHAR_INTERVAL: Duration = Duration::from_millis(15);
 /// 演示回合的会话 id（格式同仓库：`s_` 加 16 位十六进制）。
 pub const DEMO_SESSION_ID: &str = "s_0000000000000000";
+/// 调试压力写入用的写入者身份。
+pub const DEBUG_ACTOR: &str = "00000000-0000-4000-8000-0000000000dd";
+/// 一页账本最多多少条。
+pub const LEDGER_PAGE_MAX: u32 = 500;
 
 /// 当前进程里已经打开的数据根，防止同一个数据根被打开两次。
 static OPEN_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -40,7 +45,10 @@ struct Inner {
     events: Arc<dyn EngineEvents>,
     dispatcher: Dispatcher,
     _lock: Option<fsx::SingleWriterLock>,
-    read_only: Option<ReadOnlyState>,
+    /// 整体只读（拿不到单写锁）。
+    whole_read_only: Option<ReadOnlyState>,
+    ledger: Mutex<Ledger>,
+    bootstrap: BootstrapReport,
     turn_counter: AtomicU64,
 }
 
@@ -48,6 +56,37 @@ impl Inner {
     fn rt(&self) -> &tokio::runtime::Runtime {
         self.runtime.as_ref().expect("引擎运行时已关闭")
     }
+
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn read_only_state(&self) -> Option<ReadOnlyState> {
+        if let Some(w) = &self.whole_read_only {
+            return Some(w.clone());
+        }
+        ledger_read_only_state(&self.ledger())
+    }
+
+    /// 只读状态推给界面（在派发线程上按顺序执行）。
+    fn push_read_only(&self, state: ReadOnlyState) {
+        log::warn!("引擎转为只读（{:?}）：{}", state.level, state.reason);
+        let ev = self.events.clone();
+        self.dispatcher.post(move || {
+            if let Err(e) = ev.on_read_only(Some(state)) {
+                log::warn!("on_read_only 回调失败：{e}");
+            }
+        });
+    }
+}
+
+/// 账本只读时的状态。错误码照仓库 `ledger-service.mjs` 用 `READONLY`；整体只读照 `write-manifest.mjs` 用 `SOUL_READONLY`。
+fn ledger_read_only_state(ledger: &Ledger) -> Option<ReadOnlyState> {
+    ledger.read_only().map(|reason| ReadOnlyState {
+        level: ReadOnlyLevel::LedgerOnly,
+        code: "READONLY".into(),
+        reason: reason.to_string(),
+    })
 }
 
 impl Drop for Inner {
@@ -71,11 +110,65 @@ struct OpenGuard {
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
-        if self.armed {
-            if let Ok(mut open) = OPEN_ROOTS.lock() {
-                open.retain(|p| p != &self.root);
-            }
+        if self.armed
+            && let Ok(mut open) = OPEN_ROOTS.lock()
+        {
+            open.retain(|p| p != &self.root);
         }
+    }
+}
+
+fn entry_view(e: &LedgerEntry) -> LedgerEntryView {
+    LedgerEntryView {
+        row_id: e.row_id,
+        t: e.t.clone(),
+        entry_type: e.entry_type.clone(),
+        text: e.text.clone(),
+        by: e.by.clone(),
+        actor_session: e.actor_session.clone(),
+        ledger_ref: e.reference.clone(),
+        feel: e.feel.clone(),
+        by_user: e.by_user,
+        audience: e.audience.clone(),
+        scene: e.scene.clone(),
+        imported: !e.is_local(),
+        legacy_line: e.legacy_line,
+    }
+}
+
+fn ledger_error(e: soul_core::ledger::LedgerError) -> SoulError {
+    match e.code {
+        "READONLY" => SoulError::ReadOnly { code: e.code.into(), detail: e.message },
+        "STORE_WRITE_FAILED" => SoulError::Io { detail: e.message },
+        _ => SoulError::Gate { code: e.code.into(), detail: e.message },
+    }
+}
+
+fn status_view(s: doctor::Status) -> CheckStatus {
+    match s {
+        doctor::Status::Ok => CheckStatus::Ok,
+        doctor::Status::Warn => CheckStatus::Warn,
+        doctor::Status::Error => CheckStatus::Error,
+        doctor::Status::Pending => CheckStatus::Pending,
+        doctor::Status::Info => CheckStatus::Info,
+    }
+}
+
+fn report_view(r: doctor::Report) -> DoctorReport {
+    DoctorReport {
+        at: r.at,
+        mode: match r.mode {
+            doctor::Mode::Fast => DoctorMode::Fast,
+            doctor::Mode::Deep => DoctorMode::Deep,
+        },
+        overall: status_view(r.overall),
+        counts: CheckCounts { ok: r.counts.ok, warn: r.counts.warn, error: r.counts.error, pending: r.counts.pending, info: r.counts.info },
+        ms: r.ms,
+        checks: r
+            .checks
+            .into_iter()
+            .map(|c| CheckItem { id: c.id, label: c.label, status: status_view(c.status), detail: c.detail, evidence: c.evidence, deep: c.deep })
+            .collect(),
     }
 }
 
@@ -86,8 +179,8 @@ pub struct SoulEngine {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl SoulEngine {
-    /// 打开引擎：建数据根、清理孤儿临时文件、拿单写锁（拿不到就整体只读）、刷新 install.json、
-    /// 起 tokio 运行时和回调派发线程。
+    /// 打开引擎：建数据根、清理孤儿临时文件、拿单写锁（拿不到就整体只读，一个字节都不写）、
+    /// 打开并校验账本、初始化骨架与首装种子、刷新 install.json，起 tokio 运行时和回调派发线程。
     #[uniffi::constructor]
     pub fn open(
         config: EngineConfig,
@@ -106,9 +199,8 @@ impl SoulEngine {
             OpenGuard { root, armed: true }
         };
 
-        let removed = fsx::cleanup_orphans(paths.root())?;
         let now = clock::now_local_iso();
-        let (lock, read_only) = match fsx::SingleWriterLock::acquire(&paths.lock_file(), "soul-ffi", &now) {
+        let (lock, whole_read_only) = match fsx::SingleWriterLock::acquire(&paths.lock_file(), "soul-ffi", &now) {
             Ok(lock) => (Some(lock), None),
             Err(fsx::LockError::Busy) => (
                 None,
@@ -120,9 +212,49 @@ impl SoulEngine {
             ),
             Err(fsx::LockError::Io(e)) => return Err(e.into()),
         };
-        if read_only.is_none() {
-            install_marker::touch(&paths, &config.app_version, &now)?;
-        }
+
+        let (ledger, bootstrap) = if whole_read_only.is_some() {
+            let ledger = Ledger::open_read_only(&paths.ledger_dir(), &paths.import_batches(), "整体只读")?;
+            (ledger, BootstrapReport { created: vec![], skipped: vec![], seeded_rows: vec![], seed_error: Some("整体只读，未初始化骨架".into()) })
+        } else {
+            let removed = fsx::cleanup_orphans(paths.root())?;
+            let mut ledger = Ledger::open(&paths.ledger_dir(), &paths.import_batches())?;
+            let seed = SeedInfo {
+                device_model: config.device_model.clone(),
+                platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+                android_api: config.android_api,
+                app_version: config.app_version.clone(),
+            };
+            // 首装没做完（例如存储空间不足）不让整个引擎打不开：账本转为只读，照样能读；
+            // 下次打开会接着补齐，因为 ensure 是幂等的（DESIGN.md §3.2、§6「只读分两级」）
+            let report = match ops::ensure(&paths, &mut ledger, &seed, &config.app_version, &now) {
+                Ok(r) => BootstrapReport {
+                    created: r.created,
+                    skipped: r.skipped,
+                    seeded_rows: r.seed.map(|s| s.rows).unwrap_or_default(),
+                    seed_error: r.seed_error,
+                },
+                Err(e) => {
+                    log::error!("首装没做完：{e}");
+                    if ledger.read_only().is_none() {
+                        ledger.set_read_only(format!("首装没做完（{e}），账本先转为只读；腾出空间后重新打开会接着补齐"));
+                    }
+                    BootstrapReport {
+                        created: vec![],
+                        skipped: vec![],
+                        seeded_rows: vec![],
+                        seed_error: Some(format!("首装没做完：{e}")),
+                    }
+                }
+            };
+            log::info!(
+                "引擎已打开：清理孤儿临时文件 {} 个，骨架新建 {} 项，账本 {} 行",
+                removed.len(),
+                report.created.len(),
+                ledger.len()
+            );
+            (ledger, report)
+        };
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(RT_WORKERS)
@@ -130,61 +262,34 @@ impl SoulEngine {
             .enable_all()
             .build()?;
         let dispatcher = Dispatcher::start()?;
-        if let Some(state) = read_only.clone() {
-            let ev = events.clone();
-            dispatcher.post(move || {
-                if let Err(e) = ev.on_read_only(Some(state)) {
-                    log::warn!("on_read_only 回调失败：{e}");
-                }
-            });
+
+        let inner = Inner {
+            config,
+            paths,
+            runtime: Some(runtime),
+            cipher,
+            events,
+            dispatcher,
+            _lock: lock,
+            whole_read_only,
+            ledger: Mutex::new(ledger),
+            bootstrap,
+            turn_counter: AtomicU64::new(0),
+        };
+        if let Some(state) = inner.read_only_state() {
+            inner.push_read_only(state);
         }
-        log::info!(
-            "引擎已打开：清理孤儿临时文件 {} 个，整体只读={}",
-            removed.len(),
-            read_only.is_some()
-        );
 
         guard.armed = false;
-        Ok(Arc::new(Self {
-            inner: Arc::new(Inner {
-                config,
-                paths,
-                runtime: Some(runtime),
-                cipher,
-                events,
-                dispatcher,
-                _lock: lock,
-                read_only,
-                turn_counter: AtomicU64::new(0),
-            }),
-        }))
+        Ok(Arc::new(Self { inner: Arc::new(inner) }))
     }
 
     /// 版本与「实际在用的实现」（SANDBOX 判据：验身份）。
     pub fn info(&self) -> EngineInfo {
-        let mut components: Vec<ComponentIdentity> = components::components()
+        let components: Vec<ComponentIdentity> = crate::components::all_components()
             .into_iter()
-            .map(|c| ComponentIdentity {
-                slot: c.slot.into(),
-                implementation: c.implementation,
-                version: c.version.into(),
-            })
+            .map(|c| ComponentIdentity { slot: c.slot.into(), implementation: c.implementation, version: c.version.into() })
             .collect();
-        components.push(ComponentIdentity {
-            slot: "tls".into(),
-            implementation: std::any::type_name_of_val(&soul_llm::tls_selftest).into(),
-            version: "rustls-0.23+ring+webpki-roots".into(),
-        });
-        components.push(ComponentIdentity {
-            slot: "ui-dispatch".into(),
-            implementation: std::any::type_name_of_val(&Dispatcher::start).into(),
-            version: "1".into(),
-        });
-        components.push(ComponentIdentity {
-            slot: "async-runtime".into(),
-            implementation: format!("tokio multi_thread workers={RT_WORKERS}"),
-            version: "1".into(),
-        });
         EngineInfo {
             core_version: soul_core::VERSION.into(),
             ffi_api_version: crate::FFI_API_VERSION,
@@ -195,9 +300,107 @@ impl SoulEngine {
         }
     }
 
-    /// 当前的只读状态（P1 起并入 `status()`）。
+    /// 当前的只读状态（整体只读优先，其次账本只读）。
     pub fn read_only_state(&self) -> Option<ReadOnlyState> {
-        self.inner.read_only.clone()
+        self.inner.read_only_state()
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        let read_only = self.inner.read_only_state();
+        let ledger = self.inner.ledger();
+        EngineStatus {
+            read_only,
+            ledger_rows: ledger.len(),
+            current_lead: ledger.current_lead().map(entry_view),
+            onboarding_done: false,
+        }
+    }
+
+    pub fn bootstrap_report(&self) -> BootstrapReport {
+        self.inner.bootstrap.clone()
+    }
+
+    pub fn ledger_page(&self, query: LedgerQuery) -> Result<LedgerPage, SoulError> {
+        let limit = query.limit.clamp(1, LEDGER_PAGE_MAX) as usize;
+        let ledger = self.inner.ledger();
+        let page = ledger.page(query.after_row, limit);
+        let last = page.last().map(|e| e.row_id).unwrap_or(query.after_row);
+        Ok(LedgerPage { entries: page.iter().map(entry_view).collect(), total: ledger.len(), has_more: last < ledger.len() })
+    }
+
+    /// 界面上写一条账本：算用户本人的操作，promise 的人签由这里置位（§5.1）。
+    pub fn ledger_append(&self, draft: LedgerDraft) -> Result<LedgerEntryView, SoulError> {
+        if let Some(w) = &self.inner.whole_read_only {
+            return Err(SoulError::ReadOnly { code: w.code.clone(), detail: w.reason.clone() });
+        }
+        let req = AppendRequest {
+            entry_type: draft.entry_type,
+            text: draft.text,
+            session_id: Some(draft.actor_uuid),
+            reference: draft.ledger_ref,
+            feel: draft.feel,
+            by_user: true,
+            allow_promise: true,
+            delegated: false,
+            // 不带 source：受众不由来源推断，没给就回落到最严的 self / direct
+            audience: draft.audience,
+            scene: draft.scene,
+            ..Default::default()
+        };
+        let mut ledger = self.inner.ledger();
+        let was_read_only = ledger.read_only().is_some();
+        let result = ledger.append(req).map(|e| entry_view(&e)).map_err(ledger_error);
+        // 写的过程中转成了只读（例如封存分段时中断）：马上告诉界面
+        let became = if was_read_only { None } else { ledger_read_only_state(&ledger) };
+        drop(ledger);
+        if let Some(state) = became {
+            self.inner.push_read_only(state);
+        }
+        result
+    }
+
+    /// 体检。结果同时通过 `on_doctor_report` 推给界面。
+    pub async fn run_doctor(&self, mode: DoctorMode) -> DoctorReport {
+        let inner = self.inner.clone();
+        let handle = self.inner.rt().spawn_blocking(move || {
+            let core_mode = match mode {
+                DoctorMode::Fast => doctor::Mode::Fast,
+                DoctorMode::Deep => doctor::Mode::Deep,
+            };
+            let ledger = inner.ledger();
+            let mut ctx = doctor::Context::new(&inner.paths, Some(&ledger));
+            if inner.whole_read_only.is_some() {
+                ctx = ctx.read_only();
+            }
+            let report = report_view(doctor::run(&ctx, core_mode));
+            drop(ledger);
+            let ev = inner.events.clone();
+            let pushed = report.clone();
+            inner.dispatcher.post(move || {
+                if let Err(e) = ev.on_doctor_report(pushed) {
+                    log::warn!("on_doctor_report 回调失败：{e}");
+                }
+            });
+            report
+        });
+        match handle.await {
+            Ok(r) => r,
+            Err(e) => DoctorReport {
+                at: clock::now_local_iso(),
+                mode,
+                overall: CheckStatus::Error,
+                counts: CheckCounts { error: 1, ..Default::default() },
+                ms: 0,
+                checks: vec![CheckItem {
+                    id: "doctor".into(),
+                    label: "体检本身".into(),
+                    status: CheckStatus::Error,
+                    detail: "体检任务异常结束".into(),
+                    evidence: vec![e.to_string()],
+                    deep: false,
+                }],
+            },
+        }
     }
 
     // —— 以下为调试接口：只有 debug_tools=true 才能用 ——
@@ -273,9 +476,7 @@ impl SoulEngine {
     /// 不联网的 TLS 自检：ring 能用、webpki-roots 载得进、HTTPS 客户端建得起来。
     pub fn debug_tls_selftest(&self) -> Result<String, SoulError> {
         self.require_debug("debug_tls_selftest")?;
-        soul_llm::tls_selftest()
-            .map(|r| r.summary())
-            .map_err(|e| SoulError::Tls { detail: e.to_string() })
+        soul_llm::tls_selftest().map(|r| r.summary()).map_err(|e| SoulError::Tls { detail: e.to_string() })
     }
 
     /// 按调试码返回对应的错误，验证 SoulError → Kotlin 异常的映射。
@@ -307,6 +508,26 @@ impl SoulEngine {
         self.require_debug("debug_panic")?;
         panic!("debug_panic：故意触发，用来验证 panic 会变成 Kotlin 的 InternalException，进程不崩");
     }
+
+    /// 压力写入：连续写 `count` 条 fact（kill-test 用）。返回实际写成的条数。
+    pub fn debug_stress_ledger(&self, count: u32) -> Result<u32, SoulError> {
+        self.require_debug("debug_stress_ledger")?;
+        let mut written = 0;
+        for i in 0..count {
+            let draft = LedgerDraft {
+                entry_type: "fact".into(),
+                text: format!("压力写入第 {i} 条（{}）", clock::now_local_iso()),
+                ledger_ref: None,
+                feel: None,
+                actor_uuid: DEBUG_ACTOR.into(),
+                audience: None,
+                scene: None,
+            };
+            self.ledger_append(draft)?;
+            written += 1;
+        }
+        Ok(written)
+    }
 }
 
 impl SoulEngine {
@@ -314,11 +535,7 @@ impl SoulEngine {
         if self.inner.config.debug_tools {
             Ok(())
         } else {
-            Err(SoulError::invalid(
-                "DEBUG_TOOLS_DISABLED",
-                "debug_tools",
-                format!("{what} 只在 debug 构建里可用"),
-            ))
+            Err(SoulError::invalid("DEBUG_TOOLS_DISABLED", "debug_tools", format!("{what} 只在 debug 构建里可用")))
         }
     }
 }

@@ -12,8 +12,8 @@ use crate::paths::Paths;
 
 /// 数据根的结构版本。
 pub const SCHEMA_VERSION: u32 = 1;
-/// 骨架模板版本。P0 还没有骨架，记 0；P1 落地骨架后改为 1。
-pub const SKELETON_VERSION: u32 = 0;
+/// 骨架模板版本（P1 起为 1）。模板有变动就加 1，迁移时据此判断（DESIGN.md §3.4）。
+pub const SKELETON_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

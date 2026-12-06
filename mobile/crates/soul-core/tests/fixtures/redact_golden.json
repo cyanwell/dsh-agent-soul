@@ -1,0 +1,138 @@
+[
+  {
+    "input": "密钥sk-abcdefgh12345678在这里",
+    "output": "密钥sk-***在这里"
+  },
+  {
+    "input": "key: sk-ant-api03-testtesttesttesttest",
+    "output": "key: sk-***"
+  },
+  {
+    "input": "token=abcd1234efgh",
+    "output": "token=***"
+  },
+  {
+    "input": "Authorization: Bearer abcdef123456",
+    "output": "Authorization: Bearer ***"
+  },
+  {
+    "input": "password: '***' already",
+    "output": "password: '***' already"
+  },
+  {
+    "input": "cookie: [REDACTED_TOKEN]",
+    "output": "cookie: [REDACTED_TOKEN]"
+  },
+  {
+    "input": "https://user:pass@example.com/path",
+    "output": "https://***@example.com/path"
+  },
+  {
+    "input": "-----BEGIN TEST RSA PRIVATE KEY-----\nMIIabcdef\nxyz\n-----END TEST RSA PRIVATE KEY-----",
+    "output": "[REDACTED_PRIVATE_KEY]"
+  },
+  {
+    "input": "ghp_abcdefghijklmnopqrstuv1234 and AKIAIOSFODNN7EXAMPLE",
+    "output": "[REDACTED_TOKEN] and [REDACTED_TOKEN]"
+  },
+  {
+    "input": "AIzaSyA1234567890abcdefghijklmn",
+    "output": "[REDACTED_TOKEN]"
+  },
+  {
+    "input": "github_pat_11ABCDEFGHIJKLMNOPQRSTUV_xyz",
+    "output": "[REDACTED_TOKEN]"
+  },
+  {
+    "input": "xoxb-fake-1234567890-abcdef",
+    "output": "[REDACTED_TOKEN]"
+  },
+  {
+    "input": "普通文本，没有密钥：sk-短",
+    "output": "普通文本，没有密钥：sk-短"
+  },
+  {
+    "input": "api_key = \"abcdefgh\";",
+    "output": "api_key = \"***\";"
+  },
+  {
+    "input": "secret:ab",
+    "output": "secret:ab"
+  },
+  {
+    "input": "token: Bearer abcdefgh123",
+    "output": "token: Bearer ***"
+  },
+  {
+    "input": "client-secret=XYZ12345, next=1",
+    "output": "client-secret=***, next=1"
+  },
+  {
+    "input": "Bearer abc",
+    "output": "Bearer abc"
+  },
+  {
+    "input": "rk-ABCDEFGH12 pk-12345678xx",
+    "output": "sk-*** sk-***"
+  },
+  {
+    "input": "TOKEN = 'abcd5678' ok",
+    "output": "TOKEN = '***' ok"
+  },
+  {
+    "input": "访问令牌 access_token:abcd1234；结束",
+    "output": "访问令牌 access_token:***"
+  },
+  {
+    "input": "x-api-key: sk-proj-ABCDEFGH",
+    "output": "x-api-key: ***"
+  },
+  {
+    "input": "glpat-ABCDEFGHIJKLMNOPQRST",
+    "output": "[REDACTED_TOKEN]"
+  },
+  {
+    "input": "refresh_token: \"eyJhbGciOiJIUzI1NiJ9.abc\"",
+    "output": "refresh_token: \"***\""
+  },
+  {
+    "input": "http://a:b@h https://ok.example.com/x",
+    "output": "http://***@h https://ok.example.com/x"
+  },
+  {
+    "input": "mytoken=abcdefg",
+    "output": "mytoken=abcdefg"
+  },
+  {
+    "input": "Bearer\tabcdefghijkl",
+    "output": "Bearer\t***"
+  },
+  {
+    "input": "用户的邮箱 someone@example.com 和手机号 13812345678 不在写前脱敏范围",
+    "output": "用户的邮箱 someone@example.com 和手机号 13812345678 不在写前脱敏范围"
+  },
+  {
+    "input": "sk-abcdefgh",
+    "output": "sk-***"
+  },
+  {
+    "input": "sk-abcdefg",
+    "output": "sk-abcdefg"
+  },
+  {
+    "input": "\"authorization\":\"Basic dXNlcjpwYXNz\"",
+    "output": "\"authorization\":\"Basic dXNlcjpwYXNz\""
+  },
+  {
+    "input": "password=hunter2!",
+    "output": "password=***"
+  },
+  {
+    "input": "第3代 lead：交接给 s_0123456789abcdef",
+    "output": "第3代 lead：交接给 s_0123456789abcdef"
+  },
+  {
+    "input": "",
+    "output": ""
+  }
+]

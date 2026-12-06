@@ -43,6 +43,10 @@ class EngineEventsBridge : EngineEvents {
     private val _readOnly = MutableStateFlow<ReadOnlyState?>(null)
     val readOnly: StateFlow<ReadOnlyState?> = _readOnly.asStateFlow()
 
+    private val _lastDoctor = MutableStateFlow<DoctorReport?>(null)
+    /** 最近一次推过来的体检报告（`run_doctor` 跑完由引擎推送）。 */
+    val lastDoctor: StateFlow<DoctorReport?> = _lastDoctor.asStateFlow()
+
     private val _activeTurns = MutableStateFlow<Set<String>>(emptySet())
     /** 正在跑的回合；P3 的 TurnService 据此启停。状态流不会丢更新。 */
     val activeTurns: StateFlow<Set<String>> = _activeTurns.asStateFlow()
@@ -57,7 +61,10 @@ class EngineEventsBridge : EngineEvents {
         _events.tryEmit(EngineEvent.TurnFinished(turnId, outcome))
     }
 
-    override fun onDoctorReport(report: DoctorReport) = guard { _events.tryEmit(EngineEvent.Doctor(report)) }
+    override fun onDoctorReport(report: DoctorReport) = guard {
+        _lastDoctor.value = report
+        _events.tryEmit(EngineEvent.Doctor(report))
+    }
 
     override fun onHeartbeat(outcome: HeartbeatOutcome) = guard { _events.tryEmit(EngineEvent.Heartbeat(outcome)) }
 

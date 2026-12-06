@@ -23,6 +23,10 @@ log.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger.workspace = true
 
+[features]
+# SANDBOX 判据测试（DESIGN.md §7.2），由 `cargo xtask sandbox` 打开
+sandbox-tests = ["soul-core/sandbox-tests"]
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
