@@ -49,6 +49,71 @@ pub struct ReadOnlyState {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EngineStatus {
+    pub read_only: Option<ReadOnlyState>,
+    pub ledger_rows: u64,
+    pub current_lead: Option<LedgerEntryView>,
+    /// 首启向导是否已完成（P5 落地，之前恒为 false）。
+    pub onboarding_done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BootstrapReport {
+    pub created: Vec<String>,
+    pub skipped: Vec<String>,
+    pub seeded_rows: Vec<u64>,
+    pub seed_error: Option<String>,
+}
+
+// —— 账本 ——
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LedgerEntryView {
+    pub row_id: u64,
+    pub t: String,
+    pub entry_type: String,
+    pub text: String,
+    pub by: String,
+    pub actor_session: Option<String>,
+    pub ledger_ref: Option<String>,
+    pub feel: Option<String>,
+    pub by_user: bool,
+    pub audience: String,
+    pub scene: String,
+    pub imported: bool,
+    pub legacy_line: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LedgerQuery {
+    /// 从这一行之后开始（0 表示从头）。
+    pub after_row: u64,
+    /// 最多 500。
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LedgerPage {
+    pub entries: Vec<LedgerEntryView>,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+/// 界面上写一条账本。通过 UniFFI 进来的调用都算用户本人的操作（§5.1「入口即身份」），
+/// 所以 promise 的人签由引擎置位；模型写 promise 走工具注册表和审批票据（P3）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LedgerDraft {
+    pub entry_type: String,
+    pub text: String,
+    pub ledger_ref: Option<String>,
+    pub feel: Option<String>,
+    /// 写入者身份：规范 UUID（P3 起改为按会话解析出它的 actorSession）。
+    pub actor_uuid: String,
+    pub audience: Option<String>,
+    pub scene: Option<String>,
+}
+
 // —— 回合 ——
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]

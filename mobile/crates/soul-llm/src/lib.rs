@@ -45,6 +45,9 @@ pub enum LlmError {
     Random,
 }
 
+/// 这条 TLS 链的构成（`info()` 报给界面）。改了下面的后端或信任根，这里要一起改。
+pub const TLS_STACK: &str = "rustls-0.23+ring+webpki-roots";
+
 /// 只用 ring 的加密后端。
 ///
 /// rustls 0.23.48 起把 `ring::default_provider` 标为弃用，理由是 ring 不支持后量子密钥交换

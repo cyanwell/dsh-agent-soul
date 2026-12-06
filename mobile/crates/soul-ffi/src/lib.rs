@@ -6,11 +6,13 @@
 //! - 入口即身份：通过 UniFFI 进来的调用都算用户在界面上的操作；
 //! - 推送走回调，所有回调都在专门的 `soul-ui-dispatch` 线程上按 FIFO 执行（§5.2）。
 //!
-//! P0 实现的范围见 §8：`open`、`info`，以及运行期开关控制的调试接口（`debug_*`）。
+//! 已实现的范围见 §8：P0 的 `open`、`info` 和运行期开关控制的调试接口（`debug_*`）；
+//! P1 的 `status`、`bootstrap_report`、`ledger_page`、`ledger_append`、`run_doctor`、`debug_stress_ledger`。
 
 uniffi::setup_scaffolding!();
 
 pub mod callbacks;
+pub mod components;
 pub mod dispatch;
 pub mod engine;
 pub mod error;
@@ -24,7 +26,7 @@ pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
 pub use turn::TurnHandle;
 pub use types::*;
 
-/// FFI 接口版本：改接口就加 1（§5.7）。
-pub const FFI_API_VERSION: u32 = 1;
+/// FFI 接口版本：改接口就加 1（§5.7）。P0 为 1，P1 加了账本、首装报告和快检接口，为 2。
+pub const FFI_API_VERSION: u32 = 2;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

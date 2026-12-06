@@ -31,7 +31,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.agentsoul.mobile.core.CheckStatus
+import dev.agentsoul.mobile.core.DoctorReport
 import dev.agentsoul.mobile.core.EngineInfo
+import dev.agentsoul.mobile.core.ReadOnlyLevel
 import dev.agentsoul.mobile.engine.TurnUiState
 
 @Composable
@@ -40,6 +43,8 @@ fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
     val log by vm.log.collectAsStateWithLifecycle()
     val turn by vm.turn.collectAsStateWithLifecycle()
     val readOnly by vm.readOnly.collectAsStateWithLifecycle()
+    val ledger by vm.ledger.collectAsStateWithLifecycle()
+    val doctor by vm.doctor.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
 
     Scaffold { padding ->
@@ -53,12 +58,22 @@ fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Text("P0 探针：Rust → UniFFI → Kotlin/Compose", style = MaterialTheme.typography.titleLarge)
-                if (readOnly != null) {
-                    Text("引擎整体只读：${readOnly?.reason}", color = MaterialTheme.colorScheme.error)
+                Text("探针：Rust → UniFFI → Kotlin/Compose", style = MaterialTheme.typography.titleLarge)
+                readOnly?.let { ro ->
+                    val what = if (ro.level == ReadOnlyLevel.WHOLE) "引擎整体只读" else "账本只读"
+                    Text("$what（${ro.code}）：${ro.reason}", color = MaterialTheme.colorScheme.error)
                 }
             }
             item { InfoCard(info) }
+            item {
+                LedgerCard(
+                    ui = ledger,
+                    doctor = doctor,
+                    onCheck = vm::quickCheck,
+                    onAppend = { vm.appendFact(input) },
+                    onStress = vm::stress,
+                )
+            }
             item { DemoTurnCard(turn, onStart = vm::startDemo, onCancel = vm::cancelDemo) }
             item {
                 ButtonRow("同步 ping" to vm::ping, "异步 ping" to vm::pingAsync)
@@ -70,7 +85,7 @@ fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
-                    label = { Text("中文输入测试（输入法、全面屏、键盘避让）") },
+                    label = { Text("中文输入测试（「写一条 fact」会把这里的字写进账本）") },
                     modifier = Modifier.fillMaxWidth(),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { vm.echo(input) }),
@@ -97,6 +112,53 @@ private fun InfoCard(info: EngineInfo?) {
             Text("实际在用的实现（验身份）：", style = MaterialTheme.typography.labelMedium)
             info.components.forEach { c ->
                 Text("· ${c.slot} = ${c.implementation}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LedgerCard(
+    ui: LedgerUi,
+    doctor: DoctorReport?,
+    onCheck: () -> Unit,
+    onAppend: () -> Unit,
+    onStress: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("账本与快检（P1）", style = MaterialTheme.typography.titleMedium)
+            val s = ui.status
+            if (s == null) {
+                Text("账本打开中……")
+            } else {
+                val lead = s.currentLead?.let { "第 ${it.rowId} 行" } ?: "还没有"
+                Text("《墨》共 ${s.ledgerRows} 行 · 当前主导：$lead")
+            }
+            ui.bootstrap?.let { b ->
+                val seed = if (b.seededRows.isEmpty()) "已有，未重写" else "第 ${b.seededRows.joinToString("、")} 行"
+                Text(
+                    "首装：新建 ${b.created.size} 项 · 已有 ${b.skipped.size} 项 · 种子 $seed" +
+                        (b.seedError?.let { " · 种子没写成：$it" } ?: ""),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            ButtonRow("快检" to onCheck, "写一条 fact" to onAppend, "压力写 50 条" to onStress)
+            if (doctor != null) {
+                Text(
+                    "引擎推来的体检（${doctor.mode}）：${doctor.overall} · ok ${doctor.counts.ok} · warn ${doctor.counts.warn}" +
+                        " · error ${doctor.counts.error} · 未实现 ${doctor.counts.pending} · ${doctor.ms} 毫秒",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                doctor.checks.filter { it.status != CheckStatus.PENDING }.forEach { c ->
+                    Text("· ${c.label}：${c.status} ${c.detail}", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (ui.recent.isNotEmpty()) {
+                Text("最近几行（新的在上）：", style = MaterialTheme.typography.labelMedium)
+                ui.recent.forEach { e ->
+                    Text("#${e.rowId} ${e.entryType} · ${e.text.take(40)}", style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
     }

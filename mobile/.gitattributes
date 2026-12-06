@@ -5,3 +5,8 @@ android/gradlew text eol=lf
 
 # Gradle wrapper 的 jar 是二进制
 *.jar binary
+
+# 内嵌模板与测试样例必须逐字节保真：它们会被 include_str! 编进程序或作为标准答案比对，
+# 不能因为签出平台的 core.autocrlf 不同而变成 CRLF（同仓库根 tools/fixtures/** 的做法）。
+crates/soul-core/templates/** -text
+crates/soul-core/tests/fixtures/** -text
