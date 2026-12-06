@@ -57,7 +57,11 @@ export async function activate(ctx) {
   const dataDir = ctx.pluginDataDir || path.join(ctx.dataDir || process.cwd(), 'plugins', 'agent-committee', 'data');
   const pluginCfg = loadCommitteePluginConfig(dataDir);
 
-  const orchestrator = new CommitteeOrchestrator({
+  const sharedOrchestrator = typeof ctx.getService === 'function'
+    ? ctx.getService('__nativeCommitteeOrchestrator')
+    : null;
+  const ownsOrchestrator = !sharedOrchestrator;
+  const orchestrator = sharedOrchestrator || new CommitteeOrchestrator({
     dataDir,
     userLabel: pluginCfg.userLabel,
     defaultEngineerSpec: pluginCfg.defaultEngineerSpec,
@@ -72,7 +76,7 @@ export async function activate(ctx) {
     requireActorToken: true,
   });
 
-  await orchestrator.init();
+  if (!orchestrator._loaded) await orchestrator.init();
   ctx.registerService('committee', orchestrator);
 
   // ── Tier 1 书记主控工具（11 个）─────────────────────────────────
@@ -611,7 +615,7 @@ export async function activate(ctx) {
 
   ctx.onDispose(() => {
     sseHub.dispose();
-    orchestrator.dispose();
+    if (ownsOrchestrator) orchestrator.dispose();
   });
 
   ctx.log('agent-committee v0.4.1 已激活（已注册 19 个 MCP 工具与只读看板路由）');

@@ -1,10 +1,9 @@
 //! SoulRig 基于 `glow` 的工业级 Alpha-Coverage OpenGL 渲染器 (`SoulRigGlRenderer`)。
 //!
 //! 设计面向 `dsh-creative-studio` (`egui_glow`) 与 `AgentSoulNative` 双端共享：
-//! - 动态按视口伸缩的单通道 `R8` Alpha Coverage Mask FBO（同组遮罩缓存复用、支持亚像素柔边与 `invert_mask`）；
-//! - Premultiplied Alpha 纹理上传与内容哈希缓存，杜绝边缘黑边/白边；
-//! - 固定管线 `Normal / Add / Multiply` 混合 + Fragment Shader `multiply/screen` 调色
-//!   + `texelFetch` 含 viewport 原点偏移修正；
+//! - 纹理上传自动生成 Mipmap (`GL_LINEAR_MIPMAP_LINEAR`)，杜绝小窗 2K 细线稿闪烁锯齿；
+//! - 动态按视口伸缩的单通道 `R8` Alpha Coverage Mask FBO（`GL_LINEAR` + 5-tap 柔边采样与 `invert_mask` 支持）；
+//! - 固定管线 `Normal / Add / Multiply(透明底修正) / Screen` 混合 + `AmbientLightConfig` 实时环境光/缘光/底部羽化；
 //! - 可选调试叠加层（ArtMesh 线框、Warp Deformer 格网、物理摆锤点线）；
 //! - RAII `GlStateGuard` 入口保存、出口 100% 恢复全套 GL 状态，零污染 `egui_glow` 上下文。
 
@@ -14,6 +13,7 @@ use crc32fast::Hasher as Crc32;
 use glow::HasContext;
 
 use crate::eval::{EvaluatedDeformer, EvaluatedFrame, EvaluatedMesh};
+pub use crate::ir::AmbientLightConfig;
 use crate::ir::{BlendMode, Point2, SoulRigDocument};
 use crate::{Result, RigError};
 
@@ -100,6 +100,11 @@ struct MainUniforms {
     use_mask: Option<glow::UniformLocation>,
     invert_mask: Option<glow::UniformLocation>,
     viewport_origin: Option<glow::UniformLocation>,
+    ambient_multiply: Option<glow::UniformLocation>,
+    ambient_screen: Option<glow::UniformLocation>,
+    bottom_fade: Option<glow::UniformLocation>,
+    rim_color: Option<glow::UniformLocation>,
+    canvas_size: Option<glow::UniformLocation>,
 }
 
 struct MaskUniforms {
@@ -134,6 +139,7 @@ pub struct SoulRigGlRenderer {
 
     textures: HashMap<String, CachedGlTexture>,
     last_synced_doc: Option<SyncedDocFastKey>,
+    ambient_light: AmbientLightConfig,
 }
 
 const MESH_VERT_SRC: &str = r#"#version 330 core
@@ -141,8 +147,10 @@ layout (location = 0) in vec2 a_pos;
 layout (location = 1) in vec2 a_uv;
 uniform mat4 u_mvp;
 out vec2 v_uv;
+out vec2 v_canvas_pos;
 void main() {
     v_uv = a_uv;
+    v_canvas_pos = a_pos;
     gl_Position = u_mvp * vec4(a_pos, 0.0, 1.0);
 }
 "#;
@@ -161,6 +169,7 @@ void main() {
 
 const MAIN_FRAG_SRC: &str = r#"#version 330 core
 in vec2 v_uv;
+in vec2 v_canvas_pos;
 uniform sampler2D u_tex;
 uniform sampler2D u_mask_tex;
 uniform float u_opacity;
@@ -169,26 +178,51 @@ uniform vec4 u_screen_color;
 uniform int u_use_mask;
 uniform int u_invert_mask;
 uniform ivec2 u_viewport_origin;
+uniform vec3 u_ambient_multiply;
+uniform vec3 u_ambient_screen;
+uniform vec2 u_bottom_fade;
+uniform vec4 u_rim_color;
+uniform vec2 u_canvas_size;
 out vec4 frag_color;
 void main() {
     vec4 pm = texture(u_tex, v_uv);
     if (pm.a <= 0.0001) discard;
 
-    // Unpremultiply -> multiply & screen color -> re-premultiply
+    // Unpremultiply -> mesh & ambient multiply/screen -> rim -> re-premultiply
     vec3 straight = pm.rgb / pm.a;
-    straight *= u_multiply_color.rgb;
+    straight *= u_multiply_color.rgb * u_ambient_multiply;
     straight = straight + u_screen_color.rgb - straight * u_screen_color.rgb;
+    straight = straight + u_ambient_screen - straight * u_ambient_screen;
+
+    float y_norm = clamp(v_canvas_pos.y / max(u_canvas_size.y, 1.0), 0.0, 1.0);
+    if (u_rim_color.a > 0.0001) {
+        float edge_w = max(clamp(1.0 - pm.a, 0.0, 1.0), (1.0 - y_norm) * 0.25);
+        float rw = clamp(u_rim_color.a, 0.0, 1.0) * edge_w;
+        straight = clamp(straight + u_rim_color.rgb * rw * (vec3(1.0) - straight), 0.0, 1.0);
+    }
+
     float alpha = pm.a * u_multiply_color.a * u_opacity;
 
     if (u_use_mask != 0) {
-        ivec2 mask_coord = ivec2(floor(gl_FragCoord.xy)) - u_viewport_origin;
-        ivec2 mask_dim = textureSize(u_mask_tex, 0);
-        mask_coord = clamp(mask_coord, ivec2(0), max(mask_dim - ivec2(1), ivec2(0)));
-        float cov = texelFetch(u_mask_tex, mask_coord, 0).r;
+        vec2 mask_dim = vec2(max(textureSize(u_mask_tex, 0), ivec2(1)));
+        vec2 uv = (gl_FragCoord.xy - vec2(u_viewport_origin)) / mask_dim;
+        vec2 half_texel = vec2(0.5) / mask_dim;
+        // 5-tap 线性柔和 Alpha Coverage 采样，彻底消除硬锯齿
+        float c0 = texture(u_mask_tex, clamp(uv, half_texel, vec2(1.0) - half_texel)).r;
+        float c1 = texture(u_mask_tex, clamp(uv + vec2(half_texel.x, 0.0), half_texel, vec2(1.0) - half_texel)).r;
+        float c2 = texture(u_mask_tex, clamp(uv - vec2(half_texel.x, 0.0), half_texel, vec2(1.0) - half_texel)).r;
+        float c3 = texture(u_mask_tex, clamp(uv + vec2(0.0, half_texel.y), half_texel, vec2(1.0) - half_texel)).r;
+        float c4 = texture(u_mask_tex, clamp(uv - vec2(0.0, half_texel.y), half_texel, vec2(1.0) - half_texel)).r;
+        float cov = c0 * 0.5 + (c1 + c2 + c3 + c4) * 0.125;
         if (u_invert_mask != 0) {
             cov = 1.0 - cov;
         }
         alpha *= cov;
+    }
+
+    if (u_bottom_fade.y > u_bottom_fade.x + 0.0001) {
+        float fade = 1.0 - smoothstep(u_bottom_fade.x, u_bottom_fade.y, y_norm);
+        alpha *= fade;
     }
 
     if (alpha <= 0.0001) discard;
@@ -465,6 +499,11 @@ impl SoulRigGlRenderer {
                 use_mask: gl.get_uniform_location(main_program, "u_use_mask"),
                 invert_mask: gl.get_uniform_location(main_program, "u_invert_mask"),
                 viewport_origin: gl.get_uniform_location(main_program, "u_viewport_origin"),
+                ambient_multiply: gl.get_uniform_location(main_program, "u_ambient_multiply"),
+                ambient_screen: gl.get_uniform_location(main_program, "u_ambient_screen"),
+                bottom_fade: gl.get_uniform_location(main_program, "u_bottom_fade"),
+                rim_color: gl.get_uniform_location(main_program, "u_rim_color"),
+                canvas_size: gl.get_uniform_location(main_program, "u_canvas_size"),
             };
             let mask_uniforms = MaskUniforms {
                 mvp: gl.get_uniform_location(mask_program, "u_mvp"),
@@ -552,8 +591,19 @@ impl SoulRigGlRenderer {
                 mask_size: (0, 0),
                 textures: HashMap::new(),
                 last_synced_doc: None,
+                ambient_light: AmbientLightConfig::default(),
             })
         }
+    }
+
+    /// 设置实时环境光融合与底部羽化配置。
+    pub fn set_ambient_light(&mut self, config: AmbientLightConfig) {
+        self.ambient_light = config;
+    }
+
+    /// 读取当前实时环境光配置。
+    pub fn ambient_light(&self) -> AmbientLightConfig {
+        self.ambient_light
     }
 
     /// 同步文档中的纹理至 GPU Premultiplied RGBA8 纹理缓存，自动清理已移除或置空纹理。
@@ -627,7 +677,11 @@ impl SoulRigGlRenderer {
                 };
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(handle));
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::LINEAR_MIPMAP_LINEAR as i32,
+                );
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
                 gl.tex_parameter_i32(
                     glow::TEXTURE_2D,
@@ -650,6 +704,7 @@ impl SoulRigGlRenderer {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(Some(&pm)),
                 );
+                gl.generate_mipmap(glow::TEXTURE_2D);
                 self.textures.insert(
                     t.id.clone(),
                     CachedGlTexture {
@@ -689,8 +744,8 @@ impl SoulRigGlRenderer {
         unsafe {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.mask_tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,
@@ -743,6 +798,23 @@ impl SoulRigGlRenderer {
         pan_px: Point2,
         zoom: f32,
         debug: DebugOverlayOptions,
+    ) -> Result<()> {
+        let ambient = self.ambient_light;
+        self.render_with_ambient(gl, doc, evaluated, viewport, pan_px, zoom, debug, ambient)
+    }
+
+    /// 渲染当前已求值帧并显式指定 `AmbientLightConfig`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_ambient(
+        &mut self,
+        gl: &glow::Context,
+        doc: &SoulRigDocument,
+        evaluated: &EvaluatedFrame,
+        viewport: GlViewport,
+        pan_px: Point2,
+        zoom: f32,
+        debug: DebugOverlayOptions,
+        ambient: AmbientLightConfig,
     ) -> Result<()> {
         if viewport.width <= 0 || viewport.height <= 0 {
             return Ok(());
@@ -871,9 +943,20 @@ impl SoulRigGlRenderer {
                         );
                     }
                     BlendMode::Multiply => {
+                        // 透明底修正版 Premultiplied Multiply：
+                        // RGB = src_pm * dst_pm + dst_pm * (1 - src_a)，Alpha 保持目标 Alpha，杜绝透明底黑斑
                         gl.blend_func_separate(
                             glow::DST_COLOR,
                             glow::ONE_MINUS_SRC_ALPHA,
+                            glow::ZERO,
+                            glow::ONE,
+                        );
+                    }
+                    BlendMode::Screen => {
+                        // 精确 Premultiplied Screen：RGB = src_pm + dst_pm * (1 - src_pm) = src + dst - src*dst
+                        gl.blend_func_separate(
+                            glow::ONE,
+                            glow::ONE_MINUS_SRC_COLOR,
                             glow::ONE,
                             glow::ONE_MINUS_SRC_ALPHA,
                         );
@@ -908,6 +991,28 @@ impl SoulRigGlRenderer {
                     self.main_uniforms.viewport_origin.as_ref(),
                     viewport.x,
                     viewport.y,
+                );
+                gl.uniform_3_f32_slice(
+                    self.main_uniforms.ambient_multiply.as_ref(),
+                    &ambient.multiply,
+                );
+                gl.uniform_3_f32_slice(
+                    self.main_uniforms.ambient_screen.as_ref(),
+                    &ambient.screen,
+                );
+                gl.uniform_2_f32(
+                    self.main_uniforms.bottom_fade.as_ref(),
+                    ambient.bottom_fade_start,
+                    ambient.bottom_fade_end,
+                );
+                gl.uniform_4_f32_slice(
+                    self.main_uniforms.rim_color.as_ref(),
+                    &ambient.rim_color,
+                );
+                gl.uniform_2_f32(
+                    self.main_uniforms.canvas_size.as_ref(),
+                    doc.canvas.width.max(1) as f32,
+                    doc.canvas.height.max(1) as f32,
                 );
 
                 gl.bind_vertex_array(Some(self.mesh_vao));

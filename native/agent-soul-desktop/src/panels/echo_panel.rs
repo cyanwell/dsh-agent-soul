@@ -6,7 +6,7 @@ use super::{
     render_chip_badge, render_empty_glass_notice, render_icon_disc, render_inline_icon,
     render_panel_header, render_section_title, render_segmented_glass_bar_wrapped,
     render_semantic_accent_card, themed_glass_card, truncate_chars, EchoSubTab, PanelsState,
-    StarMapState, LEDGER_TYPES,
+    StarMapState, ledger_types,
 };
 use crate::api::{ApiHub, EchoSurface, SearchMode};
 use crate::models::{
@@ -194,8 +194,8 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 let accent = match mode {
                     SearchMode::EchoFts => tp.accent_secondary,
                     SearchMode::EchoGraph => tp.accent_primary,
-                    SearchMode::SessionFrames => palette::AURORA_TEAL,
-                    SearchMode::RustKernel => palette::NEON_CYAN,
+                    SearchMode::SessionFrames => crate::theme::active_palette().accent_highlight,
+                    SearchMode::RustKernel => crate::theme::active_palette().semantic_ok,
                 };
                 if filter_chip(
                     ui,
@@ -268,10 +268,10 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         // 3. Surface 筛选（仅 EchoFts）+ 实时耗时/元数据遥测行
         ui.horizontal_wrapped(|ui| {
             if state.search_mode == SearchMode::EchoFts {
-                ui.label(RichText::new("检索面:").size(11.5).color(tp.text_muted));
+                ui.label(RichText::new("检索面:").size(11.0).color(tp.text_muted));
                 for sf in EchoSurface::ALL {
                     let act = state.echo_surface == sf;
-                    if filter_chip(ui, sf.label_zh(), None, act, palette::AURORA_TEAL, elapsed)
+                    if filter_chip(ui, sf.label_zh(), None, act, crate::theme::active_palette().accent_highlight, elapsed)
                         .clicked()
                     {
                         state.echo_surface = sf;
@@ -289,13 +289,13 @@ fn render_echo_search_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
 
     if let Some(err) = &state.search_error {
         ui.add_space(8.0);
-        themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                 ui.label(
                     RichText::new(format!("检索失败: {err}"))
-                        .size(12.0)
-                        .color(palette::SOFT_RED),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             });
         });
@@ -362,7 +362,7 @@ fn render_echo_search_meta_badges(ui: &mut Ui, state: &PanelsState) {
         SearchMode::EchoFts => {
             if let Some(res) = &state.echo_search_result {
                 let eng = res.engine.as_deref().unwrap_or("echo-fts");
-                render_chip_badge(ui, &format!("引擎 {eng}"), palette::NEON_CYAN);
+                render_chip_badge(ui, &format!("引擎 {eng}"), crate::theme::active_palette().semantic_ok);
                 if let Some(ms) = res.ms {
                     render_chip_badge(ui, &format!("服务端 {ms}ms"), tp.accent_secondary);
                 }
@@ -370,7 +370,7 @@ fn render_echo_search_meta_badges(ui: &mut Ui, state: &PanelsState) {
                     render_chip_badge(ui, &format!("端到端 {cm}ms"), tp.accent_primary);
                 }
                 if res.worker_offloaded == Some(true) {
-                    render_chip_badge(ui, "Worker 卸载", palette::AURORA_TEAL);
+                    render_chip_badge(ui, "Worker 卸载", crate::theme::active_palette().accent_highlight);
                 }
                 if let Some(sp) = res.scan_path.as_deref() {
                     render_chip_badge(ui, sp, tp.text_secondary);
@@ -394,16 +394,16 @@ fn render_echo_search_meta_badges(ui: &mut Ui, state: &PanelsState) {
                     ui,
                     &graph_lbl,
                     if res.graph_ready {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
-                        palette::AMBER
+                        crate::theme::active_palette().semantic_warn
                     },
                 );
                 if let Some(ms) = res.ms {
                     render_chip_badge(ui, &format!("图检索 {ms}ms"), tp.accent_secondary);
                 }
                 if let Some(active) = res.hmm_active_nodes.filter(|&n| n > 0) {
-                    render_chip_badge(ui, &format!("叠加 HMM {active} 节点"), palette::ROSE_GOLD);
+                    render_chip_badge(ui, &format!("叠加 HMM {active} 节点"), crate::theme::active_palette().seal_red);
                 }
                 render_chip_badge(
                     ui,
@@ -415,7 +415,7 @@ fn render_echo_search_meta_badges(ui: &mut Ui, state: &PanelsState) {
         SearchMode::SessionFrames | SearchMode::RustKernel => {
             if let Some(res) = &state.search_result {
                 let eng = res.engine.as_deref().unwrap_or("legacy");
-                render_chip_badge(ui, &format!("引擎 {eng}"), palette::NEON_CYAN);
+                render_chip_badge(ui, &format!("引擎 {eng}"), crate::theme::active_palette().semantic_ok);
                 if let Some(ms) = res.took_ms {
                     render_chip_badge(ui, &format!("耗时 {ms}ms"), tp.accent_secondary);
                 }
@@ -442,29 +442,29 @@ fn render_search_results_list(
             SearchMode::EchoFts => {
                 if let Some(res) = &state.echo_search_result {
                     if !res.ok {
-                        themed_glass_card(ui, Some(palette::AMBER), |ui| {
+                        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
                             ui.horizontal(|ui| {
                                 render_inline_icon(
                                     ui,
                                     IconKind::Warn,
                                     14.0,
-                                    palette::AMBER,
+                                    crate::theme::active_palette().semantic_warn,
                                     elapsed,
                                 );
                                 ui.label(
-                                    RichText::new(
+                                    crate::ui_kit::bold_text(
                                         res.error
                                             .as_deref()
                                             .unwrap_or("ECHO 真索引返回降级状态"),
-                                    )
-                                    .strong()
-                                    .color(palette::AMBER),
+                                        14.0,
+                                        crate::theme::active_palette().semantic_warn,
+                                    ),
                                 );
                             });
                             if let Some(hint) = res.hint.as_deref() {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(hint).size(11.5).color(tp.text_secondary),
+                                    RichText::new(hint).size(11.0).color(tp.text_secondary),
                                 );
                             }
                         });
@@ -491,7 +491,7 @@ fn render_search_results_list(
                         let is_opened = state.open_ptr.as_deref().is_some()
                             && state.open_ptr.as_deref() == item.ptr.as_deref();
                         let bar_col = if is_opened {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
                             badge_col
                         };
@@ -500,14 +500,14 @@ fn render_search_results_list(
                                 render_chip_badge(ui, &format!("#{}", idx + 1), tp.text_secondary);
                                 render_chip_badge(ui, surface, badge_col);
                                 if let Some(role) = item.role.as_deref() {
-                                    render_chip_badge(ui, role, palette::AURORA_TEAL);
+                                    render_chip_badge(ui, role, crate::theme::active_palette().accent_highlight);
                                 }
                                 if let Some(ptr) = item.ptr.as_deref() {
                                     ui.label(
                                         RichText::new(ptr)
                                             .monospace()
-                                            .size(11.5)
-                                            .color(palette::NEON_CYAN),
+                                            .size(11.0)
+                                            .color(crate::theme::active_palette().semantic_ok),
                                     );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -541,7 +541,7 @@ fn render_search_results_list(
                                         t,
                                         item.session.as_deref().unwrap_or("—")
                                     ))
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                                 );
                             }
@@ -564,13 +564,13 @@ fn render_search_results_list(
             SearchMode::EchoGraph => {
                 if let Some(res) = &state.echo_graph_result {
                     if !res.ok {
-                        themed_glass_card(ui, Some(palette::AMBER), |ui| {
+                        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
                             ui.horizontal(|ui| {
                                 render_inline_icon(
                                     ui,
                                     IconKind::Warn,
                                     14.0,
-                                    palette::AMBER,
+                                    crate::theme::active_palette().semantic_warn,
                                     elapsed,
                                 );
                                 ui.label(
@@ -579,7 +579,7 @@ fn render_search_results_list(
                                             .as_deref()
                                             .unwrap_or("ECHO 图记忆库暂未就绪"),
                                     )
-                                    .color(palette::AMBER),
+                                    .color(crate::theme::active_palette().semantic_warn),
                                 );
                             });
                         });
@@ -600,9 +600,9 @@ fn render_search_results_list(
                         let is_opened = state.open_ptr.as_deref().is_some()
                             && state.open_ptr.as_deref() == item.ptr.as_deref();
                         let bar_col = if is_opened {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else if item.ephemeral_weight.is_some_and(|w| w > 0.0) {
-                            palette::ROSE_GOLD
+                            crate::theme::active_palette().seal_red
                         } else if item.from_seed == Some(true) {
                             tp.accent_secondary
                         } else {
@@ -617,7 +617,7 @@ fn render_search_results_list(
                                     render_chip_badge(
                                         ui,
                                         &format!("HMM +{ew:.2}"),
-                                        palette::ROSE_GOLD,
+                                        crate::theme::active_palette().seal_red,
                                     );
                                 }
                                 if let Some(ptr) = item.ptr.as_deref() {
@@ -625,7 +625,7 @@ fn render_search_results_list(
                                         RichText::new(ptr)
                                             .monospace()
                                             .size(11.0)
-                                            .color(palette::NEON_CYAN),
+                                            .color(crate::theme::active_palette().semantic_ok),
                                     );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -647,7 +647,7 @@ fn render_search_results_list(
                                         render_chip_badge(
                                             ui,
                                             &format!("图分 {score:.3}"),
-                                            palette::AURORA_TEAL,
+                                            crate::theme::active_palette().accent_highlight,
                                         );
                                     }
                                 });
@@ -663,7 +663,7 @@ fn render_search_results_list(
                                 item.edge_kind.as_deref().unwrap_or("—"),
                                 item.calls.unwrap_or(0)
                             );
-                            ui.label(RichText::new(meta_line).size(10.5).color(tp.text_muted));
+                            ui.label(RichText::new(meta_line).size(11.0).color(tp.text_muted));
                             ui.add_space(4.0);
                             let raw = item
                                 .snippet
@@ -690,7 +690,7 @@ fn render_search_results_list(
                             ui,
                             IconKind::SearchEcho,
                             "当前引擎未命中会话帧，建议切换「ECHO 词/摘要真索引」。",
-                            palette::AURORA_TEAL,
+                            crate::theme::active_palette().accent_highlight,
                             elapsed,
                         );
                         return;
@@ -698,15 +698,15 @@ fn render_search_results_list(
                     let q = res.query.as_deref().unwrap_or(state.search_query.trim());
                     for (idx, hit) in res.hits.iter().enumerate() {
                         let (tag, bar_col) = if state.search_mode == SearchMode::RustKernel {
-                            ("rust-2gram", palette::NEON_CYAN)
+                            ("rust-2gram", crate::theme::active_palette().semantic_ok)
                         } else {
-                            ("frame", palette::AURORA_TEAL)
+                            ("frame", crate::theme::active_palette().accent_highlight)
                         };
                         let is_opened = state.open_ptr.as_deref().is_some()
                             && state.open_ptr.as_deref() == hit.ptr.as_deref();
                         render_semantic_accent_card(
                             ui,
-                            if is_opened { palette::NEON_CYAN } else { bar_col },
+                            if is_opened { crate::theme::active_palette().semantic_ok } else { bar_col },
                             is_opened,
                             |ui| {
                                 ui.horizontal(|ui| {
@@ -721,7 +721,7 @@ fn render_search_results_list(
                                             RichText::new(format!("会话 {sid}"))
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(palette::NEON_CYAN),
+                                                .color(crate::theme::active_palette().semantic_ok),
                                         );
                                     }
                                     if let Some(ptr) = &hit.ptr {
@@ -761,7 +761,7 @@ fn render_search_results_list(
                         ui,
                         IconKind::SearchEcho,
                         "可输入关键词直连会话帧库 (/api/search) 或 Rust 2-gram 内核高速检索。",
-                        palette::AURORA_TEAL,
+                        crate::theme::active_palette().accent_highlight,
                         elapsed,
                     );
                 }
@@ -777,14 +777,11 @@ pub(super) fn render_echo_open_drawer(
     close_clicked: &mut bool,
 ) {
     let tp = active_palette();
-    themed_glass_card(ui, Some(palette::NEON_CYAN), |ui| {
+    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_ok), |ui| {
         ui.horizontal(|ui| {
-            render_inline_icon(ui, IconKind::Layers, 15.0, palette::NEON_CYAN, elapsed);
+            render_inline_icon(ui, IconKind::Layers, 15.0, crate::theme::active_palette().semantic_ok, elapsed);
             ui.label(
-                RichText::new("一手原文与上下文")
-                    .size(14.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("一手原文与上下文", 14.0, tp.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
@@ -807,7 +804,7 @@ pub(super) fn render_echo_open_drawer(
             ui.label(
                 RichText::new(ptr)
                     .monospace()
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.accent_secondary),
             );
         }
@@ -818,7 +815,7 @@ pub(super) fn render_echo_open_drawer(
             return;
         }
         if let Some(err) = state.open_error.as_deref() {
-            ui.label(RichText::new(err).size(12.0).color(palette::SOFT_RED));
+            ui.label(RichText::new(err).size(12.5).color(crate::theme::active_palette().semantic_err));
             return;
         }
         let Some(open) = &state.open_result else {
@@ -827,8 +824,8 @@ pub(super) fn render_echo_open_drawer(
         if !open.ok {
             ui.label(
                 RichText::new(open.error.as_deref().unwrap_or("门牌回取未命中"))
-                    .size(12.0)
-                    .color(palette::AMBER),
+                    .size(12.5)
+                    .color(crate::theme::active_palette().semantic_warn),
             );
             return;
         }
@@ -840,10 +837,7 @@ pub(super) fn render_echo_open_drawer(
                 if let Some(ctx) = &open.context {
                     if !ctx.before.is_empty() {
                         ui.label(
-                            RichText::new("前文邻居脉络")
-                                .size(11.0)
-                                .strong()
-                                .color(tp.text_muted),
+                            crate::ui_kit::bold_text("前文邻居脉络", 11.0, tp.text_muted),
                         );
                         ui.add_space(4.0);
                         for n in &ctx.before {
@@ -854,10 +848,10 @@ pub(super) fn render_echo_open_drawer(
                 }
 
                 Frame::NONE
-                    .fill(palette::mix_color(tp.bg_input, palette::NEON_CYAN, 0.08, 228))
+                    .fill(palette::mix_color(tp.bg_input, crate::theme::active_palette().semantic_ok, 0.08, 228))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        palette::with_alpha(palette::NEON_CYAN, 130),
+                        palette::with_alpha(crate::theme::active_palette().semantic_ok, 130),
                     ))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(12))
@@ -866,21 +860,21 @@ pub(super) fn render_echo_open_drawer(
                             render_chip_badge(
                                 ui,
                                 open.kind.as_deref().unwrap_or("word"),
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                             );
                             if let Some(w) = &open.word {
                                 if let Some(role) = w.role.as_deref() {
                                     render_chip_badge(ui, role, tp.accent_secondary);
                                 }
                                 if let Some(t) = w.t.as_deref() {
-                                    ui.label(RichText::new(t).size(10.5).color(tp.text_muted));
+                                    ui.label(RichText::new(t).size(11.0).color(tp.text_muted));
                                 }
                             } else if let Some(s) = &open.summary {
                                 if let Some(cid) = s.cmp_id.as_deref() {
                                     render_chip_badge(ui, cid, tp.accent_primary);
                                 }
                                 if let Some(t) = s.t.as_deref() {
-                                    ui.label(RichText::new(t).size(10.5).color(tp.text_muted));
+                                    ui.label(RichText::new(t).size(11.0).color(tp.text_muted));
                                 }
                             }
                         });
@@ -891,17 +885,14 @@ pub(super) fn render_echo_open_drawer(
                             .map(|w| w.text.as_str())
                             .or_else(|| open.summary.as_ref().map(|s| s.summary.as_str()))
                             .unwrap_or("(无正文内容)");
-                        ui.label(RichText::new(body).size(13.0).color(tp.text_primary));
+                        ui.label(RichText::new(body).size(12.5).color(tp.text_primary));
                     });
 
                 if let Some(ctx) = &open.context {
                     if !ctx.after.is_empty() {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("后文邻居脉络")
-                                .size(11.0)
-                                .strong()
-                                .color(tp.text_muted),
+                            crate::ui_kit::bold_text("后文邻居脉络", 11.0, tp.text_muted),
                         );
                         ui.add_space(4.0);
                         for n in &ctx.after {
@@ -935,7 +926,7 @@ fn render_neighbor_row(
                     ui.label(
                         RichText::new(format!("#{seq}"))
                             .monospace()
-                            .size(10.5)
+                            .size(11.0)
                             .color(tp.text_muted),
                     );
                 }
@@ -957,7 +948,7 @@ fn render_neighbor_row(
                 }
             });
             if let Some(snip) = item.snippet.as_deref() {
-                ui.label(RichText::new(snip).size(11.5).color(col));
+                ui.label(RichText::new(snip).size(11.0).color(col));
             }
         });
     ui.add_space(4.0);
@@ -1003,10 +994,10 @@ pub(crate) fn classify_star_node(node: &GraphTopologyNode) -> StarNodeClass {
 fn star_class_color(class: StarNodeClass) -> Color32 {
     let tp = active_palette();
     match class {
-        StarNodeClass::MoAnchor => palette::AMBER,
+        StarNodeClass::MoAnchor => crate::theme::active_palette().semantic_warn,
         StarNodeClass::Dsh => Color32::from_rgb(0x3B, 0x82, 0xF6),
-        StarNodeClass::Antigravity => palette::VIOLET,
-        StarNodeClass::NativeOther => palette::mix_color(palette::AURORA_TEAL, tp.accent_secondary, 0.35, 255),
+        StarNodeClass::Antigravity => crate::theme::active_palette().accent_secondary,
+        StarNodeClass::NativeOther => palette::mix_color(crate::theme::active_palette().accent_highlight, tp.accent_secondary, 0.35, 255),
     }
 }
 
@@ -1300,7 +1291,7 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                     } else {
                         "实网织边"
                     },
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     !state.graph_enrich_busy,
                     elapsed,
                 )
@@ -1380,13 +1371,13 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 render_chip_badge(
                     ui,
                     &format!("跨平台桥边 {}", st.cross_platform_edges),
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                 );
                 if st.active_pulse_nodes > 0 {
                     render_chip_badge(
                         ui,
                         &format!("HMM 脉搏 {}", st.active_pulse_nodes),
-                        palette::ROSE_GOLD,
+                        crate::theme::active_palette().seal_red,
                     );
                 }
                 if let Some(ms) = topo.ms {
@@ -1440,7 +1431,7 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 ui,
                 &mut state.star_map.auto_rotate,
                 "自动自转",
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
             );
             toggle_pill_switch(
                 ui,
@@ -1462,10 +1453,10 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
             }
 
             ui.add_space(6.0);
-            render_chip_badge(ui, "鎏金星芒: 墨锚点", palette::AMBER);
+            render_chip_badge(ui, "鎏金星芒: 墨锚点", crate::theme::active_palette().semantic_warn);
             render_chip_badge(ui, "钴蓝: DSH", Color32::from_rgb(0x3B, 0x82, 0xF6));
-            render_chip_badge(ui, "紫罗兰: Antigravity", palette::VIOLET);
-            render_chip_badge(ui, "海沫青: Native", palette::AURORA_TEAL);
+            render_chip_badge(ui, "紫罗兰: Antigravity", crate::theme::active_palette().accent_secondary);
+            render_chip_badge(ui, "海沫青: Native", crate::theme::active_palette().accent_highlight);
         });
 
         // 织网回执条（诚实展示 dry_run / 只读拒写 / 错误原因，绝不静默吞错）
@@ -1473,11 +1464,11 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
             ui.add_space(7.0);
             let is_err = !enr.ok || enr.readonly;
             let col = if !enr.ok {
-                palette::SOFT_RED
+                crate::theme::active_palette().semantic_err
             } else if enr.readonly {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             } else if enr.written {
-                palette::NEON_CYAN
+                crate::theme::active_palette().semantic_ok
             } else {
                 tp.accent_secondary
             };
@@ -1528,7 +1519,7 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                         {
                             ui.label(
                                 RichText::new(msg)
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(if is_err { col } else { tp.text_secondary }),
                             );
                         }
@@ -1543,20 +1534,20 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         {
             ui.add_space(6.0);
             Frame::NONE
-                .fill(palette::mix_color(tp.bg_input, palette::SOFT_RED, 0.12, 224))
+                .fill(palette::mix_color(tp.bg_input, crate::theme::active_palette().semantic_err, 0.12, 224))
                 .stroke(Stroke::new(
                     1.0_f32,
-                    palette::with_alpha(palette::SOFT_RED, 155),
+                    palette::with_alpha(crate::theme::active_palette().semantic_err, 155),
                 ))
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(11, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                        render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                         ui.label(
                             RichText::new(format!("星图/织网接口异常: {err}"))
-                                .size(11.5)
-                                .color(palette::SOFT_RED),
+                                .size(11.0)
+                                .color(crate::theme::active_palette().semantic_err),
                         );
                     });
                 });
@@ -1623,8 +1614,8 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
 fn edge_kind_color(kind: &str) -> Color32 {
     let tp = active_palette();
     match kind.to_ascii_lowercase().as_str() {
-        "semantic_bridge" => palette::NEON_CYAN,
-        "mo_anchor" => palette::AMBER,
+        "semantic_bridge" => crate::theme::active_palette().semantic_ok,
+        "mo_anchor" => crate::theme::active_palette().semantic_warn,
         "co_entity" => tp.accent_secondary,
         "cooccur" => tp.accent_primary,
         _ => tp.text_secondary,
@@ -1747,8 +1738,8 @@ fn render_starmap_3d_canvas(
             rect.center(),
             Align2::CENTER_CENTER,
             msg,
-            FontId::proportional(13.5),
-            palette::AMBER,
+            FontId::proportional(14.0),
+            crate::theme::active_palette().semantic_warn,
         );
         let focused = ui.ctx().input(|i| i.focused);
         let delay = if !focused {
@@ -1853,9 +1844,9 @@ fn render_starmap_3d_canvas(
             let arc_pts = quad_bezier_points(pa.screen, ctrl, pb.screen, 18);
 
             let bridge_col = if kind_l == "semantic_bridge" {
-                palette::mix_color(palette::NEON_CYAN, tp.accent_primary, 0.32, 255)
+                palette::mix_color(crate::theme::active_palette().semantic_ok, tp.accent_primary, 0.32, 255)
             } else if kind_l == "mo_anchor" {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             } else {
                 tp.accent_secondary
             };
@@ -1886,7 +1877,7 @@ fn render_starmap_3d_canvas(
                 [pa.screen, pb.screen],
                 Stroke::new(
                     if touches_hover { 1.6_f32 } else { 1.0_f32 },
-                    palette::with_alpha(palette::AMBER, a),
+                    palette::with_alpha(crate::theme::active_palette().semantic_warn, a),
                 ),
             );
         } else if kind_l == "co_entity" {
@@ -1938,7 +1929,7 @@ fn render_starmap_3d_canvas(
                     p.circle_stroke(
                         st.screen,
                         wr,
-                        Stroke::new(1.3_f32, palette::with_alpha(palette::ROSE_GOLD, wa)),
+                        Stroke::new(1.3_f32, palette::with_alpha(crate::theme::active_palette().seal_red, wa)),
                     );
                 }
             }
@@ -1952,11 +1943,11 @@ fn render_starmap_3d_canvas(
                     &p,
                     st.screen,
                     r * 3.1,
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     (78.0 * depth_alpha) as u8,
                 );
                 let ray = r * 2.35;
-                let ray_col = palette::with_alpha(palette::AMBER, (195.0 * depth_alpha) as u8);
+                let ray_col = palette::with_alpha(crate::theme::active_palette().semantic_warn, (195.0 * depth_alpha) as u8);
                 p.line_segment(
                     [st.screen + vec2(-ray, 0.0), st.screen + vec2(ray, 0.0)],
                     Stroke::new(1.35_f32, ray_col),
@@ -1966,7 +1957,7 @@ fn render_starmap_3d_canvas(
                     Stroke::new(1.35_f32, ray_col),
                 );
                 let diag = ray * 0.52;
-                let diag_col = palette::with_alpha(palette::STARLIGHT, (125.0 * depth_alpha) as u8);
+                let diag_col = palette::with_alpha(crate::theme::active_palette().specular_rim, (125.0 * depth_alpha) as u8);
                 p.line_segment(
                     [st.screen + vec2(-diag, -diag), st.screen + vec2(diag, diag)],
                     Stroke::new(0.85_f32, diag_col),
@@ -1978,12 +1969,12 @@ fn render_starmap_3d_canvas(
                 p.circle_filled(
                     st.screen,
                     r,
-                    palette::with_alpha(palette::AMBER, (245.0 * depth_alpha) as u8),
+                    palette::with_alpha(crate::theme::active_palette().semantic_warn, (245.0 * depth_alpha) as u8),
                 );
                 p.circle_filled(
                     st.screen,
                     (r * 0.48).max(1.8),
-                    palette::with_alpha(palette::STARLIGHT, (250.0 * depth_alpha) as u8),
+                    palette::with_alpha(crate::theme::active_palette().specular_rim, (250.0 * depth_alpha) as u8),
                 );
             }
             _ => {
@@ -2000,7 +1991,7 @@ fn render_starmap_3d_canvas(
                 p.circle_filled(
                     st.screen + vec2(-r * 0.22, -r * 0.22),
                     (r * 0.36).max(1.0),
-                    palette::with_alpha(palette::STARLIGHT, (215.0 * depth_alpha) as u8),
+                    palette::with_alpha(crate::theme::active_palette().specular_rim, (215.0 * depth_alpha) as u8),
                 );
             }
         }
@@ -2009,7 +2000,7 @@ fn render_starmap_3d_canvas(
             p.circle_stroke(
                 st.screen,
                 r + 4.0,
-                Stroke::new(1.4_f32, palette::with_alpha(palette::STARLIGHT, 215)),
+                Stroke::new(1.4_f32, palette::with_alpha(crate::theme::active_palette().specular_rim, 215)),
             );
         }
 
@@ -2052,7 +2043,7 @@ fn render_starmap_3d_canvas(
             "左键拖拽 360° 轨道旋转 · 滚轮缩放 ({:.0}%) · 点击星点直达一手原文",
             state.star_map.zoom * 100.0
         ),
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         palette::with_alpha(tp.text_muted, 210),
     );
 
@@ -2119,7 +2110,7 @@ fn paint_celestial_sphere_rings(
     }
     painter.add(Shape::line(
         ecl_pts,
-        Stroke::new(0.75_f32, palette::with_alpha(palette::AMBER, 24)),
+        Stroke::new(0.75_f32, palette::with_alpha(crate::theme::active_palette().semantic_warn, 24)),
     ));
 }
 
@@ -2187,36 +2178,36 @@ fn paint_starmap_hover_tooltip(
         pos2(left_x, tip_rect.top() + 10.0),
         Align2::LEFT_TOP,
         title,
-        FontId::proportional(12.2),
+        FontId::proportional(12.5),
         tp.text_primary,
     );
     painter.text(
         pos2(left_x, tip_rect.top() + 30.0),
         Align2::LEFT_TOP,
         line_meta,
-        FontId::proportional(10.8),
+        FontId::proportional(11.0),
         accent,
     );
     painter.text(
         pos2(left_x, tip_rect.top() + 48.0),
         Align2::LEFT_TOP,
         line_stats,
-        FontId::proportional(10.8),
+        FontId::proportional(11.0),
         tp.text_secondary,
     );
     painter.text(
         pos2(left_x, tip_rect.top() + 66.0),
         Align2::LEFT_TOP,
         line_ptr,
-        FontId::monospace(10.4),
-        palette::NEON_CYAN,
+        FontId::monospace(11.0),
+        crate::theme::active_palette().semantic_ok,
     );
     if !node.ptr.trim().is_empty() {
         painter.text(
             pos2(left_x, tip_rect.top() + 86.0),
             Align2::LEFT_TOP,
             "点击该星点立即展开一手原文抽屉",
-            FontId::proportional(10.2),
+            FontId::proportional(11.0),
             tp.text_muted,
         );
     }
@@ -2245,22 +2236,22 @@ fn render_echo_ledger_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         .map(|s| s.readonly)
         .unwrap_or(state.ledger_readonly);
 
-    themed_glass_card(ui, Some(palette::AURORA_TEAL), |ui| {
+    themed_glass_card(ui, Some(crate::theme::active_palette().accent_highlight), |ui| {
         ui.horizontal_wrapped(|ui| {
-            render_icon_disc(ui, IconKind::InkLedger, palette::AURORA_TEAL, 30.0, elapsed);
+            render_icon_disc(ui, IconKind::InkLedger, crate::theme::active_palette().accent_highlight, 30.0, elapsed);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
-                    render_chip_badge(ui, "SQLite · mo_ledger 权威真源", palette::AURORA_TEAL);
+                    render_chip_badge(ui, "SQLite · mo_ledger 权威真源", crate::theme::active_palette().accent_highlight);
                     render_chip_badge(ui, &format!("{total_count} 条"), tp.text_primary);
-                    render_chip_badge(ui, &format!("本机实时 {live_count}"), palette::NEON_CYAN);
+                    render_chip_badge(ui, &format!("本机实时 {live_count}"), crate::theme::active_palette().semantic_ok);
                     render_chip_badge(
                         ui,
                         &format!("历史导入 {imported_count}"),
                         tp.accent_secondary,
                     );
                     if readonly {
-                        render_chip_badge(ui, "只读守护", palette::AMBER);
+                        render_chip_badge(ui, "只读守护", crate::theme::active_palette().semantic_warn);
                     }
                 });
                 let span_txt = match state.ledger_stats.as_ref() {
@@ -2302,7 +2293,7 @@ fn render_echo_ledger_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     } else {
                         "记入《墨》"
                     },
-                    palette::AURORA_TEAL,
+                    crate::theme::active_palette().accent_highlight,
                     !state.ledger_form_open,
                     elapsed,
                 )
@@ -2336,7 +2327,7 @@ fn render_echo_ledger_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 api.fetch_ledger_list(30, None, non_empty_opt(&state.ledger_filter_query));
             }
 
-            for (ty, zh, col) in LEDGER_TYPES {
+            for (ty, zh, col) in ledger_types() {
                 let cnt = state
                     .ledger_stats
                     .as_ref()
@@ -2362,13 +2353,13 @@ fn render_echo_ledger_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
 
     if let Some(err) = state.ledger_error.as_deref() {
         ui.add_space(8.0);
-        themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                 ui.label(
                     RichText::new(format!("《墨》账本读取失败: {err}"))
-                        .size(12.0)
-                        .color(palette::SOFT_RED),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             });
         });
@@ -2434,8 +2425,8 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("记录类型:").size(11.5).color(tp.text_muted));
-            for (ty, zh, col) in LEDGER_TYPES {
+            ui.label(RichText::new("记录类型:").size(11.0).color(tp.text_muted));
+            for (ty, zh, col) in ledger_types() {
                 let act = state.ledger_new_type == ty;
                 if filter_chip(ui, &format!("{ty} {zh}"), None, act, col, elapsed).clicked() {
                     state.ledger_new_type = ty.to_string();
@@ -2479,7 +2470,7 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 } else {
                     "提交写入"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 can_submit,
                 elapsed,
             )
@@ -2504,7 +2495,7 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 render_chip_badge(
                     ui,
                     "promise 受双闸门保护 (PROMISE_HUMAN_REQUIRED)",
-                    palette::ROSE_GOLD,
+                    crate::theme::active_palette().seal_red,
                 );
             } else {
                 ui.label(
@@ -2525,10 +2516,10 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     .map(|id| format!("#{id}"))
                     .unwrap_or_else(|| "成功".to_string());
                 Frame::NONE
-                    .fill(palette::mix_color(tp.bg_input, palette::NEON_CYAN, 0.14, 220))
+                    .fill(palette::mix_color(tp.bg_input, crate::theme::active_palette().semantic_ok, 0.14, 220))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        palette::with_alpha(palette::NEON_CYAN, 150),
+                        palette::with_alpha(crate::theme::active_palette().semantic_ok, 150),
                     ))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
@@ -2538,15 +2529,15 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 ui,
                                 IconKind::Check,
                                 14.0,
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 elapsed,
                             );
                             ui.label(
                                 RichText::new(format!(
                                     "已写入 SQLite mo_ledger (rowId {rid})，列表与统计已同步刷新"
                                 ))
-                                .size(12.0)
-                                .color(palette::NEON_CYAN),
+                                .size(12.5)
+                                .color(crate::theme::active_palette().semantic_ok),
                             );
                         });
                     });
@@ -2558,24 +2549,24 @@ fn render_ledger_append_form(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     .unwrap_or("REJECTED");
                 let msg = resp.error.as_deref().unwrap_or("写入已被账本闸门拒绝");
                 Frame::NONE
-                    .fill(palette::mix_color(tp.bg_input, palette::AMBER, 0.14, 225))
+                    .fill(palette::mix_color(tp.bg_input, crate::theme::active_palette().semantic_warn, 0.14, 225))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        palette::with_alpha(palette::AMBER, 165),
+                        palette::with_alpha(crate::theme::active_palette().semantic_warn, 165),
                     ))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            render_inline_icon(ui, IconKind::Warn, 14.0, palette::AMBER, elapsed);
-                            render_chip_badge(ui, code, palette::SOFT_RED);
-                            ui.label(RichText::new(msg).size(12.0).color(palette::AMBER));
+                            render_inline_icon(ui, IconKind::Warn, 14.0, crate::theme::active_palette().semantic_warn, elapsed);
+                            render_chip_badge(ui, code, crate::theme::active_palette().semantic_err);
+                            ui.label(RichText::new(msg).size(12.5).color(crate::theme::active_palette().semantic_warn));
                         });
                     });
             }
         } else if let Some(err) = state.ledger_append_error.as_deref() {
             ui.add_space(6.0);
-            ui.label(RichText::new(err).size(12.0).color(palette::SOFT_RED));
+            ui.label(RichText::new(err).size(12.5).color(crate::theme::active_palette().semantic_err));
         }
     });
 }
@@ -2600,7 +2591,7 @@ fn render_ledger_items_list(
                     } else {
                         "当前筛选条件下暂无《墨》记录，可点击上方「刷新账本」或切换分类筛选。"
                     },
-                    palette::AURORA_TEAL,
+                    crate::theme::active_palette().accent_highlight,
                     elapsed,
                 );
                 return;
@@ -2623,11 +2614,11 @@ fn render_ledger_items_list(
                             if item.imported {
                                 tp.accent_secondary
                             } else {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             },
                         );
                         if let Some(t) = item.t.as_deref() {
-                            ui.label(RichText::new(t).size(10.5).color(tp.text_muted));
+                            ui.label(RichText::new(t).size(11.0).color(tp.text_muted));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if item.r#ref.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -2648,7 +2639,7 @@ fn render_ledger_items_list(
                     });
 
                     ui.add_space(5.0);
-                    ui.label(RichText::new(&item.text).size(13.0).color(tp.text_primary));
+                    ui.label(RichText::new(&item.text).size(12.5).color(tp.text_primary));
 
                     if item.r#ref.is_some() || item.feel.is_some() {
                         ui.add_space(4.0);
@@ -2665,7 +2656,7 @@ fn render_ledger_items_list(
                                 ui.label(
                                     RichText::new(format!("感受: {feel}"))
                                         .size(11.0)
-                                        .color(palette::ROSE_GOLD),
+                                        .color(crate::theme::active_palette().seal_red),
                                 );
                             }
                         });
@@ -2683,14 +2674,11 @@ fn render_ledger_trace_drawer(
     close_clicked: &mut bool,
 ) {
     let tp = active_palette();
-    themed_glass_card(ui, Some(palette::AURORA_TEAL), |ui| {
+    themed_glass_card(ui, Some(crate::theme::active_palette().accent_highlight), |ui| {
         ui.horizontal(|ui| {
-            render_inline_icon(ui, IconKind::SearchEcho, 15.0, palette::AURORA_TEAL, elapsed);
+            render_inline_icon(ui, IconKind::SearchEcho, 15.0, crate::theme::active_palette().accent_highlight, elapsed);
             ui.label(
-                RichText::new("双向门牌溯源详情")
-                    .size(14.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("双向门牌溯源详情", 14.0, tp.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
@@ -2713,14 +2701,14 @@ fn render_ledger_trace_drawer(
             status_beacon(
                 ui,
                 "正在执行门牌双向溯源…",
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
                 true,
                 elapsed,
             );
             return;
         }
         if let Some(err) = state.ledger_trace_error.as_deref() {
-            ui.label(RichText::new(err).size(12.0).color(palette::SOFT_RED));
+            ui.label(RichText::new(err).size(12.5).color(crate::theme::active_palette().semantic_err));
             return;
         }
         let Some(tr) = &state.ledger_trace_result else {
@@ -2739,16 +2727,16 @@ fn render_ledger_trace_drawer(
                         ui,
                         if tr.traced { "溯源命中" } else { "未直接回取" },
                         if tr.traced {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
-                            palette::AMBER
+                            crate::theme::active_palette().semantic_warn
                         },
                     );
                     if let Some(tk) = tr.target_kind.as_deref() {
                         render_chip_badge(ui, tk, tp.accent_primary);
                     }
                     if let Some(ec) = tr.error_code.as_deref() {
-                        render_chip_badge(ui, ec, palette::SOFT_RED);
+                        render_chip_badge(ui, ec, crate::theme::active_palette().semantic_err);
                     }
                 });
 
@@ -2757,7 +2745,7 @@ fn render_ledger_trace_drawer(
                     ui.label(
                         RichText::new(format!("门牌: {rf}"))
                             .monospace()
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.accent_secondary),
                     );
                 }
@@ -2767,22 +2755,19 @@ fn render_ledger_trace_drawer(
                     Frame::NONE
                         .fill(palette::mix_color(
                             tp.bg_input,
-                            palette::AURORA_TEAL,
+                            crate::theme::active_palette().accent_highlight,
                             0.08,
                             228,
                         ))
                         .stroke(Stroke::new(
                             1.0_f32,
-                            palette::with_alpha(palette::AURORA_TEAL, 130),
+                            palette::with_alpha(crate::theme::active_palette().accent_highlight, 130),
                         ))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("溯源一手原文")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(palette::AURORA_TEAL),
+                                crate::ui_kit::bold_text("溯源一手原文", 11.0, crate::theme::active_palette().accent_highlight),
                             );
                             ui.add_space(4.0);
                             ui.label(RichText::new(txt).size(12.5).color(tp.text_primary));
@@ -2793,7 +2778,7 @@ fn render_ledger_trace_drawer(
                         .as_deref()
                         .or(tr.error.as_deref())
                         .unwrap_or("未能直接回取原文内容");
-                    ui.label(RichText::new(msg).size(12.0).color(palette::AMBER));
+                    ui.label(RichText::new(msg).size(12.5).color(crate::theme::active_palette().semantic_warn));
                 }
 
                 if !tr.context_before.is_empty() || !tr.context_after.is_empty() {

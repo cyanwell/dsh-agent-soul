@@ -1,10 +1,14 @@
-//! SoulRig v2 3D 风格编舞时间轴与动作混合引擎 (`motion.rs`)。
+//! SoulRig v4 五层实时动画混合器与商业级编舞时间轴引擎 (`motion.rs`)。
 //!
 //! 特性：
 //! - 纯 Rust `MotionClip` / `MotionTrack` / `MotionKeyframe` / `EasingMode`（全字段 `serde(default)` 兼容）；
-//! - 支持 `Linear` / `EaseInOut` / `EaseOutCubic` / `EaseInCubic` / `Spring`（阻尼过冲回弹）五种插值曲线；
-//! - `MotionPlayer` 支持从当前参数快照平滑 Cross-Fade 切入（零跳变）、循环/单次播放、结束后平滑交还手动滑块控制权；
-//! - 内置 10 套富有 3D 生命力的完整编舞动作，联动头/体/位移缩放/肩/肘/眉/眼/笑眼/瞳孔/嘴/嘟嘴/腮红，自然激发头发/发饰/裙摆二级物理摆锤。
+//! - 支持 `Linear` / `EaseInOut` / `EaseOutCubic` / `EaseInCubic` / `Spring` / **`CubicBezier(x1, y1, x2, y2)`**
+//!   （牛顿-拉夫逊法 + 二分兜底反解，原生支持预备反冲与过冲弹动曲线）；
+//! - **5 层实时动画混合器**（`BaseIdle` / `BehaviorGaze` / `GestureAction` / `ExpressionOverlay` / `PhysicsSecondary`）
+//!   支持局部 **通道遮罩 (`ChannelMask`)** 与 `Overwrite` / `Blend` / `Additive` 三种混合模式：
+//!   播放挥手/托腮/比心/指点动作时只控制目标肢体与表情通道，绝不吞噬鼠标追视与基础呼吸！
+//! - 内置 **13 套**商业级 3D 生命力编舞动作（升级原有 10 套注入预备反冲、错相延迟跟拍、CubicBezier 与手腕/手势联动
+//!   + 新增 3 套自由双臂多手势旗舰动作：`heart_hands`、`point_explain`、`gentle_stretch`）。
 
 use std::collections::HashMap;
 
@@ -12,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EasingMode {
     Linear,
@@ -21,6 +25,8 @@ pub enum EasingMode {
     EaseOutCubic,
     EaseInCubic,
     Spring,
+    /// CSS/AfterEffects 标准三次贝塞尔缓动 `(x1, y1, x2, y2)`（牛顿法反解，支持 `y` 超出 `[0, 1]` 表达反冲/过冲）
+    CubicBezier(f32, f32, f32, f32),
 }
 
 impl EasingMode {
@@ -54,7 +60,250 @@ impl EasingMode {
                     }
                 }
             }
+            EasingMode::CubicBezier(x1, y1, x2, y2) => eval_cubic_bezier(t, x1, y1, x2, y2),
         }
+    }
+}
+
+/// 标准三次贝塞尔缓动求解：给定时间 $t \in [0, 1]$，用牛顿-拉夫逊法（带区间二分兜底）反解 $B_x(u) = t$，再求 $B_y(u)$。
+fn eval_cubic_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let x1 = if x1.is_finite() { x1.clamp(0.0, 1.0) } else { 0.25 } as f64;
+    let x2 = if x2.is_finite() { x2.clamp(0.0, 1.0) } else { 0.75 } as f64;
+    let y1 = if y1.is_finite() { y1.clamp(-2.5, 3.5) } else { 0.0 } as f64;
+    let y2 = if y2.is_finite() { y2.clamp(-2.5, 3.5) } else { 1.0 } as f64;
+
+    // 多项式系数：B(u) = ((a*u + b)*u + c)*u
+    let cx = 3.0 * x1;
+    let bx = 3.0 * (x2 - x1) - cx;
+    let ax = 1.0 - cx - bx;
+
+    let cy = 3.0 * y1;
+    let by = 3.0 * (y2 - y1) - cy;
+    let ay = 1.0 - cy - by;
+
+    let sample_x = |u: f64| ((ax * u + bx) * u + cx) * u;
+    let sample_dx = |u: f64| (3.0 * ax * u + 2.0 * bx) * u + cx;
+    let sample_y = |u: f64| ((ay * u + by) * u + cy) * u;
+
+    let target = t as f64;
+    let mut u = target;
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+
+    // 牛顿-拉夫逊迭代 8 轮，同步收紧二分包围区间以保证绝对收敛
+    for _ in 0..8 {
+        let err = sample_x(u) - target;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        if err < 0.0 {
+            lo = lo.max(u);
+        } else {
+            hi = hi.min(u);
+        }
+        let d = sample_dx(u);
+        if d.abs() > 1e-6 {
+            let cand = u - err / d;
+            if cand > lo && cand < hi {
+                u = cand;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
+    }
+
+    // 若仍未达精度，二分兜底精化
+    if (sample_x(u) - target).abs() > 1e-5 {
+        for _ in 0..16 {
+            let mid = 0.5 * (lo + hi);
+            let err = sample_x(mid) - target;
+            if err.abs() < 1e-6 {
+                u = mid;
+                break;
+            }
+            if err < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            u = mid;
+        }
+    }
+
+    sample_y(u.clamp(0.0, 1.0)) as f32
+}
+
+/// 5 层实时动画混合器槽位（按枚举值由低到高依次求值叠加）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionLayerSlot {
+    /// 第 0 层：基础待机与呼吸律动
+    BaseIdle = 0,
+    /// 第 1 层：实时追视与微动
+    BehaviorGaze = 1,
+    /// 第 2 层：局部肢体与手势表演（默认主播放槽）
+    #[default]
+    GestureAction = 2,
+    /// 第 3 层：表情叠加/覆盖
+    ExpressionOverlay = 3,
+    /// 第 4 层：次级物理修正叠加
+    PhysicsSecondary = 4,
+}
+
+impl MotionLayerSlot {
+    pub const ALL: [Self; 5] = [
+        Self::BaseIdle,
+        Self::BehaviorGaze,
+        Self::GestureAction,
+        Self::ExpressionOverlay,
+        Self::PhysicsSecondary,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// 动画层与底层实时参数之间的混合模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionBlendMode {
+    /// 传统覆写混合（从入场快照 Cross-Fade 至轨道值，100% 兼容旧版）
+    #[default]
+    Overwrite,
+    /// 实时权重混合（相对当前帧已有参数值按权重平滑插值）
+    Blend,
+    /// 增量叠加（按 `(sample - param_default) * weight` 叠加至当前帧参数，绝不覆盖鼠标追视！）
+    Additive,
+}
+
+/// 局部参数通道遮罩（用于让挥手/托腮/比心动作只驱动指定部位，保护鼠标追视和基础呼吸不被吞噬）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChannelMask(pub u32);
+
+impl Default for ChannelMask {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl ChannelMask {
+    pub const HEAD: Self = Self(1 << 0);
+    pub const EYES: Self = Self(1 << 1);
+    pub const GAZE: Self = Self(1 << 2);
+    pub const BROWS: Self = Self(1 << 3);
+    pub const MOUTH: Self = Self(1 << 4);
+    pub const BODY: Self = Self(1 << 5);
+    pub const BREATH: Self = Self(1 << 6);
+    pub const ARM_L: Self = Self(1 << 7);
+    pub const ARM_R: Self = Self(1 << 8);
+    pub const HANDS: Self = Self(1 << 9);
+    pub const EXPRESSION: Self = Self(1 << 10);
+    pub const PHYSICS: Self = Self(1 << 11);
+
+    pub const ALL: Self = Self(0x0FFF);
+
+    /// 局部动作推荐遮罩：驱动双臂/手势/表情/嘴/眉/眼睑/头身姿态，**严格放行鼠标追视 (`GAZE`) 与基础呼吸 (`BREATH`)**！
+    pub const GESTURE_PRESERVE_GAZE: Self = Self(
+        Self::HEAD.0
+            | Self::EYES.0
+            | Self::BROWS.0
+            | Self::MOUTH.0
+            | Self::BODY.0
+            | Self::ARM_L.0
+            | Self::ARM_R.0
+            | Self::HANDS.0
+            | Self::EXPRESSION.0,
+    );
+
+    /// 纯双臂与手势局部遮罩（完全保留头部、表情、追视与呼吸）。
+    pub const ARMS_AND_HANDS: Self = Self(Self::ARM_L.0 | Self::ARM_R.0 | Self::HANDS.0);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, bit: Self) -> bool {
+        (self.0 & bit.0) == bit.0
+    }
+
+    /// 判定给定参数 ID 所属的语义通道位。
+    pub fn bit_for_param(param_id: &str) -> Self {
+        match param_id {
+            PARAM_ANGLE_X | PARAM_ANGLE_Y | PARAM_ANGLE_Z => Self::HEAD,
+            PARAM_EYE_BALL_X | PARAM_EYE_BALL_Y => Self::GAZE,
+            PARAM_EYE_L_OPEN
+            | PARAM_EYE_R_OPEN
+            | PARAM_EYE_L_SMILE
+            | PARAM_EYE_R_SMILE
+            | PARAM_EYE_PUPIL_SCALE => Self::EYES,
+            PARAM_BROW_L_Y | PARAM_BROW_R_Y | PARAM_BROW_L_ANGLE | PARAM_BROW_R_ANGLE => {
+                Self::BROWS
+            }
+            PARAM_MOUTH_OPEN_Y | PARAM_MOUTH_FORM | PARAM_MOUTH_PUCKER => Self::MOUTH,
+            PARAM_CHEEK_BLUSH | PARAM_CHEEK_PUFF => Self::EXPRESSION,
+            PARAM_BREATH => Self::BREATH,
+            PARAM_BODY_ANGLE_X
+            | PARAM_BODY_ANGLE_Y
+            | PARAM_BODY_ANGLE_Z
+            | PARAM_BODY_POS_X
+            | PARAM_BODY_POS_Y
+            | PARAM_BODY_SCALE => Self::BODY,
+            PARAM_ARM_L_SHOULDER
+            | PARAM_ARM_L_ELBOW
+            | PARAM_ARM_L_WRIST
+            | PARAM_ARM_L_IK_X
+            | PARAM_ARM_L_IK_Y
+            | PARAM_ARM_L_IK_WEIGHT => Self::ARM_L,
+            PARAM_ARM_R_SHOULDER
+            | PARAM_ARM_R_ELBOW
+            | PARAM_ARM_R_WRIST
+            | PARAM_ARM_R_IK_X
+            | PARAM_ARM_R_IK_Y
+            | PARAM_ARM_R_IK_WEIGHT => Self::ARM_R,
+            PARAM_HAND_L_GESTURE | PARAM_HAND_R_GESTURE => Self::HANDS,
+            PARAM_HAIR_FRONT
+            | PARAM_HAIR_FRONT_Y
+            | PARAM_HAIR_SIDE_L
+            | PARAM_HAIR_SIDE_L_TIP
+            | PARAM_HAIR_SIDE_R
+            | PARAM_HAIR_SIDE_R_TIP
+            | PARAM_HAIR_BACK_L
+            | PARAM_HAIR_BACK_L_TIP
+            | PARAM_HAIR_BACK_C
+            | PARAM_HAIR_BACK_C_TIP
+            | PARAM_HAIR_BACK_R
+            | PARAM_HAIR_BACK_R_TIP
+            | PARAM_ACCESSORY_SWAY
+            | PARAM_ACCESSORY_CHAIN
+            | PARAM_SLEEVE_CUFF_L
+            | PARAM_SLEEVE_CUFF_R
+            | PARAM_SKIRT_SWAY
+            | PARAM_SKIRT_SWAY_Y
+            | PARAM_EYE_HIGHLIGHT_X
+            | PARAM_EYE_HIGHLIGHT_Y => Self::PHYSICS,
+            _ => Self::EXPRESSION,
+        }
+    }
+
+    #[inline]
+    pub fn allows_param(self, param_id: &str) -> bool {
+        let bit = Self::bit_for_param(param_id);
+        (self.0 & bit.0) != 0
     }
 }
 
@@ -101,7 +350,6 @@ impl MotionTrack {
             return Some(self.keyframes[0].value);
         }
 
-        // 快速路径：常见递增关键帧表直接定位
         let first = &self.keyframes[0];
         if t <= first.time_sec {
             return Some(first.value);
@@ -125,7 +373,6 @@ impl MotionTrack {
             }
         }
 
-        // 兜底：若外部反序列化传入了未排序关键帧，按时间定位最近两侧
         let mut prev: Option<&MotionKeyframe> = None;
         let mut next: Option<&MotionKeyframe> = None;
         for kf in &self.keyframes {
@@ -176,10 +423,12 @@ impl MotionClip {
     }
 }
 
-/// 编舞时间轴播放器：支持平滑 Cross-Fade 切入、自然收尾淡出与手动滑块零锁死交还。
 #[derive(Debug, Clone)]
-pub struct MotionPlayer {
+struct LayerPlaybackState {
     clip: Option<MotionClip>,
+    mask: ChannelMask,
+    blend_mode: MotionBlendMode,
+    layer_weight: f32,
     time_sec: f32,
     fade_in_sec: f32,
     fade_in_elapsed: f32,
@@ -191,16 +440,13 @@ pub struct MotionPlayer {
     snapshot_captured: bool,
 }
 
-impl Default for MotionPlayer {
+impl Default for LayerPlaybackState {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MotionPlayer {
-    pub fn new() -> Self {
         Self {
             clip: None,
+            mask: ChannelMask::ALL,
+            blend_mode: MotionBlendMode::Overwrite,
+            layer_weight: 1.0,
             time_sec: 0.0,
             fade_in_sec: 0.0,
             fade_in_elapsed: 0.0,
@@ -212,10 +458,25 @@ impl MotionPlayer {
             snapshot_captured: false,
         }
     }
+}
 
-    /// 播放指定动作，从当前参数快照在 `fade_in_sec` 秒内平滑 Cross-Fade 进入（零跳变）。
-    pub fn play(&mut self, clip: MotionClip, fade_in_sec: f32) {
+impl LayerPlaybackState {
+    fn play(
+        &mut self,
+        clip: MotionClip,
+        fade_in_sec: f32,
+        mask: ChannelMask,
+        blend_mode: MotionBlendMode,
+        layer_weight: f32,
+    ) {
         self.clip = Some(clip);
+        self.mask = mask;
+        self.blend_mode = blend_mode;
+        self.layer_weight = if layer_weight.is_finite() {
+            layer_weight.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
         self.time_sec = 0.0;
         self.fade_in_sec = if fade_in_sec.is_finite() {
             fade_in_sec.max(0.0)
@@ -230,8 +491,7 @@ impl MotionPlayer {
         self.snapshot_captured = false;
     }
 
-    /// 在 `fade_out_sec` 秒内平滑淡出停止动作并交还手动滑块控制权。
-    pub fn stop(&mut self, fade_out_sec: f32) {
+    fn stop(&mut self, fade_out_sec: f32) {
         if self.clip.is_none() {
             return;
         }
@@ -261,26 +521,13 @@ impl MotionPlayer {
         self.snapshot_captured = false;
     }
 
-    pub fn is_playing(&self) -> bool {
-        self.clip.is_some()
+    fn drives_param(&self, param_id: &str) -> bool {
+        self.clip.as_ref().is_some_and(|c| {
+            self.mask.allows_param(param_id) && c.drives_param(param_id)
+        })
     }
 
-    pub fn active_clip_id(&self) -> Option<&str> {
-        self.clip.as_ref().map(|c| c.id.as_str())
-    }
-
-    pub fn active_clip(&self) -> Option<&MotionClip> {
-        self.clip.as_ref()
-    }
-
-    pub fn drives_param(&self, param_id: &str) -> bool {
-        self.clip
-            .as_ref()
-            .is_some_and(|c| c.drives_param(param_id))
-    }
-
-    /// 返回当前播放进度 `[0.0, 1.0]`；未播放时返回 `0.0`。
-    pub fn progress(&self) -> f32 {
+    fn progress(&self) -> f32 {
         let Some(clip) = &self.clip else {
             return 0.0;
         };
@@ -292,9 +539,7 @@ impl MotionPlayer {
         }
     }
 
-    /// 推进时间轴 `dt` 秒并向 `params` 写入安全限幅后的混合参数。
-    /// 返回 `true` 表示动作仍处于活跃播放/淡出态，`false` 表示已停止并完全交还控制权。
-    pub fn update(
+    fn update(
         &mut self,
         doc: &SoulRigDocument,
         params: &mut HashMap<String, f32>,
@@ -304,16 +549,12 @@ impl MotionPlayer {
             return false;
         };
 
-        let dt = if dt.is_finite() {
-            dt.clamp(0.0, 0.25)
-        } else {
-            0.0
-        };
-
-        // 首帧捕获所有受驱动参数的进入快照，确保 Cross-Fade 绝不跳变
         if !self.snapshot_captured {
             self.entry_snapshot.clear();
             for track in &clip.tracks {
+                if !self.mask.allows_param(&track.param_id) {
+                    continue;
+                }
                 let current = params
                     .get(&track.param_id)
                     .copied()
@@ -362,7 +603,7 @@ impl MotionPlayer {
             1.0
         };
 
-        let weight = (fade_in_w * fade_out_w).clamp(0.0, 1.0);
+        let weight = (fade_in_w * fade_out_w * self.layer_weight).clamp(0.0, 1.0);
         let sample_t = if clip.looping {
             self.time_sec.rem_euclid(duration)
         } else {
@@ -370,20 +611,35 @@ impl MotionPlayer {
         };
 
         for track in &clip.tracks {
+            if !self.mask.allows_param(&track.param_id) {
+                continue;
+            }
             let Some(target) = track.sample(sample_t) else {
                 continue;
             };
-            let base = self
-                .entry_snapshot
-                .get(&track.param_id)
-                .copied()
-                .or_else(|| doc.parameter_def(&track.param_id).map(|p| p.default))
+            let def_val = doc
+                .parameter_def(&track.param_id)
+                .map(|p| p.default)
                 .unwrap_or(0.0);
-            let blended = base + (target - base) * weight;
+            let cur_live = params.get(&track.param_id).copied().unwrap_or(def_val);
+
+            let out_val = match self.blend_mode {
+                MotionBlendMode::Overwrite => {
+                    let base = self
+                        .entry_snapshot
+                        .get(&track.param_id)
+                        .copied()
+                        .unwrap_or(cur_live);
+                    base + (target - base) * weight
+                }
+                MotionBlendMode::Blend => cur_live + (target - cur_live) * weight,
+                MotionBlendMode::Additive => cur_live + (target - def_val) * weight,
+            };
+
             let clamped = doc
                 .parameter_def(&track.param_id)
-                .map(|p| p.clamp(blended))
-                .unwrap_or(blended);
+                .map(|p| p.clamp(out_val))
+                .unwrap_or(out_val);
             params.insert(track.param_id.clone(), clamped);
         }
 
@@ -393,6 +649,148 @@ impl MotionPlayer {
         } else {
             true
         }
+    }
+}
+
+/// 5 层实时编舞时间轴混合播放器：
+/// - 100% 向后兼容旧版单槽 API（`play` / `stop` / `update` / `is_playing` / `active_clip_id`）；
+/// - 原生支持 5 个优先级图层 + `ChannelMask` 局部通道遮罩 + `Overwrite / Blend / Additive` 混合。
+#[derive(Debug, Clone)]
+pub struct MotionPlayer {
+    layers: [LayerPlaybackState; 5],
+}
+
+impl Default for MotionPlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MotionPlayer {
+    pub fn new() -> Self {
+        Self {
+            layers: std::array::from_fn(|_| LayerPlaybackState::default()),
+        }
+    }
+
+    /// 播放指定动作到主表演层（`GestureAction`），从当前参数快照在 `fade_in_sec` 秒内平滑 Cross-Fade 进入。
+    pub fn play(&mut self, clip: MotionClip, fade_in_sec: f32) {
+        self.layers[MotionLayerSlot::GestureAction.index()].play(
+            clip,
+            fade_in_sec,
+            ChannelMask::ALL,
+            MotionBlendMode::Overwrite,
+            1.0,
+        );
+    }
+
+    /// 以指定局部通道遮罩与混合模式在主表演层播放动作（例如 `ChannelMask::GESTURE_PRESERVE_GAZE` + `Additive/Blend`，
+    /// 绝不吞噬鼠标追视和基础呼吸！）。
+    pub fn play_masked(
+        &mut self,
+        clip: MotionClip,
+        fade_in_sec: f32,
+        mask: ChannelMask,
+        blend_mode: MotionBlendMode,
+    ) {
+        self.layers[MotionLayerSlot::GestureAction.index()].play(
+            clip,
+            fade_in_sec,
+            mask,
+            blend_mode,
+            1.0,
+        );
+    }
+
+    /// 在指定 5 层槽位播放动作（完整指定遮罩、混合模式与层权重）。
+    pub fn play_on_layer(
+        &mut self,
+        slot: MotionLayerSlot,
+        clip: MotionClip,
+        fade_in_sec: f32,
+        mask: ChannelMask,
+        blend_mode: MotionBlendMode,
+        layer_weight: f32,
+    ) {
+        self.layers[slot.index()].play(clip, fade_in_sec, mask, blend_mode, layer_weight);
+    }
+
+    /// 平滑淡出停止指定层。
+    pub fn stop_layer(&mut self, slot: MotionLayerSlot, fade_out_sec: f32) {
+        self.layers[slot.index()].stop(fade_out_sec);
+    }
+
+    /// 在 `fade_out_sec` 秒内平滑淡出停止全部活跃动作并交还手动滑块控制权。
+    pub fn stop(&mut self, fade_out_sec: f32) {
+        for layer in &mut self.layers {
+            layer.stop(fade_out_sec);
+        }
+    }
+
+    pub fn is_layer_playing(&self, slot: MotionLayerSlot) -> bool {
+        self.layers[slot.index()].clip.is_some()
+    }
+
+    pub fn active_layer_count(&self) -> usize {
+        self.layers.iter().filter(|l| l.clip.is_some()).count()
+    }
+
+    pub fn active_clip_on_layer(&self, slot: MotionLayerSlot) -> Option<&MotionClip> {
+        self.layers[slot.index()].clip.as_ref()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.layers.iter().any(|l| l.clip.is_some())
+    }
+
+    pub fn active_clip_id(&self) -> Option<&str> {
+        self.active_clip().map(|c| c.id.as_str())
+    }
+
+    pub fn active_clip(&self) -> Option<&MotionClip> {
+        // 优先返回主表演层 GestureAction，其次返回最高优先级活跃层
+        if let Some(c) = &self.layers[MotionLayerSlot::GestureAction.index()].clip {
+            return Some(c);
+        }
+        self.layers.iter().rev().find_map(|l| l.clip.as_ref())
+    }
+
+    pub fn drives_param(&self, param_id: &str) -> bool {
+        self.layers.iter().any(|l| l.drives_param(param_id))
+    }
+
+    /// 返回当前主活跃层的播放进度 `[0.0, 1.0]`；未播放时返回 `0.0`。
+    pub fn progress(&self) -> f32 {
+        let g = &self.layers[MotionLayerSlot::GestureAction.index()];
+        if g.clip.is_some() {
+            return g.progress();
+        }
+        self.layers
+            .iter()
+            .rev()
+            .find(|l| l.clip.is_some())
+            .map_or(0.0, |l| l.progress())
+    }
+
+    /// 按 5 层优先级顺序推进全部活跃层 `dt` 秒，并向 `params` 写入安全限幅后的混合参数。
+    pub fn update(
+        &mut self,
+        doc: &SoulRigDocument,
+        params: &mut HashMap<String, f32>,
+        dt: f32,
+    ) -> bool {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let mut any_active = false;
+        for layer in &mut self.layers {
+            if layer.update(doc, params, dt) {
+                any_active = true;
+            }
+        }
+        any_active
     }
 }
 
@@ -413,12 +811,22 @@ fn tr(param_id: &str, keys: &[(f32, f32, EasingMode)]) -> MotionTrack {
     )
 }
 
+/// 专业动画曲线预设（基于 `CubicBezier`）：
+/// - `CB_ANTICIPATE`: 先轻微反冲蓄力再迅捷到位
+/// - `CB_OVERSHOOT`: 欠阻尼轻弹性过冲落位
+/// - `CB_SILK`: 电影级丝滑缓入缓出
+/// - `CB_SNAPPY`: 快起柔收
+const CB_ANTICIPATE: EasingMode = EasingMode::CubicBezier(0.36, -0.26, 0.22, 1.06);
+const CB_OVERSHOOT: EasingMode = EasingMode::CubicBezier(0.34, 1.32, 0.64, 1.0);
+const CB_SILK: EasingMode = EasingMode::CubicBezier(0.42, 0.0, 0.20, 1.0);
+const CB_SNAPPY: EasingMode = EasingMode::CubicBezier(0.18, 0.95, 0.30, 1.0);
+
 /// 按 ID 查找内置 3D 编舞动作。
 pub fn find_builtin_motion(id: &str) -> Option<MotionClip> {
     builtin_motion_clips().into_iter().find(|c| c.id == id)
 }
 
-/// 返回全部 10 套内置 3D 风格完整编舞动作。
+/// 返回全部 **13 套**内置商业级 3D 编舞动作（原有 10 套全面升级 + 3 套自由双臂多手势旗舰动作）。
 pub fn builtin_motion_clips() -> Vec<MotionClip> {
     use EasingMode::*;
     vec![
@@ -426,343 +834,392 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "free_idle".into(),
             name: "灵动呼吸待机".into(),
-            description: "自然轻柔的呼吸律动、微幅转头环视、双臂放松微摆与柔和微笑，无缝循环。".into(),
+            description: "自然轻柔的非对称呼吸律动、微幅转头环视、双臂放松微摆与手腕柔和跟拍，无缝循环。".into(),
             duration_sec: 5.0,
             looping: true,
             category: "idle".into(),
             tracks: vec![
                 tr(PARAM_ANGLE_X, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.25, 7.5, EaseInOut),
-                    (2.5, 1.5, EaseInOut),
-                    (3.75, -7.0, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.25, 7.5, CB_SILK),
+                    (2.5, 1.5, CB_SILK),
+                    (3.75, -7.0, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.5, 4.2, EaseInOut),
-                    (3.0, -3.2, EaseInOut),
-                    (4.2, 2.5, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.5, 4.2, CB_SILK),
+                    (3.0, -3.2, CB_SILK),
+                    (4.2, 2.5, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.3, 4.8, EaseInOut),
-                    (2.6, -1.2, EaseInOut),
-                    (3.8, -4.5, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.38, 4.8, CB_SILK), // 错相 80ms 跟拍
+                    (2.65, -1.2, CB_SILK),
+                    (3.88, -4.5, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_X, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.3, 2.8, EaseInOut),
-                    (3.7, -2.6, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.35, 2.8, CB_SILK),
+                    (3.75, -2.6, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.4, 2.2, EaseInOut),
-                    (3.8, -2.2, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.45, 2.2, CB_SILK),
+                    (3.85, -2.2, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.25, 0.045, EaseInOut),
-                    (2.5, 0.0, EaseInOut),
-                    (3.75, 0.045, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.10, 0.048, CB_SILK), // 40% 快吸气
+                    (2.50, 0.0, CB_SILK),   // 60% 缓呼气
+                    (3.60, 0.045, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
-                    (0.0, 2.0, EaseInOut),
-                    (1.4, 6.0, EaseInOut),
-                    (3.6, -2.0, EaseInOut),
-                    (5.0, 2.0, EaseInOut),
+                    (0.0, 2.0, CB_SILK),
+                    (1.42, 6.2, CB_SILK),
+                    (3.62, -2.2, CB_SILK),
+                    (5.0, 2.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
-                    (0.0, 2.0, EaseInOut),
-                    (1.4, -2.0, EaseInOut),
-                    (3.6, 6.0, EaseInOut),
-                    (5.0, 2.0, EaseInOut),
+                    (0.0, 2.0, CB_SILK),
+                    (1.48, -2.2, CB_SILK),
+                    (3.68, 6.2, CB_SILK),
+                    (5.0, 2.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
-                    (0.0, 6.0, EaseInOut),
-                    (2.5, 11.0, EaseInOut),
-                    (5.0, 6.0, EaseInOut),
+                    (0.0, 6.0, CB_SILK),
+                    (2.58, 11.2, CB_SILK),
+                    (5.0, 6.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
-                    (0.0, 6.0, EaseInOut),
-                    (2.5, 11.0, EaseInOut),
-                    (5.0, 6.0, EaseInOut),
+                    (0.0, 6.0, CB_SILK),
+                    (2.62, 11.2, CB_SILK),
+                    (5.0, 6.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, CB_SILK),
+                    (1.55, 6.0, CB_SILK),
+                    (3.80, -5.0, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, CB_SILK),
+                    (1.60, -5.0, CB_SILK),
+                    (3.85, 6.0, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_X, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.2, 0.35, EaseInOut),
-                    (2.5, 0.0, EaseInOut),
-                    (3.8, -0.32, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.2, 0.35, CB_SNAPPY),
+                    (2.5, 0.0, CB_SILK),
+                    (3.8, -0.32, CB_SNAPPY),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_Y, &[
-                    (0.0, 0.0, EaseInOut),
-                    (1.6, 0.16, EaseInOut),
-                    (3.4, -0.10, EaseInOut),
-                    (5.0, 0.0, EaseInOut),
+                    (0.0, 0.0, CB_SILK),
+                    (1.6, 0.16, CB_SILK),
+                    (3.4, -0.10, CB_SILK),
+                    (5.0, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_SMILE, &[
-                    (0.0, 0.12, EaseInOut),
-                    (2.5, 0.24, EaseInOut),
-                    (5.0, 0.12, EaseInOut),
+                    (0.0, 0.12, CB_SILK),
+                    (2.5, 0.24, CB_SILK),
+                    (5.0, 0.12, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_SMILE, &[
-                    (0.0, 0.12, EaseInOut),
-                    (2.5, 0.24, EaseInOut),
-                    (5.0, 0.12, EaseInOut),
+                    (0.0, 0.12, CB_SILK),
+                    (2.5, 0.24, CB_SILK),
+                    (5.0, 0.12, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
-                    (0.0, 0.38, EaseInOut),
-                    (2.5, 0.56, EaseInOut),
-                    (5.0, 0.38, EaseInOut),
+                    (0.0, 0.38, CB_SILK),
+                    (2.5, 0.56, CB_SILK),
+                    (5.0, 0.38, CB_SILK),
                 ]),
             ],
         },
-        // 2. 元气挥手问好（2.8s）
+        // 2. 元气挥手问好（2.8s，含预备反冲 + 肘腕 70ms 错相挥动 + 舒张手势槽 1）
         MotionClip {
             id: "wave_hello".into(),
             name: "元气挥手问好".into(),
-            description: "高抬左臂肩部 95°-104° 并高节奏挥动前臂，搭配俏皮歪头、弯月笑眼与元气微笑。".into(),
+            description: "预备微沉蓄力后向外上方高抬左臂 95°+ 至脸侧耳高处错相挥动肘腕，切换张开问好手势，搭配俏皮歪头与弯月笑眼。".into(),
             duration_sec: 2.8,
             looping: false,
             category: "greeting".into(),
             tracks: vec![
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.50, 102.0, Spring),
-                    (1.05, 96.0, EaseInOut),
-                    (1.60, 104.0, EaseInOut),
-                    (2.10, 98.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.14, -10.0, EaseInCubic),   // 预备反冲蓄力
+                    (0.50, 96.0, CB_OVERSHOOT),   // 弹性外上抬臂至耳侧
+                    (1.05, 92.0, CB_SILK),
+                    (1.60, 98.0, CB_SILK),
+                    (2.10, 94.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.50, -58.0, EaseOutCubic),
-                    (0.82, -16.0, EaseInOut),
-                    (1.14, -64.0, EaseInOut),
-                    (1.46, -14.0, EaseInOut),
-                    (1.78, -62.0, EaseInOut),
-                    (2.10, -22.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.18, 10.0, EaseInCubic),    // 错相跟拍预备
+                    (0.54, -44.0, CB_SNAPPY),     // 前臂向上轻弯展开挥手
+                    (0.86, -16.0, CB_SILK),
+                    (1.18, -48.0, CB_SILK),
+                    (1.50, -14.0, CB_SILK),
+                    (1.82, -46.0, CB_SILK),
+                    (2.14, -20.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.60, -24.0, CB_OVERSHOOT),  // 腕部滞后 60ms 随动摇摆
+                    (0.92, 20.0, CB_SILK),
+                    (1.24, -22.0, CB_SILK),
+                    (1.56, 22.0, CB_SILK),
+                    (1.88, -20.0, CB_SILK),
+                    (2.20, 12.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_L_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.26, 0.0, Linear),
+                    (0.34, 1.0, CB_SNAPPY),       // 80ms 平滑 Cross-Fade 切至舒张挥手手势槽 1
+                    (2.25, 1.0, Linear),
+                    (2.33, 0.0, CB_SILK),
+                    (2.80, 0.0, Linear),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 16.0, EaseOutCubic),
-                    (2.05, 12.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.55, 16.0, CB_SNAPPY),
+                    (2.05, 12.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 18.0, EaseOutCubic),
-                    (2.10, 14.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.55, 18.0, CB_SNAPPY),
+                    (2.10, 14.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.48, 15.0, Spring),
-                    (1.40, 11.0, EaseInOut),
-                    (2.15, 14.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.14, -4.0, EaseInCubic),    // 头部轻反冲
+                    (0.48, 15.0, CB_OVERSHOOT),
+                    (1.40, 11.0, CB_SILK),
+                    (2.15, 14.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.50, -10.0, EaseOutCubic),
-                    (1.35, 8.0, EaseInOut),
-                    (2.10, -6.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.50, -10.0, CB_SNAPPY),
+                    (1.35, 8.0, CB_SILK),
+                    (2.10, -6.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.50, 7.0, EaseOutCubic),
-                    (2.10, 5.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.50, 7.0, CB_SNAPPY),
+                    (2.10, 5.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.55, -5.5, EaseOutCubic),
-                    (1.45, 4.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.55, -5.5, CB_SNAPPY),
+                    (1.45, 4.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 4.5, EaseOutCubic),
-                    (2.10, 3.5, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.55, 4.5, CB_SNAPPY),
+                    (2.10, 3.5, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 0.14, Spring),
-                    (1.40, 0.06, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.15, -0.05, EaseInCubic),
+                    (0.45, 0.14, CB_OVERSHOOT),
+                    (1.40, 0.06, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.40, 0.92, EaseOutCubic),
-                    (2.15, 0.85, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.40, 0.92, CB_SNAPPY),
+                    (2.15, 0.85, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.40, 0.92, EaseOutCubic),
-                    (2.15, 0.85, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.40, 0.92, CB_SNAPPY),
+                    (2.15, 0.85, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.45, 0.82, EaseInOut),
-                    (2.15, 0.86, EaseInOut),
-                    (2.80, 1.0, EaseInOut),
+                    (0.45, 0.82, CB_SILK),
+                    (2.15, 0.86, CB_SILK),
+                    (2.80, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.45, 0.82, EaseInOut),
-                    (2.15, 0.86, EaseInOut),
-                    (2.80, 1.0, EaseInOut),
+                    (0.45, 0.82, CB_SILK),
+                    (2.15, 0.86, CB_SILK),
+                    (2.80, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_L_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 0.35, EaseOutCubic),
-                    (2.15, 0.28, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.45, 0.35, CB_SNAPPY),
+                    (2.15, 0.28, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_R_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 0.35, EaseOutCubic),
-                    (2.15, 0.28, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.45, 0.35, CB_SNAPPY),
+                    (2.15, 0.28, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.40, 0.98, EaseOutCubic),
-                    (2.15, 0.92, EaseInOut),
-                    (2.80, 0.3, EaseInOut),
+                    (0.40, 0.98, CB_SNAPPY),
+                    (2.15, 0.92, CB_SILK),
+                    (2.80, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_OPEN_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 0.45, EaseOutCubic),
-                    (1.10, 0.22, EaseInOut),
-                    (1.65, 0.38, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.45, 0.45, CB_SNAPPY),
+                    (1.10, 0.22, CB_SILK),
+                    (1.65, 0.38, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_CHEEK_BLUSH, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 0.42, EaseOutCubic),
-                    (2.15, 0.35, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.55, 0.42, CB_SNAPPY),
+                    (2.15, 0.35, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
             ],
         },
-        // 3. 托腮思索（3.2s）
+        // 3. 托腮思索（3.2s，含腕部轻承与思索手势槽 5）
         MotionClip {
             id: "think_chin".into(),
             name: "托腮思索".into(),
-            description: "右臂轻收屈肘托向脸颊，偏头微仰、眉角微挑、眼神上移若有所思。".into(),
+            description: "右臂轻抬屈肘将手腕精准送至下巴侧下方，切换指尖托腮手势，偏头微仰、眉角微挑、眼神上移。".into(),
             duration_sec: 3.2,
             looping: false,
             category: "expression".into(),
             tracks: vec![
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.65, -20.0, EaseOutCubic),
-                    (2.35, -18.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.16, -6.0, EaseInCubic),
+                    (0.65, 82.0, CB_SNAPPY),      // 外抬上臂让前臂有足够空间折回下颌
+                    (2.35, 80.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.70, 106.0, EaseOutCubic),
-                    (2.35, 102.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.72, -108.0, CB_OVERSHOOT), // 向上内侧大幅屈肘，精准送腕至下巴侧下方
+                    (2.35, -106.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.78, -14.0, CB_SILK),       // 轻承下颌微调手掌倾角
+                    (2.35, -12.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_R_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.40, 0.0, Linear),
+                    (0.48, 5.0, CB_SNAPPY), // 80ms 平滑切至托腮手势槽 5 (ChinRest)
+                    (2.45, 5.0, Linear),
+                    (2.53, 0.0, CB_SILK),
+                    (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.70, -8.0, EaseInOut),
-                    (2.35, -6.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.70, -8.0, CB_SILK),
+                    (2.35, -6.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.70, 26.0, EaseInOut),
-                    (2.35, 22.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.70, 26.0, CB_SILK),
+                    (2.35, 22.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.70, -14.0, EaseOutCubic),
-                    (1.75, -11.0, EaseInOut),
-                    (2.40, -13.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.70, -14.0, CB_ANTICIPATE),
+                    (1.75, -11.0, CB_SILK),
+                    (2.40, -13.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.75, 16.0, EaseOutCubic),
-                    (2.30, 12.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.75, 16.0, CB_SNAPPY),
+                    (2.30, 12.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.75, 12.0, EaseOutCubic),
-                    (2.30, 10.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.75, 12.0, CB_SNAPPY),
+                    (2.30, 10.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.80, 5.0, EaseInOut),
-                    (2.35, 4.0, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.80, 5.0, CB_SILK),
+                    (2.35, 4.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_X, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 0.55, EaseOutCubic),
-                    (1.80, 0.42, EaseInOut),
-                    (2.45, 0.50, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.60, 0.55, CB_SNAPPY),
+                    (1.80, 0.42, CB_SILK),
+                    (2.45, 0.50, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 0.70, EaseOutCubic),
-                    (2.40, 0.62, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.60, 0.70, CB_SNAPPY),
+                    (2.40, 0.62, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_L_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.65, 0.48, EaseOutCubic),
-                    (2.40, 0.42, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.65, 0.48, CB_SNAPPY),
+                    (2.40, 0.42, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_R_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.65, -0.12, EaseOutCubic),
-                    (2.40, -0.10, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.65, -0.12, CB_SNAPPY),
+                    (2.40, -0.10, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_L_ANGLE, &[
                     (0.0, 0.0, Linear),
-                    (0.65, 0.42, EaseOutCubic),
-                    (2.40, 0.36, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.65, 0.42, CB_SNAPPY),
+                    (2.40, 0.36, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_R_ANGLE, &[
                     (0.0, 0.0, Linear),
-                    (0.65, -0.28, EaseOutCubic),
-                    (2.40, -0.24, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.65, -0.28, CB_SNAPPY),
+                    (2.40, -0.24, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.65, -0.12, EaseInOut),
-                    (2.40, -0.05, EaseInOut),
-                    (3.20, 0.3, EaseInOut),
+                    (0.65, -0.12, CB_SILK),
+                    (2.40, -0.05, CB_SILK),
+                    (3.20, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_PUCKER, &[
                     (0.0, 0.0, Linear),
-                    (0.65, 0.42, EaseOutCubic),
-                    (2.40, 0.36, EaseInOut),
-                    (3.20, 0.0, EaseInOut),
+                    (0.65, 0.42, CB_SNAPPY),
+                    (2.40, 0.36, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
                 ]),
             ],
         },
@@ -770,119 +1227,147 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "happy_cheer".into(),
             name: "开心欢呼轻跳".into(),
-            description: "双臂欢快高举、身体弹性轻跳两次，搭配灿烂弯月笑眼与泛起红晕。".into(),
+            description: "蓄力微蹲后双臂欢快高举与手腕弹振，身体弹性轻跳两次，搭配灿烂弯月笑眼与红晕。".into(),
             duration_sec: 2.6,
             looping: false,
             category: "emotion".into(),
             tracks: vec![
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.20, -10.0, EaseInCubic),
-                    (0.55, 114.0, Spring),
-                    (1.05, 96.0, EaseInOut),
-                    (1.45, 116.0, Spring),
-                    (1.95, 98.0, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.20, -14.0, EaseInCubic),
+                    (0.55, 106.0, CB_OVERSHOOT),
+                    (1.05, 94.0, CB_SILK),
+                    (1.45, 108.0, CB_OVERSHOOT),
+                    (1.95, 96.0, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.20, -10.0, EaseInCubic),
-                    (0.55, 112.0, Spring),
-                    (1.05, 94.0, EaseInOut),
-                    (1.45, 114.0, Spring),
-                    (1.95, 96.0, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.20, -14.0, EaseInCubic),
+                    (0.57, 104.0, CB_OVERSHOOT),
+                    (1.07, 92.0, CB_SILK),
+                    (1.47, 106.0, CB_OVERSHOOT),
+                    (1.97, 94.0, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.55, -24.0, EaseOutCubic),
-                    (1.05, -8.0, EaseInOut),
-                    (1.45, -28.0, EaseOutCubic),
-                    (2.60, 0.0, EaseInOut),
+                    (0.58, -24.0, CB_SNAPPY),
+                    (1.08, -8.0, CB_SILK),
+                    (1.48, -28.0, CB_SNAPPY),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.55, -24.0, EaseOutCubic),
-                    (1.05, -8.0, EaseInOut),
-                    (1.45, -28.0, EaseOutCubic),
-                    (2.60, 0.0, EaseInOut),
+                    (0.60, -24.0, CB_SNAPPY),
+                    (1.10, -8.0, CB_SILK),
+                    (1.50, -28.0, CB_SNAPPY),
+                    (2.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.62, -22.0, CB_OVERSHOOT),
+                    (1.52, -26.0, CB_OVERSHOOT),
+                    (2.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.64, 22.0, CB_OVERSHOOT),
+                    (1.54, 26.0, CB_OVERSHOOT),
+                    (2.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_L_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.28, 0.0, Linear),
+                    (0.36, 3.0, CB_SNAPPY), // 80ms 平滑切至轻握小拳手势槽 3 (Fist)
+                    (2.05, 3.0, Linear),
+                    (2.13, 0.0, CB_SILK),
+                    (2.60, 0.0, Linear),
+                ]),
+                tr(PARAM_HAND_R_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.28, 0.0, Linear),
+                    (0.36, 3.0, CB_SNAPPY),
+                    (2.05, 3.0, Linear),
+                    (2.13, 0.0, CB_SILK),
+                    (2.60, 0.0, Linear),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
                     (0.0, 0.0, Linear),
                     (0.20, -0.14, EaseInCubic),
-                    (0.55, 0.56, Spring),
+                    (0.55, 0.56, CB_OVERSHOOT),
                     (0.95, -0.06, EaseInCubic),
-                    (1.38, 0.44, Spring),
-                    (1.85, 0.0, EaseOutCubic),
-                    (2.60, 0.0, EaseInOut),
+                    (1.38, 0.44, CB_OVERSHOOT),
+                    (1.85, 0.0, CB_SNAPPY),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_SCALE, &[
                     (0.0, 1.0, Linear),
                     (0.20, 0.98, EaseInCubic),
-                    (0.55, 1.06, Spring),
-                    (1.00, 1.01, EaseInOut),
-                    (1.40, 1.05, Spring),
-                    (2.60, 1.0, EaseInOut),
+                    (0.55, 1.06, CB_OVERSHOOT),
+                    (1.00, 1.01, CB_SILK),
+                    (1.40, 1.05, CB_OVERSHOOT),
+                    (2.60, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 6.0, EaseOutCubic),
-                    (1.40, -6.0, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.55, 6.0, CB_SNAPPY),
+                    (1.40, -6.0, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 13.0, Spring),
-                    (1.40, 11.0, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.55, 13.0, CB_OVERSHOOT),
+                    (1.40, 11.0, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 10.0, EaseOutCubic),
-                    (1.40, -10.0, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.55, 10.0, CB_SNAPPY),
+                    (1.40, -10.0, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.35, 1.0, EaseOutCubic),
-                    (2.00, 0.95, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.35, 1.0, CB_SNAPPY),
+                    (2.00, 0.95, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.35, 1.0, EaseOutCubic),
-                    (2.00, 0.95, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.35, 1.0, CB_SNAPPY),
+                    (2.00, 0.95, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.38, 0.12, EaseOutCubic),
-                    (1.95, 0.16, EaseInOut),
-                    (2.60, 1.0, EaseInOut),
+                    (0.38, 0.12, CB_SNAPPY),
+                    (1.95, 0.16, CB_SILK),
+                    (2.60, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.38, 0.12, EaseOutCubic),
-                    (1.95, 0.16, EaseInOut),
-                    (2.60, 1.0, EaseInOut),
+                    (0.38, 0.12, CB_SNAPPY),
+                    (1.95, 0.16, CB_SILK),
+                    (2.60, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_OPEN_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.40, 0.76, EaseOutCubic),
-                    (1.40, 0.65, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.40, 0.76, CB_SNAPPY),
+                    (1.40, 0.65, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.35, 1.0, EaseOutCubic),
-                    (2.00, 0.95, EaseInOut),
-                    (2.60, 0.3, EaseInOut),
+                    (0.35, 1.0, CB_SNAPPY),
+                    (2.00, 0.95, CB_SILK),
+                    (2.60, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_CHEEK_BLUSH, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 0.78, EaseOutCubic),
-                    (2.05, 0.62, EaseInOut),
-                    (2.60, 0.0, EaseInOut),
+                    (0.45, 0.78, CB_SNAPPY),
+                    (2.05, 0.62, CB_SILK),
+                    (2.60, 0.0, CB_SILK),
                 ]),
             ],
         },
@@ -890,16 +1375,16 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "wink_playful".into(),
             name: "俏皮眨眼歪头".into(),
-            description: "左眼完全闭合弯月笑，俏皮歪头 18° 并轻扬单臂微笑。".into(),
+            description: "左眼完全闭合弯月笑，俏皮歪头 18° 并轻扬单臂摆出剪刀/元气手势微笑。".into(),
             duration_sec: 2.2,
             looping: false,
             category: "emotion".into(),
             tracks: vec![
                 tr(PARAM_EYE_L_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.26, 0.0, EaseOutCubic),
+                    (0.26, 0.0, CB_SNAPPY),
                     (1.55, 0.0, Linear),
-                    (2.20, 1.0, EaseInOut),
+                    (2.20, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_OPEN, &[
                     (0.0, 1.0, Linear),
@@ -907,69 +1392,84 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 ]),
                 tr(PARAM_EYE_L_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.28, 1.0, EaseOutCubic),
+                    (0.28, 1.0, CB_SNAPPY),
                     (1.55, 1.0, Linear),
-                    (2.20, 0.0, EaseInOut),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.32, 0.42, EaseOutCubic),
-                    (1.55, 0.38, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.32, 0.42, CB_SNAPPY),
+                    (1.55, 0.38, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_PUPIL_SCALE, &[
                     (0.0, 0.0, Linear),
-                    (0.35, 0.38, Spring),
-                    (1.55, 0.32, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.35, 0.38, CB_OVERSHOOT),
+                    (1.55, 0.32, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 18.0, Spring),
-                    (1.55, 16.5, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.12, -3.5, EaseInCubic),
+                    (0.45, 18.0, CB_OVERSHOOT),
+                    (1.55, 16.5, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.45, -13.0, EaseOutCubic),
-                    (1.55, -10.0, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.45, -13.0, CB_SNAPPY),
+                    (1.55, -10.0, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.48, 6.5, EaseOutCubic),
-                    (1.55, 5.5, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.48, 6.5, CB_SNAPPY),
+                    (1.55, 5.5, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 58.0, Spring),
-                    (1.55, 52.0, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.45, 58.0, CB_OVERSHOOT),
+                    (1.55, 52.0, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.45, -42.0, EaseOutCubic),
-                    (1.55, -36.0, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.50, -42.0, CB_SNAPPY),
+                    (1.55, -36.0, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.54, -18.0, CB_OVERSHOOT),
+                    (1.55, -14.0, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_L_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.30, 0.0, Linear),
+                    (0.38, 3.0, CB_SNAPPY),
+                    (1.65, 3.0, Linear),
+                    (1.73, 0.0, CB_SILK),
+                    (2.20, 0.0, Linear),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.35, 0.96, EaseOutCubic),
-                    (1.55, 0.92, EaseInOut),
-                    (2.20, 0.3, EaseInOut),
+                    (0.35, 0.96, CB_SNAPPY),
+                    (1.55, 0.92, CB_SILK),
+                    (2.20, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_OPEN_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.38, 0.24, EaseOutCubic),
-                    (1.55, 0.18, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.38, 0.24, CB_SNAPPY),
+                    (1.55, 0.18, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_CHEEK_BLUSH, &[
                     (0.0, 0.0, Linear),
-                    (0.45, 0.48, EaseOutCubic),
-                    (1.55, 0.42, EaseInOut),
-                    (2.20, 0.0, EaseInOut),
+                    (0.45, 0.48, CB_SNAPPY),
+                    (1.55, 0.42, CB_SILK),
+                    (2.20, 0.0, CB_SILK),
                 ]),
             ],
         },
@@ -977,117 +1477,129 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "shy_fidget".into(),
             name: "害羞脸红扭捏".into(),
-            description: "双颊泛起满格红晕，轻低头斜瞥眼神、身体含蓄摇曳、双臂微收。".into(),
+            description: "双颊泛起满格红晕，轻低头斜瞥眼神、身体含蓄摇曳、双臂与手腕轻收。".into(),
             duration_sec: 3.0,
             looping: false,
             category: "emotion".into(),
             tracks: vec![
                 tr(PARAM_CHEEK_BLUSH, &[
                     (0.0, 0.0, Linear),
-                    (0.55, 1.0, EaseOutCubic),
+                    (0.55, 1.0, CB_SNAPPY),
                     (2.25, 1.0, Linear),
-                    (3.00, 0.20, EaseInOut),
+                    (3.00, 0.20, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.55, -16.0, EaseOutCubic),
-                    (1.55, -12.0, EaseInOut),
-                    (2.30, -14.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.55, -16.0, CB_SNAPPY),
+                    (1.55, -12.0, CB_SILK),
+                    (2.30, -14.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.65, -20.0, EaseInOut),
-                    (1.55, 14.0, EaseInOut),
-                    (2.30, -10.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.65, -20.0, CB_SILK),
+                    (1.55, 14.0, CB_SILK),
+                    (2.30, -10.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.65, -10.0, EaseInOut),
-                    (1.55, 9.0, EaseInOut),
-                    (2.30, -7.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.65, -10.0, CB_SILK),
+                    (1.55, 9.0, CB_SILK),
+                    (2.30, -7.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_X, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 0.78, EaseOutCubic),
-                    (1.55, -0.62, EaseInOut),
-                    (2.30, 0.45, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.60, 0.78, CB_SNAPPY),
+                    (1.55, -0.62, CB_SILK),
+                    (2.30, 0.45, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.60, -0.25, EaseInOut),
-                    (2.30, -0.18, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.60, -0.25, CB_SILK),
+                    (2.30, -0.18, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.75, -7.5, EaseInOut),
-                    (1.65, 7.5, EaseInOut),
-                    (2.35, -4.5, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.75, -7.5, CB_SILK),
+                    (1.65, 7.5, CB_SILK),
+                    (2.35, -4.5, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.75, -6.0, EaseInOut),
-                    (1.65, 6.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.75, -6.0, CB_SILK),
+                    (1.65, 6.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_SCALE, &[
                     (0.0, 1.0, Linear),
-                    (0.65, 0.96, EaseOutCubic),
-                    (2.30, 0.97, EaseInOut),
-                    (3.00, 1.0, EaseInOut),
+                    (0.65, 0.96, CB_SNAPPY),
+                    (2.30, 0.97, CB_SILK),
+                    (3.00, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.60, -16.0, EaseOutCubic),
-                    (2.30, -12.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.60, -16.0, CB_SNAPPY),
+                    (2.30, -12.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.60, -16.0, EaseOutCubic),
-                    (2.30, -12.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.60, -16.0, CB_SNAPPY),
+                    (2.30, -12.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 56.0, EaseOutCubic),
-                    (2.30, 48.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.65, 56.0, CB_SNAPPY),
+                    (2.30, 48.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 56.0, EaseOutCubic),
-                    (2.30, 48.0, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.65, 56.0, CB_SNAPPY),
+                    (2.30, 48.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.72, 16.0, CB_SILK),
+                    (2.30, 12.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.72, -16.0, CB_SILK),
+                    (2.30, -12.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_L_ANGLE, &[
                     (0.0, 0.0, Linear),
-                    (0.55, -0.52, EaseOutCubic),
-                    (2.30, -0.45, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.55, -0.52, CB_SNAPPY),
+                    (2.30, -0.45, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_R_ANGLE, &[
                     (0.0, 0.0, Linear),
-                    (0.55, -0.52, EaseOutCubic),
-                    (2.30, -0.45, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.55, -0.52, CB_SNAPPY),
+                    (2.30, -0.45, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.60, 0.12, EaseInOut),
-                    (1.65, 0.42, EaseInOut),
-                    (3.00, 0.3, EaseInOut),
+                    (0.60, 0.12, CB_SILK),
+                    (1.65, 0.42, CB_SILK),
+                    (3.00, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_PUCKER, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 0.30, EaseOutCubic),
-                    (2.30, 0.22, EaseInOut),
-                    (3.00, 0.0, EaseInOut),
+                    (0.60, 0.30, CB_SNAPPY),
+                    (2.30, 0.22, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
                 ]),
             ],
         },
@@ -1095,41 +1607,41 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "surprised_recoil".into(),
             name: "惊讶后仰".into(),
-            description: "身体微缩后仰、瞳孔紧缩再脉冲回弹、张口成 O 状、抬眉且双臂惊起微张。".into(),
+            description: "身体急缩后仰、瞳孔紧缩再脉冲回弹、张口成 O 状、抬眉且双臂惊起张手。".into(),
             duration_sec: 2.0,
             looping: false,
             category: "emotion".into(),
             tracks: vec![
                 tr(PARAM_BODY_SCALE, &[
                     (0.0, 1.0, Linear),
-                    (0.22, 0.90, EaseOutCubic),
-                    (1.05, 0.93, EaseInOut),
-                    (2.00, 1.0, EaseInOut),
+                    (0.22, 0.90, CB_SNAPPY),
+                    (1.05, 0.93, CB_SILK),
+                    (2.00, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.18, 0.20, EaseOutCubic),
-                    (0.50, -0.05, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.18, 0.20, CB_OVERSHOOT),
+                    (0.50, -0.05, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.24, 10.5, EaseOutCubic),
-                    (1.10, 7.5, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.24, 10.5, CB_SNAPPY),
+                    (1.10, 7.5, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.24, 15.0, EaseOutCubic),
-                    (1.10, 10.0, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.24, 15.0, CB_SNAPPY),
+                    (1.10, 10.0, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_PUPIL_SCALE, &[
                     (0.0, 0.0, Linear),
-                    (0.18, -0.78, EaseOutCubic),
-                    (0.65, -0.55, EaseInOut),
-                    (1.15, 0.30, Spring),
-                    (2.00, 0.0, EaseInOut),
+                    (0.18, -0.78, CB_SNAPPY),
+                    (0.65, -0.55, CB_SILK),
+                    (1.15, 0.30, CB_OVERSHOOT),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_OPEN, &[
                     (0.0, 1.0, Linear),
@@ -1141,57 +1653,71 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 ]),
                 tr(PARAM_MOUTH_OPEN_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.20, 0.90, EaseOutCubic),
-                    (1.10, 0.72, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.20, 0.90, CB_SNAPPY),
+                    (1.10, 0.72, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_PUCKER, &[
                     (0.0, 0.0, Linear),
-                    (0.22, 0.72, EaseOutCubic),
-                    (1.10, 0.58, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.22, 0.72, CB_SNAPPY),
+                    (1.10, 0.58, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.22, -0.25, EaseOutCubic),
-                    (1.15, -0.15, EaseInOut),
-                    (2.00, 0.3, EaseInOut),
+                    (0.22, -0.25, CB_SNAPPY),
+                    (1.15, -0.15, CB_SILK),
+                    (2.00, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_BROW_L_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.20, 0.95, EaseOutCubic),
-                    (1.10, 0.80, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.20, 0.95, CB_OVERSHOOT),
+                    (1.10, 0.80, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_R_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.20, 0.95, EaseOutCubic),
-                    (1.10, 0.80, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.20, 0.95, CB_OVERSHOOT),
+                    (1.10, 0.80, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.24, 48.0, Spring),
-                    (1.10, 36.0, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.24, 48.0, CB_OVERSHOOT),
+                    (1.10, 36.0, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.24, 48.0, Spring),
-                    (1.10, 36.0, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.24, 48.0, CB_OVERSHOOT),
+                    (1.10, 36.0, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.24, 38.0, EaseOutCubic),
-                    (1.10, 26.0, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.28, 38.0, CB_SNAPPY),
+                    (1.10, 26.0, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.24, 38.0, EaseOutCubic),
-                    (1.10, 26.0, EaseInOut),
-                    (2.00, 0.0, EaseInOut),
+                    (0.28, 38.0, CB_SNAPPY),
+                    (1.10, 26.0, CB_SILK),
+                    (2.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_L_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.16, 1.0, CB_SNAPPY),
+                    (1.25, 1.0, Linear),
+                    (1.33, 0.0, CB_SILK),
+                    (2.00, 0.0, Linear),
+                ]),
+                tr(PARAM_HAND_R_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.16, 1.0, CB_SNAPPY),
+                    (1.25, 1.0, Linear),
+                    (1.33, 0.0, CB_SILK),
+                    (2.00, 0.0, Linear),
                 ]),
             ],
         },
@@ -1199,90 +1725,104 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "bow_greet".into(),
             name: "优雅欠身致意".into(),
-            description: "上身温柔前倾俯首致意、轻闭双目含笑，片刻后从容起身复原。".into(),
+            description: "微抬胸蓄气后上身温柔前倾俯首致意、轻闭双目含笑，片刻后从容起身复原。".into(),
             duration_sec: 2.8,
             looping: false,
             category: "greeting".into(),
             tracks: vec![
                 tr(PARAM_BODY_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.90, -14.5, EaseInOut),
-                    (1.65, -14.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.22, 2.5, EaseInCubic),
+                    (0.90, -14.5, CB_SILK),
+                    (1.65, -14.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.95, -24.0, EaseInOut),
-                    (1.70, -23.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.24, 3.0, EaseInCubic),
+                    (0.98, -24.0, CB_SILK),
+                    (1.72, -23.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.95, -0.24, EaseInOut),
-                    (1.65, -0.22, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.95, -0.24, CB_SILK),
+                    (1.65, -0.22, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_SCALE, &[
                     (0.0, 1.0, Linear),
-                    (0.95, 1.045, EaseInOut),
-                    (1.65, 1.04, EaseInOut),
-                    (2.80, 1.0, EaseInOut),
+                    (0.95, 1.045, CB_SILK),
+                    (1.65, 1.04, CB_SILK),
+                    (2.80, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.65, 0.0, EaseInOut),
+                    (0.65, 0.0, CB_SILK),
                     (1.85, 0.0, Linear),
-                    (2.45, 1.0, EaseOutCubic),
+                    (2.45, 1.0, CB_SNAPPY),
                     (2.80, 1.0, Linear),
                 ]),
                 tr(PARAM_EYE_R_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.65, 0.0, EaseInOut),
+                    (0.65, 0.0, CB_SILK),
                     (1.85, 0.0, Linear),
-                    (2.45, 1.0, EaseOutCubic),
+                    (2.45, 1.0, CB_SNAPPY),
                     (2.80, 1.0, Linear),
                 ]),
                 tr(PARAM_EYE_L_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.70, 0.88, EaseOutCubic),
-                    (1.85, 0.85, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.70, 0.88, CB_SNAPPY),
+                    (1.85, 0.85, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.70, 0.88, EaseOutCubic),
-                    (1.85, 0.85, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.70, 0.88, CB_SNAPPY),
+                    (1.85, 0.85, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.75, 0.88, EaseInOut),
-                    (1.85, 0.85, EaseInOut),
-                    (2.80, 0.3, EaseInOut),
+                    (0.75, 0.88, CB_SILK),
+                    (1.85, 0.85, CB_SILK),
+                    (2.80, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.90, -12.0, EaseInOut),
-                    (1.70, -10.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.90, -12.0, CB_SILK),
+                    (1.70, -10.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.90, -12.0, EaseInOut),
-                    (1.70, -10.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.90, -12.0, CB_SILK),
+                    (1.70, -10.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.90, 38.0, EaseInOut),
-                    (1.70, 34.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.95, 38.0, CB_SILK),
+                    (1.70, 34.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.90, 38.0, EaseInOut),
-                    (1.70, 34.0, EaseInOut),
-                    (2.80, 0.0, EaseInOut),
+                    (0.95, 38.0, CB_SILK),
+                    (1.70, 34.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.98, 12.0, CB_SILK),
+                    (1.70, 10.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.98, -12.0, CB_SILK),
+                    (1.70, -10.0, CB_SILK),
+                    (2.80, 0.0, CB_SILK),
                 ]),
             ],
         },
@@ -1290,126 +1830,138 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "butterfly_twirl".into(),
             name: "月蝶旋身秀".into(),
-            description: "广角 ±34° 左右转头与 ±13° 立体扭腰，双臂舒展轻舞，充分激发裙摆与长发大弧度飘逸。".into(),
+            description: "广角 ±34° 左右转头与 ±13° 立体扭腰，双臂舒展轻舞与手腕错相柔摆，充分激发长发与裙摆飘逸。".into(),
             duration_sec: 3.6,
             looping: false,
             category: "dance".into(),
             tracks: vec![
                 tr(PARAM_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.85, -34.0, EaseInOut),
-                    (2.15, 34.0, EaseInOut),
-                    (2.95, -12.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.85, -34.0, CB_SILK),
+                    (2.15, 34.0, CB_SILK),
+                    (2.95, -12.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.85, 10.0, EaseInOut),
-                    (1.50, -6.0, EaseInOut),
-                    (2.20, 12.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.85, 10.0, CB_SILK),
+                    (1.50, -6.0, CB_SILK),
+                    (2.20, 12.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.85, -14.0, EaseInOut),
-                    (2.15, 14.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.88, -14.0, CB_SILK),
+                    (2.18, 14.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_X, &[
                     (0.0, 0.0, Linear),
-                    (0.90, -13.0, EaseInOut),
-                    (2.20, 13.0, EaseInOut),
-                    (3.00, -4.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.90, -13.0, CB_SILK),
+                    (2.20, 13.0, CB_SILK),
+                    (3.00, -4.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (0.90, -10.5, EaseInOut),
-                    (2.20, 10.5, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.90, -10.5, CB_SILK),
+                    (2.20, 10.5, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_POS_X, &[
                     (0.0, 0.0, Linear),
-                    (0.90, -0.26, EaseInOut),
-                    (2.20, 0.26, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.90, -0.26, CB_SILK),
+                    (2.20, 0.26, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.85, 0.16, EaseOutCubic),
-                    (1.50, 0.03, EaseInOut),
-                    (2.20, 0.18, EaseOutCubic),
-                    (3.60, 0.0, EaseInOut),
+                    (0.85, 0.16, CB_SNAPPY),
+                    (1.50, 0.03, CB_SILK),
+                    (2.20, 0.18, CB_SNAPPY),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_SCALE, &[
                     (0.0, 1.0, Linear),
-                    (1.50, 1.05, EaseInOut),
-                    (2.70, 1.03, EaseInOut),
-                    (3.60, 1.0, EaseInOut),
+                    (1.50, 1.05, CB_SILK),
+                    (2.70, 1.03, CB_SILK),
+                    (3.60, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.85, 82.0, Spring),
-                    (2.15, 48.0, EaseInOut),
-                    (2.85, 88.0, EaseOutCubic),
-                    (3.60, 0.0, EaseInOut),
+                    (0.85, 82.0, CB_OVERSHOOT),
+                    (2.15, 48.0, CB_SILK),
+                    (2.85, 88.0, CB_SNAPPY),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (0.85, 48.0, EaseOutCubic),
-                    (2.15, 84.0, Spring),
-                    (2.85, 58.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.85, 48.0, CB_SNAPPY),
+                    (2.15, 84.0, CB_OVERSHOOT),
+                    (2.85, 58.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_L_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.85, -20.0, EaseInOut),
-                    (2.15, 22.0, EaseInOut),
-                    (2.85, -18.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.92, -20.0, CB_SILK),
+                    (2.22, 22.0, CB_SILK),
+                    (2.92, -18.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (0.85, 22.0, EaseInOut),
-                    (2.15, -20.0, EaseInOut),
-                    (2.85, 16.0, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.92, 22.0, CB_SILK),
+                    (2.22, -20.0, CB_SILK),
+                    (2.92, 16.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.98, -28.0, CB_SILK),
+                    (2.28, 22.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.98, 22.0, CB_SILK),
+                    (2.28, -28.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_BALL_X, &[
                     (0.0, 0.0, Linear),
-                    (0.85, -0.58, EaseInOut),
-                    (2.15, 0.58, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.85, -0.58, CB_SILK),
+                    (2.15, 0.58, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_L_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.75, 0.68, EaseOutCubic),
-                    (2.70, 0.78, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.75, 0.68, CB_SNAPPY),
+                    (2.70, 0.78, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_SMILE, &[
                     (0.0, 0.0, Linear),
-                    (0.75, 0.68, EaseOutCubic),
-                    (2.70, 0.78, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (0.75, 0.68, CB_SNAPPY),
+                    (2.70, 0.78, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (0.80, 0.92, EaseOutCubic),
-                    (2.80, 0.88, EaseInOut),
-                    (3.60, 0.3, EaseInOut),
+                    (0.80, 0.92, CB_SNAPPY),
+                    (2.80, 0.88, CB_SILK),
+                    (3.60, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_OPEN_Y, &[
                     (0.0, 0.0, Linear),
-                    (1.50, 0.28, EaseInOut),
-                    (2.50, 0.34, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (1.50, 0.28, CB_SILK),
+                    (2.50, 0.34, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_CHEEK_BLUSH, &[
                     (0.0, 0.0, Linear),
-                    (1.20, 0.40, EaseOutCubic),
-                    (2.80, 0.35, EaseInOut),
-                    (3.60, 0.0, EaseInOut),
+                    (1.20, 0.40, CB_SNAPPY),
+                    (2.80, 0.35, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
                 ]),
             ],
         },
@@ -1417,88 +1969,468 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
         MotionClip {
             id: "sleepy_yawn".into(),
             name: "困倦打哈欠".into(),
-            description: "双眼慵懒微眯、缓缓张口嘟嘴打哈欠并轻晃身体，最后柔和复原。".into(),
+            description: "双眼慵懒微眯、轻掩嘴打哈欠并柔晃身体，最后柔和复原。".into(),
             duration_sec: 3.4,
             looping: false,
             category: "idle".into(),
             tracks: vec![
                 tr(PARAM_EYE_L_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.60, 0.30, EaseInOut),
-                    (1.65, 0.14, EaseInOut),
-                    (2.45, 0.38, EaseInOut),
-                    (3.40, 1.0, EaseInOut),
+                    (0.60, 0.30, CB_SILK),
+                    (1.65, 0.14, CB_SILK),
+                    (2.45, 0.38, CB_SILK),
+                    (3.40, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_EYE_R_OPEN, &[
                     (0.0, 1.0, Linear),
-                    (0.60, 0.30, EaseInOut),
-                    (1.65, 0.14, EaseInOut),
-                    (2.45, 0.38, EaseInOut),
-                    (3.40, 1.0, EaseInOut),
+                    (0.60, 0.30, CB_SILK),
+                    (1.65, 0.14, CB_SILK),
+                    (2.45, 0.38, CB_SILK),
+                    (3.40, 1.0, CB_SILK),
                 ]),
                 tr(PARAM_MOUTH_OPEN_Y, &[
                     (0.0, 0.0, Linear),
-                    (0.60, 0.16, EaseInOut),
-                    (1.55, 0.92, EaseInOut),
-                    (2.15, 0.82, EaseInOut),
-                    (2.90, 0.0, EaseOutCubic),
+                    (0.60, 0.16, CB_SILK),
+                    (1.55, 0.92, CB_SILK),
+                    (2.15, 0.82, CB_SILK),
+                    (2.90, 0.0, CB_SNAPPY),
                     (3.40, 0.0, Linear),
                 ]),
                 tr(PARAM_MOUTH_PUCKER, &[
                     (0.0, 0.0, Linear),
-                    (0.65, 0.25, EaseInOut),
-                    (1.55, 0.78, EaseInOut),
-                    (2.15, 0.68, EaseInOut),
-                    (2.95, 0.0, EaseOutCubic),
+                    (0.65, 0.25, CB_SILK),
+                    (1.55, 0.78, CB_SILK),
+                    (2.15, 0.68, CB_SILK),
+                    (2.95, 0.0, CB_SNAPPY),
                     (3.40, 0.0, Linear),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
                     (0.0, 0.3, Linear),
-                    (1.55, -0.22, EaseInOut),
-                    (2.55, 0.12, EaseInOut),
-                    (3.40, 0.3, EaseInOut),
+                    (1.55, -0.22, CB_SILK),
+                    (2.55, 0.12, CB_SILK),
+                    (3.40, 0.3, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Y, &[
                     (0.0, 0.0, Linear),
-                    (1.50, 15.0, EaseInOut),
-                    (2.50, -8.5, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.50, 15.0, CB_SILK),
+                    (2.50, -8.5, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (1.10, 9.5, EaseInOut),
-                    (2.35, -8.0, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.10, 9.5, CB_SILK),
+                    (2.35, -8.0, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BODY_ANGLE_Z, &[
                     (0.0, 0.0, Linear),
-                    (1.15, 5.0, EaseInOut),
-                    (2.35, -4.5, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.15, 5.0, CB_SILK),
+                    (2.35, -4.5, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_L_ANGLE, &[
                     (0.0, 0.0, Linear),
-                    (1.40, -0.45, EaseInOut),
-                    (2.60, -0.25, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.40, -0.45, CB_SILK),
+                    (2.60, -0.25, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_BROW_R_ANGLE, &[
                     (0.0, 0.0, Linear),
-                    (1.40, -0.45, EaseInOut),
-                    (2.60, -0.25, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.40, -0.45, CB_SILK),
+                    (2.60, -0.25, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_SHOULDER, &[
                     (0.0, 0.0, Linear),
-                    (1.00, -14.0, EaseInOut),
-                    (2.20, -10.0, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.00, -14.0, CB_SILK),
+                    (2.20, -10.0, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
                 ]),
                 tr(PARAM_ARM_R_ELBOW, &[
                     (0.0, 0.0, Linear),
-                    (1.05, 86.0, EaseOutCubic),
-                    (2.20, 74.0, EaseInOut),
-                    (3.40, 0.0, EaseInOut),
+                    (1.05, 86.0, CB_SNAPPY),
+                    (2.20, 74.0, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (1.12, 18.0, CB_SILK),
+                    (2.20, 14.0, CB_SILK),
+                    (3.40, 0.0, CB_SILK),
+                ]),
+            ],
+        },
+        // 11. 【v4 旗舰】双手比心（3.2s，双臂对称高抬于胸前锁骨下方汇合 + 比心手势槽 2 + 弯月红晕）
+        MotionClip {
+            id: "heart_hands".into(),
+            name: "双手比心".into(),
+            description: "蓄力微沉后双臂对称抬举并于胸前锁骨下方汇合，腕部柔美微旋切换比心手势，搭配弯月笑眼与温暖红晕。".into(),
+            duration_sec: 3.2,
+            looping: false,
+            category: "gesture".into(),
+            tracks: vec![
+                tr(PARAM_ARM_L_SHOULDER, &[
+                    (0.0, 0.0, Linear),
+                    (0.18, -10.0, EaseInCubic),
+                    (0.68, 86.0, CB_OVERSHOOT),   // 对称抬肩让双肘置于胸侧舒展弧位
+                    (1.50, 90.0, CB_SILK),
+                    (2.35, 86.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_SHOULDER, &[
+                    (0.0, 0.0, Linear),
+                    (0.18, -10.0, EaseInCubic),
+                    (0.70, 86.0, CB_OVERSHOOT),
+                    (1.52, 90.0, CB_SILK),
+                    (2.35, 86.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_ELBOW, &[
+                    (0.0, 0.0, Linear),
+                    (0.75, -106.0, CB_OVERSHOOT), // 向上内折令双腕于锁骨下方对称汇合
+                    (1.50, -108.0, CB_SILK),
+                    (2.35, -104.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_ELBOW, &[
+                    (0.0, 0.0, Linear),
+                    (0.77, -106.0, CB_OVERSHOOT),
+                    (1.52, -108.0, CB_SILK),
+                    (2.35, -104.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.82, -48.0, CB_OVERSHOOT),  // 双腕向下内扣，令两只比心手在锁骨下指尖轻触拼出清晰桃心
+                    (2.35, -44.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.84, -48.0, CB_OVERSHOOT),
+                    (2.35, -44.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_L_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.42, 0.0, Linear),
+                    (0.50, 2.0, CB_SNAPPY), // 80ms 平滑切至比心手势槽 2
+                    (2.42, 2.0, Linear),
+                    (2.50, 0.0, CB_SILK),
+                    (3.20, 0.0, Linear),
+                ]),
+                tr(PARAM_HAND_R_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.42, 0.0, Linear),
+                    (0.50, 2.0, CB_SNAPPY),
+                    (2.42, 2.0, Linear),
+                    (2.50, 0.0, CB_SILK),
+                    (3.20, 0.0, Linear),
+                ]),
+                tr(PARAM_BODY_SCALE, &[
+                    (0.0, 1.0, Linear),
+                    (0.18, 0.985, EaseInCubic),
+                    (0.72, 1.03, CB_OVERSHOOT),
+                    (2.35, 1.025, CB_SILK),
+                    (3.20, 1.0, CB_SILK),
+                ]),
+                tr(PARAM_BODY_POS_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.18, -0.05, EaseInCubic),
+                    (0.70, 0.08, CB_OVERSHOOT),
+                    (2.35, 0.05, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ANGLE_Z, &[
+                    (0.0, 0.0, Linear),
+                    (0.75, 11.0, CB_OVERSHOOT),
+                    (1.65, -9.0, CB_SILK),
+                    (2.40, 8.0, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_EYE_L_SMILE, &[
+                    (0.0, 0.0, Linear),
+                    (0.55, 0.95, CB_SNAPPY),
+                    (2.40, 0.90, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_EYE_R_SMILE, &[
+                    (0.0, 0.0, Linear),
+                    (0.55, 0.95, CB_SNAPPY),
+                    (2.40, 0.90, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_EYE_L_OPEN, &[
+                    (0.0, 1.0, Linear),
+                    (0.60, 0.25, CB_SNAPPY),
+                    (2.35, 0.30, CB_SILK),
+                    (3.20, 1.0, CB_SILK),
+                ]),
+                tr(PARAM_EYE_R_OPEN, &[
+                    (0.0, 1.0, Linear),
+                    (0.60, 0.25, CB_SNAPPY),
+                    (2.35, 0.30, CB_SILK),
+                    (3.20, 1.0, CB_SILK),
+                ]),
+                tr(PARAM_MOUTH_FORM, &[
+                    (0.0, 0.3, Linear),
+                    (0.50, 1.0, CB_SNAPPY),
+                    (2.40, 0.95, CB_SILK),
+                    (3.20, 0.3, CB_SILK),
+                ]),
+                tr(PARAM_CHEEK_BLUSH, &[
+                    (0.0, 0.0, Linear),
+                    (0.65, 0.85, CB_SNAPPY),
+                    (2.40, 0.72, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                ]),
+            ],
+        },
+        // 12. 【v4 旗舰】单手优雅指点解说（3.0s，右臂胸侧微屈上抬 + 指点手势槽 4 + 节奏点头解说）
+        MotionClip {
+            id: "point_explain".into(),
+            name: "单手优雅指点解说".into(),
+            description: "右臂轻抬并自然屈肘令前臂斜向上偏外 45°，切换指点手势槽落于安全黄金区，配合腕部节奏微扬、头部轻点解说。".into(),
+            duration_sec: 3.0,
+            looping: false,
+            category: "gesture".into(),
+            tracks: vec![
+                tr(PARAM_ARM_R_SHOULDER, &[
+                    (0.0, 0.0, Linear),
+                    (0.14, -8.0, EaseInCubic),
+                    (0.55, 42.0, CB_OVERSHOOT),   // 回收肩角确保整条臂与食指100%在安全画布内
+                    (1.30, 48.0, CB_SILK),
+                    (2.05, 42.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_ELBOW, &[
+                    (0.0, 0.0, Linear),
+                    (0.60, -82.0, CB_SNAPPY),     // 优雅向上屈肘，前臂斜向上偏外 45°
+                    (1.15, -72.0, CB_OVERSHOOT),  // 强调重点轻点前伸
+                    (1.65, -86.0, CB_SILK),
+                    (2.15, -74.0, CB_OVERSHOOT),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (0.66, 16.0, CB_OVERSHOOT),
+                    (1.22, -6.0, CB_SNAPPY),
+                    (1.72, 14.0, CB_SILK),
+                    (2.22, -4.0, CB_SNAPPY),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_R_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.32, 0.0, Linear),
+                    (0.40, 4.0, CB_SNAPPY), // 80ms 切换至指点手势槽 4 (Point)
+                    (2.35, 4.0, Linear),
+                    (2.43, 0.0, CB_SILK),
+                    (3.00, 0.0, Linear),
+                ]),
+                tr(PARAM_ARM_L_SHOULDER, &[
+                    (0.0, 0.0, Linear),
+                    (0.60, -8.0, CB_SILK),
+                    (2.25, -6.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_ELBOW, &[
+                    (0.0, 0.0, Linear),
+                    (0.65, 32.0, CB_SILK),
+                    (2.25, 26.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ANGLE_X, &[
+                    (0.0, 0.0, Linear),
+                    (0.55, -12.0, CB_SNAPPY),
+                    (1.40, 6.0, CB_SILK),
+                    (2.20, -8.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ANGLE_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.55, 6.0, CB_SNAPPY),
+                    (1.10, -5.0, CB_SNAPPY), // 解说节奏轻点头
+                    (1.65, 5.0, CB_SILK),
+                    (2.15, -4.0, CB_SNAPPY),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ANGLE_Z, &[
+                    (0.0, 0.0, Linear),
+                    (0.60, -8.5, CB_SILK),
+                    (2.20, -6.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_BODY_ANGLE_X, &[
+                    (0.0, 0.0, Linear),
+                    (0.62, -5.0, CB_SILK),
+                    (2.20, -4.0, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_BROW_L_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.55, 0.36, CB_SNAPPY),
+                    (2.20, 0.25, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_BROW_R_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.55, 0.36, CB_SNAPPY),
+                    (2.20, 0.25, CB_SILK),
+                    (3.00, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_MOUTH_FORM, &[
+                    (0.0, 0.3, Linear),
+                    (0.45, 0.72, CB_SNAPPY),
+                    (2.30, 0.68, CB_SILK),
+                    (3.00, 0.3, CB_SILK),
+                ]),
+                tr(PARAM_MOUTH_OPEN_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.60, 0.34, CB_SNAPPY),
+                    (1.10, 0.14, CB_SILK),
+                    (1.55, 0.42, CB_SNAPPY),
+                    (2.15, 0.18, CB_SILK),
+                    (2.65, 0.0, CB_SILK),
+                    (3.00, 0.0, Linear),
+                ]),
+            ],
+        },
+        // 13. 【v4 旗舰】自然舒展伸懒腰（3.6s，先微俯蓄力 -> 双臂高举伸展 + 舒张手势槽 1 + 惬意闭眼）
+        MotionClip {
+            id: "gentle_stretch".into(),
+            name: "自然舒展伸懒腰".into(),
+            description: "先微俯身收臂蓄力，再双臂舒展高举过肩、手腕外展张手、胸腔深吸气上挺并惬意闭眼微笑。".into(),
+            duration_sec: 3.6,
+            looping: false,
+            category: "idle".into(),
+            tracks: vec![
+                tr(PARAM_ARM_L_SHOULDER, &[
+                    (0.0, 0.0, Linear),
+                    (0.32, -16.0, EaseInCubic),    // 预备反冲收肩
+                    (1.25, 118.0, CB_OVERSHOOT),   // 双臂尽情高举舒展
+                    (2.20, 112.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_SHOULDER, &[
+                    (0.0, 0.0, Linear),
+                    (0.32, -16.0, EaseInCubic),
+                    (1.30, 116.0, CB_OVERSHOOT),
+                    (2.25, 110.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_ELBOW, &[
+                    (0.0, 0.0, Linear),
+                    (0.35, 36.0, EaseInCubic),
+                    (1.35, -18.0, CB_SILK),
+                    (2.25, -12.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_ELBOW, &[
+                    (0.0, 0.0, Linear),
+                    (0.35, 36.0, EaseInCubic),
+                    (1.40, -18.0, CB_SILK),
+                    (2.30, -12.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_L_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (1.40, -32.0, CB_OVERSHOOT),
+                    (2.30, -24.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ARM_R_WRIST, &[
+                    (0.0, 0.0, Linear),
+                    (1.45, 32.0, CB_OVERSHOOT),
+                    (2.35, 24.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_HAND_L_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.65, 0.0, Linear),
+                    (0.73, 1.0, CB_SNAPPY),
+                    (2.50, 1.0, Linear),
+                    (2.58, 0.0, CB_SILK),
+                    (3.60, 0.0, Linear),
+                ]),
+                tr(PARAM_HAND_R_GESTURE, &[
+                    (0.0, 0.0, Linear),
+                    (0.65, 0.0, Linear),
+                    (0.73, 1.0, CB_SNAPPY),
+                    (2.50, 1.0, Linear),
+                    (2.58, 0.0, CB_SILK),
+                    (3.60, 0.0, Linear),
+                ]),
+                tr(PARAM_BODY_POS_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.32, -0.10, EaseInCubic),
+                    (1.30, 0.28, CB_SILK),
+                    (2.25, 0.22, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_BODY_ANGLE_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.32, -5.0, EaseInCubic),
+                    (1.35, 11.0, CB_SILK),
+                    (2.25, 9.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_BODY_ANGLE_Z, &[
+                    (0.0, 0.0, Linear),
+                    (1.25, 5.5, CB_SILK),
+                    (2.15, -5.5, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ANGLE_Y, &[
+                    (0.0, 0.0, Linear),
+                    (0.32, -6.0, EaseInCubic),
+                    (1.38, 16.0, CB_SILK),
+                    (2.30, 12.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_ANGLE_Z, &[
+                    (0.0, 0.0, Linear),
+                    (1.30, 8.0, CB_SILK),
+                    (2.20, -8.0, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_EYE_L_OPEN, &[
+                    (0.0, 1.0, Linear),
+                    (0.90, 0.0, CB_SILK),
+                    (2.35, 0.0, Linear),
+                    (3.10, 1.0, CB_SNAPPY),
+                    (3.60, 1.0, Linear),
+                ]),
+                tr(PARAM_EYE_R_OPEN, &[
+                    (0.0, 1.0, Linear),
+                    (0.90, 0.0, CB_SILK),
+                    (2.35, 0.0, Linear),
+                    (3.10, 1.0, CB_SNAPPY),
+                    (3.60, 1.0, Linear),
+                ]),
+                tr(PARAM_EYE_L_SMILE, &[
+                    (0.0, 0.0, Linear),
+                    (0.95, 0.85, CB_SILK),
+                    (2.40, 0.80, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_EYE_R_SMILE, &[
+                    (0.0, 0.0, Linear),
+                    (0.95, 0.85, CB_SILK),
+                    (2.40, 0.80, CB_SILK),
+                    (3.60, 0.0, CB_SILK),
+                ]),
+                tr(PARAM_MOUTH_FORM, &[
+                    (0.0, 0.3, Linear),
+                    (1.00, 0.85, CB_SILK),
+                    (2.50, 0.78, CB_SILK),
+                    (3.60, 0.3, CB_SILK),
+                ]),
+                tr(PARAM_MOUTH_OPEN_Y, &[
+                    (0.0, 0.0, Linear),
+                    (1.30, 0.32, CB_SILK),
+                    (2.35, 0.16, CB_SILK),
+                    (3.20, 0.0, CB_SILK),
+                    (3.60, 0.0, Linear),
                 ]),
             ],
         },

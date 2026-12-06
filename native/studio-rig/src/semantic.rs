@@ -1,15 +1,17 @@
-//! 中 / 英 / 日 / 韩 四语种部位语义识别器。
+//! 中 / 英 / 日 / 韩 四语种商业级（60–80+ 层标准）部位语义识别器。
 //!
 //! 特性：
 //! - 剥离 Photoshop/CSP 常见副本与编号后缀（`拷贝` / `副本` / `copy` / `のコピー` / `복사본` / `_01` / `(2)` 等）；
+//! - 保留互斥手势槽编号（`Hand_L_0..5` / `左手势1` / `hand_gesture_r_2` 等 -> `HandGestureSlot`）；
 //! - 文件夹路径上下文继承（如在 `眼睛`/`Eye`/`目`/`눈` 文件夹下的 `高光` 识别为 `EyeHighlight`）；
 //! - Alpha 包围盒质心角色左右消歧（严格遵循行业标准：角色左侧在画面右侧 `x > face_cx`，
 //!   角色右侧在画面左侧 `x < face_cx`；横跨中轴线的双眼/双发合层保持双侧语义）；
-//! - 支持热加载 `semantic_pack` 插件追加自定义词典/关键字规则并高优先级覆盖。
+//! - 支持热加载 `semantic_pack` 插件追加自定义词典/关键字规则并高优先级覆盖；
+//! - 100% 向后兼容 SoulRig v1/v2/v3 旧版图层命名。
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::SemanticPart;
+use crate::ir::{BodySide, SemanticPart};
 use crate::psd::PsdLayer;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,13 +54,8 @@ enum Side {
 /// 剥离副本/编号/括号修饰后缀并统一小写。
 pub fn normalize_layer_name(raw: &str) -> String {
     let mut s = raw.trim().to_lowercase();
-    // 统一全角括号与常见分隔符
-    s = s
-        .replace('（', "(")
-        .replace('）', ")")
-        .replace('　', " ");
+    s = s.replace('（', "(").replace('）', ")").replace('　', " ");
 
-    // 循环剥离尾部副本标记和编号
     loop {
         let before = s.clone();
         s = s.trim().to_string();
@@ -68,7 +65,9 @@ pub fn normalize_layer_name(raw: &str) -> String {
             if s.ends_with(')') && open > 0 {
                 let inside = s[open + 1..s.len() - 1].trim();
                 let is_noise = inside.is_empty()
-                    || inside.chars().all(|c| c.is_ascii_digit() || c.is_whitespace())
+                    || inside
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c.is_whitespace())
                     || inside.contains("copy")
                     || inside.contains("拷贝")
                     || inside.contains("副本")
@@ -81,7 +80,6 @@ pub fn normalize_layer_name(raw: &str) -> String {
             }
         }
 
-        // 剥离尾部副本词
         let copy_suffixes = [
             "のコピー",
             "コピー",
@@ -134,7 +132,6 @@ pub fn normalize_layer_name(raw: &str) -> String {
 
 fn detect_explicit_side(name_norm: &str, folder_norm: &str) -> Side {
     let check_text = |text: &str| -> Side {
-        // 避免把 "highlight" 里的 "l" 或 "right" 误判：中文/日文/韩文直接子串，英文用边界 token
         let has_cjk_left = text.contains('左') || text.contains("왼") || text.contains("ひだり");
         let has_cjk_right = text.contains('右') || text.contains("오른") || text.contains("みぎ");
         if has_cjk_left && !has_cjk_right {
@@ -156,7 +153,6 @@ fn detect_explicit_side(name_norm: &str, folder_norm: &str) -> Side {
         if has_en_right && !has_en_left {
             return Side::Right;
         }
-        // 兼容驼峰末尾如 EyeL / EyeR / HairSideL
         if text.ends_with("_l") || text.ends_with("-l") || text.ends_with(".l") {
             return Side::Left;
         }
@@ -173,6 +169,14 @@ fn detect_explicit_side(name_norm: &str, folder_norm: &str) -> Side {
     check_text(folder_norm)
 }
 
+fn detect_explicit_center(text: &str) -> bool {
+    if text.contains('中') || text.contains("중앙") || text.contains("中央") || text.contains("まんなか") {
+        return true;
+    }
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == "c" || tok == "center" || tok == "mid" || tok == "middle")
+}
+
 fn contains_any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| text.contains(p))
 }
@@ -182,47 +186,149 @@ fn has_ascii_word(text: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
-fn apply_side(base: SemanticPart, side: Side) -> SemanticPart {
-    match (base, side) {
-        (SemanticPart::HairSide, Side::Left) => SemanticPart::HairSideLeft,
-        (SemanticPart::HairSide, Side::Right) => SemanticPart::HairSideRight,
-        (SemanticPart::Ear, Side::Left) => SemanticPart::EarLeft,
-        (SemanticPart::Ear, Side::Right) => SemanticPart::EarRight,
-        (SemanticPart::Eyebrow, Side::Left) => SemanticPart::EyebrowLeft,
-        (SemanticPart::Eyebrow, Side::Right) => SemanticPart::EyebrowRight,
-        (SemanticPart::EyeWhite, Side::Left) => SemanticPart::EyeWhiteLeft,
-        (SemanticPart::EyeWhite, Side::Right) => SemanticPart::EyeWhiteRight,
-        (SemanticPart::EyeIris, Side::Left) => SemanticPart::EyeIrisLeft,
-        (SemanticPart::EyeIris, Side::Right) => SemanticPart::EyeIrisRight,
-        (SemanticPart::EyeHighlight, Side::Left) => SemanticPart::EyeHighlightLeft,
-        (SemanticPart::EyeHighlight, Side::Right) => SemanticPart::EyeHighlightRight,
-        (SemanticPart::EyeLash, Side::Left) => SemanticPart::EyeLashLeft,
-        (SemanticPart::EyeLash, Side::Right) => SemanticPart::EyeLashRight,
-        (SemanticPart::ArmUpper, Side::Left) => SemanticPart::ArmUpperLeft,
-        (SemanticPart::ArmUpper, Side::Right) => SemanticPart::ArmUpperRight,
-        (SemanticPart::ArmForearm, Side::Left) => SemanticPart::ArmForearmLeft,
-        (SemanticPart::ArmForearm, Side::Right) => SemanticPart::ArmForearmRight,
-        _ => base,
+/// 在编号剥离之前探测互斥手势槽（如 `Hand_L_0`、`HandGesture_R_2`、`左手势3`、`手のポーズ_L_1`、`손제스처_R_4`）。
+fn detect_hand_gesture_slot(raw_name: &str, folder_norm: &str) -> Option<(BodySide, u8)> {
+    let low = raw_name
+        .trim()
+        .to_lowercase()
+        .replace('（', "(")
+        .replace('）', ")")
+        .replace('　', " ");
+    let in_hand_folder = contains_any(
+        folder_norm,
+        &["手势", "手部", "gesture", "hand", "手のポーズ", "제스처", "손"],
+    );
+    let is_gesture_kw = contains_any(
+        &low,
+        &[
+            "手势",
+            "gesture",
+            "hand_slot",
+            "handslot",
+            "hand_pose",
+            "handpose",
+            "手のポーズ",
+            "ハンドポーズ",
+            "손제스처",
+            "제스처",
+        ],
+    );
+    let is_hand_kw = has_ascii_word(&low, "hand")
+        || low.contains("hand_")
+        || low.contains("手掌")
+        || low.contains("左手")
+        || low.contains("右手")
+        || low.contains("손");
+
+    if !is_gesture_kw && !is_hand_kw && !in_hand_folder {
+        return None;
     }
+
+    // 解析末尾或 `slot` 后的 0..=5 槽位数字
+    let mut slot: Option<u8> = None;
+    for tok in low.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()) {
+        if let Some(rest) = tok.strip_prefix("slot") {
+            if let Ok(n) = rest.parse::<u8>() {
+                if n <= 5 {
+                    slot = Some(n);
+                }
+            }
+        } else if let Some(rest) = tok.strip_prefix("gesture") {
+            if let Ok(n) = rest.parse::<u8>() {
+                if n <= 5 {
+                    slot = Some(n);
+                }
+            }
+        } else if let Some(rest) = tok.strip_prefix("pose") {
+            if let Ok(n) = rest.parse::<u8>() {
+                if n <= 5 {
+                    slot = Some(n);
+                }
+            }
+        }
+    }
+    if slot.is_none() {
+        let digits: String = low
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if !digits.is_empty() && digits.len() <= 2 {
+            let prefix = &low[..low.len() - digits.len()];
+            let separated = prefix.ends_with('_')
+                || prefix.ends_with('-')
+                || prefix.ends_with(' ')
+                || prefix.ends_with("手势")
+                || prefix.ends_with("手")
+                || prefix.ends_with("slot")
+                || prefix.ends_with("pose")
+                || prefix.ends_with("gesture")
+                || prefix.ends_with("제스처");
+            if separated {
+                if let Ok(n) = digits.parse::<u8>() {
+                    if n <= 5 {
+                        slot = Some(n);
+                    }
+                }
+            }
+        }
+    }
+
+    let slot_index = slot?;
+    let side = match detect_explicit_side(&low, folder_norm) {
+        Side::Left => BodySide::Left,
+        Side::Right => BodySide::Right,
+        Side::None => BodySide::Center,
+    };
+    Some((side, slot_index))
+}
+
+fn apply_side(base: SemanticPart, side: Side) -> SemanticPart {
+    let body_side = match side {
+        Side::Left => BodySide::Left,
+        Side::Right => BodySide::Right,
+        Side::None => return base,
+    };
+    base.with_side(body_side)
 }
 
 fn is_bilateral_base(part: SemanticPart) -> bool {
     matches!(
         part,
         SemanticPart::HairSide
+            | SemanticPart::HairSideInner
+            | SemanticPart::HairSideOuter
             | SemanticPart::Ear
             | SemanticPart::Eyebrow
             | SemanticPart::EyeWhite
+            | SemanticPart::EyeScleraShadow
             | SemanticPart::EyeIris
+            | SemanticPart::EyePupil
             | SemanticPart::EyeHighlight
             | SemanticPart::EyeLash
+            | SemanticPart::EyeLashLower
+            | SemanticPart::EyelidSkinUpper
+            | SemanticPart::EyelidSkinLower
+            | SemanticPart::EyelidCrease
+            | SemanticPart::ShoulderCap
             | SemanticPart::ArmUpper
             | SemanticPart::ArmForearm
+            | SemanticPart::SleeveCuff
+            | SemanticPart::ArmWrist
+            | SemanticPart::Hand
+            | SemanticPart::HandGestureSlot {
+                side: BodySide::Center,
+                ..
+            }
     )
 }
 
 /// 分类单个基础部位（尚未做质心左右消歧）
 fn classify_base(
+    raw_name: &str,
     name_norm: &str,
     folder_norm: &str,
     custom_rules: &[SemanticPackRule],
@@ -260,9 +366,147 @@ fn classify_base(
     let in_mouth_folder = contains_any(folder_norm, &["嘴", "口", "mouth", "lip", "입"]);
     let in_hair_folder = contains_any(folder_norm, &["发", "髪", "hair", "머리"]);
     let in_brow_folder = contains_any(folder_norm, &["眉", "brow", "まゆ", "눈썹"]);
-    let in_arm_folder = contains_any(folder_norm, &["臂", "手", "arm", "腕", "팔"]);
+    let in_arm_folder = contains_any(folder_norm, &["臂", "手", "arm", "腕", "팔", "손"]);
 
-    // 2. 高特异度部位优先（眼高光、睫毛、瞳孔、眼白、牙齿、舌头、口腔、发饰、眉毛）
+    // 1.5 优先识别互斥手势槽（保留末尾槽位编号 0..=5）
+    if let Some((side, slot_index)) = detect_hand_gesture_slot(raw_name, folder_norm) {
+        return (
+            SemanticPart::HandGestureSlot { side, slot_index },
+            0.97,
+            "builtin:hand_gesture_slot".into(),
+        );
+    }
+
+    // 2. 商业一线眼部精细拆层（眼白阴影、上下眼睑肉色遮罩、双眼皮、下睫毛、瞳仁、眼高光、上睫毛、虹膜、眼白）
+    if contains_any(
+        name_norm,
+        &[
+            "眼白阴影",
+            "巩膜阴影",
+            "白眼阴影",
+            "eye_sclera_shadow",
+            "eye sclera shadow",
+            "sclera_shadow",
+            "sclera shadow",
+            "eyewhite_shadow",
+            "白目影",
+            "白目の影",
+            "흰자그림자",
+        ],
+    ) {
+        return (
+            SemanticPart::EyeScleraShadow,
+            0.97,
+            "builtin:eye_sclera_shadow".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "上眼睑遮罩",
+            "上眼皮肉色",
+            "上眼皮遮罩",
+            "上眼皮",
+            "上眼睑肉",
+            "eyelid_skin_upper",
+            "eyelid skin upper",
+            "upper_eyelid_skin",
+            "upper eyelid skin",
+            "eyelid_upper_skin",
+            "上まぶた肌",
+            "上瞼肌",
+            "위눈꺼풀피부",
+            "위눈꺼풀",
+        ],
+    ) {
+        return (
+            SemanticPart::EyelidSkinUpper,
+            0.97,
+            "builtin:eyelid_skin_upper".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "下眼睑遮罩",
+            "下眼皮肉色",
+            "下眼皮遮罩",
+            "下眼皮",
+            "下眼睑肉",
+            "卧蚕遮罩",
+            "eyelid_skin_lower",
+            "eyelid skin lower",
+            "lower_eyelid_skin",
+            "lower eyelid skin",
+            "eyelid_lower_skin",
+            "下まぶた肌",
+            "下瞼肌",
+            "아래눈꺼풀피부",
+            "아래눈꺼풀",
+        ],
+    ) {
+        return (
+            SemanticPart::EyelidSkinLower,
+            0.97,
+            "builtin:eyelid_skin_lower".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "双眼皮",
+            "眼褶",
+            "眼睑褶",
+            "眼皮褶",
+            "eyelid_crease",
+            "eyelid crease",
+            "double_eyelid",
+            "double eyelid",
+            "crease",
+            "二重",
+            "二重線",
+            "まぶた線",
+            "쌍꺼풀",
+            "눈꺼풀선",
+        ],
+    ) {
+        return (
+            SemanticPart::EyelidCrease,
+            0.96,
+            "builtin:eyelid_crease".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "下睫毛",
+            "下眼线",
+            "下眼睑线",
+            "eyelash_lower",
+            "eyelash lower",
+            "eye_lash_lower",
+            "eye lash lower",
+            "lower_lash",
+            "lower lash",
+            "lower_eyelash",
+            "下まつげ",
+            "下まつ毛",
+            "下アイライン",
+            "아래속눈썹",
+            "언더아이라인",
+        ],
+    ) {
+        return (
+            SemanticPart::EyeLashLower,
+            0.96,
+            "builtin:eye_lash_lower".into(),
+        );
+    }
+
     if contains_any(
         name_norm,
         &[
@@ -270,6 +514,7 @@ fn classify_base(
             "眸光",
             "星光",
             "eye highlight",
+            "eye_highlight",
             "eyehighlight",
             "catchlight",
             "eye shine",
@@ -279,10 +524,22 @@ fn classify_base(
     ) || (in_eye_folder
         && contains_any(
             name_norm,
-            &["高光", "highlight", "specular", "shine", "ハイライト", "하이라이트", "光"],
+            &[
+                "高光",
+                "highlight",
+                "specular",
+                "shine",
+                "ハイライト",
+                "하이라이트",
+                "光",
+            ],
         ))
     {
-        return (SemanticPart::EyeHighlight, 0.96, "builtin:eye_highlight".into());
+        return (
+            SemanticPart::EyeHighlight,
+            0.96,
+            "builtin:eye_highlight".into(),
+        );
     }
 
     if contains_any(
@@ -293,6 +550,7 @@ fn classify_base(
             "眼睑",
             "眼眶",
             "eyelash",
+            "eye_lash",
             "lash",
             "eyeliner",
             "eyelid",
@@ -304,6 +562,26 @@ fn classify_base(
         ],
     ) {
         return (SemanticPart::EyeLash, 0.96, "builtin:eye_lash".into());
+    }
+
+    // 独立瞳仁核心（保留旧版 "瞳孔" / "iris" / "눈동자" 向后兼容归 EyeIris）
+    if contains_any(
+        name_norm,
+        &[
+            "瞳仁",
+            "瞳心",
+            "黑瞳",
+            "核心瞳孔",
+            "eye_pupil",
+            "eye pupil",
+            "pupil_core",
+            "pupil core",
+            "瞳の中心",
+            "동공핵",
+            "동공중심",
+        ],
+    ) {
+        return (SemanticPart::EyePupil, 0.96, "builtin:eye_pupil".into());
     }
 
     if contains_any(
@@ -334,6 +612,7 @@ fn classify_base(
             "白眼",
             "sclera",
             "eye white",
+            "eye_white",
             "eyewhite",
             "white of eye",
             "白目",
@@ -346,10 +625,86 @@ fn classify_base(
         return (SemanticPart::EyeWhite, 0.96, "builtin:eye_white".into());
     }
 
+    // 2.5 商业一线嘴部精细拆层（上下唇肉色遮罩、上下牙、舌头、口腔）
     if contains_any(
         name_norm,
-        &["牙齿", "上牙", "下牙", "牙", "teeth", "tooth", "歯", "치아", "이빨"],
+        &[
+            "上唇遮罩",
+            "上唇肉色",
+            "上嘴唇皮肤",
+            "mouth_upper_skin",
+            "mouth upper skin",
+            "upper_lip_skin",
+            "upper lip skin",
+            "上唇肌",
+            "윗입술피부",
+        ],
     ) {
+        return (
+            SemanticPart::MouthUpperSkin,
+            0.96,
+            "builtin:mouth_upper_skin".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "下唇遮罩",
+            "下唇肉色",
+            "下嘴唇皮肤",
+            "mouth_lower_skin",
+            "mouth lower skin",
+            "lower_lip_skin",
+            "lower lip skin",
+            "下唇肌",
+            "아랫입술피부",
+        ],
+    ) {
+        return (
+            SemanticPart::MouthLowerSkin,
+            0.96,
+            "builtin:mouth_lower_skin".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "上牙",
+            "上排牙",
+            "上牙齿",
+            "teeth_upper",
+            "teeth upper",
+            "upper_teeth",
+            "upper teeth",
+            "上の歯",
+            "上歯",
+            "윗니",
+        ],
+    ) {
+        return (SemanticPart::TeethUpper, 0.96, "builtin:teeth_upper".into());
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "下牙",
+            "下排牙",
+            "下牙齿",
+            "teeth_lower",
+            "teeth lower",
+            "lower_teeth",
+            "lower teeth",
+            "下の歯",
+            "下歯",
+            "아랫니",
+        ],
+    ) {
+        return (SemanticPart::TeethLower, 0.96, "builtin:teeth_lower".into());
+    }
+
+    if contains_any(name_norm, &["牙齿", "牙", "teeth", "tooth", "歯", "치아", "이빨"]) {
         return (SemanticPart::Teeth, 0.96, "builtin:teeth".into());
     }
 
@@ -366,6 +721,7 @@ fn classify_base(
             "嘴腔",
             "嘴底",
             "mouth interior",
+            "mouth_interior",
             "mouth inside",
             "mouth cavity",
             "oral",
@@ -376,7 +732,94 @@ fn classify_base(
         ],
     ) || (in_mouth_folder && contains_any(name_norm, &["内", "底", "inside", "back", "in"]))
     {
-        return (SemanticPart::MouthInterior, 0.95, "builtin:mouth_interior".into());
+        return (
+            SemanticPart::MouthInterior,
+            0.95,
+            "builtin:mouth_interior".into(),
+        );
+    }
+
+    // 2.8 商业级阴影层与发饰吊链（优先于通用头发/脖子/饰品）
+    if contains_any(
+        name_norm,
+        &[
+            "发影",
+            "刘海阴影",
+            "头发阴影",
+            "额头阴影",
+            "hair_shadow",
+            "hair shadow",
+            "bang_shadow",
+            "髪影",
+            "髪の影",
+            "前髪影",
+            "머리그림자",
+        ],
+    ) {
+        return (SemanticPart::HairShadow, 0.96, "builtin:hair_shadow".into());
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "颈影",
+            "脖子阴影",
+            "下巴阴影",
+            "neck_shadow",
+            "neck shadow",
+            "chin_shadow",
+            "首影",
+            "首の影",
+            "목그림자",
+        ],
+    ) {
+        return (SemanticPart::NeckShadow, 0.96, "builtin:neck_shadow".into());
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "吊链",
+            "银链",
+            "流苏",
+            "垂饰",
+            "挂坠",
+            "耳坠",
+            "accessory_chain",
+            "accessory chain",
+            "chain",
+            "tassel",
+            "pendant",
+            "チェーン",
+            "タッセル",
+            "체인",
+            "태슬",
+        ],
+    ) {
+        return (
+            SemanticPart::AccessoryChain,
+            0.96,
+            "builtin:accessory_chain".into(),
+        );
+    }
+
+    // 位于躯干/胸领/腰部的丝带领结（如 `Body_Ribbon`）归属 `Body`，防止误挂头饰 `Accessory` 随转头漂移
+    if contains_any(
+        name_norm,
+        &[
+            "body_ribbon",
+            "body ribbon",
+            "chest_ribbon",
+            "chest ribbon",
+            "collar_ribbon",
+            "waist_ribbon",
+            "胸口丝带",
+            "衣领丝带",
+            "腰带",
+            "胸结",
+        ],
+    ) {
+        return (SemanticPart::Body, 0.96, "builtin:body_ribbon".into());
     }
 
     if contains_any(
@@ -410,11 +853,22 @@ fn classify_base(
         return (SemanticPart::Accessory, 0.95, "builtin:accessory".into());
     }
 
-    if contains_any(name_norm, &["眉毛", "眉", "eyebrow", "brow", "まゆ", "눈썹"]) || in_brow_folder {
+    if contains_any(
+        name_norm,
+        &["眉毛", "眉", "eyebrow", "brow", "まゆ", "눈썹"],
+    ) || in_brow_folder
+    {
         return (SemanticPart::Eyebrow, 0.95, "builtin:eyebrow".into());
     }
 
-    // 3. 头发三区（前发、侧发、后发）
+    // 3. 头发分区（呆毛、前发左中右、侧发内外、后发左中右，100% 兼容旧版通用三区）
+    if contains_any(
+        name_norm,
+        &["呆毛", "翘毛", "ahoge", "アホ毛", "あほ毛", "바보털"],
+    ) {
+        return (SemanticPart::Ahoge, 0.96, "builtin:ahoge".into());
+    }
+
     if contains_any(
         name_norm,
         &[
@@ -423,6 +877,7 @@ fn classify_base(
             "浏海",
             "front hair",
             "hair front",
+            "hair_front",
             "bangs",
             "fringe",
             "前髪",
@@ -431,6 +886,28 @@ fn classify_base(
         ],
     ) || (in_hair_folder && contains_any(name_norm, &["前", "front", "bang"]))
     {
+        let side = detect_explicit_side(name_norm, folder_norm);
+        if side == Side::Left {
+            return (
+                SemanticPart::HairFrontLeft,
+                0.96,
+                "builtin:hair_front_left".into(),
+            );
+        }
+        if side == Side::Right {
+            return (
+                SemanticPart::HairFrontRight,
+                0.96,
+                "builtin:hair_front_right".into(),
+            );
+        }
+        if detect_explicit_center(name_norm) {
+            return (
+                SemanticPart::HairFrontCenter,
+                0.96,
+                "builtin:hair_front_center".into(),
+            );
+        }
         return (SemanticPart::HairFront, 0.95, "builtin:hair_front".into());
     }
 
@@ -442,6 +919,7 @@ fn classify_base(
             "鬓角",
             "side hair",
             "hair side",
+            "hair_side",
             "sidelock",
             "横髪",
             "もみあげ",
@@ -450,6 +928,20 @@ fn classify_base(
         ],
     ) || (in_hair_folder && contains_any(name_norm, &["侧", "鬓", "side", "横"]))
     {
+        if contains_any(name_norm, &["内", "inner", "in_", "内側", "안쪽"]) {
+            return (
+                SemanticPart::HairSideInner,
+                0.96,
+                "builtin:hair_side_inner".into(),
+            );
+        }
+        if contains_any(name_norm, &["外", "outer", "out_", "外側", "바깥"]) {
+            return (
+                SemanticPart::HairSideOuter,
+                0.96,
+                "builtin:hair_side_outer".into(),
+            );
+        }
         return (SemanticPart::HairSide, 0.95, "builtin:hair_side".into());
     }
 
@@ -462,6 +954,7 @@ fn classify_base(
             "长发",
             "back hair",
             "hair back",
+            "hair_back",
             "rear hair",
             "後ろ髪",
             "うしろがみ",
@@ -470,10 +963,93 @@ fn classify_base(
         ],
     ) || (in_hair_folder && contains_any(name_norm, &["后", "後", "back", "rear"]))
     {
+        let side = detect_explicit_side(name_norm, folder_norm);
+        if side == Side::Left {
+            return (
+                SemanticPart::HairBackLeft,
+                0.96,
+                "builtin:hair_back_left".into(),
+            );
+        }
+        if side == Side::Right {
+            return (
+                SemanticPart::HairBackRight,
+                0.96,
+                "builtin:hair_back_right".into(),
+            );
+        }
+        if detect_explicit_center(name_norm) {
+            return (
+                SemanticPart::HairBackCenter,
+                0.96,
+                "builtin:hair_back_center".into(),
+            );
+        }
         return (SemanticPart::HairBack, 0.95, "builtin:hair_back".into());
     }
 
-    // 3.5. 四肢（上臂 / 前臂与手）与裙摆（优先于通用 Body，防被“衣服/身体”截胡，且不与腮红冲突）
+    // 3.5 四肢商业级多段拆层（肩帽 / 上臂 / 袖口 / 手腕 / 手掌 / 前臂）与裙摆
+    if contains_any(
+        name_norm,
+        &[
+            "肩帽",
+            "肩垫",
+            "肩袖头",
+            "肩部饰",
+            "shoulder_cap",
+            "shoulder cap",
+            "shouldercap",
+            "肩キャップ",
+            "肩当て",
+            "어깨캡",
+        ],
+    ) {
+        return (
+            SemanticPart::ShoulderCap,
+            0.96,
+            "builtin:shoulder_cap".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "袖口",
+            "荷叶袖",
+            "袖边",
+            "袖饰",
+            "sleeve_cuff",
+            "sleeve cuff",
+            "sleevecuff",
+            "cuff",
+            "袖先",
+            "フリル袖",
+            "소맷단",
+            "커프스",
+        ],
+    ) {
+        return (
+            SemanticPart::SleeveCuff,
+            0.96,
+            "builtin:sleeve_cuff".into(),
+        );
+    }
+
+    if contains_any(
+        name_norm,
+        &[
+            "手腕",
+            "腕部",
+            "arm_wrist",
+            "arm wrist",
+            "wrist",
+            "手首",
+            "손목",
+        ],
+    ) {
+        return (SemanticPart::ArmWrist, 0.96, "builtin:arm_wrist".into());
+    }
+
     if contains_any(
         name_norm,
         &[
@@ -504,21 +1080,42 @@ fn classify_base(
     if contains_any(
         name_norm,
         &[
+            "手掌",
+            "左手掌",
+            "右手掌",
+            "手部",
+            "左手",
+            "右手",
+            "hand_l",
+            "hand_r",
+            "hand_left",
+            "hand_right",
+            "palm",
+            "手のひら",
+            "左手首",
+            "右手首",
+            "손바닥",
+        ],
+    ) || has_ascii_word(name_norm, "hand")
+        || has_ascii_word(name_norm, "hands")
+    {
+        return (SemanticPart::Hand, 0.95, "builtin:hand".into());
+    }
+
+    if contains_any(
+        name_norm,
+        &[
             "前臂",
             "小臂",
             "手臂",
-            "手腕",
-            "手掌",
             "胳膊",
             "forearm",
             "arm_forearm",
             "arm forearm",
             "lower arm",
             "lower_arm",
-            "wrist",
             "前腕",
             "ぜんわん",
-            "手首",
             "腕",
             "手",
             "아래팔",
@@ -529,11 +1126,13 @@ fn classify_base(
         ],
     ) || has_ascii_word(name_norm, "arm")
         || has_ascii_word(name_norm, "arms")
-        || has_ascii_word(name_norm, "hand")
-        || has_ascii_word(name_norm, "hands")
         || (in_arm_folder && contains_any(name_norm, &["前", "小", "下", "fore", "lower", "아래"]))
     {
-        return (SemanticPart::ArmForearm, 0.95, "builtin:arm_forearm".into());
+        return (
+            SemanticPart::ArmForearm,
+            0.95,
+            "builtin:arm_forearm".into(),
+        );
     }
 
     if contains_any(
@@ -592,7 +1191,20 @@ fn classify_base(
         return (SemanticPart::Ear, 0.94, "builtin:ear".into());
     }
 
-    if contains_any(name_norm, &["腮红", "脸红", "红晕", "blush", "cheek", "頬", "チーク", "볼터치", "홍조"]) {
+    if contains_any(
+        name_norm,
+        &[
+            "腮红",
+            "脸红",
+            "红晕",
+            "blush",
+            "cheek",
+            "頬",
+            "チーク",
+            "볼터치",
+            "홍조",
+        ],
+    ) {
         return (SemanticPart::Blush, 0.92, "builtin:blush".into());
     }
 
@@ -600,23 +1212,41 @@ fn classify_base(
         return (SemanticPart::Nose, 0.92, "builtin:nose".into());
     }
 
-    if contains_any(name_norm, &["嘴唇", "唇", "嘴", "口", "mouth", "lip", "입술", "입"]) {
+    if contains_any(
+        name_norm,
+        &["嘴唇", "唇", "嘴", "口", "mouth", "lip", "입술", "입"],
+    ) {
         return (SemanticPart::MouthLip, 0.90, "builtin:mouth_lip".into());
     }
 
-    if contains_any(name_norm, &["脸部", "面部", "脸", "顔", "輪郭", "face", "head", "얼굴"]) {
+    if contains_any(
+        name_norm,
+        &["脸部", "面部", "脸", "顔", "輪郭", "face", "head", "얼굴"],
+    ) {
         return (SemanticPart::Face, 0.93, "builtin:face".into());
     }
 
     // 5. 泛化高光/头发回退
     if contains_any(name_norm, &["高光", "highlight", "ハイライト", "하이라이트"]) {
-        return (SemanticPart::EyeHighlight, 0.72, "builtin:fallback_highlight".into());
+        return (
+            SemanticPart::EyeHighlight,
+            0.72,
+            "builtin:fallback_highlight".into(),
+        );
     }
     if in_hair_folder {
-        return (SemanticPart::HairBack, 0.65, "builtin:folder_hair_fallback".into());
+        return (
+            SemanticPart::HairBack,
+            0.65,
+            "builtin:folder_hair_fallback".into(),
+        );
     }
     if in_eye_folder {
-        return (SemanticPart::EyeWhite, 0.65, "builtin:folder_eye_fallback".into());
+        return (
+            SemanticPart::EyeWhite,
+            0.65,
+            "builtin:folder_eye_fallback".into(),
+        );
     }
 
     (SemanticPart::Unknown, 0.0, "unmatched".into())
@@ -642,7 +1272,8 @@ pub fn classify_layers(
             .map(|f| normalize_layer_name(f))
             .collect::<Vec<_>>()
             .join("/");
-        let (part, conf, matched_by) = classify_base(&name_norm, &folder_norm, custom_rules);
+        let (part, conf, matched_by) =
+            classify_base(&layer.name, &name_norm, &folder_norm, custom_rules);
         if part == SemanticPart::Face {
             if let Some((_, _, _, _, cx, _, _)) = layer.alpha_stats() {
                 face_cx = cx;
@@ -653,7 +1284,9 @@ pub fn classify_layers(
 
     // 阶段 2：角色左右严格消歧（名称显式左右优先，其次单侧 Alpha 包围盒质心）
     let mut results = Vec::with_capacity(layers.len());
-    for (idx, (base_part, conf, name_norm, folder_norm, matched_by)) in prelim.into_iter().enumerate() {
+    for (idx, (base_part, conf, name_norm, folder_norm, matched_by)) in
+        prelim.into_iter().enumerate()
+    {
         let mut final_part = base_part;
         let mut final_by = matched_by;
 
@@ -667,11 +1300,9 @@ pub fn classify_layers(
                 let spans_center = min_x < face_cx - 8.0 && max_x > face_cx + 8.0;
                 if !spans_center {
                     if cx > face_cx + 4.0 {
-                        // 画面右侧 = 角色左侧 (Left)
                         final_part = apply_side(base_part, Side::Left);
                         final_by.push_str("+centroid_L");
                     } else if cx < face_cx - 4.0 {
-                        // 画面左侧 = 角色右侧 (Right)
                         final_part = apply_side(base_part, Side::Right);
                         final_by.push_str("+centroid_R");
                     }

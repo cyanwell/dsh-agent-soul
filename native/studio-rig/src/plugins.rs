@@ -1064,7 +1064,10 @@ fn validate_plugin_manifest_schema(manifest: &RigPluginManifest, dir_name: &str)
                         manifest.id
                     ))
                 })?;
-                if !matches!(mode, "industrial_v3" | "hybrid_cloud" | "local_fast") {
+                if !matches!(
+                    mode,
+                    "industrial_v4" | "industrial_v3" | "hybrid_cloud" | "local_fast"
+                ) {
                     return Err(RigError::Plugin(format!(
                         "decomposer '{}' unsupported default_mode '{mode}'",
                         manifest.id
@@ -1179,6 +1182,15 @@ fn validate_plugin_manifest_schema(manifest: &RigPluginManifest, dir_name: &str)
                     &manifest.id,
                     "decomposer_script",
                     script_val,
+                    false,
+                    Some("py"),
+                )?;
+            }
+            if let Some(script_v4_val) = manifest.config.get("decomposer_script_v4") {
+                validate_decomposer_tool_path_field(
+                    &manifest.id,
+                    "decomposer_script_v4",
+                    script_v4_val,
                     false,
                     Some("py"),
                 )?;
@@ -1535,7 +1547,7 @@ mod tests {
                     "version": "1.0.0",
                     "kind": "decomposer",
                     "enabled": true,
-                    "config": { "python_executable": "D:\\AI\\venv\\..\\Scripts\\python.exe" }
+                    "config": { "python_executable": "/opt/studio/venv/../bin/python.exe" }
                 }),
             ),
             (
@@ -1546,7 +1558,7 @@ mod tests {
                     "version": "1.0.0",
                     "kind": "decomposer",
                     "enabled": true,
-                    "config": { "decomposer_script": "D:\\AI\\tools\\..\\evil.py" }
+                    "config": { "decomposer_script": "/opt/studio/tools/../evil.py" }
                 }),
             ),
             (
@@ -1557,7 +1569,29 @@ mod tests {
                     "version": "1.0.0",
                     "kind": "decomposer",
                     "enabled": true,
-                    "config": { "decomposer_script": "D:\\AI\\tools\\run.bat" }
+                    "config": { "decomposer_script": "/opt/studio/tools/run.bat" }
+                }),
+            ),
+            (
+                "bad-script-v4-parent",
+                serde_json::json!({
+                    "id": "bad-script-v4-parent",
+                    "name": "Bad Script V4 Parent",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "decomposer_script_v4": "/opt/studio/tools/../evil_v4.py" }
+                }),
+            ),
+            (
+                "bad-script-v4-ext",
+                serde_json::json!({
+                    "id": "bad-script-v4-ext",
+                    "name": "Bad Script V4 Ext",
+                    "version": "1.0.0",
+                    "kind": "decomposer",
+                    "enabled": true,
+                    "config": { "decomposer_script_v4": "/opt/studio/tools/run_v4.cmd" }
                 }),
             ),
             (
@@ -1568,7 +1602,7 @@ mod tests {
                     "version": "1.0.0",
                     "kind": "decomposer",
                     "enabled": true,
-                    "config": { "sam_checkpoint": "D:\\AI\\models\\..\\checkpoint.pt" }
+                    "config": { "sam_checkpoint": "/opt/studio/models/../checkpoint.pt" }
                 }),
             ),
         ];
@@ -1591,9 +1625,31 @@ mod tests {
                 "enabled": true,
                 "config": {
                     "default_mode": "industrial_v3",
-                    "python_executable": "D:\\AI\\comfyui\\.venv\\Scripts\\python3.11.exe",
-                    "decomposer_script": "D:\\AI\\tools\\see-through\\soulrig_v3_industrial_decomposer.py",
-                    "sam_checkpoint": "D:\\AI\\models\\seethrough\\checkpoint-18000.pt"
+                    "python_executable": "/opt/studio/venv/bin/python3.11.exe",
+                    "decomposer_script": "/opt/studio/tools/see-through/soulrig_v3_industrial_decomposer.py",
+                    "sam_checkpoint": "/opt/studio/models/seethrough/checkpoint-18000.pt"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let good_v4_dir = tmp.join("good-v4-paths");
+        fs::create_dir_all(&good_v4_dir).unwrap();
+        fs::write(
+            good_v4_dir.join("plugin.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "id": "good-v4-paths",
+                "name": "Good V4 Paths",
+                "version": "4.0.0",
+                "kind": "decomposer",
+                "enabled": true,
+                "config": {
+                    "default_mode": "industrial_v4",
+                    "max_dim": 2048,
+                    "python_executable": "/opt/studio/venv/bin/python3.11.exe",
+                    "decomposer_script_v4": "/opt/studio/tools/see-through/soulrig_v4_industrial_decomposer.py",
+                    "sam_checkpoint": "/opt/studio/models/seethrough/checkpoint-18000.pt"
                 }
             }))
             .unwrap(),
@@ -1607,6 +1663,7 @@ mod tests {
             assert!(host.get(id).is_none(), "{id} must be rejected");
         }
         assert!(host.get("good-v3-paths").is_some());
+        assert!(host.get("good-v4-paths").is_some());
 
         let _ = fs::remove_dir_all(&tmp);
     }

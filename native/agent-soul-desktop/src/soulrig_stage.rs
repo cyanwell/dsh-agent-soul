@@ -30,22 +30,29 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use studio_rig::behavior::BehaviorEngine;
 use studio_rig::container::read_soulrig_bytes;
+use studio_rig::dynamics::GestureCrossfader;
 use studio_rig::eval::{EvaluatedFrame, RigRuntime};
 use studio_rig::gl_renderer::{DebugOverlayOptions, GlViewport, SoulRigGlRenderer};
 use studio_rig::ir::{
-    SoulRigDocument, PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z, PARAM_BODY_ANGLE_X,
-    PARAM_BODY_ANGLE_Y, PARAM_BODY_ANGLE_Z, PARAM_BROW_L_Y, PARAM_BROW_R_Y, PARAM_CHEEK_BLUSH,
+    AmbientLightConfig, SoulRigDocument, PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z,
+    PARAM_ARM_L_WRIST, PARAM_ARM_R_WRIST, PARAM_BODY_ANGLE_X, PARAM_BODY_ANGLE_Y,
+    PARAM_BODY_ANGLE_Z, PARAM_BODY_SCALE, PARAM_BROW_L_Y, PARAM_BROW_R_Y, PARAM_CHEEK_BLUSH,
     PARAM_EYE_BALL_X, PARAM_EYE_BALL_Y, PARAM_EYE_L_OPEN, PARAM_EYE_L_SMILE, PARAM_EYE_R_OPEN,
-    PARAM_EYE_R_SMILE, PARAM_MOUTH_FORM, PARAM_MOUTH_OPEN_Y,
+    PARAM_EYE_R_SMILE, PARAM_HAND_L_GESTURE, PARAM_HAND_R_GESTURE, PARAM_MOUTH_FORM,
+    PARAM_MOUTH_OPEN_Y,
 };
-use studio_rig::motion::{find_builtin_motion, MotionPlayer};
+use studio_rig::motion::{
+    find_builtin_motion, ChannelMask, MotionBlendMode, MotionLayerSlot, MotionPlayer,
+};
 use studio_rig::physics::PhysicsSolver;
 use studio_rig::raster::CpuRasterizer;
 use tokio::net::TcpStream;
 use url::Url;
 
+use crate::affective::AffectiveModulation;
 use crate::config::resolve_code_dir;
 use crate::live2d::{HotspotZone, Live2DAction, Live2DState};
+use crate::theme::{active_palette, ThemePalette};
 
 pub const DEFAULT_STUDIO_ORIGIN: &str = "http://127.0.0.1:47321";
 pub const DEFAULT_TTS_ORIGIN: &str = "http://127.0.0.1:8899";
@@ -88,6 +95,13 @@ pub const SOULRIG_STAGE_UI_LABELS: &[&str] = &[
     "优雅欠身",
     "月蝶旋身",
     "困倦哈欠",
+    "双手比心",
+    "指点解说",
+    "自然舒展",
+    "手势",
+    "自然",
+    "握拳",
+    "指点",
     "头顶轻抚",
     "双颊轻戳",
     "月蝶发饰",
@@ -95,7 +109,7 @@ pub const SOULRIG_STAGE_UI_LABELS: &[&str] = &[
 ];
 
 // ============================================================================
-// 全 10 套 SoulRig 3D 动作编舞规范（与 studio-rig::motion 100% 对齐）
+// 全 13 套 SoulRig v4 3D 动作编舞规范 + 6 套互斥手势规范（与 studio-rig v4 100% 对齐）
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -106,7 +120,7 @@ pub struct BuiltinMotionSpec {
     pub accent_rgb: [u8; 3],
 }
 
-pub const BUILTIN_MOTION_SPECS: [BuiltinMotionSpec; 10] = [
+pub const BUILTIN_MOTION_SPECS: [BuiltinMotionSpec; 13] = [
     BuiltinMotionSpec {
         id: "free_idle",
         short_zh: "待机",
@@ -167,14 +181,99 @@ pub const BUILTIN_MOTION_SPECS: [BuiltinMotionSpec; 10] = [
         full_zh: "困倦哈欠",
         accent_rgb: [0x81, 0x8C, 0xF8],
     },
+    BuiltinMotionSpec {
+        id: "heart_hands",
+        short_zh: "比心",
+        full_zh: "双手比心",
+        accent_rgb: [0xF4, 0x72, 0xB6],
+    },
+    BuiltinMotionSpec {
+        id: "point_explain",
+        short_zh: "指点",
+        full_zh: "指点解说",
+        accent_rgb: [0x60, 0xA5, 0xFA],
+    },
+    BuiltinMotionSpec {
+        id: "gentle_stretch",
+        short_zh: "舒展",
+        full_zh: "自然舒展",
+        accent_rgb: [0x34, 0xD3, 0x99],
+    },
 ];
 
-/// 悬浮桌宠与画中画高频快捷 5 动作（挥手 / 眨眼 / 旋身 / 害羞 / 托腮）
+/// SoulRig v4 6 套互斥手势槽定义（驱动 `ParamHandLGesture` / `ParamHandRGesture` + 80ms 挤压拉伸过渡）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandGestureSpec {
+    pub slot: u8,
+    pub label_zh: &'static str,
+    pub desc_zh: &'static str,
+}
+
+pub const HAND_GESTURE_SPECS: [HandGestureSpec; 6] = [
+    HandGestureSpec {
+        slot: 0,
+        label_zh: "自然",
+        desc_zh: "自然放松默认手势",
+    },
+    HandGestureSpec {
+        slot: 1,
+        label_zh: "挥手",
+        desc_zh: "舒张挥手问好手势",
+    },
+    HandGestureSpec {
+        slot: 2,
+        label_zh: "比心",
+        desc_zh: "温暖比心手势",
+    },
+    HandGestureSpec {
+        slot: 3,
+        label_zh: "握拳",
+        desc_zh: "元气握拳加油手势",
+    },
+    HandGestureSpec {
+        slot: 4,
+        label_zh: "指点",
+        desc_zh: "单指点拨解说手势",
+    },
+    HandGestureSpec {
+        slot: 5,
+        label_zh: "托腮",
+        desc_zh: "指尖轻托思索手势",
+    },
+];
+
+/// 将当前四界 `ThemePalette` 的实时环境光权重构造为 SoulRig v4 OpenGL `AmbientLightConfig`。
+///
+/// - `bottom_fade == true`（主舞台 / 右翼宽舞台）：启用温和底部羽化 `[0.84, 0.99]`，衣摆丝滑融入背景；
+/// - `bottom_fade == false`（透明悬浮桌宠）：保持完整轮廓不裁底 `[1.0, 1.0]`。
+pub fn ambient_light_for_palette(tp: &ThemePalette, bottom_fade: bool) -> AmbientLightConfig {
+    let ac = tp.accent_primary;
+    let rim_alpha = if tp.is_light { 0.08 } else { 0.14 };
+    let (bottom_fade_start, bottom_fade_end) = if bottom_fade {
+        (0.84, 0.99)
+    } else {
+        (1.0, 1.0)
+    };
+    AmbientLightConfig {
+        multiply: tp.ambient_mult,
+        screen: tp.ambient_screen,
+        bottom_fade_start,
+        bottom_fade_end,
+        rim_color: [
+            ac.r() as f32 / 255.0,
+            ac.g() as f32 / 255.0,
+            ac.b() as f32 / 255.0,
+            rim_alpha,
+        ],
+    }
+}
+
+/// 悬浮桌宠与画中画高频快捷 5 动作（挥手 / 比心 / 眨眼 / 旋身 / 托腮）
 pub const QUICK_COMPANION_MOTION_IDS: [&str; 5] = [
     "wave_hello",
+    "heart_hands",
     "wink_playful",
     "butterfly_twirl",
-    "shy_fidget",
     "think_chin",
 ];
 
@@ -374,7 +473,8 @@ impl FloatingRigGlSlot {
             .is_some_and(|q| !q.is_empty())
     }
 
-    /// 在透明悬浮桌宠视口中直接提交 Premultiplied-Alpha 60fps OpenGL 绘制回调（零不透明黑底）。
+    /// 在透明悬浮桌宠视口中直接提交 Premultiplied-Alpha 实时 OpenGL 绘制回调（带四界环境光、完整不裁底、零不透明黑底）。
+    #[allow(clippy::too_many_arguments)]
     pub fn paint_transparent(
         &self,
         painter: &Painter,
@@ -383,6 +483,7 @@ impl FloatingRigGlSlot {
         doc_arc: Arc<SoulRigDocument>,
         eval_arc: Arc<EvaluatedFrame>,
         float_y: f32,
+        ambient: AmbientLightConfig,
     ) -> bool {
         if self.has_error() {
             return false;
@@ -452,7 +553,7 @@ impl FloatingRigGlSlot {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render(
+                        if let Err(err) = renderer.render_with_ambient(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -460,6 +561,7 @@ impl FloatingRigGlSlot {
                             pan_px,
                             zoom,
                             DebugOverlayOptions::default(),
+                            ambient,
                         ) {
                             if let Ok(mut e) = err_arc.lock() {
                                 *e = Some(format!("悬浮桌宠 GL 渲染异常: {err}"));
@@ -2401,6 +2503,17 @@ pub struct SoulRigStageController {
     hotspot_toggle_sign: f32,
     butterfly_breeze_phase: f32,
 
+    // SoulRig v4 6 套互斥手势平滑过渡器（80ms 挤压拉伸 + 腕部微扭转）
+    hand_gesture_slot: u8,
+    hand_gesture_override: bool,
+    hand_l_fader: GestureCrossfader,
+    hand_r_fader: GestureCrossfader,
+
+    // AffectiveDirector 声画连续调制通道（视线偏置 / 朗读微点头 / 红晕 / 笑眼）
+    affective_target: AffectiveModulation,
+    affective_smooth: AffectiveModulation,
+    affective_nod_phase: f32,
+
     // 双通道口型状态
     sse_lip_driving: bool,
     lip_sync_session: Option<LipSyncSession>,
@@ -2464,6 +2577,13 @@ impl SoulRigStageController {
             hotspot_impulse: HotspotImpulseState::default(),
             hotspot_toggle_sign: 1.0,
             butterfly_breeze_phase: 0.0,
+            hand_gesture_slot: 0,
+            hand_gesture_override: false,
+            hand_l_fader: GestureCrossfader::new(0.0, 0.08),
+            hand_r_fader: GestureCrossfader::new(0.0, 0.08),
+            affective_target: AffectiveModulation::ZERO,
+            affective_smooth: AffectiveModulation::ZERO,
+            affective_nod_phase: 0.0,
             sse_lip_driving: false,
             lip_sync_session: None,
             lip_level_display: 0.0,
@@ -2544,6 +2664,8 @@ impl SoulRigStageController {
         let display_name = doc.name.clone();
         self.install_document(doc, Some(path.to_path_buf()), Some(model_id));
         self.interaction_manifest = SkinInteractionManifest::load_for_model(path);
+        // SoulRig v4：加载模型后默认启动 BaseIdle 自然待机循环（严格保追视），不再跳过 free_idle！
+        self.ensure_base_idle();
         if let Some(def_motion) = self.interaction_manifest.default_motion.clone() {
             if def_motion != "free_idle" {
                 let _ = self.play_motion(&def_motion);
@@ -2591,6 +2713,10 @@ impl SoulRigStageController {
         }
         self.expr_transitioning = false;
         self.motion_player.stop(0.0);
+        self.hand_gesture_slot = 0;
+        self.hand_gesture_override = false;
+        self.hand_l_fader = GestureCrossfader::new(0.0, 0.08);
+        self.hand_r_fader = GestureCrossfader::new(0.0, 0.08);
         self.cpu_rasterizer = None;
         self.last_eval_frame = None;
         self.last_eval_frame_id = 0;
@@ -2748,7 +2874,8 @@ impl SoulRigStageController {
         self.last_status_note.as_deref()
     }
 
-    /// 判断当前是否需要 60fps(16ms) 高刷（口型同步 / 3D 动作编舞 / 表情平滑过渡 / 热点风力脉冲 / 蝶讯风暴）。
+    /// 判断当前是否需要 60fps(16ms) 高刷（口型同步 / 3D 动作编舞 / 表情平滑过渡 / 手势过渡 / 热点风力脉冲 / 蝶讯风暴）。
+    #[allow(dead_code)]
     pub fn needs_60fps(&self) -> bool {
         if self.lip_sync_session.is_some() {
             return true;
@@ -2756,24 +2883,82 @@ impl SoulRigStageController {
         self.is_render_active()
             && (self.expr_transitioning
                 || self.motion_player.is_playing()
+                || self.is_hand_gesture_transitioning()
+                || self.affective_smooth.is_active()
                 || self.hotspot_impulse.is_active()
                 || self.sse_lip_driving
                 || self.current_action == Live2DAction::Butterfly)
     }
 
-    /// 触发 SoulRig v2 内置 3D 自由动作编舞（平滑 Cross-Fade 切入，零跳变）。
-    pub fn play_motion(&mut self, motion_id: &str) -> bool {
-        if let Some(clip) = find_builtin_motion(motion_id) {
-            self.motion_player.play(clip, 0.22);
-            true
-        } else {
-            false
+    /// 悬浮桌宠专用活跃度判断（区别“仅自然待机微呼吸”与“主动 3D 表演/口型/交互”），避免桌宠静止时空转 60fps GPU。
+    pub fn needs_floating_60fps(&self) -> bool {
+        if self.lip_sync_session.is_some() {
+            return true;
+        }
+        self.is_render_active()
+            && (self.expr_transitioning
+                || self.is_gesture_motion_playing()
+                || self.is_hand_gesture_transitioning()
+                || self.hotspot_impulse.is_active()
+                || self.sse_lip_driving
+                || self.current_action == Live2DAction::Butterfly)
+    }
+
+    /// 在第 0 层 `BaseIdle` 启动自然呼吸待机循环（严格放行鼠标追视与基础呼吸，绝不覆盖用户注视）。
+    pub fn ensure_base_idle(&mut self) {
+        if self.motion_player.is_layer_playing(MotionLayerSlot::BaseIdle) {
+            return;
+        }
+        if let Some(clip) = find_builtin_motion("free_idle") {
+            self.motion_player.play_on_layer(
+                MotionLayerSlot::BaseIdle,
+                clip,
+                0.35,
+                ChannelMask::GESTURE_PRESERVE_GAZE,
+                MotionBlendMode::Additive,
+                0.72,
+            );
         }
     }
 
+    /// 触发 SoulRig v4 内置 13 套 3D 编舞动作（使用 5 层混合器 + `ChannelMask::GESTURE_PRESERVE_GAZE`，播任何动作都不吞噬鼠标追视！）。
+    pub fn play_motion(&mut self, motion_id: &str) -> bool {
+        let Some(clip) = find_builtin_motion(motion_id) else {
+            return false;
+        };
+        if motion_id == "free_idle" {
+            self.motion_player
+                .stop_layer(MotionLayerSlot::GestureAction, 0.0);
+            self.motion_player.play_on_layer(
+                MotionLayerSlot::BaseIdle,
+                clip,
+                0.30,
+                ChannelMask::GESTURE_PRESERVE_GAZE,
+                MotionBlendMode::Additive,
+                0.72,
+            );
+        } else {
+            self.motion_player.play_masked(
+                clip,
+                0.22,
+                ChannelMask::GESTURE_PRESERVE_GAZE,
+                MotionBlendMode::Blend,
+            );
+        }
+        true
+    }
+
     /// 平滑淡出停止当前 3D 动作并交还自然追视与表情控制权。
+    #[allow(dead_code)]
     pub fn stop_motion(&mut self) {
         self.motion_player.stop(0.22);
+    }
+
+    /// 仅淡出停止主表演层 `GestureAction`，保留底层 `BaseIdle` 自然待机循环。
+    #[allow(dead_code)]
+    pub fn stop_gesture_motion(&mut self) {
+        self.motion_player
+            .stop_layer(MotionLayerSlot::GestureAction, 0.22);
     }
 
     #[allow(dead_code)]
@@ -2784,6 +2969,39 @@ impl SoulRigStageController {
     #[allow(dead_code)]
     pub fn is_motion_playing(&self) -> bool {
         self.motion_player.is_playing()
+    }
+
+    pub fn is_gesture_motion_playing(&self) -> bool {
+        self.motion_player
+            .is_layer_playing(MotionLayerSlot::GestureAction)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_base_idle_playing(&self) -> bool {
+        self.motion_player.is_layer_playing(MotionLayerSlot::BaseIdle)
+    }
+
+    /// 切换 SoulRig v4 6 套互斥手势槽（`0=自然 / 1=挥手 / 2=比心 / 3=握拳 / 4=指点 / 5=托腮`），
+    /// 驱动 `ParamHandLGesture / ParamHandRGesture` 并附带 80ms 弹性挤压拉伸与腕部微扭转过渡。
+    pub fn set_hand_gesture(&mut self, slot: u8) {
+        let clamped = slot.min(5);
+        self.hand_gesture_slot = clamped;
+        self.hand_gesture_override = true;
+        self.hand_l_fader.set_target_slot(clamped as f32);
+        self.hand_r_fader.set_target_slot(clamped as f32);
+    }
+
+    pub fn current_hand_gesture(&self) -> u8 {
+        self.hand_gesture_slot
+    }
+
+    pub fn is_hand_gesture_transitioning(&self) -> bool {
+        self.hand_l_fader.is_transitioning() || self.hand_r_fader.is_transitioning()
+    }
+
+    /// 接收 `AffectiveDirector` 每帧声画连续调制参数（视线偏置 / 朗读微点头 / 红晕 / 笑眼）。
+    pub fn set_affective_modulation(&mut self, modulation: AffectiveModulation) {
+        self.affective_target = modulation;
     }
 
     pub fn interaction_manifest(&self) -> &SkinInteractionManifest {
@@ -2919,6 +3137,7 @@ impl SoulRigStageController {
         };
         let offset = draw_rect.center() - callback_rect.center();
         let pan_logical = [offset.x, offset.y + draw_rect.height() * 0.10 - live2d_state.bounce * 4.0];
+        let ambient = ambient_light_for_palette(&active_palette(), true);
 
         let renderer_arc = Arc::clone(&self.gl_renderer);
         let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
@@ -2958,7 +3177,7 @@ impl SoulRigStageController {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render(
+                        if let Err(err) = renderer.render_with_ambient(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -2966,6 +3185,7 @@ impl SoulRigStageController {
                             pan_px,
                             zoom,
                             DebugOverlayOptions::default(),
+                            ambient,
                         ) {
                             if let Ok(mut e) = doc_err_arc.lock() {
                                 *e = Some(format!("SoulRig GL 渲染异常: {err}"));
@@ -3115,6 +3335,7 @@ impl SoulRigStageController {
                                 Some(payload.saved_path.clone()),
                                 Some(stem),
                             );
+                            self.ensure_base_idle();
                             self.discovered = discover_soulrig_models(
                                 self.app_root.as_deref(),
                                 self.data_dir.as_deref(),
@@ -3257,9 +3478,26 @@ impl SoulRigStageController {
             }
         }
 
-        // 2. 鼠标平滑追视（live2d.rs Y 向下为正；BehaviorEngine Y 向上为正 -> 取反映射）
-        self.behavior
-            .set_look_target(live2d_state.look_x, -live2d_state.look_y);
+        // 1b. 平滑推进 AffectiveDirector 连续声画调制
+        let aff_k = 1.0 - (-7.5 * dt).exp();
+        self.affective_smooth.gaze_bias[0] +=
+            (self.affective_target.gaze_bias[0] - self.affective_smooth.gaze_bias[0]) * aff_k;
+        self.affective_smooth.gaze_bias[1] +=
+            (self.affective_target.gaze_bias[1] - self.affective_smooth.gaze_bias[1]) * aff_k;
+        self.affective_smooth.nod_intensity +=
+            (self.affective_target.nod_intensity - self.affective_smooth.nod_intensity) * aff_k;
+        self.affective_smooth.blush_boost +=
+            (self.affective_target.blush_boost - self.affective_smooth.blush_boost) * aff_k;
+        self.affective_smooth.smile_boost +=
+            (self.affective_target.smile_boost - self.affective_smooth.smile_boost) * aff_k;
+        if self.affective_smooth.nod_intensity > 0.01 {
+            self.affective_nod_phase += dt * 3.4;
+        }
+
+        // 2. 鼠标平滑追视 + Affective 视线偏置（live2d.rs Y 向下为正；BehaviorEngine Y 向上为正 -> 取反映射）
+        let gaze_x = (live2d_state.look_x + self.affective_smooth.gaze_bias[0]).clamp(-1.0, 1.0);
+        let gaze_y = (-live2d_state.look_y + self.affective_smooth.gaze_bias[1]).clamp(-1.0, 1.0);
+        self.behavior.set_look_target(gaze_x, gaze_y);
 
         // 3. 双通道口型同步：通道 B（真实 PCM WAV）优先；否则通道 A（SSE 对话 / 舞台台词）
         let mut pcm_finished = false;
@@ -3359,20 +3597,86 @@ impl SoulRigStageController {
             add_delta(&mut frame_params, pid, delta);
         }
         add_delta(&mut frame_params, PARAM_ANGLE_X, imp_dx);
-        add_delta(&mut frame_params, PARAM_ANGLE_Y, imp_dy);
+        let nod_dy = if self.affective_smooth.nod_intensity > 0.01 {
+            self.affective_smooth.nod_intensity * 3.6 * self.affective_nod_phase.sin()
+        } else {
+            0.0
+        };
+        add_delta(&mut frame_params, PARAM_ANGLE_Y, imp_dy + nod_dy);
         add_delta(&mut frame_params, PARAM_ANGLE_Z, imp_dz);
         add_delta(&mut frame_params, PARAM_BODY_ANGLE_Z, imp_dbz);
 
-        // 5b. 叠加 SoulRig v2 3D 动作时间轴：置于追视之后使 3D 转头/肢体/笑眼轨道不被鼠标追视抹平，
+        // 5a. 叠加 AffectiveDirector 的柔和红晕与笑眼（绝不覆盖硬表情，仅温和取最大值）
+        if self.affective_smooth.blush_boost > 0.01 && doc.parameter_def(PARAM_CHEEK_BLUSH).is_some()
+        {
+            let cur_b = frame_params.get(PARAM_CHEEK_BLUSH).copied().unwrap_or(0.0);
+            frame_params.insert(
+                PARAM_CHEEK_BLUSH.to_string(),
+                clamp_for_doc(&doc, PARAM_CHEEK_BLUSH, cur_b.max(self.affective_smooth.blush_boost)),
+            );
+        }
+        if self.affective_smooth.smile_boost > 0.01 {
+            for pid in [PARAM_EYE_L_SMILE, PARAM_EYE_R_SMILE] {
+                if doc.parameter_def(pid).is_some() {
+                    let cur_s = frame_params.get(pid).copied().unwrap_or(0.0);
+                    frame_params.insert(
+                        pid.to_string(),
+                        clamp_for_doc(&doc, pid, cur_s.max(self.affective_smooth.smile_boost)),
+                    );
+                }
+            }
+        }
+
+        // 5b. 叠加 SoulRig v4 5 层动作混合器（ChannelMask::GESTURE_PRESERVE_GAZE 严保鼠标追视与呼吸），
         //     仅在真声/SSE 播报口型活跃时保护 PARAM_MOUTH_OPEN_Y 不被动作嘴型覆盖
         let saved_lip_mouth = if self.behavior.is_lip_sync_active() {
             frame_params.get(PARAM_MOUTH_OPEN_Y).copied()
         } else {
             None
         };
+        let gesture_drives_hand_l = self
+            .motion_player
+            .active_clip_on_layer(MotionLayerSlot::GestureAction)
+            .is_some_and(|c| c.drives_param(PARAM_HAND_L_GESTURE));
+        let gesture_drives_hand_r = self
+            .motion_player
+            .active_clip_on_layer(MotionLayerSlot::GestureAction)
+            .is_some_and(|c| c.drives_param(PARAM_HAND_R_GESTURE));
         self.motion_player.update(&doc, &mut frame_params, dt);
         if let Some(m) = saved_lip_mouth {
             frame_params.insert(PARAM_MOUTH_OPEN_Y.to_string(), m);
+        }
+
+        // 5c. SoulRig v4 6 套互斥手势 80ms 平滑挤压拉伸过渡（仅在用户主动选择手势且非编舞显式覆写手势时写入）
+        let (hl_val, hl_squash, hl_twist) = self.hand_l_fader.update(dt);
+        let (hr_val, hr_squash, hr_twist) = self.hand_r_fader.update(dt);
+        if self.hand_gesture_override {
+            if !gesture_drives_hand_l {
+                frame_params.insert(
+                    PARAM_HAND_L_GESTURE.to_string(),
+                    clamp_for_doc(&doc, PARAM_HAND_L_GESTURE, hl_val),
+                );
+                add_delta(&mut frame_params, PARAM_ARM_L_WRIST, hl_twist);
+            }
+            if !gesture_drives_hand_r {
+                frame_params.insert(
+                    PARAM_HAND_R_GESTURE.to_string(),
+                    clamp_for_doc(&doc, PARAM_HAND_R_GESTURE, hr_val),
+                );
+                add_delta(&mut frame_params, PARAM_ARM_R_WRIST, hr_twist);
+            }
+            let peak_squash = hl_squash.max(hr_squash);
+            if peak_squash > 1.0005 && doc.parameter_def(PARAM_BODY_SCALE).is_some() {
+                let cur_scale = frame_params.get(PARAM_BODY_SCALE).copied().unwrap_or(1.0);
+                let boosted = cur_scale * (1.0 + (peak_squash - 1.0) * 0.35);
+                frame_params.insert(
+                    PARAM_BODY_SCALE.to_string(),
+                    clamp_for_doc(&doc, PARAM_BODY_SCALE, boosted),
+                );
+            }
+            if self.hand_gesture_slot == 0 && !self.is_hand_gesture_transitioning() {
+                self.hand_gesture_override = false;
+            }
         }
 
         self.physics.step(&doc, &mut frame_params, dt);
@@ -3439,6 +3743,7 @@ impl SoulRigStageController {
         let offset = draw_rect.center() - callback_rect.center();
         let float_y = -live2d_state.bounce * 8.0;
         let pan_logical = [offset.x, offset.y + float_y];
+        let ambient = ambient_light_for_palette(&active_palette(), true);
 
         let renderer_arc = Arc::clone(&self.gl_renderer);
         let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
@@ -3478,7 +3783,7 @@ impl SoulRigStageController {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render(
+                        if let Err(err) = renderer.render_with_ambient(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -3486,6 +3791,7 @@ impl SoulRigStageController {
                             pan_px,
                             zoom,
                             DebugOverlayOptions::default(),
+                            ambient,
                         ) {
                             if let Ok(mut e) = doc_err_arc.lock() {
                                 *e = Some(format!("SoulRig GL 渲染异常: {err}"));
@@ -4282,10 +4588,10 @@ mod tests {
     }
 
     #[test]
-    fn test_15_all_10_builtin_motions_and_skin_interaction_manifest() {
-        // 1. 全 10 套内置 3D 动作规范均可被 studio-rig 解析、播放与稳定求值
-        assert_eq!(BUILTIN_MOTION_SPECS.len(), 10);
-        let (doc, _, _) = studio_rig::create_demo_rig("全10动作与皮肤清单测试", None).unwrap();
+    fn test_15_all_13_builtin_motions_and_skin_interaction_manifest() {
+        // 1. 全 13 套内置 SoulRig v4 3D 动作规范均可被 studio-rig 解析、播放与稳定求值
+        assert_eq!(BUILTIN_MOTION_SPECS.len(), 13);
+        let (doc, _, _) = studio_rig::create_demo_rig("全13动作与皮肤清单测试", None).unwrap();
         let mut ctrl = SoulRigStageController::new(None, None, true);
         ctrl.install_document(doc, None, Some("manifest-demo".to_string()));
         ctrl.set_enabled(true);
@@ -4299,7 +4605,7 @@ mod tests {
             );
             assert!(
                 ctrl.play_motion(spec.id),
-                "studio-rig 应能播放全部 10 个内置动作: {}",
+                "studio-rig v4 应能播放全部 13 个内置动作: {}",
                 spec.id
             );
             assert_eq!(ctrl.active_motion_id(), Some(spec.id));
@@ -4377,6 +4683,123 @@ mod tests {
         fs::write(&sidecar, "{ broken json ").expect("write broken json");
         let fallback = SkinInteractionManifest::load_for_model(&fake_model);
         assert_eq!(fallback.regions.len(), 4);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_16_v4_free_idle_masked_gaze_six_hand_gestures_and_quad_ambient_light() {
+        use crate::theme::ThemeId;
+
+        // 1. load_model_from_path 加载真实 .soulrig 后默认自动启用 BaseIdle (free_idle)，不再跳过
+        let (demo_doc, _, _) = studio_rig::create_demo_rig("SoulRig v4 终极联调", None).unwrap();
+        let raw_bytes = write_soulrig_bytes(&demo_doc).unwrap();
+        let tmp = make_temp_test_dir("v4_load");
+        let model_path = tmp.join("yanqing-v4.soulrig");
+        fs::write(&model_path, &raw_bytes).unwrap();
+
+        let mut ctrl = SoulRigStageController::new(None, None, true);
+        ctrl.load_model_from_path(&model_path).expect("load model ok");
+        ctrl.set_enabled(true);
+        assert!(
+            ctrl.is_base_idle_playing(),
+            "加载模型后默认必须启用 BaseIdle (free_idle) 自然待机循环"
+        );
+        assert!(
+            !ctrl.needs_floating_60fps(),
+            "仅自然待机无主动表演时悬浮桌宠应允许降频节电"
+        );
+
+        // 2. 播放 v4 旗舰动作 heart_hands + point_explain + gentle_stretch 时严格放行鼠标追视 (GESTURE_PRESERVE_GAZE)
+        let mut l2d = Live2DState::default();
+        l2d.look_x = 0.85;
+        l2d.look_y = -0.35;
+        for v4_id in ["heart_hands", "point_explain", "gentle_stretch"] {
+            assert!(ctrl.play_motion(v4_id));
+            assert!(ctrl.is_gesture_motion_playing());
+            assert!(ctrl.needs_floating_60fps());
+            for _ in 0..25 {
+                let frame = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+                assert!(frame.is_some());
+            }
+            let eye_x = ctrl.runtime.params.get(PARAM_EYE_BALL_X).copied().unwrap_or(0.0);
+            assert!(
+                eye_x > 0.35,
+                "播放 v4 动作 {v4_id} 时绝不能吞噬鼠标追视 ParamEyeBallX，实测 {eye_x}"
+            );
+        }
+
+        // 3. 6 套手势切换 API + 80ms 平滑过渡校验
+        assert_eq!(HAND_GESTURE_SPECS.len(), 6);
+        ctrl.stop_motion();
+        for _ in 0..20 {
+            let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        }
+        for spec in HAND_GESTURE_SPECS.iter().rev() {
+            ctrl.set_hand_gesture(spec.slot);
+            assert_eq!(ctrl.current_hand_gesture(), spec.slot);
+            for _ in 0..10 {
+                let _ = ctrl.step_and_evaluate(&l2d, 0.016);
+            }
+            let gl = ctrl
+                .runtime
+                .params
+                .get(PARAM_HAND_L_GESTURE)
+                .copied()
+                .unwrap_or(-1.0);
+            let gr = ctrl
+                .runtime
+                .params
+                .get(PARAM_HAND_R_GESTURE)
+                .copied()
+                .unwrap_or(-1.0);
+            let expected = spec.slot as f32;
+            assert!(
+                (gl - expected).abs() < 0.05 && (gr - expected).abs() < 0.05,
+                "手势槽 {} 应在 80ms 过渡后准确写入左右手参数，实测 L={gl}, R={gr}",
+                spec.slot
+            );
+        }
+
+        // 4. 四界实时环境光色乘与底部羽化无缝融合配置校验
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            let stage_amb = ambient_light_for_palette(&tp, true);
+            assert_eq!(stage_amb.multiply, tp.ambient_mult);
+            assert_eq!(stage_amb.screen, tp.ambient_screen);
+            assert!(
+                stage_amb.bottom_fade_start < stage_amb.bottom_fade_end,
+                "主舞台与右翼舞台必须启用温和底部羽化"
+            );
+            assert!(stage_amb.rim_color[3] > 0.0);
+
+            let float_amb = ambient_light_for_palette(&tp, false);
+            assert_eq!(float_amb.multiply, tp.ambient_mult);
+            assert_eq!(float_amb.screen, tp.ambient_screen);
+            assert!(
+                (float_amb.bottom_fade_start - 1.0).abs() < 1e-4
+                    && (float_amb.bottom_fade_end - 1.0).abs() < 1e-4,
+                "透明悬浮桌宠必须保持完整不裁底"
+            );
+        }
+
+        // 5. AffectiveDirector 连续调制叠加校验（红晕 + 笑眼 + 视线偏置）
+        ctrl.set_affective_modulation(AffectiveModulation {
+            gaze_bias: [0.0, 0.30],
+            nod_intensity: 0.65,
+            blush_boost: 0.68,
+            smile_boost: 0.72,
+        });
+        for _ in 0..25 {
+            let _ = ctrl.step_and_evaluate(&l2d, 1.0 / 60.0);
+        }
+        let blush = ctrl
+            .runtime
+            .params
+            .get(PARAM_CHEEK_BLUSH)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(blush > 0.45, "AffectiveModulation 红晕应生效，实测 {blush}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

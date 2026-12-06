@@ -5,9 +5,11 @@
 //!   保证概览侧栏与 Powertools 仪表盘两套新组件同源取色。
 //! ★ 只服务新组件，不改动既有的双世界主题（`theme.rs`）。
 
+use crate::theme::{active_theme, ThemeId};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{pos2, vec2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, Style};
 use std::f32::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 /// 一套 Onyx 语义色板。深色是主题本体，浅色是设计稿给出的回退值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +45,8 @@ const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-/// Onyx 深色（实测校准色板）。
+/// Onyx 深色（向后兼容静态色板，供旧测试引用；运行时请使用 `onyx()` / `onyx_for(ThemeId)`）。
+#[allow(dead_code)]
 pub const ONYX_DARK: OnyxTokens = OnyxTokens {
     dark: true,
     background: hex(0x050507),
@@ -90,9 +93,54 @@ pub const ONYX_LIGHT: OnyxTokens = OnyxTokens {
     ],
 };
 
-/// 新组件当前使用的 Token（桌面端固定深色）。
+/// 从「一母多相」单一真相源 `ThemePalette` 实时派生对应的 `OnyxTokens`：
+/// - `NeoCeladonEditorial` -> 温润暖宣纸 + 汝窑深青瓷色板 (`dark = false`)；
+/// - `KineticMonolith` -> 零偏色纯碳黑 + 翡翠玉青精密仪轨 (`dark = true`)；
+/// - `AstralLiquidGlass` -> 墨曜深空 + 冰蝶蓝星纱紫 (`dark = true`)；
+/// - `DeepSeekWhale` -> 低噪深海梯阶 + 清爽鲸歌青蓝 (`dark = true`)。
+pub fn onyx_for(theme_id: ThemeId) -> OnyxTokens {
+    let tp = theme_id.palette();
+    OnyxTokens {
+        dark: !tp.is_light,
+        background: tp.surface_0,
+        card: tp.surface_1,
+        border: tp.hairline,
+        secondary: tp.surface_2,
+        foreground: tp.text_primary,
+        secondary_foreground: tp.text_secondary,
+        muted_foreground: tp.text_muted,
+        primary: tp.accent_primary,
+        success: tp.semantic_ok,
+        warning: tp.semantic_warn,
+        error: tp.semantic_err,
+        chart: [
+            tp.accent_primary,
+            tp.semantic_ok,
+            tp.accent_secondary,
+            tp.semantic_warn,
+            tp.seal_red,
+        ],
+    }
+}
+
+static THEMED_ONYX_CACHE: OnceLock<[OnyxTokens; 4]> = OnceLock::new();
+
+/// 获取与当前全局活跃 `ThemeId` 实时同步的 `OnyxTokens`（彻底废除写死返回 `&ONYX_DARK` 的孤岛逻辑）。
 pub fn onyx() -> &'static OnyxTokens {
-    &ONYX_DARK
+    let table = THEMED_ONYX_CACHE.get_or_init(|| {
+        [
+            onyx_for(ThemeId::AstralLiquidGlass),
+            onyx_for(ThemeId::NeoCeladonEditorial),
+            onyx_for(ThemeId::KineticMonolith),
+            onyx_for(ThemeId::DeepSeekWhale),
+        ]
+    });
+    match active_theme() {
+        ThemeId::AstralLiquidGlass => &table[0],
+        ThemeId::NeoCeladonEditorial => &table[1],
+        ThemeId::KineticMonolith => &table[2],
+        ThemeId::DeepSeekWhale => &table[3],
+    }
 }
 
 impl OnyxTokens {
@@ -114,21 +162,25 @@ impl OnyxTokens {
         }
     }
 
-    /// 仪表盘顶栏底色：`color-mix(in srgb, var(--secondary) 24%, var(--card))`，实测 `#1E1D22`。
+    /// 仪表盘顶栏底色：`color-mix(in srgb, var(--secondary) 24%, var(--card))`。
     pub fn head_bg(&self) -> Color32 {
         if self.dark {
             color_mix(self.secondary, 24.0, self.card, None)
-        } else {
+        } else if *self == ONYX_LIGHT {
             hex(0xF5F5F7)
+        } else {
+            color_mix(self.secondary, 36.0, self.card, None)
         }
     }
 
-    /// 时间线竖线：`color-mix(in srgb, var(--border) 100%, var(--foreground) 8%)`，实测 `#404044`。
+    /// 时间线竖线：`color-mix(in srgb, var(--border) 100%, var(--foreground) 8%)`。
     pub fn trail_line(&self) -> Color32 {
         if self.dark {
             color_mix(self.border, 100.0, self.foreground, Some(8.0))
-        } else {
+        } else if *self == ONYX_LIGHT {
             hex(0xD6D6DC)
+        } else {
+            color_mix(self.border, 92.0, self.foreground, Some(8.0))
         }
     }
 

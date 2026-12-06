@@ -92,7 +92,7 @@ async function readJsonBody(req, maxBytes = 262144) {
 
 export function isLoopbackReq(req) {
   const ip = String(req?.socket?.remoteAddress || '');
-  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === '::ffff:7f00:1';
 }
 
 export function normalizeDejaVuSubPath(pathname) {

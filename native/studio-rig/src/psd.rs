@@ -193,7 +193,8 @@ impl<'a> Cursor<'a> {
 fn blend_mode_from_psd_key(key: [u8; 4]) -> BlendMode {
     match &key {
         b"mul " | b"idiv" | b"lbrn" | b"dkCl" => BlendMode::Multiply,
-        b"lddg" | b"add " | b"scrn" | b"div " | b"lite" => BlendMode::Add,
+        b"scrn" => BlendMode::Screen,
+        b"lddg" | b"add " | b"div " | b"lite" => BlendMode::Add,
         _ => BlendMode::Normal,
     }
 }
@@ -203,6 +204,7 @@ pub fn psd_key_from_blend_mode(mode: BlendMode) -> [u8; 4] {
         BlendMode::Normal => *b"norm",
         BlendMode::Add => *b"lddg",
         BlendMode::Multiply => *b"mul ",
+        BlendMode::Screen => *b"scrn",
     }
 }
 
@@ -1244,6 +1246,11 @@ fn composite_white_rgb(doc: &PsdDocument) -> [Vec<u8>; 3] {
                 let (br, bg, bb) = match layer.blend_mode {
                     BlendMode::Normal => (sr, sg, sb),
                     BlendMode::Multiply => (sr * dst[0], sg * dst[1], sb * dst[2]),
+                    BlendMode::Screen => (
+                        1.0 - (1.0 - sr) * (1.0 - dst[0]),
+                        1.0 - (1.0 - sg) * (1.0 - dst[1]),
+                        1.0 - (1.0 - sb) * (1.0 - dst[2]),
+                    ),
                     BlendMode::Add => (
                         (dst[0] + sr).min(1.0),
                         (dst[1] + sg).min(1.0),
@@ -2350,6 +2357,38 @@ struct IndustrialLayerEntry {
     clipping: bool,
     #[serde(default)]
     folder_path: Vec<String>,
+    #[serde(default)]
+    blend_mode: Option<BlendMode>,
+    #[serde(default)]
+    opacity: Option<u8>,
+}
+
+fn infer_industrial_blend_mode(entry: &IndustrialLayerEntry) -> BlendMode {
+    if let Some(bm) = entry.blend_mode {
+        return bm;
+    }
+    let low = entry.name.to_lowercase();
+    if low.contains("shadow")
+        || low.contains("阴影")
+        || low.contains("发影")
+        || low.contains("颈影")
+        || low.contains("影")
+        || low.contains("그림자")
+    {
+        return BlendMode::Multiply;
+    }
+    if low.contains("screen")
+        || low.contains("highlight")
+        || low.contains("glow")
+        || low.contains("specular")
+        || low.contains("高光")
+        || low.contains("星光")
+        || low.contains("ハイライト")
+        || low.contains("하이라이트")
+    {
+        return BlendMode::Screen;
+    }
+    BlendMode::Normal
 }
 
 fn reject_symlink_and_canonicalize(
@@ -2564,6 +2603,8 @@ pub fn pack_industrial_layers_dir_to_psd(dir: &std::path::Path) -> Result<(PsdDo
         } else {
             default_cubism_folder_for_layer(&entry.name)
         };
+        let blend_mode = infer_industrial_blend_mode(entry);
+        let raw_blend_key = psd_key_from_blend_mode(blend_mode);
         psd_layers.push(PsdLayer {
             name: entry.name.clone(),
             folder_path,
@@ -2571,11 +2612,11 @@ pub fn pack_industrial_layers_dir_to_psd(dir: &std::path::Path) -> Result<(PsdDo
             top: entry.top,
             width: w,
             height: h,
-            opacity: 255,
+            opacity: entry.opacity.unwrap_or(255),
             visible: true,
             clipping: entry.clipping,
-            blend_mode: BlendMode::Normal,
-            raw_blend_key: *b"norm",
+            blend_mode,
+            raw_blend_key,
             layer_id: Some(entry.index),
             rgba: img.into_raw(),
         });

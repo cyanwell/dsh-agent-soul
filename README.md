@@ -440,6 +440,14 @@ data/
 
 ## 更新记录
 
+### 2.2.0 旗舰视觉重塑与原生融合版（2026-12-06）
+- **AgentSoul v4 旗舰级 UI 重塑、Antigravity 交互超级拼装、Team/Cognitive 一等原生融合与 SoulRig v4 升级（`v2.2.0`，详见 [`release-notes-2.2.0.md`](release-notes-2.2.0.md)）**：
+  - **一母多相旗舰原生 Rust GPU 设计系统（UI 专家团评审 `93.2/100 PASS`）**：统一 `ThemePalette` 驱动 4 套世界观主题（**星穹液态玻璃 `AstralLiquidGlass`** / **月白青釉画报 `NeoCeladonEditorial`** / **极客墨石 `KineticMonolith`** / **深海鲸鸣 `DeepSeekWhale`**），通过 WCAG 2.1 自动对比度门禁、OpenGL 3.3 液态玻璃着色器、真粗体/衬线/等宽 6 档字阶、`SpringPool` 零空转物理动效与公私双轨视觉资产体系（开源默认「大肥鱼」完整 2K 背景/微纹理/Hero/16 枚徽章 Atlas，支持本地 `skin-assets-manifest.json` 无侵入覆盖私享皮肤）。
+  - **Antigravity 级弹性三栏工作台与内置 Aurabot 原生控制面板**：将单体 `chat_panel.rs` 拆解为 7 模块 `src/workspace/`；新增 `Ctrl+\` 统一可折叠 5 标签右栏检视器（Artifact 交付物评审与一键 `Proceed` 回注、红绿 Diff、Media 媒体画廊 + A/B 卷帘对比、Live Focus/Steps 实时轨迹、Tool Output 800 字预览 + 按需拉取完整脱敏输出）、`Ctrl+K` 超级指令台（含四主题实时预览）与 `/` `@` 超级输入器；顶栏保留 7 大核心空间直达「事件」，并在事件中心首屏完整呈现 **内置 Aurabot Native 原生控制面板**（总开关/试运行热切换、SnowLuma 启停、人格切换、模块热重载、活跃会话与日志流及一键打开完整 `/aurabot` 控制台）。
+  - **一等原生内核融合 & 社区 PR 完整采纳**：将 `soul-swarm` × `agent-committee` 合并为原生 **`src/team/`（`/api/team/*`）**，将 `dejavu` × `ECHO-HMM` 合并为原生 **`src/cognitive/`（`/api/cognitive/*`）**（均保留 `/api/p/*` 兼容路由并通过密封/非回环/只读/限流红队审计）；通过标准 Git 合并采纳 PR #45（`@aethna`）并保留完整社区贡献者记录。
+  - **SoulRig v4 活体引擎 + `AffectiveDirector` 情感导演**：同步接入纯 Rust `studio-rig v4`（2D 对偶复数蒙皮、2 骨解析 Soft-IK + FABRIK、二阶惯性物理、4x MSAA + Mipmap、4 主题环境光、全 13 套 3D 编舞动作 + 6 套互斥手势槽位，100% 向下兼容 v3 模型）与 6 态视听情感联动；悬浮桌宠新增多行轻语气泡与快捷输入条。
+  - **实测与门禁基线**：v2.2 核心/团队/认知/安全/打包专项回归 **30/30 PASS**、`meta-store-selftest` **66/66 PASS**、Rust 桌面端 `cargo test` **222/222 PASS（0 warnings）**、`AgentSoulNative.exe --self-check` **11/11 PASS**、`findUserPathsInBinary` **0 hits**、`.githooks/privacy-guard.mjs --check-repo` **0 violations**。
+
 ### 2.1.0 社区合流与旗舰体验版（2026-12-06）
 - **AgentSoul v4 社区协作大合流与旗舰原生桌面端升级（`v2.1.0`，详见 [`release-notes-2.1.0.md`](release-notes-2.1.0.md)）**：
   - **社区三路 PR 合流与安全加固**：

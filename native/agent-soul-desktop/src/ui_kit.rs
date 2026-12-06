@@ -1,10 +1,351 @@
-use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::liquid_glass::chamfered_rect_points;
+use crate::theme::{
+    active_palette, active_theme, bold_family_for, font_family_bold, font_family_serif, palette,
+    serif_family_for, type_scale, ThemeId, ThemePalette,
+};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Painter, Pos2,
-    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
+    Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 三阶排印原语（真 Bold / 展示 Serif / 等宽遥测 Mono · 严格对齐 6 档 Type Scale）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 真 Bold 字重富文本（自动使用 `FontFamily::Name("Bold")`，下限锁定 `type_scale::MICRO`）。
+#[allow(dead_code)]
+#[inline]
+pub fn bold_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::new(size.max(type_scale::MICRO), font_family_bold()))
+        .color(color)
+}
+
+/// 展示衬线标题富文本（自动使用 `FontFamily::Name("Serif")`，适合天青宋韵编辑部大标题与引文）。
+#[allow(dead_code)]
+#[inline]
+pub fn serif_heading(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::new(size.max(type_scale::SUBTITLE), font_family_serif()))
+        .color(color)
+}
+
+/// 等宽代码 / 遥测指标富文本（下限锁定 `type_scale::MICRO`）。
+#[allow(dead_code)]
+#[inline]
+pub fn mono_meta(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::monospace(size.max(type_scale::MICRO)))
+        .color(color)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.2 统一规范组件（Raycast 键帽 / Warp 对象化卡片 / 唯一徽章 / 唯一芯片 / 唯一页头）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Raycast 硬件键帽（微渐变顶面 + 1px 迎光顶高光 + 2px 底部沉影 + 等宽键帽字）。
+pub fn kbd_chip(ui: &mut Ui, tp: &ThemePalette, keys: &str) {
+    let font = FontId::monospace(type_scale::MICRO);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(keys.to_string(), font, tp.text_secondary);
+    let w = (galley.size().x + 12.0).max(22.0).ceil();
+    let h = 21.0_f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let r = if tp.use_chamfer { 3.0 } else { 5.0 };
+        let cr = CornerRadius::same(r as u8);
+
+        // 底部 2px 物理沉影底座
+        let base_shadow = rect.translate(vec2(0.0, 1.5));
+        p.rect_filled(
+            base_shadow,
+            cr,
+            if tp.is_light {
+                palette::mix_color(tp.surface_3, tp.text_primary, 0.14, 210)
+            } else {
+                palette::with_alpha(tp.bg_deep, 235)
+            },
+        );
+
+        // 键帽顶面竖向微渐变
+        let top_c = if tp.is_light {
+            tp.surface_4
+        } else {
+            tp.surface_3
+        };
+        let bot_c = if tp.is_light {
+            tp.surface_2
+        } else {
+            tp.surface_1
+        };
+        p.add(build_rounded_vertical_gradient_shape(rect, r, top_c, bot_c));
+
+        // 1px 外框与顶部 1px 迎光高光细丝
+        p.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, tp.hairline),
+            StrokeKind::Inside,
+        );
+        if rect.width() > 10.0 {
+            p.add(build_fading_hairline_shape(
+                rect.left() + 3.0,
+                rect.right() - 3.0,
+                rect.top() + 1.0,
+                1.0,
+                palette::with_alpha(tp.specular_rim, if tp.is_light { 210 } else { 96 }),
+            ));
+        }
+
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5 - 0.5,
+        );
+        p.galley(text_pos, galley, tp.text_secondary);
+    }
+}
+
+/// 在 `KineticMonolith` 主题四角绘制精密工业方括号 `[ ]` 装饰角标。
+#[allow(dead_code)]
+pub fn paint_chamfer_brackets(painter: &Painter, rect: Rect, color: Color32, arm: f32) {
+    let a = arm.clamp(4.0, 14.0);
+    let st = Stroke::new(1.25_f32, color);
+    let inset = rect.shrink(1.5);
+    // 左上
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.left(), inset.top() + a),
+            inset.left_top(),
+            pos2(inset.left() + a, inset.top()),
+        ],
+        st,
+    ));
+    // 右上
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.right() - a, inset.top()),
+            inset.right_top(),
+            pos2(inset.right(), inset.top() + a),
+        ],
+        st,
+    ));
+    // 右下
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.right(), inset.bottom() - a),
+            inset.right_bottom(),
+            pos2(inset.right() - a, inset.bottom()),
+        ],
+        st,
+    ));
+    // 左下
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.left() + a, inset.bottom()),
+            inset.left_bottom(),
+            pos2(inset.left(), inset.bottom() - a),
+        ],
+        st,
+    ));
+}
+
+/// Warp 对象化内容卡片（全仓唯一规范卡片原语，底层统一贯通 OpenGL 3.3 Liquid Glass 与 SDF 双层阴影）：
+/// - `KineticMonolith` 极客态下自动切换 45° 斜切角八边形 + 精密工业方括号 `[ ]`；
+/// - 其余三界主题在 GL 可用时启用真实着色器光学折射高光边 + 双层柔影，无头/非 GL 优雅回退至高精 CPU 渐变 Mesh。
+#[allow(dead_code)]
+pub fn block_card(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin::same(14))
+        .show(ui, add_contents);
+    let rect = inner.response.rect;
+    let accent_col = accent.unwrap_or(tp.accent_primary);
+    let radius = if tp.use_chamfer { 0.0 } else { 14.0 };
+    let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+    crate::liquid_glass::paint_liquid_glass_panel_into_slot(
+        ui.painter(),
+        bg_slot,
+        rect,
+        radius,
+        tp,
+        accent,
+        mouse_pos,
+    );
+    if tp.use_chamfer {
+        paint_chamfer_brackets(
+            ui.painter(),
+            rect,
+            palette::with_alpha(accent_col, 165),
+            7.0,
+        );
+    }
+}
+
+/// 唯一规范语义徽章（全仓替代分散的多套 badge/pill 重复实现，深浅四界对比度自适应）。
+#[allow(dead_code)]
+pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color32) {
+    let bg = palette::mix_color(
+        tp.surface_1,
+        color,
+        if tp.is_light { 0.10 } else { 0.14 },
+        if tp.is_light { 240 } else { 222 },
+    );
+    let border = palette::with_alpha(color, if tp.is_light { 136 } else { 122 });
+    let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 10 });
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(cr)
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            let fam = bold_family_for(ui.ctx());
+            ui.label(
+                RichText::new(label)
+                    .font(FontId::new(type_scale::MICRO, fam))
+                    .color(color),
+            );
+        });
+}
+
+/// 唯一规范可交互筛选/切换芯片（统一悬停阻尼与四界高对比态）。
+pub fn interactive_chip(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    label: &str,
+    active: bool,
+    accent: Color32,
+) -> Response {
+    let font = if active {
+        FontId::new(type_scale::MICRO, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(type_scale::MICRO)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+    let w = (galley.size().x + 18.0).ceil();
+    let h = 24.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("ichip_hov"), resp.hovered(), 0.14);
+    let act = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("ichip_act"), active, 0.16);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 12 });
+        let mix_t = (0.16 * act + 0.08 * hov).clamp(0.0, 0.28);
+        let fill = palette::mix_color(
+            tp.surface_2,
+            accent,
+            mix_t,
+            if tp.is_light { 242 } else { 228 },
+        );
+        let stroke_col = palette::mix_color(
+            tp.hairline,
+            accent,
+            (0.75 * act + 0.45 * hov).clamp(0.0, 1.0),
+            if active { 210 } else { 150 },
+        );
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+
+        let text_col = if active {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            palette::mix_color(tp.text_secondary, tp.text_primary, hov * 0.7, 255)
+        };
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    resp
+}
+
+/// 唯一规范工作台页头（自动在 `NeoCeladonEditorial` 下启用展示衬线标题、`KineticMonolith` 下启用工业切角框）。
+#[allow(dead_code)]
+pub fn workspace_header(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    icon: IconKind,
+    title: &str,
+    subtitle: &str,
+    accent: Color32,
+    elapsed: f32,
+    actions: impl FnOnce(&mut Ui),
+) {
+    block_card(ui, tp, Some(accent), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 9 });
+            ui.painter().rect_filled(
+                ir,
+                cr,
+                palette::mix_color(tp.surface_2, accent, 0.14, 232),
+            );
+            ui.painter().rect_stroke(
+                ir,
+                cr,
+                Stroke::new(1.0_f32, palette::with_alpha(accent, 130)),
+                StrokeKind::Inside,
+            );
+            paint_icon(ui.painter(), ir.center(), 16.0, icon, accent, elapsed);
+
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if tp.is_light {
+                    let fam = serif_family_for(ui.ctx());
+                    ui.label(
+                        RichText::new(title)
+                            .font(FontId::new(type_scale::TITLE, fam))
+                            .color(tp.text_primary),
+                    );
+                } else {
+                    let fam = bold_family_for(ui.ctx());
+                    ui.label(
+                        RichText::new(title)
+                            .font(FontId::new(type_scale::TITLE, fam))
+                            .color(tp.text_primary),
+                    );
+                }
+                if !subtitle.is_empty() {
+                    ui.label(
+                        RichText::new(subtitle)
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_secondary),
+                    );
+                }
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), actions);
+        });
+    });
+}
 
 /// 全量纯矢量图标枚举（零 Emoji / 零生僻 Unicode，永不出现 Windows 豆腐块 `□`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +420,12 @@ pub fn paint_icon(
     color: Color32,
     elapsed: f32,
 ) {
+    let tp = active_palette();
+    let glint = if tp.is_light {
+        tp.text_primary
+    } else {
+        tp.specular_rim
+    };
     let r = (size * 0.5).max(3.0);
     let sw = (size * 0.095).clamp(1.25, 2.2);
     let stroke = Stroke::new(sw, color);
@@ -94,19 +441,19 @@ pub fn paint_icon(
             painter.circle_filled(
                 center + vec2(-r * 0.11, -r * 0.11),
                 (r * 0.12).max(1.0),
-                palette::STARLIGHT,
+                glint,
             );
             // 倾斜椭圆星环
             let ring_pts = ellipse_points(center, r * 0.92, r * 0.38, -0.46, 28);
             painter.add(Shape::closed_line(
                 ring_pts,
-                Stroke::new((sw * 0.85).max(1.1), palette::with_alpha(palette::ICE_BLUE, 210)),
+                Stroke::new((sw * 0.85).max(1.1), palette::with_alpha(tp.semantic_info, 210)),
             ));
             // 沿环微旋轨道粒子
             let theta = elapsed * 1.15;
             let orb = ellipse_point(center, r * 0.92, r * 0.38, -0.46, theta);
-            painter.circle_filled(orb, (r * 0.24).max(2.0), palette::with_alpha(palette::STARLIGHT, 70));
-            painter.circle_filled(orb, (r * 0.13).max(1.3), palette::STARLIGHT);
+            painter.circle_filled(orb, (r * 0.24).max(2.0), palette::with_alpha(glint, 70));
+            painter.circle_filled(orb, (r * 0.13).max(1.3), glint);
         }
 
         IconKind::Galaxy => {
@@ -118,7 +465,7 @@ pub fn paint_icon(
             painter.circle_filled(center, r * 0.25, color);
             let s1 = ellipse_point(center, r * 0.92, r * 0.42, -0.52, elapsed * 0.8 + 0.5);
             let s2 = ellipse_point(center, r * 0.82, r * 0.36, 0.72, -elapsed * 0.65 + 2.4);
-            painter.circle_filled(s1, (r * 0.14).max(1.4), palette::STARLIGHT);
+            painter.circle_filled(s1, (r * 0.14).max(1.4), glint);
             painter.circle_filled(s2, (r * 0.12).max(1.2), color);
         }
 
@@ -159,7 +506,7 @@ pub fn paint_icon(
             // 蝶身与微触角
             painter.line_segment(
                 [center + vec2(0.0, -r * 0.42), center + vec2(0.0, r * 0.54)],
-                Stroke::new((sw * 1.05).max(1.4), palette::STARLIGHT),
+                Stroke::new((sw * 1.05).max(1.4), glint),
             );
             painter.line_segment(
                 [center + vec2(0.0, -r * 0.42), center + vec2(-r * 0.26, -r * 0.78)],
@@ -186,7 +533,7 @@ pub fn paint_icon(
             painter.add(Shape::line(pts, stroke));
             let tip = center + vec2(r * 0.88, r * 0.08);
             painter.circle_filled(tip, (r * 0.22).max(2.0), palette::with_alpha(color, 72));
-            painter.circle_filled(tip, (r * 0.12).max(1.3), palette::STARLIGHT);
+            painter.circle_filled(tip, (r * 0.12).max(1.3), glint);
         }
 
         IconKind::SearchEcho => {
@@ -197,7 +544,7 @@ pub fn paint_icon(
             painter.circle_stroke(lens_c, lens_r, stroke);
             // 内高光弧
             let arc = arc_points(lens_c, lens_r * 0.62, PI * 1.12, PI * 1.52, 8);
-            painter.add(Shape::line(arc, Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 150))));
+            painter.add(Shape::line(arc, Stroke::new(1.0_f32, palette::with_alpha(glint, 150))));
             // 手柄
             let h0 = lens_c + vec2(lens_r * 0.72, lens_r * 0.72);
             let h1 = center + vec2(r * 0.84, r * 0.84);
@@ -222,8 +569,8 @@ pub fn paint_icon(
             ));
             painter.add(Shape::closed_line(drop_pts, stroke));
             // 内折微光弧
-            let glint = arc_points(center + vec2(0.0, r * 0.20), r * 0.34, 0.35, 1.35, 8);
-            painter.add(Shape::line(glint, Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 170))));
+            let glint_arc = arc_points(center + vec2(0.0, r * 0.20), r * 0.34, 0.35, 1.35, 8);
+            painter.add(Shape::line(glint_arc, Stroke::new(1.0_f32, palette::with_alpha(glint, 170))));
         }
 
         IconKind::PluginCube => {
@@ -243,7 +590,7 @@ pub fn paint_icon(
             painter.line_segment([center, hex[1]], soft_stroke);
             painter.line_segment([center, hex[5]], soft_stroke);
             painter.line_segment([center, hex[3]], stroke);
-            painter.circle_filled(center, (r * 0.13).max(1.3), palette::STARLIGHT);
+            painter.circle_filled(center, (r * 0.13).max(1.3), glint);
         }
 
         IconKind::DualCoreShield => {
@@ -267,7 +614,7 @@ pub fn paint_icon(
             let right_n = center + vec2(r * 0.26, -r * 0.02);
             painter.line_segment([left_n, right_n], soft_stroke);
             painter.circle_filled(left_n, (r * 0.15).max(1.5), color);
-            painter.circle_filled(right_n, (r * 0.15).max(1.5), palette::STARLIGHT);
+            painter.circle_filled(right_n, (r * 0.15).max(1.5), glint);
         }
 
         IconKind::FederationMesh => {
@@ -280,12 +627,12 @@ pub fn paint_icon(
             painter.line_segment([n2, n0], soft_stroke);
             // 中心汇聚虚影点
             painter.circle_filled(center + vec2(0.0, r * 0.12), (r * 0.10).max(1.1), palette::with_alpha(color, 130));
-            let node_fill = active_palette().bg_card;
+            let node_fill = tp.surface_1;
             for (idx, p) in [n0, n1, n2].into_iter().enumerate() {
                 painter.circle_filled(p, r * 0.26, node_fill);
                 painter.circle_stroke(p, r * 0.26, stroke);
                 if idx == 0 {
-                    painter.circle_filled(p, (r * 0.11).max(1.2), palette::STARLIGHT);
+                    painter.circle_filled(p, (r * 0.11).max(1.2), glint);
                 }
             }
         }
@@ -326,7 +673,7 @@ pub fn paint_icon(
                 painter,
                 center + vec2(r * 0.56, -r * 0.52),
                 r * 0.34,
-                palette::with_alpha(palette::STARLIGHT, 210),
+                palette::with_alpha(glint, 210),
             );
         }
 
@@ -382,12 +729,7 @@ pub fn paint_icon(
         }
 
         IconKind::ChevronRight => {
-            let pts = vec![
-                center + vec2(-r * 0.28, -r * 0.58),
-                center + vec2(r * 0.36, 0.0),
-                center + vec2(-r * 0.28, r * 0.58),
-            ];
-            painter.add(Shape::line(pts, stroke));
+            paint_chevron_rotated(painter, center, size, 0.0, color);
         }
 
         IconKind::Lock => {
@@ -463,12 +805,12 @@ pub fn paint_icon(
             let belly = arc_points(body_c + vec2(r * 0.08, r * 0.05), r * 0.36, 0.25, PI * 0.85, 8);
             painter.add(Shape::line(
                 belly,
-                Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 165)),
+                Stroke::new(1.0_f32, palette::with_alpha(glint, 165)),
             ));
             painter.circle_filled(
                 body_c + vec2(r * 0.32, -r * 0.06),
                 (r * 0.13).max(1.3),
-                palette::STARLIGHT,
+                glint,
             );
             let spout_base = body_c + vec2(r * 0.12, -r * 0.46);
             painter.line_segment(
@@ -482,7 +824,7 @@ pub fn paint_icon(
             painter.circle_filled(
                 spout_base + vec2(r * 0.20, -r * 0.36),
                 (r * 0.09).max(1.0),
-                palette::STARLIGHT,
+                glint,
             );
         }
 
@@ -505,7 +847,7 @@ pub fn paint_icon(
 
             // 内部灵魂方舟船弧 + 护佑星芒
             let ark_hull = arc_points(center + vec2(0.0, r * 0.02), r * 0.46, 0.22, PI - 0.22, 10);
-            painter.add(Shape::line(ark_hull, Stroke::new((sw * 0.95).max(1.1), palette::STARLIGHT)));
+            painter.add(Shape::line(ark_hull, Stroke::new((sw * 0.95).max(1.1), glint)));
             painter.line_segment(
                 [center + vec2(-r * 0.40, r * 0.12), center + vec2(r * 0.40, r * 0.12)],
                 soft_stroke,
@@ -514,7 +856,7 @@ pub fn paint_icon(
                 painter,
                 center + vec2(0.0, -r * 0.24),
                 r * 0.28,
-                palette::with_alpha(palette::STARLIGHT, 230),
+                palette::with_alpha(glint, 230),
             );
         }
 
@@ -546,7 +888,7 @@ pub fn paint_icon(
             painter.circle_filled(
                 center + vec2(-r * 0.10, -r * 0.08),
                 (r * 0.12).max(1.2),
-                palette::STARLIGHT,
+                glint,
             );
         }
 
@@ -572,7 +914,7 @@ pub fn paint_icon(
             painter.circle_stroke(head_c, r * 0.28, stroke);
             let sh_c = arc_points(center + vec2(0.0, r * 0.64), r * 0.44, PI * 1.14, PI * 1.86, 10);
             painter.add(Shape::line(sh_c, stroke));
-            painter.circle_filled(head_c + vec2(0.0, -r * 0.03), (r * 0.09).max(1.1), palette::STARLIGHT);
+            painter.circle_filled(head_c + vec2(0.0, -r * 0.03), (r * 0.09).max(1.1), glint);
         }
 
         IconKind::MoonGlass => {
@@ -658,6 +1000,30 @@ pub fn paint_icon(
     }
 }
 
+/// 纯矢量可平滑旋转折叠箭头（`open_t`: `0.0` = 朝右，`1.0` = 顺时针旋转 90° 朝下；零豆腐块风险）。
+pub fn paint_chevron_rotated(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    open_t: f32,
+    color: Color32,
+) {
+    let r = (size * 0.5).max(3.0);
+    let sw = (size * 0.12).clamp(1.25, 2.0);
+    let angle = open_t.clamp(0.0, 1.0) * FRAC_PI_2;
+    let ca = angle.cos();
+    let sa = angle.sin();
+    let rot = |dx: f32, dy: f32| -> Pos2 {
+        pos2(center.x + dx * ca - dy * sa, center.y + dx * sa + dy * ca)
+    };
+    let pts = vec![
+        rot(-r * 0.28, -r * 0.54),
+        rot(r * 0.34, 0.0),
+        rot(-r * 0.28, r * 0.54),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(sw, color)));
+}
+
 /// 绘制多层双色微渐变暗玻璃面板（双层柔和深空阴影 + 竖向冷星辉圆角渐变 Mesh + 顶部极光溢光与渐隐水晶高光细丝 + 1px 玻璃描边）
 pub fn paint_glass_panel(
     painter: &Painter,
@@ -682,6 +1048,21 @@ pub fn paint_glass_panel_into_slot(
     accent: Color32,
     top_shimmer: bool,
 ) {
+    if crate::liquid_glass::is_gl_liquid_glass_available() {
+        let tp = active_palette();
+        let mouse_pos = painter.ctx().input(|i| i.pointer.hover_pos());
+        let acc = if top_shimmer { Some(accent) } else { None };
+        crate::liquid_glass::paint_liquid_glass_panel_into_slot(
+            painter,
+            slot,
+            rect,
+            if tp.use_chamfer { 0.0 } else { radius },
+            &tp,
+            acc,
+            mouse_pos,
+        );
+        return;
+    }
     let shapes = build_glass_panel_shapes(rect, radius, fill, accent, top_shimmer);
     painter.set(slot, Shape::Vec(shapes));
 }
@@ -709,7 +1090,7 @@ pub fn paint_pill_tray_into_slot(
 #[inline]
 fn resolve_themed_fill(fill: Color32) -> Color32 {
     let theme = active_theme();
-    if theme == ThemeId::YanqingObsidian {
+    if theme == ThemeId::AstralLiquidGlass {
         return fill;
     }
     let tp = active_palette();
@@ -743,7 +1124,7 @@ fn resolve_themed_fill(fill: Color32) -> Color32 {
     }
 }
 
-/// 全站统一氛围底光（实时响应四界主题：墨曜蝶影 / 深海鲸歌 / 星穹月光 / 月白青釉）。
+/// 全站统一氛围底光（实时响应一母多相四界主题）。
 pub fn paint_ambient_panel_backdrop(
     painter: &Painter,
     rect: Rect,
@@ -766,15 +1147,17 @@ pub fn paint_ambient_panel_backdrop(
     let breath_c = 0.5 + 0.5 * (elapsed * 0.34 + 4.3).sin();
 
     let primary_glow = match theme {
-        ThemeId::YanqingObsidian => accent,
+        ThemeId::AstralLiquidGlass => palette::mix_color(tp.accent_primary, accent, 0.45, 255),
         ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.40, 255),
+        ThemeId::KineticMonolith => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
+        ThemeId::NeoCeladonEditorial => palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.40, 255),
     };
     let tl_alpha = if is_light {
-        (16.0 + 8.0 * breath_a).round() as u8
+        (14.0 + 6.0 * breath_a).round() as u8
+    } else if tp.use_chamfer {
+        (7.0 + 4.0 * breath_a).round() as u8
     } else {
-        (11.0 + 7.0 * breath_a).round() as u8
+        (10.0 + 6.0 * breath_a).round() as u8
     };
     paint_radial_glow(
         painter,
@@ -785,15 +1168,17 @@ pub fn paint_ambient_panel_backdrop(
     );
 
     let sec_col = match theme {
-        ThemeId::YanqingObsidian => palette::mix_color(accent, palette::VIOLET, 0.45, 255),
+        ThemeId::AstralLiquidGlass => palette::mix_color(accent, tp.accent_secondary, 0.45, 255),
         ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.40, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_highlight, palette::VIOLET, 0.42, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255),
+        ThemeId::KineticMonolith => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.42, 255),
+        ThemeId::NeoCeladonEditorial => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255),
     };
     let br_alpha = if is_light {
-        (13.0 + 6.0 * breath_b).round() as u8
+        (12.0 + 5.0 * breath_b).round() as u8
+    } else if tp.use_chamfer {
+        (6.0 + 3.5 * breath_b).round() as u8
     } else {
-        (9.0 + 5.5 * breath_b).round() as u8
+        (8.0 + 5.0 * breath_b).round() as u8
     };
     paint_radial_glow(
         painter,
@@ -804,13 +1189,13 @@ pub fn paint_ambient_panel_backdrop(
     );
 
     let tr_col = match theme {
-        ThemeId::YanqingObsidian => palette::mix_color(palette::ICE_BLUE, accent, 0.35, 255),
+        ThemeId::AstralLiquidGlass => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
         ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255),
+        ThemeId::KineticMonolith => palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255),
+        ThemeId::NeoCeladonEditorial => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255),
     };
     let tr_alpha = if is_light {
-        (10.0 + 4.5 * breath_c).round() as u8
+        (9.0 + 4.0 * breath_c).round() as u8
     } else {
         (6.0 + 3.5 * breath_c).round() as u8
     };
@@ -823,10 +1208,10 @@ pub fn paint_ambient_panel_backdrop(
     );
 
     let bl_col = match theme {
-        ThemeId::YanqingObsidian => palette::mix_color(palette::DEEP_OCEAN, accent, 0.30, 255),
+        ThemeId::AstralLiquidGlass => palette::mix_color(tp.semantic_info, accent, 0.30, 255),
         ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.28, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_primary, tp.accent_warm, 0.18, 255),
+        ThemeId::KineticMonolith => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
+        ThemeId::NeoCeladonEditorial => palette::mix_color(tp.accent_primary, tp.accent_warm, 0.18, 255),
     };
     let bl_alpha = if is_light {
         (9.0 + 4.0 * (1.0 - breath_a)).round() as u8
@@ -961,7 +1346,7 @@ pub fn paint_vertical_fading_hairline(
     painter.add(Shape::mesh(mesh));
 }
 
-fn build_fading_hairline_shape(
+pub(crate) fn build_fading_hairline_shape(
     x0: f32,
     x1: f32,
     y: f32,
@@ -1126,17 +1511,21 @@ fn build_glass_panel_shapes(
     let tp = active_palette();
     let eff_fill = resolve_themed_fill(fill);
     let mut shapes = Vec::with_capacity(9);
-    let r_u8 = radius.clamp(0.0, 48.0).round() as u8;
+    let r_u8 = if tp.use_chamfer {
+        0
+    } else {
+        radius.clamp(0.0, 48.0).round() as u8
+    };
     let cr = CornerRadius::same(r_u8);
 
-    let is_light = active_theme().is_light();
+    let is_light = tp.is_light;
     let shadow_base = if is_light {
-        Color32::from_rgb(0x16, 0x35, 0x33)
+        Color32::from_rgb(0x18, 0x24, 0x22)
     } else {
         tp.bg_deep
     };
 
-    // 1. 外围双层柔和阴影（浅色青釉主题轻盈通透，深色主题深邃立体）
+    // 1. 外围双层柔和阴影（浅色宣纸主题轻盈通透，深色主题深邃立体）
     let far_shadow = rect.expand2(vec2(3.8, 4.2)).translate(vec2(0.0, 5.2));
     shapes.push(Shape::rect_filled(
         far_shadow,
@@ -1150,7 +1539,7 @@ fn build_glass_panel_shapes(
         palette::with_alpha(shadow_base, if is_light { 0x18 } else { 0x5E }),
     ));
 
-    // 2. 双色竖向微渐变玻璃体
+    // 2. 双色竖向微渐变玻璃体（KineticMonolith 自动采用 45° 斜切角八边形）
     let [_, _, _, fill_a] = eff_fill.to_srgba_unmultiplied();
     let top_base = if is_light {
         palette::shift_rgb(eff_fill, 3, 3, 2, fill_a)
@@ -1163,6 +1552,38 @@ fn build_glass_panel_shapes(
     } else {
         palette::shift_rgb(eff_fill, -2, -2, -1, fill_a)
     };
+    if tp.use_chamfer && tp.chamfer_px > 0.5 {
+        let outline = chamfered_rect_points(rect, tp.chamfer_px);
+        let inv_h = 1.0 / rect.height().max(1.0);
+        let mut mesh = Mesh::default();
+        mesh.vertices.push(Vertex {
+            pos: rect.center(),
+            uv: WHITE_UV,
+            color: palette::mix_color(top_col, bot_col, 0.5, fill_a),
+        });
+        for &pt in &outline {
+            let ty = ((pt.y - rect.top()) * inv_h).clamp(0.0, 1.0);
+            mesh.vertices.push(Vertex {
+                pos: pt,
+                uv: WHITE_UV,
+                color: palette::mix_color(top_col, bot_col, ty, fill_a),
+            });
+        }
+        let n = outline.len() as u32;
+        for i in 0..n {
+            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+        }
+        shapes.push(Shape::mesh(mesh));
+        let border_col = palette::mix_color(tp.hairline, accent, if top_shimmer { 0.34 } else { 0.22 }, 178);
+        shapes.push(Shape::closed_line(outline.clone(), Stroke::new(1.0_f32, border_col)));
+        if outline.len() >= 8 {
+            shapes.push(Shape::line(
+                vec![outline[7], outline[0], outline[1]],
+                Stroke::new(1.25_f32, palette::with_alpha(tp.specular_rim, if top_shimmer { 108 } else { 52 })),
+            ));
+        }
+        return shapes;
+    }
     shapes.push(build_rounded_vertical_gradient_shape(
         rect, radius, top_col, bot_col,
     ));
@@ -1181,12 +1602,12 @@ fn build_glass_panel_shapes(
         let y_top = rect.top() + 1.1;
 
         if top_shimmer {
-            let band_h = (rect.height() * 0.24).clamp(7.0, 26.0);
+            let band_h = (rect.height() * 0.14).clamp(5.0, 14.0);
             let y_bot = (y_top + band_h).min(rect.bottom() - 2.0);
 
             let mut band = Mesh::default();
             let c_edge = Color32::TRANSPARENT;
-            let c_mid = palette::with_alpha(accent, if is_light { 18 } else { 26 });
+            let c_mid = palette::with_alpha(accent, if is_light { 11 } else { 15 });
             band.vertices.push(Vertex { pos: pos2(x0, y_top), uv: WHITE_UV, color: c_edge });
             band.vertices.push(Vertex { pos: pos2(xm, y_top), uv: WHITE_UV, color: c_mid });
             band.vertices.push(Vertex { pos: pos2(x1, y_top), uv: WHITE_UV, color: c_edge });
@@ -1199,10 +1620,10 @@ fn build_glass_panel_shapes(
             band.add_triangle(1, 5, 4);
             shapes.push(Shape::mesh(band));
 
-            let rim_col = palette::mix_color(spec_base, accent, if is_light { 0.22 } else { 0.34 }, if is_light { 165 } else { 118 });
-            shapes.push(build_fading_hairline_shape(x0, x1, y_top, 1.15, rim_col));
+            let rim_col = palette::mix_color(spec_base, accent, if is_light { 0.18 } else { 0.26 }, if is_light { 136 } else { 88 });
+            shapes.push(build_fading_hairline_shape(x0, x1, y_top, 1.0, rim_col));
         } else {
-            let subtle_rim = palette::mix_color(spec_base, accent, 0.20, if is_light { 110 } else { 44 });
+            let subtle_rim = palette::mix_color(spec_base, accent, 0.14, if is_light { 86 } else { 30 });
             shapes.push(build_fading_hairline_shape(x0, x1, y_top, 1.0, subtle_rim));
         }
     }
@@ -1247,7 +1668,7 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
     let fill = accent
         .map(|c| palette::mix_color(tp.bg_card, c, 0.05, 226))
         .unwrap_or(tp.bg_glass);
-    let shapes = build_glass_panel_shapes(rect, 14.0, fill, accent_col, accent.is_some());
+    let shapes = build_glass_panel_shapes(rect, 14.0, fill, accent_col, false);
     ui.painter().set(bg_slot, Shape::Vec(shapes));
 }
 
@@ -1554,7 +1975,7 @@ pub fn action_pill_button(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(12.0);
+    let font = FontId::proportional(12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
@@ -1663,7 +2084,7 @@ pub fn action_pill_button(
 /// 呼吸发光状态胶囊（左侧脉冲光点 + 半透明暗玻璃状态标签，双世界自适应）
 pub fn status_beacon(ui: &mut Ui, label: &str, color: Color32, pulsing: bool, elapsed: f32) {
     let tp = active_palette();
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
@@ -1740,13 +2161,13 @@ pub fn paint_metric_ring(
         }
     }
 
-    let val_sz = (r * 0.40).clamp(11.0, 18.0);
-    let title_sz = (r * 0.25).clamp(9.0, 11.5);
+    let val_sz = (r * 0.40).clamp(type_scale::MICRO, 18.0);
+    let title_sz = (r * 0.25).clamp(type_scale::MICRO, type_scale::CAPTION);
     painter.text(
         center + vec2(0.0, -r * 0.14),
         Align2::CENTER_CENTER,
         value,
-        FontId::proportional(val_sz),
+        FontId::new(val_sz, bold_family_for(painter.ctx())),
         tp.text_primary,
     );
     painter.text(
@@ -1835,7 +2256,7 @@ pub fn layer_dock_pill(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(12.0);
+    let font = FontId::proportional(12.5);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
@@ -1938,7 +2359,7 @@ pub fn layer_dock_pill(
 /// 精致暗玻璃迷你滑动开关（实时响应双世界色板）
 pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color32) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(11.0);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_secondary);
@@ -2079,7 +2500,492 @@ fn paint_four_point_star(painter: &Painter, c: Pos2, r: f32, color: Color32) {
         c + vec2(r, 0.0),
         c + vec2(0.0, w),
     ];
+    let tp = active_palette();
+    let core_col = if tp.is_light {
+        tp.text_primary
+    } else {
+        tp.specular_rim
+    };
     painter.add(Shape::convex_polygon(vert, color, Stroke::NONE));
     painter.add(Shape::convex_polygon(horiz, color, Stroke::NONE));
-    painter.circle_filled(c, (w * 0.55).max(1.0), palette::STARLIGHT);
+    painter.circle_filled(c, (w * 0.55).max(1.0), core_col);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.2 统一规范交互控件（替代全部原生 egui Slider / DragValue / ComboBox / small_button）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 精致微胶囊按钮（全仓替代裸 `ui.small_button`，深浅四界 WCAG 高对比度）。
+pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: bool) -> Response {
+    let tp = active_palette();
+    let fam = if primary {
+        bold_family_for(ui.ctx())
+    } else {
+        egui::FontFamily::Proportional
+    };
+    let font = FontId::new(type_scale::MICRO, fam);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+    let w = (galley.size().x + 16.0).ceil();
+    let h = 22.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("mpill_hov"), resp.hovered(), 0.12);
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 7 });
+        let fill = if primary {
+            palette::mix_color(
+                tp.surface_2,
+                accent,
+                (0.18 + 0.10 * hov).clamp(0.0, 0.34),
+                if tp.is_light { 246 } else { 236 },
+            )
+        } else {
+            palette::mix_color(
+                tp.surface_2,
+                accent,
+                0.08 * hov,
+                if tp.is_light { 238 } else { 216 },
+            )
+        };
+        let border = if primary {
+            palette::with_alpha(accent, (150.0 + 70.0 * hov) as u8)
+        } else {
+            palette::mix_color(tp.hairline, accent, hov * 0.6, 175)
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        let text_col = if primary {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            palette::mix_color(tp.text_secondary, tp.text_primary, hov * 0.8, 255)
+        };
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    resp
+}
+
+/// 精致定制滑块（全仓替代原生 `egui::Slider`）：4px 光学细轨道 + 主题填充条 + 悬停微放大旋钮。
+pub fn styled_slider<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    width: f32,
+    accent: Color32,
+) -> Response {
+    let tp = active_palette();
+    let min_v = range.start().to_f64();
+    let max_v = range.end().to_f64();
+    let span = (max_v - min_v).max(1e-9);
+    let mut cur = value.to_f64().clamp(min_v, max_v);
+
+    let w = width.max(96.0);
+    let h = 24.0_f32;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let pad_x = 8.0_f32;
+    let track_x0 = rect.left() + pad_x;
+    let track_x1 = (rect.right() - pad_x).max(track_x0 + 4.0);
+    let track_w = (track_x1 - track_x0).max(1.0);
+
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track_x0) / track_w).clamp(0.0, 1.0) as f64;
+            let raw = min_v + t * span;
+            let next = if Num::INTEGRAL { raw.round() } else { raw };
+            let next_num = Num::from_f64(next.clamp(min_v, max_v));
+            if (next_num.to_f64() - cur).abs() > 1e-9 {
+                *value = next_num;
+                cur = value.to_f64();
+                resp.mark_changed();
+            }
+        }
+    }
+
+    let hov = ui.ctx().animate_bool_with_time(
+        resp.id.with("sslider_hov"),
+        resp.hovered() || resp.dragged(),
+        0.12,
+    );
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cy = rect.center().y;
+        let track_r = Rect::from_min_max(pos2(track_x0, cy - 2.5), pos2(track_x1, cy + 2.5));
+        p.rect_filled(
+            track_r,
+            CornerRadius::same(3),
+            palette::mix_color(tp.surface_3, tp.hairline, 0.35, 220),
+        );
+
+        let frac = ((cur - min_v) / span).clamp(0.0, 1.0) as f32;
+        let knob_x = track_x0 + track_w * frac;
+        if knob_x > track_x0 + 1.0 {
+            let fill_r = Rect::from_min_max(pos2(track_x0, cy - 2.5), pos2(knob_x, cy + 2.5));
+            p.rect_filled(fill_r, CornerRadius::same(3), accent);
+        }
+
+        let knob_c = pos2(knob_x, cy);
+        let knob_rad = 6.2 + hov * 1.4;
+        if hov > 0.05 {
+            p.circle_filled(
+                knob_c,
+                knob_rad + 4.0,
+                palette::with_alpha(accent, (38.0 * hov) as u8),
+            );
+        }
+        let knob_fill = if tp.is_light {
+            tp.surface_4
+        } else {
+            tp.text_primary
+        };
+        p.circle_filled(knob_c, knob_rad, knob_fill);
+        p.circle_stroke(knob_c, knob_rad, Stroke::new(1.8_f32, accent));
+    }
+    resp
+}
+
+/// 精致数值步进器（全仓替代原生 `egui::DragValue`）：玻璃槽 + 纯矢量 `-` / `+` + 支持拖拽微调。
+pub fn styled_stepper<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    step: f64,
+    suffix: &str,
+    accent: Color32,
+) -> Response {
+    let tp = active_palette();
+    let min_v = range.start().to_f64();
+    let max_v = range.end().to_f64();
+    let cur_v = value.to_f64().clamp(min_v, max_v);
+    let step_v = step.max(if Num::INTEGRAL { 1.0 } else { 0.1 });
+
+    let label_txt = if Num::INTEGRAL {
+        format!("{}{}", cur_v.round() as i64, suffix)
+    } else {
+        format!("{:.1}{}", cur_v, suffix)
+    };
+    let font = FontId::monospace(type_scale::MICRO);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label_txt, font, tp.text_primary);
+    let val_w = (galley.size().x + 16.0).max(56.0);
+    let btn_w = 22.0_f32;
+    let total_w = (btn_w * 2.0 + val_w).ceil();
+    let h = 24.0_f32;
+
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::click_and_drag());
+    let minus_rect = Rect::from_min_size(rect.min, vec2(btn_w, h));
+    let plus_rect = Rect::from_min_size(pos2(rect.right() - btn_w, rect.top()), vec2(btn_w, h));
+    let mid_rect = Rect::from_min_max(
+        pos2(minus_rect.right(), rect.top()),
+        pos2(plus_rect.left(), rect.bottom()),
+    );
+
+    if resp.hovered() {
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+            if minus_rect.contains(pos) || plus_rect.contains(pos) {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+        }
+    }
+
+    let mut next_v = cur_v;
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if minus_rect.contains(pos) {
+                next_v = (cur_v - step_v).clamp(min_v, max_v);
+            } else if plus_rect.contains(pos) {
+                next_v = (cur_v + step_v).clamp(min_v, max_v);
+            }
+        }
+    } else if resp.dragged() {
+        let dx = resp.drag_delta().x as f64;
+        if dx.abs() > 0.25 {
+            let delta = (dx * 0.25) * step_v;
+            next_v = (cur_v + delta).clamp(min_v, max_v);
+        }
+    }
+
+    let clamped_num = Num::from_f64(if Num::INTEGRAL { next_v.round() } else { next_v });
+    if (clamped_num.to_f64() - cur_v).abs() > 1e-9 {
+        *value = clamped_num;
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 7 });
+        p.rect_filled(rect, cr, tp.bg_input);
+        let bd = if resp.hovered() || resp.dragged() {
+            palette::with_alpha(accent, 185)
+        } else {
+            tp.hairline
+        };
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+
+        // 分割细线
+        let div_st = Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150));
+        p.line_segment(
+            [
+                pos2(minus_rect.right(), rect.top() + 4.0),
+                pos2(minus_rect.right(), rect.bottom() - 4.0),
+            ],
+            div_st,
+        );
+        p.line_segment(
+            [
+                pos2(plus_rect.left(), rect.top() + 4.0),
+                pos2(plus_rect.left(), rect.bottom() - 4.0),
+            ],
+            div_st,
+        );
+
+        // 纯矢量 `-` 与 `+` 符号（零字符偏差）
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        let minus_col = if cur_v <= min_v + 1e-9 {
+            tp.text_muted
+        } else if hover_pos.is_some_and(|hp| minus_rect.contains(hp)) {
+            accent
+        } else {
+            tp.text_secondary
+        };
+        let plus_col = if cur_v >= max_v - 1e-9 {
+            tp.text_muted
+        } else if hover_pos.is_some_and(|hp| plus_rect.contains(hp)) {
+            accent
+        } else {
+            tp.text_secondary
+        };
+        let mc = minus_rect.center();
+        p.line_segment(
+            [pos2(mc.x - 4.0, mc.y), pos2(mc.x + 4.0, mc.y)],
+            Stroke::new(1.4_f32, minus_col),
+        );
+        let pc = plus_rect.center();
+        p.line_segment(
+            [pos2(pc.x - 4.0, pc.y), pos2(pc.x + 4.0, pc.y)],
+            Stroke::new(1.4_f32, plus_col),
+        );
+        p.line_segment(
+            [pos2(pc.x, pc.y - 4.0), pos2(pc.x, pc.y + 4.0)],
+            Stroke::new(1.4_f32, plus_col),
+        );
+
+        // 中央数值文本
+        p.galley(
+            pos2(
+                mid_rect.center().x - galley.size().x * 0.5,
+                mid_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            tp.text_primary,
+        );
+    }
+
+    resp
+}
+
+/// 精致液态玻璃下拉选择器（全仓替代原生 `egui::ComboBox`）：
+/// 胶囊触发器 + 旋转矢量箭头 + `liquid_glass` 弹出菜单，点击选项或外部即收起。
+pub fn styled_dropdown(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    selected_label: &str,
+    width: f32,
+    accent: Color32,
+    add_options: impl FnOnce(&mut Ui, &mut bool),
+) -> Response {
+    let tp = active_palette();
+    let popup_id = ui.make_persistent_id(id_salt);
+    let mut is_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
+
+    let w = width.max(120.0);
+    let h = 28.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        is_open = !is_open;
+    }
+
+    let open_t = ui
+        .ctx()
+        .animate_bool_with_time(popup_id.with("rot"), is_open, 0.14);
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(popup_id.with("hov"), resp.hovered(), 0.12);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 8 });
+        let fill = palette::mix_color(
+            tp.bg_input,
+            accent,
+            (0.06 * hov + 0.08 * open_t).clamp(0.0, 0.18),
+            if tp.is_light { 244 } else { 232 },
+        );
+        let bd = if is_open || resp.hovered() {
+            palette::with_alpha(accent, 195)
+        } else {
+            tp.hairline
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+
+        let text_clip = Rect::from_min_max(
+            pos2(rect.left() + 10.0, rect.top() + 2.0),
+            pos2((rect.right() - 24.0).max(rect.left() + 16.0), rect.bottom() - 2.0),
+        );
+        let galley = p.layout_no_wrap(
+            selected_label.to_string(),
+            FontId::proportional(type_scale::CAPTION),
+            tp.text_primary,
+        );
+        p.with_clip_rect(text_clip).galley(
+            pos2(
+                text_clip.left(),
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            tp.text_primary,
+        );
+
+        paint_chevron_rotated(
+            p,
+            pos2(rect.right() - 13.0, rect.center().y),
+            4.2,
+            open_t,
+            if is_open { accent } else { tp.text_secondary },
+        );
+    }
+
+    if is_open {
+        let mut close_now = false;
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_now = true;
+        }
+        let screen = ui.ctx().screen_rect();
+        let pop_w = w.min((screen.width() - 24.0).max(140.0));
+        let pop_x = rect.left().clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(screen.left() + 8.0));
+        let pop_y = (rect.bottom() + 4.0).min((screen.bottom() - 160.0).max(screen.top() + 8.0));
+        let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+
+        let area_resp = egui::Area::new(popup_id.with("menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(pop_x, pop_y))
+            .show(ui.ctx(), |ui| {
+                ui.set_min_width(pop_w);
+                ui.set_max_width(pop_w);
+                let slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(popup_id.with("scroll"))
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                add_options(ui, &mut close_now);
+                            });
+                    });
+                crate::liquid_glass::paint_liquid_glass_panel_into_slot(
+                    ui.painter(),
+                    slot,
+                    inner.response.rect,
+                    if tp.use_chamfer { 0.0 } else { 10.0 },
+                    &tp,
+                    Some(accent),
+                    mouse_pos,
+                );
+            });
+
+        if ui.ctx().input(|i| i.pointer.any_click()) {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if !area_resp.response.rect.contains(pos) && !rect.contains(pos) {
+                    close_now = true;
+                }
+            }
+        }
+        if close_now {
+            is_open = false;
+        }
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(popup_id, is_open));
+    resp
+}
+
+/// 精致下拉菜单选项行（配套 `styled_dropdown` 使用）。
+pub fn styled_dropdown_option(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    accent: Color32,
+) -> Response {
+    let tp = active_palette();
+    let w = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 6 });
+        if selected {
+            p.rect_filled(
+                rect,
+                cr,
+                palette::mix_color(tp.surface_2, accent, 0.16, 236),
+            );
+        } else if resp.hovered() {
+            p.rect_filled(rect, cr, palette::with_alpha(tp.surface_3, 210));
+        }
+        let fam = if selected {
+            bold_family_for(ui.ctx())
+        } else {
+            egui::FontFamily::Proportional
+        };
+        let col = if selected {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            tp.text_secondary
+        };
+        let galley = p.layout_no_wrap(label.to_string(), FontId::new(type_scale::MICRO + 0.5, fam), col);
+        p.with_clip_rect(rect.shrink2(vec2(8.0, 2.0))).galley(
+            pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            col,
+        );
+    }
+    resp
 }

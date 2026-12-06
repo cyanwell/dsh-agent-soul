@@ -375,6 +375,10 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/llm/probe-models': '按协议向指定模型端点发起模型探测（携带鉴权上下文与外呼请求）',
   'POST /api/llm/custom-providers': '增/改/删自定义模型供应商（DPAPI 存密 + 原子写 config.json + 热重载）',
   'POST /api/llm/provider-models': '更新指定供应商的快捷模型清单（原子写 config.json + 热重载）',
+  // ★ v2.2：Artifact 审阅账本写面与原生认知哨兵写面
+  'POST /api/artifacts': '登记新 Artifact 元数据（含托管内联正文落盘）至 meta.sqlite artifacts 表',
+  'POST /api/cognitive/query': '融合 HMM 认知状态加权执行既视感召回与风险/经验提示',
+  'POST /api/cognitive/feedback': '记录认知哨兵采纳/忽略反馈并持久化至 DejaVu belief_events 与 HMM 图节点正反馈',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -397,11 +401,42 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/sessions\/[^/]+$/,
     why: '彻底删除活跃或已归档的会话目录（不可恢复）',
   },
+  {
+    method: 'POST',
+    route: 'POST /api/artifacts/:id/review',
+    pattern: /^\/api\/artifacts\/[^/]+\/review$/,
+    why: '持久化 Artifact 审阅状态与行内批注并向关联会话上下文队列注入审阅反馈',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/swarms/:id/steer',
+    pattern: /^\/api\/p\/soul-swarm\/swarms\/[^/]+\/steer$/,
+    why: '向 Swarm 指定 Worker 或全体成员写入纠偏指令板报并尝试实时插话/唤醒',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/swarms/:id/kill',
+    pattern: /^\/api\/p\/soul-swarm\/swarms\/[^/]+\/kill$/,
+    why: '安全终止 Swarm 指定 Worker 或整个 Swarm 实例并写入审计事件',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/team/instances/:kind/:id/steer',
+    pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/steer$/,
+    why: '统一向 Swarm / Committee 团队或指定成员写入纠偏指令并实时插话/唤醒',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/team/instances/:kind/:id/kill',
+    pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/kill$/,
+    why: '统一安全终止 Swarm / Committee 指定成员或解散整个团队并记录审计事件',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
 export const HTTP_CONTROL_ROUTES = {
   'POST /api/shutdown': 'loopback-only 优雅关闭（index.mjs:362-396）：只认回环 + 只认 POST；只读模式不拦它',
+  'POST /api/system/restart-core': 'loopback-only + token 优雅重启 Core（落盘后以退出码 75 交由守护进程/自拉起重启）',
 };
 
 /** 「方法即读」的两条。★ 这一条有边界，写在下面 §三。 */
@@ -464,6 +499,10 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v2.0.0：图记忆 3D 星图拓扑 / 候选《墨》 / 可选模型与思考强度 / 引擎六槽位与缓存遥测 / 四域存储健康 / 灵魂方舟只读校验 / 应急健康页
   '/api/echo/graph/topology', '/api/echo/hmm/candidates', '/api/models',
   '/api/harness/engine', '/api/storage/health', '/api/ark/verify', '/health-ui',
+  // ★ v2.2.0：Artifact 只读列举与详情、工具完整输出按需只读拉取、Swarm 只读看板、原生团队与认知哨兵只读面
+  '/api/artifacts', '/api/p/soul-swarm/swarms',
+  '/api/team/overview', '/api/team/instances',
+  '/api/cognitive/overview', '/api/cognitive/timeline',
 ];
 
 /**

@@ -53,15 +53,39 @@ pub const PARAM_ARM_L_SHOULDER: &str = "ParamArmLShoulder";
 pub const PARAM_ARM_R_SHOULDER: &str = "ParamArmRShoulder";
 pub const PARAM_ARM_L_ELBOW: &str = "ParamArmLElbow";
 pub const PARAM_ARM_R_ELBOW: &str = "ParamArmRElbow";
+pub const PARAM_ARM_L_WRIST: &str = "ParamArmLWrist";
+pub const PARAM_ARM_R_WRIST: &str = "ParamArmRWrist";
+pub const PARAM_HAND_L_GESTURE: &str = "ParamHandLGesture";
+pub const PARAM_HAND_R_GESTURE: &str = "ParamHandRGesture";
+pub const PARAM_ARM_L_IK_X: &str = "ParamArmLIKX";
+pub const PARAM_ARM_L_IK_Y: &str = "ParamArmLIKY";
+pub const PARAM_ARM_L_IK_WEIGHT: &str = "ParamArmLIKWeight";
+pub const PARAM_ARM_R_IK_X: &str = "ParamArmRIKX";
+pub const PARAM_ARM_R_IK_Y: &str = "ParamArmRIKY";
+pub const PARAM_ARM_R_IK_WEIGHT: &str = "ParamArmRIKWeight";
+
+pub const PARAM_EYE_HIGHLIGHT_X: &str = "ParamEyeHighlightX";
+pub const PARAM_EYE_HIGHLIGHT_Y: &str = "ParamEyeHighlightY";
+pub const PARAM_CHEEK_PUFF: &str = "ParamCheekPuff";
 
 pub const PARAM_HAIR_FRONT: &str = "ParamHairFront";
+pub const PARAM_HAIR_FRONT_Y: &str = "ParamHairFrontY";
 pub const PARAM_HAIR_SIDE_L: &str = "ParamHairSideL";
+pub const PARAM_HAIR_SIDE_L_TIP: &str = "ParamHairSideLTip";
 pub const PARAM_HAIR_SIDE_R: &str = "ParamHairSideR";
+pub const PARAM_HAIR_SIDE_R_TIP: &str = "ParamHairSideRTip";
 pub const PARAM_HAIR_BACK_L: &str = "ParamHairBackL";
+pub const PARAM_HAIR_BACK_L_TIP: &str = "ParamHairBackLTip";
 pub const PARAM_HAIR_BACK_C: &str = "ParamHairBackC";
+pub const PARAM_HAIR_BACK_C_TIP: &str = "ParamHairBackCTip";
 pub const PARAM_HAIR_BACK_R: &str = "ParamHairBackR";
+pub const PARAM_HAIR_BACK_R_TIP: &str = "ParamHairBackRTip";
 pub const PARAM_ACCESSORY_SWAY: &str = "ParamAccessorySway";
+pub const PARAM_ACCESSORY_CHAIN: &str = "ParamAccessoryChain";
+pub const PARAM_SLEEVE_CUFF_L: &str = "ParamSleeveCuffL";
+pub const PARAM_SLEEVE_CUFF_R: &str = "ParamSleeveCuffR";
 pub const PARAM_SKIRT_SWAY: &str = "ParamSkirtSway";
+pub const PARAM_SKIRT_SWAY_Y: &str = "ParamSkirtSwayY";
 
 // ============================================================================
 // 基础类型与序列化工具
@@ -94,26 +118,108 @@ pub enum BlendMode {
     Normal,
     Add,
     Multiply,
+    Screen,
+}
+
+/// 统一实时环境光融合与底部羽化配置（OpenGL 3.3 与 CPU 软光栅共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AmbientLightConfig {
+    /// 全局正片叠底环境色（默认 `[1.0, 1.0, 1.0]` 中性无染色）
+    #[serde(default = "default_rgb_one")]
+    pub multiply: [f32; 3],
+    /// 全局滤色提亮环境色（默认 `[0.0, 0.0, 0.0]` 无提亮）
+    #[serde(default)]
+    pub screen: [f32; 3],
+    /// 底部羽化起始归一化画布 Y 坐标（`0.0..=1.0`，默认 `1.0` 关闭）
+    #[serde(default = "default_one")]
+    pub bottom_fade_start: f32,
+    /// 底部羽化结束归一化画布 Y 坐标（`0.0..=1.0`，默认 `1.0` 关闭）
+    #[serde(default = "default_one")]
+    pub bottom_fade_end: f32,
+    /// 柔和缘光 `[r, g, b, strength]`（默认全 0 关闭）
+    #[serde(default)]
+    pub rim_color: [f32; 4],
+}
+
+fn default_rgb_one() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+impl Default for AmbientLightConfig {
+    fn default() -> Self {
+        Self {
+            multiply: [1.0, 1.0, 1.0],
+            screen: [0.0, 0.0, 0.0],
+            bottom_fade_start: 1.0,
+            bottom_fade_end: 1.0,
+            rim_color: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl AmbientLightConfig {
+    pub fn is_neutral(&self) -> bool {
+        (self.multiply[0] - 1.0).abs() < 1e-4
+            && (self.multiply[1] - 1.0).abs() < 1e-4
+            && (self.multiply[2] - 1.0).abs() < 1e-4
+            && self.screen[0].abs() < 1e-4
+            && self.screen[1].abs() < 1e-4
+            && self.screen[2].abs() < 1e-4
+            && self.bottom_fade_end <= self.bottom_fade_start + 1e-4
+            && self.rim_color[3].abs() < 1e-4
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticPart {
     HairBack,
+    HairBackLeft,
+    HairBackCenter,
+    HairBackRight,
     HairSide,
     HairSideLeft,
     HairSideRight,
+    HairSideInner,
+    HairSideInnerLeft,
+    HairSideInnerRight,
+    HairSideOuter,
+    HairSideOuterLeft,
+    HairSideOuterRight,
     HairFront,
+    HairFrontCenter,
+    HairFrontLeft,
+    HairFrontRight,
+    Ahoge,
+    HairShadow,
     Accessory,
+    AccessoryChain,
     Body,
+    ShoulderCap,
+    ShoulderCapLeft,
+    ShoulderCapRight,
     ArmUpper,
     ArmUpperLeft,
     ArmUpperRight,
     ArmForearm,
     ArmForearmLeft,
     ArmForearmRight,
+    SleeveCuff,
+    SleeveCuffLeft,
+    SleeveCuffRight,
+    ArmWrist,
+    ArmWristLeft,
+    ArmWristRight,
+    Hand,
+    HandLeft,
+    HandRight,
+    HandGestureSlot {
+        side: BodySide,
+        slot_index: u8,
+    },
     Skirt,
     Neck,
+    NeckShadow,
     Ear,
     EarLeft,
     EarRight,
@@ -124,19 +230,41 @@ pub enum SemanticPart {
     EyeWhite,
     EyeWhiteLeft,
     EyeWhiteRight,
+    EyeScleraShadow,
+    EyeScleraShadowLeft,
+    EyeScleraShadowRight,
     EyeIris,
     EyeIrisLeft,
     EyeIrisRight,
+    EyePupil,
+    EyePupilLeft,
+    EyePupilRight,
     EyeHighlight,
     EyeHighlightLeft,
     EyeHighlightRight,
     EyeLash,
     EyeLashLeft,
     EyeLashRight,
+    EyeLashLower,
+    EyeLashLowerLeft,
+    EyeLashLowerRight,
+    EyelidSkinUpper,
+    EyelidSkinUpperLeft,
+    EyelidSkinUpperRight,
+    EyelidSkinLower,
+    EyelidSkinLowerLeft,
+    EyelidSkinLowerRight,
+    EyelidCrease,
+    EyelidCreaseLeft,
+    EyelidCreaseRight,
     Nose,
     Blush,
     MouthInterior,
+    MouthUpperSkin,
+    MouthLowerSkin,
     Teeth,
+    TeethUpper,
+    TeethLower,
     Tongue,
     MouthLip,
     #[default]
@@ -158,6 +286,24 @@ impl SemanticPart {
     /// 将对称部位按 `BodySide` 规范化至对应的单侧或双侧语义。
     pub fn with_side(self, side: BodySide) -> Self {
         match (self, side) {
+            (Self::HairBack | Self::HairBackLeft | Self::HairBackRight | Self::HairBackCenter, BodySide::Left) => {
+                Self::HairBackLeft
+            }
+            (Self::HairBack | Self::HairBackLeft | Self::HairBackRight | Self::HairBackCenter, BodySide::Right) => {
+                Self::HairBackRight
+            }
+            (Self::HairBack | Self::HairBackLeft | Self::HairBackRight | Self::HairBackCenter, BodySide::Center) => {
+                Self::HairBackCenter
+            }
+            (Self::HairFront | Self::HairFrontLeft | Self::HairFrontRight | Self::HairFrontCenter, BodySide::Left) => {
+                Self::HairFrontLeft
+            }
+            (Self::HairFront | Self::HairFrontLeft | Self::HairFrontRight | Self::HairFrontCenter, BodySide::Right) => {
+                Self::HairFrontRight
+            }
+            (Self::HairFront | Self::HairFrontLeft | Self::HairFrontRight | Self::HairFrontCenter, BodySide::Center) => {
+                Self::HairFrontCenter
+            }
             (Self::HairSide | Self::HairSideLeft | Self::HairSideRight, BodySide::Left) => {
                 Self::HairSideLeft
             }
@@ -166,6 +312,24 @@ impl SemanticPart {
             }
             (Self::HairSide | Self::HairSideLeft | Self::HairSideRight, BodySide::Center) => {
                 Self::HairSide
+            }
+            (Self::HairSideInner | Self::HairSideInnerLeft | Self::HairSideInnerRight, BodySide::Left) => {
+                Self::HairSideInnerLeft
+            }
+            (Self::HairSideInner | Self::HairSideInnerLeft | Self::HairSideInnerRight, BodySide::Right) => {
+                Self::HairSideInnerRight
+            }
+            (Self::HairSideInner | Self::HairSideInnerLeft | Self::HairSideInnerRight, BodySide::Center) => {
+                Self::HairSideInner
+            }
+            (Self::HairSideOuter | Self::HairSideOuterLeft | Self::HairSideOuterRight, BodySide::Left) => {
+                Self::HairSideOuterLeft
+            }
+            (Self::HairSideOuter | Self::HairSideOuterLeft | Self::HairSideOuterRight, BodySide::Right) => {
+                Self::HairSideOuterRight
+            }
+            (Self::HairSideOuter | Self::HairSideOuterLeft | Self::HairSideOuterRight, BodySide::Center) => {
+                Self::HairSideOuter
             }
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Left) => Self::EarLeft,
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Right) => Self::EarRight,
@@ -188,6 +352,15 @@ impl SemanticPart {
             (Self::EyeWhite | Self::EyeWhiteLeft | Self::EyeWhiteRight, BodySide::Center) => {
                 Self::EyeWhite
             }
+            (Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight, BodySide::Left) => {
+                Self::EyeScleraShadowLeft
+            }
+            (Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight, BodySide::Right) => {
+                Self::EyeScleraShadowRight
+            }
+            (Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight, BodySide::Center) => {
+                Self::EyeScleraShadow
+            }
             (Self::EyeIris | Self::EyeIrisLeft | Self::EyeIrisRight, BodySide::Left) => {
                 Self::EyeIrisLeft
             }
@@ -196,6 +369,15 @@ impl SemanticPart {
             }
             (Self::EyeIris | Self::EyeIrisLeft | Self::EyeIrisRight, BodySide::Center) => {
                 Self::EyeIris
+            }
+            (Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight, BodySide::Left) => {
+                Self::EyePupilLeft
+            }
+            (Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight, BodySide::Right) => {
+                Self::EyePupilRight
+            }
+            (Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight, BodySide::Center) => {
+                Self::EyePupil
             }
             (
                 Self::EyeHighlight | Self::EyeHighlightLeft | Self::EyeHighlightRight,
@@ -218,6 +400,51 @@ impl SemanticPart {
             (Self::EyeLash | Self::EyeLashLeft | Self::EyeLashRight, BodySide::Center) => {
                 Self::EyeLash
             }
+            (Self::EyeLashLower | Self::EyeLashLowerLeft | Self::EyeLashLowerRight, BodySide::Left) => {
+                Self::EyeLashLowerLeft
+            }
+            (Self::EyeLashLower | Self::EyeLashLowerLeft | Self::EyeLashLowerRight, BodySide::Right) => {
+                Self::EyeLashLowerRight
+            }
+            (Self::EyeLashLower | Self::EyeLashLowerLeft | Self::EyeLashLowerRight, BodySide::Center) => {
+                Self::EyeLashLower
+            }
+            (Self::EyelidSkinUpper | Self::EyelidSkinUpperLeft | Self::EyelidSkinUpperRight, BodySide::Left) => {
+                Self::EyelidSkinUpperLeft
+            }
+            (Self::EyelidSkinUpper | Self::EyelidSkinUpperLeft | Self::EyelidSkinUpperRight, BodySide::Right) => {
+                Self::EyelidSkinUpperRight
+            }
+            (Self::EyelidSkinUpper | Self::EyelidSkinUpperLeft | Self::EyelidSkinUpperRight, BodySide::Center) => {
+                Self::EyelidSkinUpper
+            }
+            (Self::EyelidSkinLower | Self::EyelidSkinLowerLeft | Self::EyelidSkinLowerRight, BodySide::Left) => {
+                Self::EyelidSkinLowerLeft
+            }
+            (Self::EyelidSkinLower | Self::EyelidSkinLowerLeft | Self::EyelidSkinLowerRight, BodySide::Right) => {
+                Self::EyelidSkinLowerRight
+            }
+            (Self::EyelidSkinLower | Self::EyelidSkinLowerLeft | Self::EyelidSkinLowerRight, BodySide::Center) => {
+                Self::EyelidSkinLower
+            }
+            (Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight, BodySide::Left) => {
+                Self::EyelidCreaseLeft
+            }
+            (Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight, BodySide::Right) => {
+                Self::EyelidCreaseRight
+            }
+            (Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight, BodySide::Center) => {
+                Self::EyelidCrease
+            }
+            (Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight, BodySide::Left) => {
+                Self::ShoulderCapLeft
+            }
+            (Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight, BodySide::Right) => {
+                Self::ShoulderCapRight
+            }
+            (Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight, BodySide::Center) => {
+                Self::ShoulderCap
+            }
             (Self::ArmUpper | Self::ArmUpperLeft | Self::ArmUpperRight, BodySide::Left) => {
                 Self::ArmUpperLeft
             }
@@ -237,8 +464,40 @@ impl SemanticPart {
                 Self::ArmForearm | Self::ArmForearmLeft | Self::ArmForearmRight,
                 BodySide::Center,
             ) => Self::ArmForearm,
+            (Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight, BodySide::Left) => {
+                Self::SleeveCuffLeft
+            }
+            (Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight, BodySide::Right) => {
+                Self::SleeveCuffRight
+            }
+            (Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight, BodySide::Center) => {
+                Self::SleeveCuff
+            }
+            (Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight, BodySide::Left) => {
+                Self::ArmWristLeft
+            }
+            (Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight, BodySide::Right) => {
+                Self::ArmWristRight
+            }
+            (Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight, BodySide::Center) => {
+                Self::ArmWrist
+            }
+            (Self::Hand | Self::HandLeft | Self::HandRight, BodySide::Left) => Self::HandLeft,
+            (Self::Hand | Self::HandLeft | Self::HandRight, BodySide::Right) => Self::HandRight,
+            (Self::Hand | Self::HandLeft | Self::HandRight, BodySide::Center) => Self::Hand,
+            (Self::HandGestureSlot { slot_index, .. }, s) => Self::HandGestureSlot {
+                side: s,
+                slot_index,
+            },
             _ => self,
         }
+    }
+
+    pub fn is_shoulder_cap(self) -> bool {
+        matches!(
+            self,
+            Self::ShoulderCap | Self::ShoulderCapLeft | Self::ShoulderCapRight
+        )
     }
 
     pub fn is_arm_upper(self) -> bool {
@@ -252,8 +511,31 @@ impl SemanticPart {
         )
     }
 
+    pub fn is_sleeve_cuff(self) -> bool {
+        matches!(
+            self,
+            Self::SleeveCuff | Self::SleeveCuffLeft | Self::SleeveCuffRight
+        )
+    }
+
+    pub fn is_arm_wrist(self) -> bool {
+        matches!(self, Self::ArmWrist | Self::ArmWristLeft | Self::ArmWristRight)
+    }
+
+    pub fn is_hand(self) -> bool {
+        matches!(
+            self,
+            Self::Hand | Self::HandLeft | Self::HandRight | Self::HandGestureSlot { .. }
+        )
+    }
+
     pub fn is_arm(self) -> bool {
-        self.is_arm_upper() || self.is_arm_forearm()
+        self.is_shoulder_cap()
+            || self.is_arm_upper()
+            || self.is_arm_forearm()
+            || self.is_sleeve_cuff()
+            || self.is_arm_wrist()
+            || self.is_hand()
     }
 
     pub fn is_skirt(self) -> bool {
@@ -264,8 +546,19 @@ impl SemanticPart {
         matches!(self, Self::EyeWhite | Self::EyeWhiteLeft | Self::EyeWhiteRight)
     }
 
+    pub fn is_eye_sclera_shadow(self) -> bool {
+        matches!(
+            self,
+            Self::EyeScleraShadow | Self::EyeScleraShadowLeft | Self::EyeScleraShadowRight
+        )
+    }
+
     pub fn is_eye_iris(self) -> bool {
         matches!(self, Self::EyeIris | Self::EyeIrisLeft | Self::EyeIrisRight)
+    }
+
+    pub fn is_eye_pupil(self) -> bool {
+        matches!(self, Self::EyePupil | Self::EyePupilLeft | Self::EyePupilRight)
     }
 
     pub fn is_eye_highlight(self) -> bool {
@@ -276,19 +569,87 @@ impl SemanticPart {
     }
 
     pub fn is_eye_lash(self) -> bool {
-        matches!(self, Self::EyeLash | Self::EyeLashLeft | Self::EyeLashRight)
+        matches!(
+            self,
+            Self::EyeLash
+                | Self::EyeLashLeft
+                | Self::EyeLashRight
+                | Self::EyeLashLower
+                | Self::EyeLashLowerLeft
+                | Self::EyeLashLowerRight
+        )
+    }
+
+    pub fn is_eyelid_skin(self) -> bool {
+        matches!(
+            self,
+            Self::EyelidSkinUpper
+                | Self::EyelidSkinUpperLeft
+                | Self::EyelidSkinUpperRight
+                | Self::EyelidSkinLower
+                | Self::EyelidSkinLowerLeft
+                | Self::EyelidSkinLowerRight
+        )
+    }
+
+    pub fn is_eyelid_crease(self) -> bool {
+        matches!(
+            self,
+            Self::EyelidCrease | Self::EyelidCreaseLeft | Self::EyelidCreaseRight
+        )
     }
 
     pub fn is_eyebrow(self) -> bool {
         matches!(self, Self::Eyebrow | Self::EyebrowLeft | Self::EyebrowRight)
     }
 
+    pub fn is_hair_front(self) -> bool {
+        matches!(
+            self,
+            Self::HairFront
+                | Self::HairFrontCenter
+                | Self::HairFrontLeft
+                | Self::HairFrontRight
+                | Self::Ahoge
+        )
+    }
+
     pub fn is_hair_side(self) -> bool {
-        matches!(self, Self::HairSide | Self::HairSideLeft | Self::HairSideRight)
+        matches!(
+            self,
+            Self::HairSide
+                | Self::HairSideLeft
+                | Self::HairSideRight
+                | Self::HairSideInner
+                | Self::HairSideInnerLeft
+                | Self::HairSideInnerRight
+                | Self::HairSideOuter
+                | Self::HairSideOuterLeft
+                | Self::HairSideOuterRight
+        )
+    }
+
+    pub fn is_hair_back(self) -> bool {
+        matches!(
+            self,
+            Self::HairBack | Self::HairBackLeft | Self::HairBackCenter | Self::HairBackRight
+        )
     }
 
     pub fn is_ear(self) -> bool {
         matches!(self, Self::Ear | Self::EarLeft | Self::EarRight)
+    }
+
+    pub fn is_mouth_skin(self) -> bool {
+        matches!(self, Self::MouthUpperSkin | Self::MouthLowerSkin)
+    }
+
+    pub fn is_teeth(self) -> bool {
+        matches!(self, Self::Teeth | Self::TeethUpper | Self::TeethLower)
+    }
+
+    pub fn is_shadow_multiply(self) -> bool {
+        matches!(self, Self::HairShadow | Self::NeckShadow) || self.is_eye_sclera_shadow()
     }
 
     pub fn is_known(self) -> bool {
@@ -631,8 +992,11 @@ pub struct BlendBinding<T> {
     pub peak_value: f32,
     #[serde(default)]
     pub limit: BlendLimit,
-    /// 当权重 = 1.0 时叠加的增量
+    /// 当权重 = 1.0 时叠加的线性增量（乘以 `w`）
     pub delta: T,
+    /// 可选对称二次项增量（乘以 `w * w`，用于物理左右摆动的精确对称圆弧收起补偿，向后兼容）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quad_delta: Option<T>,
 }
 
 impl<T> BlendBinding<T> {
@@ -785,6 +1149,9 @@ pub struct ArtMesh {
     pub invert_mask: bool,
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// 可选 2D 对偶复数蒙皮绑定（关节零撕裂，向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_binding: Option<crate::skinning::SkinBinding>,
 }
 
 fn default_one() -> f32 {
@@ -905,10 +1272,27 @@ pub struct PhysicsGroup {
     pub outputs: Vec<PhysicsOutput>,
     #[serde(default)]
     pub particles: Vec<PhysicsParticle>,
+    /// 单节最大偏转角限位（弧度，默认 `1.15` ≈ 66°，防高速甩动爆震穿透）
+    #[serde(default = "default_max_angle_rad")]
+    pub max_angle_rad: f32,
+    /// Y 轴弹性弹跳刚度（默认 `0.0` 向后兼容旧资产；`> 0` 启用真实垂直弹跳谐振）
+    #[serde(default)]
+    pub y_bounce_stiffness: f32,
+    /// Y 轴弹跳阻尼系数（默认 `7.0`）
+    #[serde(default = "default_y_bounce_damping")]
+    pub y_bounce_damping: f32,
 }
 
 fn default_damping() -> f32 {
     5.5
+}
+
+fn default_max_angle_rad() -> f32 {
+    1.15
+}
+
+fn default_y_bounce_damping() -> f32 {
+    7.0
 }
 
 // ============================================================================
@@ -1022,6 +1406,9 @@ pub struct SoulRigDocument {
     pub behavior: BehaviorConfig,
     #[serde(default)]
     pub layers: Vec<LayerMeta>,
+    /// 可选 2-Bone Analytical Soft-IK 链定义（向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ik_chains: Vec<crate::ik::IkChainDef>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
@@ -1125,6 +1512,33 @@ impl SoulRigDocument {
                         "mesh '{}' index {} out of bounds (vertex count {})",
                         mesh.id, idx, vlen
                     )));
+                }
+            }
+            if let Some(sb) = &mesh.skin_binding {
+                if !sb.weights.is_empty() && sb.weights.len() != vlen {
+                    return Err(crate::RigError::Container(format!(
+                        "mesh '{}' skin_binding weights len {} != vertex count {}",
+                        mesh.id,
+                        sb.weights.len(),
+                        vlen
+                    )));
+                }
+                let b_len = sb.bones.len();
+                for (vi, vw) in sb.weights.iter().enumerate() {
+                    for &(bi, w) in &vw.influences {
+                        if (bi as usize) >= b_len {
+                            return Err(crate::RigError::Container(format!(
+                                "mesh '{}' skin weight vertex {} references bone {} >= {}",
+                                mesh.id, vi, bi, b_len
+                            )));
+                        }
+                        if !w.is_finite() {
+                            return Err(crate::RigError::Container(format!(
+                                "mesh '{}' skin weight vertex {} has non-finite weight",
+                                mesh.id, vi
+                            )));
+                        }
+                    }
                 }
             }
         }

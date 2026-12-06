@@ -206,9 +206,8 @@ impl PowertoolsUi {
         }
     }
 
-    /// Harness 对话台右侧挂载「概览」侧栏（须在 `CentralPanel` 之前调用）。
-    /// 返回需要主程序处理的导航（目前只有「设置」→ 切到设置工作台）。
-    /// `_elapsed` 保留给主程序挂钩的既有签名，侧栏图标不再需要动画时钟。
+    /// Harness 对话台右侧挂载「概览」侧栏（保留给兼容性与单测）。
+    #[allow(dead_code)]
     pub fn show_sidebar(
         &mut self,
         ctx: &egui::Context,
@@ -220,6 +219,23 @@ impl PowertoolsUi {
             .sidebar
             .show(ctx, &self.client, &mut self.next_seq, chat);
         let nav = action.and_then(|a| self.route(a, ctx));
+        self.save_prefs_if_dirty();
+        nav
+    }
+
+    /// v2.2 将 Powertools 的 128 粒子状态球、子智能体、后台任务、任务进度与当前额度直接嵌入
+    /// 唯一右翼 Inspector 的「引擎遥测」Tab，彻底消灭 Chat 页双右栏叠罗汉！
+    pub fn render_embedded_telemetry(
+        &mut self,
+        ui: &mut egui::Ui,
+        chat: &ChatPanelState,
+    ) -> Option<PowertoolsNav> {
+        let ctx = ui.ctx().clone();
+        self.pump(&ctx);
+        let action = self
+            .sidebar
+            .show_embedded(ui, &self.client, &mut self.next_seq, chat);
+        let nav = action.and_then(|a| self.route(a, &ctx));
         self.save_prefs_if_dirty();
         nav
     }

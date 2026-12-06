@@ -204,13 +204,31 @@ if (fs.existsSync(PLUGIN_SRC)) {
   if (bad.length) die('plugins/ 里有运行时数据 / 凭据 / 开发残留，拒绝打包：' + bad.slice(0, 10).join(', '));
 }
 
+// v2.2 公开主题与大肥鱼（DeepSeek Whale）视觉资产包随桌面主程序进入根目录 assets/v22/（只收 git 跟踪文件）
+const V22_ASSETS_SRC = path.join(DEV, 'native', 'agent-soul-desktop', 'assets', 'v22');
+if (fs.existsSync(V22_ASSETS_SRC)) {
+  const dstAssets = path.join(STAGE, 'assets', 'v22');
+  fs.mkdirSync(dstAssets, { recursive: true });
+  let assetN = 0;
+  for (const e of fs.readdirSync(V22_ASSETS_SRC, { withFileTypes: true })) {
+    if (!e.isFile()) continue;
+    const rel = 'native/agent-soul-desktop/assets/v22/' + e.name;
+    if (!TRACKED(rel)) continue;
+    fs.copyFileSync(path.join(V22_ASSETS_SRC, e.name), path.join(dstAssets, e.name));
+    assetN += 1;
+  }
+  log('  assets/v22/ ' + assetN + ' 个文件（公开大肥鱼主题与 4 套 2K 质感资产包）');
+  const badAssets = findForbiddenPayloadEntries(dstAssets);
+  if (badAssets.length) die('assets/v22/ 包含禁用条目，拒绝打包：' + badAssets.slice(0, 10).join(', '));
+}
+
 fs.mkdirSync(path.join(STAGE, 'workspace'), { recursive: true });
 const wsr = path.join(SHELL, 'workspace/README.txt');
 fs.writeFileSync(path.join(STAGE, 'workspace/README.txt'), fs.existsSync(wsr) ? fs.readFileSync(wsr) : '这里是工作区。\n', 'utf8');
 log('  workspace/README.txt');
 
-// ── ①c 整包隐私检查：app + plugins + 根目录文档 ──
-for (const sub of ['app', 'plugins']) {
+// ── ①c 整包隐私检查：app + plugins + assets + 根目录文档 ──
+for (const sub of ['app', 'plugins', 'assets']) {
   const dir = path.join(STAGE, sub);
   if (fs.existsSync(dir)) execFileSync(process.execPath, [GUARD, '--check-dir', dir, '--check-ids'], { stdio: 'inherit' });
 }
@@ -324,6 +342,9 @@ const inZip = [
   'app/current.txt',
   'app/' + VER + '/src/db/echo-vector-cache.mjs',
   'app/' + VER + '/src/aurabot/src/host.js',
+  'assets/v22/bg-astral-study-v22.webp',
+  'assets/v22/hero-welcome-whale-night-v22.webp',
+  'assets/v22/atlas-badges-whale-v22.png',
 ];
 for (const f of inZip) if (!verifiedZipEntries.includes(f)) die('便携包缺关键文件: ' + f);
 log('  ✓ 默认主程序已入包：AgentSoulNative.exe（保留 AgentSoul.exe 作为 WebView2 兼容回退）');

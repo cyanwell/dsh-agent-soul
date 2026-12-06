@@ -59,6 +59,11 @@ import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
+import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
+import { createTeamHub } from '../team/team-hub.mjs';
+import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
+import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
+import { isCognitivePath, handleCognitiveHttp } from '../cognitive/cognitive-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
 import { listSelectableModels, normalizeReasoningEffort, resolveProviderPreset } from '../llm/providers.mjs';
@@ -74,6 +79,49 @@ import { resolveMetaDbPath } from '../db/meta-path.mjs';
 //     POST /api/session → 派活（resolve / followup / steer / create），要 token
 //   ★ create 在这个口上开着，但宿主侧本来就回 unsupported —— 不在这一层假装能造会话。
 import { createSessionDispatch } from '../organs/session-dispatch.mjs';
+
+export const RESTART_EXIT_CODE = 75;
+const TOOL_OUTPUT_HTTP_MAX_BYTES = 256 * 1024;
+const SENSITIVE_ARG_KEY_RE = /(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|private[_-]?key|credential)/i;
+
+function sanitizeToolArgsForHttp(value, depth = 0) {
+  if (depth > 8) return '[depth-limited]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactArtifactText(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) return value.slice(0, 200).map((item) => sanitizeToolArgsForHttp(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_ARG_KEY_RE.test(k)) {
+        out[k] = '<REDACTED>';
+      } else {
+        out[k] = sanitizeToolArgsForHttp(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return redactArtifactText(String(value));
+}
+
+function sliceUtf8ByMaxBytes(text, maxBytes) {
+  const s = String(text ?? '');
+  const totalBytes = Buffer.byteLength(s, 'utf8');
+  if (totalBytes <= maxBytes) {
+    return { text: s, totalBytes, returnedBytes: totalBytes, truncated: false };
+  }
+  const buf = Buffer.from(s, 'utf8');
+  let end = maxBytes;
+  // 回退半截 UTF-8 多字节序列，保证输出一定是合法 UTF-8
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  const sliced = buf.subarray(0, end).toString('utf8');
+  return {
+    text: sliced,
+    totalBytes,
+    returnedBytes: Buffer.byteLength(sliced, 'utf8'),
+    truncated: true,
+  };
+}
 
 function json(res, code, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
@@ -567,10 +615,8 @@ const CFG_GROUPS = [
   },
   {
     id: 'organs', name: '器官',
-    note: '看不见的东西要看得见 —— 换气是其中唯一有开关的一项。',
+    note: '换气空转与思考退化器官的实时判据阈值（全部项均已接线生效）。',
     fields: [
-      { key: 'organs.huanqi.enabled', label: '换气开关', type: 'bool', restart: true, wired: false,
-        note: '★ 配置里有、程序里没接线：当前没有任何代码读它，改了不会有任何变化。' },
       { key: 'organs.huanqi.stallThreshold', label: '连续空转阈值', type: 'int', min: 1, max: 50, unit: 'times', restart: true,
         note: '连续几次没产出就中断这一回合。太小会误杀，太大就是白烧。' },
       // ★ 2026-11-07：思考退化器官的四项判据阈值。默认值不在这一行写 ——
@@ -1079,9 +1125,29 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null, secretStoreRunner = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
+  const ownedTeamHub = !teamHubIn ? createTeamHub({
+    dataDir: (config && config.dataDir) || null,
+    pluginHost,
+    controlHub: control,
+    harnessRuntime,
+    store,
+    bus,
+    readonly: readonlyEnabled(),
+  }) : null;
+  const teamHub = teamHubIn || ownedTeamHub;
+  const ownedCognitiveHub = !cognitiveHubIn ? createCognitiveHub({
+    dataDir: (config && config.dataDir) || null,
+    config,
+    pluginHost,
+    hmmTracker,
+    hmmDispatcher,
+    readonly: readonlyEnabled(),
+    bus,
+  }) : null;
+  const cognitiveHub = cognitiveHubIn || ownedCognitiveHub;
   const extractMetaPath = (info) => (
     typeof info === 'string'
       ? (info.trim() || null)
@@ -3391,6 +3457,198 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
       }
 
+      // —— v2.2：Artifact 审阅账本 + 行内批注与 Proceed 门禁闭环 (/api/artifacts*) ——
+      if (isArtifactsPath(p)) {
+        const handled = await handleArtifactsHttp(req, res, url, {
+          config,
+          store,
+          harnessRuntime,
+          bus,
+          isLoopbackReq,
+          readBody,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2.5：原生一等「智能体团队内核」（Swarm × Committee 融合 /api/team/*） ——
+      if (isTeamPath(p)) {
+        const handled = await handleTeamHttp(req, res, url, {
+          teamHub,
+          auth,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2.5：原生一等「认知哨兵内核」（DejaVu 3.0 × HMM 观察窗融合 /api/cognitive/*） ——
+      if (isCognitivePath(p)) {
+        const handled = await handleCognitiveHttp(req, res, url, {
+          cognitiveHub,
+          auth,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2：安全的一键重启 Core 控制端点（本机回环 + 鉴权 + 优雅落盘 + 退出码 75 交由守护进程/自拉起） ——
+      if (p === '/api/system/restart-core') {
+        if (req.method !== 'POST') {
+          return json(res, 405, { ok: false, error: '只接受 POST' });
+        }
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, error: '只接受本机回环请求（127.0.0.1 / ::1）' });
+        }
+        let body = {};
+        try { body = (await readBody(req, 64 * 1024)) || {}; } catch { body = {}; }
+        const rawReason = String((body && body.reason) || 'api-restart-core').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 120);
+        const reason = rawReason || 'api-restart-core';
+        const at = new Date().toISOString();
+
+        json(res, 202, {
+          ok: true,
+          accepted: true,
+          action: 'restart-core',
+          exitCode: RESTART_EXIT_CODE,
+          pid: process.pid,
+          reason,
+          graceful: true,
+          at,
+        }, { 'Cache-Control': 'no-store', Connection: 'close' });
+
+        setTimeout(() => {
+          Promise.resolve()
+            .then(async () => {
+              if (typeof onRestartCore === 'function') {
+                await onRestartCore({ reason, exitCode: RESTART_EXIT_CODE });
+                return;
+              }
+              try { if (store && typeof store.saveIndexCache === 'function') store.saveIndexCache(); } catch {}
+              try { if (store && typeof store.closeAll === 'function') store.closeAll(); } catch {}
+              try { server.close(); } catch {}
+              process.exit(RESTART_EXIT_CODE);
+            })
+            .catch(() => {
+              if (typeof onRestartCore !== 'function') process.exit(RESTART_EXIT_CODE);
+            });
+        }, 50).unref?.();
+        return;
+      }
+
+      // —— v2.2：按需拉取完整原始工具输入与输出（GET /api/sessions/:id/tool-outputs/:callId） ——
+      {
+        const mToolOut = p.match(/^\/api\/sessions\/([^/]+)\/tool-outputs\/([^/]+)$/);
+        if (mToolOut && isGetOrHead) {
+          if (!isLoopbackReq(req)) {
+            return json(res, 403, { ok: false, error: '只接受本机回环读取工具输出' });
+          }
+          let sid = '';
+          let callId = '';
+          try {
+            sid = decodeURIComponent(mToolOut[1]).trim();
+            callId = decodeURIComponent(mToolOut[2]).trim();
+          } catch {
+            return json(res, 400, { ok: false, error: '非法 sessionId 或 callId 编码' });
+          }
+          if (!/^[\w-]+$/.test(sid)) {
+            return json(res, 400, { ok: false, error: '非法 sessionId' });
+          }
+          if (!callId || callId.length > 160 || /[\\/\0\r\n]/.test(callId) || callId.includes('..')) {
+            return json(res, 400, { ok: false, error: '非法 callId' });
+          }
+
+          // 严格 session 校验：会话必须在 store 中真实存在，防止越权探测
+          const sessExists = (() => {
+            try {
+              if (typeof store.tailFrames === 'function') return Boolean(store.tailFrames(sid, 1));
+              return Boolean(store.load(sid));
+            } catch {
+              return false;
+            }
+          })();
+          if (!sessExists) {
+            return json(res, 404, { ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' });
+          }
+
+          const rawMaxBytes = Number(url.searchParams.get('maxBytes'));
+          const maxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
+            ? Math.max(1024, Math.min(TOOL_OUTPUT_HTTP_MAX_BYTES, Math.floor(rawMaxBytes)))
+            : TOOL_OUTPUT_HTTP_MAX_BYTES;
+
+          let record = (loop && typeof loop.getToolOutput === 'function')
+            ? loop.getToolOutput(sid, callId)
+            : null;
+          let source = 'lru';
+
+          // 若进程重启或超 200 条淘汰出 LRU，安全回退从该 sessionId 自身帧日志查找
+          if (!record) {
+            source = 'frames';
+            let frames = [];
+            try {
+              const tf = typeof store.tailFrames === 'function' ? store.tailFrames(sid, 2000) : null;
+              if (tf && Array.isArray(tf.frames)) frames = tf.frames;
+              else {
+                const loaded = store.load(sid);
+                if (loaded && Array.isArray(loaded.frames)) frames = loaded.frames;
+              }
+            } catch { frames = []; }
+
+            let callFrame = null;
+            let resultFrame = null;
+            for (let i = frames.length - 1; i >= 0; i--) {
+              const f = frames[i];
+              if (!f || f.callId !== callId) continue;
+              if (!resultFrame && f.type === FRAME.TOOL_RESULT) resultFrame = f;
+              if (!callFrame && f.type === FRAME.TOOL_CALL) callFrame = f;
+              if (resultFrame && callFrame) break;
+            }
+            if (resultFrame) {
+              const rawContent = String(resultFrame.content ?? '');
+              record = {
+                sessionId: sid,
+                callId,
+                name: String(resultFrame.name || (callFrame && callFrame.name) || 'tool'),
+                tool: String(resultFrame.name || (callFrame && callFrame.name) || 'tool'),
+                args: (callFrame && callFrame.args) || {},
+                ok: resultFrame.ok !== undefined ? Boolean(resultFrame.ok) : !rawContent.startsWith('[失败] '),
+                content: rawContent,
+                fullLength: Number.isFinite(Number(resultFrame.fullLength)) ? Number(resultFrame.fullLength) : rawContent.length,
+                durationMs: Number.isFinite(Number(resultFrame.durationMs)) ? Number(resultFrame.durationMs) : null,
+                createdAt: resultFrame.t ? new Date(resultFrame.t).toISOString() : null,
+              };
+            }
+          }
+
+          if (!record || record.sessionId !== sid) {
+            return json(res, 404, { ok: false, code: 'TOOL_OUTPUT_NOT_FOUND', error: '找不到该会话的工具调用输出' });
+          }
+
+          const sanitizedOutput = redactArtifactText(record.content ?? record.output ?? '');
+          const sliced = sliceUtf8ByMaxBytes(sanitizedOutput, maxBytes);
+          const sanitizedArgs = sanitizeToolArgsForHttp(record.args);
+
+          return json(res, 200, {
+            ok: true,
+            sessionId: sid,
+            callId,
+            tool: record.name || record.tool || 'tool',
+            name: record.name || record.tool || 'tool',
+            args: sanitizedArgs,
+            okResult: Boolean(record.ok),
+            durationMs: record.durationMs ?? null,
+            output: sliced.text,
+            content: sliced.text,
+            fullLength: Number.isFinite(Number(record.fullLength)) ? Number(record.fullLength) : sanitizedOutput.length,
+            totalBytes: sliced.totalBytes,
+            returnedBytes: sliced.returnedBytes,
+            maxBytes,
+            truncated: Boolean(sliced.truncated || record.storageTruncated),
+            source,
+            createdAt: record.createdAt || null,
+          }, { 'Cache-Control': 'no-store' });
+        }
+      }
+
       // —— 会话归档 / 恢复 / 彻底删除（仅本机 + 鉴权 + 活跃回合 409 防护 + 缓存失效）——
       {
         const mArchive = p.match(/^\/api\/sessions\/([^/]+)\/archive$/);
@@ -3727,6 +3985,28 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         };
         send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
 
+        // ★ v2.2：回合期间订阅 bus 的 artifact:event，实时推送关联 Artifact 注册/更新/审阅事件至 SSE 流
+        let offArtifactBus = null;
+        if (bus && typeof bus.on === 'function') {
+          try {
+            offArtifactBus = bus.on('artifact:event', (rawEv) => {
+              const ev = (rawEv && rawEv.payload && typeof rawEv.payload === 'object') ? rawEv.payload : rawEv;
+              if (!ev || !ev.artifact) return;
+              const evSid = ev.sessionId || ev.artifact.producerSession || null;
+              if (evSid && evSid !== sessionId) return;
+              send({
+                kind: 'artifact_event',
+                type: 'artifact_event',
+                sessionId,
+                action: String(ev.action || 'registered'),
+                artifact: ev.artifact,
+                ...(ev.decision ? { decision: ev.decision } : {}),
+                ...(ev.reviewStatus ? { reviewStatus: ev.reviewStatus } : {}),
+              });
+            });
+          } catch { offArtifactBus = null; }
+        }
+
         const reqProvider = body && typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
         const reqModel = body && typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const reqReasoningEffort = body && body.reasoningEffort !== undefined && body.reasoningEffort !== null && String(body.reasoningEffort).trim() !== ''
@@ -3734,49 +4014,55 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           : undefined;
 
         let turnOutcome = null;
-        if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
-          // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
-          const onResClose = () => {
-            if (!res.writableEnded) {
-              try { harnessRuntime.abort(sessionId, 'client_disconnected', { cascade: false }); } catch { /* ignore */ }
+        try {
+          if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
+            // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
+            const onResClose = () => {
+              if (!res.writableEnded) {
+                try { harnessRuntime.abort(sessionId, 'client_disconnected', { cascade: false }); } catch { /* ignore */ }
+              }
+            };
+            res.on('close', onResClose);
+            try {
+              turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
+                ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+                ...(reqProvider ? { provider: reqProvider } : {}),
+                ...(reqModel ? { model: reqModel } : {}),
+                ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+                ...(turnImages.length ? { turnOpts: { latestImages: turnImages } } : {}),
+                onEvent: (e) => send(e),
+              });
+            } catch (e) {
+              send({ kind: 'error', message: String((e && e.message) || e) });
+            } finally {
+              try { res.off('close', onResClose); } catch { /* ignore */ }
             }
-          };
-          res.on('close', onResClose);
-          try {
-            turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
-              ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
-              ...(reqProvider ? { provider: reqProvider } : {}),
-              ...(reqModel ? { model: reqModel } : {}),
-              ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
-              ...(turnImages.length ? { turnOpts: { latestImages: turnImages } } : {}),
-              onEvent: (e) => send(e),
-            });
-          } catch (e) {
-            send({ kind: 'error', message: String((e && e.message) || e) });
-          } finally {
-            try { res.off('close', onResClose); } catch { /* ignore */ }
+          } else {
+            const fallbackAc = new AbortController();
+            const onResClose = () => {
+              if (!res.writableEnded) {
+                try { fallbackAc.abort('client_disconnected'); } catch { /* ignore */ }
+              }
+            };
+            res.on('close', onResClose);
+            try {
+              turnOutcome = await loop.turn(sessionId, (e) => send(e), {
+                ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+                ...(reqProvider ? { provider: reqProvider } : {}),
+                ...(reqModel ? { model: reqModel } : {}),
+                ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+                ...(turnImages.length ? { latestImages: turnImages } : {}),
+                signal: fallbackAc.signal,
+              });
+            } catch (e) {
+              send({ kind: 'error', message: String((e && e.message) || e) });
+            } finally {
+              try { res.off('close', onResClose); } catch { /* ignore */ }
+            }
           }
-        } else {
-          const fallbackAc = new AbortController();
-          const onResClose = () => {
-            if (!res.writableEnded) {
-              try { fallbackAc.abort('client_disconnected'); } catch { /* ignore */ }
-            }
-          };
-          res.on('close', onResClose);
-          try {
-            turnOutcome = await loop.turn(sessionId, (e) => send(e), {
-              ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
-              ...(reqProvider ? { provider: reqProvider } : {}),
-              ...(reqModel ? { model: reqModel } : {}),
-              ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
-              ...(turnImages.length ? { latestImages: turnImages } : {}),
-              signal: fallbackAc.signal,
-            });
-          } catch (e) {
-            send({ kind: 'error', message: String((e && e.message) || e) });
-          } finally {
-            try { res.off('close', onResClose); } catch { /* ignore */ }
+        } finally {
+          if (typeof offArtifactBus === 'function') {
+            try { offArtifactBus(); } catch { /* ignore */ }
           }
         }
 
@@ -3813,6 +4099,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             : undefined,
         });
         return res.end();
+      }
+
+      // —— 插件动态路由内层兜底（独立 createServer 实例同样支持 /api/p/* 路由） ——
+      if (pluginHost && typeof pluginHost.dispatchRoute === 'function') {
+        if (await pluginHost.dispatchRoute(req, res, p)) return;
       }
 
       return json(res, 404, { error: '没有这个路由: ' + p });
@@ -3961,6 +4252,12 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       }
     });
   }
+
+  server.on('close', () => {
+    try { disposeTeamSse(); } catch {}
+    if (ownedTeamHub) { try { ownedTeamHub.dispose()?.catch?.(() => {}); } catch {} }
+    if (ownedCognitiveHub) { try { ownedCognitiveHub.dispose(); } catch {} }
+  });
 
   return server;
 }

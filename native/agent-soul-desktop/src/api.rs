@@ -1,6 +1,7 @@
 use crate::config::validate_target_url;
 use crate::models::{
-    AnswerQuestionResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
+    AnswerQuestionResponse, AurabotActionResponse, AurabotLogsResponse,
+    AurabotPanelStateResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
     CleanupResponse, ConfigSaveResponse, ConfigViewResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
     EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
@@ -21,9 +22,14 @@ use crate::models::{
     SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
     StorageMaintainResponse, TieredStorageHealthResponse, TurnRequest, TurnStreamEvent,
     VitalsResponse, WakerDecideRequest, WakerDecideResponse, WakerResponse,
-    CommitteeGraphResponse, CommitteeOverviewResponse, DejaVuActionResponse, DejaVuCardsResponse,
-    DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
-    DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, SwarmOverviewResponse,
+    CommitteeGraphResponse, CommitteeOverviewResponse, CoreRestartResponse, DejaVuActionResponse,
+    DejaVuCardsResponse, DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse,
+    DejaVuEventsResponse, DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse,
+    ArtifactDetailResponse, ArtifactListResponse, ArtifactReviewResponse,
+    CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
+    CognitiveTimelineResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
+    TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
+    ToolOutputResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -31,7 +37,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -180,6 +186,10 @@ pub enum ApiEvent {
 pub enum ApiExtEvent {
     // ── 1. 真 SSE 流式对话 / 会话 / Harness Steer & Abort / Prompt ──
     TurnStream(TurnStreamEvent),
+    TurnStreamSession {
+        session_id: String,
+        event: TurnStreamEvent,
+    },
     TurnSteer(Result<HarnessSteerResponse, String>),
     TurnAbort(Result<HarnessAbortResponse, String>),
     Sessions(Result<SessionsListResponse, String>),
@@ -220,6 +230,13 @@ pub enum ApiExtEvent {
         result: Result<WakerDecideResponse, String>,
     },
     AurabotStatus(Result<AurabotStatusResponse, String>),
+    AurabotPanelState(Result<AurabotPanelStateResponse, String>),
+    AurabotSaved(Result<AurabotPanelStateResponse, String>),
+    AurabotLogs(Result<AurabotLogsResponse, String>),
+    AurabotAction {
+        action: String,
+        result: Result<AurabotActionResponse, String>,
+    },
 
     // ── 3. 设置 / LLM 供应商与模型 / 首启向导 / 手机配对 ──
     Config(Result<ConfigViewResponse, String>),
@@ -316,6 +333,55 @@ pub enum ApiExtEvent {
         result: Result<CommitteeGraphResponse, String>,
     },
     SwarmOverview(Result<SwarmOverviewResponse, String>),
+
+    // ── 9. v2.2 ToolOutput 完整展开 / Artifact 审批 / Swarm 指挥台 / Core 一键重启 ──
+    ToolOutput {
+        output_ref: String,
+        result: Result<ToolOutputResponse, String>,
+    },
+    ArtifactsList(Result<ArtifactListResponse, String>),
+    ArtifactDetail {
+        artifact_id: String,
+        result: Result<ArtifactDetailResponse, String>,
+    },
+    ArtifactReviewed {
+        artifact_id: String,
+        result: Result<ArtifactReviewResponse, String>,
+    },
+    SwarmsList(Result<SwarmOverviewResponse, String>),
+    SwarmDetail {
+        swarm_id: String,
+        result: Result<SwarmDetailResponse, String>,
+    },
+    SwarmAction {
+        swarm_id: String,
+        action: String,
+        result: Result<SwarmActionResponse, String>,
+    },
+    CoreRestarted(Result<CoreRestartResponse, String>),
+
+    // ── 10. v2.2 原生融合智能体团队 (/api/team/*) 与原生认知哨兵 (/api/cognitive/*) ──
+    TeamOverview(Result<TeamOverviewResponse, String>),
+    TeamInstances(Result<TeamInstancesResponse, String>),
+    TeamDetail {
+        kind: String,
+        id: String,
+        result: Result<TeamInstanceDetailResponse, String>,
+    },
+    TeamSteered {
+        kind: String,
+        id: String,
+        result: Result<TeamActionResponse, String>,
+    },
+    TeamKilled {
+        kind: String,
+        id: String,
+        result: Result<TeamActionResponse, String>,
+    },
+    CognitiveOverview(Result<CognitiveOverviewResponse, String>),
+    CognitiveQuery(Result<CognitiveQueryResponse, String>),
+    CognitiveTimeline(Result<CognitiveTimelineResponse, String>),
+    CognitiveFeedback(Result<CognitiveFeedbackResponse, String>),
 }
 
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
@@ -1623,17 +1689,21 @@ impl ApiHub {
         });
     }
 
-    /// 读取会话尾部帧（`GET /api/session/:id/frames?tail=<limit>`，自动走 Rust 内核高速尾读）。
+    /// 读取会话尾部帧（`GET /api/session/:id/frames?tail=<limit>`；当 `limit == 0` 时拉取全量历史帧）。
     #[allow(dead_code)]
     pub fn fetch_session_frames(&self, session_id: String, limit: usize) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let tail = limit.clamp(1, 2000);
-            let ep = format!("/api/session/{}/frames?tail={tail}", encode_segment(&session_id));
+            let ep = if limit == 0 {
+                format!("/api/session/{}/frames", encode_segment(&session_id))
+            } else {
+                let tail = limit.clamp(1, 2000);
+                format!("/api/session/{}/frames?tail={tail}", encode_segment(&session_id))
+            };
             let res =
-                get_json::<SessionFramesResponse>(&cfg, &ep, Duration::from_secs(8)).await;
+                get_json::<SessionFramesResponse>(&cfg, &ep, Duration::from_secs(10)).await;
             send_ext(
                 &tx_ext,
                 &repaint,
@@ -1801,6 +1871,180 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotStatus(res));
+        });
+    }
+
+    /// 读取完整 Aurabot Native 控制面板状态（`GET /aurabot/api/state`）。
+    #[allow(dead_code)]
+    pub fn fetch_aurabot_panel_state(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<AurabotPanelStateResponse>(
+                &cfg,
+                Method::GET,
+                "/aurabot/api/state",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotPanelState(res));
+        });
+    }
+
+    /// 保存 Aurabot Native 面板热配置补丁（`POST /aurabot/api/save`）。
+    #[allow(dead_code)]
+    pub fn save_aurabot_config(&self, patch: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body_bytes = serde_json::to_vec(&patch).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<AurabotPanelStateResponse>(
+                &cfg,
+                Method::POST,
+                "/aurabot/api/save",
+                Some(body_bytes),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotSaved(res));
+        });
+    }
+
+    /// 拉取 Aurabot Native 最近运行日志（`GET /aurabot/api/logs?limit=N`）。
+    #[allow(dead_code)]
+    pub fn fetch_aurabot_logs(&self, limit: usize) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let lim = limit.clamp(10, 200);
+        self.rt.spawn(async move {
+            let path = format!("/aurabot/api/logs?limit={lim}");
+            let res = request_json_lenient::<AurabotLogsResponse>(
+                &cfg,
+                Method::GET,
+                &path,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotLogs(res));
+        });
+    }
+
+    /// 切换 Aurabot 当前活跃人格（`POST /aurabot/api/persona/use`）。
+    #[allow(dead_code)]
+    pub fn use_aurabot_persona(&self, persona_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body_bytes = serde_json::to_vec(&serde_json::json!({ "id": persona_id }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                "/aurabot/api/persona/use",
+                Some(body_bytes),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: "persona_use".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 热重载全部或指定 Aurabot 扩展模块（`POST /aurabot/api/modules/reload`）。
+    #[allow(dead_code)]
+    pub fn reload_aurabot_module(&self, module_id: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body_bytes =
+                serde_json::to_vec(&serde_json::json!({ "id": module_id.unwrap_or_default() }))
+                    .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                "/aurabot/api/modules/reload",
+                Some(body_bytes),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: "modules_reload".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 启动或停止 SnowLuma 网关（`POST /aurabot/api/snowluma/start|stop`）。
+    #[allow(dead_code)]
+    pub fn aurabot_snowluma_action(&self, start: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let path = if start {
+                "/aurabot/api/snowluma/start"
+            } else {
+                "/aurabot/api/snowluma/stop"
+            };
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                path,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: if start { "snowluma_start" } else { "snowluma_stop" }.to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 触发 Aurabot 自测发送（`POST /aurabot/api/test-send`）。
+    #[allow(dead_code)]
+    pub fn aurabot_test_send(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                "/aurabot/api/test-send",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: "test_send".to_string(),
+                    result: res,
+                },
+            );
         });
     }
 
@@ -3266,6 +3510,614 @@ impl ApiHub {
             send_ext(&tx_ext, &repaint, ApiExtEvent::SwarmOverview(res));
         });
     }
+
+    // ── 9. v2.2 Antigravity 工作台新接口：ToolOutput / Artifact / Swarm / Core 重启 ──
+
+    /// 拉取被截断工具输出的完整正文（优先 `/api/sessions/:id/tool-outputs/:callId`，404 依次回退旧路由）。
+    #[allow(dead_code)]
+    pub fn get_tool_output(&self, session_id: String, output_ref: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let candidates = [
+                format!(
+                    "/api/sessions/{}/tool-outputs/{}",
+                    encode_segment(&session_id),
+                    encode_segment(&output_ref)
+                ),
+                format!(
+                    "/api/sessions/{}/tool-output/{}",
+                    encode_segment(&session_id),
+                    encode_segment(&output_ref)
+                ),
+                format!("/api/harness/tool-output/{}", encode_segment(&output_ref)),
+            ];
+            let mut res: Result<ToolOutputResponse, String> =
+                Err("未找到对应工具输出记录".to_string());
+            for ep in candidates {
+                match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(8)).await {
+                    Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                        res = parse_lenient_response::<ToolOutputResponse>(status, &body, &ep);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ToolOutput {
+                    output_ref,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 列出产物清单（`GET /api/artifacts`，支持按会话与类型筛选）。
+    #[allow(dead_code)]
+    pub fn list_artifacts(&self, session_id: Option<String>, kind: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                if let Some(s) = session_id.as_deref().filter(|v| !v.trim().is_empty()) {
+                    ser.append_pair("sessionId", s.trim());
+                }
+                if let Some(k) = kind.as_deref().filter(|v| !v.trim().is_empty()) {
+                    ser.append_pair("kind", k.trim());
+                }
+                let qs = ser.finish();
+                if qs.is_empty() {
+                    "/api/artifacts".to_string()
+                } else {
+                    format!("/api/artifacts?{qs}")
+                }
+            };
+            let res = request_json_lenient::<ArtifactListResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ArtifactsList(res));
+        });
+    }
+
+    /// 读取单个产物详情与完整内容（`GET /api/artifacts/:id`）。
+    #[allow(dead_code)]
+    pub fn get_artifact(&self, artifact_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/artifacts/{}", encode_segment(&artifact_id));
+            let res = request_json_lenient::<ArtifactDetailResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ArtifactDetail {
+                    artifact_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 对产物提交审批/评论决定（`POST /api/artifacts/:id/review`，如 `"proceed"` / `"comment"` / `"reject"`）。
+    #[allow(dead_code)]
+    pub fn review_artifact(
+        &self,
+        artifact_id: String,
+        decision: String,
+        comment: Option<String>,
+    ) {
+        let comments = comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|txt| vec![json!({ "line": 0, "quote": "", "text": txt })])
+            .unwrap_or_default();
+        self.review_artifact_full(artifact_id, decision, comments, None);
+    }
+
+    /// 对产物提交带行内批注数组与会话回注的完整审阅决定（`POST /api/artifacts/:id/review`）。
+    pub fn review_artifact_full(
+        &self,
+        artifact_id: String,
+        decision: String,
+        comments: Vec<Value>,
+        session_id: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/artifacts/{}/review", encode_segment(&artifact_id));
+            let mut payload = serde_json::Map::new();
+            payload.insert("decision".into(), json!(decision));
+            payload.insert("comments".into(), Value::Array(comments));
+            payload.insert("author".into(), json!("native-desktop"));
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                payload.insert("sessionId".into(), json!(sid.trim()));
+            }
+            let body = serde_json::to_vec(&Value::Object(payload))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ArtifactReviewResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ArtifactReviewed {
+                    artifact_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 列出全部 Swarm 军团（优先 `GET /api/swarms`，404 回退 `/api/p/soul-swarm/overview`）。
+    #[allow(dead_code)]
+    pub fn list_swarms(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = match http_request(&cfg, Method::GET, "/api/swarms", None, Duration::from_secs(6)).await {
+                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<SwarmOverviewResponse>(status, &body, "/api/swarms")
+                }
+                _ => {
+                    request_json_lenient::<SwarmOverviewResponse>(
+                        &cfg,
+                        Method::GET,
+                        "/api/p/soul-swarm/overview",
+                        None,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                }
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SwarmsList(res));
+        });
+    }
+
+    /// 读取指定 Swarm 军团明细、成员与公告板（`GET /api/swarms/:id`）。
+    #[allow(dead_code)]
+    pub fn get_swarm(&self, swarm_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/swarms/{}", encode_segment(&swarm_id));
+            let res = request_json_lenient::<SwarmDetailResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SwarmDetail {
+                    swarm_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 向 Swarm 军团或特定成员注入 Steer 纠偏指令（`POST /api/swarms/:id/steer`）。
+    #[allow(dead_code)]
+    pub fn steer_swarm(&self, swarm_id: String, target_member: Option<String>, text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/swarms/{}/steer", encode_segment(&swarm_id));
+            let body = serde_json::to_vec(&json!({
+                "target": target_member,
+                "text": text,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SwarmAction {
+                    swarm_id,
+                    action: "steer".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 终止指定 Swarm 军团或子成员（`POST /api/swarms/:id/kill`）。
+    #[allow(dead_code)]
+    pub fn kill_swarm(&self, swarm_id: String, target_member: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/swarms/{}/kill", encode_segment(&swarm_id));
+            let body = serde_json::to_vec(&json!({
+                "target": target_member,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SwarmAction {
+                    swarm_id,
+                    action: "kill".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 一键平滑重启 AgentSoul Core（优先 `POST /api/core/restart`，404 时优雅回退 `POST /api/restart`）。
+    pub fn restart_core(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = match http_request(
+                &cfg,
+                Method::POST,
+                "/api/core/restart",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(6),
+            )
+            .await
+            {
+                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<CoreRestartResponse>(status, &body, "/api/core/restart")
+                }
+                _ => {
+                    request_json_lenient::<CoreRestartResponse>(
+                        &cfg,
+                        Method::POST,
+                        "/api/restart",
+                        Some(b"{}".to_vec()),
+                        Duration::from_secs(6),
+                    )
+                    .await
+                }
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CoreRestarted(res));
+        });
+    }
+
+    // ── 10. v2.2 原生融合智能体团队 (/api/team/*) & 原生认知哨兵 (/api/cognitive/*) ──
+
+    /// 读取融合团队总览（`GET /api/team/overview`）。
+    pub fn fetch_team_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<TeamOverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/team/overview",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::TeamOverview(res));
+        });
+    }
+
+    /// 读取团队实例列表（`GET /api/team/instances?kind=swarm|committee`）。
+    pub fn fetch_team_instances(&self, kind: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match kind.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(k) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("kind", k.trim())
+                        .finish();
+                    format!("/api/team/instances?{qs}")
+                }
+                None => "/api/team/instances".to_string(),
+            };
+            let res = request_json_lenient::<TeamInstancesResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::TeamInstances(res));
+        });
+    }
+
+    /// 读取指定团队明细、DAG 节点与日志流（`GET /api/team/instances/:kind/:id`）。
+    pub fn fetch_team_detail(&self, kind: String, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/{}/{}",
+                encode_segment(&kind),
+                encode_segment(&id)
+            );
+            let res = request_json_lenient::<TeamInstanceDetailResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::TeamDetail {
+                    kind,
+                    id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 向指定团队或分身发送 Steer 纠偏指令（`POST /api/team/instances/:kind/:id/steer`）。
+    pub fn steer_team_instance(
+        &self,
+        kind: String,
+        id: String,
+        text: String,
+        target: Option<String>,
+        broadcast: bool,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/{}/{}/steer",
+                encode_segment(&kind),
+                encode_segment(&id)
+            );
+            let body = serde_json::to_vec(&json!({
+                "text": text,
+                "target": target,
+                "broadcast": broadcast,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<TeamActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::TeamSteered {
+                    kind,
+                    id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 安全终止指定团队或分身（`POST /api/team/instances/:kind/:id/kill`）。
+    pub fn kill_team_instance(
+        &self,
+        kind: String,
+        id: String,
+        target: Option<String>,
+        all: bool,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/{}/{}/kill",
+                encode_segment(&kind),
+                encode_segment(&id)
+            );
+            let body = serde_json::to_vec(&json!({
+                "target": target,
+                "all": all,
+                "reason": "desktop-user-confirmed",
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<TeamActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::TeamKilled {
+                    kind,
+                    id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取认知哨兵总览（`GET /api/cognitive/overview`）。
+    pub fn fetch_cognitive_overview(&self, session_id: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sid) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("sessionId", sid.trim())
+                        .finish();
+                    format!("/api/cognitive/overview?{qs}")
+                }
+                None => "/api/cognitive/overview".to_string(),
+            };
+            let res = request_json_lenient::<CognitiveOverviewResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveOverview(res));
+        });
+    }
+
+    /// 融合 HMM 上下文加权的既视感即时检索（`POST /api/cognitive/query`）。
+    pub fn query_cognitive(
+        &self,
+        text: String,
+        session_id: Option<String>,
+        top_k: Option<usize>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("text".into(), json!(text));
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                obj.insert("sessionId".into(), json!(sid.trim()));
+            }
+            if let Some(k) = top_k {
+                obj.insert("topK".into(), json!(k.clamp(1, 20)));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CognitiveQueryResponse>(
+                &cfg,
+                Method::POST,
+                "/api/cognitive/query",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveQuery(res));
+        });
+    }
+
+    /// 读取统一认知时间线（`GET /api/cognitive/timeline`）。
+    pub fn fetch_cognitive_timeline(
+        &self,
+        session_id: Option<String>,
+        source: Option<String>,
+        limit: usize,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let qs = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("limit", &limit.clamp(1, 200).to_string());
+                if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ser.append_pair("sessionId", sid.trim());
+                }
+                if let Some(src) = source.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ser.append_pair("source", src.trim());
+                }
+                ser.finish()
+            };
+            let ep = format!("/api/cognitive/timeline?{qs}");
+            let res = request_json_lenient::<CognitiveTimelineResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveTimeline(res));
+        });
+    }
+
+    /// 提交认知召回采纳/忽略反哺反馈（`POST /api/cognitive/feedback`）。
+    pub fn send_cognitive_feedback(
+        &self,
+        action: String,
+        card_id: Option<String>,
+        ptr: Option<String>,
+        matched_state: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "action": action,
+                "cardId": card_id,
+                "ptr": ptr,
+                "matchedState": matched_state,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CognitiveFeedbackResponse>(
+                &cfg,
+                Method::POST,
+                "/api/cognitive/feedback",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveFeedback(res));
+        });
+    }
 }
 
 #[allow(dead_code)]
@@ -3395,25 +4247,32 @@ async fn run_turn_sse_stream(
 ) {
     let session_id = req.session_id.clone();
     let max_steps = req.max_steps;
+    let emit_ev = |ev: TurnStreamEvent| {
+        let sid = ev
+            .session_id()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| session_id.clone());
+        send_ext(
+            tx_ext,
+            repaint_ctx,
+            ApiExtEvent::TurnStreamSession {
+                session_id: sid,
+                event: ev,
+            },
+        );
+    };
     let emit_fail = |msg: String| {
-        send_ext(
-            tx_ext,
-            repaint_ctx,
-            ApiExtEvent::TurnStream(TurnStreamEvent::Error { message: msg }),
-        );
-        send_ext(
-            tx_ext,
-            repaint_ctx,
-            ApiExtEvent::TurnStream(TurnStreamEvent::End {
-                session_id: Some(session_id.clone()),
-                steps: None,
-                max_steps,
-                max_steps_reached: false,
-                can_continue: false,
-                aborted: false,
-                loop_guard_triggered: false,
-            }),
-        );
+        emit_ev(TurnStreamEvent::Error { message: msg });
+        emit_ev(TurnStreamEvent::End {
+            session_id: Some(session_id.clone()),
+            steps: None,
+            max_steps,
+            max_steps_reached: false,
+            can_continue: false,
+            aborted: false,
+            loop_guard_triggered: false,
+        });
     };
 
     let safe_base = match validate_target_url(&cfg.base_url) {
@@ -3555,29 +4414,21 @@ async fn run_turn_sse_stream(
                         if matches!(ev, TurnStreamEvent::End { .. }) {
                             saw_end = true;
                         }
-                        send_ext(tx_ext, repaint_ctx, ApiExtEvent::TurnStream(ev));
+                        emit_ev(ev);
                     }
                 }
             }
             Ok(Some(Err(e))) => {
-                send_ext(
-                    tx_ext,
-                    repaint_ctx,
-                    ApiExtEvent::TurnStream(TurnStreamEvent::Error {
-                        message: format!("SSE 流式帧读取中断: {e}"),
-                    }),
-                );
+                emit_ev(TurnStreamEvent::Error {
+                    message: format!("SSE 流式帧读取中断: {e}"),
+                });
                 break;
             }
             Ok(None) => break,
             Err(_) => {
-                send_ext(
-                    tx_ext,
-                    repaint_ctx,
-                    ApiExtEvent::TurnStream(TurnStreamEvent::Error {
-                        message: "SSE 响应流空闲超时 (300s)".to_string(),
-                    }),
-                );
+                emit_ev(TurnStreamEvent::Error {
+                    message: "SSE 响应流空闲超时 (300s)".to_string(),
+                });
                 break;
             }
         }
@@ -3587,23 +4438,55 @@ async fn run_turn_sse_stream(
         if matches!(ev, TurnStreamEvent::End { .. }) {
             saw_end = true;
         }
-        send_ext(tx_ext, repaint_ctx, ApiExtEvent::TurnStream(ev));
+        emit_ev(ev);
     }
 
     if !saw_end {
-        send_ext(
-            tx_ext,
-            repaint_ctx,
-            ApiExtEvent::TurnStream(TurnStreamEvent::End {
-                session_id: Some(session_id),
-                steps: None,
-                max_steps,
-                max_steps_reached: false,
-                can_continue: false,
-                aborted: false,
-                loop_guard_triggered: false,
-            }),
-        );
+        emit_ev(TurnStreamEvent::End {
+            session_id: Some(session_id.clone()),
+            steps: None,
+            max_steps,
+            max_steps_reached: false,
+            can_continue: false,
+            aborted: false,
+            loop_guard_triggered: false,
+        });
+    }
+}
+
+#[allow(dead_code)]
+fn parse_lenient_response<T: serde::de::DeserializeOwned>(
+    status: StatusCode,
+    resp_body: &[u8],
+    path_and_query: &str,
+) -> Result<T, String> {
+    match serde_json::from_slice::<T>(resp_body) {
+        Ok(parsed) => {
+            if status.is_success() {
+                Ok(parsed)
+            } else if let Ok(v) = serde_json::from_slice::<Value>(resp_body) {
+                let has_structured = v.get("ok").is_some()
+                    || v.get("error").is_some()
+                    || v.get("errors").is_some()
+                    || v.get("code").is_some()
+                    || v.get("reason").is_some()
+                    || v.get("hint").is_some();
+                if has_structured {
+                    Ok(parsed)
+                } else {
+                    Err(extract_error_text(status, resp_body))
+                }
+            } else {
+                Err(extract_error_text(status, resp_body))
+            }
+        }
+        Err(e) => {
+            if !status.is_success() {
+                Err(extract_error_text(status, resp_body))
+            } else {
+                Err(format!("JSON 反序列化失败 ({path_and_query}): {e}"))
+            }
+        }
     }
 }
 
@@ -3618,34 +4501,7 @@ async fn request_json_lenient<T: serde::de::DeserializeOwned>(
     timeout: Duration,
 ) -> Result<T, String> {
     let (status, resp_body) = http_request(cfg, method, path_and_query, body, timeout).await?;
-    match serde_json::from_slice::<T>(&resp_body) {
-        Ok(parsed) => {
-            if status.is_success() {
-                Ok(parsed)
-            } else if let Ok(v) = serde_json::from_slice::<Value>(&resp_body) {
-                let has_structured = v.get("ok").is_some()
-                    || v.get("error").is_some()
-                    || v.get("errors").is_some()
-                    || v.get("code").is_some()
-                    || v.get("reason").is_some()
-                    || v.get("hint").is_some();
-                if has_structured {
-                    Ok(parsed)
-                } else {
-                    Err(extract_error_text(status, &resp_body))
-                }
-            } else {
-                Err(extract_error_text(status, &resp_body))
-            }
-        }
-        Err(e) => {
-            if !status.is_success() {
-                Err(extract_error_text(status, &resp_body))
-            } else {
-                Err(format!("JSON 反序列化失败 ({path_and_query}): {e}"))
-            }
-        }
-    }
+    parse_lenient_response(status, &resp_body, path_and_query)
 }
 
 fn encode_segment(s: &str) -> String {
@@ -3707,7 +4563,73 @@ async fn post_json_value(
     Ok(json!({ "ok": true }))
 }
 
-/// 纯本机 HTTP/1.1 请求执行器（基于 tokio + hyper + hyper-util，零 OpenSSL 依赖）
+// ── 本机回环 HTTP/1.1 Keep-Alive 连接池（消除高频轮询建连抖动与 TIME_WAIT 消耗） ──
+
+struct PooledHttpConn {
+    addr: String,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+const MAX_POOLED_LOOPBACK_CONNS: usize = 6;
+const MAX_CONN_IDLE_SECS: u64 = 25;
+
+fn loopback_conn_pool() -> &'static Mutex<Vec<PooledHttpConn>> {
+    static POOL: OnceLock<Mutex<Vec<PooledHttpConn>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_pooled_conn(addr: &str) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+    let Ok(mut pool) = loopback_conn_pool().lock() else {
+        return None;
+    };
+    let now = Instant::now();
+    pool.retain(|c| {
+        now.duration_since(c.last_used).as_secs() < MAX_CONN_IDLE_SECS && !c.sender.is_closed()
+    });
+    let idx = pool.iter().rposition(|c| c.addr == addr)?;
+    Some(pool.swap_remove(idx).sender)
+}
+
+fn return_pooled_conn(
+    addr: String,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+) {
+    if sender.is_closed() {
+        return;
+    }
+    if let Ok(mut pool) = loopback_conn_pool().lock() {
+        if pool.len() >= MAX_POOLED_LOOPBACK_CONNS {
+            pool.remove(0);
+        }
+        pool.push(PooledHttpConn {
+            addr,
+            sender,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+async fn dial_loopback_http1(
+    connect_addr: &str,
+    connect_timeout: Duration,
+) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_addr))
+        .await
+        .map_err(|_| format!("连接 {connect_addr} 超时 ({}ms)", connect_timeout.as_millis()))?
+        .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
+    let (sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| format!("HTTP 握手失败: {e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
+}
+
+/// 纯本机 HTTP/1.1 Keep-Alive 请求执行器（TCP_NODELAY + 回环连接复用 + 断连自动重试 1 次，零 OpenSSL 依赖）。
 pub async fn http_request(
     cfg: &ApiClientConfig,
     method: Method,
@@ -3721,51 +4643,90 @@ pub async fn http_request(
     let port = parsed.port_or_known_default().unwrap_or(7310);
     let connect_addr = format!("{host}:{port}");
     let host_header = format!("{host}:{port}");
+    let payload_bytes = Bytes::from(body.unwrap_or_default());
+    let token_opt = cfg.token.clone();
+    let method_ref = method.clone();
+    let uri_str = path_and_query.to_string();
 
     let fut = async move {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("HTTP 握手失败: {e}"))?;
+        let connect_timeout = timeout.min(Duration::from_millis(2500));
+        let build_req = || -> Result<Request<Full<Bytes>>, String> {
+            let mut builder = Request::builder()
+                .method(method_ref.clone())
+                .uri(uri_str.as_str())
+                .header("Host", host_header.as_str())
+                .header("Accept", "application/json")
+                .header("Connection", "keep-alive");
 
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let payload = body.unwrap_or_default();
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header("Host", host_header)
-            .header("Accept", "application/json")
-            .header("Connection", "close");
-
-        if !payload.is_empty() {
-            builder = builder.header("Content-Type", "application/json; charset=utf-8");
-        }
-        if let Some(tok) = &cfg.token {
-            if !tok.is_empty() {
-                builder = builder.header("X-Soul-Token", tok.as_str());
+            if !payload_bytes.is_empty() {
+                builder = builder.header("Content-Type", "application/json; charset=utf-8");
             }
-        }
+            if let Some(tok) = &token_opt {
+                if !tok.is_empty() {
+                    builder = builder.header("X-Soul-Token", tok.as_str());
+                }
+            }
+            builder
+                .body(Full::new(payload_bytes.clone()))
+                .map_err(|e| format!("构造请求失败: {e}"))
+        };
 
-        let req = builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| format!("构造请求失败: {e}"))?;
+        // 优先尝试复用空闲 Keep-Alive 连接；若复用连接恰好被服务端关闭，透明新建连接重试 1 次。
+        let mut sender = match take_pooled_conn(&connect_addr) {
+            Some(mut pooled) => {
+                if pooled.ready().await.is_ok() {
+                    let req = build_req()?;
+                    match pooled.send_request(req).await {
+                        Ok(resp) => {
+                            let keep_alive = resp
+                                .headers()
+                                .get("connection")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| !s.eq_ignore_ascii_case("close"))
+                                .unwrap_or(true);
+                            let status = resp.status();
+                            let collected = resp
+                                .into_body()
+                                .collect()
+                                .await
+                                .map_err(|e| format!("读取响应体失败: {e}"))?;
+                            if keep_alive {
+                                return_pooled_conn(connect_addr, pooled);
+                            }
+                            return Ok::<(StatusCode, Vec<u8>), String>((
+                                status,
+                                collected.to_bytes().to_vec(),
+                            ));
+                        }
+                        Err(_) => dial_loopback_http1(&connect_addr, connect_timeout).await?,
+                    }
+                } else {
+                    dial_loopback_http1(&connect_addr, connect_timeout).await?
+                }
+            }
+            None => dial_loopback_http1(&connect_addr, connect_timeout).await?,
+        };
 
+        let req = build_req()?;
         let resp = sender
             .send_request(req)
             .await
             .map_err(|e| format!("请求发送失败: {e}"))?;
+        let keep_alive = resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| !s.eq_ignore_ascii_case("close"))
+            .unwrap_or(true);
         let status = resp.status();
         let collected = resp
             .into_body()
             .collect()
             .await
             .map_err(|e| format!("读取响应体失败: {e}"))?;
+        if keep_alive {
+            return_pooled_conn(connect_addr, sender);
+        }
         Ok::<(StatusCode, Vec<u8>), String>((status, collected.to_bytes().to_vec()))
     };
 
@@ -3950,7 +4911,10 @@ mod v160_api_tests {
         let mut received = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Some(ApiExtEvent::TurnStream(ev)) = hub.try_recv_ext() {
+            if let Some(
+                ApiExtEvent::TurnStream(ev) | ApiExtEvent::TurnStreamSession { event: ev, .. },
+            ) = hub.try_recv_ext()
+            {
                 let is_end = matches!(ev, TurnStreamEvent::End { .. });
                 received.push(ev);
                 if is_end {
@@ -4031,7 +4995,10 @@ mod v160_api_tests {
         let mut saw_end = false;
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline && !saw_end {
-            if let Some(ApiExtEvent::TurnStream(ev)) = hub.try_recv_ext() {
+            if let Some(
+                ApiExtEvent::TurnStream(ev) | ApiExtEvent::TurnStreamSession { event: ev, .. },
+            ) = hub.try_recv_ext()
+            {
                 match ev {
                     TurnStreamEvent::Error { message } => {
                         assert!(message.contains("409"));
@@ -4275,7 +5242,10 @@ mod v160_api_tests {
         let mut received = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Some(ApiExtEvent::TurnStream(ev)) = client.try_recv_ext() {
+            if let Some(
+                ApiExtEvent::TurnStream(ev) | ApiExtEvent::TurnStreamSession { event: ev, .. },
+            ) = client.try_recv_ext()
+            {
                 let is_end = matches!(ev, TurnStreamEvent::End { .. });
                 received.push(ev);
                 if is_end {

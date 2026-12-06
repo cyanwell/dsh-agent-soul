@@ -48,7 +48,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                 ui,
                 Some(IconKind::Sparkles),
                 "拍摄时光机快照",
-                palette::AMBER,
+                crate::theme::active_palette().semantic_warn,
                 !state.plugin_busy,
                 elapsed,
             )
@@ -63,13 +63,13 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
     ui.add_space(10.0);
 
     if let Some(err) = state.plugins_error.as_deref() {
-        themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                 ui.label(
                     RichText::new(format!("加载插件失败: {err}"))
-                        .size(12.0)
-                        .color(palette::SOFT_RED),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             });
         });
@@ -97,7 +97,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
     };
 
     ui.columns(4, |cols| {
-        themed_glass_card(&mut cols[0], Some(palette::NEON_CYAN), |ui| {
+        themed_glass_card(&mut cols[0], Some(crate::theme::active_palette().semantic_ok), |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
                 paint_metric_ring(
@@ -105,24 +105,21 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     r.center(),
                     27.0,
                     active_ratio,
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                     4.5,
                     "活跃率",
                     &format!("{active_cnt}/{total_cnt}"),
                 );
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("已装微内核插件").size(11.5).color(tp.text_muted));
+                    ui.label(RichText::new("已装微内核插件").size(11.0).color(tp.text_muted));
                     ui.label(
-                        RichText::new(format!("{active_cnt} 活跃"))
-                            .size(16.0)
-                            .strong()
-                            .color(palette::NEON_CYAN),
+                        crate::ui_kit::bold_text(format!("{active_cnt} 活跃"), 16.0, crate::theme::active_palette().semantic_ok),
                     );
                     ui.label(
                         RichText::new(format!("停用 {disabled_cnt} · 故障 {faulted_cnt}"))
                             .size(11.0)
                             .color(if faulted_cnt > 0 {
-                                palette::SOFT_RED
+                                crate::theme::active_palette().semantic_err
                             } else {
                                 tp.text_secondary
                             }),
@@ -154,7 +151,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
             "时光机快照",
             &format!("{}", state.snapshots.len()),
             "任意节点秒级回滚",
-            palette::AMBER,
+            crate::theme::active_palette().semantic_warn,
             elapsed,
         );
     });
@@ -207,10 +204,10 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                             ui.columns(pair.len(), |cols| {
                                 for (i, p) in pair.iter().enumerate() {
                                     let st_col = match p.status.as_str() {
-                                        "active" => palette::NEON_CYAN,
-                                        "faulted" => palette::SOFT_RED,
+                                        "active" => crate::theme::active_palette().semantic_ok,
+                                        "faulted" => crate::theme::active_palette().semantic_err,
                                         "disabled" => tp.text_muted,
-                                        _ => palette::AMBER,
+                                        _ => crate::theme::active_palette().semantic_warn,
                                     };
                                     themed_glass_card(&mut cols[i], Some(st_col), |ui| {
                                         ui.set_min_height(148.0);
@@ -225,17 +222,14 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 1.0;
                                                 ui.label(
-                                                    RichText::new(&p.name)
-                                                        .size(13.5)
-                                                        .strong()
-                                                        .color(tp.text_primary),
+                                                    crate::ui_kit::bold_text(&p.name, 14.0, tp.text_primary),
                                                 );
                                                 ui.label(
                                                     RichText::new(format!(
                                                         "{} · v{} · {}",
                                                         p.id, p.version, p.source
                                                     ))
-                                                    .size(10.5)
+                                                    .size(11.0)
                                                     .color(tp.text_muted),
                                                 );
                                             });
@@ -257,7 +251,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         if !p.description.is_empty() {
                                             ui.label(
                                                 RichText::new(truncate_chars(&p.description, 88))
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(tp.text_secondary),
                                             );
                                             ui.add_space(5.0);
@@ -277,7 +271,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                             render_chip_badge(
                                                 ui,
                                                 &format!("路由 {}", p.counts.routes),
-                                                palette::AURORA_TEAL,
+                                                crate::theme::active_palette().accent_highlight,
                                             );
                                             render_chip_badge(
                                                 ui,
@@ -291,7 +285,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                             ui.label(
                                                 RichText::new(format!("最近错误: {err}"))
                                                     .size(11.0)
-                                                    .color(palette::SOFT_RED),
+                                                    .color(crate::theme::active_palette().semantic_err),
                                             );
                                         }
 
@@ -316,7 +310,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                             IconKind::CommitteeGroup
                                                         }),
                                                         "打开工作台",
-                                                        palette::NEON_CYAN,
+                                                        crate::theme::active_palette().semantic_ok,
                                                         true,
                                                         elapsed,
                                                     )
@@ -368,7 +362,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                     ui,
                                                     Some(IconKind::Close),
                                                     "停用",
-                                                    palette::AMBER,
+                                                    crate::theme::active_palette().semantic_warn,
                                                     false,
                                                     elapsed,
                                                 )
@@ -385,7 +379,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                 ui,
                                                 Some(IconKind::Play),
                                                 "启用",
-                                                palette::NEON_CYAN,
+                                                crate::theme::active_palette().semantic_ok,
                                                 true,
                                                 elapsed,
                                             )
@@ -418,7 +412,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                     ui,
                     IconKind::Layers,
                     "灵魂时光机快照时间轴",
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     elapsed,
                 );
                 ui.add_space(8.0);
@@ -431,7 +425,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                 ui,
                                 IconKind::Sparkles,
                                 "当前尚无时光机快照，点击右上角「拍摄时光机快照」即可建立即时可回滚检查点。",
-                                palette::AMBER,
+                                crate::theme::active_palette().semantic_warn,
                                 elapsed,
                             );
                             return;
@@ -449,7 +443,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         [pos2(c.x, ax_r.top()), pos2(c.x, c.y - 6.0)],
                                         Stroke::new(
                                             1.5_f32,
-                                            palette::with_alpha(palette::AMBER, 130),
+                                            palette::with_alpha(crate::theme::active_palette().semantic_warn, 130),
                                         ),
                                     );
                                 }
@@ -458,23 +452,19 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         [pos2(c.x, c.y + 6.0), pos2(c.x, ax_r.bottom() + 10.0)],
                                         Stroke::new(
                                             1.5_f32,
-                                            palette::with_alpha(palette::AMBER, 90),
+                                            palette::with_alpha(crate::theme::active_palette().semantic_warn, 90),
                                         ),
                                     );
                                 }
-                                p.circle_filled(c, 7.5, palette::with_alpha(palette::AMBER, 44));
-                                p.circle_filled(c, 3.8, palette::AMBER);
-                                p.circle_filled(c, 1.5, palette::STARLIGHT);
+                                p.circle_filled(c, 7.5, palette::with_alpha(crate::theme::active_palette().semantic_warn, 44));
+                                p.circle_filled(c, 3.8, crate::theme::active_palette().semantic_warn);
+                                p.circle_filled(c, 1.5, crate::theme::active_palette().specular_rim);
 
                                 ui.vertical(|ui| {
-                                    themed_glass_card(ui, Some(palette::AMBER), |ui| {
+                                    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(&snap.id)
-                                                    .monospace()
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(palette::AMBER),
+                                                crate::ui_kit::mono_meta(&snap.id, 12.5, crate::theme::active_palette().semantic_warn),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -483,7 +473,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                         ui,
                                                         Some(IconKind::RefreshSync),
                                                         "一键回滚",
-                                                        palette::AMBER,
+                                                        crate::theme::active_palette().semantic_warn,
                                                         false,
                                                         elapsed,
                                                     )
@@ -503,7 +493,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                 "原因: {}",
                                                 snap.reason.as_deref().unwrap_or("—")
                                             ))
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(tp.text_secondary),
                                         );
                                         ui.label(
@@ -514,7 +504,7 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                     .map(|n| n.to_string())
                                                     .unwrap_or_else(|| "—".into())
                                             ))
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.text_muted),
                                         );
                                     });
@@ -540,7 +530,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
         IconKind::DualCoreShield,
         "原生 Harness 与双核自愈台",
         "原生 GPU 双核拓扑星轨、完全体 Harness 运行态、Rust DSH Turbo 反代与 PeerWatchdog 看护",
-        palette::AMBER,
+        crate::theme::active_palette().semantic_warn,
         elapsed,
         |ui| {
             if action_pill_button(
@@ -566,7 +556,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 } else {
                     "一键双核探活"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 !state.dualcore_probing,
                 elapsed,
             )
@@ -604,9 +594,9 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 "守护监听待命"
                             },
                             if turbo_on {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
-                                palette::AMBER
+                                crate::theme::active_palette().semantic_warn
                             },
                             turbo_on,
                             elapsed,
@@ -643,7 +633,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 ui,
                                 &format!("活跃回合 {}", hs.active_count),
                                 if hs.active_count > 0 {
-                                    palette::NEON_CYAN
+                                    crate::theme::active_palette().semantic_ok
                                 } else {
                                     tp.accent_secondary
                                 },
@@ -660,7 +650,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                         "子任务 运行 {} / 完成 {} / 总 {}",
                                         sub.running, sub.done, sub.total
                                     ),
-                                    palette::AURORA_TEAL,
+                                    crate::theme::active_palette().accent_highlight,
                                 );
                             }
                             if let Some(hub) = &hs.mcp_hub {
@@ -670,7 +660,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                         "MCP Hub {}/{} ({} 工具)",
                                         hub.connected, hub.total, hub.total_tools
                                     ),
-                                    palette::AMBER,
+                                    crate::theme::active_palette().semantic_warn,
                                 );
                             }
                         });
@@ -695,9 +685,9 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                     "中止 / 失败",
                                     &format!("{} / {}", st.aborted_turns, st.failed_turns),
                                     if st.failed_turns > 0 {
-                                        palette::SOFT_RED
+                                        crate::theme::active_palette().semantic_err
                                     } else {
-                                        palette::NEON_CYAN
+                                        crate::theme::active_palette().semantic_ok
                                     },
                                 );
                             });
@@ -717,7 +707,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     } else {
                         ui.label(
                             RichText::new("正在同步 /api/harness/status 运行态…")
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -730,9 +720,9 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                 themed_glass_card(
                     &mut cols[0],
                     Some(if turbo_running {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
-                        palette::AMBER
+                        crate::theme::active_palette().semantic_warn
                     }),
                     |ui| {
                         ui.horizontal(|ui| {
@@ -740,7 +730,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 ui,
                                 IconKind::Layers,
                                 "Rust DSH Turbo 极速反代",
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 elapsed,
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -748,7 +738,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                     ui,
                                     if turbo_running { "运行中" } else { "已停止" },
                                     if turbo_running {
-                                        palette::NEON_CYAN
+                                        crate::theme::active_palette().semantic_ok
                                     } else {
                                         tp.text_muted
                                     },
@@ -773,7 +763,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                     ring_r.center(),
                                     30.0,
                                     hit_ratio,
-                                    palette::NEON_CYAN,
+                                    crate::theme::active_palette().semantic_ok,
                                     4.5,
                                     "命中率",
                                     &format!("{}%", (hit_ratio * 100.0).round() as u32),
@@ -794,7 +784,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                 .filter(|s| !s.is_empty())
                                                 .unwrap_or("—")
                                         ))
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(tp.text_primary),
                                     );
                                     ui.label(
@@ -811,7 +801,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                     );
                                     if let Some(note) = dt.note.as_deref() {
                                         ui.label(
-                                            RichText::new(note).size(11.0).color(palette::AMBER),
+                                            RichText::new(note).size(11.0).color(crate::theme::active_palette().semantic_warn),
                                         );
                                     }
                                 });
@@ -819,23 +809,31 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                         } else {
                             ui.label(
                                 RichText::new("正在同步 /api/dsh-turbo/status…")
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                             );
                         }
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("监听端口:").size(11.5).color(tp.text_muted));
-                            ui.add(
-                                egui::DragValue::new(&mut state.turbo_listen_port)
-                                    .range(1024..=65535),
+                            ui.label(RichText::new("监听端口:").size(11.0).color(tp.text_muted));
+                            crate::ui_kit::styled_stepper(
+                                ui,
+                                &mut state.turbo_listen_port,
+                                1024..=65535,
+                                1.0,
+                                "",
+                                tp.accent_primary,
                             );
                             ui.add_space(8.0);
-                            ui.label(RichText::new("上游端口:").size(11.5).color(tp.text_muted));
-                            ui.add(
-                                egui::DragValue::new(&mut state.turbo_upstream_port)
-                                    .range(1024..=65535),
+                            ui.label(RichText::new("上游端口:").size(11.0).color(tp.text_muted));
+                            crate::ui_kit::styled_stepper(
+                                ui,
+                                &mut state.turbo_upstream_port,
+                                1024..=65535,
+                                1.0,
+                                "",
+                                tp.accent_secondary,
                             );
                         });
                         ui.add_space(8.0);
@@ -844,7 +842,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 ui,
                                 Some(IconKind::Play),
                                 "启动 Turbo",
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 !turbo_running,
                                 elapsed,
                             )
@@ -860,7 +858,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 ui,
                                 Some(IconKind::Close),
                                 "停止 Turbo",
-                                palette::SOFT_RED,
+                                crate::theme::active_palette().semantic_err,
                                 false,
                                 elapsed,
                             )
@@ -876,7 +874,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                 ui,
                                 Some(IconKind::RefreshSync),
                                 "清空缓存",
-                                palette::AMBER,
+                                crate::theme::active_palette().semantic_warn,
                                 false,
                                 elapsed,
                             )
@@ -917,8 +915,8 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                     if let Some(err) = state.dualcore_error.as_deref() {
                         ui.label(
                             RichText::new(format!("读取失败: {err}"))
-                                .size(12.0)
-                                .color(palette::SOFT_RED),
+                                .size(12.5)
+                                .color(crate::theme::active_palette().semantic_err),
                         );
                     }
 
@@ -927,16 +925,16 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                         if peers.is_empty() {
                             ui.label(
                                 RichText::new("当前暂无受监控对端节点。")
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                             );
                         } else {
                             for p in peers {
                                 let col = match p.state.as_str() {
-                                    "healthy" => palette::NEON_CYAN,
-                                    "degraded" => palette::AMBER,
+                                    "healthy" => crate::theme::active_palette().semantic_ok,
+                                    "degraded" => crate::theme::active_palette().semantic_warn,
                                     "healing" => tp.accent_secondary,
-                                    "circuit-open" => palette::SOFT_RED,
+                                    "circuit-open" => crate::theme::active_palette().semantic_err,
                                     _ => tp.text_muted,
                                 };
                                 Frame::NONE
@@ -947,10 +945,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(format!("{} ({})", p.name, p.id))
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(tp.text_primary),
+                                                crate::ui_kit::bold_text(format!("{} ({})", p.name, p.id), 12.5, tp.text_primary),
                                             );
                                             status_beacon(
                                                 ui,
@@ -963,7 +958,7 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                 render_chip_badge(
                                                     ui,
                                                     "熔断需人工救援",
-                                                    palette::SOFT_RED,
+                                                    crate::theme::active_palette().semantic_err,
                                                 );
                                             }
                                         });
@@ -991,14 +986,13 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(
+                                                        crate::ui_kit::bold_text(
                                                             p.last_latency_ms
                                                                 .map(|m| format!("{m}ms"))
                                                                 .unwrap_or_else(|| "无读数".into()),
-                                                        )
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(col),
+                                                            11.0,
+                                                            col,
+                                                        ),
                                                     );
                                                 },
                                             );
@@ -1018,14 +1012,14 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                                                     None => "未知",
                                                 }
                                             ))
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.text_muted),
                                         );
                                         if let Some(err) = p.last_error.as_deref() {
                                             ui.label(
                                                 RichText::new(format!("最近探测: {err}"))
                                                     .size(11.0)
-                                                    .color(palette::AMBER),
+                                                    .color(crate::theme::active_palette().semantic_warn),
                                             );
                                         }
                                     });
@@ -1036,19 +1030,16 @@ pub fn render_dualcore_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState,
                         if !dc.recent_incidents.is_empty() {
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(format!(
+                                crate::ui_kit::bold_text(format!(
                                     "最近看护事件 ({} 条)",
                                     dc.recent_incidents.len()
-                                ))
-                                .size(11.0)
-                                .strong()
-                                .color(tp.text_muted),
+                                ), 11.0, tp.text_muted),
                             );
                         }
                     } else {
                         ui.label(
                             RichText::new("正在同步双核自愈看护状态…")
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -1065,30 +1056,32 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
     let tp = active_palette();
     let mut reconnect_id: Option<String> = None;
     let mut disconnect_id: Option<String> = None;
+    let mut remove_id: Option<String> = None;
+    let mut add_spec: Option<serde_json::Value> = None;
 
-    themed_glass_card(ui, Some(palette::AURORA_TEAL), |ui| {
+    themed_glass_card(ui, Some(tp.accent_highlight), |ui| {
         ui.horizontal_wrapped(|ui| {
             render_section_title(
                 ui,
                 IconKind::PluginCube,
-                "MCP Client Hub 外部服务器管理 (/api/harness/mcp-servers)",
-                palette::AURORA_TEAL,
+                "MCP Client Hub 外部服务器管理",
+                tp.accent_highlight,
                 elapsed,
             );
             if let Some(hub) = &state.mcp_hub {
                 render_chip_badge(ui, &format!("总计 {}", hub.total), tp.text_primary);
-                render_chip_badge(ui, &format!("已连接 {}", hub.connected), palette::NEON_CYAN);
+                render_chip_badge(ui, &format!("已连接 {}", hub.connected), tp.semantic_ok);
                 let err_n = hub.error_count();
                 render_chip_badge(
                     ui,
                     &format!("异常 {err_n}"),
                     if err_n > 0 {
-                        palette::SOFT_RED
+                        tp.semantic_err
                     } else {
                         tp.text_muted
                     },
                 );
-                render_chip_badge(ui, &format!("已断开 {}", hub.disconnected), palette::AMBER);
+                render_chip_badge(ui, &format!("已断开 {}", hub.disconnected), tp.semantic_warn);
                 render_chip_badge(
                     ui,
                     &format!("外部工具 {}", hub.total_tools),
@@ -1102,7 +1095,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                 render_chip_badge(
                     ui,
                     &format!("已连接 {}/{}", hb.connected, hb.total),
-                    palette::NEON_CYAN,
+                    tp.semantic_ok,
                 );
                 render_chip_badge(
                     ui,
@@ -1120,7 +1113,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     } else {
                         "刷新 MCP Hub"
                     },
-                    palette::AURORA_TEAL,
+                    tp.accent_highlight,
                     false,
                     elapsed,
                 )
@@ -1131,15 +1124,231 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     state.mcp_hub_error = None;
                     api.fetch_mcp_hub_status();
                 }
+
+                if action_pill_button(
+                    ui,
+                    Some(if state.mcp_add_open {
+                        IconKind::Close
+                    } else {
+                        IconKind::Sparkles
+                    }),
+                    if state.mcp_add_open {
+                        "收起表单"
+                    } else {
+                        "新增 MCP Server"
+                    },
+                    tp.accent_primary,
+                    !state.mcp_add_open,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.mcp_add_open = !state.mcp_add_open;
+                    state.mcp_add_error = None;
+                }
             });
         });
+
+        // ── 新增外部 MCP Server 表单卡片（对接 POST /api/harness/mcp-servers）──
+        if state.mcp_add_open {
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.05, 232))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(tp.accent_primary, 130),
+                ))
+                .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            crate::ui_kit::bold_text("接入外部 MCP 服务器", 12.5, tp.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("传输协议:")
+                                .size(11.0)
+                                .color(tp.text_muted),
+                        );
+                        for proto in ["stdio", "http", "sse"] {
+                            let active = state.mcp_add_transport == proto;
+                            if crate::ui_kit::interactive_chip(
+                                ui,
+                                &tp,
+                                proto,
+                                active,
+                                tp.accent_primary,
+                            )
+                            .clicked()
+                            {
+                                state.mcp_add_transport = proto.to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(7.0);
+                    ui.columns(2, |cols| {
+                        cols[0].label(
+                            RichText::new("服务器标识 (ID，必填，字母/数字/连字符)")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
+                        cols[0].add(
+                            egui::TextEdit::singleline(&mut state.mcp_add_id)
+                                .hint_text("例如 filesystem / github-mcp")
+                                .desired_width(f32::INFINITY),
+                        );
+                        cols[1].label(
+                            RichText::new("显示名称 (可选)")
+                                .size(11.0)
+                                .color(tp.text_secondary),
+                        );
+                        cols[1].add(
+                            egui::TextEdit::singleline(&mut state.mcp_add_name)
+                                .hint_text("例如 本地文件工具集")
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    let is_stdio = state.mcp_add_transport == "stdio";
+                    ui.label(
+                        RichText::new(if is_stdio {
+                            "启动命令 (command，必填)"
+                        } else {
+                            "服务端地址 (URL，必填)"
+                        })
+                        .size(11.0)
+                        .color(tp.text_secondary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.mcp_add_target)
+                            .hint_text(if is_stdio {
+                                "例如 npx 或 node"
+                            } else {
+                                "例如 http://127.0.0.1:8080/mcp"
+                            })
+                            .desired_width(f32::INFINITY),
+                    );
+                    if is_stdio {
+                        ui.add_space(6.0);
+                        ui.columns(2, |cols| {
+                            cols[0].label(
+                                RichText::new("命令参数 (args，空格或换行分隔)")
+                                    .size(11.0)
+                                    .color(tp.text_secondary),
+                            );
+                            cols[0].add(
+                                egui::TextEdit::singleline(&mut state.mcp_add_args)
+                                    .hint_text("例如 -y @modelcontextprotocol/server-filesystem D:/work")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            cols[1].label(
+                                RichText::new("环境变量 (可选，逗号或换行分隔 KEY=VAL)")
+                                    .size(11.0)
+                                    .color(tp.text_secondary),
+                            );
+                            cols[1].add(
+                                egui::TextEdit::singleline(&mut state.mcp_add_env)
+                                    .hint_text("例如 LOG_LEVEL=info")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    }
+                    if let Some(err) = state.mcp_add_error.as_deref() {
+                        ui.add_space(5.0);
+                        ui.label(RichText::new(err).size(11.0).color(tp.semantic_err));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Check),
+                            if state.mcp_hub_busy {
+                                "连接中…"
+                            } else {
+                                "添加并连接"
+                            },
+                            tp.semantic_ok,
+                            !state.mcp_hub_busy,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.mcp_hub_busy
+                        {
+                            let id = state.mcp_add_id.trim();
+                            let target = state.mcp_add_target.trim();
+                            if id.is_empty() {
+                                state.mcp_add_error = Some("请填写服务器标识 (ID)".to_string());
+                            } else if target.is_empty() {
+                                state.mcp_add_error = Some(if is_stdio {
+                                    "请填写 stdio 启动命令".to_string()
+                                } else {
+                                    "请填写服务器 URL".to_string()
+                                });
+                            } else {
+                                state.mcp_add_error = None;
+                                let mut obj = serde_json::Map::new();
+                                obj.insert("id".into(), serde_json::json!(id));
+                                let name = state.mcp_add_name.trim();
+                                obj.insert(
+                                    "name".into(),
+                                    serde_json::json!(if name.is_empty() { id } else { name }),
+                                );
+                                obj.insert(
+                                    "transport".into(),
+                                    serde_json::json!(state.mcp_add_transport),
+                                );
+                                if is_stdio {
+                                    obj.insert("command".into(), serde_json::json!(target));
+                                    let args: Vec<String> = state
+                                        .mcp_add_args
+                                        .split_whitespace()
+                                        .map(str::to_string)
+                                        .collect();
+                                    obj.insert("args".into(), serde_json::json!(args));
+                                    let mut env_map = serde_json::Map::new();
+                                    for item in state.mcp_add_env.split([',', '\n']) {
+                                        if let Some((k, v)) = item.trim().split_once('=') {
+                                            let kk = k.trim();
+                                            if !kk.is_empty() {
+                                                env_map.insert(
+                                                    kk.to_string(),
+                                                    serde_json::json!(v.trim()),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !env_map.is_empty() {
+                                        obj.insert("env".into(), serde_json::Value::Object(env_map));
+                                    }
+                                } else {
+                                    obj.insert("url".into(), serde_json::json!(target));
+                                }
+                                add_spec = Some(serde_json::Value::Object(obj));
+                            }
+                        }
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Close),
+                            "取消",
+                            tp.text_muted,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            state.mcp_add_open = false;
+                            state.mcp_add_error = None;
+                        }
+                    });
+                });
+        }
 
         if let Some(err) = state.mcp_hub_error.as_deref() {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!("MCP Hub 状态提示: {err}"))
-                    .size(11.5)
-                    .color(palette::AMBER),
+                    .size(11.0)
+                    .color(tp.semantic_warn),
             );
         }
 
@@ -1151,7 +1360,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     ui,
                     IconKind::PluginCube,
                     "当前尚未挂载外部 MCP 服务器；接入外部 MCP Server 后可在此实时查看连接态、工具清单并一键重连或断开。",
-                    palette::AURORA_TEAL,
+                    crate::theme::active_palette().accent_highlight,
                     elapsed,
                 );
             } else {
@@ -1160,10 +1369,10 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                     ui.columns(n, |cols| {
                         for (idx, srv) in row.iter().enumerate() {
                             let st_col = match srv.status.as_str() {
-                                "connected" | "online" | "ready" => palette::NEON_CYAN,
+                                "connected" | "online" | "ready" => crate::theme::active_palette().semantic_ok,
                                 "connecting" | "reconnecting" => tp.accent_secondary,
-                                "error" | "failed" => palette::SOFT_RED,
-                                _ => palette::AMBER,
+                                "error" | "failed" => crate::theme::active_palette().semantic_err,
+                                _ => crate::theme::active_palette().semantic_warn,
                             };
                             let is_connected = srv.status == "connected" || srv.status == "online";
                             Frame::NONE
@@ -1180,10 +1389,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             srv.name.as_str()
                                         };
                                         ui.label(
-                                            RichText::new(disp)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(tp.text_primary),
+                                            crate::ui_kit::bold_text(disp, 12.5, tp.text_primary),
                                         );
                                         render_chip_badge(ui, &srv.transport, tp.accent_secondary);
                                         render_chip_badge(
@@ -1220,7 +1426,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             srv.protocol_version.as_deref().unwrap_or("—")
                                         ))
                                         .monospace()
-                                        .size(10.5)
+                                        .size(11.0)
                                         .color(tp.text_muted),
                                     );
                                     if !srv.tools.is_empty() {
@@ -1234,7 +1440,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             .join(" , ");
                                         ui.label(
                                             RichText::new(format!("已注册工具: {preview}"))
-                                                .size(10.5)
+                                                .size(11.0)
                                                 .color(tp.text_secondary),
                                         );
                                     }
@@ -1245,17 +1451,17 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                                 "最近异常: {}",
                                                 truncate_chars(err, 120)
                                             ))
-                                            .size(10.5)
-                                            .color(palette::SOFT_RED),
+                                            .size(11.0)
+                                            .color(crate::theme::active_palette().semantic_err),
                                         );
                                     }
                                     ui.add_space(7.0);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         if action_pill_button(
                                             ui,
                                             Some(IconKind::RefreshSync),
                                             "一键重连",
-                                            palette::NEON_CYAN,
+                                            tp.semantic_ok,
                                             !is_connected,
                                             elapsed,
                                         )
@@ -1268,7 +1474,7 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             ui,
                                             Some(IconKind::Close),
                                             "断开连接",
-                                            palette::AMBER,
+                                            tp.semantic_warn,
                                             false,
                                             elapsed,
                                         )
@@ -1276,6 +1482,47 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                                             && !state.mcp_hub_busy
                                         {
                                             disconnect_id = Some(srv.id.clone());
+                                        }
+                                        let confirming = state.mcp_confirm_remove_id.as_deref()
+                                            == Some(srv.id.as_str());
+                                        if confirming {
+                                            if action_pill_button(
+                                                ui,
+                                                Some(IconKind::Error),
+                                                "确认移除",
+                                                tp.semantic_err,
+                                                true,
+                                                elapsed,
+                                            )
+                                            .clicked()
+                                                && !state.mcp_hub_busy
+                                            {
+                                                remove_id = Some(srv.id.clone());
+                                            }
+                                            if action_pill_button(
+                                                ui,
+                                                None,
+                                                "取消",
+                                                tp.text_muted,
+                                                false,
+                                                elapsed,
+                                            )
+                                            .clicked()
+                                            {
+                                                state.mcp_confirm_remove_id = None;
+                                            }
+                                        } else if action_pill_button(
+                                            ui,
+                                            Some(IconKind::Close),
+                                            "移除",
+                                            tp.semantic_err,
+                                            false,
+                                            elapsed,
+                                        )
+                                        .clicked()
+                                            && !state.mcp_hub_busy
+                                        {
+                                            state.mcp_confirm_remove_id = Some(srv.id.clone());
                                         }
                                     });
                                 });
@@ -1289,12 +1536,17 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
                 ui,
                 IconKind::PluginCube,
                 "点击「刷新 MCP Hub」拉取外部 MCP Client Hub 服务器清单与工具注册状态。",
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
                 elapsed,
             );
         }
     });
 
+    if let Some(spec) = add_spec {
+        state.mcp_hub_busy = true;
+        state.mcp_hub_error = None;
+        api.add_mcp_server(spec);
+    }
     if let Some(sid) = reconnect_id {
         state.mcp_hub_busy = true;
         state.mcp_hub_error = None;
@@ -1304,6 +1556,12 @@ fn render_mcp_hub_section(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, el
         state.mcp_hub_busy = true;
         state.mcp_hub_error = None;
         api.disconnect_mcp_server(sid);
+    }
+    if let Some(sid) = remove_id {
+        state.mcp_hub_busy = true;
+        state.mcp_hub_error = None;
+        state.mcp_confirm_remove_id = None;
+        api.remove_mcp_server(sid);
     }
 }
 
@@ -1345,7 +1603,7 @@ fn paint_dualcore_topology_canvas(
     p.circle_stroke(
         left_c,
         48.0,
-        Stroke::new(0.8_f32, palette::with_alpha(palette::NEON_CYAN, 26)),
+        Stroke::new(0.8_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 26)),
     );
     p.circle_stroke(
         right_c,
@@ -1357,9 +1615,9 @@ fn paint_dualcore_topology_canvas(
     let dsh_peer = peers.first();
     let dsh_state = dsh_peer.map(|x| x.state.as_str()).unwrap_or("standby");
     let right_col = match dsh_state {
-        "healthy" => palette::NEON_CYAN,
-        "degraded" => palette::AMBER,
-        "circuit-open" => palette::SOFT_RED,
+        "healthy" => crate::theme::active_palette().semantic_ok,
+        "degraded" => crate::theme::active_palette().semantic_warn,
+        "circuit-open" => crate::theme::active_palette().semantic_err,
         _ => {
             if turbo.map(|t| t.running).unwrap_or(false) {
                 tp.accent_secondary
@@ -1368,7 +1626,7 @@ fn paint_dualcore_topology_canvas(
             }
         }
     };
-    let left_col = palette::NEON_CYAN;
+    let left_col = crate::theme::active_palette().semantic_ok;
 
     let top_ctrl = pos2(center.x, center.y - 54.0);
     let bot_ctrl = pos2(center.x, center.y + 46.0);
@@ -1433,9 +1691,9 @@ fn paint_dualcore_topology_canvas(
 
     let lat_ms = dsh_peer.and_then(|x| x.last_latency_ms);
     let (lat_txt, lat_col) = match lat_ms {
-        Some(m) if m <= 50 => (format!("实时延迟 {m} ms · 双轨畅通"), palette::NEON_CYAN),
+        Some(m) if m <= 50 => (format!("实时延迟 {m} ms · 双轨畅通"), crate::theme::active_palette().semantic_ok),
         Some(m) if m <= 160 => (format!("实时延迟 {m} ms · 链路平稳"), tp.accent_secondary),
-        Some(m) => (format!("实时延迟 {m} ms · 波动关注"), palette::AMBER),
+        Some(m) => (format!("实时延迟 {m} ms · 波动关注"), crate::theme::active_palette().semantic_warn),
         None => ("探活心跳 · 实时监听中".to_string(), tp.accent_secondary),
     };
     let policy_txt = dualcore
@@ -1450,8 +1708,13 @@ fn paint_dualcore_topology_canvas(
     );
     paint_canvas_pill(&p, pos2(center.x, center.y + 38.0), policy_txt, right_col);
 
+    let orb_icon_col = if tp.is_light {
+        tp.text_primary
+    } else {
+        tp.specular_rim
+    };
     paint_glow_core_orb(&p, left_c, 32.0, left_col, elapsed, 0.0);
-    paint_icon(&p, left_c, 22.0, IconKind::BrandOrb, palette::STARLIGHT, elapsed);
+    paint_icon(&p, left_c, 22.0, IconKind::BrandOrb, orb_icon_col, elapsed);
     p.text(
         left_c + vec2(0.0, 46.0),
         Align2::CENTER_TOP,
@@ -1467,7 +1730,7 @@ fn paint_dualcore_topology_canvas(
         left_c + vec2(0.0, 63.0),
         Align2::CENTER_TOP,
         left_sub,
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         tp.text_secondary,
     );
 
@@ -1477,7 +1740,7 @@ fn paint_dualcore_topology_canvas(
         right_c,
         21.0,
         IconKind::DualCoreShield,
-        palette::STARLIGHT,
+        orb_icon_col,
         elapsed,
     );
     p.text(
@@ -1495,7 +1758,7 @@ fn paint_dualcore_topology_canvas(
         right_c + vec2(0.0, 63.0),
         Align2::CENTER_TOP,
         right_sub,
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         tp.text_secondary,
     );
 

@@ -6,7 +6,25 @@
 //   2. 提供统一的 `createBuiltinPluginDescriptors(deps)`，方便 Lead 在 core-entry.mjs 中
 //      将 `dsh-harness-plugin`、`peer-watchdog-plugin` 及其他内置能力适配插件无缝接入 PluginHost。
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID_RE } from '../kernel/plugin-host.mjs';
+
+const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
+function resolveDefaultRepoPluginsDir() {
+  const candidates = [
+    path.resolve(HERE_DIR, '..', '..', 'plugins'),
+    // 兼容发行包安装布局 app/<version>/src/plugins -> <installRoot>/plugins
+    path.resolve(HERE_DIR, '..', '..', '..', '..', 'plugins'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return candidates[0];
+}
+const DEFAULT_REPO_PLUGINS_DIR = resolveDefaultRepoPluginsDir();
+export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze(['soul-swarm', 'agent-committee', 'dejavu']);
 
 /**
  * 将插件模块或描述符标准化为 PluginHost 可直接注册的内置描述符。
@@ -215,4 +233,67 @@ export function createBuiltinPluginDescriptors(deps = {}) {
   }
 
   return descriptors;
+}
+
+/**
+ * 将仓库内置的一等核心插件（soul-swarm / agent-committee / dejavu）转换为内置描述符：
+ *   - 无需用户手动复制到 <dataDir>/plugins 即可开箱启用（含全部 /api/p/* 兼容路由与 MCP 工具）；
+ *   - 若用户目录 userPluginsDir 已安装同 id 副本，自动让位给用户副本，避免双实例或 ID 冲突报错。
+ */
+export function createFirstClassRepoPluginDescriptors({
+  repoPluginsDir = DEFAULT_REPO_PLUGINS_DIR,
+  userPluginsDir = null,
+  ids = FIRST_CLASS_REPO_PLUGIN_IDS,
+} = {}) {
+  const out = [];
+  if (!repoPluginsDir || !fs.existsSync(repoPluginsDir)) return out;
+
+  for (const id of (Array.isArray(ids) ? ids : FIRST_CLASS_REPO_PLUGIN_IDS)) {
+    const cleanId = String(id || '').trim();
+    if (!PLUGIN_ID_RE.test(cleanId)) continue;
+
+    // 若用户目录已有同 id 插件，主动避让，由 PluginHost 加载用户副本并被 TeamHub/CognitiveHub 共享
+    if (userPluginsDir && fs.existsSync(path.join(userPluginsDir, cleanId, 'plugin.json'))) {
+      continue;
+    }
+
+    const pluginDir = path.join(repoPluginsDir, cleanId);
+    const manifestPath = path.join(pluginDir, 'plugin.json');
+    if (!fs.existsSync(manifestPath)) continue;
+
+    let mf = null;
+    try {
+      mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      continue;
+    }
+    if (!mf || typeof mf !== 'object') continue;
+
+    const mainRel = String(mf.main || 'index.mjs').trim();
+    const entryPath = path.resolve(pluginDir, mainRel);
+    if (!fs.existsSync(entryPath)) continue;
+
+    const requires = Array.isArray(mf.requires) ? mf.requires.map(String) : [];
+    if (cleanId === 'agent-committee' && !requires.includes('soul-swarm')) {
+      requires.push('soul-swarm');
+    }
+
+    const norm = normalizePluginDescriptor({
+      id: cleanId,
+      name: String(mf.name || cleanId),
+      version: String(mf.version || '1.0.0'),
+      description: String(mf.description || ''),
+      category: String(mf.category || (cleanId === 'dejavu' ? 'cognitive' : 'team')),
+      enabled: mf.enabled !== false,
+      capabilities: Array.isArray(mf.capabilities) ? mf.capabilities.map(String) : ['service', 'route', 'mcp'],
+      requires,
+      entryPath,
+      meta: {
+        ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}),
+        firstClassNative: true,
+      },
+    });
+    if (norm) out.push(norm);
+  }
+  return out;
 }

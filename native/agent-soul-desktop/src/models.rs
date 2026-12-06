@@ -1523,6 +1523,42 @@ pub enum TurnStreamEvent {
         ok: bool,
         content: String,
         parallel: bool,
+        duration_ms: Option<u64>,
+        truncated: bool,
+        full_length: Option<usize>,
+        output_ref: Option<String>,
+    },
+    /// v2.2 上下文压缩/换气整理完成事件
+    ContextCompacted {
+        session_id: Option<String>,
+        before_chars: Option<usize>,
+        after_chars: Option<usize>,
+        saved_chars: Option<usize>,
+        reason: Option<String>,
+        summary: Option<String>,
+    },
+    /// v2.2 任务焦点更新事件（供 Antigravity 任务进度条 / 焦点条展示）
+    FocusUpdate {
+        session_id: Option<String>,
+        focus: String,
+        stage: Option<String>,
+        detail: Option<String>,
+    },
+    /// v2.2 计划步骤清单更新事件
+    StepsUpdate {
+        session_id: Option<String>,
+        steps: Vec<PlanStepItem>,
+        current_step: Option<usize>,
+    },
+    /// v2.2 产物事件（创建/更新/待审/批准）
+    ArtifactEvent {
+        session_id: Option<String>,
+        artifact_id: String,
+        action: String,
+        kind: Option<String>,
+        title: Option<String>,
+        status: Option<String>,
+        rel_path: Option<String>,
     },
     SteerApplied {
         count: usize,
@@ -1582,6 +1618,19 @@ pub enum TurnStreamEvent {
 
 #[allow(dead_code)]
 impl TurnStreamEvent {
+    /// 返回事件自带的 `session_id`（若后端在该事件体中携带了会话 ID）。
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Start { session_id, .. } if !session_id.is_empty() => Some(session_id.as_str()),
+            Self::ContextCompacted { session_id, .. }
+            | Self::FocusUpdate { session_id, .. }
+            | Self::StepsUpdate { session_id, .. }
+            | Self::ArtifactEvent { session_id, .. }
+            | Self::End { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+
     /// 将单条 SSE `data: {...}` JSON 对象解析为强类型 `TurnStreamEvent`。
     /// 宽容兼容 `kind` 与 `type` 两种判别键（如 `echo_proactive_push` 使用 `type`）。
     pub fn parse_sse_json(v: &Value) -> Option<Self> {
@@ -1693,7 +1742,151 @@ impl TurnStreamEvent {
                     .get("parallel")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false),
+                duration_ms: obj
+                    .get("durationMs")
+                    .or_else(|| obj.get("duration_ms"))
+                    .and_then(|x| x.as_u64()),
+                truncated: obj
+                    .get("truncated")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                full_length: obj
+                    .get("fullLength")
+                    .or_else(|| obj.get("full_length"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                output_ref: obj
+                    .get("outputRef")
+                    .or_else(|| obj.get("output_ref"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from),
             }),
+            "context_compacted" | "context-compacted" => Some(Self::ContextCompacted {
+                session_id: obj
+                    .get("sessionId")
+                    .or_else(|| obj.get("session_id"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                before_chars: obj
+                    .get("beforeChars")
+                    .or_else(|| obj.get("before_chars"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                after_chars: obj
+                    .get("afterChars")
+                    .or_else(|| obj.get("after_chars"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                saved_chars: obj
+                    .get("savedChars")
+                    .or_else(|| obj.get("saved_chars"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                reason: obj
+                    .get("reason")
+                    .or_else(|| obj.get("trigger"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                summary: obj
+                    .get("summary")
+                    .or_else(|| obj.get("note"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+            }),
+            "focus_update" | "focus-update" => Some(Self::FocusUpdate {
+                session_id: obj
+                    .get("sessionId")
+                    .or_else(|| obj.get("session_id"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                focus: obj
+                    .get("focus")
+                    .or_else(|| obj.get("title"))
+                    .or_else(|| obj.get("label"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                stage: obj
+                    .get("stage")
+                    .or_else(|| obj.get("phase"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                detail: obj
+                    .get("detail")
+                    .or_else(|| obj.get("summary"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+            }),
+            "steps_update" | "steps-update" => {
+                let steps: Vec<PlanStepItem> = obj
+                    .get("steps")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| serde_json::from_value::<PlanStepItem>(item.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let current_step = obj
+                    .get("currentStep")
+                    .or_else(|| obj.get("current_step"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize);
+                Some(Self::StepsUpdate {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    steps,
+                    current_step,
+                })
+            }
+            "artifact_event" | "artifact-event" | "artifact_created" | "artifact_updated" | "artifact" => {
+                let src = obj
+                    .get("artifact")
+                    .and_then(|x| x.as_object())
+                    .unwrap_or(obj);
+                let artifact_id = src
+                    .get("artifactId")
+                    .or_else(|| src.get("artifact_id"))
+                    .or_else(|| src.get("id"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let action = obj
+                    .get("action")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(tag)
+                    .to_string();
+                Some(Self::ArtifactEvent {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    artifact_id,
+                    action,
+                    kind: src
+                        .get("kind")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    title: src
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    status: src
+                        .get("status")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    rel_path: src
+                        .get("relPath")
+                        .or_else(|| src.get("rel_path"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                })
+            }
             "steer_applied" => {
                 let texts: Vec<String> = obj
                     .get("texts")
@@ -2047,6 +2240,19 @@ pub struct SessionFrame {
     pub steer: Option<bool>,
     #[serde(default)]
     pub continue_turn: Option<bool>,
+    /// v2.2 历史 tool_result 帧的真实执行成败标志（避免前端硬编码 Some(true)）
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default, alias = "is_error", alias = "isError")]
+    pub is_error: Option<bool>,
+    #[serde(default, alias = "duration_ms", alias = "durationMs")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    #[serde(default, alias = "full_length", alias = "fullLength")]
+    pub full_length: Option<usize>,
+    #[serde(default, alias = "output_ref", alias = "outputRef")]
+    pub output_ref: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -2487,6 +2693,87 @@ pub struct AurabotStatusResponse {
     pub mood: Option<Value>,
     #[serde(default)]
     pub chats: Option<Value>,
+}
+
+/// 内置 Aurabot Native 控制面板完整运行态（`GET /aurabot/api/state` / `POST /aurabot/api/save`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AurabotPanelStateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub api_version: Option<Value>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default)]
+    pub onebot: Value,
+    #[serde(default)]
+    pub snowluma: Value,
+    #[serde(default)]
+    pub stats: Value,
+    #[serde(default)]
+    pub mood: Value,
+    #[serde(default)]
+    pub stickers: Value,
+    #[serde(default)]
+    pub diary: Value,
+    #[serde(default)]
+    pub qzone_social: Option<Value>,
+    #[serde(default)]
+    pub speak_up: Value,
+    #[serde(default)]
+    pub voice: Value,
+    #[serde(default)]
+    pub sessions: Vec<Value>,
+    #[serde(default)]
+    pub personas: Vec<Value>,
+    #[serde(default)]
+    pub modules: Vec<Value>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    pub bridge: Value,
+}
+
+/// 内置 Aurabot Native 日志列表（`GET /aurabot/api/logs`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AurabotLogsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub entries: Vec<Value>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 内置 Aurabot Native 通用动作回执（人格切换 / 模块重载 / SnowLuma 启停 / 自测发送）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AurabotActionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub list: Option<Vec<Value>>,
 }
 
 // ── 13. v1.6.0 配置 / LLM 供应商与模型 / 首启向导 / 手机配对 ──────────────
@@ -6712,6 +6999,941 @@ pub struct SwarmSummary {
     pub open_attentions: usize,
 }
 
+// ── 16. v2.2 Antigravity 工作台：计划步骤 / ToolOutput 展开 / Artifact 审批 / Swarm 指挥台 / Core 重启 ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStepItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "label", alias = "text")]
+    pub title: String,
+    /// `"pending"` | `"running"` | `"done"` | `"failed"` | `"skipped"`
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, alias = "session_id")]
+    pub session_id: Option<String>,
+    #[serde(default, alias = "call_id")]
+    pub call_id: Option<String>,
+    #[serde(default, alias = "output_ref")]
+    pub output_ref: Option<String>,
+    #[serde(default, alias = "tool", deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default, alias = "ok_result")]
+    pub ok_result: Option<bool>,
+    #[serde(default, alias = "duration_ms")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default", alias = "output")]
+    pub content: String,
+    #[serde(default, alias = "full_length")]
+    pub full_length: Option<usize>,
+    #[serde(default, alias = "total_bytes")]
+    pub total_bytes: Option<usize>,
+    #[serde(default, alias = "returned_bytes")]
+    pub returned_bytes: Option<usize>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub truncated: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactComment {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub author: String,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactItem {
+    #[serde(default, deserialize_with = "de_null_default", alias = "artifact_id", alias = "id")]
+    pub artifact_id: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "source_id")]
+    pub source_id: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "rel_path")]
+    pub rel_path: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "review_status")]
+    pub review_status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub comments: Vec<ArtifactComment>,
+    #[serde(default, deserialize_with = "de_null_default", alias = "comments_count")]
+    pub comments_count: usize,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default, alias = "producer_session", alias = "sessionId")]
+    pub producer_session: Option<String>,
+    #[serde(default, alias = "producer_task")]
+    pub producer_task: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactEventEntry {
+    #[serde(default, alias = "event_id")]
+    pub event_id: i64,
+    #[serde(default, deserialize_with = "de_null_default", alias = "artifact_id")]
+    pub artifact_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub action: String,
+    #[serde(default, alias = "from_status")]
+    pub from_status: Option<String>,
+    #[serde(default, alias = "to_status")]
+    pub to_status: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactListResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "de_null_default", alias = "items")]
+    pub artifacts: Vec<ArtifactItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDetailResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub artifact: Option<ArtifactItem>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default, alias = "content_encoding")]
+    pub content_encoding: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default", alias = "content_truncated")]
+    pub content_truncated: bool,
+    #[serde(default, alias = "mime_type")]
+    pub mime_type: Option<String>,
+    #[serde(default, alias = "content_error")]
+    pub content_error: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub comments: Vec<ArtifactComment>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: Vec<ArtifactEventEntry>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactReviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub artifact: Option<ArtifactItem>,
+    #[serde(default, alias = "artifact_id")]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default, alias = "review_status")]
+    pub review_status: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "feedback_text")]
+    pub feedback_text: Option<String>,
+    #[serde(default, alias = "session_feedback")]
+    pub session_feedback: Value,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMemberInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default, alias = "session_id")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default, alias = "last_message")]
+    pub last_message: Option<String>,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmDetailResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm: Option<SwarmSummary>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub members: Vec<SwarmMemberInfo>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub board: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attentions: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, alias = "swarm_id")]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreRestartResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub restarting: bool,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+// ── 17. v2.2 原生智能体团队 (/api/team/*) & 原生认知哨兵 (/api/cognitive/*) ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamEnginesStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarm_ready: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_ready: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSummaryStats {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_instances: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_instances: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarm_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_swarm_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_committee_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub online_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub working_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub waiting_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub queued_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_dag_waves: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_nodes_total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_nodes_running: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_nodes_verified: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDagActiveNode {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub assigned_engineer: Option<String>,
+    #[serde(default)]
+    pub supervision_state: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDagWaveSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_id: String,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub running: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ready: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub submitted: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub verified: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub blocked: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub all_verified: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_nodes: Vec<TeamDagActiveNode>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamAttentionItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub instance_id: String,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attention_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub severity: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamLogEntry {
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub time: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub worker_name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamWorkerInfo {
+    #[serde(default, deserialize_with = "de_null_default", alias = "id")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub role: String,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub last_output_summary: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_logs: Vec<TeamLogEntry>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInstanceItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub members_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub working_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub waiting_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub queued_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: usize,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub linked_committee_id: Option<String>,
+    #[serde(default)]
+    pub dag_summary: Option<CommitteeDagBrief>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub workers: Vec<TeamWorkerInfo>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub engines: TeamEnginesStatus,
+    #[serde(default)]
+    pub summary: TeamSummaryStats,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_dag_waves: Vec<TeamDagWaveSummary>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: Vec<TeamAttentionItem>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub instances: Vec<TeamInstanceItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInstancesResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub instances: Vec<TeamInstanceItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInstanceDetailResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub identity_revealed: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub linked_committee_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub workers: Vec<TeamWorkerInfo>,
+    #[serde(default)]
+    pub dag: Option<CommitteeDagGraph>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub board: Vec<TeamLogEntry>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attentions: Vec<CommitteeAttention>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_logs: Vec<TeamLogEntry>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub phase_history: Vec<CommitteePhaseTransition>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub targets: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: Vec<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveStateDistribution {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub idle: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub exploring: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub focused: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub transitioning: f64,
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "recallReady",
+        alias = "recall_ready"
+    )]
+    pub recall_ready: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveHmmSessionBrief {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confidence: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub turn: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_shifts: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_node_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_topic_terms: Vec<String>,
+    #[serde(default)]
+    pub last_active_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveHmmTotals {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sessions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_pushes: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_acks: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_topic_shifts: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveHmmSnapshot {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confidence: f64,
+    #[serde(default)]
+    pub distribution: CognitiveStateDistribution,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub turn: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_epoch: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_shifts: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_topic_terms: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_node_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_sessions: Vec<CognitiveHmmSessionBrief>,
+    #[serde(default)]
+    pub totals: CognitiveHmmTotals,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveDejaVuCounts {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub archived: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub seeds: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub feedbacks: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveDejaVuSnapshot {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ready: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub shared_with_plugin_host: bool,
+    #[serde(default)]
+    pub counts: CognitiveDejaVuCounts,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_cards: Vec<DejaVuCard>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveFeedbackStats {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub adopted: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dismissed: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveFusionMeta {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scoring_mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_context_boost: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_fusion_queries: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_boosted_hits: usize,
+    #[serde(default)]
+    pub feedback_stats: CognitiveFeedbackStats,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub hmm: CognitiveHmmSnapshot,
+    #[serde(default)]
+    pub dejavu: CognitiveDejaVuSnapshot,
+    #[serde(default)]
+    pub fusion: CognitiveFusionMeta,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveMatchItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scope: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub current_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pending_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conflict_score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub threshold: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confirm_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub evidence_ptrs: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub base_score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hmm_context_boost: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub final_score: f64,
+    #[serde(default)]
+    pub matched_state: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub matched_terms: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub boost_reasons: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_risk: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hint: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveRiskHint {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub severity: String,
+    #[serde(default)]
+    pub matched_state: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hint: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveQueryResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub query: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scoring_mode: String,
+    #[serde(default)]
+    pub hmm_context: CognitiveHmmSnapshot,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_candidates: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub matches: Vec<CognitiveMatchItem>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub risk_hints: Vec<CognitiveRiskHint>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ms: u64,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveTimelineEvent {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub event_type: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub from_state: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub ptr: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveTimelineResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: Vec<CognitiveTimelineEvent>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveFeedbackResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub action: String,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub ptr: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub matched_state: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "persistedDejaVuEvent",
+        alias = "persisted_dejavu_event"
+    )]
+    pub persisted_dejavu_event: bool,
+    #[serde(default)]
+    pub feedback_stats: CognitiveFeedbackStats,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;
@@ -6797,7 +8019,11 @@ mod v160_model_tests {
                 "name": "soul_echo_search",
                 "ok": true,
                 "content": "命中 3 条",
-                "parallel": true
+                "parallel": true,
+                "durationMs": 42,
+                "truncated": true,
+                "fullLength": 9800,
+                "outputRef": "out_ref_1"
             })),
             Some(TurnStreamEvent::ToolResult {
                 call_id: Some("call_1".into()),
@@ -6805,6 +8031,85 @@ mod v160_model_tests {
                 ok: true,
                 content: "命中 3 条".into(),
                 parallel: true,
+                duration_ms: Some(42),
+                truncated: true,
+                full_length: Some(9800),
+                output_ref: Some("out_ref_1".into()),
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "context_compacted",
+                "sessionId": "s_abc",
+                "beforeChars": 82000,
+                "afterChars": 24000,
+                "savedChars": 58000,
+                "reason": "watermark"
+            })),
+            Some(TurnStreamEvent::ContextCompacted {
+                session_id: Some("s_abc".into()),
+                before_chars: Some(82000),
+                after_chars: Some(24000),
+                saved_chars: Some(58000),
+                reason: Some("watermark".into()),
+                summary: None,
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "focus_update",
+                "sessionId": "s_abc",
+                "focus": "重构设计系统",
+                "stage": "Wave 1",
+                "detail": "WCAG 校验中"
+            })),
+            Some(TurnStreamEvent::FocusUpdate {
+                session_id: Some("s_abc".into()),
+                focus: "重构设计系统".into(),
+                stage: Some("Wave 1".into()),
+                detail: Some("WCAG 校验中".into()),
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "steps_update",
+                "sessionId": "s_abc",
+                "currentStep": 1,
+                "steps": [
+                    {"id": "s1", "title": "统一色板", "status": "done"},
+                    {"id": "s2", "title": "GL 液态玻璃", "status": "running"}
+                ]
+            })),
+            Some(TurnStreamEvent::StepsUpdate {
+                session_id: Some("s_abc".into()),
+                current_step: Some(1),
+                steps: vec![
+                    PlanStepItem { id: "s1".into(), title: "统一色板".into(), status: "done".into(), detail: None },
+                    PlanStepItem { id: "s2".into(), title: "GL 液态玻璃".into(), status: "running".into(), detail: None },
+                ],
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "artifact_event",
+                "sessionId": "s_abc",
+                "action": "created",
+                "artifact": {
+                    "artifactId": "art_01",
+                    "kind": "plan",
+                    "title": "v2.2 实施计划",
+                    "status": "pending_review",
+                    "relPath": "docs/plan.md"
+                }
+            })),
+            Some(TurnStreamEvent::ArtifactEvent {
+                session_id: Some("s_abc".into()),
+                artifact_id: "art_01".into(),
+                action: "created".into(),
+                kind: Some("plan".into()),
+                title: Some("v2.2 实施计划".into()),
+                status: Some("pending_review".into()),
+                rel_path: Some("docs/plan.md".into()),
             })
         );
         assert_eq!(
@@ -7632,5 +8937,181 @@ mod v200_model_tests {
         .unwrap();
         assert!(!ark_bad.ok && ark_bad.valid == Some(false) && ark_bad.credential_leak_count == Some(2));
         assert!(ark_bad.error.as_deref().unwrap_or_default().contains("凭据泄露"));
+    }
+
+    #[test]
+    fn test_v22_team_and_cognitive_api_json_contracts() {
+        // 1. /api/team/overview & /api/team/instances/:kind/:id
+        let team_ov: TeamOverviewResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "generatedAt": "2026-12-06T07:00:00Z",
+                "engines": { "swarmReady": true, "committeeReady": true },
+                "summary": {
+                    "totalInstances": 2,
+                    "activeInstances": 1,
+                    "swarmCount": 1,
+                    "activeSwarmCount": 1,
+                    "committeeCount": 1,
+                    "activeCommitteeCount": 0,
+                    "onlineMembers": 4,
+                    "workingMembers": 2,
+                    "openAttentions": 1,
+                    "activeDagWaves": 1,
+                    "dagNodesTotal": 6,
+                    "dagNodesRunning": 2,
+                    "dagNodesVerified": 3
+                },
+                "activeDagWaves": [{
+                    "committeeId": "cm-1",
+                    "title": "Wave 2 审校",
+                    "phase": "EXECUTING",
+                    "total": 6,
+                    "running": 2,
+                    "verified": 3,
+                    "activeNodes": [{"id": "n1", "title": "桌面端拆分", "status": "running", "assignedEngineer": "eng-a"}]
+                }],
+                "openAttentions": [{
+                    "id": "att-1",
+                    "kind": "swarm",
+                    "instanceId": "sw-1",
+                    "severity": "warn",
+                    "agent": "worker-2",
+                    "summary": "等待人工确认接口变更",
+                    "count": 1
+                }],
+                "instances": [{
+                    "kind": "swarm",
+                    "id": "sw-1",
+                    "title": "前端并发军团",
+                    "status": "active",
+                    "membersCount": 4,
+                    "workingCount": 2,
+                    "elapsedMs": 14200,
+                    "workers": [{
+                        "name": "worker-1",
+                        "role": "ui-architect",
+                        "host": "native",
+                        "model": "deepseek-chat",
+                        "status": "working",
+                        "elapsedMs": 8100,
+                        "lastOutputSummary": "已完成三栏拆分"
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(team_ov.ok);
+        assert!(team_ov.engines.swarm_ready && team_ov.engines.committee_ready);
+        assert_eq!(team_ov.summary.working_members, 2);
+        assert_eq!(team_ov.active_dag_waves.len(), 1);
+        assert_eq!(team_ov.open_attentions.len(), 1);
+        assert_eq!(team_ov.instances[0].workers[0].name, "worker-1");
+
+        let team_detail: TeamInstanceDetailResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "kind": "committee",
+                "id": "cm-1",
+                "title": "架构评审",
+                "status": "executing",
+                "phase": "EXECUTING",
+                "sealed": false,
+                "identityRevealed": true,
+                "workers": [{"name": "chair", "role": "chair", "status": "idle"}],
+                "board": [{"seq": 3, "channel": "general", "agent": "chair", "text": "推进 Wave 2"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(team_detail.ok && team_detail.phase.as_deref() == Some("EXECUTING"));
+        assert_eq!(team_detail.board.len(), 1);
+
+        // 2. /api/cognitive/overview, /api/cognitive/query, /api/cognitive/timeline, /api/cognitive/feedback
+        let cog_ov: CognitiveOverviewResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "hmm": {
+                    "sessionId": "s-1",
+                    "state": "focused",
+                    "windowState": "held",
+                    "confidence": 0.72,
+                    "distribution": {
+                        "idle": 0.03,
+                        "exploring": 0.08,
+                        "focused": 0.72,
+                        "transitioning": 0.07,
+                        "recall_ready": 0.10
+                    },
+                    "turn": 5,
+                    "activeTopicTerms": ["液态玻璃", "WCAG", "workspace"],
+                    "totals": {"sessions": 2, "totalPushes": 4, "totalAcks": 3, "totalTopicShifts": 1}
+                },
+                "dejavu": {
+                    "ready": true,
+                    "counts": {"active": 18, "archived": 2, "seeds": 5, "events": 44, "feedbacks": 6}
+                },
+                "fusion": {
+                    "enabled": true,
+                    "scoringMode": "vector+hmm",
+                    "maxContextBoost": 0.25,
+                    "totalFusionQueries": 9,
+                    "totalBoostedHits": 6,
+                    "feedbackStats": {"adopted": 5, "dismissed": 1}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(cog_ov.ok);
+        assert_eq!(cog_ov.hmm.state, "focused");
+        assert!((cog_ov.hmm.distribution.recall_ready - 0.10).abs() < 1e-6);
+        assert_eq!(cog_ov.dejavu.counts.active, 18);
+        assert_eq!(cog_ov.fusion.feedback_stats.adopted, 5);
+
+        let cog_q: CognitiveQueryResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "query": "egui 圆角裁剪穿帮",
+                "scoringMode": "lexical+hmm",
+                "totalCandidates": 18,
+                "matches": [{
+                    "cardId": "card-1",
+                    "topic": "egui 真圆角图片避坑",
+                    "scope": "desktop",
+                    "cardKind": "belief",
+                    "currentText": "painter.image() 直角刺穿圆角，需用 UV Mesh 扇形裁切",
+                    "baseScore": 0.64,
+                    "hmmContextBoost": 0.14,
+                    "finalScore": 0.78,
+                    "matchedState": "focused",
+                    "matchedTerms": ["圆角", "mesh"],
+                    "isRisk": true,
+                    "hint": "[既视感] 0.78 · egui 真圆角图片避坑"
+                }],
+                "riskHints": [{
+                    "cardId": "card-1",
+                    "topic": "egui 真圆角图片避坑",
+                    "severity": "high",
+                    "matchedState": "focused",
+                    "summary": "避免直接 painter.image"
+                }],
+                "ms": 11
+            }"#,
+        )
+        .unwrap();
+        assert!(cog_q.ok && cog_q.matches.len() == 1);
+        assert!((cog_q.matches[0].hmm_context_boost - 0.14).abs() < 1e-6);
+        assert_eq!(cog_q.matches[0].matched_state.as_deref(), Some("focused"));
+
+        let cog_tl: CognitiveTimelineResponse = serde_json::from_str(
+            r#"{"ok":true,"count":1,"events":[{"id":"e1","at":"2026-12-06T07:00:00Z","source":"hmm","eventType":"hmm:loaded","state":"recall_ready","fromState":"exploring","title":"HMM 状态跃迁","summary":"threshold-reached"}]}"#,
+        )
+        .unwrap();
+        assert!(cog_tl.ok && cog_tl.events.len() == 1);
+
+        let cog_fb: CognitiveFeedbackResponse = serde_json::from_str(
+            r#"{"ok":true,"action":"adopt","cardId":"card-1","persistedDejaVuEvent":true,"feedbackStats":{"adopted":6,"dismissed":1}}"#,
+        )
+        .unwrap();
+        assert!(cog_fb.ok && cog_fb.persisted_dejavu_event && cog_fb.feedback_stats.adopted == 6);
     }
 }

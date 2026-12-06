@@ -345,15 +345,15 @@ pub fn resolve_desktop_prefs_dir(app_root: Option<&Path>) -> PathBuf {
 pub fn load_desktop_theme_pref(data_dir: &Path) -> ThemeId {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let Ok(raw) = fs::read_to_string(&path) else {
-        return ThemeId::YanqingObsidian;
+        return ThemeId::AstralLiquidGlass;
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return ThemeId::YanqingObsidian;
+        return ThemeId::AstralLiquidGlass;
     };
     val.get("theme")
         .and_then(|v| v.as_str())
         .map(ThemeId::from_str_id)
-        .unwrap_or(ThemeId::YanqingObsidian)
+        .unwrap_or(ThemeId::AstralLiquidGlass)
 }
 
 /// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，只读目录或写入失败返回 `Err` 绝不崩）。
@@ -378,6 +378,86 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
     fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
     if fs::rename(&tmp_path, &path).is_err() {
         // Windows 若目标已存在某些 FS 上 rename 失败，安全回退直接覆盖写
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
+    }
+    Ok(())
+}
+
+fn default_pref_true() -> bool {
+    true
+}
+fn default_left_rail_width() -> f32 {
+    248.0
+}
+fn default_inspector_width() -> f32 {
+    420.0
+}
+
+/// 弹性三栏工作台左右栏宽与显隐用户偏好（向后兼容写入 `desktop-prefs.json`）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLayoutPrefs {
+    #[serde(default = "default_pref_true")]
+    pub left_rail_open: bool,
+    #[serde(default = "default_left_rail_width")]
+    pub left_rail_width: f32,
+    #[serde(default = "default_pref_true")]
+    pub inspector_open: bool,
+    #[serde(default = "default_inspector_width")]
+    pub inspector_width: f32,
+}
+
+impl Default for WorkspaceLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            left_rail_open: true,
+            left_rail_width: 248.0,
+            inspector_open: true,
+            inspector_width: 420.0,
+        }
+    }
+}
+
+/// 读取 `desktop-prefs.json` 中的三栏布局偏好，缺失或损坏时回退安全默认值。
+pub fn load_workspace_layout_pref(data_dir: &Path) -> WorkspaceLayoutPrefs {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return WorkspaceLayoutPrefs::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return WorkspaceLayoutPrefs::default();
+    };
+    let mut prefs = val
+        .get("workspaceLayout")
+        .and_then(|v| serde_json::from_value::<WorkspaceLayoutPrefs>(v.clone()).ok())
+        .unwrap_or_default();
+    prefs.left_rail_width = prefs.left_rail_width.clamp(190.0, 340.0);
+    prefs.inspector_width = prefs.inspector_width.clamp(360.0, 620.0);
+    prefs
+}
+
+/// 持久化三栏工作台左右栏宽与显隐偏好到 `desktop-prefs.json`（保留其余既有字段）。
+pub fn save_workspace_layout_pref(
+    data_dir: &Path,
+    prefs: WorkspaceLayoutPrefs,
+) -> Result<(), String> {
+    if !data_dir.exists() {
+        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
+    }
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let mut obj = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let v = serde_json::to_value(prefs).map_err(|e| format!("序列化布局偏好失败: {e}"))?;
+    obj.insert("workspaceLayout".to_string(), v);
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+        .map_err(|e| format!("序列化偏好失败: {e}"))?;
+    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
+    if fs::rename(&tmp_path, &path).is_err() {
         let _ = fs::remove_file(&tmp_path);
         fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
     }
@@ -1608,8 +1688,8 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 1. 缺失文件优雅回退 YanqingObsidian
-        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::YanqingObsidian);
+        // 1. 缺失文件优雅回退 AstralLiquidGlass
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::AstralLiquidGlass);
 
         // 2. 保存全部 4 主题并逐一读回验证
         for theme in ThemeId::ALL {

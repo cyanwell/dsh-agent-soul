@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { createSyncRuntime } from './sync/core.mjs';
 import { readDshSession, readDshSessionAsync, readDshSessionTail, toFrames } from './migrate/dsh.mjs';
 import { ControlHub } from './control/hub.mjs';
@@ -33,7 +34,7 @@ import { SessionStore } from './session/store.mjs';
 import { ToolRegistry } from './tools/registry.mjs';
 import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
-import { createServer } from './web/server.mjs';
+import { createServer, RESTART_EXIT_CODE } from './web/server.mjs';
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
 import { createAuth, needsAuth } from './web/auth.mjs';
 import { hostAllowed, rejectHost } from './web/host-guard.mjs';
@@ -108,7 +109,10 @@ import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
 import { createPluginHost } from './kernel/plugin-host.mjs';
 import { isPluginsPath, handlePluginsApi, hasPluginRoute, dispatchPluginRoute, bindPluginHost } from './kernel/plugins-http.mjs';
-import { createBuiltinPluginDescriptors } from './plugins/index.mjs';
+import { createBuiltinPluginDescriptors, createFirstClassRepoPluginDescriptors } from './plugins/index.mjs';
+import { createTeamHub } from './team/team-hub.mjs';
+import { disposeTeamSse } from './team/team-http.mjs';
+import { createCognitiveHub } from './cognitive/cognitive-hub.mjs';
 import { registerCoderTools } from './harness/coder-tools.mjs';
 import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
 import { createHarnessRuntime } from './harness/session-runtime.mjs';
@@ -1195,10 +1199,21 @@ const peerWatchdogPlugin = createPeerWatchdogPlugin({
   },
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
+const resolvedUserPluginsDir = isSafeReadonlyOrManaged
+  ? null
+  : ((config.plugins && config.plugins.userDir)
+    ? resolvePath(config.plugins.userDir)
+    : (config.dataDir ? path.join(config.dataDir, 'plugins') : null));
+// ★ v2.2.5：将 soul-swarm / agent-committee / dejavu 纳入一等原生能力（免手工安装到 dataDir/plugins；
+//   若用户目录已有同 id 副本则自动避让，零双实例冲突，且保留全部 /api/p/* 兼容路由）
+const firstClassRepoPlugins = (!isSafeReadonlyOrManaged && !(config.plugins && config.plugins.firstClassNative === false))
+  ? createFirstClassRepoPluginDescriptors({ userPluginsDir: resolvedUserPluginsDir })
+  : [];
 const builtinPlugins = createBuiltinPluginDescriptors({
   includeTelemetry: true,
   dshHarnessPlugin,
   peerWatchdogPlugin,
+  extraPlugins: firstClassRepoPlugins,
 });
 const pluginHost = createPluginHost({
   dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
@@ -1361,13 +1376,42 @@ if (!(config.harness && config.harness.bridgeSoulTools === false)) {
   }
 }
 
+// ★ v2.2.5：原生一等「智能体团队内核（Swarm × Committee）」与「认知哨兵内核（DejaVu 3.0 × HMM）」
+const teamHub = createTeamHub({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  pluginHost,
+  controlHub: control,
+  harnessRuntime,
+  store,
+  bus,
+  readonly: isSafeReadonlyOrManaged,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+const cognitiveHub = createCognitiveHub({
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  config,
+  pluginHost,
+  hmmTracker,
+  hmmDispatcher,
+  metaDbPath: metaDbFile,
+  readonly: isSafeReadonlyOrManaged,
+  bus,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+globalThis.__teamHub = teamHub;
+globalThis.__cognitiveHub = cognitiveHub;
+
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
-  ledgerService, hmmTracker,
+  ledgerService, hmmTracker, hmmDispatcher, teamHub, cognitiveHub,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
+  onRestartCore: ({ reason, exitCode } = {}) => shutdown(reason || 'restart-core', {
+    exitCode: Number.isInteger(exitCode) ? exitCode : RESTART_EXIT_CODE,
+    spawnRestart: true,
+  }),
 });
 
 // ── POST /api/shutdown（2026-11-09 · M0 壳集成）──────────────────────────────
@@ -2104,8 +2148,10 @@ function recordShutdown(reason, graceful, t0, extra) {
   return rec;
 }
 
-/** 完整关闭流程（可 await）；SIGINT / SIGTERM 走这条 */
-async function shutdown(reason) {
+/** 完整关闭流程（可 await）；SIGINT / SIGTERM / shutdown / restart-core 走这条 */
+async function shutdown(reason, opts = {}) {
+  const exitCode = Number.isInteger(opts && opts.exitCode) ? opts.exitCode : 0;
+  const spawnRestart = Boolean(opts && opts.spawnRestart === true);
   if (shuttingDown) {
     if (!config.quiet) console.log('\n（已经在关闭中，' + reason + ' 忽略）');
     return;
@@ -2117,17 +2163,39 @@ async function shutdown(reason) {
   //   盲改超时值只会把「5 秒强退」变成「10 秒强退」，cacheDirty 照旧。先量，再改。
   const stages = {};
   const mark = (k) => { stages[k] = Date.now() - t0; };
-  if (!config.quiet) console.log('\n关闭中…（' + reason + '，最多等 ' + SHUTDOWN_TIMEOUT_MS + 'ms）');
+  if (!config.quiet) console.log('\n' + (spawnRestart ? '重启中…' : '关闭中…') + '（' + reason + '，最多等 ' + SHUTDOWN_TIMEOUT_MS + 'ms）');
+
+  const triggerRestartRespawnIfNeeded = () => {
+    if (!spawnRestart) return;
+    // 若由外部守护进程（如 agent-soul-desktop / kernel）显式声明托管，交由守护进程按退出码 75 拉起
+    if (process.env.AGENT_SOUL_SUPERVISED === '1') return;
+    try {
+      const child = spawn(process.execPath, process.argv.slice(1), {
+        cwd: process.cwd(),
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          AGENT_SOUL_RESTARTED_FROM_PID: String(process.pid),
+        },
+      });
+      child.unref();
+    } catch (e) {
+      if (!config.quiet) console.error('  [重启] 拉起新 Core 进程失败：' + String((e && e.message) || e).slice(0, 120));
+    }
+  };
 
   // ★ 超时保底：到点就自己收尾。★ 它必须能在「什么都没关掉」的状态下
   //   也把缓存写下去 —— 所以走的是同一个 recordShutdown，不是另开一条路。
   const hardTimer = setTimeout(() => {
     httpDrained = false;
-    const rec = recordShutdown(reason + ':timeout', false, t0, { forced: true, httpDrained: false, stages });
+    const rec = recordShutdown(reason + ':timeout', false, t0, { forced: true, httpDrained: false, stages, exitCode, restarting: spawnRestart });
     if (!config.quiet && rec) {
       console.error('  强退（等满 ' + SHUTDOWN_TIMEOUT_MS + 'ms）· 索引缓存 ' + (rec.cacheSaved ? '已落盘' : '未落盘'));
     }
-    process.exit(0);   // ★ 0：这是「有人让我停」，不是崩溃
+    triggerRestartRespawnIfNeeded();
+    process.exit(exitCode);
   }, SHUTDOWN_TIMEOUT_MS);
   hardTimer.unref?.();   // ★ 不许它成为「进程不退」的理由
 
@@ -2163,6 +2231,9 @@ async function shutdown(reason) {
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
   try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
   try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
+  try { disposeTeamSse(); } catch {}
+  try { if (teamHub && typeof teamHub.dispose === 'function') await teamHub.dispose(); } catch {}
+  try { if (cognitiveHub && typeof cognitiveHub.dispose === 'function') cognitiveHub.dispose(); } catch {}
   try { await pluginHost.disposeAll(); } catch {}
   try { await mcpClientHub.disposeAll(); } catch {}
   try { if (soulToolsBridge) soulToolsBridge.dispose(); } catch {}
@@ -2209,13 +2280,14 @@ async function shutdown(reason) {
   } catch {}
 
   // ③④ 冲缓存 + 写日志（同步，不会被上面任何超时打断）
-  const rec = recordShutdown(reason, true, t0, { httpDrained, stages });
+  const rec = recordShutdown(reason, true, t0, { httpDrained, stages, exitCode, restarting: spawnRestart });
   clearTimeout(hardTimer);
   if (!config.quiet && rec) {
     console.log('  已退出 ' + rec.ms + 'ms · 索引 ' + (rec.cacheSaved ? '缓存已落盘' : '缓存未落盘')
       + '（' + rec.cacheRows + ' 行）· 日志 ' + path.join(config.dataDir, 'shutdown.log'));
   }
-  process.exit(0);
+  triggerRestartRespawnIfNeeded();
+  process.exit(exitCode);
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

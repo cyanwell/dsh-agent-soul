@@ -30,8 +30,103 @@ import { DeclWindow } from './decl-window.mjs';
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
 export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
+/** SSE tool_result 轻量预览最大字符数（完整原文由 LRU / 帧存储按需拉取） */
+export const TOOL_RESULT_PREVIEW_CHARS = 800;
+/** 进程内完整工具输出 LRU 保留条数上限 */
+export const TOOL_OUTPUT_LRU_MAX = 200;
+/** 单条完整工具输出内存缓存硬上限（512KB，HTTP 读取口再按 256KB 安全封顶） */
+export const TOOL_OUTPUT_RECORD_MAX_CHARS = 512 * 1024;
 /** 包尾排障留底最多保留的会话数（只在内存里，超出按最久未更新淘汰）。 */
 const LAST_RUNTIME_TAIL_SESSIONS = 32;
+
+const READING_FOCUS_TOOLS = new Set([
+  'read_file', 'read_file_range', 'list_dir', 'glob', 'glob_files', 'grep', 'grep_files',
+  'workspace_status', 'soul_echo_search', 'soul_echo_graph', 'soul_echo_open', 'soul_echo_stats',
+  'soul_echo_semantic_search', 'soul_echo_window_search', 'soul_recall', 'soul_query',
+  'soul_grep', 'soul_file', 'soul_frame', 'soul_sessions', 'soul_ledger', 'soul_ledger_trace',
+  'soul_context', 'soul_skill', 'soul_persona', 'soul_self',
+]);
+const EDITING_FOCUS_TOOLS = new Set([
+  'write_file', 'edit_file', 'patch_file', 'delete_file', 'apply_patch', 'create_file',
+]);
+const SHELL_FOCUS_TOOLS = new Set([
+  'run_shell', 'run_command', 'exec', 'shell', 'job_start', 'job_wait', 'job_output',
+]);
+const APPROVAL_FOCUS_TOOLS = new Set([
+  'ask_user', 'request_approval', 'confirm_action',
+]);
+const TEST_CMD_RE = /\b(test|pytest|vitest|jest|mocha|cargo\s+test|go\s+test|npm\s+test|node\s+--test|selftest|check-repo|privacy-guard)\b/i;
+
+export function buildToolOutputRef(sessionId, callId) {
+  return `/api/sessions/${encodeURIComponent(String(sessionId || ''))}/tool-outputs/${encodeURIComponent(String(callId || ''))}`;
+}
+
+function shortTargetLabel(raw) {
+  const s = String(raw == null ? '' : raw).trim().replace(/\\/g, '/');
+  if (!s) return '';
+  const parts = s.split('/').filter(Boolean);
+  if (parts.length <= 2) return s.slice(0, 64);
+  return parts.slice(-2).join('/').slice(0, 64);
+}
+
+function extractCallTargetHint(call) {
+  const args = (call && call.args && typeof call.args === 'object') ? call.args : {};
+  const pathCandidate = args.path || args.file || args.filePath || args.target || args.dir || args.pattern || args.query || args.q;
+  if (pathCandidate) return shortTargetLabel(pathCandidate);
+  const cmdCandidate = args.command || args.cmd || args.CommandLine;
+  if (cmdCandidate) {
+    const first = String(cmdCandidate).trim().split(/\r?\n/)[0].slice(0, 64);
+    return first;
+  }
+  return '';
+}
+
+export function classifyToolFocus(call) {
+  const name = String((call && call.name) || 'tool');
+  const hint = extractCallTargetHint(call);
+  if (APPROVAL_FOCUS_TOOLS.has(name)) {
+    return { phase: 'waiting_approval', label: '等待用户确认与审批…', tool: name };
+  }
+  if (EDITING_FOCUS_TOOLS.has(name)) {
+    return { phase: 'editing', label: hint ? `正在修改代码：${hint}` : `正在编辑文件（${name}）…`, tool: name };
+  }
+  if (SHELL_FOCUS_TOOLS.has(name)) {
+    const args = (call && call.args && typeof call.args === 'object') ? call.args : {};
+    const cmdText = String(args.command || args.cmd || args.CommandLine || '');
+    if (TEST_CMD_RE.test(cmdText)) {
+      return { phase: 'testing', label: hint ? `正在运行测试：${hint}` : '正在运行测试与校验…', tool: name };
+    }
+    return { phase: 'tool', label: hint ? `正在执行命令：${hint}` : `正在执行命令（${name}）…`, tool: name };
+  }
+  if (READING_FOCUS_TOOLS.has(name) || /^(read_|list_|glob|grep|search|soul_echo|soul_recall)/i.test(name)) {
+    return { phase: 'reading', label: hint ? `正在读取与检索：${hint}` : `正在检索资料（${name}）…`, tool: name };
+  }
+  return { phase: 'tool', label: hint ? `正在调用 ${name}：${hint}` : `正在调用工具：${name}…`, tool: name };
+}
+
+function summarizeWaveTitle(toolCalls) {
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+  if (!list.length) return '执行工具调用';
+  const focuses = list.map(classifyToolFocus);
+  const hints = [...new Set(list.map(extractCallTargetHint).filter(Boolean))].slice(0, 3);
+  const names = [...new Set(list.map((c) => String((c && c.name) || 'tool')))].slice(0, 3);
+  const allReading = focuses.every((f) => f.phase === 'reading');
+  const anyEditing = focuses.some((f) => f.phase === 'editing');
+  const anyTesting = focuses.some((f) => f.phase === 'testing');
+  const anyApproval = focuses.some((f) => f.phase === 'waiting_approval');
+
+  if (anyApproval) return '等待审批与确认';
+  if (anyTesting) return hints.length ? `运行测试验证（${hints[0]}）` : '运行测试与验证';
+  if (anyEditing) return hints.length ? `修改代码文件（${hints.join('、')}）` : `修改代码（${names.join('、')}）`;
+  if (allReading) {
+    return hints.length
+      ? `读取与检索资料（${hints.join('、')}）`
+      : `并行读取与检索（${names.join('、')}）`;
+  }
+  return hints.length
+    ? `执行工具波次：${names.join('、')}（${hints[0]}）`
+    : `执行工具波次（${names.join('、')}）`;
+}
 
 /** 明确无副作用的只读工具白名单（仅白名单内工具允许同批并发执行） */
 export const READ_ONLY_PARALLEL_TOOLS = new Set([
@@ -222,6 +317,90 @@ export class AgentLoop {
     this.__sessionEngineSnapshots = new Map();
     // ★ 包尾排障回显：每个会话最近一次实际随请求发出的包尾（只在内存、不落盘，按会话数封顶）
     this.__lastRuntimeTails = new Map();
+    // ★ v2.2：最近 200 条完整工具输出内存 LRU（按 sessionId\0callId 隔离存储，含完整 Diff 与输入参数）
+    this.__toolOutputs = new Map();
+  }
+
+  /** 写入一条完整工具调用输出至内存 LRU（保留最近 200 条）。 */
+  recordToolOutput(record) {
+    try {
+      if (!record || !record.sessionId || !record.callId) return null;
+      const sid = String(record.sessionId);
+      const cid = String(record.callId);
+      const key = `${sid}\0${cid}`;
+      const rawContent = String(record.content ?? '');
+      const fullLength = Number.isFinite(Number(record.fullLength)) ? Number(record.fullLength) : rawContent.length;
+      const storageTruncated = rawContent.length > TOOL_OUTPUT_RECORD_MAX_CHARS;
+      const storedContent = storageTruncated ? rawContent.slice(0, TOOL_OUTPUT_RECORD_MAX_CHARS) : rawContent;
+      const entry = {
+        sessionId: sid,
+        callId: cid,
+        name: String(record.name || 'tool'),
+        tool: String(record.name || 'tool'),
+        args: record.args && typeof record.args === 'object' ? structuredClone(record.args) : (record.args ?? {}),
+        ok: Boolean(record.ok),
+        content: storedContent,
+        output: storedContent,
+        preview: String(record.preview ?? storedContent.slice(0, TOOL_RESULT_PREVIEW_CHARS)),
+        truncated: Boolean(record.truncated),
+        storageTruncated,
+        fullLength,
+        durationMs: Math.max(0, Math.round(Number(record.durationMs) || 0)),
+        outputRef: String(record.outputRef || buildToolOutputRef(sid, cid)),
+        parallel: Boolean(record.parallel),
+        step: Number.isFinite(Number(record.step)) ? Number(record.step) : null,
+        createdAt: record.createdAt || new Date().toISOString(),
+      };
+      this.__toolOutputs.delete(key);
+      this.__toolOutputs.set(key, entry);
+      while (this.__toolOutputs.size > TOOL_OUTPUT_LRU_MAX) {
+        this.__toolOutputs.delete(this.__toolOutputs.keys().next().value);
+      }
+      return entry;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 按 sessionId + callId 读取内存 LRU 中的完整工具输出（严格 session 隔离）。 */
+  getToolOutput(sessionId, callId) {
+    const sid = String(sessionId || '').trim();
+    const cid = String(callId || '').trim();
+    if (!sid || !cid) return null;
+    const key = `${sid}\0${cid}`;
+    const entry = this.__toolOutputs.get(key);
+    if (!entry) return null;
+    // 刷新 LRU 热度
+    this.__toolOutputs.delete(key);
+    this.__toolOutputs.set(key, entry);
+    return {
+      ...entry,
+      args: entry.args && typeof entry.args === 'object' ? structuredClone(entry.args) : entry.args,
+    };
+  }
+
+  /** 列出指定会话最近缓存的工具输出摘要。 */
+  listToolOutputs(sessionId, limit = 50) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return [];
+    const max = Math.max(1, Math.min(TOOL_OUTPUT_LRU_MAX, Number(limit) || 50));
+    const out = [];
+    for (const entry of this.__toolOutputs.values()) {
+      if (entry.sessionId !== sid) continue;
+      out.push({
+        sessionId: entry.sessionId,
+        callId: entry.callId,
+        name: entry.name,
+        ok: entry.ok,
+        durationMs: entry.durationMs,
+        truncated: entry.truncated,
+        fullLength: entry.fullLength,
+        outputRef: entry.outputRef,
+        step: entry.step,
+        createdAt: entry.createdAt,
+      });
+    }
+    return out.slice(-max).reverse();
   }
 
   /**
@@ -559,6 +738,166 @@ export class AgentLoop {
     let steps = 0;
     let lastText = '';
     let nearLimitNotified = false;
+    const turnStartedAt = Date.now();
+    let lastLlmStartAt = turnStartedAt;
+    const turnSteps = Array.isArray(turnOpts && turnOpts.initialSteps)
+      ? turnOpts.initialSteps
+        .filter((s) => s && typeof s === 'object' && String(s.title || '').trim())
+        .slice(0, 64)
+        .map((s) => ({
+          title: String(s.title).trim().slice(0, 200),
+          status: ['pending', 'running', 'done', 'failed'].includes(String(s.status)) ? String(s.status) : 'pending',
+          toolCount: Math.max(0, Math.floor(Number(s.toolCount) || 0)),
+          durationMs: Math.max(0, Math.round(Number(s.durationMs) || 0)),
+        }))
+      : [];
+
+    const emitFocus = ({ label, phase = 'thinking', tool = null }) => {
+      emit({
+        kind: 'focus_update',
+        type: 'focus_update',
+        sessionId,
+        step: steps,
+        label: String(label || ''),
+        phase: String(phase || 'thinking'),
+        tool: tool ? String(tool) : null,
+        elapsedMs: Math.max(0, Date.now() - turnStartedAt),
+      });
+    };
+
+    const emitSteps = () => {
+      emit({
+        kind: 'steps_update',
+        type: 'steps_update',
+        sessionId,
+        step: steps,
+        steps: turnSteps.map((s) => ({
+          title: s.title,
+          status: s.status,
+          toolCount: s.toolCount,
+          durationMs: s.durationMs,
+        })),
+      });
+    };
+
+    const emitArtifactEvent = (action, artifact) => {
+      if (!artifact || typeof artifact !== 'object') return;
+      emit({
+        kind: 'artifact_event',
+        type: 'artifact_event',
+        sessionId,
+        step: steps,
+        action: String(action || 'registered'),
+        artifact,
+      });
+    };
+
+    const failOpenSteps = () => {
+      let touched = false;
+      for (const s of turnSteps) {
+        if (s.status === 'running') {
+          s.status = 'failed';
+          touched = true;
+        }
+      }
+      if (touched) emitSteps();
+    };
+
+    const finalizeToolResult = (call, r, { durationMs, parallel = false }) => {
+      const ok = Boolean(r && r.ok);
+      const content = ok ? String(r.content ?? '') : ('[失败] ' + ((r && (r.reason || r.error)) || '未知'));
+      const fullLength = content.length;
+      const truncated = fullLength > TOOL_RESULT_PREVIEW_CHARS;
+      const preview = truncated ? content.slice(0, TOOL_RESULT_PREVIEW_CHARS) : content;
+      const outputRef = buildToolOutputRef(sessionId, call.id);
+      const safeDurationMs = Math.max(0, Math.round(Number(durationMs) || 0));
+
+      this.recordToolOutput({
+        sessionId,
+        callId: call.id,
+        name: call.name,
+        args: call.args,
+        ok,
+        content,
+        preview,
+        truncated,
+        fullLength,
+        durationMs: safeDurationMs,
+        outputRef,
+        parallel,
+        step: steps,
+      });
+
+      this.store.append(sessionId, FRAME.TOOL_RESULT, {
+        callId: call.id,
+        name: call.name,
+        ok,
+        content,
+        durationMs: safeDurationMs,
+        truncated,
+        fullLength,
+        outputRef,
+      });
+
+      emit({
+        kind: 'tool_result',
+        type: 'tool_result',
+        sessionId,
+        step: steps,
+        callId: call.id,
+        name: call.name,
+        ok,
+        content: preview,
+        preview,
+        durationMs: safeDurationMs,
+        truncated,
+        fullLength,
+        outputRef,
+        ...(parallel ? { parallel: true } : {}),
+      });
+
+      // 支持规划类工具透传任务步进清单，或产物类工具实时推送 artifact_event
+      // 兼容直接返回对象（mock tools）与 ToolRegistry JSON 序列化至 content 的两种形态
+      let structuredPayload = null;
+      if (r && typeof r === 'object' && (Array.isArray(r.steps) || r.artifact || Array.isArray(r.artifacts))) {
+        structuredPayload = r;
+      } else if (ok && content.length >= 2 && content.length <= 65536 && content[0] === '{' && content[content.length - 1] === '}') {
+        try {
+          const parsed = JSON.parse(content);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (Array.isArray(parsed.steps) || parsed.artifact || Array.isArray(parsed.artifacts))) {
+            structuredPayload = parsed;
+          }
+        } catch { /* 普通非 JSON 文本，忽略 */ }
+      }
+      if (structuredPayload) {
+        if (Array.isArray(structuredPayload.steps) && structuredPayload.steps.length > 0) {
+          turnSteps.length = 0;
+          for (const st of structuredPayload.steps.slice(0, 64)) {
+            if (!st || typeof st !== 'object' || !String(st.title || '').trim()) continue;
+            turnSteps.push({
+              title: String(st.title).trim().slice(0, 200),
+              status: ['pending', 'running', 'done', 'failed'].includes(String(st.status)) ? String(st.status) : 'pending',
+              toolCount: Math.max(0, Math.floor(Number(st.toolCount) || 0)),
+              durationMs: Math.max(0, Math.round(Number(st.durationMs) || 0)),
+            });
+          }
+          if (turnSteps.length) emitSteps();
+        }
+        if (structuredPayload.artifact && typeof structuredPayload.artifact === 'object') {
+          emitArtifactEvent(structuredPayload.artifactAction || structuredPayload.action || 'registered', structuredPayload.artifact);
+        }
+        if (Array.isArray(structuredPayload.artifacts)) {
+          for (const item of structuredPayload.artifacts) {
+            if (!item || typeof item !== 'object') continue;
+            emitArtifactEvent(item.action || 'registered', item.artifact || item);
+          }
+        }
+      }
+
+      return { ok, content, durationMs: safeDurationMs };
+    };
+
+    if (turnSteps.length > 0) emitSteps();
 
     // 既视感 3.0 插件解耦接入：新会话初始化仅首轮一次性注入，以普通上下文帧落盘
     // （FRAME.SYSTEM kind='dejavu-continuity'），并入首轮对话历史，与其余上下文等同，
@@ -598,6 +937,8 @@ export class AgentLoop {
 
     const finishAborted = (stage, partialText = '') => {
       const reason = String((signal && signal.reason) || 'aborted');
+      failOpenSteps();
+      emitFocus({ phase: 'idle', tool: null, label: '回合已中止' });
       try {
         this.store.append(sessionId, FRAME.EVENT, {
           kind: 'turn-aborted',
@@ -606,7 +947,7 @@ export class AgentLoop {
           reason,
         });
       } catch { /* ignore */ }
-      emit({ kind: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
+      emit({ kind: 'aborted', type: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
       return {
         text: partialText || lastText,
         steps,
@@ -788,7 +1129,7 @@ export class AgentLoop {
                   '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
                 ].filter(Boolean).join('\n');
               }
-              emit({ type: 'echo_proactive_push', sessionId, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
+              emit({ kind: 'echo_proactive_push', type: 'echo_proactive_push', sessionId, step: steps, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
             }
           }
         } catch { /* 图脉冲异常绝不影响主对话 */ }
@@ -932,16 +1273,18 @@ export class AgentLoop {
 
       if (prepared.compacted && prepared.compacted.compacted) {
         turnAnchorUserSeq = findLatestUserSeq();
+        emitFocus({ phase: 'compacting', tool: null, label: '已自动压缩整理上下文' });
         emit({
           kind: 'context_compacted',
+          type: 'context_compacted',
           sessionId,
           step: steps,
-          savedTokens: prepared.compacted.savedTokens,
-          summarySeq: prepared.compacted.summarySeq,
-          coveredFromSeq: prepared.compacted.coveredFromSeq,
-          coveredToSeq: prepared.compacted.coveredToSeq,
-          compactedFrames: prepared.compacted.compactedFrames,
-          ptr: prepared.compacted.ptr,
+          savedTokens: Number(prepared.compacted.savedTokens) || 0,
+          summarySeq: prepared.compacted.summarySeq ?? null,
+          coveredFromSeq: prepared.compacted.coveredFromSeq ?? null,
+          coveredToSeq: prepared.compacted.coveredToSeq ?? null,
+          compactedFrames: Number(prepared.compacted.compactedFrames) || 0,
+          ptr: prepared.compacted.ptr || null,
           reason: 'watermark',
         });
       }
@@ -957,6 +1300,13 @@ export class AgentLoop {
       if (signal && signal.aborted) {
         return finishAborted('before-llm');
       }
+
+      lastLlmStartAt = Date.now();
+      emitFocus({
+        phase: 'thinking',
+        tool: null,
+        label: steps === 1 ? '正在思考与规划…' : '正在分析工具结果并规划下一步…',
+      });
 
       // ★ 器官观察点：调用前
       const obs = { step: steps, sessionId, text: '', reasoning: '', hasOutput: false };
@@ -1015,7 +1365,16 @@ export class AgentLoop {
             tailSpan: d.tailSpan || 0,
             repeatRatio: d.repeatRatio || 0,
           });
-          emit({ kind: 'huanqi-break', reason: d.reason || null, chars: d.chars || 0 });
+          emit({
+            kind: 'huanqi-break',
+            type: 'huanqi-break',
+            sessionId,
+            step: steps,
+            reason: d.reason || null,
+            chars: Number(d.chars) || 0,
+            tailSpan: Number(d.tailSpan) || 0,
+            repeatRatio: Number(d.repeatRatio) || 0,
+          });
 
           // ★ 换气双栖自愈：流式过程判据掐断时，若为原生内嵌会话则原地检查点压缩隔离污染段
           let nativeCompact = null;
@@ -1036,20 +1395,23 @@ export class AgentLoop {
                 nativeCompact = cRes;
                 emit({
                   kind: 'context_compacted',
+                  type: 'context_compacted',
                   sessionId,
                   step: steps,
-                  savedTokens: cRes.savedTokens,
-                  summarySeq: cRes.summarySeq,
-                  coveredFromSeq: cRes.coveredFromSeq,
-                  coveredToSeq: cRes.coveredToSeq,
-                  compactedFrames: cRes.compactedFrames,
-                  ptr: cRes.ptr,
+                  savedTokens: Number(cRes.savedTokens) || 0,
+                  summarySeq: cRes.summarySeq ?? null,
+                  coveredFromSeq: cRes.coveredFromSeq ?? null,
+                  coveredToSeq: cRes.coveredToSeq ?? null,
+                  compactedFrames: Number(cRes.compactedFrames) || 0,
+                  ptr: cRes.ptr || null,
                   reason: 'huanqi-break',
                 });
               }
             }
           } catch { /* 自愈压缩失败绝不掩盖原始 huanqiBreak */ }
 
+          failOpenSteps();
+          emitFocus({ phase: 'idle', tool: null, label: '已触发换气过程熔断' });
           return {
             text: obs.text || lastText,
             steps,
@@ -1059,8 +1421,10 @@ export class AgentLoop {
           };
         }
         const msg = String((e && e.message) || e);
+        failOpenSteps();
+        emitFocus({ phase: 'idle', tool: null, label: '回合执行出错' });
         this.store.append(sessionId, FRAME.ERROR, { message: msg });
-        emit({ kind: 'error', message: msg });
+        emit({ kind: 'error', type: 'error', sessionId, step: steps, message: msg });
         return { text: lastText, steps, maxSteps, error: msg };
       }
 
@@ -1175,7 +1539,17 @@ export class AgentLoop {
           escalated: declHit.escalated,
           top: declHit.top,
         });
-        emit({ kind: 'huanqi-decl-' + declHit.level, median: declHit.median, window: declHit.window });
+        emit({
+          kind: 'huanqi-decl-' + declHit.level,
+          type: 'huanqi-decl-' + declHit.level,
+          sessionId,
+          step: steps,
+          level: declHit.level,
+          median: Number(declHit.median) || 0,
+          window: Array.isArray(declHit.window) ? declHit.window : [],
+          chars: Number(declHit.chars) || 0,
+          escalated: Boolean(declHit.escalated),
+        });
 
         if (declHit.level === 'intervene' && !this.__intervening) {
           const sid = sessionId;
@@ -1200,24 +1574,28 @@ export class AgentLoop {
                   if (res && res.compacted) {
                     emit({
                       kind: 'context_compacted',
+                      type: 'context_compacted',
                       sessionId: sid,
                       step: steps,
-                      savedTokens: res.savedTokens,
-                      summarySeq: res.summarySeq,
-                      coveredFromSeq: res.coveredFromSeq,
-                      coveredToSeq: res.coveredToSeq,
-                      compactedFrames: res.compactedFrames,
-                      ptr: res.ptr,
+                      savedTokens: Number(res.savedTokens) || 0,
+                      summarySeq: res.summarySeq ?? null,
+                      coveredFromSeq: res.coveredFromSeq ?? null,
+                      coveredToSeq: res.coveredToSeq ?? null,
+                      compactedFrames: Number(res.compactedFrames) || 0,
+                      ptr: res.ptr || null,
                       reason: 'huanqi-intervene',
                     });
                   }
                   emit({
                     kind: 'huanqi-intervene-result',
-                    mode: res && res.mode,
-                    stage: res && res.stage,
-                    ok: res && res.ok,
-                    summarySeq: res && res.summarySeq,
-                    savedTokens: res && res.savedTokens,
+                    type: 'huanqi-intervene-result',
+                    sessionId: sid,
+                    step: steps,
+                    mode: (res && res.mode) || null,
+                    stage: (res && res.stage) || null,
+                    ok: Boolean(res && res.ok),
+                    summarySeq: (res && res.summarySeq) ?? null,
+                    savedTokens: Number(res && res.savedTokens) || 0,
                   });
                 } catch {}
               })
@@ -1250,24 +1628,28 @@ export class AgentLoop {
               if (cRes && cRes.compacted) {
                 emit({
                   kind: 'context_compacted',
+                  type: 'context_compacted',
                   sessionId: sid,
                   step: steps,
-                  savedTokens: cRes.savedTokens,
-                  summarySeq: cRes.summarySeq,
-                  coveredFromSeq: cRes.coveredFromSeq,
-                  coveredToSeq: cRes.coveredToSeq,
-                  compactedFrames: cRes.compactedFrames,
-                  ptr: cRes.ptr,
+                  savedTokens: Number(cRes.savedTokens) || 0,
+                  summarySeq: cRes.summarySeq ?? null,
+                  coveredFromSeq: cRes.coveredFromSeq ?? null,
+                  coveredToSeq: cRes.coveredToSeq ?? null,
+                  compactedFrames: Number(cRes.compactedFrames) || 0,
+                  ptr: cRes.ptr || null,
                   reason: 'huanqi-intervene',
                 });
               }
               emit({
                 kind: 'huanqi-intervene-result',
+                type: 'huanqi-intervene-result',
+                sessionId: sid,
+                step: steps,
                 mode: 'native',
                 stage: cRes && cRes.compacted ? 'native-compacted' : 'native-skip',
                 ok: Boolean(cRes && cRes.ok),
-                summarySeq: cRes && cRes.summarySeq,
-                savedTokens: cRes && cRes.savedTokens,
+                summarySeq: (cRes && cRes.summarySeq) ?? null,
+                savedTokens: Number(cRes && cRes.savedTokens) || 0,
               });
             } catch (e) {
               try { this.store.append(sid, FRAME.ERROR, { message: '换气原生自愈失败：' + String((e && e.message) || e).slice(0, 200) }); } catch {}
@@ -1301,30 +1683,51 @@ export class AgentLoop {
 
         const canParallel = allowParallel && toolCalls.length > 1 && toolCalls.every(isParallelReadOnlyCall);
         const batchOutcomes = [];
+        const waveStartedAt = Date.now();
+        const waveStep = {
+          title: summarizeWaveTitle(toolCalls),
+          status: 'running',
+          toolCount: toolCalls.length,
+          durationMs: 0,
+        };
+        turnSteps.push(waveStep);
+        emitSteps();
 
         if (canParallel) {
+          const primaryFocus = classifyToolFocus(toolCalls[0]);
+          emitFocus({
+            phase: primaryFocus.phase,
+            tool: toolCalls[0].name,
+            label: `正在并行执行 ${toolCalls.length} 项只读工具…`,
+          });
           // 1. 按原调用顺序全部落 TOOL_CALL 帧并推 UI 事件
           for (const call of toolCalls) {
             this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
-            emit({ kind: 'tool', callId: call.id, name: call.name, args: call.args, parallel: true });
+            emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args, parallel: true });
           }
-          // 2. Promise.all 并发执行
+          // 2. Promise.all 并发执行，每个调用独立精确计时
           const rawResults = await Promise.all(
-            toolCalls.map((call) =>
-              Promise.resolve()
+            toolCalls.map((call) => {
+              const callStartedAt = Date.now();
+              return Promise.resolve()
                 .then(() => activeTools.execute(call.name, call.args, { sessionId, signal, runtimeTailSink }))
-                .catch((err) => ({ ok: false, error: String((err && err.message) || err) }))
-            )
+                .then((res) => ({ res: res || { ok: false, error: '未知工具返回' }, durationMs: Math.max(0, Date.now() - callStartedAt) }))
+                .catch((err) => ({
+                  res: { ok: false, error: String((err && err.message) || err) },
+                  durationMs: Math.max(0, Date.now() - callStartedAt),
+                }));
+            })
           );
-          // 3. 严格按原调用顺序落 TOOL_RESULT 帧
+          // 3. 严格按原调用顺序落 TOOL_RESULT 帧 + LRU 缓存 + SSE
           for (let i = 0; i < toolCalls.length; i++) {
             const call = toolCalls[i];
-            const r = rawResults[i] || { ok: false, error: '未知工具返回' };
-            const content = r.ok ? String(r.content ?? '') : ('[失败] ' + (r.reason || r.error || '未知'));
-            this.store.append(sessionId, FRAME.TOOL_RESULT, { callId: call.id, name: call.name, content });
-            emit({ kind: 'tool_result', callId: call.id, name: call.name, ok: Boolean(r.ok), content: content.slice(0, 400), parallel: true });
-            batchOutcomes.push({ ok: Boolean(r.ok), content });
+            const item = rawResults[i] || { res: { ok: false, error: '未知工具返回' }, durationMs: 0 };
+            const outcome = finalizeToolResult(call, item.res, { durationMs: item.durationMs, parallel: true });
+            batchOutcomes.push(outcome);
           }
+          waveStep.durationMs = Math.max(0, Date.now() - waveStartedAt);
+          waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
+          emitSteps();
           if (signal && signal.aborted) {
             return finishAborted('after-tools');
           }
@@ -1333,9 +1736,12 @@ export class AgentLoop {
             if (signal && signal.aborted) {
               return finishAborted('during-tools');
             }
+            const fc = classifyToolFocus(call);
+            emitFocus({ phase: fc.phase, tool: fc.tool, label: fc.label });
             this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
-            emit({ kind: 'tool', callId: call.id, name: call.name, args: call.args });
+            emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args });
 
+            const callStartedAt = Date.now();
             let r;
             try {
               // runtimeTailSink：工具的一次性回执（如 _hmmChain）交给包尾，不写进会落盘的工具结果
@@ -1343,15 +1749,17 @@ export class AgentLoop {
             } catch (err) {
               r = { ok: false, error: String((err && err.message) || err) };
             }
-            const content = r.ok ? String(r.content ?? '') : ('[失败] ' + (r.reason || r.error || '未知'));
-            this.store.append(sessionId, FRAME.TOOL_RESULT, { callId: call.id, name: call.name, content });
-            emit({ kind: 'tool_result', callId: call.id, name: call.name, ok: Boolean(r.ok), content: content.slice(0, 400) });
-            batchOutcomes.push({ ok: Boolean(r.ok), content });
+            const callDurationMs = Math.max(0, Date.now() - callStartedAt);
+            const outcome = finalizeToolResult(call, r, { durationMs: callDurationMs, parallel: false });
+            batchOutcomes.push(outcome);
 
             if (signal && signal.aborted) {
               return finishAborted('during-tools');
             }
           }
+          waveStep.durationMs = Math.max(0, Date.now() - waveStartedAt);
+          waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
+          emitSteps();
         }
 
         // ★ 智能死循环守卫：追踪连续相同工具+参数签名且无新进展
@@ -1458,10 +1866,20 @@ export class AgentLoop {
       }
 
       // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
+      turnSteps.push({
+        title: turnSteps.length === 0 ? '分析需求并生成回复' : '汇总结果并生成回复',
+        status: 'done',
+        toolCount: 0,
+        durationMs: Math.max(0, Date.now() - lastLlmStartAt),
+      });
+      emitSteps();
+      emitFocus({ phase: 'idle', tool: null, label: '本轮已完成' });
       return { text: lastText, steps, maxSteps };
     }
 
     // 到达步数上限（结构化友好停顿 + 一键无缝续跑回执）
+    failOpenSteps();
+    emitFocus({ phase: 'idle', tool: null, label: '已达步数上限，等待续跑' });
     const limitMessage = unlimited
       ? `无限续航模式已触及单回合防失控安全上限（${steps} / ${stepCap} 步），阶段成果已保存，可一键继续续航。`
       : `当前回合已达到步数上限（${steps} / ${maxSteps} 步），阶段成果已保存，可一键继续执行。`;

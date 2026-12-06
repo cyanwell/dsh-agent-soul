@@ -54,11 +54,11 @@ pub(crate) fn phase_label_zh(phase: &str) -> &'static str {
 
 pub(crate) fn phase_accent(phase: &str) -> Color32 {
     match phase {
-        "DONE" | "CLOSED" | "DECIDED" => palette::NEON_CYAN,
-        "EXECUTING" | "DELIBERATING" | "DISCUSSING" | "FINAL_VOTING" => palette::ICE_BLUE,
-        "AWAITING_USER" | "AUDITING" | "ACCEPTANCE" | "DAG_READY" => palette::AMBER,
-        "ESCALATED" => palette::SOFT_RED,
-        _ => palette::VIOLET,
+        "DONE" | "CLOSED" | "DECIDED" => crate::theme::active_palette().semantic_ok,
+        "EXECUTING" | "DELIBERATING" | "DISCUSSING" | "FINAL_VOTING" => crate::theme::active_palette().semantic_info,
+        "AWAITING_USER" | "AUDITING" | "ACCEPTANCE" | "DAG_READY" => crate::theme::active_palette().semantic_warn,
+        "ESCALATED" => crate::theme::active_palette().semantic_err,
+        _ => crate::theme::active_palette().accent_secondary,
     }
 }
 
@@ -111,7 +111,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         IconKind::CommitteeGroup,
         "智能体委员会与 Swarm 多路并发监控台",
         "14 态动态矢量状态机 / Commit-Reveal 密封脱敏 / DAG 写域互斥锁 / 0-Token 程序取证",
-        palette::ROSE_GOLD,
+        crate::theme::active_palette().seal_red,
         elapsed,
         |ui| {
             if action_pill_button(
@@ -138,7 +138,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 } else {
                     "自动刷新: 关"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 state.committee_auto_refresh,
                 elapsed,
             )
@@ -163,13 +163,13 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
     ui.add_space(10.0);
 
     if let Some(err) = state.committee_error.as_deref() {
-        themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                 ui.label(
                     RichText::new(format!("委员会接口异常: {err}"))
-                        .size(12.0)
-                        .color(palette::SOFT_RED),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             });
         });
@@ -218,7 +218,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
             "委员会总数",
             &format!("{cm_total}"),
             &format!("运行中 {active_cm} 场"),
-            palette::ROSE_GOLD,
+            crate::theme::active_palette().seal_red,
             elapsed,
         );
         render_kpi_glass_tile(
@@ -227,7 +227,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
             "Swarm 并发板",
             &format!("{sw_total}"),
             &format!("当前 working {sw_working} 席"),
-            palette::NEON_CYAN,
+            crate::theme::active_palette().semantic_ok,
             elapsed,
         );
         render_kpi_glass_tile(
@@ -241,16 +241,16 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 "全部会话运行平稳"
             },
             if open_att > 0 {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             } else {
-                palette::AURORA_TEAL
+                crate::theme::active_palette().accent_highlight
             },
             elapsed,
         );
         themed_glass_card(&mut cols[3], Some(tp.accent_secondary), |ui| {
             ui.label(
                 RichText::new("四宿主通道在线矩阵")
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.text_muted),
             );
             ui.add_space(6.0);
@@ -274,7 +274,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                         ui,
                         lbl,
                         if online {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
                             tp.text_muted
                         },
@@ -319,7 +319,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                     ui,
                     IconKind::CommitteeGroup,
                     "委员会实例列表",
-                    palette::ROSE_GOLD,
+                    crate::theme::active_palette().seal_red,
                     elapsed,
                 );
                 ui.add_space(8.0);
@@ -332,7 +332,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                                 ui,
                                 IconKind::CommitteeGroup,
                                 "暂无委员会记录。通过 MCP 工具 committee_convene 召集一场多智能体盲审后将实时展示于此。",
-                                palette::ROSE_GOLD,
+                                crate::theme::active_palette().seal_red,
                                 elapsed,
                             );
                             return;
@@ -342,7 +342,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                                 == Some(cm.committee_id.as_str());
                             let ph_col = phase_accent(&cm.phase);
                             let card_accent = if selected {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
                                 ph_col
                             };
@@ -361,10 +361,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                                 });
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(truncate_chars(&cm.topic, 52))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(tp.text_primary),
+                                    crate::ui_kit::bold_text(truncate_chars(&cm.topic, 52), 12.5, tp.text_primary),
                                 );
                                 ui.add_space(3.0);
                                 let dag_txt = cm
@@ -377,7 +374,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                                         "{} | {} 委员 | {}",
                                         cm.deliberation_mode, cm.member_count, dag_txt
                                     ))
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                                 );
                                 ui.add_space(5.0);
@@ -446,7 +443,7 @@ pub fn render_committee_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                         ui,
                         IconKind::CommitteeGroup,
                         "选择左侧委员会实例以加载 14 态矢量状态机、任务 DAG 与 Swarm 并发花名册。",
-                        palette::ROSE_GOLD,
+                        crate::theme::active_palette().seal_red,
                         elapsed,
                     );
                     return;
@@ -513,7 +510,7 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
         let (s_b, r_b) = rects[i + 1];
         let on_path = visited.contains(s_a) && visited.contains(s_b);
         let line_col = if on_path {
-            palette::with_alpha(palette::NEON_CYAN, 175)
+            palette::with_alpha(crate::theme::active_palette().semantic_ok, 175)
         } else {
             palette::with_alpha(tp.text_muted, 65)
         };
@@ -562,7 +559,7 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
             pos2(r.center().x, r.top() + r.height() * 0.36),
             Align2::CENTER_CENTER,
             phase_label_zh(st),
-            FontId::proportional(11.5),
+            FontId::proportional(11.0),
             if is_cur || is_vis {
                 tp.text_primary
             } else {
@@ -573,19 +570,19 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
             pos2(r.center().x, r.top() + r.height() * 0.72),
             Align2::CENTER_CENTER,
             truncate_chars(st, 10),
-            FontId::monospace(8.5),
+            FontId::monospace(11.0),
             if is_cur { st_col } else { tp.text_muted },
         );
 
         if let Some(&cnt) = sess_counts.get(st) {
             if cnt > 0 {
                 let badge_c = pos2(r.right() - 8.0, r.top() + 8.0);
-                p.circle_filled(badge_c, 7.5, palette::AMBER);
+                p.circle_filled(badge_c, 7.5, crate::theme::active_palette().semantic_warn);
                 p.text(
                     badge_c,
                     Align2::CENTER_CENTER,
                     format!("{cnt}"),
-                    FontId::monospace(9.0),
+                    FontId::monospace(11.0),
                     Color32::from_rgb(0x10, 0x14, 0x20),
                 );
             }
@@ -621,9 +618,9 @@ fn render_committee_state_machine_view(
                                 "已开票可溯源"
                             },
                             if graph.committee.sealed {
-                                palette::AMBER
+                                crate::theme::active_palette().semantic_warn
                             } else {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             },
                         );
                         render_chip_badge(ui, &graph.committee.deliberation_mode, tp.accent_primary);
@@ -633,16 +630,13 @@ fn render_committee_state_machine_view(
                 paint_state_machine_canvas(ui, graph, elapsed);
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(&graph.committee.topic)
-                        .size(13.5)
-                        .strong()
-                        .color(tp.text_primary),
+                    crate::ui_kit::bold_text(&graph.committee.topic, 14.0, tp.text_primary),
                 );
                 if !graph.committee.question.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(truncate_chars(&graph.committee.question, 220))
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_secondary),
                     );
                 }
@@ -685,12 +679,12 @@ fn render_committee_state_machine_view(
                     }
                 });
 
-                themed_glass_card(&mut cols[1], Some(palette::AURORA_TEAL), |ui| {
+                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().accent_highlight), |ui| {
                     render_section_title(
                         ui,
                         IconKind::Sparkles,
                         "有限讨论与 Claim 注册表",
-                        palette::AURORA_TEAL,
+                        crate::theme::active_palette().accent_highlight,
                         elapsed,
                     );
                     ui.add_space(6.0);
@@ -699,18 +693,18 @@ fn render_committee_state_machine_view(
                             render_chip_badge(
                                 ui,
                                 &format!("轮次 {}/{}", disc.active_round, disc.max_rounds),
-                                palette::ICE_BLUE,
+                                crate::theme::active_palette().semantic_info,
                             );
                             render_chip_badge(
                                 ui,
                                 &format!("Claims {}", disc.claims.len()),
-                                palette::AURORA_TEAL,
+                                crate::theme::active_palette().accent_highlight,
                             );
                             if !disc.warnings.is_empty() {
                                 render_chip_badge(
                                     ui,
                                     &format!("告警 {}", disc.warnings.len()),
-                                    palette::AMBER,
+                                    crate::theme::active_palette().semantic_warn,
                                 );
                             }
                         });
@@ -733,14 +727,14 @@ fn render_committee_state_machine_view(
                                     status,
                                     truncate_chars(text, 78)
                                 ))
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_primary),
                             );
                         }
                     } else {
                         ui.label(
                             RichText::new("本次审议未进入有限讨论阶段（或纯盲审直达定案）")
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_muted),
                         );
                     }
@@ -760,22 +754,22 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                     ui,
                     IconKind::Layers,
                     "当前委员会尚未提交任务 DAG（待方案批准并调用 committee_plan_dag 后展示节点拓扑与写域锁）。",
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     elapsed,
                 );
                 return;
             };
 
-            themed_glass_card(ui, Some(palette::ICE_BLUE), |ui| {
+            themed_glass_card(ui, Some(crate::theme::active_palette().semantic_info), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     render_section_title(
                         ui,
                         IconKind::Layers,
                         &format!("任务 DAG 拓扑 ({})", dag.dag_id),
-                        palette::ICE_BLUE,
+                        crate::theme::active_palette().semantic_info,
                         elapsed,
                     );
-                    render_chip_badge(ui, &format!("总节点 {}", dag.nodes.len()), palette::NEON_CYAN);
+                    render_chip_badge(ui, &format!("总节点 {}", dag.nodes.len()), crate::theme::active_palette().semantic_ok);
                     render_chip_badge(
                         ui,
                         &format!("波次 {}", dag.waves.len()),
@@ -787,7 +781,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                         if dag.active_locks.is_empty() {
                             tp.text_muted
                         } else {
-                            palette::AMBER
+                            crate::theme::active_palette().semantic_warn
                         },
                     );
                 });
@@ -795,18 +789,18 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
 
             if !dag.active_locks.is_empty() || !dag.waiting_lock.is_empty() {
                 ui.add_space(8.0);
-                themed_glass_card(ui, Some(palette::AMBER), |ui| {
+                themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
                     render_section_title(
                         ui,
                         IconKind::Lock,
                         "活跃 writeScope 写域互斥锁",
-                        palette::AMBER,
+                        crate::theme::active_palette().semantic_warn,
                         elapsed,
                     );
                     ui.add_space(4.0);
                     for lk in &dag.active_locks {
                         ui.horizontal_wrapped(|ui| {
-                            render_chip_badge(ui, &lk.node_id, palette::AMBER);
+                            render_chip_badge(ui, &lk.node_id, crate::theme::active_palette().semantic_warn);
                             if let Some(owner) = lk.owner_member.as_deref() {
                                 render_chip_badge(ui, owner, tp.accent_primary);
                             }
@@ -825,7 +819,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                     }
                     for wl in &dag.waiting_lock {
                         ui.horizontal_wrapped(|ui| {
-                            render_chip_badge(ui, &format!("等锁 {}", wl.node_id), palette::SOFT_RED);
+                            render_chip_badge(ui, &format!("等锁 {}", wl.node_id), crate::theme::active_palette().semantic_err);
                             let blockers = if wl.blocked_by.is_empty() {
                                 "-".to_string()
                             } else {
@@ -845,10 +839,10 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
 
             for node in &dag.nodes {
                 let st_col = match node.status.as_str() {
-                    "verified" => palette::NEON_CYAN,
-                    "running" | "submitted" => palette::ICE_BLUE,
-                    "waiting_lock" | "ready" => palette::AMBER,
-                    "escalated" | "failed" => palette::SOFT_RED,
+                    "verified" => crate::theme::active_palette().semantic_ok,
+                    "running" | "submitted" => crate::theme::active_palette().semantic_info,
+                    "waiting_lock" | "ready" => crate::theme::active_palette().semantic_warn,
+                    "escalated" | "failed" => crate::theme::active_palette().semantic_err,
                     _ => tp.text_muted,
                 };
                 themed_glass_card(ui, Some(st_col), |ui| {
@@ -861,10 +855,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                             elapsed,
                         );
                         ui.label(
-                            RichText::new(format!("[{}] {}", node.id, node.title))
-                                .size(13.0)
-                                .strong()
-                                .color(tp.text_primary),
+                            crate::ui_kit::bold_text(format!("[{}] {}", node.id, node.title), 12.5, tp.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             render_chip_badge(
@@ -889,16 +880,16 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                             ui,
                             &format!("尝试 {} / 返工 {}", node.attempts, node.rework_count),
                             if node.rework_count > 0 {
-                                palette::AMBER
+                                crate::theme::active_palette().semantic_warn
                             } else {
                                 tp.text_muted
                             },
                         );
                         if node.read_only {
-                            render_chip_badge(ui, "只读节点", palette::AURORA_TEAL);
+                            render_chip_badge(ui, "只读节点", crate::theme::active_palette().accent_highlight);
                         } else {
                             for ws in node.write_scope.iter().take(3) {
-                                render_chip_badge(ui, ws, palette::ICE_BLUE);
+                                render_chip_badge(ui, ws, crate::theme::active_palette().semantic_info);
                             }
                         }
                     });
@@ -912,7 +903,7 @@ fn render_committee_dag_view(ui: &mut Ui, graph: &CommitteeGraphResponse, elapse
                                     .unwrap_or(&rep.summary),
                                 150,
                             ))
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_secondary),
                         );
                     }
@@ -934,20 +925,20 @@ fn render_committee_swarm_audit_view(
         .show(ui, |ui| {
             // 1. 0-Token 程序取证门与看门狗告警
             ui.columns(2, |cols| {
-                themed_glass_card(&mut cols[0], Some(palette::NEON_CYAN), |ui| {
+                themed_glass_card(&mut cols[0], Some(crate::theme::active_palette().semantic_ok), |ui| {
                     render_section_title(
                         ui,
                         IconKind::DualCoreShield,
                         "0-Token 程序取证门",
-                        palette::NEON_CYAN,
+                        crate::theme::active_palette().semantic_ok,
                         elapsed,
                     );
                     ui.add_space(6.0);
                     if let Some(f) = &graph.forensic {
                         let f_col = if f.passed {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
-                            palette::SOFT_RED
+                            crate::theme::active_palette().semantic_err
                         };
                         ui.horizontal_wrapped(|ui| {
                             status_beacon(
@@ -966,18 +957,18 @@ fn render_committee_swarm_audit_view(
                                 ui,
                                 &format!("越界 {}", f.scope_violations.len()),
                                 if f.scope_violations.is_empty() {
-                                    palette::NEON_CYAN
+                                    crate::theme::active_palette().semantic_ok
                                 } else {
-                                    palette::SOFT_RED
+                                    crate::theme::active_palette().semantic_err
                                 },
                             );
                             render_chip_badge(
                                 ui,
                                 &format!("作弊信号 {}", f.cheat_signals.len()),
                                 if f.cheat_signals.is_empty() {
-                                    palette::NEON_CYAN
+                                    crate::theme::active_palette().semantic_ok
                                 } else {
-                                    palette::SOFT_RED
+                                    crate::theme::active_palette().semantic_err
                                 },
                             );
                         });
@@ -992,37 +983,37 @@ fn render_committee_swarm_audit_view(
                                     truncate_chars(&cmd.command, 66)
                                 ))
                                 .monospace()
-                                .size(10.5)
+                                .size(11.0)
                                 .color(if cmd.ok {
-                                    palette::NEON_CYAN
+                                    crate::theme::active_palette().semantic_ok
                                 } else {
-                                    palette::SOFT_RED
+                                    crate::theme::active_palette().semantic_err
                                 }),
                             );
                         }
                     } else {
                         ui.label(
                             RichText::new("尚未执行程序取证门（DAG 节点全部核验通过后自动触发）")
-                                .size(11.5)
+                                .size(11.0)
                                 .color(tp.text_muted),
                         );
                     }
                 });
 
-                themed_glass_card(&mut cols[1], Some(palette::AMBER), |ui| {
+                themed_glass_card(&mut cols[1], Some(crate::theme::active_palette().semantic_warn), |ui| {
                     render_section_title(
                         ui,
                         IconKind::Warn,
                         &format!("看门狗行为监督告警 ({})", graph.attentions.len()),
-                        palette::AMBER,
+                        crate::theme::active_palette().semantic_warn,
                         elapsed,
                     );
                     ui.add_space(6.0);
                     if graph.attentions.is_empty() {
                         ui.label(
                             RichText::new("零未处理告警：推理循环与工具空转看门狗均正常。")
-                                .size(11.5)
-                                .color(palette::NEON_CYAN),
+                                .size(11.0)
+                                .color(crate::theme::active_palette().semantic_ok),
                         );
                     } else {
                         for a in graph.attentions.iter().take(8) {
@@ -1030,7 +1021,7 @@ fn render_committee_swarm_audit_view(
                                 render_chip_badge(
                                     ui,
                                     &a.kind,
-                                    if a.acked { tp.text_muted } else { palette::AMBER },
+                                    if a.acked { tp.text_muted } else { crate::theme::active_palette().semantic_warn },
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -1038,7 +1029,7 @@ fn render_committee_swarm_audit_view(
                                         a.member.as_deref().unwrap_or("-"),
                                         truncate_chars(&a.summary, 68)
                                     ))
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(tp.text_primary),
                                 );
                             });
@@ -1061,10 +1052,10 @@ fn render_committee_swarm_audit_view(
                 ui.add_space(6.0);
                 for s in &graph.sessions {
                     let st_col = match s.status.as_str() {
-                        "working" => palette::NEON_CYAN,
-                        "waiting" => palette::ICE_BLUE,
-                        "queued" => palette::AMBER,
-                        "killed" | "failed" => palette::SOFT_RED,
+                        "working" => crate::theme::active_palette().semantic_ok,
+                        "waiting" => crate::theme::active_palette().semantic_info,
+                        "queued" => crate::theme::active_palette().semantic_warn,
+                        "killed" | "failed" => crate::theme::active_palette().semantic_err,
                         _ => tp.text_muted,
                     };
                     let display_name = s
@@ -1081,17 +1072,14 @@ fn render_committee_swarm_audit_view(
                         render_chip_badge(ui, &format!("T{}", s.tier), tp.accent_primary);
                         status_beacon(ui, &s.status, st_col, s.status == "working", elapsed);
                         ui.label(
-                            RichText::new(display_name)
-                                .size(12.0)
-                                .strong()
-                                .color(tp.text_primary),
+                            crate::ui_kit::bold_text(display_name, 12.5, tp.text_primary),
                         );
                         render_chip_badge(ui, &s.role, tp.text_muted);
                         if let Some(h) = s.host.as_deref() {
-                            render_chip_badge(ui, h, palette::AURORA_TEAL);
+                            render_chip_badge(ui, h, crate::theme::active_palette().accent_highlight);
                         }
                         if let Some(m) = s.model.as_deref() {
-                            render_chip_badge(ui, &truncate_chars(m, 24), palette::ICE_BLUE);
+                            render_chip_badge(ui, &truncate_chars(m, 24), crate::theme::active_palette().semantic_info);
                         }
                         ui.label(
                             RichText::new(format!("预算 {budget}"))
@@ -1118,7 +1106,7 @@ fn render_committee_swarm_audit_view(
                 if graph.board.is_empty() {
                     ui.label(
                         RichText::new("公共板暂无可见消息（未封轮阶段自动脱敏隐藏）")
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_muted),
                     );
                 } else {
@@ -1127,14 +1115,11 @@ fn render_committee_swarm_audit_view(
                             render_chip_badge(ui, &format!("#{}", b.seq), tp.text_muted);
                             render_chip_badge(ui, &b.channel, tp.accent_secondary);
                             ui.label(
-                                RichText::new(b.agent.as_deref().unwrap_or("system"))
-                                    .strong()
-                                    .size(11.5)
-                                    .color(palette::ICE_BLUE),
+                                crate::ui_kit::bold_text(b.agent.as_deref().unwrap_or("system"), 11.0, crate::theme::active_palette().semantic_info),
                             );
                             ui.label(
                                 RichText::new(truncate_chars(&b.text.replace('\n', " "), 92))
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(tp.text_secondary),
                             );
                         });

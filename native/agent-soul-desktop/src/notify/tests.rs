@@ -1443,6 +1443,7 @@ fn rich_state() -> NotifySettingsState {
 #[test]
 fn settings_tab_renders_headless_in_every_branch_without_service() {
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let mut st = NotifySettingsState::default();
     let out = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1514,6 +1515,7 @@ fn toasts_render_headless_without_intercepting_input() {
     svc.push_toast_for_test(None, "测试提示音", "");
 
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let out = ctx.run(egui::RawInput::default(), |ctx| {
         render_toasts_with(ctx, Some(&svc));
     });
@@ -1954,6 +1956,7 @@ fn toasts_stay_clear_of_right_side_panel_and_bottom_bar() {
     svc.push_toast_for_test(Some(NotifyKind::Done), "任务完成", "这一轮做完了");
     svc.push_toast_for_test(Some(NotifyKind::Attention), "需要你来处理", "智能体在等你回答");
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
         ..Default::default()
@@ -2069,6 +2072,7 @@ fn patch_never_sends_r2_fields_the_kernel_did_not_report() {
 #[test]
 fn settings_tab_shows_r2_controls_only_when_kernel_reports_them() {
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let old_cfg = NotifyConfig::default();
     let new_cfg = NotifyConfig::from_value(&json!({ "events": {
         "attention": { "minTurnSec": 8 }, "done": { "includeFederation": true }
@@ -2338,6 +2342,7 @@ fn queued_event_sound_is_dropped_once_its_30s_window_passes() {
 
 fn toast_rect_after_frames(screen: egui::Vec2, layout: impl Fn(&egui::Context), svc: &NotifyService) -> egui::Rect {
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
         ..Default::default()
@@ -2409,6 +2414,7 @@ fn toasts_yield_when_pointer_rests_on_an_overlapping_overlay() {
     let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
     svc.push_toast_for_test(Some(NotifyKind::Done), "任务完成", "这一轮做完了");
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let peek = egui::Id::new("t_overview_peek");
     let frame = |events: Vec<egui::Event>| {
         let input = egui::RawInput {

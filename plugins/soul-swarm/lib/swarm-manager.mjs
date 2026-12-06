@@ -41,6 +41,8 @@ export class SwarmManager {
     this.swarmsDir = path.join(this.dataDir, 'swarms');
     this.indexPath = path.join(this.dataDir, 'swarms-index.json');
     this.controlHub = controlHub;
+    this.harnessRuntime = harnessRuntime;
+    this.store = store;
     this.emitEvent = emitEvent;
     this.log = log;
     this.monitorIntervalMs = Math.max(0, Number(monitorIntervalMs) || 0);
@@ -62,6 +64,8 @@ export class SwarmManager {
     this._attentionListeners = new Set();
     /** @type {Set<Function>} */
     this._supervisionListeners = new Set();
+    /** @type {Set<Function>} */
+    this._statusListeners = new Set();
     /** @type {Map<string, Function>} `${swarmId}\0${memberName}` -> (member, newSessionId) => toolSpecs */
     this._toolFactories = new Map();
     this._indexWriteTail = Promise.resolve();
@@ -92,6 +96,20 @@ export class SwarmManager {
     return () => this._supervisionListeners.delete(fn);
   }
 
+  onStatusChange(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._statusListeners.add(fn);
+    return () => this._statusListeners.delete(fn);
+  }
+
+  _notifyStatus(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    const payload = { at: new Date(this.clock()).toISOString(), ...ev };
+    for (const fn of this._statusListeners) {
+      try { fn(payload); } catch {}
+    }
+  }
+
   adapterCapabilities() {
     const out = {};
     for (const [k, ad] of Object.entries(this.adapters)) {
@@ -104,6 +122,8 @@ export class SwarmManager {
   }
 
   async init() {
+    if (this._initialized) return this;
+    this._initialized = true;
     await mkdir(this.swarmsDir, { recursive: true });
     try {
       const raw = await readFile(this.indexPath, 'utf8');
@@ -250,6 +270,14 @@ export class SwarmManager {
       onMemberWaiting: async (member) => {
         const sw = this.getSwarm(meta.id);
         if (!sw || !member || member.killed) return;
+        this._notifyStatus({
+          type: 'worker_status',
+          swarmId: meta.id,
+          workerName: member.name,
+          status: 'waiting',
+          reason: 'monitor_waiting',
+          worker: this._buildWorkerView(sw, member, { includeLogs: false }),
+        });
         await this._drainQueue(sw);
         await this._wakeIfUnreadMention(sw, member.name);
       },
@@ -310,11 +338,111 @@ export class SwarmManager {
     if (typeof this.emitEvent === 'function') {
       try { this.emitEvent('swarm:created', { swarmId, title: swarmMeta.title, limits: swarmMeta.limits }); } catch {}
     }
+    this._notifyStatus({ type: 'swarm_status', swarmId, status: swarmMeta.status, title: swarmMeta.title, reason: 'created' });
     return { ok: true, swarmId, meta: swarmMeta };
   }
 
   getSwarm(swarmId) {
     return this.swarms.get(String(swarmId || '').trim()) || null;
+  }
+
+  _buildWorkerLogs(sw, member, logLimit = 20) {
+    const lim = Math.max(1, Math.min(100, Number(logLimit) || 20));
+    const logs = [];
+    const name = member.name;
+
+    // 1. 公共板中该 Worker 发出或提及它的消息
+    for (const e of sw.board.entries) {
+      if (e.agent === name || (Array.isArray(e.mentions) && e.mentions.includes(name))) {
+        logs.push({
+          at: e.time,
+          source: 'board',
+          kind: e.kind || 'post',
+          seq: e.seq,
+          channel: e.channel,
+          agent: e.agent,
+          text: String(e.text || '').slice(0, 400),
+        });
+      }
+    }
+
+    // 2. 该 Worker 关联的监督告警
+    for (const att of sw.monitor.attentions) {
+      if (att.agent !== name) continue;
+      logs.push({
+        at: att.lastSeenAt || att.createdAt,
+        source: 'monitor',
+        kind: 'attention:' + att.kind,
+        severity: att.severity,
+        text: String(att.summary || '').slice(0, 300),
+      });
+    }
+
+    // 3. 若为原生 soul 宿主且挂载了 store，补充最近会话帧只读摘要
+    //    ★ H3 安全红线：委员会关联 Swarm 与审议/审计角色严禁 tailFrames，100% 阻断任务包中的 actorToken 与未封轮票面明文外泄！
+    const isCommitteeSwarm = Boolean(sw && sw.meta && sw.meta.extra && sw.meta.extra.committeeId);
+    const isCommitteeReviewRole = ['review-member', 'acceptance-member', 'auditor'].includes(String(member.role || ''));
+    if (!isCommitteeSwarm && !isCommitteeReviewRole && member.host === 'soul' && member.sessionId && this.store && typeof this.store.tailFrames === 'function') {
+      try {
+        const tf = this.store.tailFrames(member.sessionId, 15);
+        const frames = (tf && Array.isArray(tf.frames)) ? tf.frames : [];
+        for (const f of frames) {
+          if (!f || f.type === 'session') continue;
+          const rawTxt = f.text || f.content || f.message || (f.name ? `tool:${f.name}` : '');
+          if (!rawTxt) continue;
+          logs.push({
+            at: f.t ? new Date(f.t).toISOString() : member.lastActivityAt,
+            source: 'session',
+            kind: String(f.type || 'frame'),
+            seq: Number.isFinite(Number(f.seq)) ? Number(f.seq) : null,
+            text: String(rawTxt).slice(0, 300),
+          });
+        }
+      } catch { /* 会话未落盘时跳过 */ }
+    }
+
+    logs.sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
+    return logs.slice(-lim);
+  }
+
+  _buildWorkerView(sw, member, { includeLogs = false, logLimit = 20 } = {}) {
+    const startMs = Date.parse(member.createdAt || '') || this.clock();
+    const endMs = member.killed && member.killedAt ? (Date.parse(member.killedAt) || this.clock()) : this.clock();
+    const elapsedMs = Math.max(0, endMs - startMs);
+    const recentPosts = sw.board.recentByAgent(member.name, 1);
+    const lastPost = recentPosts.length ? recentPosts[recentPosts.length - 1] : null;
+    const lastOutputSummary = lastPost
+      ? String(lastPost.text || '').slice(0, 240)
+      : (member.meta?.supervision?.state?.lastVerdict?.primarySummary
+        ? String(member.meta.supervision.state.lastVerdict.primarySummary).slice(0, 240)
+        : (member.lastError ? String(member.lastError).slice(0, 240) : null));
+
+    const view = {
+      name: member.name,
+      role: member.role,
+      tier: member.tier,
+      parent: member.parent,
+      host: member.host,
+      provider: member.provider,
+      model: member.model,
+      preset: member.preset,
+      sessionId: member.sessionId,
+      status: member.status,
+      killed: Boolean(member.killed),
+      killedAt: member.killedAt || null,
+      createdAt: member.createdAt,
+      lastActivityAt: member.lastActivityAt,
+      elapsedMs,
+      lastReadSeq: member.lastReadSeq || 0,
+      budget: member.budget ? { ...member.budget } : null,
+      lastError: member.lastError || null,
+      lastOutputSummary,
+      lastOutputAt: lastPost ? lastPost.time : null,
+    };
+    if (includeLogs) {
+      view.recentLogs = this._buildWorkerLogs(sw, member, logLimit);
+    }
+    return view;
   }
 
   listSwarms() {
@@ -330,6 +458,59 @@ export class SwarmManager {
       boardSeq: s.board.seq,
       openAttentions: s.monitor.list({ includeAcked: false }).length,
     }));
+  }
+
+  listSwarmsDetailed() {
+    const now = this.clock();
+    return [...this.swarms.values()].map((s) => {
+      const allMembers = s.roster.list({ includeKilled: true });
+      const activeMembers = allMembers.filter((m) => !m.killed);
+      const createdMs = Date.parse(s.meta.createdAt || '') || now;
+      const endMs = s.meta.status === 'terminated' && s.meta.terminatedAt
+        ? (Date.parse(s.meta.terminatedAt) || now)
+        : now;
+      const workers = allMembers.map((m) => this._buildWorkerView(s, m, { includeLogs: false }));
+      return {
+        id: s.id,
+        title: s.meta.title,
+        owner: s.meta.owner || null,
+        status: s.meta.status,
+        createdAt: s.meta.createdAt,
+        updatedAt: s.meta.updatedAt || s.meta.createdAt,
+        terminatedAt: s.meta.terminatedAt || null,
+        elapsedMs: Math.max(0, endMs - createdMs),
+        limits: s.meta.limits,
+        membersCount: activeMembers.length,
+        totalMembersCount: allMembers.length,
+        workingCount: s.roster.workingCount(),
+        waitingCount: activeMembers.filter((m) => m.status === 'waiting').length,
+        stoppedCount: activeMembers.filter((m) => m.status === 'stopped').length,
+        killedCount: allMembers.length - activeMembers.length,
+        queuedCount: s.spawnQueue.length,
+        boardSeq: s.board.seq,
+        openAttentions: s.monitor.list({ includeAcked: false }).length,
+        workers,
+      };
+    });
+  }
+
+  getSwarmDetail(swarmId, { includeKilled = true, includeAcked = false, recentBoard = 50, logLimit = 20 } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const base = this.getStatus(swarmId, { includeKilled, includeAcked, recentBoard });
+    const now = this.clock();
+    const createdMs = Date.parse(sw.meta.createdAt || '') || now;
+    const endMs = sw.meta.status === 'terminated' && sw.meta.terminatedAt
+      ? (Date.parse(sw.meta.terminatedAt) || now)
+      : now;
+    const members = sw.roster.list({ includeKilled });
+    const workers = members.map((m) => this._buildWorkerView(sw, m, { includeLogs: true, logLimit }));
+    return {
+      ...base,
+      elapsedMs: Math.max(0, endMs - createdMs),
+      board: base.recentBoard,
+      workers,
+    };
   }
 
   async setTitle(swarmId, title) {
@@ -479,6 +660,14 @@ export class SwarmManager {
     }
 
     if (host === 'external') {
+      this._notifyStatus({
+        type: 'worker_status',
+        swarmId: sw.id,
+        workerName: member.name,
+        status: member.status,
+        reason: 'added_external',
+        worker: this._buildWorkerView(sw, member, { includeLogs: false }),
+      });
       return { ok: true, swarmId: sw.id, member };
     }
 
@@ -536,6 +725,14 @@ export class SwarmManager {
         });
       } catch {}
     }
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: normName,
+      status: updated.status,
+      reason: 'added',
+      worker: this._buildWorkerView(sw, updated, { includeLogs: false }),
+    });
 
     return { ok: true, swarmId: sw.id, member: updated, spawn: spawnRes };
   }
@@ -668,6 +865,15 @@ export class SwarmManager {
       patch.meta = { ...(m.meta && typeof m.meta === 'object' ? m.meta : {}), ...metaPatch };
     }
     await sw.roster.update(m.name, patch);
+    const updatedMember = sw.roster.get(m.name);
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: m.name,
+      status: 'working',
+      reason: 'woken',
+      worker: updatedMember ? this._buildWorkerView(sw, updatedMember, { includeLogs: false }) : null,
+    });
     return { ok: true, delivered: true, latestSeq: unread.latestSeq, metaPatched: Boolean(patch.meta) };
   }
 
@@ -680,8 +886,17 @@ export class SwarmManager {
       status: 'waiting',
       budget: { usedTokens: (m.budget?.usedTokens || 0) + Math.max(0, Number(usedTokensDelta) || 0) },
     });
+    const updatedMember = sw.roster.get(m.name);
+    this._notifyStatus({
+      type: 'worker_status',
+      swarmId: sw.id,
+      workerName: m.name,
+      status: 'waiting',
+      reason: 'marked_waiting',
+      worker: updatedMember ? this._buildWorkerView(sw, updatedMember, { includeLogs: false }) : null,
+    });
     await this._drainQueue(sw);
-    return { ok: true, member: sw.roster.get(m.name) };
+    return { ok: true, member: updatedMember };
   }
 
   async _drainQueue(sw) {
@@ -736,16 +951,170 @@ export class SwarmManager {
     if (!adapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知宿主: ' + m.host };
     const r = await adapter.steer({ sessionId: m.sessionId, text: String(text || '') });
     if (r.ok) {
-      await sw.board.post({
+      const postRes = await this.post(sw.id, {
         agent: m.parent || 'coordinator',
         channel: 'general',
         mentions: [m.name],
         kind: 'directive',
         text: `[steer @${m.name}] ${String(text || '').slice(0, 600)}`,
         meta: { event: 'steer' },
+        autoWake: false,
+      });
+      this._notifyStatus({
+        type: 'steer',
+        swarmId: sw.id,
+        mode: 'single',
+        targets: [m.name],
+        entry: postRes && postRes.entry ? postRes.entry : null,
       });
     }
     return r;
+  }
+
+  /**
+   * Mission Control 统一纠偏入口：向指定 Worker 或全体活跃成员写入消息板并实时 steer / 唤醒。
+   */
+  async steerControl(swarmId, {
+    target = null,
+    broadcast = false,
+    text = '',
+    channel = 'general',
+    sender = 'mission-control',
+    wake = true,
+  } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+    const body = String(text ?? '').trim().slice(0, 4000);
+    if (!body) return { ok: false, code: 'EMPTY_TEXT', message: '纠偏指令 text 不能为空' };
+
+    const rawTarget = target ? String(target).trim() : '';
+    const isBroadcast = Boolean(broadcast) || !rawTarget || rawTarget === 'all' || rawTarget === '*';
+    const ch = String(channel || 'general').trim().slice(0, 80) || 'general';
+    const author = String(sender || 'mission-control').trim().slice(0, 64) || 'mission-control';
+
+    let targetMembers = [];
+    if (isBroadcast) {
+      targetMembers = sw.roster.list({ includeKilled: false });
+    } else {
+      const m = sw.roster.get(rawTarget);
+      if (!m) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到成员: ' + rawTarget };
+      if (m.killed) return { ok: false, code: 'MEMBER_KILLED', message: '成员已终止: ' + rawTarget };
+      targetMembers = [m];
+    }
+
+    const targetNames = targetMembers.map((m) => m.name);
+    const prefix = isBroadcast ? '[broadcast]' : `[steer @${targetNames[0]}]`;
+    const postRes = await this.post(sw.id, {
+      agent: author,
+      channel: ch,
+      mentions: targetNames,
+      kind: 'directive',
+      text: `${prefix} ${body}`,
+      meta: {
+        event: isBroadcast ? 'mission_control_broadcast' : 'mission_control_steer',
+        targets: targetNames,
+      },
+      autoWake: false,
+    });
+    const entry = postRes && postRes.entry ? postRes.entry : null;
+
+    const results = [];
+    for (const m of targetMembers) {
+      if (m.host === 'external') {
+        results.push({
+          name: m.name,
+          host: m.host,
+          action: 'board_posted',
+          ok: true,
+          delivered: false,
+          mode: 'poll',
+        });
+        continue;
+      }
+      const adapter = this.adapters[m.host];
+      if (!adapter) {
+        results.push({ name: m.name, host: m.host, action: 'none', ok: false, delivered: false, code: 'UNKNOWN_HOST' });
+        continue;
+      }
+
+      if (m.status === 'working' || m.status === 'spawning') {
+        let steerRes = null;
+        try {
+          steerRes = await adapter.steer({ sessionId: m.sessionId, text: body });
+        } catch (e) {
+          steerRes = { ok: false, code: 'STEER_ERROR', message: String((e && e.message) || e) };
+        }
+        if (steerRes && steerRes.ok) {
+          results.push({
+            name: m.name,
+            host: m.host,
+            action: 'steered',
+            ok: true,
+            delivered: steerRes.delivered !== false,
+          });
+          continue;
+        }
+        if (wake && adapter.capabilities?.followup) {
+          const w = await this.wakeMember(sw.id, m.name, { triggerEntry: entry, extraText: body });
+          results.push({
+            name: m.name,
+            host: m.host,
+            action: w.ok ? 'woken_fallback' : 'steer_failed',
+            ok: Boolean(w.ok),
+            delivered: Boolean(w.delivered),
+            code: w.code || (steerRes && steerRes.code) || null,
+            message: w.message || (steerRes && steerRes.message) || null,
+          });
+          continue;
+        }
+        results.push({
+          name: m.name,
+          host: m.host,
+          action: 'steer_failed',
+          ok: false,
+          delivered: false,
+          code: (steerRes && steerRes.code) || 'STEER_FAILED',
+          message: (steerRes && steerRes.message) || null,
+        });
+      } else if (wake) {
+        const w = await this.wakeMember(sw.id, m.name, { triggerEntry: entry, extraText: body });
+        results.push({
+          name: m.name,
+          host: m.host,
+          action: w.ok ? 'woken' : 'wake_failed',
+          ok: Boolean(w.ok),
+          delivered: Boolean(w.delivered),
+          code: w.code || null,
+          message: w.message || null,
+        });
+      } else {
+        results.push({
+          name: m.name,
+          host: m.host,
+          action: 'board_posted',
+          ok: true,
+          delivered: false,
+        });
+      }
+    }
+
+    this._notifyStatus({
+      type: 'steer',
+      swarmId: sw.id,
+      mode: isBroadcast ? 'broadcast' : 'single',
+      targets: targetNames,
+      entry,
+      results,
+    });
+
+    return {
+      ok: true,
+      swarmId: sw.id,
+      mode: isBroadcast ? 'broadcast' : 'single',
+      targets: targetNames,
+      entry,
+      results,
+    };
   }
 
   /**
@@ -821,7 +1190,7 @@ export class SwarmManager {
     return { ok: true, swarmId: sw.id, member: updated };
   }
 
-  async killMember(swarmId, memberName, { reason = 'killed by coordinator', archive = false, cascade = true } = {}) {
+  async killMember(swarmId, memberName, { reason = 'killed by coordinator', archive = false, cascade = true, actor = 'coordinator', _skipAudit = false } = {}) {
     const sw = this.getSwarm(swarmId);
     if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
     const m = sw.roster.get(memberName);
@@ -832,7 +1201,7 @@ export class SwarmManager {
     if (cascade) {
       const children = sw.roster.childrenOf(m.name);
       for (const child of children) {
-        const cr = await this.killMember(sw.id, child.name, { reason: `cascade from ${m.name}: ${reason}`, archive, cascade: true });
+        const cr = await this.killMember(sw.id, child.name, { reason: `cascade from ${m.name}: ${reason}`, archive, cascade: true, actor, _skipAudit: true });
         if (cr.ok && Array.isArray(cr.killed)) killedNames.push(...cr.killed);
       }
     }
@@ -846,8 +1215,113 @@ export class SwarmManager {
       killedNames.push(m.name);
     }
 
+    let auditEntry = null;
+    if (!_skipAudit) {
+      try {
+        const postRes = await this.post(sw.id, {
+          agent: String(actor || 'coordinator'),
+          channel: 'general',
+          kind: 'system',
+          text: `[审计] 终止成员 @${m.name}${killedNames.length > 1 ? `（级联回收 ${killedNames.join(', ')}）` : ''} · 原因：${String(reason || 'killed').slice(0, 200)}`,
+          meta: { event: 'audit_kill', scope: 'worker', target: m.name, killed: killedNames, reason: String(reason || '').slice(0, 200), actor },
+          autoWake: false,
+        });
+        auditEntry = postRes && postRes.entry ? postRes.entry : null;
+      } catch {}
+      if (typeof this.emitEvent === 'function') {
+        try { this.emitEvent('swarm:worker-killed', { swarmId: sw.id, target: m.name, killed: killedNames, reason }); } catch {}
+      }
+      const killedRec = sw.roster.get(m.name);
+      this._notifyStatus({
+        type: 'worker_status',
+        swarmId: sw.id,
+        workerName: m.name,
+        status: 'killed',
+        killed: killedNames,
+        reason,
+        auditEntry,
+        worker: killedRec ? this._buildWorkerView(sw, killedRec, { includeLogs: false }) : null,
+      });
+    }
+
     await this._drainQueue(sw);
-    return { ok: true, swarmId: sw.id, killed: killedNames };
+    return { ok: true, swarmId: sw.id, scope: 'worker', killed: killedNames, auditEntry };
+  }
+
+  /**
+   * 安全终止整个 Swarm：回收所有未终止成员、清空排队队列、标记 Swarm 为 terminated 并写入审计记录。
+   */
+  async killSwarm(swarmId, { reason = 'swarm terminated by mission-control', archive = false, actor = 'mission-control' } = {}) {
+    const sw = this.getSwarm(swarmId);
+    if (!sw) return { ok: false, code: 'SWARM_NOT_FOUND', message: '找不到 swarm: ' + swarmId };
+
+    const active = sw.roster.list({ includeKilled: false });
+    const killedNames = [];
+    for (const m of active) {
+      const r = await this.killMember(sw.id, m.name, { reason, archive, cascade: false, actor, _skipAudit: true });
+      if (r.ok && Array.isArray(r.killed)) {
+        for (const n of r.killed) if (!killedNames.includes(n)) killedNames.push(n);
+      }
+    }
+    const droppedQueue = sw.spawnQueue.length;
+    sw.spawnQueue.length = 0;
+
+    const now = new Date(this.clock()).toISOString();
+    sw.meta.status = 'terminated';
+    sw.meta.updatedAt = now;
+    sw.meta.terminatedAt = now;
+    sw.meta.terminateReason = String(reason || '').slice(0, 200);
+    await this._saveIndex();
+
+    let auditEntry = null;
+    try {
+      const postRes = await this.post(sw.id, {
+        agent: String(actor || 'mission-control'),
+        channel: 'general',
+        kind: 'system',
+        text: `[审计] 已终止整个 Swarm（${sw.id}），共回收 ${killedNames.length} 名成员${droppedQueue ? `、清空 ${droppedQueue} 条等待队列` : ''} · 原因：${sw.meta.terminateReason}`,
+        meta: {
+          event: 'audit_kill',
+          scope: 'swarm',
+          actor,
+          reason: sw.meta.terminateReason,
+          killed: killedNames,
+          droppedQueue,
+        },
+        autoWake: false,
+      });
+      auditEntry = postRes && postRes.entry ? postRes.entry : null;
+    } catch {}
+
+    if (typeof this.emitEvent === 'function') {
+      try {
+        this.emitEvent('swarm:killed', {
+          swarmId: sw.id,
+          killed: killedNames,
+          droppedQueue,
+          reason: sw.meta.terminateReason,
+        });
+      } catch {}
+    }
+    this._notifyStatus({
+      type: 'swarm_status',
+      swarmId: sw.id,
+      status: 'terminated',
+      killed: killedNames,
+      droppedQueue,
+      reason: sw.meta.terminateReason,
+      auditEntry,
+    });
+
+    return {
+      ok: true,
+      swarmId: sw.id,
+      scope: 'swarm',
+      swarmStatus: sw.meta.status,
+      killed: killedNames,
+      droppedQueue,
+      auditEntry,
+    };
   }
 
   raiseAttention(swarmId, spec) {
@@ -973,5 +1447,6 @@ export class SwarmManager {
     this._boardListeners.clear();
     this._attentionListeners.clear();
     this._supervisionListeners.clear();
+    this._statusListeners.clear();
   }
 }

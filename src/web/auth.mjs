@@ -74,7 +74,7 @@ export function createAuth({ dataDir, log = () => {} } = {}) {
 //     这里是**内层的兜底**，两层都判 = 新增路由漏一层还有另一层。
 export const GUARDED = [
   '/api/turn', '/api/shutdown', '/api/answer', '/api/guard',
-  '/api/restart', '/api/compact', '/api/session', '/api/manager-proof',
+  '/api/restart', '/api/system/restart-core', '/api/compact', '/api/session', '/api/manager-proof',
   '/mcp',
   // Waker reads are public read-only; only the charter/decision mutation requires the token.
   '/api/waker/decide',
@@ -169,6 +169,9 @@ export function needsAuth(pathname, method, req) {
     return true;
   }
   if ((p === '/api/sessions' || p.indexOf('/api/sessions/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/artifacts' || p.indexOf('/api/artifacts/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/team' || p.indexOf('/api/team/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/cognitive' || p.indexOf('/api/cognitive/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/llm' || p.indexOf('/api/llm/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/avatars' || p.indexOf('/api/avatars/') === 0) && isWriteMethod(m)) return true;
   if (requiresPluginWriteAuth(p, m)) return true;

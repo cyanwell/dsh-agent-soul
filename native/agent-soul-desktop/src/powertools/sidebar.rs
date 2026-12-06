@@ -894,6 +894,91 @@ impl OverviewSidebar {
         action
     }
 
+    /// v2.2 嵌入式遥测视图：直接绘制在右翼 Inspector 的「引擎遥测」Tab 内，不创建独立 `SidePanel`。
+    pub fn show_embedded(
+        &mut self,
+        ui: &mut Ui,
+        client: &PtClient,
+        next_seq: &mut u64,
+        chat: &ChatPanelState,
+    ) -> Option<SidebarAction> {
+        let ctx = ui.ctx().clone();
+        let t = crate::onyx::onyx();
+        let now = ctx.input(|i| i.time);
+        let now_ms = wall_ms();
+        let local = LocalTurn::from_chat(chat);
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
+
+        if !hidden {
+            if let Some(wait) = self.tick_poll(
+                client,
+                next_seq,
+                now,
+                chat.selected_session_id.as_deref(),
+                chat.streaming,
+            ) {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait.clamp(0.05, 300.0)));
+            }
+        }
+
+        let live_age_ms = if self.live.is_some() {
+            ((now - self.live_at) * 1000.0).max(0.0)
+        } else {
+            0.0
+        };
+        let view = build_progress_view(
+            self.live.as_ref(),
+            self.live_error.as_ref(),
+            &local,
+            now_ms,
+            live_age_ms,
+        );
+
+        if !hidden && self.open_progress {
+            if self.step_orb(view.mode, now) {
+                if view.mode.is_animated() {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            self.orb.set_mode(view.mode);
+            self.orb_clock = None;
+        }
+
+        let running_trail = view.trail.iter().any(|r| r.status == TrailStatus::Running);
+        if !hidden
+            && self.open_progress
+            && (running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()))
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        let avail_w = ui.available_width().max(240.0);
+        let mut action = None;
+        Frame::NONE
+            .fill(t.card)
+            .stroke(Stroke::new(1.0_f32, t.border))
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(Margin::symmetric(2, 6))
+            .show(ui, |ui| {
+                apply_onyx_style(ui.style_mut(), t);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.set_width((avail_w - 6.0).max(220.0));
+                if let Some(a) = self.nav_rows(ui, t) {
+                    action = Some(a);
+                }
+                self.subagents_section(ui, t);
+                self.background_section(ui, t);
+                self.progress_section(ui, t, &view, now);
+                if let Some(a) = self.quota_section(ui, t) {
+                    action = Some(a);
+                }
+            });
+        action
+    }
+
     // ── 取消固定时的 40px 细栏 ────────────────────────────────────────────
     fn rail_ui(
         &mut self,

@@ -28,11 +28,12 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "5 大平台宿主接入 & 专属工作区",
     "手机配对与远程通道",
     "灵魂方舟",
-    "四界沉浸主题画廊",
-    "墨曜蝶影 · Obsidian",
-    "大肥鱼 · 深海鲸歌",
-    "星穹月光 · 液态玻璃",
-    "月白青釉 · 浅色宣纸",
+    "一母多相 · 四界旗舰主题画廊",
+    "星穹液璃书房 · Astral",
+    "天青宋韵编辑部 · Celadon",
+    "玄曜精密仪轨 · Monolith",
+    "深海鲸歌 v2 · Whale",
+    "一键重启 Core",
     "当前世界",
     "切换至此世界",
     "保存并原子生效",
@@ -113,12 +114,13 @@ impl SettingsSubTab {
     }
 
     pub fn accent(self) -> Color32 {
+        let tp = active_palette();
         match self {
-            Self::ModelAndCore => palette::ICE_BLUE,
-            Self::HostsAndWorkspaces => palette::NEON_CYAN,
-            Self::MobilePairing => palette::VIOLET,
-            Self::SoulArk => palette::AURORA_TEAL,
-            Self::Notify => palette::AMBER,
+            Self::ModelAndCore => tp.semantic_info,
+            Self::HostsAndWorkspaces => tp.semantic_ok,
+            Self::MobilePairing => tp.accent_secondary,
+            Self::SoulArk => tp.accent_highlight,
+            Self::Notify => tp.semantic_warn,
         }
     }
 }
@@ -241,6 +243,7 @@ pub struct SettingsPanelState {
 
     // 异步态与 UI 反馈
     pub saving_config: bool,
+    pub restarting_core: bool,
     pub saving_workspace: bool,
     pub saving_wizard: bool,
     pub pairing_code_busy: bool,
@@ -343,6 +346,7 @@ impl Default for SettingsPanelState {
             deliver_test_message: String::new(),
             deliver_busy: false,
             saving_config: false,
+            restarting_core: false,
             saving_workspace: false,
             saving_wizard: false,
             pairing_code_busy: false,
@@ -921,6 +925,29 @@ impl SettingsPanelState {
                 }
             }
 
+            ApiExtEvent::CoreRestarted(res) => {
+                self.restarting_core = false;
+                match res {
+                    Ok(r) if r.ok => {
+                        let msg = r
+                            .message
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "已向 Core 发送平滑重启指令，请稍候自动重连".to_string());
+                        Some((msg, true))
+                    }
+                    Ok(r) => {
+                        let err = r
+                            .error
+                            .clone()
+                            .or_else(|| r.message.clone())
+                            .unwrap_or_else(|| "Core 重启请求未被受理".to_string());
+                        Some((format!("重启 Core 失败: {err}"), false))
+                    }
+                    Err(e) => Some((format!("重启 Core 失败: {e}"), false)),
+                }
+            }
+
             _ => None,
         }
     }
@@ -1297,8 +1324,8 @@ pub fn render_settings_panel(
                 if elapsed < *until {
                     let tp = active_palette();
                     Frame::NONE
-                        .fill(palette::mix_color(tp.bg_elevated, palette::NEON_CYAN, 0.14, 232))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(palette::NEON_CYAN, 160)))
+                        .fill(palette::mix_color(tp.bg_elevated, crate::theme::active_palette().semantic_ok, 0.14, 232))
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 160)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 7))
                         .show(ui, |ui| {
@@ -1310,14 +1337,11 @@ pub fn render_settings_panel(
                                     ir.center(),
                                     13.5,
                                     IconKind::Check,
-                                    palette::NEON_CYAN,
+                                    crate::theme::active_palette().semantic_ok,
                                     elapsed,
                                 );
                                 ui.label(
-                                    RichText::new(msg.as_str())
-                                        .size(12.0)
-                                        .strong()
-                                        .color(tp.text_primary),
+                                    crate::ui_kit::bold_text(msg.as_str(), 12.5, tp.text_primary),
                                 );
                             });
                         });
@@ -1377,7 +1401,7 @@ fn render_removable_model_chip(ui: &mut Ui, model: &str, is_default: bool) -> eg
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(label, FontId::proportional(11.2), text_col);
+        .layout_no_wrap(label, FontId::proportional(11.0), text_col);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(18.0, 9.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1391,14 +1415,14 @@ fn render_removable_model_chip(ui: &mut Ui, model: &str, is_default: bool) -> eg
             tp.accent_secondary
         };
         let fill = if resp.hovered() {
-            palette::mix_color(tp.bg_elevated, palette::AMBER, 0.20, 238)
+            palette::mix_color(tp.bg_elevated, crate::theme::active_palette().semantic_warn, 0.20, 238)
         } else if is_default {
             palette::mix_color(tp.bg_elevated, accent, 0.22, 236)
         } else {
             palette::with_alpha(tp.bg_card, 224)
         };
         let bd = if resp.hovered() {
-            palette::with_alpha(palette::AMBER, 190)
+            palette::with_alpha(crate::theme::active_palette().semantic_warn, 190)
         } else if is_default {
             palette::with_alpha(accent, 190)
         } else {
@@ -1446,14 +1470,11 @@ fn render_custom_provider_modal(
                     .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(if state.editing_custom_id.is_some() {
+                    crate::ui_kit::bold_text(if state.editing_custom_id.is_some() {
                         "编辑自定义供应商"
                     } else {
                         "新增自定义供应商"
-                    })
-                    .size(15.0)
-                    .strong()
-                    .color(tp.text_primary),
+                    }, 16.0, tp.text_primary),
                 );
             });
             ui.add_space(4.0);
@@ -1463,14 +1484,14 @@ fn render_custom_provider_modal(
                 } else {
                     "保存后将作为自定义卡片加入供应商列表并同步至对话模型目录。"
                 })
-                .size(11.5)
+                .size(11.0)
                 .color(tp.text_muted),
             );
             ui.add_space(10.0);
 
             let themed_field =
                 |ui: &mut Ui, label: &str, hint: &str, buf: &mut String, password: bool| {
-                    ui.label(RichText::new(label).size(11.5).color(tp.text_secondary));
+                    ui.label(RichText::new(label).size(11.0).color(tp.text_secondary));
                     ui.add_space(3.0);
                     Frame::NONE
                         .fill(tp.bg_input)
@@ -1492,7 +1513,7 @@ fn render_custom_provider_modal(
             if state.editing_custom_id.is_some() {
                 ui.label(
                     RichText::new("ID（编辑时不可更改）")
-                        .size(11.5)
+                        .size(11.0)
                         .color(tp.text_secondary),
                 );
                 ui.add_space(3.0);
@@ -1540,7 +1561,7 @@ fn render_custom_provider_modal(
 
             ui.label(
                 RichText::new("接口协议")
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.text_secondary),
             );
             ui.add_space(4.0);
@@ -1558,7 +1579,7 @@ fn render_custom_provider_modal(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("模型清单（首个为默认模型）")
-                        .size(11.5)
+                        .size(11.0)
                         .color(tp.text_secondary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1598,7 +1619,7 @@ fn render_custom_provider_modal(
                         ui.label(
                             RichText::new("端点未返回模型，可在下方手动添加。")
                                 .size(11.0)
-                                .color(palette::AMBER),
+                                .color(crate::theme::active_palette().semantic_warn),
                         );
                     } else {
                         ui.horizontal(|ui| {
@@ -1629,10 +1650,14 @@ fn render_custom_provider_modal(
                             .show(ui, |ui| {
                                 for m in state.probed_models.clone() {
                                     let mut on = state.custom_form_models.contains(&m);
-                                    let txt = RichText::new(m.as_str())
-                                        .size(11.5)
-                                        .color(tp.text_primary);
-                                    if ui.checkbox(&mut on, txt).changed() {
+                                    if crate::ui_kit::toggle_pill_switch(
+                                        ui,
+                                        &mut on,
+                                        m.as_str(),
+                                        tp.accent_primary,
+                                    )
+                                    .changed()
+                                    {
                                         if on {
                                             if !state.custom_form_models.contains(&m) {
                                                 state.custom_form_models.push(m);
@@ -1650,10 +1675,10 @@ fn render_custom_provider_modal(
                         .probe_error
                         .clone()
                         .unwrap_or_else(|| "探测失败".to_string());
-                    ui.label(RichText::new(msg).size(11.0).color(palette::AMBER));
+                    ui.label(RichText::new(msg).size(11.0).color(crate::theme::active_palette().semantic_warn));
                     ui.label(
                         RichText::new("也可直接在下方手动填写模型名称。")
-                            .size(10.5)
+                            .size(11.0)
                             .color(tp.text_muted),
                     );
                 }
@@ -1712,7 +1737,7 @@ fn render_custom_provider_modal(
 
             if let Some(err) = &state.custom_form_error {
                 ui.add_space(8.0);
-                ui.label(RichText::new(err.as_str()).size(11.5).color(palette::SOFT_RED));
+                ui.label(RichText::new(err.as_str()).size(11.0).color(crate::theme::active_palette().semantic_err));
             }
 
             ui.add_space(12.0);
@@ -1817,13 +1842,10 @@ fn render_confirm_remove_provider_modal(
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(3.0, 16.0), Sense::hover());
                 ui.painter()
-                    .rect_filled(r, CornerRadius::same(2), palette::AMBER);
+                    .rect_filled(r, CornerRadius::same(2), crate::theme::active_palette().semantic_warn);
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("删除自定义供应商")
-                        .size(15.0)
-                        .strong()
-                        .color(tp.text_primary),
+                    crate::ui_kit::bold_text("删除自定义供应商", 16.0, tp.text_primary),
                 );
             });
             ui.add_space(10.0);
@@ -1840,7 +1862,7 @@ fn render_confirm_remove_provider_modal(
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if action_pill_button(ui, None, "确认删除", palette::AMBER, true, elapsed).clicked()
+                if action_pill_button(ui, None, "确认删除", crate::theme::active_palette().semantic_warn, true, elapsed).clicked()
                 {
                     decision = Some(true);
                 }
@@ -1888,10 +1910,7 @@ fn render_sync_models_modal(
                     .rect_filled(r, CornerRadius::same(2), tp.accent_highlight);
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("管理快捷模型")
-                        .size(15.0)
-                        .strong()
-                        .color(tp.text_primary),
+                    crate::ui_kit::bold_text("管理快捷模型", 16.0, tp.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if action_pill_button(ui, None, "关闭", tp.text_secondary, false, elapsed)
@@ -1932,7 +1951,7 @@ fn render_sync_models_modal(
 
             ui.label(
                 RichText::new(format!("当前清单 · {} 个", state.managed_models.len()))
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.text_secondary),
             );
             ui.add_space(4.0);
@@ -1961,7 +1980,7 @@ fn render_sync_models_modal(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("端点可用模型")
-                        .size(11.5)
+                        .size(11.0)
                         .color(tp.text_secondary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1999,7 +2018,7 @@ fn render_sync_models_modal(
                 1 => {
                     ui.label(
                         RichText::new("正在向端点探测可用模型列表…")
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.accent_secondary),
                     );
                 }
@@ -2008,7 +2027,7 @@ fn render_sync_models_modal(
                         ui.label(
                             RichText::new("端点未返回模型，可在下方手动添加。")
                                 .size(11.0)
-                                .color(palette::AMBER),
+                                .color(crate::theme::active_palette().semantic_warn),
                         );
                     } else {
                         let all_in = state
@@ -2043,10 +2062,14 @@ fn render_sync_models_modal(
                             .show(ui, |ui| {
                                 for m in state.sync_models.clone() {
                                     let mut on = state.managed_models.contains(&m);
-                                    let txt = RichText::new(m.as_str())
-                                        .size(11.5)
-                                        .color(tp.text_primary);
-                                    if ui.checkbox(&mut on, txt).changed() {
+                                    if crate::ui_kit::toggle_pill_switch(
+                                        ui,
+                                        &mut on,
+                                        m.as_str(),
+                                        tp.accent_primary,
+                                    )
+                                    .changed()
+                                    {
                                         if on {
                                             if !state.managed_models.contains(&m) {
                                                 state.managed_models.push(m);
@@ -2064,7 +2087,7 @@ fn render_sync_models_modal(
                         .sync_error
                         .clone()
                         .unwrap_or_else(|| "拉取失败".to_string());
-                    ui.label(RichText::new(msg).size(11.0).color(palette::AMBER));
+                    ui.label(RichText::new(msg).size(11.0).color(crate::theme::active_palette().semantic_warn));
                 }
                 _ => {}
             }
@@ -2122,75 +2145,44 @@ fn render_settings_header(
     elapsed: f32,
 ) {
     let tp = active_palette();
-    let w = ui.available_width().max(320.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 64.0), Sense::hover());
-    paint_glass_panel(
-        ui.painter(),
-        rect,
-        14.0,
-        tp.bg_glass_strong,
-        tp.accent_secondary,
-        true,
-    );
-
-    let mut inner = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(16.0, 10.0)))
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    let (ic_r, _) = inner.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-    paint_icon(
-        inner.painter(),
-        ic_r.center(),
-        25.0,
+    crate::ui_kit::workspace_header(
+        ui,
+        &tp,
         IconKind::Layers,
+        "系统设置、四界主题与灵魂方舟",
+        "一母多相四界旗舰画廊、模型安全凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心",
         tp.accent_secondary,
         elapsed,
+        |ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                "打开首启 3 步向导",
+                tp.semantic_ok,
+                true,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.wizard_open = true;
+                state.wizard_step = 0;
+                api.fetch_setup_status();
+                api.fetch_llm_providers();
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                "刷新配置",
+                tp.semantic_info,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.refresh_all(api);
+            }
+        },
     );
-    inner.add_space(6.0);
-    inner.vertical(|ui| {
-        ui.label(
-            RichText::new("系统设置、双世界主题与灵魂方舟")
-                .size(16.5)
-                .strong()
-                .color(tp.text_primary),
-        );
-        ui.label(
-            RichText::new("双世界沉浸视觉画廊、模型零明文凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心")
-                .size(11.5)
-                .color(tp.text_secondary),
-        );
-    });
-
-    inner.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if action_pill_button(
-            ui,
-            Some(IconKind::Sparkles),
-            "打开首启 3 步向导",
-            palette::NEON_CYAN,
-            true,
-            elapsed,
-        )
-        .clicked()
-        {
-            state.wizard_open = true;
-            state.wizard_step = 0;
-            api.fetch_setup_status();
-            api.fetch_llm_providers();
-        }
-        if action_pill_button(
-            ui,
-            Some(IconKind::RefreshSync),
-            "刷新配置",
-            palette::ICE_BLUE,
-            false,
-            elapsed,
-        )
-        .clicked()
-        {
-            state.refresh_all(api);
-        }
-    });
 }
 
 fn render_settings_subtabs(
@@ -2268,10 +2260,7 @@ fn render_model_core_tab(
     glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("模型供应商快速选型 (支持 13+ 主流云端与本地免 Key 模型)")
-                    .size(14.5)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("模型供应商快速选型 (支持 13+ 主流云端与本地免 Key 模型)", 14.0, tp.text_primary),
             );
             ui.label(
                 RichText::new(format!("已载入 {} 家", state.providers.len()))
@@ -2284,7 +2273,7 @@ fn render_model_core_tab(
         if state.providers.is_empty() {
             ui.label(
                 RichText::new("正在从 Core 拉取供应商清单，或可直接于下方手动填写 Base URL 与 Model。")
-                    .size(12.0)
+                    .size(12.5)
                     .color(tp.text_muted),
             );
         } else {
@@ -2325,7 +2314,7 @@ fn render_model_core_tab(
                                 dc,
                                 7.2,
                                 if del.hovered() {
-                                    palette::AMBER
+                                    crate::theme::active_palette().semantic_warn
                                 } else {
                                     palette::with_alpha(tp.bg_elevated, 224)
                                 },
@@ -2339,7 +2328,7 @@ fn render_model_core_tab(
                                 dc,
                                 Align2::CENTER_CENTER,
                                 "x",
-                                FontId::proportional(9.5),
+                                FontId::proportional(11.0),
                                 if del.hovered() {
                                     tp.bg_void
                                 } else {
@@ -2449,16 +2438,13 @@ fn render_model_core_tab(
     ui.add_space(12.0);
 
     // ── 2. 连接参数与零明文 API Key 配置 ────────────────────────────────────
-    glass_section_box(ui, palette::NEON_CYAN, |ui| {
+    glass_section_box(ui, crate::theme::active_palette().semantic_ok, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("模型端点与安全凭据")
-                    .size(14.5)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("模型端点与安全凭据", 14.0, tp.text_primary),
             );
             if state.keyless {
-                status_beacon(ui, "本地免 Key 模式", palette::AURORA_TEAL, false, elapsed);
+                status_beacon(ui, "本地免 Key 模式", crate::theme::active_palette().accent_highlight, false, elapsed);
             } else if state.has_saved_key {
                 let src_lbl = if state.saved_key_source.trim().is_empty()
                     || state.saved_key_source == "none"
@@ -2470,12 +2456,12 @@ fn render_model_core_tab(
                 status_beacon(
                     ui,
                     &format!("凭据已配置 ({src_lbl})"),
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                     false,
                     elapsed,
                 );
             } else {
-                status_beacon(ui, "尚未配置 API Key", palette::AMBER, false, elapsed);
+                status_beacon(ui, "尚未配置 API Key", crate::theme::active_palette().semantic_warn, false, elapsed);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2534,7 +2520,7 @@ fn render_model_core_tab(
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("接口协议:")
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.text_secondary),
             );
             for pr in ["openai", "anthropic", "gemini"] {
@@ -2549,7 +2535,7 @@ fn render_model_core_tab(
                 ui,
                 &mut state.keyless,
                 "本地免 Key 模型 (Ollama / LM Studio)",
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
             );
         });
 
@@ -2557,25 +2543,25 @@ fn render_model_core_tab(
         ui.columns(2, |cols| {
             labeled_input_box(
                 &mut cols[0],
-                "Provider ID (llm.provider · 自定义供应商标识)",
+                "供应商标识",
                 &mut state.selected_provider,
                 "例如 deepseek-exclusive / openai / anthropic / ollama",
                 false,
             );
             labeled_input_box(
                 &mut cols[1],
-                "API Key Ref (llm.apiKeyRef · dpapi:<id> 或 env:<VAR>)",
+                "安全密钥槽位（系统自动隔离保管）",
                 &mut state.api_key_ref,
-                "例如 dpapi:deepseek-exclusive 或 env:DEEPSEEK_API_KEY",
+                "自动生成独立加密槽位；本地免密端点可留空",
                 false,
             );
         });
         ui.add_space(3.0);
         ui.label(
             RichText::new(
-                "格式提示：dpapi:<provider_id> 绑定独立 Windows DPAPI 槽位（推荐，防多供应商切换串味）；env:<VAR> 引用环境变量；免 Key 端点可留空。",
+                "说明：系统默认通过本机 Windows 加密密钥库按供应商独立保管，避免多供应商切换混用；高级用户也可指定环境变量引用，免密本地模型可留空。",
             )
-            .size(10.5)
+            .size(11.0)
             .color(tp.text_muted),
         );
 
@@ -2608,7 +2594,7 @@ fn render_model_core_tab(
                         .color(tp.text_muted),
                 );
                 for m in suggested_models.iter().take(12) {
-                    if mini_chip(ui, m, state.model == *m, palette::NEON_CYAN).clicked() {
+                    if mini_chip(ui, m, state.model == *m, crate::theme::active_palette().semantic_ok).clicked() {
                         state.model = m.clone();
                     }
                 }
@@ -2625,19 +2611,19 @@ fn render_model_core_tab(
                     lr.center(),
                     13.0,
                     IconKind::Lock,
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     elapsed,
                 );
                 ui.label(
                     RichText::new("API Key (留空保留当前已存密钥，仅填写新密钥时才提交覆盖)")
-                        .size(11.5)
+                        .size(11.0)
                         .color(tp.text_secondary),
                 );
                 if mini_chip(
                     ui,
                     if state.show_api_key { "隐藏明文" } else { "临时显隐" },
                     state.show_api_key,
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                 )
                 .clicked()
                 {
@@ -2671,22 +2657,19 @@ fn render_model_core_tab(
     // ── 3. 核心运行参数 ─────────────────────────────────────────────────────
     glass_section_box(ui, tp.accent_primary, |ui| {
         ui.label(
-            RichText::new("核心运行参数与引擎开关")
-                .size(14.5)
-                .strong()
-                .color(tp.text_primary),
+            crate::ui_kit::bold_text("核心运行参数与引擎开关", 14.0, tp.text_primary),
         );
         ui.add_space(8.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("内置 Harness 默认步数上限:")
-                    .size(12.0)
+                    .size(12.5)
                     .color(tp.text_secondary),
             );
             for (val, label) in [(120_u32, "120 步"), (300_u32, "300 步"), (0_u32, "无限续航")] {
                 let acc = if val == 0 {
-                    palette::NEON_CYAN
+                    crate::theme::active_palette().semantic_ok
                 } else {
                     tp.accent_secondary
                 };
@@ -2702,13 +2685,13 @@ fn render_model_core_tab(
                 ui,
                 &mut state.echo_sync_enabled,
                 "ECHO 增量同步开关",
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
             );
             toggle_pill_switch(
                 ui,
                 &mut state.mo_ledger_enabled,
                 "SQLite 《墨》主动记忆开关",
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
             );
             toggle_pill_switch(
                 ui,
@@ -2736,7 +2719,7 @@ fn render_model_core_tab(
                 } else {
                     "保存并原子生效"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 true,
                 elapsed,
             )
@@ -2779,13 +2762,10 @@ fn render_model_core_tab(
             if save.ok {
                 if save.restart_required.is_empty() {
                     ui.label(
-                        RichText::new(format!(
+                        crate::ui_kit::bold_text(format!(
                             "已落盘并实时热生效（无需重启） · 变更 {} 项{rb}",
                             save.changed.len()
-                        ))
-                        .size(11.5)
-                        .strong()
-                        .color(palette::NEON_CYAN),
+                        ), 11.0, crate::theme::active_palette().semantic_ok),
                     );
                 } else {
                     let fields: Vec<String> = save
@@ -2799,23 +2779,47 @@ fn render_model_core_tab(
                             }
                         })
                         .collect();
-                    ui.label(
-                        RichText::new(format!(
-                            "已落盘（变更 {} 项{rb}），以下 {} 项仍需重启 Core 生效：{}",
-                            save.changed.len(),
-                            save.restart_required.len(),
-                            fields.join("、")
-                        ))
-                        .size(11.5)
-                        .color(palette::AMBER),
-                    );
+                    let mut trigger_restart = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "已落盘（变更 {} 项{rb}），以下 {} 项仍需重启 Core 生效：{}",
+                                save.changed.len(),
+                                save.restart_required.len(),
+                                fields.join("、")
+                            ))
+                            .size(11.0)
+                            .color(tp.semantic_warn),
+                        );
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::RefreshSync),
+                            if state.restarting_core {
+                                "重启中..."
+                            } else {
+                                "一键重启 Core"
+                            },
+                            tp.semantic_warn,
+                            !state.restarting_core,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.restarting_core
+                        {
+                            trigger_restart = true;
+                        }
+                    });
+                    if trigger_restart {
+                        state.restarting_core = true;
+                        api.restart_core();
+                    }
                     if let Some(rn) = save
                         .restart_note
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        ui.label(RichText::new(rn).size(10.8).color(tp.text_muted));
+                        ui.label(RichText::new(rn).size(11.0).color(tp.text_muted));
                     }
                 }
             } else {
@@ -2824,7 +2828,7 @@ fn render_model_core_tab(
                     .first()
                     .map(|e| format!("校验失败 [{}]: {}", e.field, e.message))
                     .unwrap_or_else(|| "配置未写入磁盘".to_string());
-                ui.label(RichText::new(err_note).size(11.5).color(palette::SOFT_RED));
+                ui.label(RichText::new(err_note).size(11.0).color(crate::theme::active_palette().semantic_err));
             }
         }
     });
@@ -2854,9 +2858,9 @@ fn render_provider_card(
         let painter = ui.painter();
         let cr = CornerRadius::same(12);
         let accent = if p.keyless {
-            palette::AURORA_TEAL
+            crate::theme::active_palette().accent_highlight
         } else if p.active || selected {
-            palette::NEON_CYAN
+            crate::theme::active_palette().semantic_ok
         } else {
             tp.accent_secondary
         };
@@ -2930,7 +2934,7 @@ fn render_provider_card(
             pos2(rect.left() + 13.0, rect.top() + 13.0),
             Align2::LEFT_TOP,
             truncate_chars(name, 16),
-            FontId::proportional(13.0),
+            FontId::proportional(12.5),
             palette::mix_color(
                 tp.text_secondary,
                 tp.text_primary,
@@ -2940,16 +2944,16 @@ fn render_provider_card(
         );
 
         let tag = if p.active {
-            ("使用中", palette::NEON_CYAN)
+            ("使用中", crate::theme::active_palette().semantic_ok)
         } else if p.keyless {
-            ("免 Key", palette::AURORA_TEAL)
+            ("免 Key", crate::theme::active_palette().accent_highlight)
         } else if p.configured {
             ("已配", tp.accent_secondary)
         } else {
             (p.protocol.as_str(), tp.text_muted)
         };
         let tag_galley =
-            painter.layout_no_wrap(tag.0.to_string(), FontId::proportional(9.8), tag.1);
+            painter.layout_no_wrap(tag.0.to_string(), FontId::proportional(11.0), tag.1);
         let tw = tag_galley.size().x + 10.0;
         let th = 16.5_f32;
         let trect = Rect::from_min_size(
@@ -2985,7 +2989,7 @@ fn render_provider_card(
             pos2(rect.left() + 13.0, rect.bottom() - 12.0),
             Align2::LEFT_BOTTOM,
             truncate_chars(sub, 20),
-            FontId::monospace(10.5),
+            FontId::monospace(11.0),
             tp.text_muted,
         );
     }
@@ -3013,19 +3017,16 @@ fn render_hosts_workspaces_tab(
 ) {
     let tp = active_palette();
     // ── 1. 五大平台宿主高定三态卡片网格 ─────────────────────────────────────
-    glass_section_box(ui, palette::NEON_CYAN, |ui| {
+    glass_section_box(ui, crate::theme::active_palette().semantic_ok, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("5 大平台宿主接入矩阵 (严格三态分离)")
-                    .size(14.5)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("5 大平台宿主接入矩阵 (严格三态分离)", 14.0, tp.text_primary),
             );
             if let Some(hr) = harnesses {
                 mini_badge(
                     ui,
                     &format!("已接入 {} / 已安装 {}", hr.connected_count, hr.installed_count),
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3063,8 +3064,8 @@ fn render_hosts_workspaces_tab(
                 ui.spacing_mut().item_spacing.x = gap;
                 for (id, display_name, desc, link_state) in chunk {
                     let (state_col, state_txt) = match link_state {
-                        HostLinkState::Connected => (palette::NEON_CYAN, "已接入控制通道"),
-                        HostLinkState::InstalledOnly => (palette::AMBER, "本机已安装·待接入"),
+                        HostLinkState::Connected => (crate::theme::active_palette().semantic_ok, "已接入控制通道"),
+                        HostLinkState::InstalledOnly => (crate::theme::active_palette().semantic_warn, "本机已安装·待接入"),
                         HostLinkState::NotInstalled => (tp.text_muted, "未检测到安装"),
                     };
                     let (rect, _) = ui.allocate_exact_size(vec2(card_w, 140.0), Sense::hover());
@@ -3105,10 +3106,7 @@ fn render_hosts_workspaces_tab(
                     );
                     c_ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(*display_name)
-                                .size(14.0)
-                                .strong()
-                                .color(tp.text_primary),
+                            crate::ui_kit::bold_text(*display_name, 14.0, tp.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             mini_badge(ui, state_txt, state_col);
@@ -3117,7 +3115,7 @@ fn render_hosts_workspaces_tab(
                     c_ui.add_space(6.0);
                     c_ui.label(
                         RichText::new(*desc)
-                            .size(11.2)
+                            .size(11.0)
                             .color(tp.text_secondary),
                     );
                     c_ui.add_space(12.0);
@@ -3139,9 +3137,9 @@ fn render_hosts_workspaces_tab(
                             "一键复制 MCP 接入配置"
                         },
                         if just_copied || *link_state == HostLinkState::Connected {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
-                            palette::ICE_BLUE
+                            crate::theme::active_palette().semantic_info
                         },
                         just_copied || *link_state != HostLinkState::NotInstalled,
                         elapsed,
@@ -3169,10 +3167,7 @@ fn render_hosts_workspaces_tab(
     glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("宿主专属通信工作区配置")
-                    .size(14.5)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("宿主专属通信工作区配置", 14.0, tp.text_primary),
             );
             for h in ["antigravity", "dsh", "native"] {
                 let online = state
@@ -3191,7 +3186,7 @@ fn render_hosts_workspaces_tab(
                     &lbl,
                     state.active_ws_host == h,
                     if online {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
                         tp.accent_secondary
                     },
@@ -3223,7 +3218,7 @@ fn render_hosts_workspaces_tab(
             RichText::new(
                 "为每个宿主绑定专属通信工作区、项目 ID 与默认承接会话；当目标会话失效时可按工作区自动自愈拉起新会话承接跨平台任务。",
             )
-            .size(11.5)
+            .size(11.0)
             .color(tp.text_secondary),
         );
 
@@ -3239,7 +3234,7 @@ fn render_hosts_workspaces_tab(
                     ui,
                     if hw.online { "宿主在线" } else { "宿主离线 (支持信箱兜底)" },
                     if hw.online {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
                         tp.text_muted
                     },
@@ -3299,7 +3294,7 @@ fn render_hosts_workspaces_tab(
             ui,
             &mut draft.auto_heal,
             "目标会话不存在或归档时自动自愈拉起新会话 (autoHeal)",
-            palette::NEON_CYAN,
+            crate::theme::active_palette().semantic_ok,
         );
 
         let save_payload = json!({
@@ -3321,7 +3316,7 @@ fn render_hosts_workspaces_tab(
                 } else {
                     "保存工作区配置"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 true,
                 elapsed,
             )
@@ -3340,7 +3335,7 @@ fn render_hosts_workspaces_tab(
                 } else {
                     "测试跨宿主定向投递"
                 },
-                palette::VIOLET,
+                crate::theme::active_palette().accent_secondary,
                 false,
                 elapsed,
             )
@@ -3364,7 +3359,7 @@ fn render_hosts_workspaces_tab(
                             "向宿主 {} 发送定向协作消息 (触发真实路由与自愈拉起验证)",
                             state.active_ws_host
                         ))
-                        .size(11.5)
+                        .size(11.0)
                         .color(tp.text_secondary),
                     );
                     ui.add_space(5.0);
@@ -3392,7 +3387,7 @@ fn render_hosts_workspaces_tab(
                         } else {
                             "执行真实定向投递"
                         },
-                        palette::VIOLET,
+                        crate::theme::active_palette().accent_secondary,
                         can_send,
                         elapsed,
                     )
@@ -3422,9 +3417,9 @@ fn render_hosts_workspaces_tab(
                     if let Some(dr) = &state.last_deliver_res {
                         ui.add_space(6.0);
                         let col = if dr.ok && dr.delivered {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
-                            palette::AMBER
+                            crate::theme::active_palette().semantic_warn
                         };
                         let txt = if dr.ok && dr.delivered {
                             format!(
@@ -3440,7 +3435,7 @@ fn render_hosts_workspaces_tab(
                                 dr.error.as_deref().unwrap_or("宿主离线或已入队信箱")
                             )
                         };
-                        ui.label(RichText::new(txt).size(11.5).color(col));
+                        ui.label(RichText::new(txt).size(11.0).color(col));
                     }
                 });
         }
@@ -3498,19 +3493,16 @@ fn render_mobile_pairing_tab(
     let is_running = ps.map(|s| s.enabled && s.started).unwrap_or(false);
     let reason = ps.and_then(|s| s.reason.as_deref()).unwrap_or("");
     let accent = if is_running {
-        palette::NEON_CYAN
+        crate::theme::active_palette().semantic_ok
     } else {
-        palette::AMBER
+        crate::theme::active_palette().semantic_warn
     };
 
     // ── 1. 远程通道运行态横幅 ──────────────────────────────────────────────
     glass_section_box(ui, accent, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("手机远程配对通道运行态")
-                    .size(14.5)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("手机远程配对通道运行态", 14.0, tp.text_primary),
             );
             status_beacon(
                 ui,
@@ -3549,7 +3541,7 @@ fn render_mobile_pairing_tab(
                 .unwrap_or(
                     "手机远程配对通道当前未启用 (例如 OFF_BY_CONFIG)。如需用手机局域网安全连接，请在 config.json 中启用远程聊天通道 (chat.enabled = true) 并重启 Core。",
                 );
-            ui.label(RichText::new(guide).size(12.0).color(palette::AMBER));
+            ui.label(RichText::new(guide).size(12.5).color(crate::theme::active_palette().semantic_warn));
         } else if let Some(s) = ps {
             let port_str = s
                 .port
@@ -3561,7 +3553,7 @@ fn render_mobile_pairing_tab(
                     s.auth.as_deref().unwrap_or("pair"),
                     s.devices.len()
                 ))
-                .size(12.0)
+                .size(12.5)
                 .color(tp.text_primary),
             );
             if !s.urls.is_empty() {
@@ -3570,7 +3562,7 @@ fn render_mobile_pairing_tab(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(url.as_str())
-                                .size(12.0)
+                                .size(12.5)
                                 .monospace()
                                 .color(tp.accent_secondary),
                         );
@@ -3600,10 +3592,7 @@ fn render_mobile_pairing_tab(
                 elapsed,
             );
             ui.label(
-                RichText::new("一次性 6 位手机配对码")
-                    .size(15.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("一次性 6 位手机配对码", 16.0, tp.text_primary),
             );
         });
         ui.add_space(12.0);
@@ -3616,7 +3605,7 @@ fn render_mobile_pairing_tab(
         let has_code = !code_raw.is_empty();
         let chars: Vec<char> = code_raw.chars().collect();
         let tile_accent = if has_code {
-            palette::NEON_CYAN
+            crate::theme::active_palette().semantic_ok
         } else {
             tp.accent_primary
         };
@@ -3647,7 +3636,7 @@ fn render_mobile_pairing_tab(
                                 p,
                                 row_rect.center(),
                                 (total_row_w * 0.42).max(90.0),
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 (22.0 + 14.0 * breath) as u8,
                             );
                         }
@@ -3659,7 +3648,7 @@ fn render_mobile_pairing_tab(
                                 // 3-3 中央垂直星辉双点分隔
                                 let sep_x = x + mid_gap * 0.5;
                                 let sep_col = if has_code {
-                                    palette::with_alpha(palette::NEON_CYAN, 185)
+                                    palette::with_alpha(crate::theme::active_palette().semantic_ok, 185)
                                 } else {
                                     palette::with_alpha(tp.text_muted, 110)
                                 };
@@ -3730,7 +3719,7 @@ fn render_mobile_pairing_tab(
                     } else {
                         "点击下方「生成 6 位配对码」，在手机浏览器输入完成安全绑定".to_string()
                     };
-                    ui.label(RichText::new(sub).size(11.5).color(tp.text_secondary));
+                    ui.label(RichText::new(sub).size(11.0).color(tp.text_secondary));
                 });
             });
         paint_glass_panel_into_slot(
@@ -3754,7 +3743,7 @@ fn render_mobile_pairing_tab(
                 } else {
                     "生成 6 位配对码"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 true,
                 elapsed,
             )
@@ -3779,9 +3768,9 @@ fn render_mobile_pairing_tab(
                     "复制配对码"
                 },
                 if code_just_copied {
-                    palette::NEON_CYAN
+                    crate::theme::active_palette().semantic_ok
                 } else {
-                    palette::ICE_BLUE
+                    crate::theme::active_palette().semantic_info
                 },
                 code_just_copied || has_code,
                 elapsed,
@@ -3804,10 +3793,7 @@ fn render_mobile_pairing_tab(
         let devices = ps.map(|s| s.devices.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("已配对手机设备 ({})", devices.len()))
-                    .size(14.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text(format!("已配对手机设备 ({})", devices.len()), 14.0, tp.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !devices.is_empty()
@@ -3819,7 +3805,7 @@ fn render_mobile_pairing_tab(
                         } else {
                             "全部吊销"
                         },
-                        palette::SOFT_RED,
+                        crate::theme::active_palette().semantic_err,
                         false,
                         elapsed,
                     )
@@ -3836,7 +3822,7 @@ fn render_mobile_pairing_tab(
         if devices.is_empty() {
             ui.label(
                 RichText::new("当前没有已配对的手机设备。")
-                    .size(12.0)
+                    .size(12.5)
                     .color(tp.text_muted),
             );
         } else {
@@ -3851,14 +3837,11 @@ fn render_mobile_pairing_tab(
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(if dev.label.is_empty() {
+                                    crate::ui_kit::bold_text(if dev.label.is_empty() {
                                         dev.id.as_str()
                                     } else {
                                         dev.label.as_str()
-                                    })
-                                    .size(13.0)
-                                    .strong()
-                                    .color(tp.text_primary),
+                                    }, 12.5, tp.text_primary),
                                 );
                                 ui.label(
                                     RichText::new(format!(
@@ -3877,7 +3860,7 @@ fn render_mobile_pairing_tab(
                                     ui,
                                     Some(IconKind::Close),
                                     "吊销",
-                                    palette::SOFT_RED,
+                                    crate::theme::active_palette().semantic_err,
                                     false,
                                     elapsed,
                                 )
@@ -3982,10 +3965,7 @@ pub fn render_setup_wizard_overlay(
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("AgentSoul v4 首启 3 步引导")
-                        .size(17.5)
-                        .strong()
-                        .color(tp.text_primary),
+                    crate::ui_kit::bold_text("AgentSoul v4 首启 3 步引导", 16.0, tp.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if action_pill_button(
@@ -4053,7 +4033,7 @@ pub fn render_setup_wizard_overlay(
                             ui,
                             Some(IconKind::ChevronRight),
                             "下一步",
-                            palette::NEON_CYAN,
+                            crate::theme::active_palette().semantic_ok,
                             true,
                             elapsed,
                         )
@@ -4079,7 +4059,7 @@ pub fn render_setup_wizard_overlay(
                         } else {
                             "完成并启程"
                         },
-                        palette::NEON_CYAN,
+                        crate::theme::active_palette().semantic_ok,
                         true,
                         elapsed,
                     )
@@ -4106,7 +4086,7 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
 
     let p = ui.painter();
     let tray_accent = if step >= 2 {
-        palette::NEON_CYAN
+        crate::theme::active_palette().semantic_ok
     } else {
         tp.accent_secondary
     };
@@ -4134,9 +4114,9 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
         if seg_done {
             p.line_segment(
                 [a, b],
-                Stroke::new(5.0_f32, palette::with_alpha(palette::NEON_CYAN, 38)),
+                Stroke::new(5.0_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 38)),
             );
-            p.line_segment([a, b], Stroke::new(2.0_f32, palette::NEON_CYAN));
+            p.line_segment([a, b], Stroke::new(2.0_f32, crate::theme::active_palette().semantic_ok));
         } else {
             p.line_segment(
                 [a, b],
@@ -4165,13 +4145,13 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
                 Stroke::new(1.15_f32, palette::with_alpha(tp.accent_secondary, 150)),
             );
         } else if done {
-            p.circle_filled(c, 14.5, palette::with_alpha(palette::NEON_CYAN, 42));
+            p.circle_filled(c, 14.5, palette::with_alpha(crate::theme::active_palette().semantic_ok, 42));
         }
 
         let (fill, border_col) = if done {
             (
-                palette::mix_color(tp.bg_elevated, palette::NEON_CYAN, 0.40, 245),
-                palette::NEON_CYAN,
+                palette::mix_color(tp.bg_elevated, crate::theme::active_palette().semantic_ok, 0.40, 245),
+                crate::theme::active_palette().semantic_ok,
             )
         } else if active {
             (
@@ -4192,7 +4172,7 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
                 c,
                 Align2::CENTER_CENTER,
                 (idx + 1).to_string(),
-                FontId::proportional(11.5),
+                FontId::proportional(11.0),
                 if active {
                     tp.text_primary
                 } else {
@@ -4204,7 +4184,7 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
         let lbl_col = if active {
             tp.text_primary
         } else if done {
-            palette::NEON_CYAN
+            crate::theme::active_palette().semantic_ok
         } else {
             tp.text_muted
         };
@@ -4212,7 +4192,7 @@ fn render_wizard_stepper(ui: &mut Ui, step: u8, elapsed: f32) {
             pos2(c.x, label_y),
             Align2::CENTER_CENTER,
             *title,
-            FontId::proportional(11.8),
+            FontId::proportional(12.5),
             lbl_col,
         );
     }
@@ -4258,7 +4238,7 @@ fn render_wizard_step_model(
                 state.protocol = pr.to_string();
             }
         }
-        toggle_pill_switch(ui, &mut state.keyless, "本地免 Key 模式", palette::AURORA_TEAL);
+        toggle_pill_switch(ui, &mut state.keyless, "本地免 Key 模式", crate::theme::active_palette().accent_highlight);
     });
     ui.add_space(8.0);
 
@@ -4284,14 +4264,14 @@ fn render_wizard_step_model(
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("API Key (安全掩码输入)")
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.text_secondary),
             );
             if mini_chip(
                 ui,
                 if state.show_api_key { "隐藏" } else { "显示" },
                 state.show_api_key,
-                palette::AMBER,
+                crate::theme::active_palette().semantic_warn,
             )
             .clicked()
             {
@@ -4357,8 +4337,8 @@ fn render_wizard_step_hosts(
 
     for (id, name, desc, link_state) in resolve_five_hosts(harnesses) {
         let (col, st_lbl) = match link_state {
-            HostLinkState::Connected => (palette::NEON_CYAN, "已接入"),
-            HostLinkState::InstalledOnly => (palette::AMBER, "已安装"),
+            HostLinkState::Connected => (crate::theme::active_palette().semantic_ok, "已接入"),
+            HostLinkState::InstalledOnly => (crate::theme::active_palette().semantic_warn, "已安装"),
             HostLinkState::NotInstalled => (tp.text_muted, "未安装"),
         };
         Frame::NONE
@@ -4371,10 +4351,7 @@ fn render_wizard_step_hosts(
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(name)
-                                    .size(13.0)
-                                    .strong()
-                                    .color(tp.text_primary),
+                                crate::ui_kit::bold_text(name, 12.5, tp.text_primary),
                             );
                             mini_badge(ui, st_lbl, col);
                         });
@@ -4399,7 +4376,7 @@ fn render_wizard_step_hosts(
                             }),
                             if just_copied { "已复制" } else { "复制 MCP 配置" },
                             if just_copied {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
                                 tp.accent_secondary
                             },
@@ -4438,20 +4415,17 @@ fn render_wizard_step_launch(
             ir.center(),
             40.0,
             IconKind::Sparkles,
-            palette::NEON_CYAN,
+            crate::theme::active_palette().semantic_ok,
             elapsed,
         );
         ui.add_space(8.0);
         ui.label(
-            RichText::new("一切准备就绪，即将启程")
-                .size(17.0)
-                .strong()
-                .color(tp.text_primary),
+            crate::ui_kit::bold_text("一切准备就绪，即将启程", 16.0, tp.text_primary),
         );
         ui.add_space(6.0);
         ui.label(
             RichText::new("以下为本次首启向导配置核对，后续随时可在设置页精细微调")
-                .size(12.0)
+                .size(12.5)
                 .color(tp.text_secondary),
         );
     });
@@ -4478,13 +4452,13 @@ fn render_wizard_step_launch(
             let connected = harnesses.map(|h| h.connected_count).unwrap_or(0);
             let installed = harnesses.map(|h| h.installed_count).unwrap_or(0);
 
-            summary_line(ui, "对话模型", &model_disp, palette::NEON_CYAN);
-            summary_line(ui, "鉴权凭据", key_disp, palette::ICE_BLUE);
+            summary_line(ui, "对话模型", &model_disp, crate::theme::active_palette().semantic_ok);
+            summary_line(ui, "鉴权凭据", key_disp, crate::theme::active_palette().semantic_info);
             summary_line(
                 ui,
                 "平台宿主",
                 &format!("已接入 {connected} 个 · 本机检测到 {installed} 个"),
-                palette::VIOLET,
+                crate::theme::active_palette().accent_secondary,
             );
             summary_line(
                 ui,
@@ -4494,7 +4468,7 @@ fn render_wizard_step_launch(
                 } else {
                     "关闭"
                 },
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
             );
         });
 }
@@ -4581,16 +4555,10 @@ fn collect_model_suggestions(state: &SettingsPanelState) -> Vec<String> {
 
 pub(crate) fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
-    let slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 4.0).max(160.0));
-            add_contents(ui);
-        });
-    let rect = inner.response.rect;
-    let fill = palette::mix_color(tp.bg_card, accent, 0.045, 232);
-    paint_glass_panel_into_slot(ui.painter(), slot, rect, 14.0, fill, accent, true);
+    crate::ui_kit::block_card(ui, &tp, Some(accent), |ui| {
+        ui.set_min_width((ui.available_width() - 4.0).max(160.0));
+        add_contents(ui);
+    });
 }
 
 pub(crate) fn labeled_input_box(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
@@ -4621,84 +4589,20 @@ pub(crate) fn labeled_input_box(ui: &mut Ui, label: &str, buf: &mut String, hint
 
 pub(crate) fn mini_badge(ui: &mut Ui, text: &str, color: Color32) {
     let tp = active_palette();
-    Frame::NONE
-        .fill(palette::mix_color(tp.bg_card, color, 0.16, 215))
-        .stroke(Stroke::new(0.8_f32, palette::with_alpha(color, 130)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(color));
-        });
+    crate::ui_kit::semantic_badge(ui, &tp, text, color);
 }
 
 pub(crate) fn mini_chip(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
     let tp = active_palette();
-    let font = FontId::proportional(11.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let w = (galley.size().x + 18.0).ceil();
-    let h = 24.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("set_chip_hov"), resp.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("set_chip_act"), active, 0.16);
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let cr = CornerRadius::same(11);
-        let active_base = palette::mix_color(tp.bg_elevated, tp.accent_primary, 0.12, 240);
-        let hover_base = palette::mix_color(tp.bg_elevated, tp.accent_secondary, 0.08, 232);
-        let fill = if act > 0.03 {
-            palette::mix_color(active_base, accent, 0.22 * act + 0.05 * hov, 232)
-        } else {
-            palette::mix_color(
-                tp.bg_card,
-                hover_base,
-                hov,
-                (184.0 + 44.0 * hov) as u8,
-            )
-        };
-        let border = if act > 0.03 {
-            palette::with_alpha(accent, (112.0 + 95.0 * act) as u8)
-        } else {
-            palette::mix_color(
-                tp.border_glass,
-                accent,
-                0.45 * hov,
-                (118.0 + 55.0 * hov) as u8,
-            )
-        };
-        p.rect_filled(rect, cr, fill);
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-        p.galley(
-            pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            palette::mix_color(
-                tp.text_secondary,
-                tp.text_primary,
-                (act + hov * 0.75).clamp(0.0, 1.0),
-                255,
-            ),
-        );
-    }
-    resp
+    crate::ui_kit::interactive_chip(ui, &tp, label, active, accent)
 }
 
 fn summary_line(ui: &mut Ui, key: &str, val: &str, val_col: Color32) {
     let tp = active_palette();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(12.0).color(tp.text_muted));
+        ui.label(RichText::new(key).size(12.5).color(tp.text_muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(val).size(12.5).strong().color(val_col));
+            ui.label(crate::ui_kit::bold_text(val, 12.5, val_col));
         });
     });
     ui.add_space(4.0);
@@ -4736,23 +4640,20 @@ fn render_dual_theme_gallery_section(
                 ir.center(),
                 17.0,
                 match cur {
-                    ThemeId::YanqingObsidian => IconKind::Butterfly,
+                    ThemeId::AstralLiquidGlass => IconKind::MoonGlass,
+                    ThemeId::NeoCeladonEditorial => IconKind::CeladonLeaf,
+                    ThemeId::KineticMonolith => IconKind::Layers,
                     ThemeId::DeepSeekWhale => IconKind::Whale,
-                    ThemeId::MoonlightGlass => IconKind::MoonGlass,
-                    ThemeId::CeladonLight => IconKind::CeladonLeaf,
                 },
                 tp.accent_primary,
                 elapsed,
             );
             ui.label(
-                RichText::new("四界沉浸主题画廊")
-                    .size(15.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("一母多相 · 四界旗舰主题画廊", 16.0, tp.text_primary),
             );
             mini_badge(ui, cur.display_name(), tp.accent_secondary);
             ui.label(
-                RichText::new("点击切换或按 Ctrl+Shift+T 即时热重载全站琉璃色板、浅色宣纸与 Live2D 舞台，并自动持久化保存")
+                RichText::new("点击切换或按 Ctrl+Shift+T 即时热重载全站语义色板、切角与光学玻璃材质，并自动持久化保存")
                     .size(11.0)
                     .color(tp.text_muted),
             );
@@ -4810,52 +4711,52 @@ fn render_theme_world_card(
         .animate_bool_with_time(resp.id.with("theme_card_sel"), is_active, 0.20);
 
     let (title, tagline, desc, icon, swatches) = match target {
-        ThemeId::YanqingObsidian => (
-            "墨曜蝶影 · Obsidian",
-            "冰蓝渐紫 · 蓝紫晶蝶 · 墨曜天文书房",
-            "冰蓝紫晶长发、蓝紫晶蝶发饰、深空夜帷星盘与暖灯书房氛围，冷静澄澈的黑曜石极光主场。",
-            IconKind::Butterfly,
+        ThemeId::AstralLiquidGlass => (
+            "星穹液璃书房 · Astral",
+            "墨曜阶梯 · 冰蝶蓝星纱紫 · 液态玻璃",
+            "92% 低饱和墨曜深空阶梯搭配冰蝶蓝、星纱紫与暖灯琥珀高光，光学液态玻璃折射与高对比夜间排印。",
+            IconKind::MoonGlass,
             [
-                tpal.bg_void,
+                tpal.surface_0,
                 tpal.accent_primary,
                 tpal.accent_secondary,
-                tpal.accent_highlight,
+                tpal.accent_warm,
+            ],
+        ),
+        ThemeId::NeoCeladonEditorial => (
+            "天青宋韵编辑部 · Celadon",
+            "暖月白宣纸 · 松烟墨 · 汝窑青瓷与朱砂印",
+            "93% 暖月白宣纸与松烟墨高对比正文，搭配汝窑深青瓷、远山靛与克制朱砂篆印点缀的白昼旗舰界面。",
+            IconKind::CeladonLeaf,
+            [
+                tpal.surface_0,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.seal_red,
+            ],
+        ),
+        ThemeId::KineticMonolith => (
+            "玄曜精密仪轨 · Monolith",
+            "零偏色纯碳黑 · 翡翠玉青 · 45度精密斜切",
+            "93% 零偏色纯碳黑灰精密表面搭配翡翠玉青与冷电蓝，卡片与容器自动启用 45° 斜切角与工业方括号角标。",
+            IconKind::Layers,
+            [
+                tpal.surface_0,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.semantic_err,
             ],
         ),
         ThemeId::DeepSeekWhale => (
-            "大肥鱼 · 深海鲸歌",
-            "钴蓝鲸尾 · 海沫气泡 · 深海鎏金水殿",
-            "钴蓝波浪长发、呆毛与鲸鳍耳、白围裙小蓝鲸、深海丁达尔光束与鎏金潮汐环，通透灵动的深海主场。",
+            "深海鲸歌 v2 · Whale",
+            "低噪深海梯阶 · 清爽鲸歌蓝 · 鎏金潮汐",
+            "全面重制的低噪深海深蓝阶梯与清爽鲸歌青蓝主色，搭配海沫光效与鎏金贝壳点缀，通透灵动。",
             IconKind::Whale,
             [
-                tpal.bg_void,
+                tpal.surface_0,
                 tpal.accent_primary,
                 tpal.accent_secondary,
-                tpal.accent_highlight,
-            ],
-        ),
-        ThemeId::MoonlightGlass => (
-            "星穹月光 · 液态玻璃",
-            "午夜靛紫 · 冰蓝蝶紫虹彩 · 星穹月晕",
-            "深邃午夜靛紫虚空搭配液态冰蓝与蝶紫虹彩玻璃描边、薄纱月晕高光与晶莹银白高对比排版。",
-            IconKind::MoonGlass,
-            [
-                tpal.bg_void,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.accent_highlight,
-            ],
-        ),
-        ThemeId::CeladonLight => (
-            "月白青釉 · 浅色宣纸",
-            "宋瓷影青 · 温润宣纸琉璃 · 墨韵高对比",
-            "明净月白宣纸与影青玉釉浅色玻璃表面，搭配宋瓷翠绿与靛石板点缀、超过 7:1 对比度的深墨排版。",
-            IconKind::CeladonLeaf,
-            [
-                tpal.bg_void,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.text_primary,
+                tpal.accent_warm,
             ],
         ),
     };
@@ -4947,14 +4848,11 @@ fn render_theme_world_card(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(
-                RichText::new(title)
-                    .size(14.5)
-                    .strong()
-                    .color(tpal.text_primary),
+                crate::ui_kit::bold_text(title, 14.0, tpal.text_primary),
             );
             ui.label(
                 RichText::new(tagline)
-                    .size(10.8)
+                    .size(11.0)
                     .color(tpal.accent_secondary),
             );
         });
@@ -4970,7 +4868,7 @@ fn render_theme_world_card(
     inner_ui.add_space(8.0);
     inner_ui.label(
         RichText::new(desc)
-            .size(11.6)
+            .size(11.0)
             .color(tpal.text_secondary),
     );
 
@@ -4979,7 +4877,7 @@ fn render_theme_world_card(
     inner_ui.horizontal(|ui| {
         ui.label(
             RichText::new("色板预览")
-                .size(10.5)
+                .size(11.0)
                 .color(tpal.text_muted),
         );
         ui.add_space(4.0);
@@ -4995,7 +4893,7 @@ fn render_theme_world_card(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(target.as_str())
-                    .size(10.0)
+                    .size(11.0)
                     .monospace()
                     .color(tpal.text_muted),
             );
@@ -5018,7 +4916,7 @@ fn render_soul_ark_tab(
     let tp = active_palette();
 
     // ── 1. 一键脱敏导出区 ───────────────────────────────────────────────────
-    glass_section_box(ui, palette::AURORA_TEAL, |ui| {
+    glass_section_box(ui, crate::theme::active_palette().accent_highlight, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
             paint_icon(
@@ -5026,21 +4924,18 @@ fn render_soul_ark_tab(
                 ir.center(),
                 18.5,
                 IconKind::ArkShield,
-                palette::AURORA_TEAL,
+                crate::theme::active_palette().accent_highlight,
                 elapsed,
             );
             ui.label(
-                RichText::new("Soul Ark 灵魂方舟迁徙中心")
-                    .size(15.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("Soul Ark 灵魂方舟迁徙中心", 16.0, tp.text_primary),
             );
-            mini_badge(ui, "零凭据泄露认证", palette::NEON_CYAN);
+            mini_badge(ui, "零凭据泄露认证", crate::theme::active_palette().semantic_ok);
         });
         ui.add_space(5.0);
         ui.label(
             RichText::new("一键打包导出《墨》账本、会话归档、图谱元数据与主题偏好，全程剥离 API Key / Token 等敏感凭据并签发 SHA-256 完整性清单。")
-                .size(11.5)
+                .size(11.0)
                 .color(tp.text_secondary),
         );
         ui.add_space(10.0);
@@ -5070,7 +4965,7 @@ fn render_soul_ark_tab(
                     } else {
                         "导出灵魂方舟"
                     },
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                     true,
                     elapsed,
                 )
@@ -5100,7 +4995,7 @@ fn render_soul_ark_tab(
     ui.add_space(12.0);
 
     // ── 2. SHA-256 完整性校验 & 安全恢复/预演区 ──────────────────────────────
-    glass_section_box(ui, palette::ICE_BLUE, |ui| {
+    glass_section_box(ui, crate::theme::active_palette().semantic_info, |ui| {
         ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
             paint_icon(
@@ -5108,20 +5003,17 @@ fn render_soul_ark_tab(
                 ir.center(),
                 16.0,
                 IconKind::DualCoreShield,
-                palette::ICE_BLUE,
+                crate::theme::active_palette().semantic_info,
                 elapsed,
             );
             ui.label(
-                RichText::new("完整性 SHA-256 校验与安全恢复")
-                    .size(14.5)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text("完整性 SHA-256 校验与安全恢复", 14.0, tp.text_primary),
             );
         });
         ui.add_space(5.0);
         ui.label(
             RichText::new("建议先执行「SHA-256 校验」与「演练预检 (Dry Run)」，确认零篡改与零凭据泄露后再执行正式恢复。")
-                .size(11.3)
+                .size(11.0)
                 .color(tp.text_secondary),
         );
         ui.add_space(9.0);
@@ -5154,7 +5046,7 @@ fn render_soul_ark_tab(
                 } else {
                     "SHA-256 校验"
                 },
-                palette::ICE_BLUE,
+                crate::theme::active_palette().semantic_info,
                 has_path && !state.ark_verify_busy,
                 elapsed,
             )
@@ -5174,7 +5066,7 @@ fn render_soul_ark_tab(
                 } else {
                     "演练预检 (Dry Run)"
                 },
-                palette::AMBER,
+                crate::theme::active_palette().semantic_warn,
                 has_path && !state.ark_import_busy,
                 elapsed,
             )
@@ -5202,7 +5094,7 @@ fn render_soul_ark_tab(
                 } else {
                     "执行恢复"
                 },
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 has_path && !state.ark_import_busy,
                 elapsed,
             )
@@ -5251,9 +5143,9 @@ fn render_ark_result_card(
     let valid_flag = ark.valid.unwrap_or(ark.ok && ark.errors.is_empty());
     let healthy = ark.ok && valid_flag && !ark.blocked && leaks == 0 && ark.errors.is_empty();
     let accent = if healthy {
-        palette::NEON_CYAN
+        crate::theme::active_palette().semantic_ok
     } else {
-        palette::SOFT_RED
+        crate::theme::active_palette().semantic_err
     };
 
     Frame::NONE
@@ -5273,24 +5165,21 @@ fn render_ark_result_card(
                     elapsed,
                 );
                 ui.label(
-                    RichText::new(heading)
-                        .size(12.8)
-                        .strong()
-                        .color(accent),
+                    crate::ui_kit::bold_text(heading, 12.5, accent),
                 );
                 if leaks == 0 {
-                    mini_badge(ui, "零凭据泄露认证 (0 项)", palette::NEON_CYAN);
+                    mini_badge(ui, "零凭据泄露认证 (0 项)", crate::theme::active_palette().semantic_ok);
                 } else {
-                    mini_badge(ui, &format!("检出凭据风险 {leaks} 项"), palette::SOFT_RED);
+                    mini_badge(ui, &format!("检出凭据风险 {leaks} 项"), crate::theme::active_palette().semantic_err);
                 }
                 if let Some(fc) = ark.files_checked {
-                    mini_badge(ui, &format!("核验 {fc} 文件"), palette::ICE_BLUE);
+                    mini_badge(ui, &format!("核验 {fc} 文件"), crate::theme::active_palette().semantic_info);
                 }
                 if ark.dry_run {
-                    mini_badge(ui, "Dry Run", palette::AMBER);
+                    mini_badge(ui, "Dry Run", crate::theme::active_palette().semantic_warn);
                 }
                 if ark.blocked {
-                    mini_badge(ui, "已安全拦截", palette::SOFT_RED);
+                    mini_badge(ui, "已安全拦截", crate::theme::active_palette().semantic_err);
                 }
             });
 
@@ -5304,7 +5193,7 @@ fn render_ark_result_card(
                             .monospace()
                             .color(tp.text_primary),
                     );
-                    if mini_chip(ui, "复制路径", false, palette::ICE_BLUE).clicked() {
+                    if mini_chip(ui, "复制路径", false, crate::theme::active_palette().semantic_info).clicked() {
                         ui.ctx().copy_text(path.to_string());
                         state.copied_hint = Some(("已复制 Soul Ark 方舟路径".to_string(), elapsed + 2.2));
                     }
@@ -5317,11 +5206,11 @@ fn render_ark_result_card(
                     ui.label(RichText::new("Manifest SHA-256:").size(11.0).color(tp.text_muted));
                     ui.label(
                         RichText::new(sha)
-                            .size(10.8)
+                            .size(11.0)
                             .monospace()
-                            .color(palette::AURORA_TEAL),
+                            .color(crate::theme::active_palette().accent_highlight),
                     );
-                    if mini_chip(ui, "复制摘要", false, palette::AURORA_TEAL).clicked() {
+                    if mini_chip(ui, "复制摘要", false, crate::theme::active_palette().accent_highlight).clicked() {
                         ui.ctx().copy_text(sha.to_string());
                         state.copied_hint = Some(("已复制 SHA-256 校验摘要".to_string(), elapsed + 2.2));
                     }
@@ -5334,7 +5223,7 @@ fn render_ark_result_card(
                     ui.label(RichText::new("恢复回执:").size(11.0).color(tp.text_muted));
                     ui.label(
                         RichText::new(receipt)
-                            .size(10.8)
+                            .size(11.0)
                             .monospace()
                             .color(tp.text_secondary),
                     );
@@ -5353,7 +5242,7 @@ fn render_ark_result_card(
                                 Value::Bool(b) => if *b { "是" } else { "否" }.to_string(),
                                 other => other.to_string(),
                             };
-                            mini_badge(ui, &format!("{k}: {val_txt}"), palette::ICE_BLUE);
+                            mini_badge(ui, &format!("{k}: {val_txt}"), crate::theme::active_palette().semantic_info);
                         }
                     });
                 }
@@ -5365,16 +5254,16 @@ fn render_ark_result_card(
                 for err in &ark.errors {
                     ui.label(
                         RichText::new(format!("异常项: {err}"))
-                            .size(11.2)
-                            .color(palette::SOFT_RED),
+                            .size(11.0)
+                            .color(crate::theme::active_palette().semantic_err),
                     );
                 }
             } else if let Some(err) = ark.error.as_deref().filter(|s| !s.trim().is_empty()) {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("错误详情: {err}"))
-                        .size(11.2)
-                        .color(palette::SOFT_RED),
+                        .size(11.0)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             }
         });
@@ -5537,7 +5426,7 @@ mod settings_p0_tests {
             });
             assert!(!out.shapes.is_empty());
         }
-        set_active_theme(ThemeId::YanqingObsidian);
+        set_active_theme(ThemeId::AstralLiquidGlass);
     }
 
     #[test]
@@ -5903,6 +5792,6 @@ mod settings_p0_tests {
             });
             assert!(!out.shapes.is_empty());
         }
-        set_active_theme(ThemeId::YanqingObsidian);
+        set_active_theme(ThemeId::AstralLiquidGlass);
     }
 }

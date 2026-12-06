@@ -1,3 +1,4 @@
+mod cognitive_panel;
 mod committee_panel;
 mod dejavu_panel;
 mod echo_panel;
@@ -5,18 +6,22 @@ mod echo_doctor_panel;
 mod echo_hmm_panel;
 mod federation_panel;
 mod plugins_panel;
+mod team_panel;
 mod vital_panel;
 
+pub use cognitive_panel::render_cognitive_panel;
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
 pub use federation_panel::render_federation_panel;
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
+pub use team_panel::{render_team_panel, TeamKindFilter};
 pub use vital_panel::{render_vital_panel, render_vital_panel_with_state};
 
 use crate::api::{ApiExtEvent, EchoSurface, SearchMode};
 use crate::models::{
-    AutonomyResponse, AvatarsListResponse, CleanupResponse, CommitteeGraphResponse,
+    AutonomyResponse, AvatarsListResponse, CleanupResponse, CognitiveOverviewResponse,
+    CognitiveQueryResponse, CognitiveTimelineEvent, CommitteeGraphResponse,
     CommitteeOverviewResponse, DejaVuCard, DejaVuContinuityStatusResponse, DejaVuEvent,
     DejaVuRecallResponse, DejaVuSeed, DejaVuStatusResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
@@ -29,13 +34,14 @@ use crate::models::{
     IndexSyncTriggerResponse, LedgerAppendResponse, LedgerItem, LedgerStatsResponse,
     LedgerTraceResponse, McpHubActionResponse, McpHubStatusResponse, OrgansResponse,
     PluginSnapshot, PluginsViewResponse, SearchResponse, StorageMaintainResponse,
-    SwarmOverviewResponse, TieredStorageHealthResponse, VitalsResponse,
+    SwarmOverviewResponse, TeamInstanceDetailResponse, TeamInstanceItem, TeamOverviewResponse,
+    TieredStorageHealthResponse, VitalsResponse,
 };
 use crate::theme::{active_palette, palette};
-use crate::ui_kit::{paint_glass_panel_into_slot, paint_icon, IconKind};
+use crate::ui_kit::{paint_icon, IconKind};
 use egui::text::LayoutJob;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin,
     Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
 use serde_json::Value;
@@ -152,8 +158,12 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "清空缓存",
     "双核互备自愈看护",
     "MCP Client Hub 外部服务器管理",
+    "新增 MCP Server",
+    "添加并连接",
     "一键重连",
     "断开连接",
+    "移除",
+    "确认移除",
     "刷新 MCP Hub",
     // ⑤ Federation
     "跨平台联邦星图",
@@ -186,6 +196,23 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "刷新监控",
     "打开 Web 监控",
     "打开工作台",
+    // ⑧ v2.2 原生融合团队指挥台与认知哨兵
+    "智能体团队指挥台 (Swarm x Committee)",
+    "全部团队",
+    "Swarm 编队",
+    "Committee 委员会",
+    "刷新团队",
+    "DAG 活跃波次总览",
+    "发送 Steer",
+    "终止团队",
+    "确认终止",
+    "认知哨兵 (DejaVu 3.0 x HMM 融合观察窗)",
+    "刷新认知状态",
+    "HMM 5 态归一化概率分布",
+    "融合检索",
+    "采纳",
+    "忽略",
+    "统一认知时间线",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,11 +266,11 @@ impl EchoSubTab {
         match self {
             Self::Search => tp.accent_secondary,
             Self::StarMap => tp.accent_highlight,
-            Self::Ledger => palette::AURORA_TEAL,
+            Self::Ledger => crate::theme::active_palette().accent_highlight,
             Self::Hmm => tp.accent_primary,
-            Self::IndexSync => palette::NEON_CYAN,
-            Self::Doctor => palette::AMBER,
-            Self::Diary => palette::ROSE_GOLD,
+            Self::IndexSync => crate::theme::active_palette().semantic_ok,
+            Self::Doctor => crate::theme::active_palette().semantic_warn,
+            Self::Diary => crate::theme::active_palette().seal_red,
         }
     }
 }
@@ -278,8 +305,8 @@ impl VitalSubTab {
         let tp = active_palette();
         match self {
             Self::Overview => tp.accent_secondary,
-            Self::Huanqi => palette::AMBER,
-            Self::Autonomy => palette::NEON_CYAN,
+            Self::Huanqi => crate::theme::active_palette().semantic_warn,
+            Self::Autonomy => crate::theme::active_palette().semantic_ok,
         }
     }
 }
@@ -313,8 +340,8 @@ impl DejaVuSubTab {
     pub fn accent(self) -> Color32 {
         let tp = active_palette();
         match self {
-            Self::Cards => palette::NEON_CYAN,
-            Self::Continuity => palette::AMBER,
+            Self::Cards => crate::theme::active_palette().semantic_ok,
+            Self::Continuity => crate::theme::active_palette().semantic_warn,
             Self::SeedsEvents => tp.accent_primary,
         }
     }
@@ -349,8 +376,8 @@ impl CommitteeSubTab {
     pub fn accent(self) -> Color32 {
         let tp = active_palette();
         match self {
-            Self::StateMachine => palette::ROSE_GOLD,
-            Self::Dag => palette::ICE_BLUE,
+            Self::StateMachine => crate::theme::active_palette().seal_red,
+            Self::Dag => crate::theme::active_palette().semantic_info,
             Self::SwarmAudit => tp.accent_primary,
         }
     }
@@ -381,10 +408,10 @@ impl HmmWindowPhase {
         let tp = active_palette();
         match self {
             Self::Observing => tp.accent_secondary,
-            Self::Loaded => palette::NEON_CYAN,
-            Self::Held => palette::AURORA_TEAL,
+            Self::Loaded => crate::theme::active_palette().semantic_ok,
+            Self::Held => crate::theme::active_palette().accent_highlight,
             Self::Updated => tp.accent_primary,
-            Self::Unloaded => palette::AMBER,
+            Self::Unloaded => crate::theme::active_palette().semantic_warn,
         }
     }
 }
@@ -498,18 +525,19 @@ impl StarMapState {
     }
 }
 
-const LEDGER_STAR_GRAY: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
-
-pub(super) const LEDGER_TYPES: [(&str, &str, Color32); 8] = [
-    ("fact", "事实", palette::ICE_BLUE),
-    ("gain", "得", palette::NEON_CYAN),
-    ("promise", "承诺", palette::AMBER),
-    ("lead", "主导", palette::VIOLET),
-    ("loss", "失", palette::SOFT_RED),
-    ("shelved", "搁置", LEDGER_STAR_GRAY),
-    ("container", "容器", palette::AURORA_TEAL),
-    ("persona", "人格", palette::ROSE_GOLD),
-];
+pub(super) fn ledger_types() -> [(&'static str, &'static str, Color32); 8] {
+    let tp = active_palette();
+    [
+        ("fact", "事实", tp.semantic_info),
+        ("gain", "得", tp.semantic_ok),
+        ("promise", "承诺", tp.semantic_warn),
+        ("lead", "主导", tp.accent_secondary),
+        ("loss", "失", tp.semantic_err),
+        ("shelved", "搁置", tp.text_muted),
+        ("container", "容器", tp.accent_highlight),
+        ("persona", "人格", tp.seal_red),
+    ]
+}
 
 pub struct PanelsState {
     // ── ECHO / 3D 记忆星图 / 《墨》 / HMM / 索引 / 体检 / 日记 7 子页状态 ──
@@ -649,6 +677,15 @@ pub struct PanelsState {
     pub mcp_hub_busy: bool,
     pub mcp_hub_last_action: Option<McpHubActionResponse>,
     pub mcp_hub_error: Option<String>,
+    pub mcp_add_open: bool,
+    pub mcp_add_id: String,
+    pub mcp_add_name: String,
+    pub mcp_add_transport: String,
+    pub mcp_add_target: String,
+    pub mcp_add_args: String,
+    pub mcp_add_env: String,
+    pub mcp_add_error: Option<String>,
+    pub mcp_confirm_remove_id: Option<String>,
 
     // ── 跨平台联邦星图 & 自愈投递台状态 ────────────────────────────────────
     pub fed_peers: Vec<FederationPeer>,
@@ -723,6 +760,33 @@ pub struct PanelsState {
     pub swarm_overview: Option<SwarmOverviewResponse>,
     pub committee_selected_id: Option<String>,
     pub committee_graph: Option<CommitteeGraphResponse>,
+
+    // ── v2.2 子 Tab 弹簧动效池 + 原生融合团队指挥台 (/api/team/*) + 认知哨兵 (/api/cognitive/*) ──
+    pub sub_tab_springs: crate::ui_motion::SpringPool,
+
+    pub team_loaded: bool,
+    pub team_auto_refresh: bool,
+    pub team_filter: TeamKindFilter,
+    pub team_search: String,
+    pub team_error: Option<String>,
+    pub team_overview: Option<TeamOverviewResponse>,
+    pub team_instances: Vec<TeamInstanceItem>,
+    pub team_selected: Option<(String, String)>,
+    pub team_detail: Option<TeamInstanceDetailResponse>,
+    pub team_steer_target: Option<String>,
+    pub team_steer_input: String,
+    pub team_action_busy: bool,
+    pub team_kill_confirm: Option<String>,
+
+    pub cognitive_loaded: bool,
+    pub cognitive_error: Option<String>,
+    pub cognitive_overview: Option<CognitiveOverviewResponse>,
+    pub cognitive_query_input: String,
+    pub cognitive_query_busy: bool,
+    pub cognitive_query_result: Option<CognitiveQueryResponse>,
+    pub cognitive_timeline_source: Option<String>,
+    pub cognitive_timeline: Vec<CognitiveTimelineEvent>,
+    pub cognitive_feedback_marks: BTreeMap<String, String>,
 }
 
 impl Default for PanelsState {
@@ -853,6 +917,15 @@ impl Default for PanelsState {
             mcp_hub_busy: false,
             mcp_hub_last_action: None,
             mcp_hub_error: None,
+            mcp_add_open: false,
+            mcp_add_id: String::new(),
+            mcp_add_name: String::new(),
+            mcp_add_transport: "stdio".to_string(),
+            mcp_add_target: String::new(),
+            mcp_add_args: String::new(),
+            mcp_add_env: String::new(),
+            mcp_add_error: None,
+            mcp_confirm_remove_id: None,
 
             fed_peers: Vec::new(),
             fed_inbox_peer: "dsh".to_string(),
@@ -920,6 +993,32 @@ impl Default for PanelsState {
             swarm_overview: None,
             committee_selected_id: None,
             committee_graph: None,
+
+            sub_tab_springs: crate::ui_motion::SpringPool::new(),
+
+            team_loaded: false,
+            team_auto_refresh: true,
+            team_filter: TeamKindFilter::All,
+            team_search: String::new(),
+            team_error: None,
+            team_overview: None,
+            team_instances: Vec::new(),
+            team_selected: None,
+            team_detail: None,
+            team_steer_target: None,
+            team_steer_input: String::new(),
+            team_action_busy: false,
+            team_kill_confirm: None,
+
+            cognitive_loaded: false,
+            cognitive_error: None,
+            cognitive_overview: None,
+            cognitive_query_input: String::new(),
+            cognitive_query_busy: false,
+            cognitive_query_result: None,
+            cognitive_timeline_source: None,
+            cognitive_timeline: Vec::new(),
+            cognitive_feedback_marks: BTreeMap::new(),
         }
     }
 }
@@ -1428,6 +1527,17 @@ impl PanelsState {
                         }
                         self.mcp_hub_last_action = Some(v.clone());
                         if v.ok {
+                            if action == "add" {
+                                self.mcp_add_open = false;
+                                self.mcp_add_id.clear();
+                                self.mcp_add_name.clear();
+                                self.mcp_add_target.clear();
+                                self.mcp_add_args.clear();
+                                self.mcp_add_env.clear();
+                                self.mcp_add_error = None;
+                            } else if action.starts_with("remove:") {
+                                self.mcp_confirm_remove_id = None;
+                            }
                             Some((format!("MCP Hub 操作完成: {action}"), true))
                         } else {
                             let err = v
@@ -1620,6 +1730,134 @@ impl PanelsState {
                 }
                 Err(_) => None,
             },
+            // ── v2.2 原生融合智能体团队 (/api/team/*) & 认知哨兵 (/api/cognitive/*) ──
+            ApiExtEvent::TeamOverview(res) => match res {
+                Ok(v) => {
+                    self.team_error = v.error.clone();
+                    if self.team_instances.is_empty() && !v.instances.is_empty() {
+                        self.team_instances = v.instances.clone();
+                    }
+                    self.team_overview = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.team_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::TeamInstances(res) => match res {
+                Ok(v) => {
+                    self.team_error = v.error.clone();
+                    self.team_instances = v.instances.clone();
+                    None
+                }
+                Err(e) => {
+                    self.team_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::TeamDetail { kind, id, result } => match result {
+                Ok(v) => {
+                    self.team_error = v.error.clone();
+                    if self.team_selected.as_ref() == Some(&(kind.clone(), id.clone())) {
+                        self.team_detail = Some(v.clone());
+                    }
+                    None
+                }
+                Err(e) => {
+                    self.team_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::TeamSteered { result, .. } => {
+                self.team_action_busy = false;
+                match result {
+                    Ok(v) if v.ok => Some((
+                        v.message
+                            .clone()
+                            .unwrap_or_else(|| "已向智能体团队注入 Steer 纠偏指令".to_string()),
+                        true,
+                    )),
+                    Ok(v) => Some((
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| "团队 Steer 指令未生效".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("发送团队 Steer 失败: {e}"), false)),
+                }
+            }
+            ApiExtEvent::TeamKilled { result, .. } => {
+                self.team_action_busy = false;
+                match result {
+                    Ok(v) if v.ok => Some((
+                        v.message
+                            .clone()
+                            .unwrap_or_else(|| "已执行团队/分身安全终止".to_string()),
+                        true,
+                    )),
+                    Ok(v) => Some((
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| "终止操作未生效".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("终止团队实例失败: {e}"), false)),
+                }
+            }
+            ApiExtEvent::CognitiveOverview(res) => match res {
+                Ok(v) => {
+                    self.cognitive_error = v.error.clone();
+                    self.cognitive_overview = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.cognitive_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::CognitiveQuery(res) => {
+                self.cognitive_query_busy = false;
+                match res {
+                    Ok(v) => {
+                        self.cognitive_error = v.error.clone();
+                        self.cognitive_query_result = Some(v.clone());
+                        None
+                    }
+                    Err(e) => {
+                        self.cognitive_error = Some(e.clone());
+                        Some((format!("认知融合检索失败: {e}"), false))
+                    }
+                }
+            }
+            ApiExtEvent::CognitiveTimeline(res) => match res {
+                Ok(v) => {
+                    self.cognitive_error = v.error.clone();
+                    self.cognitive_timeline = v.events.clone();
+                    None
+                }
+                Err(e) => {
+                    self.cognitive_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::CognitiveFeedback(res) => match res {
+                Ok(v) if v.ok => {
+                    let act = if v.action.is_empty() {
+                        "已记录".to_string()
+                    } else {
+                        v.action.clone()
+                    };
+                    Some((format!("已提交认知反哺权重更新 ({act})"), true))
+                }
+                Ok(v) => Some((
+                    v.error
+                        .clone()
+                        .unwrap_or_else(|| "提交认知反哺失败".to_string()),
+                    false,
+                )),
+                Err(e) => Some((format!("提交认知反哺失败: {e}"), false)),
+            },
             _ => None,
         }
     }
@@ -1811,31 +2049,14 @@ impl PanelsState {
 // 双主题自适应高定暗玻璃公共组件 & 矢量绘制辅助（全模块共用）
 // ════════════════════════════════════════════════════════════════════════════
 
-/// 双主题自适应暗玻璃容器卡片（自动响应「墨曜蝶影」与「大肥鱼·深海鲸歌」双主题色板）。
+/// 四界自适应液态光学玻璃容器卡片（统一收敛委托至 `ui_kit::block_card` + OpenGL 3.3 Liquid Glass）。
 pub(super) fn themed_glass_card(
     ui: &mut Ui,
     accent: Option<Color32>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
-    let bg_slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE
-        .inner_margin(Margin::same(14))
-        .show(ui, add_contents);
-    let rect = inner.response.rect;
-    let accent_col = accent.unwrap_or(tp.accent_secondary);
-    let fill = accent
-        .map(|c| palette::mix_color(tp.bg_card, c, 0.055, 228))
-        .unwrap_or(tp.bg_glass);
-    paint_glass_panel_into_slot(
-        ui.painter(),
-        bg_slot,
-        rect,
-        14.0,
-        fill,
-        accent_col,
-        accent.is_some(),
-    );
+    crate::ui_kit::block_card(ui, &tp, accent, add_contents);
 }
 
 /// 左侧带 3px 语义色发光竖条的高定暗玻璃卡片（自动跟随双主题底色与边框）。
@@ -1873,7 +2094,11 @@ pub(super) fn render_semantic_accent_card(
     shapes.push(Shape::rect_filled(
         rect.expand2(vec2(1.0, 1.8)).translate(vec2(0.0, 2.2)),
         CornerRadius::same(14),
-        Color32::from_rgba_unmultiplied(2, 4, 10, 84),
+        if tp.is_light {
+            Color32::from_rgba_unmultiplied(26, 38, 34, 24)
+        } else {
+            Color32::from_rgba_unmultiplied(2, 4, 10, 84)
+        },
     ));
     shapes.push(Shape::rect_filled(rect, cr, fill));
     if rect.width() > 36.0 {
@@ -1886,7 +2111,7 @@ pub(super) fn render_semantic_accent_card(
             Stroke::new(
                 1.0_f32,
                 palette::mix_color(
-                    palette::STARLIGHT,
+                    crate::theme::active_palette().specular_rim,
                     accent,
                     0.45,
                     if highlighted { 112 } else { 64 },
@@ -1918,14 +2143,13 @@ pub(super) fn render_semantic_accent_card(
         shapes.push(Shape::rect_filled(
             core_rect,
             CornerRadius::same(1),
-            palette::with_alpha(palette::STARLIGHT, if highlighted { 165 } else { 110 }),
+            palette::with_alpha(crate::theme::active_palette().specular_rim, if highlighted { 165 } else { 110 }),
         ));
     }
     ui.painter().set(bg_slot, Shape::Vec(shapes));
 }
 
 pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, elapsed: f32) {
-    let tp = active_palette();
     let col = phase.color();
     let short_zh = match phase {
         HmmWindowPhase::Observing => "观察中",
@@ -1941,10 +2165,11 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
         HmmWindowPhase::Updated => "updated",
         HmmWindowPhase::Unloaded => "unloaded",
     };
+    let tp = active_palette();
     let text = format!("{short_zh} · {code_en}");
     let galley = ui
         .painter()
-        .layout_no_wrap(text, FontId::proportional(11.5), palette::STARLIGHT);
+        .layout_no_wrap(text, FontId::proportional(11.0), tp.text_primary);
     let w = (26.0 + galley.size().x + 12.0).ceil();
     let h = 26.0_f32;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -1981,7 +2206,7 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
             p.circle_filled(dc, 5.0, palette::with_alpha(col, 42));
         }
         p.circle_filled(dc, 3.1, col);
-        p.circle_filled(dc + vec2(-0.8, -0.8), 1.1, palette::STARLIGHT);
+        p.circle_filled(dc + vec2(-0.8, -0.8), 1.1, crate::theme::active_palette().specular_rim);
 
         p.galley(
             pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
@@ -2058,22 +2283,22 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 palette::with_alpha(scol, (58.0 * pulse) as u8),
             );
             p.circle_filled(c, 4.4, scol);
-            p.circle_filled(c, 1.9, palette::STARLIGHT);
+            p.circle_filled(c, 1.9, crate::theme::active_palette().specular_rim);
             p.text(
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(9.8),
+                FontId::proportional(11.0),
                 scol,
             );
         } else if i < cur_idx {
             p.circle_filled(c, 3.6, palette::with_alpha(scol, 185));
-            p.circle_filled(c, 1.4, palette::with_alpha(palette::STARLIGHT, 175));
+            p.circle_filled(c, 1.4, palette::with_alpha(crate::theme::active_palette().specular_rim, 175));
             p.text(
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(9.3),
+                FontId::proportional(11.0),
                 tp.text_secondary,
             );
         } else {
@@ -2087,7 +2312,7 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(9.2),
+                FontId::proportional(11.0),
                 tp.text_muted,
             );
         }
@@ -2161,7 +2386,7 @@ pub(super) fn paint_bezier_comet(
     painter.circle_filled(
         head,
         head_radius,
-        palette::with_alpha(palette::STARLIGHT, (240.0 * env) as u8),
+        palette::with_alpha(crate::theme::active_palette().specular_rim, (240.0 * env) as u8),
     );
 }
 
@@ -2175,8 +2400,8 @@ pub(super) fn paint_canvas_latency_badge(
     let tp = active_palette();
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(10.5),
-        palette::STARLIGHT,
+        FontId::proportional(crate::theme::type_scale::MICRO),
+        tp.text_primary,
     );
     let rect = Rect::from_center_size(center, galley.size() + vec2(28.0, 9.0));
     let cr = CornerRadius::same(11);
@@ -2200,7 +2425,7 @@ pub(super) fn paint_canvas_latency_badge(
         palette::with_alpha(accent, (64.0 * pulse) as u8),
     );
     painter.circle_filled(dot_c, 2.5, accent);
-    painter.circle_filled(dot_c + vec2(-0.6, -0.6), 0.9, palette::STARLIGHT);
+    painter.circle_filled(dot_c + vec2(-0.6, -0.6), 0.9, crate::theme::active_palette().specular_rim);
     painter.galley(
         pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -2236,24 +2461,7 @@ pub(super) fn render_panel_header(
     right_ui: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
-    ui.horizontal(|ui| {
-        render_icon_disc(ui, icon, accent, 34.0, elapsed);
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                RichText::new(title)
-                    .size(18.5)
-                    .strong()
-                    .color(tp.text_primary),
-            );
-            ui.label(RichText::new(subtitle).size(11.5).color(tp.text_secondary));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            right_ui(ui);
-        });
-    });
+    crate::ui_kit::workspace_header(ui, &tp, icon, title, subtitle, accent, elapsed, right_ui);
 }
 
 pub(super) fn render_section_title(
@@ -2267,10 +2475,7 @@ pub(super) fn render_section_title(
     ui.horizontal(|ui| {
         render_inline_icon(ui, icon, 14.5, accent, elapsed);
         ui.label(
-            RichText::new(title)
-                .size(13.5)
-                .strong()
-                .color(tp.text_primary),
+            crate::ui_kit::bold_text(title, 14.0, tp.text_primary),
         );
     });
 }
@@ -2339,7 +2544,7 @@ pub(super) fn render_segmented_glass_bar_wrapped(
                 pos2(rect.left() + inset, rect.top() + 1.0),
                 pos2(rect.right() - inset, rect.top() + 1.0),
             ],
-            Stroke::new(1.0_f32, palette::mix_color(palette::STARLIGHT, accent, 0.4, 72)),
+            Stroke::new(1.0_f32, palette::mix_color(crate::theme::active_palette().specular_rim, accent, 0.4, 72)),
         ));
     }
     ui.painter().set(bg_slot, Shape::Vec(shapes));
@@ -2358,79 +2563,12 @@ pub(super) fn filter_chip(
         Some(n) => format!("{label}  {n}"),
         None => label.to_string(),
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(txt, FontId::proportional(11.5), tp.text_primary);
-    let w = (galley.size().x + 20.0).ceil();
-    let h = 25.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let cr = CornerRadius::same(13);
-        let fill = if active {
-            palette::mix_color(tp.bg_elevated, accent, 0.22, 236)
-        } else if resp.hovered() {
-            palette::mix_color(tp.bg_elevated, accent, 0.10, 218)
-        } else {
-            palette::with_alpha(tp.bg_input, 196)
-        };
-        let border = if active {
-            palette::with_alpha(accent, 210)
-        } else if resp.hovered() {
-            palette::with_alpha(accent, 125)
-        } else {
-            tp.border_glass
-        };
-        p.rect_filled(rect, cr, fill);
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-        let text_col = if active {
-            palette::STARLIGHT
-        } else if resp.hovered() {
-            tp.text_primary
-        } else {
-            tp.text_secondary
-        };
-        p.galley(
-            pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            text_col,
-        );
-    }
-    resp
+    crate::ui_kit::interactive_chip(ui, &tp, &txt, active, accent)
 }
 
 pub(super) fn render_chip_badge(ui: &mut Ui, text: &str, color: Color32) {
     let tp = active_palette();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), color);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let cr = CornerRadius::same(11);
-        p.rect_filled(rect, cr, palette::mix_color(tp.bg_card, color, 0.14, 216));
-        p.rect_stroke(
-            rect,
-            cr,
-            Stroke::new(1.0_f32, palette::with_alpha(color, 118)),
-            StrokeKind::Inside,
-        );
-        p.galley(
-            pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            palette::mix_color(palette::STARLIGHT, color, 0.45, 255),
-        );
-    }
+    crate::ui_kit::semantic_badge(ui, &tp, text, color);
 }
 
 pub(super) fn render_kpi_glass_tile(
@@ -2450,8 +2588,8 @@ pub(super) fn render_kpi_glass_tile(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
-                ui.label(RichText::new(value).size(18.0).strong().color(accent));
-                ui.label(RichText::new(subtitle).size(10.5).color(tp.text_secondary));
+                ui.label(crate::ui_kit::bold_text(value, 20.0, accent));
+                ui.label(RichText::new(subtitle).size(11.0).color(tp.text_secondary));
             });
         });
     });
@@ -2466,8 +2604,8 @@ pub(super) fn render_mini_stat(ui: &mut Ui, label: &str, value: &str, color: Col
         .inner_margin(Margin::symmetric(9, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(label).size(10.5).color(tp.text_muted));
-            ui.label(RichText::new(value).size(14.0).strong().color(color));
+            ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
+            ui.label(crate::ui_kit::bold_text(value, 14.0, color));
         });
 }
 
@@ -2483,7 +2621,7 @@ pub(super) fn render_empty_glass_notice(
         ui.horizontal(|ui| {
             render_icon_disc(ui, icon, accent, 28.0, elapsed);
             ui.add_space(4.0);
-            ui.label(RichText::new(text).size(12.0).color(tp.text_secondary));
+            ui.label(RichText::new(text).size(12.5).color(tp.text_secondary));
         });
     });
 }
@@ -2514,7 +2652,7 @@ pub(super) fn draw_aurora_progress(ui: &mut Ui, frac: f32, color: Color32, heigh
         p.circle_filled(
             pos2(fill_r.right() - height * 0.4, fill_r.center().y),
             (height * 0.34).max(1.5),
-            palette::STARLIGHT,
+            crate::theme::active_palette().specular_rim,
         );
     }
 }
@@ -2555,7 +2693,7 @@ pub(super) fn paint_glow_core_orb(
     );
     painter.add(Shape::closed_line(
         ring,
-        Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 95)),
+        Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().specular_rim, 95)),
     ));
 }
 
@@ -2563,8 +2701,8 @@ pub(super) fn paint_canvas_pill(painter: &Painter, center: Pos2, text: &str, acc
     let tp = active_palette();
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(10.5),
-        palette::STARLIGHT,
+        FontId::proportional(crate::theme::type_scale::MICRO),
+        tp.text_primary,
     );
     let rect = Rect::from_center_size(center, galley.size() + vec2(16.0, 8.0));
     let cr = CornerRadius::same(10);
@@ -2581,7 +2719,7 @@ pub(super) fn paint_canvas_pill(painter: &Painter, center: Pos2, text: &str, acc
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        palette::mix_color(palette::STARLIGHT, accent, 0.35, 255),
+        tp.text_primary,
     );
 }
 
@@ -2596,7 +2734,7 @@ pub(super) fn paint_starfield_dots(painter: &Painter, rect: Rect, count: usize, 
         painter.circle_filled(
             pos2(rect.left() + sx, rect.top() + sy),
             r,
-            palette::with_alpha(palette::STARLIGHT, a),
+            palette::with_alpha(crate::theme::active_palette().specular_rim, a),
         );
     }
 }
@@ -2654,7 +2792,7 @@ pub(super) fn ellipse_pts(c: Pos2, rx: f32, ry: f32, tilt: f32, segs: usize) -> 
 }
 
 pub(super) fn ledger_type_color(ty: &str) -> Color32 {
-    LEDGER_TYPES
+    ledger_types()
         .iter()
         .find(|(k, _, _)| *k == ty)
         .map(|(_, _, c)| *c)
@@ -2662,7 +2800,7 @@ pub(super) fn ledger_type_color(ty: &str) -> Color32 {
 }
 
 pub(super) fn ledger_type_label(ty: &str) -> &'static str {
-    LEDGER_TYPES
+    ledger_types()
         .iter()
         .find(|(k, _, _)| *k == ty)
         .map(|(_, zh, _)| *zh)
@@ -2734,7 +2872,7 @@ pub(super) fn build_highlighted_job(text: &str, needle: &str) -> LayoutJob {
     let hi = TextFormat {
         font_id: FontId::proportional(12.5),
         color: tp.bg_void,
-        background: palette::NEON_CYAN,
+        background: crate::theme::active_palette().semantic_ok,
         ..Default::default()
     };
 

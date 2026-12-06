@@ -8,9 +8,9 @@
 //! 5. 域外与孔洞裁切 + 长边中点加密 + 零退化面积剔除；
 //! 6. `alpha > 0` 像素全覆盖自检安全网 + UV 精准归一化。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::ir::Point2;
+use crate::ir::{Point2, SemanticPart};
 use crate::psd::PsdLayer;
 
 #[derive(Debug, Clone)]
@@ -51,9 +51,69 @@ pub struct GeneratedMesh {
     pub outer_contour_count: usize,
     /// 识别并挖空的有效孔洞数量
     pub hole_count: usize,
+    /// 是否触发了规则网格回退（正常高质量轮廓 Delaunay 剖分为 `false`）
+    pub used_fallback: bool,
 }
 
-/// 根据图层 Alpha 通道自动生成高质量三角网格。
+/// 根据部位语义自动调优网格采样密度（眼睑、嘴唇、肘部/手臂自动加密边界与内部网格）。
+pub fn tune_mesh_options_for_semantic(base: &MeshGenOptions, sem: SemanticPart) -> MeshGenOptions {
+    let mut opt = base.clone();
+    if sem.is_eye_white()
+        || sem.is_eye_lash()
+        || sem.is_eyelid_skin()
+        || sem.is_eyelid_crease()
+        || sem.is_eye_iris()
+        || sem.is_eye_pupil()
+        || sem.is_eye_highlight()
+        || sem.is_eyebrow()
+        || sem.is_mouth_skin()
+        || sem.is_teeth()
+        || matches!(
+            sem,
+            SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
+        )
+    {
+        opt.grid_step = opt.grid_step.min(9.0);
+        opt.simplify_epsilon = opt.simplify_epsilon.min(1.0);
+        opt.max_refine_rounds = opt.max_refine_rounds.max(3);
+    } else if sem.is_arm() {
+        // 肘部/上臂/前臂/袖口加密以支持 120° Dual-Complex 调和蒙皮柔顺弯曲
+        opt.grid_step = opt.grid_step.min(13.0);
+        opt.simplify_epsilon = opt.simplify_epsilon.min(1.3);
+        opt.max_refine_rounds = opt.max_refine_rounds.max(2);
+    }
+    opt
+}
+
+/// 带语义密度自适应的三角网格生成入口。
+pub fn generate_mesh_for_layer_with_semantic(
+    layer: &PsdLayer,
+    options: &MeshGenOptions,
+    semantic: SemanticPart,
+) -> GeneratedMesh {
+    let tuned = tune_mesh_options_for_semantic(options, semantic);
+    generate_mesh_for_layer(layer, &tuned)
+}
+
+/// 计算网格中所有三角形的最小内角（单位：度），供画质与平滑优化评估使用。
+pub fn mesh_min_triangle_angle_deg(mesh: &GeneratedMesh) -> f32 {
+    let mut min_ang = 180.0f32;
+    for tri in mesh.indices.chunks_exact(3) {
+        let a = mesh.positions[tri[0] as usize];
+        let b = mesh.positions[tri[1] as usize];
+        let c = mesh.positions[tri[2] as usize];
+        let ang = tri_min_angle_rad(
+            [a[0] as f64, a[1] as f64],
+            [b[0] as f64, b[1] as f64],
+            [c[0] as f64, c[1] as f64],
+        )
+        .to_degrees() as f32;
+        min_ang = min_ang.min(ang);
+    }
+    min_ang
+}
+
+/// 根据图层 Alpha 通道自动生成高质量三角网格（含轮廓外扩增量重试、局部补片与轮廓锁定 Laplacian 平滑）。
 pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> GeneratedMesh {
     let w = layer.width as usize;
     let h = layer.height as usize;
@@ -64,6 +124,7 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
             indices: Vec::new(),
             outer_contour_count: 0,
             hole_count: 0,
+            used_fallback: false,
         };
     }
 
@@ -84,12 +145,13 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
             indices: Vec::new(),
             outer_contour_count: 0,
             hole_count: 0,
+            used_fallback: false,
         };
     }
 
     let blurred = blur_121_twice(&alpha_f, w, h);
 
-    // 2. 95 分位自适应阈值
+    // 2. 95 分位自适应阈值（过滤孤立半透明极微噪点进入主轮廓，防止碎点撕裂轮廓）
     let mut non_zero: Vec<f32> = blurred.iter().copied().filter(|&v| v > 0.5).collect();
     let threshold = if non_zero.is_empty() {
         8.0
@@ -102,7 +164,13 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
 
     let mut solid = vec![false; w * h];
     for i in 0..(w * h) {
-        solid[i] = blurred[i] >= threshold || layer.rgba[i * 4 + 3] > 0;
+        solid[i] = blurred[i] >= threshold || layer.rgba[i * 4 + 3] >= 12;
+    }
+    // 若整层全是极低透明（1..11），兜底纳入全部 alpha > 0
+    if !solid.iter().any(|&v| v) {
+        for i in 0..(w * h) {
+            solid[i] = layer.rgba[i * 4 + 3] > 0;
+        }
     }
 
     // 3. 像素角点格网右手法则轮廓追踪
@@ -126,11 +194,16 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
         return fallback_grid_mesh(layer, options);
     }
 
-    // 根据图层尺寸自适应网格密度（眼/嘴等小部位更细密）
+    // 根据图层尺寸自适应网格密度：小五官更细密，2K 大块长发适度放宽步长以控点在高效柔和区间
     let diag = ((w * w + h * h) as f32).sqrt();
-    let eff_step = (options.grid_step.min((diag / 8.0).max(7.0))).max(6.0) as f64;
+    let scaled_large_step = if diag > 640.0 {
+        (diag / 26.0).max(options.grid_step)
+    } else {
+        options.grid_step
+    };
+    let eff_step = (scaled_large_step.min((diag / 8.0).max(7.0))).max(6.0) as f64;
     let eff_eps = (options.simplify_epsilon.min(eff_step as f32 * 0.25)).max(0.8) as f64;
-    let margin = options.outer_margin.max(0.5) as f64;
+    let base_margin = options.outer_margin.max(1.0) as f64;
 
     // 将孔洞分配到包含它的最小外轮廓
     let mut outer_holes: Vec<Vec<Vec<[f64; 2]>>> = vec![Vec::new(); outers.len()];
@@ -152,13 +225,106 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
         }
     }
 
-    // 4. 对每个外轮廓（连同孔洞）简化、外扩、撒点并执行 Bowyer-Watson Delaunay 剖分
+    // 4. 轮廓三角剖分 + 覆盖率自检 + 外扩增量重试（严禁因少量边界/孤立半透明碎像素误杀为死矩格！）
+    let margin_attempts = [base_margin, base_margin + 2.5, base_margin + 5.0];
+    let mut best_pts: Vec<[f64; 2]> = Vec::new();
+    let mut best_indices: Vec<u32> = Vec::new();
+    let mut best_report = CoverageReport::default();
+
+    for (attempt_idx, &margin) in margin_attempts.iter().enumerate() {
+        let (mut cand_pts, mut cand_indices) = build_contours_triangulation(
+            &outers,
+            &outer_holes,
+            eff_step,
+            if attempt_idx == 0 { eff_eps } else { (eff_eps * 0.72).max(0.7) },
+            margin,
+            options.min_hole_area as f64,
+            options.max_refine_rounds,
+            w as f64,
+            h as f64,
+        );
+
+        if cand_indices.is_empty() {
+            continue;
+        }
+
+        let mut report = analyze_alpha_coverage(layer, &cand_pts, &cand_indices);
+
+        // 若仅有少量未覆盖实心或边界碎点，追加局部包围补片，绝不丢弃整张轮廓三角网
+        if report.uncovered_solid > 0 && report.solid_coverage_ratio() >= 0.96 {
+            append_local_uncovered_patches(
+                &report.uncovered_clusters,
+                w as f64,
+                h as f64,
+                &mut cand_pts,
+                &mut cand_indices,
+            );
+            report = analyze_alpha_coverage(layer, &cand_pts, &cand_indices);
+        }
+
+        let better = best_indices.is_empty()
+            || report.solid_coverage_ratio() > best_report.solid_coverage_ratio() + 1e-6
+            || (report.solid_coverage_ratio() >= best_report.solid_coverage_ratio() - 1e-6
+                && report.all_coverage_ratio() > best_report.all_coverage_ratio());
+        if better {
+            best_pts = cand_pts;
+            best_indices = cand_indices;
+            best_report = report;
+        }
+
+        // 达到高实心面积覆盖阈值即采纳（孤立半透明边缘碎像素绝不触发全图退化！）
+        if best_report.solid_coverage_ratio() >= 0.996
+            && (best_report.all_coverage_ratio() >= 0.990 || best_report.uncovered_solid == 0)
+        {
+            break;
+        }
+    }
+
+    // 仅当网格为空或实心面积覆盖率显著低于 99.0% 时才触发自适应高密网格回退（上限 48×48）
+    if best_indices.is_empty() || best_report.solid_coverage_ratio() < 0.990 {
+        return fallback_grid_mesh(layer, options);
+    }
+
+    // 6. 映射到画布世界坐标与精准归一化 UV
+    let mut positions = Vec::with_capacity(best_pts.len());
+    let mut uvs = Vec::with_capacity(best_pts.len());
+    let wf = w as f32;
+    let hf = h as f32;
+    for pt in best_pts {
+        let lx = pt[0] as f32;
+        let ly = pt[1] as f32;
+        positions.push([layer.left as f32 + lx, layer.top as f32 + ly]);
+        uvs.push([(lx / wf).clamp(0.0, 1.0), (ly / hf).clamp(0.0, 1.0)]);
+    }
+
+    GeneratedMesh {
+        positions,
+        uvs,
+        indices: best_indices,
+        outer_contour_count: outers.len(),
+        hole_count: kept_holes,
+        used_fallback: false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_contours_triangulation(
+    outers: &[Vec<[f64; 2]>],
+    outer_holes: &[Vec<Vec<[f64; 2]>>],
+    eff_step: f64,
+    eff_eps: f64,
+    margin: f64,
+    min_hole_area: f64,
+    max_refine_rounds: usize,
+    max_w: f64,
+    max_h: f64,
+) -> (Vec<[f64; 2]>, Vec<u32>) {
     let mut all_local_pts: Vec<[f64; 2]> = Vec::new();
     let mut all_indices: Vec<u32> = Vec::new();
 
     for (oi, raw_outer) in outers.iter().enumerate() {
         let simp_outer = simplify_closed_polygon(raw_outer, eff_eps);
-        let expanded_outer = expand_polygon_outward(&simp_outer, margin, w as f64, h as f64);
+        let expanded_outer = expand_polygon_outward(&simp_outer, margin, max_w, max_h);
         if expanded_outer.len() < 3 || polygon_signed_area(&expanded_outer) <= 1.0 {
             continue;
         }
@@ -166,19 +332,24 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
         let mut simp_holes: Vec<Vec<[f64; 2]>> = Vec::new();
         for h_poly in &outer_holes[oi] {
             let sh = simplify_closed_polygon(h_poly, eff_eps);
-            // 孔洞略向内收缩（保留孔洞边缘像素不遗漏）
             let shrunk = shrink_hole_polygon(&sh, 0.5);
-            if shrunk.len() >= 3 && polygon_signed_area(&shrunk).abs() >= options.min_hole_area as f64 {
+            if shrunk.len() >= 3 && polygon_signed_area(&shrunk).abs() >= min_hole_area {
                 simp_holes.push(shrunk);
             }
         }
 
-        let (pts, tris) = triangulate_domain(
+        let (mut pts, tris) = triangulate_domain(
             &expanded_outer,
             &simp_holes,
             eff_step,
-            options.max_refine_rounds,
+            max_refine_rounds,
         );
+        if tris.is_empty() {
+            continue;
+        }
+
+        // 轮廓锁定最小角 Laplacian 平滑优化（消除内部狭长锐角三角形，严格锁定外轮廓与孔洞边界）
+        laplacian_smooth_interior(&mut pts, &tris, 4, 0.35);
 
         let base_idx = all_local_pts.len() as u32;
         all_local_pts.extend(pts);
@@ -189,33 +360,10 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
         }
     }
 
-    // 5. 覆盖率严格安全网校验：确保所有 alpha > 0 像素均严格落入网格内
-    if all_indices.is_empty() || !verify_all_alpha_covered(layer, &all_local_pts, &all_indices) {
-        return fallback_grid_mesh(layer, options);
-    }
-
-    // 6. 映射到画布世界坐标与精准归一化 UV
-    let mut positions = Vec::with_capacity(all_local_pts.len());
-    let mut uvs = Vec::with_capacity(all_local_pts.len());
-    let wf = w as f32;
-    let hf = h as f32;
-    for pt in all_local_pts {
-        let lx = pt[0] as f32;
-        let ly = pt[1] as f32;
-        positions.push([layer.left as f32 + lx, layer.top as f32 + ly]);
-        uvs.push([(lx / wf).clamp(0.0, 1.0), (ly / hf).clamp(0.0, 1.0)]);
-    }
-
-    GeneratedMesh {
-        positions,
-        uvs,
-        indices: all_indices,
-        outer_contour_count: outers.len(),
-        hole_count: kept_holes,
-    }
+    (all_local_pts, all_indices)
 }
 
-/// 回退保护：为任何极端奇异/细碎形状生成带 `outer_margin` 细密规则剖分，确保 100% 覆盖与零退化。
+/// 回退保护：为极端奇异形状生成带 `outer_margin` 的自适应高密规则剖分（上限提升至 48×48 保持曲面柔顺）。
 fn fallback_grid_mesh(layer: &PsdLayer, options: &MeshGenOptions) -> GeneratedMesh {
     let w = layer.width as usize;
     let h = layer.height as usize;
@@ -242,6 +390,7 @@ fn fallback_grid_mesh(layer: &PsdLayer, options: &MeshGenOptions) -> GeneratedMe
             indices: Vec::new(),
             outer_contour_count: 0,
             hole_count: 0,
+            used_fallback: false,
         };
     }
 
@@ -251,8 +400,8 @@ fn fallback_grid_mesh(layer: &PsdLayer, options: &MeshGenOptions) -> GeneratedMe
     let x1 = (max_x as f32 + m).min(w as f32);
     let y1 = (max_y as f32 + m).min(h as f32);
     let step = options.grid_step.max(8.0);
-    let cols = (((x1 - x0) / step).ceil() as usize).clamp(2, 24);
-    let rows = (((y1 - y0) / step).ceil() as usize).clamp(2, 24);
+    let cols = (((x1 - x0) / step).ceil() as usize).clamp(2, 48);
+    let rows = (((y1 - y0) / step).ceil() as usize).clamp(2, 48);
 
     let mut positions = Vec::with_capacity((cols + 1) * (rows + 1));
     let mut uvs = Vec::with_capacity((cols + 1) * (rows + 1));
@@ -285,6 +434,7 @@ fn fallback_grid_mesh(layer: &PsdLayer, options: &MeshGenOptions) -> GeneratedMe
         indices,
         outer_contour_count: 1,
         hole_count: 0,
+        used_fallback: true,
     }
 }
 
@@ -952,15 +1102,149 @@ fn triangulate_domain(
 }
 
 // ============================================================================
-// 5. 全像素覆盖率自检安全网
+// 5. 轮廓锁定最小角 Laplacian 平滑优化 + 面积覆盖率分析与局部补片
 // ============================================================================
 
-fn verify_all_alpha_covered(layer: &PsdLayer, local_pts: &[[f64; 2]], indices: &[u32]) -> bool {
+#[inline]
+fn tri_min_angle_rad(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    let ab = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
+    let bc = (c[0] - b[0]).hypot(c[1] - b[1]).max(1e-9);
+    let ca = (a[0] - c[0]).hypot(a[1] - c[1]).max(1e-9);
+    let cos_a = ((ab * ab + ca * ca - bc * bc) / (2.0 * ab * ca)).clamp(-1.0, 1.0);
+    let cos_b = ((ab * ab + bc * bc - ca * ca) / (2.0 * ab * bc)).clamp(-1.0, 1.0);
+    let cos_c = ((bc * bc + ca * ca - ab * ab) / (2.0 * bc * ca)).clamp(-1.0, 1.0);
+    cos_a.acos().min(cos_b.acos()).min(cos_c.acos())
+}
+
+/// 保持全部外轮廓与孔洞边界顶点严格锁定，对内部顶点执行带最小角保护的 Laplacian 平滑优化。
+fn laplacian_smooth_interior(
+    pts: &mut [[f64; 2]],
+    tris: &[[usize; 3]],
+    rounds: usize,
+    lambda: f64,
+) {
+    let n = pts.len();
+    if n < 4 || tris.is_empty() {
+        return;
+    }
+
+    // 统计有向边出现情况：仅有单向边（无反向配对）的边即边界边，端点严格锁定
+    let mut directed_edges: HashSet<(usize, usize)> = HashSet::with_capacity(tris.len() * 3);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut incident_tris: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (ti, &[a, b, c]) in tris.iter().enumerate() {
+        for &(u, v) in &[(a, b), (b, c), (c, a)] {
+            directed_edges.insert((u, v));
+            if !adj[u].contains(&v) {
+                adj[u].push(v);
+            }
+            if !adj[v].contains(&u) {
+                adj[v].push(u);
+            }
+        }
+        incident_tris[a].push(ti);
+        incident_tris[b].push(ti);
+        incident_tris[c].push(ti);
+    }
+
+    let mut locked = vec![false; n];
+    for &(u, v) in &directed_edges {
+        if !directed_edges.contains(&(v, u)) {
+            locked[u] = true;
+            locked[v] = true;
+        }
+    }
+
+    let min_keep_angle = 20.0f64.to_radians();
+    for _ in 0..rounds {
+        for v in 0..n {
+            if locked[v] || adj[v].is_empty() || incident_tris[v].is_empty() {
+                continue;
+            }
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            for &nb in &adj[v] {
+                sx += pts[nb][0];
+                sy += pts[nb][1];
+            }
+            let inv = 1.0 / adj[v].len() as f64;
+            let orig = pts[v];
+            let cand = [
+                orig[0] + (sx * inv - orig[0]) * lambda,
+                orig[1] + (sy * inv - orig[1]) * lambda,
+            ];
+
+            // 校验移动后所有邻接三角形均严格保持正向无翻转且最小角改善或不恶化
+            let mut before_min = f64::INFINITY;
+            let mut after_min = f64::INFINITY;
+            let mut valid = true;
+
+            for &ti in &incident_tris[v] {
+                let [a, b, c] = tris[ti];
+                let pa = pts[a];
+                let pb = pts[b];
+                let pc = pts[c];
+                before_min = before_min.min(tri_min_angle_rad(pa, pb, pc));
+
+                let qa = if a == v { cand } else { pa };
+                let qb = if b == v { cand } else { pb };
+                let qc = if c == v { cand } else { pc };
+                if orient2d(qa, qb, qc) <= 1e-3 {
+                    valid = false;
+                    break;
+                }
+                after_min = after_min.min(tri_min_angle_rad(qa, qb, qc));
+            }
+
+            if valid && (after_min >= before_min - 1e-4 || after_min >= min_keep_angle) {
+                pts[v] = cand;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CoverageReport {
+    solid_pixels: usize,
+    uncovered_solid: usize,
+    all_alpha_pixels: usize,
+    uncovered_all: usize,
+    /// 按 16x16 单元格聚合的未覆盖实心局部包围盒 `(min_x, min_y, max_x, max_y)`
+    uncovered_clusters: Vec<[f64; 4]>,
+}
+
+impl CoverageReport {
+    fn solid_coverage_ratio(&self) -> f64 {
+        if self.solid_pixels == 0 {
+            if self.all_alpha_pixels == 0 {
+                1.0
+            } else {
+                1.0 - (self.uncovered_all as f64 / self.all_alpha_pixels as f64)
+            }
+        } else {
+            1.0 - (self.uncovered_solid as f64 / self.solid_pixels as f64)
+        }
+    }
+
+    fn all_coverage_ratio(&self) -> f64 {
+        if self.all_alpha_pixels == 0 {
+            1.0
+        } else {
+            1.0 - (self.uncovered_all as f64 / self.all_alpha_pixels as f64)
+        }
+    }
+}
+
+fn analyze_alpha_coverage(
+    layer: &PsdLayer,
+    local_pts: &[[f64; 2]],
+    indices: &[u32],
+) -> CoverageReport {
     let w = layer.width as usize;
     let h = layer.height as usize;
     let mut covered = vec![false; w * h];
 
-    // 将每个三角形光栅化到 covered 布尔表（像素中心测试 + 微小容差）
     let tri_count = indices.len() / 3;
     for t in 0..tri_count {
         let a = local_pts[indices[t * 3] as usize];
@@ -973,12 +1257,17 @@ fn verify_all_alpha_covered(layer: &PsdLayer, local_pts: &[[f64; 2]], indices: &
         let sign = if area > 0.0 { 1.0 } else { -1.0 };
 
         let min_x = (a[0].min(b[0]).min(c[0]).floor() as isize).max(0) as usize;
-        let max_x = (a[0].max(b[0]).max(c[0]).ceil() as isize).min(w as isize - 1).max(0) as usize;
+        let max_x = (a[0].max(b[0]).max(c[0]).ceil() as isize)
+            .min(w as isize - 1)
+            .max(0) as usize;
         let min_y = (a[1].min(b[1]).min(c[1]).floor() as isize).max(0) as usize;
-        let max_y = (a[1].max(b[1]).max(c[1]).ceil() as isize).min(h as isize - 1).max(0) as usize;
+        let max_y = (a[1].max(b[1]).max(c[1]).ceil() as isize)
+            .min(h as isize - 1)
+            .max(0) as usize;
 
         for y in min_y..=max_y {
             let py = y as f64 + 0.5;
+            let row_off = y * w;
             for x in min_x..=max_x {
                 let px = x as f64 + 0.5;
                 let p = [px, py];
@@ -986,16 +1275,74 @@ fn verify_all_alpha_covered(layer: &PsdLayer, local_pts: &[[f64; 2]], indices: &
                 let e1 = orient2d(b, c, p) * sign;
                 let e2 = orient2d(c, a, p) * sign;
                 if e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4 {
-                    covered[y * w + x] = true;
+                    covered[row_off + x] = true;
                 }
             }
         }
     }
 
-    for i in 0..(w * h) {
-        if layer.rgba[i * 4 + 3] > 0 && !covered[i] {
-            return false;
+    let mut report = CoverageReport::default();
+    let mut cell_boxes: HashMap<(usize, usize), [f64; 4]> = HashMap::new();
+
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            let a = layer.rgba[(row_off + x) * 4 + 3];
+            if a == 0 {
+                continue;
+            }
+            report.all_alpha_pixels += 1;
+            let is_solid = a >= 16;
+            if is_solid {
+                report.solid_pixels += 1;
+            }
+            if !covered[row_off + x] {
+                report.uncovered_all += 1;
+                if is_solid {
+                    report.uncovered_solid += 1;
+                    let cell = (x / 24, y / 24);
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    cell_boxes
+                        .entry(cell)
+                        .and_modify(|b| {
+                            b[0] = b[0].min(xf);
+                            b[1] = b[1].min(yf);
+                            b[2] = b[2].max(xf + 1.0);
+                            b[3] = b[3].max(yf + 1.0);
+                        })
+                        .or_insert([xf, yf, xf + 1.0, yf + 1.0]);
+                }
+            }
         }
     }
-    true
+    report.uncovered_clusters = cell_boxes.into_values().take(64).collect();
+    report
+}
+
+/// 对极少数孤立未覆盖碎点/边角块追加局部外扩三角补片，避免整张高清剪影网格退化回矩形框。
+fn append_local_uncovered_patches(
+    clusters: &[[f64; 4]],
+    max_w: f64,
+    max_h: f64,
+    pts: &mut Vec<[f64; 2]>,
+    indices: &mut Vec<u32>,
+) {
+    let pad = 2.0f64;
+    for &[x0, y0, x1, y1] in clusters {
+        let ax = (x0 - pad).clamp(0.0, max_w);
+        let ay = (y0 - pad).clamp(0.0, max_h);
+        let bx = (x1 + pad).clamp(0.0, max_w);
+        let by = (y1 + pad).clamp(0.0, max_h);
+        if bx - ax < 0.5 || by - ay < 0.5 {
+            continue;
+        }
+        let base = pts.len() as u32;
+        pts.push([ax, ay]);
+        pts.push([bx, ay]);
+        pts.push([bx, by]);
+        pts.push([ax, by]);
+        // 统一屏幕顺时针绕序 (orient2d > 0)
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
 }

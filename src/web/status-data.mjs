@@ -26,7 +26,7 @@ import {
   wakerLedgerFileOf, wakerDeliveredFileOf, diaryDirOf, skillsDirsOf,
 } from '../config.mjs';
 import { readHuanqi } from '../organs/huanqi-read.mjs';
-import { resolveEchoDb } from '../db/meta-path.mjs';
+import { resolveEchoDb, resolveMetaDbPath } from '../db/meta-path.mjs';
 import { readWakerLedger, readWakerDelivered } from '../organs/waker-read.mjs';
 // ★ 2026-11-10（F 切片）：回声哨兵的真实结果 / 定点清理的回执 —— 都只读文件，**不在这里触发探测**。
 import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
@@ -92,6 +92,7 @@ const archiveIdxCacheByDir = new Map();
 const archiveIdxInflightByDir = new Map();
 const sweepCacheByDir = new Map();
 const sweepInflightByDir = new Map();
+const artifactLedgerCacheByDb = new Map();
 
 export function clearStatusDataCaches() {
   ledgerCacheByFile.clear();
@@ -100,6 +101,54 @@ export function clearStatusDataCaches() {
   archiveIdxInflightByDir.clear();
   sweepCacheByDir.clear();
   sweepInflightByDir.clear();
+  artifactLedgerCacheByDb.clear();
+}
+
+function readArtifactLedgerStats(config, opts = {}) {
+  let dbPath = null;
+  try {
+    const info = resolveMetaDbPath(config);
+    dbPath = typeof info === 'string' ? info.trim() : (info && typeof info.path === 'string' ? info.path.trim() : null);
+  } catch { dbPath = null; }
+  if (!dbPath) return { ok: false, state: 'unconfigured', artifacts: null, events: null, byStatus: [] };
+  const key = path.resolve(dbPath);
+  const now = Date.now();
+  const cached = artifactLedgerCacheByDb.get(key);
+  if (opts.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+    return cached.value;
+  }
+  if (!fs.existsSync(key)) {
+    const miss = { ok: false, state: 'db-missing', artifacts: 0, events: 0, byStatus: [] };
+    artifactLedgerCacheByDb.set(key, { at: now, value: miss });
+    return miss;
+  }
+  let meta = null;
+  try {
+    meta = openMetaStore({ path: key, mode: 'readonly' });
+    const counts = meta.countArtifacts();
+    const val = {
+      ok: true,
+      state: 'wired',
+      artifacts: Number(counts && counts.artifacts) || 0,
+      events: Number(counts && counts.events) || 0,
+      byStatus: Array.isArray(counts && counts.byStatus) ? counts.byStatus : [],
+    };
+    artifactLedgerCacheByDb.set(key, { at: now, value: val });
+    return val;
+  } catch (e) {
+    const errVal = {
+      ok: false,
+      state: 'unreadable',
+      artifacts: null,
+      events: null,
+      byStatus: [],
+      error: String((e && e.message) || e).slice(0, 120),
+    };
+    artifactLedgerCacheByDb.set(key, { at: now, value: errVal });
+    return errVal;
+  } finally {
+    if (meta) try { meta.close(); } catch {}
+  }
 }
 
 async function readLedgerSummaryAsync(filePath, opts = {}) {
@@ -1188,17 +1237,36 @@ export async function readArchiveLayer(ctx) {
       ? row('最近产物', recent.map((x) => x.n).join(' · '), '', { sub: '按 mtime 取前三 · 只是文件名，没有登记进表' })
       : na('最近产物', '目录读得到，但里面没有文件'));
   }
-  items.push(na('产物表', 'src/db/artifacts.mjs 已写好（register/list/get/verify + 只追加事件），但**零 importer** —— 判定是未接，不是坏。接线要定三件事：source 根怎么选、登记由谁触发、写库与 v3 的边界。'));
+  const artLedger = readArtifactLedgerStats(config, opts);
+  if (artLedger.ok) {
+    const statusParts = (artLedger.byStatus || [])
+      .map((s) => `${s.status} ${s.n}`)
+      .join(' · ');
+    items.push(row('产物表', artLedger.artifacts, '条', {
+      sub: `已接入 /api/artifacts 审阅账本 · 事件 ${artLedger.events} 条` + (statusParts ? ` · ${statusParts}` : ''),
+    }));
+  } else if (artLedger.state === 'db-missing') {
+    items.push(row('产物表', 0, '条', {
+      sub: '已接入 /api/artifacts 审阅账本（meta.sqlite 尚未初始化，首次 POST /api/artifacts 将自动建库）',
+    }));
+  } else {
+    items.push(na('产物表', '已接入 /api/artifacts，但只读查询失败：' + (artLedger.error || artLedger.state)));
+  }
 
   // 《墨》条数（异步读盘 + 15s TTL + in-flight 并发合并，彻底避免 readFileSync 阻塞主线程）
   const moN = ledgerSummary && ledgerSummary.ok ? ledgerSummary.nonEmptyLines : null;
   items.push(moN === null ? na('《墨》', '读不到账本') : row('《墨》', moN, '条'));
 
+  const archiveLevel = artFiles === null && !artLedger.ok ? 'error' : (artLedger.ok ? 'ok' : 'warn');
+  const archiveNote = artLedger.ok
+    ? `产物账本已接入（/api/artifacts）：已登记 ${artLedger.artifacts} 条产物、${artLedger.events} 条只追加审计事件。`
+    : '产物账本接口 /api/artifacts 已接入，当前尚未检测到已初始化的 meta.sqlite 产物记录。';
+
   return {
     key: 'archive', name: 'Ⅳ · 档案', title: '日记 / 人格 / 产物',
-    level: artFiles === null ? 'error' : 'warn', items,
-    note: '产物这一层只有目录、没有账 —— v4 的 artifact.register / list 一条也没接。',
-    provenance: p + ' · /api/diary/list + /api/persona 同源 + ' + (idxDir || '（无产物索引目录）'),
+    level: archiveLevel, items,
+    note: archiveNote,
+    provenance: p + ' · /api/diary/list + /api/persona + /api/artifacts 同源 + ' + (idxDir || '（无产物索引目录）'),
   };
 }
 

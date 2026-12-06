@@ -63,7 +63,8 @@ export async function activate(ctx) {
     try { ctx.log(String(msg || ''), level); } catch {}
   };
 
-  const engine = createDejaVuEngine({
+  const sharedDejaVu = typeof ctx.getService === 'function' ? ctx.getService('__nativeDejaVu') : null;
+  const engine = (sharedDejaVu && sharedDejaVu.engine) || createDejaVuEngine({
     dbPath,
     modelDir,
     extraNonHumanPrefixes: pluginCfg.extraNonHumanPrefixes,

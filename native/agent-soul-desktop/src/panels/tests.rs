@@ -717,6 +717,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
     assert_eq!(state.hmm_windows["win-s1"].phase, HmmWindowPhase::Loaded);
 
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     let latency_hist = vec![12.0_f32, 16.0, 14.0];
 
     // 在「墨曜蝶影」与「大肥鱼·深海鲸歌」双主题下全量无头渲染验证
@@ -785,7 +786,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
         assert!(!out_fed.shapes.is_empty());
     }
     // 恢复默认主题，避免影响同进程其它单元测试
-    set_active_theme(ThemeId::YanqingObsidian);
+    set_active_theme(ThemeId::AstralLiquidGlass);
 }
 
 #[test]
@@ -885,6 +886,7 @@ fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
     });
 
     let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
     for theme in ThemeId::ALL {
         set_active_theme(theme);
         for sub in DejaVuSubTab::ALL {
@@ -908,5 +910,5 @@ fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
             assert!(!out.shapes.is_empty());
         }
     }
-    set_active_theme(ThemeId::YanqingObsidian);
+    set_active_theme(ThemeId::AstralLiquidGlass);
 }

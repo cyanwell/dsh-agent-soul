@@ -20,10 +20,14 @@ import {
   listArtifacts as doListArtifacts,
   verifyArtifact as doVerifyArtifact,
   updateArtifact as doUpdateArtifact,
+  reviewArtifact as doReviewArtifact,
+  ensureArtifactReviewColumns as doEnsureArtifactReviewColumns,
   listArtifactEvents as doListArtifactEvents,
   countArtifacts as doCountArtifacts,
   ARTIFACT_STATUSES,
   ARTIFACT_ACTIONS,
+  ARTIFACT_REVIEW_STATUSES,
+  ARTIFACT_REVIEW_DECISIONS,
 } from './artifacts.mjs';
 import { relocateSource as doRelocateSource, listSourceRelocations as doListRelocations } from './relocate.mjs';
 import { verifyPtrSample as verifySample } from './accept.mjs';
@@ -1263,6 +1267,23 @@ export function openMetaStore(options) {
       }
     },
 
+    reviewArtifact(ref, reviewInput, artifactOptions) {
+      store.assertOpen();
+      if (readOnly) fail(CODES.READONLY, 'readonly store cannot review artifacts', { path: filePath });
+      store.ensureReady();
+      try {
+        return doReviewArtifact(db, ref, reviewInput, artifactOptions || {});
+      } catch (err) {
+        throw translateSqliteError(err);
+      }
+    },
+
+    ensureArtifactReviewColumns() {
+      store.assertOpen();
+      store.ensureReady();
+      return doEnsureArtifactReviewColumns(db);
+    },
+
     getArtifact(ref) {
       store.assertOpen();
       store.ensureReady();
@@ -1351,7 +1372,7 @@ export function openMetaStore(options) {
         engine,
         schema: { current: state.current, expected: SCHEMA_VERSION, ready: state.ready, tooNew: state.tooNew, historyBroken: state.historyBroken, applied: state.applied },
         search: { table: 'frame_fts', modes: SEARCH_MODES, indexedFrom: 'frame_index.snippet', aligned: safeIndexInfo() },
-        artifacts: { table: 'artifacts', events: 'artifact_events', statuses: ARTIFACT_STATUSES, actions: ARTIFACT_ACTIONS },
+        artifacts: { table: 'artifacts', events: 'artifact_events', statuses: ARTIFACT_STATUSES, actions: ARTIFACT_ACTIONS, reviewStatuses: ARTIFACT_REVIEW_STATUSES, reviewDecisions: ARTIFACT_REVIEW_DECISIONS },
         assertEngine: assertEngine(),
       };
     },

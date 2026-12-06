@@ -5,9 +5,12 @@
 //! - 零递归迭代沿父子链求值：`Warp` 采用双线性插值 + 越界仿射平滑外推，`Rotation` 采用切向刚性旋转；
 //! - 合成 `RenderGroup` 不透明度/调色、`opacity_grid`、`draw_order_grid` 并按 `draw_order` 稳定排序。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
+use crate::ik::IkChainDef;
 use crate::ir::*;
+use crate::skinning::{compute_bone_world_transforms, deform_mesh_dcs};
 
 #[derive(Debug, Clone)]
 pub struct PhysicsChainDebug {
@@ -226,12 +229,23 @@ impl RigRuntime {
     }
 
     /// 零递归拓扑求值：使用传入 `params` 表对整份模型计算最终渲染帧数据。
+    ///
+    /// SoulRig v4 求值管线：
+    /// 1. 2-Bone Analytical Soft-IK 融合（`ParamArmLIKWeight / ParamArmRIKWeight > 0` 时与 FK 平滑混合）；
+    /// 2. Deformer 本级 `KeyGrid` + `BlendBinding`（含偶函数二次项 `quad_delta`）；
+    /// 3. ArtMesh 本级形变 + 可选 2D Dual-Complex 调和蒙皮（`SkinBinding`）+ 零递归祖先链传递；
+    /// 4. `RenderGroup`、`opacity_grid`、`draw_order_grid` 合成与稳定排序。
     pub fn evaluate_with_params(
         doc: &SoulRigDocument,
         params: &HashMap<String, f32>,
         physics_chains: Vec<PhysicsChainDebug>,
     ) -> EvaluatedFrame {
         let default_params = doc.default_param_map();
+
+        // 0. 2-Bone Analytical Soft-IK 融合（仅当存在权重 > 0 的激活 IK 链时拷贝参数表，否则零拷贝）
+        let eff_params: Cow<'_, HashMap<String, f32>> =
+            resolve_soft_ik_params(doc, params, &default_params);
+        let params = eff_params.as_ref();
 
         // 1. 建立 Deformer 索引与父指针表
         let def_count = doc.deformers.len();
@@ -250,6 +264,8 @@ impl RigRuntime {
 
         // 2. 求值所有 Deformer 本级局部形变
         let mut local_evals: Vec<LocalDeformerEval> = Vec::with_capacity(def_count);
+        // 同步缓存每个 Rotation Deformer 的相对旋转弧度与位移，供 Dual-Complex 骨骼蒙皮直读
+        let mut rot_local_delta: HashMap<&str, (f32, [f32; 2])> = HashMap::new();
         for d in &doc.deformers {
             if !d.enabled {
                 local_evals.push(LocalDeformerEval::Disabled);
@@ -273,6 +289,9 @@ impl RigRuntime {
                     for bb in blend_bindings {
                         let w = bb.evaluate_weight(params, &default_params);
                         add_weighted_point_vec(&mut target, &bb.delta, w);
+                        if let Some(qd) = &bb.quad_delta {
+                            add_weighted_point_vec(&mut target, qd, w * w);
+                        }
                     }
                     let (x0, y0, inv_w, inv_h) = if let (Some(first), Some(last)) =
                         (rest_points.first(), rest_points.last())
@@ -314,11 +333,15 @@ impl RigRuntime {
                         let w = bb.evaluate_weight(params, &default_params);
                         if w.abs() > 1e-6 {
                             pose.add_weighted(&bb.delta, w);
+                            if let Some(qd) = &bb.quad_delta {
+                                pose.add_weighted(qd, w * w);
+                            }
                         }
                     }
                     let rad = (pose.angle_deg - *rest_angle_deg).to_radians();
                     let sx = pose.scale[0] / rest_scale[0].abs().max(1e-5);
                     let sy = pose.scale[1] / rest_scale[1].abs().max(1e-5);
+                    rot_local_delta.insert(d.id.as_str(), (rad, pose.origin_offset));
                     local_evals.push(LocalDeformerEval::Rotation {
                         rest_origin: *rest_origin,
                         origin_offset: pose.origin_offset,
@@ -417,6 +440,38 @@ impl RigRuntime {
             for bb in &mesh.blend_bindings {
                 let w = bb.evaluate_weight(params, &default_params);
                 add_weighted_point_vec(&mut verts, &bb.delta, w);
+                if let Some(qd) = &bb.quad_delta {
+                    add_weighted_point_vec(&mut verts, qd, w * w);
+                }
+            }
+
+            // 若网格绑定了 2D Dual-Complex 调和骨骼蒙皮，先在局部骨骼空间完成零撕裂蒙皮形变
+            if let Some(sb) = &mesh.skin_binding {
+                if !sb.is_empty() {
+                    let mut local_angles = Vec::with_capacity(sb.bones.len());
+                    let mut local_offsets = Vec::with_capacity(sb.bones.len());
+                    for bone in &sb.bones {
+                        if let Some(did) = &bone.deformer_id {
+                            if let Some(&(ang, off)) = rot_local_delta.get(did.as_str()) {
+                                local_angles.push(ang);
+                                local_offsets.push(off);
+                                continue;
+                            }
+                        }
+                        if let Some(pid) = &bone.param_id {
+                            let def_v = default_params.get(pid).copied().unwrap_or(0.0);
+                            let cur_v = params.get(pid).copied().unwrap_or(def_v);
+                            local_angles.push(((cur_v - def_v) * bone.angle_scale).to_radians());
+                            local_offsets.push([0.0, 0.0]);
+                        } else {
+                            local_angles.push(0.0);
+                            local_offsets.push([0.0, 0.0]);
+                        }
+                    }
+                    let bone_world =
+                        compute_bone_world_transforms(&sb.bones, &local_angles, &local_offsets);
+                    verts = deform_mesh_dcs(&verts, sb, &bone_world);
+                }
             }
 
             let start_def = mesh
@@ -505,4 +560,139 @@ impl RigRuntime {
     ) -> EvaluatedFrame {
         Self::evaluate_with_params(doc, &self.params, physics_chains)
     }
+}
+
+/// 当 `ParamArmLIKWeight / ParamArmRIKWeight > 0`（或文档声明的自定义 IK 链激活）时，
+/// 通过 2-Bone Analytical Soft-IK 解析计算肩/肘角度并与 FK 角度按权重平滑混合。
+fn resolve_soft_ik_params<'a>(
+    doc: &SoulRigDocument,
+    params: &'a HashMap<String, f32>,
+    default_params: &HashMap<String, f32>,
+) -> Cow<'a, HashMap<String, f32>> {
+    let get_val = |pid: &str| -> f32 {
+        params
+            .get(pid)
+            .copied()
+            .or_else(|| default_params.get(pid).copied())
+            .unwrap_or(0.0)
+    };
+
+    // 优先使用文档持久化的 ik_chains；若旧版模型无 ik_chains 且调用方启用了左右臂 IK 权重则自动推断
+    let inferred: Vec<IkChainDef>;
+    let chains: &[IkChainDef] = if !doc.ik_chains.is_empty() {
+        &doc.ik_chains
+    } else {
+        let lw = get_val(PARAM_ARM_L_IK_WEIGHT);
+        let rw = get_val(PARAM_ARM_R_IK_WEIGHT);
+        if lw <= 1e-4 && rw <= 1e-4 {
+            return Cow::Borrowed(params);
+        }
+        inferred = infer_arm_ik_chains_from_deformers(doc);
+        &inferred
+    };
+
+    let any_active = chains
+        .iter()
+        .any(|c| get_val(&c.weight_param).clamp(0.0, 1.0) > 1e-4);
+    if !any_active {
+        return Cow::Borrowed(params);
+    }
+
+    let mut merged = params.clone();
+    for chain in chains {
+        let w = get_val(&chain.weight_param).clamp(0.0, 1.0);
+        if w <= 1e-4 {
+            continue;
+        }
+        let nx = get_val(&chain.target_x_param);
+        let ny = get_val(&chain.target_y_param);
+        let (ik_sh, ik_el, _) = chain.solve_to_param_degrees(nx, ny);
+
+        let fk_sh = get_val(&chain.shoulder_param);
+        let fk_el = get_val(&chain.elbow_param);
+        let blend_sh = fk_sh + (ik_sh - fk_sh) * w;
+        let blend_el = fk_el + (ik_el - fk_el) * w;
+
+        let clamped_sh = doc
+            .parameter_def(&chain.shoulder_param)
+            .map(|p| p.clamp(blend_sh))
+            .unwrap_or(blend_sh);
+        let clamped_el = doc
+            .parameter_def(&chain.elbow_param)
+            .map(|p| p.clamp(blend_el))
+            .unwrap_or(blend_el);
+        merged.insert(chain.shoulder_param.clone(), clamped_sh);
+        merged.insert(chain.elbow_param.clone(), clamped_el);
+    }
+
+    Cow::Owned(merged)
+}
+
+fn infer_arm_ik_chains_from_deformers(doc: &SoulRigDocument) -> Vec<IkChainDef> {
+    let find_rot_origin = |id: &str| -> Option<Point2> {
+        doc.deformers.iter().find_map(|d| {
+            if d.id == id {
+                if let DeformerKind::Rotation { rest_origin, .. } = d.kind {
+                    return Some(rest_origin);
+                }
+            }
+            None
+        })
+    };
+
+    let mut chains = Vec::new();
+    for (is_left, sh_id, el_id, wr_id, tx_p, ty_p, w_p, sh_p, el_p) in [
+        (
+            true,
+            "deformer_arm_l_shoulder",
+            "deformer_arm_l_elbow",
+            "deformer_arm_l_wrist",
+            PARAM_ARM_L_IK_X,
+            PARAM_ARM_L_IK_Y,
+            PARAM_ARM_L_IK_WEIGHT,
+            PARAM_ARM_L_SHOULDER,
+            PARAM_ARM_L_ELBOW,
+        ),
+        (
+            false,
+            "deformer_arm_r_shoulder",
+            "deformer_arm_r_elbow",
+            "deformer_arm_r_wrist",
+            PARAM_ARM_R_IK_X,
+            PARAM_ARM_R_IK_Y,
+            PARAM_ARM_R_IK_WEIGHT,
+            PARAM_ARM_R_SHOULDER,
+            PARAM_ARM_R_ELBOW,
+        ),
+    ] {
+        if let (Some(sh), Some(el)) = (find_rot_origin(sh_id), find_rot_origin(el_id)) {
+            let wrist = find_rot_origin(wr_id).unwrap_or_else(|| {
+                let dx = el[0] - sh[0];
+                let dy = el[1] - sh[1];
+                [el[0] + dx * 0.92, el[1] + dy * 0.92]
+            });
+            let l1 = (el[0] - sh[0]).hypot(el[1] - sh[1]).max(10.0);
+            let l2 = (wrist[0] - el[0]).hypot(wrist[1] - el[1]).max(10.0);
+            chains.push(IkChainDef {
+                id: if is_left { "ik_arm_l".into() } else { "ik_arm_r".into() },
+                name: if is_left { "Left Arm Soft-IK".into() } else { "Right Arm Soft-IK".into() },
+                is_char_left: is_left,
+                shoulder_deformer_id: sh_id.into(),
+                elbow_deformer_id: el_id.into(),
+                rest_shoulder: sh,
+                rest_elbow: el,
+                rest_wrist: wrist,
+                // 屏幕 Y 向下：角色左臂（画面右侧）抬手时肘朝外下 (-1.0)，右臂朝外下 (+1.0)
+                pole_sign: if is_left { -1.0 } else { 1.0 },
+                soft_ratio: 0.92,
+                target_x_param: tx_p.into(),
+                target_y_param: ty_p.into(),
+                weight_param: w_p.into(),
+                shoulder_param: sh_p.into(),
+                elbow_param: el_p.into(),
+                workspace_radius: (l1 + l2) * 0.96,
+            });
+        }
+    }
+    chains
 }

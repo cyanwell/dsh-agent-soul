@@ -3,7 +3,8 @@
 //! 特性：
 //! - Premultiplied Alpha 纹理双线性采样，彻底杜绝半透明边缘黑边/白边；
 //! - 单通道 `f32` Alpha Coverage 柔边遮罩缓冲（同组自动复用 + `invert_mask` 支持）；
-//! - 完整支持 `Normal` / `Add` / `Multiply` 混合模式与 `multiply_color` / `screen_color` 调色；
+//! - 完整支持 `Normal` / `Add` / `Multiply` / `Screen` 混合模式、`multiply_color` / `screen_color` 调色
+//!   与 `AmbientLightConfig` 实时环境光融合/底部羽化；
 //! - 导出透明 PNG 单帧、RGBA 原始帧、以及由物理摆锤驱动的循环演示动画 GIF (`export_preview_gif`)。
 
 use std::collections::HashMap;
@@ -135,6 +136,26 @@ impl CpuRasterizer {
         height: u32,
         background: Option<[u8; 4]>,
     ) -> Result<Vec<u8>> {
+        self.render_rgba_with_ambient(
+            doc,
+            evaluated,
+            width,
+            height,
+            background,
+            AmbientLightConfig::default(),
+        )
+    }
+
+    /// 渲染一帧到 Straight RGBA8 缓冲区，并应用统一环境光融合与底部羽化 (`AmbientLightConfig`)。
+    pub fn render_rgba_with_ambient(
+        &self,
+        doc: &SoulRigDocument,
+        evaluated: &EvaluatedFrame,
+        width: u32,
+        height: u32,
+        background: Option<[u8; 4]>,
+        ambient: AmbientLightConfig,
+    ) -> Result<Vec<u8>> {
         if width == 0 || height == 0 || width > MAX_RASTER_DIM || height > MAX_RASTER_DIM {
             return Err(RigError::Render(format!(
                 "output dimensions {width}x{height} out of valid range 1..={MAX_RASTER_DIM}"
@@ -149,7 +170,8 @@ impl CpuRasterizer {
             .checked_mul(4)
             .ok_or_else(|| RigError::Render("raster RGBA buffer length overflow".into()))?;
 
-        let init_px = match background {
+        let use_ambient = !ambient.is_neutral();
+        let bg_px = match background {
             Some([r, g, b, a]) => {
                 let af = a as f32 / 255.0;
                 [
@@ -161,6 +183,8 @@ impl CpuRasterizer {
             }
             None => [0.0, 0.0, 0.0, 0.0],
         };
+        // 若启用了环境光/底部羽化，先在透明前景缓冲上完整合成角色，再做后处理并与背景合成，避免污染背景
+        let init_px = if use_ambient { [0.0; 4] } else { bg_px };
         let mut color_buf = vec![init_px; pixel_count];
         let mut mask_buf = vec![0.0f32; pixel_count];
         let mut cached_mask_key: Option<Vec<String>> = None;
@@ -221,6 +245,52 @@ impl CpuRasterizer {
                 mesh.invert_mask,
                 &mut color_buf,
             );
+        }
+
+        if use_ambient {
+            let fade_span = ambient.bottom_fade_end - ambient.bottom_fade_start;
+            let rim_str = ambient.rim_color[3].clamp(0.0, 1.0);
+            for py in 0..h {
+                let canvas_y_norm = ((py as f32 + 0.5 - off_y) / (ch * scale)).clamp(0.0, 1.0);
+                let fade = if fade_span > 1e-4 {
+                    let t = ((canvas_y_norm - ambient.bottom_fade_start) / fade_span).clamp(0.0, 1.0);
+                    let smooth = t * t * (3.0 - 2.0 * t);
+                    1.0 - smooth
+                } else {
+                    1.0
+                };
+                let row_off = py * w;
+                for px in 0..w {
+                    let idx = row_off + px;
+                    let mut fg = color_buf[idx];
+                    if fg[3] > 1e-5 {
+                        let inv_a = 1.0 / fg[3];
+                        let mut r = (fg[0] * inv_a) * ambient.multiply[0];
+                        let mut g = (fg[1] * inv_a) * ambient.multiply[1];
+                        let mut b = (fg[2] * inv_a) * ambient.multiply[2];
+                        r = (r + ambient.screen[0] - r * ambient.screen[0]).clamp(0.0, 1.0);
+                        g = (g + ambient.screen[1] - g * ambient.screen[1]).clamp(0.0, 1.0);
+                        b = (b + ambient.screen[2] - b * ambient.screen[2]).clamp(0.0, 1.0);
+                        if rim_str > 1e-4 {
+                            // 轮廓柔和缘光：按半透明边缘与顶部偏置叠加
+                            let edge_w = (1.0 - fg[3]).clamp(0.0, 1.0).max((1.0 - canvas_y_norm) * 0.25);
+                            let rw = rim_str * edge_w;
+                            r = (r + ambient.rim_color[0] * rw * (1.0 - r)).clamp(0.0, 1.0);
+                            g = (g + ambient.rim_color[1] * rw * (1.0 - g)).clamp(0.0, 1.0);
+                            b = (b + ambient.rim_color[2] * rw * (1.0 - b)).clamp(0.0, 1.0);
+                        }
+                        let na = (fg[3] * fade).clamp(0.0, 1.0);
+                        fg = [r * na, g * na, b * na, na];
+                    }
+                    let inv_fa = 1.0 - fg[3];
+                    color_buf[idx] = [
+                        fg[0] + bg_px[0] * inv_fa,
+                        fg[1] + bg_px[1] * inv_fa,
+                        fg[2] + bg_px[2] * inv_fa,
+                        fg[3] + bg_px[3] * inv_fa,
+                    ];
+                }
+            }
         }
 
         // 转回 Straight RGBA8
@@ -480,15 +550,20 @@ fn rasterize_mesh_color(
                         (dst[2] + sb).min(1.0),
                         (dst[3] + sa * (1.0 - dst[3])).min(1.0),
                     ],
-                    BlendMode::Multiply => {
-                        let inv_da = 1.0 - dst[3];
-                        [
-                            sr * dst[0] + sr * inv_da + dst[0] * inv_sa,
-                            sg * dst[1] + sg * inv_da + dst[1] * inv_sa,
-                            sb * dst[2] + sb * inv_da + dst[2] * inv_sa,
-                            sa + dst[3] * inv_sa,
-                        ]
-                    }
+                    BlendMode::Multiply => [
+                        // 透明底安全版 Premultiplied Multiply（与 OpenGL DST_COLOR / ONE_MINUS_SRC_ALPHA / ZERO / ONE 精确等价）
+                        // dst = [da*D, da], src = [sa*S, sa] -> da * D * (sa*S + 1 - sa)，透明底保持透明不产生黑污
+                        (sr * dst[0] + dst[0] * inv_sa).clamp(0.0, 1.0),
+                        (sg * dst[1] + dst[1] * inv_sa).clamp(0.0, 1.0),
+                        (sb * dst[2] + dst[2] * inv_sa).clamp(0.0, 1.0),
+                        dst[3],
+                    ],
+                    BlendMode::Screen => [
+                        (sr + dst[0] - sr * dst[0]).clamp(0.0, 1.0),
+                        (sg + dst[1] - sg * dst[1]).clamp(0.0, 1.0),
+                        (sb + dst[2] - sb * dst[2]).clamp(0.0, 1.0),
+                        (sa + dst[3] * inv_sa).clamp(0.0, 1.0),
+                    ],
                 };
             }
         }

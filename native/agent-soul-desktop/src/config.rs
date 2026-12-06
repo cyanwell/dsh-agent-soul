@@ -261,23 +261,93 @@ pub fn discover_token(app_root: Option<&Path>) -> Option<String> {
     None
 }
 
-/// 按规范探测 Windows 系统 CJK 字体路径列表。
-pub fn discover_cjk_font_paths() -> Vec<PathBuf> {
+/// 收集本机字体搜索目录（优先用户已装现代字体目录，其次系统 Fonts 目录）。
+fn font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(local_app) = env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            let user_fonts = PathBuf::from(trimmed)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+            if user_fonts.is_dir() {
+                dirs.push(user_fonts);
+            }
+        }
+    }
     let win_fonts = env::var("SystemRoot")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| PathBuf::from(s).join("Fonts"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+    if win_fonts.is_dir() {
+        dirs.push(win_fonts);
+    }
+    dirs
+}
 
-    let ordered = ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"];
+fn discover_fonts_by_candidates(ordered: &[&str]) -> Vec<PathBuf> {
+    let dirs = font_search_dirs();
     let mut found = Vec::new();
     for name in ordered {
-        let p = win_fonts.join(name);
-        if p.is_file() {
-            found.push(p);
+        for dir in &dirs {
+            let p = dir.join(name);
+            if p.is_file() && !found.contains(&p) {
+                found.push(p);
+                break;
+            }
         }
     }
     found
+}
+
+/// 按规范探测 Windows 系统 CJK 常规体字体路径列表（优先 MiSans / HarmonyOS Sans / 微软雅黑）。
+pub fn discover_cjk_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "MiSans-Regular.ttf",
+        "MiSans-Normal.ttf",
+        "HarmonyOS_Sans_SC_Regular.ttf",
+        "msyh.ttc",
+        "msyhbd.ttc",
+        "simhei.ttf",
+        "simsun.ttc",
+    ])
+}
+
+/// 探测真 Bold 字重 CJK 字体路径列表（优先 MiSans Bold / HarmonyOS Sans Bold / 微软雅黑粗体）。
+pub fn discover_bold_cjk_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "MiSans-Bold.ttf",
+        "MiSans-Semibold.ttf",
+        "HarmonyOS_Sans_SC_Bold.ttf",
+        "msyhbd.ttc",
+        "simhei.ttf",
+    ])
+}
+
+/// 探测等宽代码 / 遥测字体路径列表（优先 Cascadia Mono / JetBrains Mono / Consolas）。
+pub fn discover_mono_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "CascadiaMono.ttf",
+        "CascadiaCode.ttf",
+        "JetBrainsMono-Regular.ttf",
+        "JetBrainsMonoNL-Regular.ttf",
+        "consola.ttf",
+        "lucon.ttf",
+    ])
+}
+
+/// 探测展示衬线字体路径列表（优先思源宋体 / 华文宋体 / 宋体，用于宋韵宣纸大标题与引文）。
+pub fn discover_serif_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "SourceHanSerifCN-Regular.otf",
+        "SourceHanSerifSC-Regular.otf",
+        "NotoSerifCJKsc-Regular.otf",
+        "STSONG.TTF",
+        "simsun.ttc",
+        "simfang.ttf",
+    ])
 }
 
 /// Live2D 纹理及深空墨曜背景的本地路径清单（全部支持多路径探测与优雅回退）。
@@ -399,11 +469,29 @@ pub fn discover_assets(app_root: Option<&Path>) -> AssetManifest {
 /// 编译期内嵌的官方应用图标（256x256 PNG），避免依赖外部磁盘路径或默认系统白纸图标。
 const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../build/assets/agentsoul-256.png");
 
-/// 将编译期内嵌的官方图标 PNG 解码为 RGBA8 `egui::IconData`，
+/// 将编译期内嵌的官方默认大肥鱼图标 PNG 解码为 RGBA8 `egui::IconData`，
 /// 供主程序入口 `ViewportBuilder::default().with_icon(...)` 挂载窗口与任务栏图标。
 #[allow(dead_code)]
 pub fn load_embedded_app_icon() -> Option<egui::IconData> {
     decode_icon_png(EMBEDDED_APP_ICON_PNG)
+}
+
+/// 运行期公私双轨窗口图标加载器：
+/// 优先通过 `V22AssetLocator::resolve_app_icon(256)` 探测本机私享皮肤覆盖（如命中则切换为私享图标）；
+/// 未命中或磁盘读取失败时自动回退至编译期内嵌的公开默认大肥鱼旗舰图标。
+#[allow(dead_code)]
+pub fn load_runtime_app_icon(app_root: Option<&Path>) -> Option<egui::IconData> {
+    let locator = crate::ui_assets::V22AssetLocator::discover(app_root);
+    if let Some((icon_path, is_private)) = locator.resolve_app_icon(256) {
+        if is_private {
+            if let Ok(bytes) = fs::read(&icon_path) {
+                if let Some(icon) = decode_icon_png(&bytes) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    load_embedded_app_icon()
 }
 
 fn decode_icon_png(bytes: &[u8]) -> Option<egui::IconData> {

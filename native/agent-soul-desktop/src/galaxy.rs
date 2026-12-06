@@ -1,5 +1,5 @@
 use crate::models::{HarnessesResponse, HealthResponse, StatusLayer, StatusResponse};
-use crate::theme::{active_palette, active_theme, palette, ThemeId, ThemePalette};
+use crate::theme::{active_palette, active_theme, ThemeId, ThemePalette};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke,
@@ -62,9 +62,9 @@ impl GalaxyDimension {
 
     pub fn base_color(self) -> Color32 {
         match self {
-            Self::Echo => palette::ICE_BLUE,
-            Self::Vital => palette::NEON_CYAN,
-            Self::Capability => palette::VIOLET,
+            Self::Echo => crate::theme::active_palette().semantic_info,
+            Self::Vital => crate::theme::active_palette().semantic_ok,
+            Self::Capability => crate::theme::active_palette().accent_secondary,
             Self::Archive => Color32::from_rgb(0x93, 0xC5, 0xFD),
             Self::Ops => Color32::from_rgb(0x34, 0xD3, 0x99),
             Self::Events => Color32::from_rgb(0xC0, 0x84, 0xFC),
@@ -73,30 +73,30 @@ impl GalaxyDimension {
 
     pub fn themed_color(self, theme: ThemeId) -> Color32 {
         match theme {
-            ThemeId::YanqingObsidian => self.base_color(),
+            ThemeId::AstralLiquidGlass => self.base_color(),
             ThemeId::DeepSeekWhale => match self {
-                Self::Echo => Color32::from_rgb(0x38, 0xBD, 0xF8),       // 海沫青
-                Self::Vital => Color32::from_rgb(0x3B, 0x82, 0xF6),      // 钴蓝
-                Self::Capability => Color32::from_rgb(0xEA, 0xB3, 0x64), // 鎏金贝壳
+                Self::Echo => Color32::from_rgb(0x4A, 0xD2, 0xF8),       // 海沫青
+                Self::Vital => Color32::from_rgb(0x5A, 0xA8, 0xFF),      // 清爽鲸歌蓝
+                Self::Capability => Color32::from_rgb(0xF0, 0xC0, 0x6D), // 鎏金贝壳
                 Self::Archive => Color32::from_rgb(0x93, 0xC5, 0xFD),    // 珍珠冰蓝
-                Self::Ops => Color32::from_rgb(0x2D, 0xD4, 0xBF),        // 深海极光碧
+                Self::Ops => Color32::from_rgb(0x4C, 0xE0, 0xC6),        // 深海磷光青
                 Self::Events => Color32::from_rgb(0x60, 0xA5, 0xFA),     // 蔚蓝星潮
             },
-            ThemeId::MoonlightGlass => match self {
-                Self::Echo => Color32::from_rgb(0x7D, 0xD3, 0xFC),       // 星穹冰蓝
-                Self::Vital => Color32::from_rgb(0xA5, 0xB4, 0xFC),      // 月辉靛紫
-                Self::Capability => Color32::from_rgb(0xC4, 0xB5, 0xFD), // 蝶翼薰衣草
-                Self::Archive => Color32::from_rgb(0xBA, 0xE6, 0xFD),    // 液态玻璃青
-                Self::Ops => Color32::from_rgb(0x67, 0xE8, 0xF9),        // 寒月霜青
-                Self::Events => Color32::from_rgb(0xDD, 0xD6, 0xFE),     // 星纱银紫
+            ThemeId::KineticMonolith => match self {
+                Self::Echo => Color32::from_rgb(0x69, 0xA9, 0xFF),       // 冷电蓝
+                Self::Vital => Color32::from_rgb(0x2E, 0xD4, 0xB5),      // 翡翠玉青
+                Self::Capability => Color32::from_rgb(0xF2, 0xB6, 0x49), // 精密琥珀
+                Self::Archive => Color32::from_rgb(0xA7, 0xB0, 0xBC),    // 钛银灰
+                Self::Ops => Color32::from_rgb(0x2E, 0xD4, 0xB5),        // 仪轨玉青
+                Self::Events => Color32::from_rgb(0xE5, 0x53, 0x3D),     // 朱砂告警
             },
-            ThemeId::CeladonLight => match self {
-                Self::Echo => Color32::from_rgb(0x2B, 0x5E, 0x87),       // 靛青石板
-                Self::Vital => Color32::from_rgb(0x1E, 0x7A, 0x6E),      // 宋青瓷翠
+            ThemeId::NeoCeladonEditorial => match self {
+                Self::Echo => Color32::from_rgb(0x3D, 0x5C, 0x7A),       // 远山靛
+                Self::Vital => Color32::from_rgb(0x2D, 0x6E, 0x68),      // 汝窑深青瓷
                 Self::Capability => Color32::from_rgb(0x5B, 0x4E, 0x9B), // 宣纸紫黛
-                Self::Archive => Color32::from_rgb(0x0E, 0x74, 0x90),    // 影青玉碧
-                Self::Ops => Color32::from_rgb(0x2E, 0x7D, 0x5B),        // 松烟翠绿
-                Self::Events => Color32::from_rgb(0xB4, 0x53, 0x09),     // 朱砂暖琥珀
+                Self::Archive => Color32::from_rgb(0x1F, 0x66, 0x61),    // 深影青
+                Self::Ops => Color32::from_rgb(0x1B, 0x6B, 0x4F),        // 松石青绿
+                Self::Events => Color32::from_rgb(0xB8, 0x43, 0x35),     // 朱砂篆印红
             },
         }
     }
@@ -454,8 +454,8 @@ fn resolve_layer_telemetry(
         return (themed_col, 0.72, "同步中");
     };
     let (color, base_ratio, tag) = match l.level.as_deref() {
-        Some("error") => (palette::SOFT_RED, 0.28_f32, "异常"),
-        Some("warn") => (palette::AMBER, 0.62_f32, "预警"),
+        Some("error") => (crate::theme::active_palette().semantic_err, 0.28_f32, "异常"),
+        Some("warn") => (crate::theme::active_palette().semantic_warn, 0.62_f32, "预警"),
         Some("ok") => (themed_col, 0.96_f32, "健康"),
         _ => (themed_col, 0.78_f32, "运行"),
     };
@@ -489,15 +489,17 @@ fn draw_deep_space_backdrop(
     // 底层曜石 / 深海 / 星穹月光 / 月白宣纸底色
     painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
 
-    // 可选星云背景图（按 cover 居中裁切，零拉伸变形；浅色青釉主题极轻叠印保持明润宣纸观感）
+    // 四界专属 2048×1152 高定舞台背景（按 cover 居中裁切，零拉伸变形；浅色宣纸清爽通透、碳黑零偏色）
     if let Some(bg) = telemetry.nebula_bg {
         let uv = cover_uv(rect, bg.size_vec2());
         let bg_alpha = if is_light {
-            24
+            165
         } else if is_whale {
-            56
+            156
+        } else if theme == ThemeId::KineticMonolith {
+            150
         } else {
-            86
+            172
         };
         painter.image(
             bg.id(),
@@ -506,30 +508,26 @@ fn draw_deep_space_backdrop(
             Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha),
         );
         let veil = match theme {
-            ThemeId::DeepSeekWhale => Color32::from_rgba_unmultiplied(5, 14, 30, 178),
-            ThemeId::MoonlightGlass => Color32::from_rgba_unmultiplied(10, 9, 29, 166),
-            ThemeId::CeladonLight => Color32::from_rgba_unmultiplied(243, 247, 244, 214),
-            ThemeId::YanqingObsidian => Color32::from_rgba_unmultiplied(7, 10, 18, 150),
+            ThemeId::DeepSeekWhale => Color32::from_rgba_unmultiplied(5, 12, 24, 108),
+            ThemeId::KineticMonolith => Color32::from_rgba_unmultiplied(6, 7, 8, 122),
+            ThemeId::NeoCeladonEditorial => Color32::from_rgba_unmultiplied(245, 243, 238, 96),
+            ThemeId::AstralLiquidGlass => Color32::from_rgba_unmultiplied(7, 9, 15, 104),
         };
         painter.rect_filled(rect, CornerRadius::ZERO, veil);
     }
 
     // 大气散射柔云（四界自适应）
     let max_r = rect.width().max(rect.height()) * 0.62;
+    let tp_stage = theme.palette();
     let tint = telemetry
         .focused_dim
         .map(|d| d.themed_color(theme))
-        .unwrap_or(match theme {
-            ThemeId::DeepSeekWhale => Color32::from_rgb(0x38, 0xBD, 0xF8),
-            ThemeId::MoonlightGlass => Color32::from_rgb(0x9A, 0x8C, 0xFF),
-            ThemeId::CeladonLight => Color32::from_rgb(0x1E, 0x7A, 0x6E),
-            ThemeId::YanqingObsidian => palette::ICE_BLUE,
-        });
+        .unwrap_or(tp_stage.accent_primary);
     let deep_scatter = match theme {
         ThemeId::DeepSeekWhale => Color32::from_rgb(0x0A, 0x24, 0x52),
-        ThemeId::MoonlightGlass => Color32::from_rgb(0x23, 0x1D, 0x5B),
-        ThemeId::CeladonLight => Color32::from_rgb(0xD8, 0xEA, 0xE3),
-        ThemeId::YanqingObsidian => Color32::from_rgb(0x1E, 0x1B, 0x4B),
+        ThemeId::KineticMonolith => Color32::from_rgb(0x14, 0x17, 0x1C),
+        ThemeId::NeoCeladonEditorial => Color32::from_rgb(0xE2, 0xE1, 0xD8),
+        ThemeId::AstralLiquidGlass => Color32::from_rgb(0x18, 0x20, 0x32),
     };
     for i in (0..8).rev() {
         let t = i as f32 / 7.0;
@@ -558,10 +556,10 @@ fn draw_deep_space_backdrop(
         )
     } else {
         (
-            palette::NEON_CYAN,
-            palette::ICE_BLUE,
-            palette::VIOLET,
-            palette::ICE_BLUE,
+            crate::theme::active_palette().semantic_ok,
+            crate::theme::active_palette().semantic_info,
+            crate::theme::active_palette().accent_secondary,
+            crate::theme::active_palette().semantic_info,
         )
     };
     draw_aurora_ribbon(painter, rect, center, elapsed * 0.14, rib_a1, rib_a2, 0.0);
@@ -621,9 +619,9 @@ fn draw_deep_space_backdrop(
         } else {
             match i % 5 {
                 0 | 3 => Color32::from_rgba_unmultiplied(238, 244, 255, alpha),
-                1 => with_alpha(palette::ICE_BLUE, alpha),
-                2 => with_alpha(palette::NEON_CYAN, (alpha as f32 * 0.88) as u8),
-                _ => with_alpha(palette::VIOLET, (alpha as f32 * 0.86) as u8),
+                1 => with_alpha(crate::theme::active_palette().semantic_info, alpha),
+                2 => with_alpha(crate::theme::active_palette().semantic_ok, (alpha as f32 * 0.88) as u8),
+                _ => with_alpha(crate::theme::active_palette().accent_secondary, (alpha as f32 * 0.86) as u8),
             }
         };
         let r = match layer {
@@ -682,9 +680,9 @@ fn draw_drifting_galaxy_butterflies(
         let flap = (elapsed * (5.6 + (i % 3) as f32 * 0.9) + fi * 1.8).cos().abs().max(0.28);
         let sz = 4.6 + (i % 3) as f32 * 1.2;
         let col = if i % 2 == 0 {
-            palette::ICE_BLUE
+            crate::theme::active_palette().semantic_info
         } else {
-            palette::VIOLET
+            crate::theme::active_palette().accent_secondary
         };
         let a = (74.0 + 36.0 * ((elapsed * 1.4 + fi).sin() * 0.5 + 0.5)) as u8;
         painter.circle_filled(p, sz * 1.8, with_alpha(col, a / 5));
@@ -824,7 +822,7 @@ fn draw_constellation_links(
     let base_tint = if theme == ThemeId::DeepSeekWhale {
         Color32::from_rgb(0x38, 0xBD, 0xF8)
     } else {
-        palette::ICE_BLUE
+        crate::theme::active_palette().semantic_info
     };
 
     for (i, j, dist) in candidates {
@@ -874,7 +872,7 @@ fn draw_astrolabe_equatorial_ring(
     let (default_accent, highlight_ring) = if is_whale {
         (Color32::from_rgb(0x38, 0xBD, 0xF8), Color32::from_rgb(0xEA, 0xB3, 0x64))
     } else {
-        (palette::ICE_BLUE, palette::STARLIGHT)
+        (crate::theme::active_palette().semantic_info, crate::theme::active_palette().specular_rim)
     };
     let accent = telemetry
         .focused_dim
@@ -1063,15 +1061,15 @@ fn draw_volumetric_core(
         )
     } else {
         (
-            palette::NEON_CYAN,
-            palette::ICE_BLUE,
+            crate::theme::active_palette().semantic_ok,
+            crate::theme::active_palette().semantic_info,
             Color32::from_rgb(0x7C, 0x5C, 0xFA),
-            palette::VIOLET,
+            crate::theme::active_palette().accent_secondary,
         )
     };
 
     let primary_glow = if !telemetry.online {
-        palette::SOFT_RED
+        crate::theme::active_palette().semantic_err
     } else if let Some(fdim) = telemetry.focused_dim {
         lerp_color(base_pri, fdim.themed_color(theme), 0.45)
     } else {
@@ -1246,7 +1244,7 @@ fn draw_volumetric_core(
         center + vec2(0.0, -core_r * 0.42),
         Align2::CENTER_CENTER,
         "AgentSoul",
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         with_alpha(tp.text_primary, 236),
     );
     let session_str = if telemetry.online {
@@ -1262,7 +1260,7 @@ fn draw_volumetric_core(
         if telemetry.online {
             moon_white
         } else {
-            palette::SOFT_RED
+            crate::theme::active_palette().semantic_err
         },
     );
 
@@ -1272,7 +1270,7 @@ fn draw_volumetric_core(
     let dot_col = if telemetry.online {
         primary_glow
     } else {
-        palette::SOFT_RED
+        crate::theme::active_palette().semantic_err
     };
     painter.circle_filled(
         pos2(center.x - 24.0, sub_y),
@@ -1288,7 +1286,7 @@ fn draw_volumetric_core(
         pos2(center.x + 4.0, sub_y),
         Align2::CENTER_CENTER,
         if telemetry.online { "活跃会话" } else { "Core 离线" },
-        FontId::proportional(10.0),
+        FontId::proportional(11.0),
         with_alpha(tp.text_secondary, 224),
     );
 }
@@ -1538,14 +1536,14 @@ fn draw_planet_body(painter: &Painter, item: &SatelliteRenderItem, elapsed: f32)
         0.22,
         1.32,
         12,
-        mk_stroke(1.15, with_alpha(lerp_color(col, palette::STARLIGHT, 0.35), (56.0 * dim_factor) as u8)),
+        mk_stroke(1.15, with_alpha(lerp_color(col, crate::theme::active_palette().specular_rim, 0.35), (56.0 * dim_factor) as u8)),
     );
     // 左上方偏移柔和球面高光（双层月白 specular highlight）
     let spec_soft_c = pos + vec2(-r * 0.30, -r * 0.30);
     painter.circle_filled(
         spec_soft_c,
         r * 0.46,
-        with_alpha(lerp_color(col, palette::STARLIGHT, 0.62), (165.0 * dim_factor) as u8),
+        with_alpha(lerp_color(col, crate::theme::active_palette().specular_rim, 0.62), (165.0 * dim_factor) as u8),
     );
     painter.circle_filled(
         pos + vec2(-r * 0.35, -r * 0.35),
@@ -1939,10 +1937,10 @@ fn draw_corner_hud(
         if is_whale {
             Color32::from_rgb(0x38, 0xBD, 0xF8)
         } else {
-            palette::NEON_CYAN
+            crate::theme::active_palette().semantic_ok
         }
     } else {
-        palette::SOFT_RED
+        crate::theme::active_palette().semantic_err
     };
     draw_aurora_glass_card(painter, tl, core_accent, 224, tp);
 
@@ -1961,7 +1959,7 @@ fn draw_corner_hud(
             "{core_title} {}",
             h.and_then(|x| x.version.as_deref()).unwrap_or("v4")
         ),
-        FontId::proportional(13.2),
+        FontId::proportional(12.5),
         tp.text_primary,
     );
 
@@ -1982,7 +1980,7 @@ fn draw_corner_hud(
         badge_r.center(),
         Align2::CENTER_CENTER,
         lat_txt,
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         core_accent,
     );
 
@@ -1992,14 +1990,14 @@ fn draw_corner_hud(
         tl.left_top() + vec2(14.0, 38.0),
         Align2::LEFT_TOP,
         truncate_chars(&line2_raw, line2_budget),
-        FontId::proportional(11.2),
+        FontId::proportional(11.0),
         tp.text_secondary,
     );
     painter.text(
         tl.left_top() + vec2(14.0, 59.0),
         Align2::LEFT_TOP,
         "悬停星球查实时指标 · 点击聚焦六层抽屉",
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         tp.text_muted,
     );
 
@@ -2037,9 +2035,9 @@ fn draw_corner_hud(
                 Color32::from_rgb(0xEA, 0xB3, 0x64)
             }
         } else if conn_n > 0 {
-            palette::ICE_BLUE
+            crate::theme::active_palette().semantic_info
         } else {
-            palette::VIOLET
+            crate::theme::active_palette().accent_secondary
         };
         draw_aurora_glass_card(painter, tr, accent, (224.0 * tr_vis) as u8, tp);
 
@@ -2047,10 +2045,10 @@ fn draw_corner_hud(
             if is_whale {
                 Color32::from_rgb(0x38, 0xBD, 0xF8)
             } else {
-                palette::NEON_CYAN
+                crate::theme::active_palette().semantic_ok
             }
         } else {
-            palette::AMBER
+            crate::theme::active_palette().semantic_warn
         };
         let ldot = pos2(tr.left() + 18.0, tr.top() + 21.0);
         painter.circle_filled(ldot, 6.0, with_alpha(llm_col, (pulse * 48.0 * tr_vis) as u8));
@@ -2064,14 +2062,14 @@ fn draw_corner_hud(
                 truncate_chars(model_txt, model_max),
                 if llm_ok { "可用" } else { "待检查" }
             ),
-            FontId::proportional(12.4),
+            FontId::proportional(12.5),
             with_alpha(llm_col, (245.0 * tr_vis) as u8),
         );
         painter.text(
             tr.left_top() + vec2(14.0, 38.0),
             Align2::LEFT_TOP,
             format!("宿主管线: 控制接入 {conn_n} · 本地安装 {inst_n}"),
-            FontId::proportional(11.2),
+            FontId::proportional(11.0),
             with_alpha(tp.text_primary, (236.0 * tr_vis) as u8),
         );
         let fed_txt = h
@@ -2082,7 +2080,7 @@ fn draw_corner_hud(
             tr.left_top() + vec2(14.0, 59.0),
             Align2::LEFT_TOP,
             fed_txt,
-            FontId::proportional(10.5),
+            FontId::proportional(11.0),
             with_alpha(tp.text_secondary, (220.0 * tr_vis) as u8),
         );
     }
@@ -2119,7 +2117,7 @@ fn draw_hmm_pulse_capsule(
     let (cap_accent, scan_col) = if is_whale {
         (Color32::from_rgb(0x3B, 0x82, 0xF6), Color32::from_rgb(0xEA, 0xB3, 0x64))
     } else {
-        (palette::VIOLET, palette::NEON_CYAN)
+        (crate::theme::active_palette().accent_secondary, crate::theme::active_palette().semantic_ok)
     };
     draw_aurora_glass_card(painter, capsule, cap_accent, 230, tp);
 
@@ -2164,7 +2162,7 @@ fn draw_hmm_pulse_capsule(
         tag_r.center(),
         Align2::CENTER_CENTER,
         "HMM 主动联想",
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         tp.text_primary,
     );
 
@@ -2172,7 +2170,7 @@ fn draw_hmm_pulse_capsule(
         pos2(tag_r.right() + 10.0, capsule.center().y),
         Align2::LEFT_CENTER,
         trimmed,
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         tp.text_primary,
     );
 }
@@ -2314,7 +2312,7 @@ fn draw_satellite_tooltip(
         r.left_top() + vec2(14.0, 12.0),
         Align2::LEFT_TOP,
         dim.label(),
-        FontId::proportional(13.0),
+        FontId::proportional(12.5),
         accent,
     );
 
@@ -2324,7 +2322,7 @@ fn draw_satellite_tooltip(
         badge.center(),
         Align2::CENTER_CENTER,
         level_tag,
-        FontId::proportional(10.0),
+        FontId::proportional(11.0),
         accent,
     );
 
@@ -2360,7 +2358,7 @@ fn draw_core_tooltip(
     let accent = if theme == ThemeId::DeepSeekWhale {
         Color32::from_rgb(0x38, 0xBD, 0xF8)
     } else {
-        palette::NEON_CYAN
+        crate::theme::active_palette().semantic_ok
     };
     let h = t.health;
     let box_w = 286.0;
@@ -2377,7 +2375,7 @@ fn draw_core_tooltip(
         r.left_top() + vec2(14.0, 12.0),
         Align2::LEFT_TOP,
         "AgentSoul Core 实时遥测",
-        FontId::proportional(13.0),
+        FontId::proportional(12.5),
         accent,
     );
     let pid = h
@@ -2397,14 +2395,14 @@ fn draw_core_tooltip(
         r.left_top() + vec2(14.0, 36.0),
         Align2::LEFT_TOP,
         format!("Core PID: {pid} · 端口: {port}"),
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         tp.text_primary,
     );
     painter.text(
         r.left_top() + vec2(14.0, 56.0),
         Align2::LEFT_TOP,
         format!("Rust Kernel 内存占用: {k_rss}"),
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         tp.text_secondary,
     );
     painter.text(
@@ -2603,7 +2601,7 @@ mod tests {
             assert!(check_text_no_tofu_symbols(label));
         }
         assert_ne!(
-            GalaxyDimension::Capability.themed_color(ThemeId::YanqingObsidian),
+            GalaxyDimension::Capability.themed_color(ThemeId::AstralLiquidGlass),
             GalaxyDimension::Capability.themed_color(ThemeId::DeepSeekWhale),
             "双主题应具备鲜明独立色阶"
         );
@@ -2688,6 +2686,6 @@ mod tests {
                 );
             }
         }
-        set_active_theme(ThemeId::YanqingObsidian);
+        set_active_theme(ThemeId::AstralLiquidGlass);
     }
 }

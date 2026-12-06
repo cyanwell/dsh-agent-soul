@@ -1,0 +1,694 @@
+//! `workspace/composer.rs` —— Antigravity 级多行自适应超级输入舱。
+//!
+//! 核心能力：
+//! - 多行自适应高度 `56..220px`（`Enter` 发送，`Shift+Enter` 换行，`Ctrl+V` 异步贴图）；
+//! - **拖拽文件/图片落入**：拖入图片自动编码加入 `pending_images` 真圆角缩略图（**单击即开**画廊/灯箱）；拖入文本或源码文件自动生成彩色 `@file` 上下文微胶囊并在发送时附带引用上下文；
+//! - **`/` Slash 命令浮窗**：输入 `/` 自动弹出快捷命令浮窗（`/plan` `/team` `/cognitive` `/compact` `/rig` `/clear`），点击或回车即时触发；
+//! - **`@` 上下文提及浮窗与彩色微胶囊**：输入 `@` 弹出快速提及菜单（`@echo` `@ledger` `@memory` `@team` `@file`），选中后转为可一键删除的彩色微胶囊；
+//! - **流式期双轨操作**：支持「加入排队 (Queue)」在回合结束自动接续发送，或「立即插话 (Steer)」即时向运行中的 Harness 纠偏。
+
+use crate::chat_panel::{PendingImage, StepBudget, MAX_PENDING_IMAGES, MAX_SINGLE_IMAGE_BYTES};
+use crate::theme::{active_palette, palette, type_scale};
+use crate::ui_assets::paint_rounded_image;
+use crate::ui_kit::{
+    action_pill_button, bold_text, interactive_chip, kbd_chip, mono_meta, semantic_badge, IconKind,
+};
+use egui::{
+    pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
+    Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
+};
+use std::path::Path;
+
+/// 彩色 `@` 上下文微胶囊条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionChip {
+    pub kind: String, // "echo" | "ledger" | "memory" | "team" | "file"
+    pub label: String,
+    pub payload: String,
+}
+
+impl MentionChip {
+    pub fn color(&self) -> Color32 {
+        let tp = active_palette();
+        match self.kind.as_str() {
+            "echo" => tp.accent_secondary,
+            "ledger" => tp.accent_highlight,
+            "memory" => tp.semantic_ok,
+            "team" => tp.seal_red,
+            "file" => tp.accent_primary,
+            _ => tp.text_secondary,
+        }
+    }
+}
+
+/// 超级输入舱动作回传。
+#[derive(Debug, Clone)]
+pub enum ComposerAction {
+    SendNow(String),
+    QueueMessage(String),
+    SteerNow(String),
+    AbortTurn,
+    ExecuteSlash(String),
+    TriggerPasteImage,
+    RemovePendingImage(usize),
+    OpenPendingImage(usize),
+    ToggleModelPicker,
+    CycleStepBudget,
+    TriggerCompact,
+    OpenPromptPreview,
+    RemoveQueued(usize),
+    ClearQueue,
+    DroppedImageBytes {
+        media_type: String,
+        bytes: Vec<u8>,
+    },
+    ShowNotice {
+        text: String,
+        ok: bool,
+    },
+}
+
+/// 输入舱附加状态（提及胶囊、排队队列、弹窗标记）。
+#[derive(Debug, Default, Clone)]
+pub struct ComposerUiState {
+    pub mentions: Vec<MentionChip>,
+    pub queued_messages: Vec<String>,
+    pub drag_hover_active: bool,
+}
+
+impl ComposerUiState {
+    /// 将已选 `@` 上下文微胶囊格式化拼接到发送文本前。
+    pub fn compose_with_mentions(&mut self, raw: &str) -> String {
+        if self.mentions.is_empty() {
+            return raw.trim().to_string();
+        }
+        let mut prefix = String::new();
+        for chip in self.mentions.drain(..) {
+            prefix.push_str(&format!("[上下文 @{} · {}] {}\n", chip.kind, chip.label, chip.payload));
+        }
+        let body = raw.trim();
+        if body.is_empty() {
+            prefix.trim().to_string()
+        } else {
+            format!("{prefix}\n{body}")
+        }
+    }
+}
+
+const SLASH_ITEMS: &[(&str, &str, &str)] = &[
+    ("/plan", "进入规划模式，拆解步骤与审阅方案", "规划"),
+    ("/team", "切至原生智能体团队指挥台 (Swarm x Committee)", "团队"),
+    ("/cognitive", "切至原生认知哨兵 (DejaVu x HMM)", "认知"),
+    ("/compact", "对当前会话执行换气上下文整理", "换气"),
+    ("/rig", "展开右翼 SoulRig 灵境宽舞台", "灵境"),
+    ("/clear", "新建空白对话会话", "新建"),
+];
+
+const MENTION_ITEMS: &[(&str, &str, &str)] = &[
+    ("echo", "ECHO 记忆库", "优先结合 ECHO FTS5 + 图记忆原文回答"),
+    ("ledger", "《墨》账本", "引用 SQLite mo_ledger 中的长期事实与约定"),
+    ("memory", "既视感认知", "结合当前 HMM 认知态与既视感认识卡"),
+    ("team", "团队上下文", "汇总当前活跃 Swarm / Committee 进度"),
+];
+
+/// 渲染多行自适应 `56..220px` 超级输入舱。
+#[allow(clippy::too_many_arguments)]
+pub fn render_composer(
+    ui: &mut Ui,
+    input_text: &mut String,
+    pending_images: &[PendingImage],
+    composer_state: &mut ComposerUiState,
+    streaming: bool,
+    steer_busy: bool,
+    abort_busy: bool,
+    compact_busy: bool,
+    read_only_archived: bool,
+    model_label: &str,
+    step_budget: StepBudget,
+    elapsed: f32,
+) -> Vec<ComposerAction> {
+    let tp = active_palette();
+    let mut actions = Vec::new();
+
+    // 0. 拖放文件 / 图片检测（来自 OS 拖拽到主窗口）
+    let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    composer_state.drag_hover_active = hovering_files;
+    let dropped_files = ui.ctx().input(|i| i.raw.dropped_files.clone());
+    if !dropped_files.is_empty() && !read_only_archived {
+        for f in dropped_files {
+            if let Some(path) = f.path {
+                handle_dropped_path(&path, pending_images.len(), composer_state, &mut actions);
+            } else if let Some(bytes) = f.bytes {
+                let name = f.name.to_ascii_lowercase();
+                if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") {
+                    let mt = if name.ends_with(".jpg") || name.ends_with(".jpeg") {
+                        "image/jpeg"
+                    } else if name.ends_with(".webp") {
+                        "image/webp"
+                    } else {
+                        "image/png"
+                    };
+                    actions.push(ComposerAction::DroppedImageBytes {
+                        media_type: mt.to_string(),
+                        bytes: bytes.to_vec(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 1. 排队等待消息队列预览条
+    if !composer_state.queued_messages.is_empty() {
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, tp.accent_highlight, 0.08, 226))
+            .stroke(Stroke::new(
+                1.0_f32,
+                palette::with_alpha(tp.accent_highlight, 130),
+            ))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold_text(
+                        format!("待发送队列 ({} 条 · 本轮结束后自动发送)", composer_state.queued_messages.len()),
+                        type_scale::MICRO,
+                        tp.accent_highlight,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::ui_kit::micro_pill_button(ui, "清空队列", tp.semantic_warn, false)
+                            .clicked()
+                        {
+                            actions.push(ComposerAction::ClearQueue);
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                let mut remove_idx = None;
+                for (qi, qm) in composer_state.queued_messages.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(mono_meta(
+                            format!("{}. {}", qi + 1, qm.chars().take(54).collect::<String>()),
+                            type_scale::MICRO,
+                            tp.text_secondary,
+                        ));
+                        if crate::ui_kit::micro_pill_button(ui, "移除", tp.text_secondary, false)
+                            .clicked()
+                        {
+                            remove_idx = Some(qi);
+                        }
+                    });
+                }
+                if let Some(ri) = remove_idx {
+                    actions.push(ComposerAction::RemoveQueued(ri));
+                }
+            });
+        ui.add_space(5.0);
+    }
+
+    // 2. `/` Slash 命令自动浮窗
+    let trimmed = input_text.trim();
+    if trimmed.starts_with('/') && !trimmed.contains('\n') && !trimmed.contains(' ') {
+        let q = trimmed.to_ascii_lowercase();
+        let matched: Vec<_> = SLASH_ITEMS
+            .iter()
+            .filter(|(cmd, desc, _)| cmd.starts_with(&q) || desc.to_lowercase().contains(&q[1..]))
+            .collect();
+        if !matched.is_empty() {
+            Frame::NONE
+                .fill(tp.bg_glass_strong)
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 160)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.label(mono_meta("Slash 快捷命令 (点击或回车执行)", type_scale::MICRO, tp.accent_primary));
+                    ui.add_space(4.0);
+                    for &&(cmd, desc, tag) in &matched {
+                        let resp = ui
+                            .horizontal(|ui| {
+                                semantic_badge(ui, &tp, cmd, tp.accent_primary);
+                                ui.label(
+                                    RichText::new(desc)
+                                        .size(type_scale::CAPTION)
+                                        .color(tp.text_primary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(mono_meta(tag, type_scale::MICRO, tp.text_muted));
+                                });
+                            })
+                            .response
+                            .interact(Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            input_text.clear();
+                            actions.push(ComposerAction::ExecuteSlash(cmd.to_string()));
+                        }
+                    }
+                });
+            ui.add_space(5.0);
+        }
+    }
+
+    // 3. `@` 上下文提及浮窗
+    if let Some(at_pos) = input_text.rfind('@') {
+        let after_at = &input_text[at_pos + 1..];
+        let valid_prefix = at_pos == 0
+            || input_text[..at_pos]
+                .chars()
+                .last()
+                .is_some_and(char::is_whitespace);
+        if valid_prefix && !after_at.contains(' ') && !after_at.contains('\n') && after_at.len() <= 20 {
+            let q = after_at.to_ascii_lowercase();
+            let matched: Vec<_> = MENTION_ITEMS
+                .iter()
+                .filter(|(k, lbl, _)| k.contains(&q) || lbl.to_lowercase().contains(&q))
+                .collect();
+            if !matched.is_empty() {
+                Frame::NONE
+                    .fill(tp.bg_glass_strong)
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.accent_secondary, 160)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(mono_meta("@ 上下文提及 (点击注入彩色微胶囊)", type_scale::MICRO, tp.accent_secondary));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            for &&(kind, label, payload) in &matched {
+                                if interactive_chip(ui, &tp, &format!("@{kind} · {label}"), false, tp.accent_secondary)
+                                    .clicked()
+                                {
+                                    input_text.truncate(at_pos);
+                                    if !composer_state.mentions.iter().any(|m| m.kind == kind && m.label == label) {
+                                        composer_state.mentions.push(MentionChip {
+                                            kind: kind.to_string(),
+                                            label: label.to_string(),
+                                            payload: payload.to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(5.0);
+            }
+        }
+    }
+
+    // 4. 输入舱主体液态玻璃容器
+    let border_col = if composer_state.drag_hover_active {
+        tp.accent_highlight
+    } else if streaming {
+        palette::with_alpha(tp.accent_primary, 175)
+    } else {
+        palette::with_alpha(tp.border_glass, 210)
+    };
+    let cr = CornerRadius::same(if tp.use_chamfer { 5 } else { 14 });
+
+    Frame::NONE
+        .fill(tp.bg_glass_strong)
+        .stroke(Stroke::new(
+            if composer_state.drag_hover_active { 1.8_f32 } else { 1.1_f32 },
+            border_col,
+        ))
+        .corner_radius(cr)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            // 4a. 拖拽提示条
+            if composer_state.drag_hover_active {
+                ui.label(bold_text(
+                    "松开鼠标即可附入图片缩略图或 @file 上下文微胶囊",
+                    type_scale::CAPTION,
+                    tp.accent_highlight,
+                ));
+                ui.add_space(4.0);
+            }
+
+            // 4b. `@` 彩色上下文微胶囊栏
+            if !composer_state.mentions.is_empty() {
+                let mut remove_m = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    for (idx, chip) in composer_state.mentions.iter().enumerate() {
+                        let c = chip.color();
+                        let resp = Frame::NONE
+                            .fill(palette::mix_color(tp.surface_2, c, 0.16, 232))
+                            .stroke(Stroke::new(1.0_f32, palette::with_alpha(c, 165)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(bold_text(
+                                        format!("@{} · {}", chip.kind, chip.label),
+                                        type_scale::MICRO,
+                                        c,
+                                    ));
+                                    ui.label(mono_meta("x", type_scale::MICRO, tp.text_muted));
+                                });
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_text(format!("{}\n点击移除", chip.payload));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            remove_m = Some(idx);
+                        }
+                    }
+                });
+                if let Some(rm) = remove_m {
+                    composer_state.mentions.remove(rm);
+                }
+                ui.add_space(6.0);
+            }
+
+            // 4c. 待发送图片真圆角缩略图栏（单击即开预览 / 右上角移除）
+            if !pending_images.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    for (idx, img) in pending_images.iter().enumerate() {
+                        let thumb_sz = vec2(58.0, 58.0);
+                        let (rect, resp) = ui.allocate_exact_size(thumb_sz, Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        paint_rounded_image(
+                            ui.painter(),
+                            rect,
+                            img.thumb.id(),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            8.0,
+                            Color32::WHITE,
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(8),
+                            Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 190)),
+                            StrokeKind::Inside,
+                        );
+
+                        // 右上角删除小圆钮
+                        let del_c = pos2(rect.right() - 7.0, rect.top() + 7.0);
+                        let del_rect = Rect::from_center_size(del_c, vec2(15.0, 15.0));
+                        let del_resp = ui.interact(
+                            del_rect,
+                            Id::new("composer_del_img").with(idx),
+                            Sense::click(),
+                        );
+                        ui.painter().circle_filled(
+                            del_c,
+                            7.0,
+                            palette::with_alpha(tp.bg_deep, 215),
+                        );
+                        ui.painter().line_segment(
+                            [pos2(del_c.x - 2.6, del_c.y - 2.6), pos2(del_c.x + 2.6, del_c.y + 2.6)],
+                            Stroke::new(1.3_f32, tp.text_primary),
+                        );
+                        ui.painter().line_segment(
+                            [pos2(del_c.x + 2.6, del_c.y - 2.6), pos2(del_c.x - 2.6, del_c.y + 2.6)],
+                            Stroke::new(1.3_f32, tp.text_primary),
+                        );
+                        if del_resp.clicked() {
+                            actions.push(ComposerAction::RemovePendingImage(idx));
+                        } else if resp
+                            .on_hover_text(format!(
+                                "待发图片 #{} ({}x{}) · 单击在画廊预览",
+                                idx + 1,
+                                img.thumb_size[0],
+                                img.thumb_size[1]
+                            ))
+                            .clicked()
+                        {
+                            actions.push(ComposerAction::OpenPendingImage(idx));
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            // 4d. 多行自适应文本输入区（56..220px）
+            let line_count = input_text.lines().count().max(1);
+            let target_h = (line_count as f32 * 21.0 + 18.0).clamp(56.0, 220.0);
+            let mut enter_submit = false;
+
+            if read_only_archived {
+                ui.label(
+                    RichText::new("当前正在只读预览已归档会话。点击顶部「一键恢复会话」后即可继续对话。")
+                        .size(type_scale::CAPTION)
+                        .color(tp.text_muted),
+                );
+            } else {
+                // 先在 TextEdit 消费前检测无 Shift 的 Enter 提交（仅当输入框有焦点）
+                let te_id = Id::new("workspace_composer_input");
+                let has_focus = ui.memory(|m| m.has_focus(te_id));
+                if has_focus {
+                    let hit = ui.ctx().input_mut(|i| {
+                        if !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt {
+                            i.consume_key(Modifiers::NONE, Key::Enter)
+                        } else {
+                            false
+                        }
+                    });
+                    if hit {
+                        enter_submit = true;
+                    }
+                }
+
+                ScrollArea::vertical()
+                    .id_salt("workspace_composer_text_scroll")
+                    .max_height(target_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let hint = if streaming {
+                            "回合生成中：Enter 排队等待发送，或点击「立即插话」实时纠偏..."
+                        } else {
+                            "输入消息 (Enter 发送 · Shift+Enter 换行 · 输入 / 调命令 · @ 提上下文 · 支持拖拽图片/文件)..."
+                        };
+                        ui.add_sized(
+                            vec2(ui.available_width().max(180.0), target_h - 4.0),
+                            TextEdit::multiline(input_text)
+                                .id(te_id)
+                                .hint_text(hint)
+                                .font(FontId::proportional(type_scale::BODY))
+                                .frame(false),
+                        );
+                    });
+            }
+
+            ui.add_space(6.0);
+
+            // 4e. 底部工具条（左：模型/步数/贴图/换气/Prompt；右：停止/排队/插话/发送）
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+
+                if interactive_chip(ui, &tp, model_label, false, tp.accent_secondary)
+                    .on_hover_text("切换会话模型与 5 档思考强度")
+                    .clicked()
+                {
+                    actions.push(ComposerAction::ToggleModelPicker);
+                }
+
+                if interactive_chip(ui, &tp, step_budget.label_zh(), false, tp.accent_primary)
+                    .on_hover_text("点击循环切换单轮步数预算 (120 步 / 300 步 / 无限续航)")
+                    .clicked()
+                {
+                    actions.push(ComposerAction::CycleStepBudget);
+                }
+
+                if !read_only_archived {
+                    if interactive_chip(ui, &tp, "贴图", false, tp.accent_highlight)
+                        .on_hover_text("从剪贴板粘贴图片 (Ctrl+V)，或直接拖拽图片/文件进入输入框")
+                        .clicked()
+                    {
+                        actions.push(ComposerAction::TriggerPasteImage);
+                    }
+                    if interactive_chip(
+                        ui,
+                        &tp,
+                        if compact_busy { "整理中..." } else { "换气整理" },
+                        false,
+                        tp.semantic_ok,
+                    )
+                    .on_hover_text("压缩历史上下文以释放窗口")
+                    .clicked()
+                        && !compact_busy
+                    {
+                        actions.push(ComposerAction::TriggerCompact);
+                    }
+                }
+
+                if interactive_chip(ui, &tp, "Prompt 预览", false, tp.text_secondary)
+                    .on_hover_text("查看系统提示词与六槽位结构")
+                    .clicked()
+                {
+                    actions.push(ComposerAction::OpenPromptPreview);
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if read_only_archived {
+                        kbd_chip(ui, &tp, "只读");
+                        return;
+                    }
+
+                    let can_send = !input_text.trim().is_empty()
+                        || !pending_images.is_empty()
+                        || !composer_state.mentions.is_empty();
+
+                    if streaming {
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Error),
+                            if abort_busy { "停止中..." } else { "停止" },
+                            tp.semantic_err,
+                            true,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !abort_busy
+                        {
+                            actions.push(ComposerAction::AbortTurn);
+                        }
+
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Sparkles),
+                            if steer_busy { "纠偏中..." } else { "立即插话" },
+                            tp.semantic_warn,
+                            can_send && !steer_busy,
+                            elapsed,
+                        )
+                        .on_hover_text("立即向正在运行的回合注入 Steer 纠偏指令")
+                        .clicked()
+                            && can_send
+                            && !steer_busy
+                        {
+                            let body = composer_state.compose_with_mentions(input_text);
+                            input_text.clear();
+                            if !body.is_empty() {
+                                actions.push(ComposerAction::SteerNow(body));
+                            }
+                        }
+
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Layers),
+                            "加入排队",
+                            tp.accent_secondary,
+                            can_send,
+                            elapsed,
+                        )
+                        .on_hover_text("排入待发队列，当前回合结束后自动接续发送")
+                        .clicked()
+                            && can_send
+                        {
+                            let body = composer_state.compose_with_mentions(input_text);
+                            input_text.clear();
+                            if !body.is_empty() {
+                                actions.push(ComposerAction::QueueMessage(body));
+                            }
+                        }
+                    } else if action_pill_button(
+                        ui,
+                        Some(IconKind::Sparkles),
+                        "发送",
+                        tp.accent_primary,
+                        can_send,
+                        elapsed,
+                    )
+                    .clicked()
+                        && can_send
+                    {
+                        enter_submit = true;
+                    }
+                });
+            });
+
+            // 处理 Enter 提交或点击发送
+            if enter_submit && !read_only_archived {
+                let raw_trim = input_text.trim().to_string();
+                if raw_trim.starts_with('/') && !raw_trim.contains('\n') && !raw_trim.contains(' ') {
+                    input_text.clear();
+                    actions.push(ComposerAction::ExecuteSlash(raw_trim));
+                } else {
+                    let composed = composer_state.compose_with_mentions(input_text);
+                    let has_payload = !composed.is_empty() || !pending_images.is_empty();
+                    if has_payload {
+                        input_text.clear();
+                        if streaming {
+                            if !composed.is_empty() {
+                                actions.push(ComposerAction::QueueMessage(composed));
+                            }
+                        } else {
+                            actions.push(ComposerAction::SendNow(composed));
+                        }
+                    }
+                }
+            }
+        });
+
+    actions
+}
+
+fn handle_dropped_path(
+    path: &Path,
+    cur_img_count: usize,
+    composer_state: &mut ComposerUiState,
+    actions: &mut Vec<ComposerAction>,
+) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif");
+    if is_image {
+        if cur_img_count >= MAX_PENDING_IMAGES {
+            actions.push(ComposerAction::ShowNotice {
+                text: format!("单条消息最多附加 {MAX_PENDING_IMAGES} 张图片"),
+                ok: false,
+            });
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.len() <= MAX_SINGLE_IMAGE_BYTES => {
+                let mt = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    _ => "image/png",
+                };
+                actions.push(ComposerAction::DroppedImageBytes {
+                    media_type: mt.to_string(),
+                    bytes,
+                });
+            }
+            Ok(_) => actions.push(ComposerAction::ShowNotice {
+                text: "拖入图片超过 4MB 安全上限".to_string(),
+                ok: false,
+            }),
+            Err(e) => actions.push(ComposerAction::ShowNotice {
+                text: format!("读取拖入图片失败: {e}"),
+                ok: false,
+            }),
+        }
+    } else {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let preview = std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.chars().take(600).collect::<String>())
+            .unwrap_or_else(|| format!("path={}", path.display()));
+        composer_state.mentions.push(MentionChip {
+            kind: "file".to_string(),
+            label: fname,
+            payload: preview,
+        });
+    }
+}
