@@ -43,6 +43,7 @@ import dev.agentsoul.mobile.core.EngineInfo
 import dev.agentsoul.mobile.core.KeyState
 import dev.agentsoul.mobile.core.ReadOnlyLevel
 import dev.agentsoul.mobile.engine.TurnUiState
+import dev.agentsoul.mobile.ui.ExpandableText
 
 @Composable
 fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
@@ -66,7 +67,7 @@ fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Text("探针：Rust → UniFFI → Kotlin/Compose", style = MaterialTheme.typography.titleLarge)
+                Text("开发者工具：Rust → UniFFI → Kotlin/Compose", style = MaterialTheme.typography.titleLarge)
                 readOnly?.let { ro ->
                     val what = if (ro.level == ReadOnlyLevel.WHOLE) "引擎整体只读" else "账本只读"
                     Text("$what（${ro.code}）：${ro.reason}", color = MaterialTheme.colorScheme.error)
@@ -142,7 +143,7 @@ private fun LedgerCard(
                 Text("账本打开中……")
             } else {
                 val lead = s.currentLead?.let { "第 ${it.rowId} 行" } ?: "还没有"
-                Text("《墨》共 ${s.ledgerRows} 行 · 当前主导：$lead")
+                Text("${s.ledgerName}共 ${s.ledgerRows} 行 · 当前主导：$lead")
             }
             ui.bootstrap?.let { b ->
                 val seed = if (b.seededRows.isEmpty()) "已有，未重写" else "第 ${b.seededRows.joinToString("、")} 行"
@@ -166,7 +167,9 @@ private fun LedgerCard(
             if (ui.recent.isNotEmpty()) {
                 Text("最近几行（新的在上）：", style = MaterialTheme.typography.labelMedium)
                 ui.recent.forEach { e ->
-                    Text("#${e.rowId} ${e.entryType} · ${e.text.take(40)}", style = MaterialTheme.typography.bodySmall)
+                    // 长文本不再截断：默认折叠两行，点「展开全文」看完整的
+                    Text("#${e.rowId} ${e.entryType}", style = MaterialTheme.typography.labelSmall)
+                    ExpandableText(e.text, collapsedLines = 2, style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

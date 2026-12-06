@@ -58,12 +58,23 @@ class SettingsVm(app: Application) : EngineVm(app) {
     val export: StateFlow<ExportReport?> = _export.asStateFlow()
     private val _notice = MutableStateFlow<String?>(null)
     val notice: StateFlow<String?> = _notice.asStateFlow()
+    private val _ledgerName = MutableStateFlow(DEFAULT_LEDGER_NAME)
+    val ledgerName: StateFlow<String> = _ledgerName.asStateFlow()
 
     fun refresh() = io { e ->
         _auto.value = e.autonomySettings()
         _cont.value = e.continuityStatus()
         _policy.value = e.heartbeatPolicy()
         _caps.value = e.capabilities()
+        _ledgerName.value = e.ledgerName()
+    }
+
+    /** 改账本的展示名（空着就回到「记忆账本」）。只改叫法，底层文件和门牌不变。 */
+    fun renameLedger(name: String, done: () -> Unit) = io { e ->
+        val now = e.setLedgerName(name)
+        _ledgerName.value = now
+        _notice.value = "账本现在叫「$now」"
+        done()
     }
 
     fun saveAutonomy(s: AutonomySettings) = io { e ->
@@ -107,7 +118,13 @@ private fun Section(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-fun SettingsScreen(onOpenProviders: () -> Unit, vm: SettingsVm = viewModel()) {
+fun SettingsScreen(
+    onOpenProviders: () -> Unit,
+    onOpenDevTools: (() -> Unit)? = null,
+    onLedgerRenamed: () -> Unit = {},
+    vm: SettingsVm = viewModel(),
+) {
+    val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
     val auto by vm.auto.collectAsStateWithLifecycle()
     val cont by vm.cont.collectAsStateWithLifecycle()
     val policy by vm.policy.collectAsStateWithLifecycle()
@@ -125,8 +142,24 @@ fun SettingsScreen(onOpenProviders: () -> Unit, vm: SettingsVm = viewModel()) {
         ErrorLine(err) { vm.dismissError() }
         notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp)) }
         Section("供应商与密钥") {
-            Text("填 API Key、选模型、测试连接、探测模型。Key 只存 Keystore 加密后的密文。", style = MaterialTheme.typography.bodySmall)
+            Text("内置供应商下拉选，中转站和自建服务加成自定义供应商；填 Key、测试连接、探测模型、选用。Key 只存 Keystore 加密后的密文。", style = MaterialTheme.typography.bodySmall)
             Button(onClick = onOpenProviders, modifier = Modifier.testTag("open_providers")) { Text("打开供应商设置") }
+        }
+        Section("账本名称") {
+            var name by rememberSaveable(ledgerName) { mutableStateOf(ledgerName) }
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("账本叫什么") },
+                placeholder = { Text(DEFAULT_LEDGER_NAME) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("ledger_name_field"),
+            )
+            Button(onClick = { vm.renameLedger(name, onLedgerRenamed) }, enabled = name.trim() != ledgerName, modifier = Modifier.testTag("ledger_name_save")) { Text("保存名称") }
+            Text(
+                "只改界面上的叫法；空着就叫「$DEFAULT_LEDGER_NAME」。底层文件（ledger/02-墨）和门牌写法（墨:<行号>）不变，和电脑端 2.1.0 照常互通。",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         auto?.let { a ->
             Section("自主（后台定时，默认关闭）") {
@@ -171,7 +204,8 @@ fun SettingsScreen(onOpenProviders: () -> Unit, vm: SettingsVm = viewModel()) {
             export?.let { r ->
                 if (r.blocked.isNotEmpty()) {
                     Text(
-                        "导出被拦下：在 ${r.blocked.size} 处发现疑似密钥，一个字节都没写。\n" + r.blocked.take(8).joinToString("\n") { "· ${it.location}（${it.kind}）" },
+                        "导出被拦下：在 ${r.blocked.size} 处发现疑似密钥，一个字节都没写。\n" +
+                            r.blocked.take(8).joinToString("\n") { "· ${displayRef(it.location, ledgerName)}（${it.kind}）" },
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.testTag("export_blocked"),
@@ -184,6 +218,12 @@ fun SettingsScreen(onOpenProviders: () -> Unit, vm: SettingsVm = viewModel()) {
                 c.items.forEach { cap ->
                     Text((if (cap.available) "✓ " else "✗ ") + cap.name + (cap.why?.let { "：$it" } ?: ""), style = MaterialTheme.typography.bodySmall)
                 }
+            }
+        }
+        onOpenDevTools?.let { open ->
+            Section("开发者工具（只在调试版里有）") {
+                Text("引擎身份、调试错误、压力写入、让密钥失效等。", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(onClick = open, modifier = Modifier.testTag("open_devtools")) { Text("打开开发者工具") }
             }
         }
     }

@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::json;
 use soul_core::events::charter::CharterJudge;
 use soul_core::{autonomy, capabilities, continuity, doctor, events, heartbeat};
 use soul_llm::body::ChatRequest;
@@ -58,16 +58,8 @@ impl CharterJudge for LlmJudge {
     }
 }
 
-fn app_json_path(inner: &Inner) -> std::path::PathBuf {
-    inner.paths.config().join("app.json")
-}
-
-fn read_app_json(inner: &Inner) -> Value {
-    fs::read(app_json_path(inner)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
-}
-
 pub(crate) fn autonomy_settings_of(inner: &Inner) -> autonomy::Settings {
-    serde_json::from_value(read_app_json(inner)["autonomy"].clone()).unwrap_or_default()
+    serde_json::from_value(crate::appcfg::read(inner)["autonomy"].clone()).unwrap_or_default()
 }
 
 fn activity_path(inner: &Inner) -> std::path::PathBuf {
@@ -215,6 +207,8 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
             use chrono::Timelike;
             chrono::Local::now().hour()
         };
+        // S3 可能刚重装配过 SELF：自主回合也用最新的自我层和账本名
+        inner.refresh_persona();
         let r = heartbeat::run_s8(
             &inner.agent,
             &inner.ledger,
@@ -421,12 +415,22 @@ impl SoulEngine {
             ctx = ctx.read_only();
         }
         let report = doctor::run(&ctx, doctor::Mode::Fast);
+        drop(ledger);
+        let ledger_name = crate::appcfg::ledger_name(&self.inner);
         report
             .checks
             .iter()
             .filter(|c| if check_ids.is_empty() { matches!(c.status, doctor::Status::Warn | doctor::Status::Error) } else { check_ids.contains(&c.id) })
             .filter_map(doctor::diagnose)
-            .map(|d| Diagnosis { check_id: d.check_id, says: d.says, means: d.means, locations: d.locations, fix: d.fix, look_at: d.look_at })
+            .map(|d| Diagnosis {
+                // 账本那一项说人话时用用户起的名字（id 照旧是 mo）
+                says: if d.check_id == "mo" { d.says.replacen("账本", &ledger_name, 1) } else { d.says },
+                check_id: d.check_id,
+                means: d.means,
+                locations: d.locations,
+                fix: d.fix,
+                look_at: d.look_at,
+            })
             .collect()
     }
 
@@ -473,12 +477,7 @@ impl SoulEngine {
             target_session: settings.target_session.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
             ..Default::default()
         };
-        let mut app = read_app_json(&self.inner);
-        app["autonomy"] = serde_json::to_value(&s).map_err(io_err)?;
-        let p = app_json_path(&self.inner);
-        if let Some(d) = p.parent() {
-            fs::create_dir_all(d).map_err(io_err)?;
-        }
-        soul_core::fsx::atomic_write(&p, serde_json::to_string_pretty(&app).map_err(io_err)?.as_bytes()).map_err(io_err)
+        let value = serde_json::to_value(&s).map_err(io_err)?;
+        crate::appcfg::update(&self.inner, |app| app["autonomy"] = value)
     }
 }

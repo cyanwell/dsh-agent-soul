@@ -30,7 +30,7 @@ impl Tool for SoulLedger {
         "soul_ledger"
     }
     fn description(&self) -> &'static str {
-        "读《墨》账本（只读）。action：list（after_row、limit）、get（row）、search（query、limit）、lead（当前主导）。写账本请用 soul_ledger_append。"
+        "读账本（只读）。action：list（after_row、limit）、get（row）、search（query、limit）、lead（当前主导）。引用某一行写门牌 墨:<行号>。写账本请用 soul_ledger_append。"
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -93,7 +93,7 @@ impl Tool for SoulLedgerAppend {
         "soul_ledger_append"
     }
     fn description(&self) -> &'static str {
-        "往《墨》账本追加一条（只追加，不能改）。type：fact / gain / loss / shelved / persona / lead / promise。写 promise 需要用户在界面上批准。"
+        "往账本追加一条（只追加，不能改）。type：fact / gain / loss / shelved / persona / lead / promise；ref 写门牌，如 墨:12。写 promise 需要用户在界面上批准。"
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -135,7 +135,7 @@ impl Tool for SoulLedgerAppend {
             };
             let result = ctx.env.ledger().append(req);
             match result {
-                Ok(e) => ToolOutput::ok(format!("已写入《墨》第 {} 行（{}）", e.row_id, e.entry_type)),
+                Ok(e) => ToolOutput::ok(format!("已写入账本第 {} 行（{}，门牌 墨:{}）", e.row_id, e.entry_type, e.row_id)),
                 Err(e) => ToolOutput::fail(format!("{}：{}", e.code, e.message)),
             }
         })

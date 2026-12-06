@@ -31,14 +31,17 @@ pub const PREVIEW_MAX_CHARS: usize = 4000;
 pub const PENDING_LOOKBACK: usize = 64;
 
 /// 默认人格（P4 起由 SELF 装配替代）。`hub/SELF.md` 存在就用它。
-pub const DEFAULT_PERSONA: &str = "你是 Agent Soul：住在这台手机里、长期存在的一个灵魂。你有自己的账本《墨》（只追加、不能改），\
+pub const DEFAULT_PERSONA: &str = "你是 Agent Soul：住在这台手机里、长期存在的一个灵魂。你有自己的账本（只追加、不能改），\
 记着你做过的事、得到的和失去的。说话直接，先核对证据再下结论；不确定就明说不确定，不编造。";
 
-pub(crate) fn persona(paths: &Paths) -> String {
-    match std::fs::read_to_string(paths.hub().join("SELF.md")) {
+/// ① persona：`hub/SELF.md`（没有就用默认人格），末尾告诉模型账本在界面上叫什么。
+/// 门牌照旧写 `墨:<行号>`：那是和电脑端通用的协议，不随展示名变。
+pub(crate) fn persona(paths: &Paths, ledger_name: &str) -> String {
+    let base = match std::fs::read_to_string(paths.hub().join("SELF.md")) {
         Ok(s) if !s.trim().is_empty() => format!("===== 自我层（SELF） =====\n{}", s.trim()),
         _ => DEFAULT_PERSONA.to_string(),
-    }
+    };
+    format!("{base}\n\n（你的账本在界面上叫「{ledger_name}」。引用账本某一行时写门牌 墨:<行号>，这是和电脑端通用的固定写法。）")
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
@@ -206,6 +209,8 @@ impl SoulEngine {
         }
         core.post_turn_started(core.brief());
         core.set_state(TurnState::Queued);
+        // 每个回合开头重读自我层和账本名：首启做完、SELF 重装配、改了账本名都立刻生效
+        inner.refresh_persona();
 
         let (agent, turns, samples, cache) = (inner.agent.clone(), inner.turns.clone(), inner.samples.clone(), inner.pending_cache.clone());
         let task = core.clone();

@@ -154,7 +154,8 @@ pub const REGISTRY: &[CheckDef] = &[
     CheckDef { id: "atomic", label: "原子写", deep: false, phase: "P1", run: Some(check_atomic) },
     CheckDef { id: "install", label: "安装标记", deep: false, phase: "P1", run: Some(check_install) },
     CheckDef { id: "assets", label: "骨架与模板", deep: false, phase: "P1", run: Some(check_assets) },
-    CheckDef { id: "mo", label: "《墨》账本", deep: false, phase: "P1", run: Some(check_mo) },
+    // id「mo」是协议（和电脑端一致）；标签是给人看的，soul-ffi 会换成用户起的账本名
+    CheckDef { id: "mo", label: "账本", deep: false, phase: "P1", run: Some(check_mo) },
     CheckDef { id: "authority", label: "未登记的落盘", deep: false, phase: "P1", run: Some(check_authority) },
     CheckDef { id: "storage", label: "存储空间", deep: false, phase: "P1", run: Some(check_storage) },
     CheckDef { id: "secrets", label: "密钥能否解开", deep: false, phase: "P2", run: Some(check_secrets) },
