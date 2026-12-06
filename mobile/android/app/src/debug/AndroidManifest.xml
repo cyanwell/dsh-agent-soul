@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只进 debug 构建：cargo xtask kill-test 经 adb 的 am broadcast 驱动（DESIGN.md v0.2 §7.3、§8 P6）。
+     android.permission.DUMP 只有 adb shell 和系统持有，别的 App 发不进来；release 包里没有这个入口。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".debug.KillTestReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>
