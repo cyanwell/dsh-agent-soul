@@ -440,6 +440,16 @@ data/
 
 ## 更新记录
 
+### 2.1.0 社区合流与旗舰体验版（2026-12-06）
+- **AgentSoul v4 社区协作大合流与旗舰原生桌面端升级（`v2.1.0`，详见 [`release-notes-2.1.0.md`](release-notes-2.1.0.md)）**：
+  - **社区三路 PR 合流与安全加固**：
+    - 合并 PR #39（`@moanlixin`）：Harness `<runtime_tail>` 前缀缓存包尾、Notify 提示音与本地/API TTS、Powertools 遥测仪表盘与 Onyx 状态光球；
+    - 合并 PR #44（`@OwlDreamer`）：`dejavu` 既视感 3.0、`soul-swarm`、`agent-committee` v0.4 零依赖插件与原生工作台，并补齐 `forensics.mjs` Windows 降级防注入、`/api/dejavu/*` 与 `/continuity/consume` fail-closed 鉴权、`PluginHost.registerTailProvider` 包尾接线；
+    - 安全重构吸收 PR #45（`@aethna`）：原生图片对话（`Ctrl+V` 异步贴图、魔数校验、可视区 LRU、灯箱点击关闭）、自定义供应商与模型探测（DPAPI 零明文落盘、反 SSRF + 2MB 有界响应、统一 `reconfigure()` 热生效）、会话归档/恢复/删除与归档箱视图（`closeSession` 释句柄、活跃回合 409 拦截）。
+  - **六项内核安全、隔离与调度架构升级（Clean-Room MIT）**：记忆受众/场景可见性隔离与读写双脱敏（`audience-policy.mjs`）、声明式 `L1/L2/L3` 能力门禁与世代绑定一次性审批票据（`guard.mjs`）+ 插件写路由内核统一鉴权、Outbox/Federation `unconfirmed` 不可自动重试终态与内核盖章 `from.adapter` / 6 轴能力校验、OS 级 SQLite `BEGIN EXCLUSIVE` 单写租约与双相 `pending -> done` WAL 回执、0-Token 注意力漏斗 / 独立话题 `closure` 检测 / 持久化 `PurposeQueue`、以及零依赖 `worker_threads + WebAssembly` 纯计算插件沙箱（`sandbox: 'wasm'`）。
+  - **旗舰原生 Rust GPU 桌面端（`AgentSoulNative.exe v2.1.0`）**：内置 31 层工业级 `SoulRig v3` 3D 球面绑定模型与全 10 套编舞动作、数据驱动交互热区清单；新增 **星穹月光液态玻璃 (`MoonlightGlass`)** 与 **月白青釉浅色宣纸琉璃 (`CeladonLight`，WCAG 15.1:1)** 共 4 套主题（`Ctrl+Shift+T`）；新增 **独立无边框透明置顶悬浮桌宠视口**（`Ctrl+Shift+C`，与主窗并存、自动淡隐 HUD 与点击穿透）；Chat 右栏新增 **60FPS SoulRig 伴侣画中画 + 声纹光环 + 情绪口型联动**；补齐流体弹簧胶囊导航、全套全局快捷键与 **Win32 原生系统托盘中文右键菜单**。
+  - **实测与门禁基线**：Node 核心/插件/安全回归 **94/94**、安全隔离 **143/143**、模块自检 **263/263**、Rust 桌面端 `cargo test` **195/195（0 warnings）**、`--self-check` **11/11**、`.githooks/privacy-guard.mjs --check-repo`（1,061 追踪文件）**0 violations**。
+
 ### 2.0.0 v4 Final（2026-12-03）
 - **AgentSoul v4 正式终极版（`v2.0.0`）—— 图记忆关系链网进化、四域无损分层存储、DSH 级 99% 前缀缓存与正式版 Harness 对话台对齐、双世界原生 GPU 旗舰客户端与灵魂方舟**：
   - **Stage 1 · 图记忆 v2 跨平台推理关系链网（`src/db/echo-graph-builder.mjs`、`echo-graph.mjs`、`echo-graph-hmm.mjs`、`hmm-active-dispatcher.mjs`）**：
