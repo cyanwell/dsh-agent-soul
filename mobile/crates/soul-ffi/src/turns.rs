@@ -162,6 +162,9 @@ impl SoulEngine {
                 detail: ready.reason.unwrap_or_else(|| "当前供应商还没配好".into()),
             });
         }
+        if lock(&inner.s8_busy).contains_key(sid) {
+            return Err(SoulError::busy("TURN_ACTIVE", "灵魂正在这个会话里自主做事，等它结束再发"));
+        }
         let mut turns = lock(&inner.turns);
         if turns.values().any(|t| t.session_id == sid) {
             return Err(SoulError::busy("TURN_ACTIVE", "这个会话已经有一个回合在跑"));
@@ -186,6 +189,10 @@ impl SoulEngine {
         turns.insert(turn_id.clone(), core.clone());
         drop(turns);
         invalidate_pending(inner);
+        if origin != Origin::Autonomy {
+            // 用户发起的回合（含续跑）就是用户在场的真实依据
+            crate::p4::touch_activity(inner, sid);
+        }
         core.post_turn_started(core.brief());
         core.set_state(TurnState::Queued);
 
@@ -202,7 +209,7 @@ impl SoulEngine {
                 }
             });
             let io = FfiIo { core: task.clone() };
-            let input = TurnInput { session_id: sid.clone(), user_text: text, images: vec![], origin, runtime_context: None };
+            let input = TurnInput { session_id: sid.clone(), user_text: text, images: vec![], origin, runtime_context: None, cancel_is_abandon: true };
             let result = AssertUnwindSafe(agent.run(input, &io, &task.cancel)).catch_unwind().await;
             let (outcome, error, steps) = match result {
                 Ok(r) => {
@@ -344,7 +351,7 @@ impl SoulEngine {
         if !inner.sessions.exists(&session_id) {
             return Err(not_found(&session_id));
         }
-        if lock(&inner.turns).values().any(|t| t.session_id == session_id) {
+        if lock(&inner.turns).values().any(|t| t.session_id == session_id) || lock(&inner.s8_busy).contains_key(&session_id) {
             return Err(SoulError::busy("TURN_ACTIVE", "这个会话已经有一个回合在跑"));
         }
         let r = match action {

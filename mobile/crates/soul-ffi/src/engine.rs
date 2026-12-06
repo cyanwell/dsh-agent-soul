@@ -71,6 +71,16 @@ pub(crate) struct Inner {
     pub(crate) samples: Arc<Mutex<HashMap<String, ContextSample>>>,
     /// 待处理的「续跑 / 放弃」缓存；回合结束、处理、新建会话时作废。
     pub(crate) pending_cache: Arc<Mutex<Option<Vec<InterruptedTurn>>>>,
+    // —— P4 ——
+    /// App 在前台（人在场）。
+    pub(crate) visible: std::sync::atomic::AtomicBool,
+    /// 每个会话最后一次用户活动（毫秒）。
+    pub(crate) activity: Mutex<HashMap<String, u64>>,
+    pub(crate) platform: Mutex<PlatformStatus>,
+    /// S8 自主正在跑回合的会话（与用户回合互斥）。
+    pub(crate) s8_busy: Mutex<HashMap<String, CancellationToken>>,
+    /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
+    pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
 }
 
 impl Inner {
@@ -349,7 +359,21 @@ impl SoulEngine {
             turns: Arc::new(Mutex::new(HashMap::new())),
             samples: Arc::new(Mutex::new(HashMap::new())),
             pending_cache: Arc::new(Mutex::new(None)),
+            visible: std::sync::atomic::AtomicBool::new(false),
+            activity: Mutex::new(HashMap::new()),
+            platform: Mutex::new(PlatformStatus::default()),
+            s8_busy: Mutex::new(HashMap::new()),
+            heartbeat_lock: tokio::sync::Mutex::new(()),
         };
+        *inner.activity.lock().unwrap_or_else(|p| p.into_inner()) = crate::p4::load_activity(&inner.paths);
+        if inner.whole_read_only.is_none() {
+            // 续接：写帧之后、清装填之前被杀的，按 armedAt 对账补清
+            match soul_core::continuity::reconcile(&inner.paths, &inner.sessions) {
+                Ok(true) => log::info!("续接对账：上次在写帧和清装填之间被杀，已补清装填"),
+                Ok(false) => {}
+                Err(e) => log::warn!("续接对账失败：{e}"),
+            }
+        }
         if let Some(state) = inner.read_only_state() {
             inner.push_read_only(state);
         }
@@ -392,6 +416,7 @@ impl SoulEngine {
             llm: self.inner.llm.readiness(),
             active_turns,
             pending_resolutions,
+            unread_inbox: soul_core::events::unread(&self.inner.paths),
         }
     }
 

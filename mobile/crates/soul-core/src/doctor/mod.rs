@@ -21,6 +21,9 @@ use crate::ledger::Ledger;
 use crate::paths::Paths;
 use crate::skeleton::{DIRS, EMPTY_FILES, TEMPLATES};
 
+pub mod p4;
+pub use p4::{Diagnosis, diagnose};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -125,7 +128,7 @@ pub struct Outcome {
     pub evidence: Vec<String>,
 }
 
-fn out(status: Status, detail: impl Into<String>, evidence: Vec<String>) -> Outcome {
+pub(crate) fn out(status: Status, detail: impl Into<String>, evidence: Vec<String>) -> Outcome {
     Outcome { status, detail: detail.into(), evidence }
 }
 
@@ -156,21 +159,21 @@ pub const REGISTRY: &[CheckDef] = &[
     CheckDef { id: "storage", label: "存储空间", deep: false, phase: "P1", run: Some(check_storage) },
     CheckDef { id: "secrets", label: "密钥能否解开", deep: false, phase: "P2", run: Some(check_secrets) },
     CheckDef { id: "net", label: "LLM 连通（不计入总判定）", deep: false, phase: "P2", run: Some(check_net) },
-    todo("sessions", "会话日志", false, "P3"),
-    todo("tools", "工具与守卫", false, "P3"),
-    todo("sandbox", "工具沙盒", false, "P3"),
-    todo("loop", "绕圈与空转（换气）", false, "P3"),
-    todo("clock", "时钟", false, "P4"),
-    todo("doorsign", "门牌：压缩后的回取链", true, "P4"),
-    todo("compaction", "压缩产物结构", true, "P4"),
-    todo("index", "检索索引", false, "P4"),
-    todo("self", "SELF 推送层", false, "P4"),
-    todo("heartbeat", "心跳", false, "P4"),
-    todo("hot", "热记忆上限", false, "P4"),
-    todo("identity", "身份判据（lead 代次）", false, "P4"),
-    todo("anchor", "门牌可回取", false, "P4"),
-    todo("events", "事件层", false, "P4"),
-    todo("vital", "预算与水位", false, "P4"),
+    CheckDef { id: "sessions", label: "会话日志", deep: false, phase: "P3", run: Some(p4::check_sessions) },
+    todo("tools", "工具与守卫", false, "P5"),
+    CheckDef { id: "sandbox", label: "工具沙盒", deep: false, phase: "P3", run: Some(p4::check_sandbox) },
+    CheckDef { id: "loop", label: "绕圈与空转（换气）", deep: false, phase: "P3", run: Some(p4::check_loop) },
+    CheckDef { id: "clock", label: "时钟", deep: false, phase: "P4", run: Some(p4::check_clock) },
+    todo("doorsign", "门牌：压缩后的回取链", true, "P6"),
+    todo("compaction", "压缩产物结构", true, "P6"),
+    CheckDef { id: "index", label: "检索索引", deep: false, phase: "P4", run: Some(p4::check_index) },
+    CheckDef { id: "self", label: "SELF 推送层", deep: false, phase: "P4", run: Some(p4::check_self) },
+    CheckDef { id: "heartbeat", label: "心跳", deep: false, phase: "P4", run: Some(p4::check_heartbeat) },
+    todo("hot", "热记忆上限", false, "P5"),
+    todo("identity", "身份判据（lead 代次）", false, "P5"),
+    todo("anchor", "门牌可回取", false, "P5"),
+    CheckDef { id: "events", label: "事件层", deep: false, phase: "P4", run: Some(p4::check_events) },
+    CheckDef { id: "vital", label: "预算与水位", deep: false, phase: "P4", run: Some(p4::check_vital) },
     todo("archive", "档案门面", false, "P5"),
     todo("migrate", "升级迁移", false, "P5"),
 ];

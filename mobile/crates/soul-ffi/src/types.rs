@@ -62,6 +62,140 @@ pub struct EngineStatus {
     pub active_turns: u32,
     /// 待处理的「续跑 / 放弃」数（P3 起）。
     pub pending_resolutions: u32,
+    /// 收件箱未读数（P4 起）。
+    pub unread_inbox: u32,
+}
+
+// —— 能力、续接、收件箱、诊断、心跳、自主（P4）——
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Capability {
+    pub id: String,
+    pub name: String,
+    pub needs: String,
+    pub available: bool,
+    /// 不可用的原因；可用时为空。
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CapabilityReport {
+    pub items: Vec<Capability>,
+    pub llm: LlmReadiness,
+}
+
+/// App 层探测到的平台事实（引擎自己看不到），Kotlin 在启动和权限变化时报上来。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct PlatformStatus {
+    pub notifications_granted: bool,
+    pub foreground_service_ok: bool,
+    pub periodic_scheduled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ContinuityMode {
+    /// 最近主会话的尾部。
+    RecentTail,
+    Session { session_id: String },
+    /// 认识卡（P7，暂不可用）。
+    Card,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ContinuityArm {
+    pub mode: ContinuityMode,
+    /// 1–8，0 表示默认 4。
+    pub rounds: u32,
+    /// 800–4500，0 表示默认 2400。
+    pub max_chars: u32,
+    /// 0 表示不过期；其余夹到 5–720。
+    pub ttl_minutes: u32,
+    pub custom_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ContinuityStatus {
+    pub armed: bool,
+    pub mode: Option<String>,
+    pub source_summary: Option<String>,
+    pub chars: u32,
+    pub armed_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub remaining_sec: Option<u64>,
+    /// 装填正文的前 200 字（预览）。
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct InboxFilter {
+    /// 带上已读和已回复的。
+    pub include_done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InboxStatus {
+    Pending,
+    Seen,
+    Replied,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InboxItem {
+    pub id: String,
+    pub at: String,
+    pub tier: String,
+    pub title: String,
+    pub facts: String,
+    pub why: String,
+    pub status: InboxStatus,
+    pub audit_deadline: Option<String>,
+    pub overdue: bool,
+    /// pass / ask / unchecked / block。
+    pub charter: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Diagnosis {
+    pub check_id: String,
+    pub says: String,
+    pub means: String,
+    pub locations: Vec<String>,
+    pub fix: String,
+    pub look_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum HeartbeatTrigger {
+    ColdStart,
+    Foreground,
+    Periodic,
+    AutonomyPeriodic,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct HeartbeatPolicy {
+    pub periodic_minutes: u32,
+    pub flex_minutes: u32,
+    pub autonomy_enabled: bool,
+    pub autonomy_periodic_minutes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct QuietHours {
+    pub start: u8,
+    pub end: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AutonomySettings {
+    pub enabled: bool,
+    pub idle_threshold_minutes: u32,
+    pub warmup_minutes: u32,
+    pub max_runs_per_day: u32,
+    pub quiet_hours: Option<QuietHours>,
+    pub target_session: Option<String>,
 }
 
 // —— 会话与帧（P3）——
@@ -524,6 +658,10 @@ pub struct StepResult {
 pub struct AutonomyOutcome {
     pub acted: bool,
     pub reason: String,
+    /// disabled / unknown / idle / autonomous（界面要把 UNKNOWN 和 IDLE 分开显示）。
+    pub phase: String,
+    /// 目标会话确实收到了这次 followup。
+    pub delivered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

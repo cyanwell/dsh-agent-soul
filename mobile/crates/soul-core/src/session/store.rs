@@ -331,6 +331,9 @@ pub struct FrameLite {
     pub ptr: Option<String>,
     #[serde(default)]
     pub steer: Option<bool>,
+    /// 续接帧的装填时间（启动对账用）。
+    #[serde(default, rename = "armedAt")]
+    pub armed_at: Option<String>,
 }
 
 impl FrameLite {
@@ -353,6 +356,7 @@ impl FrameLite {
         put("code", self.code.map(Value::String));
         put("ptr", self.ptr.map(Value::String));
         put("steer", self.steer.map(Value::Bool));
+        put("armedAt", self.armed_at.map(Value::String));
         Frame { seq: self.seq, t: self.t, kind: self.kind, fields }
     }
 }

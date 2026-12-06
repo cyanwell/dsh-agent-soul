@@ -19,6 +19,7 @@ uniffi = { workspace = true, features = ["macro-scaffolding", "tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 tokio-util.workspace = true
 futures-util.workspace = true
+chrono.workspace = true
 thiserror.workspace = true
 log.workspace = true
 serde_json.workspace = true
