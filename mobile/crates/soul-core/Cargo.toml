@@ -17,12 +17,18 @@ uuid.workspace = true
 regex.workspace = true
 sha2.workspace = true
 crc32fast.workspace = true
+# 回合循环是异步的（对 LLM 只依赖一个 trait）；只用 tokio 的同步原语和计时器，运行时由调用方提供
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+tokio-util.workspace = true
+futures-util.workspace = true
+globset.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true           # statvfs（存储空间检查）
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt-multi-thread", "rt"] }
 
 [features]
 # 崩溃注入：在写入的每一步模拟「进程被杀」（DESIGN.md §7.3）

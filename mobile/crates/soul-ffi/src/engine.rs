@@ -4,13 +4,18 @@
 //! 调试接口在所有构建里都存在，但由运行期开关 `EngineConfig.debug_tools` 控制：为 false 时一律拒绝。
 //! 这样 debug 和 release 的 .so 导出同一套接口，生成的 Kotlin 绑定也一致（§5.7）。
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use soul_core::agent::{AgentLoop, ContextSample, LoopConfig, SystemPrompt};
+use soul_core::capability::TicketGate;
 use soul_core::ledger::{AppendRequest, Ledger, LedgerEntry, SeedInfo};
+use soul_core::session::SessionStore;
+use soul_core::tools::{ToolEnv, ToolRegistry};
 use soul_core::{clock, doctor, fsx, ops, paths::Paths};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -42,29 +47,39 @@ pub const LEDGER_PAGE_MAX: u32 = 500;
 /// 当前进程里已经打开的数据根，防止同一个数据根被打开两次。
 static OPEN_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-struct Inner {
-    config: EngineConfig,
-    paths: Paths,
+pub(crate) struct Inner {
+    pub(crate) config: EngineConfig,
+    pub(crate) paths: Paths,
     runtime: Option<tokio::runtime::Runtime>,
     cipher: Arc<dyn SecretCipher>,
-    events: Arc<dyn EngineEvents>,
-    dispatcher: Dispatcher,
+    pub(crate) events: Arc<dyn EngineEvents>,
+    pub(crate) dispatcher: Dispatcher,
     _lock: Option<fsx::SingleWriterLock>,
     /// 整体只读（拿不到单写锁）。
-    whole_read_only: Option<ReadOnlyState>,
-    ledger: Mutex<Ledger>,
+    pub(crate) whole_read_only: Option<ReadOnlyState>,
+    pub(crate) ledger: Arc<Mutex<Ledger>>,
     bootstrap: BootstrapReport,
-    turn_counter: AtomicU64,
-    llm: Arc<Llm>,
+    pub(crate) turn_counter: AtomicU64,
+    pub(crate) llm: Arc<Llm>,
+    // —— P3 ——
+    pub(crate) sessions: Arc<SessionStore>,
+    pub(crate) tickets: Arc<Mutex<TicketGate>>,
+    pub(crate) agent: Arc<AgentLoop>,
+    /// 正在跑的回合：回合 id → 核心。回合结束时先移出，再推 on_finished。
+    pub(crate) turns: Arc<Mutex<HashMap<String, Arc<TurnCore>>>>,
+    /// 每个会话最近一次请求的上下文统计（只在内存里）。
+    pub(crate) samples: Arc<Mutex<HashMap<String, ContextSample>>>,
+    /// 待处理的「续跑 / 放弃」缓存；回合结束、处理、新建会话时作废。
+    pub(crate) pending_cache: Arc<Mutex<Option<Vec<InterruptedTurn>>>>,
 }
 
 impl Inner {
-    fn rt(&self) -> &tokio::runtime::Runtime {
+    pub(crate) fn rt(&self) -> &tokio::runtime::Runtime {
         self.runtime.as_ref().expect("引擎运行时已关闭")
     }
 
     /// 写配置前先看是不是整体只读（账本只读不影响配置）。
-    fn writable(&self) -> Result<(), SoulError> {
+    pub(crate) fn writable(&self) -> Result<(), SoulError> {
         match &self.whole_read_only {
             Some(w) => Err(SoulError::ReadOnly { code: w.code.clone(), detail: w.reason.clone() }),
             None => Ok(()),
@@ -85,7 +100,7 @@ impl Inner {
         handle.await.map_err(|e| SoulError::internal(format!("后台任务异常结束：{e}")))?
     }
 
-    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+    pub(crate) fn ledger(&self) -> MutexGuard<'_, Ledger> {
         self.ledger.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -202,7 +217,7 @@ fn report_view(r: doctor::Report) -> DoctorReport {
 
 #[derive(uniffi::Object)]
 pub struct SoulEngine {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -294,6 +309,27 @@ impl SoulEngine {
             .build()?;
         let dispatcher = Dispatcher::start()?;
 
+        // P3：会话、工具、票据、回合循环（代数在每次打开时随机生成，进程被杀后旧票自然作废）
+        let ledger = Arc::new(Mutex::new(ledger));
+        let sessions = Arc::new(SessionStore::new(paths.clone()));
+        let tickets = Arc::new(Mutex::new(TicketGate::new()));
+        let env = Arc::new(ToolEnv {
+            paths: paths.clone(),
+            sessions: sessions.clone(),
+            ledger: ledger.clone(),
+            whole_read_only: whole_read_only.is_some(),
+        });
+        let agent = Arc::new(AgentLoop::new(
+            sessions.clone(),
+            Arc::new(crate::backend::SoulLlm { llm: llm.clone() }),
+            Arc::new(ToolRegistry::standard()),
+            env,
+            Vec::new(),
+            tickets.clone(),
+            SystemPrompt { persona: crate::turns::persona(&paths), index: String::new() },
+            LoopConfig::default(),
+        ));
+
         let inner = Inner {
             config,
             paths,
@@ -303,10 +339,16 @@ impl SoulEngine {
             dispatcher,
             _lock: lock,
             whole_read_only,
-            ledger: Mutex::new(ledger),
+            ledger,
             bootstrap,
             turn_counter: AtomicU64::new(0),
             llm,
+            sessions,
+            tickets,
+            agent,
+            turns: Arc::new(Mutex::new(HashMap::new())),
+            samples: Arc::new(Mutex::new(HashMap::new())),
+            pending_cache: Arc::new(Mutex::new(None)),
         };
         if let Some(state) = inner.read_only_state() {
             inner.push_read_only(state);
@@ -339,6 +381,8 @@ impl SoulEngine {
 
     pub fn status(&self) -> EngineStatus {
         let read_only = self.inner.read_only_state();
+        let pending_resolutions = crate::turns::pending(&self.inner).len() as u32;
+        let active_turns = self.inner.turns.lock().map(|t| t.len() as u32).unwrap_or(0);
         let ledger = self.inner.ledger();
         EngineStatus {
             read_only,
@@ -346,6 +390,8 @@ impl SoulEngine {
             current_lead: ledger.current_lead().map(entry_view),
             onboarding_done: false,
             llm: self.inner.llm.readiness(),
+            active_turns,
+            pending_resolutions,
         }
     }
 
@@ -415,10 +461,16 @@ impl SoulEngine {
         if let Some(w) = &self.inner.whole_read_only {
             return Err(SoulError::ReadOnly { code: w.code.clone(), detail: w.reason.clone() });
         }
+        // 写入者：直接给规范 UUID，或者给会话 id（`s_…`，用这个会话头里的 actorUuid）
+        let actor = if soul_core::session::frame::is_session_id(draft.actor_uuid.trim()) {
+            self.inner.sessions.actor_uuid(draft.actor_uuid.trim()).map_err(|_| SoulError::NotFound { what: format!("会话 {}", draft.actor_uuid) })?
+        } else {
+            draft.actor_uuid
+        };
         let req = AppendRequest {
             entry_type: draft.entry_type,
             text: draft.text,
-            session_id: Some(draft.actor_uuid),
+            session_id: Some(actor),
             reference: draft.ledger_ref,
             feel: draft.feel,
             by_user: true,
@@ -513,18 +565,16 @@ impl SoulEngine {
         let n = self.inner.turn_counter.fetch_add(1, Ordering::Relaxed);
         let turn_id = format!("t_demo_{n}");
         let core = TurnCore::new(
-            turn_id.clone(),
+            turn_id,
             DEMO_SESSION_ID.to_string(),
+            TurnOrigin::User,
+            clock::now_local_iso(),
             observer,
             self.inner.events.clone(),
             self.inner.dispatcher.clone(),
+            None,
         );
-        core.post_turn_started(TurnBrief {
-            turn_id,
-            session_id: DEMO_SESSION_ID.to_string(),
-            origin: TurnOrigin::User,
-            started_at: clock::now_local_iso(),
-        });
+        core.post_turn_started(core.brief());
         core.set_state(TurnState::Queued);
 
         let task = core.clone();

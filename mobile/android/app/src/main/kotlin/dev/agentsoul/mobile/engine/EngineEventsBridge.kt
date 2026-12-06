@@ -34,6 +34,16 @@ sealed interface EngineEvent {
  */
 class EngineEventsBridge : EngineEvents {
 
+    /** Application 挂上的钩子：回合开始时启动 TurnService，后台等待时发提醒通知。钩子里只做非阻塞的事。 */
+    interface Hooks {
+        fun turnStarted(brief: TurnBrief)
+
+        fun attention(item: AttentionItem)
+    }
+
+    @Volatile
+    var hooks: Hooks? = null
+
     private val _events = MutableSharedFlow<EngineEvent>(
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
@@ -54,6 +64,7 @@ class EngineEventsBridge : EngineEvents {
     override fun onTurnStarted(brief: TurnBrief) = guard {
         _activeTurns.update { it + brief.turnId }
         _events.tryEmit(EngineEvent.TurnStarted(brief))
+        hooks?.turnStarted(brief)
     }
 
     override fun onTurnFinished(turnId: String, outcome: TurnOutcome) = guard {
@@ -75,7 +86,10 @@ class EngineEventsBridge : EngineEvents {
         _events.tryEmit(EngineEvent.ReadOnly(state))
     }
 
-    override fun onAttention(item: AttentionItem) = guard { _events.tryEmit(EngineEvent.Attention(item)) }
+    override fun onAttention(item: AttentionItem) = guard {
+        _events.tryEmit(EngineEvent.Attention(item))
+        hooks?.attention(item)
+    }
 
     private inline fun guard(block: () -> Unit) {
         try {

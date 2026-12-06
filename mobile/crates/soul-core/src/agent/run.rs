@@ -1,0 +1,709 @@
+//! 回合循环 `AgentLoop`（移植仓库 `src/agent/loop.mjs` 的 `turn()` 主干）。
+//!
+//! 每一步：取插话纠偏（落成 `steer:true` 的 user 帧）→ 第 1 步收集包尾提供者 → 帧 → 正文 → 六槽位拼装与预算 →
+//! 调 LLM（包尾随请求走，永不落盘）→ 落 assistant 帧 → 有工具调用就过守卫、执行、按调用顺序落结果 → 死循环守卫。
+//! 没有工具调用、也没有迟到的纠偏，回合结束。
+//!
+//! 与仓库一致：默认 120 步（0 表示不限，安全上限 500）；同参重复 4 次提醒、6 次熔断；只读工具同批并发；
+//! 中止时有半截输出就先落 assistant 帧，再落 `turn-aborted` 事件。
+//! 手机端：请求发出后结果不明（[`LlmFailure::Unconfirmed`]）落 `code = UNCONFIRMED` 的 error 帧，回合结束，**不重试**。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use futures_util::FutureExt;
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
+use super::budget::{MIN_BUDGET, SlotInputs, assemble};
+use super::context::{Fingerprint, canonical_json, cap_giant_tool_result, frames_to_dialog, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
+use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
+use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
+use super::turn::{self, Resolution};
+use crate::capability::{Level, Origin, TicketGate, Verdict, evaluate, scope_hash};
+use crate::session::{Frame, FrameType, SessionStore, frame::now_ms};
+use crate::tools::{ToolCtx, ToolEnv, ToolOutput, ToolRegistry, args_preview};
+
+pub const DEFAULT_MAX_STEPS: u32 = 120;
+pub const HARD_SAFETY_CAP: u32 = 500;
+pub const DEFAULT_REPEAT_LIMIT: u32 = 4;
+/// 审批弹窗的有效期（同票据默认 60 秒）。
+pub const APPROVAL_EXPIRES_SEC: u32 = 60;
+
+#[derive(Debug, Clone)]
+pub struct LoopConfig {
+    /// 0 表示不限（只受安全上限约束）。
+    pub max_steps: u32,
+    pub hard_safety_cap: u32,
+    /// 0 关闭死循环守卫。
+    pub repeat_limit: u32,
+    pub parallel_readonly: bool,
+    pub max_tokens: u64,
+}
+
+impl Default for LoopConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: DEFAULT_MAX_STEPS,
+            hard_safety_cap: HARD_SAFETY_CAP,
+            repeat_limit: DEFAULT_REPEAT_LIMIT,
+            parallel_readonly: true,
+            max_tokens: super::budget::DEFAULT_MAX_TOKENS,
+        }
+    }
+}
+
+/// 系统提示里稳定的部分（① persona、③ index）。② manual 由工具表生成。
+#[derive(Debug, Clone, Default)]
+pub struct SystemPrompt {
+    pub persona: String,
+    pub index: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnInput {
+    pub session_id: String,
+    /// 本轮的用户消息；续跑时为 `None`。
+    pub user_text: Option<String>,
+    /// `[{mediaType, data}]`，照仓库原样存进 user 帧。
+    pub images: Vec<Value>,
+    pub origin: Origin,
+    /// 调用方的「本轮运行时上下文」（进包尾，不参与裁剪）。
+    pub runtime_context: Option<String>,
+}
+
+impl TurnInput {
+    pub fn user(session_id: &str, text: &str) -> Self {
+        Self { session_id: session_id.into(), user_text: Some(text.into()), images: vec![], origin: Origin::User, runtime_context: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Completed,
+    Cancelled,
+    Failed { code: String, detail: String },
+    /// 请求发出后结果不明：不重试，交给用户。
+    Unconfirmed { detail: String },
+    StepLimit,
+    LoopFused { reason: String },
+}
+
+/// 一次请求的上下文统计（给 `ContextStats`）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ContextSample {
+    pub body_tokens: u64,
+    pub tail_tokens: u64,
+    pub trimmed_material: u32,
+    pub trimmed_rounds: u32,
+    /// 和上一次请求的公共前缀占上一次的比例（本地指纹）。第一次请求没有。
+    pub prefix_ratio: Option<f64>,
+    /// 服务端报的缓存命中（cached / prompt）；没报用量就没有。
+    pub cache_hit_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnResult {
+    pub outcome: Outcome,
+    pub steps: u32,
+    pub usage: LlmUsage,
+    pub calls: u32,
+    pub last_text: String,
+    pub sample: Option<ContextSample>,
+}
+
+pub struct AgentLoop {
+    pub sessions: Arc<SessionStore>,
+    pub llm: Arc<dyn LlmBackend>,
+    pub tools: Arc<ToolRegistry>,
+    pub env: Arc<ToolEnv>,
+    pub providers: Vec<Arc<dyn TailProvider>>,
+    pub tickets: Arc<Mutex<TicketGate>>,
+    pub prompt: SystemPrompt,
+    pub config: LoopConfig,
+    /// 每个会话上一次请求的前缀指纹（只在内存里）。
+    fingerprints: Mutex<HashMap<String, Fingerprint>>,
+}
+
+/// 仓库的基础行为协议（② manual）。
+pub const MANUAL_BASE: &str = "你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。需要调用工具时直接调用；不需要时直接用中文回答。";
+
+fn obj(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
+}
+
+fn short_hash(s: &str) -> String {
+    sha256_hex(s)[..16].to_string()
+}
+
+fn call_signature(calls: &[ToolCallReq]) -> String {
+    calls.iter().map(|c| format!("{}:{}", c.name, short_hash(&canonical_json(&c.args)))).collect::<Vec<_>>().join("|")
+}
+
+fn result_signature(outs: &[ToolOutput]) -> String {
+    short_hash(&outs.iter().map(|o| format!("{}:{}", if o.ok { 1 } else { 0 }, o.content)).collect::<Vec<_>>().join("\u{1}"))
+}
+
+struct Acc {
+    steps: u32,
+    usage: LlmUsage,
+    calls: u32,
+    last_text: String,
+    sample: Option<ContextSample>,
+}
+
+impl AgentLoop {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sessions: Arc<SessionStore>,
+        llm: Arc<dyn LlmBackend>,
+        tools: Arc<ToolRegistry>,
+        env: Arc<ToolEnv>,
+        providers: Vec<Arc<dyn TailProvider>>,
+        tickets: Arc<Mutex<TicketGate>>,
+        prompt: SystemPrompt,
+        config: LoopConfig,
+    ) -> Self {
+        Self { sessions, llm, tools, env, providers, tickets, prompt, config, fingerprints: Mutex::new(HashMap::new()) }
+    }
+
+    /// ② manual：基础协议 + 字典序工具清单（随工具集慢变）。
+    pub fn manual(&self) -> String {
+        let names = self.tools.names();
+        if names.is_empty() { format!("{MANUAL_BASE}\n\n当前没有注册任何工具。") } else { format!("{MANUAL_BASE}\n\n可用工具：{}", names.join("、")) }
+    }
+
+    /// 本轮时空与运行态：回合开始时算一次，整轮冻结。
+    fn runtime_state(&self, sid: &str, origin: Origin) -> String {
+        use chrono::Datelike;
+        let now = chrono::Local::now();
+        let wd = ["一", "二", "三", "四", "五", "六", "日"][now.weekday().num_days_from_monday() as usize];
+        let who = match origin {
+            Origin::User => "用户发起",
+            Origin::Resume => "用户选择续跑",
+            Origin::Autonomy => "自主回合",
+        };
+        let ro = if self.env.whole_read_only { "\n只读：整体只读（写操作一律拒绝）" } else { "" };
+        format!("===== 此刻 =====\n现在：{}（星期{wd}）\n会话：{sid}（{who}）{ro}", now.format("%Y-%m-%d %H:%M:%S %:z"))
+    }
+
+    fn append(&self, sid: &str, kind: FrameType, fields: Value) -> Result<Frame, String> {
+        self.sessions.append(sid, kind, obj(fields)).map_err(|e| format!("写会话帧失败：{e}"))
+    }
+
+    fn finish(&self, acc: Acc, outcome: Outcome) -> TurnResult {
+        TurnResult { outcome, steps: acc.steps, usage: acc.usage, calls: acc.calls, last_text: acc.last_text, sample: acc.sample }
+    }
+
+    /// 中止：落 `turn-aborted` 事件；用户主动取消算「放弃」，顺手落处理记录，免得又弹「续跑 / 放弃」。
+    fn aborted(&self, sid: &str, acc: Acc, stage: &str) -> TurnResult {
+        let _ = self.append(sid, FrameType::Event, json!({"kind": "turn-aborted", "step": acc.steps, "stage": stage, "reason": "cancelled"}));
+        if let Ok(frames) = self.sessions.load(sid)
+            && let Some(p) = turn::detect(&frames)
+        {
+            let _ = self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, Resolution::Abandon, "cancel"));
+        }
+        self.finish(acc, Outcome::Cancelled)
+    }
+
+    /// 把排队的插话纠偏落成一条 user 帧（`steer: true`），返回条数。回合已取消就不取。
+    fn apply_steers(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken) -> usize {
+        if cancel.is_cancelled() {
+            return 0;
+        }
+        let texts: Vec<String> = io.take_steers().into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        if texts.is_empty() {
+            return 0;
+        }
+        match self.append(sid, FrameType::User, json!({"text": texts.join("\n"), "steer": true})) {
+            Ok(_) => texts.len(),
+            Err(e) => {
+                tracing::warn!("插话纠偏落盘失败：{e}");
+                0
+            }
+        }
+    }
+
+    fn latest_user(frames: &[Frame]) -> (Option<u64>, String) {
+        frames.iter().rev().find(|f| f.is(FrameType::User)).map(|f| (Some(f.seq), f.text().to_string())).unwrap_or((None, String::new()))
+    }
+
+    /// 跑一个回合。永不 panic 到调用方：工具里的 panic 被拦下记为失败。
+    pub async fn run(&self, input: TurnInput, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
+        let sid = input.session_id.as_str();
+        let mut acc = Acc { steps: 0, usage: LlmUsage::default(), calls: 0, last_text: String::new(), sample: None };
+        if !self.sessions.exists(sid) {
+            return self.finish(acc, Outcome::Failed { code: "NOT_FOUND".into(), detail: format!("没有这个会话：{sid}") });
+        }
+        if let Some(text) = &input.user_text {
+            // 有待处理的中断时用户直接发了新消息：算放弃（照样不重发），悬空的工具调用补上失败结果
+            if let Err(e) = self.resolve_as(sid, Resolution::Abandon, "new-message") {
+                return self.finish(acc, Outcome::Failed { code: "STORE_WRITE_FAILED".into(), detail: e });
+            }
+            let mut f = json!({"text": text});
+            if !input.images.is_empty() {
+                f["images"] = Value::Array(input.images.clone());
+            }
+            if let Err(e) = self.append(sid, FrameType::User, f) {
+                return self.finish(acc, Outcome::Failed { code: "STORE_WRITE_FAILED".into(), detail: e });
+            }
+        }
+        let frames = match self.sessions.load(sid) {
+            Ok(f) => f,
+            Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
+        };
+        let (anchor, _) = Self::latest_user(&frames);
+        let runtime_state = self.runtime_state(sid, input.origin);
+        let unlimited = self.config.max_steps == 0;
+        let step_cap = if unlimited { self.config.hard_safety_cap.max(1) } else { self.config.max_steps };
+        let notes = NoteSink::default();
+        let manual = self.manual();
+        let specs = self.tools.specs();
+        let mut near_limit_notified = false;
+        let mut late_steers = 0usize;
+        let (mut last_call_sig, mut last_res_sig): (Option<String>, Option<String>) = (None, None);
+        let mut repeat_streak = 0u32;
+        let mut repeat_warned_for: Option<String> = None;
+        let mut pending_repeat_hint: Option<String> = None;
+
+        while acc.steps < step_cap {
+            if cancel.is_cancelled() {
+                return self.aborted(sid, acc, "before-step");
+            }
+            acc.steps += 1;
+            let step = acc.steps;
+            let steer_count = late_steers + self.apply_steers(sid, io, cancel);
+            late_steers = 0;
+
+            let frames = match self.sessions.load(sid) {
+                Ok(f) => f,
+                Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
+            };
+            // 包尾提供者：只在第 1 步收集，只进第 1 步的包尾
+            let providers = if step == 1 && !self.providers.is_empty() {
+                let q = TailQuery { session_id: sid.to_string(), latest_user_text: Self::latest_user(&frames).1 };
+                tokio::select! {
+                    s = collect_sections(&self.providers, &q) => s,
+                    _ = cancel.cancelled() => return self.aborted(sid, acc, "before-llm"),
+                }
+            } else {
+                Vec::new()
+            };
+
+            let mut alerts = Vec::new();
+            if !unlimited && step_cap > 3 && !near_limit_notified && step_cap - step == 3 {
+                near_limit_notified = true;
+                alerts.push("===== 步数近限提醒 =====\n当前回合还剩 3 步，如任务未完可先整理阶段成果，用户可一键继续执行。".to_string());
+            }
+            if let Some(h) = pending_repeat_hint.take() {
+                alerts.push(format!("===== 执行策略提醒 =====\n{h}"));
+            }
+
+            let window: Vec<Frame> = select_active_window(&frames).iter().map(|f| cap_giant_tool_result(f, sid)).collect();
+            let (history, _) = frames_to_dialog(&window, anchor);
+            let fixed = StepSections {
+                hmm_chain: None,
+                questions: None,
+                providers,
+                runtime_context: input.runtime_context.clone(),
+                notes: notes.take(),
+                steer_count,
+            };
+            let assembled = assemble(SlotInputs {
+                persona: self.prompt.persona.clone(),
+                manual: manual.clone(),
+                index: self.prompt.index.clone(),
+                history,
+                runtime_state: runtime_state.clone(),
+                alerts: alerts.join("\n\n"),
+                fixed_sections: fixed.into_sections(),
+                max_tokens: self.config.max_tokens.max(MIN_BUDGET),
+                min_history_turns: 1,
+                ..Default::default()
+            });
+            let fp = prefix_fingerprint(&assembled.messages, &specs);
+            let prefix_ratio = {
+                let mut fps = self.fingerprints.lock().unwrap_or_else(|p| p.into_inner());
+                let r = fps.get(sid).map(|prev| prefix_match(prev, &fp).1);
+                fps.insert(sid.to_string(), fp);
+                r
+            };
+            acc.sample = Some(ContextSample {
+                body_tokens: assembled.body_tokens,
+                tail_tokens: assembled.tail_tokens,
+                trimmed_material: assembled.dropped_materials.len() as u32,
+                trimmed_rounds: assembled.dropped_turns as u32,
+                prefix_ratio,
+                cache_hit_ratio: None,
+            });
+
+            if cancel.is_cancelled() {
+                return self.aborted(sid, acc, "before-llm");
+            }
+            io.phase(Phase::Requesting { step });
+            let req = LlmRequest { messages: assembled.messages, tools: specs.clone(), tail: assembled.tail.map(|t| t.text) };
+            let mut partial_text = String::new();
+            let mut partial_reasoning = String::new();
+            let result = {
+                let mut streaming = false;
+                let mut on_delta = |d: LlmDelta| {
+                    if !streaming {
+                        streaming = true;
+                        io.phase(Phase::Streaming { step });
+                    }
+                    match d {
+                        LlmDelta::Text(t) => {
+                            partial_text.push_str(&t);
+                            io.text(&t);
+                        }
+                        LlmDelta::Reasoning(r) => {
+                            partial_reasoning.push_str(&r);
+                            io.reasoning(&r);
+                        }
+                    }
+                };
+                tokio::select! {
+                    r = self.llm.chat(&req, &mut on_delta, cancel) => r,
+                    _ = cancel.cancelled() => Err(LlmFailure::Cancelled),
+                }
+            };
+
+            let reply = match result {
+                Err(_) if cancel.is_cancelled() => {
+                    if !partial_text.is_empty() || !partial_reasoning.is_empty() {
+                        let mut f = json!({"text": partial_text});
+                        if !partial_reasoning.is_empty() {
+                            f["reasoning"] = json!(partial_reasoning);
+                        }
+                        let _ = self.append(sid, FrameType::Assistant, f);
+                    }
+                    return self.aborted(sid, acc, "during-llm");
+                }
+                Err(LlmFailure::Cancelled) => return self.aborted(sid, acc, "during-llm"),
+                Err(LlmFailure::Unconfirmed { detail }) => {
+                    let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": turn::UNCONFIRMED_CODE, "phase": "after-send"}));
+                    return self.finish(acc, Outcome::Unconfirmed { detail });
+                }
+                Err(LlmFailure::Failed { code, detail }) => {
+                    let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": code}));
+                    return self.finish(acc, Outcome::Failed { code, detail });
+                }
+                Ok(r) => r,
+            };
+            acc.calls += 1;
+            if let Some(u) = reply.usage {
+                acc.usage.prompt_tokens += u.prompt_tokens;
+                acc.usage.completion_tokens += u.completion_tokens;
+                acc.usage.cached_tokens += u.cached_tokens;
+                acc.usage.reasoning_tokens += u.reasoning_tokens;
+                if let Some(s) = acc.sample.as_mut()
+                    && u.prompt_tokens > 0
+                {
+                    s.cache_hit_ratio = Some(u.cached_tokens as f64 / u.prompt_tokens as f64);
+                }
+            }
+            io.usage(acc.usage, acc.calls);
+
+            let reasoning = if reply.reasoning.is_empty() { partial_reasoning } else { reply.reasoning.clone() };
+            if cancel.is_cancelled() {
+                if !reply.text.is_empty() || !reasoning.is_empty() {
+                    let mut f = json!({"text": reply.text});
+                    if !reasoning.is_empty() {
+                        f["reasoning"] = json!(reasoning);
+                    }
+                    let _ = self.append(sid, FrameType::Assistant, f);
+                }
+                return self.aborted(sid, acc, "after-llm");
+            }
+            if !reply.text.is_empty() || !reasoning.is_empty() {
+                let mut f = json!({"text": reply.text});
+                if !reasoning.is_empty() {
+                    f["reasoning"] = json!(reasoning);
+                }
+                if let Err(e) = self.append(sid, FrameType::Assistant, f) {
+                    return self.finish(acc, Outcome::Failed { code: "STORE_WRITE_FAILED".into(), detail: e });
+                }
+                if !reply.text.is_empty() {
+                    acc.last_text = reply.text.clone();
+                }
+            }
+
+            if !reply.tool_calls.is_empty() {
+                if cancel.is_cancelled() {
+                    return self.aborted(sid, acc, "before-tools");
+                }
+                let calls: Vec<ToolCallReq> = reply
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| ToolCallReq {
+                        id: if c.id.trim().is_empty() { format!("call_{step}_{i}") } else { c.id.clone() },
+                        name: c.name.clone(),
+                        args: if c.args.is_null() { json!({}) } else { c.args.clone() },
+                    })
+                    .collect();
+                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel).await {
+                    Ok(o) => o,
+                    Err(stage) => return self.aborted(sid, acc, stage),
+                };
+                if cancel.is_cancelled() {
+                    return self.aborted(sid, acc, "after-tools");
+                }
+
+                // 死循环守卫：同参数调用且没有新进展
+                if self.config.repeat_limit > 0 {
+                    let limit = self.config.repeat_limit;
+                    let call_sig = call_signature(&calls);
+                    let res_sig = result_signature(&outs);
+                    let all_failed = !outs.is_empty() && outs.iter().all(|o| !o.ok);
+                    if last_call_sig.as_deref() == Some(call_sig.as_str()) {
+                        if last_res_sig.as_deref() == Some(res_sig.as_str()) || all_failed {
+                            repeat_streak += 1;
+                        } else {
+                            repeat_streak = 1;
+                            last_res_sig = Some(res_sig);
+                            repeat_warned_for = None;
+                        }
+                    } else {
+                        last_call_sig = Some(call_sig.clone());
+                        last_res_sig = Some(res_sig);
+                        repeat_streak = 1;
+                        repeat_warned_for = None;
+                    }
+                    let mut names: Vec<&str> = Vec::new();
+                    for c in &calls {
+                        if !names.contains(&c.name.as_str()) {
+                            names.push(&c.name);
+                        }
+                    }
+                    let names = names.join("、");
+                    if repeat_streak >= limit + 2 {
+                        let reason = format!("智能死循环守卫已安全熔断：连续 {repeat_streak} 次以完全相同的参数调用工具（{names}）且无新进展，已停止以防空转。");
+                        let _ = self.append(
+                            sid,
+                            FrameType::Event,
+                            json!({"kind": "loop-repeat-break", "step": step, "repeatCount": repeat_streak, "limit": limit, "tools": names, "reason": reason}),
+                        );
+                        return self.finish(acc, Outcome::LoopFused { reason });
+                    }
+                    if repeat_streak >= limit && repeat_warned_for.as_deref() != Some(call_sig.as_str()) {
+                        repeat_warned_for = Some(call_sig);
+                        pending_repeat_hint = Some(format!(
+                            "你已连续 {repeat_streak} 次使用完全相同的工具与参数（{names}）且未产生新进展。请立即更换检索词、换用其它工具、或者直接基于已有结果给出总结，不要继续重复同一调用。"
+                        ));
+                        let _ = self.append(
+                            sid,
+                            FrameType::Event,
+                            json!({"kind": "loop-repeat-warn", "step": step, "repeatCount": repeat_streak, "limit": limit, "tools": names}),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            // 回合本该结束，但最后一次调用期间又到了纠偏：落盘后再走一步
+            let late = self.apply_steers(sid, io, cancel);
+            if late > 0 {
+                late_steers = late;
+                continue;
+            }
+            io.phase(Phase::Finishing);
+            return self.finish(acc, Outcome::Completed);
+        }
+
+        let message = if unlimited {
+            format!("无限续航模式已触及单回合防失控安全上限（{} / {step_cap} 步），阶段成果已保存，可一键继续续航。", acc.steps)
+        } else {
+            format!("当前回合已达到步数上限（{} / {} 步），阶段成果已保存，可一键继续执行。", acc.steps, self.config.max_steps)
+        };
+        let _ = self.append(
+            sid,
+            FrameType::Event,
+            json!({"kind": "step-limit", "step": acc.steps, "maxSteps": self.config.max_steps, "canContinue": true, "message": message}),
+        );
+        io.phase(Phase::Finishing);
+        self.finish(acc, Outcome::StepLimit)
+    }
+
+    /// 执行一批工具调用：只读全批并发，含写的严格串行；tool_call / tool_result 帧都按调用顺序落。
+    /// 返回 `Err(stage)` 表示中途被取消。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tools(
+        &self,
+        sid: &str,
+        step: u32,
+        calls: &[ToolCallReq],
+        origin: Origin,
+        io: &dyn TurnIo,
+        notes: &NoteSink,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ToolOutput>, &'static str> {
+        let parallel = self.config.parallel_readonly && calls.len() > 1 && calls.iter().all(|c| self.tools.parallel_safe(&c.name, &c.args));
+        let note = |c: &ToolCallReq, phase: ToolPhase, out: Option<&ToolOutput>, ms: Option<u64>| ToolNote {
+            call_id: c.id.clone(),
+            name: c.name.clone(),
+            level: self.tools.required_level(&c.name, &c.args),
+            phase,
+            args_preview: args_preview(&c.args),
+            result_preview: out.map(|o| o.frame_content().chars().take(400).collect()),
+            duration_ms: ms,
+        };
+        let write_call = |c: &ToolCallReq| self.append(sid, FrameType::ToolCall, json!({"callId": c.id, "name": c.name, "args": c.args}));
+        let write_result = |c: &ToolCallReq, o: &ToolOutput| {
+            self.append(sid, FrameType::ToolResult, json!({"callId": c.id, "name": c.name, "content": o.frame_content()}))
+        };
+        let mut outs = Vec::with_capacity(calls.len());
+        if parallel {
+            for c in calls {
+                if let Err(e) = write_call(c) {
+                    tracing::warn!("{e}");
+                }
+                io.tool(note(c, ToolPhase::Started, None, None));
+            }
+            let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+            io.phase(Phase::RunningTool { step, tool: names.join("、") });
+            let results = futures_util::future::join_all(calls.iter().map(|c| self.exec_one(sid, step, c, origin, io, notes, cancel))).await;
+            for (c, (o, phase, ms)) in calls.iter().zip(results) {
+                if let Err(e) = write_result(c, &o) {
+                    tracing::warn!("{e}");
+                }
+                io.tool(note(c, phase, Some(&o), Some(ms)));
+                outs.push(o);
+            }
+        } else {
+            for c in calls {
+                if cancel.is_cancelled() {
+                    return Err("during-tools");
+                }
+                if let Err(e) = write_call(c) {
+                    tracing::warn!("{e}");
+                }
+                io.tool(note(c, ToolPhase::Started, None, None));
+                io.phase(Phase::RunningTool { step, tool: c.name.clone() });
+                let (o, phase, ms) = self.exec_one(sid, step, c, origin, io, notes, cancel).await;
+                if let Err(e) = write_result(c, &o) {
+                    tracing::warn!("{e}");
+                }
+                io.tool(note(c, phase, Some(&o), Some(ms)));
+                outs.push(o);
+                if cancel.is_cancelled() {
+                    return Err("during-tools");
+                }
+            }
+        }
+        Ok(outs)
+    }
+
+    /// 一次调用：整体只读 → 能力闸（必要时审批、核销票据）→ 执行（带超时，panic 记为失败）。
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_one(
+        &self,
+        sid: &str,
+        step: u32,
+        c: &ToolCallReq,
+        origin: Origin,
+        io: &dyn TurnIo,
+        notes: &NoteSink,
+        cancel: &CancellationToken,
+    ) -> (ToolOutput, ToolPhase, u64) {
+        let t0 = Instant::now();
+        let ms = |t0: Instant| t0.elapsed().as_millis() as u64;
+        let Some(tool) = self.tools.get(&c.name) else {
+            return (ToolOutput::fail(format!("未知工具：{}", c.name)), ToolPhase::Failed, ms(t0));
+        };
+        if self.env.whole_read_only && !tool.read_only_ok(&c.args) {
+            return (ToolOutput::fail("UNAVAILABLE（SOUL_READONLY：整体只读，拒绝写操作）"), ToolPhase::Denied, ms(t0));
+        }
+        let mut approved = false;
+        match evaluate(Some(tool.level()), tool.call_level(&c.args), origin) {
+            Verdict::Allow { .. } => {}
+            Verdict::Deny { code, reason, .. } => return (ToolOutput::fail(format!("{code}：{reason}")), ToolPhase::Denied, ms(t0)),
+            Verdict::NeedsApproval { level } => match self.approve(c, level, io, cancel).await {
+                Ok(()) => {
+                    approved = true;
+                    io.phase(Phase::RunningTool { step, tool: c.name.clone() });
+                }
+                Err(o) => return (o, ToolPhase::Denied, ms(t0)),
+            },
+        }
+        let ctx = ToolCtx { session_id: sid, call_id: &c.id, env: &self.env, io, notes, cancel, approved };
+        let fut = std::panic::AssertUnwindSafe(tool.run(&c.args, &ctx)).catch_unwind();
+        let out = match tool.timeout() {
+            Some(d) => match tokio::time::timeout(d, fut).await {
+                Ok(r) => r,
+                Err(_) => Ok(ToolOutput::fail(format!("工具执行超时（{} 秒）", d.as_secs()))),
+            },
+            None => fut.await,
+        };
+        let out = out.unwrap_or_else(|_| ToolOutput::fail("工具内部错误（已拦下，回合继续）"));
+        let phase = if out.ok { ToolPhase::Succeeded } else { ToolPhase::Failed };
+        (out, phase, ms(t0))
+    }
+
+    /// 弹窗审批：用户批准后核销界面签好的票据（动作 = 工具名，范围 = 参数，等级 = 这次要求的等级）。
+    async fn approve(&self, c: &ToolCallReq, level: Level, io: &dyn TurnIo, cancel: &CancellationToken) -> Result<(), ToolOutput> {
+        let request_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let ask = ApprovalAsk {
+            request_id: request_id.clone(),
+            tool: c.name.clone(),
+            level,
+            args: c.args.clone(),
+            args_preview: args_preview(&c.args),
+            scope_hash: scope_hash(&c.args),
+            expires_in_sec: APPROVAL_EXPIRES_SEC,
+        };
+        io.phase(Phase::WaitingApproval { request_id });
+        let reply = tokio::select! {
+            r = io.request_approval(ask) => r,
+            _ = cancel.cancelled() => return Err(ToolOutput::fail("回合已取消，审批没有完成")),
+        };
+        match reply {
+            ApprovalReply::Denied => Err(ToolOutput::fail("CAPABILITY_APPROVAL_DENIED：用户拒绝了这次操作")),
+            ApprovalReply::Approved { ticket_id } => {
+                let r = self.tickets.lock().unwrap_or_else(|p| p.into_inner()).consume(&ticket_id, &c.name, &c.args, level, now_ms());
+                r.map(|_| ()).map_err(|e| ToolOutput::fail(format!("{}：{}", e.code, e.reason)))
+            }
+        }
+    }
+
+    /// 会话末尾待处理的中断（不会自动重发任何东西）。
+    pub fn pending(&self, sid: &str) -> Option<turn::Pending> {
+        self.sessions.load(sid).ok().and_then(|f| turn::detect(&f))
+    }
+
+    /// 记下用户的处理（续跑 / 放弃）。续跑由调用方随后用 `Origin::Resume`、不带新消息再跑一个回合。
+    /// 进程被杀时悬空的工具调用（有 tool_call、没有 tool_result）先补一条失败结果，否则下一次请求协议不合法。
+    pub fn resolve(&self, sid: &str, r: Resolution) -> Result<Option<turn::Pending>, String> {
+        self.resolve_as(sid, r, "user")
+    }
+
+    fn resolve_as(&self, sid: &str, r: Resolution, by: &str) -> Result<Option<turn::Pending>, String> {
+        let frames = self.sessions.load(sid).map_err(|e| e.to_string())?;
+        let Some(p) = turn::detect(&frames) else { return Ok(None) };
+        for (call_id, name) in dangling_tool_calls(&frames) {
+            self.append(
+                sid,
+                FrameType::ToolResult,
+                json!({"callId": call_id, "name": name, "content": "[失败] 回合中断：这次工具调用的结果没有保存下来（进程被结束了），需要的话请重新调用"}),
+            )?;
+        }
+        self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, r, by)).map_err(|e| e.to_string())?;
+        Ok(Some(p))
+    }
+}
+
+/// 有 tool_call、没有对应 tool_result 的调用（按出现顺序）。
+fn dangling_tool_calls(frames: &[Frame]) -> Vec<(String, String)> {
+    let done: std::collections::HashSet<&str> =
+        frames.iter().filter(|f| f.kind == "tool_result").filter_map(|f| f.str_field("callId")).collect();
+    frames
+        .iter()
+        .filter(|f| f.kind == "tool_call")
+        .filter_map(|f| f.str_field("callId").filter(|id| !done.contains(id)).map(|id| (id.to_string(), f.str_field("name").unwrap_or("").to_string())))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

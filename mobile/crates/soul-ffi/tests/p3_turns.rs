@@ -1,0 +1,342 @@
+//! P3 的 FFI 合同测试（主机上跑）：会话与回合（DESIGN.md §5.2、§5.3、§6.1）。
+//!
+//! LLM 走真实的 soul-llm 客户端，对面是本机的模拟 SSE 服务器（本机地址免 key，不碰任何真实密钥、不联网）。
+
+mod common;
+#[path = "../../soul-llm/tests/mock/mod.rs"]
+mod mock;
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use common::*;
+use mock::{Captured, Reply};
+use serde_json::{Value, json};
+use soul_ffi::*;
+
+#[derive(Debug, Clone)]
+enum Ev {
+    State(TurnState),
+    Text(String),
+    Tool(ToolEvent),
+    Ask(AskUserRequest),
+    Approval(ApprovalRequest),
+    Finished(TurnSummary),
+}
+
+#[derive(Default)]
+struct Rec {
+    evs: Mutex<Vec<Ev>>,
+    cv: Condvar,
+}
+
+impl Rec {
+    fn push(&self, e: Ev) {
+        self.evs.lock().unwrap().push(e);
+        self.cv.notify_all();
+    }
+
+    fn wait<T>(&self, what: &str, f: impl Fn(&[Ev]) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut g = self.evs.lock().unwrap();
+        loop {
+            if let Some(t) = f(&g) {
+                return t;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "20 秒内没等到：{what}；已收到 {:#?}", *g);
+            g = self.cv.wait_timeout(g, left).unwrap().0;
+        }
+    }
+
+    fn finished(&self) -> TurnSummary {
+        self.wait("on_finished", |evs| evs.iter().find_map(|e| if let Ev::Finished(s) = e { Some(s.clone()) } else { None }))
+    }
+
+    fn text(&self) -> String {
+        self.evs.lock().unwrap().iter().filter_map(|e| if let Ev::Text(t) = e { Some(t.clone()) } else { None }).collect()
+    }
+
+    fn all(&self) -> Vec<Ev> {
+        self.evs.lock().unwrap().clone()
+    }
+}
+
+struct Obs(Arc<Rec>);
+
+impl TurnObserver for Obs {
+    fn on_state(&self, _: String, s: TurnState) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::State(s));
+        Ok(())
+    }
+    fn on_text(&self, _: String, c: TextChunk) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Text(c.text));
+        Ok(())
+    }
+    fn on_reasoning(&self, _: String, _: TextChunk) -> Result<(), UiCallbackError> {
+        Ok(())
+    }
+    fn on_tool(&self, _: String, e: ToolEvent) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Tool(e));
+        Ok(())
+    }
+    fn on_ask_user(&self, _: String, r: AskUserRequest) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Ask(r));
+        Ok(())
+    }
+    fn on_approval(&self, _: String, r: ApprovalRequest) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Approval(r));
+        Ok(())
+    }
+    fn on_usage(&self, _: String, _: UsageView) -> Result<(), UiCallbackError> {
+        Ok(())
+    }
+    fn on_finished(&self, _: String, s: TurnSummary) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Finished(s));
+        Ok(())
+    }
+}
+
+fn obs() -> (Arc<Rec>, Arc<dyn TurnObserver>) {
+    let r = Arc::new(Rec::default());
+    (r.clone(), Arc::new(Obs(r)))
+}
+
+/// 一段带工具调用的 openai 流。
+fn sse_tool(id: &str, name: &str, args: Value) -> Reply {
+    let delta = json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]});
+    Reply::Sse { chunks: vec![format!("data: {delta}\n\n"), "data: [DONE]\n\n".into()], delay: Duration::ZERO }
+}
+
+/// 起模拟服务器（自己的运行时），把引擎接到它上面（本机地址免 key）。
+struct World {
+    _rt: tokio::runtime::Runtime,
+    mock: mock::Mock,
+    _dir: tempfile::TempDir,
+    engine: Arc<SoulEngine>,
+    sid: String,
+}
+
+fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) -> World {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mock = rt.block_on(mock::start(handler));
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _events) = open(dir.path(), true);
+    engine
+        .save_provider(ProviderInput {
+            id: "mock-local".into(),
+            name: "本机模拟".into(),
+            protocol: "openai".into(),
+            base_url: format!("{}/v1", mock.url),
+            model: Some("mock-model".into()),
+            models: None,
+            api_key: None,
+        })
+        .unwrap();
+    let r = engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
+    assert!(r.ready && r.keyless, "本机地址免 key：{r:?}");
+    let sid = engine.create_session(Some("测试会话".into())).unwrap().session_id;
+    World { _rt: rt, mock, _dir: dir, engine, sid }
+}
+
+fn input(text: &str) -> UserInput {
+    UserInput { text: text.into(), images: vec![] }
+}
+
+fn tool_results(w: &World) -> Vec<String> {
+    w.engine.frames(w.sid.clone(), None, 200).unwrap().frames.into_iter().filter(|f| f.kind == "tool_result").map(|f| f.text).collect()
+}
+
+/// 判据④：用模拟 LLM 整体跑一个不联网的回合（引擎 → soul-llm → 本机 SSE），事件顺序、落盘、统计都对。
+#[test]
+fn mock_llm_turn_offline() {
+    let w = world(|_, _| mock::sse_text(&["你好，", "我在", "这里。"]));
+    let (rec, o) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("在吗"), o).unwrap();
+    assert_eq!(w.engine.active_turns().len(), 1);
+    let s = rec.finished();
+    assert_eq!((s.outcome, s.steps, s.usage.calls), (TurnOutcome::Completed, 1, 1));
+    assert_eq!(rec.text(), "你好，我在这里。");
+    assert!(h.is_finished());
+    let evs = rec.all();
+    assert!(matches!(evs.first(), Some(Ev::State(TurnState::Queued))), "{evs:?}");
+    assert!(matches!(evs.last(), Some(Ev::Finished(_))), "on_finished 是最后一个");
+    assert!(w.engine.active_turns().is_empty(), "收到 on_finished 时已经不在活动表里");
+    let page = w.engine.frames(w.sid.clone(), None, 50).unwrap();
+    let kinds: Vec<&str> = page.frames.iter().map(|f| f.kind.as_str()).collect();
+    assert_eq!(kinds, ["session", "user", "assistant"]);
+    assert_eq!(page.frames[2].text, "你好，我在这里。");
+    // 请求体：正文 + 包尾。最后一条正文本来就是 user 时，包尾并进它的文字（不出现连续两条 user）；包尾不落盘
+    let body = &w.mock.bodies()[0];
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert!(msgs.last().unwrap()["content"].as_str().unwrap().starts_with("在吗\n\n<runtime_tail>\n"), "{msgs:?}");
+    assert!(page.frames.iter().all(|f| !f.text.contains("runtime_tail")));
+    let stats = w.engine.context_stats(w.sid.clone());
+    assert!(stats.body_tokens.is_some() && stats.tail_tokens.is_some());
+    assert_eq!(stats.prefix_ratio, None, "第一次请求没有前缀可比");
+    assert_eq!(w.engine.context_stats("s_ffffffffffffffff".into()), ContextStats::default(), "没采样的会话全是 None");
+    let st = w.engine.status();
+    assert_eq!((st.active_turns, st.pending_resolutions), (0, 0));
+}
+
+/// 审批往返：L3 的调用弹审批 → 用户批准（引擎签票）→ 循环核销 → 工具真的执行；拒绝则不执行。
+#[test]
+fn approval_roundtrip() {
+    let args = json!({"type": "promise", "text": "明天早上提醒你喝水"});
+    let a2 = args.clone();
+    let w = world(move |_, n| if n % 2 == 0 { sse_tool("call_p", "soul_ledger_append", a2.clone()) } else { mock::sse_text(&["好的"]) });
+    // 批准
+    let (rec, o) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("答应我"), o).unwrap();
+    let req = rec.wait("on_approval", |evs| evs.iter().find_map(|e| if let Ev::Approval(r) = e { Some(r.clone()) } else { None }));
+    assert_eq!((req.tool.as_str(), req.level, req.expires_in_sec), ("soul_ledger_append", CapabilityLevel::L3, 60));
+    assert!(matches!(h.state(), TurnState::WaitingApproval { .. }));
+    assert!(matches!(h.approve("apr_wrong".into(), ApprovalDecision::Approve), Err(SoulError::NotFound { .. })));
+    h.approve(req.request_id.clone(), ApprovalDecision::Approve).unwrap();
+    assert!(matches!(h.approve(req.request_id.clone(), ApprovalDecision::Approve), Err(SoulError::NotFound { .. })), "一次性");
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    let r = tool_results(&w);
+    // 票据核销通过，promise 的人签闸放行；接下来的触发器（这个会话不是当前主导）照仓库拦下
+    assert!(!r[0].contains("CAPABILITY") && !r[0].contains("TICKET") && !r[0].contains("PROMISE_HUMAN_REQUIRED"), "{r:?}");
+    assert!(r[0].contains("MO_NO_LEAD") || r[0].contains("MO_NOT_CURRENT_LEAD") || r[0].contains("已写入"), "{r:?}");
+    // 拒绝
+    let (rec, o) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("再答应一次"), o).unwrap();
+    let req = rec.wait("on_approval", |evs| evs.iter().find_map(|e| if let Ev::Approval(r) = e { Some(r.clone()) } else { None }));
+    h.approve(req.request_id, ApprovalDecision::Deny).unwrap();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Completed);
+    assert!(tool_results(&w)[1].contains("CAPABILITY_APPROVAL_DENIED"));
+    let denied = rec.all().into_iter().filter_map(|e| if let Ev::Tool(t) = e { Some(t) } else { None }).find(|t| t.phase == ToolPhase::Denied);
+    assert!(denied.is_some(), "工具卡片显示「被拒」");
+}
+
+/// 挂起的 ask_user / 审批：换 observer（转屏、从通知点回来）后先补发当前状态，再补发挂起的弹窗。
+#[test]
+fn attach_replays_pending_ask_and_approval() {
+    let w = world(|_, n| match n {
+        0 => sse_tool("q1", "ask_user", json!({"question": "喝茶还是咖啡？", "options": ["茶", "咖啡"]})),
+        1 => sse_tool("w1", "soul_ledger_append", json!({"type": "promise", "text": "下午三点泡茶"})),
+        _ => mock::sse_text(&["好"]),
+    });
+    let (rec_a, oa) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("问我"), oa).unwrap();
+    let ask = rec_a.wait("on_ask_user", |evs| evs.iter().find_map(|e| if let Ev::Ask(r) = e { Some(r.clone()) } else { None }));
+    // 换 observer：B 先收到 WaitingUser，再收到同一个问题
+    let (rec_b, ob) = obs();
+    w.engine.attach_observer(h.turn_id(), ob).unwrap();
+    let got = rec_b.wait("补发", |evs| (evs.len() >= 2).then(|| evs[..2].to_vec()));
+    assert!(matches!(&got[0], Ev::State(TurnState::WaitingUser { ask_id }) if *ask_id == ask.ask_id), "{got:?}");
+    assert!(matches!(&got[1], Ev::Ask(r) if *r == ask), "{got:?}");
+    h.answer(ask.ask_id.clone(), AskAnswer::Choice { index: 0 }).unwrap();
+    // 接着是审批：再换一个 observer C
+    let apr = rec_b.wait("on_approval", |evs| evs.iter().find_map(|e| if let Ev::Approval(r) = e { Some(r.clone()) } else { None }));
+    let (rec_c, oc) = obs();
+    w.engine.attach_observer(h.turn_id(), oc).unwrap();
+    let got = rec_c.wait("补发审批", |evs| (evs.len() >= 2).then(|| evs[..2].to_vec()));
+    assert!(matches!(&got[0], Ev::State(TurnState::WaitingApproval { request_id }) if *request_id == apr.request_id), "{got:?}");
+    assert!(matches!(&got[1], Ev::Approval(r) if *r == apr), "{got:?}");
+    h.approve(apr.request_id, ApprovalDecision::Deny).unwrap();
+    let s = rec_c.finished();
+    assert_eq!(s.outcome, TurnOutcome::Completed);
+    assert!(rec_a.all().iter().all(|e| !matches!(e, Ev::Finished(_))), "换下来的 observer 不再收事件");
+    assert_eq!(tool_results(&w)[0], "用户选择了：茶");
+    assert!(matches!(w.engine.attach_observer(h.turn_id(), obs().1), Err(SoulError::NotFound { .. })), "结束的回合不能再挂");
+}
+
+/// 发出后结果不明：只发一次、不重试，判为 Unconfirmed；列进待处理；放弃后清掉。
+#[test]
+fn unconfirmed_never_auto_retried_over_ffi() {
+    let w = world(|_, _| Reply::SseThenDrop { chunks: vec![format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"content": "说到一半"}}]}))] });
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("讲个故事"), o).unwrap();
+    let s = rec.finished();
+    assert_eq!(s.outcome, TurnOutcome::Unconfirmed, "{s:?}");
+    assert_eq!(s.error.as_ref().map(|e| e.code.as_str()), Some("UNCONFIRMED"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(w.mock.count(), 1, "绝不自动重发");
+    let p = w.engine.pending_resolutions();
+    assert_eq!(p.len(), 1);
+    assert_eq!((p[0].kind, p[0].session_id.as_str()), (InterruptKind::Unconfirmed, w.sid.as_str()));
+    assert_eq!(w.engine.status().pending_resolutions, 1);
+    assert!(w.engine.resolve_interrupted(w.sid.clone(), InterruptAction::Abandon).unwrap().is_none());
+    assert!(w.engine.pending_resolutions().is_empty());
+    assert_eq!(w.mock.count(), 1);
+}
+
+/// 续跑：返回新的回合句柄（origin = Resume，不带新消息），界面挂上 observer 后照常收事件。
+#[test]
+fn resume_returns_new_handle() {
+    let w = world(|_, n| if n == 0 { Reply::CloseWithoutResponse } else { mock::sse_text(&["续上了"]) });
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("在吗"), o).unwrap();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Unconfirmed);
+    let h = w.engine.resolve_interrupted(w.sid.clone(), InterruptAction::Resume).unwrap().expect("续跑返回句柄");
+    let brief = w.engine.active_turns().into_iter().find(|b| b.turn_id == h.turn_id());
+    if let Some(b) = brief {
+        assert_eq!(b.origin, TurnOrigin::Resume);
+    }
+    let (rec2, o2) = obs();
+    let _ = w.engine.attach_observer(h.turn_id(), o2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !h.is_finished() {
+        assert!(Instant::now() < deadline, "续跑回合 20 秒内没结束");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = rec2;
+    let frames = w.engine.frames(w.sid.clone(), None, 50).unwrap().frames;
+    assert_eq!(frames.last().unwrap().text, "续上了");
+    assert_eq!(w.mock.count(), 2, "续跑只发一次");
+    assert!(w.engine.pending_resolutions().is_empty());
+}
+
+/// 一个会话同时只跑一个回合；没配好供应商不开回合；取消是幂等的。
+#[test]
+fn busy_not_configured_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    let sid = engine.create_session(None).unwrap().session_id;
+    assert!(matches!(engine.start_turn(sid.clone(), input("在吗"), obs().1), Err(SoulError::NotConfigured { code, .. }) if code == "PROVIDER_UNCONFIGURED"));
+    assert!(matches!(engine.start_turn("s_0123456789abcdef".into(), input("x"), obs().1), Err(SoulError::NotFound { .. }) | Err(SoulError::NotConfigured { .. })));
+
+    let w = world(|_, _| Reply::Hang);
+    let (rec, o) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("等等"), o).unwrap();
+    assert!(matches!(w.engine.start_turn(w.sid.clone(), input("再来"), obs().1), Err(SoulError::Busy { code, .. }) if code == "TURN_ACTIVE"));
+    assert!(matches!(w.engine.start_turn(w.sid.clone(), input("   "), obs().1), Err(SoulError::Invalid { .. })));
+    rec.wait("Requesting", |evs| evs.iter().any(|e| matches!(e, Ev::State(TurnState::Requesting { .. }))).then_some(()));
+    h.cancel();
+    h.cancel();
+    assert_eq!(rec.finished().outcome, TurnOutcome::Cancelled);
+    assert!(w.engine.pending_resolutions().is_empty(), "用户取消算放弃，不再弹续跑");
+    assert!(h.steer("太晚了".into()).is_err());
+    // 取消后同一个会话可以马上再开
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(w.engine.active_turns().is_empty());
+}
+
+/// 翻页、按需取图、账本用会话身份写。
+#[test]
+fn sessions_paging_and_ledger_actor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    let s = engine.create_session(Some("账本会话".into())).unwrap();
+    assert!(s.session_id.starts_with("s_") && s.actor_uuid.len() == 36);
+    assert_eq!(engine.list_sessions(SessionFilter::default())[0].session_id, s.session_id);
+    assert!(engine.list_sessions(SessionFilter { archived: true }).is_empty());
+    let p = engine.frames(s.session_id.clone(), None, 10).unwrap();
+    assert_eq!((p.frames.len(), p.has_more), (1, false));
+    assert!(matches!(engine.frame_image(s.session_id.clone(), 0, 0), Err(SoulError::NotFound { .. })));
+    let e = engine
+        .ledger_append(LedgerDraft {
+            entry_type: "fact".into(),
+            text: "用会话身份写".into(),
+            ledger_ref: None,
+            feel: None,
+            actor_uuid: s.session_id.clone(),
+            audience: None,
+            scene: None,
+        })
+        .unwrap();
+    assert_eq!(e.actor_session.as_deref(), Some(s.actor_uuid.as_str()));
+}
