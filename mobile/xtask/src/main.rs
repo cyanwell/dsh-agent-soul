@@ -497,6 +497,13 @@ const NAMED: &[Named] = &[
     n("P4 必过", "doctor::report_json_shape", CORE, "doctor::tests::report_json_shape", 4),
     n("P4 必过", "心跳、收件箱、自主经 FFI 整体跑一次", FFI, "heartbeat_runs_s1_to_s7_and_feeds_inbox", 4),
     n("P4 必过", "S8 只在用户真的离开时动（经 FFI 与 soul-llm）", FFI, "autonomy_acts_only_when_user_really_away", 4),
+    // P5（v0.1 的 P5 必过 + v0.2 另加；Compose UI 测试在设备上跑，见 connectedDebugAndroidTest 的 UiFlowTest）
+    n("P5 必过", "export::never_contains_secrets（config/ 不出包、配置的 key 原文全文扫描）", CORE, "export::tests::never_contains_secrets", 5),
+    n("P5 必过", "export：长路径走 PAX 头、校验和正确", CORE, "export::tests::tar_header_long_path_and_checksum", 5),
+    n("P5 必过", "导出拦截经 FFI：已配置 key 的原文出现在帧里就整个拦下", FFI, "export_blocks_configured_key_plaintext", 5),
+    n("P5 必过", "会话归档 / 恢复 / 删除（Busy 保护）与图片原图经 FFI", FFI, "archive_restore_delete_with_busy_and_images", 5),
+    n("P5 必过", "图片：张数、单张与合计大小、文件头", CORE, "session::images::tests::limits_and_magic_checked", 5),
+    n("P5 必过", "首启：只填注释外的占位符，填完判定处不再报", CORE, "placeholder::tests::fill_replaces_outside_comments_only_and_matches_finder", 5),
     // 带门牌的压缩（echo-compactor）没做：依赖它的两项推迟（见 DESIGN.md §0.3「P4 实测后的修正」）
     n("推迟", "doctor::doorsign_good_bad_degraded（依赖压缩检查点）", CORE, LATER, 6),
 ];

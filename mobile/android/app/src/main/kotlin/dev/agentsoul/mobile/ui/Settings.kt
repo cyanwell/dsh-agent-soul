@@ -1,0 +1,190 @@
+package dev.agentsoul.mobile.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.agentsoul.mobile.core.AutonomySettings
+import dev.agentsoul.mobile.core.CapabilityReport
+import dev.agentsoul.mobile.core.ContinuityArm
+import dev.agentsoul.mobile.core.ContinuityMode
+import dev.agentsoul.mobile.core.ContinuityStatus
+import dev.agentsoul.mobile.core.ExportReport
+import dev.agentsoul.mobile.core.HeartbeatPolicy
+import dev.agentsoul.mobile.core.QuietHours
+import dev.agentsoul.mobile.engine.WorkScheduler
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+
+class SettingsVm(app: Application) : EngineVm(app) {
+    private val _auto = MutableStateFlow<AutonomySettings?>(null)
+    val auto: StateFlow<AutonomySettings?> = _auto.asStateFlow()
+    private val _cont = MutableStateFlow<ContinuityStatus?>(null)
+    val cont: StateFlow<ContinuityStatus?> = _cont.asStateFlow()
+    private val _policy = MutableStateFlow<HeartbeatPolicy?>(null)
+    val policy: StateFlow<HeartbeatPolicy?> = _policy.asStateFlow()
+    private val _caps = MutableStateFlow<CapabilityReport?>(null)
+    val caps: StateFlow<CapabilityReport?> = _caps.asStateFlow()
+    private val _export = MutableStateFlow<ExportReport?>(null)
+    val export: StateFlow<ExportReport?> = _export.asStateFlow()
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    fun refresh() = io { e ->
+        _auto.value = e.autonomySettings()
+        _cont.value = e.continuityStatus()
+        _policy.value = e.heartbeatPolicy()
+        _caps.value = e.capabilities()
+    }
+
+    fun saveAutonomy(s: AutonomySettings) = io { e ->
+        e.setAutonomy(s)
+        WorkScheduler.schedule(getApplication(), e)
+        _notice.value = if (s.enabled) "自主已打开：后台每 30 分钟看一次，人离开 20 分钟以上才动" else "自主已关闭"
+        refresh()
+    }
+
+    fun armRecent() = io { e ->
+        _cont.value = e.continuityArm(ContinuityArm(ContinuityMode.RecentTail, 4u, 2400u, 30u, null))
+    }
+
+    fun disarm() = io { e ->
+        e.continuityDisarm()
+        _cont.value = e.continuityStatus()
+    }
+
+    /** 先导出到缓存目录；扫到密钥就整个拦下（[ExportReport.blocked] 非空）。 */
+    fun export() = io { e -> _export.value = e.exportBundle() }
+
+    /** SAF 选好位置后复制过去，再删掉缓存里的那份。 */
+    fun copyTo(uri: Uri) = io { _ ->
+        val path = _export.value?.path?.takeIf { it.isNotEmpty() } ?: return@io
+        val src = File(path)
+        getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+        src.delete()
+        _notice.value = "已导出 ${_export.value?.files} 个文件"
+        _export.value = null
+    }
+}
+
+@Composable
+private fun Section(title: String, content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            content()
+        }
+    }
+}
+
+@Composable
+fun SettingsScreen(onOpenProviders: () -> Unit, vm: SettingsVm = viewModel()) {
+    val auto by vm.auto.collectAsStateWithLifecycle()
+    val cont by vm.cont.collectAsStateWithLifecycle()
+    val policy by vm.policy.collectAsStateWithLifecycle()
+    val caps by vm.caps.collectAsStateWithLifecycle()
+    val export by vm.export.collectAsStateWithLifecycle()
+    val notice by vm.notice.collectAsStateWithLifecycle()
+    val err by vm.error.collectAsStateWithLifecycle()
+    val saf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-tar")) { uri -> if (uri != null) vm.copyTo(uri) }
+    LaunchedEffect(Unit) { vm.refresh() }
+    LaunchedEffect(export) {
+        val r = export
+        if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty()) saf.launch(File(r.path).name)
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        ErrorLine(err) { vm.dismissError() }
+        notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp)) }
+        Section("供应商与密钥") {
+            Text("填 API Key、选模型、测试连接、探测模型。Key 只存 Keystore 加密后的密文。", style = MaterialTheme.typography.bodySmall)
+            Button(onClick = onOpenProviders, modifier = Modifier.testTag("open_providers")) { Text("打开供应商设置") }
+        }
+        auto?.let { a ->
+            Section("自主（后台定时，默认关闭）") {
+                var enabled by rememberSaveable(a.enabled) { mutableStateOf(a.enabled) }
+                var idle by rememberSaveable(a.idleThresholdMinutes) { mutableStateOf(a.idleThresholdMinutes.toString()) }
+                var maxRuns by rememberSaveable(a.maxRunsPerDay) { mutableStateOf(a.maxRunsPerDay.toString()) }
+                var quiet by rememberSaveable(a.quietHours) { mutableStateOf(a.quietHours?.let { "${it.start}-${it.end}" } ?: "") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("打开", modifier = Modifier.weight(1f))
+                    Switch(checked = enabled, onCheckedChange = { enabled = it }, modifier = Modifier.testTag("autonomy_switch"))
+                }
+                OutlinedTextField(value = idle, onValueChange = { idle = it }, label = { Text("静默多少分钟算人不在（另加 5 分钟预热）") })
+                OutlinedTextField(value = maxRuns, onValueChange = { maxRuns = it }, label = { Text("每天最多自己动几次") })
+                OutlinedTextField(value = quiet, onValueChange = { quiet = it }, label = { Text("安静时段，如 22-7（留空不设）") })
+                Button(onClick = {
+                    val q = quiet.split("-").mapNotNull { it.trim().toIntOrNull() }.takeIf { it.size == 2 }?.let { QuietHours(it[0].toUByte(), it[1].toUByte()) }
+                    vm.saveAutonomy(
+                        AutonomySettings(enabled, idle.toUIntOrNull() ?: 15u, a.warmupMinutes, maxRuns.toUIntOrNull() ?: 8u, q, a.targetSession),
+                    )
+                }) { Text("保存") }
+            }
+        }
+        Section("既视感续接") {
+            val c = cont
+            if (c != null && c.armed) {
+                Text("已装填（${c.mode}）：${c.sourceSummary}，${c.chars} 字${c.remainingSec?.let { "，还有 ${it / 60u} 分钟过期" } ?: "，不过期"}", style = MaterialTheme.typography.bodySmall)
+                c.preview?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                OutlinedButton(onClick = { vm.disarm() }) { Text("撤回") }
+            } else {
+                Text("下一个新会话开头，会带上最近一个会话末尾几轮的原文（只注入一次）。", style = MaterialTheme.typography.bodySmall)
+                Button(onClick = { vm.armRecent() }, modifier = Modifier.testTag("continuity_arm")) { Text("装填最近会话的尾巴") }
+            }
+        }
+        policy?.let { p ->
+            Section("心跳") {
+                Text("定时心跳每 ${p.periodicMinutes} 分钟（弹性 ${p.flexMinutes} 分钟），回到前台时距上次超过 10 分钟会补做一次；没有「错过」这回事，不追补。", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Section("导出（经系统文件选择器保存）") {
+            Text("只打包书房、账本、会话、hub、事件层；config/（密钥）永不出包。扫到任何密钥会整个拦下。", style = MaterialTheme.typography.bodySmall)
+            Button(onClick = { vm.export() }, modifier = Modifier.testTag("export_button")) { Text("导出") }
+            export?.let { r ->
+                if (r.blocked.isNotEmpty()) {
+                    Text(
+                        "导出被拦下：在 ${r.blocked.size} 处发现疑似密钥，一个字节都没写。\n" + r.blocked.take(8).joinToString("\n") { "· ${it.location}（${it.kind}）" },
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag("export_blocked"),
+                    )
+                }
+            }
+        }
+        caps?.let { c ->
+            Section("能力清单") {
+                c.items.forEach { cap ->
+                    Text((if (cap.available) "✓ " else "✗ ") + cap.name + (cap.why?.let { "：$it" } ?: ""), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+}

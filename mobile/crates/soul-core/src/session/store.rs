@@ -66,13 +66,26 @@ fn encode_index(line: &IndexLine) -> String {
 
 pub struct SessionStore {
     paths: Paths,
+    /// 会话目录的根：`sessions/`，归档的是 `sessions-archive/`。
+    root: PathBuf,
     /// 会话 id → 下一个 seq（第一次追加时从索引或帧文件里算出来）。
     next_seq: Mutex<HashMap<String, u64>>,
 }
 
 impl SessionStore {
     pub fn new(paths: Paths) -> Self {
-        Self { paths, next_seq: Mutex::new(HashMap::new()) }
+        let root = paths.sessions();
+        Self { paths, root, next_seq: Mutex::new(HashMap::new()) }
+    }
+
+    /// 归档区（`sessions-archive/`）上的同一套读写。
+    pub fn archive(paths: Paths) -> Self {
+        let root = paths.root().join("sessions-archive");
+        Self { paths, root, next_seq: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn paths(&self) -> &Paths {
@@ -83,7 +96,7 @@ impl SessionStore {
         if !is_session_id(sid) {
             return Err(bad(format!("会话 id 不合法：{sid}")));
         }
-        Ok(self.paths.sessions().join(sid))
+        Ok(self.root.join(sid))
     }
 
     pub fn exists(&self, sid: &str) -> bool {
@@ -206,7 +219,7 @@ impl SessionStore {
     /// 全部会话，最近更新的在前。读不了的会话跳过。
     pub fn list(&self) -> io::Result<Vec<SessionMeta>> {
         let mut out = Vec::new();
-        let root = self.paths.sessions();
+        let root = self.root.clone();
         if !root.is_dir() {
             return Ok(out);
         }
@@ -434,6 +447,35 @@ mod image_pick {
     }
 }
 
+/// 把一个会话从一个区搬到另一个区（归档 / 恢复）：整个目录一次改名，同一个文件系统上是原子的。
+pub fn move_session(from: &SessionStore, to: &SessionStore, sid: &str) -> io::Result<()> {
+    let src = from.dir(sid)?;
+    let dst = to.dir(sid)?;
+    if !src.join(FRAMES_FILE).is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("没有这个会话：{sid}")));
+    }
+    if dst.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("目标区已经有 {sid}")));
+    }
+    fs::create_dir_all(to.root())?;
+    fs::rename(&src, &dst)?;
+    from.lock_seq().remove(sid);
+    Ok(())
+}
+
+/// 删除一个会话：先整个目录改名进 `sessions-trash/`（运行时区），再删掉；删到一半被杀也只在回收站里留残骸。
+pub fn delete_session(store: &SessionStore, sid: &str) -> io::Result<()> {
+    let src = store.dir(sid)?;
+    if !src.join(FRAMES_FILE).is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("没有这个会话：{sid}")));
+    }
+    let trash = store.paths.root().join("sessions-trash");
+    fs::create_dir_all(&trash)?;
+    let dst = trash.join(format!("{sid}-{}", super::frame::now_ms()));
+    fs::rename(&src, &dst)?;
+    store.lock_seq().remove(sid);
+    fs::remove_dir_all(&dst)
+}
 /// 重建一个会话目录的索引。
 pub fn rebuild_index_at(dir: &Path) -> io::Result<()> {
     let bytes = fs::read(dir.join(FRAMES_FILE))?;

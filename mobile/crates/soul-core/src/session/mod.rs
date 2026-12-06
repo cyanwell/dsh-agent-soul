@@ -8,6 +8,7 @@
 //!   删掉可以从 frames.jsonl 逐字节重建（见 `authority::REBUILDERS`）。
 
 pub mod frame;
+pub mod images;
 pub mod store;
 
 pub use frame::{Frame, FrameType};

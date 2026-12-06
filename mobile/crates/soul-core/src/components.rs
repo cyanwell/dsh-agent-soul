@@ -19,7 +19,7 @@ pub enum Phase {
 }
 
 /// 这个构建要交付的阶段：登记在这一阶段及之前的槽位必须都有实现（见测试和 sandbox 判据测试）。
-pub const BUILD_PHASE: Phase = Phase::P4;
+pub const BUILD_PHASE: Phase = Phase::P5;
 
 /// 槽位由哪一层报告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +160,7 @@ pub fn components() -> Vec<Component> {
         Component::new(slot::VITAL_BUDGET, name(&crate::agent::budget::assemble), "six-slot-budget+loop-guard/1"),
         Component::new(slot::ECHO_INDEX, name(&crate::echo::ngram::update), "2gram-shards+receipts/1"),
         Component::new(slot::SELF_ASSEMBLER, name(&crate::echo::self_asm::assemble), "self-asm/12288"),
+        Component::new(slot::ONBOARDING, name(&crate::placeholder::fill), "self-src-fill/1"),
     ]
 }
 
