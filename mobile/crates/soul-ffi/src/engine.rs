@@ -116,6 +116,12 @@ impl Inner {
         self.ledger.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// 重读 `hub/SELF.md` 和账本展示名，换掉回合循环的 persona（下一个回合生效）。
+    /// 每个回合开头都会调一次：首启做完、心跳重装配 SELF、改了账本名，都不用重启 App。
+    pub(crate) fn refresh_persona(&self) {
+        self.agent.set_persona(crate::turns::persona(&self.paths, &crate::appcfg::ledger_name(self)));
+    }
+
     fn read_only_state(&self) -> Option<ReadOnlyState> {
         if let Some(w) = &self.whole_read_only {
             return Some(w.clone());
@@ -209,7 +215,8 @@ fn status_view(s: doctor::Status) -> CheckStatus {
     }
 }
 
-fn report_view(r: doctor::Report) -> DoctorReport {
+/// 体检报告给界面。`mo` 项（账本）的标签换成用户起的展示名；id 照旧是 `mo`（协议）。
+fn report_view(r: doctor::Report, ledger_name: &str) -> DoctorReport {
     DoctorReport {
         at: r.at,
         mode: match r.mode {
@@ -222,7 +229,14 @@ fn report_view(r: doctor::Report) -> DoctorReport {
         checks: r
             .checks
             .into_iter()
-            .map(|c| CheckItem { id: c.id, label: c.label, status: status_view(c.status), detail: c.detail, evidence: c.evidence, deep: c.deep })
+            .map(|c| CheckItem {
+                label: if c.id == "mo" { ledger_name.to_string() } else { c.label },
+                id: c.id,
+                status: status_view(c.status),
+                detail: c.detail,
+                evidence: c.evidence,
+                deep: c.deep,
+            })
             .collect(),
     }
 }
@@ -338,7 +352,8 @@ impl SoulEngine {
             env,
             Vec::new(),
             tickets.clone(),
-            SystemPrompt { persona: crate::turns::persona(&paths), index: String::new() },
+            // 先给一份；之后每个回合开头由 Inner::refresh_persona 重读
+            SystemPrompt { persona: crate::turns::persona(&paths, crate::appcfg::DEFAULT_LEDGER_NAME), index: String::new() },
             LoopConfig::default(),
         ));
 
@@ -417,6 +432,7 @@ impl SoulEngine {
             ledger_rows: ledger.len(),
             current_lead: ledger.current_lead().map(entry_view),
             onboarding_done: crate::p5::onboarding_done(&self.inner),
+            ledger_name: crate::appcfg::ledger_name(&self.inner),
             llm: self.inner.llm.readiness(),
             active_turns,
             pending_resolutions,
@@ -539,7 +555,7 @@ impl SoulEngine {
             if inner.whole_read_only.is_some() {
                 ctx = ctx.read_only();
             }
-            let report = report_view(doctor::run(&ctx, core_mode));
+            let report = report_view(doctor::run(&ctx, core_mode), &crate::appcfg::ledger_name(&inner));
             drop(ledger);
             let ev = inner.events.clone();
             let pushed = report.clone();

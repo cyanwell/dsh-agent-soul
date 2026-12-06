@@ -56,6 +56,8 @@ pub struct EngineStatus {
     pub current_lead: Option<LedgerEntryView>,
     /// 首启向导是否已完成（P5 落地，之前恒为 false）。
     pub onboarding_done: bool,
+    /// 账本在界面上的名字（展示名，默认「记忆账本」）。底层文件、门牌 `墨:<行号>`、体检项 id `mo` 不随它变。
+    pub ledger_name: String,
     /// 当前供应商能不能用（P2 起）。
     pub llm: LlmReadiness,
     /// 正在跑的回合数（P3 起）。
@@ -202,6 +204,8 @@ pub struct OnboardingAnswers {
     pub assistant_name: String,
     /// 填进 `{用户称呼}`。
     pub user_call: String,
+    /// 账本的展示名；不填（或空串）就叫「记忆账本」。
+    pub ledger_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

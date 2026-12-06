@@ -3,6 +3,10 @@
 //! - 每追加一帧就在提交点 `sync_data`（§6.1「写完即提交」）；末行写了一半由 `AppendLog::open` 修复。
 //! - 索引每帧一行：字节偏移、长度、类型、预览（120 字）、图片张数。翻页只读索引，再按偏移读需要的帧。
 //! - 进程内对同一个存储的追加串行执行（seq 由这里分配，不会重复）。
+//! - **同一个会话目录的写帧和重建索引在整个进程里串行**（每个目录一把锁，见 `dir_lock`）。写一帧是两步：先写帧，再追加它的索引行。
+//!   读方发现索引没盖到帧文件末尾时，可能正赶上这两步之间；它要先等写方写完、再看一次，确实对不上才重建。
+//!   否则读方把新帧收进重建的索引，写方再追加一行，索引里就有了重复的帧。
+//! - 索引一致 = 每行都解析得了、偏移严格递增、最后一行正好收在帧文件末尾。重复行（偏移不递增）会被当作不一致，下次读时自愈。
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -62,6 +66,56 @@ fn index_line(frame: &Frame, off: u64, len: u64) -> IndexLine {
 
 fn encode_index(line: &IndexLine) -> String {
     serde_json::to_string(line).expect("索引行一定能序列化")
+}
+
+/// 每个会话目录一把锁：同一个目录的「写帧（帧 + 索引行）」和「重建索引」在整个进程里串行，
+/// 不同的 `SessionStore` 实例看同一个目录时也互斥；不同会话互不等待。
+static INDEX_LOCKS: Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<Mutex<()>>>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn dir_lock(dir: &Path) -> std::sync::Arc<Mutex<()>> {
+    INDEX_LOCKS.lock().unwrap_or_else(|p| p.into_inner()).entry(dir.to_path_buf()).or_default().clone()
+}
+
+fn hold(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// 读整份索引；一致才返回（每行解析得了、偏移严格递增、最后一行正好收在帧文件末尾）。
+fn read_index_if_consistent(dir: &Path) -> io::Result<Option<Vec<IndexLine>>> {
+    let frames_len = fs::metadata(dir.join(FRAMES_FILE))?.len();
+    let Ok(text) = fs::read_to_string(dir.join(INDEX_FILE)) else { return Ok(None) };
+    let Ok(lines) = text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<Vec<IndexLine>, _>>() else {
+        return Ok(None);
+    };
+    let increasing = lines.windows(2).all(|w| w[1].off > w[0].off);
+    let ends_at_eof = lines.last().map(|l| l.off + l.len + 1 == frames_len).unwrap_or(frames_len == 0);
+    Ok((increasing && ends_at_eof).then_some(lines))
+}
+
+/// 写帧前的快速核对：只读索引末尾几 KB，看最后一行是不是正好收在帧文件末尾（`frames_len` 是追加前的长度）。
+fn index_tail_matches(dir: &Path, frames_len: u64) -> io::Result<bool> {
+    let mut f = match fs::File::open(dir.join(INDEX_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(frames_len == 0),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(frames_len == 0);
+    }
+    f.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    if buf.last() != Some(&b'\n') {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    Ok(text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<IndexLine>(l).ok())
+        .is_some_and(|l| l.off + l.len + 1 == frames_len))
 }
 
 pub struct SessionStore {
@@ -131,11 +185,17 @@ impl SessionStore {
     fn write_frame(&self, sid: &str, frame: &Frame) -> io::Result<()> {
         let dir = self.dir(sid)?;
         let line = serde_json::to_string(frame).map_err(io::Error::other)?;
+        // 帧和它的索引行一起写完之前，别人不许重建这个索引（见文件头）
+        let lock = dir_lock(&dir);
+        let _io = hold(&lock);
         let (mut log, report) = AppendLog::open(&dir.join(FRAMES_FILE))?;
         if report.truncated_bytes > 0 {
             tracing::warn!("会话 {sid} 的末行写了一半，已截掉 {} 字节", report.truncated_bytes);
-            // 末行被截过，索引可能多记了一行：重建
-            self.rebuild_index(sid)?;
+        }
+        // 末行被截过（索引可能多记了一行），或者上次写完帧、没写索引就被杀了（索引少一行）：先重建，再追加
+        let frames_len = fs::metadata(dir.join(FRAMES_FILE))?.len();
+        if report.truncated_bytes > 0 || !index_tail_matches(&dir, frames_len)? {
+            rebuild_index_unlocked(&dir)?;
         }
         let off = log.append_line(&line)?;
         log.commit()?;
@@ -238,19 +298,17 @@ impl SessionStore {
     /// 索引；不存在或和帧文件对不上时重建。
     pub fn index(&self, sid: &str) -> io::Result<Vec<IndexLine>> {
         let dir = self.dir(sid)?;
-        let path = dir.join(INDEX_FILE);
-        let frames_len = fs::metadata(dir.join(FRAMES_FILE))?.len();
-        if let Ok(text) = fs::read_to_string(&path) {
-            let lines: Result<Vec<IndexLine>, _> = text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect();
-            if let Ok(lines) = lines {
-                let consistent = lines.last().map(|l| l.off + l.len + 1 == frames_len).unwrap_or(frames_len == 0);
-                if consistent {
-                    return Ok(lines);
-                }
-            }
+        if let Some(lines) = read_index_if_consistent(&dir)? {
+            return Ok(lines);
         }
-        self.rebuild_index(sid)?;
-        let text = fs::read_to_string(&path)?;
+        // 对不上：可能正赶上写方刚写完帧、还没写索引行。等它写完再看一次，确实对不上才重建
+        let lock = dir_lock(&dir);
+        let _io = hold(&lock);
+        if let Some(lines) = read_index_if_consistent(&dir)? {
+            return Ok(lines);
+        }
+        rebuild_index_unlocked(&dir)?;
+        let text = fs::read_to_string(dir.join(INDEX_FILE))?;
         text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).map_err(io::Error::other)).collect()
     }
 
@@ -476,8 +534,15 @@ pub fn delete_session(store: &SessionStore, sid: &str) -> io::Result<()> {
     store.lock_seq().remove(sid);
     fs::remove_dir_all(&dst)
 }
-/// 重建一个会话目录的索引。
+/// 重建一个会话目录的索引（和写帧互斥）。
 pub fn rebuild_index_at(dir: &Path) -> io::Result<()> {
+    let lock = dir_lock(dir);
+    let _io = hold(&lock);
+    rebuild_index_unlocked(dir)
+}
+
+/// 重建索引本身；调用方已经拿着这个目录的锁（[`dir_lock`]）。
+fn rebuild_index_unlocked(dir: &Path) -> io::Result<()> {
     let bytes = fs::read(dir.join(FRAMES_FILE))?;
     let mut out = String::new();
     let mut off = 0u64;
@@ -578,6 +643,102 @@ mod tests {
         let frames = s2.load(&m.id).unwrap();
         assert_eq!(frames.len(), 3);
         assert_eq!(s2.index(&m.id).unwrap().len(), 3, "索引跟着修好");
+    }
+
+    /// 确定性复现：写方「写完帧、还没写索引行」的那一刻，另一个存储实例来读。
+    /// 读方必须等写方写完再判断；旧实现会当场自己重建，写方随后再追加一行，索引里就多出一行重复的。
+    #[test]
+    fn reader_waits_for_writer_between_frame_and_index_line() {
+        let (_d, s) = store();
+        let m = s.create(None).unwrap();
+        s.append(&m.id, FrameType::User, text("一")).unwrap();
+        let dir = s.dir(&m.id).unwrap();
+        // 扮演写方：拿着这个目录的锁，先把帧写进帧文件
+        let lock = dir_lock(&dir);
+        let io = hold(&lock);
+        let frame = Frame { seq: 2, t: now_ms(), kind: FrameType::User.as_str().into(), fields: text("二") };
+        let line = serde_json::to_string(&frame).unwrap();
+        let off = fs::metadata(dir.join(FRAMES_FILE)).unwrap().len();
+        OpenOptions::new().append(true).open(dir.join(FRAMES_FILE)).unwrap().write_all(format!("{line}\n").as_bytes()).unwrap();
+        // 这时另一个实例来读
+        let reader = SessionStore::new(s.paths().clone());
+        let sid = m.id.clone();
+        let h = std::thread::spawn(move || reader.index(&sid).unwrap().iter().map(|l| l.seq).collect::<Vec<u64>>());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!h.is_finished(), "读方发现索引落后时要等写方写完，不能自己先重建");
+        // 写方补上索引行、放锁
+        let entry = encode_index(&index_line(&frame, off, line.len() as u64));
+        OpenOptions::new().append(true).open(dir.join(INDEX_FILE)).unwrap().write_all(format!("{entry}\n").as_bytes()).unwrap();
+        drop(io);
+        assert_eq!(h.join().unwrap(), [0, 1, 2]);
+        let seqs: Vec<u64> = s.index(&m.id).unwrap().iter().map(|l| l.seq).collect();
+        assert_eq!(seqs, [0, 1, 2], "索引里没有重复的帧");
+    }
+
+    /// 压力：一边追加、一边有别的线程（另一个存储实例，像心跳那样）翻页和列会话，读到的帧永远严格递增、不重复。
+    /// （竞争窗口很窄，这条不保证能复现旧问题；确定性的复现在上面那条。）
+    #[test]
+    fn concurrent_reads_never_duplicate_index_lines() {
+        let (_d, s) = store();
+        let s = std::sync::Arc::new(s);
+        let sid = s.create(None).unwrap().id;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|k| {
+                let reader = SessionStore::new(s.paths().clone());
+                let (sid, done) = (sid.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut checks = 0u32;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) || checks == 0 {
+                        let seqs: Vec<u64> = if k == 0 {
+                            reader.page(&sid, None, 50).unwrap().items.iter().map(|(l, _)| l.seq).collect()
+                        } else {
+                            let _ = reader.list().unwrap();
+                            reader.index(&sid).unwrap().iter().map(|l| l.seq).collect()
+                        };
+                        assert!(seqs.windows(2).all(|w| w[1] > w[0]), "读到重复或乱序的帧：{seqs:?}");
+                        checks += 1;
+                    }
+                    checks
+                })
+            })
+            .collect();
+        for i in 0..150 {
+            s.append(&sid, FrameType::User, text(&format!("第 {i} 帧"))).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+        let idx = s.index(&sid).unwrap();
+        assert_eq!(idx.len(), 151, "头帧加 150 帧，一行不多一行不少");
+        assert!(idx.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+    }
+
+    /// 已经落盘的坏索引会自愈：重复的行（偏移不递增）在读时重建；写完帧没写索引就被杀（少一行），下次追加前补上。
+    #[test]
+    fn duplicate_or_missing_index_lines_self_heal() {
+        let (_d, s) = store();
+        let m = s.create(None).unwrap();
+        for t in ["一", "二", "三"] {
+            s.append(&m.id, FrameType::User, text(t)).unwrap();
+        }
+        let path = s.dir(&m.id).unwrap().join(INDEX_FILE);
+        let good = fs::read_to_string(&path).unwrap();
+        // 重复的末行：最后一行照样收在帧文件末尾，旧实现会把它当成一致的
+        let last = good.lines().last().unwrap().to_string();
+        fs::write(&path, format!("{good}{last}\n")).unwrap();
+        let s2 = SessionStore::new(s.paths().clone());
+        assert_eq!(s2.page(&m.id, None, 10).unwrap().items.len(), 4, "读的时候重建，不再有重复");
+        assert_eq!(fs::read_to_string(&path).unwrap(), good, "盘上的索引也修好了");
+        // 少一行（写完帧、没写索引就被杀）：接着追加，先补齐再写
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.pop();
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let s3 = SessionStore::new(s.paths().clone());
+        s3.append(&m.id, FrameType::User, text("四")).unwrap();
+        let seqs: Vec<u64> = s3.index(&m.id).unwrap().iter().map(|l| l.seq).collect();
+        assert_eq!(seqs, [0, 1, 2, 3, 4], "缺的那一行补上了，没有被新的一行盖住");
     }
 
     /// 翻页只读索引、按偏移流式读需要的帧，`images` 整个跳过：图片数据就算根本不是合法 base64 也照样翻得动；

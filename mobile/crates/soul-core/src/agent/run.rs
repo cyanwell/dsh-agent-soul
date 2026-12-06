@@ -133,7 +133,8 @@ pub struct AgentLoop {
     pub env: Arc<ToolEnv>,
     pub providers: Vec<Arc<dyn TailProvider>>,
     pub tickets: Arc<Mutex<TicketGate>>,
-    pub prompt: SystemPrompt,
+    /// 首启做完、SELF 重装配之后要换掉 persona，所以可以改；每个回合开头取一次快照，回合中途不变。
+    prompt: std::sync::RwLock<SystemPrompt>,
     pub config: LoopConfig,
     /// 每个会话上一次请求的前缀指纹（只在内存里）。
     fingerprints: Mutex<HashMap<String, Fingerprint>>,
@@ -178,7 +179,27 @@ impl AgentLoop {
         prompt: SystemPrompt,
         config: LoopConfig,
     ) -> Self {
-        Self { sessions, llm, tools, env, providers, tickets, prompt, config, fingerprints: Mutex::new(HashMap::new()) }
+        Self {
+            sessions,
+            llm,
+            tools,
+            env,
+            providers,
+            tickets,
+            prompt: std::sync::RwLock::new(prompt),
+            config,
+            fingerprints: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 当前的系统提示（① persona、③ index）。
+    pub fn prompt(&self) -> SystemPrompt {
+        self.prompt.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// 换掉 ① persona（首启做完、SELF 重装配、改了账本名之后）。正在跑的回合不受影响：它在开头取过快照。
+    pub fn set_persona(&self, persona: String) {
+        self.prompt.write().unwrap_or_else(|p| p.into_inner()).persona = persona;
     }
 
     /// ② manual：基础协议 + 字典序工具清单（随工具集慢变）。
@@ -249,6 +270,8 @@ impl AgentLoop {
     pub async fn run(&self, input: TurnInput, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
         let sid = input.session_id.as_str();
         let abandon = input.cancel_is_abandon;
+        // 系统提示在回合开头取一次：回合中途换 persona 不会让同一回合的前缀变来变去
+        let prompt = self.prompt();
         let mut acc = Acc { steps: 0, usage: LlmUsage::default(), calls: 0, last_text: String::new(), sample: None };
         if !self.sessions.exists(sid) {
             return self.finish(acc, Outcome::Failed { code: "NOT_FOUND".into(), detail: format!("没有这个会话：{sid}") });
@@ -335,9 +358,9 @@ impl AgentLoop {
                 steer_count,
             };
             let assembled = assemble(SlotInputs {
-                persona: self.prompt.persona.clone(),
+                persona: prompt.persona.clone(),
                 manual: manual.clone(),
-                index: self.prompt.index.clone(),
+                index: prompt.index.clone(),
                 history,
                 runtime_state: runtime_state.clone(),
                 alerts: alerts.join("\n\n"),

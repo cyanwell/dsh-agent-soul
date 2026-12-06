@@ -3,12 +3,15 @@ package dev.agentsoul.mobile
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -35,11 +38,15 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.concurrent.thread
 
-/** 按剧本回复的本机 SSE 服务器：每个请求取一条剧本（文字或工具调用），剧本用完回一句固定的话。 */
+/**
+ * 按剧本回复的本机 SSE 服务器：每个对话请求取一条剧本（文字或工具调用），剧本用完回一句固定的话。
+ * `GET …/models` 回一份固定的模型清单（m、m2），不占剧本。收到的请求体都记在 [bodies] 里。
+ */
 class ScriptedSse : Closeable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int = server.localPort
     val script = ConcurrentLinkedQueue<Pair<List<String>, Long>>()
+    val bodies = ConcurrentLinkedQueue<String>()
 
     init {
         thread(isDaemon = true, name = "scripted-sse") {
@@ -64,30 +71,46 @@ class ScriptedSse : Closeable {
         script.add(listOf(JSONObject().put("choices", JSONArray().put(JSONObject().put("index", 0).put("delta", JSONObject().put("tool_calls", JSONArray().put(call))))).toString()) to 0L)
     }
 
-    private fun readRequest(input: InputStream) {
+    /** 读完一个请求，返回请求行（如 `GET /v1/models HTTP/1.1`）。 */
+    private fun readRequest(input: InputStream): String {
         val head = StringBuilder()
         var last4 = 0
         while (true) {
             val b = input.read()
-            if (b < 0) return
+            if (b < 0) return head.lineSequence().firstOrNull().orEmpty()
             head.append(b.toChar())
             last4 = (last4 shl 8) or b
             if (last4 == 0x0d0a0d0a) break
         }
         val len = Regex("(?i)content-length:\\s*(\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
+        val body = java.io.ByteArrayOutputStream()
         var left = len
         val buf = ByteArray(8192)
         while (left > 0) {
             val n = input.read(buf, 0, minOf(buf.size, left))
             if (n < 0) break
+            body.write(buf, 0, n)
             left -= n
         }
+        if (len > 0) bodies.add(body.toString(Charsets.UTF_8.name()))
+        return head.lineSequence().firstOrNull().orEmpty()
     }
 
     private fun serve(s: Socket) {
         try {
             s.use { sock ->
-                readRequest(sock.getInputStream())
+                val requestLine = readRequest(sock.getInputStream())
+                if (requestLine.startsWith("GET ") && requestLine.substringBefore(" HTTP").trimEnd('/').endsWith("/models")) {
+                    val json = JSONObject().put("object", "list").put(
+                        "data",
+                        JSONArray().put(JSONObject().put("id", "m").put("object", "model")).put(JSONObject().put("id", "m2").put("object", "model")),
+                    ).toString().toByteArray(Charsets.UTF_8)
+                    val out = sock.getOutputStream()
+                    out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.write(json)
+                    out.flush()
+                    return@use
+                }
                 val (events, delay) = script.poll() ?: (listOf(JSONObject().put("choices", JSONArray().put(JSONObject().put("index", 0).put("delta", JSONObject().put("content", "好的。")))).toString()) to 0L)
                 val out = sock.getOutputStream()
                 out.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".toByteArray())
@@ -146,18 +169,22 @@ class UiFlowTest {
 
     private fun waitText(text: String, ms: Long = 15_000) = rule.waitUntilAtLeastOneExists(hasText(text, substring = true), ms)
 
-    /** 首启做过就跳过（同一次运行里各用例共用 App 数据）。 */
-    private fun ensureOnboarded() {
+    /** 首启做过就跳过（同一次运行里各用例共用 App 数据）。这一次真做了首启就返回 true。 */
+    private fun ensureOnboarded(): Boolean {
         rule.waitUntil(15_000) {
             rule.onAllNodes(hasTestTag("onboarding_done")).fetchSemanticsNodes().isNotEmpty() ||
                 rule.onAllNodes(hasTestTag("tab_chat")).fetchSemanticsNodes().isNotEmpty()
         }
+        var did = false
         if (rule.onAllNodes(hasTestTag("onboarding_done")).fetchSemanticsNodes().isNotEmpty()) {
             rule.onNodeWithTag("onboarding_name").performTextReplacement("小墨")
             rule.onNodeWithTag("onboarding_call").performTextReplacement("你")
+            rule.onNodeWithTag("onboarding_ledger").performTextReplacement("测试账本")
             rule.onNodeWithTag("onboarding_done").performClick()
+            did = true
         }
         waitTag("tab_chat")
+        return did
     }
 
     private fun send(text: String) {
@@ -168,7 +195,8 @@ class UiFlowTest {
 
     @Test
     fun a_onboardingThenChatTabs() {
-        ensureOnboarded()
+        // 首启时起的账本名直接出现在底部的账本页签上（不叫《墨》）
+        if (ensureOnboarded()) waitText("测试账本")
         rule.onNodeWithTag("tab_inbox").performClick()
         waitTag("inbox_list")
         rule.onNodeWithTag("tab_chat").performClick()
@@ -245,7 +273,91 @@ class UiFlowTest {
         waitText("导出被拦下")
     }
 
+    /** 账本展示名：设置里改名后页签、账本页标题、体检里账本那一项都跟着变；长正文折叠，点开能看全文。 */
+    @Test
+    fun g_ledgerNameRenameAndLongTextExpands() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("ledger_name_field")
+        rule.onNodeWithTag("ledger_name_field").performScrollTo().performTextReplacement("小本本")
+        rule.onNodeWithTag("ledger_name_save").performScrollTo().performClick()
+        rule.waitUntil(15_000) { textOf("tab_ledger")?.contains("小本本") == true }
+
+        rule.onNodeWithTag("tab_ledger").performClick()
+        rule.waitUntil(15_000) { textOf("ledger_title")?.contains("小本本") == true }
+        // 宽屏（MuMu 横屏 1920）一行能放八十来个字，写长一些，保证超过折叠的四行
+        val long = "这是一段很长的账本正文，用来检查长文本不会在右边被截断。".repeat(40)
+        rule.onNodeWithTag("ledger_type").performClick()
+        waitTag("ledger_type_fact")
+        rule.onNodeWithTag("ledger_type_fact").performClick()
+        rule.onNodeWithTag("ledger_text").performTextInput(long)
+        rule.onNodeWithTag("ledger_append").assertIsDisplayed().performClick()
+        rule.waitUntil(15_000) {
+            rule.onAllNodes(hasText("已写入第", substring = true)).fetchSemanticsNodes().isNotEmpty() || exists("error_text")
+        }
+        assertTrue("长正文没写进去：${textOf("error_text")}", !exists("error_text"))
+        // 写成功后表单清空；新的一行折叠显示，滚过去点「展开全文」
+        rule.waitUntil(15_000) { inputOf("ledger_text").isNullOrEmpty() }
+        rule.onNodeWithTag("ledger_list").performScrollToNode(hasTestTag("expand_toggle"))
+        rule.onAllNodes(hasTestTag("expand_toggle")).onFirst().performClick()
+        waitText("收起")
+
+        rule.onNodeWithTag("tab_doctor").performClick()
+        waitText("小本本（mo）")
+    }
+
+    /** 自定义供应商：内置供应商用下拉选；加一个本机「中转站」，存 key、测试连接、探测模型、选用，回对话页就走它。 */
+    @Test
+    fun h_customProviderFormSaveTestProbeSelect() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_providers")
+        rule.onNodeWithTag("open_providers").performScrollTo().performClick()
+
+        // 内置供应商：下拉选，不再手输 id
+        waitTag("providers_builtin")
+        rule.onNodeWithTag("providers_builtin").performClick()
+        waitTag("builtin_item_siliconflow")
+        rule.onNodeWithTag("builtin_item_siliconflow").performClick()
+        rule.waitUntil(15_000) { textOf("provider_base_url")?.contains("api.siliconflow.cn") == true }
+
+        // 自定义供应商表单
+        rule.onNodeWithTag("custom_add").performScrollTo().performClick()
+        waitTag("custom_name")
+        rule.onNodeWithTag("custom_name").performTextInput("本机中转")
+        rule.onNodeWithTag("custom_base_url").performTextInput("http://127.0.0.1:${llm.port}/v1")
+        rule.onNodeWithTag("custom_model").performTextInput("m")
+        rule.onNodeWithTag("custom_key").performTextInput("fake-ui-key-EXAMPLE-0001")
+        rule.onNodeWithTag("custom_save").performClick()
+        waitTag("custom_item_127-0-0-1")
+        rule.waitUntil(15_000) { textOf("provider_base_url")?.contains("127.0.0.1:${llm.port}") == true }
+
+        // 测试连接
+        llm.text("在的")
+        rule.onNodeWithTag("provider_test").performScrollTo().performClick()
+        rule.waitUntil(15_000) { textOf("providers_notice")?.contains("连接正常") == true }
+
+        // 探测模型 → 点 m2 选用
+        rule.onNodeWithTag("provider_probe").performScrollTo().performClick()
+        waitTag("provider_model_m2")
+        rule.onNodeWithTag("provider_model_m2").performScrollTo().performClick()
+        rule.waitUntil(15_000) { textOf("providers_readiness")?.contains("本机中转 / m2") == true }
+
+        // 回对话页：这一回合走的是刚选的中转站和模型
+        rule.onNodeWithTag("sub_back").performClick()
+        rule.onNodeWithTag("tab_chat").performClick()
+        llm.text("中转站回话了")
+        send("走中转站")
+        waitText("中转站回话了")
+        assertTrue("对话请求用的是选中的模型 m2", llm.bodies.any { it.contains("走中转站") && it.contains("\"model\":\"m2\"") })
+        assertTrue("key 只走请求头，不出现在任何请求正文里", llm.bodies.none { it.contains("fake-ui-key-EXAMPLE-0001") })
+    }
+
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
+
+    /** 输入框里现在的内容（不是标签文字）。 */
+    private fun inputOf(tag: String): String? =
+        rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.EditableText)?.text
 
     private fun textOf(tag: String): String? =
         rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }

@@ -16,6 +16,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod appcfg;
 pub mod backend;
 pub mod callbacks;
 pub mod components;
@@ -39,7 +40,8 @@ pub use types::*;
 /// FFI 接口版本：改接口就加 1（§5.7）。P0 为 1；P1 加了账本、首装报告和快检接口，为 2；
 /// P2 加了供应商与密钥接口、`EngineStatus.llm`，为 3；P3 加了会话与回合接口、`EngineStatus` 的回合计数，为 4；
 /// P4 加了能力、续接、收件箱、诊断、心跳、自主接口和 `EngineStatus.unread_inbox`，为 5；
-/// P5 加了归档 / 恢复 / 删除、首启、导出接口，`start_turn` 收图片，为 6。
-pub const FFI_API_VERSION: u32 = 6;
+/// P5 加了归档 / 恢复 / 删除、首启、导出接口，`start_turn` 收图片，为 6；
+/// 账本展示名（`ledger_name`、`set_ledger_name`、`EngineStatus.ledger_name`、`OnboardingAnswers.ledger_name`）为 7。
+pub const FFI_API_VERSION: u32 = 7;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";
