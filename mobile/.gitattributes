@@ -1,0 +1,7 @@
+# gradlew 是 POSIX shell 脚本：工作区里必须是 LF，否则在 Linux/macOS/WSL/Git Bash 下运行会出错。
+# 不能依赖每个人的 core.autocrlf（本机是 true）。gradlew.bat 由仓库根的 *.bat 规则保证 CRLF。
+android/gradlew text eol=lf
+*.sh text eol=lf
+
+# Gradle wrapper 的 jar 是二进制
+*.jar binary

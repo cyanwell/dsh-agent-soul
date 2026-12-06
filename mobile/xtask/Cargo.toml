@@ -1,0 +1,8 @@
+[package]
+name = "xtask"
+description = "构建编排：gate / android / bindings / check-16k（只用 std，不引第三方依赖）"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]

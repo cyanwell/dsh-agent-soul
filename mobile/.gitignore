@@ -1,0 +1,21 @@
+# Rust 产物
+/target/
+
+# 旧版参考快照永不进仓库（DESIGN.md §7.1 第 1 条）
+_ref/
+
+# Android / Gradle 产物与本机配置
+android/.gradle/
+android/.kotlin/
+android/build/
+android/*/build/
+android/local.properties
+android/.idea/
+android/*.iml
+android/*/*.iml
+
+# 每次构建由 cargo xtask android 重新生成（.so 与 Kotlin 绑定必须同一次构建产出，§5.7）
+android/soulcore/src/main/jniLibs/
+
+*.apk
+*.aab

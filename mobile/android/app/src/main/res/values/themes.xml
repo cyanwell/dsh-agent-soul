@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose 应用只需要一个无标题栏的窗口主题；颜色由 Compose 的 MaterialTheme 决定 -->
+    <style name="Theme.AgentSoul" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+</resources>

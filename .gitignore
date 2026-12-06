@@ -75,3 +75,8 @@ config.json
 models/
 _selftest_logs/
 _forensics/
+
+# ── 2026-12-06：安卓移植的参考快照不进仓库 ─────────────────────────────
+# _ref/ 放的是 v4 解耦前的旧版快照（git archive 0a9e48d^），只读参考。
+# 它是历史，不是源码；进仓库就成了第二份「旧版本体」。mobile/ 的 cargo xtask gate 也会核对。
+_ref/

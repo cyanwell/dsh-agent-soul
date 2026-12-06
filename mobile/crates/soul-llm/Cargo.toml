@@ -1,0 +1,21 @@
+[package]
+name = "soul-llm"
+description = "Agent Soul LLM 客户端：hyper + rustls(ring) + webpki-roots，OpenAI/DeepSeek 兼容流式协议"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+soul-core = { path = "../soul-core" }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+hyper-rustls.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
