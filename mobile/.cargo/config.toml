@@ -1,0 +1,10 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# 16KB 页对齐（Android 15+ 设备与 Google Play 要求）。NDK r28 起 clang 默认已是 16KB，这里是兜底；
+# 实际结果以 `cargo xtask check-16k` 为准。
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

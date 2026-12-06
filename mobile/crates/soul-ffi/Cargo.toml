@@ -1,0 +1,28 @@
+[package]
+name = "soul-ffi"
+description = "Agent Soul 的 UniFFI 桥：只做类型映射、线程与回调调度、错误映射，不含灵魂语义"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "soul_ffi"
+# cdylib → Android 的 libsoul_ffi.so；staticlib → 以后 iOS 的 xcframework；lib → 主机测试与生成绑定
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[dependencies]
+soul-core = { path = "../soul-core" }
+soul-llm = { path = "../soul-llm" }
+uniffi = { workspace = true, features = ["macro-scaffolding", "tokio"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+thiserror.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

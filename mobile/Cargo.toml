@@ -1,0 +1,58 @@
+# Agent Soul 安卓独立 App —— Rust 核心 workspace（设计见 android-port/DESIGN.md v0.2 §4）
+#
+# 核心层 100% Rust：soul-core（灵魂引擎）、soul-llm（LLM 客户端）、soul-ffi（UniFFI 桥）。
+# 禁用：openssl / native-tls / aws-lc / libsqlite3 / rusqlite / rustls-platform-verifier / cmake / bindgen / pkg-config。
+# TLS 只许 rustls + ring + webpki-roots。`cargo xtask gate` 会核对。
+
+[workspace]
+resolver = "3"
+members = ["crates/soul-core", "crates/soul-llm", "crates/soul-ffi", "uniffi-bindgen", "xtask"]
+default-members = ["crates/soul-core", "crates/soul-llm", "crates/soul-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = { version = "0.1", features = ["log"] }
+log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+crc32fast = "1"
+sha2 = "0.10"
+regex = "1"
+memchr = "2"
+globset = "0.4"
+walkdir = "2"
+similar = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+base64 = "0.22"
+libc = "0.2"
+url = "2"
+zeroize = "1"
+tokio = { version = "1", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
+http = "1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "http2", "tokio"] }
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "logging", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+uniffi = { version = "=0.33.0", default-features = false }   # 锁死：绑定与 .so 必须同版本（§5.7）
+android_logger = "0.15"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# 不在这里 strip：uniffi-bindgen 的 library 模式要从 .so 的符号表里读接口元数据。
+# 打进 APK 时由 AGP 用 NDK 的 llvm-strip 剥离（app 里配了 ndkVersion）。
+strip = "none"
+panic = "unwind"   # 必须 unwind：UniFFI 靠 catch_unwind 把 panic 变成 Kotlin 的 InternalException

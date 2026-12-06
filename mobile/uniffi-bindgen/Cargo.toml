@@ -1,0 +1,14 @@
+[package]
+name = "uniffi-bindgen"
+description = "宿主端工具：从 libsoul_ffi.so 生成 Kotlin（以后也生成 Swift）绑定。不进 APK。"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "main.rs"
+
+[dependencies]
+# library 模式要靠 cargo-metadata 找到 crate 根和 uniffi.toml
+uniffi = { workspace = true, features = ["cli", "cargo-metadata"] }

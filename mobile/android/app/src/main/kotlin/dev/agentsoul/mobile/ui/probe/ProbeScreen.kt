@@ -1,0 +1,138 @@
+package dev.agentsoul.mobile.ui.probe
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.agentsoul.mobile.core.EngineInfo
+import dev.agentsoul.mobile.engine.TurnUiState
+
+@Composable
+fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
+    val info by vm.info.collectAsStateWithLifecycle()
+    val log by vm.log.collectAsStateWithLifecycle()
+    val turn by vm.turn.collectAsStateWithLifecycle()
+    val readOnly by vm.readOnly.collectAsStateWithLifecycle()
+    var input by rememberSaveable { mutableStateOf("") }
+
+    Scaffold { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Text("P0 探针：Rust → UniFFI → Kotlin/Compose", style = MaterialTheme.typography.titleLarge)
+                if (readOnly != null) {
+                    Text("引擎整体只读：${readOnly?.reason}", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            item { InfoCard(info) }
+            item { DemoTurnCard(turn, onStart = vm::startDemo, onCancel = vm::cancelDemo) }
+            item {
+                ButtonRow("同步 ping" to vm::ping, "异步 ping" to vm::pingAsync)
+                ButtonRow("密钥往返" to vm::cipherRoundtrip, "TLS 自检" to vm::tlsSelftest)
+                ButtonRow("只读错误" to { vm.fail("READONLY") }, "闸门错误" to { vm.fail("GATE") })
+                ButtonRow("发出后断网" to { vm.fail("NETWORK_AFTER_SEND") }, "故意 panic" to vm::panic)
+            }
+            item {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    label = { Text("中文输入测试（输入法、全面屏、键盘避让）") },
+                    modifier = Modifier.fillMaxWidth(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { vm.echo(input) }),
+                )
+            }
+            item { Text("日志（最新在上）", style = MaterialTheme.typography.titleSmall) }
+            items(log) { line ->
+                SelectionContainer { Text(line, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoCard(info: EngineInfo?) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (info == null) {
+                Text("引擎打开中……")
+                return@Column
+            }
+            Text("core ${info.coreVersion} · ffi v${info.ffiApiVersion} · uniffi ${info.uniffiVersion}")
+            Text("构建 ${info.buildProfile} · git ${info.gitRev}", style = MaterialTheme.typography.bodySmall)
+            Text("实际在用的实现（验身份）：", style = MaterialTheme.typography.labelMedium)
+            info.components.forEach { c ->
+                Text("· ${c.slot} = ${c.implementation}", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DemoTurnCard(turn: TurnUiState, onStart: () -> Unit, onCancel: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("演示回合（流式回调）", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onStart) { Text("开始") }
+                OutlinedButton(onClick = onCancel) { Text("取消") }
+            }
+            val status = when {
+                turn.finished != null -> "结束：${turn.finished.outcome}"
+                turn.state != null -> "状态：${turn.state}"
+                else -> "未开始"
+            }
+            Text(
+                "$status · 批次 ${turn.chunks} · seq ${if (turn.outOfOrder) "乱序！" else "连续"} · 结束后回调 ${turn.callbacksAfterFinish}",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            SelectionContainer { Text(turn.text.ifEmpty { "（这里会逐批出现来自 Rust 的文字）" }) }
+        }
+    }
+}
+
+@Composable
+private fun ButtonRow(vararg buttons: Pair<String, () -> Unit>) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        buttons.forEach { (label, action) ->
+            OutlinedButton(onClick = action, modifier = Modifier.weight(1f)) { Text(label) }
+        }
+    }
+}
