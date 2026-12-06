@@ -1,0 +1,515 @@
+package dev.agentsoul.mobile.ui.providers
+
+import android.app.Application
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.agentsoul.mobile.core.KeyState
+import dev.agentsoul.mobile.core.LlmReadiness
+import dev.agentsoul.mobile.core.ModelSelection
+import dev.agentsoul.mobile.core.ProbeInput
+import dev.agentsoul.mobile.core.ProviderInput
+import dev.agentsoul.mobile.core.ProviderView
+import dev.agentsoul.mobile.core.SoulEngine
+import dev.agentsoul.mobile.core.SoulException
+import dev.agentsoul.mobile.ui.EngineVm
+import dev.agentsoul.mobile.ui.ErrorLine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+
+/** 供应商页的状态（绝不含密钥原文）。 */
+data class ProvidersUi(
+    val providers: List<ProviderView> = emptyList(),
+    val readiness: LlmReadiness? = null,
+    /** 下面「当前选中」那张卡片看的是哪个供应商（不等于正在使用的那个）。 */
+    val selected: String? = null,
+    val probed: List<String> = emptyList(),
+    val probedFor: String? = null,
+    val notice: String? = null,
+    val working: Boolean = false,
+)
+
+/** 自定义供应商表单。不含 key：key 只在输入框里待到保存为止。 */
+data class CustomDraft(
+    val editing: Boolean = false,
+    val id: String = "",
+    val name: String = "",
+    val baseUrl: String = "",
+    val model: String = "",
+    /** 用户自己改过标识就不再自动生成。 */
+    val idTouched: Boolean = false,
+) {
+    companion object {
+        fun of(p: ProviderView) = CustomDraft(editing = true, id = p.id, name = p.name, baseUrl = p.baseUrl, model = p.defaultModel, idTouched = true)
+    }
+}
+
+/** 内置预设的别名（与 soul-llm 预设表一致）：自定义供应商不能占用。撞了引擎也会拦，这里只是提前避开。 */
+private val PRESET_ALIASES = setOf("deepseek", "google", "google-gemini", "claude", "qwen", "kimi", "lm-studio")
+
+private val ID_RULE = Regex("^[a-z0-9][a-z0-9_-]{0,47}$")
+
+/** 从名称（其次是 Base URL 的主机名）生成标识：英文小写、数字、连字符，重名就加序号。 */
+internal fun deriveProviderId(name: String, baseUrl: String, taken: Set<String>): String {
+    val fromName = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+    val host = Regex("^https?://([^/:?#]+)").find(baseUrl.trim().lowercase())?.groupValues?.get(1).orEmpty()
+    val fromHost = host.removePrefix("www.").replace(Regex("[^a-z0-9]+"), "-").trim('-')
+    val base = fromName.ifEmpty { fromHost }.ifEmpty { "custom" }.take(40).trim('-').ifEmpty { "custom" }
+    val used = taken + PRESET_ALIASES
+    var id = base
+    var i = 2
+    while (id in used) {
+        id = "$base-$i"
+        i++
+    }
+    return id
+}
+
+class ProvidersVm(app: Application) : EngineVm(app) {
+    private val _ui = MutableStateFlow(ProvidersUi())
+    val ui: StateFlow<ProvidersUi> = _ui.asStateFlow()
+
+    init {
+        refresh()
+    }
+
+    fun refresh() = io { e -> load(e, null) }
+
+    private fun load(e: SoulEngine, select: String?) {
+        val list = e.providers()
+        val r = e.status().llm
+        _ui.update { u ->
+            val want = select ?: u.selected ?: r.provider
+            u.copy(providers = list, readiness = r, selected = if (list.any { it.id == want }) want else r.provider)
+        }
+    }
+
+    /** 做一件事：先显示进度，成功显示结果；失败时清掉进度，错误由 [error] 显示。 */
+    private fun act(progress: String?, block: suspend (SoulEngine) -> String?) = io { e ->
+        _ui.update { it.copy(notice = progress, working = true) }
+        try {
+            val msg = block(e)
+            _ui.update { it.copy(notice = msg) }
+        } catch (x: SoulException) {
+            _ui.update { it.copy(notice = null) }
+            throw x
+        } finally {
+            _ui.update { it.copy(working = false) }
+        }
+    }
+
+    fun choose(id: String) {
+        dismissError()
+        _ui.update { it.copy(selected = id, probed = emptyList(), probedFor = null, notice = null) }
+    }
+
+    fun saveKey(id: String, key: String) = act(null) { e ->
+        e.setApiKey(id, key)
+        load(e, id)
+        "key 已加密保存（只存 Keystore 加密后的密文）"
+    }
+
+    fun clearKey(id: String) = act(null) { e ->
+        e.clearApiKey(id)
+        load(e, id)
+        "已清除 key"
+    }
+
+    fun test(id: String) = act("正在测试连接……") { e ->
+        val c = e.testProvider(id)
+        "连接正常：${c.model} 回复「${c.replyPreview.trim()}」，用时 ${c.latencyMs} 毫秒"
+    }
+
+    fun probe(id: String) = act("正在探测模型……") { e ->
+        val p = e.providers().firstOrNull { it.id == id } ?: return@act "找不到这个供应商"
+        val r = e.probeModels(ProbeInput(protocol = p.protocol, baseUrl = p.baseUrl, apiKey = null, provider = id))
+        if (r.ok) {
+            _ui.update { it.copy(probed = r.models, probedFor = id) }
+            "探测到 ${r.models.size} 个模型，点一个就会选用"
+        } else {
+            "探测没成功：${r.error ?: "原因不明"}" + (r.hint?.let { "（$it）" } ?: "")
+        }
+    }
+
+    fun select(id: String, model: String) = act(null) { e ->
+        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = null))
+        load(e, id)
+        val name = _ui.value.providers.firstOrNull { it.id == id }?.name ?: id
+        if (r.ready) "已选用：$name / ${r.model}" else "已选用，但还不能用：${r.reason}"
+    }
+
+    /** 保存自定义供应商（只有 openai 兼容协议）；成功后关掉表单，并把它选进下面的卡片。 */
+    fun saveCustom(d: CustomDraft, key: String, onSaved: () -> Unit) = act(null) { e ->
+        val v = e.saveProvider(
+            ProviderInput(
+                id = d.id.trim(),
+                name = d.name.trim(),
+                protocol = "openai",
+                baseUrl = d.baseUrl.trim(),
+                model = d.model.trim().ifEmpty { null },
+                models = null,
+                apiKey = key.ifBlank { null },
+            ),
+        )
+        load(e, v.id)
+        _ui.update { it.copy(probed = emptyList(), probedFor = null) }
+        withContext(Dispatchers.Main) { onSaved() }
+        "已保存「${v.name}」。下一步：测试连接，或者探测模型后点一个选用"
+    }
+
+    fun removeCustom(id: String) = act(null) { e ->
+        e.removeProvider(id)
+        _ui.update { if (it.selected == id) it.copy(selected = null) else it }
+        load(e, null)
+        "已删除（它保存的 key 一起删了）"
+    }
+}
+
+private fun keyLabel(p: ProviderView): String = when (p.keyState) {
+    KeyState.MISSING -> "还没有 key"
+    KeyState.STORED -> "key 已加密保存"
+    KeyState.NEEDS_REENTRY -> "key 需要重新输入"
+    KeyState.NOT_NEEDED -> "免 key"
+}
+
+@Composable
+private fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            content()
+        }
+    }
+}
+
+/** 供应商与密钥：内置供应商用下拉选，自定义供应商（中转站 / 自建服务）用表单加；选中的那个可以存 key、测试连接、探测模型、选用。 */
+@Composable
+fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
+    val ui by vm.ui.collectAsStateWithLifecycle()
+    val err by vm.error.collectAsStateWithLifecycle()
+    var draft by remember { mutableStateOf<CustomDraft?>(null) }
+    var confirmDelete by remember { mutableStateOf<ProviderView?>(null) }
+    val builtins = ui.providers.filter { it.preset }
+    val customs = ui.providers.filter { !it.preset }
+    val current = ui.providers.firstOrNull { it.id == ui.selected }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("供应商与密钥", style = MaterialTheme.typography.titleLarge)
+        ReadinessLine(ui)
+        if (draft == null) ErrorLine(err) { vm.dismissError() }
+        ui.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("providers_notice")) }
+
+        SectionCard("内置供应商") {
+            BuiltinPicker(builtins, selected = current?.takeIf { it.preset }, onPick = vm::choose)
+            Text(
+                "Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用。中转站、自建服务请用下面的「自定义供应商」。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        SectionCard("自定义供应商（中转站 / 自建服务，openai 兼容）") {
+            if (customs.isEmpty()) {
+                Text("还没有。中转站或自建服务的 Base URL 一般形如 https://relay.example.com/v1。", style = MaterialTheme.typography.bodySmall)
+            }
+            customs.forEach { p ->
+                CustomRow(
+                    p = p,
+                    selected = p.id == ui.selected,
+                    onClick = { vm.choose(p.id) },
+                    onEdit = {
+                        vm.dismissError()
+                        draft = CustomDraft.of(p)
+                    },
+                    onDelete = { confirmDelete = p },
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    vm.dismissError()
+                    draft = CustomDraft()
+                },
+                modifier = Modifier.testTag("custom_add"),
+            ) { Text("＋ 添加自定义供应商") }
+        }
+
+        current?.let { p -> ProviderDetail(p, ui, vm) }
+    }
+
+    draft?.let { d ->
+        CustomDialog(
+            initial = d,
+            taken = ui.providers.map { it.id }.toSet(),
+            err = err,
+            working = ui.working,
+            onDismissError = { vm.dismissError() },
+            onDismiss = {
+                draft = null
+                vm.dismissError()
+            },
+            onSave = { nd, key -> vm.saveCustom(nd, key) { draft = null } },
+        )
+    }
+    confirmDelete?.let { p ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("删除「${p.name}」？") },
+            text = { Text("它保存的 key 也会一起删掉。正在使用它的话，会回到默认供应商。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.removeCustom(p.id)
+                    confirmDelete = null
+                }, modifier = Modifier.testTag("custom_delete_confirm")) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+private fun ReadinessLine(ui: ProvidersUi) {
+    val r = ui.readiness ?: return
+    val name = ui.providers.firstOrNull { it.id == r.provider }?.name ?: r.provider
+    Text(
+        if (r.ready) "正在使用：$name / ${r.model} · 可以对话" else "正在使用：$name / ${r.model} · 还不能用：${r.reason ?: "没配好"}",
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (r.ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+        modifier = Modifier.testTag("providers_readiness"),
+    )
+}
+
+@Composable
+private fun BuiltinPicker(list: List<ProviderView>, selected: ProviderView?, onPick: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().testTag("providers_builtin")) {
+            Text(
+                selected?.let { "${it.name}（${it.id}）" } ?: "选一个内置供应商",
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(" ▾")
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            list.forEach { p ->
+                val state = when {
+                    !p.protocolSupported -> "协议还没做"
+                    else -> keyLabel(p)
+                }
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(p.name + if (p.active) " · 使用中" else "")
+                            Text("${p.id} · $state", style = MaterialTheme.typography.labelSmall)
+                        }
+                    },
+                    onClick = {
+                        open = false
+                        onPick(p.id)
+                    },
+                    enabled = p.protocolSupported,
+                    modifier = Modifier.testTag("builtin_item_${p.id}"),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomRow(p: ProviderView, selected: Boolean, onClick: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).testTag("custom_item_${p.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
+            Text((if (selected) "▶ " else "") + p.name + if (p.active) " · 使用中" else "", style = MaterialTheme.typography.bodyMedium)
+            Text("${p.baseUrl} · ${keyLabel(p)}", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        TextButton(onClick = onEdit) { Text("编辑") }
+        TextButton(onClick = onDelete, modifier = Modifier.testTag("custom_delete_${p.id}")) { Text("删除") }
+    }
+}
+
+@Composable
+private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
+    // 明文 key 只在这个输入框里待到点「保存 key」为止，提交后立刻清空；用 remember，不进可保存的界面状态
+    val key = remember(p.id) { TextFieldState() }
+    var filter by rememberSaveable(p.id) { mutableStateOf("") }
+    SectionCard("当前选中：${p.name}") {
+        Text("地址：${p.baseUrl}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("provider_base_url"))
+        Text(
+            "协议：" + (if (p.protocolSupported) "openai 兼容" else "${p.protocol}（手机端还没实现）") + " · " + keyLabel(p),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (p.keyState == KeyState.NEEDS_REENTRY) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+        )
+        // 本机免 key 的预设（Ollama 之类）不用填；自定义的总能填（中转站要 key，本机自建可以不填）
+        if (p.keyState != KeyState.NOT_NEEDED || p.custom) {
+            OutlinedSecureTextField(
+                state = key,
+                label = { Text(if (p.keyState == KeyState.STORED) "API Key（已保存；重新填会覆盖）" else "API Key（只存加密后的密文）") },
+                modifier = Modifier.fillMaxWidth().testTag("provider_key"),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        vm.saveKey(p.id, key.text.toString())
+                        key.clearText()
+                    },
+                    enabled = !ui.working,
+                    modifier = Modifier.testTag("provider_save_key"),
+                ) { Text("保存 key") }
+                if (p.keyState == KeyState.STORED || p.keyState == KeyState.NEEDS_REENTRY) {
+                    OutlinedButton(onClick = { vm.clearKey(p.id) }, enabled = !ui.working) { Text("清除 key") }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { vm.test(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_test")) { Text("测试连接") }
+            OutlinedButton(onClick = { vm.probe(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_probe")) { Text("探测模型") }
+        }
+        // 模型：探测到的在前，其次是预设或表单里填的
+        val probed = if (ui.probedFor == p.id) ui.probed else emptyList()
+        val models = (probed + p.models + listOf(p.defaultModel)).filter { it.isNotBlank() }.distinct()
+        if (models.size > 8) {
+            OutlinedTextField(
+                value = filter,
+                onValueChange = { filter = it },
+                label = { Text("筛选模型") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        val shown = models.filter { filter.isBlank() || it.contains(filter.trim(), ignoreCase = true) }.take(40)
+        if (shown.isNotEmpty()) Text("点一个模型就选用：", style = MaterialTheme.typography.labelMedium)
+        shown.forEach { m ->
+            val using = ui.readiness?.let { it.provider == p.id && it.model == m } == true
+            Row(
+                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = 6.dp).testTag("provider_model_$m"),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(m + if (using) "（正在使用）" else "", style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (models.size > shown.size) Text("还有 ${models.size - shown.size} 个，输入关键字筛选", style = MaterialTheme.typography.labelSmall)
+    }
+}
+
+@Composable
+private fun CustomDialog(
+    initial: CustomDraft,
+    taken: Set<String>,
+    err: String?,
+    working: Boolean,
+    onDismissError: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (CustomDraft, String) -> Unit,
+) {
+    var d by remember { mutableStateOf(initial) }
+    // key 只在这个输入框里待到保存成功、表单关掉为止
+    val key = remember { TextFieldState() }
+    val id = if (d.editing || d.idTouched) d.id else deriveProviderId(d.name, d.baseUrl, taken)
+    val url = d.baseUrl.trim()
+    val urlOk = url.startsWith("http://") || url.startsWith("https://")
+    val idOk = ID_RULE.matches(id)
+    val canSave = d.name.isNotBlank() && urlOk && d.model.isNotBlank() && idOk && !working
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (d.editing) "编辑自定义供应商" else "添加自定义供应商") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。", style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    value = d.name,
+                    onValueChange = { d = d.copy(name = it) },
+                    label = { Text("名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("custom_name"),
+                )
+                OutlinedTextField(
+                    value = d.baseUrl,
+                    onValueChange = { d = d.copy(baseUrl = it) },
+                    label = { Text("Base URL") },
+                    placeholder = { Text("https://relay.example.com/v1") },
+                    singleLine = true,
+                    isError = url.isNotEmpty() && !urlOk,
+                    supportingText = { if (url.isNotEmpty() && !urlOk) Text("要以 http:// 或 https:// 开头") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth().testTag("custom_base_url"),
+                )
+                OutlinedTextField(
+                    value = d.model,
+                    onValueChange = { d = d.copy(model = it) },
+                    label = { Text("默认模型") },
+                    placeholder = { Text("如 deepseek-v4.1-flash") },
+                    supportingText = { Text("保存后也能探测模型再选") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("custom_model"),
+                )
+                OutlinedSecureTextField(
+                    state = key,
+                    label = { Text(if (d.editing) "API Key（留空不改）" else "API Key（本机地址可以不填）") },
+                    modifier = Modifier.fillMaxWidth().testTag("custom_key"),
+                )
+                OutlinedTextField(
+                    value = id,
+                    onValueChange = { d = d.copy(id = it.trim().lowercase(), idTouched = true) },
+                    label = { Text("标识（英文小写，自动生成）") },
+                    singleLine = true,
+                    enabled = !d.editing,
+                    isError = !idOk,
+                    supportingText = { if (!idOk) Text("小写字母或数字开头，只含小写字母、数字、_、-，最多 48 位") },
+                    modifier = Modifier.fillMaxWidth().testTag("custom_id"),
+                )
+                ErrorLine(err, onDismissError)
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(d.copy(id = id), key.text.toString()) }, enabled = canSave, modifier = Modifier.testTag("custom_save")) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}

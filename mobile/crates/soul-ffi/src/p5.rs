@@ -7,7 +7,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use soul_core::export::zeroize_free::Secret;
 use soul_core::session::SessionStore;
 use soul_core::session::store::{delete_session, move_session};
@@ -31,13 +31,9 @@ fn busy(inner: &Inner, sid: &str) -> Result<(), SoulError> {
     Ok(())
 }
 
-fn app_json(inner: &Inner) -> Value {
-    fs::read(inner.paths.config().join("app.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
-}
-
 /// 首启做完了没有：记过 `onboardingDone`，或者自我层里已经没有占位符了（比如从桌面迁过来的）。
 pub(crate) fn onboarding_done(inner: &Inner) -> bool {
-    if app_json(inner)["onboardingDone"].as_bool() == Some(true) {
+    if crate::appcfg::read(inner)["onboardingDone"].as_bool() == Some(true) {
         return true;
     }
     fs::read_to_string(inner.paths.hub().join("SELF.src.md"))
@@ -117,10 +113,11 @@ impl SoulEngine {
     }
 
     pub fn onboarding_defaults(&self) -> OnboardingAnswers {
-        OnboardingAnswers { assistant_name: "小墨".into(), user_call: "你".into() }
+        // 账本名不预填：留空就是中性的「记忆账本」
+        OnboardingAnswers { assistant_name: "小墨".into(), user_call: "你".into(), ledger_name: None }
     }
 
-    /// 首启向导做完：填自我层的占位符，记 `onboardingDone`。
+    /// 首启向导做完：填自我层的占位符，记 `onboardingDone`，有账本名就记下展示名。
     pub fn complete_onboarding(&self, answers: OnboardingAnswers) -> Result<BootstrapReport, SoulError> {
         self.inner.writable()?;
         let name = answers.assistant_name.trim();
@@ -128,6 +125,11 @@ impl SoulEngine {
         if name.is_empty() || call.is_empty() || name.chars().count() > 40 || call.chars().count() > 40 {
             return Err(SoulError::invalid("INVALID_INPUT", "answers", "名字和称呼都要填，各不超过 40 字"));
         }
+        // 先校验账本名，不合规就整个不做（不留半截状态）
+        let ledger_name = match answers.ledger_name.as_deref() {
+            Some(raw) => crate::appcfg::clean_ledger_name(raw)?,
+            None => None,
+        };
         let path = self.inner.paths.hub().join("SELF.src.md");
         if let Ok(text) = fs::read_to_string(&path) {
             let (filled, n) = soul_core::placeholder::fill(&text, &[("{助手名称}", name), ("{用户称呼}", call)]);
@@ -135,16 +137,18 @@ impl SoulEngine {
                 soul_core::fsx::atomic_write(&path, filled.as_bytes()).map_err(io_err)?;
             }
         }
-        let mut app = app_json(&self.inner);
-        app["onboardingDone"] = json!(true);
-        app["onboardingAt"] = json!(soul_core::clock::now_local_iso());
-        let p = self.inner.paths.config().join("app.json");
-        fs::create_dir_all(self.inner.paths.config()).map_err(io_err)?;
-        soul_core::fsx::atomic_write(&p, serde_json::to_string_pretty(&app).map_err(io_err)?.as_bytes()).map_err(io_err)?;
-        // SELF.md 跟着重装配（超预算时只记日志，体检会报）
+        crate::appcfg::update(&self.inner, |app| {
+            app["onboardingDone"] = json!(true);
+            app["onboardingAt"] = json!(soul_core::clock::now_local_iso());
+            if ledger_name.is_some() {
+                crate::appcfg::put_ledger_name(app, ledger_name.as_deref());
+            }
+        })?;
+        // SELF.md 跟着重装配（超预算时只记日志，体检会报）；下一个回合就用新的自我层，不用重启
         if let Err(e) = soul_core::echo::self_asm::assemble(&self.inner.paths) {
             log::warn!("首启后装配 SELF 失败：{e}");
         }
+        self.inner.refresh_persona();
         Ok(self.bootstrap_report())
     }
 }

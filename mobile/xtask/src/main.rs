@@ -508,6 +508,10 @@ const NAMED: &[Named] = &[
     n("P5 必过", "会话归档 / 恢复 / 删除（Busy 保护）与图片原图经 FFI", FFI, "archive_restore_delete_with_busy_and_images", 5),
     n("P5 必过", "图片：张数、单张与合计大小、文件头", CORE, "session::images::tests::limits_and_magic_checked", 5),
     n("P5 必过", "首启：只填注释外的占位符，填完判定处不再报", CORE, "placeholder::tests::fill_replaces_outside_comments_only_and_matches_finder", 5),
+    // 2026-12-06 晚补：账本展示名、会话索引的读写竞争
+    n("P5 补充", "账本展示名只是叫法（门牌、目录、体检 id 不变；首启和设置可改；下一个回合就生效）", FFI, "ledger_display_name_is_presentation_only", 5),
+    n("P5 补充", "读方等写方写完帧和索引行再判断（确定性复现旧的重复索引行）", CORE, "session::store::tests::reader_waits_for_writer_between_frame_and_index_line", 5),
+    n("P5 补充", "重复或缺失的索引行会自愈", CORE, "session::store::tests::duplicate_or_missing_index_lines_self_heal", 5),
     // 带门牌的压缩（echo-compactor）没做：依赖它的两项推迟（见 DESIGN.md §0.3「P4 实测后的修正」）
     n("推迟", "doctor::doorsign_good_bad_degraded（依赖压缩检查点）", CORE, LATER, 6),
 ];

@@ -495,10 +495,9 @@ impl Ledger {
         let fact = base(
             2,
             "fact",
-            format!(
-                "《墨》账本（分段 JSONL）初始化完成，ECHO 与《墨》双轨记忆体系已就绪（AgentSoul {}）",
-                non_empty(&info.app_version, "unknown")
-            ),
+            // 不写账本的名字：首装时用户还没起名，名字以后也能改，而账本只追加、写下就不能改。
+            // 底层文件名（ledger/02-墨）和门牌（墨:<行号>）是协议，照旧。
+            format!("账本（分段 JSONL）初始化完成，ECHO 与账本双轨记忆体系已就绪（AgentSoul {}）", non_empty(&info.app_version, "unknown")),
             Some("墨:1".into()),
         );
         self.check_triggers(&container)?;

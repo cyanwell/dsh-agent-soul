@@ -54,7 +54,7 @@ pub fn report(p: &Probe) -> Report {
         f("memory-graph", "ECHO 记忆图谱（联想检索）", "graph", false, || "P7：手机端还没做".into()),
         f("semantic-search", "本地语义向量检索", "local-model", false, || "P7：手机端还没做".into()),
         f("huanqi", "换气系统（由 LoopGuard 实现：步数上限与死循环熔断）", "none", true, String::new),
-        f("persona", "人格层与自我层（SELF.md / 书房 / 账本《墨》）", "none", true, String::new),
+        f("persona", "人格层与自我层（SELF.md / 书房 / 账本）", "none", true, String::new),
         f("local-chat", "本地对话与代理回合", "llm", p.llm_ready, no_llm),
         f("mobile-chat", "手机通道（局域网配对）", "host", false, || "需要桌面宿主：这就是手机本身".into()),
         f("aurabot-native", "Aurabot Native（QQ 社交闭环）", "host", false, || "需要桌面宿主".into()),

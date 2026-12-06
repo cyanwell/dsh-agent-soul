@@ -68,6 +68,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
     var confirmDelete by remember { mutableStateOf<String?>(null) }
     var showArchived by rememberSaveable { mutableStateOf(false) }
     var lightbox by remember { mutableStateOf<Pair<FrameView, Int>?>(null) }
+    // 每次回到对话页都刷新一次：在供应商页选了模型、在别处改了东西，横幅和会话列表要跟上
+    LaunchedEffect(Unit) { vm.refresh() }
 
     Column(modifier.fillMaxSize().imePadding()) {
         // 会话条
