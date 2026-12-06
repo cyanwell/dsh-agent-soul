@@ -1,0 +1,150 @@
+//! P5 的接口（DESIGN.md §5.3「首启」「会话」「导出」）。
+//!
+//! - 归档 / 恢复 / 删除：回合进行中（含 S8 自主）返回 `Busy{TURN_ACTIVE}`；删除要求把会话 id 再确认一遍。
+//! - 首启：把 `hub/SELF.src.md` 里的 `{助手名称}`、`{用户称呼}` 换成答案，记 `config/app.json` 的 `onboardingDone`。
+//! - 导出：白名单打包 + 全文扫密钥（常见格式 + 每个已配置 key 的原文，解出来只在内存里比，比完清零）；命中就中止。
+
+use std::fs;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use soul_core::export::zeroize_free::Secret;
+use soul_core::session::SessionStore;
+use soul_core::session::store::{delete_session, move_session};
+
+use crate::engine::{Inner, SoulEngine};
+use crate::error::SoulError;
+use crate::types::*;
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn io_err(e: impl std::fmt::Display) -> SoulError {
+    SoulError::Io { detail: e.to_string() }
+}
+
+fn busy(inner: &Inner, sid: &str) -> Result<(), SoulError> {
+    if lock(&inner.turns).values().any(|t| t.session_id == sid) || lock(&inner.s8_busy).contains_key(sid) {
+        return Err(SoulError::busy("TURN_ACTIVE", "这个会话有回合在跑，等它结束再操作"));
+    }
+    Ok(())
+}
+
+fn app_json(inner: &Inner) -> Value {
+    fs::read(inner.paths.config().join("app.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
+}
+
+/// 首启做完了没有：记过 `onboardingDone`，或者自我层里已经没有占位符了（比如从桌面迁过来的）。
+pub(crate) fn onboarding_done(inner: &Inner) -> bool {
+    if app_json(inner)["onboardingDone"].as_bool() == Some(true) {
+        return true;
+    }
+    fs::read_to_string(inner.paths.hub().join("SELF.src.md"))
+        .map(|s| soul_core::placeholder::find_placeholders(&s).is_empty())
+        .unwrap_or(false)
+}
+
+/// 会话在活动区还是归档区。
+pub(crate) fn store_for<'a>(inner: &'a Inner, sid: &str) -> Option<(&'a SessionStore, bool)> {
+    if inner.sessions.exists(sid) {
+        Some((&inner.sessions, false))
+    } else if inner.archive.exists(sid) {
+        Some((&inner.archive, true))
+    } else {
+        None
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SoulEngine {
+    /// 导出到缓存目录（App 经 SAF 复制到用户选的位置后删掉）。命中密钥就中止，`blocked` 列出位置。
+    pub async fn export_bundle(&self) -> Result<ExportReport, SoulError> {
+        let inner: Arc<Inner> = self.inner.clone();
+        let task = self.inner.rt().spawn_blocking(move || {
+            let keys = inner.llm.vault.reveal_all(); // Zeroizing：出了这个作用域就清零
+            let secrets: Vec<Secret<'_>> = keys.iter().map(|k| Secret(k.as_str())).collect();
+            soul_core::export::export(&inner.paths, &secrets, chrono::Local::now())
+        });
+        let r = task.await.map_err(|e| SoulError::internal(format!("导出任务异常结束：{e}")))?.map_err(io_err)?;
+        Ok(ExportReport {
+            path: r.path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            files: r.files,
+            bytes: r.bytes,
+            excluded: r.excluded,
+            blocked: r.blocked.into_iter().map(|b| SecretFinding { location: b.location, kind: b.kind }).collect(),
+        })
+    }
+}
+
+#[uniffi::export]
+impl SoulEngine {
+    pub fn archive_session(&self, session_id: String) -> Result<(), SoulError> {
+        self.inner.writable()?;
+        busy(&self.inner, &session_id)?;
+        move_session(&self.inner.sessions, &self.inner.archive, &session_id).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => SoulError::NotFound { what: format!("会话 {session_id}") },
+            _ => io_err(e),
+        })?;
+        lock(&self.inner.pending_cache).take();
+        Ok(())
+    }
+
+    pub fn restore_session(&self, session_id: String) -> Result<(), SoulError> {
+        self.inner.writable()?;
+        move_session(&self.inner.archive, &self.inner.sessions, &session_id).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => SoulError::NotFound { what: format!("归档里的会话 {session_id}") },
+            _ => io_err(e),
+        })?;
+        lock(&self.inner.pending_cache).take();
+        Ok(())
+    }
+
+    /// 删除（活动区或归档区都行）。必须把会话 id 再确认一遍；回合进行中返回 Busy。
+    pub fn delete_session(&self, session_id: String, confirm: DeleteConfirm) -> Result<(), SoulError> {
+        self.inner.writable()?;
+        if confirm.session_id.trim() != session_id {
+            return Err(SoulError::invalid("CONFIRM_MISMATCH", "confirm", "确认的会话 id 对不上，没有删除"));
+        }
+        busy(&self.inner, &session_id)?;
+        let Some((store, _)) = store_for(&self.inner, &session_id) else {
+            return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
+        };
+        delete_session(store, &session_id).map_err(io_err)?;
+        lock(&self.inner.samples).remove(&session_id);
+        lock(&self.inner.pending_cache).take();
+        Ok(())
+    }
+
+    pub fn onboarding_defaults(&self) -> OnboardingAnswers {
+        OnboardingAnswers { assistant_name: "小墨".into(), user_call: "你".into() }
+    }
+
+    /// 首启向导做完：填自我层的占位符，记 `onboardingDone`。
+    pub fn complete_onboarding(&self, answers: OnboardingAnswers) -> Result<BootstrapReport, SoulError> {
+        self.inner.writable()?;
+        let name = answers.assistant_name.trim();
+        let call = answers.user_call.trim();
+        if name.is_empty() || call.is_empty() || name.chars().count() > 40 || call.chars().count() > 40 {
+            return Err(SoulError::invalid("INVALID_INPUT", "answers", "名字和称呼都要填，各不超过 40 字"));
+        }
+        let path = self.inner.paths.hub().join("SELF.src.md");
+        if let Ok(text) = fs::read_to_string(&path) {
+            let (filled, n) = soul_core::placeholder::fill(&text, &[("{助手名称}", name), ("{用户称呼}", call)]);
+            if n > 0 {
+                soul_core::fsx::atomic_write(&path, filled.as_bytes()).map_err(io_err)?;
+            }
+        }
+        let mut app = app_json(&self.inner);
+        app["onboardingDone"] = json!(true);
+        app["onboardingAt"] = json!(soul_core::clock::now_local_iso());
+        let p = self.inner.paths.config().join("app.json");
+        fs::create_dir_all(self.inner.paths.config()).map_err(io_err)?;
+        soul_core::fsx::atomic_write(&p, serde_json::to_string_pretty(&app).map_err(io_err)?.as_bytes()).map_err(io_err)?;
+        // SELF.md 跟着重装配（超预算时只记日志，体检会报）
+        if let Err(e) = soul_core::echo::self_asm::assemble(&self.inner.paths) {
+            log::warn!("首启后装配 SELF 失败：{e}");
+        }
+        Ok(self.bootstrap_report())
+    }
+}

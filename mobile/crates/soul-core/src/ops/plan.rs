@@ -207,10 +207,17 @@ mod tests {
         next_step(&PlanInput { paths, ledger, skeleton, components })
     }
 
-    fn with(extra: &[&'static str]) -> Vec<Component> {
-        let mut c = components();
-        c.extend(extra.iter().map(|&s| Component::new(s, "test::stub", "test")));
-        c
+    fn without(slot: &str) -> Vec<Component> {
+        components().into_iter().filter(|c| c.slot != slot).collect()
+    }
+
+    /// 首启向导做的事：填掉自我层的占位符，再重新装配 SELF（同 soul-ffi 的 complete_onboarding）。
+    fn onboard(paths: &Paths) {
+        let p = paths.hub().join("SELF.src.md");
+        let (filled, n) = crate::placeholder::fill(&fs::read_to_string(&p).unwrap(), &[("{助手名称}", "小墨"), ("{用户称呼}", "你")]);
+        assert!(n >= 2, "{n}");
+        crate::fsx::atomic_write(&p, filled.as_bytes()).unwrap();
+        crate::echo::self_asm::assemble(paths).unwrap();
     }
 
     /// SANDBOX 判据「工具不许编造」：改动清单或组件表（探测结果）后，输出跟着变。
@@ -219,12 +226,12 @@ mod tests {
         let (_d, paths, mut ledger) = fresh();
         let real = components();
 
-        // 1. 首装完：这个构建里没有首启向导和索引，这两步跳过，下一件是写第一条账
+        // 1. 首装完：这一版有首启向导（P5 起），下一件是填自我层，并点名两个没填的占位符
         let n = next(&paths, &ledger, &BUILTIN, &real);
-        assert_eq!(n.id, Some("ledger"), "{n:?}");
-        assert_eq!(n.step, 4);
-        let skipped: Vec<_> = n.skipped.iter().map(|s| s.id).collect();
-        assert_eq!(skipped, ["self-src"], "第 4 步之前只跳过了自我层");
+        assert_eq!(n.id, Some("self-src"), "{n:?}");
+        assert_eq!(n.step, 3);
+        assert_eq!(n.detail, ["还差 {助手名称}", "还差 {用户称呼}"]);
+        assert!(n.skipped.is_empty(), "{n:?}");
 
         // 2. 清单里多一个目录、多一份模板：下一件立刻变成搭骨架，并点名缺的是什么
         let dirs: Vec<&str> = DIRS.iter().copied().chain(["soul/99-新增目录"]).collect();
@@ -235,31 +242,32 @@ mod tests {
         assert_eq!(n.id, Some("dirs"));
         assert_eq!(n.detail, ["缺 soul/99-新增目录/", "缺 soul/99-新增.md"]);
 
-        // 3. 组件表里出现首启向导：自我层这一步不再跳过，点名两个没填的占位符
-        let n = next(&paths, &ledger, &BUILTIN, &with(&[slot::ONBOARDING]));
-        assert_eq!(n.id, Some("self-src"));
-        assert_eq!(n.detail, ["还差 {助手名称}", "还差 {用户称呼}"]);
+        // 3. 组件表里拿掉首启向导：自我层这一步跳过而不是卡住，下一件是写第一条账
+        let n = next(&paths, &ledger, &BUILTIN, &without(slot::ONBOARDING));
+        assert_eq!(n.id, Some("ledger"), "{n:?}");
+        assert_eq!(n.step, 4);
+        let skipped: Vec<_> = n.skipped.iter().map(|s| s.id).collect();
+        assert_eq!(skipped, ["self-src"], "第 4 步之前只跳过了自我层");
 
-        // 4. 写下自己的第一条账：账本这一步过了；这一版有索引组件（P4 起），下一件是建索引
+        // 4. 做完首启向导、写下自己的第一条账：这两步都过了；这一版有索引组件（P4 起），下一件是建索引
+        onboard(&paths);
         ledger
             .append(AppendRequest { entry_type: "fact".into(), text: "第一条".into(), session_id: Some(USER.into()), ..Default::default() })
             .unwrap();
         let n = next(&paths, &ledger, &BUILTIN, &real);
         assert_eq!(n.id, Some("index"), "{n:?}");
-        let skipped: Vec<_> = n.skipped.iter().map(|s| s.id).collect();
-        assert_eq!(skipped, ["self-src"]);
+        assert!(n.skipped.is_empty(), "{n:?}");
 
         // 5. 建好索引：体检通过，全部做完；组件表里拿掉索引、索引也不在：这一步跳过而不是卡住
         crate::echo::ngram::update(&paths, &crate::session::SessionStore::new(paths.clone())).unwrap();
         let n = next(&paths, &ledger, &BUILTIN, &real);
         assert!(n.done, "{n:?}");
         fs::remove_file(paths.hub().join("index").join("meta.json")).unwrap();
-        let without: Vec<Component> = real.iter().filter(|c| c.slot != slot::ECHO_INDEX).cloned().collect();
-        let n = next(&paths, &ledger, &BUILTIN, &without);
+        let n = next(&paths, &ledger, &BUILTIN, &without(slot::ECHO_INDEX));
         assert!(n.done, "{n:?}");
         let skipped: Vec<_> = n.skipped.iter().map(|s| s.id).collect();
-        assert_eq!(skipped, ["self-src", "index"]);
-        let n = next(&paths, &ledger, &BUILTIN, &with(&[slot::ECHO_INDEX]));
+        assert_eq!(skipped, ["index"]);
+        let n = next(&paths, &ledger, &BUILTIN, &real);
         assert_eq!(n.id, Some("index"), "组件表里有索引、磁盘上没有：下一件是建索引");
 
         // 6. 磁盘上删掉一个骨架目录：下一件回到搭骨架
@@ -271,6 +279,7 @@ mod tests {
     #[test]
     fn doctor_errors_block_the_last_step() {
         let (_d, paths, mut ledger) = fresh();
+        onboard(&paths);
         ledger
             .append(AppendRequest { entry_type: "fact".into(), text: "x".into(), session_id: Some(USER.into()), ..Default::default() })
             .unwrap();
@@ -280,9 +289,7 @@ mod tests {
         let n = next(&paths, &ledger, &BUILTIN, &components());
         assert_eq!(n.id, Some("config"));
         // 去掉首装组件，模拟只剩体检能判断：体检把 install 的 error 报出来
-        let only_doctor: Vec<Component> =
-            components().into_iter().filter(|c| c.slot != slot::INSTALL_MARKER).collect();
-        let n = next(&paths, &ledger, &BUILTIN, &only_doctor);
+        let n = next(&paths, &ledger, &BUILTIN, &without(slot::INSTALL_MARKER));
         assert_eq!(n.id, Some("doctor"));
         assert!(n.detail.iter().any(|d| d.starts_with("安装标记")), "{:?}", n.detail);
     }

@@ -63,6 +63,8 @@ pub(crate) struct Inner {
     pub(crate) llm: Arc<Llm>,
     // —— P3 ——
     pub(crate) sessions: Arc<SessionStore>,
+    /// 归档区（P5）。
+    pub(crate) archive: Arc<SessionStore>,
     pub(crate) tickets: Arc<Mutex<TicketGate>>,
     pub(crate) agent: Arc<AgentLoop>,
     /// 正在跑的回合：回合 id → 核心。回合结束时先移出，再推 on_finished。
@@ -340,6 +342,7 @@ impl SoulEngine {
             LoopConfig::default(),
         ));
 
+        let archive = Arc::new(SessionStore::archive(paths.clone()));
         let inner = Inner {
             config,
             paths,
@@ -353,6 +356,7 @@ impl SoulEngine {
             bootstrap,
             turn_counter: AtomicU64::new(0),
             llm,
+            archive,
             sessions,
             tickets,
             agent,
@@ -412,7 +416,7 @@ impl SoulEngine {
             read_only,
             ledger_rows: ledger.len(),
             current_lead: ledger.current_lead().map(entry_view),
-            onboarding_done: false,
+            onboarding_done: crate::p5::onboarding_done(&self.inner),
             llm: self.inner.llm.readiness(),
             active_turns,
             pending_resolutions,

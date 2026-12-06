@@ -138,6 +138,12 @@ impl Vault {
     fn state(&self, slot: &str) -> Option<SlotState> {
         lock(&self.states).get(slot).cloned()
     }
+
+    /// 解出全部能解开的密钥明文（导出时在内存里比对用，比完由调用方立即丢掉，`Zeroizing` 负责清零）。
+    pub fn reveal_all(&self) -> Vec<Zeroizing<String>> {
+        let slots: Vec<String> = self.load().map(|f| f.slots.into_keys().collect()).unwrap_or_default();
+        slots.iter().filter_map(|s| self.reveal_slot(s).ok().flatten()).filter(|k| !k.is_empty()).collect()
+    }
 }
 
 impl KeySource for Vault {

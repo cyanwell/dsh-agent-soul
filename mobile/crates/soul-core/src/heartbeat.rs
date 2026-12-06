@@ -394,17 +394,21 @@ pub async fn run_s8(
         runtime_context: None,
         cancel_is_abandon: false,
     };
-    let timer = deadline.map(|dl| {
-        let c = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(dl).await;
-            c.cancel();
-        })
-    });
-    let r = agent.run(input, &NullIo, &cancel).await;
-    if let Some(t) = timer {
-        t.abort();
-    }
+    // 截止时间到了只发取消，回合在步边界上从容停下。不起任务：soul-core 不带运行时（只用同步原语和计时器）
+    let run = agent.run(input, &NullIo, &cancel);
+    let r = match deadline {
+        None => run.await,
+        Some(dl) => {
+            tokio::pin!(run);
+            tokio::select! {
+                r = &mut run => r,
+                () = tokio::time::sleep(dl) => {
+                    cancel.cancel();
+                    run.await
+                }
+            }
+        }
+    };
     let (outcome, delivered, why) = match &r.outcome {
         TurnOutcome::Completed | TurnOutcome::StepLimit | TurnOutcome::LoopFused { .. } => ("delivered", true, "目标会话收到并处理了这次 followup".to_string()),
         TurnOutcome::Cancelled => ("interrupted", false, "到截止时间，从容停下，记为中断的回合".to_string()),

@@ -6,7 +6,10 @@ import androidx.lifecycle.viewModelScope
 import dev.agentsoul.mobile.AgentSoulApp
 import dev.agentsoul.mobile.core.ApprovalDecision
 import dev.agentsoul.mobile.core.AskAnswer
+import dev.agentsoul.mobile.core.DeleteConfirm
+import dev.agentsoul.mobile.core.FrameImage
 import dev.agentsoul.mobile.core.FrameView
+import dev.agentsoul.mobile.core.ImageInput
 import dev.agentsoul.mobile.core.InterruptAction
 import dev.agentsoul.mobile.core.InterruptedTurn
 import dev.agentsoul.mobile.core.LlmReadiness
@@ -26,10 +29,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/** 对话页的状态（P3 的最小版；完整界面在 P5）。 */
+/** 选好、还没发出去的一张图。 */
+data class PendingImage(val mediaType: String, val bytes: ByteArray, val name: String)
+
+/** 对话页的状态。 */
 data class ChatUi(
     val sessions: List<SessionSummary> = emptyList(),
+    val archived: List<SessionSummary> = emptyList(),
     val current: String? = null,
+    val images: List<PendingImage> = emptyList(),
     val frames: List<FrameView> = emptyList(),
     val hasMore: Boolean = false,
     /** 当前会话待处理的「续跑 / 放弃」。 */
@@ -85,6 +93,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 切到某个会话：刷新帧、待处理项；它有回合在跑就挂上 observer（引擎会补发当前状态和挂起的弹窗）。 */
     private fun open(engine: SoulEngine, sid: String) {
         val sessions = engine.listSessions(SessionFilter(archived = false))
+        _ui.update { it.copy(archived = engine.listSessions(SessionFilter(archived = true))) }
         val page = engine.frames(sid, null, 100u)
         val pending = engine.pendingResolutions().firstOrNull { it.sessionId == sid }
         _ui.update {
@@ -140,7 +149,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 发消息；回合进行中再发就是插话纠偏。 */
     fun send(text: String) {
         val t = text.trim()
-        if (t.isEmpty()) return
+        if (t.isEmpty() && _ui.value.images.isEmpty()) return
         val running = _turn.value?.let { it.finished == null } == true
         io { engine ->
             val sid = _ui.value.current ?: return@io
@@ -150,8 +159,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 return@io
             }
             val s = TurnSession()
-            val h = engine.startTurn(sid, UserInput(t, emptyList()), s)
-            _ui.update { it.copy(pending = null, error = null) }
+            val imgs = _ui.value.images.map { ImageInput(it.mediaType, it.bytes) }
+            val h = engine.startTurn(sid, UserInput(t, imgs), s)
+            _ui.update { it.copy(pending = null, error = null, images = emptyList()) }
             follow(s, h)
             // 用户消息已经落盘：先刷出来
             val page = engine.frames(sid, null, 100u)
@@ -194,6 +204,47 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissError() = _ui.update { it.copy(error = null) }
+
+    /** PickVisualMedia 选回来的图：读出字节交给 Rust 校验（最多 6 张、单张 4MB、合计 12MB、看文件头）。 */
+    fun attach(uris: List<android.net.Uri>) = io { _ ->
+        val cr = getApplication<android.app.Application>().contentResolver
+        val picked = uris.take(6).mapNotNull { uri ->
+            val type = cr.getType(uri) ?: "image/jpeg"
+            val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@mapNotNull null
+            PendingImage(type, bytes, uri.lastPathSegment ?: "图片")
+        }
+        _ui.update { it.copy(images = (it.images + picked).take(6)) }
+    }
+
+    fun clearImages() = _ui.update { it.copy(images = emptyList()) }
+
+    fun archive(sid: String) = io { engine ->
+        engine.archiveSession(sid)
+        val next = engine.listSessions(SessionFilter(archived = false)).firstOrNull()?.sessionId ?: engine.createSession(null).sessionId
+        open(engine, next)
+    }
+
+    fun restore(sid: String) = io { engine ->
+        engine.restoreSession(sid)
+        open(engine, sid)
+    }
+
+    /** 删除：界面上已经确认过（输入了会话名），这里把会话 id 原样再给一遍。 */
+    fun delete(sid: String) = io { engine ->
+        engine.deleteSession(sid, DeleteConfirm(sid))
+        val next = engine.listSessions(SessionFilter(archived = false)).firstOrNull()?.sessionId ?: engine.createSession(null).sessionId
+        open(engine, next)
+    }
+
+    /** 灯箱：按需取原图（翻页时不碰图片）。 */
+    suspend fun image(sid: String, seq: ULong, index: UInt): FrameImage? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try {
+                holder.engine().frameImage(sid, seq, index)
+            } catch (e: SoulException) {
+                null
+            }
+        }
 
     override fun onCleared() {
         // 回合不随页面取消（ForegroundService 负责保活）；只放掉句柄
