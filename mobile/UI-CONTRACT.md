@@ -1,0 +1,214 @@
+# 手机端 UI 对接契约（基线 `mobile-core-v1`）
+
+重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
+
+- 接口版本：soul-ffi `FFI_API_VERSION = 7`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 绑定包名：`dev.agentsoul.mobile.core`。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 58 个、`TurnHandle` 8 个。
+
+## 0. 通用约定
+
+- **线程**
+  - 同步方法会读写磁盘，一律在 `Dispatchers.IO` 上调。debug 构建开着 StrictMode，在主线程调会被记下。
+  - `suspend` 方法在引擎自己的运行时上跑。`probeModels`、`testProvider` 的调用方协程被取消时，Rust 那边的请求也跟着停。
+- **错误**
+  - 只有下表里标「抛」的方法会抛 `SoulException`。没标的从不抛，失败写在返回值里。
+  - Rust 侧的 panic 会变成 UniFFI 的 `InternalException`，引擎照常可用。
+- **对象**
+  - `TurnHandle` 带原生句柄，用完要 `close()`。
+  - `SoulEngine` 一个进程只开一次，由 `EngineHolder` 持有，界面不要开，也不要关。
+- **打开**
+  - `SoulEngine.open(EngineConfig, SecretCipher, EngineEvents)`：同步，会抛。
+  - 同一个数据根第二次打开返回 `Busy`。
+
+### `SoulException`（13 种）
+
+| 变体 | 字段 | 典型场景 |
+|---|---|---|
+| `ReadOnly` | code, detail | 整体只读或账本只读时写入 |
+| `Busy` | code, detail | `TURN_ACTIVE`：会话里已有回合或 S8 在跑 |
+| `Gate` | code, detail | 账本闸门，如 `MO_NO_LEAD`、`MO_NOT_CURRENT_LEAD`、`PROMISE_HUMAN_REQUIRED` |
+| `NotConfigured` | code, detail | `PROVIDER_UNCONFIGURED`：没有 key，或者协议还没实现 |
+| `Invalid` | code, field, detail | 参数不合规，如 `INVALID_INPUT`、`PROTOCOL_NOT_IMPLEMENTED`、`DEBUG_TOOLS_DISABLED`；图片超限、账本名超长也报这个 |
+| `NotFound` | what | 会话、回合或供应商不存在 |
+| `Io` | detail | 磁盘读写失败 |
+| `Network` | phase（`BeforeSend` / `AfterSend`）, detail | 发出前失败可以重试；发出后失败 = 结果不明 |
+| `Http` | status, detail | 服务商返回非 2xx |
+| `Tls` | detail | 证书校验失败 |
+| `Cipher` | detail | Keystore 解不开，要重新输入 key |
+| `Cancelled` | — | 调用被取消 |
+| `Internal` | detail | 引擎内部错误 |
+
+## 1. UniFFI 调用表
+
+### 1.1 引擎与平台
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `info(): EngineInfo` | 同步 | | 版本、接口版本、实际在用的组件（验身份） |
+| `status(): EngineStatus` | 同步 | | 包含：只读状态、账本行数、当前主导、`onboardingDone`、`ledgerName`、`llm: LlmReadiness`、回合数、待处理中断数、收件箱未读数 |
+| `readOnlyState(): ReadOnlyState?` | 同步 | | 整体只读（`Whole`）优先，其次账本只读（`LedgerOnly`） |
+| `bootstrapReport(): BootstrapReport` | 同步 | | 首装报告 |
+| `capabilities(): CapabilityReport` | 同步 | | 能力清单，全部由探测推出，不可用时带原因 |
+| `setAppVisible(visible)` | 同步 | | 前后台切换，由 `AgentSoulApp` 调 |
+| `noteUserActivity(sessionId)` | 同步 | | 用户在场信号（发消息时引擎自己会记） |
+| `reportPlatform(PlatformStatus)` | 同步 | | 通知权限、前台服务、周期任务是否排上，由 `WorkScheduler` 调 |
+
+### 1.2 首启与账本展示名
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `onboardingDefaults(): OnboardingAnswers` | 同步 | | 默认的名字和称呼；账本名不预填 |
+| `completeOnboarding(OnboardingAnswers): BootstrapReport` | 同步 | 抛 | 填自我层占位符、记首启完成，可以顺带给账本名 |
+| `ledgerName(): String` | 同步 | | 账本展示名，默认「记忆账本」 |
+| `setLedgerName(name): String` | 同步 | 抛 | 空串回到默认；最多 20 字、不能有换行。只改叫法，底层文件、门牌、体检项 id 都不变 |
+
+### 1.3 供应商与密钥
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `providers(): List<ProviderView>` | 同步 | | 预设在前，自定义按创建时间排在后面；绝不含 key 原文 |
+| `saveProvider(ProviderInput): ProviderView` | 同步 | 抛 | 保存自定义供应商（目前只支持 openai 兼容协议）。`apiKey` 为空表示不改 key |
+| `removeProvider(id)` | 同步 | 抛 | 只能删自定义的，连同它的 key |
+| `setApiKey(provider, apiKey)` / `clearApiKey(provider)` | 同步 | 抛 | key 明文只经过这一次调用，进 Keystore 加密后就丢掉 |
+| `selectModel(ModelSelection): LlmReadiness` | 同步 | 抛 | 供应商没配好就报 `NotConfigured`，不做空切换 |
+| `probeModels(ProbeInput): ProbeResult` | suspend | 抛 | 连不上、鉴权没过写在结果里（`ok = false`）；只有参数错才抛 |
+| `testProvider(provider): ProviderCheck` | suspend | 抛 | 发一条很短的消息，不重试 |
+
+### 1.4 会话
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `listSessions(SessionFilter): List<SessionSummary>` | 同步 | | 按 `archived` 区分活动区和归档区 |
+| `createSession(title?): SessionSummary` | 同步 | 抛 | |
+| `frames(sessionId, beforeSeq?, limit): FramePage` | 同步 | 抛 | 翻页只读索引，不解码图片 |
+| `frameImage(sessionId, seq, index): FrameImage` | 同步 | 抛 | 按需取一张原图 |
+| `contextStats(sessionId): ContextStats` | 同步 | | 上下文统计，含前缀复用率 |
+| `archiveSession(sessionId)` / `restoreSession(sessionId)` | 同步 | 抛 | 回合或 S8 在跑时报 `Busy` |
+| `deleteSession(sessionId, DeleteConfirm)` | 同步 | 抛 | `DeleteConfirm.sessionId` 要和 `sessionId` 一致 |
+
+### 1.5 回合
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `startTurn(sessionId, UserInput, TurnObserver): TurnHandle` | 同步 | 抛 | 每个会话同时只能有一个回合（否则 `Busy`）。图片最多 6 张，单张 4MB，合计 12MB |
+| `activeTurns(): List<TurnBrief>` | 同步 | | |
+| `turnHandle(turnId): TurnHandle?` | 同步 | | 界面重建后拿回句柄 |
+| `attachObserver(turnId, TurnObserver)` | 同步 | 抛 | 先补发当前状态和挂起的 ask、审批；回合已结束时报 `NotFound` |
+| `cancelTurn(turnId)` | 同步 | 抛 | 通知上的「停止」用（那时界面可能已经不在） |
+| `pendingResolutions(): List<InterruptedTurn>` | 同步 | | 待处理的中断（`kind`：`Interrupted` / `Unconfirmed`） |
+| `resolveInterrupted(sessionId, InterruptAction): TurnHandle?` | 同步 | 抛 | `Resume` 返回续跑的句柄，`Abandon` 返回 null |
+
+`TurnHandle` 的方法：
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `steer(text)` | 同步 | 抛 | 回合中插话纠偏 |
+| `answer(askId, AskAnswer)` | 同步 | 抛 | `Choice` / `Text` / `Dismissed` |
+| `approve(requestId, ApprovalDecision)` | 同步 | 抛 | `Approve` 时由引擎签一次性票据；也可以 `Deny` |
+| `cancel()` | 同步 | | 幂等 |
+| `isFinished()` / `state()` / `sessionId()` / `turnId()` | 同步 | | |
+
+枚举值：
+- `TurnState`：`Queued` / `Requesting` / `Streaming` / `RunningTool` / `WaitingUser` / `WaitingApproval` / `Finishing`
+- `TurnOutcome`：`Completed` / `Cancelled` / `Failed` / `Interrupted` / `Unconfirmed` / `StepLimit` / `LoopFused`
+- `TurnOrigin`：`User` / `Resume` / `Autonomy`
+
+### 1.6 账本
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `ledgerPage(LedgerQuery): LedgerPage` | 同步 | 抛 | 按 `afterRow` 往后翻，给出全文 |
+| `ledgerAppend(LedgerDraft): LedgerEntryView` | 同步 | 抛 | 从界面写的算本人操作，promise 的人签由引擎置位。引用写门牌，如 `墨:12` |
+
+### 1.7 收件箱、续接、体检、心跳、自主、导出
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `inbox(InboxFilter): List<InboxItem>` | 同步 | | |
+| `inboxAck(itemId)` / `inboxReply(itemId?, text)` | 同步 | 抛 | |
+| `continuityStatus(): ContinuityStatus` | 同步 | | |
+| `continuityArm(ContinuityArm): ContinuityStatus` / `continuityDisarm()` | 同步 | 抛 | 装填只注入一次 |
+| `runDoctor(DoctorMode): DoctorReport` | suspend | | 结果同时经 `onDoctorReport` 推送。`Pending` 表示跳过，不等于通过 |
+| `diagnose(checkIds): List<Diagnosis>` | 同步 | | 传空列表 = 诊断全部不正常的项 |
+| `heartbeat(HeartbeatTrigger, deadlineMs?): HeartbeatOutcome` | suspend | | 界面只用 `Manual`，其余触发由 App 和 WorkManager 发 |
+| `heartbeatPolicy(): HeartbeatPolicy` | 同步 | | 给 `WorkScheduler` 排期用 |
+| `autonomySettings(): AutonomySettings` | 同步 | | 默认关闭 |
+| `setAutonomy(AutonomySettings)` | 同步 | 抛 | 改完要调 `WorkScheduler.schedule` |
+| `exportBundle(): ExportReport` | suspend | 抛 | 扫到密钥时 `blocked` 非空、`path` 为空；否则由界面经 SAF 复制出去，再删掉缓存里那份 |
+
+### 1.8 调试接口
+
+`debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。
+
+只有 `EngineConfig.debugTools = true`（debug 构建）时可用；否则报 `Invalid(DEBUG_TOOLS_DISABLED)`。正式界面不要调。
+
+### 1.9 回调接口（Kotlin 实现，Rust 调用）
+
+- `EngineEvents`（7 个）：`onTurnStarted`、`onTurnFinished`、`onDoctorReport`、`onHeartbeat`、`onInboxChanged`、`onReadOnly`、`onAttention`
+- `TurnObserver`（8 个）：`onState`、`onText`、`onReasoning`、`onTool`、`onAskUser`、`onApproval`、`onUsage`、`onFinished`
+- `SecretCipher`（2 个）：`encrypt`、`decrypt`（由 `KeystoreCipher` 实现）
+
+回调约定：
+- 回调都在引擎专用的分发线程 `soul-ui-dispatch` 上按先后顺序执行。
+- 回调里不许阻塞，不许同步调用引擎；出错要吞掉，不许抛回 Rust。
+- 每个回合的 `onFinished` 恰好一次，之后不再有回调。
+- 文本批次的 `seq` 连续（约 64 字或 50ms 一批）。
+
+## 2. 状态流与回调桥（Kotlin 侧）
+
+| 位置 | 暴露的东西 | 说明 |
+|---|---|---|
+| `AgentSoulApp.engineHolder` | `suspend engine(): SoulEngine` | 第一次用到时在 IO 线程打开，之后一直复用。数据根是 `filesDir/agentsoul`，缓存是 `cacheDir/agentsoul` |
+| `EngineHolder.events`（`EngineEventsBridge`） | `events: SharedFlow<EngineEvent>` | 包括 `TurnStarted`、`TurnFinished`、`Doctor`、`Heartbeat`、`InboxChanged`、`ReadOnly`、`Attention`。缓冲 64 条，满了丢最旧的 |
+| | `readOnly: StateFlow<ReadOnlyState?>` | 只读告警，界面要常驻显示 |
+| | `lastDoctor: StateFlow<DoctorReport?>` | 最近一次推送的体检报告 |
+| | `activeTurns: StateFlow<Set<String>>` | 正在跑的回合 id，`TurnService` 据此启停 |
+| | `hooks: Hooks?` | `turnStarted`、`attention` 两个钩子，由 `AgentSoulApp` 挂上 |
+| `TurnSession`（每个回合一个，实现 `TurnObserver`） | `ui: StateFlow<TurnUiState>` | `turnId`、`state`、`text`、`reasoning`、`tools`（按 `callId` 合并）、`usage`、`finished`、`pendingAsk`、`pendingApproval`、`chunks` / `lastSeq` / `outOfOrder`、`callbacksAfterFinish` |
+| `AgentSoulApp` | `appVisible`、`appScope` | 回到前台：`setAppVisible(true)` 并发一次 `heartbeat(Foreground)`；切到后台：`setAppVisible(false)`；冷启动：`heartbeat(ColdStart)`，再 `WorkScheduler.schedule` |
+
+协作边界：
+
+- **`TurnService`**（dataSync 前台服务）
+  - App 在前台、回合开始时，由 `hooks.turnStarted` 启动；自主回合不启动。
+  - `onStartCommand` 先无条件 `startForeground`，再看 `activeTurns`，为空就停。
+  - 常驻通知上的「停止」调 `cancelTurn`；`onTimeout` 时取消回合；回合期间持有 PARTIAL_WAKE_LOCK，最多 30 分钟。
+  - 界面**不要**自己启停这个服务，也不要靠页面存活来保活回合：ViewModel 销毁时只 `close()` 句柄，不取消回合。
+- **WorkManager**
+  - `soul-heartbeat`（`HeartbeatWorker`）只跑 S1–S7。
+  - `soul-autonomy`（`AutonomyWorker`）只跑 S8，要求联网，只在自主开关打开时排期。
+  - 每次的截止时间是 9 分钟，一律返回 success，不追补。
+  - 界面**不要**自己排周期任务；改了自主设置后调 `WorkScheduler.schedule(context, engine)`。
+- **后台提醒**：ask_user 或审批在后台等着时，引擎发 `onAttention` → `hooks.attention` → `TurnService.notifyAttention`，走高优先级渠道 `attention`。
+
+## 3. 新版 UI 必须遵守的红线与待接状态
+
+### 3.1 不可放进 UI 层的判断
+
+下面这些都由 Rust 决定，界面只展示结果。
+
+1. **能力等级与审批**：哪些动作要批准、能不能执行，由能力闸判定。界面不许自动批准，也不许绕过。
+2. **账本闸门**：promise 和 lead 的规则、谁是当前主导、引用格式的校验，都在引擎里。界面只把 `code` 和 `detail` 给人看。
+3. **中断与结果不明**：永不自动重发。只有用户选了「续跑」或「放弃」才动。
+4. **密钥**：key 明文只在输入框里待到提交，提交后立刻清空。不进 `rememberSaveable`，不进日志和剪贴板。界面拿不到 key，也不该缓存 key。
+5. **导出拦截**：拦不拦由引擎的扫描决定；被拦时一个字节都不写，界面只列出位置。
+6. **心跳、自主、续接**：时机和预算都在引擎里。界面只负责开关和看结果。
+7. **门牌**：账本引用的底层写法固定是 `墨:<行号>`，和电脑端通用。界面可以显示成「<账本名> 第 N 行」，但交给引擎的永远是门牌原文。
+8. **一个会话同时只有一个回合**：回合进行中再发消息是插话（`steer`），不是开新回合。
+
+### 3.2 必须处理的交互状态
+
+| 状态 | 来源 | 界面要做的 |
+|---|---|---|
+| 结果不明（Unconfirmed） | `TurnOutcome.Unconfirmed`、`InterruptedTurn.kind = Unconfirmed`、`Network(AfterSend)` | 明确告诉用户「请求已发出、结果不明」；给出「续跑」和「放弃」；不自动重发 |
+| 中断续跑 | `pendingResolutions()` | 横幅给出「续跑」和「放弃」，选了调 `resolveInterrupted`。用户直接发新消息 = 放弃 |
+| 等用户回答（`WaitingUser`） | `TurnState.WaitingUser` + `onAskUser` | 弹窗。界面重建后用 `attachObserver` 重放挂起的问题，再 `answer(askId, …)` |
+| 等批准（`WaitingApproval`） | `TurnState.WaitingApproval` + `onApproval` | 弹窗写明动作和等级，给出批准和拒绝；重建后同样会重放 |
+| 回合在跑时界面重建 | `activeTurns()` + `turnHandle` + `attachObserver` | 接回流式输出和挂起的弹窗 |
+| 只读告警 | `readOnly` 状态流、`status().readOnly`（`Whole` / `LedgerOnly`）、`onReadOnly` | 常驻提示；此时写操作会报 `ReadOnly` |
+| 账本长文 | `LedgerEntryView.text`（全文） | 折叠显示，可以展开全文，不截断 |
+| 对话 Markdown 渲染 | 助手回复的文本 | **待办**：现在按纯文本显示。新界面要渲染 Markdown（标题、列表、代码块、复制代码），还要照顾流式输出途中不完整的语法 |
+| 密钥失效 | `KeyState.NeedsReentry`、`Cipher` | 提示重新输入 key |
+| 首启没做完 | `status().onboardingDone = false` | 先走首启 |
+| 通知权限 | Android 13 起的 `POST_NOTIFICATIONS` | 第一次发消息时申请；用户拒了也照常能用 |
