@@ -5,8 +5,8 @@ import { SwarmManager } from './lib/swarm-manager.mjs';
 export const meta = {
   id: 'soul-swarm',
   name: 'Soul Swarm 多路并发底座',
-  version: '0.5.0',
-  description: '通用多路会话并发底座与 Mission Control 实时指挥台（board.jsonl / roster / scheduler / monitor / SSE 流 / 跨宿主适配器）',
+  version: '0.5.1',
+  description: '通用多路会话并发底座与 Mission Control 实时指挥台（默认原生 v4 soul 分身 / board.jsonl / roster / scheduler / monitor / SSE 流）',
   license: 'MIT',
 };
 
@@ -72,7 +72,7 @@ export async function activate(ctx) {
 
   ctx.registerMcpTool({
     name: 'swarm_add',
-    description: '按指定宿主（dsh / antigravity / soul / external）和模型向协作板拉起一名成员并投递首条任务。超限返回类型化错误。',
+    description: '向协作板拉起一名分身成员并投递首条任务。当前默认且仅启用 AgentSoul v4 原生分身（host="soul"），默认禁用 antigravity/dsh 外部拉起以规避反代风险；超限返回类型化错误。',
     inputSchema: {
       type: 'object',
       required: ['swarmId', 'name'],
@@ -82,10 +82,10 @@ export async function activate(ctx) {
         role: { type: 'string', description: '角色名（如 chair / member / engineer / worker）' },
         tier: { type: 'integer', description: '层级（1~3）' },
         parent: { type: 'string', description: '上级成员名' },
-        host: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'], description: '执行宿主（默认 dsh）' },
-        provider: { type: 'string', description: '模型供应商（DSH 侧如 deepseek-official / openai / anthropic 等）' },
-        model: { type: 'string', description: '模型 ID（Antigravity 如 pro / flash，DSH 如 deepseek-v4.1-flash）' },
-        preset: { type: 'string', description: 'DSH 预设名（如 standard / ptc）' },
+        host: { type: 'string', enum: ['soul', 'external', 'dsh', 'antigravity'], description: '执行宿主（默认 soul 原生 v4 分身；antigravity/dsh 默认禁用）' },
+        provider: { type: 'string', description: '模型供应商（可选，省略沿用 v4 当前配置）' },
+        model: { type: 'string', description: '模型 ID（可选，省略沿用 v4 当前模型）' },
+        preset: { type: 'string', description: '可选预设名（如 standard / ptc）' },
         cwd: { type: 'string', description: '工作目录绝对路径' },
         title: { type: 'string', description: '会话标题' },
         channel: { type: 'string', description: '首条任务所在板报频道（默认 general）' },

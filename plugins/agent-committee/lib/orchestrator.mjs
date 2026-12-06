@@ -97,10 +97,10 @@ export class CommitteeOrchestrator {
     this.userLabel = String(userLabel || '用户').trim() || '用户';
     this.defaultEngineerSpec = (defaultEngineerSpec && typeof defaultEngineerSpec === 'object')
       ? { ...defaultEngineerSpec }
-      : { host: 'dsh', preset: 'standard' };
+      : { host: 'soul', preset: 'standard' };
     this.defaultAuditorSpec = (defaultAuditorSpec && typeof defaultAuditorSpec === 'object')
       ? { ...defaultAuditorSpec }
-      : { host: 'dsh', preset: 'standard' };
+      : { host: 'soul', preset: 'standard' };
 
     this.state = {
       version: 4,
@@ -1845,7 +1845,7 @@ export class CommitteeOrchestrator {
       ...(args.model ? { model: args.model } : {}),
       ...(args.preset ? { preset: args.preset } : {}),
     };
-    const engHost = engSpec.host || 'dsh';
+    const engHost = engSpec.host || 'soul';
     const engineerName = `eng-${node.id}-a${node.attempts}`;
     const parentRosterName = committee.memberRuntime[node.ownerMember]?.execSwarmName || committee.chair.id;
     const resolvedCwd = (args.cwd ? String(args.cwd).trim() : null) || node.cwd || committee.cwd || null;
@@ -1902,7 +1902,7 @@ export class CommitteeOrchestrator {
     };
     const supervisionEnabled = supervisionConfig.enabled !== false;
 
-    const toolFactory = engHost === 'dsh'
+    const toolFactory = (engHost === 'dsh' || engHost === 'soul')
       ? () => this._buildEngineerTools(committee.committeeId, node.id, engineerName)
       : null;
     const addRes = await swarm.addMember(committee.swarmId, {

@@ -1,7 +1,7 @@
 {
   "id": "agent-committee",
   "name": "智能体委员会 v0.4（双模审议 + 证据审计 + DAG）",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "外置 AgentSoul 的智能体委员会状态机插件：基于 soul-swarm 通用并发底座，提供 blind_only/blind_then_debate/debate_then_vote 双模审议、Commit-Reveal 密封匿名讨论、0-Token 程序取证门与分级零上下文审计、任务 DAG 写域互斥锁及三级权责编排。",
   "category": "orchestration",
   "main": "index.mjs",

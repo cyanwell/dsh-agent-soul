@@ -1016,3 +1016,114 @@ test('5. QA 守门对抗性回归：H3 Committee 密封/未解密全端点 0 泄
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('6. v2.2.1：默认仅拉起 v4 原生 soul 分身 + 拦截 antigravity/dsh + 回合完成自动汇报切 waiting + 旧插件版本退让 + getSwarmDetail 兜底', async () => {
+  const tmpDir = makeTempDir('soul-v221-team-');
+  const userPluginsDir = path.join(tmpDir, 'plugins');
+  const bus = new EventBus();
+
+  // 1) 构造一个过期的 data/plugins/soul-swarm 0.4.1 副本，确认 newer 内置 0.5.1 自动胜出而不被旧版遮蔽
+  const staleDir = path.join(userPluginsDir, 'soul-swarm');
+  fs.mkdirSync(staleDir, { recursive: true });
+  fs.writeFileSync(path.join(staleDir, 'plugin.json'), JSON.stringify({
+    id: 'soul-swarm',
+    name: 'Stale Swarm',
+    version: '0.4.1',
+    main: 'index.mjs',
+  }));
+  fs.writeFileSync(path.join(staleDir, 'index.mjs'), 'export async function activate() {}\n');
+
+  const firstClass = createFirstClassRepoPluginDescriptors({ userPluginsDir });
+  assert.ok(firstClass.some((d) => d.id === 'soul-swarm'), '旧版 0.4.1 用户副本不得遮蔽新版内置 soul-swarm');
+
+  // 2) 构造带 mock harnessRuntime 的 SwarmManager（真实默认适配器路径，不传自定义 adapters）
+  const { SwarmManager } = await import('../plugins/soul-swarm/lib/swarm-manager.mjs');
+  const store = new SessionStore(path.join(tmpDir, 'sessions'));
+  const activeSet = new Set();
+  const runCalls = [];
+  const mockHarnessRuntime = {
+    async runTurn(sid, prompt, opts) {
+      runCalls.push({ sid, prompt, opts });
+      activeSet.add(sid);
+      await new Promise((r) => setTimeout(r, 25));
+      activeSet.delete(sid);
+      return { ok: true, aborted: false, sessionId: sid, text: '原生 v4 分身自检已完成，未发现异常。', steps: 2, durationMs: 25 };
+    },
+    steer() { return { ok: true }; },
+    abort() { return { ok: true, aborted: true }; },
+    view() { return { activeTurns: [...activeSet].map((sessionId) => ({ sessionId })) }; },
+  };
+
+  const sw = new SwarmManager({
+    dataDir: path.join(tmpDir, 'swarm-data'),
+    harnessRuntime: mockHarnessRuntime,
+    store,
+    monitorIntervalMs: 0,
+  });
+  await sw.init();
+
+  try {
+    const caps = sw.adapterCapabilities();
+    assert.equal(caps.soul.spawnAllowed, true);
+    assert.equal(caps.soul.default, true);
+    assert.equal(caps.antigravity.spawnAllowed, false);
+    assert.equal(caps.dsh.spawnAllowed, false);
+
+    const created = await sw.createSwarm({ title: 'v2.2.1 原生自检团队', owner: 'coordinator' });
+    assert.equal(created.ok, true);
+    const swarmId = created.swarmId;
+
+    // 显式尝试拉起 antigravity 与 dsh 必须被硬拦截返回 HOST_SPAWN_DISABLED
+    const agyRes = await sw.addMember(swarmId, { name: 'agy-worker', host: 'antigravity', brief: 'blocked test' });
+    assert.equal(agyRes.ok, false);
+    assert.equal(agyRes.code, 'HOST_SPAWN_DISABLED');
+
+    const dshRes = await sw.addMember(swarmId, { name: 'dsh-worker', host: 'dsh', brief: 'blocked test' });
+    assert.equal(dshRes.ok, false);
+    assert.equal(dshRes.code, 'HOST_SPAWN_DISABLED');
+
+    // 省略 host 时默认使用 soul 原生 v4 分身
+    const addRes = await sw.addMember(swarmId, { name: 'scout', role: 'researcher', brief: '请执行本地自检' });
+    assert.equal(addRes.ok, true);
+    assert.equal(addRes.member.host, 'soul');
+    assert.equal(addRes.member.status, 'working');
+
+    // 等待原生 runTurn 结束，校验自动汇报发帖 + 状态切回 waiting（杜绝误报空闲监督升级）
+    await new Promise((r) => setTimeout(r, 90));
+    const detail = sw.getSwarmDetail(swarmId);
+    assert.equal(detail.ok, true);
+    const scout = detail.workers.find((w) => w.name === 'scout');
+    assert.ok(scout, 'scout 必须出现在 workers 列表中');
+    assert.equal(scout.status, 'waiting', '原生回合完成后应自动切回 waiting');
+    assert.ok(
+      detail.board.some((e) => e.agent === 'scout' && e.kind === 'report' && e.text.includes('原生 v4 分身自检已完成')),
+      '原生分身回复应自动写入公共板 report',
+    );
+    assert.equal(detail.attentions.length, 0, '正常完成不应产生误报 attention');
+
+    // 3) team-hub 面对无 getSwarmDetail 的旧版 swarm 实现仍安全降级不抛 TypeError
+    const legacySwarm = {
+      listSwarms: () => [{ id: 'sw_legacy', title: 'Legacy Swarm', status: 'active', createdAt: new Date().toISOString(), membersCount: 1, workingCount: 0, queuedCount: 0 }],
+      getStatus: (id) => ({
+        ok: id === 'sw_legacy',
+        swarm: { id: 'sw_legacy', title: 'Legacy Swarm', status: 'active', createdAt: new Date().toISOString() },
+        roster: [{ name: 'w1', role: 'worker', host: 'soul', status: 'waiting', killed: false }],
+        recentBoard: [{ seq: 1, agent: 'w1', channel: 'general', kind: 'report', text: 'legacy ok' }],
+        attentions: [],
+        channels: ['general'],
+      }),
+    };
+    const fakePluginHost = {
+      getService: (name) => (name === 'swarm' ? legacySwarm : null),
+    };
+    const fallbackHub = createTeamHub({ dataDir: tmpDir, pluginHost: fakePluginHost, store, bus });
+    const legacyDetail = await fallbackHub.getInstanceDetail('swarm', 'sw_legacy');
+    assert.equal(legacyDetail.ok, true, '缺失 getSwarmDetail 时 team-hub 必须安全回退而非抛异常');
+    assert.equal(legacyDetail.workers.length, 1);
+    assert.equal(legacyDetail.board.length, 1);
+    await fallbackHub.dispose();
+  } finally {
+    await sw.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

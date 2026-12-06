@@ -11,7 +11,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync, spawn } from 'node:child_process'
-import { listPayloadFiles, PAYLOAD_TREES } from './payload-policy.mjs'
+import {
+  listPayloadFiles,
+  PAYLOAD_TREES,
+  gitTrackedSet,
+  trackedMatcher,
+  isDevelopmentResidualName,
+  isPayloadNote,
+  isTestArtifact,
+} from './payload-policy.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 function loadLocalProdRoot () {
@@ -79,6 +87,36 @@ try {
 } catch (e) { log('        (package.json version 没同步上：' + (e && e.message) + ')') }
 fs.copyFileSync(path.join(DEV, 'package.json'), path.join(verDir, 'package.json'))
 log('  ' + fileCount + ' 个文件（白名单清单：' + PARTS.join('/') + '）')
+
+// 同步仓库跟踪的一等插件（plugins/ -> <ROOT>/plugins/，与 make-dist.mjs 一致）
+{
+  const pluginSrc = path.join(DEV, 'plugins')
+  const pluginDst = path.join(ROOT, 'plugins')
+  if (fs.existsSync(pluginSrc)) {
+    const isTracked = trackedMatcher(gitTrackedSet(DEV))
+    const copyPlugins = (from, to, rel = '') => {
+      let n = 0
+      for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+        const r = rel ? rel + '/' + e.name : e.name
+        if (isDevelopmentResidualName(e.name) || isPayloadNote(r) || isTestArtifact(r)) continue
+        const abs = path.join(from, e.name)
+        if (fs.lstatSync(abs).isSymbolicLink()) continue
+        if (e.isDirectory()) {
+          if (e.name === 'node_modules' || e.name.startsWith('_')) continue
+          n += copyPlugins(abs, path.join(to, e.name), r)
+        } else {
+          if (!isTracked('plugins/' + r)) continue
+          fs.mkdirSync(to, { recursive: true })
+          fs.copyFileSync(abs, path.join(to, e.name))
+          n++
+        }
+      }
+      return n
+    }
+    const pn = copyPlugins(pluginSrc, pluginDst)
+    log('  plugins/ 同步 ' + pn + ' 个跟踪文件 -> ' + pluginDst)
+  }
+}
 log('  ★ 不复制 data/ —— 那是运行时目录，不是载荷')
 
 // ---------- ③ VERSION.txt ----------

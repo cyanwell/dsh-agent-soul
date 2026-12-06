@@ -257,6 +257,11 @@ export function openStore (opts = {}) {
     }
     seenKeys.add(dedupKey)
     seenHashes.add(crossKey)
+    if (cachedEnvelopes !== null) {
+      cachedEnvelopes.push(row)
+      if (typeof row.event_id === 'string') cachedById.set(row.event_id, row)
+      cachedEnvSig = statEnvSig()
+    }
     stats.envelopes++
     stats.writtenBySource[env.source] = (stats.writtenBySource[env.source] || 0) + 1
     stats.lastEventAt = row.received_at
@@ -310,29 +315,61 @@ export function openStore (opts = {}) {
     }
   }
 
+  // ── 增量内存缓存（按 envelopes.jsonl 的 size:mtimeMs 强校验，杜绝每次 derive/decide 同步全量重读数 MB 文件）──
+  let cachedEnvelopes = null
+  let cachedById = new Map()
+  let cachedEnvSig = ''
+
+  function statEnvSig () {
+    if (!stats.configured) return ''
+    try {
+      const st = fs.statSync(join(dir, FILES.envelopes))
+      return st.size + ':' + Math.round(st.mtimeMs)
+    } catch { return '' }
+  }
+
+  function ensureEnvelopesCache () {
+    if (!stats.configured) return []
+    const sig = statEnvSig()
+    if (!sig) {
+      cachedEnvelopes = []
+      cachedById = new Map()
+      cachedEnvSig = ''
+      return cachedEnvelopes
+    }
+    if (cachedEnvelopes !== null && sig === cachedEnvSig) return cachedEnvelopes
+    try {
+      const rows = fs.readFileSync(join(dir, FILES.envelopes), 'utf8')
+        .split('\n').filter((l) => l.trim() !== '')
+        .map((l) => { try { return JSON.parse(l) } catch { return null } })
+        .filter(Boolean)
+      const byId = new Map()
+      for (const r of rows) {
+        if (r && typeof r.event_id === 'string') byId.set(r.event_id, r)
+      }
+      cachedEnvelopes = rows
+      cachedById = byId
+      cachedEnvSig = sig
+      return cachedEnvelopes
+    } catch { return [] }
+  }
+
   /** 读回最近 n 条（状态接口用；只读）。 */
   function tail (limit = 20) {
     const n = Math.max(1, Math.min(500, Number(limit) || 20))
     if (!stats.configured) return []
-    try {
-      const raw = fs.readFileSync(join(dir, FILES.envelopes), 'utf8')
-      const out = []
-      for (const line of raw.split('\n')) {
-        if (line.trim() === '') continue
-        try { out.push(JSON.parse(line)) } catch { /* 坏行跳过 */ }
-      }
-      return out.slice(-n)
-    } catch { return [] }
+    return ensureEnvelopesCache().slice(-n)
   }
 
   function readAll () {
     if (!stats.configured) return []
-    try {
-      return fs.readFileSync(join(dir, FILES.envelopes), 'utf8')
-        .split('\n').filter((l) => l.trim() !== '')
-        .map((l) => { try { return JSON.parse(l) } catch { return null } })
-        .filter(Boolean)
-    } catch { return [] }
+    return ensureEnvelopesCache().slice()
+  }
+
+  function getIndex () {
+    if (!stats.configured) return new Map()
+    ensureEnvelopesCache()
+    return cachedById
   }
 
   /**
@@ -442,6 +479,7 @@ export function openStore (opts = {}) {
     writeCursor,
     tail,
     readAll,
+    getIndex,
     get writable () { return stats.writable },
     get mode () { return stats.mode },
     get readonly () { return readonly },

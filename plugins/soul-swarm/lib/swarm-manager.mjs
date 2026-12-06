@@ -33,6 +33,7 @@ export class SwarmManager {
     emitEvent = null,
     log = () => {},
     adapters = null,
+    allowedSpawnHosts = null,
     monitorIntervalMs = 15000,
     stuckMs = 5 * 60 * 1000,
     clock = () => Date.now(),
@@ -52,9 +53,33 @@ export class SwarmManager {
     this.adapters = adapters || {
       dsh: createDshAdapter({ controlHub, log }),
       antigravity: createAntigravityAdapter({ controlHub, log }),
-      soul: createSoulNativeAdapter({ harnessRuntime, store, log }),
+      soul: createSoulNativeAdapter({
+        harnessRuntime,
+        store,
+        log,
+        onTurnComplete: (info) => this._handleSoulTurnComplete(info),
+      }),
       external: createExternalAdapter(),
     };
+
+    // 默认策略：生产环境仅允许拉起 AgentSoul v4 原生分身（soul）及登记外部观察者（external），
+    // 默认拦截 antigravity / dsh 自动拉起，避免反代与跨端风控；可通过构造参数或环境变量显式放行。
+    const envAllowed = String(process.env.SOUL_SWARM_ALLOWED_HOSTS || '').trim();
+    if (Array.isArray(allowedSpawnHosts) || allowedSpawnHosts instanceof Set) {
+      this.allowedSpawnHosts = new Set([...allowedSpawnHosts].map((h) => String(h || '').trim().toLowerCase()).filter(Boolean));
+      this.allowedSpawnHosts.add('external');
+    } else if (adapters) {
+      // 测试注入的自定义模拟适配器保持全宿主可测
+      this.allowedSpawnHosts = new Set([...Object.keys(this.adapters), 'external']);
+    } else if (envAllowed) {
+      this.allowedSpawnHosts = new Set(envAllowed.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean));
+      this.allowedSpawnHosts.add('external');
+    } else {
+      this.allowedSpawnHosts = new Set(['soul', 'external']);
+    }
+    this.defaultHost = this.allowedSpawnHosts.has('soul')
+      ? 'soul'
+      : ([...this.allowedSpawnHosts].find((h) => h !== 'external') || 'soul');
 
     /** @type {Map<string, object>} swarmId -> runtime instance */
     this.swarms = new Map();
@@ -113,12 +138,81 @@ export class SwarmManager {
   adapterCapabilities() {
     const out = {};
     for (const [k, ad] of Object.entries(this.adapters)) {
+      const spawnAllowed = k === 'external' || this.allowedSpawnHosts.has(k);
       out[k] = {
         online: typeof ad.isOnline === 'function' ? Boolean(ad.isOnline()) : false,
+        spawnAllowed,
+        default: k === this.defaultHost,
+        ...(spawnAllowed ? {} : { disabledReason: '当前默认仅启用 AgentSoul v4 原生分身（soul），已禁用外部宿主拉起以规避反代风险' }),
         capabilities: ad.capabilities || {},
       };
     }
     return out;
+  }
+
+  async _handleSoulTurnComplete({ sessionId, ok, aborted, text, error, steps, durationMs }) {
+    if (!sessionId) return;
+    let targetSw = null;
+    let targetMember = null;
+    for (const sw of this.swarms.values()) {
+      const hit = sw.roster.list({ includeKilled: false }).find(
+        (m) => m.host === 'soul' && m.sessionId === sessionId,
+      );
+      if (hit) {
+        targetSw = sw;
+        targetMember = hit;
+        break;
+      }
+    }
+    if (!targetSw || !targetMember || targetMember.killed || targetMember.status === 'stopped') return;
+
+    try {
+      const memberName = targetMember.name;
+      if (!ok && !aborted && error) {
+        await targetSw.roster.update(memberName, {
+          status: 'waiting',
+          lastError: String(error).slice(0, 400),
+        });
+        targetSw.monitor.raise({
+          kind: 'failure',
+          agent: memberName,
+          summary: `原生分身 ${memberName} 执行失败: ${String(error).slice(0, 180)}`,
+          detail: { sessionId, error, steps, durationMs },
+          dedupKey: `soul-turn-fail:${memberName}:${Date.now()}`,
+        });
+        await this.markMemberWaiting(targetSw.id, memberName);
+        return;
+      }
+
+      const trimmed = String(text || '').trim();
+      if (ok && trimmed) {
+        const recent = targetSw.board.read({ sinceSeq: Math.max(0, targetMember.lastReadSeq || 0), limit: 30 });
+        const alreadyPosted = recent.entries.some(
+          (e) => e.agent === memberName && e.kind !== 'system',
+        );
+        if (!alreadyPosted) {
+          const mentionPrefix = targetMember.parent ? `@${targetMember.parent} ` : '';
+          await this.post(targetSw.id, {
+            agent: memberName,
+            channel: 'general',
+            mentions: targetMember.parent ? [targetMember.parent] : [],
+            kind: 'report',
+            text: `${mentionPrefix}${trimmed.slice(0, 2400)}`,
+            meta: { autoReport: true, host: 'soul', steps, durationMs },
+            autoWake: true,
+          });
+        }
+      }
+
+      // 回合已正常结束：立即切回 waiting 释放并发槽，并暂停监督防止对已完成分身误报 silent_idle
+      const fresh = targetSw.roster.get(memberName);
+      if (fresh && fresh.meta?.supervision?.enabled) {
+        try { await targetSw.monitor.resetSupervision(fresh, { pause: true }); } catch {}
+      }
+      await this.markMemberWaiting(targetSw.id, memberName);
+    } catch (e) {
+      this.log('_handleSoulTurnComplete error: ' + String((e && e.message) || e), 'error');
+    }
   }
 
   async init() {
@@ -562,10 +656,21 @@ export class SwarmManager {
       return { ok: false, code: 'BAD_MEMBER_NAME', message: '成员名非法（需以字母或数字开头，仅含 a-zA-Z0-9_- 且不能为 all）' };
     }
 
-    const host = VALID_HOSTS.includes(spec.host) ? spec.host : 'dsh';
+    const requestedHost = spec && spec.host ? String(spec.host).trim().toLowerCase() : '';
+    const host = VALID_HOSTS.includes(requestedHost) ? requestedHost : this.defaultHost;
     const adapter = this.adapters[host];
     if (!adapter) {
       return { ok: false, code: 'UNKNOWN_HOST', message: '不支持的宿主类型: ' + host };
+    }
+    if (host !== 'external' && !this.allowedSpawnHosts.has(host)) {
+      const enabledNames = [...this.allowedSpawnHosts].filter((h) => h !== 'external').join(', ') || 'soul';
+      return {
+        ok: false,
+        code: 'HOST_SPAWN_DISABLED',
+        host,
+        allowedHosts: [...this.allowedSpawnHosts],
+        message: `当前策略仅允许拉起 AgentSoul v4 原生分身（${enabledNames}），已拦截宿主 ${host} 以避免外部反代/风控风险`,
+      };
     }
 
     // 护栏 1：最大嵌套深度校验（绝不静默降级）
@@ -1126,6 +1231,16 @@ export class SwarmManager {
     const m = sw.roster.get(memberName);
     if (!m || m.killed) return { ok: false, code: 'MEMBER_NOT_FOUND', message: '找不到活跃成员: ' + memberName };
     const newHost = host && VALID_HOSTS.includes(host) ? host : m.host;
+    if (newHost !== 'external' && !this.allowedSpawnHosts.has(newHost)) {
+      const enabledNames = [...this.allowedSpawnHosts].filter((h) => h !== 'external').join(', ') || 'soul';
+      return {
+        ok: false,
+        code: 'HOST_SPAWN_DISABLED',
+        host: newHost,
+        allowedHosts: [...this.allowedSpawnHosts],
+        message: `当前策略仅允许切换至 AgentSoul v4 原生分身（${enabledNames}），已拦截宿主 ${newHost}`,
+      };
+    }
     const newProvider = provider ? String(provider).trim() : m.provider;
     const newModel = model ? String(model).trim() : m.model;
     if (!newModel) return { ok: false, code: 'BAD_MODEL', message: '必须提供新 model' };
@@ -1150,7 +1265,7 @@ export class SwarmManager {
     if (!newAdapter) return { ok: false, code: 'UNKNOWN_HOST', message: '未知新宿主: ' + newHost };
     const newSid = `swarm-${sw.id}-${m.name}-m${Date.now().toString(36)}`;
     const factory = this._toolFactories.get(`${sw.id}\0${m.name}`);
-    const reboundTools = (newHost === 'dsh' && typeof factory === 'function')
+    const reboundTools = (newAdapter.capabilities?.scopedTools && typeof factory === 'function')
       ? await Promise.resolve(factory(m, newSid))
       : null;
     const spawnRes = await newAdapter.spawn({

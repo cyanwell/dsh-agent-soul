@@ -3,7 +3,7 @@ import path from 'node:path';
 
 const VALID_HOSTS = ['dsh', 'antigravity', 'soul', 'external'];
 
-export function normalizeHost(raw, fallback = 'dsh') {
+export function normalizeHost(raw, fallback = 'soul') {
   const s = String(raw || '').trim().toLowerCase();
   return VALID_HOSTS.includes(s) ? s : fallback;
 }
@@ -40,9 +40,9 @@ export function normalizeMemberSpec(raw) {
   const id = String(raw.id || raw.name || '').trim();
   if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(id)) return null;
 
-  const host = normalizeHost(raw.host, 'dsh');
+  const host = normalizeHost(raw.host, 'soul');
   const reviewHost = normalizeHost(raw.reviewHost || raw.review_host, host);
-  const execHost = normalizeHost(raw.execHost || raw.exec_host, host === 'antigravity' ? 'dsh' : host);
+  const execHost = normalizeHost(raw.execHost || raw.exec_host, host === 'antigravity' ? 'soul' : host);
 
   const provider = raw.provider ? String(raw.provider).trim() : null;
   const model = raw.model ? String(raw.model).trim() : null;

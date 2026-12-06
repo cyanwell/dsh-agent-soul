@@ -2044,8 +2044,8 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (Wave 2.5): 版本 2.2.0 与悬浮桌宠自适应帧率门禁
-        assert_eq!(APP_VERSION, "2.2.0");
+        // 行为校验 4 (Wave 2.5 -> v2.2.1): 版本 2.2.1 与悬浮桌宠自适应帧率门禁
+        assert_eq!(APP_VERSION, "2.2.1");
         assert_eq!(
             crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, false),
             66

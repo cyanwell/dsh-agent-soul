@@ -505,4 +505,152 @@ mod chat_p0_tests {
         st.drain_async_image_workers(&ctx);
         assert!(st.peek_cached_chat_texture(stale_hash).is_some());
     }
+
+    #[test]
+    fn test_v221_chat_composer_never_clipped_by_bottom_bar_or_expanded_live_steps() {
+        use crate::models::PlanStepItem;
+
+        for (w, h) in [(1360.0_f32, 860.0_f32), (1280.0_f32, 720.0_f32), (1024.0_f32, 700.0_f32)] {
+            set_active_theme(ThemeId::MoonlightGlass);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, ThemeId::MoonlightGlass);
+
+            let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+            let mut st = ChatPanelState::default();
+            st.selected_session_id = Some("sess-layout".to_string());
+            st.selected_session_title = Some("布局几何回归测试".to_string());
+            st.input_text = "第一行测试消息\n第二行测试消息\n第三行确保多行不截断".to_string();
+
+            // 注入上下文换气 SystemNotice ("watermark" 必须已本地化)
+            st.apply_ext_event(&ApiExtEvent::TurnStreamSession {
+                session_id: "sess-layout".to_string(),
+                event: TurnStreamEvent::ContextCompacted {
+                    session_id: Some("sess-layout".to_string()),
+                    before_chars: None,
+                    after_chars: None,
+                    saved_chars: None,
+                    reason: Some("watermark".to_string()),
+                    summary: None,
+                },
+            });
+            match st.messages.last() {
+                Some(ChatEntry::SystemNotice { title, detail, .. }) => {
+                    assert_eq!(title, "上下文换气整理");
+                    assert!(
+                        !detail.contains("watermark") && detail.contains("阈值"),
+                        "watermark must be localized, got: {detail}"
+                    );
+                }
+                other => panic!("expected localized SystemNotice, got {other:?}"),
+            }
+
+            // 填充 12 条 Live Steps 并展开抽屉（复现截图 1 极端场景）
+            let steps: Vec<PlanStepItem> = (1..=12)
+                .map(|i| PlanStepItem {
+                    id: format!("s{i}"),
+                    title: format!("执行工具波次 #{i} (swarm_status, swarm_read)"),
+                    status: if i <= 11 {
+                        "done".to_string()
+                    } else {
+                        "running".to_string()
+                    },
+                    detail: None,
+                })
+                .collect();
+            st.focus_capsule.update_steps(steps);
+            st.focus_capsule.steps_drawer_open = true;
+            st.focus_capsule.update_focus("正在汇总智能体团队汇报", Some("tool"), Some("swarm_read"));
+
+            let mut central_bottom = 0.0_f32;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                ..Default::default()
+            };
+
+            // 连续运行 4 帧收敛动态高度测量（含顶栏 54px 与底栏 32px，与真实主窗一致）
+            for frame_idx in 0..4 {
+                let mut frame_input = raw.clone();
+                frame_input.time = Some(frame_idx as f64 * 0.25);
+                let _ = ctx.run(frame_input, |ctx| {
+                    egui::TopBottomPanel::top("test_top_chrome")
+                        .exact_height(54.0)
+                        .show(ctx, |ui| {
+                            ui.label("top");
+                        });
+                    egui::TopBottomPanel::bottom("test_bottom_bar")
+                        .exact_height(32.0)
+                        .show(ctx, |ui| {
+                            ui.label("bottom");
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        central_bottom = ui.max_rect().bottom();
+                        render_chat_panel(ui, &api, &mut st, None, None, frame_idx as f32 * 0.25);
+                    });
+                });
+            }
+
+            let comp_rect = st
+                .last_composer_rect
+                .expect("composer must be rendered and measured");
+            let focus_rect = st
+                .last_focus_rect
+                .expect("expanded focus capsule must be rendered and measured");
+
+            assert!(
+                focus_rect.height() <= 230.0,
+                "[{w}x{h}] Live Steps expanded height {} must be capped <= 230px",
+                focus_rect.height()
+            );
+            assert!(
+                focus_rect.bottom() <= comp_rect.top() + 2.0,
+                "[{w}x{h}] focus bottom {} must stay above composer top {}",
+                focus_rect.bottom(),
+                comp_rect.top()
+            );
+            assert!(
+                comp_rect.bottom() <= central_bottom + 1.0,
+                "[{w}x{h}] composer bottom {} must NOT be clipped below central_bottom {}",
+                comp_rect.bottom(),
+                central_bottom
+            );
+            assert!(
+                comp_rect.height() >= 96.0,
+                "[{w}x{h}] composer height {} must remain fully usable",
+                comp_rect.height()
+            );
+
+            // 再测空白会话 + 收起 Live Steps 态（复现截图 3 输入舱底栏遮挡场景），确认同样零裁切
+            st.focus_capsule.steps_drawer_open = false;
+            st.focus_capsule.clear_turn();
+            st.focus_capsule.update_steps(Vec::new());
+            st.messages.clear();
+            for frame_idx in 4..8 {
+                let mut frame_input = raw.clone();
+                frame_input.time = Some(frame_idx as f64 * 0.25);
+                let _ = ctx.run(frame_input, |ctx| {
+                    egui::TopBottomPanel::top("test_top_chrome")
+                        .exact_height(54.0)
+                        .show(ctx, |ui| {
+                            ui.label("top");
+                        });
+                    egui::TopBottomPanel::bottom("test_bottom_bar")
+                        .exact_height(32.0)
+                        .show(ctx, |ui| {
+                            ui.label("bottom");
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        central_bottom = ui.max_rect().bottom();
+                        render_chat_panel(ui, &api, &mut st, None, None, frame_idx as f32 * 0.25);
+                    });
+                });
+            }
+            let empty_comp_rect = st.last_composer_rect.expect("empty-session composer must render");
+            assert!(
+                empty_comp_rect.bottom() <= central_bottom - 2.0,
+                "[{w}x{h}] empty-session composer bottom {} must stay cleanly above bottom bar {}",
+                empty_comp_rect.bottom(),
+                central_bottom
+            );
+        }
+    }
 }

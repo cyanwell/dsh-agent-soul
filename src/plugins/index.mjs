@@ -235,10 +235,26 @@ export function createBuiltinPluginDescriptors(deps = {}) {
   return descriptors;
 }
 
+function compareSemver(a, b) {
+  const pa = String(a || '').trim().replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').trim().replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
 /**
  * 将仓库内置的一等核心插件（soul-swarm / agent-committee / dejavu）转换为内置描述符：
  *   - 无需用户手动复制到 <dataDir>/plugins 即可开箱启用（含全部 /api/p/* 兼容路由与 MCP 工具）；
- *   - 若用户目录 userPluginsDir 已安装同 id 副本，自动让位给用户副本，避免双实例或 ID 冲突报错。
+ *   - 若用户目录 userPluginsDir 已安装同 id 副本：
+ *     · 若用户副本未声明版本或版本 >= 内置版本，自动让位给用户副本；
+ *     · 若用户副本为明显过期的旧版本（version < 内置版本，如旧版 soul-swarm 0.4.1），
+ *       则优先加载更新的仓库内置版本，避免旧代码遮蔽新 API（同时保留用户 data/ 目录中的运行时数据）。
  */
 export function createFirstClassRepoPluginDescriptors({
   repoPluginsDir = DEFAULT_REPO_PLUGINS_DIR,
@@ -252,11 +268,6 @@ export function createFirstClassRepoPluginDescriptors({
     const cleanId = String(id || '').trim();
     if (!PLUGIN_ID_RE.test(cleanId)) continue;
 
-    // 若用户目录已有同 id 插件，主动避让，由 PluginHost 加载用户副本并被 TeamHub/CognitiveHub 共享
-    if (userPluginsDir && fs.existsSync(path.join(userPluginsDir, cleanId, 'plugin.json'))) {
-      continue;
-    }
-
     const pluginDir = path.join(repoPluginsDir, cleanId);
     const manifestPath = path.join(pluginDir, 'plugin.json');
     if (!fs.existsSync(manifestPath)) continue;
@@ -268,6 +279,23 @@ export function createFirstClassRepoPluginDescriptors({
       continue;
     }
     if (!mf || typeof mf !== 'object') continue;
+
+    // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version >= 仓库内置版本时主动避让；
+    // 旧版残余副本（如历史拷贝的 0.4.1）不得遮蔽更新的一等内置核心。
+    if (userPluginsDir) {
+      const userManifestPath = path.join(userPluginsDir, cleanId, 'plugin.json');
+      if (fs.existsSync(userManifestPath)) {
+        let userMf = null;
+        try {
+          userMf = JSON.parse(fs.readFileSync(userManifestPath, 'utf8').replace(/^\uFEFF/, ''));
+        } catch {}
+        const userVer = userMf && userMf.version ? String(userMf.version).trim() : '';
+        const repoVer = String(mf.version || '1.0.0').trim();
+        if (!userVer || compareSemver(userVer, repoVer) >= 0) {
+          continue;
+        }
+      }
+    }
 
     const mainRel = String(mf.main || 'index.mjs').trim();
     const entryPath = path.resolve(pluginDir, mainRel);

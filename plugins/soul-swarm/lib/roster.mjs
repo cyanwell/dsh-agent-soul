@@ -58,11 +58,20 @@ export class SwarmRoster {
       updatedAt: new Date().toISOString(),
       members: [...this.members.values()],
     }, null, 2);
-    const tmpPath = this.rosterPath + '.tmp-' + process.pid + '-' + Date.now();
+    const tmpPath = this.rosterPath + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
     const job = this._writeTail.then(async () => {
       await mkdir(path.dirname(this.rosterPath), { recursive: true });
       await writeFile(tmpPath, payload, 'utf8');
-      await rename(tmpPath, this.rosterPath);
+      try {
+        await rename(tmpPath, this.rosterPath);
+      } catch (e) {
+        if (e && (e.code === 'EPERM' || e.code === 'EBUSY' || e.code === 'EACCES')) {
+          await writeFile(this.rosterPath, payload, 'utf8');
+          try { fs.unlinkSync(tmpPath); } catch {}
+        } else {
+          throw e;
+        }
+      }
     });
     this._writeTail = job.catch(() => {});
     return job;

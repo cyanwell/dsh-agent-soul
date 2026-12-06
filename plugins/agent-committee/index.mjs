@@ -32,7 +32,7 @@ const ALLOWED_UI_ASSETS = Object.freeze([
 export const meta = {
   id: 'agent-committee',
   name: '智能体委员会 v0.4（双模审议 + 证据审计 + DAG）',
-  version: '0.4.1',
+  version: '0.4.2',
   description: '建在 soul-swarm 通用并发底座上的智能体委员会插件，支持 blind_only / blind_then_debate / debate_then_vote 双模审议、Commit-Reveal 密封匿名讨论、0-Token 程序取证门与零上下文分级审计、DAG 写域锁及三级权责编排。',
   license: 'MIT',
   ui: {
@@ -138,9 +138,9 @@ export async function activate(ctx) {
             required: ['id'],
             properties: {
               id: { type: 'string' },
-              host: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'] },
-              reviewHost: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'] },
-              execHost: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'] },
+              host: { type: 'string', enum: ['soul', 'external', 'dsh', 'antigravity'], description: '默认 soul 原生 v4 分身' },
+              reviewHost: { type: 'string', enum: ['soul', 'external', 'dsh', 'antigravity'] },
+              execHost: { type: 'string', enum: ['soul', 'external', 'dsh', 'antigravity'] },
               provider: { type: 'string' },
               model: { type: 'string' },
               reviewProvider: { type: 'string' },
@@ -156,7 +156,7 @@ export async function activate(ctx) {
         },
         defaultEngineerSpec: {
           type: 'object',
-          description: '第三级执行工程师默认宿主/模型/预设（可在 <pluginDataDir>/config.json 覆写，默认 dsh + standard）',
+          description: '第三级执行工程师默认宿主/模型/预设（可在 <pluginDataDir>/config.json 覆写，默认 soul + standard）',
         },
         defaultAuditorSpec: {
           type: 'object',

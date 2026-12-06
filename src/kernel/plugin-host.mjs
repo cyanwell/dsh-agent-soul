@@ -738,6 +738,10 @@ export class PluginHost {
 
       const existing = this._plugins.get(id);
       if (existing && existing.source === 'builtin') {
+        if (existing.meta && existing.meta.firstClassNative) {
+          // 更新的一等内置插件优先于 data/plugins 下的历史旧副本，静默跳过旧代码（保留其 data/ 目录）
+          continue;
+        }
         errors.push({ id, error: '用户插件 id 与内置插件冲突: ' + id });
         continue;
       }

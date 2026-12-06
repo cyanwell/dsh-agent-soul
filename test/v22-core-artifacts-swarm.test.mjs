@@ -655,7 +655,8 @@ test('4. soul-swarm Mission Control API: list / detail / steer(单发+群发) / 
     const manager = pluginHost.getService('swarm');
     assert.ok(manager, '应注册 swarm 共享服务');
 
-    // 注入受控 mock dsh adapter 验证真实 steer / followup / dispose 调用
+    // 注入受控 mock dsh adapter 验证真实 steer / followup / dispose 调用（显式放行测试用 dsh 宿主）
+    manager.allowedSpawnHosts.add('dsh');
     const calls = { spawn: [], steer: [], followup: [], dispose: [] };
     manager.adapters.dsh = {
       name: 'dsh',

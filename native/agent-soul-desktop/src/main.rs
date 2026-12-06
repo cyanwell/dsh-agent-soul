@@ -4340,11 +4340,23 @@ impl eframe::App for AgentSoulApp {
         if self.chat.take_pending_open_floating_companion() {
             self.toggle_floating_companion(ctx);
         }
-        if let Some((msg, ok)) = self.chat.take_pending_companion_toast() {
+        if self.chat.take_pending_companion_toast().is_some_and(|(msg, ok)| {
             self.show_toast(msg, ok);
-        }
+            true
+        }) {}
+        // 流式输出期间由 ApiHub 事件到达时即刻唤醒，不再无节制每帧空转 100% CPU/GPU
+        // （仅在极低频保底刷新心跳动画，实际令牌流仍由 SSE 到达瞬间零延迟重绘）
         if speaking {
-            ctx.request_repaint();
+            let ms = if self.tab == WorkspaceTab::Chat
+                && self.chat.inspector.open
+                && self.chat.inspector.active_tab
+                    == workspace::right_inspector::InspectorTab::SoulRig
+            {
+                33
+            } else {
+                80
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
         if let Some(cue) = self.live2d_state.take_clicked_proactive_cue() {
             if self.companion_mode {
@@ -4409,8 +4421,14 @@ impl eframe::App for AgentSoulApp {
         {
             ctx.request_repaint();
         } else if (chat_rig_visible && main_focused) || floating_active_60fps {
-            // 聚焦态右翼 SoulRig 宽舞台或活跃态悬浮桌宠保持 60fps 丝滑动画
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // 聚焦态右翼 SoulRig 宽舞台或活跃态悬浮桌宠：播语音/对话/活跃动作保持 60fps，静息微呼吸优雅降频至 30fps 护热降载
+            let active_rig_motion =
+                floating_active_60fps || self.soulrig.is_voice_playing() || speaking;
+            ctx.request_repaint_after(Duration::from_millis(if active_rig_motion {
+                16
+            } else {
+                33
+            }));
         } else if self.floating_companion_open {
             // 悬浮桌宠静止/微呼吸时同步优雅降频，告别无条件空转 GPU
             ctx.request_repaint_after(Duration::from_millis(66));

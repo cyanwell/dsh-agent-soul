@@ -1,7 +1,7 @@
 {
   "id": "soul-swarm",
   "name": "Soul Swarm 多路并发底座",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "AgentSoul 通用多路会话并发底座：board.jsonl 公共板、roster 花名册、三道硬护栏调度器、7 类 attention 监视器与跨宿主执行适配器（DSH / Antigravity / Soul Native / External）。",
   "category": "orchestration",
   "main": "index.mjs",

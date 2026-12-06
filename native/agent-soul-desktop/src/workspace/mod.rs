@@ -750,6 +750,10 @@ pub struct ChatPanelState {
     asset_cache: TextureLruCache,
     last_composer_height: f32,
     last_focus_height: f32,
+    #[cfg(test)]
+    pub(crate) last_composer_rect: Option<Rect>,
+    #[cfg(test)]
+    pub(crate) last_focus_rect: Option<Rect>,
 }
 
 impl Default for ChatPanelState {
@@ -851,6 +855,10 @@ impl Default for ChatPanelState {
             asset_cache: TextureLruCache::new(),
             last_composer_height: 152.0,
             last_focus_height: 0.0,
+            #[cfg(test)]
+            last_composer_rect: None,
+            #[cfg(test)]
+            last_focus_rect: None,
         }
     }
 }
@@ -2740,19 +2748,25 @@ impl ChatPanelState {
                 summary,
                 ..
             } => {
+                let reason_zh = reason.as_deref().map(|r| match r.trim() {
+                    "watermark" => "上下文水位达到阈值，已自动完成换气整理",
+                    "manual" => "已按手动指令完成换气整理",
+                    "overflow" | "context_length" => "上下文接近上限，已自动压缩整理",
+                    other if !other.is_empty() => other,
+                    _ => "已完成上下文换气整理",
+                });
                 let detail = summary.clone().unwrap_or_else(|| {
                     match (before_chars, after_chars, saved_chars) {
                         (Some(b), Some(a), _) => format!(
                             "上下文已整理：{b} -> {a} 字符{}",
-                            reason
-                                .as_deref()
+                            reason_zh
                                 .map(|r| format!(" ({r})"))
                                 .unwrap_or_default()
                         ),
                         (_, _, Some(s)) => format!("上下文已整理，释放 {s} 字符"),
-                        _ => reason
-                            .clone()
-                            .unwrap_or_else(|| "已完成上下文换气整理".to_string()),
+                        _ => reason_zh
+                            .unwrap_or("已完成上下文换气整理")
+                            .to_string(),
                     }
                 });
                 self.messages.push(ChatEntry::SystemNotice {
@@ -3457,18 +3471,30 @@ fn render_center_column(
         ui.add_space(6.0);
     }
 
-    // 3. 中央消息流（严格水平居中约束 760px，宽代码块/表格放宽至 860px；按上一帧实测输入舱高度动态扣减）
-    let focus_h_est = if state.focus_capsule.has_visible_content(state.streaming) {
-        state.last_focus_height.clamp(34.0, 180.0) + 9.0
+    // 3. 中央消息流（严格水平居中约束 760px，宽代码块/表格放宽至 860px；按顶栏与横幅扣减后的真实剩余高度精确扣减
+    //    实测输入舱高度 + 实测 Live Focus 高度 + 全部 egui item_spacing 与底部 8px 呼吸留白，数学上杜绝底栏遮挡）
+    let _ = total_h;
+    let remaining_h = ui.available_height().max(200.0);
+    let sy = ui.spacing().item_spacing.y;
+    let focus_visible = state.focus_capsule.has_visible_content(state.streaming);
+    let focus_h_est = if focus_visible {
+        state.last_focus_height.clamp(34.0, 260.0)
     } else {
         0.0
     };
-    let composer_reserve = if state.viewing_archived_session.is_some() {
-        (state.last_composer_height.clamp(84.0, 140.0) + 52.0).max(118.0)
+    let comp_h_est = if state.viewing_archived_session.is_some() {
+        state.last_composer_height.clamp(68.0, 140.0)
     } else {
-        (state.last_composer_height.clamp(96.0, 320.0) + focus_h_est + 46.0).clamp(138.0, 460.0)
+        state.last_composer_height.clamp(112.0, 320.0)
     };
-    let scroll_h = (total_h - composer_reserve).max(160.0);
+    let inter_gap = if focus_visible {
+        4.0 + 5.0 + sy * 4.0 + 10.0
+    } else {
+        4.0 + sy * 2.0 + 10.0
+    };
+    let max_reserve = (remaining_h - 88.0).max(120.0);
+    let composer_reserve = (comp_h_est + focus_h_est + inter_gap).clamp(110.0, max_reserve);
+    let scroll_h = (remaining_h - composer_reserve).max(80.0);
 
     // 计算居中杂志版心
     let content_col_w = (center_w - 24.0).clamp(280.0, 860.0);
@@ -3713,10 +3739,18 @@ fn render_center_column(
                 );
             });
         });
-        state.last_focus_height = focus_resp.response.rect.height().clamp(34.0, 180.0);
+        state.last_focus_height = focus_resp.response.rect.height().clamp(34.0, 260.0);
+        #[cfg(test)]
+        {
+            state.last_focus_rect = Some(focus_resp.response.rect);
+        }
         ui.add_space(5.0);
     } else {
         state.last_focus_height = 0.0;
+        #[cfg(test)]
+        {
+            state.last_focus_rect = None;
+        }
     }
 
     // 5. 超级输入舱（严格与正文居中对齐，记录真实渲染高度供下一帧消息区动态扣减）
@@ -3751,6 +3785,10 @@ fn render_center_column(
         );
     });
     let measured_comp_h = comp_resp.response.rect.height();
+    #[cfg(test)]
+    {
+        state.last_composer_rect = Some(comp_resp.response.rect);
+    }
     if measured_comp_h >= 60.0 {
         state.last_composer_height = measured_comp_h.clamp(84.0, 320.0);
     }
@@ -4531,12 +4569,16 @@ fn render_single_message(
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::symmetric(11, 7))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         semantic_badge(ui, &tp, &title, col);
-                        ui.label(
-                            RichText::new(&detail)
-                                .size(type_scale::CAPTION)
-                                .color(tp.text_secondary),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&detail)
+                                    .size(type_scale::CAPTION)
+                                    .color(tp.text_secondary),
+                            )
+                            .wrap(),
                         );
                     });
                 });

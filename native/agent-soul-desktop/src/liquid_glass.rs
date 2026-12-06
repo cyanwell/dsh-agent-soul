@@ -180,48 +180,6 @@ void main() {
 }
 "#;
 
-const FRAG_SDF_SHADOW: &str = r#"#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-
-uniform vec2 u_total_size;
-uniform vec2 u_box_size;
-uniform float u_radius;
-uniform float u_chamfer;
-uniform float u_contact_alpha;
-uniform float u_ambient_alpha;
-uniform vec3 u_tint;
-
-float sd_round_box(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + vec2(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-}
-
-float sd_chamfer_box(vec2 p, vec2 b, float c) {
-    vec2 q = abs(p) - b;
-    float d_rect = max(q.x, q.y);
-    float d_diag = (q.x + q.y + c) * 0.70710678;
-    return max(d_rect, d_diag);
-}
-
-void main() {
-    vec2 px = (v_uv - 0.5) * u_total_size;
-    // 接触影向下微偏 2px，环境漫反射影向下偏 6px
-    vec2 half_b = u_box_size * 0.5;
-    float d_contact = (u_chamfer > 0.5)
-        ? sd_chamfer_box(px - vec2(0.0, -2.0), half_b, u_chamfer)
-        : sd_round_box(px - vec2(0.0, -2.0), half_b, u_radius);
-    float d_ambient = (u_chamfer > 0.5)
-        ? sd_chamfer_box(px - vec2(0.0, -6.5), half_b, u_chamfer)
-        : sd_round_box(px - vec2(0.0, -6.5), half_b, u_radius);
-
-    float contact = exp(-max(d_contact, 0.0) * max(d_contact, 0.0) / 18.0) * u_contact_alpha;
-    float ambient = exp(-max(d_ambient, 0.0) * max(d_ambient, 0.0) / 220.0) * u_ambient_alpha;
-    float alpha = clamp(contact + ambient, 0.0, 0.92);
-    frag_color = vec4(u_tint * alpha, alpha);
-}
-"#;
-
 const FRAG_LIQUID_GLASS: &str = r#"#version 330 core
 in vec2 v_uv;
 out vec4 frag_color;
@@ -314,45 +272,42 @@ void main() {
 }
 "#;
 
-const FRAG_KAWASE_BLUR: &str = r#"#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2D u_tex;
-uniform vec2 u_half_pixel;
-uniform float u_offset;
-void main() {
-    vec2 o = u_half_pixel * u_offset;
-    vec4 sum = texture(u_tex, v_uv) * 4.0;
-    sum += texture(u_tex, v_uv - o);
-    sum += texture(u_tex, v_uv + o);
-    sum += texture(u_tex, v_uv + vec2(o.x, -o.y));
-    sum += texture(u_tex, v_uv - vec2(o.x, -o.y));
-    frag_color = sum / 8.0;
+struct GlassUniforms {
+    size: Option<glow::UniformLocation>,
+    radius: Option<glow::UniformLocation>,
+    chamfer: Option<glow::UniformLocation>,
+    fill: Option<glow::UniformLocation>,
+    accent: Option<glow::UniformLocation>,
+    rim: Option<glow::UniformLocation>,
+    mouse: Option<glow::UniformLocation>,
+    has_mouse: Option<glow::UniformLocation>,
+    is_light: Option<glow::UniformLocation>,
+    has_bg_tex: Option<glow::UniformLocation>,
 }
-"#;
 
 struct LiquidGlassGlResources {
-    shadow_prog: glow::Program,
     glass_prog: glow::Program,
-    blur_prog: Option<glow::Program>,
+    glass_u: GlassUniforms,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    fbo_a: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
-    fbo_b: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
 }
 
 impl LiquidGlassGlResources {
     fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
-            let shadow_prog = compile_program(gl, VERT_FULLSCREEN_QUAD, FRAG_SDF_SHADOW)?;
-            let glass_prog = match compile_program(gl, VERT_FULLSCREEN_QUAD, FRAG_LIQUID_GLASS) {
-                Ok(p) => p,
-                Err(e) => {
-                    gl.delete_program(shadow_prog);
-                    return Err(e);
-                }
+            let glass_prog = compile_program(gl, VERT_FULLSCREEN_QUAD, FRAG_LIQUID_GLASS)?;
+            let glass_u = GlassUniforms {
+                size: gl.get_uniform_location(glass_prog, "u_size"),
+                radius: gl.get_uniform_location(glass_prog, "u_radius"),
+                chamfer: gl.get_uniform_location(glass_prog, "u_chamfer"),
+                fill: gl.get_uniform_location(glass_prog, "u_fill"),
+                accent: gl.get_uniform_location(glass_prog, "u_accent"),
+                rim: gl.get_uniform_location(glass_prog, "u_rim"),
+                mouse: gl.get_uniform_location(glass_prog, "u_mouse"),
+                has_mouse: gl.get_uniform_location(glass_prog, "u_has_mouse"),
+                is_light: gl.get_uniform_location(glass_prog, "u_is_light"),
+                has_bg_tex: gl.get_uniform_location(glass_prog, "u_has_bg_tex"),
             };
-            let blur_prog = compile_program(gl, VERT_FULLSCREEN_QUAD, FRAG_KAWASE_BLUR).ok();
 
             let vao = gl
                 .create_vertex_array()
@@ -377,169 +332,21 @@ impl LiquidGlassGlResources {
             gl.bind_vertex_array(None);
 
             Ok(Self {
-                shadow_prog,
                 glass_prog,
-                blur_prog,
+                glass_u,
                 vao,
                 vbo,
-                fbo_a: None,
-                fbo_b: None,
             })
         }
     }
 
-    /// 按面板尺寸确保两个半分辨率离屏 FBO，执行 2-pass Dual-Kawase 模糊折射；失败则静默返回 `None`。
-    unsafe fn capture_and_blur_backdrop(
-        &mut self,
-        gl: &glow::Context,
-        src_x: i32,
-        src_y: i32,
-        src_w: i32,
-        src_h: i32,
-        cur_fbo: Option<glow::Framebuffer>,
-    ) -> Option<glow::Texture> {
-        let blur_prog = self.blur_prog?;
-        if src_w < 32 || src_h < 32 || src_w > 4096 || src_h > 4096 {
-            return None;
-        }
-        let bw = (src_w / 2).max(16);
-        let bh = (src_h / 2).max(16);
-
-        ensure_fbo(gl, &mut self.fbo_a, bw, bh)?;
-        ensure_fbo(gl, &mut self.fbo_b, bw, bh)?;
-
-        let (fbo_a, tex_a, _, _) = self.fbo_a?;
-        let (fbo_b, tex_b, _, _) = self.fbo_b?;
-
-        // 1. 从当前默认/主帧缓冲 blit 到半分辨率 FBO A
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, cur_fbo);
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fbo_a));
-        gl.blit_framebuffer(
-            src_x,
-            src_y,
-            src_x + src_w,
-            src_y + src_h,
-            0,
-            0,
-            bw,
-            bh,
-            glow::COLOR_BUFFER_BIT,
-            glow::LINEAR,
-        );
-
-        // 2. Dual-Kawase Pass 1: A -> B
-        gl.disable(glow::SCISSOR_TEST);
-        gl.disable(glow::BLEND);
-        gl.viewport(0, 0, bw, bh);
-        gl.use_program(Some(blur_prog));
-        gl.bind_vertex_array(Some(self.vao));
-        gl.active_texture(glow::TEXTURE0);
-        if let Some(loc) = gl.get_uniform_location(blur_prog, "u_tex") {
-            gl.uniform_1_i32(Some(&loc), 0);
-        }
-        if let Some(loc) = gl.get_uniform_location(blur_prog, "u_half_pixel") {
-            gl.uniform_2_f32(Some(&loc), 0.5 / bw as f32, 0.5 / bh as f32);
-        }
-
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_b));
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex_a));
-        if let Some(loc) = gl.get_uniform_location(blur_prog, "u_offset") {
-            gl.uniform_1_f32(Some(&loc), 1.5);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 6);
-
-        // 3. Dual-Kawase Pass 2: B -> A
-        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_a));
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex_b));
-        if let Some(loc) = gl.get_uniform_location(blur_prog, "u_offset") {
-            gl.uniform_1_f32(Some(&loc), 2.5);
-        }
-        gl.draw_arrays(glow::TRIANGLES, 0, 6);
-
-        gl.bind_framebuffer(glow::FRAMEBUFFER, cur_fbo);
-        Some(tex_a)
-    }
-
-    fn destroy(mut self, gl: &glow::Context) {
+    fn destroy(self, gl: &glow::Context) {
         unsafe {
-            if let Some((fbo, tex, _, _)) = self.fbo_a.take() {
-                gl.delete_framebuffer(fbo);
-                gl.delete_texture(tex);
-            }
-            if let Some((fbo, tex, _, _)) = self.fbo_b.take() {
-                gl.delete_framebuffer(fbo);
-                gl.delete_texture(tex);
-            }
-            if let Some(p) = self.blur_prog.take() {
-                gl.delete_program(p);
-            }
-            gl.delete_program(self.shadow_prog);
             gl.delete_program(self.glass_prog);
             gl.delete_buffer(self.vbo);
             gl.delete_vertex_array(self.vao);
         }
     }
-}
-
-unsafe fn ensure_fbo(
-    gl: &glow::Context,
-    slot: &mut Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
-    w: i32,
-    h: i32,
-) -> Option<()> {
-    if let Some((_, _, cw, ch)) = *slot {
-        if cw == w && ch == h {
-            return Some(());
-        }
-    }
-    if let Some((old_fbo, old_tex, _, _)) = slot.take() {
-        gl.delete_framebuffer(old_fbo);
-        gl.delete_texture(old_tex);
-    }
-    let fbo = gl.create_framebuffer().ok()?;
-    let tex = gl.create_texture().ok()?;
-    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D,
-        glow::TEXTURE_WRAP_S,
-        glow::CLAMP_TO_EDGE as i32,
-    );
-    gl.tex_parameter_i32(
-        glow::TEXTURE_2D,
-        glow::TEXTURE_WRAP_T,
-        glow::CLAMP_TO_EDGE as i32,
-    );
-    gl.tex_image_2d(
-        glow::TEXTURE_2D,
-        0,
-        glow::RGBA8 as i32,
-        w,
-        h,
-        0,
-        glow::RGBA,
-        glow::UNSIGNED_BYTE,
-        glow::PixelUnpackData::Slice(None),
-    );
-    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-    gl.framebuffer_texture_2d(
-        glow::FRAMEBUFFER,
-        glow::COLOR_ATTACHMENT0,
-        glow::TEXTURE_2D,
-        Some(tex),
-        0,
-    );
-    let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-    gl.bind_texture(glow::TEXTURE_2D, None);
-    if status != glow::FRAMEBUFFER_COMPLETE {
-        gl.delete_framebuffer(fbo);
-        gl.delete_texture(tex);
-        return None;
-    }
-    *slot = Some((fbo, tex, w, h));
-    Some(())
 }
 
 unsafe fn compile_program(
@@ -603,10 +410,7 @@ fn color_to_rgba_f32(c: Color32) -> [f32; 4] {
 // 公开绘制 API（GL 硬件加速优先 + CPU 高精 Mesh 自动无感回退）
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// 绘制单 Pass SDF 双层物理阴影（近场接触影 + 远场漫反射环境轻影）。
-/// - 当 OpenGL 3.3 可用时提交 GLSL `sdf_shadow` 回调（自动 RAII 恢复全部 GL 状态）；
-/// - 否则自动无缝回退到高精 CPU 双层柔化阴影。
-/// 构造 SDF 双层物理阴影图元（GL 可用时为硬件 Shader Callback，否则为高精 CPU 软影）。
+/// 构造双层物理阴影图元：全部批处理进 egui 单一 GPU Draw Call，零 `glGetIntegerv` 管线停顿。
 pub fn build_sdf_shadow_shapes(
     rect: Rect,
     rounding: f32,
@@ -622,90 +426,6 @@ pub fn build_sdf_shadow_shapes(
     if ca <= 0.001 && aa <= 0.001 {
         return Vec::new();
     }
-
-    if is_gl_liquid_glass_available() && !GLOBAL_GL_FAILED.load(Ordering::Relaxed) {
-        let pad = 22.0_f32;
-        let outer = rect.expand(pad);
-        let rgb = color_to_rgb_f32(tint);
-        let box_w = rect.width();
-        let box_h = rect.height();
-        let total_w = outer.width();
-        let total_h = outer.height();
-        let radius = rounding.clamp(0.0, (box_w * 0.5).min(box_h * 0.5));
-
-        let cb = egui::PaintCallback {
-            rect: outer,
-            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
-                move |info, gl_painter| {
-                    let gl = gl_painter.gl();
-                    let vp = info.viewport_in_pixels();
-                    if vp.width_px <= 0 || vp.height_px <= 0 {
-                        return;
-                    }
-                    unsafe {
-                        let _guard = GlStateGuard::capture(gl);
-                        let Ok(mut res_guard) = GLOBAL_GL_RESOURCES.lock() else {
-                            return;
-                        };
-                        if res_guard.is_none() {
-                            match LiquidGlassGlResources::new(gl) {
-                                Ok(r) => *res_guard = Some(r),
-                                Err(_) => {
-                                    GLOBAL_GL_FAILED.store(true, Ordering::Relaxed);
-                                    return;
-                                }
-                            }
-                        }
-                        let Some(res) = res_guard.as_ref() else {
-                            return;
-                        };
-
-                        let clip = info.clip_rect_in_pixels();
-                        gl.enable(glow::SCISSOR_TEST);
-                        gl.scissor(clip.left_px, clip.from_bottom_px, clip.width_px, clip.height_px);
-                        gl.viewport(vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px);
-                        gl.disable(glow::DEPTH_TEST);
-                        gl.disable(glow::CULL_FACE);
-                        gl.enable(glow::BLEND);
-                        gl.blend_func_separate(
-                            glow::ONE,
-                            glow::ONE_MINUS_SRC_ALPHA,
-                            glow::ONE,
-                            glow::ONE_MINUS_SRC_ALPHA,
-                        );
-
-                        gl.use_program(Some(res.shadow_prog));
-                        let ppp = info.pixels_per_point.max(0.5);
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_total_size") {
-                            gl.uniform_2_f32(Some(&loc), total_w * ppp, total_h * ppp);
-                        }
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_box_size") {
-                            gl.uniform_2_f32(Some(&loc), box_w * ppp, box_h * ppp);
-                        }
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_radius") {
-                            gl.uniform_1_f32(Some(&loc), radius * ppp);
-                        }
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_chamfer") {
-                            gl.uniform_1_f32(Some(&loc), 0.0);
-                        }
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_contact_alpha") {
-                            gl.uniform_1_f32(Some(&loc), ca);
-                        }
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_ambient_alpha") {
-                            gl.uniform_1_f32(Some(&loc), aa);
-                        }
-                        if let Some(loc) = gl.get_uniform_location(res.shadow_prog, "u_tint") {
-                            gl.uniform_3_f32(Some(&loc), rgb[0], rgb[1], rgb[2]);
-                        }
-                        gl.bind_vertex_array(Some(res.vao));
-                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                    }
-                },
-            )),
-        };
-        return vec![Shape::Callback(cb)];
-    }
-
     build_cpu_sdf_shadow_shapes(rect, rounding, ca, aa, tint)
 }
 
@@ -748,7 +468,10 @@ pub fn build_liquid_glass_panel_shapes(
     let mut shapes = build_sdf_shadow_shapes(rect, rounding, contact_a, ambient_a, shadow_tint);
     let accent_col = accent.unwrap_or(tp.accent_primary);
 
-    if is_gl_liquid_glass_available() && !GLOBAL_GL_FAILED.load(Ordering::Relaxed) {
+    // 仅当指针实际悬停/临近该卡片时启用硬件 GLSL Specular Hover Sweep（零 FBO 销毁重建与 blit 抖动，预缓存 Uniform），
+    // 其余静止卡片直接走 egui 单次合批高精渐变玻璃 Mesh，彻底消除每帧数十张卡片的 glGetIntegerv 与 FBO 过热风暴！
+    let mouse_near_card = mouse_pos.is_some_and(|m| rect.expand(48.0).contains(m));
+    if mouse_near_card && is_gl_liquid_glass_available() && !GLOBAL_GL_FAILED.load(Ordering::Relaxed) {
         let base_fill = accent
             .map(|c| {
                 palette::mix_color(
@@ -779,8 +502,7 @@ pub fn build_liquid_glass_panel_shapes(
                         return;
                     }
                     unsafe {
-                        let guard = GlStateGuard::capture(gl);
-                        let cur_fbo = guard.fbo;
+                        let _guard = GlStateGuard::capture(gl);
                         let Ok(mut res_guard) = GLOBAL_GL_RESOURCES.lock() else {
                             return;
                         };
@@ -793,18 +515,9 @@ pub fn build_liquid_glass_panel_shapes(
                                 }
                             }
                         }
-                        let Some(res) = res_guard.as_mut() else {
+                        let Some(res) = res_guard.as_ref() else {
                             return;
                         };
-
-                        let blurred_tex = res.capture_and_blur_backdrop(
-                            gl,
-                            vp.left_px,
-                            vp.from_bottom_px,
-                            vp.width_px,
-                            vp.height_px,
-                            cur_fbo,
-                        );
 
                         let clip = info.clip_rect_in_pixels();
                         gl.enable(glow::SCISSOR_TEST);
@@ -822,58 +535,49 @@ pub fn build_liquid_glass_panel_shapes(
 
                         gl.use_program(Some(res.glass_prog));
                         let ppp = info.pixels_per_point.max(0.5);
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_size") {
-                            gl.uniform_2_f32(Some(&loc), w * ppp, h * ppp);
+                        let u = &res.glass_u;
+                        if let Some(loc) = &u.size {
+                            gl.uniform_2_f32(Some(loc), w * ppp, h * ppp);
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_radius") {
-                            gl.uniform_1_f32(Some(&loc), radius * ppp);
+                        if let Some(loc) = &u.radius {
+                            gl.uniform_1_f32(Some(loc), radius * ppp);
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_chamfer") {
-                            gl.uniform_1_f32(Some(&loc), chamfer * ppp);
+                        if let Some(loc) = &u.chamfer {
+                            gl.uniform_1_f32(Some(loc), chamfer * ppp);
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_fill") {
+                        if let Some(loc) = &u.fill {
                             gl.uniform_4_f32(
-                                Some(&loc),
+                                Some(loc),
                                 fill_rgba[0],
                                 fill_rgba[1],
                                 fill_rgba[2],
                                 fill_rgba[3],
                             );
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_accent") {
-                            gl.uniform_3_f32(Some(&loc), accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+                        if let Some(loc) = &u.accent {
+                            gl.uniform_3_f32(Some(loc), accent_rgb[0], accent_rgb[1], accent_rgb[2]);
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_rim") {
-                            gl.uniform_3_f32(Some(&loc), rim_rgb[0], rim_rgb[1], rim_rgb[2]);
+                        if let Some(loc) = &u.rim {
+                            gl.uniform_3_f32(Some(loc), rim_rgb[0], rim_rgb[1], rim_rgb[2]);
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_mouse") {
+                        if let Some(loc) = &u.mouse {
                             if let Some(lm) = local_mouse {
-                                gl.uniform_2_f32(Some(&loc), lm.x * ppp, lm.y * ppp);
+                                gl.uniform_2_f32(Some(loc), lm.x * ppp, lm.y * ppp);
                             } else {
-                                gl.uniform_2_f32(Some(&loc), -9999.0, -9999.0);
+                                gl.uniform_2_f32(Some(loc), -9999.0, -9999.0);
                             }
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_has_mouse") {
+                        if let Some(loc) = &u.has_mouse {
                             gl.uniform_1_f32(
-                                Some(&loc),
+                                Some(loc),
                                 if local_mouse.is_some() { 1.0 } else { 0.0 },
                             );
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_is_light") {
-                            gl.uniform_1_f32(Some(&loc), is_light_f);
+                        if let Some(loc) = &u.is_light {
+                            gl.uniform_1_f32(Some(loc), is_light_f);
                         }
-                        if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_has_bg_tex") {
-                            gl.uniform_1_f32(
-                                Some(&loc),
-                                if blurred_tex.is_some() { 1.0 } else { 0.0 },
-                            );
-                        }
-                        if let Some(tex) = blurred_tex {
-                            gl.active_texture(glow::TEXTURE0);
-                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                            if let Some(loc) = gl.get_uniform_location(res.glass_prog, "u_bg_tex") {
-                                gl.uniform_1_i32(Some(&loc), 0);
-                            }
+                        if let Some(loc) = &u.has_bg_tex {
+                            gl.uniform_1_f32(Some(loc), 0.0);
                         }
                         gl.bind_vertex_array(Some(res.vao));
                         gl.draw_arrays(glow::TRIANGLES, 0, 6);

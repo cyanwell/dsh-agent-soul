@@ -26,6 +26,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { acquireEchoWindowLock, releaseEchoWindowLock } from './echo-window-vectorize-lock.mjs';
 import { acquireMetaWriteLock, releaseMetaWriteLock } from '../db/meta-lock.mjs';
 import {
@@ -320,35 +321,79 @@ export function createEchoLive(o) {
   }
 
   let graphBusy = false;
+  let graphWorker = null;
   function scheduleGraphSync() {
-    if (graphBusy || !graphPath) return;
+    if (graphBusy || !graphPath || stopped) return;
     graphBusy = true;
-    import('../db/echo-graph.mjs').then(function (mod) {
-      import('../db/index.mjs').then(function (idx) {
-        const store = idx.openMetaStore({ path: graphPath, mode: 'readwrite' });
-        try {
-          // ★ 双库：读主库（dbPath）、写图库（graphPath）。
-          const metaStore = idx.openMetaStore({ path: dbPath, mode: 'readonly' });
-          let r;
-          try { r = mod.syncGraph(metaStore.db, store.db); }
-          finally { try { metaStore.close(); } catch { /* ignore */ } }
-          const w = r.marks && r.marks.words ? r.marks.words : {};
-          if (w.to > w.from) log('[echo-live] 图补到 ' + w.to + '（' + r.totalMs + 'ms）');
-          stats.lastGraph = { at: new Date().toISOString(), ok: true, from: w.from, to: w.to, ms: r.totalMs };
-        } finally {
-          try { store.close(); } catch { /* ignore */ }
+    // ★ 2026-12-07 性能优化：移入独立 Worker 线程，彻底消除主线程打开 12GB WAL meta.sqlite 导致的 3.5s 事件循环阻塞与主进程堆内存驻留！
+    const echoGraphUrl = new URL('../db/echo-graph.mjs', import.meta.url).href;
+    const dbIndexUrl = new URL('../db/index.mjs', import.meta.url).href;
+    const workerCode = [
+      'import { parentPort, workerData } from "node:worker_threads";',
+      'const mod = await import(workerData.echoGraphUrl);',
+      'const idx = await import(workerData.dbIndexUrl);',
+      'const store = idx.openMetaStore({ path: workerData.graphPath, mode: "readwrite" });',
+      'try {',
+      '  const metaStore = idx.openMetaStore({ path: workerData.dbPath, mode: "readonly" });',
+      '  let r;',
+      '  try { r = mod.syncGraph(metaStore.db, store.db); }',
+      '  finally { try { metaStore.close(); } catch {} }',
+      '  parentPort.postMessage({ ok: true, marks: r.marks || null, totalMs: r.totalMs || 0 });',
+      '} catch (e) {',
+      '  parentPort.postMessage({ ok: false, error: String((e && e.message) || e).slice(0, 160) });',
+      '} finally {',
+      '  try { store.close(); } catch {}',
+      '}',
+    ].join('\n');
+    try {
+      const w = new Worker(workerCode, {
+        eval: true,
+        workerData: { dbPath, graphPath, echoGraphUrl, dbIndexUrl },
+      });
+      graphWorker = w;
+      w.unref?.();
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (graphWorker === w) graphWorker = null;
+        graphBusy = false;
+      };
+      w.on('message', (msg) => {
+        if (msg && msg.ok) {
+          const wm = msg.marks && msg.marks.words ? msg.marks.words : {};
+          if (wm.to > wm.from) log('[echo-live] 图补到 ' + wm.to + '（' + msg.totalMs + 'ms · worker）');
+          stats.lastGraph = { at: new Date().toISOString(), ok: true, from: wm.from, to: wm.to, ms: msg.totalMs };
+        } else {
+          const errMsg = String((msg && msg.error) || 'graph worker failed').slice(0, 160);
+          stats.lastGraph = { at: new Date().toISOString(), ok: false, error: errMsg };
+          log('[echo-live] 补图失败（不影响同步）：' + errMsg.slice(0, 120));
         }
-      }).catch(function (e) {
-        stats.lastGraph = { at: new Date().toISOString(), ok: false, error: String(e && e.message || e).slice(0, 160) };
-        log('[echo-live] 补图失败（不影响同步）：' + String(e && e.message || e).slice(0, 120));
-      }).finally(function () { graphBusy = false; });
-    }).catch(function () { graphBusy = false; });
+        done();
+      });
+      w.on('error', (e) => {
+        const errMsg = String((e && e.message) || e).slice(0, 160);
+        stats.lastGraph = { at: new Date().toISOString(), ok: false, error: errMsg };
+        log('[echo-live] 补图 Worker 异常（不影响同步）：' + errMsg.slice(0, 120));
+        done();
+      });
+      w.on('exit', () => { done(); });
+    } catch (e) {
+      graphBusy = false;
+      const errMsg = String((e && e.message) || e).slice(0, 160);
+      stats.lastGraph = { at: new Date().toISOString(), ok: false, error: errMsg };
+    }
   }
 
+  let nextTimerAllowedAt = 0;
   async function runOnce(why) {
     if (stopped) return { skipped: 'stopped' };
     if (running) return { skipped: 'busy' };
     if (!dbPath || !sourceRoot || !scriptPath) return { skipped: 'unconfigured' };
+    // 连续失败退避（仅限 timer 自动轮次，手动触发始终立即执行）：防空源每轮白烧 12s CPU
+    if (why === 'timer' && stats.consecutiveFailures >= 2 && Date.now() < nextTimerAllowedAt) {
+      return { skipped: 'failure-backoff', retryAt: new Date(nextTimerAllowedAt).toISOString() };
+    }
     running = true;
 
     // ★ 2026-12-02 加固：进入写库子进程前先拿跨进程 meta.sqlite 单写者锁，避免与 db-sync.mjs 撞出 SQLITE_BUSY。
@@ -437,10 +482,13 @@ export function createEchoLive(o) {
         if (rec.words !== null) stats.lastWords = rec.words;
         if (rec.ok) {
           stats.consecutiveFailures = 0;
+          nextTimerAllowedAt = 0;
           if (rec.code === 'IMPORTED') stats.imported += 1; else stats.unchanged += 1;
         } else {
           stats.failed += 1;
           stats.consecutiveFailures += 1;
+          const backoffSec = Math.min(1800, intervalSec * Math.pow(2, Math.min(stats.consecutiveFailures - 1, 4)));
+          nextTimerAllowedAt = Date.now() + backoffSec * 1000;
         }
         try { setPhase('running'); } catch { /* ignore */ }
         writeReceipt(rec);
@@ -657,6 +705,8 @@ export function createEchoLive(o) {
     stopped = true;
     if (timer) { clearInterval(timer); timer = null; }
     if (child) { try { child.kill(); } catch { /* 杀不掉就算了，它会自己退 */ } child = null; }
+    if (graphWorker) { try { graphWorker.terminate(); } catch {} graphWorker = null; }
+    graphBusy = false;
     running = false;
     releaseActiveMetaLock();
     return { stopped: true, why: reason || 'stop' };

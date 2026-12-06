@@ -685,7 +685,28 @@ export function createTeamHub(deps = {}) {
 
     if (normKind === 'swarm') {
       if (!sw) return { ok: false, status: 503, code: 'SWARM_UNAVAILABLE', message: 'Swarm 引擎尚未就绪' };
-      const detail = sw.getSwarmDetail(normId, { includeKilled, includeAcked, recentBoard, logLimit });
+      let detail = null;
+      if (typeof sw.getSwarmDetail === 'function') {
+        detail = sw.getSwarmDetail(normId, { includeKilled, includeAcked, recentBoard, logLimit });
+      } else if (typeof sw.getStatus === 'function') {
+        // 兼容旧版 soul-swarm 插件（无 getSwarmDetail）：安全退回 getStatus 并构造 workers/board 视图
+        const base = sw.getStatus(normId, { includeKilled, includeAcked, recentBoard });
+        if (base && base.ok) {
+          const rosterList = Array.isArray(base.roster) ? base.roster : [];
+          const boardList = Array.isArray(base.recentBoard) ? base.recentBoard : [];
+          detail = {
+            ...base,
+            elapsedMs: safeElapsedMs(base.swarm?.createdAt, base.swarm?.terminatedAt),
+            board: boardList,
+            workers: rosterList.map((m) => ({
+              ...m,
+              logs: boardList.filter((e) => e && e.agent === m.name).slice(-logLimit),
+            })),
+          };
+        } else {
+          detail = base;
+        }
+      }
       if (!detail || !detail.ok) {
         return {
           ok: false,

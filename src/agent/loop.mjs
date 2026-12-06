@@ -1075,6 +1075,9 @@ export class AgentLoop {
       : null);
     // 回合本该结束时才到的纠偏（见循环末尾）：已落盘，提示带进下一步的包尾
     let lateSteerCount = 0;
+    // 本回合内缓存规范化工具定义，避免 120 步长循环每步重复深拷贝排序 JSON Schema（降 CPU 与 GC 分配）
+    let cachedToolsKey = '';
+    let cachedCanonicalSpecs = [];
 
     while (steps < stepCap) {
       if (signal && signal.aborted) {
@@ -1175,9 +1178,17 @@ export class AgentLoop {
         ? { id: 'runtime-context', title: '本轮运行时上下文', text: String(rawRuntimeCtx) }
         : null;
 
-      // 先取 specs() 并按工具名+schema 键字典序规范化，确保工具表跨轮跨重启 100% 逐字节一致
+      // 先取 specs() 并按工具名+schema 键字典序规范化（同回合工具表未变时直接复用缓存，降每步 CPU/GC）
       const rawSpecs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
-      const canonicalSpecs = canonicalizeTools(rawSpecs);
+      const toolsKey = rawSpecs.length + ':' + rawSpecs.map((t) => (t && t.name) || '').join('\0');
+      let canonicalSpecs;
+      if (toolsKey === cachedToolsKey) {
+        canonicalSpecs = cachedCanonicalSpecs;
+      } else {
+        canonicalSpecs = canonicalizeTools(rawSpecs);
+        cachedToolsKey = toolsKey;
+        cachedCanonicalSpecs = canonicalSpecs;
+      }
       const headerSlots = this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
         sessionIndex: rawSessionIndex,

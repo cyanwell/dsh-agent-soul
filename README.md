@@ -440,6 +440,13 @@ data/
 
 ## 更新记录
 
+### 2.2.1 智能体团队原生护栏、对话 UI 零遮挡与深度性能降载（2026-12-07）
+- **实机体验反馈热修与双端性能根治（`v2.2.1`，详见 [`release-notes-2.2.1.md`](release-notes-2.2.1.md)）**：
+  - **智能体团队默认原生 v4 护栏与插件优先升级**：`soul-swarm`（`0.5.1`）与 `agent-committee`（`0.4.2`）默认宿主切为 `soul`（原生 v4 分身），默认拦截 `antigravity`/`dsh` 外部拉起返回 `HOST_SPAWN_DISABLED` 规避反代风险；新增原生回合结束自动汇报发帖并切回 `waiting` 回调，彻底消灭假性空闲监督升级告警；`src/plugins/index.mjs` 引入 Semver 版本优先让位（旧版 `data/plugins` 不再遮蔽新版一等内置核心），`team-hub.mjs` 增加 `getSwarmDetail` 安全回退，`release.mjs` 同步 `plugins/` 至本地生产根。
+  - **对话工作台三处 UI 遮挡与本地化修复**：按顶栏/横幅扣减后的实时 `available_height` 与 `item_spacing.y` 精确分配消息区高度，根治输入框被底栏遮挡；为展开态 `Live Steps` 增加 `max_height(128.0)` 内置滚动区与「收起」按钮，永不把输入舱顶出屏幕；修复 `上下文换气整理` 徽章与文字重叠并将 `watermark` 等内部原因中文化。
+  - **桌端 GPU/CPU 与 Core 后端深度降载**：`liquid_glass.rs` 消除每卡片每帧 FBO 销毁重建与 `glGetIntegerv` 管线停顿、`main.rs` 取消流式无节制每帧空转（实机稳定态 CPU 由 `90.6%` 降至 `16.56%`，增量 GPU 功耗仅 `+0.98 W`）；Core 侧为 `envelopes.jsonl` 引入增量缓存（4.64 MB 读取 `64.18 ms → 0.90 ms`，71×）、`sync-state.json` 空轮零重写、`echo-live` 刷图迁入独立 `Worker` + 失败指数退避、以及 `AgentLoop` 同回合规范化工具表缓存。
+  - **实测与门禁基线**：Team/Swarm/Committee/Harness **64/64 PASS**、Events/v14–v16 **20/20 PASS**、ECHO/图/索引 **27/27 PASS**、Rust 桌面端 `cargo test` **223/223 PASS（0 warnings，含三档分辨率零遮挡几何断言）**、`AgentSoulNative.exe --self-check` **PASS**、`findUserPathsInBinary` **0 hits**、`privacy-guard --check-repo` **0 violations**。
+
 ### 2.2.0 旗舰视觉重塑与原生融合版（2026-12-06）
 - **AgentSoul v4 旗舰级 UI 重塑、Antigravity 交互超级拼装、Team/Cognitive 一等原生融合与 SoulRig v4 升级（`v2.2.0`，详见 [`release-notes-2.2.0.md`](release-notes-2.2.0.md)）**：
   - **一母多相旗舰原生 Rust GPU 设计系统（UI 专家团评审 `93.2/100 PASS`）**：统一 `ThemePalette` 驱动 4 套世界观主题（**星穹液态玻璃 `AstralLiquidGlass`** / **月白青釉画报 `NeoCeladonEditorial`** / **极客墨石 `KineticMonolith`** / **深海鲸鸣 `DeepSeekWhale`**），通过 WCAG 2.1 自动对比度门禁、OpenGL 3.3 液态玻璃着色器、真粗体/衬线/等宽 6 档字阶、`SpringPool` 零空转物理动效与公私双轨视觉资产体系（开源默认「大肥鱼」完整 2K 背景/微纹理/Hero/16 枚徽章 Atlas，支持本地 `skin-assets-manifest.json` 无侵入覆盖私享皮肤）。

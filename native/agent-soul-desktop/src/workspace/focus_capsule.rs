@@ -136,7 +136,7 @@ pub fn render_focus_capsule(
         0.18,
     );
 
-    // 1. 向上滑出的 Live Steps 清单卡片（仅展开时呈现）
+    // 1. 向上滑出的 Live Steps 清单卡片（仅展开时呈现；内置限高滚动区，绝不把输入舱顶出屏幕）
     if drawer_t > 0.03 && total_steps > 0 {
         ui.scope(|ui| {
             ui.multiply_opacity(drawer_t);
@@ -153,6 +153,18 @@ pub fn render_focus_capsule(
                             tp.text_primary,
                         ));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if crate::ui_kit::interactive_chip(
+                                ui,
+                                &tp,
+                                "收起",
+                                false,
+                                tp.text_secondary,
+                            )
+                            .clicked()
+                            {
+                                state.steps_drawer_open = false;
+                            }
                             semantic_badge(
                                 ui,
                                 &tp,
@@ -162,70 +174,88 @@ pub fn render_focus_capsule(
                         });
                     });
                     ui.add_space(5.0);
-                    for step in &state.steps {
-                        let st = step.status.trim().to_ascii_lowercase();
-                        let is_done = matches!(st.as_str(), "done" | "completed" | "ok");
-                        let is_run = matches!(st.as_str(), "running" | "in_progress" | "active");
-                        let is_err = matches!(st.as_str(), "error" | "failed");
-                        let dot_col = if is_done {
-                            tp.semantic_ok
-                        } else if is_run {
-                            tp.semantic_warn
-                        } else if is_err {
-                            tp.semantic_err
-                        } else {
-                            tp.text_muted
-                        };
+                    egui::ScrollArea::vertical()
+                        .id_salt("live_steps_drawer_scroll")
+                        .max_height(128.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for step in &state.steps {
+                                let st = step.status.trim().to_ascii_lowercase();
+                                let is_done =
+                                    matches!(st.as_str(), "done" | "completed" | "ok");
+                                let is_run =
+                                    matches!(st.as_str(), "running" | "in_progress" | "active");
+                                let is_err = matches!(st.as_str(), "error" | "failed");
+                                let dot_col = if is_done {
+                                    tp.semantic_ok
+                                } else if is_run {
+                                    tp.semantic_warn
+                                } else if is_err {
+                                    tp.semantic_err
+                                } else {
+                                    tp.text_muted
+                                };
 
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
-                            let c = r.center();
-                            if is_done {
-                                ui.painter().circle_filled(
-                                    c,
-                                    5.5,
-                                    palette::with_alpha(dot_col, 42),
-                                );
-                                // 纯矢量打勾对号
-                                ui.painter().line_segment(
-                                    [pos2(c.x - 3.0, c.y + 0.2), pos2(c.x - 0.8, c.y + 2.6)],
-                                    Stroke::new(1.5_f32, dot_col),
-                                );
-                                ui.painter().line_segment(
-                                    [pos2(c.x - 0.8, c.y + 2.6), pos2(c.x + 3.4, c.y - 2.4)],
-                                    Stroke::new(1.5_f32, dot_col),
-                                );
-                            } else if is_run {
-                                let p = 0.5 + 0.5 * (elapsed * 4.6).sin();
-                                ui.painter().circle_filled(
-                                    c,
-                                    5.0 + p * 1.8,
-                                    palette::with_alpha(dot_col, 72),
-                                );
-                                ui.painter().circle_filled(c, 3.0, dot_col);
-                            } else {
-                                ui.painter().circle_stroke(
-                                    c,
-                                    4.0,
-                                    Stroke::new(1.2_f32, dot_col),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let (r, _) =
+                                        ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+                                    let c = r.center();
+                                    if is_done {
+                                        ui.painter().circle_filled(
+                                            c,
+                                            5.5,
+                                            palette::with_alpha(dot_col, 42),
+                                        );
+                                        // 纯矢量打勾对号
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(c.x - 3.0, c.y + 0.2),
+                                                pos2(c.x - 0.8, c.y + 2.6),
+                                            ],
+                                            Stroke::new(1.5_f32, dot_col),
+                                        );
+                                        ui.painter().line_segment(
+                                            [
+                                                pos2(c.x - 0.8, c.y + 2.6),
+                                                pos2(c.x + 3.4, c.y - 2.4),
+                                            ],
+                                            Stroke::new(1.5_f32, dot_col),
+                                        );
+                                    } else if is_run {
+                                        let p = 0.5 + 0.5 * (elapsed * 4.6).sin();
+                                        ui.painter().circle_filled(
+                                            c,
+                                            5.0 + p * 1.8,
+                                            palette::with_alpha(dot_col, 72),
+                                        );
+                                        ui.painter().circle_filled(c, 3.0, dot_col);
+                                    } else {
+                                        ui.painter().circle_stroke(
+                                            c,
+                                            4.0,
+                                            Stroke::new(1.2_f32, dot_col),
+                                        );
+                                    }
+
+                                    let text_col = if is_done {
+                                        tp.text_secondary
+                                    } else if is_run {
+                                        tp.text_primary
+                                    } else {
+                                        tp.text_muted
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&step.title)
+                                                .size(type_scale::CAPTION)
+                                                .color(text_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                             }
-
-                            let text_col = if is_done {
-                                tp.text_secondary
-                            } else if is_run {
-                                tp.text_primary
-                            } else {
-                                tp.text_muted
-                            };
-                            ui.label(
-                                egui::RichText::new(&step.title)
-                                    .size(type_scale::CAPTION)
-                                    .color(text_col),
-                            );
                         });
-                    }
                 });
         });
         ui.add_space(5.0);
