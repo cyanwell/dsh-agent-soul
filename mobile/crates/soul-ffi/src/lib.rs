@@ -7,7 +7,9 @@
 //! - 推送走回调，所有回调都在专门的 `soul-ui-dispatch` 线程上按 FIFO 执行（§5.2）。
 //!
 //! 已实现的范围见 §8：P0 的 `open`、`info` 和运行期开关控制的调试接口（`debug_*`）；
-//! P1 的 `status`、`bootstrap_report`、`ledger_page`、`ledger_append`、`run_doctor`、`debug_stress_ledger`。
+//! P1 的 `status`、`bootstrap_report`、`ledger_page`、`ledger_append`、`run_doctor`、`debug_stress_ledger`；
+//! P2 的 `providers`、`save_provider`、`remove_provider`、`set_api_key`、`clear_api_key`、`select_model`、
+//! `probe_models`、`test_provider`。
 
 uniffi::setup_scaffolding!();
 
@@ -17,6 +19,7 @@ pub mod dispatch;
 pub mod engine;
 pub mod error;
 mod logging;
+pub mod providers;
 pub mod turn;
 pub mod types;
 
@@ -26,7 +29,8 @@ pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
 pub use turn::TurnHandle;
 pub use types::*;
 
-/// FFI 接口版本：改接口就加 1（§5.7）。P0 为 1，P1 加了账本、首装报告和快检接口，为 2。
-pub const FFI_API_VERSION: u32 = 2;
+/// FFI 接口版本：改接口就加 1（§5.7）。P0 为 1；P1 加了账本、首装报告和快检接口，为 2；
+/// P2 加了供应商与密钥接口、`EngineStatus.llm`，为 3。
+pub const FFI_API_VERSION: u32 = 3;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

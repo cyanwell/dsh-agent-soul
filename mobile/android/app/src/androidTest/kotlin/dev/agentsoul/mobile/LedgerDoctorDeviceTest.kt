@@ -158,8 +158,10 @@ class LedgerDoctorDeviceTest {
     fun deepDoctorIsCleanOnFreshRoot() = runBlocking {
         open().use { e ->
             val r = e.runDoctor(DoctorMode.DEEP)
-            val bad = r.checks.filter { it.status == CheckStatus.ERROR || it.status == CheckStatus.WARN }
+            // net（LLM 连通）不计入总判定：全新数据根上还没填 key，它报 warn 是如实的
+            val bad = r.checks.filter { it.id != "net" && (it.status == CheckStatus.ERROR || it.status == CheckStatus.WARN) }
             assertTrue(bad.toString(), bad.isEmpty())
+            assertEquals(CheckStatus.OK, r.overall)
         }
     }
 

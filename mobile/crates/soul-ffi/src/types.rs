@@ -56,6 +56,111 @@ pub struct EngineStatus {
     pub current_lead: Option<LedgerEntryView>,
     /// 首启向导是否已完成（P5 落地，之前恒为 false）。
     pub onboarding_done: bool,
+    /// 当前供应商能不能用（P2 起）。
+    pub llm: LlmReadiness,
+}
+
+// —— 供应商与密钥（P2）——
+
+/// 一个供应商的密钥状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum KeyState {
+    /// 还没存 key。
+    Missing,
+    /// 存了，并且最近一次核对能解开。
+    Stored,
+    /// 存了但解不开（换机、恢复出厂、Keystore 被清空）：需要重新输入。
+    NeedsReentry,
+    /// 本机或局域网服务，免 key。
+    NotNeeded,
+}
+
+/// 当前供应商能不能用（DESIGN.md §5.4 `LlmReadiness`）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LlmReadiness {
+    pub ready: bool,
+    pub keyless: bool,
+    /// `keystore`、`keyless` 或 `none`。
+    pub key_source: String,
+    pub provider: String,
+    pub model: String,
+    pub reasoning_effort: Option<String>,
+    /// 不能用的原因，比如「还没有填 API Key」「密钥需要重新输入」。
+    pub reason: Option<String>,
+}
+
+/// 供应商列表里的一项（绝不含密钥原文）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProviderView {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    /// 手机端已经实现了这个协议（P2 只有 openai）。
+    pub protocol_supported: bool,
+    pub base_url: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub configured: bool,
+    pub keyless: bool,
+    pub key_state: KeyState,
+    pub active: bool,
+    pub preset: bool,
+    pub custom: bool,
+    pub created_at: u64,
+}
+
+/// 保存自定义供应商（预设不能用它改；给预设存 key 用 `set_api_key`）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProviderInput {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: Option<String>,
+    pub models: Option<Vec<String>>,
+    /// 明文只在这一次调用里经过，进 Keystore 加密后就丢掉。不填表示不改 key。
+    pub api_key: Option<String>,
+}
+
+/// 选定默认供应商和模型（P2 新增，§5.3 里没有的接口）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model: String,
+    /// `off` / `low` / `medium` / `high` / `max`；不填表示不发思考参数。
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProbeInput {
+    pub protocol: String,
+    pub base_url: String,
+    /// 这次自带的 key；不填时只有已保存供应商同源才用它存的 key。
+    pub api_key: Option<String>,
+    pub provider: Option<String>,
+}
+
+/// 探测结果。连不上、鉴权没过之类在这里报（ok = false），参数不对才是错误。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProbeResult {
+    pub ok: bool,
+    pub models: Vec<String>,
+    pub endpoint: String,
+    pub error: Option<String>,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+}
+
+/// 「测试连接」成功的结果。失败一律是 `SoulError`（网络失败带 `SendPhase`）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProviderCheck {
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    /// 回复的前 80 个字。
+    pub reply_preview: String,
+    pub reasoning_chars: u32,
+    pub usage: UsageView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

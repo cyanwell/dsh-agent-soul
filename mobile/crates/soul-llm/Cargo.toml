@@ -8,8 +8,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-soul-core = { path = "../soul-core" }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "io-util", "net", "macros"] }
+tokio-util.workspace = true
+tower-service.workspace = true
 http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -19,3 +20,14 @@ rustls.workspace = true
 webpki-roots.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+zeroize.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+# 本地 TLS 测试：现场生成测试 CA 和服务器证书（只用 ring，不引 aws-lc）
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

@@ -17,8 +17,12 @@ soul-core = { path = "../soul-core" }
 soul-llm = { path = "../soul-llm" }
 uniffi = { workspace = true, features = ["macro-scaffolding", "tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-util.workspace = true
 thiserror.workspace = true
 log.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+base64.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger.workspace = true
@@ -29,4 +33,4 @@ sandbox-tests = ["soul-core/sandbox-tests"]
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

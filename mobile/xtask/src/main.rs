@@ -392,8 +392,15 @@ const fn n(group: &'static str, design: &'static str, krate: &'static str, path:
 }
 
 const CORE: &str = "soul-core";
+const LLM: &str = "soul-llm";
 const FFI: &str = "soul-ffi";
 const LATER: &str = "";
+
+/// 只在本机手动跑的测试（需要真实凭据），sandbox 只列出来、不跑。
+const MANUAL: &[(&str, &str)] = &[(
+    "P2 实网",
+    "live_deepseek：先在当前终端设 SOUL_TEST_DEEPSEEK_KEY，再 cargo test -p soul-llm --test live_deepseek -- --ignored --nocapture",
+)];
 
 /// §7.2 的五条判据，加上 §8 各阶段点名的必过测试。`path` 为空表示还没写（到期前显示为推迟）。
 const NAMED: &[Named] = &[
@@ -426,6 +433,24 @@ const NAMED: &[Named] = &[
     n("P1 必过", "authority::derived_rebuild_is_deterministic", CORE, "authority::tests::derived_rebuild_is_deterministic", 1),
     n("P1 必过", "manifest::v3_manifest_parses_and_required_slots_implemented", CORE, "manifest::tests::v3_manifest_parses_and_required_slots_implemented", 1),
     n("P1 必过", "session::actor_uuid_in_header（会话存储在 P3）", CORE, LATER, 3),
+    n("P2 必过", "SSE：\\r\\n、[DONE]、只含 usage 的块、reasoning_content", LLM, "sse::tests::crlf_reasoning_usage_only_chunk_and_done", 2),
+    n("P2 必过", "SSE：UTF-8 字符切在两块之间", LLM, "sse::tests::utf8_split_across_chunks", 2),
+    n("P2 必过", "SSE：tool_calls 按 index 拼接、坏参数保留为 __raw", LLM, "sse::tests::tool_calls_by_index_and_raw_args", 2),
+    n("P2 必过", "请求体：stream_options.include_usage、prompt_cache_key、工具排序", LLM, "body::tests::stream_options_cache_key_and_tools", 2),
+    n("P2 必过", "body::thinking_matrix_snapshots", LLM, "body::tests::thinking_matrix_snapshots", 2),
+    n("P2 必过", "downgrade::targeted_max_two_rounds", LLM, "targeted_max_two_rounds", 2),
+    n("P2 必过", "downgrade::deepseek_effort_special_case", LLM, "deepseek_effort_special_case", 2),
+    n("P2 必过", "strict_template::remembered_per_base_model", LLM, "remembered_per_base_model", 2),
+    n("P2 必过", "send_phase::before_send_retryable_after_send_unconfirmed", LLM, "before_send_retryable_after_send_unconfirmed", 2),
+    n("P2 必过", "重试口径：4xx 只重试 429、5xx 重试、中止和未配置不重试", LLM, "retry_policy_and_preflight", 2),
+    n("P2 必过", "providers::custom_validation_rules", LLM, "custom::tests::custom_validation_rules", 2),
+    n("P2 必过", "probe::limits_and_key_source", LLM, "limits_and_key_source", 2),
+    n("P2 必过", "probe::lan_allowed_metadata_blocked", LLM, "lan_allowed_metadata_blocked", 2),
+    n("P2 必过", "本地 TLS：测试 CA 能连上，webpki-roots 拒绝测试 CA", LLM, "local_ca_accepted_webpki_rejects_test_ca", 2),
+    n("P2 必过", "预设表防漂移", LLM, "presets::tests::presets_match_repo_source", 2),
+    n("P2 必过", "免 key 规则", LLM, "profile::tests::keyless_rules", 2),
+    n("P2 必过", "密钥不落明文、可用状态跟着 key 走", FFI, "api_key_never_lands_in_plaintext_and_readiness_follows", 2),
+    n("P2 必过", "密钥失效后需要重新输入", FFI, "key_invalidation_needs_reentry", 2),
 ];
 
 /// soul-core 的 `BUILD_PHASE`（这个构建要交付的阶段），从源码里读，不在这里另写一份。
@@ -440,8 +465,9 @@ fn build_phase() -> R<u8> {
 
 fn sandbox() -> R {
     let phase = build_phase()?;
-    let runs: [(&str, &[&str]); 2] = [
+    let runs: [(&str, &[&str]); 3] = [
         (CORE, &["test", "-p", "soul-core", "--features", "failpoints sandbox-tests"]),
+        (LLM, &["test", "-p", "soul-llm"]),
         (FFI, &["test", "-p", "soul-ffi", "--features", "sandbox-tests"]),
     ];
     // (crate, 测试路径) → 结果
@@ -494,9 +520,16 @@ fn sandbox() -> R {
         };
         println!("    {status:<10} {}", t.design);
     }
+    for (group, how) in MANUAL {
+        println!("  {group}\n    {:<10} {how}", "手动");
+    }
     let total = results.len();
     let passed = results.iter().filter(|(_, _, o)| o == "ok").count();
-    println!("\n两套测试共 {total} 条，通过 {passed} 条");
+    let ignored = results.iter().filter(|(_, _, o)| o.starts_with("ignored")).count();
+    println!("\n{} 套测试共 {total} 条，通过 {passed} 条，跳过（手动）{ignored} 条", runs.len());
+    if passed + ignored != total {
+        problems.push(format!("有 {} 条测试没有通过", total - passed - ignored));
+    }
     for k in failed_runs {
         problems.push(format!("{k} 的 cargo test 没有全部通过"));
     }

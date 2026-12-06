@@ -11,6 +11,7 @@ pub mod audience;
 pub mod authority;
 pub mod clock;
 pub mod components;
+pub mod config;
 pub mod doctor;
 pub mod fsx;
 pub mod install_marker;

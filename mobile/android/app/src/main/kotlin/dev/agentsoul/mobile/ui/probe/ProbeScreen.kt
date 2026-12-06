@@ -13,17 +13,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -31,9 +36,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.agentsoul.mobile.BuildConfig
 import dev.agentsoul.mobile.core.CheckStatus
 import dev.agentsoul.mobile.core.DoctorReport
 import dev.agentsoul.mobile.core.EngineInfo
+import dev.agentsoul.mobile.core.KeyState
 import dev.agentsoul.mobile.core.ReadOnlyLevel
 import dev.agentsoul.mobile.engine.TurnUiState
 
@@ -45,6 +52,7 @@ fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
     val readOnly by vm.readOnly.collectAsStateWithLifecycle()
     val ledger by vm.ledger.collectAsStateWithLifecycle()
     val doctor by vm.doctor.collectAsStateWithLifecycle()
+    val providers by vm.providers.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
 
     Scaffold { padding ->
@@ -74,6 +82,7 @@ fun ProbeScreen(vm: ProbeViewModel = viewModel()) {
                     onStress = vm::stress,
                 )
             }
+            item { ProviderCard(ui = providers, vm = vm) }
             item { DemoTurnCard(turn, onStart = vm::startDemo, onCancel = vm::cancelDemo) }
             item {
                 ButtonRow("同步 ping" to vm::ping, "异步 ping" to vm::pingAsync)
@@ -159,6 +168,70 @@ private fun LedgerCard(
                 ui.recent.forEach { e ->
                     Text("#${e.rowId} ${e.entryType} · ${e.text.take(40)}", style = MaterialTheme.typography.bodySmall)
                 }
+            }
+        }
+    }
+}
+
+private fun KeyState.label(): String = when (this) {
+    KeyState.MISSING -> "没有 key"
+    KeyState.STORED -> "key 已加密保存"
+    KeyState.NEEDS_REENTRY -> "需要重新输入"
+    KeyState.NOT_NEEDED -> "免 key"
+}
+
+@Composable
+private fun ProviderCard(ui: ProviderUi, vm: ProbeViewModel) {
+    var provider by rememberSaveable { mutableStateOf("deepseek-official") }
+    // 明文 key 只在这个输入框里待到点「保存 key」为止，提交后立刻清空；用 remember，不进可保存的界面状态
+    val key = remember { TextFieldState() }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("供应商与密钥（P2）", style = MaterialTheme.typography.titleMedium)
+            ui.readiness?.let { r ->
+                val state = if (r.ready) "可以用" else "还不能用：${r.reason}"
+                Text(
+                    "当前：${r.provider} / ${r.model} · $state",
+                    color = if (r.ready) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error,
+                )
+            }
+            OutlinedTextField(
+                value = provider,
+                onValueChange = { provider = it },
+                label = { Text("供应商 id") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedSecureTextField(
+                state = key,
+                label = { Text("API Key（加密存进 Keystore，明文不落盘）") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ButtonRow(
+                "保存 key" to {
+                    vm.saveKey(provider, key.text.toString())
+                    key.clearText()
+                },
+                "清除 key" to { vm.clearKey(provider) },
+            )
+            ButtonRow("测试连接" to { vm.testProvider(provider) }, "探测模型" to { vm.probeModels(provider) })
+            if (BuildConfig.DEBUG) {
+                ButtonRow("调试：让密钥失效" to vm::debugInvalidateKey)
+            }
+            if (ui.probed.isNotEmpty()) {
+                Text("${ui.probedFor} 上的模型（点一下选用）：", style = MaterialTheme.typography.labelMedium)
+                ui.probed.take(12).forEach { m ->
+                    TextButton(onClick = { vm.selectModel(ui.probedFor ?: provider, m) }) { Text(m) }
+                }
+            }
+            Text("供应商：", style = MaterialTheme.typography.labelMedium)
+            ui.providers.forEach { p ->
+                val proto = if (p.protocolSupported) p.protocol else "${p.protocol}（还没实现）"
+                Text(
+                    "${if (p.active) "▶ " else "· "}${p.id} · $proto · ${p.keyState.label()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (p.keyState == KeyState.NEEDS_REENTRY) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
             }
         }
     }
