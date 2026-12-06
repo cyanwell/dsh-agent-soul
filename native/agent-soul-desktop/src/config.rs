@@ -14,6 +14,21 @@ pub struct LaunchConfig {
     pub token: Option<String>,
     pub self_check: bool,
     pub auto_start_core: bool,
+    pub pet_mode: bool,
+    pub pet_wing_mode: bool,
+    pub pet_wing_session_id: Option<String>,
+    pub pet_wing_anchor: Option<[i32; 2]>,
+    pub emotion_dry_run: bool,
+    pub emotion_calibrate: bool,
+    pub dry_run_input: Option<PathBuf>,
+    pub dry_run_queries: Vec<String>,
+    pub dry_run_limit: usize,
+    pub dry_run_seed: u64,
+    pub dry_run_json: bool,
+    pub emotion_bias: Option<String>,
+    pub emotion_sens_overrides: Option<String>,
+    pub emotion_profile_path: Option<PathBuf>,
+    pub save_emotion_profile: Option<PathBuf>,
     pub app_root: Option<PathBuf>,
 }
 
@@ -37,12 +52,122 @@ impl LaunchConfig {
             .filter(|s| !s.is_empty());
         let mut self_check = false;
         let mut auto_start_core = true;
+        let mut pet_mode = false;
+        let mut pet_wing_mode = false;
+        let mut pet_wing_session_id: Option<String> = None;
+        let mut pet_wing_anchor: Option<[i32; 2]> = None;
+        let mut emotion_dry_run = false;
+        let mut emotion_calibrate = false;
+        let mut dry_run_input: Option<PathBuf> = None;
+        let mut dry_run_queries: Vec<String> = Vec::new();
+        let mut dry_run_limit: usize = 60;
+        let mut dry_run_seed: u64 = 20261205;
+        let mut dry_run_json = false;
+        let mut emotion_bias: Option<String> = None;
+        let mut emotion_sens_overrides: Option<String> = None;
+        let mut emotion_profile_path: Option<PathBuf> = None;
+        let mut save_emotion_profile: Option<PathBuf> = None;
 
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
                 "--self-check" => self_check = true,
                 "--no-autostart" => auto_start_core = false,
+                "--pet" | "--desktop-pet" => pet_mode = true,
+                "--pet-wing" => pet_wing_mode = true,
+                "--session" => {
+                    if let Some(val) = args.get(i + 1) {
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            pet_wing_session_id = Some(t.to_string());
+                        }
+                        i += 1;
+                    } else {
+                        return Err("--session 缺少会话 ID 参数".into());
+                    }
+                }
+                "--anchor" => {
+                    if let Some(val) = args.get(i + 1) {
+                        pet_wing_anchor = Some(parse_anchor_xy(val)?);
+                        i += 1;
+                    } else {
+                        return Err("--anchor 缺少坐标参数".into());
+                    }
+                }
+                "--emotion-dry-run" => emotion_dry_run = true,
+                "--emotion-calibrate" | "--calibrate-emotion" => emotion_calibrate = true,
+                "--json" => dry_run_json = true,
+                "--bias" => {
+                    if let Some(val) = args.get(i + 1) {
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            emotion_bias = Some(t.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+                "--sens" | "--sensitivity" => {
+                    if let Some(val) = args.get(i + 1) {
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            emotion_sens_overrides = Some(t.to_string());
+                        }
+                        i += 1;
+                    }
+                }
+                "--profile" => {
+                    if let Some(val) = args.get(i + 1) {
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            emotion_profile_path = Some(PathBuf::from(t));
+                        }
+                        i += 1;
+                    }
+                }
+                "--save-profile" => {
+                    if let Some(val) = args.get(i + 1) {
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            save_emotion_profile = Some(PathBuf::from(t));
+                        }
+                        i += 1;
+                    }
+                }
+                "--input" => {
+                    if let Some(val) = args.get(i + 1) {
+                        let t = val.trim();
+                        if !t.is_empty() {
+                            dry_run_input = Some(PathBuf::from(t));
+                        }
+                        i += 1;
+                    }
+                }
+                "--queries" => {
+                    if let Some(val) = args.get(i + 1) {
+                        dry_run_queries = val
+                            .split([',', '，'])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        i += 1;
+                    }
+                }
+                "--limit" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(n) = val.trim().parse::<usize>() {
+                            dry_run_limit = n.clamp(5, 300);
+                        }
+                        i += 1;
+                    }
+                }
+                "--seed" => {
+                    if let Some(val) = args.get(i + 1) {
+                        if let Ok(n) = val.trim().parse::<u64>() {
+                            dry_run_seed = n;
+                        }
+                        i += 1;
+                    }
+                }
                 "--port" => {
                     if let Some(val) = args.get(i + 1) {
                         port = val
@@ -95,6 +220,16 @@ impl LaunchConfig {
                         token = Some(t);
                     }
                 }
+                arg if arg.starts_with("--session=") => {
+                    let t = arg["--session=".len()..].trim().to_string();
+                    if !t.is_empty() {
+                        pet_wing_session_id = Some(t);
+                    }
+                }
+                arg if arg.starts_with("--anchor=") => {
+                    let val = &arg["--anchor=".len()..];
+                    pet_wing_anchor = Some(parse_anchor_xy(val)?);
+                }
                 _ => {}
             }
             i += 1;
@@ -118,9 +253,41 @@ impl LaunchConfig {
             token,
             self_check,
             auto_start_core,
+            pet_mode,
+            pet_wing_mode,
+            pet_wing_session_id,
+            pet_wing_anchor,
+            emotion_dry_run,
+            emotion_calibrate,
+            dry_run_input,
+            dry_run_queries,
+            dry_run_limit,
+            dry_run_seed,
+            dry_run_json,
+            emotion_bias,
+            emotion_sens_overrides,
+            emotion_profile_path,
+            save_emotion_profile,
             app_root,
         })
     }
+}
+
+/// 解析 `--anchor x,y` 物理像素坐标（完整支持多显示器左副屏负坐标，如 `-1840,240`）。
+pub fn parse_anchor_xy(raw: &str) -> Result<[i32; 2], String> {
+    let trimmed = raw.trim();
+    let Some((xs, ys)) = trimmed.split_once(',') else {
+        return Err(format!("无效锚点坐标参数: {raw}（格式应为 x,y）"));
+    };
+    let x = xs
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| format!("无效锚点 X 坐标: {raw}"))?;
+    let y = ys
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| format!("无效锚点 Y 坐标: {raw}"))?;
+    Ok([x, y])
 }
 
 /// 严格校验目标 API URL：仅允许本机回环 HTTP 地址（防 SSRF / 凭据注入 / CRLF 注入）。
@@ -445,5 +612,56 @@ mod tests {
     fn decode_icon_png_rejects_invalid_bytes() {
         assert!(decode_icon_png(b"").is_none());
         assert!(decode_icon_png(b"not-a-valid-png").is_none());
+    }
+
+    #[test]
+    fn phase1_pet_wing_cli_parses_session_and_negative_anchor() {
+        let args = vec![
+            "AgentSoulNative.exe".to_string(),
+            "--pet-wing".to_string(),
+            "--port".to_string(),
+            "7388".to_string(),
+            "--no-autostart".to_string(),
+            "--session".to_string(),
+            "sess_pet_42".to_string(),
+            "--anchor".to_string(),
+            "-1840,240".to_string(),
+        ];
+        let cfg = LaunchConfig::parse_from(&args, |_| None).expect("parse --pet-wing args");
+        assert!(cfg.pet_wing_mode);
+        assert!(!cfg.pet_mode);
+        assert!(!cfg.auto_start_core);
+        assert_eq!(cfg.port, 7388);
+        assert_eq!(cfg.pet_wing_session_id.as_deref(), Some("sess_pet_42"));
+        assert_eq!(cfg.pet_wing_anchor, Some([-1840, 240]));
+
+        // 等号写法与双负坐标同样支持
+        let eq_args = vec![
+            "AgentSoulNative.exe".to_string(),
+            "--pet-wing".to_string(),
+            "--session=sess_eq".to_string(),
+            "--anchor=-2560,-120".to_string(),
+        ];
+        let cfg2 = LaunchConfig::parse_from(&eq_args, |_| None).expect("parse = forms");
+        assert!(cfg2.pet_wing_mode);
+        assert_eq!(cfg2.pet_wing_session_id.as_deref(), Some("sess_eq"));
+        assert_eq!(cfg2.pet_wing_anchor, Some([-2560, -120]));
+
+        // 非法锚点报错
+        let bad_args = vec![
+            "AgentSoulNative.exe".to_string(),
+            "--pet-wing".to_string(),
+            "--anchor".to_string(),
+            "not-a-coord".to_string(),
+        ];
+        assert!(LaunchConfig::parse_from(&bad_args, |_| None).is_err());
+
+        // 常规 --pet 启动不受影响
+        let pet_args = vec!["AgentSoulNative.exe".to_string(), "--pet".to_string()];
+        let pet_cfg = LaunchConfig::parse_from(&pet_args, |_| None).expect("parse --pet");
+        assert!(pet_cfg.pet_mode);
+        assert!(!pet_cfg.pet_wing_mode);
+        assert!(pet_cfg.pet_wing_session_id.is_none());
+        assert!(pet_cfg.pet_wing_anchor.is_none());
     }
 }

@@ -3,6 +3,9 @@
 mod api;
 mod chat_panel;
 mod config;
+mod desktop_context;
+mod emotion_calibrator;
+mod emotion_dry_run;
 mod events_panel;
 mod galaxy;
 mod lifecycle;
@@ -10,11 +13,20 @@ mod live2d;
 mod models;
 mod notify;
 mod panels;
+mod pet_app;
+mod pet_capture;
+mod pet_dropcatcher;
+mod pet_hotkeys;
+mod pet_renderer;
+mod pet_tts;
+mod pet_window;
 mod self_check;
 mod settings_panel;
 mod soulrig_stage;
+mod stage_director;
 mod theme;
 mod ui_kit;
+mod voice_ptt;
 // Powertools 设计稿融合：Onyx Token + 概览侧栏 + 仪表盘浮窗
 mod onyx;
 mod powertools;
@@ -33,8 +45,9 @@ use egui::{
 use events_panel::{render_events_panel, EventsPanelState};
 use galaxy::{render_galaxy_stage, GalaxyDimension, GalaxyTelemetry};
 use lifecycle::{
-    load_desktop_theme_pref, resolve_desktop_prefs_dir, save_desktop_theme_pref, CoreLifecycle,
-    GlobalHotkeyService, SingleInstanceGuard, SingleInstanceOutcome, SystemTrayIcon, TrayAction,
+    load_desktop_theme_pref, resolve_desktop_prefs_dir, save_desktop_theme_pref,
+    spawn_sibling_mode, CoreLifecycle, GlobalHotkeyService, SingleInstanceGuard,
+    SingleInstanceOutcome, SystemTrayIcon, TrayAction, TrayMenuCommand,
 };
 use live2d::{render_live2d_stage_with_soulrig, Live2DAction, Live2DState, Live2DTextureBank};
 use models::{
@@ -103,6 +116,7 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "月璃",
     "青釉",
     "悬浮桌宠",
+    "桌宠",
     "解穿透",
     "伴随态",
     "展开主窗",
@@ -449,6 +463,28 @@ impl AgentSoulApp {
         let powertools =
             powertools::PowertoolsUi::new(&cfg.base_url, cfg.token.clone(), &prefs_dir);
 
+        let initial_focus_sid = if !cfg.pet_mode && !cfg.pet_wing_mode {
+            cfg.pet_wing_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let mut initial_tab = WorkspaceTab::Stage;
+        let mut chat = ChatPanelState::default();
+        if let Some(sid) = initial_focus_sid {
+            initial_tab = WorkspaceTab::Chat;
+            chat.sessions_drawer_open = true;
+            chat.selected_session_id = Some(sid.clone());
+            chat.frames_loading = true;
+            chat.engine_loading = true;
+            chat.ensure_loaded(&api);
+            api.fetch_session_frames(sid.clone(), 300);
+            api.fetch_harness_engine(sid);
+        }
+
         Self {
             cfg,
             prefs_dir,
@@ -457,7 +493,7 @@ impl AgentSoulApp {
             hotkey_service,
             tray_icon,
             font_report,
-            tab: WorkspaceTab::Stage,
+            tab: initial_tab,
             tab_fade_anim: 1.0,
             nav_capsule_x: 0.0,
             nav_capsule_w: 0.0,
@@ -500,7 +536,7 @@ impl AgentSoulApp {
             live2d_bank,
             soulrig,
             panels: PanelsState::default(),
-            chat: ChatPanelState::default(),
+            chat,
             events: EventsPanelState::default(),
             settings: SettingsPanelState::default(),
             toast: None,
@@ -796,7 +832,16 @@ impl AgentSoulApp {
                 }
             }
             WorkspaceTab::Chat => {
+                let was_init = self.chat.initialized;
                 self.chat.ensure_loaded(&self.api);
+                if was_init {
+                    self.chat.sessions_loading = true;
+                    if self.chat.show_archived {
+                        self.api.fetch_archived_sessions();
+                    } else {
+                        self.api.fetch_sessions();
+                    }
+                }
                 self.api.fetch_status();
             }
             WorkspaceTab::Vital => {
@@ -1487,6 +1532,11 @@ impl AgentSoulApp {
             if let Some((msg, ok)) = self.chat.apply_ext_event(&ev) {
                 self.show_toast(msg, ok);
             }
+            if !self.chat.streaming {
+                if let Some(sid) = self.chat.take_pending_frames_refresh() {
+                    self.api.fetch_session_frames(sid, 300);
+                }
+            }
             if let Some((msg, ok)) = self.events.apply_ext_event(&ev) {
                 self.show_toast(msg, ok);
             }
@@ -1643,6 +1693,9 @@ impl AgentSoulApp {
                 self.api.fetch_hmm_state(None);
             }
             WorkspaceTab::Chat => {
+                if !self.chat.show_archived {
+                    self.api.fetch_sessions();
+                }
                 self.api.fetch_status();
             }
             WorkspaceTab::Vital => {
@@ -1705,6 +1758,7 @@ impl AgentSoulApp {
         let active_accent = self.tab.accent();
         let mut switch_theme_to: Option<ThemeId> = None;
         let mut toggle_floating = false;
+        let mut launch_standalone_pet = false;
         let mut unlock_passthrough = false;
         let floating_open = self.floating_companion_open;
         let floating_passthrough = self.is_floating_passthrough();
@@ -1755,20 +1809,20 @@ impl AgentSoulApp {
                 let est_nav_w = (tab_cnt as f32) * per_tab_w + 18.0;
                 let est_right_w = if ultra_compact {
                     if self.lifecycle.is_spawned_by_self() {
-                        252.0_f32
+                        282.0_f32
                     } else {
-                        204.0_f32
+                        234.0_f32
                     }
                 } else if compact {
                     if self.lifecycle.is_spawned_by_self() {
-                        392.0_f32
+                        436.0_f32
                     } else {
-                        310.0_f32
+                        354.0_f32
                     }
                 } else if self.lifecycle.is_spawned_by_self() {
-                    580.0_f32
+                    636.0_f32
                 } else {
-                    492.0_f32
+                    548.0_f32
                 };
                 let max_safe_gap = (avail_w - est_brand_w - est_nav_w - est_right_w).max(0.0);
                 let ideal_left_gap = ((avail_w - est_nav_w) * 0.5 - est_brand_w).max(0.0);
@@ -2021,11 +2075,26 @@ impl AgentSoulApp {
                             }
                         }
 
+                        // 独立常驻透明桌宠 2.0 入口（脱离主工作台独立进程运行，关闭主窗仍可常驻）
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Sparkles),
+                            if ultra_compact { "" } else { "桌宠" },
+                            tp.accent_primary,
+                            false,
+                            self.elapsed,
+                        )
+                        .on_hover_text("启动独立常驻透明桌宠 (--pet，关闭主窗仍可常驻)")
+                        .clicked()
+                        {
+                            launch_standalone_pet = true;
+                        }
+
                         // 独立无边框透明置顶悬浮桌宠开关（与主工作台共存，支持 Ctrl+Shift+C）
                         let float_label = if ultra_compact {
                             ""
                         } else if compact {
-                            "桌宠"
+                            "悬浮"
                         } else {
                             "悬浮桌宠"
                         };
@@ -2199,11 +2268,14 @@ impl AgentSoulApp {
         if unlock_passthrough {
             self.unlock_floating_passthrough(ctx);
         }
-        if unlock_passthrough {
-            self.unlock_floating_passthrough(ctx);
-        }
         if toggle_floating {
             self.toggle_floating_companion(ctx);
+        }
+        if launch_standalone_pet {
+            match spawn_sibling_mode(true, &self.cfg) {
+                Ok(()) => self.show_toast("已唤起独立常驻透明桌宠 (--pet)", true),
+                Err(e) => self.show_toast(e, false),
+            }
         }
     }
 
@@ -2606,6 +2678,7 @@ impl AgentSoulApp {
             OpenEchoPtr(String),
             SetTheme(ThemeId),
             ToggleFloatingCompanion,
+            LaunchStandalonePet,
             ToggleMiniCompanion,
             PlayMotion(&'static str),
             NewChat,
@@ -2669,7 +2742,7 @@ impl AgentSoulApp {
             }
         }
 
-        // 3. 悬浮桌宠与伴随态
+        // 3. 悬浮桌宠、独立常驻桌宠 2.0 与伴随态
         if matches_query("悬浮桌宠 透明 置顶 companion floating pet 桌宠") {
             items.push(LingxiItem {
                 title: if self.floating_companion_open {
@@ -2682,6 +2755,16 @@ impl AgentSoulApp {
                 icon: IconKind::FloatingPet,
                 accent: tp.accent_highlight,
                 cmd: LingxiCmd::ToggleFloatingCompanion,
+            });
+        }
+        if matches_query("独立桌宠 常驻桌宠 pet standalone desktop 桌宠") {
+            items.push(LingxiItem {
+                title: "启动独立常驻透明桌宠".to_string(),
+                subtitle: "独立进程运行 · 关闭主工作台后依然常驻桌面".to_string(),
+                badge: "--pet".to_string(),
+                icon: IconKind::Sparkles,
+                accent: tp.accent_primary,
+                cmd: LingxiCmd::LaunchStandalonePet,
             });
         }
 
@@ -3079,6 +3162,13 @@ impl AgentSoulApp {
                 }
                 LingxiCmd::ToggleFloatingCompanion => {
                     self.toggle_floating_companion(ctx);
+                    self.lingxi_open = false;
+                }
+                LingxiCmd::LaunchStandalonePet => {
+                    match spawn_sibling_mode(true, &self.cfg) {
+                        Ok(()) => self.show_toast("已唤起独立常驻透明桌宠 (--pet)", true),
+                        Err(e) => self.show_toast(e, false),
+                    }
                     self.lingxi_open = false;
                 }
                 LingxiCmd::ToggleMiniCompanion => {
@@ -4462,6 +4552,24 @@ impl eframe::App for AgentSoulApp {
                 }
             }
         }
+        if let Some(cmd) = self.tray_icon.take_menu_command() {
+            match cmd {
+                TrayMenuCommand::Activate => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayMenuCommand::OpenPet => match spawn_sibling_mode(true, &self.cfg) {
+                    Ok(()) => self.show_toast("已唤起独立常驻透明桌宠 (--pet)", true),
+                    Err(e) => self.show_toast(e, false),
+                },
+                TrayMenuCommand::Quit => {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+        }
         self.handle_global_shortcuts(ctx);
         if let Some(new_theme) = self.settings.take_pending_theme_change() {
             self.apply_and_persist_theme(ctx, new_theme);
@@ -4542,11 +4650,21 @@ impl eframe::App for AgentSoulApp {
             ctx.request_repaint();
         } else if self.floating_companion_open
             || (self.tab == WorkspaceTab::Chat
+                && self.chat.telemetry_drawer_open
                 && self.chat.companion_pip_expanded
                 && self.soulrig.is_render_active())
+            || (self.tab == WorkspaceTab::Chat
+                && self.chat.stage_mode != stage_director::StageMode::Classic
+                && !(self.chat.stage_mode == stage_director::StageMode::WorkScreenShare
+                    && self.chat.pip_collapsed))
         {
-            // 透明悬浮桌宠或 Chat 实时 60fps PiP 展开时保持平滑 60fps 动画
-            ctx.request_repaint_after(Duration::from_millis(16));
+            // 透明悬浮桌宠、三机位直播舞台/展开画中画、或 Chat 实时 60fps SoulRig PiP 展开时保持平滑呼吸与动画
+            let interval_ms = if self.floating_companion_open || self.soulrig.is_render_active() {
+                16
+            } else {
+                20
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         } else if self.soulrig.is_voice_playing() {
             // 切离 Live2D 舞台期间仍保持轻量唤醒，确保播完第一时间由 poll() 回收会话并释放口型
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -4680,12 +4798,23 @@ impl eframe::App for AgentSoulApp {
                     WorkspaceTab::Chat => {
                         self.live2d_bank.ensure_loaded(ctx);
                         self.live2d_state.elapsed = self.elapsed;
-                        if self.chat.companion_pip_expanded {
+                        let chat_renders_soulrig = match self.chat.stage_mode {
+                            stage_director::StageMode::TalkLive => true,
+                            stage_director::StageMode::WorkScreenShare => {
+                                !self.chat.pip_collapsed
+                                    || (self.chat.telemetry_drawer_open
+                                        && self.chat.companion_pip_expanded)
+                            }
+                            stage_director::StageMode::Classic => {
+                                self.chat.telemetry_drawer_open && self.chat.companion_pip_expanded
+                            }
+                        };
+                        if chat_renders_soulrig {
                             stage_evaluated_this_frame = true;
                         }
                         let comp = ChatCompanionContext {
                             live2d: &mut self.live2d_state,
-                            live2d_bank: &self.live2d_bank,
+                            live2d_bank: &mut self.live2d_bank,
                             soulrig: &mut self.soulrig,
                             frame_id,
                             dt,
@@ -5303,8 +5432,42 @@ fn main() {
         std::process::exit(if report.ok { 0 } else { 1 });
     }
 
-    // Win32 单实例锁：若已有同会话主窗口在运行，已将其唤起至前台，此处静默退出
-    let _instance_guard = match SingleInstanceGuard::acquire(cfg.self_check) {
+    // 纯 Rust 情绪调试与自助校准模式（用用户真实 ECHO 历史消息自动画像调参 + 倾向灵敏度联动动作随机区间）
+    if cfg.emotion_calibrate {
+        #[cfg(windows)]
+        attach_parent_console_if_needed();
+        let report = emotion_calibrator::run_emotion_calibration(&cfg);
+        if cfg.dry_run_json {
+            let json = serde_json::to_string_pretty(&report)
+                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize\"}".to_string());
+            println!("{json}");
+        } else {
+            print!("{}", emotion_calibrator::format_calibration_report(&report));
+        }
+        std::process::exit(if report.ok { 0 } else { 1 });
+    }
+
+    // 纯 Rust 情绪导演引擎离线干跑模式（只读消费 ECHO 历史消息或 JSONL，不弹窗口、不占单实例锁）
+    if cfg.emotion_dry_run {
+        #[cfg(windows)]
+        attach_parent_console_if_needed();
+        let report = emotion_dry_run::run_emotion_dry_run(&cfg);
+        if cfg.dry_run_json {
+            let json = serde_json::to_string_pretty(&report)
+                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize\"}".to_string());
+            println!("{json}");
+        } else {
+            print!("{}", emotion_dry_run::format_human_report(&report));
+        }
+        std::process::exit(if report.ok { 0 } else { 1 });
+    }
+
+    // Win32 单实例锁：主工作台与 `--pet` 独立桌宠各自持有独立互斥锁，互不阻塞；
+    // `--pet-wing` 独立实心侧翼作为轻量子进程回退入口，不占主窗或桌宠单实例锁。
+    let _instance_guard = match SingleInstanceGuard::acquire_for_mode(
+        cfg.self_check || cfg.pet_wing_mode,
+        cfg.pet_mode,
+    ) {
         SingleInstanceOutcome::Acquired(guard) => guard,
         SingleInstanceOutcome::AlreadyRunning { .. } => {
             return;
@@ -5330,37 +5493,99 @@ fn main() {
         CoreLifecycle::offline("已禁用自动拉起 (--no-autostart)")
     };
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(format!("AgentSoul v{APP_VERSION}"))
-        .with_inner_size(Vec2::new(1360.0, 860.0))
-        .with_min_inner_size(Vec2::new(1024.0, 680.0))
-        .with_transparent(true);
-    if let Some(icon) = load_embedded_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
+    let disable_bg_hooks = cfg.self_check || cfg.pet_wing_mode;
+    let hotkey_service = GlobalHotkeyService::start_for_mode(disable_bg_hooks, cfg.pet_mode);
+    let tray_icon = SystemTrayIcon::start_for_mode(disable_bg_hooks, cfg.pet_mode);
 
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
+    let run_res = if cfg.pet_wing_mode {
+        drop(hotkey_service);
+        drop(tray_icon);
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title(format!("AgentSoul Pet Wing v{APP_VERSION}"))
+            .with_inner_size(Vec2::new(pet_window::INPUT_WING_WIDTH_DP, 168.0))
+            .with_min_inner_size(Vec2::new(340.0, 128.0))
+            .with_decorations(false)
+            .with_close_button(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_always_on_top();
+        if let Some(icon) = load_embedded_app_icon() {
+            viewport = viewport.with_icon(icon);
+        }
+        let options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "AgentSoulPetWing",
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(pet_app::PetWingApp::new(cc, cfg, api, lifecycle)))
+            }),
+        )
+    } else if cfg.pet_mode {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title(format!("AgentSoul Pet v{APP_VERSION}"))
+            .with_inner_size(Vec2::new(420.0, 620.0))
+            .with_min_inner_size(Vec2::new(220.0, 320.0))
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_taskbar(false)
+            .with_always_on_top();
+        if let Some(icon) = load_embedded_app_icon() {
+            viewport = viewport.with_icon(icon);
+        }
+        let options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "AgentSoulPet",
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(pet_app::PetApp::new(
+                    cc,
+                    cfg,
+                    api,
+                    lifecycle,
+                    hotkey_service,
+                    tray_icon,
+                )))
+            }),
+        )
+    } else {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title(format!("AgentSoul v{APP_VERSION}"))
+            .with_inner_size(Vec2::new(1360.0, 860.0))
+            .with_min_inner_size(Vec2::new(1024.0, 680.0))
+            .with_transparent(true);
+        if let Some(icon) = load_embedded_app_icon() {
+            viewport = viewport.with_icon(icon);
+        }
+
+        let options = eframe::NativeOptions {
+            viewport,
+            ..Default::default()
+        };
+
+        eframe::run_native(
+            "AgentSoulNative",
+            options,
+            Box::new(move |cc| {
+                Ok(Box::new(AgentSoulApp::new(
+                    cc,
+                    cfg,
+                    api,
+                    lifecycle,
+                    hotkey_service,
+                    tray_icon,
+                )))
+            }),
+        )
     };
-
-    let hotkey_service = GlobalHotkeyService::start(cfg.self_check);
-    let tray_icon = SystemTrayIcon::start(cfg.self_check);
-
-    let run_res = eframe::run_native(
-        "AgentSoulNative",
-        options,
-        Box::new(move |cc| {
-            Ok(Box::new(AgentSoulApp::new(
-                cc,
-                cfg,
-                api,
-                lifecycle,
-                hotkey_service,
-                tray_icon,
-            )))
-        }),
-    );
     drop(_instance_guard);
     if let Err(e) = run_res {
         #[cfg(windows)]

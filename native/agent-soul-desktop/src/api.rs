@@ -1,12 +1,13 @@
 use crate::config::validate_target_url;
 use crate::models::{
-    AnswerQuestionResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
+    AnswerQuestionResponse, AttachmentRefDto, AttachmentStageResponseDto, AurabotStatusResponse,
+    AutonomyResponse, AvatarsListResponse,
     CleanupResponse, ConfigSaveResponse, ConfigViewResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
     EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
     EchoSentinelResponse, EventsResponse, FederationDeliverResponse, FederationMessagesResponse,
     FederationPeersResponse, FederationSendRequest, FederationWorkspacesResponse,
-    GenericActionResponse, GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse,
+    GenericActionResponse, GrantReadPathsResponseDto, GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse,
     HarnessCompactResponse, HarnessStatusResponse, HarnessSteerResponse, HarnessesResponse,
     HealthResponse, HmmActionResponse, HmmCandidateDecideResponse, HmmCandidatesResponse,
     HmmObserveResponse, HmmStateResponse, HuanqiAutoResponse, HuanqiInterveneResponse,
@@ -180,6 +181,49 @@ pub enum ApiEvent {
 pub enum ApiExtEvent {
     // ── 1. 真 SSE 流式对话 / 会话 / Harness Steer & Abort / Prompt ──
     TurnStream(TurnStreamEvent),
+    CompanionState(Result<crate::models::CompanionStateResponse, String>),
+    CompanionPersona(Result<crate::models::CompanionPersonaResponse, String>),
+    CompanionPersonaSaved(Result<crate::models::CompanionPersonaResponse, String>),
+    CompanionConfigSaved(Result<crate::models::CompanionStateResponse, String>),
+    CompanionAsrResult(Result<crate::models::CompanionAsrResponse, String>),
+    CompanionBusCommands(Result<crate::models::CompanionBusCommandsResponse, String>),
+    CompanionBusInvoked(Result<crate::models::CompanionBusInvokeResponse, String>),
+    /// 探测 Soul 官方语音播报接口状态 (`GET /api/notify/status`)
+    PetNotifyStatus(crate::pet_tts::PetTtsCapability),
+    /// 通过 Soul 官方 `POST /api/notify/tts` + `GET /api/notify/audio/<id>` 合成并拉取的 WAV
+    PetTtsAudioReady {
+        seq: u64,
+        result: Result<(String, Vec<u8>), String>,
+    },
+    /// Batch 2：多会话并发状态监听实时快照
+    CompanionWatchSnapshot(crate::models::CompanionWatchSnapshotDto),
+    /// Batch 2：LLM 自主决策生成的主动提醒
+    CompanionWatchReminder(crate::models::CompanionWatchReminderDto),
+    /// Batch 2：模拟试测提醒回执
+    CompanionWatchTestResult(Result<Option<crate::models::CompanionWatchReminderDto>, String>),
+    /// 宿主静默 P3 电脑状态上报回执（供设置小窗实时展示感知状态）
+    CompanionDesktopReportAck(Result<crate::models::CompanionDesktopReportAckDto, String>),
+    /// 宿主静默 P3 休闲搭话一键试测回执
+    CompanionDesktopTestResult(Result<Option<crate::models::CompanionWatchReminderDto>, String>),
+    /// Phase 1：后台委派状态快照（`GET /api/companion/delegation/status` 或监听流推送）
+    CompanionDelegationStatus(Result<crate::models::DelegationStatusDto, String>),
+    /// Phase 1：显式切换双脑模式回执（`POST /api/companion/brain-mode`）
+    CompanionBrainModeSet(Result<crate::models::DelegationActionResponseDto, String>),
+    /// Phase 1：中止后台委派任务回执（`POST /api/companion/delegation/abort`）
+    CompanionDelegationAborted(Result<crate::models::DelegationActionResponseDto, String>),
+    /// Phase 1：替换排队中的委派任务回执（`POST /api/companion/delegation/replace`）
+    CompanionDelegationReplaced(Result<crate::models::DelegationActionResponseDto, String>),
+    /// Phase 1：关闭柔接管面板并触发 0-LLM 回灌回执（`POST /api/companion/delegation/close-modal`）
+    CompanionDelegationModalClosed(Result<crate::models::CloseModalResponseDto, String>),
+    /// Phase 2：0-Token 多模态暂存图片异步上传回执（`POST /api/attachments/stage`）
+    AttachmentStaged {
+        client_id: String,
+        result: Result<AttachmentRefDto, String>,
+    },
+    /// Phase 2：会话级外部只读路径白名单授权回执（`POST /api/companion/grant-read-paths`）
+    ReadPathsGranted {
+        result: Result<GrantReadPathsResponseDto, String>,
+    },
     TurnSteer(Result<HarnessSteerResponse, String>),
     TurnAbort(Result<HarnessAbortResponse, String>),
     Sessions(Result<SessionsListResponse, String>),
@@ -336,6 +380,8 @@ pub struct ApiHub {
     tx_ext: Sender<ApiExtEvent>,
     rx_ext: Receiver<ApiExtEvent>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    watch_started: Arc<std::sync::atomic::AtomicBool>,
+    watch_ignore_session: Arc<Mutex<Option<String>>>,
 }
 
 impl ApiHub {
@@ -360,6 +406,8 @@ impl ApiHub {
             tx_ext,
             rx_ext,
             repaint_ctx: Arc::new(Mutex::new(None)),
+            watch_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            watch_ignore_session: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -412,6 +460,102 @@ impl ApiHub {
                 Duration::from_millis(900),
             )
             .await;
+        });
+    }
+
+    /// Phase 0 受控附件二进制暂存上传：`POST /api/attachments/stage`。
+    /// - 以 raw binary 流直传，不经过 JSON base64 膨胀；
+    /// - 强制走 `x-soul-token` 鉴权头，携带 `Content-Type: <mime>` 及可选 `x-attachment-filename` / `x-session-id`；
+    /// - 精确解析 200 / 413 / 415 / 401 等结构化回执。
+    #[allow(dead_code)]
+    pub fn stage_attachment_bytes(
+        &self,
+        bytes: Vec<u8>,
+        mime: &str,
+        filename: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<AttachmentRefDto, String> {
+        let cfg = Arc::clone(&self.cfg);
+        let mime_owned = mime.trim().to_string();
+        let filename_owned = filename.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let session_owned = session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+        self.rt.block_on(async move {
+            stage_attachment_bytes_async(&cfg, bytes, mime_owned, filename_owned, session_owned)
+                .await
+        })
+    }
+
+    /// Phase 2：异步非阻塞暂存多模态图片附件（`POST /api/attachments/stage`，0 LLM 调用）。
+    #[allow(dead_code)]
+    pub fn stage_attachment_async(
+        &self,
+        client_id: String,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+    ) {
+        self.stage_attachment_async_with_session(client_id, filename, mime, bytes, None);
+    }
+
+    /// Phase 2：异步非阻塞暂存多模态图片附件（可选绑定会话 ID，通过 `ApiExtEvent::AttachmentStaged` 回传）。
+    #[allow(dead_code)]
+    pub fn stage_attachment_async_with_session(
+        &self,
+        client_id: String,
+        filename: String,
+        mime: String,
+        bytes: Vec<u8>,
+        session_id: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let filename_owned = Some(filename.trim().to_string()).filter(|s| !s.is_empty());
+        let session_owned = session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.rt.spawn(async move {
+            let res =
+                stage_attachment_bytes_async(&cfg, bytes, mime, filename_owned, session_owned)
+                    .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AttachmentStaged {
+                    client_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// Phase 2：登记会话级只读外部路径白名单（`POST /api/companion/grant-read-paths`，Header-only `X-Soul-Token`）。
+    #[allow(dead_code)]
+    pub fn grant_read_paths(&self, session_id: String, paths: Vec<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let clean_paths: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "sessionId": session_id,
+                "paths": clean_paths,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<GrantReadPathsResponseDto>(
+                &cfg,
+                Method::POST,
+                "/api/companion/grant-read-paths",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ReadPathsGranted { result: res });
         });
     }
 
@@ -2696,6 +2840,671 @@ impl ApiHub {
 
     /// 拉取完整可选模型目录、按供应商分组与 5 档思考强度（`GET /api/models`，零密钥回显）。
     #[allow(dead_code)]
+    #[allow(dead_code)]
+    pub fn fetch_companion_state(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<crate::models::CompanionStateResponse>(
+                &cfg,
+                Method::GET,
+                "/api/companion/state",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionState(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_companion_bus_commands(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<crate::models::CompanionBusCommandsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/companion/bus/commands",
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionBusCommands(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn invoke_companion_bus_command(
+        &self,
+        command: String,
+        args: String,
+        raw_text: String,
+        session_id: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("command".to_string(), Value::String(command));
+            obj.insert("args".to_string(), Value::String(args));
+            obj.insert("rawText".to_string(), Value::String(raw_text));
+            obj.insert("source".to_string(), Value::String("pet-input".to_string()));
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                obj.insert("sessionId".to_string(), Value::String(sid));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::CompanionBusInvokeResponse>(
+                &cfg,
+                Method::POST,
+                "/api/companion/bus/invoke",
+                Some(body),
+                Duration::from_secs(18),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionBusInvoked(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_companion_persona(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<crate::models::CompanionPersonaResponse>(
+                &cfg,
+                Method::GET,
+                "/api/companion/persona",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionPersona(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn save_companion_persona(&self, text: String, persona_mode: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "text": text,
+                "personaMode": persona_mode,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::CompanionPersonaResponse>(
+                &cfg,
+                Method::POST,
+                "/api/companion/persona",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionPersonaSaved(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn save_companion_config(&self, prefs: crate::models::CompanionPrefsDto) {
+        self.save_companion_config_with_asr_key(prefs, None);
+    }
+
+    #[allow(dead_code)]
+    pub fn save_companion_config_with_asr_key(
+        &self,
+        prefs: crate::models::CompanionPrefsDto,
+        asr_api_key: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut val = serde_json::to_value(&prefs).unwrap_or_else(|_| json!({}));
+            if let Some(key) = asr_api_key {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("asrApiKey".to_string(), Value::String(key));
+                }
+            }
+            let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::CompanionStateResponse>(
+                &cfg,
+                Method::POST,
+                "/api/companion/config",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionConfigSaved(res));
+        });
+    }
+
+    #[allow(dead_code)]
+    pub fn transcribe_companion_audio(&self, wav_bytes: Vec<u8>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let b64 = encode_base64_standard(&wav_bytes);
+            let body = serde_json::to_vec(&json!({ "audioBase64": b64 }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::CompanionAsrResponse>(
+                &cfg,
+                Method::POST,
+                "/api/companion/asr",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionAsrResult(res));
+        });
+    }
+
+    /// 探测当前 Soul 内核是否提供官方 `/api/notify/status` 语音播报接口（404 时清晰上报 Unsupported，不自建替代接口）
+    #[allow(dead_code)]
+    pub fn probe_notify_tts_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let cap = match http_request(
+                &cfg,
+                Method::GET,
+                "/api/notify/status",
+                None,
+                Duration::from_secs(4),
+            )
+            .await
+            {
+                Ok((status, bytes)) if status.is_success() => {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if ok {
+                        let tts = v.get("tts");
+                        let engine = tts
+                            .and_then(|t| t.get("engine"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("local")
+                            .to_string();
+                        let local_available = tts
+                            .and_then(|t| t.get("localAvailable"))
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let api_configured = tts
+                            .and_then(|t| t.get("apiConfigured"))
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        crate::pet_tts::PetTtsCapability::Available {
+                            engine,
+                            local_available,
+                            api_configured,
+                        }
+                    } else {
+                        crate::pet_tts::PetTtsCapability::Unsupported(
+                            "状态响应无效".to_string(),
+                        )
+                    }
+                }
+                Ok((status, _)) if status == StatusCode::NOT_FOUND => {
+                    crate::pet_tts::PetTtsCapability::Unsupported("内核版本暂未内置 /api/notify".to_string())
+                }
+                Ok((status, _)) => crate::pet_tts::PetTtsCapability::Unsupported(format!(
+                    "HTTP {}",
+                    status.as_u16()
+                )),
+                Err(_) => {
+                    crate::pet_tts::PetTtsCapability::Unsupported("暂未连接到内核".to_string())
+                }
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::PetNotifyStatus(cap));
+        });
+    }
+
+    /// 复用 Soul 官方 `POST /api/notify/tts` 合成语音，随后 `GET /api/notify/audio/<id>` 拉取 WAV
+    #[allow(dead_code)]
+    pub fn synthesize_pet_tts_via_soul(&self, seq: u64, text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "text": text }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let result: Result<(String, Vec<u8>), String> = async {
+                let (status, bytes) = http_request(
+                    &cfg,
+                    Method::POST,
+                    "/api/notify/tts",
+                    Some(body),
+                    Duration::from_secs(20),
+                )
+                .await?;
+                if status == StatusCode::NOT_FOUND {
+                    return Err("内核未提供 /api/notify/tts 语音接口".to_string());
+                }
+                let val: serde_json::Value =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("解析 TTS 响应失败: {e}"))?;
+                if !status.is_success() {
+                    let msg = val
+                        .get("error")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("语音合成失败");
+                    return Err(msg.to_string());
+                }
+                let audio_url = val
+                    .get("url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !audio_url.starts_with("/api/notify/audio/") {
+                    return Err("内核未返回有效的语音音频地址".to_string());
+                }
+                let (a_status, wav_bytes) = http_request(
+                    &cfg,
+                    Method::GET,
+                    &audio_url,
+                    None,
+                    Duration::from_secs(15),
+                )
+                .await?;
+                if !a_status.is_success() || wav_bytes.len() < 44 {
+                    return Err(format!("获取语音音频失败 (HTTP {})", a_status.as_u16()));
+                }
+                Ok((audio_url, wav_bytes))
+            }
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::PetTtsAudioReady { seq, result },
+            );
+        });
+    }
+
+    /// 登记桌宠自身陪伴会话 ID，通知后端多会话监听总线彻底屏蔽，防自我套娃
+    #[allow(dead_code)]
+    pub fn set_companion_watch_ignore_session(&self, sid: Option<String>) {
+        if let Ok(mut g) = self.watch_ignore_session.lock() {
+            *g = sid.clone();
+        }
+        let Some(id) = sid.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let path = format!(
+                "/api/companion/watch/state?ignoreSession={}",
+                encode_query_component(&id)
+            );
+            if let Ok(snap) = request_json_lenient::<crate::models::CompanionWatchSnapshotDto>(
+                &cfg,
+                Method::GET,
+                &path,
+                None,
+                Duration::from_secs(4),
+            )
+            .await
+            {
+                if snap.ok {
+                    send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionWatchSnapshot(snap));
+                }
+            }
+        });
+    }
+
+    /// 启动长驻断线重连 SSE 监听流 (`GET /api/companion/watch/stream`)，零阻塞推送多会话焦点与 LLM 提醒
+    #[allow(dead_code)]
+    pub fn start_companion_watch_stream(&self, ignore_session: Option<String>) {
+        if let Ok(mut g) = self.watch_ignore_session.lock() {
+            *g = ignore_session;
+        }
+        if self
+            .watch_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ignore_slot = Arc::clone(&self.watch_ignore_session);
+
+        self.rt.spawn(async move {
+            let mut backoff_sec: u64 = 1;
+            loop {
+                let ignore_q = ignore_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|s| !s.trim().is_empty());
+                let path = match ignore_q {
+                    Some(id) => format!(
+                        "/api/companion/watch/stream?ignoreSession={}",
+                        encode_query_component(&id)
+                    ),
+                    None => "/api/companion/watch/stream".to_string(),
+                };
+
+                let stream_outcome = run_companion_watch_sse_once(
+                    &cfg,
+                    &path,
+                    &tx_ext,
+                    &repaint,
+                )
+                .await;
+
+                match stream_outcome {
+                    WatchSseExit::HealthyDrop => {
+                        backoff_sec = 1;
+                    }
+                    WatchSseExit::Unsupported => {
+                        tokio::time::sleep(Duration::from_secs(45)).await;
+                        continue;
+                    }
+                    WatchSseExit::Error => {
+                        backoff_sec = (backoff_sec * 2).min(15);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
+            }
+        });
+    }
+
+    /// 触发一次多会话监听模拟提醒（`POST /api/companion/watch/test`），方便设置窗一键验收
+    #[allow(dead_code)]
+    pub fn trigger_companion_watch_test(
+        &self,
+        event_type: String,
+        title: String,
+        detail: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "eventType": event_type,
+                "title": title,
+                "detail": detail,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res: Result<Option<crate::models::CompanionWatchReminderDto>, String> = async {
+                let (status, bytes) = http_request(
+                    &cfg,
+                    Method::POST,
+                    "/api/companion/watch/test",
+                    Some(body),
+                    Duration::from_secs(15),
+                )
+                .await?;
+                let val: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("解析响应失败: {e}"))?;
+                if !status.is_success() {
+                    let msg = val
+                        .get("error")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("试测请求失败");
+                    return Err(msg.to_string());
+                }
+                let latest = val
+                    .get("latestReminder")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| {
+                        serde_json::from_value::<crate::models::CompanionWatchReminderDto>(
+                            v.clone(),
+                        )
+                        .ok()
+                    });
+                Ok(latest)
+            }
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionWatchTestResult(res));
+        });
+    }
+
+    /// 轻量异步上报经源头脱敏的三层桌面状态快照（`POST /api/companion/desktop/report`）
+    #[allow(dead_code)]
+    pub fn report_desktop_context(&self, sample: crate::desktop_context::DesktopContextSample) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&sample).unwrap_or_else(|_| b"{}".to_vec());
+            let res: Result<crate::models::CompanionDesktopReportAckDto, String> = async {
+                let (status, bytes) = http_request(
+                    &cfg,
+                    Method::POST,
+                    "/api/companion/desktop/report",
+                    Some(body),
+                    Duration::from_secs(4),
+                )
+                .await?;
+                if !status.is_success() {
+                    return Err(format!("HTTP {}", status.as_u16()));
+                }
+                serde_json::from_slice(&bytes).map_err(|e| format!("解析桌面状态回执失败: {e}"))
+            }
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDesktopReportAck(res));
+        });
+    }
+
+    /// 触发一次基于当前电脑真实三层状态（含内置 B 站解析）的休闲搭话试测（`POST /api/companion/desktop/test`）
+    #[allow(dead_code)]
+    pub fn trigger_companion_desktop_test(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res: Result<Option<crate::models::CompanionWatchReminderDto>, String> = async {
+                let (status, bytes) = http_request(
+                    &cfg,
+                    Method::POST,
+                    "/api/companion/desktop/test",
+                    Some(b"{}".to_vec()),
+                    Duration::from_secs(20),
+                )
+                .await?;
+                let val: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("解析响应失败: {e}"))?;
+                if !status.is_success() {
+                    let msg = val
+                        .get("error")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("试测休闲搭话失败");
+                    return Err(msg.to_string());
+                }
+                let rem = val
+                    .get("reminder")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| {
+                        serde_json::from_value::<crate::models::CompanionWatchReminderDto>(
+                            v.clone(),
+                        )
+                        .ok()
+                    });
+                Ok(rem)
+            }
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDesktopTestResult(res));
+        });
+    }
+
+    /// Phase 1：拉取双脑与后台委派队列实时状态（`GET /api/companion/delegation/status`，携带 `x-soul-token`）。
+    #[allow(dead_code)]
+    pub fn fetch_delegation_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<crate::models::DelegationStatusDto>(
+                &cfg,
+                Method::GET,
+                "/api/companion/delegation/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDelegationStatus(res));
+        });
+    }
+
+    /// Phase 1：显式切换桌宠双脑模式并同步柔接管展开状态以抑制后端 SessionWatcher 自扰（`POST /api/companion/brain-mode`）。
+    #[allow(dead_code)]
+    pub fn set_companion_brain_mode(
+        &self,
+        brain_mode: String,
+        bound_session_id: Option<String>,
+        modal_expanded: Option<bool>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("brainMode".to_string(), Value::String(brain_mode));
+            if let Some(sid) = bound_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("boundSessionId".to_string(), Value::String(sid.to_string()));
+            }
+            if let Some(expanded) = modal_expanded {
+                obj.insert("modalExpanded".to_string(), Value::Bool(expanded));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::DelegationActionResponseDto>(
+                &cfg,
+                Method::POST,
+                "/api/companion/brain-mode",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionBrainModeSet(res));
+        });
+    }
+
+    /// Phase 1：中止当前运行中的后台委派任务，并按需顺位拉起排队中的下一条任务（`POST /api/companion/delegation/abort`）。
+    #[allow(dead_code)]
+    pub fn abort_delegated_task(&self, task_id: Option<String>, run_queued_next: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            if let Some(tid) = task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("taskId".to_string(), Value::String(tid.to_string()));
+            }
+            obj.insert("runQueuedNext".to_string(), Value::Bool(run_queued_next));
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::DelegationActionResponseDto>(
+                &cfg,
+                Method::POST,
+                "/api/companion/delegation/abort",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDelegationAborted(res));
+        });
+    }
+
+    /// Phase 1：在满队（1 running + 1 queued）时显式替换排队槽中的任务（`POST /api/companion/delegation/replace`）。
+    #[allow(dead_code)]
+    pub fn replace_queued_delegated_task(
+        &self,
+        foreground_sid: String,
+        raw_user_input: String,
+        emotion: Option<String>,
+        reply_to_user: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("foregroundSid".to_string(), Value::String(foreground_sid));
+            obj.insert("rawUserInput".to_string(), Value::String(raw_user_input));
+            if let Some(emo) = emotion
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("emotion".to_string(), Value::String(emo.to_string()));
+            }
+            if let Some(reply) = reply_to_user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("replyToUser".to_string(), Value::String(reply.to_string()));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::DelegationActionResponseDto>(
+                &cfg,
+                Method::POST,
+                "/api/companion/delegation/replace",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDelegationReplaced(res));
+        });
+    }
+
+    /// Phase 1：关闭柔接管弹窗并触发 0-LLM 摘要回灌至前台陪伴会话（`POST /api/companion/delegation/close-modal`）。
+    #[allow(dead_code)]
+    pub fn close_delegation_modal(
+        &self,
+        task_id: String,
+        foreground_sid: String,
+        summary_note: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("taskId".to_string(), Value::String(task_id));
+            obj.insert("foregroundSid".to_string(), Value::String(foreground_sid));
+            if let Some(note) = summary_note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("summaryNote".to_string(), Value::String(note.to_string()));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<crate::models::CloseModalResponseDto>(
+                &cfg,
+                Method::POST,
+                "/api/companion/delegation/close-modal",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::CompanionDelegationModalClosed(res),
+            );
+        });
+    }
+
     pub fn fetch_models(&self) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
@@ -3481,6 +4290,47 @@ async fn run_turn_sse_stream(
             payload_obj.insert("images".into(), Value::Array(arr));
         }
     }
+    if let Some(prof) = req
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload_obj.insert("profile".into(), json!(prof));
+    }
+    if let Some(mt) = req.max_output_tokens {
+        payload_obj.insert("maxOutputTokens".into(), json!(mt));
+    }
+    if let Some(tp) = req
+        .tool_policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload_obj.insert("toolPolicy".into(), json!(tp));
+    }
+    if let Some(co) = &req.companion_options {
+        if let Ok(v) = serde_json::to_value(co) {
+            payload_obj.insert("companionOptions".into(), v);
+        }
+    }
+    if let Some(atts) = req.attachments.as_ref().filter(|v| !v.is_empty()) {
+        if let Ok(v) = serde_json::to_value(atts) {
+            payload_obj.insert("attachments".into(), v);
+        }
+    }
+    if !req.granted_read_paths.is_empty() {
+        let cleaned: Vec<&str> = req
+            .granted_read_paths
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            payload_obj.insert("grantedReadPaths".into(), json!(cleaned));
+        }
+    }
     let payload = serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default();
 
     let connect_fut = async {
@@ -3610,6 +4460,30 @@ async fn run_turn_sse_stream(
 /// 宽容 JSON 请求器：即使服务端返回 400/404/409/503，只要响应体是可反序列化为 `T` 的结构化业务回执就透传 `Ok(T)`，
 /// 否则返回 `Err(extract_error_text(...))`；绝不回显任何请求体内容或密钥。
 #[allow(dead_code)]
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 async fn request_json_lenient<T: serde::de::DeserializeOwned>(
     cfg: &ApiClientConfig,
     method: Method,
@@ -3707,6 +4581,156 @@ async fn post_json_value(
     Ok(json!({ "ok": true }))
 }
 
+enum WatchSseExit {
+    HealthyDrop,
+    Unsupported,
+    Error,
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+async fn run_companion_watch_sse_once(
+    cfg: &ApiClientConfig,
+    path_and_query: &str,
+    tx_ext: &Sender<ApiExtEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) -> WatchSseExit {
+    let Ok(safe_base) = validate_target_url(&cfg.base_url) else {
+        return WatchSseExit::Error;
+    };
+    let Ok(parsed) = Url::parse(&safe_base) else {
+        return WatchSseExit::Error;
+    };
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port_or_known_default().unwrap_or(7310);
+    let connect_addr = format!("{host}:{port}");
+    let host_header = format!("{host}:{port}");
+
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(6),
+        TcpStream::connect(&connect_addr),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        _ => return WatchSseExit::Error,
+    };
+
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = match tokio::time::timeout(
+        Duration::from_secs(6),
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        _ => return WatchSseExit::Error,
+    };
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri(path_and_query)
+        .header("Host", host_header)
+        .header("Accept", "text/event-stream")
+        .header("Cache-Control", "no-cache");
+    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        builder = builder.header("X-Soul-Token", tok.trim());
+    }
+    let Ok(req) = builder.body(Full::new(Bytes::new())) else {
+        return WatchSseExit::Error;
+    };
+
+    let resp = match tokio::time::timeout(Duration::from_secs(6), sender.send_request(req)).await {
+        Ok(Ok(r)) => r,
+        _ => return WatchSseExit::Error,
+    };
+
+    let status = resp.status();
+    if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+        return WatchSseExit::Unsupported;
+    }
+    if !status.is_success() {
+        return WatchSseExit::Error;
+    }
+
+    let connected_at = std::time::Instant::now();
+    let mut body = resp.into_body();
+    let mut parser = crate::notify::sse::SseParser::new();
+
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(45), body.frame()).await;
+        match next {
+            Ok(Some(Ok(frame))) => {
+                if let Some(chunk) = frame.data_ref() {
+                    for item in parser.push(chunk) {
+                        if let crate::notify::sse::SseItem::Event { event, data, .. } = item {
+                            let ev_name = event.trim();
+                            if ev_name == "watch_snapshot" {
+                                if let Ok(snap) = serde_json::from_str::<
+                                    crate::models::CompanionWatchSnapshotDto,
+                                >(&data)
+                                {
+                                    send_ext(
+                                        tx_ext,
+                                        repaint,
+                                        ApiExtEvent::CompanionWatchSnapshot(snap),
+                                    );
+                                }
+                            } else if ev_name == "watch_reminder" {
+                                if let Ok(rem) = serde_json::from_str::<
+                                    crate::models::CompanionWatchReminderDto,
+                                >(&data)
+                                {
+                                    send_ext(
+                                        tx_ext,
+                                        repaint,
+                                        ApiExtEvent::CompanionWatchReminder(rem),
+                                    );
+                                }
+                            } else if ev_name == "delegation_status" {
+                                if let Ok(mut st) = serde_json::from_str::<
+                                    crate::models::DelegationStatusDto,
+                                >(&data)
+                                {
+                                    if st.error.is_none() {
+                                        st.ok = true;
+                                    }
+                                    send_ext(
+                                        tx_ext,
+                                        repaint,
+                                        ApiExtEvent::CompanionDelegationStatus(Ok(st)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) | Ok(Some(Err(_))) | Err(_) => {
+                return if connected_at.elapsed() >= Duration::from_secs(15) {
+                    WatchSseExit::HealthyDrop
+                } else {
+                    WatchSseExit::Error
+                };
+            }
+        }
+    }
+}
+
 /// 纯本机 HTTP/1.1 请求执行器（基于 tokio + hyper + hyper-util，零 OpenSSL 依赖）
 pub async fn http_request(
     cfg: &ApiClientConfig,
@@ -3760,6 +4784,212 @@ pub async fn http_request(
             .send_request(req)
             .await
             .map_err(|e| format!("请求发送失败: {e}"))?;
+        let status = resp.status();
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("读取响应体失败: {e}"))?;
+        Ok::<(StatusCode, Vec<u8>), String>((status, collected.to_bytes().to_vec()))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("请求超时 ({}ms): {path_and_query}", timeout.as_millis()))?
+}
+
+#[allow(dead_code)]
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c.is_ascii() && !matches!(c, '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[allow(dead_code)]
+fn encode_header_value_safe(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed
+        .bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'\r' | b'\n'))
+        && !trimmed.contains('%')
+    {
+        trimmed.to_string()
+    } else {
+        encode_query_component(trimmed)
+    }
+}
+
+#[allow(dead_code)]
+fn parse_attachment_stage_response(
+    status: StatusCode,
+    resp_body: &[u8],
+) -> Result<AttachmentRefDto, String> {
+    let parsed_opt = serde_json::from_slice::<AttachmentStageResponseDto>(resp_body).ok();
+    if status.is_success() {
+        let parsed = parsed_opt
+            .ok_or_else(|| format!("解析附件暂存响应失败 (HTTP {})", status.as_u16()))?;
+        if parsed.ok {
+            if let Some(att) = parsed.attachment {
+                return Ok(att);
+            }
+            return Err("附件暂存响应缺少 attachment 字段".to_string());
+        }
+        let code_prefix = parsed
+            .code
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|c| format!("[{c}] "))
+            .unwrap_or_default();
+        let err = parsed
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| parsed.why.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "服务端拒绝暂存附件".to_string());
+        return Err(format!("HTTP {} · {code_prefix}{err}", status.as_u16()));
+    }
+
+    if let Some(parsed) = parsed_opt {
+        let code_prefix = parsed
+            .code
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|c| format!("[{c}] "))
+            .unwrap_or_default();
+        let detail = parsed
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| parsed.why.filter(|s| !s.trim().is_empty()));
+        if let Some(err) = detail {
+            return Err(format!("HTTP {} · {code_prefix}{err}", status.as_u16()));
+        }
+        if !code_prefix.is_empty() {
+            return Err(format!(
+                "HTTP {} · {code_prefix}{}",
+                status.as_u16(),
+                default_attachment_stage_error(status)
+            ));
+        }
+    }
+
+    let extracted = extract_error_text(status, resp_body);
+    if extracted == format!("HTTP {}", status.as_u16()) {
+        Err(format!(
+            "HTTP {} · {}",
+            status.as_u16(),
+            default_attachment_stage_error(status)
+        ))
+    } else {
+        Err(extracted)
+    }
+}
+
+#[allow(dead_code)]
+fn default_attachment_stage_error(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::UNAUTHORIZED => "鉴权失败：缺少或无效的 x-soul-token",
+        StatusCode::FORBIDDEN => "服务端拒绝暂存附件（可能处于只读模式）",
+        StatusCode::PAYLOAD_TOO_LARGE => "附件体积超出暂存上限",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "不支持的附件类型或魔数校验未通过",
+        _ => "附件暂存请求失败",
+    }
+}
+
+#[allow(dead_code)]
+async fn stage_attachment_bytes_async(
+    cfg: &ApiClientConfig,
+    bytes: Vec<u8>,
+    mime: String,
+    filename: Option<String>,
+    session_id: Option<String>,
+) -> Result<AttachmentRefDto, String> {
+    let mime_trimmed = mime.trim();
+    let content_type = if mime_trimmed.is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        sanitize_header_value(mime_trimmed)
+    };
+    let mut extra_headers: Vec<(&'static str, String)> = Vec::with_capacity(2);
+    if let Some(fname) = filename.filter(|s| !s.trim().is_empty()) {
+        extra_headers.push(("x-attachment-filename", encode_header_value_safe(&fname)));
+    }
+    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+        extra_headers.push(("x-session-id", encode_header_value_safe(&sid)));
+    }
+
+    let (status, resp_body) = http_request_raw_binary(
+        cfg,
+        Method::POST,
+        "/api/attachments/stage",
+        bytes,
+        &content_type,
+        &extra_headers,
+        Duration::from_secs(15),
+    )
+    .await?;
+
+    parse_attachment_stage_response(status, &resp_body)
+}
+
+/// 原始二进制流 HTTP/1.1 请求执行器（用于 `/api/attachments/stage`，零 JSON 膨胀，强制 `x-soul-token`）。
+#[allow(dead_code)]
+async fn http_request_raw_binary(
+    cfg: &ApiClientConfig,
+    method: Method,
+    path_and_query: &str,
+    payload: Vec<u8>,
+    content_type: &str,
+    extra_headers: &[(&'static str, String)],
+    timeout: Duration,
+) -> Result<(StatusCode, Vec<u8>), String> {
+    let safe_base = validate_target_url(&cfg.base_url)?;
+    let parsed = Url::parse(&safe_base).map_err(|e| format!("基础地址非法: {e}"))?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port_or_known_default().unwrap_or(7310);
+    let connect_addr = format!("{host}:{port}");
+    let host_header = format!("{host}:{port}");
+    let ct = content_type.to_string();
+    let headers_owned: Vec<(&'static str, String)> = extra_headers.to_vec();
+
+    let fut = async move {
+        let stream = TcpStream::connect(&connect_addr)
+            .await
+            .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("HTTP 握手失败: {e}"))?;
+
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path_and_query)
+            .header("Host", host_header)
+            .header("Accept", "application/json")
+            .header("Content-Type", ct)
+            .header("Connection", "close");
+
+        if let Some(tok) = cfg.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            builder = builder.header("x-soul-token", tok);
+        }
+        for (k, v) in headers_owned {
+            if !v.is_empty() {
+                builder = builder.header(k, v);
+            }
+        }
+
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| format!("构造二进制请求失败: {e}"))?;
+
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("发送二进制请求失败: {e}"))?;
         let status = resp.status();
         let collected = resp
             .into_body()
@@ -4543,5 +5773,583 @@ mod v160_api_tests {
         }
 
         server_handle.join().unwrap();
+    }
+
+    fn read_http_request_raw_blocking(stream: &mut StdTcpStream) -> (String, Vec<u8>) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break raw.len(),
+                Ok(n) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+                Err(_) => break raw.len(),
+            }
+        };
+        let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let content_len: usize = header_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_len {
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+            }
+        }
+        let body = raw[header_end..raw.len().min(header_end + content_len)].to_vec();
+        (header_str, body)
+    }
+
+    #[test]
+    fn test_phase0_turn_request_attachments_sse_end_to_end() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req_str = read_http_request_blocking(&mut sock);
+            assert!(
+                req_str.starts_with("POST /api/turn HTTP/1.1"),
+                "unexpected request: {req_str}"
+            );
+            assert!(req_str.contains("\"sessionId\":\"s_att_sse\""), "req={req_str}");
+            assert!(req_str.contains("\"attachments\":["), "req={req_str}");
+            assert!(req_str.contains("\"id\":\"att_99\""), "req={req_str}");
+            assert!(req_str.contains("\"mime\":\"image/png\""), "req={req_str}");
+            assert!(req_str.contains("\"filename\":\"shot.png\""), "req={req_str}");
+            assert!(!req_str.contains("stagedPath"), "req must not contain stagedPath: {req_str}");
+
+            let head = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream; charset=utf-8\r\n",
+                "Cache-Control: no-cache\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(head.as_bytes()).unwrap();
+            let f = "data: {\"kind\":\"end\",\"sessionId\":\"s_att_sse\",\"steps\":1,\"maxSteps\":40,\"canContinue\":false}\n\n";
+            let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", f.len(), f);
+            sock.write_all(chunk.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            let _ = sock.shutdown(Shutdown::Both);
+        });
+
+        let client = ApiHub::new(format!("http://{addr}"), Some("tok-att".into())).unwrap();
+        let req = TurnRequest::new(
+            "s_att_sse".into(),
+            Some("请分析附件".into()),
+            Some(40),
+            false,
+        )
+        .with_attachments(vec![AttachmentRefDto {
+            id: "att_99".into(),
+            sha256: "a".repeat(64),
+            mime: "image/png".into(),
+            bytes: 1024,
+            kind: "image".into(),
+            filename: Some("shot.png".into()),
+        }]);
+        client.start_turn_stream_with_request(req);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_end = false;
+        while Instant::now() < deadline {
+            if let Some(ApiExtEvent::TurnStream(TurnStreamEvent::End { .. })) =
+                client.try_recv_ext()
+            {
+                saw_end = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server_handle.join().unwrap();
+        assert!(saw_end);
+    }
+
+    #[test]
+    fn test_phase0_stage_attachment_bytes_200_413_415_401() {
+        let png_sample: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x7F];
+        let expected_png = png_sample.clone();
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            for case_idx in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (headers, body) = read_http_request_raw_blocking(&mut sock);
+                let headers_lower = headers.to_ascii_lowercase();
+                assert!(
+                    headers.starts_with("POST /api/attachments/stage HTTP/1.1"),
+                    "case={case_idx} headers={headers}"
+                );
+                let (status_line, resp_body) = match case_idx {
+                    0 => {
+                        assert!(
+                            headers_lower.contains("x-soul-token: secret-stage-tok"),
+                            "missing x-soul-token: {headers}"
+                        );
+                        assert!(
+                            headers_lower.contains("content-type: image/png"),
+                            "missing content-type: {headers}"
+                        );
+                        assert!(
+                            headers_lower.contains("x-attachment-filename: clip.png"),
+                            "missing filename header: {headers}"
+                        );
+                        assert!(
+                            headers_lower.contains("x-session-id: sess-42"),
+                            "missing session header: {headers}"
+                        );
+                        assert_eq!(body, expected_png, "raw binary payload must match byte-for-byte");
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"ok":true,"attachment":{"id":"att_stage_1","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","mime":"image/png","bytes":11,"kind":"image","filename":"clip.png"}}"#,
+                        )
+                    }
+                    1 => (
+                        "HTTP/1.1 413 Payload Too Large",
+                        r#"{"ok":false,"code":"PAYLOAD_TOO_LARGE","error":"超过 8MB 上限"}"#,
+                    ),
+                    2 => (
+                        "HTTP/1.1 415 Unsupported Media Type",
+                        r#"{"ok":false,"code":"UNSUPPORTED_MEDIA_TYPE","error":"魔数校验失败"}"#,
+                    ),
+                    _ => (
+                        "HTTP/1.1 401 Unauthorized",
+                        r#"{"ok":false,"code":"UNAUTHORIZED","error":"缺少有效 x-soul-token"}"#,
+                    ),
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let authed =
+            ApiHub::new(format!("http://{addr}"), Some("secret-stage-tok".into())).unwrap();
+
+        // 1. 200 OK raw binary
+        let att = authed
+            .stage_attachment_bytes(png_sample, "image/png", Some("clip.png"), Some("sess-42"))
+            .expect("200 OK should parse AttachmentRefDto");
+        assert_eq!(att.id, "att_stage_1");
+        assert_eq!(att.mime, "image/png");
+        assert_eq!(att.bytes, 11);
+        assert_eq!(att.kind, "image");
+        assert_eq!(att.filename.as_deref(), Some("clip.png"));
+
+        // 2. 413 Payload Too Large
+        let err_413 = authed
+            .stage_attachment_bytes(vec![0u8; 16], "image/png", None, None)
+            .unwrap_err();
+        assert!(err_413.contains("413") && err_413.contains("PAYLOAD_TOO_LARGE"), "err={err_413}");
+
+        // 3. 415 Unsupported Media Type
+        let err_415 = authed
+            .stage_attachment_bytes(b"not-a-png".to_vec(), "image/png", None, None)
+            .unwrap_err();
+        assert!(
+            err_415.contains("415") && err_415.contains("UNSUPPORTED_MEDIA_TYPE"),
+            "err={err_415}"
+        );
+
+        // 4. 401 Unauthorized
+        let unauthed = ApiHub::new(format!("http://{addr}"), None).unwrap();
+        let err_401 = unauthed
+            .stage_attachment_bytes(vec![1, 2, 3], "image/png", None, None)
+            .unwrap_err();
+        assert!(err_401.contains("401") && err_401.contains("UNAUTHORIZED"), "err={err_401}");
+
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_phase0_low3_readonly_why_and_percent_filename_header_encoding() {
+        // 1. 403 SOUL_READONLY 仅带 `why`（无 `error`）时，错误信息应完整保留 code 与 why
+        let ro_body = r#"{"ok":false,"code":"SOUL_READONLY","why":"AGENT_SOUL_READONLY=1 禁止写入暂存区"}"#.as_bytes();
+        let err_403 = parse_attachment_stage_response(StatusCode::FORBIDDEN, ro_body).unwrap_err();
+        assert!(
+            err_403.contains("403")
+                && err_403.contains("SOUL_READONLY")
+                && err_403.contains("禁止写入暂存区"),
+            "err_403={err_403}"
+        );
+
+        // 2. 含字面 `%` 的 ASCII 文件名必须百分号编码，保证服务端 decodeURIComponent 无损往返
+        let encoded = encode_header_value_safe("100%real_shot.png");
+        assert_eq!(encoded, "100%25real_shot.png");
+        assert_eq!(encode_header_value_safe("plain_shot.png"), "plain_shot.png");
+    }
+
+    #[test]
+    fn test_phase1_delegation_five_http_routes_and_sse_delegated_task_opened_end_to_end() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            // 5 个 REST 控制端点 + 1 个 /api/turn SSE 流（携带 delegated_task_opened）
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = read_http_request_blocking(&mut sock);
+                let lower = req.to_ascii_lowercase();
+                assert!(
+                    lower.contains("x-soul-token: phase1-secret-tok"),
+                    "all Phase 1 routes must carry x-soul-token: {req}"
+                );
+
+                if req.starts_with("POST /api/turn HTTP/1.1") {
+                    assert!(req.contains("\"toolPolicy\":\"delegate-only\""), "req={req}");
+                    let head = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream; charset=utf-8\r\n",
+                        "Cache-Control: no-cache\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    let frames = [
+                        "data: {\"kind\":\"start\",\"sessionId\":\"fg_sse_1\",\"maxSteps\":8,\"continueTurn\":false}\n\n",
+                        "data: {\"kind\":\"delegated_task_opened\",\"sessionId\":\"fg_sse_1\",\"taskId\":\"t_open_1\",\"workerSid\":\"wk_1\",\"emotion\":\"curious\",\"replyToUser\":\"收到，后台先跑着~\",\"queueStatus\":\"running\"}\n\n",
+                        "data: {\"kind\":\"end\",\"sessionId\":\"fg_sse_1\",\"steps\":1,\"maxSteps\":8,\"canContinue\":false}\n\n",
+                    ];
+                    for f in frames {
+                        let chunk = format!("{:x}\r\n{}\r\n", f.len(), f);
+                        sock.write_all(chunk.as_bytes()).unwrap();
+                    }
+                    sock.write_all(b"0\r\n\r\n").unwrap();
+                    sock.flush().unwrap();
+                    let _ = sock.shutdown(Shutdown::Both);
+                    continue;
+                }
+
+                let (status_line, body) = if req.starts_with("GET /api/companion/delegation/status ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"brainMode":"route_a","workerSid":"wk_1","modalExpanded":false,"runningTask":{"id":"t_1","foregroundSid":"fg_1","workerSid":"wk_1","status":"running","emotion":"think","preview":"检查单测"},"queuedTask":null,"recentTasks":[],"closedTasksSinceCompact":1,"queueLimit":1}"#,
+                    )
+                } else if req.starts_with("POST /api/companion/brain-mode ") {
+                    assert!(req.contains("\"brainMode\":\"route_b\""), "req={req}");
+                    assert!(req.contains("\"boundSessionId\":\"main_s_9\""), "req={req}");
+                    assert!(req.contains("\"modalExpanded\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"brainMode":"route_b","boundSessionId":"main_s_9","modalExpanded":true}"#,
+                    )
+                } else if req.starts_with("POST /api/companion/delegation/abort ") {
+                    assert!(req.contains("\"taskId\":\"t_1\""), "req={req}");
+                    assert!(req.contains("\"runQueuedNext\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"aborted":true,"taskId":"t_1"}"#,
+                    )
+                } else if req.starts_with("POST /api/companion/delegation/replace ") {
+                    assert!(req.contains("\"foregroundSid\":\"fg_1\""), "req={req}");
+                    assert!(req.contains("\"rawUserInput\":\"改成跑全量测试\""), "req={req}");
+                    assert!(req.contains("\"emotion\":\"happy\""), "req={req}");
+                    assert!(req.contains("\"replyToUser\":\"好的，换掉排队里的旧任务\""), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"replaced":true,"taskId":"t_2","workerSid":"wk_1","queueStatus":"queued"}"#,
+                    )
+                } else if req.starts_with("POST /api/companion/delegation/close-modal ") {
+                    assert!(req.contains("\"taskId\":\"t_1\""), "req={req}");
+                    assert!(req.contains("\"foregroundSid\":\"fg_1\""), "req={req}");
+                    assert!(req.contains("\"summaryNote\":\"已核对结论\""), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"closed":true,"taskId":"t_1","foregroundSid":"fg_1","workerSid":"wk_1","injectedSummary":"后台任务已归档","compactSuggested":false,"closedTasksSinceCompact":2}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"ok":false,"error":"unexpected route"}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let client =
+            ApiHub::new(format!("http://{addr}"), Some("phase1-secret-tok".into())).unwrap();
+
+        let wait_ext = || -> ApiExtEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(ev) = client.try_recv_ext() {
+                    return ev;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            panic!("timed out waiting for ApiExtEvent");
+        };
+
+        // 1. GET /api/companion/delegation/status
+        client.fetch_delegation_status();
+        match wait_ext() {
+            ApiExtEvent::CompanionDelegationStatus(Ok(st)) => {
+                assert!(st.ok);
+                assert_eq!(st.running_task.as_ref().unwrap().id, "t_1");
+                assert_eq!(st.queue_limit, 1);
+            }
+            other => panic!("unexpected #1: {other:?}"),
+        }
+
+        // 2. POST /api/companion/brain-mode
+        client.set_companion_brain_mode(
+            "route_b".into(),
+            Some("main_s_9".into()),
+            Some(true),
+        );
+        match wait_ext() {
+            ApiExtEvent::CompanionBrainModeSet(Ok(r)) => {
+                assert!(r.ok);
+                assert_eq!(r.brain_mode.as_deref(), Some("route_b"));
+                assert_eq!(r.bound_session_id.as_deref(), Some("main_s_9"));
+                assert_eq!(r.modal_expanded, Some(true));
+            }
+            other => panic!("unexpected #2: {other:?}"),
+        }
+
+        // 3. POST /api/companion/delegation/abort
+        client.abort_delegated_task(Some("t_1".into()), true);
+        match wait_ext() {
+            ApiExtEvent::CompanionDelegationAborted(Ok(r)) => {
+                assert!(r.ok && r.aborted == Some(true));
+            }
+            other => panic!("unexpected #3: {other:?}"),
+        }
+
+        // 4. POST /api/companion/delegation/replace
+        client.replace_queued_delegated_task(
+            "fg_1".into(),
+            "改成跑全量测试".into(),
+            Some("happy".into()),
+            Some("好的，换掉排队里的旧任务".into()),
+        );
+        match wait_ext() {
+            ApiExtEvent::CompanionDelegationReplaced(Ok(r)) => {
+                assert!(r.ok && r.replaced == Some(true));
+                assert_eq!(r.task_id.as_deref(), Some("t_2"));
+            }
+            other => panic!("unexpected #4: {other:?}"),
+        }
+
+        // 5. POST /api/companion/delegation/close-modal
+        client.close_delegation_modal(
+            "t_1".into(),
+            "fg_1".into(),
+            Some("已核对结论".into()),
+        );
+        match wait_ext() {
+            ApiExtEvent::CompanionDelegationModalClosed(Ok(r)) => {
+                assert!(r.ok && r.closed);
+                assert_eq!(r.closed_tasks_since_compact, 2);
+            }
+            other => panic!("unexpected #5: {other:?}"),
+        }
+
+        // 6. SSE /api/turn delegated_task_opened
+        let req = TurnRequest::new("fg_sse_1".into(), Some("查一下构建".into()), None, false)
+            .with_companion(
+                Some("delegate-only".into()),
+                crate::models::CompanionTurnOptions::default(),
+            );
+        client.start_turn_stream_with_request(req);
+        let mut saw_delegated = false;
+        let mut saw_end = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_end {
+            if let Some(ApiExtEvent::TurnStream(ev)) = client.try_recv_ext() {
+                match ev {
+                    TurnStreamEvent::DelegatedTaskOpened {
+                        session_id,
+                        task_id,
+                        worker_sid,
+                        emotion,
+                        reply_to_user,
+                        queue_status,
+                    } => {
+                        assert_eq!(session_id, "fg_sse_1");
+                        assert_eq!(task_id, "t_open_1");
+                        assert_eq!(worker_sid, "wk_1");
+                        assert_eq!(emotion, "curious");
+                        assert_eq!(reply_to_user, "收到，后台先跑着~");
+                        assert_eq!(queue_status, "running");
+                        saw_delegated = true;
+                    }
+                    TurnStreamEvent::End { .. } => saw_end = true,
+                    _ => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        server_handle.join().unwrap();
+        assert!(saw_delegated && saw_end);
+    }
+
+    #[test]
+    fn test_phase2_stage_attachment_async_grant_read_paths_and_turn_grants_e2e() {
+        let png_sample: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let expected_png = png_sample.clone();
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                if idx == 0 {
+                    let (headers, body) = read_http_request_raw_blocking(&mut sock);
+                    let hl = headers.to_ascii_lowercase();
+                    assert!(headers.starts_with("POST /api/attachments/stage HTTP/1.1"));
+                    assert!(hl.contains("x-soul-token: phase2-tok"));
+                    assert!(hl.contains("x-attachment-filename: %e6%88%aa%e5%9b%be.png"));
+                    assert_eq!(body, expected_png);
+                    let resp_body = r#"{"ok":true,"attachment":{"id":"att_p2_async","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","mime":"image/png","bytes":12,"kind":"image","filename":"截图.png"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                    sock.flush().unwrap();
+                    let _ = sock.shutdown(Shutdown::Both);
+                    continue;
+                }
+
+                let req = read_http_request_blocking(&mut sock);
+                let rl = req.to_ascii_lowercase();
+                assert!(rl.contains("x-soul-token: phase2-tok"), "idx={idx} req={req}");
+
+                if idx == 1 {
+                    assert!(req.starts_with("POST /api/companion/grant-read-paths HTTP/1.1"));
+                    assert!(req.contains("\"sessionId\":\"s_p2_live\""));
+                    assert!(req.contains("app.log"));
+                    let resp_body = r#"{"ok":true,"sessionId":"s_p2_live","granted":[{"path":"D:\\Logs\\app.log","kind":"file","displayName":"app.log"}],"rejected":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else if idx == 2 {
+                    assert!(req.starts_with("POST /api/companion/grant-read-paths HTTP/1.1"));
+                    let resp_body = r#"{"ok":false,"code":"SOUL_READONLY","why":"只读模式禁止授权"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(req.starts_with("POST /api/turn HTTP/1.1"));
+                    assert!(req.contains("\"grantedReadPaths\":["), "req={req}");
+                    assert!(req.contains("app.log"), "req={req}");
+                    let head = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream; charset=utf-8\r\n",
+                        "Cache-Control: no-cache\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    let f = "data: {\"kind\":\"end\",\"sessionId\":\"s_p2_live\",\"steps\":1,\"maxSteps\":8,\"canContinue\":false}\n\n";
+                    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", f.len(), f);
+                    sock.write_all(chunk.as_bytes()).unwrap();
+                }
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let client = ApiHub::new(format!("http://{addr}"), Some("phase2-tok".into())).unwrap();
+        let wait_ext = || -> ApiExtEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(ev) = client.try_recv_ext() {
+                    return ev;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            panic!("timed out waiting for Phase 2 ApiExtEvent");
+        };
+
+        // 1. stage_attachment_async（中文文件名走百分号编码头）
+        client.stage_attachment_async(
+            "stg_1".into(),
+            "截图.png".into(),
+            "image/png".into(),
+            png_sample,
+        );
+        match wait_ext() {
+            ApiExtEvent::AttachmentStaged { client_id, result } => {
+                assert_eq!(client_id, "stg_1");
+                let att = result.expect("async stage should succeed");
+                assert_eq!(att.id, "att_p2_async");
+                assert_eq!(att.mime, "image/png");
+            }
+            other => panic!("unexpected #1: {other:?}"),
+        }
+
+        // 2. grant_read_paths 200 OK
+        client.grant_read_paths("s_p2_live".into(), vec![r"D:\Logs\app.log".into()]);
+        match wait_ext() {
+            ApiExtEvent::ReadPathsGranted { result } => {
+                let r = result.expect("grant should parse");
+                assert!(r.ok && r.granted.len() == 1 && r.granted[0].display_name == "app.log");
+            }
+            other => panic!("unexpected #2: {other:?}"),
+        }
+
+        // 3. grant_read_paths 403 SOUL_READONLY
+        client.grant_read_paths("s_p2_live".into(), vec![r"D:\Logs\app.log".into()]);
+        match wait_ext() {
+            ApiExtEvent::ReadPathsGranted { result } => {
+                let r = result.expect("readonly 403 should parse structurally");
+                assert!(!r.ok && r.code.as_deref() == Some("SOUL_READONLY"));
+            }
+            other => panic!("unexpected #3: {other:?}"),
+        }
+
+        // 4. POST /api/turn 实线透传 grantedReadPaths
+        let req = TurnRequest::new("s_p2_live".into(), Some("看看日志".into()), None, false)
+            .with_attachments_and_grants(Vec::new(), vec![r"D:\Logs\app.log".into()]);
+        client.start_turn_stream_with_request(req);
+        let mut saw_end = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(ApiExtEvent::TurnStream(TurnStreamEvent::End { .. })) =
+                client.try_recv_ext()
+            {
+                saw_end = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        server_handle.join().unwrap();
+        assert!(saw_end);
     }
 }

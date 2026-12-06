@@ -1,5 +1,8 @@
 use crate::api::{ApiExtEvent, ApiHub};
-use crate::live2d::{Live2DAction, Live2DState, Live2DTextureBank};
+use crate::live2d::{
+    apply_director_emotion_to_live2d, render_live2d_vtuber_stage, Live2DAction, Live2DState,
+    Live2DTextureBank,
+};
 use crate::models::{
     CacheTelemetrySnapshot, HarnessSubtaskItem, HealthResponse, ImageView, PromptPreviewResponse,
     QuestionItem, SelectableModelsResponse, SessionEngineSnapshot, SessionFrame, SessionMeta,
@@ -8,7 +11,12 @@ use crate::models::{
 use crate::soulrig_stage::{
     find_motion_spec, SoulRigStageController, QUICK_COMPANION_MOTION_IDS,
 };
-use crate::theme::{active_palette, palette};
+use crate::stage_director::{
+    analyze_user_message_with_profile, ActiveMotionInstance, EmotionKind, EmotionSignal,
+    EmotionSource, EmotionTuningProfile, RigParameterFrame, StageDirector, StageMode,
+    StreamingEmotionParser, TuningBiasPreset,
+};
+use crate::theme::{active_palette, active_theme, palette};
 use crate::ui_kit::{
     action_pill_button, paint_fading_hairline, paint_glass_panel, paint_glass_panel_into_slot,
     paint_icon, paint_metric_ring, paint_pill_tray_into_slot, paint_radial_glow,
@@ -103,6 +111,24 @@ pub(crate) const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "贴图",
     "待发送图片",
     "图片预览",
+    "杂谈直播",
+    "工作投屏",
+    "经典三栏",
+    "会话",
+    "直播舞台",
+    "占位 Live2D",
+    "画中画",
+    "展开画中画",
+    "切直播",
+    "切投屏",
+    "试演",
+    "调试",
+    "倾向",
+    "均衡自然",
+    "活泼外向",
+    "温柔治愈",
+    "灵动傲娇",
+    "沉静克制",
 ];
 
 /// 根据助手回复内容语义自动匹配最具表现力的 3D 编舞动作与 Live2D 表情态。
@@ -599,6 +625,8 @@ pub struct ChatPanelState {
     pub session_sort: SessionSortMode,
     pub selected_session_id: Option<String>,
     pub selected_session_title: Option<String>,
+    pub selected_session_sync_sig: Option<(u64, u64)>,
+    pub pending_frames_refresh: Option<String>,
     pub frames_loading: bool,
     pub frames_error: Option<String>,
 
@@ -657,6 +685,29 @@ pub struct ChatPanelState {
     // Live2D 实时流式口型能量包络（收到文字 delta 时脉冲突升，自然衰减）
     streaming_text_energy: f32,
 
+    // Phase 4 三机位弹性舞台：显式开关机位 + 默认收缩左右抽屉 + 可调比例/画中画 + 纯 Rust 4 层情绪导演引擎
+    pub stage_mode: StageMode,
+    pub sessions_drawer_open: bool,
+    pub telemetry_drawer_open: bool,
+    pub pip_collapsed: bool,
+    /// 杂谈直播态左舞台占主区宽度的比例（支持拖拽自由调节，双击分割线复位 0.45）
+    pub talk_live_stage_ratio: f32,
+    /// 工作投屏态画中画在安全区域内的归一化位置 `(0..=1, 0..=1)`，默认 `(1.0, 0.0)` 右上角，支持自由拖拽
+    pub pip_offset_norm: (f32, f32),
+    /// 情绪参数调试条开关（正式启用默认关闭零遮挡；打开试演后无操作约 6s 自动退出）
+    pub emotion_debug_hud_open: bool,
+    /// 情绪动作自动回正倒计时（秒）：动作演完后自动柔和恢复 Live2D Idle 待机
+    pub action_return_timer: f32,
+    /// 调试参数条空闲自动退出倒计时（秒）
+    pub debug_hud_idle_timer: f32,
+    pub stage_director: StageDirector,
+    pub emotion_parser: StreamingEmotionParser,
+    pub last_rig_frame: RigParameterFrame,
+    pub last_emotion_label: String,
+    pub last_motion_summary: String,
+    pub audition_cursor: usize,
+    pub pending_live2d_trigger: Option<(EmotionSignal, ActiveMotionInstance)>,
+
     // Chat 伴随灵境 PiP 与情绪自动驱动通道
     pub companion_pip_expanded: bool,
     pub pending_emotion_motion: Option<(&'static str, Live2DAction)>,
@@ -701,6 +752,8 @@ impl Default for ChatPanelState {
             session_sort: SessionSortMode::ByTime,
             selected_session_id: None,
             selected_session_title: None,
+            selected_session_sync_sig: None,
+            pending_frames_refresh: None,
             frames_loading: false,
             frames_error: None,
             messages: Vec::new(),
@@ -745,6 +798,22 @@ impl Default for ChatPanelState {
             pending_engine_refresh: false,
             pending_open_settings: None,
             streaming_text_energy: 0.0,
+            stage_mode: StageMode::TalkLive,
+            sessions_drawer_open: false,
+            telemetry_drawer_open: false,
+            pip_collapsed: false,
+            talk_live_stage_ratio: 0.45,
+            pip_offset_norm: (1.0, 0.0),
+            emotion_debug_hud_open: false,
+            action_return_timer: 0.0,
+            debug_hud_idle_timer: 0.0,
+            stage_director: StageDirector::with_profile(20261205, EmotionTuningProfile::default()),
+            emotion_parser: StreamingEmotionParser::with_profile(EmotionTuningProfile::default()),
+            last_rig_frame: RigParameterFrame::default(),
+            last_emotion_label: "平静".to_string(),
+            last_motion_summary: "平稳呼吸 · 待机监听中".to_string(),
+            audition_cursor: 0,
+            pending_live2d_trigger: None,
             companion_pip_expanded: true,
             pending_emotion_motion: None,
             pending_companion_whisper: None,
@@ -774,6 +843,136 @@ impl Default for ChatPanelState {
 }
 
 impl ChatPanelState {
+    /// 显式切换三机位弹性舞台模式（严格由用户手动开关指定，绝不算法猜测）。
+    ///
+    /// - 切换到「经典三栏」时自动展开左右两栏（会话列表 + 实时体征），完整复刻原版三栏；
+    /// - 切换到「杂谈直播」或「工作投屏」时自动恢复左右抽屉默认收缩态，腾出完整直播/投屏视野。
+    pub fn set_stage_mode(&mut self, mode: StageMode) {
+        self.stage_mode = mode;
+        self.stage_director.set_stage_mode(mode);
+        match mode {
+            StageMode::Classic => {
+                self.sessions_drawer_open = true;
+                self.telemetry_drawer_open = true;
+            }
+            StageMode::TalkLive | StageMode::WorkScreenShare => {
+                self.sessions_drawer_open = false;
+                self.telemetry_drawer_open = false;
+            }
+        }
+    }
+
+    /// 切换 5 档情绪调参倾向预设，实时同步至识别器与动作随机区间。
+    pub fn set_tuning_bias(&mut self, preset: TuningBiasPreset) {
+        let profile = EmotionTuningProfile::from_preset(preset);
+        self.stage_director.set_profile(profile.clone());
+        self.emotion_parser.set_profile(profile);
+    }
+
+    /// 顶栏快捷循环切换 5 档情绪调参倾向。
+    pub fn cycle_tuning_bias(&mut self) {
+        let next = match self.stage_director.profile().preset {
+            TuningBiasPreset::Balanced => TuningBiasPreset::Lively,
+            TuningBiasPreset::Lively => TuningBiasPreset::Gentle,
+            TuningBiasPreset::Gentle => TuningBiasPreset::Tsundere,
+            TuningBiasPreset::Tsundere => TuningBiasPreset::Calm,
+            TuningBiasPreset::Calm => TuningBiasPreset::Balanced,
+        };
+        self.set_tuning_bias(next);
+    }
+
+    /// 将单条情绪信号推进导演引擎并同步生成 Live2D 动作触发与状态条文案。
+    fn apply_emotion_signal(&mut self, sig: EmotionSignal) {
+        let inst = self.stage_director.push_emotion_signal(&sig);
+        let dir_zh = if inst.direction < 0.0 { "左" } else { "右" };
+        self.last_emotion_label = sig.emotion.label_zh().to_string();
+        self.last_motion_summary = format!(
+            "{} ({}向 {:.2}x {:.2}s)",
+            inst.clip.label_zh(),
+            dir_zh,
+            inst.amp_scale,
+            inst.duration_sec
+        );
+        // 动作演完加轻度余韵后自动柔和回正到待机呼吸，杜绝长期卡在某动作姿态
+        self.action_return_timer = (inst.duration_sec + 1.45).clamp(2.2, 3.8);
+        if self.emotion_debug_hud_open {
+            self.debug_hud_idle_timer = 6.0;
+        }
+        self.pending_live2d_trigger = Some((sig, inst));
+    }
+
+    /// 切换情绪参数调试条显隐（正式态默认隐藏；开启后 6s 无试演/悬停自动退出）。
+    pub fn toggle_emotion_debug_hud(&mut self) {
+        self.emotion_debug_hud_open = !self.emotion_debug_hud_open;
+        if self.emotion_debug_hud_open {
+            self.debug_hud_idle_timer = 6.0;
+        } else {
+            self.debug_hud_idle_timer = 0.0;
+        }
+    }
+
+    /// 本地 0 Token 试演按钮：按当前调参倾向顺序触发一轮情绪动作，并自动续期动作回正与调试条退出计时。
+    pub fn trigger_audition_emotion(&mut self) {
+        const ORDER: [EmotionKind; 9] = [
+            EmotionKind::Happy,
+            EmotionKind::Tease,
+            EmotionKind::Warm,
+            EmotionKind::Curious,
+            EmotionKind::Shy,
+            EmotionKind::Pout,
+            EmotionKind::Shock,
+            EmotionKind::Think,
+            EmotionKind::Sleepy,
+        ];
+        let emo = ORDER[self.audition_cursor % ORDER.len()];
+        self.audition_cursor = self.audition_cursor.wrapping_add(1);
+        self.emotion_debug_hud_open = true;
+        self.debug_hud_idle_timer = 6.0;
+        let sig = EmotionSignal::new(emo, 0.76, EmotionSource::ExplicitEvent, 0.95);
+        self.apply_emotion_signal(sig);
+        let rig_motion = match emo {
+            EmotionKind::Happy => Some(("happy_cheer", Live2DAction::Happy)),
+            EmotionKind::Tease => Some(("wink_playful", Live2DAction::Butterfly)),
+            EmotionKind::Warm => Some(("wave_hello", Live2DAction::Happy)),
+            EmotionKind::Shy => Some(("shy_fidget", Live2DAction::Happy)),
+            EmotionKind::Think => Some(("think_chin", Live2DAction::Think)),
+            EmotionKind::Shock => Some(("surprised_recoil", Live2DAction::Alert)),
+            _ => None,
+        };
+        if let Some(m) = rig_motion {
+            self.pending_emotion_motion = Some(m);
+        }
+    }
+
+    /// 每帧推进动作自动回正与调试参数条空闲自动退出计时器。
+    fn tick_stage_timers(&mut self, dt: f32, l2d: Option<&mut Live2DState>, hud_hovered: bool) {
+        if self.action_return_timer > 0.0 {
+            if !self.streaming {
+                self.action_return_timer = (self.action_return_timer - dt).max(0.0);
+                if self.action_return_timer <= 0.0 {
+                    if let Some(st) = l2d {
+                        if st.action != Live2DAction::Idle {
+                            st.set_action(Live2DAction::Idle);
+                        }
+                    }
+                    self.last_emotion_label = "平静".to_string();
+                    self.last_motion_summary = "平稳呼吸 · 待机监听中".to_string();
+                }
+            }
+        }
+        if self.emotion_debug_hud_open && !hud_hovered {
+            self.debug_hud_idle_timer = (self.debug_hud_idle_timer - dt).max(0.0);
+            if self.debug_hud_idle_timer <= 0.0 {
+                self.emotion_debug_hud_open = false;
+            }
+        }
+    }
+
+    /// 消费一次跨端活跃会话帧静默刷新请求（如桌宠刚写入陪伴/后台委派新回复时自动同步主窗内容）。
+    pub fn take_pending_frames_refresh(&mut self) -> Option<String> {
+        self.pending_frames_refresh.take()
+    }
+
     /// 首次进入工作台时自动发起会话、可选模型目录与待答问题拉取。
     pub fn ensure_loaded(&mut self, api: &ApiHub) {
         if !self.initialized {
@@ -1243,6 +1442,13 @@ impl ChatPanelState {
                         if let Some(sel) = self.selected_session_id.clone() {
                             if let Some(meta) = self.sessions.iter().find(|s| s.id == sel) {
                                 self.selected_session_title = display_session_title(meta);
+                                let next_sig = session_sync_sig(meta);
+                                if let Some(prev_sig) = self.selected_session_sync_sig {
+                                    if next_sig != prev_sig && !self.streaming && !self.frames_loading {
+                                        self.pending_frames_refresh = Some(sel);
+                                    }
+                                }
+                                self.selected_session_sync_sig = Some(next_sig);
                             }
                         }
                     }
@@ -1273,6 +1479,8 @@ impl ChatPanelState {
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
+                        self.selected_session_sync_sig = None;
+                        self.pending_frames_refresh = None;
                         self.messages.clear();
                         self.tool_trace.clear();
                         self.clear_session_image_cache();
@@ -1323,6 +1531,8 @@ impl ChatPanelState {
                     if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                         self.selected_session_id = None;
                         self.selected_session_title = None;
+                        self.selected_session_sync_sig = None;
+                        self.pending_frames_refresh = None;
                         self.messages.clear();
                         self.tool_trace.clear();
                         self.clear_session_image_cache();
@@ -1367,6 +1577,7 @@ impl ChatPanelState {
                                     SessionMeta {
                                         id: sid.clone(),
                                         title: Some("新会话".to_string()),
+                                        role: None,
                                         cwd: hdr.cwd.clone(),
                                         persona: hdr.persona.clone(),
                                         created_at: hdr.t.clone(),
@@ -1686,6 +1897,7 @@ impl ChatPanelState {
                 self.active_unlimited = ms == 0;
                 self.step_limit_banner = None;
                 self.last_emotion_analyzed_len = 0;
+                self.emotion_parser.reset_turn();
                 self.ensure_streaming_assistant();
                 self.auto_scroll_bottom = true;
                 None
@@ -1713,18 +1925,22 @@ impl ChatPanelState {
                 self.ensure_streaming_assistant();
                 let is_reasoning = delta_type.eq_ignore_ascii_case("reasoning")
                     || delta_type.eq_ignore_ascii_case("thinking");
-                if let Some(ChatEntry::Assistant {
-                    text, reasoning, ..
-                }) = self.messages.last_mut()
-                {
-                    if is_reasoning {
+                if is_reasoning {
+                    if let Some(ChatEntry::Assistant { reasoning, .. }) = self.messages.last_mut() {
                         reasoning.push_str(delta);
-                    } else {
-                        text.push_str(delta);
                     }
-                }
-                if !is_reasoning {
-                    // 按当前增量字数与标点停顿脉冲突升口型能量，驱动 Live2D 自然说话开合
+                } else {
+                    // 流式经过纯 Rust 情绪解析器：剥离句内 `[e:...]` 微标记并实时产出情绪信号，同时隔离代码块
+                    let parsed = self.emotion_parser.push_chunk(delta);
+                    if !parsed.visible_text.is_empty() {
+                        if let Some(ChatEntry::Assistant { text, .. }) = self.messages.last_mut() {
+                            text.push_str(&parsed.visible_text);
+                        }
+                    }
+                    for sig in parsed.signals {
+                        self.apply_emotion_signal(sig);
+                    }
+                    // 按当前增量字数与标点停顿脉冲突升口型能量，驱动 Live2D / SoulRig 自然说话开合
                     let chars_n = delta.chars().count();
                     let has_pause = delta
                         .chars()
@@ -1776,6 +1992,13 @@ impl ChatPanelState {
                 parallel,
             } => {
                 self.finish_streaming_assistant_if_nonempty();
+                // 工具调用阶段绝不把工具参数/JSON 喂给情绪词典，仅温和切入轻幅思索专注态
+                self.apply_emotion_signal(EmotionSignal::new(
+                    EmotionKind::Think,
+                    0.32,
+                    EmotionSource::ExplicitEvent,
+                    0.85,
+                ));
                 let args_summary = summarize_json(args, 260);
                 self.messages.push(ChatEntry::ToolCall {
                     call_id: call_id.clone(),
@@ -2096,6 +2319,8 @@ impl ChatPanelState {
                 }
                 None
             }
+            TurnStreamEvent::CompanionAction { .. } => None,
+            TurnStreamEvent::DelegatedTaskOpened { .. } => None,
         }
     }
 
@@ -2119,6 +2344,7 @@ impl ChatPanelState {
     }
 
     fn finish_streaming_assistant(&mut self) {
+        let tail = self.emotion_parser.finish_turn();
         if let Some(ChatEntry::Assistant {
             text,
             reasoning,
@@ -2126,10 +2352,16 @@ impl ChatPanelState {
             ..
         }) = self.messages.last_mut()
         {
+            if !tail.visible_text.is_empty() {
+                text.push_str(&tail.visible_text);
+            }
             *streaming = false;
             if text.is_empty() && reasoning.is_empty() {
                 self.messages.pop();
             }
+        }
+        for sig in tail.signals {
+            self.apply_emotion_signal(sig);
         }
     }
 
@@ -2189,6 +2421,11 @@ impl ChatPanelState {
                     is_steer: true,
                     images: Vec::new(),
                 });
+                let (_, preheat) =
+                    analyze_user_message_with_profile(&trimmed, self.stage_director.profile());
+                if let Some(sig) = preheat {
+                    self.apply_emotion_signal(sig);
+                }
                 self.auto_scroll_bottom = true;
                 api.steer_turn(sid, trimmed);
             }
@@ -2222,6 +2459,15 @@ impl ChatPanelState {
     fn launch_user_turn(&mut self, api: &ApiHub, sid: String, text: String) {
         self.step_limit_banner = None;
         self.viewing_archived_session = None;
+        self.emotion_parser.reset_turn();
+        // 阶段 A：用户刚发完消息、模型首字未到前，0 Token 倾听预热（含代码/噪声净化与限幅）
+        if !text.trim().is_empty() {
+            let (_, preheat) =
+                analyze_user_message_with_profile(&text, self.stage_director.profile());
+            if let Some(sig) = preheat {
+                self.apply_emotion_signal(sig);
+            }
+        }
         let drained_pending = std::mem::take(&mut self.pending_images);
         if matches!(self.preview_lightbox, Some(ImageLightbox::Pending(_))) {
             self.preview_lightbox = None;
@@ -2302,17 +2548,27 @@ impl ChatPanelState {
     }
 }
 
-/// Chat 右侧实时 60fps SoulRig 伴随画中画上下文。
+/// Chat 右侧/舞台实时 60fps SoulRig 伴随上下文（同时支持 SoulRig v3 31 层活体与 2D/程序化 Live2D 舞台）。
 pub struct ChatCompanionContext<'a> {
     pub live2d: &'a mut Live2DState,
-    pub live2d_bank: &'a Live2DTextureBank,
+    pub live2d_bank: &'a mut Live2DTextureBank,
     pub soulrig: &'a mut SoulRigStageController,
     pub frame_id: u64,
     pub dt: f32,
     pub floating_open: bool,
 }
 
-/// 渲染原生真 SSE 流式对话 & 完全体 Harness 三栏墨曜极光工作台（兼容无伴随 PiP 调用）。
+/// 内部统一舞台渲染上下文：兼容纯 Live2D（`render_chat_panel_with_stage`）与 SoulRig v3 伴随态（`render_chat_panel_with_companion`）。
+struct StageAvatarContext<'a> {
+    live2d: Option<&'a mut Live2DState>,
+    live2d_bank: Option<&'a mut Live2DTextureBank>,
+    soulrig: Option<&'a mut SoulRigStageController>,
+    frame_id: u64,
+    dt: f32,
+    floating_open: bool,
+}
+
+/// 渲染原生真 SSE 流式对话工作台（向后兼容入口，不挂接外部 Live2D / SoulRig 舞台实例）。
 pub fn render_chat_panel(
     ui: &mut Ui,
     api: &ApiHub,
@@ -2321,10 +2577,41 @@ pub fn render_chat_panel(
     status: Option<&StatusResponse>,
     elapsed: f32,
 ) {
-    render_chat_panel_with_companion(ui, api, state, health, status, elapsed, None);
+    render_chat_panel_with_stage(ui, api, state, None, None, health, status, elapsed, 1.0 / 60.0);
 }
 
-/// 渲染原生真 SSE 流式对话工作台，并在右栏顶部嵌入实时 60fps SoulRig 伴随 PiP 与声波光环。
+/// 渲染三机位弹性舞台对话工作台（挂接 Live2D 舞台实例，支持无头测试与独立舞台调用）：
+/// - 显式开关三机位：`杂谈直播`（Live2D / SoulRig 大画幅舞台 + 流式对话）/ `工作投屏`（全宽文档代码 + 可拖拽折叠画中画 PiP）/ `经典三栏`；
+/// - 左侧会话列表与右侧实时体征默认收缩，通过顶部控制条一键展开/收起；
+/// - 实时接线纯 Rust 四层情绪导演引擎与 5 档调参倾向预设，驱动呼吸、歪头、腮红与口型。
+#[allow(clippy::too_many_arguments)]
+pub fn render_chat_panel_with_stage(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    live2d_state: Option<&mut Live2DState>,
+    live2d_bank: Option<&mut Live2DTextureBank>,
+    health: Option<&HealthResponse>,
+    status: Option<&StatusResponse>,
+    elapsed: f32,
+    dt: f32,
+) {
+    let avatar = if live2d_state.is_some() || live2d_bank.is_some() {
+        Some(StageAvatarContext {
+            live2d: live2d_state,
+            live2d_bank,
+            soulrig: None,
+            frame_id: 0,
+            dt,
+            floating_open: false,
+        })
+    } else {
+        None
+    };
+    render_chat_panel_inner(ui, api, state, avatar, health, status, elapsed, dt);
+}
+
+/// 渲染原生真 SSE 流式对话工作台，融合三机位弹性舞台、4 层情绪导演引擎与 60fps SoulRig v3 灵境伴随。
 pub fn render_chat_panel_with_companion(
     ui: &mut Ui,
     api: &ApiHub,
@@ -2332,7 +2619,38 @@ pub fn render_chat_panel_with_companion(
     health: Option<&HealthResponse>,
     status: Option<&StatusResponse>,
     elapsed: f32,
-    mut companion: Option<ChatCompanionContext<'_>>,
+    companion: Option<ChatCompanionContext<'_>>,
+) {
+    let (avatar, dt) = match companion {
+        Some(c) => {
+            let dt = c.dt;
+            (
+                Some(StageAvatarContext {
+                    live2d: Some(c.live2d),
+                    live2d_bank: Some(c.live2d_bank),
+                    soulrig: Some(c.soulrig),
+                    frame_id: c.frame_id,
+                    dt,
+                    floating_open: c.floating_open,
+                }),
+                dt,
+            )
+        }
+        None => (None, 1.0 / 60.0),
+    };
+    render_chat_panel_inner(ui, api, state, avatar, health, status, elapsed, dt);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat_panel_inner(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    mut avatar: Option<StageAvatarContext<'_>>,
+    health: Option<&HealthResponse>,
+    status: Option<&StatusResponse>,
+    elapsed: f32,
+    dt: f32,
 ) {
     state.ensure_loaded(api);
     state.drain_async_image_workers(ui.ctx());
@@ -2356,61 +2674,233 @@ pub fn render_chat_panel_with_companion(
         }
     }
 
+    // 推进纯 Rust 四层情绪导演引擎（60fps 连续阻尼曲线）并把待消费的情绪动作同步到 Live2D / SoulRig 状态
+    let step_dt = if dt > 0.0001 {
+        dt
+    } else {
+        ui.input(|i| i.stable_dt)
+    }
+    .clamp(0.001, 0.05);
+    let speak_energy = if state.streaming {
+        state.streaming_text_energy
+    } else {
+        0.0
+    };
+    state.last_rig_frame = state.stage_director.tick(step_dt, speak_energy);
+    if let Some((sig, inst)) = state.pending_live2d_trigger.take() {
+        if let Some(l2d) = avatar.as_mut().and_then(|a| a.live2d.as_deref_mut()) {
+            apply_director_emotion_to_live2d(l2d, &sig, &inst);
+        }
+    }
+
+    let tp = active_palette();
     let avail = ui.available_size();
     let total_w = avail.x.max(640.0);
     let total_h = avail.y.max(440.0);
     let gap = 10.0_f32;
+    let strip_h = 38.0_f32;
+    let body_h = (total_h - strip_h - 8.0).max(360.0);
 
-    // 宽屏严格左 236px + 右 252px；极窄窗口下优雅压缩以保中栏可读
-    let (left_w, right_w) = if total_w >= 960.0 {
-        (236.0_f32, 252.0_f32)
-    } else if total_w >= 820.0 {
-        (208.0_f32, 224.0_f32)
+    // ── 顶部全局舞台控制条（默认收缩左右抽屉开关 + 显式三机位切换 + 调参倾向快切） ──
+    render_stage_control_strip(ui, api, state, total_w, strip_h, elapsed);
+    ui.add_space(8.0);
+
+    // 计算按需展开的左右抽屉宽度（默认均为 false，即 0px，把完整舞台交还给直播间与对话）
+    let (left_open_w, right_open_w) = if total_w >= 1040.0 {
+        (232.0_f32, 252.0_f32)
+    } else if total_w >= 860.0 {
+        (206.0_f32, 224.0_f32)
     } else {
         (188.0_f32, 200.0_f32)
     };
-    let center_w = (total_w - left_w - right_w - gap * 2.0).max(280.0);
+    let left_w = if state.sessions_drawer_open { left_open_w } else { 0.0 };
+    let right_w = if state.telemetry_drawer_open { right_open_w } else { 0.0 };
+    let used_gaps = (if left_w > 0.0 { gap } else { 0.0 }) + (if right_w > 0.0 { gap } else { 0.0 });
+    let main_w = (total_w - left_w - right_w - used_gaps).max(320.0);
+
+    let mut work_chat_rect: Option<Rect> = None;
+    let mut debug_hud_hovered = false;
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
 
-        // ── 左栏：暗玻璃会话导航列 (236px) ─────────────────────────────────
-        ui.allocate_ui_with_layout(
-            vec2(left_w, total_h),
-            Layout::top_down(Align::Min),
-            |ui| {
-                render_left_sessions_column(ui, api, state, left_w, total_h, elapsed);
-            },
-        );
+        // ── 左抽屉（默认收缩）：暗玻璃会话导航列 ─────────────────────────────
+        if state.sessions_drawer_open {
+            ui.allocate_ui_with_layout(
+                vec2(left_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    render_left_sessions_column(ui, api, state, left_w, body_h, elapsed);
+                },
+            );
+        }
 
-        // ── 中栏：主对话流 + 底部控制坞 ───────────────────────────────────
-        ui.allocate_ui_with_layout(
-            vec2(center_w, total_h),
-            Layout::top_down(Align::Min),
-            |ui| {
-                render_center_chat_column(ui, api, state, health, center_w, total_h, elapsed);
-            },
-        );
+        // ── 中间主区域：按用户显式选择的三机位模式渲染 ───────────────────────
+        match state.stage_mode {
+            StageMode::TalkLive => {
+                // 杂谈直播态：左侧可拖拽调节比例的 Live2D / SoulRig 大舞台 + 中间竖向分割手柄 + 右侧流式对话区
+                let splitter_w = 10.0_f32;
+                let avail_pair_w = (main_w - splitter_w).max(480.0);
+                let min_stage_w = 220.0_f32;
+                let min_chat_w = 300.0_f32;
+                let max_stage_w = (avail_pair_w - min_chat_w).max(min_stage_w);
+                let ratio = state.talk_live_stage_ratio.clamp(0.24, 0.72);
+                let stage_w = (avail_pair_w * ratio).clamp(min_stage_w, max_stage_w);
+                let chat_w = (avail_pair_w - stage_w).max(min_chat_w);
 
-        // ── 右栏：60fps 灵境伴随 PiP + 实时体征 + ask_user + 工具轨迹 (252px) ──
-        ui.allocate_ui_with_layout(
-            vec2(right_w, total_h),
-            Layout::top_down(Align::Min),
-            |ui| {
-                render_right_telemetry_column(
-                    ui,
-                    api,
-                    state,
-                    health,
-                    status,
-                    right_w,
-                    total_h,
-                    elapsed,
-                    companion.as_mut(),
+                // 内部横向使用 0 间距，由中间 10px 可拖拽分割手柄自然留白
+                ui.allocate_ui_with_layout(
+                    vec2(main_w, body_h),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        ui.allocate_ui_with_layout(
+                            vec2(stage_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                debug_hud_hovered = render_talk_live_stage_card(
+                                    ui,
+                                    state,
+                                    avatar.as_mut(),
+                                    stage_w,
+                                    body_h,
+                                    elapsed,
+                                    step_dt,
+                                );
+                            },
+                        );
+
+                        // 可拖拽竖向分割手柄：悬停亮极光微光，拖动丝滑调比例，双击复位 45%
+                        let (sep_rect, sep_resp) =
+                            ui.allocate_exact_size(vec2(splitter_w, body_h), Sense::click_and_drag());
+                        let sep_active = sep_resp.hovered() || sep_resp.dragged();
+                        if sep_active {
+                            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        }
+                        if sep_resp.dragged() {
+                            let next_stage_w =
+                                (stage_w + sep_resp.drag_delta().x).clamp(min_stage_w, max_stage_w);
+                            state.talk_live_stage_ratio =
+                                (next_stage_w / avail_pair_w).clamp(0.24, 0.72);
+                        }
+                        if sep_resp.double_clicked() {
+                            state.talk_live_stage_ratio = 0.45;
+                        }
+                        {
+                            let p = ui.painter();
+                            let cx = sep_rect.center().x;
+                            let line_col = if sep_resp.dragged() {
+                                palette::with_alpha(tp.accent_highlight, 220)
+                            } else if sep_resp.hovered() {
+                                palette::with_alpha(tp.accent_highlight, 145)
+                            } else {
+                                palette::with_alpha(tp.border_glass, 86)
+                            };
+                            p.line_segment(
+                                [
+                                    pos2(cx, sep_rect.top() + 24.0),
+                                    pos2(cx, sep_rect.bottom() - 24.0),
+                                ],
+                                Stroke::new(if sep_active { 2.0_f32 } else { 1.0_f32 }, line_col),
+                            );
+                            // 中央三颗微光抓点，提示用户可左右拖动
+                            let dot_alpha = if sep_active { 220 } else { 105 };
+                            let dot_col = palette::with_alpha(tp.accent_highlight, dot_alpha);
+                            for dy in [-8.0_f32, 0.0, 8.0] {
+                                p.circle_filled(
+                                    pos2(cx, sep_rect.center().y + dy),
+                                    if sep_active { 2.0 } else { 1.4 },
+                                    dot_col,
+                                );
+                            }
+                        }
+                        let _ = sep_resp.on_hover_text("左右拖动调节 Live2D 与对话框比例，双击复位");
+
+                        ui.allocate_ui_with_layout(
+                            vec2(chat_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                render_center_chat_column(
+                                    ui, api, state, health, chat_w, body_h, elapsed,
+                                );
+                            },
+                        );
+                    },
                 );
-            },
-        );
+            }
+            StageMode::WorkScreenShare => {
+                // 工作投屏态：100% 宽屏文档/代码对话区 + 右上角精致可折叠 Live2D / SoulRig 画中画（PiP）
+                let origin = ui.cursor().min;
+                work_chat_rect = Some(Rect::from_min_size(origin, vec2(main_w, body_h)));
+                ui.allocate_ui_with_layout(
+                    vec2(main_w, body_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        render_center_chat_column(ui, api, state, health, main_w, body_h, elapsed);
+                    },
+                );
+            }
+            StageMode::Classic => {
+                // 经典三栏态：完整保留三栏对话流与右栏灵境伴随 PiP，方便直观切换
+                ui.allocate_ui_with_layout(
+                    vec2(main_w, body_h),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        render_center_chat_column(ui, api, state, health, main_w, body_h, elapsed);
+                    },
+                );
+            }
+        }
+
+        // ── 右抽屉（默认收缩）：60fps 灵境伴随控制 + 实时体征 + 待你拍板 ask_user + 工具轨迹 ──
+        if state.telemetry_drawer_open {
+            ui.allocate_ui_with_layout(
+                vec2(right_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    render_right_telemetry_column(
+                        ui,
+                        api,
+                        state,
+                        health,
+                        status,
+                        right_w,
+                        body_h,
+                        elapsed,
+                        avatar.as_mut(),
+                    );
+                },
+            );
+        }
     });
+
+    // 工作投屏态画中画（PiP）浮层：在模态窗、模型选择器、图片灯箱与会话弹窗关闭时叠画于安全区内
+    if state.stage_mode == StageMode::WorkScreenShare
+        && !state.prompt_modal_open
+        && !state.model_picker_open
+        && state.preview_lightbox.is_none()
+        && state.session_menu_id.is_none()
+        && state.pending_session_action.is_none()
+    {
+        if let Some(chat_rect) = work_chat_rect {
+            render_work_pip_overlay(
+                ui.ctx(),
+                chat_rect,
+                state,
+                avatar.as_mut(),
+                elapsed,
+                step_dt,
+            );
+        }
+    }
+
+    // 推进动作自动回正（演完柔和退回 Idle 待机）与调试参数框空闲自动退出计时器
+    state.tick_stage_timers(
+        step_dt,
+        avatar.as_mut().and_then(|a| a.live2d.as_deref_mut()),
+        debug_hud_hovered,
+    );
 
     // ── Prompt 预览暗玻璃模态窗与统一图片灯箱浮层 ─────────────────────────
     if state.prompt_modal_open {
@@ -2419,6 +2909,791 @@ pub fn render_chat_panel_with_companion(
     if state.preview_lightbox.is_some() {
         render_image_lightbox_overlay(ui.ctx(), state, elapsed);
     }
+}
+
+/// 顶部紧凑舞台控制条：左右默认收缩抽屉开关 + 显式三机位切换 + 调参倾向快切（全量适配 4 主题浅/深色）
+fn render_stage_control_strip(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    width: f32,
+    height: f32,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    paint_glass_panel(
+        ui.painter(),
+        rect,
+        11.0,
+        tp.bg_glass_strong,
+        tp.accent_highlight,
+        false,
+    );
+
+    let inner = rect.shrink2(vec2(10.0, 4.0));
+    let mut strip_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    strip_ui.spacing_mut().item_spacing.x = 6.0;
+
+    // 1. 左侧：默认收缩的「会话」列表开关 + 快捷新建会话
+    let sess_label = if state.sessions.is_empty() {
+        "会话".to_string()
+    } else {
+        format!("会话 ({})", state.sessions.len())
+    };
+    if mini_chip_button(
+        &mut strip_ui,
+        &sess_label,
+        state.sessions_drawer_open,
+        tp.accent_secondary,
+    )
+    .on_hover_text(if state.sessions_drawer_open {
+        "收起左侧会话列表"
+    } else {
+        "展开左侧会话列表"
+    })
+    .clicked()
+    {
+        state.sessions_drawer_open = !state.sessions_drawer_open;
+        if state.sessions_drawer_open {
+            state.sessions_loading = true;
+            if state.show_archived {
+                api.fetch_archived_sessions();
+            } else {
+                api.fetch_sessions();
+            }
+        }
+    }
+
+    if !state.sessions_drawer_open {
+        if mini_chip_button(
+            &mut strip_ui,
+            "+ 新会话",
+            state.create_session_busy,
+            tp.accent_highlight,
+        )
+        .clicked()
+            && !state.create_session_busy
+        {
+            state.viewing_archived_session = None;
+            state.create_session_busy = true;
+            api.create_session(None);
+        }
+    }
+
+    strip_ui.add_space(6.0);
+
+    // 2. 中部：显式三机位弹性舞台开关（严格手动指定，绝不算法乱猜）
+    for (mode, label, accent, tip) in [
+        (
+            StageMode::TalkLive,
+            "杂谈直播",
+            tp.accent_highlight,
+            "杂谈直播态：大画幅 Live2D / SoulRig 舞台 + 流式对话区（动作幅度 100%）",
+        ),
+        (
+            StageMode::WorkScreenShare,
+            "工作投屏",
+            tp.accent_secondary,
+            "工作投屏态：宽屏代码/文档阅读 + 右上角可拖拽折叠画中画（动作微敛 72%）",
+        ),
+        (
+            StageMode::Classic,
+            "经典三栏",
+            tp.accent_primary,
+            "经典三栏态：展开左右抽屉并启用右栏灵境伴随卡，回归经典三栏工作台",
+        ),
+    ] {
+        let active = state.stage_mode == mode;
+        if mini_chip_button(&mut strip_ui, label, active, accent)
+            .on_hover_text(tip)
+            .clicked()
+            && !active
+        {
+            state.set_stage_mode(mode);
+        }
+    }
+
+    // 3. 右侧：情绪倾向快切 + 调试参数条 + 默认收缩的「实时体征」列表开关
+    strip_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        let pending_q = state.open_questions.len();
+        let telem_label = if pending_q > 0 {
+            format!("实时体征 · 待拍板 {pending_q}")
+        } else if state.streaming {
+            "实时体征 · 运行中".to_string()
+        } else {
+            "实时体征".to_string()
+        };
+        let telem_accent = if pending_q > 0 {
+            palette::AMBER
+        } else {
+            tp.accent_primary
+        };
+        if mini_chip_button(
+            ui,
+            &telem_label,
+            state.telemetry_drawer_open || pending_q > 0,
+            telem_accent,
+        )
+        .on_hover_text(if state.telemetry_drawer_open {
+            "收起右侧实时体征、待拍板与工具轨迹面板"
+        } else {
+            "展开右侧实时体征、待拍板与工具轨迹面板"
+        })
+        .clicked()
+        {
+            state.telemetry_drawer_open = !state.telemetry_drawer_open;
+        }
+
+        // 情绪参数调试条按需开关（正式态默认关闭零遮挡；打开可试演并在空闲 6s 后自动收起）
+        if state.stage_mode != StageMode::Classic {
+            if mini_chip_button(ui, "调试", state.emotion_debug_hud_open, tp.accent_secondary)
+                .on_hover_text(if state.emotion_debug_hud_open {
+                    "关闭情绪动作参数调试条"
+                } else {
+                    "临时展开情绪动作参数条并试演（无操作 6 秒后自动收起）"
+                })
+                .clicked()
+            {
+                state.toggle_emotion_debug_hud();
+            }
+        }
+
+        // 5 档调参倾向快切胶囊（点击即切换，实时联动情绪识别与动作幅度随机区间）
+        let preset = state.stage_director.profile().preset;
+        let happy_band = state.stage_director.profile().motion_band_for(EmotionKind::Happy);
+        let bias_label = format!("倾向: {}", preset.label_zh());
+        if mini_chip_button(
+            ui,
+            &bias_label,
+            preset != TuningBiasPreset::Balanced,
+            tp.accent_highlight,
+        )
+        .on_hover_text(format!(
+            "点击循环切换 5 档调参倾向（当前「{}」，开心动作随机幅度 [{:.2}x .. {:.2}x]）",
+            preset.label_zh(),
+            happy_band.amp_min,
+            happy_band.amp_max
+        ))
+        .clicked()
+        {
+            state.cycle_tuning_bias();
+        }
+
+        let _ = elapsed;
+    });
+}
+
+fn stage_cover_uv(rect: Rect, tex_size: egui::Vec2) -> Rect {
+    let rw = rect.width().max(1.0);
+    let rh = rect.height().max(1.0);
+    let tw = tex_size.x.max(1.0);
+    let th = tex_size.y.max(1.0);
+    let r_aspect = rw / rh;
+    let t_aspect = tw / th;
+    if t_aspect > r_aspect {
+        let keep_u = (r_aspect / t_aspect).clamp(0.05, 1.0);
+        let u0 = (1.0 - keep_u) * 0.5;
+        Rect::from_min_max(pos2(u0, 0.0), pos2(1.0 - u0, 1.0))
+    } else {
+        let keep_v = (t_aspect / r_aspect).clamp(0.05, 1.0);
+        let v0 = (1.0 - keep_v) * 0.5;
+        Rect::from_min_max(pos2(0.0, v0), pos2(1.0, 1.0 - v0))
+    }
+}
+
+/// 统一渲染杂谈直播大舞台 / 工作投屏画中画里的角色画布：
+/// - 若 `SoulRig v3` 活体已启用且具备 GL 上下文，直接走 60fps OpenGL 活体 + 四层情绪参数联动；
+/// - 否则无缝走 `render_live2d_vtuber_stage`（36 切片双世界立绘 / 程序化守护形态），并在语音播报时推进 PCM 口型；
+/// - 无头单测或未挂接舞台实例时渲染 4 主题自适应玻璃占位卡片。
+#[allow(clippy::too_many_arguments)]
+fn render_stage_avatar_surface(
+    ui: &mut Ui,
+    state: &ChatPanelState,
+    avatar: Option<&mut StageAvatarContext<'_>>,
+    size: egui::Vec2,
+    elapsed: f32,
+    dt: f32,
+    is_pip: bool,
+) {
+    let tp = active_palette();
+    let cur_theme = active_theme();
+    let rounding: u8 = if is_pip { 12 } else { 14 };
+    let target_size = vec2(size.x.max(40.0), size.y.max(40.0));
+
+    if let Some(ctx) = avatar {
+        if let (Some(l2d), Some(bank)) = (ctx.live2d.as_deref_mut(), ctx.live2d_bank.as_deref_mut()) {
+            let soulrig_active = ctx
+                .soulrig
+                .as_deref()
+                .is_some_and(SoulRigStageController::is_render_active);
+            if soulrig_active {
+                let sr = ctx.soulrig.as_deref_mut().expect("checked active");
+                if l2d.active_theme != cur_theme {
+                    l2d.sync_theme(cur_theme);
+                }
+                bank.sync_theme(ui.ctx(), cur_theme);
+
+                let step_dt = dt.clamp(0.001, 0.05);
+                let rig = &state.last_rig_frame;
+                l2d.streaming_energy = l2d.streaming_energy.max(rig.mouth_open * 0.92);
+                l2d.streaming_speaking = l2d.streaming_speaking || rig.mouth_open > 0.08;
+                l2d.tick(step_dt);
+                let follow_k = (1.0 - (-step_dt * 10.0).exp()).clamp(0.05, 0.45);
+                let rig_roll = (rig.head_roll / 16.0).clamp(-1.35, 1.35);
+                let rig_yaw = (rig.head_yaw / 22.0).clamp(-1.25, 1.25);
+                let rig_pitch = (rig.head_pitch / 20.0).clamp(-1.10, 1.10);
+                let rig_sway = (rig.body_sway / 9.5).clamp(-1.15, 1.15);
+                l2d.head_roll.pos += (rig_roll - l2d.head_roll.pos) * follow_k * 0.55;
+                l2d.head_yaw.pos += (rig_yaw - l2d.head_yaw.pos) * follow_k * 0.50;
+                l2d.head_pitch.pos += (rig_pitch - l2d.head_pitch.pos) * follow_k * 0.45;
+                l2d.body_sway.pos += (rig_sway - l2d.body_sway.pos) * follow_k * 0.55;
+                if rig.blush > 0.04 {
+                    l2d.blush_alpha = l2d.blush_alpha.max(rig.blush * 0.92);
+                }
+
+                let (rect, resp) = ui.allocate_exact_size(target_size, Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if let Some(pos) = resp.hover_pos() {
+                    let nx = ((pos.x - rect.center().x) / (rect.width() * 0.5).max(1.0))
+                        .clamp(-1.0, 1.0);
+                    let ny = ((pos.y - rect.center().y) / (rect.height() * 0.5).max(1.0))
+                        .clamp(-1.0, 1.0);
+                    l2d.set_pointer_normalized(nx, ny);
+                }
+                if resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let nx = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                        let ny = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                        if let Some(outcome) = sr.interact_manifest_at(nx, ny) {
+                            l2d.speak(outcome.whisper, 3.6);
+                        } else {
+                            let _ = sr.play_motion("wave_hello");
+                            l2d.speak("我在这里听着呢，随时吩咐。", 3.0);
+                        }
+                    }
+                }
+
+                let painter = ui.painter_at(rect);
+                let cr = CornerRadius::same(rounding);
+                painter.rect_filled(rect, cr, tp.bg_void);
+                if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
+                    let uv = stage_cover_uv(rect, bg.size_vec2());
+                    let bg_alpha = if is_pip { 192 } else { 222 };
+                    painter.image(
+                        bg.id(),
+                        rect,
+                        uv,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha),
+                    );
+                    let veil = match cur_theme {
+                        crate::theme::ThemeId::YanqingObsidian => {
+                            Color32::from_rgba_unmultiplied(7, 10, 18, if is_pip { 84 } else { 62 })
+                        }
+                        crate::theme::ThemeId::DeepSeekWhale => {
+                            Color32::from_rgba_unmultiplied(4, 12, 28, if is_pip { 74 } else { 52 })
+                        }
+                        crate::theme::ThemeId::MoonlightGlass => {
+                            Color32::from_rgba_unmultiplied(10, 9, 29, if is_pip { 92 } else { 76 })
+                        }
+                        crate::theme::ThemeId::CeladonLight => Color32::from_rgba_unmultiplied(
+                            243,
+                            247,
+                            244,
+                            if is_pip { 196 } else { 182 },
+                        ),
+                    };
+                    painter.rect_filled(rect, cr, veil);
+                }
+
+                let voice_energy = state
+                    .streaming_speech_energy()
+                    .max(sr.lip_level())
+                    .max(rig.mouth_open)
+                    .clamp(0.0, 1.0);
+                let ring_r = (rect.width().min(rect.height()) * 0.34).clamp(34.0, 118.0);
+                paint_voice_aura_ring(
+                    &painter,
+                    rect.center() + vec2(0.0, rect.height() * 0.04),
+                    ring_r,
+                    voice_energy,
+                    elapsed,
+                    tp.accent_primary,
+                    tp.accent_secondary,
+                    tp.accent_highlight,
+                );
+
+                let draw_rect = rect.shrink(if is_pip { 2.0 } else { 4.0 });
+                let gl_ok = sr.paint_gl_pip(
+                    &painter,
+                    ctx.frame_id,
+                    ui.clip_rect().intersect(rect),
+                    draw_rect,
+                    l2d,
+                    step_dt,
+                );
+                if !gl_ok {
+                    if let Some(tex) = bank.texture_for_action(l2d.action) {
+                        let ts = tex.size_vec2();
+                        let aspect = (ts.x / ts.y.max(1.0)).clamp(0.45, 1.6);
+                        let h = draw_rect.height();
+                        let w = (h * aspect).min(draw_rect.width());
+                        let img_rect = Rect::from_center_size(
+                            draw_rect.center() + vec2(0.0, 4.0 - l2d.bounce * 3.0),
+                            vec2(w, h),
+                        );
+                        painter.image(
+                            tex.id(),
+                            img_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+
+                if !is_pip && !state.emotion_debug_hud_open {
+                    if let Some((line, expire_at)) = &l2d.speech {
+                        if l2d.elapsed < *expire_at && !line.trim().is_empty() {
+                            let bar_rect = Rect::from_min_max(
+                                pos2(rect.left() + 12.0, rect.bottom() - 34.0),
+                                pos2(rect.right() - 12.0, rect.bottom() - 10.0),
+                            );
+                            painter.rect_filled(
+                                bar_rect,
+                                CornerRadius::same(9),
+                                palette::with_alpha(tp.bg_glass_strong, 214),
+                            );
+                            painter.rect_stroke(
+                                bar_rect,
+                                CornerRadius::same(9),
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 145)),
+                                StrokeKind::Inside,
+                            );
+                            painter.text(
+                                bar_rect.center(),
+                                Align2::CENTER_CENTER,
+                                truncate_chars(line.trim(), 28),
+                                FontId::proportional(11.0),
+                                tp.text_primary,
+                            );
+                        }
+                    }
+                }
+
+                painter.rect_stroke(
+                    rect,
+                    cr,
+                    Stroke::new(
+                        1.0_f32,
+                        palette::mix_color(
+                            tp.border_glass,
+                            tp.accent_highlight,
+                            0.20 + 0.45 * voice_energy,
+                            (130.0 + 90.0 * voice_energy).min(230.0) as u8,
+                        ),
+                    ),
+                    StrokeKind::Inside,
+                );
+                return;
+            }
+
+            // 2D Live2D / 程序化形态回退路径：若 SoulRig 音频正在播报则同步推进 PCM 口型
+            if let Some(sr) = ctx.soulrig.as_deref_mut() {
+                if sr.is_voice_playing() {
+                    sr.tick_voice_only(l2d, dt.clamp(0.001, 0.05));
+                }
+            }
+            let _ = render_live2d_vtuber_stage(
+                ui,
+                l2d,
+                bank,
+                &state.last_rig_frame,
+                target_size,
+                elapsed,
+                dt,
+                is_pip,
+            );
+            return;
+        }
+    }
+
+    // 无图形后端或无头单测时渲染 4 主题自适应玻璃占位舞台
+    let (r, _) = ui.allocate_exact_size(target_size, Sense::hover());
+    paint_glass_panel(
+        ui.painter(),
+        r,
+        rounding as f32,
+        tp.bg_glass_strong,
+        tp.accent_highlight,
+        !is_pip,
+    );
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        if is_pip {
+            "占位 Live2D"
+        } else {
+            "直播舞台 · 占位 Live2D"
+        },
+        FontId::proportional(if is_pip { 11.0 } else { 13.0 }),
+        tp.text_secondary,
+    );
+}
+
+/// 杂谈直播态左侧大画幅 Live2D / SoulRig 舞台卡片：
+/// - 正式启用态（默认）保持 100% 纯净无参数框零遮挡；
+/// - 仅当用户手动点开顶栏「调试」或试演时，底部临时浮出情绪参数条与试演按钮，空闲自动退出。
+#[allow(clippy::too_many_arguments)]
+fn render_talk_live_stage_card(
+    ui: &mut Ui,
+    state: &mut ChatPanelState,
+    avatar: Option<&mut StageAvatarContext<'_>>,
+    width: f32,
+    height: f32,
+    elapsed: f32,
+    dt: f32,
+) -> bool {
+    let tp = active_palette();
+    // 必须显式向父级 horizontal_top 占住完整 (width, height)，避免 new_child 不推进父光标导致宽度塌陷为 0
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+
+    // 1. 底层 Live2D / SoulRig 直播间渲染（显式传精确尺寸吃满整张卡片，零外框浪费）
+    render_stage_avatar_surface(&mut child, state, avatar, rect.size(), elapsed, dt, false);
+
+    // 正式启用态直接保持画面纯净无遮挡；仅在打开调试/试演时展示悬浮标牌与参数条
+    if !state.emotion_debug_hud_open {
+        return false;
+    }
+
+    // 2. 调试态顶部极淡悬浮标牌
+    let top_hud = Rect::from_min_size(
+        pos2(rect.left() + 10.0, rect.top() + 10.0),
+        vec2((rect.width() - 20.0).max(120.0), 28.0),
+    );
+    let mut top_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(top_hud)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    Frame::NONE
+        .fill(palette::with_alpha(tp.bg_glass_strong, 206))
+        .stroke(Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.accent_highlight, 118),
+        ))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(&mut top_ui, |ui| {
+            status_beacon(
+                ui,
+                "直播舞台 · 调试模式",
+                tp.accent_highlight,
+                state.streaming,
+                elapsed,
+            );
+        });
+
+    // 3. 调试态底部磨砂情绪参数条（悬停暂停自动退出倒计时；空闲 6s 或点关闭即退出）
+    let hud_h = 56.0_f32;
+    let hud_rect = Rect::from_min_size(
+        pos2(rect.left() + 10.0, rect.bottom() - hud_h - 10.0),
+        vec2((rect.width() - 20.0).max(140.0), hud_h),
+    );
+    let hud_hovered = ui
+        .ctx()
+        .pointer_latest_pos()
+        .map(|p| hud_rect.contains(p))
+        .unwrap_or(false);
+    paint_glass_panel(
+        ui.painter(),
+        hud_rect,
+        11.0,
+        palette::with_alpha(tp.bg_glass_strong, 224),
+        tp.accent_highlight,
+        false,
+    );
+    let mut hud_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(hud_rect.shrink2(vec2(10.0, 6.0)))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    hud_ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&state.last_emotion_label)
+                .size(12.0)
+                .strong()
+                .color(tp.accent_highlight),
+        );
+        ui.label(
+            RichText::new(truncate_chars(&state.last_motion_summary, 22))
+                .size(11.0)
+                .color(tp.text_secondary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if mini_chip_button(ui, "关闭", false, tp.accent_secondary)
+                .on_hover_text("立即隐藏情绪参数调试条")
+                .clicked()
+            {
+                state.emotion_debug_hud_open = false;
+                state.debug_hud_idle_timer = 0.0;
+            }
+            if mini_chip_button(ui, "试演", false, tp.accent_highlight)
+                .on_hover_text("0 Token 随机试演下一条情绪动作（演完自动回正待机）")
+                .clicked()
+            {
+                state.trigger_audition_emotion();
+            }
+        });
+    });
+
+    hud_ui.add_space(4.0);
+    // 迷你 V/A 二维连续情绪光条
+    let rig = state.last_rig_frame;
+    hud_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let bar_w = ((hud_rect.width() - 128.0) * 0.5).clamp(38.0, 120.0);
+        ui.label(
+            RichText::new(format!("V {:+.2}", rig.valence))
+                .size(10.0)
+                .color(tp.text_muted),
+        );
+        paint_mini_va_bar(ui, bar_w, (rig.valence + 1.0) * 0.5, tp.accent_highlight);
+        ui.label(
+            RichText::new(format!("A {:.2}", rig.arousal))
+                .size(10.0)
+                .color(tp.text_muted),
+        );
+        paint_mini_va_bar(ui, bar_w, rig.arousal, tp.accent_primary);
+    });
+
+    hud_hovered
+}
+
+fn paint_mini_va_bar(ui: &mut Ui, width: f32, ratio: f32, accent: Color32) {
+    let tp = active_palette();
+    let (r, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(3), palette::with_alpha(tp.bg_input, 210));
+    let fill_w = (r.width() * ratio.clamp(0.0, 1.0)).max(2.0);
+    p.rect_filled(
+        Rect::from_min_size(r.min, vec2(fill_w, r.height())),
+        CornerRadius::same(3),
+        palette::with_alpha(accent, 215),
+    );
+}
+
+/// 工作投屏态精致 Live2D / SoulRig 画中画（PiP）浮层：
+/// - 按住顶栏即可在对话流安全区内自由拖拽定位，缩放窗口或开关抽屉时相对方位不变，绝不压住顶栏和输入坞；
+/// - 双击顶栏一键归位右上角，支持一键折叠为迷你角标或一键切回杂谈直播。
+fn render_work_pip_overlay(
+    ctx: &egui::Context,
+    chat_rect: Rect,
+    state: &mut ChatPanelState,
+    avatar: Option<&mut StageAvatarContext<'_>>,
+    elapsed: f32,
+    dt: f32,
+) {
+    // 若对话区空间过矮，自动避让避免盖住输入坞
+    if chat_rect.height() < 340.0 || chat_rect.width() < 360.0 {
+        return;
+    }
+    let tp = active_palette();
+    let safe_rect = Rect::from_min_max(
+        pos2(chat_rect.left() + 14.0, chat_rect.top() + 60.0),
+        pos2(
+            chat_rect.right() - 14.0,
+            (chat_rect.bottom() - 190.0).max(chat_rect.top() + 120.0),
+        ),
+    );
+
+    if state.pip_collapsed {
+        let pill_w = 170.0_f32;
+        let pill_h = 30.0_f32;
+        let max_dx = (safe_rect.width() - pill_w).max(0.0);
+        let max_dy = (safe_rect.height() - pill_h).max(0.0);
+        let (nx, ny) = (
+            state.pip_offset_norm.0.clamp(0.0, 1.0),
+            state.pip_offset_norm.1.clamp(0.0, 1.0),
+        );
+        let pos = pos2(safe_rect.left() + nx * max_dx, safe_rect.top() + ny * max_dy);
+        egui::Area::new(Id::new("chat_work_pip_collapsed_pill"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(palette::with_alpha(tp.bg_glass_strong, 236))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        palette::with_alpha(tp.accent_highlight, 130),
+                    ))
+                    .corner_radius(CornerRadius::same(13))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let drag_resp = ui.interact(
+                                Rect::from_min_size(ui.cursor().min, vec2(66.0, 22.0)),
+                                Id::new("chat_work_pip_pill_drag"),
+                                Sense::click_and_drag(),
+                            );
+                            if drag_resp.dragged() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                                let d = drag_resp.drag_delta();
+                                let next_x = if max_dx > 1.0 {
+                                    (nx + d.x / max_dx).clamp(0.0, 1.0)
+                                } else {
+                                    nx
+                                };
+                                let next_y = if max_dy > 1.0 {
+                                    (ny + d.y / max_dy).clamp(0.0, 1.0)
+                                } else {
+                                    ny
+                                };
+                                state.pip_offset_norm = (next_x, next_y);
+                            } else if drag_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                            }
+                            if drag_resp.double_clicked() {
+                                state.pip_offset_norm = (1.0, 0.0);
+                            }
+                            status_beacon(
+                                ui,
+                                "画中画",
+                                tp.accent_highlight,
+                                state.streaming,
+                                elapsed,
+                            );
+                            if mini_chip_button(ui, "展开画中画", false, tp.accent_highlight)
+                                .clicked()
+                            {
+                                state.pip_collapsed = false;
+                            }
+                        });
+                    });
+            });
+        return;
+    }
+
+    let pip_w = 202.0_f32;
+    let pip_h = safe_rect.height().clamp(180.0, 256.0);
+    let max_dx = (safe_rect.width() - pip_w).max(0.0);
+    let max_dy = (safe_rect.height() - pip_h).max(0.0);
+    let (nx, ny) = (
+        state.pip_offset_norm.0.clamp(0.0, 1.0),
+        state.pip_offset_norm.1.clamp(0.0, 1.0),
+    );
+    let pos = pos2(safe_rect.left() + nx * max_dx, safe_rect.top() + ny * max_dy);
+
+    egui::Area::new(Id::new("chat_work_pip_stage_card"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let (card_rect, _) = ui.allocate_exact_size(vec2(pip_w, pip_h), Sense::hover());
+            paint_glass_panel(
+                ui.painter(),
+                card_rect,
+                13.0,
+                palette::with_alpha(tp.bg_glass_strong, 238),
+                tp.accent_highlight,
+                true,
+            );
+
+            // 顶部 24px 可拖拽 PiP 控制条（按住左侧标题区自由拖动，双击归位右上角）
+            let bar_rect = Rect::from_min_size(
+                pos2(card_rect.left() + 8.0, card_rect.top() + 5.0),
+                vec2(pip_w - 16.0, 24.0),
+            );
+            let drag_rect = Rect::from_min_size(
+                bar_rect.min,
+                vec2((bar_rect.width() - 96.0).max(52.0), bar_rect.height()),
+            );
+            let drag_resp = ui.interact(
+                drag_rect,
+                Id::new("chat_work_pip_card_drag"),
+                Sense::click_and_drag(),
+            );
+            if drag_resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                let d = drag_resp.drag_delta();
+                let next_x = if max_dx > 1.0 {
+                    (nx + d.x / max_dx).clamp(0.0, 1.0)
+                } else {
+                    nx
+                };
+                let next_y = if max_dy > 1.0 {
+                    (ny + d.y / max_dy).clamp(0.0, 1.0)
+                } else {
+                    ny
+                };
+                state.pip_offset_norm = (next_x, next_y);
+            } else if drag_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            if drag_resp.double_clicked() {
+                state.pip_offset_norm = (1.0, 0.0);
+            }
+            let _ = drag_resp.on_hover_text("按住此处拖动画中画位置，双击归位右上角");
+
+            let mut bar_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(bar_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let pip_title = if state.emotion_debug_hud_open {
+                format!("画中画 · {}", state.last_emotion_label)
+            } else {
+                "画中画".to_string()
+            };
+            bar_ui.label(RichText::new(pip_title).size(10.5).color(tp.text_primary));
+            bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if mini_chip_button(ui, "收起", false, tp.accent_secondary)
+                    .on_hover_text("将画中画折叠为迷你角标")
+                    .clicked()
+                {
+                    state.pip_collapsed = true;
+                }
+                if mini_chip_button(ui, "切直播", false, tp.accent_highlight)
+                    .on_hover_text("切回杂谈直播大舞台")
+                    .clicked()
+                {
+                    state.set_stage_mode(StageMode::TalkLive);
+                }
+            });
+
+            // 画中画 Live2D / SoulRig 取景框（显式精确尺寸，杜绝零尺寸塌陷）
+            let stage_rect = Rect::from_min_max(
+                pos2(card_rect.left() + 6.0, card_rect.top() + 31.0),
+                pos2(card_rect.right() - 6.0, card_rect.bottom() - 6.0),
+            );
+            let mut stage_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(stage_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            render_stage_avatar_surface(
+                &mut stage_ui,
+                state,
+                avatar,
+                stage_rect.size(),
+                elapsed,
+                dt,
+                true,
+            );
+        });
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2434,7 +3709,7 @@ fn render_left_sessions_column(
     elapsed: f32,
 ) {
     let tp = active_palette();
-    let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     paint_glass_panel(
         ui.painter(),
         rect,
@@ -2473,6 +3748,12 @@ fn render_left_sessions_column(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if mini_chip_button(ui, "收起", false, tp.accent_secondary)
+                .on_hover_text("收起会话列表")
+                .clicked()
+            {
+                state.sessions_drawer_open = false;
+            }
             let refresh_resp = action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
@@ -2483,7 +3764,11 @@ fn render_left_sessions_column(
             );
             if refresh_resp.on_hover_text("刷新会话列表").clicked() {
                 state.sessions_loading = true;
-                api.fetch_sessions();
+                if state.show_archived {
+                    api.fetch_archived_sessions();
+                } else {
+                    api.fetch_sessions();
+                }
             }
         });
     });
@@ -2717,6 +4002,12 @@ fn render_left_sessions_column(
             state.viewing_archived_session = None;
             state.selected_session_id = Some(meta.id.clone());
             state.selected_session_title = title;
+            state.selected_session_sync_sig = state
+                .sessions
+                .iter()
+                .find(|s| s.id == meta.id)
+                .map(session_sync_sig);
+            state.pending_frames_refresh = None;
             state.step_limit_banner = None;
             state.frames_loading = true;
             state.frames_error = None;
@@ -3100,7 +4391,7 @@ fn render_center_chat_column(
     elapsed: f32,
 ) {
     let tp = active_palette();
-    let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     paint_glass_panel(
         ui.painter(),
         rect,
@@ -5939,10 +7230,131 @@ fn render_companion_pip_card(
     );
 }
 
+/// 当主舞台或工作投屏画中画已展示角色时，在右抽屉顶部渲染紧凑伴随控制条（零重复 GL 画面，完整保留语音朗读、悬浮桌宠与 5 快捷 3D 动作）。
+fn render_companion_controls_strip(
+    ui: &mut Ui,
+    state: &mut ChatPanelState,
+    comp: &mut ChatCompanionContext<'_>,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let voice_energy = state
+        .streaming_speech_energy()
+        .max(comp.soulrig.lip_level())
+        .clamp(0.0, 1.0);
+    let is_speaking =
+        state.is_streaming_output() || comp.soulrig.is_voice_playing() || voice_energy > 0.06;
+
+    ui.horizontal(|ui| {
+        render_section_title(
+            ui,
+            IconKind::VoiceWave,
+            "灵境伴随",
+            if is_speaking {
+                tp.accent_highlight
+            } else {
+                tp.accent_secondary
+            },
+            elapsed,
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let float_lbl = if comp.floating_open {
+                "已悬浮"
+            } else {
+                "悬浮"
+            };
+            if mini_chip_button(ui, float_lbl, comp.floating_open, tp.accent_primary)
+                .on_hover_text("唤出或收起独立无边框透明悬浮桌宠 (Ctrl+Shift+C)")
+                .clicked()
+            {
+                state.pending_open_floating_companion = true;
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    let tts_busy = comp.soulrig.is_tts_busy();
+    let tts_playing = comp.soulrig.is_voice_playing();
+    Frame::NONE
+        .fill(palette::with_alpha(tp.bg_card, 205))
+        .stroke(Stroke::new(1.0_f32, tp.border_glass))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (tts_lbl, tts_accent, tts_primary) = if tts_busy {
+                    ("合成中…", palette::AMBER, false)
+                } else if tts_playing {
+                    ("停止朗读", palette::SOFT_RED, true)
+                } else {
+                    ("语音朗读", tp.accent_secondary, true)
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::VoiceWave),
+                    tts_lbl,
+                    tts_accent,
+                    tts_primary,
+                    elapsed,
+                )
+                .on_hover_text("调用本机 :8899 语音服务朗读最近一条回复并驱动实时口型")
+                .clicked()
+                {
+                    if tts_playing {
+                        comp.soulrig.stop_audio();
+                        state.pending_companion_toast = Some(("已停止语音朗读".to_string(), true));
+                    } else if !tts_busy {
+                        let text = state.latest_assistant_reply_text();
+                        if let Err(err) = comp.soulrig.start_voice_test(text.as_deref()) {
+                            state.pending_companion_toast =
+                                Some((format!("语音朗读启动失败: {err}"), false));
+                        }
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let pct = (voice_energy * 100.0).round() as u32;
+                    ui.label(
+                        RichText::new(format!("声能 {pct}%"))
+                            .size(10.2)
+                            .monospace()
+                            .color(if is_speaking {
+                                tp.accent_highlight
+                            } else {
+                                tp.text_muted
+                            }),
+                    );
+                });
+            });
+
+            ui.add_space(6.0);
+            let cur_motion = comp.soulrig.active_motion_id().map(str::to_string);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for mid in QUICK_COMPANION_MOTION_IDS {
+                    let spec = find_motion_spec(mid);
+                    let lbl = spec.map(|s| s.short_zh).unwrap_or(mid);
+                    let active = cur_motion.as_deref() == Some(mid);
+                    if mini_chip_button(ui, lbl, active, tp.accent_primary)
+                        .on_hover_text(spec.map(|s| s.full_zh).unwrap_or(mid))
+                        .clicked()
+                    {
+                        if active {
+                            comp.soulrig.stop_motion();
+                        } else if comp.soulrig.play_motion(mid) {
+                            let label_zh = spec.map(|s| s.full_zh).unwrap_or(lbl);
+                            comp.live2d.speak(format!("为你演示「{label_zh}」！"), 2.8);
+                        }
+                    }
+                }
+            });
+        });
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 右栏：实时体征 + 待你拍板 ask_user + 实时工具轨迹 (252px)
 // ═════════════════════════════════════════════════════════════════════════════
 
+#[allow(clippy::too_many_arguments)]
 fn render_right_telemetry_column(
     ui: &mut Ui,
     api: &ApiHub,
@@ -5952,10 +7364,10 @@ fn render_right_telemetry_column(
     width: f32,
     height: f32,
     elapsed: f32,
-    companion: Option<&mut ChatCompanionContext<'_>>,
+    avatar: Option<&mut StageAvatarContext<'_>>,
 ) {
     let tp = active_palette();
-    let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height));
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     paint_glass_panel(
         ui.painter(),
         rect,
@@ -5976,16 +7388,45 @@ fn render_right_telemetry_column(
         .id_salt("chat_right_telemetry_scroll")
         .auto_shrink([false; 2])
         .show(&mut child, |ui| {
-            // ── 0. 实时 60fps SoulRig 灵境伴随 PiP + 声波光环卡 ─────────────
-            if let Some(comp) = companion {
-                render_companion_pip_card(ui, state, comp, elapsed);
-                ui.add_space(10.0);
+            // ── 0. 实时 60fps SoulRig 灵境伴随卡（经典三栏/折叠 PiP 显示全量画中画，直播/投屏态显示紧凑语音与动作条）──
+            if let Some(av) = avatar {
+                let frame_id = av.frame_id;
+                let dt = av.dt;
+                let floating_open = av.floating_open;
+                if let (Some(live2d), Some(live2d_bank), Some(soulrig)) = (
+                    av.live2d.as_deref_mut(),
+                    av.live2d_bank.as_deref_mut(),
+                    av.soulrig.as_deref_mut(),
+                ) {
+                    let mut comp = ChatCompanionContext {
+                        live2d,
+                        live2d_bank,
+                        soulrig,
+                        frame_id,
+                        dt,
+                        floating_open,
+                    };
+                    if state.stage_mode == StageMode::Classic
+                        || (state.stage_mode == StageMode::WorkScreenShare && state.pip_collapsed)
+                    {
+                        render_companion_pip_card(ui, state, &mut comp, elapsed);
+                    } else {
+                        render_companion_controls_strip(ui, state, &mut comp, elapsed);
+                    }
+                    ui.add_space(10.0);
+                }
             }
 
             // ── 1. 实时体征卡 ───────────────────────────────────────────────
             ui.horizontal(|ui| {
                 render_section_title(ui, IconKind::VitalPulse, "实时体征", tp.accent_secondary, elapsed);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if mini_chip_button(ui, "收起", false, tp.accent_primary)
+                        .on_hover_text("收起实时体征面板")
+                        .clicked()
+                    {
+                        state.telemetry_drawer_open = false;
+                    }
                     if mini_chip_button(ui, "刷新引擎", state.engine_loading, palette::NEON_CYAN)
                         .clicked()
                     {
@@ -6586,9 +8027,7 @@ fn filter_and_sort_sessions<'a>(
             if q.is_empty() {
                 return true;
             }
-            let title_hit = s
-                .title
-                .as_deref()
+            let title_hit = display_session_title(s)
                 .map(|t| t.to_ascii_lowercase().contains(&q))
                 .unwrap_or(false);
             title_hit || s.id.to_ascii_lowercase().contains(&q)
@@ -6626,12 +8065,40 @@ fn session_sort_ts(s: &SessionMeta) -> f64 {
     0.0
 }
 
+fn session_sync_sig(meta: &SessionMeta) -> (u64, u64) {
+    let bytes = meta.bytes.unwrap_or(0);
+    let mtime_ms = meta
+        .mtime
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.round() as u64)
+        .unwrap_or(0);
+    (bytes, mtime_ms)
+}
+
 fn display_session_title(meta: &SessionMeta) -> Option<String> {
-    meta.title
+    if let Some(title) = meta
+        .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+    {
+        return Some(title.to_string());
+    }
+    match meta.role.as_deref().map(str::trim) {
+        Some("companion_worker") => return Some("桌宠后台委派（满血会话）".to_string()),
+        Some("companion_foreground") => return Some("桌宠陪伴会话".to_string()),
+        _ => {}
+    }
+    if let Some(persona) = meta
+        .persona
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard") && !s.eq_ignore_ascii_case("default"))
+    {
+        return Some(persona.to_string());
+    }
+    None
 }
 
 fn format_session_time(meta: &SessionMeta) -> String {
@@ -6843,14 +8310,53 @@ fn build_entries_from_frames(frames: &[SessionFrame]) -> (Vec<ChatEntry>, Vec<To
                 });
             }
             "event" => {
-                if let Some(k) = f.kind.as_deref() {
-                    if k.contains("huanqi") || k.contains("compact") || k.contains("steer") {
-                        entries.push(ChatEntry::SystemNotice {
-                            kind: NoticeKind::Info,
-                            title: format!("会话事件: {k}"),
-                            detail: truncate_chars(&f.content_text(), 220),
-                        });
-                    }
+                let ev_kind = f
+                    .event_type
+                    .as_deref()
+                    .or(f.kind.as_deref())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if ev_kind == "delegated_task_opened" {
+                    entries.push(ChatEntry::SystemNotice {
+                        kind: NoticeKind::Info,
+                        title: "已派发后台满血任务".to_string(),
+                        detail: "该轮请求已交由桌宠后台委派会话异步执行，完整步骤与结果可在「桌宠后台委派（满血会话）」查看。".to_string(),
+                    });
+                } else if ev_kind == "delegated_task_closed" {
+                    let detail = f
+                        .projected_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_chars(s, 260))
+                        .unwrap_or_else(|| "后台委派任务已结案并同步回灌至陪伴会话。".to_string());
+                    entries.push(ChatEntry::SystemNotice {
+                        kind: NoticeKind::Success,
+                        title: "后台委派任务已结案".to_string(),
+                        detail,
+                    });
+                } else if ev_kind == "companion_bus_note" {
+                    let detail = f
+                        .projected_note
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_chars(s, 180))
+                        .unwrap_or_else(|| "外部模块已向桌宠推送一条动态。".to_string());
+                    entries.push(ChatEntry::SystemNotice {
+                        kind: NoticeKind::Info,
+                        title: "外部推送简记".to_string(),
+                        detail,
+                    });
+                } else if ev_kind.contains("huanqi")
+                    || ev_kind.contains("compact")
+                    || ev_kind.contains("steer")
+                {
+                    entries.push(ChatEntry::SystemNotice {
+                        kind: NoticeKind::Info,
+                        title: format!("会话事件: {ev_kind}"),
+                        detail: truncate_chars(&f.content_text(), 220),
+                    });
                 }
             }
             _ => {}
@@ -7862,7 +9368,7 @@ mod chat_p0_tests {
             .is_some_and(|s| s.contains("任务已圆满完成")));
 
         let mut live2d = Live2DState::default();
-        let live2d_bank = Live2DTextureBank::new(None);
+        let mut live2d_bank = Live2DTextureBank::new(None);
         let mut soulrig = SoulRigStageController::new(None, None, false);
 
         for theme in ThemeId::ALL {
@@ -7877,7 +9383,7 @@ mod chat_p0_tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let comp = ChatCompanionContext {
                         live2d: &mut live2d,
-                        live2d_bank: &live2d_bank,
+                        live2d_bank: &mut live2d_bank,
                         soulrig: &mut soulrig,
                         frame_id: 1,
                         dt: 0.016,
@@ -7896,6 +9402,39 @@ mod chat_p0_tests {
             });
             assert!(!out.shapes.is_empty());
         }
+        // 同时验证经典三栏模式下右栏 SoulRig 伴随 PiP 卡片可安全无头渲染
+        st.set_stage_mode(StageMode::Classic);
+        let ctx_classic = egui::Context::default();
+        apply_theme_for(&ctx_classic, ThemeId::CeladonLight);
+        set_active_theme(ThemeId::CeladonLight);
+        let out_classic = ctx_classic.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let comp = ChatCompanionContext {
+                        live2d: &mut live2d,
+                        live2d_bank: &mut live2d_bank,
+                        soulrig: &mut soulrig,
+                        frame_id: 2,
+                        dt: 0.016,
+                        floating_open: true,
+                    };
+                    render_chat_panel_with_companion(
+                        ui,
+                        &api,
+                        &mut st,
+                        None,
+                        None,
+                        2.0,
+                        Some(comp),
+                    );
+                });
+            },
+        );
+        assert!(!out_classic.shapes.is_empty());
         set_active_theme(ThemeId::YanqingObsidian);
     }
 
@@ -7985,6 +9524,7 @@ mod chat_p0_tests {
         let active_meta = SessionMeta {
             id: "sess-active-1".to_string(),
             title: Some("活跃会话".to_string()),
+            role: None,
             cwd: None,
             persona: None,
             created_at: None,
@@ -7995,6 +9535,7 @@ mod chat_p0_tests {
         let archived_meta = SessionMeta {
             id: "sess-arch-2".to_string(),
             title: Some("归档中会话".to_string()),
+            role: None,
             cwd: None,
             persona: None,
             created_at: None,
@@ -8188,5 +9729,211 @@ mod chat_p0_tests {
             .unwrap();
         st.drain_async_image_workers(&ctx);
         assert!(st.peek_cached_chat_texture(stale_hash).is_some());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_stage_defaults_to_talk_live_with_collapsed_drawers_and_renders_all_modes_headless() {
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).expect("api hub");
+        let mut state = ChatPanelState::default();
+        // 标记为已初始化，避免 headless 测试触发真实本机 HTTP 请求
+        state.initialized = true;
+        assert_eq!(state.stage_mode, StageMode::TalkLive);
+        assert!(!state.sessions_drawer_open, "左侧会话列表默认必须收缩");
+        assert!(!state.telemetry_drawer_open, "右侧实时体征列表默认必须收缩");
+        assert!(!state.emotion_debug_hud_open, "正式启用态默认不得展示底部参数调试框");
+        assert!((state.talk_live_stage_ratio - 0.45).abs() < 0.001);
+        assert_eq!(state.pip_offset_norm, (1.0, 0.0));
+
+        // 试演情绪 + 切换倾向应正确联动导演引擎并自动打开临时调试条；计时结束后动作与调试条双双自动退出
+        state.cycle_tuning_bias();
+        assert_eq!(state.stage_director.profile().preset, TuningBiasPreset::Lively);
+        state.trigger_audition_emotion();
+        assert!(state.pending_live2d_trigger.is_some());
+        assert!(state.emotion_debug_hud_open);
+        assert!(state.action_return_timer > 1.5);
+        assert_ne!(state.last_emotion_label, "平静");
+
+        let mut l2d = Live2DState::default();
+        let mut bank = Live2DTextureBank::new(None);
+        let ctx = egui::Context::default();
+
+        // 切回经典三栏时应自动展开左右两栏，切回双舞台时恢复默认收缩
+        state.set_stage_mode(StageMode::Classic);
+        assert!(state.sessions_drawer_open && state.telemetry_drawer_open);
+        state.set_stage_mode(StageMode::TalkLive);
+        assert!(!state.sessions_drawer_open && !state.telemetry_drawer_open);
+
+        // 自定义拖拽比例与画中画自定义坐标同样应安全渲染
+        state.talk_live_stage_ratio = 0.58;
+        state.pip_offset_norm = (0.15, 0.75);
+
+        // 依次覆盖三种显式机位 + 左右抽屉展开/收起 + PiP 展开/折叠的全部无头渲染路径
+        let scenarios: [(StageMode, bool, bool, bool, egui::Vec2); 5] = [
+            (StageMode::TalkLive, false, false, false, vec2(1280.0, 760.0)),
+            (StageMode::TalkLive, true, true, false, vec2(1280.0, 760.0)),
+            (StageMode::WorkScreenShare, false, false, false, vec2(1280.0, 760.0)),
+            (StageMode::WorkScreenShare, true, false, true, vec2(920.0, 620.0)),
+            (StageMode::Classic, true, true, false, vec2(1280.0, 760.0)),
+        ];
+
+        for (idx, (mode, left_open, right_open, pip_col, size)) in scenarios.into_iter().enumerate() {
+            state.set_stage_mode(mode);
+            state.sessions_drawer_open = left_open;
+            state.telemetry_drawer_open = right_open;
+            state.pip_collapsed = pip_col;
+
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_chat_panel_with_stage(
+                        ui,
+                        &api,
+                        &mut state,
+                        Some(&mut l2d),
+                        Some(&mut bank),
+                        None,
+                        None,
+                        1.0 + idx as f32 * 0.2,
+                        1.0 / 60.0,
+                    );
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "场景 #{idx} ({mode:?}) 应成功产出渲染图元"
+            );
+        }
+        assert!(
+            state.pending_live2d_trigger.is_none(),
+            "渲染首帧后应消费待触发的占位 Live2D 动作"
+        );
+        // 模拟空闲流逝 7 秒：切出来的动作应自动柔和回正到 Idle，且调试参数条自动退出
+        state.tick_stage_timers(4.5, Some(&mut l2d), false);
+        assert_eq!(l2d.action, Live2DAction::Idle, "试演动作演完应自动回正到待机 Idle");
+        assert_eq!(state.last_emotion_label, "平静");
+        state.tick_stage_timers(3.0, Some(&mut l2d), false);
+        assert!(!state.emotion_debug_hud_open, "调试参数条无操作后应自动退出");
+    }
+
+    #[test]
+    fn companion_and_delegated_worker_sessions_display_titles_and_sync_refresh() {
+        let mut state = ChatPanelState::default();
+        let fg = SessionMeta {
+            id: "s_fg_12345678".to_string(),
+            title: None,
+            role: Some("companion_foreground".to_string()),
+            cwd: None,
+            persona: None,
+            created_at: None,
+            mtime: Some(1_796_514_400_000.0),
+            bytes: Some(464),
+            frames: None,
+        };
+        let worker = SessionMeta {
+            id: "s_wk_87654321".to_string(),
+            title: None,
+            role: Some("companion_worker".to_string()),
+            cwd: None,
+            persona: Some(serde_json::json!("standard")),
+            created_at: None,
+            mtime: Some(1_796_514_500_000.0),
+            bytes: Some(523),
+            frames: None,
+        };
+        let custom = SessionMeta {
+            id: "s_main_00001111".to_string(),
+            title: None,
+            role: None,
+            cwd: None,
+            persona: Some(serde_json::json!("dev 主会话（路线B附身测试）")),
+            created_at: None,
+            mtime: Some(1_796_514_300_000.0),
+            bytes: Some(174),
+            frames: None,
+        };
+
+        assert_eq!(display_session_title(&fg).as_deref(), Some("桌宠陪伴会话"));
+        assert_eq!(
+            display_session_title(&worker).as_deref(),
+            Some("桌宠后台委派（满血会话）")
+        );
+        assert_eq!(
+            display_session_title(&custom).as_deref(),
+            Some("dev 主会话（路线B附身测试）")
+        );
+
+        // 搜索中文角色名应同时命中陪伴与满血委派会话
+        let all_sessions = [fg.clone(), worker.clone(), custom.clone()];
+        let filtered = filter_and_sort_sessions(&all_sessions, "委派", SessionSortMode::ByTime);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, worker.id);
+
+        // 选中后台委派会话后，若远端 bytes/mtime 增长（后台任务刚跑完），应自动排队帧刷新
+        state.selected_session_id = Some(worker.id.clone());
+        let first_resp = crate::models::SessionsListResponse {
+            ok: Some(true),
+            sessions: vec![fg.clone(), worker.clone(), custom.clone()],
+            error: None,
+        };
+        let _ = state.apply_ext_event(&ApiExtEvent::Sessions(Ok(first_resp)));
+        assert_eq!(
+            state.selected_session_title.as_deref(),
+            Some("桌宠后台委派（满血会话）")
+        );
+        assert!(state.take_pending_frames_refresh().is_none());
+
+        let mut worker_grown = worker.clone();
+        worker_grown.bytes = Some(42_557);
+        worker_grown.mtime = Some(1_796_514_562_762.0);
+        let second_resp = crate::models::SessionsListResponse {
+            ok: Some(true),
+            sessions: vec![worker_grown, fg, custom],
+            error: None,
+        };
+        let _ = state.apply_ext_event(&ApiExtEvent::Sessions(Ok(second_resp)));
+        assert_eq!(
+            state.take_pending_frames_refresh().as_deref(),
+            Some("s_wk_87654321")
+        );
+
+        // 陪伴会话中的 delegated_task_opened / delegated_task_closed / companion_bus_note 帧应正常可视化
+        let frames = vec![
+            SessionFrame {
+                seq: 1,
+                frame_type: "user".to_string(),
+                text: Some("帮我查下 PR".to_string()),
+                ..Default::default()
+            },
+            SessionFrame {
+                seq: 2,
+                frame_type: "event".to_string(),
+                event_type: Some("delegated_task_opened".to_string()),
+                ..Default::default()
+            },
+            SessionFrame {
+                seq: 3,
+                frame_type: "event".to_string(),
+                event_type: Some("delegated_task_closed".to_string()),
+                projected_note: Some("PR #44 尚未合并".to_string()),
+                ..Default::default()
+            },
+            SessionFrame {
+                seq: 4,
+                frame_type: "event".to_string(),
+                event_type: Some("companion_bus_note".to_string()),
+                projected_note: Some("[外部动态·番茄钟] 到点起身活动一下啦".to_string()),
+                ..Default::default()
+            },
+        ];
+        let (entries, _) = build_entries_from_frames(&frames);
+        assert_eq!(entries.len(), 4);
     }
 }

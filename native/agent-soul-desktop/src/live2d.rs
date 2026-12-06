@@ -369,7 +369,7 @@ struct ChoreoStep {
 }
 
 #[derive(Debug, Clone)]
-struct ActiveChoreography {
+pub(crate) struct ActiveChoreography {
     id: ChoreographyId,
     step_idx: usize,
     step_elapsed: f32,
@@ -429,7 +429,7 @@ pub struct ProactiveMemoryCue {
 }
 
 #[derive(Debug, Clone)]
-struct StageParticle {
+pub(crate) struct StageParticle {
     kind: ParticleKind,
     x: f32,
     y: f32,
@@ -454,7 +454,7 @@ struct OrbitButterfly {
 }
 
 #[derive(Debug, Clone)]
-struct StagePulseRing {
+pub(crate) struct StagePulseRing {
     age: f32,
     max_age: f32,
     color: Color32,
@@ -509,7 +509,7 @@ pub struct Live2DState {
     pub streaming_energy: f32,
     streaming_lip_phase: f32,
     pointer_idle_sec: f32,
-    pointer_in_stage: bool,
+    pub(crate) pointer_in_stage: bool,
 
     // HMM 主动记忆线索递送气泡与点击回传
     pub proactive_cue: Option<ProactiveMemoryCue>,
@@ -517,7 +517,7 @@ pub struct Live2DState {
     pub pending_clicked_cue: Option<ProactiveMemoryCue>,
 
     // 编舞与一镜到底联动状态
-    choreo: Option<ActiveChoreography>,
+    pub(crate) choreo: Option<ActiveChoreography>,
     show_choreo_bar: bool,
     show_hotspot_hints: bool,
     double_helix_until: f32,
@@ -525,8 +525,8 @@ pub struct Live2DState {
     last_focused_dim: Option<GalaxyDimension>,
     focus_shift: f32,
     aura_rgb: [f32; 3],
-    pulse_rings: Vec<StagePulseRing>,
-    particles: Vec<StageParticle>,
+    pub(crate) pulse_rings: Vec<StagePulseRing>,
+    pub(crate) particles: Vec<StageParticle>,
     orbiters: Vec<OrbitButterfly>,
     rng_state: u64,
 
@@ -1031,6 +1031,138 @@ impl Live2DState {
         self.trigger_hotspot(zone, origin);
     }
 
+    /// Phase 3：按语义 `HitAreaZoneKind` 与可选 `action_cue` 派发角色骨骼/热区互动反应。
+    pub fn trigger_hit_area_zone(
+        &mut self,
+        zone: &HitAreaZoneKind,
+        action_cue: Option<&str>,
+        pos: Pos2,
+    ) {
+        match zone {
+            HitAreaZoneKind::Head => {
+                self.trigger_hotspot(HotspotZone::HeadPat, pos);
+            }
+            HitAreaZoneKind::Hairpin => {
+                self.trigger_hotspot(HotspotZone::HairpinButterfly, pos);
+            }
+            HitAreaZoneKind::Face => {
+                self.blush_alpha = self.blush_alpha.max(0.78);
+                self.head_roll.impulse(0.95);
+                self.head_yaw
+                    .impulse(if self.look_x >= 0.0 { -0.55 } else { 0.55 });
+                self.head_pitch.impulse(0.42);
+                self.bounce_vel += 0.65;
+                self.blink_phase = 0.001;
+                self.set_action(Live2DAction::Happy);
+                match self.active_theme {
+                    ThemeId::DeepSeekWhale => {
+                        self.spawn_bubble_burst(pos, 6);
+                        self.speak("呜哇！戳脸颊会冒出小气泡的啦~", 3.0);
+                    }
+                    ThemeId::YanqingObsidian
+                    | ThemeId::MoonlightGlass
+                    | ThemeId::CeladonLight => {
+                        self.spawn_stardust(pos, 7);
+                        self.speak("唔、戳脸颊会有点不好意思啦……", 3.0);
+                    }
+                }
+            }
+            HitAreaZoneKind::Body => {
+                let dir = if self.look_x >= 0.0 { 0.72 } else { -0.72 };
+                self.bounce_vel += 0.52;
+                self.body_sway.impulse(dir);
+                self.hair_lag.impulse(-dir * 0.65);
+                if self.active_theme == ThemeId::DeepSeekWhale {
+                    self.spawn_bubble_burst(pos, 7);
+                } else {
+                    self.spawn_stardust(pos, 6);
+                }
+            }
+            HitAreaZoneKind::Skirt => {
+                let dir = if self.look_x >= 0.0 { 0.95 } else { -0.95 };
+                self.bounce_vel += 0.45;
+                self.body_sway.impulse(dir * 0.55);
+                self.skirt_lag.impulse(dir * 1.45);
+                self.tail_sway.impulse(dir * 1.65);
+                if self.active_theme == ThemeId::DeepSeekWhale {
+                    self.spawn_bubble_burst(pos, 8);
+                } else {
+                    self.spawn_stardust(pos, 7);
+                }
+            }
+            HitAreaZoneKind::Custom(_) => {
+                let cue = action_cue
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                match cue.as_deref() {
+                    Some("shy") => {
+                        self.set_action(Live2DAction::Happy);
+                        self.blush_alpha = self.blush_alpha.max(0.92);
+                        self.head_roll.impulse(1.15);
+                        self.bounce_vel += 0.85;
+                        self.spawn_pat_particles(pos);
+                    }
+                    Some("happy" | "smile") => {
+                        self.set_action(Live2DAction::Happy);
+                        self.bounce_vel += 0.95;
+                        self.head_roll.impulse(-0.55);
+                        if self.active_theme == ThemeId::DeepSeekWhale {
+                            self.spawn_bubble_burst(pos, 8);
+                        } else {
+                            self.spawn_stardust(pos, 6);
+                        }
+                    }
+                    Some("think" | "thinking") => {
+                        self.set_action(Live2DAction::Think);
+                        self.head_roll.impulse(0.5);
+                        if self.active_theme == ThemeId::DeepSeekWhale {
+                            self.spawn_bubble_burst(pos, 5);
+                        } else {
+                            self.spawn_stardust(pos, 5);
+                        }
+                    }
+                    Some("focus" | "listen") => {
+                        self.set_action(Live2DAction::Focus);
+                        self.head_pitch.impulse(-0.35);
+                        if self.active_theme == ThemeId::DeepSeekWhale {
+                            self.spawn_bubble_burst(pos, 5);
+                        } else {
+                            self.spawn_stardust(pos, 5);
+                        }
+                    }
+                    Some("butterfly" | "whale") => {
+                        self.set_action(Live2DAction::Butterfly);
+                        self.bounce_vel += 1.05;
+                        if self.active_theme == ThemeId::DeepSeekWhale {
+                            self.spawn_whale_leap(pos, 2);
+                            self.spawn_bubble_burst(pos, 10);
+                        } else {
+                            self.spawn_butterfly_burst(pos, 8);
+                        }
+                    }
+                    Some("alert" | "warn" | "surprise") => {
+                        self.set_action(Live2DAction::Alert);
+                        self.bounce_vel += 1.1;
+                        self.head_yaw.impulse(0.65);
+                    }
+                    Some("sleepy" | "tired") => {
+                        self.set_action(Live2DAction::Sleepy);
+                        self.head_roll.impulse(-0.35);
+                    }
+                    _ => {
+                        self.bounce_vel += 0.65;
+                        self.body_sway.impulse(0.55);
+                        if self.active_theme == ThemeId::DeepSeekWhale {
+                            self.spawn_bubble_burst(pos, 6);
+                        } else {
+                            self.spawn_stardust(pos, 6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 启动 5 套多阶段连贯编舞序列之一
     pub fn start_choreography(&mut self, id: ChoreographyId, origin: Pos2) {
         let steps = id.steps();
@@ -1234,7 +1366,7 @@ impl Live2DState {
         }
     }
 
-    fn spawn_stardust(&mut self, origin: Pos2, count: usize) {
+    pub(crate) fn spawn_stardust(&mut self, origin: Pos2, count: usize) {
         for i in 0..count {
             let a = self.next_rand() * TAU;
             let spd = 28.0 + self.next_rand() * 64.0;
@@ -1536,7 +1668,7 @@ impl Live2DState {
         self.particles.retain(|p| p.age < p.max_age);
     }
 
-    fn sync_focus_and_aura(&mut self, dt: f32, focused_dim: Option<GalaxyDimension>) -> Color32 {
+    pub(crate) fn sync_focus_and_aura(&mut self, dt: f32, focused_dim: Option<GalaxyDimension>) -> Color32 {
         if self.last_focused_dim != focused_dim {
             self.last_focused_dim = focused_dim;
             if let Some(dim) = focused_dim {
@@ -1716,9 +1848,11 @@ pub struct Live2DTextureBank {
     pub nebula_bg: Option<TextureHandle>,
     pub workshop_bg: Option<TextureHandle>,
     textures: HashMap<&'static str, TextureHandle>,
+    masks: HashMap<&'static str, DualAlphaMask>,
     theme_loaded: [bool; 2],
     theme_backdrops: [Option<TextureHandle>; 2],
     theme_textures: [HashMap<&'static str, TextureHandle>; 2],
+    theme_masks: [HashMap<&'static str, DualAlphaMask>; 2],
 }
 
 impl Live2DTextureBank {
@@ -1732,9 +1866,11 @@ impl Live2DTextureBank {
             nebula_bg: None,
             workshop_bg: None,
             textures: HashMap::new(),
+            masks: HashMap::new(),
             theme_loaded: [false, false],
             theme_backdrops: [None, None],
             theme_textures: [HashMap::new(), HashMap::new()],
+            theme_masks: [HashMap::new(), HashMap::new()],
         }
     }
 
@@ -1760,8 +1896,11 @@ impl Live2DTextureBank {
             ];
             for (key, opt_path) in entries {
                 if let Some(p) = opt_path {
-                    if let Some(tex) = load_texture_from_file(ctx, &format!("live2d_{key}"), p, 1280) {
+                    if let Some((tex, mask)) =
+                        load_texture_and_mask_from_file(ctx, &format!("live2d_{key}"), p, 1280)
+                    {
                         self.textures.insert(key, tex);
+                        self.masks.insert(key, mask);
                     }
                 }
             }
@@ -1783,10 +1922,14 @@ impl Live2DTextureBank {
                 load_texture_from_file(ctx, &format!("bg_theme_{tag}"), bg_path, 1920);
         }
         for (slot, path) in &assets.poses {
-            if let Some(tex) =
-                load_texture_from_file(ctx, &format!("live2d_theme_{tag}_{slot}"), path, 1280)
-            {
+            if let Some((tex, mask)) = load_texture_and_mask_from_file(
+                ctx,
+                &format!("live2d_theme_{tag}_{slot}"),
+                path,
+                1280,
+            ) {
                 self.theme_textures[idx].insert(*slot, tex);
+                self.theme_masks[idx].insert(*slot, mask);
             }
         }
     }
@@ -1853,21 +1996,24 @@ impl Live2DTextureBank {
             let dir = web.join("avatars").join(trimmed);
             if dir.is_dir() {
                 let mut loaded_map: HashMap<&'static str, TextureHandle> = HashMap::new();
+                let mut loaded_masks: HashMap<&'static str, DualAlphaMask> = HashMap::new();
                 for (slot, fname) in POSE_FILES {
                     let p = dir.join(fname);
                     if p.is_file() {
-                        if let Some(tex) = load_texture_from_file(
+                        if let Some((tex, mask)) = load_texture_and_mask_from_file(
                             ctx,
                             &format!("live2d_custom_{trimmed}_{slot}"),
                             &p,
                             1280,
                         ) {
                             loaded_map.insert(slot, tex);
+                            loaded_masks.insert(slot, mask);
                         }
                     }
                 }
                 if !loaded_map.is_empty() {
                     self.textures = loaded_map;
+                    self.masks = loaded_masks;
                     self.custom_avatar_override = true;
                     return true;
                 }
@@ -1876,28 +2022,35 @@ impl Live2DTextureBank {
         false
     }
 
-    /// 将通过 HTTP 回退拉取到的图像字节动态注册进 GPU 纹理槽
+    /// 将通过 HTTP 回退拉取到的图像字节动态注册进 GPU 纹理槽，并同步生成 128×128 双阈值 Alpha 掩码（零二次解码）
     pub fn ingest_http_texture(&mut self, ctx: &egui::Context, key: &'static str, bytes: &[u8]) {
         if self.textures.contains_key(key) {
             return;
         }
-        if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_http_{key}"), bytes, 1280) {
+        if let Some((tex, mask)) =
+            load_texture_and_mask_from_bytes(ctx, &format!("live2d_http_{key}"), bytes, 1280)
+        {
             self.textures.insert(key, tex);
+            self.masks.insert(key, mask);
         }
     }
 
-    /// 切换角色形象前清空旧立绘纹理槽（保留星云、工坊与双主题背景缓存），准备重载新形象立绘。
+    /// 切换角色形象前清空旧立绘纹理槽与掩码槽（保留星云、工坊与双主题背景缓存），准备重载新形象立绘。
     #[allow(dead_code)]
     pub fn reset_avatar_textures(&mut self) {
         self.textures.clear();
+        self.masks.clear();
         self.custom_avatar_override = true;
     }
 
-    /// 覆盖写入指定槽位的新形象立绘纹理（供形象切换后实时换装）。
+    /// 覆盖写入指定槽位的新形象立绘纹理及 Alpha 双掩码（供形象切换后实时换装）。
     #[allow(dead_code)]
     pub fn replace_http_texture(&mut self, ctx: &egui::Context, key: &'static str, bytes: &[u8]) {
-        if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280) {
+        if let Some((tex, mask)) =
+            load_texture_and_mask_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280)
+        {
             self.textures.insert(key, tex);
+            self.masks.insert(key, mask);
             self.custom_avatar_override = true;
         }
     }
@@ -1912,17 +2065,53 @@ impl Live2DTextureBank {
         &self.textures
     }
 
+    fn active_mask_map(&self) -> &HashMap<&'static str, DualAlphaMask> {
+        if !self.custom_avatar_override {
+            let themed = &self.theme_masks[theme_slot(self.active_theme)];
+            if !themed.is_empty() {
+                return themed;
+            }
+        }
+        &self.masks
+    }
+
     pub fn loaded_count(&self) -> usize {
         self.active_texture_map().len()
     }
 
     /// 查询指定主题槽位上的动作立绘（用于 300ms 主题切换交叉淡出前主题角色）。
-    fn texture_for_theme_action(&self, theme: ThemeId, action: Live2DAction) -> Option<&TextureHandle> {
+    pub(crate) fn texture_for_theme_action(&self, theme: ThemeId, action: Live2DAction) -> Option<&TextureHandle> {
         let map = &self.theme_textures[theme_slot(theme)];
         if map.is_empty() {
             return self.texture_for_action(action);
         }
         lookup_action_in_map(map, action)
+    }
+
+    /// 查询指定动作对应的 128×128 双阈值 Alpha 轮廓掩码（零 GPU 回读，随立绘解码同步预生成）。
+    pub(crate) fn mask_for_action(&self, action: Live2DAction) -> Option<&DualAlphaMask> {
+        let map = self.active_mask_map();
+        lookup_action_in_map(map, action).or_else(|| lookup_action_in_map(&self.masks, action))
+    }
+
+    /// 查询指定主题槽位上动作对应的 128×128 双阈值 Alpha 轮廓掩码（用于主题切换过渡态双图并集）。
+    pub(crate) fn mask_for_theme_action(
+        &self,
+        theme: ThemeId,
+        action: Live2DAction,
+    ) -> Option<&DualAlphaMask> {
+        let map = &self.theme_masks[theme_slot(theme)];
+        if map.is_empty() {
+            return self.mask_for_action(action);
+        }
+        lookup_action_in_map(map, action)
+    }
+
+    /// 返回当前激活形象的基础站姿（`base.png` / `open`）纹理句柄，供判断眨眼/口型是否与当前底图姿态对齐。
+    pub(crate) fn open_texture(&self) -> Option<&TextureHandle> {
+        self.active_texture_map()
+            .get("open")
+            .or_else(|| self.textures.get("open"))
     }
 
     /// 按动作查询主纹理（自动优先当前双世界官方 5 态立绘，缺失优雅回退 `default` / `open` / `blink`，绝不崩溃）。
@@ -1944,10 +2133,10 @@ impl Live2DTextureBank {
     }
 }
 
-fn lookup_action_in_map<'a>(
-    map: &'a HashMap<&'static str, TextureHandle>,
+fn lookup_action_in_map<'a, T>(
+    map: &'a HashMap<&'static str, T>,
     action: Live2DAction,
-) -> Option<&'a TextureHandle> {
+) -> Option<&'a T> {
     let chain: &[&str] = match action {
         Live2DAction::Idle => &["open"],
         Live2DAction::Happy => &["happy", "open"],
@@ -1989,6 +2178,56 @@ fn load_texture_from_bytes(
     let size = [rgba.width() as usize, rgba.height() as usize];
     let color_image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
     Some(ctx.load_texture(name, color_image, TextureOptions::LINEAR))
+}
+
+fn load_texture_and_mask_from_file(
+    ctx: &egui::Context,
+    name: &str,
+    path: &Path,
+    max_dim: u32,
+) -> Option<(TextureHandle, DualAlphaMask)> {
+    let bytes = std::fs::read(path).ok()?;
+    load_texture_and_mask_from_bytes(ctx, name, &bytes, max_dim)
+}
+
+/// 一次解码同时上传 GPU 纹理与预生成 128×128 全分辨率 cell 最大 Alpha 下采样双阈值掩码（零二次解码、零 GPU 回读、保住极细发丝）。
+fn load_texture_and_mask_from_bytes(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<(TextureHandle, DualAlphaMask)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (mask, color_image) = if img.width() > max_dim || img.height() > max_dim {
+        let full_rgba = img.to_rgba8();
+        let mask = DualAlphaMask::from_rgba8(
+            full_rgba.width(),
+            full_rgba.height(),
+            full_rgba.as_raw(),
+            ALPHA_CUTOFF,
+            STRICT_PX,
+            LOOSE_PX,
+            DEFAULT_MASK_REFERENCE_DIM,
+        );
+        let scaled = img.thumbnail(max_dim, max_dim).to_rgba8();
+        let size = [scaled.width() as usize, scaled.height() as usize];
+        (mask, ColorImage::from_rgba_unmultiplied(size, scaled.as_raw()))
+    } else {
+        let rgba = img.to_rgba8();
+        let mask = DualAlphaMask::from_rgba8(
+            rgba.width(),
+            rgba.height(),
+            rgba.as_raw(),
+            ALPHA_CUTOFF,
+            STRICT_PX,
+            LOOSE_PX,
+            DEFAULT_MASK_REFERENCE_DIM,
+        );
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        (mask, ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    };
+    let tex = ctx.load_texture(name, color_image, TextureOptions::LINEAR);
+    Some((tex, mask))
 }
 
 /// 渲染 60fps 旗舰级双世界灵境 Live2D 原生 GPU 舞台：
@@ -2246,41 +2485,47 @@ pub fn render_live2d_stage_with_soulrig(
         // 预计算 36 切片 × 3 列共享形变网格顶点，前后态/眨眼/口型 100% 像素对齐！
         let grid = build_36_slice_deform_grid(r, state, anim_t);
 
-        // 若正处于 300ms 双主题切场中，先淡出前主题角色
+        // 300ms 双主题 / 动作无过曝光学交叉淡化：
+        // 采用严格线性预乘顶点色先铺实底图、再叠新图，确保任意过渡帧权重之和恒为 1.00（既不过曝发白也不透底发暗）
+        let mut drew_underlay = false;
         if theme_ease < 0.995 {
             if let Some(prev_theme_tex) = bank.texture_for_theme_action(state.prev_theme, state.action) {
-                let pt_a = ((1.0 - theme_ease) * 255.0).round() as u8;
-                if pt_a > 1 {
-                    draw_deformed_grid_texture(&painter, prev_theme_tex.id(), &grid, pt_a);
-                }
+                draw_deformed_grid_texture(&painter, prev_theme_tex.id(), &grid, 255);
+                drew_underlay = true;
             }
         }
-
-        // 300ms 光学交叉淡出前动作态
         if blend_ease < 0.995 {
             if let Some(prev_tex) = bank.texture_for_action(state.prev_action) {
-                let prev_a = ((1.0 - blend_ease) * theme_ease * 255.0).round() as u8;
+                let prev_a = if drew_underlay {
+                    (theme_ease * 255.0).round() as u8
+                } else {
+                    255
+                };
                 if prev_a > 1 {
                     draw_deformed_grid_texture(&painter, prev_tex.id(), &grid, prev_a);
+                    drew_underlay = true;
                 }
             }
         }
 
         // 主姿态立绘淡入
-        let cur_a = (blend_ease * theme_ease * 255.0).round() as u8;
+        let cur_a = if drew_underlay {
+            (blend_ease * theme_ease * 255.0).round() as u8
+        } else {
+            255
+        };
         draw_deformed_grid_texture(&painter, tex.id(), &grid, cur_a);
 
+        // 仅当底图与站姿 base(open) 像素对齐且动作/主题切换已收敛时，才叠画 base 对应的闭眼/张嘴整图
+        let base_matches_open = blend_ease >= 0.98
+            && theme_ease >= 0.98
+            && bank
+                .open_texture()
+                .map(|open_tex| open_tex.id() == tex.id())
+                .unwrap_or(state.action == Live2DAction::Idle);
+
         // 自然眨眼贴图叠层（沿用同一套 36 切片网格，精确混合 base.png <-> eyesClosed.png）
-        if state.blink_val > 0.04
-            && matches!(
-                state.action,
-                Live2DAction::Idle
-                    | Live2DAction::Think
-                    | Live2DAction::Focus
-                    | Live2DAction::Happy
-                    | Live2DAction::Butterfly
-            )
-        {
+        if base_matches_open && state.blink_val > 0.04 {
             if let Some(blink_tex) = bank.blink_texture() {
                 let ba = (state.blink_val * theme_ease * 246.0).round() as u8;
                 draw_deformed_grid_texture(&painter, blink_tex.id(), &grid, ba);
@@ -2288,16 +2533,7 @@ pub fn render_live2d_stage_with_soulrig(
         }
 
         // 流式说话 / 播报口型贴图叠层（沿用同一套 36 切片网格，精确混合 base.png <-> mouthOpen.png）
-        if state.mouth_val > 0.06
-            && matches!(
-                state.action,
-                Live2DAction::Idle
-                    | Live2DAction::Happy
-                    | Live2DAction::Think
-                    | Live2DAction::Focus
-                    | Live2DAction::Butterfly
-            )
-        {
+        if base_matches_open && state.mouth_val > 0.06 {
             if let Some(talk_tex) = bank.talk_texture() {
                 // 眨眼瞬间略收口型叠层避免眼部被覆盖
                 let eye_guard = (1.0 - state.blink_val * 0.65).clamp(0.25, 1.0);
@@ -2688,18 +2924,1408 @@ pub fn render_live2d_stage_with_soulrig(
     triggered_action
 }
 
+// ── 128×128 1-bit 双阈值 Alpha 轮廓掩码 + AvatarHitTester（零 GPU 回读） ─────────
+
+pub(crate) const ALPHA_MASK_DIM: usize = 128;
+pub(crate) const ALPHA_MASK_WORDS: usize = (ALPHA_MASK_DIM * ALPHA_MASK_DIM) / 64; // 256 * 8B = 2048B
+pub(crate) const ALPHA_CUTOFF: u8 = 16;
+pub(crate) const STRICT_PX: f32 = 2.0;
+pub(crate) const LOOSE_PX: f32 = 8.0;
+pub(crate) const DEFAULT_MASK_REFERENCE_DIM: f32 = 360.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BitMask128 {
+    pub(crate) words: [u64; ALPHA_MASK_WORDS],
+}
+
+impl Default for BitMask128 {
+    fn default() -> Self {
+        Self {
+            words: [0u64; ALPHA_MASK_WORDS],
+        }
+    }
+}
+
+impl std::fmt::Debug for BitMask128 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BitMask128(popcount={})", self.popcount())
+    }
+}
+
+impl BitMask128 {
+    #[inline]
+    pub(crate) fn set(&mut self, x: usize, y: usize) {
+        if x < ALPHA_MASK_DIM && y < ALPHA_MASK_DIM {
+            let idx = y * ALPHA_MASK_DIM + x;
+            self.words[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, x: usize, y: usize) -> bool {
+        if x >= ALPHA_MASK_DIM || y >= ALPHA_MASK_DIM {
+            return false;
+        }
+        let idx = y * ALPHA_MASK_DIM + x;
+        ((self.words[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) fn sample_uv(&self, u: f32, v: f32) -> bool {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return false;
+        }
+        let x = ((u * (ALPHA_MASK_DIM as f32 - 1.0)).round() as usize).min(ALPHA_MASK_DIM - 1);
+        let y = ((v * (ALPHA_MASK_DIM as f32 - 1.0)).round() as usize).min(ALPHA_MASK_DIM - 1);
+        self.get(x, y)
+    }
+
+    pub(crate) fn popcount(&self) -> u32 {
+        self.words.iter().map(|w| w.count_ones()).sum()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_subset_of(&self, superset: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(superset.words.iter())
+            .all(|(a, b)| (a & !b) == 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct DualAlphaMask {
+    pub(crate) strict: BitMask128,
+    pub(crate) loose: BitMask128,
+    pub(crate) opaque_cells: u32,
+    pub(crate) strict_radius_cells: i32,
+    pub(crate) loose_radius_cells: i32,
+}
+
+impl DualAlphaMask {
+    /// 在 RGBA8 解码时同步预生成 128×128 1-bit 严格（2px）/ 宽松（8px）双阈值掩码（零 GPU 回读）。
+    /// 采用全分辨率 cell 内最大 Alpha 下采样，确保最细发丝、呆毛、蝶饰等边缘绝不被平均抹消。
+    pub(crate) fn from_rgba8(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        alpha_cutoff: u8,
+        strict_px: f32,
+        loose_px: f32,
+        reference_draw_dim: f32,
+    ) -> Self {
+        let (base, opaque_cells) = build_opaque_cells(width, height, rgba, alpha_cutoff);
+        let cell_px = reference_draw_dim.max(64.0) / (ALPHA_MASK_DIM as f32);
+        let strict_r = (strict_px / cell_px).ceil().clamp(1.0, 6.0) as i32;
+        let loose_r = (loose_px / cell_px)
+            .ceil()
+            .clamp(strict_r as f32 + 1.0, 12.0) as i32;
+        Self {
+            strict: dilate_mask(&base, strict_r),
+            loose: dilate_mask(&base, loose_r),
+            opaque_cells,
+            strict_radius_cells: strict_r,
+            loose_radius_cells: loose_r,
+        }
+    }
+}
+
+/// 128×128 基础实心掩码：对全分辨率 RGBA8 按每个 cell 取最大 Alpha，只要 cell 内任一像素 `alpha >= alpha_cutoff` 即置位。
+pub(crate) fn build_opaque_cells(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    alpha_cutoff: u8,
+) -> (BitMask128, u32) {
+    let mut base = BitMask128::default();
+    let mut opaque_cells = 0u32;
+    let Some(expected_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return (base, 0);
+    };
+    if width == 0 || height == 0 || rgba.len() < expected_len {
+        return (base, 0);
+    }
+    let w = width as usize;
+    let h = height as usize;
+    for cy in 0..ALPHA_MASK_DIM {
+        let y0 = (cy * h) / ALPHA_MASK_DIM;
+        let y1 = (((cy + 1) * h) / ALPHA_MASK_DIM).max(y0 + 1).min(h);
+        for cx in 0..ALPHA_MASK_DIM {
+            let x0 = (cx * w) / ALPHA_MASK_DIM;
+            let x1 = (((cx + 1) * w) / ALPHA_MASK_DIM).max(x0 + 1).min(w);
+            let mut hit = false;
+            'cell: for py in y0..y1 {
+                let row_off = py * w * 4;
+                for px in x0..x1 {
+                    if rgba[row_off + px * 4 + 3] >= alpha_cutoff {
+                        hit = true;
+                        break 'cell;
+                    }
+                }
+            }
+            if hit {
+                base.set(cx, cy);
+                opaque_cells += 1;
+            }
+        }
+    }
+    (base, opaque_cells)
+}
+
+/// 精确欧氏圆盘膨胀（`dx^2 + dy^2 <= r^2`），以每行 `u128` 位并行展开实现极低延迟与零行越界。
+fn dilate_mask(src: &BitMask128, radius: i32) -> BitMask128 {
+    if radius <= 0 {
+        return *src;
+    }
+    let r2 = radius * radius;
+    let mut rows = [0u128; ALPHA_MASK_DIM];
+    for (y, row_out) in rows.iter_mut().enumerate() {
+        let lo = src.words[y * 2] as u128;
+        let hi = src.words[y * 2 + 1] as u128;
+        *row_out = lo | (hi << 64);
+    }
+
+    let mut dy_max_dx: Vec<(i32, u32)> = Vec::with_capacity((radius * 2 + 1) as usize);
+    for dy in -radius..=radius {
+        let rem = r2 - dy * dy;
+        if rem >= 0 {
+            let mut max_dx = 0i32;
+            while (max_dx + 1) * (max_dx + 1) <= rem {
+                max_dx += 1;
+            }
+            dy_max_dx.push((dy, max_dx as u32));
+        }
+    }
+
+    let mut dst_rows = rows;
+    for (y, &row) in rows.iter().enumerate() {
+        if row == 0 {
+            continue;
+        }
+        for &(dy, max_dx) in &dy_max_dx {
+            let ny = y as i32 + dy;
+            if !(0..ALPHA_MASK_DIM as i32).contains(&ny) {
+                continue;
+            }
+            let mut spread = row;
+            for dx in 1..=max_dx {
+                spread |= (row << dx) | (row >> dx);
+            }
+            dst_rows[ny as usize] |= spread;
+        }
+    }
+
+    let mut dst = BitMask128::default();
+    for (y, &row) in dst_rows.iter().enumerate() {
+        dst.words[y * 2] = row as u64;
+        dst.words[y * 2 + 1] = (row >> 64) as u64;
+    }
+    dst
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HitTestQuery<'a> {
+    pub(crate) pos: Pos2,
+    pub(crate) now_ms: u64,
+    pub(crate) primary_mask: &'a DualAlphaMask,
+    pub(crate) prev_mask: Option<&'a DualAlphaMask>,
+    pub(crate) action_blend: f32,
+    pub(crate) grid: &'a DeformGrid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct HitTestResult {
+    pub(crate) hit: bool,
+    pub(crate) used_loose_mask: bool,
+    pub(crate) in_debounce_hold: bool,
+    pub(crate) uv: Option<(f32, f32)>,
+    pub(crate) hit_area: Option<&'static str>,
+}
+
+/// 统一轮廓命中测试抽象（为未来 Cubism `HitArea` 多边形网格预留零返工替换点）。
+pub(crate) trait AvatarHitTester {
+    fn hit_test(&mut self, query: &HitTestQuery<'_>) -> HitTestResult;
+}
+
+/// 128×128 双阈值迟滞（进入 2px / 离开 8px）+ 180ms 离开防抖 + DeformGrid 逆映射 + 过渡态双图并集命中器。
+#[derive(Debug, Clone)]
+pub(crate) struct AlphaSilhouetteHitTester {
+    currently_hit: bool,
+    leave_started_ms: Option<u64>,
+    pub(crate) debounce_ms: u64,
+}
+
+impl Default for AlphaSilhouetteHitTester {
+    fn default() -> Self {
+        Self {
+            currently_hit: false,
+            leave_started_ms: None,
+            debounce_ms: 180,
+        }
+    }
+}
+
+impl AvatarHitTester for AlphaSilhouetteHitTester {
+    #[inline]
+    fn hit_test(&mut self, query: &HitTestQuery<'_>) -> HitTestResult {
+        let uv = query.grid.inverse_map_to_uv(query.pos);
+        let transitioning = query.action_blend < 0.995 && query.prev_mask.is_some();
+
+        let use_loose = self.currently_hit;
+        let raw_hit = if let Some((u, v)) = uv {
+            let primary_hit = if use_loose {
+                query.primary_mask.loose.sample_uv(u, v)
+            } else {
+                query.primary_mask.strict.sample_uv(u, v)
+            };
+            if primary_hit {
+                true
+            } else if transitioning {
+                if let Some(prev) = query.prev_mask {
+                    if use_loose {
+                        prev.loose.sample_uv(u, v)
+                    } else {
+                        prev.strict.sample_uv(u, v)
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut in_debounce_hold = false;
+        if raw_hit {
+            self.currently_hit = true;
+            self.leave_started_ms = None;
+        } else if self.currently_hit {
+            let started = *self.leave_started_ms.get_or_insert(query.now_ms);
+            if query.now_ms.saturating_sub(started) < self.debounce_ms {
+                in_debounce_hold = true;
+            } else {
+                self.currently_hit = false;
+                self.leave_started_ms = None;
+            }
+        }
+
+        let hit_area = if self.currently_hit {
+            uv.map(|(_, v)| {
+                if v < 0.30 {
+                    "HeadPat"
+                } else if v < 0.65 {
+                    "Torso"
+                } else {
+                    "SkirtTail"
+                }
+            })
+        } else {
+            None
+        };
+
+        HitTestResult {
+            hit: self.currently_hit,
+            used_loose_mask: use_loose,
+            in_debounce_hold,
+            uv,
+            hit_area,
+        }
+    }
+}
+
+// ── Phase 3：Cubism HitArea 多边形网格热区系统 + CompositeAvatarHitTester ──────
+
+/// Live2D Cubism / 2.5D 语义热区分类（零外部 SDK 依赖）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitAreaZoneKind {
+    Head,
+    Hairpin,
+    Face,
+    Body,
+    Skirt,
+    Custom(String),
+}
+
+#[allow(dead_code)]
+impl HitAreaZoneKind {
+    /// 综合 `zoneKind` 与 Cubism `Name`/`Id` 推断语义热区类型。
+    pub fn from_str_and_name(zone_kind: &str, name_or_id: &str) -> Self {
+        let zk = zone_kind.trim();
+        let zk_low = zk.to_ascii_lowercase();
+        if !zk_low.is_empty() && zk_low != "custom" {
+            return match zk_low.as_str() {
+                "hairpin" | "accessory" | "ornament" | "butterfly" | "ribbon" | "ahoge"
+                | "earpiece" => Self::Hairpin,
+                "face" | "cheek" | "cheeks" | "mouth" | "eye" | "eyes" => Self::Face,
+                "head" | "headpat" | "head_pat" | "hair" | "pat" => Self::Head,
+                "skirt" | "tail" | "dress" | "hem" | "lower" | "skirt_tail" | "skirttail" => {
+                    Self::Skirt
+                }
+                "body" | "torso" | "chest" | "arm" | "hand" | "waist" => Self::Body,
+                _ => Self::Custom(zk.to_string()),
+            };
+        }
+
+        let raw_name = name_or_id.trim();
+        let low = raw_name.to_ascii_lowercase();
+        if low.contains("hairpin")
+            || low.contains("butterfly")
+            || low.contains("ribbon")
+            || low.contains("accessory")
+            || low.contains("ornament")
+            || low.contains("ahoge")
+            || low.contains("earpiece")
+            || raw_name.contains("发饰")
+            || raw_name.contains("发卡")
+            || raw_name.contains("晶蝶")
+            || raw_name.contains("鲸鳍")
+            || raw_name.contains("呆毛")
+        {
+            Self::Hairpin
+        } else if low.contains("face")
+            || low.contains("cheek")
+            || low.contains("mouth")
+            || low.contains("eye")
+            || raw_name.contains("脸")
+            || raw_name.contains("面")
+            || raw_name.contains("颊")
+        {
+            Self::Face
+        } else if low.contains("head")
+            || low.contains("hair")
+            || low.contains("pat")
+            || raw_name.contains("头")
+            || raw_name.contains("发")
+        {
+            Self::Head
+        } else if low.contains("skirt")
+            || low.contains("tail")
+            || low.contains("dress")
+            || low.contains("hem")
+            || raw_name.contains("裙")
+            || raw_name.contains("尾")
+        {
+            Self::Skirt
+        } else if low.contains("body")
+            || low.contains("torso")
+            || low.contains("chest")
+            || low.contains("arm")
+            || low.contains("hand")
+            || raw_name.contains("身")
+            || raw_name.contains("躯干")
+        {
+            Self::Body
+        } else if !raw_name.is_empty() {
+            Self::Custom(raw_name.to_string())
+        } else if zk_low == "custom" {
+            Self::Custom("custom".to_string())
+        } else {
+            Self::Body
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn canonical_name(&self) -> &str {
+        match self {
+            Self::Head => "Head",
+            Self::Hairpin => "Hairpin",
+            Self::Face => "Face",
+            Self::Body => "Body",
+            Self::Skirt => "Skirt",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn static_hit_area_label(&self) -> &'static str {
+        match self {
+            Self::Head => "Head",
+            Self::Hairpin => "Hairpin",
+            Self::Face => "Face",
+            Self::Body => "Body",
+            Self::Skirt => "Skirt",
+            Self::Custom(_) => "Custom",
+        }
+    }
+
+    fn default_priority(&self) -> i32 {
+        match self {
+            Self::Hairpin => 30,
+            Self::Face => 20,
+            Self::Custom(_) => 15,
+            Self::Head => 10,
+            Self::Skirt => 8,
+            Self::Body => 5,
+        }
+    }
+
+    fn default_synthesized_shape(&self) -> HitAreaShape {
+        match self {
+            Self::Hairpin => HitAreaShape::Polygon(vec![
+                [0.57, 0.06],
+                [0.73, 0.08],
+                [0.74, 0.21],
+                [0.58, 0.21],
+            ]),
+            Self::Face => HitAreaShape::Polygon(vec![
+                [0.41, 0.13],
+                [0.59, 0.13],
+                [0.62, 0.20],
+                [0.57, 0.27],
+                [0.43, 0.27],
+                [0.38, 0.20],
+            ]),
+            Self::Head => HitAreaShape::Polygon(vec![
+                [0.26, 0.03],
+                [0.74, 0.03],
+                [0.76, 0.28],
+                [0.24, 0.28],
+            ]),
+            Self::Skirt => HitAreaShape::Polygon(vec![
+                [0.22, 0.60],
+                [0.78, 0.60],
+                [0.84, 0.96],
+                [0.16, 0.96],
+            ]),
+            Self::Body => HitAreaShape::Polygon(vec![
+                [0.24, 0.28],
+                [0.76, 0.28],
+                [0.78, 0.62],
+                [0.22, 0.62],
+            ]),
+            Self::Custom(_) => HitAreaShape::Rect {
+                min: [0.30, 0.30],
+                max: [0.70, 0.70],
+            },
+        }
+    }
+}
+
+/// UV 归一化空间 `[0.0, 1.0]^2` 内的多边形或矩形热区几何体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum HitAreaShape {
+    Polygon(Vec<[f32; 2]>),
+    Rect { min: [f32; 2], max: [f32; 2] },
+}
+
+#[inline]
+fn point_on_segment_uv(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, eps: f32) -> bool {
+    let min_x = ax.min(bx) - eps;
+    let max_x = ax.max(bx) + eps;
+    let min_y = ay.min(by) - eps;
+    let max_y = ay.max(by) + eps;
+    if px < min_x || px > max_x || py < min_y || py > max_y {
+        return false;
+    }
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= eps * eps {
+        return (px - ax).hypot(py - ay) <= eps;
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    (px - cx).hypot(py - cy) <= eps
+}
+
+impl HitAreaShape {
+    /// 精确纯函数 UV 命中检测：
+    /// - `Polygon`: 标准射线法（支持任意凸/凹多边形、安全处理水平边，边界/顶点含 `1e-5` 容差，`< 3` 点或非有限数直接 `false`）；
+    /// - `Rect`: 闭区间 `[min[0]..=max[0]] × [min[1]..=max[1]]`。
+    pub fn contains_uv(&self, u: f32, v: f32) -> bool {
+        if !u.is_finite() || !v.is_finite() {
+            return false;
+        }
+        match self {
+            Self::Rect { min, max } => {
+                if !min[0].is_finite()
+                    || !min[1].is_finite()
+                    || !max[0].is_finite()
+                    || !max[1].is_finite()
+                {
+                    return false;
+                }
+                let u_lo = min[0].min(max[0]);
+                let u_hi = min[0].max(max[0]);
+                let v_lo = min[1].min(max[1]);
+                let v_hi = min[1].max(max[1]);
+                u >= u_lo && u <= u_hi && v >= v_lo && v <= v_hi
+            }
+            Self::Polygon(pts) => {
+                if pts.len() < 3 {
+                    return false;
+                }
+                if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+                    return false;
+                }
+                const EPS: f32 = 1e-5;
+                let mut inside = false;
+                let n = pts.len();
+                let mut j = n - 1;
+                for i in 0..n {
+                    let [xi, yi] = pts[i];
+                    let [xj, yj] = pts[j];
+                    if point_on_segment_uv(u, v, xj, yj, xi, yi, EPS) {
+                        return true;
+                    }
+                    // 半开 y 区间严格跳过水平边并避免共享顶点重复计数
+                    if (yi > v) != (yj > v) {
+                        let dy = yj - yi;
+                        let x_intersect = xi + (v - yi) * (xj - xi) / dy;
+                        if u < x_intersect {
+                            inside = !inside;
+                        }
+                    }
+                    j = i;
+                }
+                inside
+            }
+        }
+    }
+}
+
+/// 单个 Live2D 骨骼/立绘热区定义（含优先级与可选动作 Cue）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitAreaDef {
+    pub id: String,
+    pub name: String,
+    pub zone_kind: HitAreaZoneKind,
+    pub priority: i32,
+    pub shape: HitAreaShape,
+    pub action_cue: Option<String>,
+}
+
+/// 单个角色的完整多边形热区目录与模式切换仪式感 Cue。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AvatarRigHitCatalog {
+    pub areas: Vec<HitAreaDef>,
+    pub enter_focus_cue: Option<String>,
+    pub leave_focus_cue: Option<String>,
+}
+
+#[allow(dead_code)]
+fn sanitize_polygon_shape(raw: &[[f32; 2]]) -> Option<HitAreaShape> {
+    if raw.len() < 3 {
+        return None;
+    }
+    if raw.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return None;
+    }
+    let pts: Vec<[f32; 2]> = raw
+        .iter()
+        .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+        .collect();
+    Some(HitAreaShape::Polygon(pts))
+}
+
+#[allow(dead_code)]
+fn sanitize_rect_shape(raw: [f32; 4]) -> Option<HitAreaShape> {
+    if raw.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let min_u = raw[0].min(raw[2]).clamp(0.0, 1.0);
+    let min_v = raw[1].min(raw[3]).clamp(0.0, 1.0);
+    let max_u = raw[0].max(raw[2]).clamp(0.0, 1.0);
+    let max_v = raw[1].max(raw[3]).clamp(0.0, 1.0);
+    if (max_u - min_u) <= 1e-4 || (max_v - min_v) <= 1e-4 {
+        return None;
+    }
+    Some(HitAreaShape::Rect {
+        min: [min_u, min_v],
+        max: [max_u, max_v],
+    })
+}
+
+#[allow(dead_code)]
+fn parse_uv_polygon_json(val: &serde_json::Value) -> Option<HitAreaShape> {
+    let arr = val.as_array()?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let mut pts = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(pair) = item.as_array() {
+            if pair.len() < 2 {
+                return None;
+            }
+            let u = pair[0].as_f64()? as f32;
+            let v = pair[1].as_f64()? as f32;
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            pts.push([u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]);
+        } else if let Some(obj) = item.as_object() {
+            let u = obj
+                .get("u")
+                .or_else(|| obj.get("x"))
+                .and_then(|v| v.as_f64())? as f32;
+            let v = obj
+                .get("v")
+                .or_else(|| obj.get("y"))
+                .and_then(|v| v.as_f64())? as f32;
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            pts.push([u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]);
+        } else {
+            return None;
+        }
+    }
+    Some(HitAreaShape::Polygon(pts))
+}
+
+#[allow(dead_code)]
+fn parse_uv_rect_json(val: &serde_json::Value) -> Option<HitAreaShape> {
+    let arr = val.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let raw = [
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+        arr[3].as_f64()? as f32,
+    ];
+    sanitize_rect_shape(raw)
+}
+
+#[allow(dead_code)]
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+#[allow(dead_code)]
+fn resolve_zone_kind(zone_kind: &str, name: &str, id: &str) -> HitAreaZoneKind {
+    if !zone_kind.trim().is_empty() {
+        return HitAreaZoneKind::from_str_and_name(
+            zone_kind,
+            if !name.trim().is_empty() { name } else { id },
+        );
+    }
+    let from_name = if !name.trim().is_empty() {
+        HitAreaZoneKind::from_str_and_name("", name)
+    } else {
+        HitAreaZoneKind::from_str_and_name("", id)
+    };
+    if matches!(from_name, HitAreaZoneKind::Custom(_)) && !id.trim().is_empty() {
+        let from_id = HitAreaZoneKind::from_str_and_name("", id);
+        if !matches!(from_id, HitAreaZoneKind::Custom(_)) {
+            return from_id;
+        }
+    }
+    from_name
+}
+
+impl AvatarRigHitCatalog {
+    /// 从 `/api/avatars` 返回的 `AvatarItem`（`AvatarInfo`）构建校验并按优先级降序排列的热区目录。
+    #[allow(dead_code)]
+    pub fn from_avatar_item(item: &crate::models::AvatarItem) -> Self {
+        let enter_focus_cue = item
+            .ceremony_cues
+            .as_ref()
+            .and_then(|c| non_empty_trimmed(c.enter_focus.as_deref()));
+        let leave_focus_cue = item
+            .ceremony_cues
+            .as_ref()
+            .and_then(|c| non_empty_trimmed(c.leave_focus.as_deref()));
+
+        let mut areas = Vec::with_capacity(item.hit_areas.len());
+        for (idx, dto) in item.hit_areas.iter().enumerate() {
+            let zone_kind = resolve_zone_kind(&dto.zone_kind, &dto.name, &dto.id);
+            let shape = sanitize_polygon_shape(&dto.polygon)
+                .or_else(|| dto.rect.and_then(sanitize_rect_shape))
+                .unwrap_or_else(|| zone_kind.default_synthesized_shape());
+            let id = if !dto.id.trim().is_empty() {
+                dto.id.trim().to_string()
+            } else if !dto.name.trim().is_empty() {
+                dto.name.trim().to_string()
+            } else {
+                format!("hit_area_{idx}")
+            };
+            let name = if !dto.name.trim().is_empty() {
+                dto.name.trim().to_string()
+            } else {
+                id.clone()
+            };
+            let priority = dto
+                .priority
+                .unwrap_or_else(|| zone_kind.default_priority());
+            areas.push(HitAreaDef {
+                id,
+                name,
+                zone_kind,
+                priority,
+                shape,
+                action_cue: non_empty_trimmed(dto.action_cue.as_deref()),
+            });
+        }
+        // Rust sort_by 为稳定排序：按 priority 降序，同优先级保持原顺序
+        areas.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        Self {
+            areas,
+            enter_focus_cue,
+            leave_focus_cue,
+        }
+    }
+
+    /// 解析标准 Live2D Cubism `*.model3.json` 的 `"HitAreas"` 与可选 `"HitAreaPolygons"` / `"CeremonyCues"`。
+    #[allow(dead_code)]
+    pub fn parse_cubism_model3_json(raw_json: &str) -> Result<Self, String> {
+        let trimmed = raw_json.trim_start_matches('\u{FEFF}');
+        let root: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("解析 model3.json 失败: {e}"))?;
+        let Some(obj) = root.as_object() else {
+            return Err("model3.json 根节点必须为 JSON 对象".to_string());
+        };
+
+        let ceremony_obj = obj
+            .get("CeremonyCues")
+            .or_else(|| obj.get("ceremonyCues"))
+            .and_then(|v| v.as_object());
+        let enter_focus_cue = ceremony_obj.and_then(|c| {
+            non_empty_trimmed(
+                c.get("enterFocus")
+                    .or_else(|| c.get("EnterFocus"))
+                    .or_else(|| c.get("enter_focus"))
+                    .and_then(|v| v.as_str()),
+            )
+        });
+        let leave_focus_cue = ceremony_obj.and_then(|c| {
+            non_empty_trimmed(
+                c.get("leaveFocus")
+                    .or_else(|| c.get("LeaveFocus"))
+                    .or_else(|| c.get("leave_focus"))
+                    .and_then(|v| v.as_str()),
+            )
+        });
+
+        let polygons_val = obj
+            .get("HitAreaPolygons")
+            .or_else(|| obj.get("hitAreaPolygons"));
+
+        let mut poly_map: HashMap<String, &serde_json::Value> = HashMap::new();
+        if let Some(map) = polygons_val.and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                poly_map.insert(k.clone(), v);
+            }
+        } else if let Some(arr) = polygons_val.and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(o) = item.as_object() {
+                    if let Some(k) = o
+                        .get("id")
+                        .or_else(|| o.get("Id"))
+                        .or_else(|| o.get("name"))
+                        .or_else(|| o.get("Name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        poly_map.insert(k.to_string(), item);
+                    }
+                }
+            }
+        }
+
+        let mut areas: Vec<HitAreaDef> = Vec::new();
+        let mut seen_keys: Vec<String> = Vec::new();
+
+        if let Some(hit_areas) = obj
+            .get("HitAreas")
+            .or_else(|| obj.get("hitAreas"))
+            .and_then(|v| v.as_array())
+        {
+            for (idx, item) in hit_areas.iter().enumerate() {
+                let Some(entry) = item.as_object() else {
+                    continue;
+                };
+                let id_raw = entry
+                    .get("Id")
+                    .or_else(|| entry.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let name_raw = entry
+                    .get("Name")
+                    .or_else(|| entry.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let id = if !id_raw.is_empty() {
+                    id_raw.to_string()
+                } else if !name_raw.is_empty() {
+                    name_raw.to_string()
+                } else {
+                    format!("HitArea_{idx}")
+                };
+                let name = if !name_raw.is_empty() {
+                    name_raw.to_string()
+                } else {
+                    id.clone()
+                };
+
+                let ext = poly_map
+                    .get(&id)
+                    .or_else(|| poly_map.get(&name))
+                    .copied();
+                let ext_obj = ext.and_then(|v| v.as_object());
+
+                let zone_str = entry
+                    .get("ZoneKind")
+                    .or_else(|| entry.get("zoneKind"))
+                    .or_else(|| entry.get("zone_kind"))
+                    .or_else(|| {
+                        ext_obj.and_then(|o| {
+                            o.get("zoneKind")
+                                .or_else(|| o.get("ZoneKind"))
+                                .or_else(|| o.get("zone_kind"))
+                        })
+                    })
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let zone_kind = resolve_zone_kind(zone_str, &name, &id);
+
+                let explicit_priority = entry
+                    .get("Priority")
+                    .or_else(|| entry.get("priority"))
+                    .or_else(|| {
+                        ext_obj.and_then(|o| o.get("priority").or_else(|| o.get("Priority")))
+                    })
+                    .and_then(|v| v.as_i64())
+                    .map(|p| p as i32);
+                let priority = explicit_priority.unwrap_or_else(|| zone_kind.default_priority());
+
+                let action_cue = non_empty_trimmed(
+                    entry
+                        .get("ActionCue")
+                        .or_else(|| entry.get("actionCue"))
+                        .or_else(|| entry.get("action_cue"))
+                        .or_else(|| {
+                            ext_obj.and_then(|o| {
+                                o.get("actionCue")
+                                    .or_else(|| o.get("ActionCue"))
+                                    .or_else(|| o.get("action_cue"))
+                            })
+                        })
+                        .and_then(|v| v.as_str()),
+                );
+
+                let shape = entry
+                    .get("Polygon")
+                    .or_else(|| entry.get("polygon"))
+                    .and_then(parse_uv_polygon_json)
+                    .or_else(|| {
+                        entry
+                            .get("Rect")
+                            .or_else(|| entry.get("rect"))
+                            .and_then(parse_uv_rect_json)
+                    })
+                    .or_else(|| {
+                        ext.and_then(|v| {
+                            if v.is_array() {
+                                parse_uv_polygon_json(v)
+                            } else if let Some(o) = v.as_object() {
+                                o.get("polygon")
+                                    .or_else(|| o.get("Polygon"))
+                                    .and_then(parse_uv_polygon_json)
+                                    .or_else(|| {
+                                        o.get("rect")
+                                            .or_else(|| o.get("Rect"))
+                                            .and_then(parse_uv_rect_json)
+                                    })
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| zone_kind.default_synthesized_shape());
+
+                seen_keys.push(id.clone());
+                if name != id {
+                    seen_keys.push(name.clone());
+                }
+                areas.push(HitAreaDef {
+                    id,
+                    name,
+                    zone_kind,
+                    priority,
+                    shape,
+                    action_cue,
+                });
+            }
+        }
+
+        // 若 HitAreaPolygons 中包含未在 HitAreas 列表出现的额外区域，同样并入目录
+        if let Some(map) = polygons_val.and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                if seen_keys.iter().any(|s| s == k) {
+                    continue;
+                }
+                let ext_obj = v.as_object();
+                let name = ext_obj
+                    .and_then(|o| o.get("name").or_else(|| o.get("Name")))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(k.as_str())
+                    .to_string();
+                let zone_str = ext_obj
+                    .and_then(|o| {
+                        o.get("zoneKind")
+                            .or_else(|| o.get("ZoneKind"))
+                            .or_else(|| o.get("zone_kind"))
+                    })
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                let zone_kind = resolve_zone_kind(zone_str, &name, k);
+                let priority = ext_obj
+                    .and_then(|o| o.get("priority").or_else(|| o.get("Priority")))
+                    .and_then(|p| p.as_i64())
+                    .map(|p| p as i32)
+                    .unwrap_or_else(|| zone_kind.default_priority());
+                let action_cue = non_empty_trimmed(
+                    ext_obj
+                        .and_then(|o| {
+                            o.get("actionCue")
+                                .or_else(|| o.get("ActionCue"))
+                                .or_else(|| o.get("action_cue"))
+                        })
+                        .and_then(|s| s.as_str()),
+                );
+                let shape = if v.is_array() {
+                    parse_uv_polygon_json(v)
+                } else if let Some(o) = ext_obj {
+                    o.get("polygon")
+                        .or_else(|| o.get("Polygon"))
+                        .and_then(parse_uv_polygon_json)
+                        .or_else(|| {
+                            o.get("rect")
+                                .or_else(|| o.get("Rect"))
+                                .and_then(parse_uv_rect_json)
+                        })
+                } else {
+                    None
+                };
+                if let Some(shape) = shape {
+                    areas.push(HitAreaDef {
+                        id: k.clone(),
+                        name,
+                        zone_kind,
+                        priority,
+                        shape,
+                        action_cue,
+                    });
+                }
+            }
+        } else if let Some(arr) = polygons_val.and_then(|v| v.as_array()) {
+            for (idx, item) in arr.iter().enumerate() {
+                let Some(o) = item.as_object() else {
+                    continue;
+                };
+                let id = o
+                    .get("id")
+                    .or_else(|| o.get("Id"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("PolyArea_{idx}"));
+                let name = o
+                    .get("name")
+                    .or_else(|| o.get("Name"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| id.clone());
+                if seen_keys.iter().any(|s| s == &id || s == &name) {
+                    continue;
+                }
+                let zone_str = o
+                    .get("zoneKind")
+                    .or_else(|| o.get("ZoneKind"))
+                    .or_else(|| o.get("zone_kind"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                let zone_kind = resolve_zone_kind(zone_str, &name, &id);
+                let priority = o
+                    .get("priority")
+                    .or_else(|| o.get("Priority"))
+                    .and_then(|p| p.as_i64())
+                    .map(|p| p as i32)
+                    .unwrap_or_else(|| zone_kind.default_priority());
+                let action_cue = non_empty_trimmed(
+                    o.get("actionCue")
+                        .or_else(|| o.get("ActionCue"))
+                        .or_else(|| o.get("action_cue"))
+                        .and_then(|s| s.as_str()),
+                );
+                let shape = o
+                    .get("polygon")
+                    .or_else(|| o.get("Polygon"))
+                    .and_then(parse_uv_polygon_json)
+                    .or_else(|| {
+                        o.get("rect")
+                            .or_else(|| o.get("Rect"))
+                            .and_then(parse_uv_rect_json)
+                    });
+                if let Some(shape) = shape {
+                    areas.push(HitAreaDef {
+                        id,
+                        name,
+                        zone_kind,
+                        priority,
+                        shape,
+                        action_cue,
+                    });
+                }
+            }
+        }
+
+        areas.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        Ok(Self {
+            areas,
+            enter_focus_cue,
+            leave_focus_cue,
+        })
+    }
+
+    /// 内置四主题立绘比例对应的默认语义多边形热区目录（Head / Hairpin / Face / Body / Skirt）。
+    pub fn default_placeholder_catalog(theme: ThemeId) -> Self {
+        let areas = match theme {
+            ThemeId::YanqingObsidian | ThemeId::MoonlightGlass | ThemeId::CeladonLight => vec![
+                HitAreaDef {
+                    id: "HitAreaHairpin".to_string(),
+                    name: "晶蝶发饰".to_string(),
+                    zone_kind: HitAreaZoneKind::Hairpin,
+                    priority: 30,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.57, 0.06],
+                        [0.73, 0.08],
+                        [0.74, 0.21],
+                        [0.58, 0.21],
+                    ]),
+                    action_cue: Some("butterfly".to_string()),
+                },
+                HitAreaDef {
+                    id: "HitAreaFace".to_string(),
+                    name: "脸颊".to_string(),
+                    zone_kind: HitAreaZoneKind::Face,
+                    priority: 20,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.42, 0.12],
+                        [0.58, 0.12],
+                        [0.61, 0.19],
+                        [0.56, 0.26],
+                        [0.44, 0.26],
+                        [0.39, 0.19],
+                    ]),
+                    action_cue: Some("happy".to_string()),
+                },
+                HitAreaDef {
+                    id: "HitAreaHead".to_string(),
+                    name: "头部".to_string(),
+                    zone_kind: HitAreaZoneKind::Head,
+                    priority: 10,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.28, 0.03],
+                        [0.72, 0.03],
+                        [0.76, 0.16],
+                        [0.70, 0.27],
+                        [0.30, 0.27],
+                        [0.24, 0.16],
+                    ]),
+                    action_cue: Some("shy".to_string()),
+                },
+                HitAreaDef {
+                    id: "HitAreaSkirt".to_string(),
+                    name: "黑裙摆".to_string(),
+                    zone_kind: HitAreaZoneKind::Skirt,
+                    priority: 8,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.24, 0.60],
+                        [0.76, 0.60],
+                        [0.84, 0.96],
+                        [0.16, 0.96],
+                    ]),
+                    action_cue: None,
+                },
+                HitAreaDef {
+                    id: "HitAreaBody".to_string(),
+                    name: "躯干".to_string(),
+                    zone_kind: HitAreaZoneKind::Body,
+                    priority: 5,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.26, 0.27],
+                        [0.74, 0.27],
+                        [0.76, 0.62],
+                        [0.24, 0.62],
+                    ]),
+                    action_cue: None,
+                },
+            ],
+            ThemeId::DeepSeekWhale => vec![
+                HitAreaDef {
+                    id: "HitAreaHairpin".to_string(),
+                    name: "鲸鳍发饰".to_string(),
+                    zone_kind: HitAreaZoneKind::Hairpin,
+                    priority: 30,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.20, 0.14],
+                        [0.41, 0.14],
+                        [0.42, 0.31],
+                        [0.19, 0.30],
+                    ]),
+                    action_cue: Some("whale".to_string()),
+                },
+                HitAreaDef {
+                    id: "HitAreaFace".to_string(),
+                    name: "脸颊".to_string(),
+                    zone_kind: HitAreaZoneKind::Face,
+                    priority: 20,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.40, 0.17],
+                        [0.60, 0.17],
+                        [0.63, 0.24],
+                        [0.58, 0.31],
+                        [0.42, 0.31],
+                        [0.37, 0.24],
+                    ]),
+                    action_cue: Some("happy".to_string()),
+                },
+                HitAreaDef {
+                    id: "HitAreaHead".to_string(),
+                    name: "头部呆毛".to_string(),
+                    zone_kind: HitAreaZoneKind::Head,
+                    priority: 10,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.27, 0.02],
+                        [0.73, 0.02],
+                        [0.76, 0.18],
+                        [0.71, 0.31],
+                        [0.29, 0.31],
+                        [0.24, 0.18],
+                    ]),
+                    action_cue: Some("shy".to_string()),
+                },
+                HitAreaDef {
+                    id: "HitAreaSkirt".to_string(),
+                    name: "裙摆鲸尾".to_string(),
+                    zone_kind: HitAreaZoneKind::Skirt,
+                    priority: 8,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.20, 0.61],
+                        [0.82, 0.61],
+                        [0.90, 0.96],
+                        [0.16, 0.96],
+                    ]),
+                    action_cue: None,
+                },
+                HitAreaDef {
+                    id: "HitAreaBody".to_string(),
+                    name: "躯干".to_string(),
+                    zone_kind: HitAreaZoneKind::Body,
+                    priority: 5,
+                    shape: HitAreaShape::Polygon(vec![
+                        [0.24, 0.31],
+                        [0.76, 0.31],
+                        [0.78, 0.63],
+                        [0.22, 0.63],
+                    ]),
+                    action_cue: None,
+                },
+            ],
+        };
+        Self {
+            areas,
+            enter_focus_cue: Some("switch_to_focus_ceremony".to_string()),
+            leave_focus_cue: Some("switch_to_companion_ceremony".to_string()),
+        }
+    }
+
+    /// 返回最高优先级的命中热区（同优先级按列表声明顺序优先）。
+    pub fn hit_test_uv(&self, u: f32, v: f32) -> Option<&HitAreaDef> {
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        let mut best: Option<&HitAreaDef> = None;
+        for area in &self.areas {
+            if area.shape.contains_uv(u, v) {
+                match best {
+                    None => best = Some(area),
+                    Some(cur) if area.priority > cur.priority => best = Some(area),
+                    _ => {}
+                }
+            }
+        }
+        best
+    }
+
+    pub fn has_custom_areas(&self) -> bool {
+        !self.areas.is_empty()
+    }
+}
+
+/// Phase 3：组合轮廓命中器（`128×128` 双阈值 Alpha 轮廓并集 + Cubism 多边形 `HitArea` 优先级判定 + 180ms 离开防抖）。
+///
+/// 设计要点：
+/// - 角色悬停/防穿透轮廓采用 `alpha_raw_hit || polygon_hit.is_some()` 并集，避免仅定义局部 `HitArea` 时发丝/手臂出现点击穿透空洞；
+/// - 命中具体多边形热区时，精准上报最高优先级的 Cubism `HitArea` 名称与 `HitAreaZoneKind`；
+/// - 单一 180ms 离开防抖时钟，杜绝内外双重叠加防抖。
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct CompositeAvatarHitTester {
+    alpha: AlphaSilhouetteHitTester,
+    custom_catalog: Option<AvatarRigHitCatalog>,
+    pub debounce_ms: u64,
+    currently_hit: bool,
+    leave_started_ms: Option<u64>,
+    last_hit_area_name: Option<String>,
+    last_zone_kind: Option<HitAreaZoneKind>,
+}
+
+impl Default for CompositeAvatarHitTester {
+    fn default() -> Self {
+        Self {
+            alpha: AlphaSilhouetteHitTester::default(),
+            custom_catalog: None,
+            debounce_ms: 180,
+            currently_hit: false,
+            leave_started_ms: None,
+            last_hit_area_name: None,
+            last_zone_kind: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl CompositeAvatarHitTester {
+    pub fn new(catalog: Option<AvatarRigHitCatalog>) -> Self {
+        Self {
+            custom_catalog: catalog,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_catalog(&mut self, catalog: Option<AvatarRigHitCatalog>) {
+        self.custom_catalog = catalog;
+    }
+
+    pub fn catalog(&self) -> Option<&AvatarRigHitCatalog> {
+        self.custom_catalog.as_ref()
+    }
+
+    pub fn last_hit_zone(&self) -> Option<&HitAreaZoneKind> {
+        self.last_zone_kind.as_ref()
+    }
+
+    pub fn last_hit_area_name(&self) -> Option<&str> {
+        self.last_hit_area_name.as_deref()
+    }
+}
+
+impl AvatarHitTester for CompositeAvatarHitTester {
+    fn hit_test(&mut self, query: &HitTestQuery<'_>) -> HitTestResult {
+        self.alpha.debounce_ms = self.debounce_ms;
+        let was_hit = self.currently_hit;
+        let alpha_res = self.alpha.hit_test(query);
+        let alpha_raw_hit = alpha_res.hit && !alpha_res.in_debounce_hold;
+
+        let uv = alpha_res
+            .uv
+            .or_else(|| query.grid.inverse_map_to_uv(query.pos));
+
+        let matched_polygon: Option<(String, HitAreaZoneKind, &'static str)> =
+            uv.and_then(|(u, v)| {
+                self.custom_catalog
+                    .as_ref()
+                    .filter(|cat| cat.has_custom_areas())
+                    .and_then(|cat| cat.hit_test_uv(u, v))
+                    .map(|area| {
+                        let label = if !area.name.trim().is_empty() {
+                            area.name.clone()
+                        } else {
+                            area.id.clone()
+                        };
+                        let static_lbl = area.zone_kind.static_hit_area_label();
+                        (label, area.zone_kind.clone(), static_lbl)
+                    })
+            });
+
+        let raw_hit = alpha_raw_hit || matched_polygon.is_some();
+        let mut in_debounce_hold = false;
+
+        if raw_hit {
+            self.currently_hit = true;
+            self.leave_started_ms = None;
+        } else if self.currently_hit {
+            let started = *self.leave_started_ms.get_or_insert(query.now_ms);
+            if query.now_ms.saturating_sub(started) < self.debounce_ms {
+                in_debounce_hold = true;
+            } else {
+                self.currently_hit = false;
+                self.leave_started_ms = None;
+            }
+        }
+
+        let hit_area = if let Some((label, zone, static_lbl)) = matched_polygon {
+            self.last_hit_area_name = Some(label);
+            self.last_zone_kind = Some(zone);
+            Some(static_lbl)
+        } else if alpha_raw_hit {
+            self.last_hit_area_name = alpha_res.hit_area.map(ToString::to_string);
+            self.last_zone_kind = alpha_res
+                .hit_area
+                .map(|s| HitAreaZoneKind::from_str_and_name("", s));
+            alpha_res.hit_area
+        } else if in_debounce_hold {
+            self.last_zone_kind
+                .as_ref()
+                .map(HitAreaZoneKind::static_hit_area_label)
+                .or(alpha_res.hit_area)
+        } else {
+            self.last_hit_area_name = None;
+            self.last_zone_kind = None;
+            None
+        };
+
+        HitTestResult {
+            hit: self.currently_hit,
+            used_loose_mask: alpha_res.used_loose_mask || was_hit,
+            in_debounce_hold,
+            uv,
+            hit_area,
+        }
+    }
+}
+
 // ── 36 切片双世界解剖学网格形变引擎 ────────────────────────────────────────────
 
-const MESH_SLICES: usize = 36;
+pub(crate) const MESH_SLICES: usize = 36;
 
-struct DeformGrid {
+#[derive(Debug, Clone)]
+pub(crate) struct DeformGrid {
     /// 共 `(MESH_SLICES + 1)` 行，每行 3 列（左、中、右）屏幕坐标
-    rows: Vec<[Pos2; 3]>,
+    pub(crate) rows: Vec<[Pos2; 3]>,
     base_rect: Rect,
 }
 
 impl DeformGrid {
-    fn sample_center_offset(&self, v_norm: f32) -> Vec2 {
+    pub(crate) fn sample_center_offset(&self, v_norm: f32) -> Vec2 {
         let idx = ((v_norm.clamp(0.0, 1.0) * MESH_SLICES as f32).round() as usize)
             .min(MESH_SLICES);
         let p = self.rows[idx][1];
@@ -2709,13 +4335,87 @@ impl DeformGrid {
         );
         p - base
     }
+
+    /// 36 切片分段双线性逆映射：将形变后的屏幕逻辑坐标还原为原始贴图归一化 `(u, v)`。
+    #[inline]
+    pub(crate) fn inverse_map_to_uv(&self, pos: Pos2) -> Option<(f32, f32)> {
+        if self.rows.len() != MESH_SLICES + 1 {
+            return None;
+        }
+        // 快速外包盒裁剪（放宽 36px 裕量覆盖头部摇曳、发丝/鲸尾形变与宽松 8px 掩码）
+        let padded = self.base_rect.expand(36.0);
+        if !padded.contains(pos) {
+            return None;
+        }
+
+        for i in 0..MESH_SLICES {
+            let r0 = self.rows[i];
+            let r1 = self.rows[i + 1];
+            let y0_min = r0[0].y.min(r0[1].y).min(r0[2].y);
+            let y1_max = r1[0].y.max(r1[1].y).max(r1[2].y);
+            if pos.y < y0_min - 0.5 || pos.y > y1_max + 0.5 {
+                continue;
+            }
+
+            let y_top0 = r0[1].y;
+            let y_bot0 = r1[1].y;
+            let ty0 = ((pos.y - y_top0) / (y_bot0 - y_top0).max(0.001)).clamp(0.0, 1.0);
+            let lx0 = r0[0].x + (r1[0].x - r0[0].x) * ty0;
+            let mx0 = r0[1].x + (r1[1].x - r0[1].x) * ty0;
+            let rx0 = r0[2].x + (r1[2].x - r0[2].x) * ty0;
+            if pos.x < lx0 - 0.5 || pos.x > rx0 + 0.5 {
+                continue;
+            }
+
+            let u0 = if pos.x <= mx0 {
+                0.5 * ((pos.x - lx0) / (mx0 - lx0).max(0.001)).clamp(0.0, 1.0)
+            } else {
+                0.5 + 0.5 * ((pos.x - mx0) / (rx0 - mx0).max(0.001)).clamp(0.0, 1.0)
+            };
+
+            // 沿当前 u0 插值切片段顶底边真实 y（精确补偿头部侧倾 roll_dy 与鲸尾 tail_right_dy）
+            let (y_top, y_bot) = if u0 <= 0.5 {
+                let s = u0 * 2.0;
+                (
+                    r0[0].y + (r0[1].y - r0[0].y) * s,
+                    r1[0].y + (r1[1].y - r1[0].y) * s,
+                )
+            } else {
+                let s = (u0 - 0.5) * 2.0;
+                (
+                    r0[1].y + (r0[2].y - r0[1].y) * s,
+                    r1[1].y + (r1[2].y - r1[1].y) * s,
+                )
+            };
+            if pos.y < y_top - 0.5 || pos.y > y_bot + 0.5 {
+                continue;
+            }
+
+            let ty = ((pos.y - y_top) / (y_bot - y_top).max(0.001)).clamp(0.0, 1.0);
+            let lx = r0[0].x + (r1[0].x - r0[0].x) * ty;
+            let mx = r0[1].x + (r1[1].x - r0[1].x) * ty;
+            let rx = r0[2].x + (r1[2].x - r0[2].x) * ty;
+            if pos.x < lx || pos.x > rx {
+                continue;
+            }
+
+            let u = if pos.x <= mx {
+                0.5 * ((pos.x - lx) / (mx - lx).max(0.001))
+            } else {
+                0.5 + 0.5 * ((pos.x - mx) / (rx - mx).max(0.001))
+            };
+            let v = (i as f32 + ty) / (MESH_SLICES as f32);
+            return Some((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)));
+        }
+        None
+    }
 }
 
 fn head_shift_opt(grid: &DeformGrid) -> Vec2 {
     grid.sample_center_offset(0.16)
 }
 
-fn build_36_slice_deform_grid(r: Rect, state: &Live2DState, elapsed: f32) -> DeformGrid {
+pub(crate) fn build_36_slice_deform_grid(r: Rect, state: &Live2DState, elapsed: f32) -> DeformGrid {
     let w = r.width();
     let h = r.height();
     let cx = r.center().x;
@@ -2834,7 +4534,9 @@ fn draw_deformed_grid_texture(painter: &Painter, tex_id: TextureId, grid: &Defor
     if alpha == 0 {
         return;
     }
-    let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+    // 严格线性预乘 (a, a, a, a)：在 egui_glow (ONE, ONE_MINUS_SRC_ALPHA) 混合下，
+    // 叠加眨眼/说话口型/动作交叉淡化时严格满足 a*top + (1-a)*base，彻底消除 123% 全身过曝闪白
+    let col = Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha);
     let mut mesh = Mesh::with_texture(tex_id);
     mesh.vertices.reserve((MESH_SLICES + 1) * 3);
     mesh.indices.reserve(MESH_SLICES * 12);
@@ -5774,7 +7476,7 @@ fn draw_vector_little_whale(
     );
 }
 
-fn draw_stage_particles(painter: &Painter, particles: &[StageParticle]) {
+pub(crate) fn draw_stage_particles(painter: &Painter, particles: &[StageParticle]) {
     for p in particles {
         let life = 1.0 - (p.age / p.max_age).clamp(0.0, 1.0);
         let alpha = (life * 238.0) as u8;
@@ -5812,7 +7514,7 @@ fn draw_stage_particles(painter: &Painter, particles: &[StageParticle]) {
     }
 }
 
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let denom = edge1 - edge0;
     if denom.abs() < 1e-6 {
         return 0.0;
@@ -5858,6 +7560,348 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let g = (a.g() as f32 + (b.g() as f32 - a.g() as f32) * k).round() as u8;
     let bl = (a.b() as f32 + (b.b() as f32 - a.b() as f32) * k).round() as u8;
     Color32::from_rgb(r, g, bl)
+}
+
+/// 将纯 Rust 情绪导演引擎的瞬时情绪与随机动作变体映射到现有 Live2D 占位立绘（Stage B 探路适配器）。
+///
+/// 未来外部 Live2D 绑骨工作流接入后，仅需把此占位映射替换为真实骨骼参数的 `ModelParameterAdapter` 实现即可。
+pub fn apply_director_emotion_to_live2d(
+    state: &mut Live2DState,
+    sig: &crate::stage_director::EmotionSignal,
+    inst: &crate::stage_director::ActiveMotionInstance,
+) {
+    use crate::stage_director::EmotionKind;
+    let act = match sig.emotion {
+        EmotionKind::Neutral => Live2DAction::Idle,
+        EmotionKind::Happy | EmotionKind::Warm | EmotionKind::Shy => Live2DAction::Happy,
+        EmotionKind::Tease => Live2DAction::Butterfly,
+        EmotionKind::Think => Live2DAction::Think,
+        EmotionKind::Curious => Live2DAction::Focus,
+        EmotionKind::Shock | EmotionKind::Pout => Live2DAction::Alert,
+        EmotionKind::Sleepy => Live2DAction::Sleepy,
+    };
+    state.set_action(act);
+
+    let dir = if inst.direction >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let power = (inst.effective_strength * 0.85).clamp(0.25, 1.35);
+    match sig.emotion {
+        EmotionKind::Happy => {
+            state.bounce_vel += 0.65 * power;
+            state.head_roll.impulse(0.68 * dir * power);
+            state.body_sway.impulse(0.32 * dir * power);
+        }
+        EmotionKind::Tease => {
+            state.head_yaw.impulse(0.75 * dir * power);
+            state.head_roll.impulse(0.62 * dir * power);
+            state.bounce_vel += 0.45 * power;
+        }
+        EmotionKind::Warm => {
+            state.head_pitch.impulse(-0.35 * power);
+            state.head_roll.impulse(0.35 * dir * power);
+            state.blush_alpha = state.blush_alpha.max((0.35 * power).min(0.62));
+        }
+        EmotionKind::Think => {
+            state.head_roll.impulse(0.45 * dir * power);
+            state.head_yaw.impulse(0.35 * dir * power);
+        }
+        EmotionKind::Curious => {
+            state.head_roll.impulse(0.72 * dir * power);
+            state.head_pitch.impulse(0.25 * power);
+        }
+        EmotionKind::Shock => {
+            state.bounce_vel += 0.95 * power;
+            state.head_pitch.impulse(0.55 * power);
+            state.head_yaw.impulse(0.40 * dir * power);
+        }
+        EmotionKind::Shy => {
+            state.blush_alpha = state.blush_alpha.max((0.75 * power).min(0.96));
+            state.head_yaw.impulse(0.65 * dir * power);
+            state.head_roll.impulse(0.52 * dir * power);
+        }
+        EmotionKind::Pout => {
+            state.head_yaw.impulse(0.70 * dir * power);
+            state.head_pitch.impulse(-0.38 * power);
+        }
+        EmotionKind::Sleepy => {
+            state.head_pitch.impulse(-0.52 * power);
+            state.head_roll.impulse(0.30 * dir * power);
+        }
+        EmotionKind::Neutral => {}
+    }
+}
+
+/// 渲染面向双机位弹性舞台的精简 Live2D 直播间占位舞台（支持大舞台与工作投屏画中画 PiP）。
+///
+/// 特点：
+/// - 完整复用双世界背景、36 切片网格形变、守恒眨眼/口型/腮红与摸头互动；
+/// - 零多余首页底栏 Chrome，腾出全部视觉空间给管人直播构图；
+/// - 实时叠加 `StageDirector` 60fps 产出的 `RigParameterFrame` 连续歪头/转头/身摆与脸红。
+#[allow(clippy::too_many_arguments)]
+pub fn render_live2d_vtuber_stage(
+    ui: &mut Ui,
+    state: &mut Live2DState,
+    bank: &mut Live2DTextureBank,
+    rig: &crate::stage_director::RigParameterFrame,
+    size: Vec2,
+    elapsed: f32,
+    dt: f32,
+    is_pip: bool,
+) -> Rect {
+    let cur_theme = active_theme();
+    let tp = active_palette();
+    if state.active_theme != cur_theme {
+        state.sync_theme(cur_theme);
+    }
+    bank.sync_theme(ui.ctx(), cur_theme);
+
+    let step_dt = if dt > 0.0001 {
+        dt
+    } else {
+        ui.input(|i| i.stable_dt)
+    }
+    .clamp(0.001, 0.05);
+
+    // 将 StageDirector 的连续平滑参数帧柔和同步到占位 Live2D 状态
+    state.streaming_energy = state.streaming_energy.max(rig.mouth_open * 0.92);
+    state.streaming_speaking = state.streaming_speaking || rig.mouth_open > 0.08;
+    state.tick(step_dt);
+    let follow_k = (1.0 - (-step_dt * 10.0).exp()).clamp(0.05, 0.45);
+    let rig_roll = (rig.head_roll / 16.0).clamp(-1.35, 1.35);
+    let rig_yaw = (rig.head_yaw / 22.0).clamp(-1.25, 1.25);
+    let rig_pitch = (rig.head_pitch / 20.0).clamp(-1.10, 1.10);
+    let rig_sway = (rig.body_sway / 9.5).clamp(-1.15, 1.15);
+    state.head_roll.pos += (rig_roll - state.head_roll.pos) * follow_k * 0.55;
+    state.head_yaw.pos += (rig_yaw - state.head_yaw.pos) * follow_k * 0.50;
+    state.head_pitch.pos += (rig_pitch - state.head_pitch.pos) * follow_k * 0.45;
+    state.body_sway.pos += (rig_sway - state.body_sway.pos) * follow_k * 0.55;
+    if rig.blush > 0.04 {
+        state.blush_alpha = state.blush_alpha.max(rig.blush * 0.92);
+    }
+
+    let aura = state.sync_focus_and_aura(step_dt, None);
+    let anim_t = if elapsed > 0.0 { elapsed } else { state.elapsed };
+
+    let target_size = vec2(size.x.max(40.0), size.y.max(40.0));
+    let (rect, response) = ui.allocate_exact_size(target_size, Sense::click());
+    let painter = ui.painter_at(rect);
+    let rounding = if is_pip { 12.0 } else { 14.0 };
+
+    // 1. 双世界直播间背景（完整复用主舞台高质量书房/深海景深，PiP 态自动收敛微粒）
+    let theme_ease = smoothstep(0.0, 1.0, state.theme_transition);
+    painter.rect_filled(rect, CornerRadius::same(rounding as u8), tp.bg_void);
+    if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
+        let uv = cover_uv(rect, bg.size_vec2());
+        let cur_bg_a = ((theme_ease * if is_pip { 196.0 } else { 224.0 }).round()) as u8;
+        painter.image(
+            bg.id(),
+            rect,
+            uv,
+            Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
+        );
+        let veil = match cur_theme {
+            ThemeId::YanqingObsidian => Color32::from_rgba_unmultiplied(7, 10, 18, if is_pip { 84 } else { 62 }),
+            ThemeId::DeepSeekWhale => Color32::from_rgba_unmultiplied(4, 12, 28, if is_pip { 74 } else { 52 }),
+            ThemeId::MoonlightGlass => Color32::from_rgba_unmultiplied(10, 9, 29, if is_pip { 92 } else { 72 }),
+            ThemeId::CeladonLight => Color32::from_rgba_unmultiplied(243, 247, 244, if is_pip { 172 } else { 156 }),
+        };
+        painter.rect_filled(rect, CornerRadius::same(rounding as u8), veil);
+    }
+
+    if !is_pip {
+        match cur_theme {
+            ThemeId::YanqingObsidian | ThemeId::MoonlightGlass | ThemeId::CeladonLight => {
+                draw_ambient_starfield(&painter, rect, anim_t, 0.0, cur_theme);
+                draw_sanctum_warm_lamp_glow(&painter, rect, anim_t);
+            }
+            ThemeId::DeepSeekWhale => {
+                draw_ambient_starfield(&painter, rect, anim_t, 0.0, cur_theme);
+                draw_abyss_tyndall_beams(&painter, rect, anim_t, aura);
+                draw_rising_abyss_bubbles(&painter, rect, anim_t);
+            }
+        }
+    }
+
+    // 2. 光标视线轻随
+    if let Some(p) = ui.ctx().pointer_latest_pos() {
+        if rect.contains(p) {
+            let nx = ((p.x - rect.center().x) / (rect.width() * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            let ny = ((p.y - rect.center().y) / (rect.height() * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            state.set_pointer_normalized(nx, ny);
+        } else {
+            state.pointer_in_stage = false;
+        }
+    } else {
+        state.pointer_in_stage = false;
+    }
+
+    // 3. 直播间人像构图（大舞台饱满半身/全身居中；PiP 聚焦胸口以上近景更有管人画中画质感）
+    let blend_ease = smoothstep(0.0, 1.0, state.action_blend);
+    let transition_pop = 1.0 + 0.014 * (blend_ease * PI).sin() + 0.016 * (theme_ease * PI).sin();
+    let stage_center = pos2(rect.center().x, rect.center().y);
+
+    let draw_rect = if let Some(tex) = bank.texture_for_action(state.action) {
+        let tex_size = tex.size_vec2();
+        let aspect = (tex_size.x / tex_size.y.max(1.0)).clamp(0.42, 1.42);
+        let (w, h, base_center) = if is_pip {
+            // PiP 取景：放大到画框高度的 1.32 倍并下移底部，自然聚焦头肩与胸口
+            let h = (rect.height() * 1.32 * transition_pop).clamp(180.0, 420.0);
+            let w = h * aspect;
+            let cx = stage_center.x + state.body_sway.pos * 3.0 + state.look_x * 3.2;
+            let cy = rect.top() + h * 0.5 + 8.0;
+            (w, h, pos2(cx, cy))
+        } else {
+            let max_h = (rect.height() * 0.90).clamp(240.0, 720.0);
+            let h0 = max_h * transition_pop;
+            let w = (h0 * aspect).min(rect.width() * 0.88);
+            let h = w / aspect;
+            let cx = stage_center.x + state.body_sway.pos * 4.8 + state.look_x * 5.2;
+            let cy = rect.bottom() - 34.0 - h * 0.5;
+            (w, h, pos2(cx, cy))
+        };
+        let r = Rect::from_center_size(base_center, vec2(w, h));
+
+        // 贴身背衬微光
+        for k in (0..6).rev() {
+            let kt = k as f32 / 5.0;
+            let glow_r = w * (0.30 + kt * 0.30);
+            let ga = ((1.0 - kt).powf(2.2) * if is_pip { 12.0 } else { 18.0 }) as u8;
+            painter.circle_filled(
+                pos2(r.center().x, r.top() + h * 0.38),
+                glow_r,
+                with_alpha(aura, ga),
+            );
+        }
+
+        let grid = build_36_slice_deform_grid(r, state, anim_t);
+        let mut drew_underlay = false;
+        if theme_ease < 0.995 {
+            if let Some(prev_theme_tex) = bank.texture_for_theme_action(state.prev_theme, state.action) {
+                draw_deformed_grid_texture(&painter, prev_theme_tex.id(), &grid, 255);
+                drew_underlay = true;
+            }
+        }
+        if blend_ease < 0.995 {
+            if let Some(prev_tex) = bank.texture_for_action(state.prev_action) {
+                let prev_a = if drew_underlay {
+                    (theme_ease * 255.0).round() as u8
+                } else {
+                    255
+                };
+                if prev_a > 1 {
+                    draw_deformed_grid_texture(&painter, prev_tex.id(), &grid, prev_a);
+                    drew_underlay = true;
+                }
+            }
+        }
+        let cur_a = if drew_underlay {
+            (blend_ease * theme_ease * 255.0).round() as u8
+        } else {
+            255
+        };
+        draw_deformed_grid_texture(&painter, tex.id(), &grid, cur_a);
+
+        let base_matches_open = blend_ease >= 0.98
+            && theme_ease >= 0.98
+            && bank
+                .open_texture()
+                .map(|open_tex| open_tex.id() == tex.id())
+                .unwrap_or(state.action == Live2DAction::Idle);
+
+        if base_matches_open && state.blink_val > 0.04 {
+            if let Some(blink_tex) = bank.blink_texture() {
+                let ba = (state.blink_val * theme_ease * 246.0).round() as u8;
+                draw_deformed_grid_texture(&painter, blink_tex.id(), &grid, ba);
+            }
+        }
+        if base_matches_open && state.mouth_val > 0.06 {
+            if let Some(talk_tex) = bank.talk_texture() {
+                let eye_guard = (1.0 - state.blink_val * 0.65).clamp(0.25, 1.0);
+                let ma = (state.mouth_val * eye_guard * theme_ease * 228.0).round() as u8;
+                if ma > 2 {
+                    draw_deformed_grid_texture(&painter, talk_tex.id(), &grid, ma);
+                }
+            }
+        }
+
+        let (cheek_v, cheek_lx, cheek_rx) = match cur_theme {
+            ThemeId::YanqingObsidian | ThemeId::MoonlightGlass | ThemeId::CeladonLight => {
+                (0.175_f32, 0.432_f32, 0.568_f32)
+            }
+            ThemeId::DeepSeekWhale => (0.245_f32, 0.415_f32, 0.585_f32),
+        };
+        if state.blush_alpha > 0.02 {
+            let head_shift = grid.sample_center_offset(cheek_v);
+            let ba = (state.blush_alpha * theme_ease * 96.0) as u8;
+            let blush_col = Color32::from_rgba_unmultiplied(251, 113, 133, ba);
+            let lc = pos2(r.left() + r.width() * cheek_lx, r.top() + r.height() * cheek_v) + head_shift;
+            let rc = pos2(r.left() + r.width() * cheek_rx, r.top() + r.height() * cheek_v) + head_shift;
+            painter.circle_filled(lc, r.width() * 0.036, blush_col);
+            painter.circle_filled(rc, r.width() * 0.036, blush_col);
+        }
+
+        r
+    } else {
+        let r = Rect::from_center_size(
+            stage_center,
+            vec2(
+                (rect.width() * 0.65).clamp(110.0, 220.0),
+                (rect.height() * 0.65).clamp(130.0, 280.0),
+            ),
+        );
+        painter.circle_stroke(r.center(), r.width() * 0.28, mk_stroke(1.4, aura));
+        painter.circle_filled(r.center(), r.width() * 0.16, with_alpha(aura, 42));
+        if !is_pip {
+            painter.text(
+                pos2(r.center().x, r.center().y + r.width() * 0.36),
+                Align2::CENTER_CENTER,
+                "Live2D 占位舞台（未检测到立绘贴图）",
+                FontId::proportional(12.0),
+                tp.text_secondary,
+            );
+        }
+        r
+    };
+
+    if !is_pip && !state.particles.is_empty() {
+        draw_stage_particles(&painter, &state.particles);
+    }
+
+    // 4. 大舞台保留轻摸头与发饰点击彩蛋
+    if !is_pip && response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if draw_rect.contains(pos) {
+                let rel_y = (pos.y - draw_rect.top()) / draw_rect.height().max(1.0);
+                let rel_x = (pos.x - draw_rect.left()) / draw_rect.width().max(1.0);
+                if rel_y < 0.24 {
+                    state.pat_count += 1;
+                    state.blush_alpha = state.blush_alpha.max(0.88);
+                    state.head_roll.impulse(if rel_x < 0.5 { -0.9 } else { 0.9 });
+                    state.bounce_vel += 0.72;
+                    state.set_action(Live2DAction::Happy);
+                    state.spawn_pat_particles(pos);
+                } else if rel_y < 0.42 {
+                    state.butterfly_count += 1;
+                    state.set_action(Live2DAction::Butterfly);
+                    if cur_theme == ThemeId::DeepSeekWhale {
+                        state.spawn_whale_leap(pos, 2);
+                        state.spawn_bubble_burst(pos, 8);
+                    } else {
+                        state.spawn_butterfly_burst(pos, 8);
+                    }
+                }
+            }
+        }
+    }
+
+    // 外框微光描边
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        CornerRadius::same(rounding as u8),
+        Stroke::new(1.0_f32, with_alpha(aura, if is_pip { 118 } else { 88 })),
+        StrokeKind::Inside,
+    );
+
+    rect
 }
 
 #[cfg(test)]
@@ -6372,5 +8416,509 @@ mod tests {
             }
         }
         set_active_theme(ThemeId::YanqingObsidian);
+    }
+
+    #[test]
+    fn test_phase0_real_png_dual_alpha_mask_fullres_max_alpha_and_hair_preservation() {
+        assert_eq!(std::mem::size_of::<BitMask128>(), 2048);
+
+        // 0. 极端超大尺寸整数溢出防护（LOW-5：绝不 panic 或 wrap）
+        let (ov_mask, ov_cells) = build_opaque_cells(u32::MAX, u32::MAX, &[], ALPHA_CUTOFF);
+        assert_eq!(ov_cells, 0);
+        assert_eq!(ov_mask.popcount(), 0);
+
+        // 1. 极细 1px 发丝保真测试（896×1200 全分辨率仅 1 像素 alpha=24，必须被 max-alpha 捕获）
+        let synth_w = 896u32;
+        let synth_h = 1200u32;
+        let mut hair_rgba = vec![0u8; (synth_w * synth_h * 4) as usize];
+        let hx = 448usize;
+        let hy = 120usize;
+        hair_rgba[(hy * synth_w as usize + hx) * 4 + 3] = 24;
+        let (hair_opaque, hair_count) =
+            build_opaque_cells(synth_w, synth_h, &hair_rgba, ALPHA_CUTOFF);
+        assert_eq!(hair_count, 1, "单像素细发丝应被全分辨率 max-alpha 下采样精准捕获");
+        let hair_mask = DualAlphaMask::from_rgba8(
+            synth_w,
+            synth_h,
+            &hair_rgba,
+            ALPHA_CUTOFF,
+            STRICT_PX,
+            LOOSE_PX,
+            DEFAULT_MASK_REFERENCE_DIM,
+        );
+        assert!(hair_opaque.is_subset_of(&hair_mask.strict));
+        assert!(hair_mask.strict.is_subset_of(&hair_mask.loose));
+        assert!(hair_mask.loose.popcount() > hair_mask.strict.popcount());
+
+        // 2. 两套真实官方 PNG 资产全分辨率 max-alpha 下采样验证
+        for theme in ThemeId::ALL {
+            let assets = discover_theme_assets(None, theme);
+            let base_path = assets
+                .poses
+                .get("open")
+                .expect("官方主题应包含真实 base.png 资产");
+            let bytes = std::fs::read(base_path).expect("读取真实 base.png");
+            let rgba = image::load_from_memory(&bytes)
+                .expect("解码真实 base.png")
+                .to_rgba8();
+            let (opaque, opaque_cells) =
+                build_opaque_cells(rgba.width(), rgba.height(), rgba.as_raw(), ALPHA_CUTOFF);
+            let mask = DualAlphaMask::from_rgba8(
+                rgba.width(),
+                rgba.height(),
+                rgba.as_raw(),
+                ALPHA_CUTOFF,
+                STRICT_PX,
+                LOOSE_PX,
+                DEFAULT_MASK_REFERENCE_DIM,
+            );
+            assert_eq!(mask.opaque_cells, opaque_cells);
+            assert!(
+                opaque_cells > 4000,
+                "真实立绘 {:?} 应有充足有效轮廓 cell: {opaque_cells}",
+                theme
+            );
+            assert!(
+                opaque.is_subset_of(&mask.strict),
+                "strict(2px) 掩码必须严格包含 opaque"
+            );
+            assert!(
+                mask.strict.is_subset_of(&mask.loose),
+                "loose(8px) 掩码必须严格包含 strict(2px)"
+            );
+            assert!(
+                mask.strict.popcount() > opaque_cells,
+                "strict 应相对 opaque 有向外 2px 膨胀"
+            );
+            assert!(
+                mask.loose.popcount() > mask.strict.popcount(),
+                "loose 应相对 strict 有向外 8px 膨胀"
+            );
+
+            // 验证半透明边缘（发丝/裙边）真实存在且进入掩码
+            let semi_pixels = rgba
+                .as_raw()
+                .chunks_exact(4)
+                .filter(|px| px[3] >= ALPHA_CUTOFF && px[3] < 255)
+                .count();
+            assert!(semi_pixels > 500, "真实 PNG 应存在半透明发丝/边缘像素");
+        }
+    }
+
+    #[test]
+    fn test_phase0_deform_grid_inverse_map_and_silhouette_tester_union_and_debounce() {
+        let mut st = Live2DState::default();
+        st.sync_theme(ThemeId::DeepSeekWhale);
+        st.head_roll.impulse(1.1);
+        st.body_sway.impulse(0.9);
+        st.tail_sway.impulse(1.2);
+        st.tick(0.05);
+
+        let r = Rect::from_min_size(pos2(90.0, 140.0), vec2(240.0, 340.0));
+        let grid = build_36_slice_deform_grid(r, &st, 1.75);
+
+        // 1. 逆映射验证：把形变后网格中点 / 左右半片点送入 inverse_map_to_uv，应高精度还原 (u, v)
+        let slice_idx = 14usize;
+        let expected_v = slice_idx as f32 / MESH_SLICES as f32;
+        let p_mid = grid.rows[slice_idx][1];
+        let (u_mid, v_mid) = grid
+            .inverse_map_to_uv(p_mid)
+            .expect("中轴采样点应成功逆映射");
+        assert!((u_mid - 0.5).abs() < 0.02, "u_mid={u_mid}");
+        assert!((v_mid - expected_v).abs() < 0.02, "v_mid={v_mid} expected={expected_v}");
+
+        let p_left_q = pos2(
+            (grid.rows[slice_idx][0].x + grid.rows[slice_idx][1].x) * 0.5,
+            (grid.rows[slice_idx][0].y + grid.rows[slice_idx][1].y) * 0.5,
+        );
+        let (u_lq, v_lq) = grid
+            .inverse_map_to_uv(p_left_q)
+            .expect("左半片点应成功逆映射");
+        assert!((u_lq - 0.25).abs() < 0.03, "u_lq={u_lq}");
+        assert!((v_lq - expected_v).abs() < 0.03, "v_lq={v_lq}");
+
+        // 2. AlphaSilhouetteHitTester：双阈值迟滞 + 动作过渡态并集 + 180ms 离开防抖
+        let mut primary_rgba = vec![0u8; 128 * 128 * 4];
+        let mut prev_rgba = vec![0u8; 128 * 128 * 4];
+        // primary 在中心 [56..72, 56..72]
+        for y in 56..72 {
+            for x in 56..72 {
+                primary_rgba[(y * 128 + x) * 4 + 3] = 255;
+            }
+        }
+        // prev 在左上方 [24..40, 24..40]
+        for y in 24..40 {
+            for x in 24..40 {
+                prev_rgba[(y * 128 + x) * 4 + 3] = 255;
+            }
+        }
+        let primary_mask = DualAlphaMask::from_rgba8(
+            128,
+            128,
+            &primary_rgba,
+            ALPHA_CUTOFF,
+            STRICT_PX,
+            LOOSE_PX,
+            DEFAULT_MASK_REFERENCE_DIM,
+        );
+        let prev_mask = DualAlphaMask::from_rgba8(
+            128,
+            128,
+            &prev_rgba,
+            ALPHA_CUTOFF,
+            STRICT_PX,
+            LOOSE_PX,
+            DEFAULT_MASK_REFERENCE_DIM,
+        );
+
+        let mut tester = AlphaSilhouetteHitTester::default();
+        let center_pos = grid.rows[18][1]; // u=0.5, v=0.5 -> 命中 primary 中心
+        let enter = tester.hit_test(&HitTestQuery {
+            pos: center_pos,
+            now_ms: 1000,
+            primary_mask: &primary_mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(enter.hit && !enter.used_loose_mask);
+
+        // 离开到空白角点：100ms < 180ms 防抖期保持命中；满 180ms 后才释放
+        let outside = pos2(0.0, 0.0);
+        let hold = tester.hit_test(&HitTestQuery {
+            pos: outside,
+            now_ms: 1100,
+            primary_mask: &primary_mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(hold.hit && hold.in_debounce_hold && hold.used_loose_mask);
+
+        let left = tester.hit_test(&HitTestQuery {
+            pos: outside,
+            now_ms: 1290,
+            primary_mask: &primary_mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(!left.hit && !left.in_debounce_hold);
+
+        // 动作过渡态（action_blend = 0.4 < 0.995）：命中 prev_mask 区域应走主/前动作掩码并集命中
+        let prev_slice = (0.25 * MESH_SLICES as f32).round() as usize;
+        let prev_pos = pos2(
+            (grid.rows[prev_slice][0].x + grid.rows[prev_slice][1].x) * 0.5,
+            (grid.rows[prev_slice][0].y + grid.rows[prev_slice][1].y) * 0.5,
+        );
+        let no_union = tester.hit_test(&HitTestQuery {
+            pos: prev_pos,
+            now_ms: 2000,
+            primary_mask: &primary_mask,
+            prev_mask: Some(&prev_mask),
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(!no_union.hit, "过渡完成时不应再命中 prev_mask");
+
+        let with_union = tester.hit_test(&HitTestQuery {
+            pos: prev_pos,
+            now_ms: 2020,
+            primary_mask: &primary_mask,
+            prev_mask: Some(&prev_mask),
+            action_blend: 0.4,
+            grid: &grid,
+        });
+        assert!(with_union.hit, "action_blend < 0.995 时应命中主/前动作掩码并集");
+    }
+
+    #[test]
+    fn test_phase3_polygon_raycast_convex_concave_boundary_and_invalid() {
+        // 1. 凸菱形 + 边/顶点容差命中 + 非有限输入拒绝
+        let diamond = HitAreaShape::Polygon(vec![
+            [0.50, 0.10],
+            [0.80, 0.40],
+            [0.50, 0.70],
+            [0.20, 0.40],
+        ]);
+        assert!(diamond.contains_uv(0.50, 0.40), "中心点必中");
+        assert!(diamond.contains_uv(0.50, 0.10), "顶点必中");
+        assert!(diamond.contains_uv(0.65, 0.25), "斜边中点必中");
+        assert!(!diamond.contains_uv(0.22, 0.12), "外角点不应命中");
+        assert!(!diamond.contains_uv(f32::NAN, 0.40));
+        assert!(!diamond.contains_uv(0.50, f32::INFINITY));
+
+        // 2. 凹 L 形多边形（含水平内边与凹槽外点）
+        let concave_l = HitAreaShape::Polygon(vec![
+            [0.10, 0.10],
+            [0.70, 0.10],
+            [0.70, 0.40],
+            [0.40, 0.40],
+            [0.40, 0.80],
+            [0.10, 0.80],
+        ]);
+        assert!(concave_l.contains_uv(0.25, 0.25), "L 形上横臂应命中");
+        assert!(concave_l.contains_uv(0.55, 0.25), "L 形右端横臂应命中");
+        assert!(concave_l.contains_uv(0.25, 0.65), "L 形下竖臂应命中");
+        assert!(concave_l.contains_uv(0.55, 0.40), "水平内边界点应命中");
+        assert!(concave_l.contains_uv(0.40, 0.40), "凹拐角顶点应命中");
+        assert!(!concave_l.contains_uv(0.55, 0.60), "L 形凹槽空白区绝不应命中");
+
+        // 3. 凹星形缺口（U 形缺口）
+        let concave_u = HitAreaShape::Polygon(vec![
+            [0.10, 0.10],
+            [0.30, 0.10],
+            [0.30, 0.60],
+            [0.70, 0.60],
+            [0.70, 0.10],
+            [0.90, 0.10],
+            [0.90, 0.90],
+            [0.10, 0.90],
+        ]);
+        assert!(concave_u.contains_uv(0.20, 0.30), "左臂命中");
+        assert!(concave_u.contains_uv(0.80, 0.30), "右臂命中");
+        assert!(concave_u.contains_uv(0.50, 0.75), "底横梁命中");
+        assert!(!concave_u.contains_uv(0.50, 0.30), "U 形中间缺口不应命中");
+
+        // 4. <3 顶点非法多边形直接拒绝 + Rect 闭区间验证
+        assert!(!HitAreaShape::Polygon(vec![]).contains_uv(0.5, 0.5));
+        assert!(!HitAreaShape::Polygon(vec![[0.1, 0.1], [0.9, 0.9]]).contains_uv(0.5, 0.5));
+        let rect = HitAreaShape::Rect {
+            min: [0.20, 0.30],
+            max: [0.60, 0.70],
+        };
+        assert!(rect.contains_uv(0.20, 0.30));
+        assert!(rect.contains_uv(0.60, 0.70));
+        assert!(!rect.contains_uv(0.61, 0.50));
+    }
+
+    #[test]
+    fn test_phase3_hit_area_priority_model3_parser_and_composite_tester() {
+        // 1. 重叠优先级裁决：Hairpin (20) 嵌在 Head (10) 内时必须返回 Hairpin
+        let item = AvatarInfo {
+            id: "rig-test".to_string(),
+            name: "测试绑骨".to_string(),
+            hit_areas: vec![
+                crate::models::AvatarHitAreaDto {
+                    id: "HitAreaHead".to_string(),
+                    name: "Head".to_string(),
+                    zone_kind: "head".to_string(),
+                    priority: Some(10),
+                    polygon: vec![[0.25, 0.05], [0.75, 0.05], [0.75, 0.30], [0.25, 0.30]],
+                    rect: None,
+                    action_cue: Some("shy".to_string()),
+                },
+                crate::models::AvatarHitAreaDto {
+                    id: "HitAreaHairpin".to_string(),
+                    name: "晶蝶发饰".to_string(),
+                    zone_kind: "hairpin".to_string(),
+                    priority: Some(20),
+                    polygon: vec![[0.55, 0.08], [0.70, 0.08], [0.70, 0.22], [0.55, 0.22]],
+                    rect: None,
+                    action_cue: Some("butterfly".to_string()),
+                },
+            ],
+            ceremony_cues: Some(crate::models::AvatarCeremonyCuesDto {
+                enter_focus: Some("rig_focus_in".to_string()),
+                leave_focus: Some("rig_focus_out".to_string()),
+            }),
+            ..Default::default()
+        };
+        let cat = AvatarRigHitCatalog::from_avatar_item(&item);
+        assert!(cat.has_custom_areas());
+        assert_eq!(cat.areas[0].zone_kind, HitAreaZoneKind::Hairpin);
+        assert_eq!(cat.enter_focus_cue.as_deref(), Some("rig_focus_in"));
+        assert_eq!(cat.leave_focus_cue.as_deref(), Some("rig_focus_out"));
+
+        let overlap_hit = cat
+            .hit_test_uv(0.62, 0.14)
+            .expect("重叠点应命中高优先级 Hairpin");
+        assert_eq!(overlap_hit.zone_kind, HitAreaZoneKind::Hairpin);
+        assert_eq!(overlap_hit.zone_kind.canonical_name(), "Hairpin");
+
+        let head_only = cat
+            .hit_test_uv(0.40, 0.14)
+            .expect("头部非发饰点应命中 Head");
+        assert_eq!(head_only.zone_kind, HitAreaZoneKind::Head);
+
+        // 2. 标准 Cubism model3.json 解析（HitAreas + HitAreaPolygons + CeremonyCues + 无多边形自动合成）
+        let model3 = r#"{
+            "Version": 3,
+            "HitAreas": [
+                { "Id": "HitAreaHead", "Name": "Head" },
+                { "Id": "HitAreaHairpin", "Name": "晶蝶发饰" },
+                { "Id": "HitAreaBody", "Name": "Body" }
+            ],
+            "HitAreaPolygons": {
+                "HitAreaHairpin": {
+                    "priority": 35,
+                    "zoneKind": "hairpin",
+                    "polygon": [[0.56, 0.06], [0.74, 0.06], [0.74, 0.22], [0.56, 0.22]],
+                    "actionCue": "butterfly"
+                },
+                "HitAreaHead": [[0.26, 0.04], [0.74, 0.04], [0.74, 0.28], [0.26, 0.28]]
+            },
+            "CeremonyCues": {
+                "enterFocus": "cubism_focus_stance",
+                "leaveFocus": "cubism_companion_idle"
+            }
+        }"#;
+        let parsed = AvatarRigHitCatalog::parse_cubism_model3_json(model3)
+            .expect("应成功解析标准 Cubism model3.json");
+        assert_eq!(parsed.areas.len(), 3);
+        assert_eq!(parsed.enter_focus_cue.as_deref(), Some("cubism_focus_stance"));
+        assert_eq!(
+            parsed.leave_focus_cue.as_deref(),
+            Some("cubism_companion_idle")
+        );
+        assert_eq!(
+            parsed.hit_test_uv(0.64, 0.12).map(|a| &a.zone_kind),
+            Some(&HitAreaZoneKind::Hairpin)
+        );
+        assert_eq!(
+            parsed.hit_test_uv(0.36, 0.12).map(|a| &a.zone_kind),
+            Some(&HitAreaZoneKind::Head)
+        );
+        // Body 未显式提供 polygon，应自动合成默认躯干区并命中
+        assert_eq!(
+            parsed.hit_test_uv(0.50, 0.45).map(|a| &a.zone_kind),
+            Some(&HitAreaZoneKind::Body)
+        );
+
+        // 3. CompositeAvatarHitTester：DeformGrid 逆映射 + 多边形热区 + Alpha 并集防空洞 + 180ms 离开防抖
+        let mut st = Live2DState::default();
+        st.tick(0.05);
+        let r = Rect::from_min_size(pos2(100.0, 100.0), vec2(240.0, 360.0));
+        let grid = build_36_slice_deform_grid(r, &st, 0.5);
+
+        // Alpha 掩码仅覆盖下半身 v∈[0.65..0.85], u∈[0.40..0.60]，头部完全透明以验证多边形/Alpha 并集
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        for y in 84..108 {
+            for x in 52..76 {
+                rgba[(y * 128 + x) * 4 + 3] = 255;
+            }
+        }
+        let mask = DualAlphaMask::from_rgba8(
+            128,
+            128,
+            &rgba,
+            ALPHA_CUTOFF,
+            STRICT_PX,
+            LOOSE_PX,
+            DEFAULT_MASK_REFERENCE_DIM,
+        );
+
+        let mut comp = CompositeAvatarHitTester::default();
+        comp.set_catalog(Some(cat));
+
+        // 3a. 命中发饰多边形（即使此处 Alpha 透明，仍应命中并报告 Hairpin）
+        let hp_slice = (0.14 * MESH_SLICES as f32).round() as usize;
+        let hp_row = grid.rows[hp_slice];
+        let hp_pos = pos2(
+            hp_row[1].x + (hp_row[2].x - hp_row[1].x) * 0.24, // u ≈ 0.62
+            hp_row[1].y,
+        );
+        let res_hp = comp.hit_test(&HitTestQuery {
+            pos: hp_pos,
+            now_ms: 1000,
+            primary_mask: &mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(res_hp.hit && !res_hp.in_debounce_hold);
+        assert_eq!(res_hp.hit_area, Some("Hairpin"));
+        assert_eq!(comp.last_hit_zone(), Some(&HitAreaZoneKind::Hairpin));
+        assert_eq!(comp.last_hit_area_name(), Some("晶蝶发饰"));
+
+        // 3b. 移动到多边形外但 Alpha 实心裙摆处：Alpha 并集兜底命中（零点击穿透空洞）
+        let skirt_slice = (0.75 * MESH_SLICES as f32).round() as usize;
+        let skirt_pos = grid.rows[skirt_slice][1]; // u=0.5, v=0.75
+        let res_alpha = comp.hit_test(&HitTestQuery {
+            pos: skirt_pos,
+            now_ms: 1050,
+            primary_mask: &mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(res_alpha.hit && !res_alpha.in_debounce_hold);
+        assert_eq!(comp.last_hit_zone(), Some(&HitAreaZoneKind::Skirt));
+
+        // 3c. 移出到完全空白区域：100ms < 180ms 保持防抖命中，满 180ms 后释放
+        let outside = pos2(0.0, 0.0);
+        let hold_start = comp.hit_test(&HitTestQuery {
+            pos: outside,
+            now_ms: 1100,
+            primary_mask: &mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(hold_start.hit && hold_start.in_debounce_hold);
+
+        let hold_mid = comp.hit_test(&HitTestQuery {
+            pos: outside,
+            now_ms: 1200,
+            primary_mask: &mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(hold_mid.hit && hold_mid.in_debounce_hold);
+
+        let released = comp.hit_test(&HitTestQuery {
+            pos: outside,
+            now_ms: 1285,
+            primary_mask: &mask,
+            prev_mask: None,
+            action_blend: 1.0,
+            grid: &grid,
+        });
+        assert!(!released.hit && !released.in_debounce_hold);
+        assert!(comp.last_hit_zone().is_none());
+        assert!(comp.last_hit_area_name().is_none());
+
+        // 4. Live2DState::trigger_hit_area_zone 各分区派发验证
+        let origin = pos2(200.0, 200.0);
+        st.trigger_hit_area_zone(&HitAreaZoneKind::Face, None, origin);
+        assert!(st.blush_alpha >= 0.78);
+        assert_eq!(st.action, Live2DAction::Happy);
+        st.trigger_hit_area_zone(&HitAreaZoneKind::Custom("Lantern".into()), Some("think"), origin);
+        assert_eq!(st.action, Live2DAction::Think);
+
+        // 5. MEDIUM-1 回归：当 /api/avatars 省略 priority（None）时，
+        // 即使 Head 排在 Hairpin 之前，也必须回退到 zone_kind.default_priority() 让 Hairpin 胜出
+        let omitted_prio_item = AvatarInfo {
+            id: "rig-omitted-prio".to_string(),
+            name: "省略优先级测试".to_string(),
+            hit_areas: vec![
+                crate::models::AvatarHitAreaDto {
+                    id: "HitAreaHead".to_string(),
+                    name: "Head".to_string(),
+                    zone_kind: "head".to_string(),
+                    priority: None,
+                    polygon: vec![[0.25, 0.05], [0.75, 0.05], [0.75, 0.30], [0.25, 0.30]],
+                    rect: None,
+                    action_cue: None,
+                },
+                crate::models::AvatarHitAreaDto {
+                    id: "HitAreaHairpin".to_string(),
+                    name: "晶蝶发饰".to_string(),
+                    zone_kind: "hairpin".to_string(),
+                    priority: None,
+                    polygon: vec![[0.55, 0.08], [0.70, 0.08], [0.70, 0.22], [0.55, 0.22]],
+                    rect: None,
+                    action_cue: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let omitted_cat = AvatarRigHitCatalog::from_avatar_item(&omitted_prio_item);
+        assert_eq!(
+            omitted_cat.hit_test_uv(0.62, 0.14).map(|a| &a.zone_kind),
+            Some(&HitAreaZoneKind::Hairpin),
+            "省略 priority 时 Hairpin 默认优先级必须高于 Head"
+        );
     }
 }

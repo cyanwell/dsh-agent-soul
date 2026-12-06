@@ -438,6 +438,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && CHROME_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
+        && crate::pet_app::PET_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
         && PANEL_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
@@ -891,6 +894,12 @@ mod tests {
             assert!(
                 check_text_no_tofu_symbols(label),
                 "Chrome 文案含高风险符号: {label}"
+            );
+        }
+        for label in crate::pet_app::PET_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "桌宠文案含高风险符号: {label}"
             );
         }
         for dim in GalaxyDimension::ALL {
