@@ -3,8 +3,11 @@ package dev.agentsoul.mobile.ui.chat
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,7 +62,12 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
     var input by rememberSaveable { mutableStateOf("") }
     var askedNotif by rememberSaveable { mutableStateOf(false) }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(6)) { uris -> if (uris.isNotEmpty()) vm.attach(uris) }
     val running = turn?.let { it.finished == null } == true
+    var manage by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf<String?>(null) }
+    var showArchived by rememberSaveable { mutableStateOf(false) }
+    var lightbox by remember { mutableStateOf<Pair<FrameView, Int>?>(null) }
 
     Column(modifier.fillMaxSize().imePadding()) {
         // 会话条
@@ -69,12 +77,25 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             OutlinedButton(onClick = { vm.newSession() }, modifier = Modifier.testTag("chat_new_session")) { Text("新会话") }
+            OutlinedButton(onClick = { manage = true }, enabled = ui.current != null, modifier = Modifier.testTag("chat_manage")) { Text("管理") }
             ui.sessions.forEach { s ->
                 FilterChip(
                     selected = s.sessionId == ui.current,
                     onClick = { vm.select(s.sessionId) },
                     label = { Text(s.title ?: s.sessionId.takeLast(6)) },
                 )
+            }
+            if (ui.archived.isNotEmpty()) {
+                FilterChip(selected = showArchived, onClick = { showArchived = !showArchived }, label = { Text("归档区（${ui.archived.size}）") })
+            }
+        }
+        if (showArchived) {
+            ui.archived.forEach { s ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(s.title ?: s.sessionId, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { vm.restore(s.sessionId) }) { Text("恢复") }
+                    TextButton(onClick = { confirmDelete = s.sessionId }) { Text("删除") }
+                }
             }
         }
         ui.readiness?.let { r ->
@@ -110,7 +131,14 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
             if (n > 0) listState.animateScrollToItem(n - 1)
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("chat_list"), state = listState) {
-            items(visible, key = { it.seq.toLong() }) { f -> FrameRow(f) }
+            items(visible, key = { it.seq.toLong() }) { f ->
+                FrameRow(f)
+                if (f.images > 0u) {
+                    Row(Modifier.padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        repeat(f.images.toInt()) { i -> TextButton(onClick = { lightbox = f to i }) { Text("🖼 第 ${i + 1} 张") } }
+                    }
+                }
+            }
             turn?.let { t -> if (t.finished == null) item(key = "live") { LiveTurn(t) } }
         }
 
@@ -120,7 +148,18 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
                 TextButton(onClick = { vm.dismissError() }) { Text("知道了") }
             }
         }
+        if (ui.images.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("已选 ${ui.images.size} 张图（发出时交给核心校验）", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                TextButton(onClick = { vm.clearImages() }) { Text("清掉") }
+            }
+        }
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                enabled = !running,
+                modifier = Modifier.testTag("chat_pick_image"),
+            ) { Text("🖼") }
             OutlinedTextField(
                 value = input,
                 onValueChange = { input = it },
@@ -141,10 +180,58 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
                     vm.send(input)
                     input = ""
                 },
-                enabled = input.isNotBlank(),
+                enabled = input.isNotBlank() || (ui.images.isNotEmpty() && !running),
                 modifier = Modifier.testTag("chat_send"),
             ) { Text(if (running) "插话" else "发送") }
         }
+    }
+
+    if (manage) {
+        val sid = ui.current
+        AlertDialog(
+            onDismissRequest = { manage = false },
+            title = { Text("这个会话") },
+            text = { Text("归档：收进归档区，随时能恢复。删除：连同全部对话原文一起删掉，不能恢复（账本里写过的不会删，账本只追加）。") },
+            confirmButton = {
+                TextButton(onClick = { manage = false; sid?.let { vm.archive(it) } }, modifier = Modifier.testTag("chat_archive")) { Text("归档") }
+            },
+            dismissButton = {
+                TextButton(onClick = { manage = false; confirmDelete = sid }) { Text("删除…") }
+            },
+        )
+    }
+
+    confirmDelete?.let { sid ->
+        val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == sid }?.title ?: sid.takeLast(6)
+        var typed by remember(sid) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("删除「$title」？") },
+            text = {
+                Column {
+                    Text("删掉就找不回来了。请输入会话名「$title」确认。")
+                    OutlinedTextField(value = typed, onValueChange = { typed = it }, modifier = Modifier.testTag("delete_confirm_text"))
+                }
+            },
+            confirmButton = {
+                Button(onClick = { confirmDelete = null; vm.delete(sid) }, enabled = typed.trim() == title, modifier = Modifier.testTag("delete_confirm")) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("算了") } },
+        )
+    }
+
+    lightbox?.let { (f, i) ->
+        var bmp by remember(f.seq, i) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+        LaunchedEffect(f.seq, i) {
+            val img = ui.current?.let { vm.image(it, f.seq, i.toUInt()) }
+            bmp = img?.let { android.graphics.BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap() }
+        }
+        AlertDialog(
+            onDismissRequest = { lightbox = null },
+            title = { Text("第 ${i + 1} 张") },
+            text = { bmp?.let { Image(bitmap = it, contentDescription = "图片原图", modifier = Modifier.fillMaxWidth()) } ?: Text("读取中……") },
+            confirmButton = { TextButton(onClick = { lightbox = null }) { Text("关闭") } },
+        )
     }
 
     turn?.pendingAsk?.let { ask ->

@@ -148,8 +148,19 @@ fn outcome_view(o: Outcome) -> (TurnOutcome, Option<ErrorView>) {
 }
 
 impl SoulEngine {
-    /// 开一个回合（用户发消息或续跑）。
     fn spawn_turn(&self, sid: &str, text: Option<String>, origin: Origin, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
+        self.spawn_turn_with(sid, text, vec![], origin, observer)
+    }
+
+    /// 开一个回合（用户发消息或续跑）。
+    fn spawn_turn_with(
+        &self,
+        sid: &str,
+        text: Option<String>,
+        images: Vec<serde_json::Value>,
+        origin: Origin,
+        observer: Arc<dyn TurnObserver>,
+    ) -> Result<Arc<TurnHandle>, SoulError> {
         let inner = &self.inner;
         inner.writable()?;
         if !inner.sessions.exists(sid) {
@@ -209,7 +220,7 @@ impl SoulEngine {
                 }
             });
             let io = FfiIo { core: task.clone() };
-            let input = TurnInput { session_id: sid.clone(), user_text: text, images: vec![], origin, runtime_context: None, cancel_is_abandon: true };
+            let input = TurnInput { session_id: sid.clone(), user_text: text, images, origin, runtime_context: None, cancel_is_abandon: true };
             let result = AssertUnwindSafe(agent.run(input, &io, &task.cancel)).catch_unwind().await;
             let (outcome, error, steps) = match result {
                 Ok(r) => {
@@ -242,10 +253,17 @@ fn uuid_hex() -> String {
 impl SoulEngine {
     // —— 会话（P3）——
 
-    /// 会话列表，最近更新的在前。归档（P5）之前 `archived = true` 返回空。
+    /// 会话列表，最近更新的在前。`archived = true` 列归档区。
     pub fn list_sessions(&self, filter: SessionFilter) -> Vec<SessionSummary> {
         if filter.archived {
-            return Vec::new();
+            return self
+                .inner
+                .archive
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| SessionSummary { archived: true, ..summary(&self.inner, m) })
+                .collect();
         }
         self.inner.sessions.list().unwrap_or_default().into_iter().map(|m| summary(&self.inner, m)).collect()
     }
@@ -259,10 +277,10 @@ impl SoulEngine {
 
     /// 翻页：`before_seq` 之前（不含）的最后 `limit` 帧，按 seq 升序。只读索引和需要的帧，不碰图片原文。
     pub fn frames(&self, session_id: String, before_seq: Option<u64>, limit: u32) -> Result<FramePage, SoulError> {
-        if !self.inner.sessions.exists(&session_id) {
+        let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(not_found(&session_id));
-        }
-        let page = self.inner.sessions.page(&session_id, before_seq, limit.clamp(1, FRAMES_PAGE_MAX) as usize).map_err(io_err)?;
+        };
+        let page = store.page(&session_id, before_seq, limit.clamp(1, FRAMES_PAGE_MAX) as usize).map_err(io_err)?;
         Ok(FramePage { frames: page.items.into_iter().map(|(l, f)| frame_view(&l, f)).collect(), has_more: page.has_more })
     }
 
@@ -283,10 +301,10 @@ impl SoulEngine {
 
     /// 按需取原图（聊天页缩略图和灯箱用）。
     pub fn frame_image(&self, session_id: String, seq: u64, index: u32) -> Result<FrameImage, SoulError> {
-        if !self.inner.sessions.exists(&session_id) {
+        let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(not_found(&session_id));
-        }
-        let Some((media_type, data)) = self.inner.sessions.frame_image(&session_id, seq, index as usize).map_err(io_err)? else {
+        };
+        let Some((media_type, data)) = store.frame_image(&session_id, seq, index as usize).map_err(io_err)? else {
             return Err(SoulError::NotFound { what: format!("{session_id}#{seq} 的第 {index} 张图") });
         };
         let bytes = BASE64.decode(data.trim()).map_err(|e| SoulError::invalid("IMAGE_DECODE", "data", format!("图片数据不是合法的 base64：{e}")))?;
@@ -297,14 +315,15 @@ impl SoulEngine {
 
     /// 发一条消息、开一个回合。事件经 `observer` 推回（§5.2 的顺序保证）。
     pub fn start_turn(&self, session_id: String, input: UserInput, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
-        if !input.images.is_empty() {
-            return Err(SoulError::invalid("IMAGES_NOT_YET", "images", "图片输入在 P5 落地"));
-        }
         let text = input.text.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && input.images.is_empty() {
             return Err(SoulError::invalid("EMPTY", "text", "消息不能为空"));
         }
-        self.spawn_turn(&session_id, Some(text), Origin::User, observer)
+        // 图片：最多 6 张、单张 4MB、合计 12MB，只收 png / jpeg / gif / webp（看文件头），照仓库 base64 内联进帧
+        let raw: Vec<(String, Vec<u8>)> = input.images.into_iter().map(|i| (i.media_type, i.bytes)).collect();
+        let images = soul_core::session::images::to_frame_images(&raw, |b| BASE64.encode(b))
+            .map_err(|e| SoulError::invalid("INVALID_IMAGE", "images", e.0))?;
+        self.spawn_turn_with(&session_id, Some(text), images, Origin::User, observer)
     }
 
     /// 正在跑的回合。

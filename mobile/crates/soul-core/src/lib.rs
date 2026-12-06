@@ -22,6 +22,7 @@ pub mod continuity;
 pub mod doctor;
 pub mod echo;
 pub mod events;
+pub mod export;
 pub mod fsx;
 pub mod heartbeat;
 pub mod install_marker;

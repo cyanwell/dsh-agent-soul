@@ -56,6 +56,7 @@ pub const RULES: &[Rule] = &[
     r("sessions/*/index.jsonl", Derived, Some(Echo)),
     // 每个会话自己的待办（todo_write 写，唯一一份）
     r("sessions/*/todo.json", Authority, Some(Echo)),
+    r("sessions-archive/*/todo.json", Authority, Some(Echo)),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),
@@ -197,6 +198,7 @@ pub type Rebuild = fn(&crate::paths::Paths, &str) -> std::io::Result<()>;
 /// P3：会话索引。P4 起：SELF.md、检索索引……
 pub const REBUILDERS: &[(&str, Rebuild)] = &[
     ("sessions/*/index.jsonl", crate::session::store::rebuild_index_file),
+    ("sessions-archive/*/index.jsonl", crate::session::store::rebuild_index_file),
     ("hub/index/**", crate::echo::ngram::rebuild_path),
     ("hub/SELF.md", crate::echo::self_asm::rebuild),
     ("events/events.jsonl", crate::events::rebuild),

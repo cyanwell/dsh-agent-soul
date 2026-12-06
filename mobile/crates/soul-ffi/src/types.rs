@@ -188,6 +188,39 @@ pub struct QuietHours {
     pub end: u8,
 }
 
+// —— 会话管理、首启、导出（P5）——
+
+/// 删除会话的确认：必须把会话 id 原样再给一遍（界面上是「输入会话名确认」之后由 App 填）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DeleteConfirm {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OnboardingAnswers {
+    /// 填进 `{助手名称}`。
+    pub assistant_name: String,
+    /// 填进 `{用户称呼}`。
+    pub user_call: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SecretFinding {
+    pub location: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ExportReport {
+    /// 导出包的路径（缓存目录里，App 用 SAF 复制走后删掉）；被拦下时为空。
+    pub path: String,
+    pub files: u32,
+    pub bytes: u64,
+    pub excluded: Vec<String>,
+    /// 命中的密钥位置；非空表示导出被中止，一个字节都没写。
+    pub blocked: Vec<SecretFinding>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AutonomySettings {
     pub enabled: bool,
