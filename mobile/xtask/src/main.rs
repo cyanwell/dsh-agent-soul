@@ -5,6 +5,7 @@
 //!   cargo xtask bindings                   只重新生成 Kotlin 绑定
 //!   cargo xtask check-16k [--apk]          检查 .so 的 LOAD 段对齐 ≥ 0x4000（--apk 查打包后的全部 .so）
 //!   cargo xtask sandbox                    主机上的 SANDBOX 判据测试全套（§7.2），并逐条核对设计点名的必过测试
+//!   cargo xtask kill-test [--rounds N]     真机：压力写账本时 am force-stop 杀进程，重启后体检 mo 必须是 ok（要先装 debug 包）
 //!
 //! 不修改系统环境变量：NDK 路径只传给子进程。SDK 位置按顺序取
 //! android/local.properties 的 sdk.dir → ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
@@ -41,8 +42,11 @@ fn main() -> ExitCode {
         Some("bindings") => bindings(),
         Some("check-16k") => check_16k(args.iter().any(|a| a == "--apk")),
         Some("sandbox") => sandbox(),
+        Some("kill-test") => kill_test(&args[1..]),
         _ => {
-            eprintln!("用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox>");
+            eprintln!(
+                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N]>"
+            );
             return ExitCode::from(2);
         }
     };
@@ -664,4 +668,275 @@ fn check_16k(apk: bool) -> R {
         }
     }
     if bad.is_empty() { Ok(()) } else { Err(format!("这些 .so 不是 16KB 对齐：{bad:?}")) }
+}
+
+// —— kill-test（DESIGN.md v0.2 §7.3 真机部分、§8 P6）——
+
+const APP_ID: &str = "dev.agentsoul.mobile";
+/// 只在 debug 构建里的设备端入口（app/src/debug），由 android.permission.DUMP 保护，只有 adb shell 发得进去。
+const KILL_RECEIVER: &str = "dev.agentsoul.mobile/.debug.KillTestReceiver";
+
+struct Adb {
+    exe: PathBuf,
+    serial: Option<String>,
+}
+
+impl Adb {
+    fn find(serial: Option<String>) -> R<Adb> {
+        let exe = sdk_dir()?.join("platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        if exe.is_file() { Ok(Adb { exe, serial }) } else { Err(format!("找不到 adb（应在 {}）", exe.display())) }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(&self.exe);
+        if let Some(s) = &self.serial {
+            c.args(["-s", s]);
+        }
+        c
+    }
+
+    fn shell(&self, args: &[&str]) -> R<String> {
+        capture(self.cmd().arg("shell").args(args))
+    }
+}
+
+/// `am broadcast` 打印的 `Broadcast completed: result=1, data="…"` 里的 data。接收方进程被杀时没有 data。
+fn broadcast_data(out: &str) -> Option<String> {
+    let start = out.find("data=\"")? + 6;
+    let end = start + out[start..].rfind('"')?;
+    Some(out[start..end].to_string())
+}
+
+/// 从 `k=v k=v` 里取一个键。
+fn field<'a>(data: &'a str, key: &str) -> Option<&'a str> {
+    data.split_whitespace().find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+}
+
+struct DeviceDoctor {
+    mo: String,
+    overall: String,
+    rows: u64,
+    errors: String,
+}
+
+fn device_doctor(adb: &Adb, deep: bool) -> R<DeviceDoctor> {
+    let mut args = vec!["am", "broadcast", "--include-stopped-packages", "-n", KILL_RECEIVER, "--es", "op", "doctor"];
+    if deep {
+        args.extend(["--ez", "deep", "true"]);
+    }
+    let out = adb.shell(&args)?;
+    let data = broadcast_data(&out).ok_or_else(|| format!("体检广播没有回报（装的是 debug 包吗？）：{}", out.trim()))?;
+    if let Some(e) = field(&data, "error") {
+        return Err(format!("体检广播出错：{e}"));
+    }
+    Ok(DeviceDoctor {
+        mo: field(&data, "mo").unwrap_or("?").to_string(),
+        overall: field(&data, "overall").unwrap_or("?").to_string(),
+        rows: field(&data, "rows").and_then(|v| v.parse().ok()).ok_or_else(|| format!("回报里没有账本行数：{data}"))?,
+        errors: field(&data, "errors").unwrap_or("").to_string(),
+    })
+}
+
+/// 冷启动主界面，返回 `am start -W` 的 TotalTime（毫秒）。
+fn device_start(adb: &Adb) -> R<Option<u64>> {
+    let out = adb.shell(&["am", "start", "-W", "-n", &format!("{APP_ID}/.MainActivity")])?;
+    Ok(out.lines().find_map(|l| l.trim().strip_prefix("TotalTime:")).and_then(|v| v.trim().parse().ok()))
+}
+
+/// 设备自己掉线或系统服务（system_server）重启时 adb 和 am 给的话。
+/// MuMu 每拉起一次 Activity 新建一块虚拟屏、各注册一个方向传感器监听，累计超过 128 个时 system_server 会崩。
+fn device_down(msg: &str) -> bool {
+    ["Can't find service", "device offline", "no devices/emulators found", "device not found", "DeadSystemException", "error: closed"]
+        .iter()
+        .any(|p| msg.contains(p))
+}
+
+/// 等设备回来：adb 连得上、开机完成、activity 服务在。最多等 3 分钟。
+fn wait_device(adb: &Adb) -> R {
+    for _ in 0..90 {
+        if let Some(s) = adb.serial.as_deref().filter(|s| s.contains(':')) {
+            let _ = capture(Command::new(&adb.exe).args(["connect", s]));
+        }
+        let booted = adb.shell(&["getprop", "sys.boot_completed"]).unwrap_or_default();
+        let svc = adb.shell(&["service", "check", "activity"]).unwrap_or_default();
+        if booted.trim() == "1" && svc.contains(": found") {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Err("设备 3 分钟内没有恢复".into())
+}
+
+/// 重启 App 并体检；设备或系统服务掉线时等它回来，再把这一轮的重启和体检重做一遍（不跳过）。
+fn restart_and_check(adb: &Adb, cold: &mut Vec<u64>, outages: &mut u32) -> R<DeviceDoctor> {
+    let once = |cold: &mut Vec<u64>| -> R<DeviceDoctor> {
+        if let Some(ms) = device_start(adb)? {
+            cold.push(ms);
+        }
+        device_doctor(adb, false)
+    };
+    match once(cold) {
+        Err(e) if device_down(&e) => {
+            *outages += 1;
+            println!("      设备或系统服务掉线（{}），等它回来，重做这一轮的重启和体检", e.lines().next().unwrap_or(""));
+            wait_device(adb)?;
+            adb.shell(&["am", "force-stop", APP_ID])?;
+            once(cold)
+        }
+        r => r,
+    }
+}
+
+/// 确定性的小伪随机（xorshift），只用来挑杀进程的时机；同一个种子可以复现同一串时机。
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo + 1)
+    }
+}
+
+/// 压力写账本的同时 `am force-stop` 杀进程，重启后体检的 `mo` 项必须是 ok，已提交的行一行不少。
+/// 每 5 轮另在冷启动途中（引擎打开、首装补齐、冷启动心跳）再杀一次。
+fn kill_test(args: &[String]) -> R {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let mut rounds = 50u32;
+    let mut serial = std::env::var("ANDROID_SERIAL").ok().filter(|s| !s.is_empty());
+    let mut seed = 0x5eed_2026_1206_u64;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--rounds" => {
+                rounds = it.next().and_then(|v| v.parse().ok()).filter(|n| (1..=1000).contains(n)).ok_or("--rounds 要 1–1000 的整数")?;
+            }
+            "--serial" => serial = Some(it.next().ok_or("--serial 后面要设备号")?.clone()),
+            "--seed" => seed = it.next().and_then(|v| v.parse().ok()).ok_or("--seed 要整数")?,
+            other => return Err(format!("kill-test 不认识的参数：{other}")),
+        }
+    }
+    let adb = Adb::find(serial)?;
+    if !adb.shell(&["pm", "path", APP_ID])?.contains("package:") {
+        return Err(format!("设备上没有装 {APP_ID}：先跑 gradlew :app:installDebug"));
+    }
+    adb.shell(&["am", "force-stop", APP_ID])?;
+    device_start(&adb)?;
+    let base = device_doctor(&adb, false)?;
+    println!("基线：账本 {} 行，mo={}，整体 {}（种子 {seed}）", base.rows, base.mo, base.overall);
+    if base.mo != "ok" {
+        return Err(format!("开始之前 mo 就不是 ok：{}", base.mo));
+    }
+
+    let mut rng = Rng(seed | 1);
+    let mut prev = base.rows;
+    let mut count = 400u32;
+    let (mut mid_write, mut before_write, mut finished, mut startup_kills, mut outages) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut cold: Vec<u64> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    for i in 1..=rounds {
+        // 1. 压力写（不等它返回），随机等一会儿就杀
+        let count_s = count.to_string();
+        let child = adb
+            .cmd()
+            .args(["shell", "am", "broadcast", "-n", KILL_RECEIVER, "--es", "op", "stress", "--ei", "count", &count_s])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("启动 adb 失败：{e}"))?;
+        let delay = rng.range(80, 1500);
+        std::thread::sleep(Duration::from_millis(delay));
+        adb.shell(&["am", "force-stop", APP_ID])?;
+        let out = child.wait_with_output().map_err(|e| format!("等 adb 返回失败：{e}"))?;
+        let done = broadcast_data(&String::from_utf8_lossy(&out.stdout)).is_some_and(|d| d.starts_with("written="));
+
+        // 2. 每 5 轮在冷启动途中再杀一次
+        if i % 5 == 0 {
+            let mut c = adb
+                .cmd()
+                .args(["shell", "am", "start", "-n", &format!("{APP_ID}/.MainActivity")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动 adb 失败：{e}"))?;
+            std::thread::sleep(Duration::from_millis(rng.range(0, 400)));
+            adb.shell(&["am", "force-stop", APP_ID])?;
+            let _ = c.wait();
+            startup_kills += 1;
+        }
+
+        // 3. 重启，体检
+        let d = match restart_and_check(&adb, &mut cold, &mut outages) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("第 {i:>3}/{rounds} 轮  重启后体检失败：{e}");
+                problems.push(format!("第 {i} 轮重启后体检失败：{e}"));
+                continue;
+            }
+        };
+        let grew = d.rows.saturating_sub(prev);
+        let kind = if done {
+            finished += 1;
+            // 写完了才杀，下一轮多写一些，让杀进程落在写的途中
+            count = (count * 2).min(20_000);
+            "写完才杀"
+        } else if grew > 0 {
+            mid_write += 1;
+            "写到一半"
+        } else {
+            before_write += 1;
+            "还没开写"
+        };
+        let errs = if d.errors.is_empty() { String::new() } else { format!("  error 项：{}", d.errors) };
+        println!("第 {i:>3}/{rounds} 轮  {delay:>4}ms 后杀（{kind}）  账本 {prev} → {}（+{grew}）  mo={}  整体 {}{errs}", d.rows, d.mo, d.overall);
+        if d.mo != "ok" {
+            problems.push(format!("第 {i} 轮：mo={}", d.mo));
+        }
+        if d.rows < prev {
+            problems.push(format!("第 {i} 轮：账本从 {prev} 行变成 {} 行（已提交的行丢了）", d.rows));
+        }
+        if !d.errors.is_empty() {
+            problems.push(format!("第 {i} 轮：体检报 error 的项 {}", d.errors));
+        }
+        prev = d.rows.max(prev);
+    }
+
+    // 4. 收尾：深检一次
+    let deep = device_doctor(&adb, true)?;
+    println!("\n收尾深检：mo={}，整体 {}，账本 {} 行{}", deep.mo, deep.overall, deep.rows, if deep.errors.is_empty() { String::new() } else { format!("，error 项 {}", deep.errors) });
+    if deep.mo != "ok" {
+        problems.push(format!("收尾深检 mo={}", deep.mo));
+    }
+    if !deep.errors.is_empty() {
+        problems.push(format!("收尾深检报 error 的项 {}", deep.errors));
+    }
+    cold.sort_unstable();
+    let cold_s = if cold.is_empty() {
+        "没有拿到".to_string()
+    } else {
+        format!("最快 {}ms、中位 {}ms、最慢 {}ms（{} 次）", cold[0], cold[cold.len() / 2], cold[cold.len() - 1], cold.len())
+    };
+    println!(
+        "{rounds} 轮：写到一半被杀 {mid_write}，开写前被杀 {before_write}，写完才杀 {finished}；冷启动途中另杀 {startup_kills} 次；账本 {} → {} 行\n冷启动（debug 包，杀后重启）：{cold_s}",
+        base.rows, deep.rows
+    );
+    if outages > 0 {
+        println!("期间设备或系统服务掉线 {outages} 次（不是 App 的问题），每次都等它回来后把那一轮的重启和体检重做了");
+    }
+    if problems.is_empty() {
+        println!("kill-test 通过");
+        Ok(())
+    } else {
+        Err(format!("kill-test 有 {} 个问题：\n  {}", problems.len(), problems.join("\n  ")))
+    }
 }
