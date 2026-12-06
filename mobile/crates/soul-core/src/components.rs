@@ -19,7 +19,7 @@ pub enum Phase {
 }
 
 /// 这个构建要交付的阶段：登记在这一阶段及之前的槽位必须都有实现（见测试和 sandbox 判据测试）。
-pub const BUILD_PHASE: Phase = Phase::P2;
+pub const BUILD_PHASE: Phase = Phase::P3;
 
 /// 槽位由哪一层报告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,10 @@ pub mod slot {
     pub const MODEL_PROBE: &str = "model-probe";
     pub const KEY_VAULT: &str = "key-vault";
     pub const RUNTIME_TAIL: &str = "runtime-tail";
+    pub const SESSION_STORE: &str = "session-store";
+    pub const AGENT_LOOP: &str = "agent-loop";
+    pub const CAPABILITY_GATE: &str = "capability-gate";
+    pub const APPROVAL_TICKETS: &str = "approval-tickets";
     pub const ECHO_COMPACTOR: &str = "echo-compactor";
     pub const VITAL_BUDGET: &str = "vital-budget";
     pub const VITAL_GOAL: &str = "vital-goal";
@@ -98,9 +102,15 @@ pub const SLOTS: &[SlotDef] = &[
     def(slot::MODEL_PROBE, Phase::P2, Owner::Ffi),
     def(slot::KEY_VAULT, Phase::P2, Owner::Ffi),
     def(slot::RUNTIME_TAIL, Phase::P3, Owner::Core),
-    def(slot::ECHO_COMPACTOR, Phase::P3, Owner::Core),
+    def(slot::SESSION_STORE, Phase::P3, Owner::Core),
+    def(slot::AGENT_LOOP, Phase::P3, Owner::Core),
+    def(slot::CAPABILITY_GATE, Phase::P3, Owner::Core),
+    def(slot::APPROVAL_TICKETS, Phase::P3, Owner::Core),
+    // BudgetMeter（六槽位预算）与 LoopGuard（步数上限、死循环熔断）都在回合循环里
     def(slot::VITAL_BUDGET, Phase::P3, Owner::Core),
-    def(slot::VITAL_GOAL, Phase::P3, Owner::Core),
+    // 压缩（带门牌的检查点）与 goal / VITAL.md 随 ECHO、VITAL 一起在 P4 落地
+    def(slot::ECHO_COMPACTOR, Phase::P4, Owner::Core),
+    def(slot::VITAL_GOAL, Phase::P4, Owner::Core),
     def(slot::ECHO_INDEX, Phase::P4, Owner::Core),
     def(slot::SELF_ASSEMBLER, Phase::P4, Owner::Core),
     def(slot::ONBOARDING, Phase::P5, Owner::Core),
@@ -142,6 +152,12 @@ pub fn components() -> Vec<Component> {
         Component::new(slot::PLANNER, name(&crate::ops::plan::next_step), "plan.mjs/1"),
         Component::new(slot::DOCTOR, name(&crate::doctor::run), "1"),
         Component::new(slot::PROVIDER_STORE, name(&crate::config::save_llm_settings), "providers.json/1"),
+        Component::new(slot::RUNTIME_TAIL, name(&crate::agent::runtime_tail::build), "runtime-tail.mjs/1"),
+        Component::new(slot::SESSION_STORE, name(&crate::session::SessionStore::append), "frames+index/1"),
+        Component::new(slot::AGENT_LOOP, name(&crate::agent::AgentLoop::run), "loop.mjs/1"),
+        Component::new(slot::CAPABILITY_GATE, name(&crate::capability::evaluate), "explicit-levels/1"),
+        Component::new(slot::APPROVAL_TICKETS, name(&crate::capability::TicketGate::consume), "guard.mjs/1"),
+        Component::new(slot::VITAL_BUDGET, name(&crate::agent::budget::assemble), "six-slot-budget+loop-guard/1"),
     ]
 }
 

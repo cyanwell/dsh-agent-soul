@@ -54,6 +54,8 @@ pub const RULES: &[Rule] = &[
     r("sessions/*/frames.jsonl", Authority, Some(Echo)),
     r("sessions-archive/*/frames.jsonl", Authority, Some(Echo)),
     r("sessions/*/index.jsonl", Derived, Some(Echo)),
+    // 每个会话自己的待办（todo_write 写，唯一一份）
+    r("sessions/*/todo.json", Authority, Some(Echo)),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),
@@ -187,9 +189,9 @@ pub type Rebuild = fn(&crate::paths::Paths, &str) -> std::io::Result<()>;
 
 /// 衍生物的重建器，按规则模式登记。
 ///
-/// P1 还没有任何衍生物落盘，所以表是空的。哪个阶段开始写衍生物（会话索引 P3，SELF.md、检索索引 P4……），
-/// 就在这里登记重建器；不登记，`derived_rebuild_is_deterministic` 会失败。
-pub const REBUILDERS: &[(&str, Rebuild)] = &[];
+/// 哪个阶段开始写衍生物，就在这里登记重建器；不登记，`derived_rebuild_is_deterministic` 会失败。
+/// P3：会话索引。P4 起：SELF.md、检索索引……
+pub const REBUILDERS: &[(&str, Rebuild)] = &[("sessions/*/index.jsonl", crate::session::store::rebuild_index_file)];
 
 #[cfg(test)]
 mod tests {
@@ -256,6 +258,15 @@ mod tests {
             };
             ledger.append(req).unwrap();
         }
+        // P3：会话帧与索引（索引是衍生物）
+        let sessions = crate::session::SessionStore::new(paths.clone());
+        let sid = sessions.create(Some("重建测试")).unwrap().id;
+        for i in 0..3 {
+            let mut f = serde_json::Map::new();
+            f.insert("text".into(), serde_json::json!(format!("第 {i} 句\n换行")));
+            sessions.append(&sid, crate::session::FrameType::User, f).unwrap();
+        }
+        assert!(list_files(paths.root()).unwrap().iter().any(|r| r.ends_with("/index.jsonl")), "应该写出了会话索引");
 
         for rel in list_files(paths.root()).unwrap() {
             let Some(rule) = classify(&rel).filter(|r| r.provenance == Provenance::Derived) else { continue };
