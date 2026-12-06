@@ -34,7 +34,16 @@ import { runImport } from './echo-index-import.mjs';
 import { openDatabase, configureConnection } from '../src/db/engine.mjs';
 import { echoSourceIdFor } from '../src/db/schema.mjs';
 
-const SESSION_FILE_RE = /^session\.v[34]\.jsonl\.zstd$/;
+// 会话日志文件名。generation 的判据在 DSH 侧是「有没有 .vN 后缀」：
+//   无后缀  → generation 0（SESSION_FORMAT_VERSION = 0，DSH 0.1.x 写的就是它）
+//   .v3     → generation 3
+//   .v4     → generation 4
+// 现行 dsh-session-format 的 CANONICAL_LOG_FILENAME 一直是
+//   /^session(?:\.v([1-9][0-9]*))?\.jsonl$/u
+// —— 本来就允许无后缀。这里之前只写死 v3/v4，等于把 generation 0 漏在外面，
+// 表现为 --list-sessions 返回 ok:true / sessions:0、ECHO 索引永远空库且不报错。
+// 放宽成「任意代次（含无后缀）」即可，帧格式本身没差异（多帧 zstd + JSONL）。
+const SESSION_FILE_RE = /^session(?:\.v[0-9]+)?\.jsonl\.zstd$/;
 const SKIP_DIR = new Set(['node_modules', '.git', '.cache']);
 
 export class LiveSyncError extends Error {
