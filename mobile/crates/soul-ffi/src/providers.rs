@@ -1,0 +1,493 @@
+//! 供应商与密钥（DESIGN.md §2.11、§5.3、§6.5）。
+//!
+//! - [`Vault`]：`config/secrets.bin` 里的密文 + Kotlin 的 Keystore。明文只在组装请求那一刻解出来，
+//!   放在 `Zeroizing` 里，用完即清；解不开就把这个槽位记成「需要重新输入」。
+//! - [`Llm`]：配置（`providers.json`）、密钥柜、LLM 客户端和探测客户端放在一起，实现供应商相关的接口。
+//!
+//! 槽位名就是供应商 id（规范写法，预设用别名时先换成正式 id），`apiKeyRef` 写成 `keystore:<槽位>`。
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::json;
+use soul_core::config::{self, LlmSettings, ProviderSpec};
+use soul_core::doctor::{LlmSummary, SecretsHealth};
+use soul_core::paths::Paths;
+use soul_llm::body::ChatRequest;
+use soul_llm::custom::{CustomProviderInput, MAX_MODEL_ID_LEN, validate_api_key, validate_custom_provider};
+use soul_llm::http::{Http, Resolver, SystemLookup, Timeouts};
+use soul_llm::presets::{normalize_reasoning_effort, presets, resolve_provider_preset};
+use soul_llm::probe::{ProbeOutcome, ProbeRequest, SavedKey, probe_guard, probe_models};
+use soul_llm::profile::{Profile, ProviderConfig};
+use soul_llm::sse::Delta;
+use soul_llm::{CallOpts, ClientSettings, KeySource, LlmClient, LlmError};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::callbacks::SecretCipher;
+use crate::engine::CIPHER_ALIAS;
+use crate::error::SoulError;
+use crate::types::*;
+
+const KEY_REF_PREFIX: &str = "keystore:";
+const DEFAULT_PROVIDER: &str = "deepseek-official";
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotState {
+    Ok,
+    Broken(String),
+}
+
+/// 密钥柜：secrets.bin 里的密文 + Keystore。
+pub struct Vault {
+    paths: Paths,
+    cipher: Arc<dyn SecretCipher>,
+    writable: bool,
+    /// 槽位 → 最近一次核对的结果。
+    states: Mutex<BTreeMap<String, SlotState>>,
+    io: Mutex<()>,
+}
+
+impl Vault {
+    fn new(paths: Paths, cipher: Arc<dyn SecretCipher>, writable: bool) -> Self {
+        Self { paths, cipher, writable, states: Mutex::new(BTreeMap::new()), io: Mutex::new(()) }
+    }
+
+    fn load(&self) -> Result<config::SecretsFile, SoulError> {
+        let loaded = config::load_secrets(&self.paths, self.writable)?;
+        if let Some(note) = loaded.recovered {
+            log::warn!("{note}");
+        }
+        Ok(loaded.value)
+    }
+
+    /// 加密后写进槽位。明文不落盘、不进日志；密文里要是原样出现了明文就拒绝。
+    pub fn store(&self, slot: &str, plain: &Zeroizing<String>) -> Result<(), SoulError> {
+        let bytes = Zeroizing::new(plain.as_bytes().to_vec());
+        let sealed = self.cipher.encrypt(CIPHER_ALIAS.into(), bytes.to_vec())?;
+        if !bytes.is_empty() && sealed.windows(bytes.len()).any(|w| w == bytes.as_slice()) {
+            return Err(SoulError::Cipher { detail: "密文里原样出现了明文，拒绝保存".into() });
+        }
+        let _g = lock(&self.io);
+        let mut file = self.load()?;
+        file.slots.insert(slot.to_string(), BASE64.encode(&sealed));
+        config::save_secrets(&self.paths, &file)?;
+        lock(&self.states).insert(slot.to_string(), SlotState::Ok);
+        Ok(())
+    }
+
+    pub fn remove(&self, slot: &str) -> Result<(), SoulError> {
+        let _g = lock(&self.io);
+        let mut file = self.load()?;
+        if file.slots.remove(slot).is_some() {
+            config::save_secrets(&self.paths, &file)?;
+        }
+        lock(&self.states).remove(slot);
+        Ok(())
+    }
+
+    /// 解出一个槽位的明文；没有这个槽位返回 None。解不开就记成「需要重新输入」。
+    pub fn reveal_slot(&self, slot: &str) -> Result<Option<Zeroizing<String>>, LlmError> {
+        let file = self.load().map_err(|e| LlmError::KeyUnavailable(format!("读不了 secrets.bin：{e}")))?;
+        let Some(b64) = file.slots.get(slot) else {
+            lock(&self.states).remove(slot);
+            return Ok(None);
+        };
+        let broken = |why: String| {
+            lock(&self.states).insert(slot.to_string(), SlotState::Broken(why.clone()));
+            LlmError::KeyUnavailable(why)
+        };
+        let sealed = BASE64.decode(b64).map_err(|_| broken("密文不是合法的 base64".into()))?;
+        let opened = self.cipher.decrypt(CIPHER_ALIAS.into(), sealed).map_err(|e| broken(e.to_string()))?;
+        let opened = Zeroizing::new(opened);
+        let text = String::from_utf8(opened.to_vec()).map_err(|_| broken("解出来的不是 UTF-8".into()))?;
+        lock(&self.states).insert(slot.to_string(), SlotState::Ok);
+        Ok(Some(Zeroizing::new(text)))
+    }
+
+    /// 逐个解一遍（明文立刻丢掉），刷新每个槽位的状态。
+    pub fn verify_all(&self) -> SecretsHealth {
+        let slots: Vec<String> = match self.load() {
+            Ok(f) => f.slots.into_keys().collect(),
+            Err(e) => {
+                log::warn!("读不了 secrets.bin：{e}");
+                return SecretsHealth { slots: 0, unreadable: vec!["secrets.bin".into()] };
+            }
+        };
+        let mut unreadable = Vec::new();
+        for s in &slots {
+            if self.reveal_slot(s).is_err() {
+                unreadable.push(s.clone());
+            }
+        }
+        lock(&self.states).retain(|k, _| slots.contains(k));
+        SecretsHealth { slots: slots.len() as u32, unreadable }
+    }
+
+    fn state(&self, slot: &str) -> Option<SlotState> {
+        lock(&self.states).get(slot).cloned()
+    }
+}
+
+impl KeySource for Vault {
+    fn reveal(&self, key_ref: &str) -> Result<Option<Zeroizing<String>>, LlmError> {
+        match key_ref.strip_prefix(KEY_REF_PREFIX) {
+            Some(slot) => self.reveal_slot(slot),
+            None => Ok(None),
+        }
+    }
+}
+
+/// 把 providers.json 换成客户端的配置。
+fn client_settings(s: &LlmSettings) -> ClientSettings {
+    ClientSettings {
+        provider: s.provider.clone().unwrap_or_else(|| DEFAULT_PROVIDER.into()),
+        model: s.model.clone(),
+        reasoning_effort: s.reasoning_effort.clone(),
+        providers: s
+            .providers
+            .values()
+            .map(|p| ProviderConfig {
+                id: p.provider.clone(),
+                name: p.provider_name.clone(),
+                protocol: p.protocol.clone(),
+                base_url: p.base_url.clone(),
+                model: p.model.clone(),
+                models: p.models.clone(),
+                key_ref: p.api_key_ref.clone().filter(|r| r.starts_with(KEY_REF_PREFIX)),
+                enabled: p.enabled,
+                custom: p.custom,
+                created_at: p.created_at,
+            })
+            .collect(),
+        stream: true,
+        ..Default::default()
+    }
+}
+
+fn validate_model_id(model: &str) -> Result<&str, SoulError> {
+    let m = model.trim();
+    if m.is_empty() || soul_llm::error::utf16_len(m) > MAX_MODEL_ID_LEN || m.contains(['\r', '\n', '\0']) {
+        return Err(SoulError::invalid("INVALID_INPUT", "model", "模型名不能为空、不超过 160 字符、不含换行"));
+    }
+    Ok(m)
+}
+
+fn usage_view(u: Option<soul_llm::usage::Usage>) -> UsageView {
+    let u = u.unwrap_or_default();
+    UsageView {
+        prompt_tokens: u.input_tokens.unwrap_or(0),
+        completion_tokens: u.output_tokens.unwrap_or(0),
+        cached_tokens: u.cache_read_tokens,
+        reasoning_tokens: u.reasoning_tokens.unwrap_or(0),
+        calls: 1,
+    }
+}
+
+/// 供应商相关的全部状态。
+pub struct Llm {
+    paths: Paths,
+    pub vault: Arc<Vault>,
+    settings: Mutex<LlmSettings>,
+    pub client: LlmClient,
+    probe_http: Http,
+    probe_resolver: Resolver,
+}
+
+impl Llm {
+    /// 读配置、核对每个密钥能不能解开、建客户端。`writable` 为 false（整体只读）时一个字节都不写。
+    pub fn open(paths: &Paths, cipher: Arc<dyn SecretCipher>, writable: bool) -> Result<Llm, SoulError> {
+        let loaded = config::load_llm_settings(paths, writable)?;
+        if let Some(note) = &loaded.recovered {
+            log::warn!("{note}");
+        }
+        let vault = Arc::new(Vault::new(paths.clone(), cipher, writable));
+        let health = vault.verify_all();
+        if !health.unreadable.is_empty() {
+            log::warn!("{} 个密钥解不开，需要重新输入", health.unreadable.len());
+        }
+        let client = LlmClient::new(client_settings(&loaded.value), vault.clone())?;
+        let probe_resolver = Resolver::new(Arc::new(SystemLookup), Some(probe_guard));
+        let probe_http = Http::new(soul_llm::tls_client_config()?, probe_resolver.clone(), Timeouts::default());
+        Ok(Llm { paths: paths.clone(), vault, settings: Mutex::new(loaded.value), client, probe_http, probe_resolver })
+    }
+
+    fn commit(&self, s: &LlmSettings) -> Result<(), SoulError> {
+        config::save_llm_settings(&self.paths, s)?;
+        self.client.reconfigure(client_settings(s));
+        Ok(())
+    }
+
+    /// 已知的供应商 id：预设（别名换成正式 id）或已保存的自定义供应商。
+    fn known_id(&self, provider: &str) -> Result<String, SoulError> {
+        let p = provider.trim();
+        if let Some(preset) = resolve_provider_preset(p) {
+            return Ok(preset.id.clone());
+        }
+        if lock(&self.settings).providers.contains_key(p) {
+            return Ok(p.to_string());
+        }
+        Err(SoulError::NotFound { what: format!("供应商 {p}") })
+    }
+
+    fn key_state(&self, prof: &Profile) -> KeyState {
+        let slot = prof.key_ref.as_deref().and_then(|r| r.strip_prefix(KEY_REF_PREFIX));
+        match slot.map(|s| self.vault.state(s)) {
+            Some(Some(SlotState::Ok)) => KeyState::Stored,
+            Some(Some(SlotState::Broken(_))) => KeyState::NeedsReentry,
+            _ if prof.keyless() => KeyState::NotNeeded,
+            _ => KeyState::Missing,
+        }
+    }
+
+    fn usable(&self, prof: &Profile) -> (bool, Option<String>) {
+        let state = self.key_state(prof);
+        if !prof.protocol.implemented() {
+            return (false, Some(format!("{} 协议在手机端还没实现", prof.protocol.as_str())));
+        }
+        if !prof.enabled {
+            return (false, Some("这个供应商停用了".into()));
+        }
+        match state {
+            KeyState::Stored | KeyState::NotNeeded => (true, None),
+            KeyState::NeedsReentry => (false, Some("密钥需要重新输入".into())),
+            KeyState::Missing => (false, Some("还没有填 API Key".into())),
+        }
+    }
+
+    fn active_profile(&self) -> Profile {
+        self.client
+            .resolve_profile(&CallOpts::default())
+            .or_else(|_| self.client.resolve_profile(&CallOpts { provider: Some(DEFAULT_PROVIDER.into()), ..Default::default() }))
+            .expect("内置默认供应商一定在预设表里")
+    }
+
+    pub fn readiness(&self) -> LlmReadiness {
+        let prof = self.active_profile();
+        let (ready, reason) = self.usable(&prof);
+        let state = self.key_state(&prof);
+        LlmReadiness {
+            ready,
+            keyless: prof.keyless(),
+            key_source: match state {
+                KeyState::Stored | KeyState::NeedsReentry => "keystore",
+                KeyState::NotNeeded => "keyless",
+                KeyState::Missing => "none",
+            }
+            .into(),
+            provider: prof.id.clone(),
+            model: prof.model.clone(),
+            reasoning_effort: (!prof.reasoning_effort.is_empty()).then(|| prof.reasoning_effort.to_string()),
+            reason,
+        }
+    }
+
+    fn view(&self, prof: &Profile, active_id: &str) -> ProviderView {
+        let state = self.key_state(prof);
+        ProviderView {
+            id: prof.id.clone(),
+            name: prof.name.clone(),
+            protocol: prof.protocol.as_str().into(),
+            protocol_supported: prof.protocol.implemented(),
+            base_url: prof.base_url.clone(),
+            default_model: prof.model.clone(),
+            models: prof.models.clone(),
+            configured: self.usable(prof).0,
+            keyless: prof.keyless(),
+            key_state: state,
+            active: prof.id == active_id,
+            preset: resolve_provider_preset(&prof.id).is_some(),
+            custom: prof.custom,
+            created_at: prof.created_at,
+        }
+    }
+
+    /// 预设按预设表的顺序，自定义供应商按创建时间排在后面。
+    pub fn providers(&self) -> Vec<ProviderView> {
+        let active = self.active_profile().id;
+        let resolve = |id: &str| self.client.resolve_profile(&CallOpts { provider: Some(id.into()), ..Default::default() }).ok();
+        let mut out: Vec<ProviderView> = presets().iter().filter_map(|p| resolve(&p.id)).map(|p| self.view(&p, &active)).collect();
+        let mut custom: Vec<ProviderSpec> = lock(&self.settings).providers.values().filter(|s| resolve_provider_preset(&s.provider).is_none()).cloned().collect();
+        custom.sort_by(|a, b| (a.created_at, &a.provider).cmp(&(b.created_at, &b.provider)));
+        out.extend(custom.iter().filter_map(|s| resolve(&s.provider)).map(|p| self.view(&p, &active)));
+        out
+    }
+
+    pub fn save_provider(&self, input: ProviderInput) -> Result<ProviderView, SoulError> {
+        let key = Zeroizing::new(input.api_key.unwrap_or_default());
+        let clean = validate_custom_provider(&CustomProviderInput {
+            id: input.id,
+            name: input.name,
+            protocol: input.protocol,
+            base_url: input.base_url,
+            model: input.model,
+            models: input.models,
+        })?;
+        if clean.protocol != "openai" {
+            return Err(SoulError::invalid(
+                "PROTOCOL_NOT_IMPLEMENTED",
+                "protocol",
+                "anthropic / gemini 协议在手机端还没实现（排在 P6 之前补齐），自定义供应商目前只能用 openai 兼容协议",
+            ));
+        }
+        let key = validate_api_key(&key)?;
+        let mut s = lock(&self.settings);
+        let prev = s.providers.get(&clean.id).cloned();
+        if let Some(k) = &key {
+            self.vault.store(&clean.id, k)?;
+        }
+        let api_key_ref = match &key {
+            Some(_) => Some(format!("{KEY_REF_PREFIX}{}", clean.id)),
+            None => prev.as_ref().and_then(|p| p.api_key_ref.clone()),
+        };
+        let spec = ProviderSpec {
+            provider: clean.id.clone(),
+            provider_name: Some(clean.name),
+            protocol: Some(clean.protocol),
+            base_url: Some(clean.base_url),
+            model: clean.model,
+            models: clean.models,
+            api_key_ref,
+            enabled: true,
+            custom: true,
+            created_at: prev.map(|p| p.created_at).filter(|t| *t > 0).unwrap_or_else(now_ms),
+        };
+        s.providers.insert(clean.id.clone(), spec);
+        self.commit(&s)?;
+        drop(s);
+        let prof = self.client.resolve_profile(&CallOpts { provider: Some(clean.id), ..Default::default() })?;
+        Ok(self.view(&prof, &self.active_profile().id))
+    }
+
+    pub fn remove_provider(&self, provider: &str) -> Result<(), SoulError> {
+        let id = provider.trim();
+        if !soul_llm::custom::is_valid_provider_id(id) {
+            return Err(SoulError::invalid("INVALID_INPUT", "id", "id 格式不合法"));
+        }
+        if resolve_provider_preset(id).is_some() {
+            return Err(SoulError::invalid("INVALID_INPUT", "id", format!("不能删除内置供应商：{id}")));
+        }
+        let mut s = lock(&self.settings);
+        if s.providers.remove(id).is_none() {
+            return Err(SoulError::NotFound { what: format!("自定义供应商 {id}") });
+        }
+        // 连同它的密钥一起删
+        self.vault.remove(id)?;
+        if s.provider.as_deref() == Some(id) {
+            s.provider = None;
+            s.model = None;
+            s.reasoning_effort = None;
+        }
+        self.commit(&s)
+    }
+
+    pub fn set_api_key(&self, provider: &str, api_key: Zeroizing<String>) -> Result<(), SoulError> {
+        let id = self.known_id(provider)?;
+        let key = validate_api_key(&api_key)?.ok_or_else(|| SoulError::invalid("INVALID_INPUT", "apiKey", "API Key 不能为空"))?;
+        self.vault.store(&id, &key)?;
+        let mut s = lock(&self.settings);
+        let spec = s.providers.entry(id.clone()).or_insert_with(|| ProviderSpec::new(&id));
+        spec.api_key_ref = Some(format!("{KEY_REF_PREFIX}{id}"));
+        self.commit(&s)
+    }
+
+    pub fn clear_api_key(&self, provider: &str) -> Result<(), SoulError> {
+        let id = self.known_id(provider)?;
+        self.vault.remove(&id)?;
+        let mut s = lock(&self.settings);
+        if let Some(spec) = s.providers.get_mut(&id) {
+            spec.api_key_ref = None;
+            if spec.is_bare() {
+                s.providers.remove(&id);
+            }
+        }
+        self.commit(&s)
+    }
+
+    /// 选定默认供应商和模型。没配好（没 key 又不是免 key 的地址）就拒绝，不做「空切换」。
+    pub fn select_model(&self, sel: ModelSelection) -> Result<LlmReadiness, SoulError> {
+        let id = self.known_id(&sel.provider)?;
+        let model = validate_model_id(&sel.model)?.to_string();
+        let effort = match sel.reasoning_effort.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(e) => match normalize_reasoning_effort(e) {
+                "" => return Err(SoulError::invalid("INVALID_INPUT", "reasoningEffort", "思考强度只能是 off / low / medium / high / max")),
+                n => Some(n.to_string()),
+            },
+        };
+        let prof = self.client.resolve_profile(&CallOpts { provider: Some(id.clone()), model: Some(model.clone()), ..Default::default() })?;
+        if let (false, Some(why)) = self.usable(&prof) {
+            return Err(SoulError::NotConfigured { code: "PROVIDER_UNCONFIGURED".into(), detail: format!("{id} 还不能用：{why}") });
+        }
+        let mut s = lock(&self.settings);
+        s.provider = Some(id);
+        s.model = Some(model);
+        s.reasoning_effort = effort;
+        self.commit(&s)?;
+        drop(s);
+        Ok(self.readiness())
+    }
+
+    pub async fn probe(&self, input: ProbeInput, cancel: &CancellationToken) -> Result<ProbeResult, SoulError> {
+        let req = ProbeRequest {
+            protocol: input.protocol,
+            base_url: input.base_url,
+            api_key: input.api_key.map(Zeroizing::new),
+            provider: input.provider,
+        };
+        let mut saved = |pid: &str| -> Result<Option<SavedKey>, LlmError> {
+            let Ok(id) = self.known_id(pid) else { return Ok(None) };
+            let Ok(prof) = self.client.resolve_profile(&CallOpts { provider: Some(id.clone()), ..Default::default() }) else { return Ok(None) };
+            Ok(self.vault.reveal_slot(&id)?.map(|key| SavedKey { base_url: prof.base_url.clone(), key }))
+        };
+        let out = probe_models(&self.probe_http, &self.probe_resolver, &req, &mut saved, cancel).await?;
+        Ok(match out {
+            ProbeOutcome::Ok { models, endpoint } => ProbeResult { ok: true, models, endpoint, error: None, detail: None, hint: None },
+            ProbeOutcome::Failed { error, detail, endpoint, hint } => ProbeResult { ok: false, models: vec![], endpoint, error: Some(error), detail, hint },
+        })
+    }
+
+    /// 测试连接：发一条很短的消息（关掉思考，最多 64 个输出），不重试，好让人看到真实的第一次结果。
+    pub async fn test(&self, provider: &str, cancel: &CancellationToken) -> Result<ProviderCheck, SoulError> {
+        let id = self.known_id(provider)?;
+        let opts = CallOpts { provider: Some(id), reasoning_effort: Some("off".into()), max_tokens: Some(64), ..Default::default() };
+        let prof = self.client.resolve_profile(&opts)?;
+        let req = ChatRequest { messages: vec![json!({"role": "user", "content": "请只回复两个字：在的"})], ..Default::default() };
+        let t0 = Instant::now();
+        let mut reasoning_chars = 0u32;
+        let r = self
+            .client
+            .chat_retry(&req, &opts, &mut |d| {
+                if let Delta::Reasoning(s) = d {
+                    reasoning_chars += s.chars().count() as u32;
+                }
+            }, cancel, 1)
+            .await?;
+        Ok(ProviderCheck {
+            provider: prof.id,
+            model: prof.model,
+            latency_ms: t0.elapsed().as_millis() as u64,
+            reply_preview: r.text.chars().take(80).collect(),
+            reasoning_chars,
+            usage: usage_view(r.usage),
+        })
+    }
+
+    /// 体检要用的两样：每个密钥能不能解开、当前供应商能不能用。
+    pub fn doctor_inputs(&self) -> (SecretsHealth, LlmSummary) {
+        let secrets = self.vault.verify_all();
+        let r = self.readiness();
+        (secrets, LlmSummary { provider: r.provider, model: r.model, ready: r.ready, keyless: r.keyless, reason: r.reason })
+    }
+}

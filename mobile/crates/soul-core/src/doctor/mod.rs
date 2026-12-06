@@ -67,6 +67,26 @@ pub struct Report {
     pub checks: Vec<CheckItem>,
 }
 
+/// 密钥的状况（由引擎逐个解密核对后传进来；doctor 本身不碰 Keystore）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretsHealth {
+    /// 存了几个密钥。
+    pub slots: u32,
+    /// 解不开的槽位（只有名字，没有任何密钥内容）。
+    pub unreadable: Vec<String>,
+}
+
+/// 当前供应商能不能用（由引擎传进来）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmSummary {
+    pub provider: String,
+    pub model: String,
+    pub ready: bool,
+    pub keyless: bool,
+    /// 不能用的原因。
+    pub reason: Option<String>,
+}
+
 /// 体检时能看到的东西。
 pub struct Context<'a> {
     pub paths: &'a Paths,
@@ -76,11 +96,20 @@ pub struct Context<'a> {
     /// 能不能往数据根写探针。整体只读（别人拿着单写锁）时为 false：一个字节都不写，
     /// 「可写」和「原子写」两项报 pending（跳过不等于通过）。
     pub write_probes: bool,
+    pub secrets: Option<SecretsHealth>,
+    pub llm: Option<LlmSummary>,
 }
 
 impl<'a> Context<'a> {
     pub fn new(paths: &'a Paths, ledger: Option<&'a Ledger>) -> Self {
-        Self { paths, ledger, storage_thresholds: (50 * 1024 * 1024, 10 * 1024 * 1024), write_probes: true }
+        Self {
+            paths,
+            ledger,
+            storage_thresholds: (50 * 1024 * 1024, 10 * 1024 * 1024),
+            write_probes: true,
+            secrets: None,
+            llm: None,
+        }
     }
 
     /// 整体只读时用：不写探针。
@@ -125,8 +154,8 @@ pub const REGISTRY: &[CheckDef] = &[
     CheckDef { id: "mo", label: "《墨》账本", deep: false, phase: "P1", run: Some(check_mo) },
     CheckDef { id: "authority", label: "未登记的落盘", deep: false, phase: "P1", run: Some(check_authority) },
     CheckDef { id: "storage", label: "存储空间", deep: false, phase: "P1", run: Some(check_storage) },
-    todo("secrets", "密钥能否解开", false, "P2"),
-    todo("net", "LLM 连通（不计入总判定）", false, "P2"),
+    CheckDef { id: "secrets", label: "密钥能否解开", deep: false, phase: "P2", run: Some(check_secrets) },
+    CheckDef { id: "net", label: "LLM 连通（不计入总判定）", deep: false, phase: "P2", run: Some(check_net) },
     todo("sessions", "会话日志", false, "P3"),
     todo("tools", "工具与守卫", false, "P3"),
     todo("sandbox", "工具沙盒", false, "P3"),
@@ -146,10 +175,14 @@ pub const REGISTRY: &[CheckDef] = &[
     todo("migrate", "升级迁移", false, "P5"),
 ];
 
+/// 不计入总判定的检查项（DESIGN.md §2.7：`net` 不计入）。
+pub const NOT_IN_OVERALL: &[&str] = &["net"];
+
 pub fn run(ctx: &Context<'_>, mode: Mode) -> Report {
     let started = Instant::now();
     let mut checks = Vec::with_capacity(REGISTRY.len());
     let mut counts = Counts::default();
+    let mut worst = Status::Ok;
     for def in REGISTRY {
         let o = match def.run {
             None => out(Status::Pending, format!("尚未实现，计划在 {} 落地", def.phase), vec![]),
@@ -163,6 +196,13 @@ pub fn run(ctx: &Context<'_>, mode: Mode) -> Report {
             Status::Pending => counts.pending += 1,
             Status::Info => counts.info += 1,
         }
+        if !NOT_IN_OVERALL.contains(&def.id) {
+            worst = match (worst, o.status) {
+                (_, Status::Error) | (Status::Error, _) => Status::Error,
+                (_, Status::Warn) | (Status::Warn, _) => Status::Warn,
+                (w, _) => w,
+            };
+        }
         checks.push(CheckItem {
             id: def.id.into(),
             label: def.label.into(),
@@ -172,14 +212,7 @@ pub fn run(ctx: &Context<'_>, mode: Mode) -> Report {
             deep: def.deep,
         });
     }
-    let overall = if counts.error > 0 {
-        Status::Error
-    } else if counts.warn > 0 {
-        Status::Warn
-    } else {
-        Status::Ok
-    };
-    Report { at: now_local_iso(), mode, overall, counts, ms: started.elapsed().as_millis() as u64, checks }
+    Report { at: now_local_iso(), mode, overall: worst, counts, ms: started.elapsed().as_millis() as u64, checks }
 }
 
 // —— 各检查项 ——
@@ -295,6 +328,37 @@ fn check_storage(ctx: &Context<'_>, _: Mode) -> Outcome {
         Ok(Some(free)) => out(Status::Ok, format!("剩余 {} MB", free / 1_048_576), vec![]),
         Ok(None) => out(Status::Info, "当前平台不检查存储空间", vec![]),
         Err(e) => out(Status::Error, "读不到存储空间", vec![e.to_string()]),
+    }
+}
+
+fn check_secrets(ctx: &Context<'_>, _: Mode) -> Outcome {
+    let Some(h) = &ctx.secrets else {
+        return out(Status::Info, "这次体检没有带上密钥状态", vec![]);
+    };
+    if !h.unreadable.is_empty() {
+        return out(
+            Status::Error,
+            format!("{} 个密钥解不开：需要重新输入（换机、恢复出厂或 Keystore 被清空都会这样）", h.unreadable.len()),
+            h.unreadable.iter().map(|s| format!("槽位 {s}")).collect(),
+        );
+    }
+    if h.slots == 0 {
+        out(Status::Ok, "还没有保存任何密钥", vec![])
+    } else {
+        out(Status::Ok, format!("{} 个密钥都能解开", h.slots), vec![])
+    }
+}
+
+fn check_net(ctx: &Context<'_>, _: Mode) -> Outcome {
+    let Some(l) = &ctx.llm else {
+        return out(Status::Info, "这次体检没有带上供应商状态", vec![]);
+    };
+    if l.ready {
+        let how = if l.keyless { "本机或局域网服务，免 key" } else { "已存 key" };
+        out(Status::Info, format!("当前供应商 {}（模型 {}）已配好（{how}）；快检不联网，联网请用「测试连接」", l.provider, l.model), vec![])
+    } else {
+        let why = l.reason.clone().unwrap_or_else(|| "还没配好".into());
+        out(Status::Warn, format!("当前供应商 {} 还不能用：{why}", l.provider), vec![why])
     }
 }
 

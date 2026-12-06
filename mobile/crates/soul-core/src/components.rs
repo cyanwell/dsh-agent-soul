@@ -19,7 +19,7 @@ pub enum Phase {
 }
 
 /// 这个构建要交付的阶段：登记在这一阶段及之前的槽位必须都有实现（见测试和 sandbox 判据测试）。
-pub const BUILD_PHASE: Phase = Phase::P1;
+pub const BUILD_PHASE: Phase = Phase::P2;
 
 /// 槽位由哪一层报告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,12 @@ pub mod slot {
     pub const TLS: &str = "tls";
     pub const UI_DISPATCH: &str = "ui-dispatch";
     pub const ASYNC_RUNTIME: &str = "async-runtime";
+    pub const PROVIDER_STORE: &str = "provider-store";
+    pub const LLM_CLIENT: &str = "llm-client";
+    pub const SSE_PARSER: &str = "sse-parser";
+    pub const PROVIDER_PRESETS: &str = "provider-presets";
+    pub const MODEL_PROBE: &str = "model-probe";
+    pub const KEY_VAULT: &str = "key-vault";
     pub const RUNTIME_TAIL: &str = "runtime-tail";
     pub const ECHO_COMPACTOR: &str = "echo-compactor";
     pub const VITAL_BUDGET: &str = "vital-budget";
@@ -85,6 +91,12 @@ pub const SLOTS: &[SlotDef] = &[
     def(slot::BOOTSTRAP, Phase::P1, Owner::Core),
     def(slot::PLANNER, Phase::P1, Owner::Core),
     def(slot::DOCTOR, Phase::P1, Owner::Core),
+    def(slot::PROVIDER_STORE, Phase::P2, Owner::Core),
+    def(slot::LLM_CLIENT, Phase::P2, Owner::Ffi),
+    def(slot::SSE_PARSER, Phase::P2, Owner::Ffi),
+    def(slot::PROVIDER_PRESETS, Phase::P2, Owner::Ffi),
+    def(slot::MODEL_PROBE, Phase::P2, Owner::Ffi),
+    def(slot::KEY_VAULT, Phase::P2, Owner::Ffi),
     def(slot::RUNTIME_TAIL, Phase::P3, Owner::Core),
     def(slot::ECHO_COMPACTOR, Phase::P3, Owner::Core),
     def(slot::VITAL_BUDGET, Phase::P3, Owner::Core),
@@ -129,6 +141,7 @@ pub fn components() -> Vec<Component> {
         Component::new(slot::BOOTSTRAP, name(&crate::ops::ensure), "skeleton/1"),
         Component::new(slot::PLANNER, name(&crate::ops::plan::next_step), "plan.mjs/1"),
         Component::new(slot::DOCTOR, name(&crate::doctor::run), "1"),
+        Component::new(slot::PROVIDER_STORE, name(&crate::config::save_llm_settings), "providers.json/1"),
     ]
 }
 

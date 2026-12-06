@@ -13,6 +13,10 @@ import dev.agentsoul.mobile.core.InternalException
 import dev.agentsoul.mobile.core.LedgerDraft
 import dev.agentsoul.mobile.core.LedgerEntryView
 import dev.agentsoul.mobile.core.LedgerQuery
+import dev.agentsoul.mobile.core.LlmReadiness
+import dev.agentsoul.mobile.core.ModelSelection
+import dev.agentsoul.mobile.core.ProbeInput
+import dev.agentsoul.mobile.core.ProviderView
 import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.core.TurnHandle
@@ -25,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.security.KeyStore
 
 /** 账本卡片的状态。 */
 data class LedgerUi(
@@ -32,6 +37,15 @@ data class LedgerUi(
     val bootstrap: BootstrapReport? = null,
     /** 最近几行，新的在前。 */
     val recent: List<LedgerEntryView> = emptyList(),
+)
+
+/** 供应商卡片的状态（绝不含密钥原文）。 */
+data class ProviderUi(
+    val readiness: LlmReadiness? = null,
+    val providers: List<ProviderView> = emptyList(),
+    /** 最近一次探测到的模型。 */
+    val probed: List<String> = emptyList(),
+    val probedFor: String? = null,
 )
 
 /** 探针页的状态：P0 逐项验证 Rust → UniFFI → Kotlin/Compose 这条链，P1 加上账本和快检（DESIGN.md v0.2 §8）。 */
@@ -50,6 +64,9 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _ledger = MutableStateFlow(LedgerUi())
     val ledger: StateFlow<LedgerUi> = _ledger.asStateFlow()
+
+    private val _providers = MutableStateFlow(ProviderUi())
+    val providers: StateFlow<ProviderUi> = _providers.asStateFlow()
 
     val readOnly = holder.events.readOnly
 
@@ -70,6 +87,7 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
                     _ledger.update { it.copy(bootstrap = b) }
                     add("首装：新建 ${b.created.size} 项，已有 ${b.skipped.size} 项" + (b.seedError?.let { "，种子没写成：$it" } ?: ""))
                     refreshLedger(engine)
+                    refreshProviders(engine)
                 }
                 .onFailure { add("打开引擎失败 → ${it.describe()}") }
         }
@@ -157,6 +175,59 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         "写成 $n 条，用时 ${SystemClock.elapsedRealtime() - t0} 毫秒"
     }
 
+    // —— P2：供应商与密钥 ——
+
+    /** 存 key：明文只经过这一次调用，进 Keystore 加密后就丢掉（界面上的输入框随即清空）。 */
+    fun saveKey(provider: String, key: String) = run("保存 key") { engine ->
+        engine.setApiKey(provider.trim(), key)
+        refreshProviders(engine)
+        "已加密存入 Keystore（${provider.trim()}），明文不落盘"
+    }
+
+    fun clearKey(provider: String) = run("清除 key") { engine ->
+        engine.clearApiKey(provider.trim())
+        refreshProviders(engine)
+        "已删除 ${provider.trim()} 的 key"
+    }
+
+    fun testProvider(provider: String) = run("测试连接") { engine ->
+        val c = engine.testProvider(provider.trim())
+        "${c.provider} / ${c.model}：「${c.replyPreview}」（${c.latencyMs} 毫秒，输出 ${c.usage.completionTokens}）"
+    }
+
+    fun probeModels(provider: String) = run("探测模型") { engine ->
+        val id = provider.trim()
+        val p = engine.providers().firstOrNull { it.id == id } ?: return@run "没有这个供应商：$id"
+        val r = engine.probeModels(ProbeInput(protocol = p.protocol, baseUrl = p.baseUrl, apiKey = null, provider = id))
+        if (r.ok) {
+            _providers.update { it.copy(probed = r.models, probedFor = id) }
+            "${r.endpoint}：${r.models.size} 个模型"
+        } else {
+            "${r.error}" + (r.hint?.let { "（$it）" } ?: "")
+        }
+    }
+
+    fun selectModel(provider: String, model: String) = run("选用模型") { engine ->
+        val r = engine.selectModel(ModelSelection(provider = provider.trim(), model = model, reasoningEffort = null))
+        refreshProviders(engine)
+        "当前：${r.provider} / ${r.model}" + if (r.ready) "，可以用" else "，还不能用：${r.reason}"
+    }
+
+    /** 调试用：删掉 Keystore 里的密钥（模拟换机、恢复出厂），再跑一次快检让引擎发现，界面应显示「需要重新输入」。 */
+    fun debugInvalidateKey() = run("调试：让密钥失效") { engine ->
+        KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(APP_KEY_ALIAS)
+        engine.runDoctor(DoctorMode.FAST)
+        refreshProviders(engine)
+        val r = engine.status().llm
+        "Keystore 里的密钥已删除；当前供应商：" + (r.reason ?: "可以用")
+    }
+
+    private fun refreshProviders(engine: SoulEngine) {
+        val list = engine.providers()
+        val readiness = engine.status().llm
+        _providers.update { it.copy(readiness = readiness, providers = list) }
+    }
+
     private fun refreshLedger(engine: SoulEngine) {
         val status = engine.status()
         val after = if (status.ledgerRows > RECENT) status.ledgerRows - RECENT else 0uL
@@ -188,5 +259,7 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         /** 探针页写账本用的写入者身份（P3 起改为按会话解析）。 */
         const val PROBE_ACTOR = "00000000-0000-4000-8000-0000000000a1"
         const val RECENT = 5uL
+        /** 引擎用的 Keystore 别名（与 Rust 侧 CIPHER_ALIAS 一致）。 */
+        const val APP_KEY_ALIAS = "agentsoul.secret.v1"
     }
 }

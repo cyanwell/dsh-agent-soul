@@ -30,11 +30,13 @@ globset = "0.4"
 walkdir = "2"
 similar = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-base64 = "0.22"
+base64 = "0.23"
 libc = "0.2"
 url = "2"
 zeroize = "1"
 tokio = { version = "1", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+tower-service = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1"
 http = "1"

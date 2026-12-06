@@ -11,6 +11,11 @@ pub fn ffi_components() -> Vec<Component> {
         Component::new(slot::TLS, name(&soul_llm::tls_selftest), soul_llm::TLS_STACK),
         Component::new(slot::UI_DISPATCH, name(&Dispatcher::start), "fifo/1"),
         Component::new(slot::ASYNC_RUNTIME, name(&tokio::runtime::Builder::new_multi_thread), "tokio-1"),
+        Component::new(slot::LLM_CLIENT, name(&soul_llm::LlmClient::chat), "openai-compatible/1"),
+        Component::new(slot::SSE_PARSER, name(&soul_llm::sse::SseDecoder::push), "1"),
+        Component::new(slot::PROVIDER_PRESETS, name(&soul_llm::presets::resolve_provider_preset), "providers.mjs@2.1.0"),
+        Component::new(slot::MODEL_PROBE, name(&soul_llm::probe::probe_models), "1"),
+        Component::new(slot::KEY_VAULT, name(&crate::providers::Vault::reveal_slot), "keystore/1"),
     ]
 }
 

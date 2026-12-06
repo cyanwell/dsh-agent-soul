@@ -9,6 +9,17 @@ struct Fixture {
     _dir: tempfile::TempDir,
     paths: Paths,
     ledger: Ledger,
+    secrets: SecretsHealth,
+    llm: LlmSummary,
+}
+
+impl Fixture {
+    fn ctx(&self) -> Context<'_> {
+        let mut ctx = Context::new(&self.paths, Some(&self.ledger));
+        ctx.secrets = Some(self.secrets.clone());
+        ctx.llm = Some(self.llm.clone());
+        ctx
+    }
 }
 
 fn good() -> Fixture {
@@ -17,11 +28,13 @@ fn good() -> Fixture {
     let mut ledger = Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let seed = SeedInfo { device_model: "fixture".into(), platform: "android/x86_64".into(), android_api: 35, app_version: "0.1.0".into() };
     ops::ensure(&paths, &mut ledger, &seed, "0.1.0", "t").unwrap();
-    Fixture { _dir: dir, paths, ledger }
+    let secrets = SecretsHealth { slots: 1, unreadable: vec![] };
+    let llm = LlmSummary { provider: "deepseek-official".into(), model: "deepseek-flash".into(), ready: true, keyless: false, reason: None };
+    Fixture { _dir: dir, paths, ledger, secrets, llm }
 }
 
 fn status_of(f: &Fixture, id: &str, mode: Mode, thresholds: Option<(u64, u64)>) -> CheckItem {
-    let mut ctx = Context::new(&f.paths, Some(&f.ledger));
+    let mut ctx = f.ctx();
     if let Some(t) = thresholds {
         ctx.storage_thresholds = t;
     }
@@ -44,11 +57,16 @@ fn break_for(id: &str, f: &mut Fixture) {
         "mo" => f.ledger.set_read_only("测试：账本被篡改"),
         "authority" => fs::write(root.join("hub/stray.txt"), b"x").unwrap(),
         "storage" => {} // 用阈值制造：见下面的测试
+        "secrets" => f.secrets.unreadable = vec!["deepseek-official".into()],
+        "net" => {
+            f.llm.ready = false;
+            f.llm.reason = Some("还没有填 API Key".into());
+        }
         other => panic!("检查项 {other} 没有坏样本"),
     }
 }
 
-const WITH_FIXTURES: &[&str] = &["paths", "atomic", "install", "assets", "mo", "authority", "storage"];
+const WITH_FIXTURES: &[&str] = &["paths", "atomic", "install", "assets", "mo", "authority", "storage", "secrets", "net"];
 
 #[test]
 fn every_check_has_good_and_bad_fixture() {
@@ -62,7 +80,7 @@ fn every_check_has_good_and_bad_fixture() {
 #[test]
 fn good_fixture_is_ok() {
     let f = good();
-    let report = run(&Context::new(&f.paths, Some(&f.ledger)), Mode::Deep);
+    let report = run(&f.ctx(), Mode::Deep);
     for c in report.checks.iter().filter(|c| WITH_FIXTURES.contains(&c.id.as_str())) {
         assert!(matches!(c.status, Status::Ok | Status::Info), "好样本上 {} 判成了 {:?}：{} {:?}", c.id, c.status, c.detail, c.evidence);
     }
@@ -76,9 +94,28 @@ fn bad_fixtures_are_caught_with_evidence() {
         break_for(id, &mut f);
         let item = status_of(&f, id, Mode::Fast, None);
         assert_bad(&item);
-        if matches!(*id, "paths" | "assets" | "authority" | "atomic" | "install" | "mo") {
+        if matches!(*id, "paths" | "assets" | "authority" | "atomic" | "install" | "mo" | "secrets" | "net") {
             assert!(!item.evidence.is_empty(), "{id} 的坏样本要带证据（负结论也要写下来）");
         }
+    }
+}
+
+/// `net` 不计入总判定；`secrets` 计入。证据里只有槽位名，不会有密钥内容。
+#[test]
+fn net_not_in_overall_secrets_is() {
+    let mut f = good();
+    break_for("net", &mut f);
+    let r = run(&f.ctx(), Mode::Fast);
+    assert_eq!(r.checks.iter().find(|c| c.id == "net").unwrap().status, Status::Warn);
+    assert_eq!(r.overall, Status::Ok, "net 不计入总判定");
+    break_for("secrets", &mut f);
+    let r = run(&f.ctx(), Mode::Fast);
+    assert_eq!(r.overall, Status::Error);
+    assert_eq!(r.checks.iter().find(|c| c.id == "secrets").unwrap().evidence, ["槽位 deepseek-official"]);
+    // 没带状态（soul-core 单独跑体检时）：如实报 info，不冒充 ok
+    let bare = run(&Context::new(&f.paths, Some(&f.ledger)), Mode::Fast);
+    for id in ["secrets", "net"] {
+        assert_eq!(bare.checks.iter().find(|c| c.id == id).unwrap().status, Status::Info, "{id}");
     }
 }
 
