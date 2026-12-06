@@ -7,6 +7,12 @@ pub fn now_local_iso() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Millis, false)
 }
 
+/// 账本 `t` 的格式，与仓库 `organs/ledger.mjs` 的 `localIso` 一致：精确到秒、带偏移，
+/// 例如 `2026-12-06T21:30:05+08:00`。
+pub fn local_iso_seconds() -> String {
+    Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

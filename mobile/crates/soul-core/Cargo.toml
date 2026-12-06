@@ -9,11 +9,17 @@ publish = false
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }   # 账本行用 RawValue 保住原始字节，CRC 按原字节算
 thiserror.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+regex.workspace = true
+sha2.workspace = true
+crc32fast.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true           # statvfs（存储空间检查）
 
 [dev-dependencies]
 tempfile.workspace = true

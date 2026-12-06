@@ -4,6 +4,7 @@
 //!   cargo xtask android [--profile P]      gate → cargo ndk 编两个 ABI → 生成 Kotlin 绑定 → 16KB 检查
 //!   cargo xtask bindings                   只重新生成 Kotlin 绑定
 //!   cargo xtask check-16k [--apk]          检查 .so 的 LOAD 段对齐 ≥ 0x4000（--apk 查打包后的全部 .so）
+//!   cargo xtask sandbox                    主机上的 SANDBOX 判据测试全套（§7.2），并逐条核对设计点名的必过测试
 //!
 //! 不修改系统环境变量：NDK 路径只传给子进程。SDK 位置按顺序取
 //! android/local.properties 的 sdk.dir → ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
@@ -39,8 +40,9 @@ fn main() -> ExitCode {
         Some("android") => android(&args[1..]),
         Some("bindings") => bindings(),
         Some("check-16k") => check_16k(args.iter().any(|a| a == "--apk")),
+        Some("sandbox") => sandbox(),
         _ => {
-            eprintln!("用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk]>");
+            eprintln!("用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox>");
             return ExitCode::from(2);
         }
     };
@@ -372,6 +374,138 @@ fn bindings() -> R {
         println!("已生成绑定：{}", f.strip_prefix(mobile_root()).unwrap_or(f).display());
     }
     Ok(())
+}
+
+// —— sandbox ——
+
+/// 设计点名的一条测试：设计里的名字、实际的测试路径（libtest 打印的那个）、哪一阶段起必须通过。
+struct Named {
+    group: &'static str,
+    design: &'static str,
+    krate: &'static str,
+    path: &'static str,
+    due: u8,
+}
+
+const fn n(group: &'static str, design: &'static str, krate: &'static str, path: &'static str, due: u8) -> Named {
+    Named { group, design, krate, path, due }
+}
+
+const CORE: &str = "soul-core";
+const FFI: &str = "soul-ffi";
+const LATER: &str = "";
+
+/// §7.2 的五条判据，加上 §8 各阶段点名的必过测试。`path` 为空表示还没写（到期前显示为推迟）。
+const NAMED: &[Named] = &[
+    n("判据① 装了不等于生效，要验身份", "sandbox::fresh_root_reports_effective_components", FFI, "fresh_root_reports_effective_components", 1),
+    n("判据② 判据本身要先被验证", "doctor::every_check_has_good_and_bad_fixture", CORE, "doctor::tests::every_check_has_good_and_bad_fixture", 1),
+    n("判据③ 工具不许编造", "plan::steps_derived_from_manifest", CORE, "ops::plan::tests::steps_derived_from_manifest", 1),
+    n("判据③ 工具不许编造", "源码检查：不许硬编码零件名", CORE, "component_names_are_never_hand_written", 1),
+    n("判据③ 工具不许编造", "源码检查器自身的坏样本", CORE, "checker_catches_known_bad_code", 1),
+    n("判据③ 工具不许编造", "capabilities::why_from_probe", CORE, LATER, 4),
+    n("判据④ 真正整体跑一次", "sandbox::boot_full_engine_and_doctor_deep_clean（主机，不含回合）", FFI, "boot_full_engine_and_doctor_deep_clean", 1),
+    n("判据④ 真正整体跑一次", "模拟 LLM 跑一个不联网的回合", FFI, LATER, 3),
+    n("判据⑤ 负结论也要写下来", "doctor::failures_carry_evidence（evidence + diagnose）", CORE, LATER, 4),
+    n("P1 必过", "atomic::kill_at_every_step_never_partial", CORE, "fsx::atomic::tests::kill_at_every_step_never_partial", 1),
+    n("P1 必过", "applog::torn_tail_is_truncated_and_logged", CORE, "fsx::applog::tests::torn_tail_is_truncated_and_logged", 1),
+    n("P1 必过", "ledger::gate_order_and_codes_match_repo", CORE, "ledger::tests::gate_order_and_codes_match_repo", 1),
+    n("P1 必过", "ledger::hash_chain_detects_tamper", CORE, "ledger::tests::hash_chain_detects_tamper", 1),
+    n("P1 必过", "ledger::segment_rollover_survives_kill", CORE, "ledger::tests::segment_rollover_survives_kill", 1),
+    n("P1 必过", "ledger::legacy_fields_text_gaiyao_summary_read", CORE, "ledger::tests::legacy_fields_text_gaiyao_summary_read", 1),
+    n("P1 必过", "ledger::ref_formats_match_v4", CORE, "ledger::tests::ref_formats_match_v4", 1),
+    n("P1 必过", "ledger::promise_requires_human_signature", CORE, "ledger::tests::promise_requires_human_signature", 1),
+    n("P1 必过", "ledger::redacted_before_persist_and_hashed_after", CORE, "ledger::tests::redacted_before_persist_and_hashed_after", 1),
+    n("P1 必过", "ledger::seed_container_fact_idempotent", CORE, "ledger::tests::seed_container_fact_idempotent", 1),
+    n("P1 必过", "ledger::import_batch_rules", CORE, "ledger::tests::import_batch_rules", 1),
+    n("P1 必过", "ptr::roundtrip_and_reject_leading_zero", CORE, "ptr::tests::roundtrip_and_reject_leading_zero", 1),
+    n("P1 必过", "ptr::ledger_ref_rejects_range_and_idx", CORE, "ptr::tests::ledger_ref_rejects_range_and_idx", 1),
+    n("P1 必过", "bootstrap::idempotent_never_overwrites", CORE, "ops::bootstrap::tests::idempotent_never_overwrites", 1),
+    n("P1 必过", "bootstrap::killed_midway_recovers", CORE, "ops::bootstrap::tests::killed_midway_recovers", 1),
+    n("P1 必过", "layers::every_layer_declares_four_criteria", CORE, "layers::tests::every_layer_declares_four_criteria", 1),
+    n("P1 必过", "authority::no_two_layers_share_authority", CORE, "authority::tests::no_two_layers_share_authority", 1),
+    n("P1 必过", "authority::derived_rebuild_is_deterministic", CORE, "authority::tests::derived_rebuild_is_deterministic", 1),
+    n("P1 必过", "manifest::v3_manifest_parses_and_required_slots_implemented", CORE, "manifest::tests::v3_manifest_parses_and_required_slots_implemented", 1),
+    n("P1 必过", "session::actor_uuid_in_header（会话存储在 P3）", CORE, LATER, 3),
+];
+
+/// soul-core 的 `BUILD_PHASE`（这个构建要交付的阶段），从源码里读，不在这里另写一份。
+fn build_phase() -> R<u8> {
+    let path = mobile_root().join("crates").join("soul-core").join("src").join("components.rs");
+    let text = fs::read_to_string(&path).map_err(|e| format!("读不到 {}：{e}", path.display()))?;
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("pub const BUILD_PHASE: Phase = Phase::P"))
+        .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+        .ok_or_else(|| "components.rs 里找不到 BUILD_PHASE".to_string())
+}
+
+fn sandbox() -> R {
+    let phase = build_phase()?;
+    let runs: [(&str, &[&str]); 2] = [
+        (CORE, &["test", "-p", "soul-core", "--features", "failpoints sandbox-tests"]),
+        (FFI, &["test", "-p", "soul-ffi", "--features", "sandbox-tests"]),
+    ];
+    // (crate, 测试路径) → 结果
+    let mut results: Vec<(&str, String, String)> = Vec::new();
+    let mut failed_runs = Vec::new();
+    for (krate, args) in runs {
+        println!("== cargo {}", args.join(" "));
+        let out = cargo().args(args).output().map_err(|e| format!("启动 cargo test 失败：{e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("test ")
+                && let Some((path, outcome)) = rest.split_once(" ... ")
+            {
+                results.push((krate, path.to_string(), outcome.trim().to_string()));
+            }
+            if line.starts_with("test result:") || line.contains("panicked at") {
+                println!("   {line}");
+            }
+        }
+        if !out.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            failed_runs.push(krate);
+        }
+    }
+
+    println!("\n设计点名的测试（当前构建：P{phase}）");
+    let mut problems = Vec::new();
+    let mut group = "";
+    for t in NAMED {
+        if t.group != group {
+            group = t.group;
+            println!("  {group}");
+        }
+        let found = results.iter().find(|(k, p, _)| *k == t.krate && p == t.path).map(|(_, _, o)| o.as_str());
+        let status = match (t.path.is_empty(), found) {
+            (true, _) if t.due > phase => format!("推迟到 P{}", t.due),
+            (true, _) => {
+                problems.push(format!("{} 到期（P{}）但还没写", t.design, t.due));
+                "缺失".to_string()
+            }
+            (false, Some("ok")) => "通过".to_string(),
+            (false, Some(other)) => {
+                problems.push(format!("{}：{other}", t.design));
+                other.to_string()
+            }
+            (false, None) => {
+                problems.push(format!("{} 没有跑到（{} 里找不到 {}）", t.design, t.krate, t.path));
+                "没跑到".to_string()
+            }
+        };
+        println!("    {status:<10} {}", t.design);
+    }
+    let total = results.len();
+    let passed = results.iter().filter(|(_, _, o)| o == "ok").count();
+    println!("\n两套测试共 {total} 条，通过 {passed} 条");
+    for k in failed_runs {
+        problems.push(format!("{k} 的 cargo test 没有全部通过"));
+    }
+    if problems.is_empty() {
+        println!("sandbox 通过");
+        Ok(())
+    } else {
+        Err(format!("sandbox 未通过：\n  {}", problems.join("\n  ")))
+    }
 }
 
 // —— check-16k ——
