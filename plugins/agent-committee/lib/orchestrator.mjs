@@ -55,6 +55,16 @@ import {
   buildAuditPacket,
   buildAcceptancePacket,
 } from './packets.mjs';
+import {
+  loadExpertRegistry,
+  resolveSkills,
+  discoverLocalSkills,
+  normalizeSkillInlineMode,
+  normalizeFindings,
+  summarizeFindings,
+  normalizeReportArtifacts,
+  projectExpertPublic,
+} from './experts.mjs';
 
 const DEFAULT_COALESCE_MS = 3000;
 const MAX_COMMITTEES_RETAINED = 100;
@@ -86,7 +96,12 @@ export class CommitteeOrchestrator {
     userLabel = '用户',
     defaultEngineerSpec = null,
     defaultAuditorSpec = null,
+    skillRoots = [],
+    configExperts = null,
+    skillInlineMode = 'summary',
+    includeDefaultSkillRoots = true,
   }) {
+    this.dataDir = dataDir;
     this.store = createStore(dataDir);
     this.getSwarm = getSwarm;
     this.emitEvent = emitEvent;
@@ -101,6 +116,10 @@ export class CommitteeOrchestrator {
     this.defaultAuditorSpec = (defaultAuditorSpec && typeof defaultAuditorSpec === 'object')
       ? { ...defaultAuditorSpec }
       : { host: 'dsh', preset: 'standard' };
+    this.skillRoots = Array.isArray(skillRoots) ? skillRoots.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    this.configExperts = configExperts || null;
+    this.skillInlineMode = normalizeSkillInlineMode(skillInlineMode, 'summary');
+    this.includeDefaultSkillRoots = includeDefaultSkillRoots !== false;
 
     this.state = {
       version: 4,
@@ -300,6 +319,25 @@ export class CommitteeOrchestrator {
             confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
             blockers: { type: 'array', items: { type: 'string' } },
             replan: { type: 'boolean' },
+            findings: {
+              type: 'array',
+              description: '可选结构化专家发现列表（critical/high 会自动登记进讨论 Claim 注册表）',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
+                  category: { type: 'string' },
+                  title: { type: 'string' },
+                  location: { type: 'string' },
+                  detail: { type: 'string' },
+                  evidence: { type: 'string' },
+                  suggestion: { type: 'string' },
+                },
+              },
+            },
+            reportBody: { type: 'string', description: '可选完整专家评审报告 Markdown（最高 24000 字，自动落盘并在封轮后呈报书记与用户）' },
+            artifacts: { type: 'array', items: { type: 'string' }, description: '可选评审产物/分析文件路径列表' },
             rationale: { type: 'string', description: '可选 <=3000 字个人推演留档（防跨轮失忆，仅本人可见）' },
             changeReason: { type: 'string', description: '终投改判时必填的改判依据' },
             targetRefs: { type: 'array', items: { type: 'string' }, description: '终投改判时引用的 claimId 或 #seq' },
@@ -479,7 +517,47 @@ export class CommitteeOrchestrator {
   }
 
   // ══════════════════════════════════════════════════════════════
-  // 1. 召集委员会（支持 blind_only / blind_then_debate / debate_then_vote）
+  // 0. AI 专家档案与技能解析辅助
+  // ══════════════════════════════════════════════════════════════
+  _loadExperts() {
+    return loadExpertRegistry({ dataDir: this.dataDir, configExperts: this.configExperts });
+  }
+
+  _resolveSkillSet(refs, { cwd = null, inlineMode = null } = {}) {
+    return resolveSkills({
+      refs: normalizeSkills(refs),
+      cwd: cwd || this.defaultCwd || null,
+      skillRoots: this.skillRoots,
+      includeDefaultRoots: this.includeDefaultSkillRoots,
+      inlineMode: normalizeSkillInlineMode(inlineMode || this.skillInlineMode, 'summary'),
+    });
+  }
+
+  listExperts({ cwd = null, includeSkills = true, includePaths = false } = {}) {
+    const registry = this._loadExperts();
+    const experts = [...registry.values()].map((e) => (includePaths ? e : projectExpertPublic(e)));
+    const result = {
+      ok: true,
+      totalExperts: experts.length,
+      experts,
+    };
+    if (includeSkills) {
+      const discovered = discoverLocalSkills({
+        cwd: cwd || this.defaultCwd || null,
+        skillRoots: this.skillRoots,
+        includeDefaultRoots: this.includeDefaultSkillRoots,
+      });
+      result.totalSkills = discovered.skills.length;
+      result.skills = discovered.skills.map((sk) => (includePaths
+        ? sk
+        : { skillId: sk.skillId, name: sk.name, description: sk.description, chars: sk.chars }));
+      if (includePaths) result.skillRoots = discovered.roots;
+    }
+    return result;
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  // 1. 召集委员会（支持 blind_only / blind_then_debate / debate_then_vote + AI 专家）
   // ══════════════════════════════════════════════════════════════
   async convene(args = {}) {
     await this.init();
@@ -490,12 +568,56 @@ export class CommitteeOrchestrator {
     if (!topic || !question) {
       return { ok: false, code: 'BAD_ARGS', message: 'committee_convene 需要 topic 与 question' };
     }
-    const resolved = resolveMembers(args.members);
+    const expertRegistry = this._loadExperts();
+    const resolved = resolveMembers(args.members, { expertRegistry });
     if (!resolved.ok) return resolved;
+
+    const cwd = args.cwd ? String(args.cwd).trim() : this.defaultCwd;
+    const globalSkills = normalizeSkills(args.skills);
+    const skillMode = normalizeSkillInlineMode(args.skillMode || args.skill_mode || this.skillInlineMode, 'summary');
+    const strictSkills = Boolean(args.strictSkills ?? args.strict_skills);
+    const skillWarnings = [];
+    const strictMissing = [];
+    const strictRejected = [];
+
+    for (const m of resolved.members) {
+      const combinedRefs = normalizeSkills([...(m.skills || []), ...globalSkills]);
+      if (!combinedRefs.length) {
+        m.resolvedSkills = [];
+        continue;
+      }
+      const res = this._resolveSkillSet(combinedRefs, { cwd, inlineMode: m.skillMode || skillMode });
+      m.resolvedSkills = res.resolved.map((sk) => ({
+        ref: sk.ref,
+        name: sk.name,
+        description: sk.description,
+        sha256: sk.sha256,
+        totalChars: sk.totalChars,
+        inlinedChars: sk.inlinedChars,
+        truncated: sk.truncated,
+      }));
+      for (const miss of res.missing) {
+        strictMissing.push({ memberId: m.id, ...miss });
+        skillWarnings.push(`委员 ${m.id} 的技能未找到 (${miss.reason}): ${miss.ref}`);
+      }
+      for (const rej of res.rejected) {
+        strictRejected.push({ memberId: m.id, ...rej });
+        skillWarnings.push(`委员 ${m.id} 的技能被安全策略拒绝 (${rej.reason}): ${rej.ref}`);
+      }
+    }
+
+    if (strictSkills && (strictMissing.length > 0 || strictRejected.length > 0)) {
+      return {
+        ok: false,
+        code: 'SKILL_NOT_FOUND',
+        message: `strictSkills 校验未通过：${skillWarnings.join('；')}`,
+        missing: strictMissing,
+        rejected: strictRejected,
+      };
+    }
 
     const committeeId = makeId('cm');
     const chair = normalizeChairSpec(args.chair);
-    const cwd = args.cwd ? String(args.cwd).trim() : this.defaultCwd;
     const maxConcurrent = Number(args.maxConcurrentAgents) || 6;
     const deliberationMode = normalizeDeliberationMode(args.deliberationMode || args.deliberation_mode);
     const maxDiscussionRounds = resolveDefaultMaxDiscussionRounds({
@@ -539,7 +661,9 @@ export class CommitteeOrchestrator {
       replanIf: Array.isArray(args.replan_if || args.replanIf)
         ? (args.replan_if || args.replanIf).slice(0, 10).map((x) => String(x).trim()).filter(Boolean)
         : [],
-      skills: normalizeSkills(args.skills),
+      skills: globalSkills,
+      skillMode,
+      skillWarnings,
       verifyCommands: Array.isArray(args.verifyCommands || args.verify_commands)
         ? (args.verifyCommands || args.verify_commands).slice(0, 8).map((x) => String(x).trim()).filter(Boolean)
         : [],
@@ -642,6 +766,15 @@ export class CommitteeOrchestrator {
       round: deliberationMode === 'debate_then_vote' ? 1 : committee.deliberation.round,
       chair,
       dispatched: dispatchResults,
+      ...(skillWarnings.length ? { skillWarnings } : {}),
+      expertsAttached: committee.members
+        .filter((m) => m.expertId || (Array.isArray(m.resolvedSkills) && m.resolvedSkills.length))
+        .map((m) => ({
+          memberId: m.id,
+          expertId: m.expertId || null,
+          expertName: m.expertName || null,
+          resolvedSkills: (m.resolvedSkills || []).map((s) => s.name),
+        })),
       note: deliberationMode === 'debate_then_vote'
         ? 'debate_then_vote 首轮盲立论已发出，请使用 committee_status 查进度'
         : '异步盲审已发出（Commit-Reveal 密封保护），请使用 committee_status 查进度与计票结果',
@@ -650,7 +783,10 @@ export class CommitteeOrchestrator {
 
   async _readMemberRationale(committee, memberId, round = 1) {
     const content = await this.store.readRunArtifact(committee.committeeId, `anchors/${memberId}-r${round}.md`);
-    return content ? content.slice(0, 3000) : '';
+    if (content) return content.slice(0, 3000);
+    // 若委员未单独填写 rationale 但提交了 reportBody，则自动摘取前 3000 字作为本人防失忆锚定留档
+    const reportFallback = await this.store.readRunArtifact(committee.committeeId, `reports/${memberId}-r${round}.md`);
+    return reportFallback ? reportFallback.slice(0, 3000) : '';
   }
 
   async _dispatchReviewRound(committee, mode, round, {
@@ -694,6 +830,11 @@ export class CommitteeOrchestrator {
         });
       }
 
+      const resolvedSkillPack = this._resolveSkillSet(
+        [...(m.skills || []), ...(committee.skills || [])],
+        { cwd: committee.cwd, inlineMode: m.skillMode || committee.skillMode },
+      );
+
       const packet = isAccept
         ? buildAcceptancePacket({
           committee,
@@ -704,6 +845,7 @@ export class CommitteeOrchestrator {
           actorToken,
           auditSummary: auditSummary || committee.audit || null,
           skills: committee.skills,
+          resolvedSkills: resolvedSkillPack.resolved,
           cwd: committee.cwd,
         })
         : buildDecisionPacket({
@@ -720,6 +862,7 @@ export class CommitteeOrchestrator {
           actorToken,
           digestText,
           skills: committee.skills,
+          resolvedSkills: resolvedSkillPack.resolved,
           cwd: committee.cwd,
         });
 
@@ -767,7 +910,13 @@ export class CommitteeOrchestrator {
         tools: toolFactory ? toolFactory() : null,
         toolFactory,
         queueIfFull: true,
-        meta: { committeeId: committee.committeeId, memberId: m.id, phase: phaseForToken, round },
+        meta: {
+          committeeId: committee.committeeId,
+          memberId: m.id,
+          phase: phaseForToken,
+          round,
+          ...(m.expertId ? { expertId: m.expertId, expertName: m.expertName || m.role } : {}),
+        },
       });
 
       if (addRes.ok) rt.reviewSwarmName = rosterName;
@@ -813,6 +962,11 @@ export class CommitteeOrchestrator {
         recipientRationale: selfRationale,
       });
 
+      const resolvedSkillPack = this._resolveSkillSet(
+        [...(m.skills || []), ...(committee.skills || [])],
+        { cwd: committee.cwd, inlineMode: m.skillMode || committee.skillMode },
+      );
+
       const packet = buildDiscussionPacket({
         committeeId: committee.committeeId,
         swarmId: committee.swarmId,
@@ -827,6 +981,7 @@ export class CommitteeOrchestrator {
         question: committee.question,
         cwd: committee.cwd,
         skills: committee.skills,
+        resolvedSkills: resolvedSkillPack.resolved,
       });
 
       const rt = committee.memberRuntime[m.id] || { reviewSwarmName: null, execSwarmName: null };
@@ -870,7 +1025,13 @@ export class CommitteeOrchestrator {
         tools: toolFactory ? toolFactory() : null,
         toolFactory,
         queueIfFull: true,
-        meta: { committeeId: committee.committeeId, memberId: m.id, phase: 'DISCUSSING', round: discussionRound },
+        meta: {
+          committeeId: committee.committeeId,
+          memberId: m.id,
+          phase: 'DISCUSSING',
+          round: discussionRound,
+          ...(m.expertId ? { expertId: m.expertId, expertName: m.expertName || m.role } : {}),
+        },
       });
 
       if (addRes.ok) rt.reviewSwarmName = rosterName;
@@ -948,7 +1109,7 @@ export class CommitteeOrchestrator {
     let rationalePath = null;
     if (rationale) {
       try {
-        const tag = isFinal ? 'final' : `r${round}`;
+        const tag = isAccept ? `acc-r${round}` : (isFinal ? 'final' : `r${round}`);
         rationalePath = await this.store.writeRunArtifact(
           committee.committeeId,
           `anchors/${memberId}-${tag}.md`,
@@ -957,10 +1118,30 @@ export class CommitteeOrchestrator {
       } catch {}
     }
 
+    const findings = normalizeFindings(args.findings);
+    const findingsSummary = summarizeFindings(findings);
+    const artifacts = normalizeReportArtifacts(args.artifacts);
+    const reportBody = (args.reportBody ?? args.report_body)
+      ? String(args.reportBody ?? args.report_body).trim().slice(0, 24000)
+      : '';
+    let reportBodyPath = null;
+    if (reportBody) {
+      try {
+        const tag = isAccept ? `acc-r${round}` : (isFinal ? 'final' : `r${round}`);
+        reportBodyPath = await this.store.writeRunArtifact(
+          committee.committeeId,
+          `reports/${memberId}-${tag}.md`,
+          reportBody,
+        );
+      } catch {}
+    }
+
     const report = {
       memberId,
       round,
       roundKind: isAccept ? 'acceptance' : (isFinal ? 'final' : 'anchor'),
+      expertId: member.expertId || null,
+      expertName: member.expertName || null,
       vote,
       opinion: String(args.opinion || '').trim().slice(0, 400),
       confidence: ['high', 'medium', 'low'].includes(String(args.confidence || '').toLowerCase())
@@ -969,6 +1150,12 @@ export class CommitteeOrchestrator {
       conditions,
       blockers: Array.isArray(args.blockers) ? args.blockers.slice(0, 8).map((x) => String(x).slice(0, 240)) : [],
       replan: Boolean(args.replan),
+      findings,
+      findingsSummary,
+      artifacts,
+      reportBodyPath,
+      reportBodyChars: reportBody.length,
+      reportBodyPreview: reportBody ? reportBody.slice(0, 600) : '',
       changeReason: args.changeReason ? String(args.changeReason).trim().slice(0, 400) : '',
       targetRefs: Array.isArray(args.targetRefs) ? args.targetRefs.slice(0, 12).map((x) => String(x).trim()).filter(Boolean) : [],
       rationalePath,
@@ -1075,8 +1262,8 @@ export class CommitteeOrchestrator {
       const aliasMap = committee.aliasMap || {};
       const lines = [
         `[${isAccept ? '验收' : (isFinal ? '终投' : '盲审')} R${bucket.round} 封轮公示] outcome=${tally.outcome} (赞成 ${tally.approve} / 有限 ${tally.limited} / 反对 ${tally.reject} / 弃权 ${tally.abstain})`,
-        ...list.map((r) => `- ${isFinal || committee.deliberationMode === 'blind_only' ? r.memberId : (aliasMap[r.memberId] || r.memberId)} [${r.vote}]: ${r.opinion}`),
-        ...(noShowMembers.length ? [`- 缺席 (no_show): ${noShowMembers.join(', ')}`] : []),
+        ...list.map((r) => `- ${isAccept ? r.memberId : (aliasMap[r.memberId] || '匿名委员')} [${r.vote}]: ${r.opinion}`),
+        ...(noShowMembers.length ? [`- 缺席 (no_show): ${noShowMembers.length} 位`] : []),
       ];
       await swarm.post(committee.swarmId, {
         agent: 'committee-sm',
@@ -1724,7 +1911,14 @@ export class CommitteeOrchestrator {
       const m = committee.members.find((x) => x.id === memberId);
       if (!m) continue;
       const ownedNodes = committee.dag.nodes.filter((n) => n.ownerMember === memberId);
-      const packet = buildMemberBranchPacket({ committee, member: m, nodes: ownedNodes, userLabel: this.userLabel });
+      const branchSkills = this._resolveSkillSet(m.skills || [], { cwd: committee.cwd, inlineMode: m.skillMode || committee.skillMode });
+      const packet = buildMemberBranchPacket({
+        committee,
+        member: m,
+        nodes: ownedNodes,
+        userLabel: this.userLabel,
+        resolvedSkills: branchSkills.resolved,
+      });
       const rt = committee.memberRuntime[memberId] || { reviewSwarmName: null, execSwarmName: null };
       committee.memberRuntime[memberId] = rt;
 
@@ -1884,6 +2078,7 @@ export class CommitteeOrchestrator {
       );
     } catch {}
 
+    const engSkillPack = this._resolveSkillSet(mergedSkills, { cwd: resolvedCwd, inlineMode: committee.skillMode });
     const packet = buildEngineerNodePacket({
       committee,
       node,
@@ -1892,6 +2087,7 @@ export class CommitteeOrchestrator {
       dispatchPath,
       upstreamSummaries,
       skills: mergedSkills,
+      resolvedSkills: engSkillPack.resolved,
       cwd: resolvedCwd,
     });
 
@@ -2426,12 +2622,15 @@ export class CommitteeOrchestrator {
       phase: 'AUDITING',
       round: auditRound,
     });
+    const auditSkills = normalizeSkills([...(committee.skills || []), ...(args.skills || [])]);
+    const auditSkillPack = this._resolveSkillSet(auditSkills, { cwd: args.cwd || committee.cwd, inlineMode: committee.skillMode });
     const packet = buildAuditPacket({
       committee,
       forensicReport: forensic,
       baseCommit: committee.baseline?.baseCommit || null,
       actorToken,
-      skills: normalizeSkills([...(committee.skills || []), ...(args.skills || [])]),
+      skills: auditSkills,
+      resolvedSkills: auditSkillPack.resolved,
       auditRound,
     });
 
@@ -2966,6 +3165,160 @@ export class CommitteeOrchestrator {
         updatedAt: c.updatedAt,
       }));
     return { ok: true, hosts, total: items.length, committees: items };
+  }
+
+  /**
+   * 受控只读查阅已封轮的专家评审报告与结构化 findings：
+   *   - 4 个密封态无条件拒绝（REPORT_SEALED），绝不破 Commit-Reveal 红线；
+   *   - requireRevealed=true（用于 HTTP 公开面）在 DECIDED 之前一律拒绝（403 REPORT_SEALED）；
+   *   - DECIDED 之前（如 AWAITING_USER 书记汇报）严格匿名化：按 alias 排序、隐藏 memberId/host/model、
+   *     统一覆写 at 为封轮时间，永不输出 reportBodyPath / rationalePath 等本机路径；
+   *   - DECIDED 之后附带实名 memberId / expertId / host / model，仍永不输出私有绝对路径。
+   */
+  async readReports({
+    committeeId = null,
+    roundKind = 'latest',
+    memberId = null,
+    includeBody = true,
+    requireRevealed = false,
+  } = {}) {
+    await this.init();
+    const c = this._getCommittee(committeeId);
+    if (!c) return { ok: false, status: 404, code: 'COMMITTEE_NOT_FOUND', message: '找不到委员会' };
+
+    const phase = String(c.phase || 'OPEN');
+    const sealed = isSealedPhase(phase);
+    const revealed = isIdentityRevealed(phase);
+    if (sealed || (requireRevealed && !revealed)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'REPORT_SEALED',
+        phase,
+        sealed,
+        identityRevealed: revealed,
+        message: sealed
+          ? `当前阶段 (${phase}) 处于 Commit-Reveal 密封期，禁止读取委员报告`
+          : `当前阶段 (${phase}) 尚未 DECIDED，公开面禁止读取逐委员报告`,
+      };
+    }
+
+    const kind = String(roundKind || 'latest').trim().toLowerCase();
+    let sourceReports = {};
+    let resolvedKind = 'anchor';
+    let sealedAt = c.updatedAt || null;
+
+    const lastHistOf = (bucket, wantKind) => {
+      const hist = Array.isArray(bucket?.roundsHistory) ? bucket.roundsHistory : [];
+      for (let i = hist.length - 1; i >= 0; i--) {
+        if (!wantKind || hist[i].roundKind === wantKind) return hist[i];
+      }
+      return hist[hist.length - 1] || null;
+    };
+
+    if (kind === 'acceptance') {
+      sourceReports = c.acceptance?.reports || {};
+      resolvedKind = 'acceptance';
+      sealedAt = lastHistOf(c.acceptance, 'acceptance')?.at || sealedAt;
+    } else if (kind === 'final') {
+      sourceReports = c.deliberation?.finalReports || {};
+      resolvedKind = 'final';
+      sealedAt = lastHistOf(c.deliberation, 'final')?.at || sealedAt;
+    } else if (kind === 'anchor') {
+      sourceReports = c.deliberation?.anchorReports || c.deliberation?.reports || {};
+      resolvedKind = 'anchor';
+      sealedAt = lastHistOf(c.deliberation, 'anchor')?.at || sealedAt;
+    } else {
+      // latest: 优先 acceptance(非空且处于验收之后) -> finalReports(非空) -> reports
+      if (c.acceptance && Object.keys(c.acceptance.reports || {}).length && ['DONE', 'CLOSED'].includes(phase)) {
+        sourceReports = c.acceptance.reports;
+        resolvedKind = 'acceptance';
+        sealedAt = lastHistOf(c.acceptance, 'acceptance')?.at || sealedAt;
+      } else if (c.deliberation?.finalReports && Object.keys(c.deliberation.finalReports).length) {
+        sourceReports = c.deliberation.finalReports;
+        resolvedKind = 'final';
+        sealedAt = lastHistOf(c.deliberation, 'final')?.at || sealedAt;
+      } else {
+        sourceReports = c.deliberation?.reports || c.deliberation?.anchorReports || {};
+        resolvedKind = 'anchor';
+        sealedAt = lastHistOf(c.deliberation, 'anchor')?.at || sealedAt;
+      }
+    }
+
+    const memberById = new Map((c.members || []).map((m) => [m.id, m]));
+    const aliasMap = c.aliasMap || {};
+    const wantMember = memberId ? String(memberId).trim() : null;
+
+    let entries = Object.entries(sourceReports || {});
+    if (wantMember) {
+      if (!revealed) {
+        // DECIDED 之前允许按 alias 查询，禁止按真实 memberId 探测去匿名化
+        entries = entries.filter(([mid]) => (aliasMap[mid] || '') === wantMember);
+      } else {
+        entries = entries.filter(([mid]) => mid === wantMember || (aliasMap[mid] || '') === wantMember);
+      }
+      if (!entries.length) {
+        return { ok: false, status: 404, code: 'REPORT_NOT_FOUND', message: `未找到委员报告: ${wantMember}` };
+      }
+    }
+
+    const items = [];
+    for (const [mid, rep] of entries) {
+      if (!rep || typeof rep !== 'object') continue;
+      const m = memberById.get(mid) || {};
+      const alias = aliasMap[mid] || '匿名委员';
+      let reportBody = null;
+      if (includeBody && (rep.reportBodyChars > 0 || rep.reportBodyPath)) {
+        const tag = rep.roundKind === 'acceptance'
+          ? `acc-r${rep.round || 1}`
+          : (rep.roundKind === 'final' ? 'final' : `r${rep.round || 1}`);
+        reportBody = await this.store.readRunArtifact(c.committeeId, `reports/${mid}-${tag}.md`);
+      }
+
+      const item = {
+        alias,
+        role: m.role || null,
+        expertName: rep.expertName || m.expertName || null,
+        round: rep.round ?? null,
+        roundKind: rep.roundKind || resolvedKind,
+        vote: rep.vote || 'abstain',
+        confidence: rep.confidence || 'medium',
+        opinion: rep.opinion || '',
+        conditions: Array.isArray(rep.conditions) ? rep.conditions.slice() : [],
+        blockers: Array.isArray(rep.blockers) ? rep.blockers.slice() : [],
+        replan: Boolean(rep.replan),
+        findings: Array.isArray(rep.findings) ? rep.findings : [],
+        findingsSummary: rep.findingsSummary || summarizeFindings(rep.findings),
+        artifacts: Array.isArray(rep.artifacts) ? rep.artifacts.slice() : [],
+        reportBodyChars: Number(rep.reportBodyChars) || (reportBody ? reportBody.length : 0),
+        reportBodyPreview: rep.reportBodyPreview || (reportBody ? reportBody.slice(0, 600) : ''),
+        ...(includeBody ? { reportBody: reportBody || '' } : {}),
+        changeReason: rep.changeReason || '',
+        targetRefs: Array.isArray(rep.targetRefs) ? rep.targetRefs.slice() : [],
+        at: revealed ? (rep.at || sealedAt) : sealedAt,
+      };
+      if (revealed) {
+        item.memberId = mid;
+        item.expertId = rep.expertId || m.expertId || null;
+        item.host = m.reviewHost || m.host || null;
+        item.model = m.reviewModel || m.model || null;
+        item.resolvedSkillNames = Array.isArray(m.resolvedSkills) ? m.resolvedSkills.map((s) => s.name) : [];
+      }
+      items.push(item);
+    }
+
+    items.sort((a, b) => String(a.alias || '').localeCompare(String(b.alias || '')));
+
+    return {
+      ok: true,
+      committeeId: c.committeeId,
+      phase,
+      identityRevealed: revealed,
+      roundKind: resolvedKind,
+      total: items.length,
+      reports: items,
+      ...(wantMember && items.length === 1 ? { report: items[0] } : {}),
+    };
   }
 
   dispose() {

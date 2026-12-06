@@ -31,9 +31,9 @@ const ALLOWED_UI_ASSETS = Object.freeze([
 
 export const meta = {
   id: 'agent-committee',
-  name: '智能体委员会 v0.4（双模审议 + 证据审计 + DAG）',
-  version: '0.4.1',
-  description: '建在 soul-swarm 通用并发底座上的智能体委员会插件，支持 blind_only / blind_then_debate / debate_then_vote 双模审议、Commit-Reveal 密封匿名讨论、0-Token 程序取证门与零上下文分级审计、DAG 写域锁及三级权责编排。',
+  name: '智能体委员会 v0.4（双模审议 + AI 专家评审 + 证据审计 + DAG）',
+  version: '0.4.2',
+  description: '建在 soul-swarm 通用并发底座上的智能体委员会插件，支持 blind_only / blind_then_debate / debate_then_vote 双模审议、AI 专家档案与 SKILL.md 预加载、结构化 findings 与长报告侧车、Commit-Reveal 密封匿名讨论、0-Token 程序取证门与零上下文分级审计、DAG 写域锁及三级权责编排。',
   license: 'MIT',
   ui: {
     nativePanel: 'committee',
@@ -62,6 +62,9 @@ export async function activate(ctx) {
     userLabel: pluginCfg.userLabel,
     defaultEngineerSpec: pluginCfg.defaultEngineerSpec,
     defaultAuditorSpec: pluginCfg.defaultAuditorSpec,
+    skillRoots: pluginCfg.skillRoots,
+    configExperts: pluginCfg.experts,
+    skillInlineMode: pluginCfg.skillInlineMode,
     // 延迟按需解析 soul-swarm 服务，彻底消除插件加载字母序耦合
     getSwarm: () => (typeof ctx.getService === 'function' ? ctx.getService('swarm') : null),
     emitEvent: (ev, payload) => {
@@ -75,10 +78,51 @@ export async function activate(ctx) {
   await orchestrator.init();
   ctx.registerService('committee', orchestrator);
 
-  // ── Tier 1 书记主控工具（11 个）─────────────────────────────────
+  // ── Tier 1 书记主控工具（13 个）─────────────────────────────────
+  ctx.registerMcpTool({
+    name: 'committee_experts',
+    description: '列出当前可用的 AI 专家档案（内置 5 类异种评审专家 + <dataDir>/experts/*.json 自定义档案）以及本机可自动发现的 SKILL.md 领域技能清单，方便书记按“异构模型 × 异种专家技能”精准点将。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: '可选：工作区绝对路径，用于同时扫描项目内 .agents/skills/' },
+        includeSkills: { type: 'boolean', description: '是否同时扫描本地 SKILL.md 清单（默认 true）' },
+      },
+    },
+    handler: async (args = {}) => orchestrator.listExperts({
+      cwd: args.cwd || null,
+      includeSkills: args.includeSkills !== false,
+      includePaths: true,
+    }),
+  });
+
+  ctx.registerMcpTool({
+    name: 'committee_read_reports',
+    description: '受控读取已封轮的委员评审报告、结构化 findings 与完整 reportBody Markdown。4 个密封阶段无条件拒绝（REPORT_SEALED）；DECIDED 之前按 alias 匿名化呈现；DECIDED 之后附带实名与专家归属（永不泄露本机私有文件路径）。',
+    readOnly: true,
+    inputSchema: {
+      type: 'object',
+      required: ['committeeId'],
+      properties: {
+        committeeId: { type: 'string' },
+        roundKind: { type: 'string', enum: ['latest', 'anchor', 'final', 'acceptance'], description: '默认 latest' },
+        memberId: { type: 'string', description: '可选：按委员 ID（DECIDED 后）或匿名代号（如「委员 A」）筛选单份报告' },
+        includeBody: { type: 'boolean', description: '是否附带完整 reportBody 正文（默认 true）' },
+      },
+    },
+    handler: async (args = {}) => orchestrator.readReports({
+      committeeId: args.committeeId,
+      roundKind: args.roundKind || 'latest',
+      memberId: args.memberId || null,
+      includeBody: args.includeBody !== false,
+      requireRevealed: false,
+    }),
+  });
+
   ctx.registerMcpTool({
     name: 'committee_convene',
-    description: '召集智能体委员会立项并异步派发首轮盲审或盲立论（支持 blind_only / blind_then_debate / debate_then_vote、acceptanceProfile 验收档位、skills[] 领域技能包及跨宿主混编）。',
+    description: '召集智能体委员会立项并异步派发首轮盲审或盲立论（支持 blind_only / blind_then_debate / debate_then_vote、AI 专家档案点将 expert、SKILL.md 自动校验与方法论预加载、acceptanceProfile 验收档位及跨宿主混编）。',
     inputSchema: {
       type: 'object',
       required: ['topic', 'question', 'members'],
@@ -105,7 +149,16 @@ export async function activate(ctx) {
         skills: {
           type: 'array',
           items: { type: 'string' },
-          description: '委员会全局领域技能 SKILL.md 路径列表',
+          description: '委员会全局领域技能列表（支持 SKILL.md 路径或本地技能名自动发现）',
+        },
+        skillMode: {
+          type: 'string',
+          enum: ['summary', 'full', 'path_only'],
+          description: 'SKILL.md 方法论装载模式：默认 summary（预加载核心摘录+路径）；full 尽量完整预加载；path_only 仅校验与提示路径',
+        },
+        strictSkills: {
+          type: 'boolean',
+          description: 'true 时若任意指定技能路径/名称未找到或被安全策略拦截，则拒绝召集并返回 SKILL_NOT_FOUND（默认 false，改为返回 skillWarnings）',
         },
         verifyCommands: {
           type: 'array',
@@ -128,12 +181,13 @@ export async function activate(ctx) {
         },
         members: {
           type: 'array',
-          description: '至少 2 位委员的配置列表，每位可单独指定 host / reviewHost / execHost / provider / model / role / focus / skills',
+          description: '至少 2 位委员的配置列表，每位可按 expert 挂载 AI 专家档案并单独指定 host / reviewHost / execHost / provider / model / role / focus / methodology / checklist / skills',
           items: {
             type: 'object',
             required: ['id'],
             properties: {
               id: { type: 'string' },
+              expert: { type: 'string', description: '可选：挂载 AI 专家档案 ID（如 arch-reviewer / security-auditor / engineering-pragmatist / spec-critic / ux-reviewer 或自定义档案）' },
               host: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'] },
               reviewHost: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'] },
               execHost: { type: 'string', enum: ['dsh', 'antigravity', 'soul', 'external'] },
@@ -146,7 +200,11 @@ export async function activate(ctx) {
               preset: { type: 'string' },
               role: { type: 'string' },
               focus: { type: 'string' },
-              skills: { type: 'array', items: { type: 'string' } },
+              methodology: { type: 'string', description: '可选：覆写或补充该委员的审查方法论（<=1200 字）' },
+              checklist: { type: 'array', items: { type: 'string' }, description: '可选：覆写或补充该委员的必查盲区清单（最多 10 条）' },
+              reportGuidance: { type: 'string', description: '可选：覆写或补充该委员的专家输出格式侧重（<=400 字）' },
+              skills: { type: 'array', items: { type: 'string' }, description: '该委员专属 SKILL.md 路径或技能名（与 expert.skills 及全局 skills 取并集）' },
+              skillMode: { type: 'string', enum: ['summary', 'full', 'path_only'] },
             },
           },
         },
@@ -365,7 +423,7 @@ export async function activate(ctx) {
   // ── Tier 2 委员工具（6 个）─────────────────────────────────────
   ctx.registerMcpTool({
     name: 'committee_report',
-    description: '委员提交独立盲审、终投（FINAL_VOTING）或最终集体验收意见与四选一投票（Commit-Reveal 封轮前密封；支持 rationale 个人防失忆留档与终投改判 changeReason/targetRefs）。',
+    description: '委员提交独立盲审、终投（FINAL_VOTING）或最终集体验收意见与四选一投票（固定治理信封 + 可选专家深度载荷 findings / reportBody / artifacts；Commit-Reveal 封轮前密封；支持 rationale 个人防失忆留档与终投改判 changeReason/targetRefs）。',
     inputSchema: {
       type: 'object',
       required: ['committeeId', 'memberId', 'opinion', 'vote'],
@@ -373,12 +431,31 @@ export async function activate(ctx) {
         committeeId: { type: 'string' },
         memberId: { type: 'string' },
         actorToken: { type: 'string', description: '任务包颁发的身份与阶段签名凭证（跨宿主必填）' },
-        opinion: { type: 'string' },
+        opinion: { type: 'string', description: '治理信封核心判断浓缩（<=200~400 字）' },
         vote: { type: 'string', enum: ['approve', 'limited', 'reject', 'abstain'] },
         conditions: { type: 'array', items: { type: 'string' } },
         confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
         blockers: { type: 'array', items: { type: 'string' } },
         replan: { type: 'boolean' },
+        findings: {
+          type: 'array',
+          description: '可选结构化专家发现列表（最多 24 条；critical/high 会自动进入讨论 Claim 注册表，critical 会触发分歧门控）',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low', 'info'] },
+              category: { type: 'string' },
+              title: { type: 'string' },
+              location: { type: 'string' },
+              detail: { type: 'string' },
+              evidence: { type: 'string' },
+              suggestion: { type: 'string' },
+            },
+          },
+        },
+        reportBody: { type: 'string', description: '可选完整专家评审报告 Markdown（最高 24000 字，自动落盘侧车目录并在封轮后呈报书记与用户）' },
+        artifacts: { type: 'array', items: { type: 'string' }, description: '可选专家产出或核验的关键文件路径列表（最多 12 条）' },
         rationale: { type: 'string', description: '可选 <=3000 字个人完整推演留档（仅本人跨轮回放）' },
         changeReason: { type: 'string', description: '终投票型较锚定轮变化时填写的事实依据' },
         targetRefs: { type: 'array', items: { type: 'string' }, description: '终投改判引用的 claimId 或 #seq' },
@@ -573,11 +650,43 @@ export async function activate(ctx) {
     if (denyIfNotLoopback(req, res)) return;
     return orchestrator.overview();
   });
-  // 后门已永久移除（C1）：GET 面永远 redactSealed:true + 回环闸门，绝不泄漏 rationalePath/forensicPath 或 DECIDED 前票面。
+  ctx.registerRoute('GET', '/api/p/agent-committee/experts', (req, res) => {
+    if (denyIfNotLoopback(req, res)) return;
+    return orchestrator.listExperts({ includeSkills: true, includePaths: false });
+  });
+  // 后门已永久移除（C1）：GET 面永远 redactSealed:true + 回环闸门，绝不泄漏 rationalePath/reportBodyPath/forensicPath 或 DECIDED 前票面。
   ctx.registerRoute('GET', '/api/p/agent-committee/committees/:id', (req, res, info) => {
     if (denyIfNotLoopback(req, res)) return;
     const id = (info && info.params && info.params.id) || (req && req.params && req.params.id);
     return orchestrator.getStatus(id, { redactSealed: true });
+  });
+  ctx.registerRoute('GET', '/api/p/agent-committee/committees/:id/reports/:memberId', async (req, res, info) => {
+    if (denyIfNotLoopback(req, res)) return;
+    const id = (info && info.params && info.params.id) || (req && req.params && req.params.id);
+    const memberId = (info && info.params && info.params.memberId) || (req && req.params && req.params.memberId);
+    const query = (info && info.query) || (req && req.query) || {};
+    const result = await orchestrator.readReports({
+      committeeId: id,
+      memberId,
+      roundKind: query.roundKind || 'latest',
+      includeBody: true,
+      requireRevealed: true,
+    });
+    if (!result.ok) {
+      const status = Number(result.status) || 400;
+      const body = JSON.stringify(result);
+      if (res && !res.headersSent && !res.writableEnded) {
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(body);
+      }
+      return;
+    }
+    return result;
   });
 
   // 监控图数据：latest 解析 / ETag 304 / 回环闸门均由 handler 内部处理。
@@ -614,5 +723,5 @@ export async function activate(ctx) {
     orchestrator.dispose();
   });
 
-  ctx.log('agent-committee v0.4.1 已激活（已注册 19 个 MCP 工具与只读看板路由）');
+  ctx.log('agent-committee v0.4.2 已激活（已注册 21 个 MCP 工具与只读看板/专家报告路由）');
 }

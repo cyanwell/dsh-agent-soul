@@ -239,6 +239,8 @@ function buildSessionProjection(committeeRaw, swarmStatus, revealed) {
       item.sessionId = raw.sessionId || null;
       item.parent = raw.parent || null;
       item.killed = Boolean(raw.killed);
+      if (meta.expertId) item.expertId = meta.expertId;
+      if (meta.expertName) item.expertName = meta.expertName;
     }
     list.push(item);
     placements[key] = placement;

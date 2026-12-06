@@ -1,5 +1,6 @@
-// packets.mjs —— v0.4 多宿主成员规格标准化与指令包生成器（盲审 / 有限讨论 / 终投 / 二级委员 / 三级工程师 / 零上下文审计 / 集体验收）。
+// packets.mjs —— v0.4.2 多宿主成员规格标准化（含 AI 专家档案与 SKILL.md 预加载）与双层指令包生成器。
 import path from 'node:path';
+import { normalizeExpertId, normalizeSkillInlineMode } from './experts.mjs';
 
 const VALID_HOSTS = ['dsh', 'antigravity', 'soul', 'external'];
 
@@ -13,13 +14,66 @@ export function normalizeSkills(raw) {
   return [...new Set(raw.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12);
 }
 
-export function formatSkillsBlock(skills) {
-  const list = normalizeSkills(skills);
-  if (!list.length) return [];
-  return [
-    '必须遵循的领域技能（如为 SKILL.md 路径，请先读取再行动）：',
-    ...list.map((s) => '- ' + s),
+export function formatExpertBlock(member) {
+  if (!member || typeof member !== 'object') return [];
+  const hasExpert = Boolean(
+    member.expertId
+    || member.expertName
+    || member.methodology
+    || (Array.isArray(member.checklist) && member.checklist.length)
+    || member.reportGuidance,
+  );
+  if (!hasExpert) return [];
+  const lines = [
+    `【AI 专家评审身份：${member.expertName || member.role || member.expertId || '领域专家'}${member.expertId ? ` (${member.expertId})` : ''}】`,
+    '请严格立足本专家视角独立挑刺与找盲区，勿被通用泛泛之谈敷衍，也勿在公开意见中暴露底层模型品牌。',
   ];
+  if (member.methodology) {
+    lines.push('审查方法论: ' + String(member.methodology).slice(0, 1200));
+  }
+  if (Array.isArray(member.checklist) && member.checklist.length) {
+    lines.push('本专家必查盲区清单:');
+    for (const item of member.checklist.slice(0, 10)) {
+      lines.push('- ' + String(item).slice(0, 220));
+    }
+  }
+  if (member.reportGuidance) {
+    lines.push('专家输出格式侧重: ' + String(member.reportGuidance).slice(0, 400));
+  }
+  return lines;
+}
+
+export function formatSkillsBlock(skills, resolvedSkills = []) {
+  const resolved = Array.isArray(resolvedSkills) ? resolvedSkills.filter((s) => s && s.path) : [];
+  const rawList = normalizeSkills(skills);
+  if (!resolved.length && !rawList.length) return [];
+
+  const lines = [];
+  if (resolved.length) {
+    lines.push('【已装载领域技能（AI 专家方法论外挂，共 ' + resolved.length + ' 项）】');
+    for (const sk of resolved) {
+      const header = `- [${sk.name}]${sk.description ? ` ${sk.description}` : ''} | 路径: ${sk.path}`;
+      lines.push(header);
+      if (sk.excerpt) {
+        lines.push('  <<<SKILL_METHODOLOGY>>>');
+        lines.push(sk.excerpt);
+        lines.push('  <<<END_SKILL_METHODOLOGY>>>');
+        if (sk.truncated) {
+          lines.push(`  （注：以上已预加载前 ${sk.inlinedChars}/${sk.totalChars} 字核心方法论；如需完整细则请 read_file 读取上述路径）`);
+        }
+      } else {
+        lines.push('  （请先 read_file 读取上述 SKILL.md 路径后再按其方法论开展工作）');
+      }
+    }
+  }
+
+  const coveredRefs = new Set(resolved.map((s) => String(s.ref || '').trim()));
+  const unresolvedRefs = rawList.filter((ref) => !coveredRefs.has(ref));
+  if (unresolvedRefs.length) {
+    lines.push('附加领域技能提示（如为本地 SKILL.md 路径，请先读取再行动）：');
+    for (const s of unresolvedRefs) lines.push('- ' + s);
+  }
+  return lines;
 }
 
 function expandScopeDisplay(scopes, cwd) {
@@ -33,19 +87,40 @@ function expandScopeDisplay(scopes, cwd) {
 }
 
 /**
- * 标准化单个委员规格：支持按阶段灵活选宿主（如 reviewHost: 'antigravity' + execHost: 'dsh'）与 skills[] 领域技能包。
+ * 标准化单个委员规格：支持按阶段灵活选宿主、按 expert ID 挂载 AI 专家档案以及 skills[] 领域技能包。
+ * 显式字段优先覆盖专家档案默认值，skills 取并集去重。
  */
-export function normalizeMemberSpec(raw) {
+export function normalizeMemberSpec(raw, { expertRegistry = null } = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const id = String(raw.id || raw.name || '').trim();
   if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(id)) return null;
 
-  const host = normalizeHost(raw.host, 'dsh');
+  const rawExpert = raw.expert || raw.expertId || raw.expert_id || null;
+  let expertProfile = null;
+  if (rawExpert) {
+    const expId = normalizeExpertId(rawExpert);
+    if (!expId || !(expertRegistry instanceof Map) || !expertRegistry.has(expId)) {
+      const available = expertRegistry instanceof Map ? [...expertRegistry.keys()].join(', ') : '';
+      return {
+        _error: {
+          code: 'UNKNOWN_EXPERT',
+          message: `委员 ${id} 指定的 AI 专家不存在: ${String(rawExpert)}${available ? `（可用专家: ${available}）` : ''}`,
+        },
+      };
+    }
+    expertProfile = expertRegistry.get(expId);
+  }
+
+  const host = normalizeHost(raw.host || (expertProfile && expertProfile.defaultHost), 'dsh');
   const reviewHost = normalizeHost(raw.reviewHost || raw.review_host, host);
   const execHost = normalizeHost(raw.execHost || raw.exec_host, host === 'antigravity' ? 'dsh' : host);
 
-  const provider = raw.provider ? String(raw.provider).trim() : null;
-  const model = raw.model ? String(raw.model).trim() : null;
+  const provider = raw.provider
+    ? String(raw.provider).trim()
+    : (expertProfile && expertProfile.defaultProvider ? String(expertProfile.defaultProvider).trim() : null);
+  const model = raw.model
+    ? String(raw.model).trim()
+    : (expertProfile && expertProfile.defaultModel ? String(expertProfile.defaultModel).trim() : null);
   const reviewProvider = raw.reviewProvider ? String(raw.reviewProvider).trim() : provider;
   const reviewModel = raw.reviewModel ? String(raw.reviewModel).trim() : (model || (reviewHost === 'antigravity' ? 'pro' : null));
   const execProvider = raw.execProvider ? String(raw.execProvider).trim() : provider;
@@ -54,6 +129,33 @@ export function normalizeMemberSpec(raw) {
   if (reviewHost === 'dsh' && (!reviewProvider || !reviewModel)) {
     return null;
   }
+
+  const preset = raw.preset
+    ? String(raw.preset).trim()
+    : (expertProfile && expertProfile.defaultPreset ? String(expertProfile.defaultPreset).trim() : null);
+  const role = raw.role
+    ? String(raw.role).trim().slice(0, 80)
+    : (expertProfile ? expertProfile.role : 'committee-member');
+  const focus = raw.focus
+    ? String(raw.focus).trim().slice(0, 400)
+    : (expertProfile ? expertProfile.focus : '');
+  const methodology = raw.methodology
+    ? String(raw.methodology).trim().slice(0, 1200)
+    : (expertProfile ? expertProfile.methodology : '');
+  const checklistRaw = Array.isArray(raw.checklist)
+    ? raw.checklist
+    : (expertProfile && Array.isArray(expertProfile.checklist) ? expertProfile.checklist : []);
+  const checklist = [...new Set(checklistRaw.map((x) => String(x || '').trim().slice(0, 220)).filter(Boolean))].slice(0, 10);
+  const reportGuidance = (raw.reportGuidance || raw.report_guidance)
+    ? String(raw.reportGuidance || raw.report_guidance).trim().slice(0, 400)
+    : (expertProfile ? expertProfile.reportGuidance : '');
+  const mergedSkills = normalizeSkills([
+    ...(expertProfile && Array.isArray(expertProfile.skills) ? expertProfile.skills : []),
+    ...(Array.isArray(raw.skills) ? raw.skills : []),
+  ]);
+  const skillMode = (raw.skillMode || raw.skill_mode)
+    ? normalizeSkillInlineMode(raw.skillMode || raw.skill_mode, 'summary')
+    : null;
 
   return {
     id,
@@ -66,24 +168,33 @@ export function normalizeMemberSpec(raw) {
     reviewModel,
     execProvider,
     execModel,
-    preset: raw.preset ? String(raw.preset).trim() : null,
-    role: raw.role ? String(raw.role).trim().slice(0, 80) : 'committee-member',
-    focus: raw.focus ? String(raw.focus).trim().slice(0, 300) : '',
-    skills: normalizeSkills(raw.skills),
+    preset,
+    role,
+    focus,
+    expertId: expertProfile ? expertProfile.id : null,
+    expertName: expertProfile ? expertProfile.name : null,
+    methodology,
+    checklist,
+    reportGuidance,
+    skills: mergedSkills,
+    skillMode,
     reasoningEffort: raw.reasoningEffort ? String(raw.reasoningEffort).trim() : null,
     maxTokens: Number.isFinite(Number(raw.maxTokens)) && Number(raw.maxTokens) > 0 ? Number(raw.maxTokens) : null,
     enabled: raw.enabled !== false,
   };
 }
 
-export function resolveMembers(requested) {
+export function resolveMembers(requested, { expertRegistry = null } = {}) {
   if (!Array.isArray(requested) || requested.length < 2) {
     return { ok: false, code: 'NO_MEMBERS', message: '召集委员会至少需要指定 2 位委员（members 数组）' };
   }
   const members = [];
   const seen = new Set();
   for (let i = 0; i < requested.length; i++) {
-    const norm = normalizeMemberSpec(requested[i]);
+    const norm = normalizeMemberSpec(requested[i], { expertRegistry });
+    if (norm && norm._error) {
+      return { ok: false, code: norm._error.code, message: norm._error.message };
+    }
     if (!norm) {
       return {
         ok: false,
@@ -112,15 +223,34 @@ export function normalizeChairSpec(raw) {
   };
 }
 
-const VOTE_RUBRIC = [
-  '请从以下四种票型中严格选一票：',
-  '  approve  = 同意（局部小建议不阻塞方案推进）',
-  '  limited  = 有限同意（存在必须修正的局部重大问题；必须填写 conditions 修正清单）',
-  '  reject   = 反对（方案方向或结构有根本缺陷，需大幅修改）',
-  '  abstain  = 弃权（信息不全无法判断）',
-  '请用 <=200 字给出独立意见（opinion），并可附带 <=3000 字的 rationale 完整推演留档（仅本人跨轮回放防失忆，不向其他委员公开）。',
-  '务必调用 committee_report 工具（若你在 Antigravity 中运行，请通过 MCP server "agent-soul" 的 call_mcp_tool 直接调用 committee_report）提交 { committeeId, memberId, actorToken, opinion, vote, confidence, conditions, blockers, replan, rationale }。不要只输出纯文本而不调用工具，也不要探索无关代码仓库。',
-];
+function buildVoteRubric({ isExpert = false } = {}) {
+  const base = [
+    '请从以下四种票型中严格选一票（治理信封头，供状态机计票与门控使用）：',
+    '  approve  = 同意（局部小建议不阻塞方案推进）',
+    '  limited  = 有限同意（存在必须修正的局部重大问题；必须填写 conditions 修正清单）',
+    '  reject   = 反对（方案方向或结构有根本缺陷，需大幅修改）',
+    '  abstain  = 弃权（信息不全无法判断）',
+    '双层交卷格式要求：',
+    '1. 治理信封头（必填）：vote、opinion（<=200~400 字浓缩核心判断）、confidence，以及必要的 conditions（limited 必填）与 blockers。',
+  ];
+  if (isExpert) {
+    base.push(
+      '2. 专家深度载荷（你以 AI 专家身份参审，请按专业方法论填写）：',
+      '   - findings：结构化分级问题数组 [{ severity: "critical"|"high"|"medium"|"low"|"info", category, title, location, detail, evidence, suggestion }]（critical/high 发现会自动进入讨论 Claim 注册表）；',
+      '   - reportBody：完整专家评审报告 Markdown（最高 24000 字，服务端自动落盘并在封轮后呈报书记与用户，不受 400 字截断限制）；',
+      '   - artifacts：可选，评审过程中生成或核验的关键分析文件路径列表；',
+      '   - rationale：可选 <=3000 字个人推演留档（防跨轮失忆，仅本人回放；若未填 rationale 且提交了 reportBody，系统会自动截选 reportBody 供你跨轮回放）。',
+      '3. 取证边界：你可只读查阅与本议题直接相关的源码或文档以核实证据，严禁修改业务仓库文件，严禁偷看其他委员意见或暴露模型品牌。',
+      '务必调用 committee_report 工具（若你在 Antigravity 中运行，请通过 MCP server "agent-soul" 的 call_mcp_tool 直接调用 committee_report）提交 { committeeId, memberId, actorToken, opinion, vote, confidence, conditions, blockers, replan, findings, reportBody, artifacts, rationale }。不要只输出纯文本而不调用工具。',
+    );
+  } else {
+    base.push(
+      '2. 可选扩展载荷：可附带 findings（结构化分级缺陷列表）、reportBody（完整 Markdown 评审报告，最高 24000 字，封轮后可供书记与用户查阅）、artifacts 与 rationale（<=3000 字个人防失忆留档）。',
+      '务必调用 committee_report 工具（若你在 Antigravity 中运行，请通过 MCP server "agent-soul" 的 call_mcp_tool 直接调用 committee_report）提交 { committeeId, memberId, actorToken, opinion, vote, confidence, conditions, blockers, replan, findings, reportBody, artifacts, rationale }。不要只输出纯文本而不调用工具，也不要改动代码仓库。',
+    );
+  }
+  return base;
+}
 
 export function buildDecisionPacket({
   committeeId,
@@ -137,10 +267,18 @@ export function buildDecisionPacket({
   actorToken = null,
   digestText = '',
   skills = [],
+  resolvedSkills = [],
   cwd = null,
 }) {
   const isFinal = roundKind === 'final';
   const mergedSkills = normalizeSkills([...(member.skills || []), ...(skills || [])]);
+  const isExpert = Boolean(
+    member.expertId
+    || member.methodology
+    || (Array.isArray(member.checklist) && member.checklist.length)
+    || mergedSkills.length
+    || (Array.isArray(resolvedSkills) && resolvedSkills.length),
+  );
   const lines = [
     isFinal
       ? '你是智能体委员会独立委员。有限讨论已全部封轮，现进入最终独立投票（FINAL_VOTING）。请仅基于事实与证据独立落票，切勿盲目从众。'
@@ -151,7 +289,8 @@ export function buildDecisionPacket({
   if (actorToken) lines.push(`身份凭证 actorToken: ${actorToken}（调用 committee_report 时务必原样传入 actorToken 参数）`);
   if (member.role) lines.push('你的职责角色: ' + member.role);
   if (member.focus) lines.push('你的审查侧重点: ' + member.focus);
-  lines.push(...formatSkillsBlock(mergedSkills));
+  lines.push(...formatExpertBlock(member));
+  lines.push(...formatSkillsBlock(mergedSkills, resolvedSkills));
   lines.push(
     '议题: ' + String(topic || ''),
     '背景上下文: ' + String(context || '').slice(0, 3000),
@@ -166,13 +305,13 @@ export function buildDecisionPacket({
   }
   if (isFinal && digestText) {
     lines.push('', digestText, '');
-    lines.push('终投改判纪律：如果你的终股票型与首轮盲审锚定票型不同，必须在 committee_report 中额外填写 changeReason（说服你的具体事实/论据）与 targetRefs（对应 claimId 或 #seq）。无新证据切勿随大流改票。');
+    lines.push('终投改判纪律：如果你的终投票型与首轮盲审锚定票型不同，必须在 committee_report 中额外填写 changeReason（说服你的具体事实/论据）与 targetRefs（对应 claimId 或 #seq）。无新证据切勿随大流改票。');
   } else if (round > 1 && Array.isArray(lastConditions) && lastConditions.length) {
     lines.push(`当前为第 ${round} 轮复核，委员会已采纳上一轮以下修正条件：`);
     for (const c of lastConditions.slice(0, 12)) lines.push('- ' + String(c).slice(0, 240));
     lines.push('请基于已修正方案重新判断；如你的关切已被解决，请转投 approve。');
   }
-  lines.push(...VOTE_RUBRIC);
+  lines.push(...buildVoteRubric({ isExpert }));
   return lines.join('\n');
 }
 
@@ -190,6 +329,7 @@ export function buildDiscussionPacket({
   question,
   cwd = null,
   skills = [],
+  resolvedSkills = [],
 }) {
   const isFirstDebateSeed = deliberationMode === 'debate_then_vote' && discussionRound === 1;
   const mergedSkills = normalizeSkills([...(member.skills || []), ...(skills || [])]);
@@ -201,7 +341,8 @@ export function buildDiscussionPacket({
   if (actorToken) lines.push(`身份凭证 actorToken: ${actorToken}（调用 committee_discuss 时务必原样传入 actorToken 参数）`);
   if (member.role) lines.push('你的职责角色: ' + member.role);
   if (member.focus) lines.push('你的审查侧重点: ' + member.focus);
-  lines.push(...formatSkillsBlock(mergedSkills));
+  lines.push(...formatExpertBlock(member));
+  lines.push(...formatSkillsBlock(mergedSkills, resolvedSkills));
   lines.push('议题: ' + String(topic || ''));
   if (isFirstDebateSeed) {
     lines.push('背景上下文: ' + String(context || '').slice(0, 3000));
@@ -234,7 +375,7 @@ export function buildDiscussionPacket({
   return lines.join('\n');
 }
 
-export function buildMemberBranchPacket({ committee, member, nodes, userLabel = '用户' }) {
+export function buildMemberBranchPacket({ committee, member, nodes, userLabel = '用户', resolvedSkills = [] }) {
   const ul = String(userLabel || '用户').trim() || '用户';
   const lines = [
     `你是委员会 ${committee.committeeId} 的第二级责任委员（${member.id} / ${member.role}）。`,
@@ -242,7 +383,7 @@ export function buildMemberBranchPacket({ committee, member, nodes, userLabel = 
     committee.cwd ? `目标工作区绝对路径: ${committee.cwd}` : '',
     `委员会决议已获${ul}批准，现进入三级并行执行阶段。以下 DAG 任务节点由你全权负责督办：`,
   ];
-  lines.push(...formatSkillsBlock(member.skills));
+  lines.push(...formatSkillsBlock(member.skills, resolvedSkills));
   for (const n of nodes) {
     lines.push(
       `- [${n.id}] (${n.status}) ${n.title}`,
@@ -271,6 +412,7 @@ export function buildEngineerNodePacket({
   dispatchPath = null,
   upstreamSummaries = [],
   skills = [],
+  resolvedSkills = [],
   cwd = null,
 }) {
   const effectiveCwd = cwd || node.cwd || committee.cwd || null;
@@ -281,7 +423,7 @@ export function buildEngineerNodePacket({
   ];
   if (effectiveCwd) lines.push('目标工作区绝对路径: ' + effectiveCwd);
   if (dispatchPath) lines.push('只读任务书存档路径（插件私有目录，勿写入业务工作区）: ' + dispatchPath);
-  lines.push(...formatSkillsBlock(mergedSkills));
+  lines.push(...formatSkillsBlock(mergedSkills, resolvedSkills));
   lines.push(
     '任务详情:',
     node.description || node.title,
@@ -327,6 +469,7 @@ export function buildAuditPacket({
   baseCommit = null,
   actorToken = null,
   skills = [],
+  resolvedSkills = [],
   auditRound = 1,
 }) {
   const lines = [
@@ -336,7 +479,7 @@ export function buildAuditPacket({
   if (committee.cwd) lines.push('目标工作区绝对路径: ' + committee.cwd);
   if (baseCommit) lines.push('基线 baseCommit: ' + baseCommit);
   if (actorToken) lines.push(`身份凭证 actorToken: ${actorToken}（调用 committee_audit_report 时务必原样传入 actorToken 参数）`);
-  lines.push(...formatSkillsBlock(skills));
+  lines.push(...formatSkillsBlock(skills, resolvedSkills));
   lines.push(
     `原议题: ${committee.topic}`,
     `原问题: ${committee.question}`,
@@ -395,16 +538,25 @@ export function buildAcceptancePacket({
   actorToken = null,
   auditSummary = null,
   skills = [],
+  resolvedSkills = [],
   cwd = null,
 }) {
   const mergedSkills = normalizeSkills([...(member.skills || []), ...(skills || [])]);
+  const isExpert = Boolean(
+    member.expertId
+    || member.methodology
+    || (Array.isArray(member.checklist) && member.checklist.length)
+    || mergedSkills.length
+    || (Array.isArray(resolvedSkills) && resolvedSkills.length),
+  );
   const lines = [
     '你是智能体委员会独立委员，现执行项目收尾阶段的最终集体技术验收（仅一轮收口）。',
     `委员会 ID: ${committee.committeeId} | 你的成员 ID: ${member.id} | 验收第 ${round} 轮`,
   ];
   if (cwd || committee.cwd) lines.push('目标工作区绝对路径: ' + (cwd || committee.cwd));
   if (actorToken) lines.push(`身份凭证 actorToken: ${actorToken}（调用 committee_report 时务必原样传入 actorToken 参数）`);
-  lines.push(...formatSkillsBlock(mergedSkills));
+  lines.push(...formatExpertBlock(member));
+  lines.push(...formatSkillsBlock(mergedSkills, resolvedSkills));
   lines.push(
     `原议题: ${committee.topic}`,
     `原问题: ${committee.question}`,
@@ -448,6 +600,6 @@ export function buildAcceptancePacket({
     lines.push('上一轮验收修正项已处理:');
     for (const c of lastConditions.slice(0, 10)) lines.push('- ' + c);
   }
-  lines.push('请判断整体交付是否满足原决议、约束条件与技术质量要求。', ...VOTE_RUBRIC);
+  lines.push('请判断整体交付是否满足原决议、约束条件与技术质量要求。', ...buildVoteRubric({ isExpert }));
   return lines.join('\n');
 }

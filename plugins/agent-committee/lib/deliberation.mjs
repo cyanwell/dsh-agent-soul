@@ -176,6 +176,7 @@ export function evaluateDivergenceGate({
   const votes = new Set(reports.map((r) => r.vote).filter((v) => v && v !== 'abstain'));
   const hasReject = reports.some((r) => r.vote === 'reject');
   const hasBlocker = reports.some((r) => Array.isArray(r.blockers) && r.blockers.length > 0);
+  const hasCriticalFinding = reports.some((r) => Array.isArray(r.findings) && r.findings.some((f) => f && f.severity === 'critical'));
   const hasLowConf = reports.some((r) => r.confidence === 'low');
   const hasReplan = reports.some((r) => Boolean(r.replan));
   const hasMixedVotes = votes.size > 1;
@@ -183,6 +184,7 @@ export function evaluateDivergenceGate({
 
   if (hasReject) triggers.push('has_reject_vote');
   if (hasBlocker) triggers.push('non_empty_blockers');
+  if (hasCriticalFinding) triggers.push('has_critical_finding');
   if (hasMixedVotes) triggers.push('mixed_vote_types');
   if (hasLowConf) triggers.push('low_confidence_member');
   if (hasReplan) triggers.push('replan_requested');
@@ -257,6 +259,25 @@ export function initClaimRegistry(anchorReports = {}, aliasMap = {}) {
         authorMemberId: mid,
         authorAlias: alias,
         text: String(blk).slice(0, 240),
+        status: 'open',
+        history: [],
+      });
+    }
+    const existingLower = new Set(claims.map((c) => String(c.text || '').trim().toLowerCase()));
+    for (const f of (rep.findings || [])) {
+      if (!f || (f.severity !== 'critical' && f.severity !== 'high')) continue;
+      const loc = f.location ? ` @ ${f.location}` : '';
+      const label = `[${String(f.severity).toUpperCase()}${f.category && f.category !== 'general' ? `/${f.category}` : ''}] ${f.title || f.detail}${loc}${f.title && f.detail && f.detail !== f.title ? `：${f.detail}` : ''}`.slice(0, 240);
+      const key = label.trim().toLowerCase();
+      if (!key || existingLower.has(key)) continue;
+      existingLower.add(key);
+      claims.push({
+        claimId: `C${idx++}`,
+        kind: 'finding',
+        severity: f.severity,
+        authorMemberId: mid,
+        authorAlias: alias,
+        text: label,
         status: 'open',
         history: [],
       });
@@ -585,16 +606,25 @@ export function buildDiscussionDigestForRecipient({
     opinion: rep.opinion,
     conditions: rep.conditions || [],
     blockers: rep.blockers || [],
+    findings: Array.isArray(rep.findings) ? rep.findings : [],
   }));
   if (anchorCards.length) {
     lines.push('');
     lines.push('【首轮盲审锚定立场卡片（匿名、已乱序）】');
     for (const c of deterministicShuffle(anchorCards, `${committeeId}:anchor:${round}:${recipientId}`)) {
+      const findingLines = c.findings.slice(0, 8).map((f) => {
+        const sev = String(f.severity || 'medium').toUpperCase();
+        const loc = f.location ? ` (${f.location})` : '';
+        const text = f.title && f.detail && f.detail !== f.title ? `${f.title}：${f.detail}` : (f.detail || f.title || '');
+        const sug = f.suggestion ? ` | 建议: ${f.suggestion}` : '';
+        return `- [${sev}]${loc} ${text}${sug}`;
+      });
       const body = [
         `票型=${c.vote} | 置信度=${c.confidence}${c.isSelf ? '（你本人）' : ''}`,
         `核心意见：${c.opinion}`,
         c.conditions.length ? `修正条件：\n- ${c.conditions.join('\n- ')}` : '',
         c.blockers.length ? `阻断项：\n- ${c.blockers.join('\n- ')}` : '',
+        findingLines.length ? `专家结构化发现（前 ${findingLines.length}/${c.findings.length} 条）：\n${findingLines.join('\n')}` : '',
       ].filter(Boolean).join('\n');
       lines.push(wrapUntrustedData('anchor_card', { alias: c.alias, ref: c.ref }, body));
     }
