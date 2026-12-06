@@ -64,12 +64,16 @@ pub const RULES: &[Rule] = &[
     r("hub/MEMORY.md", Authority, Some(Echo)),
     r("hub/SELF.md", Derived, Some(Echo)),
     r("hub/index/**", Derived, Some(Echo)),
+    // 索引的两阶段回执（只追加）
+    r("hub/index-receipts.jsonl", Chronicle, Some(Echo)),
     r("hub/continuity/arm.json", Authority, Some(Echo)),
     r("hub/continuity/continuity.log.jsonl", Chronicle, Some(Echo)),
     // Ⅱ VITAL：方向与预算、心跳与自主
     r("soul/30-状态/VITAL.md", Authority, Some(Vital)),
     r("hub/heartbeat/state.json", Authority, Some(Vital)),
     r("hub/heartbeat/autonomy.json", Authority, Some(Vital)),
+    // 运行时上报的「每个会话最后活动时间」（自主判定用户在不在的唯一依据，不看文件修改时间）
+    r("hub/heartbeat/activity.json", Authority, Some(Vital)),
     r("hub/heartbeat/heartbeat.log.jsonl", Chronicle, Some(Vital)),
     r("hub/heartbeat/alarms.jsonl", Chronicle, Some(Vital)),
     r("hub/heartbeat/reports/**", Chronicle, Some(Vital)),
@@ -191,7 +195,14 @@ pub type Rebuild = fn(&crate::paths::Paths, &str) -> std::io::Result<()>;
 ///
 /// 哪个阶段开始写衍生物，就在这里登记重建器；不登记，`derived_rebuild_is_deterministic` 会失败。
 /// P3：会话索引。P4 起：SELF.md、检索索引……
-pub const REBUILDERS: &[(&str, Rebuild)] = &[("sessions/*/index.jsonl", crate::session::store::rebuild_index_file)];
+pub const REBUILDERS: &[(&str, Rebuild)] = &[
+    ("sessions/*/index.jsonl", crate::session::store::rebuild_index_file),
+    ("hub/index/**", crate::echo::ngram::rebuild_path),
+    ("hub/SELF.md", crate::echo::self_asm::rebuild),
+    ("events/events.jsonl", crate::events::rebuild),
+    ("events/status.json", crate::events::rebuild),
+    ("events/cursor.json", crate::events::rebuild),
+];
 
 #[cfg(test)]
 mod tests {

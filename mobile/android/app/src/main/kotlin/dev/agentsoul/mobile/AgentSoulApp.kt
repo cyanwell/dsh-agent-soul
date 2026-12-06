@@ -6,11 +6,18 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.agentsoul.mobile.core.AttentionItem
+import dev.agentsoul.mobile.core.HeartbeatTrigger
 import dev.agentsoul.mobile.core.TurnBrief
 import dev.agentsoul.mobile.core.TurnOrigin
 import dev.agentsoul.mobile.engine.EngineEventsBridge
 import dev.agentsoul.mobile.engine.EngineHolder
 import dev.agentsoul.mobile.engine.TurnService
+import dev.agentsoul.mobile.engine.WorkScheduler
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * 进程里唯一的引擎由这里持有（DESIGN.md v0.2 §5.1、§5.6）。
@@ -26,6 +33,11 @@ class AgentSoulApp : Application() {
     var appVisible: Boolean = false
         private set
 
+    /** 进程级的协程作用域：引擎一律在 IO 线程上调用；出错只记类名，不让进程崩。 */
+    val appScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t -> android.util.Log.w("AgentSoul", "后台任务出错：${t.javaClass.simpleName}") },
+    )
+
     override fun onCreate() {
         super.onCreate()
         engineHolder = EngineHolder(this)
@@ -34,13 +46,26 @@ class AgentSoulApp : Application() {
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
                     appVisible = true
+                    // 回到前台：告诉引擎人在场，再判断要不要补做一次心跳（10 分钟去抖由 Rust 判）
+                    appScope.launch {
+                        val e = engineHolder.engine()
+                        e.setAppVisible(true)
+                        e.heartbeat(HeartbeatTrigger.FOREGROUND, null)
+                    }
                 }
 
                 override fun onStop(owner: LifecycleOwner) {
                     appVisible = false
+                    appScope.launch { engineHolder.engine().setAppVisible(false) }
                 }
             },
         )
+        // 冷启动：先续跑上次断掉的心跳，再排期周期任务
+        appScope.launch {
+            val e = engineHolder.engine()
+            e.heartbeat(HeartbeatTrigger.COLD_START, null)
+            WorkScheduler.schedule(this@AgentSoulApp, e)
+        }
         engineHolder.events.hooks = object : EngineEventsBridge.Hooks {
             override fun turnStarted(brief: TurnBrief) {
                 // 后台发起的回合（自主）不启动：Android 12 起不允许从后台启动前台服务

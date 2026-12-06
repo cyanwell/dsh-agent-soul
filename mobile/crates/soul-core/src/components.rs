@@ -19,7 +19,7 @@ pub enum Phase {
 }
 
 /// 这个构建要交付的阶段：登记在这一阶段及之前的槽位必须都有实现（见测试和 sandbox 判据测试）。
-pub const BUILD_PHASE: Phase = Phase::P3;
+pub const BUILD_PHASE: Phase = Phase::P4;
 
 /// 槽位由哪一层报告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,9 +108,9 @@ pub const SLOTS: &[SlotDef] = &[
     def(slot::APPROVAL_TICKETS, Phase::P3, Owner::Core),
     // BudgetMeter（六槽位预算）与 LoopGuard（步数上限、死循环熔断）都在回合循环里
     def(slot::VITAL_BUDGET, Phase::P3, Owner::Core),
-    // 压缩（带门牌的检查点）与 goal / VITAL.md 随 ECHO、VITAL 一起在 P4 落地
-    def(slot::ECHO_COMPACTOR, Phase::P4, Owner::Core),
-    def(slot::VITAL_GOAL, Phase::P4, Owner::Core),
+    // 压缩（带门牌的检查点）与 goal 工具 / VITAL.md 还没做：2026-12-06 夜挪出 P4，见 DESIGN.md §0.3「P4 实测后的修正」
+    def(slot::ECHO_COMPACTOR, Phase::P6, Owner::Core),
+    def(slot::VITAL_GOAL, Phase::P6, Owner::Core),
     def(slot::ECHO_INDEX, Phase::P4, Owner::Core),
     def(slot::SELF_ASSEMBLER, Phase::P4, Owner::Core),
     def(slot::ONBOARDING, Phase::P5, Owner::Core),
@@ -158,6 +158,8 @@ pub fn components() -> Vec<Component> {
         Component::new(slot::CAPABILITY_GATE, name(&crate::capability::evaluate), "explicit-levels/1"),
         Component::new(slot::APPROVAL_TICKETS, name(&crate::capability::TicketGate::consume), "guard.mjs/1"),
         Component::new(slot::VITAL_BUDGET, name(&crate::agent::budget::assemble), "six-slot-budget+loop-guard/1"),
+        Component::new(slot::ECHO_INDEX, name(&crate::echo::ngram::update), "2gram-shards+receipts/1"),
+        Component::new(slot::SELF_ASSEMBLER, name(&crate::echo::self_asm::assemble), "self-asm/12288"),
     ]
 }
 
