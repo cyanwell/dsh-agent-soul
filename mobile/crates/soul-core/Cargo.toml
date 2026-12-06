@@ -1,0 +1,25 @@
+[package]
+name = "soul-core"
+description = "Agent Soul 灵魂引擎（纯 Rust）：六层、账本、门牌、骨架、心跳、自检、回合循环"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# 崩溃注入：在写入的每一步模拟「进程被杀」（DESIGN.md §7.3）
+failpoints = []
+# SANDBOX 判据测试里耗时较长的那部分（§7.2）
+sandbox-tests = []

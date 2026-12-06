@@ -1,0 +1,445 @@
+//! cargo xtask —— 构建编排（DESIGN.md v0.2 §4.5）。只用 std。
+//!
+//!   cargo xtask gate                       禁用依赖检查、cc 白名单、_ref 不进仓库
+//!   cargo xtask android [--profile P]      gate → cargo ndk 编两个 ABI → 生成 Kotlin 绑定 → 16KB 检查
+//!   cargo xtask bindings                   只重新生成 Kotlin 绑定
+//!   cargo xtask check-16k [--apk]          检查 .so 的 LOAD 段对齐 ≥ 0x4000（--apk 查打包后的全部 .so）
+//!
+//! 不修改系统环境变量：NDK 路径只传给子进程。SDK 位置按顺序取
+//! android/local.properties 的 sdk.dir → ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+type R<T = ()> = Result<T, String>;
+
+/// 核心层禁止出现的包（§0.2）。
+const BANNED: &[&str] = &[
+    "openssl-sys",
+    "openssl",
+    "native-tls",
+    "aws-lc-sys",
+    "aws-lc-rs",
+    "libsqlite3-sys",
+    "rusqlite",
+    "rustls-platform-verifier",
+    "cmake",
+    "bindgen",
+    "pkg-config",
+];
+/// 允许在构建期调用 C 编译器（cc）的包。
+const CC_ALLOW: &[&str] = &["ring"];
+const GATE_TARGET: &str = "aarch64-linux-android";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("gate") => gate(),
+        Some("android") => android(&args[1..]),
+        Some("bindings") => bindings(),
+        Some("check-16k") => check_16k(args.iter().any(|a| a == "--apk")),
+        _ => {
+            eprintln!("用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk]>");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask 失败：{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn mobile_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask 在 mobile/ 下").to_path_buf()
+}
+
+fn repo_root() -> PathBuf {
+    mobile_root().parent().expect("mobile/ 在仓库根下").to_path_buf()
+}
+
+// —— 配置 ——
+
+struct Cfg {
+    ndk: String,
+    platform: String,
+    abis: Vec<String>,
+}
+
+/// 解析 xtask.toml 的极小子集：`key = "v"`、`key = 26`、`key = ["a", "b"]`。
+fn read_cfg() -> R<Cfg> {
+    let path = mobile_root().join("xtask.toml");
+    let text = fs::read_to_string(&path).map_err(|e| format!("读不到 {}：{e}", path.display()))?;
+    let get = |key: &str| -> Option<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|l| l.strip_prefix(key).map(str::trim).and_then(|r| r.strip_prefix('=')).map(|v| v.trim().to_string()))
+    };
+    let unquote = |s: String| s.trim_matches('"').to_string();
+    let ndk = get("ndk").map(unquote).ok_or("xtask.toml 缺 ndk")?;
+    let platform = get("platform").map(unquote).ok_or("xtask.toml 缺 platform")?;
+    let abis = get("abis")
+        .ok_or("xtask.toml 缺 abis")?
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Ok(Cfg { ndk, platform, abis })
+}
+
+fn sdk_dir() -> R<PathBuf> {
+    let props = mobile_root().join("android").join("local.properties");
+    if let Ok(text) = fs::read_to_string(&props) {
+        for line in text.lines() {
+            if let Some(v) = line.trim().strip_prefix("sdk.dir=") {
+                // local.properties 用 Java properties 转义：`C\:\\Users\\…`
+                let p = PathBuf::from(v.replace("\\:", ":").replace("\\\\", "\\"));
+                if p.is_dir() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                return Ok(p);
+            }
+        }
+    }
+    if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(v).join("Android").join("Sdk");
+        if p.is_dir() {
+            return Ok(p);
+        }
+    }
+    Err("找不到 Android SDK：请在 android/local.properties 写 sdk.dir，或设置 ANDROID_HOME".into())
+}
+
+fn ndk_dir(cfg: &Cfg) -> R<PathBuf> {
+    let p = sdk_dir()?.join("ndk").join(&cfg.ndk);
+    if p.is_dir() { Ok(p) } else { Err(format!("找不到 NDK {}（应在 {}）", cfg.ndk, p.display())) }
+}
+
+// —— 进程 ——
+
+fn run(cmd: &mut Command) -> R {
+    let shown = format!("{cmd:?}");
+    let status = cmd.status().map_err(|e| format!("启动失败 {shown}：{e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("命令失败（{status}）：{shown}")) }
+}
+
+/// 运行并合并 stdout + stderr；不论退出码。
+fn capture(cmd: &mut Command) -> R<String> {
+    let out = cmd.output().map_err(|e| format!("启动失败 {cmd:?}：{e}"))?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok(s)
+}
+
+fn cargo() -> Command {
+    let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    c.current_dir(mobile_root());
+    c
+}
+
+// —— gate ——
+
+fn gate() -> R {
+    let mut problems = Vec::new();
+
+    for bad in BANNED {
+        let out = capture(cargo().args(["tree", "-p", "soul-ffi", "--target", GATE_TARGET, "-e", "all", "-i", bad]))?;
+        let absent = out.contains("did not match any packages") || out.contains("nothing to print");
+        if !absent {
+            problems.push(format!("禁用依赖出现在 soul-ffi 的 {GATE_TARGET} 依赖树里：{bad}"));
+        }
+    }
+
+    let out = capture(cargo().args([
+        "tree", "-p", "soul-ffi", "--target", GATE_TARGET, "-e", "normal,build", "-i", "cc", "--depth", "1", "--prefix", "none",
+    ]))?;
+    let mut cc_users = Vec::new();
+    if !(out.contains("did not match any packages") || out.contains("nothing to print")) {
+        for line in out.lines().skip(1) {
+            let name = line.split_whitespace().next().unwrap_or("");
+            if name.is_empty() || name.starts_with('[') || name.starts_with("warning") {
+                continue;
+            }
+            cc_users.push(name.to_string());
+            if !CC_ALLOW.contains(&name) {
+                problems.push(format!("不在白名单里的包要在构建期编 C：{name}（只允许 {CC_ALLOW:?}）"));
+            }
+        }
+    }
+
+    let tracked = capture(Command::new("git").arg("-C").arg(repo_root()).arg("ls-files"))?;
+    for path in tracked.lines() {
+        if path.starts_with("_ref/") || path.contains("/_ref/") || path.contains("pre-v4-") {
+            problems.push(format!("参考快照进了仓库：{path}"));
+        }
+    }
+
+    if problems.is_empty() {
+        cc_users.sort();
+        cc_users.dedup();
+        println!("gate 通过：禁用依赖 {} 个全部不在；需要 cc 的包 {:?}；仓库里没有 _ref 快照", BANNED.len(), cc_users);
+        Ok(())
+    } else {
+        Err(format!("gate 未通过：\n  {}", problems.join("\n  ")))
+    }
+}
+
+// —— android ——
+
+fn git_rev() -> String {
+    let rev = capture(Command::new("git").arg("-C").arg(repo_root()).args(["rev-parse", "--short", "HEAD"]))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let dirty = capture(Command::new("git").arg("-C").arg(repo_root()).args(["status", "--porcelain", "--", "mobile"]))
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if dirty { format!("{rev}-dirty") } else { rev }
+}
+
+fn jni_libs_dir() -> PathBuf {
+    mobile_root().join("android").join("soulcore").join("src").join("main").join("jniLibs")
+}
+
+fn android(args: &[String]) -> R {
+    let profile = args
+        .iter()
+        .position(|a| a == "--profile")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "release".into());
+    gate()?;
+    let cfg = read_cfg()?;
+    let ndk = ndk_dir(&cfg)?;
+    let out_dir = jni_libs_dir();
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    let mut cmd = cargo();
+    // 仓库路径带空格，所以用 0x1F 分隔的 CARGO_ENCODED_RUSTFLAGS；它会覆盖 .cargo/config.toml 里的
+    // target rustflags，所以 16KB 对齐参数在这里一并给出。带 --target 时它只作用于目标产物，不影响构建脚本。
+    cmd.env("ANDROID_NDK_HOME", &ndk)
+        .env("SOUL_GIT_REV", git_rev())
+        .env("CARGO_ENCODED_RUSTFLAGS", target_rustflags().join("\u{1f}"));
+    // ring 的 C/汇编由 cc crate 调 clang 编译，--remap-path-prefix 管不到，要单独给 clang 传 -ffile-prefix-map
+    let cflags = target_cflags();
+    for triple in ["aarch64_linux_android", "x86_64_linux_android"] {
+        cmd.env(format!("CFLAGS_{triple}"), &cflags);
+    }
+    cmd.arg("ndk");
+    for abi in &cfg.abis {
+        cmd.args(["-t", abi]);
+    }
+    cmd.args(["-P", &cfg.platform, "-o"]).arg(&out_dir).args(["build", "-p", "soul-ffi"]);
+    match profile.as_str() {
+        "release" => {
+            cmd.arg("--release");
+        }
+        "debug" => {}
+        other => {
+            cmd.args(["--profile", other]);
+        }
+    }
+    run(&mut cmd)?;
+    check_local_paths()?;
+    bindings()?;
+    check_16k(false)
+}
+
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".cargo")))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+}
+
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+}
+
+/// 安卓目标产物的 rustflags：16KB 页对齐，加上把本机路径映射成中性路径（安全与卫生要求第 4 条：
+/// 产物里不能带本机用户名）。rustc 对多个前缀取「最后一个匹配」，所以越具体的放越后面。
+fn target_rustflags() -> Vec<String> {
+    let mut flags = vec!["-C".to_string(), "link-arg=-Wl,-z,max-page-size=16384".to_string()];
+    if let Some(home) = user_home() {
+        flags.push(format!("--remap-path-prefix={}=/home", home.display()));
+    }
+    flags.push(format!("--remap-path-prefix={}=/agentsoul", repo_root().display()));
+    if let Some(cargo_home) = cargo_home() {
+        flags.push(format!("--remap-path-prefix={}=/cargo", cargo_home.display()));
+    }
+    flags
+}
+
+/// 给 clang 的路径映射（cc crate 按空白切分，所以只放不含空格的路径；ring 来自 cargo 目录，用不到仓库路径）。
+/// cargo 目录在用户目录之下，两条都可能匹配；不论哪条生效，结果里都不会再有本机路径。
+fn target_cflags() -> String {
+    let mut flags = Vec::new();
+    for (path, to) in [(cargo_home(), "/cargo"), (user_home(), "/home")] {
+        let Some(path) = path else { continue };
+        let s = path.display().to_string();
+        if s.contains(char::is_whitespace) {
+            continue;
+        }
+        flags.push(format!("-ffile-prefix-map={s}={to}"));
+        flags.push(format!("-ffile-prefix-map={}={to}", s.replace('\\', "/")));
+    }
+    flags.join(" ")
+}
+
+fn llvm_tool(cfg: &Cfg, name: &str) -> R<PathBuf> {
+    let readelf = readelf(cfg)?;
+    let dir = readelf.parent().ok_or("llvm 工具目录异常")?;
+    for n in [format!("{name}.exe"), name.to_string()] {
+        let p = dir.join(n);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err(format!("NDK 里找不到 {name}"))
+}
+
+/// 真正进 APK 的 .so 里不许出现本机的绝对路径（用户目录、cargo 目录、仓库目录）。
+/// AGP 打包时会用 `llvm-strip --strip-unneeded` 剥离，这里照做一份临时副本再扫；未剥离的数量只作参考。
+fn check_local_paths() -> R {
+    let cfg = read_cfg()?;
+    let strip = llvm_tool(&cfg, "llvm-strip")?;
+    let mut needles: Vec<String> = Vec::new();
+    for p in [user_home(), cargo_home(), Some(repo_root())].into_iter().flatten() {
+        let s = p.display().to_string();
+        needles.push(s.replace('\\', "\\\\"));
+        needles.push(s.replace('\\', "/"));
+        needles.push(s);
+    }
+    let count = |bytes: &[u8]| -> usize {
+        let text = String::from_utf8_lossy(bytes);
+        needles.iter().map(|n| text.matches(n.as_str()).count()).sum()
+    };
+    let mut libs = Vec::new();
+    collect_files(&jni_libs_dir(), "so", &mut libs);
+    let tmp_dir = std::env::temp_dir().join(format!("agentsoul-strip-check-{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let mut bad = Vec::new();
+    for (i, lib) in libs.iter().enumerate() {
+        let raw = count(&fs::read(lib).map_err(|e| format!("读不到 {}：{e}", lib.display()))?);
+        let stripped_path = tmp_dir.join(format!("{i}.so"));
+        run(Command::new(&strip).arg("--strip-unneeded").arg(lib).arg("-o").arg(&stripped_path))?;
+        let stripped = count(&fs::read(&stripped_path).map_err(|e| e.to_string())?);
+        let shown = lib.strip_prefix(mobile_root()).unwrap_or(lib).display().to_string();
+        if stripped > 0 {
+            bad.push(format!("{shown}：剥离后仍有 {stripped} 处"));
+        } else {
+            println!("OK       剥离后没有本机路径（剥离前 {raw} 处，只在符号表里）  {shown}");
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+    if bad.is_empty() { Ok(()) } else { Err(format!("进 APK 的 .so 里还带着本机绝对路径：{bad:?}")) }
+}
+
+// —— bindings ——
+
+fn bindings() -> R {
+    let so = jni_libs_dir().join("arm64-v8a").join("libsoul_ffi.so");
+    if !so.is_file() {
+        return Err(format!("找不到 {}，先跑 cargo xtask android", so.display()));
+    }
+    let out = mobile_root().join("android").join("soulcore").join("build").join("generated").join("uniffi").join("kotlin");
+    if out.exists() {
+        fs::remove_dir_all(&out).map_err(|e| format!("清理旧绑定失败：{e}"))?;
+    }
+    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    run(cargo()
+        .args(["run", "--quiet", "-p", "uniffi-bindgen", "--", "generate", "--library"])
+        .arg(&so)
+        .args(["--language", "kotlin", "--no-format", "--out-dir"])
+        .arg(&out))?;
+    let mut generated = Vec::new();
+    collect_files(&out, "kt", &mut generated);
+    if generated.is_empty() {
+        return Err("uniffi-bindgen 没有生成任何 .kt 文件".into());
+    }
+    for f in &generated {
+        println!("已生成绑定：{}", f.strip_prefix(mobile_root()).unwrap_or(f).display());
+    }
+    Ok(())
+}
+
+// —— check-16k ——
+
+fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_files(&p, ext, out);
+        } else if p.extension().is_some_and(|x| x == ext) {
+            out.push(p);
+        }
+    }
+}
+
+fn readelf(cfg: &Cfg) -> R<PathBuf> {
+    let prebuilt = ndk_dir(cfg)?.join("toolchains").join("llvm").join("prebuilt");
+    let host = fs::read_dir(&prebuilt)
+        .map_err(|e| format!("读不到 {}：{e}", prebuilt.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .ok_or("NDK 里没有 llvm 预编译工具链")?;
+    for name in ["llvm-readelf.exe", "llvm-readelf"] {
+        let p = host.join("bin").join(name);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    Err("NDK 里找不到 llvm-readelf".into())
+}
+
+fn check_16k(apk: bool) -> R {
+    let cfg = read_cfg()?;
+    let readelf = readelf(&cfg)?;
+    let root = if apk {
+        mobile_root().join("android").join("app").join("build").join("intermediates")
+    } else {
+        jni_libs_dir()
+    };
+    let mut libs = Vec::new();
+    collect_files(&root, "so", &mut libs);
+    libs.sort();
+    libs.dedup();
+    if libs.is_empty() {
+        return Err(format!(
+            "在 {} 下没找到 .so（{}）",
+            root.display(),
+            if apk { "先跑 gradlew assemble" } else { "先跑 cargo xtask android" }
+        ));
+    }
+    let mut bad = Vec::new();
+    for lib in &libs {
+        let out = capture(Command::new(&readelf).args(["-lW"]).arg(lib))?;
+        let aligns: Vec<u64> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("LOAD"))
+            .filter_map(|l| l.split_whitespace().last())
+            .filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+            .collect();
+        let min = aligns.iter().copied().min().unwrap_or(0);
+        let shown = lib.strip_prefix(mobile_root()).unwrap_or(lib).display().to_string();
+        println!("{:<8} 最小 LOAD 对齐 0x{min:x}  {shown}", if min >= 0x4000 { "OK" } else { "不达标" });
+        if min < 0x4000 {
+            bad.push(shown);
+        }
+    }
+    if bad.is_empty() { Ok(()) } else { Err(format!("这些 .so 不是 16KB 对齐：{bad:?}")) }
+}

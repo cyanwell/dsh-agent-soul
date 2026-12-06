@@ -1,0 +1,7 @@
+# cargo xtask 的构建参数。只写版本与目标，不写本机路径：
+# SDK 位置按顺序取 android/local.properties 的 sdk.dir → 环境变量 ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
+
+[android]
+ndk = "30.0.16248370"
+platform = 26
+abis = ["arm64-v8a", "x86_64"]

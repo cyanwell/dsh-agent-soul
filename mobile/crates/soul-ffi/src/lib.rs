@@ -1,0 +1,30 @@
+//! soul-ffi —— Agent Soul 的 UniFFI 桥（DESIGN.md v0.2 §5）。
+//!
+//! 原则（§5.1）：
+//! - 薄桥：只做类型映射、线程与回调调度、错误映射，**不含任何灵魂语义**；
+//! - 一个进程一个引擎；同一个数据根重复 `open` 返回 `Busy`；
+//! - 入口即身份：通过 UniFFI 进来的调用都算用户在界面上的操作；
+//! - 推送走回调，所有回调都在专门的 `soul-ui-dispatch` 线程上按 FIFO 执行（§5.2）。
+//!
+//! P0 实现的范围见 §8：`open`、`info`，以及运行期开关控制的调试接口（`debug_*`）。
+
+uniffi::setup_scaffolding!();
+
+pub mod callbacks;
+pub mod dispatch;
+pub mod engine;
+pub mod error;
+mod logging;
+pub mod turn;
+pub mod types;
+
+pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
+pub use engine::SoulEngine;
+pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
+pub use turn::TurnHandle;
+pub use types::*;
+
+/// FFI 接口版本：改接口就加 1（§5.7）。
+pub const FFI_API_VERSION: u32 = 1;
+/// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
+pub const UNIFFI_VERSION: &str = "0.33.0";
