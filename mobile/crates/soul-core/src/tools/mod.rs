@@ -1,0 +1,185 @@
+//! 工具注册表（对应仓库 `tools/registry.mjs`；DESIGN.md §2.12、v0.1 §2.10 的手机端工具清单）。
+//!
+//! - 每个工具注册时**显式登记**能力等级；调用时只能往严里调（[`Tool::call_level`]）；没登记的按 L3；
+//! - 守卫只能否决：能力闸、整体只读、审批票据都在回合循环里先判，工具本身不放行任何东西；
+//! - 整体只读时按「工具 × 动作」判定（[`Tool::read_only_ok`]），表外一律当写操作拒绝；
+//! - 工具结果的落盘形式同仓库：成功是正文，失败是 `[失败] 原因`。
+//!
+//! 这一版（P3）带的工具：沙盒文件工具 `read_file`、`read_file_range`、`write_file`、`edit_file`、`list_dir`、`glob`、`grep`，
+//! `todo_write`、`todo_read`，`ask_user`，`soul_ledger`、`soul_ledger_append`、`soul_health`。
+//! `patch_file`、`soul_echo_*`、`soul_recall`、`soul_frame`、`soul_sessions`、`soul_self`、`soul_context`、`soul_ledger_trace`、
+//! `soul_diagnose`、`report_to_lead`、`web_fetch` 随对应的子系统在后续阶段补上。
+
+pub mod ask;
+pub mod files;
+pub mod soul;
+pub mod todo;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::io::TurnIo;
+use crate::agent::tail::NoteSink;
+use crate::capability::Level;
+use crate::ledger::Ledger;
+use crate::paths::Paths;
+use crate::session::SessionStore;
+
+/// 默认工具超时（仓库 registry 默认 300 秒）。
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    pub ok: bool,
+    /// 成功时是结果正文，失败时是原因。
+    pub content: String,
+}
+
+impl ToolOutput {
+    pub fn ok(content: impl Into<String>) -> Self {
+        Self { ok: true, content: content.into() }
+    }
+
+    pub fn fail(reason: impl Into<String>) -> Self {
+        Self { ok: false, content: reason.into() }
+    }
+
+    /// 落进 tool_result 帧的内容（仓库：`r.ok ? content : '[失败] ' + reason`）。
+    pub fn frame_content(&self) -> String {
+        if self.ok { self.content.clone() } else { format!("[失败] {}", self.content) }
+    }
+}
+
+/// 工具能用到的引擎资源。
+pub struct ToolEnv {
+    pub paths: Paths,
+    pub sessions: Arc<SessionStore>,
+    pub ledger: Arc<Mutex<Ledger>>,
+    /// 整体只读（拿不到单写锁）。
+    pub whole_read_only: bool,
+}
+
+impl ToolEnv {
+    pub fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// 一次调用的上下文。
+pub struct ToolCtx<'a> {
+    pub session_id: &'a str,
+    pub call_id: &'a str,
+    pub env: &'a ToolEnv,
+    pub io: &'a dyn TurnIo,
+    /// 工具的一次性回执交给包尾，不写进会落盘的工具结果（仓库 `runtimeTailSink`）。
+    pub notes: &'a NoteSink,
+    pub cancel: &'a CancellationToken,
+    /// 这次调用核销过审批票据（人在界面上批准了）。
+    pub approved: bool,
+}
+
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    /// JSON Schema。
+    fn parameters(&self) -> Value;
+    /// 显式登记的等级。
+    fn level(&self) -> Level;
+    /// 这次调用按参数要求的等级（只会和登记等级取高者，所以只能往严里调）。
+    fn call_level(&self, _args: &Value) -> Level {
+        Level::L1
+    }
+    /// 可以和别的只读调用同批并发（仓库 `READ_ONLY_PARALLEL_TOOLS` 加参数检查）。
+    fn parallel_safe(&self, _args: &Value) -> bool {
+        false
+    }
+    /// 整体只读时还能用（不写任何东西）。默认不能。
+    fn read_only_ok(&self, _args: &Value) -> bool {
+        false
+    }
+    /// `None` 表示不设超时（等用户回答的工具）。
+    fn timeout(&self) -> Option<Duration> {
+        Some(DEFAULT_TOOL_TIMEOUT)
+    }
+    fn run<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx<'a>) -> BoxFuture<'a, ToolOutput>;
+}
+
+#[derive(Default, Clone)]
+pub struct ToolRegistry {
+    tools: BTreeMap<&'static str, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 注册；名字重复是编程错误。
+    pub fn register(&mut self, t: Arc<dyn Tool>) {
+        let name = t.name();
+        assert!(self.tools.insert(name, t).is_none(), "工具重复注册：{name}");
+    }
+
+    /// 手机端这一版的标准工具集。
+    pub fn standard() -> Self {
+        let mut r = Self::new();
+        for t in files::all() {
+            r.register(t);
+        }
+        r.register(Arc::new(todo::TodoWrite));
+        r.register(Arc::new(todo::TodoRead));
+        r.register(Arc::new(ask::AskUser));
+        r.register(Arc::new(soul::SoulLedger));
+        r.register(Arc::new(soul::SoulLedgerAppend));
+        r.register(Arc::new(soul::SoulHealth));
+        r
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.tools.keys().copied().collect()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.get(name)
+    }
+
+    /// 这次调用需要的等级：没登记的按 L3；登记了的取「登记等级」与「按参数要求的等级」中更高的。
+    pub fn required_level(&self, name: &str, args: &Value) -> Level {
+        match self.tools.get(name) {
+            None => Level::L3,
+            Some(t) => t.level().max(t.call_level(args)),
+        }
+    }
+
+    pub fn parallel_safe(&self, name: &str, args: &Value) -> bool {
+        self.tools.get(name).map(|t| t.parallel_safe(args)).unwrap_or(false)
+    }
+
+    /// 给模型的工具表（按名字排好；soul-llm 发送前还会再规范化一次）。
+    pub fn specs(&self) -> Vec<Value> {
+        self.tools
+            .values()
+            .map(|t| json!({"type": "function", "function": {"name": t.name(), "description": t.description(), "parameters": t.parameters()}}))
+            .collect()
+    }
+}
+
+/// 取字符串参数。
+pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+/// 参数预览（界面与审批弹窗用）：最多 200 字。
+pub fn args_preview(args: &Value) -> String {
+    let s = crate::agent::context::canonical_json(args);
+    let mut out: String = s.chars().take(200).collect();
+    if s.chars().count() > 200 {
+        out.push('…');
+    }
+    out
+}

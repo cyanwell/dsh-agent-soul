@@ -9,10 +9,14 @@
 //! 已实现的范围见 §8：P0 的 `open`、`info` 和运行期开关控制的调试接口（`debug_*`）；
 //! P1 的 `status`、`bootstrap_report`、`ledger_page`、`ledger_append`、`run_doctor`、`debug_stress_ledger`；
 //! P2 的 `providers`、`save_provider`、`remove_provider`、`set_api_key`、`clear_api_key`、`select_model`、
-//! `probe_models`、`test_provider`。
+//! `probe_models`、`test_provider`；
+//! P3 的会话（`list_sessions`、`create_session`、`frames`、`context_stats`、`frame_image`）与回合
+//! （`start_turn`、`active_turns`、`attach_observer`、`pending_resolutions`、`resolve_interrupted`，
+//! `TurnHandle` 的 `steer`、`answer`、`approve`）。
 
 uniffi::setup_scaffolding!();
 
+pub mod backend;
 pub mod callbacks;
 pub mod components;
 pub mod dispatch;
@@ -21,6 +25,7 @@ pub mod error;
 mod logging;
 pub mod providers;
 pub mod turn;
+pub mod turns;
 pub mod types;
 
 pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
@@ -30,7 +35,7 @@ pub use turn::TurnHandle;
 pub use types::*;
 
 /// FFI 接口版本：改接口就加 1（§5.7）。P0 为 1；P1 加了账本、首装报告和快检接口，为 2；
-/// P2 加了供应商与密钥接口、`EngineStatus.llm`，为 3。
-pub const FFI_API_VERSION: u32 = 3;
+/// P2 加了供应商与密钥接口、`EngineStatus.llm`，为 3；P3 加了会话与回合接口、`EngineStatus` 的回合计数，为 4。
+pub const FFI_API_VERSION: u32 = 4;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

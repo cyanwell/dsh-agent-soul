@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  DESIGN.md v0.2 §4.4。P0 只用到 INTERNET；前台服务与通知相关权限在 P3 加入。
+  DESIGN.md v0.2 §4.4、§6.3。
+  P3 起：回合保活用 dataSync 类型的前台服务，回合期间持有 PARTIAL_WAKE_LOCK，常驻通知和提醒要通知权限。
   整个 App 不声明任何 android:process：单进程、单引擎。
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:name=".AgentSoulApp"
@@ -29,5 +34,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".engine.TurnService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

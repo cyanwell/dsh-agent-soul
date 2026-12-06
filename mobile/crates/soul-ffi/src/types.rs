@@ -58,6 +58,125 @@ pub struct EngineStatus {
     pub onboarding_done: bool,
     /// 当前供应商能不能用（P2 起）。
     pub llm: LlmReadiness,
+    /// 正在跑的回合数（P3 起）。
+    pub active_turns: u32,
+    /// 待处理的「续跑 / 放弃」数（P3 起）。
+    pub pending_resolutions: u32,
+}
+
+// —— 会话与帧（P3）——
+
+/// 会话列表的筛选。`archived = true` 列归档的会话（归档在 P5 落地，之前为空）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct SessionFilter {
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SessionSummary {
+    /// `s_` 加 16 位十六进制。
+    pub session_id: String,
+    /// 这个会话写账本用的身份（规范 UUID）。
+    pub actor_uuid: String,
+    pub title: Option<String>,
+    /// 毫秒时间戳。
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// 帧数（含会话头）。
+    pub frames: u64,
+    pub archived: bool,
+    /// 这个会话的写入者是当前主导（lead）。
+    pub is_lead: bool,
+    /// 正在跑的回合 id。
+    pub active_turn: Option<String>,
+}
+
+/// 一帧的轻量视图：翻页只读索引和需要的帧，绝不碰图片原文（§5.2）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FrameView {
+    pub seq: u64,
+    /// 帧类型：`user`、`assistant`、`tool_call`、`tool_result`、`system`、`error`、`event`、`summary`、`session`。
+    pub kind: String,
+    /// system / summary / event 帧的 `kind`。
+    pub sub_kind: Option<String>,
+    /// 毫秒时间戳。
+    pub t: u64,
+    /// 预览文字，最多 4000 字。
+    pub text: String,
+    pub ptr: Option<String>,
+    pub images: u32,
+    pub transient: bool,
+    /// 工具帧的工具名。
+    pub tool_name: Option<String>,
+    /// 用户帧是插话纠偏。
+    pub steer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FramePage {
+    /// 按 seq 升序。
+    pub frames: Vec<FrameView>,
+    /// 前面还有更早的帧。
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ImageInput {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UserInput {
+    pub text: String,
+    /// P5 之前必须为空。
+    pub images: Vec<ImageInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FrameImage {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// 上下文统计。没采样到的一律 `None`（界面显示「未采样」，不显示 0）。
+#[derive(Debug, Clone, Default, PartialEq, uniffi::Record)]
+pub struct ContextStats {
+    pub body_tokens: Option<u64>,
+    pub tail_tokens: Option<u64>,
+    pub trimmed_material: Option<u32>,
+    pub trimmed_rounds: Option<u32>,
+    pub cache_hit_ratio: Option<f64>,
+    /// 和上一次请求的公共前缀占比（本地指纹）。
+    pub prefix_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InterruptKind {
+    /// 回合中断（进程被杀之类）。
+    Interrupted,
+    /// 请求发出后结果不明。
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct InterruptedTurn {
+    pub session_id: String,
+    /// 帧里不记回合 id，这里给 `<会话>#<seq>`。
+    pub turn_id: String,
+    pub kind: InterruptKind,
+    pub last_seq: u64,
+    /// 毫秒时间戳。
+    pub at: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum InterruptAction {
+    /// 续跑（仓库的 allow-retry）。
+    Resume,
+    /// 放弃（仓库的 discarded）。
+    Abandon,
 }
 
 // —— 供应商与密钥（P2）——

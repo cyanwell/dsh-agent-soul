@@ -1,0 +1,69 @@
+//! 用 soul-llm 实现 soul-core 的 `LlmBackend`（只做类型与错误映射）。
+//!
+//! - 重试走 `chat_retry`（3 次，同仓库 `loop.mjs` 的 `chatRetry(…, 3, …)`）：只重试发出前的网络失败、429 和 5xx；
+//! - **发出后结果不明**（等响应超时、连接重置、响应读到一半断开）→ `Unconfirmed`，不重试；
+//!   响应收到了却解析不了（`Decode`）同样当作结果不明：服务商很可能已经处理并计费，重发会重复。
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use soul_core::agent::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, ToolCallReq};
+use soul_llm::body::ChatRequest;
+use soul_llm::error::safe_error_text;
+use soul_llm::sse::Delta;
+use soul_llm::{CallOpts, LlmError};
+use tokio_util::sync::CancellationToken;
+
+use crate::providers::Llm;
+
+pub const CHAT_TRIES: u32 = 3;
+
+pub struct SoulLlm {
+    pub llm: Arc<Llm>,
+}
+
+pub fn map_failure(e: LlmError) -> LlmFailure {
+    match e {
+        LlmError::Cancelled => LlmFailure::Cancelled,
+        e if e.unconfirmed() => LlmFailure::Unconfirmed { detail: safe_error_text(&e.to_string()) },
+        LlmError::Decode(d) => LlmFailure::Unconfirmed { detail: safe_error_text(&format!("响应收到了但解析不了：{d}")) },
+        LlmError::Http { status, excerpt } => LlmFailure::Failed { code: format!("HTTP_{status}"), detail: safe_error_text(&excerpt) },
+        other => LlmFailure::Failed { code: other.code().to_string(), detail: safe_error_text(&other.to_string()) },
+    }
+}
+
+fn usage(u: soul_llm::usage::Usage) -> LlmUsage {
+    LlmUsage {
+        prompt_tokens: u.input_tokens.unwrap_or(0),
+        completion_tokens: u.output_tokens.unwrap_or(0),
+        cached_tokens: u.cache_read_tokens,
+        reasoning_tokens: u.reasoning_tokens.unwrap_or(0),
+    }
+}
+
+impl LlmBackend for SoulLlm {
+    fn chat<'a>(
+        &'a self,
+        req: &'a LlmRequest,
+        on_delta: &'a mut (dyn FnMut(LlmDelta) + Send),
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmReply, LlmFailure>> + Send + 'a>> {
+        Box::pin(async move {
+            let creq = ChatRequest { messages: req.messages.clone(), tools: req.tools.clone(), tail: req.tail.clone() };
+            let mut cb = |d: Delta| match d {
+                Delta::Text(t) => on_delta(LlmDelta::Text(t)),
+                Delta::Reasoning(r) => on_delta(LlmDelta::Reasoning(r)),
+            };
+            match self.llm.client.chat_retry(&creq, &CallOpts::default(), &mut cb, cancel, CHAT_TRIES).await {
+                Ok(r) => Ok(LlmReply {
+                    text: r.text,
+                    reasoning: r.reasoning,
+                    tool_calls: r.tool_calls.into_iter().map(|c| ToolCallReq { id: c.id, name: c.name, args: c.args }).collect(),
+                    usage: r.usage.map(usage),
+                }),
+                Err(e) => Err(map_failure(e)),
+            }
+        })
+    }
+}

@@ -1,0 +1,371 @@
+//! P3 的会话与回合接口（DESIGN.md §5.3「会话」「回合」）。薄桥：语义都在 soul-core 的 `agent` 里。
+//!
+//! - 一个会话同时只跑一个回合，再开返回 `Busy{TURN_ACTIVE}`；整体只读时不开回合（写帧也是写）；
+//! - 回合在引擎自己的运行时上跑；回合结束时**先从活动表移出，再推 on_finished**，
+//!   所以 Kotlin 收到 `on_turn_finished` 时 `active_turns()` 已经不含它（TurnService 据此决定停不停）；
+//! - 中断与「发出后结果不明」永不自动重发：`pending_resolutions` 列出来，用户选了才动。
+
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, MutexGuard};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use futures_util::FutureExt;
+use soul_core::agent::{Outcome, PendingKind, Resolution, TurnInput};
+use soul_core::capability::Origin;
+use soul_core::clock;
+use soul_core::paths::Paths;
+use soul_core::session::{FrameLite, IndexLine, SessionMeta};
+
+use crate::engine::{Inner, SoulEngine};
+use crate::error::SoulError;
+use crate::turn::{FLUSH_INTERVAL, FfiIo, NoopObserver, TurnCore, TurnHandle};
+use crate::callbacks::TurnObserver;
+use crate::types::*;
+
+/// 一页最多多少帧。
+pub const FRAMES_PAGE_MAX: u32 = 200;
+/// 帧预览最多多少字。
+pub const PREVIEW_MAX_CHARS: usize = 4000;
+/// 判定中断时往回看多少帧。
+pub const PENDING_LOOKBACK: usize = 64;
+
+/// 默认人格（P4 起由 SELF 装配替代）。`hub/SELF.md` 存在就用它。
+pub const DEFAULT_PERSONA: &str = "你是 Agent Soul：住在这台手机里、长期存在的一个灵魂。你有自己的账本《墨》（只追加、不能改），\
+记着你做过的事、得到的和失去的。说话直接，先核对证据再下结论；不确定就明说不确定，不编造。";
+
+pub(crate) fn persona(paths: &Paths) -> String {
+    match std::fs::read_to_string(paths.hub().join("SELF.md")) {
+        Ok(s) if !s.trim().is_empty() => format!("===== 自我层（SELF） =====\n{}", s.trim()),
+        _ => DEFAULT_PERSONA.to_string(),
+    }
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn io_err(e: impl std::fmt::Display) -> SoulError {
+    SoulError::Io { detail: e.to_string() }
+}
+
+fn not_found(sid: &str) -> SoulError {
+    SoulError::NotFound { what: format!("会话 {sid}") }
+}
+
+fn summary(inner: &Inner, m: SessionMeta) -> SessionSummary {
+    let lead_actor = inner.ledger().current_lead().and_then(|e| e.actor_session.clone());
+    let active_turn = lock(&inner.turns).values().find(|t| t.session_id == m.id).map(|t| t.turn_id.clone());
+    SessionSummary {
+        is_lead: lead_actor.as_deref() == Some(m.actor_uuid.as_str()),
+        session_id: m.id,
+        actor_uuid: m.actor_uuid,
+        title: m.title,
+        created_at: m.created_ms,
+        updated_at: m.updated_ms,
+        frames: m.frames,
+        archived: false,
+        active_turn,
+    }
+}
+
+fn content_text(v: &Option<serde_json::Value>) -> String {
+    match v {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn frame_view(line: &IndexLine, f: FrameLite) -> FrameView {
+    let text = match f.kind.as_str() {
+        "tool_call" => f.args.as_ref().map(soul_core::agent::context::canonical_json).unwrap_or_default(),
+        "tool_result" => content_text(&f.content),
+        "error" => f.message.clone().unwrap_or_default(),
+        "event" => f.text.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| format!("[事件] {}", f.sub_kind.clone().unwrap_or_default())),
+        _ => f.text.clone().unwrap_or_default(),
+    };
+    let mut text: String = text.chars().take(PREVIEW_MAX_CHARS).collect();
+    if text.len() < f.text.as_deref().map(str::len).unwrap_or(0) {
+        text.push('…');
+    }
+    FrameView {
+        seq: f.seq,
+        kind: f.kind,
+        sub_kind: f.sub_kind,
+        t: f.t,
+        text,
+        ptr: f.ptr,
+        images: line.images,
+        transient: f.transient.unwrap_or(false),
+        tool_name: f.name,
+        steer: f.steer.unwrap_or(false),
+    }
+}
+
+/// 待处理的「续跑 / 放弃」（有缓存）。正在跑回合的会话不算。
+pub(crate) fn pending(inner: &Inner) -> Vec<InterruptedTurn> {
+    if let Some(v) = lock(&inner.pending_cache).as_ref() {
+        return v.clone();
+    }
+    let mut out = Vec::new();
+    for m in inner.sessions.list().unwrap_or_default() {
+        if lock(&inner.turns).values().any(|t| t.session_id == m.id) {
+            continue;
+        }
+        let Ok(recent) = inner.sessions.recent(&m.id, PENDING_LOOKBACK) else { continue };
+        if let Some(p) = soul_core::agent::turn::detect(&recent) {
+            out.push(InterruptedTurn {
+                turn_id: format!("{}#{}", m.id, p.last_seq),
+                session_id: m.id,
+                kind: match p.kind {
+                    PendingKind::Interrupted => InterruptKind::Interrupted,
+                    PendingKind::Unconfirmed => InterruptKind::Unconfirmed,
+                },
+                last_seq: p.last_seq,
+                at: p.at_ms,
+                detail: p.detail,
+            });
+        }
+    }
+    *lock(&inner.pending_cache) = Some(out.clone());
+    out
+}
+
+fn invalidate_pending(inner: &Inner) {
+    lock(&inner.pending_cache).take();
+}
+
+fn outcome_view(o: Outcome) -> (TurnOutcome, Option<ErrorView>) {
+    match o {
+        Outcome::Completed => (TurnOutcome::Completed, None),
+        Outcome::Cancelled => (TurnOutcome::Cancelled, None),
+        Outcome::Failed { code, detail } => (TurnOutcome::Failed, Some(ErrorView { code, detail })),
+        Outcome::Unconfirmed { detail } => (TurnOutcome::Unconfirmed, Some(ErrorView { code: "UNCONFIRMED".into(), detail })),
+        Outcome::StepLimit => (TurnOutcome::StepLimit, None),
+        Outcome::LoopFused { reason } => (TurnOutcome::LoopFused, Some(ErrorView { code: "LOOP_FUSED".into(), detail: reason })),
+    }
+}
+
+impl SoulEngine {
+    /// 开一个回合（用户发消息或续跑）。
+    fn spawn_turn(&self, sid: &str, text: Option<String>, origin: Origin, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
+        let inner = &self.inner;
+        inner.writable()?;
+        if !inner.sessions.exists(sid) {
+            return Err(not_found(sid));
+        }
+        let ready = inner.llm.readiness();
+        if !ready.ready {
+            return Err(SoulError::NotConfigured {
+                code: "PROVIDER_UNCONFIGURED".into(),
+                detail: ready.reason.unwrap_or_else(|| "当前供应商还没配好".into()),
+            });
+        }
+        let mut turns = lock(&inner.turns);
+        if turns.values().any(|t| t.session_id == sid) {
+            return Err(SoulError::busy("TURN_ACTIVE", "这个会话已经有一个回合在跑"));
+        }
+        let n = inner.turn_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let turn_id = format!("t_{}_{n}", &uuid_hex()[..8]);
+        let origin_view = match origin {
+            Origin::User => TurnOrigin::User,
+            Origin::Resume => TurnOrigin::Resume,
+            Origin::Autonomy => TurnOrigin::Autonomy,
+        };
+        let core = TurnCore::new(
+            turn_id.clone(),
+            sid.to_string(),
+            origin_view,
+            clock::now_local_iso(),
+            observer,
+            inner.events.clone(),
+            inner.dispatcher.clone(),
+            Some(inner.tickets.clone()),
+        );
+        turns.insert(turn_id.clone(), core.clone());
+        drop(turns);
+        invalidate_pending(inner);
+        core.post_turn_started(core.brief());
+        core.set_state(TurnState::Queued);
+
+        let (agent, turns, samples, cache) = (inner.agent.clone(), inner.turns.clone(), inner.samples.clone(), inner.pending_cache.clone());
+        let task = core.clone();
+        let sid = sid.to_string();
+        inner.rt().spawn(async move {
+            // 定时把攒着的文本推出去（满 50 毫秒）
+            let fl = task.clone();
+            let flusher = tokio::spawn(async move {
+                while !fl.is_finished() {
+                    tokio::time::sleep(FLUSH_INTERVAL).await;
+                    fl.flush_due();
+                }
+            });
+            let io = FfiIo { core: task.clone() };
+            let input = TurnInput { session_id: sid.clone(), user_text: text, images: vec![], origin, runtime_context: None };
+            let result = AssertUnwindSafe(agent.run(input, &io, &task.cancel)).catch_unwind().await;
+            let (outcome, error, steps) = match result {
+                Ok(r) => {
+                    if let Some(s) = r.sample {
+                        lock(&samples).insert(sid.clone(), s);
+                    }
+                    let (o, e) = outcome_view(r.outcome);
+                    (o, e, r.steps)
+                }
+                Err(_) => {
+                    log::error!("回合 {turn_id} 内部 panic，已拦下");
+                    (TurnOutcome::Failed, Some(ErrorView { code: "INTERNAL".into(), detail: "回合内部错误（已拦下）".into() }), 0)
+                }
+            };
+            lock(&turns).remove(&turn_id);
+            lock(&cache).take();
+            task.finish(outcome, steps, error);
+            flusher.abort();
+        });
+        Ok(TurnHandle::new(core))
+    }
+}
+
+fn uuid_hex() -> String {
+    // 不额外引入随机数依赖：借 soul-core 的会话 id 生成器（v4 UUID）
+    soul_core::session::frame::new_session_id()[2..].to_string()
+}
+
+#[uniffi::export]
+impl SoulEngine {
+    // —— 会话（P3）——
+
+    /// 会话列表，最近更新的在前。归档（P5）之前 `archived = true` 返回空。
+    pub fn list_sessions(&self, filter: SessionFilter) -> Vec<SessionSummary> {
+        if filter.archived {
+            return Vec::new();
+        }
+        self.inner.sessions.list().unwrap_or_default().into_iter().map(|m| summary(&self.inner, m)).collect()
+    }
+
+    /// 新建会话：会话头带这个会话自己的写入者身份 `actorUuid`。
+    pub fn create_session(&self, title: Option<String>) -> Result<SessionSummary, SoulError> {
+        self.inner.writable()?;
+        let m = self.inner.sessions.create(title.as_deref()).map_err(io_err)?;
+        Ok(summary(&self.inner, m))
+    }
+
+    /// 翻页：`before_seq` 之前（不含）的最后 `limit` 帧，按 seq 升序。只读索引和需要的帧，不碰图片原文。
+    pub fn frames(&self, session_id: String, before_seq: Option<u64>, limit: u32) -> Result<FramePage, SoulError> {
+        if !self.inner.sessions.exists(&session_id) {
+            return Err(not_found(&session_id));
+        }
+        let page = self.inner.sessions.page(&session_id, before_seq, limit.clamp(1, FRAMES_PAGE_MAX) as usize).map_err(io_err)?;
+        Ok(FramePage { frames: page.items.into_iter().map(|(l, f)| frame_view(&l, f)).collect(), has_more: page.has_more })
+    }
+
+    /// 上下文统计：没采样到的字段一律 `None`。
+    pub fn context_stats(&self, session_id: String) -> ContextStats {
+        match lock(&self.inner.samples).get(&session_id) {
+            None => ContextStats::default(),
+            Some(s) => ContextStats {
+                body_tokens: Some(s.body_tokens),
+                tail_tokens: Some(s.tail_tokens),
+                trimmed_material: Some(s.trimmed_material),
+                trimmed_rounds: Some(s.trimmed_rounds),
+                cache_hit_ratio: s.cache_hit_ratio,
+                prefix_ratio: s.prefix_ratio,
+            },
+        }
+    }
+
+    /// 按需取原图（聊天页缩略图和灯箱用）。
+    pub fn frame_image(&self, session_id: String, seq: u64, index: u32) -> Result<FrameImage, SoulError> {
+        if !self.inner.sessions.exists(&session_id) {
+            return Err(not_found(&session_id));
+        }
+        let Some((media_type, data)) = self.inner.sessions.frame_image(&session_id, seq, index as usize).map_err(io_err)? else {
+            return Err(SoulError::NotFound { what: format!("{session_id}#{seq} 的第 {index} 张图") });
+        };
+        let bytes = BASE64.decode(data.trim()).map_err(|e| SoulError::invalid("IMAGE_DECODE", "data", format!("图片数据不是合法的 base64：{e}")))?;
+        Ok(FrameImage { media_type, bytes })
+    }
+
+    // —— 回合（P3）——
+
+    /// 发一条消息、开一个回合。事件经 `observer` 推回（§5.2 的顺序保证）。
+    pub fn start_turn(&self, session_id: String, input: UserInput, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
+        if !input.images.is_empty() {
+            return Err(SoulError::invalid("IMAGES_NOT_YET", "images", "图片输入在 P5 落地"));
+        }
+        let text = input.text.trim().to_string();
+        if text.is_empty() {
+            return Err(SoulError::invalid("EMPTY", "text", "消息不能为空"));
+        }
+        self.spawn_turn(&session_id, Some(text), Origin::User, observer)
+    }
+
+    /// 正在跑的回合。
+    pub fn active_turns(&self) -> Vec<TurnBrief> {
+        let mut v: Vec<TurnBrief> = lock(&self.inner.turns).values().map(|t| t.brief()).collect();
+        v.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.turn_id.cmp(&b.turn_id)));
+        v
+    }
+
+    /// 拿正在跑的回合的句柄（界面重建后用：先 `attach_observer`，再用它回答、审批、插话、取消）。
+    pub fn turn_handle(&self, turn_id: String) -> Option<Arc<TurnHandle>> {
+        lock(&self.inner.turns).get(&turn_id).cloned().map(TurnHandle::new)
+    }
+
+    /// 按回合 id 取消（通知上的「停止」用：界面可能已经不在，手里没有句柄）。幂等；没有这个回合返回 NotFound。
+    pub fn cancel_turn(&self, turn_id: String) -> Result<(), SoulError> {
+        match lock(&self.inner.turns).get(&turn_id) {
+            Some(c) => {
+                c.cancel();
+                Ok(())
+            }
+            None => Err(SoulError::NotFound { what: format!("回合 {turn_id}") }),
+        }
+    }
+
+    /// 换上新的 observer（转屏、从通知点回来）：先补发当前状态，再把挂起的 ask_user / 审批原样补发。
+    pub fn attach_observer(&self, turn_id: String, observer: Arc<dyn TurnObserver>) -> Result<(), SoulError> {
+        let core = lock(&self.inner.turns).get(&turn_id).cloned();
+        match core {
+            Some(c) => c.attach(observer),
+            None => Err(SoulError::NotFound { what: format!("回合 {turn_id}") }),
+        }
+    }
+
+    /// 中断的回合、发出后结果不明的请求（永不自动重发，等用户选）。
+    pub fn pending_resolutions(&self) -> Vec<InterruptedTurn> {
+        pending(&self.inner)
+    }
+
+    /// 用户选「续跑」或「放弃」。选续跑返回新的回合句柄（先挂一个空 observer，界面随后 `attach_observer`）。
+    pub fn resolve_interrupted(&self, session_id: String, action: InterruptAction) -> Result<Option<Arc<TurnHandle>>, SoulError> {
+        let inner = &self.inner;
+        inner.writable()?;
+        if !inner.sessions.exists(&session_id) {
+            return Err(not_found(&session_id));
+        }
+        if lock(&inner.turns).values().any(|t| t.session_id == session_id) {
+            return Err(SoulError::busy("TURN_ACTIVE", "这个会话已经有一个回合在跑"));
+        }
+        let r = match action {
+            InterruptAction::Resume => {
+                // 先确认能发，再记处理，免得记了「续跑」却跑不起来
+                let ready = inner.llm.readiness();
+                if !ready.ready {
+                    return Err(SoulError::NotConfigured {
+                        code: "PROVIDER_UNCONFIGURED".into(),
+                        detail: ready.reason.unwrap_or_else(|| "当前供应商还没配好".into()),
+                    });
+                }
+                Resolution::Resume
+            }
+            InterruptAction::Abandon => Resolution::Abandon,
+        };
+        let resolved = inner.agent.resolve(&session_id, r).map_err(io_err)?;
+        invalidate_pending(inner);
+        match (r, resolved) {
+            (Resolution::Resume, Some(_)) => self.spawn_turn(&session_id, None, Origin::Resume, Arc::new(NoopObserver)).map(Some),
+            _ => Ok(None),
+        }
+    }
+}

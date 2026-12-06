@@ -6,9 +6,13 @@
 //!   [`redact`]（写前脱敏）、[`audience`]（受众标签）、[`fsx::applog`]（帧日志）、[`skeleton`] 与 [`ops`]（骨架初始化、
 //!   引导器）、[`placeholder`]（自我层占位符）、[`layers`]（六层与四条判据）、[`authority`]（唯一权威源）、
 //!   [`doctor`]（快检）、[`manifest`]（v3 能力清单）。
+//! - P3：[`session`]（会话帧与索引）、[`agent`]（回合循环、包尾、预算、中断判定）、[`tools`]（工具注册表与工具）、
+//!   [`capability`]（能力闸与审批票据）。
 
+pub mod agent;
 pub mod audience;
 pub mod authority;
+pub mod capability;
 pub mod clock;
 pub mod components;
 pub mod config;
@@ -23,7 +27,9 @@ pub mod paths;
 pub mod placeholder;
 pub mod ptr;
 pub mod redact;
+pub mod session;
 pub mod skeleton;
+pub mod tools;
 
 /// soul-core 的版本号（随 workspace）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
