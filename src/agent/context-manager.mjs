@@ -19,7 +19,9 @@
 //        · 包尾不再并进任何一条历史 user，也不再拼进 system —— 只在请求最后出现一次，下一次重新生成。
 
 import crypto from 'node:crypto';
-import { FRAME } from '../session/frame.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { FRAME, ATTACHMENT_ID_RE, sanitizeAttachmentRef } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
 import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
 
@@ -492,10 +494,56 @@ const DIALOG_FRAME_TYPES = new Set([
   SUMMARY_FRAME_TYPE,
 ]);
 
+export const DELEGATED_TASK_CLOSED_EVENT = 'delegated_task_closed';
+export const COMPANION_BUS_NOTE_EVENT = 'companion_bus_note';
+export const DEFAULT_MAX_ACTIVE_IMAGES = 4;
+export const MAX_PROJECTED_BUS_NOTES_PER_USER = 4;
+export const MAX_BUS_NOTE_CHARS = 120;
+
+function isProjectedClosedEvent(frame) {
+  return Boolean(
+    frame
+    && frame.type === FRAME.EVENT
+    && frame.eventType === DELEGATED_TASK_CLOSED_EVENT
+    && frame.projectedIntoNextUser === true
+    && typeof frame.projectedNote === 'string'
+    && frame.projectedNote.trim().length > 0
+  );
+}
+
+function isProjectedBusNoteEvent(frame) {
+  return Boolean(
+    frame
+    && frame.type === FRAME.EVENT
+    && frame.eventType === COMPANION_BUS_NOTE_EVENT
+    && frame.projectedIntoNextUser === true
+    && typeof frame.projectedNote === 'string'
+    && frame.projectedNote.trim().length > 0
+  );
+}
+
+function clipBusProjectedNote(raw) {
+  const s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  if (s.length <= MAX_BUS_NOTE_CHARS) return s;
+  return s.slice(0, MAX_BUS_NOTE_CHARS - 1) + '…';
+}
+
+function isDialogEligibleFrame(frame) {
+  return Boolean(
+    frame && (
+      DIALOG_FRAME_TYPES.has(frame.type)
+      || isProjectedClosedEvent(frame)
+      || isProjectedBusNoteEvent(frame)
+    )
+  );
+}
+
 /**
  * 选出从最近检查点 summary 帧开始的活跃窗口帧。
  * - 支持 append-only 检查点格式（带有 coveredToSeq：把检查点放在首部，后接 seq > coveredToSeq 的全部热尾与后续新帧）；
  * - 兼容内联老式 summary 帧（无 coveredToSeq：从该 summary 帧位置往后全部保留）。
+ * - 显式放行 `FRAME.EVENT(eventType='delegated_task_closed'|'companion_bus_note', projectedIntoNextUser=true)`，遵守 `seq > coveredToSeq` 且绝不触发 summary 截断。
  * - 保证返回窗口不以孤立的 TOOL_RESULT 开头（防 API 400）。
  */
 export function selectActiveWindowFrames(frames) {
@@ -516,7 +564,7 @@ export function selectActiveWindowFrames(frames) {
   let skippedBeforeCheckpoint = 0;
 
   if (lastSummaryIdx < 0) {
-    selected = list.filter((f) => DIALOG_FRAME_TYPES.has(f.type));
+    selected = list.filter(isDialogEligibleFrame);
   } else {
     checkpoint = list[lastSummaryIdx];
     const coveredToSeq = Number(checkpoint.coveredToSeq);
@@ -529,10 +577,10 @@ export function selectActiveWindowFrames(frames) {
           continue;
         }
         if (Number.isFinite(Number(f.seq)) && Number(f.seq) <= coveredToSeq) {
-          if (DIALOG_FRAME_TYPES.has(f.type)) skippedBeforeCheckpoint += 1;
+          if (isDialogEligibleFrame(f)) skippedBeforeCheckpoint += 1;
           continue;
         }
-        if (DIALOG_FRAME_TYPES.has(f.type)) after.push(f);
+        if (isDialogEligibleFrame(f)) after.push(f);
       }
       // 剔除开头可能残留的孤立 TOOL_RESULT（无对应前置 TOOL_CALL）
       while (after.length && after[0].type === FRAME.TOOL_RESULT) {
@@ -540,8 +588,8 @@ export function selectActiveWindowFrames(frames) {
       }
       selected = [checkpoint, ...after];
     } else {
-      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter((f) => DIALOG_FRAME_TYPES.has(f.type)).length;
-      const after = list.slice(lastSummaryIdx + 1).filter((f) => DIALOG_FRAME_TYPES.has(f.type));
+      skippedBeforeCheckpoint = list.slice(0, lastSummaryIdx).filter(isDialogEligibleFrame).length;
+      const after = list.slice(lastSummaryIdx + 1).filter(isDialogEligibleFrame);
       while (after.length && after[0].type === FRAME.TOOL_RESULT) {
         after.shift();
       }
@@ -958,16 +1006,127 @@ function prependToLastOrPushUser(msgs, text) {
   pushMergedUserMessage(msgs, txt);
 }
 
-/** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
-export function framesToDialogWithMeta(frames, { latestImages = null, anchorUserSeq = null } = {}) {
+function normalizeHydratedImageResult(resolved, fallbackMime) {
+  const defaultMime = String(fallbackMime || 'image/png').trim() || 'image/png';
+  if (!resolved) return { ok: false, reason: 'missing_or_expired' };
+  if (Buffer.isBuffer(resolved) || resolved instanceof Uint8Array) {
+    const buf = Buffer.isBuffer(resolved) ? resolved : Buffer.from(resolved);
+    if (!buf.length) return { ok: false, reason: 'empty_blob' };
+    return {
+      ok: true,
+      block: { type: 'image_url', image_url: { url: `data:${defaultMime};base64,${buf.toString('base64')}` } },
+    };
+  }
+  if (typeof resolved === 'string') {
+    const s = resolved.trim();
+    if (!s) return { ok: false, reason: 'empty_blob' };
+    const url = /^data:[^;]+;base64,.+/i.test(s) ? s : `data:${defaultMime};base64,${s}`;
+    return { ok: true, block: { type: 'image_url', image_url: { url } } };
+  }
+  if (typeof resolved !== 'object') return { ok: false, reason: 'invalid_resolver_result' };
+  if (resolved.ok === false) {
+    return { ok: false, reason: String(resolved.reason || 'missing_or_expired') };
+  }
+  if (resolved.type === 'image_url') {
+    const url = typeof resolved.image_url === 'string'
+      ? resolved.image_url.trim()
+      : (resolved.image_url && typeof resolved.image_url.url === 'string' ? resolved.image_url.url.trim() : '');
+    if (url) return { ok: true, block: { type: 'image_url', image_url: { url } } };
+    return { ok: false, reason: 'invalid_image_url' };
+  }
+  const directUrl = typeof resolved.dataUrl === 'string'
+    ? resolved.dataUrl.trim()
+    : (typeof resolved.url === 'string' ? resolved.url.trim() : '');
+  if (directUrl) {
+    return { ok: true, block: { type: 'image_url', image_url: { url: directUrl } } };
+  }
+  const mime = String(resolved.mime || resolved.mediaType || resolved.mimeType || defaultMime).trim() || defaultMime;
+  if (Buffer.isBuffer(resolved.buffer) || resolved.buffer instanceof Uint8Array) {
+    const buf = Buffer.isBuffer(resolved.buffer) ? resolved.buffer : Buffer.from(resolved.buffer);
+    if (!buf.length) return { ok: false, reason: 'empty_blob' };
+    return {
+      ok: true,
+      block: { type: 'image_url', image_url: { url: `data:${mime};base64,${buf.toString('base64')}` } },
+    };
+  }
+  const b64 = typeof resolved.dataBase64 === 'string'
+    ? resolved.dataBase64.trim()
+    : (typeof resolved.base64 === 'string'
+      ? resolved.base64.trim()
+      : (typeof resolved.data === 'string' ? resolved.data.trim() : ''));
+  if (b64) {
+    return {
+      ok: true,
+      block: { type: 'image_url', image_url: { url: `data:${mime};base64,${b64}` } },
+    };
+  }
+  return { ok: false, reason: String(resolved.reason || 'missing_or_expired') };
+}
+
+function resolveImageAttachmentBlock(ref, frame, { attachmentResolver, attachmentsDir }) {
+  if (!ref || !ATTACHMENT_ID_RE.test(ref.id)) {
+    return { ok: false, reason: 'invalid_ref' };
+  }
+  if (typeof attachmentResolver === 'function') {
+    try {
+      const resolved = attachmentResolver(ref, frame);
+      return normalizeHydratedImageResult(resolved, ref.mime);
+    } catch {
+      return { ok: false, reason: 'resolver_error' };
+    }
+  }
+  const dirStr = typeof attachmentsDir === 'string' ? attachmentsDir.trim() : '';
+  if (dirStr) {
+    const binPath = path.join(dirStr, `${ref.id}.bin`);
+    try {
+      const buf = fs.readFileSync(binPath);
+      if (!buf.length) return { ok: false, reason: 'empty_blob' };
+      return {
+        ok: true,
+        block: {
+          type: 'image_url',
+          image_url: { url: `data:${ref.mime};base64,${buf.toString('base64')}` },
+        },
+      };
+    } catch (err) {
+      const code = err && err.code;
+      return { ok: false, reason: code === 'ENOENT' ? 'blob_missing_on_disk' : 'blob_unreadable' };
+    }
+  }
+  return { ok: false, reason: 'no_resolver_or_dir' };
+}
+
+function formatImageDegradedPlaceholder(ref) {
+  return `[图片附件未水合/已过期: ${ref.id} (${ref.mime}, ${ref.bytes}B)]`;
+}
+
+/**
+ * 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）：
+ * - 检查点单调图像水合：按活跃窗口内时间顺序最多水合 `maxActiveImages`（默认 4）张 `kind==='image'` 附件，
+ *   绝不回溯删除或改写前序轮次已水合的图片（保第 2..N 轮 `prefixStable === true`）；
+ *   超限或磁盘文件已清理/不可读时仅在本条 USER 文本尾追加确定性占位提示，绝不抛错。
+ * - 0-LLM 关窗/总线事件投影：`FRAME.EVENT(delegated_task_closed|companion_bus_note, projectedIntoNextUser=true)`
+ *   暂存 `projectedNote`，仅在遇到下一条真实 `FRAME.USER` 时前置并入；尚无后续 `FRAME.USER` 时绝不产生悬尾 user 消息。
+ * - 同时保留 v2.1.0 PR #45 的内联 `f.images` 最新图恢复与 `dejavu-continuity` 初始化帧投影。
+ */
+export function framesToDialogWithMeta(frames, {
+  latestImages = null,
+  anchorUserSeq = null,
+  attachmentResolver = null,
+  attachmentsDir = null,
+  maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
+} = {}) {
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
   let anchorUserIndex = -1;
   const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
   const hasLatestImages = Array.isArray(latestImages) && latestImages.length > 0;
+  const imageLimit = (maxActiveImages !== null && maxActiveImages !== undefined && Number.isFinite(Number(maxActiveImages)))
+    ? Math.max(0, Math.floor(Number(maxActiveImages)))
+    : DEFAULT_MAX_ACTIVE_IMAGES;
 
-  // 仅保留最新一条带图 user 帧的全部图片（按数组下标定位，避免 seq 缺失时误判）；
-  // 当本轮显式传入 latestImages 时，丢弃历史帧里残留的旧图，只让本轮最新图片进入上下文。
+  // 仅保留最新一条带内联图 user 帧的全部图片（按数组下标定位，避免 seq 缺失时误判）；
+  // 当本轮显式传入 latestImages 时，丢弃历史帧里残留的旧内联图，只让本轮最新图片进入上下文。
   let lastImgIndex = -1;
   if (!hasLatestImages) {
     for (let i = list.length - 1; i >= 0; i--) {
@@ -984,31 +1143,99 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
     }
   }
 
+  let pendingClosureNotes = [];
+  let pendingBusNotes = [];
+  let hydratedImageCount = 0;
+  const degradedAttachments = [];
+
   for (let idx = 0; idx < list.length; idx++) {
     const f = list[idx];
     if (!f) continue;
+
+    if (isProjectedClosedEvent(f)) {
+      pendingClosureNotes.push(f.projectedNote.trim());
+      continue;
+    }
+
+    if (isProjectedBusNoteEvent(f)) {
+      const clipped = clipBusProjectedNote(f.projectedNote);
+      if (clipped) pendingBusNotes.push(clipped);
+      continue;
+    }
+
     switch (f.type) {
       case FRAME.USER: {
-        let keepImgs = null;
+        const userText = String(f.text || '');
+        const closurePrefix = pendingClosureNotes.length
+          ? `[后台委派任务结案摘要]\n${pendingClosureNotes.join('\n')}`
+          : '';
+        pendingClosureNotes = [];
+
+        let busNotesPrefix = '';
+        if (pendingBusNotes.length) {
+          const totalBus = pendingBusNotes.length;
+          const keptBus = pendingBusNotes.slice(-MAX_PROJECTED_BUS_NOTES_PER_USER);
+          const foldedBusCount = totalBus - keptBus.length;
+          const lines = keptBus.map((n) => `- ${n}`);
+          if (foldedBusCount > 0) {
+            lines.unshift(`- （另有 ${foldedBusCount} 条较早的外部推送简记已自动折叠）`);
+          }
+          busNotesPrefix = `[桌宠近期外部推送记录]\n${lines.join('\n')}`;
+        }
+        pendingBusNotes = [];
+
+        const rawAtts = Array.isArray(f.attachments) ? f.attachments : [];
+        const imgsForFrame = [];
+        const fallbackNotes = [];
+
+        for (const rawAtt of rawAtts) {
+          const ref = sanitizeAttachmentRef(rawAtt);
+          if (!ref) {
+            if (rawAtt && typeof rawAtt === 'object' && String(rawAtt.kind || '').trim().toLowerCase() === 'image') {
+              fallbackNotes.push('[图片附件未水合/已过期: invalid]');
+              degradedAttachments.push({ id: null, reason: 'invalid_ref' });
+            }
+            continue;
+          }
+          if (ref.kind !== 'image') {
+            const label = ref.filename ? `${ref.filename} · ${ref.id}` : ref.id;
+            fallbackNotes.push(`[文件附件引用: ${label} (${ref.mime}, ${ref.bytes}B)]`);
+            continue;
+          }
+          if (hydratedImageCount >= imageLimit) {
+            fallbackNotes.push(formatImageDegradedPlaceholder(ref));
+            degradedAttachments.push({ id: ref.id, reason: 'active_cap_reached' });
+            continue;
+          }
+          const resolved = resolveImageAttachmentBlock(ref, f, { attachmentResolver, attachmentsDir });
+          if (resolved.ok && resolved.block) {
+            imgsForFrame.push(resolved.block);
+            hydratedImageCount += 1;
+          } else {
+            fallbackNotes.push(formatImageDegradedPlaceholder(ref));
+            degradedAttachments.push({ id: ref.id, reason: resolved.reason || 'missing_or_expired' });
+          }
+        }
+
         if (idx === lastImgIndex && Array.isArray(f.images) && f.images.length) {
-          const restored = [];
           for (const im of f.images) {
             if (!im || typeof im !== 'object') continue;
             if (im.type === 'image_url' && im.image_url) {
-              restored.push({ type: 'image_url', image_url: im.image_url });
+              imgsForFrame.push({ type: 'image_url', image_url: im.image_url });
             } else if (im.data) {
-              restored.push({
+              imgsForFrame.push({
                 type: 'image',
                 mediaType: String(im.mediaType || im.media_type || 'image/png'),
                 data: String(im.data),
               });
             } else if (im.url) {
-              restored.push({ type: 'image_url', image_url: { url: String(im.url) } });
+              imgsForFrame.push({ type: 'image_url', image_url: { url: String(im.url) } });
             }
           }
-          if (restored.length) keepImgs = restored;
         }
-        pushMergedUserMessage(msgs, f.text || '', keepImgs);
+
+        const combinedText = [closurePrefix, busNotesPrefix, userText, ...fallbackNotes].filter(Boolean).join('\n\n');
+        pushMergedUserMessage(msgs, combinedText, imgsForFrame.length ? imgsForFrame : null);
         if (targetSeq !== null && Number(f.seq) === targetSeq) {
           anchorUserIndex = msgs.length - 1;
         }
@@ -1057,6 +1284,8 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
     }
   }
 
+  const danglingClosureNotesCount = pendingClosureNotes.length;
+
   if (hasLatestImages && msgs.length) {
     let imgIdx = (anchorUserIndex >= 0 && msgs[anchorUserIndex] && msgs[anchorUserIndex].role === 'user')
       ? anchorUserIndex
@@ -1080,12 +1309,18 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
     }
   }
 
-  return { messages: msgs, anchorUserIndex };
+  return {
+    messages: msgs,
+    anchorUserIndex,
+    hydratedImageCount,
+    degradedAttachments,
+    danglingClosureNotesCount,
+  };
 }
 
 /** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
-export function framesToDialogMessages(frames, { latestImages = null } = {}) {
-  return framesToDialogWithMeta(frames, { latestImages }).messages;
+export function framesToDialogMessages(frames, opts = {}) {
+  return framesToDialogWithMeta(frames, opts).messages;
 }
 
 function attachBlocksToUserMessage(msg, matBlock, tailBlock) {
@@ -1429,6 +1664,9 @@ export function prepareHarnessContext({
   ephemeralTail = '',
   anchorUserSeq = null,
   latestImages = null,
+  attachmentResolver = null,
+  attachmentsDir = null,
+  maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
   ephemeralSystemAlerts = '',
   tailSections = [],
   runtimeTail = true,
@@ -1456,6 +1694,12 @@ export function prepareHarnessContext({
     0.98
   );
   const effectiveCacheMode = prefixCacheMode === 'sliding-fold' ? 'sliding-fold' : 'sticky-epoch';
+  // ★ 自动推导暂存附件目录：<dataDir>/attachments（store.root 为 <dataDir>/sessions），保证 loop.mjs 零改动即可端到端水合
+  const effectiveAttachmentsDir = (typeof attachmentsDir === 'string' && attachmentsDir.trim())
+    ? attachmentsDir.trim()
+    : (store && typeof store.root === 'string' && store.root.trim()
+      ? path.join(path.dirname(store.root), 'attachments')
+      : null);
 
   const loadAndProject = () => {
     const raw = (store && typeof store.recent === 'function')
@@ -1474,7 +1718,13 @@ export function prepareHarnessContext({
           stickyHeadChars,
           stickyTailChars,
         });
-    const dialogMeta = framesToDialogWithMeta(projected.frames, { latestImages, anchorUserSeq });
+    const dialogMeta = framesToDialogWithMeta(projected.frames, {
+      latestImages,
+      anchorUserSeq,
+      attachmentResolver,
+      attachmentsDir: effectiveAttachmentsDir,
+      maxActiveImages,
+    });
     const assembled = assembleSixSlotMessages({
       persona,
       manual,
@@ -1533,6 +1783,9 @@ export function prepareHarnessContext({
     skippedBeforeCheckpoint: pass.win.skippedBeforeCheckpoint,
     prefixCacheMode: effectiveCacheMode,
     anchorUserIndex: pass.dialogMeta.anchorUserIndex,
+    hydratedImageCount: pass.dialogMeta.hydratedImageCount,
+    degradedAttachments: pass.dialogMeta.degradedAttachments,
+    danglingClosureNotesCount: pass.dialogMeta.danglingClosureNotesCount,
     foldedTools: {
       count: pass.folded.foldedCount,
       savedChars: pass.folded.savedChars,

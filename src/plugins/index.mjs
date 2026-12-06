@@ -7,6 +7,7 @@
 //      将 `dsh-harness-plugin`、`peer-watchdog-plugin` 及其他内置能力适配插件无缝接入 PluginHost。
 
 import { PLUGIN_ID_RE } from '../kernel/plugin-host.mjs';
+import { createCompanionWhatToEatPlugin } from './companion-what-to-eat.mjs';
 
 /**
  * 将插件模块或描述符标准化为 PluginHost 可直接注册的内置描述符。
@@ -189,6 +190,10 @@ export function createBuiltinPluginDescriptors(deps = {}) {
 
   if (deps.includeTelemetry !== false) {
     pushNormalized(createSoulEchoTelemetryPlugin(), { category: 'telemetry' });
+  }
+
+  if (deps.includeWhatToEat !== false) {
+    pushNormalized(createCompanionWhatToEatPlugin(), { category: 'companion' });
   }
 
   // 预留标准内置插件槽位：由 Lead 按需传入对应模块或工厂函数，避免强耦合未创建文件

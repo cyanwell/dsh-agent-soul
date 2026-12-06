@@ -67,6 +67,24 @@ export const EVENT_WRITE_DOMAIN = Object.freeze({
   ],
   note: '事件账只有这一份；manifest 之外的任何模块都不许 append 这些文件。只读的外来账不复制成第二份权威。',
 });
+
+// ═══════════════════════════════════════════════════════════════════════
+// 〇·二 · 受控多模态附件暂存写域（2026-12-06 · Phase 0）
+//
+// ★ 唯一写者：**core 自己**（src/session/attachment-store.mjs）。
+// ★ 目录固定落在 <AGENT_SOUL_DATA>/attachments，单附件落盘 <id>.bin + <id>.meta.json，
+//   严格经过文件头魔数校验与 8MB 上限约束；对外仅暴露轻量 AttachmentRef（严禁 stagedPath）。
+// ★ 只读模式（AGENT_SOUL_READONLY=1）下 POST /api/attachments/stage 一律返回 SOUL_READONLY 拒绝。
+// ═══════════════════════════════════════════════════════════════════════
+export const ATTACHMENT_WRITE_DOMAIN = Object.freeze({
+  id: 'attachment-stage/2026-12-06',
+  dirRel: 'attachments',
+  dirFrom: 'AGENT_SOUL_DATA',
+  soleWriter: 'agent-soul-core',
+  writerFile: 'src/session/attachment-store.mjs',
+  files: ['<id>.bin', '<id>.meta.json'],
+  note: '受控多模态附件内容寻址暂存域；仅允许经魔数校验的图像原子落盘，TTL 仅清已折叠检查点旧附件或孤儿附件。',
+});
 // ═══════════════════════════════════════════════════════════════════════
 // 一 · MCP：工具 × action
 //
@@ -262,6 +280,12 @@ export const MCP_WRITE_MANIFEST = {
     default: 'state',
     why: 'db/echo-graph-hmm.mjs：state/observe/reset 仅操作会话级内存临时权重（零写盘）；仅显式 action=ack 才向 echo-graph.db 写入 gn.calls + 1',
   },
+  soul_companion_bus: {
+    kind: 'write',
+    on: ['emit', 'ask', 'invoke'],
+    default: 'status',
+    why: 'companion/bus.mjs：action=status/commands 为纯只读状态与指令清单（0 写盘）；action=emit 推桌宠气泡并可向陪伴会话写入 <=120 字 0-LLM 简记帧；action=ask 向陪伴会话发起受控伴聊模型请求；action=invoke 主动触发已注册的 @ 插件指令',
+  },
 };
 
 export const MCP_TOOL_NAMES = Object.keys(MCP_WRITE_MANIFEST);
@@ -375,6 +399,23 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/llm/probe-models': '按协议向指定模型端点发起模型探测（携带鉴权上下文与外呼请求）',
   'POST /api/llm/custom-providers': '增/改/删自定义模型供应商（DPAPI 存密 + 原子写 config.json + 热重载）',
   'POST /api/llm/provider-models': '更新指定供应商的快捷模型清单（原子写 config.json + 热重载）',
+  // ★ Desktop Pet Companion：桌宠独立轻量人格与偏好持久化（绝不修改主 config.json）
+  'POST /api/companion/persona': '保存桌宠独立精简人格文件 <dataDir>/companion-persona.md（可选切换 personaMode）',
+  'POST /api/companion/config': '保存桌宠偏好至 <dataDir>/companion-prefs.json（支持 DPAPI 加密语音密钥）',
+  'POST /api/companion/asr': '转写桌宠按键说话 16kHz WAV 语音（临时文件即时销毁，不留录音残余）',
+  // ★ Phase 1：桌宠双脑路线切换与后台委派固定工作会话控制写面
+  'POST /api/companion/brain-mode': '切换桌宠双脑路线（route_a / route_b）与附身绑定会话，持久化偏好并同步防自扰仲裁状态',
+  'POST /api/companion/delegation/abort': '中止后台委派固定工作会话当前运行任务（可选立即续跑排队任务）',
+  'POST /api/companion/delegation/replace': '覆写替换后台委派固定工作会话中的排队任务',
+  'POST /api/companion/delegation/close-modal': '关闭后台委派任务接管弹窗，写入 0-LLM delegated_task_closed 事件帧并按边界折叠与解除弹窗抑制',
+  // ★ Phase 0：受控多模态附件原始二进制暂存（魔数校验 + 8MB 上限 + 内容寻址原子落盘）
+  'POST /api/attachments/stage': '暂存原始二进制图像附件至 <dataDir>/attachments/<id>.bin 与 <id>.meta.json（只读模式一律拒写 SOUL_READONLY）',
+  // ★ Phase 2：会话级外部只读白名单授权（只读模式按写面拒绝 SOUL_READONLY，严禁授予写权限）
+  'POST /api/companion/grant-read-paths': '向指定会话的只读路径白名单追加经校验的外部文件/目录授权（严禁写权限，只读模式拒绝）',
+  // ★ Live2D 桌宠统一开放总线写面（0-Token 直推 + 陪伴会话模型请求；只读模式一律拒写 SOUL_READONLY）
+  'POST /api/companion/bus/emit': '向 Live2D 桌宠发起 0-Token 直接气泡/动作推送，并向活跃陪伴会话写入 <=120 字 0-LLM 简记帧',
+  'POST /api/companion/bus/ask': '向活跃陪伴会话串行发起受控伴聊模型请求（默认禁委派、限流与免打扰仲裁）',
+  'POST /api/companion/bus/invoke': '主动触发已注册到桌宠开放总线的 @ 插件小指令（支持 0-Token 气泡直推与简记落盘）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -464,6 +505,14 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v2.0.0：图记忆 3D 星图拓扑 / 候选《墨》 / 可选模型与思考强度 / 引擎六槽位与缓存遥测 / 四域存储健康 / 灵魂方舟只读校验 / 应急健康页
   '/api/echo/graph/topology', '/api/echo/hmm/candidates', '/api/models',
   '/api/harness/engine', '/api/storage/health', '/api/ark/verify', '/health-ui',
+  // ★ Desktop Pet Companion：桌宠状态 / 独立轻量人格 / 偏好 / Phase 1 后台委派状态 / Phase 2 只读路径白名单查询 / 开放总线只读状态（0 写盘）
+  '/api/companion', '/api/companion/state', '/api/companion/persona', '/api/companion/config',
+  '/api/companion/delegation/status',
+  '/api/companion/grant-read-paths',
+  '/api/companion/bus/status',
+  '/api/companion/bus/commands',
+  // ★ Phase 0：受控多模态附件只读二进制回取（GET /api/attachments/:id）：0 写盘，且全方法强制 header-only x-soul-token 鉴权（严禁 query ?token=）
+  '/api/attachments',
 ];
 
 /**

@@ -135,6 +135,10 @@ export class SessionStore {
     this.listAt = 0;
     /** 会话清单缓存的形状戳（见 #rootStamp）—— 对不上就重扫 */
     this.metaStamp = null;
+    /** O(1) 实时元信息覆写（append 写入后立即同步 bytes/mtime，免受 _sessions.meta.jsonl 静态目录戳陈旧影响） */
+    this.metaOverrides = new Map();
+    /** 会话元信息单调递增版本号：create / append / archive / restore / remove 时自增，供 HTTP 层零延迟失效列表缓存 */
+    this.metaRev = 0;
     /**
      * 索引缓存文件 —— 把 1007 个 index.jsonl 拼成一个大文件，启动读一次。
      * ★ 实测：逐目录读 1006 个文件 + 15 万次 JSON.parse = 6.9 秒；
@@ -186,12 +190,16 @@ export class SessionStore {
     const d = this.dir(id);
     fs.mkdirSync(d, { recursive: true });
 
-    const header = sessionHeader(id, cwd, preset || null);
-    fs.writeFileSync(path.join(d, 'frames.jsonl'), JSON.stringify(header) + '\n', 'utf8');
+    const cleanTitle = typeof o.title === 'string' ? o.title.trim() : '';
+    const header = sessionHeader(id, cwd, preset || null, cleanTitle || undefined);
+    const headerLine = JSON.stringify(header) + '\n';
+    fs.writeFileSync(path.join(d, 'frames.jsonl'), headerLine, 'utf8');
     fs.writeFileSync(path.join(d, 'index.jsonl'), '', 'utf8');
 
     this.cache.set(id, { header, frames: [header], nextSeq: 1, stamp: this.#stamp(id) });
+    this.metaOverrides.set(id, { mtime: header.t, bytes: Buffer.byteLength(headerLine, 'utf8') });
     this.listCache = null;
+    this.metaRev += 1;
     return header;
   }
 
@@ -226,10 +234,11 @@ export class SessionStore {
     }
     const cached = this.#loadMetaCache(stamp);
     if (cached && !(opts && opts.fresh)) {
-      this.listCache = cached;
+      const merged = this.#applyMetaOverrides(cached);
+      this.listCache = merged;
       this.listAt = now;
       this.metaStamp = stamp;
-      return cached;
+      return merged;
     }
 
     const out = [];
@@ -237,11 +246,31 @@ export class SessionStore {
       const m = this.#metaOf(name);
       if (m) out.push(m);
     }
-    out.sort((a, b) => b.mtime - a.mtime);
-    this.listCache = out;
+    const merged = this.#applyMetaOverrides(out);
+    merged.sort((a, b) => b.mtime - a.mtime);
+    this.listCache = merged;
     this.listAt = now;
     this.metaStamp = stamp;
-    this.#saveMetaCache(out, stamp);
+    this.#saveMetaCache(merged, stamp);
+    return merged;
+  }
+
+  /** 将 append/create 产生的 O(1) 实时 mtime/bytes 覆写合入会话列表，确保活跃会话立刻浮顶且体积准确。 */
+  #applyMetaOverrides(list) {
+    if (!this.metaOverrides || this.metaOverrides.size === 0) return list;
+    let touched = false;
+    const out = list.map((m) => {
+      const ov = m && m.id ? this.metaOverrides.get(m.id) : null;
+      if (!ov) return m;
+      const nextMtime = Math.max(Number(m.mtime) || 0, ov.mtime || 0);
+      const nextBytes = Math.max(Number(m.bytes) || 0, ov.bytes || 0);
+      if (nextMtime !== m.mtime || nextBytes !== m.bytes) {
+        touched = true;
+        return { ...m, mtime: nextMtime, bytes: nextBytes };
+      }
+      return m;
+    });
+    if (touched) out.sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0));
     return out;
   }
 
@@ -317,7 +346,16 @@ export class SessionStore {
       //   因为其中一个会话是 308MB。改成只读头 4KB 后掉到 130ms。
       const h = JSON.parse(got.line);
       if (h.type !== FRAME.SESSION) return null;
-      return { id: h.id, cwd: h.cwd, persona: h.persona, createdAt: h.t, mtime: got.mtimeMs, bytes: got.size };
+      const title = typeof h.title === 'string' && h.title.trim() ? h.title.trim() : undefined;
+      return {
+        id: h.id,
+        cwd: h.cwd,
+        persona: h.persona,
+        ...(title ? { title } : {}),
+        createdAt: h.t,
+        mtime: got.mtimeMs,
+        bytes: got.size,
+      };
     } catch { return null; }
   }
 
@@ -1225,7 +1263,12 @@ export class SessionStore {
     }
 
     const frame = { seq, t: nowMs(), type, ...clean };
-    this.#appendFrame(id, frame);
+    const writtenBytes = this.#appendFrame(id, frame);
+    this.metaOverrides.set(id, {
+      mtime: frame.t,
+      bytes: Math.max(0, sz) + (Number.isFinite(writtenBytes) ? writtenBytes : 0),
+    });
+    this.metaRev += 1;
     if (!useTailSeq) {
       const e = this.cache.get(id);
       if (e) { e.frames.push(frame); e.nextSeq = seq + 1; e.stamp = this.#stamp(id); }
@@ -1332,9 +1375,11 @@ export class SessionStore {
     this.cache.delete(sid);
     this.ix.delete(sid);
     this.dirtySessions.delete(sid);
+    this.metaOverrides.delete(sid);
     this.listCache = null;
     this.listAt = 0;
     this.metaStamp = null;
+    this.metaRev += 1;
     this.ixDirty = true;
     this.ixRev = (this.ixRev || 0) + 1;
   }
@@ -1496,7 +1541,9 @@ export class SessionStore {
   }
 
   #appendFrame(id, frame) {
-    fs.writeSync(this.#wfd(id, 'frames'), JSON.stringify(frame) + '\n');
+    const line = JSON.stringify(frame) + '\n';
+    fs.writeSync(this.#wfd(id, 'frames'), line);
+    const writtenBytes = Buffer.byteLength(line, 'utf8');
 
     // ★ 索引就在这一步产生 —— 同一次写入，不是事后扫描
     // ★ 截断到 500 字符：索引是「门牌」，不是原文。
@@ -1511,6 +1558,7 @@ export class SessionStore {
       this.#ixPush(id, row);
       this.ixDirty = true;
     }
+    return writtenBytes;
   }
 
   /** 取最近 n 帧（上下文组装用；大会话走轻量尾读，不把整文件加载进 V8 堆） */

@@ -26,6 +26,17 @@ import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
 import { DeclWindow } from './decl-window.mjs';
+import {
+  DELEGATE_TOOL_NAME,
+  mapDelegateEmotionToAction,
+  resolveCompanionTurnProfile,
+  resolveCompanionDataDir,
+} from '../companion/profile.mjs';
+import {
+  createStreamingActionTagFilter,
+  parseCompanionReply,
+} from '../companion/reply-parser.mjs';
+import { createCompanionMood } from '../companion/mood-lite.mjs';
 
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
@@ -386,7 +397,9 @@ export class AgentLoop {
    * 与尾部瞬态上下文 ephemeralTail（动态时钟/gapMinutes/水位），严禁把实时时钟或水位写入 ①②③！
    */
   #buildSixSlotParts(sessionId, opts = {}) {
-    const p = this.personaText();
+    const comp = (opts && opts.companion) || null;
+    const useCustomCompanionPersona = Boolean(comp && !comp.inheritMainPersona);
+    const p = useCustomCompanionPersona ? '' : this.personaText();
     const wantDynamic = Boolean(opts && opts.computeEphemeralTail);
     const selfEnv = {
       at: (opts && opts.frozenAt instanceof Date) ? opts.frozenAt : new Date(),
@@ -394,26 +407,34 @@ export class AgentLoop {
       gapMinutes: Number.isFinite(this.__idleMs) ? Math.round(this.__idleMs / 60000) : undefined,
       lastNote: this.__lastNote,
     };
-    const { staticText: selfSkeleton, liveText: selfLive } = splitStaticAndLiveSelf(
-      this.__selfLayer,
-      selfEnv,
-      wantDynamic
-    );
+    const { staticText: selfSkeleton, liveText: selfLive } = useCustomCompanionPersona
+      ? { staticText: '', liveText: '' }
+      : splitStaticAndLiveSelf(this.__selfLayer, selfEnv, wantDynamic);
 
-    // Slot ① persona：静态 SELF 骨架 + 人格 / 长期约定（严禁实时时间戳/gapMinutes/动态水位，永不剪裁）
-    const personaParts = [];
-    if (selfSkeleton) personaParts.push('===== 自我层（SELF） =====\n' + selfSkeleton);
-    if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
-    const slotPersona = personaParts.join('\n\n');
+    // Slot ① persona：普通模式为静态 SELF 骨架 + 人格；桌宠 custom 模式仅用独立精简人格，不沿用主会话工程正文
+    let slotPersona = '';
+    if (useCustomCompanionPersona) {
+      slotPersona = String(comp.slotPersonaText || '').trim();
+    } else {
+      const personaParts = [];
+      if (selfSkeleton) personaParts.push('===== 自我层（SELF） =====\n' + selfSkeleton);
+      if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
+      slotPersona = personaParts.join('\n\n');
+    }
 
-    // Slot ② manual：基础行为协议 + 字典序规范化工具清单（随工具集慢变，永不剪裁）
-    const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
-      '需要调用工具时直接调用；不需要时直接用中文回答。';
-    const reg = (opts && opts.tools) || this.tools;
-    const toolLine = reg && reg.tools && reg.tools.size
-      ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
-      : '\n\n当前没有注册任何工具。';
-    const slotManual = base + toolLine;
+    // Slot ② manual：基础行为协议 + 工具清单（桌宠陪伴轨使用静态冻结口语协议 + Few-shot，严禁变动）
+    let slotManual = '';
+    if (comp && comp.slotManualText) {
+      slotManual = String(comp.slotManualText);
+    } else {
+      const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
+        '需要调用工具时直接调用；不需要时直接用中文回答。';
+      const reg = (opts && opts.tools) || this.tools;
+      const toolLine = reg && reg.tools && reg.tools.size
+        ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
+        : '\n\n当前没有注册任何工具。';
+      slotManual = base + toolLine;
+    }
 
     // Slot ③ index：慢变会话索引 / 调用方给的规则上下文（严禁实时时钟/水位/记忆召回）
     const indexParts = [];
@@ -423,6 +444,9 @@ export class AgentLoop {
     // ★ 包尾改造：HMM 活跃链（记忆召回）与问答状态会随话题、随问答变化 ——
     //   放在 ③ 里一变就让 system 起的整段前缀失效，所以一律交给包尾（tailSections），每次请求重新生成。
     const tailSections = [];
+    if (comp && comp.moodTailSection) {
+      tailSections.push(comp.moodTailSection);
+    }
     try {
       const disp = this.__hmmDispatcher;
       if (disp && typeof disp.getLoadedChainBlock === 'function') {
@@ -430,22 +454,24 @@ export class AgentLoop {
         if (chainBlock) tailSections.push({ id: 'hmm-chain', text: chainBlock });
       }
     } catch { /* ignore */ }
-    try {
-      const st = globalThis.__questionStore;
-      if (st && typeof st.digest === 'function') {
-        const d = st.digest(sessionId);
-        const rows = [];
-        for (const q of d.answered || []) rows.push('·（已回答）问：' + q.question + '　→ 答：' + q.answer);
-        for (const q of d.open || []) rows.push('·（还没答）问：' + q.question);
-        if (rows.length) {
-          tailSections.push({
-            id: 'questions',
-            text: '===== 你问过的问题 =====\n' + rows.join('\n')
-              + '\n（★ 答案是**人给的**，可以当事实用；还没答的不要自己替他答。）',
-          });
+    if (!comp) {
+      try {
+        const st = globalThis.__questionStore;
+        if (st && typeof st.digest === 'function') {
+          const d = st.digest(sessionId);
+          const rows = [];
+          for (const q of d.answered || []) rows.push('·（已回答）问：' + q.question + '　→ 答：' + q.answer);
+          for (const q of d.open || []) rows.push('·（还没答）问：' + q.question);
+          if (rows.length) {
+            tailSections.push({
+              id: 'questions',
+              text: '===== 你问过的问题 =====\n' + rows.join('\n')
+                + '\n（★ 答案是**人给的**，可以当事实用；还没答的不要自己替他答。）',
+            });
+          }
         }
-      }
-    } catch { /* ignore */ }
+      } catch { /* ignore */ }
+    }
     if (opts && opts.extraSystemContext && String(opts.extraSystemContext).trim()) {
       indexParts.push(String(opts.extraSystemContext).trim());
     }
@@ -504,23 +530,97 @@ export class AgentLoop {
    */
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
-    const activeTools = (turnOpts && turnOpts.tools) || this.tools;
+    const isCompanionTurn = String((turnOpts && turnOpts.profile) || '').trim().toLowerCase() === 'companion';
+    const rawBaseTools = (turnOpts && turnOpts.tools) || this.tools;
     const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
     const savedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
 
-    const resolvedProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined;
-    const resolvedModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined;
+    let resolvedProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined;
+    let resolvedModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined;
     const rawEffort = (turnOpts && turnOpts.reasoningEffort !== undefined)
       ? turnOpts.reasoningEffort
       : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : savedModelCfg.reasoningEffort);
-    const resolvedEffort = rawEffort !== undefined && rawEffort !== '' ? normalizeReasoningEffort(rawEffort) : undefined;
+    let resolvedEffort = rawEffort !== undefined && rawEffort !== '' ? normalizeReasoningEffort(rawEffort) : undefined;
     const signal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
+
+    const probeCallOpts = {
+      ...baseLlmCallOpts,
+      ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+    };
+    const probeProfile = this.llm && typeof this.llm.resolveProfile === 'function'
+      ? this.llm.resolveProfile(probeCallOpts)
+      : {
+          id: resolvedProvider || (this.llm && this.llm.provider) || '',
+          protocol: (this.llm && this.llm.protocol) || 'openai',
+          model: resolvedModel || (this.llm && this.llm.model) || '',
+          reasoningEffort: resolvedEffort || 'off',
+        };
+
+    // ★ Desktop Pet Companion 轨：独立轻量人格 + v41f/DeepSeek 五重短回复适配 + 工具裁剪
+    let companionCtx = null;
+    let companionMood = null;
+    if (isCompanionTurn) {
+      companionCtx = resolveCompanionTurnProfile({
+        config: this.config,
+        baseTools: rawBaseTools,
+        effectiveProfile: probeProfile,
+        turnOpts,
+      });
+      if (!resolvedProvider && companionCtx.modelOverride && companionCtx.modelOverride.provider) {
+        resolvedProvider = companionCtx.modelOverride.provider;
+      }
+      if (!resolvedModel && companionCtx.modelOverride && companionCtx.modelOverride.model) {
+        resolvedModel = companionCtx.modelOverride.model;
+      }
+      // 模型覆写生效后重算一次 v41f 适配参数
+      if (resolvedProvider || resolvedModel) {
+        const reProbe = this.llm && typeof this.llm.resolveProfile === 'function'
+          ? this.llm.resolveProfile({
+              ...probeCallOpts,
+              ...(resolvedProvider ? { provider: resolvedProvider } : {}),
+              ...(resolvedModel ? { model: resolvedModel } : {}),
+            })
+          : { ...probeProfile, id: resolvedProvider || probeProfile.id, model: resolvedModel || probeProfile.model };
+        companionCtx = resolveCompanionTurnProfile({
+          config: this.config,
+          baseTools: rawBaseTools,
+          effectiveProfile: reProbe,
+          turnOpts,
+        });
+      }
+      resolvedEffort = companionCtx.llmParams.reasoningEffort;
+      if (companionCtx.enableMood) {
+        companionMood = createCompanionMood({ dataDir: resolveCompanionDataDir(this.config) });
+        try {
+          const tail = this.store.recent(sessionId, 8);
+          for (let i = tail.length - 1; i >= 0; i--) {
+            if (tail[i] && tail[i].type === FRAME.USER && tail[i].text) {
+              companionMood.observe(String(tail[i].text), { readonly: readonlyEnabled() });
+              break;
+            }
+          }
+          companionCtx.moodTailSection = companionMood.tailSection();
+        } catch { /* 心情推算异常绝不阻塞陪伴对话 */ }
+      }
+    }
+
+    const activeTools = companionCtx ? companionCtx.tools : rawBaseTools;
+    const rawExplicitMaxTokens = turnOpts && turnOpts.maxOutputTokens !== undefined
+      ? Number(turnOpts.maxOutputTokens)
+      : (baseLlmCallOpts.maxTokens !== undefined ? Number(baseLlmCallOpts.maxTokens) : NaN);
+    const resolvedMaxTokens = companionCtx
+      ? companionCtx.llmParams.maxTokens
+      : (Number.isFinite(rawExplicitMaxTokens) && rawExplicitMaxTokens > 0 ? Math.floor(rawExplicitMaxTokens) : undefined);
 
     const mergedLlmCall = {
       ...baseLlmCallOpts,
       ...(resolvedProvider ? { provider: resolvedProvider } : {}),
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+      ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
+      ...(companionCtx ? { temperature: companionCtx.llmParams.temperature } : {}),
       promptCacheKey: (turnOpts && turnOpts.promptCacheKey) || baseLlmCallOpts.promptCacheKey || ('soul:' + sessionId),
       ...(signal ? { signal } : {}),
     };
@@ -536,7 +636,9 @@ export class AgentLoop {
           reasoningEffort: resolvedEffort || 'off',
         };
 
-    const budget = resolveStepBudget(turnOpts, this.config);
+    const budget = companionCtx
+      ? { unlimited: false, maxSteps: companionCtx.maxSteps, stepCap: companionCtx.maxSteps }
+      : resolveStepBudget(turnOpts, this.config);
     const { unlimited, maxSteps, stepCap } = budget;
 
     const rawRepeatLimit = turnOpts && turnOpts.loopRepeatLimit !== undefined
@@ -562,12 +664,16 @@ export class AgentLoop {
 
     // 既视感 3.0 插件解耦接入：新会话初始化仅首轮一次性注入，以普通上下文帧落盘
     // （FRAME.SYSTEM kind='dejavu-continuity'），并入首轮对话历史，与其余上下文等同，
-    // 在触发压缩检查点或预算裁剪时按普通历史正常压缩
+    // 在触发压缩检查点或预算裁剪时按普通历史正常压缩；
+    // 桌宠独立人格模式默认不注入主会话连续性初始化，保持最简行为逻辑
     const pluginHost = this.__pluginHost || globalThis.__pluginHost || null;
-    const continuitySvc = this.__dejavuContinuity
-      || (pluginHost && typeof pluginHost.getService === 'function'
-        ? pluginHost.getService('dejavuContinuity')
-        : null);
+    const allowContinuityInit = !companionCtx || companionCtx.inheritMainPersona;
+    const continuitySvc = allowContinuityInit
+      ? (this.__dejavuContinuity
+        || (pluginHost && typeof pluginHost.getService === 'function'
+          ? pluginHost.getService('dejavuContinuity')
+          : null))
+      : null;
     if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
       try {
         const existing = this.store.recent(sessionId, 40);
@@ -685,6 +791,7 @@ export class AgentLoop {
     const turnFrozenAt = new Date();
     const frozenEphemeralTail = this.#buildSixSlotParts(sessionId, {
       tools: activeTools,
+      companion: companionCtx,
       computeEphemeralTail: true,
       frozenAt: turnFrozenAt,
     }).ephemeralTail;
@@ -839,6 +946,7 @@ export class AgentLoop {
       const canonicalSpecs = canonicalizeTools(rawSpecs);
       const headerSlots = this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
+        companion: companionCtx,
         sessionIndex: rawSessionIndex,
         extraSystemContext: rawExtraCtx,
         computeEphemeralTail: false,
@@ -908,9 +1016,9 @@ export class AgentLoop {
         tailSections: stepTailSections,
         runtimeTail: true,
         prefixCacheMode: prefixCacheModeCfg,
-        maxFrames: Math.max(maxFramesCfg, 160),
+        maxFrames: companionCtx ? Math.min(maxFramesCfg, 36) : Math.max(maxFramesCfg, 160),
         maxTokens: maxTokensCfg,
-        keepTailFrames: keepTailCfg,
+        keepTailFrames: companionCtx ? Math.min(keepTailCfg, 10) : keepTailCfg,
         keepRawTail: keepRawTailCfg,
         foldToolChars: foldToolCharsCfg,
         compactWatermarkRatio: watermarkRatioCfg,
@@ -967,11 +1075,50 @@ export class AgentLoop {
         ? createProcessGuard(this.config.huanqi && this.config.huanqi.processGuardOptions)
         : null;
 
+      const isDelegateOnlyCompanion = Boolean(companionCtx && companionCtx.toolPolicy === 'delegate-only');
+      const bufferedDelegateTextDeltas = [];
+      let bufferedDelegateAction = null;
+
+      const actionTagFilter = (companionCtx && companionCtx.enableActionTag)
+        ? createStreamingActionTagFilter((act) => {
+            const actionEv = {
+              kind: 'companion_action',
+              sessionId,
+              action: act.action,
+              shy: Boolean(act.shy),
+              source: act.source || 'tag',
+            };
+            if (isDelegateOnlyCompanion) {
+              // ★ 路线 A 流式缓冲动作事件：待确认未命中 delegate_to_backend 后再释放，杜绝动作双发
+              bufferedDelegateAction = actionEv;
+              return;
+            }
+            emit(actionEv);
+          })
+        : null;
+
       let result;
       try {
         result = await callLlmWithAbort(messages, canonicalSpecs, (ch) => {
           if (signal && signal.aborted) return;
-          if (ch.type === 'text') obs.text += ch.delta;
+          if (ch.type === 'text') {
+            obs.text += ch.delta;
+            if (actionTagFilter) {
+              const cleanDelta = actionTagFilter.push(ch.delta);
+              if (cleanDelta) {
+                if (isDelegateOnlyCompanion) {
+                  bufferedDelegateTextDeltas.push(cleanDelta);
+                } else {
+                  emit({ kind: 'delta', type: 'text', delta: cleanDelta });
+                }
+              }
+              return;
+            }
+            if (isDelegateOnlyCompanion) {
+              if (ch.delta) bufferedDelegateTextDeltas.push(ch.delta);
+              return;
+            }
+          }
           if (ch.type === 'reasoning') obs.reasoning += ch.delta;
           emit({ kind: 'delta', ...ch });
           if (guard && ch.type === 'reasoning') {
@@ -983,6 +1130,16 @@ export class AgentLoop {
             }
           }
         }, runtimeTail);
+        if (actionTagFilter) {
+          const tailDelta = actionTagFilter.flush();
+          if (tailDelta) {
+            if (isDelegateOnlyCompanion) {
+              bufferedDelegateTextDeltas.push(tailDelta);
+            } else {
+              emit({ kind: 'delta', type: 'text', delta: tailDelta });
+            }
+          }
+        }
         if (guard) {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
@@ -1154,13 +1311,225 @@ export class AgentLoop {
         obs.reasoning = String(result.reasoning);
       }
 
-      // 落 assistant 帧（有正文或有推理都记）
-      if (result.text || result.reasoning) {
+      // ★ Phase 1 路线 A（C1 单轮规范化落帧）：必须在落 result.text 之前拦截 delegate_to_backend
+      //   1. 合并抑制同轮先吐出的 result.text，绝不双写 FRAME.ASSISTANT 或重复发 text SSE；
+      //   2. 绝不向前台写入 FRAME.TOOL_CALL / FRAME.TOOL_RESULT（根除四协议 400 与跨轮串台）；
+      //   3. 仅落 1 条标准 FRAME.ASSISTANT + 1 条无 text 字段的审计 FRAME.EVENT 并立刻终止本轮。
+      const rawToolCalls = Array.isArray(result && result.toolCalls) ? result.toolCalls : [];
+      const delegateCall = isDelegateOnlyCompanion
+        ? rawToolCalls.find((tc) => tc && tc.name === DELEGATE_TOOL_NAME)
+        : null;
+
+      if (delegateCall) {
+        const rawArgs = (delegateCall.args && typeof delegateCall.args === 'object' && !Array.isArray(delegateCall.args))
+          ? delegateCall.args
+          : {};
+        const argsTruncated = typeof rawArgs.__raw === 'string' && rawArgs.__raw.length > 0;
+        const rawReply = (!argsTruncated && typeof rawArgs.reply_to_user === 'string')
+          ? rawArgs.reply_to_user.trim()
+          : '';
+        let warning = null;
+        let finalReply = '';
+        if (argsTruncated) {
+          warning = 'delegate_args_truncated';
+          finalReply = '好，我这就去后台帮你处理一下。';
+        } else if (rawReply) {
+          const parsedReply = parseCompanionReply(rawReply, {
+            maxBubbleChars: companionCtx.llmParams.softMaxChars * 2,
+          });
+          finalReply = parsedReply.cleanText || rawReply;
+        } else {
+          warning = 'delegate_reply_empty';
+          finalReply = '好，我这就去后台帮你处理一下。';
+        }
+
+        const { emotion, action, shy } = mapDelegateEmotionToAction(argsTruncated ? 'think' : rawArgs.emotion);
+        const suppressedDuplicateText = Boolean(String((result && result.text) || '').trim());
+
+        let rawUserInput = '';
+        let attachments = [];
+        const recentTurns = [];
+        try {
+          const recentFrames = (this.store && typeof this.store.recent === 'function')
+            ? this.store.recent(sessionId, 40)
+            : [];
+          let latestUserIdx = -1;
+          for (let i = recentFrames.length - 1; i >= 0; i--) {
+            if (recentFrames[i] && recentFrames[i].type === FRAME.USER) {
+              latestUserIdx = i;
+              break;
+            }
+          }
+          if (latestUserIdx >= 0) {
+            const latestUser = recentFrames[latestUserIdx];
+            rawUserInput = String(latestUser.text || '');
+            if (Array.isArray(latestUser.attachments) && latestUser.attachments.length) {
+              attachments = latestUser.attachments.map((a) => ({ ...a }));
+            }
+            const priorDialog = [];
+            for (let i = latestUserIdx - 1; i >= 0 && priorDialog.length < 6; i--) {
+              const f = recentFrames[i];
+              if (!f) continue;
+              if (f.type === FRAME.USER || f.type === FRAME.ASSISTANT) {
+                const txt = String(f.text || '').trim();
+                if (txt) {
+                  priorDialog.push({
+                    role: f.type === FRAME.USER ? 'user' : 'assistant',
+                    text: txt,
+                    ...(Number.isFinite(Number(f.seq)) ? { seq: Number(f.seq) } : {}),
+                  });
+                }
+              }
+            }
+            priorDialog.reverse();
+            recentTurns.push(...priorDialog);
+          }
+        } catch { /* ignore */ }
+        if (!attachments.length && Array.isArray(turnOpts?.attachments) && turnOpts.attachments.length) {
+          attachments = turnOpts.attachments.map((a) => ({ ...a }));
+        }
+
+        let receipt = null;
+        if (turnOpts && typeof turnOpts.onDelegateToBackend === 'function') {
+          try {
+            receipt = await Promise.resolve(turnOpts.onDelegateToBackend({
+              foregroundSid: sessionId,
+              rawUserInput,
+              recentTurns,
+              attachments,
+              emotion,
+              replyToUser: finalReply,
+            }));
+          } catch (err) {
+            receipt = {
+              accepted: false,
+              queueStatus: 'error',
+              rejectedReason: String((err && err.message) || err),
+            };
+          }
+        }
+
+        const taskId = (receipt && typeof receipt.taskId === 'string' && receipt.taskId.trim())
+          ? receipt.taskId.trim()
+          : ('dt_' + crypto.randomBytes(6).toString('hex'));
+        const workerSid = (receipt && typeof receipt.workerSid === 'string' && receipt.workerSid.trim())
+          ? receipt.workerSid.trim()
+          : null;
+        const accepted = receipt ? (receipt.accepted !== false) : true;
+        const queueStatus = (receipt && typeof receipt.queueStatus === 'string' && receipt.queueStatus.trim())
+          ? receipt.queueStatus.trim()
+          : (accepted ? 'accepted' : 'rejected');
+        const queueState = (receipt && receipt.queueState !== undefined) ? receipt.queueState : null;
+        const rejectedReason = (receipt && receipt.rejectedReason) ? String(receipt.rejectedReason) : null;
+
+        const companionActionMeta = {
+          action,
+          emotion,
+          shy,
+          source: 'delegate_tool',
+        };
+
         this.store.append(sessionId, FRAME.ASSISTANT, {
-          text: result.text,
-          ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+          text: finalReply,
+          companionAction: companionActionMeta,
+          delegatedTaskId: taskId,
         });
-        if (result.text) { lastText = result.text; emit({ kind: 'text', text: result.text }); }
+        // 严禁填写 text 字段，防污染 index.jsonl 与 ECHO 原文检索
+        this.store.append(sessionId, FRAME.EVENT, {
+          eventType: 'delegated_task_opened',
+          delegatedTaskId: taskId,
+          emotion,
+          workerSid,
+          queueStatus,
+          ...(accepted === false ? { accepted: false } : {}),
+          ...(rejectedReason ? { rejectedReason } : {}),
+          ...(suppressedDuplicateText ? { suppressedDuplicateText: true } : {}),
+          ...(warning ? { warning, argsTruncated } : {}),
+        });
+
+        emit({
+          kind: 'companion_action',
+          sessionId,
+          action: companionActionMeta.action,
+          emotion: companionActionMeta.emotion,
+          shy: companionActionMeta.shy,
+          source: companionActionMeta.source,
+        });
+        emit({ kind: 'text', text: finalReply });
+        emit({
+          kind: 'delegated_task_opened',
+          sessionId,
+          taskId,
+          workerSid,
+          emotion,
+          replyToUser: finalReply,
+          queueStatus,
+          queueState,
+          accepted,
+          ...(rejectedReason ? { rejectedReason } : {}),
+          ...(warning ? { warning, argsTruncated } : {}),
+        });
+
+        return {
+          text: finalReply,
+          steps,
+          maxSteps,
+          delegated: {
+            taskId,
+            workerSid,
+            emotion,
+            queueStatus,
+            queueState,
+            accepted,
+            ...(rejectedReason ? { rejectedReason } : {}),
+          },
+        };
+      }
+
+      // ★ 路线 A 纯闲聊直出：未命中 delegate_to_backend，立即释放本步缓冲的动作与流式文本 delta
+      if (isDelegateOnlyCompanion) {
+        if (bufferedDelegateAction) {
+          emit(bufferedDelegateAction);
+        }
+        for (const chunk of bufferedDelegateTextDeltas) {
+          if (chunk) emit({ kind: 'delta', type: 'text', delta: chunk });
+        }
+      }
+
+      // 落 assistant 帧（有正文或有推理都记；桌宠陪伴轨自动剥离控制标签与泄漏思考块并补发兜底动作）
+      if (result.text || result.reasoning) {
+        let finalAssistantText = result.text;
+        let companionActionMeta = null;
+        if (companionCtx && result.text) {
+          const parsed = parseCompanionReply(result.text, {
+            maxBubbleChars: companionCtx.llmParams.softMaxChars * 2,
+          });
+          if (parsed.cleanText) {
+            finalAssistantText = parsed.cleanText;
+          }
+          const emittedDuringStream = actionTagFilter ? actionTagFilter.getAction() : null;
+          companionActionMeta = emittedDuringStream
+            ? { action: emittedDuringStream.action, shy: Boolean(emittedDuringStream.shy), source: emittedDuringStream.source || 'tag' }
+            : { action: parsed.action, shy: Boolean(parsed.shy), source: parsed.source || 'fallback' };
+          if (!emittedDuringStream) {
+            emit({
+              kind: 'companion_action',
+              sessionId,
+              action: companionActionMeta.action,
+              shy: companionActionMeta.shy,
+              source: companionActionMeta.source,
+            });
+          }
+        }
+        this.store.append(sessionId, FRAME.ASSISTANT, {
+          text: finalAssistantText,
+          ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+          ...(companionActionMeta ? { companionAction: companionActionMeta } : {}),
+        });
+        if (finalAssistantText) {
+          lastText = finalAssistantText;
+          emit({ kind: 'text', text: finalAssistantText });
+        }
       }
 
       // ★ 换气 · 跨轮判据 + 双栖原地自愈
@@ -1295,6 +1664,10 @@ export class AgentLoop {
 
       // 有工具调用 → 执行（只读全批支持并发，含写工具严格串行） → 死循环守卫 → 继续循环
       if (toolCalls.length) {
+        if (isDelegateOnlyCompanion) {
+          // 路线 A 严禁向前台写入未闭合 TOOL_CALL / TOOL_RESULT 或进入第二轮 LLM
+          return { text: lastText, steps, maxSteps };
+        }
         if (signal && signal.aborted) {
           return finishAborted('before-tools');
         }

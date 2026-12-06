@@ -626,7 +626,10 @@ test('6. 时光机快照与回滚 + handlePluginsApi + 内置 soul-echo-telemetr
     const listRes = await srv.request('GET', '/api/plugins');
     assert.equal(listRes.status, 200);
     assert.equal(listRes.json.ok, true);
-    assert.equal(listRes.json.active, 1);
+    assert.equal(listRes.json.active, builtins.length);
+    assert.ok(builtins.length >= 2);
+    assert.ok(listRes.json.plugins.some((p) => p.id === 'soul-echo-telemetry' && p.status === 'active'));
+    assert.ok(listRes.json.plugins.some((p) => p.id === 'companion-what-to-eat' && p.status === 'active'));
     assert.ok(listRes.json.dynamicTools >= 1);
     assert.ok(listRes.json.dynamicMcpTools >= 1);
     assert.ok(listRes.json.dynamicRoutes >= 1);

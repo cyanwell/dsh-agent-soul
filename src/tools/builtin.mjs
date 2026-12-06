@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { decodeOutput } from '../util/decode.mjs';
+import { isBlockedExternalPath, assertShellCommandNoSensitiveReadLeak } from '../security/granted-read-paths.mjs';
 
 // ★ 2026-11-10 第十轮：notify_lead 的**回执外壳**。
 //
@@ -69,10 +70,19 @@ export function globToRegex(pattern) {
   return new RegExp('^' + re + '$', 'i');
 }
 
-export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, notify = null }) {
+export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, notify = null, checkGrantedReadPath = null }) {
   const WS = path.resolve(workspace);
+  const IS_WIN = process.platform === 'win32';
+  const normCmp = (p) => {
+    const r = path.resolve(String(p || ''));
+    return IS_WIN ? r.toLowerCase() : r;
+  };
+  const isWithinRoot = (targetPath, rootPath) => {
+    const rel = path.relative(normCmp(rootPath), normCmp(targetPath));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
 
-  /** 把用户给的相对路径解析成工作区内的绝对路径；越界直接抛 */
+  /** 把用户给的相对路径解析成工作区内的绝对路径；越界直接抛（写工具 write_file / edit_file 永远只用此函数） */
   function inside(p) {
     const abs = path.resolve(WS, String(p || '.'));
     const rel = path.relative(WS, abs);
@@ -80,20 +90,39 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     return abs;
   }
 
+  /** 只读工具路径守卫：工作区内保持 inside(p) 行为；工作区外仅当会话已获只读授权且未命中黑名单时放行 */
+  function insideForRead(p, ctx) {
+    const raw = String(p || '.');
+    const abs = path.resolve(WS, raw);
+    const rel = path.relative(WS, abs);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return { abs, external: false };
+    }
+    if (typeof checkGrantedReadPath === 'function' && ctx && ctx.sessionId) {
+      const res = checkGrantedReadPath(ctx.sessionId, raw);
+      if (res && res.allowed === true && typeof res.realPath === 'string' && res.realPath) {
+        if (!isBlockedExternalPath(res.realPath)) {
+          return { abs: res.realPath, external: true };
+        }
+      }
+    }
+    throw new Error('路径越界: ' + p);
+  }
+
   registry.register({
     name: 'read_file',
-    description: '读一个文本文件（相对工作区）。可选 offset/limit 按行取。',
+    description: '读一个文本文件（相对工作区，或当前会话已授权的只读外部路径）。可选 offset/limit 按行取。',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: '相对工作区的路径' },
+        path: { type: 'string', description: '相对工作区的路径，或当前会话已授权的只读外部绝对路径' },
         offset: { type: 'integer', description: '起始行（1 基）' },
         limit: { type: 'integer', description: '最多读多少行' },
       },
       required: ['path'],
     },
-    handler: ({ path: p, offset, limit }) => {
-      const abs = inside(p);
+    handler: ({ path: p, offset, limit }, ctx) => {
+      const { abs } = insideForRead(p, ctx);
       const text = fs.readFileSync(abs, 'utf8');
       if (offset == null && limit == null) return text;
       const lines = text.split('\n');
@@ -124,18 +153,32 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
 
   registry.register({
     name: 'list_dir',
-    description: '列一个目录（相对工作区）。',
+    description: '列一个目录（相对工作区，或当前会话已授权的只读外部目录）。',
     parameters: {
       type: 'object',
       properties: { path: { type: 'string', description: '默认 .' } },
     },
-    handler: ({ path: p }) => {
-      const abs = inside(p || '.');
-      const items = fs.readdirSync(abs, { withFileTypes: true }).map(e => {
-        if (e.isDirectory()) return e.name + '/';
-        try { return e.name + '  (' + fs.statSync(path.join(abs, e.name)).size + 'B)'; }
-        catch { return e.name; }
-      });
+    handler: ({ path: p }, ctx) => {
+      const { abs, external } = insideForRead(p || '.', ctx);
+      const items = [];
+      for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
+        const full = path.join(abs, e.name);
+        if (external) {
+          if (/\.lnk$/i.test(e.name)) continue;
+          if (isBlockedExternalPath(full)) continue;
+          const subChk = checkGrantedReadPath(ctx.sessionId, full);
+          if (!subChk || subChk.allowed !== true || !subChk.realPath) continue;
+          if (!isWithinRoot(subChk.realPath, abs) || isBlockedExternalPath(subChk.realPath)) continue;
+          let st;
+          try { st = fs.statSync(subChk.realPath); } catch { continue; }
+          if (st.isDirectory()) items.push(e.name + '/');
+          else items.push(e.name + '  (' + st.size + 'B)');
+          continue;
+        }
+        if (e.isDirectory()) { items.push(e.name + '/'); continue; }
+        try { items.push(e.name + '  (' + fs.statSync(full).size + 'B)'); }
+        catch { items.push(e.name); }
+      }
       return items.join('\n');
     },
   });
@@ -148,7 +191,7 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
   //   ★ 跳 node_modules / .git —— 否则一次 glob 就是几十万条。
   registry.register({
     name: 'glob',
-    description: '按通配符找文件（相对工作区）。支持 * ? **。跳 node_modules/.git。最多返回 limit 条。',
+    description: '按通配符找文件（相对工作区或已授权只读外部目录）。支持 * ? **。跳 node_modules/.git。最多返回 limit 条。',
     parameters: {
       type: 'object',
       properties: {
@@ -158,12 +201,13 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       },
       required: ['pattern'],
     },
-    handler: ({ pattern, path: p, limit }) => {
-      const root = inside(p || '.');
+    handler: ({ pattern, path: p, limit }, ctx) => {
+      const { abs: root, external } = insideForRead(p || '.', ctx);
       const max = Math.min(Number(limit) || 100, 500);
       const re = globToRegex(String(pattern || ''));
       const out = [];
       const stack = [root];
+      const visitedDirs = external ? new Set([normCmp(root)]) : null;
       let scanned = 0;
       while (stack.length && out.length < max && scanned < 20000) {
         const dir = stack.pop();
@@ -173,6 +217,27 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
           if (e.name === 'node_modules' || e.name === '.git') continue;
           const full = path.join(dir, e.name);
           scanned++;
+          if (external) {
+            if (/\.lnk$/i.test(e.name)) continue;
+            if (isBlockedExternalPath(full)) continue;
+            const subChk = checkGrantedReadPath(ctx.sessionId, full);
+            if (!subChk || subChk.allowed !== true || !subChk.realPath) continue;
+            if (!isWithinRoot(subChk.realPath, root) || isBlockedExternalPath(subChk.realPath)) continue;
+            let st;
+            try { st = fs.statSync(subChk.realPath); } catch { continue; }
+            if (st.isDirectory()) {
+              const dk = normCmp(subChk.realPath);
+              if (visitedDirs.has(dk)) continue;
+              visitedDirs.add(dk);
+              stack.push(full);
+              continue;
+            }
+            if (!st.isFile()) continue;
+            const rel = path.relative(root, full).split(path.sep).join('/');
+            if (re.test(rel)) out.push(rel);
+            if (out.length >= max) break;
+            continue;
+          }
           if (e.isDirectory()) { stack.push(full); continue; }
           const rel = path.relative(WS, full).split(path.sep).join('/');
           if (re.test(rel)) out.push(rel);
@@ -202,19 +267,24 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       },
       required: ['pattern'],
     },
-    handler: ({ pattern, path: p, include, limit }) => {
-      const target = inside(p || '.');
+    handler: ({ pattern, path: p, include, limit }, ctx) => {
+      const { abs: target, external } = insideForRead(p || '.', ctx);
       const max = Math.min(Number(limit) || 50, 300);
       let re;
       try { re = new RegExp(String(pattern || '')); } catch (e) { throw new Error('正则不合法：' + e.message); }
       const incRe = include ? globToRegex(String(include)) : null;
       const out = [];
-      const scanFile = (full) => {
-        const rel = path.relative(WS, full).split(path.sep).join('/');
+      let st0; try { st0 = fs.statSync(target); } catch { throw new Error('路径不存在：' + (p || '.')); }
+      const isSingleFile = st0.isFile();
+      const visitedDirs = external && !isSingleFile ? new Set([normCmp(target)]) : null;
+      const scanFile = (full, readTarget = full) => {
+        const rel = external
+          ? (isSingleFile ? path.basename(full) : (path.relative(target, full).split(path.sep).join('/') || path.basename(full)))
+          : path.relative(WS, full).split(path.sep).join('/');
         if (incRe && !incRe.test(rel)) return;
-        let st; try { st = fs.statSync(full); } catch { return; }
+        let st; try { st = fs.statSync(readTarget); } catch { return; }
         if (!st.isFile() || st.size > 2 * 1024 * 1024) return;
-        let text; try { text = fs.readFileSync(full, 'utf8'); } catch { return; }
+        let text; try { text = fs.readFileSync(readTarget, 'utf8'); } catch { return; }
         if (text.includes('\u0000')) return;              // 二进制
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
@@ -231,11 +301,28 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
           if (out.length >= max) return;
           if (e.name === 'node_modules' || e.name === '.git') continue;
           const full = path.join(dir, e.name);
+          if (external) {
+            if (/\.lnk$/i.test(e.name)) continue;
+            if (isBlockedExternalPath(full)) continue;
+            const subChk = checkGrantedReadPath(ctx.sessionId, full);
+            if (!subChk || subChk.allowed !== true || !subChk.realPath) continue;
+            if (!isWithinRoot(subChk.realPath, target) || isBlockedExternalPath(subChk.realPath)) continue;
+            let st;
+            try { st = fs.statSync(subChk.realPath); } catch { continue; }
+            if (st.isDirectory()) {
+              const dk = normCmp(subChk.realPath);
+              if (visitedDirs.has(dk)) continue;
+              visitedDirs.add(dk);
+              walk(full);
+            } else if (st.isFile()) {
+              scanFile(full, subChk.realPath);
+            }
+            continue;
+          }
           if (e.isDirectory()) walk(full); else scanFile(full);
         }
       };
-      let st0; try { st0 = fs.statSync(target); } catch { throw new Error('路径不存在：' + (p || '.')); }
-      if (st0.isFile()) scanFile(target); else walk(target);
+      if (isSingleFile) scanFile(target, target); else walk(target);
       // ★ 同 glob：总条数由工具算，不让模型自己数（它会数错，而且错得看不出来）。
       return out.length
         ? out.join('\n') + '\n（共 ' + out.length + ' 条匹配' + (out.length >= max ? '，已到上限 ' + max : '') + '）'
@@ -288,23 +375,26 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       },
       required: ['command'],
     },
-    handler: ({ command, timeoutMs }) => new Promise((resolve, reject) => {
-      execFile('cmd.exe', ['/c', String(command)], {
-        cwd: WS,
-        timeout: Math.min(Number(timeoutMs) || shellTimeoutMs, 300000),
-        maxBuffer: 4 * 1024 * 1024,
-        windowsHide: true,
-        // ★ 2026-11-11：拿 Buffer 自己解 —— encoding:'utf8' 会把中文 Windows 的 GBK 输出解成乱码，
-        //   而模型看到乱码会以为命令失败。判据在 util/decode.mjs（先 UTF-8，坏了再 GBK）。
-        encoding: 'buffer',
-      }, (err, stdout, stderr) => {
-        const out = decodeOutput(stdout);
-        const errText = decodeOutput(stderr);
-        if (err && err.killed) return reject(new Error('命令超时'));
-        const body = (out + (errText ? '\n[stderr]\n' + errText : '')).slice(0, 20000);
-        resolve(body + '\n[exit ' + (err ? (err.code ?? '?') : 0) + ']');
+    handler: ({ command, timeoutMs }) => {
+      assertShellCommandNoSensitiveReadLeak(command);
+      return new Promise((resolve, reject) => {
+        execFile('cmd.exe', ['/c', String(command)], {
+          cwd: WS,
+          timeout: Math.min(Number(timeoutMs) || shellTimeoutMs, 300000),
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+          // ★ 2026-11-11：拿 Buffer 自己解 —— encoding:'utf8' 会把中文 Windows 的 GBK 输出解成乱码，
+          //   而模型看到乱码会以为命令失败。判据在 util/decode.mjs（先 UTF-8，坏了再 GBK）。
+          encoding: 'buffer',
+        }, (err, stdout, stderr) => {
+          const out = decodeOutput(stdout);
+          const errText = decodeOutput(stderr);
+          if (err && err.killed) return reject(new Error('命令超时'));
+          const body = (out + (errText ? '\n[stderr]\n' + errText : '')).slice(0, 20000);
+          resolve(body + '\n[exit ' + (err ? (err.code ?? '?') : 0) + ']');
+        });
       });
-    }),
+    },
   });
 
   // ★ 2026-11-07 新增：叫醒主导。

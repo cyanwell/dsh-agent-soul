@@ -11,7 +11,7 @@
 //   5. view()：供控制面板与 /api/harness/status 实时观测。
 
 import crypto from 'node:crypto';
-import { FRAME } from '../session/frame.mjs';
+import { FRAME, sanitizeAttachmentRef } from '../session/frame.mjs';
 import {
   normalizeReasoningEffort,
   REASONING_EFFORT_LEVELS,
@@ -20,6 +20,8 @@ import {
 } from '../llm/providers.mjs';
 import { isKeylessProfile } from '../llm/client.mjs';
 import { withTurnNotify } from '../notify/hooks.mjs';
+import { watchTurnStart, watchTurnEvent, watchTurnEnd } from '../companion/session-watcher.mjs';
+import { getGlobalGrantedReadPathRegistry, MAX_TURN_GRANTED_READ_PATHS } from '../security/granted-read-paths.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -27,6 +29,16 @@ const MAX_SUBTASKS_RETAINED = 200;
 
 function makeId(prefix) {
   return prefix + '_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
+}
+
+function sanitizeAttachmentList(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out = [];
+  for (const item of raw) {
+    const clean = sanitizeAttachmentRef(item);
+    if (clean) out.push(clean);
+  }
+  return out;
 }
 
 function safeAppendFrame(store, sessionId, type, payload) {
@@ -79,10 +91,16 @@ export function createHarnessRuntime({
   loop = null,
   tools = null,
   mcpHub = null,
+  grantedReadPaths = null,
   log = () => {},
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
 } = {}) {
   const logger = typeof log === 'function' ? log : () => {};
+  const resolveGrantedRegistry = () => (
+    grantedReadPaths && typeof grantedReadPaths.grant === 'function'
+      ? grantedReadPaths
+      : getGlobalGrantedReadPathRegistry()
+  );
 
   /** @type {Map<string, object>} sessionId -> TurnState */
   const activeTurns = new Map();
@@ -415,8 +433,49 @@ export function createHarnessRuntime({
       };
     }
 
-    if (typeof input === 'string' && input.trim()) {
-      safeAppendFrame(store, sid, FRAME.USER, { text: input });
+    const rawTurnGrantedPaths = opts && opts.grantedReadPaths !== undefined
+      ? opts.grantedReadPaths
+      : ((input && typeof input === 'object' && !Array.isArray(input) && input.grantedReadPaths !== undefined)
+        ? input.grantedReadPaths
+        : (opts && opts.turnOpts && opts.turnOpts.grantedReadPaths !== undefined ? opts.turnOpts.grantedReadPaths : undefined));
+    if (rawTurnGrantedPaths !== undefined && rawTurnGrantedPaths !== null) {
+      if (!Array.isArray(rawTurnGrantedPaths)) {
+        throw new Error('grantedReadPaths 必须是数组');
+      }
+      if (rawTurnGrantedPaths.length > MAX_TURN_GRANTED_READ_PATHS) {
+        throw new Error('单轮最多附带 ' + MAX_TURN_GRANTED_READ_PATHS + ' 条外部只读路径');
+      }
+      if (rawTurnGrantedPaths.length > 0) {
+        resolveGrantedRegistry().grant(sid, rawTurnGrantedPaths);
+      }
+    }
+
+    let turnAttachments = [];
+    if (input !== null && input !== undefined) {
+      if (typeof input === 'string') {
+        turnAttachments = sanitizeAttachmentList(opts?.attachments || opts?.turnOpts?.attachments);
+        if (input.trim() || turnAttachments.length > 0) {
+          safeAppendFrame(store, sid, FRAME.USER, {
+            text: input,
+            ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
+          });
+        }
+      } else if (typeof input === 'object' && !Array.isArray(input)) {
+        const inputText = typeof input.text === 'string' ? input.text : '';
+        const rawInputAtts = Array.isArray(input.attachments)
+          ? input.attachments
+          : (opts?.attachments || opts?.turnOpts?.attachments);
+        turnAttachments = sanitizeAttachmentList(rawInputAtts);
+        if (inputText.trim() || turnAttachments.length > 0) {
+          safeAppendFrame(store, sid, FRAME.USER, {
+            text: inputText,
+            ...(input.continueTurn === true ? { continueTurn: true } : {}),
+            ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
+          });
+        }
+      }
+    } else {
+      turnAttachments = sanitizeAttachmentList(opts?.attachments || opts?.turnOpts?.attachments);
     }
 
     const turnId = makeId('turn');
@@ -524,6 +583,7 @@ export function createHarnessRuntime({
       if (ev && ev.kind === 'aborted') {
         turnState.abortedEmitted = true;
       }
+      watchTurnEvent({ sessionId: sid, turnId, event: ev });
       if (typeof opts?.onEvent === 'function') {
         try { opts.onEvent(ev); } catch { /* 不让观测回调中断回合 */ }
       }
@@ -561,12 +621,45 @@ export function createHarnessRuntime({
       return parts.join('\n\n');
     };
 
+    const reqProfile = (opts && typeof opts.profile === 'string' && opts.profile.trim())
+      ? opts.profile.trim().toLowerCase()
+      : ((opts && opts.turnOpts && typeof opts.turnOpts.profile === 'string' && opts.turnOpts.profile.trim())
+        ? opts.turnOpts.profile.trim().toLowerCase()
+        : undefined);
+    const reqMaxOutputTokens = opts && opts.maxOutputTokens !== undefined
+      ? opts.maxOutputTokens
+      : (opts && opts.turnOpts && opts.turnOpts.maxOutputTokens !== undefined ? opts.turnOpts.maxOutputTokens : undefined);
+    const reqToolPolicy = opts && opts.toolPolicy !== undefined
+      ? opts.toolPolicy
+      : (opts && opts.turnOpts && opts.turnOpts.toolPolicy !== undefined ? opts.turnOpts.toolPolicy : undefined);
+    const reqCompanionOptions = (opts && opts.companionOptions && typeof opts.companionOptions === 'object')
+      ? opts.companionOptions
+      : ((opts && opts.turnOpts && opts.turnOpts.companionOptions && typeof opts.turnOpts.companionOptions === 'object')
+        ? opts.turnOpts.companionOptions
+        : undefined);
+
+    const reqOnDelegateToBackend = (opts && typeof opts.onDelegateToBackend === 'function')
+      ? opts.onDelegateToBackend
+      : ((opts && opts.turnOpts && typeof opts.turnOpts.onDelegateToBackend === 'function')
+        ? opts.turnOpts.onDelegateToBackend
+        : undefined);
+
+    const baseTurnOpts = (opts && opts.turnOpts && typeof opts.turnOpts === 'object') ? { ...opts.turnOpts } : {};
+    delete baseTurnOpts.attachments;
+    delete baseTurnOpts.grantedReadPaths;
+
     const turnOpts = {
-      ...(opts && opts.turnOpts ? opts.turnOpts : {}),
+      ...baseTurnOpts,
       ...(hasExplicitMaxSteps ? { maxSteps: explicitMaxSteps } : {}),
       ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+      ...(reqProfile ? { profile: reqProfile } : {}),
+      ...(reqMaxOutputTokens !== undefined ? { maxOutputTokens: reqMaxOutputTokens } : {}),
+      ...(reqToolPolicy !== undefined ? { toolPolicy: reqToolPolicy } : {}),
+      ...(reqCompanionOptions ? { companionOptions: reqCompanionOptions } : {}),
+      ...(reqOnDelegateToBackend ? { onDelegateToBackend: reqOnDelegateToBackend } : {}),
+      ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
       tools: activeTools,
       signal: abortController.signal,
       llmCall: {
@@ -574,6 +667,9 @@ export function createHarnessRuntime({
         ...(effectiveProvider ? { provider: effectiveProvider } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+        ...(reqMaxOutputTokens !== undefined && Number.isFinite(Number(reqMaxOutputTokens)) && Number(reqMaxOutputTokens) > 0
+          ? { maxTokens: Math.floor(Number(reqMaxOutputTokens)) }
+          : {}),
         signal: abortController.signal,
       },
       systemContext: dynamicSystemContext,
@@ -610,6 +706,18 @@ export function createHarnessRuntime({
     // 防止在 abort 抢先返回后底层迟到 reject 引发 UnhandledPromiseRejection
     loopPromise.catch(() => {});
 
+    watchTurnStart({
+      sessionId: sid,
+      turnId,
+      profile: reqProfile,
+      origin: opts && opts.origin,
+      parentSessionId: opts && opts.parentSessionId,
+      subtaskId: opts && opts.subtaskId,
+      maxSteps: turnState.maxSteps,
+      companionOptions: reqCompanionOptions,
+    });
+    let watchFinalResult = null;
+
     try {
       const outcome = await Promise.race([
         loopPromise.then((res) => ({ __aborted: false, res })),
@@ -626,7 +734,7 @@ export function createHarnessRuntime({
         if (!turnState.abortedEmitted) {
           emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, step: turnState.steps, maxSteps: turnState.maxSteps, reason: why });
         }
-        return {
+        watchFinalResult = {
           ok: false,
           aborted: true,
           reason: why,
@@ -638,13 +746,14 @@ export function createHarnessRuntime({
           durationMs,
           appliedSteers: turnState.appliedSteers.slice(),
         };
+        return watchFinalResult;
       }
 
       const res = outcome.res || {};
       if (res.error) {
         turnState.status = 'failed';
         stats.failedTurns++;
-        return {
+        watchFinalResult = {
           ok: false,
           aborted: false,
           sessionId: sid,
@@ -656,11 +765,12 @@ export function createHarnessRuntime({
           error: String(res.error),
           appliedSteers: turnState.appliedSteers.slice(),
         };
+        return watchFinalResult;
       }
 
       turnState.status = 'done';
       stats.completedTurns++;
-      return {
+      watchFinalResult = {
         ok: true,
         aborted: false,
         sessionId: sid,
@@ -674,7 +784,9 @@ export function createHarnessRuntime({
         ...(res.safetyCap !== undefined ? { safetyCap: res.safetyCap } : {}),
         ...(res.loopGuardTriggered ? { loopGuardTriggered: true, repeatCount: res.repeatCount, reason: res.reason } : {}),
         ...(res.huanqiBreak ? { huanqiBreak: res.huanqiBreak } : {}),
+        ...(res.delegated ? { delegated: res.delegated } : {}),
       };
+      return watchFinalResult;
     } catch (err) {
       const durationMs = Date.now() - turnState.startedAt;
       if (abortController.signal.aborted) {
@@ -683,7 +795,7 @@ export function createHarnessRuntime({
         writeAbortFrameOnce(turnState, why);
         stats.abortedTurns++;
         emitUserEvent({ kind: 'aborted', sessionId: sid, turnId, reason: why });
-        return {
+        watchFinalResult = {
           ok: false,
           aborted: true,
           reason: why,
@@ -693,13 +805,14 @@ export function createHarnessRuntime({
           durationMs,
           appliedSteers: turnState.appliedSteers.slice(),
         };
+        return watchFinalResult;
       }
       const msg = String((err && err.message) || err || '回合执行异常');
       turnState.status = 'failed';
       stats.failedTurns++;
       safeAppendFrame(store, sid, FRAME.ERROR, { message: msg });
       emitUserEvent({ kind: 'error', sessionId: sid, turnId, message: msg });
-      return {
+      watchFinalResult = {
         ok: false,
         aborted: false,
         sessionId: sid,
@@ -709,7 +822,16 @@ export function createHarnessRuntime({
         error: msg,
         appliedSteers: turnState.appliedSteers.slice(),
       };
+      return watchFinalResult;
     } finally {
+      watchTurnEnd({
+        sessionId: sid,
+        turnId,
+        startedAt: turnState.startedAt,
+        endedAt: Date.now(),
+        result: watchFinalResult,
+        opts,
+      });
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (onAbortListener) {
         try { abortController.signal.removeEventListener('abort', onAbortListener); } catch { /* ignore */ }

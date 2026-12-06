@@ -20,6 +20,7 @@ const APP_VERSION = (() => {
   } catch { return 'unknown'; }
 })();
 import { readonlyEnabled, syncDisabled, classifyHttp, rejection } from './security/write-manifest.mjs';
+import { configureGlobalGrantedReadPathRegistry, checkShellCommandSensitiveLeak } from './security/granted-read-paths.mjs';
 import { installParentWatchdog } from './util/parent-watchdog.mjs';
 import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';
 import { managerIdentityView, readLaunchIdentity, bindLaunchIdentity } from './util/core-identity.mjs';
@@ -122,6 +123,9 @@ import { createSessionRouter } from './federation/session-router.mjs';
 import { isFederationPath, handleFederationApi } from './federation/http.mjs';
 import { createHmmActiveDispatcher } from './organs/hmm-active-dispatcher.mjs';
 import { setMcpToolDeps } from './adapters/mcp-tools.mjs';
+import { configureGlobalSessionWatcher } from './companion/session-watcher.mjs';
+import { configureGlobalDelegationWorker } from './companion/delegation-worker.mjs';
+import { configureGlobalCompanionBus } from './companion/bus.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -303,6 +307,13 @@ globalThis.__vitals = () => {
 //   ★ 为什么用 globalThis 而不是直接传 control：control 在本文件第 250 行才创建，
 //     而 builtin 在 34 行就要注册。用闭包延迟取，调用那一刻才去读。
 
+// ★ Phase 2：会话级外部只读白名单注册表（严禁写权限；把 config.dataDir 纳入敏感目录彻底防鉴权绕过）
+const grantedReadPaths = configureGlobalGrantedReadPathRegistry({
+  sensitiveDirs: config.dataDir ? [config.dataDir] : [],
+});
+const checkGrantedReadPath = (sid, p) => grantedReadPaths.isAllowedForRead(sid, p);
+globalThis.__grantedReadPaths = grantedReadPaths;
+
 registerBuiltins(tools, {
   workspace,
   // ★★ 2026-11-10 第九轮（入口/出口安全修正）：notify 的**出口策略**已收口到
@@ -315,12 +326,14 @@ registerBuiltins(tools, {
   //   · 台账      → 只用脱敏字段（block 也留痕，但留的是脱敏标题）。
   //   ★ 拼接点只有一个（在 deliverPanelNotice 里）。这里**不许**再往通知里拼原文。
   notify: notifyLead,
+  checkGrantedReadPath,
 });
 
 // ★ v1.4.0：注册原生工业级编程工具 + MCP Client Hub + 多会话并行/Steer/Abort 编排器
 const disposeCoderTools = registerCoderTools(tools, {
   workspace,
   log: (m) => { if (!config.quiet) console.log('  [编码工具] ' + m); },
+  checkGrantedReadPath,
 });
 const mcpClientHub = createMcpClientHub({
   toolRegistry: tools,
@@ -332,6 +345,7 @@ const harnessRuntime = createHarnessRuntime({
   loop,
   tools,
   mcpHub: mcpClientHub,
+  grantedReadPaths,
   log: (m) => { if (!config.quiet) console.log('  [Harness] ' + m); },
 });
 globalThis.__mcpClientHub = mcpClientHub;
@@ -347,13 +361,17 @@ initPowertools({
   log: (m) => { if (!config.quiet) console.log('  [Powertools] ' + m); },
 });
 
-// ★ 一个示范守卫：拒绝在工作区外写文件（单调守卫，只否决）
+// ★ 一个示范守卫：拒绝在工作区外写文件与敏感凭证壳读取（单调守卫，只否决）
 tools.guard((exec) => {
   if (exec.name === 'run_shell') {
     const cmd = String(exec.args && exec.args.command || '');
     // 明显危险的三类，直接否决
     if (/\bformat\b|\brd\s+\/s|\bdel\s+\/f\s+\/s\s+\/q\s+[A-Za-z]:\\/i.test(cmd)) {
       return '守卫拒绝：这条命令像格式化/批量删除磁盘，不在允许范围';
+    }
+    const leak = checkShellCommandSensitiveLeak(cmd, grantedReadPaths.getSensitiveDirs());
+    if (leak.blocked) {
+      return '守卫拒绝：' + leak.reason;
     }
   }
   return undefined;   // 不表态 = 不否决
@@ -1200,6 +1218,25 @@ const builtinPlugins = createBuiltinPluginDescriptors({
   dshHarnessPlugin,
   peerWatchdogPlugin,
 });
+// ★ Live2D 桌宠统一开放总线（PluginHost 共享服务 ctx.services.companion + HTTP /api/companion/bus/* + 统一 Soul MCP soul_companion_bus）
+const companionWatcher = configureGlobalSessionWatcher({ config, llm, store, control });
+const companionDelegationWorker = configureGlobalDelegationWorker({
+  config,
+  store,
+  harnessRuntime,
+  watcher: companionWatcher,
+  grantedReadPaths,
+});
+const companionBus = configureGlobalCompanionBus({
+  config,
+  store,
+  loop,
+  harnessRuntime,
+  watcher: companionWatcher,
+  delegationWorker: companionDelegationWorker,
+  log: (m) => { if (!config.quiet) console.log('  ' + m); },
+});
+globalThis.__companionBus = companionBus;
 const pluginHost = createPluginHost({
   dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
   userPluginsDir: isSafeReadonlyOrManaged
@@ -1218,6 +1255,7 @@ const pluginHost = createPluginHost({
     federationMesh,
     harnessRuntime,
     mcpClientHub,
+    companion: companionBus,
   },
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
@@ -1317,7 +1355,7 @@ const hmmDispatcher = createHmmActiveDispatcher({
 });
 globalThis.__hmmActiveDispatcher = hmmDispatcher;
 loop.__hmmDispatcher = hmmDispatcher;
-try { setMcpToolDeps({ hmmDispatcher }); } catch { /* ignore */ }
+try { setMcpToolDeps({ hmmDispatcher, companionBus }); } catch { /* ignore */ }
 loop.__hmmObserver = async ({ sessionId, text, milestone = false }) => {
   if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
   const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
@@ -1366,7 +1404,9 @@ const server = createServer({
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
-  ledgerService, hmmTracker,
+  ledgerService, hmmTracker, grantedReadPaths,
+  delegationWorker: companionDelegationWorker,
+  companionBus,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
 });
 

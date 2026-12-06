@@ -514,9 +514,9 @@ test('4. 动态模型目录 (providers.mjs) + SessionRuntime 会话级模型/思
   }
 });
 
-test('5. Stage 3：无打扰 MCP 回执 (_hmmChain 仅在 loaded/updated 附着、held 零字节) + 42 工具严格不变 + SnowLuma 增强探诊 + 反重力脉搏', async () => {
-  // 5a. 42 个 MCP 工具严格不变
-  assert.equal(MCP_TOOLS.length, 42, 'MCP_TOOLS 数量必须严格保持 42 个');
+test('5. Stage 3：无打扰 MCP 回执 (_hmmChain 仅在 loaded/updated 附着、held 零字节) + 43 工具严格不变 + SnowLuma 增强探诊 + 反重力脉搏', async () => {
+  // 5a. 43 个 MCP 工具严格不变（含统一合入的 soul_companion_bus）
+  assert.equal(MCP_TOOLS.length, 43, 'MCP_TOOLS 数量必须严格保持 43 个');
 
   // 5b. 无打扰 MCP _hmmChain 附着测试（loaded 附带 → held 0 字节 → updated 附带）
   let pendingDelta = {

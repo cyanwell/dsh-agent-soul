@@ -36,8 +36,36 @@ export function createAuth({ dataDir, log = () => {} } = {}) {
     log('鉴权 token 已加载（' + file + '）');
   }
 
-  /** 从请求里取 token：头优先，其次 query。 */
+  function pathnameOf(req, url) {
+    if (url && typeof url.pathname === 'string') return url.pathname;
+    if (req && typeof req.url === 'string') {
+      try { return new URL(req.url, 'http://localhost').pathname; } catch { return req.url.split('?')[0]; }
+    }
+    return '';
+  }
+
+  /** 仅从请求头取 token（x-soul-token 或 Authorization: Bearer ...），严禁读 URL query ?token=。 */
+  function presentedHeaderOnly(req) {
+    const h = (req && req.headers) || {};
+    const xToken = h['x-soul-token'];
+    if (xToken) {
+      const v = String(Array.isArray(xToken) ? xToken[0] : xToken).trim();
+      if (v) return v;
+    }
+    const authHdr = h['authorization'];
+    if (authHdr) {
+      const raw = String(Array.isArray(authHdr) ? authHdr[0] : authHdr).trim();
+      const m = /^Bearer\s+(.+)$/i.exec(raw);
+      if (m && m[1]) return m[1].trim();
+    }
+    return '';
+  }
+
+  /** 从请求里取 token：头优先，其次 query（HEADER_ONLY_AUTH_PATHS 严禁回退 query）。 */
   function presented(req, url) {
+    const fromHeader = presentedHeaderOnly(req);
+    if (fromHeader) return fromHeader;
+    if (isHeaderOnlyAuthPath(pathnameOf(req, url))) return '';
     const h = (req && req.headers) || {};
     const a = h['x-soul-token'] || h['authorization'];
     if (a) return String(Array.isArray(a) ? a[0] : a).replace(/^Bearer\s+/i, '').trim();
@@ -52,9 +80,25 @@ export function createAuth({ dataDir, log = () => {} } = {}) {
     try { return crypto.timingSafeEqual(x, y); } catch { return false; }
   }
 
-  function ok(req, url) { return eq(presented(req, url), token); }
+  function okHeaderOnly(req) { return eq(presentedHeaderOnly(req), token); }
 
-  return { token, file, ok, presented };
+  function ok(req, url) {
+    if (isHeaderOnlyAuthPath(pathnameOf(req, url))) return okHeaderOnly(req);
+    return eq(presented(req, url), token);
+  }
+
+  return { token, file, ok, okHeaderOnly, presented, presentedHeaderOnly };
+}
+
+/** 严禁通过 URL query `?token=` 鉴权的路径前缀（防止暂存截图/附件及只读授权凭据经 URL、日志或 Referer 泄露）。 */
+export const HEADER_ONLY_AUTH_PATHS = ['/api/attachments', '/api/companion/grant-read-paths'];
+
+export function isHeaderOnlyAuthPath(pathname) {
+  const p = String(pathname || '');
+  for (const g of HEADER_ONLY_AUTH_PATHS) {
+    if (p === g || p.indexOf(g + '/') === 0) return true;
+  }
+  return false;
 }
 
 /** 需要 token 的路径（前缀匹配）。 */
@@ -87,6 +131,10 @@ export const GUARDED = [
   // ★ v1.6：Aurabot QQ 一键打通连接（写 config.json + 热重连）与原生 Harness 手动换气压缩（写检查点帧）
   '/api/aurabot/qq-connect',
   '/api/harness/compact',
+  // ★ Phase 0：多模态受控附件暂存与回取（全方法鉴权 + header-only，严禁 query ?token=，防未鉴权本机进程窃读暂存截图）
+  '/api/attachments',
+  // ★ Phase 2：外部非图文件会话级只读白名单授权与查询（全方法鉴权 + header-only，严禁 query ?token=）
+  '/api/companion/grant-read-paths',
 ];
 
 /** 判定 HTTP 方法是否属于写/变更面（fail-closed：仅 GET / HEAD 视为只读，其余一律按写方法处理）。 */
@@ -185,6 +233,14 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/notify' || p.indexOf('/api/notify/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   // ★ 2026-12：Powertools —— GET（概览 / 事件 / 价格 / 实时）只读不设卡；POST 价格表会写盘，要 token
   if ((p === '/api/powertools' || p.indexOf('/api/powertools/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  // ★ 2026-12：独立桌宠陪伴轨与 Phase 1 双脑/后台委派控制面 ——
+  //   GET/HEAD（state / persona / config / delegation/status 等）只读不设卡；
+  //   POST 等写面（persona / config / asr / brain-mode / delegation/abort|replace|close-modal 等）一律要 token
+  if (
+    (p === '/api/companion/brain-mode' || p.indexOf('/api/companion/delegation/') === 0)
+    && isWriteMethod(m)
+  ) return true;
+  if ((p === '/api/companion' || p.indexOf('/api/companion/') === 0) && isWriteMethod(m)) return true;
   // /api/ark/*（含 GET /api/ark/verify）统一纳入鉴权，防止无 token 探测本机目录
   if (p === '/api/ark' || p.indexOf('/api/ark/') === 0) return true;
   return false;

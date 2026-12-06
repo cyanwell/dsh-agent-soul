@@ -650,7 +650,7 @@ test('任务 5 (P0-4)：deepseek-v4.1-flash 友好名 + 细粒度 reasoning_effo
   });
   const relayOff = relayCli.buildOpenAIBody(sampleMsgs, [], relayCli.resolveProfile({ reasoningEffort: 'off' }));
   assert.deepEqual(relayOff.thinking, { type: 'disabled' });
-  assert.equal(relayOff.reasoning_effort, undefined);
+  assert.equal(relayOff.reasoning_effort, 'none');
 
   for (const [eff, expected] of [['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['max', 'high']]) {
     const b = relayCli.buildOpenAIBody(sampleMsgs, [], relayCli.resolveProfile({ reasoningEffort: eff }));

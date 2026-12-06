@@ -983,6 +983,38 @@ export const TOOLS = [
       },
     },
   },
+  {
+    name: 'soul_companion_bus',
+    description: 'Live2D 桌宠统一开放总线（打包在 Soul 统一 MCP 内）：'
+      + 'action=status 查看桌宠开放接口状态、限流开关与近期脱敏审计（只读，0 写盘）；'
+      + 'action=commands 列出已注册的可通过 @ 唤起的桌宠插件小指令清单（只读，0 写盘）；'
+      + 'action=emit 发起 0-Token 直接推送，直接驱动桌宠气泡文本与动作，并默认将 <=120 字简记写入活跃陪伴会话上下文（不调模型）；'
+      + 'action=ask 向活跃陪伴会话发起受控伴聊模型请求（自动串行、限流、尊重免打扰仲裁、支持 allowSilent 静默裁决，严禁劫持非陪伴主会话）；'
+      + 'action=invoke 主动触发已注册的 @ 插件指令（如 @今天吃什么）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'commands', 'emit', 'ask', 'invoke'], description: '调用模式（默认 status）' },
+        source: { type: 'string', description: '调用方来源标识（如 claude-code / cron / 插件名，默认 mcp）' },
+        command: { type: 'string', description: 'action=invoke 时要触发的插件指令名/显示名/别名（如 eat 或 今天吃什么）' },
+        args: { type: 'string', description: 'action=invoke 时传给插件指令的可选参数文本' },
+        text: { type: 'string', description: 'action=emit 时的桌宠气泡正文（0-Token 直推，支持 ||| 分隔短气泡）' },
+        emotion: { type: 'string', enum: ['idle', 'happy', 'think', 'focus', 'butterfly', 'alert', 'sleepy', 'shy'], description: 'action=emit 时的桌宠动作/表情（默认 idle）' },
+        shy: { type: 'boolean', description: 'action=emit 时是否叠加害羞表现' },
+        badge: { type: 'string', description: '可选短来源徽章文本（默认同 source）' },
+        priority: { type: 'string', enum: ['P0', 'P1', 'P2', 'P3'], description: '优先级（默认 P2；仅 P0 穿透专注模式免打扰）' },
+        speak: { type: 'boolean', description: '可选语音播报开关（false 强制静音）' },
+        contextNote: { type: 'string', enum: ['brief', 'none'], description: 'action=emit 是否写入 <=120 字 0-LLM 陪伴上下文简记（默认 brief）' },
+        noteText: { type: 'string', description: '可选自定义上下文简记内容（不传则使用 text）' },
+        prompt: { type: 'string', description: 'action=ask 时发给陪伴会话的请求正文' },
+        context: { type: 'string', description: 'action=ask 时的可选短背景说明' },
+        allowSilent: { type: 'boolean', description: 'action=ask 时是否允许桌宠决定保持安静（默认 true）' },
+        deliverToPet: { type: 'boolean', description: 'action=ask 时是否将回复与动作推至桌宠显示（默认 true）' },
+        dedupeKey: { type: 'string', description: '可选去重键（窗口内重复调用自动合并）' },
+        sessionId: { type: 'string', description: '可选目标陪伴会话 ID（仅限陪伴会话，严禁指向主工作会话）' },
+      },
+    },
+  },
 ];
 
 /**
@@ -1445,6 +1477,85 @@ async function callToolCore(name, args, ctx = {}) {
       }
     }
     return JSON.stringify({ ok: false, code: 'INVALID_ACTION', message: 'soul_echo_pulse 仅支持 state / observe / ack / reset' }, null, 2);
+  }
+  if (name === 'soul_companion_bus') {
+    const a = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {};
+    const action = String(a.action || 'status').trim().toLowerCase();
+    const bus = (ctx && ctx.companionBus) || _mcpDeps.companionBus || globalThis.__companionBus || null;
+    if (!bus || typeof bus.status !== 'function') {
+      return JSON.stringify({
+        ok: false,
+        code: 'COMPANION_BUS_UNAVAILABLE',
+        message: 'Live2D 桌宠开放总线尚未初始化（请确认 AgentSoul Core 主服务已启动）',
+      }, null, 2);
+    }
+    if (action === 'status') {
+      return JSON.stringify(bus.status(), null, 2);
+    }
+    if (action === 'commands') {
+      const st = bus.status();
+      return JSON.stringify({
+        ok: true,
+        enabled: Boolean(st && st.prefs && st.prefs.enabled !== false),
+        commands: typeof bus.listCommands === 'function' ? bus.listCommands() : [],
+      }, null, 2);
+    }
+    if (action !== 'emit' && action !== 'ask' && action !== 'invoke') {
+      return JSON.stringify({
+        ok: false,
+        code: 'INVALID_ACTION',
+        message: 'soul_companion_bus 仅支持 status / commands / emit / ask / invoke',
+      }, null, 2);
+    }
+    if (readonlyEnabled()) {
+      return JSON.stringify({
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        message: '只读模式禁止执行 soul_companion_bus 写入/调用操作',
+      }, null, 2);
+    }
+    if (action === 'invoke') {
+      const res = await bus.invokeCommand({
+        command: a.command !== undefined ? a.command : a.name,
+        args: a.args !== undefined ? a.args : '',
+        sessionId: a.sessionId,
+        source: String(a.source || 'mcp').trim() || 'mcp',
+      });
+      return JSON.stringify(res, null, 2);
+    }
+    const source = String(a.source || 'mcp').trim() || 'mcp';
+    if (action === 'emit') {
+      const res = await bus.emit({
+        source,
+        text: a.text,
+        action: a.emotion !== undefined ? a.emotion : a.actionTag,
+        shy: a.shy,
+        badge: a.badge,
+        priority: a.priority,
+        speak: a.speak,
+        contextNote: a.contextNote,
+        noteText: a.noteText,
+        dedupeKey: a.dedupeKey,
+        sessionId: a.sessionId,
+      });
+      return JSON.stringify(res, null, 2);
+    }
+    const res = await bus.ask({
+      source,
+      prompt: a.prompt,
+      context: a.context,
+      badge: a.badge,
+      priority: a.priority,
+      speak: a.speak,
+      allowSilent: a.allowSilent,
+      allowDelegate: false,
+      deliverToPet: a.deliverToPet,
+      dedupeKey: a.dedupeKey,
+      sessionId: a.sessionId,
+    });
+    return JSON.stringify(res, null, 2);
   }
   if (!readonlyEnabled() && typeof name === 'string') {
     const pHost = globalThis.__pluginHost;

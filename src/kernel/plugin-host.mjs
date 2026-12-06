@@ -983,6 +983,24 @@ export class PluginHost {
       ...(record.meta || {}),
     });
 
+    const scopedCompanion = (
+      !isWasmSandbox
+      && host.hostServices.companion
+      && typeof host.hostServices.companion.createScopedClient === 'function'
+    )
+      ? host.hostServices.companion.createScopedClient(record.id, {
+          onRegisterDisposer(unreg) {
+            assertAlive('companion.registerCommand');
+            return addDisposer(unreg);
+          },
+        })
+      : (isWasmSandbox ? undefined : host.hostServices.companion);
+    const scopedServices = isWasmSandbox
+      ? EMPTY_FROZEN_OBJECT
+      : (scopedCompanion !== undefined
+          ? Object.freeze({ ...host.hostServices, companion: scopedCompanion })
+          : host.hostServices);
+
     const api = {
       id: record.id,
       meta,
@@ -990,7 +1008,7 @@ export class PluginHost {
       config: isWasmSandbox ? EMPTY_FROZEN_OBJECT : host.config,
       dataDir: isWasmSandbox ? null : host.dataDir,
       pluginDataDir: isWasmSandbox ? null : (host.pluginsRootDir ? path.join(host.pluginsRootDir, record.id, 'data') : null),
-      services: isWasmSandbox ? EMPTY_FROZEN_OBJECT : host.hostServices,
+      services: scopedServices,
 
       async runWasmPureCompute(spec = {}) {
         assertAlive('runWasmPureCompute');
@@ -1186,8 +1204,8 @@ export class PluginHost {
         if (!key) return undefined;
         const fromPlugin = host._pluginServices.get(key);
         if (fromPlugin) return fromPlugin.impl;
-        if (Object.prototype.hasOwnProperty.call(host.hostServices, key)) {
-          return host.hostServices[key];
+        if (Object.prototype.hasOwnProperty.call(scopedServices, key)) {
+          return scopedServices[key];
         }
         return undefined;
       },

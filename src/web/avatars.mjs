@@ -23,6 +23,11 @@ const BUILTIN_DIR = path.join(HERE, 'avatars');
 const ID_RE = /^[a-zA-Z0-9_-]{1,48}$/;
 const FILE_RE = /^[a-zA-Z0-9._-]{1,96}$/;
 const MAX_ASSET_BYTES = 10 * 1024 * 1024;
+const MAX_HIT_AREA_TEXT_LEN = 64;
+const MAX_HIT_AREAS = 64;
+const MIN_HIT_AREA_POLYGON_VERTICES = 3;
+const MAX_HIT_AREA_POLYGON_VERTICES = 32;
+const VALID_ZONE_KINDS = new Set(['head', 'hairpin', 'face', 'body', 'skirt', 'custom']);
 const MIME = {
   '.png': 'image/png',
   '.webp': 'image/webp',
@@ -97,6 +102,295 @@ function writeState(dataDir, next) {
   fs.renameSync(tmp, file);
 }
 
+function cleanHitAreaText(raw, maxLen = MAX_HIT_AREA_TEXT_LEN) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen).trim();
+  return cleaned || null;
+}
+
+function fallbackHitAreaId(name) {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_HIT_AREA_TEXT_LEN);
+  return slug || name.slice(0, MAX_HIT_AREA_TEXT_LEN);
+}
+
+function clampUnit(n) {
+  const clamped = Math.min(1, Math.max(0, n));
+  return Object.is(clamped, -0) ? 0 : clamped;
+}
+
+function inferZoneKind(id, name) {
+  const raw = `${id || ''} ${name || ''}`;
+  const spaced = raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/hitarea(?=[a-z])/gi, 'hitarea ')
+    .toLowerCase();
+  const tokens = new Set(spaced.split(/[^a-z0-9]+/).filter(Boolean));
+  const hasToken = (...words) => words.some((w) => tokens.has(w));
+  const hasCjk = (re) => re.test(raw);
+
+  if (
+    hasToken('hairpin', 'butterfly', 'ornament', 'ribbon', 'hairclip', 'clip', 'bow', 'brooch')
+    || hasCjk(/发饰|发卡|蝴蝶|头饰/)
+  ) {
+    return 'hairpin';
+  }
+  if (
+    hasToken('face', 'cheek', 'cheeks', 'eye', 'eyes', 'mouth', 'lip', 'lips', 'nose', 'brow', 'eyebrow')
+    || hasCjk(/脸|面颊|腮|眼|嘴/)
+  ) {
+    return 'face';
+  }
+  if (
+    hasToken('head', 'hair', 'ear', 'ears', 'crown', 'bang', 'bangs', 'ahoge')
+    || hasCjk(/头|发/)
+  ) {
+    return 'head';
+  }
+  if (
+    hasToken('skirt', 'tail', 'hem', 'dress', 'leg', 'legs', 'foot', 'feet', 'shoe', 'shoes')
+    || hasCjk(/裙|尾|下摆/)
+  ) {
+    return 'skirt';
+  }
+  if (
+    hasToken('body', 'torso', 'chest', 'bust', 'waist', 'arm', 'arms', 'hand', 'hands', 'shoulder', 'shoulders', 'sleeve', 'sleeves')
+    || hasCjk(/身|躯干|胸|腰|手|肩/)
+  ) {
+    return 'body';
+  }
+  return 'custom';
+}
+
+function sanitizeZoneKind(raw, id, name) {
+  const cleaned = cleanHitAreaText(raw, 24);
+  if (cleaned) {
+    const lower = cleaned.toLowerCase();
+    if (VALID_ZONE_KINDS.has(lower)) return lower;
+  }
+  return inferZoneKind(id, name);
+}
+
+function sanitizePriority(raw) {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  const clamped = Math.max(-100, Math.min(100, Math.round(raw)));
+  return Object.is(clamped, -0) ? 0 : clamped;
+}
+
+function sanitizePolygon(raw) {
+  if (!Array.isArray(raw)) return null;
+  if (raw.length < MIN_HIT_AREA_POLYGON_VERTICES || raw.length > MAX_HIT_AREA_POLYGON_VERTICES) {
+    return null;
+  }
+  const out = [];
+  for (const pt of raw) {
+    if (!Array.isArray(pt) || pt.length !== 2) return null;
+    const x = pt[0];
+    const y = pt[1];
+    if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) {
+      return null;
+    }
+    out.push([clampUnit(x), clampUnit(y)]);
+  }
+  return out;
+}
+
+function sanitizeRect(raw) {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  for (const v of raw) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  }
+  const a = clampUnit(raw[0]);
+  const b = clampUnit(raw[1]);
+  const c = clampUnit(raw[2]);
+  const d = clampUnit(raw[3]);
+  const x0 = Math.min(a, c);
+  const x1 = Math.max(a, c);
+  const y0 = Math.min(b, d);
+  const y1 = Math.max(b, d);
+  if (!(x0 < x1 && y0 < y1)) return null;
+  return [x0, y0, x1, y1];
+}
+
+function sanitizeCeremonyCues(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const enterFocus = cleanHitAreaText(
+    raw.enterFocus ?? raw.EnterFocus ?? raw.enter_focus,
+    MAX_HIT_AREA_TEXT_LEN,
+  );
+  const leaveFocus = cleanHitAreaText(
+    raw.leaveFocus ?? raw.LeaveFocus ?? raw.leave_focus,
+    MAX_HIT_AREA_TEXT_LEN,
+  );
+  if (!enterFocus && !leaveFocus) return null;
+  return { enterFocus, leaveFocus };
+}
+
+function sanitizeHitAreaItem(raw, extraPolySource = null) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rawName = cleanHitAreaText(raw.name ?? raw.Name, MAX_HIT_AREA_TEXT_LEN);
+  const rawId = cleanHitAreaText(raw.id ?? raw.Id, MAX_HIT_AREA_TEXT_LEN);
+  const id = rawId || (rawName ? fallbackHitAreaId(rawName) : null);
+  const name = rawName || id;
+  if (!id || !name) return null;
+
+  const extraObj = (extraPolySource && typeof extraPolySource === 'object' && !Array.isArray(extraPolySource))
+    ? extraPolySource
+    : null;
+  const polyCandidate = raw.polygon !== undefined
+    ? raw.polygon
+    : (raw.Polygon !== undefined
+      ? raw.Polygon
+      : (Array.isArray(extraPolySource)
+        ? extraPolySource
+        : (extraObj ? (extraObj.polygon ?? extraObj.Polygon) : undefined)));
+  const rectCandidate = raw.rect !== undefined
+    ? raw.rect
+    : (raw.Rect !== undefined
+      ? raw.Rect
+      : (extraObj ? (extraObj.rect ?? extraObj.Rect) : undefined));
+
+  const polygonSupplied = polyCandidate !== undefined && polyCandidate !== null;
+  const rectSupplied = rectCandidate !== undefined && rectCandidate !== null;
+  const polygon = polygonSupplied ? sanitizePolygon(polyCandidate) : null;
+  const rect = rectSupplied ? sanitizeRect(rectCandidate) : null;
+
+  // 若显式提供了几何体（polygon/rect）但全部非法，按畸形条目安全丢弃；
+  // 若均未提供（例如标准 Cubism model3.json 的 ArtMesh HitAreas），保留合法元数据条目。
+  const fromInlineGeom = (raw.polygon !== undefined && raw.polygon !== null)
+    || (raw.Polygon !== undefined && raw.Polygon !== null)
+    || (raw.rect !== undefined && raw.rect !== null)
+    || (raw.Rect !== undefined && raw.Rect !== null);
+  if (fromInlineGeom && !polygon && !rect) {
+    return null;
+  }
+
+  const zoneKind = sanitizeZoneKind(
+    raw.zoneKind ?? raw.zone_kind ?? raw.ZoneKind ?? raw.zone ?? extraObj?.zoneKind ?? extraObj?.ZoneKind,
+    id,
+    name,
+  );
+  const priority = sanitizePriority(
+    raw.priority ?? raw.Priority ?? extraObj?.priority ?? extraObj?.Priority,
+  );
+  const actionCue = cleanHitAreaText(
+    raw.actionCue ?? raw.action_cue ?? raw.ActionCue ?? extraObj?.actionCue ?? extraObj?.ActionCue,
+    MAX_HIT_AREA_TEXT_LEN,
+  );
+
+  const out = {
+    id,
+    name,
+    zoneKind,
+  };
+  if (priority !== undefined) out.priority = priority;
+  if (polygon) out.polygon = polygon;
+  if (rect) out.rect = rect;
+  if (actionCue) out.actionCue = actionCue;
+  return out;
+}
+
+function buildModel3PolygonLookup(model3Raw) {
+  const lookup = new Map();
+  if (!model3Raw || typeof model3Raw !== 'object') return lookup;
+  const src = model3Raw.HitAreaPolygons ?? model3Raw.hitAreaPolygons;
+  if (!src) return lookup;
+  if (Array.isArray(src)) {
+    for (const entry of src) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const keyId = cleanHitAreaText(entry.id ?? entry.Id, MAX_HIT_AREA_TEXT_LEN);
+      const keyName = cleanHitAreaText(entry.name ?? entry.Name, MAX_HIT_AREA_TEXT_LEN);
+      if (keyId && !lookup.has(keyId)) lookup.set(keyId, entry);
+      if (keyName && !lookup.has(keyName)) lookup.set(keyName, entry);
+    }
+  } else if (typeof src === 'object') {
+    for (const [k, v] of Object.entries(src)) {
+      const cleanKey = cleanHitAreaText(k, MAX_HIT_AREA_TEXT_LEN);
+      if (cleanKey && !lookup.has(cleanKey)) lookup.set(cleanKey, v);
+    }
+  }
+  return lookup;
+}
+
+function sanitizeHitAreasList(list, polyLookup = null) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (out.length >= MAX_HIT_AREAS) break;
+    let extra = null;
+    if (polyLookup && item && typeof item === 'object' && !Array.isArray(item)) {
+      const kId = cleanHitAreaText(item.id ?? item.Id, MAX_HIT_AREA_TEXT_LEN);
+      const kName = cleanHitAreaText(item.name ?? item.Name, MAX_HIT_AREA_TEXT_LEN);
+      if (kId && polyLookup.has(kId)) extra = polyLookup.get(kId);
+      else if (kName && polyLookup.has(kName)) extra = polyLookup.get(kName);
+    }
+    const clean = sanitizeHitAreaItem(item, extra);
+    if (!clean || seen.has(clean.id)) continue;
+    seen.add(clean.id);
+    out.push(clean);
+  }
+  return out;
+}
+
+export function parseAvatarHitAreasPayload(raw, model3Raw = null) {
+  let rawList = null;
+  let rawCues = null;
+
+  if (Array.isArray(raw)) {
+    rawList = raw;
+  } else if (raw && typeof raw === 'object') {
+    if (Array.isArray(raw.hitAreas)) rawList = raw.hitAreas;
+    else if (Array.isArray(raw.HitAreas)) rawList = raw.HitAreas;
+    rawCues = raw.ceremonyCues ?? raw.CeremonyCues ?? null;
+  }
+
+  const m3 = (model3Raw && typeof model3Raw === 'object' && !Array.isArray(model3Raw))
+    ? model3Raw
+    : null;
+
+  let hitAreas = [];
+  if (rawList !== null && rawList.length > 0) {
+    hitAreas = sanitizeHitAreasList(rawList);
+  } else if (m3) {
+    const m3List = Array.isArray(m3.HitAreas)
+      ? m3.HitAreas
+      : (Array.isArray(m3.hitAreas) ? m3.hitAreas : null);
+    if (m3List && m3List.length > 0) {
+      hitAreas = sanitizeHitAreasList(m3List, buildModel3PolygonLookup(m3));
+    }
+  }
+
+  const ceremonyCues = sanitizeCeremonyCues(rawCues)
+    || sanitizeCeremonyCues(m3 ? (m3.CeremonyCues ?? m3.ceremonyCues) : null);
+
+  return { hitAreas, ceremonyCues };
+}
+
+function resolveSafeAvatarChildFile(dir, filename) {
+  if (typeof filename !== 'string' || !FILE_RE.test(filename) || filename.includes('..')) {
+    return null;
+  }
+  const full = path.join(dir, filename);
+  try {
+    const st = fs.statSync(full);
+    if (!st.isFile()) return null;
+    const realDir = fs.realpathSync(dir);
+    const realFile = fs.realpathSync(full);
+    const dirPrefix = realDir.endsWith(path.sep) ? realDir : realDir + path.sep;
+    const cmpDir = process.platform === 'win32' ? dirPrefix.toLowerCase() : dirPrefix;
+    const cmpFile = process.platform === 'win32' ? realFile.toLowerCase() : realFile;
+    if (!cmpFile.startsWith(cmpDir)) return null;
+    return realFile;
+  } catch {
+    return null;
+  }
+}
+
 function scanAvatarDir(rootDir, builtin) {
   const out = [];
   if (!rootDir || !fs.existsSync(rootDir)) return out;
@@ -112,16 +406,37 @@ function scanAvatarDir(rootDir, builtin) {
     const layers = {};
     if (mf.layers && typeof mf.layers === 'object') {
       for (const [k, v] of Object.entries(mf.layers)) {
-        if (typeof v === 'string' && FILE_RE.test(v) && fs.existsSync(path.join(dir, v))) {
+        if (resolveSafeAvatarChildFile(dir, v)) {
           layers[k] = base + encodeURIComponent(v);
         }
       }
     }
-    const previewFile = (typeof mf.preview === 'string' && FILE_RE.test(mf.preview) && fs.existsSync(path.join(dir, mf.preview)))
+    const previewFile = resolveSafeAvatarChildFile(dir, mf.preview)
       ? mf.preview
-      : (mf.layers && typeof mf.layers.base === 'string' ? mf.layers.base : null);
-    const model3File = (typeof mf.model3 === 'string' && FILE_RE.test(mf.model3) && fs.existsSync(path.join(dir, mf.model3)))
-      ? mf.model3 : null;
+      : (mf.layers && resolveSafeAvatarChildFile(dir, mf.layers.base) ? mf.layers.base : null);
+    const model3Real = resolveSafeAvatarChildFile(dir, mf.model3);
+    const model3File = model3Real ? mf.model3 : null;
+    const siblingHitAreasReal = resolveSafeAvatarChildFile(dir, 'hit_areas.json');
+    const siblingHitAreas = siblingHitAreasReal ? safeJson(siblingHitAreasReal) : null;
+    const model3Raw = model3Real ? safeJson(model3Real) : null;
+
+    const primaryHitAreas = (Array.isArray(mf.hitAreas) && mf.hitAreas.length > 0)
+      ? mf.hitAreas
+      : (Array.isArray(siblingHitAreas)
+        ? siblingHitAreas
+        : (siblingHitAreas && typeof siblingHitAreas === 'object'
+          ? (siblingHitAreas.hitAreas ?? siblingHitAreas.HitAreas)
+          : undefined));
+    const primaryCeremonyCues = mf.ceremonyCues
+      ?? mf.CeremonyCues
+      ?? (siblingHitAreas && typeof siblingHitAreas === 'object' && !Array.isArray(siblingHitAreas)
+        ? (siblingHitAreas.ceremonyCues ?? siblingHitAreas.CeremonyCues)
+        : undefined);
+    const { hitAreas, ceremonyCues } = parseAvatarHitAreasPayload(
+      { hitAreas: primaryHitAreas, ceremonyCues: primaryCeremonyCues },
+      model3Raw,
+    );
+
     out.push({
       id,
       name: String(mf.name || id).slice(0, 48),
@@ -133,6 +448,8 @@ function scanAvatarDir(rootDir, builtin) {
       layers,
       rig: mf.rig && typeof mf.rig === 'object' ? mf.rig : null,
       palette: mf.palette && typeof mf.palette === 'object' ? mf.palette : null,
+      hitAreas,
+      ceremonyCues,
       createdAt: mf.createdAt || null,
     });
   }
@@ -158,6 +475,8 @@ export function listAvatars({ dataDir }) {
       layers: {},
       rig: { eyeY: 0.34, mouthY: 0.44, headPivotY: 0.46, breathAmp: 0.018 },
       palette: { accent: '#3DD9B3', secondary: '#76A9FA', aura: '#C8A86B' },
+      hitAreas: [],
+      ceremonyCues: null,
       createdAt: null,
     });
   }
@@ -319,6 +638,10 @@ export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
         }
       : { eyeY: 0.28, mouthY: 0.36, headPivotY: 0.42, breathAmp: 0.015 };
 
+    const importedRigPayload = parseAvatarHitAreasPayload({
+      hitAreas: body.hitAreas,
+      ceremonyCues: body.ceremonyCues,
+    });
     const manifest = {
       id: requestedId,
       name,
@@ -327,6 +650,8 @@ export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
       layers: manifestLayers,
       rig,
       palette: (body.palette && typeof body.palette === 'object') ? body.palette : { accent: '#3DD9B3', secondary: '#76A9FA', aura: '#C8A86B' },
+      ...(importedRigPayload.hitAreas.length ? { hitAreas: importedRigPayload.hitAreas } : {}),
+      ...(importedRigPayload.ceremonyCues ? { ceremonyCues: importedRigPayload.ceremonyCues } : {}),
       createdAt: new Date().toISOString(),
     };
     fs.writeFileSync(path.join(targetDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');

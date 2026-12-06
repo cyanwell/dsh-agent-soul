@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { notifyAttention } from '../notify/hooks.mjs';
+import { watchAskUser, watchAskAnswered } from '../companion/session-watcher.mjs';
 
 const MAX_OPEN_BLOCK = 3;        // block 级问题最多同时挂 3 条
 const MAX_KEEP = 50;             // 每个会话最多留 50 条（answered/withdrawn 也占位）
@@ -112,6 +113,7 @@ export function createQuestionStore({ file, log = () => {} } = {}) {
       hit.by = String(by || 'panel').slice(0, 40);
       cache = all;
       save();
+      watchAskAnswered({ sessionId: sid, questionId: id });
       return { ok: true, questionId: id, sessionId: sid, recordedAt: hit.answeredAt };
     }
     return { ok: false, error: '没有这个问题：' + id };
@@ -199,8 +201,9 @@ export function registerAskTools(registry, { dataDir, notify = null, guardFn = n
 
       // ③ 登记（投递失败也登记 —— 「问了但没送到」必须留证）
       const rec = store.add(sid, { question, detail, options: args && args.options, urgency, delivered, stage });
-      // ★ 提示音：问题登记好了 = 真的在等人回答（被宪章拦下的那条路不走到这里，不响）
+      // ★ 提示音与桌宠监听：问题登记好了 = 真的在等人回答（被宪章拦下的那条路不走到这里，不响）
       notifyAttention({ sessionId: sid, source: 'ask_user', title: '智能体在等你回答', text: question });
+      watchAskUser({ sessionId: sid, questionId: rec.id, question, detail, urgency });
       return {
         ok: true,
         questionId: rec.id,

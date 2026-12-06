@@ -729,6 +729,9 @@ export class LlmClient {
   /** 拒收「工具结果 → user」的严格模板端点（地址 + 模型）；记住后包尾直接并进工具结果，不再先吃一次 400。 */
   #strictTailTemplates = new Set();
 
+  /** 拒收 `reasoning_effort` 参数的端点（地址 + 模型）；记住后不再发送该字段，避免每轮先吃一次 400。 */
+  #noReasoningEffortEndpoints = new Set();
+
   /** 解析单次调用最终生效的供应商档案（支持传 provider / model / protocol / baseUrl / apiKey / reasoningEffort 覆盖）。 */
   resolveProfile(callOpts) {
     const c = callOpts && typeof callOpts === 'object' ? callOpts : null;
@@ -1140,23 +1143,30 @@ export class LlmClient {
     const eff = normalizeReasoningEffort(prof.reasoningEffort);
     if (eff) {
       if (isDeepSeekProfile(prof)) {
-        const isFixedReasoner = /reasoner|\br1\b/i.test(String(prof.model || ''));
+        const isFixedReasoner = /reasoner|(?:^|[^a-z0-9])r1(?:$|[^a-z0-9])/i.test(String(prof.model || ''));
         if (eff === 'off') {
           if (!isFixedReasoner) {
             body.thinking = { type: 'disabled' };
+            if (!this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+              body.reasoning_effort = 'none';
+            }
           }
         } else if (isDeepSeekV4OrFlashModel(prof.model)) {
           // DeepSeek V4 / V4.1 / Flash：透传细粒度 reasoning_effort（非官方兼容中转直接生效；
-          // 官方 api.deepseek.com 同步保留 thinking: { type: 'enabled' }，若任一参数报 400 由 #chatOpenAI 自动降级重试）。
-          body.reasoning_effort = eff === 'max' ? 'high' : eff;
-          if (isOfficialDeepSeekEndpoint(prof)) {
+          // 官方 api.deepseek.com 同步保留 thinking: { type: 'enabled' }，若任一参数报 400 由 #chatOpenAI 自动降级重试并记住端点）。
+          if (!this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+            body.reasoning_effort = eff === 'max' ? 'high' : eff;
+            if (isOfficialDeepSeekEndpoint(prof)) {
+              body.thinking = { type: 'enabled' };
+            }
+          } else {
             body.thinking = { type: 'enabled' };
           }
         } else {
           body.thinking = { type: 'enabled' };
         }
       } else {
-        if (eff !== 'off') {
+        if (eff !== 'off' && !this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
           body.reasoning_effort = eff === 'max' ? 'high' : eff;
         }
       }
@@ -1211,10 +1221,11 @@ export class LlmClient {
       }
     }
 
-    // ★ 兼容中转站优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key 报 400，
-    //   精确剥离不支持的扩展字段（DeepSeek reasoning_effort 单独报 400 时先回退为 thinking:{type:'enabled'}，若仍 400 再彻底剥离），
-    //   绝不让用户对话直接报错失败。
+    // ★ 兼容中转站与严格官方端点优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key 报 400，
+    //   精确剥离不支持的扩展字段（DeepSeek reasoning_effort 单独报 400 时先回退为 thinking:{type:'enabled'}，若仍 400 再彻底剥离）；
+    //   若剥离 reasoning_effort 后成功，按「地址 + 模型」记住避免后续每轮先吃一次 400，绝不让用户对话直接报错失败。
     let fallbackToThinkingTried = false;
+    let strippedReasoningEffort = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (resp.ok || resp.status !== 400) break;
       if (!(body.stream_options || body.thinking || body.prompt_cache_key || body.reasoning_effort)) break;
@@ -1222,13 +1233,18 @@ export class LlmClient {
       const retryBody = { ...body };
       const hadThinking = Boolean(retryBody.thinking);
       let stripped = false;
-      const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected/i.test(errText);
       const mentionsStreamOptions = /stream_options|include_usage/i.test(errText);
       const mentionsThinking = /thinking/i.test(errText);
       const mentionsReasoningEffort = /reasoning_effort|reasoning\s+effort/i.test(errText);
       const mentionsPromptCacheKey = /prompt_cache_key/i.test(errText);
-      const mentionsSpecific = mentionsStreamOptions || mentionsThinking || mentionsReasoningEffort || mentionsPromptCacheKey;
-      const wildcardStrip = !mentionsSpecific && genericUnknown;
+      const hasNamedExt = Boolean(
+        (retryBody.stream_options && mentionsStreamOptions)
+        || (hadThinking && mentionsThinking)
+        || (retryBody.reasoning_effort && mentionsReasoningEffort)
+        || (retryBody.prompt_cache_key && mentionsPromptCacheKey)
+      );
+      const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected/i.test(errText);
+      const wildcardStrip = !hasNamedExt && genericUnknown;
 
       if (retryBody.stream_options && (mentionsStreamOptions || wildcardStrip)) {
         delete retryBody.stream_options;
@@ -1241,6 +1257,7 @@ export class LlmClient {
       if (retryBody.reasoning_effort && (mentionsReasoningEffort || wildcardStrip)) {
         delete retryBody.reasoning_effort;
         stripped = true;
+        strippedReasoningEffort = true;
         // 仅当错误明确指向 reasoning_effort 且原本未传 thinking 且错误未拒绝 thinking 时，DeepSeek 尝试降级回 thinking:{type:'enabled'}
         const wantEff = normalizeReasoningEffort(prof.reasoningEffort);
         if (
@@ -1263,6 +1280,7 @@ export class LlmClient {
       }
       if (!stripped && (retryBody.stream_options || retryBody.thinking || retryBody.reasoning_effort || retryBody.prompt_cache_key)) {
         // 某些简陋网关只返回 "bad request" 而不指明字段名，仍优雅去掉全部扩展字段重试一次
+        if (retryBody.reasoning_effort) strippedReasoningEffort = true;
         delete retryBody.stream_options;
         delete retryBody.reasoning_effort;
         delete retryBody.thinking;
@@ -1275,6 +1293,10 @@ export class LlmClient {
       } else {
         throw new Error('LLM HTTP 400: ' + providerErrorExcerpt(errText));
       }
+    }
+    if (resp.ok && strippedReasoningEffort) {
+      if (this.#noReasoningEffortEndpoints.size >= 64) this.#noReasoningEffortEndpoints.clear();
+      this.#noReasoningEffortEndpoints.add(strictTemplateKey(prof));
     }
 
     if (!resp.ok) {

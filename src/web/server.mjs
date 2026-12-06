@@ -39,7 +39,9 @@ import { Diary } from './diary.mjs';
 import { watermarkOf } from '../organs/context.mjs';
 import { diagnose as diag } from '../organs/diagnose.mjs';
 import { SoulIndex } from '../organs/soul-scan.mjs';
-import { createAuth, needsAuth } from './auth.mjs';
+import { createAuth, needsAuth, isHeaderOnlyAuthPath } from './auth.mjs';
+import { AttachmentStore, ATTACHMENT_ID_RE, MAX_STAGE_BYTES, sanitizeAttachmentRef } from '../session/attachment-store.mjs';
+import { configureGlobalGrantedReadPathRegistry, MAX_TURN_GRANTED_READ_PATHS } from '../security/granted-read-paths.mjs';
 import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-guard.mjs';
 import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
@@ -140,34 +142,191 @@ export function echoHealthSummary(store, unavailableReason = 'Store unavailable'
   }
 }
 
-function readBody(req, maxBytes = 8 * 1024 * 1024) {
+const MAX_OVERFLOW_DRAIN_BYTES = 32 * 1024 * 1024;
+const OVERFLOW_DRAIN_TIMEOUT_MS = 1500;
+
+function send413(req, res, payload) {
+  if (req && !req.complete) {
+    res.once('finish', () => {
+      try { req.socket?.destroy(); } catch { /* ignore */ }
+    });
+  }
+  return json(res, 413, payload, { Connection: 'close' });
+}
+
+function readBody(req, opts = {}) {
+  const maxBytes = typeof opts === 'number'
+    ? opts
+    : (opts && Number.isFinite(Number(opts.maxBytes)) ? Number(opts.maxBytes) : 8 * 1024 * 1024);
   return new Promise((resolve, reject) => {
-    let raw = '';
-    let bytes = 0;
-    let rejected = false;
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    let tooLarge = false;
+    let overflowErr = null;
+    let drainTimer = null;
+
+    const clearDrainTimer = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearDrainTimer();
+      chunks.length = 0;
+      reject(err);
+    };
+    const makeOverflowError = (bytes) => {
+      const err = new Error('请求体过大');
+      err.statusCode = 413;
+      err.code = 'PAYLOAD_TOO_LARGE';
+      err.bytes = bytes;
+      err.limit = maxBytes;
+      return err;
+    };
+    const markTooLarge = (bytes, immediate = false) => {
+      if (!tooLarge) {
+        tooLarge = true;
+        chunks.length = 0;
+        overflowErr = makeOverflowError(bytes);
+      }
+      if (immediate) return fail(overflowErr);
+      if (!drainTimer) {
+        drainTimer = setTimeout(() => fail(overflowErr), OVERFLOW_DRAIN_TIMEOUT_MS);
+        drainTimer.unref?.();
+      }
+    };
+
+    const clRaw = req.headers && req.headers['content-length'];
+    const cl = clRaw !== undefined ? Number(clRaw) : NaN;
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      markTooLarge(cl, cl > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
+    }
     req.on('data', (c) => {
-      if (rejected) return;
-      bytes += Buffer.isBuffer(c) ? c.length : Buffer.byteLength(c);
-      if (bytes > maxBytes) {
-        rejected = true;
-        const err = new Error('请求体过大');
-        err.statusCode = 413;
-        reject(err);
-        req.destroy();
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      totalBytes += buf.length;
+      if (tooLarge) {
+        if (totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES) {
+          fail(overflowErr);
+        }
         return;
       }
-      raw += c;
+      if (totalBytes > maxBytes) {
+        markTooLarge(totalBytes, totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
+        return;
+      }
+      chunks.push(buf);
     });
     req.on('end', () => {
-      if (rejected) return;
+      clearDrainTimer();
+      if (settled) return;
+      if (tooLarge) return fail(overflowErr);
+      settled = true;
+      if (totalBytes === 0) return resolve({});
+      const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
+      chunks.length = 0;
       if (!raw) return resolve({});
       try { resolve(JSON.parse(raw)); } catch {
         const err = new Error('JSON 解析失败');
         err.statusCode = 400;
+        err.code = 'INVALID_JSON';
         reject(err);
       }
     });
-    req.on('error', (err) => { if (!rejected) reject(err); });
+    req.on('error', (err) => fail(tooLarge ? overflowErr : err));
+    req.on('aborted', () => {
+      if (tooLarge) return fail(overflowErr);
+      const err = new Error('请求被客户端中止');
+      err.statusCode = 400;
+      err.code = 'REQUEST_ABORTED';
+      fail(err);
+    });
+  });
+}
+
+function readRawBody(req, { maxBytes = MAX_STAGE_BYTES } = {}) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    let tooLarge = false;
+    let overflowErr = null;
+    let drainTimer = null;
+
+    const clearDrainTimer = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearDrainTimer();
+      chunks.length = 0;
+      reject(err);
+    };
+    const makeOverflowError = (bytes) => {
+      const err = new Error(`上传体积超过上限（最大 ${maxBytes} 字节）`);
+      err.statusCode = 413;
+      err.code = 'ATTACHMENT_TOO_LARGE';
+      err.bytes = bytes;
+      err.limit = maxBytes;
+      return err;
+    };
+    const markTooLarge = (bytes, immediate = false) => {
+      if (!tooLarge) {
+        tooLarge = true;
+        chunks.length = 0;
+        overflowErr = makeOverflowError(bytes);
+      }
+      if (immediate) return fail(overflowErr);
+      if (!drainTimer) {
+        drainTimer = setTimeout(() => fail(overflowErr), OVERFLOW_DRAIN_TIMEOUT_MS);
+        drainTimer.unref?.();
+      }
+    };
+
+    const clRaw = req.headers && req.headers['content-length'];
+    const cl = clRaw !== undefined ? Number(clRaw) : NaN;
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      markTooLarge(cl, cl > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
+    }
+    req.on('data', (c) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      totalBytes += buf.length;
+      if (tooLarge) {
+        if (totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES) {
+          fail(overflowErr);
+        }
+        return;
+      }
+      if (totalBytes > maxBytes) {
+        markTooLarge(totalBytes, totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      clearDrainTimer();
+      if (settled) return;
+      if (tooLarge) return fail(overflowErr);
+      settled = true;
+      resolve(totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0));
+    });
+    req.on('error', (err) => fail(tooLarge ? overflowErr : err));
+    req.on('aborted', () => {
+      if (tooLarge) return fail(overflowErr);
+      const err = new Error('请求被客户端中止');
+      err.statusCode = 400;
+      err.code = 'REQUEST_ABORTED';
+      fail(err);
+    });
   });
 }
 
@@ -1079,9 +1238,47 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null, secretStoreRunner = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null, secretStoreRunner = null, attachmentStore: attachmentStoreIn = null, delegationWorker: delegationWorkerIn = null, companionBus: companionBusIn = null, grantedReadPaths: grantedReadPathsIn = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
+  const attachmentDataDir = (config && config.dataDir) || (store && store.dataDir) || '.';
+  const attachmentStore = attachmentStoreIn || new AttachmentStore({ dataDir: attachmentDataDir });
+  const grantedReadPaths = grantedReadPathsIn || configureGlobalGrantedReadPathRegistry({
+    sensitiveDirs: attachmentDataDir && attachmentDataDir !== '.' ? [attachmentDataDir] : [],
+  });
+  let cachedDelegationWorker = delegationWorkerIn || null;
+  async function resolveServerDelegationWorker() {
+    if (cachedDelegationWorker) return cachedDelegationWorker;
+    try {
+      const [dwMod, swMod] = await Promise.all([
+        import('../companion/delegation-worker.mjs'),
+        import('../companion/session-watcher.mjs'),
+      ]);
+      const watcher = swMod && typeof swMod.getGlobalSessionWatcher === 'function'
+        ? swMod.getGlobalSessionWatcher()
+        : null;
+      if (dwMod && typeof dwMod.configureGlobalDelegationWorker === 'function') {
+        cachedDelegationWorker = dwMod.configureGlobalDelegationWorker({
+          config,
+          store,
+          harnessRuntime,
+          watcher,
+          grantedReadPaths,
+        });
+      } else if (dwMod && typeof dwMod.getGlobalDelegationWorker === 'function') {
+        cachedDelegationWorker = dwMod.getGlobalDelegationWorker();
+      }
+      return cachedDelegationWorker;
+    } catch {
+      return null;
+    }
+  }
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
+  // 启动即把 config / llm / store / control 绑定给桌宠全局多会话监听总线（零开销、纯旁路，自动覆盖内置工作台 + DSH + 反重力；临时隔离测试实例跳过）
+  if (!config || config.__managedTemp !== true) {
+    import('../companion/session-watcher.mjs')
+      .then((m) => { if (m && m.configureGlobalSessionWatcher) m.configureGlobalSessionWatcher({ config, llm, store, control }); })
+      .catch(() => {});
+  }
   const extractMetaPath = (info) => (
     typeof info === 'string'
       ? (info.trim() || null)
@@ -1155,6 +1352,7 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const invalidateSessionListCache = () => {
     globalThis.__sessCache = null;
     globalThis.__sessCacheAt = 0;
+    globalThis.__sessCacheRev = -1;
   };
   const reloadLlmFromConfigDisk = async (cfgPath) => {
     try {
@@ -1247,7 +1445,17 @@ const PAGE_INJECT = (() => {
     //   位置很关键：在 readBody 之前 —— 否则 POST /api/turn 的帧已经 append 了，
     //   「拒绝」只是没写进响应，副作用已经发生（这个道理 readOnly 闸那一段已经写过了）。
     //   ★ 只读的 /api/health、/api/vitals、/api/questions 不设卡：界面要靠它们活着。
-    if (needsAuth(p, req.method, req) && !auth.ok(req, url)) {
+    if (isHeaderOnlyAuthPath(p)) {
+      if (!auth.okHeaderOnly(req)) {
+        const label = p.startsWith('/api/attachments') ? '/api/attachments' : p;
+        return json(res, 401, {
+          ok: false,
+          error: 'missing-or-bad-token',
+          code: 'HEADER_TOKEN_REQUIRED',
+          hint: `${label} 仅接受 X-Soul-Token 或 Authorization: Bearer 请求头鉴权（严禁 URL ?token= 传参）`,
+        });
+      }
+    } else if (needsAuth(p, req.method, req) && !auth.ok(req, url)) {
       return json(res, 401, {
         ok: false, error: 'missing-or-bad-token',
         hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',
@@ -1539,6 +1747,23 @@ const PAGE_OF = {
         const { handleNotifyHttp } = await import('../notify/http.mjs');
         await handleNotifyHttp(req, res, url, { config, tokenOk: () => auth.ok(req, url) });
         return;
+      }
+
+      // —— 独立常驻桌宠陪伴轨：/api/companion/*（状态 / 独立轻量人格 / 偏好 / 多会话监听 / Phase 1 委派控制 / Phase 2 只读路径授权 / 开放总线） ——
+      if (p === '/api/companion' || p.startsWith('/api/companion/')) {
+        const { handleCompanionHttp } = await import('../companion/http.mjs');
+        if (await handleCompanionHttp(req, res, p, {
+          config,
+          llm,
+          store,
+          loop,
+          control,
+          url,
+          harnessRuntime,
+          grantedReadPaths,
+          ...(delegationWorkerIn ? { delegationWorker: delegationWorkerIn } : {}),
+          ...(companionBusIn ? { companionBus: companionBusIn } : {}),
+        })) return;
       }
 
       // —— 仪表盘 · 数据可视化（全部真实读数，不写死一个） ——
@@ -3016,23 +3241,78 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
       }
 
-      // —— 会话列表（?archived=1 时列已归档会话） ——
+      // —— 会话列表（?archived=1 时列已归档会话；常规列表补齐桌宠陪伴会话与后台委派满血会话的角色与可读标题，并在新建/追加后零延迟失效缓存） ——
       if (p === '/api/sessions' && req.method === 'GET') {
         if (url.searchParams.get('archived') === '1') {
           const archived = typeof store.listArchived === 'function' ? store.listArchived() : [];
           return json(res, 200, { sessions: archived, archived: true });
         }
         const nowMs = Date.now();
-        if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
+        const wantFresh = url.searchParams.get('fresh') === '1';
+        const curMetaRev = Number(store && store.metaRev) || 0;
+        if (
+          wantFresh ||
+          !globalThis.__sessCache ||
+          globalThis.__sessCacheRev !== curMetaRev ||
+          nowMs - globalThis.__sessCacheAt > 3000
+        ) {
           if (kernel && kernel.isReady && kernel.isReady()) {
-            const ks = await kernel.sessions(false, 2500).catch(() => null);
-            globalThis.__sessCache = (ks && ks.ok && Array.isArray(ks.sessions)) ? ks.sessions : store.list();
+            const ks = await kernel.sessions(wantFresh, 2500).catch(() => null);
+            globalThis.__sessCache = (ks && ks.ok && Array.isArray(ks.sessions))
+              ? ks.sessions
+              : store.list({ fresh: wantFresh });
           } else {
-            globalThis.__sessCache = store.list();
+            globalThis.__sessCache = store.list({ fresh: wantFresh });
           }
           globalThis.__sessCacheAt = nowMs;
+          globalThis.__sessCacheRev = curMetaRev;
         }
-        return json(res, 200, { sessions: globalThis.__sessCache });
+        const workerForList = await resolveServerDelegationWorker();
+        const workerStatus = workerForList && typeof workerForList.getStatus === 'function'
+          ? workerForList.getStatus()
+          : null;
+        const activeWorkerSid = workerStatus && typeof workerStatus.workerSid === 'string' && workerStatus.workerSid.trim()
+          ? workerStatus.workerSid.trim()
+          : null;
+        const companionFgSids = new Set();
+        if (workerStatus) {
+          for (const t of [workerStatus.runningTask, workerStatus.queuedTask, ...(Array.isArray(workerStatus.recentTasks) ? workerStatus.recentTasks : [])]) {
+            if (t && typeof t.foregroundSid === 'string' && t.foregroundSid.trim()) {
+              companionFgSids.add(t.foregroundSid.trim());
+            }
+          }
+        }
+        try {
+          const prefsDir = (config && config.dataDir) || (store && store.dataDir) || '';
+          const prefsPath = prefsDir ? path.join(prefsDir, 'pet-prefs.json') : '';
+          if (prefsPath && fs.existsSync(prefsPath)) {
+            const rawPrefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+            if (rawPrefs && typeof rawPrefs.sessionId === 'string' && rawPrefs.sessionId.trim()) {
+              companionFgSids.add(rawPrefs.sessionId.trim());
+            }
+          }
+        } catch { /* ignore */ }
+        const enriched = (Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : []).map((item) => {
+          if (!item || typeof item !== 'object' || !item.id) return item;
+          const sid = String(item.id);
+          const hasTitle = typeof item.title === 'string' && item.title.trim().length > 0;
+          if (activeWorkerSid && sid === activeWorkerSid) {
+            return {
+              ...item,
+              role: 'companion_worker',
+              title: hasTitle ? item.title : '桌宠后台委派（满血会话）',
+            };
+          }
+          if (companionFgSids.has(sid)) {
+            return {
+              ...item,
+              role: 'companion_foreground',
+              title: hasTitle ? item.title : '桌宠陪伴会话',
+            };
+          }
+          return item;
+        });
+        return json(res, 200, { sessions: enriched });
       }
 
       // —— 新建会话 ——
@@ -3040,7 +3320,12 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const body = await readBody(req);
         // ★ 2026-11-10（R1）：cwd 的默认值不再由页面写死开发机路径。
         //   顺序：请求给的 → config.workspace → <安装根>/workspace。分发版永远落在安装根里。
-        const h = store.create(body.cwd || config.workspace || path.join(appRoot(), 'workspace'), body.persona || null);
+        const cleanTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+        const h = store.create(
+          body.cwd || config.workspace || path.join(appRoot(), 'workspace'),
+          body.persona || null,
+          cleanTitle ? { title: cleanTitle } : undefined,
+        );
         invalidateSessionListCache();
         return json(res, 200, { session: h });
       }
@@ -3658,8 +3943,77 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       return;
     }
 
+    // —— Phase 0：受控多模态附件原始二进制暂存与回取（全方法强制 header-only 鉴权） ——
+    if (p === '/api/attachments/stage' && req.method === 'POST') {
+      let buf;
+      try {
+        buf = await readRawBody(req, { maxBytes: MAX_STAGE_BYTES });
+      } catch (e) {
+        const sc = Number(e && e.statusCode) || 400;
+        const code = (e && e.code) || (sc === 413 ? 'ATTACHMENT_TOO_LARGE' : 'BAD_REQUEST');
+        const payload = { ok: false, code, error: String((e && e.message) || e) };
+        if (sc === 413) return send413(req, res, payload);
+        return json(res, sc, payload);
+      }
+
+      const claimedMime = String((req.headers && req.headers['content-type']) || '').split(';')[0].trim();
+      const rawFilenameHeader = req.headers && req.headers['x-attachment-filename'];
+      let filename = '';
+      if (rawFilenameHeader) {
+        const rawStr = String(Array.isArray(rawFilenameHeader) ? rawFilenameHeader[0] : rawFilenameHeader).trim();
+        try { filename = decodeURIComponent(rawStr); } catch { filename = rawStr; }
+      }
+      const rawSessionHeader = req.headers && req.headers['x-session-id'];
+      const sessionId = rawSessionHeader
+        ? String(Array.isArray(rawSessionHeader) ? rawSessionHeader[0] : rawSessionHeader).trim()
+        : '';
+
+      try {
+        const ref = attachmentStore.stageBuffer(buf, { mime: claimedMime, filename, sessionId });
+        return json(res, 200, { ok: true, attachment: ref });
+      } catch (e) {
+        const sc = Number(e && e.statusCode) || 400;
+        const code = (e && e.code) || 'ATTACHMENT_STAGE_ERROR';
+        const payload = { ok: false, code, error: String((e && e.message) || e) };
+        if (sc === 413) return send413(req, res, payload);
+        return json(res, sc, payload);
+      }
+    }
+
+    if (isGetOrHead && p.startsWith('/api/attachments/')) {
+      const rawId = p.slice('/api/attachments/'.length);
+      if (!ATTACHMENT_ID_RE.test(rawId)) {
+        return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_ID', error: '非法的附件 ID 格式' });
+      }
+      const hit = attachmentStore.get(rawId);
+      if (!hit) {
+        return json(res, 404, { ok: false, code: 'ATTACHMENT_NOT_FOUND', error: '附件不存在或已过期清理' });
+      }
+      return sendBody(res, 200, {
+        'Content-Type': hit.ref.mime,
+        'Content-Length': hit.buffer.length,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      }, hit.buffer, isHead);
+    }
+
     if (p === '/api/turn' && req.method === 'POST') {
-        const body = await readBody(req, 16 * 1024 * 1024);
+        let body;
+        try {
+          body = await readBody(req);
+        } catch (e) {
+          const sc = Number(e && e.statusCode) || 400;
+          const code = (e && e.code) || (sc === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON');
+          const payload = {
+            ok: false,
+            code,
+            error: sc === 413
+              ? '请求体超过 8MB 上限；若包含大图请改用 POST /api/attachments/stage 原始流上传后再引用 attachment id'
+              : String((e && e.message) || '请求体解析失败'),
+          };
+          if (sc === 413) return send413(req, res, payload);
+          return json(res, sc, payload);
+        }
         const sessionId = String((body && body.sessionId) || '').trim();
         const continueTurn = Boolean(body && body.continueTurn === true);
         const text = String((body && body.text) || '').trim();
@@ -3673,7 +4027,36 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           mediaType: im.mediaType,
           data: im.data,
         }));
-        if (!sessionId || (!continueTurn && !text && images.length === 0)) {
+        const hasAttachmentsField = body && body.attachments !== undefined && body.attachments !== null;
+        if (hasAttachmentsField && !Array.isArray(body.attachments)) {
+          return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENTS', error: 'attachments 必须是数组' });
+        }
+        const rawAttachments = Array.isArray(body && body.attachments) ? body.attachments : [];
+        const MAX_ATTACHMENTS_PER_TURN = 8;
+        if (rawAttachments.length > MAX_ATTACHMENTS_PER_TURN) {
+          return json(res, 400, {
+            ok: false,
+            code: 'TOO_MANY_ATTACHMENTS',
+            error: `单轮最多附带 ${MAX_ATTACHMENTS_PER_TURN} 个附件`,
+          });
+        }
+        const hasGrantedReadPathsField = body && body.grantedReadPaths !== undefined && body.grantedReadPaths !== null;
+        if (hasGrantedReadPathsField && !Array.isArray(body.grantedReadPaths)) {
+          return json(res, 400, {
+            ok: false,
+            code: 'INVALID_GRANTED_READ_PATHS',
+            error: 'grantedReadPaths 必须是数组',
+          });
+        }
+        const rawGrantedReadPaths = Array.isArray(body && body.grantedReadPaths) ? body.grantedReadPaths : [];
+        if (rawGrantedReadPaths.length > MAX_TURN_GRANTED_READ_PATHS) {
+          return json(res, 400, {
+            ok: false,
+            code: 'TOO_MANY_GRANTED_READ_PATHS',
+            error: `单轮最多附带 ${MAX_TURN_GRANTED_READ_PATHS} 条外部只读路径`,
+          });
+        }
+        if (!sessionId || (!continueTurn && !text && images.length === 0 && rawAttachments.length === 0)) {
           return json(res, 400, { error: '缺 sessionId 或 text/images' });
         }
 
@@ -3689,6 +4072,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           parsedMaxSteps = Math.floor(n);
         }
 
+        const rawMaxOutputTokens = body ? body.maxOutputTokens : undefined;
+        let parsedMaxOutputTokens = undefined;
+        if (rawMaxOutputTokens !== undefined && rawMaxOutputTokens !== null && rawMaxOutputTokens !== '') {
+          const n = Number(rawMaxOutputTokens);
+          if (!Number.isFinite(n) || n < 32 || n > 32768) {
+            return json(res, 400, { error: 'maxOutputTokens 必须为 32~32768 之间的正整数' });
+          }
+          parsedMaxOutputTokens = Math.floor(n);
+        }
+
         const s = store.load(sessionId);
         if (!s) return json(res, 404, { error: '会话不存在' });
 
@@ -3700,21 +4093,103 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        if (text || images.length) {
+        if (rawGrantedReadPaths.length > 0 && grantedReadPaths && typeof grantedReadPaths.grant === 'function') {
+          grantedReadPaths.grant(sessionId, rawGrantedReadPaths);
+        }
+
+        const stagedRefs = [];
+        for (let i = 0; i < rawAttachments.length; i++) {
+          const item = rawAttachments[i];
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT', error: `第 ${i + 1} 个附件格式无效` });
+          }
+          const hasInline = typeof item.base64 === 'string' || typeof item.dataUrl === 'string';
+          const hasId = typeof item.id === 'string' && item.id.trim() !== '';
+          if (hasId && !hasInline) {
+            const attId = item.id.trim();
+            if (!ATTACHMENT_ID_RE.test(attId)) {
+              return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_ID', error: `非法的附件 ID: ${attId}` });
+            }
+            const hit = attachmentStore.get(attId);
+            if (!hit || !hit.ref) {
+              return json(res, 404, { ok: false, code: 'ATTACHMENT_NOT_FOUND', error: `暂存附件不存在或已过期: ${attId}` });
+            }
+            const cleanRef = sanitizeAttachmentRef({
+              id: hit.ref.id,
+              sha256: hit.ref.sha256,
+              mime: hit.ref.mime,
+              bytes: hit.ref.bytes,
+              kind: hit.ref.kind,
+              ...(hit.ref.filename ? { filename: hit.ref.filename } : {}),
+            });
+            if (!cleanRef) {
+              return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_REF', error: `附件引用校验失败: ${attId}` });
+            }
+            stagedRefs.push(cleanRef);
+          } else if (hasInline) {
+            try {
+              const staged = attachmentStore.stageInlineImage({
+                base64: item.base64,
+                dataUrl: item.dataUrl,
+                mime: item.mime,
+                filename: item.filename,
+                sessionId,
+              });
+              stagedRefs.push(staged);
+            } catch (e) {
+              const sc = Number(e && e.statusCode) || 400;
+              const code = (e && e.code) || 'INLINE_ATTACHMENT_ERROR';
+              const message = code === 'INLINE_ATTACHMENT_TOO_LARGE'
+                ? '单张内联图片超过 5.5MB，请改用 POST /api/attachments/stage 原始流上传或压缩后再试'
+                : String((e && e.message) || e);
+              const payload = { ok: false, code, error: message };
+              if (sc === 413) return send413(req, res, payload);
+              return json(res, sc, payload);
+            }
+          } else {
+            return json(res, 400, {
+              ok: false,
+              code: 'INVALID_ATTACHMENT',
+              error: `第 ${i + 1} 个附件必须提供已暂存 id 或内联 base64/dataUrl`,
+            });
+          }
+        }
+
+        let appendedUserFrame = null;
+        if (text || images.length || stagedRefs.length > 0) {
           const framePayload = { text };
           if (images.length) framePayload.images = images;
+          if (stagedRefs.length) framePayload.attachments = stagedRefs;
           if (continueTurn) framePayload.continueTurn = true;
-          store.append(sessionId, FRAME.USER, framePayload);
+          appendedUserFrame = store.append(sessionId, FRAME.USER, framePayload);
         } else if (continueTurn) {
-          store.append(sessionId, FRAME.USER, {
+          appendedUserFrame = store.append(sessionId, FRAME.USER, {
             text: '请继续执行上一步未完成的任务，沿当前进度无缝推进。',
             continueTurn: true,
           });
         }
+        if (stagedRefs.length && appendedUserFrame && Number.isFinite(Number(appendedUserFrame.seq))) {
+          for (const ref of stagedRefs) {
+            try { attachmentStore.bindToFrame(ref.id, { sessionId, seq: appendedUserFrame.seq }); } catch { /* ignore */ }
+          }
+        }
+
+        const reqProfile = body && typeof body.profile === 'string' && body.profile.trim()
+          ? body.profile.trim().toLowerCase()
+          : undefined;
+        const isCompanionProfile = reqProfile === 'companion';
+        const reqToolPolicy = body && typeof body.toolPolicy === 'string' && body.toolPolicy.trim()
+          ? body.toolPolicy.trim().toLowerCase()
+          : undefined;
+        const reqCompanionOptions = body && body.companionOptions && typeof body.companionOptions === 'object' && !Array.isArray(body.companionOptions)
+          ? body.companionOptions
+          : undefined;
 
         const effectiveMaxSteps = hasMaxSteps
           ? parsedMaxSteps
-          : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120);
+          : (isCompanionProfile
+            ? (reqToolPolicy === 'delegate-only' ? 1 : (reqToolPolicy === 'memory-readonly' ? 2 : 1))
+            : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120));
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -3725,13 +4200,55 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (res.writableEnded || res.destroyed) return;
           try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* 客户端断了 */ }
         };
-        send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
+        send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn, ...(reqProfile ? { profile: reqProfile } : {}) });
 
         const reqProvider = body && typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
         const reqModel = body && typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
         const reqReasoningEffort = body && body.reasoningEffort !== undefined && body.reasoningEffort !== null && String(body.reasoningEffort).trim() !== ''
           ? normalizeReasoningEffort(body.reasoningEffort)
           : undefined;
+
+        let onDelegateToBackend = undefined;
+        if (isCompanionProfile) {
+          const workerForTurn = await resolveServerDelegationWorker();
+          if (workerForTurn && typeof workerForTurn.enqueue === 'function') {
+            onDelegateToBackend = (payload = {}) => workerForTurn.enqueue({
+              foregroundSid: sessionId,
+              ...(payload && typeof payload === 'object' ? payload : {}),
+            });
+          } else {
+            onDelegateToBackend = async (payload = {}) => {
+              const lazyWorker = await resolveServerDelegationWorker();
+              if (!lazyWorker || typeof lazyWorker.enqueue !== 'function') {
+                return { ok: false, code: 'DELEGATION_WORKER_UNAVAILABLE', error: '后台委派工作器尚未就绪' };
+              }
+              return lazyWorker.enqueue({
+                foregroundSid: sessionId,
+                ...(payload && typeof payload === 'object' ? payload : {}),
+              });
+            };
+          }
+        }
+
+        const companionDelegateMaxSteps = !hasMaxSteps && isCompanionProfile && reqToolPolicy === 'delegate-only'
+          ? 1
+          : undefined;
+
+        const nestedTurnOpts = {
+          ...(onDelegateToBackend ? { onDelegateToBackend } : {}),
+          ...(turnImages.length ? { latestImages: turnImages } : {}),
+        };
+        const hasNestedTurnOpts = Object.keys(nestedTurnOpts).length > 0;
+
+        const sharedExtraTurnOpts = {
+          ...(reqProfile ? { profile: reqProfile } : {}),
+          ...(parsedMaxOutputTokens !== undefined ? { maxOutputTokens: parsedMaxOutputTokens } : {}),
+          ...(reqToolPolicy ? { toolPolicy: reqToolPolicy } : {}),
+          ...(reqCompanionOptions ? { companionOptions: reqCompanionOptions } : {}),
+          ...(isCompanionProfile ? { persistModelConfig: false } : {}),
+          ...(onDelegateToBackend ? { onDelegateToBackend } : {}),
+          ...(stagedRefs.length ? { attachments: stagedRefs } : {}),
+        };
 
         let turnOutcome = null;
         if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
@@ -3744,11 +4261,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           res.on('close', onResClose);
           try {
             turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
-              ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+              ...sharedExtraTurnOpts,
+              ...(hasMaxSteps
+                ? { maxSteps: parsedMaxSteps }
+                : (companionDelegateMaxSteps !== undefined ? { maxSteps: companionDelegateMaxSteps } : {})),
               ...(reqProvider ? { provider: reqProvider } : {}),
               ...(reqModel ? { model: reqModel } : {}),
               ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
-              ...(turnImages.length ? { turnOpts: { latestImages: turnImages } } : {}),
+              ...(hasNestedTurnOpts ? { turnOpts: nestedTurnOpts } : {}),
               onEvent: (e) => send(e),
             });
           } catch (e) {
@@ -3766,7 +4286,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           res.on('close', onResClose);
           try {
             turnOutcome = await loop.turn(sessionId, (e) => send(e), {
-              ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+              ...sharedExtraTurnOpts,
+              ...(hasMaxSteps
+                ? { maxSteps: parsedMaxSteps }
+                : (companionDelegateMaxSteps !== undefined ? { maxSteps: companionDelegateMaxSteps } : {})),
               ...(reqProvider ? { provider: reqProvider } : {}),
               ...(reqModel ? { model: reqModel } : {}),
               ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
@@ -3818,7 +4341,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       return json(res, 404, { error: '没有这个路由: ' + p });
     } catch (e) {
       const code = (e && Number.isInteger(e.statusCode) && e.statusCode >= 400 && e.statusCode < 600) ? e.statusCode : 500;
-      if (!res.headersSent) json(res, code, { ok: false, error: String((e && e.message) || e) });
+      if (!res.headersSent) json(res, code, { ok: false, error: String((e && e.message) || e), ...(e && e.code ? { code: e.code } : {}) });
       else try { res.end(); } catch { /* ignore */ }
     }
   });
@@ -3962,5 +4485,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     });
   }
 
+  server.attachmentStore = attachmentStore;
+  server.grantedReadPaths = grantedReadPaths;
   return server;
 }
