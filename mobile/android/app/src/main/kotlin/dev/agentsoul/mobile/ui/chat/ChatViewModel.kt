@@ -84,7 +84,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun describe(e: SoulException): String = when (e) {
-        is SoulException.NotConfigured -> "还没配好模型：${e.detail}（到「探针」页填 Key 或选本机服务）"
+        is SoulException.NotConfigured -> "还没配好模型：${e.detail}（到「设置 → 供应商与密钥」填 Key，或选本机服务）"
         is SoulException.Busy -> "这个会话已经有一个回合在跑"
         is SoulException.ReadOnly -> "现在是只读状态：${e.detail}"
         else -> e.message ?: e.javaClass.simpleName

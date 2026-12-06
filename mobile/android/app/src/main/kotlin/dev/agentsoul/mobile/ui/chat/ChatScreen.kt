@@ -101,7 +101,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel()) {
         ui.readiness?.let { r ->
             if (!r.ready) {
                 Text(
-                    "还不能对话：${r.reason ?: "模型没配好"}。到「探针」页填 Key，或选本机 Ollama 之类免 key 的服务。",
+                    "还不能对话：${r.reason ?: "模型没配好"}。到「设置 → 供应商与密钥」填 Key，或选本机 Ollama 之类免 key 的服务。",
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(horizontal = 12.dp),
