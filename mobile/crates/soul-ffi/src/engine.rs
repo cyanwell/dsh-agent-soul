@@ -1,8 +1,10 @@
-//! 引擎对象（DESIGN.md §5.3）。已实现：P0 的 `open`、`info`、调试接口；P1 的账本、骨架、快检。
+//! 引擎对象（DESIGN.md §5.3）。已实现：P0 的 `open`、`info`、调试接口；P1 的账本、骨架、快检；
+//! P2 的供应商与密钥。
 //!
 //! 调试接口在所有构建里都存在，但由运行期开关 `EngineConfig.debug_tools` 控制：为 false 时一律拒绝。
 //! 这样 debug 和 release 的 .so 导出同一套接口，生成的 Kotlin 绑定也一致（§5.7）。
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,10 +12,13 @@ use std::time::Duration;
 
 use soul_core::ledger::{AppendRequest, Ledger, LedgerEntry, SeedInfo};
 use soul_core::{clock, doctor, fsx, ops, paths::Paths};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::callbacks::{EngineEvents, SecretCipher, TurnObserver};
 use crate::dispatch::Dispatcher;
 use crate::error::{SendPhase, SoulError};
+use crate::providers::Llm;
 use crate::turn::{TurnCore, TurnHandle};
 use crate::types::*;
 
@@ -50,11 +55,34 @@ struct Inner {
     ledger: Mutex<Ledger>,
     bootstrap: BootstrapReport,
     turn_counter: AtomicU64,
+    llm: Arc<Llm>,
 }
 
 impl Inner {
     fn rt(&self) -> &tokio::runtime::Runtime {
         self.runtime.as_ref().expect("引擎运行时已关闭")
+    }
+
+    /// 写配置前先看是不是整体只读（账本只读不影响配置）。
+    fn writable(&self) -> Result<(), SoulError> {
+        match &self.whole_read_only {
+            Some(w) => Err(SoulError::ReadOnly { code: w.code.clone(), detail: w.reason.clone() }),
+            None => Ok(()),
+        }
+    }
+
+    /// 在引擎自己的运行时上跑一个任务。调用方（Kotlin 协程）被取消时，Rust 这边的 future 被丢弃，
+    /// 守卫随之触发取消令牌，任务里的网络请求也跟着停下来。
+    async fn run_cancellable<T, F, Fut>(&self, f: F) -> Result<T, SoulError>
+    where
+        T: Send + 'static,
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, SoulError>> + Send + 'static,
+    {
+        let token = CancellationToken::new();
+        let _guard = token.clone().drop_guard();
+        let handle = self.rt().spawn(f(token));
+        handle.await.map_err(|e| SoulError::internal(format!("后台任务异常结束：{e}")))?
     }
 
     fn ledger(&self) -> MutexGuard<'_, Ledger> {
@@ -256,6 +284,9 @@ impl SoulEngine {
             (ledger, report)
         };
 
+        // 供应商配置与密钥：核对每个密钥能不能解开（整体只读时一个字节都不写）
+        let llm = Arc::new(Llm::open(&paths, cipher.clone(), whole_read_only.is_none())?);
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(RT_WORKERS)
             .thread_name("soul-rt")
@@ -275,6 +306,7 @@ impl SoulEngine {
             ledger: Mutex::new(ledger),
             bootstrap,
             turn_counter: AtomicU64::new(0),
+            llm,
         };
         if let Some(state) = inner.read_only_state() {
             inner.push_read_only(state);
@@ -313,7 +345,57 @@ impl SoulEngine {
             ledger_rows: ledger.len(),
             current_lead: ledger.current_lead().map(entry_view),
             onboarding_done: false,
+            llm: self.inner.llm.readiness(),
         }
+    }
+
+    // —— 供应商与密钥（P2）——
+
+    /// 全部供应商：预设按预设表顺序，自定义供应商按创建时间排在后面。绝不含密钥原文。
+    pub fn providers(&self) -> Vec<ProviderView> {
+        self.inner.llm.providers()
+    }
+
+    /// 保存自定义供应商（预设不能用它改）。带了 key 就加密存进 Keystore，明文随即丢掉。
+    pub fn save_provider(&self, input: ProviderInput) -> Result<ProviderView, SoulError> {
+        self.inner.writable()?;
+        self.inner.llm.save_provider(input)
+    }
+
+    /// 删除自定义供应商，连同它的密钥。
+    pub fn remove_provider(&self, provider: String) -> Result<(), SoulError> {
+        self.inner.writable()?;
+        self.inner.llm.remove_provider(&provider)
+    }
+
+    /// 给供应商存 key（预设或自定义）。明文只在这次调用里经过。
+    pub fn set_api_key(&self, provider: String, api_key: String) -> Result<(), SoulError> {
+        let api_key = Zeroizing::new(api_key);
+        self.inner.writable()?;
+        self.inner.llm.set_api_key(&provider, api_key)
+    }
+
+    pub fn clear_api_key(&self, provider: String) -> Result<(), SoulError> {
+        self.inner.writable()?;
+        self.inner.llm.clear_api_key(&provider)
+    }
+
+    /// 选定默认供应商和模型（P2 新增）。没配好就返回 `PROVIDER_UNCONFIGURED`，不做空切换。
+    pub fn select_model(&self, selection: ModelSelection) -> Result<LlmReadiness, SoulError> {
+        self.inner.writable()?;
+        self.inner.llm.select_model(selection)
+    }
+
+    /// 探测端点上有哪些模型（最多 500 个）。参数不对是错误，连不上之类在结果里报。
+    pub async fn probe_models(&self, input: ProbeInput) -> Result<ProbeResult, SoulError> {
+        let llm = self.inner.llm.clone();
+        self.inner.run_cancellable(move |cancel| async move { llm.probe(input, &cancel).await }).await
+    }
+
+    /// 测试连接：发一条很短的消息，不重试。失败按 `SoulError` 报，网络失败分发出前、发出后。
+    pub async fn test_provider(&self, provider: String) -> Result<ProviderCheck, SoulError> {
+        let llm = self.inner.llm.clone();
+        self.inner.run_cancellable(move |cancel| async move { llm.test(&provider, &cancel).await }).await
     }
 
     pub fn bootstrap_report(&self) -> BootstrapReport {
@@ -367,8 +449,12 @@ impl SoulEngine {
                 DoctorMode::Fast => doctor::Mode::Fast,
                 DoctorMode::Deep => doctor::Mode::Deep,
             };
+            // 先在锁外逐个核对密钥（会调 Keystore），再拿账本锁跑体检
+            let (secrets, llm) = inner.llm.doctor_inputs();
             let ledger = inner.ledger();
             let mut ctx = doctor::Context::new(&inner.paths, Some(&ledger));
+            ctx.secrets = Some(secrets);
+            ctx.llm = Some(llm);
             if inner.whole_read_only.is_some() {
                 ctx = ctx.read_only();
             }

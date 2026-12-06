@@ -12,6 +12,7 @@ import dev.agentsoul.mobile.core.SecretCipher
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.security.UnrecoverableEntryException
 import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -35,6 +36,14 @@ class KeystoreCipher : SecretCipher {
 
     @Volatile
     private var strongBoxUnavailable = false
+
+    /** 尝试过几次 StrongBox（测试用：回退一次以后，后续生成密钥不应再尝试）。 */
+    @Volatile
+    var strongBoxAttempts = 0
+        private set
+
+    /** 这个实例是否已经退回普通 Keystore。 */
+    val strongBoxFellBack: Boolean get() = strongBoxUnavailable
 
     override fun encrypt(alias: String, plaintext: ByteArray): ByteArray = synchronized(lock) {
         try {
@@ -63,17 +72,22 @@ class KeystoreCipher : SecretCipher {
         if (ciphertext.size < 1 + IV_LEN + TAG_BYTES || ciphertext[0] != FORMAT_VERSION) {
             throw CipherException.Failed("密文格式不对（长度 ${ciphertext.size}）")
         }
-        val key = existingKey(alias) ?: throw CipherException.KeyUnavailable("Keystore 里没有这个别名的密钥")
         try {
+            // 查密钥也放在 try 里：Keystore 被清空、换机后，取条目本身就可能抛异常
+            val key = existingKey(alias) ?: throw CipherException.KeyUnavailable("Keystore 里没有这个别名的密钥")
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, ciphertext, 1, IV_LEN))
             cipher.doFinal(ciphertext, 1 + IV_LEN, ciphertext.size - 1 - IV_LEN)
+        } catch (e: CipherException) {
+            throw e
         } catch (e: AEADBadTagException) {
             throw CipherException.Failed("认证失败：密文被改动，或者密钥已经换过")
         } catch (e: KeyPermanentlyInvalidatedException) {
             throw CipherException.KeyUnavailable("密钥已永久失效：${e.javaClass.simpleName}")
         } catch (e: UnrecoverableKeyException) {
             throw CipherException.KeyUnavailable("密钥无法恢复：${e.javaClass.simpleName}")
+        } catch (e: UnrecoverableEntryException) {
+            throw CipherException.KeyUnavailable("Keystore 条目无法恢复：${e.javaClass.simpleName}")
         } catch (e: GeneralSecurityException) {
             throw CipherException.Failed("解密失败：${e.javaClass.simpleName}")
         } catch (e: ProviderException) {
@@ -98,6 +112,7 @@ class KeystoreCipher : SecretCipher {
     @RequiresApi(Build.VERSION_CODES.P)
     private fun tryStrongBox(alias: String): SecretKey? =
         try {
+            strongBoxAttempts++
             generate(alias, strongBox = true)
         } catch (e: StrongBoxUnavailableException) {
             strongBoxUnavailable = true

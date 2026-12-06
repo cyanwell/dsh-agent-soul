@@ -17,9 +17,11 @@ async fn boot_full_engine_and_doctor_deep_clean() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, events) = open(dir.path(), false);
     let r = engine.run_doctor(DoctorMode::Deep).await;
+    // net（LLM 连通）不计入总判定：全新数据根上还没填 key，它报 warn 是如实的
     let bad: Vec<_> = r
         .checks
         .iter()
+        .filter(|c| !soul_core::doctor::NOT_IN_OVERALL.contains(&c.id.as_str()))
         .filter(|c| matches!(c.status, CheckStatus::Error | CheckStatus::Warn))
         .map(|c| format!("{} {:?}：{} {:?}", c.id, c.status, c.detail, c.evidence))
         .collect();

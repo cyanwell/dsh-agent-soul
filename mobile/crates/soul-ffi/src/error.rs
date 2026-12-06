@@ -68,6 +68,42 @@ impl From<CipherError> for SoulError {
     }
 }
 
+impl From<soul_llm::SendPhase> for SendPhase {
+    fn from(p: soul_llm::SendPhase) -> Self {
+        match p {
+            soul_llm::SendPhase::BeforeSend => SendPhase::BeforeSend,
+            soul_llm::SendPhase::AfterSend => SendPhase::AfterSend,
+        }
+    }
+}
+
+/// LLM 客户端的错误 → FFI 错误（§5.5）。密钥解不开按设计报 `Cipher`。
+impl From<soul_llm::LlmError> for SoulError {
+    fn from(e: soul_llm::LlmError) -> Self {
+        use soul_llm::LlmError as L;
+        let code = e.code().to_string();
+        match e {
+            L::NotConfigured(d) => Self::NotConfigured { code, detail: d },
+            L::ProtocolNotImplemented(_) => Self::NotConfigured { code, detail: e.to_string() },
+            L::UnknownProtocol(_) => Self::Invalid { code, field: "protocol".into(), detail: e.to_string() },
+            L::KeyUnavailable(_) => Self::Cipher { detail: e.to_string() },
+            L::Http { status, excerpt } => Self::Http { status, detail: excerpt },
+            L::Network { phase, detail } => Self::Network { phase: phase.into(), detail },
+            L::Cancelled => Self::Cancelled,
+            L::Tls(d) => Self::Tls { detail: d },
+            L::Decode(d) => Self::Internal { detail: format!("响应解析失败：{d}") },
+            L::Random => Self::Internal { detail: e.to_string() },
+        }
+    }
+}
+
+/// 参数校验没过（自定义供应商、探测地址、API Key）。
+impl From<soul_llm::custom::ValidationError> for SoulError {
+    fn from(e: soul_llm::custom::ValidationError) -> Self {
+        Self::Invalid { code: "INVALID_INPUT".into(), field: e.field.into(), detail: e.message }
+    }
+}
+
 /// `SecretCipher`（Kotlin 的 Keystore 实现）的错误。
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CipherError {

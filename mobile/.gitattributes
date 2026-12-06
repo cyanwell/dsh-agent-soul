@@ -10,3 +10,5 @@ android/gradlew text eol=lf
 # 不能因为签出平台的 core.autocrlf 不同而变成 CRLF（同仓库根 tools/fixtures/** 的做法）。
 crates/soul-core/templates/** -text
 crates/soul-core/tests/fixtures/** -text
+# 从仓库 providers.mjs 生成的预设表（见 tools/gen-presets.mjs）
+crates/soul-llm/assets/** -text

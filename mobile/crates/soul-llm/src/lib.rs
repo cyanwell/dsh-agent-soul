@@ -1,10 +1,28 @@
 //! soul-llm —— Agent Soul 的 LLM 客户端（DESIGN.md §2.11）。
 //!
-//! P0 只放 TLS 自检：证明 rustls + ring + webpki-roots 这条链能在目标设备上编译、链接、运行——
-//! ring 要在构建期用 NDK clang 编 C/汇编，这是整个核心层唯一需要 C 编译器的依赖，越早验证越好。
-//! 协议、SSE、400 降级等在 P2 落地。
+//! - P0：TLS 自检，证明 rustls + ring + webpki-roots 这条链能在目标设备上编译、链接、运行。
+//! - P2：openai 兼容的流式协议（[`client`]），预设表（[`presets`]），请求体与思考参数（[`body`]），
+//!   流式解析（[`sse`]），发出前 / 发出后两种失败（[`error`]、[`http`]），免 key 规则（[`profile`]），
+//!   自定义供应商校验（[`custom`]），模型探测（[`probe`]）。anthropic、gemini 两种协议排在 P6 之前补齐。
+//!
+//! 本 crate 不碰文件：密钥由调用方通过 [`client::KeySource`] 按引用提供，配置由调用方整体传入。
 
 use std::sync::Arc;
+
+pub mod body;
+pub mod client;
+pub mod custom;
+pub mod error;
+pub mod http;
+pub mod presets;
+pub mod probe;
+pub mod profile;
+pub mod sse;
+pub mod usage;
+pub mod weburl;
+
+pub use client::{CallOpts, ChatResult, ClientSettings, ClientStats, KeySource, LlmClient};
+pub use error::{LlmError, SendPhase};
 
 /// TLS 自检的结果。
 #[derive(Debug, Clone)]
@@ -35,14 +53,6 @@ impl TlsSelftest {
             if self.client_built { "ok" } else { "FAIL" },
         )
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum LlmError {
-    #[error("TLS 配置失败：{0}")]
-    Tls(String),
-    #[error("随机数源不可用")]
-    Random,
 }
 
 /// 这条 TLS 链的构成（`info()` 报给界面）。改了下面的后端或信任根，这里要一起改。
