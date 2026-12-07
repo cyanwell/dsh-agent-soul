@@ -280,8 +280,9 @@ console.log('[空] 空输入、常量、不变式')
     assert.deepEqual(Object.keys(r).sort(), ['events', 'ok', 'open'])
   })
   ok('DEFAULT_RULES 数值与口径一字不差', () => {
-    assert.deepEqual(DEFAULT_RULES.private, { firstMs: 2500, extendMs: 8000 })
-    assert.deepEqual(DEFAULT_RULES.group, { firstMs: 5000, extendMs: 15000 })
+    assert.deepEqual(DEFAULT_RULES.private, { firstMs: 2500, extendMs: 8000, batchLimitMs: 20000, mentionLimitMs: null })
+    assert.deepEqual(DEFAULT_RULES.group, { firstMs: 5000, extendMs: 15000, batchLimitMs: 30000, mentionLimitMs: 2000 })
+    assert.deepEqual(DEFAULT_RULES.default, { firstMs: 2500, extendMs: 8000, batchLimitMs: 20000, mentionLimitMs: null })
   })
   ok('DEFAULT_RULES 被冻结（一次调用改不坏共享常量）', () => {
     assert.equal(Object.isFrozen(DEFAULT_RULES), true)
@@ -355,6 +356,55 @@ console.log('[h] 1000 帧 / 200 个事件')
   ok('实测 ' + ms.toFixed(3) + ' ms（要求 < 200ms）', () => assert.ok(ms < 200, '太慢：' + ms + 'ms'))
   ok('第二次跑结果逐字相同（200 个 id 全部一致）', () => {
     assert.equal(JSON.stringify(coalesce(frames, { now: 1e12 })), JSON.stringify(r))
+  })
+}
+
+// ————————————————————————— h2) 整批上限 / 被 @ 上限 —————————————————————————
+console.log('[h2] 整批上限与被 @ 上限')
+{
+  // 群里每 4 秒一条、持续 3 分钟：没有整批上限时窗口一直续，一个事件都交不出来
+  const busy = []
+  for (let k = 0; k * 4000 < 180000; k++) busy.push(F('b' + k, G, k * 4000))
+  const r = coalesce(busy, { now: 1e9 })
+  ok('热闹的群：每批最长 30s 就交出，不会一直续窗', () => {
+    assert.equal(r.ok, true)
+    assert.ok(r.events.length >= 6, '事件数 ' + r.events.length)
+    for (const e of r.events) assert.ok(e.closedAt - e.openedAt <= 30000, e.openedAt + ' → ' + e.closedAt)
+    assert.equal(r.events[0].closedAt, 30000)
+  })
+  ok('热闹的群：不变式 closedAt === lastAt + windowMs 仍成立', () => {
+    const atById = new Map(busy.map((f) => [f.id, f.at]))
+    for (const e of r.events) assert.equal(e.closedAt, atById.get(e.frameIds[e.frameIds.length - 1]) + e.windowMs)
+  })
+  ok('整批上限写 null 就不设上限（行为与旧版相同：一直续窗）', () => {
+    const r2 = coalesce(busy, { now: 1e9, rules: { group: { batchLimitMs: null } } })
+    assert.equal(r2.ok, true)
+    assert.equal(r2.events.length, 1)
+    assert.equal(r2.events[0].frameIds.length, busy.length)
+    assert.equal(r2.events[0].closedAt, busy[busy.length - 1].at + 15000)
+  })
+  ok('被 @ 上限：被 @ 后 2s 内关窗，后面的普通消息推不远它', () => {
+    const fr = [F('m1', G, 0), { id: 'm2', chatId: G, at: 1000, isMention: true }, F('m3', G, 2000), F('m4', G, 2800), F('m5', G, 3500)]
+    const r3 = coalesce(fr, { now: 1e9 })
+    assert.deepEqual(r3.events.map((e) => e.frameIds), [['m1', 'm2', 'm3', 'm4'], ['m5']])
+    assert.equal(r3.events[0].closedAt, 3000)
+  })
+  ok('私聊没有被 @ 上限，整批上限 20s', () => {
+    const fr = []
+    // 间隔 2s（小于私聊首窗 2.5s 和续窗 8s），没有上限时会一直续下去
+    for (let k = 0; k * 2000 < 60000; k++) fr.push({ id: 'p' + k, chatId: P, at: k * 2000, isMention: true })
+    const r4 = coalesce(fr, { now: 1e9 })
+    assert.equal(r4.events[0].closedAt, 20000)
+  })
+  ok('上限写成非正数或非数字 → BAD_RULES（不静默无效）', () => {
+    for (const bad of [0, -1, 'abc', Infinity]) {
+      const r5 = coalesce([F('x', G, 0)], { now: 1e9, rules: { group: { batchLimitMs: bad } } })
+      assert.equal(r5.ok, false)
+      assert.equal(r5.code, 'BAD_RULES')
+      assert.equal(r5.field, 'batchLimitMs')
+    }
+    const r6 = coalesce([F('x', G, 0)], { now: 1e9, rules: { group: { mentionLimitMs: -5 } } })
+    assert.equal(r6.field, 'mentionLimitMs')
   })
 }
 
