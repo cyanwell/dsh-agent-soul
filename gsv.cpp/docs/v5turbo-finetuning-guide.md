@@ -383,4 +383,4 @@ Aurabot 代码中的 `src/voice/tts.js`，`fetchAudio()` 使用 `AbortSignal.tim
 
 ## 本发行包
 
-上游为 [KakaruHayate/GSV.CPP](https://huggingface.co/KakaruHayate/GSV.CPP)。组件与许可见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。随包默认使用官方 v5turbo 底模和 [age12 参考音](../references/age12/README.md)。文中 baifei4 是微调对照案例。
+上游为 [KakaruHayate/GSV.CPP](https://huggingface.co/KakaruHayate/GSV.CPP)。组件与许可见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。随包默认使用官方 v5turbo 底模和 age12 参考音。参考音与配套说明位于发行 ZIP 内的 `references/age12/`，下载方式见 [语音整合包说明](../README.md#下载与使用)。文中 baifei4 是微调对照案例。

@@ -1,6 +1,6 @@
 # Third-party notices
 
-This project is MIT licensed (see [LICENSE](LICENSE)). It builds on, links against or
+This project is MIT licensed (see [GSV.CPP license](licenses/GSV.CPP-LICENSE.txt)). It builds on, links against or
 redistributes code and data from the following projects:
 
 | component | license | where |
