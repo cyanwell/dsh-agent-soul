@@ -27,6 +27,11 @@ pub enum EasingMode {
     Spring,
     /// CSS/AfterEffects 标准三次贝塞尔缓动 `(x1, y1, x2, y2)`（牛顿法反解，支持 `y` 超出 `[0, 1]` 表达反冲/过冲）
     CubicBezier(f32, f32, f32, f32),
+    /// 阶跃（对应 Cubism motion3 的 Stepped 段）：整段保持上一个关键帧的值，到本关键帧时刻才跳到本帧的值。
+    /// 用于手势槽号这类离散参数：插值会依次经过中间的槽。
+    Stepped,
+    /// 反阶跃（对应 Cubism motion3 的 InverseStepped 段）：一进入本段就跳到本关键帧的值。
+    InverseStepped,
 }
 
 impl EasingMode {
@@ -61,6 +66,20 @@ impl EasingMode {
                 }
             }
             EasingMode::CubicBezier(x1, y1, x2, y2) => eval_cubic_bezier(t, x1, y1, x2, y2),
+            EasingMode::Stepped => {
+                if t >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            EasingMode::InverseStepped => {
+                if t > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         }
     }
 }
@@ -1130,9 +1149,11 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.40, 0.0, Linear),
-                    (0.48, 5.0, CB_SNAPPY), // 80ms 平滑切至托腮手势槽 5 (ChinRest)
+                    (0.44, 5.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 平滑切至托腮手势槽 5 (ChinRest)）
+                    (0.48, 5.0, Linear),
                     (2.45, 5.0, Linear),
-                    (2.53, 0.0, CB_SILK),
+                    (2.49, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.53, 0.0, Linear),
                     (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
@@ -1279,17 +1300,21 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_L_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.28, 0.0, Linear),
-                    (0.36, 3.0, CB_SNAPPY), // 80ms 平滑切至轻握小拳手势槽 3 (Fist)
+                    (0.32, 3.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 平滑切至轻握小拳手势槽 3 (Fist)）
+                    (0.36, 3.0, Linear),
                     (2.05, 3.0, Linear),
-                    (2.13, 0.0, CB_SILK),
+                    (2.09, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.13, 0.0, Linear),
                     (2.60, 0.0, Linear),
                 ]),
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.28, 0.0, Linear),
-                    (0.36, 3.0, CB_SNAPPY),
+                    (0.32, 3.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (0.36, 3.0, Linear),
                     (2.05, 3.0, Linear),
-                    (2.13, 0.0, CB_SILK),
+                    (2.09, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.13, 0.0, Linear),
                     (2.60, 0.0, Linear),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
@@ -1448,9 +1473,11 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_L_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.30, 0.0, Linear),
-                    (0.38, 3.0, CB_SNAPPY),
+                    (0.34, 3.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (0.38, 3.0, Linear),
                     (1.65, 3.0, Linear),
-                    (1.73, 0.0, CB_SILK),
+                    (1.69, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (1.73, 0.0, Linear),
                     (2.20, 0.0, Linear),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
@@ -2114,17 +2141,21 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_L_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.42, 0.0, Linear),
-                    (0.50, 2.0, CB_SNAPPY), // 80ms 平滑切至比心手势槽 2
+                    (0.46, 2.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 平滑切至比心手势槽 2）
+                    (0.50, 2.0, Linear),
                     (2.42, 2.0, Linear),
-                    (2.50, 0.0, CB_SILK),
+                    (2.46, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.50, 0.0, Linear),
                     (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.42, 0.0, Linear),
-                    (0.50, 2.0, CB_SNAPPY),
+                    (0.46, 2.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (0.50, 2.0, Linear),
                     (2.42, 2.0, Linear),
-                    (2.50, 0.0, CB_SILK),
+                    (2.46, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.50, 0.0, Linear),
                     (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_BODY_SCALE, &[
@@ -2222,9 +2253,11 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.32, 0.0, Linear),
-                    (0.40, 4.0, CB_SNAPPY), // 80ms 切换至指点手势槽 4 (Point)
+                    (0.36, 4.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 切换至指点手势槽 4 (Point)）
+                    (0.40, 4.0, Linear),
                     (2.35, 4.0, Linear),
-                    (2.43, 0.0, CB_SILK),
+                    (2.39, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.43, 0.0, Linear),
                     (3.00, 0.0, Linear),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
@@ -2435,4 +2468,48 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
             ],
         },
     ]
+}
+
+#[cfg(test)]
+mod stepped_easing_tests {
+    use super::*;
+
+    #[test]
+    fn stepped_and_inverse_stepped_follow_cubism_semantics() {
+        for t in [0.0f32, 0.3, 0.999] {
+            assert_eq!(EasingMode::Stepped.apply(t), 0.0, "Stepped 在段内保持前值（t={t}）");
+        }
+        assert_eq!(EasingMode::Stepped.apply(1.0), 1.0);
+        assert_eq!(EasingMode::InverseStepped.apply(0.0), 0.0);
+        for t in [0.001f32, 0.5, 1.0] {
+            assert_eq!(EasingMode::InverseStepped.apply(t), 1.0, "InverseStepped 一进段就跳到本帧值（t={t}）");
+        }
+        let tr = MotionTrack::new(
+            "ParamHandRGesture",
+            vec![
+                MotionKeyframe::new(0.0, 0.0, EasingMode::Linear),
+                MotionKeyframe::new(1.0, 5.0, EasingMode::Stepped),
+            ],
+        );
+        assert_eq!(tr.sample(0.5), Some(0.0));
+        assert_eq!(tr.sample(0.999), Some(0.0));
+        assert_eq!(tr.sample(1.0), Some(5.0));
+    }
+
+    #[test]
+    fn builtin_gesture_tracks_never_interpolate_across_slots() {
+        for clip in builtin_motion_clips() {
+            for track in clip.tracks.iter().filter(|t| t.param_id.contains("Gesture")) {
+                for w in track.keyframes.windows(2) {
+                    let jump = (w[1].value - w[0].value).abs();
+                    let stepped = matches!(w[1].easing, EasingMode::Stepped | EasingMode::InverseStepped);
+                    assert!(
+                        jump <= 1.0 + 1e-4 || stepped,
+                        "{} 的 {} 在 {}s→{}s 从 {} 插值到 {}，会依次闪过中间的手势槽",
+                        clip.id, track.param_id, w[0].time_sec, w[1].time_sec, w[0].value, w[1].value
+                    );
+                }
+            }
+        }
+    }
 }
