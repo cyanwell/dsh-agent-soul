@@ -38,6 +38,7 @@ struct CachedGlTexture {
     handle: glow::Texture,
     byte_len: usize,
     crc32: u32,
+    vram_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,8 +197,9 @@ void main() {
 
     float y_norm = clamp(v_canvas_pos.y / max(u_canvas_size.y, 1.0), 0.0, 1.0);
     if (u_rim_color.a > 0.0001) {
-        float edge_w = max(clamp(1.0 - pm.a, 0.0, 1.0), (1.0 - y_norm) * 0.25);
-        float rw = clamp(u_rim_color.a, 0.0, 1.0) * edge_w;
+        float interior_mask = smoothstep(0.65, 0.98, pm.a);
+        float sky_w = interior_mask * (1.0 - y_norm) * 0.12;
+        float rw = clamp(u_rim_color.a, 0.0, 1.0) * sky_w;
         straight = clamp(straight + u_rim_color.rgb * rw * (vec3(1.0) - straight), 0.0, 1.0);
     }
 
@@ -606,6 +608,23 @@ impl SoulRigGlRenderer {
         self.ambient_light
     }
 
+    /// 汇总当前已上传 OpenGL 纹理（含全链 Mipmap）与单通道遮罩 FBO 的估算显存占用（字节）。
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        let tex_bytes: u64 = self.textures.values().map(|t| t.vram_bytes).sum();
+        let mask_bytes = if self.mask_size.0 > 0 && self.mask_size.1 > 0 {
+            (self.mask_size.0 as u64).saturating_mul(self.mask_size.1 as u64)
+        } else {
+            0
+        };
+        tex_bytes.saturating_add(mask_bytes)
+    }
+
+    /// `estimated_vram_bytes` 的简写别名。
+    #[inline]
+    pub fn vram_bytes(&self) -> u64 {
+        self.estimated_vram_bytes()
+    }
+
     /// 同步文档中的纹理至 GPU Premultiplied RGBA8 纹理缓存，自动清理已移除或置空纹理。
     pub fn sync_textures(&mut self, gl: &glow::Context, doc: &SoulRigDocument) -> Result<()> {
         let fast_key = compute_doc_textures_fast_key(doc);
@@ -705,12 +724,15 @@ impl SoulRigGlRenderer {
                     glow::PixelUnpackData::Slice(Some(&pm)),
                 );
                 gl.generate_mipmap(glow::TEXTURE_2D);
+                let vram_bytes =
+                    estimate_rgba8_mipmapped_vram_bytes(w.max(0) as u32, h.max(0) as u32);
                 self.textures.insert(
                     t.id.clone(),
                     CachedGlTexture {
                         handle,
                         byte_len,
                         crc32: crc,
+                        vram_bytes,
                     },
                 );
             }
@@ -1343,5 +1365,111 @@ fn u32_slice_as_bytes(slice: &[u32]) -> &[u8] {
             slice.as_ptr() as *const u8,
             std::mem::size_of_val(slice),
         )
+    }
+}
+
+/// 精确计算单张 RGBA8 纹理及其完整 Mipmap 金字塔占用的显存字节数。
+pub fn estimate_rgba8_mipmapped_vram_bytes(width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    let mut mw = width as u64;
+    let mut mh = height as u64;
+    let mut total: u64 = 0;
+    loop {
+        total = total.saturating_add(mw.saturating_mul(mh).saturating_mul(4));
+        if mw == 1 && mh == 1 {
+            break;
+        }
+        mw = (mw / 2).max(1);
+        mh = (mh / 2).max(1);
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn glsl_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn eval_top_sky_light_rgb(
+        straight_rgb: [f32; 3],
+        pm_alpha: f32,
+        y_norm: f32,
+        rim_color: [f32; 4],
+    ) -> [f32; 3] {
+        let mut out = straight_rgb;
+        if rim_color[3] > 0.0001 {
+            let interior_mask = glsl_smoothstep(0.65, 0.98, pm_alpha);
+            let sky_w = interior_mask * (1.0 - y_norm.clamp(0.0, 1.0)) * 0.12;
+            let rw = rim_color[3].clamp(0.0, 1.0) * sky_w;
+            for c in 0..3 {
+                out[c] = (out[c] + rim_color[c] * rw * (1.0 - out[c])).clamp(0.0, 1.0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_main_frag_eliminates_fringe_rim_and_keeps_interior_sky_light() {
+        assert!(
+            !MAIN_FRAG_SRC.contains("1.0 - pm.a"),
+            "MAIN_FRAG_SRC must not boost semi-transparent fringe alpha (1.0 - pm.a)"
+        );
+        assert!(
+            MAIN_FRAG_SRC.contains("smoothstep(0.65, 0.98, pm.a)"),
+            "MAIN_FRAG_SRC must gate sky light strictly inside opaque interior"
+        );
+        assert!(
+            MAIN_FRAG_SRC.contains("(1.0 - y_norm) * 0.12"),
+            "MAIN_FRAG_SRC must apply gentle top sky light factor 0.12"
+        );
+
+        let base = [0.20, 0.30, 0.45];
+        let rim = [0.75, 0.88, 1.0, 1.0];
+
+        // 半透明抗锯齿发丝边缘（alpha <= 0.65）即使开启满额 rim_color 也绝对零白边提亮
+        for fringe_alpha in [0.02, 0.15, 0.35, 0.50, 0.65] {
+            let res = eval_top_sky_light_rgb(base, fringe_alpha, 0.0, rim);
+            assert_eq!(
+                res, base,
+                "semi-transparent fringe alpha={fringe_alpha} must receive zero rim boost"
+            );
+        }
+
+        // 实心内部顶部（alpha = 1.0, y_norm = 0.0）保留柔和天光，底部（y_norm = 1.0）归零
+        let top_solid = eval_top_sky_light_rgb(base, 1.0, 0.0, rim);
+        assert!(top_solid[2] > base[2] + 0.04 && top_solid[2] < base[2] + 0.08);
+        let bottom_solid = eval_top_sky_light_rgb(base, 1.0, 1.0, rim);
+        assert_eq!(bottom_solid, base);
+    }
+
+    #[test]
+    fn test_estimate_rgba8_mipmapped_vram_bytes() {
+        assert_eq!(estimate_rgba8_mipmapped_vram_bytes(0, 512), 0);
+        assert_eq!(estimate_rgba8_mipmapped_vram_bytes(512, 0), 0);
+        assert_eq!(estimate_rgba8_mipmapped_vram_bytes(1, 1), 4);
+        // 4x4 (64) + 2x2 (16) + 1x1 (4) = 84 bytes
+        assert_eq!(estimate_rgba8_mipmapped_vram_bytes(4, 4), 84);
+
+        let full_hd = estimate_rgba8_mipmapped_vram_bytes(1024, 2048);
+        let base_only = 1024u64 * 2048 * 4;
+        assert!(full_hd > base_only && full_hd < base_only * 2);
+    }
+
+    #[test]
+    fn test_sanitize_indices_and_canvas_mvp() {
+        let mut out = Vec::new();
+        sanitize_mesh_triangle_indices(&[0, 1, 2, 1, 5, 2, 0, 2, 3], 4, &mut out);
+        assert_eq!(out, vec![0, 1, 2, 0, 2, 3]);
+
+        let mvp = build_canvas_mvp(1000.0, 2000.0, 500.0, 1000.0, [0.0, 0.0], 1.0);
+        assert!(mvp[0] > 0.0 && mvp[5] < 0.0);
+        assert!((mvp[12] - (-1.0)).abs() < 1e-5);
+        assert!((mvp[13] - 1.0).abs() < 1e-5);
     }
 }

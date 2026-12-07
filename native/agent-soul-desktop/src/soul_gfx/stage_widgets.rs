@@ -1,0 +1,460 @@
+//! `soul_gfx::stage_widgets` —— 七曜旗舰皮肤专属纯矢量高审美仪轨与签名装饰原语库（100% 零豆腐块风险）。
+//!
+//! 涵盖：
+//! 1. `paint_prism_hex_core_and_connectors`（01 玄曜棱镜：六边形核芯 + 45° 精密折线拓扑连接器）；
+//! 2. `paint_abyssal_sonar_and_depth_gauge`（04 深海鲸歌：实时声呐双频波形 + `80K` 上下文三水位深度标尺）；
+//! 3. `paint_swallowtail_bookmark`（08 白昼温室：右上角燕尾彩色活页书签索引）；
+//! 4. `paint_cinnabar_seal_stamp`（03 天青宋韵：东方朱砂篆印双线章框）；
+//! 5. `paint_astrolabe_brass_arcs`（09 星象仪轨：`0.75px` 香槟黄铜星象细弧与星座连线）；
+//! 6. `paint_golden_dusk_audio_spectrum`（10 暖暮书斋：落日暖金音频微频谱柱阵）；
+//! 7. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令七曜卡片一眼可辨）。
+
+use crate::theme::{StageWidgetStyle, ThemePalette, palette};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2,
+    vec2,
+};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+/// 01 `ObsidianPrism`：绘制六边形棱镜核芯 + 45° 精密折线连接器与焊点。
+pub fn paint_prism_hex_core_and_connectors(
+    painter: &Painter,
+    core_center: Pos2,
+    core_radius: f32,
+    targets: &[Pos2],
+    accent: Color32,
+    secondary: Color32,
+    elapsed: f32,
+) {
+    let r = core_radius.max(6.0);
+    let pulse = 0.5 + 0.5 * (elapsed * 2.4).sin();
+
+    // 1. 45° 精密折线拓扑连接器（先走 45° 斜线段再水平/垂直抵达目标点）
+    let line_stroke = Stroke::new(1.1_f32, palette::with_alpha(accent, 145));
+    for &dst in targets {
+        let dx = dst.x - core_center.x;
+        let dy = dst.y - core_center.y;
+        let diag = dx.abs().min(dy.abs()) * 0.65;
+        let knee = pos2(
+            core_center.x + dx.signum() * diag,
+            core_center.y + dy.signum() * diag,
+        );
+        painter.add(Shape::line(vec![core_center, knee, dst], line_stroke));
+        painter.circle_filled(knee, 2.0, palette::with_alpha(secondary, 195));
+        painter.circle_filled(dst, 2.6, accent);
+    }
+
+    // 2. 外层与内层尖顶六边形棱镜核芯
+    let outer_hex = regular_hexagon_points(core_center, r, true);
+    let inner_hex = regular_hexagon_points(core_center, r * (0.56 + 0.06 * pulse), true);
+    painter.add(Shape::convex_polygon(
+        outer_hex.clone(),
+        palette::with_alpha(accent, 28),
+        Stroke::new(1.35_f32, accent),
+    ));
+    painter.add(Shape::convex_polygon(
+        inner_hex,
+        palette::with_alpha(secondary, (76.0 + 48.0 * pulse) as u8),
+        Stroke::new(0.95_f32, palette::with_alpha(secondary, 210)),
+    ));
+    painter.circle_filled(core_center, (r * 0.18).max(1.8), Color32::WHITE);
+}
+
+/// 04 `AbyssalBiolume`：绘制深海实时声呐双频正弦波形 + `80K` 三水位深度标尺 (`0.0..=1.0` 水位比例)。
+pub fn paint_abyssal_sonar_and_depth_gauge(
+    painter: &Painter,
+    rect: Rect,
+    watermark_ratio: f32,
+    tp: &ThemePalette,
+    elapsed: f32,
+) {
+    if rect.width() < 48.0 || rect.height() < 18.0 {
+        return;
+    }
+    let ratio = watermark_ratio.clamp(0.0, 1.0);
+    let gauge_w = (rect.width() * 0.34).clamp(52.0, 96.0);
+    let wave_rect = Rect::from_min_max(
+        rect.left_top(),
+        pos2((rect.right() - gauge_w - 8.0).max(rect.left() + 20.0), rect.bottom()),
+    );
+    let gauge_rect = Rect::from_min_max(pos2(rect.right() - gauge_w, rect.top()), rect.right_bottom());
+
+    // 1. 声呐双频流光波形
+    let samples = 28usize;
+    let mut main_wave = Vec::with_capacity(samples + 1);
+    let mut sub_wave = Vec::with_capacity(samples + 1);
+    let amp = (wave_rect.height() * 0.34).clamp(3.0, 14.0);
+    let mid_y = wave_rect.center().y;
+    for i in 0..=samples {
+        let u = i as f32 / samples as f32;
+        let x = wave_rect.left() + u * wave_rect.width();
+        let env = (u * PI).sin();
+        let y1 = mid_y + ((u * 10.5 - elapsed * 2.8).sin() * 0.7 + (u * 21.0 + elapsed * 1.7).cos() * 0.3) * amp * env;
+        let y2 = mid_y + ((u * 8.0 - elapsed * 1.9 + 1.2).sin()) * (amp * 0.58) * env;
+        main_wave.push(pos2(x, y1));
+        sub_wave.push(pos2(x, y2));
+    }
+    painter.add(Shape::line(
+        sub_wave,
+        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_secondary, 115)),
+    ));
+    painter.add(Shape::line(
+        main_wave,
+        Stroke::new(1.45_f32, palette::with_alpha(tp.accent_primary, 225)),
+    ));
+
+    // 2. 80K 三水位深度标尺（安全荧光青 -> 65% 鎏金换气 -> 85% 警戒珊瑚红）
+    let bar_y = gauge_rect.center().y + 3.0;
+    let track = Rect::from_min_max(
+        pos2(gauge_rect.left(), bar_y - 2.0),
+        pos2(gauge_rect.right(), bar_y + 2.0),
+    );
+    painter.rect_filled(track, CornerRadius::same(2), palette::with_alpha(tp.hairline, 165));
+    let level_col = if ratio >= 0.85 {
+        tp.semantic_err
+    } else if ratio >= 0.65 {
+        tp.accent_warm
+    } else {
+        tp.accent_primary
+    };
+    let fill_w = (track.width() * ratio).max(3.0);
+    painter.rect_filled(
+        Rect::from_min_size(track.left_top(), vec2(fill_w, track.height())),
+        CornerRadius::same(2),
+        level_col,
+    );
+    // 刻度短线 + "80K" 标签
+    for frac in [0.25_f32, 0.5, 0.75, 1.0] {
+        let tx = track.left() + track.width() * frac;
+        painter.line_segment(
+            [pos2(tx, track.top() - 2.5), pos2(tx, track.top())],
+            Stroke::new(0.9_f32, palette::with_alpha(tp.text_muted, 145)),
+        );
+    }
+    painter.text(
+        pos2(gauge_rect.right(), gauge_rect.top()),
+        Align2::RIGHT_TOP,
+        "80K",
+        FontId::monospace(11.0),
+        tp.text_muted,
+    );
+}
+
+/// 08 `SunlitConservatory`：在卡片右上角绘制精装手账燕尾彩色书签索引。
+pub fn paint_swallowtail_bookmark(
+    painter: &Painter,
+    card_rect: Rect,
+    primary_color: Color32,
+    secondary_color: Option<Color32>,
+) {
+    if card_rect.width() < 56.0 || card_rect.height() < 26.0 {
+        return;
+    }
+    let bw = 11.0_f32;
+    let bh = 18.0_f32.min(card_rect.height() * 0.42);
+    let notch = 4.2_f32;
+    let x_right = card_rect.right() - 16.0;
+    draw_single_ribbon(painter, x_right - bw, card_rect.top(), bw, bh, notch, primary_color);
+
+    if let Some(sec) = secondary_color {
+        if card_rect.width() > 96.0 {
+            draw_single_ribbon(
+                painter,
+                x_right - bw * 2.0 - 4.0,
+                card_rect.top(),
+                bw * 0.88,
+                bh * 0.80,
+                notch * 0.8,
+                sec,
+            );
+        }
+    }
+}
+
+fn draw_single_ribbon(
+    painter: &Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    notch: f32,
+    color: Color32,
+) {
+    // 拆为左右两个凸四边形组成燕尾缺口，保证 egui convex_polygon 100% 合法无凹陷伪影
+    let mid_x = x + w * 0.5;
+    let mid_y = y + h - notch;
+    let fill = palette::with_alpha(color, 218);
+    let left_half = vec![
+        pos2(x, y),
+        pos2(mid_x, y),
+        pos2(mid_x, mid_y),
+        pos2(x, y + h),
+    ];
+    let right_half = vec![
+        pos2(mid_x, y),
+        pos2(x + w, y),
+        pos2(x + w, y + h),
+        pos2(mid_x, mid_y),
+    ];
+    painter.add(Shape::convex_polygon(left_half, fill, Stroke::NONE));
+    painter.add(Shape::convex_polygon(right_half, fill, Stroke::NONE));
+}
+
+/// 03 `NeoCeladonEditorial`：绘制东方朱砂篆印双线方章框（阳文刀刻微韵）。
+pub fn paint_cinnabar_seal_stamp(painter: &Painter, center: Pos2, size: f32, seal_color: Color32) {
+    let s = size.clamp(12.0, 44.0);
+    let outer = Rect::from_center_size(center, vec2(s, s));
+    let inner = outer.shrink(2.2);
+    let outer_c = palette::with_alpha(seal_color, 196);
+    let inner_c = palette::with_alpha(seal_color, 118);
+
+    painter.rect_filled(outer, CornerRadius::same(2), palette::with_alpha(seal_color, 18));
+    painter.rect_stroke(
+        outer,
+        CornerRadius::same(2),
+        Stroke::new(1.15_f32, outer_c),
+        StrokeKind::Inside,
+    );
+    if inner.width() > 4.0 {
+        painter.rect_stroke(
+            inner,
+            CornerRadius::same(1),
+            Stroke::new(0.65_f32, inner_c),
+            StrokeKind::Inside,
+        );
+        // 内部抽象古篆十字回纹骨架（零字体依赖，任何字号清晰锐利）
+        let cx = inner.center().x;
+        let cy = inner.center().y;
+        let d = inner.width() * 0.28;
+        let st = Stroke::new(0.85_f32, outer_c);
+        painter.line_segment([pos2(cx - d, cy), pos2(cx + d, cy)], st);
+        painter.line_segment([pos2(cx, cy - d), pos2(cx, cy + d)], st);
+    }
+}
+
+/// 09 `AstrolabeLattice`：绘制远景 `0.75px` 香槟黄铜浑天星象细弧、刻度齿与星座连线。
+pub fn paint_astrolabe_brass_arcs(
+    painter: &Painter,
+    rect: Rect,
+    brass_color: Color32,
+    star_color: Color32,
+    elapsed: f32,
+) {
+    if rect.width() < 48.0 || rect.height() < 32.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    let min_d = rect.width().min(rect.height());
+    let pivot = pos2(rect.right() - min_d * 0.08, rect.top() + min_d * 0.06);
+    let r1 = (min_d * 0.56).clamp(36.0, 380.0);
+    let r2 = r1 * 0.76;
+
+    let arc1 = sample_arc(pivot, r1, PI * 0.52, PI * 0.98, 28);
+    let arc2 = sample_arc(pivot, r2, PI * 0.55, PI * 0.95, 22);
+    clipped.add(Shape::line(
+        arc1,
+        Stroke::new(0.75_f32, palette::with_alpha(brass_color, 64)),
+    ));
+    clipped.add(Shape::line(
+        arc2,
+        Stroke::new(0.75_f32, palette::with_alpha(brass_color, 42)),
+    ));
+
+    // 浑天仪刻度短齿
+    for step in 0..5 {
+        let ang = PI * (0.58 + step as f32 * 0.085);
+        let p0 = pos2(pivot.x + ang.cos() * (r1 - 3.5), pivot.y + ang.sin() * (r1 - 3.5));
+        let p1 = pos2(pivot.x + ang.cos() * (r1 + 3.5), pivot.y + ang.sin() * (r1 + 3.5));
+        clipped.line_segment(
+            [p0, p1],
+            Stroke::new(0.75_f32, palette::with_alpha(brass_color, 78)),
+        );
+    }
+
+    // 3 颗微光星节点与星座细连线
+    let drift = (elapsed * 0.25).sin() * 0.025;
+    let s_angles = [PI * 0.63 + drift, PI * 0.76 + drift, PI * 0.89 + drift];
+    let s_radii = [r2, r1, (r1 + r2) * 0.5];
+    let mut stars = Vec::with_capacity(3);
+    for (&a, &rad) in s_angles.iter().zip(s_radii.iter()) {
+        stars.push(pos2(pivot.x + a.cos() * rad, pivot.y + a.sin() * rad));
+    }
+    clipped.add(Shape::line(
+        stars.clone(),
+        Stroke::new(0.70_f32, palette::with_alpha(star_color, 54)),
+    ));
+    for sp in stars {
+        clipped.circle_filled(sp, 1.8, palette::with_alpha(brass_color, 165));
+    }
+}
+
+/// 10 `GoldenDuskStudy`：绘制暖金落日音频微频谱柱阵（响应能量与黄昏静息呼吸）。
+pub fn paint_golden_dusk_audio_spectrum(
+    painter: &Painter,
+    rect: Rect,
+    energy: f32,
+    warm_gold: Color32,
+    dusk_violet: Color32,
+    elapsed: f32,
+) {
+    let bars = 9usize;
+    if rect.width() < 26.0 || rect.height() < 8.0 {
+        return;
+    }
+    let e = energy.clamp(0.0, 1.0);
+    let gap = 2.0_f32;
+    let bar_w = ((rect.width() - gap * (bars as f32 - 1.0)) / bars as f32).clamp(1.6, 4.5);
+    let total_w = bar_w * bars as f32 + gap * (bars as f32 - 1.0);
+    let x_start = rect.right() - total_w;
+    let max_h = rect.height().clamp(8.0, 24.0);
+
+    for i in 0..bars {
+        let fi = i as f32;
+        let bell = ((fi + 0.5) / bars as f32 * PI).sin();
+        let wave = 0.5 + 0.5 * (elapsed * 3.1 + fi * 0.85).sin();
+        let h_ratio = (0.22 + (0.26 + 0.52 * e) * wave * bell).clamp(0.18, 1.0);
+        let bh = (max_h * h_ratio).max(2.5);
+        let bx = x_start + fi * (bar_w + gap);
+        let bar_rect = Rect::from_min_size(pos2(bx, rect.center().y - bh * 0.5), vec2(bar_w, bh));
+        let col = palette::mix_color(warm_gold, dusk_violet, fi / (bars as f32), 205);
+        painter.rect_filled(bar_rect, CornerRadius::same(1), col);
+    }
+}
+
+/// 为重点卡片（如工作台页头 `workspace_header` 与皮肤预览卡）绘制克制雅致的当前皮肤签名微饰。
+pub fn paint_card_theme_ornament(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    elapsed: f32,
+) {
+    if rect.width() < 120.0 || rect.height() < 36.0 {
+        return;
+    }
+    match tp.id.widget_style() {
+        StageWidgetStyle::SunlitSwallowtailBookmark => {
+            paint_swallowtail_bookmark(
+                painter,
+                rect,
+                tp.decor_bookmark_primary,
+                Some(tp.decor_bookmark_secondary),
+            );
+        }
+        StageWidgetStyle::CeladonCinnabarSeal => {
+            let stamp_c = pos2(rect.right() - 13.0, rect.bottom() - 13.0);
+            paint_cinnabar_seal_stamp(painter, stamp_c, 14.0, tp.decor_seal);
+        }
+        StageWidgetStyle::AstrolabeBrassArcs => {
+            if rect.height() >= 76.0 {
+                paint_astrolabe_brass_arcs(
+                    painter,
+                    rect,
+                    tp.accent_primary,
+                    tp.accent_secondary,
+                    elapsed,
+                );
+            }
+        }
+        StageWidgetStyle::GoldenDuskSpectrum => {
+            let spec_r = Rect::from_min_size(
+                pos2(rect.right() - 46.0, rect.bottom() - 16.0),
+                vec2(34.0, 10.0),
+            );
+            paint_golden_dusk_audio_spectrum(
+                painter,
+                spec_r,
+                0.25,
+                tp.accent_primary,
+                tp.accent_secondary,
+                elapsed,
+            );
+        }
+        StageWidgetStyle::AbyssalSonarGauge => {
+            if rect.width() >= 220.0 && rect.height() >= 96.0 {
+                let sonar_r = Rect::from_min_size(
+                    pos2(rect.right() - 126.0, rect.bottom() - 28.0),
+                    vec2(112.0, 20.0),
+                );
+                paint_abyssal_sonar_and_depth_gauge(painter, sonar_r, 0.58, tp, elapsed);
+            }
+        }
+        StageWidgetStyle::PrismHexTopology => {
+            if rect.width() >= 220.0 && rect.height() >= 96.0 {
+                let hc = pos2(rect.right() - 24.0, rect.bottom() - 20.0);
+                paint_prism_hex_core_and_connectors(
+                    painter,
+                    hc,
+                    7.5,
+                    &[pos2(hc.x - 22.0, hc.y - 8.0), pos2(hc.x - 18.0, hc.y + 6.0)],
+                    tp.accent_primary,
+                    tp.accent_secondary,
+                    elapsed,
+                );
+            }
+        }
+        StageWidgetStyle::SpatialAstralHalo => {}
+    }
+}
+
+fn regular_hexagon_points(center: Pos2, radius: f32, pointy_top: bool) -> Vec<Pos2> {
+    let offset = if pointy_top { -FRAC_PI_2 } else { 0.0 };
+    (0..6)
+        .map(|i| {
+            let a = offset + i as f32 * (TAU / 6.0);
+            pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+        })
+        .collect()
+}
+
+fn sample_arc(center: Pos2, radius: f32, a0: f32, a1: f32, segs: usize) -> Vec<Pos2> {
+    let n = segs.max(2);
+    (0..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32;
+            let a = a0 + (a1 - a0) * t;
+            pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeId;
+
+    #[test]
+    fn all_seven_theme_stage_widgets_render_headless_without_panic() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let p = ui.painter();
+                let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 80.0));
+                for theme in ThemeId::ALL {
+                    let tp = theme.palette();
+                    paint_card_theme_ornament(p, r, &tp, 1.25);
+                }
+                paint_prism_hex_core_and_connectors(
+                    p,
+                    pos2(100.0, 160.0),
+                    18.0,
+                    &[pos2(180.0, 130.0), pos2(190.0, 190.0)],
+                    Color32::from_rgb(28, 229, 168),
+                    Color32::from_rgb(105, 180, 255),
+                    1.5,
+                );
+                paint_abyssal_sonar_and_depth_gauge(
+                    p,
+                    Rect::from_min_size(pos2(20.0, 240.0), vec2(220.0, 32.0)),
+                    0.72,
+                    &ThemeId::AbyssalBiolume.palette(),
+                    2.0,
+                );
+            });
+        });
+        assert!(!out.shapes.is_empty());
+    }
+}

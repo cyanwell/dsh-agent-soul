@@ -295,6 +295,7 @@ mod chat_p0_tests {
                         live2d: &mut live2d,
                         live2d_bank: &live2d_bank,
                         soulrig: &mut soulrig,
+                        stage_ctrl: None,
                         powertools: None,
                         frame_id: 1,
                         dt: 0.016,
@@ -652,5 +653,94 @@ mod chat_p0_tests {
                 central_bottom
             );
         }
+    }
+
+    #[test]
+    fn test_v24_golden_three_column_1360_default_stage_and_all_7_themes() {
+        use crate::stage::StageController;
+        use crate::workspace::right_inspector::InspectorTab;
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut st = ChatPanelState::default();
+        st.initialized = true;
+        assert!(st.left_rail_open);
+        assert!((206.0..=236.0).contains(&st.left_rail_width));
+        assert!(st.inspector.open);
+        assert_eq!(st.inspector.active_tab, InspectorTab::SoulRig);
+        assert!((360.0..=420.0).contains(&st.inspector.width));
+
+        st.messages.push(ChatEntry::User {
+            text: "请用 Rust 实现参数化立面生成，并附上核心工具调用结果。".to_string(),
+            time: Some("11:20".to_string()),
+            is_steer: false,
+            images: vec![],
+        });
+        st.messages.push(ChatEntry::ToolCall {
+            call_id: Some("call-v24-1".to_string()),
+            name: "soul_echo_search".to_string(),
+            args_summary: "{\"q\":\"parametric\"}".to_string(),
+            result_summary: Some("ok".to_string()),
+            ok: Some(true),
+            parallel: false,
+            expanded: false,
+        });
+        st.messages.push(ChatEntry::Assistant {
+            text: "## Analysis\n\n```rust\npub fn generate_facade() -> usize { 42 }\n```".to_string(),
+            reasoning: "先对齐三栏构图与七曜材质。".to_string(),
+            reasoning_open: false,
+            streaming: false,
+            time: Some("11:21".to_string()),
+        });
+
+        let mut live2d = Live2DState::default();
+        let live2d_bank = Live2DTextureBank::new(None);
+        let mut soulrig = SoulRigStageController::new(None, None, false);
+        let mut stage_ctrl = StageController::new(false);
+
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1360.0, 860.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let comp = ChatCompanionContext {
+                        live2d: &mut live2d,
+                        live2d_bank: &live2d_bank,
+                        soulrig: &mut soulrig,
+                        stage_ctrl: Some(&mut stage_ctrl),
+                        powertools: None,
+                        frame_id: 2,
+                        dt: 0.016,
+                        floating_open: false,
+                    };
+                    render_chat_panel_with_companion(
+                        ui,
+                        &api,
+                        &mut st,
+                        None,
+                        None,
+                        1.0,
+                        Some(comp),
+                    );
+                });
+            });
+            assert!(!out.shapes.is_empty(), "theme {theme:?} must render shapes");
+            // 验证 1360px 下右翼默认展开且处于伴随舞台态
+            assert!(
+                st.companion_pip_expanded,
+                "theme {theme:?} must keep right stage expanded at 1360px"
+            );
+            let comp_r = st.last_composer_rect.expect("composer rect measured");
+            assert!(
+                comp_r.width() >= 520.0,
+                "theme {theme:?} center composer width {} must stay >= 520px",
+                comp_r.width()
+            );
+        }
+        set_active_theme(ThemeId::AbyssalBiolume);
     }
 }

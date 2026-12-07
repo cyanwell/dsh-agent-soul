@@ -9,14 +9,15 @@
 use crate::api::ApiHub;
 use crate::chat_panel::ChatEntry;
 use crate::models::{QuestionItem, ToolOutputResponse};
-use crate::theme::{active_palette, palette, type_scale};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
     action_pill_button, bold_text, mono_meta, paint_chevron_rotated, paint_icon, semantic_badge,
     IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
-    Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
+    Margin, RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -158,6 +159,11 @@ pub fn render_tool_group_card(
     elapsed: f32,
 ) {
     let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let is_open = group_state.expanded_groups.contains(&span.start);
     let open_t = ui.ctx().animate_bool_with_time(
         Id::new("tool_group_open").with(span.start),
@@ -165,10 +171,13 @@ pub fn render_tool_group_card(
         0.16,
     );
 
-    let accent = if span.running_count > 0 {
-        tp.semantic_warn
-    } else if span.err_count > 0 {
+    // 01 玄曜标志性左侧信号橙 #F59E3D / 翡翠青，1:1 呼应 `ui_page_01` 的 `WORKED FOR 1.8S · 4 TOOLS`
+    let accent = if span.err_count > 0 {
         tp.semantic_err
+    } else if cur_theme == ThemeId::ObsidianPrism {
+        Color32::from_rgb(0xF5, 0x9E, 0x3D)
+    } else if span.running_count > 0 {
+        tp.semantic_warn
     } else {
         tp.semantic_ok
     };
@@ -176,19 +185,22 @@ pub fn render_tool_group_card(
     let bg = palette::mix_color(
         tp.surface_1,
         accent,
-        if tp.is_light { 0.04 } else { 0.06 },
-        if tp.is_light { 242 } else { 222 },
+        if tp.is_light { 0.03 } else { 0.055 },
+        if tp.is_light { 228 } else { 212 },
     );
 
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(
-            1.0_f32,
-            palette::with_alpha(accent, if is_open { 130 } else { 85 }),
-        ))
-        .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 10 }))
-        .inner_margin(Margin::symmetric(11, 7))
-        .show(ui, |ui| {
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let inner_margin = if is_editorial {
+        Margin::symmetric(6, 6)
+    } else {
+        Margin {
+            left: 15,
+            right: 11,
+            top: 7,
+            bottom: 7,
+        }
+    };
+    let card_inner = Frame::NONE.inner_margin(inner_margin).show(ui, |ui| {
             // 折叠摘要头行
             let hdr_w = ui.available_width().max(180.0);
             let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(hdr_w, 24.0), Sense::click());
@@ -247,7 +259,11 @@ pub fn render_tool_group_card(
                 pos2(hdr_rect.left() + 34.0, hdr_rect.center().y),
                 Align2::LEFT_CENTER,
                 summary,
-                FontId::proportional(type_scale::CAPTION),
+                if cur_theme == ThemeId::ObsidianPrism {
+                    FontId::monospace(type_scale::CAPTION - 0.5)
+                } else {
+                    FontId::proportional(type_scale::CAPTION)
+                },
                 tp.text_primary,
             );
 
@@ -314,11 +330,14 @@ pub fn render_tool_group_card(
                     .as_deref()
                     .is_some_and(|k| group_state.loading_refs.contains(k));
 
-                Frame::NONE
-                    .fill(palette::with_alpha(tp.surface_2, if tp.is_light { 235 } else { 195 }))
-                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150)))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(9, 6))
+                let row_slot = ui.painter().add(Shape::Noop);
+                let row_inner = Frame::NONE
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 9,
+                        top: 6,
+                        bottom: 6,
+                    })
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -385,7 +404,7 @@ pub fn render_tool_group_card(
                                                 0.10,
                                                 220,
                                             ))
-                                            .corner_radius(CornerRadius::same(6)),
+                                            .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 5 })),
                                         );
                                         if resp.clicked() && !is_loading {
                                             group_state.loading_refs.insert(oref.clone());
@@ -456,9 +475,65 @@ pub fn render_tool_group_card(
                             }
                         }
                     });
+                let mut row_st = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 7.0 }),
+                    Some(palette::with_alpha(
+                        tp.surface_2,
+                        if tp.is_light { 224 } else { 188 },
+                    )),
+                    Some(row_col),
+                    Some(row_col),
+                    false,
+                    None,
+                );
+                row_st.left_bar_width = 2.5;
+                row_st.shadow_blur = 0.0;
+                row_st.shadow_color = Color32::TRANSPARENT;
+                row_st.blur_layer = BlurSourceLayer::None;
+                soul_gfx::paint_sdf_surface_into_slot(
+                    ui.painter(),
+                    row_slot,
+                    row_inner.response.rect,
+                    &row_st,
+                );
                 ui.add_space(4.0);
             }
         });
+
+    let card_rect = card_inner.response.rect;
+    if is_editorial && !is_open {
+        // 03 天青 / 08 白昼温室折叠态：无厚重卡片，以极简 0.65px 上下乌丝横线呈现杂志风研究行
+        let line_stroke = Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 185));
+        ui.painter().set(
+            bg_slot,
+            Shape::Vec(vec![
+                Shape::line_segment(
+                    [card_rect.left_top(), card_rect.right_top()],
+                    line_stroke,
+                ),
+                Shape::line_segment(
+                    [card_rect.left_bottom(), card_rect.right_bottom()],
+                    line_stroke,
+                ),
+            ]),
+        );
+    } else {
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 10.0 }),
+            Some(bg),
+            Some(accent),
+            Some(accent),
+            is_open || span.running_count > 0,
+            ui.ctx().input(|i| i.pointer.hover_pos()),
+        );
+        st.left_bar_width = 3.0;
+        if !is_editorial && tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, card_rect, &st);
+    }
 }
 
 /// 渲染中栏内联 `ask_user` 拍板审批卡（不遮挡视线、可直接选推荐选项或输入回复）。
@@ -477,19 +552,14 @@ pub fn render_inline_ask_user_cards(
 
     for q in open_questions {
         let is_busy = answering_id.as_deref() == Some(q.id.as_str());
-        Frame::NONE
-            .fill(palette::mix_color(
-                tp.surface_1,
-                tp.semantic_warn,
-                if tp.is_light { 0.08 } else { 0.12 },
-                240,
-            ))
-            .stroke(Stroke::new(
-                1.2_f32,
-                palette::with_alpha(tp.semantic_warn, 185),
-            ))
-            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 12 }))
-            .inner_margin(Margin::same(12))
+        let ask_slot = ui.painter().add(Shape::Noop);
+        let ask_inner = Frame::NONE
+            .inner_margin(Margin {
+                left: 16,
+                right: 12,
+                top: 11,
+                bottom: 11,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -571,6 +641,21 @@ pub fn render_inline_ask_user_cards(
                     }
                 });
             });
+        let ask_st = SdfSurfaceStyle::from_theme(
+            &tp,
+            None,
+            Some(palette::mix_color(
+                tp.surface_1,
+                tp.semantic_warn,
+                if tp.is_light { 0.06 } else { 0.11 },
+                238,
+            )),
+            Some(tp.semantic_warn),
+            Some(tp.semantic_warn),
+            true,
+            None,
+        );
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), ask_slot, ask_inner.response.rect, &ask_st);
         ui.add_space(6.0);
     }
 }

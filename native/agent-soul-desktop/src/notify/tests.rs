@@ -1097,7 +1097,9 @@ fn service_reconnects_after_stream_drop() {
     let (tx, _rx) = mpsc::channel();
     let svc = NotifyService::start(&kernel.base(), None, None, PlaybackBackend::Capture(tx), fast_opts()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(6);
-    while streams.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+    while (streams.load(Ordering::SeqCst) < 3 || svc.status_snapshot().connects < 3)
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(streams.load(Ordering::SeqCst) >= 3, "断线后应按退避自动重连");

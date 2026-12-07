@@ -341,19 +341,19 @@ pub fn resolve_desktop_prefs_dir(app_root: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("data"))
 }
 
-/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退默认主题，绝不 panic。
+/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退开源默认主题 `AbyssalBiolume`，绝不 panic。
 pub fn load_desktop_theme_pref(data_dir: &Path) -> ThemeId {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let Ok(raw) = fs::read_to_string(&path) else {
-        return ThemeId::AstralLiquidGlass;
+        return ThemeId::default();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return ThemeId::AstralLiquidGlass;
+        return ThemeId::default();
     };
     val.get("theme")
         .and_then(|v| v.as_str())
         .map(ThemeId::from_str_id)
-        .unwrap_or(ThemeId::AstralLiquidGlass)
+        .unwrap_or_default()
 }
 
 /// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，只读目录或写入失败返回 `Err` 绝不崩）。
@@ -1688,10 +1688,10 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 1. 缺失文件优雅回退 AstralLiquidGlass
-        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::AstralLiquidGlass);
+        // 1. 缺失文件优雅回退开源默认主题 AbyssalBiolume
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::AbyssalBiolume);
 
-        // 2. 保存全部 4 主题并逐一读回验证
+        // 2. 保存全部 7 主题并逐一读回验证
         for theme in ThemeId::ALL {
             assert!(save_desktop_theme_pref(&tmp_dir, theme).is_ok());
             assert_eq!(load_desktop_theme_pref(&tmp_dir), theme);

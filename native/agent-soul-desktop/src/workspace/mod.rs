@@ -17,7 +17,6 @@ pub mod tool_group;
 
 use crate::affective::AffectiveDirector;
 use crate::api::{ApiExtEvent, ApiHub};
-use crate::liquid_glass::paint_liquid_glass_panel;
 use crate::live2d::{Live2DAction, Live2DState, Live2DTextureBank};
 use crate::models::{
     CacheTelemetrySnapshot, HealthResponse, ImageView, PromptPreviewResponse, QuestionItem,
@@ -25,20 +24,19 @@ use crate::models::{
     SetSessionModelRequest, SixSlotBreakdown, StatusResponse, TurnRequest, TurnStreamEvent,
 };
 use crate::powertools::{PowertoolsNav, PowertoolsUi};
+use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
 use crate::soulrig_stage::SoulRigStageController;
-use crate::theme::{active_palette, active_theme, palette, type_scale};
-use crate::ui_assets::{
-    compute_cover_uv, paint_atlas_badge, paint_rounded_image, TextureLruCache, V22AssetLocator,
-};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
+use crate::ui_assets::{paint_atlas_badge_strict, paint_rounded_image, TextureLruCache, V22AssetLocator};
 use crate::ui_kit::{
-    action_pill_button, bold_text, interactive_chip, mono_meta, paint_icon, semantic_badge,
-    serif_heading, IconKind,
+    action_pill_button, bold_text, interactive_chip, mono_meta, paint_icon,
+    paint_obsidian_micro_brackets, semantic_badge, serif_heading, IconKind,
 };
 use crate::ui_motion::{SpringConfig, SpringPool};
 use composer::{render_composer, ComposerAction, ComposerUiState};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
-    Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui,
+    Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use focus_capsule::{render_focus_capsule, FocusCapsuleState};
 use left_rail::{render_left_rail, short_session_id, LeftRailAction, LeftRailUiState};
@@ -786,7 +784,7 @@ impl Default for ChatPanelState {
             user_scrolled_up: false,
             session_streams: HashMap::new(),
             left_rail_open: true,
-            left_rail_width: 244.0,
+            left_rail_width: 222.0,
             zen_mode: false,
             layout_springs: SpringPool::new(),
             left_rail_ui: LeftRailUiState::default(),
@@ -3066,6 +3064,7 @@ pub struct ChatCompanionContext<'a> {
     pub live2d: &'a mut Live2DState,
     pub live2d_bank: &'a Live2DTextureBank,
     pub soulrig: &'a mut SoulRigStageController,
+    pub stage_ctrl: Option<&'a mut crate::stage::StageController>,
     pub powertools: Option<&'a mut PowertoolsUi>,
     pub frame_id: u64,
     pub dt: f32,
@@ -3127,20 +3126,43 @@ pub fn render_chat_panel_with_companion(
     state.companion_pip_expanded =
         !state.zen_mode && state.inspector.open && state.inspector.active_tab == InspectorTab::SoulRig;
 
-    // 弹性三栏宽度弹簧计算（支持鼠标拖拽分割线与 Spring 平滑收纳）
+    // 黄金三栏宽度弹簧计算（>= 1160px 即舒适呈现黄金三栏，默认 1360×860 开箱即见右翼 30% 活体陪伴舞台）
     let avail = ui.available_size();
     let total_w = avail.x.max(520.0);
     let total_h = avail.y.max(400.0);
+    let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_structural = matches!(
+        cur_theme,
+        ThemeId::ObsidianPrism | ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
+    let splitter_w = if is_structural { 5.0_f32 } else { 8.0_f32 };
 
     let left_target = if state.zen_mode || !state.left_rail_open || total_w < 780.0 {
         0.0
+    } else if total_w < 1260.0 {
+        state.left_rail_width.clamp(196.0, 224.0)
     } else {
-        state.left_rail_width.clamp(190.0, 340.0)
+        state.left_rail_width.clamp(206.0, 320.0)
     };
     let right_target = if state.zen_mode || !state.inspector.open || total_w < 1160.0 {
         0.0
     } else {
-        state.inspector.width.clamp(360.0, (total_w * 0.44).clamp(360.0, 620.0))
+        let max_for_center = (total_w - left_target - 520.0 - splitter_w * 2.0).max(0.0);
+        if max_for_center < 300.0 {
+            0.0
+        } else if total_w < 1520.0 {
+            let max_r = max_for_center.min((total_w * 0.34).clamp(360.0, 460.0));
+            let min_r = 320.0_f32.min(max_r);
+            state.inspector.width.clamp(min_r, max_r)
+        } else {
+            let max_r = max_for_center.min((total_w * 0.42).clamp(380.0, 620.0));
+            state.inspector.width.clamp(360.0_f32.min(max_r), max_r)
+        }
     };
 
     let left_w = state.layout_springs.animate(
@@ -3159,15 +3181,14 @@ pub fn render_chat_panel_with_companion(
 
     let show_left = left_w > 18.0;
     let show_right = right_w > 24.0;
-    let splitter_w = 8.0_f32;
     let used_side = (if show_left { left_w + splitter_w } else { 0.0 })
         + (if show_right { right_w + splitter_w } else { 0.0 });
     let center_w = (total_w - used_side).max(280.0);
 
-    let tp = active_palette();
     let streaming_ids = state.active_streaming_session_ids();
     let mut left_actions = Vec::new();
     let mut speak_text_req: Option<String> = None;
+    let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -3178,45 +3199,102 @@ pub fn render_chat_panel_with_companion(
                 vec2(left_w, total_h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    Frame::NONE
-                        .fill(palette::with_alpha(tp.bg_chrome, 232))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
-                        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 12 }))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_min_height((total_h - 20.0).max(120.0));
-                            left_actions = render_left_rail(
-                                ui,
-                                api,
-                                &state.sessions,
-                                &state.archived_sessions,
-                                state.show_archived,
-                                state.selected_session_id.as_deref(),
-                                state.viewing_archived_session.as_ref().map(|m| m.id.as_str()),
-                                &streaming_ids,
-                                &mut state.session_filter,
-                                &mut state.session_sort,
-                                state.sessions_loading,
-                                state.sessions_error.as_deref(),
-                                state.create_session_busy,
-                                &mut state.left_rail_ui,
-                                elapsed,
-                            );
-                        });
+                    if is_structural {
+                        // 01 玄曜 / 03 天青 / 08 白昼温室：告别厚圆角外框，通栏干净底面
+                        let left_fill = match cur_theme {
+                            ThemeId::ObsidianPrism => palette::with_alpha(tp.surface_0, 232),
+                            _ => palette::with_alpha(tp.surface_0, 226),
+                        };
+                        Frame::NONE
+                            .fill(left_fill)
+                            .inner_margin(Margin::symmetric(10, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_height((total_h - 20.0).max(120.0));
+                                left_actions = render_left_rail(
+                                    ui,
+                                    api,
+                                    &state.sessions,
+                                    &state.archived_sessions,
+                                    state.show_archived,
+                                    state.selected_session_id.as_deref(),
+                                    state.viewing_archived_session.as_ref().map(|m| m.id.as_str()),
+                                    &streaming_ids,
+                                    &mut state.session_filter,
+                                    &mut state.session_sort,
+                                    state.sessions_loading,
+                                    state.sessions_error.as_deref(),
+                                    state.create_session_busy,
+                                    &mut state.left_rail_ui,
+                                    elapsed,
+                                );
+                            });
+                    } else {
+                        // 02 星穹 / 04 深海 / 09 星象 / 10 暖暮：L1 真液态折射玻璃面板
+                        let left_slot = ui.painter().add(Shape::Noop);
+                        let left_inner = Frame::NONE
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_min_width((left_w - 20.0).max(120.0));
+                                ui.set_min_height((total_h - 20.0).max(120.0));
+                                left_actions = render_left_rail(
+                                    ui,
+                                    api,
+                                    &state.sessions,
+                                    &state.archived_sessions,
+                                    state.show_archived,
+                                    state.selected_session_id.as_deref(),
+                                    state.viewing_archived_session.as_ref().map(|m| m.id.as_str()),
+                                    &streaming_ids,
+                                    &mut state.session_filter,
+                                    &mut state.session_sort,
+                                    state.sessions_loading,
+                                    state.sessions_error.as_deref(),
+                                    state.create_session_busy,
+                                    &mut state.left_rail_ui,
+                                    elapsed,
+                                );
+                            });
+                        let mut lst = SdfSurfaceStyle::from_theme(
+                            &tp,
+                            None,
+                            Some(tp.bg_glass),
+                            None,
+                            None,
+                            true,
+                            mouse_pos,
+                        );
+                        lst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                        soul_gfx::paint_sdf_surface_into_slot(
+                            ui.painter(),
+                            left_slot,
+                            left_inner.response.rect,
+                            &lst,
+                        );
+                    }
                 },
             );
 
-            // 左分割线拖拽调节宽度
+            // 左分割线：建筑风绘制极细 0.65px/1px 架构竖线，拖拽或悬停高亮调节
             let (spl_r, spl_resp) = ui.allocate_exact_size(vec2(splitter_w, total_h), Sense::drag());
+            if is_structural {
+                let line_w = if is_editorial { 0.65_f32 } else { 1.0_f32 };
+                ui.painter().line_segment(
+                    [pos2(spl_r.center().x, spl_r.top()), pos2(spl_r.center().x, spl_r.bottom())],
+                    Stroke::new(line_w, palette::with_alpha(tp.hairline, if is_editorial { 215 } else { 175 })),
+                );
+            }
             if spl_resp.hovered() || spl_resp.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 ui.painter().line_segment(
-                    [pos2(spl_r.center().x, spl_r.top() + 24.0), pos2(spl_r.center().x, spl_r.bottom() - 24.0)],
+                    [
+                        pos2(spl_r.center().x, spl_r.top() + 20.0),
+                        pos2(spl_r.center().x, spl_r.bottom() - 20.0),
+                    ],
                     Stroke::new(2.0_f32, tp.accent_primary),
                 );
             }
             if spl_resp.dragged() {
-                state.left_rail_width = (state.left_rail_width + spl_resp.drag_delta().x).clamp(190.0, 340.0);
+                state.left_rail_width = (state.left_rail_width + spl_resp.drag_delta().x).clamp(196.0, 320.0);
                 state.layout_springs.snap("ws_left_w", state.left_rail_width);
             }
         }
@@ -3226,22 +3304,76 @@ pub fn render_chat_panel_with_companion(
             vec2(center_w, total_h),
             Layout::top_down(Align::Min),
             |ui| {
-                speak_text_req = render_center_column(ui, api, state, health, center_w, total_h, elapsed);
+                if is_structural {
+                    let center_fill = match cur_theme {
+                        ThemeId::ObsidianPrism => palette::with_alpha(tp.surface_0, 212),
+                        _ => palette::with_alpha(tp.surface_0, 216),
+                    };
+                    Frame::NONE
+                        .fill(center_fill)
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            let inner_w = (center_w - 16.0).max(260.0);
+                            let inner_h = (total_h - 8.0).max(200.0);
+                            ui.set_min_size(vec2(inner_w, inner_h));
+                            speak_text_req = render_center_column(
+                                ui, api, state, health, inner_w, inner_h, elapsed,
+                            );
+                        });
+                } else {
+                    let center_slot = ui.painter().add(Shape::Noop);
+                    let center_inner = Frame::NONE
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            let inner_w = (center_w - 20.0).max(260.0);
+                            let inner_h = (total_h - 12.0).max(200.0);
+                            ui.set_min_size(vec2(inner_w, inner_h));
+                            speak_text_req = render_center_column(
+                                ui, api, state, health, inner_w, inner_h, elapsed,
+                            );
+                        });
+                    let mut cst = SdfSurfaceStyle::from_theme(
+                        &tp,
+                        None,
+                        Some(tp.bg_glass),
+                        None,
+                        None,
+                        true,
+                        mouse_pos,
+                    );
+                    cst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    soul_gfx::paint_sdf_surface_into_slot(
+                        ui.painter(),
+                        center_slot,
+                        center_inner.response.rect,
+                        &cst,
+                    );
+                }
             },
         );
 
-        // ── 3. 右翼唯一多 Tab Inspector 抽屉（可拖拽 360..620px，Ctrl+\ 一键收纳） ──
+        // ── 3. 右翼无框 30% 落地陪伴舞台 / 多 Tab 检查器（Ctrl+\ 一键收纳） ──
         if show_right {
             let (spl_r, spl_resp) = ui.allocate_exact_size(vec2(splitter_w, total_h), Sense::drag());
+            if is_structural {
+                let line_w = if is_editorial { 0.65_f32 } else { 1.0_f32 };
+                ui.painter().line_segment(
+                    [pos2(spl_r.center().x, spl_r.top()), pos2(spl_r.center().x, spl_r.bottom())],
+                    Stroke::new(line_w, palette::with_alpha(tp.hairline, if is_editorial { 215 } else { 175 })),
+                );
+            }
             if spl_resp.hovered() || spl_resp.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 ui.painter().line_segment(
-                    [pos2(spl_r.center().x, spl_r.top() + 24.0), pos2(spl_r.center().x, spl_r.bottom() - 24.0)],
+                    [
+                        pos2(spl_r.center().x, spl_r.top() + 20.0),
+                        pos2(spl_r.center().x, spl_r.bottom() - 20.0),
+                    ],
                     Stroke::new(2.0_f32, tp.accent_secondary),
                 );
             }
             if spl_resp.dragged() {
-                state.inspector.width = (state.inspector.width - spl_resp.drag_delta().x).clamp(360.0, 620.0);
+                state.inspector.width = (state.inspector.width - spl_resp.drag_delta().x).clamp(320.0, 620.0);
                 state.layout_springs.snap("ws_right_w", state.inspector.width);
             }
 
@@ -3256,34 +3388,97 @@ pub fn render_chat_panel_with_companion(
             // 暂移出 inspector 以规避与 chat_snapshot 不可变借用冲突
             let mut inspector_tmp = std::mem::take(&mut state.inspector);
             let mut res_tuple = (None, None, false);
+            let is_stage_tab = inspector_tmp.active_tab == InspectorTab::SoulRig;
 
             ui.allocate_ui_with_layout(
                 vec2(right_w, total_h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    Frame::NONE
-                        .fill(palette::with_alpha(tp.bg_chrome, 235))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
-                        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 12 }))
-                        .inner_margin(Margin::same(11))
-                        .show(ui, |ui| {
-                            ui.set_min_height((total_h - 22.0).max(120.0));
-                            res_tuple = render_right_inspector(
-                                ui,
-                                api,
-                                &mut inspector_tmp,
-                                state,
-                                sid_clone.as_deref(),
-                                latest_reply.as_deref(),
-                                &gallery,
-                                cache_snap.as_ref(),
-                                six_slots.as_ref(),
-                                engine_snap.as_ref(),
-                                &tool_trace,
-                                companion.as_mut(),
-                                elapsed,
-                            );
-                        });
+                    if is_stage_tab {
+                        // 灵境舞台 Tab：100% 无框通透落地（零厚圆角框、零外围边距阻挡）
+                        Frame::NONE
+                            .inner_margin(Margin::ZERO)
+                            .show(ui, |ui| {
+                                ui.set_min_size(vec2(right_w, total_h));
+                                res_tuple = render_right_inspector(
+                                    ui,
+                                    api,
+                                    &mut inspector_tmp,
+                                    state,
+                                    sid_clone.as_deref(),
+                                    latest_reply.as_deref(),
+                                    &gallery,
+                                    cache_snap.as_ref(),
+                                    six_slots.as_ref(),
+                                    engine_snap.as_ref(),
+                                    &tool_trace,
+                                    companion.as_mut(),
+                                    elapsed,
+                                );
+                            });
+                    } else if is_structural {
+                        let right_fill = palette::with_alpha(tp.surface_0, 232);
+                        Frame::NONE
+                            .fill(right_fill)
+                            .inner_margin(Margin::ZERO)
+                            .show(ui, |ui| {
+                                ui.set_min_size(vec2(right_w, total_h));
+                                res_tuple = render_right_inspector(
+                                    ui,
+                                    api,
+                                    &mut inspector_tmp,
+                                    state,
+                                    sid_clone.as_deref(),
+                                    latest_reply.as_deref(),
+                                    &gallery,
+                                    cache_snap.as_ref(),
+                                    six_slots.as_ref(),
+                                    engine_snap.as_ref(),
+                                    &tool_trace,
+                                    companion.as_mut(),
+                                    elapsed,
+                                );
+                            });
+                    } else {
+                        // 液态玻璃主题在非舞台检查器 Tab 时切换为通透 L1 液态玻璃容器
+                        let right_slot = ui.painter().add(Shape::Noop);
+                        let right_inner = Frame::NONE
+                            .inner_margin(Margin::ZERO)
+                            .show(ui, |ui| {
+                                ui.set_min_size(vec2(right_w, total_h));
+                                res_tuple = render_right_inspector(
+                                    ui,
+                                    api,
+                                    &mut inspector_tmp,
+                                    state,
+                                    sid_clone.as_deref(),
+                                    latest_reply.as_deref(),
+                                    &gallery,
+                                    cache_snap.as_ref(),
+                                    six_slots.as_ref(),
+                                    engine_snap.as_ref(),
+                                    &tool_trace,
+                                    companion.as_mut(),
+                                    elapsed,
+                                );
+                            });
+                        let mut rst = SdfSurfaceStyle::from_theme(
+                            &tp,
+                            None,
+                            Some(tp.bg_glass_strong),
+                            None,
+                            None,
+                            true,
+                            mouse_pos,
+                        );
+                        rst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                        soul_gfx::paint_sdf_surface_into_slot(
+                            ui.painter(),
+                            right_slot,
+                            right_inner.response.rect,
+                            &rst,
+                        );
+                    }
                 },
             );
 
@@ -3360,14 +3555,16 @@ fn render_center_column(
     elapsed: f32,
 ) -> Option<String> {
     let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let mut speak_req = None;
 
-    // 1. 极简会话顶栏
-    Frame::NONE
-        .fill(palette::with_alpha(tp.bg_chrome, 215))
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 145)))
-        .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 11 }))
-        .inner_margin(Margin::symmetric(12, 7))
+    // 1. 极简通栏会话顶栏（告别厚重套娃卡片框，03/08 启用宋韵衬线标题 + 0.65px 乌丝底线）
+    let hdr_inner = Frame::NONE
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if !state.zen_mode {
@@ -3389,7 +3586,11 @@ fn render_center_column(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("新对话空间");
-                ui.label(bold_text(title, type_scale::SUBTITLE, tp.text_primary));
+                if is_editorial {
+                    ui.label(serif_heading(title, type_scale::TITLE - 1.0, tp.text_primary));
+                } else {
+                    ui.label(bold_text(title, type_scale::SUBTITLE, tp.text_primary));
+                }
 
                 if state.streaming {
                     let st_lbl = if state.active_unlimited {
@@ -3432,15 +3633,26 @@ fn render_center_column(
                 });
             });
         });
-    ui.add_space(6.0);
+    let hrect = hdr_inner.response.rect;
+    ui.painter().line_segment(
+        [pos2(hrect.left() + 4.0, hrect.bottom()), pos2(hrect.right() - 4.0, hrect.bottom())],
+        Stroke::new(
+            if is_editorial { 0.65_f32 } else { 1.0_f32 },
+            palette::with_alpha(tp.hairline, if is_editorial { 195 } else { 130 }),
+        ),
+    );
+    ui.add_space(5.0);
 
-    // 2. 归档会话轻量只读横幅 + 一键恢复按钮
+    // 2. 归档会话轻量只读横幅 + 一键恢复按钮（SDF 表面）
     if let Some(arch) = state.viewing_archived_session.clone() {
-        Frame::NONE
-            .fill(palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, 236))
-            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_warn, 175)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 7))
+        let arch_slot = ui.painter().add(Shape::Noop);
+        let arch_inner = Frame::NONE
+            .inner_margin(Margin {
+                left: 15,
+                right: 12,
+                top: 7,
+                bottom: 7,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     semantic_badge(ui, &tp, "只读归档会话", tp.semantic_warn);
@@ -3468,6 +3680,21 @@ fn render_center_column(
                     });
                 });
             });
+        let arch_st = SdfSurfaceStyle::from_theme(
+            &tp,
+            None,
+            Some(palette::mix_color(tp.surface_2, tp.semantic_warn, 0.12, 232)),
+            Some(tp.semantic_warn),
+            Some(tp.semantic_warn),
+            false,
+            None,
+        );
+        soul_gfx::paint_sdf_surface_into_slot(
+            ui.painter(),
+            arch_slot,
+            arch_inner.response.rect,
+            &arch_st,
+        );
         ui.add_space(6.0);
     }
 
@@ -3636,11 +3863,14 @@ fn render_center_column(
 
                         // 步数预算达到上限一键续跑横幅
                         if let Some(banner) = state.step_limit_banner.clone() {
-                            Frame::NONE
-                                .fill(palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, 236))
-                                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_warn, 175)))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::same(10))
+                            let sb_slot = ui.painter().add(Shape::Noop);
+                            let sb_inner = Frame::NONE
+                                .inner_margin(Margin {
+                                    left: 14,
+                                    right: 10,
+                                    top: 10,
+                                    bottom: 10,
+                                })
                                 .show(ui, |ui| {
                                     ui.label(bold_text(&banner.message, type_scale::CAPTION, tp.text_primary));
                                     if banner.can_continue {
@@ -3673,6 +3903,21 @@ fn render_center_column(
                                         });
                                     }
                                 });
+                            let sb_st = SdfSurfaceStyle::from_theme(
+                                &tp,
+                                None,
+                                Some(palette::mix_color(tp.surface_2, tp.semantic_warn, 0.12, 232)),
+                                Some(tp.semantic_warn),
+                                Some(tp.semantic_warn),
+                                false,
+                                None,
+                            );
+                            soul_gfx::paint_sdf_surface_into_slot(
+                                ui.painter(),
+                                sb_slot,
+                                sb_inner.response.rect,
+                                &sb_st,
+                            );
                             ui.add_space(6.0);
                         }
 
@@ -3861,7 +4106,7 @@ fn render_center_column(
     speak_req
 }
 
-/// 杂志级空会话 Welcome Hero（公私双轨 AI 资产 + 真圆角 Cover 裁切 + `serif_heading` + 3 张 Liquid Glass 卡片 + Atlas UV 徽章）。
+/// 通透大排印空会话欢迎区（去除旧矩形 Hero 贴图，让右侧 30% 落地立绘与通透底图成为视觉绝对主角）+ 3 张 `soul_gfx` SDF 快捷启程卡。
 fn render_welcome_hero(
     ui: &mut Ui,
     api: &ApiHub,
@@ -3872,226 +4117,71 @@ fn render_welcome_hero(
 ) {
     let tp = active_palette();
     let cur_theme = active_theme();
-    let hero_w = max_w.min(760.0);
-    let hero_h = 188.0_f32;
-    let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
-
-    ui.add_space(10.0);
-
-    // 1. 高定 Welcome Hero 横幅（命中私享皮肤时展示私享昼夜版，否则干净回退公开大肥鱼昼夜版）
-    let (hero_rect, _) = ui.allocate_exact_size(vec2(hero_w, hero_h), Sense::hover());
-    if let Some((tex_id, img_sz, _is_private)) = state
-        .asset_cache
-        .load_welcome_hero(ui.ctx(), &state.asset_locator, cur_theme)
-    {
-        let uv = compute_cover_uv(hero_rect, img_sz, 0.56, 0.38);
-        paint_rounded_image(
-            ui.painter(),
-            hero_rect,
-            tex_id,
-            uv,
-            if tp.use_chamfer { 4.0 } else { 16.0 },
-            Color32::WHITE,
-        );
-        // 叠加真水平线性渐变可读遮罩：6 顶点主渐变段（x0 alpha 190 -> x0+0.45w alpha 110 -> x0+0.78w alpha 0）
-        // 且左侧贴合圆角半径零刺穿，彻底消灭任何右边缘硬竖线！
-        let hero_r = if tp.use_chamfer { 4.0_f32 } else { 16.0_f32 }
-            .min(hero_rect.height() * 0.45)
-            .min(hero_w * 0.2);
-        let x0 = hero_rect.left();
-        let x_in = (x0 + hero_r).min(x0 + hero_w * 0.44);
-        let x1 = x0 + hero_w * 0.45;
-        let x2 = x0 + hero_w * 0.78;
-        let base_c = tp.bg_void;
-        let alpha_at = |x: f32| -> u8 {
-            let t = ((x - x0) / hero_w.max(1.0)).clamp(0.0, 1.0);
-            let a = if t <= 0.45 {
-                190.0 + (110.0 - 190.0) * (t / 0.45)
-            } else if t <= 0.78 {
-                110.0 * (1.0 - (t - 0.45) / 0.33)
-            } else {
-                0.0
-            };
-            a.round().clamp(0.0, 255.0) as u8
-        };
-        let mut grad_mesh = egui::epaint::Mesh::default();
-        // 6 顶点主渐变带：[x_in -> x1 -> x2] x [top, bottom]
-        let v_in_t = grad_mesh.vertices.len() as u32;
-        grad_mesh.vertices.push(egui::epaint::Vertex {
-            pos: pos2(x_in, hero_rect.top()),
-            uv: egui::epaint::WHITE_UV,
-            color: palette::with_alpha(base_c, alpha_at(x_in)),
-        });
-        let v_in_b = grad_mesh.vertices.len() as u32;
-        grad_mesh.vertices.push(egui::epaint::Vertex {
-            pos: pos2(x_in, hero_rect.bottom()),
-            uv: egui::epaint::WHITE_UV,
-            color: palette::with_alpha(base_c, alpha_at(x_in)),
-        });
-        let v_m_t = grad_mesh.vertices.len() as u32;
-        grad_mesh.vertices.push(egui::epaint::Vertex {
-            pos: pos2(x1, hero_rect.top()),
-            uv: egui::epaint::WHITE_UV,
-            color: palette::with_alpha(base_c, 110),
-        });
-        let v_m_b = grad_mesh.vertices.len() as u32;
-        grad_mesh.vertices.push(egui::epaint::Vertex {
-            pos: pos2(x1, hero_rect.bottom()),
-            uv: egui::epaint::WHITE_UV,
-            color: palette::with_alpha(base_c, 110),
-        });
-        let v_r_t = grad_mesh.vertices.len() as u32;
-        grad_mesh.vertices.push(egui::epaint::Vertex {
-            pos: pos2(x2, hero_rect.top()),
-            uv: egui::epaint::WHITE_UV,
-            color: palette::with_alpha(base_c, 0),
-        });
-        let v_r_b = grad_mesh.vertices.len() as u32;
-        grad_mesh.vertices.push(egui::epaint::Vertex {
-            pos: pos2(x2, hero_rect.bottom()),
-            uv: egui::epaint::WHITE_UV,
-            color: palette::with_alpha(base_c, 0),
-        });
-        grad_mesh.add_triangle(v_in_t, v_m_t, v_m_b);
-        grad_mesh.add_triangle(v_in_t, v_m_b, v_in_b);
-        grad_mesh.add_triangle(v_m_t, v_r_t, v_r_b);
-        grad_mesh.add_triangle(v_m_t, v_r_b, v_m_b);
-
-        // 左缘平滑圆角过渡带：[x0 .. x_in] 严格沿圆角弧线采样，零刺穿圆角
-        if hero_r > 0.5 {
-            let y_top_in = hero_rect.top() + hero_r;
-            let y_bot_in = hero_rect.bottom() - hero_r;
-            let v_l_tm = grad_mesh.vertices.len() as u32;
-            grad_mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(x0, y_top_in),
-                uv: egui::epaint::WHITE_UV,
-                color: palette::with_alpha(base_c, 190),
-            });
-            let v_l_bm = grad_mesh.vertices.len() as u32;
-            grad_mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(x0, y_bot_in),
-                uv: egui::epaint::WHITE_UV,
-                color: palette::with_alpha(base_c, 190),
-            });
-            let v_c_t = grad_mesh.vertices.len() as u32;
-            grad_mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(x_in, y_top_in),
-                uv: egui::epaint::WHITE_UV,
-                color: palette::with_alpha(base_c, alpha_at(x_in)),
-            });
-            let v_c_b = grad_mesh.vertices.len() as u32;
-            grad_mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(x_in, y_bot_in),
-                uv: egui::epaint::WHITE_UV,
-                color: palette::with_alpha(base_c, alpha_at(x_in)),
-            });
-            // 左缘直边矩形
-            grad_mesh.add_triangle(v_l_tm, v_c_t, v_c_b);
-            grad_mesh.add_triangle(v_l_tm, v_c_b, v_l_bm);
-
-            // 左上圆角扇形（PI -> 1.5*PI）
-            let segs = 6usize;
-            let mut prev_idx = v_l_tm;
-            for i in 1..=segs {
-                let ang = std::f32::consts::PI
-                    + std::f32::consts::FRAC_PI_2 * (i as f32 / segs as f32);
-                let px = x_in + ang.cos() * hero_r;
-                let py = y_top_in + ang.sin() * hero_r;
-                let cur_idx = if i == segs {
-                    v_in_t
-                } else {
-                    let idx = grad_mesh.vertices.len() as u32;
-                    grad_mesh.vertices.push(egui::epaint::Vertex {
-                        pos: pos2(px, py),
-                        uv: egui::epaint::WHITE_UV,
-                        color: palette::with_alpha(base_c, alpha_at(px)),
-                    });
-                    idx
-                };
-                grad_mesh.add_triangle(v_c_t, prev_idx, cur_idx);
-                prev_idx = cur_idx;
-            }
-            // 左下圆角扇形（0.5*PI -> PI）
-            let mut prev_idx = v_in_b;
-            for i in 1..=segs {
-                let ang = std::f32::consts::FRAC_PI_2
-                    + std::f32::consts::FRAC_PI_2 * (i as f32 / segs as f32);
-                let px = x_in + ang.cos() * hero_r;
-                let py = y_bot_in + ang.sin() * hero_r;
-                let cur_idx = if i == segs {
-                    v_l_bm
-                } else {
-                    let idx = grad_mesh.vertices.len() as u32;
-                    grad_mesh.vertices.push(egui::epaint::Vertex {
-                        pos: pos2(px, py),
-                        uv: egui::epaint::WHITE_UV,
-                        color: palette::with_alpha(base_c, alpha_at(px)),
-                    });
-                    idx
-                };
-                grad_mesh.add_triangle(v_c_b, prev_idx, cur_idx);
-                prev_idx = cur_idx;
-            }
-        }
-        ui.painter().add(egui::Shape::mesh(grad_mesh));
-    } else {
-        paint_liquid_glass_panel(
-            ui.painter(),
-            hero_rect,
-            if tp.use_chamfer { 0.0 } else { 16.0 },
-            &tp,
-            mouse_pos,
-        );
-    }
-    ui.painter().rect_stroke(
-        hero_rect,
-        CornerRadius::same(if tp.use_chamfer { 4 } else { 16 }),
-        Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 195)),
-        StrokeKind::Inside,
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
     );
+    let hero_w = max_w.min(760.0);
+    let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+    let atlas_pair = state
+        .asset_cache
+        .load_badge_atlas(ui.ctx(), &state.asset_locator);
 
-    // Hero 内部左排印：Sprite Atlas UV 徽章 + `serif_heading` 问候语 + 状态副标
-    let hero_pad = hero_rect.shrink2(vec2(22.0, 18.0));
-    ui.allocate_new_ui(
-        egui::UiBuilder::new()
-            .max_rect(hero_pad)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
+    ui.add_space(22.0);
+
+    // 1. 通透大排印欢迎标题（零硬切矩形图片贴片，直接浮印在七曜画布之上）
+    Frame::NONE
+        .inner_margin(Margin::symmetric(6, 8))
+        .show(ui, |ui| {
+            ui.set_max_width(hero_w);
             ui.horizontal(|ui| {
-                // 使用 Sprite Atlas UV 切片渲染材质徽章
-                if let Some((atlas_tex, atlas_meta)) =
-                    state.asset_cache.load_badge_atlas(ui.ctx(), &state.asset_locator)
-                {
-                    let (br, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                    paint_atlas_badge(
-                        ui.painter(),
-                        br,
-                        atlas_tex,
-                        &atlas_meta,
-                        "brand_core",
-                        6.0,
-                        Color32::WHITE,
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if cur_theme == ThemeId::ObsidianPrism {
+                    ui.label(mono_meta(
+                        "AGENTSOUL // V4",
+                        type_scale::MICRO + 0.5,
+                        tp.accent_primary,
+                    ));
+                    let (lr, _) = ui.allocate_exact_size(vec2(42.0, 12.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [pos2(lr.left(), lr.center().y), pos2(lr.right(), lr.center().y)],
+                        Stroke::new(1.2_f32, palette::with_alpha(tp.accent_primary, 165)),
                     );
-                }
-                let badge_txt = if state.asset_locator.has_private_skin() {
-                    format!("AgentSoul · {}", cur_theme.display_name())
+                } else if is_editorial {
+                    paint_celadon_diamond_mark(ui, 12.0, tp.accent_primary);
+                    ui.label(mono_meta(
+                        cur_theme.display_name(),
+                        type_scale::MICRO,
+                        tp.accent_primary,
+                    ));
                 } else {
-                    format!("AgentSoul Studio · {}", cur_theme.display_name())
-                };
-                semantic_badge(ui, &tp, &badge_txt, tp.accent_highlight);
+                    if let Some((atex, ref ameta)) = atlas_pair {
+                        let (br, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        paint_atlas_badge_strict(
+                            ui.painter(),
+                            br,
+                            atex,
+                            ameta,
+                            "brand_core",
+                            6.0,
+                            Color32::WHITE,
+                        );
+                    }
+                    semantic_badge(ui, &tp, cur_theme.display_name(), tp.accent_highlight);
+                }
             });
+
             ui.add_space(10.0);
-            // 浅色宣纸编辑部启用雅致宋韵衬线；深色三界用真 Bold 保持高锐度（规避 Windows 点阵宋体糊边）
-            if tp.is_light {
+            if is_editorial {
                 ui.label(serif_heading(
                     "随时展开一段深度对话",
-                    type_scale::HERO,
+                    type_scale::HERO + 2.0,
                     tp.text_primary,
                 ));
             } else {
                 ui.label(bold_text(
                     "随时展开一段深度对话",
-                    type_scale::HERO,
+                    type_scale::HERO + 1.0,
                     tp.text_primary,
                 ));
             }
@@ -4108,29 +4198,36 @@ fn render_welcome_hero(
                     .size(type_scale::CAPTION)
                     .color(tp.text_secondary),
             );
-        },
-    );
+            if is_editorial {
+                ui.add_space(10.0);
+                let y = ui.cursor().top();
+                ui.painter().line_segment(
+                    [pos2(ui.max_rect().left(), y), pos2(ui.max_rect().left() + hero_w, y)],
+                    Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 185)),
+                );
+            }
+        });
 
-    ui.add_space(14.0);
+    ui.add_space(16.0);
 
-    // 2. 三张 Liquid Glass 动态情境快捷卡
+    // 2. 三张 `soul_gfx` SDF 动态情境快捷启程卡（完整保留 3D Atlas 徽章！）
     let prompts: &[(&str, &str, &str, &str, Color32)] = &[
         (
-            "vital",
+            "jade_pendant",
             "体征与记忆巡检",
             "帮我排查当前体征与记忆状态",
             "联合体检 5 大宿主、换气水位与四域存储健康",
             tp.semantic_ok,
         ),
         (
-            "echo",
+            "echo_constellation",
             "ECHO 脉络深挖",
             "检索 ECHO 里的关键脉络",
             "穿透 FTS5 真索引、图记忆桥边与《墨》账本",
             tp.accent_secondary,
         ),
         (
-            "plan",
+            "ink_brush_quill",
             "今日节奏梳理",
             "梳理今天的工作待办",
             "汇总未完成承诺、待拍板事项与推进优先级",
@@ -4139,36 +4236,62 @@ fn render_welcome_hero(
     ];
 
     let mut quick_prompt: Option<String> = None;
-    let atlas_pair = state
-        .asset_cache
-        .load_badge_atlas(ui.ctx(), &state.asset_locator);
 
     ui.columns(3, |cols| {
         for (idx, &(badge_id, title, prompt, desc, accent)) in prompts.iter().enumerate() {
             let col_ui = &mut cols[idx];
             let card_w = col_ui.available_width().max(110.0);
-            let card_h = 114.0_f32;
+            let card_h = 118.0_f32;
             let (rect, resp) = col_ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
             if resp.hovered() {
                 col_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            paint_liquid_glass_panel(
-                col_ui.painter(),
-                rect,
-                if tp.use_chamfer { 0.0 } else { 12.0 },
+
+            let fill = if is_editorial {
+                palette::mix_color(
+                    tp.surface_1,
+                    accent,
+                    if resp.hovered() { 0.06 } else { 0.02 },
+                    242,
+                )
+            } else {
+                palette::mix_color(
+                    tp.bg_glass_strong,
+                    accent,
+                    if resp.hovered() { 0.11 } else { 0.04 },
+                    if cur_theme == ThemeId::ObsidianPrism { 226 } else { 188 },
+                )
+            };
+            let mut st = SdfSurfaceStyle::from_theme(
                 &tp,
+                None,
+                Some(fill),
+                Some(accent),
+                if resp.hovered() || cur_theme == ThemeId::ObsidianPrism {
+                    Some(accent)
+                } else {
+                    None
+                },
+                resp.hovered(),
                 mouse_pos,
             );
             if resp.hovered() {
-                col_ui.painter().rect_stroke(
+                st.border_color = palette::with_alpha(accent, 210);
+            }
+            if !is_editorial && tp.glass_refraction > 0.02 {
+                st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+            }
+            soul_gfx::paint_sdf_surface(col_ui.painter(), rect, &st);
+            if cur_theme == ThemeId::ObsidianPrism {
+                paint_obsidian_micro_brackets(
+                    col_ui.painter(),
                     rect,
-                    CornerRadius::same(if tp.use_chamfer { 3 } else { 12 }),
-                    Stroke::new(1.2_f32, palette::with_alpha(accent, 195)),
-                    StrokeKind::Inside,
+                    palette::with_alpha(accent, if resp.hovered() { 220 } else { 125 }),
+                    7.0,
                 );
             }
 
-            let inner = rect.shrink(11.0);
+            let inner = rect.shrink2(vec2(12.0, 11.0));
             col_ui.allocate_new_ui(
                 egui::UiBuilder::new()
                     .max_rect(inner)
@@ -4176,8 +4299,8 @@ fn render_welcome_hero(
                 |ui| {
                     ui.horizontal(|ui| {
                         if let Some((atex, ref ameta)) = atlas_pair {
-                            let (br, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                            paint_atlas_badge(
+                            let (br, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                            paint_atlas_badge_strict(
                                 ui.painter(),
                                 br,
                                 atex,
@@ -4216,6 +4339,149 @@ fn render_welcome_hero(
     let _ = elapsed;
 }
 
+fn paint_celadon_diamond_mark(ui: &mut Ui, size: f32, color: Color32) {
+    let (dr, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let c = dr.center();
+    let r_out = size * 0.44;
+    let r_in = size * 0.16;
+    let pts = [
+        pos2(c.x, c.y - r_out),
+        pos2(c.x + r_in, c.y - r_in),
+        pos2(c.x + r_out, c.y),
+        pos2(c.x + r_in, c.y + r_in),
+        pos2(c.x, c.y + r_out),
+        pos2(c.x - r_in, c.y + r_in),
+        pos2(c.x - r_out, c.y),
+        pos2(c.x - r_in, c.y - r_in),
+    ];
+    ui.painter().add(Shape::convex_polygon(
+        vec![pts[0], pts[1], pts[4], pts[7]],
+        color,
+        Stroke::NONE,
+    ));
+    ui.painter().add(Shape::convex_polygon(
+        vec![pts[2], pts[3], pts[6], pts[5]],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_themed_assistant_avatar(
+    ui: &mut Ui,
+    tp: &crate::theme::ThemePalette,
+    cur_theme: ThemeId,
+    role_col: Color32,
+    streaming: bool,
+    elapsed: f32,
+) {
+    match cur_theme {
+        ThemeId::ObsidianPrism => {
+            // 01 玄曜：尖顶六边形翡翠棱镜徽标（1:1 呼应 `ui_page_01`）
+            let (ar, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            let mut hst = SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                Some(palette::mix_color(tp.surface_1, role_col, 0.22, 240)),
+                Some(role_col),
+                None,
+                streaming,
+                None,
+            );
+            hst.shape = ClipShape::Hexagon { pointy_top: true };
+            hst.border_color = role_col;
+            hst.border_width = 1.2;
+            hst.shadow_blur = 6.0;
+            hst.shadow_color = palette::with_alpha(role_col, 72);
+            hst.blur_layer = BlurSourceLayer::None;
+            soul_gfx::paint_sdf_surface(ui.painter(), ar, &hst);
+            paint_icon(
+                ui.painter(),
+                ar.center(),
+                12.0,
+                IconKind::BrandOrb,
+                role_col,
+                elapsed,
+            );
+        }
+        ThemeId::SpatialAstralStudy => {
+            // 02 星穹：发光冰蓝星环圆标（1:1 呼应 `ui_page_02`）
+            let (ar, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            let c = ar.center();
+            let pulse = if streaming {
+                0.5 + 0.5 * (elapsed * 4.0).sin()
+            } else {
+                0.3
+            };
+            ui.painter().circle_filled(
+                c,
+                11.0 + pulse * 1.4,
+                palette::with_alpha(tp.accent_primary, 42),
+            );
+            ui.painter().circle_filled(
+                c,
+                9.6,
+                palette::mix_color(tp.surface_2, tp.accent_primary, 0.24, 224),
+            );
+            ui.painter().circle_stroke(
+                c,
+                9.6,
+                Stroke::new(1.25_f32, palette::with_alpha(tp.accent_primary, 215)),
+            );
+            paint_icon(
+                ui.painter(),
+                c,
+                11.5,
+                IconKind::Sparkles,
+                tp.accent_highlight,
+                elapsed,
+            );
+        }
+        ThemeId::AstrolabeLattice => {
+            // 09 星象：香槟金 6px 菱形标
+            let (ar, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            let c = ar.center();
+            let rad = 9.5_f32;
+            let pts = vec![
+                pos2(c.x, c.y - rad),
+                pos2(c.x + rad, c.y),
+                pos2(c.x, c.y + rad),
+                pos2(c.x - rad, c.y),
+            ];
+            ui.painter().add(Shape::convex_polygon(
+                pts,
+                palette::mix_color(tp.surface_2, tp.accent_primary, 0.22, 232),
+                Stroke::new(1.0_f32, tp.accent_primary),
+            ));
+            paint_icon(ui.painter(), c, 10.5, IconKind::Sparkles, tp.accent_primary, elapsed);
+        }
+        _ => {
+            let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            ui.painter().circle_filled(
+                ir.center(),
+                9.2,
+                palette::with_alpha(role_col, 32),
+            );
+            ui.painter().circle_stroke(
+                ir.center(),
+                9.2,
+                Stroke::new(1.0_f32, palette::with_alpha(role_col, 145)),
+            );
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                12.0,
+                if streaming {
+                    IconKind::BrandOrb
+                } else {
+                    IconKind::Sparkles
+                },
+                role_col,
+                elapsed,
+            );
+        }
+    }
+}
+
 /// 渲染单条非工具消息（用户、助手、HMM 图脉冲、系统提示），返回 `(点击图片, 引用文本, 朗读文本)`。
 fn render_single_message(
     ui: &mut Ui,
@@ -4226,6 +4492,11 @@ fn render_single_message(
     elapsed: f32,
 ) -> (Option<(u64, [usize; 2])>, Option<String>, Option<String>) {
     let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let mut clicked_img = None;
     let mut quote_req = None;
     let mut speak_req = None;
@@ -4243,18 +4514,15 @@ fn render_single_message(
             } else {
                 tp.accent_primary
             };
-            let bg = palette::mix_color(
-                tp.surface_2,
-                accent,
-                if tp.is_light { 0.08 } else { 0.13 },
-                if tp.is_light { 244 } else { 228 },
-            );
+            let bg = if is_editorial {
+                palette::mix_color(tp.surface_2, tp.accent_warm, 0.14, 240)
+            } else {
+                palette::mix_color(tp.surface_2, accent, 0.12, 212)
+            };
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 let bubble_max = (text_col_w * 0.84).max(220.0);
+                let u_slot = ui.painter().add(Shape::Noop);
                 let resp = Frame::NONE
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 130)))
-                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 13 }))
                     .inner_margin(Margin::symmetric(13, 9))
                     .show(ui, |ui| {
                         ui.set_max_width(bubble_max);
@@ -4359,6 +4627,25 @@ fn render_single_message(
                     })
                     .response;
 
+                let mut ust = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    Some(if tp.use_chamfer { 0.0 } else if is_editorial { 5.0 } else { 13.0 }),
+                    Some(bg),
+                    Some(accent),
+                    None,
+                    false,
+                    None,
+                );
+                if is_editorial {
+                    ust.border_width = 0.65;
+                    ust.border_color = palette::with_alpha(tp.hairline, 185);
+                    ust.shadow_blur = 0.0;
+                    ust.shadow_color = Color32::TRANSPARENT;
+                } else if tp.glass_refraction > 0.02 {
+                    ust.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                }
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), u_slot, resp.rect, &ust);
+
                 if resp.hovered() && !text.is_empty() {
                     if let Some(MessageHoverAction::Copy) = render_message_hover_actions(
                         ui,
@@ -4383,106 +4670,204 @@ fn render_single_message(
             // 若消息包含表格或代码块，自动放宽至 content_col_w (860px)，普通纯文本严守 760px 杂志列宽
             let has_wide_block = text.contains("```") || text.contains("\n|");
             let max_w = if has_wide_block { content_col_w } else { text_col_w };
+            let role_col = if streaming {
+                tp.semantic_ok
+            } else if cur_theme == ThemeId::ObsidianPrism {
+                tp.accent_primary
+            } else {
+                tp.accent_secondary
+            };
 
-            let card_resp = Frame::NONE
-                .fill(palette::mix_color(
-                    tp.surface_1,
-                    if streaming { tp.semantic_ok } else { tp.accent_secondary },
-                    if tp.is_light { 0.02 } else { 0.04 },
-                    if tp.is_light { 242 } else { 226 },
-                ))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if streaming {
-                        palette::with_alpha(tp.semantic_ok, 165)
-                    } else {
-                        palette::with_alpha(tp.hairline, 165)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 13 }))
-                .inner_margin(Margin::symmetric(15, 11))
-                .show(ui, |ui| {
-                    ui.set_max_width(max_w);
-                    ui.horizontal(|ui| {
-                        let role_col = if streaming {
-                            tp.semantic_ok
-                        } else {
-                            tp.accent_secondary
-                        };
-                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        paint_icon(
-                            ui.painter(),
-                            ir.center(),
-                            13.0,
-                            if streaming {
-                                IconKind::BrandOrb
-                            } else {
-                                IconKind::Sparkles
-                            },
-                            role_col,
-                            elapsed,
-                        );
-                        ui.label(bold_text("AgentSoul", type_scale::CAPTION, tp.accent_highlight));
-                        if streaming {
-                            semantic_badge(ui, &tp, "流式生成中", tp.semantic_ok);
-                        }
-                        if let Some(t) = time.as_deref() {
-                            ui.label(mono_meta(t, type_scale::MICRO, tp.text_muted));
-                        }
-                    });
-
-                    if !reasoning.is_empty() {
-                        ui.add_space(6.0);
-                        render_reasoning_collapsible(
-                            ui,
-                            &format!("reason_{idx}"),
-                            &reasoning,
-                            &mut reasoning_open,
-                            streaming,
-                            elapsed,
-                        );
-                    }
-
-                    ui.add_space(6.0);
-                    if text.is_empty() && streaming {
+            let card_resp = if is_editorial {
+                // 03 天青 / 08 白昼温室：彻底去气泡化！正文直接优雅排版在暖宣纸/奶油手账面上，仅保留青瓷菱形标与 0.65px 乌丝细分隔线
+                let inner_r = Frame::NONE
+                    .inner_margin(Margin::symmetric(4, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(
-                                RichText::new("正在组织回复")
-                                    .size(type_scale::BODY)
-                                    .color(tp.text_muted),
-                            );
-                            let pulse = 0.28 + 0.72 * (elapsed * 4.6).sin().abs();
-                            let (cr, _) = ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                cr,
-                                CornerRadius::same(1),
-                                palette::with_alpha(tp.accent_primary, (255.0 * pulse) as u8),
-                            );
+                            paint_celadon_diamond_mark(ui, 13.0, tp.accent_primary);
+                            ui.label(serif_heading(
+                                "AgentSoul",
+                                type_scale::CAPTION + 1.0,
+                                tp.accent_primary,
+                            ));
+                            if streaming {
+                                semantic_badge(ui, &tp, "流式生成中", tp.semantic_ok);
+                            }
+                            if let Some(t) = time.as_deref() {
+                                ui.label(mono_meta(t, type_scale::MICRO, tp.text_muted));
+                            }
                         });
-                    } else if !text.is_empty() {
-                        render_markdown_body(ui, &format!("md_{idx}"), &text, elapsed);
-                        if streaming {
-                            ui.add_space(2.0);
+
+                        if !reasoning.is_empty() {
+                            ui.add_space(6.0);
+                            render_reasoning_collapsible(
+                                ui,
+                                &format!("reason_{idx}"),
+                                &reasoning,
+                                &mut reasoning_open,
+                                streaming,
+                                elapsed,
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        if text.is_empty() && streaming {
                             ui.horizontal(|ui| {
-                                let pulse = 0.22 + 0.78 * (elapsed * 5.0).sin().abs();
-                                let (cr, _) =
-                                    ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new("正在组织回复")
+                                        .size(type_scale::BODY)
+                                        .color(tp.text_muted),
+                                );
+                                let pulse = 0.28 + 0.72 * (elapsed * 4.6).sin().abs();
+                                let (cr, _) = ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
                                 ui.painter().rect_filled(
                                     cr,
                                     CornerRadius::same(1),
                                     palette::with_alpha(tp.accent_primary, (255.0 * pulse) as u8),
                                 );
-                                ui.label(mono_meta(
-                                    "生成中...",
-                                    type_scale::MICRO,
-                                    palette::with_alpha(tp.text_muted, (210.0 * pulse) as u8),
-                                ));
                             });
+                        } else if !text.is_empty() {
+                            render_markdown_body(ui, &format!("md_{idx}"), &text, elapsed);
+                            if streaming {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let pulse = 0.22 + 0.78 * (elapsed * 5.0).sin().abs();
+                                    let (cr, _) =
+                                        ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        cr,
+                                        CornerRadius::same(1),
+                                        palette::with_alpha(tp.accent_primary, (255.0 * pulse) as u8),
+                                    );
+                                    ui.label(mono_meta(
+                                        "生成中...",
+                                        type_scale::MICRO,
+                                        palette::with_alpha(tp.text_muted, (210.0 * pulse) as u8),
+                                    ));
+                                });
+                            }
                         }
-                    }
-                })
-                .response;
+                    })
+                    .response;
+                // 消息间 0.65px 淡墨乌丝细线
+                ui.painter().line_segment(
+                    [
+                        pos2(inner_r.rect.left(), inner_r.rect.bottom() + 4.0),
+                        pos2(inner_r.rect.right(), inner_r.rect.bottom() + 4.0),
+                    ],
+                    Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 150)),
+                );
+                inner_r
+            } else {
+                // 深色五界：走 `soul_gfx::paint_sdf_surface_into_slot` + 主题化头像轮廓（01 尖顶六边形、02 冰蓝星环圆）
+                let a_slot = ui.painter().add(Shape::Noop);
+                let inner_r = Frame::NONE
+                    .inner_margin(Margin::symmetric(15, 11))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            paint_themed_assistant_avatar(
+                                ui, &tp, cur_theme, role_col, streaming, elapsed,
+                            );
+                            ui.label(bold_text(
+                                "AgentSoul",
+                                type_scale::CAPTION,
+                                tp.accent_highlight,
+                            ));
+                            if streaming {
+                                semantic_badge(ui, &tp, "流式生成中", tp.semantic_ok);
+                            }
+                            if let Some(t) = time.as_deref() {
+                                ui.label(mono_meta(t, type_scale::MICRO, tp.text_muted));
+                            }
+                        });
+
+                        if !reasoning.is_empty() {
+                            ui.add_space(6.0);
+                            render_reasoning_collapsible(
+                                ui,
+                                &format!("reason_{idx}"),
+                                &reasoning,
+                                &mut reasoning_open,
+                                streaming,
+                                elapsed,
+                            );
+                        }
+
+                        ui.add_space(6.0);
+                        if text.is_empty() && streaming {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new("正在组织回复")
+                                        .size(type_scale::BODY)
+                                        .color(tp.text_muted),
+                                );
+                                let pulse = 0.28 + 0.72 * (elapsed * 4.6).sin().abs();
+                                let (cr, _) = ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    cr,
+                                    CornerRadius::same(1),
+                                    palette::with_alpha(tp.accent_primary, (255.0 * pulse) as u8),
+                                );
+                            });
+                        } else if !text.is_empty() {
+                            render_markdown_body(ui, &format!("md_{idx}"), &text, elapsed);
+                            if streaming {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let pulse = 0.22 + 0.78 * (elapsed * 5.0).sin().abs();
+                                    let (cr, _) =
+                                        ui.allocate_exact_size(vec2(3.0, 15.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        cr,
+                                        CornerRadius::same(1),
+                                        palette::with_alpha(tp.accent_primary, (255.0 * pulse) as u8),
+                                    );
+                                    ui.label(mono_meta(
+                                        "生成中...",
+                                        type_scale::MICRO,
+                                        palette::with_alpha(tp.text_muted, (210.0 * pulse) as u8),
+                                    ));
+                                });
+                            }
+                        }
+                    })
+                    .response;
+
+                let base_fill = palette::mix_color(
+                    tp.surface_1,
+                    role_col,
+                    if streaming { 0.06 } else { 0.025 },
+                    if cur_theme == ThemeId::ObsidianPrism { 214 } else { 184 },
+                );
+                let mut ast = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    None,
+                    Some(base_fill),
+                    if streaming { Some(tp.semantic_ok) } else { None },
+                    None,
+                    streaming,
+                    None,
+                );
+                if tp.glass_refraction > 0.02 {
+                    ast.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                }
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), a_slot, inner_r.rect, &ast);
+                if cur_theme == ThemeId::ObsidianPrism {
+                    paint_obsidian_micro_brackets(
+                        ui.painter(),
+                        inner_r.rect,
+                        palette::with_alpha(role_col, 130),
+                        7.0,
+                    );
+                }
+                inner_r
+            };
 
             if let Some(ChatEntry::Assistant {
                 reasoning_open: slot_open,
@@ -4524,11 +4909,14 @@ fn render_single_message(
             weight,
             topic_shifted,
         } => {
-            Frame::NONE
-                .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.10, 224))
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 130)))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(11, 7))
+            let h_slot = ui.painter().add(Shape::Noop);
+            let h_inner = Frame::NONE
+                .inner_margin(Margin {
+                    left: 14,
+                    right: 11,
+                    top: 7,
+                    bottom: 7,
+                })
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         semantic_badge(ui, &tp, "HMM 图脉冲线索", tp.accent_primary);
@@ -4550,6 +4938,16 @@ fn render_single_message(
                         );
                     }
                 });
+            let hst = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(palette::mix_color(tp.surface_2, tp.accent_primary, 0.08, 218)),
+                Some(tp.accent_primary),
+                Some(tp.accent_primary),
+                false,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), h_slot, h_inner.response.rect, &hst);
         }
 
         ChatEntry::SystemNotice {
@@ -4563,11 +4961,14 @@ fn render_single_message(
                 NoticeKind::Error => tp.semantic_err,
                 NoticeKind::Info => tp.accent_secondary,
             };
-            Frame::NONE
-                .fill(palette::mix_color(tp.surface_1, col, 0.08, 224))
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 130)))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(11, 7))
+            let n_slot = ui.painter().add(Shape::Noop);
+            let n_inner = Frame::NONE
+                .inner_margin(Margin {
+                    left: 14,
+                    right: 11,
+                    top: 7,
+                    bottom: 7,
+                })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -4582,6 +4983,16 @@ fn render_single_message(
                         );
                     });
                 });
+            let nst = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(palette::mix_color(tp.surface_1, col, 0.07, 222)),
+                Some(col),
+                Some(col),
+                false,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), n_slot, n_inner.response.rect, &nst);
         }
 
         ChatEntry::ToolCall { .. } => {}
@@ -4611,12 +5022,8 @@ fn render_model_picker_modal(
         .fixed_pos(pos)
         .show(ctx, |ui| {
             ui.set_width(w);
-            Frame::NONE
-                .fill(tp.bg_glass_strong)
-                .stroke(Stroke::new(1.1_f32, palette::with_alpha(tp.accent_secondary, 185)))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
+            let m_slot = ui.painter().add(Shape::Noop);
+            let m_inner = Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(bold_text("选择会话模型与思考强度", type_scale::SUBTITLE, tp.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4721,6 +5128,16 @@ fn render_model_picker_modal(
                             }
                         });
                 });
+            let mst = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_glass_strong),
+                Some(tp.accent_secondary),
+                None,
+                true,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), m_slot, m_inner.response.rect, &mst);
         });
     let _ = elapsed;
 }
@@ -4741,12 +5158,8 @@ fn render_prompt_preview_modal(ctx: &egui::Context, state: &mut ChatPanelState, 
         .fixed_pos(pos)
         .show(ctx, |ui| {
             ui.set_width(w);
-            Frame::NONE
-                .fill(tp.bg_glass_strong)
-                .stroke(Stroke::new(1.1_f32, palette::with_alpha(tp.border_glass, 210)))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
+            let p_slot = ui.painter().add(Shape::Noop);
+            let p_inner = Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(bold_text("系统提示词预览", type_scale::SUBTITLE, tp.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4790,6 +5203,16 @@ fn render_prompt_preview_modal(ctx: &egui::Context, state: &mut ChatPanelState, 
                             }
                         });
                 });
+            let pst = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_glass_strong),
+                Some(tp.accent_primary),
+                None,
+                true,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), p_slot, p_inner.response.rect, &pst);
         });
 }
 

@@ -6,11 +6,12 @@
 //! - 当存在后端 `steps_update` 步骤清单时，点击胶囊可向上平滑展开实时打勾步骤清单（纯矢量勾选/脉冲圆点绘制，零豆腐块）。
 
 use crate::models::PlanStepItem;
-use crate::theme::{active_palette, palette, type_scale};
+use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{bold_text, paint_chevron_rotated, semantic_badge};
 use egui::{
-    pos2, vec2, Align, Align2, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin, Rect,
-    Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Align2, CursorIcon, FontId, Frame, Id, Layout, Margin, Rect, Sense, Shape,
+    Stroke, Ui,
 };
 
 const FOCUS_SWAP_DURATION: f32 = 0.18;
@@ -115,6 +116,7 @@ pub fn render_focus_capsule(
     }
 
     let tp = active_palette();
+    let cur_theme = active_theme();
     let accent = if streaming {
         tp.accent_primary
     } else if state.steps.iter().any(|s| s.status == "error" || s.status == "failed") {
@@ -140,12 +142,8 @@ pub fn render_focus_capsule(
     if drawer_t > 0.03 && total_steps > 0 {
         ui.scope(|ui| {
             ui.multiply_opacity(drawer_t);
-            Frame::NONE
-                .fill(palette::mix_color(tp.surface_1, accent, 0.05, 238))
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 115)))
-                .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 12 }))
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
+            let drawer_slot = ui.painter().add(Shape::Noop);
+            let drawer_inner = Frame::NONE.inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(bold_text(
                             "Live Steps 执行清单",
@@ -257,6 +255,25 @@ pub fn render_focus_capsule(
                             }
                         });
                 });
+            let mut dst = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(palette::mix_color(tp.surface_1, accent, 0.05, 232)),
+                Some(accent),
+                Some(accent),
+                true,
+                None,
+            );
+            dst.left_bar_width = 2.5;
+            if tp.glass_refraction > 0.02 {
+                dst.blur_layer = BlurSourceLayer::L1StageBackdrop;
+            }
+            soul_gfx::paint_sdf_surface_into_slot(
+                ui.painter(),
+                drawer_slot,
+                drawer_inner.response.rect,
+                &dst,
+            );
         });
         ui.add_space(5.0);
     }
@@ -274,20 +291,38 @@ pub fn render_focus_capsule(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 15 });
         let fill = palette::mix_color(
             tp.surface_2,
             accent,
-            if tp.is_light { 0.08 } else { 0.12 },
-            232,
+            if tp.is_light { 0.06 } else { 0.14 },
+            if tp.is_light { 236 } else { 218 },
         );
-        p.rect_filled(rect, cr, fill);
-        p.rect_stroke(
-            rect,
-            cr,
-            Stroke::new(1.0_f32, palette::with_alpha(accent, 145)),
-            StrokeKind::Inside,
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.is_light { 4.0 } else { 15.0 }),
+            Some(fill),
+            Some(accent),
+            None,
+            streaming,
+            ui.ctx().input(|i| i.pointer.hover_pos()),
         );
+        if cur_theme == ThemeId::ObsidianPrism {
+            st.shape = ClipShape::Chamfer45 {
+                corners: [9.0, 9.0, 9.0, 9.0],
+            };
+            st.border_color = palette::with_alpha(accent, 185);
+            st.border_width = 1.0;
+        } else if cur_theme == ThemeId::AstrolabeLattice {
+            st.shape = ClipShape::Chamfer45 {
+                corners: [6.0, 6.0, 6.0, 6.0],
+            };
+        } else {
+            st.border_color = palette::with_alpha(accent, 155);
+        }
+        if tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface(p, rect, &st);
 
         // 微缩呼吸光环
         let orb_c = pos2(rect.left() + 16.0, rect.center().y);

@@ -257,7 +257,7 @@ v4 的自主循环要能解析「当前主导是谁」。它读的是 <SoulWorks
 | **MCP 工具** | **42 个** —— 34 个 `soul_*` + 8 个 `qq_*` |
 | **ECHO 检索** | **6 个工具** —— 词面 / 长文本语义 / 句子窗口语义 / 图记忆推理 / 指针回取 / 状态 |
 | **控制通道** | **1 条** —— v4 主动推指令与跨平台联邦投递给宿主 |
-| **原生界面** | **7 栏 GPU 主程序** —— 星系·灵境（双主题） / 对话 / 体征 / ECHO（含 3D 星图） / 事件 / 插件·双核 / 设置（含灵魂方舟） |
+| **原生界面** | **7 栏 GPU 主程序** —— 星系·灵境（七曜旗舰主题 + `.microrig` v2 活体） / 三栏对话（右翼落地活体） / 团队 / 认知 / ECHO（含 3D 星图） / 事件 / 设置（含灵魂方舟） |
 | **器官** | autonomy · compaction · context · huanqi · ledger · soul-ark · waker |
 | **依赖** | **零第三方 npm 依赖**（后端纯 Node 内置 + 原生 Rust GPU 桌面端） |
 
@@ -439,6 +439,14 @@ data/
 # 发布
 
 ## 更新记录
+
+### 2.4.0 七曜全站换骨、三栏活体舞台与 `.microrig` v2 引擎（2026-12-07）
+- **一母多相「七曜旗舰」全站换骨、黄金三栏活体对话台、L2 景深内核诊断与 `.microrig` v2 活体引擎正式发布（`v2.4.0`，详见 [`release-notes-2.4.0.md`](release-notes-2.4.0.md)）**：
+  - **七曜旗舰全站换骨（`native/agent-soul-desktop/src/soul_gfx/`）**：新增 OpenGL 3.3 SDF 硬件渲染与 Vibrancy 毛玻璃子系统（含 CPU 优雅回退），将全部 7 套旗舰主题（**04 深海鲸歌** / **01 玄曜棱镜** / **02 星穹液璃** / **03 天青宋韵** / **08 白昼温室** / **09 星象仪轨** / **10 暖暮书斋**）的几何切角、2K 无字环境底图与对比度门禁（WCAG 2.1 全通过）彻底贯彻至顶栏、底栏、控件与全站 7 大工作台。
+  - **黄金三栏对话工作台 × L2 景深内核诊断弹窗**：开箱即见黄金三栏与右翼 30% 无框落地活体舞台（实时呼吸/眨眼/追视/口型，聚焦与静息自适应节流降帧）；点击顶栏 `Core :7310` 或灵境核芯即可触发全屏 OpenGL L2 景深模糊与 45° 双光轨内核遥测诊断弹窗。
+  - **全新 `.microrig` v2 活体引擎与四轨统一舞台（`native/agent-soul-desktop/src/stage/`）**：实装 `MicroMotionActor`（ROI 局部表情差分 + 独立零重影二阶物理弹簧 + 安全椭圆虹膜追视）、`AlphaVideoActor`（BT.709 TV-Range 消灰盒与 250ms 零闪黑交叉淡入）、`SoulRigStageActor`（根除 `1.0 - pm.a` 人工边缘白边光晕）与 Clean-Room C-ABI 外部扩展槽，覆盖灵境主舞台 / 对话右翼 / 透明悬浮桌宠三端统一驱动；开源默认内置公版大肥鱼 `abyssal-biolume.microrig` 与 9 态立绘，保留 `skin-assets-manifest.json` 外部皮肤协议供本地按需扩展。
+  - **公私硬隔离与发版打包升级**：开源仓彻底清零非公版资产残留；升级 `tools/make-dist.mjs` 递归打包 `assets/v22/themes/` 全部 7 套 2K 底图与公版 `.microrig` 活体包。
+  - **实测与门禁基线**：Rust 桌面端 `cargo test --release --offline`（`-D warnings`）**251 passed, 0 failed, 0 warnings**、`studio-rig` **73/73 PASS**、`AgentSoulNative.exe v2.4.0`（`17.08 MiB`）`--self-check` **11/11 PASS**、`findUserPathsInBinary` **0 hits**、`ui-module-imports` **8/8 PASS**、`v22-native-team-and-cognitive` **6/6 PASS**、`release-version-consistency` **PASS**、`.githooks/privacy-guard.mjs --check-repo` **0 violations**。
 
 ### 2.2.1 智能体团队原生护栏、对话 UI 零遮挡与深度性能降载（2026-12-07）
 - **实机体验反馈热修与双端性能根治（`v2.2.1`，详见 [`release-notes-2.2.1.md`](release-notes-2.2.1.md)）**：

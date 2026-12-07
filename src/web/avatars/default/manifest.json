@@ -1,8 +1,12 @@
 {
   "id": "default",
-  "name": "AgentSoul 灵境 · 9态全动 Live2D",
-  "subtitle": "冰蓝渐变紫发 · 待机/眨眼/轻语/警觉/挥手/思考/专注/蝶讯/小憩九态像素级全动驱动",
+  "name": "大肥鱼 · 深海鲸歌（9态全动 Live2D）",
+  "subtitle": "DeepSeek 钴蓝鲸尾 · 蕾丝小鲸围裙 · 待机/眨眼/轻语/警觉/挥手/思考/专注/浪花/小憩九态像素级全动驱动",
   "preview": "base.png",
+  "theme": "deepseek-whale",
+  "author": "DeepSeek Whale Theme",
+  "version": "2.4.0",
+  "backdrop": "bg-whale-abyss.jpg",
   "layers": {
     "base": "base.png",
     "eyesClosed": "eyesClosed.png",
@@ -13,6 +17,13 @@
     "focus": "focus.png",
     "butterfly": "butterfly.png",
     "sleepy": "sleepy.png"
+  },
+  "states": {
+    "base": "base.png",
+    "eyesClosed": "eyesClosed.png",
+    "mouthOpen": "mouthOpen.png",
+    "think": "think.png",
+    "happy": "happy.png"
   },
   "rig": {
     "headPivotY": 0.31,
@@ -30,11 +41,11 @@
     "hairWaveAmp": 0.012
   },
   "palette": {
-    "accent": "#76A9FA",
-    "secondary": "#A78BFA",
+    "accent": "#38BDF8",
+    "secondary": "#0EA5E9",
     "healthy": "#3DD9B3",
     "warn": "#F5B841",
-    "aura": "#93C5FD"
+    "aura": "#7DD3FC"
   },
-  "createdAt": "2026-12-02T10:35:00Z"
+  "createdAt": "2026-12-07T00:00:00Z"
 }

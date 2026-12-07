@@ -204,20 +204,31 @@ if (fs.existsSync(PLUGIN_SRC)) {
   if (bad.length) die('plugins/ 里有运行时数据 / 凭据 / 开发残留，拒绝打包：' + bad.slice(0, 10).join(', '));
 }
 
-// v2.2 公开主题与大肥鱼（DeepSeek Whale）视觉资产包随桌面主程序进入根目录 assets/v22/（只收 git 跟踪文件）
+// v2.2–v2.4 公开七曜主题 2K 底图与大肥鱼（DeepSeek Whale）.microrig 活体视觉资产包随桌面主程序进入根目录 assets/v22/（递归只收 git 跟踪文件）
 const V22_ASSETS_SRC = path.join(DEV, 'native', 'agent-soul-desktop', 'assets', 'v22');
 if (fs.existsSync(V22_ASSETS_SRC)) {
   const dstAssets = path.join(STAGE, 'assets', 'v22');
   fs.mkdirSync(dstAssets, { recursive: true });
-  let assetN = 0;
-  for (const e of fs.readdirSync(V22_ASSETS_SRC, { withFileTypes: true })) {
-    if (!e.isFile()) continue;
-    const rel = 'native/agent-soul-desktop/assets/v22/' + e.name;
-    if (!TRACKED(rel)) continue;
-    fs.copyFileSync(path.join(V22_ASSETS_SRC, e.name), path.join(dstAssets, e.name));
-    assetN += 1;
-  }
-  log('  assets/v22/ ' + assetN + ' 个文件（公开大肥鱼主题与 4 套 2K 质感资产包）');
+  const copyAssetTree = (from, to, rel = '') => {
+    let n = 0;
+    for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + e.name : e.name;
+      const abs = path.join(from, e.name);
+      if (fs.lstatSync(abs).isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (e.name.startsWith('_')) continue;
+        n += copyAssetTree(abs, path.join(to, e.name), r);
+      } else if (e.isFile()) {
+        if (!TRACKED('native/agent-soul-desktop/assets/v22/' + r)) continue;
+        fs.mkdirSync(to, { recursive: true });
+        fs.copyFileSync(abs, path.join(to, e.name));
+        n += 1;
+      }
+    }
+    return n;
+  };
+  const assetN = copyAssetTree(V22_ASSETS_SRC, dstAssets);
+  log('  assets/v22/ ' + assetN + ' 个文件（公开七曜主题 2K 底图、大肥鱼 .microrig 活体与通用质感资产包）');
   const badAssets = findForbiddenPayloadEntries(dstAssets);
   if (badAssets.length) die('assets/v22/ 包含禁用条目，拒绝打包：' + badAssets.slice(0, 10).join(', '));
 }
@@ -345,6 +356,15 @@ const inZip = [
   'assets/v22/bg-astral-study-v22.webp',
   'assets/v22/hero-welcome-whale-night-v22.webp',
   'assets/v22/atlas-badges-whale-v22.png',
+  'assets/v22/themes/abyssal-biolume/abyssal-biolume.microrig',
+  'assets/v22/themes/abyssal-biolume/backdrop-2k.webp',
+  'assets/v22/themes/abyssal-biolume/stage-mascot.png',
+  'assets/v22/themes/obsidian-prism/backdrop-2k.webp',
+  'assets/v22/themes/spatial-astral-study/backdrop-2k.webp',
+  'assets/v22/themes/neo-celadon-editorial/backdrop-2k.webp',
+  'assets/v22/themes/sunlit-conservatory/backdrop-2k.webp',
+  'assets/v22/themes/astrolabe-lattice/backdrop-2k.webp',
+  'assets/v22/themes/golden-dusk-study/backdrop-2k.webp',
 ];
 for (const f of inZip) if (!verifiedZipEntries.includes(f)) die('便携包缺关键文件: ' + f);
 log('  ✓ 默认主程序已入包：AgentSoulNative.exe（保留 AgentSoul.exe 作为 WebView2 兼容回退）');

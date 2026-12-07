@@ -3,10 +3,13 @@
 use crate::onyx::{
     alpha, apply_onyx_style, mix, mono, opacity, paint_onyx_icon, sans, OnyxIcon, OnyxTokens,
 };
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, palette, wcag_relative_luminance};
+use crate::ui_kit::{paint_themed_control_surface, ControlRole};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Galley, Id, Key, Margin,
-    Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui,
+    Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind, Ui,
 };
 use std::hash::Hash;
 use std::sync::Arc;
@@ -81,21 +84,66 @@ pub fn status_dot(painter: &Painter, center: Pos2, color: Color32) {
     painter.circle_filled(center, 3.0, color);
 }
 
-/// 卡片容器（`.pt-card`）：1px 描边、12px 圆角、卡片底色。
-pub fn card_frame(t: &OnyxTokens) -> Frame {
+/// 卡片容器（`.pt-card`）：直接同步当前七曜 `ThemePalette` 纸面/深空底色、描边与圆角。
+pub fn card_frame(_t: &OnyxTokens) -> Frame {
+    let tp = active_palette();
+    let r = if tp.use_chamfer {
+        3u8
+    } else if tp.is_light {
+        6u8
+    } else {
+        (tp.card_radius.clamp(6.0, 14.0)).round() as u8
+    };
     Frame::NONE
-        .fill(t.card)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(12))
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 244 } else { 222 },
+        ))
+        .stroke(Stroke::new(tp.border_width.max(0.75), tp.hairline))
+        .corner_radius(CornerRadius::same(r))
 }
 
-/// 浮层阴影。
+/// 七曜 `soul_gfx` SDF 卡片容器（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
+pub fn pt_sdf_card(
+    ui: &mut Ui,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let tp = active_palette();
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
+        add_contents(ui);
+    });
+    let fill = palette::with_alpha(
+        tp.surface_1,
+        if tp.is_light { 246 } else { 216 },
+    );
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        None,
+        Some(fill),
+        accent,
+        None,
+        false,
+        None,
+    );
+    st.shadow_blur = if tp.is_light { 5.0 } else { 9.0 };
+    st.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
+}
+
+/// 浮层阴影（浅色纸面下自动柔化阴影浓度，避免发黑发脏）。
 pub fn popup_shadow() -> Shadow {
+    let tp = active_palette();
     Shadow {
         offset: [0, 8],
-        blur: 24,
+        blur: if tp.is_light { 18 } else { 24 },
         spread: 0,
-        color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+        color: if tp.is_light {
+            Color32::from_rgba_unmultiplied(24, 34, 30, 42)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 120)
+        },
     }
 }
 
@@ -242,8 +290,9 @@ pub fn tool_button(
     resp.on_hover_text(tooltip)
 }
 
-/// 设计稿 `.pt-btn-sec`：30px 高的次级按钮。
-pub fn secondary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool) -> Response {
+/// 设计稿 `.pt-btn-sec`：30px 高的主题变形次级按钮。
+pub fn secondary_button(ui: &mut Ui, _t: &OnyxTokens, label: &str, enabled: bool) -> Response {
+    let tp = active_palette();
     let font = sans(12.0);
     let w = text_width(ui.painter(), label, font.clone()) + 22.0;
     let sense = if enabled {
@@ -252,40 +301,34 @@ pub fn secondary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool)
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 30.0), sense);
-    let hov = if enabled {
-        ui.ctx()
-            .animate_bool_with_time(resp.id.with("pt_sec_hov"), resp.hovered(), 0.12)
-    } else {
-        0.0
-    };
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let op = if enabled { 1.0 } else { 0.55 };
     let p = ui.painter();
-    p.rect_filled(
+    paint_themed_control_surface(
+        p,
         rect,
-        CornerRadius::same(8),
-        opacity(mix(t.secondary_hover(), t.secondary, hov), op),
-    );
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, opacity(t.border, op)),
-        StrokeKind::Inside,
+        &tp,
+        ControlRole::Standard,
+        tp.accent_secondary,
+        false,
+        enabled && resp.hovered(),
+        None,
     );
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         font,
-        opacity(t.foreground, op),
+        opacity(tp.text_primary, op),
     );
     resp
 }
 
-/// 主色按钮（保存）。
-pub fn primary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool) -> Response {
+/// 主色按钮（保存，自动依据当前七曜主题变形并保证前景 WCAG >= 4.5:1 对比度）。
+pub fn primary_button(ui: &mut Ui, _t: &OnyxTokens, label: &str, enabled: bool) -> Response {
+    let tp = active_palette();
     let font = sans(12.0);
     let w = text_width(ui.painter(), label, font.clone()) + 24.0;
     let sense = if enabled {
@@ -294,28 +337,42 @@ pub fn primary_button(ui: &mut Ui, t: &OnyxTokens, label: &str, enabled: bool) -
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 30.0), sense);
-    let hov = if enabled {
-        ui.ctx()
-            .animate_bool_with_time(resp.id.with("pt_pri_hov"), resp.hovered(), 0.12)
-    } else {
-        0.0
-    };
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let op = if enabled { 1.0 } else { 0.5 };
     let p = ui.painter();
-    p.rect_filled(
-        rect,
-        CornerRadius::same(8),
-        opacity(mix(mix(t.primary, t.foreground, 0.88), t.primary, hov), op),
+    let fill = if enabled && resp.hovered() {
+        palette::shift_rgb(tp.accent_primary, 10, 10, 10, 255)
+    } else {
+        tp.accent_primary
+    };
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 5.0 } else { 8.0 }),
+        Some(opacity(fill, op)),
+        Some(tp.accent_primary),
+        None,
+        enabled && resp.hovered(),
+        None,
     );
+    st.border_width = 0.0;
+    st.shadow_blur = 0.0;
+    st.shadow_color = Color32::TRANSPARENT;
+    st.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface(p, rect, &st);
+
+    let fg = if wcag_relative_luminance(fill) > 0.34 {
+        Color32::from_rgb(0x0B, 0x10, 0x12)
+    } else {
+        Color32::from_rgb(0xF8, 0xFA, 0xFC)
+    };
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
         font,
-        opacity(Color32::WHITE, op),
+        opacity(fg, op),
     );
     resp
 }
@@ -334,7 +391,7 @@ pub enum TagStyle {
     Danger,
 }
 
-/// 绘制微标签并返回占用矩形（左上角对齐 `at`）。
+/// 绘制微标签并返回占用矩形（左上角对齐 `at`；严格遵守 >= 11.0px 字号门禁）。
 pub fn paint_tag(
     painter: &Painter,
     t: &OnyxTokens,
@@ -343,28 +400,33 @@ pub fn paint_tag(
     style: TagStyle,
     height: f32,
 ) -> Rect {
-    let font = sans(if style == TagStyle::Danger {
-        10.0
-    } else {
-        11.0
-    });
+    let tp = active_palette();
+    let font = sans(11.0);
     let tw = text_width(painter, text, font.clone());
     let pad = if style == TagStyle::Promo { 6.0 } else { 5.0 };
     let rect = Rect::from_min_size(at, vec2((tw + pad * 2.0).ceil(), height));
-    let cr = CornerRadius::same(4);
+    let cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 4 });
     let (fill, stroke, fg) = match style {
-        TagStyle::Outline => (Color32::TRANSPARENT, Some(t.border), t.muted_foreground),
+        TagStyle::Outline => (Color32::TRANSPARENT, Some(tp.hairline), tp.text_muted),
         TagStyle::Primary => (
-            alpha(t.primary, 0.16),
+            alpha(tp.accent_primary, if tp.is_light { 0.12 } else { 0.16 }),
             None,
-            mix(t.primary, t.foreground, 0.8),
+            if tp.is_light {
+                tp.accent_primary
+            } else {
+                mix(tp.accent_primary, tp.text_primary, 0.78)
+            },
         ),
         TagStyle::Promo => (
-            alpha(t.warning, 0.14),
-            Some(alpha(t.warning, 0.34)),
-            t.warning,
+            alpha(tp.semantic_warn, if tp.is_light { 0.12 } else { 0.16 }),
+            Some(alpha(tp.semantic_warn, 0.38)),
+            tp.semantic_warn,
         ),
-        TagStyle::Danger => (alpha(t.error, 0.16), None, t.error_text()),
+        TagStyle::Danger => (
+            alpha(tp.semantic_err, if tp.is_light { 0.12 } else { 0.16 }),
+            None,
+            if tp.is_light { tp.semantic_err } else { t.error_text() },
+        ),
     };
     painter.rect_filled(rect, cr, fill);
     if let Some(s) = stroke {
@@ -374,15 +436,16 @@ pub fn paint_tag(
     rect
 }
 
-/// 胶囊小切换组（热力图右上角 `Token | 请求 | 费用`）。返回被点击的下标。
+/// 胶囊小切换组（热力图右上角 `Token | 请求 | 费用`，自适应七曜轮廓与浅色对比度）。
 pub fn pill_tabs(
     ui: &mut Ui,
     id_salt: &str,
-    t: &OnyxTokens,
+    _t: &OnyxTokens,
     labels: &[&str],
     selected: usize,
     disabled: &[bool],
 ) -> Option<usize> {
+    let tp = active_palette();
     let font = sans(12.0);
     let widths: Vec<f32> = labels
         .iter()
@@ -391,11 +454,17 @@ pub fn pill_tabs(
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total.ceil(), 30.0), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, CornerRadius::same(15), alpha(t.secondary, 0.20));
+    let outer_r = if tp.use_chamfer { 3u8 } else if tp.is_light { 5u8 } else { 15u8 };
+    let inner_r = if tp.use_chamfer { 2u8 } else if tp.is_light { 4u8 } else { 12u8 };
+    p.rect_filled(
+        rect,
+        CornerRadius::same(outer_r),
+        palette::with_alpha(tp.surface_2, if tp.is_light { 196 } else { 160 }),
+    );
     p.rect_stroke(
         rect,
-        CornerRadius::same(15),
-        Stroke::new(1.0_f32, t.border),
+        CornerRadius::same(outer_r),
+        Stroke::new(tp.border_width.max(0.75), tp.hairline),
         StrokeKind::Inside,
     );
     let mut x = rect.left() + 2.0;
@@ -411,17 +480,29 @@ pub fn pill_tabs(
         );
         let active = i == selected;
         if active {
-            p.rect_filled(r, CornerRadius::same(12), t.secondary);
+            p.rect_filled(
+                r,
+                CornerRadius::same(inner_r),
+                if tp.is_light { tp.surface_1 } else { tp.surface_3 },
+            );
+            if tp.is_light {
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(inner_r),
+                    Stroke::new(0.75_f32, palette::with_alpha(tp.accent_primary, 150)),
+                    StrokeKind::Inside,
+                );
+            }
         } else if resp.hovered() && !off {
-            p.rect_filled(r, CornerRadius::same(12), alpha(t.foreground, 0.05));
+            p.rect_filled(r, CornerRadius::same(inner_r), alpha(tp.text_primary, 0.06));
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let col = if off {
-            opacity(t.muted_foreground, 0.5)
+            opacity(tp.text_muted, 0.5)
         } else if active {
-            t.foreground
+            if tp.is_light { tp.accent_primary } else { tp.text_primary }
         } else {
-            t.secondary_foreground
+            tp.text_secondary
         };
         p.text(r.center(), Align2::CENTER_CENTER, *label, font.clone(), col);
         if resp.clicked() && !off {
@@ -439,6 +520,7 @@ pub fn segmented(
     labels: &[&str],
     selected: usize,
 ) -> Option<usize> {
+    let tp = active_palette();
     let font = sans(12.0);
     let widths: Vec<f32> = labels
         .iter()
@@ -447,11 +529,13 @@ pub fn segmented(
     let total = widths.iter().sum::<f32>() + 2.0 * (labels.len().saturating_sub(1)) as f32 + 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total.ceil(), 30.0), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, CornerRadius::same(8), t.segmented_track());
+    let outer_r = if tp.use_chamfer { 3u8 } else if tp.is_light { 5u8 } else { 8u8 };
+    let inner_r = if tp.use_chamfer { 2u8 } else if tp.is_light { 4u8 } else { 6u8 };
+    p.rect_filled(rect, CornerRadius::same(outer_r), t.segmented_track());
     p.rect_stroke(
         rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, t.border),
+        CornerRadius::same(outer_r),
+        Stroke::new(tp.border_width.max(0.75), tp.hairline),
         StrokeKind::Inside,
     );
     let mut x = rect.left() + 2.0;
@@ -465,20 +549,30 @@ pub fn segmented(
         let resp = ui.interact(r, Id::new(("pt_segmented", id_salt, i)), Sense::click());
         let active = i == selected;
         if active {
-            p.rect_filled(
-                r.translate(vec2(0.0, 1.0)),
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+            if !tp.is_light {
+                p.rect_filled(
+                    r.translate(vec2(0.0, 1.0)),
+                    CornerRadius::same(inner_r),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+                );
+            }
+            p.rect_filled(r, CornerRadius::same(inner_r), tp.surface_1);
+            p.rect_stroke(
+                r,
+                CornerRadius::same(inner_r),
+                Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 130)),
+                StrokeKind::Inside,
             );
-            p.rect_filled(r, CornerRadius::same(6), t.card);
         }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let col = if active || resp.hovered() {
-            t.foreground
+        let col = if active {
+            if tp.is_light { tp.accent_primary } else { tp.text_primary }
+        } else if resp.hovered() {
+            tp.text_primary
         } else {
-            t.muted_foreground
+            tp.text_muted
         };
         p.text(r.center(), Align2::CENTER_CENTER, *label, font.clone(), col);
         if resp.clicked() && !active {

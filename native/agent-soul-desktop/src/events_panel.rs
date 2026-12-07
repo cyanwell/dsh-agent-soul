@@ -4,16 +4,19 @@ use crate::models::{
     QqConnectResponse, QqProbeResponse, QuestionItem, QuestionsResponse, WakerDecideRequest,
     WakerItem, WakerResponse,
 };
-use crate::theme::{active_palette, palette};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, ThemeId};
 use crate::ui_kit::{
     action_pill_button, nav_pill_button, paint_fading_hairline, paint_glass_panel,
-    paint_glass_panel_into_slot, paint_icon, paint_pill_tray, paint_pill_tray_into_slot,
-    paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
+    paint_glass_panel_into_slot, paint_icon, paint_obsidian_micro_brackets, paint_pill_tray,
+    paint_pill_tray_into_slot, paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin,
-    Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    RichText, ScrollArea, Sense, Shape, Stroke, Ui,
 };
+#[cfg(test)]
+use egui::Rect;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -839,13 +842,36 @@ fn render_subtab_bar(
                 }
             });
         });
-    paint_pill_tray_into_slot(
-        ui.painter(),
-        bg_slot,
-        inner.response.rect,
-        13.0,
-        state.sub_tab.accent(),
+    let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
     );
+    if is_editorial {
+        let r = inner.response.rect;
+        ui.painter().set(
+            bg_slot,
+            Shape::line_segment(
+                [r.left_bottom(), r.right_bottom()],
+                Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 200)),
+            ),
+        );
+    } else {
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+            Some(tp.bg_glass_strong),
+            Some(state.sub_tab.accent()),
+            None,
+            true,
+            None,
+        );
+        if tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, inner.response.rect, &st);
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -3192,13 +3218,14 @@ fn glass_section_box(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mu
     });
 }
 
-/// 带左侧 3px 语义极光色条与舒展呼吸留白的暗玻璃子项卡片（Waker / Ask / 入站 / 出站统一复用）
+/// 带左侧 3px 抗锯齿语义色柱的七曜 SDF 子项卡片（Waker / Ask / 入站 / 出站统一复用）
 fn accent_item_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
+    let cur_theme = active_theme();
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin {
-            left: 16,
+            left: 17,
             right: 13,
             top: 11,
             bottom: 11,
@@ -3208,52 +3235,65 @@ fn accent_item_card(ui: &mut Ui, accent: Color32, add_contents: impl FnOnce(&mut
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let fill = palette::mix_color(tp.bg_card, accent, 0.055, 222);
-    let border = palette::mix_color(tp.border_glass, accent, 0.34, 132);
-    let bar = Rect::from_min_size(
-        pos2(rect.left() + 3.0, rect.top() + 8.0),
-        vec2(3.0, (rect.height() - 16.0).max(8.0)),
+    let fill = palette::mix_color(
+        tp.bg_glass_strong,
+        accent,
+        if tp.is_light { 0.025 } else { 0.055 },
+        if tp.is_light { 244 } else { 216 },
     );
-    ui.painter().set(
-        slot,
-        Shape::Vec(vec![
-            Shape::rect_filled(rect, CornerRadius::same(11), fill),
-            Shape::rect_stroke(
-                rect,
-                CornerRadius::same(11),
-                Stroke::new(1.0_f32, border),
-                StrokeKind::Inside,
-            ),
-            Shape::rect_filled(
-                bar.expand2(vec2(1.5, 1.2)),
-                CornerRadius::same(3),
-                palette::with_alpha(accent, 42),
-            ),
-            Shape::rect_filled(bar, CornerRadius::same(2), palette::with_alpha(accent, 215)),
-        ]),
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        None,
+        Some(fill),
+        Some(accent),
+        Some(accent),
+        false,
+        ui.ctx().input(|i| i.pointer.hover_pos()),
     );
+    st.left_bar_width = 3.0;
+    if tp.glass_refraction > 0.02 {
+        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    }
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
+    if cur_theme == ThemeId::ObsidianPrism {
+        paint_obsidian_micro_brackets(ui.painter(), rect, palette::with_alpha(accent, 130), 6.5);
+    }
 }
 
 fn sub_metric_card(ui: &mut Ui, title: &str, value: &str, detail: &str, accent: Color32) {
     let tp = active_palette();
-    Frame::NONE
-        .fill(palette::mix_color(tp.bg_input, accent, 0.06, 225))
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(accent, 95)))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 4.0).max(120.0));
-            ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
-            ui.add_space(3.0);
-            ui.label(crate::ui_kit::bold_text(value, 14.0, accent));
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(truncate_chars(detail, 44))
-                    .size(11.0)
-                    .monospace()
-                    .color(tp.text_secondary),
-            );
-        });
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE.inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_min_width((ui.available_width() - 4.0).max(120.0));
+        ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
+        ui.add_space(3.0);
+        ui.label(crate::ui_kit::bold_text(value, 14.0, accent));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(truncate_chars(detail, 44))
+                .size(11.0)
+                .monospace()
+                .color(tp.text_secondary),
+        );
+    });
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 10.0 }),
+        Some(palette::mix_color(
+            tp.bg_input,
+            accent,
+            if tp.is_light { 0.03 } else { 0.06 },
+            if tp.is_light { 240 } else { 216 },
+        )),
+        Some(accent),
+        None,
+        false,
+        None,
+    );
+    st.shadow_blur = 0.0;
+    st.shadow_color = Color32::TRANSPARENT;
+    st.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
 }
 
 fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret: bool) {
@@ -3265,10 +3305,8 @@ fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret:
                 .color(tp.text_secondary),
         );
         ui.add_space(3.0);
-        Frame::NONE
-            .fill(tp.bg_card)
-            .stroke(Stroke::new(1.0_f32, tp.border_glass))
-            .corner_radius(CornerRadius::same(8))
+        let slot = ui.painter().add(Shape::Noop);
+        let inner = Frame::NONE
             .inner_margin(Margin::symmetric(9, 6))
             .show(ui, |ui| {
                 ui.add(
@@ -3279,6 +3317,19 @@ fn labeled_input(ui: &mut Ui, label: &str, buf: &mut String, hint: &str, secret:
                         .desired_width(f32::INFINITY),
                 );
             });
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 8.0 }),
+            Some(tp.bg_card),
+            None,
+            None,
+            false,
+            None,
+        );
+        st.shadow_blur = 0.0;
+        st.shadow_color = Color32::TRANSPARENT;
+        st.blur_layer = BlurSourceLayer::None;
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
     });
 }
 

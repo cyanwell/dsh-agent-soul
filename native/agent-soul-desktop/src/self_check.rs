@@ -337,25 +337,31 @@ fn check_visuals_light_contrast(v: &egui::Visuals) -> bool {
 pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut checks = Vec::new();
 
-    // 1. 一母多相四界旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
+    // 1. 一母多相七曜旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
     let visuals = build_dark_visuals();
-    let v_astral = build_visuals_for(ThemeId::AstralLiquidGlass);
+    let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
     let v_celadon = build_visuals_for(ThemeId::NeoCeladonEditorial);
-    let v_monolith = build_visuals_for(ThemeId::KineticMonolith);
-    let v_whale = build_visuals_for(ThemeId::DeepSeekWhale);
+    let v_monolith = build_visuals_for(ThemeId::ObsidianPrism);
+    let v_whale = build_visuals_for(ThemeId::AbyssalBiolume);
+    let v_sunlit = build_visuals_for(ThemeId::SunlitConservatory);
+    let v_astrolabe = build_visuals_for(ThemeId::AstrolabeLattice);
+    let v_dusk = build_visuals_for(ThemeId::GoldenDuskStudy);
     let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
         .map(|t| wcag_contrast_ratio(t, v_celadon.panel_fill))
         .unwrap_or(0.0);
     let theme_ok = visuals.dark_mode
-        && visuals.panel_fill == ThemeId::AstralLiquidGlass.palette().surface_0
-        && visuals.window_fill == ThemeId::AstralLiquidGlass.palette().surface_1
-        && ThemeId::ALL.len() == 4
+        && visuals.panel_fill == ThemeId::default().palette().surface_0
+        && visuals.window_fill == ThemeId::default().palette().surface_1
+        && ThemeId::ALL.len() == 7
         && check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_monolith)
         && check_visuals_dark_luma(&v_whale)
+        && check_visuals_dark_luma(&v_astrolabe)
+        && check_visuals_dark_luma(&v_dusk)
         && check_visuals_light_contrast(&v_celadon)
+        && check_visuals_light_contrast(&v_sunlit)
         && wcag_res.is_ok()
         && v_astral.panel_fill != v_whale.panel_fill
         && v_astral.panel_fill != v_monolith.panel_fill
@@ -366,7 +372,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ok: theme_ok,
         detail: match wcag_res {
             Ok(()) => format!(
-                "4 flagship themes verified (AstralLiquidGlass + NeoCeladonEditorial {celadon_contrast:.1}:1 + KineticMonolith + DeepSeekWhale), WCAG 2.1 gate PASS"
+                "7 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1), WCAG 2.1 gate PASS"
             ),
             Err(errs) => format!("WCAG 2.1 violations: {}", errs.join("; ")),
         },
@@ -747,8 +753,11 @@ mod tests {
     fn test_04_theme_palette_exact_match() {
         let v = build_dark_visuals();
         assert!(v.dark_mode);
-        assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x07, 0x09, 0x0F));
-        assert_eq!(v.window_fill, egui::Color32::from_rgb(0x0C, 0x10, 0x1A));
+        assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x16));
+        assert_eq!(v.window_fill, egui::Color32::from_rgb(0x08, 0x17, 0x26));
+        let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
+        assert_eq!(v_astral.panel_fill, egui::Color32::from_rgb(0x07, 0x0B, 0x14));
+        assert_eq!(v_astral.window_fill, egui::Color32::from_rgb(0x0C, 0x12, 0x20));
         assert!(verify_all_themes_wcag_compliance().is_ok());
         assert_eq!(palette::NEON_CYAN, egui::Color32::from_rgb(0x3D, 0xD9, 0xB3));
         assert_eq!(palette::ICE_BLUE, egui::Color32::from_rgb(0x76, 0xA9, 0xFA));
@@ -956,7 +965,7 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        assert_eq!(ThemeId::ALL.len(), 4);
+        assert_eq!(ThemeId::ALL.len(), 7);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
@@ -1723,10 +1732,10 @@ mod tests {
 
     #[test]
     fn test_20_flagship_four_themes_manifest_and_ten_motions_contract() {
-        // 1. 4 套视觉主题闭环循环与短名/ID 往返
+        // 1. 7 套视觉主题闭环循环与短名/ID 往返
         let mut cur = ThemeId::AstralLiquidGlass;
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..7 {
             assert_eq!(ThemeId::from_str_id(cur.as_str()), cur);
             assert!(check_text_no_tofu_symbols(cur.display_name()));
             assert!(check_text_no_tofu_symbols(cur.short_label_zh()));
@@ -1734,7 +1743,7 @@ mod tests {
             cur = cur.next();
         }
         assert_eq!(cur, ThemeId::AstralLiquidGlass);
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 7);
 
         // 2. 全部 13 项内置 SoulRig v4 3D 动作与 SkinInteractionManifest 4 区域合同
         assert_eq!(BUILTIN_MOTION_SPECS.len(), 13);
@@ -2027,7 +2036,7 @@ mod tests {
                 fname
             );
         }
-        assert_eq!(backdrops.len(), 4);
+        assert_eq!(backdrops.len(), 7);
 
         // 行为校验 3 (P1-3): 工作台三栏布局偏好向后兼容反序列化与往返
         let empty_default: WorkspaceLayoutPrefs =
@@ -2044,8 +2053,8 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (Wave 2.5 -> v2.2.1): 版本 2.2.1 与悬浮桌宠自适应帧率门禁
-        assert_eq!(APP_VERSION, "2.2.1");
+        // 行为校验 4 (Wave 2.5 -> v2.4.0): 版本 2.4.0 与悬浮桌宠自适应帧率门禁
+        assert_eq!(APP_VERSION, "2.4.0");
         assert_eq!(
             crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, false),
             66

@@ -1,13 +1,16 @@
-//! AgentSoulNative v2.2「一母多相」设计系统单一真相源 (Design Token SSOT) 与三阶排印骨相。
+//! AgentSoulNative v2.3「七曜旗舰」设计系统单一真相源 (Design Token SSOT) 与三阶排印骨相。
 //!
-//! 四界旗舰矩阵：
-//! - `AstralLiquidGlass`（方向 A · 星穹液璃书房，夜间默认）：92% 低饱和墨曜阶梯 + 冰蝶蓝/星纱紫 + 暖灯琥珀；
-//! - `NeoCeladonEditorial`（方向 C · 天青宋韵编辑部，白昼旗舰）：93% 暖月白宣纸 + 松烟墨 + 汝窑深青瓷 + 朱砂篆印红；
-//! - `KineticMonolith`（方向 B · 玄曜精密仪轨，极客态）：93% 零偏色碳黑灰 + 翡翠玉青/冷电蓝 + 45° 精密斜切角；
-//! - `DeepSeekWhale`（深海鲸歌 v2 重制版）：低噪深海阶梯 + 清爽鲸歌青蓝 + 鎏金贝壳。
+//! 七曜旗舰皮肤矩阵（默认开源主题为 `AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）：
+//! - `04` `AbyssalBiolume`（深海鲸歌 · 生物荧光，**默认 `#[default]`**）：海渊深蓝阶梯 + 荧光青/电光蓝 + 鎏金贝壳；
+//! - `01` `ObsidianPrism`（玄曜棱镜 · 终末仪轨）：零偏色碳黑 + 翡翠棱镜青 + 45° 非对称精密斜切角；
+//! - `02` `SpatialAstralStudy`（星穹液璃书房）：星夜深空阶梯 + 冰蝶蓝/星纱紫 + 20px 液态折射玻璃与居中悬浮灵动岛；
+//! - `03` `NeoCeladonEditorial`（天青宋韵宣纸，白昼）：暖宣纸 + 0.5px 乌丝栏细墨线 + 松烟墨 + 汝窑青瓷 + 朱砂篆印；
+//! - `08` `SunlitConservatory`（白昼温室 · 建筑手账，白昼）：暖奶油活页纸 + 燕尾彩色书签索引 + 深鼠尾草绿；
+//! - `09` `AstrolabeLattice`（星象仪轨 · 量子天文台）：皇家深靛 + 6px 菱形切角 + 香槟星金外框与内缩双细线；
+//! - `10` `GoldenDuskStudy`（暖暮书斋 · 黄昏电车）：暖烟紫红磨砂玻璃 + 落日橘金琥珀 + 暖金声波微谱。
 //!
-//! 所有旧版配置名（`yanqing_obsidian` / `moonlight_glass` / `celadon_light` / `deepseek_whale` 等）
-//! 均通过 `serde(alias)` 与 `ThemeId::from_str_id` 100% 向后兼容无缝反序列化。
+//! 所有旧版配置名（`yanqing_obsidian` / `moonlight_glass` / `celadon_light` / `deepseek_whale` / `kinetic_monolith` / `astral-liquid-glass` 等）
+//! 均通过 `serde(alias)`、旧关联常量别名与 `ThemeId::from_str_id` 100% 向后兼容无缝反序列化。
 
 use crate::config::{
     discover_bold_cjk_font_paths, discover_cjk_font_paths, discover_mono_font_paths,
@@ -36,7 +39,7 @@ pub mod type_scale {
 
 /// 真 Bold 字重字体族名（供 Markdown `**加粗**`、标题与关键指标使用）。
 pub const FONT_FAMILY_BOLD: &str = "Bold";
-/// 展示衬线字体族名（供宋韵宣纸编辑部标题与引文使用）。
+/// 展示衬线字体族名（供宋韵宣纸与温室手账标题引文使用）。
 pub const FONT_FAMILY_SERIF: &str = "Serif";
 
 #[inline]
@@ -49,13 +52,58 @@ pub fn font_family_serif() -> FontFamily {
     FontFamily::Name(FONT_FAMILY_SERIF.into())
 }
 
-/// AgentSoulNative v2.2「一母多相」四界旗舰主题枚举（100% 向后兼容旧版 JSON 配置名）。
+/// 七曜旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StageWidgetStyle {
+    /// 04 深海鲸歌：实时声呐波形 + 80K 三水位深度标尺
+    AbyssalSonarGauge,
+    /// 01 玄曜棱镜：六边形棱镜核芯 + 45° 折线拓扑连接器
+    PrismHexTopology,
+    /// 02 星穹液璃：液态星环微光与悬浮灵动岛
+    SpatialAstralHalo,
+    /// 03 天青宋韵：0.5px 乌丝栏细墨线 + 朱砂篆印章框
+    CeladonCinnabarSeal,
+    /// 08 白昼温室：右上燕尾彩色书签索引
+    SunlitSwallowtailBookmark,
+    /// 09 星象仪轨：0.75px 黄铜浑天星象细弧与星座连线
+    AstrolabeBrassArcs,
+    /// 10 暖暮书斋：落日暖金音频微频谱柱阵
+    GoldenDuskSpectrum,
+}
+
+/// AgentSoulNative 七曜旗舰主题枚举（默认 `AbyssalBiolume` 开源大肥鱼，100% 向后兼容旧版 JSON 配置名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ThemeId {
-    /// 方向 A · 星穹液璃书房（夜间默认旗舰）
+    /// 04 · 深海鲸歌 · 生物荧光（全网开源默认旗舰 · 大肥鱼主场）
     #[default]
     #[serde(
-        rename = "astral-liquid-glass",
+        rename = "abyssal-biolume",
+        alias = "abyssal_biolume",
+        alias = "AbyssalBiolume",
+        alias = "abyssal-whale-song",
+        alias = "deepseek-whale",
+        alias = "deepseek_whale",
+        alias = "DeepSeekWhale"
+    )]
+    AbyssalBiolume,
+
+    /// 01 · 玄曜棱镜 · 终末仪轨（极客碳黑 + 非对称 45° 斜切角 + 六边形棱镜核芯）
+    #[serde(
+        rename = "obsidian-prism",
+        alias = "obsidian_prism",
+        alias = "ObsidianPrism",
+        alias = "kinetic-monolith",
+        alias = "kinetic_monolith",
+        alias = "KineticMonolith"
+    )]
+    ObsidianPrism,
+
+    /// 02 · 星穹液璃书房（星夜深空阶梯 + 20px 液态折射玻璃 + 居中悬浮灵动岛）
+    #[serde(
+        rename = "spatial-astral-study",
+        alias = "spatial_astral_study",
+        alias = "SpatialAstralStudy",
+        alias = "astral-liquid-glass",
         alias = "astral_liquid_glass",
         alias = "AstralLiquidGlass",
         alias = "yanqing-obsidian",
@@ -65,8 +113,9 @@ pub enum ThemeId {
         alias = "moonlight_glass",
         alias = "MoonlightGlass"
     )]
-    AstralLiquidGlass,
-    /// 方向 C · 天青宋韵编辑部（白昼宣纸旗舰）
+    SpatialAstralStudy,
+
+    /// 03 · 天青宋韵宣纸（白昼宣纸旗舰 + 0.5px 乌丝栏 + 朱砂篆印）
     #[serde(
         rename = "neo-celadon-editorial",
         alias = "neo_celadon_editorial",
@@ -76,27 +125,36 @@ pub enum ThemeId {
         alias = "CeladonLight"
     )]
     NeoCeladonEditorial,
-    /// 方向 B · 玄曜精密仪轨（极客碳黑 + 45° 斜切角）
+
+    /// 08 · 白昼温室 · 建筑手账（白昼暖奶油活页纸 + 燕尾彩色书签 + 鼠尾草绿）
     #[serde(
-        rename = "kinetic-monolith",
-        alias = "kinetic_monolith",
-        alias = "KineticMonolith"
+        rename = "sunlit-conservatory",
+        alias = "sunlit_conservatory",
+        alias = "SunlitConservatory"
     )]
-    KineticMonolith,
-    /// 深海鲸歌 v2 重制版
+    SunlitConservatory,
+
+    /// 09 · 星象仪轨 · 量子天文台（皇家深靛 + 6px 菱形微切角 + 香槟金双细线框）
     #[serde(
-        rename = "deepseek-whale",
-        alias = "deepseek_whale",
-        alias = "DeepSeekWhale"
+        rename = "astrolabe-lattice",
+        alias = "astrolabe_lattice",
+        alias = "AstrolabeLattice"
     )]
-    DeepSeekWhale,
+    AstrolabeLattice,
+
+    /// 10 · 暖暮书斋 · 黄昏电车（暖烟紫红磨砂玻璃 + 落日橘金琥珀 + 暖金音频微谱）
+    #[serde(
+        rename = "golden-dusk-study",
+        alias = "golden_dusk_study",
+        alias = "GoldenDuskStudy"
+    )]
+    GoldenDuskStudy,
 }
 
-/// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应语义色、材质特征与环境光权重。
+/// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应 WCAG 语义色、`decor_*` 非文本装饰色与 `soul-gfx` SDF 材质特征。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
-    #[allow(dead_code)]
     pub id: ThemeId,
 
     // ── 5 级表面阶梯 (Surface 0..4) ───────────────────────────────────────
@@ -123,19 +181,25 @@ pub struct ThemePalette {
     pub border_glass: Color32,
     pub border_glow: Color32,
 
-    // ── 品牌主辅色阶 ──────────────────────────────────────────────────────
+    // ── 品牌主辅色阶（全部通过 WCAG 2.1 >= 4.5:1 前景门禁） ───────────────
     pub accent_primary: Color32,
     pub accent_secondary: Color32,
     pub accent_highlight: Color32,
     pub accent_warm: Color32,
 
-    // ── 全套深浅自适应语义色槽（全部通过 WCAG 2.1 >= 4.5:1 门禁） ────────
+    // ── 全套深浅自适应前景语义色槽（全部通过 WCAG 2.1 >= 4.5:1 门禁） ─────
     pub semantic_ok: Color32,
     pub semantic_warn: Color32,
     pub semantic_err: Color32,
     pub semantic_info: Color32,
     pub semantic_accent_soft: Color32,
     pub seal_red: Color32,
+
+    // ── 纯图形装饰色槽（供印章框/燕尾彩色书签/香槟双细线使用，不直接作正文前景） ──
+    pub decor_seal: Color32,
+    pub decor_bookmark_primary: Color32,
+    pub decor_bookmark_secondary: Color32,
+    pub decor_double_rim: Color32,
 
     // ── 代码与排印文字阶 ──────────────────────────────────────────────────
     pub code_bg: Color32,
@@ -144,68 +208,178 @@ pub struct ThemePalette {
     pub text_secondary: Color32,
     pub text_muted: Color32,
 
-    // ── 形态与环境光特征 ──────────────────────────────────────────────────
+    // ── `soul-gfx` SDF 几何、光学折射与环境光特征 ─────────────────────────
     pub is_light: bool,
     pub use_chamfer: bool,
     pub chamfer_px: f32,
+    /// 四角 45° 斜切像素 `[top_left, top_right, bottom_right, bottom_left]`
+    pub chamfer_corners: [f32; 4],
+    /// 非切角主题的标准卡片圆角半径（如 02 液璃 20px / 03 宣纸 6px / 08 手账 12px）
+    pub card_radius: f32,
+    /// 外描边线宽（如 03 乌丝栏 0.6px / 常规 1.0px）
+    pub border_width: f32,
+    /// 内缩双细线间距（如 09 星象仪轨 3.5px 香槟金双线框；0.0 表示关闭）
+    pub double_border_inset: f32,
+    /// L1/L2 Dual-Kawase 毛玻璃折射采样混合强度 (`0.0..=0.65`)
+    pub glass_refraction: f32,
+    /// 屏幕空间高频光学微噪点幅度（默认 `0.03` 即 3%）
+    pub noise_amount: f32,
+    /// 是否启用 VisionOS 居中悬浮灵动岛顶栏 Chrome（`02 SpatialAstralStudy` 专属）
+    pub floating_island_chrome: bool,
     pub ambient_mult: [f32; 3],
     pub ambient_screen: [f32; 3],
+}
+
+/// 面向渲染管线与皮肤画廊的完整 `ThemeSpec` 描述体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeSpec {
+    pub id: ThemeId,
+    pub code_num: &'static str,
+    pub slug: &'static str,
+    pub display_name: &'static str,
+    pub short_label_zh: &'static str,
+    pub subtitle: &'static str,
+    pub badge_id: &'static str,
+    pub widget_style: StageWidgetStyle,
+    pub palette: ThemePalette,
 }
 
 static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
 
 impl ThemeId {
-    /// 向后兼容常量别名（新代码统一使用 `AstralLiquidGlass` / `NeoCeladonEditorial` / `KineticMonolith` / `DeepSeekWhale`）。
+    // ── 100% 向后兼容旧关联常量别名（支持表达式求值与 match 分支模式匹配） ──
     #[allow(non_upper_case_globals, dead_code)]
-    pub const YanqingObsidian: Self = Self::AstralLiquidGlass;
+    pub const DeepSeekWhale: Self = Self::AbyssalBiolume;
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const KineticMonolith: Self = Self::ObsidianPrism;
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const AstralLiquidGlass: Self = Self::SpatialAstralStudy;
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const YanqingObsidian: Self = Self::SpatialAstralStudy;
+    #[allow(non_upper_case_globals, dead_code)]
+    pub const MoonlightGlass: Self = Self::SpatialAstralStudy;
     #[allow(non_upper_case_globals, dead_code)]
     pub const CeladonLight: Self = Self::NeoCeladonEditorial;
-    #[allow(non_upper_case_globals, dead_code)]
-    pub const MoonlightGlass: Self = Self::AstralLiquidGlass;
 
-    pub const ALL: [ThemeId; 4] = [
-        ThemeId::AstralLiquidGlass,
+    pub const ALL: [ThemeId; 7] = [
+        ThemeId::AbyssalBiolume,
+        ThemeId::ObsidianPrism,
+        ThemeId::SpatialAstralStudy,
         ThemeId::NeoCeladonEditorial,
-        ThemeId::KineticMonolith,
-        ThemeId::DeepSeekWhale,
+        ThemeId::SunlitConservatory,
+        ThemeId::AstrolabeLattice,
+        ThemeId::GoldenDuskStudy,
     ];
 
+    #[inline]
+    pub fn slot_index(self) -> usize {
+        match self {
+            ThemeId::AbyssalBiolume => 0,
+            ThemeId::ObsidianPrism => 1,
+            ThemeId::SpatialAstralStudy => 2,
+            ThemeId::NeoCeladonEditorial => 3,
+            ThemeId::SunlitConservatory => 4,
+            ThemeId::AstrolabeLattice => 5,
+            ThemeId::GoldenDuskStudy => 6,
+        }
+    }
+
+    #[inline]
+    pub fn from_slot_index(code: u8) -> Self {
+        match code {
+            0 => ThemeId::AbyssalBiolume,
+            1 => ThemeId::ObsidianPrism,
+            2 => ThemeId::SpatialAstralStudy,
+            3 => ThemeId::NeoCeladonEditorial,
+            4 => ThemeId::SunlitConservatory,
+            5 => ThemeId::AstrolabeLattice,
+            6 => ThemeId::GoldenDuskStudy,
+            _ => ThemeId::AbyssalBiolume,
+        }
+    }
+
+    #[inline]
+    pub fn code_num(self) -> &'static str {
+        match self {
+            ThemeId::ObsidianPrism => "01",
+            ThemeId::SpatialAstralStudy => "02",
+            ThemeId::NeoCeladonEditorial => "03",
+            ThemeId::AbyssalBiolume => "04",
+            ThemeId::SunlitConservatory => "08",
+            ThemeId::AstrolabeLattice => "09",
+            ThemeId::GoldenDuskStudy => "10",
+        }
+    }
+
+    #[inline]
     pub fn is_light(self) -> bool {
-        matches!(self, ThemeId::NeoCeladonEditorial)
+        matches!(
+            self,
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+        )
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass => "astral-liquid-glass",
+            ThemeId::AbyssalBiolume => "abyssal-biolume",
+            ThemeId::ObsidianPrism => "obsidian-prism",
+            ThemeId::SpatialAstralStudy => "spatial-astral-study",
             ThemeId::NeoCeladonEditorial => "neo-celadon-editorial",
-            ThemeId::KineticMonolith => "kinetic-monolith",
-            ThemeId::DeepSeekWhale => "deepseek-whale",
+            ThemeId::SunlitConservatory => "sunlit-conservatory",
+            ThemeId::AstrolabeLattice => "astrolabe-lattice",
+            ThemeId::GoldenDuskStudy => "golden-dusk-study",
         }
     }
 
-    /// 100% 向后兼容字符串解析（覆盖全部 v2.0/v2.1 旧配置名与中文别名）。
+    /// 100% 向后兼容字符串解析（覆盖全部 v2.0..v2.3 新旧配置名与中文别名，未知值回退开源默认 `AbyssalBiolume`）。
     pub fn from_str_id(raw: &str) -> Self {
         let s = raw.trim().to_ascii_lowercase();
-        if s.contains("whale") || s.contains("deepseek") || s.contains("fish") || s.contains("鲸") {
-            ThemeId::DeepSeekWhale
-        } else if s.contains("kinetic")
+        if s.contains("sunlit")
+            || s.contains("conservatory")
+            || s.contains("温室")
+            || s.contains("花房")
+            || s.contains("手账")
+        {
+            ThemeId::SunlitConservatory
+        } else if s.contains("astrolabe")
+            || s.contains("lattice")
+            || s.contains("星象")
+            || s.contains("天文台")
+            || s.contains("浑天")
+        {
+            ThemeId::AstrolabeLattice
+        } else if s.contains("dusk")
+            || s.contains("golden-dusk")
+            || s.contains("golden_dusk")
+            || s.contains("暖暮")
+            || s.contains("黄昏")
+            || s.contains("晚霞")
+        {
+            ThemeId::GoldenDuskStudy
+        } else if s.contains("prism")
+            || s.contains("kinetic")
             || s.contains("monolith")
             || s.contains("carbon")
+            || s.contains("棱镜")
             || s.contains("玄曜")
+            || s.contains("终末")
             || s.contains("仪轨")
         {
-            ThemeId::KineticMonolith
-        } else if s.contains("moonlight")
+            ThemeId::ObsidianPrism
+        } else if s.contains("spatial")
+            || s.contains("moonlight")
             || s.contains("astral")
             || s.contains("liquid")
-            || s.contains("obsidian")
             || s.contains("yanqing")
+            || s == "yanqing-obsidian"
+            || s == "yanqing_obsidian"
             || s.contains("星穹")
             || s.contains("液璃")
             || s.contains("蝶影")
             || s.contains("月光")
         {
-            ThemeId::AstralLiquidGlass
+            ThemeId::SpatialAstralStudy
         } else if s.contains("celadon")
             || s.contains("editorial")
             || s == "light"
@@ -218,280 +392,588 @@ impl ThemeId {
             || s.contains("宋韵")
         {
             ThemeId::NeoCeladonEditorial
+        } else if s.contains("abyssal")
+            || s.contains("biolume")
+            || s.contains("whale")
+            || s.contains("deepseek")
+            || s.contains("fish")
+            || s.contains("鲸")
+            || s.contains("深海")
+        {
+            ThemeId::AbyssalBiolume
         } else {
-            ThemeId::AstralLiquidGlass
+            ThemeId::AbyssalBiolume
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass => "星穹液璃书房 · Astral",
-            ThemeId::NeoCeladonEditorial => "天青宋韵编辑部 · Celadon",
-            ThemeId::KineticMonolith => "玄曜精密仪轨 · Monolith",
-            ThemeId::DeepSeekWhale => "深海鲸歌 v2 · Whale",
+            ThemeId::AbyssalBiolume => "深海鲸歌 · Abyssal",
+            ThemeId::ObsidianPrism => "玄曜棱镜 · Prism",
+            ThemeId::SpatialAstralStudy => "星穹液璃 · Astral",
+            ThemeId::NeoCeladonEditorial => "天青宋韵 · Celadon",
+            ThemeId::SunlitConservatory => "白昼温室 · Sunlit",
+            ThemeId::AstrolabeLattice => "星象仪轨 · Astrolabe",
+            ThemeId::GoldenDuskStudy => "暖暮书斋 · Dusk",
         }
     }
 
     pub fn short_label_zh(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass => "星穹",
+            ThemeId::AbyssalBiolume => "鲸歌",
+            ThemeId::ObsidianPrism => "棱镜",
+            ThemeId::SpatialAstralStudy => "星穹",
             ThemeId::NeoCeladonEditorial => "天青",
-            ThemeId::KineticMonolith => "仪轨",
-            ThemeId::DeepSeekWhale => "鲸歌",
+            ThemeId::SunlitConservatory => "温室",
+            ThemeId::AstrolabeLattice => "星象",
+            ThemeId::GoldenDuskStudy => "暖暮",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass => "墨曜深空阶梯 · 冰蝶蓝星纱紫 · 液态光学玻璃",
-            ThemeId::NeoCeladonEditorial => "暖月白宣纸 · 松烟墨正体 · 汝窑青瓷与朱砂印",
-            ThemeId::KineticMonolith => "零偏色纯碳黑 · 翡翠玉青 · 45度精密斜切仪轨",
-            ThemeId::DeepSeekWhale => "低噪深海梯阶 · 清爽钴青主色 · 鎏金潮汐水殿",
+            ThemeId::AbyssalBiolume => "海渊生物荧光 · 声呐水位标尺 · 开源大肥鱼旗舰",
+            ThemeId::ObsidianPrism => "零偏色碳黑 · 翡翠棱镜青 · 45度斜切终末仪轨",
+            ThemeId::SpatialAstralStudy => "星夜深空阶梯 · 冰蝶蓝星纱紫 · 悬浮灵动岛液璃",
+            ThemeId::NeoCeladonEditorial => "暖宣纸乌丝栏 · 松烟墨正体 · 汝窑青瓷与朱砂印",
+            ThemeId::SunlitConservatory => "暖奶油活页纸 · 燕尾彩色书签 · 鼠尾草绿日光花房",
+            ThemeId::AstrolabeLattice => "皇家深靛天球 · 香槟金双细线 · 6px菱形切角星轨",
+            ThemeId::GoldenDuskStudy => "落日暖烟紫红 · 橘金逆光琥珀 · 暖金声波陪伴书斋",
+        }
+    }
+
+    pub fn badge_id(self) -> &'static str {
+        match self {
+            ThemeId::AbyssalBiolume => "deep_whale_song",
+            ThemeId::ObsidianPrism => "kinetic_monolith",
+            ThemeId::SpatialAstralStudy => "astral_study",
+            ThemeId::NeoCeladonEditorial => "ru_celadon",
+            ThemeId::SunlitConservatory => "jade_pendant",
+            ThemeId::AstrolabeLattice => "compass_astrolabe",
+            ThemeId::GoldenDuskStudy => "lantern_warmth",
+        }
+    }
+
+    pub fn widget_style(self) -> StageWidgetStyle {
+        match self {
+            ThemeId::AbyssalBiolume => StageWidgetStyle::AbyssalSonarGauge,
+            ThemeId::ObsidianPrism => StageWidgetStyle::PrismHexTopology,
+            ThemeId::SpatialAstralStudy => StageWidgetStyle::SpatialAstralHalo,
+            ThemeId::NeoCeladonEditorial => StageWidgetStyle::CeladonCinnabarSeal,
+            ThemeId::SunlitConservatory => StageWidgetStyle::SunlitSwallowtailBookmark,
+            ThemeId::AstrolabeLattice => StageWidgetStyle::AstrolabeBrassArcs,
+            ThemeId::GoldenDuskStudy => StageWidgetStyle::GoldenDuskSpectrum,
         }
     }
 
     pub fn avatar_id(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass => "yanqing-obsidian",
-            ThemeId::NeoCeladonEditorial => "yanqing-obsidian",
-            ThemeId::KineticMonolith => "yanqing-obsidian",
-            ThemeId::DeepSeekWhale => "deepseek-whale",
+            ThemeId::AbyssalBiolume => "deepseek-whale",
+            ThemeId::ObsidianPrism
+            | ThemeId::SpatialAstralStudy
+            | ThemeId::NeoCeladonEditorial
+            | ThemeId::SunlitConservatory
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy => "yanqing-obsidian",
         }
     }
 
-    /// 四界专属 2048×1152 高定 WebP 舞台背景文件名（`assets/v22/`）。
+    /// 七曜专属新目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
     pub fn backdrop_filename(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass => "bg-astral-study-v22.webp",
-            ThemeId::NeoCeladonEditorial => "bg-celadon-editorial-v22.webp",
-            ThemeId::KineticMonolith => "bg-kinetic-monolith-v22.webp",
-            ThemeId::DeepSeekWhale => "bg-deep-whale-v22.webp",
+            ThemeId::AbyssalBiolume => "themes/abyssal-biolume/backdrop-2k.webp",
+            ThemeId::ObsidianPrism => "themes/obsidian-prism/backdrop-2k.webp",
+            ThemeId::SpatialAstralStudy => "themes/spatial-astral-study/backdrop-2k.webp",
+            ThemeId::NeoCeladonEditorial => "themes/neo-celadon-editorial/backdrop-2k.webp",
+            ThemeId::SunlitConservatory => "themes/sunlit-conservatory/backdrop-2k.webp",
+            ThemeId::AstrolabeLattice => "themes/astrolabe-lattice/backdrop-2k.webp",
+            ThemeId::GoldenDuskStudy => "themes/golden-dusk-study/backdrop-2k.webp",
+        }
+    }
+
+    /// 新目录规范对应的主题立绘相对路径（`themes/<slug>/stage-mascot.png`）。
+    pub fn stage_mascot_relpath(self) -> &'static str {
+        match self {
+            ThemeId::AbyssalBiolume => "themes/abyssal-biolume/stage-mascot.png",
+            ThemeId::ObsidianPrism => "themes/obsidian-prism/stage-mascot.png",
+            ThemeId::SpatialAstralStudy => "themes/spatial-astral-study/stage-mascot.png",
+            ThemeId::NeoCeladonEditorial => "themes/neo-celadon-editorial/stage-mascot.png",
+            ThemeId::SunlitConservatory => "themes/sunlit-conservatory/stage-mascot.png",
+            ThemeId::AstrolabeLattice => "themes/astrolabe-lattice/stage-mascot.png",
+            ThemeId::GoldenDuskStudy => "themes/golden-dusk-study/stage-mascot.png",
+        }
+    }
+
+    /// 仓库内置 `assets/v22/` 共享高清 WebP 回退候选。
+    pub fn v22_shared_backdrop_candidates(self) -> &'static [&'static str] {
+        match self {
+            ThemeId::AbyssalBiolume => &[
+                "bg-deep-whale-v22.webp",
+                "bg-deepseek-whale-v2.webp",
+                "bg-deep-whale-v22.png",
+            ],
+            ThemeId::ObsidianPrism => &[
+                "bg-kinetic-monolith-v22.webp",
+                "bg-kinetic-monolith.webp",
+                "bg-kinetic-monolith-v22.png",
+            ],
+            ThemeId::SpatialAstralStudy => &[
+                "bg-astral-study-v22.webp",
+                "bg-astral-liquid-glass.webp",
+                "bg-astral-study-v22.png",
+            ],
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => &[
+                "bg-celadon-editorial-v22.webp",
+                "bg-neo-celadon-editorial.webp",
+                "bg-celadon-editorial-v22.png",
+            ],
+            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy => &[
+                "bg-astral-study-v22.webp",
+                "bg-kinetic-monolith-v22.webp",
+                "bg-astral-study-v22.png",
+            ],
         }
     }
 
     /// 旧版双世界舞台背景兜底文件名（仅当 `assets/v22/` 缺失时优雅回退）。
     pub fn legacy_backdrop_filename(self) -> &'static str {
         match self {
-            ThemeId::AstralLiquidGlass
+            ThemeId::AbyssalBiolume => "bg-whale-abyss.jpg",
+            ThemeId::ObsidianPrism
+            | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
-            | ThemeId::KineticMonolith => "bg-yanqing-sanctum.jpg",
-            ThemeId::DeepSeekWhale => "bg-whale-abyss.jpg",
+            | ThemeId::SunlitConservatory
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy => "bg-yanqing-sanctum.jpg",
         }
     }
 
     pub fn next(self) -> Self {
-        match self {
-            ThemeId::AstralLiquidGlass => ThemeId::NeoCeladonEditorial,
-            ThemeId::NeoCeladonEditorial => ThemeId::KineticMonolith,
-            ThemeId::KineticMonolith => ThemeId::DeepSeekWhale,
-            ThemeId::DeepSeekWhale => ThemeId::AstralLiquidGlass,
+        let next_idx = (self.slot_index() + 1) % Self::ALL.len();
+        Self::ALL[next_idx]
+    }
+
+    pub fn spec(self) -> ThemeSpec {
+        ThemeSpec {
+            id: self,
+            code_num: self.code_num(),
+            slug: self.as_str(),
+            display_name: self.display_name(),
+            short_label_zh: self.short_label_zh(),
+            subtitle: self.subtitle(),
+            badge_id: self.badge_id(),
+            widget_style: self.widget_style(),
+            palette: self.palette(),
         }
     }
 
     pub fn palette(self) -> ThemePalette {
         match self {
-            // ── 方向 A · 星穹液璃书房（夜间默认旗舰） ──────────────────────
-            // 92% 低饱和墨曜阶梯 #07090F -> #0C101A -> #121826 -> #182032
-            // + 8% 冰蝶蓝 #78B4FF / 星纱紫 #A98CFF + 暖灯琥珀 #E6B86A
-            ThemeId::AstralLiquidGlass => ThemePalette {
+            // ── 04 · 深海鲸歌 · 生物荧光（开源默认 `#[default]` · 大肥鱼主场） ──
+            // 海渊深蓝阶梯 #040D16 -> #081726 -> #0E2238 + 荧光青 #2CE6D8 / 电光蓝 #54ACFF + 鎏金贝壳 #EBC278
+            ThemeId::AbyssalBiolume => ThemePalette {
                 id: self,
-                surface_0: Color32::from_rgb(0x07, 0x09, 0x0F),
-                surface_1: Color32::from_rgb(0x0C, 0x10, 0x1A),
-                surface_2: Color32::from_rgb(0x12, 0x18, 0x26),
-                surface_3: Color32::from_rgb(0x18, 0x20, 0x32),
-                surface_4: Color32::from_rgb(0x1F, 0x29, 0x40),
-                bg_void: Color32::from_rgb(0x07, 0x09, 0x0F),
-                bg_deep: Color32::from_rgb(0x05, 0x07, 0x0C),
-                bg_card: Color32::from_rgb(0x0C, 0x10, 0x1A),
-                bg_elevated: Color32::from_rgb(0x12, 0x18, 0x26),
-                bg_input: Color32::from_rgb(0x0A, 0x0E, 0x17),
-                bg_chrome: Color32::from_rgba_unmultiplied(10, 14, 23, 240),
-                bg_glass: Color32::from_rgba_unmultiplied(12, 16, 26, 218),
-                bg_glass_strong: Color32::from_rgba_unmultiplied(15, 21, 34, 238),
-                bg_tray: Color32::from_rgba_unmultiplied(8, 11, 19, 232),
-                hairline: Color32::from_rgb(0x23, 0x2E, 0x44),
-                specular_rim: Color32::from_rgb(0xDF, 0xEC, 0xFF),
-                border_glass: Color32::from_rgb(0x23, 0x2E, 0x44),
-                border_glow: Color32::from_rgba_unmultiplied(120, 180, 255, 132),
-                accent_primary: Color32::from_rgb(0x78, 0xB4, 0xFF),   // 冰蝶蓝
+                surface_0: Color32::from_rgb(0x04, 0x0D, 0x16),
+                surface_1: Color32::from_rgb(0x08, 0x17, 0x26),
+                surface_2: Color32::from_rgb(0x0E, 0x22, 0x38),
+                surface_3: Color32::from_rgb(0x15, 0x30, 0x4D),
+                surface_4: Color32::from_rgb(0x1C, 0x3E, 0x63),
+                bg_void: Color32::from_rgb(0x04, 0x0D, 0x16),
+                bg_deep: Color32::from_rgb(0x02, 0x08, 0x0E),
+                bg_card: Color32::from_rgb(0x08, 0x17, 0x26),
+                bg_elevated: Color32::from_rgb(0x0E, 0x22, 0x38),
+                bg_input: Color32::from_rgb(0x06, 0x12, 0x20),
+                bg_chrome: Color32::from_rgba_unmultiplied(6, 17, 30, 238),
+                bg_glass: Color32::from_rgba_unmultiplied(8, 23, 38, 168),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(11, 28, 46, 194),
+                bg_tray: Color32::from_rgba_unmultiplied(5, 14, 25, 224),
+                hairline: Color32::from_rgb(0x1B, 0x3A, 0x5A),
+                specular_rim: Color32::from_rgb(0xDA, 0xF5, 0xFF),
+                border_glass: Color32::from_rgb(0x1B, 0x3A, 0x5A),
+                border_glow: Color32::from_rgba_unmultiplied(44, 230, 216, 138),
+                accent_primary: Color32::from_rgb(0x2C, 0xE6, 0xD8),   // 生物荧光青
+                accent_secondary: Color32::from_rgb(0x54, 0xAC, 0xFF), // 深海电光蓝
+                accent_highlight: Color32::from_rgb(0x5C, 0xEB, 0xDF), // 海沫磷光
+                accent_warm: Color32::from_rgb(0xEB, 0xC2, 0x78),      // 鎏金贝壳
+                semantic_ok: Color32::from_rgb(0x36, 0xE5, 0xBA),
+                semantic_warn: Color32::from_rgb(0xF2, 0xC1, 0x5E),
+                semantic_err: Color32::from_rgb(0xFF, 0x82, 0x88),
+                semantic_info: Color32::from_rgb(0x5A, 0xB0, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(44, 230, 216, 36),
+                seal_red: Color32::from_rgb(0xF0, 0x76, 0x6A),
+                decor_seal: Color32::from_rgb(0xEB, 0xC2, 0x78),
+                decor_bookmark_primary: Color32::from_rgb(0x2C, 0xE6, 0xD8),
+                decor_bookmark_secondary: Color32::from_rgb(0x3A, 0x9C, 0xFF),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0x05, 0x10, 0x1C),
+                code_text: Color32::from_rgb(0xE0, 0xF2, 0xFF),
+                text_primary: Color32::from_rgb(0xEF, 0xF7, 0xFF),
+                text_secondary: Color32::from_rgb(0xA4, 0xC6, 0xE4),
+                text_muted: Color32::from_rgb(0x76, 0x9B, 0xBF),
+                is_light: false,
+                use_chamfer: false,
+                chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 16.0,
+                border_width: 1.0,
+                double_border_inset: 0.0,
+                glass_refraction: 0.45,
+                noise_amount: 0.03,
+                floating_island_chrome: false,
+                ambient_mult: [0.88, 0.97, 1.08],
+                ambient_screen: [0.03, 0.09, 0.16],
+            },
+
+            // ── 01 · 玄曜棱镜 · 终末仪轨（极客碳黑 + 非对称 45° 斜切角） ──────
+            // 零偏色纯碳黑 #090C0E -> #101418 -> #171D23 + 翡翠棱镜青 #1CE5A8 / 信号橙 #F5A63D
+            ThemeId::ObsidianPrism => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x09, 0x0C, 0x0E),
+                surface_1: Color32::from_rgb(0x10, 0x14, 0x18),
+                surface_2: Color32::from_rgb(0x17, 0x1D, 0x23),
+                surface_3: Color32::from_rgb(0x20, 0x28, 0x30),
+                surface_4: Color32::from_rgb(0x2A, 0x34, 0x3E),
+                bg_void: Color32::from_rgb(0x09, 0x0C, 0x0E),
+                bg_deep: Color32::from_rgb(0x05, 0x07, 0x08),
+                bg_card: Color32::from_rgb(0x10, 0x14, 0x18),
+                bg_elevated: Color32::from_rgb(0x17, 0x1D, 0x23),
+                bg_input: Color32::from_rgb(0x0C, 0x0F, 0x12),
+                bg_chrome: Color32::from_rgba_unmultiplied(11, 14, 17, 246),
+                bg_glass: Color32::from_rgba_unmultiplied(16, 20, 24, 204),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(20, 25, 31, 222),
+                bg_tray: Color32::from_rgba_unmultiplied(9, 12, 15, 236),
+                hairline: Color32::from_rgb(0x28, 0x31, 0x3B),
+                specular_rim: Color32::from_rgb(0xE8, 0xF4, 0xF2),
+                border_glass: Color32::from_rgb(0x28, 0x31, 0x3B),
+                border_glow: Color32::from_rgba_unmultiplied(28, 229, 168, 140),
+                accent_primary: Color32::from_rgb(0x1C, 0xE5, 0xA8),   // 翡翠棱镜青
+                accent_secondary: Color32::from_rgb(0x69, 0xB4, 0xFF), // 战术冷电蓝
+                accent_highlight: Color32::from_rgb(0x36, 0xEB, 0xB5),
+                accent_warm: Color32::from_rgb(0xF5, 0x9E, 0x3D),      // 终末信号橙
+                semantic_ok: Color32::from_rgb(0x1C, 0xE5, 0xA8),
+                semantic_warn: Color32::from_rgb(0xF5, 0xA6, 0x3D),
+                semantic_err: Color32::from_rgb(0xFF, 0x6B, 0x78),
+                semantic_info: Color32::from_rgb(0x69, 0xB4, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(28, 229, 168, 32),
+                seal_red: Color32::from_rgb(0xF2, 0x49, 0x57),
+                decor_seal: Color32::from_rgb(0xF2, 0x49, 0x57),
+                decor_bookmark_primary: Color32::from_rgb(0x1C, 0xE5, 0xA8),
+                decor_bookmark_secondary: Color32::from_rgb(0xF5, 0x9E, 0x3D),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0x0A, 0x0D, 0x10),
+                code_text: Color32::from_rgb(0xE4, 0xEE, 0xF4),
+                text_primary: Color32::from_rgb(0xF2, 0xF5, 0xF8),
+                text_secondary: Color32::from_rgb(0xAA, 0xB4, 0xC0),
+                text_muted: Color32::from_rgb(0x7E, 0x88, 0x96),
+                is_light: false,
+                use_chamfer: true,
+                chamfer_px: 8.0,
+                // 非对称战术切角：右上与左下大 45° 斜切 (10px)，左上与右下精密微切 (3px)
+                chamfer_corners: [3.0, 10.0, 3.0, 10.0],
+                card_radius: 0.0,
+                border_width: 1.0,
+                double_border_inset: 0.0,
+                glass_refraction: 0.24,
+                noise_amount: 0.03,
+                floating_island_chrome: false,
+                ambient_mult: [0.96, 0.99, 0.98],
+                ambient_screen: [0.02, 0.05, 0.04],
+            },
+
+            // ── 02 · 星穹液璃书房（Apple VisionOS 20px 液态折射玻璃 + 悬浮灵动岛） ──
+            // 星夜蓝 #070B14 -> #0C1220 -> #121A2E + 冰蝶蓝 #6BB8FF / 星纱紫 #A98CFF / 暖琥珀 #E6B86A
+            ThemeId::SpatialAstralStudy => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x07, 0x0B, 0x14),
+                surface_1: Color32::from_rgb(0x0C, 0x12, 0x20),
+                surface_2: Color32::from_rgb(0x12, 0x1A, 0x2E),
+                surface_3: Color32::from_rgb(0x19, 0x24, 0x3E),
+                surface_4: Color32::from_rgb(0x21, 0x2F, 0x50),
+                bg_void: Color32::from_rgb(0x07, 0x0B, 0x14),
+                bg_deep: Color32::from_rgb(0x04, 0x07, 0x0E),
+                bg_card: Color32::from_rgb(0x0C, 0x12, 0x20),
+                bg_elevated: Color32::from_rgb(0x12, 0x1A, 0x2E),
+                bg_input: Color32::from_rgb(0x09, 0x0E, 0x1B),
+                bg_chrome: Color32::from_rgba_unmultiplied(10, 15, 28, 224),
+                bg_glass: Color32::from_rgba_unmultiplied(12, 18, 32, 148),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(15, 22, 38, 178),
+                bg_tray: Color32::from_rgba_unmultiplied(8, 12, 23, 210),
+                hairline: Color32::from_rgb(0x24, 0x32, 0x4E),
+                specular_rim: Color32::from_rgb(0xE2, 0xEE, 0xFF),
+                border_glass: Color32::from_rgb(0x24, 0x32, 0x4E),
+                border_glow: Color32::from_rgba_unmultiplied(107, 184, 255, 140),
+                accent_primary: Color32::from_rgb(0x6B, 0xB8, 0xFF),   // 冰蝶蓝
                 accent_secondary: Color32::from_rgb(0xA9, 0x8C, 0xFF), // 星纱紫
                 accent_highlight: Color32::from_rgb(0x52, 0xDF, 0xC4), // 极光青玉
                 accent_warm: Color32::from_rgb(0xE6, 0xB8, 0x6A),      // 暖灯琥珀
                 semantic_ok: Color32::from_rgb(0x4A, 0xDE, 0xB8),
                 semantic_warn: Color32::from_rgb(0xF0, 0xBC, 0x5E),
                 semantic_err: Color32::from_rgb(0xFF, 0x82, 0x82),
-                semantic_info: Color32::from_rgb(0x78, 0xB4, 0xFF),
-                semantic_accent_soft: Color32::from_rgba_unmultiplied(120, 180, 255, 36),
+                semantic_info: Color32::from_rgb(0x6B, 0xB8, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(107, 184, 255, 36),
                 seal_red: Color32::from_rgb(0xEB, 0x76, 0x6C),
-                code_bg: Color32::from_rgb(0x08, 0x0C, 0x15),
-                code_text: Color32::from_rgb(0xDC, 0xE8, 0xFF),
+                decor_seal: Color32::from_rgb(0xEB, 0x76, 0x6C),
+                decor_bookmark_primary: Color32::from_rgb(0x6B, 0xB8, 0xFF),
+                decor_bookmark_secondary: Color32::from_rgb(0xA9, 0x8C, 0xFF),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0x08, 0x0C, 0x17),
+                code_text: Color32::from_rgb(0xDC, 0xEA, 0xFF),
                 text_primary: Color32::from_rgb(0xEE, 0xF3, 0xFF),
-                text_secondary: Color32::from_rgb(0xA6, 0xB5, 0xD4),
-                text_muted: Color32::from_rgb(0x7A, 0x8B, 0xAE),
+                text_secondary: Color32::from_rgb(0xA8, 0xB7, 0xD8),
+                text_muted: Color32::from_rgb(0x7C, 0x8D, 0xB2),
                 is_light: false,
                 use_chamfer: false,
                 chamfer_px: 0.0,
-                ambient_mult: [0.92, 0.95, 1.04],
+                chamfer_corners: [0.0; 4],
+                card_radius: 20.0,
+                border_width: 1.0,
+                double_border_inset: 0.0,
+                glass_refraction: 0.56,
+                noise_amount: 0.032,
+                floating_island_chrome: true,
+                ambient_mult: [0.92, 0.95, 1.05],
                 ambient_screen: [0.05, 0.08, 0.14],
             },
 
-            // ── 方向 C · 天青宋韵编辑部（白昼旗舰） ────────────────────────
-            // 93% 暖月白宣纸 #F4F3EE / #FAF9F5 / #ECEBE4 + 松烟墨 #181C1B
-            // + 7% 汝窑深青瓷 #2D6E68 / 远山靛 #3D5C7A + <=2% 朱砂篆印红 #B84335
+            // ── 03 · 天青宋韵宣纸（白昼旗舰 · 0.5px 乌丝栏 + 朱砂篆印 decor_seal） ──
+            // 暖月白宣纸 #F4F1EA / #FAF8F3 / #EBE8DF + 松烟墨 #1E2421 + 汝窑深青 #246A63
             ThemeId::NeoCeladonEditorial => ThemePalette {
                 id: self,
-                surface_0: Color32::from_rgb(0xF4, 0xF3, 0xEE),
-                surface_1: Color32::from_rgb(0xFA, 0xF9, 0xF5),
-                surface_2: Color32::from_rgb(0xEC, 0xEB, 0xE4),
-                surface_3: Color32::from_rgb(0xE2, 0xE1, 0xD8),
-                surface_4: Color32::from_rgb(0xFF, 0xFF, 0xFC),
-                bg_void: Color32::from_rgb(0xF4, 0xF3, 0xEE),
-                bg_deep: Color32::from_rgb(0xE5, 0xE4, 0xDC),
-                bg_card: Color32::from_rgb(0xFA, 0xF9, 0xF5),
-                bg_elevated: Color32::from_rgb(0xEC, 0xEB, 0xE4),
-                bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFD),
-                bg_chrome: Color32::from_rgba_unmultiplied(244, 243, 238, 246),
-                bg_glass: Color32::from_rgba_unmultiplied(250, 249, 245, 238),
-                bg_glass_strong: Color32::from_rgba_unmultiplied(253, 252, 249, 248),
-                bg_tray: Color32::from_rgba_unmultiplied(234, 233, 226, 242),
-                hairline: Color32::from_rgb(0xCF, 0xD1, 0xC8),
+                surface_0: Color32::from_rgb(0xF4, 0xF1, 0xEA),
+                surface_1: Color32::from_rgb(0xFA, 0xF8, 0xF3),
+                surface_2: Color32::from_rgb(0xEB, 0xE8, 0xDF),
+                surface_3: Color32::from_rgb(0xE1, 0xDE, 0xD3),
+                surface_4: Color32::from_rgb(0xFF, 0xFE, 0xFA),
+                bg_void: Color32::from_rgb(0xF4, 0xF1, 0xEA),
+                bg_deep: Color32::from_rgb(0xE4, 0xE0, 0xD5),
+                bg_card: Color32::from_rgb(0xFA, 0xF8, 0xF3),
+                bg_elevated: Color32::from_rgb(0xEB, 0xE8, 0xDF),
+                bg_input: Color32::from_rgb(0xFF, 0xFE, 0xFB),
+                bg_chrome: Color32::from_rgba_unmultiplied(244, 241, 234, 246),
+                bg_glass: Color32::from_rgba_unmultiplied(250, 248, 243, 242),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(253, 251, 247, 249),
+                bg_tray: Color32::from_rgba_unmultiplied(233, 230, 221, 244),
+                hairline: Color32::from_rgb(0xBC, 0xBF, 0xB4),         // 乌丝栏细墨线色
                 specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                border_glass: Color32::from_rgb(0xC9, 0xCD, 0xC4),
-                border_glow: Color32::from_rgba_unmultiplied(45, 110, 104, 128),
-                accent_primary: Color32::from_rgb(0x2D, 0x6E, 0x68),   // 汝窑深青瓷
-                accent_secondary: Color32::from_rgb(0x3D, 0x5C, 0x7A), // 远山靛
-                accent_highlight: Color32::from_rgb(0x1F, 0x66, 0x61), // 深影青
-                accent_warm: Color32::from_rgb(0x8F, 0x4B, 0x08),      // 秋檀琥珀
-                semantic_ok: Color32::from_rgb(0x1B, 0x6B, 0x4F),      // 松石青绿
-                semantic_warn: Color32::from_rgb(0x94, 0x51, 0x09),    // 深秋琥珀
-                semantic_err: Color32::from_rgb(0xA8, 0x2E, 0x24),     // 朱砂警示红
-                semantic_info: Color32::from_rgb(0x2B, 0x54, 0x7E),    // 青花远山靛
-                semantic_accent_soft: Color32::from_rgba_unmultiplied(45, 110, 104, 28),
-                seal_red: Color32::from_rgb(0xB8, 0x43, 0x35),         // 朱砂篆印红
-                code_bg: Color32::from_rgb(0xEB, 0xEA, 0xE2),
-                code_text: Color32::from_rgb(0x1C, 0x24, 0x23),
-                text_primary: Color32::from_rgb(0x18, 0x1C, 0x1B),     // 松烟墨
-                text_secondary: Color32::from_rgb(0x3E, 0x48, 0x46),   // 淡松烟
-                text_muted: Color32::from_rgb(0x57, 0x62, 0x5F),       // 砚灰
+                border_glass: Color32::from_rgb(0xBA, 0xBE, 0xB2),
+                border_glow: Color32::from_rgba_unmultiplied(36, 106, 99, 128),
+                accent_primary: Color32::from_rgb(0x20, 0x62, 0x5B),   // 汝窑深青瓷 (>= 5.6:1)
+                accent_secondary: Color32::from_rgb(0x2F, 0x50, 0x70), // 远山深靛 (>= 6.6:1)
+                accent_highlight: Color32::from_rgb(0x1B, 0x5E, 0x58), // 深影青
+                accent_warm: Color32::from_rgb(0x82, 0x45, 0x08),      // 秋檀琥珀
+                semantic_ok: Color32::from_rgb(0x19, 0x63, 0x48),      // 松石青绿 (>= 5.9:1)
+                semantic_warn: Color32::from_rgb(0x87, 0x49, 0x08),    // 深秋琥珀 (>= 5.5:1)
+                semantic_err: Color32::from_rgb(0x9C, 0x2B, 0x21),     // 殷红警示 (>= 5.9:1)
+                semantic_info: Color32::from_rgb(0x24, 0x4D, 0x75),    // 青花深靛 (>= 6.8:1)
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(36, 106, 99, 28),
+                seal_red: Color32::from_rgb(0x9C, 0x2B, 0x21),
+                decor_seal: Color32::from_rgb(0xB8, 0x3E, 0x32),       // 正统朱砂篆印装饰色
+                decor_bookmark_primary: Color32::from_rgb(0x24, 0x6A, 0x63),
+                decor_bookmark_secondary: Color32::from_rgb(0xB8, 0x3E, 0x32),
+                decor_double_rim: Color32::from_rgba_unmultiplied(158, 162, 150, 96),
+                code_bg: Color32::from_rgb(0xEA, 0xE7, 0xDE),
+                code_text: Color32::from_rgb(0x1B, 0x22, 0x20),
+                text_primary: Color32::from_rgb(0x1E, 0x24, 0x21),     // 松烟墨 (~14:1)
+                text_secondary: Color32::from_rgb(0x3B, 0x46, 0x43),   // 淡松烟 (>= 7.5:1)
+                text_muted: Color32::from_rgb(0x54, 0x60, 0x5C),       // 砚灰
                 is_light: true,
                 use_chamfer: false,
                 chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 6.0,
+                border_width: 0.65,
+                double_border_inset: 0.0,
+                glass_refraction: 0.06,
+                noise_amount: 0.035,
+                floating_island_chrome: false,
                 ambient_mult: [1.02, 1.01, 0.98],
                 ambient_screen: [0.02, 0.04, 0.03],
             },
 
-            // ── 方向 B · 玄曜精密仪轨（极客碳黑 + 45° 斜切角） ──────────────
-            // 93% 零偏色纯碳黑灰 #060708 -> #0D0F12 -> #14171C -> #1D2128
-            // + 7% 翡翠玉青 #2ED4B5 / 冷电蓝 #69A9FF / 朱砂告警 #E5533D
-            ThemeId::KineticMonolith => ThemePalette {
+            // ── 08 · 白昼温室 · 建筑手账（白昼暖奶油活页纸 + 燕尾彩色书签） ────
+            // 暖奶油白 #F7F3EB / #FCF9F3 / #EDE8DE + 浓咖墨 #29241E + 深鼠尾草绿 #245F4A
+            // 陶土橙 #C46A45 与明亮鼠尾草绿 #4D8B71 置入 decor_* 供燕尾书签使用，前景语义色 100% >= 5.5:1
+            ThemeId::SunlitConservatory => ThemePalette {
                 id: self,
-                surface_0: Color32::from_rgb(0x06, 0x07, 0x08),
-                surface_1: Color32::from_rgb(0x0D, 0x0F, 0x12),
-                surface_2: Color32::from_rgb(0x14, 0x17, 0x1C),
-                surface_3: Color32::from_rgb(0x1D, 0x21, 0x28),
-                surface_4: Color32::from_rgb(0x26, 0x2B, 0x34),
-                bg_void: Color32::from_rgb(0x06, 0x07, 0x08),
-                bg_deep: Color32::from_rgb(0x04, 0x05, 0x06),
-                bg_card: Color32::from_rgb(0x0D, 0x0F, 0x12),
-                bg_elevated: Color32::from_rgb(0x14, 0x17, 0x1C),
-                bg_input: Color32::from_rgb(0x0A, 0x0C, 0x0E),
-                bg_chrome: Color32::from_rgba_unmultiplied(10, 12, 14, 244),
-                bg_glass: Color32::from_rgba_unmultiplied(13, 15, 18, 228),
-                bg_glass_strong: Color32::from_rgba_unmultiplied(17, 20, 24, 242),
-                bg_tray: Color32::from_rgba_unmultiplied(8, 10, 12, 238),
-                hairline: Color32::from_rgb(0x27, 0x2C, 0x35),
-                specular_rim: Color32::from_rgb(0xE8, 0xF0, 0xF6),
-                border_glass: Color32::from_rgb(0x27, 0x2C, 0x35),
-                border_glow: Color32::from_rgba_unmultiplied(46, 212, 181, 136),
-                accent_primary: Color32::from_rgb(0x2E, 0xD4, 0xB5),   // 翡翠玉青
-                accent_secondary: Color32::from_rgb(0x69, 0xA9, 0xFF), // 冷电蓝
-                accent_highlight: Color32::from_rgb(0x2E, 0xD4, 0xB5),
-                accent_warm: Color32::from_rgb(0xF2, 0xB6, 0x49),
-                semantic_ok: Color32::from_rgb(0x2E, 0xD4, 0xB5),
-                semantic_warn: Color32::from_rgb(0xF2, 0xB6, 0x49),
-                semantic_err: Color32::from_rgb(0xE5, 0x53, 0x3D),     // 朱砂告警
-                semantic_info: Color32::from_rgb(0x69, 0xA9, 0xFF),    // 冷电蓝
-                semantic_accent_soft: Color32::from_rgba_unmultiplied(46, 212, 181, 32),
-                seal_red: Color32::from_rgb(0xE5, 0x53, 0x3D),
-                code_bg: Color32::from_rgb(0x08, 0x0A, 0x0C),
-                code_text: Color32::from_rgb(0xE4, 0xEA, 0xF2),
-                text_primary: Color32::from_rgb(0xF1, 0xF3, 0xF6),
-                text_secondary: Color32::from_rgb(0xA7, 0xB0, 0xBC),
-                text_muted: Color32::from_rgb(0x7C, 0x85, 0x94),
+                surface_0: Color32::from_rgb(0xF7, 0xF3, 0xEB),
+                surface_1: Color32::from_rgb(0xFC, 0xF9, 0xF3),
+                surface_2: Color32::from_rgb(0xED, 0xE8, 0xDE),
+                surface_3: Color32::from_rgb(0xE3, 0xDC, 0xCF),
+                surface_4: Color32::from_rgb(0xFF, 0xFD, 0xF9),
+                bg_void: Color32::from_rgb(0xF7, 0xF3, 0xEB),
+                bg_deep: Color32::from_rgb(0xE8, 0xE1, 0xD3),
+                bg_card: Color32::from_rgb(0xFC, 0xF9, 0xF3),
+                bg_elevated: Color32::from_rgb(0xED, 0xE8, 0xDE),
+                bg_input: Color32::from_rgb(0xFF, 0xFD, 0xF9),
+                bg_chrome: Color32::from_rgba_unmultiplied(247, 243, 235, 246),
+                bg_glass: Color32::from_rgba_unmultiplied(252, 249, 243, 242),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(254, 252, 248, 250),
+                bg_tray: Color32::from_rgba_unmultiplied(236, 230, 219, 244),
+                hairline: Color32::from_rgb(0xD4, 0xCC, 0xBE),
+                specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                border_glass: Color32::from_rgb(0xD0, 0xC8, 0xBA),
+                border_glow: Color32::from_rgba_unmultiplied(62, 117, 94, 122),
+                accent_primary: Color32::from_rgb(0x24, 0x5F, 0x4A),   // 深鼠尾草绿 (>= 5.9:1)
+                accent_secondary: Color32::from_rgb(0x6E, 0x47, 0x26), // 烘焙胡桃木 (>= 6.4:1)
+                accent_highlight: Color32::from_rgb(0x1E, 0x5C, 0x46),
+                accent_warm: Color32::from_rgb(0x85, 0x46, 0x16),      // 焦糖暖棕
+                semantic_ok: Color32::from_rgb(0x1F, 0x63, 0x47),      // 花房深叶绿 (>= 5.8:1)
+                semantic_warn: Color32::from_rgb(0x84, 0x48, 0x0A),    // 琥珀茶棕 (>= 5.6:1)
+                semantic_err: Color32::from_rgb(0x9A, 0x2D, 0x22),     // 深赤陶红 (>= 5.9:1)
+                semantic_info: Color32::from_rgb(0x25, 0x4F, 0x73),    // 温室晴空深蓝 (>= 6.6:1)
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(62, 117, 94, 28),
+                seal_red: Color32::from_rgb(0x9A, 0x2D, 0x22),
+                decor_seal: Color32::from_rgb(0xC4, 0x6A, 0x45),       // 温暖赤陶印记色
+                decor_bookmark_primary: Color32::from_rgb(0xC4, 0x6A, 0x45),   // 赤陶橙燕尾书签
+                decor_bookmark_secondary: Color32::from_rgb(0x4D, 0x8B, 0x71), // 鼠尾草绿燕尾书签
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0xEC, 0xE6, 0xDB),
+                code_text: Color32::from_rgb(0x26, 0x21, 0x1B),
+                text_primary: Color32::from_rgb(0x29, 0x24, 0x1E),     // 浓咖墨 (~12.8:1)
+                text_secondary: Color32::from_rgb(0x4E, 0x45, 0x3B),   // 暖咖灰 (>= 7.1:1)
+                text_muted: Color32::from_rgb(0x68, 0x5D, 0x51),       // 亚麻灰棕
+                is_light: true,
+                use_chamfer: false,
+                chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 12.0,
+                border_width: 1.0,
+                double_border_inset: 0.0,
+                glass_refraction: 0.06,
+                noise_amount: 0.034,
+                floating_island_chrome: false,
+                ambient_mult: [1.03, 1.01, 0.96],
+                ambient_screen: [0.04, 0.03, 0.01],
+            },
+
+            // ── 09 · 星象仪轨 · 量子天文台（皇家深靛 + 6px 菱形切角 + 香槟金双细线） ──
+            // 皇家深靛 #070A18 -> #0D1228 -> #141C3B + 香槟星金 #E4C380 / 量子冰蓝 #52C7FF
+            ThemeId::AstrolabeLattice => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x07, 0x0A, 0x18),
+                surface_1: Color32::from_rgb(0x0D, 0x12, 0x28),
+                surface_2: Color32::from_rgb(0x14, 0x1C, 0x3B),
+                surface_3: Color32::from_rgb(0x1C, 0x27, 0x50),
+                surface_4: Color32::from_rgb(0x25, 0x33, 0x66),
+                bg_void: Color32::from_rgb(0x07, 0x0A, 0x18),
+                bg_deep: Color32::from_rgb(0x04, 0x06, 0x10),
+                bg_card: Color32::from_rgb(0x0D, 0x12, 0x28),
+                bg_elevated: Color32::from_rgb(0x14, 0x1C, 0x3B),
+                bg_input: Color32::from_rgb(0x0A, 0x0E, 0x20),
+                bg_chrome: Color32::from_rgba_unmultiplied(10, 14, 32, 242),
+                bg_glass: Color32::from_rgba_unmultiplied(13, 18, 40, 176),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(16, 23, 48, 200),
+                bg_tray: Color32::from_rgba_unmultiplied(8, 12, 27, 228),
+                hairline: Color32::from_rgb(0x3B, 0x38, 0x56),
+                specular_rim: Color32::from_rgb(0xF6, 0xE6, 0xC2),     // 香槟星辉迎光边
+                border_glass: Color32::from_rgb(0x46, 0x3F, 0x5C),
+                border_glow: Color32::from_rgba_unmultiplied(228, 195, 128, 142),
+                accent_primary: Color32::from_rgb(0xE4, 0xC3, 0x80),   // 香槟星金 (>= 9.5:1)
+                accent_secondary: Color32::from_rgb(0x52, 0xC7, 0xFF), // 量子冰蓝 (>= 8.8:1)
+                accent_highlight: Color32::from_rgb(0x9D, 0x82, 0xFF), // 星云紫
+                accent_warm: Color32::from_rgb(0xF0, 0xCB, 0x85),
+                semantic_ok: Color32::from_rgb(0x4E, 0xE0, 0xBA),
+                semantic_warn: Color32::from_rgb(0xF2, 0xC2, 0x65),
+                semantic_err: Color32::from_rgb(0xFF, 0x85, 0x8E),
+                semantic_info: Color32::from_rgb(0x52, 0xC7, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(228, 195, 128, 34),
+                seal_red: Color32::from_rgb(0xEE, 0x76, 0x7A),
+                decor_seal: Color32::from_rgb(0xE4, 0xC3, 0x80),
+                decor_bookmark_primary: Color32::from_rgb(0xE4, 0xC3, 0x80),
+                decor_bookmark_secondary: Color32::from_rgb(0x52, 0xC7, 0xFF),
+                decor_double_rim: Color32::from_rgba_unmultiplied(228, 195, 128, 136), // 内缩双金线
+                code_bg: Color32::from_rgb(0x08, 0x0C, 0x1D),
+                code_text: Color32::from_rgb(0xEA, 0xEE, 0xFF),
+                text_primary: Color32::from_rgb(0xF2, 0xF4, 0xFF),
+                text_secondary: Color32::from_rgb(0xAE, 0xB9, 0xDC),
+                text_muted: Color32::from_rgb(0x80, 0x8C, 0xB5),
                 is_light: false,
                 use_chamfer: true,
                 chamfer_px: 6.0,
-                ambient_mult: [0.96, 0.98, 0.98],
-                ambient_screen: [0.02, 0.05, 0.05],
+                chamfer_corners: [6.0, 6.0, 6.0, 6.0],
+                card_radius: 0.0,
+                border_width: 1.0,
+                double_border_inset: 3.5,
+                glass_refraction: 0.36,
+                noise_amount: 0.03,
+                floating_island_chrome: false,
+                ambient_mult: [0.96, 0.95, 1.06],
+                ambient_screen: [0.05, 0.05, 0.12],
             },
 
-            // ── 深海鲸歌 v2 重制版 ─────────────────────────────────────────
-            ThemeId::DeepSeekWhale => ThemePalette {
+            // ── 10 · 暖暮书斋 · 黄昏电车（暖烟紫红磨砂玻璃 + 落日橘金琥珀） ─────
+            // 暖烟紫红 #16111D -> #1F1829 -> #292036 + 暖霞白 #FDF4EC + 落日琥珀 #F49B60 / 暮云紫 #C4A1F5
+            ThemeId::GoldenDuskStudy => ThemePalette {
                 id: self,
-                surface_0: Color32::from_rgb(0x05, 0x0C, 0x18),
-                surface_1: Color32::from_rgb(0x0A, 0x16, 0x2B),
-                surface_2: Color32::from_rgb(0x10, 0x22, 0x40),
-                surface_3: Color32::from_rgb(0x16, 0x2E, 0x54),
-                surface_4: Color32::from_rgb(0x1D, 0x3B, 0x6B),
-                bg_void: Color32::from_rgb(0x05, 0x0C, 0x18),
-                bg_deep: Color32::from_rgb(0x03, 0x08, 0x12),
-                bg_card: Color32::from_rgb(0x0A, 0x16, 0x2B),
-                bg_elevated: Color32::from_rgb(0x10, 0x22, 0x40),
-                bg_input: Color32::from_rgb(0x07, 0x12, 0x24),
-                bg_chrome: Color32::from_rgba_unmultiplied(7, 17, 34, 240),
-                bg_glass: Color32::from_rgba_unmultiplied(10, 22, 43, 218),
-                bg_glass_strong: Color32::from_rgba_unmultiplied(12, 27, 52, 238),
-                bg_tray: Color32::from_rgba_unmultiplied(6, 14, 29, 232),
-                hairline: Color32::from_rgb(0x1E, 0x3A, 0x62),
-                specular_rim: Color32::from_rgb(0xDE, 0xF0, 0xFF),
-                border_glass: Color32::from_rgb(0x1E, 0x3A, 0x62),
-                border_glow: Color32::from_rgba_unmultiplied(90, 168, 255, 136),
-                accent_primary: Color32::from_rgb(0x5A, 0xA8, 0xFF),   // 清爽鲸歌蓝
-                accent_secondary: Color32::from_rgb(0x4A, 0xD2, 0xF8), // 海沫青蓝
-                accent_highlight: Color32::from_rgb(0x4C, 0xE0, 0xC6), // 深海磷光青
-                accent_warm: Color32::from_rgb(0xF0, 0xC0, 0x6D),      // 鎏金贝壳
-                semantic_ok: Color32::from_rgb(0x47, 0xDF, 0xAF),
-                semantic_warn: Color32::from_rgb(0xF2, 0xC1, 0x5E),
-                semantic_err: Color32::from_rgb(0xFF, 0x85, 0x85),
-                semantic_info: Color32::from_rgb(0x5A, 0xA8, 0xFF),
-                semantic_accent_soft: Color32::from_rgba_unmultiplied(90, 168, 255, 36),
-                seal_red: Color32::from_rgb(0xF0, 0x76, 0x6A),
-                code_bg: Color32::from_rgb(0x06, 0x10, 0x20),
-                code_text: Color32::from_rgb(0xE0, 0xEE, 0xFF),
-                text_primary: Color32::from_rgb(0xEF, 0xF6, 0xFF),
-                text_secondary: Color32::from_rgb(0xA6, 0xC4, 0xE6),
-                text_muted: Color32::from_rgb(0x78, 0x9B, 0xC4),
+                surface_0: Color32::from_rgb(0x16, 0x11, 0x1D),
+                surface_1: Color32::from_rgb(0x1F, 0x18, 0x29),
+                surface_2: Color32::from_rgb(0x29, 0x20, 0x36),
+                surface_3: Color32::from_rgb(0x35, 0x29, 0x45),
+                surface_4: Color32::from_rgb(0x41, 0x32, 0x54),
+                bg_void: Color32::from_rgb(0x16, 0x11, 0x1D),
+                bg_deep: Color32::from_rgb(0x0E, 0x0A, 0x14),
+                bg_card: Color32::from_rgb(0x1F, 0x18, 0x29),
+                bg_elevated: Color32::from_rgb(0x29, 0x20, 0x36),
+                bg_input: Color32::from_rgb(0x19, 0x13, 0x22),
+                bg_chrome: Color32::from_rgba_unmultiplied(24, 18, 33, 236),
+                bg_glass: Color32::from_rgba_unmultiplied(31, 24, 41, 168),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(37, 28, 49, 194),
+                bg_tray: Color32::from_rgba_unmultiplied(20, 15, 28, 224),
+                hairline: Color32::from_rgb(0x48, 0x37, 0x59),
+                specular_rim: Color32::from_rgb(0xFF, 0xE6, 0xCF),     // 夕阳金霞迎光边
+                border_glass: Color32::from_rgb(0x4C, 0x39, 0x5C),
+                border_glow: Color32::from_rgba_unmultiplied(244, 155, 96, 138),
+                accent_primary: Color32::from_rgb(0xF4, 0x9B, 0x60),   // 落日橘金琥珀 (>= 7.1:1)
+                accent_secondary: Color32::from_rgb(0xC4, 0xA1, 0xF5), // 暮云薰衣紫 (>= 7.0:1)
+                accent_highlight: Color32::from_rgb(0xFF, 0xB8, 0x7A), // 逆光暖金
+                accent_warm: Color32::from_rgb(0xF7, 0xB2, 0x6A),
+                semantic_ok: Color32::from_rgb(0x5C, 0xE0, 0xB8),
+                semantic_warn: Color32::from_rgb(0xF7, 0xBA, 0x58),
+                semantic_err: Color32::from_rgb(0xFF, 0x8C, 0x8C),
+                semantic_info: Color32::from_rgb(0x82, 0xBE, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(244, 155, 96, 38),
+                seal_red: Color32::from_rgb(0xF4, 0x7E, 0x78),
+                decor_seal: Color32::from_rgb(0xF0, 0x94, 0x58),
+                decor_bookmark_primary: Color32::from_rgb(0xF4, 0x9B, 0x60),
+                decor_bookmark_secondary: Color32::from_rgb(0xC4, 0xA1, 0xF5),
+                decor_double_rim: Color32::TRANSPARENT,
+                code_bg: Color32::from_rgb(0x18, 0x12, 0x20),
+                code_text: Color32::from_rgb(0xFB, 0xEC, 0xE1),
+                text_primary: Color32::from_rgb(0xFD, 0xF4, 0xEC),     // 暖霞白 (~14:1)
+                text_secondary: Color32::from_rgb(0xD5, 0xC2, 0xD1),   // 柔暮粉灰 (>= 8.8:1)
+                text_muted: Color32::from_rgb(0xA3, 0x8F, 0xA8),
                 is_light: false,
                 use_chamfer: false,
                 chamfer_px: 0.0,
-                ambient_mult: [0.88, 0.96, 1.08],
-                ambient_screen: [0.03, 0.09, 0.16],
+                chamfer_corners: [0.0; 4],
+                card_radius: 16.0,
+                border_width: 1.0,
+                double_border_inset: 0.0,
+                glass_refraction: 0.45,
+                noise_amount: 0.032,
+                floating_island_chrome: false,
+                ambient_mult: [1.06, 0.96, 0.94],
+                ambient_screen: [0.11, 0.06, 0.07],
             },
         }
     }
 }
 
 pub fn active_theme() -> ThemeId {
-    match ACTIVE_THEME.load(Ordering::Relaxed) {
-        1 => ThemeId::NeoCeladonEditorial,
-        2 => ThemeId::KineticMonolith,
-        3 => ThemeId::DeepSeekWhale,
-        _ => ThemeId::AstralLiquidGlass,
-    }
+    ThemeId::from_slot_index(ACTIVE_THEME.load(Ordering::Relaxed))
 }
 
 pub fn active_palette() -> ThemePalette {
     active_theme().palette()
 }
 
+#[allow(dead_code)]
+pub fn active_spec() -> ThemeSpec {
+    active_theme().spec()
+}
+
 pub fn set_active_theme(id: ThemeId) {
-    let code = match id {
-        ThemeId::AstralLiquidGlass => 0,
-        ThemeId::NeoCeladonEditorial => 1,
-        ThemeId::KineticMonolith => 2,
-        ThemeId::DeepSeekWhale => 3,
-    };
-    ACTIVE_THEME.store(code, Ordering::Relaxed);
+    ACTIVE_THEME.store(id.slot_index() as u8, Ordering::Relaxed);
 }
 
 /// WCAG 2.1 相对亮度计算（sRGB 线性化）。
@@ -516,7 +998,7 @@ pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
 }
 
 /// 强制 WCAG 2.1 自动对比度门禁校验：
-/// 遍历全部 4 个主题的所有 `(text_primary, text_secondary, semantic_ok, semantic_warn, semantic_err, semantic_info, accent_primary)`
+/// 遍历全部 **7 套旗舰主题**的所有 `(text_primary, text_secondary, semantic_ok, semantic_warn, semantic_err, semantic_info, accent_primary)`
 /// 在 `(surface_0, surface_1, surface_2)` 上，全部必须 `>= 4.5:1`，且主正文 `text_primary` 必须 `>= 7.0:1`。
 pub fn verify_all_themes_wcag_compliance() -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
@@ -641,16 +1123,21 @@ pub struct FontLoadReport {
     pub serif_font_name: Option<String>,
 }
 
-/// 构建默认夜间旗舰（`AstralLiquidGlass`）`egui::Visuals`。
+/// 构建默认开源夜间旗舰（`AbyssalBiolume`）`egui::Visuals`。
 pub fn build_dark_visuals() -> Visuals {
-    build_visuals_for(ThemeId::AstralLiquidGlass)
+    build_visuals_for(ThemeId::default())
 }
 
-/// 基于单一真相源 `ThemePalette` 统一构建四界 `egui::Visuals`（3 暗界严守暗玻璃亮度红线；白昼宣纸 >= 7:1 墨韵高对比度）。
+/// 基于单一真相源 `ThemePalette` 统一构建七曜 `egui::Visuals`（5 暗/暖暮界严守暗玻璃亮度红线；2 白昼界 >= 7:1 高对比度）。
 pub fn build_visuals_for(theme: ThemeId) -> Visuals {
     let tp = theme.palette();
-    let cr_win = CornerRadius::same(if tp.use_chamfer { 4 } else { 14 });
-    let cr_widget = CornerRadius::same(if tp.use_chamfer { 4 } else { 10 });
+    let base_r = tp.card_radius.clamp(4.0, 20.0).round() as u8;
+    let cr_win = CornerRadius::same(if tp.use_chamfer { 4 } else { base_r });
+    let cr_widget = CornerRadius::same(if tp.use_chamfer {
+        4
+    } else {
+        base_r.min(10)
+    });
 
     if tp.is_light {
         let mut v = Visuals::light();
@@ -669,19 +1156,19 @@ pub fn build_visuals_for(theme: ThemeId) -> Visuals {
         v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 200));
 
         v.window_corner_radius = cr_win;
-        v.window_stroke = Stroke::new(1.0_f32, tp.hairline);
+        v.window_stroke = Stroke::new(tp.border_width, tp.hairline);
         v.menu_corner_radius = cr_widget;
         v.window_shadow = Shadow {
             offset: [0, 8],
             blur: 24,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x18, 0x24, 0x22, 0x22),
+            color: Color32::from_rgba_unmultiplied(0x18, 0x20, 0x1E, 0x20),
         };
         v.popup_shadow = Shadow {
             offset: [0, 5],
             blur: 16,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(0x18, 0x24, 0x22, 0x1E),
+            color: Color32::from_rgba_unmultiplied(0x18, 0x20, 0x1E, 0x1B),
         };
         v.text_cursor.stroke = Stroke::new(1.5_f32, tp.accent_primary);
         v.resize_corner_size = 8.0;
@@ -692,28 +1179,32 @@ pub fn build_visuals_for(theme: ThemeId) -> Visuals {
         v.widgets.noninteractive.bg_fill = tp.surface_1;
         v.widgets.noninteractive.weak_bg_fill = tp.surface_0;
         v.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180));
+            Stroke::new(tp.border_width, palette::with_alpha(tp.hairline, 180));
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tp.text_secondary);
         v.widgets.noninteractive.corner_radius = cr_widget;
         v.widgets.noninteractive.expansion = 0.0;
 
         v.widgets.inactive.bg_fill = tp.surface_2;
-        v.widgets.inactive.weak_bg_fill = palette::mix_color(tp.surface_1, tp.surface_2, 0.65, 255);
-        v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, tp.hairline);
+        v.widgets.inactive.weak_bg_fill =
+            palette::mix_color(tp.surface_1, tp.surface_2, 0.65, 255);
+        v.widgets.inactive.bg_stroke = Stroke::new(tp.border_width, tp.hairline);
         v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, tp.text_primary);
         v.widgets.inactive.corner_radius = cr_widget;
         v.widgets.inactive.expansion = 0.0;
 
         v.widgets.hovered.bg_fill = tp.surface_3;
-        v.widgets.hovered.weak_bg_fill = palette::mix_color(tp.surface_2, tp.surface_3, 0.65, 255);
+        v.widgets.hovered.weak_bg_fill =
+            palette::mix_color(tp.surface_2, tp.surface_3, 0.65, 255);
         v.widgets.hovered.bg_stroke =
             Stroke::new(1.1_f32, palette::with_alpha(tp.accent_primary, 204));
         v.widgets.hovered.fg_stroke = Stroke::new(1.1_f32, tp.text_primary);
         v.widgets.hovered.corner_radius = cr_widget;
         v.widgets.hovered.expansion = 0.3;
 
-        v.widgets.active.bg_fill = palette::mix_color(tp.surface_2, tp.accent_primary, 0.14, 255);
-        v.widgets.active.weak_bg_fill = palette::mix_color(tp.surface_2, tp.accent_primary, 0.10, 255);
+        v.widgets.active.bg_fill =
+            palette::mix_color(tp.surface_2, tp.accent_primary, 0.14, 255);
+        v.widgets.active.weak_bg_fill =
+            palette::mix_color(tp.surface_2, tp.accent_primary, 0.10, 255);
         v.widgets.active.bg_stroke = Stroke::new(1.25_f32, tp.accent_primary);
         v.widgets.active.fg_stroke = Stroke::new(1.2_f32, tp.text_primary);
         v.widgets.active.corner_radius = cr_widget;
@@ -742,11 +1233,11 @@ pub fn build_visuals_for(theme: ThemeId) -> Visuals {
     v.warn_fg_color = tp.semantic_warn;
     v.error_fg_color = tp.semantic_err;
 
-    v.selection.bg_fill = palette::mix_color(tp.surface_2, tp.accent_primary, 0.28, 152);
+    v.selection.bg_fill = palette::mix_color(tp.surface_2, tp.accent_primary, 0.24, 152);
     v.selection.stroke = Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 198));
 
     v.window_corner_radius = cr_win;
-    v.window_stroke = Stroke::new(1.0_f32, tp.hairline);
+    v.window_stroke = Stroke::new(tp.border_width, tp.hairline);
     v.menu_corner_radius = cr_widget;
     v.window_shadow = Shadow {
         offset: [0, 10],
@@ -841,7 +1332,8 @@ pub fn bold_family_for(ctx: &egui::Context) -> FontFamily {
     }
     let ready_id = egui::Id::new(FONT_FAMILIES_READY_KEY);
     if ctx.data(|d| d.get_temp::<bool>(ready_id).unwrap_or(false))
-        && ctx.fonts(|f| f.families().iter().any(|fam| *fam == font_family_bold()))
+        && ctx
+            .fonts(|f| f.families().iter().any(|fam| *fam == font_family_bold()))
     {
         ctx.data_mut(|d| d.insert_temp(active_id, true));
         return font_family_bold();
@@ -858,7 +1350,8 @@ pub fn serif_family_for(ctx: &egui::Context) -> FontFamily {
     }
     let ready_id = egui::Id::new(FONT_FAMILIES_READY_KEY);
     if ctx.data(|d| d.get_temp::<bool>(ready_id).unwrap_or(false))
-        && ctx.fonts(|f| f.families().iter().any(|fam| *fam == font_family_serif()))
+        && ctx
+            .fonts(|f| f.families().iter().any(|fam| *fam == font_family_serif()))
     {
         ctx.data_mut(|d| d.insert_temp(active_id, true));
         return font_family_serif();
@@ -880,15 +1373,17 @@ pub fn apply_theme_for(ctx: &egui::Context, theme: ThemeId) {
     style
         .text_styles
         .insert(TextStyle::Body, FontId::proportional(type_scale::BODY));
-    style
-        .text_styles
-        .insert(TextStyle::Button, FontId::proportional(type_scale::CAPTION));
+    style.text_styles.insert(
+        TextStyle::Button,
+        FontId::proportional(type_scale::CAPTION),
+    );
     style
         .text_styles
         .insert(TextStyle::Small, FontId::proportional(type_scale::MICRO));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(type_scale::CAPTION));
+    style.text_styles.insert(
+        TextStyle::Monospace,
+        FontId::monospace(type_scale::CAPTION),
+    );
 
     style.spacing.item_spacing = vec2(10.0, 8.0);
     style.spacing.button_padding = vec2(12.0, 6.0);
@@ -1032,7 +1527,7 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> FontLoadReport {
     report
 }
 
-/// 主题自适应玻璃卡片容器（自动跟随一母多相四界色板与切角圆角语义）。
+/// 主题自适应玻璃卡片容器（自动跟随七曜色板与切角圆角语义）。
 pub fn glass_card_frame(accent: Option<Color32>) -> Frame {
     let tp = active_palette();
     let stroke_color = accent
@@ -1048,10 +1543,11 @@ pub fn glass_card_frame(accent: Option<Color32>) -> Frame {
             )
         })
         .unwrap_or(tp.bg_glass_strong);
-    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 14 });
+    let r = tp.card_radius.clamp(4.0, 20.0).round() as u8;
+    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { r });
     Frame::NONE
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke_color))
+        .stroke(Stroke::new(tp.border_width, stroke_color))
         .corner_radius(cr)
         .inner_margin(Margin::same(15))
 }
@@ -1091,7 +1587,7 @@ pub fn metric_tile(
     accent: Color32,
 ) {
     let tp = active_palette();
-    glass_card_frame(Some(accent)).show(ui, |ui| {
+    crate::ui_kit::block_card(ui, &tp, Some(accent), |ui| {
         ui.set_min_width(184.0);
         ui.vertical(|ui| {
             ui.label(
@@ -1121,10 +1617,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wcag_gate_all_four_themes_all_semantic_tokens_pass() {
+    fn default_theme_is_open_source_abyssal_biolume() {
+        assert_eq!(ThemeId::default(), ThemeId::AbyssalBiolume);
+        assert_eq!(ThemeId::ALL.len(), 7);
+        assert_eq!(ThemeId::from_str_id("unknown-random-theme"), ThemeId::AbyssalBiolume);
+    }
+
+    #[test]
+    fn wcag_gate_all_seven_themes_all_semantic_tokens_pass() {
         if let Err(violations) = verify_all_themes_wcag_compliance() {
             panic!(
-                "WCAG 2.1 contrast gate failed with {} violations:\n{}",
+                "WCAG 2.1 contrast gate failed across 7 themes with {} violations:\n{}",
                 violations.len(),
                 violations.join("\n")
             );
@@ -1134,18 +1637,24 @@ mod tests {
     #[test]
     fn theme_id_backward_compatible_serde_and_from_str() {
         let cases: &[(&str, ThemeId)] = &[
-            ("\"yanqing_obsidian\"", ThemeId::AstralLiquidGlass),
-            ("\"yanqing-obsidian\"", ThemeId::AstralLiquidGlass),
-            ("\"moonlight_glass\"", ThemeId::AstralLiquidGlass),
-            ("\"moonlight-glass\"", ThemeId::AstralLiquidGlass),
-            ("\"astral-liquid-glass\"", ThemeId::AstralLiquidGlass),
+            ("\"abyssal-biolume\"", ThemeId::AbyssalBiolume),
+            ("\"deepseek_whale\"", ThemeId::AbyssalBiolume),
+            ("\"deepseek-whale\"", ThemeId::AbyssalBiolume),
+            ("\"obsidian-prism\"", ThemeId::ObsidianPrism),
+            ("\"kinetic_monolith\"", ThemeId::ObsidianPrism),
+            ("\"kinetic-monolith\"", ThemeId::ObsidianPrism),
+            ("\"spatial-astral-study\"", ThemeId::SpatialAstralStudy),
+            ("\"yanqing_obsidian\"", ThemeId::SpatialAstralStudy),
+            ("\"yanqing-obsidian\"", ThemeId::SpatialAstralStudy),
+            ("\"moonlight_glass\"", ThemeId::SpatialAstralStudy),
+            ("\"moonlight-glass\"", ThemeId::SpatialAstralStudy),
+            ("\"astral-liquid-glass\"", ThemeId::SpatialAstralStudy),
             ("\"celadon_light\"", ThemeId::NeoCeladonEditorial),
             ("\"celadon-light\"", ThemeId::NeoCeladonEditorial),
             ("\"neo-celadon-editorial\"", ThemeId::NeoCeladonEditorial),
-            ("\"kinetic_monolith\"", ThemeId::KineticMonolith),
-            ("\"kinetic-monolith\"", ThemeId::KineticMonolith),
-            ("\"deepseek_whale\"", ThemeId::DeepSeekWhale),
-            ("\"deepseek-whale\"", ThemeId::DeepSeekWhale),
+            ("\"sunlit-conservatory\"", ThemeId::SunlitConservatory),
+            ("\"astrolabe-lattice\"", ThemeId::AstrolabeLattice),
+            ("\"golden-dusk-study\"", ThemeId::GoldenDuskStudy),
         ];
         for &(json_str, expected) in cases {
             let parsed: ThemeId = serde_json::from_str(json_str)
@@ -1153,11 +1662,22 @@ mod tests {
             assert_eq!(parsed, expected, "serde mismatch for {json_str}");
         }
 
-        assert_eq!(ThemeId::from_str_id("yanqing_obsidian"), ThemeId::AstralLiquidGlass);
-        assert_eq!(ThemeId::from_str_id("moonlight_glass"), ThemeId::AstralLiquidGlass);
+        assert_eq!(ThemeId::from_str_id("yanqing_obsidian"), ThemeId::SpatialAstralStudy);
+        assert_eq!(ThemeId::from_str_id("moonlight_glass"), ThemeId::SpatialAstralStudy);
         assert_eq!(ThemeId::from_str_id("celadon_light"), ThemeId::NeoCeladonEditorial);
-        assert_eq!(ThemeId::from_str_id("deepseek_whale"), ThemeId::DeepSeekWhale);
-        assert_eq!(ThemeId::from_str_id("kinetic_monolith"), ThemeId::KineticMonolith);
+        assert_eq!(ThemeId::from_str_id("deepseek_whale"), ThemeId::AbyssalBiolume);
+        assert_eq!(ThemeId::from_str_id("kinetic_monolith"), ThemeId::ObsidianPrism);
+        assert_eq!(ThemeId::from_str_id("sunlit-conservatory"), ThemeId::SunlitConservatory);
+        assert_eq!(ThemeId::from_str_id("astrolabe-lattice"), ThemeId::AstrolabeLattice);
+        assert_eq!(ThemeId::from_str_id("golden-dusk-study"), ThemeId::GoldenDuskStudy);
+
+        // 校验全部 7 套新主题序列化再反序列化闭环无损
+        for theme in ThemeId::ALL {
+            let encoded = serde_json::to_string(&theme).unwrap();
+            let decoded: ThemeId = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, theme);
+            assert_eq!(ThemeId::from_str_id(theme.as_str()), theme);
+        }
     }
 
     #[test]
@@ -1177,14 +1697,32 @@ mod tests {
     }
 
     #[test]
-    fn kinetic_monolith_has_chamfer_and_celadon_is_light() {
-        let mono = ThemeId::KineticMonolith.palette();
-        assert!(mono.use_chamfer);
-        assert!(mono.chamfer_px > 0.0);
-        assert!(!mono.is_light);
+    fn seven_themes_geometry_and_light_dark_flags_match_specs() {
+        let prism = ThemeId::ObsidianPrism.palette();
+        assert!(prism.use_chamfer);
+        assert!(prism.chamfer_px > 0.0);
+        assert!(!prism.is_light);
+
+        let astrolabe = ThemeId::AstrolabeLattice.palette();
+        assert!(astrolabe.use_chamfer);
+        assert_eq!(astrolabe.chamfer_corners, [6.0, 6.0, 6.0, 6.0]);
+        assert!(astrolabe.double_border_inset > 1.0);
+        assert!(!astrolabe.is_light);
+
+        let astral = ThemeId::SpatialAstralStudy.palette();
+        assert!(astral.floating_island_chrome);
+        assert!((astral.card_radius - 20.0).abs() < 0.01);
 
         let cel = ThemeId::NeoCeladonEditorial.palette();
         assert!(cel.is_light);
         assert!(!cel.use_chamfer);
+        assert!(cel.border_width < 0.8);
+
+        let sunlit = ThemeId::SunlitConservatory.palette();
+        assert!(sunlit.is_light);
+        assert!(!sunlit.use_chamfer);
+
+        let dusk = ThemeId::GoldenDuskStudy.palette();
+        assert!(!dusk.is_light);
     }
 }

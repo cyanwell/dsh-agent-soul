@@ -37,8 +37,9 @@ use crate::models::{
     SwarmOverviewResponse, TeamInstanceDetailResponse, TeamInstanceItem, TeamOverviewResponse,
     TieredStorageHealthResponse, VitalsResponse,
 };
-use crate::theme::{active_palette, palette};
-use crate::ui_kit::{paint_icon, IconKind};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::ui_kit::{paint_icon, paint_obsidian_micro_brackets, IconKind};
 use egui::text::LayoutJob;
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin,
@@ -2059,7 +2060,7 @@ pub(super) fn themed_glass_card(
     crate::ui_kit::block_card(ui, &tp, accent, add_contents);
 }
 
-/// 左侧带 3px 语义色发光竖条的高定暗玻璃卡片（自动跟随双主题底色与边框）。
+/// 左侧带 3px 抗锯齿语义色柱的七曜 SDF 语义卡片（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
 pub(super) fn render_semantic_accent_card(
     ui: &mut Ui,
     accent: Color32,
@@ -2067,86 +2068,64 @@ pub(super) fn render_semantic_accent_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
+    let cur_theme = active_theme();
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin {
-            left: 19,
+            left: 18,
             right: 14,
-            top: 12,
-            bottom: 12,
+            top: 11,
+            bottom: 11,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let cr = CornerRadius::same(13);
-    let tint = if highlighted { 0.09 } else { 0.045 };
-    let fill = palette::mix_color(tp.bg_card, accent, tint, if highlighted { 236 } else { 226 });
-    let border_col = palette::mix_color(
-        tp.border_glass,
+    let tint = if highlighted {
+        if tp.is_light { 0.055 } else { 0.095 }
+    } else if tp.is_light {
+        0.02
+    } else {
+        0.045
+    };
+    let fill = palette::mix_color(
+        tp.bg_glass_strong,
         accent,
-        if highlighted { 0.72 } else { 0.36 },
-        if highlighted { 195 } else { 138 },
-    );
-
-    let mut shapes = Vec::with_capacity(8);
-    shapes.push(Shape::rect_filled(
-        rect.expand2(vec2(1.0, 1.8)).translate(vec2(0.0, 2.2)),
-        CornerRadius::same(14),
+        tint,
         if tp.is_light {
-            Color32::from_rgba_unmultiplied(26, 38, 34, 24)
+            if highlighted { 248 } else { 242 }
+        } else if highlighted {
+            228
         } else {
-            Color32::from_rgba_unmultiplied(2, 4, 10, 84)
+            212
         },
-    ));
-    shapes.push(Shape::rect_filled(rect, cr, fill));
-    if rect.width() > 36.0 {
-        let inset = 16.0_f32.min(rect.width() * 0.18);
-        shapes.push(Shape::line_segment(
-            [
-                pos2(rect.left() + inset, rect.top() + 1.0),
-                pos2(rect.right() - inset, rect.top() + 1.0),
-            ],
-            Stroke::new(
-                1.0_f32,
-                palette::mix_color(
-                    crate::theme::active_palette().specular_rim,
-                    accent,
-                    0.45,
-                    if highlighted { 112 } else { 64 },
-                ),
-            ),
-        ));
+    );
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        None,
+        Some(fill),
+        Some(accent),
+        Some(accent),
+        highlighted,
+        ui.ctx().input(|i| i.pointer.hover_pos()),
+    );
+    st.left_bar_width = 3.0;
+    if highlighted {
+        st.border_color = palette::mix_color(tp.border_glass, accent, 0.62, 215);
     }
-    shapes.push(Shape::rect_stroke(
-        rect,
-        cr,
-        Stroke::new(if highlighted { 1.25_f32 } else { 1.0_f32 }, border_col),
-        StrokeKind::Inside,
-    ));
-    if rect.height() > 16.0 {
-        let bar_top = rect.top() + 8.0;
-        let bar_bot = rect.bottom() - 8.0;
-        let bar_rect = Rect::from_min_max(
-            pos2(rect.left() + 4.5, bar_top),
-            pos2(rect.left() + 7.5, bar_bot),
+    if tp.glass_refraction > 0.02 {
+        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    }
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &st);
+    if cur_theme == ThemeId::ObsidianPrism {
+        paint_obsidian_micro_brackets(
+            ui.painter(),
+            rect,
+            palette::with_alpha(accent, if highlighted { 215 } else { 125 }),
+            7.0,
         );
-        shapes.push(Shape::rect_filled(
-            bar_rect.expand2(vec2(2.2, 2.0)),
-            CornerRadius::same(4),
-            palette::with_alpha(accent, if highlighted { 64 } else { 38 }),
-        ));
-        shapes.push(Shape::rect_filled(bar_rect, CornerRadius::same(2), accent));
-        let core_h = (bar_bot - bar_top) * 0.46;
-        let core_rect = Rect::from_center_size(bar_rect.center(), vec2(1.2, core_h.max(4.0)));
-        shapes.push(Shape::rect_filled(
-            core_rect,
-            CornerRadius::same(1),
-            palette::with_alpha(crate::theme::active_palette().specular_rim, if highlighted { 165 } else { 110 }),
-        ));
     }
-    ui.painter().set(bg_slot, Shape::Vec(shapes));
 }
 
 pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, elapsed: f32) {
@@ -2516,9 +2495,18 @@ pub(super) fn render_segmented_glass_bar_wrapped(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
-        .inner_margin(Margin::symmetric(8, 5))
+        .inner_margin(if is_editorial {
+            Margin::symmetric(2, 5)
+        } else {
+            Margin::symmetric(8, 5)
+        })
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -2527,27 +2515,31 @@ pub(super) fn render_segmented_glass_bar_wrapped(
             });
         });
     let rect = inner.response.rect;
-    let cr = CornerRadius::same(14);
-    let mut shapes = vec![
-        Shape::rect_filled(rect, cr, tp.bg_glass_strong),
-        Shape::rect_stroke(
-            rect,
-            cr,
-            Stroke::new(1.0_f32, palette::mix_color(tp.border_glass, accent, 0.34, 150)),
-            StrokeKind::Inside,
-        ),
-    ];
-    if rect.width() > 36.0 {
-        let inset = 14.0_f32.min(rect.width() * 0.2);
-        shapes.push(Shape::line_segment(
-            [
-                pos2(rect.left() + inset, rect.top() + 1.0),
-                pos2(rect.right() - inset, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, palette::mix_color(crate::theme::active_palette().specular_rim, accent, 0.4, 72)),
-        ));
+    if is_editorial {
+        // 03 天青 / 08 白昼温室：告别胖圆角托盘，改用清爽通栏宣纸底 + 0.65px 乌丝栏底线
+        ui.painter().set(
+            bg_slot,
+            Shape::line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 200)),
+            ),
+        );
+    } else {
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+            Some(tp.bg_glass_strong),
+            Some(accent),
+            None,
+            true,
+            None,
+        );
+        st.shadow_blur = 6.0;
+        if tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &st);
     }
-    ui.painter().set(bg_slot, Shape::Vec(shapes));
 }
 
 pub(super) fn filter_chip(
@@ -2597,16 +2589,25 @@ pub(super) fn render_kpi_glass_tile(
 
 pub(super) fn render_mini_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     let tp = active_palette();
-    Frame::NONE
-        .fill(palette::with_alpha(tp.bg_input, 190))
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 120)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(9, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
-            ui.label(crate::ui_kit::bold_text(value, 14.0, color));
-        });
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE.inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
+        ui.label(crate::ui_kit::bold_text(value, 14.0, color));
+    });
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 9.0 }),
+        Some(palette::with_alpha(tp.bg_input, if tp.is_light { 232 } else { 196 })),
+        Some(color),
+        None,
+        false,
+        None,
+    );
+    st.shadow_blur = 0.0;
+    st.shadow_color = Color32::TRANSPARENT;
+    st.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
 }
 
 pub(super) fn render_empty_glass_notice(

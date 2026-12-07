@@ -467,7 +467,16 @@ pub fn discover_assets(app_root: Option<&Path>) -> AssetManifest {
 }
 
 /// 编译期内嵌的官方应用图标（256x256 PNG），避免依赖外部磁盘路径或默认系统白纸图标。
-const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../build/assets/agentsoul-256.png");
+pub const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../build/assets/agentsoul-256.png");
+
+/// 将编译期内嵌的官方默认大肥鱼图标 PNG 解码为 `egui::ColorImage`，供顶栏左上角品牌图标无磁盘兜底。
+pub fn load_embedded_app_icon_color_image() -> Option<egui::ColorImage> {
+    let icon = decode_icon_png(EMBEDDED_APP_ICON_PNG)?;
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    ))
+}
 
 /// 将编译期内嵌的官方默认大肥鱼图标 PNG 解码为 RGBA8 `egui::IconData`，
 /// 供主程序入口 `ViewportBuilder::default().with_icon(...)` 挂载窗口与任务栏图标。

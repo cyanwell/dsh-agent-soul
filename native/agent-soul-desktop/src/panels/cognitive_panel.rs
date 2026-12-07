@@ -621,38 +621,34 @@ pub fn render_cognitive_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                             "cognitive" | "feedback" => tp.accent_highlight,
                             _ => tp.accent_secondary,
                         };
-                        Frame::NONE
-                            .fill(palette::with_alpha(tp.surface_2, 190))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    semantic_badge(ui, &tp, &ev.source, col);
-                                    if !ev.event_type.is_empty() {
-                                        semantic_badge(ui, &tp, &ev.event_type, tp.text_secondary);
-                                    }
-                                    ui.label(bold_text(
-                                        truncate_chars(&ev.title, 44),
-                                        type_scale::CAPTION,
-                                        tp.text_primary,
-                                    ));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(mono_meta(
-                                            short_iso(ev.at.as_deref().unwrap_or("")),
-                                            type_scale::MICRO,
-                                            tp.text_muted,
-                                        ));
-                                    });
-                                });
-                                if !ev.summary.trim().is_empty() {
-                                    ui.add_space(3.0);
-                                    ui.label(
-                                        RichText::new(truncate_chars(&ev.summary, 140))
-                                            .size(type_scale::MICRO)
-                                            .color(tp.text_secondary),
-                                    );
+                        super::render_semantic_accent_card(ui, col, false, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                semantic_badge(ui, &tp, &ev.source, col);
+                                if !ev.event_type.is_empty() {
+                                    semantic_badge(ui, &tp, &ev.event_type, tp.text_secondary);
                                 }
+                                ui.label(bold_text(
+                                    truncate_chars(&ev.title, 44),
+                                    type_scale::CAPTION,
+                                    tp.text_primary,
+                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(mono_meta(
+                                        short_iso(ev.at.as_deref().unwrap_or("")),
+                                        type_scale::MICRO,
+                                        tp.text_muted,
+                                    ));
+                                });
                             });
+                            if !ev.summary.trim().is_empty() {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(truncate_chars(&ev.summary, 140))
+                                        .size(type_scale::MICRO)
+                                        .color(tp.text_secondary),
+                                );
+                            }
+                        });
                         ui.add_space(4.0);
                     }
                 }

@@ -20,7 +20,7 @@ use crate::ui_kit::{
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
-    Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui,
 };
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -2159,19 +2159,16 @@ fn paint_starmap_hover_tooltip(
     y = y.clamp(canvas.top() + 8.0, (canvas.bottom() - box_h - 8.0).max(canvas.top() + 8.0));
 
     let tip_rect = Rect::from_min_size(pos2(x, y), vec2(box_w, box_h));
-    let cr = CornerRadius::same(11);
-    painter.rect_filled(
-        tip_rect.expand(1.5),
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(2, 4, 10, 128),
+    let tip_st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
+        &tp,
+        None,
+        Some(tp.bg_glass_strong),
+        Some(accent),
+        Some(accent),
+        true,
+        None,
     );
-    painter.rect_filled(tip_rect, cr, tp.bg_glass_strong);
-    painter.rect_stroke(
-        tip_rect,
-        cr,
-        Stroke::new(1.1_f32, palette::with_alpha(accent, 185)),
-        StrokeKind::Inside,
-    );
+    crate::soul_gfx::paint_sdf_surface(painter, tip_rect, &tip_st);
 
     let left_x = tip_rect.left() + 11.0;
     painter.text(

@@ -8,8 +8,10 @@ _verify/
 *.bak*
 node_modules/
 tools/_*.mjs
+tools/_*.png
 tools/*tmp*.mjs
 tools/tmp-*
+src/web/avatars/soulrig/*.soulrig
 /bin/agent-soul-kernel.exe
 /*.mjs
 

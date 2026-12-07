@@ -73,8 +73,8 @@ impl GalaxyDimension {
 
     pub fn themed_color(self, theme: ThemeId) -> Color32 {
         match theme {
-            ThemeId::AstralLiquidGlass => self.base_color(),
-            ThemeId::DeepSeekWhale => match self {
+            ThemeId::SpatialAstralStudy => self.base_color(),
+            ThemeId::AbyssalBiolume => match self {
                 Self::Echo => Color32::from_rgb(0x4A, 0xD2, 0xF8),       // 海沫青
                 Self::Vital => Color32::from_rgb(0x5A, 0xA8, 0xFF),      // 清爽鲸歌蓝
                 Self::Capability => Color32::from_rgb(0xF0, 0xC0, 0x6D), // 鎏金贝壳
@@ -82,7 +82,7 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0x4C, 0xE0, 0xC6),        // 深海磷光青
                 Self::Events => Color32::from_rgb(0x60, 0xA5, 0xFA),     // 蔚蓝星潮
             },
-            ThemeId::KineticMonolith => match self {
+            ThemeId::ObsidianPrism => match self {
                 Self::Echo => Color32::from_rgb(0x69, 0xA9, 0xFF),       // 冷电蓝
                 Self::Vital => Color32::from_rgb(0x2E, 0xD4, 0xB5),      // 翡翠玉青
                 Self::Capability => Color32::from_rgb(0xF2, 0xB6, 0x49), // 精密琥珀
@@ -97,6 +97,30 @@ impl GalaxyDimension {
                 Self::Archive => Color32::from_rgb(0x1F, 0x66, 0x61),    // 深影青
                 Self::Ops => Color32::from_rgb(0x1B, 0x6B, 0x4F),        // 松石青绿
                 Self::Events => Color32::from_rgb(0xB8, 0x43, 0x35),     // 朱砂篆印红
+            },
+            ThemeId::SunlitConservatory => match self {
+                Self::Echo => Color32::from_rgb(0x2E, 0x6A, 0x52),       // 鼠尾草绿
+                Self::Vital => Color32::from_rgb(0x23, 0x6D, 0x48),      // 温室叶绿
+                Self::Capability => Color32::from_rgb(0x8C, 0x52, 0x32), // 陶土暖棕
+                Self::Archive => Color32::from_rgb(0x2B, 0x5E, 0x7A),    // 晴空靛青
+                Self::Ops => Color32::from_rgb(0x3A, 0x6B, 0x4C),        // 苔藓青
+                Self::Events => Color32::from_rgb(0xB5, 0x44, 0x34),     // 浆果红
+            },
+            ThemeId::AstrolabeLattice => match self {
+                Self::Echo => Color32::from_rgb(0x7B, 0xB6, 0xFF),       // 天球星蓝
+                Self::Vital => Color32::from_rgb(0xE5, 0xBD, 0x68),      // 香槟星盘金
+                Self::Capability => Color32::from_rgb(0xF0, 0xCB, 0x7E), // 黄铜指针金
+                Self::Archive => Color32::from_rgb(0x9D, 0xB4, 0xE8),    // 银盘蓝灰
+                Self::Ops => Color32::from_rgb(0x47, 0xD6, 0xAD),        // 翠玉刻度
+                Self::Events => Color32::from_rgb(0xE8, 0x8A, 0x5A),     // 赤纬暖金
+            },
+            ThemeId::GoldenDuskStudy => match self {
+                Self::Echo => Color32::from_rgb(0xF5, 0xAD, 0x56),       // 落日橘金
+                Self::Vital => Color32::from_rgb(0xFB, 0xBF, 0x68),      // 暖灯琥珀
+                Self::Capability => Color32::from_rgb(0xD8, 0x96, 0xFF), // 暮云薰衣草
+                Self::Archive => Color32::from_rgb(0xF4, 0x97, 0x8E),    // 晚霞珊瑚
+                Self::Ops => Color32::from_rgb(0x5E, 0xDB, 0xA8),        // 暮林薄荷
+                Self::Events => Color32::from_rgb(0xFF, 0x8C, 0x69),     // 余晖暖橙
             },
         }
     }
@@ -508,15 +532,18 @@ fn draw_deep_space_backdrop(
             Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha),
         );
         let veil = match theme {
-            ThemeId::DeepSeekWhale => Color32::from_rgba_unmultiplied(5, 12, 24, 108),
-            ThemeId::KineticMonolith => Color32::from_rgba_unmultiplied(6, 7, 8, 122),
+            ThemeId::AbyssalBiolume => Color32::from_rgba_unmultiplied(5, 12, 24, 108),
+            ThemeId::ObsidianPrism => Color32::from_rgba_unmultiplied(6, 7, 8, 122),
             ThemeId::NeoCeladonEditorial => Color32::from_rgba_unmultiplied(245, 243, 238, 96),
-            ThemeId::AstralLiquidGlass => Color32::from_rgba_unmultiplied(7, 9, 15, 104),
+            ThemeId::SunlitConservatory => Color32::from_rgba_unmultiplied(251, 248, 241, 96),
+            ThemeId::SpatialAstralStudy => Color32::from_rgba_unmultiplied(7, 9, 15, 104),
+            ThemeId::AstrolabeLattice => Color32::from_rgba_unmultiplied(8, 13, 26, 110),
+            ThemeId::GoldenDuskStudy => Color32::from_rgba_unmultiplied(22, 13, 20, 108),
         };
         painter.rect_filled(rect, CornerRadius::ZERO, veil);
     }
 
-    // 大气散射柔云（四界自适应）
+    // 大气散射柔云（七曜自适应）
     let max_r = rect.width().max(rect.height()) * 0.62;
     let tp_stage = theme.palette();
     let tint = telemetry
@@ -524,10 +551,13 @@ fn draw_deep_space_backdrop(
         .map(|d| d.themed_color(theme))
         .unwrap_or(tp_stage.accent_primary);
     let deep_scatter = match theme {
-        ThemeId::DeepSeekWhale => Color32::from_rgb(0x0A, 0x24, 0x52),
-        ThemeId::KineticMonolith => Color32::from_rgb(0x14, 0x17, 0x1C),
+        ThemeId::AbyssalBiolume => Color32::from_rgb(0x0A, 0x24, 0x52),
+        ThemeId::ObsidianPrism => Color32::from_rgb(0x14, 0x17, 0x1C),
         ThemeId::NeoCeladonEditorial => Color32::from_rgb(0xE2, 0xE1, 0xD8),
-        ThemeId::AstralLiquidGlass => Color32::from_rgb(0x18, 0x20, 0x32),
+        ThemeId::SunlitConservatory => Color32::from_rgb(0xEB, 0xE5, 0xD6),
+        ThemeId::SpatialAstralStudy => Color32::from_rgb(0x18, 0x20, 0x32),
+        ThemeId::AstrolabeLattice => Color32::from_rgb(0x14, 0x22, 0x42),
+        ThemeId::GoldenDuskStudy => Color32::from_rgb(0x2E, 0x1B, 0x28),
     };
     for i in (0..8).rev() {
         let t = i as f32 / 7.0;

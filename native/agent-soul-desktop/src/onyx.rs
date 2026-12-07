@@ -123,24 +123,12 @@ pub fn onyx_for(theme_id: ThemeId) -> OnyxTokens {
     }
 }
 
-static THEMED_ONYX_CACHE: OnceLock<[OnyxTokens; 4]> = OnceLock::new();
+static THEMED_ONYX_CACHE: OnceLock<[OnyxTokens; 7]> = OnceLock::new();
 
-/// 获取与当前全局活跃 `ThemeId` 实时同步的 `OnyxTokens`（彻底废除写死返回 `&ONYX_DARK` 的孤岛逻辑）。
+/// 获取与当前全局活跃 `ThemeId` 实时同步的 `OnyxTokens`（完整覆盖七曜旗舰主题）。
 pub fn onyx() -> &'static OnyxTokens {
-    let table = THEMED_ONYX_CACHE.get_or_init(|| {
-        [
-            onyx_for(ThemeId::AstralLiquidGlass),
-            onyx_for(ThemeId::NeoCeladonEditorial),
-            onyx_for(ThemeId::KineticMonolith),
-            onyx_for(ThemeId::DeepSeekWhale),
-        ]
-    });
-    match active_theme() {
-        ThemeId::AstralLiquidGlass => &table[0],
-        ThemeId::NeoCeladonEditorial => &table[1],
-        ThemeId::KineticMonolith => &table[2],
-        ThemeId::DeepSeekWhale => &table[3],
-    }
+    let table = THEMED_ONYX_CACHE.get_or_init(|| ThemeId::ALL.map(onyx_for));
+    &table[active_theme().slot_index()]
 }
 
 impl OnyxTokens {
@@ -163,6 +151,7 @@ impl OnyxTokens {
     }
 
     /// 仪表盘顶栏底色：`color-mix(in srgb, var(--secondary) 24%, var(--card))`。
+    #[allow(dead_code)]
     pub fn head_bg(&self) -> Color32 {
         if self.dark {
             color_mix(self.secondary, 24.0, self.card, None)

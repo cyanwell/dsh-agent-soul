@@ -8,14 +8,18 @@
 //! - **深度思考折叠区**：配备 `paint_chevron_rotated` 矢量箭头 0°->90° 平滑旋转展开；
 //! - **消息悬停操作栏**：支持一键复制正文 / 引用到输入框 / 语音朗读（零常驻视觉噪音）。
 
-use crate::theme::{active_palette, bold_family_for, font_family_bold, palette, type_scale};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{
+    active_palette, active_theme, bold_family_for, font_family_bold, palette, type_scale, ThemeId,
+};
 use crate::ui_kit::{
-    bold_text, mono_meta, paint_chevron_rotated, paint_icon, semantic_badge, IconKind,
+    bold_text, mono_meta, paint_chevron_rotated, paint_icon, paint_themed_control_surface,
+    semantic_badge, serif_heading, ControlRole, IconKind,
 };
 use egui::text::LayoutJob;
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Layout,
-    Margin, Rect, RichText, ScrollArea, Sense, Stroke, TextFormat, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
+    Layout, Margin, RichText, ScrollArea, Sense, Shape, Stroke, TextFormat, Ui,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,8 +707,49 @@ pub fn render_markdown_body(
                     3 => type_scale::SUBTITLE,
                     _ => type_scale::BODY,
                 };
-                ui.add_space(if *level <= 2 { 6.0 } else { 4.0 });
-                ui.label(bold_text(text, sz, tp.text_primary));
+                let cur_theme = active_theme();
+                let is_editorial = matches!(
+                    cur_theme,
+                    ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+                );
+                ui.add_space(if *level <= 2 { 7.0 } else { 4.0 });
+                if is_editorial && *level <= 3 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dr, _) = ui.allocate_exact_size(vec2(12.0, sz), Sense::hover());
+                        let c = dr.center();
+                        let r_out = 5.2_f32;
+                        let r_in = 2.0_f32;
+                        let pts = vec![
+                            pos2(c.x, c.y - r_out),
+                            pos2(c.x + r_in, c.y - r_in),
+                            pos2(c.x + r_out, c.y),
+                            pos2(c.x + r_in, c.y + r_in),
+                            pos2(c.x, c.y + r_out),
+                            pos2(c.x - r_in, c.y + r_in),
+                            pos2(c.x - r_out, c.y),
+                            pos2(c.x - r_in, c.y - r_in),
+                        ];
+                        // 用 2 个正交拉长菱形组合出精准无凹陷四芒青瓷星菱标
+                        ui.painter().add(Shape::convex_polygon(
+                            vec![pts[0], pts[1], pts[4], pts[7]],
+                            tp.accent_primary,
+                            Stroke::NONE,
+                        ));
+                        ui.painter().add(Shape::convex_polygon(
+                            vec![pts[2], pts[3], pts[6], pts[5]],
+                            tp.accent_primary,
+                            Stroke::NONE,
+                        ));
+                        if *level <= 2 {
+                            ui.label(serif_heading(text, sz, tp.text_primary));
+                        } else {
+                            ui.label(bold_text(text, sz, tp.text_primary));
+                        }
+                    });
+                } else {
+                    ui.label(bold_text(text, sz, tp.text_primary));
+                }
                 if *level == 1 {
                     let y = ui.cursor().top() + 2.0;
                     ui.painter().line_segment(
@@ -712,7 +757,10 @@ pub fn render_markdown_body(
                             pos2(ui.max_rect().left(), y),
                             pos2(ui.max_rect().right(), y),
                         ],
-                        Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 140)),
+                        Stroke::new(
+                            if is_editorial { 0.65_f32 } else { 1.0_f32 },
+                            palette::with_alpha(tp.hairline, 155),
+                        ),
                     );
                     ui.add_space(5.0);
                 } else {
@@ -750,14 +798,13 @@ pub fn render_markdown_body(
                 let quote_bg = palette::mix_color(
                     tp.surface_1,
                     tp.accent_secondary,
-                    if tp.is_light { 0.05 } else { 0.08 },
-                    if tp.is_light { 236 } else { 210 },
+                    if tp.is_light { 0.04 } else { 0.07 },
+                    if tp.is_light { 232 } else { 202 },
                 );
+                let q_slot = ui.painter().add(Shape::Noop);
                 let inner = Frame::NONE
-                    .fill(quote_bg)
-                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 8 }))
                     .inner_margin(Margin {
-                        left: 14,
+                        left: 15,
                         right: 12,
                         top: 8,
                         bottom: 8,
@@ -775,13 +822,25 @@ pub fn render_markdown_body(
                             }
                         });
                     });
-                let qr = inner.response.rect;
-                let bar = Rect::from_min_size(
-                    pos2(qr.left() + 2.0, qr.top() + 5.0),
-                    vec2(3.0, (qr.height() - 10.0).max(8.0)),
+                let mut qst = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    Some(if tp.is_light { 4.0 } else { 8.0 }),
+                    Some(quote_bg),
+                    Some(tp.accent_secondary),
+                    Some(tp.accent_secondary),
+                    false,
+                    None,
                 );
-                ui.painter()
-                    .rect_filled(bar, CornerRadius::same(2), tp.accent_secondary);
+                qst.left_bar_width = 3.0;
+                qst.shadow_blur = 0.0;
+                qst.shadow_color = Color32::TRANSPARENT;
+                qst.blur_layer = BlurSourceLayer::None;
+                soul_gfx::paint_sdf_surface_into_slot(
+                    ui.painter(),
+                    q_slot,
+                    inner.response.rect,
+                    &qst,
+                );
                 ui.add_space(6.0);
             }
 
@@ -833,125 +892,178 @@ fn render_highlighted_code_block(
     elapsed: f32,
 ) {
     let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let code_bg = if tp.is_light {
-        palette::mix_color(tp.surface_2, tp.bg_void, 0.35, 248)
+        palette::mix_color(tp.surface_2, tp.bg_void, 0.28, 242)
     } else {
-        palette::mix_color(tp.bg_deep, tp.surface_1, 0.35, 244)
+        palette::mix_color(tp.bg_deep, tp.surface_1, 0.30, 232)
     };
-    let head_bg = palette::mix_color(code_bg, tp.accent_primary, 0.06, 248);
-    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 10 });
+    let head_bg = palette::mix_color(
+        code_bg,
+        tp.accent_primary,
+        if tp.is_light { 0.03 } else { 0.06 },
+        if tp.is_light { 160 } else { 180 },
+    );
 
-    Frame::NONE
-        .fill(code_bg)
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 190)))
-        .corner_radius(cr)
-        .inner_margin(Margin::same(0))
-        .show(ui, |ui| {
-            // 代码块顶条：语言徽章 + 行数 + 一键复制
-            let line_count = code.lines().count().max(1);
-            Frame::NONE
-                .fill(head_bg)
-                .corner_radius(CornerRadius {
-                    nw: cr.nw,
-                    ne: cr.ne,
-                    sw: 0,
-                    se: 0,
-                })
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let lang_lbl = if lang.trim().is_empty() {
-                            "text"
+    let code_slot = ui.painter().add(Shape::Noop);
+    let code_inner = Frame::NONE.inner_margin(Margin::same(0)).show(ui, |ui| {
+        // 代码块顶条：语言徽章 + 行数 + 主题化一键复制按钮
+        let line_count = code.lines().count().max(1);
+        let head_inner = Frame::NONE
+            .fill(head_bg)
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let lang_lbl = if lang.trim().is_empty() {
+                        "text"
+                    } else {
+                        lang.trim()
+                    };
+                    semantic_badge(ui, &tp, lang_lbl, tp.accent_secondary);
+                    ui.label(mono_meta(
+                        format!("{line_count} 行"),
+                        type_scale::MICRO,
+                        tp.text_muted,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copy_id = Id::new(id_salt).with("copied_at");
+                        let copied_until: f32 =
+                            ui.ctx().data(|d| d.get_temp(copy_id).unwrap_or(0.0));
+                        let just_copied = copied_until > elapsed;
+                        let btn_lbl = if just_copied { "已复制" } else { "复制代码" };
+                        let btn_col = if just_copied {
+                            tp.semantic_ok
                         } else {
-                            lang.trim()
+                            tp.text_secondary
                         };
-                        semantic_badge(ui, &tp, lang_lbl, tp.accent_secondary);
-                        ui.label(mono_meta(
-                            format!("{line_count} 行"),
-                            type_scale::MICRO,
-                            tp.text_muted,
-                        ));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let copy_id = Id::new(id_salt).with("copied_at");
-                            let copied_until: f32 =
-                                ui.ctx().data(|d| d.get_temp(copy_id).unwrap_or(0.0));
-                            let just_copied = copied_until > elapsed;
-                            let btn_lbl = if just_copied { "已复制" } else { "复制代码" };
-                            let btn_col = if just_copied {
-                                tp.semantic_ok
-                            } else {
-                                tp.text_secondary
-                            };
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(btn_lbl)
-                                        .size(type_scale::MICRO)
-                                        .color(btn_col),
-                                )
-                                .fill(palette::with_alpha(tp.surface_3, 180))
-                                .stroke(Stroke::new(1.0_f32, palette::with_alpha(btn_col, 95)))
-                                .corner_radius(CornerRadius::same(6)),
+                        let font = FontId::proportional(type_scale::MICRO);
+                        let g = ui
+                            .painter()
+                            .layout_no_wrap(btn_lbl.to_string(), font, btn_col);
+                        let bw = (g.size().x + 14.0).max(52.0).ceil();
+                        let (brect, resp) = ui.allocate_exact_size(vec2(bw, 22.0), Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ui.is_rect_visible(brect) {
+                            paint_themed_control_surface(
+                                ui.painter(),
+                                brect,
+                                &tp,
+                                ControlRole::Standard,
+                                btn_col,
+                                just_copied,
+                                resp.hovered(),
+                                None,
                             );
-                            if resp.clicked() {
-                                ui.ctx().copy_text(code.to_string());
-                                ui.ctx().data_mut(|d| d.insert_temp(copy_id, elapsed + 1.6));
-                            }
-                        });
+                            ui.painter().text(
+                                brect.center(),
+                                Align2::CENTER_CENTER,
+                                btn_lbl,
+                                FontId::proportional(type_scale::MICRO),
+                                if resp.hovered() || just_copied {
+                                    if just_copied { tp.semantic_ok } else { tp.text_primary }
+                                } else {
+                                    btn_col
+                                },
+                            );
+                        }
+                        if resp.clicked() {
+                            ui.ctx().copy_text(code.to_string());
+                            ui.ctx().data_mut(|d| d.insert_temp(copy_id, elapsed + 1.6));
+                        }
                     });
                 });
+            });
+        let hr = head_inner.response.rect;
+        ui.painter().line_segment(
+            [hr.left_bottom(), hr.right_bottom()],
+            Stroke::new(
+                if is_editorial { 0.65_f32 } else { 1.0_f32 },
+                palette::with_alpha(tp.hairline, 165),
+            ),
+        );
 
-            // 代码正文：左侧行号 + 词法高亮 + 水平滚动
-            Frame::NONE
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ScrollArea::horizontal()
-                        .id_salt(id_salt)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let mut job = LayoutJob::default();
-                            job.wrap.max_width = f32::INFINITY;
-                            let mono = FontId::new(type_scale::CAPTION + 0.5, FontFamily::Monospace);
-                            let gutter_width = line_count.to_string().len().max(2);
+        // 代码正文：左侧行号 + 词法高亮 + 水平滚动
+        Frame::NONE
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ScrollArea::horizontal()
+                    .id_salt(id_salt)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let mut job = LayoutJob::default();
+                        job.wrap.max_width = f32::INFINITY;
+                        let mono = FontId::new(type_scale::CAPTION + 0.5, FontFamily::Monospace);
+                        let gutter_width = line_count.to_string().len().max(2);
 
-                            for (ln, raw_line) in code.lines().enumerate() {
-                                if ln > 0 {
-                                    job.append(
-                                        "\n",
-                                        0.0,
-                                        TextFormat {
-                                            font_id: mono.clone(),
-                                            color: tp.text_muted,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                let num_str = format!("{:>w$}  ", ln + 1, w = gutter_width);
+                        for (ln, raw_line) in code.lines().enumerate() {
+                            if ln > 0 {
                                 job.append(
-                                    &num_str,
+                                    "\n",
                                     0.0,
                                     TextFormat {
                                         font_id: mono.clone(),
-                                        color: palette::with_alpha(tp.text_muted, 175),
+                                        color: tp.text_muted,
                                         ..Default::default()
                                     },
                                 );
-                                for span in highlight_code_line(lang, raw_line) {
-                                    job.append(
-                                        &span.text,
-                                        0.0,
-                                        TextFormat {
-                                            font_id: mono.clone(),
-                                            color: syntax_color(span.kind),
-                                            italics: span.kind == SyntaxKind::Comment,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
                             }
-                            ui.label(job);
-                        });
-                });
-        });
+                            let num_str = format!("{:>w$}  ", ln + 1, w = gutter_width);
+                            job.append(
+                                &num_str,
+                                0.0,
+                                TextFormat {
+                                    font_id: mono.clone(),
+                                    color: palette::with_alpha(tp.text_muted, 175),
+                                    ..Default::default()
+                                },
+                            );
+                            for span in highlight_code_line(lang, raw_line) {
+                                job.append(
+                                    &span.text,
+                                    0.0,
+                                    TextFormat {
+                                        font_id: mono.clone(),
+                                        color: syntax_color(span.kind),
+                                        italics: span.kind == SyntaxKind::Comment,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                        ui.label(job);
+                    });
+            });
+    });
+
+    let mut code_st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 10.0 }),
+        Some(code_bg),
+        Some(tp.accent_secondary),
+        None,
+        false,
+        None,
+    );
+    code_st.shadow_blur = if is_editorial { 0.0 } else { 8.0 };
+    if is_editorial {
+        code_st.shadow_color = Color32::TRANSPARENT;
+        code_st.border_width = 0.65;
+    }
+    if !is_editorial && tp.glass_refraction > 0.02 {
+        code_st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    }
+    soul_gfx::paint_sdf_surface_into_slot(
+        ui.painter(),
+        code_slot,
+        code_inner.response.rect,
+        &code_st,
+    );
 }
 
 fn render_gfm_table(
@@ -962,16 +1074,16 @@ fn render_gfm_table(
     rows: &[Vec<String>],
 ) {
     let tp = active_palette();
-    let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 9 });
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let header_bg = palette::mix_color(tp.surface_2, tp.accent_primary, 0.08, 240);
     let stripe_bg = palette::mix_color(tp.surface_1, tp.surface_2, 0.45, 210);
 
-    Frame::NONE
-        .fill(tp.surface_1)
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 190)))
-        .corner_radius(cr)
-        .inner_margin(Margin::same(6))
-        .show(ui, |ui| {
+    let tbl_slot = ui.painter().add(Shape::Noop);
+    let tbl_inner = Frame::NONE.inner_margin(Margin::same(6)).show(ui, |ui| {
             ScrollArea::horizontal()
                 .id_salt(id_salt)
                 .auto_shrink([false, true])
@@ -986,7 +1098,7 @@ fn render_gfm_table(
                                 let align = aligns.get(c_idx).copied().unwrap_or(TableAlign::Left);
                                 Frame::NONE
                                     .fill(header_bg)
-                                    .corner_radius(CornerRadius::same(5))
+                                    .corner_radius(CornerRadius::same(if is_editorial || tp.use_chamfer { 2 } else { 5 }))
                                     .inner_margin(Margin::symmetric(8, 5))
                                     .show(ui, |ui| {
                                         let layout = match align {
@@ -1019,7 +1131,7 @@ fn render_gfm_table(
                                         aligns.get(c_idx).copied().unwrap_or(TableAlign::Left);
                                     Frame::NONE
                                         .fill(row_fill)
-                                        .corner_radius(CornerRadius::same(4))
+                                        .corner_radius(CornerRadius::same(if is_editorial || tp.use_chamfer { 2 } else { 4 }))
                                         .inner_margin(Margin::symmetric(8, 4))
                                         .show(ui, |ui| {
                                             let layout = match align {
@@ -1048,6 +1160,26 @@ fn render_gfm_table(
                         });
                 });
         });
+    let mut tbl_st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else if is_editorial { 4.0 } else { 9.0 }),
+        Some(tp.surface_1),
+        None,
+        None,
+        false,
+        None,
+    );
+    if is_editorial {
+        tbl_st.border_width = 0.65;
+        tbl_st.shadow_blur = 0.0;
+        tbl_st.shadow_color = Color32::TRANSPARENT;
+    }
+    soul_gfx::paint_sdf_surface_into_slot(
+        ui.painter(),
+        tbl_slot,
+        tbl_inner.response.rect,
+        &tbl_st,
+    );
 }
 
 /// 渲染深度思考折叠区块（配备 `paint_chevron_rotated` 矢量箭头 0°->90° 平滑旋转）。
@@ -1075,14 +1207,14 @@ pub fn render_reasoning_collapsible(
         if tp.is_light { 0.04 } else { 0.07 },
         if tp.is_light { 232 } else { 208 },
     );
-    Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(
-            1.0_f32,
-            palette::with_alpha(tp.accent_primary, if *open { 120 } else { 72 }),
-        ))
-        .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }))
-        .inner_margin(Margin::symmetric(10, 6))
+    let r_slot = ui.painter().add(Shape::Noop);
+    let r_inner = Frame::NONE
+        .inner_margin(Margin {
+            left: 14,
+            right: 10,
+            top: 6,
+            bottom: 6,
+        })
         .show(ui, |ui| {
             let (hdr_rect, hdr_resp) =
                 ui.allocate_exact_size(vec2(ui.available_width().max(120.0), 22.0), Sense::click());
@@ -1114,7 +1246,7 @@ pub fn render_reasoning_collapsible(
             };
             ui.painter().text(
                 pos2(hdr_rect.left() + 36.0, hdr_rect.center().y),
-                egui::Align2::LEFT_CENTER,
+                Align2::LEFT_CENTER,
                 title,
                 FontId::proportional(type_scale::CAPTION),
                 tp.text_secondary,
@@ -1136,6 +1268,20 @@ pub fn render_reasoning_collapsible(
                 ui.label(job);
             }
         });
+    let mut rst = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.is_light { 4.0 } else { 9.0 }),
+        Some(bg),
+        Some(tp.accent_primary),
+        Some(tp.accent_primary),
+        *open,
+        None,
+    );
+    rst.left_bar_width = 2.5;
+    rst.shadow_blur = 0.0;
+    rst.shadow_color = Color32::TRANSPARENT;
+    rst.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), r_slot, r_inner.response.rect, &rst);
 }
 
 /// 消息悬停操作栏动作。

@@ -248,7 +248,7 @@ pub const HAND_GESTURE_SPECS: [HandGestureSpec; 6] = [
 /// - `bottom_fade == false`（透明悬浮桌宠）：保持完整轮廓不裁底 `[1.0, 1.0]`。
 pub fn ambient_light_for_palette(tp: &ThemePalette, bottom_fade: bool) -> AmbientLightConfig {
     let ac = tp.accent_primary;
-    let rim_alpha = if tp.is_light { 0.08 } else { 0.14 };
+    let rim_alpha = 0.0;
     let (bottom_fade_start, bottom_fade_end) = if bottom_fade {
         (0.84, 0.99)
     } else {
@@ -921,7 +921,91 @@ fn resolve_soulrig_save_dir(app_root: Option<&Path>, data_dir: Option<&Path>) ->
     PathBuf::from("avatars").join("soulrig")
 }
 
-/// 在给定目录列表中扫描 `*.soulrig` 文件（优先 `yanqing-live.soulrig`，其余按更新时间降序）。
+/// 判断模型 ID 或展示名是否属于主角色优先模型族（识别通用主角色标识，并支持 `AGENT_SOUL_PREFERRED_RIG` 自定义关键词）。
+pub fn is_yanqing_named(id: &str, name: &str) -> bool {
+    let env_hint = env::var("AGENT_SOUL_PREFERRED_RIG").ok();
+    is_preferred_rig_named_with_hint(id, name, env_hint.as_deref())
+}
+
+fn is_preferred_rig_named_with_hint(id: &str, name: &str, extra_hint: Option<&str>) -> bool {
+    let lower_id = id.to_ascii_lowercase();
+    let lower_name = name.to_ascii_lowercase();
+    if lower_id == "yanqing-live"
+        || lower_id.contains("yanqing")
+        || lower_name.contains("yanqing")
+        || lower_id.contains("primary-live")
+        || lower_id.contains("soul-live")
+        || id.contains("主角色")
+        || name.contains("主角色")
+    {
+        return true;
+    }
+    if let Some(raw) = extra_hint {
+        for kw in raw.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+            let kw_lower = kw.to_ascii_lowercase();
+            if id.contains(kw)
+                || name.contains(kw)
+                || lower_id.contains(&kw_lower)
+                || lower_name.contains(&kw_lower)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 极速安全窥探 `.soulrig` 容器头部的明文 `META` 摘要块（最多读取前 64 KB，零纹理解压），
+/// 提取真实的 `(doc.id, doc.name)`，以便中文命名新模型即便文件名为 `rig_xxx.soulrig` 也能被准确识别。
+fn peek_soulrig_meta_id_and_name(path: &Path) -> Option<(String, String)> {
+    use std::io::Read;
+    use studio_rig::container::{ContainerSummaryMeta, SOULRIG_MAGIC};
+
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    if buf.len() < 32 || &buf[0..8] != SOULRIG_MAGIC {
+        return None;
+    }
+    let chunk_count = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+    let toc_offset = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+    if chunk_count == 0 || toc_offset < 32 || toc_offset >= buf.len() {
+        return None;
+    }
+    let mut pos = toc_offset;
+    for _ in 0..chunk_count.min(8) {
+        let hdr_end = pos.checked_add(7)?;
+        if hdr_end > buf.len() {
+            return None;
+        }
+        let kind = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        let comp = buf[pos + 4];
+        let name_len = u16::from_le_bytes([buf[pos + 5], buf[pos + 6]]) as usize;
+        pos = hdr_end;
+        let meta_end = pos.checked_add(name_len)?.checked_add(28)?;
+        if meta_end > buf.len() {
+            return None;
+        }
+        pos += name_len;
+        let offset = usize::try_from(u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?)).ok()?;
+        let stored_len =
+            usize::try_from(u64::from_le_bytes(buf[pos + 8..pos + 16].try_into().ok()?)).ok()?;
+        pos += 28;
+        if &kind == b"META" && comp == 0 {
+            let end = offset.checked_add(stored_len)?;
+            if end <= buf.len() {
+                if let Ok(summary) = serde_json::from_slice::<ContainerSummaryMeta>(&buf[offset..end])
+                {
+                    return Some((summary.id, summary.name));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 在给定目录列表中扫描 `*.soulrig` 文件（优先主角色模型，同优先级严格按 `mtime` 最新排前，防旧文件截胡）。
 pub fn discover_soulrig_models_in_dirs(dirs: &[PathBuf]) -> Vec<SoulRigModelEntry> {
     let mut found: Vec<(SoulRigModelEntry, SystemTime)> = Vec::new();
     let mut seen_keys: Vec<PathBuf> = Vec::new();
@@ -968,13 +1052,26 @@ pub fn discover_soulrig_models_in_dirs(dirs: &[PathBuf]) -> Vec<SoulRigModelEntr
                 .and_then(|s| s.to_str())
                 .unwrap_or("soulrig")
                 .to_string();
-            let is_preferred = file_name.eq_ignore_ascii_case(PREFERRED_SOULRIG_FILENAME);
+            let peeked = peek_soulrig_meta_id_and_name(&path);
+            let display_name = peeked
+                .as_ref()
+                .map(|(_, n)| n.trim())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| stem.clone());
+            let meta_id = peeked
+                .as_ref()
+                .map(|(i, _)| i.as_str())
+                .unwrap_or(stem.as_str());
+            let is_preferred = file_name.eq_ignore_ascii_case(PREFERRED_SOULRIG_FILENAME)
+                || is_yanqing_named(&stem, file_name)
+                || is_yanqing_named(meta_id, &display_name);
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
 
             found.push((
                 SoulRigModelEntry {
-                    id: stem.clone(),
-                    name: stem,
+                    id: stem,
+                    name: display_name,
                     path,
                     size_bytes: meta.len(),
                     is_preferred,
@@ -1063,13 +1160,8 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     )
 }
 
-fn choose_synced_filename(project_id: &str, project_name: &str) -> String {
-    let lower_id = project_id.to_ascii_lowercase();
-    let lower_name = project_name.to_ascii_lowercase();
-    if lower_id == "yanqing-live"
-        || lower_id.contains("yanqing")
-        || lower_name.contains("yanqing")
-    {
+pub fn choose_synced_filename(project_id: &str, project_name: &str) -> String {
+    if is_yanqing_named(project_id, project_name) {
         return PREFERRED_SOULRIG_FILENAME.to_string();
     }
     let stem = sanitize_soulrig_stem(project_id);
@@ -1334,12 +1426,9 @@ fn pick_best_studio_rig(list: &[StudioRigSummary]) -> Option<&StudioRigSummary> 
     let rig_priority = |item: &StudioRigSummary| -> u8 {
         let lower_id = item.id.to_ascii_lowercase();
         let lower_name = item.name.to_ascii_lowercase();
-        if lower_id == "yanqing-live"
-            || lower_id.contains("yanqing")
-            || lower_name.contains("yanqing")
-        {
+        if is_yanqing_named(&item.id, &item.name) {
             2
-        } else if lower_id.contains("live") || lower_name.contains("live") {
+        } else if lower_id.contains("live") || lower_name.contains("live") || item.name.contains("活体") {
             1
         } else {
             0
@@ -1434,7 +1523,13 @@ fn sync_latest_from_studio_blocking(
         let doc = read_soulrig_bytes(&soulrig_bytes)
             .map_err(|e| format!("校验 .soulrig 模型失败: {e}"))?;
 
-        let file_name = choose_synced_filename(&target.id, &doc.name);
+        let file_name = if is_yanqing_named(&target.id, &target.name)
+            || is_yanqing_named(&target.id, &doc.name)
+        {
+            PREFERRED_SOULRIG_FILENAME.to_string()
+        } else {
+            choose_synced_filename(&target.id, &doc.name)
+        };
         let dest_path = save_dir.join(file_name);
         let byte_len = write_bytes_atomic(&dest_path, &soulrig_bytes)?;
 
@@ -2739,6 +2834,43 @@ impl SoulRigStageController {
         }
     }
 
+    /// 提取内部 OpenGL 渲染器为延迟清理闭包（供 `soul-stage` 热切换 Actor 时安全在 GL 线程释放显存）。
+    #[allow(dead_code)]
+    pub fn take_gl_renderer_cleanup(
+        &mut self,
+    ) -> Option<Box<dyn FnOnce(&eframe::glow::Context) + Send + 'static>> {
+        let renderer = self.gl_renderer.lock().ok()?.take()?;
+        Some(Box::new(move |gl: &eframe::glow::Context| {
+            renderer.destroy(gl);
+        }))
+    }
+
+    /// 估算当前已上传或待上传的 OpenGL 纹理显存占用字节数。
+    #[allow(dead_code)]
+    pub fn estimated_vram_bytes(&self) -> u64 {
+        if let Ok(guard) = self.gl_renderer.lock() {
+            if let Some(renderer) = guard.as_ref() {
+                let actual = renderer.estimated_vram_bytes();
+                if actual > 0 {
+                    return actual;
+                }
+            }
+        }
+        let Some(doc) = self.active_doc.as_ref() else {
+            return 0;
+        };
+        doc.textures
+            .iter()
+            .filter(|t| !t.png_bytes.is_empty())
+            .map(|t| {
+                studio_rig::gl_renderer::estimate_rgba8_mipmapped_vram_bytes(
+                    t.width.max(1),
+                    t.height.max(1),
+                )
+            })
+            .sum()
+    }
+
     /// 停止本地 PCM 语音播放并归零释放嘴部控制权。
     pub fn stop_audio(&mut self) {
         if let Some(mut sess) = self.lip_sync_session.take() {
@@ -3806,6 +3938,118 @@ impl SoulRigStageController {
         true
     }
 
+    /// 供 `soul-stage` 统一管线调用的显式环境光/底部羽化 OpenGL 渲染入口（支持帧去重、主舞台与 PiP 构图）。
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn paint_gl_with_ambient(
+        &mut self,
+        painter: &Painter,
+        frame_id: u64,
+        clip_rect: Rect,
+        draw_rect: Rect,
+        is_pip: bool,
+        live2d_state: &Live2DState,
+        dt: f32,
+        ambient: AmbientLightConfig,
+    ) -> bool {
+        if !self.is_render_active() {
+            return false;
+        }
+        let Some((doc_arc, eval_arc)) = self.evaluate_frame_shared(frame_id, live2d_state, dt)
+        else {
+            return false;
+        };
+        let callback_rect = if is_pip {
+            draw_rect.intersect(clip_rect)
+        } else {
+            let pad_x = (draw_rect.width() * 0.24).clamp(18.0, 140.0);
+            let pad_y = (draw_rect.height() * 0.08).clamp(10.0, 56.0);
+            draw_rect.expand2(vec2(pad_x, pad_y)).intersect(clip_rect)
+        };
+        if callback_rect.width() < 4.0 || callback_rect.height() < 4.0 {
+            return false;
+        }
+
+        let cw = doc_arc.canvas.width.max(1) as f32;
+        let ch = doc_arc.canvas.height.max(1) as f32;
+        let fit_scale = (callback_rect.width() / cw).min(callback_rect.height() / ch);
+        let target_scale = (draw_rect.width() / cw).min(draw_rect.height() / ch);
+        let pip_boost = if is_pip { 1.18 } else { 1.0 };
+        let zoom = if fit_scale > 1e-5 {
+            ((target_scale / fit_scale) * pip_boost).clamp(0.1, 16.0)
+        } else {
+            pip_boost
+        };
+        let offset = draw_rect.center() - callback_rect.center();
+        let pan_logical = if is_pip {
+            [
+                offset.x,
+                offset.y + draw_rect.height() * 0.10 - live2d_state.bounce * 4.0,
+            ]
+        } else {
+            [offset.x, offset.y - live2d_state.bounce * 8.0]
+        };
+
+        let renderer_arc = Arc::clone(&self.gl_renderer);
+        let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
+        let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
+
+        let callback = egui::PaintCallback {
+            rect: callback_rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(
+                move |info, gl_painter| {
+                    let gl = gl_painter.gl();
+                    let vp = info.viewport_in_pixels();
+                    if vp.width_px <= 0 || vp.height_px <= 0 {
+                        return;
+                    }
+                    let Ok(mut guard) = renderer_arc.lock() else {
+                        return;
+                    };
+                    if guard.is_none() {
+                        match SoulRigGlRenderer::new(gl) {
+                            Ok(renderer) => *guard = Some(renderer),
+                            Err(err) => {
+                                if let Ok(mut e) = fatal_err_arc.lock() {
+                                    *e = Some(format!("SoulRig GL 初始化失败: {err}"));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(renderer) = guard.as_mut() {
+                        let gl_vp = GlViewport {
+                            x: vp.left_px,
+                            y: vp.from_bottom_px,
+                            width: vp.width_px,
+                            height: vp.height_px,
+                        };
+                        let pan_px = [
+                            pan_logical[0] * info.pixels_per_point,
+                            pan_logical[1] * info.pixels_per_point,
+                        ];
+                        if let Err(err) = renderer.render_with_ambient(
+                            gl,
+                            &doc_arc,
+                            &eval_arc,
+                            gl_vp,
+                            pan_px,
+                            zoom,
+                            DebugOverlayOptions::default(),
+                            ambient,
+                        ) {
+                            if let Ok(mut e) = doc_err_arc.lock() {
+                                *e = Some(format!("SoulRig GL 渲染异常: {err}"));
+                            }
+                        }
+                    }
+                },
+            )),
+        };
+
+        painter.add(callback);
+        true
+    }
+
     /// 计算与主舞台及 380x540 伴随态均完美贴合的活体主体矩形（供渲染定位、热点命中和气泡锚点共享）。
     pub fn compute_stage_draw_rect(
         &self,
@@ -3819,11 +4063,11 @@ impl SoulRigStageController {
             .map(|d| (d.canvas.width as f32 / d.canvas.height.max(1) as f32).clamp(0.45, 1.45))
             .unwrap_or(0.8);
         let compact = stage_rect.width() < 520.0 || stage_rect.height() < 520.0;
-        let bottom_reserve = if compact { 64.0 } else { 88.0 };
+        let bottom_reserve = 0.0_f32;
         let max_h = if compact {
-            (stage_rect.height() - 82.0).clamp(180.0, 460.0)
+            (stage_rect.height() - 42.0).clamp(180.0, 480.0)
         } else {
-            (stage_rect.height() - 118.0).clamp(240.0, 740.0)
+            (stage_rect.height() - 36.0).clamp(240.0, 860.0)
         };
         let max_w = if compact {
             stage_rect.width() * 0.88
@@ -3835,7 +4079,7 @@ impl SoulRigStageController {
         let h = w / aspect;
         let center_x = stage_center.x + live2d_state.body_sway.pos * 3.2 + live2d_state.look_x * 4.5;
         let center_y = (stage_rect.bottom() - bottom_reserve - h * 0.5)
-            .clamp(stage_rect.top() + h * 0.5 + 10.0, stage_rect.bottom() - h * 0.5);
+            .clamp(stage_rect.top() + h * 0.5, stage_rect.bottom() - h * 0.5);
         Rect::from_center_size(pos2(center_x, center_y), Vec2::new(w, h))
     }
 
@@ -4771,7 +5015,10 @@ mod tests {
                 stage_amb.bottom_fade_start < stage_amb.bottom_fade_end,
                 "主舞台与右翼舞台必须启用温和底部羽化"
             );
-            assert!(stage_amb.rim_color[3] > 0.0);
+            assert!(
+                (stage_amb.rim_color[3] - 0.0).abs() < 1e-6,
+                "默认 rim_alpha 必须为 0.0 以杜绝半透明抗锯齿边缘假白边"
+            );
 
             let float_amb = ambient_light_for_palette(&tp, false);
             assert_eq!(float_amb.multiply, tp.ambient_mult);
@@ -4800,6 +5047,93 @@ mod tests {
             .copied()
             .unwrap_or(0.0);
         assert!(blush > 0.45, "AffectiveModulation 红晕应生效，实测 {blush}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_17_chinese_primary_rig_priority_mtime_override_and_grounded_stage_rect() {
+        // 1. is_yanqing_named 与 choose_synced_filename 同时识别中英文主角色名称及自定义关键词
+        assert!(is_yanqing_named("rig_aeff8c62", "主角色-Live2D工业80层v4"));
+        assert!(is_yanqing_named("yanqing-v4", "默认角色"));
+        assert!(is_yanqing_named("custom_id", "Yanqing Study"));
+        assert!(is_preferred_rig_named_with_hint(
+            "rig_custom",
+            "星海伴侣-v4",
+            Some("星海伴侣")
+        ));
+        assert!(!is_yanqing_named("whale_01", "深海鲸歌大肥鱼"));
+
+        assert_eq!(
+            choose_synced_filename("rig_aeff8c62", "主角色-Live2D工业80层v4"),
+            PREFERRED_SOULRIG_FILENAME
+        );
+        assert_eq!(
+            choose_synced_filename("whale_01", "深海鲸歌"),
+            "whale_01.soulrig"
+        );
+
+        // 2. pick_best_studio_rig: 更新的中文主角色工程必须击败较早的旧英文 ID "yanqing-live"
+        let rigs = vec![
+            StudioRigSummary {
+                id: "yanqing-live".to_string(),
+                name: "墨曜旧版31层".to_string(),
+                updated_at: "2026-12-05T04:00:00Z".to_string(),
+            },
+            StudioRigSummary {
+                id: "rig_aeff8c62".to_string(),
+                name: "主角色-Live2D工业80层v4".to_string(),
+                updated_at: "2026-12-07T03:00:00Z".to_string(),
+            },
+        ];
+        let picked = pick_best_studio_rig(&rigs).expect("must pick best studio rig");
+        assert_eq!(picked.id, "rig_aeff8c62");
+
+        // 3. discover_soulrig_models_in_dirs: 即使文件名是 rig_aeff8c62.soulrig，只要容器 META 为中文主角色且 mtime 更新，必须排在旧 yanqing-live.soulrig 之前！
+        let tmp = make_temp_test_dir("cn_primary_mtime");
+        let (mut old_doc, _, _) = studio_rig::create_demo_rig("旧版31层", None).unwrap();
+        old_doc.id = "yanqing-live".to_string();
+        let old_path = tmp.join(PREFERRED_SOULRIG_FILENAME);
+        fs::write(&old_path, write_soulrig_bytes(&old_doc).unwrap()).unwrap();
+
+        // 保证新文件具有严格更新的文件系统修改时间戳
+        thread::sleep(Duration::from_millis(35));
+        let (mut new_doc, _, _) = studio_rig::create_demo_rig("主角色-精品微动v4", None).unwrap();
+        new_doc.id = "rig_aeff8c62".to_string();
+        let new_path = tmp.join("rig_aeff8c62.soulrig");
+        fs::write(&new_path, write_soulrig_bytes(&new_doc).unwrap()).unwrap();
+
+        let discovered = discover_soulrig_models_in_dirs(&[tmp.clone()]);
+        assert_eq!(discovered.len(), 2);
+        assert!(discovered[0].is_preferred);
+        assert!(discovered[1].is_preferred);
+        assert_eq!(
+            discovered[0].path, new_path,
+            "mtime 更新的中文命名主角色模型绝不能被旧 yanqing-live.soulrig 截胡"
+        );
+        assert_eq!(discovered[0].name, "主角色-精品微动v4");
+
+        // 4. 显式加载指定模型路径后，重新扫描不得篡改用户显式选中的模型
+        let mut ctrl = SoulRigStageController::new(None, None, false);
+        ctrl.load_model_from_path(&old_path).expect("explicit load old");
+        assert_eq!(ctrl.active_model_path(), Some(old_path.as_path()));
+        ctrl.rescan_and_autoload();
+        assert_eq!(
+            ctrl.active_model_path(),
+            Some(old_path.as_path()),
+            "rescan_and_autoload 必须尊重已显式加载的模型路径"
+        );
+
+        // 5. 主舞台 compute_stage_draw_rect 必须自然贴底落地（bottom_reserve == 0.0）
+        let l2d = Live2DState::default();
+        let stage_rect = Rect::from_min_size(pos2(0.0, 36.0), vec2(1280.0, 760.0));
+        let draw_rect = ctrl.compute_stage_draw_rect(stage_rect, stage_rect.center(), &l2d);
+        assert!(
+            (draw_rect.bottom() - stage_rect.bottom()).abs() < 1e-3,
+            "主舞台立绘底边必须贴底自然落地，stage_bottom={}, draw_bottom={}",
+            stage_rect.bottom(),
+            draw_rect.bottom()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

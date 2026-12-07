@@ -6,8 +6,8 @@
 //! - **四界旗舰主题实时无闪预览**：方向键停留在任意主题项时立即无感应用该主题；按 `Enter` 正式落盘持久化，按 `Esc` 或失焦取消时自动无痕回退至打开前原主题！
 //! - 聚合检索：历史会话切换 / Slash 命令（`/plan`, `/team`, `/cognitive`, `/compact`, `/rig`, `/clear`）/ 四界主题 / 全部工作台空间 / 悬浮桌宠 / 右翼 Inspector / Zen 静谧模式 / ECHO 检索 / 内置 3D 动作。
 
-use crate::liquid_glass::paint_liquid_glass_panel;
 use crate::models::{EchoSearchItem, SessionMeta};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::soulrig_stage::BUILTIN_MOTION_SPECS;
 use crate::theme::{active_palette, active_theme, palette, set_active_theme, type_scale, ThemeId};
 use crate::ui_kit::{
@@ -32,7 +32,7 @@ pub(crate) const COMMAND_PALETTE_UI_LABELS: &[&str] = &[
     "动作",
     "灵犀指令板",
     "输入关键词、/命令、会话名或主题名...",
-    "四界实时预览中 · Enter 确认 / Esc 还原",
+    "七曜实时预览中 · Enter 确认 / Esc 还原",
     "未匹配到对应指令，按 Enter 可直接检索 ECHO",
     "切换会话",
     "新建对话会话",
@@ -164,8 +164,11 @@ impl Default for CommandPaletteState {
 }
 
 impl CommandPaletteState {
-    /// 打开指令板并锁定原始主题作为回退锚点。
+    /// 打开指令板并锁定原始主题作为回退锚点，同时推进 L2 Cinema Rack Focus 模态景深快照代次。
     pub fn open_launcher(&mut self) {
+        if !self.open {
+            soul_gfx::bump_modal_rack_focus_epoch();
+        }
         self.open = true;
         self.query.clear();
         self.category = PaletteCategory::All;
@@ -355,10 +358,10 @@ impl CommandPaletteState {
             });
         }
 
-        // 2. 四界旗舰视觉主题（支持上下键实时无闪预览！）
+        // 2. 七曜旗舰视觉主题（支持上下键实时无闪预览！）
         for theme in ThemeId::ALL {
             let blob = format!(
-                "主题 theme 四界 皮肤 {} {} {} {}",
+                "主题 theme 七曜 四界 皮肤 {} {} {} {}",
                 theme.display_name(),
                 theme.short_label_zh(),
                 theme.as_str(),
@@ -680,18 +683,14 @@ pub fn render_command_palette(
     let modal_x = screen.center().x - modal_w * 0.5;
     let modal_y = (screen.top() + 72.0).min(screen.center().y - 160.0).max(24.0);
 
-    // 半透明背景点击关闭并还原主题
+    // L2 Cinema Rack Focus 模态景深暗角背景（点击背景关闭并无痕还原主题）
     let mut clicked_backdrop = false;
     egui::Area::new(Id::new("cmd_palette_backdrop"))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::ZERO,
-                palette::with_alpha(tp.bg_deep, if tp.is_light { 112 } else { 158 }),
-            );
+            soul_gfx::paint_rack_focus_backdrop(ui.painter(), rect, &tp);
             if resp.clicked() {
                 clicked_backdrop = true;
             }
@@ -773,7 +772,7 @@ pub fn render_command_palette(
                                 semantic_badge(
                                     ui,
                                     &tp,
-                                    "四界实时预览中 · Enter 确认 / Esc 还原",
+                                    "七曜实时预览中 · Enter 确认 / Esc 还原",
                                     tp.accent_highlight,
                                 );
                             });
@@ -847,16 +846,33 @@ pub fn render_command_palette(
                                     );
                                 }
 
-                                // 图标
+                                // 图标（优先展示 16 枚精灵图集高清徽章，无头环境回退纯矢量）
                                 let ic_c = pos2(rect.left() + 24.0, rect.center().y);
-                                paint_icon(
-                                    ui.painter(),
-                                    ic_c,
-                                    15.0,
-                                    item.icon,
-                                    if is_sel { item.accent } else { tp.text_secondary },
-                                    data.elapsed,
-                                );
+                                let ic_rect = Rect::from_center_size(ic_c, vec2(18.0, 18.0));
+                                let badge_id = match &item.cmd {
+                                    PaletteCommand::CommitTheme(t) => Some(t.badge_id()),
+                                    _ => item.icon.canonical_badge_id(),
+                                };
+                                let drew_badge = badge_id.is_some_and(|bid| {
+                                    crate::ui_assets::paint_context_atlas_badge(
+                                        ui.ctx(),
+                                        ui.painter(),
+                                        ic_rect,
+                                        bid,
+                                        4.0,
+                                        Color32::WHITE,
+                                    )
+                                });
+                                if !drew_badge {
+                                    paint_icon(
+                                        ui.painter(),
+                                        ic_c,
+                                        15.0,
+                                        item.icon,
+                                        if is_sel { item.accent } else { tp.text_secondary },
+                                        data.elapsed,
+                                    );
+                                }
 
                                 // 标题与副标题
                                 let text_left = rect.left() + 42.0;
@@ -960,20 +976,26 @@ pub fn render_command_palette(
                     });
                 });
 
-            // 使用真·Liquid Glass 光学液态玻璃（含 SDF 双层物理影）承托指令板主面板
+            // 使用 soul_gfx 万能 SDF 表面（叠加 L2 Rack Focus 景深折射）承托指令板主面板
             let panel_rect = inner.response.rect;
             ui.painter().set(bg_slot, egui::Shape::Noop);
             let under_painter = ui.ctx().layer_painter(egui::LayerId::new(
                 Order::Foreground,
                 Id::new("cmd_palette_glass_bg"),
             ));
-            paint_liquid_glass_panel(
-                &under_painter,
-                panel_rect,
-                if tp.use_chamfer { 0.0 } else { 16.0 },
+            let hover_pos = mouse_pos.filter(|&m| panel_rect.expand(56.0).contains(m));
+            let mut modal_style = SdfSurfaceStyle::from_theme(
                 &tp,
-                mouse_pos,
+                None,
+                None,
+                Some(tp.accent_primary),
+                None,
+                true,
+                hover_pos,
             );
+            modal_style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+            modal_style.refraction_strength = modal_style.refraction_strength.max(0.28);
+            soul_gfx::paint_sdf_surface(&under_painter, panel_rect, &modal_style);
         });
 
     // 悬停在主题行上时也提供顺滑预览
@@ -1014,10 +1036,13 @@ pub fn render_command_palette(
 
 fn theme_icon(theme: ThemeId) -> IconKind {
     match theme {
-        ThemeId::AstralLiquidGlass => IconKind::MoonGlass,
+        ThemeId::AbyssalBiolume => IconKind::Whale,
+        ThemeId::ObsidianPrism => IconKind::Layers,
+        ThemeId::SpatialAstralStudy => IconKind::MoonGlass,
         ThemeId::NeoCeladonEditorial => IconKind::CeladonLeaf,
-        ThemeId::KineticMonolith => IconKind::Layers,
-        ThemeId::DeepSeekWhale => IconKind::Whale,
+        ThemeId::SunlitConservatory => IconKind::VitalPulse,
+        ThemeId::AstrolabeLattice => IconKind::Galaxy,
+        ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
     }
 }
 
@@ -1085,11 +1110,11 @@ mod tests {
             .iter()
             .any(|it| matches!(&it.cmd, PaletteCommand::SelectSession(id) if id == "sess-alpha")));
 
-        // 3. 四界主题实时无闪预览与 Esc 回退
+        // 3. 七曜主题实时无闪预览与 Esc 回退
         st.query.clear();
         st.category = PaletteCategory::Themes;
         let theme_items = st.build_items(&data);
-        assert_eq!(theme_items.len(), 4);
+        assert_eq!(theme_items.len(), 7);
         let celadon_item = theme_items
             .iter()
             .find(|it| matches!(it.cmd, PaletteCommand::CommitTheme(ThemeId::NeoCeladonEditorial)))

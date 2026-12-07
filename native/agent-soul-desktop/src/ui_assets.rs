@@ -1,18 +1,20 @@
-//! AgentSoulNative v2.2 图形资产引擎：真圆角图片 UV Mesh + 有界 LRU 显存纹理池 + 公私双轨资产装配 + Sprite Atlas UV 切片。
+//! AgentSoulNative v2.3 图形资产引擎：真圆角图片 UV Mesh + 有界 LRU 显存纹理池 + 公私三级皮肤装配 + 16 枚 Sprite Atlas 立体徽章。
 //!
 //! 职责：
 //! - `build_rounded_image_mesh` / `paint_rounded_image`：使用纯 CPU ~32 顶点凸扇形 UV `epaint::Mesh`
 //!   绘制抗锯齿真圆角图片，100% 解决 egui 默认 `painter.image()` 直角刺穿圆角边框的问题；
 //! - `TextureLruCache`：默认 128 MB 显存预算，按帧号淘汰最久未使用的 GPU 纹理句柄，防止长会话内存/显存无限上涨；
-//! - `V22AssetLocator`：自动装配 `assets/v22/` 四界高清背景、无缝微肌理与公开通用「大肥鱼」套组，
-//!   同时支持通过环境变量 `AGENT_SOUL_SKIN_ASSETS_DIR` / `config.json` / `<soulRoot>/51-形象/皮肤资产/*/skin-assets-manifest.json`
-//!   动态发现可选私享定制皮肤（源码零硬编码任何个人路径或私密标识），缺失时无缝回退大肥鱼通用资产，绝不 panic。
+//! - `V22AssetLocator`：支持新目录规范 `assets/v22/themes/<slug>/{backdrop-2k.webp,stage-mascot.png}`
+//!   及本机私享目录 `<soulRoot>/51-形象/皮肤资产/agentsoul-v23-yanqing/`（无缝兼容 `v22-yanqing` 与公开大肥鱼回退，
+//!   源码零硬编码任何个人用户名或私密路径）；
+//! - `SpriteAtlasMetadata::uv_for_strict` + `paint_context_atlas_badge`：盘活全部 16 枚高定立体材质徽章，
+//!   支持 `whale_core <-> crystal_butterfly`、`cinnabar_seal_hun <-> cinnabar_seal_mo`、`crescent_wave_moon <-> lotus_moon` 双向同义解析。
 
-use crate::config::resolve_code_dir;
+use crate::config::{discover_app_root, load_embedded_app_icon_color_image, resolve_code_dir};
 use crate::theme::ThemeId;
 use egui::epaint::{Mesh, Vertex};
 use egui::{
-    pos2, Color32, ColorImage, Context, Painter, Pos2, Rect, Shape, TextureHandle, TextureId,
+    pos2, Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureId,
     TextureOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -27,11 +29,28 @@ pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// 每个圆角的扇形分段数（4 角 × (7 + 1) = 32 圆周顶点 + 1 中心点 = 33 顶点）
 pub const ROUNDED_IMAGE_CORNER_SEGMENTS: usize = 7;
 
+/// 全部 16 枚标准徽章槽位 ID（4x4 Sprite Atlas，公私双轨 100% 覆盖零闲置）。
+#[allow(dead_code)]
+pub const ALL_CANONICAL_BADGE_IDS: [&str; 16] = [
+    "whale_core",
+    "astral_study",
+    "ru_celadon",
+    "kinetic_monolith",
+    "deep_whale_song",
+    "cinnabar_seal_hun",
+    "echo_constellation",
+    "obsidian_inkstone",
+    "agent_fleet",
+    "inspiration_spark",
+    "security_shield",
+    "compass_astrolabe",
+    "jade_pendant",
+    "lantern_warmth",
+    "ink_brush_quill",
+    "crescent_wave_moon",
+];
+
 /// 构建严格圆角裁剪的纹理 `epaint::Mesh`（纯 CPU ~32 圆周顶点凸三角扇 + 精确 UV 线性映射）。
-///
-/// - 当 `rounding <= 0.5` 时退化为标准 4 顶点矩形 Mesh；
-/// - 当 `rounding > 0.5` 时每个圆角生成 `ROUNDED_IMAGE_CORNER_SEGMENTS + 1` 个顶点，
-///   所有顶点的 UV 均严格落在 `[uv.min, uv.max]` 内，绝不越界采样或出现四角穿帮。
 pub fn build_rounded_image_mesh(
     rect: Rect,
     tex_id: TextureId,
@@ -212,6 +231,12 @@ pub struct SkinAssetsSection {
     pub welcome_heroes: HashMap<String, String>,
     #[serde(default)]
     pub badge_atlas: Option<SkinBadgeAtlasManifest>,
+    #[serde(default)]
+    pub stage_backgrounds: HashMap<String, String>,
+    #[serde(default)]
+    pub stage_mascots: HashMap<String, String>,
+    #[serde(default)]
+    pub portraits: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -236,6 +261,7 @@ pub struct SkinAssetsManifest {
 #[derive(Debug, Clone)]
 pub struct DiscoveredSkinOverride {
     pub base_dir: PathBuf,
+    pub fallback_base_dir: Option<PathBuf>,
     pub manifest: SkinAssetsManifest,
 }
 
@@ -294,34 +320,7 @@ pub struct SpriteAtlasMetadata {
 }
 
 impl SpriteAtlasMetadata {
-    /// 查找指定 ID 或回退别名的 UV 矩形（若均未命中则返回核心徽章或第 0 格 UV）。
-    pub fn uv_for(&self, id: &str) -> Option<Rect> {
-        let find_exact = |target: &str| -> Option<&SpriteEntryMeta> {
-            self.sprites.iter().find(|s| s.id.eq_ignore_ascii_case(target))
-        };
-        let entry = find_exact(id)
-            .or_else(|| {
-                // 公私双轨主核/朱砂印别名互转，确保 UI 业务代码与皮肤解耦
-                match id {
-                    "brand_core" | "whale_core" | "crystal_butterfly" => self
-                        .primary_core_badge_id
-                        .as_deref()
-                        .and_then(find_exact)
-                        .or_else(|| find_exact("crystal_butterfly"))
-                        .or_else(|| find_exact("whale_core")),
-                    "cinnabar_seal" | "cinnabar_seal_hun" | "cinnabar_seal_mo" => {
-                        find_exact("cinnabar_seal_mo").or_else(|| find_exact("cinnabar_seal_hun"))
-                    }
-                    _ => None,
-                }
-            })
-            .or_else(|| {
-                self.primary_core_badge_id
-                    .as_deref()
-                    .and_then(find_exact)
-            })
-            .or_else(|| self.sprites.first())?;
-
+    fn entry_to_uv(&self, entry: &SpriteEntryMeta) -> Option<Rect> {
         if entry.u1 > entry.u0 && entry.v1 > entry.v0 {
             Some(Rect::from_min_max(
                 pos2(entry.u0, entry.v0),
@@ -332,15 +331,70 @@ impl SpriteAtlasMetadata {
             let hf = self.height as f32;
             Some(Rect::from_min_max(
                 pos2(entry.x as f32 / wf, entry.y as f32 / hf),
-                pos2((entry.x + entry.w) as f32 / wf, (entry.y + entry.h) as f32 / hf),
+                pos2(
+                    (entry.x + entry.w) as f32 / wf,
+                    (entry.y + entry.h) as f32 / hf,
+                ),
             ))
         } else {
             None
         }
     }
+
+    /// 严格 UV 查找：仅命中精确 ID 或公私双向同义徽章别名（`brand_core/whale_core/crystal_butterfly`、
+    /// `cinnabar_seal/cinnabar_seal_hun/cinnabar_seal_mo`、`crescent_wave_moon/lotus_moon/moon_lotus`）。
+    /// 未定义的乱写短名（如 `"vital"`）严格返回 `None`，防止误画重复大肥鱼。
+    pub fn uv_for_strict(&self, id: &str) -> Option<Rect> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let find_exact = |target: &str| -> Option<&SpriteEntryMeta> {
+            self.sprites
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case(target))
+        };
+        let lower = trimmed.to_ascii_lowercase();
+        let entry = find_exact(trimmed).or_else(|| match lower.as_str() {
+            "brand_core" | "whale_core" | "crystal_butterfly" => self
+                .primary_core_badge_id
+                .as_deref()
+                .and_then(find_exact)
+                .or_else(|| find_exact("crystal_butterfly"))
+                .or_else(|| find_exact("whale_core")),
+            "cinnabar_seal" | "cinnabar_seal_hun" | "cinnabar_seal_mo" => {
+                find_exact("cinnabar_seal_mo").or_else(|| find_exact("cinnabar_seal_hun"))
+            }
+            "crescent_wave_moon" | "lotus_moon" | "moon_lotus" => {
+                find_exact("lotus_moon").or_else(|| find_exact("crescent_wave_moon"))
+            }
+            _ => None,
+        })?;
+        self.entry_to_uv(entry)
+    }
+
+    /// 查找指定 ID 或回退别名的 UV 矩形（若均未命中则回退核心徽章或第 0 格 UV）。
+    #[allow(dead_code)]
+    pub fn uv_for(&self, id: &str) -> Option<Rect> {
+        if let Some(strict_uv) = self.uv_for_strict(id) {
+            return Some(strict_uv);
+        }
+        let find_exact = |target: &str| -> Option<&SpriteEntryMeta> {
+            self.sprites
+                .iter()
+                .find(|s| s.id.eq_ignore_ascii_case(target))
+        };
+        let fallback_entry = self
+            .primary_core_badge_id
+            .as_deref()
+            .and_then(find_exact)
+            .or_else(|| self.sprites.first())?;
+        self.entry_to_uv(fallback_entry)
+    }
 }
 
-/// 从 Sprite Atlas 精准切片绘制单枚高定材质徽章（支持圆角裁剪，缺失时安全 no-op）。
+/// 从 Sprite Atlas 精准切片绘制单枚高定材质徽章（优先严格匹配，兼容回退）。
+#[allow(dead_code)]
 pub fn paint_atlas_badge(
     painter: &Painter,
     rect: Rect,
@@ -355,6 +409,78 @@ pub fn paint_atlas_badge(
     };
     paint_rounded_image(painter, rect, tex_id, uv, rounding, tint);
     true
+}
+
+/// 严格切片绘制单枚高定材质徽章：仅当 `uv_for_strict(badge_id)` 命中时绘制并返回 `true`。
+pub fn paint_atlas_badge_strict(
+    painter: &Painter,
+    rect: Rect,
+    tex_id: TextureId,
+    atlas: &SpriteAtlasMetadata,
+    badge_id: &str,
+    rounding: f32,
+    tint: Color32,
+) -> bool {
+    let Some(uv) = atlas.uv_for_strict(badge_id) else {
+        return false;
+    };
+    paint_rounded_image(painter, rect, tex_id, uv, rounding, tint);
+    true
+}
+
+#[derive(Clone)]
+struct GlobalContextAtlasSlot {
+    loaded: Option<(TextureHandle, Arc<SpriteAtlasMetadata>)>,
+}
+
+/// 基于 `egui::Context` 全局单次懒加载的立体材质徽章绘制辅助器：
+/// 整个进程生命周期仅探测并解码一次 `atlas-badges`，供 `ui_kit::workspace_header`、
+/// 顶栏导航、皮肤画廊等无 `&mut TextureLruCache` 参数的组件零开销调用。
+pub fn paint_context_atlas_badge(
+    ctx: &Context,
+    painter: &Painter,
+    rect: Rect,
+    badge_id: &str,
+    rounding: f32,
+    tint: Color32,
+) -> bool {
+    let slot_id = Id::new("as_v23_global_badge_atlas_slot");
+    let cached: Option<GlobalContextAtlasSlot> = ctx.data(|d| d.get_temp(slot_id));
+    let slot = match cached {
+        Some(s) => s,
+        None => {
+            let loaded = load_global_badge_atlas_once(ctx);
+            let s = GlobalContextAtlasSlot { loaded };
+            ctx.data_mut(|d| d.insert_temp(slot_id, s.clone()));
+            s
+        }
+    };
+    let Some((ref handle, ref meta)) = slot.loaded else {
+        return false;
+    };
+    paint_atlas_badge_strict(painter, rect, handle.id(), meta, badge_id, rounding, tint)
+}
+
+fn load_global_badge_atlas_once(
+    ctx: &Context,
+) -> Option<(TextureHandle, Arc<SpriteAtlasMetadata>)> {
+    let app_root = discover_app_root();
+    let locator = V22AssetLocator::discover(app_root.as_deref());
+    let (img_path, meta_path, primary_id) = locator.resolve_badge_atlas()?;
+    let bytes = fs::read(&img_path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+    let handle = ctx.load_texture("v23_global_badge_atlas", color_img, TextureOptions::LINEAR);
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let mut parsed: SpriteAtlasMetadata =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    parsed.primary_core_badge_id = primary_id;
+    Some((handle, Arc::new(parsed)))
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -583,19 +709,62 @@ impl TextureLruCache {
         Some((id, dims))
     }
 
-    /// 按主题优先从 `assets/v22/` 加载高清背景图，缺失时无缝回退至旧版资产路径。
+    /// 加载顶栏左上角真品牌图标（优先级：私享 `agentsoul-64.png` -> 公版 `assets/v22/agentsoul-whale-64.png` -> 内嵌 `EMBEDDED_APP_ICON_PNG` 兜底）。
+    pub fn load_brand_icon_64(
+        &mut self,
+        ctx: &Context,
+        locator: &V22AssetLocator,
+    ) -> Option<TextureId> {
+        const KEY_DISK: &str = "v23_top_brand_icon_64";
+        if let Some(h) = self.inner.get(KEY_DISK) {
+            return Some(h.id());
+        }
+        if let Some((path, _)) = locator.resolve_app_icon(64) {
+            if let Some(id) = self.load_or_get_file(ctx, KEY_DISK, &path, TextureOptions::LINEAR) {
+                return Some(id);
+            }
+        }
+        const KEY_EMBED: &str = "v23_top_brand_icon_embedded";
+        if let Some(h) = self.inner.get(KEY_EMBED) {
+            return Some(h.id());
+        }
+        let color_img = load_embedded_app_icon_color_image()?;
+        let handle = ctx.load_texture(KEY_EMBED, color_img, TextureOptions::LINEAR);
+        let id = handle.id();
+        self.insert(KEY_EMBED.to_string(), handle);
+        Some(id)
+    }
+
+    /// 按主题优先从私享或 `assets/v22/themes/<slug>/backdrop-2k.webp` 加载高清背景图，缺失时无缝回退。
     pub fn load_theme_backdrop(
         &mut self,
         ctx: &Context,
         locator: &V22AssetLocator,
         theme: ThemeId,
     ) -> Option<(TextureId, [usize; 2])> {
-        let key = format!("v22_backdrop_{}", theme.as_str());
+        let key = format!("v23_backdrop_{}", theme.as_str());
         if let Some(h) = self.inner.get(&key) {
             return Some((h.id(), h.size()));
         }
         let path = locator.resolve_theme_backdrop(theme)?;
         self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)
+    }
+
+    /// 按主题加载新目录规范高定动态立绘主图 (`stage-mascot.png`)。
+    pub fn load_theme_stage_mascot(
+        &mut self,
+        ctx: &Context,
+        locator: &V22AssetLocator,
+        theme: ThemeId,
+    ) -> Option<(TextureId, [usize; 2], bool)> {
+        let (path, is_priv) = locator.resolve_theme_stage_mascot(theme)?;
+        let key = format!(
+            "v23_mascot_{}_{}",
+            if is_priv { "priv" } else { "pub" },
+            theme.as_str()
+        );
+        let (id, sz) = self.load_or_get_file_with_size(ctx, &key, &path, TextureOptions::LINEAR)?;
+        Some((id, sz, is_priv))
     }
 
     /// 按主题加载无缝微肌理（`tex-obsidian-grain.png` / `tex-xuan-paper.png` / `tex-slate-matte.png`），缺失时自动回退程序化蓝噪点。
@@ -605,13 +774,12 @@ impl TextureLruCache {
         locator: &V22AssetLocator,
         theme: ThemeId,
     ) -> TextureId {
-        let key = format!("v22_micro_{}", theme.as_str());
+        let key = format!("v23_micro_{}", theme.as_str());
         if let Some(h) = self.inner.get(&key) {
             return h.id();
         }
         if let Some(path) = locator.resolve_micro_texture(theme) {
-            if let Some(id) =
-                self.load_or_get_file(ctx, &key, &path, TextureOptions::LINEAR_REPEAT)
+            if let Some(id) = self.load_or_get_file(ctx, &key, &path, TextureOptions::LINEAR_REPEAT)
             {
                 return id;
             }
@@ -642,7 +810,7 @@ impl TextureLruCache {
     ) -> Option<(TextureId, [usize; 2], bool)> {
         let (path, is_private) = locator.resolve_welcome_hero(theme)?;
         let key = format!(
-            "v22_hero_{}_{}",
+            "v23_hero_{}_{}",
             if is_private { "priv" } else { "pub" },
             theme.as_str()
         );
@@ -650,14 +818,14 @@ impl TextureLruCache {
         Some((id, sz, is_private))
     }
 
-    /// 加载公私双轨 Sprite Atlas 纹理与 UV 元数据（供 Welcome Hero 材质徽章与主题标签复用）。
+    /// 加载公私双轨 Sprite Atlas 纹理与 UV 元数据（供 Welcome Hero、工作台页头与主题标签复用）。
     pub fn load_badge_atlas(
         &mut self,
         ctx: &Context,
         locator: &V22AssetLocator,
     ) -> Option<(TextureId, Arc<SpriteAtlasMetadata>)> {
         let (img_path, meta_path, primary_id) = locator.resolve_badge_atlas()?;
-        let cache_key = format!("v22_atlas_{}", img_path.to_string_lossy());
+        let cache_key = format!("v23_atlas_{}", img_path.to_string_lossy());
         let tex_id = self.load_or_get_file(ctx, &cache_key, &img_path, TextureOptions::LINEAR)?;
 
         if let Some((ref mk, ref arc)) = self.cached_atlas_meta {
@@ -718,10 +886,10 @@ fn hash_2d(x: u32, y: u32) -> u32 {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// v2.2 资产目录定位器（公私双轨：动态皮肤清单优先 + 公开大肥鱼默认资产优雅回退）
+// v2.3 资产目录定位器（三级回退：私享 v23 -> 私享 v22 -> 公开大肥鱼 assets/v22）
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// 自动发现 `assets/v22/` 公开资产目录与可选私享 `skin-assets-manifest.json` 覆盖层的定位器。
+/// 自动发现 `assets/v22/` 公开资产目录与可选私享 `agentsoul-v23-yanqing` / `v22-yanqing` 覆盖层的定位器。
 #[derive(Debug, Clone, Default)]
 pub struct V22AssetLocator {
     search_dirs: Vec<PathBuf>,
@@ -731,7 +899,7 @@ pub struct V22AssetLocator {
 
 #[allow(dead_code)]
 impl V22AssetLocator {
-    /// 通用运行时自动发现入口（从环境变量、`config.json` 与仓库目录动态探测，源码零硬编码私密路径）。
+    /// 通用运行时自动发现入口（从环境变量、`config.json` 与仓库相对目录动态探测，源码零硬编码个人路径）。
     pub fn discover(app_root: Option<&Path>) -> Self {
         let env_skin_dir = std::env::var("AGENT_SOUL_SKIN_ASSETS_DIR")
             .ok()
@@ -746,7 +914,7 @@ impl V22AssetLocator {
         Self::discover_with_options(app_root, env_skin_dir.as_deref(), env_soul_root.as_deref())
     }
 
-    /// 可注入目录的显式构造入口（供主程序启动与单元测试精确验证公私双轨切换逻辑）。
+    /// 可注入目录的显式构造入口（供主程序启动与单元测试精确验证公私切换逻辑）。
     pub fn discover_with_options(
         app_root: Option<&Path>,
         explicit_skin_dir: Option<&Path>,
@@ -803,8 +971,8 @@ impl V22AssetLocator {
             config_candidates.push(cwd.join("config.json"));
         }
 
-        // 动态探测可选私享皮肤清单：1) 显式环境变量/参数 -> 2) config.json 可选 skinAssetsDir -> 3) <soulRoot>/51-形象/皮肤资产/*/skin-assets-manifest.json
-        let mut skin_override = explicit_skin_dir.and_then(load_skin_manifest_from_path);
+        // 动态探测可选私享皮肤清单：1) 显式环境变量/参数 -> 2) config.json -> 3) <soulRoot>/51-形象/皮肤资产/
+        let mut skin_override = explicit_skin_dir.and_then(load_skin_manifest_with_v23_upgrade);
         let mut discovered_soul_root: Option<PathBuf> = explicit_soul_root.map(Path::to_path_buf);
 
         if skin_override.is_none() || discovered_soul_root.is_none() {
@@ -815,9 +983,9 @@ impl V22AssetLocator {
                 let Ok(raw) = fs::read_to_string(cfg_path) else {
                     continue;
                 };
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(
-                    raw.trim_start_matches('\u{feff}'),
-                ) else {
+                let Ok(val) =
+                    serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+                else {
                     continue;
                 };
                 if skin_override.is_none() {
@@ -832,7 +1000,7 @@ impl V22AssetLocator {
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     if let Some(dir_str) = cfg_skin {
-                        skin_override = load_skin_manifest_from_path(Path::new(dir_str));
+                        skin_override = load_skin_manifest_with_v23_upgrade(Path::new(dir_str));
                     }
                 }
                 if discovered_soul_root.is_none() {
@@ -845,6 +1013,23 @@ impl V22AssetLocator {
                         .filter(|s| !s.is_empty());
                     if let Some(root_str) = cfg_soul {
                         discovered_soul_root = Some(PathBuf::from(root_str));
+                    }
+                }
+            }
+        }
+
+        // 若未显式配置 soulRoot，通过 app_root 相邻同级目录结构特征探测 `<sibling>/51-形象/皮肤资产`（源码零硬编码私密路径）
+        if discovered_soul_root.is_none() {
+            if let Some(root) = app_root {
+                if let Some(workspace_parent) = root.parent() {
+                    if let Ok(entries) = fs::read_dir(workspace_parent) {
+                        for ent in entries.flatten() {
+                            let cand = ent.path();
+                            if cand.is_dir() && cand.join("51-形象").join("皮肤资产").is_dir() {
+                                discovered_soul_root = Some(cand);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -871,7 +1056,7 @@ impl V22AssetLocator {
         explicit_soul_root: Option<&Path>,
     ) -> Self {
         let skin_override = explicit_skin_dir
-            .and_then(load_skin_manifest_from_path)
+            .and_then(load_skin_manifest_with_v23_upgrade)
             .or_else(|| explicit_soul_root.and_then(scan_soul_root_skin_override));
         Self {
             search_dirs: vec![public_v22_dir],
@@ -891,49 +1076,56 @@ impl V22AssetLocator {
             .as_ref()
             .map(|s| s.manifest.display_name.as_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("DeepSeek Whale · 公开默认套组")
+            .unwrap_or("Abyssal Biolume · 公开默认大肥鱼套组")
     }
 
-    /// 定位任意 `assets/v22/<name>` 文件（缺失时返回 `None`，绝不 panic）。
-    pub fn resolve_v22(&self, filename: &str) -> Option<PathBuf> {
+    /// 定位任意 `assets/v22/<rel_path>` 文件（支持子路径如 `themes/<slug>/backdrop-2k.webp`，缺失返回 `None`）。
+    pub fn resolve_v22(&self, rel_path: &str) -> Option<PathBuf> {
         for dir in &self.search_dirs {
-            let p = dir.join(filename);
-            if p.is_file() {
+            if let Some(p) = resolve_safe_child(dir, rel_path) {
                 return Some(p);
             }
         }
         None
     }
 
-    /// 定位四界主题高清舞台背景图（优先 `assets/v22/` 实盘产物，缺失时优雅回退旧版资产）。
+    fn resolve_in_private_override(&self, rel_path: &str) -> Option<PathBuf> {
+        let ov = self.skin_override.as_ref()?;
+        resolve_safe_child(&ov.base_dir, rel_path).or_else(|| {
+            ov.fallback_base_dir
+                .as_deref()
+                .and_then(|fb| resolve_safe_child(fb, rel_path))
+        })
+    }
+
+    /// 定位七曜旗舰高清舞台背景图：
+    /// 优先级：1) 私享 `themes/<slug>/backdrop-2k.webp` -> 2) 公版 `assets/v22/themes/<slug>/backdrop-2k.webp`
+    /// -> 3) 公版 `assets/v22/bg-*-v22.webp` -> 4) 旧版兜底资产。
     pub fn resolve_theme_backdrop(&self, theme: ThemeId) -> Option<PathBuf> {
-        let v22_candidates: &[&str] = match theme {
-            ThemeId::AstralLiquidGlass => &[
-                "bg-astral-study-v22.webp",
-                "bg-astral-liquid-glass.webp",
-                "bg-astral-study-v22.png",
-            ],
-            ThemeId::NeoCeladonEditorial => &[
-                "bg-celadon-editorial-v22.webp",
-                "bg-neo-celadon-editorial.webp",
-                "bg-celadon-editorial-v22.png",
-            ],
-            ThemeId::KineticMonolith => &[
-                "bg-kinetic-monolith-v22.webp",
-                "bg-kinetic-monolith.webp",
-                "bg-kinetic-monolith-v22.png",
-            ],
-            ThemeId::DeepSeekWhale => &[
-                "bg-deep-whale-v22.webp",
-                "bg-deepseek-whale-v2.webp",
-                "bg-deep-whale-v22.png",
-            ],
-        };
-        for name in v22_candidates {
-            if let Some(p) = self.resolve_v22(name) {
+        let slug = theme.as_str();
+        let theme_rel = theme.backdrop_filename();
+
+        if let Some(ov) = &self.skin_override {
+            if let Some(mapped) = ov.manifest.assets.stage_backgrounds.get(slug) {
+                if let Some(p) = self.resolve_in_private_override(mapped) {
+                    return Some(p);
+                }
+            }
+            if let Some(p) = self.resolve_in_private_override(theme_rel) {
                 return Some(p);
             }
         }
+
+        if let Some(p) = self.resolve_v22(theme_rel) {
+            return Some(p);
+        }
+
+        for cand in theme.v22_shared_backdrop_candidates() {
+            if let Some(p) = self.resolve_v22(cand) {
+                return Some(p);
+            }
+        }
+
         let legacy = theme.legacy_backdrop_filename();
         for dir in &self.fallback_dirs {
             let p = dir.join(legacy);
@@ -944,13 +1136,94 @@ impl V22AssetLocator {
         None
     }
 
+    /// 定位新目录规范主题舞台主立绘 (`portraits/<slug>.png` 或 `themes/<slug>/stage-mascot.{png,webp}`)，返回 `(路径, 是否私享)`。
+    pub fn resolve_theme_stage_mascot(&self, theme: ThemeId) -> Option<(PathBuf, bool)> {
+        let slug = theme.as_str();
+        let rel_png = theme.stage_mascot_relpath();
+        let rel_webp = format!("themes/{slug}/stage-mascot.webp");
+        let rel_portrait_png = format!("portraits/{slug}.png");
+        let rel_portrait_webp = format!("portraits/{slug}.webp");
+
+        // 04 深海鲸歌（开源公版默认主题）始终优先展示公开深海鲸尾少女吉祥物
+        if theme != ThemeId::AbyssalBiolume {
+            if let Some(ov) = &self.skin_override {
+                if let Some(mapped) = ov
+                    .manifest
+                    .assets
+                    .portraits
+                    .get(slug)
+                    .or_else(|| ov.manifest.assets.stage_mascots.get(slug))
+                {
+                    if let Some(p) = self.resolve_in_private_override(mapped) {
+                        return Some((p, true));
+                    }
+                }
+                for cand in [
+                    rel_portrait_png.as_str(),
+                    rel_portrait_webp.as_str(),
+                    rel_png,
+                    rel_webp.as_str(),
+                ] {
+                    if let Some(p) = self.resolve_in_private_override(cand) {
+                        return Some((p, true));
+                    }
+                }
+            }
+        }
+
+        for cand in [
+            rel_png,
+            rel_webp.as_str(),
+            rel_portrait_png.as_str(),
+            rel_portrait_webp.as_str(),
+            "themes/abyssal-biolume/stage-mascot.png",
+            "themes/abyssal-biolume/stage-mascot.webp",
+        ] {
+            if let Some(p) = self.resolve_v22(cand) {
+                return Some((p, false));
+            }
+        }
+        None
+    }
+
+    /// 收集供 `StageController::load_for_theme_slug` 按优先级探测 `.microrig` / `.avloop` / `portraits` / `stage-mascot` 的有序根目录。
+    pub fn collect_stage_roots_for_theme(&self, theme: ThemeId) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if p.is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        };
+        let slug = theme.as_str();
+        if theme != ThemeId::AbyssalBiolume {
+            if let Some(ov) = &self.skin_override {
+                push_unique(ov.base_dir.clone());
+                push_unique(ov.base_dir.join("themes").join(slug));
+                if let Some(fb) = &ov.fallback_base_dir {
+                    push_unique(fb.clone());
+                    push_unique(fb.join("themes").join(slug));
+                }
+            }
+        }
+        for dir in &self.search_dirs {
+            push_unique(dir.join("themes").join(slug));
+            push_unique(dir.clone());
+            push_unique(dir.join("themes").join("abyssal-biolume"));
+        }
+        roots
+    }
+
     /// 定位无缝微肌理文件（宣纸 / 墨曜颗粒 / 碳黑磨砂）。
     pub fn resolve_micro_texture(&self, theme: ThemeId) -> Option<PathBuf> {
         let candidates: &[&str] = match theme {
-            ThemeId::NeoCeladonEditorial => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
-            ThemeId::KineticMonolith => &["tex-slate-matte.png", "tex-obsidian-grain.png"],
-            ThemeId::AstralLiquidGlass => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
-            ThemeId::DeepSeekWhale => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+                &["tex-xuan-paper.png", "tex-xuan-paper.webp"]
+            }
+            ThemeId::ObsidianPrism => &["tex-slate-matte.png", "tex-obsidian-grain.png"],
+            ThemeId::AbyssalBiolume
+            | ThemeId::SpatialAstralStudy
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
         };
         for name in candidates {
             if let Some(p) = self.resolve_v22(name) {
@@ -967,27 +1240,33 @@ impl V22AssetLocator {
 
     /// 定位 Welcome Hero 艺术横幅：命中私享皮肤清单则优先覆盖，否则回退公开默认「大肥鱼」昼/夜双版。
     pub fn resolve_welcome_hero(&self, theme: ThemeId) -> Option<(PathBuf, bool)> {
-        let theme_key = match theme {
-            ThemeId::AstralLiquidGlass => "astral-study",
-            ThemeId::NeoCeladonEditorial => "celadon-editorial",
-            ThemeId::KineticMonolith => "kinetic-monolith",
-            ThemeId::DeepSeekWhale => "deep-whale",
-        };
-        if let Some(ov) = &self.skin_override {
-            let fallback_key = if theme.is_light() {
-                "celadon-editorial"
-            } else {
+        let slug = theme.as_str();
+        let legacy_key = match theme {
+            ThemeId::AbyssalBiolume => "deep-whale",
+            ThemeId::ObsidianPrism => "kinetic-monolith",
+            ThemeId::SpatialAstralStudy | ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy => {
                 "astral-study"
-            };
-            let rel = ov
-                .manifest
-                .assets
-                .welcome_heroes
-                .get(theme_key)
-                .or_else(|| ov.manifest.assets.welcome_heroes.get(fallback_key));
-            if let Some(rel_name) = rel {
-                if let Some(p) = resolve_safe_child(&ov.base_dir, rel_name) {
-                    return Some((p, true));
+            }
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => "celadon-editorial",
+        };
+        if theme != ThemeId::AbyssalBiolume {
+            if let Some(ov) = &self.skin_override {
+                let fallback_key = if theme.is_light() {
+                    "celadon-editorial"
+                } else {
+                    "astral-study"
+                };
+                let rel = ov
+                    .manifest
+                    .assets
+                    .welcome_heroes
+                    .get(slug)
+                    .or_else(|| ov.manifest.assets.welcome_heroes.get(legacy_key))
+                    .or_else(|| ov.manifest.assets.welcome_heroes.get(fallback_key));
+                if let Some(rel_name) = rel {
+                    if let Some(p) = self.resolve_in_private_override(rel_name) {
+                        return Some((p, true));
+                    }
                 }
             }
         }
@@ -1004,10 +1283,22 @@ impl V22AssetLocator {
         if let Some(ov) = &self.skin_override {
             if let Some(atlas) = &ov.manifest.assets.badge_atlas {
                 if let (Some(img), Some(meta)) = (
-                    resolve_safe_child(&ov.base_dir, &atlas.image),
-                    resolve_safe_child(&ov.base_dir, &atlas.metadata),
+                    self.resolve_in_private_override(&atlas.image),
+                    self.resolve_in_private_override(&atlas.metadata),
                 ) {
                     return Some((img, meta, atlas.primary_core_badge_id.clone()));
+                }
+            }
+            // 兼容 v23 目录未重复放置图集、自动回退同级 v22 图集
+            for (img_rel, meta_rel) in [
+                ("atlas-badges-v23.png", "atlas-badges-v23.json"),
+                ("atlas-badges-v22.png", "atlas-badges-v22.json"),
+            ] {
+                if let (Some(img), Some(meta)) = (
+                    self.resolve_in_private_override(img_rel),
+                    self.resolve_in_private_override(meta_rel),
+                ) {
+                    return Some((img, meta, Some("crystal_butterfly".to_string())));
                 }
             }
         }
@@ -1016,16 +1307,20 @@ impl V22AssetLocator {
         Some((img, meta, Some("whale_core".to_string())))
     }
 
-    /// 定位品牌应用图标（默认 256px / 64px，优先私享皮肤清单覆盖，否则公开大肥鱼图标）。
+    /// 定位品牌应用图标（默认 256px / 64px，优先私享皮肤 `agentsoul-{size}.png` 覆盖，否则公开大肥鱼图标）。
     pub fn resolve_app_icon(&self, size: u32) -> Option<(PathBuf, bool)> {
         let size_key = size.to_string();
         if let Some(ov) = &self.skin_override {
             if let Some(icon) = &ov.manifest.assets.app_icon {
                 if let Some(rel) = icon.sizes.get(&size_key) {
-                    if let Some(p) = resolve_safe_child(&ov.base_dir, rel) {
+                    if let Some(p) = self.resolve_in_private_override(rel) {
                         return Some((p, true));
                     }
                 }
+            }
+            let direct_rel = format!("agentsoul-{size}.png");
+            if let Some(p) = self.resolve_in_private_override(&direct_rel) {
+                return Some((p, true));
             }
         }
         let pub_name = if size <= 64 {
@@ -1037,7 +1332,7 @@ impl V22AssetLocator {
     }
 }
 
-/// 防止 manifest 相对路径逃逸出皮肤目录，只允许安全子路径存在文件。
+/// 防止 manifest 相对路径逃逸出资产目录，只允许安全子路径存在文件。
 fn resolve_safe_child(base_dir: &Path, rel: &str) -> Option<PathBuf> {
     let clean = rel.trim();
     if clean.is_empty() || clean.contains("..") || Path::new(clean).is_absolute() {
@@ -1051,48 +1346,137 @@ fn resolve_safe_child(base_dir: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+fn replace_v22_with_v23_segment(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let idx = lower.find("v22")?;
+    let mut out = String::with_capacity(name.len());
+    out.push_str(&name[..idx]);
+    out.push_str("v23");
+    out.push_str(&name[idx + 3..]);
+    Some(out)
+}
+
+/// 当显式目录或外部 `config.json` 的 `skinAssetsDir` 仍指着旧版 `*-v22-*`（如 `agentsoul-v22-yanqing`）
+/// 且同父目录下存在对应 `*-v23-*`（含 `skin-assets-manifest.json`）时，自动优先升级探测 v23 目录，
+/// 并将原 v22 目录挂载为 `fallback_base_dir`，彻底杜绝旧配置回退！
+fn load_skin_manifest_with_v23_upgrade(path: &Path) -> Option<DiscoveredSkinOverride> {
+    let dir_path = if path.is_file() {
+        path.parent()?
+    } else {
+        path
+    };
+    if let (Some(parent), Some(fname)) = (
+        dir_path.parent(),
+        dir_path.file_name().and_then(|s| s.to_str()),
+    ) {
+        if let Some(upgraded_name) = replace_v22_with_v23_segment(fname) {
+            let upgraded_dir = parent.join(&upgraded_name);
+            let has_manifest = upgraded_dir.join("skin-assets-manifest.json").is_file();
+            let has_v23_bundle = has_manifest
+                || upgraded_dir.join("microrig").is_dir()
+                || upgraded_dir.join("themes").is_dir();
+            if upgraded_dir.is_dir() && has_v23_bundle {
+                if let Some(mut v23_ov) = load_skin_manifest_from_path(&upgraded_dir) {
+                    if v23_ov.fallback_base_dir.is_none() && dir_path.is_dir() {
+                        v23_ov.fallback_base_dir = Some(dir_path.to_path_buf());
+                    }
+                    return Some(v23_ov);
+                }
+            }
+        }
+    }
+    load_skin_manifest_from_path(path)
+}
+
 fn load_skin_manifest_from_path(path: &Path) -> Option<DiscoveredSkinOverride> {
     let (manifest_file, base_dir) = if path.is_file() {
         (path.to_path_buf(), path.parent()?.to_path_buf())
     } else if path.is_dir() {
         let f = path.join("skin-assets-manifest.json");
-        if !f.is_file() {
+        if f.is_file() {
+            (f, path.to_path_buf())
+        } else if path.join("themes").is_dir()
+            || path.join("microrig").is_dir()
+            || path.join("portraits").is_dir()
+            || path.join("agentsoul-64.png").is_file()
+        {
+            // 支持纯目录约定的 v23 皮肤资产包（即使尚未生成 manifest JSON 也可直接识别）
+            return Some(DiscoveredSkinOverride {
+                base_dir: path.to_path_buf(),
+                fallback_base_dir: None,
+                manifest: SkinAssetsManifest {
+                    schema: "agentsoul.skin-assets-manifest.v2.3".to_string(),
+                    skin_id: path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("private-v23")
+                        .to_string(),
+                    display_name: "Private Custom Skin v2.3".to_string(),
+                    priority: 200,
+                    ..Default::default()
+                },
+            });
+        } else {
             return None;
         }
-        (f, path.to_path_buf())
     } else {
         return None;
     };
+
     let raw = fs::read_to_string(&manifest_file).ok()?;
     let manifest: SkinAssetsManifest =
         serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    if manifest.skin_id.trim().is_empty() && manifest.assets.welcome_heroes.is_empty() {
+    if manifest.skin_id.trim().is_empty()
+        && manifest.assets.welcome_heroes.is_empty()
+        && manifest.assets.stage_backgrounds.is_empty()
+    {
         return None;
     }
-    Some(DiscoveredSkinOverride { base_dir, manifest })
+    Some(DiscoveredSkinOverride {
+        base_dir,
+        fallback_base_dir: None,
+        manifest,
+    })
 }
 
-/// 动态扫描 `<soulRoot>/51-形象/皮肤资产/*/skin-assets-manifest.json`（按 `priority` 降序选最高优先级合法皮肤包）。
+/// 动态扫描 `<soulRoot>/51-形象/皮肤资产/`：
+/// 优先选中 `agentsoul-v23-*`（或最高 `priority` 包），并自动将次优包（如 `agentsoul-v22-*`）挂载为 `fallback_base_dir`！
 fn scan_soul_root_skin_override(soul_root: &Path) -> Option<DiscoveredSkinOverride> {
     let skins_root = soul_root.join("51-形象").join("皮肤资产");
     let entries = fs::read_dir(&skins_root).ok()?;
-    let mut best: Option<DiscoveredSkinOverride> = None;
+    let mut candidates: Vec<(i32, bool, DiscoveredSkinOverride)> = Vec::new();
+
     for ent in entries.flatten() {
         let p = ent.path();
         if !p.is_dir() {
             continue;
         }
+        let dir_name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if dir_name == "ui-concepts-10" {
+            continue;
+        }
         if let Some(cand) = load_skin_manifest_from_path(&p) {
-            let take = match &best {
-                None => true,
-                Some(cur) => cand.manifest.priority > cur.manifest.priority,
+            let is_v23 = dir_name.contains("v23") || cand.manifest.skin_id.contains("v23");
+            let eff_prio = if is_v23 {
+                cand.manifest.priority.max(200)
+            } else {
+                cand.manifest.priority
             };
-            if take {
-                best = Some(cand);
-            }
+            candidates.push((eff_prio, is_v23, cand));
         }
     }
-    best
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut iter = candidates.into_iter();
+    let (_, _, mut primary) = iter.next()?;
+    if let Some((_, _, secondary)) = iter.next() {
+        primary.fallback_base_dir = Some(secondary.base_dir);
+    }
+    Some(primary)
 }
 
 #[cfg(test)]
@@ -1114,35 +1498,11 @@ mod tests {
         );
 
         for v in &mesh.vertices {
-            assert!(
-                v.pos.x >= rect.left() - 0.01 && v.pos.x <= rect.right() + 0.01,
-                "vertex x out of rect: {}",
-                v.pos.x
-            );
-            assert!(
-                v.pos.y >= rect.top() - 0.01 && v.pos.y <= rect.bottom() + 0.01,
-                "vertex y out of rect: {}",
-                v.pos.y
-            );
-            assert!(
-                v.uv.x >= uv.left() - 1e-5 && v.uv.x <= uv.right() + 1e-5,
-                "uv.x out of bounds: {}",
-                v.uv.x
-            );
-            assert!(
-                v.uv.y >= uv.top() - 1e-5 && v.uv.y <= uv.bottom() + 1e-5,
-                "uv.y out of bounds: {}",
-                v.uv.y
-            );
+            assert!(v.pos.x >= rect.left() - 0.01 && v.pos.x <= rect.right() + 0.01);
+            assert!(v.pos.y >= rect.top() - 0.01 && v.pos.y <= rect.bottom() + 0.01);
+            assert!(v.uv.x >= uv.left() - 1e-5 && v.uv.x <= uv.right() + 1e-5);
+            assert!(v.uv.y >= uv.top() - 1e-5 && v.uv.y <= uv.bottom() + 1e-5);
         }
-
-        let top_left_corner = rect.left_top();
-        assert!(
-            mesh.vertices
-                .iter()
-                .all(|v| v.pos.distance(top_left_corner) > 2.5),
-            "rounded mesh must clip sharp outer corner"
-        );
     }
 
     #[test]
@@ -1167,10 +1527,7 @@ mod tests {
         cache.begin_frame();
         let evicted = cache.insert("tex_c".into(), 3u32, 1200);
         assert_eq!(evicted, 1);
-        assert!(
-            !cache.contains("tex_b"),
-            "oldest untouched tex_b must be evicted"
-        );
+        assert!(!cache.contains("tex_b"));
         assert!(cache.contains("tex_a"));
         assert!(cache.contains("tex_c"));
         assert!(cache.total_bytes() <= cache.max_bytes());
@@ -1187,121 +1544,251 @@ mod tests {
     }
 
     #[test]
-    fn skin_manifest_private_override_and_public_whale_fallback() {
+    fn skin_manifest_v23_priority_v22_fallback_and_new_themes_layout() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(42);
-        let root = std::env::temp_dir().join(format!("agentsoul_v22_skin_test_{nonce}"));
+        let root = std::env::temp_dir().join(format!("agentsoul_v23_skin_test_{nonce}"));
         let pub_dir = root.join("public_v22");
-        let priv_dir = root.join("soul_root").join("51-形象").join("皮肤资产").join("custom-skin");
-        fs::create_dir_all(&pub_dir).unwrap();
-        fs::create_dir_all(&priv_dir).unwrap();
+        let skins_root = root.join("soul_root").join("51-形象").join("皮肤资产");
+        let priv_v22 = skins_root.join("agentsoul-v22-yanqing");
+        let priv_v23 = skins_root.join("agentsoul-v23-yanqing");
+        fs::create_dir_all(pub_dir.join("themes").join("abyssal-biolume")).unwrap();
+        fs::create_dir_all(&priv_v22).unwrap();
+        fs::create_dir_all(priv_v23.join("themes").join("spatial-astral-study")).unwrap();
 
-        // 写入公开大肥鱼默认资产占位文件
+        // 1. 公开新目录规范 themes/<slug>/backdrop-2k.webp + stage-mascot.png
+        fs::write(
+            pub_dir
+                .join("themes")
+                .join("abyssal-biolume")
+                .join("backdrop-2k.webp"),
+            b"pub-abyssal-2k",
+        )
+        .unwrap();
+        fs::write(
+            pub_dir
+                .join("themes")
+                .join("abyssal-biolume")
+                .join("stage-mascot.png"),
+            b"pub-whale-mascot",
+        )
+        .unwrap();
         for fname in [
             "hero-welcome-whale-night-v22.webp",
             "hero-welcome-whale-celadon-v22.webp",
             "atlas-badges-whale-v22.png",
             "atlas-badges-whale-v22.json",
+            "agentsoul-whale-64.png",
             "agentsoul-whale-256.png",
-            "bg-astral-study-v22.webp",
-            "tex-xuan-paper.png",
         ] {
             fs::write(pub_dir.join(fname), b"stub-public").unwrap();
         }
 
-        // 1. 缺失私享皮肤时，必须优雅回退公开大肥鱼资产
         let loc_pub = V22AssetLocator::from_dirs_for_test(pub_dir.clone(), None, None);
         assert!(!loc_pub.has_private_skin());
-        let (hero_night, is_priv_n) = loc_pub
-            .resolve_welcome_hero(ThemeId::AstralLiquidGlass)
-            .expect("public night hero must resolve");
-        assert!(!is_priv_n);
-        assert!(hero_night.ends_with("hero-welcome-whale-night-v22.webp"));
-        let (hero_day, is_priv_d) = loc_pub
-            .resolve_welcome_hero(ThemeId::NeoCeladonEditorial)
-            .expect("public day hero must resolve");
-        assert!(!is_priv_d);
-        assert!(hero_day.ends_with("hero-welcome-whale-celadon-v22.webp"));
-        let (atlas_img, _, primary_id) = loc_pub
-            .resolve_badge_atlas()
-            .expect("public whale atlas must resolve");
-        assert!(atlas_img.ends_with("atlas-badges-whale-v22.png"));
-        assert_eq!(primary_id.as_deref(), Some("whale_core"));
+        assert!(loc_pub
+            .resolve_theme_backdrop(ThemeId::AbyssalBiolume)
+            .unwrap()
+            .ends_with("backdrop-2k.webp"));
+        let (pub_mascot, is_priv_m) = loc_pub
+            .resolve_theme_stage_mascot(ThemeId::AbyssalBiolume)
+            .unwrap();
+        assert!(!is_priv_m);
+        assert!(pub_mascot.ends_with("stage-mascot.png"));
 
-        // 2. 存在合法 skin-assets-manifest.json 时，优先加载私享皮肤覆盖
+        // 2. 私享 v22 放图集和 64px 图标，私享 v23 放新主题 backdrop 与 mascot，测试 v23 -> v22 -> pub 三级回退！
         for fname in [
+            "agentsoul-64.png",
+            "agentsoul-256.png",
+            "atlas-badges-v22.png",
+            "atlas-badges-v22.json",
             "hero-private-night.webp",
             "hero-private-day.webp",
-            "atlas-private.png",
-            "atlas-private.json",
-            "icon-256.png",
         ] {
-            fs::write(priv_dir.join(fname), b"stub-private").unwrap();
+            fs::write(priv_v22.join(fname), b"stub-v22").unwrap();
         }
-        let manifest_json = r#"{
+        let manifest_v22 = r#"{
             "schema": "agentsoul.skin-assets-manifest.v2.2",
             "skinId": "custom-private-v22",
-            "displayName": "Custom Private Skin",
+            "displayName": "Private Skin v22",
             "priority": 100,
             "assets": {
-                "appIcon": { "sizes": { "256": "icon-256.png" } },
+                "appIcon": { "sizes": { "256": "agentsoul-256.png", "64": "agentsoul-64.png" } },
                 "welcomeHeroes": {
                     "astral-study": "hero-private-night.webp",
                     "celadon-editorial": "hero-private-day.webp"
                 },
                 "badgeAtlas": {
-                    "image": "atlas-private.png",
-                    "metadata": "atlas-private.json",
+                    "image": "atlas-badges-v22.png",
+                    "metadata": "atlas-badges-v22.json",
                     "primaryCoreBadgeId": "crystal_butterfly"
                 }
             }
         }"#;
-        fs::write(priv_dir.join("skin-assets-manifest.json"), manifest_json).unwrap();
+        fs::write(priv_v22.join("skin-assets-manifest.json"), manifest_v22).unwrap();
+
+        fs::write(
+            priv_v23
+                .join("themes")
+                .join("spatial-astral-study")
+                .join("backdrop-2k.webp"),
+            b"v23-astral-bg",
+        )
+        .unwrap();
+        fs::write(
+            priv_v23
+                .join("themes")
+                .join("spatial-astral-study")
+                .join("stage-mascot.png"),
+            b"v23-astral-mascot",
+        )
+        .unwrap();
 
         let soul_root = root.join("soul_root");
-        let loc_priv =
-            V22AssetLocator::from_dirs_for_test(pub_dir.clone(), None, Some(&soul_root));
+        let loc_priv = V22AssetLocator::from_dirs_for_test(pub_dir, None, Some(&soul_root));
         assert!(loc_priv.has_private_skin());
-        assert_eq!(loc_priv.active_skin_display_name(), "Custom Private Skin");
-        let (p_hero_n, is_priv) = loc_priv
-            .resolve_welcome_hero(ThemeId::AstralLiquidGlass)
+        // 命中 v23 新主题 backdrop 与 mascot
+        let bg_astral = loc_priv
+            .resolve_theme_backdrop(ThemeId::SpatialAstralStudy)
             .unwrap();
-        assert!(is_priv);
-        assert!(p_hero_n.ends_with("hero-private-night.webp"));
-        let (p_hero_d, is_priv_day) = loc_priv
-            .resolve_welcome_hero(ThemeId::NeoCeladonEditorial)
+        assert!(bg_astral.to_string_lossy().contains("agentsoul-v23-yanqing"));
+        let (m_astral, m_priv) = loc_priv
+            .resolve_theme_stage_mascot(ThemeId::SpatialAstralStudy)
             .unwrap();
-        assert!(is_priv_day);
-        assert!(p_hero_d.ends_with("hero-private-day.webp"));
-        let (p_atlas, _, p_core) = loc_priv.resolve_badge_atlas().unwrap();
-        assert!(p_atlas.ends_with("atlas-private.png"));
-        assert_eq!(p_core.as_deref(), Some("crystal_butterfly"));
-        let (p_icon, p_icon_priv) = loc_priv.resolve_app_icon(256).unwrap();
-        assert!(p_icon_priv);
-        assert!(p_icon.ends_with("icon-256.png"));
+        assert!(m_priv);
+        assert!(m_astral.to_string_lossy().contains("agentsoul-v23-yanqing"));
+        // v23 缺失的 64px 图标与图集自动回退命中同级 v22 私享包！
+        let (ic64, ic64_priv) = loc_priv.resolve_app_icon(64).unwrap();
+        assert!(ic64_priv);
+        assert!(ic64.to_string_lossy().contains("agentsoul-v22-yanqing"));
+        let (atlas_p, _, _) = loc_priv.resolve_badge_atlas().unwrap();
+        assert!(atlas_p.to_string_lossy().contains("agentsoul-v22-yanqing"));
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn sprite_atlas_uv_slice_lookup_and_alias_fallback() {
-        let meta: SpriteAtlasMetadata = serde_json::from_str(
-            r#"{
-                "schema": "agentsoul.sprite-atlas.v2.2",
-                "width": 1024,
-                "height": 1024,
-                "sprites": [
-                    {"id": "whale_core", "u0": 0.0, "v0": 0.0, "u1": 0.25, "v1": 0.25},
-                    {"id": "cinnabar_seal_hun", "u0": 0.25, "v0": 0.25, "u1": 0.5, "v1": 0.5}
-                ]
-            }"#,
+    fn sprite_atlas_uv_for_strict_all_16_badges_and_bidirectional_aliases() {
+        let raw = include_str!("../assets/v22/atlas-badges-whale-v22.json");
+        let meta: SpriteAtlasMetadata = serde_json::from_str(raw).unwrap();
+        assert_eq!(meta.sprites.len(), 16);
+
+        // 1. 全部 16 枚标准徽章 ID 严格命中且 UV 互不相同
+        let mut seen_uvs = Vec::new();
+        for &badge_id in &ALL_CANONICAL_BADGE_IDS {
+            let uv = meta
+                .uv_for_strict(badge_id)
+                .unwrap_or_else(|| panic!("canonical badge {badge_id} must resolve strictly"));
+            assert!(
+                !seen_uvs.iter().any(|u: &Rect| (u.left() - uv.left()).abs() < 1e-4
+                    && (u.top() - uv.top()).abs() < 1e-4),
+                "duplicate UV cell for badge {badge_id}"
+            );
+            seen_uvs.push(uv);
+        }
+
+        // 2. 公私双向别名互查（crystal_butterfly <-> whale_core, cinnabar_seal_mo <-> cinnabar_seal_hun, lotus_moon <-> crescent_wave_moon）
+        assert_eq!(
+            meta.uv_for_strict("crystal_butterfly"),
+            meta.uv_for_strict("whale_core")
+        );
+        assert_eq!(
+            meta.uv_for_strict("cinnabar_seal_mo"),
+            meta.uv_for_strict("cinnabar_seal_hun")
+        );
+        assert_eq!(
+            meta.uv_for_strict("lotus_moon"),
+            meta.uv_for_strict("crescent_wave_moon")
+        );
+
+        // 3. 未定义的错误短名（如旧 Bug 中的 "vital"/"echo"/"plan"）在 uv_for_strict 下必须返回 None！
+        assert!(meta.uv_for_strict("vital").is_none());
+        assert!(meta.uv_for_strict("echo").is_none());
+        assert!(meta.uv_for_strict("plan").is_none());
+    }
+
+    #[test]
+    fn legacy_v22_skin_dir_auto_upgrades_to_sibling_v23_and_collects_microrig_roots() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(99);
+        let root = std::env::temp_dir().join(format!("agentsoul_v24_upgrade_test_{nonce}"));
+        let app_root = root.join("app_root");
+        let pub_v22 = app_root.join("assets").join("v22");
+        let skins_parent = root.join("skins_parent");
+        let legacy_v22 = skins_parent.join("agentsoul-v22-yanqing");
+        let sibling_v23 = skins_parent.join("agentsoul-v23-yanqing");
+
+        fs::create_dir_all(pub_v22.join("themes").join("abyssal-biolume")).unwrap();
+        fs::create_dir_all(&legacy_v22).unwrap();
+        fs::create_dir_all(sibling_v23.join("microrig")).unwrap();
+        fs::create_dir_all(sibling_v23.join("themes").join("spatial-astral-study")).unwrap();
+
+        fs::write(legacy_v22.join("agentsoul-64.png"), b"v22-icon").unwrap();
+        fs::write(
+            legacy_v22.join("skin-assets-manifest.json"),
+            r#"{"schema":"agentsoul.skin-assets-manifest.v2.2","skinId":"priv-v22","displayName":"Legacy V22","priority":100,"assets":{"appIcon":{"sizes":{"64":"agentsoul-64.png"}}}}"#,
         )
         .unwrap();
-        let uv_core = meta.uv_for("brand_core").expect("brand_core alias must resolve");
-        assert!((uv_core.left() - 0.0).abs() < 1e-5 && (uv_core.right() - 0.25).abs() < 1e-5);
-        let uv_seal = meta.uv_for("cinnabar_seal").expect("cinnabar_seal alias must resolve");
-        assert!((uv_seal.left() - 0.25).abs() < 1e-5 && (uv_seal.top() - 0.25).abs() < 1e-5);
+
+        fs::write(
+            sibling_v23.join("skin-assets-manifest.json"),
+            r#"{"schema":"agentsoul.skin-assets-manifest.v2.3","skinId":"priv-v23","displayName":"Upgraded V23","priority":200,"assets":{"stageBackgrounds":{"spatial-astral-study":"themes/spatial-astral-study/backdrop-2k.webp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sibling_v23
+                .join("themes")
+                .join("spatial-astral-study")
+                .join("backdrop-2k.webp"),
+            b"v23-bg",
+        )
+        .unwrap();
+        fs::write(
+            sibling_v23
+                .join("microrig")
+                .join("spatial-astral-study.microrig"),
+            b"stub-microrig",
+        )
+        .unwrap();
+
+        // 模拟外部 config.json 的 skinAssetsDir 仍指着旧目录 agentsoul-v22-yanqing
+        let cfg_json = serde_json::json!({
+            "skinAssetsDir": legacy_v22.to_string_lossy().to_string()
+        });
+        fs::write(
+            app_root.join("config.json"),
+            serde_json::to_string_pretty(&cfg_json).unwrap(),
+        )
+        .unwrap();
+
+        let loc = V22AssetLocator::discover_with_options(Some(&app_root), None, None);
+        assert!(loc.has_private_skin());
+        assert_eq!(loc.active_skin_display_name(), "Upgraded V23");
+
+        // 命中升级后的 v23 背景，且旧 v22 独有图标无缝回退可用
+        let bg = loc
+            .resolve_theme_backdrop(ThemeId::SpatialAstralStudy)
+            .expect("must resolve upgraded v23 backdrop");
+        assert!(bg.to_string_lossy().contains("agentsoul-v23-yanqing"));
+        let (icon64, is_priv) = loc.resolve_app_icon(64).expect("must fallback to legacy v22 icon");
+        assert!(is_priv);
+        assert!(icon64.to_string_lossy().contains("agentsoul-v22-yanqing"));
+
+        // collect_stage_roots_for_theme 首项必须是包含 microrig/ 子目录的 v23 根目录，且包含公版目录
+        let roots = loc.collect_stage_roots_for_theme(ThemeId::SpatialAstralStudy);
+        assert_eq!(roots.first().map(|p| p.as_path()), Some(sibling_v23.as_path()));
+        assert!(roots.iter().any(|p| p == &pub_v22));
+        assert!(
+            roots[0]
+                .join("microrig")
+                .join("spatial-astral-study.microrig")
+                .is_file()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

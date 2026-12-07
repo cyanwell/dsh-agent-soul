@@ -6,11 +6,12 @@ use crate::models::{
     SetupStatusResponse, SoulArkResponse,
 };
 use crate::notify::panel::{render_notify_settings_tab, NotifySettingsState};
-use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
-    action_pill_button, nav_pill_button, paint_fading_hairline, paint_glass_panel,
-    paint_glass_panel_into_slot, paint_icon, paint_pill_tray, paint_pill_tray_into_slot,
-    paint_radial_glow, status_beacon, toggle_pill_switch, IconKind,
+    action_pill_button, paint_glass_panel, paint_glass_panel_into_slot, paint_icon,
+    paint_obsidian_micro_brackets, paint_pill_tray, paint_radial_glow,
+    paint_themed_control_surface, status_beacon, toggle_pill_switch, ControlRole, IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
@@ -22,13 +23,13 @@ use std::collections::BTreeMap;
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
 pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
-    "系统设置、四界主题与灵魂方舟",
+    "系统设置、七曜主题与灵魂方舟",
     "刷新配置",
     "模型与核心配置",
     "5 大平台宿主接入 & 专属工作区",
     "手机配对与远程通道",
     "灵魂方舟",
-    "一母多相 · 四界旗舰主题画廊",
+    "一母多相 · 七曜旗舰主题画廊",
     "星穹液璃书房 · Astral",
     "天青宋韵编辑部 · Celadon",
     "玄曜精密仪轨 · Monolith",
@@ -2149,8 +2150,8 @@ fn render_settings_header(
         ui,
         &tp,
         IconKind::Layers,
-        "系统设置、四界主题与灵魂方舟",
-        "一母多相四界旗舰画廊、模型安全凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心",
+        "系统设置、七曜主题与灵魂方舟",
+        "一母多相七曜旗舰画廊、模型安全凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心",
         tp.accent_secondary,
         elapsed,
         |ui| {
@@ -2191,26 +2192,87 @@ fn render_settings_subtabs(
     state: &mut SettingsPanelState,
     elapsed: f32,
 ) {
+    let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let w = ui.available_width().max(320.0);
     let slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
-        .inner_margin(Margin::symmetric(7, 5))
+        .inner_margin(if is_editorial {
+            Margin::symmetric(2, 4)
+        } else {
+            Margin::symmetric(7, 5)
+        })
         .show(ui, |ui| {
             ui.set_min_width((w - 14.0).max(200.0));
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 for tab in SettingsSubTab::ALL {
                     let active = state.sub_tab == tab;
-                    if nav_pill_button(
-                        ui,
-                        tab.icon(),
-                        tab.label_zh(),
-                        active,
-                        tab.accent(),
-                        elapsed,
-                    )
-                    .clicked()
-                    {
+                    let accent = tab.accent();
+                    let font = if active {
+                        FontId::new(type_scale::CAPTION, crate::theme::font_family_bold())
+                    } else {
+                        FontId::proportional(type_scale::CAPTION)
+                    };
+                    let fg = if active {
+                        if tp.is_light || cur_theme == ThemeId::ObsidianPrism {
+                            accent
+                        } else {
+                            tp.text_primary
+                        }
+                    } else {
+                        tp.text_secondary
+                    };
+                    let galley = ui
+                        .painter()
+                        .layout_no_wrap(tab.label_zh().to_string(), font, fg);
+                    let bw = (galley.size().x + 34.0).max(82.0).ceil();
+                    let (rect, resp) = ui.allocate_exact_size(vec2(bw, 28.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        paint_themed_control_surface(
+                            ui.painter(),
+                            rect,
+                            &tp,
+                            ControlRole::SubtleTab,
+                            accent,
+                            active,
+                            resp.hovered(),
+                            None,
+                        );
+                        let icon_col = if active || resp.hovered() {
+                            accent
+                        } else {
+                            tp.text_muted
+                        };
+                        paint_icon(
+                            ui.painter(),
+                            pos2(rect.left() + 14.0, rect.center().y),
+                            13.0,
+                            tab.icon(),
+                            icon_col,
+                            elapsed,
+                        );
+                        let text_col = if active {
+                            fg
+                        } else if resp.hovered() {
+                            tp.text_primary
+                        } else {
+                            tp.text_secondary
+                        };
+                        ui.painter().galley(
+                            pos2(rect.left() + 25.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            text_col,
+                        );
+                    }
+                    if resp.clicked() {
                         state.sub_tab = tab;
                         match tab {
                             SettingsSubTab::ModelAndCore => {
@@ -2231,13 +2293,32 @@ fn render_settings_subtabs(
                 }
             });
         });
-    paint_pill_tray_into_slot(
-        ui.painter(),
-        slot,
-        inner.response.rect,
-        13.0,
-        state.sub_tab.accent(),
-    );
+
+    let bar_rect = inner.response.rect;
+    if is_editorial {
+        // 03 天青 / 08 白昼温室：彻底告别胖圆角托盘，改用干净宣纸通栏 + 0.65px 乌丝栏底线
+        ui.painter().set(
+            slot,
+            Shape::line_segment(
+                [bar_rect.left_bottom(), bar_rect.right_bottom()],
+                Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 200)),
+            ),
+        );
+    } else {
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+            Some(tp.bg_glass_strong),
+            Some(state.sub_tab.accent()),
+            None,
+            true,
+            None,
+        );
+        if tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, bar_rect, &st);
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2856,73 +2937,56 @@ fn render_provider_card(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let cr = CornerRadius::same(12);
+        let cur_theme = active_theme();
         let accent = if p.keyless {
-            crate::theme::active_palette().accent_highlight
+            tp.accent_highlight
         } else if p.active || selected {
-            crate::theme::active_palette().semantic_ok
+            tp.semantic_ok
         } else {
             tp.accent_secondary
         };
 
-        // 选中或悬停外围极光微晕
-        let glow_k = sel.max(hov * 0.55);
-        if glow_k > 0.02 {
-            painter.rect_filled(
-                rect.expand(1.8),
-                CornerRadius::same(14),
-                palette::with_alpha(accent, (26.0 * glow_k) as u8),
-            );
-        }
-
-        let active_base = palette::mix_color(tp.bg_elevated, tp.accent_primary, 0.12, 240);
-        let hover_base = palette::mix_color(tp.bg_elevated, tp.accent_secondary, 0.08, 232);
+        let active_base = palette::mix_color(tp.bg_elevated, tp.accent_primary, 0.10, 236);
+        let hover_base = palette::mix_color(tp.bg_elevated, tp.accent_secondary, 0.06, 224);
         let fill = if sel > 0.04 {
-            palette::mix_color(active_base, accent, 0.18 * sel + 0.05 * hov, 236)
+            palette::mix_color(
+                active_base,
+                accent,
+                if tp.is_light { 0.09 } else { 0.16 * sel + 0.04 * hov },
+                if tp.is_light { 246 } else { 228 },
+            )
         } else {
             palette::mix_color(
                 tp.bg_card,
                 hover_base,
                 hov,
-                (204.0 + 28.0 * hov) as u8,
+                if tp.is_light { 240 } else { (198.0 + 28.0 * hov) as u8 },
             )
         };
-        let bd = if sel > 0.04 {
-            palette::with_alpha(accent, (145.0 + 85.0 * sel) as u8)
-        } else {
-            palette::mix_color(
-                tp.border_glass,
-                accent,
-                0.22 + 0.58 * hov,
-                (128.0 + 70.0 * hov) as u8,
-            )
-        };
-        painter.rect_filled(rect, cr, fill);
-        painter.rect_stroke(rect, cr, Stroke::new(1.0 + 0.25 * sel, bd), StrokeKind::Inside);
-
-        // 顶部渐隐极光高光线 + 左侧选中指示光柱
-        if sel > 0.04 || hov > 0.08 {
-            let rim_a = ((45.0 * hov).max(125.0 * sel)) as u8;
-            paint_fading_hairline(
-                painter,
-                rect.left() + 12.0,
-                rect.right() - 12.0,
-                rect.top() + 1.1,
-                1.1,
-                palette::mix_color(tp.text_primary, accent, 0.45, rim_a),
-            );
-        }
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            None,
+            Some(fill),
+            Some(accent),
+            if sel > 0.04 { Some(accent) } else { None },
+            sel > 0.04 || hov > 0.1,
+            ui.ctx().input(|i| i.pointer.hover_pos()),
+        );
         if sel > 0.04 {
-            let bar = Rect::from_center_size(
-                pos2(rect.left() + 3.5, rect.center().y),
-                vec2(2.8, (rect.height() - 22.0) * sel),
+            st.left_bar_width = 3.0;
+            st.border_color = palette::with_alpha(accent, (150.0 + 75.0 * sel) as u8);
+        }
+        if tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface(painter, rect, &st);
+        if cur_theme == ThemeId::ObsidianPrism && (sel > 0.04 || hov > 0.15) {
+            paint_obsidian_micro_brackets(
+                painter,
+                rect,
+                palette::with_alpha(accent, (130.0 + 90.0 * sel.max(hov)) as u8),
+                6.0,
             );
-            painter.rect_filled(
-                bar.expand2(vec2(1.4, 1.2)),
-                CornerRadius::same(3),
-                palette::with_alpha(accent, (64.0 * sel) as u8),
-            );
-            painter.rect_filled(bar, CornerRadius::same(2), accent);
         }
 
         let name = if p.name.is_empty() {
@@ -4622,7 +4686,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// v2.0.0 四界沉浸主题画廊切换卡
+// 七曜旗舰沉浸主题画廊切换卡
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn render_dual_theme_gallery_section(
@@ -4634,26 +4698,39 @@ fn render_dual_theme_gallery_section(
     let tp = active_palette();
     glass_section_box(ui, tp.accent_primary, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            paint_icon(
+            let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+            let drew_badge = crate::ui_assets::paint_context_atlas_badge(
+                ui.ctx(),
                 ui.painter(),
-                ir.center(),
-                17.0,
-                match cur {
-                    ThemeId::AstralLiquidGlass => IconKind::MoonGlass,
-                    ThemeId::NeoCeladonEditorial => IconKind::CeladonLeaf,
-                    ThemeId::KineticMonolith => IconKind::Layers,
-                    ThemeId::DeepSeekWhale => IconKind::Whale,
-                },
-                tp.accent_primary,
-                elapsed,
+                ir,
+                cur.badge_id(),
+                4.0,
+                Color32::WHITE,
             );
+            if !drew_badge {
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    17.0,
+                    match cur {
+                        ThemeId::AbyssalBiolume => IconKind::Whale,
+                        ThemeId::ObsidianPrism => IconKind::Layers,
+                        ThemeId::SpatialAstralStudy => IconKind::MoonGlass,
+                        ThemeId::NeoCeladonEditorial => IconKind::CeladonLeaf,
+                        ThemeId::SunlitConservatory => IconKind::VitalPulse,
+                        ThemeId::AstrolabeLattice => IconKind::Galaxy,
+                        ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
+                    },
+                    tp.accent_primary,
+                    elapsed,
+                );
+            }
             ui.label(
-                crate::ui_kit::bold_text("一母多相 · 四界旗舰主题画廊", 16.0, tp.text_primary),
+                crate::ui_kit::bold_text("一母多相 · 七曜旗舰主题画廊", 16.0, tp.text_primary),
             );
             mini_badge(ui, cur.display_name(), tp.accent_secondary);
             ui.label(
-                RichText::new("点击切换或按 Ctrl+Shift+T 即时热重载全站语义色板、切角与光学玻璃材质，并自动持久化保存")
+                RichText::new("点击切换或按 Ctrl+Shift+T 即时热重载全站语义色板、SDF 异形切角与 Dual-Kawase 光学玻璃材质，并自动持久化保存")
                     .size(11.0)
                     .color(tp.text_muted),
             );
@@ -4697,7 +4774,7 @@ fn render_theme_world_card(
 ) -> bool {
     let is_active = target == active;
     let tpal = target.palette();
-    let card_h = 158.0_f32;
+    let card_h = 162.0_f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -4711,10 +4788,34 @@ fn render_theme_world_card(
         .animate_bool_with_time(resp.id.with("theme_card_sel"), is_active, 0.20);
 
     let (title, tagline, desc, icon, swatches) = match target {
-        ThemeId::AstralLiquidGlass => (
-            "星穹液璃书房 · Astral",
-            "墨曜阶梯 · 冰蝶蓝星纱紫 · 液态玻璃",
-            "92% 低饱和墨曜深空阶梯搭配冰蝶蓝、星纱紫与暖灯琥珀高光，光学液态玻璃折射与高对比夜间排印。",
+        ThemeId::AbyssalBiolume => (
+            "04 深海鲸歌 · Abyssal",
+            "海渊生物荧光 · 声呐水位标尺 · 开源大肥鱼旗舰",
+            "默认开源旗舰：深海梯阶底色搭配清爽鲸歌青蓝主色、海沫生物荧光与声呐 80K 水位标尺。",
+            IconKind::Whale,
+            [
+                tpal.surface_0,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.accent_warm,
+            ],
+        ),
+        ThemeId::ObsidianPrism => (
+            "01 玄曜棱镜 · Prism",
+            "零偏色纯碳黑 · 翡翠棱镜青 · 45度斜切终末仪轨",
+            "终末地极客精密风：零偏色碳黑表面搭配翡翠棱镜青，非对称四角 45° 斜切与六边形核芯折线连接器。",
+            IconKind::Layers,
+            [
+                tpal.surface_0,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.semantic_err,
+            ],
+        ),
+        ThemeId::SpatialAstralStudy => (
+            "02 星穹液璃 · Astral",
+            "星夜深空阶梯 · 冰蝶蓝星纱紫 · 悬浮灵动岛液璃",
+            "visionOS 空间计算风：顶部居中悬浮灵动岛导航、20px 大圆角与 Dual-Kawase 液态真毛玻璃折射。",
             IconKind::MoonGlass,
             [
                 tpal.surface_0,
@@ -4724,34 +4825,46 @@ fn render_theme_world_card(
             ],
         ),
         ThemeId::NeoCeladonEditorial => (
-            "天青宋韵编辑部 · Celadon",
-            "暖月白宣纸 · 松烟墨 · 汝窑青瓷与朱砂印",
-            "93% 暖月白宣纸与松烟墨高对比正文，搭配汝窑深青瓷、远山靛与克制朱砂篆印点缀的白昼旗舰界面。",
+            "03 天青宋韵 · Celadon",
+            "暖宣纸乌丝栏 · 松烟墨正体 · 汝窑青瓷与朱砂印",
+            "东方人文编辑部：暖月白宣纸与 0.5px 乌丝栏细线、松烟墨高对比衬线标题与克制朱砂篆印框。",
             IconKind::CeladonLeaf,
             [
                 tpal.surface_0,
                 tpal.accent_primary,
                 tpal.accent_secondary,
-                tpal.seal_red,
+                tpal.decor_seal,
             ],
         ),
-        ThemeId::KineticMonolith => (
-            "玄曜精密仪轨 · Monolith",
-            "零偏色纯碳黑 · 翡翠玉青 · 45度精密斜切",
-            "93% 零偏色纯碳黑灰精密表面搭配翡翠玉青与冷电蓝，卡片与容器自动启用 45° 斜切角与工业方括号角标。",
-            IconKind::Layers,
+        ThemeId::SunlitConservatory => (
+            "08 白昼温室 · Sunlit",
+            "暖奶油活页纸 · 燕尾彩色书签 · 鼠尾草绿日光花房",
+            "清爽白昼手账工作台：暖奶油活页纸卡搭配森林鼠尾草绿与陶土暖棕，右上角点缀燕尾彩色书签。",
+            IconKind::VitalPulse,
             [
                 tpal.surface_0,
                 tpal.accent_primary,
                 tpal.accent_secondary,
-                tpal.semantic_err,
+                tpal.decor_bookmark_primary,
             ],
         ),
-        ThemeId::DeepSeekWhale => (
-            "深海鲸歌 v2 · Whale",
-            "低噪深海梯阶 · 清爽鲸歌蓝 · 鎏金潮汐",
-            "全面重制的低噪深海深蓝阶梯与清爽鲸歌青蓝主色，搭配海沫光效与鎏金贝壳点缀，通透灵动。",
-            IconKind::Whale,
+        ThemeId::AstrolabeLattice => (
+            "09 星象仪轨 · Astrolabe",
+            "皇家深靛天球 · 香槟金双细线 · 6px菱形切角星轨",
+            "古典星盘精密风：皇家深靛天球底色配香槟金内缩双细线边框、6px 对称菱形切角与黄铜星轨。",
+            IconKind::Galaxy,
+            [
+                tpal.surface_0,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.decor_double_rim,
+            ],
+        ),
+        ThemeId::GoldenDuskStudy => (
+            "10 暖暮书斋 · Dusk",
+            "落日暖烟紫红 · 橘金逆光琥珀 · 暖金声波陪伴书斋",
+            "黄昏温暖陪伴风：落日暖烟紫红半透毛玻璃搭配橘金琥珀逆光描边与暖金音频微频谱呼吸。",
+            IconKind::VoiceWave,
             [
                 tpal.surface_0,
                 tpal.accent_primary,
@@ -4763,57 +4876,49 @@ fn render_theme_world_card(
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(14);
         let accent = tpal.accent_primary;
-
-        if sel > 0.02 || hov > 0.02 {
-            let glow_a = ((28.0 * sel).max(18.0 * hov)) as u8;
-            p.rect_filled(
-                rect.expand(2.6),
-                CornerRadius::same(16),
-                palette::with_alpha(accent, glow_a),
-            );
+        let card_fill = palette::mix_color(
+            tpal.bg_card,
+            accent,
+            0.05 + 0.08 * sel + 0.04 * hov,
+            242,
+        );
+        let hover_pos = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .filter(|&m| rect.expand(48.0).contains(m));
+        let mut card_style = crate::soul_gfx::SdfSurfaceStyle::from_theme(
+            &tpal,
+            None,
+            Some(card_fill),
+            Some(accent),
+            if is_active { Some(accent) } else { None },
+            is_active || hov > 0.05,
+            hover_pos,
+        );
+        if is_active {
+            card_style.border_width = card_style.border_width.max(1.5);
+            card_style.border_color = palette::with_alpha(accent, 226);
         }
+        crate::soul_gfx::paint_sdf_surface(p, rect, &card_style);
 
-        // 独立预览对应世界底色，让用户切之前就能直观感受两套深色世界的差异
-        let card_fill = palette::mix_color(tpal.bg_card, accent, 0.06 + 0.08 * sel + 0.04 * hov, 240);
-        p.rect_filled(rect, cr, card_fill);
-
-        // 右上角专属氛围径向辉光（Theme A 紫晶暖灯 / Theme B 钴蓝丁达尔鎏金）
         let clipped = p.with_clip_rect(rect);
         paint_radial_glow(
             &clipped,
             pos2(rect.right() - 48.0, rect.top() + 34.0),
-            92.0,
+            90.0,
             tpal.accent_primary,
-            (32.0 + 20.0 * sel + 12.0 * hov) as u8,
+            (28.0 + 18.0 * sel + 10.0 * hov) as u8,
         );
         paint_radial_glow(
             &clipped,
             pos2(rect.right() - 22.0, rect.bottom() - 26.0),
-            76.0,
+            74.0,
             tpal.accent_highlight,
-            (22.0 + 16.0 * sel) as u8,
+            (18.0 + 14.0 * sel) as u8,
         );
-
-        let border_col = if is_active {
-            palette::with_alpha(accent, 220)
-        } else {
-            palette::mix_color(tpal.border_glass, accent, 0.30 + 0.55 * hov, 185)
-        };
-        p.rect_stroke(
-            rect,
-            cr,
-            Stroke::new(if is_active { 1.6_f32 } else { 1.0_f32 }, border_col),
-            StrokeKind::Inside,
-        );
-        paint_fading_hairline(
-            p,
-            rect.left() + 16.0,
-            rect.right() - 16.0,
-            rect.top() + 1.2,
-            1.2,
-            palette::mix_color(tpal.text_primary, accent, 0.45, (72.0 + 96.0 * sel) as u8),
+        crate::soul_gfx::stage_widgets::paint_card_theme_ornament(
+            &clipped, rect, &tpal, elapsed,
         );
     }
 
@@ -4836,14 +4941,24 @@ fn render_theme_world_card(
             14.5,
             Stroke::new(1.0_f32, palette::with_alpha(tpal.accent_secondary, 155)),
         );
-        paint_icon(
+        let drew_badge = crate::ui_assets::paint_context_atlas_badge(
+            ui.ctx(),
             ui.painter(),
-            ic_r.center(),
-            17.0,
-            icon,
-            tpal.accent_secondary,
-            elapsed,
+            ic_r.shrink(3.5),
+            target.badge_id(),
+            5.0,
+            Color32::WHITE,
         );
+        if !drew_badge {
+            paint_icon(
+                ui.painter(),
+                ic_r.center(),
+                17.0,
+                icon,
+                tpal.accent_secondary,
+                elapsed,
+            );
+        }
         ui.add_space(4.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;

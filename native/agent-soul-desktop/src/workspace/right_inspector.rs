@@ -17,16 +17,18 @@ use crate::models::{
     SixSlotBreakdown,
 };
 use crate::powertools::PowertoolsNav;
-use crate::soulrig_stage::{find_motion_spec, HAND_GESTURE_SPECS, QUICK_COMPANION_MOTION_IDS};
-use crate::theme::{active_palette, palette, type_scale};
-use crate::ui_assets::paint_rounded_image;
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::stage::{compute_grounded_contain_rect, BottomFeather, StageAffectiveInput};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
+use crate::ui_assets::{compute_cover_uv, paint_rounded_image};
 use crate::ui_kit::{
     action_pill_button, bold_text, interactive_chip, mono_meta, paint_fading_hairline,
-    paint_metric_ring, semantic_badge, IconKind,
+    paint_metric_ring, paint_themed_control_surface, semantic_badge, ControlRole, IconKind,
 };
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureId, Ui, Vec2,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout,
+    Margin, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, TextureId, Ui,
+    Vec2,
 };
 use serde_json::json;
 
@@ -41,19 +43,19 @@ pub enum InspectorTab {
 
 impl InspectorTab {
     pub const ALL: [Self; 5] = [
+        Self::SoulRig,
         Self::Artifact,
         Self::Diff,
         Self::Media,
-        Self::SoulRig,
         Self::Telemetry,
     ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
+            Self::SoulRig => "灵境",
             Self::Artifact => "产物",
             Self::Diff => "Diff",
             Self::Media => "媒体",
-            Self::SoulRig => "灵境",
             Self::Telemetry => "遥测",
         }
     }
@@ -61,11 +63,11 @@ impl InspectorTab {
     pub fn accent(self) -> Color32 {
         let tp = active_palette();
         match self {
-            Self::Artifact => tp.accent_primary,
+            Self::SoulRig => tp.accent_primary,
+            Self::Artifact => tp.accent_highlight,
             Self::Diff => tp.semantic_ok,
-            Self::Media => tp.accent_highlight,
-            Self::SoulRig => tp.seal_red,
-            Self::Telemetry => tp.accent_secondary,
+            Self::Media => tp.accent_secondary,
+            Self::Telemetry => tp.accent_warm,
         }
     }
 }
@@ -125,7 +127,7 @@ impl Default for RightInspectorState {
     fn default() -> Self {
         Self {
             open: true,
-            width: 420.0,
+            width: 396.0,
             active_tab: InspectorTab::SoulRig,
             artifacts: Vec::new(),
             artifacts_loading: false,
@@ -199,63 +201,162 @@ pub fn render_right_inspector(
     let mut toast_out: Option<(String, bool)> = None;
     let mut open_floating_req = false;
 
-    // 1. 顶栏 5 Tab 切换器 + 收起按钮
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for tab in InspectorTab::ALL {
-            let active = inspector.active_tab == tab;
-            let mut lbl = tab.label_zh().to_string();
-            if tab == InspectorTab::Artifact && !inspector.artifacts.is_empty() {
-                lbl = format!("{}({})", tab.label_zh(), inspector.artifacts.len());
-            } else if tab == InspectorTab::Media && !gallery.is_empty() {
-                lbl = format!("{}({})", tab.label_zh(), gallery.len());
-            }
-            if interactive_chip(ui, &tp, &lbl, active, tab.accent()).clicked() {
-                inspector.active_tab = tab;
-                if tab == InspectorTab::Artifact {
-                    inspector.artifacts_loading = true;
-                    api.list_artifacts(session_id.map(str::to_string), None);
-                }
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if crate::ui_kit::micro_pill_button(ui, "收起", tp.text_secondary, false)
-                .on_hover_text("收起右翼检查器 (Ctrl+\\)")
-                .clicked()
-            {
-                inspector.open = false;
-            }
-        });
-    });
-
-    ui.add_space(6.0);
-    let sep_y = ui.cursor().top();
-    paint_fading_hairline(
-        ui.painter(),
-        ui.max_rect().left() + 2.0,
-        ui.max_rect().right() - 2.0,
-        sep_y,
-        1.0,
-        palette::with_alpha(tp.hairline, 175),
+    // 1. 极简 1 行顶栏 5 Tab 切换器（`灵境 | 产物 | Diff | 媒体 | 遥测` + 收起）
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
     );
-    ui.add_space(8.0);
-
-    // 2. 分发 5 大子视图
-    match inspector.active_tab {
-        InspectorTab::Artifact => {
-            render_artifact_tab(ui, api, inspector, session_id, elapsed);
-        }
-        InspectorTab::Diff => {
-            render_diff_tab(ui, inspector, elapsed);
-        }
-        InspectorTab::Media => {
-            if let Some(t) = render_media_tab(ui, inspector, gallery) {
-                toast_out = Some(t);
+    let tab_bar_bg = if inspector.active_tab == InspectorTab::SoulRig {
+        match cur_theme {
+            ThemeId::SpatialAstralStudy
+            | ThemeId::AbyssalBiolume
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy => palette::with_alpha(tp.bg_chrome, 120),
+            ThemeId::ObsidianPrism => palette::with_alpha(tp.surface_0, 215),
+            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+                palette::with_alpha(tp.surface_0, 232)
             }
         }
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    Frame::NONE
+        .fill(tab_bar_bg)
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for tab in InspectorTab::ALL {
+                    let active = inspector.active_tab == tab;
+                    let mut lbl = tab.label_zh().to_string();
+                    if tab == InspectorTab::Artifact && !inspector.artifacts.is_empty() {
+                        lbl = format!("{}({})", tab.label_zh(), inspector.artifacts.len());
+                    } else if tab == InspectorTab::Media && !gallery.is_empty() {
+                        lbl = format!("{}({})", tab.label_zh(), gallery.len());
+                    }
+                    let tab_accent = tab.accent();
+                    let font = if active {
+                        FontId::new(type_scale::MICRO + 1.0, crate::theme::font_family_bold())
+                    } else {
+                        FontId::proportional(type_scale::MICRO + 1.0)
+                    };
+                    let text_col = if active {
+                        if tp.is_light || cur_theme == ThemeId::ObsidianPrism {
+                            tab_accent
+                        } else {
+                            tp.text_primary
+                        }
+                    } else {
+                        tp.text_muted
+                    };
+                    let galley = ui.painter().layout_no_wrap(lbl, font, text_col);
+                    let w = (galley.size().x + 14.0).max(40.0).ceil();
+                    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        paint_themed_control_surface(
+                            ui.painter(),
+                            rect,
+                            &tp,
+                            ControlRole::SubtleTab,
+                            tab_accent,
+                            active,
+                            resp.hovered(),
+                            None,
+                        );
+                        let fg = if active {
+                            text_col
+                        } else if resp.hovered() {
+                            tp.text_primary
+                        } else {
+                            tp.text_muted
+                        };
+                        let tpos = pos2(
+                            rect.center().x - galley.size().x * 0.5,
+                            rect.center().y - galley.size().y * 0.5 - 0.5,
+                        );
+                        ui.painter().galley(tpos, galley, fg);
+                    }
+                    if resp.clicked() {
+                        inspector.active_tab = tab;
+                        if tab == InspectorTab::Artifact {
+                            inspector.artifacts_loading = true;
+                            api.list_artifacts(session_id.map(str::to_string), None);
+                        }
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close_galley = ui.painter().layout_no_wrap(
+                        "收起".to_string(),
+                        FontId::proportional(type_scale::MICRO),
+                        tp.text_muted,
+                    );
+                    let cw = (close_galley.size().x + 12.0).max(34.0).ceil();
+                    let (crect, cresp) =
+                        ui.allocate_exact_size(vec2(cw, 24.0), Sense::click());
+                    let cresp = cresp.on_hover_text("收起右翼检查器 (Ctrl+\\)");
+                    if cresp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(crect) {
+                        paint_themed_control_surface(
+                            ui.painter(),
+                            crect,
+                            &tp,
+                            ControlRole::SubtleTab,
+                            tp.text_secondary,
+                            false,
+                            cresp.hovered(),
+                            None,
+                        );
+                        let tpos = pos2(
+                            crect.center().x - close_galley.size().x * 0.5,
+                            crect.center().y - close_galley.size().y * 0.5,
+                        );
+                        ui.painter().galley(
+                            tpos,
+                            close_galley,
+                            if cresp.hovered() {
+                                tp.text_primary
+                            } else {
+                                tp.text_muted
+                            },
+                        );
+                    }
+                    if cresp.clicked() {
+                        inspector.open = false;
+                    }
+                });
+            });
+        });
+
+    let sep_y = ui.cursor().top();
+    if is_editorial {
+        ui.painter().line_segment(
+            [pos2(ui.max_rect().left(), sep_y), pos2(ui.max_rect().right(), sep_y)],
+            Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 210)),
+        );
+    } else {
+        paint_fading_hairline(
+            ui.painter(),
+            ui.max_rect().left() + 2.0,
+            ui.max_rect().right() - 2.0,
+            sep_y,
+            1.0,
+            palette::with_alpha(tp.hairline, 165),
+        );
+    }
+
+    // 2. 分发 5 大子视图：SoulRig 100% 全高无内边距落地，其余 4 个检查器保留舒适边距
+    match inspector.active_tab {
         InspectorTab::SoulRig => {
             let (t, fl) = render_soulrig_wide_stage_tab(
                 ui,
+                chat_snapshot,
                 latest_reply_text,
                 companion.as_deref_mut(),
                 elapsed,
@@ -265,19 +366,37 @@ pub fn render_right_inspector(
             }
             open_floating_req = fl;
         }
-        InspectorTab::Telemetry => {
-            pt_nav = render_telemetry_tab(
-                ui,
-                api,
-                chat_snapshot,
-                session_id,
-                cache_snap,
-                six_slots,
-                engine_snap,
-                tool_trace,
-                companion,
-                elapsed,
-            );
+        other_tab => {
+            Frame::NONE
+                .inner_margin(Margin::symmetric(11, 8))
+                .show(ui, |ui| match other_tab {
+                    InspectorTab::Artifact => {
+                        render_artifact_tab(ui, api, inspector, session_id, elapsed);
+                    }
+                    InspectorTab::Diff => {
+                        render_diff_tab(ui, inspector, elapsed);
+                    }
+                    InspectorTab::Media => {
+                        if let Some(t) = render_media_tab(ui, inspector, gallery) {
+                            toast_out = Some(t);
+                        }
+                    }
+                    InspectorTab::Telemetry => {
+                        pt_nav = render_telemetry_tab(
+                            ui,
+                            api,
+                            chat_snapshot,
+                            session_id,
+                            cache_snap,
+                            six_slots,
+                            engine_snap,
+                            tool_trace,
+                            companion,
+                            elapsed,
+                        );
+                    }
+                    InspectorTab::SoulRig => {}
+                });
         }
     }
 
@@ -950,196 +1069,452 @@ fn render_media_tab(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// Tab 4: SoulRig 宽舞台（统一 draw_rect 彻底修正点击热区偏移！）
+// Tab 4: 无框 30% 落地活体陪伴舞台（2K 右焦实景 + StageController 追视互动 + 底部 88px 悬停微控浮条）
 // ═════════════════════════════════════════════════════════════════════════════
 
 fn render_soulrig_wide_stage_tab(
     ui: &mut Ui,
+    chat_snapshot: &ChatPanelState,
     latest_reply_text: Option<&str>,
     companion: Option<&mut ChatCompanionContext<'_>>,
     elapsed: f32,
 ) -> (Option<(String, bool)>, bool) {
     let tp = active_palette();
+    let cur_theme = active_theme();
     let mut toast_out = None;
     let mut open_floating = false;
 
     let Some(comp) = companion else {
-        ui.label(
-            RichText::new("灵境舞台上下文未挂载")
-                .size(type_scale::CAPTION)
-                .color(tp.text_muted),
-        );
+        Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
+            ui.label(
+                RichText::new("灵境舞台上下文未挂载")
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_muted),
+            );
+        });
         return (None, false);
     };
 
-    let stage_w = ui.available_width().max(240.0);
-    let stage_h = (ui.available_height() - 154.0).clamp(236.0, 456.0);
+    // 100% 占满右翼剩余全高作为无框通透落地舞台
+    let stage_w = ui.available_width().max(220.0);
+    let stage_h = ui.available_height().max(260.0);
     let (stage_rect, stage_resp) =
-        ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click_and_drag());
+        ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
+    let stage_painter = ui.painter().with_clip_rect(stage_rect);
 
-    // 关键修复：统一以实际渲染矩形 `draw_rect = stage_rect.shrink(3.0)` 计算鼠标追视与点击命中归一化坐标，
-    // 彻底消除历史 PiP 3px 内缩导致的点击热区偏移！
-    let draw_rect = stage_rect.shrink(3.0);
-
-    if let Some(pos) = stage_resp.hover_pos() {
-        let nx =
-            ((pos.x - draw_rect.center().x) / (draw_rect.width().max(1.0) * 0.5)).clamp(-1.0, 1.0);
-        let ny =
-            ((pos.y - draw_rect.center().y) / (draw_rect.height().max(1.0) * 0.5)).clamp(-1.0, 1.0);
-        comp.live2d.target_look_x = nx;
-        comp.live2d.target_look_y = ny;
+    // 实时眼珠追视：优先采样全局指针位置，即使在中栏打字也能温柔追视
+    let global_hover = ui.ctx().input(|i| i.pointer.hover_pos());
+    if let Some(pos) = stage_resp.hover_pos().or(global_hover) {
+        let nx = ((pos.x - stage_rect.center().x) / (stage_rect.width().max(1.0) * 0.5))
+            .clamp(-1.0, 1.0);
+        let ny = ((pos.y - stage_rect.center().y) / (stage_rect.height().max(1.0) * 0.5))
+            .clamp(-1.0, 1.0);
+        comp.live2d.set_pointer_normalized(nx, ny);
     }
 
-    let bg_col = palette::mix_color(tp.bg_deep, tp.surface_1, 0.36, 245);
-    ui.painter()
-        .rect_filled(stage_rect, CornerRadius::same(12), bg_col);
+    // 1. 铺设当前主题 2K 实景背景（横向偏右焦点 focus_x = 0.72 裁切 + 极轻边缘暗角保护）
+    if let Some(bg_tex) = comp.live2d_bank.backdrop_for_theme(cur_theme) {
+        let uv = compute_cover_uv(stage_rect, bg_tex.size(), 0.72, 0.45);
+        let bg_tint = if tp.is_light {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 245)
+        } else {
+            Color32::from_rgba_unmultiplied(245, 248, 255, 242)
+        };
+        stage_painter.image(bg_tex.id(), stage_rect, uv, bg_tint);
 
-    // 驱动并绘制 SoulRig GL 宽舞台（若 GL 未就绪优雅降级至 Live2D 立绘）
-    let painted_gl = comp.soulrig.paint_gl_pip(
-        ui.painter(),
-        comp.frame_id,
-        ui.clip_rect(),
-        draw_rect,
-        comp.live2d,
-        comp.dt,
-    );
-    if !painted_gl {
+        // 极轻上下边缘保护渐隐 + 液态玻璃主题左侧柔化接缝
+        let top_h = (stage_rect.height() * 0.14).min(76.0);
+        let bot_h = (stage_rect.height() * 0.18).min(112.0);
+        let edge_base = if tp.is_light { tp.surface_0 } else { tp.bg_deep };
+        let top_alpha = if tp.is_light { 52u8 } else { 118u8 };
+        let bot_alpha = if tp.is_light { 44u8 } else { 132u8 };
+        paint_vertical_gradient_strip(
+            &stage_painter,
+            Rect::from_min_size(stage_rect.min, vec2(stage_rect.width(), top_h)),
+            palette::with_alpha(edge_base, top_alpha),
+            palette::with_alpha(edge_base, 0),
+        );
+        paint_vertical_gradient_strip(
+            &stage_painter,
+            Rect::from_min_max(
+                pos2(stage_rect.left(), stage_rect.bottom() - bot_h),
+                stage_rect.right_bottom(),
+            ),
+            palette::with_alpha(edge_base, 0),
+            palette::with_alpha(edge_base, bot_alpha),
+        );
+        if matches!(
+            cur_theme,
+            ThemeId::SpatialAstralStudy
+                | ThemeId::AbyssalBiolume
+                | ThemeId::AstrolabeLattice
+                | ThemeId::GoldenDuskStudy
+        ) {
+            let left_fade_w = 24.0_f32.min(stage_rect.width() * 0.12);
+            paint_horizontal_gradient_strip(
+                &stage_painter,
+                Rect::from_min_size(stage_rect.min, vec2(left_fade_w, stage_rect.height())),
+                palette::with_alpha(tp.bg_deep, 96),
+                palette::with_alpha(tp.bg_deep, 0),
+            );
+        }
+    } else {
+        // 无 2K 背景资产时的七曜氛围底光优雅回退
+        crate::ui_kit::paint_ambient_panel_backdrop(
+            &stage_painter,
+            stage_rect,
+            tp.accent_primary,
+            elapsed,
+        );
+    }
+
+    // 2. 活体演员 3 级渲染优先级：SoulRig > StageController(.microrig/微动) > Live2D 3:4 贴底回退
+    let mut painted = false;
+    let mut hit_draw_rect = stage_rect;
+
+    if comp.soulrig.is_render_active() {
+        painted = comp.soulrig.paint_gl_pip(
+            &stage_painter,
+            comp.frame_id,
+            stage_rect,
+            stage_rect,
+            comp.live2d,
+            comp.dt,
+        );
+    }
+
+    if !painted {
+        if let Some(stage_ctrl) = comp.stage_ctrl.as_deref_mut() {
+            let aff_input = StageAffectiveInput::from_live2d(
+                comp.frame_id.max(1),
+                comp.dt,
+                comp.live2d,
+                chat_snapshot.affective.current_state(),
+                chat_snapshot.affective.current_modulation(),
+                chat_snapshot.zen_mode,
+                &tp,
+                BottomFeather::NONE,
+            );
+            stage_ctrl.sync_companion_input(&aff_input);
+            hit_draw_rect = stage_ctrl.compute_grounded_draw_rect(stage_rect, 0.0);
+            painted = stage_ctrl.paint_companion_stage(
+                &stage_painter,
+                stage_rect,
+                BottomFeather::NONE,
+            );
+        }
+    }
+
+    if !painted {
         if let Some(tex) = comp.live2d_bank.texture_for_action(comp.live2d.action) {
-            paint_rounded_image(
-                ui.painter(),
-                draw_rect,
+            let sz = tex.size();
+            let contain_rect = compute_grounded_contain_rect(
+                stage_rect,
+                sz[0].max(1) as u32,
+                sz[1].max(1) as u32,
+                0.0,
+                0.0,
+            );
+            hit_draw_rect = contain_rect;
+            stage_painter.image(
                 tex.id(),
+                contain_rect,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                10.0,
                 Color32::WHITE,
             );
         } else {
-            ui.painter().text(
-                draw_rect.center(),
+            stage_painter.text(
+                stage_rect.center(),
                 Align2::CENTER_CENTER,
-                "SoulRig 宽舞台已就绪",
+                "灵境舞台已就绪",
                 FontId::proportional(type_scale::CAPTION),
                 tp.text_muted,
             );
         }
     }
 
-    // 语音声波光环
+    // 语音播报态：顶部极简灵动光丝（不套厚重边框）
     let speaking = comp.soulrig.is_voice_playing()
         || comp.soulrig.lip_level() > 0.08
         || comp.live2d.mouth_val > 0.08;
     if speaking {
         let pulse = 0.5 + 0.5 * (elapsed * 5.2).sin();
-        ui.painter().rect_stroke(
-            stage_rect,
-            CornerRadius::same(12),
-            Stroke::new(
-                1.6 + pulse * 0.9,
-                palette::with_alpha(tp.accent_highlight, 185),
-            ),
-            StrokeKind::Inside,
+        let bar_w = stage_rect.width() * (0.45 + 0.35 * pulse);
+        let bar = Rect::from_center_size(
+            pos2(stage_rect.center().x, stage_rect.top() + 1.5),
+            vec2(bar_w, 2.2),
         );
-    } else {
-        ui.painter().rect_stroke(
-            stage_rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 195)),
-            StrokeKind::Inside,
+        stage_painter.rect_filled(
+            bar,
+            CornerRadius::same(1),
+            palette::with_alpha(tp.accent_primary, (155.0 + 95.0 * pulse) as u8),
         );
     }
 
-    // 精确命中交互：严格基于 draw_rect 归一化 [0.0, 1.0]
-    if stage_resp.clicked() {
-        if let Some(pos) = stage_resp.interact_pointer_pos() {
-            let nx = ((pos.x - draw_rect.left()) / draw_rect.width().max(1.0)).clamp(0.0, 1.0);
-            let ny = ((pos.y - draw_rect.top()) / draw_rect.height().max(1.0)).clamp(0.0, 1.0);
-            if let Some(outcome) = comp.soulrig.interact_manifest_at(nx, ny) {
-                comp.live2d.speak(outcome.whisper.clone(), 3.2);
-                toast_out = Some((outcome.whisper, true));
+    // 3. 底部 88px 悬停微控浮条（平时 0 按钮遮挡立绘！）
+    let hot_zone = Rect::from_min_max(
+        pos2(stage_rect.left(), (stage_rect.bottom() - 88.0).max(stage_rect.top())),
+        stage_rect.right_bottom(),
+    );
+    let in_hot_zone = global_hover.is_some_and(|p| hot_zone.contains(p));
+    let dock_alpha = ui.ctx().animate_bool_with_time(
+        Id::new("soulrig_stage_bottom_dock_alpha"),
+        in_hot_zone,
+        0.18,
+    );
+
+    let mut dock_consumed_click = false;
+    if dock_alpha > 0.02 {
+        let dock_w = (stage_rect.width() - 28.0).clamp(186.0, 264.0);
+        let dock_h = 34.0_f32;
+        let slide_y = (1.0 - dock_alpha) * 10.0;
+        let dock_rect = Rect::from_center_size(
+            pos2(
+                stage_rect.center().x,
+                stage_rect.bottom() - 26.0 + slide_y,
+            ),
+            vec2(dock_w, dock_h),
+        );
+
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 6.0 } else { 17.0 }),
+            Some(palette::with_alpha(
+                tp.bg_glass_strong,
+                ((if tp.is_light { 232.0 } else { 206.0 }) * dock_alpha) as u8,
+            )),
+            Some(tp.accent_primary),
+            None,
+            true,
+            global_hover,
+        );
+        st.border_color = palette::with_alpha(
+            st.border_color,
+            (st.border_color.a() as f32 * dock_alpha) as u8,
+        );
+        st.shadow_color = palette::with_alpha(
+            st.shadow_color,
+            (st.shadow_color.a() as f32 * dock_alpha) as u8,
+        );
+        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        soul_gfx::paint_sdf_surface(&stage_painter, dock_rect, &st);
+
+        let btn_specs: [(&str, Color32, bool); 3] = [
+            (
+                if comp.soulrig.is_voice_playing() || comp.soulrig.is_tts_busy() {
+                    "播报中"
+                } else {
+                    "试声"
+                },
+                tp.accent_primary,
+                comp.soulrig.is_voice_playing() || comp.soulrig.is_tts_busy(),
+            ),
+            (
+                if comp.floating_open { "已悬浮" } else { "悬浮" },
+                tp.accent_highlight,
+                comp.floating_open,
+            ),
+            ("摸头", tp.accent_secondary, false),
+        ];
+        let inner = dock_rect.shrink2(vec2(6.0, 4.0));
+        let gap = 5.0_f32;
+        let each_w = ((inner.width() - gap * 2.0) / 3.0).max(48.0);
+        for (idx, (lbl, accent, is_active)) in btn_specs.into_iter().enumerate() {
+            let bx = inner.left() + idx as f32 * (each_w + gap);
+            let brect = Rect::from_min_size(pos2(bx, inner.top()), vec2(each_w, inner.height()));
+            let bresp = ui.interact(
+                brect,
+                Id::new(("soulrig_hover_dock_btn", idx)),
+                Sense::click(),
+            );
+            if bresp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            paint_themed_control_surface(
+                &stage_painter,
+                brect,
+                &tp,
+                ControlRole::SubtleTab,
+                palette::with_alpha(accent, (255.0 * dock_alpha) as u8),
+                is_active,
+                bresp.hovered(),
+                None,
+            );
+            let fg = if is_active || bresp.hovered() {
+                if tp.is_light {
+                    accent
+                } else {
+                    tp.text_primary
+                }
             } else {
+                tp.text_secondary
+            };
+            stage_painter.text(
+                brect.center(),
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::proportional(type_scale::MICRO + 0.5),
+                palette::with_alpha(fg, (255.0 * dock_alpha) as u8),
+            );
+            if bresp.clicked() {
+                dock_consumed_click = true;
+                match idx {
+                    0 => {
+                        let sample = latest_reply_text.unwrap_or("AgentSoul 灵境伴侣已就位，随时为你守候。");
+                        match comp.soulrig.start_voice_test(Some(sample)) {
+                            Ok(()) => {
+                                toast_out = Some(("正在合成并播放回复语音".to_string(), true));
+                            }
+                            Err(e) => {
+                                toast_out = Some((format!("语音朗读不可用: {e}"), false));
+                            }
+                        }
+                    }
+                    1 => {
+                        open_floating = true;
+                    }
+                    _ => {
+                        let mut triggered_msg: Option<String> = None;
+                        if let Some(stage_ctrl) = comp.stage_ctrl.as_deref_mut() {
+                            if let Some(hit) = stage_ctrl.hit_test_and_interact(0.50, 0.22) {
+                                triggered_msg = hit.whisper;
+                            } else {
+                                let _ = stage_ctrl.trigger_motion("head_pat");
+                            }
+                        }
+                        if comp.soulrig.is_render_active() {
+                            let _ = comp.soulrig.play_motion("shy_fidget");
+                        }
+                        comp.live2d.set_action(Live2DAction::Happy);
+                        let whisper = triggered_msg
+                            .unwrap_or_else(|| "轻轻摸了摸头，眼眸弯成了月牙。".to_string());
+                        comp.live2d.speak(whisper.clone(), 3.0);
+                        toast_out = Some((whisper, true));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 立绘直接点击交互（精确基于 hit_draw_rect 归一化 [0.0, 1.0]，避开底部微控浮条点击）
+    if stage_resp.clicked() && !dock_consumed_click {
+        if let Some(pos) = stage_resp.interact_pointer_pos() {
+            let nx = ((pos.x - hit_draw_rect.left()) / hit_draw_rect.width().max(1.0))
+                .clamp(0.0, 1.0);
+            let ny = ((pos.y - hit_draw_rect.top()) / hit_draw_rect.height().max(1.0))
+                .clamp(0.0, 1.0);
+            let mut handled = false;
+            if comp.soulrig.is_render_active() {
+                if let Some(outcome) = comp.soulrig.interact_manifest_at(nx, ny) {
+                    comp.live2d.speak(outcome.whisper.clone(), 3.2);
+                    toast_out = Some((outcome.whisper, true));
+                    handled = true;
+                }
+            }
+            if !handled {
+                if let Some(stage_ctrl) = comp.stage_ctrl.as_deref_mut() {
+                    if let Some(outcome) = stage_ctrl.hit_test_and_interact(nx, ny) {
+                        comp.live2d.set_action(Live2DAction::Happy);
+                        if let Some(w) = outcome.whisper {
+                            comp.live2d.speak(w.clone(), 3.2);
+                            toast_out = Some((w, true));
+                        }
+                        handled = true;
+                    } else if ny <= 0.36 {
+                        let _ = stage_ctrl.trigger_motion("head_pat");
+                        comp.live2d.set_action(Live2DAction::Happy);
+                        let w = "发梢微微晃动了一下。".to_string();
+                        comp.live2d.speak(w.clone(), 2.6);
+                        toast_out = Some((w, true));
+                        handled = true;
+                    }
+                }
+            }
+            if !handled {
                 comp.live2d.set_action(Live2DAction::Happy);
             }
         }
     }
 
-    ui.add_space(8.0);
-
-    // 朗读 + 透明悬浮桌宠开关
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-        let voice_playing = comp.soulrig.is_voice_playing() || comp.soulrig.is_tts_busy();
-        if action_pill_button(
-            ui,
-            Some(IconKind::Sparkles),
-            if voice_playing { "播报中" } else { "语音朗读" },
-            tp.accent_primary,
-            voice_playing,
-            elapsed,
-        )
-        .clicked()
-        {
-            if let Some(txt) = latest_reply_text {
-                match comp.soulrig.start_voice_test(Some(txt)) {
-                    Ok(()) => toast_out = Some(("正在合成并播放回复语音".to_string(), true)),
-                    Err(e) => toast_out = Some((format!("语音朗读不可用: {e}"), false)),
-                }
-            } else {
-                toast_out = Some(("暂无可朗读的助手回复".to_string(), false));
-            }
-        }
-
-        if action_pill_button(
-            ui,
-            Some(IconKind::FloatingPet),
-            if comp.floating_open { "已悬浮" } else { "悬浮桌宠" },
-            tp.accent_highlight,
-            comp.floating_open,
-            elapsed,
-        )
-        .clicked()
-        {
-            open_floating = true;
-        }
-    });
-
-    ui.add_space(6.0);
-    // 5 组常用快捷 3D 动作编舞按钮（v4 5层保追视）
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-        let active_mid = comp.soulrig.active_motion_id().map(str::to_string);
-        for mid in QUICK_COMPANION_MOTION_IDS.iter().copied() {
-            let lbl = find_motion_spec(mid).map(|s| s.short_zh).unwrap_or(mid);
-            let is_cur = active_mid.as_deref() == Some(mid);
-            if interactive_chip(ui, &tp, lbl, is_cur, tp.seal_red).clicked() {
-                if is_cur {
-                    comp.soulrig.stop_gesture_motion();
-                } else {
-                    let _ = comp.soulrig.play_motion(mid);
-                }
-            }
-        }
-    });
-
-    ui.add_space(5.0);
-    // SoulRig v4 极简 6 套手势胶囊条（80ms 挤压拉伸过渡）
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        ui.label(mono_meta("手势", type_scale::MICRO, tp.text_muted));
-        let cur_gest = comp.soulrig.current_hand_gesture();
-        for gspec in HAND_GESTURE_SPECS {
-            let active = cur_gest == gspec.slot;
-            if interactive_chip(ui, &tp, gspec.label_zh, active, tp.accent_highlight)
-                .on_hover_text(gspec.desc_zh)
-                .clicked()
-            {
-                comp.soulrig.set_hand_gesture(gspec.slot);
-                comp.live2d
-                    .show_bubble_silent(format!("已切换手势「{}」", gspec.label_zh), 2.0);
-            }
-        }
-    });
-
     (toast_out, open_floating)
+}
+
+fn paint_vertical_gradient_strip(
+    painter: &egui::Painter,
+    rect: Rect,
+    top_col: Color32,
+    bot_col: Color32,
+) {
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let tl = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_top(),
+        uv: egui::epaint::WHITE_UV,
+        color: top_col,
+    });
+    let tr = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_top(),
+        uv: egui::epaint::WHITE_UV,
+        color: top_col,
+    });
+    let br = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_bottom(),
+        uv: egui::epaint::WHITE_UV,
+        color: bot_col,
+    });
+    let bl = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_bottom(),
+        uv: egui::epaint::WHITE_UV,
+        color: bot_col,
+    });
+    mesh.add_triangle(tl, tr, br);
+    mesh.add_triangle(tl, br, bl);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn paint_horizontal_gradient_strip(
+    painter: &egui::Painter,
+    rect: Rect,
+    left_col: Color32,
+    right_col: Color32,
+) {
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
+    let mut mesh = egui::epaint::Mesh::default();
+    let tl = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_top(),
+        uv: egui::epaint::WHITE_UV,
+        color: left_col,
+    });
+    let tr = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_top(),
+        uv: egui::epaint::WHITE_UV,
+        color: right_col,
+    });
+    let br = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.right_bottom(),
+        uv: egui::epaint::WHITE_UV,
+        color: right_col,
+    });
+    let bl = mesh.vertices.len() as u32;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rect.left_bottom(),
+        uv: egui::epaint::WHITE_UV,
+        color: left_col,
+    });
+    mesh.add_triangle(tl, tr, br);
+    mesh.add_triangle(tl, br, bl);
+    painter.add(Shape::mesh(mesh));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1196,12 +1571,11 @@ fn render_telemetry_tab(
             });
             ui.add_space(5.0);
 
-            Frame::NONE
-                .fill(tp.surface_1)
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
-                .corner_radius(CornerRadius::same(10))
+            let cache_slot = ui.painter().add(Shape::Noop);
+            let cache_inner = Frame::NONE
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if let Some(snap) = cache_snap {
                         let ratio = snap
                             .cache_hit_ratio
@@ -1254,18 +1628,32 @@ fn render_telemetry_tab(
                         );
                     }
                 });
+            let cache_style = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.surface_1),
+                Some(tp.accent_secondary),
+                None,
+                false,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(
+                ui.painter(),
+                cache_slot,
+                cache_inner.response.rect,
+                &cache_style,
+            );
 
             ui.add_space(10.0);
 
             // 3. 星枢 6 槽位分布
             ui.label(bold_text("星枢 6 槽位令牌分布", type_scale::CAPTION, tp.text_primary));
             ui.add_space(5.0);
-            Frame::NONE
-                .fill(tp.surface_1)
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
-                .corner_radius(CornerRadius::same(10))
+            let slots_bg_slot = ui.painter().add(Shape::Noop);
+            let slots_inner = Frame::NONE
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if let Some(slots) = six_slots {
                         let total = slots.total_tokens().max(1);
                         let items = [
@@ -1306,6 +1694,21 @@ fn render_telemetry_tab(
                         );
                     }
                 });
+            let slots_style = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.surface_1),
+                Some(tp.accent_primary),
+                None,
+                false,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(
+                ui.painter(),
+                slots_bg_slot,
+                slots_inner.response.rect,
+                &slots_style,
+            );
 
             // 4. 活跃子任务树
             if let Some(eng) = engine_snap {
