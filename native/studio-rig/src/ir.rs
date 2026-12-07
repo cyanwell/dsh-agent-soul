@@ -1,6 +1,6 @@
 //! SoulRig 中立中间表示（IR）核心数据模型。
 //!
-//! 对齐行业 Cubism 5 工业标准：
+//! 参考 Cubism 5 心智模型（参数 / keyform / Warp / Rotation）的自研中立 IR：
 //! - 8 核心实体：`CanvasMeta`, `TextureAsset`, `ParameterDef`, `DeformerNode` (`Warp`/`Rotation`),
 //!   `ArtMesh` (`KeyGrid` + `BlendBinding(BlendLimit)`), `RenderGroup`, `PhysicsGroup`,
 //!   `ExpressionDef` & `BehaviorConfig`。
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const SOULRIG_SCHEMA_VERSION: &str = "soulrig.ir.v1";
 
 // ============================================================================
-// 标准参数 ID 常量（兼容 Cubism 5 行业惯例）
+// 标准参数 ID 常量（大部分沿用行业常见命名惯例，部分为 SoulRig 扩展）
 // ============================================================================
 
 pub const PARAM_ANGLE_X: &str = "ParamAngleX";

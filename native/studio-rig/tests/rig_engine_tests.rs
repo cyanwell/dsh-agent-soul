@@ -4758,7 +4758,8 @@ fn test_v4_commercial_autorig_hand_gestures_crossfade_eyelid_mouth_and_shadows()
     assert!((f_s0.meshes[f_s0.mesh_index_by_id[&g0.id]].opacity - 1.0).abs() < 1e-4);
     assert!(f_s0.meshes[f_s0.mesh_index_by_id[&g1.id]].opacity < 1e-4);
 
-    p.insert(PARAM_HAND_L_GESTURE.into(), 0.22);
+    // PR #47 将手势槽交叉淡化区扩展为 ±1.0，正中点为 0.50（bell = sin(0.5 * π) = 1.0 → 1.04x）
+    p.insert(PARAM_HAND_L_GESTURE.into(), 0.50);
     let f_mid = RigRuntime::evaluate_with_params(&rig, &p, vec![]);
     let h0 = |f: &studio_rig::eval::EvaluatedFrame, id: &str| {
         let pts = &f.meshes[f.mesh_index_by_id[id]].positions;
