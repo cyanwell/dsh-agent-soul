@@ -35,20 +35,21 @@
       inset: 0;
       z-index: 0;
       pointer-events: none;
-      background-image: url('/assets/bg-nebula-ink.jpg');
+      background-image: var(--bg-art-stage, url('/assets/bg-nebula-ink.jpg'));
       background-size: cover;
       background-position: center center;
       background-repeat: no-repeat;
-      opacity: 0.28;
+      opacity: var(--bg-art-stage-opacity, 0.28);
       transform: scale(1.02);
       transition: opacity 520ms var(--ease-out), transform 680ms var(--ease-out);
     }
 
     #stage-root.mode-live2d::before {
-      opacity: 0.44;
+      opacity: min(0.72, calc(var(--bg-art-stage-opacity, 0.28) + 0.16));
       transform: scale(1);
     }
 
+    [data-color-scheme="light"] #stage-root,
     [data-theme="paper"] #stage-root,
     [data-theme="light"] #stage-root {
       background:
@@ -593,6 +594,7 @@
       box-shadow: 0 18px 50px rgba(3, 6, 16, 0.68), 0 0 28px rgba(118, 169, 250, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
     }
 
+    [data-color-scheme="light"] .hmm-capsule,
     [data-theme="paper"] .hmm-capsule,
     [data-theme="light"] .hmm-capsule {
       background: rgba(255, 253, 248, 0.94);
@@ -620,6 +622,7 @@
       color: #93C5FD;
     }
 
+    [data-color-scheme="light"] .hmm-cap-kicker,
     [data-theme="paper"] .hmm-cap-kicker,
     [data-theme="light"] .hmm-cap-kicker {
       color: #1D4ED8;
@@ -666,6 +669,7 @@
       gap: 6px;
     }
 
+    [data-color-scheme="light"] .hmm-trace-panel,
     [data-theme="paper"] .hmm-trace-panel,
     [data-theme="light"] .hmm-trace-panel {
       background: rgba(243, 239, 230, 0.82);
@@ -766,6 +770,7 @@
       border: 1px solid var(--border-subtle);
     }
 
+    [data-color-scheme="light"] .drawer-section,
     [data-theme="paper"] .drawer-section,
     [data-theme="light"] .drawer-section {
       background: rgba(255, 255, 255, 0.84);
@@ -2916,6 +2921,91 @@
     document.getElementById('btn-drawer-collapse').addEventListener('click', () => setDrawerOpen(false));
     drawerReopenBtn.addEventListener('click', () => setDrawerOpen(true));
 
+    function parseCssColorToUnitRgb(val, fallback = [0.46, 0.66, 0.98]) {
+      if (!val) return fallback;
+      const s = String(val).trim();
+      const hm = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+      if (hm) {
+        const h = hm[1].length === 3
+          ? hm[1].split('').map((c) => c + c).join('')
+          : hm[1];
+        return [
+          parseInt(h.slice(0, 2), 16) / 255,
+          parseInt(h.slice(2, 4), 16) / 255,
+          parseInt(h.slice(4, 6), 16) / 255,
+        ];
+      }
+      const rm = s.match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)/i);
+      if (rm) {
+        return [
+          Math.min(1, Math.max(0, Number(rm[1]) / 255)),
+          Math.min(1, Math.max(0, Number(rm[2]) / 255)),
+          Math.min(1, Math.max(0, Number(rm[3]) / 255)),
+        ];
+      }
+      return fallback;
+    }
+
+    function getArmThemeColorRgb(layerObj, lv) {
+      const layerRgb = parseCssColorToUnitRgb(layerObj && layerObj.accent, STATUS_RGB.pending);
+      const norm = normLevel(lv);
+      if (norm === 'bad') {
+        const b = STATUS_RGB.bad;
+        return [layerRgb[0] * 0.25 + b[0] * 0.75, layerRgb[1] * 0.25 + b[1] * 0.75, layerRgb[2] * 0.25 + b[2] * 0.75];
+      }
+      if (norm === 'warn') {
+        const w = STATUS_RGB.warn;
+        return [layerRgb[0] * 0.35 + w[0] * 0.65, layerRgb[1] * 0.35 + w[1] * 0.65, layerRgb[2] * 0.35 + w[2] * 0.65];
+      }
+      return layerRgb;
+    }
+
+    function syncThemeLayersToGalaxy() {
+      const cs = getComputedStyle(document.documentElement);
+      const varMap = {
+        echo: '--layer-echo',
+        vital: '--layer-vital',
+        capability: '--layer-capability',
+        archive: '--layer-archive',
+        ops: '--layer-ops',
+        events: '--layer-events',
+      };
+      for (const L of LAYERS) {
+        const v = cs.getPropertyValue(varMap[L.k] || '').trim();
+        if (v) L.accent = v;
+      }
+
+      if (Array.isArray(armItems) && armItems.length) {
+        for (const it of armItems) {
+          const c = getArmThemeColorRgb(it.L, it.level || 'pending');
+          if (it.mat && it.mat.uniforms && it.mat.uniforms.uColor) {
+            it.mat.uniforms.uColor.value.setRGB(c[0], c[1], c[2]);
+          }
+          if (it.flowMat && it.flowMat.uniforms && it.flowMat.uniforms.uColor) {
+            it.flowMat.uniforms.uColor.value.setRGB(
+              Math.min(1, c[0] * 0.72 + 0.28),
+              Math.min(1, c[1] * 0.72 + 0.28),
+              Math.min(1, c[2] * 0.72 + 0.30)
+            );
+          }
+        }
+      }
+
+      if (diskMat && diskMat.uniforms && diskMat.uniforms.uColor) {
+        const acc = parseCssColorToUnitRgb(cs.getPropertyValue('--accent-ice').trim(), [0.23, 0.35, 0.60]);
+        diskMat.uniforms.uColor.value.setRGB(acc[0] * 0.62, acc[1] * 0.62, acc[2] * 0.72);
+      }
+
+      if (controls) {
+        const motion = document.documentElement.getAttribute('data-motion') || 'normal';
+        controls.autoRotate = !REDUCE && motion !== 'reduced' && motion !== 'zen';
+      }
+    }
+
+    window.addEventListener('as-theme-change', () => {
+      syncThemeLayersToGalaxy();
+    });
+
     // ── 9. 应用遥测数据到 3D 星系 + Live2D 情绪与体征 ────────────────────────
     function applyStatusToVisuals() {
       const layersData = state.status?.layers || {};
@@ -2930,7 +3020,7 @@
         if (norm === 'bad') badCount++;
         else if (norm === 'warn') warnCount++;
 
-        const c = STATUS_RGB[lv] || STATUS_RGB.pending;
+        const c = getArmThemeColorRgb(it.L, lv);
         it.mat.uniforms.uColor.value.setRGB(c[0], c[1], c[2]);
         it.flowMat.uniforms.uColor.value.setRGB(
           Math.min(1, c[0] * 0.72 + 0.28),
@@ -3718,6 +3808,7 @@
 
     // ── 14. 启动流程（≤300ms 立即渲染骨架 + 零冷启锁异步并发取数） ────────────
     initGalaxyWebGL();
+    syncThemeLayersToGalaxy();
     renderRail();
     renderDrawer();
     startGalaxyLoop();

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
+import { redactBody } from '../../organs/guard.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
 import { withRequestContext } from '../../powertools/telemetry.mjs';
 
@@ -148,7 +149,7 @@ export function createNativeAttachments() {
   };
 }
 
-function adaptAurabotTool(spec) {
+export function adaptAurabotTool(spec) {
   return {
     name: String(spec.name),
     description: String(spec.description || ''),
@@ -170,6 +171,92 @@ function adaptAurabotTool(spec) {
 }
 
 /**
+ * 将 v4 全局 ToolRegistry 适配为 Aurabot bridge.js 期望的 ctx.get('tools') 服务。
+ *
+ * ★ 设计要点：
+ *   1. 形状适配：Aurabot defineTool 使用 execute，v4 ToolRegistry 使用 handler；
+ *   2. 幂等热刷新：bridge.refresh() 反复调用时先撤旧同名工具再重挂，不触发重名抛错；
+ *   3. 所有权隔离：仅跟踪并清理本适配器登记的全局工具，绝不误删 baseTools 里的其他工具；
+ *   4. 动态 MCP 视图：向 mcp-tools.mjs 提供 listMcpTools / hasTool / callTool，
+ *      执行统一经由 baseTools.execute()，保证单调守卫与超时控制零旁路。
+ */
+export function createGlobalAurabotToolsAdapter(baseTools, { log = () => {} } = {}) {
+  if (!baseTools || typeof baseTools.register !== 'function' || !baseTools.tools) {
+    return null;
+  }
+  const owned = new Map(); // name -> { meta, unregister }
+
+  function unregisterName(name) {
+    const entry = owned.get(name);
+    if (!entry) return;
+    owned.delete(name);
+    try { entry.unregister(); } catch {}
+  }
+
+  function register(spec) {
+    const name = String((spec && spec.name) || '').trim();
+    if (!name || typeof (spec && spec.execute) !== 'function') {
+      throw new Error('Aurabot 全局工具定义必须含 name 与 execute');
+    }
+    // 幂等覆盖本适配器旧版本；若已被其他宿主静态工具占用则报错拒绝覆盖
+    if (owned.has(name)) {
+      unregisterName(name);
+    } else if (baseTools.tools.has(name)) {
+      throw new Error('全局工具重名（非 Aurabot 所有）: ' + name);
+    }
+
+    const wrapped = adaptAurabotTool(spec);
+    const unreg = baseTools.register(wrapped);
+    const meta = {
+      name: wrapped.name,
+      description: wrapped.description,
+      inputSchema: wrapped.parameters,
+    };
+    owned.set(name, { meta, unregister: unreg });
+    return () => {
+      const cur = owned.get(name);
+      if (cur && cur.unregister === unreg) {
+        unregisterName(name);
+      }
+    };
+  }
+
+  return {
+    register,
+    listMcpTools() {
+      return [...owned.values()].map((e) => ({ ...e.meta }));
+    },
+    hasTool(name) {
+      return owned.has(String(name || '').trim());
+    },
+    async callTool(name, args = {}, ctx = {}) {
+      const key = String(name || '').trim();
+      if (!owned.has(key)) {
+        const err = new Error('Aurabot 联动工具未激活: ' + key);
+        err.code = 'NO_TOOL';
+        throw err;
+      }
+      const res = await baseTools.execute(key, args || {}, ctx || {});
+      if (res && res.ok) return res.content;
+      const msg = (res && (res.reason || res.error)) || ('调用失败: ' + key);
+      return JSON.stringify({
+        ok: false,
+        denied: Boolean(res && res.denied),
+        timeout: Boolean(res && res.timeout),
+        error: String(msg),
+      }, null, 2);
+    },
+    dispose() {
+      for (const name of [...owned.keys()]) {
+        try { unregisterName(name); }
+        catch (e) { log('[aurabot-native] 卸载全局工具失败 ' + name + '：' + String((e && e.message) || e)); }
+      }
+    },
+    get size() { return owned.size; },
+  };
+}
+
+/**
  * QQ 群聊/非主人社交会话严禁暴露的本机执行/文件系统/内核控制工具黑名单（纵深防御第二道硬锁）。
  */
 const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
@@ -181,6 +268,22 @@ const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
   'dualcore_status', 'dualcore_heal_now', 'dualcore_rollback',
   'soul_ask_host', 'soul_cleanup', 'soul_ledger_append', 'soul_index', 'soul_compact',
   'soul_file', 'notify_lead',
+  // ★ Aurabot 全局跨会话联动工具：仅供全权原生会话 / 授权 MCP 使用，群聊/陌生人社交会话严禁越权调用
+  'aurabot_qq_send', 'aurabot_status', 'aurabot_call',
+]);
+
+/**
+ * 群聊/社交隔离会话允许从 baseTools 只读调用的 ECHO 记忆召回工具白名单。
+ * ★ 严格只读 + 出口脱敏：不暴露任何本机命令执行、文件读写、宿主控制或账本写入能力。
+ */
+export const SOCIAL_SAFE_BASE_TOOLS = new Set([
+  'soul_echo_graph',
+  'soul_echo_search',
+  'soul_echo_open',
+  'soul_echo_stats',
+  'soul_echo_semantic_search',
+  'soul_echo_window_search',
+  'soul_recall',
 ]);
 
 /**
@@ -216,7 +319,7 @@ export function isFullPowerAurabotPreset(preset, extraPrivatePresets = []) {
  * 创建 v4 原生 Aurabot SessionController + Agents 句柄池。
  * 每个 QQ 会话在 SessionStore 中有自己的真实容器，跑在 v4 的 AgentLoop 上。
  */
-export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, harnessRuntime = null, privatePresets = [], log = () => {} }) {
+export function createNativeSessionController({ store, loop, baseTools, workspaceRegistry, emitSessionEvent, renderContext, renderSystemVariables = null, harnessRuntime = null, privatePresets = [], log = () => {} }) {
   const handles = new Map(); // sessionId -> agent handle
   const sessionPresets = new Map(); // sessionId -> agentPreset
   const normSid = (sid) => String(sid || '').replace(/^session-/, '').trim();
@@ -293,13 +396,30 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       return false;
     };
 
+    const canExposeBaseTool = (name) => {
+      const n = String(name || '').trim();
+      if (isToolBlocked(n)) return false;
+      return allowBaseTools || SOCIAL_SAFE_BASE_TOOLS.has(n);
+    };
+
+    const sanitizeSocialToolOutput = (res) => {
+      if (typeof res === 'string') return redactBody(res);
+      if (res && typeof res === 'object') {
+        const next = { ...res };
+        if (typeof next.content === 'string') next.content = redactBody(next.content);
+        if (typeof next.output === 'string') next.output = redactBody(next.output);
+        return next;
+      }
+      return res;
+    };
+
     const filteredToolView = {
       get tools() {
         const m = new Map();
         if (isChatOnlyPreset) return m;
-        if (allowBaseTools && baseTools && baseTools.tools) {
+        if (baseTools && baseTools.tools) {
           for (const [k, v] of baseTools.tools) {
-            if (!isToolBlocked(k)) m.set(k, v);
+            if (canExposeBaseTool(k)) m.set(k, v);
           }
         }
         for (const [k, v] of perSessionTools.tools) {
@@ -309,18 +429,18 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       },
       specs() {
         if (isChatOnlyPreset) return [];
-        // 仅全权私聊会话才合并 baseTools；群聊/社交会话严格只暴露会话内注册的 QQ 安全社交工具
+        // 全权私聊会话合并全部非禁止 baseTools；群聊/社交会话仅合并 SOCIAL_SAFE_BASE_TOOLS（只读 ECHO 召回）与会话内 QQ 社交工具
         const byName = new Map();
-        if (allowBaseTools && baseTools && typeof baseTools.specs === 'function') {
+        if (baseTools && typeof baseTools.specs === 'function') {
           try {
             for (const sp of baseTools.specs()) {
               const name = sp && sp.function && sp.function.name;
-              if (name && !isToolBlocked(name)) byName.set(name, sp);
+              if (name && canExposeBaseTool(name)) byName.set(name, sp);
             }
           } catch {}
-        } else if (allowBaseTools && baseTools && baseTools.tools) {
+        } else if (baseTools && baseTools.tools) {
           for (const [k, t] of baseTools.tools) {
-            if (isToolBlocked(k)) continue;
+            if (!canExposeBaseTool(k)) continue;
             byName.set(k, {
               type: 'function',
               function: {
@@ -345,23 +465,29 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         return [...byName.values()];
       },
       execute(name, args, ctx) {
-        if (isToolBlocked(name)) {
+        const n = String(name || '').trim();
+        if (isToolBlocked(n)) {
           return Promise.resolve({
             ok: false,
             code: 'TOOL_DENIED_BY_PRESET',
-            error: `安全隔离：当前会话（${sessionPreset}）禁止调用工具 ${name}`,
+            error: `安全隔离：当前会话（${sessionPreset}）禁止调用工具 ${n}`,
           });
         }
-        if (perSessionTools.tools.has(name)) {
-          return perSessionTools.execute(name, args, ctx);
+        if (perSessionTools.tools.has(n)) {
+          return perSessionTools.execute(n, args, ctx);
         }
         if (allowBaseTools && baseTools && typeof baseTools.execute === 'function') {
-          return baseTools.execute(name, args, ctx);
+          return baseTools.execute(n, args, ctx);
+        }
+        if (!allowBaseTools && SOCIAL_SAFE_BASE_TOOLS.has(n) && baseTools && typeof baseTools.execute === 'function') {
+          const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
+          if (n === 'soul_echo_graph') safeArgs.track = false;
+          return Promise.resolve(baseTools.execute(n, safeArgs, ctx)).then(sanitizeSocialToolOutput);
         }
         return Promise.resolve({
           ok: false,
           code: allowBaseTools ? 'UNKNOWN_TOOL' : 'TOOL_DENIED_BY_PRESET',
-          error: allowBaseTools ? ('未知工具：' + name) : (`安全隔离：当前社交会话（${sessionPreset}）无权执行本机工具 ${name}`),
+          error: allowBaseTools ? ('未知工具：' + n) : (`安全隔离：当前社交会话（${sessionPreset}）无权执行本机工具 ${n}`),
         });
       },
     };
@@ -427,10 +553,19 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
           .filter((item) => !item.sessionId || item.sessionId === curSid)
           .sort((a, b) => (a.order || 0) - (b.order || 0));
       };
-      const systemContext = () => scopedContexts()
-        .filter((item) => typeof item.text === 'string' && item.text.trim())
-        .map((item) => item.text)
-        .join('\n\n');
+      const systemContext = () => {
+        const parts = [];
+        if (typeof renderSystemVariables === 'function') {
+          try {
+            const varBlock = String(renderSystemVariables(sessionPreset, normSid(sessionId)) || '').trim();
+            if (varBlock) parts.push(varBlock);
+          } catch {}
+        }
+        for (const item of scopedContexts()) {
+          if (typeof item.text === 'string' && item.text.trim()) parts.push(item.text);
+        }
+        return parts.join('\n\n');
+      };
       const runtimeContext = () => {
         const parts = [];
         if (typeof renderContext === 'function') {

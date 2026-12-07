@@ -1,0 +1,1821 @@
+/**
+ * AgentSoul v4 Unified Theme Engine — Zero-FOUC Runtime Compiler & State Manager
+ * -------------------------------------------------------------------------------
+ * - Synchronous first-paint hydration from localStorage['as-theme-cache-v1']
+ * - Async reconciliation with GET /api/themes & persistence via POST /api/themes/active
+ * - Compiles agentsoul.theme/v1 manifests + 5-axis overrides into full CSS custom properties:
+ *     tokens.css modern vars + --as-* legacy vars + .onyx / --pt-* / --chart-1..5 + wallpaper + companion
+ * - Supports non-destructive live preview (previewTheme / cancelPreview / Esc restore)
+ * - Cross-tab localStorage synchronization & CustomEvent('as-theme-change') broadcast
+ */
+
+import { apiGet, apiPost, apiDelete, getToken } from './api.js';
+
+const CACHE_KEY = 'as-theme-cache-v1';
+const LEGACY_THEME_KEY = 'as-theme';
+const RECENT_KEY = 'as-theme-recent-v1';
+const STYLE_EL_ID = 'as-theme-vars';
+
+const SURFACE_STYLES = new Set(['glass', 'chamfer', 'double-rim', 'paper', 'bookmark']);
+const MOTION_MODES = new Set(['rich', 'normal', 'reduced', 'zen']);
+
+// ── Color & WCAG Utilities ──────────────────────────────────────────────────
+
+export function parseColorToRgb(input) {
+  if (!input) return null;
+  if (Array.isArray(input) && input.length >= 3) {
+    const r = Number(input[0]);
+    const g = Number(input[1]);
+    const b = Number(input[2]);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return [clampByte(r), clampByte(g), clampByte(b)];
+    }
+    return null;
+  }
+  const str = String(input).trim();
+  if (!str) return null;
+
+  const hexMatch = str.match(/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (hexMatch) {
+    const h = hexMatch[1];
+    if (h.length === 3) {
+      return [
+        parseInt(h[0] + h[0], 16),
+        parseInt(h[1] + h[1], 16),
+        parseInt(h[2] + h[2], 16),
+      ];
+    }
+    return [
+      parseInt(h.slice(0, 2), 16),
+      parseInt(h.slice(2, 4), 16),
+      parseInt(h.slice(4, 6), 16),
+    ];
+  }
+
+  const rgbMatch = str.match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)/i);
+  if (rgbMatch) {
+    return [
+      clampByte(Number(rgbMatch[1])),
+      clampByte(Number(rgbMatch[2])),
+      clampByte(Number(rgbMatch[3])),
+    ];
+  }
+
+  const csvMatch = str.match(/^\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*$/);
+  if (csvMatch) {
+    return [clampByte(Number(csvMatch[1])), clampByte(Number(csvMatch[2])), clampByte(Number(csvMatch[3]))];
+  }
+
+  return null;
+}
+
+function clampByte(v) {
+  const n = Math.round(Number(v) || 0);
+  return n < 0 ? 0 : n > 255 ? 255 : n;
+}
+
+function clamp(v, lo, hi) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return lo;
+  return n < lo ? lo : n > hi ? hi : n;
+}
+
+export function rgbToHex(rgb) {
+  if (!rgb || rgb.length < 3) return '#76A9FA';
+  return (
+    '#' +
+    rgb
+      .slice(0, 3)
+      .map((c) => clampByte(c).toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase()
+  );
+}
+
+export function rgbaStr(color, alpha) {
+  const rgb = parseColorToRgb(color) || [118, 169, 250];
+  const a = clamp(alpha, 0, 1);
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${Number(a.toFixed(3))})`;
+}
+
+export function mixRgb(rgbA, rgbB, t) {
+  const a = parseColorToRgb(rgbA) || [118, 169, 250];
+  const b = parseColorToRgb(rgbB) || [167, 139, 250];
+  const k = clamp(t, 0, 1);
+  return [
+    clampByte(a[0] + (b[0] - a[0]) * k),
+    clampByte(a[1] + (b[1] - a[1]) * k),
+    clampByte(a[2] + (b[2] - a[2]) * k),
+  ];
+}
+
+function channelLum(c) {
+  const s = clampByte(c) / 255;
+  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+export function computeContrastRatio(fg, bg) {
+  const a = parseColorToRgb(fg);
+  const b = parseColorToRgb(bg);
+  if (!a || !b) return null;
+  const l1 = 0.2126 * channelLum(a[0]) + 0.7152 * channelLum(a[1]) + 0.0722 * channelLum(a[2]);
+  const l2 = 0.2126 * channelLum(b[0]) + 0.7152 * channelLum(b[1]) + 0.0722 * channelLum(b[2]);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
+}
+
+export function getThemeWcag(theme) {
+  if (theme && theme.wcag && Number.isFinite(Number(theme.wcag.ratio))) {
+    const ratio = Number(theme.wcag.ratio);
+    return {
+      ratio,
+      grade: theme.wcag.grade || (ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : 'A'),
+    };
+  }
+  const p = (theme && theme.palette) || {};
+  const text = (p.text && (p.text.primary || p.text.ink)) || '#EEF3FF';
+  const bg = (p.surface && (p.surface.canvas || p.surface.void || p.surface.surface)) || '#0B101D';
+  const ratio = computeContrastRatio(text, bg) || 12.4;
+  return {
+    ratio,
+    grade: ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : 'A',
+  };
+}
+
+// ── Built-in Offline Fallback Manifests (agentsoul.theme/v1) ────────────────
+
+export const FALLBACK_THEMES = Object.freeze([
+  {
+    schema: 'agentsoul.theme/v1',
+    id: 'obsidian-starlight',
+    builtin: true,
+    meta: {
+      codeNum: '01',
+      name: '月曜星夜',
+      shortLabel: '月曜',
+      subtitle: '墨曜玻璃与冰蓝紫微光，AgentSoul 默认深空星轨旗舰态',
+      colorScheme: 'dark',
+      category: 'signature',
+      tags: ['默认', '深空', '墨曜玻璃', '旗舰'],
+      characterId: 'default',
+      aliases: ['dark', 'default', 'obsidian'],
+    },
+    palette: {
+      surface: {
+        void: '#070A12',
+        canvas: '#0B101D',
+        surface: 'rgba(15, 22, 38, 0.72)',
+        surfaceStrong: 'rgba(18, 26, 46, 0.88)',
+        elevated: 'rgba(24, 34, 58, 0.82)',
+        input: 'rgba(10, 15, 28, 0.78)',
+        hover: 'rgba(118, 169, 250, 0.09)',
+        active: 'rgba(118, 169, 250, 0.16)',
+      },
+      text: { primary: '#EEF3FF', secondary: '#A6B4D0', muted: '#6C7C9D' },
+      accent: {
+        primary: '#76A9FA',
+        secondary: '#A78BFA',
+        gradient: 'linear-gradient(135deg, #76A9FA 0%, #A78BFA 100%)',
+      },
+      border: {
+        subtle: 'rgba(148, 179, 255, 0.12)',
+        default: 'rgba(148, 179, 255, 0.18)',
+        glow: 'rgba(147, 197, 253, 0.30)',
+        violet: 'rgba(167, 139, 250, 0.32)',
+      },
+      semantic: { ok: '#3DD9B3', warn: '#F5B841', bad: '#F87171', info: '#60A5FA' },
+      layers: {
+        echo: '#76A9FA',
+        vital: '#3DD9B3',
+        capability: '#A78BFA',
+        archive: '#C4D4FF',
+        ops: '#34D399',
+        events: '#C084FC',
+      },
+      onyx: {
+        background: '#050507',
+        card: '#18171D',
+        border: '#303035',
+        secondary: '#323137',
+        foreground: '#F4F4F6',
+        primary: '#76A9FA',
+        charts: ['#76A9FA', '#3DD9B3', '#A78BFA', '#F5B841', '#F472B6'],
+      },
+    },
+    surface: {
+      style: 'glass',
+      radiusSm: 10,
+      radiusMd: 14,
+      radiusLg: 20,
+      borderWidth: 1,
+      doubleBorderInset: 5,
+      glassBlurPx: 16,
+      glassSaturatePct: 148,
+      noiseOpacity: 0.03,
+      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(196, 220, 255, 0.36) 28%, rgba(196, 181, 253, 0.30) 72%, transparent 100%)',
+      spotlightPrimary: 'rgba(118, 169, 250, 0.15)',
+      spotlightSecondary: 'rgba(167, 139, 250, 0.08)',
+    },
+    backdrop: {
+      image: '',
+      assetUrl: '/assets/bg-nebula-ink.jpg',
+      fallbackAsset: '/assets/bg-nebula-ink.jpg',
+      opacity: 0.76,
+      stageOpacity: 0.28,
+      ambientGradients: [
+        'radial-gradient(960px 520px at 14% -8%, rgba(118, 169, 250, 0.13), transparent 62%)',
+        'radial-gradient(840px 480px at 86% 6%, rgba(167, 139, 250, 0.11), transparent 60%)',
+        'radial-gradient(760px 440px at 50% 108%, rgba(61, 217, 179, 0.06), transparent 64%)',
+      ],
+      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%)',
+      starfield: true,
+    },
+    motion: {
+      defaultMode: 'normal',
+      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      spring: 'cubic-bezier(0.34, 1.36, 0.64, 1)',
+      ambientPulseSec: 8,
+      iridescentSweep: false,
+    },
+    typography: {
+      sans: "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      display: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      scale: 1,
+    },
+    companion: {
+      avatarId: 'default',
+      defaultStageMode: 'galaxy',
+      badgeMotif: 'butterfly',
+      stageAuraRgb: [118, 169, 250],
+      stageSecondaryRgb: [167, 139, 250],
+      stageGoldRgb: [245, 184, 65],
+      greetingLines: ['月光刚好，今天也一起稳稳推进吧 ✦', '星辉蝶羽已就位，随时听候调遣。'],
+    },
+  },
+  {
+    schema: 'agentsoul.theme/v1',
+    id: 'gemini-starcat',
+    builtin: true,
+    meta: {
+      codeNum: '02',
+      name: '星语猫娘',
+      shortLabel: '星猫',
+      subtitle: '银白异瞳极光棱镜 × 软绒星云微光，专属全息镭射扫光与猫耳星环',
+      colorScheme: 'dark',
+      category: 'character',
+      tags: ['角色联动', '星语猫娘', '异瞳极光', '镭射扫光'],
+      characterId: 'starcat',
+      aliases: ['starcat', 'catgirl', 'gemini'],
+    },
+    palette: {
+      surface: {
+        void: '#0A0816',
+        canvas: '#120E24',
+        surface: 'rgba(24, 19, 44, 0.74)',
+        surfaceStrong: 'rgba(28, 22, 52, 0.90)',
+        elevated: 'rgba(38, 30, 68, 0.84)',
+        input: 'rgba(15, 11, 30, 0.80)',
+        hover: 'rgba(244, 143, 212, 0.11)',
+        active: 'rgba(130, 196, 255, 0.18)',
+      },
+      text: { primary: '#FAF5FF', secondary: '#C9BFE0', muted: '#8E82AA' },
+      accent: {
+        primary: '#7AD7FF',
+        secondary: '#F48FD4',
+        gradient: 'linear-gradient(135deg, #7AD7FF 0%, #C084FC 52%, #F48FD4 100%)',
+      },
+      border: {
+        subtle: 'rgba(216, 180, 254, 0.16)',
+        default: 'rgba(192, 168, 255, 0.24)',
+        glow: 'rgba(122, 215, 255, 0.42)',
+        violet: 'rgba(244, 143, 212, 0.42)',
+      },
+      semantic: { ok: '#5EEAD4', warn: '#FCD34D', bad: '#FB7185', info: '#7AD7FF' },
+      layers: {
+        echo: '#7AD7FF',
+        vital: '#5EEAD4',
+        capability: '#F48FD4',
+        archive: '#FDE68A',
+        ops: '#A78BFA',
+        events: '#F9A8D4',
+      },
+      onyx: {
+        background: '#080612',
+        card: '#19142B',
+        border: '#382D54',
+        secondary: '#2B2244',
+        foreground: '#FAF5FF',
+        primary: '#7AD7FF',
+        charts: ['#7AD7FF', '#F48FD4', '#C084FC', '#FCD34D', '#5EEAD4'],
+      },
+    },
+    surface: {
+      style: 'glass',
+      radiusSm: 12,
+      radiusMd: 16,
+      radiusLg: 22,
+      borderWidth: 1,
+      doubleBorderInset: 5,
+      glassBlurPx: 18,
+      glassSaturatePct: 168,
+      noiseOpacity: 0.025,
+      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(122, 215, 255, 0.52) 25%, rgba(244, 143, 212, 0.48) 65%, rgba(252, 211, 77, 0.42) 85%, transparent 100%)',
+      spotlightPrimary: 'rgba(122, 215, 255, 0.17)',
+      spotlightSecondary: 'rgba(244, 143, 212, 0.12)',
+    },
+    backdrop: {
+      image: '',
+      assetUrl: '/assets/bg-yanqing-sanctum.jpg',
+      fallbackAsset: '/assets/bg-nebula-ink.jpg',
+      opacity: 0.72,
+      stageOpacity: 0.34,
+      ambientGradients: [
+        'radial-gradient(900px 500px at 14% -6%, rgba(122, 215, 255, 0.16), transparent 60%)',
+        'radial-gradient(860px 500px at 88% 8%, rgba(244, 143, 212, 0.15), transparent 60%)',
+        'radial-gradient(720px 420px at 52% 106%, rgba(252, 211, 77, 0.09), transparent 62%)',
+      ],
+      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(10, 8, 22, 0.42) 0%, rgba(10, 8, 22, 0.76) 68%, rgba(10, 8, 22, 0.94) 100%)',
+      starfield: true,
+    },
+    motion: {
+      defaultMode: 'rich',
+      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      spring: 'cubic-bezier(0.34, 1.42, 0.64, 1)',
+      ambientPulseSec: 6.5,
+      iridescentSweep: true,
+    },
+    typography: {
+      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      display: "'Segoe UI Variable Display', 'PingFang SC', system-ui, sans-serif",
+      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      scale: 1,
+    },
+    companion: {
+      avatarId: 'default',
+      defaultStageMode: 'live2d',
+      badgeMotif: 'starcat',
+      stageAuraRgb: [122, 215, 255],
+      stageSecondaryRgb: [244, 143, 212],
+      stageGoldRgb: [252, 211, 77],
+      greetingLines: [
+        '喵呜～星语频率已对齐，异瞳极光为你亮着呢 ✦',
+        '尾巴尖捕捉到一条灵感信号，要现在一起拆开看吗？',
+      ],
+    },
+  },
+  {
+    schema: 'agentsoul.theme/v1',
+    id: 'xuanzhi-paper',
+    builtin: true,
+    meta: {
+      codeNum: '03',
+      name: '宣纸书房',
+      shortLabel: '宣纸',
+      subtitle: '温润宣纸纤维与松烟墨青，日间长阅读高对比留白雅境',
+      colorScheme: 'light',
+      category: 'editorial',
+      tags: ['浅色', '宣纸', '书房', '护眼'],
+      characterId: 'default',
+      aliases: ['paper', 'light', 'xuanzhi'],
+    },
+    palette: {
+      surface: {
+        void: '#F3EFE6',
+        canvas: '#FAF7F0',
+        surface: 'rgba(255, 253, 248, 0.90)',
+        surfaceStrong: 'rgba(255, 253, 248, 0.97)',
+        elevated: 'rgba(246, 241, 232, 0.96)',
+        input: 'rgba(255, 255, 255, 0.96)',
+        hover: 'rgba(29, 78, 216, 0.075)',
+        active: 'rgba(29, 78, 216, 0.14)',
+      },
+      text: { primary: '#131C2E', secondary: '#3B4960', muted: '#586880' },
+      accent: {
+        primary: '#1D4ED8',
+        secondary: '#6D28D9',
+        gradient: 'linear-gradient(135deg, #2563EB 0%, #7C3AED 100%)',
+      },
+      border: {
+        subtle: 'rgba(22, 32, 51, 0.12)',
+        default: 'rgba(22, 32, 51, 0.19)',
+        glow: 'rgba(37, 99, 235, 0.36)',
+        violet: 'rgba(124, 58, 237, 0.34)',
+      },
+      semantic: { ok: '#0B876F', warn: '#B46906', bad: '#C81E1E', info: '#1D4ED8' },
+      layers: {
+        echo: '#1D4ED8',
+        vital: '#0B876F',
+        capability: '#6D28D9',
+        archive: '#475569',
+        ops: '#047857',
+        events: '#7E22CE',
+      },
+      onyx: {
+        background: '#F4F1EA',
+        card: '#FFFDF8',
+        border: '#DDD6C7',
+        secondary: '#ECE6DA',
+        foreground: '#131C2E',
+        primary: '#1D4ED8',
+        charts: ['#1D4ED8', '#0B876F', '#6D28D9', '#B46906', '#BE185D'],
+      },
+    },
+    surface: {
+      style: 'paper',
+      radiusSm: 8,
+      radiusMd: 12,
+      radiusLg: 16,
+      borderWidth: 1,
+      doubleBorderInset: 4,
+      glassBlurPx: 10,
+      glassSaturatePct: 112,
+      noiseOpacity: 0.045,
+      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.96) 50%, transparent 100%)',
+      spotlightPrimary: 'rgba(37, 99, 235, 0.075)',
+      spotlightSecondary: 'rgba(124, 58, 237, 0.045)',
+    },
+    backdrop: {
+      image: '',
+      assetUrl: '',
+      fallbackAsset: '',
+      opacity: 0.04,
+      stageOpacity: 0.16,
+      ambientGradients: [
+        'radial-gradient(920px 520px at 12% -6%, rgba(37, 99, 235, 0.06), transparent 60%)',
+        'radial-gradient(820px 480px at 88% 4%, rgba(124, 58, 237, 0.05), transparent 60%)',
+      ],
+      scrim: 'linear-gradient(180deg, rgba(243, 239, 230, 0.72) 0%, rgba(250, 247, 240, 0.92) 100%)',
+      starfield: false,
+    },
+    motion: {
+      defaultMode: 'normal',
+      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      spring: 'cubic-bezier(0.34, 1.24, 0.64, 1)',
+      ambientPulseSec: 12,
+      iridescentSweep: false,
+    },
+    typography: {
+      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Noto Serif SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      display: "'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif",
+      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      scale: 1,
+    },
+    companion: {
+      avatarId: 'default',
+      defaultStageMode: 'galaxy',
+      badgeMotif: 'seal',
+      stageAuraRgb: [37, 99, 235],
+      stageSecondaryRgb: [11, 135, 111],
+      stageGoldRgb: [180, 105, 6],
+      greetingLines: ['茶烟轻扬，案头卷宗已理顺，请慢用。', '宣纸留白，思绪也能更清澈地落下。'],
+    },
+  },
+  {
+    schema: 'agentsoul.theme/v1',
+    id: 'celadon-double-rim',
+    builtin: true,
+    meta: {
+      codeNum: '04',
+      name: '青瓷双檐',
+      shortLabel: '青瓷',
+      subtitle: '黛墨底色配天青翡翠与鎏金双檐细框，沉稳东方典藏器物感',
+      colorScheme: 'dark',
+      category: 'craft',
+      tags: ['双檐镶边', '东方器物', '天青', '深色'],
+      characterId: 'default',
+      aliases: ['celadon', 'jade', 'double-rim'],
+    },
+    palette: {
+      surface: {
+        void: '#071110',
+        canvas: '#0C1917',
+        surface: 'rgba(14, 29, 27, 0.78)',
+        surfaceStrong: 'rgba(16, 34, 31, 0.92)',
+        elevated: 'rgba(22, 44, 40, 0.86)',
+        input: 'rgba(9, 20, 18, 0.82)',
+        hover: 'rgba(79, 209, 197, 0.10)',
+        active: 'rgba(79, 209, 197, 0.18)',
+      },
+      text: { primary: '#ECF7F4', secondary: '#A2C2BA', muted: '#698A82' },
+      accent: {
+        primary: '#4FD1C5',
+        secondary: '#D6B26E',
+        gradient: 'linear-gradient(135deg, #4FD1C5 0%, #D6B26E 100%)',
+      },
+      border: {
+        subtle: 'rgba(129, 230, 217, 0.14)',
+        default: 'rgba(129, 230, 217, 0.24)',
+        glow: 'rgba(214, 178, 110, 0.42)',
+        violet: 'rgba(79, 209, 197, 0.38)',
+      },
+      semantic: { ok: '#4FD1C5', warn: '#E4B865', bad: '#F07178', info: '#7AC7E8' },
+      layers: {
+        echo: '#4FD1C5',
+        vital: '#68D391',
+        capability: '#D6B26E',
+        archive: '#C6E6DF',
+        ops: '#38B2AC',
+        events: '#ECC97B',
+      },
+      onyx: {
+        background: '#050C0B',
+        card: '#11211F',
+        border: '#24413C',
+        secondary: '#1B3430',
+        foreground: '#ECF7F4',
+        primary: '#4FD1C5',
+        charts: ['#4FD1C5', '#D6B26E', '#68D391', '#7AC7E8', '#E9A87C'],
+      },
+    },
+    surface: {
+      style: 'double-rim',
+      radiusSm: 6,
+      radiusMd: 10,
+      radiusLg: 14,
+      borderWidth: 1,
+      doubleBorderInset: 5,
+      glassBlurPx: 14,
+      glassSaturatePct: 132,
+      noiseOpacity: 0.035,
+      topEdgeGradient: 'linear-gradient(90deg, transparent 0%, rgba(214, 178, 110, 0.46) 35%, rgba(79, 209, 197, 0.42) 65%, transparent 100%)',
+      spotlightPrimary: 'rgba(79, 209, 197, 0.14)',
+      spotlightSecondary: 'rgba(214, 178, 110, 0.09)',
+    },
+    backdrop: {
+      image: '',
+      assetUrl: '/assets/bg-whale-abyss.jpg',
+      fallbackAsset: '/assets/bg-nebula-ink.jpg',
+      opacity: 0.68,
+      stageOpacity: 0.28,
+      ambientGradients: [
+        'radial-gradient(900px 520px at 16% -6%, rgba(79, 209, 197, 0.13), transparent 62%)',
+        'radial-gradient(840px 480px at 86% 10%, rgba(214, 178, 110, 0.10), transparent 60%)',
+      ],
+      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(7, 17, 16, 0.46) 0%, rgba(7, 17, 16, 0.80) 68%, rgba(7, 17, 16, 0.95) 100%)',
+      starfield: true,
+    },
+    motion: {
+      defaultMode: 'normal',
+      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      spring: 'cubic-bezier(0.34, 1.28, 0.64, 1)',
+      ambientPulseSec: 10,
+      iridescentSweep: false,
+    },
+    typography: {
+      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      display: "'Noto Serif SC', 'Songti SC', serif",
+      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      scale: 1,
+    },
+    companion: {
+      avatarId: 'deepseek-whale',
+      defaultStageMode: 'galaxy',
+      badgeMotif: 'jade',
+      stageAuraRgb: [79, 209, 197],
+      stageSecondaryRgb: [214, 178, 110],
+      stageGoldRgb: [236, 201, 123],
+      greetingLines: ['天青釉色静定，所有脉络都在掌握之中。'],
+    },
+  },
+  {
+    schema: 'agentsoul.theme/v1',
+    id: 'cyber-chamfer',
+    builtin: true,
+    meta: {
+      codeNum: '05',
+      name: '棱镜工坊',
+      shortLabel: '棱镜',
+      subtitle: '45° 精密斜切装甲角与琥珀青冷光，为硬核工程与双核监控而生',
+      colorScheme: 'dark',
+      category: 'industrial',
+      tags: ['切角工业', '硬核', '工程终端', '深色'],
+      characterId: 'default',
+      aliases: ['chamfer', 'industrial', 'workshop'],
+    },
+    palette: {
+      surface: {
+        void: '#080B10',
+        canvas: '#0E131B',
+        surface: 'rgba(17, 23, 33, 0.82)',
+        surfaceStrong: 'rgba(20, 27, 39, 0.94)',
+        elevated: 'rgba(27, 36, 51, 0.88)',
+        input: 'rgba(10, 14, 21, 0.86)',
+        hover: 'rgba(56, 189, 248, 0.10)',
+        active: 'rgba(245, 158, 11, 0.16)',
+      },
+      text: { primary: '#EAF0F7', secondary: '#9AA9BE', muted: '#64748B' },
+      accent: {
+        primary: '#38BDF8',
+        secondary: '#F59E0B',
+        gradient: 'linear-gradient(135deg, #38BDF8 0%, #F59E0B 100%)',
+      },
+      border: {
+        subtle: 'rgba(148, 163, 184, 0.16)',
+        default: 'rgba(148, 163, 184, 0.25)',
+        glow: 'rgba(56, 189, 248, 0.44)',
+        violet: 'rgba(245, 158, 11, 0.40)',
+      },
+      semantic: { ok: '#22C55E', warn: '#F59E0B', bad: '#EF4444', info: '#38BDF8' },
+      layers: {
+        echo: '#38BDF8',
+        vital: '#22C55E',
+        capability: '#F59E0B',
+        archive: '#CBD5E1',
+        ops: '#10B981',
+        events: '#FB923C',
+      },
+      onyx: {
+        background: '#06080C',
+        card: '#131924',
+        border: '#293548',
+        secondary: '#1E293B',
+        foreground: '#EAF0F7',
+        primary: '#38BDF8',
+        charts: ['#38BDF8', '#22C55E', '#F59E0B', '#FB923C', '#94A3B8'],
+      },
+    },
+    surface: {
+      style: 'chamfer',
+      radiusSm: 2,
+      radiusMd: 4,
+      radiusLg: 6,
+      borderWidth: 1,
+      doubleBorderInset: 4,
+      glassBlurPx: 12,
+      glassSaturatePct: 128,
+      noiseOpacity: 0.04,
+      topEdgeGradient: 'linear-gradient(90deg, rgba(56, 189, 248, 0.55) 0%, rgba(245, 158, 11, 0.45) 40%, transparent 100%)',
+      spotlightPrimary: 'rgba(56, 189, 248, 0.14)',
+      spotlightSecondary: 'rgba(245, 158, 11, 0.08)',
+    },
+    backdrop: {
+      image: '',
+      assetUrl: '/assets/bg-workshop-sanctum.jpg',
+      fallbackAsset: '/assets/bg-workshop-sanctum.jpg',
+      opacity: 0.72,
+      stageOpacity: 0.30,
+      ambientGradients: [
+        'radial-gradient(900px 460px at 14% -8%, rgba(56, 189, 248, 0.12), transparent 60%)',
+        'radial-gradient(760px 440px at 88% 12%, rgba(245, 158, 11, 0.09), transparent 60%)',
+      ],
+      scrim: 'radial-gradient(88% 72% at 50% 38%, rgba(8, 11, 16, 0.48) 0%, rgba(8, 11, 16, 0.82) 68%, rgba(8, 11, 16, 0.96) 100%)',
+      starfield: true,
+    },
+    motion: {
+      defaultMode: 'normal',
+      ease: 'cubic-bezier(0.2, 0.9, 0.25, 1)',
+      spring: 'cubic-bezier(0.25, 1.15, 0.5, 1)',
+      ambientPulseSec: 7,
+      iridescentSweep: false,
+    },
+    typography: {
+      sans: "'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', system-ui, sans-serif",
+      display: "'Cascadia Code', 'JetBrains Mono', 'Segoe UI', sans-serif",
+      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      scale: 1,
+    },
+    companion: {
+      avatarId: 'default',
+      defaultStageMode: 'galaxy',
+      badgeMotif: 'prism',
+      stageAuraRgb: [56, 189, 248],
+      stageSecondaryRgb: [245, 158, 11],
+      stageGoldRgb: [251, 191, 36],
+      greetingLines: ['棱镜工坊遥测锁相完成，双核链路全速待命。'],
+    },
+  },
+  {
+    schema: 'agentsoul.theme/v1',
+    id: 'atelier-bookmark',
+    builtin: true,
+    meta: {
+      codeNum: '06',
+      name: '藏书票签',
+      shortLabel: '藏书',
+      subtitle: '朱砂书脊丝带与象牙铜版纸装帧，典雅实验室笔记浅色系',
+      colorScheme: 'light',
+      category: 'editorial',
+      tags: ['浅色', '藏书票签', '书脊', '复古'],
+      characterId: 'default',
+      aliases: ['bookmark', 'atelier', 'ivory'],
+    },
+    palette: {
+      surface: {
+        void: '#EFE9DE',
+        canvas: '#F8F4EC',
+        surface: 'rgba(255, 252, 246, 0.92)',
+        surfaceStrong: 'rgba(255, 252, 246, 0.98)',
+        elevated: 'rgba(244, 237, 226, 0.96)',
+        input: 'rgba(255, 255, 255, 0.96)',
+        hover: 'rgba(180, 68, 52, 0.075)',
+        active: 'rgba(180, 68, 52, 0.14)',
+      },
+      text: { primary: '#1F1B18', secondary: '#52473E', muted: '#7A6C60' },
+      accent: {
+        primary: '#B44434',
+        secondary: '#2B5B6C',
+        gradient: 'linear-gradient(135deg, #B44434 0%, #2B5B6C 100%)',
+      },
+      border: {
+        subtle: 'rgba(48, 36, 26, 0.12)',
+        default: 'rgba(48, 36, 26, 0.20)',
+        glow: 'rgba(180, 68, 52, 0.38)',
+        violet: 'rgba(43, 91, 108, 0.36)',
+      },
+      semantic: { ok: '#1F7A61', warn: '#B86A14', bad: '#BE2E2E', info: '#2B5B6C' },
+      layers: {
+        echo: '#2B5B6C',
+        vital: '#1F7A61',
+        capability: '#B44434',
+        archive: '#6B5A4E',
+        ops: '#3D6B59',
+        events: '#8C4A5E',
+      },
+      onyx: {
+        background: '#EFE9DE',
+        card: '#FFFCF6',
+        border: '#DDD2C1',
+        secondary: '#EAE1D2',
+        foreground: '#1F1B18',
+        primary: '#B44434',
+        charts: ['#B44434', '#2B5B6C', '#1F7A61', '#B86A14', '#8C4A5E'],
+      },
+    },
+    surface: {
+      style: 'bookmark',
+      radiusSm: 6,
+      radiusMd: 10,
+      radiusLg: 14,
+      borderWidth: 1,
+      doubleBorderInset: 4,
+      glassBlurPx: 8,
+      glassSaturatePct: 110,
+      noiseOpacity: 0.04,
+      topEdgeGradient: 'linear-gradient(90deg, rgba(180, 68, 52, 0.65) 0%, rgba(43, 91, 108, 0.35) 55%, transparent 100%)',
+      spotlightPrimary: 'rgba(180, 68, 52, 0.08)',
+      spotlightSecondary: 'rgba(43, 91, 108, 0.05)',
+    },
+    backdrop: {
+      image: '',
+      assetUrl: '',
+      fallbackAsset: '',
+      opacity: 0.03,
+      stageOpacity: 0.14,
+      ambientGradients: [
+        'radial-gradient(900px 480px at 10% 0%, rgba(180, 68, 52, 0.06), transparent 62%)',
+        'radial-gradient(840px 460px at 90% 8%, rgba(43, 91, 108, 0.06), transparent 62%)',
+      ],
+      scrim: 'linear-gradient(180deg, rgba(239, 233, 222, 0.72) 0%, rgba(248, 244, 236, 0.94) 100%)',
+      starfield: false,
+    },
+    motion: {
+      defaultMode: 'normal',
+      ease: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      spring: 'cubic-bezier(0.34, 1.24, 0.64, 1)',
+      ambientPulseSec: 12,
+      iridescentSweep: false,
+    },
+    typography: {
+      sans: "'Segoe UI Variable Display', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif",
+      display: "'Noto Serif SC', Georgia, serif",
+      mono: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+      scale: 1,
+    },
+    companion: {
+      avatarId: 'default',
+      defaultStageMode: 'galaxy',
+      badgeMotif: 'bookmark',
+      stageAuraRgb: [180, 68, 52],
+      stageSecondaryRgb: [43, 91, 108],
+      stageGoldRgb: [184, 106, 20],
+      greetingLines: ['今日书签已夹好，从上一页的脉络接着写吧。'],
+    },
+  },
+]);
+
+// ── Manifest Normalization & CSS Variable Compiler ──────────────────────────
+
+export function resolveThemeAssetUrl(theme) {
+  if (!theme || typeof theme !== 'object') return '';
+  const as = theme.assets || {};
+  if (typeof as.resolvedBackdropUrl === 'string' && as.resolvedBackdropUrl.trim()) {
+    return as.resolvedBackdropUrl.trim();
+  }
+  if (typeof as.backdropUrl === 'string' && as.backdropUrl.trim()) {
+    return as.backdropUrl.trim();
+  }
+  const bd = theme.backdrop || {};
+  if (typeof bd.assetUrl === 'string' && bd.assetUrl.trim()) {
+    return bd.assetUrl.trim();
+  }
+  if (typeof bd.image === 'string' && bd.image.trim()) {
+    const img = bd.image.trim();
+    if (/^(https?:|data:|\/)/i.test(img)) return img;
+    if (theme.id) {
+      return `/api/themes/asset/${encodeURIComponent(theme.id)}/${encodeURIComponent(img)}`;
+    }
+  }
+  if (typeof bd.fallbackAsset === 'string' && bd.fallbackAsset.trim()) {
+    return bd.fallbackAsset.trim();
+  }
+  return '';
+}
+
+function cssUrlValue(url) {
+  if (!url) return 'none';
+  const safe = String(url).replace(/["'()\\]/g, (m) => '\\' + m);
+  return `url("${safe}")`;
+}
+
+function sanitizeOverrides(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  if (typeof raw.accentColor === 'string' && parseColorToRgb(raw.accentColor)) {
+    out.accentColor = rgbToHex(parseColorToRgb(raw.accentColor));
+  }
+  const rawStyle = raw.surfaceStyle === 'liquid-glass' ? 'glass' : raw.surfaceStyle;
+  if (typeof rawStyle === 'string' && SURFACE_STYLES.has(rawStyle)) {
+    out.surfaceStyle = rawStyle;
+  }
+  const rawWpOp = raw.wallpaperOpacity !== undefined && raw.wallpaperOpacity !== null && raw.wallpaperOpacity !== ''
+    ? raw.wallpaperOpacity
+    : raw.backdropOpacity;
+  if (rawWpOp !== undefined && rawWpOp !== null && rawWpOp !== '') {
+    const num = Number(rawWpOp);
+    if (Number.isFinite(num)) {
+      const clamped = Math.round(clamp(num, 0, 1) * 100) / 100;
+      out.wallpaperOpacity = clamped;
+      out.backdropOpacity = clamped;
+    }
+  }
+  if (typeof raw.syncAvatarOnThemeChange === 'boolean') {
+    out.syncAvatarOnThemeChange = raw.syncAvatarOnThemeChange;
+  }
+  if (raw.glassBlurPx !== undefined && raw.glassBlurPx !== null && raw.glassBlurPx !== '') {
+    const num = Number(raw.glassBlurPx);
+    if (Number.isFinite(num)) out.glassBlurPx = Math.round(clamp(num, 0, 32));
+  }
+  if (typeof raw.motionMode === 'string' && MOTION_MODES.has(raw.motionMode)) {
+    out.motionMode = raw.motionMode;
+  }
+  if (raw.fontScale !== undefined && raw.fontScale !== null && raw.fontScale !== '') {
+    const num = Number(raw.fontScale);
+    if (Number.isFinite(num)) out.fontScale = Math.round(clamp(num, 0.85, 1.2) * 100) / 100;
+  }
+  return out;
+}
+
+function normalizeTheme(raw) {
+  if (!raw || typeof raw !== 'object') return FALLBACK_THEMES[0];
+  const rawMeta = (raw.meta && typeof raw.meta === 'object') ? raw.meta : {};
+  const schemeRaw = rawMeta.colorScheme || raw.colorScheme || 'dark';
+  const colorScheme = schemeRaw === 'light' ? 'light' : 'dark';
+  const base = colorScheme === 'light' ? FALLBACK_THEMES[2] : FALLBACK_THEMES[0];
+
+  const meta = {
+    ...base.meta,
+    ...rawMeta,
+    ...(raw.codeNum != null ? { codeNum: String(raw.codeNum) } : {}),
+    ...(raw.name != null ? { name: String(raw.name) } : {}),
+    ...(raw.shortLabel != null ? { shortLabel: String(raw.shortLabel) } : {}),
+    ...(raw.subtitle != null ? { subtitle: String(raw.subtitle) } : {}),
+    ...(raw.description != null && !rawMeta.subtitle && !raw.subtitle ? { subtitle: String(raw.description) } : {}),
+    ...(raw.author != null ? { author: String(raw.author) } : {}),
+    ...(Array.isArray(raw.tags) ? { tags: raw.tags.slice() } : {}),
+    ...(Array.isArray(raw.aliases) ? { aliases: raw.aliases.slice() } : {}),
+    colorScheme,
+  };
+  if (!meta.category) {
+    meta.category = (raw.companion && raw.companion.avatarId)
+      ? 'character'
+      : (colorScheme === 'light' ? 'editorial' : 'spatial');
+  }
+
+  const srcPal = (raw.palette && typeof raw.palette === 'object')
+    ? raw.palette
+    : ((raw.tokens && typeof raw.tokens === 'object') ? raw.tokens : {});
+  const srcSurf = (srcPal.surface && typeof srcPal.surface === 'object') ? srcPal.surface : {};
+  const srcText = (srcPal.text && typeof srcPal.text === 'object') ? srcPal.text : {};
+  const srcAcc = (srcPal.accent && typeof srcPal.accent === 'object') ? srcPal.accent : {};
+  const srcBdr = (srcPal.border && typeof srcPal.border === 'object') ? srcPal.border : {};
+  const srcSem = (srcPal.semantic && typeof srcPal.semantic === 'object') ? srcPal.semantic : {};
+  const srcDecor = (srcPal.decor && typeof srcPal.decor === 'object') ? srcPal.decor : {};
+
+  const palette = {
+    surface: {
+      ...base.palette.surface,
+      ...srcSurf,
+      ...(srcSurf.glass ? { surface: srcSurf.glass } : {}),
+      ...(srcSurf.glassStrong ? { surfaceStrong: srcSurf.glassStrong } : {}),
+      ...(srcSurf.card && !srcSurf.glass ? { surface: srcSurf.card } : {}),
+      ...(srcSurf.code ? { codeBg: srcSurf.code } : {}),
+    },
+    text: { ...base.palette.text, ...srcText },
+    accent: {
+      ...base.palette.accent,
+      ...srcAcc,
+      ...(srcDecor.auroraSweep ? { iridescentSheen: srcDecor.auroraSweep } : {}),
+    },
+    border: {
+      ...base.palette.border,
+      ...srcBdr,
+      ...(srcDecor.doubleRim ? { doubleRim: srcDecor.doubleRim } : {}),
+    },
+    semantic: {
+      ...base.palette.semantic,
+      ...srcSem,
+      ...(srcSem.err && !srcSem.bad ? { bad: srcSem.err } : {}),
+    },
+    layers: { ...base.palette.layers, ...((srcPal.layers && typeof srcPal.layers === 'object') ? srcPal.layers : {}) },
+    onyx: { ...base.palette.onyx, ...((srcPal.onyx && typeof srcPal.onyx === 'object') ? srcPal.onyx : {}) },
+  };
+
+  const rawSf = (raw.surface && typeof raw.surface === 'object') ? raw.surface : {};
+  const surface = {
+    ...base.surface,
+    ...rawSf,
+    ...(rawSf.radiusPx != null ? { radiusMd: Number(rawSf.radiusPx), radiusSm: Math.max(4, Number(rawSf.radiusPx) - 4), radiusLg: Number(rawSf.radiusPx) + 6 } : {}),
+    ...(rawSf.borderWidthPx != null ? { borderWidth: Number(rawSf.borderWidthPx) } : {}),
+    ...(rawSf.doubleRimInsetPx != null ? { doubleBorderInset: Number(rawSf.doubleRimInsetPx) } : {}),
+    ...(rawSf.noiseAmount != null ? { noiseOpacity: Number(rawSf.noiseAmount) } : {}),
+  };
+  if (surface.style === 'liquid-glass') surface.style = 'glass';
+  if (!SURFACE_STYLES.has(surface.style)) surface.style = colorScheme === 'light' ? 'paper' : 'glass';
+
+  const backdrop = { ...base.backdrop, ...(raw.backdrop || {}) };
+  const rawMo = (raw.motion && typeof raw.motion === 'object') ? raw.motion : {};
+  const mappedMode = rawMo.defaultMode === 'full' ? 'normal' : rawMo.defaultMode;
+  const motion = {
+    ...base.motion,
+    ...rawMo,
+    defaultMode: MOTION_MODES.has(mappedMode) ? mappedMode : 'normal',
+    ...(rawMo.sheen === true || rawMo.aurora === true ? { iridescentSweep: true } : {}),
+  };
+  const typography = { ...base.typography, ...(raw.typography || {}) };
+  const rawCp = (raw.companion && typeof raw.companion === 'object') ? raw.companion : {};
+  const companion = {
+    ...base.companion,
+    ...rawCp,
+    ...(rawCp.stageMode && !rawCp.defaultStageMode ? { defaultStageMode: rawCp.stageMode } : {}),
+  };
+  return {
+    ...raw,
+    schema: raw.schema || 'agentsoul.theme/v1',
+    id: String(raw.id || base.id),
+    builtin: Boolean(raw.builtin),
+    meta,
+    palette,
+    surface,
+    backdrop,
+    motion,
+    typography,
+    companion,
+  };
+}
+
+export function compileThemeCss(rawTheme, rawOverrides = {}) {
+  const theme = normalizeTheme(rawTheme);
+  const ov = sanitizeOverrides(rawOverrides);
+  const isLight = theme.meta.colorScheme === 'light';
+
+  const ps = theme.palette.surface;
+  const pt = theme.palette.text;
+  const pa = theme.palette.accent;
+  const pb = theme.palette.border;
+  const psem = theme.palette.semantic;
+  const pl = theme.palette.layers;
+  const po = theme.palette.onyx;
+  const sf = theme.surface;
+  const bd = theme.backdrop;
+  const mo = theme.motion;
+  const ty = theme.typography;
+  const cp = theme.companion;
+
+  const accentPrimary = ov.accentColor || pa.primary || pa.ice || (isLight ? '#1D4ED8' : '#76A9FA');
+  const accentSecondary = pa.secondary || pa.violet || (isLight ? '#6D28D9' : '#A78BFA');
+  const accentPrimaryRgb = parseColorToRgb(accentPrimary) || (isLight ? [29, 78, 216] : [118, 169, 250]);
+  const accentSecondaryRgb = parseColorToRgb(accentSecondary) || (isLight ? [109, 40, 217] : [167, 139, 250]);
+
+  const accentGradient = ov.accentColor
+    ? `linear-gradient(135deg, ${accentPrimary} 0%, ${accentSecondary} 100%)`
+    : (pa.gradient || `linear-gradient(135deg, ${accentPrimary} 0%, ${accentSecondary} 100%)`);
+
+  const voidColor = ps.void || ps.bgVoid || (isLight ? '#F3EFE6' : '#070A12');
+  const canvasColor = ps.canvas || ps.bgCanvas || (isLight ? '#FAF7F0' : '#0B101D');
+  const surfaceColor = ps.card || ps.surface || ps.bgSurface || (isLight ? 'rgba(255,253,248,0.88)' : 'rgba(15,22,38,0.72)');
+  const surfaceStrong = ps.cardStrong || ps.surfaceStrong || ps.bgSurfaceStrong || (isLight ? 'rgba(255,253,248,0.96)' : 'rgba(18,26,46,0.88)');
+  const elevatedColor = ps.elevated || ps.bgElevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.82)');
+  const inputColor = ps.input || ps.bgInput || (isLight ? 'rgba(255,255,255,0.96)' : 'rgba(10,15,28,0.78)');
+  const hoverColor = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.08 : 0.11) : (ps.hover || rgbaStr(accentPrimaryRgb, isLight ? 0.08 : 0.10));
+  const activeColor = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.15 : 0.18) : (ps.active || rgbaStr(accentPrimaryRgb, isLight ? 0.14 : 0.17));
+
+  const textPrimary = pt.primary || (isLight ? '#131C2E' : '#EEF3FF');
+  const textSecondary = pt.secondary || (isLight ? '#3B4960' : '#A6B4D0');
+  const textMuted = pt.muted || (isLight ? '#586880' : '#6C7C9D');
+
+  const borderSubtle = pb.subtle || (isLight ? 'rgba(22,32,51,0.12)' : 'rgba(148,179,255,0.12)');
+  const borderDefault = pb.default || (isLight ? 'rgba(22,32,51,0.18)' : 'rgba(148,179,255,0.18)');
+  const borderGlow = ov.accentColor ? rgbaStr(accentPrimaryRgb, isLight ? 0.40 : 0.38) : (pb.glow || rgbaStr(accentPrimaryRgb, 0.34));
+  const borderViolet = pb.violet || rgbaStr(accentSecondaryRgb, 0.34);
+
+  const okCol = psem.ok || (isLight ? '#0B876F' : '#3DD9B3');
+  const warnCol = psem.warn || (isLight ? '#B46906' : '#F5B841');
+  const badCol = psem.bad || psem.err || (isLight ? '#C81E1E' : '#F87171');
+  const infoCol = ov.accentColor || psem.info || accentPrimary;
+
+  const layerEcho = pl.echo || accentPrimary;
+  const layerVital = pl.vital || okCol;
+  const layerCap = pl.capability || accentSecondary;
+  const layerArch = pl.archive || (isLight ? '#475569' : '#C4D4FF');
+  const layerOps = pl.ops || okCol;
+  const layerEv = pl.events || accentSecondary;
+
+  const surfaceStyle = ov.surfaceStyle || sf.style || (isLight ? 'paper' : 'glass');
+  const motionMode = ov.motionMode || mo.defaultMode || 'normal';
+  const glassBlurPx = ov.glassBlurPx !== undefined ? ov.glassBlurPx : clamp(sf.glassBlurPx ?? 16, 0, 32);
+  const glassSaturatePct = clamp(sf.glassSaturatePct ?? 148, 80, 220);
+  const radiusSm = clamp(sf.radiusSm ?? 10, 0, 24);
+  const radiusMd = clamp(sf.radiusMd ?? 14, 0, 30);
+  const radiusLg = clamp(sf.radiusLg ?? 20, 0, 36);
+  const borderWidth = clamp(sf.borderWidth ?? 1, 1, 3);
+  const doubleBorderInset = clamp(sf.doubleBorderInset ?? 5, 2, 12);
+  const noiseOpacity = clamp(sf.noiseOpacity ?? 0.03, 0, 0.14);
+  const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.2);
+
+  const assetUrl = resolveThemeAssetUrl(theme);
+  const wpOpacity = ov.wallpaperOpacity !== undefined
+    ? ov.wallpaperOpacity
+    : clamp(bd.opacity ?? (isLight ? 0.045 : 0.76), 0, 1);
+  const stageOpacity = ov.wallpaperOpacity !== undefined
+    ? Math.round(clamp(ov.wallpaperOpacity * 0.56, 0, 0.85) * 100) / 100
+    : clamp(bd.stageOpacity ?? (isLight ? 0.16 : 0.28), 0, 1);
+
+  const ambientList = Array.isArray(bd.ambientGradients) && bd.ambientGradients.length
+    ? bd.ambientGradients
+    : (typeof bd.ambient === 'string' && bd.ambient.trim()
+      ? [bd.ambient.trim()]
+      : [
+          `radial-gradient(960px 520px at 14% -8%, ${rgbaStr(accentPrimaryRgb, isLight ? 0.07 : 0.13)}, transparent 62%)`,
+          `radial-gradient(840px 480px at 86% 6%, ${rgbaStr(accentSecondaryRgb, isLight ? 0.055 : 0.11)}, transparent 60%)`,
+        ]);
+  const bgAmbient = `${ambientList.join(', ')}, linear-gradient(180deg, ${voidColor} 0%, ${canvasColor} 100%)`;
+
+  const voidRgb = parseColorToRgb(voidColor) || (isLight ? [243, 239, 230] : [7, 10, 18]);
+  const canvasRgb = parseColorToRgb(canvasColor) || (isLight ? [250, 247, 240] : [11, 16, 29]);
+  const surfaceRgb = parseColorToRgb(surfaceColor) || (isLight ? [255, 253, 248] : [15, 22, 38]);
+  const scrimCss = bd.scrim || (
+    isLight
+      ? `linear-gradient(180deg, ${rgbaStr(voidRgb, 0.72)} 0%, ${rgbaStr(canvasRgb, 0.92)} 100%)`
+      : `radial-gradient(88% 72% at 50% 38%, ${rgbaStr(voidRgb, 0.44)} 0%, ${rgbaStr(voidRgb, 0.78)} 68%, ${rgbaStr(voidRgb, 0.94)} 100%)`
+  );
+
+  const spotlightPrimary = ov.accentColor
+    ? rgbaStr(accentPrimaryRgb, isLight ? 0.09 : 0.16)
+    : (sf.spotlightPrimary || rgbaStr(accentPrimaryRgb, isLight ? 0.085 : 0.15));
+  const spotlightSecondary = sf.spotlightSecondary || rgbaStr(accentSecondaryRgb, isLight ? 0.05 : 0.09);
+  const topEdgeGradient = sf.topEdgeGradient || (
+    isLight
+      ? 'linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.96) 50%, transparent 100%)'
+      : `linear-gradient(90deg, transparent 0%, ${rgbaStr(accentPrimaryRgb, 0.42)} 28%, ${rgbaStr(accentSecondaryRgb, 0.34)} 72%, transparent 100%)`
+  );
+
+  const shadowGlass = isLight
+    ? '0 10px 28px rgba(22, 32, 51, 0.085), inset 0 1px 0 rgba(255, 255, 255, 0.92)'
+    : `0 14px 44px rgba(3, 6, 16, 0.56), inset 0 1px 0 rgba(232, 242, 255, 0.14), inset 0 0 0 0.5px ${rgbaStr(accentPrimaryRgb, 0.10)}`;
+  const shadowElevated = isLight
+    ? '0 18px 44px rgba(22, 32, 51, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96)'
+    : `0 24px 66px rgba(2, 5, 14, 0.74), inset 0 1px 0 rgba(232, 242, 255, 0.18), inset 0 0 0 0.5px ${rgbaStr(accentPrimaryRgb, 0.16)}`;
+
+  const shadowGlowIce = isLight
+    ? `0 4px 18px ${rgbaStr(accentPrimaryRgb, 0.20)}`
+    : `0 0 26px ${rgbaStr(accentPrimaryRgb, 0.30)}`;
+  const shadowGlowViolet = isLight
+    ? `0 4px 18px ${rgbaStr(accentSecondaryRgb, 0.20)}`
+    : `0 0 26px ${rgbaStr(accentSecondaryRgb, 0.28)}`;
+
+  // Onyx variables
+  const onyxBg = po.background || voidColor;
+  const onyxCard = po.card || (isLight ? '#FFFFFF' : rgbToHex(mixRgb(canvasRgb, surfaceRgb, 0.7)));
+  const onyxBorder = po.border || (isLight ? '#E4E4E8' : rgbToHex(mixRgb(surfaceRgb, [255, 255, 255], 0.14)));
+  const onyxSecondary = po.secondary || (isLight ? '#ECECF0' : rgbToHex(mixRgb(surfaceRgb, [255, 255, 255], 0.10)));
+  const onyxFg = po.foreground || textPrimary;
+  const onyxFgStrong = po.foregroundStrong || (isLight ? '#09090B' : '#FFFFFF');
+  const onyxSecFg = po.secondaryForeground || textSecondary;
+  const onyxMutedFg = po.mutedForeground || textMuted;
+  const onyxPrimary = ov.accentColor || po.primary || accentPrimary;
+  const onyxCharts = Array.isArray(po.charts) && po.charts.length >= 5
+    ? po.charts
+    : [onyxPrimary, okCol, accentSecondary, warnCol, badCol];
+  const onyxOrbRgb = parseColorToRgb(onyxFg) || (isLight ? [24, 24, 27] : [244, 244, 246]);
+
+  // Companion RGBs
+  const auraRgb = ov.accentColor
+    ? accentPrimaryRgb
+    : (parseColorToRgb(cp.stageAuraRgb) || accentPrimaryRgb);
+  const secondaryAuraRgb = parseColorToRgb(cp.stageSecondaryRgb) || accentSecondaryRgb;
+  const goldAuraRgb = parseColorToRgb(cp.stageGoldRgb) || (parseColorToRgb(warnCol) || [245, 184, 65]);
+
+  const dim2Color = rgbToHex(mixRgb(parseColorToRgb(textSecondary) || [166, 180, 208], parseColorToRgb(textMuted) || [108, 124, 157], 0.45));
+
+  const rootVars = [
+    `color-scheme: ${isLight ? 'light' : 'dark'};`,
+    `--bg-void: ${voidColor};`,
+    `--bg-canvas: ${canvasColor};`,
+    `--bg-surface: ${surfaceColor};`,
+    `--bg-surface-strong: ${surfaceStrong};`,
+    `--bg-elevated: ${elevatedColor};`,
+    `--bg-input: ${inputColor};`,
+    `--bg-hover: ${hoverColor};`,
+    `--bg-active: ${activeColor};`,
+
+    `--border-subtle: ${borderSubtle};`,
+    `--border-default: ${borderDefault};`,
+    `--border-glow: ${borderGlow};`,
+    `--border-violet: ${borderViolet};`,
+
+    `--text-primary: ${textPrimary};`,
+    `--text-secondary: ${textSecondary};`,
+    `--text-muted: ${textMuted};`,
+
+    `--accent-ice: ${accentPrimary};`,
+    `--accent-violet: ${accentSecondary};`,
+    `--accent-rgb: ${accentPrimaryRgb.join(', ')};`,
+    `--accent-secondary-rgb: ${accentSecondaryRgb.join(', ')};`,
+    `--status-ok: ${okCol};`,
+    `--status-warn: ${warnCol};`,
+    `--status-bad: ${badCol};`,
+    `--status-info: ${infoCol};`,
+
+    `--layer-echo: ${layerEcho};`,
+    `--layer-vital: ${layerVital};`,
+    `--layer-capability: ${layerCap};`,
+    `--layer-archive: ${layerArch};`,
+    `--layer-ops: ${layerOps};`,
+    `--layer-events: ${layerEv};`,
+
+    `--status-ok-bg: ${rgbaStr(okCol, isLight ? 0.11 : 0.13)};`,
+    `--status-ok-border: ${rgbaStr(okCol, 0.36)};`,
+    `--status-warn-bg: ${rgbaStr(warnCol, isLight ? 0.12 : 0.14)};`,
+    `--status-warn-border: ${rgbaStr(warnCol, 0.38)};`,
+    `--status-bad-bg: ${rgbaStr(badCol, isLight ? 0.10 : 0.14)};`,
+    `--status-bad-border: ${rgbaStr(badCol, 0.38)};`,
+    `--status-info-bg: ${rgbaStr(infoCol, isLight ? 0.10 : 0.14)};`,
+    `--status-info-border: ${rgbaStr(infoCol, 0.35)};`,
+
+    `--accent-gradient: ${accentGradient};`,
+    `--accent-sheen: linear-gradient(115deg, transparent 22%, rgba(255, 255, 255, ${isLight ? 0.36 : 0.18}) 50%, transparent 78%);`,
+    `--card-spotlight: ${spotlightPrimary};`,
+    `--card-spotlight-2: ${spotlightSecondary};`,
+
+    `--radius-sm: ${radiusSm}px;`,
+    `--radius-md: ${radiusMd}px;`,
+    `--radius-lg: ${radiusLg}px;`,
+    `--surface-border-width: ${borderWidth}px;`,
+    `--double-rim-inset: ${doubleBorderInset}px;`,
+    `--glass-blur-px: ${glassBlurPx}px;`,
+    `--glass-saturate-pct: ${glassSaturatePct}%;`,
+    `--surface-noise-opacity: ${noiseOpacity};`,
+    `--glass-top-edge: ${topEdgeGradient};`,
+    `--shadow-glass: ${shadowGlass};`,
+    `--shadow-elevated: ${shadowElevated};`,
+    `--shadow-glow-ice: ${shadowGlowIce};`,
+    `--shadow-glow-violet: ${shadowGlowViolet};`,
+
+    `--ease-out: ${mo.ease || 'cubic-bezier(0.22, 1, 0.36, 1)'};`,
+    `--ease-spring: ${mo.spring || 'cubic-bezier(0.34, 1.36, 0.64, 1)'};`,
+    `--ambient-pulse-sec: ${clamp(mo.ambientPulseSec ?? 8, 2, 30)}s;`,
+
+    `--font-sans: ${ty.sans || FALLBACK_THEMES[0].typography.sans};`,
+    `--font-display: ${ty.display || ty.sans || FALLBACK_THEMES[0].typography.display};`,
+    `--font-mono: ${ty.mono || FALLBACK_THEMES[0].typography.mono};`,
+    `--font-scale: ${fontScale};`,
+
+    `--bg-art-global: ${cssUrlValue(assetUrl)};`,
+    `--bg-art-stage: ${cssUrlValue(assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg')};`,
+    `--bg-art-nebula: ${cssUrlValue(assetUrl || '/assets/bg-nebula-ink.jpg')};`,
+    `--bg-art-opacity: ${wpOpacity};`,
+    `--bg-art-stage-opacity: ${stageOpacity};`,
+    `--bg-ambient: ${bgAmbient};`,
+    `--bg-scrim: ${scrimCss};`,
+    `--starfield-opacity: ${bd.starfield === false ? 0 : 1};`,
+
+    `--companion-aura-rgb: ${auraRgb.join(', ')};`,
+    `--companion-secondary-rgb: ${secondaryAuraRgb.join(', ')};`,
+    `--companion-gold-rgb: ${goldAuraRgb.join(', ')};`,
+
+    // Legacy --as-* compatibility variables
+    `--as-bg: ${voidColor};`,
+    `--as-ink: ${textPrimary};`,
+    `--as-dim: ${textSecondary};`,
+    `--as-dim2: ${dim2Color};`,
+    `--as-weak: ${textMuted};`,
+    `--as-weak-d: ${dim2Color};`,
+    `--as-ok: ${okCol};`,
+    `--as-green: ${okCol};`,
+    `--as-warn: ${warnCol};`,
+    `--as-amber: ${warnCol};`,
+    `--as-err: ${badCol};`,
+    `--as-red: ${badCol};`,
+    `--as-pend: ${accentPrimary};`,
+    `--as-violet: ${accentSecondary};`,
+    `--as-code-bg: ${isLight ? rgbaStr(mixRgb(voidRgb, [215, 208, 196], 0.45), 0.88) : rgbaStr(voidRgb, 0.86)};`,
+    `--as-overlay: ${isLight ? 'rgba(22, 32, 51, 0.38)' : rgbaStr(voidRgb, 0.76)};`,
+    `--as-glass-1: ${rgbaStr(surfaceRgb, isLight ? 0.92 : 0.76)};`,
+    `--as-glass-2: ${rgbaStr(canvasRgb, isLight ? 0.88 : 0.68)};`,
+    `--as-glass-m1: ${rgbaStr(surfaceRgb, isLight ? 0.95 : 0.84)};`,
+    `--as-glass-m2: ${rgbaStr(canvasRgb, isLight ? 0.92 : 0.78)};`,
+    `--as-glass-d1: ${rgbaStr(surfaceRgb, isLight ? 0.98 : 0.92)};`,
+    `--as-glass-d2: ${rgbaStr(canvasRgb, isLight ? 0.96 : 0.88)};`,
+    `--as-edge: ${borderDefault};`,
+    `--as-edge-2: ${borderSubtle};`,
+    `--as-edge-3: ${isLight ? 'rgba(30, 41, 59, 0.06)' : rgbaStr(accentPrimaryRgb, 0.06)};`,
+    `--as-edge-hi: ${borderGlow};`,
+    `--as-edge-ok: ${rgbaStr(okCol, 0.36)};`,
+    `--as-edge-warn: ${rgbaStr(warnCol, 0.38)};`,
+    `--as-edge-err: ${rgbaStr(badCol, 0.38)};`,
+    `--as-tint: ${rgbaStr(accentPrimaryRgb, isLight ? 0.09 : 0.13)};`,
+    `--as-tint-ok: ${rgbaStr(okCol, isLight ? 0.11 : 0.13)};`,
+    `--as-tint-warn: ${rgbaStr(warnCol, isLight ? 0.12 : 0.14)};`,
+    `--as-tint-err: ${rgbaStr(badCol, isLight ? 0.10 : 0.14)};`,
+    `--as-r: ${radiusMd}px;`,
+    `--as-r-sm: ${radiusSm}px;`,
+    `--as-shadow: ${shadowGlass};`,
+    `--as-glow: ${shadowGlowIce};`,
+    `--as-text-shadow: ${isLight ? 'none' : '0 1px 3px rgba(3, 6, 16, 0.78)'};`,
+    `--as-nav: linear-gradient(180deg, ${rgbaStr(surfaceRgb, isLight ? 0.96 : 0.92)}, ${rgbaStr(canvasRgb, isLight ? 0.93 : 0.88)});`,
+    `--as-scrim-soft: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.65 : 0.42)}, ${rgbaStr(canvasRgb, isLight ? 0.92 : 0.80)});`,
+    `--as-scrim-mid: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.78 : 0.54)}, ${rgbaStr(canvasRgb, isLight ? 0.96 : 0.86)});`,
+    `--as-scrim-dense: linear-gradient(180deg, ${rgbaStr(voidRgb, isLight ? 0.88 : 0.68)}, ${rgbaStr(canvasRgb, isLight ? 0.99 : 0.92)});`,
+  ];
+
+  const onyxVars = [
+    `color-scheme: ${isLight ? 'light' : 'dark'};`,
+    `--background: ${onyxBg};`,
+    `--card: ${onyxCard};`,
+    `--border: ${onyxBorder};`,
+    `--secondary: ${onyxSecondary};`,
+    `--foreground: ${onyxFg};`,
+    `--foreground-strong: ${onyxFgStrong};`,
+    `--secondary-foreground: ${onyxSecFg};`,
+    `--muted-foreground: ${onyxMutedFg};`,
+    `--primary: ${onyxPrimary};`,
+    `--success: ${okCol};`,
+    `--warning: ${warnCol};`,
+    `--error: ${badCol};`,
+    `--ring: ${onyxPrimary};`,
+    `--chart-1: ${onyxCharts[0]};`,
+    `--chart-2: ${onyxCharts[1]};`,
+    `--chart-3: ${onyxCharts[2]};`,
+    `--chart-4: ${onyxCharts[3]};`,
+    `--chart-5: ${onyxCharts[4]};`,
+    `--pt-orb-rgb: ${onyxOrbRgb.join(', ')};`,
+    `--pt-success-text: ${isLight ? okCol : `color-mix(in srgb, ${okCol} 78%, ${onyxFg})`};`,
+    `--pt-error-text: ${isLight ? badCol : `color-mix(in srgb, ${badCol} 78%, ${onyxFg})`};`,
+    `--pt-head-bg: color-mix(in srgb, ${onyxSecondary} 24%, ${onyxCard});`,
+    `--pt-trail-line: color-mix(in srgb, ${onyxBorder} 100%, ${onyxFg} 8%);`,
+    `--pt-badge-bg: color-mix(in srgb, ${onyxBorder} 50%, transparent);`,
+    `--pt-pill-bg: color-mix(in srgb, ${onyxSecondary} 85%, transparent);`,
+    `--pt-recorded: color-mix(in srgb, ${onyxPrimary} 22%, ${onyxSecondary});`,
+  ];
+
+  const cssText = `:root {\n  ${rootVars.join('\n  ')}\n}\n:root .onyx, .onyx {\n  ${onyxVars.join('\n  ')}\n}`;
+  return {
+    cssText,
+    colorScheme: isLight ? 'light' : 'dark',
+    surfaceStyle,
+    motionMode,
+    iridescent: Boolean(mo.iridescentSweep),
+    overrides: ov,
+    theme,
+  };
+}
+
+// ── DOM Injection & Zero-FOUC Cache Hydration ───────────────────────────────
+
+function injectStyleCss(cssText) {
+  if (typeof document === 'undefined') return;
+  let el = document.getElementById(STYLE_EL_ID);
+  if (!el) {
+    el = document.createElement('style');
+    el.id = STYLE_EL_ID;
+    el.setAttribute('data-source', 'as-theme-engine');
+    const head = document.head || document.documentElement;
+    head.appendChild(el);
+  }
+  if (el.textContent !== cssText) {
+    el.textContent = cssText;
+  }
+}
+
+function setDocumentAttributes({ themeId, colorScheme, surfaceStyle, motionMode, iridescent }) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (themeId) root.setAttribute('data-theme', themeId);
+  if (colorScheme) root.setAttribute('data-color-scheme', colorScheme);
+  if (surfaceStyle) root.setAttribute('data-surface-style', surfaceStyle);
+  if (motionMode) root.setAttribute('data-motion', motionMode);
+  root.setAttribute('data-theme-iridescent', iridescent ? '1' : '0');
+}
+
+function readCache() {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(payload) {
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
+  } catch {}
+  try {
+    const legacy = payload.colorScheme === 'light' ? 'paper' : 'dark';
+    localStorage.setItem(LEGACY_THEME_KEY, legacy);
+  } catch {}
+}
+
+function pushRecentTheme(themeId) {
+  if (!themeId) return;
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    const list = Array.isArray(arr) ? arr.filter((x) => typeof x === 'string' && x !== themeId) : [];
+    list.unshift(themeId);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 6)));
+  } catch {}
+}
+
+export function getRecentThemeIds() {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+// Synchronous First-Paint Hydration (runs immediately on module load — Zero FOUC)
+const _bootCache = (function hydrateSyncOnLoad() {
+  if (typeof document === 'undefined') return null;
+  const cached = readCache();
+  if (cached && cached.cssText && cached.activeThemeId) {
+    injectStyleCss(cached.cssText);
+    setDocumentAttributes({
+      themeId: cached.activeThemeId,
+      colorScheme: cached.colorScheme || 'dark',
+      surfaceStyle: cached.surfaceStyle || (cached.colorScheme === 'light' ? 'paper' : 'glass'),
+      motionMode: cached.motionMode || 'normal',
+      iridescent: Boolean(cached.iridescent),
+    });
+    return cached;
+  }
+  try {
+    const legacy = localStorage.getItem(LEGACY_THEME_KEY);
+    if (legacy === 'paper' || legacy === 'light') {
+      const compiled = compileThemeCss(FALLBACK_THEMES[2], {});
+      injectStyleCss(compiled.cssText);
+      setDocumentAttributes({
+        themeId: compiled.theme.id,
+        colorScheme: 'light',
+        surfaceStyle: compiled.surfaceStyle,
+        motionMode: compiled.motionMode,
+        iridescent: false,
+      });
+      return {
+        activeThemeId: compiled.theme.id,
+        overrides: {},
+        colorScheme: 'light',
+        surfaceStyle: compiled.surfaceStyle,
+        motionMode: compiled.motionMode,
+        iridescent: false,
+        theme: compiled.theme,
+        cssText: compiled.cssText,
+      };
+    }
+  } catch {}
+  return null;
+})();
+
+// ── Engine Singleton State & Public API ─────────────────────────────────────
+
+function createThemeEngine() {
+  let themes = FALLBACK_THEMES.map((t) => normalizeTheme(t));
+  let savedState = {
+    activeThemeId: (_bootCache && _bootCache.activeThemeId) || 'obsidian-starlight',
+    overrides: sanitizeOverrides((_bootCache && _bootCache.overrides) || {}),
+  };
+  let currentState = {
+    activeThemeId: savedState.activeThemeId,
+    overrides: { ...savedState.overrides },
+  };
+  let previewing = false;
+  let initialized = false;
+  let initPromise = null;
+  let serverAvailable = false;
+  let listenersBound = false;
+
+  if (_bootCache && _bootCache.theme && !themes.some((t) => t.id === _bootCache.theme.id)) {
+    themes.push(normalizeTheme(_bootCache.theme));
+  }
+
+  function findTheme(idOrAlias) {
+    if (!idOrAlias) return themes[0] || FALLBACK_THEMES[0];
+    const key = String(idOrAlias).trim().toLowerCase();
+    const exact = themes.find((t) => t.id.toLowerCase() === key);
+    if (exact) return exact;
+    const byAlias = themes.find((t) =>
+      Array.isArray(t.meta && t.meta.aliases) &&
+      t.meta.aliases.some((a) => String(a).toLowerCase() === key)
+    );
+    if (byAlias) return byAlias;
+    if (key === 'paper' || key === 'light') {
+      return themes.find((t) => t.meta.colorScheme === 'light') || themes[0];
+    }
+    if (key === 'dark') {
+      return themes.find((t) => t.meta.colorScheme === 'dark') || themes[0];
+    }
+    return themes[0] || FALLBACK_THEMES[0];
+  }
+
+  function dispatchChange(compiled, isPrev) {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(
+      new CustomEvent('as-theme-change', {
+        detail: {
+          theme: compiled.theme,
+          themeId: compiled.theme.id,
+          colorScheme: compiled.colorScheme,
+          surfaceStyle: compiled.surfaceStyle,
+          motionMode: compiled.motionMode,
+          iridescent: compiled.iridescent,
+          overrides: { ...compiled.overrides },
+          previewing: Boolean(isPrev),
+          // Legacy compatibility field: 'paper' or 'dark'
+          legacyTheme: compiled.colorScheme === 'light' ? 'paper' : 'dark',
+        },
+      })
+    );
+  }
+
+  function renderToDom(themeId, overrides, { persistCache = false, isPrev = false } = {}) {
+    const theme = findTheme(themeId);
+    const compiled = compileThemeCss(theme, overrides);
+    injectStyleCss(compiled.cssText);
+    setDocumentAttributes({
+      themeId: compiled.theme.id,
+      colorScheme: compiled.colorScheme,
+      surfaceStyle: compiled.surfaceStyle,
+      motionMode: compiled.motionMode,
+      iridescent: compiled.iridescent,
+    });
+
+    currentState = {
+      activeThemeId: compiled.theme.id,
+      overrides: { ...compiled.overrides },
+    };
+
+    if (persistCache) {
+      savedState = {
+        activeThemeId: compiled.theme.id,
+        overrides: { ...compiled.overrides },
+      };
+      writeCache({
+        activeThemeId: compiled.theme.id,
+        overrides: compiled.overrides,
+        colorScheme: compiled.colorScheme,
+        surfaceStyle: compiled.surfaceStyle,
+        motionMode: compiled.motionMode,
+        iridescent: compiled.iridescent,
+        theme: compiled.theme,
+        cssText: compiled.cssText,
+        updatedAt: Date.now(),
+      });
+      pushRecentTheme(compiled.theme.id);
+    }
+
+    dispatchChange(compiled, isPrev);
+    return compiled;
+  }
+
+  function bindGlobalListeners() {
+    if (listenersBound || typeof window === 'undefined') return;
+    listenersBound = true;
+
+    window.addEventListener('storage', (ev) => {
+      if (!ev) return;
+      if (ev.key === CACHE_KEY && ev.newValue) {
+        try {
+          const next = JSON.parse(ev.newValue);
+          if (next && next.activeThemeId) {
+            if (next.theme && !themes.some((t) => t.id === next.theme.id)) {
+              themes.push(normalizeTheme(next.theme));
+            }
+            previewing = false;
+            savedState = {
+              activeThemeId: next.activeThemeId,
+              overrides: sanitizeOverrides(next.overrides || {}),
+            };
+            renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: false, isPrev: false });
+          }
+        } catch {}
+      } else if (ev.key === LEGACY_THEME_KEY && ev.newValue) {
+        const wantLight = ev.newValue === 'paper' || ev.newValue === 'light';
+        const curTheme = findTheme(currentState.activeThemeId);
+        if ((curTheme.meta.colorScheme === 'light') !== wantLight) {
+          const target = findTheme(wantLight ? 'paper' : 'dark');
+          previewing = false;
+          renderToDom(target.id, {}, { persistCache: false, isPrev: false });
+        }
+      }
+    });
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && previewing && !ev.isComposing) {
+        // Do not swallow Esc if a modal backdrop is currently open; let modal close first
+        const openModal = document.querySelector('.as-modal-backdrop.open');
+        if (openModal) return;
+        cancelPreview();
+      }
+    });
+  }
+
+  async function refreshFromServer() {
+    const res = await apiGet('/api/themes', { timeoutMs: 5000 });
+    if (!res || res.ok === false || !Array.isArray(res.themes) || !res.themes.length) {
+      serverAvailable = false;
+      return { ok: false, offline: true, themes };
+    }
+    serverAvailable = true;
+    themes = res.themes.map((t) => normalizeTheme(t));
+
+    const st = res.state && typeof res.state === 'object' ? res.state : {};
+    const serverId = st.activeThemeId || savedState.activeThemeId || themes[0].id;
+    const serverOv = sanitizeOverrides(st.overrides || {});
+
+    savedState = {
+      activeThemeId: findTheme(serverId).id,
+      overrides: serverOv,
+    };
+
+    if (!previewing) {
+      renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: true, isPrev: false });
+    }
+    return { ok: true, themes, state: savedState };
+  }
+
+  async function init() {
+    bindGlobalListeners();
+    if (initPromise) return initPromise;
+    initPromise = (async () => {
+      try {
+        await refreshFromServer();
+      } catch {
+        // Keep fallback themes seamlessly
+      }
+      if (!initialized) {
+        initialized = true;
+        // Ensure DOM always has compiled vars even on clean first load when server is offline
+        if (!document.getElementById(STYLE_EL_ID)) {
+          renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: true, isPrev: false });
+        }
+      }
+      return getActive();
+    })();
+    return initPromise;
+  }
+
+  function list() {
+    return themes.slice();
+  }
+
+  function getActive() {
+    const theme = findTheme(currentState.activeThemeId);
+    const compiled = compileThemeCss(theme, currentState.overrides);
+    return {
+      activeThemeId: compiled.theme.id,
+      theme: compiled.theme,
+      overrides: { ...compiled.overrides },
+      colorScheme: compiled.colorScheme,
+      surfaceStyle: compiled.surfaceStyle,
+      motionMode: compiled.motionMode,
+      iridescent: compiled.iridescent,
+      previewing,
+      serverAvailable,
+      savedState: {
+        activeThemeId: savedState.activeThemeId,
+        overrides: { ...savedState.overrides },
+      },
+    };
+  }
+
+  async function applyTheme(id, overrides = {}, opts = {}) {
+    const persist = opts.persist !== false;
+    previewing = false;
+    const target = findTheme(id);
+    const cleanOv = sanitizeOverrides(overrides);
+    const compiled = renderToDom(target.id, cleanOv, { persistCache: true, isPrev: false });
+
+    let remoteResult = { ok: true, localOnly: !persist };
+    if (persist) {
+      try {
+        const res = await apiPost('/api/themes/active', {
+          activeThemeId: compiled.theme.id,
+          overrides: cleanOv,
+        });
+        remoteResult = res || { ok: false, error: '无响应' };
+        if (res && res.ok !== false) {
+          serverAvailable = true;
+        }
+      } catch (err) {
+        remoteResult = { ok: false, error: String(err && err.message ? err.message : err) };
+      }
+    }
+    return {
+      ok: true,
+      persisted: Boolean(remoteResult && remoteResult.ok !== false),
+      remoteError: remoteResult && remoteResult.ok === false ? remoteResult.error : null,
+      active: getActive(),
+    };
+  }
+
+  function previewTheme(id, overrides = {}) {
+    if (!previewing) {
+      savedState = {
+        activeThemeId: currentState.activeThemeId,
+        overrides: { ...currentState.overrides },
+      };
+    }
+    previewing = true;
+    const target = findTheme(id);
+    const cleanOv = sanitizeOverrides(overrides);
+    renderToDom(target.id, cleanOv, { persistCache: false, isPrev: true });
+    return getActive();
+  }
+
+  function cancelPreview() {
+    if (!previewing) return getActive();
+    previewing = false;
+    renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: false, isPrev: false });
+    return getActive();
+  }
+
+  function isPreviewing() {
+    return previewing;
+  }
+
+  async function importBundle(bundle) {
+    if (!bundle || typeof bundle !== 'object') {
+      return { ok: false, error: '主题包必须是有效 JSON 对象' };
+    }
+    const payload = bundle.manifest && typeof bundle.manifest === 'object'
+      ? bundle
+      : { manifest: bundle };
+
+    const res = await apiPost('/api/themes/import', payload, { timeoutMs: 12000 });
+    if (res && res.ok !== false) {
+      serverAvailable = true;
+      await refreshFromServer();
+      return {
+        ok: true,
+        theme: res.theme ? normalizeTheme(res.theme) : findTheme(payload.manifest.id),
+        raw: res,
+      };
+    }
+
+    // Offline graceful fallback: register locally in memory so user can still preview
+    if (res && (res.status === 0 || res.status === 404)) {
+      const norm = normalizeTheme({ ...payload.manifest, builtin: false });
+      const idx = themes.findIndex((t) => t.id === norm.id);
+      if (idx >= 0) themes[idx] = norm;
+      else themes.push(norm);
+      return {
+        ok: false,
+        offlineLoaded: true,
+        theme: norm,
+        error: `主题服务暂不可达（${res.error || '离线'}），已仅在当前页面临时载入供预览`,
+      };
+    }
+
+    return { ok: false, error: (res && res.error) || '导入主题失败', raw: res };
+  }
+
+  async function exportTheme(id, inlineAssets = true) {
+    const target = findTheme(id || currentState.activeThemeId);
+    const filename = `${target.id}.agentsoul-theme.json`;
+    const url = `/api/themes/export/${encodeURIComponent(target.id)}?inlineAssets=${inlineAssets ? '1' : '0'}`;
+
+    try {
+      const headers = new Headers({ Accept: 'application/json' });
+      const tok = getToken();
+      if (tok) headers.set('X-Soul-Token', tok);
+      const res = await fetch(url, { method: 'GET', headers, cache: 'no-store' });
+      if (res && res.ok) {
+        const blob = await res.blob();
+        triggerDownload(blob, filename);
+        return { ok: true, filename, source: 'server' };
+      }
+    } catch {
+      // Fallback to client-side manifest bundle download below
+    }
+
+    const bundle = {
+      format: 'agentsoul.theme-bundle/v1',
+      exportedAt: new Date().toISOString(),
+      manifest: target,
+      assets: {},
+    };
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
+    triggerDownload(blob, filename);
+    return { ok: true, filename, source: 'client-fallback' };
+  }
+
+  function triggerDownload(blob, filename) {
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(href);
+      a.remove();
+    }, 300);
+  }
+
+  async function deleteTheme(id) {
+    const target = findTheme(id);
+    if (!target || target.builtin) {
+      return { ok: false, error: '内置主题不可删除' };
+    }
+    const res = await apiDelete(`/api/themes/${encodeURIComponent(target.id)}`);
+    if (!res || res.ok === false) {
+      return { ok: false, error: (res && res.error) || '删除失败' };
+    }
+    const wasActive = savedState.activeThemeId === target.id || currentState.activeThemeId === target.id;
+    await refreshFromServer();
+    if (wasActive && !themes.some((t) => t.id === savedState.activeThemeId)) {
+      await applyTheme(themes[0].id, {}, { persist: true });
+    }
+    return { ok: true, deletedId: target.id };
+  }
+
+  function toggleColorScheme() {
+    const cur = getActive();
+    const wantScheme = cur.colorScheme === 'light' ? 'dark' : 'light';
+    const recent = getRecentThemeIds();
+    for (const rid of recent) {
+      const found = themes.find((t) => t.id === rid && t.meta.colorScheme === wantScheme);
+      if (found) return applyTheme(found.id, {});
+    }
+    const fallback = themes.find((t) => t.meta.colorScheme === wantScheme) || themes[0];
+    return applyTheme(fallback.id, {});
+  }
+
+  function setMotionMode(mode) {
+    if (!MOTION_MODES.has(mode)) return Promise.resolve({ ok: false });
+    const cur = getActive();
+    const nextOv = { ...cur.overrides, motionMode: mode };
+    if (previewing) {
+      return Promise.resolve({ ok: true, active: previewTheme(cur.activeThemeId, nextOv) });
+    }
+    return applyTheme(cur.activeThemeId, nextOv, { persist: true });
+  }
+
+  const api = {
+    init,
+    refresh: refreshFromServer,
+    list,
+    getActive,
+    findTheme,
+    applyTheme,
+    previewTheme,
+    cancelPreview,
+    isPreviewing,
+    importBundle,
+    exportTheme,
+    deleteTheme,
+    toggleColorScheme,
+    setMotionMode,
+    getRecentThemeIds,
+    resolveAssetUrl: resolveThemeAssetUrl,
+    getWcag: getThemeWcag,
+    compileThemeCss,
+  };
+
+  if (typeof window !== 'undefined') {
+    window.asThemeEngine = api;
+  }
+
+  return api;
+}
+
+export const themeEngine = (typeof window !== 'undefined' && window.asThemeEngine) || createThemeEngine();
+export default themeEngine;

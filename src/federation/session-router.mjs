@@ -22,6 +22,7 @@ export function normalizeHostId(raw) {
   if (s === 'agy' || s === 'antigravity') return 'antigravity';
   if (s === 'dsh') return 'dsh';
   if (s === 'native' || s === 'local' || s === 'builtin' || s === 'agent-soul' || s === 'soul') return 'native';
+  if (s === 'aurabot' || s === 'qq' || s === 'qq-bot') return 'aurabot';
   if (s === 'claude' || s === 'claudecode') return 'claude-code';
   return s.replace(/[^a-z0-9._:-]+/g, '-').slice(0, 64);
 }
@@ -106,12 +107,14 @@ export function createSessionRouter({
   store = null,
   harnessRuntime = null,
   loop = null,
+  aurabotProvider = null,
   readonly = false,
   log = () => {},
   nowFn = Date.now,
   timeoutMs = DEFAULT_TIMEOUT_MS,
 } = {}) {
   let meshRef = federationMesh || null;
+  let aurabotProviderRef = typeof aurabotProvider === 'function' ? aurabotProvider : null;
   const routesFile = dataDir ? path.join(path.resolve(dataDir), 'federation', 'session-routes.json') : null;
   const execTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
     ? Math.floor(Number(timeoutMs))
@@ -140,11 +143,13 @@ export function createSessionRouter({
   };
 
   function seedDefaultHostConfigs() {
-    const baseHosts = ['antigravity', 'dsh', 'native'];
+    const baseHosts = ['antigravity', 'dsh', 'native', 'aurabot'];
     for (const h of baseHosts) {
       hostConfigs.set(h, {
         host: h,
-        workspace: h === 'native' && config && config.workspace ? String(config.workspace) : '',
+        workspace: h === 'native' && config && config.workspace
+          ? String(config.workspace)
+          : (h === 'antigravity' ? '信箱工作组' : ''),
         projectId: '',
         workspaceId: '',
         defaultSessionId: '',
@@ -523,7 +528,8 @@ export function createSessionRouter({
 
     const deliverArgs = {
       workspace: route.workspace || undefined,
-      projectId: route.projectId || route.workspace || undefined,
+      projectId: route.projectId || undefined,
+      conversationGroup: (metadata && metadata.conversationGroup) || (route.workspace && /信箱工作组/.test(route.workspace) ? '信箱工作组' : (!route.projectId && !route.workspace ? '信箱工作组' : undefined)),
       sessionId: route.sessionId || undefined,
       message: cleanMessage,
       text: cleanMessage,
@@ -1176,6 +1182,119 @@ export function createSessionRouter({
     return out;
   }
 
+  function resolveAurabotService() {
+    if (!aurabotProviderRef) return null;
+    try { return aurabotProviderRef() || null; } catch { return null; }
+  }
+
+  function resolveAurabotTarget(route, metadata) {
+    const m = metadata && typeof metadata === 'object' ? metadata : {};
+    const direct = String(m.target || m.chatId || m.replyTarget || route.sessionId || '').trim();
+    if (direct && /^(?:group|private):\d+$/.test(direct)) return direct;
+    if (m.groupId && /^\d+$/.test(String(m.groupId).trim())) return 'group:' + String(m.groupId).trim();
+    if (m.userId && /^\d+$/.test(String(m.userId).trim())) return 'private:' + String(m.userId).trim();
+    return '';
+  }
+
+  async function deliverAurabot({ route, cleanMessage, cleanTitle, fromPeer, kind, metadata, correlationId, redacted, skipInboxFallback }) {
+    const svc = resolveAurabotService();
+    const target = resolveAurabotTarget(route, metadata);
+    if (!svc || typeof svc.send !== 'function') {
+      stats.queuedOffline += 1;
+      const queued = skipInboxFallback
+        ? { queued: false, messageId: null }
+        : await queueOfflineToInbox({
+            fromPeer,
+            targetHost: 'aurabot',
+            kind,
+            title: cleanTitle,
+            message: cleanMessage,
+            workspace: route.workspace,
+            sessionId: target || route.sessionId,
+            correlationId,
+            metadata,
+          });
+      const out = {
+        ok: false,
+        delivered: false,
+        healed: false,
+        queuedToInbox: queued.queued,
+        inboxMessageId: queued.messageId,
+        code: 'AURABOT_UNAVAILABLE',
+        host: 'aurabot',
+        workspace: route.workspace || null,
+        originalSessionId: target || route.sessionId || null,
+        requestedSessionId: target || route.sessionId || null,
+        resolvedSessionId: null,
+        redacted,
+        error: '内置 Aurabot 服务未挂载或不可用，消息已入队联邦信箱',
+      };
+      recordDeliverySummary({ host: 'aurabot', ok: false, code: 'AURABOT_UNAVAILABLE', queuedToInbox: out.queuedToInbox });
+      return out;
+    }
+
+    try {
+      // 100% 复用 bridge.js ops.send（白名单 / 总开关 / dryRun / Core outbox 零旁路）
+      const sendArgs = target ? { target, text: cleanMessage } : { text: cleanMessage };
+      const res = await svc.send(sendArgs);
+      if (res && res.ok === true) {
+        const resolved = target || 'private:owner';
+        stats.succeeded += 1;
+        const out = {
+          ok: true,
+          delivered: true,
+          healed: false,
+          host: 'aurabot',
+          channel: 'aurabot-send',
+          workspace: route.workspace || null,
+          originalSessionId: target || route.sessionId || null,
+          requestedSessionId: target || route.sessionId || null,
+          resolvedSessionId: resolved,
+          redacted,
+          receipt: res,
+        };
+        recordDeliverySummary({ host: 'aurabot', ok: true, channel: 'aurabot-send', resolvedSessionId: resolved });
+        return out;
+      }
+      stats.failed += 1;
+      const out = {
+        ok: false,
+        delivered: false,
+        healed: false,
+        queuedToInbox: false,
+        code: 'AURABOT_SEND_REJECTED',
+        host: 'aurabot',
+        workspace: route.workspace || null,
+        originalSessionId: target || route.sessionId || null,
+        requestedSessionId: target || route.sessionId || null,
+        resolvedSessionId: null,
+        redacted,
+        error: String((res && (res.message || res.error)) || 'Aurabot 拒绝发送（白名单或开关限制）'),
+        receipt: res || null,
+      };
+      recordDeliverySummary({ host: 'aurabot', ok: false, code: 'AURABOT_SEND_REJECTED' });
+      return out;
+    } catch (e) {
+      stats.failed += 1;
+      const out = {
+        ok: false,
+        delivered: false,
+        healed: false,
+        queuedToInbox: false,
+        code: 'AURABOT_SEND_ERROR',
+        host: 'aurabot',
+        workspace: route.workspace || null,
+        originalSessionId: target || route.sessionId || null,
+        requestedSessionId: target || route.sessionId || null,
+        resolvedSessionId: null,
+        redacted,
+        error: redactHome(String((e && e.message) || e)).slice(0, 260),
+      };
+      recordDeliverySummary({ host: 'aurabot', ok: false, code: 'AURABOT_SEND_ERROR' });
+      return out;
+    }
+  }
+
   /**
    * 统一跨宿主真实会话投递入口（含找不到会话 ID 时的自动工作区自愈拉起）。
    */
@@ -1265,6 +1384,20 @@ export function createSessionRouter({
       });
     }
 
+    if (targetHost === 'aurabot') {
+      return deliverAurabot({
+        route,
+        cleanMessage: msgSan.value,
+        cleanTitle: titleSan.value,
+        fromPeer,
+        kind,
+        metadata: o.metadata,
+        correlationId: o.correlationId,
+        redacted,
+        skipInboxFallback: o.skipInboxFallback === true,
+      });
+    }
+
     // 其它平台宿主（claude-code / codex / zcode 等）：若在线且支持 federation/deliver 则直推，否则诚实入队信箱
     const online = findOnlineHost(targetHost);
     if (online && hasCap(online, 'federation')) {
@@ -1344,7 +1477,9 @@ export function createSessionRouter({
       const online = (k === 'antigravity' || k === 'dsh') ? findOnlineHost(k) : null;
       hw[k] = {
         ...v,
-        online: k === 'native' ? Boolean(store) : Boolean(online),
+        online: k === 'native'
+          ? Boolean(store)
+          : (k === 'aurabot' ? Boolean(resolveAurabotService()) : Boolean(online)),
         liveHostId: online ? online.id : null,
         liveSessionId: online && online.state ? (online.state.sessionId || null) : null,
       };
@@ -1366,6 +1501,9 @@ export function createSessionRouter({
     updateRouteMapping,
     setFederationMesh(m) {
       meshRef = m || null;
+    },
+    setAurabotProvider(fn) {
+      aurabotProviderRef = typeof fn === 'function' ? fn : null;
     },
     files: Object.freeze({ routesFile }),
   };

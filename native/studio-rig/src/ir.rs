@@ -86,6 +86,20 @@ pub const PARAM_SLEEVE_CUFF_L: &str = "ParamSleeveCuffL";
 pub const PARAM_SLEEVE_CUFF_R: &str = "ParamSleeveCuffR";
 pub const PARAM_SKIRT_SWAY: &str = "ParamSkirtSway";
 pub const PARAM_SKIRT_SWAY_Y: &str = "ParamSkirtSwayY";
+pub const PARAM_CAT_EAR_L: &str = "ParamCatEarL";
+pub const PARAM_CAT_EAR_R: &str = "ParamCatEarR";
+pub const PARAM_TAIL_SWAY_1: &str = "ParamTailSway1";
+pub const PARAM_TAIL_SWAY_2: &str = "ParamTailSway2";
+pub const PARAM_TAIL_SWAY_3: &str = "ParamTailSway3";
+pub const PARAM_SKIRT_RUFFLE_OUTER: &str = "ParamSkirtRuffleOuter";
+pub const PARAM_SKIRT_RUFFLE_MID: &str = "ParamSkirtRuffleMid";
+pub const PARAM_SKIRT_RUFFLE_INNER: &str = "ParamSkirtRuffleInner";
+
+/// 2.5D 胶囊碰撞体分层位掩码常量
+pub const COLLIDER_MASK_HEAD: u32 = 1 << 0;
+pub const COLLIDER_MASK_BODY: u32 = 1 << 1;
+pub const COLLIDER_MASK_SHOULDER: u32 = 1 << 2;
+pub const COLLIDER_MASK_ALL: u32 = 0xFFFF_FFFF;
 
 // ============================================================================
 // 基础类型与序列化工具
@@ -218,11 +232,23 @@ pub enum SemanticPart {
         slot_index: u8,
     },
     Skirt,
+    SkirtRuffleOuter,
+    SkirtRuffleMid,
+    SkirtRuffleInner,
+    TailRoot,
+    TailMid,
+    TailTip,
     Neck,
     NeckShadow,
     Ear,
     EarLeft,
     EarRight,
+    CatEarLeft,
+    CatEarRight,
+    CatEarBackLeft,
+    CatEarBackRight,
+    CatEarTuftLeft,
+    CatEarTuftRight,
     Face,
     Eyebrow,
     EyebrowLeft,
@@ -334,6 +360,16 @@ impl SemanticPart {
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Left) => Self::EarLeft,
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Right) => Self::EarRight,
             (Self::Ear | Self::EarLeft | Self::EarRight, BodySide::Center) => Self::Ear,
+            (Self::CatEarLeft | Self::CatEarRight, BodySide::Left) => Self::CatEarLeft,
+            (Self::CatEarLeft | Self::CatEarRight, BodySide::Right) => Self::CatEarRight,
+            (Self::CatEarBackLeft | Self::CatEarBackRight, BodySide::Left) => Self::CatEarBackLeft,
+            (Self::CatEarBackLeft | Self::CatEarBackRight, BodySide::Right) => {
+                Self::CatEarBackRight
+            }
+            (Self::CatEarTuftLeft | Self::CatEarTuftRight, BodySide::Left) => Self::CatEarTuftLeft,
+            (Self::CatEarTuftLeft | Self::CatEarTuftRight, BodySide::Right) => {
+                Self::CatEarTuftRight
+            }
             (Self::Eyebrow | Self::EyebrowLeft | Self::EyebrowRight, BodySide::Left) => {
                 Self::EyebrowLeft
             }
@@ -539,7 +575,36 @@ impl SemanticPart {
     }
 
     pub fn is_skirt(self) -> bool {
-        matches!(self, Self::Skirt)
+        matches!(
+            self,
+            Self::Skirt
+                | Self::SkirtRuffleOuter
+                | Self::SkirtRuffleMid
+                | Self::SkirtRuffleInner
+        )
+    }
+
+    pub fn is_skirt_ruffle(self) -> bool {
+        matches!(
+            self,
+            Self::SkirtRuffleOuter | Self::SkirtRuffleMid | Self::SkirtRuffleInner
+        )
+    }
+
+    pub fn is_cat_ear(self) -> bool {
+        matches!(
+            self,
+            Self::CatEarLeft
+                | Self::CatEarRight
+                | Self::CatEarBackLeft
+                | Self::CatEarBackRight
+                | Self::CatEarTuftLeft
+                | Self::CatEarTuftRight
+        )
+    }
+
+    pub fn is_tail(self) -> bool {
+        matches!(self, Self::TailRoot | Self::TailMid | Self::TailTip)
     }
 
     pub fn is_eye_white(self) -> bool {
@@ -785,6 +850,17 @@ impl ParameterDef {
 // 稀疏 N 轴多线性插值 KeyGrid<T> & BlendBinding<T> (含 BlendLimit)
 // ============================================================================
 
+/// KeyGrid 插值模式（`#[serde(default)]` 默认 `Linear`，100% 向后兼容旧 `.soulrig` v1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InterpolationMode {
+    /// 标准多线性插值
+    #[default]
+    Linear,
+    /// 抗弦长萎缩极坐标/椭圆弧线插值（绕 `arc_pivot` 保持半径平滑过渡，防止大角度转头或甩摆弦塌陷）
+    SphericalArc,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyGridEntry<T> {
     /// 每个轴上的格点下标，长度与 `KeyGrid::param_ids.len()` 相等
@@ -801,6 +877,12 @@ pub struct KeyGrid<T> {
     pub axes: Vec<Vec<f32>>,
     #[serde(default)]
     pub entries: Vec<KeyGridEntry<T>>,
+    /// 网格插值模式（默认 `Linear`，支持 `SphericalArc` 抗弦长萎缩弧线插值）
+    #[serde(default)]
+    pub interpolation: InterpolationMode,
+    /// `SphericalArc` 模式下的弧线旋转参考枢轴（画布像素坐标；省略时自动取点阵质心）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arc_pivot: Option<Point2>,
 }
 
 impl<T> Default for KeyGrid<T> {
@@ -809,6 +891,8 @@ impl<T> Default for KeyGrid<T> {
             param_ids: Vec::new(),
             axes: Vec::new(),
             entries: Vec::new(),
+            interpolation: InterpolationMode::Linear,
+            arc_pivot: None,
         }
     }
 }
@@ -827,7 +911,15 @@ impl<T: Clone> KeyGrid<T> {
             param_ids,
             axes,
             entries: Vec::new(),
+            interpolation: InterpolationMode::Linear,
+            arc_pivot: None,
         }
+    }
+
+    pub fn with_interpolation(mut self, mode: InterpolationMode, arc_pivot: Option<Point2>) -> Self {
+        self.interpolation = mode;
+        self.arc_pivot = arc_pivot;
+        self
     }
 
     pub fn insert(&mut self, coords: Vec<usize>, value: T) {
@@ -1174,6 +1266,24 @@ pub struct ArtMesh {
     /// 可选 2D 对偶复数蒙皮绑定（关节零撕裂，向后兼容旧版 `.soulrig`）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin_binding: Option<crate::skinning::SkinBinding>,
+    /// SoulRig v5：每顶点局部 Z 深度（画布像素单位，前凸为正、后凹为负，与 `positions` 等长；默认空）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vertex_z: Vec<f32>,
+    /// SoulRig v5：受 `ProxyHeadShell` 3D 弱透视投影驱动的混合权重 `0.0..=1.0`（默认 `0.0` 保持 v1 兼容）
+    #[serde(default)]
+    pub depth_weight: f32,
+    /// SoulRig v5：渲染视角深度偏移（用于法线/光照与深度排序微调，默认 `0.0`）
+    #[serde(default)]
+    pub view_depth_bias: f32,
+    /// SoulRig v5：`draw_order_grid` 切换的施密特触发迟滞半宽（度，如 `1.5` 表示 ±1.5° 防闪烁；默认 `0.0`）
+    #[serde(default)]
+    pub draw_order_hysteresis: f32,
+    /// SoulRig v5：可选切线/视图空间法线贴图纹理 ID（供 2.5D 光照与缘光渲染使用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture_id: Option<String>,
+    /// SoulRig v5：可选辅助材质/阴影/高光贴图纹理 ID
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_texture_id: Option<String>,
 }
 
 fn default_one() -> f32 {
@@ -1303,6 +1413,111 @@ pub struct PhysicsGroup {
     /// Y 轴弹跳阻尼系数（默认 `7.0`）
     #[serde(default = "default_y_bounce_damping")]
     pub y_bounce_damping: f32,
+    /// SoulRig v5：XPBD 弯曲柔顺度 `alpha_bend`（默认 `0.0` 关闭以向后兼容；`> 0` 时启用 XPBD 角度恢复约束，越小越挺括）
+    #[serde(default)]
+    pub bending_compliance: f32,
+    /// SoulRig v5：各节链条静止目标相对角（弧度；为空时默认全 `0.0` 沿重力/父节伸直）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rest_angles: Vec<f32>,
+    /// SoulRig v5：2.5D 胶囊体碰撞层掩码（默认 `0` 不碰撞以保持旧资产兼容）
+    #[serde(default)]
+    pub collision_mask: u32,
+}
+
+// ============================================================================
+// SoulRig v5：3D 头部代理壳 (`ProxyHeadShell`) & 2.5D 胶囊体碰撞 (`CapsuleCollider2D`)
+// ============================================================================
+
+/// 3D 椭球头部代理壳：在求值管线中对带 `vertex_z` 与 `depth_weight > 0` 的网格施加
+/// 真实弱透视投影（`f / (f - z)` 近大远小）并与 2D 美学形变叠加。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProxyHeadShell {
+    /// 是否启用 3D 代理壳弱透视驱动（默认 `true`）
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 椭球中心 `[cx, cy, cz]`（画布像素坐标，通常 `cz = 0.0`）
+    pub center: [f32; 3],
+    /// 椭球三轴半长 `[rx, ry, rz]`（画布像素）
+    pub radii: [f32; 3],
+    /// 弱透视虚拟焦距 `f`（像素，控制 `f / (f - z)` 近大远小透视倍率）
+    #[serde(default = "default_focal_length")]
+    pub focal_length: f32,
+    /// Yaw (`ParamAngleX`) 最大驱动角度（度，默认 `50.0`）
+    #[serde(default = "default_max_yaw_deg")]
+    pub max_yaw_deg: f32,
+    /// Pitch (`ParamAngleY`) 最大驱动角度（度，默认 `30.0`）
+    #[serde(default = "default_max_pitch_deg")]
+    pub max_pitch_deg: f32,
+    /// 将参数角度折算为代理 3D 旋转角的比例（配合 2D Warp 美学修正叠加，默认 `0.55`）
+    #[serde(default = "default_proxy_rotation_scale")]
+    pub rotation_scale: f32,
+    /// 透视放缩强度倍率（默认 `1.0`）
+    #[serde(default = "default_one")]
+    pub perspective_strength: f32,
+}
+
+fn default_focal_length() -> f32 {
+    520.0
+}
+
+fn default_max_yaw_deg() -> f32 {
+    50.0
+}
+
+fn default_max_pitch_deg() -> f32 {
+    30.0
+}
+
+fn default_proxy_rotation_scale() -> f32 {
+    0.55
+}
+
+impl Default for ProxyHeadShell {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            center: [0.0, 0.0, 0.0],
+            radii: [120.0, 140.0, 125.0],
+            focal_length: default_focal_length(),
+            max_yaw_deg: default_max_yaw_deg(),
+            max_pitch_deg: default_max_pitch_deg(),
+            rotation_scale: default_proxy_rotation_scale(),
+            perspective_strength: 1.0,
+        }
+    }
+}
+
+/// 胶囊碰撞体随动锚定模式（头/身体运动时同步驱动胶囊体平移）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColliderFollow {
+    #[default]
+    None,
+    Head,
+    Body,
+}
+
+/// 2.5D 胶囊体碰撞体：由画布线段 `p0 -> p1` 与半径 `radius` 定义，防止头发/尾巴/服饰穿模。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapsuleCollider2D {
+    pub id: String,
+    pub name: String,
+    pub p0: Point2,
+    pub p1: Point2,
+    pub radius: f32,
+    /// 碰撞层位掩码（与 `PhysicsGroup.collision_mask` 按位与非零时参与碰撞）
+    #[serde(default = "default_collision_mask_all")]
+    pub layer_mask: u32,
+    /// 2.5D 参考深度（正值偏前景、负值偏后景）
+    #[serde(default)]
+    pub z_depth: f32,
+    /// 随动锚定方式（头部 / 身体 / 静态）
+    #[serde(default)]
+    pub follow: ColliderFollow,
+}
+
+fn default_collision_mask_all() -> u32 {
+    COLLIDER_MASK_ALL
 }
 
 fn default_damping() -> f32 {
@@ -1431,9 +1646,18 @@ pub struct SoulRigDocument {
     /// 可选 2-Bone Analytical Soft-IK 链定义（向后兼容旧版 `.soulrig`）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ik_chains: Vec<crate::ik::IkChainDef>,
+    /// SoulRig v5：可选 3D 头部代理壳配置（弱透视 `f / (f - z)` 驱动，向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_head_shell: Option<ProxyHeadShell>,
+    /// SoulRig v5：2.5D 胶囊体碰撞体集合（头/双颊/双肩/躯干防穿模，向后兼容旧版 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colliders: Vec<CapsuleCollider2D>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
+
+/// `SoulRigDocument` 领域别名（与 SoulRig v5 架构文档 `RigModel` 术语保持一致）。
+pub type RigModel = SoulRigDocument;
 
 fn default_schema_version() -> String {
     SOULRIG_SCHEMA_VERSION.to_string()
@@ -1569,6 +1793,23 @@ impl SoulRigDocument {
                     )));
                 }
             }
+            if !mesh.vertex_z.is_empty() && mesh.vertex_z.len() != vlen {
+                return Err(crate::RigError::Container(format!(
+                    "mesh '{}' vertex_z len {} != vertex count {}",
+                    mesh.id,
+                    mesh.vertex_z.len(),
+                    vlen
+                )));
+            }
+            if !mesh.depth_weight.is_finite()
+                || !mesh.view_depth_bias.is_finite()
+                || !mesh.draw_order_hysteresis.is_finite()
+            {
+                return Err(crate::RigError::Container(format!(
+                    "mesh '{}' has non-finite v5 depth/hysteresis parameter",
+                    mesh.id
+                )));
+            }
             if let Some(sb) = &mesh.skin_binding {
                 if !sb.weights.is_empty() && sb.weights.len() != vlen {
                     return Err(crate::RigError::Container(format!(
@@ -1613,6 +1854,96 @@ pub fn lerp_point_vec(a: &[Point2], b: &[Point2], t: f32) -> Vec<Point2> {
         ]);
     }
     out
+}
+
+/// 计算点阵包围盒中心（用作 `SphericalArc` 未显式指定 `arc_pivot` 时的默认枢轴）。
+pub fn point_vec_center(pts: &[Point2]) -> Point2 {
+    if pts.is_empty() {
+        return [0.0, 0.0];
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]
+}
+
+/// 抗弦长萎缩极坐标/椭圆弧线点阵插值（`InterpolationMode::SphericalArc`）：
+/// 围绕 `pivot` 分别对半径做线性过渡、对极角做最短弧旋转，圆周运动下零弦塌陷、零 NaN。
+pub fn spherical_arc_lerp_point_vec(
+    a: &[Point2],
+    b: &[Point2],
+    t: f32,
+    pivot: Point2,
+) -> Vec<Point2> {
+    let n = a.len().min(b.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let vax = a[i][0] - pivot[0];
+        let vay = a[i][1] - pivot[1];
+        let vbx = b[i][0] - pivot[0];
+        let vby = b[i][1] - pivot[1];
+
+        let ra = vax.hypot(vay);
+        let rb = vbx.hypot(vby);
+        if ra < 1e-4 || rb < 1e-4 || !ra.is_finite() || !rb.is_finite() {
+            out.push([
+                a[i][0] + (b[i][0] - a[i][0]) * t,
+                a[i][1] + (b[i][1] - a[i][1]) * t,
+            ]);
+            continue;
+        }
+        let cross = vax * vby - vay * vbx;
+        let dot = vax * vbx + vay * vby;
+        let theta = cross.atan2(dot);
+        // 几乎共线或接近 180° 反向时退化为线性插值防奇异
+        if theta.abs() < 1e-4 || (std::f32::consts::PI - theta.abs()) < 1e-3 {
+            out.push([
+                a[i][0] + (b[i][0] - a[i][0]) * t,
+                a[i][1] + (b[i][1] - a[i][1]) * t,
+            ]);
+            continue;
+        }
+        let ang = theta * t;
+        let (sin_a, cos_a) = ang.sin_cos();
+        let uax = vax / ra;
+        let uay = vay / ra;
+        let rx = uax * cos_a - uay * sin_a;
+        let ry = uax * sin_a + uay * cos_a;
+        let r = ra + (rb - ra) * t;
+        out.push([pivot[0] + rx * r, pivot[1] + ry * r]);
+    }
+    out
+}
+
+impl KeyGrid<Vec<Point2>> {
+    /// 依据 `self.interpolation` 自动分派 `Linear` 或 `SphericalArc` 抗弦长萎缩弧线插值。
+    pub fn sample_points(
+        &self,
+        params: &HashMap<String, f32>,
+        default_params: &HashMap<String, f32>,
+        fallback: &Vec<Point2>,
+    ) -> Vec<Point2> {
+        match self.interpolation {
+            InterpolationMode::Linear => {
+                self.sample(params, default_params, fallback, |a, b, t| {
+                    lerp_point_vec(a, b, t)
+                })
+            }
+            InterpolationMode::SphericalArc => {
+                let pivot = self.arc_pivot.unwrap_or_else(|| point_vec_center(fallback));
+                self.sample(params, default_params, fallback, |a, b, t| {
+                    spherical_arc_lerp_point_vec(a, b, t, pivot)
+                })
+            }
+        }
+    }
 }
 
 /// 便捷工具：按权重累加点阵增量

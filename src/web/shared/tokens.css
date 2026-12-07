@@ -77,12 +77,28 @@
   --shadow-elevated: 0 24px 66px rgba(2, 5, 14, 0.76), inset 0 1px 0 rgba(232, 242, 255, 0.19), inset 0 0 0 0.5px rgba(147, 197, 253, 0.14);
   --shadow-glow-ice: 0 0 26px rgba(118, 169, 250, 0.30);
   --shadow-glow-violet: 0 0 26px rgba(167, 139, 250, 0.28);
+  --surface-border-width: 1px;
+  --double-rim-inset: 5px;
+  --glass-blur-px: 16px;
+  --glass-saturate-pct: 148%;
+  --surface-noise-opacity: 0.03;
+  --ambient-pulse-sec: 8s;
   --bg-art-nebula: url('/assets/bg-nebula-ink.jpg');
   --bg-art-workshop: url('/assets/bg-workshop-sanctum.jpg');
+  --bg-art-global: var(--bg-art-nebula);
+  --bg-art-stage: var(--bg-art-nebula);
+  --bg-art-opacity: 0.76;
+  --bg-art-stage-opacity: 0.28;
+  --starfield-opacity: 1;
+  --companion-aura-rgb: 118, 169, 250;
+  --companion-secondary-rgb: 167, 139, 250;
+  --companion-gold-rgb: 245, 184, 65;
 
   /* ── 字体栈 ────────────────────────────────────────────────────────────── */
   --font-sans: 'Segoe UI Variable Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-display: var(--font-sans);
   --font-mono: 'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace;
+  --font-scale: 1;
 
   /* ── 布局与 Z-Index 层次 ───────────────────────────────────────────────── */
   --topbar-h: 48px;
@@ -163,8 +179,9 @@
 }
 
 /* ============================================================================
-   浅色主题：[data-theme="paper"] / [data-theme="light"] — 宣纸留白清雅风（WCAG AA+ 高对比）
+   浅色主题：[data-color-scheme="light"] / [data-theme="paper"] / [data-theme="light"]
    ============================================================================ */
+[data-color-scheme="light"],
 [data-theme="paper"],
 [data-theme="light"] {
   color-scheme: light;

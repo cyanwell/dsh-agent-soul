@@ -1,0 +1,98 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "abyssal-biolume",
+  "codeNum": "04",
+  "name": "深海鲸歌 · Abyssal",
+  "shortLabel": "鲸歌",
+  "subtitle": "海渊生物荧光 · 声呐水位标尺 · 开源大肥鱼旗舰",
+  "description": "AgentSoul 默认开源深海旗舰皮肤：海渊深蓝五级表面阶梯，搭配生物荧光青、电光蓝与鎏金贝壳高亮。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "abyssal_biolume",
+    "abyssal-whale-song",
+    "deepseek-whale",
+    "deepseek_whale"
+  ],
+  "tags": [
+    "dark",
+    "default",
+    "ocean",
+    "bioluminescent"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#040D16",
+      "canvas": "#040D16",
+      "card": "#081726",
+      "elevated": "#0E2238",
+      "input": "#061220",
+      "code": "#05101C",
+      "glass": "rgba(8, 23, 38, 0.72)",
+      "glassStrong": "rgba(11, 28, 46, 0.86)"
+    },
+    "text": {
+      "primary": "#EFF7FF",
+      "secondary": "#A4C6E4",
+      "muted": "#769BBF",
+      "code": "#E0F2FF"
+    },
+    "accent": {
+      "primary": "#2CE6D8",
+      "secondary": "#54ACFF",
+      "highlight": "#5CEBDF",
+      "warm": "#EBC278",
+      "gradient": "linear-gradient(135deg, #2CE6D8 0%, #54ACFF 100%)",
+      "glow": "rgba(44, 230, 216, 0.42)"
+    },
+    "semantic": {
+      "ok": "#36E5BA",
+      "warn": "#F2C15E",
+      "err": "#FF8288",
+      "info": "#5AB0FF"
+    },
+    "border": {
+      "subtle": "rgba(27, 58, 90, 0.52)",
+      "default": "#1B3A5A",
+      "glow": "rgba(44, 230, 216, 0.54)",
+      "specular": "#DAF5FF"
+    },
+    "decor": {
+      "seal": "#EBC278",
+      "bookmarkPrimary": "#2CE6D8",
+      "bookmarkSecondary": "#3A9CFF",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "glass",
+    "radiusPx": 16,
+    "glassBlurPx": 18,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.03,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": null,
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.44,
+    "scrim": "linear-gradient(180deg, rgba(4, 13, 22, 0.42), rgba(4, 13, 22, 0.66) 45%, rgba(4, 13, 22, 0.88))",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(44, 230, 216, 0.16), transparent 48%), radial-gradient(circle at 82% 76%, rgba(84, 172, 255, 0.14), transparent 52%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "default",
+    "stageMode": "live2d"
+  },
+  "preview": null
+}

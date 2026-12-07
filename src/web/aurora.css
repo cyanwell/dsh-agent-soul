@@ -24,7 +24,9 @@ html {
   color-scheme: dark;
 }
 
-[data-theme="paper"] {
+[data-color-scheme="light"],
+[data-theme="paper"],
+[data-theme="light"] {
   color-scheme: light;
 }
 
@@ -77,11 +79,12 @@ body {
 }
 
 .as-base {
-  background:
+  background: var(--bg-ambient,
     radial-gradient(960px 540px at 14% -8%, rgba(118, 169, 250, 0.16), transparent 62%),
     radial-gradient(860px 500px at 88% 6%, rgba(167, 139, 250, 0.13), transparent 60%),
     radial-gradient(720px 420px at 50% 105%, rgba(61, 217, 179, 0.08), transparent 66%),
-    linear-gradient(180deg, var(--bg-void, #070A12) 0%, var(--bg-canvas, #0B101D) 100%);
+    linear-gradient(180deg, var(--bg-void, #070A12) 0%, var(--bg-canvas, #0B101D) 100%)
+  );
   transition: background 0.9s var(--as-ease);
 }
 
@@ -99,18 +102,23 @@ body {
     linear-gradient(180deg, var(--bg-void, #070A12) 0%, var(--bg-canvas, #0B101D) 100%);
 }
 
-[data-theme="paper"] .as-base {
-  background:
+[data-color-scheme="light"] .as-base,
+[data-theme="paper"] .as-base,
+[data-theme="light"] .as-base {
+  background: var(--bg-ambient,
     radial-gradient(920px 520px at 14% -6%, rgba(37, 99, 235, 0.06), transparent 62%),
     radial-gradient(840px 480px at 86% 6%, rgba(124, 58, 237, 0.05), transparent 62%),
-    linear-gradient(180deg, var(--bg-void, #F3EFE6) 0%, var(--bg-canvas, #FAF7F0) 100%);
+    linear-gradient(180deg, var(--bg-void, #F3EFE6) 0%, var(--bg-canvas, #FAF7F0) 100%)
+  );
 }
 
 .as-vig {
   background: radial-gradient(118% 92% at 50% 42%, transparent 44%, rgba(3, 6, 16, 0.34) 84%, rgba(3, 6, 16, 0.56) 100%);
 }
 
-[data-theme="paper"] .as-vig {
+[data-color-scheme="light"] .as-vig,
+[data-theme="paper"] .as-vig,
+[data-theme="light"] .as-vig {
   background: none;
 }
 

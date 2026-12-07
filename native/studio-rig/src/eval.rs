@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use crate::ik::IkChainDef;
 use crate::ir::*;
@@ -49,6 +50,48 @@ pub struct EvaluatedMesh {
     pub mask_meshes: Vec<String>,
     pub invert_mask: bool,
     pub visible: bool,
+    /// SoulRig v5：所属 RenderGroup ID 透传（供离屏 Isolated FBO 渲染组使用）
+    pub render_group_id: Option<String>,
+    /// SoulRig v5：所属 RenderGroup 模式（`PassThrough` / `Isolated`）
+    pub render_group_mode: RenderGroupMode,
+    /// SoulRig v5：所属 RenderGroup 不透明度
+    pub render_group_opacity: f32,
+    /// SoulRig v5：有效深度偏置（`view_depth_bias` + 3D 代理壳平均相对 Z 深度贡献）
+    pub depth_bias: f32,
+    /// SoulRig v5：当前帧头部三轴角度 `[ParamAngleX, ParamAngleY, ParamAngleZ]`（供 2.5D 光照/法线着色器使用）
+    pub head_angles: [f32; 3],
+    /// SoulRig v5：可选法线贴图纹理 ID 透传
+    pub normal_texture_id: Option<String>,
+    /// SoulRig v5：可选辅助贴图纹理 ID 透传
+    pub aux_texture_id: Option<String>,
+}
+
+/// 单个 ArtMesh 的 `draw_order_grid` 施密特触发迟滞缓存状态。
+#[derive(Debug, Clone)]
+pub struct DrawOrderHysteresisState {
+    pub latched_params: Vec<f32>,
+    pub latched_order: f32,
+}
+
+#[derive(Default)]
+struct HysteresisCache(Mutex<HashMap<String, DrawOrderHysteresisState>>);
+
+impl std::fmt::Debug for HysteresisCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.0.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("HysteresisCache").field("entries", &len).finish()
+    }
+}
+
+impl Clone for HysteresisCache {
+    fn clone(&self) -> Self {
+        let map = self
+            .0
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        Self(Mutex::new(map))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -186,12 +229,22 @@ impl LocalDeformerEval {
 pub struct RigRuntime {
     /// 当前参数值表
     pub params: HashMap<String, f32>,
+    /// `draw_order_grid` 施密特触发迟滞防闪烁缓存（内部互斥锁保证 `Send + Sync` 与 `&self` 兼容）
+    hysteresis_cache: HysteresisCache,
 }
 
 impl RigRuntime {
     pub fn from_document(doc: &SoulRigDocument) -> Self {
         Self {
             params: doc.default_param_map(),
+            hysteresis_cache: HysteresisCache::default(),
+        }
+    }
+
+    /// 清空 `draw_order_grid` 迟滞缓存（如切换模型或重置姿态时调用）。
+    pub fn reset_hysteresis_cache(&self) {
+        if let Ok(mut g) = self.hysteresis_cache.0.lock() {
+            g.clear();
         }
     }
 
@@ -228,17 +281,36 @@ impl RigRuntime {
         }
     }
 
-    /// 零递归拓扑求值：使用传入 `params` 表对整份模型计算最终渲染帧数据。
+    /// 零递归拓扑求值：使用传入 `params` 表对整份模型计算最终渲染帧数据（无状态静态入口）。
     ///
-    /// SoulRig v4 求值管线：
+    /// SoulRig v5 求值管线：
     /// 1. 2-Bone Analytical Soft-IK 融合（`ParamArmLIKWeight / ParamArmRIKWeight > 0` 时与 FK 平滑混合）；
-    /// 2. Deformer 本级 `KeyGrid` + `BlendBinding`（含偶函数二次项 `quad_delta`）；
-    /// 3. ArtMesh 本级形变 + 可选 2D Dual-Complex 调和蒙皮（`SkinBinding`）+ 零递归祖先链传递；
-    /// 4. `RenderGroup`、`opacity_grid`、`draw_order_grid` 合成与稳定排序。
+    /// 2. Deformer 本级 `KeyGrid`（支持 `Linear` / `SphericalArc` 抗弦长萎缩弧线插值）+ `BlendBinding`；
+    /// 3. ArtMesh 本级形变 + 2D Dual-Complex 蒙皮 + 零递归祖先链传递 + 3D `ProxyHeadShell` 弱透视投影叠加；
+    /// 4. `RenderGroup`、`opacity_grid`、`draw_order_grid`（支持 ±1.5° 施密特迟滞防闪烁）合成与稳定排序。
     pub fn evaluate_with_params(
         doc: &SoulRigDocument,
         params: &HashMap<String, f32>,
         physics_chains: Vec<PhysicsChainDebug>,
+    ) -> EvaluatedFrame {
+        Self::evaluate_internal(doc, params, physics_chains, None)
+    }
+
+    /// 带外部 `draw_order_grid` 施密特触发迟滞缓存的求值入口。
+    pub fn evaluate_with_params_cached(
+        doc: &SoulRigDocument,
+        params: &HashMap<String, f32>,
+        physics_chains: Vec<PhysicsChainDebug>,
+        hysteresis_cache: &mut HashMap<String, DrawOrderHysteresisState>,
+    ) -> EvaluatedFrame {
+        Self::evaluate_internal(doc, params, physics_chains, Some(hysteresis_cache))
+    }
+
+    fn evaluate_internal(
+        doc: &SoulRigDocument,
+        params: &HashMap<String, f32>,
+        physics_chains: Vec<PhysicsChainDebug>,
+        mut hysteresis_cache: Option<&mut HashMap<String, DrawOrderHysteresisState>>,
     ) -> EvaluatedFrame {
         let default_params = doc.default_param_map();
 
@@ -246,6 +318,20 @@ impl RigRuntime {
         let eff_params: Cow<'_, HashMap<String, f32>> =
             resolve_soft_ik_params(doc, params, &default_params);
         let params = eff_params.as_ref();
+
+        let param_or_default = |pid: &str| -> f32 {
+            params
+                .get(pid)
+                .copied()
+                .filter(|v| v.is_finite())
+                .or_else(|| default_params.get(pid).copied())
+                .unwrap_or(0.0)
+        };
+        let head_angles = [
+            param_or_default(PARAM_ANGLE_X),
+            param_or_default(PARAM_ANGLE_Y),
+            param_or_default(PARAM_ANGLE_Z),
+        ];
 
         // 1. 建立 Deformer 索引与父指针表
         let def_count = doc.deformers.len();
@@ -282,9 +368,7 @@ impl RigRuntime {
                     let mut target = if key_grid.is_empty() {
                         rest_points.clone()
                     } else {
-                        key_grid.sample(params, &default_params, rest_points, |a, b, t| {
-                            lerp_point_vec(a, b, t)
-                        })
+                        key_grid.sample_points(params, &default_params, rest_points)
                     };
                     for bb in blend_bindings {
                         let w = bb.evaluate_weight(params, &default_params);
@@ -426,16 +510,17 @@ impl RigRuntime {
             .map(|rg| (rg.id.as_str(), rg))
             .collect();
 
-        // 4. 求值所有 ArtMesh（先自身 KeyGrid + BlendBinding，再沿父 Deformer 链向上求值）
+        // 4. 求值所有 ArtMesh（先自身 KeyGrid + BlendBinding，再沿父 Deformer 链向上求值 + 3D ProxyHeadShell 弱透视叠加）
+        let active_shell = doc.proxy_head_shell.as_ref().filter(|s| s.enabled);
+        let head_rot_idx = def_idx_map.get("def_head_rotation").copied();
+
         let mut out_meshes: Vec<EvaluatedMesh> = Vec::with_capacity(doc.meshes.len());
         for mesh in &doc.meshes {
             let mut verts = if mesh.key_grid.is_empty() {
                 mesh.positions.clone()
             } else {
                 mesh.key_grid
-                    .sample(params, &default_params, &mesh.positions, |a, b, t| {
-                        lerp_point_vec(a, b, t)
-                    })
+                    .sample_points(params, &default_params, &mesh.positions)
             };
             for bb in &mesh.blend_bindings {
                 let w = bb.evaluate_weight(params, &default_params);
@@ -484,7 +569,47 @@ impl RigRuntime {
                 }
             }
 
-            // 透明度与绘制顺序求值
+            // SoulRig v5：3D 代理壳弱透视投影驱动（`f / (f - z)` 近大远小）与 2D 美学形变叠加
+            let mut dynamic_z_bias = 0.0f32;
+            if let Some(shell) = active_shell {
+                if mesh.depth_weight > 1e-5
+                    && mesh.vertex_z.len() == verts.len()
+                    && !verts.is_empty()
+                {
+                    // 判断该网格是否挂在 def_head_rotation 子树下，若是则把 3D 代理壳增量随歪头/身体链做切向刚体传递
+                    let rigid_chain_start = if let Some(hri) = head_rot_idx {
+                        let mut cur = start_def;
+                        let mut found = false;
+                        let mut hops = 0usize;
+                        while let Some(di) = cur {
+                            if hops > def_count {
+                                break;
+                            }
+                            if di == hri {
+                                found = true;
+                                break;
+                            }
+                            cur = parent_indices[di];
+                            hops += 1;
+                        }
+                        if found { Some(hri) } else { None }
+                    } else {
+                        None
+                    };
+                    dynamic_z_bias = apply_proxy_head_shell_overlay(
+                        &mut verts,
+                        &mesh.positions,
+                        &mesh.vertex_z,
+                        mesh.depth_weight,
+                        shell,
+                        head_angles[0],
+                        head_angles[1],
+                        |pt| apply_chain(pt, rigid_chain_start),
+                    );
+                }
+            }
+
+            // 透明度与绘制顺序求值（支持 ±draw_order_hysteresis 施密特触发迟滞防闪烁）
             let mut opacity = mesh.opacity;
             if let Some(op_grid) = &mesh.opacity_grid {
                 let factor = op_grid.sample(params, &default_params, &1.0, |a, b, t| {
@@ -494,19 +619,67 @@ impl RigRuntime {
             }
             let mut draw_order = mesh.draw_order as f32;
             if let Some(do_grid) = &mesh.draw_order_grid {
-                draw_order = do_grid.sample(params, &default_params, &draw_order, |a, b, t| {
+                let candidate = do_grid.sample(params, &default_params, &draw_order, |a, b, t| {
                     a + (b - a) * t
                 });
+                if mesh.draw_order_hysteresis > 1e-4 && !do_grid.param_ids.is_empty() {
+                    if let Some(cache) = hysteresis_cache.as_deref_mut() {
+                        let cur_vals: Vec<f32> = do_grid
+                            .param_ids
+                            .iter()
+                            .map(|pid| param_or_default(pid))
+                            .collect();
+                        if let Some(st) = cache.get_mut(&mesh.id) {
+                            let same_dim = st.latched_params.len() == cur_vals.len();
+                            let max_diff = if same_dim {
+                                cur_vals
+                                    .iter()
+                                    .zip(st.latched_params.iter())
+                                    .map(|(a, b)| (a - b).abs())
+                                    .fold(0.0f32, f32::max)
+                            } else {
+                                f32::INFINITY
+                            };
+                            if max_diff >= mesh.draw_order_hysteresis {
+                                st.latched_params = cur_vals;
+                                st.latched_order = candidate;
+                                draw_order = candidate;
+                            } else {
+                                draw_order = st.latched_order;
+                            }
+                        } else {
+                            cache.insert(
+                                mesh.id.clone(),
+                                DrawOrderHysteresisState {
+                                    latched_params: cur_vals,
+                                    latched_order: candidate,
+                                },
+                            );
+                            draw_order = candidate;
+                        }
+                    } else {
+                        draw_order = candidate;
+                    }
+                } else {
+                    draw_order = candidate;
+                }
             }
 
             let mut mul = mesh.multiply_color;
             let mut scr = mesh.screen_color;
             let mut masks = mesh.mask_meshes.clone();
             let mut inv_mask = mesh.invert_mask;
+            let mut rg_mode = RenderGroupMode::PassThrough;
+            let mut rg_opacity = 1.0f32;
 
             if let Some(rg_id) = &mesh.render_group_id {
                 if let Some(rg) = rg_map.get(rg_id.as_str()) {
-                    opacity *= rg.opacity;
+                    rg_mode = rg.mode;
+                    rg_opacity = rg.opacity.clamp(0.0, 1.0);
+                    // PassThrough 模式按传统方式把组透明度乘入子网格；Isolated 模式交由离屏 FBO 统一合成避免双乘
+                    if rg.mode == RenderGroupMode::PassThrough {
+                        opacity *= rg.opacity;
+                    }
                     for c in 0..4 {
                         mul[c] *= rg.multiply_color[c];
                         scr[c] = (scr[c] + rg.screen_color[c] - scr[c] * rg.screen_color[c])
@@ -534,6 +707,13 @@ impl RigRuntime {
                 mask_meshes: masks,
                 invert_mask: inv_mask,
                 visible: mesh.visible,
+                render_group_id: mesh.render_group_id.clone(),
+                render_group_mode: rg_mode,
+                render_group_opacity: rg_opacity,
+                depth_bias: mesh.view_depth_bias + dynamic_z_bias,
+                head_angles,
+                normal_texture_id: mesh.normal_texture_id.clone(),
+                aux_texture_id: mesh.aux_texture_id.clone(),
             });
         }
 
@@ -558,8 +738,99 @@ impl RigRuntime {
         doc: &SoulRigDocument,
         physics_chains: Vec<PhysicsChainDebug>,
     ) -> EvaluatedFrame {
-        Self::evaluate_with_params(doc, &self.params, physics_chains)
+        if let Ok(mut guard) = self.hysteresis_cache.0.lock() {
+            Self::evaluate_internal(doc, &self.params, physics_chains, Some(&mut guard))
+        } else {
+            Self::evaluate_internal(doc, &self.params, physics_chains, None)
+        }
     }
+}
+
+/// SoulRig v5 3D 代理壳弱透视投影驱动（`f / (f - z)` 近大远小）：
+/// 以休息位 `(rest_x, rest_y, vertex_z)` 在椭球坐标系中执行 3D Pitch+Yaw 旋转并施加弱透视缩放，
+/// 将增量通过头部刚体父链切向映射后叠加到 2D 美学形变结果上，保证静息态严格零漂移、歪头缩放同步。
+#[allow(clippy::too_many_arguments)]
+fn apply_proxy_head_shell_overlay<F>(
+    verts: &mut [Point2],
+    rest_positions: &[Point2],
+    vertex_z: &[f32],
+    depth_weight: f32,
+    shell: &ProxyHeadShell,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    rigid_map: F,
+) -> f32
+where
+    F: Fn(Point2) -> Point2,
+{
+    let w = depth_weight.clamp(0.0, 1.5);
+    if w <= 1e-5 || verts.len() != rest_positions.len() || verts.len() != vertex_z.len() {
+        return 0.0;
+    }
+    let max_yaw = shell.max_yaw_deg.abs().max(1.0);
+    let max_pitch = shell.max_pitch_deg.abs().max(1.0);
+    let clamped_yaw = yaw_deg.clamp(-max_yaw, max_yaw);
+    let clamped_pitch = pitch_deg.clamp(-max_pitch, max_pitch);
+
+    let rot_scale = shell.rotation_scale.clamp(0.05, 1.5);
+    let yaw = (clamped_yaw * rot_scale).to_radians();
+    let pitch = (clamped_pitch * rot_scale).to_radians();
+
+    if yaw.abs() <= 1e-6 && pitch.abs() <= 1e-6 {
+        return 0.0;
+    }
+
+    let (sin_y, cos_y) = yaw.sin_cos();
+    let (sin_p, cos_p) = pitch.sin_cos();
+
+    let cx = shell.center[0];
+    let cy = shell.center[1];
+    let cz = shell.center[2];
+    let rz = shell.radii[2].abs().max(20.0);
+    let focal = shell.focal_length.max(rz * 1.8).max(120.0);
+    let persp_k = shell.perspective_strength.clamp(0.0, 2.5);
+
+    let mut z_delta_sum = 0.0f32;
+    let count = verts.len() as f32;
+
+    for i in 0..verts.len() {
+        let rp = rest_positions[i];
+        let x0 = rp[0] - cx;
+        let y0 = rp[1] - cy;
+        let z0 = vertex_z[i] - cz;
+
+        // 静息态透视系数 s0，保证 0° 时 scale_ratio 严格为 1.0
+        let denom0 = (focal - z0).max(focal * 0.25);
+        let s0 = focal / denom0;
+
+        // 先绕 X 轴俯仰（Pitch，正抬头使前景上移 -Y），再绕 Y 轴偏航（Yaw，正右转使前景右移 +X）
+        let y1 = y0 * cos_p - z0 * sin_p;
+        let z1 = y0 * sin_p + z0 * cos_p;
+        let x2 = x0 * cos_y + z1 * sin_y;
+        let z2 = -x0 * sin_y + z1 * cos_y;
+        let y2 = y1;
+
+        let denom2 = (focal - z2).max(focal * 0.25);
+        let s2 = focal / denom2;
+        let scale_ratio = (1.0 + (s2 / s0 - 1.0) * persp_k).clamp(0.55, 1.65);
+
+        let dx_3d = (x2 * scale_ratio - x0) * w;
+        let dy_3d = (y2 * scale_ratio - y0) * w;
+
+        // 通过头部刚体父链映射增量，使 3D 弱透视位移随歪头 Z 与身体缩放自然同步
+        let base_mapped = rigid_map(rp);
+        let shifted_mapped = rigid_map([rp[0] + dx_3d, rp[1] + dy_3d]);
+        let world_dx = shifted_mapped[0] - base_mapped[0];
+        let world_dy = shifted_mapped[1] - base_mapped[1];
+
+        if world_dx.is_finite() && world_dy.is_finite() {
+            verts[i][0] += world_dx;
+            verts[i][1] += world_dy;
+        }
+        z_delta_sum += (z2 - z0) / rz;
+    }
+
+    (z_delta_sum / count.max(1.0)) * w
 }
 
 /// 当 `ParamArmLIKWeight / ParamArmRIKWeight > 0`（或文档声明的自定义 IK 链激活）时，

@@ -986,20 +986,35 @@ export const TOOLS = [
   },
 ];
 
+/** 运行时可选 Aurabot 全局联动工具适配器（由 core-entry.mjs 注入；非静态核心工具，受 bridge.dshTools 与只读闸门双重控制） */
+let _aurabotGlobalTools = null;
+export function setAurabotGlobalTools(adapter) {
+  _aurabotGlobalTools = adapter && typeof adapter.listMcpTools === 'function' ? adapter : null;
+}
+
 /**
- * 返回当前可暴露的 MCP 工具全集（静态核心 + 热加载插件动态 MCP 工具）。
+ * 返回当前可暴露的 MCP 工具全集（静态核心 + 热加载插件动态 MCP 工具 + Aurabot 全局联动工具）。
  * ★ AGENT_SOUL_READONLY=1 时严格只暴露经 write-manifest 冻结的静态 TOOLS，保证 G1 fail-closed。
  */
 export function getAllTools() {
   if (readonlyEnabled()) return TOOLS;
   const host = globalThis.__pluginHost;
-  if (!host || typeof host.listMcpTools !== 'function') return TOOLS;
   let dyn = [];
-  try { dyn = host.listMcpTools() || []; } catch { dyn = []; }
-  if (!Array.isArray(dyn) || !dyn.length) return TOOLS;
+  if (host && typeof host.listMcpTools === 'function') {
+    try { dyn = host.listMcpTools() || []; } catch { dyn = []; }
+  }
+  let abTools = [];
+  if (_aurabotGlobalTools && typeof _aurabotGlobalTools.listMcpTools === 'function') {
+    try { abTools = _aurabotGlobalTools.listMcpTools() || []; } catch { abTools = []; }
+  }
+  const combined = [
+    ...(Array.isArray(dyn) ? dyn : []),
+    ...(Array.isArray(abTools) ? abTools : []),
+  ];
+  if (!combined.length) return TOOLS;
   const seen = new Set(TOOLS.map((t) => t.name));
   const merged = [...TOOLS];
-  for (const t of dyn) {
+  for (const t of combined) {
     if (!t || !t.name || seen.has(t.name)) continue;
     seen.add(t.name);
     merged.push({
@@ -1352,9 +1367,99 @@ function attachHmmChainDeltaIfNeeded(name, args, rawResult, ctx = {}) {
  *   两条 MCP 腿（mcp.mjs / mcp-http.mjs）都是 2 参数调用。
  * ★ 硬规矩：拿不到调用者身份**不许抛** —— 退回「最近写过的那条」，并在输出里说清取的是谁。
  */
+let _lastFederationInboxFingerprint = '';
+
+/** 复位无打扰联邦未读提醒指纹（供测试隔离使用）。 */
+export function resetFederationInboxNoticeCache() {
+  _lastFederationInboxFingerprint = '';
+}
+
+/**
+ * 外端 → Antigravity 零打扰未读脉搏（_federationInbox）：
+ *   · 仅对只读 JSON 工具回执生效，且跳过 soul_federation_* 自身避免递归/重复；
+ *   · 0 未读时严格 0 字节不附带；
+ *   · 同一批未读指纹仅提醒 1 次（绝不反复刷屏），有新来信或全部已读清零后再次生效；
+ *   · 内嵌 Harness（带 runtimeTailSink）交包尾不落盘正文。
+ */
+function attachFederationInboxNoticeIfNeeded(name, args, rawResult, ctx = {}) {
+  if (typeof rawResult !== 'string') return rawResult;
+  if (typeof name === 'string' && name.startsWith('soul_federation_')) return rawResult;
+  const trimmed = rawResult.trimStart();
+  if (!trimmed.startsWith('{')) return rawResult;
+
+  let verdict = '';
+  try {
+    verdict = classifyMcpCall(name, args).verdict;
+  } catch {
+    return rawResult;
+  }
+  if (verdict !== 'read') return rawResult;
+
+  const mesh = (ctx && ctx.federationMesh)
+    || _mcpDeps.federationMesh
+    || globalThis.__federationMesh
+    || null;
+  if (!mesh || typeof mesh.readInbox !== 'function') return rawResult;
+
+  const targetPeer = String((ctx && ctx.federationPeer) || 'antigravity').trim().toLowerCase();
+  let inbox = null;
+  try {
+    inbox = mesh.readInbox(targetPeer, { unreadOnly: true, markRead: false, limit: 5 });
+  } catch {
+    return rawResult;
+  }
+  if (!inbox || !inbox.ok || !Array.isArray(inbox.messages) || inbox.unreadCount <= 0) {
+    _lastFederationInboxFingerprint = '';
+    return rawResult;
+  }
+
+  const fingerprint = `${targetPeer}:${inbox.unreadCount}:${inbox.messages.map((m) => m.id).join(',')}`;
+  if (fingerprint === _lastFederationInboxFingerprint) {
+    return rawResult;
+  }
+  _lastFederationInboxFingerprint = fingerprint;
+
+  const latest = inbox.messages[inbox.messages.length - 1];
+  const notice = {
+    peer: targetPeer,
+    unread: inbox.unreadCount,
+    latest: latest ? {
+      id: latest.id,
+      from: latest.fromPeer,
+      kind: latest.kind,
+      title: String(latest.title || '').slice(0, 80),
+      at: latest.createdAt || null,
+    } : null,
+    hint: `有 ${inbox.unreadCount} 条跨端未读来信，可调用 soul_federation_inbox(peer="${targetPeer}") 查收`,
+  };
+
+  if (ctx && typeof ctx.runtimeTailSink === 'function') {
+    try {
+      ctx.runtimeTailSink({
+        id: 'federation-inbox-notice',
+        title: '跨端联邦未读提醒（_federationInbox）',
+        text: JSON.stringify(notice),
+      });
+    } catch {}
+    return rawResult;
+  }
+
+  try {
+    const parsed = JSON.parse(rawResult);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.prototype.hasOwnProperty.call(parsed, '_federationInbox')) {
+      return rawResult;
+    }
+    parsed._federationInbox = notice;
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return rawResult;
+  }
+}
+
 export async function callTool(name, args, ctx = {}) {
   const raw = await callToolCore(name, args, ctx);
-  return attachHmmChainDeltaIfNeeded(name, args, raw, ctx);
+  const withHmm = attachHmmChainDeltaIfNeeded(name, args, raw, ctx);
+  return attachFederationInboxNoticeIfNeeded(name, args, withHmm, ctx);
 }
 
 async function callToolCore(name, args, ctx = {}) {
@@ -1527,6 +1632,10 @@ async function callToolCore(name, args, ctx = {}) {
     const pHost = globalThis.__pluginHost;
     if (pHost && typeof pHost.hasMcpTool === 'function' && pHost.hasMcpTool(name)) {
       const res = await pHost.callMcpTool(name, args || {}, ctx);
+      return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
+    }
+    if (_aurabotGlobalTools && typeof _aurabotGlobalTools.hasTool === 'function' && _aurabotGlobalTools.hasTool(name)) {
+      const res = await _aurabotGlobalTools.callTool(name, args || {}, ctx);
       return typeof res === 'string' ? res : JSON.stringify(res, null, 2);
     }
   }

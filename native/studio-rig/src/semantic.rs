@@ -1135,6 +1135,223 @@ fn classify_base(
         );
     }
 
+    // 3.6 猫耳（毛簇 / 耳背 / 前层）与蓬松大尾巴（根 / 中 / 梢），优先于通用耳/饰品/裙摆
+    let in_cat_ear_folder = contains_any(
+        folder_norm,
+        &[
+            "猫耳",
+            "兽耳",
+            "狐耳",
+            "狼耳",
+            "兔耳",
+            "cat_ear",
+            "cat ear",
+            "catear",
+            "nekomimi",
+            "kemonomimi",
+            "獣耳",
+            "ケモ耳",
+            "고양이귀",
+            "동물귀",
+        ],
+    );
+    let is_cat_ear_ctx = in_cat_ear_folder
+        || contains_any(
+            name_norm,
+            &[
+                "猫耳",
+                "兽耳",
+                "狐耳",
+                "狼耳",
+                "兔耳",
+                "动物耳",
+                "cat_ear",
+                "cat ear",
+                "catear",
+                "nekomimi",
+                "kemonomimi",
+                "animal_ear",
+                "animal ear",
+                "fox_ear",
+                "fox ear",
+                "wolf_ear",
+                "wolf ear",
+                "bunny_ear",
+                "獣耳",
+                "ケモ耳",
+                "猫みみ",
+                "고양이귀",
+                "동물귀",
+            ],
+        );
+    if is_cat_ear_ctx {
+        let side = detect_explicit_side(name_norm, folder_norm);
+        let is_right = side == Side::Right;
+        if contains_any(
+            name_norm,
+            &[
+                "耳毛",
+                "毛簇",
+                "绒毛",
+                "耳绒",
+                "tuft",
+                "fluff",
+                "fur",
+                "耳の毛",
+                "内毛",
+                "귀털",
+            ],
+        ) {
+            return (
+                if is_right {
+                    SemanticPart::CatEarTuftRight
+                } else {
+                    SemanticPart::CatEarTuftLeft
+                },
+                0.97,
+                "builtin:cat_ear_tuft".into(),
+            );
+        }
+        if contains_any(
+            name_norm,
+            &[
+                "耳背",
+                "耳后",
+                "背面",
+                "后层",
+                "back",
+                "rear",
+                "裏",
+                "後ろ",
+                "뒤",
+            ],
+        ) {
+            return (
+                if is_right {
+                    SemanticPart::CatEarBackRight
+                } else {
+                    SemanticPart::CatEarBackLeft
+                },
+                0.97,
+                "builtin:cat_ear_back".into(),
+            );
+        }
+        return (
+            if is_right {
+                SemanticPart::CatEarRight
+            } else {
+                SemanticPart::CatEarLeft
+            },
+            0.97,
+            "builtin:cat_ear".into(),
+        );
+    }
+
+    let in_tail_folder = contains_any(folder_norm, &["尾巴", "尾", "tail", "尻尾", "しっぽ", "꼬리"]);
+    if in_tail_folder
+        || contains_any(
+            name_norm,
+            &[
+                "尾巴",
+                "猫尾",
+                "狐尾",
+                "兽尾",
+                "大尾",
+                "tail_root",
+                "tail_mid",
+                "tail_tip",
+                "tail root",
+                "tail mid",
+                "tail tip",
+                "尻尾",
+                "しっぽ",
+                "꼬리",
+            ],
+        )
+        || has_ascii_word(name_norm, "tail")
+    {
+        if contains_any(
+            name_norm,
+            &["根", "基部", "root", "base", "付け根", "根本", "뿌리", "밑동"],
+        ) {
+            return (SemanticPart::TailRoot, 0.97, "builtin:tail_root".into());
+        }
+        if contains_any(
+            name_norm,
+            &["尖", "梢", "末", "尾端", "tip", "end", "先", "先端", "끝"],
+        ) {
+            return (SemanticPart::TailTip, 0.97, "builtin:tail_tip".into());
+        }
+        return (SemanticPart::TailMid, 0.96, "builtin:tail_mid".into());
+    }
+
+    // 3.7 多层荷叶边裙摆（外 / 中 / 内，优先于通用 Skirt）
+    let in_skirt_folder = contains_any(folder_norm, &["裙", "skirt", "dress", "スカート", "치마"]);
+    let is_ruffle_kw = contains_any(
+        name_norm,
+        &[
+            "荷叶边",
+            "裙边",
+            "蕾丝边",
+            "花边",
+            "衬裙",
+            "裙衬",
+            "百褶",
+            "ruffle",
+            "frill",
+            "lace",
+            "petticoat",
+            "フリル",
+            "レース",
+            "프릴",
+            "레이스",
+        ],
+    );
+    if !in_arm_folder
+        && (is_ruffle_kw
+            || (in_skirt_folder
+                && contains_any(
+                    name_norm,
+                    &[
+                        "外层", "中层", "内层", "outer", "mid", "middle", "inner", "外", "中", "内",
+                    ],
+                ))
+            || contains_any(
+                name_norm,
+                &[
+                    "外裙",
+                    "中裙",
+                    "内裙",
+                    "skirt_ruffle_outer",
+                    "skirt_ruffle_mid",
+                    "skirt_ruffle_inner",
+                    "skirt_outer",
+                    "skirt_mid",
+                    "skirt_inner",
+                ],
+            ))
+    {
+        if contains_any(name_norm, &["内", "里", "衬", "inner", "in_", "petticoat", "内側", "안쪽"]) {
+            return (
+                SemanticPart::SkirtRuffleInner,
+                0.97,
+                "builtin:skirt_ruffle_inner".into(),
+            );
+        }
+        if contains_any(name_norm, &["中", "mid", "middle", "中央", "중간"]) {
+            return (
+                SemanticPart::SkirtRuffleMid,
+                0.97,
+                "builtin:skirt_ruffle_mid".into(),
+            );
+        }
+        return (
+            SemanticPart::SkirtRuffleOuter,
+            0.97,
+            "builtin:skirt_ruffle_outer".into(),
+        );
+    }
+
     if contains_any(
         name_norm,
         &[
@@ -1290,7 +1507,7 @@ pub fn classify_layers(
         let mut final_part = base_part;
         let mut final_by = matched_by;
 
-        if is_bilateral_base(base_part) {
+        if is_bilateral_base(base_part) || base_part.is_cat_ear() {
             let explicit = detect_explicit_side(&name_norm, &folder_norm);
             if explicit != Side::None {
                 final_part = apply_side(base_part, explicit);

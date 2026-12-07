@@ -442,6 +442,108 @@ export function createLive2DStage(canvas, opts = {}) {
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
   );
 
+  // Theme-synchronized companion palette & motion discipline
+  const themePalette = {
+    themeId: 'obsidian-starlight',
+    motif: 'butterfly',
+    primaryRgb: [118, 169, 250],
+    secondaryRgb: [167, 139, 250],
+    goldRgb: [245, 184, 65],
+    greetingLines: null,
+    motionMode: 'normal',
+  };
+
+  function parseRgbTriplet(val, fallback) {
+    if (!val) return fallback;
+    if (Array.isArray(val) && val.length >= 3) {
+      const r = Number(val[0]);
+      const g = Number(val[1]);
+      const b = Number(val[2]);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return [clamp(Math.round(r), 0, 255), clamp(Math.round(g), 0, 255), clamp(Math.round(b), 0, 255)];
+      }
+    }
+    const str = String(val).trim();
+    const hm = str.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hm) {
+      const h = hm[1].length === 3 ? hm[1].split('').map((c) => c + c).join('') : hm[1];
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    }
+    const nums = str.match(/(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/);
+    if (nums) {
+      return [
+        clamp(Math.round(Number(nums[1])), 0, 255),
+        clamp(Math.round(Number(nums[2])), 0, 255),
+        clamp(Math.round(Number(nums[3])), 0, 255),
+      ];
+    }
+    return fallback;
+  }
+
+  function isZenMode() {
+    if (themePalette.motionMode === 'zen') return true;
+    if (typeof document !== 'undefined' && document.documentElement.getAttribute('data-motion') === 'zen') return true;
+    return false;
+  }
+
+  function isEffectiveReduced() {
+    if (reducedMotion || isZenMode()) return true;
+    if (themePalette.motionMode === 'reduced') return true;
+    if (typeof document !== 'undefined' && document.documentElement.getAttribute('data-motion') === 'reduced') return true;
+    return false;
+  }
+
+  function pickThemeAwareLine(action) {
+    if (action === 'idle' && Array.isArray(themePalette.greetingLines) && themePalette.greetingLines.length) {
+      return themePalette.greetingLines[Math.floor(Math.random() * themePalette.greetingLines.length)];
+    }
+    return pickLine(action);
+  }
+
+  function applyTheme(detail) {
+    const src = detail && detail.theme
+      ? detail
+      : (typeof window !== 'undefined' && window.asThemeEngine && typeof window.asThemeEngine.getActive === 'function'
+          ? window.asThemeEngine.getActive()
+          : null);
+
+    if (src && src.theme) {
+      const t = src.theme;
+      const cp = t.companion || {};
+      const pa = (t.palette && t.palette.accent) || {};
+      const ov = src.overrides || {};
+      themePalette.themeId = t.id || 'obsidian-starlight';
+      themePalette.motif = cp.badgeMotif || (t.id === 'gemini-starcat' || (t.meta && t.meta.characterId === 'starcat') ? 'starcat' : 'butterfly');
+      themePalette.primaryRgb = parseRgbTriplet(ov.accentColor || cp.stageAuraRgb || pa.primary, [118, 169, 250]);
+      themePalette.secondaryRgb = parseRgbTriplet(cp.stageSecondaryRgb || pa.secondary, [167, 139, 250]);
+      themePalette.goldRgb = parseRgbTriplet(cp.stageGoldRgb, [245, 184, 65]);
+      themePalette.greetingLines = Array.isArray(cp.greetingLines) && cp.greetingLines.length ? cp.greetingLines : null;
+      themePalette.motionMode = src.motionMode || (t.motion && t.motion.defaultMode) || 'normal';
+    } else if (typeof document !== 'undefined') {
+      const root = document.documentElement;
+      const cs = getComputedStyle(root);
+      themePalette.themeId = root.getAttribute('data-theme') || 'obsidian-starlight';
+      themePalette.motif = themePalette.themeId === 'gemini-starcat' ? 'starcat' : 'butterfly';
+      themePalette.primaryRgb = parseRgbTriplet(cs.getPropertyValue('--companion-aura-rgb') || cs.getPropertyValue('--accent-ice'), [118, 169, 250]);
+      themePalette.secondaryRgb = parseRgbTriplet(cs.getPropertyValue('--companion-secondary-rgb') || cs.getPropertyValue('--accent-violet'), [167, 139, 250]);
+      themePalette.goldRgb = parseRgbTriplet(cs.getPropertyValue('--companion-gold-rgb'), [245, 184, 65]);
+      themePalette.motionMode = root.getAttribute('data-motion') || 'normal';
+    }
+
+    // Recolor ambient orbiting butterflies to follow active theme triad
+    if (Array.isArray(ambientButterflies)) {
+      for (let i = 0; i < ambientButterflies.length; i++) {
+        ambientButterflies[i].rgb = i % 3 === 0
+          ? [...themePalette.primaryRgb]
+          : (i % 3 === 1 ? [...themePalette.secondaryRgb] : [...themePalette.goldRgb]);
+      }
+    }
+  }
+
+  function onThemeChangeEvent(ev) {
+    applyTheme(ev && ev.detail ? ev.detail : null);
+  }
+
   // Offscreen expression & action compositor buffer
   const compCanvas = document.createElement('canvas');
   const compCtx = compCanvas.getContext('2d');
@@ -927,7 +1029,7 @@ export function createLive2DStage(canvas, opts = {}) {
     }
 
     if (!silent) {
-      const text = speakText || (changed || lock ? pickLine(act) : '');
+      const text = speakText || (changed || lock ? pickThemeAwareLine(act) : '');
       if (text) {
         const msgLv = act === 'alert' ? 'warn' : (act === 'happy' || act === 'focus' ? 'ok' : level);
         speak(text, Math.max(2400, Math.min(4400, durationMs || 3000)), msgLv);
@@ -1701,6 +1803,8 @@ export function createLive2DStage(canvas, opts = {}) {
   window.addEventListener('pointerleave', onPointerLeave);
   window.addEventListener('blur', onPointerLeave);
   document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('as-theme-change', onThemeChangeEvent);
+  applyTheme(null);
 
   // ── 9-State Expression & Action Compositor (cached offscreen canvas) ───────
   function updateCompositor() {
@@ -1792,28 +1896,112 @@ export function createLive2DStage(canvas, opts = {}) {
   function drawStageBackdrop(cx, cy, radius, t, auraRgb) {
     const sleepyDim = 1 - fxWeights.sleepy * 0.35;
 
-    // 1. Soft lunar halo behind avatar
+    // 1. Soft lunar halo behind avatar (follows theme companion primary & secondary)
+    const zenFade = isZenMode() ? 0.62 : 1;
     const halo = ctx.createRadialGradient(cx, cy * 0.96, radius * 0.08, cx, cy * 0.96, radius * 1.24);
-    halo.addColorStop(0, rgba(auraRgb, (0.23 + transitionShimmer * 0.08) * sleepyDim));
-    halo.addColorStop(0.48, rgba([167, 139, 250], 0.11 * sleepyDim));
+    halo.addColorStop(0, rgba(auraRgb, (0.23 + transitionShimmer * 0.08) * sleepyDim * zenFade));
+    halo.addColorStop(0.48, rgba(themePalette.secondaryRgb, 0.12 * sleepyDim * zenFade));
     halo.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = halo;
     ctx.beginPath();
     ctx.arc(cx, cy * 0.96, radius * 1.24, 0, Math.PI * 2);
     ctx.fill();
 
+    // 1b. Starcat Motif Special Stage Layer (Cat-ear prism halo + meteor cat-tail + heterochromia twin arcs)
+    if (themePalette.motif === 'starcat' || themePalette.themeId === 'gemini-starcat') {
+      const zenScale = isZenMode() ? 0.55 : 1;
+      const earBob = isZenMode() ? 0 : Math.sin(t * 2.1) * 3.5;
+      const tailWag = isZenMode() ? 0 : Math.sin(t * 1.85) * radius * 0.09 + springs.bodySway.value * 18;
+      const ringR = radius * 0.88;
+
+      ctx.save();
+      ctx.translate(cx, cy * 0.98);
+
+      // Heterochromia twin spectral arcs (left ice-cyan, right star-pink/gold)
+      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = rgba(themePalette.primaryRgb, 0.52 * sleepyDim * zenScale);
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR * 1.04, Math.PI * 0.62, Math.PI * 1.38);
+      ctx.stroke();
+
+      ctx.strokeStyle = rgba(themePalette.secondaryRgb, 0.52 * sleepyDim * zenScale);
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR * 1.04, -Math.PI * 0.38, Math.PI * 0.38);
+      ctx.stroke();
+
+      // Delicate holographic cat-ear prism crests on upper-left & upper-right of halo
+      for (const side of [-1, 1]) {
+        const earCol = side < 0 ? themePalette.primaryRgb : themePalette.secondaryRgb;
+        const innerCol = side < 0 ? themePalette.secondaryRgb : themePalette.goldRgb;
+        const baseAng = -Math.PI * 0.5 + side * 0.44;
+        const bx = Math.cos(baseAng) * ringR;
+        const by = Math.sin(baseAng) * ringR + earBob * 0.5;
+        const tipX = Math.cos(baseAng + side * 0.06) * (ringR + radius * 0.20);
+        const tipY = Math.sin(baseAng + side * 0.06) * (ringR + radius * 0.20) + earBob;
+        const p1x = Math.cos(baseAng - 0.14) * ringR;
+        const p1y = Math.sin(baseAng - 0.14) * ringR;
+        const p2x = Math.cos(baseAng + 0.14) * ringR;
+        const p2y = Math.sin(baseAng + 0.14) * ringR;
+
+        const earGrad = ctx.createLinearGradient(bx, by, tipX, tipY);
+        earGrad.addColorStop(0, rgba(earCol, 0.06 * zenScale));
+        earGrad.addColorStop(1, rgba(earCol, 0.34 * zenScale));
+        ctx.fillStyle = earGrad;
+        ctx.strokeStyle = rgba(earCol, 0.58 * sleepyDim * zenScale);
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(p1x, p1y);
+        ctx.lineTo(tipX, tipY);
+        ctx.lineTo(p2x, p2y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Inner ear prism shimmer
+        ctx.strokeStyle = rgba(innerCol, 0.42 * sleepyDim * zenScale);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(lerp(p1x, bx, 0.42), lerp(p1y, by, 0.42));
+        ctx.lineTo(lerp(bx, tipX, 0.68), lerp(by, tipY, 0.68));
+        ctx.lineTo(lerp(p2x, bx, 0.42), lerp(p2y, by, 0.42));
+        ctx.stroke();
+      }
+
+      // Luminous meteor cat-tail ribbon sweeping gracefully from lower-left
+      const tStartX = -radius * 0.48;
+      const tStartY = radius * 0.56;
+      const tCtrlX = -radius * 0.96;
+      const tCtrlY = radius * 0.44 + tailWag * 0.6;
+      const tEndX = -radius * 1.06 + tailWag * 0.25;
+      const tEndY = radius * 0.06 + tailWag;
+      const tailGrad = ctx.createLinearGradient(tStartX, tStartY, tEndX, tEndY);
+      tailGrad.addColorStop(0, rgba(themePalette.secondaryRgb, 0.04));
+      tailGrad.addColorStop(0.55, rgba(themePalette.primaryRgb, 0.36 * sleepyDim * zenScale));
+      tailGrad.addColorStop(1, rgba(themePalette.goldRgb, 0.68 * sleepyDim * zenScale));
+      ctx.strokeStyle = tailGrad;
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(tStartX, tStartY);
+      ctx.quadraticCurveTo(tCtrlX, tCtrlY, tEndX, tEndY);
+      ctx.stroke();
+
+      drawSparkleStar(ctx, tEndX, tEndY, 5.2, t * 1.4, themePalette.goldRgb, 0.82 * sleepyDim * zenScale);
+      ctx.restore();
+    }
+
     // 2. Primary delicate lunar celestial ring
     ctx.save();
     ctx.translate(cx, cy * 0.98);
     ctx.rotate(t * 0.08 * cam.ringSpeed * (1 + fxWeights.focus * 0.95) + cam.tilt * 0.4);
-    ctx.strokeStyle = rgba(auraRgb, 0.25 * sleepyDim);
+    ctx.strokeStyle = rgba(auraRgb, 0.25 * sleepyDim * zenFade);
     ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.ellipse(0, 0, radius * 0.86, radius * 0.86, 0, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.setLineDash([4, 10]);
-    ctx.strokeStyle = rgba([167, 139, 250], 0.26 * sleepyDim);
+    ctx.strokeStyle = rgba(themePalette.secondaryRgb, 0.26 * sleepyDim * zenFade);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.ellipse(0, 0, radius * 0.72, radius * 0.72, 0, 0, Math.PI * 2);
@@ -2510,24 +2698,32 @@ export function createLive2DStage(canvas, opts = {}) {
     }
     transitionShimmer = Math.max(0, transitionShimmer - dt * 2.2);
 
-    // 4. Smooth camera & spectral palette interpolation
+    // 4. Smooth camera & spectral palette interpolation (blends active theme companion aura)
+    const effReduced = isEffectiveReduced();
     const goal = DIM_CAMERA[activeDim] || DIM_CAMERA.overview;
     const moodRgb = STATUS_RGB[mood] || STATUS_RGB.ok;
     const prof = ACTION_PROFILES[currentAction] || ACTION_PROFILES.idle;
+    const dimOrThemeRgb = activeDim === 'overview'
+      ? themePalette.primaryRgb
+      : [
+          lerp(goal.rgb[0], themePalette.primaryRgb[0], 0.38),
+          lerp(goal.rgb[1], themePalette.primaryRgb[1], 0.38),
+          lerp(goal.rgb[2], themePalette.primaryRgb[2], 0.38),
+        ];
     const baseGoalRgb = [
-      lerp(goal.rgb[0], moodRgb[0], mood === 'ok' ? 0.22 : 0.62),
-      lerp(goal.rgb[1], moodRgb[1], mood === 'ok' ? 0.22 : 0.62),
-      lerp(goal.rgb[2], moodRgb[2], mood === 'ok' ? 0.22 : 0.62),
+      lerp(dimOrThemeRgb[0], moodRgb[0], mood === 'ok' ? 0.18 : 0.62),
+      lerp(dimOrThemeRgb[1], moodRgb[1], mood === 'ok' ? 0.18 : 0.62),
+      lerp(dimOrThemeRgb[2], moodRgb[2], mood === 'ok' ? 0.18 : 0.62),
     ];
     const goalRgb = prof.auraRgb
       ? [
-          lerp(baseGoalRgb[0], prof.auraRgb[0], 0.50),
-          lerp(baseGoalRgb[1], prof.auraRgb[1], 0.50),
-          lerp(baseGoalRgb[2], prof.auraRgb[2], 0.50),
+          lerp(baseGoalRgb[0], prof.auraRgb[0], 0.46),
+          lerp(baseGoalRgb[1], prof.auraRgb[1], 0.46),
+          lerp(baseGoalRgb[2], prof.auraRgb[2], 0.46),
         ]
       : baseGoalRgb;
 
-    const camK = reducedMotion ? 1 : 1 - Math.exp(-dt * 4.8);
+    const camK = effReduced ? 1 : 1 - Math.exp(-dt * 4.8);
     cam.x = lerp(cam.x, goal.x, camK);
     cam.y = lerp(cam.y, goal.y, camK);
     cam.scale = lerp(cam.scale, goal.scale, camK);
@@ -2761,7 +2957,9 @@ export function createLive2DStage(canvas, opts = {}) {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
 
-    const t = reducedMotion ? 0 : elapsed;
+    const zen = isZenMode();
+    const effRed = isEffectiveReduced();
+    const t = effRed ? 0 : elapsed;
     const auraRgb = cam.rgb;
 
     const offsetX = drawerOpen && width > 820
@@ -2781,17 +2979,19 @@ export function createLive2DStage(canvas, opts = {}) {
       anchor = drawProceduralSpirit(t, auraRgb);
     }
 
-    // Ambient orbiting lunar butterflies
+    // Ambient orbiting lunar butterflies (suppressed in Zen tranquil mode)
     const bfBoost = 1 + fxWeights.butterfly * 0.95;
     const sleepyFade = 1 - fxWeights.sleepy * 0.5;
-    for (const b of ambientButterflies) {
-      const a = b.angle + t * b.speed * (mood === 'busy' ? 1.55 : 1.0) * bfBoost;
-      const radMul = (0.95 + b.radius) * (1 - fxWeights.butterfly * 0.16);
-      const bx = anchor.cx + Math.cos(a) * anchor.radius * radMul;
-      const by = anchor.cy + b.yOff * anchor.radius * 1.2 + Math.sin(a * 1.8) * (18 + fxWeights.butterfly * 10);
-      const depthAlpha = (0.42 + 0.44 * (Math.sin(a) * 0.5 + 0.5)) * sleepyFade * (1 + fxWeights.butterfly * 0.22);
-      const rot = Math.atan2(Math.cos(a * 1.8) * 0.4, -Math.sin(a)) * 0.3;
-      drawButterfly(ctx, bx, by, b.size * (1 + fxWeights.butterfly * 0.22), rot, t * (7.5 + fxWeights.butterfly * 5) + b.flapPhase, b.rgb, depthAlpha);
+    if (!zen) {
+      for (const b of ambientButterflies) {
+        const a = b.angle + t * b.speed * (mood === 'busy' ? 1.55 : 1.0) * bfBoost;
+        const radMul = (0.95 + b.radius) * (1 - fxWeights.butterfly * 0.16);
+        const bx = anchor.cx + Math.cos(a) * anchor.radius * radMul;
+        const by = anchor.cy + b.yOff * anchor.radius * 1.2 + Math.sin(a * 1.8) * (18 + fxWeights.butterfly * 10);
+        const depthAlpha = (0.42 + 0.44 * (Math.sin(a) * 0.5 + 0.5)) * sleepyFade * (1 + fxWeights.butterfly * 0.22);
+        const rot = Math.atan2(Math.cos(a * 1.8) * 0.4, -Math.sin(a)) * 0.3;
+        drawButterfly(ctx, bx, by, b.size * (1 + fxWeights.butterfly * 0.22), rot, t * (7.5 + fxWeights.butterfly * 5) + b.flapPhase, b.rgb, depthAlpha);
+      }
     }
 
     // Double-helix orbital butterfly swarm (hairpin_summon)
@@ -2945,6 +3145,7 @@ export function createLive2DStage(canvas, opts = {}) {
     window.removeEventListener('pointerleave', onPointerLeave);
     window.removeEventListener('blur', onPointerLeave);
     document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('as-theme-change', onThemeChangeEvent);
   }
 
   resize();
@@ -2955,6 +3156,7 @@ export function createLive2DStage(canvas, opts = {}) {
     resume,
     resize,
     setAvatar,
+    applyTheme,
     setMood,
     setAction,
     getAction: () => currentAction,

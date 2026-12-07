@@ -131,7 +131,13 @@ export function createAurabotCtx (opts = {}) {
   }
 
   const services = opts.services || {}
-  const get = (n) => services[n]
+  const provided = new Map()
+  const get = (n) => (provided.has(n) ? provided.get(n) : services[n])
+  const provide = (n, svc) => {
+    const key = String(n || '').trim()
+    if (!key) return
+    provided.set(key, svc)
+  }
 
   const emit = async (event, ...args) => {
     const s = listeners.get(event)
@@ -185,6 +191,7 @@ export function createAurabotCtx (opts = {}) {
     interval,
     systemPrompt,
     get,
+    provide,
     logger,
     // Core events ingress is the only QQ WebSocket receiver in the embedded v4 host.
     aurabotOneBotConnect: opts.onebotConnect === true,
@@ -203,6 +210,7 @@ export function createAurabotCtx (opts = {}) {
       listeners.clear()
       variables.clear()
       promptContexts.splice(0)
+      provided.clear()
     },
   }
 
@@ -229,6 +237,7 @@ export function createAurabotCtx (opts = {}) {
     emit,
     events,
     eventsOwned,
+    getService: (n) => get(n),
     view () {
       return {
         routes: routes.size,

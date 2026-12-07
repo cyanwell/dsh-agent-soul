@@ -3,8 +3,8 @@
 //! 特性：
 //! - Premultiplied Alpha 纹理双线性采样，彻底杜绝半透明边缘黑边/白边；
 //! - 单通道 `f32` Alpha Coverage 柔边遮罩缓冲（同组自动复用 + `invert_mask` 支持）；
-//! - 完整支持 `Normal` / `Add` / `Multiply` / `Screen` 混合模式、`multiply_color` / `screen_color` 调色
-//!   与 `AmbientLightConfig` 实时环境光融合/底部羽化；
+//! - 完整支持 `Normal` / `Add` / `Multiply` / `Screen` 混合模式、`RenderGroupMode::Isolated` 离屏组合成、
+//!   `multiply_color` / `screen_color` 调色、`AmbientLightConfig` 环境光与 `Cpu25DPreviewConfig` 2.5D 法线/边缘光预览；
 //! - 导出透明 PNG 单帧、RGBA 原始帧、以及由物理摆锤驱动的循环演示动画 GIF (`export_preview_gif`)。
 
 use std::collections::HashMap;
@@ -42,6 +42,89 @@ pub enum MotionPreset {
     TalkLipSync,
     /// 静息呼吸与微风发丝飘动
     IdleBreath,
+}
+
+/// CPU 软光栅 2.5D 法线/Toon 侧光/屏幕空间深度边缘光预览配置（与 OpenGL 管线语义对齐）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Cpu25DPreviewConfig {
+    pub enabled: bool,
+    pub light_azimuth_deg: f32,
+    pub light_elevation_deg: f32,
+    pub toon_strength: f32,
+    pub toon_softness: f32,
+    pub shadow_tint: [f32; 3],
+    pub rim_strength: f32,
+    pub rim_color_rgb: [f32; 3],
+    pub rim_radius_px: f32,
+    pub hair_angel_ring_strength: f32,
+    pub iris_cornea_gloss: f32,
+    pub isolated_groups_enabled: bool,
+    pub head_angles_deg: [f32; 3],
+}
+
+impl Default for Cpu25DPreviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            light_azimuth_deg: -32.0,
+            light_elevation_deg: 34.0,
+            toon_strength: 0.38,
+            toon_softness: 0.18,
+            shadow_tint: [0.83, 0.82, 0.94],
+            rim_strength: 0.52,
+            rim_color_rgb: [0.95, 0.97, 1.0],
+            rim_radius_px: 2.2,
+            hair_angel_ring_strength: 0.45,
+            iris_cornea_gloss: 0.48,
+            isolated_groups_enabled: true,
+            head_angles_deg: [0.0; 3],
+        }
+    }
+}
+
+impl Cpu25DPreviewConfig {
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    pub fn is_shading_active(&self) -> bool {
+        self.enabled
+            && (self.toon_strength > 1e-4
+                || self.rim_strength > 1e-4
+                || self.hair_angel_ring_strength > 1e-4
+                || self.iris_cornea_gloss > 1e-4)
+    }
+
+    pub fn light_dir(&self) -> [f32; 3] {
+        let az = self.light_azimuth_deg.clamp(-180.0, 180.0).to_radians();
+        let el = self.light_elevation_deg.clamp(-85.0, 85.0).to_radians();
+        let c = el.cos();
+        let v = [az.sin() * c, el.sin(), az.cos() * c];
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+#[cfg(feature = "gl-renderer")]
+impl From<&crate::gl_renderer::Render25DState> for Cpu25DPreviewConfig {
+    fn from(s: &crate::gl_renderer::Render25DState) -> Self {
+        let c = s.config;
+        Self {
+            enabled: c.enabled,
+            light_azimuth_deg: c.light_azimuth_deg,
+            light_elevation_deg: c.light_elevation_deg,
+            toon_strength: c.toon_strength,
+            toon_softness: c.toon_softness,
+            shadow_tint: c.shadow_tint,
+            rim_strength: c.rim_strength,
+            rim_color_rgb: c.rim_color_rgb(),
+            rim_radius_px: c.rim_radius_px,
+            hair_angel_ring_strength: c.hair_angel_ring_strength,
+            iris_cornea_gloss: c.iris_cornea_gloss,
+            isolated_groups_enabled: c.isolated_groups_enabled,
+            head_angles_deg: s.head_angles_deg,
+        }
+    }
 }
 
 /// 解码并预转换为 Premultiplied RGBA f32 的纹理，供软光栅高速双线性采样。
@@ -156,6 +239,30 @@ impl CpuRasterizer {
         background: Option<[u8; 4]>,
         ambient: AmbientLightConfig,
     ) -> Result<Vec<u8>> {
+        self.render_rgba_with_25d(
+            doc,
+            evaluated,
+            width,
+            height,
+            background,
+            ambient,
+            Cpu25DPreviewConfig::disabled(),
+        )
+    }
+
+    /// 渲染一帧到 Straight RGBA8 缓冲区：完整支持 `RenderGroupMode::Isolated` 离屏组合成、
+    /// 基础法线/Toon 侧光/屏幕空间深度边缘光 2.5D 预览与环境光融合。
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_with_25d(
+        &self,
+        doc: &SoulRigDocument,
+        evaluated: &EvaluatedFrame,
+        width: u32,
+        height: u32,
+        background: Option<[u8; 4]>,
+        ambient: AmbientLightConfig,
+        preview_25d: Cpu25DPreviewConfig,
+    ) -> Result<Vec<u8>> {
         if width == 0 || height == 0 || width > MAX_RASTER_DIM || height > MAX_RASTER_DIM {
             return Err(RigError::Render(format!(
                 "output dimensions {width}x{height} out of valid range 1..={MAX_RASTER_DIM}"
@@ -171,6 +278,8 @@ impl CpuRasterizer {
             .ok_or_else(|| RigError::Render("raster RGBA buffer length overflow".into()))?;
 
         let use_ambient = !ambient.is_neutral();
+        let use_25d = preview_25d.is_shading_active();
+        let need_fg_layer = use_ambient || (use_25d && preview_25d.rim_strength > 1e-4);
         let bg_px = match background {
             Some([r, g, b, a]) => {
                 let af = a as f32 / 255.0;
@@ -183,10 +292,16 @@ impl CpuRasterizer {
             }
             None => [0.0, 0.0, 0.0, 0.0],
         };
-        // 若启用了环境光/底部羽化，先在透明前景缓冲上完整合成角色，再做后处理并与背景合成，避免污染背景
-        let init_px = if use_ambient { [0.0; 4] } else { bg_px };
+        // 若启用了环境光/底部羽化或屏幕空间深度边缘光，先在透明前景缓冲上完整合成角色再叠背景
+        let init_px = if need_fg_layer { [0.0; 4] } else { bg_px };
         let mut color_buf = vec![init_px; pixel_count];
         let mut mask_buf = vec![0.0f32; pixel_count];
+        let mut depth_buf = if use_25d && preview_25d.rim_strength > 1e-4 {
+            vec![0.0f32; pixel_count]
+        } else {
+            Vec::new()
+        };
+        let mut iso_buf: Vec<[f32; 4]> = Vec::new();
         let mut cached_mask_key: Option<Vec<String>> = None;
 
         // 等比缩放居中映射：画布坐标 -> 输出像素坐标
@@ -196,63 +311,251 @@ impl CpuRasterizer {
         let off_x = (w as f32 - cw * scale) * 0.5;
         let off_y = (h as f32 - ch * scale) * 0.5;
 
-        for mesh in &evaluated.meshes {
-            if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
-                continue;
-            }
-            let Some(tex) = self.textures.get(&mesh.texture_id) else {
-                continue;
-            };
+        let art_by_id: HashMap<&str, &ArtMesh> = doc
+            .meshes
+            .iter()
+            .map(|m| (m.id.as_str(), m))
+            .collect();
+        let iso_groups: HashMap<&str, &RenderGroup> = if preview_25d.isolated_groups_enabled {
+            doc.render_groups
+                .iter()
+                .filter(|rg| rg.mode == RenderGroupMode::Isolated)
+                .map(|rg| (rg.id.as_str(), rg))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
-            let use_mask = !mesh.mask_meshes.is_empty();
-            if use_mask {
-                let mut key = mesh.mask_meshes.clone();
-                key.sort();
-                if cached_mask_key.as_ref() != Some(&key) {
-                    mask_buf.fill(0.0);
-                    for mask_id in &mesh.mask_meshes {
-                        if let Some(&mi) = evaluated.mesh_index_by_id.get(mask_id) {
-                            let mask_mesh = &evaluated.meshes[mi];
-                            if mask_mesh.visible && mask_mesh.opacity > 1e-4 {
-                                if let Some(mtex) = self.textures.get(&mask_mesh.texture_id) {
-                                    rasterize_mesh_mask(
-                                        mask_mesh,
-                                        mtex,
-                                        scale,
-                                        off_x,
-                                        off_y,
-                                        w,
-                                        h,
-                                        &mut mask_buf,
-                                    );
-                                }
-                            }
-                        }
+        let total_meshes = evaluated.meshes.len().max(1);
+        let light_dir = preview_25d.light_dir();
+        let head_rot = [
+            preview_25d.head_angles_deg[0].clamp(-45.0, 45.0).to_radians(),
+            preview_25d.head_angles_deg[1].clamp(-45.0, 45.0).to_radians(),
+            preview_25d.head_angles_deg[2].clamp(-45.0, 45.0).to_radians(),
+        ];
+
+        let mut cursor = 0usize;
+        while cursor < evaluated.meshes.len() {
+            let first = &evaluated.meshes[cursor];
+            let first_iso = art_by_id
+                .get(first.mesh_id.as_str())
+                .and_then(|a| a.render_group_id.as_deref())
+                .and_then(|gid| iso_groups.get(gid).copied());
+
+            if let Some(rg) = first_iso {
+                let start = cursor;
+                let mut end = cursor + 1;
+                while end < evaluated.meshes.len() {
+                    let next_gid = art_by_id
+                        .get(evaluated.meshes[end].mesh_id.as_str())
+                        .and_then(|a| a.render_group_id.as_deref());
+                    if next_gid == Some(rg.id.as_str()) {
+                        end += 1;
+                    } else {
+                        break;
                     }
-                    cached_mask_key = Some(key);
                 }
-            }
+                cursor = end;
 
-            rasterize_mesh_color(
-                mesh,
-                tex,
-                scale,
-                off_x,
-                off_y,
-                w,
-                h,
-                if use_mask { Some(&mask_buf) } else { None },
-                mesh.invert_mask,
-                &mut color_buf,
-            );
+                if rg.opacity <= 1e-4 {
+                    continue;
+                }
+                if iso_buf.len() != pixel_count {
+                    iso_buf.resize(pixel_count, [0.0; 4]);
+                } else {
+                    iso_buf.fill([0.0; 4]);
+                }
+
+                for idx in start..end {
+                    let mesh = &evaluated.meshes[idx];
+                    if !mesh.visible || mesh.indices.len() < 3 {
+                        continue;
+                    }
+                    let Some(tex) = self.textures.get(&mesh.texture_id) else {
+                        continue;
+                    };
+                    let art = art_by_id.get(mesh.mesh_id.as_str()).copied();
+                    let (child_op, child_mul, child_scr, child_masks, child_inv_mask) =
+                        resolve_cpu_isolated_child(mesh, art, rg);
+                    if child_op <= 1e-4 {
+                        continue;
+                    }
+                    let use_mask = !child_masks.is_empty();
+                    if use_mask {
+                        update_cpu_mask_buf(
+                            self,
+                            evaluated,
+                            &child_masks,
+                            scale,
+                            off_x,
+                            off_y,
+                            w,
+                            h,
+                            &mut mask_buf,
+                            &mut cached_mask_key,
+                        );
+                    }
+                    let semantic = art.map(|a| a.semantic).unwrap_or(SemanticPart::Unknown);
+                    let depth_base = 0.12 + 0.80 * (idx as f32 / total_meshes as f32);
+                    rasterize_mesh_color_ext(
+                        mesh,
+                        tex,
+                        scale,
+                        off_x,
+                        off_y,
+                        w,
+                        h,
+                        if use_mask { Some(&mask_buf) } else { None },
+                        child_inv_mask,
+                        child_op,
+                        child_mul,
+                        child_scr,
+                        semantic,
+                        use_25d,
+                        preview_25d,
+                        light_dir,
+                        head_rot,
+                        depth_base,
+                        if depth_buf.is_empty() {
+                            None
+                        } else {
+                            Some(&mut depth_buf)
+                        },
+                        &mut iso_buf,
+                    );
+                }
+
+                // 将整张离屏组缓冲按组级参数一次性合成到主 color_buf
+                let rg_use_mask = !rg.mask_meshes.is_empty();
+                if rg_use_mask {
+                    update_cpu_mask_buf(
+                        self,
+                        evaluated,
+                        &rg.mask_meshes,
+                        scale,
+                        off_x,
+                        off_y,
+                        w,
+                        h,
+                        &mut mask_buf,
+                        &mut cached_mask_key,
+                    );
+                }
+                composite_isolated_buffer(
+                    &iso_buf,
+                    &mut color_buf,
+                    rg,
+                    if rg_use_mask { Some(&mask_buf) } else { None },
+                );
+            } else {
+                let idx = cursor;
+                cursor += 1;
+                let mesh = &evaluated.meshes[idx];
+                if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
+                    continue;
+                }
+                let Some(tex) = self.textures.get(&mesh.texture_id) else {
+                    continue;
+                };
+                let use_mask = !mesh.mask_meshes.is_empty();
+                if use_mask {
+                    update_cpu_mask_buf(
+                        self,
+                        evaluated,
+                        &mesh.mask_meshes,
+                        scale,
+                        off_x,
+                        off_y,
+                        w,
+                        h,
+                        &mut mask_buf,
+                        &mut cached_mask_key,
+                    );
+                }
+                let semantic = art_by_id
+                    .get(mesh.mesh_id.as_str())
+                    .map(|a| a.semantic)
+                    .unwrap_or(SemanticPart::Unknown);
+                let depth_base = 0.12 + 0.80 * (idx as f32 / total_meshes as f32);
+                rasterize_mesh_color_ext(
+                    mesh,
+                    tex,
+                    scale,
+                    off_x,
+                    off_y,
+                    w,
+                    h,
+                    if use_mask { Some(&mask_buf) } else { None },
+                    mesh.invert_mask,
+                    mesh.opacity,
+                    mesh.multiply_color,
+                    mesh.screen_color,
+                    semantic,
+                    use_25d,
+                    preview_25d,
+                    light_dir,
+                    head_rot,
+                    depth_base,
+                    if depth_buf.is_empty() {
+                        None
+                    } else {
+                        Some(&mut depth_buf)
+                    },
+                    &mut color_buf,
+                );
+            }
         }
 
-        if use_ambient {
+        // 屏幕空间深度边缘光后处理（仅在实心区域叠加，杜绝半透明发丝白边）
+        if !depth_buf.is_empty() && preview_25d.rim_strength > 1e-4 {
+            let lxy_len = light_dir[0].hypot(light_dir[1]).max(1e-4);
+            let step_x = (light_dir[0] / lxy_len) * preview_25d.rim_radius_px.clamp(0.5, 6.0);
+            // 画布 Y 向下、光源 Y 向上，因此需要翻转 Y 偏移方向
+            let step_y = -(light_dir[1] / lxy_len) * preview_25d.rim_radius_px.clamp(0.5, 6.0);
+            let rim_rgb = preview_25d.rim_color_rgb;
+            let rim_str = preview_25d.rim_strength.clamp(0.0, 1.5);
+            for py in 0..h {
+                let sy = ((py as f32 + step_y).round() as isize).clamp(0, h as isize - 1) as usize;
+                let row_off = py * w;
+                let srow_off = sy * w;
+                for px in 0..w {
+                    let idx = row_off + px;
+                    let fg = color_buf[idx];
+                    if fg[3] <= 0.55 {
+                        continue;
+                    }
+                    let cur_d = depth_buf[idx];
+                    if cur_d <= 1e-4 {
+                        continue;
+                    }
+                    let sx = ((px as f32 + step_x).round() as isize).clamp(0, w as isize - 1) as usize;
+                    let nb_d = depth_buf[srow_off + sx];
+                    let drop = cur_d - nb_d;
+                    if drop > 0.015 {
+                        let solid_gate = smoothstep_f32(0.55, 0.92, fg[3]);
+                        let edge = smoothstep_f32(0.015, 0.095, drop);
+                        let rw = (edge * solid_gate * rim_str * 0.58).clamp(0.0, 0.85);
+                        if rw > 1e-4 {
+                            let inv_a = 1.0 / fg[3];
+                            let sr = (fg[0] * inv_a).clamp(0.0, 1.0);
+                            let sg = (fg[1] * inv_a).clamp(0.0, 1.0);
+                            let sb = (fg[2] * inv_a).clamp(0.0, 1.0);
+                            let nr = (sr + rim_rgb[0] * rw * (1.0 - sr)).clamp(0.0, 1.0);
+                            let ng = (sg + rim_rgb[1] * rw * (1.0 - sg)).clamp(0.0, 1.0);
+                            let nb = (sb + rim_rgb[2] * rw * (1.0 - sb)).clamp(0.0, 1.0);
+                            color_buf[idx] = [nr * fg[3], ng * fg[3], nb * fg[3], fg[3]];
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_fg_layer {
             let fade_span = ambient.bottom_fade_end - ambient.bottom_fade_start;
             let rim_str = ambient.rim_color[3].clamp(0.0, 1.0);
             for py in 0..h {
                 let canvas_y_norm = ((py as f32 + 0.5 - off_y) / (ch * scale)).clamp(0.0, 1.0);
-                let fade = if fade_span > 1e-4 {
+                let fade = if use_ambient && fade_span > 1e-4 {
                     let t = ((canvas_y_norm - ambient.bottom_fade_start) / fade_span).clamp(0.0, 1.0);
                     let smooth = t * t * (3.0 - 2.0 * t);
                     1.0 - smooth
@@ -263,7 +566,7 @@ impl CpuRasterizer {
                 for px in 0..w {
                     let idx = row_off + px;
                     let mut fg = color_buf[idx];
-                    if fg[3] > 1e-5 {
+                    if use_ambient && fg[3] > 1e-5 {
                         let inv_a = 1.0 / fg[3];
                         let mut r = (fg[0] * inv_a) * ambient.multiply[0];
                         let mut g = (fg[1] * inv_a) * ambient.multiply[1];
@@ -272,9 +575,9 @@ impl CpuRasterizer {
                         g = (g + ambient.screen[1] - g * ambient.screen[1]).clamp(0.0, 1.0);
                         b = (b + ambient.screen[2] - b * ambient.screen[2]).clamp(0.0, 1.0);
                         if rim_str > 1e-4 {
-                            // 轮廓柔和缘光：按半透明边缘与顶部偏置叠加
-                            let edge_w = (1.0 - fg[3]).clamp(0.0, 1.0).max((1.0 - canvas_y_norm) * 0.25);
-                            let rw = rim_str * edge_w;
+                            // 仅对实心内部顶部叠加柔和天光，与 OpenGL 着色器对齐
+                            let interior = smoothstep_f32(0.65, 0.98, fg[3]);
+                            let rw = rim_str * interior * (1.0 - canvas_y_norm) * 0.12;
                             r = (r + ambient.rim_color[0] * rw * (1.0 - r)).clamp(0.0, 1.0);
                             g = (g + ambient.rim_color[1] * rw * (1.0 - g)).clamp(0.0, 1.0);
                             b = (b + ambient.rim_color[2] * rw * (1.0 - b)).clamp(0.0, 1.0);
@@ -309,6 +612,184 @@ impl CpuRasterizer {
         }
         Ok(out)
     }
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_cpu_mask_buf(
+    raster: &CpuRasterizer,
+    evaluated: &EvaluatedFrame,
+    mask_ids: &[String],
+    scale: f32,
+    off_x: f32,
+    off_y: f32,
+    w: usize,
+    h: usize,
+    mask_buf: &mut [f32],
+    cached_mask_key: &mut Option<Vec<String>>,
+) {
+    let mut key = mask_ids.to_vec();
+    key.sort();
+    if cached_mask_key.as_ref() == Some(&key) {
+        return;
+    }
+    mask_buf.fill(0.0);
+    for mask_id in mask_ids {
+        if let Some(&mi) = evaluated.mesh_index_by_id.get(mask_id) {
+            let mask_mesh = &evaluated.meshes[mi];
+            if mask_mesh.visible && mask_mesh.opacity > 1e-4 {
+                if let Some(mtex) = raster.textures.get(&mask_mesh.texture_id) {
+                    rasterize_mesh_mask(mask_mesh, mtex, scale, off_x, off_y, w, h, mask_buf);
+                }
+            }
+        }
+    }
+    *cached_mask_key = Some(key);
+}
+
+fn resolve_cpu_isolated_child(
+    mesh: &EvaluatedMesh,
+    art: Option<&ArtMesh>,
+    rg: &RenderGroup,
+) -> (f32, [f32; 4], [f32; 4], Vec<String>, bool) {
+    let opacity = if rg.opacity > 1e-4 && (rg.opacity - 1.0).abs() > 1e-4 {
+        let already_premultiplied = art.is_none_or(|a| {
+            a.opacity_grid.is_some()
+                || (mesh.opacity - a.opacity * rg.opacity).abs()
+                    <= (mesh.opacity - a.opacity).abs() + 1e-4
+        });
+        if already_premultiplied {
+            (mesh.opacity / rg.opacity).clamp(0.0, 1.0)
+        } else {
+            mesh.opacity.clamp(0.0, 1.0)
+        }
+    } else {
+        mesh.opacity.clamp(0.0, 1.0)
+    };
+    let mul = art.map(|a| a.multiply_color).unwrap_or(mesh.multiply_color);
+    let scr = art.map(|a| a.screen_color).unwrap_or(mesh.screen_color);
+    let (masks, inv_mask) = if let Some(a) = art {
+        (a.mask_meshes.clone(), a.invert_mask)
+    } else if !rg.mask_meshes.is_empty() && mesh.mask_meshes == rg.mask_meshes {
+        (Vec::new(), false)
+    } else {
+        (mesh.mask_meshes.clone(), mesh.invert_mask)
+    };
+    (opacity, mul, scr, masks, inv_mask)
+}
+
+fn composite_isolated_buffer(
+    iso_buf: &[[f32; 4]],
+    dst_buf: &mut [[f32; 4]],
+    rg: &RenderGroup,
+    mask_buf: Option<&[f32]>,
+) {
+    let op = rg.opacity.clamp(0.0, 1.0);
+    let mul = rg.multiply_color;
+    let scr = rg.screen_color;
+    let has_tint = (mul[0] - 1.0).abs() > 1e-4
+        || (mul[1] - 1.0).abs() > 1e-4
+        || (mul[2] - 1.0).abs() > 1e-4
+        || (mul[3] - 1.0).abs() > 1e-4
+        || scr[0].abs() > 1e-4
+        || scr[1].abs() > 1e-4
+        || scr[2].abs() > 1e-4;
+
+    for (idx, &src_raw) in iso_buf.iter().enumerate() {
+        if src_raw[3] <= 1e-5 {
+            continue;
+        }
+        let mask_cov = match mask_buf {
+            Some(mb) => {
+                let cov = mb[idx];
+                let eff = if rg.invert_mask { 1.0 - cov } else { cov };
+                if eff <= 1e-4 {
+                    continue;
+                }
+                eff
+            }
+            None => 1.0,
+        };
+        let mut src = src_raw;
+        if has_tint {
+            let inv_a = 1.0 / src[3];
+            let mut sr = (src[0] * inv_a) * mul[0];
+            let mut sg = (src[1] * inv_a) * mul[1];
+            let mut sb = (src[2] * inv_a) * mul[2];
+            sr = sr + scr[0] - sr * scr[0];
+            sg = sg + scr[1] - sg * scr[1];
+            sb = sb + scr[2] - sb * scr[2];
+            let na = (src[3] * mul[3]).clamp(0.0, 1.0);
+            src = [sr * na, sg * na, sb * na, na];
+        }
+        let factor = op * mask_cov;
+        let sr = src[0] * factor;
+        let sg = src[1] * factor;
+        let sb = src[2] * factor;
+        let sa = (src[3] * factor).clamp(0.0, 1.0);
+        if sa <= 1e-5 {
+            continue;
+        }
+        dst_buf[idx] = blend_premul(dst_buf[idx], [sr, sg, sb, sa], rg.blend_mode);
+    }
+}
+
+#[inline]
+fn blend_premul(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32; 4] {
+    let [sr, sg, sb, sa] = src;
+    let inv_sa = 1.0 - sa;
+    match mode {
+        BlendMode::Normal => [
+            sr + dst[0] * inv_sa,
+            sg + dst[1] * inv_sa,
+            sb + dst[2] * inv_sa,
+            sa + dst[3] * inv_sa,
+        ],
+        BlendMode::Add => [
+            (dst[0] + sr).min(1.0),
+            (dst[1] + sg).min(1.0),
+            (dst[2] + sb).min(1.0),
+            (dst[3] + sa * (1.0 - dst[3])).min(1.0),
+        ],
+        BlendMode::Multiply => [
+            (sr * dst[0] + dst[0] * inv_sa).clamp(0.0, 1.0),
+            (sg * dst[1] + dst[1] * inv_sa).clamp(0.0, 1.0),
+            (sb * dst[2] + dst[2] * inv_sa).clamp(0.0, 1.0),
+            dst[3],
+        ],
+        BlendMode::Screen => [
+            (sr + dst[0] - sr * dst[0]).clamp(0.0, 1.0),
+            (sg + dst[1] - sg * dst[1]).clamp(0.0, 1.0),
+            (sb + dst[2] - sb * dst[2]).clamp(0.0, 1.0),
+            (sa + dst[3] * inv_sa).clamp(0.0, 1.0),
+        ],
+    }
+}
+
+#[inline]
+fn rotate_normal_head(n: [f32; 3], rot: [f32; 3]) -> [f32; 3] {
+    let (cy, sy) = (rot[0].cos(), rot[0].sin());
+    let (cp, sp) = (rot[1].cos(), rot[1].sin());
+    let (cz, sz) = (rot[2].cos(), rot[2].sin());
+    // Ry
+    let x1 = cy * n[0] + sy * n[2];
+    let y1 = n[1];
+    let z1 = -sy * n[0] + cy * n[2];
+    // Rx
+    let x2 = x1;
+    let y2 = cp * y1 - sp * z1;
+    let z2 = sp * y1 + cp * z1;
+    // Rz
+    let x3 = cz * x2 - sz * y2;
+    let y3 = sz * x2 + cz * y2;
+    let z3 = z2;
+    let len = (x3 * x3 + y3 * y3 + z3 * z3).sqrt().max(1e-6);
+    [x3 / len, y3 / len, z3 / len]
 }
 
 #[inline]
@@ -405,7 +886,7 @@ fn rasterize_mesh_mask(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_mesh_color(
+fn rasterize_mesh_color_ext(
     mesh: &EvaluatedMesh,
     tex: &PremulTexture,
     scale: f32,
@@ -415,10 +896,18 @@ fn rasterize_mesh_color(
     h: usize,
     mask_buf: Option<&[f32]>,
     invert_mask: bool,
+    mesh_opacity: f32,
+    mul: [f32; 4],
+    scr: [f32; 4],
+    semantic: SemanticPart,
+    use_25d: bool,
+    cfg_25d: Cpu25DPreviewConfig,
+    light_dir: [f32; 3],
+    head_rot: [f32; 3],
+    depth_base: f32,
+    mut depth_buf: Option<&mut [f32]>,
     color_buf: &mut [[f32; 4]],
 ) {
-    let mul = mesh.multiply_color;
-    let scr = mesh.screen_color;
     let has_tint = (mul[0] - 1.0).abs() > 1e-4
         || (mul[1] - 1.0).abs() > 1e-4
         || (mul[2] - 1.0).abs() > 1e-4
@@ -426,6 +915,21 @@ fn rasterize_mesh_color(
         || scr[0].abs() > 1e-4
         || scr[1].abs() > 1e-4
         || scr[2].abs() > 1e-4;
+    let mesh_25d = use_25d && !matches!(mesh.blend_mode, BlendMode::Add | BlendMode::Multiply);
+    let is_hair = semantic.is_hair_front() || semantic.is_hair_side() || semantic.is_hair_back();
+    let is_iris = semantic.is_eye_iris() || semantic.is_eye_pupil();
+    let is_eye_white = semantic.is_eye_white() || semantic.is_eye_sclera_shadow();
+    let is_skin = matches!(
+        semantic,
+        SemanticPart::Face
+            | SemanticPart::Neck
+            | SemanticPart::Nose
+            | SemanticPart::Blush
+            | SemanticPart::MouthUpperSkin
+            | SemanticPart::MouthLowerSkin
+    ) || semantic.is_ear()
+        || semantic.is_eyelid_skin()
+        || semantic.is_hand();
 
     let vlen = mesh.positions.len().min(mesh.uvs.len());
     let tri_count = mesh.indices.len() / 3;
@@ -514,19 +1018,76 @@ fn rasterize_mesh_color(
                     continue;
                 }
 
-                if has_tint {
+                if has_tint || mesh_25d {
                     let inv_a = 1.0 / src[3];
                     let mut sr = (src[0] * inv_a) * mul[0];
                     let mut sg = (src[1] * inv_a) * mul[1];
                     let mut sb = (src[2] * inv_a) * mul[2];
-                    sr = sr + scr[0] - sr * scr[0];
-                    sg = sg + scr[1] - sg * scr[1];
-                    sb = sb + scr[2] - sb * scr[2];
+                    if has_tint {
+                        sr = sr + scr[0] - sr * scr[0];
+                        sg = sg + scr[1] - sg * scr[1];
+                        sb = sb + scr[2] - sb * scr[2];
+                    }
+                    if mesh_25d {
+                        let ucx = (u - 0.5) * 2.0;
+                        let ucy = (v - 0.5) * 2.0;
+                        let r2 = (ucx * ucx + ucy * ucy).min(1.8);
+                        let nz = (1.0 - (r2 * 0.45).min(0.80)).max(0.20).sqrt();
+                        let nlen = ((ucx * 0.62).powi(2) + (-ucy * 0.56).powi(2) + nz * nz).sqrt().max(1e-6);
+                        let n = rotate_normal_head(
+                            [(ucx * 0.62) / nlen, (-ucy * 0.56) / nlen, nz / nlen],
+                            head_rot,
+                        );
+                        let ndotl = n[0] * light_dir[0] + n[1] * light_dir[1] + n[2] * light_dir[2];
+
+                        let toon_str = cfg_25d.toon_strength.clamp(0.0, 1.0);
+                        if toon_str > 1e-4 {
+                            let soft = cfg_25d.toon_softness.max(0.03);
+                            let mat_scale = if is_eye_white {
+                                0.35
+                            } else if is_skin {
+                                0.78
+                            } else {
+                                1.0
+                            };
+                            let ramp = smoothstep_f32(-soft, soft, ndotl + 0.06);
+                            let st = cfg_25d.shadow_tint;
+                            let lift = 1.0 + 0.14 * ndotl.max(0.0);
+                            let blend = toon_str * mat_scale;
+                            let shade_c = |val: f32, tint: f32| -> f32 {
+                                let sh = val * (1.0 + (tint - 1.0) * 0.85);
+                                let lt = (val * lift).clamp(0.0, 1.0);
+                                let res = sh + (lt - sh) * ramp;
+                                (val + (res - val) * blend).clamp(0.0, 1.0)
+                            };
+                            sr = shade_c(sr, st[0]);
+                            sg = shade_c(sg, st[1]);
+                            sb = shade_c(sb, st[2]);
+                        }
+                        if is_hair && cfg_25d.hair_angel_ring_strength > 1e-4 {
+                            let wave = 0.045 * (u * 26.0 + 0.7).sin();
+                            let ring_c = (0.30 - light_dir[1] * 0.14).clamp(0.10, 0.80);
+                            let dv = (v - (ring_c + wave)) / 0.10;
+                            let band = (-dv * dv).exp();
+                            let w_ring = (band * cfg_25d.hair_angel_ring_strength * 0.45 * (ndotl + 0.45).clamp(0.0, 1.0)).clamp(0.0, 0.75);
+                            sr = (sr + (1.0 - sr) * w_ring).clamp(0.0, 1.0);
+                            sg = (sg + (1.0 - sg) * w_ring).clamp(0.0, 1.0);
+                            sb = (sb + (1.0 - sb) * w_ring).clamp(0.0, 1.0);
+                        }
+                        if is_iris && cfg_25d.iris_cornea_gloss > 1e-4 {
+                            let lower_arc = smoothstep_f32(0.10, 0.75, ucy)
+                                * smoothstep_f32(0.98, 0.38, r2.sqrt());
+                            let gw = (lower_arc * cfg_25d.iris_cornea_gloss * 0.35).clamp(0.0, 0.65);
+                            sr = (sr + (0.90 - sr * 0.5) * gw).clamp(0.0, 1.0);
+                            sg = (sg + (0.96 - sg * 0.5) * gw).clamp(0.0, 1.0);
+                            sb = (sb + (1.0 - sb * 0.5) * gw).clamp(0.0, 1.0);
+                        }
+                    }
                     let new_a = src[3] * mul[3];
                     src = [sr * new_a, sg * new_a, sb * new_a, new_a];
                 }
 
-                let factor = mesh.opacity * mask_cov;
+                let factor = mesh_opacity * mask_cov;
                 let sr = src[0] * factor;
                 let sg = src[1] * factor;
                 let sb = src[2] * factor;
@@ -535,36 +1096,16 @@ fn rasterize_mesh_color(
                     continue;
                 }
 
-                let dst = color_buf[idx];
-                let inv_sa = 1.0 - sa;
-                color_buf[idx] = match mesh.blend_mode {
-                    BlendMode::Normal => [
-                        sr + dst[0] * inv_sa,
-                        sg + dst[1] * inv_sa,
-                        sb + dst[2] * inv_sa,
-                        sa + dst[3] * inv_sa,
-                    ],
-                    BlendMode::Add => [
-                        (dst[0] + sr).min(1.0),
-                        (dst[1] + sg).min(1.0),
-                        (dst[2] + sb).min(1.0),
-                        (dst[3] + sa * (1.0 - dst[3])).min(1.0),
-                    ],
-                    BlendMode::Multiply => [
-                        // 透明底安全版 Premultiplied Multiply（与 OpenGL DST_COLOR / ONE_MINUS_SRC_ALPHA / ZERO / ONE 精确等价）
-                        // dst = [da*D, da], src = [sa*S, sa] -> da * D * (sa*S + 1 - sa)，透明底保持透明不产生黑污
-                        (sr * dst[0] + dst[0] * inv_sa).clamp(0.0, 1.0),
-                        (sg * dst[1] + dst[1] * inv_sa).clamp(0.0, 1.0),
-                        (sb * dst[2] + dst[2] * inv_sa).clamp(0.0, 1.0),
-                        dst[3],
-                    ],
-                    BlendMode::Screen => [
-                        (sr + dst[0] - sr * dst[0]).clamp(0.0, 1.0),
-                        (sg + dst[1] - sg * dst[1]).clamp(0.0, 1.0),
-                        (sb + dst[2] - sb * dst[2]).clamp(0.0, 1.0),
-                        (sa + dst[3] * inv_sa).clamp(0.0, 1.0),
-                    ],
-                };
+                if let Some(db) = depth_buf.as_deref_mut() {
+                    if sa >= 0.45 && !matches!(mesh.blend_mode, BlendMode::Add | BlendMode::Multiply) {
+                        let ucx = (u - 0.5) * 2.0;
+                        let ucy = (v - 0.5) * 2.0;
+                        let dome = (1.0 - (ucx * ucx + ucy * ucy) * 0.55).clamp(0.0, 1.0);
+                        db[idx] = (depth_base + dome * 0.04).clamp(0.05, 0.995);
+                    }
+                }
+
+                color_buf[idx] = blend_premul(color_buf[idx], [sr, sg, sb, sa], mesh.blend_mode);
             }
         }
     }
@@ -960,4 +1501,217 @@ fn step_motion_frame(
     }
 
     physics.step(doc, params, dt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        for px in raw.chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
+        }
+        let mut out = Vec::new();
+        let enc = PngEncoder::new(Cursor::new(&mut out));
+        enc.write_image(&raw, w, h, ColorType::Rgba8.into())
+            .expect("encode test png");
+        out
+    }
+
+    fn make_quad_mesh(
+        id: &str,
+        tex_id: &str,
+        rect: [f32; 4],
+        draw_order: i32,
+        group_id: Option<&str>,
+        semantic: SemanticPart,
+    ) -> ArtMesh {
+        let [x0, y0, x1, y1] = rect;
+        ArtMesh {
+            id: id.into(),
+            name: id.into(),
+            texture_id: tex_id.into(),
+            parent_deformer_id: None,
+            render_group_id: group_id.map(str::to_owned),
+            semantic,
+            positions: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            key_grid: KeyGrid::empty(),
+            blend_bindings: vec![],
+            draw_order,
+            draw_order_grid: None,
+            opacity: 1.0,
+            opacity_grid: None,
+            multiply_color: [1.0, 1.0, 1.0, 1.0],
+            screen_color: [0.0, 0.0, 0.0, 0.0],
+            blend_mode: BlendMode::Normal,
+            mask_meshes: vec![],
+            invert_mask: false,
+            visible: true,
+            skin_binding: None,
+            vertex_z: vec![],
+            depth_weight: 0.0,
+            view_depth_bias: 0.0,
+            draw_order_hysteresis: 0.0,
+            normal_texture_id: None,
+            aux_texture_id: None,
+        }
+    }
+
+    #[test]
+    fn test_isolated_render_group_composites_without_overlap_ghosting() {
+        let png_r = make_solid_png(16, 16, [220, 60, 60, 255]);
+        let png_b = make_solid_png(16, 16, [60, 100, 220, 255]);
+
+        let make_doc = |mode: RenderGroupMode| SoulRigDocument {
+            schema_version: SOULRIG_SCHEMA_VERSION.into(),
+            id: "iso_test".into(),
+            name: "iso_test".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            canvas: CanvasMeta::new(64, 64),
+            textures: vec![
+                TextureAsset {
+                    id: "t_r".into(),
+                    name: "r".into(),
+                    width: 16,
+                    height: 16,
+                    png_bytes: png_r.clone(),
+                },
+                TextureAsset {
+                    id: "t_b".into(),
+                    name: "b".into(),
+                    width: 16,
+                    height: 16,
+                    png_bytes: png_b.clone(),
+                },
+            ],
+            parameters: vec![],
+            deformers: vec![],
+            meshes: vec![
+                make_quad_mesh("m1", "t_r", [8.0, 8.0, 48.0, 48.0], 10, Some("rg_iso"), SemanticPart::HairFront),
+                make_quad_mesh("m2", "t_b", [16.0, 16.0, 56.0, 56.0], 11, Some("rg_iso"), SemanticPart::HairFront),
+            ],
+            render_groups: vec![RenderGroup {
+                id: "rg_iso".into(),
+                name: "Isolated Half Opacity".into(),
+                mode,
+                opacity: 0.5,
+                blend_mode: BlendMode::Normal,
+                multiply_color: [1.0, 1.0, 1.0, 1.0],
+                screen_color: [0.0, 0.0, 0.0, 0.0],
+                draw_order: 10,
+                mask_meshes: vec![],
+                invert_mask: false,
+            }],
+            physics_groups: vec![],
+            expressions: vec![],
+            behavior: BehaviorConfig::default(),
+            layers: vec![],
+            ik_chains: vec![],
+            proxy_head_shell: None,
+            colliders: vec![],
+            metadata: BTreeMap::new(),
+        };
+
+        // 1. Isolated 模式：重叠内部非对角线像素 (30, 34) Alpha 严格保持 ~0.5 (128)，绝不重影变成 0.75 (191)
+        let doc_iso = make_doc(RenderGroupMode::Isolated);
+        let eval_iso = RigRuntime::evaluate_with_params(&doc_iso, &HashMap::new(), vec![]);
+        let raster_iso = CpuRasterizer::from_document(&doc_iso).unwrap();
+        let rgba_iso = raster_iso.render_rgba(&doc_iso, &eval_iso, 64, 64, None).unwrap();
+        let center_idx = (34 * 64 + 30) * 4;
+        let iso_alpha = rgba_iso[center_idx + 3];
+        assert!(
+            (iso_alpha as i32 - 128).abs() <= 2,
+            "Isolated group overlap alpha must be ~128 (0.5), got {iso_alpha}"
+        );
+        // 顶层蓝块在组内完全遮住底红块，因此合成色纯蓝而非红蓝混色
+        assert!(rgba_iso[center_idx + 2] > 200 && rgba_iso[center_idx] < 80);
+
+        // 2. PassThrough 对照：重叠内部像素 Alpha 叠加为 0.5 + 0.5*0.5 = 0.75 (~191)
+        let doc_pt = make_doc(RenderGroupMode::PassThrough);
+        let eval_pt = RigRuntime::evaluate_with_params(&doc_pt, &HashMap::new(), vec![]);
+        let raster_pt = CpuRasterizer::from_document(&doc_pt).unwrap();
+        let rgba_pt = raster_pt.render_rgba(&doc_pt, &eval_pt, 64, 64, None).unwrap();
+        let pt_alpha = rgba_pt[center_idx + 3];
+        assert!(
+            (pt_alpha as i32 - 191).abs() <= 3,
+            "PassThrough group overlap alpha should be ~191 (0.75), got {pt_alpha}"
+        );
+    }
+
+    #[test]
+    fn test_cpu_25d_preview_applies_toon_shading_and_depth_rim() {
+        let png = make_solid_png(32, 32, [170, 150, 145, 255]);
+        let doc = SoulRigDocument {
+            schema_version: SOULRIG_SCHEMA_VERSION.into(),
+            id: "cpu_25d".into(),
+            name: "cpu_25d".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            canvas: CanvasMeta::new(64, 64),
+            textures: vec![TextureAsset {
+                id: "t1".into(),
+                name: "face".into(),
+                width: 32,
+                height: 32,
+                png_bytes: png,
+            }],
+            parameters: vec![],
+            deformers: vec![],
+            meshes: vec![make_quad_mesh(
+                "face",
+                "t1",
+                [12.0, 12.0, 52.0, 52.0],
+                10,
+                None,
+                SemanticPart::Face,
+            )],
+            render_groups: vec![],
+            physics_groups: vec![],
+            expressions: vec![],
+            behavior: BehaviorConfig::default(),
+            layers: vec![],
+            ik_chains: vec![],
+            proxy_head_shell: None,
+            colliders: vec![],
+            metadata: BTreeMap::new(),
+        };
+        let eval = RigRuntime::evaluate_with_params(&doc, &HashMap::new(), vec![]);
+        let raster = CpuRasterizer::from_document(&doc).unwrap();
+        let cfg = Cpu25DPreviewConfig {
+            enabled: true,
+            light_azimuth_deg: -65.0,
+            light_elevation_deg: 20.0,
+            toon_strength: 0.75,
+            rim_strength: 0.9,
+            rim_radius_px: 2.0,
+            ..Default::default()
+        };
+        let rgba = raster
+            .render_rgba_with_25d(&doc, &eval, 64, 64, None, AmbientLightConfig::default(), cfg)
+            .unwrap();
+        // 光从左侧 (-65°) 照来：左受光区 (18, 32) 应明显亮于右背光区 (46, 32)
+        let left_px = &rgba[(32 * 64 + 18) * 4..(32 * 64 + 18) * 4 + 4];
+        let right_px = &rgba[(32 * 64 + 46) * 4..(32 * 64 + 46) * 4 + 4];
+        let luma = |px: &[u8]| px[0] as f32 * 0.3 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11;
+        assert!(
+            luma(left_px) > luma(right_px) + 8.0,
+            "lit left side ({:?}) must be noticeably brighter than shadowed right side ({:?})",
+            left_px,
+            right_px
+        );
+        // 紧贴左边缘像素 (13, 32) 命中深度台阶产生 SS Rim Light，亮于偏内像素 (22, 32)
+        let rim_px = &rgba[(32 * 64 + 13) * 4..(32 * 64 + 13) * 4 + 4];
+        let mid_px = &rgba[(32 * 64 + 22) * 4..(32 * 64 + 22) * 4 + 4];
+        assert!(
+            luma(rim_px) > luma(mid_px) + 5.0,
+            "left depth silhouette ({:?}) should receive SS rim light over interior ({:?})",
+            rim_px,
+            mid_px
+        );
+    }
 }

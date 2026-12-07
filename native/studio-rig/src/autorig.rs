@@ -160,7 +160,7 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
 
 fn build_standard_parameters() -> Vec<ParameterDef> {
     vec![
-        ParameterDef::new(PARAM_ANGLE_X, "头部左右转 Angle X", -40.0, 0.0, 40.0, "Head"),
+        ParameterDef::new(PARAM_ANGLE_X, "头部左右转 Angle X", -50.0, 0.0, 50.0, "Head"),
         ParameterDef::new(PARAM_ANGLE_Y, "头部上下仰俯 Angle Y", -30.0, 0.0, 30.0, "Head"),
         ParameterDef::new(PARAM_ANGLE_Z, "头部歪头 Angle Z", -30.0, 0.0, 30.0, "Head"),
         ParameterDef::new(PARAM_EYE_L_OPEN, "左眼开合 EyeL Open", 0.0, 1.0, 1.0, "Eye"),
@@ -220,6 +220,14 @@ fn build_standard_parameters() -> Vec<ParameterDef> {
         ParameterDef::new(PARAM_SLEEVE_CUFF_R, "右袖口飘摆 Sleeve Cuff R", -1.0, 0.0, 1.0, "Physics"),
         ParameterDef::new(PARAM_SKIRT_SWAY, "裙摆飘动 Skirt Sway", -1.0, 0.0, 1.0, "Physics"),
         ParameterDef::new(PARAM_SKIRT_SWAY_Y, "裙摆弹跳 Skirt Sway Y", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_CAT_EAR_L, "左猫耳灵动 CatEar L", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_CAT_EAR_R, "右猫耳灵动 CatEar R", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_TAIL_SWAY_1, "尾巴根摆动 Tail Sway 1", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_TAIL_SWAY_2, "尾巴中摆动 Tail Sway 2", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_TAIL_SWAY_3, "尾巴梢甩尾 Tail Sway 3", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_SKIRT_RUFFLE_OUTER, "外层荷叶边 Skirt Ruffle Outer", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_SKIRT_RUFFLE_MID, "中层荷叶边 Skirt Ruffle Mid", -1.0, 0.0, 1.0, "Physics"),
+        ParameterDef::new(PARAM_SKIRT_RUFFLE_INNER, "内层荷叶边 Skirt Ruffle Inner", -1.0, 0.0, 1.0, "Physics"),
     ]
 }
 
@@ -616,13 +624,49 @@ pub fn auto_rig_from_layers(
     let nose_rect = part_bounds.get(&SemanticPart::Nose).copied();
     let ear_l_rect = part_bounds.get(&SemanticPart::EarLeft).copied();
     let ear_r_rect = part_bounds.get(&SemanticPart::EarRight).copied();
+    let cat_ear_l_rect = union_parts(
+        &part_bounds,
+        &[
+            SemanticPart::CatEarLeft,
+            SemanticPart::CatEarBackLeft,
+            SemanticPart::CatEarTuftLeft,
+        ],
+    );
+    let cat_ear_r_rect = union_parts(
+        &part_bounds,
+        &[
+            SemanticPart::CatEarRight,
+            SemanticPart::CatEarBackRight,
+            SemanticPart::CatEarTuftRight,
+        ],
+    );
+    let tail_root_rect = part_bounds.get(&SemanticPart::TailRoot).copied();
+    let tail_mid_rect = part_bounds.get(&SemanticPart::TailMid).copied();
+    let tail_tip_rect = part_bounds.get(&SemanticPart::TailTip).copied();
+    let tail_union_rect = union_parts(
+        &part_bounds,
+        &[
+            SemanticPart::TailRoot,
+            SemanticPart::TailMid,
+            SemanticPart::TailTip,
+        ],
+    );
+    let skirt_ruffle_outer_rect = part_bounds.get(&SemanticPart::SkirtRuffleOuter).copied();
+    let skirt_ruffle_mid_rect = part_bounds.get(&SemanticPart::SkirtRuffleMid).copied();
+    let skirt_ruffle_inner_rect = part_bounds.get(&SemanticPart::SkirtRuffleInner).copied();
 
-    let head_union = face_rect
+    let mut head_union = face_rect
         .union(hair_front_rect)
         .union(hair_side_rect)
         .union(hair_back_rect)
-        .union(accessory_rect)
-        .expand(16.0, 16.0);
+        .union(accessory_rect);
+    if let Some(cel) = cat_ear_l_rect {
+        head_union = head_union.union(cel);
+    }
+    if let Some(cer) = cat_ear_r_rect {
+        head_union = head_union.union(cer);
+    }
+    let head_union = head_union.expand(16.0, 16.0);
 
     // 探测四肢全层级部件、裙摆、商业遮罩层与左右瞳孔精确中心
     let arm_upper_l_only_rect = part_bounds.get(&SemanticPart::ArmUpperLeft).copied();
@@ -680,7 +724,15 @@ pub fn auto_rig_from_layers(
         }),
     );
 
-    let skirt_rect = part_bounds.get(&SemanticPart::Skirt).copied();
+    let skirt_rect = union_parts(
+        &part_bounds,
+        &[
+            SemanticPart::Skirt,
+            SemanticPart::SkirtRuffleOuter,
+            SemanticPart::SkirtRuffleMid,
+            SemanticPart::SkirtRuffleInner,
+        ],
+    );
 
     // SoulRig v4 Bug3 修复：BodyPosScale 与 BodyLean 枢轴 Y 坐标取全身最底缘（优先 Skirt / 最低可见图层 y1）
     let mut visible_max_y1 = body_rect.y1;
@@ -710,7 +762,17 @@ pub fn auto_rig_from_layers(
     let has_nose = nose_rect.is_some();
     let has_ear_l = ear_l_rect.is_some();
     let has_ear_r = ear_r_rect.is_some();
+    let has_cat_ear_l = cat_ear_l_rect.is_some();
+    let has_cat_ear_r = cat_ear_r_rect.is_some();
+    let has_tail = tail_union_rect.is_some();
+    let has_skirt_ruffle_outer = skirt_ruffle_outer_rect.is_some();
+    let has_skirt_ruffle_mid = skirt_ruffle_mid_rect.is_some();
+    let has_skirt_ruffle_inner = skirt_ruffle_inner_rect.is_some();
     let has_accessory_chain = accessory_chain_rect.is_some();
+
+    // SoulRig v5：构建 3D 头部代理壳与解剖学 2.5D 胶囊碰撞体
+    let proxy_head_shell = build_proxy_head_shell(face_rect);
+    let colliders = build_anatomy_colliders(face_rect, body_rect, left_pivots, right_pivots);
 
     let has_eyelid_skin_l = part_bounds.contains_key(&SemanticPart::EyelidSkinUpperLeft)
         || part_bounds.contains_key(&SemanticPart::EyelidSkinLowerLeft)
@@ -857,10 +919,57 @@ pub fn auto_rig_from_layers(
         ik_chains.push(ik);
     }
 
-    // Depth 4: 裙摆物理 Warp（腰线钉死不动、下摆对称圆弧摆动 + Y 弹跳）
+    // Depth 4: 裙摆物理 Warp（腰线钉死不动、下摆对称圆弧摆动 + Y 弹跳）+ 多层荷叶边错相二级 Warp
     if let Some(s_rect) = skirt_rect {
         let def_skirt = build_skirt_sway_deformer(s_rect.expand(14.0, 10.0), hair_amp);
         deformers.push(def_skirt);
+    }
+    if let Some(r_out) = skirt_ruffle_outer_rect {
+        deformers.push(build_skirt_ruffle_deformer(
+            "deformer_skirt_ruffle_outer",
+            "SkirtRuffleOuter",
+            if has_skirt { "deformer_skirt_sway" } else { "def_body_breath" },
+            if has_skirt { 5 } else { 4 },
+            r_out.expand(12.0, 8.0),
+            PARAM_SKIRT_RUFFLE_OUTER,
+            30.0 * hair_amp,
+            1.15,
+        ));
+    }
+    if let Some(r_mid) = skirt_ruffle_mid_rect {
+        deformers.push(build_skirt_ruffle_deformer(
+            "deformer_skirt_ruffle_mid",
+            "SkirtRuffleMid",
+            if has_skirt { "deformer_skirt_sway" } else { "def_body_breath" },
+            if has_skirt { 5 } else { 4 },
+            r_mid.expand(12.0, 8.0),
+            PARAM_SKIRT_RUFFLE_MID,
+            24.0 * hair_amp,
+            0.95,
+        ));
+    }
+    if let Some(r_in) = skirt_ruffle_inner_rect {
+        deformers.push(build_skirt_ruffle_deformer(
+            "deformer_skirt_ruffle_inner",
+            "SkirtRuffleInner",
+            if has_skirt { "deformer_skirt_sway" } else { "def_body_breath" },
+            if has_skirt { 5 } else { 4 },
+            r_in.expand(12.0, 8.0),
+            PARAM_SKIRT_RUFFLE_INNER,
+            18.0 * hair_amp,
+            0.78,
+        ));
+    }
+
+    // Depth 4..6: 蓬松大尾巴三段级联 Deformer（Root -> Mid -> Tip）
+    if let Some(t_union) = tail_union_rect {
+        let t_root = tail_root_rect.unwrap_or(t_union);
+        let t_mid = tail_mid_rect.unwrap_or(t_union);
+        let t_tip = tail_tip_rect.unwrap_or(t_union);
+        let (d_root, d_mid, d_tip) = build_tail_chain_deformers(t_root, t_mid, t_tip, hair_amp);
+        deformers.push(d_root);
+        deformers.push(d_mid);
+        deformers.push(d_tip);
     }
 
     // Depth 4: 颈部柔性跟随 Warp（底部钉死锁骨衣领，顶部藏于下巴后柔和随头微动，转头不断脖）
@@ -1037,6 +1146,28 @@ pub fn auto_rig_from_layers(
         let def_chain = build_accessory_chain_deformer(acr.expand(12.0, 12.0), face_rect, turn, acc_amp);
         deformers.push(def_chain);
     }
+    if let Some(cel) = cat_ear_l_rect {
+        deformers.push(build_cat_ear_deformer(
+            "def_cat_ear_l",
+            "CatEarLeft",
+            cel.expand(14.0, 14.0),
+            face_rect,
+            true,
+            turn,
+            acc_amp,
+        ));
+    }
+    if let Some(cer) = cat_ear_r_rect {
+        deformers.push(build_cat_ear_deformer(
+            "def_cat_ear_r",
+            "CatEarRight",
+            cer.expand(14.0, 14.0),
+            face_rect,
+            false,
+            turn,
+            acc_amp,
+        ));
+    }
 
     // 5. 生成纹理、网格、LayerMeta、以及网格级形变/动态层级/手势槽/遮罩装配
     let mut textures: Vec<TextureAsset> = Vec::new();
@@ -1135,16 +1266,24 @@ pub fn auto_rig_from_layers(
                 has_left_arm,
                 has_right_arm,
                 has_skirt,
+                has_skirt_ruffle_outer,
+                has_skirt_ruffle_mid,
+                has_skirt_ruffle_inner,
                 has_neck,
                 has_nose,
                 has_ear_l,
                 has_ear_r,
+                has_cat_ear_l,
+                has_cat_ear_r,
+                has_tail,
                 has_accessory_chain,
             )
             .to_string(),
         );
 
         let base_draw_order = (idx as i32 + 1) * 10;
+        let (vertex_z, depth_weight, view_depth_bias) =
+            compute_mesh_3d_depth_profile(sem, &generated.positions, face_rect, &proxy_head_shell);
         let mut mesh = ArtMesh {
             id: mesh_id.clone(),
             name: layer.name.clone(),
@@ -1168,6 +1307,12 @@ pub fn auto_rig_from_layers(
             invert_mask: false,
             visible: effective_visible,
             skin_binding: None,
+            vertex_z,
+            depth_weight,
+            view_depth_bias,
+            draw_order_hysteresis: 0.0,
+            normal_texture_id: None,
+            aux_texture_id: None,
         };
 
         // 登记遮罩基准网格
@@ -1360,6 +1505,12 @@ pub fn auto_rig_from_layers(
         accessory_rect,
         accessory_chain_rect,
         skirt_rect,
+        skirt_ruffle_outer_rect,
+        skirt_ruffle_mid_rect,
+        skirt_ruffle_inner_rect,
+        cat_ear_l_rect,
+        cat_ear_r_rect,
+        tail_union_rect,
         has_left_arm,
         has_right_arm,
         sleeve_cuff_l_rect.or(arm_forearm_l_rect),
@@ -1369,7 +1520,7 @@ pub fn auto_rig_from_layers(
 
     let now = Utc::now().to_rfc3339();
     let mut metadata = BTreeMap::new();
-    metadata.insert("generator".into(), serde_json::json!("studio-rig.autorig.v4"));
+    metadata.insert("generator".into(), serde_json::json!("studio-rig.autorig.v5"));
     if let Some(pid) = applied_preset_id {
         metadata.insert("applied_rig_preset".into(), serde_json::json!(pid));
     }
@@ -1392,6 +1543,8 @@ pub fn auto_rig_from_layers(
         render_groups,
         physics_groups,
         ik_chains,
+        proxy_head_shell: Some(proxy_head_shell),
+        colliders,
         expressions: build_default_expressions(),
         behavior: BehaviorConfig::default(),
         layers: layer_metas,
@@ -1471,10 +1624,16 @@ fn select_parent_deformer(
     has_left_arm: bool,
     has_right_arm: bool,
     has_skirt: bool,
+    has_skirt_ruffle_outer: bool,
+    has_skirt_ruffle_mid: bool,
+    has_skirt_ruffle_inner: bool,
     has_neck: bool,
     has_nose: bool,
     has_ear_l: bool,
     has_ear_r: bool,
+    has_cat_ear_l: bool,
+    has_cat_ear_r: bool,
+    has_tail: bool,
     has_accessory_chain: bool,
 ) -> &'static str {
     match sem {
@@ -1583,6 +1742,70 @@ fn select_parent_deformer(
                 "def_body_breath"
             }
         }
+        SemanticPart::SkirtRuffleOuter => {
+            if has_skirt_ruffle_outer {
+                "deformer_skirt_ruffle_outer"
+            } else if has_skirt {
+                "deformer_skirt_sway"
+            } else {
+                "def_body_breath"
+            }
+        }
+        SemanticPart::SkirtRuffleMid => {
+            if has_skirt_ruffle_mid {
+                "deformer_skirt_ruffle_mid"
+            } else if has_skirt {
+                "deformer_skirt_sway"
+            } else {
+                "def_body_breath"
+            }
+        }
+        SemanticPart::SkirtRuffleInner => {
+            if has_skirt_ruffle_inner {
+                "deformer_skirt_ruffle_inner"
+            } else if has_skirt {
+                "deformer_skirt_sway"
+            } else {
+                "def_body_breath"
+            }
+        }
+        SemanticPart::TailRoot => {
+            if has_tail {
+                "def_tail_root"
+            } else {
+                "def_body_breath"
+            }
+        }
+        SemanticPart::TailMid => {
+            if has_tail {
+                "def_tail_mid"
+            } else {
+                "def_body_breath"
+            }
+        }
+        SemanticPart::TailTip => {
+            if has_tail {
+                "def_tail_tip"
+            } else {
+                "def_body_breath"
+            }
+        }
+        SemanticPart::CatEarLeft | SemanticPart::CatEarBackLeft | SemanticPart::CatEarTuftLeft => {
+            if has_cat_ear_l {
+                "def_cat_ear_l"
+            } else {
+                "def_head_container"
+            }
+        }
+        SemanticPart::CatEarRight
+        | SemanticPart::CatEarBackRight
+        | SemanticPart::CatEarTuftRight => {
+            if has_cat_ear_r {
+                "def_cat_ear_r"
+            } else {
+                "def_head_container"
+            }
+        }
         SemanticPart::Nose => {
             if has_nose {
                 "def_nose_parallax"
@@ -1680,15 +1903,29 @@ fn select_parent_deformer(
 }
 
 fn select_render_group(sem: SemanticPart) -> &'static str {
-    if sem.is_hair_back() {
+    if sem.is_hair_back() || sem.is_tail() {
         return "rg_hair_back";
     }
-    if sem.is_arm() || matches!(sem, SemanticPart::Body | SemanticPart::Neck | SemanticPart::NeckShadow | SemanticPart::Skirt) {
+    if sem.is_arm()
+        || sem.is_skirt()
+        || matches!(
+            sem,
+            SemanticPart::Body | SemanticPart::Neck | SemanticPart::NeckShadow
+        )
+    {
         return "rg_body";
     }
     if sem.is_hair_front()
         || sem.is_hair_side()
-        || matches!(sem, SemanticPart::Accessory | SemanticPart::AccessoryChain)
+        || matches!(
+            sem,
+            SemanticPart::Accessory
+                | SemanticPart::AccessoryChain
+                | SemanticPart::CatEarLeft
+                | SemanticPart::CatEarRight
+                | SemanticPart::CatEarTuftLeft
+                | SemanticPart::CatEarTuftRight
+        )
     {
         return "rg_hair_front";
     }
@@ -1696,10 +1933,252 @@ fn select_render_group(sem: SemanticPart) -> &'static str {
 }
 
 // ============================================================================
+// SoulRig v5：3D 头部代理壳、顶点深度剖面与 2.5D 解剖学胶囊碰撞体生成
+// ============================================================================
+
+fn build_proxy_head_shell(face_rect: RectF) -> ProxyHeadShell {
+    let rx = (face_rect.width() * 0.52).max(24.0);
+    let ry = (face_rect.height() * 0.54).max(24.0);
+    let rz = (rx * 1.05).max(28.0);
+    ProxyHeadShell {
+        enabled: true,
+        center: [face_rect.cx(), face_rect.cy(), 0.0],
+        radii: [rx, ry, rz],
+        focal_length: (rx * 3.1).max(240.0),
+        max_yaw_deg: 50.0,
+        max_pitch_deg: 30.0,
+        rotation_scale: 0.44,
+        perspective_strength: 1.15,
+    }
+}
+
+/// 按语义为头部相关网格生成 3D 代理壳每顶点深度 `vertex_z` 与 `(depth_weight, view_depth_bias)`。
+/// 关键一致性：眼白/虹膜/瞳孔/高光/睫毛全部共享同一套眼眶前景凸面公式与权重，
+/// 既保证 ±50° 近远眼透视缩放比 ≥ 1.18，又保证瞳孔与眼白严格零脱框！
+fn compute_mesh_3d_depth_profile(
+    sem: SemanticPart,
+    positions: &[Point2],
+    face_rect: RectF,
+    shell: &ProxyHeadShell,
+) -> (Vec<f32>, f32, f32) {
+    let cx = shell.center[0];
+    let cy = shell.center[1];
+    let rx = shell.radii[0].max(20.0);
+    let ry = shell.radii[1].max(20.0);
+    let rz = shell.radii[2].max(20.0);
+
+    // 身体/四肢/裙摆/尾巴/颈部不受头部 3D 代理壳驱动
+    if sem.is_arm()
+        || sem.is_skirt()
+        || sem.is_tail()
+        || matches!(
+            sem,
+            SemanticPart::Body | SemanticPart::Neck | SemanticPart::NeckShadow
+        )
+    {
+        return (Vec::new(), 0.0, 0.0);
+    }
+
+    let is_eye_family = sem.is_eye_white()
+        || sem.is_eye_sclera_shadow()
+        || sem.is_eye_iris()
+        || sem.is_eye_pupil()
+        || sem.is_eye_highlight()
+        || sem.is_eye_lash()
+        || sem.is_eyelid_skin()
+        || sem.is_eyelid_crease()
+        || sem.is_eyebrow();
+
+    let (depth_weight, view_depth_bias) = if is_eye_family {
+        (0.78, 0.25)
+    } else if sem == SemanticPart::Nose {
+        (0.65, 0.45)
+    } else if sem.is_mouth_skin()
+        || sem.is_teeth()
+        || matches!(
+            sem,
+            SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
+        )
+    {
+        (0.55, 0.20)
+    } else if matches!(
+        sem,
+        SemanticPart::Face | SemanticPart::Blush | SemanticPart::HairShadow
+    ) {
+        (0.30, 0.0)
+    } else if sem.is_hair_front() {
+        (0.45, 0.30)
+    } else if sem.is_hair_side() {
+        (0.35, 0.15)
+    } else if matches!(sem, SemanticPart::Accessory | SemanticPart::AccessoryChain) {
+        (0.42, 0.35)
+    } else if matches!(
+        sem,
+        SemanticPart::CatEarBackLeft | SemanticPart::CatEarBackRight
+    ) {
+        (0.45, -0.32)
+    } else if sem.is_ear() || sem.is_cat_ear() {
+        (0.45, -0.15)
+    } else if sem.is_hair_back() {
+        (0.25, -0.50)
+    } else {
+        (0.0, 0.0)
+    };
+
+    if depth_weight <= 1e-5 {
+        return (Vec::new(), 0.0, 0.0);
+    }
+
+    let face_h = face_rect.height().max(24.0);
+    let mut vz = Vec::with_capacity(positions.len());
+    for &p in positions {
+        let u = ((p[0] - cx) / rx).clamp(-1.35, 1.35);
+        let v = ((p[1] - cy) / ry).clamp(-1.35, 1.35);
+        let dome = (1.0 - 0.62 * (u * u).min(1.4) - 0.50 * (v * v).min(1.4))
+            .max(0.08)
+            .sqrt();
+        let z = if is_eye_family {
+            // 眼眶凸面：近眼/远眼在不同 x 上具有清晰 Z 梯度，弱透视放大近眼、收敛远眼
+            let eye_dome = (1.0 - 0.55 * (u * u).min(1.3)).max(0.18).sqrt();
+            rz * (0.95 * eye_dome + 0.14)
+        } else if sem == SemanticPart::Nose {
+            let nose_t = ((p[1] - face_rect.y0) / face_h).clamp(0.0, 1.0);
+            rz * (1.05 + 0.25 * nose_t)
+        } else if sem.is_mouth_skin()
+            || sem.is_teeth()
+            || matches!(
+                sem,
+                SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
+            )
+        {
+            rz * (0.85 * dome + 0.16)
+        } else if matches!(
+            sem,
+            SemanticPart::Face | SemanticPart::Blush | SemanticPart::HairShadow
+        ) {
+            rz * 0.78 * dome
+        } else if sem.is_hair_front() {
+            rz * (0.82 * dome + 0.18)
+        } else if sem.is_hair_side() {
+            rz * (0.58 * dome)
+        } else if matches!(sem, SemanticPart::Accessory | SemanticPart::AccessoryChain) {
+            rz * (0.76 * dome + 0.16)
+        } else if matches!(
+            sem,
+            SemanticPart::CatEarBackLeft | SemanticPart::CatEarBackRight
+        ) {
+            -rz * 0.35
+        } else if sem.is_ear() || sem.is_cat_ear() {
+            -rz * 0.15
+        } else if sem.is_hair_back() {
+            -rz * (0.55 + 0.15 * dome)
+        } else {
+            0.0
+        };
+        vz.push(z);
+    }
+
+    (vz, depth_weight, view_depth_bias)
+}
+
+/// 自动构建 6 个 2.5D 解剖学胶囊碰撞体（头颅、左颊、右颊、左肩、右肩、躯干），防止头发/尾巴/裙摆穿模。
+fn build_anatomy_colliders(
+    face_rect: RectF,
+    body_rect: RectF,
+    left_pivots: PreciseArmPivots,
+    right_pivots: PreciseArmPivots,
+) -> Vec<CapsuleCollider2D> {
+    let fcx = face_rect.cx();
+    let fcy = face_rect.cy();
+    let fw = face_rect.width().max(32.0);
+    let fh = face_rect.height().max(32.0);
+    let bcx = body_rect.cx();
+    let bw = body_rect.width().max(48.0);
+    let bh = body_rect.height().max(64.0);
+
+    let sh_l = left_pivots
+        .shoulder
+        .unwrap_or([bcx + bw * 0.28, body_rect.y0 + bh * 0.14]);
+    let sh_r = right_pivots
+        .shoulder
+        .unwrap_or([bcx - bw * 0.28, body_rect.y0 + bh * 0.14]);
+
+    vec![
+        // 1. 头颅核心胶囊（紧致内收以防顶偏静息刘海与侧发锚点）
+        CapsuleCollider2D {
+            id: "col_head_core".into(),
+            name: "头颅碰撞胶囊".into(),
+            p0: [fcx, face_rect.y0 + fh * 0.30],
+            p1: [fcx, face_rect.y1 - fh * 0.24],
+            radius: (fw * 0.26).clamp(12.0, 76.0),
+            layer_mask: COLLIDER_MASK_HEAD,
+            z_depth: 0.2,
+            follow: ColliderFollow::Head,
+        },
+        // 2. 角色左颊（画面右侧）防侧发穿透脸颊
+        CapsuleCollider2D {
+            id: "col_cheek_l".into(),
+            name: "左颊碰撞胶囊".into(),
+            p0: [fcx + fw * 0.20, fcy + fh * 0.06],
+            p1: [fcx + fw * 0.16, face_rect.y1 - fh * 0.16],
+            radius: (fw * 0.13).clamp(8.0, 42.0),
+            layer_mask: COLLIDER_MASK_HEAD,
+            z_depth: 0.35,
+            follow: ColliderFollow::Head,
+        },
+        // 3. 角色右颊（画面左侧）防侧发穿透脸颊
+        CapsuleCollider2D {
+            id: "col_cheek_r".into(),
+            name: "右颊碰撞胶囊".into(),
+            p0: [fcx - fw * 0.20, fcy + fh * 0.06],
+            p1: [fcx - fw * 0.16, face_rect.y1 - fh * 0.16],
+            radius: (fw * 0.13).clamp(8.0, 42.0),
+            layer_mask: COLLIDER_MASK_HEAD,
+            z_depth: 0.35,
+            follow: ColliderFollow::Head,
+        },
+        // 4. 角色左肩（画面右侧）防披发穿肩
+        CapsuleCollider2D {
+            id: "col_shoulder_l".into(),
+            name: "左肩碰撞胶囊".into(),
+            p0: [bcx + bw * 0.10, sh_l[1]],
+            p1: [sh_l[0], sh_l[1] + 10.0],
+            radius: (bw * 0.11).clamp(10.0, 44.0),
+            layer_mask: COLLIDER_MASK_SHOULDER,
+            z_depth: 0.0,
+            follow: ColliderFollow::Body,
+        },
+        // 5. 角色右肩（画面左侧）防披发穿肩
+        CapsuleCollider2D {
+            id: "col_shoulder_r".into(),
+            name: "右肩碰撞胶囊".into(),
+            p0: [bcx - bw * 0.10, sh_r[1]],
+            p1: [sh_r[0], sh_r[1] + 10.0],
+            radius: (bw * 0.11).clamp(10.0, 44.0),
+            layer_mask: COLLIDER_MASK_SHOULDER,
+            z_depth: 0.0,
+            follow: ColliderFollow::Body,
+        },
+        // 6. 躯干核心胶囊（胸腔至腰腹，防长发/尾巴/裙摆穿身）
+        CapsuleCollider2D {
+            id: "col_torso".into(),
+            name: "躯干碰撞胶囊".into(),
+            p0: [bcx, body_rect.y0 + bh * 0.20],
+            p1: [bcx, body_rect.y0 + bh * 0.68],
+            radius: (bw * 0.18).clamp(14.0, 72.0),
+            layer_mask: COLLIDER_MASK_BODY,
+            z_depth: -0.1,
+            follow: ColliderFollow::Body,
+        },
+    ]
+}
+
+// ============================================================================
 // Deformer 构造器
 // ============================================================================
 
-/// 广角转头平滑增益曲线：在 `±30°` 内与标准 1:1 对齐，在 `30°..40°` 温和延展防折叠塌脸。
+/// 广角转头平滑增益曲线（SoulRig v5 拓宽至 ±50°）：在 `±30°` 内与标准 1:1 对齐，
+/// 在 `30°..50°` 温和延展防折叠塌脸。
 #[inline]
 fn wide_angle_x_factor(deg: f32) -> f32 {
     let norm = deg / 30.0;
@@ -1707,7 +2186,7 @@ fn wide_angle_x_factor(deg: f32) -> f32 {
     let curved = if mag <= 1.0 {
         mag
     } else {
-        1.0 + (mag - 1.0) * 0.72
+        1.0 + (mag - 1.0) * 0.64
     };
     norm.signum() * curved
 }
@@ -2525,7 +3004,7 @@ fn build_neck_follow_deformer(rect: RectF, face_rect: RectF, turn: f32) -> Defor
     let cols = 3;
     let rows = 4;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, 0.0, 40.0];
+    let x_axis = vec![-50.0, 0.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
@@ -2589,11 +3068,15 @@ fn build_head_container_deformer(rect: RectF, face_rect: RectF, turn: f32) -> De
     let cols = 3;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
     let shift_x = face_rect.width() * 0.030 * turn;
     let shift_y = face_rect.height() * 0.028 * turn;
@@ -2631,17 +3114,18 @@ fn build_head_container_deformer(rect: RectF, face_rect: RectF, turn: f32) -> De
     }
 }
 
-/// 护眼不塌脸广角 ±40° 伪 3D 转头（SoulRig v3：与五官/前发/侧发完全同源的 3D 半椭球曲面）：
+/// 护眼不塌脸广角 ±50° 伪 3D 转头（SoulRig v5：`SphericalArc` 抗弦塌陷 + 3D 代理壳弱透视叠加）：
 fn build_face_nine_pose_deformer(rect: RectF, eyes_rect: RectF, turn: f32) -> DeformerNode {
     let cols = 5;
     let rows = 5;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
-    );
+    )
+    .with_interpolation(InterpolationMode::SphericalArc, Some([rect.cx(), rect.cy()]));
 
     let cx = rect.cx();
     let cy = rect.cy();
@@ -2651,7 +3135,7 @@ fn build_face_nine_pose_deformer(rect: RectF, eyes_rect: RectF, turn: f32) -> De
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
-        let wide_extra = ((deg_x.abs() - 30.0) / 10.0).clamp(0.0, 1.0);
+        let wide_extra = ((deg_x.abs() - 30.0) / 20.0).clamp(0.0, 1.0);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for p in &mut pts {
@@ -2683,29 +3167,34 @@ fn build_face_nine_pose_deformer(rect: RectF, eyes_rect: RectF, turn: f32) -> De
     }
 }
 
-/// 眼部视差根 Deformer（SoulRig v3：与 FaceNinePose 共享同一 3D 球面投影，眼白/睫毛/虹膜严格贴脸零错位！）
+/// 眼部视差根 Deformer（SoulRig v5：与 `ProxyHeadShell` 协同工作，2D 美学微调 + 3D 弱透视近远眼缩放比 ≥ 1.18！）
 fn build_eyes_root_deformer(rect: RectF, face_rect: RectF, turn: f32) -> DeformerNode {
     let cols = 5;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     let cx = face_rect.cx();
     let rx = (face_rect.width() * 0.52).max(20.0);
+    // 主 3D 弱透视由 ProxyHeadShell 承载，此处保留 0.55x 温和 2D 美学微调，确保双眼跨度不塌陷且近远眼透视饱满
+    let aesthetic_turn = turn * 0.55;
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for p in &mut pts {
                 let u = ((p[0] - cx) / rx).clamp(-1.0, 1.0);
-                // 位于脸颊表面前方 3D 凸面深度 z≈1.14，保持清晰立体前景视差且远侧眼自然收窄不越出脸颊！
                 let z_eye = (1.0 - 0.32 * u * u).max(0.62).sqrt() * 1.12 + 0.08;
-                *p = project_head_sphere(*p, face_rect, z_eye, ax, ay, turn, 0.14);
+                *p = project_head_sphere(*p, face_rect, z_eye, ax, ay, aesthetic_turn, 0.14);
             }
             grid.insert(vec![ix, iy], pts);
         }
@@ -2732,11 +3221,15 @@ fn build_nose_parallax_deformer(rect: RectF, face_rect: RectF, turn: f32) -> Def
     let cols = 3;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
@@ -2784,11 +3277,15 @@ fn build_ear_parallax_deformer(
     let cols = 3;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
     let side_sign = if is_char_left { 1.0f32 } else { -1.0f32 };
     let ear_w = rect.width().max(10.0);
@@ -2838,7 +3335,7 @@ fn build_iris_preserve_deformer(
     let cols = 5;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
@@ -2995,11 +3492,15 @@ fn build_facial_feature_parallax_deformer(
     let cols = 3;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
@@ -3034,11 +3535,15 @@ fn build_hair_front_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp:
     let cols = 5;
     let rows = 4;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
@@ -3116,11 +3621,15 @@ fn build_hair_side_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
     let cols = 5;
     let rows = 5;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
@@ -3232,18 +3741,22 @@ fn build_hair_back_deformer(rect: RectF, face_rect: RectF, turn: f32, hair_amp: 
     let cols = 5;
     let rows = 5;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
     let back_shift_x = -face_rect.width() * 0.095 * turn;
     let back_shift_y = -face_rect.height() * 0.055 * turn;
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
         let ax = wide_angle_x_factor(deg_x);
-        let wide_extra = ((deg_x.abs() - 30.0) / 10.0).clamp(0.0, 1.0);
+        let wide_extra = ((deg_x.abs() - 30.0) / 20.0).clamp(0.0, 1.0);
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for r in 0..rows {
@@ -3382,11 +3895,15 @@ fn build_accessory_deformer(rect: RectF, face_rect: RectF, turn: f32, acc_amp: f
     let cols = 3;
     let rows = 3;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
@@ -3449,11 +3966,15 @@ fn build_accessory_chain_deformer(
     let cols = 3;
     let rows = 5;
     let rest = make_rect_grid(rect, cols, rows);
-    let x_axis = vec![-40.0, -20.0, 0.0, 20.0, 40.0];
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
     let y_axis = vec![-30.0, 0.0, 30.0];
     let mut grid = KeyGrid::new(
         vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
         vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
     );
 
     for (ix, &deg_x) in x_axis.iter().enumerate() {
@@ -3498,6 +4019,232 @@ fn build_accessory_chain_deformer(
                 ref_value: 0.0,
                 peak_value: 1.0,
                 limit: BlendLimit::new(-1.4, 1.4),
+                delta,
+                quad_delta: Some(quad),
+            }],
+        },
+    }
+}
+
+/// SoulRig v5：单侧猫耳立体视差 + 灵动压耳/弹性颤动 Deformer（底部耳根贴紧头顶，耳尖弧形摆动）。
+fn build_cat_ear_deformer(
+    id: &str,
+    name: &str,
+    rect: RectF,
+    face_rect: RectF,
+    is_char_left: bool,
+    turn: f32,
+    acc_amp: f32,
+) -> DeformerNode {
+    let cols = 3;
+    let rows = 4;
+    let rest = make_rect_grid(rect, cols, rows);
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
+    let y_axis = vec![-30.0, 0.0, 30.0];
+    let mut grid = KeyGrid::new(
+        vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
+        vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
+    );
+    let side_sign = if is_char_left { 1.0f32 } else { -1.0f32 };
+
+    for (ix, &deg_x) in x_axis.iter().enumerate() {
+        let ax = wide_angle_x_factor(deg_x);
+        for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+            let mut pts = rest.clone();
+            for r in 0..rows {
+                // r = 0 为耳尖，r = rows - 1 为耳根
+                let tip_w = (1.0 - r as f32 / (rows - 1) as f32).powf(1.3);
+                let z = 0.20 + 0.18 * tip_w;
+                for c in 0..cols {
+                    let p = &mut pts[r * cols + c];
+                    *p = project_head_sphere(*p, face_rect, z, ax, ay, turn, 0.24);
+                }
+            }
+            grid.insert(vec![ix, iy], pts);
+        }
+    }
+
+    // 物理弹性摆动 + 压耳弧线（耳根 r == rows-1 钉死不动）
+    let sway_px = 18.0 * acc_amp;
+    let len_h = rect.height().max(28.0);
+    let mut delta = vec![[0.0f32, 0.0f32]; cols * rows];
+    let mut quad = vec![[0.0f32, 0.0f32]; cols * rows];
+    for r in 0..rows {
+        let tip_w = (1.0 - r as f32 / (rows - 1) as f32).powf(1.5);
+        let dx = sway_px * tip_w;
+        let dy_press = 0.35 * (dx * dx) / len_h + 4.0 * tip_w * acc_amp;
+        for c in 0..cols {
+            let idx = r * cols + c;
+            delta[idx] = [dx * side_sign, 5.5 * tip_w * acc_amp];
+            quad[idx] = [0.0, dy_press];
+        }
+    }
+
+    let param_id = if is_char_left {
+        PARAM_CAT_EAR_L
+    } else {
+        PARAM_CAT_EAR_R
+    };
+    DeformerNode {
+        id: id.into(),
+        name: name.into(),
+        parent_id: Some("def_head_container".into()),
+        depth: 6,
+        enabled: true,
+        kind: DeformerKind::Warp {
+            cols,
+            rows,
+            rest_points: rest,
+            key_grid: grid,
+            blend_bindings: vec![BlendBinding {
+                id: format!("{id}_twitch"),
+                param_id: param_id.into(),
+                ref_value: 0.0,
+                peak_value: 1.0,
+                limit: BlendLimit::new(-1.35, 1.35),
+                delta,
+                quad_delta: Some(quad),
+            }],
+        },
+    }
+}
+
+/// SoulRig v5：蓬松大尾巴三段级联 Deformer（`def_tail_root -> def_tail_mid -> def_tail_tip`）。
+fn build_tail_chain_deformers(
+    root_rect: RectF,
+    mid_rect: RectF,
+    tip_rect: RectF,
+    amp: f32,
+) -> (DeformerNode, DeformerNode, DeformerNode) {
+    let make_seg = |id: &str,
+                    name: &str,
+                    parent: &str,
+                    depth: usize,
+                    rect: RectF,
+                    param: &str,
+                    sway_px: f32|
+     -> DeformerNode {
+        let cols = 3;
+        let rows = 4;
+        let rest = make_rect_grid(rect.expand(12.0, 12.0), cols, rows);
+        let len_h = rect.height().max(36.0);
+        let mut delta = vec![[0.0f32, 0.0f32]; cols * rows];
+        let mut quad = vec![[0.0f32, 0.0f32]; cols * rows];
+        for r in 0..rows {
+            let t = r as f32 / (rows - 1) as f32;
+            let curve = t.powf(1.45);
+            let dx = sway_px * curve;
+            let dy_arc = -0.38 * (dx * dx) / len_h;
+            for c in 0..cols {
+                delta[r * cols + c] = [dx, 0.0];
+                quad[r * cols + c] = [0.0, dy_arc];
+            }
+        }
+        DeformerNode {
+            id: id.into(),
+            name: name.into(),
+            parent_id: Some(parent.into()),
+            depth,
+            enabled: true,
+            kind: DeformerKind::Warp {
+                cols,
+                rows,
+                rest_points: rest,
+                key_grid: KeyGrid::empty(),
+                blend_bindings: vec![BlendBinding {
+                    id: format!("{id}_sway"),
+                    param_id: param.into(),
+                    ref_value: 0.0,
+                    peak_value: 1.0,
+                    limit: BlendLimit::new(-1.4, 1.4),
+                    delta,
+                    quad_delta: Some(quad),
+                }],
+            },
+        }
+    };
+
+    let d_root = make_seg(
+        "def_tail_root",
+        "TailRoot",
+        "def_body_breath",
+        4,
+        root_rect,
+        PARAM_TAIL_SWAY_1,
+        24.0 * amp,
+    );
+    let d_mid = make_seg(
+        "def_tail_mid",
+        "TailMid",
+        "def_tail_root",
+        5,
+        mid_rect,
+        PARAM_TAIL_SWAY_2,
+        34.0 * amp,
+    );
+    let d_tip = make_seg(
+        "def_tail_tip",
+        "TailTip",
+        "def_tail_mid",
+        6,
+        tip_rect,
+        PARAM_TAIL_SWAY_3,
+        42.0 * amp,
+    );
+    (d_root, d_mid, d_tip)
+}
+
+/// SoulRig v5：多层荷叶边裙摆错相二级 Warp Deformer（腰线钉死，下摆波浪飘摆 + 对称弧长收起）。
+#[allow(clippy::too_many_arguments)]
+fn build_skirt_ruffle_deformer(
+    id: &str,
+    name: &str,
+    parent_id: &str,
+    depth: usize,
+    rect: RectF,
+    param_id: &str,
+    sway_px: f32,
+    wave_gain: f32,
+) -> DeformerNode {
+    let cols = 5;
+    let rows = 4;
+    let rest = make_rect_grid(rect, cols, rows);
+    let len_h = rect.height().max(32.0);
+    let mut delta = vec![[0.0f32, 0.0f32]; cols * rows];
+    let mut quad = vec![[0.0f32, 0.0f32]; cols * rows];
+    for r in 1..rows {
+        let t = r as f32 / (rows - 1) as f32;
+        let curve = t.powf(1.65);
+        let dx_base = sway_px * curve;
+        let dy_arc = -0.36 * (dx_base * dx_base) / len_h;
+        for c in 0..cols {
+            let u = c as f32 / (cols - 1) as f32 - 0.5;
+            let flutter_y = -(u * std::f32::consts::PI).sin() * 5.0 * wave_gain * curve;
+            delta[r * cols + c] = [dx_base * (1.0 + 0.16 * u.abs()), flutter_y];
+            quad[r * cols + c] = [0.0, dy_arc];
+        }
+    }
+    DeformerNode {
+        id: id.into(),
+        name: name.into(),
+        parent_id: Some(parent_id.into()),
+        depth,
+        enabled: true,
+        kind: DeformerKind::Warp {
+            cols,
+            rows,
+            rest_points: rest,
+            key_grid: KeyGrid::empty(),
+            blend_bindings: vec![BlendBinding {
+                id: format!("{id}_sway"),
+                param_id: param_id.into(),
+                ref_value: 0.0,
+                peak_value: 1.0,
+                limit: BlendLimit::new(-1.35, 1.35),
                 delta,
                 quad_delta: Some(quad),
             }],
@@ -3656,19 +4403,27 @@ fn apply_dynamic_draw_order(mesh: &mut ArtMesh, base_order: i32, max_base_draw_o
         (max_base_draw_order + 20 + side_bias + local_rel).max(base_order + 80)
     };
     match mesh.semantic {
-        SemanticPart::EarLeft => {
-            let mut g = KeyGrid::new(vec![PARAM_ANGLE_X.into()], vec![vec![-30.0, 0.0, 30.0]]);
+        SemanticPart::EarLeft
+        | SemanticPart::CatEarLeft
+        | SemanticPart::CatEarBackLeft
+        | SemanticPart::CatEarTuftLeft => {
+            let mut g = KeyGrid::new(vec![PARAM_ANGLE_X.into()], vec![vec![-50.0, 0.0, 50.0]]);
             g.insert(vec![0], (base_order + 18) as f32); // 右转头，角色左耳(画面右)露出到前景
             g.insert(vec![1], base_order as f32);
             g.insert(vec![2], (base_order - 28).max(1) as f32); // 左转头，角色左耳退到脑后
             mesh.draw_order_grid = Some(g);
+            mesh.draw_order_hysteresis = 1.5;
         }
-        SemanticPart::EarRight => {
-            let mut g = KeyGrid::new(vec![PARAM_ANGLE_X.into()], vec![vec![-30.0, 0.0, 30.0]]);
+        SemanticPart::EarRight
+        | SemanticPart::CatEarRight
+        | SemanticPart::CatEarBackRight
+        | SemanticPart::CatEarTuftRight => {
+            let mut g = KeyGrid::new(vec![PARAM_ANGLE_X.into()], vec![vec![-50.0, 0.0, 50.0]]);
             g.insert(vec![0], (base_order - 28).max(1) as f32); // 右转头，角色右耳退到脑后
             g.insert(vec![1], base_order as f32);
             g.insert(vec![2], (base_order + 18) as f32); // 左转头，角色右耳(画面左)露出到前景
             mesh.draw_order_grid = Some(g);
+            mesh.draw_order_hysteresis = 1.5;
         }
         SemanticPart::ArmForearmLeft
         | SemanticPart::SleeveCuffLeft
@@ -3696,6 +4451,7 @@ fn apply_dynamic_draw_order(mesh: &mut ArtMesh, base_order: i32, max_base_draw_o
                 }
             }
             mesh.draw_order_grid = Some(g);
+            mesh.draw_order_hysteresis = 1.5;
         }
         SemanticPart::ArmForearmRight
         | SemanticPart::SleeveCuffRight
@@ -3723,6 +4479,7 @@ fn apply_dynamic_draw_order(mesh: &mut ArtMesh, base_order: i32, max_base_draw_o
                 }
             }
             mesh.draw_order_grid = Some(g);
+            mesh.draw_order_hysteresis = 1.5;
         }
         _ => {}
     }
@@ -4725,6 +5482,12 @@ fn build_physics_groups(
     accessory_rect: RectF,
     accessory_chain_rect: Option<RectF>,
     skirt_rect: Option<RectF>,
+    skirt_ruffle_outer_rect: Option<RectF>,
+    skirt_ruffle_mid_rect: Option<RectF>,
+    skirt_ruffle_inner_rect: Option<RectF>,
+    cat_ear_l_rect: Option<RectF>,
+    cat_ear_r_rect: Option<RectF>,
+    tail_rect: Option<RectF>,
     has_left_arm: bool,
     has_right_arm: bool,
     sleeve_cuff_l_rect: Option<RectF>,
@@ -4762,6 +5525,9 @@ fn build_physics_groups(
             max_angle_rad: 1.05,
             y_bounce_stiffness: 34.0,
             y_bounce_damping: 6.2 * damp,
+            bending_compliance: 0.65,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [hair_front_rect.cx(), hair_front_rect.y0 + 18.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.65, PhysicsInputType::X, false),
@@ -4791,6 +5557,9 @@ fn build_physics_groups(
             max_angle_rad: 1.15,
             y_bounce_stiffness: 28.0,
             y_bounce_damping: 5.4 * damp,
+            bending_compliance: 0.55,
+            rest_angles: Vec::new(),
+            collision_mask: COLLIDER_MASK_HEAD | COLLIDER_MASK_SHOULDER,
             anchor_canvas: [hair_side_rect.x0 + hair_side_rect.width() * 0.78, hair_side_rect.y0 + 24.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.85, PhysicsInputType::X, false),
@@ -4821,6 +5590,9 @@ fn build_physics_groups(
             max_angle_rad: 1.15,
             y_bounce_stiffness: 26.5,
             y_bounce_damping: 5.8 * damp,
+            bending_compliance: 0.55,
+            rest_angles: Vec::new(),
+            collision_mask: COLLIDER_MASK_HEAD | COLLIDER_MASK_SHOULDER,
             anchor_canvas: [hair_side_rect.x0 + hair_side_rect.width() * 0.22, hair_side_rect.y0 + 24.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.88, PhysicsInputType::X, false),
@@ -4851,6 +5623,9 @@ fn build_physics_groups(
             max_angle_rad: 1.22,
             y_bounce_stiffness: 22.0,
             y_bounce_damping: 4.8 * damp,
+            bending_compliance: 0.85,
+            rest_angles: Vec::new(),
+            collision_mask: COLLIDER_MASK_SHOULDER,
             anchor_canvas: [hair_back_rect.x0 + hair_back_rect.width() * 0.76, face_rect.y0 + 30.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.92, PhysicsInputType::X, false),
@@ -4883,6 +5658,9 @@ fn build_physics_groups(
             max_angle_rad: 1.18,
             y_bounce_stiffness: 20.0,
             y_bounce_damping: 5.0 * damp,
+            bending_compliance: 1.0,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [hair_back_rect.cx(), face_rect.y0 + 26.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.96, PhysicsInputType::X, false),
@@ -4915,6 +5693,9 @@ fn build_physics_groups(
             max_angle_rad: 1.22,
             y_bounce_stiffness: 23.0,
             y_bounce_damping: 4.9 * damp,
+            bending_compliance: 0.85,
+            rest_angles: Vec::new(),
+            collision_mask: COLLIDER_MASK_SHOULDER,
             anchor_canvas: [hair_back_rect.x0 + hair_back_rect.width() * 0.24, face_rect.y0 + 30.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.94, PhysicsInputType::X, false),
@@ -4947,6 +5728,9 @@ fn build_physics_groups(
             max_angle_rad: 0.85,
             y_bounce_stiffness: 68.0,
             y_bounce_damping: 7.2 * damp,
+            bending_compliance: 0.0,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [eyes_rect.cx(), eyes_rect.cy()],
             inputs: vec![
                 pin(PARAM_EYE_BALL_X, 1.35, PhysicsInputType::X, false),
@@ -4976,6 +5760,9 @@ fn build_physics_groups(
             max_angle_rad: 0.95,
             y_bounce_stiffness: 42.0,
             y_bounce_damping: 6.8 * damp,
+            bending_compliance: 0.18,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [accessory_rect.cx(), accessory_rect.cy()],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 0.70, PhysicsInputType::X, false),
@@ -5003,6 +5790,9 @@ fn build_physics_groups(
             max_angle_rad: 1.25,
             y_bounce_stiffness: 32.0,
             y_bounce_damping: 4.5 * damp,
+            bending_compliance: 1.2,
+            rest_angles: Vec::new(),
+            collision_mask: COLLIDER_MASK_HEAD,
             anchor_canvas: [acr.cx(), acr.y0 + 6.0],
             inputs: vec![
                 pin(PARAM_ANGLE_X, 1.05, PhysicsInputType::X, false),
@@ -5032,6 +5822,9 @@ fn build_physics_groups(
             max_angle_rad: 1.10,
             y_bounce_stiffness: 30.0,
             y_bounce_damping: 5.5 * damp,
+            bending_compliance: 0.35,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [cr.cx(), cr.y0 + 8.0],
             inputs: vec![
                 pin(PARAM_ARM_L_SHOULDER, 1.25, PhysicsInputType::Angle, false),
@@ -5058,6 +5851,9 @@ fn build_physics_groups(
             max_angle_rad: 1.10,
             y_bounce_stiffness: 30.0,
             y_bounce_damping: 5.7 * damp,
+            bending_compliance: 0.35,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [cr.cx(), cr.y0 + 8.0],
             inputs: vec![
                 pin(PARAM_ARM_R_SHOULDER, 1.25, PhysicsInputType::Angle, true),
@@ -5085,6 +5881,9 @@ fn build_physics_groups(
             max_angle_rad: 1.15,
             y_bounce_stiffness: 24.0,
             y_bounce_damping: 5.0 * damp,
+            bending_compliance: 0.42,
+            rest_angles: Vec::new(),
+            collision_mask: 0,
             anchor_canvas: [sr.cx(), sr.y0 + 12.0],
             inputs: vec![
                 pin(PARAM_BODY_ANGLE_X, 1.15, PhysicsInputType::X, false),
@@ -5105,6 +5904,159 @@ fn build_physics_groups(
                 PhysicsParticle { mobility: 1.20 * flex, delay: 1.12, acceleration: 1.45, radius: 28.0 },
             ],
         });
+    }
+
+    // 9. SoulRig v5：猫耳左右独立 XPBD 高弹性弯曲物理链
+    if let Some(cel) = cat_ear_l_rect {
+        groups.push(PhysicsGroup {
+            id: "phys_cat_ear_l".into(),
+            name: "左猫耳 XPBD 弹性物理链".into(),
+            gravity: [0.0, -0.85 * grav],
+            wind: [0.0, 0.0],
+            damping: 6.4 * damp,
+            max_angle_rad: 0.75,
+            y_bounce_stiffness: 48.0,
+            y_bounce_damping: 6.2 * damp,
+            bending_compliance: 0.04,
+            rest_angles: vec![0.0, 0.14, 0.08],
+            collision_mask: 0,
+            anchor_canvas: [cel.cx(), cel.y1 - 6.0],
+            inputs: vec![
+                pin(PARAM_ANGLE_X, 0.85, PhysicsInputType::X, false),
+                pin(PARAM_ANGLE_Y, 0.90, PhysicsInputType::Y, false),
+                pin(PARAM_ANGLE_Z, 1.15, PhysicsInputType::Angle, false),
+                pin(PARAM_BODY_POS_Y, 0.95, PhysicsInputType::Y, false),
+            ],
+            outputs: vec![pout(PARAM_CAT_EAR_L, 2, 2.3 * acc_b, PhysicsOutputType::Angle)],
+            particles: vec![
+                PhysicsParticle { mobility: 0.0, delay: 1.0, acceleration: 1.0, radius: 0.0 },
+                PhysicsParticle { mobility: 1.05 * acc_b, delay: 0.65, acceleration: 1.75, radius: 16.0 },
+                PhysicsParticle { mobility: 1.20 * acc_b, delay: 0.78, acceleration: 1.95, radius: 18.0 },
+            ],
+        });
+    }
+    if let Some(cer) = cat_ear_r_rect {
+        groups.push(PhysicsGroup {
+            id: "phys_cat_ear_r".into(),
+            name: "右猫耳 XPBD 弹性物理链".into(),
+            gravity: [0.0, -0.85 * grav],
+            wind: [0.0, 0.0],
+            damping: 6.7 * damp,
+            max_angle_rad: 0.75,
+            y_bounce_stiffness: 46.0,
+            y_bounce_damping: 6.5 * damp,
+            bending_compliance: 0.04,
+            rest_angles: vec![0.0, -0.14, -0.08],
+            collision_mask: 0,
+            anchor_canvas: [cer.cx(), cer.y1 - 6.0],
+            inputs: vec![
+                pin(PARAM_ANGLE_X, 0.88, PhysicsInputType::X, false),
+                pin(PARAM_ANGLE_Y, 0.90, PhysicsInputType::Y, false),
+                pin(PARAM_ANGLE_Z, 1.18, PhysicsInputType::Angle, false),
+                pin(PARAM_BODY_POS_Y, 0.95, PhysicsInputType::Y, false),
+            ],
+            outputs: vec![pout(PARAM_CAT_EAR_R, 2, 2.35 * acc_b, PhysicsOutputType::Angle)],
+            particles: vec![
+                PhysicsParticle { mobility: 0.0, delay: 1.0, acceleration: 1.0, radius: 0.0 },
+                PhysicsParticle { mobility: 1.05 * acc_b, delay: 0.68, acceleration: 1.75, radius: 16.0 },
+                PhysicsParticle { mobility: 1.22 * acc_b, delay: 0.80, acceleration: 1.95, radius: 18.0 },
+            ],
+        });
+    }
+
+    // 10. SoulRig v5：蓬松大尾巴 4 段 XPBD 高回弹弯曲 + 躯干防穿模物理链
+    if let Some(tr) = tail_rect {
+        groups.push(PhysicsGroup {
+            id: "phys_tail".into(),
+            name: "蓬松大尾巴 XPBD 物理链".into(),
+            gravity: [0.0, 0.75 * grav],
+            wind: [0.0, 0.0],
+            damping: 4.2 * damp,
+            max_angle_rad: 1.10,
+            y_bounce_stiffness: 32.0,
+            y_bounce_damping: 5.0 * damp,
+            bending_compliance: 0.08,
+            rest_angles: vec![0.0, 0.22, 0.18, -0.12],
+            collision_mask: COLLIDER_MASK_BODY,
+            anchor_canvas: [tr.cx(), tr.y0 + 16.0],
+            inputs: vec![
+                pin(PARAM_BODY_ANGLE_X, 1.25, PhysicsInputType::X, false),
+                pin(PARAM_BODY_ANGLE_Z, 1.05, PhysicsInputType::Angle, false),
+                pin(PARAM_BODY_POS_X, 1.15, PhysicsInputType::X, false),
+                pin(PARAM_BODY_POS_Y, 0.90, PhysicsInputType::Y, false),
+            ],
+            outputs: vec![
+                pout(PARAM_TAIL_SWAY_1, 1, 1.85 * flex, PhysicsOutputType::Angle),
+                pout(PARAM_TAIL_SWAY_2, 2, 2.15 * flex, PhysicsOutputType::Angle),
+                pout(PARAM_TAIL_SWAY_3, 3, 2.45 * flex, PhysicsOutputType::Angle),
+            ],
+            particles: vec![
+                PhysicsParticle { mobility: 0.0, delay: 1.0, acceleration: 1.0, radius: 0.0 },
+                PhysicsParticle { mobility: 0.95 * flex, delay: 0.78, acceleration: 1.35, radius: 28.0 },
+                PhysicsParticle { mobility: 1.12 * flex, delay: 0.94, acceleration: 1.50, radius: 32.0 },
+                PhysicsParticle { mobility: 1.28 * flex, delay: 1.12, acceleration: 1.65, radius: 34.0 },
+            ],
+        });
+    }
+
+    // 11. SoulRig v5：多层荷叶边（外/中/内）错相 XPBD 物理组
+    for (rect_opt, id, name, param_id, damp_mul, comp, delay_off) in [
+        (
+            skirt_ruffle_outer_rect,
+            "phys_skirt_ruffle_outer",
+            "外层荷叶边物理链",
+            PARAM_SKIRT_RUFFLE_OUTER,
+            4.4,
+            0.22,
+            0.0,
+        ),
+        (
+            skirt_ruffle_mid_rect,
+            "phys_skirt_ruffle_mid",
+            "中层荷叶边物理链",
+            PARAM_SKIRT_RUFFLE_MID,
+            5.0,
+            0.30,
+            0.12,
+        ),
+        (
+            skirt_ruffle_inner_rect,
+            "phys_skirt_ruffle_inner",
+            "内层荷叶边物理链",
+            PARAM_SKIRT_RUFFLE_INNER,
+            5.6,
+            0.40,
+            0.22,
+        ),
+    ] {
+        if let Some(rr) = rect_opt {
+            groups.push(PhysicsGroup {
+                id: id.into(),
+                name: name.into(),
+                gravity: [0.0, 1.0 * grav],
+                wind: [0.0, 0.0],
+                damping: damp_mul * damp,
+                max_angle_rad: 1.05,
+                y_bounce_stiffness: 28.0,
+                y_bounce_damping: 5.4 * damp,
+                bending_compliance: comp,
+                rest_angles: Vec::new(),
+                collision_mask: 0,
+                anchor_canvas: [rr.cx(), rr.y0 + 10.0],
+                inputs: vec![
+                    pin(PARAM_BODY_ANGLE_X, 1.10, PhysicsInputType::X, false),
+                    pin(PARAM_BODY_POS_X, 1.20, PhysicsInputType::X, false),
+                    pin(PARAM_BODY_POS_Y, 0.90, PhysicsInputType::Y, false),
+                    pin(PARAM_BODY_ANGLE_Z, 0.85, PhysicsInputType::Angle, false),
+                ],
+                outputs: vec![pout(param_id, 2, 2.20 * flex, PhysicsOutputType::Angle)],
+                particles: vec![
+                    PhysicsParticle { mobility: 0.0, delay: 1.0, acceleration: 1.0, radius: 0.0 },
+                    PhysicsParticle { mobility: 0.95 * flex, delay: 0.82 + delay_off, acceleration: 1.30, radius: 20.0 },
+                    PhysicsParticle { mobility: 1.15 * flex, delay: 0.98 + delay_off, acceleration: 1.45, radius: 24.0 },
+                ],
+            });
+        }
     }
 
     groups

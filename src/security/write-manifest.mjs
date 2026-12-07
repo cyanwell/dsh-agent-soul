@@ -226,6 +226,22 @@ export const MCP_WRITE_MANIFEST = {
       + '不落盘；两者都没有就回 QQ_STATE_UNCACHED —— 不会为了「有东西可读」去写一份缓存文件',
   },
 
+  // —— Aurabot 全局联动工具面（仅当内置 Aurabot 挂载且面板 bridge.dshTools=true 时动态暴露）——
+  aurabot_status: {
+    kind: 'read',
+    why: 'src/aurabot/src/core/bridge.js ops.info()：只读返回内置 Aurabot 在线态/开关/心情/已加载模块清单，不写盘、不发消息',
+  },
+  aurabot_qq_send: {
+    kind: 'write',
+    on: '*',
+    why: 'src/aurabot/src/core/bridge.js ops.send() → hub.deliver()：经白名单/总开关/试运行/outbox 向目标 QQ 好友或群发送真实外部消息',
+  },
+  aurabot_call: {
+    kind: 'write',
+    on: '*',
+    why: 'src/aurabot/src/core/bridge.js ops.call()：可调用 Aurabot 模块导出方法（含记忆写入/模块状态修改等副作用），统一按 write 管控',
+  },
+
   // —— 跨平台联邦通信协作（4 个一等工具）——
   soul_federation_peers: {
     kind: 'read',
@@ -336,6 +352,8 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/avatars/active': '切换当前 Live2D 角色或默认舞台模式：写 <dataDir>/avatars/state.json',
   'POST /api/avatars/import': '导入 Live2D / 2.5D 角色立绘资源：写 <dataDir>/avatars/<id>/',
   'DELETE /api/avatars': '删除用户导入的角色立绘目录',
+  'POST /api/themes/active': '切换激活主题与视觉覆盖参数：原子写 <dataDir>/themes/state.json（并按需联动 <dataDir>/avatars/state.json）',
+  'POST /api/themes/import': '校验并导入自定义主题包与图片资产：写 <dataDir>/themes/<id>/',
   // ★ v1.4.0：插件微内核 / 原生 Harness / 跨平台联邦 / 双核自愈与 Rust 代理写面
   'POST /api/plugins/discover': '重新扫描并登记用户插件目录',
   'POST /api/plugins/scaffold': '在 <dataDir>/plugins/<id>/ 下创建热加载插件脚手架',
@@ -431,6 +449,12 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/kill$/,
     why: '统一安全终止 Swarm / Committee 指定成员或解散整个团队并记录审计事件',
   },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/themes/:id',
+    pattern: /^\/api\/themes\/[^/]+$/,
+    why: '删除用户自定义主题包目录 <dataDir>/themes/<id>（内置主题返回 403 不可删除）',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
@@ -503,6 +527,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/artifacts', '/api/p/soul-swarm/swarms',
   '/api/team/overview', '/api/team/instances',
   '/api/cognitive/overview', '/api/cognitive/timeline',
+  // ★ v2.4：主题中心页面与注册表只读视图（含资产 /api/themes/asset/:id/:file 与导出 /api/themes/export/:id）
+  '/themes', '/api/themes',
 ];
 
 /**

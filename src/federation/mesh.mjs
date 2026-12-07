@@ -254,7 +254,8 @@ const DEFAULT_WS_TIMEOUT_MS = 5000;
 
 const EXTRA_PLATFORM_LABELS = Object.freeze({
   mobile: 'Mobile Companion',
-  aurabot: 'Aurabot',
+  aurabot: 'Aurabot (QQ)',
+  native: 'AgentSoul Native',
   'agent-soul': 'AgentSoul Core',
   soul: 'AgentSoul Instance',
 });
@@ -280,6 +281,7 @@ export function normalizePeerId(raw) {
   const s = String(raw == null ? '' : raw).trim().toLowerCase();
   if (!s) return '';
   if (s === 'agy') return 'antigravity';
+  if (s === 'qq' || s === 'qq-bot') return 'aurabot';
   if (s === 'claude' || s === 'claudecode') return 'claude-code';
   if (s === '*' || s === 'all') return 'broadcast';
   return s.replace(/[^a-z0-9._:@/-]+/g, '-').slice(0, 80);
@@ -329,7 +331,8 @@ function defaultCapabilitiesFor(platform) {
   const h = HARNESS_REGISTRY[platform];
   if (h && h.capabilities) return normalizeCapabilities(h.capabilities);
   if (platform === 'mobile') return ['chat', 'notifications', 'federation'];
-  if (platform === 'aurabot') return ['qq', 'events', 'federation'];
+  if (platform === 'aurabot') return ['qq', 'qqSend', 'events', 'federation'];
+  if (platform === 'native') return ['native', 'harness', 'sessionDeliver', 'federation', 'memory', 'echo', 'tools'];
   if (platform === 'agent-soul') return ['memory', 'echo', 'federation', 'mcp'];
   return ['federation'];
 }
@@ -417,6 +420,7 @@ export function createFederationMesh({
   control = null,
   sessionRouter = null,
   harnessesProvider = null,
+  localPeersProvider = null,
   guardRedact = null,
   onMessage = null,
   log = () => {},
@@ -429,6 +433,7 @@ export function createFederationMesh({
   nowFn = Date.now,
 } = {}) {
   let routerRef = sessionRouter || null;
+  let localPeersRef = typeof localPeersProvider === 'function' ? localPeersProvider : null;
   const defaultKernelAdapter = normalizeAdapterId(kernelAdapter, 'federation-mesh');
   let adapterSpoofAttempts = 0;
   const fedDir = dataDir ? path.join(path.resolve(dataDir), 'federation') : null;
@@ -838,6 +843,28 @@ export function createFederationMesh({
       }, 'registered');
     }
 
+    // 源 ④：本机常驻原生节点（如 native / aurabot 真实运行态）
+    if (localPeersRef) {
+      let locals = [];
+      try { locals = localPeersRef() || []; } catch { locals = []; }
+      if (Array.isArray(locals)) {
+        for (const lp of locals) {
+          if (!lp || !lp.id) continue;
+          upsert(lp.id, {
+            platform: lp.platform || inferPlatform(lp.id),
+            label: lp.label,
+            status: lp.status || 'online',
+            transport: lp.transport || 'local',
+            workspace: lp.workspace || null,
+            sessionId: lp.sessionId || null,
+            capabilities: lp.capabilities,
+            installed: lp.installed === undefined ? true : Boolean(lp.installed),
+            lastSeenAt: lp.lastSeenAt || nowIso(),
+          }, 'local-runtime');
+        }
+      }
+    }
+
     // 源 ①：在线 WS 宿主（最高实时优先级）
     for (const h of snapshotControlHosts()) {
       const pid = normalizePeerId(h.host);
@@ -1086,13 +1113,25 @@ export function createFederationMesh({
     // 发送方活跃记账
     touchPeerActivity(fromPeer);
 
-    // 真实会话路由优先通道：当绑定了 sessionRouter 且请求指定了目标会话/工作区或显式 deliverToSession=true
+    // 真实会话路由优先通道：
+    //   1. 显式 deliverToSession=true 或指定 sessionId / workspace / projectId；
+    //   2. 多端双向自动路由（非广播、且未显式禁用 deliverToSession=false）：
+    //      · aurabot（QQ）→ 自动经白名单直达 QQ；
+    //      · native → task / reply / urgent 自动唤醒原生会话；
+    //      · antigravity → 双轨制：仅 task / urgent 自动拉起「信箱工作组」承接会话，
+    //        普通 message / reply 留在信箱由零打扰 _federationInbox 提示，不刷屏侧栏。
     let sessionDelivery = null;
+    const isBroadcast = Boolean(input.payload && input.payload._broadcast === true);
+    const autoRouteHost = !isBroadcast && input.deliverToSession !== false && (
+      toPeer === 'aurabot'
+      || (toPeer === 'native' && (kind === 'task' || kind === 'reply' || priority === 'urgent'))
+      || (toPeer === 'antigravity' && (kind === 'task' || priority === 'urgent'))
+    );
     const wantSessionDeliver = Boolean(
       routerRef
       && typeof routerRef.deliverToHostSession === 'function'
       && input.skipSessionRouter !== true
-      && (input.deliverToSession === true || input.sessionId || input.workspace || input.projectId)
+      && (input.deliverToSession === true || input.sessionId || input.workspace || input.projectId || autoRouteHost)
     );
     if (wantSessionDeliver) {
       try {
@@ -1387,11 +1426,32 @@ export function createFederationMesh({
     const nextHops = (Number.isInteger(orig.hops) ? orig.hops : 0) + 1;
     const maxHops = Number.isInteger(orig.maxHops) && orig.maxHops > 0 ? orig.maxHops : DEFAULT_MAX_HOPS;
 
+    const origPayload = (orig.payload && typeof orig.payload === 'object' && !Array.isArray(orig.payload)) ? orig.payload : {};
+    const inheritedTarget = String(
+      (o.payload && (o.payload.target || o.payload.chatId || o.payload.replyTarget))
+      || origPayload.replyTarget
+      || origPayload.target
+      || origPayload.chatId
+      || ''
+    ).trim();
+    const inheritedReturnSession = String(
+      o.sessionId
+      || (o.payload && o.payload.returnSession)
+      || origPayload.returnSession
+      || ''
+    ).trim();
+
     const replyPayload = {
       ...(o.payload && typeof o.payload === 'object' && !Array.isArray(o.payload) ? o.payload : {}),
+      ...(inheritedTarget ? { target: inheritedTarget } : {}),
       replyStatus: String(o.status || 'completed'),
       ...(o.result !== undefined && o.result !== null ? { result: o.result } : {}),
     };
+
+    const replyPriority = o.priority || orig.priority || 'normal';
+    const shouldAutoDeliverReply = o.deliverToSession !== undefined
+      ? o.deliverToSession
+      : (orig.fromPeer === 'aurabot' || orig.fromPeer === 'native' || (orig.fromPeer === 'dsh' && Boolean(inheritedReturnSession)));
 
     const res = await sendMessage({
       fromPeer: responder,
@@ -1400,11 +1460,13 @@ export function createFederationMesh({
       title: o.title || ('Re: ' + (orig.title || orig.id)),
       body: o.body != null ? String(o.body) : (`已处理任务（status=${replyPayload.replyStatus}）`),
       payload: replyPayload,
-      priority: o.priority || orig.priority || 'normal',
+      priority: replyPriority,
       correlationId: orig.correlationId,
       replyTo: orig.id,
       hops: nextHops,
       maxHops,
+      ...(inheritedReturnSession ? { sessionId: inheritedReturnSession } : {}),
+      ...(shouldAutoDeliverReply !== undefined ? { deliverToSession: shouldAutoDeliverReply } : {}),
       ...(o.from ? { from: o.from } : {}),
       ...(o.fromAdapter != null ? { fromAdapter: o.fromAdapter } : {}),
       // 回复属于回程，不携带去程节点以允许 A -> B -> A，但受 hops < maxHops 防无限对话死循环
@@ -1619,6 +1681,9 @@ export function createFederationMesh({
     },
     getSessionRouter() {
       return routerRef;
+    },
+    setLocalPeersProvider(fn) {
+      localPeersRef = typeof fn === 'function' ? fn : null;
     },
     files: Object.freeze({
       dir: fedDir,

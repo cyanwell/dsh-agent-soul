@@ -59,7 +59,9 @@
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* 浅色回退：宣纸主题 / 显式浅色 */
+/* 浅色回退：任意浅色主题 / 宣纸主题 / 显式浅色 */
+[data-color-scheme="light"].onyx,
+[data-color-scheme="light"] .onyx,
 [data-theme="paper"].onyx,
 [data-theme="paper"] .onyx,
 [data-theme="light"].onyx,
@@ -102,4 +104,11 @@
     --motion-base: 0ms;
     --motion-enter: 0ms;
   }
+}
+
+[data-motion="reduced"] .onyx,
+[data-motion="zen"] .onyx {
+  --motion-fast: 0ms;
+  --motion-base: 0ms;
+  --motion-enter: 0ms;
 }

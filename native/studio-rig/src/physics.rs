@@ -123,10 +123,14 @@ impl PhysicsSolver {
             state.y_bounce_pos = 0.0;
             state.y_bounce_vel = 0.0;
             let mut cursor = anchor;
+            let mut prev_dir = rest_dir;
             for (pi, p) in g.particles.iter().enumerate() {
                 if pi > 0 {
                     let r = p.radius.max(2.0);
-                    cursor = [cursor[0] + rest_dir[0] * r, cursor[1] + rest_dir[1] * r];
+                    let rest_ang = rest_angle_for_segment(g, pi);
+                    let seg_dir = rotate_vec(prev_dir, rest_ang);
+                    cursor = [cursor[0] + seg_dir[0] * r, cursor[1] + seg_dir[1] * r];
+                    prev_dir = seg_dir;
                 }
                 if pi < state.particles.len() {
                     state.particles[pi].pos = cursor;
@@ -192,6 +196,7 @@ impl PhysicsSolver {
 
     fn substep(&mut self, doc: &SoulRigDocument, params: &mut HashMap<String, f32>, dt: f32) {
         let mut pending_outputs: HashMap<String, (f32, f32)> = HashMap::new();
+        let world_colliders = evaluate_world_colliders(doc, params);
 
         for (gi, g) in doc.physics_groups.iter().enumerate() {
             if g.particles.len() < 2 {
@@ -292,25 +297,74 @@ impl PhysicsSolver {
                     prev_seg_dir
                 };
 
-                // 单节最大偏转角限位（相对参考垂向 / 上一节方向，防止高速摆动翻折穿透）
+                // 单节相对父节/参考垂向的角度计算 + SoulRig v5 XPBD 弯曲角度恢复约束
                 let ref_dir = if i == 1 { eff_grav_dir } else { prev_seg_dir };
                 let cross = ref_dir[0] * dir[1] - ref_dir[1] * dir[0];
                 let dot = ref_dir[0] * dir[0] + ref_dir[1] * dir[1];
-                let seg_ang = cross.atan2(dot);
+                let mut seg_ang = cross.atan2(dot);
+                let rest_ang = rest_angle_for_segment(g, i);
+
+                let has_bending = (g.bending_compliance.is_finite() && g.bending_compliance > 1e-6)
+                    || !g.rest_angles.is_empty();
+                if has_bending {
+                    let alpha = if g.bending_compliance.is_finite() && g.bending_compliance > 1e-6 {
+                        g.bending_compliance.clamp(1e-4, 50.0)
+                    } else {
+                        0.08
+                    };
+                    // XPBD 时间步长无关柔顺项：alpha_tilde = alpha / (dt_norm^2)
+                    let dt_norm = (dt * 60.0).clamp(0.05, 4.0);
+                    let alpha_tilde = alpha / (dt_norm * dt_norm);
+                    let w_ang = mobility.clamp(0.1, 2.5);
+                    let err = wrap_angle_pi(seg_ang - rest_ang);
+                    let corr = -(w_ang / (w_ang + alpha_tilde)) * err;
+                    seg_ang = wrap_angle_pi(seg_ang + corr);
+                    dir = rotate_vec(ref_dir, seg_ang);
+                }
+
+                // 单节最大偏转角限位（相对静止目标角，防止高速摆动翻折穿透）
                 let mut hit_angle_limit = false;
-                if seg_ang.abs() > max_ang {
-                    dir = rotate_vec(ref_dir, seg_ang.clamp(-max_ang, max_ang));
+                let rel_err = wrap_angle_pi(seg_ang - rest_ang);
+                if rel_err.abs() > max_ang {
+                    seg_ang = wrap_angle_pi(rest_ang + rel_err.clamp(-max_ang, max_ang));
+                    dir = rotate_vec(ref_dir, seg_ang);
                     hit_angle_limit = true;
                 }
-                prev_seg_dir = dir;
 
-                let constrained = [
+                let mut constrained = [
                     parent_pos[0] + dir[0] * radius,
                     parent_pos[1] + dir[1] * radius,
                 ];
 
-                // 从约束后真实切向位移反推速度，触及角限位时额外柔和阻尼防弹爆
-                let limit_damp = if hit_angle_limit { 0.65 } else { 1.0 };
+                // SoulRig v5：2.5D 胶囊体碰撞推离（确保 0 穿模）
+                let mut hit_collider = false;
+                if g.collision_mask != 0 && !world_colliders.is_empty() {
+                    let (resolved, collided) = resolve_capsule_collisions(
+                        constrained,
+                        parent_pos,
+                        radius,
+                        g.collision_mask,
+                        &world_colliders,
+                    );
+                    constrained = resolved;
+                    hit_collider = collided;
+                }
+
+                // 更新实际约束后的节方向供下一节使用
+                let final_dx = constrained[0] - parent_pos[0];
+                let final_dy = constrained[1] - parent_pos[1];
+                let final_len = final_dx.hypot(final_dy);
+                prev_seg_dir = if final_len > 1e-5 {
+                    [final_dx / final_len, final_dy / final_len]
+                } else {
+                    dir
+                };
+
+                // 从约束后真实切向位移反推速度，触及角限位或碰撞面时额外柔和阻尼防弹爆/贴面抖动
+                let mut limit_damp = if hit_angle_limit { 0.65 } else { 1.0 };
+                if hit_collider {
+                    limit_damp *= 0.78;
+                }
                 let new_vel = soft_cap_vel(
                     [
                         ((constrained[0] - prev_pos[0]) / dt) * limit_damp,
@@ -462,6 +516,172 @@ fn soft_cap_vel(v: [f32; 2], max_speed: f32) -> [f32; 2] {
     }
 }
 
+#[inline]
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let pi = std::f32::consts::PI;
+    while a > pi {
+        a -= 2.0 * pi;
+    }
+    while a < -pi {
+        a += 2.0 * pi;
+    }
+    a
+}
+
+/// 读取第 `seg_idx` 节（`1..particles.len()`）的静止目标相对角（弧度）。
+#[inline]
+fn rest_angle_for_segment(g: &PhysicsGroup, seg_idx: usize) -> f32 {
+    if g.rest_angles.is_empty() {
+        return 0.0;
+    }
+    let val = if g.rest_angles.len() == g.particles.len().saturating_sub(1) {
+        g.rest_angles.get(seg_idx.saturating_sub(1)).copied().unwrap_or(0.0)
+    } else {
+        g.rest_angles.get(seg_idx).copied().unwrap_or(0.0)
+    };
+    if val.is_finite() { val } else { 0.0 }
+}
+
+/// 计算本帧随头部/身体参数同步平移后的 2.5D 世界胶囊碰撞体集合 `(p0, p1, radius, layer_mask)`。
+fn evaluate_world_colliders(
+    doc: &SoulRigDocument,
+    params: &HashMap<String, f32>,
+) -> Vec<(Point2, Point2, f32, u32)> {
+    if doc.colliders.is_empty() {
+        return Vec::new();
+    }
+    let get = |pid: &str| -> f32 {
+        params
+            .get(pid)
+            .copied()
+            .filter(|v| v.is_finite())
+            .or_else(|| doc.parameter_def(pid).map(|p| p.default))
+            .unwrap_or(0.0)
+    };
+    let head_dx = get(PARAM_ANGLE_X) * 0.35 + get(PARAM_BODY_POS_X) * 24.0;
+    let head_dy = -get(PARAM_ANGLE_Y) * 0.25 + get(PARAM_BODY_POS_Y) * 18.0;
+    let body_dx = get(PARAM_BODY_ANGLE_X) * 0.45 + get(PARAM_BODY_POS_X) * 24.0;
+    let body_dy = get(PARAM_BODY_POS_Y) * 18.0;
+
+    doc.colliders
+        .iter()
+        .filter(|c| c.radius.is_finite() && c.radius > 0.0)
+        .map(|c| {
+            let (ox, oy) = match c.follow {
+                ColliderFollow::None => (0.0, 0.0),
+                ColliderFollow::Head => (head_dx, head_dy),
+                ColliderFollow::Body => (body_dx, body_dy),
+            };
+            (
+                [c.p0[0] + ox, c.p0[1] + oy],
+                [c.p1[0] + ox, c.p1[1] + oy],
+                c.radius,
+                c.layer_mask,
+            )
+        })
+        .collect()
+}
+
+/// 计算点 `p` 到线段 `a -> b` 的最近点坐标。
+#[inline]
+pub fn closest_point_on_segment(p: Point2, a: Point2, b: Point2) -> Point2 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let ab_len2 = abx * abx + aby * aby;
+    if ab_len2 <= 1e-8 {
+        return a;
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / ab_len2).clamp(0.0, 1.0);
+    [a[0] + abx * t, a[1] + aby * t]
+}
+
+/// 2.5D 胶囊体解析圆-胶囊交点推离投影：
+/// 当父节点在胶囊外时，求定长圆 `|P - parent_pos| = seg_radius` 与胶囊表面 `|P - closest| = cap_r + eps`
+/// 的精确交点，同时严格保持摆杆定长（误差 `< 1e-4`）与 0 穿模（`dist >= cap_r`）；
+/// 若整个摆杆圆被胶囊吞没则退回表面推离，绝对保证 0 穿模。
+fn resolve_capsule_collisions(
+    mut pos: Point2,
+    parent_pos: Point2,
+    seg_radius: f32,
+    collision_mask: u32,
+    colliders: &[(Point2, Point2, f32, u32)],
+) -> (Point2, bool) {
+    let mut collided_any = false;
+    let eps = 0.25f32;
+    let r_seg = seg_radius.max(2.0);
+
+    for _pass in 0..4 {
+        let mut pass_hit = false;
+        for &(a, b, cap_r, layer_mask) in colliders {
+            if (layer_mask & collision_mask) == 0 {
+                continue;
+            }
+            let closest = closest_point_on_segment(pos, a, b);
+            let dx = pos[0] - closest[0];
+            let dy = pos[1] - closest[1];
+            let dist = dx.hypot(dy);
+            let min_dist = cap_r + eps;
+            if dist >= min_dist {
+                continue;
+            }
+            collided_any = true;
+            pass_hit = true;
+
+            // 先尝试在定长圆 |P - parent_pos| = r_seg 与圆 |P - closest| = min_dist 上求精确交点
+            let ocx = closest[0] - parent_pos[0];
+            let ocy = closest[1] - parent_pos[1];
+            let d_oc = ocx.hypot(ocy);
+
+            if d_oc > 1e-4 && d_oc < r_seg + min_dist && d_oc > (r_seg - min_dist).abs() + 1e-4 {
+                let a_proj = (r_seg * r_seg - min_dist * min_dist + d_oc * d_oc) / (2.0 * d_oc);
+                let h = (r_seg * r_seg - a_proj * a_proj).max(0.0).sqrt();
+                let ex = ocx / d_oc;
+                let ey = ocy / d_oc;
+                let nx = -ey;
+                let ny = ex;
+                let mx = parent_pos[0] + ex * a_proj;
+                let my = parent_pos[1] + ey * a_proj;
+                let cand1 = [mx + nx * h, my + ny * h];
+                let cand2 = [mx - nx * h, my - ny * h];
+                let d1 = (cand1[0] - pos[0]).hypot(cand1[1] - pos[1]);
+                let d2 = (cand2[0] - pos[0]).hypot(cand2[1] - pos[1]);
+                let chosen = if d1 <= d2 { cand1 } else { cand2 };
+                // 二次校验：线段胶囊可能有延展，若选点仍落入线段其他位置则退回法线推离
+                let check_c = closest_point_on_segment(chosen, a, b);
+                if (chosen[0] - check_c[0]).hypot(chosen[1] - check_c[1]) >= cap_r {
+                    pos = chosen;
+                    continue;
+                }
+            }
+
+            // 备选：沿外法线推出胶囊表面
+            let (nx, ny) = if dist > 1e-5 {
+                (dx / dist, dy / dist)
+            } else {
+                let abx = b[0] - a[0];
+                let aby = b[1] - a[1];
+                let ab_len = abx.hypot(aby);
+                if ab_len > 1e-5 {
+                    let px = -aby / ab_len;
+                    let py = abx / ab_len;
+                    let side = (parent_pos[0] - closest[0]) * px + (parent_pos[1] - closest[1]) * py;
+                    if side >= 0.0 { (px, py) } else { (-px, -py) }
+                } else {
+                    (1.0, 0.0)
+                }
+            };
+            pos = [closest[0] + nx * min_dist, closest[1] + ny * min_dist];
+        }
+        if !pass_hit {
+            break;
+        }
+    }
+    (pos, collided_any)
+}
+
 #[cfg(test)]
 mod nan_guard_tests {
     use super::*;
@@ -523,8 +743,13 @@ mod nan_guard_tests {
                 max_angle_rad: 1.1,
                 y_bounce_stiffness: 80.0,
                 y_bounce_damping: 8.0,
+                bending_compliance: 0.0,
+                rest_angles: Vec::new(),
+                collision_mask: 0,
             }],
             ik_chains: Vec::new(),
+            proxy_head_shell: None,
+            colliders: Vec::new(),
             expressions: Vec::new(),
             behavior: Default::default(),
             layers: Vec::new(),

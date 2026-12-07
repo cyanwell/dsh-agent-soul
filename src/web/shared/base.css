@@ -2,6 +2,8 @@
    AgentSoul v4 Base Styles — Reset, Ambient Canvas, Typography, Layout Grids
    ============================================================================ */
 
+@import url('/shared/theme-surfaces.css');
+
 *,
 *::before,
 *::after {
@@ -15,7 +17,7 @@ html {
   background-color: var(--bg-void);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: calc(14px * var(--font-scale, 1));
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -28,16 +30,17 @@ body {
   padding: 0;
   min-height: 100vh;
   color: var(--text-primary);
-  background:
+  background: var(--bg-ambient,
     radial-gradient(960px 520px at 14% -8%, rgba(118, 169, 250, 0.13), transparent 62%),
     radial-gradient(840px 480px at 86% 6%, rgba(167, 139, 250, 0.11), transparent 60%),
     radial-gradient(760px 440px at 50% 108%, rgba(61, 217, 179, 0.06), transparent 64%),
-    linear-gradient(180deg, var(--bg-void) 0%, var(--bg-canvas) 100%);
+    linear-gradient(180deg, var(--bg-void) 0%, var(--bg-canvas) 100%)
+  );
   background-attachment: fixed;
   overflow-x: hidden;
 }
 
-/* AI 高定深空墨曜背景层：低透明度水墨晕染 + 径向暗角护对比度；图片缺失时无缝退回纯 CSS 墨曜渐变 */
+/* AI 高定背景层：完全变量化，随主题壁纸与浓度实时切换；无壁纸时优雅退回纯 CSS 渐变 */
 body::before {
   content: '';
   position: fixed;
@@ -45,14 +48,14 @@ body::before {
   z-index: -1;
   pointer-events: none;
   background-image:
-    radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%),
-    linear-gradient(180deg, rgba(7, 10, 18, 0.56) 0%, rgba(11, 16, 29, 0.68) 100%),
-    var(--bg-art-nebula, url('/assets/bg-nebula-ink.jpg'));
+    var(--bg-scrim, radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%)),
+    var(--bg-art-global, var(--bg-art-nebula, url('/assets/bg-nebula-ink.jpg')));
   background-size: cover;
   background-position: center center;
   background-repeat: no-repeat;
-  opacity: 0.76;
+  opacity: var(--bg-art-opacity, 0.76);
   transform: translateZ(0);
+  transition: opacity 320ms var(--ease-out);
 }
 
 /* /plugins 插件工坊与双核监控台专属高定背景 */
@@ -69,19 +72,22 @@ body.as-fullscreen::before {
   display: none;
 }
 
+[data-color-scheme="light"] body,
 [data-theme="paper"] body,
 [data-theme="light"] body {
-  background:
+  background: var(--bg-ambient,
     radial-gradient(920px 520px at 12% -6%, rgba(37, 99, 235, 0.065), transparent 60%),
     radial-gradient(820px 480px at 88% 4%, rgba(124, 58, 237, 0.055), transparent 60%),
-    linear-gradient(180deg, var(--bg-void) 0%, var(--bg-canvas) 100%);
+    linear-gradient(180deg, var(--bg-void) 0%, var(--bg-canvas) 100%)
+  );
   background-attachment: fixed;
 }
 
+[data-color-scheme="light"] body::before,
 [data-theme="paper"] body::before,
 [data-theme="light"] body::before {
-  opacity: 0.045;
-  filter: saturate(0.45) contrast(0.85);
+  opacity: var(--bg-art-opacity, 0.045);
+  filter: saturate(0.55) contrast(0.92);
 }
 
 body.as-fullscreen {
@@ -160,12 +166,14 @@ code {
   background-clip: padding-box;
 }
 
+[data-color-scheme="light"] ::-webkit-scrollbar-thumb,
 [data-theme="paper"] ::-webkit-scrollbar-thumb,
 [data-theme="light"] ::-webkit-scrollbar-thumb {
   background: rgba(22, 32, 51, 0.20);
   background-clip: padding-box;
 }
 
+[data-color-scheme="light"] ::-webkit-scrollbar-thumb:hover,
 [data-theme="paper"] ::-webkit-scrollbar-thumb:hover,
 [data-theme="light"] ::-webkit-scrollbar-thumb:hover {
   background: rgba(22, 32, 51, 0.36);

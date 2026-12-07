@@ -125,7 +125,7 @@ import { createFederationMesh } from './federation/mesh.mjs';
 import { createSessionRouter } from './federation/session-router.mjs';
 import { isFederationPath, handleFederationApi } from './federation/http.mjs';
 import { createHmmActiveDispatcher } from './organs/hmm-active-dispatcher.mjs';
-import { setMcpToolDeps } from './adapters/mcp-tools.mjs';
+import { setMcpToolDeps, setAurabotGlobalTools } from './adapters/mcp-tools.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
 //   逻辑不搬 —— 调 <MemoryDir>\hub\echo-doctor.mjs 的 runDoctor()，
 //   那是命令行与面板共用的同一份。v4 只做壳。
@@ -1162,6 +1162,35 @@ const federationMesh = createFederationMesh({
   control,
   maxHops: Number(config.federation && config.federation.maxHops) || 3,
   harnessesProvider: () => getHarnessesOverview({ controlHub: control, config, port: config.port, host: config.host }),
+  localPeersProvider: () => {
+    const now = new Date().toISOString();
+    const out = [
+      {
+        id: 'native',
+        platform: 'native',
+        label: 'AgentSoul Native',
+        status: store ? 'online' : 'offline',
+        transport: 'local',
+        workspace: config && config.workspace ? String(config.workspace) : null,
+        capabilities: ['native', 'harness', 'sessionDeliver', 'federation', 'memory', 'echo', 'tools'],
+        installed: true,
+        lastSeenAt: now,
+      },
+    ];
+    if (aurabotEnabled) {
+      out.push({
+        id: 'aurabot',
+        platform: 'aurabot',
+        label: 'Aurabot (QQ)',
+        status: aurabotState === 'mounted' ? 'online' : 'standby',
+        transport: 'local',
+        capabilities: ['qq', 'qqSend', 'events', 'federation'],
+        installed: true,
+        lastSeenAt: now,
+      });
+    }
+    return out;
+  },
   onMessage: (env) => {
     try { bus.emit('federation:message', env).catch(() => {}); } catch {}
   },
@@ -1501,6 +1530,10 @@ if (managedPreflight) {
     aurabotParts = mounted.parts;
     aurabotMode = mounted.parts && mounted.parts.mode;
     aurabotIngressReceiver = mounted.ingressReceiver;
+    setAurabotGlobalTools(mounted.globalTools || null);
+    if (sessionRouter && typeof sessionRouter.setAurabotProvider === 'function') {
+      sessionRouter.setAurabotProvider(mounted.getService || null);
+    }
     globalThis.__bridgeV2 = aurabotParts;
     aurabotState = 'mounted';
   } catch (e) {
@@ -2230,6 +2263,8 @@ async function shutdown(reason, opts = {}) {
   try { if (watchdog && watchdog.stop) watchdog.stop(); } catch {}
   // ★ 2026-11-11：后台任务要跟着收 —— 否则每次关软件都留下一串孤儿 cmd.exe。
   try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
+  try { setAurabotGlobalTools(null); } catch {}
+  try { if (sessionRouter && typeof sessionRouter.setAurabotProvider === 'function') sessionRouter.setAurabotProvider(null); } catch {}
   try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
   try { disposeTeamSse(); } catch {}
   try { if (teamHub && typeof teamHub.dispose === 'function') await teamHub.dispose(); } catch {}

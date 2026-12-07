@@ -1,0 +1,52 @@
+{
+  "id": "gemini-starcat",
+  "name": "星语猫娘 · Gemini Starcat",
+  "subtitle": "淡紫粉长卷发 · 粉金异色瞳 · 四季星徽与极光银河猫尾",
+  "author": "AgentSoul Official",
+  "version": "2.4.2",
+  "preview": "base.png",
+  "theme": "gemini-starcat",
+  "backdrop": "/api/themes/asset/gemini-starcat/backdrop.webp",
+  "palette": {
+    "primary": "#F6C86E",
+    "secondary": "#F59AC2",
+    "accent": "#9BB6FF",
+    "aurora": "#C7A6FF"
+  },
+  "layers": {
+    "base": "base.png"
+  },
+  "states": {
+    "base": "base.png"
+  },
+  "rig": {
+    "headPivotY": 0.21,
+    "eyeY": 0.165,
+    "earLeft": [
+      0.38,
+      0.075
+    ],
+    "earRight": [
+      0.62,
+      0.075
+    ],
+    "tailPivot": [
+      0.58,
+      0.62
+    ],
+    "eyeLeftRgb": [
+      245,
+      154,
+      194
+    ],
+    "eyeRightRgb": [
+      246,
+      200,
+      110
+    ],
+    "badgeAnchor": [
+      0.5,
+      0.285
+    ]
+  }
+}

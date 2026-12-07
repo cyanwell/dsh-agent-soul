@@ -1,0 +1,2011 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="agentsoul-build" content="0.0.0">
+<title>AgentSoul · 主题中心与五维视觉工坊</title>
+<link rel="stylesheet" href="/shared/tokens.css">
+<link rel="stylesheet" href="/shared/base.css">
+<link rel="stylesheet" href="/shared/components.css">
+<style>
+  .tc-page {
+    padding-bottom: 108px;
+  }
+
+  /* ── 1. 顶部沉浸式画廊 Hero 舞台 ───────────────────────────────────────── */
+  .tc-hero {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1.38fr) minmax(290px, 0.92fr);
+    gap: 20px;
+    padding: 22px 24px;
+    margin-bottom: 18px;
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(620px 260px at 8% 0%, var(--card-spotlight), transparent 68%),
+      radial-gradient(520px 240px at 94% 100%, var(--card-spotlight-2), transparent 68%),
+      var(--bg-surface-strong);
+    border: var(--surface-border-width, 1px) solid var(--border-glow);
+    box-shadow: var(--shadow-elevated);
+    overflow: hidden;
+  }
+
+  .tc-hero::before {
+    content: '';
+    position: absolute;
+    left: 22px;
+    right: 22px;
+    top: 0;
+    height: 1.5px;
+    background: var(--glass-top-edge);
+    pointer-events: none;
+  }
+
+  .tc-hero-main {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .tc-hero-kicker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent-ice);
+  }
+
+  .tc-hero-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+
+  .tc-hero-title {
+    margin: 0;
+    font-family: var(--font-display, var(--font-sans));
+    font-size: 28px;
+    font-weight: 680;
+    letter-spacing: 0.015em;
+    line-height: 1.18;
+    color: var(--text-primary);
+  }
+
+  .tc-hero-id {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .tc-hero-sub {
+    margin: 6px 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text-secondary);
+    max-width: 640px;
+  }
+
+  .tc-hero-pills {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  /* 6 色光谱标本条 */
+  .tc-spectrum-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .tc-spec-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px 4px 5px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out), transform 160ms var(--ease-spring), color 150ms var(--ease-out);
+  }
+
+  .tc-spec-chip:hover {
+    border-color: var(--border-glow);
+    color: var(--text-primary);
+    transform: translateY(-1px);
+  }
+
+  .tc-spec-dot {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    flex: none;
+  }
+
+  .tc-hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+  }
+
+  /* 右侧立绘联动卡 */
+  .tc-companion-box {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 15px 16px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .tc-comp-aura {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.42;
+    background:
+      radial-gradient(240px 180px at 88% 18%, rgba(var(--companion-aura-rgb, 118, 169, 250), 0.34), transparent 70%),
+      radial-gradient(200px 150px at 14% 92%, rgba(var(--companion-secondary-rgb, 167, 139, 250), 0.26), transparent 68%);
+  }
+
+  .tc-comp-top {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .tc-comp-avatar {
+    width: 60px;
+    height: 60px;
+    border-radius: 14px;
+    border: 1px solid var(--border-glow);
+    background:
+      radial-gradient(circle at 50% 30%, rgba(var(--companion-aura-rgb, 118, 169, 250), 0.32), transparent 72%),
+      var(--bg-elevated);
+    overflow: hidden;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: var(--shadow-glow-ice);
+  }
+
+  .tc-comp-avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center top;
+  }
+
+  .tc-comp-quote {
+    position: relative;
+    z-index: 1;
+    margin: 0;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: var(--bg-input);
+    border-left: 2.5px solid var(--accent-ice);
+    font-size: 12px;
+    line-height: 1.56;
+    color: var(--text-secondary);
+  }
+
+  .tc-comp-foot {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tc-aura-triad {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .tc-aura-triad i {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+  }
+
+  /* ── 2. 多维筛选条 ─────────────────────────────────────────────────────── */
+  .tc-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+
+  .tc-filter-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .tc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 31px;
+    padding: 0 12px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out), transform 160ms var(--ease-spring);
+  }
+
+  .tc-chip:hover {
+    border-color: var(--border-glow);
+    color: var(--text-primary);
+  }
+
+  .tc-chip.active {
+    background: var(--bg-active);
+    border-color: var(--accent-ice);
+    color: var(--text-primary);
+    box-shadow: 0 0 0 1px var(--border-glow);
+  }
+
+  .tc-chip .cnt {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .tc-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tc-search {
+    width: 210px;
+    height: 32px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+
+  .tc-surface-select {
+    width: auto;
+    min-width: 126px;
+    height: 32px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  /* ── 3. 响应式真实微缩预览卡片墙 ───────────────────────────────────────── */
+  .tc-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 16px;
+  }
+
+  .tc-card {
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: transform 220ms var(--ease-spring), border-color 200ms var(--ease-out), box-shadow 220ms var(--ease-out);
+  }
+
+  .tc-card:hover {
+    transform: translateY(-3px);
+  }
+
+  .tc-card.is-active {
+    border-color: var(--accent-ice);
+    box-shadow: 0 0 0 1px var(--accent-ice), var(--shadow-elevated);
+  }
+
+  .tc-card.is-previewing {
+    border-color: var(--status-warn);
+    box-shadow: 0 0 0 1.5px var(--status-warn), var(--shadow-elevated);
+  }
+
+  /* 微缩工作台实时渲染窗 */
+  .tc-mini-stage {
+    position: relative;
+    height: 176px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    cursor: pointer;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .tc-mini-bg {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center;
+    pointer-events: none;
+    transition: transform 420ms var(--ease-out);
+  }
+
+  .tc-card:hover .tc-mini-bg {
+    transform: scale(1.035);
+  }
+
+  .tc-mini-scrim {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .tc-mini-badges {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .tc-mini-code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  .tc-mini-right-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .tc-mini-tag {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  /* 微缩 UI 窗体结构 */
+  .tc-mini-ui {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 10px;
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+
+  .tc-mini-ui.craft-chamfer {
+    border-radius: 2px !important;
+    clip-path: polygon(9px 0%, 100% 0%, 100% calc(100% - 9px), calc(100% - 9px) 100%, 0% 100%, 0% 9px);
+  }
+
+  .tc-mini-ui.craft-double-rim {
+    box-shadow: inset 0 0 0 3px transparent, inset 0 0 0 4px rgba(255, 255, 255, 0.16);
+  }
+
+  .tc-mini-ui.craft-bookmark {
+    border-top-left-radius: 2px !important;
+    border-bottom-left-radius: 2px !important;
+  }
+
+  .tc-mini-ui.iridescent::after {
+    content: '';
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    top: 0;
+    height: 1.5px;
+    background: linear-gradient(90deg, transparent, #7AD7FF, #C084FC, #F48FD4, #FCD34D, transparent);
+    background-size: 200% 100%;
+    animation: as-iridescent-flow 5.5s ease-in-out infinite;
+  }
+
+  .tc-mini-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .tc-mini-win-dots {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .tc-mini-win-dots span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+
+  .tc-mini-nav-pills {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .tc-mini-nav-pills span {
+    width: 18px;
+    height: 5px;
+    border-radius: 999px;
+    display: inline-block;
+  }
+
+  .tc-mini-body {
+    display: grid;
+    grid-template-columns: 1.35fr 0.9fr;
+    gap: 7px;
+  }
+
+  .tc-mini-panel {
+    padding: 7px 8px;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tc-mini-line {
+    height: 5px;
+    border-radius: 999px;
+  }
+
+  .tc-mini-layers {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 3px;
+    margin-top: 2px;
+  }
+
+  .tc-mini-layers i {
+    height: 4px;
+    border-radius: 999px;
+    display: block;
+  }
+
+  .tc-mini-cta {
+    height: 16px;
+    border-radius: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9px;
+    font-weight: 600;
+    color: #FFFFFF;
+    letter-spacing: 0.04em;
+  }
+
+  /* 卡片内容区 */
+  .tc-card-body {
+    padding: 14px 15px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1 1 auto;
+  }
+
+  .tc-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .tc-card-name {
+    margin: 0;
+    font-size: 15.5px;
+    font-weight: 650;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .tc-card-sub {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    min-height: 37px;
+  }
+
+  .tc-card-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tc-palette-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .tc-palette-dots i {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  }
+
+  .tc-card-tags {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .tc-card-tag {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .tc-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .tc-card-actions .spacer {
+    flex: 1;
+  }
+
+  /* ── 4. 底部实时试穿浮条 (Live Preview Dock) ───────────────────────────── */
+  .tc-preview-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translate(-50%, 140%);
+    opacity: 0;
+    pointer-events: none;
+    z-index: calc(var(--z-drawer) + 12);
+    width: min(860px, calc(100vw - 24px));
+    padding: 12px 16px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface-strong);
+    backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(160%);
+    -webkit-backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(160%);
+    border: 1px solid var(--status-warn-border);
+    box-shadow: var(--shadow-elevated), 0 0 28px rgba(245, 184, 65, 0.16);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    transition: transform 280ms var(--ease-spring), opacity 200ms var(--ease-out);
+  }
+
+  .tc-preview-dock.show {
+    transform: translate(-50%, 0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .tc-dock-info {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .tc-dock-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .tc-dock-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+
+  .tc-dock-kbd {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 5px;
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-primary);
+  }
+
+  /* ── 5. 五维混搭微调工坊抽屉 ───────────────────────────────────────────── */
+  .tc-remix-drawer {
+    width: min(410px, calc(100vw - 24px));
+    z-index: calc(var(--z-drawer) + 15);
+  }
+
+  .tc-remix-head {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .tc-remix-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .tc-remix-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tc-remix-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .tc-remix-val {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--accent-ice);
+  }
+
+  .tc-color-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .tc-color-swatch {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+    transition: transform 150ms var(--ease-spring), border-color 150ms var(--ease-out);
+  }
+
+  .tc-color-swatch:hover {
+    transform: scale(1.12);
+  }
+
+  .tc-color-swatch.active {
+    border-color: var(--text-primary);
+    transform: scale(1.14);
+  }
+
+  .tc-color-picker {
+    width: 30px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .tc-craft-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .tc-craft-opt {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 8px 4px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out);
+  }
+
+  .tc-craft-opt:hover {
+    border-color: var(--border-glow);
+    color: var(--text-primary);
+  }
+
+  .tc-craft-opt.active {
+    border-color: var(--accent-ice);
+    background: var(--bg-active);
+    color: var(--text-primary);
+  }
+
+  .tc-craft-glyph {
+    width: 28px;
+    height: 20px;
+    border: 1.5px solid currentColor;
+    border-radius: 5px;
+    position: relative;
+  }
+
+  .tc-craft-glyph.g-double-rim::after {
+    content: '';
+    position: absolute;
+    inset: 2px;
+    border: 1px solid currentColor;
+    border-radius: 2px;
+    opacity: 0.65;
+  }
+
+  .tc-craft-glyph.g-chamfer {
+    border-radius: 0;
+    clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
+  }
+
+  .tc-craft-glyph.g-paper {
+    border-style: dashed;
+  }
+
+  .tc-craft-glyph.g-bookmark {
+    border-left-width: 4px;
+    border-top-left-radius: 1px;
+    border-bottom-left-radius: 1px;
+  }
+
+  .tc-range {
+    width: 100%;
+    accent-color: var(--accent-ice);
+    cursor: pointer;
+  }
+
+  .tc-motion-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .tc-motion-opt {
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: all 150ms var(--ease-out);
+  }
+
+  .tc-motion-opt:hover {
+    border-color: var(--border-glow);
+    color: var(--text-primary);
+  }
+
+  .tc-motion-opt.active {
+    background: var(--bg-active);
+    border-color: var(--accent-ice);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .tc-save-as-box {
+    padding: 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tc-remix-foot {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* ── 6. 导入拖拽区 ─────────────────────────────────────────────────────── */
+  .tc-dropzone {
+    padding: 20px;
+    border-radius: var(--radius-md);
+    border: 1.5px dashed var(--border-glow);
+    background: var(--bg-hover);
+    text-align: center;
+    cursor: pointer;
+    transition: background 160ms var(--ease-out), border-color 160ms var(--ease-out);
+  }
+
+  .tc-dropzone.over {
+    background: var(--bg-active);
+    border-color: var(--accent-ice);
+  }
+
+  .tc-import-preview {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    display: none;
+  }
+
+  .tc-import-preview.show {
+    display: block;
+  }
+
+  @media (max-width: 980px) {
+    .tc-hero {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 680px) {
+    .tc-grid {
+      grid-template-columns: 1fr;
+    }
+    .tc-craft-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .tc-search {
+      width: 100%;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="as-page tc-page">
+  <!-- 顶部画廊 Hero 与立绘联动舞台 -->
+  <section class="tc-hero" id="tcHero">
+    <div class="tc-hero-main">
+      <div>
+        <div class="tc-hero-kicker">
+          <span id="heroKickerCode">ARCHIVE № 01</span>
+          <span class="as-pill ok" id="heroStatePill">● 当前生效</span>
+          <span class="as-pill info" id="heroWcagPill">WCAG AAA</span>
+          <span class="as-pill" id="heroCountPill">6 套主题</span>
+        </div>
+        <div class="tc-hero-title-row">
+          <h1 class="tc-hero-title" id="heroName">月曜星夜</h1>
+          <span class="tc-hero-id" id="heroId">obsidian-starlight</span>
+        </div>
+        <p class="tc-hero-sub" id="heroSub">正在加载主题清单与全站设计令牌…</p>
+      </div>
+
+      <div class="tc-hero-pills" id="heroMetaPills"></div>
+
+      <div>
+        <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">六层星轨光谱标本（点击复制色值）：</div>
+        <div class="tc-spectrum-strip" id="heroSpectrum"></div>
+      </div>
+
+      <div class="tc-hero-actions">
+        <button type="button" class="as-btn as-btn-primary" id="btnOpenRemix">✦ 五维混搭微调</button>
+        <button type="button" class="as-btn" id="btnOpenImport">导入主题包</button>
+        <button type="button" class="as-btn as-btn-ghost" id="btnExportCurrent">导出当前主题</button>
+        <button type="button" class="as-btn as-btn-ghost" id="btnRefreshThemes" title="重新从服务端同步主题目录">刷新目录</button>
+      </div>
+    </div>
+
+    <!-- 右侧陪伴立绘与星环联动卡片 -->
+    <aside class="tc-companion-box" aria-label="立绘与灵境舞台联动">
+      <div class="tc-comp-aura"></div>
+      <div class="tc-comp-top">
+        <div class="tc-comp-avatar" id="heroCompAvatar">
+          <span style="font-size:22px;opacity:0.85">✦</span>
+        </div>
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:13.5px;color:var(--text-primary)" id="heroCompTitle">灵境舞台联动</strong>
+            <span class="as-pill violet" id="heroCompMotif">butterfly</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:3px" id="heroCompAvatarMeta">
+            推荐立绘：default · 舞台与星系旋臂自动同步
+          </div>
+        </div>
+      </div>
+      <blockquote class="tc-comp-quote" id="heroCompQuote">
+        月光刚好，今天也一起稳稳推进吧 ✦
+      </blockquote>
+      <div class="tc-comp-foot">
+        <div class="tc-aura-triad" id="heroAuraTriad">
+          <span>舞台光晕：</span>
+          <i></i><i></i><i></i>
+        </div>
+        <a class="as-btn as-btn-sm as-btn-ghost" href="/" style="text-decoration:none">前往星系 / 灵境 →</a>
+      </div>
+    </aside>
+  </section>
+
+  <!-- 多维筛选与检索条 -->
+  <div class="tc-toolbar">
+    <div class="tc-filter-group" id="tcCatFilters" role="tablist" aria-label="主题分类筛选"></div>
+    <div class="tc-toolbar-right">
+      <select class="as-select tc-surface-select" id="tcSurfaceFilter" aria-label="表面材质筛选">
+        <option value="all">全部表面工艺</option>
+        <option value="glass">墨曜玻璃 (glass)</option>
+        <option value="double-rim">双檐镶边 (double-rim)</option>
+        <option value="chamfer">切角工业 (chamfer)</option>
+        <option value="paper">宣纸手作 (paper)</option>
+        <option value="bookmark">藏书票签 (bookmark)</option>
+      </select>
+      <input type="search" class="as-input tc-search" id="tcSearch" placeholder="搜索名称、编号、标签、角色…" autocomplete="off">
+    </div>
+  </div>
+
+  <!-- 响应式微缩预览卡片墙 -->
+  <div class="tc-grid" id="tcGrid">
+    <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+    <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+    <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
+  </div>
+</div>
+
+<!-- 底部实时试穿浮条 (Live Preview Dock) -->
+<div class="tc-preview-dock" id="tcPreviewDock" role="region" aria-label="主题实时试穿控制条">
+  <div class="tc-dock-info">
+    <span class="as-dot warn pulse"></span>
+    <div style="min-width:0">
+      <div class="tc-dock-title" id="dockTitle">正在实时试穿「—」</div>
+      <div class="tc-dock-sub" id="dockSub">全站已热切换 · 按 <span class="tc-dock-kbd">Esc</span> 可无损还原</div>
+    </div>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+    <button type="button" class="as-btn as-btn-ghost" id="btnDockCancel">取消并还原</button>
+    <button type="button" class="as-btn" id="btnDockRemix">微调参数</button>
+    <button type="button" class="as-btn as-btn-primary" id="btnDockApply">确认应用并保存</button>
+  </div>
+</div>
+
+<!-- 右侧五维混搭微调工坊抽屉 -->
+<aside class="as-drawer collapsed tc-remix-drawer" id="tcRemixDrawer" aria-label="五维混搭微调工坊">
+  <div class="tc-remix-head">
+    <div>
+      <strong style="font-size:14px;color:var(--text-primary)">✦ 五维混搭微调工坊</strong>
+      <div style="font-size:11px;color:var(--text-muted);margin-top:2px" id="remixBaseLabel">基于当前主题实时试穿</div>
+    </div>
+    <button type="button" class="as-icon-btn" id="btnCloseRemix" aria-label="关闭微调抽屉">✕</button>
+  </div>
+  <div class="tc-remix-body">
+    <!-- 1. 主强调色 -->
+    <div class="tc-remix-sec">
+      <div class="tc-remix-label">
+        <span>1 · 主强调色 (Accent)</span>
+        <span class="tc-remix-val" id="valAccent">主题原色</span>
+      </div>
+      <div class="tc-color-row" id="remixAccentSwatches">
+        <input type="color" class="tc-color-picker" id="remixColorPicker" value="#76A9FA" title="自定义任意强调色">
+        <button type="button" class="as-btn as-btn-sm as-btn-ghost" id="btnResetAccent">还原原色</button>
+      </div>
+    </div>
+
+    <!-- 2. 表面几何材质 -->
+    <div class="tc-remix-sec">
+      <div class="tc-remix-label">
+        <span>2 · 表面几何材质 (Surface)</span>
+        <span class="tc-remix-val" id="valSurface">glass</span>
+      </div>
+      <div class="tc-craft-grid" id="remixSurfaceGrid"></div>
+    </div>
+
+    <!-- 3. 壁纸质感浓度 -->
+    <div class="tc-remix-sec">
+      <div class="tc-remix-label">
+        <span>3 · 壁纸浓度 (Wallpaper Opacity)</span>
+        <span class="tc-remix-val" id="valWallpaper">76%</span>
+      </div>
+      <input type="range" class="tc-range" id="rngWallpaper" min="0" max="100" step="2" value="76">
+    </div>
+
+    <!-- 4. 玻璃磨砂模糊度 -->
+    <div class="tc-remix-sec">
+      <div class="tc-remix-label">
+        <span>4 · 磨砂模糊度 (Glass Blur)</span>
+        <span class="tc-remix-val" id="valBlur">16px</span>
+      </div>
+      <input type="range" class="tc-range" id="rngBlur" min="0" max="28" step="1" value="16">
+    </div>
+
+    <!-- 5. 动效与静谧节律 -->
+    <div class="tc-remix-sec">
+      <div class="tc-remix-label">
+        <span>5 · 动效与静谧节律 (Motion)</span>
+        <span class="tc-remix-val" id="valMotion">normal</span>
+      </div>
+      <div class="tc-motion-row" id="remixMotionRow"></div>
+    </div>
+
+    <!-- 附加：字号缩放 -->
+    <div class="tc-remix-sec">
+      <div class="tc-remix-label">
+        <span>字号缩放比例 (Typography Scale)</span>
+        <span class="tc-remix-val" id="valFontScale">100%</span>
+      </div>
+      <input type="range" class="tc-range" id="rngFontScale" min="88" max="116" step="2" value="100">
+    </div>
+
+    <!-- 另存为自定义主题 -->
+    <div class="tc-save-as-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <strong style="font-size:12.5px;color:var(--text-primary)">另存为独立自定义主题</strong>
+        <span class="as-pill violet" style="font-size:10px">agentsoul.theme/v1</span>
+      </div>
+      <input type="text" class="as-input" id="inpCustomName" placeholder="新主题名称，例如：深夜星猫 · 青瓷版" maxlength="36">
+      <input type="text" class="as-input" id="inpCustomSub" placeholder="一句话描述（可选）" maxlength="80">
+      <button type="button" class="as-btn" id="btnSaveAsCustom">保存为我的自定义主题</button>
+    </div>
+  </div>
+  <div class="tc-remix-foot">
+    <button type="button" class="as-btn as-btn-ghost" id="btnResetRemix">清空微调</button>
+    <button type="button" class="as-btn as-btn-primary" id="btnApplyRemix">应用并保存</button>
+  </div>
+</aside>
+
+<!-- 导入主题包模态框 -->
+<div class="as-modal-backdrop" id="importModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="importModalTitle">
+  <div class="as-modal">
+    <div class="as-modal-header">
+      <strong id="importModalTitle" style="font-size:15px">导入 AgentSoul 主题包</strong>
+      <button type="button" class="as-icon-btn" id="btnCloseImport" aria-label="关闭弹窗">✕</button>
+    </div>
+    <div class="as-modal-body">
+      <div class="tc-dropzone" id="importDropzone">
+        <div style="font-size:13.5px;font-weight:600;color:var(--text-primary)">拖入 <code>.agentsoul-theme.json</code> 或点击选择文件</div>
+        <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px">兼容单文件带内联壁纸资源包，或纯 Manifest JSON</div>
+        <input type="file" id="importFileInput" accept=".json,.agentsoul-theme.json,application/json" style="display:none">
+      </div>
+      <div style="margin-top:12px">
+        <label class="as-label" for="importJsonText">或直接粘贴主题 JSON 内容：</label>
+        <textarea class="as-textarea as-mono" id="importJsonText" style="margin-top:6px;min-height:140px;font-size:11.5px" placeholder='{"manifest":{"schema":"agentsoul.theme/v1","id":"my-theme",...}}'></textarea>
+      </div>
+      <div class="tc-import-preview" id="importPreviewBox"></div>
+    </div>
+    <div class="as-modal-footer">
+      <button type="button" class="as-btn as-btn-ghost" id="btnCancelImport">取消</button>
+      <button type="button" class="as-btn as-btn-primary" id="btnConfirmImport">校验并导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 导出主题包模态框 -->
+<div class="as-modal-backdrop" id="exportModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+  <div class="as-modal" style="width:min(480px,100%)">
+    <div class="as-modal-header">
+      <strong id="exportModalTitle" style="font-size:15px">导出主题包 (.agentsoul-theme.json)</strong>
+      <button type="button" class="as-icon-btn" id="btnCloseExport" aria-label="关闭弹窗">✕</button>
+    </div>
+    <div class="as-modal-body">
+      <div id="exportThemeSummary" style="font-size:13px;color:var(--text-secondary);line-height:1.6"></div>
+      <label style="display:flex;align-items:flex-start;gap:9px;margin-top:14px;padding:11px 12px;border-radius:10px;background:var(--bg-elevated);border:1px solid var(--border-subtle);cursor:pointer">
+        <input type="checkbox" id="chkExportInlineAssets" checked style="margin-top:2px;accent-color:var(--accent-ice)">
+        <span style="font-size:12.5px;line-height:1.5">
+          <strong style="color:var(--text-primary);display:block">内联壁纸与预览资源 (inlineAssets=1)</strong>
+          <span style="color:var(--text-muted);font-size:11.5px">打包为单文件主题包，发送给另一台 AgentSoul 设备可直接还原壁纸</span>
+        </span>
+      </label>
+    </div>
+    <div class="as-modal-footer">
+      <button type="button" class="as-btn as-btn-ghost" id="btnCancelExport">取消</button>
+      <button type="button" class="as-btn as-btn-primary" id="btnConfirmExport">下载主题包</button>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { initShell, toast, themeEngine } from '/shared/shell.js';
+import { apiGet, escapeHtml, copyText } from '/shared/api.js';
+
+initShell({
+  active: 'themes',
+  title: 'AgentSoul · 主题中心',
+  subtitle: '五套表面工艺 × 实时试穿 × 五维视觉工坊',
+});
+
+const $ = (id) => document.getElementById(id);
+
+const SURFACE_META = {
+  glass:        { label: '墨曜玻璃', short: '玻璃' },
+  'double-rim': { label: '双檐镶边', short: '双檐' },
+  chamfer:      { label: '切角工业', short: '切角' },
+  paper:        { label: '宣纸手作', short: '宣纸' },
+  bookmark:     { label: '藏书票签', short: '书签' },
+};
+
+const MOTION_META = {
+  rich:    { label: '华丽' },
+  normal:  { label: '标准' },
+  reduced: { label: '减弱' },
+  zen:     { label: 'Zen 静谧' },
+};
+
+const PRESET_ACCENTS = [
+  '#76A9FA', '#7AD7FF', '#F48FD4', '#A78BFA',
+  '#4FD1C5', '#38BDF8', '#F59E0B', '#B44434',
+];
+
+const UI = {
+  category: 'all',
+  surfaceFilter: 'all',
+  search: '',
+  avatars: [],
+  remixOpen: false,
+  remixBaseId: null,
+  remixDraft: {},
+  exportTargetId: null,
+  parsedImportBundle: null,
+};
+
+// ── 加载本机立绘列表（用于 Hero 右侧陪伴联动缩略图） ─────────────────────────
+async function loadAvatars() {
+  try {
+    const res = await apiGet('/api/avatars', { timeoutMs: 4000 });
+    if (res && Array.isArray(res.avatars)) {
+      UI.avatars = res.avatars;
+      renderHero();
+    }
+  } catch {}
+}
+
+function getFilteredThemes() {
+  const all = themeEngine.list();
+  const q = UI.search.trim().toLowerCase();
+  return all.filter((t) => {
+    const scheme = (t.meta && t.meta.colorScheme) || 'dark';
+    const cat = String((t.meta && t.meta.category) || '').toLowerCase();
+    const isChar = cat === 'character' || Boolean(t.meta && t.meta.characterId && t.meta.characterId !== 'default') || t.id === 'gemini-starcat';
+    if (UI.category === 'builtin' && !t.builtin) return false;
+    if (UI.category === 'custom' && t.builtin) return false;
+    if (UI.category === 'character' && !isChar) return false;
+    if (UI.category === 'dark' && scheme !== 'dark') return false;
+    if (UI.category === 'light' && scheme !== 'light') return false;
+
+    const surf = (t.surface && t.surface.style) || 'glass';
+    if (UI.surfaceFilter !== 'all' && surf !== UI.surfaceFilter) return false;
+
+    if (q) {
+      const hay = [
+        t.id,
+        t.meta && t.meta.codeNum,
+        t.meta && t.meta.name,
+        t.meta && t.meta.shortLabel,
+        t.meta && t.meta.subtitle,
+        t.meta && t.meta.characterId,
+        surf,
+        ...(Array.isArray(t.meta && t.meta.tags) ? t.meta.tags : []),
+        ...(Array.isArray(t.meta && t.meta.aliases) ? t.meta.aliases : []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function renderCategoryChips() {
+  const all = themeEngine.list();
+  const countOf = (fn) => all.filter(fn).length;
+  const defs = [
+    { id: 'all',       label: '全部主题', count: all.length },
+    { id: 'builtin',   label: '典藏内置', count: countOf((t) => t.builtin) },
+    { id: 'character', label: '角色联动', count: countOf((t) => (t.meta && t.meta.category === 'character') || (t.meta && t.meta.characterId && t.meta.characterId !== 'default') || t.id === 'gemini-starcat') },
+    { id: 'dark',      label: '深色静谧', count: countOf((t) => (t.meta && t.meta.colorScheme) !== 'light') },
+    { id: 'light',     label: '浅色书房', count: countOf((t) => (t.meta && t.meta.colorScheme) === 'light') },
+    { id: 'custom',    label: '我的自定义', count: countOf((t) => !t.builtin) },
+  ];
+  $('tcCatFilters').innerHTML = defs
+    .map(
+      (d) => `<button type="button" class="tc-chip${UI.category === d.id ? ' active' : ''}" data-cat="${d.id}" role="tab" aria-selected="${UI.category === d.id}">
+        <span>${d.label}</span><span class="cnt">${d.count}</span>
+      </button>`
+    )
+    .join('');
+}
+
+function renderHero() {
+  const act = themeEngine.getActive();
+  const t = act.theme;
+  const all = themeEngine.list();
+  const wcag = themeEngine.getWcag(t);
+  const code = (t.meta && t.meta.codeNum) || '00';
+  const catTxt = ((t.meta && t.meta.category) || 'THEME').toUpperCase();
+
+  $('heroKickerCode').textContent = `ARCHIVE № ${code} · ${catTxt}`;
+  const stPill = $('heroStatePill');
+  if (act.previewing) {
+    stPill.className = 'as-pill warn';
+    stPill.textContent = '✦ 正在实时试穿';
+  } else {
+    stPill.className = 'as-pill ok';
+    stPill.textContent = '● 当前生效';
+  }
+  $('heroWcagPill').textContent = `WCAG ${wcag.grade} · ${wcag.ratio}:1`;
+  $('heroCountPill').textContent = `${all.length} 套可用${act.serverAvailable ? '' : ' · 离线内置'}`;
+  $('heroName').textContent = (t.meta && t.meta.name) || t.id;
+  $('heroId').textContent = t.id;
+  $('heroSub').textContent = (t.meta && t.meta.subtitle) || '';
+
+  const ovKeys = Object.keys(act.overrides || {});
+  const surfLabel = (SURFACE_META[act.surfaceStyle] && SURFACE_META[act.surfaceStyle].label) || act.surfaceStyle;
+  const motLabel = (MOTION_META[act.motionMode] && MOTION_META[act.motionMode].label) || act.motionMode;
+  $('heroMetaPills').innerHTML = [
+    `<span class="as-pill">${act.colorScheme === 'light' ? '☀ 浅色极性' : '☾ 暗夜极性'}</span>`,
+    `<span class="as-pill info">◇ ${escapeHtml(surfLabel)}</span>`,
+    `<span class="as-pill">${act.motionMode === 'zen' ? '◎ Zen 静谧' : `◈ ${escapeHtml(motLabel)}动效`}</span>`,
+    act.iridescent ? '<span class="as-pill violet">✦ 极光镭射扫光</span>' : '',
+    ovKeys.length ? `<span class="as-pill warn">已混搭 ${ovKeys.length} 项微调</span>` : '',
+  ]
+    .filter(Boolean)
+    .join('');
+
+  const layers = (t.palette && t.palette.layers) || {};
+  const specs = [
+    { k: 'ECHO', c: (act.overrides && act.overrides.accentColor) || layers.echo || '#76A9FA' },
+    { k: 'VITAL', c: layers.vital || '#3DD9B3' },
+    { k: 'CAP', c: layers.capability || '#A78BFA' },
+    { k: 'ARCH', c: layers.archive || '#C4D4FF' },
+    { k: 'OPS', c: layers.ops || '#34D399' },
+    { k: 'EVT', c: layers.events || '#C084FC' },
+  ];
+  $('heroSpectrum').innerHTML = specs
+    .map(
+      (s) => `<button type="button" class="tc-spec-chip" data-copy-color="${escapeHtml(s.c)}" title="点击复制 ${escapeHtml(s.c)}">
+        <span class="tc-spec-dot" style="background:${escapeHtml(s.c)}"></span>
+        <span>${s.k}</span>
+        <span style="opacity:0.72">${escapeHtml(s.c)}</span>
+      </button>`
+    )
+    .join('');
+
+  // Companion 联动面板
+  const cp = t.companion || {};
+  const motif = cp.badgeMotif || 'butterfly';
+  $('heroCompMotif').textContent = motif === 'starcat' ? '✦ starcat · 星语猫娘' : motif;
+  const avId = cp.avatarId || 'default';
+  const matchedAv = UI.avatars.find((a) => a && a.id === avId) || UI.avatars[0] || null;
+  const avBox = $('heroCompAvatar');
+  const previewUrl = matchedAv && (matchedAv.previewUrl || (matchedAv.layers && matchedAv.layers.base));
+  if (previewUrl) {
+    avBox.innerHTML = `<img src="${escapeHtml(previewUrl)}" alt="${escapeHtml(matchedAv.name || avId)}">`;
+    $('heroCompAvatarMeta').textContent = `关联立绘：${matchedAv.name || avId} · 默认舞台：${cp.defaultStageMode === 'live2d' ? '灵境 Live2D' : '3D 星系'}`;
+  } else {
+    avBox.innerHTML = `<span style="font-size:24px">${motif === 'starcat' ? '🐱' : '✦'}</span>`;
+    $('heroCompAvatarMeta').textContent = `推荐立绘 ID：${avId} · 舞台与星系旋臂自动同步`;
+  }
+  const lines = Array.isArray(cp.greetingLines) && cp.greetingLines.length
+    ? cp.greetingLines
+    : ['星轨与灵境光环将自动同步当前主题配色 ✦'];
+  $('heroCompQuote').textContent = lines[0];
+
+  const rgbCss = (arr, fb) => (Array.isArray(arr) && arr.length >= 3 ? `rgb(${arr[0]},${arr[1]},${arr[2]})` : fb);
+  $('heroAuraTriad').innerHTML = `
+    <span>舞台光晕：</span>
+    <i style="background:${rgbCss(cp.stageAuraRgb, 'var(--accent-ice)')}" title="主光环色"></i>
+    <i style="background:${rgbCss(cp.stageSecondaryRgb, 'var(--accent-violet)')}" title="辅光环色"></i>
+    <i style="background:${rgbCss(cp.stageGoldRgb, 'var(--status-warn)')}" title="点缀星金"></i>
+  `;
+}
+
+function buildMiniStageHtml(t, isAct, isPrev) {
+  const ps = (t.palette && t.palette.surface) || {};
+  const pt = (t.palette && t.palette.text) || {};
+  const pa = (t.palette && t.palette.accent) || {};
+  const pb = (t.palette && t.palette.border) || {};
+  const pl = (t.palette && t.palette.layers) || {};
+  const sf = t.surface || {};
+  const bd = t.backdrop || {};
+  const isLight = (t.meta && t.meta.colorScheme) === 'light';
+
+  const bgVoid = ps.void || (isLight ? '#F3EFE6' : '#070A12');
+  const bgCanvas = ps.canvas || (isLight ? '#FAF7F0' : '#0B101D');
+  const bgCard = ps.surface || (isLight ? 'rgba(255,253,248,0.92)' : 'rgba(15,22,38,0.78)');
+  const bgElev = ps.elevated || (isLight ? 'rgba(246,241,232,0.96)' : 'rgba(24,34,58,0.85)');
+  const txt1 = pt.primary || (isLight ? '#131C2E' : '#EEF3FF');
+  const txt2 = pt.secondary || (isLight ? '#3B4960' : '#A6B4D0');
+  const acc1 = pa.primary || (isLight ? '#1D4ED8' : '#76A9FA');
+  const acc2 = pa.secondary || (isLight ? '#6D28D9' : '#A78BFA');
+  const grad = pa.gradient || `linear-gradient(135deg, ${acc1}, ${acc2})`;
+  const borderCol = pb.default || (isLight ? 'rgba(22,32,51,0.18)' : 'rgba(148,179,255,0.22)');
+
+  const assetUrl = themeEngine.resolveAssetUrl(t);
+  const ambientBg = Array.isArray(bd.ambientGradients) && bd.ambientGradients.length
+    ? `${bd.ambientGradients.join(', ')}, linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`
+    : `radial-gradient(circle at 18% 12%, ${acc1}33, transparent 58%), radial-gradient(circle at 86% 20%, ${acc2}2d, transparent 58%), linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`;
+
+  const craft = sf.style || 'glass';
+  const rad = Math.min(12, Math.max(2, Number(sf.radiusMd ?? 10)));
+  const isIrid = Boolean((t.motion && t.motion.iridescentSweep) || t.id === 'gemini-starcat');
+  const wcag = themeEngine.getWcag(t);
+  const code = (t.meta && t.meta.codeNum) || '—';
+  const craftShort = (SURFACE_META[craft] && SURFACE_META[craft].short) || craft;
+
+  const badgeBg = isLight ? 'rgba(255,253,248,0.86)' : 'rgba(7,10,18,0.68)';
+  const uiBorderLeft = craft === 'bookmark' ? `border-left:3.5px solid ${acc1};` : '';
+  const layerCols = [
+    pl.echo || acc1,
+    pl.vital || '#3DD9B3',
+    pl.capability || acc2,
+    pl.archive || txt2,
+    pl.ops || '#34D399',
+    pl.events || acc2,
+  ];
+
+  const statusBadge = isPrev
+    ? `<span class="tc-mini-tag" style="background:rgba(245,184,65,0.22);color:#FCD34D;border:1px solid rgba(245,184,65,0.55)">✦ 试穿中</span>`
+    : isAct
+      ? `<span class="tc-mini-tag" style="background:${acc1}28;color:${txt1};border:1px solid ${acc1}80">✓ 当前生效</span>`
+      : '';
+
+  return `
+    <div class="tc-mini-stage" data-card-preview="${escapeHtml(t.id)}" style="background:${escapeHtml(ambientBg)}" title="点击立即全站试穿「${escapeHtml((t.meta && t.meta.name) || t.id)}」">
+      ${assetUrl ? `<div class="tc-mini-bg" style="background-image:url('${escapeHtml(assetUrl)}');opacity:${isLight ? 0.14 : 0.42}"></div>` : ''}
+      <div class="tc-mini-scrim" style="background:${isLight ? 'linear-gradient(180deg, rgba(255,253,248,0.12), rgba(250,247,240,0.45))' : 'linear-gradient(180deg, rgba(6,9,18,0.20), rgba(6,9,18,0.58))'}"></div>
+
+      <div class="tc-mini-badges">
+        <span class="tc-mini-code" style="background:${badgeBg};color:${txt1};border:1px solid ${borderCol}">№ ${escapeHtml(code)}</span>
+        <div class="tc-mini-right-tags">
+          ${statusBadge}
+          <span class="tc-mini-tag" style="background:${badgeBg};color:${txt2};border:1px solid ${borderCol}">${escapeHtml(craftShort)}</span>
+          <span class="tc-mini-tag" style="background:${badgeBg};color:${txt1};border:1px solid ${borderCol}">${escapeHtml(wcag.grade)}</span>
+        </div>
+      </div>
+
+      <div class="tc-mini-ui craft-${escapeHtml(craft)}${isIrid ? ' iridescent' : ''}" style="background:${escapeHtml(bgCard)};border:1px solid ${escapeHtml(borderCol)};border-radius:${rad}px;${uiBorderLeft}">
+        <div class="tc-mini-bar">
+          <span class="tc-mini-win-dots">
+            <span style="background:${escapeHtml(acc1)}"></span>
+            <span style="background:${escapeHtml(acc2)}"></span>
+            <span style="background:${escapeHtml(layerCols[1])}"></span>
+          </span>
+          <span class="tc-mini-nav-pills">
+            <span style="background:${escapeHtml(acc1)};width:26px"></span>
+            <span style="background:${escapeHtml(txt2)};opacity:0.35"></span>
+            <span style="background:${escapeHtml(txt2)};opacity:0.35"></span>
+          </span>
+        </div>
+        <div class="tc-mini-body">
+          <div class="tc-mini-panel" style="background:${escapeHtml(bgElev)};border:1px solid ${escapeHtml(borderCol)}">
+            <div class="tc-mini-line" style="width:62%;background:${escapeHtml(txt1)};opacity:0.86"></div>
+            <div class="tc-mini-line" style="width:86%;background:${escapeHtml(txt2)};opacity:0.42"></div>
+            <div class="tc-mini-layers">
+              ${layerCols.map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}
+            </div>
+          </div>
+          <div class="tc-mini-panel" style="background:${escapeHtml(bgElev)};border:1px solid ${escapeHtml(borderCol)};justify-content:space-between">
+            <div class="tc-mini-line" style="width:74%;background:${escapeHtml(txt2)};opacity:0.46"></div>
+            <div class="tc-mini-cta" style="background:${escapeHtml(grad)}">SOUL</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderGrid() {
+  const list = getFilteredThemes();
+  const act = themeEngine.getActive();
+  const savedId = act.savedState.activeThemeId;
+  const grid = $('tcGrid');
+
+  if (!list.length) {
+    grid.innerHTML = `<div class="as-card" style="grid-column:1/-1"><div class="as-empty">
+      <strong>没有匹配的主题</strong>
+      <div style="font-size:12px">试试清空搜索词或切换分类 / 表面工艺筛选</div>
+    </div></div>`;
+    return;
+  }
+
+  grid.innerHTML = list
+    .map((t) => {
+      const isSavedActive = t.id === savedId;
+      const isPreviewingThis = act.previewing && t.id === act.activeThemeId;
+      const pa = (t.palette && t.palette.accent) || {};
+      const ps = (t.palette && t.palette.surface) || {};
+      const psem = (t.palette && t.palette.semantic) || {};
+      const swatchColors = [
+        ps.void || '#070A12',
+        pa.primary || '#76A9FA',
+        pa.secondary || '#A78BFA',
+        psem.ok || '#3DD9B3',
+        psem.warn || '#F5B841',
+      ];
+      const tags = (Array.isArray(t.meta && t.meta.tags) ? t.meta.tags : []).slice(0, 3);
+      const isLight = (t.meta && t.meta.colorScheme) === 'light';
+
+      return `
+        <article class="as-card tc-card${isSavedActive ? ' is-active' : ''}${isPreviewingThis ? ' is-previewing' : ''}" data-theme-card="${escapeHtml(t.id)}">
+          ${buildMiniStageHtml(t, isSavedActive, isPreviewingThis)}
+          <div class="tc-card-body">
+            <div class="tc-card-head">
+              <h2 class="tc-card-name">
+                <span>${escapeHtml((t.meta && t.meta.name) || t.id)}</span>
+                ${!t.builtin ? '<span class="as-pill violet" style="font-size:10px;padding:1px 6px">自定义</span>' : ''}
+              </h2>
+              <span class="as-pill" style="font-size:10.5px;padding:1px 7px">${isLight ? '☀ 浅色' : '☾ 暗夜'}</span>
+            </div>
+            <p class="tc-card-sub">${escapeHtml((t.meta && t.meta.subtitle) || 'AgentSoul 声明式视觉主题')}</p>
+            <div class="tc-card-meta-row">
+              <div class="tc-palette-dots" title="核心色板">
+                ${swatchColors.map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}
+              </div>
+              <div class="tc-card-tags">
+                ${tags.map((tg) => `<span class="tc-card-tag">${escapeHtml(tg)}</span>`).join('')}
+              </div>
+            </div>
+            <div class="tc-card-actions">
+              <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-act="preview" data-id="${escapeHtml(t.id)}">
+                ${isPreviewingThis ? '退出试穿' : '实时试穿'}
+              </button>
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" data-act="apply" data-id="${escapeHtml(t.id)}" ${isSavedActive && !act.previewing ? 'disabled' : ''}>
+                ${isSavedActive && !act.previewing ? '已生效' : '立即应用'}
+              </button>
+              <span class="spacer"></span>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="remix" data-id="${escapeHtml(t.id)}" title="基于此主题进入五维混搭">微调</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-act="export" data-id="${escapeHtml(t.id)}" title="导出 .agentsoul-theme.json">导出</button>
+              ${!t.builtin ? `<button type="button" class="as-btn as-btn-sm as-btn-danger" data-act="delete" data-id="${escapeHtml(t.id)}" title="删除自定义主题">删</button>` : ''}
+            </div>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+}
+
+function renderPreviewDock() {
+  const act = themeEngine.getActive();
+  const dock = $('tcPreviewDock');
+  if (!act.previewing) {
+    dock.classList.remove('show');
+    return;
+  }
+  dock.classList.add('show');
+  const ovCount = Object.keys(act.overrides || {}).length;
+  $('dockTitle').textContent = `正在全站实时试穿「${(act.theme.meta && act.theme.meta.name) || act.activeThemeId}」${ovCount ? ` · 含 ${ovCount} 项五维微调` : ''}`;
+  $('dockSub').innerHTML = `仅当前窗口热预览，尚未写入持久化配置 · 按 <span class="tc-dock-kbd">Esc</span> 无损还原为「${escapeHtml((themeEngine.findTheme(act.savedState.activeThemeId).meta || {}).name || act.savedState.activeThemeId)}」`;
+}
+
+// ── 五维混搭微调工坊抽屉逻辑 ─────────────────────────────────────────────────
+function renderRemixControls() {
+  const baseTheme = themeEngine.findTheme(UI.remixBaseId || themeEngine.getActive().activeThemeId);
+  const ov = UI.remixDraft;
+  $('remixBaseLabel').textContent = `底版：${(baseTheme.meta && baseTheme.meta.name) || baseTheme.id}`;
+
+  // 1. Accent Swatches
+  const curAccent = ov.accentColor || '';
+  const nativeAcc = (baseTheme.palette && baseTheme.palette.accent && baseTheme.palette.accent.primary) || '#76A9FA';
+  $('valAccent').textContent = curAccent || `原色 (${nativeAcc})`;
+  $('remixColorPicker').value = /^#[0-9a-f]{6}$/i.test(curAccent || nativeAcc) ? (curAccent || nativeAcc) : '#76A9FA';
+
+  const row = $('remixAccentSwatches');
+  const picker = $('remixColorPicker');
+  const resetBtn = $('btnResetAccent');
+  row.querySelectorAll('.tc-color-swatch').forEach((n) => n.remove());
+  for (const hex of PRESET_ACCENTS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `tc-color-swatch${curAccent.toUpperCase() === hex.toUpperCase() ? ' active' : ''}`;
+    b.style.background = hex;
+    b.title = hex;
+    b.dataset.accentHex = hex;
+    row.insertBefore(b, picker);
+  }
+  resetBtn.disabled = !curAccent;
+
+  // 2. Surface Craft
+  const curSurf = ov.surfaceStyle || (baseTheme.surface && baseTheme.surface.style) || 'glass';
+  $('valSurface').textContent = (SURFACE_META[curSurf] && SURFACE_META[curSurf].label) || curSurf;
+  $('remixSurfaceGrid').innerHTML = Object.entries(SURFACE_META)
+    .map(
+      ([k, m]) => `<button type="button" class="tc-craft-opt${curSurf === k ? ' active' : ''}" data-craft="${k}">
+        <span class="tc-craft-glyph g-${k}"></span>
+        <span>${m.short}</span>
+      </button>`
+    )
+    .join('');
+
+  // 3. Wallpaper Opacity
+  const wp = ov.wallpaperOpacity !== undefined
+    ? ov.wallpaperOpacity
+    : Number((baseTheme.backdrop && baseTheme.backdrop.opacity) ?? 0.72);
+  const wpPct = Math.round(wp * 100);
+  $('rngWallpaper').value = String(wpPct);
+  $('valWallpaper').textContent = `${wpPct}%`;
+
+  // 4. Glass Blur
+  const blur = ov.glassBlurPx !== undefined
+    ? ov.glassBlurPx
+    : Number((baseTheme.surface && baseTheme.surface.glassBlurPx) ?? 16);
+  $('rngBlur').value = String(blur);
+  $('valBlur').textContent = `${blur}px`;
+
+  // 5. Motion Mode
+  const mot = ov.motionMode || (baseTheme.motion && baseTheme.motion.defaultMode) || 'normal';
+  $('valMotion').textContent = (MOTION_META[mot] && MOTION_META[mot].label) || mot;
+  $('remixMotionRow').innerHTML = Object.entries(MOTION_META)
+    .map(
+      ([k, m]) => `<button type="button" class="tc-motion-opt${mot === k ? ' active' : ''}" data-mot="${k}">${m.label}</button>`
+    )
+    .join('');
+
+  // 6. Font Scale
+  const fs = ov.fontScale !== undefined
+    ? ov.fontScale
+    : Number((baseTheme.typography && baseTheme.typography.scale) ?? 1);
+  const fsPct = Math.round(fs * 100);
+  $('rngFontScale').value = String(fsPct);
+  $('valFontScale').textContent = `${fsPct}%`;
+}
+
+function openRemixDrawer(baseThemeId) {
+  const act = themeEngine.getActive();
+  UI.remixBaseId = baseThemeId || act.activeThemeId;
+  UI.remixDraft = baseThemeId && baseThemeId !== act.activeThemeId ? {} : { ...act.overrides };
+  UI.remixOpen = true;
+  $('tcRemixDrawer').classList.remove('collapsed');
+  renderRemixControls();
+  if (baseThemeId && baseThemeId !== act.activeThemeId) {
+    themeEngine.previewTheme(UI.remixBaseId, UI.remixDraft);
+  }
+}
+
+function closeRemixDrawer() {
+  UI.remixOpen = false;
+  $('tcRemixDrawer').classList.add('collapsed');
+}
+
+function applyRemixLivePreview() {
+  const baseId = UI.remixBaseId || themeEngine.getActive().activeThemeId;
+  themeEngine.previewTheme(baseId, UI.remixDraft);
+  renderRemixControls();
+}
+
+function buildCustomManifestFromRemix(name, subtitle) {
+  const base = themeEngine.findTheme(UI.remixBaseId || themeEngine.getActive().activeThemeId);
+  const ov = UI.remixDraft;
+  const clone = JSON.parse(JSON.stringify(base));
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/[^\x00-\x7F]/g, '')
+    .slice(0, 20);
+  const suffix = Date.now().toString(36).slice(-5);
+  clone.id = `custom-${slug || 'remix'}-${suffix}`;
+  clone.builtin = false;
+  clone.schema = 'agentsoul.theme/v1';
+  clone.meta = {
+    ...(clone.meta || {}),
+    codeNum: String(themeEngine.list().length + 1).padStart(2, '0'),
+    name: name.trim(),
+    shortLabel: name.trim().slice(0, 4),
+    subtitle: (subtitle || '').trim() || `基于「${(base.meta && base.meta.name) || base.id}」的五维混搭自定义主题`,
+    category: 'custom',
+    tags: Array.from(new Set([...(Array.isArray(clone.meta && clone.meta.tags) ? clone.meta.tags.slice(0, 2) : []), '自定义混搭'])),
+  };
+  if (ov.accentColor) {
+    clone.palette.accent.primary = ov.accentColor;
+    clone.palette.accent.gradient = `linear-gradient(135deg, ${ov.accentColor} 0%, ${clone.palette.accent.secondary || '#A78BFA'} 100%)`;
+    clone.palette.layers.echo = ov.accentColor;
+    if (clone.palette.onyx) clone.palette.onyx.primary = ov.accentColor;
+  }
+  if (ov.surfaceStyle) clone.surface.style = ov.surfaceStyle;
+  if (ov.wallpaperOpacity !== undefined) {
+    clone.backdrop.opacity = ov.wallpaperOpacity;
+    clone.backdrop.stageOpacity = Math.round(ov.wallpaperOpacity * 0.56 * 100) / 100;
+  }
+  if (ov.glassBlurPx !== undefined) clone.surface.glassBlurPx = ov.glassBlurPx;
+  if (ov.motionMode) clone.motion.defaultMode = ov.motionMode;
+  if (ov.fontScale !== undefined) clone.typography.scale = ov.fontScale;
+  return clone;
+}
+
+// ── 导入 / 导出模态框逻辑 ───────────────────────────────────────────────────
+function openImportModal() {
+  UI.parsedImportBundle = null;
+  $('importJsonText').value = '';
+  $('importPreviewBox').classList.remove('show');
+  $('importPreviewBox').innerHTML = '';
+  $('importModalBackdrop').classList.add('open');
+}
+
+function closeImportModal() {
+  $('importModalBackdrop').classList.remove('open');
+}
+
+function inspectImportText(rawText) {
+  const box = $('importPreviewBox');
+  const txt = String(rawText || '').trim();
+  if (!txt) {
+    UI.parsedImportBundle = null;
+    box.classList.remove('show');
+    return;
+  }
+  try {
+    const parsed = JSON.parse(txt);
+    const manifest = parsed && parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : parsed;
+    if (!manifest || typeof manifest !== 'object' || !manifest.id || !manifest.meta || !manifest.meta.name) {
+      throw new Error('缺少必需字段 id 或 meta.name');
+    }
+    UI.parsedImportBundle = parsed && parsed.manifest ? parsed : { manifest };
+    const wcag = themeEngine.getWcag(manifest);
+    const assetCount = parsed && parsed.assets && typeof parsed.assets === 'object' ? Object.keys(parsed.assets).length : 0;
+    box.className = 'tc-import-preview show';
+    box.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <strong style="color:var(--status-ok)">✓ 校验通过：${escapeHtml(manifest.meta.name)}</strong>
+        <span class="as-pill info">ID: ${escapeHtml(manifest.id)}</span>
+      </div>
+      <div style="margin-top:6px;color:var(--text-secondary)">
+        极性：${manifest.meta.colorScheme === 'light' ? '浅色' : '暗夜'} ·
+        工艺：${escapeHtml((manifest.surface && manifest.surface.style) || 'glass')} ·
+        对比度：${wcag.ratio}:1 (${wcag.grade}) ·
+        内联资源：${assetCount} 项
+      </div>
+    `;
+  } catch (err) {
+    UI.parsedImportBundle = null;
+    box.className = 'tc-import-preview show';
+    box.innerHTML = `<span style="color:var(--status-bad)">✗ JSON 解析或校验失败：${escapeHtml(err.message || String(err))}</span>`;
+  }
+}
+
+function openExportModal(themeId) {
+  const t = themeEngine.findTheme(themeId || themeEngine.getActive().activeThemeId);
+  UI.exportTargetId = t.id;
+  $('exportThemeSummary').innerHTML = `
+    即将导出主题 <strong>「${escapeHtml((t.meta && t.meta.name) || t.id)}」</strong>（<code>${escapeHtml(t.id)}</code>），
+    文件格式为标准 <code>.agentsoul-theme.json</code>。
+  `;
+  $('exportModalBackdrop').classList.add('open');
+}
+
+function closeExportModal() {
+  $('exportModalBackdrop').classList.remove('open');
+}
+
+function renderAll() {
+  renderCategoryChips();
+  renderHero();
+  renderGrid();
+  renderPreviewDock();
+  if (UI.remixOpen) renderRemixControls();
+}
+
+// ── 事件绑定 ────────────────────────────────────────────────────────────────
+$('tcCatFilters').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-cat]');
+  if (!btn) return;
+  UI.category = btn.dataset.cat || 'all';
+  renderCategoryChips();
+  renderGrid();
+});
+
+$('tcSurfaceFilter').addEventListener('change', (e) => {
+  UI.surfaceFilter = e.target.value || 'all';
+  renderGrid();
+});
+
+$('tcSearch').addEventListener('input', (e) => {
+  UI.search = e.target.value || '';
+  renderGrid();
+});
+
+$('heroSpectrum').addEventListener('click', async (e) => {
+  const chip = e.target.closest('button[data-copy-color]');
+  if (!chip) return;
+  const hex = chip.dataset.copyColor;
+  const ok = await copyText(hex);
+  toast(ok ? `已复制色值 ${hex}` : '复制失败', ok ? 'ok' : 'warn', 1800);
+});
+
+$('tcGrid').addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-act]');
+  if (btn) {
+    const act = btn.dataset.act;
+    const id = btn.dataset.id;
+    const target = themeEngine.findTheme(id);
+    if (act === 'preview') {
+      const cur = themeEngine.getActive();
+      if (cur.previewing && cur.activeThemeId === id) {
+        themeEngine.cancelPreview();
+        toast('已还原为生效主题', 'info', 1800);
+      } else {
+        themeEngine.previewTheme(id, {});
+        toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 可还原`, 'info', 2400);
+      }
+    } else if (act === 'apply') {
+      const cur = themeEngine.getActive();
+      const ov = cur.previewing && cur.activeThemeId === id ? cur.overrides : {};
+      const res = await themeEngine.applyTheme(id, ov, { persist: true });
+      toast(
+        res.persisted
+          ? `已应用并保存主题「${(target.meta && target.meta.name) || id}」`
+          : `已在本地应用「${(target.meta && target.meta.name) || id}」（服务离线未写盘）`,
+        res.persisted ? 'ok' : 'warn',
+        2600
+      );
+    } else if (act === 'remix') {
+      openRemixDrawer(id);
+    } else if (act === 'export') {
+      openExportModal(id);
+    } else if (act === 'delete') {
+      if (!window.confirm(`确定删除自定义主题「${(target.meta && target.meta.name) || id}」吗？此操作不可撤销。`)) {
+        return;
+      }
+      const res = await themeEngine.deleteTheme(id);
+      if (res.ok) {
+        toast('已删除自定义主题', 'ok', 2200);
+        renderAll();
+      } else {
+        toast(res.error || '删除失败', 'bad', 3000);
+      }
+    }
+    return;
+  }
+
+  const stage = e.target.closest('[data-card-preview]');
+  if (stage) {
+    const id = stage.dataset.cardPreview;
+    const target = themeEngine.findTheme(id);
+    themeEngine.previewTheme(id, {});
+    toast(`正在实时试穿「${(target.meta && target.meta.name) || id}」，按 Esc 还原`, 'info', 2200);
+  }
+});
+
+// 底部试穿浮条事件
+$('btnDockCancel').addEventListener('click', () => {
+  themeEngine.cancelPreview();
+  toast('已无损还原为原生效主题', 'info', 1800);
+});
+$('btnDockRemix').addEventListener('click', () => {
+  openRemixDrawer(themeEngine.getActive().activeThemeId);
+});
+$('btnDockApply').addEventListener('click', async () => {
+  const cur = themeEngine.getActive();
+  const res = await themeEngine.applyTheme(cur.activeThemeId, cur.overrides, { persist: true });
+  toast(
+    res.persisted
+      ? `已正式应用「${cur.theme.meta.name}」`
+      : `已在本地应用「${cur.theme.meta.name}」（服务端暂未响应）`,
+    res.persisted ? 'ok' : 'warn',
+    2400
+  );
+});
+
+// Hero 快捷按钮
+$('btnOpenRemix').addEventListener('click', () => openRemixDrawer(themeEngine.getActive().activeThemeId));
+$('btnOpenImport').addEventListener('click', openImportModal);
+$('btnExportCurrent').addEventListener('click', () => openExportModal(themeEngine.getActive().activeThemeId));
+$('btnRefreshThemes').addEventListener('click', async () => {
+  const r = await themeEngine.refresh();
+  renderAll();
+  toast(r.ok ? `已从服务端同步 ${r.themes.length} 套主题` : '主题服务暂不可达，已使用离线内置清单', r.ok ? 'ok' : 'warn', 2200);
+});
+
+// 五维混搭抽屉控件
+$('btnCloseRemix').addEventListener('click', closeRemixDrawer);
+$('remixAccentSwatches').addEventListener('click', (e) => {
+  const sw = e.target.closest('button[data-accent-hex]');
+  if (!sw) return;
+  UI.remixDraft.accentColor = sw.dataset.accentHex;
+  applyRemixLivePreview();
+});
+$('remixColorPicker').addEventListener('input', (e) => {
+  UI.remixDraft.accentColor = e.target.value;
+  applyRemixLivePreview();
+});
+$('btnResetAccent').addEventListener('click', () => {
+  delete UI.remixDraft.accentColor;
+  applyRemixLivePreview();
+});
+$('remixSurfaceGrid').addEventListener('click', (e) => {
+  const opt = e.target.closest('button[data-craft]');
+  if (!opt) return;
+  UI.remixDraft.surfaceStyle = opt.dataset.craft;
+  applyRemixLivePreview();
+});
+$('rngWallpaper').addEventListener('input', (e) => {
+  UI.remixDraft.wallpaperOpacity = Math.round(Number(e.target.value)) / 100;
+  applyRemixLivePreview();
+});
+$('rngBlur').addEventListener('input', (e) => {
+  UI.remixDraft.glassBlurPx = Math.round(Number(e.target.value));
+  applyRemixLivePreview();
+});
+$('remixMotionRow').addEventListener('click', (e) => {
+  const opt = e.target.closest('button[data-mot]');
+  if (!opt) return;
+  UI.remixDraft.motionMode = opt.dataset.mot;
+  applyRemixLivePreview();
+});
+$('rngFontScale').addEventListener('input', (e) => {
+  UI.remixDraft.fontScale = Math.round(Number(e.target.value)) / 100;
+  applyRemixLivePreview();
+});
+$('btnResetRemix').addEventListener('click', () => {
+  UI.remixDraft = {};
+  applyRemixLivePreview();
+  toast('已重置五维微调参数', 'info', 1800);
+});
+$('btnApplyRemix').addEventListener('click', async () => {
+  const baseId = UI.remixBaseId || themeEngine.getActive().activeThemeId;
+  const res = await themeEngine.applyTheme(baseId, UI.remixDraft, { persist: true });
+  toast(res.persisted ? '主题与五维微调已永久保存' : '已在本地应用五维微调', res.persisted ? 'ok' : 'warn', 2400);
+  closeRemixDrawer();
+});
+$('btnSaveAsCustom').addEventListener('click', async () => {
+  const name = $('inpCustomName').value.trim();
+  if (!name) {
+    toast('请先给你的自定义主题起个名字', 'warn', 2200);
+    $('inpCustomName').focus();
+    return;
+  }
+  const manifest = buildCustomManifestFromRemix(name, $('inpCustomSub').value);
+  const res = await themeEngine.importBundle({ manifest });
+  if (res.ok || res.offlineLoaded) {
+    $('inpCustomName').value = '';
+    $('inpCustomSub').value = '';
+    await themeEngine.applyTheme(manifest.id, {}, { persist: res.ok });
+    toast(res.ok ? `已保存并启用自定义主题「${name}」` : res.error, res.ok ? 'ok' : 'warn', 3000);
+    closeRemixDrawer();
+    renderAll();
+  } else {
+    toast(res.error || '保存自定义主题失败', 'bad', 3200);
+  }
+});
+
+// 导入弹窗交互
+$('btnCloseImport').addEventListener('click', closeImportModal);
+$('btnCancelImport').addEventListener('click', closeImportModal);
+$('importModalBackdrop').addEventListener('click', (e) => {
+  if (e.target === $('importModalBackdrop')) closeImportModal();
+});
+$('importDropzone').addEventListener('click', () => $('importFileInput').click());
+$('importDropzone').addEventListener('dragover', (e) => {
+  e.preventDefault();
+  $('importDropzone').classList.add('over');
+});
+$('importDropzone').addEventListener('dragleave', () => $('importDropzone').classList.remove('over'));
+$('importDropzone').addEventListener('drop', (e) => {
+  e.preventDefault();
+  $('importDropzone').classList.remove('over');
+  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!file) return;
+  file.text().then((txt) => {
+    $('importJsonText').value = txt;
+    inspectImportText(txt);
+  });
+});
+$('importFileInput').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  file.text().then((txt) => {
+    $('importJsonText').value = txt;
+    inspectImportText(txt);
+  });
+  e.target.value = '';
+});
+$('importJsonText').addEventListener('input', (e) => inspectImportText(e.target.value));
+$('btnConfirmImport').addEventListener('click', async () => {
+  if (!UI.parsedImportBundle) {
+    inspectImportText($('importJsonText').value);
+    if (!UI.parsedImportBundle) {
+      toast('请先选择或粘贴合法的主题 JSON', 'warn', 2400);
+      return;
+    }
+  }
+  const res = await themeEngine.importBundle(UI.parsedImportBundle);
+  if (res.ok || res.offlineLoaded) {
+    closeImportModal();
+    if (res.theme && res.theme.id) {
+      themeEngine.previewTheme(res.theme.id, {});
+    }
+    toast(res.ok ? '主题包导入成功，已自动进入实时试穿' : res.error, res.ok ? 'ok' : 'warn', 3200);
+    renderAll();
+  } else {
+    toast(res.error || '导入主题包失败', 'bad', 3200);
+  }
+});
+
+// 导出弹窗交互
+$('btnCloseExport').addEventListener('click', closeExportModal);
+$('btnCancelExport').addEventListener('click', closeExportModal);
+$('exportModalBackdrop').addEventListener('click', (e) => {
+  if (e.target === $('exportModalBackdrop')) closeExportModal();
+});
+$('btnConfirmExport').addEventListener('click', async () => {
+  const inline = $('chkExportInlineAssets').checked;
+  const res = await themeEngine.exportTheme(UI.exportTargetId, inline);
+  closeExportModal();
+  toast(`已下载主题包 ${res.filename}`, 'ok', 2400);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if ($('importModalBackdrop').classList.contains('open')) closeImportModal();
+    else if ($('exportModalBackdrop').classList.contains('open')) closeExportModal();
+  }
+});
+
+window.addEventListener('as-theme-change', () => {
+  renderAll();
+});
+
+// 初始化渲染
+renderAll();
+themeEngine.init().then(renderAll).catch(renderAll);
+loadAvatars();
+</script>
+<script src="/notify-client.js" defer></script>
+</body>
+</html>

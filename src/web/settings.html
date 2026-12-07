@@ -326,6 +326,79 @@
     color: var(--text-primary, #eef3ff);
   }
 
+  /* 浅色极性全量适配 */
+  [data-color-scheme="light"] .prov-card,
+  [data-theme="paper"] .prov-card,
+  [data-theme="light"] .prov-card,
+  [data-color-scheme="light"] .harness-card,
+  [data-theme="paper"] .harness-card,
+  [data-theme="light"] .harness-card {
+    background: var(--bg-surface-strong, rgba(255, 253, 248, 0.94));
+    border-color: var(--border-subtle);
+  }
+  [data-color-scheme="light"] .mcp-box,
+  [data-theme="paper"] .mcp-box,
+  [data-theme="light"] .mcp-box {
+    background: var(--as-code-bg, rgba(236, 231, 220, 0.88));
+  }
+  [data-color-scheme="light"] .mcp-box pre,
+  [data-theme="paper"] .mcp-box pre,
+  [data-theme="light"] .mcp-box pre {
+    color: var(--text-primary);
+  }
+  [data-color-scheme="light"] .save-dock,
+  [data-theme="paper"] .save-dock,
+  [data-theme="light"] .save-dock {
+    background: var(--bg-surface-strong, rgba(255, 253, 248, 0.97));
+    box-shadow: var(--shadow-elevated);
+  }
+
+  /* 外观与主题中心入口卡 */
+  .theme-entry-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 16px 18px;
+    border-radius: var(--radius-md, 14px);
+    background:
+      radial-gradient(460px 180px at 6% 0%, var(--card-spotlight), transparent 68%),
+      radial-gradient(420px 180px at 94% 100%, var(--card-spotlight-2), transparent 68%),
+      var(--bg-elevated);
+    border: 1px solid var(--border-glow);
+  }
+  .theme-entry-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+    flex: 1 1 280px;
+  }
+  .theme-entry-swatch {
+    width: 64px;
+    height: 46px;
+    border-radius: 10px;
+    border: 1px solid var(--border-default);
+    flex: none;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 6px;
+    box-shadow: var(--shadow-glass);
+  }
+  .theme-entry-dots {
+    display: inline-flex;
+    gap: 4px;
+  }
+  .theme-entry-dots i {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  }
+
   @media (max-width: 920px) {
     .set-shell { grid-template-columns: 1fr; }
     .set-nav { position: static; flex-direction: row; flex-wrap: wrap; }
@@ -359,6 +432,7 @@
     <!-- 左侧分组导航 -->
     <nav class="set-nav" id="setNav">
       <div class="set-nav-title">核心配置</div>
+      <a href="#sec-appearance">外观与主题中心</a>
       <a href="#sec-providers" class="active">模型与供应商</a>
       <a href="#sec-harnesses">五平台宿主接入</a>
       <a href="#sec-persona-viz">人格层预算</a>
@@ -370,6 +444,39 @@
 
     <!-- 右侧主区 -->
     <div class="set-main">
+      <!-- 0. 外观与主题中心入口卡 -->
+      <section class="as-card sec-anchor" id="sec-appearance">
+        <div class="sec-head" style="margin-bottom:10px">
+          <div>
+            <h2>🎨 外观与主题中心</h2>
+            <div class="sec-note">全站 5 套表面工艺、明暗极性、五维混搭微调、主题包导入/导出与星系·灵境舞台配色同步。</div>
+          </div>
+          <span class="as-pill info" id="setThemeSurfacePill">加载主题状态…</span>
+        </div>
+        <div class="theme-entry-banner">
+          <div class="theme-entry-left">
+            <div class="theme-entry-swatch" id="setThemeSwatch">
+              <span class="theme-entry-dots" id="setThemeDots"></span>
+            </div>
+            <div style="min-width:0">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong id="setThemeName" style="font-size:14.5px;color:var(--text-primary)">月曜星夜</strong>
+                <span class="as-pill" id="setThemeSchemePill">暗夜</span>
+                <span class="as-pill" id="setThemeMotionPill">标准动效</span>
+              </div>
+              <div id="setThemeSub" style="font-size:12px;color:var(--text-secondary);margin-top:4px;line-height:1.45">
+                正在读取当前生效主题配置…
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-ghost" id="btnSetTogglePolarity">切暗/浅</button>
+            <button type="button" class="as-btn as-btn-ghost" id="btnSetToggleZen">Zen 静谧</button>
+            <a class="as-btn as-btn-primary" href="/themes" style="text-decoration:none">打开主题中心 →</a>
+          </div>
+        </div>
+      </section>
+
       <!-- 1. 模型与供应商可视化卡片 -->
       <section class="as-card sec-anchor" id="sec-providers">
         <div class="sec-head">
@@ -447,7 +554,7 @@
 </div>
 
 <script type="module">
-import { initShell, toast } from '/shared/shell.js';
+import { initShell, toast, themeEngine } from '/shared/shell.js';
 import {
   apiGet,
   apiPost,
@@ -1129,6 +1236,76 @@ $('btnRefreshHarnesses').addEventListener('click', async () => {
   await loadHarnesses();
   toast('五平台宿主探测已更新', 'ok');
 });
+
+/* ── 外观与主题中心入口卡片实时联动 ── */
+const SET_SURFACE_ZH = {
+  glass: '墨曜玻璃',
+  'double-rim': '双檐镶边',
+  chamfer: '切角工业',
+  paper: '宣纸手作',
+  bookmark: '藏书票签',
+};
+const SET_MOTION_ZH = {
+  rich: '华丽动效',
+  normal: '标准动效',
+  reduced: '减弱动效',
+  zen: 'Zen 静谧',
+};
+
+function renderAppearanceEntryCard() {
+  const cur = themeEngine.getActive();
+  if (!cur || !cur.theme) return;
+  const t = cur.theme;
+  const ps = (t.palette && t.palette.surface) || {};
+  const pa = (t.palette && t.palette.accent) || {};
+  const psem = (t.palette && t.palette.semantic) || {};
+  const bgVoid = ps.void || '#070A12';
+  const bgCanvas = ps.canvas || '#0B101D';
+  const acc1 = (cur.overrides && cur.overrides.accentColor) || pa.primary || '#76A9FA';
+  const acc2 = pa.secondary || '#A78BFA';
+  const okC = psem.ok || '#3DD9B3';
+
+  const swatch = $('setThemeSwatch');
+  if (swatch) {
+    swatch.style.background = `radial-gradient(circle at 20% 20%, ${acc1}44, transparent 62%), radial-gradient(circle at 86% 24%, ${acc2}40, transparent 60%), linear-gradient(135deg, ${bgVoid}, ${bgCanvas})`;
+  }
+  const dots = $('setThemeDots');
+  if (dots) {
+    dots.innerHTML = [acc1, acc2, okC]
+      .map((c) => `<i style="background:${escapeHtml(c)}"></i>`)
+      .join('');
+  }
+  if ($('setThemeName')) $('setThemeName').textContent = (t.meta && t.meta.name) || t.id;
+  if ($('setThemeSub')) $('setThemeSub').textContent = (t.meta && t.meta.subtitle) || '支持实时试穿、五维混搭与单文件分享';
+  if ($('setThemeSurfacePill')) $('setThemeSurfacePill').textContent = SET_SURFACE_ZH[cur.surfaceStyle] || cur.surfaceStyle;
+  if ($('setThemeSchemePill')) $('setThemeSchemePill').textContent = cur.colorScheme === 'light' ? '浅色极性' : '暗夜极性';
+  if ($('setThemeMotionPill')) $('setThemeMotionPill').textContent = SET_MOTION_ZH[cur.motionMode] || cur.motionMode;
+  const zenBtn = $('btnSetToggleZen');
+  if (zenBtn) {
+    zenBtn.textContent = cur.motionMode === 'zen' ? '退出 Zen 静谧' : 'Zen 静谧';
+  }
+}
+
+window.addEventListener('as-theme-change', renderAppearanceEntryCard);
+themeEngine.init().then(renderAppearanceEntryCard).catch(renderAppearanceEntryCard);
+
+if ($('btnSetTogglePolarity')) {
+  $('btnSetTogglePolarity').addEventListener('click', async () => {
+    await themeEngine.toggleColorScheme();
+    const cur = themeEngine.getActive();
+    toast(`已切换至「${cur.theme.meta.name}」`, 'info', 2000);
+    renderAppearanceEntryCard();
+  });
+}
+if ($('btnSetToggleZen')) {
+  $('btnSetToggleZen').addEventListener('click', async () => {
+    const cur = themeEngine.getActive();
+    const next = cur.motionMode === 'zen' ? (cur.theme.motion.defaultMode || 'normal') : 'zen';
+    await themeEngine.setMotionMode(next);
+    toast(next === 'zen' ? '已开启 Zen 静谧模式' : '已恢复主题动效', 'info', 2000);
+    renderAppearanceEntryCard();
+  });
+}
 
 loadAll();
 </script>

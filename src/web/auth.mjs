@@ -174,6 +174,7 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/cognitive' || p.indexOf('/api/cognitive/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/llm' || p.indexOf('/api/llm/') === 0) && isWriteMethod(m)) return true;
   if ((p === '/api/avatars' || p.indexOf('/api/avatars/') === 0) && isWriteMethod(m)) return true;
+  if ((p === '/api/themes' || p.indexOf('/api/themes/') === 0) && isWriteMethod(m)) return true;
   if (requiresPluginWriteAuth(p, m)) return true;
   // ★ PR #44/#45 安全补强：既视感 /api/dejavu/* 与 /api/p/dejavu/* 统一口径（仅放行只读 GET/HEAD，全部非 GET/HEAD 请求均需宿主鉴权）
   if ((p === '/api/dejavu' || p.indexOf('/api/dejavu/') === 0) && isWriteMethod(m)) return true;

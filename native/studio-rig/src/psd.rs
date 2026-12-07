@@ -371,6 +371,30 @@ fn encode_single_channel(pixels: &[u8], width: usize, height: usize) -> Vec<u8> 
 // PSD 读取实现
 // ============================================================================
 
+#[derive(Debug, Clone, Copy)]
+struct RawMaskInfo {
+    top: i32,
+    left: i32,
+    bottom: i32,
+    right: i32,
+    default_color: u8,
+    flags: u8,
+    density: u8,
+}
+
+impl RawMaskInfo {
+    fn dims(self) -> Result<(usize, usize)> {
+        let w_i64 = (self.right as i64) - (self.left as i64);
+        let h_i64 = (self.bottom as i64) - (self.top as i64);
+        if w_i64 > MAX_PSD_DIMENSION as i64 || h_i64 > MAX_PSD_DIMENSION as i64 {
+            return Err(RigError::Psd(format!(
+                "PSD mask dimensions {w_i64}x{h_i64} exceed limit {MAX_PSD_DIMENSION}"
+            )));
+        }
+        Ok((w_i64.max(0) as usize, h_i64.max(0) as usize))
+    }
+}
+
 #[derive(Debug)]
 struct RawLayerRecord {
     top: i32,
@@ -387,6 +411,10 @@ struct RawLayerRecord {
     /// `lsct` / `lsdk` section divider type:
     /// `1` = open folder, `2` = closed folder, `3` = bounding section divider
     section_type: Option<u32>,
+    /// 通道 `-2`（User Supplied Layer Mask）元数据
+    user_mask: Option<RawMaskInfo>,
+    /// 通道 `-3`（Real User Supplied Layer Mask，栅格+矢量合并）元数据
+    real_mask: Option<RawMaskInfo>,
 }
 
 /// 解析标准 8-bit RGB/RGBA PSD v1 字节流。
@@ -534,9 +562,72 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdDocument> {
                 let extra_slice = cur.read_bytes(extra_len)?;
                 let mut ecur = Cursor::new(extra_slice);
 
-                // Layer mask data
+                // Layer mask data（完整解析 mask_len = 0 / 20 / 36+ 与可选参数块，隔离游标防越界）
                 let mask_len = ecur.read_u32()? as usize;
-                ecur.skip(mask_len)?;
+                let mask_slice = ecur.read_bytes(mask_len)?;
+                let mut user_mask: Option<RawMaskInfo> = None;
+                let mut real_mask: Option<RawMaskInfo> = None;
+                if mask_len >= 20 {
+                    let mut mcur = Cursor::new(mask_slice);
+                    let m_top = mcur.read_i32()?;
+                    let m_left = mcur.read_i32()?;
+                    let m_bottom = mcur.read_i32()?;
+                    let m_right = mcur.read_i32()?;
+                    let m_default_color = mcur.read_u8()?;
+                    let m_flags = mcur.read_u8()?;
+                    let mut user_density = 255u8;
+                    let mut real_density = 255u8;
+
+                    if mask_len == 20 {
+                        mcur.skip(2)?;
+                    } else {
+                        if (m_flags & 0x10) != 0 && mcur.remaining() >= 1 {
+                            let param_flags = mcur.read_u8()?;
+                            if (param_flags & 0x01) != 0 && mcur.remaining() >= 1 {
+                                user_density = mcur.read_u8()?;
+                            }
+                            if (param_flags & 0x02) != 0 && mcur.remaining() >= 8 {
+                                mcur.skip(8)?;
+                            }
+                            if (param_flags & 0x04) != 0 && mcur.remaining() >= 1 {
+                                real_density = mcur.read_u8()?;
+                            }
+                            if (param_flags & 0x08) != 0 && mcur.remaining() >= 8 {
+                                mcur.skip(8)?;
+                            }
+                        }
+                        if mcur.remaining() >= 18 {
+                            let r_flags = mcur.read_u8()?;
+                            let r_default_color = mcur.read_u8()?;
+                            let r_top = mcur.read_i32()?;
+                            let r_left = mcur.read_i32()?;
+                            let r_bottom = mcur.read_i32()?;
+                            let r_right = mcur.read_i32()?;
+                            let rm = RawMaskInfo {
+                                top: r_top,
+                                left: r_left,
+                                bottom: r_bottom,
+                                right: r_right,
+                                default_color: r_default_color,
+                                flags: r_flags,
+                                density: real_density,
+                            };
+                            let _ = rm.dims()?;
+                            real_mask = Some(rm);
+                        }
+                    }
+                    let um = RawMaskInfo {
+                        top: m_top,
+                        left: m_left,
+                        bottom: m_bottom,
+                        right: m_right,
+                        default_color: m_default_color,
+                        flags: m_flags,
+                        density: user_density,
+                    };
+                    let _ = um.dims()?;
+                    user_mask = Some(um);
+                }
 
                 // Layer blending ranges
                 let ranges_len = ecur.read_u32()? as usize;
@@ -626,6 +717,8 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdDocument> {
                     name,
                     layer_id,
                     section_type,
+                    user_mask,
+                    real_mask,
                 });
             }
 
@@ -650,10 +743,48 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdDocument> {
                 let mut ch_list = Vec::with_capacity(rec.channels.len());
                 for &(ch_id, ch_len) in &rec.channels {
                     let ch_bytes = cur.read_bytes(ch_len)?;
-                    // 只解码 RGBA 有效通道（0=R, 1=G, 2=B, -1=A），跳过用户遮罩通道(-2/-3)
+                    // 解码 RGBA 通道（0=R, 1=G, 2=B, -1=A）与用户图层蒙版通道（-2=UserMask, -3=RealUserMask）
                     if matches!(ch_id, 0 | 1 | 2 | -1) && w > 0 && h > 0 {
                         let decoded = decode_single_channel(ch_bytes, w, h)?;
                         ch_list.push((ch_id, decoded));
+                    } else if ch_id == -2 {
+                        if let Some(um) = rec.user_mask {
+                            let (mw, mh) = um.dims()?;
+                            if mw > 0 && mh > 0 {
+                                let mpx = mw
+                                    .checked_mul(mh)
+                                    .ok_or_else(|| RigError::Psd("mask pixel count overflow".into()))?;
+                                total_pixels = total_pixels
+                                    .checked_add(mpx)
+                                    .ok_or_else(|| RigError::Psd("total PSD pixel count overflow".into()))?;
+                                if total_pixels > MAX_PSD_TOTAL_PIXELS {
+                                    return Err(RigError::Psd(format!(
+                                        "total PSD layer+mask pixels {total_pixels} exceeds budget {MAX_PSD_TOTAL_PIXELS}"
+                                    )));
+                                }
+                                let decoded = decode_single_channel(ch_bytes, mw, mh)?;
+                                ch_list.push((ch_id, decoded));
+                            }
+                        }
+                    } else if ch_id == -3 {
+                        if let Some(rm) = rec.real_mask.or(rec.user_mask) {
+                            let (mw, mh) = rm.dims()?;
+                            if mw > 0 && mh > 0 {
+                                let mpx = mw
+                                    .checked_mul(mh)
+                                    .ok_or_else(|| RigError::Psd("real mask pixel count overflow".into()))?;
+                                total_pixels = total_pixels
+                                    .checked_add(mpx)
+                                    .ok_or_else(|| RigError::Psd("total PSD pixel count overflow".into()))?;
+                                if total_pixels > MAX_PSD_TOTAL_PIXELS {
+                                    return Err(RigError::Psd(format!(
+                                        "total PSD layer+mask pixels {total_pixels} exceeds budget {MAX_PSD_TOTAL_PIXELS}"
+                                    )));
+                                }
+                                let decoded = decode_single_channel(ch_bytes, mw, mh)?;
+                                ch_list.push((ch_id, decoded));
+                            }
+                        }
                     }
                 }
                 layer_channel_pixels.push(ch_list);
@@ -707,6 +838,80 @@ pub fn read_psd(bytes: &[u8]) -> Result<PsdDocument> {
                     rgba[p * 4 + 2] = b_ch.map_or(0, |c| c[p]);
                     // Straight Alpha 保真：无 Alpha 通道时按 255 不透明处理
                     rgba[p * 4 + 3] = a_ch.map_or(255, |c| c[p]);
+                }
+
+                // 若图层携带启用的蒙版（优先 Real User Mask -3，其次 User Mask -2），将蒙版乘入 Alpha 通道
+                let active_mask: Option<(RawMaskInfo, Option<&[u8]>)> =
+                    if let (Some(rm), Some(&rm_data)) = (rec.real_mask, ch_map.get(&-3)) {
+                        if (rm.flags & 0x02) == 0 {
+                            Some((rm, Some(rm_data)))
+                        } else {
+                            None
+                        }
+                    } else if let Some(um) = rec.user_mask {
+                        if (um.flags & 0x02) == 0 {
+                            Some((um, ch_map.get(&-2).copied()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some((mask_info, mask_pixels)) = active_mask {
+                    let (mw, mh) = mask_info.dims()?;
+                    let relative = (mask_info.flags & 0x01) != 0;
+                    let invert = (mask_info.flags & 0x04) != 0;
+                    let m_left = if relative {
+                        rec.left.saturating_add(mask_info.left)
+                    } else {
+                        mask_info.left
+                    };
+                    let m_top = if relative {
+                        rec.top.saturating_add(mask_info.top)
+                    } else {
+                        mask_info.top
+                    };
+                    let m_right = m_left.saturating_add_unsigned(mw as u32);
+                    let m_bottom = m_top.saturating_add_unsigned(mh as u32);
+                    let density = mask_info.density as u32;
+
+                    for ly in 0..(h as usize) {
+                        let gy = rec.top.saturating_add_unsigned(ly as u32);
+                        let row_base = ly * (w as usize);
+                        for lx in 0..(w as usize) {
+                            let gx = rec.left.saturating_add_unsigned(lx as u32);
+                            let mut m_val = if gx >= m_left
+                                && gx < m_right
+                                && gy >= m_top
+                                && gy < m_bottom
+                            {
+                                if let Some(mp) = mask_pixels {
+                                    let mx = (gx - m_left) as usize;
+                                    let my = (gy - m_top) as usize;
+                                    mp.get(my * mw + mx)
+                                        .copied()
+                                        .unwrap_or(mask_info.default_color)
+                                } else {
+                                    mask_info.default_color
+                                }
+                            } else {
+                                mask_info.default_color
+                            };
+                            if invert {
+                                m_val = 255 - m_val;
+                            }
+                            if density < 255 {
+                                m_val = ((m_val as u32 * density
+                                    + 255u32 * (255 - density)
+                                    + 127)
+                                    / 255) as u8;
+                            }
+                            let a_idx = (row_base + lx) * 4 + 3;
+                            let orig_a = rgba[a_idx] as u32;
+                            rgba[a_idx] = ((orig_a * m_val as u32 + 127) / 255) as u8;
+                        }
+                    }
                 }
 
                 parsed_layers.push(PsdLayer {

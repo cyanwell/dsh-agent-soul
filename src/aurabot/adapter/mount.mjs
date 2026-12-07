@@ -18,7 +18,7 @@ import { createBridgeWorkspaceRegistry } from './bridge-workspaces.mjs';
 import { createBridgeSessionController } from './bridge-session-controller.mjs';
 import { createBridgeServices } from './bridge-services.mjs';
 import { createAurabotLlm } from './llm-adapter.mjs';
-import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments } from './native-runtime.mjs';
+import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments, isFullPowerAurabotPreset, createGlobalAurabotToolsAdapter } from './native-runtime.mjs';
 import { selectAurabotOutbox } from './outbox-gateway.mjs';
 import { importAurabotHostBeforeEvaluation } from '../../util/aurabot-host-import.mjs';
 
@@ -60,8 +60,8 @@ export function formatAurabotStatus(info = {}) {
  *   回收 ab.ctx 上登记的 effect / disposer / 定时器 / 事件订阅，以及 sessionController 句柄。
  *   收尾异常绝不覆盖原始挂载错误。
  */
-export function disposeHalfMounted({ ab, sessionController } = {}) {
-  const targets = [ab && ab.ctx, ab, sessionController];
+export function disposeHalfMounted({ ab, sessionController, globalTools } = {}) {
+  const targets = [ab && ab.ctx, ab, sessionController, globalTools];
   const done = new Set();
   for (const x of targets) {
     if (!x || done.has(x)) continue;
@@ -99,11 +99,12 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
   let bridgeServices = null;
   let sessionController = null;
   let workspaceRegistry = null;
+  let globalTools = null;
 
   try {
     return await mountInner();
   } catch (e) {
-    disposeHalfMounted({ ab, sessionController });
+    disposeHalfMounted({ ab, sessionController, globalTools });
     throw e;
   }
 
@@ -163,9 +164,26 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
         privatePresets: extraPrivatePresets,
         emitSessionEvent: (session, event) => { if (abApi) abApi.emit('session/event', session, event); },
         renderContext: (sessionId) => (abApi ? abApi.renderPromptContexts(sessionId) : ''),
+        renderSystemVariables: (sessionPreset) => {
+          if (!abApi || !abApi.variables) return '';
+          if (/(?:^|[-_])chat$/i.test(String(sessionPreset || ''))) return '';
+          const isPriv = isFullPowerAurabotPreset(sessionPreset, extraPrivatePresets);
+          const keys = ['aurabot_persona', isPriv ? 'aurabot_rules_private' : 'aurabot_rules_social'];
+          const parts = [];
+          for (const k of keys) {
+            const fn = abApi.variables.get(k);
+            if (typeof fn !== 'function') continue;
+            try {
+              const val = String(fn() || '').trim();
+              if (val) parts.push(val);
+            } catch {}
+          }
+          return parts.join('\n\n');
+        },
         log: abLog,
       });
       const nativeAttachments = createNativeAttachments();
+      globalTools = createGlobalAurabotToolsAdapter(tools, { log: abLog });
       ab = createAurabotCtx({
         onebotConnect: false,
         bridgeEvents: false,
@@ -178,12 +196,16 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
           workspaceRegistry,
           sessionController,
           agents: sessionController.agents,
+          ...(globalTools ? { tools: globalTools } : {}),
           sessions: { flush: () => { try { store && store.saveIndexCache && store.saveIndexCache(); } catch {} } },
           attachments: nativeAttachments,
           get outbox() { return resolveOutbox(); },
         },
         eventLog: evLog,
       });
+      if (globalTools) {
+        ab.ctx.effect(() => () => { globalTools.dispose(); }, 'aurabot: 回收全局联动工具');
+      }
       abApi = ab;
     }
 
@@ -213,13 +235,15 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
       }
     }
 
-    const parts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events };
+    const parts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events, globalTools };
     const v = ab.view();
     console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
       + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
     return {
       aurabot: ab,
       parts,
+      globalTools,
+      getService: () => (ab && typeof ab.getService === 'function' ? ab.getService('aurabot') : null),
       ingressReceiver,
       status: formatAurabotStatus({ state: 'mounted', mode: abMode }),
     };

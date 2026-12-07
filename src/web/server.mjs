@@ -43,6 +43,7 @@ import { createAuth, needsAuth } from './auth.mjs';
 import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-guard.mjs';
 import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
+import { isThemesPath, handleThemesApi } from './themes.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
 //   判据和显示分家，就会各漂各的（「两把尺子」这个坑本项目付过一次代价）。
@@ -1494,6 +1495,7 @@ const PAGE_OF = {
         '/pairing': 'pairing.html',
         '/ask': 'ask.html',
         '/status': 'status.html',
+        '/themes': 'themes.html',
       };
       // 单跳 302 兼容旧书签（不再产生多跳链）
       if (isGetOrHead && (p === '/dashboard' || p === '/dashboard.html' || p === '/lumen' || p === '/lumen.html' || p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
@@ -2597,6 +2599,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       }
       if (isAvatarsPath(p)) {
         await handleAvatarsApi(req, res, p, { dataDir: config.dataDir });
+        return;
+      }
+      if (isThemesPath(p)) {
+        await handleThemesApi(req, res, p, { dataDir: config.dataDir });
         return;
       }
       if (p === '/api/health') {

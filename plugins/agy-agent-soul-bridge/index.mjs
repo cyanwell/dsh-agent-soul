@@ -11,6 +11,7 @@
 
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -257,13 +258,98 @@ function isMissingConversationError(err) {
   return /\b404\b|not[_ -]?found|no[_ -]?such|does not exist|archived|deleted|unknown conversation/i.test(msg);
 }
 
+const DEFAULT_INBOX_GROUP = '信箱工作组';
+
+function isInboxWorkspaceHint(ws, group) {
+  const g = String(group || '').trim();
+  const w = String(ws || '').trim();
+  if (g) return true;
+  if (!w) return true;
+  return /信箱工作组|federation[-_\s]?inbox/i.test(w);
+}
+
+/**
+ * 在 Antigravity 项目注册表（~/.gemini/config/projects/*.json）与 conversation_summaries.db 中
+ * 按工作区名/目录片段反查已绑定的真实项目 UUID（全程只读）。
+ * 只要用户在 Antigravity 添加了「信箱工作组」工作区，哪怕里面还没有任何对话，也能立刻命中其专属 projectId。
+ */
+export function findProjectIdByWorkspaceHint(hint, agyRoot = defaultAntigravityRoot()) {
+  const raw = String(hint || '').trim();
+  if (!raw) return '';
+  const baseName = raw.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || raw;
+  const needles = [...new Set([raw.toLowerCase(), baseName.toLowerCase()].filter(Boolean))];
+  const normPath = raw.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+
+  // 1) 优先扫 ~/.gemini/config/projects/*.json（无需已有对话即可命中新建工作区）
+  const projectDirs = [
+    path.join(path.dirname(agyRoot), 'config', 'projects'),
+    path.join(os.homedir(), '.gemini', 'config', 'projects'),
+  ];
+  const seenDirs = new Set();
+  for (const pDir of projectDirs) {
+    const key = path.resolve(pDir).toLowerCase();
+    if (seenDirs.has(key)) continue;
+    seenDirs.add(key);
+    try {
+      if (!fs.existsSync(pDir)) continue;
+      for (const fname of fs.readdirSync(pDir)) {
+        if (!fname.endsWith('.json')) continue;
+        let obj = null;
+        try { obj = JSON.parse(fs.readFileSync(path.join(pDir, fname), 'utf8')); } catch { continue; }
+        const pid = String((obj && obj.id) || '').trim();
+        if (!pid || pid === 'outside-of-project' || (obj && obj.sidecar)) continue;
+        const pname = String((obj && obj.name) || '').trim().toLowerCase();
+        if (pname && needles.some((n) => pname === n || pname.includes(n))) {
+          return pid;
+        }
+        const resources = (obj && obj.projectResources && Array.isArray(obj.projectResources.resources))
+          ? obj.projectResources.resources
+          : [];
+        for (const r of resources) {
+          const uri = String((r && r.folderUri) || '');
+          let decoded = uri;
+          try { decoded = decodeURIComponent(uri); } catch {}
+          const dLow = decoded.toLowerCase();
+          if (
+            (normPath && dLow.includes(normPath))
+            || needles.some((n) => dLow.endsWith('/' + n) || dLow.includes('/' + n + '/'))
+          ) {
+            return pid;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 2) 回落扫 conversation_summaries.db
+  try {
+    const res = listAntigravityConversations(agyRoot);
+    if (!res || !res.ok || !Array.isArray(res.conversations)) return '';
+    for (const c of res.conversations) {
+      const pid = String(c && c.projectId || '').trim();
+      if (!pid || pid === 'outside-of-project') continue;
+      const uris = String(c && c.workspaceUris || '').toLowerCase();
+      let decodedUris = uris;
+      try { decodedUris = decodeURIComponent(uris).toLowerCase(); } catch {}
+      const title = String(c && c.title || '').toLowerCase();
+      if (needles.some((n) => decodedUris.includes(n) || uris.includes(encodeURIComponent(n).toLowerCase()) || title.includes(`[${n}]`))) {
+        return pid;
+      }
+    }
+  } catch {}
+  return '';
+}
+
 /**
  * Antigravity 会话真实投递与自愈拉起：
  *   1. 若 lsAddress / csrfToken 未就绪，诚实回传 { ok: false, delivered: false, stage: 'ls_unavailable' }；
  *   2. Antigravity ConversationService/UpdateConversation 仅支持修改 annotations、不支持 prompt 投递，
  *      因此不再做无效的 UpdateConversation(prompt) 调用；
  *   3. 若指定了 sessionId，可先调 GetConversation 校验存在性并提取 projectId；随后统一经 CreateConversation
- *      在指定 projectId/工作区拉起承接会话携带 prompt（autoHeal=false 时诚实回报 direct_deliver_unsupported）。
+ *      在指定 projectId/工作区拉起承接会话携带 prompt（autoHeal=false 时诚实回报 direct_deliver_unsupported）；
+ *   4. 独立「信箱工作组」隔离：当未显式指定主工作区 projectId（或 workspace 指向「信箱工作组」）时，
+ *      优先按工作区名自动匹配「信箱工作组」专属 projectId；若尚未在 UI 绑定独立项目，则绝不借用主工作区 rt.projectId，
+ *      改以独立标签 + 标题前缀 + UpdateConversation(conversationGroupId='信箱工作组') 隔离归组，避免污染主工作区侧栏。
  */
 export async function deliverAgySession(args = {}, deps = {}) {
   const a = args && typeof args === 'object' ? args : {};
@@ -271,11 +357,20 @@ export async function deliverAgySession(args = {}, deps = {}) {
   const callSvc = typeof deps.callService === 'function'
     ? deps.callService
     : (method, body) => callConversationService(method, body, { runtime: rt, fetchImpl: deps.fetchImpl, timeoutMs: deps.timeoutMs });
+  const findProjectByHint = typeof deps.findProjectIdByWorkspaceHint === 'function'
+    ? deps.findProjectIdByWorkspaceHint
+    : findProjectIdByWorkspaceHint;
 
   const requestedSessionId = String(a.sessionId || a.conversationId || '').trim();
   const rawCid = requestedSessionId.replace(/^agy-/, '').trim();
   const workspace = String(a.workspace || '').trim();
-  let targetProjectId = String(a.projectId || workspace || rt.projectId || '').trim();
+  const explicitProjectId = String(a.projectId || '').trim();
+  const explicitGroup = String(a.conversationGroup || (a.metadata && a.metadata.conversationGroup) || '').trim();
+  const inboxMode = !explicitProjectId && isInboxWorkspaceHint(workspace, explicitGroup);
+  const inboxGroupName = explicitGroup || (inboxMode ? DEFAULT_INBOX_GROUP : '');
+  let targetProjectId = explicitProjectId
+    || (inboxMode ? String(findProjectByHint(inboxGroupName || workspace || DEFAULT_INBOX_GROUP) || '').trim() : '')
+    || (!inboxMode ? String(workspace || rt.projectId || '').trim() : '');
   const promptText = String(a.message ?? a.text ?? '').trim();
   const autoHeal = a.autoHeal !== false;
 
@@ -415,16 +510,22 @@ export async function deliverAgySession(args = {}, deps = {}) {
     healReason = 'no-session-specified';
   }
 
-  // 自愈链路：在指定 projectId / 工作区拉起全新 Antigravity 会话并立即执行 prompt
+  // 自愈链路：在指定 projectId / 独立信箱工作组拉起全新 Antigravity 会话并立即执行 prompt
   const healContextNote = rawCid
-    ? `[AgentSoul 跨平台自愈承接] 目标会话 ${requestedSessionId} 不可用（${healReason}），已在指定工作区 ${workspace || targetProjectId || 'default'} 自动拉起新会话承接：\n\n`
+    ? `[AgentSoul 跨平台自愈承接] 目标会话 ${requestedSessionId} 不可用（${healReason}），已在指定工作区 ${workspace || targetProjectId || inboxGroupName || 'default'} 自动拉起新会话承接：\n\n`
     : '';
+  const rawTitle = String(a.title || (a.from ? `[${a.from}] 跨平台协作` : 'AgentSoul 跨平台协作')).trim();
+  const finalTitle = (inboxGroupName && !rawTitle.includes(inboxGroupName)
+    ? `[${inboxGroupName}] ${rawTitle}`
+    : rawTitle).slice(0, 120);
+  const baseTags = Array.isArray(a.tags) && a.tags.length
+    ? a.tags.map((t) => String(t))
+    : ['agent-soul', 'federation', ...(a.kind ? [String(a.kind)] : [])];
+  const finalTags = [...new Set([...(inboxGroupName ? [inboxGroupName] : []), ...baseTags])].slice(0, 12);
   const createBody = {
     ...(targetProjectId ? { projectId: targetProjectId } : {}),
-    title: String(a.title || (a.from ? `[${a.from}] 跨平台协作` : 'AgentSoul 跨平台协作')).slice(0, 120),
-    tags: Array.isArray(a.tags) && a.tags.length
-      ? a.tags.map((t) => String(t)).slice(0, 12)
-      : ['agent-soul', 'federation', ...(a.kind ? [String(a.kind)] : [])],
+    title: finalTitle,
+    tags: finalTags,
     prompt: [{ text: healContextNote + promptText }],
   };
 
@@ -449,8 +550,26 @@ export async function deliverAgySession(args = {}, deps = {}) {
         data: created,
       };
     }
-    rt.conversationId = createdId;
-    if (targetProjectId && !rt.projectId) rt.projectId = targetProjectId;
+    let grouped = false;
+    if (inboxGroupName) {
+      try {
+        await callSvc('UpdateConversation', {
+          conversationId: createdId,
+          annotations: {
+            title: finalTitle,
+            tags: finalTags,
+            conversationGroupId: inboxGroupName,
+          },
+        });
+        grouped = true;
+      } catch {
+        // 服务端若暂不认自定义 conversationGroupId，优雅降级保留 tags 与标题前缀
+      }
+    }
+    if (!inboxMode) {
+      rt.conversationId = createdId;
+      if (targetProjectId && !rt.projectId) rt.projectId = targetProjectId;
+    }
     if (typeof deps.onStateUpdated === 'function') deps.onStateUpdated('agy-session-deliver');
     return {
       ok: true,
@@ -461,7 +580,9 @@ export async function deliverAgySession(args = {}, deps = {}) {
       requestedSessionId: requestedSessionId || null,
       originalSessionId: requestedSessionId || null,
       resolvedSessionId: createdId,
-      workspace: workspace || null,
+      workspace: workspace || inboxGroupName || null,
+      conversationGroup: inboxGroupName || null,
+      grouped,
       projectId: targetProjectId || created?.projectId || null,
       method: 'CreateConversation',
       data: created,

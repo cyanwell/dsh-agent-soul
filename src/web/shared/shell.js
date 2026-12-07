@@ -4,8 +4,9 @@
  */
 
 import { apiGet, createPoller, escapeHtml } from './api.js';
+import { themeEngine } from './theme-engine.js';
 
-const THEME_KEY = 'as-theme';
+export { themeEngine };
 
 const NAV_ITEMS = [
   {
@@ -57,6 +58,12 @@ const NAV_ITEMS = [
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3 3-3 3-3-3 3-3z"/><path d="M2 12l3-3 3 3-3 3-3-3z"/><path d="M22 12l-3-3-3 3 3 3 3-3z"/><path d="M12 22l-3-3 3-3 3 3-3 3z"/><circle cx="12" cy="12" r="2.2"/></svg>',
   },
   {
+    id: 'themes',
+    href: '/themes',
+    label: '主题',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.25-1.26-.66-1.72-.4-.46-.64-1.05-.64-1.7 0-1.38 1.12-2.5 2.5-2.5H18a4 4 0 0 0 4-4c0-4.42-4.48-7.58-10-7.58Z"/><circle cx="7.5" cy="10.5" r="1.1"/><circle cx="11.5" cy="7.5" r="1.1"/><circle cx="16" cy="9.5" r="1.1"/></svg>',
+  },
+  {
     id: 'settings',
     href: '/settings',
     label: '设置',
@@ -82,6 +89,7 @@ const BRAND_SVG = `
 </svg>`;
 
 const ICON_PHONE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>';
+const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.25-1.26-.66-1.72-.4-.46-.64-1.05-.64-1.7 0-1.38 1.12-2.5 2.5-2.5H18a4 4 0 0 0 4-4c0-4.42-4.48-7.58-10-7.58Z"/><circle cx="7.5" cy="10.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="11.5" cy="7.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="16" cy="9.5" r="1.1" fill="currentColor" stroke="none"/></svg>';
 const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>';
 const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
 
@@ -123,30 +131,44 @@ export function toast(msg, level = 'info', durationMs = 3400) {
   setTimeout(close, Math.max(1200, Number(durationMs) || 3400));
 }
 
-function readStoredTheme() {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    return saved === 'paper' ? 'paper' : 'dark';
-  } catch {
-    return 'dark';
-  }
+function applyTheme(themeIdOrPolarity) {
+  const target = String(themeIdOrPolarity || 'dark');
+  themeEngine.applyTheme(target, {}, { persist: true }).catch(() => {});
+  const cur = themeEngine.getActive();
+  return cur.colorScheme === 'light' ? 'paper' : 'dark';
 }
 
-function applyTheme(theme) {
-  const next = theme === 'paper' ? 'paper' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  try {
-    localStorage.setItem(THEME_KEY, next);
-  } catch {}
-  const btn = document.getElementById('as-theme-btn');
-  if (btn) {
-    btn.innerHTML = next === 'paper' ? ICON_MOON : ICON_SUN;
-    btn.title = next === 'paper' ? '切换暗夜月曜主题' : '切换宣纸留白主题';
-    btn.setAttribute('aria-label', btn.title);
+function pickPopoverThemes() {
+  const all = themeEngine.list();
+  if (!all.length) return [];
+  const active = themeEngine.getActive();
+  const recent = themeEngine.getRecentThemeIds();
+  const picked = [];
+  const addById = (id) => {
+    if (!id || picked.length >= 4) return;
+    const found = all.find((t) => t.id === id);
+    if (found && !picked.some((p) => p.id === found.id)) picked.push(found);
+  };
+  // Always surface active theme + 星语猫娘 (gemini-starcat) + recent + at least one light theme
+  addById(active.activeThemeId);
+  addById('gemini-starcat');
+  for (const rid of recent) addById(rid);
+  const lightTheme = all.find((t) => t.meta && t.meta.colorScheme === 'light');
+  if (lightTheme) addById(lightTheme.id);
+  for (const t of all) {
+    if (picked.length >= 4) break;
+    addById(t.id);
   }
-  window.dispatchEvent(new CustomEvent('as-theme-change', { detail: { theme: next } }));
-  return next;
+  return picked.slice(0, 4);
 }
+
+const SURFACE_SHORT = {
+  glass: '玻璃',
+  'double-rim': '双檐',
+  chamfer: '切角',
+  paper: '宣纸',
+  bookmark: '书签',
+};
 
 function bindCardSpotlight() {
   if (_cardGlowBound || typeof document === 'undefined') return;
@@ -198,7 +220,7 @@ export function initShell({
     _activeShell.destroy();
   }
 
-  const currentTheme = applyTheme(readStoredTheme());
+  themeEngine.init().catch(() => {});
   if (fullscreen) {
     document.body.classList.add('as-fullscreen');
   } else {
@@ -211,6 +233,8 @@ export function initShell({
 
   const existing = document.getElementById('as-topbar');
   if (existing) existing.remove();
+  const existingPop = document.getElementById('as-theme-popover');
+  if (existingPop) existingPop.remove();
 
   const ver = resolveVersion();
   const verHtml = ver ? `<span class="as-ver">v${escapeHtml(ver)}</span>` : '';
@@ -251,22 +275,156 @@ export function initShell({
       <a class="as-icon-btn" href="/pairing" title="手机配对与移动接入" aria-label="手机配对">
         ${ICON_PHONE}
       </a>
-      <button type="button" id="as-theme-btn" class="as-icon-btn" title="切换主题" aria-label="切换主题">
-        ${currentTheme === 'paper' ? ICON_MOON : ICON_SUN}
+      <button type="button" id="as-theme-btn" class="as-icon-btn" title="快捷换装与主题切换" aria-label="快捷换装" aria-haspopup="dialog" aria-expanded="false">
+        ${ICON_PALETTE}
       </button>
     </div>
   `;
 
   document.body.insertBefore(topbar, document.body.firstChild);
 
+  // ── 快捷换装 Popover ────────────────────────────────────────────────────────
+  const popover = document.createElement('div');
+  popover.id = 'as-theme-popover';
+  popover.className = 'as-theme-popover';
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-label', '快捷换装');
+  document.body.appendChild(popover);
+
+  let popoverOpen = false;
   const themeBtn = document.getElementById('as-theme-btn');
-  if (themeBtn) {
-    themeBtn.addEventListener('click', () => {
-      const cur = document.documentElement.getAttribute('data-theme') === 'paper' ? 'paper' : 'dark';
-      const next = applyTheme(cur === 'paper' ? 'dark' : 'paper');
-      toast(next === 'paper' ? '已切换至宣纸留白主题' : '已切换至暗夜月曜主题', 'info', 2000);
-    });
+
+  function renderPopover() {
+    const cur = themeEngine.getActive();
+    const picks = pickPopoverThemes();
+    const isLight = cur.colorScheme === 'light';
+    const isZen = cur.motionMode === 'zen';
+    const isReduced = cur.motionMode === 'reduced';
+    const badgeTxt = cur.previewing
+      ? `试穿 · ${cur.theme.meta.name}`
+      : cur.theme.meta.name;
+
+    const swatchesHtml = picks.map((t) => {
+      const isAct = t.id === cur.activeThemeId;
+      const bgVoid = (t.palette && t.palette.surface && t.palette.surface.void) || '#070A12';
+      const bgCanv = (t.palette && t.palette.surface && t.palette.surface.canvas) || '#0B101D';
+      const acc1 = (t.palette && t.palette.accent && (t.palette.accent.primary || t.palette.accent.ice)) || '#76A9FA';
+      const acc2 = (t.palette && t.palette.accent && (t.palette.accent.secondary || t.palette.accent.violet)) || '#A78BFA';
+      const okC = (t.palette && t.palette.semantic && t.palette.semantic.ok) || '#3DD9B3';
+      const txtC = (t.palette && t.palette.text && t.palette.text.primary) || '#EEF3FF';
+      const surfLabel = SURFACE_SHORT[(t.surface && t.surface.style) || 'glass'] || '玻璃';
+      const code = (t.meta && t.meta.codeNum) ? `№${t.meta.codeNum}` : '';
+      return `
+        <button type="button" class="as-tp-swatch${isAct ? ' active' : ''}" data-tp-theme="${escapeHtml(t.id)}">
+          <div class="as-tp-preview" style="background:radial-gradient(circle at 18% 20%, ${escapeHtml(acc1)}44, transparent 62%),radial-gradient(circle at 86% 24%, ${escapeHtml(acc2)}3d, transparent 58%),linear-gradient(135deg, ${escapeHtml(bgVoid)}, ${escapeHtml(bgCanv)});color:${escapeHtml(txtC)}">
+            <span class="as-tp-dots">
+              <i style="background:${escapeHtml(acc1)}"></i>
+              <i style="background:${escapeHtml(acc2)}"></i>
+              <i style="background:${escapeHtml(okC)}"></i>
+            </span>
+            <span class="as-tp-code">${escapeHtml(code)}</span>
+          </div>
+          <div class="as-tp-name">
+            <span class="as-truncate">${escapeHtml((t.meta && t.meta.name) || t.id)}</span>
+            <span class="as-tp-tag">${escapeHtml(surfLabel)}</span>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    popover.innerHTML = `
+      <div class="as-tp-head">
+        <span class="as-tp-title">✦ 快捷换装</span>
+        <span class="as-tp-current-badge" title="${escapeHtml(badgeTxt)}">${escapeHtml(badgeTxt)}</span>
+      </div>
+      <div class="as-tp-grid">${swatchesHtml}</div>
+      <div class="as-tp-controls">
+        <button type="button" class="as-tp-ctrl-btn" data-tp-action="polarity" title="一键切换深色 / 浅色极性">
+          <span style="display:inline-flex;width:13px;height:13px">${isLight ? ICON_MOON : ICON_SUN}</span>
+          <span>${isLight ? '切至暗夜' : '切至浅色'}</span>
+        </button>
+        <button type="button" class="as-tp-ctrl-btn${isZen ? ' on' : ''}" data-tp-action="zen" title="Zen 静谧模式：关闭呼吸脉冲与微动效">
+          <span>${isZen ? '◎ Zen 静谧' : (isReduced ? '◌ 弱动效' : '✦ 静谧快关')}</span>
+        </button>
+      </div>
+      <div class="as-tp-foot">
+        <a class="as-tp-link" href="/themes">打开主题中心 →</a>
+      </div>
+    `;
   }
+
+  function setPopoverOpen(next) {
+    popoverOpen = Boolean(next);
+    if (popoverOpen) renderPopover();
+    popover.classList.toggle('open', popoverOpen);
+    if (themeBtn) {
+      themeBtn.classList.toggle('as-theme-btn-active', popoverOpen);
+      themeBtn.setAttribute('aria-expanded', popoverOpen ? 'true' : 'false');
+    }
+  }
+
+  function onThemeBtnClick(ev) {
+    ev.stopPropagation();
+    setPopoverOpen(!popoverOpen);
+  }
+
+  function onPopoverClick(ev) {
+    const swatch = ev.target.closest('button[data-tp-theme]');
+    if (swatch) {
+      const id = swatch.dataset.tpTheme;
+      const found = themeEngine.findTheme(id);
+      themeEngine.applyTheme(id, {}, { persist: true }).then(() => {
+        toast(`已切换至「${(found && found.meta && found.meta.name) || id}」`, 'ok', 2200);
+        renderPopover();
+      });
+      return;
+    }
+    const actionBtn = ev.target.closest('button[data-tp-action]');
+    if (actionBtn) {
+      const act = actionBtn.dataset.tpAction;
+      if (act === 'polarity') {
+        themeEngine.toggleColorScheme().then(() => {
+          const cur = themeEngine.getActive();
+          toast(`已切至${cur.colorScheme === 'light' ? '浅色' : '暗夜'}主题「${cur.theme.meta.name}」`, 'info', 2000);
+          renderPopover();
+        });
+      } else if (act === 'zen') {
+        const cur = themeEngine.getActive();
+        const nextMode = cur.motionMode === 'zen' ? (cur.theme.motion.defaultMode || 'normal') : 'zen';
+        themeEngine.setMotionMode(nextMode).then(() => {
+          toast(nextMode === 'zen' ? '已开启 Zen 静谧模式' : '已恢复主题标准动效', 'info', 2000);
+          renderPopover();
+        });
+      }
+    }
+  }
+
+  function onDocPointerDown(ev) {
+    if (!popoverOpen) return;
+    if (popover.contains(ev.target) || (themeBtn && themeBtn.contains(ev.target))) return;
+    setPopoverOpen(false);
+  }
+
+  function onDocKeyDown(ev) {
+    if (ev.key === 'Escape' && popoverOpen) {
+      setPopoverOpen(false);
+    }
+  }
+
+  function onThemeChanged() {
+    if (themeBtn) {
+      const cur = themeEngine.getActive();
+      themeBtn.title = `快捷换装（当前：${cur.theme.meta.name}）`;
+    }
+    if (popoverOpen) renderPopover();
+  }
+
+  if (themeBtn) themeBtn.addEventListener('click', onThemeBtnClick);
+  popover.addEventListener('click', onPopoverClick);
+  document.addEventListener('pointerdown', onDocPointerDown);
+  document.addEventListener('keydown', onDocKeyDown);
+  window.addEventListener('as-theme-change', onThemeChanged);
+  themeEngine.init().then(() => onThemeChanged()).catch(() => {});
 
   function renderTelemetry(health, vitals) {
     // 1) 多宿主连接胶囊（真实故障率感知，绝不假绿）
@@ -443,6 +601,12 @@ export function initShell({
 
   function destroy() {
     poller.stop();
+    if (themeBtn) themeBtn.removeEventListener('click', onThemeBtnClick);
+    popover.removeEventListener('click', onPopoverClick);
+    document.removeEventListener('pointerdown', onDocPointerDown);
+    document.removeEventListener('keydown', onDocKeyDown);
+    window.removeEventListener('as-theme-change', onThemeChanged);
+    popover.remove();
   }
 
   const shellApi = {
@@ -450,7 +614,8 @@ export function initShell({
     setStageBadge,
     refreshStatus,
     setTheme: applyTheme,
-    getTheme: () => (document.documentElement.getAttribute('data-theme') === 'paper' ? 'paper' : 'dark'),
+    getTheme: () => (document.documentElement.getAttribute('data-color-scheme') === 'light' || document.documentElement.getAttribute('data-theme') === 'paper' ? 'paper' : 'dark'),
+    themeEngine,
     destroy,
   };
   _activeShell = shellApi;

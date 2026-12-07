@@ -1,0 +1,252 @@
+/* ============================================================================
+   AgentSoul v4 Declarative Surface Craft & Motion Discipline System
+   5 Bespoke Surface Crafts: glass | double-rim | chamfer | paper | bookmark
+   + gemini-starcat Holographic Iridescent Sweep
+   + data-motion="reduced" | "zen" Tranquil Degradation
+   ============================================================================ */
+
+/* ── 1. GLASS — 墨曜冰棱玻璃（默认高定通透材质） ───────────────────────────── */
+[data-surface-style="glass"] .as-card,
+[data-surface-style="glass"] .as-drawer,
+[data-surface-style="glass"] .as-modal,
+[data-surface-style="glass"] .as-theme-popover {
+  backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
+  -webkit-backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
+  border-width: var(--surface-border-width, 1px);
+}
+
+/* ── 2. DOUBLE-RIM — 典藏双檐镶边（器物级内外双框 + 四角精刻星铆） ─────────── */
+[data-surface-style="double-rim"] .as-card,
+[data-surface-style="double-rim"] .as-drawer,
+[data-surface-style="double-rim"] .as-modal,
+[data-surface-style="double-rim"] .as-theme-popover {
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  box-shadow:
+    var(--shadow-glass),
+    inset 0 0 0 var(--double-rim-inset, 5px) transparent,
+    inset 0 0 0 calc(var(--double-rim-inset, 5px) + 1px) var(--border-subtle);
+}
+
+[data-surface-style="double-rim"] .as-card {
+  background-image:
+    linear-gradient(90deg, var(--border-glow) 12px, transparent 12px),
+    linear-gradient(180deg, var(--border-glow) 12px, transparent 12px),
+    linear-gradient(270deg, var(--border-glow) 12px, transparent 12px),
+    linear-gradient(0deg, var(--border-glow) 12px, transparent 12px);
+  background-repeat: no-repeat;
+  background-size: 100% 1px, 1px 100%, 100% 1px, 1px 100%;
+  background-position: top left, top left, bottom right, bottom right;
+}
+
+[data-surface-style="double-rim"] .as-card:hover {
+  box-shadow:
+    var(--shadow-elevated),
+    inset 0 0 0 var(--double-rim-inset, 5px) transparent,
+    inset 0 0 0 calc(var(--double-rim-inset, 5px) + 1px) var(--border-glow);
+}
+
+[data-surface-style="double-rim"] .as-btn {
+  box-shadow: inset 0 0 0 2px transparent, inset 0 0 0 3px var(--border-subtle);
+}
+
+/* ── 3. CHAMFER — 切角工业机甲（45° 精确斜切装甲 + 精密扫描线） ─────────────── */
+[data-surface-style="chamfer"] .as-card,
+[data-surface-style="chamfer"] .as-modal,
+[data-surface-style="chamfer"] .as-theme-popover {
+  border-radius: 2px;
+  clip-path: polygon(
+    12px 0%,
+    100% 0%,
+    100% calc(100% - 12px),
+    calc(100% - 12px) 100%,
+    0% 100%,
+    0% 12px
+  );
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  background-image:
+    repeating-linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.015) 0px,
+      rgba(255, 255, 255, 0.015) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+}
+
+[data-surface-style="chamfer"] .as-card::after {
+  left: 12px;
+  right: 0;
+  height: 2px;
+  opacity: 0.92;
+}
+
+[data-surface-style="chamfer"] .as-drawer {
+  border-radius: 2px;
+  clip-path: polygon(
+    14px 0%,
+    100% 0%,
+    100% 100%,
+    0% 100%,
+    0% 14px
+  );
+}
+
+[data-surface-style="chamfer"] .as-btn {
+  border-radius: 2px;
+  clip-path: polygon(7px 0%, 100% 0%, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0% 100%, 0% 7px);
+}
+
+/* ── 4. PAPER — 宣纸手作书房（内联微纤维纸纹 + 温润亚光叠层） ───────────────── */
+[data-surface-style="paper"] .as-card,
+[data-surface-style="paper"] .as-drawer,
+[data-surface-style="paper"] .as-modal,
+[data-surface-style="paper"] .as-theme-popover {
+  backdrop-filter: blur(min(var(--glass-blur-px, 10px), 10px)) saturate(108%);
+  -webkit-backdrop-filter: blur(min(var(--glass-blur-px, 10px), 10px)) saturate(108%);
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23p)' opacity='0.045'/%3E%3C/svg%3E");
+  box-shadow:
+    0 2px 6px rgba(22, 32, 51, 0.045),
+    0 12px 26px rgba(22, 32, 51, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+[data-surface-style="paper"] .as-card::after {
+  opacity: 0.35;
+}
+
+[data-surface-style="paper"][data-color-scheme="dark"] .as-card,
+[data-surface-style="paper"][data-color-scheme="dark"] .as-drawer,
+[data-surface-style="paper"][data-color-scheme="dark"] .as-modal {
+  box-shadow:
+    0 8px 24px rgba(2, 5, 14, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+/* ── 5. BOOKMARK — 藏书票签装帧（左侧 3.5px 撞色丝带书脊 + 右上书签刻痕） ──── */
+[data-surface-style="bookmark"] .as-card {
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  border-left: 3.5px solid var(--accent-ice);
+  border-top-left-radius: 3px;
+  border-bottom-left-radius: 3px;
+  background-image:
+    linear-gradient(135deg, transparent calc(100% - 14px), var(--border-subtle) calc(100% - 14px), var(--border-subtle) calc(100% - 13px), transparent calc(100% - 13px));
+  box-shadow:
+    0 4px 14px rgba(24, 18, 12, 0.07),
+    inset 1px 0 0 rgba(255, 255, 255, 0.22);
+}
+
+[data-surface-style="bookmark"] .as-card:hover {
+  border-left-color: var(--accent-violet);
+}
+
+[data-surface-style="bookmark"] .as-drawer {
+  border-left: 3px solid var(--accent-ice);
+}
+
+[data-surface-style="bookmark"] .as-modal {
+  border-top: 3.5px solid var(--accent-ice);
+}
+
+/* ── 6. GEMINI-STARCAT 专属极光镭射扫光（Iridescent Prism Sweep） ─────────── */
+@keyframes as-iridescent-flow {
+  0%   { background-position: 0% 50%; }
+  50%  { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+[data-theme="gemini-starcat"] .as-card::after,
+[data-theme-iridescent="1"] .as-card::after {
+  height: 1.5px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    #7AD7FF 20%,
+    #C084FC 44%,
+    #F48FD4 68%,
+    #FCD34D 84%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  animation: as-iridescent-flow var(--ambient-pulse-sec, 6.5s) ease-in-out infinite;
+  opacity: 0.92;
+}
+
+[data-theme="gemini-starcat"] .as-card:hover,
+[data-theme-iridescent="1"] .as-card:hover {
+  box-shadow:
+    var(--shadow-elevated),
+    0 0 28px rgba(122, 215, 255, 0.16),
+    0 0 38px rgba(244, 143, 212, 0.12);
+}
+
+[data-theme="gemini-starcat"] .as-btn-primary,
+[data-theme-iridescent="1"] .as-btn-primary {
+  background: linear-gradient(125deg, #62CEFF 0%, #B77CFF 48%, #F48FD4 100%);
+  background-size: 180% 180%;
+  animation: as-iridescent-flow 7s ease-in-out infinite;
+}
+
+[data-theme="gemini-starcat"] .as-topbar,
+[data-theme-iridescent="1"] .as-topbar {
+  border-bottom-color: rgba(216, 180, 254, 0.24);
+  box-shadow:
+    0 6px 26px rgba(10, 6, 24, 0.44),
+    inset 0 -1px 0 rgba(122, 215, 255, 0.18);
+}
+
+[data-theme="gemini-starcat"] .as-nav-item.active,
+[data-theme-iridescent="1"] .as-nav-item.active {
+  background: linear-gradient(135deg, rgba(122, 215, 255, 0.24), rgba(244, 143, 212, 0.24));
+  box-shadow:
+    inset 0 0 0 1px rgba(192, 168, 255, 0.44),
+    0 2px 14px rgba(244, 143, 212, 0.20);
+}
+
+/* ── 7. MOTION MODES: REDUCED & ZEN 静谧降级规则 ───────────────────────────── */
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 90ms !important;
+  scroll-behavior: auto !important;
+}
+
+[data-motion="reduced"] .as-card:hover,
+[data-motion="reduced"] .as-card-hover:hover,
+[data-motion="reduced"] .as-btn:hover {
+  transform: none !important;
+}
+
+/* Zen 禅意静谧模式：彻底关闭流光/呼吸/脉冲/位移，收敛壁纸浓度，极致专注 */
+[data-motion="zen"] *,
+[data-motion="zen"] *::before,
+[data-motion="zen"] *::after {
+  animation: none !important;
+  transition-duration: 60ms !important;
+  scroll-behavior: auto !important;
+}
+
+[data-motion="zen"] body::before {
+  opacity: calc(var(--bg-art-opacity, 0.76) * 0.35) !important;
+  filter: saturate(0.65);
+}
+
+[data-motion="zen"] .as-card::before,
+[data-motion="zen"] .as-card:hover::before {
+  opacity: 0 !important;
+}
+
+[data-motion="zen"] .as-card:hover,
+[data-motion="zen"] .as-card-hover:hover,
+[data-motion="zen"] .as-btn:hover,
+[data-motion="zen"] .as-btn:active,
+[data-motion="zen"] .as-nav-item:active {
+  transform: none !important;
+}
+
+[data-motion="zen"] .as-dot.pulse,
+[data-motion="zen"] .as-chip-pulse {
+  box-shadow: none !important;
+}
