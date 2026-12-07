@@ -34,13 +34,20 @@ import { createHash } from 'node:crypto'
  * 数值口径来自 aurabot，但规则本身是**参数**，可以整体覆盖。
  *   firstMs  —— 第一条消息开启窗口的时长
  *   extendMs —— 窗口内又来消息时，把关闭时刻推到 「该消息 at + extendMs」（滑动）
+ *   batchLimitMs   —— 整批上限：从开窗起算，最晚这么久一定关窗，不再续。
+ *                     没有它时，只要每条消息间隔都小于 extendMs，窗口就会一直续下去：
+ *                     群里每 4 秒一条、持续 3 分钟，一次都不会交出事件。
+ *                     取值都在 extendMs 的 2 倍以上，正常对话碰不到，只兜住一直有人说话的情况。
+ *   mentionLimitMs —— 被 @ 上限：窗口里出现 @（或回复了机器人）的帧后，最晚这么久关窗；
+ *                     一旦出现就一直保留，后面再来普通消息也不会把它推远。
+ *   两个上限都可以在 opts.rules 里改，写 null 表示不设上限。
  * default 这一档给「既不是 private: 也不是 group:」的 chatId 兜底，取较保守的短窗口：
  * 合并错了（把两段无关对话并成一次）比合并少了更难挽回。
  */
 export const DEFAULT_RULES = Object.freeze({
-  private: Object.freeze({ firstMs: 2500, extendMs: 8000 }),
-  group: Object.freeze({ firstMs: 5000, extendMs: 15000 }),
-  default: Object.freeze({ firstMs: 2500, extendMs: 8000 }),
+  private: Object.freeze({ firstMs: 2500, extendMs: 8000, batchLimitMs: 20000, mentionLimitMs: null }),
+  group: Object.freeze({ firstMs: 5000, extendMs: 15000, batchLimitMs: 30000, mentionLimitMs: 2000 }),
+  default: Object.freeze({ firstMs: 2500, extendMs: 8000, batchLimitMs: 20000, mentionLimitMs: null }),
 })
 
 const RULE_KINDS = Object.freeze(['private', 'group', 'default'])
@@ -56,6 +63,9 @@ export function kindOf (chatId) {
   if (s.startsWith('group:')) return 'group'
   return 'default'
 }
+
+/** 帧是否被 @（或回复了机器人）。字段口径与 policy.mjs 的 isEmptyPokeOrMention 一致。 */
+function isMentionFrame (f) { return Boolean(f && (f.isMention === true || f.mentioned === true || f.repliedToBot === true)) }
 
 /**
  * 事件 id：由**首帧 id + 帧数**派生，稳定。
@@ -95,6 +105,14 @@ function resolveRules (override) {
       return { ok: false, code: 'BAD_RULES', kind, field: 'extendMs', message: '规则 ' + kind + '.extendMs 必须是 >=0 的有限数（收到 ' + JSON.stringify(extendMs) + '）' }
     }
     out[kind] = { firstMs, extendMs }
+    for (const field of ['batchLimitMs', 'mentionLimitMs']) {
+      const v = patch && patch[field] !== undefined ? patch[field] : base[field]
+      if (v === null || v === undefined) continue   // 不设上限
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+        return { ok: false, code: 'BAD_RULES', kind, field, message: '规则 ' + kind + '.' + field + ' 必须是正有限数或 null（收到 ' + JSON.stringify(v) + '）' }
+      }
+      out[kind][field] = v
+    }
   }
   return { ok: true, rules: out }
 }
@@ -172,7 +190,8 @@ function classifyFrameTierPure (f, recentTexts, funnelOpts) {
  *
  * ★ 字段含义：
  *   closedAt = 窗口到期时刻 = 最后一帧 at + windowMs。**不是**「发现它关了的时刻」。
- *   windowMs = 决定这次关闭的窗口长度：只收到一帧就是 firstMs，收到续窗就是 extendMs。
+ *   windowMs = 决定这次关闭的窗口长度（从最后一帧算到 deadline）：只收到一帧就是 firstMs，收到续窗就是 extendMs；
+ *              碰到整批上限或被 @ 上限时会更短。derive.mjs 用「最后一帧 at + windowMs」挂到期定时器，口径一致。
  *   于是对任何已关闭事件恒有 closedAt === lastAt + windowMs（自检里逐条验）。
  *   rule     = 命中的规则档位名字（'private' / 'group' / 'default' 或自定义键），
  *              不是数值副本 —— 数值看 windowMs 与你传进来的 rules。
@@ -274,13 +293,19 @@ export function coalesce (frames, opts = {}) {
 
   const openWindow = (f, rule) => {
     const r = rules[rule] || rules.default
+    // 整批上限 batchLimitMs 从开窗算起；被 @ 上限 mentionLimitMs 从被 @ 的那一帧算起。规则里为 null 就不设上限。
+    const hard = Number.isFinite(r.batchLimitMs) ? f.at + r.batchLimitMs : Infinity
+    const md = (isMentionFrame(f) && Number.isFinite(r.mentionLimitMs)) ? f.at + r.mentionLimitMs : Infinity
+    const dl = Math.min(f.at + r.firstMs, hard, md)
     return {
       chatId: f.chatId,
       rule,
       openedAt: f.at,
       lastAt: f.at,
-      deadline: f.at + r.firstMs,   // 左闭右开：[at, at+firstMs)
-      windowMs: r.firstMs,
+      deadline: dl,
+      hardDeadline: hard,
+      mentionDeadline: md,
+      windowMs: dl - f.at,
       frameIds: [f.id],
     }
   }
@@ -326,8 +351,9 @@ export function coalesce (frames, opts = {}) {
       const r = rules[b.rule] || rules.default
       b.frameIds.push(f.id)
       b.lastAt = f.at
-      b.deadline = f.at + r.extendMs  // 续窗：从**这一帧**重新起算（不是从上一帧累加）
-      b.windowMs = r.extendMs
+      if (isMentionFrame(f) && Number.isFinite(r.mentionLimitMs)) b.mentionDeadline = Math.min(b.mentionDeadline, f.at + r.mentionLimitMs)
+      b.deadline = Math.min(f.at + r.extendMs, b.hardDeadline, b.mentionDeadline)
+      b.windowMs = b.deadline - b.lastAt
       continue
     }
     // 窗口已过期：先关旧事件，再开新事件（同一帧同时完成这两件事）

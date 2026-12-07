@@ -59,17 +59,20 @@ export function buildIndex(items) {
  * 检索。
  * @param idx buildIndex() 的结果
  * @param {string} query
- * @param {{about?:string|string[], now?:number, limit?:number, minScore?:number, includeInvalid?:boolean}} [o]
+ * @param {{about?:string|string[], now?:number, limit?:number, minScore?:number, includeInvalid?:boolean, chatId?:string}} [o]
  *   about：关于这些人（QQ 号）的记忆加分；群里可以传这一段里所有说话的人
+ *   chatId：当前会话（如 group:123、private:456）。给了就按会话隔离，见 isRecallableIn。
  */
 export function search(idx, query, o = {}) {
   const q = [...new Set(tokenize(query))]
   const now = o.now ?? Date.now()
   const aboutSet = new Set((Array.isArray(o.about) ? o.about : o.about ? [o.about] : []).map(String))
+  const scope = o.chatId ? String(o.chatId) : ''
   const k1 = 1.4
   const b = 0.7
   const scored = []
   for (const d of idx.docs) {
+    if (scope && !isRecallableIn(d.it, scope)) continue
     let s = 0
     const why = []
     for (const t of q) {
@@ -91,6 +94,18 @@ export function search(idx, query, o = {}) {
   }
   scored.sort((x, y) => y.score - x.score)
   return scored.filter((x) => x.score >= (o.minScore ?? 0.35)).slice(0, o.limit ?? 6)
+}
+
+/**
+ * 一条记忆能不能在会话 scope 里被想起。
+ * 在群聊、私聊里提炼或记下的记忆（chatId 以 group: / private: 开头）只在原会话召回：
+ * 不然 B 群里一句「下周三你去医院吗」，会把 A 群某人的就医记录翻出来说给 B 群听。
+ * 其余来源（QQ 空间 qzone、面板手动添加、导入、旧的没有 chatId 的条目）不限会话，和以前一样。
+ */
+export function isRecallableIn(it, scope) {
+  const c = String((it && it.chatId) || '')
+  if (!c.startsWith('group:') && !c.startsWith('private:')) return true
+  return c === scope
 }
 
 /** 「刚才」「3 小时前」「昨天」这样的说法。 */
@@ -304,13 +319,14 @@ export function createMemoryStore({ dsh, getConfig, hub, log }) {
   }
 
   const recallLog = [] // 最近几次想起了什么（给面板看）
-  function recall(query, { about, limit, where = '', context = '' } = {}) {
+  // where：给面板看的「在哪里想起的」说明文字；chatId：当前会话 id，用来按会话隔离召回（见 isRecallableIn）
+  function recall(query, { about, limit, where = '', context = '', chatId = '' } = {}) {
     const max = limit ?? getConfig().memory.recallCount
-    const hits = search(index(), query, { about, limit: max })
+    const hits = search(index(), query, { about, limit: max, chatId })
     // 这一句没想起几条（「嗯嗯」「然后呢」）：用上一句再找找，分数打折
     if (context && hits.length < max) {
       const have = new Set(hits.map((h) => h.it.id))
-      for (const h of search(index(), context, { about, limit: max, minScore: 0.5 })) {
+      for (const h of search(index(), context, { about, limit: max, minScore: 0.5, chatId })) {
         if (hits.length >= max) break
         if (!have.has(h.it.id)) hits.push({ ...h, score: h.score * 0.6, why: [...(h.why || []), '（上一句）'] })
       }
@@ -431,7 +447,7 @@ export function createMemoryStore({ dsh, getConfig, hub, log }) {
     const about = chat && chat.kind === 'private' ? chat.userId : undefined
     // 「嗯嗯」「然后呢」这种短句单看检索不到东西，把上一句也带上
     const ctxText = q.length < 12 ? String(prevText || '').slice(-300) : ''
-    const hits = recall(q, { about, where: (chat && chat.chatId) || '', context: ctxText }).filter((h) => !shown.has(h.it.id)).slice(0, 4)
+    const hits = recall(q, { about, where: (chat && chat.chatId) || '', chatId: (chat && chat.chatId) || '', context: ctxText }).filter((h) => !shown.has(h.it.id)).slice(0, 4)
     if (!hits.length) return ''
     let body = hits.map((h) => memoryLine(h.it)).join('；')
     if (body.length > 300) body = body.slice(0, 300) + '…'

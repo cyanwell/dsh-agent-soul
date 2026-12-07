@@ -180,7 +180,23 @@ impl SimplexNoise1D {
     #[inline]
     pub fn noise(&self, x: f32) -> f32 {
         let i0 = x.floor() as i32;
-        let x0 = x - i0 as f32;
+        self.noise_cell(i0, x - i0 as f32)
+    }
+
+    /// 与 [`Self::noise`] 相同，但输入是 f64：格点下标和格内小数都在 f64 里算，
+    /// 输入到 10⁷ 量级仍能分辨毫秒级的变化（f32 在 2¹⁹ ≈ 52 万以上，1/60 就加不上去了）。
+    /// 格点下标按 i32 环绕取哈希，所以和 f32 版在可表示范围内给出相同的噪声。
+    #[inline]
+    pub fn noise_f64(&self, x: f64) -> f32 {
+        let fl = x.floor();
+        let i0 = if fl.is_finite() { fl as i64 as i32 } else { 0 };
+        let x0 = if fl.is_finite() { (x - fl) as f32 } else { 0.0 };
+        self.noise_cell(i0, x0)
+    }
+
+    /// 给定格点 `i0` 和格内小数 `x0`（0..1）求噪声。
+    #[inline]
+    fn noise_cell(&self, i0: i32, x0: f32) -> f32 {
         let x1 = x0 - 1.0;
 
         let t0 = 1.0 - x0 * x0;
@@ -212,6 +228,27 @@ impl SimplexNoise1D {
         for oct in 0..3 {
             let shift = oct as f32 * 31.73;
             sum += amp * self.noise(x * freq + shift);
+            norm += amp;
+            amp *= 0.5;
+            freq *= 2.03;
+        }
+        if norm > 1e-6 {
+            (sum / norm).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// [`Self::fbm3`] 的 f64 输入版：各八度的 `x * freq + shift` 在 f64 里算。
+    /// 给长时间运行的计时器用（例如 `BehaviorEngine` 的累计秒数）。
+    pub fn fbm3_f64(&self, x: f64) -> f32 {
+        let mut sum = 0.0f32;
+        let mut amp = 1.0f32;
+        let mut freq = 1.0f64;
+        let mut norm = 0.0f32;
+        for oct in 0..3 {
+            let shift = oct as f64 * 31.73;
+            sum += amp * self.noise_f64(x * freq + shift);
             norm += amp;
             amp *= 0.5;
             freq *= 2.03;
@@ -335,5 +372,36 @@ mod nan_guard_tests {
         let (v_ok, sq_ok, tw_ok) = cf.update(0.04);
         assert!(v_ok.is_finite() && sq_ok.is_finite() && tw_ok.is_finite());
         assert!(v_ok > 0.5 && v_ok < 1.5);
+    }
+}
+
+#[cfg(test)]
+mod noise_f64_tests {
+    use super::*;
+
+    #[test]
+    fn fbm3_f64_matches_f32_version_in_f32_range() {
+        let n = SimplexNoise1D::new(0x1234_5678);
+        let mut x = 0.0f32;
+        while x < 300.0 {
+            let a = n.fbm3(x);
+            let b = n.fbm3_f64(x as f64);
+            assert!((a - b).abs() < 1e-4, "x={x}: f32={a} f64={b}");
+            x += 0.371;
+        }
+    }
+
+    #[test]
+    fn fbm3_f64_keeps_moving_where_f32_freezes() {
+        let n = SimplexNoise1D::default();
+        // 60Hz 下第 14 天左右的相位（0.31 频率），每帧前进 0.31/60
+        let x = 1_209_600.0f64 * 0.31;
+        let step = 0.31 / 60.0;
+        // f32：相位约 37.5 万，一帧的增量小于 ulp，输入根本没变
+        assert_eq!((x as f32) + step as f32, x as f32);
+        // f64：60 帧里输出持续变化
+        let vals: Vec<f32> = (0..60).map(|i| n.fbm3_f64(x + step * i as f64)).collect();
+        let distinct = vals.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(distinct >= 55, "f64 输入下噪声应逐帧变化，实际变化 {distinct}/59 帧");
     }
 }

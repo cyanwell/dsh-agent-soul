@@ -27,6 +27,11 @@ pub enum EasingMode {
     Spring,
     /// CSS/AfterEffects 标准三次贝塞尔缓动 `(x1, y1, x2, y2)`（牛顿法反解，支持 `y` 超出 `[0, 1]` 表达反冲/过冲）
     CubicBezier(f32, f32, f32, f32),
+    /// 阶跃（对应 Cubism motion3 的 Stepped 段）：整段保持上一个关键帧的值，到本关键帧时刻才跳到本帧的值。
+    /// 用于手势槽号这类离散参数：插值会依次经过中间的槽。
+    Stepped,
+    /// 反阶跃（对应 Cubism motion3 的 InverseStepped 段）：一进入本段就跳到本关键帧的值。
+    InverseStepped,
 }
 
 impl EasingMode {
@@ -61,6 +66,20 @@ impl EasingMode {
                 }
             }
             EasingMode::CubicBezier(x1, y1, x2, y2) => eval_cubic_bezier(t, x1, y1, x2, y2),
+            EasingMode::Stepped => {
+                if t >= 1.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            EasingMode::InverseStepped => {
+                if t > 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         }
     }
 }
@@ -438,6 +457,8 @@ struct LayerPlaybackState {
     end_fade_out_sec: f32,
     entry_snapshot: HashMap<String, f32>,
     snapshot_captured: bool,
+    /// 同层换播时被替换的旧动作：在新动作的淡入时间内淡出，避免旧动作的贡献在换播当帧消失
+    outgoing: Option<Box<LayerPlaybackState>>,
 }
 
 impl Default for LayerPlaybackState {
@@ -456,6 +477,7 @@ impl Default for LayerPlaybackState {
             end_fade_out_sec: 0.25,
             entry_snapshot: HashMap::new(),
             snapshot_captured: false,
+            outgoing: None,
         }
     }
 }
@@ -469,6 +491,34 @@ impl LayerPlaybackState {
         blend_mode: MotionBlendMode,
         layer_weight: f32,
     ) {
+        // 同层换播：旧动作不直接丢弃，而是在新动作的淡入时间内淡出（淡入为 0 时仍按原行为立即切换）
+        let fade = if fade_in_sec.is_finite() { fade_in_sec.max(0.0) } else { 0.0 };
+        if self.clip.is_some() && fade > 1e-4 {
+            let mut old = std::mem::take(self);
+            // 已经在淡出的旧动作保持原进度，不重新开始淡出（否则权重会跳回 1）：
+            // 包括被 stop 的，和非循环动作播完后正在走结尾淡出的
+            let in_end_tail = old
+                .clip
+                .as_ref()
+                .is_some_and(|c| !c.looping && old.time_sec >= c.duration_sec.max(1e-4));
+            if !old.stopping && !in_end_tail {
+                old.stop(fade);
+            }
+            self.outgoing = Some(Box::new(old));
+            // 链深度上限：更深的那层最老、剩余权重最小，直接丢掉，避免宿主高频换播时递归无限加深
+            let mut depth = 1;
+            let mut cur = self.outgoing.as_mut();
+            while let Some(node) = cur {
+                if depth >= MAX_OUTGOING_DEPTH {
+                    node.outgoing = None;
+                    break;
+                }
+                depth += 1;
+                cur = node.outgoing.as_mut();
+            }
+        } else {
+            self.outgoing = None;
+        }
         self.clip = Some(clip);
         self.mask = mask;
         self.blend_mode = blend_mode;
@@ -502,6 +552,8 @@ impl LayerPlaybackState {
         };
         if dur <= 1e-4 {
             self.clear();
+        } else if self.stopping {
+            // 已经在淡出：保持现有进度。若重新从 0 开始，权重会跳回 1，连点两次「停止」画面就会跳一下
         } else {
             self.stopping = true;
             self.fade_out_sec = dur;
@@ -519,6 +571,7 @@ impl LayerPlaybackState {
         self.stopping = false;
         self.entry_snapshot.clear();
         self.snapshot_captured = false;
+        self.outgoing = None;
     }
 
     fn drives_param(&self, param_id: &str) -> bool {
@@ -545,8 +598,16 @@ impl LayerPlaybackState {
         params: &mut HashMap<String, f32>,
         dt: f32,
     ) -> bool {
+        // 先推进被替换的旧动作，让新动作的混合基准（Blend 的实时值、Overwrite 的开播快照）包含旧动作的当前贡献
+        let mut outgoing_active = false;
+        if let Some(old) = self.outgoing.as_mut() {
+            outgoing_active = old.update(doc, params, dt);
+            if !outgoing_active {
+                self.outgoing = None;
+            }
+        }
         let Some(clip) = self.clip.as_ref() else {
-            return false;
+            return outgoing_active;
         };
 
         if !self.snapshot_captured {
@@ -623,6 +684,16 @@ impl LayerPlaybackState {
                 .unwrap_or(0.0);
             let cur_live = params.get(&track.param_id).copied().unwrap_or(def_val);
 
+            // 手势槽号这类离散参数，按权重插值会依次经过中间的槽；改成权重过半时一次切换
+            let discrete = is_discrete_param(&track.param_id);
+            let step = |x: f32| if x >= 0.5 { 1.0 } else { 0.0 };
+            // 过半判断只看淡入淡出进度，不含层权重：层权重 <0.5 的层也能切换离散参数，只要权重不为 0
+            let w = if discrete {
+                if self.layer_weight > 1e-4 { step(fade_in_w * fade_out_w) } else { 0.0 }
+            } else {
+                weight
+            };
+
             let out_val = match self.blend_mode {
                 MotionBlendMode::Overwrite => {
                     let base = self
@@ -630,10 +701,10 @@ impl LayerPlaybackState {
                         .get(&track.param_id)
                         .copied()
                         .unwrap_or(cur_live);
-                    base + (target - base) * weight
+                    base + (target - base) * w
                 }
-                MotionBlendMode::Blend => cur_live + (target - cur_live) * weight,
-                MotionBlendMode::Additive => cur_live + (target - def_val) * weight,
+                MotionBlendMode::Blend => cur_live + (target - cur_live) * w,
+                MotionBlendMode::Additive => cur_live + (target - def_val) * w,
             };
 
             let clamped = doc
@@ -792,6 +863,14 @@ impl MotionPlayer {
         }
         any_active
     }
+}
+
+/// 同层换播时保留的旧动作链最大深度
+const MAX_OUTGOING_DEPTH: usize = 3;
+
+/// 离散参数：取值是槽号而不是连续量（目前只有左右手势槽）。动作层混合时不做数值插值，按淡入淡出进度过半切换。
+fn is_discrete_param(param_id: &str) -> bool {
+    matches!(param_id, PARAM_HAND_L_GESTURE | PARAM_HAND_R_GESTURE)
 }
 
 #[inline]
@@ -1130,9 +1209,11 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.40, 0.0, Linear),
-                    (0.48, 5.0, CB_SNAPPY), // 80ms 平滑切至托腮手势槽 5 (ChinRest)
+                    (0.44, 5.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 平滑切至托腮手势槽 5 (ChinRest)）
+                    (0.48, 5.0, Linear),
                     (2.45, 5.0, Linear),
-                    (2.53, 0.0, CB_SILK),
+                    (2.49, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.53, 0.0, Linear),
                     (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
@@ -1279,17 +1360,21 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_L_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.28, 0.0, Linear),
-                    (0.36, 3.0, CB_SNAPPY), // 80ms 平滑切至轻握小拳手势槽 3 (Fist)
+                    (0.32, 3.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 平滑切至轻握小拳手势槽 3 (Fist)）
+                    (0.36, 3.0, Linear),
                     (2.05, 3.0, Linear),
-                    (2.13, 0.0, CB_SILK),
+                    (2.09, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.13, 0.0, Linear),
                     (2.60, 0.0, Linear),
                 ]),
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.28, 0.0, Linear),
-                    (0.36, 3.0, CB_SNAPPY),
+                    (0.32, 3.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (0.36, 3.0, Linear),
                     (2.05, 3.0, Linear),
-                    (2.13, 0.0, CB_SILK),
+                    (2.09, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.13, 0.0, Linear),
                     (2.60, 0.0, Linear),
                 ]),
                 tr(PARAM_BODY_POS_Y, &[
@@ -1448,9 +1533,11 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_L_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.30, 0.0, Linear),
-                    (0.38, 3.0, CB_SNAPPY),
+                    (0.34, 3.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (0.38, 3.0, Linear),
                     (1.65, 3.0, Linear),
-                    (1.73, 0.0, CB_SILK),
+                    (1.69, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (1.73, 0.0, Linear),
                     (2.20, 0.0, Linear),
                 ]),
                 tr(PARAM_MOUTH_FORM, &[
@@ -2114,17 +2201,21 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_L_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.42, 0.0, Linear),
-                    (0.50, 2.0, CB_SNAPPY), // 80ms 平滑切至比心手势槽 2
+                    (0.46, 2.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 平滑切至比心手势槽 2）
+                    (0.50, 2.0, Linear),
                     (2.42, 2.0, Linear),
-                    (2.50, 0.0, CB_SILK),
+                    (2.46, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.50, 0.0, Linear),
                     (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.42, 0.0, Linear),
-                    (0.50, 2.0, CB_SNAPPY),
+                    (0.46, 2.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (0.50, 2.0, Linear),
                     (2.42, 2.0, Linear),
-                    (2.50, 0.0, CB_SILK),
+                    (2.46, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.50, 0.0, Linear),
                     (3.20, 0.0, Linear),
                 ]),
                 tr(PARAM_BODY_SCALE, &[
@@ -2222,9 +2313,11 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
                 tr(PARAM_HAND_R_GESTURE, &[
                     (0.0, 0.0, Linear),
                     (0.32, 0.0, Linear),
-                    (0.40, 4.0, CB_SNAPPY), // 80ms 切换至指点手势槽 4 (Point)
+                    (0.36, 4.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势（原：80ms 切换至指点手势槽 4 (Point)）
+                    (0.40, 4.0, Linear),
                     (2.35, 4.0, Linear),
-                    (2.43, 0.0, CB_SILK),
+                    (2.39, 0.0, Stepped), // 跨多槽：在过渡中点阶跃切换（Cubism motion3 的 Stepped 段）；手势槽号插值会依次闪过中间的手势
+                    (2.43, 0.0, Linear),
                     (3.00, 0.0, Linear),
                 ]),
                 tr(PARAM_ARM_L_SHOULDER, &[
@@ -2435,4 +2528,133 @@ pub fn builtin_motion_clips() -> Vec<MotionClip> {
             ],
         },
     ]
+}
+
+#[cfg(test)]
+mod stepped_easing_tests {
+    use super::*;
+
+    #[test]
+    fn stepped_and_inverse_stepped_follow_cubism_semantics() {
+        for t in [0.0f32, 0.3, 0.999] {
+            assert_eq!(EasingMode::Stepped.apply(t), 0.0, "Stepped 在段内保持前值（t={t}）");
+        }
+        assert_eq!(EasingMode::Stepped.apply(1.0), 1.0);
+        assert_eq!(EasingMode::InverseStepped.apply(0.0), 0.0);
+        for t in [0.001f32, 0.5, 1.0] {
+            assert_eq!(EasingMode::InverseStepped.apply(t), 1.0, "InverseStepped 一进段就跳到本帧值（t={t}）");
+        }
+        let tr = MotionTrack::new(
+            "ParamHandRGesture",
+            vec![
+                MotionKeyframe::new(0.0, 0.0, EasingMode::Linear),
+                MotionKeyframe::new(1.0, 5.0, EasingMode::Stepped),
+            ],
+        );
+        assert_eq!(tr.sample(0.5), Some(0.0));
+        assert_eq!(tr.sample(0.999), Some(0.0));
+        assert_eq!(tr.sample(1.0), Some(5.0));
+    }
+
+    #[test]
+    fn builtin_gesture_tracks_never_interpolate_across_slots() {
+        for clip in builtin_motion_clips() {
+            for track in clip.tracks.iter().filter(|t| t.param_id.contains("Gesture")) {
+                for w in track.keyframes.windows(2) {
+                    let jump = (w[1].value - w[0].value).abs();
+                    let stepped = matches!(w[1].easing, EasingMode::Stepped | EasingMode::InverseStepped);
+                    assert!(
+                        jump <= 1.0 + 1e-4 || stepped,
+                        "{} 的 {} 在 {}s→{}s 从 {} 插值到 {}，会依次闪过中间的手势槽",
+                        clip.id, track.param_id, w[0].time_sec, w[1].time_sec, w[0].value, w[1].value
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod layer_crossfade_tests {
+    //! 同层换播交叉淡出、重复停播、离散参数切换的回归测试。
+    use super::*;
+    use crate::autorig::{auto_rig_from_layers, AutoRigOptions};
+    use crate::psd::generate_demo_character_layers;
+
+    fn demo() -> SoulRigDocument {
+        let base = generate_demo_character_layers();
+        auto_rig_from_layers(&base.layers, base.width, base.height, &AutoRigOptions::default(), None).unwrap()
+    }
+
+    /// 宿主每帧从默认值重建参数表（AgentSoul 桌面端的用法），推进一帧并返回结果
+    fn frame(p: &mut MotionPlayer, doc: &SoulRigDocument) -> HashMap<String, f32> {
+        let mut ps = doc.default_param_map();
+        p.update(doc, &mut ps, 1.0 / 60.0);
+        ps
+    }
+
+    fn play(p: &mut MotionPlayer, id: &str) {
+        p.play_masked(find_builtin_motion(id).unwrap(), 0.22, ChannelMask::GESTURE_PRESERVE_GAZE, MotionBlendMode::Blend);
+    }
+
+    #[test]
+    fn same_layer_replace_keeps_continuous_params() {
+        let doc = demo();
+        let mut p = MotionPlayer::new();
+        play(&mut p, "wave_hello");
+        let mut prev = HashMap::new();
+        for _ in 0..45 {
+            prev = frame(&mut p, &doc);
+        }
+        play(&mut p, "think_chin");
+        let cur = frame(&mut p, &doc);
+        let jump = prev
+            .iter()
+            .filter(|(k, _)| !k.contains("Gesture"))
+            .map(|(k, v)| (cur.get(k).copied().unwrap_or(*v) - v).abs())
+            .fold(0.0f32, f32::max);
+        assert!(jump < 10.0, "换播当帧连续参数跳变 {jump}，旧动作的贡献不应在这一帧消失");
+    }
+
+    #[test]
+    fn repeated_stop_keeps_fade_progress() {
+        let doc = demo();
+        let mut p = MotionPlayer::new();
+        play(&mut p, "wave_hello");
+        for _ in 0..45 {
+            frame(&mut p, &doc);
+        }
+        p.stop(0.22);
+        for _ in 0..6 {
+            frame(&mut p, &doc);
+        }
+        let slot = MotionLayerSlot::GestureAction.index();
+        let before = p.layers[slot].fade_out_elapsed;
+        assert!(before > 0.05, "停播后应已在淡出：{before}");
+        p.stop(0.22);
+        assert_eq!(p.layers[slot].fade_out_elapsed, before, "再次 stop 不应把淡出进度清零");
+    }
+
+    #[test]
+    fn gesture_slot_never_takes_intermediate_values_on_stop_or_replace() {
+        let doc = demo();
+        for next in [None, Some("happy_cheer")] {
+            let mut p = MotionPlayer::new();
+            play(&mut p, "think_chin");
+            for _ in 0..60 {
+                frame(&mut p, &doc); // 1.0s，think_chin 的右手已保持在 5 号槽
+            }
+            match next {
+                None => p.stop(0.22),
+                Some(id) => play(&mut p, id),
+            }
+            for i in 0..15 {
+                let g = frame(&mut p, &doc).get(PARAM_HAND_R_GESTURE).copied().unwrap_or(0.0);
+                assert!(
+                    (g - 0.0).abs() < 1e-3 || (g - 5.0).abs() < 1e-3,
+                    "{next:?} 后第 {i} 帧手势值 {g}，不应经过中间槽"
+                );
+            }
+        }
+    }
 }

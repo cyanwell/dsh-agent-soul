@@ -977,8 +977,30 @@ impl BlendLimit {
         Self { min, max }
     }
 
+    /// 上下界都是有限数，且 `min <= max`。
+    pub fn is_valid(self) -> bool {
+        self.min.is_finite() && self.max.is_finite() && self.min <= self.max
+    }
+
+    /// 把权重夹进限位。任何输入都不 panic：
+    /// - 上下界写反（`min > max`）时先交换；
+    /// - 上下界不是有限数时退回默认的 `0..=1`；
+    /// - 权重不是有限数时取下界。
+    ///
+    /// `f32::clamp` 在 `min > max` 或任一界为 NaN 时会 panic，而 `.soulrig` 里的限位来自文件，不能信任。
     pub fn clamp(self, weight: f32) -> f32 {
-        weight.clamp(self.min, self.max)
+        let (mut lo, mut hi) = if self.min.is_finite() && self.max.is_finite() {
+            (self.min, self.max)
+        } else {
+            (0.0, 1.0)
+        };
+        if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        if !weight.is_finite() {
+            return lo;
+        }
+        weight.clamp(lo, hi)
     }
 }
 
@@ -1446,6 +1468,39 @@ impl SoulRigDocument {
             )));
         }
 
+        let check_limits = |owner: &str, id: &str, limits: &mut dyn Iterator<Item = (&str, BlendLimit)>| {
+            for (binding_id, limit) in limits {
+                if !limit.is_valid() {
+                    return Err(crate::RigError::Container(format!(
+                        "{owner} '{id}' blend binding '{binding_id}' has invalid limit {}..{} (need finite min <= max)",
+                        limit.min, limit.max
+                    )));
+                }
+            }
+            Ok(())
+        };
+        for def in &self.deformers {
+            match &def.kind {
+                DeformerKind::Warp { blend_bindings, .. } => check_limits(
+                    "deformer",
+                    &def.id,
+                    &mut blend_bindings.iter().map(|b| (b.id.as_str(), b.limit)),
+                )?,
+                DeformerKind::Rotation { blend_bindings, .. } => check_limits(
+                    "deformer",
+                    &def.id,
+                    &mut blend_bindings.iter().map(|b| (b.id.as_str(), b.limit)),
+                )?,
+            }
+        }
+        for mesh in &self.meshes {
+            check_limits(
+                "mesh",
+                &mesh.id,
+                &mut mesh.blend_bindings.iter().map(|b| (b.id.as_str(), b.limit)),
+            )?;
+        }
+
         for def in &self.deformers {
             if let DeformerKind::Warp {
                 cols,
@@ -1569,5 +1624,43 @@ pub fn add_weighted_point_vec(dst: &mut [Point2], delta: &[Point2], weight: f32)
     for i in 0..n {
         dst[i][0] += delta[i][0] * weight;
         dst[i][1] += delta[i][1] * weight;
+    }
+}
+
+#[cfg(test)]
+mod blend_limit_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_never_panics_on_bad_limits() {
+        // 上下界写反：先交换再夹
+        assert_eq!(BlendLimit::new(1.0, 0.0).clamp(0.5), 0.5);
+        assert_eq!(BlendLimit::new(1.0, 0.0).clamp(2.0), 1.0);
+        // 非有限上下界：退回 0..=1
+        assert_eq!(BlendLimit::new(f32::NAN, 1.0).clamp(0.3), 0.3);
+        assert_eq!(BlendLimit::new(0.0, f32::INFINITY).clamp(5.0), 1.0);
+        // 非有限权重：取下界
+        assert_eq!(BlendLimit::new(0.2, 0.8).clamp(f32::NAN), 0.2);
+        // 正常限位行为不变
+        assert_eq!(BlendLimit::new(0.0, 1.0).clamp(-0.5), 0.0);
+        assert_eq!(BlendLimit::new(0.0, 1.0).clamp(0.25), 0.25);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_blend_limits() {
+        let mut doc = crate::create_demo_rig("limit-test", None).unwrap().0;
+        assert!(doc.validate().is_ok());
+        let mesh = doc.meshes.first_mut().expect("demo rig has meshes");
+        mesh.blend_bindings.push(BlendBinding {
+            id: "bad_limit".into(),
+            param_id: "ParamAngleX".into(),
+            ref_value: 0.0,
+            peak_value: 30.0,
+            limit: BlendLimit::new(1.0, 0.0),
+            delta: vec![[0.0, 0.0]; mesh.positions.len()],
+            quad_delta: None,
+        });
+        let err = doc.validate().expect_err("min > max must be rejected");
+        assert!(format!("{err}").contains("bad_limit"), "{err}");
     }
 }

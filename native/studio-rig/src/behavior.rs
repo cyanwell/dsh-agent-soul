@@ -27,7 +27,8 @@ enum BlinkPhase {
 pub struct BehaviorEngine {
     pub config: BehaviorConfig,
     rng_state: u64,
-    elapsed: f32,
+    /// 累计运行秒数。用 f64：f32 在 60Hz 下约 6 天（2¹⁹ 秒）后 1/60 就加不上去，头部微摆等噪声随之冻结。
+    elapsed: f64,
 
     // 1D Simplex fBm 生命微动噪声
     noise: SimplexNoise1D,
@@ -321,11 +322,16 @@ impl BehaviorEngine {
 
     /// 推进自然行为 `dt` 秒并将输出平滑写入 `params`。
     pub fn update(&mut self, doc: &SoulRigDocument, params: &mut HashMap<String, f32>, dt: f32) {
+        // NaN.clamp(..) 仍是 NaN，下面的 `dt <= 1e-6` 也拦不住；一次 NaN 时间步会让全部内部计时变成 NaN，
+        // 眨眼、呼吸、微扫视从此永久冻结。非有限时间步直接丢弃。
+        if !dt.is_finite() {
+            return;
+        }
         let dt = dt.clamp(0.0, 0.25);
         if dt <= 1e-6 {
             return;
         }
-        self.elapsed += dt;
+        self.elapsed += dt as f64;
         self.since_last_blink += dt;
 
         // 0. 快速转头前庭反射眨眼（监测 AngleX 瞬时角速度 > 95°/s 自动反射眨眼）
@@ -376,15 +382,15 @@ impl BehaviorEngine {
         if self.config.breath_enabled {
             let period = self.config.breath_period_sec.max(0.8);
             // fBm 轻微调制呼吸周期速度（±6%），打破机械正弦重复感
-            let rate_mod = 1.0 + 0.06 * self.noise.fbm3(self.elapsed * 0.22);
+            let rate_mod = 1.0 + 0.06 * self.noise.fbm3_f64(self.elapsed * 0.22);
             self.breath_phase = (self.breath_phase + (dt * rate_mod) / period).rem_euclid(1.0);
             let asym = asymmetric_breath_wave(self.breath_phase);
-            let organic = (asym + 0.03 * self.noise.fbm3(self.elapsed * 0.45 + 7.1)).clamp(0.0, 1.0);
+            let organic = (asym + 0.03 * self.noise.fbm3_f64(self.elapsed * 0.45 + 7.1)).clamp(0.0, 1.0);
             set_clamped(doc, params, PARAM_BREATH, organic);
 
             // 异步双肩微沉（仅在参数存在且采用差量叠加，绝不锁死手动滑块）
-            let sh_l = 1.15 * self.noise.fbm3(self.elapsed * 0.28 + 13.7) - 0.85 * organic;
-            let sh_r = 1.15 * self.noise.fbm3(self.elapsed * 0.26 + 41.3) - 0.85 * organic;
+            let sh_l = 1.15 * self.noise.fbm3_f64(self.elapsed * 0.28 + 13.7) - 0.85 * organic;
+            let sh_r = 1.15 * self.noise.fbm3_f64(self.elapsed * 0.26 + 41.3) - 0.85 * organic;
             let d_sh_l = sh_l - self.prev_shoulder_l_drift;
             let d_sh_r = sh_r - self.prev_shoulder_r_drift;
             if d_sh_l.abs() > 1e-5 && doc.parameter_def(PARAM_ARM_L_SHOULDER).is_some() {
@@ -397,7 +403,7 @@ impl BehaviorEngine {
             }
 
             // 极温和重心微漂（差量叠加）
-            let cog_x = 0.018 * self.noise.fbm3(self.elapsed * 0.17 + 91.2);
+            let cog_x = 0.018 * self.noise.fbm3_f64(self.elapsed * 0.17 + 91.2);
             let d_cog = cog_x - self.prev_cog_x_drift;
             if d_cog.abs() > 1e-5 && doc.parameter_def(PARAM_BODY_POS_X).is_some() {
                 apply_delta_clamped(doc, params, PARAM_BODY_POS_X, d_cog);
@@ -427,8 +433,8 @@ impl BehaviorEngine {
             let cur_body = self.body_dyn.update(dt, self.target_gaze);
 
             // 叠加极轻微头部 fBm 呼吸活感微摆
-            let head_micro_x = 0.45 * self.noise.fbm3(self.elapsed * 0.31 + 3.7);
-            let head_micro_y = 0.35 * self.noise.fbm3(self.elapsed * 0.29 + 19.3);
+            let head_micro_x = 0.45 * self.noise.fbm3_f64(self.elapsed * 0.31 + 3.7);
+            let head_micro_y = 0.35 * self.noise.fbm3_f64(self.elapsed * 0.29 + 19.3);
 
             set_clamped(doc, params, PARAM_EYE_BALL_X, cur_eye[0]);
             set_clamped(doc, params, PARAM_EYE_BALL_Y, cur_eye[1]);
@@ -608,4 +614,57 @@ fn apply_delta_clamped(
         .or_else(|| doc.parameter_def(id).map(|p| p.default))
         .unwrap_or(0.0);
     set_clamped(doc, params, id, cur + delta);
+}
+
+#[cfg(test)]
+mod non_finite_dt_tests {
+    use super::*;
+
+    fn blinks_in(seconds: f32, poison_first: bool) -> u32 {
+        let doc = crate::create_demo_rig("behavior-nan-test", None).unwrap().0;
+        let mut eng = BehaviorEngine::new(doc.behavior.clone(), 7);
+        let base = doc.default_param_map();
+        if poison_first {
+            let mut p = base.clone();
+            eng.update(&doc, &mut p, f32::NAN);
+            eng.update(&doc, &mut p, f32::INFINITY);
+        }
+        let before = eng.blink_count();
+        for _ in 0..(seconds * 60.0) as usize {
+            let mut p = base.clone();
+            eng.update(&doc, &mut p, 1.0 / 60.0);
+        }
+        eng.blink_count() - before
+    }
+
+    #[test]
+    fn nan_dt_does_not_freeze_life_layer() {
+        let control = blinks_in(20.0, false);
+        assert!(control > 0, "对照组 20 秒内应该眨过眼");
+        assert_eq!(blinks_in(20.0, true), control, "喂过 NaN/Inf 时间步之后应与对照组完全一致");
+    }
+}
+#[cfg(test)]
+mod long_run_tests {
+    use super::*;
+
+    #[test]
+    fn head_micro_motion_survives_two_weeks_of_uptime() {
+        let doc = crate::create_demo_rig("behavior-long-run-test", None).unwrap().0;
+        let base = doc.default_param_map();
+        for fps in [60.0f32, 240.0] {
+            let mut eng = BehaviorEngine::new(doc.behavior.clone(), 7);
+            eng.elapsed = 14.0 * 86_400.0; // 模拟已连续运行 14 天
+            let t0 = eng.elapsed;
+            let mut ax = Vec::new();
+            for _ in 0..(2.0 * fps) as usize {
+                let mut p = base.clone();
+                eng.update(&doc, &mut p, 1.0 / fps);
+                ax.push(p.get(PARAM_ANGLE_X).copied().unwrap_or(0.0));
+            }
+            assert!((eng.elapsed - t0 - 2.0).abs() < 1e-6, "{fps}Hz：2 秒后计时应正好前进 2 秒，实际 {}", eng.elapsed - t0);
+            let (lo, hi) = ax.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+            assert!(hi - lo > 1e-4, "{fps}Hz：运行 14 天后头部微摆不应冻结（2 秒内 AngleX 范围 {}）", hi - lo);
+        }
+    }
 }
