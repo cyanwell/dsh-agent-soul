@@ -321,6 +321,11 @@ impl BehaviorEngine {
 
     /// 推进自然行为 `dt` 秒并将输出平滑写入 `params`。
     pub fn update(&mut self, doc: &SoulRigDocument, params: &mut HashMap<String, f32>, dt: f32) {
+        // NaN.clamp(..) 仍是 NaN，下面的 `dt <= 1e-6` 也拦不住；一次 NaN 时间步会让全部内部计时变成 NaN，
+        // 眨眼、呼吸、微扫视从此永久冻结。非有限时间步直接丢弃。
+        if !dt.is_finite() {
+            return;
+        }
         let dt = dt.clamp(0.0, 0.25);
         if dt <= 1e-6 {
             return;
@@ -608,4 +613,33 @@ fn apply_delta_clamped(
         .or_else(|| doc.parameter_def(id).map(|p| p.default))
         .unwrap_or(0.0);
     set_clamped(doc, params, id, cur + delta);
+}
+
+#[cfg(test)]
+mod non_finite_dt_tests {
+    use super::*;
+
+    fn blinks_in(seconds: f32, poison_first: bool) -> u32 {
+        let doc = crate::create_demo_rig("behavior-nan-test", None).unwrap().0;
+        let mut eng = BehaviorEngine::new(doc.behavior.clone(), 7);
+        let base = doc.default_param_map();
+        if poison_first {
+            let mut p = base.clone();
+            eng.update(&doc, &mut p, f32::NAN);
+            eng.update(&doc, &mut p, f32::INFINITY);
+        }
+        let before = eng.blink_count();
+        for _ in 0..(seconds * 60.0) as usize {
+            let mut p = base.clone();
+            eng.update(&doc, &mut p, 1.0 / 60.0);
+        }
+        eng.blink_count() - before
+    }
+
+    #[test]
+    fn nan_dt_does_not_freeze_life_layer() {
+        let control = blinks_in(20.0, false);
+        assert!(control > 0, "对照组 20 秒内应该眨过眼");
+        assert_eq!(blinks_in(20.0, true), control, "喂过 NaN/Inf 时间步之后应与对照组完全一致");
+    }
 }
