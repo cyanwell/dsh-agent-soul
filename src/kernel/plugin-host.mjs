@@ -858,6 +858,24 @@ export class PluginHost {
       if (fs.existsSync(manifestPath)) {
         const mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
         const nextSandbox = normalizeSandboxMode(mf && mf.sandbox);
+        // 已激活过的插件，热重载时不许借改 plugin.json 提权：
+        //   隔离档位从 wasm 降到 none，或新增能力声明，一律拒绝，插件留在旧版本，等人工确认。
+        //   能写插件目录的程序（插件更新包、本机其他程序）都能改这个文件；wasm 插件自己没有宿主 I/O，改不了。
+        //   收紧隔离（none → wasm）或减少能力不受影响。
+        if (record.activatedAt) {
+          const nextCaps = (mf && Array.isArray(mf.capabilities)) ? mf.capabilities.map(String) : [...(record.capabilities || [])];
+          const prevCaps = new Set((record.capabilities || []).map(String));
+          const addedCaps = nextCaps.filter((c) => !prevCaps.has(c));
+          const downgraded = record.sandbox === 'wasm' && nextSandbox !== 'wasm';
+          if (downgraded || addedCaps.length) {
+            const what = [];
+            if (downgraded) what.push('隔离档位 ' + record.sandbox + ' → ' + nextSandbox);
+            if (addedCaps.length) what.push('新增能力 ' + addedCaps.join(', '));
+            const err = new Error('插件 ' + record.id + ' 的 plugin.json 要求提权（' + what.join('；') + '），热重载已拒绝，需要人工确认');
+            err.code = 'PLUGIN_ISOLATION_CHANGED';
+            throw err;
+          }
+        }
         const nextWasm = normalizeWasmConfig(mf && mf.wasm);
         record.sandbox = nextSandbox;
         record.wasm = nextWasm;
