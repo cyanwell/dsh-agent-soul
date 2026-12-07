@@ -3758,19 +3758,43 @@ fn bind_face_cheek_puff(mesh: &mut ArtMesh, face_rect: RectF) {
     });
 }
 
-/// 互斥手势槽 80ms 平滑 Cross-Fade + 1.04× 体积守恒挤压拉伸绑定。
+/// 手势槽交叉淡化时允许「背后透出」的上限，取自 Cubism Pose 部件切换的做法（背景透出不超过 15%）。
+const GESTURE_BACK_OPACITY_MAX: f32 = 0.15;
+
+/// 相邻两槽交叉淡化时，距离本槽 `dist`（0..=1）处本槽的不透明度。
+///
+/// 先取 smoothstep，使两槽之和为 1；如果这样两槽重叠处透出的背景 `(1-a)(1-b)` 超过
+/// [`GESTURE_BACK_OPACITY_MAX`]，就把两槽对称地抬高到正好等于上限。对 `dist` 和 `1 - dist`
+/// 计算结果互补，所以相邻两槽在任何位置都满足同一个覆盖下限，过渡中点约 61%/61%（覆盖 85%）。
+fn gesture_slot_opacity(dist: f32) -> f32 {
+    if dist >= 1.0 {
+        return 0.0;
+    }
+    let u = 1.0 - dist.max(0.0);
+    let a = u * u * (3.0 - 2.0 * u);
+    let back = (1.0 - a) * a; // 另一槽是 1 - a
+    if back <= GESTURE_BACK_OPACITY_MAX {
+        return a;
+    }
+    let k = (GESTURE_BACK_OPACITY_MAX / back).sqrt();
+    1.0 - (1.0 - a) * k
+}
+
+/// 互斥手势槽 Cross-Fade + 1.04× 体积守恒挤压拉伸绑定。
 /// 在槽位整数 `slot_index` 处 `opacity = 1.0` 且形变归零；
-/// 在切换过渡区间 `slot_index ± 0.45` 内平滑淡入淡出并叠加 `1.04x` 纵向拉伸 / `1/1.04` 横向挤压。
+/// 在 `slot_index ± 1` 内与相邻槽交叉淡化（见 [`gesture_slot_opacity`]），中间任何位置都不会出现
+/// 所有槽同时透明的空档，并在过渡中点叠加 `1.04x` 纵向拉伸 / `1/1.04` 横向挤压。
 fn bind_hand_gesture_slot_crossfade(mesh: &mut ArtMesh, side: BodySide, slot_index: u8) {
     let param_id = match side {
         BodySide::Right => PARAM_HAND_R_GESTURE,
         BodySide::Left | BodySide::Center => PARAM_HAND_L_GESTURE,
     };
     let s = (slot_index as f32).clamp(0.0, 5.0);
-    // 构建严格单调轴（保证所有关键点严格递增且无重复）
+    // 构建严格单调轴（保证所有关键点严格递增且无重复）。
+    // 每 0.125 一个关键点：不透明度在关键点之间线性插值，点越密，覆盖下限保持得越好。
     let mut raw_axis = vec![0.0f32, 5.0];
-    for &off in &[-0.45f32, -0.22, 0.0, 0.22, 0.45] {
-        let v = (s + off).clamp(0.0, 5.0);
+    for step in -8i32..=8 {
+        let v = (s + step as f32 * 0.125).clamp(0.0, 5.0);
         raw_axis.push(v);
     }
     raw_axis.sort_by(|a, b| a.total_cmp(b));
@@ -3787,17 +3811,11 @@ fn bind_hand_gesture_slot_crossfade(mesh: &mut ArtMesh, side: BodySide, slot_ind
     let center = centroid_of_subset(&mesh.positions, |_| true).unwrap_or([0.0, 0.0]);
     for (idx, &val) in axis.iter().enumerate() {
         let dist = (val - s).abs();
-        let op = if dist >= 0.45 {
-            0.0
-        } else {
-            let u = 1.0 - dist / 0.45;
-            u * u * (3.0 - 2.0 * u) // smoothstep Cross-Fade
-        };
-        op_grid.insert(vec![idx], op);
+        op_grid.insert(vec![idx], gesture_slot_opacity(dist));
 
-        // 过渡中点 (dist ≈ 0.225) 触发 1.04x 体积守恒挤压拉伸
-        let bell = if dist < 0.45 {
-            ((dist / 0.45) * std::f32::consts::PI).sin()
+        // 过渡中点 (dist ≈ 0.5) 触发 1.04x 体积守恒挤压拉伸
+        let bell = if dist < 1.0 {
+            (dist * std::f32::consts::PI).sin()
         } else {
             0.0
         };
@@ -5090,4 +5108,63 @@ fn build_physics_groups(
     }
 
     groups
+}
+
+#[cfg(test)]
+mod gesture_slot_tests {
+    use super::*;
+    use crate::eval::RigRuntime;
+    use crate::psd::{generate_demo_character_layers, PsdLayer};
+
+    fn slot_layer(name: &str, id: u32) -> PsdLayer {
+        let (w, h) = (60u32, 70u32);
+        PsdLayer {
+            name: name.into(),
+            folder_path: vec![],
+            left: 60,
+            top: 440,
+            width: w,
+            height: h,
+            opacity: 255,
+            visible: true,
+            clipping: false,
+            blend_mode: BlendMode::Normal,
+            raw_blend_key: *b"norm",
+            layer_id: Some(id),
+            rgba: [240u8, 210, 190, 255].repeat((w * h) as usize),
+        }
+    }
+
+    #[test]
+    fn gesture_slots_have_no_dead_band_and_keep_coverage() {
+        let base = generate_demo_character_layers();
+        let mut layers = base.layers.clone();
+        for k in 0..6u32 {
+            layers.push(slot_layer(&format!("Hand_R_{k}"), 800 + k));
+        }
+        let doc = auto_rig_from_layers(&layers, base.width, base.height, &AutoRigOptions::default(), None).unwrap();
+        let (mut min_cov, mut at) = (f32::MAX, 0.0f32);
+        for i in 0..=500 {
+            let g = i as f32 * 0.01;
+            let mut rt = RigRuntime::from_document(&doc);
+            rt.set_param(&doc, PARAM_HAND_R_GESTURE, g);
+            let f = rt.evaluate(&doc, vec![]);
+            let ops: Vec<f32> = (0..6)
+                .map(|k| f.meshes.iter().find(|m| m.name == format!("Hand_R_{k}")).expect("slot mesh").opacity)
+                .collect();
+            // 叠在一起时还剩多少背景透出：Π(1 - op)
+            let back: f32 = ops.iter().map(|o| 1.0 - o).product();
+            if 1.0 - back < min_cov {
+                min_cov = 1.0 - back;
+                at = g;
+            }
+            if (g - g.round()).abs() < 1e-4 {
+                let k = g.round() as usize;
+                assert!((ops[k] - 1.0).abs() < 1e-4, "整数槽位 {k} 应完全不透明：{ops:?}");
+            }
+        }
+        eprintln!("手势槽叠合覆盖最低 {min_cov:.4}（手势值 {at:.2}）");
+        // 原实现在 k±0.45..0.55 之间所有槽都是 0（覆盖 0）
+        assert!(min_cov >= 0.84, "手势值 {at} 处叠合覆盖只有 {min_cov}");
+    }
 }
