@@ -5,7 +5,7 @@
   "preview": "base.png",
   "theme": "deepseek-whale",
   "author": "DeepSeek Whale Theme",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "backdrop": "bg-whale-abyss.jpg",
   "layers": {
     "base": "base.png",

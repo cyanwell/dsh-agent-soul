@@ -27,6 +27,9 @@ export const DEFAULT_MAX_HEALS_IN_WINDOW = 3;            // 10 分钟内最多�
 export const DEFAULT_BACKOFF_SCHEDULE_MS = Object.freeze([5000, 15000, 45000]); // 5s → 15s → 45s
 export const DEFAULT_PROBE_INTERVAL_MS = 30000;
 export const DEFAULT_PROBE_TIMEOUT_MS = 3000;
+export const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024; // 单文件 2 MB 自动轮转为 .1
+export const DEFAULT_PERSIST_INTERVAL_MS = 30 * 60 * 1000; // 同类连续失败距上次落盘 >= 30m 才再落盘
+export const DEFAULT_PERSIST_MILESTONES = Object.freeze([1, 5, 20, 100]);
 export const DEFAULT_ALLOWED_LAUNCHERS = Object.freeze([
   'dsh.exe',
   'deepseek harness.exe',
@@ -52,15 +55,40 @@ function compareSemverDesc(a, b) {
   return String(b).localeCompare(String(a));
 }
 
-function safeAppendJsonl(filePath, obj) {
-  if (!filePath) return false;
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.appendFileSync(filePath, JSON.stringify(obj) + '\n', 'utf8');
-    return true;
-  } catch {
-    return false;
-  }
+const fileWriteQueues = new Map();
+
+/**
+ * 异步追加 JSONL（按路径串行防竞态）+ 超过 maxLogBytes（默认 2 MB）自动轮转为 .1 备份并重开。
+ */
+export function safeAppendJsonlAsync(filePath, obj, maxLogBytes = DEFAULT_MAX_LOG_BYTES) {
+  if (!filePath) return Promise.resolve(false);
+  const line = JSON.stringify(obj) + '\n';
+  const limit = Number.isFinite(Number(maxLogBytes)) && Number(maxLogBytes) > 0
+    ? Number(maxLogBytes)
+    : DEFAULT_MAX_LOG_BYTES;
+  const prev = fileWriteQueues.get(filePath) || Promise.resolve();
+  const task = prev.catch(() => {}).then(async () => {
+    try {
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      try {
+        const st = await fs.promises.stat(filePath);
+        if (st.isFile() && st.size >= limit) {
+          const backup = filePath + '.1';
+          try { await fs.promises.rm(backup, { force: true }); } catch {}
+          await fs.promises.rename(filePath, backup);
+        }
+      } catch { /* 文件不存在，无需轮转 */ }
+      await fs.promises.appendFile(filePath, line, 'utf8');
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  fileWriteQueues.set(filePath, task);
+  task.finally(() => {
+    if (fileWriteQueues.get(filePath) === task) fileWriteQueues.delete(filePath);
+  });
+  return task;
 }
 
 function readTailLinesRedacted(filePath, maxBytes = 8192, maxLines = 20) {
@@ -376,10 +404,77 @@ export function createPeerWatchdogPlugin({
   onStateChange = null,
 } = {}) {
   const cfg = config && typeof config === 'object' ? config : {};
+  const maxLogBytes = Number.isFinite(Number(cfg.maxLogBytes)) && Number(cfg.maxLogBytes) > 0
+    ? Number(cfg.maxLogBytes)
+    : DEFAULT_MAX_LOG_BYTES;
+  const persistIntervalMs = Number.isFinite(Number(cfg.persistIntervalMs)) && Number(cfg.persistIntervalMs) >= 0
+    ? Number(cfg.persistIntervalMs)
+    : DEFAULT_PERSIST_INTERVAL_MS;
+  const persistMilestones = new Set(
+    Array.isArray(cfg.persistMilestones) && cfg.persistMilestones.length
+      ? cfg.persistMilestones.map((n) => Math.max(1, Math.floor(Number(n) || 1)))
+      : DEFAULT_PERSIST_MILESTONES,
+  );
   const watchdogDir = dataDir ? path.join(path.resolve(dataDir), 'watchdog') : null;
   const incidentsFile = watchdogDir ? path.join(watchdogDir, 'incidents.jsonl') : null;
   const proposalsFile = watchdogDir ? path.join(watchdogDir, 'proposals.jsonl') : null;
   const rollbacksFile = watchdogDir ? path.join(watchdogDir, 'rollbacks.jsonl') : null;
+  const pendingWrites = new Set();
+
+  function enqueuePersist(filePath, obj) {
+    if (!filePath) return Promise.resolve(false);
+    const p = safeAppendJsonlAsync(filePath, obj, maxLogBytes);
+    pendingWrites.add(p);
+    p.finally(() => pendingWrites.delete(p));
+    return p;
+  }
+
+  async function flushWrites() {
+    while (pendingWrites.size > 0) {
+      await Promise.allSettled([...pendingWrites]);
+    }
+  }
+
+  function makeThrottleTracker() {
+    return {
+      count: 0,
+      lastPersistAt: 0,
+      lastState: null,
+      lastSignature: null,
+      persistedCount: 0,
+      suppressedCount: 0,
+    };
+  }
+
+  function evaluatePersistThrottle(tracker, { state, signature, now, force = false }) {
+    if (force) {
+      tracker.count = 1;
+      tracker.lastPersistAt = now;
+      tracker.lastState = state;
+      tracker.lastSignature = signature;
+      tracker.persistedCount += 1;
+      return { persist: true, reason: 'forced', streak: tracker.count };
+    }
+    const changed = tracker.lastState !== state || tracker.lastSignature !== signature;
+    if (changed) {
+      tracker.count = 1;
+      tracker.lastPersistAt = now;
+      tracker.lastState = state;
+      tracker.lastSignature = signature;
+      tracker.persistedCount += 1;
+      return { persist: true, reason: 'transition', streak: 1 };
+    }
+    tracker.count += 1;
+    const hitMilestone = persistMilestones.has(tracker.count) || (tracker.count > 100 && tracker.count % 100 === 0);
+    const hitInterval = persistIntervalMs > 0 && (now - tracker.lastPersistAt) >= persistIntervalMs;
+    if (hitMilestone || hitInterval) {
+      tracker.lastPersistAt = now;
+      tracker.persistedCount += 1;
+      return { persist: true, reason: hitMilestone ? 'milestone' : 'interval', streak: tracker.count };
+    }
+    tracker.suppressedCount += 1;
+    return { persist: false, reason: 'throttled', streak: tracker.count };
+  }
 
   const rawPeers = Array.isArray(cfg.peers) && cfg.peers.length
     ? cfg.peers
@@ -409,6 +504,8 @@ export function createPeerWatchdogPlugin({
       lastHealResult: null,
       lastRollback: null,
       probing: false,
+      incidentThrottle: makeThrottleTracker(),
+      proposalThrottle: makeThrottleTracker(),
     });
   }
 
@@ -461,6 +558,14 @@ export function createPeerWatchdogPlugin({
 
   function recordIncident(rec, probeRes, extra = {}) {
     const t = nowMs();
+    const errText = redactText((probeRes && probeRes.error) || rec.lastError || 'unknown', 240);
+    const forcePersist = Boolean(extra && extra.trigger === 'manual');
+    const decision = evaluatePersistThrottle(rec.incidentThrottle, {
+      state: rec.state,
+      signature: errText,
+      now: t,
+      force: forcePersist,
+    });
     const incident = {
       incidentId: 'inc-' + t.toString(36) + '-' + crypto.randomBytes(3).toString('hex'),
       peerId: rec.config.id,
@@ -469,31 +574,42 @@ export function createPeerWatchdogPlugin({
       consecutiveFailures: rec.consecutiveFailures,
       lastHealthyAt: rec.lastHealthyAt,
       lastLatencyMs: probeRes && Number.isFinite(probeRes.latencyMs) ? probeRes.latencyMs : rec.lastLatencyMs,
-      lastError: redactText((probeRes && probeRes.error) || rec.lastError || 'unknown', 240),
+      lastError: errText,
       wsConnected: probeRes && typeof probeRes.wsConnected === 'boolean' ? probeRes.wsConnected : rec.lastWsConnected,
       healsInWindow: rec.healTimestamps.length,
       maxHealsInWindow: rec.config.maxHealsInWindow,
       hostMutationPolicy: HOST_MUTATION_POLICY,
       sourceCodeModified: false,
-      logTail: samplePeerLogs(rec.config.logFiles),
+      logTail: decision.persist ? samplePeerLogs(rec.config.logFiles) : [],
+      persisted: decision.persist,
+      persistReason: decision.reason,
       ...extra,
     };
     rec.lastIncident = incident;
     recentIncidents.push(incident);
     if (recentIncidents.length > 50) recentIncidents.shift();
-    safeAppendJsonl(incidentsFile, incident);
+    if (decision.persist) {
+      enqueuePersist(incidentsFile, incident);
+    }
     return incident;
   }
 
   function createRescueReport(rec, incident, reason) {
     const t = nowMs();
     const rollbackInfo = inspectRollbackCandidates(rec.config.appDir);
+    const reasonText = String(reason || '对端在熔断窗口内反复失联或启动即崩，已停止自动拉起并严禁自动修改源码');
+    const decision = evaluatePersistThrottle(rec.proposalThrottle, {
+      state: rec.state,
+      signature: reasonText,
+      now: t,
+      force: Boolean(incident && incident.trigger === 'manual'),
+    });
     // 严格调用 autonomy.mjs 的跨宿主只读修复提案生成器，确保硬不变量一致
     const patchProposal = createHostPatchProposal({
       host: rec.config.name,
       hostId: rec.config.id,
       anomaly: 'peer-watchdog-circuit-open',
-      reason: String(reason || '对端在熔断窗口内反复失联或启动即崩，已停止自动拉起并严禁自动修改源码'),
+      reason: reasonText,
       riskLevel: 'high',
       now: t,
       suggestedChanges: [
@@ -524,13 +640,17 @@ export function createPeerWatchdogPlugin({
       hostMutationPolicy: HOST_MUTATION_POLICY,
       sourceCodeModified: false,
       incidentId: incident ? incident.incidentId : null,
+      persisted: decision.persist,
+      persistReason: decision.reason,
       patchProposal,
       rollback: rollbackInfo,
     };
     rec.lastProposal = report;
     recentProposals.push(report);
     if (recentProposals.length > 30) recentProposals.shift();
-    safeAppendJsonl(proposalsFile, report);
+    if (decision.persist) {
+      enqueuePersist(proposalsFile, report);
+    }
     return report;
   }
 
@@ -710,6 +830,12 @@ export function createPeerWatchdogPlugin({
         rec.consecutiveFailures = 0;
         rec.lastHealthyAt = nowIso(t);
         rec.lastError = null;
+        rec.incidentThrottle.count = 0;
+        rec.incidentThrottle.lastState = 'healthy';
+        rec.incidentThrottle.lastSignature = null;
+        rec.proposalThrottle.count = 0;
+        rec.proposalThrottle.lastState = 'healthy';
+        rec.proposalThrottle.lastSignature = null;
         if (rec.state !== 'healthy') {
           emitLog(`对端 ${rec.config.id} 已恢复健康（${rec.state} -> healthy）`);
           transition(rec, 'healthy', { recovered: true });
@@ -745,9 +871,10 @@ export function createPeerWatchdogPlugin({
         };
       }
 
-      // 级联状态 2/3：达到失联阈值 → 落盘崩溃诊断快照 → 受控拉回或熔断救援
+      // 级联状态 2/3：达到失联阈值 → 节流异步落盘崩溃诊断快照 → 受控拉回或熔断救援
       const incident = recordIncident(rec, res);
       const healOutcome = await attemptHeal(rec, { manual: false, force: false, incident });
+      await flushWrites();
       return {
         ok: false,
         peerId: rec.config.id,
@@ -785,7 +912,9 @@ export function createPeerWatchdogPlugin({
     const rec = peers.get(id);
     if (!rec) return { ok: false, code: 'PEER_NOT_FOUND', error: '未监控该对端: ' + id };
     const incident = recordIncident(rec, { ok: false, error: 'manual-heal-trigger' }, { trigger: 'manual' });
-    return attemptHeal(rec, { manual: true, force: Boolean(opts && opts.force), incident });
+    const out = await attemptHeal(rec, { manual: true, force: Boolean(opts && opts.force), incident });
+    await flushWrites();
+    return out;
   }
 
   function rollback(peerId = null, opts = {}) {
@@ -805,7 +934,7 @@ export function createPeerWatchdogPlugin({
       rec.lastRollback = receipt;
       recentRollbacks.push(receipt);
       if (recentRollbacks.length > 30) recentRollbacks.shift();
-      safeAppendJsonl(rollbacksFile, receipt);
+      enqueuePersist(rollbacksFile, receipt);
       emitLog(`对端 ${id} 已完成原子指针回滚：${res.fromVersion} -> ${res.toVersion}（0 源码修改）`);
       return receipt;
     }
@@ -843,6 +972,12 @@ export function createPeerWatchdogPlugin({
         lastProposal: rec.lastProposal,
         lastHealResult: rec.lastHealResult,
         lastRollback: rec.lastRollback,
+        persistStats: {
+          incidentsPersisted: rec.incidentThrottle.persistedCount,
+          incidentsSuppressed: rec.incidentThrottle.suppressedCount,
+          proposalsPersisted: rec.proposalThrottle.persistedCount,
+          proposalsSuppressed: rec.proposalThrottle.suppressedCount,
+        },
         rollback: inspectRollbackCandidates(rec.config.appDir),
       };
     }
@@ -1001,6 +1136,7 @@ export function createPeerWatchdogPlugin({
     probeNow,
     healNow,
     rollback,
+    flushWrites,
     getIncidents(limit = 20) { return recentIncidents.slice(-Math.max(1, Number(limit) || 20)); },
     getProposals(limit = 20) { return recentProposals.slice(-Math.max(1, Number(limit) || 20)); },
     getRollbacks(limit = 20) { return recentRollbacks.slice(-Math.max(1, Number(limit) || 20)); },

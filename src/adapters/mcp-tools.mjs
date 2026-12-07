@@ -16,6 +16,7 @@ import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool 
 import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { openDatabase } from '../db/engine.mjs';
+import { getActiveKernel } from '../native/kernel-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -1194,6 +1195,63 @@ export async function runLedger(args, cfg, sessionId) {
   ).join('\n');
 }
 
+/**
+ * 快速健康计数（P0-1）：严禁同步遍历 s.load(x.id) 读取全量 frames.jsonl 阻塞事件循环。
+ * 与 GET /api/health 同口径：优先读 Rust kernel 内存 status()，其次读已缓存的 listCache / ix / cache，
+ * 保证 2,000+ 会话下耗时 < 20ms。
+ */
+export function computeFastHealth(s, cfg, opts = {}) {
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const k = o.kernel || (s && s.kernel) || _mcpDeps.kernel || getActiveKernel();
+  let kStat = null;
+  if (k && typeof k.status === 'function') {
+    try { kStat = k.status(); } catch { kStat = null; }
+  }
+  const kernelReady = Boolean(kStat && kStat.ready);
+  const hasKernelSessions = kernelReady && Number.isFinite(kStat.sessions) && kStat.sessions > 0;
+  const hasKernelRows = kernelReady && Number.isFinite(kStat.rows) && kStat.rows >= 0;
+
+  let sessions = 0;
+  if (hasKernelSessions) {
+    sessions = kStat.sessions;
+  } else if (s && Array.isArray(s.listCache) && s.listCache.length > 0) {
+    sessions = s.listCache.length;
+  } else if (s && typeof s.list === 'function') {
+    const list = s.list();
+    sessions = Array.isArray(list) ? list.length : 0;
+  }
+
+  let frames = 0;
+  let framesSource = 'none';
+  if (hasKernelRows && (kStat.rows > 0 || sessions === 0)) {
+    frames = kStat.rows;
+    framesSource = 'kernel';
+  } else if (s && s.ixBuilt && s.ix instanceof Map && s.ix.size > 0) {
+    for (const rows of s.ix.values()) {
+      if (Array.isArray(rows)) frames += rows.length;
+    }
+    framesSource = 'index-memory';
+  } else if (s && s.cache instanceof Map && s.cache.size > 0) {
+    for (const st of s.cache.values()) {
+      if (st && Array.isArray(st.frames)) frames += st.frames.length;
+    }
+    framesSource = 'session-cache';
+  } else if (s && s.ix instanceof Map && s.ix.size > 0) {
+    for (const rows of s.ix.values()) {
+      if (Array.isArray(rows)) frames += rows.length;
+    }
+    framesSource = 'index-memory';
+  }
+
+  return {
+    sessions,
+    frames,
+    framesSource,
+    dataDir: (cfg && cfg.dataDir) || null,
+    ...SERVER_INFO,
+  };
+}
+
 let _mcpDeps = {};
 
 /** 供 Core 注入可选运行依赖（如 hmmDispatcher），用于读类 MCP 回执的无打扰 _hmmChain 增量附着。 */
@@ -1311,6 +1369,25 @@ async function callToolCore(name, args, ctx = {}) {
       // MCP 的 content.text 只认字符串；结构由工具自己保证（{ok, ...} → JSON）。
       return JSON.stringify(await qq.run(args || {}), null, 2);
     }
+  }
+
+  // ★★ 2026-12-07（P0-1）：soul_health 在 store() 之前快速分派。
+  //   · 若调用方传入 ctx.store 或 Rust kernel 已就绪，零新建 SessionStore、零遍历 s.load(x.id)，< 1ms 返回；
+  //   · 否则仅复用/打开轻量 store 并走 computeFastHealth（只读内存缓存/清单，绝不读全量 frames.jsonl）。
+  if (name === 'soul_health') {
+    if (ctx && ctx.store) {
+      return JSON.stringify(computeFastHealth(ctx.store, ctx.cfg || ctx.store.__cfg || null, ctx), null, 2);
+    }
+    const fastK = (ctx && ctx.kernel) || _mcpDeps.kernel || getActiveKernel();
+    const fastKStat = fastK && typeof fastK.status === 'function'
+      ? (() => { try { return fastK.status(); } catch { return null; } })()
+      : null;
+    if (fastKStat && fastKStat.ready && Number.isFinite(fastKStat.sessions) && fastKStat.sessions > 0) {
+      const fastCfg = (ctx && ctx.cfg) || (_store && _store.__cfg) || echoConfig();
+      return JSON.stringify(computeFastHealth(_store, fastCfg, { ...ctx, kernel: fastK }), null, 2);
+    }
+    const hs = store();
+    return JSON.stringify(computeFastHealth(hs, (ctx && ctx.cfg) || hs.__cfg, ctx), null, 2);
   }
 
   // ★★ 2026-11-18：ECHO 工具**同样在 store() 之前**分派。
@@ -1945,12 +2022,6 @@ async function callToolCore(name, args, ctx = {}) {
     const p = new MnemonProbe(dir);
     const m = p.measure();
     return (p.render ? p.render(m) : JSON.stringify(m, null, 2));
-  }
-  if (name === 'soul_health') {
-    const list = s.list();
-    let frames = 0;
-    for (const x of list) { const st = s.load(x.id); if (st) frames += st.frames.length; }
-    return JSON.stringify({ sessions: list.length, frames, dataDir: cfg.dataDir, ...SERVER_INFO }, null, 2);
   }
 
   if (name === 'soul_cleanup') {

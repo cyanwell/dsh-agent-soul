@@ -1,0 +1,329 @@
+# Changelog
+
+> 本文档完整承接原 `README.md` 的历史版本更新记录，保留 AgentSoul v4 的演进脉络、缺陷根因剖析与当时实测验证记录。
+>
+> **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
+>
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.4.1.md`](release-notes-2.4.1.md)。
+
+---
+
+### 2.4.1 社区 PR #47 合流、Android 底座并入、7310 性能止血与协作治理（2026-12-07）
+
+- **社区 PR #47 与 `dev` 干净资产并入（`v2.4.1`，详见 [`release-notes-2.4.1.md`](release-notes-2.4.1.md)）**：
+  - 合入 `@moanlixin` PR #47 全部 9 项修复：`studio-rig` 坏 `BlendLimit` 防 panic & `validate` 拒收、NaN `dt` 拦截、f64 长时计时、手势槽 ±1.0 无空档与 14 处内置动作阶跃防闪现、动作层同层交叉淡出；群聊合并窗口硬上限（群 30s / 私聊 20s / 被 @ 2s）；Aurabot 记忆检索按 `chatId` 隔离；网页形象资产 `CSP: sandbox` + `nosniff` + SVG `attachment` 防护头；插件热重载拒绝 `wasm → none` 或静默扩权。同步将 `studio-rig` 5 项核心修复镜像到 `dsh-creative-studio`。
+  - 合入 `echo-live-sync` generation 0 会话名支持（含泛化 `\.v([0-9]+)\.` 版本号解析）；并入完全隔离的 Android 移动端底座 `mobile/`（9 commits，Rust `soul-core` / `soul-llm` / `soul-ffi` + Kotlin/Compose 薄壳 + `UI-CONTRACT.md`）。
+- **Port `7310` 慢响应与事件循环阻塞根治**：
+  - `src/adapters/mcp-tools.mjs`：`soul_health` 彻底移除同步遍历全部会话调用 `s.load()` 的 2 GB 读盘阻塞，改为零同步全扫快速通道（2,224 模拟会话 `<20ms`）。
+  - `src/organs/echo-live.mjs`：空源（`E_NO_SESSIONS` / `E_UNEXPECTED`）启用 2m→5m→15m→30m 指数退避并在拿 `meta.sqlite.write.lock` 前廉价只读目录预检，解耦 DSH 与 v4 源写锁生命周期。
+  - `src/plugins/peer-watchdog-plugin.mjs`：改为异步追加写入、里程碑节流与 2 MB 文件轮转。
+  - `src/web/server.mjs`：`GET /api/sessions` 支持 `?limit=`/`?offset=` 分页切片。
+  - `plugins/agy-agent-soul-bridge/index.mjs`：按真实 `lsReady` 诚实上报能力、状态翻转主动重握手，并移除对 `UpdateConversation` 传 `prompt` 的无效调用。
+- **Open Issues #43 / #38 闭环**：补全 `dsh-agent-soul-bridge` `package.json` `files[]` 与 `README.md` 能力表、`autonomy-host.mjs` 归一化 `session-` 前缀；`/api/echo/open` 与 `openEchoPtr` 补齐 `v4log:` 回退查 `frame_index` / `SessionStore` 原文（防路径穿越 + 过受众隔离）。
+- **README 瘦身与协作治理**：`README.md` 瘦身至实测清爽门面，全量历史迁入 `CHANGELOG.md`，旧版发布说明归档 `docs/releases/`，落盘公开脱敏版 `CONTRIBUTING.md`。
+
+---
+
+### 2.4.0 七曜全站换骨、三栏活体舞台与 `.microrig` v2 引擎（2026-12-07）
+
+- **一母多相「七曜旗舰」全站换骨、黄金三栏活体对话台、L2 景深内核诊断与 `.microrig` v2 活体引擎正式发布（`v2.4.0`，详见 [`docs/releases/release-notes-2.4.0.md`](docs/releases/release-notes-2.4.0.md)）**：
+  - **七曜旗舰全站换骨（`native/agent-soul-desktop/src/soul_gfx/`）**：新增 OpenGL 3.3 SDF 硬件渲染与 Vibrancy 毛玻璃子系统（含 CPU 优雅回退），将全部 7 套旗舰主题（**04 深海鲸歌** / **01 玄曜棱镜** / **02 星穹液璃** / **03 天青宋韵** / **08 白昼温室** / **09 星象仪轨** / **10 暖暮书斋**）的几何切角、2K 无字环境底图与对比度门禁（WCAG 2.1 全通过）贯彻至顶栏、底栏、控件与全站 7 大工作台。
+  - **黄金三栏对话工作台 × L2 景深内核诊断弹窗**：开箱即见黄金三栏与右翼 30% 无框落地活体舞台（实时呼吸/眨眼/追视/口型，聚焦与静息自适应节流降帧）；点击顶栏 `Core :7310` 或灵境核芯即可触发全屏 OpenGL L2 景深模糊与 45° 双光轨内核遥测诊断弹窗。
+  - **全新 `.microrig` v2 活体引擎与四轨统一舞台（`native/agent-soul-desktop/src/stage/`）**：实装 `MicroMotionActor`（ROI 局部表情差分 + 独立零重影二阶物理弹簧 + 安全椭圆虹膜追视）、`AlphaVideoActor`（BT.709 TV-Range 消灰盒与 250ms 零闪黑交叉淡入）、`SoulRigStageActor`（根除 `1.0 - pm.a` 人工边缘白边光晕）与 Clean-Room C-ABI 外部扩展槽，覆盖灵境主舞台 / 对话右翼 / 透明悬浮桌宠三端统一驱动；开源默认内置公版大肥鱼 `abyssal-biolume.microrig` 与 9 态立绘，保留 `skin-assets-manifest.json` 外部皮肤协议供本地按需扩展。
+  - **公私硬隔离与发版打包升级**：开源仓彻底清零非公版资产残留；升级 `tools/make-dist.mjs` 递归打包 `assets/v22/themes/` 全部 7 套 2K 底图与公版 `.microrig` 活体包。
+  - **实测与门禁基线**：Rust 桌面端 `cargo test --release --offline`（`-D warnings`）**251 passed, 0 failed, 0 warnings**、`studio-rig` **73/73 PASS**、`AgentSoulNative.exe v2.4.0`（`17.08 MiB`）`--self-check` **11/11 PASS**、`findUserPathsInBinary` **0 hits**、`ui-module-imports` **8/8 PASS**、`v22-native-team-and-cognitive` **6/6 PASS**、`release-version-consistency` **PASS**、`.githooks/privacy-guard.mjs --check-repo` **0 violations**。
+
+---
+
+### 2.2.1 智能体团队原生护栏、对话 UI 零遮挡与深度性能降载（2026-12-07）
+
+- **实机体验反馈热修与双端性能根治（`v2.2.1`，详见 [`docs/releases/release-notes-2.2.1.md`](docs/releases/release-notes-2.2.1.md)）**：
+  - **智能体团队默认原生 v4 护栏与插件优先升级**：`soul-swarm`（`0.5.1`）与 `agent-committee`（`0.4.2`）默认宿主切为 `soul`（原生 v4 分身），默认拦截 `antigravity`/`dsh` 外部拉起返回 `HOST_SPAWN_DISABLED` 规避反代风险；新增原生回合结束自动汇报发帖并切回 `waiting` 回调，消灭假性空闲监督升级告警；`src/plugins/index.mjs` 引入 Semver 版本优先让位（旧版 `data/plugins` 不再遮蔽新版一等内置核心），`team-hub.mjs` 增加 `getSwarmDetail` 安全回退，`release.mjs` 同步 `plugins/` 至本地生产根。
+  - **对话工作台三处 UI 遮挡与本地化修复**：按顶栏/横幅扣减后的实时 `available_height` 与 `item_spacing.y` 精确分配消息区高度，根治输入框被底栏遮挡；为展开态 `Live Steps` 增加 `max_height(128.0)` 内置滚动区与「收起」按钮，防止把输入舱顶出屏幕；修复 `上下文换气整理` 徽章与文字重叠并将 `watermark` 等内部原因中文化。
+  - **桌端 GPU/CPU 与 Core 后端深度降载**：`liquid_glass.rs` 消除每卡片每帧 FBO 销毁重建与 `glGetIntegerv` 管线停顿、`main.rs` 取消流式无节制每帧空转（实机稳定态 CPU 由 `90.6%` 降至 `16.56%`，增量 GPU 功耗仅 `+0.98 W`）；Core 侧为 `envelopes.jsonl` 引入增量缓存（4.64 MB 读取 `64.18 ms → 0.90 ms`，71×）、`sync-state.json` 空轮零重写、`echo-live` 刷图迁入独立 `Worker` + 失败指数退避、以及 `AgentLoop` 同回合规范化工具表缓存。
+  - **实测与门禁基线**：Team/Swarm/Committee/Harness **64/64 PASS**、Events/v14–v16 **20/20 PASS**、ECHO/图/索引 **27/27 PASS**、Rust 桌面端 `cargo test` **223/223 PASS（0 warnings，含三档分辨率零遮挡几何断言）**、`AgentSoulNative.exe --self-check` **PASS**、`findUserPathsInBinary` **0 hits**、`privacy-guard --check-repo` **0 violations**。
+
+---
+
+### 2.2.0 旗舰视觉重塑与原生融合版（2026-12-06）
+
+- **AgentSoul v4 旗舰级 UI 重塑、三栏工作台拼装、Team/Cognitive 原生融合与 SoulRig v4 升级（`v2.2.0`，详见 [`docs/releases/release-notes-2.2.0.md`](docs/releases/release-notes-2.2.0.md)）**：
+  - **一母多相原生 Rust GPU 设计系统（UI 专家团评审 `93.2/100 PASS`）**：统一 `ThemePalette` 驱动 4 套世界观主题（**星穹液态玻璃 `AstralLiquidGlass`** / **月白青釉画报 `NeoCeladonEditorial`** / **极客墨石 `KineticMonolith`** / **深海鲸鸣 `DeepSeekWhale`**），通过 WCAG 2.1 自动对比度门禁、OpenGL 3.3 液态玻璃着色器、真粗体/衬线/等宽 6 档字阶、`SpringPool` 零空转物理动效与公私双轨视觉资产体系（开源默认「大肥鱼」2K 背景/微纹理/Hero/16 枚徽章 Atlas，支持本地 `skin-assets-manifest.json` 无侵入覆盖私享皮肤）。
+  - **弹性三栏工作台与内置 Aurabot 原生控制面板**：将单体 `chat_panel.rs` 拆解为 7 模块 `src/workspace/`；新增 `Ctrl+\` 统一可折叠 5 标签右栏检视器（Artifact 交付物评审与一键 `Proceed` 回注、红绿 Diff、Media 媒体画廊 + A/B 卷帘对比、Live Focus/Steps 实时轨迹、Tool Output 800 字预览 + 按需拉取完整脱敏输出）、`Ctrl+K` 超级指令台（含四主题实时预览）与 `/` `@` 超级输入器；顶栏保留 7 大核心空间直达「事件」，并在事件中心首屏呈现 **内置 Aurabot Native 原生控制面板**（总开关/试运行热切换、SnowLuma 启停、人格切换、模块热重载、活跃会话与日志流及一键打开 `/aurabot` 控制台）。
+  - **原生内核融合 & 社区 PR 采纳**：将 `soul-swarm` × `agent-committee` 合并为原生 **`src/team/`（`/api/team/*`）**，将 `dejavu` × `ECHO-HMM` 合并为原生 **`src/cognitive/`（`/api/cognitive/*`）**（均保留 `/api/p/*` 兼容路由并通过密封/非回环/只读/限流红队审计）；通过标准 Git 合并采纳 PR #45（`@aethna`）并保留贡献者记录。
+  - **SoulRig v4 活体引擎 + `AffectiveDirector` 情感导演**：同步接入纯 Rust `studio-rig v4`（2D 对偶复数蒙皮、2 骨解析 Soft-IK + FABRIK、二阶惯性物理、4x MSAA + Mipmap、4 主题环境光、全 13 套 3D 编舞动作 + 6 套互斥手势槽位，兼容既有 v3 模型加载【实测口径注记：以公开样例与回归测试覆盖为准，不再宣称“100% 向下兼容”】）与 6 态视听情感联动；悬浮桌宠新增多行轻语气泡与快捷输入条。
+  - **实测与门禁基线**：v2.2 核心/团队/认知/安全/打包专项回归 **30/30 PASS**、`meta-store-selftest` **66/66 PASS**、Rust 桌面端 `cargo test` **222/222 PASS（0 warnings）**、`AgentSoulNative.exe --self-check` **11/11 PASS**、`findUserPathsInBinary` **0 hits**、`.githooks/privacy-guard.mjs --check-repo` **0 violations**。
+
+---
+
+### 2.1.0 社区合流与旗舰体验版（2026-12-06）
+
+- **AgentSoul v4 社区协作合流与原生桌面端升级（`v2.1.0`，详见 [`docs/releases/release-notes-2.1.0.md`](docs/releases/release-notes-2.1.0.md)）**：
+  - **社区三路 PR 合流与安全加固**：
+    - 合并 PR #39（`@moanlixin`）：Harness `<runtime_tail>` 前缀缓存包尾、Notify 提示音与本地/API TTS、Powertools 遥测仪表盘与 Onyx 状态光球；
+    - 合并 PR #44（`@OwlDreamer`）：`dejavu` 既视感 3.0、`soul-swarm`、`agent-committee` v0.4 零依赖插件与原生工作台，并补齐 `forensics.mjs` Windows 降级防注入、`/api/dejavu/*` 与 `/continuity/consume` fail-closed 鉴权、`PluginHost.registerTailProvider` 包尾接线；
+    - 安全重构吸收 PR #45（`@aethna`）：原生图片对话（`Ctrl+V` 异步贴图、魔数校验、可视区 LRU、灯箱点击关闭）、自定义供应商与模型探测（DPAPI 零明文落盘、反 SSRF + 2MB 有界响应、统一 `reconfigure()` 热生效）、会话归档/恢复/删除与归档箱视图（`closeSession` 释句柄、活跃回合 409 拦截）。
+  - **六项内核安全、隔离与调度架构升级（Clean-Room MIT）**：记忆受众/场景可见性隔离与读写双脱敏（`audience-policy.mjs`）、声明式 `L1/L2/L3` 能力门禁与世代绑定一次性审批票据（`guard.mjs`）+ 插件写路由内核统一鉴权、Outbox/Federation `unconfirmed` 不可自动重试终态与内核盖章 `from.adapter` / 6 轴能力校验、OS 级 SQLite `BEGIN EXCLUSIVE` 单写租约与双相 `pending -> done` WAL 回执、0-Token 注意力漏斗 / 独立话题 `closure` 检测 / 持久化 `PurposeQueue`、以及零依赖 `worker_threads + WebAssembly` 纯计算插件沙箱（`sandbox: 'wasm'`）【实测口径注记：仅面向纯计算 WASM 插件场景；常规 ESM 插件以作用域资源回收、路径穿越拦截与权限守卫为主，不宣称 OS 级全隔离沙箱】。
+  - **原生 Rust GPU 桌面端（`AgentSoulNative.exe v2.1.0`）**：内置 31 层自研 `SoulRig v3`（`.soulrig`）3D 球面绑定模型与全 10 套编舞动作【实测口径注记：已移除原“工业级”夸大定语】、数据驱动交互热区清单；新增 **星穹月光液态玻璃 (`MoonlightGlass`)** 与 **月白青釉浅色宣纸琉璃 (`CeladonLight`，WCAG 15.1:1)** 共 4 套主题（`Ctrl+Shift+T`）；新增 **独立无边框透明置顶悬浮桌宠视口**（`Ctrl+Shift+C`，与主窗并存、自动淡隐 HUD 与点击穿透）；Chat 右栏新增 **60FPS SoulRig 伴侣画中画 + 声纹光环 + 情绪口型联动**；补齐流体弹簧胶囊导航、全局快捷键与 **Win32 原生系统托盘中文右键菜单**。
+  - **实测与门禁基线**：Node 核心/插件/安全回归 **94/94**、安全隔离 **143/143**、模块自检 **263/263**、Rust 桌面端 `cargo test` **195/195（0 warnings）**、`--self-check` **11/11**、`.githooks/privacy-guard.mjs --check-repo`（1,061 追踪文件）**0 violations**。
+
+---
+
+### 2.0.0 v4 Final（2026-12-03）
+
+- **AgentSoul v4 架构大版本（`v2.0.0`，详见 [`docs/releases/release-notes-2.0.0.md`](docs/releases/release-notes-2.0.0.md)）—— 图记忆关系链网进化、四域无损分层存储、包尾前缀缓存与 Harness 对话台对齐、双世界原生 GPU 客户端与灵魂方舟**：
+  - **Stage 1 · 图记忆 v2 跨平台推理关系链网（`src/db/echo-graph-builder.mjs`、`echo-graph.mjs`、`echo-graph-hmm.mjs`、`hmm-active-dispatcher.mjs`）**：
+    - 在现有 `echo-graph.db` 无损兼容前提下织入三类高信噪比异构关系边：`mo_anchor`（《墨》恒星锚点，沿 `ref` 门牌与双词交集锚定历史会话）、`semantic_bridge`（基于活跃向量模型的跨会话余弦相似语义桥）与 `co_entity`（强工程实体共现桥，自动屏蔽高频停用枢纽防星爆）；
+    - HMM 扩散升级为异构边权传导 + 2 跳跨平台联想（支持 `x:<sid>|<nodeId>` 跨源目标编码与跨平台推理轨迹标注），并引入**隐式采纳正反馈（强化 `gn.calls` 与边权）+ 连续忽略软阻尼（永不删原文）**及**候选《墨》自动提炼审核队列**（`promise` 承诺类型死守人签红线拒写）；
+    - 新增 `/api/echo/graph/topology`（3D 星图拓扑采样）、`/api/echo/graph/enrich`（增量幂等织网）、`/api/echo/hmm/candidates` & `/decide`。
+  - **Stage 2 · 四域无损分层存储架构与可回滚迁移引擎（`src/db/vectors-store.mjs`、`archive-shard.mjs`、`tiered-storage.mjs`、`tools/migrate-tiered-storage.mjs`）**：
+    - 一次规划热库 `meta.sqlite`（含 External-Content FTS5 消冗余）+ 独立向量库 `vectors.sqlite`（支持 int8 4× 量化粗排 + float32 精排两阶段无损检索与废弃 `model_key` 审计回收）+ 唯一真相源图库 `echo-graph.db`（退役旧双轨冗余表）+ 按季度只读归档分片 `archive/echo-YYYYQ#.sqlite`（透明 `ATTACH` 与 `resolveColdPtr` 检索）+ `ANALYZE` 统计维护；
+    - 配套 `tools/migrate-tiered-storage.mjs`（`--dry-run` / `--shadow` / `--apply` / `--rollback`），执行冷备份 + 5 项全量无损对账门禁，任一异常自动 fail-closed 零侵入原库；新增 `/api/storage/health` 与 `/api/storage/maintain`。
+  - **Prompt Prefix Cache 优化与 Harness 对话对齐（`src/agent/context-manager.mjs`、`loop.mjs`、`src/llm/client.mjs`、`providers.mjs`、`session-runtime.mjs`）**：【实测口径注记：原“95–99% 缓存”表述已收口；包尾设计基准测试中相邻请求公共前缀实测约 **92%**，实际命中率取决于模型商与会话内容】
+    - 修复旧版 6 大缓存杀手：冻结静态系统前缀 `Slot ①+②+③`（清除系统提示词内动态时钟/分钟数）、工具定义 `tools[]` 规范排序、以 Sticky Append-Only Epoch 替代每步滑动折叠（保留前缀逐字节不变）、Anthropic 原生 3 处 `cache_control: ephemeral` 断点、OpenAI/DeepSeek `stream_options: { include_usage: true }` 与 400 自动降级重试、精确拆分 `cacheRead / cacheWrite / cacheMiss / cacheHitRatio` 遥测；
+    - 新增 `GET /api/models`、`GET /api/harness/engine`、`POST /api/harness/model` 与全三协议（OpenAI / DeepSeek / Anthropic / Gemini）**5 档思考强度（`off / low / medium / high / max`）**及单回合/会话级动态模型切换，实时推送 `cache_telemetry` SSE 帧。
+  - **Stage 3 · 跨平台无打扰伴随闭环与灵魂方舟（`src/organs/soul-ark.mjs`、`src/adapters/mcp-tools.mjs`、`src/aurabot/qq-connect.mjs`）**：
+    - 42 个核心 MCP 工具零增殖，仅在 HMM `loaded/updated` 时无打扰附着极简 `_hmmChain` 增量回执，`held` 状态严格 0 字节；升级 SnowLuma `5099` WebUI + Hook 超时诊断探针；
+    - 新增 **Soul Ark 灵魂方舟**（`POST /api/ark/export`、`GET /api/ark/verify`、`POST /api/ark/import`），递归剥离敏感凭据 + 落盘前正则零泄露强制拦截 + 全文件 SHA-256 完整性清单与预演恢复；保留 `< 4KB` 应急健康页 `/health-ui`。
+  - **Stage 4 · 双世界原生 Rust GPU 客户端（`AgentSoulNative.exe v2.0.0`）**：
+    - **双世界完整沉浸主题（UI 暗玻璃色板 + 氛围极光 + 舞台背景 + 5 态透明立绘 + 差异化物理与星系观测殿）**：支持顶栏与设置画廊一键热切换双套主题并持久化跨重启记忆；
+    - **动态伴侣表现**：自然随机眨眼状态机（含偶发双眨）、流式回复实时语音能量口型驱动、光标眼神轻随，以及 HMM 主动记忆线索递送气泡（点击直达 ECHO 原文）；
+    - **万行面板模块化 + 核心功能补齐**：将 10,637 行单体 `panels.rs` 拆分为 8 个清晰模块（全员 `< 2,800` 行）；新增 **60FPS 交互式 3D 记忆星图画布**、**对话引擎对齐**（模型下拉 + 5 档思考强度 + 前缀缓存环形仪表盘 + 6 槽位能量条 + 多代理子任务树）、**候选《墨》审核队列**、**四域存储维护卡**、**Soul Ark 迁徙中心**、**Win32 系统托盘 + 全局 `Alt+Space` 极速唤起浮层 + 迷你桌面伴随态**；
+    - 正式采纳并合入社区贡献者 `@moanlixin` 的 PR #37。
+
+---
+
+### 1.6.0 v4（2026-12-03）
+
+- **原生 Rust GPU 桌面端成为默认主程序（核心功能对齐与视觉精雕）与四大后端核心引擎升级（详见 [`docs/releases/release-notes-1.6.0.md`](docs/releases/release-notes-1.6.0.md)）**：【实测口径注记：原“100% 全功能对齐”收口为按核心工作台实测对齐，具体边界见 README.md】
+  - **原生 Rust GPU 桌面端晋升默认主程序（`AgentSoulNative.exe`）**：
+    - **核心工作台主程序对齐**：统一 7 栏主导航（星系·灵境 / 对话 / 体征 / ECHO / 事件 / 插件·双核 / 设置），原生实装真 SSE 逐帧流式 `/api/turn` 对话台（75+ 工具、120/300/∞ 步数切换、实时 Steer 插话 / Abort 中止 / 一键续跑、换气一键整理、`ask_user` 内联卡片）、体征 3 子页（含换气双栖与自主治理）、ECHO 全 6 子页（4 路真检索 / SQLite《墨》/ HMM 活跃会话 5 态窗口 / 索引自动同步 / 15 项诊断哨兵 / 日记阅读器）、事件中心（Aurabot QQ 一键打通 / Waker / Ask / 入出站）、插件·双核·联邦（含原生 MCP Client Hub 增删改查与跨平台指定工作区/会话自愈投递）、设置页（13+ LLM DPAPI 加密 / 5 大宿主一键复制与专属工作区 / 6 位手机配对码 / 首启 3 步向导），底部保留 `Web 面板` 浏览器回退入口。
+    - **原生应用主程序基建**：`build.rs` 通过 MinGW `windres` 将官方 256×256 图标嵌入 PE `.exe` 资源 + 窗口图标；新增 Windows 单实例互斥锁（`Local\AgentSoulNative.SingleInstance`）自动拉起已有窗口防双开；零硬编码动态探测 OneBot 配置；`Setup.cs` / `Installer.cs` / `tools/make-dist.mjs` 将 `AgentSoulNative.exe` 升格为默认安装主程序与桌面/开始菜单快捷方式目标（保留传统 `AgentSoul.exe` 作为回退）。
+    - **视觉美学精雕（Obsidian Aurora v3）**：双色竖向微渐变水晶暗玻璃、140–180ms 阻尼悬停与激活极光条、全站极光氛围底光与 160ms 切页淡入、赤道天文仪刻度环与立体球面高光星系、立绘体积光束与浮升星萤、左侧 3px 8 类语义光条、雷达同心环双核拓扑与联邦星图画布、6 枚发光数字配对瓦片与纯矢量 4 步进度轨道；0 豆腐块、0 路径泄露、0 编译警告。
+  - **Aurabot QQ 一键打通连接 + 内置 Harness 承接 + `migration v12` 兼容修复**：
+    - 新增 `src/aurabot/qq-connect.mjs`（`GET /api/aurabot/qq-probe` 四态探测 `ready / not_logged_in / auth_failed / gateway_offline` + `POST /api/aurabot/qq-connect` 一键探测、补全白名单/环境令牌、原子落盘并热重连 OneBot WS + HTTP），消除配置不齐导致的 `ECONNREFUSED` / `giveup` 报错循环；
+    - Aurabot 原生回合承接内置 Harness（共享热重载 75+ 工具面与步数预算）；`src/db/schema.mjs` 兼容历史合法 `v12` 校验和且保持对篡改的严格拒绝。
+  - **内置 Harness 上下文管理 + 双栖换气自愈（六槽位架构）**：
+    - 新增 `src/agent/context-manager.mjs` 与 `src/organs/huanqi-native-compact.mjs`（`POST /api/harness/compact`）：采用升序变化频率六槽位（`persona → manual → index → history → material → input`）保障 KV 前缀缓存逐字节稳定；历史超 2400 字符大段 `TOOL_RESULT` 自动折卷为 `v4log:<sid>#seq=<n>` 可回溯门牌（磁盘原文与最近 6 帧热尾完整留存）；水位达 72% 自动触发整段检查点压缩；换气引擎实现**双栖自愈**（自动识别 `native` 内置会话走本地压缩续接，DSH 宿主会话保持既有链路）。
+  - **跨平台指定工作区 / 会话 ID 真实投递与缺失自愈链路（Antigravity + DSH + Native）**：
+    - 新增 `src/federation/session-router.mjs`、升级 `plugins/agy-agent-soul-bridge/index.mjs` 与 `src/federation/{mesh,http,mcp-tools}.mjs`（`GET/POST /api/federation/workspaces`、`POST /api/federation/deliver`、`soul_federation_send` 扩展）；支持为每个宿主配置专属通信工作区，按 `host + workspace + sessionId` 投递；目标会话不存在或已归档时自动在目标工作区拉起新会话承接并持久化更新路由（宿主离线时入队，只读模式硬拒 `SOUL_READONLY`）。
+  - **HMM 每活跃会话独立观察/投递窗口与动态推理链**：
+    - 升级 `src/db/echo-graph-hmm.mjs` 与新建 `src/organs/hmm-active-dispatcher.mjs`：为每个活跃会话（Native / DSH / Antigravity）绑定独立 `SessionObservationWindow` 五态机（`observing → loaded → held → updated → unloaded`）；话题持续期间进入 `held` 态保持 **0 重复注入且上下文前缀逐字节稳定**，仅在出现阶段性成果或链网显著演进时推进至 `updated` 刷新推理链，更换话题自动衰减回收（`unloaded`），并投递至当前活跃会话。
+
+---
+
+### 1.5.1 v4（2026-12-03）
+
+- **原生 Rust GPU 桌面端 UI 重构、内置 Harness 解除 12 步硬限与 1.5.0 外部核验全项清零（详见 [`docs/releases/release-notes-1.5.1.md`](docs/releases/release-notes-1.5.1.md)）**：
+  - **原生 Rust GPU 桌面端美学重制（`AgentSoulNative.exe`）**：
+    - 新建 `ui_kit.rs` 全套 19 种 `egui::Painter` 抗锯齿矢量图标与「墨曜极光 Obsidian Aurora v2」暗玻璃组件库，消除 Windows `msyh.ttc` 下的 `□` 豆腐块符号与白底默认控件（单测源码级静态门禁 + 控件亮度门禁）。
+    - **3D 透视星系舞台（`galaxy.rs`）**：重构为 26 层连续指数衰减体积辉光星核 + 双层反向星盘刻线 + 60° 黄金相位分布的 3D 倾斜透视 Z-Depth 分层星轨 + 10 节彗尾光点 + 4 轮防重叠玻璃标签 + 140 颗三层视差星尘；新增底部共享 Soul 六层（`0 核球总览 · Ⅰ–Ⅵ`）胶囊 Dock、平滑镜头推拉与右侧毛玻璃层详情滑出抽屉。
+    - **二级物理编舞舞台（`live2d.rs`）**：升级 7 节点二级耦合阻尼弹簧物理 + 36×3 共享顶点单 draw-call GPU Mesh 柔变形 + 300ms 光学交叉淡入淡出 + 20 层体积极光背光与 3D 月辉法阵 + 5 套多阶段连贯编舞，与 Soul 六层光谱联动。
+    - **五大工作台接通 v1.5.0 全部接口（`panels.rs` / `models.rs` / `api.rs`）**：体征环形仪表与实时延迟折线、ECHO 四路检索与原文抽屉、SQLite《墨》主动记忆分类流/受控写入/双向溯源、HMM 图脉冲 Top-1 主推卡与可视化推理链时间轴、GPU 矢量双核拓扑星轨画布与跨平台联邦星际节点连线画布。
+  - **内置 Harness 升级**：
+    - 移除 `src/agent/loop.mjs` 的 `MAX_STEPS = 12` 硬上限，默认升级为 **120 步**（支持 `config.harness.maxSteps` / 请求级覆盖 / `0` 无限续航 + 500 步防失控兜底）；新增智能重复死循环守卫（先温和提醒换策略、持续无进展再熔断）、近限 3 步提示、结构化 `step_limit` 一键续跑回执、只读工具批并发执行、以及完整 `AbortSignal` 优雅中止与实时 `Steer` 纠偏注入。
+    - 新增 `src/harness/soul-tools-bridge.mjs`：将 AgentSoul v4 全部 42 个 `soul_*` / `qq_*` 工具、4 个原生多会话编排工具（`harness_spawn_subtask` / `list_subtasks` / `steer` / `abort`）以及热重载插件动态工具桥接进原生 Harness（工具面升级至 75+），复用 `write-manifest.mjs` 与只读/人签安全闸门。
+    - `POST /api/turn` 路由至 `harnessRuntime.runTurn()`；对话页 `/chat` 新增 `120 步 / 300 步 / ∞ 无限` 切换胶囊、流式实时步数胶囊、运行中 `⚡ 插话` 与 `⏹ 停止`、以及 `▶ 继续执行 (+80 步)` / `(∞)` 一键续跑。
+  - **1.5.0 外部核验全项清零与跨平台工程加固**：
+    - 全仓 10 处 `clampInt` 修复（根治 `limit=null` 静默被夹成 `1` 的 P0 Bug，并补强不传 `limit`/`context` 的单测）；
+    - 新增 `.gitattributes` 锁定 `tools/fixtures/** -text` 保障 CRLF 字节保真；修复 Linux 容器下 `direct-main-preflight-selftest` 与 `echo-index-source-snapshot-import-selftest` 跨平台路径断言；
+    - 补齐 `package.json` 测试/构建脚本（`npm test` / `build:kernel` / `build:desktop`，开发测试前需先编译 `native/agent-soul-kernel`）与 `config.release.json` 的 `echoLive`/`ledger` 默认模板段；首装种子失败改为脱敏警告日志不再静默吞错。
+
+---
+
+### 1.5.0 v4（2026-12-03）
+
+- **原生 Rust GPU 桌面端、SQLite 主动记忆《墨》、HMM 图脉冲单条主动推送与工程加固（详见 [`docs/releases/release-notes-1.5.0.md`](docs/releases/release-notes-1.5.0.md)）**：
+  - **纯原生 Rust GPU 桌面客户端（`native/agent-soul-desktop` → `bin/AgentSoulNative.exe`）**：基于 `eframe/egui`（OpenGL GPU 渲染）+ `tokio/hyper` 打造，**零 WebView2、零浏览器套壳、零外部 MinGW DLL 依赖**（~9.8 MB），自带 Windows 系统中文字体加载（`msyh.ttc`）、Windows JobObject 进程树生命周期管理（支持取消「关窗停 Core」时主动清除 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）、6 大实连 API 工作台与 `--self-check` 无头自检，`findUserPathsInBinary` 零路径泄露。
+  - **《墨》主动记忆全面启用 SQLite（`mo_ledger`）并退役 JSONL**：落地 `src/db/ledger-migration.mjs`、`tools/migrate-ledger-to-sqlite.mjs` 与 SQLite-Only `src/organs/ledger-service.mjs`（0 字节写 JSONL），支持跨进程 `meta-lock` 幂等迁移与只读退役凭据（`.retired.json`）；开放受控主动记忆写通道（`soul_ledger_append` / `POST /api/ledger/append`，放行 `fact/gain/loss/shelved/persona/container`，`promise` 死守人签双闸与 SQLite `MO_PROMISE_DELEGATED`）；新增 `ref` 门牌强校验与 **墨 ⇄ ECHO 双向追溯**（`soul_ledger_trace` / `GET /api/ledger/trace/:rowId`）及首装防空种子。
+  - **ECHO 图记忆 HMM 会话级临时权重 & Top-1 专注主动推送**：新增 `src/db/echo-graph-hmm.mjs`、`src/web/echo-query-http.mjs` 与 `soul_echo_pulse` MCP 工具；临时权重随会话推进沿图边（`adjacent`/`same_block`/`block_chain`）逐步抬升，突破阈值时**每次严格只推送 1 条最强相关记忆（Top-1）**并附带完整可追溯推理链路（`Seed → Edge → Activated Node → Ptr`）；换话题自动衰减回收旧权重，仅真正采纳打开时记入 `gn.calls + 1`；同步接入 `AgentLoop` 回合前自动联想。
+  - **Rust 内核 `v0.4.0` 与大库事件循环零冻结根治**：消除 `store.rs` 中 `(size / 420.0)` 估算改用 `memchr` 流式精确计行与缓存；新增 `POST /kernel/fs/sweep-stats` 并发目录扫描与 15s/30s TTL 缓存；将 `/api/echo/authority-view` 与 `/api/search` 在超大库上的耗时查询卸载至独立 `worker_threads` 并设保护熔断，取消开机无条件 139s 句窗矩阵同步阻塞，常驻内存由 ~1.1 GB 压降至 ~80 MB、并发 `/api/health` 保持毫秒级响应。
+  - **前端设计升级：二级弹簧连贯动作、Soul 六层一镜到底联动与 ECHO 中枢**：`src/web/shared/live2d-stage.js` 引入 7 节点二级耦合阻尼弹簧链、5 套多段剧情动作状态机与 300ms 光学过渡；`src/web/galaxy.html` 实现 Soul 六层状态与星系 ↔ 人物舞台联动（零全屏 `filter: blur()`）及右上角 HMM Top-1 主动记忆浮层胶囊；`src/web/echo.html` 拆分 4 路检索引擎（`echo-fts` / `echo-graph` / `frames` / `sessions`）并新增《墨》SQLite 主动记忆台与 HMM 图脉冲演练观测台。
+  - **1.4.0 核验报告 P0–P3 与工程门禁全量收口**：修复 `/plugins` `formatTime` 缺失导出崩溃并新增静态模块导入与 `node --check` 硬门禁（`test/ui-module-imports.test.mjs`）；统一全站「已连接」与「已安装 · 未连控制通道」3 态宿主语义；修复手机通道 `http://http://` 重复前缀与 `HEAD` 0 字节体；实现 `Installer.cs` / `Setup.cs` 双阶段暂存真原子回滚与 `/Rollback`；补齐 PowerShell Authenticode 签名回退管线；修复 `echo.mjs` raw-scan `content_class` 过滤、`migrate.mjs` `targetVersion`、v11 canonical 白名单与 `AGENT_SOUL_READONLY=1` Aurabot 只读守卫；清零所有 Rust 集成测试无条件 `t.skip`。
+
+---
+
+### 1.4.0 v4（2026-12-02）
+
+- **双核微内核架构与跨平台联邦协作上线（详见 [`docs/releases/release-notes-1.4.0.md`](docs/releases/release-notes-1.4.0.md)）**：
+  - **零依赖 ESM 热加载插件微内核（"Everything is a Plugin"）**：新增 `src/kernel/plugin-host.mjs`、`src/kernel/plugins-http.mjs` 与 `src/plugins/index.mjs`，支持零重启 ESM 热重载（HMR）、作用域 `PluginContext` 资源 LIFO 自动回收、故障隔离自动回退、`<dataDir>/plugins/` 用户热插拔目录与一键脚手架生成，以及 20 代灵魂时光机快照回滚。
+  - **原生 Harness &「DSH 反转外置插件」**：新增零依赖原生 MCP Client Hub（`src/harness/mcp-client-hub.mjs`，同时支持 `stdio` 与 `streamable-http` + SSE + 命名空间隔离）、5 个内置编程工具（`src/harness/coder-tools.mjs`：`patch_file` / `grep_files` / `glob_files` / `read_file_range` / `workspace_status` + `realpathSync` 逃逸防护与敏感文件硬拦截【实测口径注记：已去除原“工业级”夸大定语】）、多会话并发 `steer` / `abort` / `spawnSubtask` 编排器（`src/harness/session-runtime.mjs`）；并将 DSH 封装为可热卸载外部插件 `dsh-external-harness`（`src/plugins/dsh-harness-plugin.mjs`），DSH 离线自动切 `standby`，AgentSoul 原生 Harness 可脱离外部宿主独立运行【实测口径注记：原“100% 独立自治”已按实际配置边界收口】。
+  - **双核互备与 3 级安全自愈（Soul ⇄ DSH）**：新增 Soul 侧看护插件 `src/plugins/peer-watchdog-plugin.mjs` 与 DSH 侧零依赖对称看护 `plugins/dsh-agent-soul-bridge/soul-watchdog.mjs`，支持崩溃日志脱敏快照 → 白名单指数退避拉回（10 分钟 3 次熔断）→ 严守 `HOST_MUTATION_POLICY = 'read-only-proposal'` 只读人工审批修复提案 + 0 源码改动原子版本指针回滚（`app/current.txt`）。
+  - **跨平台联邦通信协作总线（Federation Mesh）**：新增 `src/federation/{mesh,http,mcp-tools}.mjs`，汇聚 DSH / Antigravity / Claude Code / Codex / ZCode / 手机端 / Aurabot / 多实例 Soul；支持在线 WS 直推 + 持久化信箱双通道投递、防环路（`maxHops=3`）、强制宪章脱敏闸及 4 个一等公民 MCP 工具（`soul_federation_peers` / `soul_federation_send` / `soul_federation_inbox` / `soul_federation_reply`）。
+  - **Rust 原生双核引擎 `v0.3.0` + DSH 极速反代网关**：新增 `peer_probe.rs`（Tokio 非阻塞回环探针 + SSRF 拦截 + 熔断）与 `turbo_proxy.rs`（零 Electron ~10MB RSS 反向代理：冷启动守护页 + 64MB 静态资源 LRU 热缓存 + HTTP/1.1 流式反代 + WebSocket 全双工透传），`bin/agent-soul-kernel.exe` 带 `--remap-path-prefix` 编译实现 0 路径泄露。
+  - **全新 `/plugins` 工作台 + 跨平台消息舞台联动**：顶栏新增「插件·双核」工作台（`src/web/plugins.html`），四标签整合插件工坊 HMR、原生 Harness & MCP Hub、双核自愈 & Rust 代理、可点击 SVG 联邦协作星图。
+
+---
+
+### 1.3.0 v4（2026-12-02）
+
+- **v4 正式可用基座全面重整（详见 [`docs/releases/release-notes-1.3.0.md`](docs/releases/release-notes-1.3.0.md)）**：
+  - **Rust 原生内核深度重整（`native/agent-soul-kernel` v0.2.0）**：全量切换 `parking_lot` 消除锁中毒 panic；解除 `overview` 读锁同步磁盘 IO 阻塞；`Arc` 零双倍拷贝 + `pending_pushes` 增量合并防丢帧；实现与 JS 一致的中文 2-gram + 英文分词打分与 `SessionMeta` 对齐；`diagnose.rs` 强类型流式解析 + RAII 释放 + 64 条 LRU；Node 端 `SessionStore` 增加 64MB 字节预算淘汰与尾读、`/api/organs` 2 秒单飞行缓存 + 并行 Rust 调度，解决高内存与超时卡顿。
+  - **1.2.6 评审 P0/P1 全修复 & 社区评审 9 处补丁落地**：修复 `_docsize` 孤儿掩盖缺行、Anthropic 流式缺 `content_block_start` 吞字、`authStyle` 默认 `x-api-key`、`node:sqlite` 单入口架构（T2 PASS）、`echo-graph.mjs` 表名与健康探测、`portable.mjs` `fileURLToPath`、7 处 `Math.max(...arr)` 栈溢出、`search-http.mjs` 缺 `import fs`；落地评审 9 处补丁与 `engage.mjs` 泄漏修复。
+  - **精选合入社区 PR #37 安全与工程加固（`Co-authored-by: @moanlixin`）**：隐私闸 UTF-16/`git -z`/QQ 精准检测加固；手机 6 位配对认证 + `host-guard` 防 DNS 重绑定；Sync 积压公平推进与写后提交游标；跨进程 `meta-lock` 协调 `index-autosync` 与 `echoLive` 写入；内置 Aurabot Native 稳健挂载与半挂载清理；本地模型（Ollama / LM Studio / vLLM）免 key；载荷白名单、POSIX `/` ZIP、`SHA256SUMS.txt` 与签名兼容。
+  - **换气 S5 纯刹车边界 & 跨宿主安全红线**：固化换气仅做停滞/死循环刹车（原创纯函数 `StallGuard`），绝不静默改写记忆/人格或混入长会话压缩；强制 `HOST_MUTATION_POLICY = 'read-only-proposal'` 禁止无人值守自动修改或重启外部宿主。
+  - **五平台宿主兼容层（DSH / Antigravity / Claude Code / Codex / ZCode）**：新增 `GET /api/harnesses` 本机探测、6 维能力矩阵（`ControlHub` 对 `unsupported` 能力不计入故障率）与一键复制 MCP 配置；Antigravity 严格以 `transcript_full.jsonl` 为真源。
+  - **零构建「月曜星夜 × 墨曜玻璃」UI 重构 & 一镜到底双舞台**：移除 24 个全屏 `filter: blur()` 与 20 秒冷启盲锁；统一 AppShell + 6 大工作台（`/` `/chat` `/vital` `/echo` `/events` `/settings`）+ 3 步首启向导（`/setup`）+ 手机配对（`/pairing`）；首页默认保持星系，一键切换 2.5D 角色舞台。
+  - **新老用户安装与桌面壳稳定性**：`Setup.cs` 升级为图形安装向导（自动探测老安装、升级前精准停旧进程、保留 `config.json`/DPAPI/`data/`/`SELF.md`、原子切换与回滚）；`Shell.cs` 增加内置启动骨架页与 Windows JobObject 进程树联杀守护。
+
+---
+
+### 1.2.6 v4（2026-12-02）
+
+- 详见 [`docs/releases/release-notes-1.2.6.md`](docs/releases/release-notes-1.2.6.md)：
+- **Rust 高性能内核（`native/agent-soul-kernel` → `bin/agent-soul-kernel.exe`）**：将 `/api/overview`、`/api/organs`（含流式 JSONL 诊断与书房扫描）、`/api/diagnose`、`/api/sessions`、`/api/search` 等高频重 IO/大文件扫描路径迁入 Tokio + Axum Rust 内核并通过本地 Keep-Alive HTTP pool（`src/native/kernel-client.mjs`）复用，消除 V8 事件循环阻塞与 1.8 GB RSS 膨胀；二进制不可用时自动回退 JS。
+- **嵌入式 LLM 多厂商 / 多协议支持**：`src/llm/providers.mjs` 与 `src/llm/client.mjs` 原生支持 `openai`、`anthropic`、`gemini` 三大协议与多预设切换，新增 `/api/llm/providers` 与 `/api/llm/models` 枚举接口及多模态图像块适配。
+- **Aurabot 原生接管**：新增 `src/aurabot/adapter/native-runtime.mjs`，将 `workspaceRegistry`、`sessionController`、`attachments` 与 `AgentLoop` 回合流收归 v4 原生托管（支持多平台会话与 `agy-*` Antigravity 同步增量并入 ECHO 图记忆）。
+- **隐私模板标准化与提交/打包双闸加固**：模板化 `seed/SELF.src.md`，外置本机开发路径至 `%USERPROFILE%\.config\agent-soul\dev-paths.json`，强化 `tools/payload-policy.mjs` 剔除 `_tmp-*`/日志/备份，并升级 `.githooks/privacy-guard.mjs` 实现提交前自动脱敏与发版载荷阻塞校验。
+
+---
+
+### 1.2.4 v4（2026-12-02）
+
+本版主题：**ECHO 打通** —— 把「跑不完 / 每次检索 13 秒」变成「全量灌完 + 35–332 毫秒」。路径不是优化 SQL，而是在倒排索引之上**加了一层图记忆**。
+
+**六个真 bug（全部有实测对照）**
+
+- **`Math.max(...array)` 栈溢出** —— `echo-source-build.mjs` 四处（L197 / L428 / L1201 / L1892）。`Math.max(...arr)` 把数组展开成函数参数，V8 有参数上限；2072 个会话的 words 合计几十万条 → `Maximum call stack size exceeded`。改为循环求最大值（语义一致，空数组同为 `-Infinity`）。
+- **回执 21.5 MB 同步读，卡死主线程 158 秒** —— `echo-live-sync.mjs:407` 将整份 receipt 写进回执，父进程每轮同步读 + parse。改成只留标量：**21.5 MB → 1.1 KB（19,000×）**，`loop-stall` 从 158,477 ms → 1,025 ms。
+- **`echoIndexInfo` 每次检索都跑全表 FTS 计数** —— `COUNT echo_words_fts` 实测 28,660 ms（同数字 `COUNT echo_words` 仅 55 ms）。改用 FTS5 影子表 `<fts>_docsize`：**18,577 ms → 255 ms（73×）**，`aligned` 判据未变（单来源走影子表，多来源退回 `GROUP BY`）。
+- **`ORDER BY` 落在多表 join 之后导致物化全部命中行** —— 实测 `order by bm25` 7,951 ms / 不带排序 51 ms（`offset=20000` 时 33,550 ms）。改成两级扫描：FTS 层排序取键，join 只对取回批次执行，并修正了 join 上下文里 bm25 分值失真问题。
+- **`content_class` 条件让优化器放弃主键** —— 移到 JS 批内判断：**331 ms → 38 ms（8.7×）**，结果一致。
+- **`mcp-proxy.forward()` 失败不清 `latched`** —— 补上失败清锁，防主服务恢复后 MCP 持续报 `SOUL_HUB_DOWN`（探不到仍进 offline 只读，防双写判据未动）。
+
+**图记忆（新）**
+
+- `src/db/echo-graph.mjs` + `tools/build-echo-graph.mjs` + `tools/echo-graph-selftest.mjs`（**19/19**）。
+- 独立小库 `echo-graph.db`（约 121 MB），主库全程只读；边仅建 `adjacent`（275,449 条）与 `block_chain`（654 条）；权重 `{seed .35, time .25, calls .15, session .15, relation .10}`；增量 `syncGraph` 0 新增实测 1 ms；新增 MCP 工具 `soul_echo_graph`（`track` 默认 `false`）。
+- 实测检索耗时：Rietveld `35 ms` / 换气 `74 ms` / AgentSoul `207 ms` / GSAS-II `332 ms`（对比全表扫描冷读 `13,000 ms`）。
+- 死路径审计补丁：图库缺失时允许空图打开返回种子命中并标注 `graphReady=false`；修复 `path.dirname('')` 退化为 `.` 导致图库建进 `cwd` 的隐患。
+- 验证：`echo-mcp-selftest` **118 / 118**；`echo-graph-selftest` **19 / 19**；`mcp-http-selftest` **9 / 9**。
+
+---
+
+### 1.2.2 v4（2026-11-29）
+
+- 详见 [`docs/releases/release-notes-1.2.2.md`](docs/releases/release-notes-1.2.2.md)：
+- **修复 1.2.1 的启动回归**：启动期 schema 迁移增加 try/catch，坏库或锁库时打印跳过原因并走降级分支，不再直接 `exit 1`。
+- **首启种子接通**：打开数据库前调用幂等的 `bootstrapDataRoot()` 创建初始目录骨架与 `SELF.src.md` / `USER.md` / `MEMORY.md` / 账本种子。
+- **数据库路径统一到 `resolveMetaDbPath`**：`src/db/meta-path.mjs` 统一三处解析路径。
+- **打包排除开发残留**：新增 `tools/payload-policy.mjs`，过滤 `*.bak*` 及临时 HTML 文件。
+- **`rescan-selftests-path` 脱离预存日志目录依赖**；删除 `echo-live` 重复变量声明；换气巡视增加只读诊断字段（不改判定阈值）。
+- 验证：11 个改动文件 `node --check` 全通过；`echo-live-selftest` 25 passed；`portable-selftest` 17 passed。
+
+---
+
+### 1.2.1 v4（2026-11-29）
+
+- 详见 [`docs/releases/release-notes-1.2.1.md`](docs/releases/release-notes-1.2.1.md)：
+- `echo_window_state` schema 升至 v14，含 `revision` / `rebuild_revision` / `rebuilding`；`rebuilding` 期间 fail-closed，增量处理可 resume。
+- 窗口快照支持容量持久化与增量追加；并行 score pool 逐位一致并加入 idle 回收。
+- vectorizer 增加跨进程锁，Core `echo-live` 增加单飞控制，避免重叠 writer。
+- 两个 Core 启动脚本显式设置 `AGENT_SOUL_DATA`；Release publisher 改用 `Invoke-RestMethod` 并校验文件、notes 与 tag path。
+
+---
+
+### 1.2.0 v4（2026-11-27）
+
+- **记忆库统一**：检索 / 实时增量 / 帧同步三条链收敛到单一 `metaDbPath()` 公式。
+- **新增 `tools/verify-dead-paths.mjs`**：发版前自检死路径（实测 fail=0、ok=8）。
+- **实时增量 zstd 解码修好**：修复 593 MB 超大帧 `toString('utf8')` 撞 V8 上限，改为逐字节按 `0x0a` 切行，badFrames 0。
+- **两层向量与增量实时链**：长文本 131,888 条；句子窗口 443,973 条，清理 63,870 条孤儿向量；窗口脚本新增 `--incremental`（实测 1.7–4.5 秒/轮）与 24 MB ONNX 指纹缓存。
+- **死路径修正**：`new URL().pathname` 改用 `fileURLToPath()` 兼容含空格路径；窗口脚本改由 config 推导库路径并复用 `DEFAULT_MODEL_DIR`。
+
+---
+
+### 1.0.107 v4 hotfix（2026-11-25）
+
+- 详见 [`docs/releases/release-notes-1.0.107.md`](docs/releases/release-notes-1.0.107.md)：
+- 修复 AgentSoul MCP proxy token 错位：每次 forward 按有效 `config.dataDir` 读取 token，缺失或短值时不回退其它 root，解决 `/mcp` 外层 401。
+- 验证：299/299 通过、Core shell marker selftest 通过；新增 fake HTTP 测试覆盖 token 延迟创建与轮换；`aurabot-config-roundtrip` 与 `huanqi-legacy-quota-label` 回归覆盖。
+
+---
+
+### 1.0.102 v4 tag（2026-11-24）
+
+- 详见 [`docs/releases/release-notes-1.0.102.md`](docs/releases/release-notes-1.0.102.md)（另含 [`docs/releases/release-notes-1.0.103.md`](docs/releases/release-notes-1.0.103.md)）：
+- Hub explicit correlation 完成：fresh flush 传 `newTurn`，`pushToSession` 区分当前与 pending turn，`event_id` 显式贯穿 turn/end 与每条 bubble send；阶段计数仅保留聚合指标，不记录正文与身份 ID。
+- 验证：全量 297/297 通过，Shell marker selftest 与语法检查通过。
+
+---
+
+### 1.0.87（2026-11-24）
+
+- Aurabot 已知 OneBot 写操作全部 22 项经 AgentSoul Core 共享 outbox；module facade 保护态（disabled/dryRun）下 22 项 known write 拒绝、19 项 read 放行、unknown/custom 拒绝；live unknown 保持兼容透传。
+- `dsh-agent-soul-bridge` 0.1.16 修复 `workspaceRegistry.archivedSessionIds` 字符串数组被错误投影的问题。
+- 单聊 `/reset` 改为先 await 归档与 map 落盘，再清除内存映射，返回 `Promise<boolean>`。
+- 验证：AgentSoul 全量 261/261、bridge wire 6/6、bridge selftest 43/43、packaging smoke/shape/client preflight 全部通过（离线 fake 套件）。
+
+---
+
+### 工作区历史切片记录（2026-11-24，已合入 1.0.87）
+
+- **Aurabot OneBot 出站适配层 11 片渐进收敛**：依次将 3 个发送/戳一戳动作 + 19 个 `act()` 写动作（自身资料/表情/头像、好友申请、自有 Qzone 撤回、授权文件上传、群专属头衔与群公告、Qzone 发帖/评论/点赞、群禁言/踢人）全部纳入 Core 共享 outbox 严格名单（总计 22 写动作），无通用 `call(action, params)` 旁路；`events.egress.mode` 非 `onebot-http` 时一律 fail-closed 且不回落旧 client；动作敏感参数不进日志与视图。
+- **模块 OneBot facade 策略收紧（`module-onebot-policy.mjs`）**：按「已登记写（22）/ 已登记读（19）/ 未分类」三类分判；`disabled`/`dryRun` 下写与未分类一律拒绝、已登记读放行；空动作名全模式拒绝 `onebot-action-invalid`。
+- **单聊 `/reset` 归档竞态与顺序修复**：先 await `archiveSession` → 写 sessions map → 成功才解除 live 映射，失败分场景准确反馈且不泄露 session id / 错误原文。
+- **桥接 `archivedSessionIds` 投影修复**：`toWire` 仅对实体方法执行投影，不再将字符串数组投影成 `null`。
+- 离线回归：全量 `test/*.test.mjs` 255/255、`outbox-mode-gate` 71/71、`aurabot-outbox-gateway` 79/79、`module-onebot-policy` 24/24、隔离 loopback `outbox-selftest` 59/59。
+
+---
+
+### 1.0.86（2026-11-23）
+
+- ECHO liveness health 不再同步打开或扫描 MetaStore；`authority-view` 每次打开只读快照并在回执后关闭，失败返回 `503 ECHO_STORE_UNAVAILABLE`。
+- MCP 复用有界只读 MetaStore reader，单连接缓存 exact ECHO alignment proof，通过真实 `SELECT` 固定 SQLite 快照并监听 `data_version` 变化触发重验；pointer open 改为读取来源身份元数据，不再为回取原文扫描巨型 FTS 表。
+- session ID 支持宿主转义的 `~`；JSONL byte parser 优先报告非法 UTF-8；portable packager 在 staging 前拒绝 `data/`、token/config/env 与 symlink。
+
+---
+
+### 1.0.80（2026-11-22）
+
+- 修复 `1.0.78` 将 `/aurabot/api/*` 纳入鉴权后第三方前端 `client.js` 裸 fetch 导致面板无法读取的问题：改用浏览器同源判据（`Sec-Fetch-Site: same-origin` 或同源 `Referer`）放行同源浏览器请求，同时对跨站请求与无 token 的本机脚本继续返回 `401`，不放松安全边界。`needsAuth(pathname, method, req)` 三处调用统一传入 `req`。
+
+---
+
+### 1.0.79（2026-11-22）
+
+- 修复 `mcp-proxy` 读 token 候选路径全部折叠到同一 `app/<ver>/data/` 目录且被 0 字节假文件掩盖导致 `/mcp` 持续 401 的问题：拆实多级候选路径并增加 `token.length >= 16` 非空校验，模拟 `POST /mcp` 验证无 token 401 / 带 token 200。
+
+---
+
+### 1.0.78（2026-11-22）
+
+- 统一所有 HTML 页面出口经 `injectPage()` 注入 `window.__SOUL_TOKEN`（修复 `/aurabot`、`/waker`、`/diary` 等页未注入的问题），并将 `/api/aurabot` 与 `/aurabot/api/*` 纳入鉴权。
+
+---
+
+### 1.0.75（2026-11-22）
+
+- **外层鉴权补全**：在 `core-entry.mjs` 入口前增设 `outerAuthGate`，并补全 `auth.mjs` 的 `GUARDED` 清单（覆盖 `POST /api/config`、`/api/huanqi`、`/mcp`、`/api/waker`），修复 `aurabot.html` 双下划线拼写错与 `waker.html` / `settings.html` 漏传 token。
+- **账本只读态（P14）**：`LedgerBase` 新增 `opts.readonly`（对应 `config.ledger.readonly`），`write()` 入口短路返回 `LEDGER_AUTH_REQUIRED` 且不创建 `degradeFile`，`mcp-tools` 与面板双向透传。
+- **清理滞后测试断言与统一版本注入**：更新 `ledger-dualwrite-selftest`（29/29）与 `yantai-selftest`（82/82）；5 个 Web 页导航改为读取 `window.__SOUL_VERSION`。
+
+---
+
+### 1.0.74（2026-11-21）
+
+- 为 `.githooks/pre-commit` 补上 `100755` 可执行位；去除 `make-dist` 与 `verify-setup` 的硬编码绝对路径。
+- 迁移自检改用不变量断言替代写死版本链（`meta-store-selftest` 66/66）；`guard-http` 改为真实探测有效 token（6/6）。
+- 移除 `echo` / `aurabot` / `host-scan` / `host-sessions` 中的本机硬编码盘符兜底路径（改为未配置直接返回 `unconfigured`）。
+- 启动横幅改为动态读取 `package.json` 版本号；`search-http.mjs` 在 `meta.sqlite` 建出后自动复位 503 错误无需重启；清理 74 个一次性临时脚本并将 `/_*.mjs` 加入 `.gitignore`。
+
+---
+
+### 1.0.73（2026-11-21）
+
+- 修复面板 403、浏览器同源 GET 无 `Origin` 头被拦截、`health.control.hostCount` 字段读错恒 0、`stateVia`/`fallback` 被白名单吞掉、pruner 候选与裁剪判据不一致及吞掉 `dryRun` 等问题。
+- 为 Windows PE 嵌入 `PerMonitorV2` + `longPathAware` DPI 清单；修复安装器 `/D=` 标志解析、卸载按完整路径精准停进程与 `verify-setup.mjs` 硬编码版本问题；补齐桥接 `agent/pre-step` 上报与 `dsh.client` 声明。
+
+---
+
+### 1.0.70（2026-11-20）
+
+- Galaxy 详情面板按选中臂停靠对侧（窄屏用底部面板）；ECHO 补齐 TEMP tail cursor / open-tail 回归断言；Aurabot 启动协议自检切换为受保护的 direct-main / preflight 结构。
+
+---
+
+### 1.0.66
+
+- 早期源码演进记录见仓库 Git 提交历史；对应安装包资产状态以 GitHub Releases 页面为准。

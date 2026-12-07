@@ -25,6 +25,14 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
+import { parseV4LogFallbackPtr, resolveV4LogFallback } from '../db/echo.mjs';
+import {
+  allowed,
+  isPrivilegedViewer,
+  redactForViewer,
+  resolveViewerOrDefault,
+  inferAudienceFromStorageRow,
+} from '../security/audience-policy.mjs';
 import {
   MO_GRAPH_SID,
   echoGraphSearch,
@@ -697,8 +705,80 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const contextRadius = clampInt(url.searchParams.get('context'), 3, 0, 10);
     const wantAck = parseBoolParam(url.searchParams.get('ack'));
 
+    const v4Parsed = parseV4LogFallbackPtr(ptr);
+    if (v4Parsed && v4Parsed.malformed) {
+      sendJson(res, 400, {
+        ok: false,
+        engine: 'echo-open',
+        code: 'ECHO_PTR_MALFORMED',
+        error: '非法 v4log 门牌格式（' + v4Parsed.reason + '）',
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    const fallbackOpts = {
+      sessionsDir: (deps && deps.sessionsDir) || (deps && deps.store && deps.store.root) || null,
+      dataDir: (deps && deps.dataDir) || (deps && deps.config && deps.config.dataDir) || (metaDbPath ? path.dirname(metaDbPath) : null),
+      sessionStore: (deps && deps.store) || null,
+      echoSourceId,
+      contextRadius,
+    };
+
+    const respondV4Fallback = (fb) => {
+      if (!fb) return false;
+      const hasExplicitViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer') && deps.viewer !== undefined);
+      let wordObj = Object.assign({}, fb.word);
+      let ctxObj = fb.context && typeof fb.context === 'object'
+        ? {
+            before: Array.isArray(fb.context.before) ? fb.context.before.map((x) => Object.assign({}, x)) : [],
+            after: Array.isArray(fb.context.after) ? fb.context.after.map((x) => Object.assign({}, x)) : [],
+          }
+        : { before: [], after: [] };
+
+      if (hasExplicitViewer) {
+        const viewer = resolveViewerOrDefault(deps.viewer);
+        const policyRec = typeof deps.recordAudienceResolver === 'function'
+          ? deps.recordAudienceResolver(wordObj, 'word')
+          : inferAudienceFromStorageRow(wordObj);
+        if (!allowed(policyRec, viewer)) {
+          sendJson(res, 403, {
+            ok: false,
+            engine: 'echo-open',
+            code: 'ECHO_ACCESS_DENIED',
+            error: '当前访问者无权打开该 v4log 门牌',
+            ms: Date.now() - t0,
+          }, isHead);
+          return true;
+        }
+        if (!isPrivilegedViewer(viewer)) {
+          if (wordObj.text != null) wordObj.text = redactForViewer(wordObj.text, viewer);
+          ctxObj.before = ctxObj.before.map((b) => Object.assign({}, b, b.snippet != null ? { snippet: redactForViewer(b.snippet, viewer) } : {}));
+          ctxObj.after = ctxObj.after.map((a) => Object.assign({}, a, a.snippet != null ? { snippet: redactForViewer(a.snippet, viewer) } : {}));
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        engine: 'echo-open',
+        kind: 'word',
+        ptr: fb.ptr,
+        namespace: 'v4log',
+        fallback: fb.fallback,
+        source: safeSourceSummary(fb.source),
+        word: wordObj,
+        context: ctxObj,
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    };
+
     const opened = openReadonlyMeta(deps, metaDbPath);
     if (!opened.store) {
+      if (v4Parsed && v4Parsed.ok) {
+        const fb = resolveV4LogFallback(null, ptr, fallbackOpts);
+        if (respondV4Fallback(fb)) return true;
+      }
       sendJson(res, 503, {
         ok: false,
         engine: 'echo-open',
@@ -711,7 +791,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     }
 
     try {
-      const r = opened.store.echoOpen(ptr, { echoSourceId });
+      const lookupPtr = (v4Parsed && v4Parsed.ok && v4Parsed.shorthand) ? v4Parsed.canonicalPtr : ptr;
+      const r = opened.store.echoOpen(lookupPtr, { echoSourceId });
       const payload = {
         ok: true,
         engine: 'echo-open',
@@ -767,6 +848,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       return true;
     } catch (e) {
       const code = (e && typeof e.code === 'string' && e.code) || 'ECHO_OPEN_FAILED';
+      if ((code === 'ECHO_PTR_NOT_FOUND' || code === 'ECHO_INDEX_MISSING') && v4Parsed && v4Parsed.ok) {
+        const fb = resolveV4LogFallback(opened.store.db, ptr, fallbackOpts);
+        if (respondV4Fallback(fb)) return true;
+      }
       const status = (code === 'ECHO_PTR_MALFORMED' || code === 'ECHO_PTR_UNKNOWN_NAMESPACE' || code === 'INVALID_INPUT')
         ? 400
         : (code === 'ECHO_PTR_NOT_FOUND'

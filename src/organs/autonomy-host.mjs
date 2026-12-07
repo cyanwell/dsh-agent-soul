@@ -39,9 +39,20 @@ export {
 };
 
 /**
+ * 归一化会话 ID 的 `session-` 前缀后再比较，解决 DSH 与 V4 一侧带 `session-`、另一侧裸 UUID 导致 autonomy 恒 UNKNOWN。
+ * 仅剥离单个前导 `session-`（不碰 `agy-` 等其它命名空间前缀）。
+ */
+export function normalizeAutonomySessionId(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  const stripped = s.replace(/^session-/i, '');
+  return stripped || s;
+}
+
+/**
  * 从控制通道快照里挑「目标会话最后一次被宿主上报」的时刻。
  *
- * ★ 只认 state.sessionId === targetSession 的宿主上报；**不认任何其它会话**。
+ * ★ 归一化 `session-` 前缀后精确匹配 targetSession；**不认任何其它会话**。
  *   多个宿主都报同一个会话时取最新的那一条（同一个人在两台机器上，取最近说话的那台）。
  * ★ 拿不到就 ok:false —— 调用方必须把 UNKNOWN 当成「不动」，不许当成「人不在」。
  *
@@ -51,6 +62,7 @@ export {
  */
 export function pickHostActivity(hosts, targetSession, nowMs, opts) {
   const wanted = String(targetSession == null ? '' : targetSession).trim();
+  const wantedNorm = normalizeAutonomySessionId(wanted);
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   if (!wanted) return { ok: false, why: '没有 targetSession', targetSession: null };
   const list = Array.isArray(hosts) ? hosts : [];
@@ -69,7 +81,8 @@ export function pickHostActivity(hosts, targetSession, nowMs, opts) {
     const st = h && h.state;
     if (!st) continue;
     const sid = String(st.sessionId == null ? '' : st.sessionId).trim();
-    if (sid !== wanted) {
+    const sidNorm = normalizeAutonomySessionId(sid);
+    if (sidNorm !== wantedNorm) {
       const canFallback = allowSessionless && !sid && list.length === 1;
       if (!canFallback) continue;
     }

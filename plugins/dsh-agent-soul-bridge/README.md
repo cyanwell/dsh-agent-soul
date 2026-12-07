@@ -2,9 +2,7 @@
 
 版本：**0.1.16**（2026-11-24 archivedSessionIds wire 修复）
 
-agent-soul v4 控制通道的 **纯 Host 插件**。它连接 `ws://127.0.0.1:7310/control`，自报 Host 能力、接收 exec、返回 result，并按轮上报上下文水位。运行时只使用 Node.js 内置模块，不新增第三方依赖。
-
-本版本的产品边界已经确定：`client.js` 源码暂时保留供后续 client UI 工作，但不属于本包的发布契约。`package.json` 不导出 `./client`，不声明 `dsh.client`，也不把 `client.js` 放进 `files`。本轮不声称浏览器 UI 可达。
+agent-soul v4 控制通道的 **Host + Client 插件**。它连接 `ws://127.0.0.1:7310/control`，自报 Host 能力、接收 exec、返回 result，并按轮上报上下文水位；同时包含客户端面板入口 `client.js` 与对称守护模块 `soul-watchdog.mjs`。运行时只使用 Node.js 内置模块，不新增第三方依赖。
 
 ## 能力表
 
@@ -18,10 +16,10 @@ agent-soul v4 控制通道的 **纯 Host 插件**。它连接 `ws://127.0.0.1:73
 | `events` | 订阅 / 退订 / 状态 | 真实现 | 事件回流、句柄状态和补帧。 |
 | `service` | 描述 / 调用 | 真实现 | 只暴露白名单纯数据方法。 |
 | `context` | 上下文操作 | 真实现 | 使用公开 Session surface 原语。 |
-| `huanqi` | `break-turn` | 桩 | 需要未提供的 hook，始终回 `ok:false`。 |
-| `pruner` | `targeted-cleanup` | **默认桩** | 适配层保留，但尚未完成真实会话能力验收；默认关闭并显式声明为 stub。 |
+| `huanqi` | `break-turn` | **真实现** | 调用宿主活 agent 的 `agent.cancel({ kind: 'hook', reason }, { keepInbox })` 打断当前活跃回合；回执区分 `statusBefore` / `statusAfter` / `cancelled`，无活 agent 或缺少 `cancel()` 时诚实回错。 |
+| `pruner` | `targeted-cleanup` | **真实现（`prunerLive` 可控，默认 `true`）** | 经 `pruner-adapter.mjs` 调用活 pruner 实例的 `applyDrops`，回执带 `pointer` 与 `diagnosis`；运维可将 `prunerLive` 设为 `false` 立即熔断（显式回 `pruner/disabled`）。 |
 
-生产声明的 caps 与源码 `DEFAULTS.caps` 一致，共 10 项；`stubCaps` 固定包含 `huanqi` 和 `pruner`。`cordis.patch.yml` 不得偷开 `prunerLive`，当前值为 `false`。
+生产声明的 caps 与源码 `DEFAULTS.caps` 及 `cordis.patch.yml` 一致，共 10 项；`stubCaps` 当前为 `[]`（`huanqi` 与 `pruner` 均已接真，不再是桩），`prunerLive` 默认值为 `true`（两端一致）。
 
 pruner 的失败必须是可核对的：请求缺字段、目标不一致、找不到活实例等情况均回带 stage 的 `ok:false`，不伪造 `framesAffected`，不使用默认会话兜底。适配层与评估证据见 [_verify/pruner-eval/](_verify/pruner-eval/) 和 [_verify/pruner-sync/](_verify/pruner-sync/)。依赖外部 `dsh-compaction` / 真实 pruner 实例的测试不属于无外部依赖 selftest。
 
@@ -31,13 +29,17 @@ pruner 的失败必须是可核对的：请求缺字段、目标不一致、找�
 |---|---|
 | `index.js` | Host 插件本体。 |
 | `ws.js` | 零依赖 WebSocket 客户端。 |
+| `client.js` | DSH 客户端侧栏控制面板入口（与 `dsh.client` / `exports["./client"]` 成对发布）。 |
+| `soul-watchdog.mjs` | DSH 侧对称自愈看护与 `app/current.txt` 原子指针回滚模块。 |
+| `bridge-proof.mjs` / `manager-proof-client.mjs` / `process-inspector.mjs` / `lifecycle-inspect.mjs` | 生命周期身份核验与进程防误杀检查模块。 |
 | `pruner-adapter.mjs` | pruner 薄适配，不复制 surface 逻辑。 |
 | `context-surgeon.mjs` | context 操作适配。 |
 | `probe.mjs` | 不启动 DSH 的协议探针，已纳入包清单。 |
+| `shape-gate.mjs` | 帧结构两层读取静态门禁脚本。 |
 | `cordis.patch.yml` | Host bundle patch 与配置。 |
 | `README.md` | 本说明。 |
 
-发布清单不包含 `client.js`、备份文件或验证夹具；`files` 不允许重复项。
+发布清单不包含备份文件或 `_verify/` 验证夹具；`files` 不允许重复项，且必须覆盖 `index.js` 的全部相对模块 import。
 
 ## 验证
 

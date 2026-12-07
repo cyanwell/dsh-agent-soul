@@ -3098,7 +3098,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }
           globalThis.__sessCacheAt = nowMs;
         }
-        return json(res, 200, { sessions: globalThis.__sessCache });
+        const allSessions = Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : [];
+        const rawLimit = url.searchParams.get('limit');
+        const limitNum = rawLimit !== null && rawLimit !== '' ? Number(rawLimit) : NaN;
+        if (Number.isInteger(limitNum) && limitNum > 0) {
+          const rawOffset = Number(url.searchParams.get('offset'));
+          const offsetNum = Number.isInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+          return json(res, 200, { sessions: allSessions.slice(offsetNum, offsetNum + limitNum), total: allSessions.length, offset: offsetNum, limit: limitNum });
+        }
+        return json(res, 200, { sessions: allSessions });
       }
 
       // —— 新建会话 ——

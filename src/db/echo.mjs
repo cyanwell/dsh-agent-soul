@@ -38,6 +38,8 @@
 //   ★ 旧语法 log:<sid>#seq=<n> 一个字节都不改；@stream16 之类扩展一律拒（见 parseEchoPtr）。
 // ============================================================================
 
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   EchoImportRefusal,
   EXIT,
@@ -556,6 +558,357 @@ export function searchEcho(db, options) {
   return { ok: true, surface, [surface]: searchEchoSurface(db, surface, o.terms, opts) };
 }
 
+// ── v4log: 安全回退解析（Open Issue #38）────────────────────────────────────
+// 仅限 v4log: 命名空间（log: 绝不拿本地 v4 SessionStore 冒充；idx: 绝不开帧）。
+// 支持规范门牌 v4log:<sid>#seq=<n> 与简写 v4log:<sid>:<n>，严防路径穿越与前导零 seq。
+const SAFE_V4_SID_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+const CANONICAL_V4_SEQ_RE = /^(0|[1-9][0-9]{0,14})$/;
+const MAX_FALLBACK_FRAMES_BYTES = 32 * 1024 * 1024;
+const FALLBACK_SNIPPET_CHARS = 280;
+
+export function parseV4LogFallbackPtr(ptr) {
+  if (typeof ptr !== 'string') return null;
+  const raw = ptr.trim();
+  if (!raw.startsWith('v4log:')) return null;
+  const rest = raw.slice('v4log:'.length);
+  let sessionId = '';
+  let seqText = '';
+  let shorthand = false;
+
+  const hashIdx = rest.indexOf('#seq=');
+  if (hashIdx > 0) {
+    sessionId = rest.slice(0, hashIdx);
+    seqText = rest.slice(hashIdx + 5);
+  } else {
+    const colonIdx = rest.lastIndexOf(':');
+    if (colonIdx <= 0) return { ok: false, malformed: true, reason: 'missing seq separator' };
+    sessionId = rest.slice(0, colonIdx);
+    seqText = rest.slice(colonIdx + 1);
+    shorthand = true;
+  }
+
+  if (
+    !SAFE_V4_SID_RE.test(sessionId) ||
+    sessionId === '.' ||
+    sessionId === '..' ||
+    sessionId.includes('..') ||
+    sessionId.includes('/') ||
+    sessionId.includes('\\') ||
+    sessionId.includes('\0')
+  ) {
+    return { ok: false, malformed: true, reason: 'unsafe or invalid sessionId' };
+  }
+  if (!CANONICAL_V4_SEQ_RE.test(seqText)) {
+    return { ok: false, malformed: true, reason: 'non-canonical seq' };
+  }
+  const seq = Number(seqText);
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    return { ok: false, malformed: true, reason: 'seq out of range' };
+  }
+  return {
+    ok: true,
+    namespace: 'v4log',
+    sessionId,
+    seq,
+    shorthand,
+    canonicalPtr: 'v4log:' + sessionId + '#seq=' + String(seq),
+  };
+}
+
+function safeResolveV4FramesFile(sessionsDir, sid) {
+  if (!sessionsDir || !sid) return null;
+  if (!SAFE_V4_SID_RE.test(sid) || sid === '.' || sid === '..' || sid.includes('..')) return null;
+  try {
+    const rootAbs = path.resolve(String(sessionsDir));
+    if (!fs.existsSync(rootAbs)) return null;
+    const targetAbs = path.resolve(rootAbs, sid, 'frames.jsonl');
+    const prefix = rootAbs.endsWith(path.sep) ? rootAbs : rootAbs + path.sep;
+    if (!targetAbs.startsWith(prefix)) return null;
+    if (!fs.existsSync(targetAbs)) return null;
+    const realRoot = fs.realpathSync(rootAbs);
+    const realTarget = fs.realpathSync(targetAbs);
+    const realPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+    if (!realTarget.startsWith(realPrefix)) return null;
+    const st = fs.statSync(realTarget);
+    if (!st.isFile() || st.size > MAX_FALLBACK_FRAMES_BYTES) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+function inferSessionsDirFromDb(db) {
+  if (!db || typeof db.prepare !== 'function') return null;
+  try {
+    const rows = db.prepare('PRAGMA database_list').all();
+    const main = rows.find((r) => r && r.name === 'main' && r.file);
+    if (!main || !main.file || main.file === ':memory:') return null;
+    const cand = path.join(path.dirname(path.resolve(main.file)), 'sessions');
+    return fs.existsSync(cand) ? cand : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractFallbackFrameText(frame) {
+  if (!frame || typeof frame !== 'object') return '';
+  if (typeof frame.text === 'string') return frame.text;
+  if (typeof frame.message === 'string') return frame.message;
+  if (frame.type === 'tool_call') {
+    return '[tool_call] ' + String(frame.name || '') + '\n' + JSON.stringify(frame.args || {}, null, 2);
+  }
+  if (frame.type === 'tool_result') {
+    return String(frame.content == null ? '' : frame.content);
+  }
+  if (Array.isArray(frame.content)) {
+    return frame.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n');
+  }
+  if (typeof frame.content === 'string') return frame.content;
+  if (frame.data && typeof frame.data === 'object') {
+    if (typeof frame.data.text === 'string') return frame.data.text;
+    if (Array.isArray(frame.data.content)) {
+      return frame.data.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n');
+    }
+    if (frame.data.message && Array.isArray(frame.data.message.content)) {
+      return frame.data.message.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n');
+    }
+  }
+  return '';
+}
+
+function roleFromFallbackFrame(frame) {
+  if (!frame || typeof frame !== 'object') return null;
+  if (typeof frame.role === 'string' && frame.role) return frame.role;
+  const t = String(frame.type || '').toLowerCase();
+  if (t === 'user' || t === 'user/message') return 'user';
+  if (t === 'assistant' || t === 'assistant/message') return 'assistant';
+  if (t === 'tool_call' || t === 'tool_result') return 'tool';
+  return t || null;
+}
+
+function normalizeFrameTime(val) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    try { return new Date(val).toISOString(); } catch { return null; }
+  }
+  return String(val);
+}
+
+function readSessionFramesFallback(filePath, sessionId, seq, contextRadius) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  const parsedFrames = [];
+  let headerCwd = null;
+  let lineNo = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    lineNo += 1;
+    if (!line.trim()) continue;
+    let obj;
+    try { obj = JSON.parse(line); } catch { continue; }
+    if (!obj || typeof obj !== 'object') continue;
+    if (obj.type === 'session' && typeof obj.cwd === 'string' && !headerCwd) {
+      headerCwd = obj.cwd;
+    }
+    const fSeq = Number(obj.seq);
+    if (!Number.isSafeInteger(fSeq)) continue;
+    parsedFrames.push({ obj, seq: fSeq, lineNo });
+  }
+  const hitIdx = parsedFrames.findIndex((x) => x.seq === seq);
+  if (hitIdx < 0) return null;
+
+  const hit = parsedFrames[hitIdx];
+  const text = extractFallbackFrameText(hit.obj);
+  const radius = Math.max(0, Math.min(10, Number(contextRadius) || 0));
+  const mapNeighbor = (entry) => {
+    const txt = extractFallbackFrameText(entry.obj);
+    return {
+      ptr: 'v4log:' + sessionId + '#seq=' + entry.seq,
+      wordOrd: null,
+      seq: entry.seq,
+      t: normalizeFrameTime(entry.obj.t ?? entry.obj.time),
+      role: roleFromFallbackFrame(entry.obj),
+      kind: entry.obj.type || 'frame',
+      snippet: txt.length > FALLBACK_SNIPPET_CHARS ? txt.slice(0, FALLBACK_SNIPPET_CHARS) + '…' : txt,
+    };
+  };
+  const before = radius > 0 ? parsedFrames.slice(Math.max(0, hitIdx - radius), hitIdx).map(mapNeighbor) : [];
+  const after = radius > 0 ? parsedFrames.slice(hitIdx + 1, hitIdx + 1 + radius).map(mapNeighbor) : [];
+
+  return {
+    srcLine: hit.lineNo,
+    t: normalizeFrameTime(hit.obj.t ?? hit.obj.time),
+    ws: hit.obj.cwd || headerCwd || null,
+    role: roleFromFallbackFrame(hit.obj),
+    kind: hit.obj.type || 'frame',
+    text,
+    audience: hit.obj.audience,
+    scene: hit.obj.scene,
+    context: { before, after },
+  };
+}
+
+/**
+ * 在 echo_words 未命中 v4log: 门牌时，安全回退读取 frame_index 或本地 SessionStore 帧原文（纯只读）。
+ * 绝不跨命名空间读取 log:；严防路径穿越。
+ */
+export function resolveV4LogFallback(db, ptr, options = {}) {
+  const parsed = parseV4LogFallbackPtr(ptr);
+  if (!parsed || !parsed.ok) return null;
+
+  const o = options || {};
+  const wantedSource = o.echoSourceId === undefined || o.echoSourceId === null ? '' : String(o.echoSourceId).trim();
+  if (wantedSource && wantedSource !== 'v4-sessions-fallback' && wantedSource !== 'v4-frame-index') {
+    return null;
+  }
+  const radius = Math.max(0, Math.min(10, Number(o.contextRadius) || 0));
+
+  // 候选 sessions 目录列表（按优先级去重）
+  const candDirs = [];
+  const pushDir = (d) => {
+    if (!d || typeof d !== 'string') return;
+    const abs = path.resolve(d);
+    if (!candDirs.includes(abs)) candDirs.push(abs);
+  };
+  if (o.sessionsDir) pushDir(o.sessionsDir);
+  if (o.sessionStore && o.sessionStore.root) pushDir(o.sessionStore.root);
+  if (o.dataDir) pushDir(path.join(String(o.dataDir), 'sessions'));
+  if (db) {
+    const inferred = inferSessionsDirFromDb(db);
+    if (inferred) pushDir(inferred);
+  }
+
+  // 1) 查 meta.sqlite 的 frame_index（仅限 v4log 命名空间行）
+  let fiRow = null;
+  let fiContext = { before: [], after: [] };
+  if (db && typeof db.prepare === 'function') {
+    try {
+      fiRow = db.prepare([
+        'SELECT f.source_id, f.session_id, f.seq, f.raw_path, f.raw_rel_path, f.frame_ordinal,',
+        '       f.authority, f.ptr, f.snippet, f.snippet_truncated, f.content_hash, f.type, f.event_at, f.indexed_at,',
+        '       s.namespace AS source_namespace, s.raw_path AS source_raw_path',
+        'FROM frame_index f LEFT JOIN sources s ON s.source_id = f.source_id',
+        "WHERE (f.ptr = ? OR (f.session_id = ? AND f.seq = ?)) AND (f.ptr LIKE 'v4log:%' OR s.namespace = 'v4log')",
+        'LIMIT 1',
+      ].join(' ')).get(parsed.canonicalPtr, parsed.sessionId, parsed.seq);
+
+      if (fiRow) {
+        if (fiRow.source_raw_path) pushDir(fiRow.source_raw_path);
+        if (radius > 0) {
+          const mapFi = (r) => {
+            const txt = String(r.snippet || '');
+            return {
+              ptr: 'v4log:' + parsed.sessionId + '#seq=' + Number(r.seq),
+              wordOrd: null,
+              seq: Number(r.seq),
+              t: r.event_at || r.indexed_at || null,
+              role: roleFromFallbackFrame({ type: r.type }),
+              kind: r.type || 'frame',
+              snippet: txt.length > FALLBACK_SNIPPET_CHARS ? txt.slice(0, FALLBACK_SNIPPET_CHARS) + '…' : txt,
+            };
+          };
+          const beforeRows = db.prepare(
+            'SELECT seq, snippet, type, event_at, indexed_at FROM frame_index WHERE source_id = ? AND session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?'
+          ).all(fiRow.source_id, parsed.sessionId, parsed.seq, radius).reverse();
+          const afterRows = db.prepare(
+            'SELECT seq, snippet, type, event_at, indexed_at FROM frame_index WHERE source_id = ? AND session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?'
+          ).all(fiRow.source_id, parsed.sessionId, parsed.seq, radius);
+          fiContext = { before: beforeRows.map(mapFi), after: afterRows.map(mapFi) };
+        }
+      }
+    } catch {
+      fiRow = null;
+    }
+  }
+
+  // 2) 安全尝试读取本地 SessionStore 帧原文（可拿到未截断全文与上下文）
+  let diskHit = null;
+  for (const dir of candDirs) {
+    const safeFile = safeResolveV4FramesFile(dir, parsed.sessionId);
+    if (!safeFile) continue;
+    diskHit = readSessionFramesFallback(safeFile, parsed.sessionId, parsed.seq, radius);
+    if (diskHit) break;
+  }
+
+  if (diskHit) {
+    return {
+      status: 'ok',
+      kind: 'word',
+      ptr: parsed.canonicalPtr,
+      namespace: 'v4log',
+      fallback: fiRow ? 'frame_index+session_store' : 'session_store',
+      source: {
+        echoSourceId: fiRow ? 'v4-frame-index' : 'v4-sessions-fallback',
+        sourcePath: null,
+        sourceVersion: 'v4-frame-fallback/1',
+        namespace: 'v4log',
+        generation: null,
+        state: 'fallback',
+      },
+      word: {
+        wordOrd: null,
+        srcLine: diskHit.srcLine,
+        t: diskHit.t || (fiRow && (fiRow.event_at || fiRow.indexed_at)) || null,
+        session: parsed.sessionId,
+        ws: diskHit.ws,
+        seq: parsed.seq,
+        turn: null,
+        log: null,
+        role: diskHit.role,
+        kind: diskHit.kind,
+        len: diskHit.text.length,
+        truncated: false,
+        text: diskHit.text,
+        contentHash: (fiRow && fiRow.content_hash) || null,
+        ...(diskHit.audience !== undefined ? { audience: diskHit.audience } : {}),
+        ...(diskHit.scene !== undefined ? { scene: diskHit.scene } : {}),
+      },
+      context: diskHit.context,
+    };
+  }
+
+  if (fiRow) {
+    const text = String(fiRow.snippet || '');
+    return {
+      status: 'ok',
+      kind: 'word',
+      ptr: parsed.canonicalPtr,
+      namespace: 'v4log',
+      fallback: 'frame_index',
+      source: {
+        echoSourceId: 'v4-frame-index',
+        sourcePath: null,
+        sourceVersion: 'v4-frame-fallback/1',
+        namespace: 'v4log',
+        generation: null,
+        state: 'fallback',
+      },
+      word: {
+        wordOrd: null,
+        srcLine: Number(fiRow.frame_ordinal),
+        t: fiRow.event_at || fiRow.indexed_at || null,
+        session: parsed.sessionId,
+        ws: null,
+        seq: parsed.seq,
+        turn: null,
+        log: null,
+        role: roleFromFallbackFrame({ type: fiRow.type }),
+        kind: fiRow.type || 'frame',
+        len: text.length,
+        truncated: fiRow.snippet_truncated === 1 || fiRow.snippet_truncated === true,
+        text,
+        contentHash: fiRow.content_hash || null,
+      },
+      context: fiContext,
+    };
+  }
+
+  return null;
+}
+
 // ── 指针 ────────────────────────────────────────────────────────────────────
 // 语义**全部**照 resolveEchoPtr：零行 = NOT_FOUND；一行 = 那一行；多行 = AMBIGUOUS
 // （带显式候选路径），绝不按 mtime 挑一个；idx: 只开摘要，srcSeqs 按源顺序（不排序、不去重）。
@@ -603,6 +956,17 @@ export function openEchoPtr(db, ptr, options) {
     if (cloned.word && typeof cloned.word === 'object' && cloned.word.text != null) {
       cloned.word = Object.assign({}, cloned.word, { text: redactForViewer(cloned.word.text, viewer) });
     }
+    if (cloned.context && typeof cloned.context === 'object') {
+      const redactNeighbors = (arr) => Array.isArray(arr)
+        ? arr.map((item) => (item && typeof item === 'object' && item.snippet != null
+          ? Object.assign({}, item, { snippet: redactForViewer(item.snippet, viewer) })
+          : item))
+        : arr;
+      cloned.context = Object.assign({}, cloned.context, {
+        before: redactNeighbors(cloned.context.before),
+        after: redactNeighbors(cloned.context.after),
+      });
+    }
     if (cloned.summary && typeof cloned.summary === 'object') {
       const redactJsonBlob = (raw) => {
         if (raw == null) return raw;
@@ -634,17 +998,39 @@ export function openEchoPtr(db, ptr, options) {
     return cloned;
   }
 
+  const v4Parsed = parseV4LogFallbackPtr(ptr);
+  if (v4Parsed && v4Parsed.malformed) {
+    fail('ECHO_PTR_MALFORMED', 'malformed v4log pointer (' + v4Parsed.reason + '): ' + ptr, { ptr });
+  }
+  const lookupPtr = (v4Parsed && v4Parsed.ok && v4Parsed.shorthand) ? v4Parsed.canonicalPtr : ptr;
+
   let resolved;
   try {
-    resolved = resolveEchoPtr(db, ptr);
+    resolved = resolveEchoPtr(db, lookupPtr);
   } catch (err) {
-    if (err && err.code === 'ECHO_PTR_NOT_FOUND' && o.includeCold !== false) {
-      const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(db);
-      if (libraryDir) {
-        const cold = resolveColdPtr({ libraryDir, ptr, echoSourceId: o.echoSourceId || null });
-        if (cold && cold.kind === 'word') {
-          return enforceOpenViewerPolicy(Object.assign({ ok: true }, cold, {
-            note: 'log: / v4log: 指向帧流的一条词行（来自只读季度冷归档分片）；两个命名空间永不互相解析',
+    if (err && err.code === 'ECHO_PTR_NOT_FOUND') {
+      if (o.includeCold !== false) {
+        const libraryDir = o.libraryDir || resolveLibraryDirFromMetaDb(db);
+        if (libraryDir) {
+          const cold = resolveColdPtr({ libraryDir, ptr: lookupPtr, echoSourceId: o.echoSourceId || null });
+          if (cold && cold.kind === 'word') {
+            return enforceOpenViewerPolicy(Object.assign({ ok: true }, cold, {
+              note: 'log: / v4log: 指向帧流的一条词行（来自只读季度冷归档分片）；两个命名空间永不互相解析',
+            }));
+          }
+        }
+      }
+      if (v4Parsed && v4Parsed.ok && o.includeV4Fallback !== false) {
+        const fb = resolveV4LogFallback(db, ptr, {
+          sessionsDir: o.sessionsDir || null,
+          dataDir: o.dataDir || null,
+          sessionStore: o.sessionStore || null,
+          echoSourceId: o.echoSourceId || null,
+          contextRadius: o.contextRadius || 0,
+        });
+        if (fb) {
+          return enforceOpenViewerPolicy(Object.assign({ ok: true }, fb, {
+            note: 'v4log: 在 echo_words 未命中，已安全回退读取本地 v4 帧原文（只读）',
           }));
         }
       }

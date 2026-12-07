@@ -22,6 +22,7 @@
     "pruner-adapter.mjs",
     "context-surgeon.mjs",
     "probe.mjs",
+    "soul-watchdog.mjs",
     "cordis.patch.yml",
     "README.md",
     "shape-gate.mjs"
