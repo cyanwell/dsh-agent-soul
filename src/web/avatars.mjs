@@ -228,11 +228,18 @@ export async function handleAvatarsApi(req, res, pathname, { dataDir }) {
     const ext = path.extname(file).toLowerCase();
     const mime = MIME[ext] || 'application/octet-stream';
     const buf = fs.readFileSync(hit);
-    res.writeHead(200, {
+    // 用户导入的 SVG 可以带 <script>。直接打开资源链接时，它和面板同源，脚本能调用本机接口。
+    // 所以资产响应一律禁嗅探、加 CSP sandbox；SVG 再以附件形式返回，不在同源页面里执行。
+    // 用 <img> 显示不受影响（<img> 里的 SVG 本来就不执行脚本）。file 已经过 FILE_RE 校验，只含 [a-zA-Z0-9._-]。
+    const headers = {
       'Content-Type': mime,
       'Content-Length': buf.length,
       'Cache-Control': 'public, max-age=3600',
-    });
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+    };
+    if (ext === '.svg') headers['Content-Disposition'] = 'attachment; filename="' + file + '"';
+    res.writeHead(200, headers);
     if (isHead || res.__isHead) res.end();
     else res.end(buf);
     return true;
