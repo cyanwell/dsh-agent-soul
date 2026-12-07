@@ -334,6 +334,12 @@ struct AgentSoulApp {
     prefs_dir: PathBuf,
     api: ApiHub,
     lifecycle: CoreLifecycle,
+    /// 关窗确认弹框是否正在显示（点 X 时置 true，选完关闭）
+    close_prompt_open: bool,
+    /// 放行标志：弹框里选了「退出」后置 true。
+    /// 不加这个的话，ViewportCommand::Close 会再次触发 close_requested，
+    /// 又被 CancelClose 拦回来 —— 表现就是「点退出没反应、弹框反复出现」。
+    allow_close: bool,
     hotkey_service: GlobalHotkeyService,
     tray_icon: SystemTrayIcon,
     font_report: FontLoadReport,
@@ -490,6 +496,8 @@ impl AgentSoulApp {
             prefs_dir,
             api,
             lifecycle,
+            close_prompt_open: false,
+            allow_close: false,
             hotkey_service,
             tray_icon,
             font_report,
@@ -553,6 +561,104 @@ impl AgentSoulApp {
         let _ = save_desktop_theme_pref(&self.prefs_dir, target);
         self.show_toast(format!("已切换至 {}", target.display_name()), true);
         ctx.request_repaint();
+    }
+
+    /// 点 X 时弹出的确认框：退出 / 隐藏到托盘 / 取消。
+    ///
+    /// ★ 为什么不在 lifecycle.rs 里拦 WM_CLOSE：主窗口是 eframe 自己创建的，
+    ///   它的 WM_CLOSE 不走托盘那个隐藏窗口的 WndProc——实测改那里点了 X 直接退出、无弹框。
+    ///   只能用 egui 的 close_requested + CancelClose（见 update 里那一处）。
+    /// ★ 永远询问，没有「记住我的选择」。
+    fn show_close_prompt(&mut self, ctx: &egui::Context) {
+        let mut decision: Option<bool> = None; // Some(true)=退出, Some(false)=隐藏
+        let mut cancel = false;
+
+        egui::Window::new("close_prompt")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette::BG_ELEVATED)
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .stroke(egui::Stroke::new(1.0_f32, palette::NEON_CYAN))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.label(
+                    egui::RichText::new("要退出，还是收进托盘？")
+                        .size(15.0)
+                        .strong()
+                        .color(palette::STARLIGHT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(if self.lifecycle.stop_on_exit {
+                        "退出会同时停止由本客户端托管的 Core；隐藏则一切继续在后台跑。"
+                    } else {
+                        "隐藏后 Core 仍会留在后台，点托盘图标或 Alt+Space 可唤回。"
+                    })
+                    .size(11.5)
+                    .color(palette::TEXT_MUTED),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("退出").size(12.5).color(Color32::BLACK),
+                            )
+                            .fill(palette::AMBER),
+                        )
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("隐藏到托盘")
+                                    .size(12.5)
+                                    .color(Color32::BLACK),
+                            )
+                            .fill(palette::NEON_CYAN),
+                        )
+                        .clicked()
+                    {
+                        decision = Some(false);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("取消").size(12.5).color(palette::STARLIGHT),
+                            )
+                            .fill(palette::BG_INPUT),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.close_prompt_open = false;
+            return;
+        }
+        if let Some(exit) = decision {
+            self.close_prompt_open = false;
+            if exit {
+                // 先放行再发 Close，否则会被上面的 close_requested 拦截逻辑再拦一次
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.allow_close = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.show_toast("已最小化到系统托盘（点托盘图标或 Alt+Space 唤回）", true);
+            }
+        }
     }
 
     fn toggle_companion_mode(&mut self, ctx: &egui::Context) {
@@ -2264,6 +2370,9 @@ impl AgentSoulApp {
 
         if let Some(target) = switch_theme_to {
             self.apply_and_persist_theme(ctx, target);
+        }
+        if self.close_prompt_open {
+            self.show_close_prompt(ctx);
         }
         if unlock_passthrough {
             self.unlock_floating_passthrough(ctx);
@@ -4527,6 +4636,17 @@ impl eframe::App for AgentSoulApp {
                 self.open_lingxi_launcher();
             }
             ctx.request_repaint();
+        }
+        // ★ 拦截点 X：主窗口是 eframe 建的，WM_CLOSE 不走托盘 WndProc，
+        //   所以在这里用 close_requested + CancelClose 撤销退出，改成弹框。
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.allow_close {
+                // 用户在弹框里明确选了「退出」——放行，不再拦
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt_open = true;
+                ctx.request_repaint();
+            }
         }
         if self.tray_icon.take_activate_requested() {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
