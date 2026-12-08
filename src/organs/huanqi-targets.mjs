@@ -57,6 +57,8 @@ const PLACEHOLDER_PATTERNS = [
   /^\s*\[换气\]\s*定点清除\s*seq\b/,
   /原文可取回[：:]\s*log:/,
   /（这是清除留下的占位/,
+  /^\s*\[TOOL_REF\b/,
+  /^\s*\[TOOL_SUPERSEDED\b/,
 ]
 
 /** 一段文本是不是「换气清除留下的占位」。 */
@@ -67,10 +69,12 @@ export function isPlaceholderText (text) {
   return false
 }
 
-/** 一帧的可检索正文（不同 type 落在不同字段上，与 migrate/dsh.mjs 的取法一致）。 */
+/** 一帧的可检索正文（不同 type 落在不同字段上，兼容新轻量指针帧与老式全量帧）。 */
 export function frameTextOf (frame) {
   const f = frame || {}
   if (typeof f.text === 'string' && f.text) return f.text
+  if (typeof f.inlineContent === 'string' && f.inlineContent) return f.inlineContent
+  if (typeof f.pointerText === 'string' && f.pointerText) return f.pointerText
   if (typeof f.content === 'string' && f.content) return f.content
   return ''
 }

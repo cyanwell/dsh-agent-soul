@@ -45,6 +45,7 @@ import { configureGlobalGrantedReadPathRegistry, MAX_TURN_GRANTED_READ_PATHS } f
 import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-guard.mjs';
 import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
+import { handleToolOutputsHttp, normalizeFramesForUi } from './tool-outputs-http.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
 //   判据和显示分家，就会各漂各的（「两把尺子」这个坑本项目付过一次代价）。
@@ -3676,6 +3677,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
       }
 
+      // —— v2.4：按需拉取完整原始工具输入与输出（LRU → Domain 5 分卷库 → 老帧兜底，委托绿区模块） ——
+      {
+        const mToolOut = p.match(/^\/api\/sessions\/([^/]+)\/tool-outputs\/([^/]+)$/);
+        if (mToolOut && isGetOrHead) {
+          return await handleToolOutputsHttp(req, res, {
+            sidRaw: mToolOut[1], callIdRaw: mToolOut[2], url, store, loop,
+            isLoopbackReq, json,
+          });
+        }
+      }
       // —— 会话归档 / 恢复 / 彻底删除（仅本机 + 鉴权 + 活跃回合 409 防护 + 缓存失效）——
       {
         const mArchive = p.match(/^\/api\/sessions\/([^/]+)\/archive$/);
@@ -3758,16 +3769,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (kernel && kernel.isReady && kernel.isReady() && typeof kernel.readRecentFrames === 'function') {
             const kr = await kernel.readRecentFrames(mFrames[1], { limit: wantTail, tail: true, timeoutMs: 2500 }).catch(() => null);
             if (kr && kr.ok && Array.isArray(kr.frames)) {
-              return json(res, 200, { header: kr.header || null, frames: kr.frames, tail: wantTail, engine: 'rust' });
+              return json(res, 200, { header: kr.header || null, frames: normalizeFramesForUi(kr.frames), tail: wantTail, engine: 'rust' });
             }
           }
           const tf = typeof store.tailFrames === 'function' ? store.tailFrames(mFrames[1], wantTail) : null;
           if (!tf) return json(res, 404, { error: '会话不存在' });
-          return json(res, 200, { header: tf.header, frames: tf.frames, tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
+          return json(res, 200, { header: tf.header, frames: normalizeFramesForUi(tf.frames), tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
         }
         const s = store.load(mFrames[1]);
         if (!s) return json(res, 404, { error: '会话不存在' });
-        return json(res, 200, { header: s.header, frames: s.frames });
+        return json(res, 200, { header: s.header, frames: normalizeFramesForUi(s.frames) });
       }
 
       // —— 会话全文检索（独立路径 /api/sessions/search 及 /api/search?scope=sessions，直通 Rust 2-gram 引擎） ——

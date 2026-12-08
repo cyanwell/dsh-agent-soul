@@ -649,9 +649,11 @@ export const TOOLS = [
   },
   {
     name: 'soul_frame',
-    description: '取某个会话某一帧的完整原文。门牌格式 <sessionId>#<seq>。',
+    description: '取某个会话某一帧的完整原文。门牌格式 <sessionId>#<seq>；对带 toolPtr 的折叠工具帧默认从 Domain 5 透明水合原文。',
     inputSchema: { type: 'object', properties: {
-      session: { type: 'string' }, seq: { type: 'integer' },
+      session: { type: 'string' },
+      seq: { type: 'integer' },
+      expandToolLog: { type: 'boolean', description: '单帧读取带 toolPtr 的工具帧时是否从 Domain 5 透明水合原文（默认 true）' },
     }, required: ['session', 'seq'] },
   },
   {
@@ -1601,6 +1603,35 @@ async function callToolCore(name, args, ctx = {}) {
     if (!st) throw new Error('没有这个会话: ' + a.session);
     const f = st.frames.find(x => x.seq === Number(a.seq));
     if (!f) throw new Error('没有 seq=' + a.seq + ' 的帧（共 ' + st.frames.length + ' 帧）');
+    if (f.toolPtr && a.expandToolLog !== false) {
+      try {
+        const { getActiveToolLogClient } = await import('../tools/digest-protocol.mjs');
+        const client = getActiveToolLogClient();
+        const res = await client.get({ ptr: f.toolPtr });
+        if (res && res.ok && res.record) {
+          const rec = res.record;
+          const hydrated = { ...f, _hydratedFromToolStore: true };
+          if (f.type === 'tool_result') {
+            hydrated.content = rec.rawOutput;
+          } else if (f.type === 'tool_call') {
+            try { hydrated.args = JSON.parse(rec.rawArgsJson || '{}'); } catch { hydrated.args = rec.rawArgsJson; }
+          }
+          return JSON.stringify(hydrated, null, 2);
+        }
+        if (res && (res.code === 'TOOL_SHARD_PRUNED' || res.code === 'TOOL_SHARD_ARCHIVED')) {
+          return JSON.stringify({
+            ...f,
+            content: f.inlineContent ?? f.pointerText ?? f.content ?? '',
+            _toolLogUnavailable: {
+              code: res.code,
+              shardId: res.shardId || null,
+              ...(res.archivePath ? { archivePath: res.archivePath } : {}),
+              note: res.note || '该分卷已超期清理，请以对话内折叠摘要为准',
+            },
+          }, null, 2);
+        }
+      } catch { /* 水合失败时诚实回原始帧，绝不崩溃 */ }
+    }
     return JSON.stringify(f, null, 2);
   }
 

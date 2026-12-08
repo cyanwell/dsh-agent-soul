@@ -24,6 +24,14 @@ import path from 'node:path';
 import { FRAME, ATTACHMENT_ID_RE, sanitizeAttachmentRef } from '../session/frame.mjs';
 import { estimateTokens, frameTokens } from './context-budget.mjs';
 import { buildRuntimeTail, normalizeTailSections } from './runtime-tail.mjs';
+import {
+  extractToolDigest,
+  renderToolPointer,
+  shouldFoldToolOutput,
+  foldToolCallArgs,
+  resolveKnownToolDigest,
+  renderSupersededPointer,
+} from '../tools/digest-protocol.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -37,7 +45,7 @@ export const SIX_SLOT_ORDER = Object.freeze([
 export const SUMMARY_FRAME_TYPE = FRAME.SUMMARY || 'summary';
 
 export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
-  prefixCacheMode: 'sticky-epoch',
+  prefixCacheMode: 'turn-fold',
   stickyMaxToolChars: 32000,
   stickyHeadChars: 16000,
   stickyTailChars: 8000,
@@ -156,6 +164,332 @@ export function capGiantToolResultFrame(frame, opts = {}) {
     capped: true,
     savedChars: Math.max(0, raw.length - cappedText.length),
     ptr,
+  };
+}
+
+/**
+ * 统一读取工具结果帧的展示/索引文本（兼容新轻量指针帧与老式全量 content 帧，Design §9.1）。
+ */
+export function frameToolText(frame) {
+  if (!frame || typeof frame !== 'object') return '';
+  if (typeof frame.__projectedContent === 'string') return frame.__projectedContent;
+  if (typeof frame.inlineContent === 'string' && frame.inlineContent) return frame.inlineContent;
+  if (typeof frame.pointerText === 'string' && frame.pointerText) return frame.pointerText;
+  if (typeof frame.content === 'string') return frame.content;
+  return '';
+}
+
+/** 统一判定工具结果帧是否失败（优先认结构化 ok === false，兼容老帧 [失败] 前缀）。 */
+export function isToolFrameFailed(frame) {
+  if (!frame || typeof frame !== 'object') return false;
+  if (frame.ok === false) return true;
+  const body = frameToolText(frame);
+  return body.startsWith('[失败]');
+}
+
+/**
+ * Turn-Fold 上下文投影（Design §§4-6）：
+ *   1. 当前回合（turnId === currentTurnId）：展开工具原始输出（超 32KB 封顶）与完整入参；
+ *   2. 活跃生命周期锁（isLifecycleActive(lifecycleKey) === true，如进行中的 Swarm/Committee/Job）：
+ *      锁定契约字段与作用域内结果原样保留，终态后自动一次性折叠；
+ *   3. 过往回合：输出紧凑 pointerText + 字段级原地折叠 foldedArgs + 同源 supersedeKey 旧轮询快照压单行；
+ *   4. 兼容老会话无 toolPtr 帧：回退确定性超巨型门牌截断（capGiantToolResultFrame）。
+ */
+export function projectTurnFoldFrames(frames, opts = {}) {
+  const list = Array.isArray(frames) ? frames : [];
+  const currentTurnId = opts.currentTurnId ? String(opts.currentTurnId) : '';
+  const isLifecycleActive = typeof opts.isLifecycleActive === 'function' ? opts.isLifecycleActive : null;
+  const getActiveRawOutput = typeof opts.getActiveRawOutput === 'function' ? opts.getActiveRawOutput : null;
+  const getActiveRawArgs = typeof opts.getActiveRawArgs === 'function' ? opts.getActiveRawArgs : null;
+  const maxChars = Number.isFinite(Number(opts.stickyMaxToolChars))
+    ? Math.max(1000, Math.floor(Number(opts.stickyMaxToolChars)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars;
+
+  // 第一遍：收集老帧工具入参配对 + 找出最后一条 USER 帧边界 + 找出每个 supersedeKey 在已完成过往回合中最新一次调用
+  let lastUserIdx = -1;
+  const callArgsByCallId = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f) continue;
+    if (f.type === FRAME.USER) lastUserIdx = i;
+    if (f.type === FRAME.TOOL_CALL && f.callId && f.args && typeof f.args === 'object') {
+      callArgsByCallId.set(f.callId, f.args);
+    }
+  }
+
+  const virtualFoldLegacy = opts.virtualFoldLegacy !== false;
+  const sessionId = opts.sessionId ? String(opts.sessionId).trim() : '';
+  const isLegacyPastTurn = (idx, f) => {
+    if (f && f.turnId) {
+      return Boolean(currentTurnId && f.turnId !== currentTurnId);
+    }
+    if (currentTurnId) return true;
+    if (opts.hasPendingInput === true) return true;
+    return lastUserIdx >= 0 && idx < lastUserIdx;
+  };
+  const resolveLegacySupersedeKey = (f) => {
+    if (!f || typeof f.name !== 'string') return '';
+    const spec = resolveKnownToolDigest(f.name);
+    if (!spec || !spec.supersedeKey) return '';
+    if (typeof spec.supersedeKey === 'string') return spec.supersedeKey;
+    if (typeof spec.supersedeKey === 'function') {
+      try {
+        const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
+        return String(spec.supersedeKey(pairedArgs, f.content) || '');
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  };
+
+  const latestSupersedeByKey = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    if (!f || f.type !== FRAME.TOOL_RESULT) continue;
+    if (currentTurnId && f.turnId && f.turnId === currentTurnId) continue;
+    let supKey = (typeof f.supersedeKey === 'string' && f.supersedeKey) ? f.supersedeKey : '';
+    if (!supKey && virtualFoldLegacy && !f.toolPtr && isLegacyPastTurn(i, f)) {
+      supKey = resolveLegacySupersedeKey(f);
+    }
+    if (supKey) {
+      latestSupersedeByKey.set(supKey, { idx: i, callId: f.callId || `seq_${f.seq ?? i}` });
+    }
+  }
+
+  // 缓存同一轮内的 lifecycle 判定结果，确保单次投影内 TOOL_CALL 与 TOOL_RESULT 判定严格一致
+  const lifecycleCache = new Map();
+  const checkLifecycle = (key) => {
+    if (!key || !isLifecycleActive) return false;
+    if (lifecycleCache.has(key)) return lifecycleCache.get(key);
+    let active = false;
+    try { active = Boolean(isLifecycleActive(key)); } catch { active = false; }
+    lifecycleCache.set(key, active);
+    return active;
+  };
+
+  let foldedCount = 0;
+  let virtualFoldedCount = 0;
+  let savedChars = 0;
+  let activeLifecycleLocks = 0;
+  let supersededCount = 0;
+  const foldedPtrs = [];
+  const activeLockKeysSeen = new Set();
+
+  const out = list.map((f, idx) => {
+    if (!f) return f;
+    const isCurrentTurn = Boolean(currentTurnId && f.turnId && f.turnId === currentTurnId);
+    const lcKey = typeof f.lifecycleKey === 'string' && f.lifecycleKey ? f.lifecycleKey : '';
+    const lcActive = lcKey ? checkLifecycle(lcKey) : false;
+    if (lcActive) activeLockKeysSeen.add(lcKey);
+
+    if (f.type === FRAME.TOOL_CALL) {
+      if (isCurrentTurn) {
+        const rawArgs = getActiveRawArgs && f.callId ? getActiveRawArgs(f.callId) : null;
+        return rawArgs !== null && rawArgs !== undefined
+          ? { ...f, __projectedArgs: rawArgs }
+          : { ...f, __projectedArgs: f.args };
+      }
+      if (lcActive && f.lifecycleScope !== 'result') {
+        const lockedArgs = f.lockedArgs && typeof f.lockedArgs === 'object' ? f.lockedArgs : f.args;
+        return { ...f, __projectedArgs: lockedArgs };
+      }
+      if (f.foldedArgs && typeof f.foldedArgs === 'object') {
+        const saved = Number(f.argSavedChars) || 0;
+        if (saved > 0) savedChars += saved;
+        return { ...f, __projectedArgs: f.foldedArgs };
+      }
+      // 老帧运行期虚拟入参折叠（零改盘，挂现有不可变门牌 v4log:<sid>#seq=<seq>:args.<key>）
+      if (
+        virtualFoldLegacy &&
+        !f.toolPtr &&
+        sessionId &&
+        f.seq != null &&
+        f.args &&
+        typeof f.args === 'object' &&
+        !Array.isArray(f.args) &&
+        isLegacyPastTurn(idx, f)
+      ) {
+        const spec = resolveKnownToolDigest(f.name);
+        if (spec && spec.foldPolicy !== 'never') {
+          const legacyPtr = `v4log:${sessionId}#seq=${f.seq}`;
+          const argFold = foldToolCallArgs(f.args, { name: f.name || 'tool', digest: spec }, legacyPtr);
+          if (argFold.didFold) {
+            savedChars += argFold.savedChars;
+            return {
+              ...f,
+              __projectedArgs: argFold.foldedArgs,
+              __legacyVirtualFolded: true,
+              __ptr: legacyPtr,
+            };
+          }
+        }
+      }
+      return f;
+    }
+
+    if (f.type !== FRAME.TOOL_RESULT) return f;
+
+    // 1. 当前回合（除显式 immediate 外）：展开完整原文（超 32KB 做确定性封顶）
+    if (isCurrentTurn && f.foldPolicy !== 'immediate') {
+      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const rawText = memRaw !== null && memRaw !== undefined
+        ? String(memRaw)
+        : (typeof f.inlineContent === 'string' ? f.inlineContent : String(f.content ?? f.pointerText ?? ''));
+      if (rawText.length > maxChars) {
+        const r = capGiantToolResultFrame({ ...f, content: rawText }, opts);
+        if (r.capped) {
+          foldedCount += 1;
+          savedChars += r.savedChars;
+          if (r.ptr) foldedPtrs.push(r.ptr);
+        }
+        return { ...r.frame, __projectedContent: r.frame.content };
+      }
+      return { ...f, content: rawText, __projectedContent: rawText };
+    }
+
+    // 2. 活跃生命周期锁（scope 为 result 或 both）：保留展开态
+    if (lcActive && (f.lifecycleScope === 'result' || f.lifecycleScope === 'both')) {
+      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const keptText = memRaw !== null && memRaw !== undefined
+        ? String(memRaw)
+        : (typeof f.inlineContent === 'string' && f.inlineContent
+            ? f.inlineContent
+            : (typeof f.content === 'string' && f.content ? f.content : String(f.pointerText ?? '')));
+      if (keptText.length > maxChars) {
+        const capped = capGiantToolResultFrame({ ...f, content: keptText }, opts).frame;
+        return { ...capped, __projectedContent: capped.content };
+      }
+      return { ...f, content: keptText, __projectedContent: keptText };
+    }
+
+    // 3. 过往回合：检查是否被更新的同源 supersedeKey 轮询快照覆盖（兼容老帧状态轮询）
+    const effectiveSupKey = (typeof f.supersedeKey === 'string' && f.supersedeKey)
+      ? f.supersedeKey
+      : (virtualFoldLegacy && !f.toolPtr && isLegacyPastTurn(idx, f) ? resolveLegacySupersedeKey(f) : '');
+    if (effectiveSupKey) {
+      const latest = latestSupersedeByKey.get(effectiveSupKey);
+      if (latest && latest.idx > idx) {
+        const ptr = f.toolPtr || `v4log:${sessionId || 'unknown'}#seq=${f.seq ?? '?'}`;
+        const supText = renderSupersededPointer({
+          supersededByCallId: latest.callId,
+          ptr,
+          toolName: f.name || 'tool',
+          summary: f.digestSummary || '',
+        });
+        const origLen = Number(f.fullLength ?? f.origChars) || frameToolText(f).length;
+        foldedCount += 1;
+        supersededCount += 1;
+        if (!f.toolPtr) virtualFoldedCount += 1;
+        savedChars += Math.max(0, origLen - supText.length);
+        foldedPtrs.push(ptr);
+        return {
+          ...f,
+          content: supText,
+          __projectedContent: supText,
+          __folded: true,
+          __superseded: true,
+          ...(!f.toolPtr ? { __legacyVirtualFolded: true } : {}),
+          __ptr: ptr,
+        };
+      }
+    }
+
+    // 4. 新协议轻量指针帧：已按动态长度判定折叠则投 pointerText，否则投 inlineContent
+    if (f.folded === true && typeof f.pointerText === 'string' && f.pointerText) {
+      const origLen = Number(f.fullLength ?? f.origChars) || f.pointerText.length;
+      foldedCount += 1;
+      savedChars += Math.max(0, origLen - f.pointerText.length);
+      if (f.toolPtr) foldedPtrs.push(f.toolPtr);
+      return {
+        ...f,
+        content: f.pointerText,
+        __projectedContent: f.pointerText,
+        __folded: true,
+        __origChars: origLen,
+        __ptr: f.toolPtr || null,
+      };
+    }
+
+    if (typeof f.inlineContent === 'string') {
+      return { ...f, content: f.inlineContent, __projectedContent: f.inlineContent };
+    }
+
+    // 5. 老式历史帧运行期虚拟折叠（无 toolPtr / pointerText，零改盘，挂现成不可变门牌 v4log:<sid>#seq=<seq>）
+    const legacyRaw = String(f.content ?? '');
+    const alreadyPlaceholder =
+      legacyRaw.startsWith('[TOOL_REF ') ||
+      legacyRaw.startsWith('[TOOL_SUPERSEDED ') ||
+      legacyRaw.includes('[... 历史工具输出已折卷') ||
+      legacyRaw.includes('[... 超巨型工具输出已做确定性门牌截断');
+    if (
+      virtualFoldLegacy &&
+      !alreadyPlaceholder &&
+      sessionId &&
+      f.seq != null &&
+      isLegacyPastTurn(idx, f)
+    ) {
+      const spec = resolveKnownToolDigest(f.name);
+      if (spec && spec.foldPolicy !== 'never') {
+        const legacyPtr = `v4log:${sessionId}#seq=${f.seq}`;
+        const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
+        const ok = !isToolFrameFailed(f);
+        const digest = extractToolDigest(
+          { name: f.name || 'tool', digest: spec },
+          pairedArgs,
+          legacyRaw,
+          legacyRaw,
+          { ok }
+        );
+        const pointerText = renderToolPointer({
+          ptr: legacyPtr,
+          toolName: f.name || 'tool',
+          ok,
+          origBytes: Buffer.byteLength(legacyRaw, 'utf8'),
+          origLines: legacyRaw ? legacyRaw.split('\n').length : 0,
+          targetLine: digest.targetLine,
+          summary: digest.summary,
+          highlights: digest.highlights,
+        });
+        if (shouldFoldToolOutput(legacyRaw, pointerText, { foldPolicy: spec.foldPolicy })) {
+          foldedCount += 1;
+          virtualFoldedCount += 1;
+          savedChars += Math.max(0, legacyRaw.length - pointerText.length);
+          foldedPtrs.push(legacyPtr);
+          return {
+            ...f,
+            content: pointerText,
+            __projectedContent: pointerText,
+            __folded: true,
+            __legacyVirtualFolded: true,
+            __origChars: legacyRaw.length,
+            __ptr: legacyPtr,
+          };
+        }
+        return { ...f, content: legacyRaw, __projectedContent: legacyRaw };
+      }
+    }
+
+    // 6. 最终兜底（如 foldPolicy=never 或缺少 seq/sessionId 的超巨型帧）：确定性门牌截断
+    const r = capGiantToolResultFrame(f, opts);
+    if (r.capped) {
+      foldedCount += 1;
+      savedChars += r.savedChars;
+      if (r.ptr) foldedPtrs.push(r.ptr);
+    }
+    return r.frame;
+  });
+
+  activeLifecycleLocks = activeLockKeysSeen.size;
+  return {
+    frames: out,
+    foldedCount,
+    virtualFoldedCount,
+    savedChars,
+    savedTokens: Math.ceil(savedChars / 2.2),
+    foldedPtrs,
+    activeLifecycleLocks,
+    supersededCount,
   };
 }
 
@@ -674,8 +1008,8 @@ export function buildCheckpointSummaryText({
     } else if (f.type === FRAME.TOOL_RESULT) {
       const name = String(f.name || 'unknown');
       const cur = toolStats.get(name) || { calls: 0, ok: 0, fail: 0, sample: '' };
-      const body = String(f.content ?? '');
-      const failed = body.startsWith('[失败]');
+      const body = frameToolText(f);
+      const failed = isToolFrameFailed(f);
       if (failed) {
         cur.fail += 1;
         openItems.push(`工具失败 ${name} (seq=${f.seq ?? '?'}): ${cleanSnippet(body, 90)}`);
@@ -1115,6 +1449,7 @@ export function framesToDialogWithMeta(frames, {
   attachmentResolver = null,
   attachmentsDir = null,
   maxActiveImages = DEFAULT_MAX_ACTIVE_IMAGES,
+  turnThinkingMap = null,
 } = {}) {
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
@@ -1241,9 +1576,12 @@ export function framesToDialogWithMeta(frames, {
         }
         break;
       }
-      case FRAME.ASSISTANT:
-        msgs.push({ role: 'assistant', content: f.text || '' });
+      case FRAME.ASSISTANT: {
+        const aMsg = { role: 'assistant', content: f.text || '' };
+        if (f.turnId) aMsg.__turnId = f.turnId;
+        msgs.push(aMsg);
         break;
+      }
       case SUMMARY_FRAME_TYPE:
         if (f.kind === 'dejavu-continuity') {
           prependToLastOrPushUser(msgs, String(f.text || ''));
@@ -1262,22 +1600,37 @@ export function framesToDialogWithMeta(frames, {
         msgs.push({ role: 'system', content: String(f.text || '') });
         break;
       case FRAME.TOOL_CALL: {
-        const canonArgs = canonicalizeJsonValue(f.args || {});
+        const rawArgsObj = f.__projectedArgs !== undefined ? f.__projectedArgs : (f.args || {});
+        const canonArgs = canonicalizeJsonValue(rawArgsObj);
         const tc = {
           id: f.callId,
           type: 'function',
           function: { name: f.name, arguments: JSON.stringify(canonArgs) },
         };
         const prev = msgs.length ? msgs[msgs.length - 1] : null;
-        if (prev && prev.role === 'assistant' && Array.isArray(prev.tool_calls) && !prev.content) {
-          prev.tool_calls.push(tc);
+        const sameTurn = !f.turnId || !prev || !prev.__turnId || prev.__turnId === f.turnId;
+        let assistantMsg;
+        // 同一步同时产出文本/思考和 toolCalls 时，合并至单条 assistant(tool_calls)，修复消息割裂（Design §6.4）
+        if (prev && prev.role === 'assistant' && sameTurn) {
+          if (Array.isArray(prev.tool_calls)) {
+            prev.tool_calls.push(tc);
+          } else {
+            prev.tool_calls = [tc];
+          }
+          assistantMsg = prev;
         } else {
-          msgs.push({ role: 'assistant', content: '', tool_calls: [tc] });
+          assistantMsg = { role: 'assistant', content: '', tool_calls: [tc] };
+          if (f.turnId) assistantMsg.__turnId = f.turnId;
+          msgs.push(assistantMsg);
+        }
+        if (turnThinkingMap && typeof turnThinkingMap.get === 'function' && f.callId && !assistantMsg.__thinking) {
+          const think = turnThinkingMap.get(f.callId);
+          if (think) assistantMsg.__thinking = think;
         }
         break;
       }
       case FRAME.TOOL_RESULT:
-        msgs.push({ role: 'tool', tool_call_id: f.callId, content: String(f.content ?? '') });
+        msgs.push({ role: 'tool', tool_call_id: f.callId, content: frameToolText(f) });
         break;
       default:
         break;
@@ -1307,6 +1660,10 @@ export function framesToDialogWithMeta(frames, {
         }
       }
     }
+  }
+
+  for (const m of msgs) {
+    if (m && Object.prototype.hasOwnProperty.call(m, '__turnId')) delete m.__turnId;
   }
 
   return {
@@ -1684,6 +2041,11 @@ export function prepareHarnessContext({
   autoCompact = true,
   readonly = false,
   tools = null,
+  currentTurnId = null,
+  isLifecycleActive = null,
+  getActiveRawOutput = null,
+  getActiveRawArgs = null,
+  turnThinkingMap = null,
 } = {}) {
   const sid = String(sessionId || '');
   const fetchLimit = Math.max(60, Number(maxFrames) || 160);
@@ -1693,7 +2055,9 @@ export function prepareHarnessContext({
     0.4,
     0.98
   );
-  const effectiveCacheMode = prefixCacheMode === 'sliding-fold' ? 'sliding-fold' : 'sticky-epoch';
+  const effectiveCacheMode = prefixCacheMode === 'sliding-fold'
+    ? 'sliding-fold'
+    : (prefixCacheMode === 'sticky-epoch' ? 'sticky-epoch' : 'turn-fold');
   // ★ 自动推导暂存附件目录：<dataDir>/attachments（store.root 为 <dataDir>/sessions），保证 loop.mjs 零改动即可端到端水合
   const effectiveAttachmentsDir = (typeof attachmentsDir === 'string' && attachmentsDir.trim())
     ? attachmentsDir.trim()
@@ -1712,18 +2076,30 @@ export function prepareHarnessContext({
           keepRawTail,
           foldToolChars,
         })
-      : projectStickyToolResultFrames(win.frames, {
-          sessionId: sid,
-          stickyMaxToolChars,
-          stickyHeadChars,
-          stickyTailChars,
-        });
+      : (effectiveCacheMode === 'sticky-epoch'
+          ? projectStickyToolResultFrames(win.frames, {
+              sessionId: sid,
+              stickyMaxToolChars,
+              stickyHeadChars,
+              stickyTailChars,
+            })
+          : projectTurnFoldFrames(win.frames, {
+              sessionId: sid,
+              currentTurnId,
+              isLifecycleActive,
+              getActiveRawOutput,
+              getActiveRawArgs,
+              stickyMaxToolChars,
+              stickyHeadChars,
+              stickyTailChars,
+            }));
     const dialogMeta = framesToDialogWithMeta(projected.frames, {
       latestImages,
       anchorUserSeq,
       attachmentResolver,
       attachmentsDir: effectiveAttachmentsDir,
       maxActiveImages,
+      turnThinkingMap: turnThinkingMap && turnThinkingMap.size > 0 ? turnThinkingMap : null,
     });
     const assembled = assembleSixSlotMessages({
       persona,
@@ -1767,6 +2143,10 @@ export function prepareHarnessContext({
     });
     if (cRes && cRes.ok && cRes.compacted) {
       compacted = cRes;
+      // 轮内触发检查点压缩：同步清空本轮临时思考缓存（Design §6.4 兜底红线 2）
+      if (turnThinkingMap && typeof turnThinkingMap.clear === 'function') {
+        turnThinkingMap.clear();
+      }
       pass = loadAndProject();
     }
   }
@@ -1788,9 +2168,12 @@ export function prepareHarnessContext({
     danglingClosureNotesCount: pass.dialogMeta.danglingClosureNotesCount,
     foldedTools: {
       count: pass.folded.foldedCount,
+      virtualFoldedCount: pass.folded.virtualFoldedCount || 0,
       savedChars: pass.folded.savedChars,
       savedTokens: pass.folded.savedTokens,
       ptrs: pass.folded.foldedPtrs,
+      activeLifecycleLocks: pass.folded.activeLifecycleLocks || 0,
+      supersededCount: pass.folded.supersededCount || 0,
     },
     compacted,
     keptTokens: pass.assembled.slotTokens.history + pass.assembled.slotTokens.input,
