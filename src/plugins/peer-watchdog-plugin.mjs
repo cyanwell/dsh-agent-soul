@@ -297,6 +297,13 @@ async function defaultProbePeer(peerCfg, { control }) {
       const resp = await fetch(url, { method: 'GET', signal: ctl.signal });
       clearTimeout(timer);
       const latencyMs = Date.now() - t0;
+      // ★★ 2026-12-09：404 / 405 不等于「对端挂了」，而是「该对端没有这个健康端点」。
+      //   DSH 侧只有带鉴权的 /api/health，没有 /health —— 原来这里一律判故障，
+      //   实测 dsh 这条腿连续 2830 次 degraded、lastHealthyAt 永远是 null，看门狗等于失效。
+      //   现在：404/405 且 WS 控制通道在线 → 判活（via 标出这段来历）；WS 也不在线 → 仍然判故障。
+      if ((resp.status === 404 || resp.status === 405) && wsConnected) {
+        return { ok: true, latencyMs, statusCode: resp.status, wsConnected: true, via: 'ws-control(no-health-endpoint)' };
+      }
       if (resp.ok) {
         return { ok: true, latencyMs, statusCode: resp.status, wsConnected, via: 'http' };
       }
