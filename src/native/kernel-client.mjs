@@ -705,6 +705,86 @@ export function createKernelClient(opts = {}) {
     return requestJson(method, '/kernel/aurabot/api/' + cleanSub, body, ms);
   }
 
+  // Domain 5: Pure-Rust rolling-shard tool logs proxy
+  function toolLogsPut(rec, ms = 4000) {
+    if (!ready || !port || !rec || typeof rec !== 'object') return Promise.resolve(null);
+    return requestJson('POST', '/kernel/tool-logs/put', rec, ms);
+  }
+
+  function toolLogsGet({ ptr, sessionId, callId } = {}, ms = 4000) {
+    if (!ready || !port) return Promise.resolve(null);
+    const qs = new URLSearchParams();
+    if (ptr) qs.set('ptr', String(ptr));
+    if (sessionId) qs.set('sessionId', String(sessionId));
+    if (callId) qs.set('callId', String(callId));
+    return requestJson('GET', '/kernel/tool-logs/get?' + qs.toString(), null, ms);
+  }
+
+  function toolLogsSlice(ptrOrOpts = {}, optsOrMs = 4000, msArg = 4000) {
+    const isStr = typeof ptrOrOpts === 'string';
+    const o = isStr ? { ptr: ptrOrOpts, ...(optsOrMs && typeof optsOrMs === 'object' ? optsOrMs : {}) } : (ptrOrOpts || {});
+    const ms = isStr ? msArg : (typeof optsOrMs === 'number' ? optsOrMs : 4000);
+    const { ptr, startLine = 1, limit = 100, maxBytes = 16384 } = o;
+    if (!ready || !port || !ptr) return Promise.resolve(null);
+    const qs = new URLSearchParams({
+      ptr: String(ptr),
+      startLine: String(Math.max(1, Math.floor(Number(startLine) || 1))),
+      limit: String(Math.max(1, Math.floor(Number(limit) || 100))),
+      maxBytes: String(Math.max(64, Math.floor(Number(maxBytes) || 16384))),
+    });
+    return requestJson('GET', '/kernel/tool-logs/slice?' + qs.toString(), null, ms);
+  }
+
+  function toolLogsGrep(ptrOrOpts = {}, optsOrMs = 4000, msArg = 4000) {
+    const isStr = typeof ptrOrOpts === 'string';
+    const o = isStr ? { ptr: ptrOrOpts, ...(optsOrMs && typeof optsOrMs === 'object' ? optsOrMs : {}) } : (ptrOrOpts || {});
+    const ms = isStr ? msArg : (typeof optsOrMs === 'number' ? optsOrMs : 4000);
+    const { ptr, pattern = '', contextLines = 2, maxHits = 50 } = o;
+    if (!ready || !port || !ptr) return Promise.resolve(null);
+    const qs = new URLSearchParams({
+      ptr: String(ptr),
+      pattern: String(pattern || ''),
+      contextLines: String(Math.max(0, Math.floor(Number(contextLines) || 0))),
+      maxHits: String(Math.max(1, Math.floor(Number(maxHits) || 50))),
+    });
+    return requestJson('GET', '/kernel/tool-logs/grep?' + qs.toString(), null, ms);
+  }
+
+  function toolLogsChildren(ptrOrOpts = {}, optsOrMs = 4000, msArg = 4000) {
+    const isStr = typeof ptrOrOpts === 'string';
+    const o = isStr ? { ptr: ptrOrOpts, ...(optsOrMs && typeof optsOrMs === 'object' ? optsOrMs : {}) } : (ptrOrOpts || {});
+    const ms = isStr ? msArg : (typeof optsOrMs === 'number' ? optsOrMs : 4000);
+    const { ptr, onlyFailed = false } = o;
+    if (!ready || !port || !ptr) return Promise.resolve(null);
+    const qs = new URLSearchParams({
+      ptr: String(ptr),
+      onlyFailed: onlyFailed ? 'true' : 'false',
+    });
+    return requestJson('GET', '/kernel/tool-logs/children?' + qs.toString(), null, ms);
+  }
+
+  function toolLogsSearch({ query = '', sessionId, toolName, onlyFailed = false, limit = 20 } = {}, ms = 5000) {
+    if (!ready || !port) return Promise.resolve(null);
+    const body = {
+      query: String(query || ''),
+      onlyFailed: Boolean(onlyFailed),
+      limit: Math.max(1, Math.floor(Number(limit) || 20)),
+    };
+    if (sessionId) body.sessionId = String(sessionId);
+    if (toolName) body.toolName = String(toolName);
+    return requestJson('POST', '/kernel/tool-logs/search', body, ms);
+  }
+
+  function toolLogsQuota(policy = {}, ms = 5000) {
+    if (!ready || !port) return Promise.resolve(null);
+    return requestJson('POST', '/kernel/tool-logs/quota', policy || {}, ms);
+  }
+
+  function toolLogsStats(ms = 3000) {
+    if (!ready || !port) return Promise.resolve(null);
+    return requestJson('GET', '/kernel/tool-logs/stats', null, ms);
+  }
+
   const api = {
     get binPath() { return binPath; },
     isAvailable: computeAvailable,
@@ -727,6 +807,14 @@ export function createKernelClient(opts = {}) {
     fsSweepStats,
     aurabotStatus,
     aurabotApi,
+    toolLogsPut,
+    toolLogsGet,
+    toolLogsSlice,
+    toolLogsGrep,
+    toolLogsChildren,
+    toolLogsSearch,
+    toolLogsQuota,
+    toolLogsStats,
 
     // Backwards-compatible aliases used by existing web/store callers
     overview: (fresh = false, ms = 4000) => getOverview(fresh, ms),

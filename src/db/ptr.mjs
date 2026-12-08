@@ -17,11 +17,51 @@ import { fail, CODES } from './errors.mjs';
 
 export const DSH_NAMESPACE = 'log';
 export const V4_NAMESPACE = 'v4log';
+export const TOOL_NAMESPACE = 'tool';
 
 // ptr 的 seq 段是 1..15 位十进制；上界与 PTR_RE 的 \d{1,15} 严丝合缝。
 export const MAX_PTR_SEQ = 999999999999999;
 
 const PTR_RE = /^([a-z][a-z0-9_-]{0,31}):([A-Za-z0-9._~-]{1,128})#seq=(\d{1,15})$/;
+// Domain 5 工具分卷门牌：tool:<shardId>:<sessionId>#call=<callId>[:args.<key>|#child=<n>]
+const TOOL_SHARD_RE = /^\d{6}p[1-9]\d*$/;
+const TOOL_SESSION_RE = /^[A-Za-z0-9._~-]{1,128}$/;
+const TOOL_CALL_RE = /^[A-Za-z0-9._~:-]{1,128}$/;
+const TOOL_ARG_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+function splitToolPtrRaw(ptr) {
+  if (typeof ptr !== 'string' || !ptr.startsWith('tool:')) return null;
+  const rest = ptr.slice(5);
+  const colonIdx = rest.indexOf(':');
+  if (colonIdx < 0) return null;
+  const shardId = rest.slice(0, colonIdx);
+  if (!TOOL_SHARD_RE.test(shardId)) return null;
+  const afterShard = rest.slice(colonIdx + 1);
+  const callMarker = afterShard.indexOf('#call=');
+  if (callMarker < 0) return null;
+  const sessionId = afterShard.slice(0, callMarker);
+  if (!TOOL_SESSION_RE.test(sessionId) || sessionId.includes('..')) return null;
+  const afterCall = afterShard.slice(callMarker + 6);
+
+  let callId = afterCall;
+  let argKey = null;
+  let childSeq = null;
+  const argsIdx = afterCall.indexOf(':args.');
+  const childIdx = afterCall.indexOf('#child=');
+  if (argsIdx >= 0 && childIdx >= 0) return null;
+  if (argsIdx >= 0) {
+    callId = afterCall.slice(0, argsIdx);
+    argKey = afterCall.slice(argsIdx + 6);
+    if (!TOOL_ARG_KEY_RE.test(argKey) || argKey.includes('..')) return null;
+  } else if (childIdx >= 0) {
+    callId = afterCall.slice(0, childIdx);
+    const nStr = afterCall.slice(childIdx + 7);
+    if (!/^(0|[1-9]\d{0,9})$/.test(nStr)) return null;
+    childSeq = Number(nStr);
+  }
+  if (!TOOL_CALL_RE.test(callId) || callId.includes('..')) return null;
+  return { shardId, sessionId, callId, argKey, childSeq };
+}
 
 function assertCanonicalSeqText(text, ptr) {
   if (!/^(0|[1-9][0-9]*)$/.test(text)) {
@@ -69,4 +109,71 @@ export function isPtr(value) {
   if (typeof value !== 'string') return false;
   const m = PTR_RE.exec(value);
   return m !== null && /^(0|[1-9][0-9]*)$/.test(m[3]);
+}
+
+export function makeToolPtr(shardId, sessionId, callId, suffix = null) {
+  if (typeof shardId !== 'string' || !TOOL_SHARD_RE.test(shardId)) {
+    fail(CODES.PTR_MALFORMED, 'tool ptr requires shardId matching YYYYMMpN: ' + String(shardId), { shardId });
+  }
+  if (typeof sessionId !== 'string' || !TOOL_SESSION_RE.test(sessionId) || sessionId.includes('..')) {
+    fail(CODES.PTR_MALFORMED, 'tool ptr requires a valid sessionId: ' + String(sessionId), { sessionId });
+  }
+  if (typeof callId !== 'string' || !TOOL_CALL_RE.test(callId) || callId.includes('..')) {
+    fail(CODES.PTR_MALFORMED, 'tool ptr requires a valid callId: ' + String(callId), { callId });
+  }
+  let ptr = `${TOOL_NAMESPACE}:${shardId}:${sessionId}#call=${callId}`;
+  if (suffix && typeof suffix === 'object') {
+    const hasArg = suffix.argKey !== undefined && suffix.argKey !== null && suffix.argKey !== '';
+    const hasChild = suffix.childSeq !== undefined && suffix.childSeq !== null;
+    if (hasArg && hasChild) {
+      fail(CODES.PTR_MALFORMED, 'tool ptr suffix cannot specify both argKey and childSeq', { suffix });
+    }
+    if (hasArg) {
+      const k = String(suffix.argKey);
+      if (!TOOL_ARG_KEY_RE.test(k) || k.includes('..')) {
+        fail(CODES.PTR_MALFORMED, 'tool ptr argKey is malformed: ' + k, { argKey: k });
+      }
+      ptr += `:args.${k}`;
+    } else if (hasChild) {
+      const n = Number(suffix.childSeq);
+      if (!Number.isSafeInteger(n) || n < 0 || n > 9999999999) {
+        fail(CODES.PTR_MALFORMED, 'tool ptr childSeq must be a non-negative integer', { childSeq: suffix.childSeq });
+      }
+      ptr += `#child=${n}`;
+    }
+  }
+  if (!splitToolPtrRaw(ptr)) {
+    fail(CODES.PTR_MALFORMED, 'tool ptr does not match canonical shape: ' + ptr, { ptr });
+  }
+  return ptr;
+}
+
+export function tryParseToolPtr(ptr) {
+  const parts = splitToolPtrRaw(ptr);
+  if (!parts) return null;
+  return {
+    raw: ptr,
+    basePtr: `${TOOL_NAMESPACE}:${parts.shardId}:${parts.sessionId}#call=${parts.callId}`,
+    namespace: TOOL_NAMESPACE,
+    shardId: parts.shardId,
+    sessionId: parts.sessionId,
+    callId: parts.callId,
+    argKey: parts.argKey,
+    childSeq: parts.childSeq,
+  };
+}
+
+export function parseToolPtr(ptr) {
+  if (typeof ptr !== 'string') {
+    fail(CODES.PTR_MALFORMED, 'tool ptr must be a string', { ptr });
+  }
+  const parsed = tryParseToolPtr(ptr);
+  if (!parsed) {
+    fail(CODES.PTR_MALFORMED, 'tool ptr must look like tool:<shardId>:<sessionId>#call=<callId>', { ptr });
+  }
+  return parsed;
+}
+
+export function isToolPtr(value) {
+  return splitToolPtrRaw(value) !== null;
 }
