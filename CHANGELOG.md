@@ -4,13 +4,25 @@
 >
 > **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
 >
-> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.4.2.md`](release-notes-2.4.2.md)。
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.4.3.md`](release-notes-2.4.3.md)。
+
+---
+
+### 2.4.3 MicroRig v4 一镜到底流式播片引擎、星语猫娘 12 段双向全动与 `pack-microrig.py`（2026-12-08）
+
+- **MicroRig v4 一镜到底过渡播片引擎（`v2.4.3`，详见 [`release-notes-2.4.3.md`](release-notes-2.4.3.md)）**：
+  - `MicroMotionActor` 新增 `PoseVariantSpec` 多姿态交叉淡入淡出（v3，280ms 零黑闪 + Anticipation 微弹跳）与 `TransitionClipSpec` 单纹理按需流式播片（v4，`enter_clip` / `exit_clip`、跨姿态链式连播、缺省自动倒放、首尾 2 帧羽化、`master_weight` ROI 鬼影压制），峰值仅多占 ~2.5 MB 显存，100% 向后兼容 v1–v3 容器；`MAX_BLOB_COUNT` 扩展至 `1024`。
+- **随包内置「星语猫娘」12 段双向一镜到底 `.microrig`**：
+  - 以 `assets/v22/themes/gemini-starcat/gemini-starcat.microrig`（`20.91 MB`，266 块：1 主图 + 7 脸部 ROI + 6 定格姿态 + 12 段双向 252 帧 WebP 过渡片）替代旧版 `.soulrig`，同步补全 `src/web/avatars/gemini-starcat/` 9 姿立绘包与 `tools/make-dist.mjs` 打包断言。
+- **开源打包 CLI & SoulRig v6 镜像**：
+  - 新增 `tools/pack-microrig.py`（支持 `--strict-pose-size`、CRC32 往返自校验与 `--inspect`）；同步镜像 SoulRig v6 粘合绑定与零发白脸部渲染修复至 `native/studio-rig/` 与 `soulrig_stage.rs`。
+- **实测与门禁基线**：`agent-soul-desktop` `cargo test --offline` **264/264 PASS（0 warnings）**、`AgentSoulNative.exe v2.4.3 --self-check` **11/11 PASS**、`findUserPathsInBinary` **0 hits**、`privacy-guard` **0 violations**。
 
 ---
 
 ### 2.4.2 原生主题中心、双子星猫 83 层活体、SoulRig v5 镜像与双向联邦（2026-12-08）
 
-- **原生 Rust 主题中心 & 第 8 套旗舰主题 `11 · Gemini Starcat`（`v2.4.2`，详见 [`release-notes-2.4.2.md`](release-notes-2.4.2.md)）**：
+- **原生 Rust 主题中心 & 第 8 套旗舰主题 `11 · Gemini Starcat`（`v2.4.2`，详见 [`docs/releases/release-notes-2.4.2.md`](docs/releases/release-notes-2.4.2.md)）**：
   - 原生桌面端新增 `theme_center.rs`（8 套 WCAG 2.1 旗舰主题画廊、Hero 对比度实时读数、Live Preview Dock + `Esc` 无损还原、5 轴 `ThemeOverrides` 原子持久化与 JSON 剪贴板导入导出）；Web 端同步上线 `/themes` 声明式主题中心（`agentsoul.theme/v1`、零闪烁 `theme-engine.js`、5 表面材质与 `AGENT_SOUL_READONLY=1` 只读门禁）。
 - **随包 83 层 `gemini-starcat.soulrig` 活体 & SoulRig v5 Phase 1/2 镜像**：
   - 随包内置 `assets/v22/themes/gemini-starcat/gemini-starcat.soulrig`（83 图层，3.47 MB），`StageController::load_for_theme_slug` 自动按 `.microrig > .avloop > .soulrig > stage-mascot.png` 加载驱动；`native/studio-rig/` 同步镜像 SoulRig v5 Phase 1（3D `ProxyHeadShell`、XPBD + 胶囊碰撞、2.5D GLSL 330 NPR）与 Phase 2（`multiview.rs` 三视图融合与 60–90 层分解）。

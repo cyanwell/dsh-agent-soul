@@ -143,13 +143,13 @@ agent-soul/
 
 ## 最新版本摘要
 
-### 2.4.2 原生主题中心、双子星猫 83 层活体、SoulRig v5 镜像与双向联邦（2026-12-08）
+### 2.4.3 MicroRig v4 一镜到底流式播片引擎、星语猫娘 12 段双向全动与 `pack-microrig.py`（2026-12-08）
 
-- **原生 Rust & Web 双端主题中心 + 第 8 套旗舰主题**：新增原生 `egui` 主题中心（`src/theme_center.rs`）与 Web `/themes` 声明式引擎（`agentsoul.theme/v1`），内置 8 套通过 WCAG 2.1 AA+/AAA 门禁的旗舰主题，新增 **`11 · 双子星猫（Gemini Starcat）`**，支持 5 轴混搭覆盖、实时预览与 `Esc` 无损还原、JSON 导入导出与 `desktop-prefs.json` 原子持久化。
-- **随包 83 层 `gemini-starcat.soulrig` 与 SoulRig v5 Phase 1/2 镜像**：发行包内置 83 图层 `assets/v22/themes/gemini-starcat/gemini-starcat.soulrig`（3.47 MB），桌面舞台按 `.microrig > .avloop > .soulrig > stage-mascot.png` 自动发现加载；`native/studio-rig/` 同步镜像 SoulRig v5 3D `ProxyHeadShell`、XPBD 物理、GLSL 330 2.5D NPR 与 `multiview.rs` 三视图多层分解。
-- **Aurabot 全局桥接与多端双向联邦**：打通 `ctx.provide`、`services.tools` 动态 MCP 透传与 `aurabot_*` 显式写权限门禁；启用 Native / Aurabot / Antigravity 双向联邦路由与 `agy-agent-soul-bridge` 信箱工作区自动发现。
+- **MicroRig v4 一镜到底流式播片引擎**：原生桌面端 `MicroMotionActor` 新增 `pose_variants` + `enter_clip` / `exit_clip` 单纹理按需流式过渡播片（峰值仅多占 ~2.5 MB 显存，加载零预解码），支持跨姿态链式连播、首尾 2 帧无缝羽化、缺省自动倒放与 `v1–v3` 完全向后兼容。
+- **随包内置「星语猫娘」v4 一镜到底活体**：`assets/v22/themes/gemini-starcat/gemini-starcat.microrig`（`20.91 MB`，266 块）完整封装 4K 原画主图、7 组亚像素脸部 ROI（眨眼/口型/脸红）、6 套视频同源定格姿态与 12 段双向 252 帧 WebP 过渡短片，切姿态与摸头互动全程丝滑无碎裂。
+- **独立打包 CLI 与 SoulRig v6 镜像**：新增开源零硬编码打包自校验工具 `tools/pack-microrig.py`（支持 `--strict-pose-size` 与 `--inspect`），并同步镜像 SoulRig v6 零发白脸部渲染修复。
 
-完整发布说明见 [`release-notes-2.4.2.md`](release-notes-2.4.2.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-2.4.3.md`](release-notes-2.4.3.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -159,7 +159,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-2.4.2.md`](release-notes-2.4.2.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-2.4.3.md`](release-notes-2.4.3.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |
