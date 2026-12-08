@@ -32,7 +32,9 @@ use studio_rig::behavior::BehaviorEngine;
 use studio_rig::container::read_soulrig_bytes;
 use studio_rig::dynamics::GestureCrossfader;
 use studio_rig::eval::{EvaluatedFrame, RigRuntime};
-use studio_rig::gl_renderer::{DebugOverlayOptions, GlViewport, SoulRigGlRenderer};
+use studio_rig::gl_renderer::{
+    DebugOverlayOptions, GlViewport, Material25DConfig, Render25DState, SoulRigGlRenderer,
+};
 use studio_rig::ir::{
     AmbientLightConfig, SoulRigDocument, PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z,
     PARAM_ARM_L_WRIST, PARAM_ARM_R_WRIST, PARAM_BODY_ANGLE_X, PARAM_BODY_ANGLE_Y,
@@ -63,6 +65,30 @@ const TTS_ORIGIN_ENV: &str = "AGENT_SOUL_TTS_ORIGIN";
 const TTS_PORT_ENV: &str = "AGENT_SOUL_TTS_PORT";
 
 const MAX_JSON_LIST_BYTES: usize = 4 * 1024 * 1024;
+
+/// 桌面舞台与透明桌宠统一采用的 SoulRig v6 3D 游戏级 2.5D NPR 光照配置
+/// （SDF 脸部阴影 + 暖桃 SSS + 动态刘海/下巴投射阴影 + SS Rim + 发丝天使环 + 虹膜视差 + Stencil 透发眼眉）。
+fn desktop_material_25d_config() -> Material25DConfig {
+    Material25DConfig {
+        enabled: true,
+        light_azimuth_deg: -28.0,
+        light_elevation_deg: 34.0,
+        toon_strength: 0.26,
+        toon_softness: 0.22,
+        rim_strength: 0.52,
+        rim_temp_kelvin: 7200.0,
+        rim_radius_px: 2.0,
+        hair_angel_ring_strength: 0.40,
+        iris_parallax_strength: 0.48,
+        iris_cornea_gloss: 0.46,
+        face_sdf_strength: 0.48,
+        face_sdf_softness: 0.10,
+        cast_shadow_strength: 0.36,
+        cast_shadow_offset_px: [4.5, 8.0],
+        hair_eye_stencil_alpha: 0.80,
+        ..Material25DConfig::default()
+    }
+}
 const MAX_SOULRIG_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TTS_WAV_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WAV_FRAMES: usize = 48_000 * 300;
@@ -553,7 +579,11 @@ impl FloatingRigGlSlot {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render_with_ambient(
+                        let state_25d = Render25DState {
+                            config: desktop_material_25d_config(),
+                            ..Render25DState::default()
+                        };
+                        if let Err(err) = renderer.render_with_25d(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -562,6 +592,7 @@ impl FloatingRigGlSlot {
                             zoom,
                             DebugOverlayOptions::default(),
                             ambient,
+                            &state_25d,
                         ) {
                             if let Ok(mut e) = err_arc.lock() {
                                 *e = Some(format!("悬浮桌宠 GL 渲染异常: {err}"));
@@ -3274,6 +3305,8 @@ impl SoulRigStageController {
         let renderer_arc = Arc::clone(&self.gl_renderer);
         let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
         let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
+        let state_25d =
+            Render25DState::from_params(desktop_material_25d_config(), &self.runtime.params);
 
         let callback = egui::PaintCallback {
             rect: callback_rect,
@@ -3309,7 +3342,7 @@ impl SoulRigStageController {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render_with_ambient(
+                        if let Err(err) = renderer.render_with_25d(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -3318,6 +3351,7 @@ impl SoulRigStageController {
                             zoom,
                             DebugOverlayOptions::default(),
                             ambient,
+                            &state_25d,
                         ) {
                             if let Ok(mut e) = doc_err_arc.lock() {
                                 *e = Some(format!("SoulRig GL 渲染异常: {err}"));
@@ -3880,6 +3914,8 @@ impl SoulRigStageController {
         let renderer_arc = Arc::clone(&self.gl_renderer);
         let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
         let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
+        let state_25d =
+            Render25DState::from_params(desktop_material_25d_config(), &self.runtime.params);
 
         let callback = egui::PaintCallback {
             rect: callback_rect,
@@ -3915,7 +3951,7 @@ impl SoulRigStageController {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render_with_ambient(
+                        if let Err(err) = renderer.render_with_25d(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -3924,6 +3960,7 @@ impl SoulRigStageController {
                             zoom,
                             DebugOverlayOptions::default(),
                             ambient,
+                            &state_25d,
                         ) {
                             if let Ok(mut e) = doc_err_arc.lock() {
                                 *e = Some(format!("SoulRig GL 渲染异常: {err}"));
@@ -3992,6 +4029,8 @@ impl SoulRigStageController {
         let renderer_arc = Arc::clone(&self.gl_renderer);
         let fatal_err_arc = Arc::clone(&self.gl_context_fatal_error);
         let doc_err_arc = Arc::clone(&self.gl_doc_render_error);
+        let state_25d =
+            Render25DState::from_params(desktop_material_25d_config(), &self.runtime.params);
 
         let callback = egui::PaintCallback {
             rect: callback_rect,
@@ -4027,7 +4066,7 @@ impl SoulRigStageController {
                             pan_logical[0] * info.pixels_per_point,
                             pan_logical[1] * info.pixels_per_point,
                         ];
-                        if let Err(err) = renderer.render_with_ambient(
+                        if let Err(err) = renderer.render_with_25d(
                             gl,
                             &doc_arc,
                             &eval_arc,
@@ -4036,6 +4075,7 @@ impl SoulRigStageController {
                             zoom,
                             DebugOverlayOptions::default(),
                             ambient,
+                            &state_25d,
                         ) {
                             if let Ok(mut e) = doc_err_arc.lock() {
                                 *e = Some(format!("SoulRig GL 渲染异常: {err}"));

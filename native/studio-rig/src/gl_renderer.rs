@@ -24,6 +24,11 @@ use crate::ir::{
     ArtMesh, BlendMode, PARAM_ANGLE_X, PARAM_ANGLE_Y, PARAM_ANGLE_Z, PARAM_EYE_BALL_X,
     PARAM_EYE_BALL_Y, Point2, RenderGroup, RenderGroupMode, SemanticPart, SoulRigDocument,
 };
+pub use crate::raster::{
+    FACE_SDF_SIZE, collect_linear_data_texture_ids, compute_cast_shadow_offset_canvas,
+    dilate_color_rgba8, dilate_normal_or_aux_rgba8, generate_anime_face_sdf_map,
+    premultiply_rgba8_in_place,
+};
 use crate::{Result, RigError};
 
 // ============================================================================
@@ -165,6 +170,21 @@ pub struct Material25DConfig {
     /// 是否启用 `RGBA16F` 离屏组 FBO 合成 `RenderGroupMode::Isolated` 组
     #[serde(default = "default_true")]
     pub isolated_groups_enabled: bool,
+    /// 原神/终末地级二次元脸部 SDF 阴影图强度（`0.0..=1.0`，默认 `0.55`）
+    #[serde(default = "default_face_sdf_strength")]
+    pub face_sdf_strength: f32,
+    /// 二次元脸部 SDF 阴影交界柔和度（`0.015..=0.35`，默认 `0.08`）
+    #[serde(default = "default_face_sdf_softness")]
+    pub face_sdf_softness: f32,
+    /// 动态发丝投脸与下巴投脖阴影强度（`0.0..=1.0`，默认 `0.42`）
+    #[serde(default = "default_cast_shadow_strength")]
+    pub cast_shadow_strength: f32,
+    /// 发丝投影基准画布像素偏移 `[dx, dy]`（默认 `[5.0, 9.0]`）
+    #[serde(default = "default_cast_shadow_offset_px")]
+    pub cast_shadow_offset_px: [f32; 2],
+    /// 刘海覆眼区 Stencil 柔和透眼透明度（`0.15..=1.0`，默认 `0.78`）
+    #[serde(default = "default_hair_eye_stencil_alpha")]
+    pub hair_eye_stencil_alpha: f32,
 }
 
 fn default_true() -> bool {
@@ -206,6 +226,21 @@ fn default_iris_parallax_strength() -> f32 {
 fn default_iris_cornea_gloss() -> f32 {
     0.48
 }
+fn default_face_sdf_strength() -> f32 {
+    0.55
+}
+fn default_face_sdf_softness() -> f32 {
+    0.08
+}
+fn default_cast_shadow_strength() -> f32 {
+    0.42
+}
+fn default_cast_shadow_offset_px() -> [f32; 2] {
+    [5.0, 9.0]
+}
+fn default_hair_eye_stencil_alpha() -> f32 {
+    0.78
+}
 
 impl Default for Material25DConfig {
     fn default() -> Self {
@@ -224,6 +259,11 @@ impl Default for Material25DConfig {
             iris_parallax_strength: default_iris_parallax_strength(),
             iris_cornea_gloss: default_iris_cornea_gloss(),
             isolated_groups_enabled: true,
+            face_sdf_strength: default_face_sdf_strength(),
+            face_sdf_softness: default_face_sdf_softness(),
+            cast_shadow_strength: default_cast_shadow_strength(),
+            cast_shadow_offset_px: default_cast_shadow_offset_px(),
+            hair_eye_stencil_alpha: default_hair_eye_stencil_alpha(),
         }
     }
 }
@@ -239,6 +279,9 @@ impl Material25DConfig {
             iris_parallax_strength: 0.0,
             iris_cornea_gloss: 0.0,
             isolated_groups_enabled: true,
+            face_sdf_strength: 0.0,
+            cast_shadow_strength: 0.0,
+            hair_eye_stencil_alpha: 1.0,
             ..Self::default()
         }
     }
@@ -250,7 +293,9 @@ impl Material25DConfig {
                 || self.rim_strength > 1e-4
                 || self.hair_angel_ring_strength > 1e-4
                 || self.iris_parallax_strength > 1e-4
-                || self.iris_cornea_gloss > 1e-4)
+                || self.iris_cornea_gloss > 1e-4
+                || self.face_sdf_strength > 1e-4
+                || self.cast_shadow_strength > 1e-4)
     }
 
     /// 计算归一化主光源方向向量 `[lx, ly, lz]`（视图空间：X 右、Y 上、Z 朝向观众）。
@@ -362,6 +407,8 @@ struct CachedGlTexture {
     byte_len: usize,
     crc32: u32,
     vram_bytes: u64,
+    /// `true` 表示该纹理为非预乘线性数据（Normal/Aux），`false` 为 Premultiplied 色彩纹理
+    is_linear_data: bool,
 }
 
 struct CachedMaterialMapTex {
@@ -418,6 +465,21 @@ fn compute_doc_textures_fast_key(doc: &SoulRigDocument) -> SyncedDocFastKey {
             mix(&mut sig, (head << 16) | (mid << 8) | tail);
         }
     }
+    // 混入各网格的 normal_texture_id / aux_texture_id 引用，防止纹理角色切换时快路径漏重传
+    for m in &doc.meshes {
+        if let Some(nid) = m.normal_texture_id.as_deref() {
+            mix(&mut sig, 0x4E4F_524Du64);
+            for b in nid.as_bytes() {
+                mix(&mut sig, *b as u64);
+            }
+        }
+        if let Some(aid) = m.aux_texture_id.as_deref() {
+            mix(&mut sig, 0x4155_5831u64);
+            for b in aid.as_bytes() {
+                mix(&mut sig, *b as u64);
+            }
+        }
+    }
     SyncedDocFastKey {
         doc_ptr: doc as *const SoulRigDocument as usize,
         doc_id: doc.id.clone(),
@@ -464,6 +526,15 @@ struct MainUniforms {
     ss_rim_params: Option<glow::UniformLocation>,
     hair_params: Option<glow::UniformLocation>,
     iris_params: Option<glow::UniformLocation>,
+    // v6 3D-Game NPR 扩展 uniforms（Face SDF + Hair/Chin Cast Shadow）
+    face_sdf_tex: Option<glow::UniformLocation>,
+    cast_shadow_tex: Option<glow::UniformLocation>,
+    head_yaw_rad: Option<glow::UniformLocation>,
+    is_face_mesh: Option<glow::UniformLocation>,
+    receive_cast_shadow: Option<glow::UniformLocation>,
+    face_sdf_params: Option<glow::UniformLocation>,
+    cast_shadow_strength: Option<glow::UniformLocation>,
+    viewport_size: Option<glow::UniformLocation>,
 }
 
 struct MaskUniforms {
@@ -540,9 +611,18 @@ pub struct SoulRigGlRenderer {
     iso_tex: glow::Texture,
     iso_size: (i32, i32),
 
-    /// 1x1 默认占位法线/辅助贴图
+    /// 256×256 `R8` 程序化二次元脸部 SDF 阴影图（零外部依赖，离线生成）
+    face_sdf_tex: glow::Texture,
+
+    /// 轻量级半分辨率 `RG8` 动态投影 FBO（R=HairFront 投脸阴影，G=Face 下巴投脖阴影）
+    cast_shadow_fbo: glow::Framebuffer,
+    cast_shadow_tex: glow::Texture,
+    cast_shadow_size: (i32, i32),
+
+    /// 1x1 默认占位法线/辅助/空投影贴图
     fallback_normal_tex: glow::Texture,
     fallback_aux_tex: glow::Texture,
+    fallback_cast_shadow_tex: glow::Texture,
 
     textures: HashMap<String, CachedGlTexture>,
     material_maps: HashMap<String, CachedMaterialMapTex>,
@@ -575,7 +655,7 @@ out vec4 frag_color;
 void main() {
     float a = texture(u_tex, v_uv).a * u_opacity;
     if (a <= 0.0001) discard;
-    frag_color = vec4(a, 0.0, 0.0, a);
+    frag_color = vec4(a, a, 0.0, a);
 }
 "#;
 
@@ -639,6 +719,16 @@ uniform vec3 u_ss_rim_color;
 uniform vec2 u_ss_rim_params;  // (strength, radius_px)
 uniform vec2 u_hair_params;    // (angel_ring_strength, vertical_offset)
 uniform vec2 u_iris_params;    // (parallax_strength, cornea_gloss)
+
+// v6 3D-Game NPR uniforms (Genshin/Endfield Face SDF + Hair/Chin Cast Shadow)
+uniform sampler2D u_face_sdf_tex;
+uniform sampler2D u_cast_shadow_tex;
+uniform float u_head_yaw_rad;
+uniform int u_is_face_mesh;
+uniform int u_receive_cast_shadow;  // 0=none, 1=hair-to-face, 2=hair+chin-to-neck
+uniform vec2 u_face_sdf_params;     // (strength, softness)
+uniform float u_cast_shadow_strength;
+uniform vec2 u_viewport_size;
 
 out vec4 frag_color;
 
@@ -723,23 +813,67 @@ void main() {
             spec_weight = mix(0.35, 1.25, aux.b);
         }
 
-        // 二次元球面平滑 Toon Ramp 侧光
-        float toon_str = clamp(u_toon_params.x, 0.0, 1.0);
-        if (toon_str > 0.0001) {
-            float soft = max(u_toon_params.y, 0.03);
-            float ndotl = dot(N, L);
-            // 眼白减轻阴影对比防止眼珠发灰
-            float mat_scale = (u_material_id == 4) ? 0.35 : ((u_material_id == 1) ? 0.78 : 1.0);
-            float ramp = smoothstep(-soft, soft, ndotl + 0.06) * ao;
-            vec3 shadow_col = straight * mix(vec3(1.0), u_shadow_tint, 0.85);
-            vec3 lit_col = clamp(straight * (1.0 + 0.14 * max(ndotl, 0.0)), 0.0, 1.0);
-            vec3 shaded = mix(shadow_col, lit_col, ramp);
-            // 皮肤明暗交界处施加极细微暖橘次表面散射过渡线
-            if (u_material_id == 1) {
-                float sss_band = exp(-pow((ndotl + 0.02) / (soft * 1.15), 2.0));
-                shaded = clamp(shaded + vec3(0.14, 0.045, 0.025) * sss_band * toon_str, 0.0, 1.0);
+        // 1b. 原神/终末地级二次元 Face SDF 阴影图（脸部启用时替换通用球面 N·L，杜绝鼻梁/嘴角脏阴影）
+        float face_sdf_str = clamp(u_face_sdf_params.x, 0.0, 1.0);
+        if (u_material_id == 1 && u_is_face_mesh != 0 && face_sdf_str > 0.0001) {
+            float cy_yaw = cos(u_head_yaw_rad);
+            float sy_yaw = sin(u_head_yaw_rad);
+            // 将主光源投影并逆旋转至头部水平局部空间，联合头部偏航与光源方位驱动二分脸影
+            vec2 light_xz = normalize(vec2(L.x * cy_yaw - L.z * sy_yaw, L.x * sy_yaw + L.z * cy_yaw) + vec2(0.0, 0.0001));
+            vec2 sdf_uv = (light_xz.x >= 0.0) ? vec2(1.0 - sample_uv.x, sample_uv.y) : sample_uv;
+            float sdf_val = texture(u_face_sdf_tex, clamp(sdf_uv, vec2(0.002), vec2(0.998))).r;
+            float sdf_threshold = clamp(0.5 - light_xz.y * 0.54, -0.06, 0.98);
+            float sdf_soft = clamp(u_face_sdf_params.y, 0.015, 0.35);
+            float sdf_lit = smoothstep(sdf_threshold - sdf_soft, sdf_threshold + sdf_soft, sdf_val) * ao;
+
+            vec3 face_shadow_tint = mix(u_shadow_tint, vec3(0.894, 0.780, 0.855), 0.35);
+            vec3 face_shadow_col = straight * mix(vec3(1.0), face_shadow_tint, 0.82);
+            vec3 face_lit_col = clamp(straight * (1.0 + 0.06 * max(light_xz.y, 0.0)), 0.0, 1.0);
+            vec3 face_shaded = mix(face_shadow_col, face_lit_col, sdf_lit);
+
+            // 明暗交界暖桃色次表面散射过渡带 (#E89A82 / #E48C9E)
+            float edge_dist = (sdf_val - sdf_threshold) / max(sdf_soft * 1.45, 0.02);
+            float sss_band = exp(-edge_dist * edge_dist);
+            vec3 sss_tint = mix(vec3(0.910, 0.604, 0.510), vec3(0.894, 0.549, 0.620), 0.45);
+            face_shaded = mix(face_shaded, clamp(face_shaded * sss_tint * 1.18, 0.0, 1.0), sss_band * 0.28 * face_sdf_str);
+            straight = mix(straight, clamp(face_shaded, 0.0, 1.0), face_sdf_str);
+        } else {
+            // 二次元球面平滑 Toon Ramp 侧光
+            float toon_str = clamp(u_toon_params.x, 0.0, 1.0);
+            if (toon_str > 0.0001) {
+                float soft = max(u_toon_params.y, 0.03);
+                float ndotl = dot(N, L);
+                // 眼白减轻阴影对比防止眼珠发灰
+                float mat_scale = (u_material_id == 4) ? 0.35 : ((u_material_id == 1) ? 0.78 : 1.0);
+                float ramp = smoothstep(-soft, soft, ndotl + 0.06) * ao;
+                vec3 shadow_col = straight * mix(vec3(1.0), u_shadow_tint, 0.85);
+                vec3 lit_col = clamp(straight * (1.0 + 0.14 * max(ndotl, 0.0)), 0.0, 1.0);
+                vec3 shaded = mix(shadow_col, lit_col, ramp);
+                // 皮肤明暗交界处施加极细微暖橘次表面散射过渡线
+                if (u_material_id == 1) {
+                    float sss_band = exp(-pow((ndotl + 0.02) / (soft * 1.15), 2.0));
+                    shaded = clamp(shaded + vec3(0.14, 0.045, 0.025) * sss_band * toon_str, 0.0, 1.0);
+                }
+                straight = mix(straight, shaded, toon_str * mat_scale);
             }
-            straight = mix(straight, shaded, toon_str * mat_scale);
+        }
+
+        // 1c. 动态发丝投脸与下巴投脖 5-tap 柔边投影（仅皮肤受影，绝不弄脏异色瞳孔）
+        float cast_str = clamp(u_cast_shadow_strength, 0.0, 1.0);
+        if (u_receive_cast_shadow != 0 && cast_str > 0.0001) {
+            vec2 cs_dim = vec2(max(textureSize(u_cast_shadow_tex, 0), ivec2(1)));
+            vec2 cs_uv = (gl_FragCoord.xy - vec2(u_viewport_origin)) / max(u_viewport_size, vec2(1.0));
+            vec2 cs_step = vec2(1.6) / cs_dim;
+            vec2 half_t = vec2(0.5) / cs_dim;
+            vec2 s0 = texture(u_cast_shadow_tex, clamp(cs_uv, half_t, vec2(1.0) - half_t)).rg;
+            vec2 s1 = texture(u_cast_shadow_tex, clamp(cs_uv + vec2(cs_step.x, 0.0), half_t, vec2(1.0) - half_t)).rg;
+            vec2 s2 = texture(u_cast_shadow_tex, clamp(cs_uv - vec2(cs_step.x, 0.0), half_t, vec2(1.0) - half_t)).rg;
+            vec2 s3 = texture(u_cast_shadow_tex, clamp(cs_uv + vec2(0.0, cs_step.y), half_t, vec2(1.0) - half_t)).rg;
+            vec2 s4 = texture(u_cast_shadow_tex, clamp(cs_uv - vec2(0.0, cs_step.y), half_t, vec2(1.0) - half_t)).rg;
+            vec2 cs_avg = s0 * 0.4 + (s1 + s2 + s3 + s4) * 0.15;
+            float shadow_mask = (u_receive_cast_shadow == 2) ? max(cs_avg.r, cs_avg.g) : cs_avg.r;
+            vec3 cast_tint = mix(u_shadow_tint, vec3(0.76, 0.70, 0.86), 0.45);
+            straight *= mix(vec3(1.0), cast_tint, clamp(shadow_mask * cast_str, 0.0, 0.85));
         }
 
         // 3. 发丝各向异性天使环高光（MaterialId == Hair）
@@ -919,9 +1053,17 @@ struct GlStateSnapshot {
     blend_eq_alpha: u32,
     cull_face_enabled: bool,
     depth_test_enabled: bool,
+    stencil_test_enabled: bool,
+    stencil_func: u32,
+    stencil_ref: i32,
+    stencil_value_mask: u32,
+    stencil_writemask: u32,
+    stencil_fail: u32,
+    stencil_pass_depth_fail: u32,
+    stencil_pass_depth_pass: u32,
     program_point_size_enabled: bool,
     active_texture: u32,
-    tex_2d_slots: [Option<glow::Texture>; 5],
+    tex_2d_slots: [Option<glow::Texture>; 7],
     active_tex_2d: Option<glow::Texture>,
     vao: Option<glow::VertexArray>,
     array_buf: Option<glow::Buffer>,
@@ -933,12 +1075,14 @@ struct GlStateSnapshot {
     unpack_row_length: i32,
 }
 
-const TEX_UNITS: [u32; 5] = [
+const TEX_UNITS: [u32; 7] = [
     glow::TEXTURE0,
     glow::TEXTURE1,
     glow::TEXTURE2,
     glow::TEXTURE3,
     glow::TEXTURE4,
+    glow::TEXTURE5,
+    glow::TEXTURE6,
 ];
 
 struct GlStateGuard<'a> {
@@ -959,7 +1103,7 @@ impl<'a> GlStateGuard<'a> {
             let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
             let active_tex_2d = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
 
-            let mut tex_2d_slots = [None; 5];
+            let mut tex_2d_slots = [None; 7];
             for (slot, &unit) in tex_2d_slots.iter_mut().zip(TEX_UNITS.iter()) {
                 gl.active_texture(unit);
                 *slot = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
@@ -981,6 +1125,14 @@ impl<'a> GlStateGuard<'a> {
                 blend_eq_alpha: gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA) as u32,
                 cull_face_enabled: gl.is_enabled(glow::CULL_FACE),
                 depth_test_enabled: gl.is_enabled(glow::DEPTH_TEST),
+                stencil_test_enabled: gl.is_enabled(glow::STENCIL_TEST),
+                stencil_func: gl.get_parameter_i32(glow::STENCIL_FUNC) as u32,
+                stencil_ref: gl.get_parameter_i32(glow::STENCIL_REF),
+                stencil_value_mask: gl.get_parameter_i32(glow::STENCIL_VALUE_MASK) as u32,
+                stencil_writemask: gl.get_parameter_i32(glow::STENCIL_WRITEMASK) as u32,
+                stencil_fail: gl.get_parameter_i32(glow::STENCIL_FAIL) as u32,
+                stencil_pass_depth_fail: gl.get_parameter_i32(glow::STENCIL_PASS_DEPTH_FAIL) as u32,
+                stencil_pass_depth_pass: gl.get_parameter_i32(glow::STENCIL_PASS_DEPTH_PASS) as u32,
                 program_point_size_enabled: gl.is_enabled(glow::PROGRAM_POINT_SIZE),
                 active_texture,
                 tex_2d_slots,
@@ -1040,6 +1192,18 @@ impl Drop for GlStateGuard<'_> {
             } else {
                 gl.disable(glow::DEPTH_TEST);
             }
+            if s.stencil_test_enabled {
+                gl.enable(glow::STENCIL_TEST);
+            } else {
+                gl.disable(glow::STENCIL_TEST);
+            }
+            gl.stencil_func(s.stencil_func, s.stencil_ref, s.stencil_value_mask);
+            gl.stencil_mask(s.stencil_writemask);
+            gl.stencil_op(
+                s.stencil_fail,
+                s.stencil_pass_depth_fail,
+                s.stencil_pass_depth_pass,
+            );
             if s.program_point_size_enabled {
                 gl.enable(glow::PROGRAM_POINT_SIZE);
             } else {
@@ -1185,6 +1349,14 @@ impl SoulRigGlRenderer {
                 ss_rim_params: gl.get_uniform_location(main_program, "u_ss_rim_params"),
                 hair_params: gl.get_uniform_location(main_program, "u_hair_params"),
                 iris_params: gl.get_uniform_location(main_program, "u_iris_params"),
+                face_sdf_tex: gl.get_uniform_location(main_program, "u_face_sdf_tex"),
+                cast_shadow_tex: gl.get_uniform_location(main_program, "u_cast_shadow_tex"),
+                head_yaw_rad: gl.get_uniform_location(main_program, "u_head_yaw_rad"),
+                is_face_mesh: gl.get_uniform_location(main_program, "u_is_face_mesh"),
+                receive_cast_shadow: gl.get_uniform_location(main_program, "u_receive_cast_shadow"),
+                face_sdf_params: gl.get_uniform_location(main_program, "u_face_sdf_params"),
+                cast_shadow_strength: gl.get_uniform_location(main_program, "u_cast_shadow_strength"),
+                viewport_size: gl.get_uniform_location(main_program, "u_viewport_size"),
             };
             let mask_uniforms = MaskUniforms {
                 mvp: gl.get_uniform_location(mask_program, "u_mvp"),
@@ -1304,10 +1476,26 @@ impl SoulRigGlRenderer {
                 .map_err(|e| RigError::Render(format!("create isolated group texture failed: {e}")))?;
             cleanup.textures.push(iso_tex);
 
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            let face_sdf_tex = create_face_sdf_r8_texture(gl)?;
+            cleanup.textures.push(face_sdf_tex);
+
+            let cast_shadow_fbo = gl
+                .create_framebuffer()
+                .map_err(|e| RigError::Render(format!("create cast shadow FBO failed: {e}")))?;
+            cleanup.fbos.push(cast_shadow_fbo);
+            let cast_shadow_tex = gl
+                .create_texture()
+                .map_err(|e| RigError::Render(format!("create cast shadow texture failed: {e}")))?;
+            cleanup.textures.push(cast_shadow_tex);
+
             let fallback_normal_tex = create_1x1_rgba_texture(gl, [128, 128, 255, 255])?;
             cleanup.textures.push(fallback_normal_tex);
             let fallback_aux_tex = create_1x1_rgba_texture(gl, [128, 255, 128, 255])?;
             cleanup.textures.push(fallback_aux_tex);
+            let fallback_cast_shadow_tex = create_1x1_rgba_texture(gl, [0, 0, 0, 255])?;
+            cleanup.textures.push(fallback_cast_shadow_tex);
 
             cleanup.disarm();
             Ok(Self {
@@ -1342,8 +1530,13 @@ impl SoulRigGlRenderer {
                 iso_fbo,
                 iso_tex,
                 iso_size: (0, 0),
+                face_sdf_tex,
+                cast_shadow_fbo,
+                cast_shadow_tex,
+                cast_shadow_size: (0, 0),
                 fallback_normal_tex,
                 fallback_aux_tex,
+                fallback_cast_shadow_tex,
                 textures: HashMap::new(),
                 material_maps: HashMap::new(),
                 last_synced_doc: None,
@@ -1425,11 +1618,21 @@ impl SoulRigGlRenderer {
         } else {
             0
         };
+        let face_sdf_bytes = (FACE_SDF_SIZE as u64).saturating_mul(FACE_SDF_SIZE as u64);
+        let cast_shadow_bytes = if self.cast_shadow_size.0 > 0 && self.cast_shadow_size.1 > 0 {
+            (self.cast_shadow_size.0 as u64)
+                .saturating_mul(self.cast_shadow_size.1 as u64)
+                .saturating_mul(2)
+        } else {
+            0
+        };
         tex_bytes
             .saturating_add(map_bytes)
             .saturating_add(mask_bytes)
             .saturating_add(depth_bytes)
             .saturating_add(iso_bytes)
+            .saturating_add(face_sdf_bytes)
+            .saturating_add(cast_shadow_bytes)
     }
 
     /// `estimated_vram_bytes` 的简写别名。
@@ -1462,6 +1665,7 @@ impl SoulRigGlRenderer {
             return Ok(());
         }
 
+        let (normal_ids, aux_ids) = collect_linear_data_texture_ids(doc);
         let mut active_ids: HashSet<&str> = HashSet::with_capacity(doc.textures.len());
         for t in &doc.textures {
             if t.png_bytes.is_empty() {
@@ -1473,15 +1677,18 @@ impl SoulRigGlRenderer {
                 continue;
             }
             active_ids.insert(t.id.as_str());
+            let is_normal = normal_ids.contains(&t.id);
+            let is_aux = aux_ids.contains(&t.id);
+            let is_linear_data = is_normal || is_aux;
+
             let mut hasher = Crc32::new();
             hasher.update(&t.png_bytes);
             let crc = hasher.finalize();
             let byte_len = t.png_bytes.len();
 
-            let up_to_date = self
-                .textures
-                .get(&t.id)
-                .is_some_and(|c| c.byte_len == byte_len && c.crc32 == crc);
+            let up_to_date = self.textures.get(&t.id).is_some_and(|c| {
+                c.byte_len == byte_len && c.crc32 == crc && c.is_linear_data == is_linear_data
+            });
             if up_to_date {
                 continue;
             }
@@ -1491,14 +1698,15 @@ impl SoulRigGlRenderer {
                 .to_rgba8();
             let w = img.width() as i32;
             let h = img.height() as i32;
-            let mut pm = img.into_raw();
-            // 转换为 Premultiplied Alpha RGBA8
-            for chunk in pm.chunks_exact_mut(4) {
-                let a = chunk[3] as u32;
-                chunk[0] = ((chunk[0] as u32 * a + 127) / 255) as u8;
-                chunk[1] = ((chunk[1] as u32 * a + 127) / 255) as u8;
-                chunk[2] = ((chunk[2] as u32 * a + 127) / 255) as u8;
-            }
+            let mut upload_rgba = img.into_raw();
+            // Normal/Aux 严格跳过 Premultiply 并做 4px 边缘扩张；Color 先做 4px Alpha Bleed 再 Premultiply
+            prepare_texture_rgba8_for_gl(
+                &mut upload_rgba,
+                w.max(0) as usize,
+                h.max(0) as usize,
+                is_normal,
+                is_aux,
+            );
 
             unsafe {
                 let handle = if let Some(existing) = self.textures.get(&t.id) {
@@ -1534,7 +1742,7 @@ impl SoulRigGlRenderer {
                     0,
                     glow::RGBA,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&pm)),
+                    glow::PixelUnpackData::Slice(Some(&upload_rgba)),
                 );
                 gl.generate_mipmap(glow::TEXTURE_2D);
                 let vram_bytes =
@@ -1546,6 +1754,7 @@ impl SoulRigGlRenderer {
                         byte_len,
                         crc32: crc,
                         vram_bytes,
+                        is_linear_data,
                     },
                 );
             }
@@ -1600,6 +1809,7 @@ impl SoulRigGlRenderer {
                     maps.width,
                     maps.height,
                     normal_bytes,
+                    [128, 128, 255, 255],
                     &mut entry.normal,
                 )?;
             }
@@ -1617,6 +1827,7 @@ impl SoulRigGlRenderer {
                     maps.width,
                     maps.height,
                     aux_bytes,
+                    [0, 255, 128, 255],
                     &mut entry.aux,
                 )?;
             }
@@ -1784,6 +1995,59 @@ impl SoulRigGlRenderer {
         Ok(())
     }
 
+    /// 确保半分辨率 `RG8` 动态投影 FBO（R=发丝投脸，G=下巴投脖）就绪，显存极省且自带柔边过滤。
+    fn ensure_cast_shadow_fbo(&mut self, gl: &glow::Context, width: i32, height: i32) -> Result<()> {
+        let w = ((width + 1) / 2).max(1);
+        let h = ((height + 1) / 2).max(1);
+        if self.cast_shadow_size == (w, h) {
+            return Ok(());
+        }
+        unsafe {
+            gl.active_texture(glow::TEXTURE6);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.cast_shadow_tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RG8 as i32,
+                w,
+                h,
+                0,
+                glow::RG,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.cast_shadow_fbo));
+            gl.framebuffer_texture_2d(
+                glow::DRAW_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(self.cast_shadow_tex),
+                0,
+            );
+            let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                return Err(RigError::Render(format!(
+                    "Dynamic Cast Shadow FBO incomplete: status {status:#x}"
+                )));
+            }
+        }
+        self.cast_shadow_size = (w, h);
+        Ok(())
+    }
+
     /// 渲染当前已求值帧到当前绑定的 OpenGL Framebuffer 指定视口，严格保护并恢复 GL 状态。
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -1850,6 +2114,7 @@ impl SoulRigGlRenderer {
         let cfg = state_25d.config;
         let shading_25d = cfg.is_shading_active();
         let need_depth_pass = shading_25d && cfg.rim_strength > 1e-4;
+        let need_cast_shadow_pass = shading_25d && cfg.cast_shadow_strength > 0.001;
 
         // 预建文档查表（零拷贝引用）
         let art_by_id: HashMap<&str, &ArtMesh> = doc
@@ -1889,6 +2154,9 @@ impl SoulRigGlRenderer {
             self.ensure_mask_fbo(gl, viewport.width, viewport.height)?;
             if need_depth_pass {
                 self.ensure_depth_fbo(gl, viewport.width, viewport.height)?;
+            }
+            if need_cast_shadow_pass {
+                self.ensure_cast_shadow_fbo(gl, viewport.width, viewport.height)?;
             }
             if !iso_groups.is_empty() {
                 self.ensure_iso_fbo(gl, viewport.width, viewport.height)?;
@@ -1973,6 +2241,35 @@ impl SoulRigGlRenderer {
                 }
             }
 
+            // 预计算 2.5D 帧级常量
+            let light_dir = cfg.light_dir();
+            let ss_rim_rgb = cfg.rim_color_rgb();
+            let head_rot_rad = [
+                state_25d.head_angles_deg[0].clamp(-45.0, 45.0).to_radians(),
+                state_25d.head_angles_deg[1].clamp(-45.0, 45.0).to_radians(),
+                state_25d.head_angles_deg[2].clamp(-45.0, 45.0).to_radians(),
+            ];
+            let eye_gaze = [
+                state_25d.eye_gaze[0].clamp(-1.0, 1.0),
+                state_25d.eye_gaze[1].clamp(-1.0, 1.0),
+            ];
+
+            // ================================================================
+            // Pass 1b：轻量级动态发丝投脸 (R) & 下巴投脖 (G) 阴影遮罩 Pass
+            // ================================================================
+            if need_cast_shadow_pass {
+                self.render_cast_shadow_pass(
+                    gl,
+                    evaluated,
+                    &art_by_id,
+                    &mvp,
+                    light_dir,
+                    cfg.cast_shadow_offset_px,
+                    &mut vertex_scratch,
+                    &mut index_scratch,
+                );
+            }
+
             // 切回主目标 Framebuffer 与状态
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
             gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
@@ -1988,18 +2285,28 @@ impl SoulRigGlRenderer {
             gl.enable(glow::BLEND);
             gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
 
-            // 预计算 2.5D 帧级常量
-            let light_dir = cfg.light_dir();
-            let ss_rim_rgb = cfg.rim_color_rgb();
-            let head_rot_rad = [
-                state_25d.head_angles_deg[0].clamp(-45.0, 45.0).to_radians(),
-                state_25d.head_angles_deg[1].clamp(-45.0, 45.0).to_radians(),
-                state_25d.head_angles_deg[2].clamp(-45.0, 45.0).to_radians(),
-            ];
-            let eye_gaze = [
-                state_25d.eye_gaze[0].clamp(-1.0, 1.0),
-                state_25d.eye_gaze[1].clamp(-1.0, 1.0),
-            ];
+            // 若当前目标 FBO 具备 Stencil Buffer 且启用了刘海透眼，仅在视口区域清零 Stencil
+            let use_eye_stencil = shading_25d
+                && cfg.hair_eye_stencil_alpha < 0.999
+                && detect_draw_fbo_has_stencil(gl, target_fbo);
+            if use_eye_stencil {
+                gl.enable(glow::SCISSOR_TEST);
+                gl.scissor(viewport.x, viewport.y, viewport.width, viewport.height);
+                gl.stencil_mask(0xFF);
+                gl.clear_stencil(0);
+                gl.clear(glow::STENCIL_BUFFER_BIT);
+                if orig_scissor {
+                    gl.scissor(
+                        orig_scissor_box[0],
+                        orig_scissor_box[1],
+                        orig_scissor_box[2],
+                        orig_scissor_box[3],
+                    );
+                } else {
+                    gl.disable(glow::SCISSOR_TEST);
+                }
+            }
+            gl.disable(glow::STENCIL_TEST);
 
             // ================================================================
             // Pass 2：主色彩渲染（支持 Isolated 离屏组 RGBA16F 自动切分合成）
@@ -2065,9 +2372,9 @@ impl SoulRigGlRenderer {
                             gl.disable(glow::SCISSOR_TEST);
                             gl.viewport(0, 0, viewport.width, viewport.height);
                         }
-                        let mat_id = art
-                            .map(|a| MaterialId::from_semantic(a.semantic))
-                            .unwrap_or(MaterialId::Standard);
+                        let semantic = art.map(|a| a.semantic).unwrap_or(SemanticPart::Unknown);
+                        let mat_id = MaterialId::from_semantic(semantic);
+                        gl.disable(glow::STENCIL_TEST);
                         self.draw_single_main_mesh(
                             gl,
                             doc,
@@ -2078,11 +2385,14 @@ impl SoulRigGlRenderer {
                             !local.mask_meshes.is_empty(),
                             local.invert_mask,
                             (0, 0),
+                            (viewport.width, viewport.height),
                             &mvp,
                             ambient,
                             shading_25d,
+                            semantic,
                             mat_id,
                             need_depth_pass,
+                            need_cast_shadow_pass,
                             mesh_depth_base(idx, mesh.depth_bias),
                             light_dir,
                             head_rot_rad,
@@ -2189,34 +2499,146 @@ impl SoulRigGlRenderer {
                         );
                     }
 
-                    let mat_id = art_by_id
+                    let semantic = art_by_id
                         .get(mesh.mesh_id.as_str())
-                        .map(|a| MaterialId::from_semantic(a.semantic))
-                        .unwrap_or(MaterialId::Standard);
-                    self.draw_single_main_mesh(
-                        gl,
-                        doc,
-                        mesh,
-                        mesh.opacity,
-                        mesh.multiply_color,
-                        mesh.screen_color,
-                        use_mask,
-                        mesh.invert_mask,
-                        (viewport.x, viewport.y),
-                        &mvp,
-                        ambient,
-                        shading_25d,
-                        mat_id,
-                        need_depth_pass,
-                        mesh_depth_base(idx, mesh.depth_bias),
-                        light_dir,
-                        head_rot_rad,
-                        eye_gaze,
-                        cfg,
-                        ss_rim_rgb,
-                        &mut vertex_scratch,
-                        &mut index_scratch,
-                    );
+                        .map(|a| a.semantic)
+                        .unwrap_or(SemanticPart::Unknown);
+                    let mat_id = MaterialId::from_semantic(semantic);
+                    let marks_eye = semantic.is_eye_iris()
+                        || semantic.is_eye_pupil()
+                        || semantic.is_eye_highlight()
+                        || semantic.is_eye_white()
+                        || semantic.is_eye_sclera_shadow();
+                    let is_hair_bang =
+                        semantic.is_hair_front() && semantic != SemanticPart::Ahoge;
+
+                    if use_eye_stencil && marks_eye {
+                        // 在眼部虹膜/瞳孔/高光/眼白实心区域写入 Stencil = 1，保护异色瞳不被前发糊死
+                        gl.enable(glow::STENCIL_TEST);
+                        gl.stencil_func(glow::ALWAYS, 1, 0xFF);
+                        gl.stencil_op(glow::KEEP, glow::KEEP, glow::REPLACE);
+                        gl.stencil_mask(0xFF);
+                        self.draw_single_main_mesh(
+                            gl,
+                            doc,
+                            mesh,
+                            mesh.opacity,
+                            mesh.multiply_color,
+                            mesh.screen_color,
+                            use_mask,
+                            mesh.invert_mask,
+                            (viewport.x, viewport.y),
+                            (viewport.width, viewport.height),
+                            &mvp,
+                            ambient,
+                            shading_25d,
+                            semantic,
+                            mat_id,
+                            need_depth_pass,
+                            need_cast_shadow_pass,
+                            mesh_depth_base(idx, mesh.depth_bias),
+                            light_dir,
+                            head_rot_rad,
+                            eye_gaze,
+                            cfg,
+                            ss_rim_rgb,
+                            &mut vertex_scratch,
+                            &mut index_scratch,
+                        );
+                        gl.disable(glow::STENCIL_TEST);
+                    } else if use_eye_stencil && is_hair_bang {
+                        // Pass A: 非眼部区域保持完整不透明度
+                        gl.enable(glow::STENCIL_TEST);
+                        gl.stencil_mask(0x00);
+                        gl.stencil_op(glow::KEEP, glow::KEEP, glow::KEEP);
+                        gl.stencil_func(glow::NOTEQUAL, 1, 0xFF);
+                        self.draw_single_main_mesh(
+                            gl,
+                            doc,
+                            mesh,
+                            mesh.opacity,
+                            mesh.multiply_color,
+                            mesh.screen_color,
+                            use_mask,
+                            mesh.invert_mask,
+                            (viewport.x, viewport.y),
+                            (viewport.width, viewport.height),
+                            &mvp,
+                            ambient,
+                            shading_25d,
+                            semantic,
+                            mat_id,
+                            need_depth_pass,
+                            need_cast_shadow_pass,
+                            mesh_depth_base(idx, mesh.depth_bias),
+                            light_dir,
+                            head_rot_rad,
+                            eye_gaze,
+                            cfg,
+                            ss_rim_rgb,
+                            &mut vertex_scratch,
+                            &mut index_scratch,
+                        );
+                        // Pass B: 眼部区域采用 anime eye-through-hair 柔和透眼透明度
+                        gl.stencil_func(glow::EQUAL, 1, 0xFF);
+                        self.draw_single_main_mesh(
+                            gl,
+                            doc,
+                            mesh,
+                            mesh.opacity * cfg.hair_eye_stencil_alpha.clamp(0.15, 1.0),
+                            mesh.multiply_color,
+                            mesh.screen_color,
+                            use_mask,
+                            mesh.invert_mask,
+                            (viewport.x, viewport.y),
+                            (viewport.width, viewport.height),
+                            &mvp,
+                            ambient,
+                            shading_25d,
+                            semantic,
+                            mat_id,
+                            need_depth_pass,
+                            need_cast_shadow_pass,
+                            mesh_depth_base(idx, mesh.depth_bias),
+                            light_dir,
+                            head_rot_rad,
+                            eye_gaze,
+                            cfg,
+                            ss_rim_rgb,
+                            &mut vertex_scratch,
+                            &mut index_scratch,
+                        );
+                        gl.disable(glow::STENCIL_TEST);
+                    } else {
+                        gl.disable(glow::STENCIL_TEST);
+                        self.draw_single_main_mesh(
+                            gl,
+                            doc,
+                            mesh,
+                            mesh.opacity,
+                            mesh.multiply_color,
+                            mesh.screen_color,
+                            use_mask,
+                            mesh.invert_mask,
+                            (viewport.x, viewport.y),
+                            (viewport.width, viewport.height),
+                            &mvp,
+                            ambient,
+                            shading_25d,
+                            semantic,
+                            mat_id,
+                            need_depth_pass,
+                            need_cast_shadow_pass,
+                            mesh_depth_base(idx, mesh.depth_bias),
+                            light_dir,
+                            head_rot_rad,
+                            eye_gaze,
+                            cfg,
+                            ss_rim_rgb,
+                            &mut vertex_scratch,
+                            &mut index_scratch,
+                        );
+                    }
                 }
             }
 
@@ -2414,6 +2836,97 @@ impl SoulRigGlRenderer {
         *cached_mask_key = Some(key);
     }
 
+    /// 渲染轻量级半分辨率 `RG8` 动态投影 Pass：
+    /// - R 通道：偏移后的 `HairFront*` 网格轮廓，投射到脸部与脖颈；
+    /// - G 通道：略微下移的 `Face` 网格轮廓，仅投射到脖颈（形成动态下巴投影，绝不污染脸部自身）。
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_cast_shadow_pass(
+        &mut self,
+        gl: &glow::Context,
+        evaluated: &EvaluatedFrame,
+        art_by_id: &HashMap<&str, &ArtMesh>,
+        mvp: &[f32; 16],
+        light_dir: [f32; 3],
+        base_offset_px: [f32; 2],
+        vertex_scratch: &mut Vec<f32>,
+        index_scratch: &mut Vec<u32>,
+    ) {
+        let (cw, ch) = self.cast_shadow_size;
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
+        let [cs_dx, cs_dy] = compute_cast_shadow_offset_canvas(light_dir, base_offset_px);
+        let hair_mvp = build_offset_mvp(mvp, cs_dx, cs_dy);
+        let chin_mvp = build_offset_mvp(mvp, cs_dx * 0.35, cs_dy.abs() * 0.85 + 6.0);
+
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.cast_shadow_fbo));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.viewport(0, 0, cw, ch);
+            gl.color_mask(true, true, true, true);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.enable(glow::BLEND);
+            gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            );
+            gl.use_program(Some(self.mask_program));
+            gl.uniform_1_i32(self.mask_uniforms.tex.as_ref(), 0);
+            gl.bind_vertex_array(Some(self.mesh_vao));
+
+            // R 通道：HairFront* 投脸阴影
+            gl.color_mask(true, false, false, false);
+            gl.uniform_matrix_4_f32_slice(self.mask_uniforms.mvp.as_ref(), false, &hair_mvp);
+            for mesh in &evaluated.meshes {
+                if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
+                    continue;
+                }
+                let semantic = art_by_id
+                    .get(mesh.mesh_id.as_str())
+                    .map(|a| a.semantic)
+                    .unwrap_or(SemanticPart::Unknown);
+                if !semantic.is_hair_front() {
+                    continue;
+                }
+                if let Some(tex_handle) = self.textures.get(&mesh.texture_id).map(|t| t.handle) {
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex_handle));
+                    gl.uniform_1_f32(self.mask_uniforms.opacity.as_ref(), mesh.opacity);
+                    self.upload_and_draw_pooled_mesh(gl, mesh, vertex_scratch, index_scratch);
+                }
+            }
+
+            // G 通道：Face 下移轮廓 -> 下巴投脖阴影
+            gl.color_mask(false, true, false, false);
+            gl.uniform_matrix_4_f32_slice(self.mask_uniforms.mvp.as_ref(), false, &chin_mvp);
+            for mesh in &evaluated.meshes {
+                if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
+                    continue;
+                }
+                let semantic = art_by_id
+                    .get(mesh.mesh_id.as_str())
+                    .map(|a| a.semantic)
+                    .unwrap_or(SemanticPart::Unknown);
+                if semantic != SemanticPart::Face {
+                    continue;
+                }
+                if let Some(tex_handle) = self.textures.get(&mesh.texture_id).map(|t| t.handle) {
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex_handle));
+                    gl.uniform_1_f32(self.mask_uniforms.opacity.as_ref(), mesh.opacity);
+                    self.upload_and_draw_pooled_mesh(gl, mesh, vertex_scratch, index_scratch);
+                }
+            }
+
+            gl.color_mask(true, true, true, true);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_single_main_mesh(
         &mut self,
@@ -2426,11 +2939,14 @@ impl SoulRigGlRenderer {
         use_mask: bool,
         invert_mask: bool,
         viewport_origin: (i32, i32),
+        viewport_size: (i32, i32),
         mvp: &[f32; 16],
         ambient: AmbientLightConfig,
         shading_25d: bool,
+        semantic: SemanticPart,
         material_id: MaterialId,
         has_depth_pass: bool,
+        has_cast_shadow_pass: bool,
         depth_base: f32,
         light_dir: [f32; 3],
         head_rot_rad: [f32; 3],
@@ -2501,6 +3017,21 @@ impl SoulRigGlRenderer {
                 }),
             );
             gl.uniform_1_i32(self.main_uniforms.depth_tex.as_ref(), 4);
+
+            gl.active_texture(glow::TEXTURE5);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.face_sdf_tex));
+            gl.uniform_1_i32(self.main_uniforms.face_sdf_tex.as_ref(), 5);
+
+            gl.active_texture(glow::TEXTURE6);
+            gl.bind_texture(
+                glow::TEXTURE_2D,
+                Some(if has_cast_shadow_pass {
+                    self.cast_shadow_tex
+                } else {
+                    self.fallback_cast_shadow_tex
+                }),
+            );
+            gl.uniform_1_i32(self.main_uniforms.cast_shadow_tex.as_ref(), 6);
 
             gl.uniform_1_f32(self.main_uniforms.opacity.as_ref(), opacity);
             gl.uniform_4_f32_slice(self.main_uniforms.multiply_color.as_ref(), &multiply_color);
@@ -2581,6 +3112,38 @@ impl SoulRigGlRenderer {
                     self.main_uniforms.iris_params.as_ref(),
                     cfg.iris_parallax_strength.clamp(0.0, 1.5),
                     cfg.iris_cornea_gloss.clamp(0.0, 1.5),
+                );
+                gl.uniform_1_f32(self.main_uniforms.head_yaw_rad.as_ref(), head_rot_rad[0]);
+                gl.uniform_1_i32(
+                    self.main_uniforms.is_face_mesh.as_ref(),
+                    i32::from(semantic == SemanticPart::Face),
+                );
+                let receive_cs = if !has_cast_shadow_pass {
+                    0
+                } else if semantic == SemanticPart::Neck {
+                    2
+                } else if matches!(
+                    semantic,
+                    SemanticPart::Face | SemanticPart::Blush | SemanticPart::Nose
+                ) {
+                    1
+                } else {
+                    0
+                };
+                gl.uniform_1_i32(self.main_uniforms.receive_cast_shadow.as_ref(), receive_cs);
+                gl.uniform_2_f32(
+                    self.main_uniforms.face_sdf_params.as_ref(),
+                    cfg.face_sdf_strength.clamp(0.0, 1.0),
+                    cfg.face_sdf_softness.clamp(0.015, 0.35),
+                );
+                gl.uniform_1_f32(
+                    self.main_uniforms.cast_shadow_strength.as_ref(),
+                    cfg.cast_shadow_strength.clamp(0.0, 1.0),
+                );
+                gl.uniform_2_f32(
+                    self.main_uniforms.viewport_size.as_ref(),
+                    viewport_size.0.max(1) as f32,
+                    viewport_size.1.max(1) as f32,
                 );
             }
 
@@ -2739,8 +3302,12 @@ impl SoulRigGlRenderer {
             gl.delete_texture(self.depth_tex);
             gl.delete_framebuffer(self.iso_fbo);
             gl.delete_texture(self.iso_tex);
+            gl.delete_texture(self.face_sdf_tex);
+            gl.delete_framebuffer(self.cast_shadow_fbo);
+            gl.delete_texture(self.cast_shadow_tex);
             gl.delete_texture(self.fallback_normal_tex);
             gl.delete_texture(self.fallback_aux_tex);
+            gl.delete_texture(self.fallback_cast_shadow_tex);
             gl.delete_vertex_array(self.mesh_vao);
             gl.delete_buffer(self.mesh_vbo);
             gl.delete_buffer(self.mesh_ebo);
@@ -2938,12 +3505,109 @@ unsafe fn create_1x1_rgba_texture(gl: &glow::Context, rgba: [u8; 4]) -> Result<g
     }
 }
 
+/// 按纹理用途执行上传前 RGBA8 像素预处理：
+/// - `is_normal` / `is_aux`：**严禁 Premultiply Alpha**，改用 4px 边缘值扩张并置 `alpha = 255`；
+/// - 普通 Color 纹理：先做 4px Color Dilation（Alpha Bleed）再执行 Premultiplied Alpha。
+pub fn prepare_texture_rgba8_for_gl(
+    raw: &mut [u8],
+    width: usize,
+    height: usize,
+    is_normal: bool,
+    is_aux: bool,
+) {
+    if is_normal || is_aux {
+        let default_rgba = if is_normal {
+            [128, 128, 255, 255]
+        } else {
+            [0, 255, 128, 255]
+        };
+        dilate_normal_or_aux_rgba8(raw, width, height, 4, default_rgba);
+    } else {
+        dilate_color_rgba8(raw, width, height, 4);
+        premultiply_rgba8_in_place(raw);
+    }
+}
+
+/// 生成并上传 256×256 单通道 `R8` 程序化二次元 Face SDF Shadow Map（零外部文件依赖）。
+unsafe fn create_face_sdf_r8_texture(gl: &glow::Context) -> Result<glow::Texture> {
+    let sdf_data = generate_anime_face_sdf_map();
+    unsafe {
+        let tex = gl
+            .create_texture()
+            .map_err(|e| RigError::Render(format!("create face SDF texture failed: {e}")))?;
+        gl.active_texture(glow::TEXTURE5);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_S,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_WRAP_T,
+            glow::CLAMP_TO_EDGE as i32,
+        );
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::R8 as i32,
+            FACE_SDF_SIZE as i32,
+            FACE_SDF_SIZE as i32,
+            0,
+            glow::RED,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&sdf_data)),
+        );
+        Ok(tex)
+    }
+}
+
+/// 构造在画布空间平移 `(dx, dy)` 像素的正交投影矩阵（专供动态 Cast Shadow 偏移渲染，零顶点修改）。
+#[inline]
+pub fn build_offset_mvp(base_mvp: &[f32; 16], dx_canvas: f32, dy_canvas: f32) -> [f32; 16] {
+    let mut m = *base_mvp;
+    m[12] += base_mvp[0] * dx_canvas;
+    m[13] += base_mvp[5] * dy_canvas;
+    m
+}
+
+/// 安全探测当前绘制目标 Framebuffer 是否具备 Stencil Buffer（兼容 OpenGL 3.3 Core Profile）。
+unsafe fn detect_draw_fbo_has_stencil(
+    gl: &glow::Context,
+    target_fbo: Option<glow::Framebuffer>,
+) -> bool {
+    unsafe {
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target_fbo);
+        let has = if target_fbo.is_none() {
+            let bits = gl.get_framebuffer_attachment_parameter_i32(
+                glow::DRAW_FRAMEBUFFER,
+                glow::STENCIL,
+                glow::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
+            );
+            bits > 0
+        } else {
+            let obj_type = gl.get_framebuffer_attachment_parameter_i32(
+                glow::DRAW_FRAMEBUFFER,
+                glow::STENCIL_ATTACHMENT,
+                glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+            ) as u32;
+            obj_type != glow::NONE
+        };
+        // 清空极端驱动下查询默认缓冲可能留下的无害 GL error
+        while gl.get_error() != glow::NO_ERROR {}
+        has
+    }
+}
+
 fn upload_or_update_raw_rgba_tex(
     gl: &glow::Context,
     unit: u32,
     width: u32,
     height: u32,
     rgba: &[u8],
+    default_rgba: [u8; 4],
     slot: &mut Option<CachedGlTexture>,
 ) -> Result<()> {
     let mut hasher = Crc32::new();
@@ -2956,6 +3620,15 @@ fn upload_or_update_raw_rgba_tex(
     {
         return Ok(());
     }
+    let has_zero_alpha = rgba.chunks_exact(4).any(|c| c[3] == 0);
+    let dilated_buf = if has_zero_alpha {
+        let mut copy = rgba.to_vec();
+        dilate_normal_or_aux_rgba8(&mut copy, width as usize, height as usize, 4, default_rgba);
+        Some(copy)
+    } else {
+        None
+    };
+    let upload_slice = dilated_buf.as_deref().unwrap_or(rgba);
     unsafe {
         let handle = if let Some(existing) = slot.as_ref() {
             existing.handle
@@ -2990,7 +3663,7 @@ fn upload_or_update_raw_rgba_tex(
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(rgba)),
+            glow::PixelUnpackData::Slice(Some(upload_slice)),
         );
         gl.generate_mipmap(glow::TEXTURE_2D);
         let vram_bytes = estimate_rgba8_mipmapped_vram_bytes(width, height);
@@ -2999,6 +3672,7 @@ fn upload_or_update_raw_rgba_tex(
             byte_len,
             crc32: crc,
             vram_bytes,
+            is_linear_data: true,
         });
     }
     Ok(())
@@ -3344,5 +4018,158 @@ mod tests {
         assert!(mvp[0] > 0.0 && mvp[5] < 0.0);
         assert!((mvp[12] - (-1.0)).abs() < 1e-5);
         assert!((mvp[13] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_normal_and_aux_textures_bypass_premultiply_and_dilate_cleanly() {
+        // 16x16 测试法线图：中间 4x4 (6..10) 是有效斜向法线 (180, 110, 240, 255)，外圈全透明黑 (0, 0, 0, 0)
+        let w = 16usize;
+        let h = 16usize;
+        let mut normal_raw = vec![0u8; w * h * 4];
+        for y in 6..10 {
+            for x in 6..10 {
+                let i = (y * w + x) * 4;
+                normal_raw[i..i + 4].copy_from_slice(&[180, 110, 240, 255]);
+            }
+        }
+        // 同时给一个低 alpha 有效边界像素 (x=5, y=7)，验证绝不会被 premultiply 乘黑！
+        let low_a_idx = (7 * w + 5) * 4;
+        normal_raw[low_a_idx..low_a_idx + 4].copy_from_slice(&[160, 128, 250, 16]);
+
+        prepare_texture_rgba8_for_gl(&mut normal_raw, w, h, true, false);
+
+        // 1. 低 alpha 有效边界像素保留原法线 RGB，不被 premultiply 乘黑，且 alpha=255
+        assert_eq!(
+            &normal_raw[low_a_idx..low_a_idx + 4],
+            &[160, 128, 250, 255],
+            "normal texture must bypass alpha premultiplication"
+        );
+        // 2. 紧邻前景的透明边（x=10, y=7，距离 1px）被扩张为近邻法线，非零黑！
+        let edge_idx = (7 * w + 10) * 4;
+        assert_eq!(&normal_raw[edge_idx..edge_idx + 4], &[180, 110, 240, 255]);
+        // 3. 远端空白角落 (0, 0)（距离 > 4px）填充中性法线 [128, 128, 255, 255]，永不归零
+        assert_eq!(&normal_raw[0..4], &[128, 128, 255, 255]);
+        // 4. 全图无任何 alpha != 255 或纯黑 [0,0,0] 像素
+        for px in normal_raw.chunks_exact(4) {
+            assert_eq!(px[3], 255);
+            assert!(px[2] >= 200, "normal Z channel must stay valid, got {px:?}");
+        }
+
+        // Aux 贴图同样跳过 premultiply 并保持 alpha=255
+        let mut aux_raw = vec![0u8; w * h * 4];
+        let mid = (7 * w + 7) * 4;
+        aux_raw[mid..mid + 4].copy_from_slice(&[200, 220, 180, 20]);
+        prepare_texture_rgba8_for_gl(&mut aux_raw, w, h, false, true);
+        assert_eq!(&aux_raw[mid..mid + 4], &[200, 220, 180, 255]);
+        assert_eq!(&aux_raw[0..4], &[0, 255, 128, 255]);
+    }
+
+    #[test]
+    fn test_color_dilation_fills_transparent_border_rgb_without_changing_alpha() {
+        let w = 10usize;
+        let h = 10usize;
+        let mut raw = vec![0u8; w * h * 4];
+        for y in 4..6 {
+            for x in 4..6 {
+                let i = (y * w + x) * 4;
+                raw[i..i + 4].copy_from_slice(&[240, 120, 80, 255]);
+            }
+        }
+        dilate_color_rgba8(&mut raw, w, h, 4);
+
+        // 1px~4px 透明边均被填充为 [240, 120, 80] 且 alpha 严格保持 0
+        for dist in 1..=4usize {
+            let idx = (4 * w + (4 - dist)) * 4;
+            assert_eq!(
+                &raw[idx..idx + 3],
+                &[240, 120, 80],
+                "transparent border at dist={dist} must inherit opaque neighbor RGB"
+            );
+            assert_eq!(
+                raw[idx + 3],
+                0,
+                "color dilation must never modify original alpha == 0"
+            );
+        }
+        // 不透明中心保持原值不变
+        let c = (4 * w + 4) * 4;
+        assert_eq!(&raw[c..c + 4], &[240, 120, 80, 255]);
+    }
+
+    #[test]
+    fn test_generate_anime_face_sdf_map_symmetry_and_smooth_gradient() {
+        let sdf = generate_anime_face_sdf_map();
+        assert_eq!(sdf.len(), FACE_SDF_SIZE * FACE_SDF_SIZE);
+
+        // 验证全动态范围 [0, 255] 与严格水平互补对称：sdf(x, y) + sdf(255 - x, y) == 255
+        let min_v = *sdf.iter().min().unwrap();
+        let max_v = *sdf.iter().max().unwrap();
+        assert!(min_v <= 2, "SDF min should approach 0, got {min_v}");
+        assert!(max_v >= 253, "SDF max should approach 255, got {max_v}");
+
+        for py in [32usize, 96, 128, 160, 224] {
+            let row = py * FACE_SDF_SIZE;
+            for px in 0..FACE_SDF_SIZE {
+                let a = sdf[row + px] as i32;
+                let b = sdf[row + (FACE_SDF_SIZE - 1 - px)] as i32;
+                assert!(
+                    (a + b - 255).abs() <= 1,
+                    "row {py} px {px}: expected complementary symmetry a+b==255, got {a}+{b}"
+                );
+            }
+            // 从左脸颊 -> 中心鼻梁 -> 右脸颊单调平滑递减
+            let left_cheek = sdf[row + 24];
+            let center = sdf[row + 128];
+            let right_cheek = sdf[row + 231];
+            assert!(
+                left_cheek > center + 50 && center > right_cheek + 50,
+                "row {py} must have clean cheek-to-center gradient: L={left_cheek}, C={center}, R={right_cheek}"
+            );
+            for px in 1..FACE_SDF_SIZE {
+                let prev = sdf[row + px - 1];
+                let cur = sdf[row + px];
+                assert!(
+                    cur <= prev.saturating_add(1),
+                    "row {py} px {px} must decrease smoothly without spikes: {prev} -> {cur}"
+                );
+                assert!(
+                    prev.saturating_sub(cur) <= 8,
+                    "row {py} px {px} step too steep (not smooth): {prev} -> {cur}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_v6_npr_shader_contracts_and_material_config_defaults() {
+        // GLSL 330 源码契约：Face SDF + Dynamic Cast Shadow + Head Yaw
+        assert!(MAIN_FRAG_SRC.contains("#version 330 core"));
+        assert!(MAIN_FRAG_SRC.contains("u_face_sdf_tex"));
+        assert!(MAIN_FRAG_SRC.contains("u_cast_shadow_tex"));
+        assert!(MAIN_FRAG_SRC.contains("u_head_yaw_rad"));
+        assert!(MAIN_FRAG_SRC.contains("u_cast_shadow_strength"));
+        assert!(MAIN_FRAG_SRC.contains("u_viewport_size"));
+        assert!(MAIN_FRAG_SRC.contains("1.0 - sample_uv.x"));
+
+        // Material25DConfig 新增字段默认值与 serde 向后兼容
+        let cfg = Material25DConfig::default();
+        assert!((cfg.face_sdf_strength - 0.55).abs() < 1e-5);
+        assert!((cfg.face_sdf_softness - 0.08).abs() < 1e-5);
+        assert!((cfg.cast_shadow_strength - 0.42).abs() < 1e-5);
+        assert_eq!(cfg.cast_shadow_offset_px, [5.0, 9.0]);
+        assert!((cfg.hair_eye_stencil_alpha - 0.78).abs() < 1e-5);
+
+        // 旧版 JSON 缺少新字段时 serde 反序列化无缝填充默认值
+        let legacy: Material25DConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!((legacy.face_sdf_strength - 0.55).abs() < 1e-5);
+        assert!((legacy.cast_shadow_strength - 0.42).abs() < 1e-5);
+        assert_eq!(legacy.cast_shadow_offset_px, [5.0, 9.0]);
+        assert!((legacy.hair_eye_stencil_alpha - 0.78).abs() < 1e-5);
+
+        // build_offset_mvp 偏移数学一致性
+        let base = build_canvas_mvp(1000.0, 1000.0, 1000.0, 1000.0, [0.0, 0.0], 1.0);
+        let shifted = build_offset_mvp(&base, 5.0, 10.0);
+        assert!((shifted[12] - (base[12] + base[0] * 5.0)).abs() < 1e-6);
+        assert!((shifted[13] - (base[13] + base[5] * 10.0)).abs() < 1e-6);
     }
 }

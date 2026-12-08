@@ -644,6 +644,7 @@ fn test_warp_extrapolation_and_rotation_rigidity() {
         ik_chains: vec![],
         proxy_head_shell: None,
         colliders: vec![],
+        glue_bindings: vec![],
         expressions: vec![],
         behavior: BehaviorConfig::default(),
         layers: vec![],
@@ -4481,6 +4482,7 @@ fn test_v4_dual_complex_skinning_120deg_elbow_volume_preservation() {
         ik_chains: vec![],
         proxy_head_shell: None,
         colliders: vec![],
+        glue_bindings: vec![],
         expressions: vec![],
         behavior: BehaviorConfig::default(),
         layers: vec![],
@@ -5607,6 +5609,7 @@ fn test_v5_xpbd_bending_recovery_and_capsule_zero_penetration() {
         ik_chains: vec![],
         proxy_head_shell: None,
         colliders: vec![collider.clone()],
+        glue_bindings: vec![],
         expressions: vec![],
         behavior: BehaviorConfig::default(),
         layers: vec![],
@@ -6231,4 +6234,243 @@ fn test_soulrig_v5_phase2_multiview_turnaround_60_90_layers_e2e() {
         .render_rgba(&reloaded, &eval, 256, 256, Some([18, 22, 36, 255]))
         .expect("render multiview rig");
     assert_eq!(frame_rgba.len(), 256 * 256 * 4);
+}
+
+#[test]
+fn test_v6_glue_binding_eliminates_seam_gap_across_meshes() {
+    let make_mesh = |id: &str, sem: SemanticPart, pts: Vec<Point2>, delta_x: f32| ArtMesh {
+        id: id.into(),
+        name: id.into(),
+        texture_id: "t".into(),
+        parent_deformer_id: None,
+        render_group_id: None,
+        semantic: sem,
+        uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]],
+        indices: vec![0, 1, 2],
+        key_grid: KeyGrid::empty(),
+        blend_bindings: vec![BlendBinding {
+            id: format!("{id}_shift"),
+            param_id: PARAM_ANGLE_X.into(),
+            ref_value: 0.0,
+            peak_value: 30.0,
+            limit: BlendLimit::new(-1.0, 1.0),
+            delta: vec![[delta_x, 0.0]; pts.len()],
+            quad_delta: None,
+        }],
+        positions: pts,
+        draw_order: 10,
+        draw_order_grid: None,
+        opacity: 1.0,
+        opacity_grid: None,
+        multiply_color: [1.0; 4],
+        screen_color: [0.0; 4],
+        blend_mode: BlendMode::Normal,
+        mask_meshes: vec![],
+        invert_mask: false,
+        visible: true,
+        skin_binding: None,
+        vertex_z: vec![],
+        depth_weight: 0.0,
+        view_depth_bias: 0.0,
+        draw_order_hysteresis: 0.0,
+        normal_texture_id: None,
+        aux_texture_id: None,
+    };
+
+    // 两个网格在休息位共享接缝点 (100, 100)，但在 ParamAngleX=30 时本会各自反向漂移 +24px / -16px（40px 裂缝）
+    let face = make_mesh("mesh_face", SemanticPart::Face, vec![[80.0, 60.0], [120.0, 60.0], [100.0, 100.0]], 24.0);
+    let neck = make_mesh("mesh_neck", SemanticPart::Neck, vec![[100.0, 100.0], [85.0, 150.0], [115.0, 150.0]], -16.0);
+
+    let mut doc = SoulRigDocument {
+        schema_version: SOULRIG_SCHEMA_VERSION.into(),
+        id: "v6_glue_test".into(),
+        name: "V6 Glue Test".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        canvas: CanvasMeta::new(256, 256),
+        textures: vec![],
+        parameters: vec![ParameterDef::new(PARAM_ANGLE_X, "AngleX", -40.0, 0.0, 40.0, "Head")],
+        deformers: vec![],
+        meshes: vec![face, neck],
+        render_groups: vec![],
+        physics_groups: vec![],
+        ik_chains: vec![],
+        proxy_head_shell: None,
+        colliders: vec![],
+        glue_bindings: vec![GlueBinding {
+            id: "glue_face_neck".into(),
+            mesh_a: "mesh_face".into(),
+            mesh_b: "mesh_neck".into(),
+            intensity: 1.0,
+            pairs: vec![GlueVertexPair {
+                vertex_a: 2,
+                vertex_b: 0,
+                weight_a: 0.70,
+            }],
+        }],
+        expressions: vec![],
+        behavior: BehaviorConfig::default(),
+        layers: vec![],
+        metadata: Default::default(),
+    };
+    assert!(doc.validate().is_ok());
+
+    // 1. 求值验证：原本 40px 的跨网格裂缝被精确焊合至 0 gap，目标坐标 = 124*0.7 + 84*0.3 = 112.0
+    let mut params = doc.default_param_map();
+    params.insert(PARAM_ANGLE_X.into(), 30.0);
+    let eval = RigRuntime::evaluate_with_params(&doc, &params, vec![]);
+    let pa = eval.meshes[eval.mesh_index_by_id["mesh_face"]].positions[2];
+    let pb = eval.meshes[eval.mesh_index_by_id["mesh_neck"]].positions[0];
+    let gap = (pa[0] - pb[0]).hypot(pa[1] - pb[1]);
+    assert!(gap < 1e-4, "GlueBinding must weld seam vertices with 0 gap, got {gap}");
+    assert!((pa[0] - 112.0).abs() < 1e-3 && (pa[1] - 100.0).abs() < 1e-3, "unexpected welded pos: {pa:?}");
+
+    // 2. 向后兼容：缺少 glue_bindings 字段的旧版 JSON 必须反序列化成功
+    let mut val = serde_json::to_value(&doc).unwrap();
+    val.as_object_mut().unwrap().remove("glue_bindings");
+    let legacy_doc: SoulRigDocument = serde_json::from_value(val).expect("legacy doc without glue_bindings must deserialize");
+    assert!(legacy_doc.glue_bindings.is_empty());
+
+    // 3. 验证 validate() 严格拦截 NaN / OOB / 未知 mesh，且运行时优雅跳过不 panic、不产出 NaN
+    let mut bad_nan = doc.clone();
+    bad_nan.glue_bindings[0].pairs[0].weight_a = f32::NAN;
+    assert!(bad_nan.validate().is_err(), "NaN weight_a must fail validate()");
+    let eval_nan = RigRuntime::evaluate_with_params(&bad_nan, &params, vec![]);
+    for m in &eval_nan.meshes {
+        for p in &m.positions {
+            assert!(p[0].is_finite() && p[1].is_finite(), "NaN glue must not poison output");
+        }
+    }
+
+    let mut bad_oob = doc.clone();
+    bad_oob.glue_bindings[0].pairs[0].vertex_b = 999;
+    assert!(bad_oob.validate().is_err(), "OOB vertex_b must fail validate()");
+    let eval_oob = RigRuntime::evaluate_with_params(&bad_oob, &params, vec![]);
+    assert_eq!(eval_oob.meshes.len(), 2);
+
+    doc.glue_bindings[0].intensity = 1.5;
+    assert!(doc.validate().is_err(), "intensity > 1.0 must fail validate()");
+}
+
+#[test]
+fn test_v6_closed_mouth_hides_interior_and_arms_activate_dual_complex_skinning() {
+    use studio_rig::multiview::*;
+
+    let png_bytes = synthesize_offline_turnaround_png();
+    let build_opts = TurnaroundBuildOptions {
+        project_name: "V6 Mouth and DCS Arm Check".into(),
+        target_max_dim: 512,
+        split: TurnaroundSplitOptions {
+            target_height: 512,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let out = decompose_turnaround_v5(&png_bytes, &build_opts, None)
+        .expect("decompose_turnaround_v5 v6 must succeed");
+    let doc = &out.rig_doc;
+    assert!(doc.validate().is_ok());
+
+    // 1. 闭口态 ParamMouthOpenY = 0.0 时 Mouth_Interior 不透明度严格为 0.0（根除闭口鲜红杠！）
+    let mouth_int = doc
+        .meshes
+        .iter()
+        .find(|m| m.semantic == SemanticPart::MouthInterior)
+        .expect("MouthInterior mesh must exist");
+    let mut p_closed = doc.default_param_map();
+    p_closed.insert(PARAM_MOUTH_OPEN_Y.into(), 0.0);
+    let f_closed = RigRuntime::evaluate_with_params(doc, &p_closed, vec![]);
+    let closed_op = f_closed.meshes[f_closed.mesh_index_by_id[&mouth_int.id]].opacity;
+    assert!(
+        closed_op <= 1e-5,
+        "MouthInterior must have opacity 0.0 at ParamMouthOpenY=0, got {closed_op}"
+    );
+
+    let mut p_open = doc.default_param_map();
+    p_open.insert(PARAM_MOUTH_OPEN_Y.into(), 1.0);
+    let f_open = RigRuntime::evaluate_with_params(doc, &p_open, vec![]);
+    let open_op = f_open.meshes[f_open.mesh_index_by_id[&mouth_int.id]].opacity;
+    assert!(
+        open_op >= 0.95,
+        "MouthInterior must be visible at ParamMouthOpenY=1, got {open_op}"
+    );
+
+    // 2. 即使外部 PSD 同时提供 Mouth_Upper_Skin/Mouth_Lower_Skin，启用 industrial_dual_mouth + hide_mouth_interior_when_closed 也不得被短路
+    let mouth_layers = vec![
+        make_solid_rect_layer("Face", 160, 100, 192, 180, [252, 226, 212, 255], BlendMode::Normal),
+        make_solid_rect_layer("Mouth_Interior", 236, 224, 40, 26, [150, 56, 78, 255], BlendMode::Normal),
+        make_solid_rect_layer("Mouth_Upper_Skin", 232, 218, 48, 10, [252, 226, 212, 135], BlendMode::Normal),
+        make_solid_rect_layer("Mouth_Lower_Skin", 232, 244, 48, 10, [252, 226, 212, 135], BlendMode::Normal),
+        make_solid_rect_layer("Mouth_Lip", 236, 232, 40, 6, [180, 96, 112, 255], BlendMode::Normal),
+    ];
+    let dual_opts = AutoRigOptions {
+        project_name: "DualMouthNoShortCircuit".into(),
+        hide_mouth_interior_when_closed: true,
+        industrial_dual_mouth: true,
+        ..Default::default()
+    };
+    let dual_rig = auto_rig_from_layers(&mouth_layers, 512, 512, &dual_opts, None).unwrap();
+    let dm_int = dual_rig
+        .meshes
+        .iter()
+        .find(|m| m.semantic == SemanticPart::MouthInterior)
+        .unwrap();
+    let mut dp = dual_rig.default_param_map();
+    dp.insert(PARAM_MOUTH_OPEN_Y.into(), 0.0);
+    let df = RigRuntime::evaluate_with_params(&dual_rig, &dp, vec![]);
+    let dm_op = df.meshes[df.mesh_index_by_id[&dm_int.id]].opacity;
+    assert!(
+        dm_op <= 1e-5,
+        "has_mouth_skin must not short-circuit hide_mouth_interior_when_closed, got opacity={dm_op}"
+    );
+
+    // 3. 左右手臂激活 2D Dual-Complex Harmonic Skinning (DCS) 且无 6 段碎臂
+    let arm_l = doc
+        .meshes
+        .iter()
+        .find(|m| m.semantic == SemanticPart::ArmUpperLeft)
+        .expect("continuous ArmUpperLeft mesh must exist");
+    let arm_r = doc
+        .meshes
+        .iter()
+        .find(|m| m.semantic == SemanticPart::ArmUpperRight)
+        .expect("continuous ArmUpperRight mesh must exist");
+    let sb_l = arm_l
+        .skin_binding
+        .as_ref()
+        .expect("ArmUpperLeft must have active Dual-Complex skin_binding");
+    let sb_r = arm_r
+        .skin_binding
+        .as_ref()
+        .expect("ArmUpperRight must have active Dual-Complex skin_binding");
+    assert!(sb_l.use_dual_complex && sb_l.bones.len() == 2);
+    assert!(sb_r.use_dual_complex && sb_r.bones.len() == 2);
+
+    // 弯曲手臂验证 DCS 求值全有限且顶点真实移动
+    let mut p_bend = doc.default_param_map();
+    p_bend.insert(PARAM_ARM_L_SHOULDER.into(), 45.0);
+    p_bend.insert(PARAM_ARM_L_ELBOW.into(), 65.0);
+    p_bend.insert(PARAM_ARM_R_SHOULDER.into(), 45.0);
+    p_bend.insert(PARAM_ARM_R_ELBOW.into(), 65.0);
+    let f_rest = RigRuntime::evaluate_with_params(doc, &doc.default_param_map(), vec![]);
+    let f_bend = RigRuntime::evaluate_with_params(doc, &p_bend, vec![]);
+    let max_disp_l = f_rest.meshes[f_rest.mesh_index_by_id[&arm_l.id]]
+        .positions
+        .iter()
+        .zip(f_bend.meshes[f_bend.mesh_index_by_id[&arm_l.id]].positions.iter())
+        .map(|(a, b)| {
+            assert!(b[0].is_finite() && b[1].is_finite());
+            (b[0] - a[0]).hypot(b[1] - a[1])
+        })
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_disp_l > 5.0,
+        "DCS-skinned left arm must deform smoothly when shoulder/elbow bend, max_disp={max_disp_l}"
+    );
+
+    // 4. 自动生成的跨网格 GlueBinding 必须存在且有效
+    assert!(
+        !doc.glue_bindings.is_empty(),
+        "autorig v6 must auto-generate cross-mesh glue_bindings"
+    );
 }

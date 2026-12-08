@@ -1556,9 +1556,30 @@ fn extract_three_segment_tail(
     let skirt_mid_y = fg_y0 + fg_h * 0.55;
     let leg_outer_half = face_w * 0.72;
 
+    // 先预计算暖肤像素 3px 护栏图：保护双腿外侧深色描边/阴影像素不被尾巴抽离或 3px 膨胀吞噬！
+    let fraw = front.as_raw();
+    let mut near_warm_skin = vec![false; w * h];
+    for y in tail_y0.saturating_sub(3)..=(tail_y1 + 3).min(h - 1) {
+        let row = y * w;
+        for x in 0..w {
+            let p = (row + x) * 4;
+            if fraw[p + 3] >= 24 && is_warm_skin_pixel(fraw[p], fraw[p + 1], fraw[p + 2]) {
+                let y_lo = y.saturating_sub(3);
+                let y_hi = (y + 3).min(h - 1);
+                let x_lo = x.saturating_sub(3);
+                let x_hi = (x + 3).min(w - 1);
+                for ny in y_lo..=y_hi {
+                    let nrow = ny * w;
+                    for nx in x_lo..=x_hi {
+                        near_warm_skin[nrow + nx] = true;
+                    }
+                }
+            }
+        }
+    }
+
     // 先在正面图里标记原露出的尾巴像素（位于裙底以下、腿外侧或腿间显著冷蓝/紫/粉毛绒色，非肤色非白袜）
     let mut front_tail_mask = vec![false; w * h];
-    let fraw = front.as_raw();
     let mut front_tail_pts: Vec<(usize, usize)> = Vec::new();
     for y in tail_y0..=tail_y1 {
         let yf = y as f32;
@@ -1575,6 +1596,10 @@ fn extract_three_segment_tail(
             let below_skirt = yf > skirt_mid_y;
             let sat = rgb_sat(r, g, b);
             let lum = luma_u8(r, g, b);
+            // 贴近暖肤腿 (dist <= 3px) 的深色轮廓/阴影线必须留在腿部，不得误判为尾巴
+            if near_warm_skin[row + x] && (lum < 0.42 || sat < 0.24) {
+                continue;
+            }
             let is_starry_tail_color =
                 !is_warm_skin_pixel(r, g, b)
                 && sat >= 0.16
@@ -1592,8 +1617,8 @@ fn extract_three_segment_tail(
         }
     }
 
-    // 对 front_tail_mask 保留最大主连通尾巴区域，并做 3px 安全膨胀（避开双腿暖肤色），
-    // 彻底吸收尾巴外缘 1-3px 抗锯齿毛边，防止尾巴甩动后原位留下虚线轮廓碎点！
+    // 对 front_tail_mask 保留最大主连通尾巴区域，并做 3px 安全膨胀（严格避开双腿暖肤色及其 3px 描边护栏），
+    // 彻底吸收尾巴外缘 1-3px 抗锯齿毛边，同时绝不啃蚀右大腿外侧深色描边！
     if !front_tail_pts.is_empty() {
         front_tail_mask = keep_largest_component(&front_tail_mask, w, h, 48);
         let base_mask = front_tail_mask.clone();
@@ -1611,7 +1636,10 @@ fn extract_three_segment_tail(
                 if fraw[p + 3] < 8 {
                     continue;
                 }
-                // 严格保护暖肤色双腿与纯白堆堆袜不被尾巴膨胀吞掉
+                // SoulRig v6：严格保护暖肤色双腿、贴腿 3px 深色描边/阴影与纯白堆堆袜不被尾巴膨胀吞掉！
+                if near_warm_skin[idx] {
+                    continue;
+                }
                 let (r, g, b) = (fraw[p], fraw[p + 1], fraw[p + 2]);
                 if is_warm_skin_pixel(r, g, b) {
                     continue;
@@ -2169,7 +2197,7 @@ fn apply_side_calibration_to_rig(
                         SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
                     )
                 {
-                    rz * (0.86 * dome + 0.16)
+                    rz * (0.82 * dome + 0.06)
                 } else if matches!(
                     sem,
                     SemanticPart::Face | SemanticPart::Blush | SemanticPart::HairShadow
@@ -2362,7 +2390,7 @@ struct LayerSpec {
     image: RgbaImage,
 }
 
-/// 将完整画布 RGBA 图紧致裁切为带 2px 安全边的标准 `PsdLayer`。
+/// 将完整画布 RGBA 图紧致裁切为带 8px 安全边的标准 `PsdLayer`（覆盖 mesh.rs 最大 +7.0px 轮廓外扩，彻底消除 UV clamp 拉丝）。
 fn pack_psd_layer(spec: LayerSpec, layer_id: u32) -> Option<PsdLayer> {
     let w = spec.image.width() as usize;
     let h = spec.image.height() as usize;
@@ -2389,10 +2417,11 @@ fn pack_psd_layer(spec: LayerSpec, layer_id: u32) -> Option<PsdLayer> {
         return None;
     }
 
-    let x0 = min_x.saturating_sub(2);
-    let y0 = min_y.saturating_sub(2);
-    let x1 = (max_x + 2).min(w);
-    let y1 = (max_y + 2).min(h);
+    const SAFETY_MARGIN: usize = 8;
+    let x0 = min_x.saturating_sub(SAFETY_MARGIN);
+    let y0 = min_y.saturating_sub(SAFETY_MARGIN);
+    let x1 = (max_x + SAFETY_MARGIN).min(w);
+    let y1 = (max_y + SAFETY_MARGIN).min(h);
     let bw = (x1 - x0) as u32;
     let bh = (y1 - y0) as u32;
     let mut rgba = vec![0u8; (bw as usize) * (bh as usize) * 4];
@@ -2856,7 +2885,7 @@ fn build_commercial_v5_layers(
     let arm_start_x_r = face_cx - torso_half_w * 0.82;
     let arm_bot_y = (skirt_bot_y + fg_h * 0.02).min(fg_y1);
 
-    // 构造各部位画布
+    // 构造各部位画布（SoulRig v6：零碎裂过绘架构——连续整臂+重叠手掌、实心裙底+软重叠荷叶边、完整过绘躯干/双腿/颈部）
     let mut skirt_ribbon = RgbaImage::new(w, h);
     let mut ear_chain_acc = RgbaImage::new(w, h);
     let mut skirt_inner = RgbaImage::new(w, h);
@@ -2866,18 +2895,10 @@ fn build_commercial_v5_layers(
     let mut body_legs = RgbaImage::new(w, h);
     let mut body_torso = RgbaImage::new(w, h);
 
-    let mut sh_cap_l = RgbaImage::new(w, h);
-    let mut arm_up_l = RgbaImage::new(w, h);
-    let mut arm_fore_l = RgbaImage::new(w, h);
-    let mut cuff_l = RgbaImage::new(w, h);
-    let mut wrist_l = RgbaImage::new(w, h);
+    // 连续整臂（触发 2D Dual-Complex Harmonic Skinning 零撕裂弯曲）+ 腕部 >=18px 重叠手掌
+    let mut arm_whole_l = RgbaImage::new(w, h);
     let mut hand_l = RgbaImage::new(w, h);
-
-    let mut sh_cap_r = RgbaImage::new(w, h);
-    let mut arm_up_r = RgbaImage::new(w, h);
-    let mut arm_fore_r = RgbaImage::new(w, h);
-    let mut cuff_r = RgbaImage::new(w, h);
-    let mut wrist_r = RgbaImage::new(w, h);
+    let mut arm_whole_r = RgbaImage::new(w, h);
     let mut hand_r = RgbaImage::new(w, h);
 
     let mut neck_base = RgbaImage::new(w, h);
@@ -2906,7 +2927,7 @@ fn build_commercial_v5_layers(
     let mut bun_acc_r = RgbaImage::new(w, h);
     let mut ahoge = RgbaImage::new(w, h);
 
-    // 计算左右手臂外伸极限，供精确切分 6 节臂（肩帽/上臂/前臂/袖口/腕/手）
+    // 计算左右手臂外伸极限，供连续整臂与腕部球形重叠精算
     let mut arm_max_x_l = arm_start_x_l + face_w * 0.9;
     let mut arm_min_x_r = arm_start_x_r - face_w * 0.9;
     for y in (shoulder_y as u32)..(arm_bot_y as u32).min(h) {
@@ -2925,26 +2946,151 @@ fn build_commercial_v5_layers(
     let arm_span_l = (arm_max_x_l - arm_start_x_l).max(face_w * 0.65);
     let arm_span_r = (arm_start_x_r - arm_min_x_r).max(face_w * 0.65);
 
-    // 单遍高质量 Partition-of-Unity 像素分派（确保正面像素零遗漏、零硬接缝、异色与蕾丝清晰！）
+    // ---------- 预计算 1：空间 + 形态学闭合的前发 / 侧发完整掩码（彻底消除高光/描边筛孔！） ----------
+    let in_eye_box = |xf: f32, yf: f32| -> bool {
+        let le = landmarks.left_eye_box;
+        let re = landmarks.right_eye_box;
+        let pad_x = (le[2] - le[0]).abs() * 0.08;
+        let pad_y = (le[3] - le[1]).abs() * 0.08;
+        (xf >= le[0] - pad_x && xf <= le[2] + pad_x && yf >= le[1] - pad_y && yf <= le[3] + pad_y)
+            || (xf >= re[0] - pad_x && xf <= re[2] + pad_x && yf >= re[1] - pad_y && yf <= re[3] + pad_y)
+    };
+    let mut front_hair_seed = vec![false; wu * hu];
+    let mut side_hair_seed = vec![false; wu * hu];
+    let fraw = front.as_raw();
+    for y in 0..hu {
+        let yf = y as f32;
+        let row = y * wu;
+        for x in 0..wu {
+            let idx = row + x;
+            let p = idx * 4;
+            if fraw[p + 3] < 12 || back_and_tail.front_tail_mask[idx] {
+                continue;
+            }
+            let xf = x as f32;
+            let dx = xf - face_cx;
+            let adx = dx.abs();
+            let (r, g, b) = (fraw[p], fraw[p + 1], fraw[p + 2]);
+            let is_skin = is_warm_skin_pixel(r, g, b);
+            let is_hair_col = !is_skin && is_cool_hair_or_tail_pixel(r, g, b);
+            let lum = luma_u8(r, g, b);
+            let sat = rgb_sat(r, g, b);
+
+            // 前发种子：额头刘海区发色像素 + 发际线顶部非肤色高光/描边（排除双眼）
+            if yf >= head_y0 + face_h * 0.20
+                && yf <= face_cy + face_h * 0.16
+                && adx <= face_w * 0.76
+                && !in_eye_box(xf, yf)
+                && (is_hair_col || (yf <= face_y0 + face_h * 0.10 && !is_skin))
+            {
+                front_hair_seed[idx] = true;
+            }
+
+            // 侧发种子：脸侧与肩腰垂发区（排除丸子头、洁白袖口与手掌）
+            let in_bun = yf >= face_y0 - face_h * 0.16
+                && yf <= face_y0 + face_h * 0.56
+                && adx >= face_w * 0.74
+                && adx <= face_w * 1.38;
+            if !in_bun && yf >= face_y0 - face_h * 0.05 && yf <= waist_y + fg_h * 0.04 && adx >= face_w * 0.44 {
+                if yf <= face_y1 + face_h * 0.14 {
+                    let fnx = dx / (face_w * 0.54);
+                    let fny = (yf - face_cy) / (face_h * 0.56);
+                    if fnx.hypot(fny) > 1.02 && !is_skin {
+                        side_hair_seed[idx] = true;
+                    }
+                } else {
+                    let in_arm_sleeve = yf > shoulder_y + fg_h * 0.04
+                        && adx >= face_w * 0.54
+                        && (lum > 0.78 && sat < 0.18);
+                    let in_hand_zone = yf > waist_y - fg_h * 0.04
+                        && adx > (arm_start_x_l - face_cx) + arm_span_l * 0.65;
+                    if is_hair_col && !in_arm_sleeve && !in_hand_zone {
+                        side_hair_seed[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    // 2px 形态学闭运算：把头发内部的白色高光 (sat < 0.06) 与黑色描边缝隙完整封入头发掩码！
+    let mut front_hair_mask = morph_close_bool_mask(&front_hair_seed, wu, hu, 2);
+    let mut side_hair_mask = morph_close_bool_mask(&side_hair_seed, wu, hu, 2);
+    for y in 0..hu {
+        let yf = y as f32;
+        let row = y * wu;
+        for x in 0..wu {
+            let idx = row + x;
+            let p = idx * 4;
+            let valid_fg = fraw[p + 3] >= 12 && !back_and_tail.front_tail_mask[idx];
+            if !valid_fg {
+                front_hair_mask[idx] = false;
+                side_hair_mask[idx] = false;
+                continue;
+            }
+            let xf = x as f32;
+            let (r, g, b) = (fraw[p], fraw[p + 1], fraw[p + 2]);
+            let is_skin = is_warm_skin_pixel(r, g, b);
+            if front_hair_mask[idx] && (is_skin || in_eye_box(xf, yf)) {
+                front_hair_mask[idx] = false;
+            }
+            if side_hair_mask[idx] && is_skin {
+                side_hair_mask[idx] = false;
+            }
+        }
+    }
+
+    // ---------- 预计算 2：下半身腿部连通分量剪影（is_side_ribbon 严禁切走与腿连通的大腿黑线！） ----------
+    let leg_silhouette_mask = compute_leg_silhouette_components(
+        front,
+        &back_and_tail.front_tail_mask,
+        skirt_bot_y,
+        fg_y0,
+        fg_h,
+        face_cx,
+        face_w,
+    );
+
+    // 嘴部参数提前就位，供 Face_Base 局部肤色扩散修补掩码标记
+    let mcx = landmarks.mouth_center[0];
+    let mcy = landmarks.mouth_center[1];
+    let mw = landmarks.mouth_width.max(face_w * 0.16);
+    let mh = (mw * 0.56).max(6.0);
+    let mut face_inpaint_mask = vec![false; wu * hu];
+
+    // 软重叠像素写入助手（多通道平滑叠加取 max alpha 防黑边）
+    let write_weighted_px = |dst: &mut RgbaImage, x: u32, y: u32, px: Rgba<u8>, weight: f32| {
+        let w_clamped = weight.clamp(0.0, 1.0);
+        if w_clamped <= 0.02 {
+            return;
+        }
+        let a = (px[3] as f32 * w_clamped).round().clamp(0.0, 255.0) as u8;
+        if a <= 8 {
+            return;
+        }
+        let cur = *dst.get_pixel(x, y);
+        if a > cur[3] {
+            dst.put_pixel(x, y, Rgba([px[0], px[1], px[2], a]));
+        }
+    };
+
+    // 主像素分派（Soft Overlap + Under-Paint Bleed，消除全部 0px 刀切与色筛碎孔！）
     for y in 0..hu {
         let yf = y as f32;
         for x in 0..wu {
             let xf = x as f32;
+            let idx = y * wu + x;
             let px = *front.get_pixel(x as u32, y as u32);
             if px[3] < 12 {
                 continue;
             }
             // 正面已被抽离到 3 段尾巴层的像素不再重复留在下半身里，防止甩尾出现幽灵残影！
-            if back_and_tail.front_tail_mask[y * wu + x] {
+            if back_and_tail.front_tail_mask[idx] {
                 continue;
             }
 
             let dx = xf - face_cx;
             let adx = dx.abs();
             let lum = luma_u8(px[0], px[1], px[2]);
-            let sat = rgb_sat(px[0], px[1], px[2]);
             let is_skin = is_warm_skin_pixel(px[0], px[1], px[2]);
-            let is_hair_col = !is_skin && is_cool_hair_or_tail_pixel(px[0], px[1], px[2]);
 
             // ---------- A. 呆毛（最顶部中央独立弧毛） ----------
             if yf < head_y0 + face_h * 0.34 && adx < face_w * 0.36 {
@@ -2959,7 +3105,6 @@ fn build_commercial_v5_layers(
                 && adx <= face_w * 1.15
                 && !(yf > face_y0 - face_h * 0.14 && adx > face_w * 0.72)
             {
-                // 内耳绒毛特征：偏粉白/浅暖亮色
                 let is_inner_tuft = lum > 0.78 && px[0] >= px[1].saturating_sub(2) && adx < face_w * 0.88;
                 if dx > 0.0 {
                     if is_inner_tuft {
@@ -2975,7 +3120,7 @@ fn build_commercial_v5_layers(
                 continue;
             }
 
-            // ---------- C. 双侧丸子头与头侧发饰（猫耳外下方） ----------
+            // ---------- C. 双侧丸子头与头侧发饰（各自独立头锚定） ----------
             if yf >= face_y0 - face_h * 0.16
                 && yf <= face_y0 + face_h * 0.56
                 && adx >= face_w * 0.74
@@ -2989,7 +3134,7 @@ fn build_commercial_v5_layers(
                 continue;
             }
 
-            // ---------- C2. 脸颊/耳畔星芒吊坠链（真正属于头部配饰链 AccessoryChain） ----------
+            // ---------- C2. 脸颊/耳畔星芒吊坠链（头部配饰链 AccessoryChain） ----------
             if yf >= face_y1 - face_h * 0.20
                 && yf <= face_y1 + face_h * 0.25
                 && dx >= face_w * 0.36
@@ -3001,46 +3146,50 @@ fn build_commercial_v5_layers(
                 continue;
             }
 
-            // ---------- D. 头部区间（前发刘海、侧发内外、脸颊与人脸耳朵） ----------
+            // ---------- D. 头部区间（前发 16px 软重叠刘海、侧发完整闭运算、净脸底板与耳朵） ----------
             if yf <= face_y1 + face_h * 0.14 {
-                // 脸廓椭圆归一距离
                 let fnx = dx / (face_w * 0.54);
                 let fny = (yf - face_cy) / (face_h * 0.56);
                 let fell = fnx.hypot(fny);
 
-                // 前发刘海（覆盖额头及眉眼上方与发际线内的发色像素）
-                let in_bang_band = yf <= face_cy + face_h * 0.16 && adx <= face_w * 0.76;
-                if in_bang_band && is_hair_col {
+                // 前发刘海：使用形态学闭合后的完整前发掩码 + 16–18px smoothstep 软重叠权重（告别硬 argmax 刀切！）
+                if front_hair_mask[idx] {
                     let bx_mid = face_w * 0.22;
-                    let w_l = smoothstep(bx_mid - 6.0, bx_mid + 6.0, dx);
-                    let w_r = smoothstep(bx_mid - 6.0, bx_mid + 6.0, -dx);
-                    let w_c = (1.0 - w_l.max(w_r)).max(0.0);
-                    if w_l >= w_c && w_l >= w_r {
-                        hair_front_l.put_pixel(x as u32, y as u32, px);
-                    } else if w_r >= w_c {
-                        hair_front_r.put_pixel(x as u32, y as u32, px);
-                    } else {
-                        hair_front_c.put_pixel(x as u32, y as u32, px);
+                    let ov = 9.0f32; // 总计 18px 实体软重叠
+                    let w_l = smoothstep(bx_mid - ov, bx_mid + ov * 0.65, dx);
+                    let w_r = smoothstep(bx_mid - ov, bx_mid + ov * 0.65, -dx);
+                    let w_c = smoothstep(bx_mid + ov, bx_mid - ov * 0.55, adx);
+                    write_weighted_px(&mut hair_front_l, x as u32, y as u32, px, w_l);
+                    write_weighted_px(&mut hair_front_r, x as u32, y as u32, px, w_r);
+                    write_weighted_px(&mut hair_front_c, x as u32, y as u32, px, w_c);
+                    // 刘海下方如果落在脸部轮廓内，同步在脸底板标记修补，防止晃动露黑缝！
+                    if fell <= 0.98 && yf >= face_y0 - face_h * 0.04 {
+                        face_base.put_pixel(x as u32, y as u32, Rgba([skin_rgb[0], skin_rgb[1], skin_rgb[2], px[3]]));
+                        face_inpaint_mask[idx] = true;
                     }
                     continue;
                 }
 
-                // 脸内像素 -> 进入净脸底板（眼眶与眉毛区域温和保留真实肤色过渡）
+                // 脸内像素 -> 净脸底板（嘴周与眼眶非肤色区标记为局部邻域肤色扩散修补，零平涂色块光晕！）
                 if fell <= 1.04 && yf >= face_y0 - face_h * 0.05 {
-                    if is_skin || lum > 0.78 {
+                    let in_mouth_patch =
+                        (xf - mcx).abs() <= mw * 0.72 && (yf - mcy).abs() <= mh * 0.62;
+                    if is_skin && !in_mouth_patch {
+                        face_base.put_pixel(x as u32, y as u32, px);
+                    } else if lum > 0.78 && !in_mouth_patch && !in_eye_box(xf, yf) {
                         face_base.put_pixel(x as u32, y as u32, px);
                     } else {
-                        // 被眼/嘴/细发盖住的脸部底层用柔和主肤色补全，确保眨眼/张嘴/大转头零破洞！
                         face_base.put_pixel(
                             x as u32,
                             y as u32,
                             Rgba([skin_rgb[0], skin_rgb[1], skin_rgb[2], px[3]]),
                         );
+                        face_inpaint_mask[idx] = true;
                     }
                     continue;
                 }
 
-                // 脸侧耳朵（极小贴脸位置）
+                // 脸侧耳朵（贴脸位置）
                 if yf >= face_cy - face_h * 0.08
                     && yf <= face_cy + face_h * 0.34
                     && adx >= face_w * 0.46
@@ -3055,140 +3204,136 @@ fn build_commercial_v5_layers(
                     continue;
                 }
 
-                // 侧发内外分区（紧贴脸颊为内侧发，外侧卷蓬为外侧发）
-                if yf >= face_y0 - face_h * 0.05 && adx >= face_w * 0.44 {
-                    let is_inner_side = adx <= face_w * 0.84;
+                // 侧发内外分区：使用完整闭运算掩码 + 14px 软重叠，保留全部高光与墨线
+                if side_hair_mask[idx] || (yf >= face_y0 - face_h * 0.05 && adx >= face_w * 0.44) {
+                    let split_x = face_w * 0.84;
+                    let w_in = smoothstep(split_x + 7.0, split_x - 7.0, adx);
+                    let w_out = smoothstep(split_x - 7.0, split_x + 7.0, adx);
                     if dx > 0.0 {
-                        if is_inner_side {
-                            hair_side_in_l.put_pixel(x as u32, y as u32, px);
-                        } else {
-                            hair_side_out_l.put_pixel(x as u32, y as u32, px);
-                        }
-                    } else if is_inner_side {
-                        hair_side_in_r.put_pixel(x as u32, y as u32, px);
+                        write_weighted_px(&mut hair_side_in_l, x as u32, y as u32, px, w_in);
+                        write_weighted_px(&mut hair_side_out_l, x as u32, y as u32, px, w_out);
                     } else {
-                        hair_side_out_r.put_pixel(x as u32, y as u32, px);
+                        write_weighted_px(&mut hair_side_in_r, x as u32, y as u32, px, w_in);
+                        write_weighted_px(&mut hair_side_out_r, x as u32, y as u32, px, w_out);
                     }
                     continue;
                 }
             }
 
-            // ---------- E. 颈部与颈环领口配饰 ----------
+            // ---------- E. 颈部与颈环领口配饰（Neck_Collar 同属 Neck 随动链） ----------
             if yf >= face_y1 - face_h * 0.08 && yf <= shoulder_y + face_h * 0.28 && adx <= face_w * 0.34 {
                 if is_skin {
                     neck_base.put_pixel(x as u32, y as u32, px);
                 } else {
                     collar_acc.put_pixel(x as u32, y as u32, px);
-                    // 领口后也垫一层颈底防转头漏缝
                     neck_base.put_pixel(
                         x as u32,
                         y as u32,
-                        Rgba([skin_rgb[0], skin_rgb[1], skin_rgb[2], (px[3] as f32 * 0.90) as u8]),
+                        Rgba([skin_rgb[0], skin_rgb[1], skin_rgb[2], (px[3] as f32 * 0.92) as u8]),
                     );
                 }
                 continue;
             }
 
-            // ---------- F. 肩至腰以上的垂落侧发（严格避开外伸暖肤手掌与洁白袖口，绝不切碎手指） ----------
-            if yf > face_y1 + face_h * 0.14
-                && yf <= waist_y + fg_h * 0.04
-                && is_hair_col
-                && adx >= face_w * 0.48
-            {
-                let in_arm_sleeve = yf > shoulder_y + fg_h * 0.04
-                    && adx >= face_w * 0.54
-                    && (lum > 0.78 && sat < 0.18);
-                let in_hand_zone = yf > waist_y - fg_h * 0.04 && adx > arm_start_x_l - face_cx + arm_span_l * 0.65;
-                if !in_arm_sleeve && !in_hand_zone {
-                    let is_inner = adx <= face_w * 0.96;
-                    if dx > 0.0 {
-                        if is_inner {
-                            hair_side_in_l.put_pixel(x as u32, y as u32, px);
-                        } else {
-                            hair_side_out_l.put_pixel(x as u32, y as u32, px);
-                        }
-                    } else if is_inner {
-                        hair_side_in_r.put_pixel(x as u32, y as u32, px);
-                    } else {
-                        hair_side_out_r.put_pixel(x as u32, y as u32, px);
-                    }
-                    continue;
+            // ---------- F. 肩至腰以上的垂落侧发（完整形态学闭合掩码 + 14px 软重叠，零筛孔） ----------
+            if yf > face_y1 + face_h * 0.14 && yf <= waist_y + fg_h * 0.04 && side_hair_mask[idx] {
+                let split_x = face_w * 0.94;
+                let w_in = smoothstep(split_x + 7.0, split_x - 7.0, adx);
+                let w_out = smoothstep(split_x - 7.0, split_x + 7.0, adx);
+                if dx > 0.0 {
+                    write_weighted_px(&mut hair_side_in_l, x as u32, y as u32, px, w_in);
+                    write_weighted_px(&mut hair_side_out_l, x as u32, y as u32, px, w_out);
+                } else {
+                    write_weighted_px(&mut hair_side_in_r, x as u32, y as u32, px, w_in);
+                    write_weighted_px(&mut hair_side_out_r, x as u32, y as u32, px, w_out);
                 }
+                continue;
             }
 
-            // ---------- G. 左右外伸双臂（各 6 节：肩帽 / 上臂 / 前臂 / 宽袖口 / 手腕 / 手掌） ----------
+            // ---------- G. 左右连续整臂（Arm_Upper_L/R 驱动 DCS 蒙皮 + Hand_L/R 腕部 >=18px 软重叠） ----------
             let in_arm_y = yf >= shoulder_y - face_h * 0.06 && yf <= arm_bot_y;
-            let is_left_arm = in_arm_y && xf >= arm_start_x_l && (yf <= skirt_top_y + fg_h * 0.05 || adx > torso_half_w * 1.45);
-            let is_right_arm = in_arm_y && xf <= arm_start_x_r && (yf <= skirt_top_y + fg_h * 0.05 || adx > torso_half_w * 1.45);
+            let is_left_arm = in_arm_y
+                && xf >= arm_start_x_l - 12.0
+                && (yf <= skirt_top_y + fg_h * 0.05 || adx > torso_half_w * 1.40);
+            let is_right_arm = in_arm_y
+                && xf <= arm_start_x_r + 12.0
+                && (yf <= skirt_top_y + fg_h * 0.05 || adx > torso_half_w * 1.40);
 
             if is_left_arm {
-                let t = clamp_f((xf - arm_start_x_l) / arm_span_l, 0.0, 1.0);
-                let ty = clamp_f((yf - shoulder_y) / (arm_bot_y - shoulder_y).max(20.0), 0.0, 1.0);
-                let prog = clamp_f(t * 0.65 + ty * 0.35, 0.0, 1.0);
-                if prog < 0.22 {
-                    sh_cap_l.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.44 {
-                    arm_up_l.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.64 {
-                    arm_fore_l.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.80 && !is_skin {
-                    cuff_l.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.86 {
-                    wrist_l.put_pixel(x as u32, y as u32, px);
-                } else {
-                    hand_l.put_pixel(x as u32, y as u32, px);
+                // 肩窝重叠带（16px）同步垫入 body_torso，抬臂永不漏肩缝！
+                if xf <= arm_start_x_l + 16.0 && yf < skirt_top_y + 16.0 {
+                    body_torso.put_pixel(x as u32, y as u32, px);
+                }
+                if xf >= arm_start_x_l - 12.0 {
+                    let t = clamp_f((xf - arm_start_x_l) / arm_span_l, 0.0, 1.0);
+                    let ty = clamp_f((yf - shoulder_y) / (arm_bot_y - shoulder_y).max(20.0), 0.0, 1.0);
+                    let prog = clamp_f(t * 0.65 + ty * 0.35, 0.0, 1.0);
+                    // 保证腕部重叠区至少 >= 18px（对应 arm_span 的 0.16..0.24 宽带）
+                    let ov_prog = (18.0 / arm_span_l.max(60.0)).clamp(0.14, 0.28);
+                    let wrist_split = 0.84f32;
+                    let w_arm = smoothstep(wrist_split + ov_prog * 0.55, wrist_split - ov_prog * 0.45, prog);
+                    let w_hand = smoothstep(wrist_split - ov_prog * 0.65, wrist_split + ov_prog * 0.35, prog);
+                    let shoulder_fade = smoothstep(arm_start_x_l - 12.0, arm_start_x_l + 2.0, xf);
+                    write_weighted_px(&mut arm_whole_l, x as u32, y as u32, px, w_arm * shoulder_fade);
+                    write_weighted_px(&mut hand_l, x as u32, y as u32, px, w_hand);
                 }
                 continue;
             }
             if is_right_arm {
-                let t = clamp_f((arm_start_x_r - xf) / arm_span_r, 0.0, 1.0);
-                let ty = clamp_f((yf - shoulder_y) / (arm_bot_y - shoulder_y).max(20.0), 0.0, 1.0);
-                let prog = clamp_f(t * 0.65 + ty * 0.35, 0.0, 1.0);
-                if prog < 0.22 {
-                    sh_cap_r.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.44 {
-                    arm_up_r.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.64 {
-                    arm_fore_r.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.80 && !is_skin {
-                    cuff_r.put_pixel(x as u32, y as u32, px);
-                } else if prog < 0.86 {
-                    wrist_r.put_pixel(x as u32, y as u32, px);
-                } else {
-                    hand_r.put_pixel(x as u32, y as u32, px);
+                if xf >= arm_start_x_r - 16.0 && yf < skirt_top_y + 16.0 {
+                    body_torso.put_pixel(x as u32, y as u32, px);
+                }
+                if xf <= arm_start_x_r + 12.0 {
+                    let t = clamp_f((arm_start_x_r - xf) / arm_span_r, 0.0, 1.0);
+                    let ty = clamp_f((yf - shoulder_y) / (arm_bot_y - shoulder_y).max(20.0), 0.0, 1.0);
+                    let prog = clamp_f(t * 0.65 + ty * 0.35, 0.0, 1.0);
+                    let ov_prog = (18.0 / arm_span_r.max(60.0)).clamp(0.14, 0.28);
+                    let wrist_split = 0.84f32;
+                    let w_arm = smoothstep(wrist_split + ov_prog * 0.55, wrist_split - ov_prog * 0.45, prog);
+                    let w_hand = smoothstep(wrist_split - ov_prog * 0.65, wrist_split + ov_prog * 0.35, prog);
+                    let shoulder_fade = smoothstep(arm_start_x_r + 12.0, arm_start_x_r - 2.0, xf);
+                    write_weighted_px(&mut arm_whole_r, x as u32, y as u32, px, w_arm * shoulder_fade);
+                    write_weighted_px(&mut hand_r, x as u32, y as u32, px, w_hand);
                 }
                 continue;
             }
 
-            // ---------- H. 上身躯干 ----------
+            // ---------- H. 上身躯干（向下与裙腰重叠 16px，绝不 0px 刀切） ----------
             if yf >= shoulder_y - face_h * 0.05 && yf < skirt_top_y {
                 body_torso.put_pixel(x as u32, y as u32, px);
                 continue;
             }
 
-            // ---------- I. 三层荷叶边短裙（外层深蓝星月 / 中层白蕾丝 / 内层粉紫蓬衬 + 裙腰主体） ----------
+            // ---------- I. 三层荷叶边短裙（实心 Skirt_Base 垫底 + 14px 羽化 Y-wave 荷叶边，零滤色筛孔！） ----------
             if yf >= skirt_top_y && yf <= skirt_bot_y && adx <= face_w * 1.45 {
-                let is_dark_blue = px[2] > px[0].saturating_add(16) && lum < 0.56;
-                let is_white_lace = lum > 0.80 && sat < 0.18;
-                let is_pink_inner = px[0] > px[1].saturating_add(4) && lum > 0.68 && yf > skirt_mid1_y;
-
-                if yf < skirt_top_y + (skirt_bot_y - skirt_top_y) * 0.24 && adx < torso_half_w * 0.95 {
-                    skirt_base.put_pixel(x as u32, y as u32, px);
-                } else if is_dark_blue || yf < skirt_mid1_y {
-                    skirt_outer.put_pixel(x as u32, y as u32, px);
-                } else if is_pink_inner || yf >= skirt_mid2_y {
-                    skirt_inner.put_pixel(x as u32, y as u32, px);
-                } else if is_white_lace || yf >= skirt_mid1_y {
-                    skirt_mid.put_pixel(x as u32, y as u32, px);
-                } else {
-                    skirt_base.put_pixel(x as u32, y as u32, px);
+                // 腰线上部 16px 同时垫入 body_torso，倾身/摇裙零腰缝！
+                if yf <= skirt_top_y + 16.0 && adx <= torso_half_w * 1.05 {
+                    let waist_w = smoothstep(skirt_top_y + 16.0, skirt_top_y + 2.0, yf);
+                    write_weighted_px(&mut body_torso, x as u32, y as u32, px, waist_w);
                 }
+                // 完整实心裙底盘，确保蕾丝、描边与阴影 100% 实心无洞
+                skirt_base.put_pixel(x as u32, y as u32, px);
+
+                let wave = (dx / face_w.max(24.0) * 4.5).cos() * 3.5;
+                let m1 = skirt_mid1_y + wave;
+                let m2 = skirt_mid2_y + wave;
+                let ov = 14.0f32;
+                let w_out = smoothstep(m1 + ov, m1 - 4.0, yf);
+                let w_mid = smoothstep(m1 - ov, m1 + 4.0, yf) * smoothstep(m2 + ov, m2 - 4.0, yf);
+                let w_in = smoothstep(m2 - ov, m2 + 4.0, yf);
+
+                write_weighted_px(&mut skirt_outer, x as u32, y as u32, px, w_out);
+                write_weighted_px(&mut skirt_mid, x as u32, y as u32, px, w_mid);
+                write_weighted_px(&mut skirt_inner, x as u32, y as u32, px, w_in);
                 continue;
             }
 
-            // ---------- J. 裙侧星链飘带（归入裙摆物理联动，绝不随头飞离） vs 下半身双腿/堆堆袜/松糕鞋 ----------
+            // ---------- J. 裙侧飘带（仅限与腿部剪影不连通的分量！） vs 下半身双腿/袜/鞋 ----------
             if yf > skirt_bot_y {
-                let is_side_ribbon = yf <= fg_y0 + fg_h * 0.72 && adx > face_w * 0.68 && !is_skin;
+                let is_side_ribbon = !leg_silhouette_mask[idx]
+                    && yf <= fg_y0 + fg_h * 0.72
+                    && adx > face_w * 0.62
+                    && !is_skin;
                 if is_side_ribbon {
                     skirt_ribbon.put_pixel(x as u32, y as u32, px);
                 } else {
@@ -3202,7 +3347,45 @@ fn build_commercial_v5_layers(
         }
     }
 
-    // 柔和补充细节层：腮红、鼻子、颈下投影、刘海额头投影、以及精细嘴部 7 层
+    // ---------- SoulRig v6 过绘垫底（Under-Paint Bleed）与局部肤色扩散 ----------
+    // 1. Face_Base 局部邻域肤色扩散修补（彻底消除嘴周/眼眶平涂单色光晕）
+    diffuse_face_skin_inpaint(&mut face_base, &face_inpaint_mask, skin_rgb, 16);
+
+    // 2. Body_Lower_Legs 向上延展 24px 藏入 skirt_bot_y 后方（摇裙/弓腰永不露黑缝！）
+    underpaint_legs_upward(&mut body_legs, skirt_bot_y, 24);
+
+    // 3. Body_Torso 向肩窝外侧与腰部再延展 16px 柔和过绘（抬臂/转体零接缝！）
+    underpaint_torso_shoulders_and_waist(
+        &mut body_torso,
+        face_cx,
+        shoulder_y,
+        skirt_top_y,
+        arm_start_x_l,
+        arm_start_x_r,
+        16,
+    );
+
+    // 4. Neck_Base 向上延伸 0.25 * face_h 藏入下巴后方，向下延伸 14px 藏入领口/躯干后方（抬头/歪头永不断脖！）
+    let neck_skin_rgb = sample_dominant_skin_rgb(
+        &neck_base,
+        [
+            face_cx - face_w * 0.25,
+            face_y1 - face_h * 0.05,
+            face_cx + face_w * 0.25,
+            shoulder_y + face_h * 0.20,
+        ],
+    );
+    let neck_rgb = if neck_skin_rgb == [248, 224, 214] { skin_rgb } else { neck_skin_rgb };
+    underpaint_neck_vertical(
+        &mut neck_base,
+        face_cx,
+        face_w,
+        face_y1 - face_h * 0.25,
+        shoulder_y + face_h * 0.28 + 14.0,
+        neck_rgb,
+    );
+
+    // 柔和补充细节层：腮红、鼻子、颈下投影、刘海额头投影、以及精细双态嘴部 5 层
     // 1. 腮红（双颊柔和淡粉晕染）
     let blush_y = face_cy + face_h * 0.16;
     draw_soft_disc(
@@ -3258,18 +3441,12 @@ fn build_commercial_v5_layers(
         [214, 208, 236, 95],
     );
 
-    // 5. 嘴部 7 层精细拆分（闭口态直接还原原画甜美微笑线 `Mouth_Lip`，张口态丝滑呈现 `Mouth_Interior + Tongue + Teeth`）
-    let mcx = landmarks.mouth_center[0];
-    let mcy = landmarks.mouth_center[1];
-    let mw = landmarks.mouth_width.max(face_w * 0.16);
-    let mh = (mw * 0.56).max(6.0);
-
+    // 5. 嘴部工业双态 5 层精细拆分（SoulRig v6：不再导出低透明度生硬 Mouth_Upper_Skin / Mouth_Lower_Skin 椭圆，
+    // 确保 industrial_dual_mouth + hide_mouth_interior_when_closed 100% 生效，闭口零红杠、张口柔顺呈现！）
     let mut mouth_interior = RgbaImage::new(w, h);
     let mut mouth_tongue = RgbaImage::new(w, h);
     let mut mouth_teeth_upper = RgbaImage::new(w, h);
     let mut mouth_teeth_lower = RgbaImage::new(w, h);
-    let mut mouth_upper_skin = RgbaImage::new(w, h);
-    let mut mouth_lower_skin = RgbaImage::new(w, h);
     let mut mouth_lip = RgbaImage::new(w, h);
 
     // 口腔内腔、粉舌、上下牙
@@ -3277,27 +3454,6 @@ fn build_commercial_v5_layers(
     draw_soft_disc(&mut mouth_tongue, mcx, mcy + mh * 0.42, mw * 0.36, mh * 0.32, [238, 134, 152, 240]);
     draw_soft_disc(&mut mouth_teeth_upper, mcx, mcy - mh * 0.18, mw * 0.38, mh * 0.18, [252, 250, 252, 242]);
     draw_soft_disc(&mut mouth_teeth_lower, mcx, mcy + mh * 0.56, mw * 0.30, mh * 0.12, [246, 242, 248, 220]);
-    // 嘴周本地真实肤色采样，避免上下唇肤色微带过亮产生白横线
-    let mouth_skin_rgb = sample_dominant_skin_rgb(
-        front,
-        [mcx - mw, mcy - mh * 1.4, mcx + mw, mcy + mh * 1.4],
-    );
-    draw_soft_disc(
-        &mut mouth_upper_skin,
-        mcx,
-        mcy - mh * 0.55,
-        mw * 0.44,
-        mh * 0.18,
-        [mouth_skin_rgb[0], mouth_skin_rgb[1], mouth_skin_rgb[2], 96],
-    );
-    draw_soft_disc(
-        &mut mouth_lower_skin,
-        mcx,
-        mcy + mh * 0.66,
-        mw * 0.40,
-        mh * 0.16,
-        [mouth_skin_rgb[0], mouth_skin_rgb[1], mouth_skin_rgb[2], 96],
-    );
 
     // 从原画精确提取闭口微笑线至 Mouth_Lip
     let mx0 = (mcx - mw * 0.75).max(0.0) as u32;
@@ -3343,18 +3499,10 @@ fn build_commercial_v5_layers(
     ensure_non_empty(&mut skirt_mid, face_cx, skirt_mid1_y + 6.0, 8.0, [238, 236, 250, 215]);
     ensure_non_empty(&mut skirt_inner, face_cx, skirt_mid2_y + 4.0, 8.0, [238, 212, 242, 215]);
     ensure_non_empty(&mut body_legs, face_cx, (skirt_bot_y + fg_y1) * 0.5, 10.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
-    ensure_non_empty(&mut sh_cap_l, arm_start_x_l + 6.0, shoulder_y + 6.0, 5.0, [224, 218, 244, 210]);
-    ensure_non_empty(&mut arm_up_l, arm_start_x_l + arm_span_l * 0.30, shoulder_y + 18.0, 5.0, [228, 222, 246, 210]);
-    ensure_non_empty(&mut arm_fore_l, arm_start_x_l + arm_span_l * 0.52, shoulder_y + 34.0, 5.0, [232, 226, 248, 210]);
-    ensure_non_empty(&mut cuff_l, arm_start_x_l + arm_span_l * 0.70, shoulder_y + 48.0, 5.0, [238, 232, 250, 210]);
-    ensure_non_empty(&mut wrist_l, arm_start_x_l + arm_span_l * 0.82, shoulder_y + 56.0, 4.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
-    ensure_non_empty(&mut hand_l, arm_start_x_l + arm_span_l * 0.92, shoulder_y + 64.0, 5.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
-    ensure_non_empty(&mut sh_cap_r, arm_start_x_r - 6.0, shoulder_y + 6.0, 5.0, [224, 218, 244, 210]);
-    ensure_non_empty(&mut arm_up_r, arm_start_x_r - arm_span_r * 0.30, shoulder_y + 18.0, 5.0, [228, 222, 246, 210]);
-    ensure_non_empty(&mut arm_fore_r, arm_start_x_r - arm_span_r * 0.52, shoulder_y + 34.0, 5.0, [232, 226, 248, 210]);
-    ensure_non_empty(&mut cuff_r, arm_start_x_r - arm_span_r * 0.70, shoulder_y + 48.0, 5.0, [238, 232, 250, 210]);
-    ensure_non_empty(&mut wrist_r, arm_start_x_r - arm_span_r * 0.82, shoulder_y + 56.0, 4.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
-    ensure_non_empty(&mut hand_r, arm_start_x_r - arm_span_r * 0.92, shoulder_y + 64.0, 5.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut arm_whole_l, arm_start_x_l + arm_span_l * 0.42, shoulder_y + 28.0, 8.0, [228, 222, 246, 210]);
+    ensure_non_empty(&mut hand_l, arm_start_x_l + arm_span_l * 0.90, shoulder_y + 62.0, 5.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut arm_whole_r, arm_start_x_r - arm_span_r * 0.42, shoulder_y + 28.0, 8.0, [228, 222, 246, 210]);
+    ensure_non_empty(&mut hand_r, arm_start_x_r - arm_span_r * 0.90, shoulder_y + 62.0, 5.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
     ensure_non_empty(&mut cat_ear_l, face_cx + face_w * 0.45, head_y0 + face_h * 0.28, 6.0, [164, 168, 235, 225]);
     ensure_non_empty(&mut cat_ear_tuft_l, face_cx + face_w * 0.45, head_y0 + face_h * 0.32, 4.0, [242, 220, 236, 220]);
     ensure_non_empty(&mut cat_ear_r, face_cx - face_w * 0.45, head_y0 + face_h * 0.28, 6.0, [164, 168, 235, 225]);
@@ -3388,15 +3536,15 @@ fn build_commercial_v5_layers(
     ensure_non_empty(&mut hb_l_low, face_cx + face_w * 0.75, waist_y, 10.0, [192, 168, 236, 220]);
     ensure_non_empty(&mut hb_r_low, face_cx - face_w * 0.75, waist_y, 10.0, [192, 168, 236, 220]);
 
-    // 按自底向上（标准 PSD 绘制栈）组装全部 82 层
-    let mut specs: Vec<LayerSpec> = Vec::with_capacity(84);
+    // 按自底向上（标准 PSD 绘制栈）组装全部 72 层商业零碎裂图层
+    let mut specs: Vec<LayerSpec> = Vec::with_capacity(76);
 
     // 1. 尾巴 3 段（最底层后景，真实背面提取）
     specs.push(LayerSpec { name: "Tail_Tip", folder: &["尾巴"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: back_and_tail.tail_tip.clone() });
     specs.push(LayerSpec { name: "Tail_Mid", folder: &["尾巴"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: back_and_tail.tail_mid.clone() });
     specs.push(LayerSpec { name: "Tail_Root", folder: &["尾巴"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: back_and_tail.tail_root.clone() });
 
-    // 2. 后发 6 层 + 背面猫耳 2 层 + 背后星链飘带 1 层
+    // 2. 后发 6 层 + 背面猫耳 2 层
     specs.push(LayerSpec { name: "Hair_Back_Center_Lower", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_c_low });
     specs.push(LayerSpec { name: "Hair_Back_L_Lower", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_l_low });
     specs.push(LayerSpec { name: "Hair_Back_R_Lower", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_r_low });
@@ -3406,34 +3554,27 @@ fn build_commercial_v5_layers(
     specs.push(LayerSpec { name: "CatEar_Back_L", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_back_l });
     specs.push(LayerSpec { name: "CatEar_Back_R", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_back_r });
 
-    // 3. 躯干、下半身、三层荷叶边短裙（含裙侧星链飘带）与双臂 12 节
+    // 3. 躯干、下半身、实心裙底 + 羽化三层荷叶边、以及连续 DCS 整臂 + 重叠手掌
     specs.push(LayerSpec { name: "Body_Lower_Legs", folder: &["身体"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: body_legs });
+    specs.push(LayerSpec { name: "Skirt_Base", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_base });
     specs.push(LayerSpec { name: "Skirt_Ruffle_Inner", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_inner });
     specs.push(LayerSpec { name: "Skirt_Ruffle_Mid", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_mid });
-    specs.push(LayerSpec { name: "Skirt_Base", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_base });
     specs.push(LayerSpec { name: "Skirt_Ruffle_Outer", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_outer });
     specs.push(LayerSpec { name: "Skirt_Hem_Outer", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_ribbon });
     specs.push(LayerSpec { name: "Body_Torso", folder: &["身体"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: body_torso });
 
     specs.push(LayerSpec { name: "Hand_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hand_l });
-    specs.push(LayerSpec { name: "Arm_Wrist_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: wrist_l });
-    specs.push(LayerSpec { name: "Sleeve_Cuff_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cuff_l });
-    specs.push(LayerSpec { name: "Arm_Forearm_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_fore_l });
-    specs.push(LayerSpec { name: "Arm_Upper_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_up_l });
-    specs.push(LayerSpec { name: "Shoulder_Cap_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: sh_cap_l });
+    specs.push(LayerSpec { name: "Arm_Upper_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_whole_l });
 
     specs.push(LayerSpec { name: "Hand_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hand_r });
-    specs.push(LayerSpec { name: "Arm_Wrist_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: wrist_r });
-    specs.push(LayerSpec { name: "Sleeve_Cuff_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cuff_r });
-    specs.push(LayerSpec { name: "Arm_Forearm_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_fore_r });
-    specs.push(LayerSpec { name: "Arm_Upper_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_up_r });
-    specs.push(LayerSpec { name: "Shoulder_Cap_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: sh_cap_r });
+    specs.push(LayerSpec { name: "Arm_Upper_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_whole_r });
 
     specs.push(LayerSpec { name: "Neck_Base", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: neck_base });
     specs.push(LayerSpec { name: "Neck_Shadow", folder: &["头部"], blend: BlendMode::Multiply, clipping: false, opacity: 175, image: neck_shadow });
-    specs.push(LayerSpec { name: "Body_Collar_Torso", folder: &["身体"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: collar_acc });
+    // SoulRig v6：领口饰物绑定至 Neck 随动链（与 Neck_Base 同步跟头微动，绝不与脖子撕裂）
+    specs.push(LayerSpec { name: "Neck_Collar", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: collar_acc });
 
-    // 4. 人耳、净脸底板、腮红、嘴部 7 层与鼻子
+    // 4. 人耳、净脸底板、腮红、工业双态嘴部 5 层与鼻子
     specs.push(LayerSpec { name: "Ear_L", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: ear_l });
     specs.push(LayerSpec { name: "Ear_R", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: ear_r });
     specs.push(LayerSpec { name: "Face_Base", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: face_base });
@@ -3443,8 +3584,6 @@ fn build_commercial_v5_layers(
     specs.push(LayerSpec { name: "Mouth_Tongue", folder: &["嘴部"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: mouth_tongue });
     specs.push(LayerSpec { name: "Mouth_Teeth_Upper", folder: &["嘴部"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: mouth_teeth_upper });
     specs.push(LayerSpec { name: "Mouth_Teeth_Lower", folder: &["嘴部"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: mouth_teeth_lower });
-    specs.push(LayerSpec { name: "Mouth_Upper_Skin", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 135, image: mouth_upper_skin });
-    specs.push(LayerSpec { name: "Mouth_Lower_Skin", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 135, image: mouth_lower_skin });
     specs.push(LayerSpec { name: "Mouth_Lip", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: mouth_lip });
     specs.push(LayerSpec { name: "Nose", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 220, image: nose });
 
@@ -3552,5 +3691,505 @@ fn remove_small_isolated_speckles(img: &mut RgbaImage, min_area: usize) {
         dst[p + 1] = 0;
         dst[p + 2] = 0;
         dst[p + 3] = 0;
+    }
+}
+
+// ============================================================================
+// SoulRig v6 过绘垫底（Under-Paint Bleed）、形态学闭合与局部肤色扩散辅助工具
+// ============================================================================
+
+/// 对二值布尔掩码执行圆盘形态学闭运算（膨胀→腐蚀，保持 `close(S) ⊇ S`），封堵发丝高光与墨线针孔。
+fn morph_close_bool_mask(src: &[bool], w: usize, h: usize, radius: isize) -> Vec<bool> {
+    let r2 = if radius <= 1 { 2 } else { radius * radius + 1 };
+    let mut offsets: Vec<(isize, isize)> = Vec::new();
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy <= r2 {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    let mut dilated = vec![false; w * h];
+    for y in 0..h {
+        let yi = y as isize;
+        let row = y * w;
+        for x in 0..w {
+            if !src[row + x] {
+                continue;
+            }
+            let xi = x as isize;
+            for &(dx, dy) in &offsets {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
+                    dilated[ny as usize * w + nx as usize] = true;
+                }
+            }
+        }
+    }
+    let mut closed = vec![false; w * h];
+    for y in 0..h {
+        let yi = y as isize;
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if src[idx] {
+                closed[idx] = true;
+                continue;
+            }
+            if !dilated[idx] {
+                continue;
+            }
+            let xi = x as isize;
+            let mut all_in = true;
+            for &(dx, dy) in &offsets {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx < 0
+                    || nx >= w as isize
+                    || ny < 0
+                    || ny >= h as isize
+                    || !dilated[ny as usize * w + nx as usize]
+                {
+                    all_in = false;
+                    break;
+                }
+            }
+            closed[idx] = all_in;
+        }
+    }
+    closed
+}
+
+/// 对 `yf > skirt_bot_y` 的下半身非尾巴像素做连通分量标记：凡包含暖肤色、接近腿中轴或延伸至脚底的分量
+/// 全部标记为腿部剪影，确保 `is_side_ribbon` 绝不偷走大腿外侧深色描边！
+fn compute_leg_silhouette_components(
+    front: &RgbaImage,
+    front_tail_mask: &[bool],
+    skirt_bot_y: f32,
+    fg_y0: f32,
+    fg_h: f32,
+    face_cx: f32,
+    face_w: f32,
+) -> Vec<bool> {
+    let w = front.width() as usize;
+    let h = front.height() as usize;
+    let y_start = (skirt_bot_y.floor().max(0.0) as usize).min(h);
+    let raw = front.as_raw();
+    let mut visited = vec![false; w * h];
+    let mut leg_mask = vec![false; w * h];
+    let mut q = VecDeque::new();
+    let mut comp = Vec::new();
+
+    for y in y_start..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if visited[idx] || raw[idx * 4 + 3] < 12 || front_tail_mask[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            q.push_back((x, y));
+            comp.clear();
+            let mut has_skin = false;
+            let mut touches_inner_leg = false;
+            let mut max_y = y;
+
+            while let Some((cx, cy)) = q.pop_front() {
+                let cidx = cy * w + cx;
+                comp.push(cidx);
+                max_y = max_y.max(cy);
+                let p = cidx * 4;
+                if is_warm_skin_pixel(raw[p], raw[p + 1], raw[p + 2]) {
+                    has_skin = true;
+                }
+                if (cx as f32 - face_cx).abs() <= face_w * 0.62 {
+                    touches_inner_leg = true;
+                }
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < w && ny >= y_start && ny < h {
+                        let nidx = ny * w + nx;
+                        if !visited[nidx] && raw[nidx * 4 + 3] >= 12 && !front_tail_mask[nidx] {
+                            visited[nidx] = true;
+                            q.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+
+            let reaches_lower_leg = max_y as f32 > fg_y0 + fg_h * 0.75;
+            if has_skin || touches_inner_leg || reaches_lower_leg {
+                for &cidx in &comp {
+                    leg_mask[cidx] = true;
+                }
+            }
+        }
+    }
+    leg_mask
+}
+
+/// 将 `body_legs` 沿列向上平滑外推 `extend_px`（24px）藏入 `skirt_bot_y` 后方，摇裙永不露黑缝。
+fn underpaint_legs_upward(body_legs: &mut RgbaImage, skirt_bot_y: f32, extend_px: usize) {
+    let w = body_legs.width() as usize;
+    let h = body_legs.height() as usize;
+    if w == 0 || h == 0 || extend_px == 0 {
+        return;
+    }
+    let y_scan_start = (skirt_bot_y.floor().max(0.0) as usize).min(h.saturating_sub(1));
+    let y_scan_end = (y_scan_start + 18).min(h);
+
+    let snapshot = body_legs.clone();
+    let sraw = snapshot.as_raw();
+    let mut col_top: Vec<Option<(usize, [u8; 3])>> = vec![None; w];
+
+    for x in 0..w {
+        for y in y_scan_start..y_scan_end {
+            let p = (y * w + x) * 4;
+            if sraw[p + 3] > 64 {
+                // 要求该列下方至少有 3 个连续实心像素，避免孤立毛刺拉出竖条
+                let mut run = 0usize;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for dy in 0..4 {
+                    let sy = y + dy;
+                    if sy < h {
+                        let sp = (sy * w + x) * 4;
+                        if sraw[sp + 3] > 64 {
+                            sr += sraw[sp] as u32;
+                            sg += sraw[sp + 1] as u32;
+                            sb += sraw[sp + 2] as u32;
+                            run += 1;
+                        }
+                    }
+                }
+                if run >= 3 {
+                    col_top[x] = Some((
+                        y,
+                        [
+                            (sr / run as u32) as u8,
+                            (sg / run as u32) as u8,
+                            (sb / run as u32) as u8,
+                        ],
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    for x in 0..w {
+        let Some((top_y, rgb)) = col_top[x] else {
+            continue;
+        };
+        // 与相邻有效列做温和横向平滑防止柱状条纹
+        let mut r_acc = rgb[0] as f32 * 2.0;
+        let mut g_acc = rgb[1] as f32 * 2.0;
+        let mut b_acc = rgb[2] as f32 * 2.0;
+        let mut w_acc = 2.0f32;
+        for dx in [-1isize, 1isize] {
+            let nx = x as isize + dx;
+            if nx >= 0 && nx < w as isize {
+                if let Some((_, nrgb)) = col_top[nx as usize] {
+                    r_acc += nrgb[0] as f32;
+                    g_acc += nrgb[1] as f32;
+                    b_acc += nrgb[2] as f32;
+                    w_acc += 1.0;
+                }
+            }
+        }
+        let base_r = r_acc / w_acc;
+        let base_g = g_acc / w_acc;
+        let base_b = b_acc / w_acc;
+
+        for k in 1..=extend_px {
+            if top_y < k {
+                break;
+            }
+            let ty = top_y - k;
+            let cur = *body_legs.get_pixel(x as u32, ty as u32);
+            if cur[3] > 180 {
+                continue;
+            }
+            let t = k as f32 / extend_px as f32;
+            // 裙下柔和环境遮蔽（向上略微压暗 6%）+ 顶部 5px 平滑羽化
+            let shade = 1.0 - 0.06 * t;
+            let fade = smoothstep(1.0, 0.78, t);
+            let a = (255.0 * fade).round().clamp(0.0, 255.0) as u8;
+            if a > cur[3] {
+                body_legs.put_pixel(
+                    x as u32,
+                    ty as u32,
+                    Rgba([
+                        (base_r * shade).round().clamp(0.0, 255.0) as u8,
+                        (base_g * shade).round().clamp(0.0, 255.0) as u8,
+                        (base_b * shade).round().clamp(0.0, 255.0) as u8,
+                        a,
+                    ]),
+                );
+            }
+        }
+    }
+}
+
+/// 将 `body_torso` 在肩窝外侧与腰部边界柔和向外过绘 `bleed_px`（16px），抬臂与摇裙零破缝。
+fn underpaint_torso_shoulders_and_waist(
+    body_torso: &mut RgbaImage,
+    face_cx: f32,
+    shoulder_y: f32,
+    skirt_top_y: f32,
+    arm_start_x_l: f32,
+    arm_start_x_r: f32,
+    bleed_px: usize,
+) {
+    let w = body_torso.width() as usize;
+    let h = body_torso.height() as usize;
+    if w == 0 || h == 0 || bleed_px == 0 {
+        return;
+    }
+    let snap = body_torso.clone();
+    let sraw = snap.as_raw();
+    let y0 = ((shoulder_y - 6.0).max(0.0) as usize).min(h);
+    let y1 = ((skirt_top_y + bleed_px as f32).min(h as f32) as usize).min(h);
+    let max_x_l = ((arm_start_x_l + bleed_px as f32).min(w as f32 - 1.0) as usize).min(w.saturating_sub(1));
+    let min_x_r = ((arm_start_x_r - bleed_px as f32).max(0.0) as usize).min(w.saturating_sub(1));
+    let cx = (face_cx.round().clamp(0.0, (w - 1) as f32)) as usize;
+
+    // 逐行将左右边缘沿水平方向向外延展至肩窝重叠区
+    for y in y0..y1 {
+        let row = y * w;
+        // 右侧（画面右 = 角色左肩）
+        let mut rightmost: Option<(usize, [u8; 3])> = None;
+        for x in (cx..=max_x_l).rev() {
+            let p = (row + x) * 4;
+            if sraw[p + 3] > 96 {
+                rightmost = Some((x, [sraw[p], sraw[p + 1], sraw[p + 2]]));
+                break;
+            }
+        }
+        if let Some((rx, rgb)) = rightmost {
+            let span = (max_x_l.saturating_sub(rx)).min(bleed_px);
+            for k in 1..=span {
+                let tx = rx + k;
+                if tx >= w {
+                    break;
+                }
+                let cur = *body_torso.get_pixel(tx as u32, y as u32);
+                let fade = smoothstep(1.0, 0.55, k as f32 / (bleed_px as f32));
+                let a = (245.0 * fade).round().clamp(0.0, 255.0) as u8;
+                if a > cur[3] {
+                    body_torso.put_pixel(tx as u32, y as u32, Rgba([rgb[0], rgb[1], rgb[2], a]));
+                }
+            }
+        }
+        // 左侧（画面左 = 角色右肩）
+        let mut leftmost: Option<(usize, [u8; 3])> = None;
+        for x in min_x_r..=cx {
+            let p = (row + x) * 4;
+            if sraw[p + 3] > 96 {
+                leftmost = Some((x, [sraw[p], sraw[p + 1], sraw[p + 2]]));
+                break;
+            }
+        }
+        if let Some((lx, rgb)) = leftmost {
+            let span = (lx.saturating_sub(min_x_r)).min(bleed_px);
+            for k in 1..=span {
+                if lx < k {
+                    break;
+                }
+                let tx = lx - k;
+                let cur = *body_torso.get_pixel(tx as u32, y as u32);
+                let fade = smoothstep(1.0, 0.55, k as f32 / (bleed_px as f32));
+                let a = (245.0 * fade).round().clamp(0.0, 255.0) as u8;
+                if a > cur[3] {
+                    body_torso.put_pixel(tx as u32, y as u32, Rgba([rgb[0], rgb[1], rgb[2], a]));
+                }
+            }
+        }
+    }
+}
+
+/// 将 `neck_base` 向上延展至 `target_top_y`（`face_y1 - 0.25 * face_h` 藏于下颌后）
+/// 并向下延展至 `target_bot_y`（超过领口 14px 藏于躯干后），抬头/歪头绝不断脖！
+fn underpaint_neck_vertical(
+    neck_base: &mut RgbaImage,
+    face_cx: f32,
+    face_w: f32,
+    target_top_y: f32,
+    target_bot_y: f32,
+    neck_rgb: [u8; 3],
+) {
+    let w = neck_base.width() as usize;
+    let h = neck_base.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let raw = neck_base.as_raw();
+    let mut min_x = w;
+    let mut max_x = 0usize;
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            if raw[(y * w + x) * 4 + 3] > 64 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                found = true;
+            }
+        }
+    }
+    let (cx, half_w) = if found && max_x > min_x + 4 {
+        (
+            (min_x + max_x) as f32 * 0.5,
+            ((max_x - min_x) as f32 * 0.5).clamp(face_w * 0.14, face_w * 0.30),
+        )
+    } else {
+        (face_cx, (face_w * 0.20).max(6.0))
+    };
+
+    let y0 = (target_top_y.floor().max(0.0) as usize).min(h.saturating_sub(1));
+    let y1 = (target_bot_y.ceil().min(h as f32 - 1.0) as usize).min(h.saturating_sub(1));
+    let span_y = (y1.saturating_sub(y0)).max(1) as f32;
+
+    for y in y0..=y1 {
+        let ty = (y - y0) as f32 / span_y;
+        // 顶部下颌后略收窄、底部锁骨处略展开
+        let local_hw = half_w * (0.92 + 0.16 * ty);
+        let top_fade = smoothstep(0.0, 0.14, ty);
+        let bot_fade = smoothstep(1.0, 0.84, ty);
+        let v_fade = top_fade.min(bot_fade);
+
+        let x0 = ((cx - local_hw - 2.0).floor().max(0.0) as usize).min(w.saturating_sub(1));
+        let x1 = ((cx + local_hw + 2.0).ceil().min(w as f32 - 1.0) as usize).min(w.saturating_sub(1));
+        for x in x0..=x1 {
+            let cur = *neck_base.get_pixel(x as u32, y as u32);
+            if cur[3] > 200 {
+                continue;
+            }
+            let adx = (x as f32 - cx).abs();
+            let h_fade = smoothstep(local_hw + 1.5, (local_hw - 2.5).max(0.0), adx);
+            let a = (250.0 * v_fade * h_fade).round().clamp(0.0, 255.0) as u8;
+            if a > cur[3] {
+                // 下颌正下方极轻微柔和阴影过渡
+                let shade = 0.96 + 0.04 * ty;
+                neck_base.put_pixel(
+                    x as u32,
+                    y as u32,
+                    Rgba([
+                        (neck_rgb[0] as f32 * shade).round().clamp(0.0, 255.0) as u8,
+                        (neck_rgb[1] as f32 * shade).round().clamp(0.0, 255.0) as u8,
+                        (neck_rgb[2] as f32 * shade).round().clamp(0.0, 255.0) as u8,
+                        a,
+                    ]),
+                );
+            }
+        }
+    }
+}
+
+/// 对 `face_base` 中被眼/嘴/细发遮挡的修补区执行多轮局部邻域肤色扩散，
+/// 使修补像素从四周真实肤色平滑过渡进来，彻底消除嘴周死板单色色块光晕！
+fn diffuse_face_skin_inpaint(
+    face_base: &mut RgbaImage,
+    inpaint_mask: &[bool],
+    fallback_skin: [u8; 3],
+    iterations: usize,
+) {
+    let w = face_base.width() as usize;
+    let h = face_base.height() as usize;
+    if w < 3 || h < 3 || inpaint_mask.len() != w * h {
+        return;
+    }
+    let mut targets: Vec<usize> = Vec::new();
+    for (idx, &m) in inpaint_mask.iter().enumerate() {
+        if m {
+            targets.push(idx);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let raw = face_base.as_raw();
+    let mut buf_r = vec![fallback_skin[0] as f32; w * h];
+    let mut buf_g = vec![fallback_skin[1] as f32; w * h];
+    let mut buf_b = vec![fallback_skin[2] as f32; w * h];
+    let mut known = vec![false; w * h];
+
+    for i in 0..(w * h) {
+        if raw[i * 4 + 3] > 24 {
+            buf_r[i] = raw[i * 4] as f32;
+            buf_g[i] = raw[i * 4 + 1] as f32;
+            buf_b[i] = raw[i * 4 + 2] as f32;
+            if !inpaint_mask[i] {
+                known[i] = true;
+            }
+        }
+    }
+
+    let mut next_r = buf_r.clone();
+    let mut next_g = buf_g.clone();
+    let mut next_b = buf_b.clone();
+    let mut next_known = known.clone();
+
+    let nbrs: [(isize, isize, f32); 8] = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, 0.7),
+        (1, -1, 0.7),
+        (-1, 1, 0.7),
+        (1, 1, 0.7),
+    ];
+
+    for _ in 0..iterations {
+        for &idx in &targets {
+            let x = (idx % w) as isize;
+            let y = (idx / w) as isize;
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut sw = 0.0f32;
+            for &(dx, dy, wt) in &nbrs {
+                let nx = x + dx;
+                let ny = y + dy;
+                if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
+                    let nidx = ny as usize * w + nx as usize;
+                    if known[nidx] {
+                        // 原始真实边界肤色权重更高，确保无色偏平缓扩散
+                        let boost = if !inpaint_mask[nidx] { 1.6 } else { 1.0 };
+                        let w_eff = wt * boost;
+                        sr += buf_r[nidx] * w_eff;
+                        sg += buf_g[nidx] * w_eff;
+                        sb += buf_b[nidx] * w_eff;
+                        sw += w_eff;
+                    }
+                }
+            }
+            if sw > 1e-4 {
+                next_r[idx] = sr / sw;
+                next_g[idx] = sg / sw;
+                next_b[idx] = sb / sw;
+                next_known[idx] = true;
+            }
+        }
+        std::mem::swap(&mut buf_r, &mut next_r);
+        std::mem::swap(&mut buf_g, &mut next_g);
+        std::mem::swap(&mut buf_b, &mut next_b);
+        known.copy_from_slice(&next_known);
+    }
+
+    let dst = face_base.as_mut();
+    for &idx in &targets {
+        let p = idx * 4;
+        if dst[p + 3] > 0 {
+            dst[p] = buf_r[idx].round().clamp(0.0, 255.0) as u8;
+            dst[p + 1] = buf_g[idx].round().clamp(0.0, 255.0) as u8;
+            dst[p + 2] = buf_b[idx].round().clamp(0.0, 255.0) as u8;
+        }
     }
 }

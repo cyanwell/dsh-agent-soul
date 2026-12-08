@@ -173,6 +173,13 @@ pub fn generate_mesh_for_layer(layer: &PsdLayer, options: &MeshGenOptions) -> Ge
         }
     }
 
+    // SoulRig v6：轮廓追踪前执行 1–2px 形态学闭运算（膨胀→腐蚀 + 保底原前景），
+    // 消除 1–2px 针孔与细微断裂碎片，产出连贯整体网格并大幅减少离散补片矩形。
+    if w >= 6 && h >= 6 {
+        let radius: isize = if w.min(h) >= 48 { 2 } else { 1 };
+        solid = morphological_close_mask(&solid, w, h, radius);
+    }
+
     // 3. 像素角点格网右手法则轮廓追踪
     let raw_loops = trace_pixel_corner_contours(&solid, w, h);
     let mut outers: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -439,8 +446,72 @@ fn fallback_grid_mesh(layer: &PsdLayer, options: &MeshGenOptions) -> GeneratedMe
 }
 
 // ============================================================================
-// 1. 双次可分离 [1, 2, 1] 模糊
+// 1. 双次可分离 [1, 2, 1] 模糊 & 形态学闭运算
 // ============================================================================
+
+/// 对二值前景掩码执行半径 `radius`（1 或 2 像素）的形态学闭运算（圆盘膨胀→腐蚀，并保持 `close(S) ⊇ S`）。
+fn morphological_close_mask(src: &[bool], w: usize, h: usize, radius: isize) -> Vec<bool> {
+    let r2 = if radius <= 1 { 2 } else { radius * radius + 1 };
+    let mut offsets: Vec<(isize, isize)> = Vec::new();
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if dx * dx + dy * dy <= r2 {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+
+    let mut dilated = vec![false; w * h];
+    for y in 0..h {
+        let yi = y as isize;
+        let row = y * w;
+        for x in 0..w {
+            if !src[row + x] {
+                continue;
+            }
+            let xi = x as isize;
+            for &(dx, dy) in &offsets {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
+                    dilated[ny as usize * w + nx as usize] = true;
+                }
+            }
+        }
+    }
+
+    let mut closed = vec![false; w * h];
+    for y in 0..h {
+        let yi = y as isize;
+        let row = y * w;
+        for x in 0..w {
+            let idx = row + x;
+            if src[idx] {
+                closed[idx] = true;
+                continue;
+            }
+            if !dilated[idx] {
+                continue;
+            }
+            let xi = x as isize;
+            let mut all_in = true;
+            for &(dx, dy) in &offsets {
+                let nx = xi + dx;
+                let ny = yi + dy;
+                if nx < 0 || nx >= w as isize || ny < 0 || ny >= h as isize {
+                    all_in = false;
+                    break;
+                }
+                if !dilated[ny as usize * w + nx as usize] {
+                    all_in = false;
+                    break;
+                }
+            }
+            closed[idx] = all_in;
+        }
+    }
+    closed
+}
 
 fn blur_121_once(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     let mut tmp = vec![0.0f32; w * h];

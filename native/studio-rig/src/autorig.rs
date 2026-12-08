@@ -620,6 +620,48 @@ pub fn auto_rig_from_layers(
         .get(&SemanticPart::Accessory)
         .copied()
         .unwrap_or_else(|| RectF::new(face_rect.x1 - 30.0, face_rect.y0 - 30.0, face_rect.x1 + 50.0, face_rect.y0 + 50.0));
+    // SoulRig v6：独立左右丸子头/发饰头锚定检测（绝不把左右双发饰合并成一个大蝴蝶在 z=1.12 乱飞）
+    let mut accessory_side_by_idx: Vec<Option<BodySide>> = vec![None; layers.len()];
+    let mut accessory_l_rect: Option<RectF> = None;
+    let mut accessory_r_rect: Option<RectF> = None;
+    for (idx, sm) in semantic_matches.iter().enumerate() {
+        if sm.part != SemanticPart::Accessory {
+            continue;
+        }
+        let Some(r) = layer_rects[idx] else {
+            continue;
+        };
+        let low = layers[idx].name.to_lowercase();
+        let explicit_l = low.ends_with("_l") || low.contains("_l_") || low.contains("left") || low.contains('左');
+        let explicit_r = low.ends_with("_r") || low.contains("_r_") || low.contains("right") || low.contains('右');
+        let side = if explicit_l && !explicit_r {
+            Some(BodySide::Left)
+        } else if explicit_r && !explicit_l {
+            Some(BodySide::Right)
+        } else if r.x0 > face_rect.cx() + face_rect.width() * 0.08 {
+            Some(BodySide::Left)
+        } else if r.x1 < face_rect.cx() - face_rect.width() * 0.08 {
+            Some(BodySide::Right)
+        } else {
+            None
+        };
+        accessory_side_by_idx[idx] = side;
+        match side {
+            Some(BodySide::Left) => {
+                accessory_l_rect = Some(match accessory_l_rect {
+                    None => r,
+                    Some(prev) => prev.union(r),
+                });
+            }
+            Some(BodySide::Right) => {
+                accessory_r_rect = Some(match accessory_r_rect {
+                    None => r,
+                    Some(prev) => prev.union(r),
+                });
+            }
+            _ => {}
+        }
+    }
     let accessory_chain_rect = part_bounds.get(&SemanticPart::AccessoryChain).copied();
     let nose_rect = part_bounds.get(&SemanticPart::Nose).copied();
     let ear_l_rect = part_bounds.get(&SemanticPart::EarLeft).copied();
@@ -785,14 +827,15 @@ pub fn auto_rig_from_layers(
     let has_mouth_skin = part_bounds.contains_key(&SemanticPart::MouthUpperSkin)
         || part_bounds.contains_key(&SemanticPart::MouthLowerSkin);
 
-    // 仅当调用方显式启用工业双态嘴型且图层具备独立 MouthInterior + 细长闭口微笑线 MouthLip 时开启交叉淡出
+    // SoulRig v6：修复 has_mouth_skin 短路 bug——当显式启用 industrial_dual_mouth 时，
+    // 即使外部 PSD 恰好携带 Mouth_Upper_Skin/Mouth_Lower_Skin，只要开启 hide_mouth_interior_when_closed 仍保持双态嘴型生效。
     let dual_mouth_mode = options.industrial_dual_mouth
-        && !has_mouth_skin
+        && (!has_mouth_skin || options.hide_mouth_interior_when_closed)
         && match (
             part_bounds.get(&SemanticPart::MouthInterior),
             part_bounds.get(&SemanticPart::MouthLip),
         ) {
-            (Some(mi), Some(ml)) => ml.height() < mi.height() * 0.78,
+            (Some(mi), Some(ml)) => ml.height() < mi.height() * 0.85,
             _ => false,
         };
 
@@ -932,8 +975,8 @@ pub fn auto_rig_from_layers(
             if has_skirt { 5 } else { 4 },
             r_out.expand(12.0, 8.0),
             PARAM_SKIRT_RUFFLE_OUTER,
-            30.0 * hair_amp,
-            1.15,
+            14.0 * hair_amp,
+            0.65,
         ));
     }
     if let Some(r_mid) = skirt_ruffle_mid_rect {
@@ -944,8 +987,8 @@ pub fn auto_rig_from_layers(
             if has_skirt { 5 } else { 4 },
             r_mid.expand(12.0, 8.0),
             PARAM_SKIRT_RUFFLE_MID,
-            24.0 * hair_amp,
-            0.95,
+            12.2 * hair_amp,
+            0.58,
         ));
     }
     if let Some(r_in) = skirt_ruffle_inner_rect {
@@ -956,8 +999,8 @@ pub fn auto_rig_from_layers(
             if has_skirt { 5 } else { 4 },
             r_in.expand(12.0, 8.0),
             PARAM_SKIRT_RUFFLE_INNER,
-            18.0 * hair_amp,
-            0.78,
+            10.5 * hair_amp,
+            0.50,
         ));
     }
 
@@ -1085,14 +1128,14 @@ pub fn auto_rig_from_layers(
     let def_eye_highlight_jelly = build_eye_highlight_jelly_deformer(eyes_rect.expand(16.0, 14.0));
     deformers.push(def_eye_highlight_jelly);
 
-    // Depth 6: MouthGroup（共享统一 3D 头部球面投影，与下巴/脸颊零漂移且保持自然前景立体视差）
+    // Depth 6: MouthGroup（SoulRig v6：z_depth=0.84 紧贴 FaceNinePose 脸廓曲面，±40° 转头绝不滑脸！）
     let def_mouth_group = build_facial_feature_parallax_deformer(
         "def_mouth_group",
         "MouthGroup",
         "def_head_container",
         mouth_rect.expand(16.0, 14.0),
         face_rect,
-        1.08,
+        0.84,
         turn,
     );
     deformers.push(def_mouth_group);
@@ -1141,6 +1184,29 @@ pub fn auto_rig_from_layers(
         acc_amp,
     );
     deformers.push(def_accessory);
+
+    if let Some(alr) = accessory_l_rect {
+        deformers.push(build_side_accessory_deformer(
+            "def_accessory_l",
+            "AccessoryLeft",
+            alr.expand(12.0, 12.0),
+            face_rect,
+            true,
+            turn,
+            acc_amp,
+        ));
+    }
+    if let Some(arr) = accessory_r_rect {
+        deformers.push(build_side_accessory_deformer(
+            "def_accessory_r",
+            "AccessoryRight",
+            arr.expand(12.0, 12.0),
+            face_rect,
+            false,
+            turn,
+            acc_amp,
+        ));
+    }
 
     if let Some(acr) = accessory_chain_rect {
         let def_chain = build_accessory_chain_deformer(acr.expand(12.0, 12.0), face_rect, turn, acc_amp);
@@ -1259,27 +1325,35 @@ pub fn auto_rig_from_layers(
             png_bytes,
         });
 
-        // 挂载到拓扑 Deformer 树对应节点
-        let parent_deformer_id = Some(
-            select_parent_deformer(
-                sem,
-                has_left_arm,
-                has_right_arm,
-                has_skirt,
-                has_skirt_ruffle_outer,
-                has_skirt_ruffle_mid,
-                has_skirt_ruffle_inner,
-                has_neck,
-                has_nose,
-                has_ear_l,
-                has_ear_r,
-                has_cat_ear_l,
-                has_cat_ear_r,
-                has_tail,
-                has_accessory_chain,
+        // 挂载到拓扑 Deformer 树对应节点（SoulRig v6：左右独立丸子头/发饰挂各自头锚定 Deformer）
+        let parent_deformer_id = if sem == SemanticPart::Accessory {
+            match accessory_side_by_idx[idx] {
+                Some(BodySide::Left) if accessory_l_rect.is_some() => Some("def_accessory_l".to_string()),
+                Some(BodySide::Right) if accessory_r_rect.is_some() => Some("def_accessory_r".to_string()),
+                _ => Some("def_accessory".to_string()),
+            }
+        } else {
+            Some(
+                select_parent_deformer(
+                    sem,
+                    has_left_arm,
+                    has_right_arm,
+                    has_skirt,
+                    has_skirt_ruffle_outer,
+                    has_skirt_ruffle_mid,
+                    has_skirt_ruffle_inner,
+                    has_neck,
+                    has_nose,
+                    has_ear_l,
+                    has_ear_r,
+                    has_cat_ear_l,
+                    has_cat_ear_r,
+                    has_tail,
+                    has_accessory_chain,
+                )
+                .to_string(),
             )
-            .to_string(),
-        );
+        };
 
         let base_draw_order = (idx as i32 + 1) * 10;
         let (vertex_z, depth_weight, view_depth_bias) =
@@ -1326,7 +1400,10 @@ pub fn auto_rig_from_layers(
             face_mesh_id = Some(mesh_id.clone());
         }
         if sem == SemanticPart::Neck {
-            neck_mesh_id = Some(mesh_id.clone());
+            let is_collar = layer.name.to_lowercase().contains("collar");
+            if neck_mesh_id.is_none() || !is_collar {
+                neck_mesh_id = Some(mesh_id.clone());
+            }
         }
 
         // 网格级参数绑定（商业眼睑遮罩、商业唇遮罩、手势槽 80ms Cross-Fade + 1.04x 挤压拉伸、鼓脸颊等）
@@ -1348,19 +1425,30 @@ pub fn auto_rig_from_layers(
         let max_base_draw_order = (layers.len() as i32 + 1) * 10;
         apply_dynamic_draw_order(&mut mesh, base_draw_order, max_base_draw_order);
 
-        // 若单层连体臂网格跨过肘关节（例如单层整臂 ArmUpperLeft 且底缘明显越过肘部），自动附加 2D Dual-Complex 调和蒙皮
+        // SoulRig v6：连续整臂网格跨越肘关节时（兼容自然垂臂与 A-pose 外伸臂），自动激活 2D Dual-Complex 调和蒙皮！
         let maybe_ik = match sem {
             SemanticPart::ArmUpperLeft if arm_forearm_l_rect.is_none() => left_arm_ik.as_ref(),
             SemanticPart::ArmUpperRight if arm_forearm_r_rect.is_none() => right_arm_ik.as_ref(),
             _ => None,
         };
         if let Some(chain) = maybe_ik {
-            if let Some(r) = layer_rects[idx] {
-                if r.y1 > chain.rest_elbow[1] + 8.0 {
-                    // 改为挂于呼吸根下，由 Dual-Complex Skinning 直接读肩/肘角度进行零撕裂蒙皮
-                    mesh.parent_deformer_id = Some("def_body_breath".into());
-                    attach_arm_dual_complex_skinning(&mut mesh, chain);
-                }
+            let se_x = chain.rest_elbow[0] - chain.rest_shoulder[0];
+            let se_y = chain.rest_elbow[1] - chain.rest_shoulder[1];
+            let se_len = se_x.hypot(se_y).max(1.0);
+            let ux = se_x / se_len;
+            let uy = se_y / se_len;
+            let max_proj = mesh
+                .positions
+                .iter()
+                .map(|p| (p[0] - chain.rest_shoulder[0]) * ux + (p[1] - chain.rest_shoulder[1]) * uy)
+                .fold(0.0f32, f32::max);
+            let vertical_cross = layer_rects[idx]
+                .map(|r| r.y1 > chain.rest_elbow[1] + 6.0)
+                .unwrap_or(false);
+            if max_proj > se_len + 4.0 || vertical_cross {
+                // 改为挂于呼吸根下，由 Dual-Complex Skinning 直接读肩/肘角度进行零撕裂蒙皮
+                mesh.parent_deformer_id = Some("def_body_breath".into());
+                attach_arm_dual_complex_skinning(&mut mesh, chain);
             }
         }
 
@@ -1443,6 +1531,9 @@ pub fn auto_rig_from_layers(
             _ => {}
         }
     }
+
+    // 6.5 SoulRig v6：自动生成 Cubism-5 级跨网格接缝焊接绑定 (`GlueBinding`)
+    let glue_bindings = build_auto_glue_bindings(&meshes);
 
     // 7. 构建 RenderGroup 与 Cubism 5 级独立多段链式摆锤 PhysicsGroup（叠加 rig_preset 覆盖）
     let render_groups = vec![
@@ -1545,6 +1636,7 @@ pub fn auto_rig_from_layers(
         ik_chains,
         proxy_head_shell: Some(proxy_head_shell),
         colliders,
+        glue_bindings,
         expressions: build_default_expressions(),
         behavior: BehaviorConfig::default(),
         layers: layer_metas,
@@ -2000,12 +2092,13 @@ fn compute_mesh_3d_depth_profile(
             SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
         )
     {
-        (0.55, 0.20)
+        // SoulRig v6：与 Face (0.34) 紧密对齐至 0.40，大角度转头嘴巴绝不滑出脸廓
+        (0.40, 0.14)
     } else if matches!(
         sem,
         SemanticPart::Face | SemanticPart::Blush | SemanticPart::HairShadow
     ) {
-        (0.30, 0.0)
+        (0.34, 0.0)
     } else if sem.is_hair_front() {
         (0.45, 0.30)
     } else if sem.is_hair_side() {
@@ -2051,12 +2144,12 @@ fn compute_mesh_3d_depth_profile(
                 SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
             )
         {
-            rz * (0.85 * dome + 0.16)
+            rz * (0.82 * dome + 0.06)
         } else if matches!(
             sem,
             SemanticPart::Face | SemanticPart::Blush | SemanticPart::HairShadow
         ) {
-            rz * 0.78 * dome
+            rz * 0.80 * dome
         } else if sem.is_hair_front() {
             rz * (0.82 * dome + 0.18)
         } else if sem.is_hair_side() {
@@ -2445,11 +2538,16 @@ fn compute_precise_arm_pivots(
     wrist_layer: Option<&PsdLayer>,
     hand_layer: Option<&PsdLayer>,
 ) -> PreciseArmPivots {
-    // 1. 腕部：若存在独立圆形手腕关节层 ArmWrist*，其真实像素质心即为 1px 级精准腕枢轴
+    // 1. 腕部：若存在独立圆形手腕关节层 ArmWrist*，其真实像素质心即为 1px 级精准腕枢轴；
+    // 否则在连体臂模式下取上臂与手掌交叠质心，在分段模式下取前臂与手掌交叠质心。
     let wrist = wrist_layer
         .and_then(|l| l.alpha_stats().map(|(_, _, _, _, cx, cy, _)| [cx, cy]))
         .or_else(|| match (forearm_layer, hand_layer) {
             (Some(f), Some(h)) => compute_overlap_alpha_centroid(f, h),
+            _ => None,
+        })
+        .or_else(|| match (upper_layer, forearm_layer, hand_layer) {
+            (Some(u), None, Some(h)) => compute_overlap_alpha_centroid(u, h),
             _ => None,
         });
 
@@ -2536,25 +2634,7 @@ fn build_arm_chain_deformers(
         }
     });
 
-    // 肘部锚点：优先上臂∩前臂球形关节真实像素质心，兜底取包围盒交界中心
-    let elbow_pivot = precise_pivots.elbow.unwrap_or_else(|| match (upper_rect, forearm_rect) {
-        (Some(u), Some(f)) => {
-            let ov_x0 = u.x0.max(f.x0);
-            let ov_x1 = u.x1.min(f.x1);
-            let ex = if ov_x1 > ov_x0 {
-                (ov_x0 + ov_x1) * 0.5
-            } else {
-                (u.cx() + f.cx()) * 0.5
-            };
-            let ey = (u.y1 + f.y0) * 0.5;
-            [ex, ey]
-        }
-        (Some(u), None) => [u.cx(), u.y1 - u.height() * 0.08],
-        (None, Some(f)) => [f.cx(), f.y0 + f.height() * 0.10],
-        (None, None) => [u_rect.cx(), u_rect.y1],
-    });
-
-    // 腕部锚点：优先 ArmWrist* 球关节质心 / 前臂∩手掌交叠质心，兜底取包围盒交界中心
+    // 腕部锚点（先于连体臂肘部精算，确保无独立前臂层时肘部落在肩→腕自然中点）
     let wrist_pivot = precise_pivots.wrist.unwrap_or_else(|| match (forearm_rect, hand_rect) {
         (Some(f), Some(h)) => {
             let ov_x0 = f.x0.max(h.x0);
@@ -2568,11 +2648,65 @@ fn build_arm_chain_deformers(
             [wx, wy]
         }
         (Some(f), None) => [f.cx(), f.y1 - f.height() * 0.06],
-        (None, Some(h)) => [h.cx(), h.y0 + h.height() * 0.14],
-        (None, None) => [
-            elbow_pivot[0],
-            elbow_pivot[1] + (elbow_pivot[1] - shoulder_pivot[1]).abs().max(40.0) * 0.88,
-        ],
+        (None, Some(h)) => {
+            if let Some(u) = upper_rect {
+                let ov_x0 = u.x0.max(h.x0);
+                let ov_x1 = u.x1.min(h.x1);
+                let ov_y0 = u.y0.max(h.y0);
+                let ov_y1 = u.y1.min(h.y1);
+                if ov_x1 > ov_x0 && ov_y1 > ov_y0 {
+                    [(ov_x0 + ov_x1) * 0.5, (ov_y0 + ov_y1) * 0.5]
+                } else {
+                    [h.cx(), h.y0 + h.height() * 0.20]
+                }
+            } else {
+                [h.cx(), h.y0 + h.height() * 0.14]
+            }
+        }
+        (None, None) => {
+            let far_x = if is_char_left {
+                u_rect.x1 - u_rect.width() * 0.12
+            } else {
+                u_rect.x0 + u_rect.width() * 0.12
+            };
+            [far_x, u_rect.y1 - u_rect.height() * 0.10]
+        }
+    });
+
+    // 肘部锚点：优先上臂∩前臂球形关节真实像素质心；连续整臂模式下精准取肩→腕连线中点，驱动零撕裂 DCS 弯曲
+    let elbow_pivot = precise_pivots.elbow.unwrap_or_else(|| match (upper_rect, forearm_rect) {
+        (Some(u), Some(f)) => {
+            let ov_x0 = u.x0.max(f.x0);
+            let ov_x1 = u.x1.min(f.x1);
+            let ex = if ov_x1 > ov_x0 {
+                (ov_x0 + ov_x1) * 0.5
+            } else {
+                (u.cx() + f.cx()) * 0.5
+            };
+            let ey = (u.y1 + f.y0) * 0.5;
+            [ex, ey]
+        }
+        (Some(u), None) => {
+            if hand_rect.is_some() {
+                [
+                    (shoulder_pivot[0] + wrist_pivot[0]) * 0.5,
+                    (shoulder_pivot[1] + wrist_pivot[1]) * 0.5,
+                ]
+            } else {
+                let far_x = if is_char_left {
+                    u.x1 - u.width() * 0.14
+                } else {
+                    u.x0 + u.width() * 0.14
+                };
+                let far_y = u.y1 - u.height() * 0.12;
+                [
+                    shoulder_pivot[0] + (far_x - shoulder_pivot[0]) * 0.52,
+                    shoulder_pivot[1] + (far_y - shoulder_pivot[1]) * 0.52,
+                ]
+            }
+        }
+        (None, Some(f)) => [f.cx(), f.y0 + f.height() * 0.10],
+        (None, None) => [u_rect.cx(), u_rect.y1],
     });
 
     let effective_cuff_rect = cuff_rect
@@ -3911,7 +4045,7 @@ fn build_accessory_deformer(rect: RectF, face_rect: RectF, turn: f32, acc_amp: f
         for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
             let mut pts = rest.clone();
             for p in &mut pts {
-                *p = project_head_sphere(*p, face_rect, 1.12, ax, ay, turn, 0.26);
+                *p = project_head_sphere(*p, face_rect, 0.86, ax, ay, turn, 0.22);
             }
             grid.insert(vec![ix, iy], pts);
         }
@@ -3926,10 +4060,10 @@ fn build_accessory_deformer(rect: RectF, face_rect: RectF, turn: f32, acc_amp: f
         let v = (p[1] - cy) / (rect.height() * 0.5);
         let wing = u.abs();
         delta[i] = [
-            (7.5 * wing + 4.5 * (1.0 - v) * 0.5) * acc_amp,
-            (-2.5 * u) * acc_amp,
+            (4.5 * wing + 2.8 * (1.0 - v) * 0.5) * acc_amp,
+            (-1.8 * u) * acc_amp,
         ];
-        quad[i] = [0.0, -5.5 * wing * acc_amp];
+        quad[i] = [0.0, -3.2 * wing * acc_amp];
     }
 
     DeformerNode {
@@ -3949,6 +4083,80 @@ fn build_accessory_deformer(rect: RectF, face_rect: RectF, turn: f32, acc_amp: f
                 ref_value: 0.0,
                 peak_value: 1.0,
                 limit: BlendLimit::new(-1.3, 1.3),
+                delta,
+                quad_delta: Some(quad),
+            }],
+        },
+    }
+}
+
+/// SoulRig v6：单侧独立头锚定丸子头/发饰 Deformer（独立 L/R 锚点贴紧脑侧，绝不合并为跨头蝶翼）。
+fn build_side_accessory_deformer(
+    id: &str,
+    name: &str,
+    rect: RectF,
+    face_rect: RectF,
+    is_char_left: bool,
+    turn: f32,
+    acc_amp: f32,
+) -> DeformerNode {
+    let cols = 3;
+    let rows = 3;
+    let rest = make_rect_grid(rect, cols, rows);
+    let x_axis = vec![-50.0, -25.0, 0.0, 25.0, 50.0];
+    let y_axis = vec![-30.0, 0.0, 30.0];
+    let mut grid = KeyGrid::new(
+        vec![PARAM_ANGLE_X.into(), PARAM_ANGLE_Y.into()],
+        vec![x_axis.clone(), y_axis],
+    )
+    .with_interpolation(
+        InterpolationMode::SphericalArc,
+        Some([face_rect.cx(), face_rect.cy()]),
+    );
+
+    for (ix, &deg_x) in x_axis.iter().enumerate() {
+        let ax = wide_angle_x_factor(deg_x);
+        for (iy, &ay) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+            let mut pts = rest.clone();
+            for p in &mut pts {
+                *p = project_head_sphere(*p, face_rect, 0.76, ax, ay, turn, 0.18);
+            }
+            grid.insert(vec![ix, iy], pts);
+        }
+    }
+
+    // 内侧（贴近头部一侧）钉紧不动，外缘柔和弹性微颤
+    let side_sign = if is_char_left { 1.0 } else { -1.0 };
+    let mut delta = vec![[0.0f32, 0.0f32]; cols * rows];
+    let mut quad = vec![[0.0f32, 0.0f32]; cols * rows];
+    for r in 0..rows {
+        let tv = r as f32 / (rows - 1) as f32;
+        for c in 0..cols {
+            let u_raw = c as f32 / (cols - 1) as f32;
+            let outer_t = if is_char_left { u_raw } else { 1.0 - u_raw };
+            let flex = outer_t * outer_t * (0.45 + 0.55 * tv);
+            delta[r * cols + c] = [4.2 * flex * acc_amp, -2.0 * side_sign * flex * acc_amp];
+            quad[r * cols + c] = [0.0, -2.2 * flex * acc_amp];
+        }
+    }
+
+    DeformerNode {
+        id: id.into(),
+        name: name.into(),
+        parent_id: Some("def_head_container".into()),
+        depth: 6,
+        enabled: true,
+        kind: DeformerKind::Warp {
+            cols,
+            rows,
+            rest_points: rest,
+            key_grid: grid,
+            blend_bindings: vec![BlendBinding {
+                id: format!("{id}_bounce"),
+                param_id: PARAM_ACCESSORY_SWAY.into(),
+                ref_value: 0.0,
+                peak_value: 1.0,
+                limit: BlendLimit::new(-1.1, 1.1),
                 delta,
                 quad_delta: Some(quad),
             }],
@@ -4223,8 +4431,8 @@ fn build_skirt_ruffle_deformer(
         let dy_arc = -0.36 * (dx_base * dx_base) / len_h;
         for c in 0..cols {
             let u = c as f32 / (cols - 1) as f32 - 0.5;
-            let flutter_y = -(u * std::f32::consts::PI).sin() * 5.0 * wave_gain * curve;
-            delta[r * cols + c] = [dx_base * (1.0 + 0.16 * u.abs()), flutter_y];
+            let flutter_y = -(u * std::f32::consts::PI).sin() * 2.6 * wave_gain * curve;
+            delta[r * cols + c] = [dx_base * (1.0 + 0.10 * u.abs()), flutter_y];
             quad[r * cols + c] = [0.0, dy_arc];
         }
     }
@@ -4327,11 +4535,12 @@ fn apply_mesh_level_bindings(
             bind_bilateral_pupil_scale(mesh, face_cx, iris_l_center, iris_r_center);
         }
         SemanticPart::MouthInterior => {
+            let fade_low_open = !has_mouth_skin || hide_mouth_interior_when_closed || dual_mouth_mode;
             bind_mouth_open_and_smile(
                 mesh,
                 mouth_rect,
-                !has_mouth_skin,
-                hide_mouth_interior_when_closed && !has_mouth_skin,
+                fade_low_open,
+                hide_mouth_interior_when_closed,
                 dual_mouth_mode || has_mouth_skin,
             );
             bind_mouth_pucker(mesh, mouth_rect);
@@ -5999,15 +6208,15 @@ fn build_physics_groups(
         });
     }
 
-    // 11. SoulRig v5：多层荷叶边（外/中/内）错相 XPBD 物理组
+    // 11. SoulRig v6：多层荷叶边（外/中/内）同相微延迟 XPBD 物理组（收紧振幅与相位差，杜绝撕裂成三条悬空横带）
     for (rect_opt, id, name, param_id, damp_mul, comp, delay_off) in [
         (
             skirt_ruffle_outer_rect,
             "phys_skirt_ruffle_outer",
             "外层荷叶边物理链",
             PARAM_SKIRT_RUFFLE_OUTER,
-            4.4,
-            0.22,
+            5.2,
+            0.26,
             0.0,
         ),
         (
@@ -6015,18 +6224,18 @@ fn build_physics_groups(
             "phys_skirt_ruffle_mid",
             "中层荷叶边物理链",
             PARAM_SKIRT_RUFFLE_MID,
-            5.0,
+            5.5,
             0.30,
-            0.12,
+            0.04,
         ),
         (
             skirt_ruffle_inner_rect,
             "phys_skirt_ruffle_inner",
             "内层荷叶边物理链",
             PARAM_SKIRT_RUFFLE_INNER,
-            5.6,
-            0.40,
-            0.22,
+            5.8,
+            0.34,
+            0.08,
         ),
     ] {
         if let Some(rr) = rect_opt {
@@ -6036,30 +6245,230 @@ fn build_physics_groups(
                 gravity: [0.0, 1.0 * grav],
                 wind: [0.0, 0.0],
                 damping: damp_mul * damp,
-                max_angle_rad: 1.05,
-                y_bounce_stiffness: 28.0,
-                y_bounce_damping: 5.4 * damp,
+                max_angle_rad: 0.78,
+                y_bounce_stiffness: 24.0,
+                y_bounce_damping: 5.8 * damp,
                 bending_compliance: comp,
                 rest_angles: Vec::new(),
                 collision_mask: 0,
                 anchor_canvas: [rr.cx(), rr.y0 + 10.0],
                 inputs: vec![
-                    pin(PARAM_BODY_ANGLE_X, 1.10, PhysicsInputType::X, false),
-                    pin(PARAM_BODY_POS_X, 1.20, PhysicsInputType::X, false),
-                    pin(PARAM_BODY_POS_Y, 0.90, PhysicsInputType::Y, false),
-                    pin(PARAM_BODY_ANGLE_Z, 0.85, PhysicsInputType::Angle, false),
+                    pin(PARAM_BODY_ANGLE_X, 1.00, PhysicsInputType::X, false),
+                    pin(PARAM_BODY_POS_X, 1.05, PhysicsInputType::X, false),
+                    pin(PARAM_BODY_POS_Y, 0.75, PhysicsInputType::Y, false),
+                    pin(PARAM_BODY_ANGLE_Z, 0.75, PhysicsInputType::Angle, false),
                 ],
-                outputs: vec![pout(param_id, 2, 2.20 * flex, PhysicsOutputType::Angle)],
+                outputs: vec![pout(param_id, 2, 1.55 * flex, PhysicsOutputType::Angle)],
                 particles: vec![
                     PhysicsParticle { mobility: 0.0, delay: 1.0, acceleration: 1.0, radius: 0.0 },
-                    PhysicsParticle { mobility: 0.95 * flex, delay: 0.82 + delay_off, acceleration: 1.30, radius: 20.0 },
-                    PhysicsParticle { mobility: 1.15 * flex, delay: 0.98 + delay_off, acceleration: 1.45, radius: 24.0 },
+                    PhysicsParticle { mobility: 0.85 * flex, delay: 0.86 + delay_off, acceleration: 1.22, radius: 20.0 },
+                    PhysicsParticle { mobility: 0.98 * flex, delay: 0.98 + delay_off, acceleration: 1.32, radius: 24.0 },
                 ],
             });
         }
     }
 
     groups
+}
+
+// ============================================================================
+// SoulRig v6：自动跨网格接缝焊接生成 (`build_auto_glue_bindings`)
+// ============================================================================
+
+/// 提取三角网格轮廓边界顶点索引集合（仅归属 1 个三角形的边端点 = 真实外/内轮廓顶点）。
+fn extract_mesh_boundary_vertices(mesh: &ArtMesh) -> Vec<u32> {
+    let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.indices.len());
+    for tri in mesh.indices.chunks_exact(3) {
+        let edges = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+        for (a, b) in edges {
+            let key = if a < b { (a, b) } else { (b, a) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut is_boundary = vec![false; mesh.positions.len()];
+    for ((a, b), cnt) in edge_counts {
+        if cnt == 1 {
+            if (a as usize) < is_boundary.len() {
+                is_boundary[a as usize] = true;
+            }
+            if (b as usize) < is_boundary.len() {
+                is_boundary[b as usize] = true;
+            }
+        }
+    }
+    let mut out: Vec<u32> = is_boundary
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| if b { Some(i as u32) } else { None })
+        .collect();
+    // 兜底：若网格极简或无单边（如全闭合退化），退回全部顶点
+    if out.is_empty() {
+        out = (0..mesh.positions.len() as u32).collect();
+    }
+    out
+}
+
+fn mesh_aabb(mesh: &ArtMesh) -> Option<RectF> {
+    if mesh.positions.is_empty() {
+        return None;
+    }
+    let mut x0 = f32::INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for p in &mesh.positions {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    Some(RectF::new(x0, y0, x1, y1))
+}
+
+/// 判定一对语义是否构成需要 Cubism-5 级 `GlueBinding` 焊接的相邻关键接缝。
+/// 返回 `Some((seam_threshold_px, intensity, weight_a))`。
+fn glue_seam_rule(a: SemanticPart, b: SemanticPart) -> Option<(f32, f32, f32)> {
+    use SemanticPart::*;
+    match (a, b) {
+        // 脸 ↔ 颈：脸部下颌占主导（0.75），把颈顶牢牢贴死在下巴后缘
+        (Face, Neck) => Some((16.0, 0.92, 0.75)),
+        // 颈 ↔ 躯干：躯干锁骨占主导（0.25 给 Neck），颈底焊紧躯干
+        (Neck, Body) => Some((16.0, 0.92, 0.25)),
+        // 躯干 ↔ 裙摆：腰线焊紧躯干（0.76）
+        (Body, Skirt | SkirtRuffleOuter) => Some((16.0, 0.88, 0.76)),
+        // 躯干 ↔ 上臂 / 肩帽：肩窝柔和焊接，防抬臂漏黑缝
+        (Body, ArmUpperLeft | ArmUpperRight | ShoulderCapLeft | ShoulderCapRight) => {
+            Some((14.0, 0.76, 0.74))
+        }
+        // 脸 / 前发 ↔ 猫耳：耳根紧贴头顶曲面
+        (Face | HairFront | HairFrontLeft | HairFrontRight | HairFrontCenter, CatEarLeft | CatEarRight) => {
+            Some((18.0, 0.86, 0.74))
+        }
+        // 前发 ↔ 侧发 / 前发分区衔接：防转头和刘海摆动裂开黑缝
+        (HairFrontCenter, HairFrontLeft | HairFrontRight) => Some((14.0, 0.82, 0.50)),
+        (HairFrontLeft, HairSideLeft | HairSideInnerLeft)
+        | (HairFrontRight, HairSideRight | HairSideInnerRight)
+        | (HairFront, HairSide | HairSideLeft | HairSideRight | HairSideInnerLeft | HairSideInnerRight) => {
+            Some((14.0, 0.80, 0.52))
+        }
+        _ => None,
+    }
+}
+
+/// 自动为整份模型生成关键相邻接缝的 Cubism-5 `GlueBinding` 列表。
+fn build_auto_glue_bindings(meshes: &[ArtMesh]) -> Vec<GlueBinding> {
+    if meshes.len() < 2 {
+        return Vec::new();
+    }
+    let boundaries: Vec<Vec<u32>> = meshes.iter().map(extract_mesh_boundary_vertices).collect();
+    let aabbs: Vec<Option<RectF>> = meshes.iter().map(mesh_aabb).collect();
+
+    let mut bindings = Vec::new();
+
+    for i in 0..meshes.len() {
+        let Some(ba) = aabbs[i] else { continue };
+        for j in (i + 1)..meshes.len() {
+            let Some(bb) = aabbs[j] else { continue };
+
+            // 检查 (i, j) 或反向 (j, i) 是否命中接缝规则
+            let (idx_a, idx_b, thresh, intensity, weight_a) =
+                if let Some((t, inten, wa)) = glue_seam_rule(meshes[i].semantic, meshes[j].semantic) {
+                    (i, j, t, inten, wa)
+                } else if let Some((t, inten, wa)) = glue_seam_rule(meshes[j].semantic, meshes[i].semantic) {
+                    (j, i, t, inten, wa)
+                } else {
+                    continue;
+                };
+
+            let (ra, rb) = (if idx_a == i { ba } else { bb }, if idx_b == j { bb } else { ba });
+            if ra.x1 + thresh < rb.x0
+                || rb.x1 + thresh < ra.x0
+                || ra.y1 + thresh < rb.y0
+                || rb.y1 + thresh < ra.y0
+            {
+                continue;
+            }
+
+            let ma = &meshes[idx_a];
+            let mb = &meshes[idx_b];
+            // 分段刚体手臂（无 DCS 蒙皮）抬臂时需严格保持刚体长度：令 Body 肩窝边缘单向贴合手臂肩根 (weight_a = 0.0)，
+            // 既无缝消除肩窝撕裂，又严格保持刚体上臂零拉伸；DCS 蒙皮整臂则使用双向柔顺焊合。
+            let eff_weight_a = if ma.semantic == SemanticPart::Body
+                && matches!(
+                    mb.semantic,
+                    SemanticPart::ArmUpperLeft
+                        | SemanticPart::ArmUpperRight
+                        | SemanticPart::ShoulderCapLeft
+                        | SemanticPart::ShoulderCapRight
+                )
+                && mb.skin_binding.is_none()
+            {
+                0.0
+            } else {
+                weight_a
+            };
+            let bverts_a = &boundaries[idx_a];
+            let bverts_b = &boundaries[idx_b];
+            let thresh_sq = thresh * thresh;
+
+            // 寻找距离 <= thresh 的候选边对，按距离升序做 1-to-1 去重避免多点塌缩
+            let mut candidates: Vec<(f32, u32, u32)> = Vec::new();
+            for &va in bverts_a {
+                let pa = ma.positions[va as usize];
+                let mut best_d2 = thresh_sq;
+                let mut best_vb: Option<u32> = None;
+                for &vb in bverts_b {
+                    let pb = mb.positions[vb as usize];
+                    let dx = pa[0] - pb[0];
+                    let dy = pa[1] - pb[1];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= best_d2 {
+                        best_d2 = d2;
+                        best_vb = Some(vb);
+                    }
+                }
+                if let Some(vb) = best_vb {
+                    candidates.push((best_d2, va, vb));
+                }
+            }
+
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_by(|x, y| x.0.total_cmp(&y.0));
+
+            let mut used_a: HashMap<u32, bool> = HashMap::new();
+            let mut used_b: HashMap<u32, bool> = HashMap::new();
+            let mut pairs: Vec<GlueVertexPair> = Vec::new();
+            for (_d2, va, vb) in candidates {
+                if used_a.contains_key(&va) || used_b.contains_key(&vb) {
+                    continue;
+                }
+                used_a.insert(va, true);
+                used_b.insert(vb, true);
+                pairs.push(GlueVertexPair {
+                    vertex_a: va,
+                    vertex_b: vb,
+                    weight_a: eff_weight_a,
+                });
+                if pairs.len() >= 64 {
+                    break;
+                }
+            }
+
+            if !pairs.is_empty() {
+                bindings.push(GlueBinding {
+                    id: format!("glue_{}_{}", ma.id, mb.id),
+                    mesh_a: ma.id.clone(),
+                    mesh_b: mb.id.clone(),
+                    intensity,
+                    pairs,
+                });
+            }
+        }
+    }
+
+    bindings
 }
 
 #[cfg(test)]

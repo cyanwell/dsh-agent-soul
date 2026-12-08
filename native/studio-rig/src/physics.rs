@@ -750,6 +750,7 @@ mod nan_guard_tests {
             ik_chains: Vec::new(),
             proxy_head_shell: None,
             colliders: Vec::new(),
+            glue_bindings: Vec::new(),
             expressions: Vec::new(),
             behavior: Default::default(),
             layers: Vec::new(),

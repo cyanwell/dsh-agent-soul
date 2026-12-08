@@ -7,9 +7,10 @@
 //!   `multiply_color` / `screen_color` 调色、`AmbientLightConfig` 环境光与 `Cpu25DPreviewConfig` 2.5D 法线/边缘光预览；
 //! - 导出透明 PNG 单帧、RGBA 原始帧、以及由物理摆锤驱动的循环演示动画 GIF (`export_preview_gif`)。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::codecs::png::PngEncoder;
@@ -47,37 +48,119 @@ pub enum MotionPreset {
 /// CPU 软光栅 2.5D 法线/Toon 侧光/屏幕空间深度边缘光预览配置（与 OpenGL 管线语义对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Cpu25DPreviewConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_cpu_light_azimuth")]
     pub light_azimuth_deg: f32,
+    #[serde(default = "default_cpu_light_elevation")]
     pub light_elevation_deg: f32,
+    #[serde(default = "default_cpu_toon_strength")]
     pub toon_strength: f32,
+    #[serde(default = "default_cpu_toon_softness")]
     pub toon_softness: f32,
+    #[serde(default = "default_cpu_shadow_tint")]
     pub shadow_tint: [f32; 3],
+    #[serde(default = "default_cpu_rim_strength")]
     pub rim_strength: f32,
+    #[serde(default = "default_cpu_rim_color_rgb")]
     pub rim_color_rgb: [f32; 3],
+    #[serde(default = "default_cpu_rim_radius_px")]
     pub rim_radius_px: f32,
+    #[serde(default = "default_cpu_hair_angel_ring_strength")]
     pub hair_angel_ring_strength: f32,
+    #[serde(default = "default_cpu_iris_cornea_gloss")]
     pub iris_cornea_gloss: f32,
+    #[serde(default = "default_cpu_true")]
     pub isolated_groups_enabled: bool,
+    #[serde(default)]
     pub head_angles_deg: [f32; 3],
+    /// 二次元脸部 SDF 阴影图强度（`0.0..=1.0`，默认 `0.55`）
+    #[serde(default = "default_cpu_face_sdf_strength")]
+    pub face_sdf_strength: f32,
+    /// 二次元脸部 SDF 阴影交界柔和度（默认 `0.08`）
+    #[serde(default = "default_cpu_face_sdf_softness")]
+    pub face_sdf_softness: f32,
+    /// 动态发丝投脸与下巴投脖阴影强度（`0.0..=1.0`，默认 `0.42`）
+    #[serde(default = "default_cpu_cast_shadow_strength")]
+    pub cast_shadow_strength: f32,
+    /// 发丝投影画布像素基准偏移 `[dx, dy]`（默认 `[5.0, 9.0]`）
+    #[serde(default = "default_cpu_cast_shadow_offset_px")]
+    pub cast_shadow_offset_px: [f32; 2],
+    /// 刘海覆眼区 Stencil 柔和透眼透明度（`0.15..=1.0`，默认 `0.78`）
+    #[serde(default = "default_cpu_hair_eye_stencil_alpha")]
+    pub hair_eye_stencil_alpha: f32,
+}
+
+fn default_cpu_true() -> bool {
+    true
+}
+fn default_cpu_light_azimuth() -> f32 {
+    -32.0
+}
+fn default_cpu_light_elevation() -> f32 {
+    34.0
+}
+fn default_cpu_toon_strength() -> f32 {
+    0.38
+}
+fn default_cpu_toon_softness() -> f32 {
+    0.18
+}
+fn default_cpu_shadow_tint() -> [f32; 3] {
+    [0.83, 0.82, 0.94]
+}
+fn default_cpu_rim_strength() -> f32 {
+    0.52
+}
+fn default_cpu_rim_color_rgb() -> [f32; 3] {
+    [0.95, 0.97, 1.0]
+}
+fn default_cpu_rim_radius_px() -> f32 {
+    2.2
+}
+fn default_cpu_hair_angel_ring_strength() -> f32 {
+    0.45
+}
+fn default_cpu_iris_cornea_gloss() -> f32 {
+    0.48
+}
+fn default_cpu_face_sdf_strength() -> f32 {
+    0.55
+}
+fn default_cpu_face_sdf_softness() -> f32 {
+    0.08
+}
+fn default_cpu_cast_shadow_strength() -> f32 {
+    0.42
+}
+fn default_cpu_cast_shadow_offset_px() -> [f32; 2] {
+    [5.0, 9.0]
+}
+fn default_cpu_hair_eye_stencil_alpha() -> f32 {
+    0.78
 }
 
 impl Default for Cpu25DPreviewConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            light_azimuth_deg: -32.0,
-            light_elevation_deg: 34.0,
-            toon_strength: 0.38,
-            toon_softness: 0.18,
-            shadow_tint: [0.83, 0.82, 0.94],
-            rim_strength: 0.52,
-            rim_color_rgb: [0.95, 0.97, 1.0],
-            rim_radius_px: 2.2,
-            hair_angel_ring_strength: 0.45,
-            iris_cornea_gloss: 0.48,
+            light_azimuth_deg: default_cpu_light_azimuth(),
+            light_elevation_deg: default_cpu_light_elevation(),
+            toon_strength: default_cpu_toon_strength(),
+            toon_softness: default_cpu_toon_softness(),
+            shadow_tint: default_cpu_shadow_tint(),
+            rim_strength: default_cpu_rim_strength(),
+            rim_color_rgb: default_cpu_rim_color_rgb(),
+            rim_radius_px: default_cpu_rim_radius_px(),
+            hair_angel_ring_strength: default_cpu_hair_angel_ring_strength(),
+            iris_cornea_gloss: default_cpu_iris_cornea_gloss(),
             isolated_groups_enabled: true,
             head_angles_deg: [0.0; 3],
+            face_sdf_strength: default_cpu_face_sdf_strength(),
+            face_sdf_softness: default_cpu_face_sdf_softness(),
+            cast_shadow_strength: default_cpu_cast_shadow_strength(),
+            cast_shadow_offset_px: default_cpu_cast_shadow_offset_px(),
+            hair_eye_stencil_alpha: default_cpu_hair_eye_stencil_alpha(),
         }
     }
 }
@@ -92,7 +175,9 @@ impl Cpu25DPreviewConfig {
             && (self.toon_strength > 1e-4
                 || self.rim_strength > 1e-4
                 || self.hair_angel_ring_strength > 1e-4
-                || self.iris_cornea_gloss > 1e-4)
+                || self.iris_cornea_gloss > 1e-4
+                || self.face_sdf_strength > 1e-4
+                || self.cast_shadow_strength > 1e-4)
     }
 
     pub fn light_dir(&self) -> [f32; 3] {
@@ -123,7 +208,407 @@ impl From<&crate::gl_renderer::Render25DState> for Cpu25DPreviewConfig {
             iris_cornea_gloss: c.iris_cornea_gloss,
             isolated_groups_enabled: c.isolated_groups_enabled,
             head_angles_deg: s.head_angles_deg,
+            face_sdf_strength: c.face_sdf_strength,
+            face_sdf_softness: c.face_sdf_softness,
+            cast_shadow_strength: c.cast_shadow_strength,
+            cast_shadow_offset_px: c.cast_shadow_offset_px,
+            hair_eye_stencil_alpha: c.hair_eye_stencil_alpha,
         }
+    }
+}
+
+// ============================================================================
+// 纹理预处理公共工具（4px Color Alpha-Bleed、Normal/Aux 非预乘扩张与程序化 Face SDF）
+// ============================================================================
+
+/// 程序化二次元脸部 SDF 阴影图边长（256×256 单通道 R8）
+pub const FACE_SDF_SIZE: usize = 256;
+
+/// 收集文档中所有被网格引用为法线贴图或辅助贴图的纹理 ID 集合 `(normal_ids, aux_ids)`。
+/// 这些线性数据纹理必须跳过 Alpha 预乘，防止透明边界法线被乘零弯向 `(-1, -1, -1)` 黑色伪影。
+pub fn collect_linear_data_texture_ids(
+    doc: &SoulRigDocument,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut normal_ids = HashSet::new();
+    let mut aux_ids = HashSet::new();
+    for m in &doc.meshes {
+        if let Some(id) = m.normal_texture_id.as_deref() {
+            if !id.is_empty() {
+                normal_ids.insert(id.to_owned());
+            }
+        }
+        if let Some(id) = m.aux_texture_id.as_deref() {
+            if !id.is_empty() {
+                aux_ids.insert(id.to_owned());
+            }
+        }
+    }
+    (normal_ids, aux_ids)
+}
+
+/// 快速 4px（或 `radius_px`）彩色纹理 Alpha Bleed（Color Dilation）：
+/// 向 `alpha == 0` 的透明边缘像素拷贝最近有效邻域的 RGB 颜色，**严格保持原始 Alpha 通道不变**，
+/// 从源头消除双线性过滤与 Mipmap 产生的黑边/白边接缝。
+pub fn dilate_color_rgba8(raw: &mut [u8], width: usize, height: usize, radius_px: usize) {
+    let pixel_count = width.saturating_mul(height);
+    if pixel_count == 0 || radius_px == 0 || raw.len() < pixel_count * 4 {
+        return;
+    }
+
+    let mut valid = vec![false; pixel_count];
+    let mut any_valid = false;
+    let mut any_empty = false;
+    for i in 0..pixel_count {
+        if raw[i * 4 + 3] > 0 {
+            valid[i] = true;
+            any_valid = true;
+        } else {
+            any_empty = true;
+        }
+    }
+    if !any_valid || !any_empty {
+        return;
+    }
+
+    let mut next_valid = valid.clone();
+    let mut scratch = raw[..pixel_count * 4].to_vec();
+
+    const OFFSETS: [(isize, isize); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ];
+
+    let w_i = width as isize;
+    let h_i = height as isize;
+
+    for _ in 0..radius_px {
+        let mut changed = false;
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let idx = row + x;
+                if valid[idx] {
+                    continue;
+                }
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let mut count = 0u32;
+
+                // 优先 4-邻域，若无再检查 4 个对角邻域
+                for (oi, &(dx, dy)) in OFFSETS.iter().enumerate() {
+                    if oi == 4 && count > 0 {
+                        break;
+                    }
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= w_i || ny >= h_i {
+                        continue;
+                    }
+                    let nidx = (ny as usize) * width + (nx as usize);
+                    if valid[nidx] {
+                        sum_r += raw[nidx * 4] as u32;
+                        sum_g += raw[nidx * 4 + 1] as u32;
+                        sum_b += raw[nidx * 4 + 2] as u32;
+                        count += 1;
+                    }
+                }
+
+                if count > 0 {
+                    let half = count / 2;
+                    scratch[idx * 4] = ((sum_r + half) / count) as u8;
+                    scratch[idx * 4 + 1] = ((sum_g + half) / count) as u8;
+                    scratch[idx * 4 + 2] = ((sum_b + half) / count) as u8;
+                    // 严格保持原始 alpha == 0 不变
+                    next_valid[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        raw[..pixel_count * 4].copy_from_slice(&scratch);
+        valid.copy_from_slice(&next_valid);
+    }
+}
+
+/// 快速 4px（或 `radius_px`）法线/辅助贴图边缘扩张（**严禁 Premultiply Alpha**）：
+/// 1. 对 `alpha == 0` 透明边框沿 8-邻域传播最近有效法线/深度 RGB 值；
+/// 2. 扩张半径之外的远端空白背景填充中性默认值（法线 `[128, 128, 255, 255]` / 辅助 `[0, 255, 128, 255]`）；
+/// 3. 全图 Alpha 统一置为 `255`，保证 GPU 双线性过滤与 Mipmap 永不把法线拉向黑边 `(-1, -1, -1)`。
+pub fn dilate_normal_or_aux_rgba8(
+    raw: &mut [u8],
+    width: usize,
+    height: usize,
+    radius_px: usize,
+    default_rgba: [u8; 4],
+) {
+    let pixel_count = width.saturating_mul(height);
+    if pixel_count == 0 || raw.len() < pixel_count * 4 {
+        return;
+    }
+
+    let mut valid = vec![false; pixel_count];
+    let mut any_empty = false;
+    for i in 0..pixel_count {
+        if raw[i * 4 + 3] > 0 {
+            valid[i] = true;
+        } else {
+            any_empty = true;
+        }
+    }
+
+    if any_empty && radius_px > 0 {
+        let mut next_valid = valid.clone();
+        let mut scratch = raw[..pixel_count * 4].to_vec();
+        const OFFSETS: [(isize, isize); 8] = [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ];
+        let w_i = width as isize;
+        let h_i = height as isize;
+
+        for _ in 0..radius_px {
+            let mut changed = false;
+            for y in 0..height {
+                let row = y * width;
+                for x in 0..width {
+                    let idx = row + x;
+                    if valid[idx] {
+                        continue;
+                    }
+                    let mut sum_r = 0u32;
+                    let mut sum_g = 0u32;
+                    let mut sum_b = 0u32;
+                    let mut count = 0u32;
+                    for (oi, &(dx, dy)) in OFFSETS.iter().enumerate() {
+                        if oi == 4 && count > 0 {
+                            break;
+                        }
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx < 0 || ny < 0 || nx >= w_i || ny >= h_i {
+                            continue;
+                        }
+                        let nidx = (ny as usize) * width + (nx as usize);
+                        if valid[nidx] {
+                            sum_r += raw[nidx * 4] as u32;
+                            sum_g += raw[nidx * 4 + 1] as u32;
+                            sum_b += raw[nidx * 4 + 2] as u32;
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        let half = count / 2;
+                        scratch[idx * 4] = ((sum_r + half) / count) as u8;
+                        scratch[idx * 4 + 1] = ((sum_g + half) / count) as u8;
+                        scratch[idx * 4 + 2] = ((sum_b + half) / count) as u8;
+                        scratch[idx * 4 + 3] = 255;
+                        next_valid[idx] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+            raw[..pixel_count * 4].copy_from_slice(&scratch);
+            valid.copy_from_slice(&next_valid);
+        }
+    }
+
+    // 远端空像素填入中性默认值，并确保全图 alpha = 255
+    for i in 0..pixel_count {
+        if !valid[i] {
+            raw[i * 4] = default_rgba[0];
+            raw[i * 4 + 1] = default_rgba[1];
+            raw[i * 4 + 2] = default_rgba[2];
+        }
+        raw[i * 4 + 3] = 255;
+    }
+}
+
+/// 原地将 Straight RGBA8 像素转换为 Premultiplied Alpha RGBA8。
+#[inline]
+pub fn premultiply_rgba8_in_place(raw: &mut [u8]) {
+    for chunk in raw.chunks_exact_mut(4) {
+        let a = chunk[3] as u32;
+        chunk[0] = ((chunk[0] as u32 * a + 127) / 255) as u8;
+        chunk[1] = ((chunk[1] as u32 * a + 127) / 255) as u8;
+        chunk[2] = ((chunk[2] as u32 * a + 127) / 255) as u8;
+    }
+}
+
+/// 程序化生成 256×256 原神/终末地级对称二次元脸部 SDF 阴影阈值图（单通道 `R8`）。
+///
+/// 约定：
+/// - 基准方向为“主光来自左侧（`u=0` 侧最先受光，`u=1` 侧最后受光）”，值域 `[0, 255]`；
+/// - 满足精确镜像互补对称：`sdf(x, y) + sdf(255 - x, y) == 255`，因此光从右侧打来时直接水平翻转 `u -> 1 - u`
+///   即可获得 100% 左右完全对称的动漫二分脸影；
+/// - 额头与下颌自带柔和蛋形弧线收拢，鼻梁中段微凸形成清爽二次元鼻影，眼窝平缓过渡杜绝发脏。
+pub fn generate_anime_face_sdf_map() -> Vec<u8> {
+    let mut map = vec![0u8; FACE_SDF_SIZE * FACE_SDF_SIZE];
+    let inv_size = 1.0 / FACE_SDF_SIZE as f32;
+
+    for py in 0..FACE_SDF_SIZE {
+        let v = (py as f32 + 0.5) * inv_size;
+        let y = (v - 0.5) * 2.0; // -1 (额头顶) .. +1 (下巴底)
+
+        // 蛋形脸轮廓调制（关于 x 偶对称）：额头与下颌柔和收弧，颧骨饱满圆润
+        let forehead_taper = (-y - 0.28).max(0.0).powi(2) * 0.42;
+        let chin_taper = (y - 0.18).max(0.0).powi(2) * 0.72;
+        let cheek_fullness = (-((y - 0.06) / 0.34).powi(2)).exp() * 0.10;
+        let width_scale = (1.0 + forehead_taper + chin_taper - cheek_fullness).clamp(0.82, 1.85);
+
+        // 鼻梁中段微折线（集中在脸中偏下 y ≈ 0.12），眼窝区域 (y ≈ -0.16) 轻度平滑
+        let nose_y = (-((y - 0.12) / 0.22).powi(2)).exp();
+        let eye_socket_soft = 1.0 - 0.08 * (-((y + 0.16) / 0.18).powi(2)).exp();
+
+        let row = py * FACE_SDF_SIZE;
+        for px in 0..FACE_SDF_SIZE {
+            let u = (px as f32 + 0.5) * inv_size;
+            let x = (u - 0.5) * 2.0; // -1 (左脸颊) .. +1 (右脸颊)
+
+            let x_shaped = x * width_scale * eye_socket_soft;
+            let nose_ridge = nose_y
+                * 0.14
+                * (x_shaped * 3.8).tanh()
+                * (-(x_shaped / 0.36).powi(2)).exp();
+
+            let signed_field = (x_shaped * 0.88 + nose_ridge).clamp(-1.0, 1.0);
+            let shaped =
+                signed_field * 0.78 + 0.22 * (signed_field * std::f32::consts::FRAC_PI_2).sin();
+            // 左受光侧趋近 1.0 (255)，中心鼻梁为 0.5 (128)，右背光侧趋近 0.0 (0)
+            let sdf_01 = (0.5 - 0.5 * shaped).clamp(0.0, 1.0);
+            map[row + px] = (sdf_01 * 255.0).round() as u8;
+        }
+    }
+    map
+}
+
+/// 获取全局共享缓存的 256×256 二次元脸部 SDF 阴影图（零重复计算）。
+pub fn cached_anime_face_sdf_map() -> &'static [u8] {
+    static FACE_SDF: OnceLock<Vec<u8>> = OnceLock::new();
+    FACE_SDF.get_or_init(generate_anime_face_sdf_map).as_slice()
+}
+
+/// 根据主光源方向计算画布空间内的动态发丝投影偏移 `[dx, dy]`（Y 向下）。
+#[inline]
+pub fn compute_cast_shadow_offset_canvas(
+    light_dir: [f32; 3],
+    base_offset_px: [f32; 2],
+) -> [f32; 2] {
+    let bx = base_offset_px[0].abs().clamp(0.0, 48.0);
+    let by = base_offset_px[1].abs().clamp(0.0, 64.0);
+    // 光从左侧来 (light_dir[0] < 0) 时阴影自然落向右方 (+X)；光从上方来 (light_dir[1] > 0) 时阴影落向下方 (+Y)
+    let dx = (-light_dir[0]).clamp(-1.0, 1.0) * bx * 1.45;
+    let dy = (0.35 + light_dir[1].clamp(-0.25, 1.0) * 0.95) * by;
+    [dx, dy]
+}
+
+#[inline]
+fn sample_face_sdf_bilinear(sdf: &[u8], u: f32, v: f32) -> f32 {
+    if sdf.len() < FACE_SDF_SIZE * FACE_SDF_SIZE {
+        return 0.5;
+    }
+    let size = FACE_SDF_SIZE;
+    let fx = (u.clamp(0.0, 1.0) * size as f32 - 0.5).clamp(0.0, (size - 1) as f32);
+    let fy = (v.clamp(0.0, 1.0) * size as f32 - 0.5).clamp(0.0, (size - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(size - 1);
+    let y1 = (y0 + 1).min(size - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let s00 = sdf[y0 * size + x0] as f32;
+    let s10 = sdf[y0 * size + x1] as f32;
+    let s01 = sdf[y1 * size + x0] as f32;
+    let s11 = sdf[y1 * size + x1] as f32;
+
+    let top = s00 + (s10 - s00) * tx;
+    let bot = s01 + (s11 - s01) * tx;
+    ((top + (bot - top) * ty) / 255.0).clamp(0.0, 1.0)
+}
+
+/// 解码并预扩张的非预乘线性数据纹理（专供切线空间法线与深度/AO 辅助贴图双线性采样）。
+#[derive(Debug, Clone)]
+pub struct LinearTexture {
+    pub width: usize,
+    pub height: usize,
+    /// Straight Non-Premultiplied RGBA f32 (`width * height`)
+    pub pixels: Vec<[f32; 4]>,
+}
+
+impl LinearTexture {
+    pub fn from_png_bytes(bytes: &[u8], default_rgba: [u8; 4]) -> Result<Self> {
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| RigError::Image(format!("decode linear map PNG failed: {e}")))?
+            .to_rgba8();
+        let w = img.width() as usize;
+        let h = img.height() as usize;
+        let mut raw = img.into_raw();
+        dilate_normal_or_aux_rgba8(&mut raw, w, h, 4, default_rgba);
+        let mut pixels = Vec::with_capacity(w * h);
+        for chunk in raw.chunks_exact(4) {
+            pixels.push([
+                chunk[0] as f32 / 255.0,
+                chunk[1] as f32 / 255.0,
+                chunk[2] as f32 / 255.0,
+                chunk[3] as f32 / 255.0,
+            ]);
+        }
+        Ok(Self {
+            width: w,
+            height: h,
+            pixels,
+        })
+    }
+
+    #[inline]
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [0.5, 0.5, 1.0, 1.0];
+        }
+        let fx = (u.clamp(0.0, 1.0) * (self.width as f32) - 0.5)
+            .clamp(0.0, (self.width - 1) as f32);
+        let fy = (v.clamp(0.0, 1.0) * (self.height as f32) - 0.5)
+            .clamp(0.0, (self.height - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let p00 = self.pixels[y0 * self.width + x0];
+        let p10 = self.pixels[y0 * self.width + x1];
+        let p01 = self.pixels[y1 * self.width + x0];
+        let p11 = self.pixels[y1 * self.width + x1];
+
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        [
+            p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11,
+            p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11,
+            p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11,
+            p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11,
+        ]
     }
 }
 
@@ -143,7 +628,9 @@ impl PremulTexture {
             .to_rgba8();
         let w = img.width() as usize;
         let h = img.height() as usize;
-        let raw = img.as_raw();
+        let mut raw = img.into_raw();
+        // 4px Color Dilation (Alpha Bleed) before premultiplying to eliminate dark/white seam fringes
+        dilate_color_rgba8(&mut raw, w, h, 4);
         let mut pixels = Vec::with_capacity(w * h);
         for i in 0..(w * h) {
             let a = raw[i * 4 + 3] as f32 / 255.0;
@@ -192,22 +679,58 @@ impl PremulTexture {
     }
 }
 
-/// CPU 软光栅上下文（跨多帧复用已解码 Premultiplied 纹理与遮罩缓冲）。
+/// CPU 软光栅上下文（跨多帧复用已解码 Premultiplied 色彩纹理与非预乘 Normal/Aux 线性纹理）。
 #[derive(Debug, Default)]
 pub struct CpuRasterizer {
     textures: HashMap<String, PremulTexture>,
+    linear_textures: HashMap<String, LinearTexture>,
 }
 
 impl CpuRasterizer {
     pub fn from_document(doc: &SoulRigDocument) -> Result<Self> {
+        let (normal_ids, aux_ids) = collect_linear_data_texture_ids(doc);
+        let color_ids: HashSet<&str> = doc
+            .meshes
+            .iter()
+            .map(|m| m.texture_id.as_str())
+            .collect();
+
         let mut textures = HashMap::with_capacity(doc.textures.len());
+        let mut linear_textures = HashMap::new();
+
         for t in &doc.textures {
-            if !t.png_bytes.is_empty() {
+            if t.png_bytes.is_empty() {
+                continue;
+            }
+            let is_normal = normal_ids.contains(&t.id);
+            let is_aux = aux_ids.contains(&t.id);
+            if is_normal || is_aux {
+                let default_rgba = if is_normal {
+                    [128, 128, 255, 255]
+                } else {
+                    [0, 255, 128, 255]
+                };
+                let lin = LinearTexture::from_png_bytes(&t.png_bytes, default_rgba)?;
+                linear_textures.insert(t.id.clone(), lin);
+                // 仅在某纹理同时作为 Color 被引用时才额外保留 Premul 版本
+                if color_ids.contains(t.id.as_str()) {
+                    let pm = PremulTexture::from_png_bytes(&t.png_bytes)?;
+                    textures.insert(t.id.clone(), pm);
+                }
+            } else {
                 let pm = PremulTexture::from_png_bytes(&t.png_bytes)?;
                 textures.insert(t.id.clone(), pm);
             }
         }
-        Ok(Self { textures })
+        Ok(Self {
+            textures,
+            linear_textures,
+        })
+    }
+
+    /// 读取已解码的非预乘线性纹理（Normal / Aux），供测试与外部检验使用。
+    pub fn linear_texture(&self, id: &str) -> Option<&LinearTexture> {
+        self.linear_textures.get(id)
     }
 
     /// 渲染一帧到 Straight RGBA8 缓冲区（`background = None` 输出透明底）。
@@ -334,6 +857,71 @@ impl CpuRasterizer {
             preview_25d.head_angles_deg[2].clamp(-45.0, 45.0).to_radians(),
         ];
 
+        // 2.5D 脸部 SDF 阴影图（全局共享缓存）+ 动态发丝投脸/下巴投脖投影缓冲 + 眼部 Stencil 透眼保护
+        let face_sdf = if use_25d && preview_25d.face_sdf_strength > 1e-4 {
+            Some(cached_anime_face_sdf_map())
+        } else {
+            None
+        };
+        let need_cast_shadow = use_25d && preview_25d.cast_shadow_strength > 1e-4;
+        let mut hair_cast_buf: Vec<f32> = Vec::new();
+        let mut chin_cast_buf: Vec<f32> = Vec::new();
+        if need_cast_shadow {
+            let [cs_dx, cs_dy] =
+                compute_cast_shadow_offset_canvas(light_dir, preview_25d.cast_shadow_offset_px);
+            let hair_off_x = off_x + cs_dx * scale;
+            let hair_off_y = off_y + cs_dy * scale;
+            let chin_off_x = off_x + cs_dx * 0.35 * scale;
+            let chin_off_y = off_y + (cs_dy.abs() * 0.85 + 6.0) * scale;
+
+            for mesh in &evaluated.meshes {
+                if !mesh.visible || mesh.opacity <= 1e-4 || mesh.indices.len() < 3 {
+                    continue;
+                }
+                let semantic = art_by_id
+                    .get(mesh.mesh_id.as_str())
+                    .map(|a| a.semantic)
+                    .unwrap_or(SemanticPart::Unknown);
+                let Some(mtex) = self.textures.get(&mesh.texture_id) else {
+                    continue;
+                };
+                if semantic.is_hair_front() {
+                    if hair_cast_buf.is_empty() {
+                        hair_cast_buf.resize(pixel_count, 0.0);
+                    }
+                    rasterize_mesh_mask(
+                        mesh,
+                        mtex,
+                        scale,
+                        hair_off_x,
+                        hair_off_y,
+                        w,
+                        h,
+                        &mut hair_cast_buf,
+                    );
+                } else if semantic == SemanticPart::Face {
+                    if chin_cast_buf.is_empty() {
+                        chin_cast_buf.resize(pixel_count, 0.0);
+                    }
+                    rasterize_mesh_mask(
+                        mesh,
+                        mtex,
+                        scale,
+                        chin_off_x,
+                        chin_off_y,
+                        w,
+                        h,
+                        &mut chin_cast_buf,
+                    );
+                }
+            }
+        }
+        let mut eye_stencil_buf = if use_25d && preview_25d.hair_eye_stencil_alpha < 0.999 {
+            vec![false; pixel_count]
+        } else {
+            Vec::new()
+        };
+
         let mut cursor = 0usize;
         while cursor < evaluated.meshes.len() {
             let first = &evaluated.meshes[cursor];
@@ -397,9 +985,19 @@ impl CpuRasterizer {
                     }
                     let semantic = art.map(|a| a.semantic).unwrap_or(SemanticPart::Unknown);
                     let depth_base = 0.12 + 0.80 * (idx as f32 / total_meshes as f32);
+                    let normal_tex = mesh
+                        .normal_texture_id
+                        .as_deref()
+                        .and_then(|id| self.linear_textures.get(id));
+                    let aux_tex = mesh
+                        .aux_texture_id
+                        .as_deref()
+                        .and_then(|id| self.linear_textures.get(id));
                     rasterize_mesh_color_ext(
                         mesh,
                         tex,
+                        normal_tex,
+                        aux_tex,
                         scale,
                         off_x,
                         off_y,
@@ -416,6 +1014,22 @@ impl CpuRasterizer {
                         light_dir,
                         head_rot,
                         depth_base,
+                        face_sdf,
+                        if hair_cast_buf.is_empty() {
+                            None
+                        } else {
+                            Some(&hair_cast_buf)
+                        },
+                        if chin_cast_buf.is_empty() {
+                            None
+                        } else {
+                            Some(&chin_cast_buf)
+                        },
+                        if eye_stencil_buf.is_empty() {
+                            None
+                        } else {
+                            Some(&mut eye_stencil_buf)
+                        },
                         if depth_buf.is_empty() {
                             None
                         } else {
@@ -477,9 +1091,19 @@ impl CpuRasterizer {
                     .map(|a| a.semantic)
                     .unwrap_or(SemanticPart::Unknown);
                 let depth_base = 0.12 + 0.80 * (idx as f32 / total_meshes as f32);
+                let normal_tex = mesh
+                    .normal_texture_id
+                    .as_deref()
+                    .and_then(|id| self.linear_textures.get(id));
+                let aux_tex = mesh
+                    .aux_texture_id
+                    .as_deref()
+                    .and_then(|id| self.linear_textures.get(id));
                 rasterize_mesh_color_ext(
                     mesh,
                     tex,
+                    normal_tex,
+                    aux_tex,
                     scale,
                     off_x,
                     off_y,
@@ -496,6 +1120,22 @@ impl CpuRasterizer {
                     light_dir,
                     head_rot,
                     depth_base,
+                    face_sdf,
+                    if hair_cast_buf.is_empty() {
+                        None
+                    } else {
+                        Some(&hair_cast_buf)
+                    },
+                    if chin_cast_buf.is_empty() {
+                        None
+                    } else {
+                        Some(&chin_cast_buf)
+                    },
+                    if eye_stencil_buf.is_empty() {
+                        None
+                    } else {
+                        Some(&mut eye_stencil_buf)
+                    },
                     if depth_buf.is_empty() {
                         None
                     } else {
@@ -885,10 +1525,26 @@ fn rasterize_mesh_mask(
     }
 }
 
+#[inline]
+fn sample_cast_shadow_5tap(buf: &[f32], px: usize, py: usize, w: usize, h: usize) -> f32 {
+    let xm = px.saturating_sub(2);
+    let xp = (px + 2).min(w - 1);
+    let ym = py.saturating_sub(2);
+    let yp = (py + 2).min(h - 1);
+    let c0 = buf[py * w + px];
+    let c1 = buf[py * w + xm];
+    let c2 = buf[py * w + xp];
+    let c3 = buf[ym * w + px];
+    let c4 = buf[yp * w + px];
+    (c0 * 0.4 + (c1 + c2 + c3 + c4) * 0.15).clamp(0.0, 1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_mesh_color_ext(
     mesh: &EvaluatedMesh,
     tex: &PremulTexture,
+    normal_tex: Option<&LinearTexture>,
+    aux_tex: Option<&LinearTexture>,
     scale: f32,
     off_x: f32,
     off_y: f32,
@@ -905,6 +1561,10 @@ fn rasterize_mesh_color_ext(
     light_dir: [f32; 3],
     head_rot: [f32; 3],
     depth_base: f32,
+    face_sdf: Option<&[u8]>,
+    hair_cast_buf: Option<&[f32]>,
+    chin_cast_buf: Option<&[f32]>,
+    mut eye_stencil_buf: Option<&mut [bool]>,
     mut depth_buf: Option<&mut [f32]>,
     color_buf: &mut [[f32; 4]],
 ) {
@@ -916,9 +1576,13 @@ fn rasterize_mesh_color_ext(
         || scr[1].abs() > 1e-4
         || scr[2].abs() > 1e-4;
     let mesh_25d = use_25d && !matches!(mesh.blend_mode, BlendMode::Add | BlendMode::Multiply);
+    let is_face = semantic == SemanticPart::Face;
+    let is_neck = semantic == SemanticPart::Neck;
     let is_hair = semantic.is_hair_front() || semantic.is_hair_side() || semantic.is_hair_back();
+    let is_hair_front_bang = semantic.is_hair_front() && semantic != SemanticPart::Ahoge;
     let is_iris = semantic.is_eye_iris() || semantic.is_eye_pupil();
     let is_eye_white = semantic.is_eye_white() || semantic.is_eye_sclera_shadow();
+    let marks_eye_stencil = is_iris || is_eye_white || semantic.is_eye_highlight();
     let is_skin = matches!(
         semantic,
         SemanticPart::Face
@@ -930,6 +1594,24 @@ fn rasterize_mesh_color_ext(
     ) || semantic.is_ear()
         || semantic.is_eyelid_skin()
         || semantic.is_hand();
+    let receives_cast_shadow =
+        matches!(semantic, SemanticPart::Face | SemanticPart::Neck | SemanticPart::Blush | SemanticPart::Nose);
+    let use_face_sdf =
+        mesh_25d && is_face && face_sdf.is_some() && cfg_25d.face_sdf_strength > 1e-4;
+
+    // 预计算头部水平局部空间光照向量（与 GLSL Face SDF 公式严格一致）
+    let (cy_yaw, sy_yaw) = (head_rot[0].cos(), head_rot[0].sin());
+    let lxz_raw = [
+        light_dir[0] * cy_yaw - light_dir[2] * sy_yaw,
+        light_dir[0] * sy_yaw + light_dir[2] * cy_yaw,
+    ];
+    let lxz_len = (lxz_raw[0] * lxz_raw[0] + lxz_raw[1] * lxz_raw[1]).sqrt().max(1e-4);
+    let light_xz = [lxz_raw[0] / lxz_len, lxz_raw[1] / lxz_len];
+    let sdf_threshold = (0.5 - light_xz[1] * 0.54).clamp(-0.06, 0.98);
+    let sdf_soft = cfg_25d.face_sdf_softness.clamp(0.015, 0.35);
+    let face_sdf_str = cfg_25d.face_sdf_strength.clamp(0.0, 1.0);
+    let cast_shadow_str = cfg_25d.cast_shadow_strength.clamp(0.0, 1.0);
+    let hair_eye_alpha = cfg_25d.hair_eye_stencil_alpha.clamp(0.15, 1.0);
 
     let vlen = mesh.positions.len().min(mesh.uvs.len());
     let tri_count = mesh.indices.len() / 3;
@@ -1018,6 +1700,7 @@ fn rasterize_mesh_color_ext(
                     continue;
                 }
 
+                let mut aux_depth_h = None;
                 if has_tint || mesh_25d {
                     let inv_a = 1.0 / src[3];
                     let mut sr = (src[0] * inv_a) * mul[0];
@@ -1033,43 +1716,138 @@ fn rasterize_mesh_color_ext(
                         let ucy = (v - 0.5) * 2.0;
                         let r2 = (ucx * ucx + ucy * ucy).min(1.8);
                         let nz = (1.0 - (r2 * 0.45).min(0.80)).max(0.20).sqrt();
-                        let nlen = ((ucx * 0.62).powi(2) + (-ucy * 0.56).powi(2) + nz * nz).sqrt().max(1e-6);
-                        let n = rotate_normal_head(
-                            [(ucx * 0.62) / nlen, (-ucy * 0.56) / nlen, nz / nlen],
-                            head_rot,
-                        );
+                        let nlen = ((ucx * 0.62).powi(2) + (-ucy * 0.56).powi(2) + nz * nz)
+                            .sqrt()
+                            .max(1e-6);
+                        let mut n_tangent =
+                            [(ucx * 0.62) / nlen, (-ucy * 0.56) / nlen, nz / nlen];
+                        if let Some(ntex) = normal_tex {
+                            let s = ntex.sample_bilinear(u, v);
+                            let mx = s[0] * 2.0 - 1.0;
+                            let my = s[1] * 2.0 - 1.0;
+                            let mz = s[2] * 2.0 - 1.0;
+                            let mlen = (mx * mx + my * my + mz * mz).sqrt();
+                            if mlen > 0.05 {
+                                let nm = [mx / mlen, my / mlen, mz / mlen];
+                                let sm = if is_skin { 0.58 } else { 0.18 };
+                                let bx = nm[0] * (1.0 - sm) + n_tangent[0] * sm;
+                                let by = nm[1] * (1.0 - sm) + n_tangent[1] * sm;
+                                let bz = nm[2] * (1.0 - sm) + n_tangent[2] * sm;
+                                let blen = (bx * bx + by * by + bz * bz).sqrt().max(1e-6);
+                                n_tangent = [bx / blen, by / blen, bz / blen];
+                            }
+                        }
+                        let mut ao = 1.0f32;
+                        let mut spec_w = 1.0f32;
+                        if let Some(atex) = aux_tex {
+                            let s = atex.sample_bilinear(u, v);
+                            aux_depth_h = Some(s[0] * 0.06);
+                            ao = 0.65 + 0.35 * s[1];
+                            spec_w = 0.35 + 0.90 * s[2];
+                        }
+
+                        let n = rotate_normal_head(n_tangent, head_rot);
                         let ndotl = n[0] * light_dir[0] + n[1] * light_dir[1] + n[2] * light_dir[2];
 
-                        let toon_str = cfg_25d.toon_strength.clamp(0.0, 1.0);
-                        if toon_str > 1e-4 {
-                            let soft = cfg_25d.toon_softness.max(0.03);
-                            let mat_scale = if is_eye_white {
-                                0.35
-                            } else if is_skin {
-                                0.78
-                            } else {
-                                1.0
-                            };
-                            let ramp = smoothstep_f32(-soft, soft, ndotl + 0.06);
-                            let st = cfg_25d.shadow_tint;
-                            let lift = 1.0 + 0.14 * ndotl.max(0.0);
-                            let blend = toon_str * mat_scale;
-                            let shade_c = |val: f32, tint: f32| -> f32 {
-                                let sh = val * (1.0 + (tint - 1.0) * 0.85);
-                                let lt = (val * lift).clamp(0.0, 1.0);
-                                let res = sh + (lt - sh) * ramp;
-                                (val + (res - val) * blend).clamp(0.0, 1.0)
-                            };
-                            sr = shade_c(sr, st[0]);
-                            sg = shade_c(sg, st[1]);
-                            sb = shade_c(sb, st[2]);
+                        if use_face_sdf {
+                            if let Some(sdf) = face_sdf {
+                                let sdf_u = if light_xz[0] >= 0.0 { 1.0 - u } else { u };
+                                let sdf_val = sample_face_sdf_bilinear(sdf, sdf_u, v);
+                                let sdf_lit = smoothstep_f32(
+                                    sdf_threshold - sdf_soft,
+                                    sdf_threshold + sdf_soft,
+                                    sdf_val,
+                                ) * ao;
+                                let edge_d = (sdf_val - sdf_threshold) / (sdf_soft * 1.45).max(0.02);
+                                let sss_band = (-edge_d * edge_d).exp();
+                                let st = cfg_25d.shadow_tint;
+                                let f_tint = [
+                                    st[0] * 0.65 + 0.894 * 0.35,
+                                    st[1] * 0.65 + 0.780 * 0.35,
+                                    st[2] * 0.65 + 0.855 * 0.35,
+                                ];
+                                let lift = 1.0 + 0.06 * light_xz[1].max(0.0);
+                                let sss_rgb = [
+                                    0.910 * 0.55 + 0.894 * 0.45,
+                                    0.604 * 0.55 + 0.549 * 0.45,
+                                    0.510 * 0.55 + 0.620 * 0.45,
+                                ];
+                                let sss_w = sss_band * 0.28 * face_sdf_str;
+                                let apply_face = |val: f32, ft: f32, sss_c: f32| -> f32 {
+                                    let sh = val * (1.0 + (ft - 1.0) * 0.82);
+                                    let lt = (val * lift).clamp(0.0, 1.0);
+                                    let mut res = sh + (lt - sh) * sdf_lit;
+                                    res = res * (1.0 - sss_w) + (res * sss_c * 1.18) * sss_w;
+                                    (val + (res.clamp(0.0, 1.0) - val) * face_sdf_str)
+                                        .clamp(0.0, 1.0)
+                                };
+                                sr = apply_face(sr, f_tint[0], sss_rgb[0]);
+                                sg = apply_face(sg, f_tint[1], sss_rgb[1]);
+                                sb = apply_face(sb, f_tint[2], sss_rgb[2]);
+                            }
+                        } else {
+                            let toon_str = cfg_25d.toon_strength.clamp(0.0, 1.0);
+                            if toon_str > 1e-4 {
+                                let soft = cfg_25d.toon_softness.max(0.03);
+                                let mat_scale = if is_eye_white {
+                                    0.35
+                                } else if is_skin {
+                                    0.78
+                                } else {
+                                    1.0
+                                };
+                                let ramp = smoothstep_f32(-soft, soft, ndotl + 0.06) * ao;
+                                let st = cfg_25d.shadow_tint;
+                                let lift = 1.0 + 0.14 * ndotl.max(0.0);
+                                let blend = toon_str * mat_scale;
+                                let shade_c = |val: f32, tint: f32| -> f32 {
+                                    let sh = val * (1.0 + (tint - 1.0) * 0.85);
+                                    let lt = (val * lift).clamp(0.0, 1.0);
+                                    let res = sh + (lt - sh) * ramp;
+                                    (val + (res - val) * blend).clamp(0.0, 1.0)
+                                };
+                                sr = shade_c(sr, st[0]);
+                                sg = shade_c(sg, st[1]);
+                                sb = shade_c(sb, st[2]);
+                            }
                         }
+
+                        // 动态 Hair-to-Face & Chin-to-Neck 5-tap 软投影（绝不弄脏眼部虹膜/瞳孔）
+                        if receives_cast_shadow && cast_shadow_str > 1e-4 {
+                            let hair_m = hair_cast_buf
+                                .map(|b| sample_cast_shadow_5tap(b, px, py, w, h))
+                                .unwrap_or(0.0);
+                            let chin_m = if is_neck {
+                                chin_cast_buf
+                                    .map(|b| sample_cast_shadow_5tap(b, px, py, w, h))
+                                    .unwrap_or(0.0)
+                            } else {
+                                0.0
+                            };
+                            let shadow_mask = hair_m.max(chin_m);
+                            if shadow_mask > 1e-4 {
+                                let w_cs = (shadow_mask * cast_shadow_str).clamp(0.0, 0.85);
+                                let st = cfg_25d.shadow_tint;
+                                let ct_r = st[0] * 0.55 + 0.76 * 0.45;
+                                let ct_g = st[1] * 0.55 + 0.70 * 0.45;
+                                let ct_b = st[2] * 0.55 + 0.86 * 0.45;
+                                sr = (sr * (1.0 + (ct_r - 1.0) * w_cs)).clamp(0.0, 1.0);
+                                sg = (sg * (1.0 + (ct_g - 1.0) * w_cs)).clamp(0.0, 1.0);
+                                sb = (sb * (1.0 + (ct_b - 1.0) * w_cs)).clamp(0.0, 1.0);
+                            }
+                        }
+
                         if is_hair && cfg_25d.hair_angel_ring_strength > 1e-4 {
                             let wave = 0.045 * (u * 26.0 + 0.7).sin();
                             let ring_c = (0.30 - light_dir[1] * 0.14).clamp(0.10, 0.80);
                             let dv = (v - (ring_c + wave)) / 0.10;
                             let band = (-dv * dv).exp();
-                            let w_ring = (band * cfg_25d.hair_angel_ring_strength * 0.45 * (ndotl + 0.45).clamp(0.0, 1.0)).clamp(0.0, 0.75);
+                            let w_ring = (band
+                                * cfg_25d.hair_angel_ring_strength
+                                * spec_w
+                                * 0.45
+                                * (ndotl + 0.45).clamp(0.0, 1.0))
+                            .clamp(0.0, 0.75);
                             sr = (sr + (1.0 - sr) * w_ring).clamp(0.0, 1.0);
                             sg = (sg + (1.0 - sg) * w_ring).clamp(0.0, 1.0);
                             sb = (sb + (1.0 - sb) * w_ring).clamp(0.0, 1.0);
@@ -1077,7 +1855,8 @@ fn rasterize_mesh_color_ext(
                         if is_iris && cfg_25d.iris_cornea_gloss > 1e-4 {
                             let lower_arc = smoothstep_f32(0.10, 0.75, ucy)
                                 * smoothstep_f32(0.98, 0.38, r2.sqrt());
-                            let gw = (lower_arc * cfg_25d.iris_cornea_gloss * 0.35).clamp(0.0, 0.65);
+                            let gw =
+                                (lower_arc * cfg_25d.iris_cornea_gloss * 0.35).clamp(0.0, 0.65);
                             sr = (sr + (0.90 - sr * 0.5) * gw).clamp(0.0, 1.0);
                             sg = (sg + (0.96 - sg * 0.5) * gw).clamp(0.0, 1.0);
                             sb = (sb + (1.0 - sb * 0.5) * gw).clamp(0.0, 1.0);
@@ -1087,7 +1866,14 @@ fn rasterize_mesh_color_ext(
                     src = [sr * new_a, sg * new_a, sb * new_a, new_a];
                 }
 
-                let factor = mesh_opacity * mask_cov;
+                let mut factor = mesh_opacity * mask_cov;
+                if let Some(eye_st) = eye_stencil_buf.as_deref_mut() {
+                    if marks_eye_stencil && src[3] * factor > 0.25 {
+                        eye_st[idx] = true;
+                    } else if is_hair_front_bang && eye_st[idx] {
+                        factor *= hair_eye_alpha;
+                    }
+                }
                 let sr = src[0] * factor;
                 let sg = src[1] * factor;
                 let sb = src[2] * factor;
@@ -1098,10 +1884,13 @@ fn rasterize_mesh_color_ext(
 
                 if let Some(db) = depth_buf.as_deref_mut() {
                     if sa >= 0.45 && !matches!(mesh.blend_mode, BlendMode::Add | BlendMode::Multiply) {
-                        let ucx = (u - 0.5) * 2.0;
-                        let ucy = (v - 0.5) * 2.0;
-                        let dome = (1.0 - (ucx * ucx + ucy * ucy) * 0.55).clamp(0.0, 1.0);
-                        db[idx] = (depth_base + dome * 0.04).clamp(0.05, 0.995);
+                        let local_h = aux_depth_h.unwrap_or_else(|| {
+                            let ucx = (u - 0.5) * 2.0;
+                            let ucy = (v - 0.5) * 2.0;
+                            let dome = (1.0 - (ucx * ucx + ucy * ucy) * 0.55).clamp(0.0, 1.0);
+                            dome * 0.04
+                        });
+                        db[idx] = (depth_base + local_h).clamp(0.05, 0.995);
                     }
                 }
 
@@ -1614,6 +2403,7 @@ mod tests {
             ik_chains: vec![],
             proxy_head_shell: None,
             colliders: vec![],
+            glue_bindings: vec![],
             metadata: BTreeMap::new(),
         };
 
@@ -1678,6 +2468,7 @@ mod tests {
             ik_chains: vec![],
             proxy_head_shell: None,
             colliders: vec![],
+            glue_bindings: vec![],
             metadata: BTreeMap::new(),
         };
         let eval = RigRuntime::evaluate_with_params(&doc, &HashMap::new(), vec![]);
@@ -1713,5 +2504,175 @@ mod tests {
             rim_px,
             mid_px
         );
+    }
+
+    #[test]
+    fn test_cpu_25d_face_sdf_cast_shadow_and_non_premul_normal_parity() {
+        // 构造含 Face + HairFront + EyeIris + 带透明边框法线贴图的完整场景
+        let face_png = make_solid_png(32, 32, [242, 212, 198, 255]);
+        let hair_png = make_solid_png(32, 32, [64, 58, 92, 255]);
+        let eye_png = make_solid_png(16, 16, [80, 190, 235, 255]);
+
+        // 带透明边框的法线图：中间 6..10 为有效法线，近邻 4px 自动扩张继承法线，远端角落 (>4px) 保持中性 (128,128,255,255)
+        let mut n_raw = vec![0u8; 16 * 16 * 4];
+        for y in 6..10 {
+            for x in 6..10 {
+                let i = (y * 16 + x) * 4;
+                n_raw[i..i + 4].copy_from_slice(&[148, 128, 252, 255]);
+            }
+        }
+        let mut n_png = Vec::new();
+        PngEncoder::new(Cursor::new(&mut n_png))
+            .write_image(&n_raw, 16, 16, ColorType::Rgba8.into())
+            .unwrap();
+
+        let mut face_mesh = make_quad_mesh(
+            "face",
+            "t_face",
+            [8.0, 8.0, 56.0, 56.0],
+            10,
+            None,
+            SemanticPart::Face,
+        );
+        face_mesh.normal_texture_id = Some("t_face_normal".into());
+
+        let eye_mesh = make_quad_mesh(
+            "eye_l",
+            "t_eye",
+            [18.0, 24.0, 30.0, 36.0],
+            20,
+            None,
+            SemanticPart::EyeIrisLeft,
+        );
+        let hair_mesh = make_quad_mesh(
+            "bang",
+            "t_hair",
+            [10.0, 4.0, 54.0, 22.0],
+            30,
+            None,
+            SemanticPart::HairFront,
+        );
+
+        let doc = SoulRigDocument {
+            schema_version: SOULRIG_SCHEMA_VERSION.into(),
+            id: "v6_parity".into(),
+            name: "v6_parity".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            canvas: CanvasMeta::new(64, 64),
+            textures: vec![
+                TextureAsset {
+                    id: "t_face".into(),
+                    name: "face".into(),
+                    width: 32,
+                    height: 32,
+                    png_bytes: face_png,
+                },
+                TextureAsset {
+                    id: "t_hair".into(),
+                    name: "hair".into(),
+                    width: 32,
+                    height: 32,
+                    png_bytes: hair_png,
+                },
+                TextureAsset {
+                    id: "t_eye".into(),
+                    name: "eye".into(),
+                    width: 16,
+                    height: 16,
+                    png_bytes: eye_png,
+                },
+                TextureAsset {
+                    id: "t_face_normal".into(),
+                    name: "face_normal".into(),
+                    width: 16,
+                    height: 16,
+                    png_bytes: n_png,
+                },
+            ],
+            parameters: vec![],
+            deformers: vec![],
+            meshes: vec![face_mesh, eye_mesh, hair_mesh],
+            render_groups: vec![],
+            physics_groups: vec![],
+            expressions: vec![],
+            behavior: BehaviorConfig::default(),
+            layers: vec![],
+            ik_chains: vec![],
+            proxy_head_shell: None,
+            colliders: vec![],
+            glue_bindings: vec![],
+            metadata: BTreeMap::new(),
+        };
+
+        let raster = CpuRasterizer::from_document(&doc).unwrap();
+        // 1. 验证法线纹理走非预乘线性通道且远端角落保持中性 [0.5, 0.5, 1.0, 1.0]，绝非黑边
+        let lin_norm = raster
+            .linear_texture("t_face_normal")
+            .expect("normal texture must load into linear_textures");
+        let corner = lin_norm.sample_bilinear(0.0, 0.0);
+        assert!(
+            (corner[0] - 0.5).abs() < 0.02 && corner[2] > 0.98 && corner[3] > 0.99,
+            "normal corner must stay neutral (128,128,255,255), got {corner:?}"
+        );
+
+        let eval = RigRuntime::evaluate_with_params(&doc, &HashMap::new(), vec![]);
+        let cfg_with_cs = Cpu25DPreviewConfig {
+            enabled: true,
+            light_azimuth_deg: -32.0,
+            light_elevation_deg: 34.0,
+            face_sdf_strength: 0.65,
+            face_sdf_softness: 0.08,
+            cast_shadow_strength: 0.65,
+            cast_shadow_offset_px: [3.0, 8.0],
+            hair_eye_stencil_alpha: 0.78,
+            ..Default::default()
+        };
+        let cfg_no_cs = Cpu25DPreviewConfig {
+            cast_shadow_strength: 0.0,
+            ..cfg_with_cs
+        };
+        let rgba_with_cs = raster
+            .render_rgba_with_25d(&doc, &eval, 64, 64, None, AmbientLightConfig::default(), cfg_with_cs)
+            .unwrap();
+        let rgba_no_cs = raster
+            .render_rgba_with_25d(&doc, &eval, 64, 64, None, AmbientLightConfig::default(), cfg_no_cs)
+            .unwrap();
+
+        // 2. 刘海下方额头/脸颊处 (x=36, y=25) 应明显收到 Hair-to-Face Cast Shadow 变暗
+        let luma = |px: &[u8]| px[0] as f32 * 0.3 + px[1] as f32 * 0.59 + px[2] as f32 * 0.11;
+        let idx_under_bang = (25 * 64 + 36) * 4;
+        let px_cs = &rgba_with_cs[idx_under_bang..idx_under_bang + 4];
+        let px_no = &rgba_no_cs[idx_under_bang..idx_under_bang + 4];
+        assert!(
+            luma(px_cs) < luma(px_no) - 6.0,
+            "face beneath bangs must receive dynamic cast shadow: with={px_cs:?}, without={px_no:?}"
+        );
+
+        // 3. 眼睛虹膜像素 (x=24, y=30) 绝不被发丝投影弄脏
+        let idx_eye = (30 * 64 + 24) * 4;
+        assert_eq!(
+            &rgba_with_cs[idx_eye..idx_eye + 4],
+            &rgba_no_cs[idx_eye..idx_eye + 4],
+            "eye iris must never be muddied by hair cast shadow"
+        );
+
+        // 4. Face SDF 左右打光对称且无黑边伪影：正左侧光 (-70°) 下左颊亮于右颊
+        let cfg_side = Cpu25DPreviewConfig {
+            light_azimuth_deg: -70.0,
+            cast_shadow_strength: 0.0,
+            ..cfg_with_cs
+        };
+        let rgba_side = raster
+            .render_rgba_with_25d(&doc, &eval, 64, 64, None, AmbientLightConfig::default(), cfg_side)
+            .unwrap();
+        let left_cheek = &rgba_side[(42 * 64 + 16) * 4..(42 * 64 + 16) * 4 + 4];
+        let right_cheek = &rgba_side[(42 * 64 + 48) * 4..(42 * 64 + 48) * 4 + 4];
+        assert!(
+            luma(left_cheek) > luma(right_cheek) + 8.0,
+            "Face SDF must smoothly shade left cheek ({left_cheek:?}) brighter than right cheek ({right_cheek:?})"
+        );
+        // 脸部边缘无发黑炸裂
+        assert!(right_cheek[0] > 120 && right_cheek[3] == 255);
     }
 }

@@ -717,6 +717,9 @@ impl RigRuntime {
             });
         }
 
+        // 4.5 SoulRig v6：Cubism-5 级跨网格接缝焊接（在 Deformer/Skinning/ProxyHeadShell 全部求值之后执行）
+        apply_glue_bindings(doc, &mut out_meshes);
+
         // 5. 按 draw_order 稳定升序排序（保留相同 draw_order 时的原始声明顺序）
         out_meshes.sort_by(|a, b| a.draw_order.total_cmp(&b.draw_order));
 
@@ -742,6 +745,81 @@ impl RigRuntime {
             Self::evaluate_internal(doc, &self.params, physics_chains, Some(&mut guard))
         } else {
             Self::evaluate_internal(doc, &self.params, physics_chains, None)
+        }
+    }
+}
+
+/// SoulRig v6：Cubism-5 级跨网格接缝焊接。
+/// 对每条 `GlueBinding` 中的 `(vertex_a, vertex_b)`，计算 `target = pos_a * w + pos_b * (1 - w)`
+/// 并按 `intensity.clamp(0.0, 1.0)` 将两侧顶点平滑焊合至同一目标点，彻底消除大角度运动接缝；
+/// 同时防御性跳过 NaN/Inf、越界索引与未知网格 ID。
+pub fn apply_glue_bindings(doc: &SoulRigDocument, evaluated_meshes: &mut [EvaluatedMesh]) {
+    if doc.glue_bindings.is_empty() || evaluated_meshes.len() < 2 {
+        return;
+    }
+    let id_to_idx: HashMap<String, usize> = evaluated_meshes
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.mesh_id.clone(), i))
+        .collect();
+
+    for binding in &doc.glue_bindings {
+        if !binding.intensity.is_finite() || binding.pairs.is_empty() {
+            continue;
+        }
+        let intensity = binding.intensity.clamp(0.0, 1.0);
+        if intensity <= 1e-6 {
+            continue;
+        }
+        let Some(&idx_a) = id_to_idx.get(binding.mesh_a.as_str()) else {
+            continue;
+        };
+        let Some(&idx_b) = id_to_idx.get(binding.mesh_b.as_str()) else {
+            continue;
+        };
+        if idx_a == idx_b {
+            continue;
+        }
+
+        let (mesh_a, mesh_b) = if idx_a < idx_b {
+            let (left, right) = evaluated_meshes.split_at_mut(idx_b);
+            (&mut left[idx_a], &mut right[0])
+        } else {
+            let (left, right) = evaluated_meshes.split_at_mut(idx_a);
+            (&mut right[0], &mut left[idx_b])
+        };
+
+        let len_a = mesh_a.positions.len();
+        let len_b = mesh_b.positions.len();
+
+        for pair in &binding.pairs {
+            if !pair.weight_a.is_finite() {
+                continue;
+            }
+            let va = pair.vertex_a as usize;
+            let vb = pair.vertex_b as usize;
+            if va >= len_a || vb >= len_b {
+                continue;
+            }
+            let pa = mesh_a.positions[va];
+            let pb = mesh_b.positions[vb];
+            if !pa[0].is_finite() || !pa[1].is_finite() || !pb[0].is_finite() || !pb[1].is_finite() {
+                continue;
+            }
+            let w = pair.weight_a.clamp(0.0, 1.0);
+            let tx = pa[0] * w + pb[0] * (1.0 - w);
+            let ty = pa[1] * w + pb[1] * (1.0 - w);
+            if !tx.is_finite() || !ty.is_finite() {
+                continue;
+            }
+            mesh_a.positions[va] = [
+                pa[0] + (tx - pa[0]) * intensity,
+                pa[1] + (ty - pa[1]) * intensity,
+            ];
+            mesh_b.positions[vb] = [
+                pb[0] + (tx - pb[0]) * intensity,
+                pb[1] + (ty - pb[1]) * intensity,
+            ];
         }
     }
 }

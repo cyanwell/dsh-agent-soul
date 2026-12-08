@@ -478,6 +478,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             iris_cornea_gloss: 0.48,
             isolated_groups_enabled: true,
             head_angles_deg: [shot.yaw, shot.pitch, shot.roll],
+            ..Cpu25DPreviewConfig::default()
         };
         let rgba = rasterizer.render_rgba_with_25d(
             &reloaded_doc,
@@ -547,6 +548,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 iris_cornea_gloss: 0.46,
                 isolated_groups_enabled: true,
                 head_angles_deg: [yaw, pitch, roll],
+                ..Cpu25DPreviewConfig::default()
             };
             let rgba = rasterizer.render_rgba_with_25d(
                 &reloaded_doc,

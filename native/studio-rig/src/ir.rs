@@ -1520,6 +1520,33 @@ fn default_collision_mask_all() -> u32 {
     COLLIDER_MASK_ALL
 }
 
+// ============================================================================
+// SoulRig v6：Cubism-5 级跨网格接缝焊接绑定 (`GlueBinding`)
+// ============================================================================
+
+/// 跨网格接缝焊接顶点对：在求值管线末尾将 `(mesh_a[vertex_a], mesh_b[vertex_b])`
+/// 按 `weight_a` 混合并依 `GlueBinding.intensity` 焊合，彻底消除大角度形变缝隙。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GlueVertexPair {
+    pub vertex_a: u32,
+    pub vertex_b: u32,
+    /// `mesh_a` 侧权重（`0.0..=1.0`）：目标位置 `pos_a * weight_a + pos_b * (1.0 - weight_a)`
+    pub weight_a: f32,
+}
+
+/// Cubism-5 级跨网格接缝绑定（如 `Face <-> Neck`、`Neck <-> Body`、`Body <-> Skirt` 等）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlueBinding {
+    pub id: String,
+    pub mesh_a: String,
+    pub mesh_b: String,
+    /// 焊接强度（`0.0..=1.0`，默认 `1.0` 全焊合）
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub pairs: Vec<GlueVertexPair>,
+}
+
 fn default_damping() -> f32 {
     5.5
 }
@@ -1652,6 +1679,9 @@ pub struct SoulRigDocument {
     /// SoulRig v5：2.5D 胶囊体碰撞体集合（头/双颊/双肩/躯干防穿模，向后兼容旧版 `.soulrig`）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colliders: Vec<CapsuleCollider2D>,
+    /// SoulRig v6：Cubism-5 级跨网格接缝焊接绑定（向后兼容旧版 v3/v4/v5 `.soulrig`）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glue_bindings: Vec<GlueBinding>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
@@ -1834,6 +1864,60 @@ impl SoulRigDocument {
                                 mesh.id, vi
                             )));
                         }
+                    }
+                }
+            }
+        }
+
+        if !self.glue_bindings.is_empty() {
+            let mesh_vlens: HashMap<&str, usize> = self
+                .meshes
+                .iter()
+                .map(|m| (m.id.as_str(), m.positions.len()))
+                .collect();
+            for gb in &self.glue_bindings {
+                if !gb.intensity.is_finite() || !(0.0..=1.0).contains(&gb.intensity) {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' has invalid intensity {} (need finite 0.0..=1.0)",
+                        gb.id, gb.intensity
+                    )));
+                }
+                if gb.mesh_a == gb.mesh_b {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' cannot weld mesh '{}' to itself",
+                        gb.id, gb.mesh_a
+                    )));
+                }
+                let Some(&vlen_a) = mesh_vlens.get(gb.mesh_a.as_str()) else {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' references unknown mesh_a '{}'",
+                        gb.id, gb.mesh_a
+                    )));
+                };
+                let Some(&vlen_b) = mesh_vlens.get(gb.mesh_b.as_str()) else {
+                    return Err(crate::RigError::Container(format!(
+                        "glue binding '{}' references unknown mesh_b '{}'",
+                        gb.id, gb.mesh_b
+                    )));
+                };
+                for (pi, pair) in gb.pairs.iter().enumerate() {
+                    if !pair.weight_a.is_finite() || !(0.0..=1.0).contains(&pair.weight_a) {
+                        return Err(crate::RigError::Container(format!(
+                            "glue binding '{}' pair {} has invalid weight_a {} (need finite 0.0..=1.0)",
+                            gb.id, pi, pair.weight_a
+                        )));
+                    }
+                    if (pair.vertex_a as usize) >= vlen_a {
+                        return Err(crate::RigError::Container(format!(
+                            "glue binding '{}' pair {} vertex_a {} out of bounds for '{}' (len {})",
+                            gb.id, pi, pair.vertex_a, gb.mesh_a, vlen_a
+                        )));
+                    }
+                    if (pair.vertex_b as usize) >= vlen_b {
+                        return Err(crate::RigError::Container(format!(
+                            "glue binding '{}' pair {} vertex_b {} out of bounds for '{}' (len {})",
+                            gb.id, pi, pair.vertex_b, gb.mesh_b, vlen_b
+                        )));
                     }
                 }
             }
