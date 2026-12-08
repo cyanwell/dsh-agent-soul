@@ -30,6 +30,14 @@ import {
   resolveKnownToolDigest,
   renderSupersededPointer,
 } from '../tools/digest-protocol.mjs';
+import {
+  buildTimelineSkeleton,
+  fillTimelineWithModel,
+  finalizeTimelineState,
+  renderTimelineCheckpoint,
+  CHECKPOINT_TIMELINE_FORMAT,
+} from './checkpoint-timeline.mjs';
+import { syncSessionThreadsSync, saveThreadSidecar } from './session-threads.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -1053,7 +1061,7 @@ function findSafeCutIndex(activeFrames, targetCut, minTail) {
  * @param {boolean} [opts.force=false]
  * @param {boolean} [opts.dryRun=false]
  */
-export function compactNativeSession({
+function planNativeCompaction({
   store,
   sessionId,
   reason = 'manual',
@@ -1065,7 +1073,7 @@ export function compactNativeSession({
 } = {}) {
   const sid = String(sessionId || '').trim();
   if (!store || !sid) {
-    return { ok: false, compacted: false, error: 'compactNativeSession 需要有效的 store 与 sessionId' };
+    return { done: true, result: { ok: false, compacted: false, error: 'compactNativeSession 需要有效的 store 与 sessionId' } };
   }
 
   let rawFrames = null;
@@ -1080,11 +1088,11 @@ export function compactNativeSession({
       rawFrames = s ? s.frames : null;
     }
   } catch (e) {
-    return { ok: false, compacted: false, error: '读取会话帧失败：' + String((e && e.message) || e) };
+    return { done: true, result: { ok: false, compacted: false, error: '读取会话帧失败：' + String((e && e.message) || e) } };
   }
 
   if (!rawFrames) {
-    return { ok: false, compacted: false, code: 'NOT_FOUND', error: '会话不存在：' + sid };
+    return { done: true, result: { ok: false, compacted: false, code: 'NOT_FOUND', error: '会话不存在：' + sid } };
   }
 
   const { frames: active } = selectActiveWindowFrames(rawFrames);
@@ -1096,14 +1104,17 @@ export function compactNativeSession({
 
   if (totalActive <= keepTail) {
     return {
-      ok: true,
-      compacted: false,
-      dryRun: Boolean(dryRun),
-      sessionId: sid,
-      reason: 'below-min-frames',
-      activeFrames: totalActive,
-      keepTailFrames: keepTail,
-      savedTokens: 0,
+      done: true,
+      result: {
+        ok: true,
+        compacted: false,
+        dryRun: Boolean(dryRun),
+        sessionId: sid,
+        reason: 'below-min-frames',
+        activeFrames: totalActive,
+        keepTailFrames: keepTail,
+        savedTokens: 0,
+      },
     };
   }
 
@@ -1112,21 +1123,23 @@ export function compactNativeSession({
   const cut = findSafeCutIndex(active, desiredCut, Math.min(keepTail, Math.max(1, totalActive - 1)));
   if (cut <= 0 || cut >= totalActive) {
     return {
-      ok: true,
-      compacted: false,
-      dryRun: Boolean(dryRun),
-      sessionId: sid,
-      reason: 'no-safe-cut-point',
-      activeFrames: totalActive,
-      keepTailFrames: keepTail,
-      savedTokens: 0,
+      done: true,
+      result: {
+        ok: true,
+        compacted: false,
+        dryRun: Boolean(dryRun),
+        sessionId: sid,
+        reason: 'no-safe-cut-point',
+        activeFrames: totalActive,
+        keepTailFrames: keepTail,
+        savedTokens: 0,
+      },
     };
   }
 
   const toCompact = active.slice(0, cut);
   const tailKept = active.slice(cut);
 
-  // 计算覆盖的 seq 区间：若首条本身是前序检查点，继承其 coveredFromSeq 保持全链可溯源
   const firstFrame = toCompact[0];
   const lastFrame = toCompact[toCompact.length - 1];
   const coveredFromSeq = (firstFrame && firstFrame.type === SUMMARY_FRAME_TYPE && Number.isFinite(Number(firstFrame.coveredFromSeq)))
@@ -1139,94 +1152,238 @@ export function compactNativeSession({
     ? Number(tailKept[0].seq)
     : null;
 
-  const beforeTokens = active.reduce((acc, f) => acc + frameTokens(f), 0);
-  const tailTokens = tailKept.reduce((acc, f) => acc + frameTokens(f), 0);
-  const now = new Date();
-  const summaryText = buildCheckpointSummaryText({
-    sessionId: sid,
-    frames: toCompact,
-    tailFrames: tailKept,
-    reason,
+  return {
+    done: false,
+    sid,
+    rawFrames,
+    active,
+    toCompact,
+    tailKept,
     coveredFromSeq,
     coveredToSeq,
-    now,
-  });
-  const summaryTokens = estimateTokens(summaryText);
-  const afterTokens = summaryTokens + tailTokens;
-  const savedTokens = Math.max(0, beforeTokens - afterTokens);
-  const ptr = `v4log:${sid}#seq=${coveredFromSeq}-${coveredToSeq}`;
+    tailStartSeq,
+    beforeTokens: active.reduce((acc, f) => acc + frameTokens(f), 0),
+    tailTokens: tailKept.reduce((acc, f) => acc + frameTokens(f), 0),
+    reason: String(reason || 'manual'),
+    dryRun: Boolean(dryRun),
+  };
+}
 
-  if (dryRun) {
+function commitNativeCompaction(store, plan, { summaryText, timelineState, workingThreadState, now }) {
+  const summaryTokens = estimateTokens(summaryText);
+  const afterTokens = summaryTokens + plan.tailTokens;
+  const savedTokens = Math.max(0, plan.beforeTokens - afterTokens);
+  const ptr = `v4log:${plan.sid}#seq=${plan.coveredFromSeq}-${plan.coveredToSeq}`;
+
+  const telemetry = {
+    format: CHECKPOINT_TIMELINE_FORMAT,
+    threadCount: Array.isArray(timelineState?.threads) ? timelineState.threads.length : 0,
+    eventCount: Array.isArray(timelineState?.events) ? timelineState.events.length : 0,
+    flipCount: Array.isArray(timelineState?.flips) ? timelineState.flips.length : 0,
+    usedModel: Boolean(timelineState?.modelFillMeta?.usedModel),
+    degraded: Boolean(timelineState?.modelFillMeta?.degraded),
+    degradeReason: timelineState?.modelFillMeta?.degradeReason || null,
+    rejectedFields: Number(timelineState?.modelFillMeta?.rejectedFields) || 0,
+    summaryTokens,
+  };
+
+  if (plan.dryRun) {
     return {
       ok: true,
       compacted: false,
       dryRun: true,
-      sessionId: sid,
-      reason: String(reason || 'manual'),
-      wouldCompactFrames: toCompact.length,
-      keptTailFrames: tailKept.length,
-      coveredFromSeq,
-      coveredToSeq,
-      tailStartSeq,
-      beforeTokens,
+      sessionId: plan.sid,
+      reason: plan.reason,
+      format: CHECKPOINT_TIMELINE_FORMAT,
+      wouldCompactFrames: plan.toCompact.length,
+      keptTailFrames: plan.tailKept.length,
+      coveredFromSeq: plan.coveredFromSeq,
+      coveredToSeq: plan.coveredToSeq,
+      tailStartSeq: plan.tailStartSeq,
+      beforeTokens: plan.beforeTokens,
       afterTokens,
       savedTokens,
       ptr,
-      preview: summaryText.slice(0, 600),
+      timelineState,
+      telemetry,
+      preview: summaryText.slice(0, 1600),
+      fullText: summaryText,
     };
   }
 
-  const summaryFrame = store.append(sid, SUMMARY_FRAME_TYPE, {
+  if (workingThreadState) {
+    saveThreadSidecar(store, plan.sid, workingThreadState);
+  }
+
+  const summaryFrame = store.append(plan.sid, SUMMARY_FRAME_TYPE, {
     text: summaryText,
     kind: 'native-checkpoint',
-    reason: String(reason || 'manual'),
-    coveredFromSeq,
-    coveredToSeq,
-    tailStartSeq,
-    compactedFrames: toCompact.length,
-    keptTailFrames: tailKept.length,
-    beforeTokens,
+    format: CHECKPOINT_TIMELINE_FORMAT,
+    reason: plan.reason,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    coveredEndMs: timelineState ? timelineState.coveredEndMs : now.getTime(),
+    tailStartSeq: plan.tailStartSeq,
+    compactedFrames: plan.toCompact.length,
+    keptTailFrames: plan.tailKept.length,
+    beforeTokens: plan.beforeTokens,
     afterTokens,
     savedTokens,
     ptr,
+    timelineState,
     createdAt: now.toISOString(),
   });
 
-  const eventFrame = store.append(sid, FRAME.EVENT, {
+  const eventFrame = store.append(plan.sid, FRAME.EVENT, {
     kind: 'huanqi-native-compact',
-    reason: String(reason || 'manual'),
+    reason: plan.reason,
+    format: CHECKPOINT_TIMELINE_FORMAT,
     summarySeq: summaryFrame.seq,
-    coveredFromSeq,
-    coveredToSeq,
-    tailStartSeq,
-    compactedFrames: toCompact.length,
-    keptTailFrames: tailKept.length,
-    beforeTokens,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    tailStartSeq: plan.tailStartSeq,
+    compactedFrames: plan.toCompact.length,
+    keptTailFrames: plan.tailKept.length,
+    beforeTokens: plan.beforeTokens,
     afterTokens,
     savedTokens,
     ptr,
-    text: `[换气检查点压缩] reason=${reason} 压缩 ${toCompact.length} 帧 (${ptr})，节省约 ${savedTokens} tokens，检查点 seq=${summaryFrame.seq}`,
+    telemetry,
+    text: `[换气检查点压缩] reason=${plan.reason} 压缩 ${plan.toCompact.length} 帧 (${ptr})，节省约 ${savedTokens} tokens，检查点 seq=${summaryFrame.seq}`,
   });
 
   return {
     ok: true,
     compacted: true,
     dryRun: false,
-    sessionId: sid,
-    reason: String(reason || 'manual'),
+    sessionId: plan.sid,
+    reason: plan.reason,
+    format: CHECKPOINT_TIMELINE_FORMAT,
     summarySeq: summaryFrame.seq,
     eventSeq: eventFrame.seq,
-    coveredFromSeq,
-    coveredToSeq,
-    tailStartSeq,
-    compactedFrames: toCompact.length,
-    keptTailFrames: tailKept.length,
-    beforeTokens,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    tailStartSeq: plan.tailStartSeq,
+    compactedFrames: plan.toCompact.length,
+    keptTailFrames: plan.tailKept.length,
+    beforeTokens: plan.beforeTokens,
     afterTokens,
     savedTokens,
     ptr,
+    timelineState,
+    telemetry,
+    preview: summaryText.slice(0, 1600),
   };
 }
+
+/**
+ * 同步版原生检查点压缩（纯确定性「线索 × 时间」规则骨架版，零 LLM 依赖、append-only）。
+ */
+export function compactNativeSession({
+  store,
+  sessionId,
+  reason = 'manual',
+  keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
+  ratio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
+  maxFrames = 400,
+  force = false,
+  dryRun = false,
+  checkpointOpts = {},
+} = {}) {
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun });
+  if (plan.done) return plan.result;
+
+  const now = new Date();
+  const threadState = syncSessionThreadsSync({
+    store,
+    sessionId: plan.sid,
+    frames: plan.rawFrames,
+    persist: false,
+    opts: checkpointOpts,
+  });
+  const skeleton = buildTimelineSkeleton({
+    sessionId: plan.sid,
+    toCompact: plan.toCompact,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    tailStartSeq: plan.tailStartSeq,
+    reason: plan.reason,
+    threadState,
+    generatedAtMs: now.getTime(),
+    opts: checkpointOpts,
+  });
+  const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
+  const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
+  return commitNativeCompaction(store, plan, {
+    summaryText,
+    timelineState,
+    workingThreadState: skeleton.workingThreadState,
+    now,
+  });
+}
+
+/**
+ * 异步版原生检查点压缩（Design §6.2：两段式「确定性骨架 + 同步模型填写与严格校验」，硬超时退回规则版）。
+ */
+export async function compactNativeSessionAsync({
+  store,
+  sessionId,
+  reason = 'manual',
+  keepTailFrames = DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames,
+  ratio = DEFAULT_CONTEXT_MANAGER_OPTS.compactRatio,
+  maxFrames = 400,
+  force = false,
+  dryRun = false,
+  llm = null,
+  cachedMessages = null,
+  callOpts = {},
+  checkpointOpts = {},
+} = {}) {
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun });
+  if (plan.done) return plan.result;
+
+  const now = new Date();
+  const threadState = syncSessionThreadsSync({
+    store,
+    sessionId: plan.sid,
+    frames: plan.rawFrames,
+    persist: false,
+    opts: checkpointOpts,
+  });
+  const skeleton = buildTimelineSkeleton({
+    sessionId: plan.sid,
+    toCompact: plan.toCompact,
+    coveredFromSeq: plan.coveredFromSeq,
+    coveredToSeq: plan.coveredToSeq,
+    tailStartSeq: plan.tailStartSeq,
+    reason: plan.reason,
+    threadState,
+    generatedAtMs: now.getTime(),
+    opts: checkpointOpts,
+  });
+
+  const wantModel = checkpointOpts.modelFill !== false && Boolean(llm);
+  if (wantModel) {
+    await fillTimelineWithModel(skeleton, {
+      llm,
+      cachedMessages,
+      callOpts,
+      timeoutMs: checkpointOpts.timeoutMs,
+      opts: checkpointOpts,
+    });
+  }
+
+  const timelineState = finalizeTimelineState(skeleton, checkpointOpts);
+  const summaryText = renderTimelineCheckpoint(timelineState, checkpointOpts);
+  return commitNativeCompaction(store, plan, {
+    summaryText,
+    timelineState,
+    workingThreadState: skeleton.workingThreadState,
+    now,
+  });
+}
+
+export { CHECKPOINT_TIMELINE_FORMAT };
 
 /** 合并相邻同角色 user 消息（绝不产生连续两条 user，保护协议合法性与多模态块）。 */
 function pushMergedUserMessage(msgs, text, images = null) {
@@ -1807,6 +1964,7 @@ export function prepareHarnessContext({
   getActiveRawOutput = null,
   getActiveRawArgs = null,
   turnThinkingMap = null,
+  checkpointOpts = {},
 } = {}) {
   const sid = String(sessionId || '');
   const fetchLimit = Math.max(60, Number(maxFrames) || 160);
@@ -1892,6 +2050,7 @@ export function prepareHarnessContext({
       keepTailFrames: tailKeep,
       ratio: compactRatio,
       maxFrames: Math.max(fetchLimit, 400),
+      checkpointOpts,
     });
     if (cRes && cRes.ok && cRes.compacted) {
       compacted = cRes;

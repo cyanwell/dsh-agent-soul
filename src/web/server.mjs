@@ -75,6 +75,7 @@ import {
   normalizeModelOverrideEntry,
   extractUpstreamModelProfile,
 } from '../llm/providers.mjs';
+import { resolveEffectiveContextWindow, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
 import { compactNativeSession } from '../agent/context-manager.mjs';
 import { frameTokens } from '../agent/context-budget.mjs';
 import { safeErrorText } from '../llm/client.mjs';
@@ -604,8 +605,8 @@ const CFG_GROUPS = [
         note: 'apiKey 从哪来：env:NAME（环境变量）或 dpapi:<providerId>（安装根 runtime\\SecretStore.exe 解 DPAPI 密文）。留空 = 用上面那栏的明文 key（老配置兼容）。' },
       { key: 'llm.model', label: '模型名', type: 'string', restart: true,
         note: '请求体里的 model 字段。名字由供应商定，写错会在第一次对话时报 HTTP 400。' },
-      { key: 'llm.contextWindow', label: '上下文窗口覆盖', type: 'int', min: 2048, max: 10485760, allowNull: true, unit: 'tokens', restart: false,
-        note: '留空 = 自动拉取上游或按预设/默认 1M；填写正整数则强覆盖当前激活模型窗口。' },
+      { key: 'llm.contextWindow', label: '上下文窗口（手动覆盖）', type: 'int', min: 2048, max: 10485760, allowNull: true, unit: 'tokens', restart: false,
+        note: '当前模型的有效上下文窗口（tokens）。留空 = 优先自动拉取上游上下文窗口，获取不到时按内置预设或默认 1M；填写正整数则强覆盖当前激活模型窗口。' },
       { key: 'llm.maxTokens', label: '回复上限', type: 'int', min: 1, max: 1048576, unit: 'tokens', restart: true,
         note: '单次回复最多多少 token。调太小会在半句话上截断。' },
       { key: 'llm.temperature', label: '温度', type: 'float', min: 0, max: 2, step: 0.1, restart: true,
@@ -618,21 +619,27 @@ const CFG_GROUPS = [
     fields: [
       { key: 'context.maxFrames', label: '回看帧数', type: 'int', min: 1, max: 10000, unit: 'frames', restart: false,
         note: '每轮带多少条历史帧进去。索引不参与上下文组装，只做检索。' },
-      { key: 'context.maxTokens', label: '历史预算上限', type: 'int', min: 2048, max: 10485760, unit: 'tokens', restart: false,
-        note: '历史上下文预算硬上限（默认 40000），超出后按换气规则触发折叠/压缩。' },
+      { key: 'context.maxTokens', label: '历史预算上限（可选）', type: 'int', min: 2000, max: 10485760, allowNull: true, unit: 'tokens', restart: false,
+        note: '留空 = 自动按「有效模型窗口 × 预算比例 − 回复上限 − 安全余量」计算；填正整数则作为历史上下文预算硬上限。' },
+      { key: 'context.budgetRatio', label: '窗口预算比例', type: 'float', min: 0.4, max: 0.95, step: 0.05, restart: false,
+        note: '自动按模型有效窗口计算上下文预算的比例（默认 0.80）。' },
       { key: 'context.keepTailFrames', label: '尾部强制保留帧数', type: 'int', min: 2, max: 120, unit: 'frames', restart: false,
         note: '换气压缩时强制完整保留最近 N 帧原文（统一默认 12）。' },
       { key: 'context.compactWatermarkRatio', label: '自动压缩触发水位', type: 'float', min: 0.30, max: 0.95, step: 0.02, restart: false,
         note: '上下文使用占比达到该阈值时触发自动检查点换气压缩（默认 0.72 = 72%）。' },
       { key: 'context.compactRatio', label: '单次压缩裁切比例', type: 'float', min: 0.20, max: 0.85, step: 0.05, restart: false,
         note: '每次检查点换气压缩折叠旧历史的占比（默认 0.50 = 50%）。' },
+      { key: 'context.checkpoint.modelFill', label: '检查点模型提炼', type: 'bool', restart: false,
+        note: '触发检查点压缩时同步调用模型提炼时间-事件轴与线索状态（25s 硬超时自动退回规则版）。' },
+      { key: 'context.checkpoint.keepRelational', label: '保留陪伴/情绪事件', type: 'bool', restart: false,
+        note: '开启后在检查点时间轴保留互动与情绪类事件；关闭则仅保留时间与门牌。提示：检查点会随对话发送给所用模型服务。' },
       { key: 'context.watermark.warn', label: '温和水位线 (Warn)', type: 'float', min: 0.15, max: 0.85, step: 0.05, restart: false,
         note: '上下文进入温和提醒档的占比阈值（默认 0.45 = 45%）。' },
       { key: 'context.watermark.alert', label: '警示水位线 (Alert)', type: 'float', min: 0.25, max: 0.92, step: 0.05, restart: false,
         note: '上下文进入琥珀警示档的占比阈值（默认 0.60 = 60%）。' },
       { key: 'context.watermark.emergency', label: '临界水位线 (Emergency)', type: 'float', min: 0.40, max: 0.98, step: 0.05, restart: false,
         note: '上下文进入红线临界档的占比阈值（默认 0.80 = 80%）。' },
-      { key: 'context.windowTokens', label: '兜底窗口分母', type: 'int', min: 2048, max: 10485760, unit: 'tokens', restart: false,
+      { key: 'context.windowTokens', label: '兜底窗口分母', type: 'int', min: 1024, max: 10485760, unit: 'tokens', restart: false,
         note: '水位百分比的兜底分母（运行期优先用当前模型的真实有效窗口）。' },
     ],
   },
@@ -2567,7 +2574,26 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
       if (p === '/api/llm/providers' && req.method === 'GET') {
         const list = (llm && typeof llm.listProviders === 'function') ? llm.listProviders() : [];
-        return json(res, 200, { ok: true, activeProvider: llm?.provider || config?.llm?.provider || null, activeModel: llm?.model || config?.llm?.model || null, providers: list });
+        let winInfo = resolveEffectiveContextWindow({ config, llm });
+        if (
+          url.searchParams.get('probe') !== '0'
+          && winInfo.contextWindowSource !== 'user'
+          && winInfo.contextWindowSource !== 'upstream'
+          && llm
+          && typeof llm.probeUpstreamContextWindow === 'function'
+        ) {
+          await llm.probeUpstreamContextWindow({ timeoutMs: 1200 }).catch(() => null);
+          winInfo = resolveEffectiveContextWindow({ config, llm });
+        }
+        return json(res, 200, {
+          ok: true,
+          activeProvider: llm?.provider || config?.llm?.provider || null,
+          activeModel: llm?.model || config?.llm?.model || null,
+          activeContextWindow: winInfo.contextWindow,
+          activeContextWindowSource: winInfo.contextWindowSource,
+          activeContextWindowWarning: winInfo.warning,
+          providers: list,
+        });
       }
       if (p === '/api/llm/models' && req.method === 'GET') {
         const wantProv = url.searchParams.get('provider') || '';
@@ -2697,6 +2723,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         await handleHarnessCompactApi(req, res, p, {
           store,
           harnessRuntime,
+          llm,
+          config,
           log: (m) => { if (!config.quiet) console.log('  ' + m); },
         });
         return;
@@ -3185,25 +3213,27 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        // ★ P1-4 + v2.5：原子写盘并通过读回核对后，同步热生效 llm.* 及全部 HOT_RELOAD_GROUPS（context/organs/huanqi/harness/hmm）
+        // ★ P1-4 + v2.5 + 上下文窗口热生效：原子写盘并通过读回核对后，同步热生效 llm.* 及全部 HOT_RELOAD_GROUPS
         const touchedLlmKeys = Object.keys(clean).filter((k) => k.startsWith('llm.'));
+        const touchedCtxKeys = Object.keys(clean).filter((k) => k.startsWith('context.'));
         let llmHotReloaded = false;
         let runtimeHotReloaded = false;
-        if (touchedLlmKeys.length > 0 && llm && typeof llm.reconfigure === 'function') {
+        if (touchedLlmKeys.length > 0 || touchedCtxKeys.length > 0) {
           try {
             const fresh = loadConfig(before.file);
-            if (fresh && fresh.llm) {
+            if (touchedLlmKeys.length > 0 && fresh && fresh.llm && llm && typeof llm.reconfigure === 'function') {
               llm.reconfigure(fresh.llm);
-              if (config && typeof config === 'object') {
-                config.llm = fresh.llm;
-              }
+              if (config && typeof config === 'object') config.llm = fresh.llm;
               llmHotReloaded = true;
-              for (const item of changed) {
-                if (item.key && item.key.startsWith('llm.')) {
-                  item.restart = false;
-                  item.hotReloaded = true;
-                }
+              if (typeof llm.probeUpstreamContextWindow === 'function' && llm.ready() && !fresh.llm.contextWindow) {
+                llm.probeUpstreamContextWindow({ timeoutMs: 3000 }).catch(() => null);
               }
+              for (const item of changed) {
+                if (item.key && item.key.startsWith('llm.')) { item.restart = false; item.hotReloaded = true; }
+              }
+            }
+            if (touchedCtxKeys.length > 0 && fresh && fresh.context && config && typeof config === 'object') {
+              config.context = fresh.context;
             }
           } catch {
             // 热重载异常时不伪造热生效标记，保持 restart: true 让运维可见
@@ -3521,6 +3551,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const modelProfiles = [];
         const seenIds = new Set();
         const probeProvId = String((body && (body.provider || body.providerId)) || '').trim();
+        const modelWindows = {};
         for (const m of rawList) {
           const prof = extractUpstreamModelProfile(m, probeProvId);
           if (!prof || !prof.id) continue;
@@ -3529,8 +3560,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             seenIds.add(clean);
             ids.push(clean);
             modelProfiles.push(prof);
-            if (prof.contextWindowSource === 'upstream' && llm && typeof llm.recordUpstreamContextWindow === 'function') {
-              llm.recordUpstreamContextWindow(probeProvId, clean, prof.contextWindow, probeCheck.cleanBaseUrl);
+            const w = (prof.contextWindowSource === 'upstream' && Number(prof.contextWindow) >= 2048)
+              ? Number(prof.contextWindow)
+              : (typeof m === 'object' ? extractContextWindowFromModelEntry(m) : null);
+            if (w) {
+              modelWindows[clean] = w;
+              if (llm && typeof llm.recordUpstreamContextWindow === 'function') {
+                llm.recordUpstreamContextWindow(probeProvId, clean, w, probeCheck.cleanBaseUrl);
+              }
             }
             if (ids.length >= 500) break;
           }
@@ -3541,6 +3578,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ok: true,
           models: ids,
           modelProfiles,
+          modelWindows,
           count: ids.length,
           endpoint: safeEndpoint,
         });
@@ -4506,5 +4544,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     if (ownedCognitiveHub) { try { ownedCognitiveHub.dispose(); } catch {} }
   });
 
+  if (!config?.quiet && llm && typeof llm.probeUpstreamContextWindow === 'function' && llm.ready()) {
+    const tProbe = setTimeout(() => { llm.probeUpstreamContextWindow({ timeoutMs: 4000 }).catch(() => null); }, 800);
+    if (tProbe.unref) tProbe.unref();
+  }
   return server;
 }

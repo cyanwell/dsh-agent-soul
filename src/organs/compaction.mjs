@@ -14,6 +14,12 @@
 //   那两段才是这件东西的价值。
 
 import path from 'node:path';
+import {
+  buildTimelineSkeleton,
+  finalizeTimelineState,
+  renderTimelineCheckpoint,
+  CHECKPOINT_TIMELINE_FORMAT,
+} from '../agent/checkpoint-timeline.mjs';
 
 /** 摘要框的行首标记 —— 醒目的一个词，让后来的我一眼认出这是压缩产物。 */
 export const MARK = '> ⛬ 压缩索引（非原文）';
@@ -150,12 +156,36 @@ export function compactRange(store, sid, opts) {
 
   const at = new Date().toISOString().slice(0, 16).replace('T', ' ');
   const { topics, toolCalls } = topicsOf(store, sid, start, end);
-  const pointer = pointerText(sid, start, end, topics, toolCalls, at);
+  let pointer = pointerText(sid, start, end, topics, toolCalls, at);
+
+  if (o.format === CHECKPOINT_TIMELINE_FORMAT) {
+    const sliceFrames = frames.filter((f) => Number(f.seq) >= start && Number(f.seq) <= end);
+    const skeleton = buildTimelineSkeleton({
+      sessionId: sid,
+      toCompact: sliceFrames,
+      coveredFromSeq: start,
+      coveredToSeq: end,
+      tailStartSeq: null,
+      reason: 'soul_compact',
+      generatedAtMs: Date.now(),
+      opts: { keepRelational: o.keepRelational !== false },
+    });
+    const timelineState = finalizeTimelineState(skeleton, { keepRelational: o.keepRelational !== false });
+    pointer = renderTimelineCheckpoint(timelineState, { keepRelational: o.keepRelational !== false });
+  }
 
   // ★ 被压区间记在 meta 里 —— 事后能核对「哪些帧被换了」
   const frame = store.append(sid, 'event', {
     text: pointer,
-    meta: { kind: 'compaction.summary', start, end, topics, toolCalls, at },
+    meta: {
+      kind: 'compaction.summary',
+      ...(o.format === CHECKPOINT_TIMELINE_FORMAT ? { format: CHECKPOINT_TIMELINE_FORMAT } : {}),
+      start,
+      end,
+      topics,
+      toolCalls,
+      at,
+    },
   });
 
   return { ok: true, frame, pointer, start, end, topics, toolCalls };

@@ -1964,7 +1964,14 @@ async function callToolCore(name, args, ctx = {}) {
     const { compactRange } = await import('../organs/compaction.mjs');
     const sid = String(args.session || '');
     if (!sid) return '要给 session';
-    const r = compactRange(store(), sid, { start: args.start, end: args.end });
+    const sObj = store();
+    // 指定 start/end 或非原生检查点区间时，按新「线索 × 时间」格式生成并保持 meta 兼容（Design §6.1）
+    const r = compactRange(sObj, sid, {
+      start: args.start,
+      end: args.end,
+      format: 'thread-timeline-v1',
+      keepRelational: sObj.__cfg?.context?.checkpoint?.keepRelational !== false,
+    });
     if (!r.ok) return '压缩失败：' + r.err;
     return '已压 seq ' + r.start + '–' + r.end + '\n\n' + r.pointer;
   }
