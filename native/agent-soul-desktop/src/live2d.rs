@@ -3030,20 +3030,51 @@ pub fn render_live2d_stage_v24(
         }
     }
 
-    // SoulRig v4 帧率调度：聚焦时恢复 60fps(16ms) 丝滑渲染；失焦时优雅降频节电（口型播报 60ms，纯待机 320ms）
+    // SoulRig v4 节能帧率调度：严格响应 MotionMode（Off 绝不 60fps 空烧 GPU）与窗口失焦降频
     let focused = ui.ctx().input(|i| i.focused);
+    let motion_mode = crate::theme::active_motion_mode();
     let speaking_now = state.streaming_speaking
         || soulrig
             .as_deref()
             .is_some_and(SoulRigStageController::is_voice_playing);
-    let delay = if focused {
-        std::time::Duration::from_millis(16)
-    } else if speaking_now {
-        std::time::Duration::from_millis(60)
-    } else {
-        std::time::Duration::from_millis(320)
+    let has_active_fx = speaking_now
+        || !state.particles.is_empty()
+        || state.choreo.is_some()
+        || state.action_blend < 0.99
+        || state.theme_transition < 0.99
+        || state.pat_tilt.abs() > 0.01
+        || state.bounce.abs() > 0.01;
+    let delay_ms = match motion_mode {
+        crate::theme::MotionMode::Off => {
+            if speaking_now {
+                66
+            } else {
+                1000
+            }
+        }
+        crate::theme::MotionMode::Reduced => {
+            if focused && has_active_fx {
+                33
+            } else if focused {
+                120
+            } else if speaking_now {
+                80
+            } else {
+                360
+            }
+        }
+        crate::theme::MotionMode::Full => {
+            if focused {
+                16
+            } else if speaking_now {
+                66
+            } else {
+                320
+            }
+        }
     };
-    ui.ctx().request_repaint_after(delay);
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(delay_ms));
     (triggered_action, deck_action)
 }
 

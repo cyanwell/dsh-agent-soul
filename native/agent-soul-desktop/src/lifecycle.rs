@@ -815,14 +815,23 @@ impl Drop for GlobalHotkeyService {
 const WM_TRAY_CALLBACK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 #[cfg(windows)]
 const TRAY_ICON_UID: u32 = 1;
-const TRAY_TOOLTIP_TEXT: &str = "AgentSoul v4 · Alt+Space 灵犀唤起";
+const TRAY_TOOLTIP_TEXT: &str = "AgentSoul v2.5.0 · 后台待命";
 
 /// 原生系统托盘菜单动作（仅通过线程安全队列传递到主线程 `update()` 执行，绝不在 WndProc 中变更 egui 状态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    /// 左键单/双击托盘图标：隐藏或最小化时呼出置顶，前台显示时收进托盘。
+    ToggleMainWindow,
     FocusMainWindow,
+    HideToTray,
     ToggleFloatingCompanion,
+    OpenChat,
+    OpenStage,
+    OpenAurabot,
+    OpenThemeCenter,
+    CheckUpdate,
     CycleTheme,
+    RestartCore,
     RestartApp,
     ExitApp,
 }
@@ -833,17 +842,47 @@ pub const IDM_TRAY_THEME: u32 = 1003;
 pub const IDM_TRAY_EXIT: u32 = 1004;
 /// 使用 1007 与 dev 分支命令编号体系保持一致，绝不与其余托盘命令 ID 撞号。
 pub const IDM_TRAY_RESTART: u32 = 1007;
+pub const IDM_TRAY_HIDE: u32 = 1010;
+pub const IDM_TRAY_OPEN_CHAT: u32 = 1011;
+pub const IDM_TRAY_OPEN_STAGE: u32 = 1012;
+pub const IDM_TRAY_OPEN_AURABOT: u32 = 1013;
+pub const IDM_TRAY_OPEN_THEME_CENTER: u32 = 1014;
+pub const IDM_TRAY_CHECK_UPDATE: u32 = 1015;
+pub const IDM_TRAY_RESTART_CORE: u32 = 1016;
 
 pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
-    (IDM_TRAY_FOCUS, "显示 / 聚焦主窗口", TrayAction::FocusMainWindow),
+    (IDM_TRAY_FOCUS, "显示主窗口", TrayAction::FocusMainWindow),
+    (IDM_TRAY_HIDE, "隐藏到托盘", TrayAction::HideToTray),
     (
         IDM_TRAY_FLOATING,
-        "唤出 / 收起透明悬浮桌宠",
+        "呼出 / 收起悬浮桌宠",
         TrayAction::ToggleFloatingCompanion,
     ),
+    (IDM_TRAY_OPEN_CHAT, "打开对话空间", TrayAction::OpenChat),
+    (IDM_TRAY_OPEN_STAGE, "打开灵境舞台", TrayAction::OpenStage),
+    (
+        IDM_TRAY_OPEN_AURABOT,
+        "打开 AuraBot 工坊",
+        TrayAction::OpenAurabot,
+    ),
+    (
+        IDM_TRAY_OPEN_THEME_CENTER,
+        "打开主题中心",
+        TrayAction::OpenThemeCenter,
+    ),
     (IDM_TRAY_THEME, "切换视觉主题", TrayAction::CycleTheme),
+    (IDM_TRAY_CHECK_UPDATE, "检查更新", TrayAction::CheckUpdate),
+    (
+        IDM_TRAY_RESTART_CORE,
+        "重启 Core 引擎",
+        TrayAction::RestartCore,
+    ),
     (IDM_TRAY_RESTART, "重启 AgentSoul", TrayAction::RestartApp),
-    (IDM_TRAY_EXIT, "退出 AgentSoul", TrayAction::ExitApp),
+    (
+        IDM_TRAY_EXIT,
+        "退出 AgentSoul（彻底关闭）",
+        TrayAction::ExitApp,
+    ),
 ];
 
 pub fn tray_command_id_to_action(cmd_id: u32) -> Option<TrayAction> {
@@ -866,7 +905,15 @@ fn enqueue_tray_action(action: TrayAction) {
     if let Ok(mut queue) = lock.lock() {
         queue.push_back(action);
     }
-    if action == TrayAction::FocusMainWindow {
+    if matches!(
+        action,
+        TrayAction::FocusMainWindow
+            | TrayAction::OpenChat
+            | TrayAction::OpenStage
+            | TrayAction::OpenAurabot
+            | TrayAction::OpenThemeCenter
+            | TrayAction::CheckUpdate
+    ) {
         TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
         let _ = focus_current_process_native_window();
     }
@@ -908,7 +955,7 @@ unsafe fn show_tray_context_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     let _menu_guard = PopupMenuGuard(hmenu);
 
     for &(cmd_id, label, action) in TRAY_MENU_ITEMS {
-        if action == TrayAction::RestartApp {
+        if matches!(action, TrayAction::OpenChat | TrayAction::RestartCore) {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         }
         let wide = encode_utf16_nul(label);
@@ -952,7 +999,7 @@ unsafe extern "system" fn tray_host_wnd_proc(
         WM_TRAY_CALLBACK => {
             let ev = (lparam as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                enqueue_tray_action(TrayAction::FocusMainWindow);
+                enqueue_tray_action(TrayAction::ToggleMainWindow);
             } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_tray_context_menu(hwnd);
             }
@@ -1025,6 +1072,7 @@ unsafe fn create_tray_hicon(
 
 pub struct SystemTrayIcon {
     active: bool,
+    last_tooltip: String,
     #[cfg(windows)]
     hwnd_raw: usize,
     #[cfg(windows)]
@@ -1035,6 +1083,7 @@ impl SystemTrayIcon {
     pub fn disabled() -> Self {
         Self {
             active: false,
+            last_tooltip: String::new(),
             #[cfg(windows)]
             hwnd_raw: 0,
             #[cfg(windows)]
@@ -1149,6 +1198,7 @@ impl SystemTrayIcon {
                 Ok(handle) => match ready_rx.recv_timeout(Duration::from_millis(1200)) {
                     Ok((true, hwnd_raw)) if hwnd_raw != 0 => Self {
                         active: true,
+                        last_tooltip: TRAY_TOOLTIP_TEXT.to_string(),
                         hwnd_raw,
                         worker: Some(handle),
                     },
@@ -1202,6 +1252,42 @@ impl SystemTrayIcon {
     #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// 仅当新悬停气泡文案与上次不同时才下发 Win32 `Shell_NotifyIconW(NIM_MODIFY)`，零无效系统调用。
+    /// 返回 `true` 表示本次确实触发了文案变更更新。
+    pub fn update_tooltip(&mut self, text: &str) -> bool {
+        let clean = text.trim();
+        if clean.is_empty() || self.last_tooltip == clean {
+            return false;
+        }
+        self.last_tooltip = clean.to_string();
+        if !self.active {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if self.hwnd_raw != 0 {
+                use std::mem::{size_of, zeroed};
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::Shell::{
+                    Shell_NotifyIconW, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW,
+                };
+                unsafe {
+                    let mut nid: NOTIFYICONDATAW = zeroed();
+                    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = self.hwnd_raw as HWND;
+                    nid.uID = TRAY_ICON_UID;
+                    nid.uFlags = NIF_TIP;
+                    let tip_utf16: Vec<u16> = clean.encode_utf16().collect();
+                    let max_copy = tip_utf16.len().min(nid.szTip.len().saturating_sub(1));
+                    nid.szTip[..max_copy].copy_from_slice(&tip_utf16[..max_copy]);
+                    nid.szTip[max_copy] = 0;
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -1884,19 +1970,47 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 3. 验证托盘右键菜单 5 项命令 ID 映射（含「重启 AgentSoul」）、UTF-16 NUL 结尾与零豆腐块
-        assert_eq!(TRAY_MENU_ITEMS.len(), 5);
+        // 3. 验证生产级托盘右键菜单 12 项命令 ID 映射、UTF-16 NUL 结尾、零豆腐块与动态 Tooltip 去重
+        assert_eq!(TRAY_MENU_ITEMS.len(), 12);
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FOCUS),
             Some(TrayAction::FocusMainWindow)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_HIDE),
+            Some(TrayAction::HideToTray)
         );
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FLOATING),
             Some(TrayAction::ToggleFloatingCompanion)
         );
         assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_CHAT),
+            Some(TrayAction::OpenChat)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_STAGE),
+            Some(TrayAction::OpenStage)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_AURABOT),
+            Some(TrayAction::OpenAurabot)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_THEME_CENTER),
+            Some(TrayAction::OpenThemeCenter)
+        );
+        assert_eq!(
             tray_command_id_to_action(IDM_TRAY_THEME),
             Some(TrayAction::CycleTheme)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_CHECK_UPDATE),
+            Some(TrayAction::CheckUpdate)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_RESTART_CORE),
+            Some(TrayAction::RestartCore)
         );
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_RESTART),
@@ -1907,6 +2021,13 @@ mod tests {
             Some(TrayAction::ExitApp)
         );
         assert_eq!(tray_command_id_to_action(9999), None);
+        let mut tray = SystemTrayIcon::disabled();
+        assert!(tray.update_tooltip("AgentSoul v2.5.0 · 在线 (延迟 8ms)"));
+        assert!(
+            !tray.update_tooltip("AgentSoul v2.5.0 · 在线 (延迟 8ms)"),
+            "identical tooltip text must be deduplicated without redundant Shell_NotifyIconW"
+        );
+        assert!(tray.update_tooltip("AgentSoul v2.5.0 · 后台待命"));
         for &(_, label, _) in TRAY_MENU_ITEMS {
             let wide = encode_utf16_nul(label);
             assert_eq!(wide.last(), Some(&0u16));

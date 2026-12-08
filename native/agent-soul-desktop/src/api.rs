@@ -32,7 +32,7 @@ use crate::models::{
     ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
     ThemeOverridesRemoteDto, ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse,
     ToolOutputResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
-    ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse, ModelOverridePayload,
+    ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -1733,13 +1733,15 @@ impl ApiHub {
     pub fn save_provider_models_structured(
         &self,
         provider: String,
-        models: Vec<ModelOverridePayload>,
+        models: Vec<String>,
         model_overrides: serde_json::Map<String, Value>,
     ) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
+            // ★ models 固定传纯字符串数组，详细能力覆写放 modelOverrides：
+            //   新 Core (v2.5+) 两者合并写入完整结构化能力；旧 Core (v2.4.x) 也绝不会把对象转成 "[object Object]"
             let body = json!({
                 "provider": provider,
                 "models": models,

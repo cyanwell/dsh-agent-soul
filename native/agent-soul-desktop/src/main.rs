@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"]
 
 mod affective;
 #[cfg(test)]
@@ -709,8 +710,14 @@ struct AgentSoulApp {
     prefs_dir: PathBuf,
     api: ApiHub,
     lifecycle: CoreLifecycle,
+    /// 用户点击「稍后」临时隐藏后台旧 Core 版本错配自愈横幅
+    core_mismatch_dismissed: bool,
     /// 关窗确认弹框是否正在显示（点 X 且行为设为每次询问时置 true）
     close_prompt_open: bool,
+    /// 主窗口是否已主动隐藏到系统托盘（用于零能耗休眠、15s 低功耗心跳与托盘左键显隐切换）
+    hidden_to_tray: bool,
+    /// 上一帧是否处于隐藏/最小化休眠态（恢复到前台时自动补发一次实时遥测刷新）
+    was_sleeping_in_tray: bool,
     /// 放行标志：确认彻底退出 / 托盘退出 / 自动更新退出时置 true，避免再次被 CancelClose 拦截
     allow_close: bool,
     /// 点击 X 时的持久化行为偏好（默认 Ask 每次询问，可选记住隐藏到托盘或彻底退出）
@@ -880,7 +887,10 @@ impl AgentSoulApp {
             prefs_dir,
             api,
             lifecycle,
+            core_mismatch_dismissed: false,
             close_prompt_open: false,
+            hidden_to_tray: false,
+            was_sleeping_in_tray: false,
             allow_close: false,
             close_behavior,
             close_prompt_remember: false,
@@ -960,15 +970,52 @@ impl AgentSoulApp {
         self.api.fetch_ledger_stats();
     }
 
-    fn restart_or_probe_core(&mut self) {
+    /// 返回后台运行中的 Core 版本与当前桌面端 `APP_VERSION` 是否错配（若错配则返回旧 Core 的规范化版本串）。
+    fn core_version_mismatch(&self) -> Option<String> {
+        if !self.online {
+            return None;
+        }
+        let raw_core = self
+            .health
+            .as_ref()
+            .and_then(|h| h.version.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let core_norm = raw_core.trim_start_matches(['v', 'V']);
+        let app_norm = APP_VERSION.trim().trim_start_matches(['v', 'V']);
+        if core_norm.is_empty() || core_norm.eq_ignore_ascii_case(app_norm) {
+            None
+        } else {
+            Some(core_norm.to_string())
+        }
+    }
+
+    /// 一键平滑升级/重启 Core：
+    /// 无论当前是自托管 Core 还是外部接管的旧版 Core，都先发送优雅关闭，短暂等待端口释放，
+    /// 再拉起最新 `app/current.txt` (`v2.5.0`) 的托管 Core 并触发自动重连与全量刷新。
+    fn upgrade_restart_core(&mut self) {
+        self.api.request_graceful_shutdown_blocking();
         if self.lifecycle.is_spawned_by_self() {
-            self.api.request_graceful_shutdown_blocking();
             self.lifecycle.shutdown_if_managed();
-            self.lifecycle = CoreLifecycle::spawn_managed(&self.cfg);
-            self.online = false;
-            self.api.fetch_health();
-            self.api.fetch_status();
-            self.show_toast("已重新拉起托管 Core 进程，正在恢复连接…", true);
+        } else {
+            // 给外部旧 Core 留出优雅关闭与释放 7310 端口的缓冲时间
+            std::thread::sleep(Duration::from_millis(450));
+        }
+        self.lifecycle = CoreLifecycle::spawn_managed(&self.cfg);
+        self.online = false;
+        self.core_mismatch_dismissed = false;
+        self.update_ui.check_error = None;
+        self.api.fetch_health();
+        self.api.fetch_status();
+        self.show_toast(
+            format!("正在平滑重启 Core 并切换至最新 v{APP_VERSION}，连接恢复后自动刷新…"),
+            true,
+        );
+    }
+
+    fn restart_or_probe_core(&mut self) {
+        if self.lifecycle.is_spawned_by_self() || self.core_version_mismatch().is_some() {
+            self.upgrade_restart_core();
         } else {
             self.sync_realtime_now();
             self.show_toast(
@@ -976,6 +1023,118 @@ impl AgentSoulApp {
                 true,
             );
         }
+    }
+
+    /// 后台旧 Core 版本错配自愈横幅（位于顶栏下方、主内容区之前，全 8 主题语义适配）。
+    fn render_core_version_mismatch_banner(&mut self, ctx: &egui::Context) {
+        if self.core_mismatch_dismissed {
+            return;
+        }
+        let Some(core_ver) = self.core_version_mismatch() else {
+            return;
+        };
+        let tp = active_palette();
+        let bg = palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, 242);
+        let border = palette::with_alpha(tp.semantic_warn, 175);
+        let mut do_upgrade = false;
+        let mut do_dismiss = false;
+
+        egui::TopBottomPanel::top("core_version_mismatch_banner")
+            .frame(
+                Frame::NONE
+                    .fill(bg)
+                    .inner_margin(Margin::symmetric(16, 7))
+                    .stroke(Stroke::new(1.0_f32, border)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    ui_kit::semantic_badge(
+                        ui,
+                        &tp,
+                        format!("Core v{core_ver} ≠ v{APP_VERSION}").as_str(),
+                        tp.semantic_warn,
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "检测到后台 Core 仍为旧版 v{core_ver}，可能缺少 v{APP_VERSION} 新接口（更新检测 / 模型能力覆写等）。"
+                        ))
+                        .size(theme::scaled_px(theme::type_scale::CAPTION))
+                        .color(tp.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui_kit::interactive_chip(ui, &tp, "稍后", false, tp.text_secondary)
+                            .clicked()
+                        {
+                            do_dismiss = true;
+                        }
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::RefreshSync),
+                            &format!("一键平滑重启 Core 切至 v{APP_VERSION}"),
+                            tp.semantic_warn,
+                            true,
+                            self.elapsed,
+                        )
+                        .on_hover_text("优雅退出旧后台 Core 并立即拉起最新托管 Core 自动重连")
+                        .clicked()
+                        {
+                            do_upgrade = true;
+                        }
+                    });
+                });
+            });
+
+        if do_upgrade {
+            self.upgrade_restart_core();
+        } else if do_dismiss {
+            self.core_mismatch_dismissed = true;
+        }
+    }
+
+    /// 隐藏主窗口至系统托盘并进入零能耗休眠态。
+    fn hide_to_tray(&mut self, ctx: &egui::Context, silent: bool) {
+        self.hidden_to_tray = true;
+        self.allow_close = false;
+        self.close_prompt_open = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.sync_tray_tooltip();
+        if !silent {
+            self.show_toast("已最小化到系统托盘（点托盘图标或 Alt+Space 唤回）", true);
+        }
+        ctx.request_repaint();
+    }
+
+    /// 从系统托盘或最小化态唤回并置顶聚焦主窗口，若此前处于休眠则立刻恢复正常心跳并刷新当前页。
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        let was_hidden = self.hidden_to_tray || self.was_sleeping_in_tray;
+        self.hidden_to_tray = false;
+        self.was_sleeping_in_tray = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.sync_tray_tooltip();
+        if was_hidden {
+            self.sync_realtime_now();
+        }
+        ctx.request_repaint();
+    }
+
+    /// 根据当前在线态、延迟、休眠态与新版本发现状态，去重同步 Win32 托盘悬停 Tooltip。
+    fn sync_tray_tooltip(&mut self) {
+        let upd_ver = if self.update_ui.has_available_update() {
+            self.update_ui.latest_version_str()
+        } else {
+            None
+        };
+        let tip = format_tray_tooltip(
+            self.online,
+            self.last_latency_ms,
+            self.hidden_to_tray || self.was_sleeping_in_tray,
+            upd_ver,
+        );
+        self.tray_icon.update_tooltip(&tip);
     }
 
     fn open_theme_center(&mut self) {
@@ -1952,9 +2111,7 @@ impl AgentSoulApp {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             } else {
-                self.allow_close = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                self.show_toast("已最小化到系统托盘（点托盘图标或 Alt+Space 唤回）", true);
+                self.hide_to_tray(ctx, false);
             }
         }
     }
@@ -2560,6 +2717,7 @@ impl AgentSoulApp {
                 | ApiExtEvent::ProviderModelsSaved(Ok(ref v))
                     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) =>
                 {
+                    self.settings.flush_pending_requests(&self.api);
                     self.api.fetch_llm_providers();
                     self.api.fetch_models();
                     if !self.settings.selected_provider.trim().is_empty() {
@@ -2809,15 +2967,19 @@ impl AgentSoulApp {
         }
     }
 
-    fn poll_periodic(&mut self) {
-        if self.last_poll.elapsed() < self.recovery.poll_interval() {
+    fn poll_periodic(&mut self, sleeping: bool) {
+        let interval = if sleeping && self.online {
+            Duration::from_secs(15)
+        } else {
+            self.recovery.poll_interval()
+        };
+        if self.last_poll.elapsed() < interval {
             return;
         }
         self.last_poll = Instant::now();
         self.api.fetch_health();
-        if !self.online {
-            // Core 冷启动/离线阶段每 1 秒仅快速探活 /api/health，避免重复制造 10061 错误风暴；
-            // 一旦就绪立即在 HealthTransition::BecameOnline 自动全量重刷当前页。
+        if !self.online || sleeping {
+            // 离线冷启动阶段或主窗隐藏至托盘休眠时，仅发轻量 /api/health 心跳，零后台多路轮询风暴
             return;
         }
         match self.tab {
@@ -6826,21 +6988,16 @@ impl eframe::App for AgentSoulApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.elapsed += dt;
-        self.spring_pool.tick_and_request_repaint(ctx, dt);
         self.drain_api_events(ctx);
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
             self.show_toast(msg, ok);
         }
         self.drain_floating_companion_cmds(ctx);
-        self.poll_periodic();
 
         // 1. 消费全局 Alt+Space 热键 / 应用内 Alt+Space / 关闭拦截 / 系统托盘左键与原生右键菜单 / 全局快捷键
         if self.hotkey_service.take_triggered() {
             self.open_lingxi_launcher();
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            ctx.request_repaint();
+            self.restore_from_tray(ctx);
         }
         // 拦截点击窗口右上角 X：按持久化偏好选择每次询问、直接隐藏到托盘或放行彻底退出
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -6853,10 +7010,7 @@ impl eframe::App for AgentSoulApp {
                     }
                     CloseWindowBehavior::HideToTray => {
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                        self.allow_close = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                        self.show_toast("已最小化到系统托盘（点托盘图标或 Alt+Space 唤回）", true);
-                        ctx.request_repaint();
+                        self.hide_to_tray(ctx, false);
                     }
                     CloseWindowBehavior::Ask => {
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -6885,25 +7039,55 @@ impl eframe::App for AgentSoulApp {
             ctx.request_repaint();
         }
         if self.tray_icon.take_activate_requested() {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            ctx.request_repaint();
+            self.restore_from_tray(ctx);
         }
+        let main_focused_now = ctx.input(|i| i.focused);
+        let minimized_now = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         for tray_action in self.tray_icon.drain_actions() {
             match tray_action {
+                TrayAction::ToggleMainWindow => {
+                    if self.hidden_to_tray || minimized_now || !main_focused_now {
+                        self.restore_from_tray(ctx);
+                    } else {
+                        self.hide_to_tray(ctx, true);
+                    }
+                }
                 TrayAction::FocusMainWindow => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    ctx.request_repaint();
+                    self.restore_from_tray(ctx);
+                }
+                TrayAction::HideToTray => {
+                    self.hide_to_tray(ctx, true);
                 }
                 TrayAction::ToggleFloatingCompanion => {
                     self.toggle_floating_companion(ctx);
                 }
+                TrayAction::OpenChat => {
+                    self.restore_from_tray(ctx);
+                    self.switch_to_tab(WorkspaceTab::Chat);
+                }
+                TrayAction::OpenStage => {
+                    self.restore_from_tray(ctx);
+                    self.switch_to_tab(WorkspaceTab::Stage);
+                }
+                TrayAction::OpenAurabot => {
+                    self.restore_from_tray(ctx);
+                    self.switch_to_tab(WorkspaceTab::Events);
+                }
+                TrayAction::OpenThemeCenter => {
+                    self.restore_from_tray(ctx);
+                    self.open_theme_center();
+                }
+                TrayAction::CheckUpdate => {
+                    self.restore_from_tray(ctx);
+                    let act = self.update_ui.request_force_check();
+                    self.apply_update_ui_actions(ctx, vec![act]);
+                }
                 TrayAction::CycleTheme => {
                     let next = active_theme().next();
                     self.apply_and_persist_theme(ctx, next);
+                }
+                TrayAction::RestartCore => {
+                    self.upgrade_restart_core();
                 }
                 TrayAction::RestartApp => {
                     self.request_app_restart(ctx);
@@ -6915,66 +7099,134 @@ impl eframe::App for AgentSoulApp {
                 }
             }
         }
+
+        // 1b. 检测托盘隐藏/最小化休眠态：15s 低功耗心跳 + 挂起主窗 UI 与 Live2D/粒子渲染
+        let main_sleeping =
+            self.hidden_to_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.was_sleeping_in_tray && !main_sleeping {
+            self.was_sleeping_in_tray = false;
+            self.sync_realtime_now();
+        } else {
+            self.was_sleeping_in_tray = main_sleeping;
+        }
+        self.poll_periodic(main_sleeping);
+        self.sync_tray_tooltip();
+
         // v2.5 无痛更新心跳：启动 5s 后静默检测一次 + 下载期间 400ms 轮询进度
         let upd_tick_actions = self.update_ui.tick(self.online);
         if !upd_tick_actions.is_empty() {
             self.apply_update_ui_actions(ctx, upd_tick_actions);
         }
+
+        let motion_mode = theme::active_motion_mode();
+        if main_sleeping {
+            // 主窗口隐藏到托盘或最小化时进入真正零能耗休眠：
+            // 仅在悬浮桌宠仍开启时驱动悬浮视口，主窗口跳过全部 UI/Live2D/粒子更新与绘制
+            let floating_active_60fps = if self.floating_companion_open {
+                self.render_floating_companion_viewport(ctx, dt, false);
+                self.floating_bridge
+                    .lock()
+                    .ok()
+                    .is_some_and(|st| st.last_active_60fps)
+            } else {
+                false
+            };
+            let interval_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+                hidden_or_minimized: true,
+                floating_companion_open: self.floating_companion_open,
+                floating_active_60fps,
+                focused: false,
+                motion_mode,
+                springs_or_morph_active: false,
+                is_stage_tab: false,
+                chat_rig_visible: false,
+                active_rig_motion: false,
+                speaking: self.chat.is_streaming_output(),
+                voice_playing: self.soulrig.is_voice_playing(),
+                online: self.online,
+                update_downloading: self.update_ui.is_downloading_or_verifying(),
+                auto_check_pending: !self.update_ui.auto_check_dispatched,
+                toast_active: false,
+            });
+            if let Some(ms) = interval_ms {
+                if ms == 0 {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(ms));
+                }
+            }
+            return;
+        }
+
         self.handle_global_shortcuts(ctx);
         if let Some(new_theme) = self.settings.take_pending_theme_change() {
             self.apply_and_persist_theme(ctx, new_theme);
         }
 
-        // 2. 驱动 Live2D / SoulRig 流式口型能量、AffectiveDirector 6 态声画情绪闭环、轻语气泡与主动记忆线索
-        self.chat.tick_speech_energy(dt);
+        // 2. 按需驱动 Live2D / SoulRig 流式口型能量与 AffectiveDirector（纯静态管理页跳过离屏骨骼/粒子步进）
         let speaking = self.chat.is_streaming_output();
-        let speech_energy = self.chat.streaming_speech_energy();
-        self.live2d_state
-            .drive_streaming_lip_sync(speaking, speech_energy, dt);
-        self.chat.affective.set_zen_mode(self.chat.zen_mode);
-        self.chat
-            .affective
-            .on_tts_speaking(self.soulrig.is_voice_playing());
-        self.chat.affective.advance(dt);
-        if let Some(dir) = self.chat.affective.take_directive() {
-            self.live2d_state.set_action(dir.action);
-            if let Some(motion_id) = dir.motion_id {
-                let _ = self.soulrig.play_motion(motion_id);
-            }
-            if let Some(w) = dir.whisper {
-                if !self.soulrig.is_voice_playing() {
-                    self.live2d_state.show_bubble_silent(w, 4.4);
+        let voice_playing = self.soulrig.is_voice_playing();
+        let chat_rig_visible = self.tab == WorkspaceTab::Chat
+            && self.chat.inspector.open
+            && self.chat.inspector.active_tab
+                == workspace::right_inspector::InspectorTab::SoulRig
+            && (self.soulrig.is_render_active() || self.stage_ctrl.active_actor().is_some());
+        let avatar_or_stage_active = self.tab == WorkspaceTab::Stage
+            || self.companion_mode
+            || self.floating_companion_open
+            || self.hero_morph.active
+            || chat_rig_visible
+            || speaking
+            || voice_playing;
+
+        if avatar_or_stage_active {
+            self.chat.tick_speech_energy(dt);
+            let speech_energy = self.chat.streaming_speech_energy();
+            self.live2d_state
+                .drive_streaming_lip_sync(speaking, speech_energy, dt);
+            self.chat.affective.set_zen_mode(self.chat.zen_mode);
+            self.chat.affective.on_tts_speaking(voice_playing);
+            self.chat.affective.advance(dt);
+            if let Some(dir) = self.chat.affective.take_directive() {
+                self.live2d_state.set_action(dir.action);
+                if let Some(motion_id) = dir.motion_id {
+                    let _ = self.soulrig.play_motion(motion_id);
+                }
+                if let Some(w) = dir.whisper {
+                    if !voice_playing {
+                        self.live2d_state.show_bubble_silent(w, 4.4);
+                    }
                 }
             }
-        }
-        self.soulrig
-            .set_affective_modulation(self.chat.affective.current_modulation());
-        // 同步最新口型与声画情绪至 StageController，供 Chat 右翼活体舞台无缝继承
-        {
-            let tp_sync = active_palette();
-            let mut sync_mod = self.chat.affective.current_modulation();
-            sync_mod.blush_boost =
-                sync_mod.blush_boost.max(self.live2d_state.blush_alpha.clamp(0.0, 1.0));
-            if matches!(
-                self.live2d_state.action,
-                Live2DAction::Happy | Live2DAction::Butterfly
-            ) {
-                sync_mod.smile_boost = sync_mod.smile_boost.max(0.85);
+            self.soulrig
+                .set_affective_modulation(self.chat.affective.current_modulation());
+            // 同步最新口型与声画情绪至 StageController，供 Chat 右翼活体舞台无缝继承
+            {
+                let tp_sync = active_palette();
+                let mut sync_mod = self.chat.affective.current_modulation();
+                sync_mod.blush_boost =
+                    sync_mod.blush_boost.max(self.live2d_state.blush_alpha.clamp(0.0, 1.0));
+                if matches!(
+                    self.live2d_state.action,
+                    Live2DAction::Happy | Live2DAction::Butterfly
+                ) {
+                    sync_mod.smile_boost = sync_mod.smile_boost.max(0.85);
+                }
+                let sync_in = stage::StageAffectiveInput::from_live2d(
+                    ctx.cumulative_pass_nr().max(1),
+                    dt,
+                    &self.live2d_state,
+                    self.chat.affective.current_state(),
+                    sync_mod,
+                    self.chat.zen_mode,
+                    &tp_sync,
+                    stage::BottomFeather::NONE,
+                );
+                self.stage_ctrl.sync_companion_input(&sync_in);
             }
-            let sync_in = stage::StageAffectiveInput::from_live2d(
-                ctx.cumulative_pass_nr().max(1),
-                dt,
-                &self.live2d_state,
-                self.chat.affective.current_state(),
-                sync_mod,
-                self.chat.zen_mode,
-                &tp_sync,
-                stage::BottomFeather::NONE,
-            );
-            self.stage_ctrl.sync_companion_input(&sync_in);
         }
         if let Some(whisper) = self.chat.take_pending_companion_whisper() {
-            if !self.soulrig.is_voice_playing() {
+            if !voice_playing {
                 self.live2d_state.show_bubble_silent(whisper, 5.2);
             }
         }
@@ -6985,20 +7237,6 @@ impl eframe::App for AgentSoulApp {
             self.show_toast(msg, ok);
             true
         }) {}
-        // 流式输出期间由 ApiHub 事件到达时即刻唤醒，不再无节制每帧空转 100% CPU/GPU
-        // （仅在极低频保底刷新心跳动画，实际令牌流仍由 SSE 到达瞬间零延迟重绘）
-        if speaking {
-            let ms = if self.tab == WorkspaceTab::Chat
-                && self.chat.inspector.open
-                && self.chat.inspector.active_tab
-                    == workspace::right_inspector::InspectorTab::SoulRig
-            {
-                33
-            } else {
-                80
-            };
-            ctx.request_repaint_after(Duration::from_millis(ms));
-        }
         if let Some(cue) = self.live2d_state.take_clicked_proactive_cue() {
             if self.companion_mode {
                 self.toggle_companion_mode(ctx);
@@ -7014,8 +7252,7 @@ impl eframe::App for AgentSoulApp {
             self.handle_stage_shortcuts(ctx);
         }
 
-        // ── 一镜到底统一弹簧引擎步进（六层体检 ModalPop + 方向 Tab + 240ms 换肤 + 提案 A 镜头推移） ──
-        let motion_mode = theme::active_motion_mode();
+        // ── 一镜到底统一弹簧引擎单次步进（消灭每帧重复 tick 导致的 2x 物理失真与多余算力消耗） ──
         let target_layer_pop = if self.focused_dim.is_some() { 1.0 } else { 0.0 };
         let layer_cfg = if self.focused_dim.is_some() {
             ui_motion::SpringConfig::MODAL_POP
@@ -7063,49 +7300,45 @@ impl eframe::App for AgentSoulApp {
         self.live2d_state.hero_morph_overlay_active =
             hero_morph_active && motion_mode == theme::MotionMode::Full;
 
+        if let Some(t) = &self.toast {
+            if Instant::now() > t.until {
+                self.toast = None;
+            }
+        }
+
         let main_focused = ctx.input(|i| i.focused);
-        let chat_rig_visible = self.tab == WorkspaceTab::Chat
-            && self.chat.inspector.open
-            && self.chat.inspector.active_tab
-                == workspace::right_inspector::InspectorTab::SoulRig
-            && (self.soulrig.is_render_active() || self.stage_ctrl.active_actor().is_some());
         let floating_active_60fps = self.floating_companion_open
             && self
                 .floating_bridge
                 .lock()
                 .ok()
                 .is_some_and(|st| st.last_active_60fps);
-
-        if springs_active || hero_morph_active || self.theme_xfade.active {
-            ctx.request_repaint();
-        } else if (chat_rig_visible && main_focused) || floating_active_60fps {
-            // MotionMode::Off 下静止角色不强行 30fps 空转，仅在说话/交互/活跃切片时唤醒
-            let active_rig_motion = floating_active_60fps
-                || self.soulrig.is_voice_playing()
-                || speaking
-                || self.stage_ctrl.needs_continuous_60fps();
-            if active_rig_motion {
-                ctx.request_repaint_after(Duration::from_millis(16));
-            } else if motion_mode != theme::MotionMode::Off {
-                ctx.request_repaint_after(Duration::from_millis(33));
-            }
-        } else if self.floating_companion_open && motion_mode != theme::MotionMode::Off {
-            ctx.request_repaint_after(Duration::from_millis(66));
-        } else if chat_rig_visible && (self.soulrig.is_voice_playing() || speaking) {
-            ctx.request_repaint_after(Duration::from_millis(60));
-        } else if chat_rig_visible && motion_mode != theme::MotionMode::Off {
-            ctx.request_repaint_after(Duration::from_millis(240));
-        } else if self.soulrig.is_voice_playing() {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        } else if !self.online || self.update_ui.is_downloading_or_verifying() {
-            ctx.request_repaint_after(Duration::from_millis(400));
-        } else if !self.update_ui.auto_check_dispatched {
-            ctx.request_repaint_after(Duration::from_millis(1000));
-        }
-
-        if let Some(t) = &self.toast {
-            if Instant::now() > t.until {
-                self.toast = None;
+        let active_rig_motion = floating_active_60fps
+            || voice_playing
+            || speaking
+            || self.stage_ctrl.needs_continuous_60fps();
+        let repaint_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            hidden_or_minimized: false,
+            floating_companion_open: self.floating_companion_open,
+            floating_active_60fps,
+            focused: main_focused,
+            motion_mode,
+            springs_or_morph_active: springs_active || hero_morph_active || self.theme_xfade.active,
+            is_stage_tab: self.tab == WorkspaceTab::Stage || self.companion_mode,
+            chat_rig_visible,
+            active_rig_motion,
+            speaking,
+            voice_playing,
+            online: self.online,
+            update_downloading: self.update_ui.is_downloading_or_verifying(),
+            auto_check_pending: !self.update_ui.auto_check_dispatched,
+            toast_active: self.toast.is_some(),
+        });
+        if let Some(ms) = repaint_ms {
+            if ms == 0 {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(ms));
             }
         }
 
@@ -7127,6 +7360,7 @@ impl eframe::App for AgentSoulApp {
         let zen_active = self.tab == WorkspaceTab::Chat && self.chat.zen_mode;
         if !zen_active {
             self.render_top_chrome(ctx, dt);
+            self.render_core_version_mismatch_banner(ctx);
             self.render_bottom_chrome(ctx);
         }
 
@@ -9032,4 +9266,198 @@ mod v25_modal_guard_tests {
         }
         assert!(!red_morph.active, "Reduced 模式 90ms 淡入后必须收敛休眠");
     }
+
+    #[test]
+    fn test_v25_idle_repaint_budget_and_tray_tooltip_tiers() {
+        // 1. 隐藏到托盘且无悬浮桌宠：进入 >= 1000ms 零能耗休眠档
+        let tray_sleep = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            hidden_or_minimized: true,
+            online: true,
+            ..Default::default()
+        });
+        assert!(tray_sleep.is_some_and(|ms| ms >= 1000));
+
+        // 2. 隐藏到托盘但悬浮桌宠活跃 60fps：仅悬浮视口保持 16ms
+        let tray_floating = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            hidden_or_minimized: true,
+            floating_companion_open: true,
+            floating_active_60fps: true,
+            online: true,
+            ..Default::default()
+        });
+        assert_eq!(tray_floating, Some(16));
+
+        // 3. 窗口聚焦但处于静态管理页且无弹簧/流式/下载：>= 1000ms 低频节能，杜绝空刷 GPU
+        let static_idle = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: true,
+            motion_mode: theme::MotionMode::Full,
+            online: true,
+            ..Default::default()
+        });
+        assert!(static_idle.is_some_and(|ms| ms >= 1000));
+
+        // 4. 窗口失焦且非流式：自动降频（静态页 >= 1000ms，灵境舞台降到 ~240ms 低功耗）
+        let unfocused_static = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: false,
+            motion_mode: theme::MotionMode::Full,
+            online: true,
+            ..Default::default()
+        });
+        assert!(unfocused_static.is_some_and(|ms| ms >= 1000));
+        let unfocused_stage = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: false,
+            is_stage_tab: true,
+            motion_mode: theme::MotionMode::Full,
+            online: true,
+            ..Default::default()
+        });
+        assert!(unfocused_stage.is_some_and(|ms| ms >= 120));
+
+        // 5. 活跃弹簧 / 活跃灵境动作：满血 0ms 或 <= 16ms (60fps)
+        let spring_hot = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: true,
+            springs_or_morph_active: true,
+            online: true,
+            ..Default::default()
+        });
+        assert_eq!(spring_hot, Some(0));
+        let stage_hot = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: true,
+            is_stage_tab: true,
+            active_rig_motion: true,
+            motion_mode: theme::MotionMode::Full,
+            online: true,
+            ..Default::default()
+        });
+        assert!(stage_hot.is_some_and(|ms| ms <= 16));
+
+        // 6. MotionMode::Off 聚焦静态舞台：绝不空烧 60fps
+        let off_stage = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: true,
+            is_stage_tab: true,
+            motion_mode: theme::MotionMode::Off,
+            online: true,
+            ..Default::default()
+        });
+        assert!(off_stage.is_some_and(|ms| ms >= 1000));
+
+        // 7. 动态托盘 Tooltip 格式化验证
+        assert!(format_tray_tooltip(true, Some(9), false, None).contains("在线 (延迟 9ms)"));
+        assert!(format_tray_tooltip(true, Some(9), true, None).contains("后台待命"));
+        assert!(format_tray_tooltip(true, Some(9), false, Some("2.6.0")).contains("发现新版本 v2.6.0"));
+        assert!(format_tray_tooltip(false, None, false, None).contains("连接中"));
+    }
+}
+
+/// 动态托盘悬停 Tooltip 格式化（纯简体中文、零 Emoji/豆腐块）。
+fn format_tray_tooltip(
+    online: bool,
+    latency_ms: Option<u64>,
+    sleeping_in_tray: bool,
+    available_update_ver: Option<&str>,
+) -> String {
+    if let Some(ver) = available_update_ver.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("AgentSoul v{APP_VERSION} · 发现新版本 v{ver}");
+    }
+    if !online {
+        return format!("AgentSoul v{APP_VERSION} · 连接中");
+    }
+    if sleeping_in_tray {
+        if let Some(ms) = latency_ms {
+            format!("AgentSoul v{APP_VERSION} · 后台待命 (延迟 {ms}ms)")
+        } else {
+            format!("AgentSoul v{APP_VERSION} · 后台待命")
+        }
+    } else if let Some(ms) = latency_ms {
+        format!("AgentSoul v{APP_VERSION} · 在线 (延迟 {ms}ms)")
+    } else {
+        format!("AgentSoul v{APP_VERSION} · 在线")
+    }
+}
+
+/// 分级动态帧率门控输入快照（纯数据，便于跨 4 大工况单元测试锁定节能回归）。
+#[derive(Debug, Clone, Copy, Default)]
+struct RepaintBudgetInput {
+    hidden_or_minimized: bool,
+    floating_companion_open: bool,
+    floating_active_60fps: bool,
+    focused: bool,
+    motion_mode: theme::MotionMode,
+    springs_or_morph_active: bool,
+    is_stage_tab: bool,
+    chat_rig_visible: bool,
+    active_rig_motion: bool,
+    speaking: bool,
+    voice_playing: bool,
+    online: bool,
+    update_downloading: bool,
+    auto_check_pending: bool,
+    toast_active: bool,
+}
+
+/// 计算主循环推荐重绘间隔（毫秒）：`Some(0)` 表示立即 60fps 重绘，高数值表示低功耗节能档。
+fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
+    if i.hidden_or_minimized {
+        if i.floating_companion_open {
+            if i.floating_active_60fps {
+                return Some(16);
+            }
+            return Some(if i.motion_mode == theme::MotionMode::Off {
+                1000
+            } else {
+                66
+            });
+        }
+        return Some(1500);
+    }
+
+    if i.springs_or_morph_active {
+        return Some(0);
+    }
+
+    let rig_surface = i.is_stage_tab || i.chat_rig_visible;
+    if i.floating_active_60fps {
+        return Some(16);
+    }
+
+    if i.focused {
+        if rig_surface {
+            if i.active_rig_motion {
+                return Some(16);
+            }
+            return match i.motion_mode {
+                theme::MotionMode::Full => Some(33),
+                theme::MotionMode::Reduced => Some(120),
+                theme::MotionMode::Off => Some(1000),
+            };
+        }
+        if i.floating_companion_open && i.motion_mode != theme::MotionMode::Off {
+            return Some(66);
+        }
+        if i.speaking || i.voice_playing {
+            return Some(80);
+        }
+        if !i.online || i.update_downloading {
+            return Some(400);
+        }
+        if i.auto_check_pending || i.toast_active {
+            return Some(1000);
+        }
+        return Some(1000);
+    }
+
+    // 窗口失焦降频节电档
+    if i.speaking || i.voice_playing {
+        return Some(66);
+    }
+    if i.floating_companion_open && i.motion_mode != theme::MotionMode::Off {
+        return Some(80);
+    }
+    if rig_surface && i.motion_mode != theme::MotionMode::Off {
+        return Some(240);
+    }
+    if !i.online || i.update_downloading {
+        return Some(600);
+    }
+    Some(1000)
 }

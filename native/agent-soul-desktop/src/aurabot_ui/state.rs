@@ -12,6 +12,8 @@ use crate::ui_motion::SpringPool;
 use egui::Color32;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 /// 6 大功能分组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -381,8 +383,201 @@ pub struct SnowLumaPublicView {
 pub struct ModelConfigView {
     pub provider: String,
     pub model: String,
+    pub base_url: String,
     pub reasoning_effort: String,
     pub vision: String,
+    pub compaction_retain_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FilesConfigView {
+    pub enabled: bool,
+    pub max_mb: u32,
+    pub image_by_path: bool,
+}
+
+impl Default for FilesConfigView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_mb: 50,
+            image_by_path: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SecurityConfigView {
+    pub danger_confirm: bool,
+    pub ssrf_mode: String,
+    pub panel_remote_access: bool,
+}
+
+impl Default for SecurityConfigView {
+    fn default() -> Self {
+        Self {
+            danger_confirm: true,
+            ssrf_mode: "strict".to_string(),
+            panel_remote_access: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CostConfigView {
+    pub off_peak: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ForwardConfigView {
+    pub expand_early: bool,
+    pub expand_history: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QzoneSocialView {
+    pub enabled: bool,
+    pub reply_own: bool,
+    pub comment_friends: bool,
+    pub like: bool,
+    pub friend_chance: f64,
+    pub owner_chance: f64,
+    pub max_per_day: u32,
+    pub interval_min: u32,
+}
+
+impl Default for QzoneSocialView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reply_own: true,
+            comment_friends: true,
+            like: true,
+            friend_chance: 0.30,
+            owner_chance: 0.70,
+            max_per_day: 8,
+            interval_min: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SpeakUpView {
+    pub enabled: bool,
+    pub idle_minutes: u32,
+    pub min_interval_minutes: u32,
+    pub max_interval_minutes: u32,
+    pub max_per_day: u32,
+    pub nudge: bool,
+    pub awake_from: u8,
+    pub awake_to: u8,
+}
+
+impl Default for SpeakUpView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_minutes: 40,
+            min_interval_minutes: 90,
+            max_interval_minutes: 240,
+            max_per_day: 4,
+            nudge: true,
+            awake_from: 8,
+            awake_to: 23,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MoodView {
+    pub enabled: bool,
+    pub half_life_hours: f64,
+    pub judge: bool,
+}
+
+impl Default for MoodView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            half_life_hours: 3.0,
+            judge: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemoryView {
+    pub enabled: bool,
+    pub recall_count: u32,
+    pub daily_consolidate: bool,
+    pub consolidate_times: Vec<String>,
+}
+
+impl Default for MemoryView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            recall_count: 6,
+            daily_consolidate: true,
+            consolidate_times: vec!["04:00".to_string(), "16:00".to_string()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DouyinView {
+    pub enabled: bool,
+    pub auto_browse: bool,
+    pub interval_hours: u32,
+    pub max_runs_per_day: u32,
+    pub per_run: u32,
+    pub max_watch_per_day: u32,
+    pub share_bias: String,
+    pub share_to: String,
+    pub owner_dm: bool,
+    pub dm_poll_minutes: u32,
+}
+
+impl Default for DouyinView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_browse: true,
+            interval_hours: 4,
+            max_runs_per_day: 3,
+            per_run: 5,
+            max_watch_per_day: 30,
+            share_bias: "proactive".to_string(),
+            share_to: "douyin".to_string(),
+            owner_dm: true,
+            dm_poll_minutes: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModuleToggleView {
+    pub enabled: bool,
+    pub use_builtin: bool,
+}
+
+impl Default for ModuleToggleView {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            use_builtin: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,9 +683,13 @@ pub struct ImageGenPublicView {
     pub owner_only: bool,
     pub group_cooldown_sec: u64,
     pub see_own: bool,
+    pub img2img: bool,
+    pub allow_gif: bool,
     pub gallery_shown: usize,
     /// 大图 `>1MB` 优先走 `file:///` 本地路径防 `ECONNRESET`（前端展示与控制项）。
     pub file_first_over_1mb: bool,
+    pub custom_url: String,
+    pub custom_method: String,
 }
 
 impl Default for ImageGenPublicView {
@@ -507,8 +706,12 @@ impl Default for ImageGenPublicView {
             owner_only: false,
             group_cooldown_sec: 300,
             see_own: true,
+            img2img: true,
+            allow_gif: false,
             gallery_shown: 20,
             file_first_over_1mb: true,
+            custom_url: String::new(),
+            custom_method: "GET".to_string(),
         }
     }
 }
@@ -524,21 +727,53 @@ pub struct VoiceConfigView {
     pub auto_chance: f64,
     pub auto_max_chars: usize,
     pub asr: bool,
+    pub emoji_separate: bool,
+    pub cosyvoice_url: String,
+    pub cosyvoice_spk_id: String,
+    pub cosyvoice_mode: String,
+    pub gptsovits_url: String,
+    pub http_url_template: String,
+    pub volcano_voice_type: String,
+    pub breeze_mode: String,
+    pub breeze_url: String,
+    pub breeze_voice_id: String,
+    pub minimax_voice_id: String,
+    pub minimax_model: String,
+    pub fish_reference_id: String,
     pub cloud_asr_provider: String,
+    pub cloud_asr_base_url: String,
+    pub cloud_asr_model: String,
+    pub cloud_asr_prefer: String,
 }
 
 impl Default for VoiceConfigView {
     fn default() -> Self {
         Self {
             enabled: true,
-            engine: "edge".to_string(),
+            engine: "auto".to_string(),
             voice: "zh-CN-XiaoyiNeural".to_string(),
             rate: "+0%".to_string(),
             pitch: "+0Hz".to_string(),
             auto_chance: 0.15,
             auto_max_chars: 80,
             asr: true,
-            cloud_asr_provider: "whisper-compatible".to_string(),
+            emoji_separate: true,
+            cosyvoice_url: "http://127.0.0.1:50000".to_string(),
+            cosyvoice_spk_id: "中文女".to_string(),
+            cosyvoice_mode: "sft".to_string(),
+            gptsovits_url: "http://127.0.0.1:9880".to_string(),
+            http_url_template: String::new(),
+            volcano_voice_type: "zh_female_vv_uranus_bigtts".to_string(),
+            breeze_mode: "cloud".to_string(),
+            breeze_url: "https://api.breeze.blue".to_string(),
+            breeze_voice_id: String::new(),
+            minimax_voice_id: "Chinese (Mandarin)_Soft_Girl".to_string(),
+            minimax_model: "speech-2.8-turbo".to_string(),
+            fish_reference_id: String::new(),
+            cloud_asr_provider: String::new(),
+            cloud_asr_base_url: String::new(),
+            cloud_asr_model: String::new(),
+            cloud_asr_prefer: "qq".to_string(),
         }
     }
 }
@@ -548,10 +783,18 @@ impl Default for VoiceConfigView {
 pub struct StickersConfigView {
     pub enabled: bool,
     pub faces: bool,
+    pub auto_append: bool,
     pub auto_chance: f64,
+    pub limit_tagged: bool,
+    pub keyword_exemption: bool,
+    pub react: bool,
+    pub react_chance: f64,
+    pub react_max_per_hour: u32,
     pub random_fallback: bool,
     pub collect: bool,
     pub collect_from: String,
+    pub from_groups: bool,
+    pub from_private: bool,
     pub max_per_hour: u32,
     pub max_library: usize,
     pub caption: bool,
@@ -562,10 +805,18 @@ impl Default for StickersConfigView {
         Self {
             enabled: true,
             faces: true,
+            auto_append: true,
             auto_chance: 0.35,
+            limit_tagged: false,
+            keyword_exemption: false,
+            react: false,
+            react_chance: 0.15,
+            react_max_per_hour: 10,
             random_fallback: false,
             collect: true,
             collect_from: "owner".to_string(),
+            from_groups: true,
+            from_private: true,
             max_per_hour: 20,
             max_library: 300,
             caption: true,
@@ -582,7 +833,11 @@ pub struct DiaryConfigView {
     pub window_end: String,
     pub min_gap_minutes: u32,
     pub attach_image: bool,
+    pub min_chars: usize,
+    pub max_chars: usize,
     pub visibility: String,
+    #[serde(alias = "audienceQQs")]
+    pub audience_qqs: String,
     pub qzone_social_enabled: bool,
 }
 
@@ -595,8 +850,11 @@ impl Default for DiaryConfigView {
             window_end: "23:30".to_string(),
             min_gap_minutes: 180,
             attach_image: true,
+            min_chars: 60,
+            max_chars: 140,
             visibility: "all".to_string(),
-            qzone_social_enabled: false,
+            audience_qqs: String::new(),
+            qzone_social_enabled: true,
         }
     }
 }
@@ -625,7 +883,7 @@ impl Default for OutboundPolicyView {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BiliPublicView {
     pub enabled: bool,
@@ -634,7 +892,53 @@ pub struct BiliPublicView {
     pub bili_jct_set: bool,
     pub bili_jct_hint: String,
     pub auto_browse: bool,
+    pub offpeak: bool,
     pub interval_hours: u32,
+    pub max_runs_per_day: u32,
+    pub per_run: u32,
+    pub min_views: u64,
+    pub max_age_days: u32,
+    pub comment: bool,
+    pub max_comments_per_day: u32,
+    pub reply: bool,
+    pub max_replies_per_day: u32,
+    pub danmaku_enabled: bool,
+    pub auto_danmaku: bool,
+    pub share_to_owner: bool,
+    pub like: bool,
+    pub vision: bool,
+    pub vision_frames: u32,
+    pub shot_chance: f64,
+}
+
+impl Default for BiliPublicView {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sessdata_set: false,
+            sessdata_hint: String::new(),
+            bili_jct_set: false,
+            bili_jct_hint: String::new(),
+            auto_browse: true,
+            offpeak: false,
+            interval_hours: 4,
+            max_runs_per_day: 3,
+            per_run: 3,
+            min_views: 5000,
+            max_age_days: 60,
+            comment: true,
+            max_comments_per_day: 3,
+            reply: true,
+            max_replies_per_day: 6,
+            danmaku_enabled: false,
+            auto_danmaku: false,
+            share_to_owner: true,
+            like: false,
+            vision: false,
+            vision_frames: 6,
+            shot_chance: 0.35,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,6 +947,12 @@ pub struct SongPublicView {
     pub enabled: bool,
     pub owner_only: bool,
     pub netease_cookie_set: bool,
+    pub pitch: i32,
+    pub max_voice_sec: u32,
+    pub clip_start: String,
+    pub vocal_volume: f64,
+    pub inst_volume: f64,
+    pub pypi_mirror: String,
 }
 
 impl Default for SongPublicView {
@@ -651,6 +961,12 @@ impl Default for SongPublicView {
             enabled: false,
             owner_only: true,
             netease_cookie_set: false,
+            pitch: 0,
+            max_voice_sec: 120,
+            clip_start: "auto".to_string(),
+            vocal_volume: 1.0,
+            inst_volume: 0.8,
+            pypi_mirror: "auto".to_string(),
         }
     }
 }
@@ -662,6 +978,7 @@ pub struct LocalSlotsView {
     pub image: bool,
     pub song: bool,
     pub asr: bool,
+    pub video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -693,7 +1010,7 @@ pub struct PersonaSelectionView {
 impl Default for PersonaSelectionView {
     fn default() -> Self {
         Self {
-            current: "yanqing".to_string(),
+            current: "default".to_string(),
         }
     }
 }
@@ -704,12 +1021,26 @@ impl Default for PersonaSelectionView {
 pub struct AurabotPublicConfigView {
     pub enabled: bool,
     pub dry_run: bool,
+    pub debug: bool,
+    #[serde(alias = "botQQ")]
     pub bot_qq: String,
+    #[serde(alias = "ownerQQ")]
     pub owner_qq: String,
     pub owner_name: String,
     pub owner_level: String,
+    pub long_tasks: bool,
+    pub approval_notify: bool,
+    #[serde(alias = "approvalViaQQ")]
+    pub approval_via_qq: bool,
+    pub approval_timeout_sec: u64,
+    pub subagent_background: bool,
     pub gateway: String,
+    pub workspace_dir: String,
     pub allow: AllowListView,
+    pub files: FilesConfigView,
+    pub security: SecurityConfigView,
+    pub cost: CostConfigView,
+    pub forward: ForwardConfigView,
     pub onebot: OneBotPublicView,
     pub snowluma: SnowLumaPublicView,
     pub model: ModelConfigView,
@@ -724,25 +1055,58 @@ pub struct AurabotPublicConfigView {
     pub stickers: StickersConfigView,
     pub persona: PersonaSelectionView,
     pub diary: DiaryConfigView,
+    pub qzone_social: QzoneSocialView,
+    pub speak_up: SpeakUpView,
+    pub mood: MoodView,
+    pub memory: MemoryView,
     pub outbound_policy: OutboundPolicyView,
     pub bili: BiliPublicView,
+    pub douyin: DouyinView,
     pub song: SongPublicView,
     pub local: LocalSlotsView,
     pub bridge: BridgePublicView,
+    pub modules: BTreeMap<String, ModuleToggleView>,
+    pub profile_perms: BTreeMap<String, String>,
     pub safe_mode: bool,
 }
 
 impl Default for AurabotPublicConfigView {
     fn default() -> Self {
+        let mut profile_perms = BTreeMap::new();
+        for k in [
+            "qqNickname",
+            "qqSignature",
+            "qqAvatar",
+            "qqFriendRequest",
+            "whitelist",
+            "biliSign",
+            "biliComment",
+            "douyinBrowse",
+            "douyinLike",
+            "douyinComment",
+        ] {
+            profile_perms.insert(k.to_string(), "owner".to_string());
+        }
         Self {
             enabled: false,
             dry_run: true,
+            debug: false,
             bot_qq: String::new(),
             owner_qq: String::new(),
             owner_name: "主人".to_string(),
             owner_level: "full".to_string(),
+            long_tasks: false,
+            approval_notify: true,
+            approval_via_qq: true,
+            approval_timeout_sec: 300,
+            subagent_background: false,
             gateway: "snowluma".to_string(),
+            workspace_dir: String::new(),
             allow: AllowListView::default(),
+            files: FilesConfigView::default(),
+            security: SecurityConfigView::default(),
+            cost: CostConfigView::default(),
+            forward: ForwardConfigView::default(),
             onebot: OneBotPublicView {
                 http_url: "http://127.0.0.1:3002".to_string(),
                 ws_url: "ws://127.0.0.1:3003/".to_string(),
@@ -763,12 +1127,14 @@ impl Default for AurabotPublicConfigView {
             model: ModelConfigView {
                 provider: String::new(),
                 model: String::new(),
+                base_url: String::new(),
                 reasoning_effort: "low".to_string(),
                 vision: "auto".to_string(),
+                compaction_retain_ratio: 0.05,
             },
             vision_model: ModelConfigView::default(),
             compaction_threshold: 0.80,
-            deepseek_offpeak_saver: true,
+            deepseek_offpeak_saver: false,
             merge: MergeConfigView::default(),
             group: GroupPolicyView::default(),
             title_filter: TitleFilterView::default(),
@@ -777,43 +1143,69 @@ impl Default for AurabotPublicConfigView {
             stickers: StickersConfigView::default(),
             persona: PersonaSelectionView::default(),
             diary: DiaryConfigView::default(),
+            qzone_social: QzoneSocialView::default(),
+            speak_up: SpeakUpView::default(),
+            mood: MoodView::default(),
+            memory: MemoryView::default(),
             outbound_policy: OutboundPolicyView::default(),
             bili: BiliPublicView::default(),
+            douyin: DouyinView::default(),
             song: SongPublicView::default(),
             local: LocalSlotsView::default(),
             bridge: BridgePublicView::default(),
+            modules: BTreeMap::new(),
+            profile_perms,
             safe_mode: false,
         }
     }
 }
 
 impl AurabotPublicConfigView {
-    /// 序列化为提交给 `POST /api/aurabot/rust/api/config` 的脱敏补丁 JSON（绝不写入空密钥去清空已有密钥）。
+    /// 序列化为提交给 Rust `/api/aurabot/rust/api/config` 与 Node `/aurabot/api/save` 的双兼容脱敏补丁 JSON。
     pub fn to_panel_patch_json(&self) -> Value {
         json!({
             "enabled": self.enabled,
             "dryRun": self.dry_run,
+            "debug": self.debug,
             "botQq": self.bot_qq,
+            "botQQ": self.bot_qq,
             "ownerQq": self.owner_qq,
+            "ownerQQ": self.owner_qq,
             "ownerName": self.owner_name,
             "ownerLevel": self.owner_level,
+            "longTasks": self.long_tasks,
+            "approvalNotify": self.approval_notify,
+            "approvalViaQq": self.approval_via_qq,
+            "approvalViaQQ": self.approval_via_qq,
+            "approvalTimeoutSec": self.approval_timeout_sec,
+            "subagentBackground": self.subagent_background,
             "gateway": self.gateway,
+            "workspaceDir": self.workspace_dir,
             "allow": {
                 "private": self.allow.private,
                 "groups": self.allow.groups,
             },
+            "files": self.files,
+            "security": self.security,
+            "cost": {
+                "offPeak": self.cost.off_peak || self.deepseek_offpeak_saver,
+            },
+            "forward": self.forward,
             "onebot": {
                 "httpUrl": self.onebot.http_url,
                 "wsUrl": self.onebot.ws_url,
                 "timeoutMs": self.onebot.timeout_ms,
             },
             "snowluma": {
+                "dir": self.snowluma.dir,
                 "autoStart": self.snowluma.auto_start,
                 "webuiPort": self.snowluma.webui_port,
                 "autoAttach": self.snowluma.auto_attach,
+                "httpUrl": self.snowluma.http_url,
+                "wsUrl": self.snowluma.ws_url,
             },
             "model": self.model,
-            "visionModel": if self.vision_model.model.trim().is_empty() {
+            "visionModel": if self.vision_model.model.trim().is_empty() && self.vision_model.provider.trim().is_empty() {
                 Value::Null
             } else {
                 serde_json::to_value(&self.vision_model).unwrap_or(Value::Null)
@@ -833,18 +1225,16 @@ impl AurabotPublicConfigView {
                 "ownerOnly": self.image_gen.owner_only,
                 "groupCooldownSec": self.image_gen.group_cooldown_sec,
                 "seeOwn": self.image_gen.see_own,
+                "img2img": self.image_gen.img2img,
+                "allowGif": self.image_gen.allow_gif,
+                "fileFirstOver1mb": self.image_gen.file_first_over_1mb,
                 "galleryShown": self.image_gen.gallery_shown,
+                "custom": {
+                    "method": self.image_gen.custom_method,
+                    "url": self.image_gen.custom_url,
+                },
             },
-            "voice": {
-                "enabled": self.voice.enabled,
-                "engine": self.voice.engine,
-                "voice": self.voice.voice,
-                "rate": self.voice.rate,
-                "pitch": self.voice.pitch,
-                "autoChance": self.voice.auto_chance,
-                "autoMaxChars": self.voice.auto_max_chars,
-                "asr": self.voice.asr,
-            },
+            "voice": self.voice,
             "stickers": self.stickers,
             "persona": self.persona,
             "diary": {
@@ -854,18 +1244,51 @@ impl AurabotPublicConfigView {
                 "windowEnd": self.diary.window_end,
                 "minGapMinutes": self.diary.min_gap_minutes,
                 "attachImage": self.diary.attach_image,
+                "minChars": self.diary.min_chars,
+                "maxChars": self.diary.max_chars,
                 "visibility": self.diary.visibility,
+                "audienceQqs": self.diary.audience_qqs,
+                "audienceQQs": self.diary.audience_qqs,
             },
+            "qzoneSocial": self.qzone_social,
+            "speakUp": self.speak_up,
+            "mood": self.mood,
+            "memory": self.memory,
             "outboundPolicy": {
                 "tier": self.outbound_policy.tier,
                 "activePolicy": self.outbound_policy.active_policy,
             },
             "bili": {
                 "enabled": self.bili.enabled,
+                "autoBrowse": self.bili.auto_browse,
+                "offpeak": self.bili.offpeak,
+                "intervalHours": self.bili.interval_hours,
+                "maxRunsPerDay": self.bili.max_runs_per_day,
+                "perRun": self.bili.per_run,
+                "minViews": self.bili.min_views,
+                "maxAgeDays": self.bili.max_age_days,
+                "comment": self.bili.comment,
+                "maxCommentsPerDay": self.bili.max_comments_per_day,
+                "reply": self.bili.reply,
+                "maxRepliesPerDay": self.bili.max_replies_per_day,
+                "danmakuEnabled": self.bili.danmaku_enabled,
+                "autoDanmaku": self.bili.auto_danmaku,
+                "shareToOwner": self.bili.share_to_owner,
+                "like": self.bili.like,
+                "vision": self.bili.vision,
+                "visionFrames": self.bili.vision_frames,
+                "shotChance": self.bili.shot_chance,
             },
+            "douyin": self.douyin,
             "song": {
                 "enabled": self.song.enabled,
                 "ownerOnly": self.song.owner_only,
+                "pitch": self.song.pitch,
+                "maxVoiceSec": self.song.max_voice_sec,
+                "clipStart": self.song.clip_start,
+                "vocalVolume": self.song.vocal_volume,
+                "instVolume": self.song.inst_volume,
+                "pypiMirror": self.song.pypi_mirror,
             },
             "local": self.local,
             "bridge": {
@@ -873,6 +1296,8 @@ impl AurabotPublicConfigView {
                 "http": self.bridge.http,
                 "allowTargets": self.bridge.allow_targets,
             },
+            "modules": self.modules,
+            "profilePerms": self.profile_perms,
             "safeMode": self.safe_mode,
         })
     }
@@ -978,6 +1403,7 @@ pub enum AurabotStudioAction {
     RefreshAll,
     ToggleEnabled(bool),
     ToggleDryRun(bool),
+    ToggleDebug(bool),
     SaveConfig(Value),
     SavePersona {
         id: String,
@@ -1029,6 +1455,8 @@ pub struct AurabotStudioState {
     pub new_allowed_group: String,
     pub new_allowed_private: String,
     pub new_title_group: String,
+    pub new_wake_word: String,
+    pub new_interest_word: String,
     pub sticker_query: String,
     pub module_query: String,
     pub log_level: LogLevelFilter,
@@ -1048,9 +1476,15 @@ pub struct AurabotStudioState {
     pub sim_busy: bool,
     pub sim_result: Option<AurabotSimulateResult>,
 
-    // 备份与忙态提示
+    // 备份、乐观写锁与忙态提示（彻底防止旧轮询回包把总开关/草稿弹回）
     pub busy: bool,
     pub saving: bool,
+    pub pending_save_ops: u32,
+    pub save_lock_until: Option<Instant>,
+    pub optimistic_enabled: Option<bool>,
+    pub optimistic_dry_run: Option<bool>,
+    pub optimistic_debug: Option<bool>,
+    pub last_save_succeeded_at: Option<Instant>,
     pub backup_busy: bool,
     pub last_backup_preview: Option<String>,
     pub notice_text: Option<String>,
@@ -1160,12 +1594,14 @@ impl Default for AurabotStudioState {
             new_allowed_group: String::new(),
             new_allowed_private: String::new(),
             new_title_group: String::new(),
+            new_wake_word: String::new(),
+            new_interest_word: String::new(),
             sticker_query: String::new(),
             module_query: String::new(),
             log_level: LogLevelFilter::All,
             log_query: String::new(),
             sim_is_group: true,
-            sim_group_id: "800000001".to_string(),
+            sim_group_id: "100000001".to_string(),
             sim_sender_name: "小鱼AI".to_string(),
             sim_sender_title: "鱼".to_string(),
             sim_text: "小鲸你怎么看这件事".to_string(),
@@ -1178,6 +1614,12 @@ impl Default for AurabotStudioState {
             sim_result: None,
             busy: false,
             saving: false,
+            pending_save_ops: 0,
+            save_lock_until: None,
+            optimistic_enabled: None,
+            optimistic_dry_run: None,
+            optimistic_debug: None,
+            last_save_succeeded_at: None,
             backup_busy: false,
             last_backup_preview: None,
             notice_text: None,
@@ -1195,18 +1637,154 @@ impl AurabotStudioState {
 
     pub fn discard_draft(&mut self) {
         self.draft_config = self.saved_config.clone();
+        self.sync_modules_from_config();
         self.dirty = false;
         self.notice_text = Some("已放弃未保存的本地草稿更改".to_string());
         self.notice_is_err = false;
     }
 
-    /// 后端返回最新脱敏配置时同步基线（若当前无未保存草稿则同步草稿）。
-    pub fn apply_remote_config(&mut self, cfg: AurabotPublicConfigView) {
+    /// 本地发起保存或开关切换前加乐观写锁：在途轮询与紧随其后的旧状态回包均不得回退本次改动。
+    pub fn begin_optimistic_save(
+        &mut self,
+        toggle_enabled: Option<bool>,
+        toggle_dry_run: Option<bool>,
+        toggle_debug: Option<bool>,
+        ops_count: u32,
+    ) {
+        self.saving = true;
+        self.pending_save_ops = self.pending_save_ops.saturating_add(ops_count.max(1));
+        self.save_lock_until = Some(Instant::now() + Duration::from_secs(4));
+        if let Some(v) = toggle_enabled {
+            self.optimistic_enabled = Some(v);
+            self.draft_config.enabled = v;
+            self.status.enabled = v;
+        }
+        if let Some(v) = toggle_dry_run {
+            self.optimistic_dry_run = Some(v);
+            self.draft_config.dry_run = v;
+            self.status.dry_run = v;
+        }
+        if let Some(v) = toggle_debug {
+            self.optimistic_debug = Some(v);
+            self.draft_config.debug = v;
+        }
+    }
+
+    /// 当前是否处于保存乐观锁或后置防抖保护窗内。
+    pub fn is_save_locked(&self) -> bool {
+        self.saving
+            || self.pending_save_ops > 0
+            || self
+                .save_lock_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false)
+    }
+
+    /// 任一引擎确认保存落盘成功时提交基线，并保留 1.8s 防旧轮询保护窗。
+    pub fn commit_saved_config(&mut self, cfg_opt: Option<AurabotPublicConfigView>) {
+        self.saving = false;
+        self.pending_save_ops = self.pending_save_ops.saturating_sub(1);
+        self.dirty = false;
+        self.last_save_succeeded_at = Some(Instant::now());
+        self.save_lock_until = Some(Instant::now() + Duration::from_millis(1800));
+
+        if let Some(mut cfg) = cfg_opt {
+            // 若刚刚拨动过开关且返回包字段一致，刷新基线并清空乐观意图
+            if let Some(v) = self.optimistic_enabled.take() {
+                cfg.enabled = v;
+            }
+            if let Some(v) = self.optimistic_dry_run.take() {
+                cfg.dry_run = v;
+            }
+            if let Some(v) = self.optimistic_debug.take() {
+                cfg.debug = v;
+            }
+            self.sync_nested_aliases(&mut cfg);
+            self.status.enabled = cfg.enabled;
+            self.status.dry_run = cfg.dry_run;
+            self.saved_config = cfg.clone();
+            self.draft_config = cfg;
+            self.sync_modules_from_config();
+        } else {
+            self.optimistic_enabled = None;
+            self.optimistic_dry_run = None;
+            self.optimistic_debug = None;
+            self.status.enabled = self.draft_config.enabled;
+            self.status.dry_run = self.draft_config.dry_run;
+            self.saved_config = self.draft_config.clone();
+        }
+    }
+
+    /// 记录一次保存通道失败；仅当所有并发行通道均结束且最近未成功时才释放保存态并提示失败。
+    pub fn finish_failed_save(&mut self) -> bool {
+        self.pending_save_ops = self.pending_save_ops.saturating_sub(1);
+        let recently_saved = self
+            .last_save_succeeded_at
+            .map(|t| t.elapsed() < Duration::from_secs(3))
+            .unwrap_or(false);
+        if recently_saved {
+            // 另一引擎已经成功落盘，静默忽略次级通道失败，严禁回滚！
+            if self.pending_save_ops == 0 {
+                self.saving = false;
+            }
+            return false;
+        }
+        if self.pending_save_ops == 0 {
+            self.saving = false;
+            self.save_lock_until = None;
+            self.optimistic_enabled = None;
+            self.optimistic_dry_run = None;
+            self.optimistic_debug = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_nested_aliases(&self, cfg: &mut AurabotPublicConfigView) {
+        if cfg.cost.off_peak {
+            cfg.deepseek_offpeak_saver = true;
+        } else if cfg.deepseek_offpeak_saver {
+            cfg.cost.off_peak = true;
+        }
+        cfg.diary.qzone_social_enabled = cfg.qzone_social.enabled;
+        cfg.outbound_policy.mood_enabled = cfg.mood.enabled;
+        cfg.outbound_policy.mood_half_life_hours = cfg.mood.half_life_hours;
+        cfg.outbound_policy.speak_up_enabled = cfg.speak_up.enabled;
+        cfg.outbound_policy.speak_up_max_per_day = cfg.speak_up.max_per_day;
+    }
+
+    pub fn sync_modules_from_config(&mut self) {
+        for m in &mut self.modules {
+            if let Some(entry) = self.draft_config.modules.get(&m.id) {
+                m.enabled = entry.enabled;
+            }
+        }
+    }
+
+    /// 后端轮询返回最新脱敏配置时同步基线：在保存乐观锁或本地有草稿期间绝不覆盖开关与草稿。
+    pub fn apply_remote_config(&mut self, mut cfg: AurabotPublicConfigView) {
+        self.sync_nested_aliases(&mut cfg);
+        if self.is_save_locked() {
+            // 在途或刚保存完毕的 1.8s 保护窗内，忽略可能过期的轮询包，杜绝总开关弹回
+            return;
+        }
         self.saved_config = cfg.clone();
         if !self.dirty {
+            self.status.enabled = cfg.enabled;
+            self.status.dry_run = cfg.dry_run;
             self.draft_config = cfg;
+            self.sync_modules_from_config();
         }
-        self.saving = false;
+    }
+
+    /// 后端轮询返回运行态势时更新遥测字段，并在锁窗/草稿期间保护总开关与试运行态不被冲回。
+    pub fn apply_remote_status(&mut self, mut parsed: AurabotRustStatus) {
+        if self.is_save_locked() || self.dirty {
+            parsed.enabled = self.draft_config.enabled;
+            parsed.dry_run = self.draft_config.dry_run;
+        }
+        self.status = parsed;
     }
 
     /// 选中并载入某个人设到编辑器草稿。

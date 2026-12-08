@@ -1683,7 +1683,7 @@ const PAGE_OF = {
       // ★ 整块交给 src/notify/http.mjs（接口约定见 docs/notify-api.md）。鉴权与 Host 白名单在上面已经判过：
       //   写操作的判据在 auth.mjs 的 needsAuth。动态 import：不在这里多挂一行顶层 import。
       //   tokenOk：只读接口不要令牌，但 client=native 要带对令牌才算「原生端在线」（防冒充改路由）。
-      if (/^\/(?:api\/notify(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
+      if (/^\/(?:api\/(?:notify|tts)(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
         const { handleNotifyHttp } = await import('../notify/http.mjs');
         await handleNotifyHttp(req, res, url, { config, tokenOk: () => auth.ok(req, url) });
         return;
@@ -3073,6 +3073,49 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         //   第一版就是这么错的：界面显示「90 → 90」，看着像没改过。
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
         for (const k of Object.keys(clean)) setIn(next, k, clean[k]);
+
+        // ★ 同步更新 next.llm.providers[activePid]：用户在主设置页改填供应商/Base URL/模型/槽位并点「保存并原子生效」后，
+        //   不仅顶层 config.llm 生效，providers 字典里对应条目也同步落盘，避免切卡/刷新后被旧条目弹回。
+        const touchedLlmEndpoint = Object.keys(clean).some((k) => (
+          k === 'llm.provider' || k === 'llm.protocol' || k === 'llm.baseUrl' || k === 'llm.model' || k === 'llm.apiKeyRef'
+        ));
+        if (touchedLlmEndpoint && next.llm && typeof next.llm === 'object') {
+          const activePid = String(next.llm.provider || '').trim();
+          if (activePid && isValidProviderId(activePid)) {
+            const pdict = (next.llm.providers && typeof next.llm.providers === 'object' && !Array.isArray(next.llm.providers))
+              ? next.llm.providers
+              : {};
+            const hasExisting = Object.prototype.hasOwnProperty.call(pdict, activePid)
+              && pdict[activePid] && typeof pdict[activePid] === 'object';
+            const isBuiltin = Boolean(resolveProviderPreset(activePid));
+            if (hasExisting || !isBuiltin) {
+              const prevEntry = hasExisting ? { ...pdict[activePid] } : {
+                provider: activePid,
+                name: activePid,
+                custom: !isBuiltin,
+                createdAt: Date.now(),
+              };
+              if (next.llm.protocol) prevEntry.protocol = String(next.llm.protocol).trim().toLowerCase();
+              if (next.llm.baseUrl) prevEntry.baseUrl = String(next.llm.baseUrl).trim();
+              if (next.llm.model) {
+                const m = String(next.llm.model).trim();
+                if (m && m.toLowerCase() !== '[object object]') {
+                  prevEntry.defaultModel = m;
+                  const curModels = Array.isArray(prevEntry.models) ? prevEntry.models : [];
+                  const hasModel = curModels.some((item) => (
+                    typeof item === 'string' ? item.trim() === m : (item && typeof item === 'object' && String(item.id || '').trim() === m)
+                  ));
+                  if (!hasModel) prevEntry.models = [m, ...curModels];
+                }
+              }
+              if (typeof next.llm.apiKeyRef === 'string' && next.llm.apiKeyRef.trim()) {
+                prevEntry.apiKeyRef = next.llm.apiKeyRef.trim();
+              }
+              pdict[activePid] = prevEntry;
+              next.llm.providers = pdict;
+            }
+          }
+        }
 
         let text;
         try { text = JSON.stringify(next, null, 2) + '\n'; }

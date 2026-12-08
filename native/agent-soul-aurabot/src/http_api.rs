@@ -101,6 +101,7 @@ pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
     Router::new()
         .route("/status", get(get_status))
         .route("/config", get(get_config).post(post_config))
+        .route("/save", post(post_config))
         .route("/personas", get(get_personas).post(post_persona))
         .route(
             "/groups/policy",
@@ -264,6 +265,9 @@ async fn post_groups_policy(
         }
         cfg.group.overrides = ovs;
     }
+    if let Some(ref path) = state.config_path {
+        let _ = cfg.save_to_path(path);
+    }
     Json(json!({
         "ok": true,
         "policy": cfg.group.policy,
@@ -287,6 +291,9 @@ async fn post_title_filter(
     let mut cfg = state.config.write();
     cfg.title_filter = tf;
     cfg.normalize();
+    if let Some(ref path) = state.config_path {
+        let _ = cfg.save_to_path(path);
+    }
     Json(json!({
         "ok": true,
         "titleFilter": cfg.title_filter,

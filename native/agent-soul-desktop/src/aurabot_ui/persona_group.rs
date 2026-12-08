@@ -226,6 +226,54 @@ pub fn render_personas(
         });
     });
 
+    ui.add_space(12.0);
+
+    // 记忆召回与每日定时整理
+    studio_card(ui, &tp, Some(tp.semantic_info), false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "长期记忆召回与每日定时整理",
+            "控制每轮聊天自动检索的长期记忆条数，以及每日定时将聊天流水整理入库",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.memory.enabled,
+                "启用长期记忆系统",
+                tp.semantic_info,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.memory.daily_consolidate,
+                "每日定时自动整理记忆",
+                tp.accent_primary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+        });
+        ui.add_space(8.0);
+        egui::Grid::new("ab_persona_memory_grid")
+            .num_columns(2)
+            .spacing(vec2(14.0, 8.0))
+            .show(ui, |ui| {
+                ui.label(bold_text("单轮召回条数", type_scale::CAPTION, tp.text_secondary));
+                let mut rc = state.draft_config.memory.recall_count as f32;
+                let rc_txt = format!("{:.0} 条", rc);
+                if themed_range_slider(ui, &tp, &mut rc, 0.0, 20.0, 1.0, &rc_txt, tp.semantic_info) {
+                    state.draft_config.memory.recall_count = rc.round() as u32;
+                    state.mark_dirty();
+                }
+                ui.end_row();
+            });
+    });
+
     action
 }
 
@@ -513,7 +561,96 @@ pub fn render_group_title_filter(
                     }
                 });
                 ui.end_row();
+
+                ui.label(bold_text("活跃判定 (条数 / 窗口)", type_scale::CAPTION, tp.text_secondary));
+                ui.horizontal_wrapped(|ui| {
+                    let mut mrm = state.draft_config.group.min_recent_messages as f32;
+                    let mrm_txt = format!("至少 {:.0} 条", mrm);
+                    if themed_range_slider(ui, &tp, &mut mrm, 0.0, 30.0, 1.0, &mrm_txt, tp.accent_primary) {
+                        state.draft_config.group.min_recent_messages = mrm.round() as usize;
+                        state.mark_dirty();
+                    }
+                    let mut awin = state.draft_config.group.active_window_sec as f32;
+                    let awin_txt = format!("{:.0} 秒内", awin);
+                    if themed_range_slider(ui, &tp, &mut awin, 30.0, 1800.0, 30.0, &awin_txt, tp.accent_secondary) {
+                        state.draft_config.group.active_window_sec = awin.round() as u64;
+                        state.mark_dirty();
+                    }
+                });
+                ui.end_row();
             });
+
+        ui.add_space(10.0);
+        // 唤醒词管理
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text("群聊唤醒词", type_scale::CAPTION, tp.text_secondary));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_wake_word)
+                    .desired_width(140.0)
+                    .hint_text("添加唤醒词"),
+            );
+            if action_pill_button(ui, None, "添加", tp.accent_primary, false, ctx_info.elapsed)
+                .clicked()
+            {
+                let w = state.new_wake_word.trim().to_string();
+                if !w.is_empty() && !state.draft_config.group.wake_words.contains(&w) {
+                    state.draft_config.group.wake_words.push(w);
+                    state.new_wake_word.clear();
+                    state.mark_dirty();
+                }
+            }
+        });
+        let mut rm_wake = None;
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, w) in state.draft_config.group.wake_words.iter().enumerate() {
+                if action_pill_button(ui, Some(IconKind::Close), w, tp.accent_primary, false, ctx_info.elapsed)
+                    .clicked()
+                {
+                    rm_wake = Some(i);
+                }
+            }
+        });
+        if let Some(i) = rm_wake {
+            state.draft_config.group.wake_words.remove(i);
+            state.mark_dirty();
+        }
+
+        ui.add_space(8.0);
+        // 兴趣话题词管理
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text("兴趣话题词", type_scale::CAPTION, tp.text_secondary));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.new_interest_word)
+                    .desired_width(140.0)
+                    .hint_text("添加兴趣词"),
+            );
+            if action_pill_button(ui, None, "添加", tp.accent_secondary, false, ctx_info.elapsed)
+                .clicked()
+            {
+                let w = state.new_interest_word.trim().to_string();
+                if !w.is_empty() && !state.draft_config.group.interests.contains(&w) {
+                    state.draft_config.group.interests.push(w);
+                    state.new_interest_word.clear();
+                    state.mark_dirty();
+                }
+            }
+        });
+        let mut rm_interest = None;
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for (i, w) in state.draft_config.group.interests.iter().enumerate() {
+                if action_pill_button(ui, Some(IconKind::Close), w, tp.accent_secondary, false, ctx_info.elapsed)
+                    .clicked()
+                {
+                    rm_interest = Some(i);
+                }
+            }
+        });
+        if let Some(i) = rm_interest {
+            state.draft_config.group.interests.remove(i);
+            state.mark_dirty();
+        }
 
         ui.add_space(10.0);
         if action_pill_button(
@@ -565,13 +702,14 @@ pub fn render_access_commands(
             .num_columns(cols)
             .spacing(vec2(12.0, 10.0))
             .show(ui, |ui| {
-                ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+                let cell_layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
                     egui::Frame::NONE
                         .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.10, 220))
                         .corner_radius(egui::CornerRadius::same(tp.chip_radius()))
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
-                            semantic_chip(ui, &tp, "yanqing-qq · 主人私聊全权", tp.accent_primary, true);
+                            semantic_chip(ui, &tp, "主人私聊全权通道", tp.accent_primary, true);
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("仅认主人 QQ 私聊；允许调用本机工具、文件与全套 ECHO 记忆，生图与群管永免冷却。")
@@ -583,13 +721,13 @@ pub fn render_access_commands(
                 if cols == 1 {
                     ui.end_row();
                 }
-                ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+                ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
                     egui::Frame::NONE
                         .fill(palette::mix_color(tp.surface_2, tp.semantic_ok, 0.10, 220))
                         .corner_radius(egui::CornerRadius::same(tp.chip_radius()))
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
-                            semantic_chip(ui, &tp, "yanqing-qq-social · 零本机执行隔离", tp.semantic_ok, true);
+                            semantic_chip(ui, &tp, "社交零本机执行隔离通道", tp.semantic_ok, true);
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("所有群聊与非主人私聊强制走此档位：严禁 run_shell / 文件读写 / 账本写入，仅开放只读 ECHO 召回（强制 track=false 且返回脱敏）。")
@@ -637,6 +775,25 @@ pub fn render_access_commands(
                 {
                     state.mark_dirty();
                 }
+                ui.end_row();
+
+                ui.label(bold_text("主人权限档位", type_scale::CAPTION, tp.text_secondary));
+                ui.horizontal_wrapped(|ui| {
+                    for (id, lbl) in [
+                        ("full", "完整权限 (full)"),
+                        ("social", "社交权限 (social)"),
+                        ("chat", "纯聊天 (chat)"),
+                    ] {
+                        let sel = state.draft_config.owner_level == id;
+                        if action_pill_button(ui, None, lbl, tp.accent_primary, sel, ctx_info.elapsed)
+                            .clicked()
+                            && !sel
+                        {
+                            state.draft_config.owner_level = id.to_string();
+                            state.mark_dirty();
+                        }
+                    }
+                });
                 ui.end_row();
             });
 
@@ -741,6 +898,204 @@ pub fn render_access_commands(
             state.draft_config.allow.private.remove(i);
             state.mark_dirty();
         }
+    });
+
+    ui.add_space(12.0);
+
+    // 授权审批、长任务、转发与外部桥接联动
+    studio_card(ui, &tp, Some(tp.accent_secondary), false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "授权审批、长任务与外部联动桥接",
+            "控制主人私聊审批通知、合并转发展开以及跨会话工具/HTTP 外部联动开关",
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.long_tasks,
+                "长任务模式 (挂载定时/作业工具)",
+                tp.accent_primary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.approval_notify,
+                "工具授权推送到主人私聊",
+                tp.semantic_info,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.approval_via_qq,
+                "允许在 QQ 回复「确认」批准",
+                tp.semantic_ok,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.subagent_background,
+                "允许后台定时任务派子智能体",
+                tp.semantic_warn,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.forward.expand_early,
+                "合并转发入站即展开",
+                tp.accent_secondary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.forward.expand_history,
+                "合并转发进上下文前补展开",
+                tp.accent_secondary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.bridge.dsh_tools,
+                "开放跨会话工具联动 (bridge.dshTools)",
+                tp.accent_primary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.bridge.http,
+                "开放外部 HTTP 桥接接口",
+                tp.semantic_warn,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+        });
+
+        ui.add_space(8.0);
+        egui::Grid::new("ab_access_bridge_grid")
+            .num_columns(2)
+            .spacing(vec2(14.0, 8.0))
+            .show(ui, |ui| {
+                ui.label(bold_text("审批等待超时", type_scale::CAPTION, tp.text_secondary));
+                let mut at = state.draft_config.approval_timeout_sec as f32;
+                let at_txt = format!("{:.0} 秒", at);
+                if themed_range_slider(ui, &tp, &mut at, 30.0, 1800.0, 30.0, &at_txt, tp.semantic_info) {
+                    state.draft_config.approval_timeout_sec = at.round() as u64;
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("外部桥接发送范围", type_scale::CAPTION, tp.text_secondary));
+                ui.horizontal_wrapped(|ui| {
+                    for (id, lbl) in [("whitelist", "白名单人和群"), ("owner", "仅限主人")] {
+                        let sel = state.draft_config.bridge.allow_targets == id;
+                        if action_pill_button(ui, None, lbl, tp.accent_secondary, sel, ctx_info.elapsed)
+                            .clicked()
+                            && !sel
+                        {
+                            state.draft_config.bridge.allow_targets = id.to_string();
+                            state.mark_dirty();
+                        }
+                    }
+                    semantic_chip(
+                        ui,
+                        &tp,
+                        if state.draft_config.bridge.token_set {
+                            "桥接 Token 已生成"
+                        } else {
+                            "桥接 Token 未生成"
+                        },
+                        if state.draft_config.bridge.token_set {
+                            tp.semantic_ok
+                        } else {
+                            tp.text_muted
+                        },
+                        false,
+                    );
+                });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(12.0);
+
+    // 改资料与跨平台操作细粒度权限矩阵
+    studio_card(ui, &tp, None, false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "改资料与跨平台操作权限矩阵",
+            "点击胶囊在「仅主人 (owner)」「关闭 (off)」「所有人 (all)」之间循环切换",
+        );
+        let perm_items = [
+            ("qqNickname", "改 QQ 昵称"),
+            ("qqSignature", "改 QQ 签名"),
+            ("qqAvatar", "换 QQ 头像"),
+            ("qqFriendRequest", "处理好友申请"),
+            ("whitelist", "改白名单"),
+            ("biliSign", "改 B 站签名"),
+            ("biliComment", "B 站发评论"),
+            ("douyinBrowse", "刷抖音"),
+            ("douyinLike", "抖音点赞"),
+            ("douyinComment", "抖音评论"),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (key, label) in perm_items {
+                let cur = state
+                    .draft_config
+                    .profile_perms
+                    .get(key)
+                    .map(|s| s.as_str())
+                    .unwrap_or("owner");
+                let (zh, col) = match cur {
+                    "all" => ("所有人", tp.semantic_warn),
+                    "off" => ("关闭", tp.text_muted),
+                    _ => ("仅主人", tp.semantic_ok),
+                };
+                let btn_txt = format!("{label}: {zh}");
+                if action_pill_button(ui, None, &btn_txt, col, cur != "off", ctx_info.elapsed)
+                    .clicked()
+                {
+                    let next = match cur {
+                        "owner" => "off",
+                        "off" => "all",
+                        _ => "owner",
+                    };
+                    state
+                        .draft_config
+                        .profile_perms
+                        .insert(key.to_string(), next.to_string());
+                    state.mark_dirty();
+                }
+            }
+        });
     });
 
     None

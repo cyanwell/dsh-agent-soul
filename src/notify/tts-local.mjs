@@ -39,6 +39,7 @@ export const SAPI_SCRIPT = [
   '        if ($zh) { $synth.SelectVoice($zh.VoiceInfo.Name) }',
   '      }',
   '      $synth.Rate = [int]$req.rate',
+  '      if ($null -ne $req.volume) { $synth.Volume = [Math]::Max(0, [Math]::Min(100, [int]$req.volume)) }',
   '      $wav = New-Object System.IO.MemoryStream',
   '      $synth.SetOutputToWaveStream($wav)',
   '      $synth.Speak([string]$req.text)',
@@ -69,19 +70,20 @@ function codeErr(code, message) {
  * 组一次调用（纯函数，测试直接看它）：脚本是常量，数据只在 stdin。
  * @returns {{ script: string, stdin: string }}
  */
-export function buildSapiRequest({ op = 'speak', text = '', voice = '', rate = 0 } = {}) {
+export function buildSapiRequest({ op = 'speak', text = '', voice = '', rate = 0, volume = 100 } = {}) {
   if (op === 'voices') return { script: SAPI_SCRIPT, stdin: JSON.stringify({ op: 'voices' }) };
   const t = String(text);
+  const vol = Math.max(0, Math.min(100, Math.trunc(Number(volume ?? 100))));
   return {
     script: SAPI_SCRIPT,
-    stdin: JSON.stringify({ op: 'speak', text: t, voice: String(voice || ''), rate: Math.trunc(Number(rate) || 0), preferZh: CJK_RE.test(t), maxBytes: LOCAL_WAV_MAX_BYTES }),
+    stdin: JSON.stringify({ op: 'speak', text: t, voice: String(voice || ''), rate: Math.trunc(Number(rate) || 0), volume: vol, preferZh: CJK_RE.test(t), maxBytes: LOCAL_WAV_MAX_BYTES }),
   };
 }
 
 export function createLocalTts({
   platform = process.platform,
   run = runPowerShell,
-  timeoutMs = 30000,
+  timeoutMs = 45000,
   voicesTtlMs = 5 * 60 * 1000,
   refreshFloorMs = 3000,
   now = Date.now,
@@ -94,9 +96,9 @@ export function createLocalTts({
   }
 
   /** 文字 → 规整过的 16-bit PCM WAV。失败抛带 code 的错误（TTS_UNAVAILABLE / TTS_FAILED）。 */
-  async function synth({ text, voice = '', rate = 0 } = {}) {
+  async function synth({ text, voice = '', rate = 0, volume = 100 } = {}) {
     if (!available()) throw codeErr('TTS_UNAVAILABLE', '本机语音合成只支持 Windows');
-    const req = buildSapiRequest({ op: 'speak', text, voice, rate });
+    const req = buildSapiRequest({ op: 'speak', text, voice, rate, volume });
     const r = await run({ script: req.script, stdin: req.stdin, timeoutMs });
     const env = parseEnvelope(r);
     if (!env.ok && env.error === 'AS_TOO_LONG') {
@@ -114,7 +116,7 @@ export function createLocalTts({
   }
 
   async function listVoices() {
-    const r = await run({ ...buildSapiRequest({ op: 'voices' }), timeoutMs: Math.min(timeoutMs, 20000) });
+    const r = await run({ ...buildSapiRequest({ op: 'voices' }), timeoutMs: Math.min(timeoutMs, 30000) });
     const env = parseEnvelope(r);
     if (!env.ok) return { available: false, local: [], error: '列不出本机语音：' + env.error };
     let arr;

@@ -48,9 +48,10 @@ export const DEJAVU_DEFAULTS = Object.freeze({
   dirCos: 0.55,
   reinforceDecay: 0.4,
   warnRatio: 0.5,
-  // 种子孵化与归档
+  // 种子孵化与归档（实测中文跨会话 BGE 余弦通常落在 0.58–0.65，初筛 0.56 后由内置 LLM 二审 same_topic 防误孵）
   seedRouteMinSim: 0.50,
-  seedMatchCos: 0.68,
+  seedMatchCos: 0.56,
+  sameSessionIncubateMinGapMs: 4 * 3600 * 1000,
   seedExpireDays: 30,
   staleArchiveDays: 45,
 });

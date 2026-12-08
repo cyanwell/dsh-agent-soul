@@ -5,9 +5,10 @@
 
 use super::models::{
     json_set_path, relative_time_zh, NotifyConfig, NotifyEventRule, NotifyKernelFields,
-    NotifyKind, NotifyPhrase, NotifyVoices, DEFAULT_ATTENTION_MIN_TURN_SEC,
-    DEFAULT_DONE_INCLUDE_FEDERATION, DEFAULT_DONE_MIN_TURN_SEC, MAX_TTS_TEXT_CHARS,
-    PLAY_ON_OPTIONS, SOUND_MODES, TTS_ENGINES, TTS_RATE_MAX, TTS_RATE_MIN,
+    NotifyKind, NotifyPhrase, NotifyVoices, API_FORMAT_OPTIONS, API_PROVIDER_PRESETS,
+    DEFAULT_ATTENTION_MIN_TURN_SEC, DEFAULT_DONE_INCLUDE_FEDERATION, DEFAULT_DONE_MIN_TURN_SEC,
+    DEFAULT_PREVIEW_TEXT, EDGE_VOICE_PRESETS, MAX_TTS_TEXT_CHARS, PLAY_ON_OPTIONS, SOUND_MODES,
+    TTS_ENGINES, TTS_PITCH_MAX, TTS_PITCH_MIN, TTS_RATE_MAX, TTS_RATE_MIN,
 };
 use super::service::{
     NotifyCommand, NotifyService, NotifyStatusSnapshot, NotifyToast, NotifyUiEvent, StreamStatus,
@@ -59,12 +60,31 @@ pub(crate) const NOTIFY_UI_LABELS: &[&str] = &[
     "请选择一条常用语音",
     "发送测试提示",
     "语音合成引擎",
+    "BreezeBlue (专属定制)",
+    "Edge 神经语音",
     "本机语音合成",
     "在线 API",
+    "在线 API (OpenAI 兼容)",
     "引擎：",
     "语音：",
     "系统默认语音",
+    "刷新音色",
     "语速：",
+    "音调：",
+    "合成音量：",
+    "免费免 Key",
+    "专属定制声线",
+    "主音色 Voice ID",
+    "英文音色 ID（可选）",
+    "日文音色 ID（可选）",
+    "稳定性：",
+    "相似度：",
+    "朗读前清洗 Markdown 与网址",
+    "快捷模板：",
+    "音频格式：",
+    "自动兼容",
+    "立即试听",
+    "试听文本",
     "接口地址",
     "模型",
     "音色",
@@ -116,8 +136,8 @@ pub(crate) const MIN_TURN_SEC_RANGE: std::ops::RangeInclusive<u32> = 0..=86_400;
 pub(crate) const CACHE_MAX_ENTRIES_RANGE: std::ops::RangeInclusive<u32> = 1..=10_000;
 pub(crate) const CACHE_MAX_MB_RANGE: std::ops::RangeInclusive<u32> = 1..=2048;
 
-/// 接口地址的说明，与内核 `speechUrl()` 的拼接规则一致。
-pub(crate) const API_URL_NOTE: &str = "请求发往「接口地址/v1/audio/speech」，需要返回 WAV；地址已以 /v1 结尾时不会重复拼接，也可以直接填完整的 /v1/audio/speech 地址。";
+/// 接口地址的说明，与内核 `speechUrl()` 与多协议兼容规则一致。
+pub(crate) const API_URL_NOTE: &str = "兼容 OpenAI (/v1/audio/speech)、Fish Audio、CosyVoice、GPT-SoVITS、火山豆包；自动识别 WAV 与 MP3 并转码播放，不再强制只收 WAV。";
 
 /// 旧内核没有 `events.attention.minTurnSec`：停下待处理的提醒沿用「任务完成」的回合最短时长。
 pub(crate) const ATTENTION_MIN_TURN_LEGACY_NOTE: &str = "当前内核还不支持单独设置：停下待处理的提醒沿用下面「任务完成时」的回合最短时长；智能体提问总是立即提醒。";
@@ -151,6 +171,7 @@ pub struct Flash {
 enum SaveKind {
     Full,
     ClearKey,
+    ClearBreezeBlueKey,
 }
 
 /// 设置子页的界面状态（草稿、列表、忙碌标记与提示）。
@@ -160,9 +181,15 @@ pub struct NotifySettingsState {
     pub server: Option<NotifyConfig>,
     /// 界面上正在编辑的草稿。
     pub draft: NotifyConfig,
-    /// 新输入的 API 密钥（只写不读，提交后立即清空）。
+    /// 新输入的在线 API 密钥（只写不读，提交后立即清空）。
     pub key_input: String,
     pub show_key: bool,
+    /// 新输入的 BreezeBlue API 密钥（只写不读，提交后立即清空）。
+    pub breezeblue_key_input: String,
+    pub show_breezeblue_key: bool,
+    pub confirm_clear_bb_key_until: Option<f32>,
+    /// 引擎卡片里的立即试听文本。
+    pub preview_text: String,
     pub voices: Option<NotifyVoices>,
     pub voices_error: Option<String>,
     pub phrases: Vec<NotifyPhrase>,
@@ -199,6 +226,10 @@ impl Default for NotifySettingsState {
             draft: NotifyConfig::default(),
             key_input: String::new(),
             show_key: false,
+            breezeblue_key_input: String::new(),
+            show_breezeblue_key: false,
+            confirm_clear_bb_key_until: None,
+            preview_text: DEFAULT_PREVIEW_TEXT.to_string(),
             voices: None,
             voices_error: None,
             phrases: Vec::new(),
@@ -253,7 +284,9 @@ impl NotifySettingsState {
     }
 
     pub fn has_pending_changes(&self) -> bool {
-        self.is_dirty() || !self.key_input.trim().is_empty()
+        self.is_dirty()
+            || !self.key_input.trim().is_empty()
+            || !self.breezeblue_key_input.trim().is_empty()
     }
 
     fn flash(&mut self, area: FlashArea, text: impl Into<String>, ok: bool, elapsed: f32) {
@@ -298,6 +331,15 @@ impl NotifySettingsState {
                             "已清除保存的密钥；当前仍有来自环境变量的密钥在用"
                         } else {
                             "已清除在线 API 密钥"
+                        };
+                        self.flash(FlashArea::Save, msg, true, elapsed);
+                    }
+                    SaveKind::ClearBreezeBlueKey => {
+                        sync_readonly_fields(&mut self.draft, &cfg);
+                        let msg = if cfg.tts.breezeblue.has_key {
+                            "已清除保存的密钥；当前仍有来自环境变量的 BreezeBlue 密钥在用"
+                        } else {
+                            "已清除 BreezeBlue API 密钥"
                         };
                         self.flash(FlashArea::Save, msg, true, elapsed);
                     }
@@ -438,6 +480,10 @@ impl NotifySettingsState {
         if !key.is_empty() {
             json_set_path(&mut patch, &["tts", "api", "key"], json!(key));
         }
+        let bb_key = self.breezeblue_key_input.trim();
+        if !bb_key.is_empty() {
+            json_set_path(&mut patch, &["tts", "breezeblue", "key"], json!(bb_key));
+        }
         if patch.as_object().map_or(true, Map::is_empty) {
             return Ok(None);
         }
@@ -455,12 +501,15 @@ impl NotifySettingsState {
             Err(e) => self.flash(area, e, false, elapsed),
             Ok(None) => {
                 self.key_input.clear();
+                self.breezeblue_key_input.clear();
                 self.flash(area, "没有需要保存的修改", true, elapsed);
             }
             Ok(Some(patch)) => {
                 // ★ 密钥只写不读：一经提交立即从界面状态清除，不论保存成败
                 self.key_input.clear();
                 self.show_key = false;
+                self.breezeblue_key_input.clear();
+                self.show_breezeblue_key = false;
                 self.save_kind = SaveKind::Full;
                 self.saving = svc.send(NotifyCommand::SaveConfig(patch));
             }
@@ -479,12 +528,65 @@ impl NotifySettingsState {
         ));
     }
 
+    fn clear_saved_breezeblue_key(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
+        self.save_area = FlashArea::Save;
+        let Some(svc) = svc else {
+            self.flash(FlashArea::Save, "提示音服务未启动，无法清除密钥", false, elapsed);
+            return;
+        };
+        self.save_kind = SaveKind::ClearBreezeBlueKey;
+        self.saving = svc.send(NotifyCommand::SaveConfig(
+            json!({ "tts": { "breezeblue": { "key": "" } } }),
+        ));
+    }
+
     fn revert(&mut self) {
         if let Some(s) = &self.server {
             self.draft = s.clone();
         }
         self.key_input.clear();
         self.show_key = false;
+        self.breezeblue_key_input.clear();
+        self.show_breezeblue_key = false;
+    }
+
+    /// 引擎卡片内一键「立即试听」：按当前草稿引擎合成并真实播放出声。
+    pub(crate) fn preview_engine_draft(&mut self, svc: Option<&NotifyService>, elapsed: f32) {
+        let text = self.preview_text.trim().to_string();
+        if text.is_empty() {
+            self.flash(FlashArea::Save, "请先输入试听文本", false, elapsed);
+            return;
+        }
+        if text.chars().count() > MAX_TTS_TEXT_CHARS {
+            self.flash(
+                FlashArea::Save,
+                format!("试听文本超过 {MAX_TTS_TEXT_CHARS} 字上限"),
+                false,
+                elapsed,
+            );
+            return;
+        }
+        let Some(svc) = svc else {
+            self.flash(FlashArea::Save, "提示音服务未启动，无法试听", false, elapsed);
+            return;
+        };
+        let p = match self.draft.synth_params() {
+            Ok(p) => p,
+            Err(e) => {
+                self.flash(FlashArea::Save, e, false, elapsed);
+                return;
+            }
+        };
+        let label = format!("{} 试听", engine_label_zh(&p.engine));
+        let cmd = NotifyCommand::PreviewTtsEx {
+            text,
+            engine: Some(p.engine),
+            voice: Some(p.voice),
+            rate: p.rate,
+            extra: p.extra,
+            volume: self.draft.volume,
+        };
+        self.start_preview(svc, FlashArea::Save, label, cmd, elapsed);
     }
 
     pub(crate) fn preview_chime(
@@ -554,11 +656,12 @@ impl NotifySettingsState {
                         return;
                     }
                 };
-                let cmd = NotifyCommand::PreviewTts {
+                let cmd = NotifyCommand::PreviewTtsEx {
                     text,
                     engine: Some(p.engine),
                     voice: Some(p.voice),
                     rate: p.rate,
+                    extra: p.extra,
                     volume: self.draft.volume,
                 };
                 self.start_preview(svc, FlashArea::Events, "语音播报".to_string(), cmd, elapsed);
@@ -634,12 +737,13 @@ impl NotifySettingsState {
             }
         };
         let name = Some(self.new_phrase_name.trim().to_string()).filter(|s| !s.is_empty());
-        self.adding_phrase = svc.send(NotifyCommand::AddPhrase {
+        self.adding_phrase = svc.send(NotifyCommand::AddPhraseEx {
             text,
             name,
             engine: Some(p.engine),
             voice: Some(p.voice),
             rate: p.rate,
+            extra: p.extra,
         });
         if !self.adding_phrase {
             self.flash(FlashArea::Library, "提示音服务已停止，无法新增", false, elapsed);
@@ -752,6 +856,8 @@ pub(crate) fn volume_preview_step(
 fn sync_readonly_fields(draft: &mut NotifyConfig, server: &NotifyConfig) {
     draft.tts.api.has_key = server.tts.api.has_key;
     draft.tts.api.key_source = server.tts.api.key_source.clone();
+    draft.tts.breezeblue.has_key = server.tts.breezeblue.has_key;
+    draft.tts.breezeblue.key_source = server.tts.breezeblue.key_source.clone();
     draft.kernel_fields = server.kernel_fields;
 }
 
@@ -1299,14 +1405,17 @@ fn render_engine_section(
     let mut save_clicked = false;
     let mut revert_clicked = false;
     let mut clear_key_clicked = false;
-    glass_section_box(ui, crate::theme::active_palette().accent_secondary, |ui| {
+    let mut clear_bb_key_clicked = false;
+    let mut refresh_voices_clicked = false;
+    let mut preview_now_clicked = false;
+    glass_section_box(ui, tp.accent_secondary, |ui| {
         ui.horizontal_wrapped(|ui| {
-            section_title(ui, IconKind::Layers, crate::theme::active_palette().accent_secondary, "语音合成引擎", elapsed);
-            mini_badge(ui, engine_label_zh(&state.draft.tts.engine), crate::theme::active_palette().accent_secondary);
+            section_title(ui, IconKind::Layers, tp.accent_secondary, "语音合成引擎", elapsed);
+            mini_badge(ui, engine_label_zh(&state.draft.tts.engine), tp.accent_secondary);
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("语音播报和常用语音都由内核合成：本机合成不联网；在线 API 兼容 OpenAI 的 /v1/audio/speech 接口。")
+            RichText::new("语音播报和常用语音统一由内核合成并转码播放：支持 BreezeBlue 专属定制声线、免费免 Key 的 Edge 神经语音、本机 SAPI 与 OpenAI/Fish/CosyVoice/GPT-SoVITS/豆包 在线接口（WAV/MP3 全兼容）。")
                 .size(11.0)
                 .color(tp.text_secondary),
         );
@@ -1314,145 +1423,181 @@ fn render_engine_section(
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("引擎：").size(12.5).color(tp.text_secondary));
             for (val, label) in TTS_ENGINES {
-                if mini_chip(ui, label, state.draft.tts.engine == val, crate::theme::active_palette().accent_secondary).clicked() {
+                if mini_chip(ui, label, state.draft.tts.engine == val, tp.accent_secondary).clicked() {
                     state.draft.tts.engine = val.to_string();
                 }
             }
         });
         ui.add_space(8.0);
 
-        if state.draft.tts.engine == "api" {
-            ui.columns(2, |cols| {
-                labeled_input_box(
-                    &mut cols[0],
-                    "接口地址",
-                    &mut state.draft.tts.api.base_url,
-                    "https://api.openai.com/v1（填到 /v1 或只填域名都行）",
-                    false,
-                );
-                labeled_input_box(
-                    &mut cols[1],
-                    "模型",
-                    &mut state.draft.tts.api.model,
-                    "例如 tts-1",
-                    false,
-                );
-            });
-            ui.label(
-                RichText::new(API_URL_NOTE)
-                    .size(11.0)
-                    .color(tp.text_muted),
-            );
-            if api_endpoint_unsaved(state) {
-                ui.label(
-                    RichText::new(API_PREVIEW_USES_SAVED_NOTE)
-                        .size(11.0)
-                        .color(crate::theme::active_palette().semantic_warn),
-                );
-            }
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                labeled_input_box(
-                    &mut cols[0],
-                    "音色",
-                    &mut state.draft.tts.api.voice,
-                    "例如 alloy",
-                    false,
-                );
-                render_key_input(
-                    &mut cols[1],
-                    &mut state.key_input,
-                    &mut state.show_key,
-                    state.draft.tts.api.has_key,
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if state.draft.tts.api.has_key {
-                    mini_badge(ui, "已保存密钥", crate::theme::active_palette().semantic_ok);
-                    let confirming = state.confirm_clear_key_until.is_some_and(|t| elapsed < t);
-                    let label = if confirming { "再点一次确认清除" } else { "清除已存密钥" };
-                    if mini_chip(ui, label, confirming, crate::theme::active_palette().semantic_err).clicked() {
-                        if confirming {
-                            state.confirm_clear_key_until = None;
-                            clear_key_clicked = true;
-                        } else {
-                            state.confirm_clear_key_until = Some(elapsed + CONFIRM_SECS);
-                        }
+        match state.draft.tts.engine.as_str() {
+            "breezeblue" => {
+                ui.horizontal_wrapped(|ui| {
+                    mini_badge(ui, "专属定制声线", tp.accent_primary);
+                    ui.label(
+                        RichText::new("ElevenLabs 兼容协议 · 返回高保真 MP3 并自动转码播放 · 支持中/英/日多语音色自动分流")
+                            .size(11.0)
+                            .color(tp.text_muted),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    labeled_input_box(
+                        &mut cols[0],
+                        "接口地址",
+                        &mut state.draft.tts.breezeblue.base_url,
+                        "https://api.breeze.blue/v1",
+                        false,
+                    );
+                    labeled_input_box(
+                        &mut cols[1],
+                        "主音色 Voice ID",
+                        &mut state.draft.tts.breezeblue.voice_id,
+                        "填写主音色 Voice ID（必填）",
+                        false,
+                    );
+                });
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    labeled_input_box(
+                        &mut cols[0],
+                        "英文音色 ID（可选）",
+                        &mut state.draft.tts.breezeblue.voice_id_en,
+                        "留空则统一使用主音色",
+                        false,
+                    );
+                    labeled_input_box(
+                        &mut cols[1],
+                        "日文音色 ID（可选）",
+                        &mut state.draft.tts.breezeblue.voice_id_ja,
+                        "留空则统一使用主音色",
+                        false,
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("稳定性：").size(12.0).color(tp.text_secondary));
+                    let mut stab_pct = (state.draft.tts.breezeblue.stability.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    if crate::ui_kit::styled_slider(ui, &mut stab_pct, 0..=100, 130.0, tp.accent_primary).changed() {
+                        state.draft.tts.breezeblue.stability = stab_pct as f32 / 100.0;
                     }
-                } else {
-                    mini_badge(ui, "尚未保存密钥", crate::theme::active_palette().semantic_warn);
+                    ui.label(crate::ui_kit::bold_text(format!("{:.2}", state.draft.tts.breezeblue.stability), 12.0, tp.text_primary));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("相似度：").size(12.0).color(tp.text_secondary));
+                    let mut sim_pct = (state.draft.tts.breezeblue.similarity_boost.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    if crate::ui_kit::styled_slider(ui, &mut sim_pct, 0..=100, 130.0, tp.accent_secondary).changed() {
+                        state.draft.tts.breezeblue.similarity_boost = sim_pct as f32 / 100.0;
+                    }
+                    ui.label(crate::ui_kit::bold_text(format!("{:.2}", state.draft.tts.breezeblue.similarity_boost), 12.0, tp.text_primary));
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    toggle_pill_switch(
+                        ui,
+                        &mut state.draft.tts.breezeblue.clean_markdown,
+                        "朗读前清洗 Markdown 与网址",
+                        tp.accent_primary,
+                    );
+                });
+                ui.add_space(6.0);
+                render_key_input(
+                    ui,
+                    &mut state.breezeblue_key_input,
+                    &mut state.show_breezeblue_key,
+                    state.draft.tts.breezeblue.has_key,
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if state.draft.tts.breezeblue.has_key {
+                        mini_badge(ui, "已保存密钥", tp.semantic_ok);
+                        let confirming = state.confirm_clear_bb_key_until.is_some_and(|t| elapsed < t);
+                        let label = if confirming { "再点一次确认清除" } else { "清除已存密钥" };
+                        if mini_chip(ui, label, confirming, tp.semantic_err).clicked() {
+                            if confirming {
+                                state.confirm_clear_bb_key_until = None;
+                                clear_bb_key_clicked = true;
+                            } else {
+                                state.confirm_clear_bb_key_until = Some(elapsed + CONFIRM_SECS);
+                            }
+                        }
+                    } else {
+                        mini_badge(ui, "尚未保存密钥", tp.semantic_warn);
+                    }
+                    ui.label(
+                        RichText::new("密钥经 DPAPI 加密独立保存，只写不读，永不回显明文。")
+                            .size(11.0)
+                            .color(tp.text_muted),
+                    );
+                });
+                if state.draft.tts.breezeblue.voice_id.trim().is_empty() {
+                    ui.label(
+                        RichText::new("请先填写主音色 Voice ID 并保存 API 密钥后再试听。")
+                            .size(11.0)
+                            .color(tp.semantic_warn),
+                    );
                 }
-                ui.label(
-                    RichText::new("密钥只写不读：保存后由内核加密存放，界面和接口都不会回显明文。")
-                        .size(11.0)
-                        .color(tp.text_muted),
-                );
-            });
-            if state.draft.tts.api.key_source == "env" {
-                ui.label(
-                    RichText::new(KEY_FROM_ENV_NOTE)
-                        .size(11.0)
-                        .color(crate::theme::active_palette().semantic_warn),
-                );
             }
-            let uses_tts = NotifyKind::ALL
-                .iter()
-                .any(|k| state.draft.rule(*k).sound.mode == "tts");
-            if uses_tts && state.draft.tts.api.base_url.trim().is_empty() {
-                ui.label(
-                    RichText::new("使用在线 API 播报时请填写接口地址")
-                        .size(11.0)
-                        .color(crate::theme::active_palette().semantic_warn),
-                );
-            }
-        } else {
-            let available = state.voices.as_ref().is_some_and(|v| v.available);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("语音：").size(12.5).color(tp.text_secondary));
-                let current = state.draft.tts.local.voice.clone();
-                let selected_text = if current.trim().is_empty() {
-                    "系统默认语音".to_string()
-                } else {
-                    state
-                        .voices
-                        .as_ref()
-                        .and_then(|v| v.local.iter().find(|x| x.name == current))
-                        .map(|x| x.label_zh())
-                        .unwrap_or(current)
-                };
-                ui.add_enabled_ui(available, |ui| {
+            "edge" => {
+                ui.horizontal_wrapped(|ui| {
+                    mini_badge(ui, "免费免 Key", tp.semantic_ok);
+                    ui.label(
+                        RichText::new("零 Python 依赖直连微软 Edge 神经语音，自动解码为高质量 WAV 播放。")
+                            .size(11.0)
+                            .color(tp.text_muted),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("语音：").size(12.5).color(tp.text_secondary));
+                    let current = state.draft.tts.edge.voice.clone();
+                    let selected_text = EDGE_VOICE_PRESETS
+                        .iter()
+                        .find(|(id, _)| *id == current.as_str())
+                        .map(|(_, label)| (*label).to_string())
+                        .or_else(|| {
+                            state
+                                .voices
+                                .as_ref()
+                                .and_then(|v| v.edge.iter().find(|x| x.name == current))
+                                .map(|x| x.label_zh())
+                        })
+                        .unwrap_or_else(|| current.clone());
                     crate::ui_kit::styled_dropdown(
                         ui,
-                        "notify_local_voice",
+                        "notify_edge_voice",
                         &selected_text,
                         320.0,
-                        tp.accent_primary,
+                        tp.accent_secondary,
                         |ui, close| {
-                            let is_def = state.draft.tts.local.voice.is_empty();
-                            if crate::ui_kit::styled_dropdown_option(
-                                ui,
-                                "系统默认语音",
-                                is_def,
-                                tp.accent_primary,
-                            )
-                            .clicked()
-                            {
-                                state.draft.tts.local.voice.clear();
-                                *close = true;
+                            for (id, label) in EDGE_VOICE_PRESETS {
+                                let is_sel = state.draft.tts.edge.voice == id;
+                                if crate::ui_kit::styled_dropdown_option(
+                                    ui,
+                                    label,
+                                    is_sel,
+                                    tp.accent_secondary,
+                                )
+                                .clicked()
+                                {
+                                    state.draft.tts.edge.voice = id.to_string();
+                                    *close = true;
+                                }
                             }
                             if let Some(v) = &state.voices {
-                                for voice in &v.local {
-                                    let is_sel = state.draft.tts.local.voice == voice.name;
+                                for voice in &v.edge {
+                                    if EDGE_VOICE_PRESETS.iter().any(|(id, _)| *id == voice.name.as_str()) {
+                                        continue;
+                                    }
+                                    let is_sel = state.draft.tts.edge.voice == voice.name;
                                     if crate::ui_kit::styled_dropdown_option(
                                         ui,
                                         &voice.label_zh(),
                                         is_sel,
-                                        tp.accent_primary,
+                                        tp.accent_secondary,
                                     )
                                     .clicked()
                                     {
-                                        state.draft.tts.local.voice = voice.name.clone();
+                                        state.draft.tts.edge.voice = voice.name.clone();
                                         *close = true;
                                     }
                                 }
@@ -1460,32 +1605,276 @@ fn render_engine_section(
                         },
                     );
                 });
-            });
-            if let Some(e) = &state.voices_error {
-                ui.label(RichText::new(e.as_str()).size(11.0).color(crate::theme::active_palette().semantic_err));
-            } else if state.voices.is_some() && !available {
-                let mut msg =
-                    "本机语音合成不可用（只在 Windows 上提供），可以改用在线 API。".to_string();
-                if let Some(why) = state.voices.as_ref().and_then(|v| v.error.as_deref()) {
-                    msg.push_str(&format!("原因：{}", truncate_chars(why, 120)));
-                }
-                ui.label(RichText::new(msg).size(11.0).color(crate::theme::active_palette().semantic_warn));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("语速：").size(12.5).color(tp.text_secondary));
+                    crate::ui_kit::styled_slider(
+                        ui,
+                        &mut state.draft.tts.edge.rate,
+                        TTS_RATE_MIN..=TTS_RATE_MAX,
+                        180.0,
+                        tp.accent_secondary,
+                    );
+                    ui.label(crate::ui_kit::bold_text(rate_label_zh(state.draft.tts.edge.rate), 12.0, tp.text_primary));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("音调：").size(12.5).color(tp.text_secondary));
+                    crate::ui_kit::styled_slider(
+                        ui,
+                        &mut state.draft.tts.edge.pitch,
+                        TTS_PITCH_MIN..=TTS_PITCH_MAX,
+                        160.0,
+                        tp.accent_primary,
+                    );
+                    ui.label(crate::ui_kit::bold_text(pitch_label_zh(state.draft.tts.edge.pitch), 12.0, tp.text_primary));
+                });
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("语速：").size(12.5).color(tp.text_secondary));
-                crate::ui_kit::styled_slider(
-                    ui,
-                    &mut state.draft.tts.local.rate,
-                    TTS_RATE_MIN..=TTS_RATE_MAX,
-                    220.0,
-                    tp.accent_primary,
-                );
+            "api" => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("快捷模板：").size(11.5).color(tp.text_secondary));
+                    for preset in API_PROVIDER_PRESETS {
+                        let active = state.draft.tts.api.provider == preset.id;
+                        if mini_chip(ui, preset.label, active, tp.accent_primary).clicked() {
+                            state.draft.tts.api.provider = preset.id.to_string();
+                            state.draft.tts.api.base_url = preset.base_url.to_string();
+                            state.draft.tts.api.model = preset.model.to_string();
+                            state.draft.tts.api.voice = preset.voice.to_string();
+                            state.draft.tts.api.format = preset.format.to_string();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    labeled_input_box(
+                        &mut cols[0],
+                        "接口地址",
+                        &mut state.draft.tts.api.base_url,
+                        "https://api.openai.com/v1（填到 /v1 或完整端点均可）",
+                        false,
+                    );
+                    labeled_input_box(
+                        &mut cols[1],
+                        "模型",
+                        &mut state.draft.tts.api.model,
+                        "例如 tts-1 / s1 / cosyvoice-sft",
+                        false,
+                    );
+                });
                 ui.label(
-                    crate::ui_kit::bold_text(rate_label_zh(state.draft.tts.local.rate), 12.5, tp.text_primary),
+                    RichText::new(API_URL_NOTE)
+                        .size(11.0)
+                        .color(tp.text_muted),
                 );
-            });
+                if api_endpoint_unsaved(state) {
+                    ui.label(
+                        RichText::new(API_PREVIEW_USES_SAVED_NOTE)
+                            .size(11.0)
+                            .color(tp.semantic_warn),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.columns(2, |cols| {
+                    labeled_input_box(
+                        &mut cols[0],
+                        "音色",
+                        &mut state.draft.tts.api.voice,
+                        "例如 alloy / 中文女 / reference_id",
+                        false,
+                    );
+                    render_key_input(
+                        &mut cols[1],
+                        &mut state.key_input,
+                        &mut state.show_key,
+                        state.draft.tts.api.has_key,
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("音频格式：").size(12.0).color(tp.text_secondary));
+                    for (val, label) in API_FORMAT_OPTIONS {
+                        if mini_chip(ui, label, state.draft.tts.api.format == val, tp.accent_secondary).clicked() {
+                            state.draft.tts.api.format = val.to_string();
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if state.draft.tts.api.has_key {
+                        mini_badge(ui, "已保存密钥", tp.semantic_ok);
+                        let confirming = state.confirm_clear_key_until.is_some_and(|t| elapsed < t);
+                        let label = if confirming { "再点一次确认清除" } else { "清除已存密钥" };
+                        if mini_chip(ui, label, confirming, tp.semantic_err).clicked() {
+                            if confirming {
+                                state.confirm_clear_key_until = None;
+                                clear_key_clicked = true;
+                            } else {
+                                state.confirm_clear_key_until = Some(elapsed + CONFIRM_SECS);
+                            }
+                        }
+                    } else {
+                        mini_badge(ui, "尚未保存密钥", tp.semantic_warn);
+                    }
+                    ui.label(
+                        RichText::new("密钥只写不读：保存后由内核加密存放，界面和接口都不会回显明文。")
+                            .size(11.0)
+                            .color(tp.text_muted),
+                    );
+                });
+                if state.draft.tts.api.key_source == "env" {
+                    ui.label(
+                        RichText::new(KEY_FROM_ENV_NOTE)
+                            .size(11.0)
+                            .color(tp.semantic_warn),
+                    );
+                }
+                let uses_tts = NotifyKind::ALL
+                    .iter()
+                    .any(|k| state.draft.rule(*k).sound.mode == "tts");
+                if uses_tts && state.draft.tts.api.base_url.trim().is_empty() {
+                    ui.label(
+                        RichText::new("使用在线 API 播报时请填写接口地址")
+                            .size(11.0)
+                            .color(tp.semantic_warn),
+                    );
+                }
+            }
+            _ => {
+                let available = state.voices.as_ref().is_some_and(|v| v.available);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("语音：").size(12.5).color(tp.text_secondary));
+                    let current = state.draft.tts.local.voice.clone();
+                    let selected_text = if current.trim().is_empty() {
+                        "系统默认语音".to_string()
+                    } else {
+                        state
+                            .voices
+                            .as_ref()
+                            .and_then(|v| v.local.iter().find(|x| x.name == current))
+                            .map(|x| x.label_zh())
+                            .unwrap_or(current)
+                    };
+                    ui.add_enabled_ui(available, |ui| {
+                        crate::ui_kit::styled_dropdown(
+                            ui,
+                            "notify_local_voice",
+                            &selected_text,
+                            300.0,
+                            tp.accent_primary,
+                            |ui, close| {
+                                let is_def = state.draft.tts.local.voice.is_empty();
+                                if crate::ui_kit::styled_dropdown_option(
+                                    ui,
+                                    "系统默认语音",
+                                    is_def,
+                                    tp.accent_primary,
+                                )
+                                .clicked()
+                                {
+                                    state.draft.tts.local.voice.clear();
+                                    *close = true;
+                                }
+                                if let Some(v) = &state.voices {
+                                    for voice in &v.local {
+                                        let is_sel = state.draft.tts.local.voice == voice.name;
+                                        if crate::ui_kit::styled_dropdown_option(
+                                            ui,
+                                            &voice.label_zh(),
+                                            is_sel,
+                                            tp.accent_primary,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.draft.tts.local.voice = voice.name.clone();
+                                            *close = true;
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    if mini_chip(ui, "刷新音色", false, tp.semantic_info).clicked() {
+                        refresh_voices_clicked = true;
+                    }
+                });
+                if let Some(e) = &state.voices_error {
+                    ui.label(RichText::new(e.as_str()).size(11.0).color(tp.semantic_err));
+                } else if state.voices.is_some() && !available {
+                    let mut msg =
+                        "本机语音合成不可用（只在 Windows 上提供），可以改用 Edge 神经语音、BreezeBlue 或在线 API。".to_string();
+                    if let Some(why) = state.voices.as_ref().and_then(|v| v.error.as_deref()) {
+                        msg.push_str(&format!("原因：{}", truncate_chars(why, 120)));
+                    }
+                    ui.label(RichText::new(msg).size(11.0).color(tp.semantic_warn));
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("语速：").size(12.5).color(tp.text_secondary));
+                    crate::ui_kit::styled_slider(
+                        ui,
+                        &mut state.draft.tts.local.rate,
+                        TTS_RATE_MIN..=TTS_RATE_MAX,
+                        180.0,
+                        tp.accent_primary,
+                    );
+                    ui.label(
+                        crate::ui_kit::bold_text(rate_label_zh(state.draft.tts.local.rate), 12.0, tp.text_primary),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("合成音量：").size(12.5).color(tp.text_secondary));
+                    crate::ui_kit::styled_slider(
+                        ui,
+                        &mut state.draft.tts.local.volume,
+                        0..=100,
+                        140.0,
+                        tp.semantic_warn,
+                    );
+                    ui.label(
+                        crate::ui_kit::bold_text(format!("{}%", state.draft.tts.local.volume), 12.0, tp.text_primary),
+                    );
+                });
+            }
         }
+
+        // ── 一键立即试听区（直接试听当前所选引擎与草稿参数） ──
+        ui.add_space(10.0);
+        Frame::NONE
+            .fill(palette::mix_color(tp.bg_input, tp.accent_primary, 0.06, 226))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 100)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("试听文本").size(11.0).color(tp.text_secondary));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 122.0).max(160.0);
+                    ui.allocate_ui(vec2(input_w, 30.0), |ui| {
+                        input_frame(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.preview_text)
+                                    .frame(false)
+                                    .char_limit(MAX_TTS_TEXT_CHARS)
+                                    .hint_text(DEFAULT_PREVIEW_TEXT)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    });
+                    let busy = state.previewing.is_some() && state.preview_area == FlashArea::Save;
+                    let btn_label = if busy { "合成中..." } else { "立即试听" };
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Play),
+                        btn_label,
+                        tp.accent_primary,
+                        true,
+                        elapsed,
+                    )
+                    .clicked()
+                        && !busy
+                    {
+                        preview_now_clicked = true;
+                    }
+                });
+            });
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -1517,13 +1906,13 @@ fn render_engine_section(
         ui.horizontal_wrapped(|ui| {
             let pending = state.has_pending_changes();
             let save_label = if state.saving { "保存中..." } else { "保存设置" };
-            if action_pill_button(ui, Some(IconKind::Check), save_label, crate::theme::active_palette().semantic_ok, pending, elapsed)
+            if action_pill_button(ui, Some(IconKind::Check), save_label, tp.semantic_ok, pending, elapsed)
                 .clicked()
                 && !state.saving
             {
                 save_clicked = true;
             }
-            if action_pill_button(ui, Some(IconKind::Close), "放弃修改", crate::theme::active_palette().seal_red, false, elapsed)
+            if action_pill_button(ui, Some(IconKind::Close), "放弃修改", tp.seal_red, false, elapsed)
                 .clicked()
             {
                 revert_clicked = true;
@@ -1531,14 +1920,22 @@ fn render_engine_section(
             let (txt, col) = if state.server.is_none() {
                 ("还没有读到内核中的设置", tp.text_muted)
             } else if pending {
-                ("有未保存的修改", crate::theme::active_palette().semantic_warn)
+                ("有未保存的修改", tp.semantic_warn)
             } else {
-                ("已与内核同步", crate::theme::active_palette().semantic_ok)
+                ("已与内核同步", tp.semantic_ok)
             };
             ui.label(RichText::new(txt).size(11.0).color(col));
         });
         render_flash(ui, state, FlashArea::Save, elapsed);
     });
+    if refresh_voices_clicked {
+        if let Some(svc) = svc {
+            svc.send(NotifyCommand::RefreshVoices);
+        }
+    }
+    if preview_now_clicked {
+        state.preview_engine_draft(svc, elapsed);
+    }
     if save_clicked {
         state.submit_save(svc, FlashArea::Save, elapsed);
     }
@@ -1547,6 +1944,9 @@ fn render_engine_section(
     }
     if clear_key_clicked {
         state.clear_saved_key(svc, elapsed);
+    }
+    if clear_bb_key_clicked {
+        state.clear_saved_breezeblue_key(svc, elapsed);
     }
 }
 
@@ -2090,9 +2490,19 @@ fn play_on_hint(play_on: &str) -> String {
 
 fn engine_label_zh(engine: &str) -> &str {
     match engine.trim() {
+        "breezeblue" => "BreezeBlue",
+        "edge" => "Edge 神经语音",
         "local" => "本机语音合成",
         "api" => "在线 API",
         other => other,
+    }
+}
+
+fn pitch_label_zh(pitch: i32) -> String {
+    match pitch {
+        0 => "0 Hz".to_string(),
+        p if p > 0 => format!("+{p} Hz"),
+        p => format!("{p} Hz"),
     }
 }
 

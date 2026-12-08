@@ -13,6 +13,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installNotify } from './index.mjs';
 import { AUDIO_ID_RE } from './cache.mjs';
+import { ENGINES } from './settings.mjs';
+import { EDGE_VOICES } from './tts-edge.mjs';
+import { API_PROVIDER_PRESETS } from './tts-api.mjs';
+import { BREEZEBLUE_DEFAULT_BASE_URL } from './tts-breezeblue.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(HERE, '..', 'web');
@@ -24,7 +28,7 @@ const BODY_LIMIT = 64 * 1024;
 
 export function isNotifyPath(p) {
   const s = String(p || '');
-  return s === '/api/notify' || s.startsWith('/api/notify/') || Object.prototype.hasOwnProperty.call(WEB_FILES, s);
+  return s === '/api/notify' || s.startsWith('/api/notify/') || s === '/api/tts' || s.startsWith('/api/tts/') || Object.prototype.hasOwnProperty.call(WEB_FILES, s);
 }
 
 function httpError(status, code, message) {
@@ -137,6 +141,46 @@ export async function handleNotifyHttp(req, res, url, { config, service, tokenOk
       return serveWebFile(res, WEB_FILES[p], head);
     }
     const svc = service || installNotify({ config });
+
+    // —— /api/tts/* 统一快捷路由（与 /api/notify/* 同源）——
+    if (p === '/api/tts' || p.startsWith('/api/tts/')) {
+      const sub = p === '/api/tts' ? '' : p.slice('/api/tts/'.length);
+      if (sub === '' || sub === 'status') {
+        if (!read) return methodNotAllowed(res, 'GET, HEAD');
+        return sendJson(res, 200, { ok: true, ...svc.status().tts }, head);
+      }
+      if (sub === 'voices') {
+        if (!read) return methodNotAllowed(res, 'GET, HEAD');
+        const v = await svc.voices({ refresh: url.searchParams.get('refresh') === '1' });
+        return sendJson(res, 200, { ok: true, ...v }, head);
+      }
+      if (sub === 'presets') {
+        if (!read) return methodNotAllowed(res, 'GET, HEAD');
+        return sendJson(res, 200, {
+          ok: true,
+          engines: ENGINES,
+          edgeVoices: EDGE_VOICES,
+          apiPresets: API_PROVIDER_PRESETS,
+          breezeBlue: { defaultBaseUrl: BREEZEBLUE_DEFAULT_BASE_URL },
+        }, head);
+      }
+      if (sub === 'speak') {
+        if (m !== 'POST') return methodNotAllowed(res, 'POST');
+        const authed = (() => { try { return (typeof tokenOk === 'function' ? tokenOk() : tokenOk) === true; } catch { return false; } })();
+        if (!authed) {
+          return sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: '缺少或无效的 X-Soul-Token 鉴权令牌' });
+        }
+        const body = await readObject(req);
+        const result = await svc.tts(body);
+        if (body.raw === true) {
+          const wavBuf = svc.audio(result.id, { count: true });
+          return sendBuf(res, wavBuf, 'audio/wav', false, 'private, no-store');
+        }
+        return sendJson(res, 200, result);
+      }
+      return notFound(res, p);
+    }
+
     const seg = p === '/api/notify' ? [] : p.slice('/api/notify/'.length).split('/');
     const [a = '', b, ...rest] = seg;
     if (rest.length) return notFound(res, p);

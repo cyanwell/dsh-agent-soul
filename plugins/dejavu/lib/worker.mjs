@@ -123,6 +123,105 @@ export function createDejaVuWorker(options = {}) {
   let timer = null;
   let running = false;
   let stopped = false;
+  const rejectedSeedPairs = new Set();
+
+  function seedPairKey(a, b) {
+    return a < b ? `${a}|${b}` : `${b}|${a}`;
+  }
+
+  function seedsCanPair(sidA, timeA, sidB, timeB) {
+    if (sidA !== sidB) return true;
+    const ta = Date.parse(timeA || '');
+    const tb = Date.parse(timeB || '');
+    const minGap = Number(cfg.sameSessionIncubateMinGapMs) || (4 * 3600 * 1000);
+    return Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) >= minGap;
+  }
+
+  async function incubateExistingSeeds(gDb, maxPairs = 2) {
+    if (!llmAvailable()) return 0;
+    let incubated = 0;
+    for (let step = 0; step < maxPairs; step++) {
+      const seeds = listSeeds(gDb, true).filter((s) => s && s.vec);
+      if (seeds.length < 2) break;
+      let bestPair = null;
+      let bestSim = 0;
+      for (let i = 0; i < seeds.length; i++) {
+        for (let j = i + 1; j < seeds.length; j++) {
+          const a = seeds[i];
+          const b = seeds[j];
+          if (!seedsCanPair(a.sessionId, a.createdAt, b.sessionId, b.createdAt)) continue;
+          const pKey = seedPairKey(a.seedId, b.seedId);
+          if (rejectedSeedPairs.has(pKey)) continue;
+          const sim = dotVec(a.vec, b.vec);
+          if (sim > bestSim) {
+            bestSim = sim;
+            bestPair = [a, b, pKey];
+          }
+        }
+      }
+      if (!bestPair || bestSim < cfg.seedMatchCos) break;
+      const [s1, s2, pKey] = bestPair;
+      const [older, newer] = String(s1.createdAt || '') <= String(s2.createdAt || '') ? [s1, s2] : [s2, s1];
+      const incPrompt = [
+        `【早期线索（${String(older.createdAt || '').slice(0, 10)}）】主题：${older.seedTopic}｜要点：${older.note}`,
+        `【近期线索（${String(newer.createdAt || '').slice(0, 10)}）】主题：${newer.seedTopic}｜要点：${newer.note}`,
+      ].join('\n\n');
+      let inc = null;
+      try {
+        ({ parsed: inc } = await callBuiltInLlm(llm, INCUBATE_SYS, incPrompt));
+      } catch (e) {
+        stats.llmErrors += 1;
+        log(`[dejavu-worker] 存量种子孵化 LLM 异常: ${e?.message || e}`);
+        break;
+      }
+      if (inc && inc.same_topic === true && inc.topic && inc.current_text) {
+        const cardId = 'bc:' + createHash('sha1').update(String(inc.topic)).digest('hex').slice(0, 10);
+        const newCard = {
+          cardId,
+          topic: String(inc.topic).trim().slice(0, 24),
+          scope: String(inc.scope || `仅记录「${inc.topic}」核心现状与结论`).trim().slice(0, 120),
+          cardKind: inc.card_kind === 'belief' ? 'belief' : 'status',
+          status: 'active',
+          currentText: String(inc.current_text).trim().slice(0, 80),
+          updatedAt: newer.createdAt || new Date().toISOString(),
+          confirmCount: 2,
+          conflictScore: 0,
+          evidencePtrs: [newer.triggerPtr, older.triggerPtr].filter(Boolean),
+          lastSessionId: newer.sessionId,
+        };
+        const [cardVec] = await engine.embedCls([cardEmbedText(newCard)], false);
+        gDb.exec('BEGIN');
+        try {
+          upsertCard(gDb, { ...newCard, vec: cardVec });
+          deleteSeed(gDb, older.seedId);
+          deleteSeed(gDb, newer.seedId);
+          appendEvent(gDb, {
+            at: new Date().toISOString(),
+            sessionId: newer.sessionId,
+            cardId,
+            rawRelation: 'incubate',
+            effRelation: 'incubate',
+            hardness: 'stated',
+            deltaScore: 0,
+            scoreAfter: 0,
+            threshold: 0,
+            action: 'incubate_backlog_seeds',
+            candidate: newCard.currentText,
+            triggerPtr: newer.triggerPtr || older.triggerPtr || '',
+          });
+          gDb.exec('COMMIT');
+        } catch (e) {
+          try { gDb.exec('ROLLBACK'); } catch {}
+          throw e;
+        }
+        stats.seedsIncubated += 1;
+        incubated += 1;
+      } else {
+        rejectedSeedPairs.add(pKey);
+      }
+    }
+    return incubated;
+  }
 
   const stats = {
     rounds: 0,
@@ -249,7 +348,7 @@ export function createDejaVuWorker(options = {}) {
     let matchedSeed = null;
     let bestSeedSim = 0;
     for (const s of existingSeeds) {
-      if (s.sessionId === ep.session || !s.vec) continue;
+      if (!s.vec || !seedsCanPair(s.sessionId, s.createdAt, ep.session, ep.endT)) continue;
       const sim = dotVec(seedVec, s.vec);
       if (sim > bestSeedSim) { bestSeedSim = sim; matchedSeed = s; }
     }
@@ -353,10 +452,12 @@ export function createDejaVuWorker(options = {}) {
         stats.watermarkRowid = mark;
 
         if (maxRowid <= mark) {
+          const backlogInc = await incubateExistingSeeds(gDb, 2);
+          if (backlogInc > 0) engine.reload(true);
           stats.lastRunAt = new Date().toISOString();
-          stats.lastCode = 'NO_NEW_WORDS';
+          stats.lastCode = backlogInc > 0 ? 'INCUBATED_BACKLOG' : 'NO_NEW_WORDS';
           stats.lastMs = Date.now() - t0;
-          return { ok: true, code: 'NO_NEW_WORDS', watermarkRowid: mark, ms: stats.lastMs };
+          return { ok: true, code: stats.lastCode, incubated: backlogInc, watermarkRowid: mark, ms: stats.lastMs };
         }
 
         if (!llmAvailable()) {
@@ -446,14 +547,15 @@ export function createDejaVuWorker(options = {}) {
           setStateMark(gDb, STATE_KEY_ROWID, newMark);
           stats.watermarkRowid = newMark;
         }
-        if (outcomes.length > 0) engine.reload(true);
+        const backlogInc = outcomes.length === 0 ? await incubateExistingSeeds(gDb, 2) : 0;
+        if (outcomes.length > 0 || backlogInc > 0) engine.reload(true);
 
         stats.lastRunAt = new Date().toISOString();
-        stats.lastCode = outcomes.length ? 'PROCESSED' : 'WAITING_IDLE';
+        stats.lastCode = outcomes.length ? 'PROCESSED' : (backlogInc > 0 ? 'INCUBATED_BACKLOG' : 'WAITING_IDLE');
         stats.lastError = null;
         stats.lastMs = Date.now() - t0;
-        if (outcomes.length) log(`[dejavu-worker] (${why}) 处理 ${outcomes.length} 场 · 水位 ${newMark} · ${stats.lastMs}ms`);
-        return { ok: true, code: stats.lastCode, processed: outcomes.length, outcomes, watermarkRowid: newMark, ms: stats.lastMs };
+        if (outcomes.length || backlogInc) log(`[dejavu-worker] (${why}) 处理 ${outcomes.length} 场 · 存量孵化 ${backlogInc} 张 · 水位 ${newMark} · ${stats.lastMs}ms`);
+        return { ok: true, code: stats.lastCode, processed: outcomes.length, incubated: backlogInc, outcomes, watermarkRowid: newMark, ms: stats.lastMs };
       } finally {
         try { mDb.close(); } catch {}
         try { gDb.close(); } catch {}

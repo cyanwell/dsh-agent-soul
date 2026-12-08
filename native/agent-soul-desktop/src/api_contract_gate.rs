@@ -19,9 +19,9 @@ use crate::models::{
     PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, ProbeModelsResponse,
     ProviderModelProfile, QuestionsResponse, SessionFramesResponse, SessionsListResponse,
     SetupStatusResponse, StatusResponse, SwarmOverviewResponse, TeamInstancesResponse,
-    ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse, ThemePreparePrResponse,
-    ThemesCatalogResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
-    VitalsResponse, WakerResponse,
+    TeamOverviewResponse, ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse,
+    ThemePreparePrResponse, ThemesCatalogResponse, UpdateApplyResponse, UpdateCheckResponse,
+    UpdateDownloadStatus, VitalsResponse, WakerResponse,
 };
 use serde::Deserialize;
 use std::env;
@@ -81,6 +81,7 @@ fn deserialize_by_model_name(rust_type: &str, raw_json: &str) -> Result<(), Stri
         "CommitteeOverviewResponse" => check_type!(CommitteeOverviewResponse),
         "CommitteeGraphResponse" => check_type!(CommitteeGraphResponse),
         "TeamInstancesResponse" => check_type!(TeamInstancesResponse),
+        "TeamOverviewResponse" => check_type!(TeamOverviewResponse),
         "ThemesCatalogResponse" => check_type!(ThemesCatalogResponse),
         "ProviderModelProfile" => check_type!(ProviderModelProfile),
         "ProbeModelsResponse" => check_type!(ProbeModelsResponse),
@@ -429,9 +430,9 @@ fn api_contract_gate_wave2_wave4_models_vitals_themes_and_microrig() {
     let pr_json = r#"{
         "ok": true,
         "id": "aurora-custom",
-        "submissionDir": "D:\\AI\\data\\pr\\aurora-custom",
-        "themeDir": "D:\\AI\\data\\pr\\aurora-custom\\themes\\aurora-custom",
-        "prTemplatePath": "D:\\AI\\data\\pr\\aurora-custom\\PR_BODY.md",
+        "submissionDir": "C:\\ProgramData\\AgentSoul\\pr\\aurora-custom",
+        "themeDir": "C:\\ProgramData\\AgentSoul\\pr\\aurora-custom\\themes\\aurora-custom",
+        "prTemplatePath": "C:\\ProgramData\\AgentSoul\\pr\\aurora-custom\\PR_BODY.md",
         "files": ["manifest.json", "PR_BODY.md"],
         "sizeBytes": 14820,
         "withinGitLimit": true,
@@ -498,6 +499,86 @@ fn api_contract_gate_wave2_wave4_models_vitals_themes_and_microrig() {
     assert!(mf.pointer("/tokens/text/primary").is_some());
     assert!(mf.pointer("/tokens/accent/primary").is_some());
     assert!(draft.wcag_preview().is_some());
+
+    // 6. 真实生产 /api/team/overview（含整数 tier: 2 与大量 null 字段）抗性回归
+    let team_overview_json = r#"{
+        "ok": true,
+        "generatedAt": "2026-12-08T19:50:00Z",
+        "engines": { "swarmReady": true, "committeeReady": true },
+        "summary": {
+            "totalInstances": 1,
+            "activeInstances": 1,
+            "swarmCount": 1,
+            "activeSwarmCount": 1,
+            "committeeCount": 0,
+            "activeCommitteeCount": 0,
+            "onlineMembers": 1,
+            "workingMembers": 0,
+            "waitingMembers": 1,
+            "queuedMembers": 0,
+            "openAttentions": 0,
+            "activeDagWaves": 0,
+            "dagNodesTotal": 0,
+            "dagNodesRunning": 0,
+            "dagNodesVerified": 0
+        },
+        "activeDagWaves": [],
+        "openAttentions": [],
+        "instances": [
+            {
+                "kind": "swarm",
+                "id": "swarm-prod-1",
+                "title": "Prod Swarm",
+                "status": "active",
+                "phase": 1,
+                "sealed": false,
+                "owner": null,
+                "membersCount": 1,
+                "workingCount": 0,
+                "waitingCount": 1,
+                "queuedCount": 0,
+                "openAttentions": 0,
+                "workers": [
+                    {
+                        "name": "c1",
+                        "role": "member",
+                        "tier": 2,
+                        "parent": null,
+                        "host": "soul",
+                        "provider": null,
+                        "model": null,
+                        "preset": null,
+                        "sessionId": "swarm-prod-c1",
+                        "status": "waiting",
+                        "killed": false,
+                        "killedAt": null,
+                        "createdAt": "2026-12-08T19:00:00Z",
+                        "lastActivityAt": "2026-12-08T19:10:00Z",
+                        "elapsedMs": 175826830,
+                        "lastReadSeq": 1,
+                        "budget": { "maxTurns": 5 }
+                    }
+                ]
+            }
+        ],
+        "error": null
+    }"#;
+    let ov: TeamOverviewResponse = serde_json::from_str(team_overview_json)
+        .expect("/api/team/overview with integer tier: 2 must deserialize cleanly");
+    assert!(ov.ok && ov.instances.len() == 1);
+    assert_eq!(ov.instances[0].phase.as_deref(), Some("1"));
+    assert_eq!(ov.instances[0].workers.len(), 1);
+    assert_eq!(ov.instances[0].workers[0].tier.as_deref(), Some("2"));
+
+    // 7. 脏模型 ID 过滤 & 旧 Core 404 更新错误友好翻译回归
+    assert!(crate::settings_panel::is_clean_model_id("deepseek-chat"));
+    assert!(!crate::settings_panel::is_clean_model_id(""));
+    assert!(!crate::settings_panel::is_clean_model_id("  "));
+    assert!(!crate::settings_panel::is_clean_model_id("[object Object]"));
+    assert!(!crate::settings_panel::is_clean_model_id(" [OBJECT object] "));
+    let friendly = crate::update_ui::friendly_update_check_error("HTTP 404: 没有这个路由");
+    assert!(friendly.contains("当前后台 Core 版本偏旧"));
+    assert!(friendly.contains("重启 Core"));
 }
 
 #[test]

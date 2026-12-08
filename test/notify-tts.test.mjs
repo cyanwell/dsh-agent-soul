@@ -6,12 +6,19 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { speechUrl, apiHostOf, synthApi, redactSecret } from '../src/notify/tts-api.mjs';
+import { spawnSync } from 'node:child_process';
+import { speechUrl, apiHostOf, synthApi, redactSecret, buildApiRequest, API_PROVIDER_PRESETS } from '../src/notify/tts-api.mjs';
 import { buildSapiRequest, createLocalTts, SAPI_SCRIPT, LOCAL_WAV_MAX_BYTES } from '../src/notify/tts-local.mjs';
+import { generateSecMsGecV2, buildEdgeSsml, synthEdge, EDGE_VOICES } from '../src/notify/tts-edge.mjs';
+import { cleanSpeechText, selectBreezeBlueVoice, breezeBlueUrl, synthBreezeBlue } from '../src/notify/tts-breezeblue.mjs';
+import { detectAudioFormat, ensurePcm16Wav } from '../src/notify/audio-decode.mjs';
 import { powershellArgs, parseEnvelope, runPowerShell } from '../src/notify/powershell.mjs';
-import { createKeyStore, secretFileOf, DPAPI_SCRIPT, TTS_KEY_ENV } from '../src/notify/secret.mjs';
+import { createKeyStore, secretFileOf, DPAPI_SCRIPT, TTS_KEY_ENV, BREEZEBLUE_KEY_PROVIDER, BREEZEBLUE_KEY_ENV } from '../src/notify/secret.mjs';
 import { parseWav, encodePcm16Wav } from '../src/notify/wav.mjs';
-import { toneWav, tmpDir, rmDir, sleep } from './notify-helpers.mjs';
+import { createNotifyService } from '../src/notify/service.mjs';
+import { handleNotifyHttp, isNotifyPath } from '../src/notify/http.mjs';
+import { createTts } from '../src/voice/tts.mjs';
+import { toneWav, tmpDir, rmDir, sleep, fakeKeyStore, fakeLocalTts } from './notify-helpers.mjs';
 
 const SKIP_SAPI = process.platform !== 'win32' || process.env.AGENT_SOUL_TEST_NO_SAPI === '1';
 const MOCK_KEY = 'mock-tts-key-0123456789';
@@ -330,4 +337,307 @@ test('密钥存储（真跑 Windows DPAPI）：PowerShell 退路写出的是密�
     assert.equal(fs.existsSync(ks.file), false);
   } finally { rmDir(root); }
   await sleep(0);
+});
+
+/** 用本机 ffmpeg 把一段标准测试 WAV 现场编码成真实 MP3 字节流（无 ffmpeg 时返回 null）。 */
+function makeRealMp3Buffer(ms = 350) {
+  const wav = toneWav({ ms, sampleRate: 24000 });
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-f', 'wav', '-i', 'pipe:0', '-f', 'mp3', '-b:a', '64k', 'pipe:1'], {
+    input: wav,
+    windowsHide: true,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (r.status === 0 && Buffer.isBuffer(r.stdout) && r.stdout.length > 200) return r.stdout;
+  return null;
+}
+
+test('音频格式魔数探测与 MP3/WAV/裸PCM16 自动转码规整', async (t) => {
+  const wav = toneWav({ ms: 250, sampleRate: 24000 });
+  assert.equal(detectAudioFormat(wav), 'wav');
+  assert.equal(detectAudioFormat(Buffer.from('ID3\x03\x00\x00\x00test')), 'mp3');
+  assert.equal(detectAudioFormat(Buffer.from([0xff, 0xfb, 0x90, 0x00, 0x00, 0x00])), 'mp3');
+  assert.equal(detectAudioFormat(Buffer.from('OggS\x00\x02\x00\x00')), 'ogg');
+  assert.equal(detectAudioFormat(Buffer.from('{"error":"bad"}')), 'unknown');
+
+  // 裸 PCM16（CosyVoice 流式风格）自动包裹 WAV 头
+  const rawPcm = Buffer.alloc(11024); // ~250ms 16-bit mono (2-byte aligned)
+  for (let i = 0; i < rawPcm.length; i += 2) rawPcm.writeInt16LE(1200, i);
+  const pcmOut = await ensurePcm16Wav(rawPcm, { allowRawPcm: true, rawPcmSampleRate: 22050 });
+  assert.equal(pcmOut.detectedFormat, 'pcm16');
+  assert.equal(parseWav(pcmOut.wav).sampleRate, 22050);
+
+  // 真实 MP3 → ffmpeg 管道解码为标准 16-bit PCM WAV
+  const realMp3 = makeRealMp3Buffer(350);
+  if (!realMp3) { t.skip('本机未安装 ffmpeg'); return; }
+  assert.equal(detectAudioFormat(realMp3), 'mp3');
+  const decoded = await ensurePcm16Wav(realMp3, { contentType: 'audio/mpeg' });
+  assert.equal(decoded.detectedFormat, 'mp3');
+  const info = parseWav(decoded.wav);
+  assert.equal(info.format, 1);
+  assert.equal(info.bitsPerSample, 16);
+  assert.ok(info.durationMs >= 200, '真实 MP3 解码后时长正确：' + info.durationMs);
+});
+
+test('BreezeBlue（ElevenLabs 兼容）：文本清洗、多语 voiceId 分流、双鉴权头与 MP3 解码、错误脱敏', async (t) => {
+  assert.equal(
+    cleanSpeechText('### 标题\n请看 **重点** [链接](https://example.com) 和 `code` ```js\nconst x=1;\n``` https://foo.bar/a'),
+    '标题 请看 重点 链接 和 code',
+  );
+  assert.deepEqual(
+    selectBreezeBlueVoice('你好世界', { voiceId: 'mock_zh', voiceIdEn: 'mock_en', voiceIdJa: 'mock_ja' }),
+    { voiceId: 'mock_zh', lang: 'zh' },
+  );
+  assert.deepEqual(
+    selectBreezeBlueVoice('Hello AgentSoul synthesis ready', { voiceId: 'mock_zh', voiceIdEn: 'mock_en', voiceIdJa: 'mock_ja' }),
+    { voiceId: 'mock_en', lang: 'en' },
+  );
+  assert.deepEqual(
+    selectBreezeBlueVoice('こんにちは、音声テストです', { voiceId: 'mock_zh', voiceIdEn: 'mock_en', voiceIdJa: 'mock_ja' }),
+    { voiceId: 'mock_ja', lang: 'ja' },
+  );
+  assert.equal(
+    breezeBlueUrl('https://api.breeze.blue/v1', 'mock_voice_01'),
+    'https://api.breeze.blue/v1/text-to-speech/mock_voice_01',
+  );
+
+  const realMp3 = makeRealMp3Buffer(300);
+  if (!realMp3) { t.skip('本机未安装 ffmpeg'); return; }
+
+  const bbKey = 'mock-bb-secret-987654321';
+  const api = await mockApi((req, body, res) => {
+    if (req.url.includes('fail_voice')) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ detail: { message: 'bad xi-api-key: ' + req.headers['xi-api-key'] } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+    res.end(realMp3);
+  });
+  try {
+    const wav = await synthBreezeBlue({
+      baseUrl: api.base + '/v1',
+      voiceId: 'mock_voice_zh',
+      voiceIdEn: 'mock_voice_en',
+      stability: 0.5,
+      similarityBoost: 0.78,
+      text: '任务完成了，详见 https://example.com/report',
+      key: bbKey,
+    });
+    assert.equal(api.seen.length, 1);
+    const r = api.seen[0];
+    assert.equal(r.method, 'POST');
+    assert.equal(r.url, '/v1/text-to-speech/mock_voice_zh');
+    assert.equal(r.headers['xi-api-key'], bbKey);
+    assert.equal(r.headers.authorization, 'Bearer ' + bbKey);
+    assert.deepEqual(JSON.parse(r.body), {
+      text: '任务完成了，详见',
+      voice_settings: { stability: 0.5, similarity_boost: 0.78 },
+    });
+    assert.ok(parseWav(wav).durationMs >= 200);
+
+    // 401 错误绝不泄露 xi-api-key
+    await assert.rejects(
+      synthBreezeBlue({ baseUrl: api.base + '/v1', voiceId: 'fail_voice', text: '测试', key: bbKey }),
+      (e) => e.code === 'TTS_HTTP' && /401/.test(e.message) && !e.message.includes(bbKey),
+    );
+  } finally { await api.close(); }
+});
+
+test('Edge 神经语音：v2 Sec-MS-GEC 令牌格式、SSML 安全转义、内置预设与 MP3 转 WAV', async (t) => {
+  const token = generateSecMsGecV2(1796760000);
+  assert.match(token, /^[0-9A-F]{16}-[0-9A-F]{64}$/);
+  assert.ok(EDGE_VOICES.some((v) => v.name === 'zh-CN-XiaoxiaoNeural'));
+  const ssml = buildEdgeSsml({ text: '<hello> & "world"', voice: 'zh-CN-XiaoyiNeural', rate: 4, pitch: -10 });
+  assert.match(ssml, /zh-CN-XiaoyiNeural/);
+  assert.match(ssml, /rate='\+20%'/);
+  assert.match(ssml, /pitch='-10Hz'/);
+  assert.match(ssml, /&lt;hello&gt; &amp; &quot;world&quot;/);
+
+  const realMp3 = makeRealMp3Buffer(300);
+  if (!realMp3) { t.skip('本机未安装 ffmpeg'); return; }
+  const wav = await synthEdge({
+    text: 'Edge 神经语音合成测试',
+    voice: 'zh-CN-XiaoxiaoNeural',
+    rate: 2,
+    pitch: 5,
+    transport: async ({ ssml: gotSsml }) => {
+      assert.match(gotSsml, /Edge 神经语音合成测试/);
+      return realMp3;
+    },
+  });
+  assert.ok(parseWav(wav).durationMs >= 200);
+});
+
+test('在线 API 多协议兼容：OpenAI 返回真实 MP3 自动解码、Fish / CosyVoice / GPT-SoVITS / 火山豆包 Base64 JSON', async (t) => {
+  assert.ok(API_PROVIDER_PRESETS.length >= 5);
+  const realMp3 = makeRealMp3Buffer(300);
+  if (!realMp3) { t.skip('本机未安装 ffmpeg'); return; }
+
+  const fishReq = buildApiRequest({ provider: 'fish', baseUrl: 'https://api.fish.audio/v1/tts', model: 's1', voice: 'ref_123', format: 'mp3', text: 'hi', key: MOCK_KEY });
+  assert.equal(fishReq.url, 'https://api.fish.audio/v1/tts');
+  assert.equal(fishReq.headers.model, 's1');
+  assert.deepEqual(JSON.parse(fishReq.body), { text: 'hi', format: 'mp3', reference_id: 'ref_123' });
+
+  const gsvReq = buildApiRequest({ provider: 'gptsovits', baseUrl: 'http://127.0.0.1:9880', voice: 'ref.wav', text: '测试' });
+  assert.equal(gsvReq.method, 'GET');
+  assert.match(gsvReq.url, /\/tts\?/);
+
+  const api = await mockApi((req, body, res) => {
+    if (req.url === '/v1/audio/speech') {
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+      res.end(realMp3);
+      return;
+    }
+    if (req.url === '/inference_sft') {
+      const pcm = Buffer.alloc(22050); // 0.5s PCM16 mono
+      for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(1000, i);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(pcm);
+      return;
+    }
+    if (req.url === '/api/v1/tts') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 3000, data: realMp3.toString('base64') }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    // OpenAI 接口返回 MP3 时不再报「不是 WAV」，自动解码成功
+    const wavFromMp3 = await synthApi({ provider: 'openai', baseUrl: api.base, model: 'tts-1', voice: 'alloy', format: 'mp3', text: '你好', key: MOCK_KEY });
+    assert.ok(parseWav(wavFromMp3).durationMs >= 200);
+
+    // CosyVoice 返回裸 PCM16 自动封装标准 WAV
+    const wavFromCosy = await synthApi({ provider: 'cosyvoice', baseUrl: api.base, voice: '中文女', text: '你好' });
+    assert.equal(parseWav(wavFromCosy).sampleRate, 22050);
+
+    // 火山豆包返回 JSON { data: base64(mp3) } 自动解包并解码
+    const wavFromDoubao = await synthApi({ provider: 'doubao', baseUrl: api.base, voice: 'zh_female_cancan_mars_bigtts', text: '你好', key: 'app1:tok1' });
+    assert.ok(parseWav(wavFromDoubao).durationMs >= 200);
+  } finally { await api.close(); }
+});
+
+test('统一服务与 /api/tts/* + /api/notify/* 试听、独立 BreezeBlue DPAPI 密钥槽位、voice/tts.mjs 复用', async () => {
+  const dir = tmpDir('tts-unified');
+  const voiceOutDir = path.join(dir, 'voice-out');
+  const apiKeys = fakeKeyStore();
+  const bbKeys = fakeKeyStore();
+  const localTts = fakeLocalTts();
+  const wavSample = toneWav({ ms: 260, sampleRate: 24000 });
+  const mockApiSrv = await mockApi((req, _body, res) => {
+    res.writeHead(200, { 'Content-Type': 'audio/wav' });
+    res.end(wavSample);
+  });
+
+  const svc = createNotifyService({
+    dataDir: dir,
+    root: dir,
+    keyStore: apiKeys,
+    breezeBlueKeyStore: bbKeys,
+    localTts,
+    edgeTts: {
+      available: () => true,
+      voices: () => EDGE_VOICES.map((v) => ({ ...v })),
+      synth: async () => wavSample,
+    },
+  });
+
+  try {
+    // 1. 保存 BreezeBlue 配置与独立密钥（永不回显明文）
+    const upd = await svc.updateConfig({
+      tts: {
+        engine: 'breezeblue',
+        breezeblue: {
+          baseUrl: mockApiSrv.base + '/v1',
+          voiceId: 'mock_bb_voice',
+          key: 'mock-bb-only-secret',
+        },
+      },
+    });
+    assert.equal(upd.status, 200);
+    assert.equal(upd.body.tts.engine, 'breezeblue');
+    assert.equal(upd.body.tts.breezeblue.hasKey, true);
+    assert.equal('key' in upd.body.tts.breezeblue, false);
+    assert.equal(await bbKeys.get(), 'mock-bb-only-secret');
+    assert.equal(await apiKeys.get(), '');
+
+    // 2. 草稿立即试听（BreezeBlue & Edge 均可直接出声）
+    const bbTry = await svc.tts({ text: '立刻试听 BreezeBlue', engine: 'breezeblue' });
+    assert.equal(bbTry.ok, true);
+    assert.equal(bbTry.engine, 'breezeblue');
+    assert.ok(bbTry.url.startsWith('/api/notify/audio/'));
+    assert.equal(mockApiSrv.seen[0].headers['xi-api-key'], 'mock-bb-only-secret');
+
+    // 安全隔离：草稿换了未保存的新 host，绝不把已存密钥发给新 host
+    const otherSrv = await mockApi((_req, _body, res) => {
+      res.writeHead(200, { 'Content-Type': 'audio/wav' });
+      res.end(wavSample);
+    });
+    try {
+      await svc.tts({ text: '换地址测试', engine: 'breezeblue', baseUrl: otherSrv.base + '/v1', voice: 'other_v' });
+      assert.equal(otherSrv.seen[0].headers['xi-api-key'], undefined, '未保存新 host 不得携带旧 host 密钥');
+    } finally { await otherSrv.close(); }
+
+    const edgeTry = await svc.tts({ text: '试听 Edge 神经语音', engine: 'edge', voice: 'zh-CN-XiaoyiNeural', rate: 2, pitch: 5 });
+    assert.equal(edgeTry.ok, true);
+    assert.equal(edgeTry.engine, 'edge');
+
+    // 3. /api/tts/* HTTP 路由验证（读公开、写必须鉴权、支持 raw WAV 返回）
+    assert.equal(isNotifyPath('/api/tts/speak'), true);
+    assert.equal(isNotifyPath('/api/tts/presets'), true);
+
+    const httpSrv = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      handleNotifyHttp(req, res, u, {
+        service: svc,
+        tokenOk: () => req.headers['x-soul-token'] === 'test-tok',
+      });
+    });
+    await new Promise((r) => httpSrv.listen(0, '127.0.0.1', r));
+    const base = 'http://127.0.0.1:' + httpSrv.address().port;
+    try {
+      const presetsRes = await fetch(`${base}/api/tts/presets`);
+      assert.equal(presetsRes.status, 200);
+      const presets = await presetsRes.json();
+      assert.equal(presets.ok, true);
+      assert.ok(presets.engines.includes('breezeblue'));
+      assert.ok(presets.engines.includes('edge'));
+
+      const unauthSpeak = await fetch(`${base}/api/tts/speak`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '未鉴权测试', engine: 'edge' }),
+      });
+      assert.equal(unauthSpeak.status, 401);
+
+      const rawSpeak = await fetch(`${base}/api/tts/speak`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-soul-token': 'test-tok' },
+        body: JSON.stringify({ text: '直出 WAV 测试', engine: 'edge', raw: true }),
+      });
+      assert.equal(rawSpeak.status, 200);
+      assert.match(rawSpeak.headers.get('content-type') || '', /audio\/wav/);
+      const rawBuf = Buffer.from(await rawSpeak.arrayBuffer());
+      assert.ok(parseWav(rawBuf).durationMs >= 200);
+    } finally {
+      await new Promise((r) => httpSrv.close(() => r()));
+    }
+
+    // 4. src/voice/tts.mjs 复用统一 Notify 多引擎并落盘真 WAV
+    const voiceTts = createTts({ outDir: voiceOutDir, notifyService: svc });
+    const spoken = await voiceTts.speak('通过统一语音引擎合成');
+    assert.equal(spoken.ok, true);
+    assert.equal(spoken.engine, 'breezeblue');
+    assert.equal(fs.existsSync(spoken.file), true);
+    assert.ok(fs.statSync(spoken.file).size >= 1000);
+
+    // 5. BreezeBlue 独立密钥槽位命名约定验证
+    assert.equal(secretFileOf(dir, BREEZEBLUE_KEY_PROVIDER), path.join(dir, 'data', 'secrets', 'notify-tts-breezeblue.dpapi'));
+    assert.equal(BREEZEBLUE_KEY_ENV, 'AGENT_SOUL_BREEZEBLUE_KEY');
+  } finally {
+    await svc.dispose();
+    await mockApiSrv.close();
+    rmDir(dir);
+  }
 });

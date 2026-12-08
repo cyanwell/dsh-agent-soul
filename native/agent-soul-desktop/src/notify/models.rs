@@ -19,6 +19,11 @@ pub const DEFAULT_DONE_TEXT: &str = "任务完成了";
 pub const MAX_TTS_TEXT_CHARS: usize = 500;
 pub const TTS_RATE_MIN: i32 = -10;
 pub const TTS_RATE_MAX: i32 = 10;
+pub const TTS_PITCH_MIN: i32 = -50;
+pub const TTS_PITCH_MAX: i32 = 50;
+pub const DEFAULT_EDGE_VOICE: &str = "zh-CN-XiaoxiaoNeural";
+pub const DEFAULT_BREEZEBLUE_BASE_URL: &str = "https://api.breeze.blue/v1";
+pub const DEFAULT_PREVIEW_TEXT: &str = "你好，AgentSoul 语音合成测试成功";
 
 /// 播放端（`playOn`）取值与中文说明。
 pub const PLAY_ON_OPTIONS: [(&str, &str); 4] = [
@@ -35,8 +40,86 @@ pub const SOUND_MODES: [(&str, &str); 3] = [
     ("phrase", "常用语音"),
 ];
 
-/// 语音合成引擎（`tts.engine`）取值与中文说明。
-pub const TTS_ENGINES: [(&str, &str); 2] = [("local", "本机语音合成"), ("api", "在线 API")];
+/// 语音合成引擎（`tts.engine`）取值与中文说明（BreezeBlue 为一等定制引擎）。
+pub const TTS_ENGINES: [(&str, &str); 4] = [
+    ("breezeblue", "BreezeBlue (专属定制)"),
+    ("edge", "Edge 神经语音"),
+    ("local", "本机语音合成"),
+    ("api", "在线 API (OpenAI 兼容)"),
+];
+
+/// 在线 API 音频格式选项（`tts.api.format`）。
+pub const API_FORMAT_OPTIONS: [(&str, &str); 3] = [
+    ("auto", "自动兼容"),
+    ("wav", "WAV"),
+    ("mp3", "MP3"),
+];
+
+/// 内置高质量 Edge 中文神经音色预设（免费免 Key）。
+pub const EDGE_VOICE_PRESETS: [(&str, &str); 8] = [
+    ("zh-CN-XiaoxiaoNeural", "晓晓（温暖自然 · 女声）"),
+    ("zh-CN-XiaoyiNeural", "晓伊（灵动活泼 · 女声）"),
+    ("zh-CN-YunxiNeural", "云希（阳光青年 · 男声）"),
+    ("zh-CN-YunjianNeural", "云健（沉稳播音 · 男声）"),
+    ("zh-CN-YunxiaNeural", "云夏（清亮少年 · 男声）"),
+    ("zh-CN-YunyangNeural", "云扬（新闻专业 · 男声）"),
+    ("zh-CN-liaoning-XiaobeiNeural", "晓北（东北风趣 · 女声）"),
+    ("zh-CN-shaanxi-XiaoniNeural", "晓妮（陕西特色 · 女声）"),
+];
+
+/// 在线 API 一键快捷模板。
+#[derive(Debug, Clone, Copy)]
+pub struct ApiProviderPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    pub model: &'static str,
+    pub voice: &'static str,
+    pub format: &'static str,
+}
+
+pub const API_PROVIDER_PRESETS: [ApiProviderPreset; 5] = [
+    ApiProviderPreset {
+        id: "openai",
+        label: "OpenAI 兼容",
+        base_url: "https://api.openai.com/v1",
+        model: "tts-1",
+        voice: "alloy",
+        format: "auto",
+    },
+    ApiProviderPreset {
+        id: "fish",
+        label: "Fish Audio",
+        base_url: "https://api.fish.audio/v1/tts",
+        model: "s1",
+        voice: "default",
+        format: "mp3",
+    },
+    ApiProviderPreset {
+        id: "cosyvoice",
+        label: "CosyVoice 本地",
+        base_url: "http://127.0.0.1:50000",
+        model: "cosyvoice-sft",
+        voice: "中文女",
+        format: "wav",
+    },
+    ApiProviderPreset {
+        id: "gptsovits",
+        label: "GPT-SoVITS v2",
+        base_url: "http://127.0.0.1:9880",
+        model: "gpt-sovits-v2",
+        voice: "default",
+        format: "wav",
+    },
+    ApiProviderPreset {
+        id: "doubao",
+        label: "火山豆包",
+        base_url: "https://openspeech.bytedance.com/api/v1/tts",
+        model: "volcano_tts",
+        voice: "zh_female_cancan_mars_bigtts",
+        format: "mp3",
+    },
+];
 
 /// 事件类型（`kind`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,11 +425,41 @@ pub struct NotifyTtsLocal {
     pub voice: String,
     /// -10 到 10。
     pub rate: i32,
+    /// 0 到 100（本机 SAPI 合成音量）。
+    pub volume: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyTtsEdge {
+    pub voice: String,
+    /// -10 到 10。
+    pub rate: i32,
+    /// -50 到 50 Hz。
+    pub pitch: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyTtsBreezeBlue {
+    pub base_url: String,
+    pub voice_id: String,
+    pub voice_id_en: String,
+    pub voice_id_ja: String,
+    pub stability: f32,
+    pub similarity_boost: f32,
+    pub clean_markdown: bool,
+    /// 密钥只写不读：内核只回 `hasKey`，保存时永不回传。
+    #[serde(skip_serializing)]
+    pub has_key: bool,
+    #[serde(skip_serializing)]
+    pub key_source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotifyTtsApi {
+    pub provider: String,
     pub base_url: String,
     pub model: String,
     pub voice: String,
@@ -361,9 +474,11 @@ pub struct NotifyTtsApi {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NotifyTtsConfig {
-    /// `local` | `api`
+    /// `local` | `edge` | `breezeblue` | `api`
     pub engine: String,
     pub local: NotifyTtsLocal,
+    pub edge: NotifyTtsEdge,
+    pub breezeblue: NotifyTtsBreezeBlue,
     pub api: NotifyTtsApi,
 }
 
@@ -386,6 +501,14 @@ pub struct NotifyKernelFields {
     pub attention_min_turn: bool,
     /// `events.done.includeFederation`
     pub done_include_federation: bool,
+    /// `tts.local.volume`
+    pub local_volume: bool,
+    /// `tts.edge`
+    pub tts_edge: bool,
+    /// `tts.breezeblue`
+    pub tts_breezeblue: bool,
+    /// `tts.api.provider`
+    pub api_provider: bool,
 }
 
 /// `GET /api/notify/config` 的完整配置。
@@ -407,13 +530,15 @@ pub struct NotifyConfig {
 }
 
 /// 合成一句语音（试听、新增常用语音）时发给内核的参数，取自设置页草稿。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NotifySynthParams {
     pub engine: String,
     /// ★ 总是发出：本机引擎下空串表示「系统默认语音」，省略的话内核会改用已保存的语音。
     pub voice: String,
-    /// 本机引擎的语速（-10–10）；接口引擎不用语速，为 `None`。
+    /// 本机 / Edge 引擎的语速（-10–10）；其他引擎为 `None`。
     pub rate: Option<i32>,
+    /// 附加草稿字段（Edge 音调、本机音量、BreezeBlue 参数、在线 API 模板/地址/模型/格式）。
+    pub extra: Map<String, Value>,
 }
 
 impl Default for NotifyConfig {
@@ -432,8 +557,26 @@ impl Default for NotifyConfig {
                 local: NotifyTtsLocal {
                     voice: String::new(),
                     rate: 0,
+                    volume: 100,
+                },
+                edge: NotifyTtsEdge {
+                    voice: DEFAULT_EDGE_VOICE.to_string(),
+                    rate: 0,
+                    pitch: 0,
+                },
+                breezeblue: NotifyTtsBreezeBlue {
+                    base_url: DEFAULT_BREEZEBLUE_BASE_URL.to_string(),
+                    voice_id: String::new(),
+                    voice_id_en: String::new(),
+                    voice_id_ja: String::new(),
+                    stability: 0.5,
+                    similarity_boost: 0.78,
+                    clean_markdown: true,
+                    has_key: false,
+                    key_source: String::new(),
                 },
                 api: NotifyTtsApi {
+                    provider: "openai".to_string(),
                     base_url: String::new(),
                     model: "tts-1".to_string(),
                     voice: "alloy".to_string(),
@@ -507,8 +650,65 @@ impl NotifyConfig {
                 if let Some(n) = json_i64(l, "rate") {
                     c.tts.local.rate = n.clamp(TTS_RATE_MIN as i64, TTS_RATE_MAX as i64) as i32;
                 }
+                if let Some(n) = json_u64(l, "volume") {
+                    c.tts.local.volume = n.min(100) as u32;
+                    c.kernel_fields.local_volume = true;
+                }
+            }
+            if let Some(ed) = t.get("edge").and_then(Value::as_object) {
+                c.kernel_fields.tts_edge = true;
+                if let Some(s) = json_str(ed, "voice") {
+                    if !s.trim().is_empty() {
+                        c.tts.edge.voice = s.trim().to_string();
+                    }
+                }
+                if let Some(n) = json_i64(ed, "rate") {
+                    c.tts.edge.rate = n.clamp(TTS_RATE_MIN as i64, TTS_RATE_MAX as i64) as i32;
+                }
+                if let Some(n) = json_i64(ed, "pitch") {
+                    c.tts.edge.pitch = n.clamp(TTS_PITCH_MIN as i64, TTS_PITCH_MAX as i64) as i32;
+                }
+            }
+            if let Some(bb) = t.get("breezeblue").and_then(Value::as_object) {
+                c.kernel_fields.tts_breezeblue = true;
+                if let Some(s) = json_str(bb, "baseUrl") {
+                    if !s.trim().is_empty() {
+                        c.tts.breezeblue.base_url = s;
+                    }
+                }
+                if let Some(s) = json_str(bb, "voiceId") {
+                    c.tts.breezeblue.voice_id = s;
+                }
+                if let Some(s) = json_str(bb, "voiceIdEn") {
+                    c.tts.breezeblue.voice_id_en = s;
+                }
+                if let Some(s) = json_str(bb, "voiceIdJa") {
+                    c.tts.breezeblue.voice_id_ja = s;
+                }
+                if let Some(f) = bb.get("stability").and_then(value_to_f64) {
+                    c.tts.breezeblue.stability = (f as f32).clamp(0.0, 1.0);
+                }
+                if let Some(f) = bb.get("similarityBoost").and_then(value_to_f64) {
+                    c.tts.breezeblue.similarity_boost = (f as f32).clamp(0.0, 1.0);
+                }
+                if let Some(b) = json_bool(bb, "cleanMarkdown") {
+                    c.tts.breezeblue.clean_markdown = b;
+                }
+                if let Some(b) = json_bool(bb, "hasKey") {
+                    c.tts.breezeblue.has_key = b;
+                }
+                if let Some(s) = json_str(bb, "keySource") {
+                    c.tts.breezeblue.key_source = s.trim().to_ascii_lowercase();
+                }
             }
             if let Some(a) = t.get("api").and_then(Value::as_object) {
+                if let Some(s) = json_str(a, "provider") {
+                    let s = s.trim().to_ascii_lowercase();
+                    if !s.is_empty() {
+                        c.tts.api.provider = s;
+                        c.kernel_fields.api_provider = true;
+                    }
+                }
                 if let Some(s) = json_str(a, "baseUrl") {
                     c.tts.api.base_url = s;
                 }
@@ -575,22 +775,91 @@ impl NotifyConfig {
             "" => "local".to_string(),
             e => e.to_string(),
         };
-        if engine == "api" {
-            let voice = self.tts.api.voice.trim();
-            if voice.is_empty() {
-                return Err("使用在线 API 合成时请先填写音色".to_string());
+        let mut extra = Map::new();
+        match engine.as_str() {
+            "breezeblue" => {
+                let vid = self.tts.breezeblue.voice_id.trim();
+                let vid_en = self.tts.breezeblue.voice_id_en.trim();
+                let vid_ja = self.tts.breezeblue.voice_id_ja.trim();
+                if vid.is_empty() && vid_en.is_empty() && vid_ja.is_empty() {
+                    return Err("使用 BreezeBlue 合成时请先填写主音色 Voice ID".to_string());
+                }
+                let base_url = self.tts.breezeblue.base_url.trim();
+                if !base_url.is_empty() {
+                    extra.insert("baseUrl".into(), Value::String(base_url.to_string()));
+                }
+                if !vid_en.is_empty() {
+                    extra.insert("voiceIdEn".into(), Value::String(vid_en.to_string()));
+                }
+                if !vid_ja.is_empty() {
+                    extra.insert("voiceIdJa".into(), Value::String(vid_ja.to_string()));
+                }
+                extra.insert(
+                    "stability".into(),
+                    serde_json::json!((self.tts.breezeblue.stability.clamp(0.0, 1.0) * 100.0).round() / 100.0),
+                );
+                extra.insert(
+                    "similarityBoost".into(),
+                    serde_json::json!((self.tts.breezeblue.similarity_boost.clamp(0.0, 1.0) * 100.0).round() / 100.0),
+                );
+                extra.insert("cleanMarkdown".into(), Value::Bool(self.tts.breezeblue.clean_markdown));
+                Ok(NotifySynthParams {
+                    engine,
+                    voice: vid.to_string(),
+                    rate: None,
+                    extra,
+                })
             }
-            return Ok(NotifySynthParams {
-                engine,
-                voice: voice.to_string(),
-                rate: None,
-            });
+            "edge" => {
+                let voice = self.tts.edge.voice.trim();
+                let voice = if voice.is_empty() { DEFAULT_EDGE_VOICE } else { voice };
+                extra.insert(
+                    "pitch".into(),
+                    Value::from(self.tts.edge.pitch.clamp(TTS_PITCH_MIN, TTS_PITCH_MAX)),
+                );
+                Ok(NotifySynthParams {
+                    engine,
+                    voice: voice.to_string(),
+                    rate: Some(self.tts.edge.rate.clamp(TTS_RATE_MIN, TTS_RATE_MAX)),
+                    extra,
+                })
+            }
+            "api" => {
+                let voice = self.tts.api.voice.trim();
+                if voice.is_empty() {
+                    return Err("使用在线 API 合成时请先填写音色".to_string());
+                }
+                if self.kernel_fields.api_provider && !self.tts.api.provider.trim().is_empty() {
+                    extra.insert("provider".into(), Value::String(self.tts.api.provider.trim().to_string()));
+                }
+                if !self.tts.api.base_url.trim().is_empty() {
+                    extra.insert("baseUrl".into(), Value::String(self.tts.api.base_url.trim().to_string()));
+                }
+                if !self.tts.api.model.trim().is_empty() {
+                    extra.insert("model".into(), Value::String(self.tts.api.model.trim().to_string()));
+                }
+                if !self.tts.api.format.trim().is_empty() {
+                    extra.insert("format".into(), Value::String(self.tts.api.format.trim().to_string()));
+                }
+                Ok(NotifySynthParams {
+                    engine,
+                    voice: voice.to_string(),
+                    rate: None,
+                    extra,
+                })
+            }
+            _ => {
+                if self.kernel_fields.local_volume {
+                    extra.insert("localVolume".into(), Value::from(self.tts.local.volume.min(100)));
+                }
+                Ok(NotifySynthParams {
+                    engine,
+                    voice: self.tts.local.voice.trim().to_string(),
+                    rate: Some(self.tts.local.rate.clamp(TTS_RATE_MIN, TTS_RATE_MAX)),
+                    extra,
+                })
+            }
         }
-        Ok(NotifySynthParams {
-            engine,
-            voice: self.tts.local.voice.trim().to_string(),
-            rate: Some(self.tts.local.rate.clamp(TTS_RATE_MIN, TTS_RATE_MAX)),
-        })
     }
 
     /// 生成部分更新：只包含与 `server` 不同的字段（不含 `hasKey`）；没有差异时返回 `None`。
@@ -605,6 +874,18 @@ impl NotifyConfig {
         }
         if !server.kernel_fields.done_include_federation {
             json_remove_path(&mut patch, &["events", "done", "includeFederation"]);
+        }
+        if !server.kernel_fields.local_volume {
+            json_remove_path(&mut patch, &["tts", "local", "volume"]);
+        }
+        if !server.kernel_fields.tts_edge {
+            json_remove_path(&mut patch, &["tts", "edge"]);
+        }
+        if !server.kernel_fields.tts_breezeblue {
+            json_remove_path(&mut patch, &["tts", "breezeblue"]);
+        }
+        if !server.kernel_fields.api_provider {
+            json_remove_path(&mut patch, &["tts", "api", "provider"]);
         }
         match &patch {
             Value::Object(m) if m.is_empty() => None,
@@ -847,6 +1128,8 @@ impl NotifyVoice {
 pub struct NotifyVoices {
     pub available: bool,
     pub local: Vec<NotifyVoice>,
+    pub edge_available: bool,
+    pub edge: Vec<NotifyVoice>,
     /// 不可用的原因（内核增补字段 `error`）。
     pub error: Option<String>,
 }
@@ -856,29 +1139,34 @@ impl NotifyVoices {
         let Some(o) = v.as_object() else {
             return Self::default();
         };
-        let local: Vec<NotifyVoice> = o
-            .get("local")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|it| {
-                        let io = it.as_object()?;
-                        let name = json_str(io, "name")?.trim().to_string();
-                        if name.is_empty() {
-                            return None;
-                        }
-                        Some(NotifyVoice {
-                            name,
-                            culture: json_str(io, "culture").unwrap_or_default(),
-                            gender: json_str(io, "gender").unwrap_or_default(),
+        let parse_list = |key: &str| -> Vec<NotifyVoice> {
+            o.get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| {
+                            let io = it.as_object()?;
+                            let name = json_str(io, "name")?.trim().to_string();
+                            if name.is_empty() {
+                                return None;
+                            }
+                            Some(NotifyVoice {
+                                name,
+                                culture: json_str(io, "culture").unwrap_or_default(),
+                                gender: json_str(io, "gender").unwrap_or_default(),
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let local = parse_list("local");
+        let edge = parse_list("edge");
         Self {
             available: json_bool(o, "available").unwrap_or(!local.is_empty()),
             local,
+            edge_available: json_bool(o, "edgeAvailable").unwrap_or(!edge.is_empty()),
+            edge,
             error: json_str(o, "error")
                 .map(|s| s.trim().chars().take(200).collect::<String>())
                 .filter(|s| !s.is_empty()),

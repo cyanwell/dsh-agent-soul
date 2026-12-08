@@ -1455,7 +1455,7 @@ fn settings_tab_renders_headless_in_every_branch_without_service() {
     assert!(!out.shapes.is_empty(), "空状态下应能渲染");
 
     let mut rich = rich_state();
-    for engine in ["local", "api", "unknown"] {
+    for engine in ["breezeblue", "edge", "local", "api", "unknown"] {
         rich.draft.tts.engine = engine.into();
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -2153,20 +2153,110 @@ fn synth_params_carry_draft_voice_and_rate() {
     c.tts.local.rate = 4;
     assert_eq!(
         c.synth_params().unwrap(),
-        NotifySynthParams { engine: "local".into(), voice: String::new(), rate: Some(4) },
+        NotifySynthParams {
+            engine: "local".into(),
+            voice: String::new(),
+            rate: Some(4),
+            extra: serde_json::Map::new(),
+        },
         "本机：语音为空也照发空串，语速照发"
     );
     c.tts.engine = String::new();
     assert_eq!(c.synth_params().unwrap().engine, "local");
     c.tts.engine = "api".into();
     c.tts.api.voice = " nova ".into();
-    assert_eq!(
-        c.synth_params().unwrap(),
-        NotifySynthParams { engine: "api".into(), voice: "nova".into(), rate: None },
-        "接口：音色照发，不带语速"
-    );
+    let api_p = c.synth_params().unwrap();
+    assert_eq!(api_p.engine, "api");
+    assert_eq!(api_p.voice, "nova");
+    assert_eq!(api_p.rate, None);
+    assert_eq!(api_p.extra.get("model"), Some(&json!("tts-1")));
+    assert_eq!(api_p.extra.get("format"), Some(&json!("wav")));
     c.tts.api.voice = String::new();
     assert!(c.synth_params().unwrap_err().contains("音色"));
+
+    // Edge 神经语音：默认音色 + 语速 + 音调
+    c.tts.engine = "edge".into();
+    c.tts.edge.voice = String::new();
+    c.tts.edge.rate = 3;
+    c.tts.edge.pitch = -5;
+    let edge_p = c.synth_params().unwrap();
+    assert_eq!(edge_p.engine, "edge");
+    assert_eq!(edge_p.voice, DEFAULT_EDGE_VOICE);
+    assert_eq!(edge_p.rate, Some(3));
+    assert_eq!(edge_p.extra.get("pitch"), Some(&json!(-5)));
+
+    // BreezeBlue 专属定制：缺 Voice ID 拦截；填好后透传多语与声线参数
+    c.tts.engine = "breezeblue".into();
+    c.tts.breezeblue.voice_id = "  ".into();
+    assert!(c.synth_params().unwrap_err().contains("Voice ID"));
+    c.tts.breezeblue.voice_id = "voice_demo_zh".into();
+    c.tts.breezeblue.voice_id_en = "voice_demo_en".into();
+    c.tts.breezeblue.stability = 0.62;
+    c.tts.breezeblue.similarity_boost = 0.85;
+    let bb_p = c.synth_params().unwrap();
+    assert_eq!(bb_p.engine, "breezeblue");
+    assert_eq!(bb_p.voice, "voice_demo_zh");
+    assert_eq!(bb_p.rate, None);
+    assert_eq!(bb_p.extra.get("voiceIdEn"), Some(&json!("voice_demo_en")));
+    assert_eq!(bb_p.extra.get("cleanMarkdown"), Some(&json!(true)));
+}
+
+#[test]
+fn breezeblue_and_edge_config_respect_kernel_fields_and_readonly_keys() {
+    // 旧内核不含新字段：patch_against 不发新增字段
+    let old = NotifyConfig::default();
+    let mut draft = old.clone();
+    draft.tts.local.volume = 60;
+    draft.tts.edge.pitch = 10;
+    draft.tts.breezeblue.voice_id = "voice_demo".into();
+    draft.tts.api.provider = "fish".into();
+    assert_eq!(draft.patch_against(&old), None);
+
+    // 新内核回报新字段：宽容解析 + 只读密钥不序列化 + 最小补丁精确下发
+    let new_srv = NotifyConfig::from_value(&json!({
+        "tts": {
+            "engine": "breezeblue",
+            "local": { "voice": "", "rate": 0, "volume": 90 },
+            "edge": { "voice": "zh-CN-YunxiNeural", "rate": 2, "pitch": -4 },
+            "breezeblue": {
+                "baseUrl": "https://api.breeze.blue/v1",
+                "voiceId": "voice_demo_1",
+                "voiceIdEn": "",
+                "voiceIdJa": "",
+                "stability": 0.5,
+                "similarityBoost": 0.78,
+                "cleanMarkdown": true,
+                "hasKey": true,
+                "keySource": "dpapi"
+            },
+            "api": { "provider": "openai", "format": "auto" }
+        }
+    }));
+    assert!(new_srv.kernel_fields.local_volume);
+    assert!(new_srv.kernel_fields.tts_edge);
+    assert!(new_srv.kernel_fields.tts_breezeblue);
+    assert!(new_srv.kernel_fields.api_provider);
+    assert!(new_srv.tts.breezeblue.has_key);
+    assert_eq!(new_srv.tts.breezeblue.key_source, "dpapi");
+    let serialized = serde_json::to_value(&new_srv).unwrap();
+    assert!(serialized["tts"]["breezeblue"].get("hasKey").is_none());
+    assert!(serialized["tts"]["breezeblue"].get("keySource").is_none());
+
+    let mut d2 = new_srv.clone();
+    d2.tts.breezeblue.voice_id = "voice_demo_2".into();
+    d2.tts.edge.pitch = 8;
+    d2.tts.local.volume = 80;
+    let patch = d2.patch_against(&new_srv).unwrap();
+    assert_eq!(
+        patch,
+        json!({
+            "tts": {
+                "local": { "volume": 80 },
+                "edge": { "pitch": 8 },
+                "breezeblue": { "voiceId": "voice_demo_2" }
+            }
+        })
+    );
 }
 
 #[test]

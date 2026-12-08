@@ -27,13 +27,13 @@ export function normalizeReasoningEffort(raw) {
 export function normalizeModelOverrideEntry(raw, { maxIdLen = 160 } = {}) {
   if (typeof raw === 'string') {
     const id = raw.trim();
-    if (!id) return null;
+    if (!id || id.toLowerCase() === '[object object]') return null;
     if (id.length > maxIdLen || /[\r\n\0]/.test(id)) return { error: '模型名格式不合法或过长' };
     return { id, hasCustomOverride: false };
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const id = String(raw.id || raw.model || '').trim();
-  if (!id) return null;
+  if (!id || id.toLowerCase() === '[object object]') return null;
   if (id.length > maxIdLen || /[\r\n\0]/.test(id)) return { error: '模型名格式不合法或过长' };
 
   const out = { id };

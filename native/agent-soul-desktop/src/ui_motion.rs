@@ -665,6 +665,14 @@ mod tests {
 
     #[test]
     fn spring_critically_damped_converges_without_overshoot_and_sleeps() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
         let mut pool = SpringPool::new();
         pool.set_target_with("drawer_w", 280.0, 0.0, SpringConfig::SNAPPY);
         assert!(pool.is_active());
@@ -696,10 +704,19 @@ mod tests {
         assert_eq!(pool.active_count(), 0);
         // 再次 tick 仍然返回 false，绝不无故唤醒
         assert!(!pool.tick_with_mode(1.0 / 60.0, MotionMode::Full));
+        crate::theme::set_active_theme_overrides(prev);
     }
 
     #[test]
     fn spring_clamps_huge_dt_after_background_resume() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
         let mut pool = SpringPool::new();
         pool.set_target_with("panel_alpha", 1.0, 0.0, SpringConfig::SNAPPY);
         // 模拟切后台 30 秒后唤醒，或传入 NaN/负值
@@ -711,10 +728,19 @@ mod tests {
         let _ = pool.tick_with_mode(-5.0, MotionMode::Full);
         let v2 = pool.get("panel_alpha").unwrap();
         assert!(v2.is_finite(), "NaN/negative dt must not poison spring");
+        crate::theme::set_active_theme_overrides(prev);
     }
 
     #[test]
     fn spring_zero_wakeup_when_already_at_target_or_snapped() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::theme::active_theme_overrides();
+        let mut full_ov = prev.clone();
+        full_ov.motion_mode = MotionMode::Full;
+        crate::theme::set_active_theme_overrides(full_ov);
+
         let mut pool = SpringPool::new();
         pool.set_target("idle_key", 1.0);
         assert!(!pool.is_active());
@@ -725,6 +751,7 @@ mod tests {
         pool.snap("snap_key", 100.0);
         assert!(!pool.is_active());
         assert!(!pool.tick_with_mode(0.016, MotionMode::Full));
+        crate::theme::set_active_theme_overrides(prev);
     }
 
     #[test]

@@ -23,6 +23,24 @@ pub const AUTO_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// 下载/校验进行中时的状态轮询间隔。
 pub const DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
+/// 将旧版 Core 缺失 `/api/update/check` 路由的生硬 404 错误翻译为友好中文升级引导。
+pub fn friendly_update_check_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("没有这个路由")
+        || lower.contains("404")
+        || lower.contains("not found")
+    {
+        format!(
+            "当前后台 Core 版本偏旧，暂未内置更新接口；请点击顶部「重启 Core」同步至最新 v{APP_VERSION} 后重试。"
+        )
+    } else if trimmed.is_empty() {
+        "更新服务暂不可用".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 供 `main.rs` 消费的更新交互动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateUiAction {
@@ -134,11 +152,12 @@ impl UpdateUiState {
         match result {
             Ok(resp) => {
                 if !resp.ok {
-                    let err = resp
+                    let raw_err = resp
                         .error
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "更新服务暂不可用".to_string());
+                    let err = friendly_update_check_error(&raw_err);
                     self.check_error = Some(err.clone());
                     if force {
                         actions.push(UpdateUiAction::Toast {
@@ -171,7 +190,8 @@ impl UpdateUiState {
                     self.open_modal();
                 }
             }
-            Err(err) => {
+            Err(raw_err) => {
+                let err = friendly_update_check_error(&raw_err);
                 self.check_error = Some(err.clone());
                 if force {
                     actions.push(UpdateUiAction::Toast {

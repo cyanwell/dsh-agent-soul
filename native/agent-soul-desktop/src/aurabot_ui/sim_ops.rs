@@ -4,7 +4,7 @@
 use crate::aurabot_ui::overview::{card_heading, section_banner, semantic_chip, studio_card};
 use crate::aurabot_ui::state::{
     AurabotContextInfo, AurabotSection, AurabotSimulateRequest, AurabotStudioAction,
-    AurabotStudioState, LogLevelFilter,
+    AurabotStudioState, LogLevelFilter, ModuleToggleView,
 };
 use crate::theme::{active_palette, palette, scaled_px, type_scale};
 use crate::theme_center::themed_range_slider;
@@ -58,6 +58,7 @@ pub fn render_modules_center(
     ui.add_space(12.0);
 
     let q = state.module_query.trim().to_ascii_lowercase();
+    let mut toggled_mod: Option<(String, bool)> = None;
     for m in &mut state.modules {
         if !q.is_empty()
             && !m.name.to_ascii_lowercase().contains(&q)
@@ -67,33 +68,37 @@ pub fn render_modules_center(
             continue;
         }
         studio_card(ui, &tp, None, false, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(bold_text(&m.name, type_scale::BODY, tp.text_primary));
-                        semantic_chip(
-                            ui,
-                            &tp,
-                            if m.builtin { "内置" } else { "扩展" },
-                            if m.builtin { tp.accent_primary } else { tp.accent_secondary },
-                            false,
-                        );
-                    });
-                    ui.label(
-                        RichText::new(&m.description)
-                            .size(scaled_px(type_scale::CAPTION))
-                            .color(tp.text_secondary),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let lbl = if m.enabled { "已启用" } else { "已停用" };
-                    if toggle_pill_switch(ui, &mut m.enabled, lbl, tp.semantic_ok).changed() {
-                        // 仅本地视图切换，后续由保存统一提交
-                    }
-                });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold_text(&m.name, type_scale::BODY, tp.text_primary));
+                semantic_chip(
+                    ui,
+                    &tp,
+                    if m.builtin { "内置" } else { "扩展" },
+                    if m.builtin { tp.accent_primary } else { tp.accent_secondary },
+                    false,
+                );
+                let lbl = if m.enabled { "已启用" } else { "已停用" };
+                if toggle_pill_switch(ui, &mut m.enabled, lbl, tp.semantic_ok).changed() {
+                    toggled_mod = Some((m.id.clone(), m.enabled));
+                }
             });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&m.description)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
         });
         ui.add_space(8.0);
+    }
+    if let Some((mid, on)) = toggled_mod {
+        state
+            .draft_config
+            .modules
+            .entry(mid)
+            .or_insert_with(ModuleToggleView::default)
+            .enabled = on;
+        state.mark_dirty();
     }
 
     action
@@ -164,7 +169,7 @@ pub fn render_offline_simulator(
                 }
 
                 ui.label(bold_text("模拟发送者 / 专属头衔", type_scale::CAPTION, tp.text_secondary));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.sim_sender_name)
                             .desired_width(140.0)
@@ -374,6 +379,17 @@ pub fn render_local_slots(
             {
                 state.mark_dirty();
             }
+            ui.add_space(6.0);
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.local.video,
+                "本地生视频脚本槽位 (local/video.mjs)",
+                tp.accent_primary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
         });
     });
 
@@ -523,7 +539,7 @@ pub fn render_security_backup(
         let checks = [
             ("PublicAurabotConfig 编译期脱敏", "所有 Token / ApiKey / Cookie 字段已从对外结构体物理移除"),
             ("Core Outbox 闸门防旁路", "EgressMode::Off 时严禁任何直连发送，仅允许白名单 3 发送 + 19 act"),
-            ("社交零本机执行隔离", "群聊与非主人私聊强制 yanqing-qq-social，只读 ECHO 强制 track=false 且脱敏"),
+            ("社交零本机执行隔离", "群聊与非主人私聊强制走社交只读隔离通道，ECHO 召回强制 track=false 且返回脱敏"),
             ("受控头衔乒乓链斩断", "单人 + 整群双冷却锁，出站剥除 <at:QQ> / At / Reply 段并清追聊窗口"),
             ("默认安全待命启动", "微内核默认 standby 不抢占 Core WS，严格尊重 AURABOT_NO_CONNECT=1"),
         ];
@@ -540,6 +556,55 @@ pub fn render_security_backup(
             });
             ui.add_space(5.0);
         }
+    });
+
+    ui.add_space(12.0);
+
+    // 可配置安全护栏卡片
+    studio_card(ui, &tp, Some(tp.semantic_warn), false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "运行时安全策略与危险操作门禁",
+            "控制高危终端命令二次确认、SSRF 防护级别与管理接口访问边界",
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.security.danger_confirm,
+                "高危终端命令执行前私聊二次确认",
+                tp.semantic_ok,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.security.panel_remote_access,
+                "允许非本机回环访问管理接口（慎开）",
+                tp.semantic_warn,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text("SSRF 外网请求校验模式", type_scale::CAPTION, tp.text_secondary));
+            for (id, lbl) in [("strict", "严格模式 (阻止内网地址)"), ("balanced", "平衡模式")] {
+                let sel = state.draft_config.security.ssrf_mode == id;
+                if action_pill_button(ui, None, lbl, tp.semantic_ok, sel, ctx_info.elapsed).clicked()
+                    && !sel
+                {
+                    state.draft_config.security.ssrf_mode = id.to_string();
+                    state.mark_dirty();
+                }
+            }
+        });
     });
 
     ui.add_space(12.0);

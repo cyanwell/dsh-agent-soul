@@ -137,21 +137,58 @@ pub fn render_aurabot_studio(
     let avail_w = ui.available_width();
     let dirty_t = state.springs.get_or("dirty_bar", 0.0).clamp(0.0, 1.0);
     let dirty_reserve = if dirty_t > 0.02 { 58.0 * dirty_t } else { 0.0 };
-    let body_h = (ui.available_height() - dirty_reserve - 6.0).max(220.0);
+    let screen_ideal_h = (ui.ctx().screen_rect().height() - 320.0).clamp(440.0, 760.0);
+    let body_h = (ui.available_height() - dirty_reserve - 6.0)
+        .max(screen_ideal_h)
+        .max(320.0);
 
     if avail_w >= 860.0 {
         let nav_w = 216.0_f32;
         let content_w = (avail_w - nav_w - 12.0).max(400.0);
         ui.horizontal_top(|ui| {
-            // 左侧 6 组 16 视图分组导航栏
-            ui.allocate_ui(vec2(nav_w, body_h), |ui| {
-                render_sidebar_nav(ui, &tp, state, ctx_info.elapsed, body_h);
-            });
+            // 左侧 6 组 16 视图分组导航栏（必须显式 Layout::top_down，防止继承外层 horizontal_top 导致文字重叠）
+            ui.allocate_ui_with_layout(
+                vec2(nav_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_width(nav_w);
+                    ui.set_max_width(nav_w);
+                    render_sidebar_nav(ui, &tp, state, ctx_info.elapsed, body_h);
+                },
+            );
             ui.add_space(12.0);
-            // 右侧滚动内容画布
-            ui.allocate_ui(vec2(content_w, body_h), |ui| {
+            // 右侧滚动内容画布（同样显式 Layout::top_down）
+            ui.allocate_ui_with_layout(
+                vec2(content_w, body_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_width(content_w);
+                    ScrollArea::vertical()
+                        .id_salt("ab_studio_content_wide")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if let Some(a) = render_active_section(ui, state, ctx_info) {
+                                action = Some(a);
+                            }
+                            ui.add_space(16.0);
+                        });
+                },
+            );
+        });
+    } else {
+        // 窄屏：顶部双层分组胶囊导航
+        render_compact_top_nav(ui, &tp, state, ctx_info.elapsed);
+        ui.add_space(8.0);
+        let narrow_h = (ui.available_height() - dirty_reserve - 6.0)
+            .max(screen_ideal_h)
+            .max(260.0);
+        ui.allocate_ui_with_layout(
+            vec2(avail_w, narrow_h),
+            Layout::top_down(Align::Min),
+            |ui| {
                 ScrollArea::vertical()
-                    .id_salt("ab_studio_content_wide")
+                    .id_salt("ab_studio_content_narrow")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -160,25 +197,8 @@ pub fn render_aurabot_studio(
                         }
                         ui.add_space(16.0);
                     });
-            });
-        });
-    } else {
-        // 窄屏：顶部双层分组胶囊导航
-        render_compact_top_nav(ui, &tp, state, ctx_info.elapsed);
-        ui.add_space(8.0);
-        let narrow_h = (ui.available_height() - dirty_reserve - 6.0).max(180.0);
-        ui.allocate_ui(vec2(avail_w, narrow_h), |ui| {
-            ScrollArea::vertical()
-                .id_salt("ab_studio_content_narrow")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    if let Some(a) = render_active_section(ui, state, ctx_info) {
-                        action = Some(a);
-                    }
-                    ui.add_space(16.0);
-                });
-        });
+            },
+        );
     }
 
     // 3. 底部弹簧悬浮「有未保存更改 · 放弃 / 保存生效」操作条
@@ -243,7 +263,7 @@ fn render_hero_bar(
 
             ui.separator();
 
-            // 总开关与试运行开关（直接触发动作并同步草稿）
+            // 总开关、试运行与调试模式开关（走乐观写锁 + 双引擎热落盘，杜绝旧轮询弹回）
             let mut enabled = state.draft_config.enabled;
             if toggle_pill_switch(ui, &mut enabled, "总开关", tp.semantic_ok).changed() {
                 state.draft_config.enabled = enabled;
@@ -255,7 +275,20 @@ fn render_hero_bar(
             if toggle_pill_switch(ui, &mut dry_run, "试运行", tp.semantic_warn).changed() {
                 state.draft_config.dry_run = dry_run;
                 state.status.dry_run = dry_run;
+                if dry_run {
+                    state.draft_config.debug = false;
+                }
                 action = Some(AurabotStudioAction::ToggleDryRun(dry_run));
+            }
+
+            let mut debug_mode = state.draft_config.debug;
+            if toggle_pill_switch(ui, &mut debug_mode, "调试模式", tp.accent_secondary).changed() {
+                state.draft_config.debug = debug_mode;
+                if debug_mode {
+                    state.draft_config.dry_run = false;
+                    state.status.dry_run = false;
+                }
+                action = Some(AurabotStudioAction::ToggleDebug(debug_mode));
             }
 
             if action_pill_button(
@@ -532,7 +565,7 @@ fn render_dirty_action_bar(
         .inner_margin(Margin::symmetric(14, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let badge_col = tp.semantic_warn;
                 Frame::NONE
                     .fill(badge_col)
@@ -545,40 +578,38 @@ fn render_dirty_action_bar(
                             contrast_on(badge_col),
                         ));
                     });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("配置修改暂存于本地草稿，保存后通过脱敏通道热更新生效")
                         .size(scaled_px(type_scale::CAPTION))
                         .color(tp.text_secondary),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Check),
-                        if state.saving { "保存中..." } else { "保存生效" },
-                        tp.semantic_ok,
-                        true,
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.saving = true;
-                        let patch = state.draft_config.to_panel_patch_json();
-                        action = Some(AurabotStudioAction::SaveConfig(patch));
-                    }
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Close),
-                        "放弃更改",
-                        tp.text_secondary,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.discard_draft();
-                    }
-                });
+                ui.add_space(8.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Close),
+                    "放弃更改",
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.discard_draft();
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Check),
+                    if state.saving { "保存中..." } else { "保存生效" },
+                    tp.semantic_ok,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    let patch = state.draft_config.to_panel_patch_json();
+                    action = Some(AurabotStudioAction::SaveConfig(patch));
+                }
             });
         });
 
@@ -612,7 +643,7 @@ mod tests {
         state.dirty = true;
         state.sim_result = Some(AurabotSimulateResult {
             ok: true,
-            group_id: "800000001".into(),
+            group_id: "100000001".into(),
             relevance: 0.85,
             reply: true,
             mode: "must".into(),
@@ -658,5 +689,50 @@ mod tests {
         }
 
         set_active_theme(prev_theme);
+    }
+
+    #[test]
+    fn test_aurabot_optimistic_toggle_lock_prevents_stale_poll_bounce() {
+        let mut st = AurabotStudioState::default();
+        assert!(!st.draft_config.enabled);
+
+        // 用户点击总开关 -> 加乐观锁
+        st.begin_optimistic_save(Some(true), None, None, 2);
+        assert!(st.draft_config.enabled);
+        assert!(st.status.enabled);
+        assert!(st.is_save_locked());
+
+        // 模拟一条在途旧轮询包（enabled=false）晚到：绝不能把总开关弹回 false
+        let mut stale_cfg = AurabotPublicConfigView::default();
+        stale_cfg.enabled = false;
+        st.apply_remote_config(stale_cfg.clone());
+        assert!(
+            st.draft_config.enabled,
+            "stale poll must NOT bounce enabled toggle back to false during save lock"
+        );
+
+        let mut stale_status = AurabotRustStatus::default();
+        stale_status.enabled = false;
+        st.apply_remote_status(stale_status);
+        assert!(
+            st.status.enabled,
+            "stale status must NOT bounce status.enabled back to false during save lock"
+        );
+
+        // 兼容引擎先成功保存
+        let mut saved_cfg = AurabotPublicConfigView::default();
+        saved_cfg.enabled = true;
+        st.commit_saved_config(Some(saved_cfg));
+        assert!(st.draft_config.enabled);
+        assert!(st.saved_config.enabled);
+
+        // 次级引擎（如 Rust 503）随后失败：绝不回滚也不报致命错误
+        let is_fatal = st.finish_failed_save();
+        assert!(!is_fatal);
+        assert!(st.draft_config.enabled);
+
+        // 后置 1.8s 保护窗内再来一条旧轮询包：依然不被冲回
+        st.apply_remote_config(stale_cfg);
+        assert!(st.draft_config.enabled);
     }
 }

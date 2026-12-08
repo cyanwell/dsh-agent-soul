@@ -192,19 +192,20 @@ pub fn render_overview(
         .spacing(vec2(10.0, 10.0))
         .show(ui, |ui| {
             let cell_w = ((avail - (cols as f32 - 1.0) * 10.0) / cols as f32).max(160.0);
-            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+            let cell_layout = egui::Layout::top_down(egui::Align::Min);
+            ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
                 kpi_tile(ui, &tp, "今日 Token 用量", &today_tokens, &today_cost, tp.accent_primary);
             });
-            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+            ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
                 kpi_tile(ui, &tp, "近 7 日用量", &week_tokens, &month_note, tp.accent_secondary);
             });
             if cols == 2 {
                 ui.end_row();
             }
-            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+            ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
                 kpi_tile(ui, &tp, "活跃社交会话", &sess_val, &sess_note, tp.accent_highlight);
             });
-            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+            ui.allocate_ui_with_layout(vec2(cell_w, 0.0), cell_layout, |ui| {
                 kpi_tile(ui, &tp, "断线补发队列", &outbox_val, &outbox_note, tp.semantic_info);
             });
             ui.end_row();
@@ -321,6 +322,34 @@ pub fn render_overview(
 
     ui.add_space(12.0);
 
+    // 核心能力速览（点击芯片直达对应分区）
+    studio_card(ui, &tp, None, false, |ui| {
+        card_heading(ui, &tp, "核心能力开关速览", "点击任意能力胶囊即可直达对应配置分区");
+        let caps = [
+            ("语音与 ASR", state.draft_config.voice.enabled, AurabotSection::VoiceAsr),
+            ("表情包", state.draft_config.stickers.enabled, AurabotSection::StickersImageGen),
+            ("AI 生图", state.draft_config.image_gen.enabled, AurabotSection::StickersImageGen),
+            ("空间日记", state.draft_config.diary.enabled, AurabotSection::QzoneDiary),
+            ("空间互动", state.draft_config.qzone_social.enabled, AurabotSection::QzoneDiary),
+            ("主动搭话", state.draft_config.speak_up.enabled, AurabotSection::ProactiveMood),
+            ("心情系统", state.draft_config.mood.enabled, AurabotSection::ProactiveMood),
+            ("B站值守", state.draft_config.bili.enabled, AurabotSection::BiliSong),
+            ("抖音值守", state.draft_config.douyin.enabled, AurabotSection::BiliSong),
+            ("AI 翻唱", state.draft_config.song.enabled, AurabotSection::BiliSong),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            for (name, on, target) in caps {
+                let lbl = format!("{name} · {}", if on { "开" } else { "关" });
+                let col = if on { tp.semantic_ok } else { tp.text_muted };
+                if action_pill_button(ui, None, &lbl, col, on, ctx_info.elapsed).clicked() {
+                    state.active_section = target;
+                }
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+
     // 快捷信息摘要
     studio_card(ui, &tp, None, false, |ui| {
         card_heading(ui, &tp, "当前身份与通道快照", "只读脱敏摘要，修改请前往对应子视图");
@@ -339,7 +368,14 @@ pub fn render_overview(
                         state.draft_config.owner_name
                     ),
                 );
+                kv_row(ui, &tp, "主人权限等级", &state.draft_config.owner_level);
                 kv_row(ui, &tp, "当前人格卡", &state.draft_config.persona.current);
+                kv_row(
+                    ui,
+                    &tp,
+                    "QQ 工作区目录",
+                    non_empty(&state.draft_config.workspace_dir, "默认数据目录"),
+                );
                 kv_row(
                     ui,
                     &tp,
@@ -541,6 +577,7 @@ pub fn render_gateway(
             "访问令牌由环境变量或密钥槽托管，界面仅显示是否已配置，绝不回显明文",
         );
 
+        let input_w = ui.available_width().clamp(160.0, 320.0);
         egui::Grid::new("ab_gateway_endpoints_grid")
             .num_columns(2)
             .spacing(vec2(14.0, 8.0))
@@ -549,7 +586,7 @@ pub fn render_gateway(
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.onebot.http_url)
-                            .desired_width(340.0)
+                            .desired_width(input_w)
                             .hint_text("http://127.0.0.1:3002"),
                     )
                     .changed()
@@ -562,8 +599,65 @@ pub fn render_gateway(
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut state.draft_config.onebot.ws_url)
-                            .desired_width(340.0)
+                            .desired_width(input_w)
                             .hint_text("ws://127.0.0.1:3003/"),
+                    )
+                    .changed()
+                {
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("OneBot 超时 (ms)", type_scale::CAPTION, tp.text_secondary));
+                let mut tms = state.draft_config.onebot.timeout_ms as f32;
+                let tms_txt = format!("{:.0} ms", tms);
+                if crate::theme_center::themed_range_slider(
+                    ui,
+                    &tp,
+                    &mut tms,
+                    3000.0,
+                    120000.0,
+                    1000.0,
+                    &tms_txt,
+                    tp.accent_primary,
+                ) {
+                    state.draft_config.onebot.timeout_ms = tms.round() as u64;
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("SnowLuma 目录", type_scale::CAPTION, tp.text_secondary));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.draft_config.snowluma.dir)
+                            .desired_width(input_w)
+                            .hint_text("留空使用默认安装位置"),
+                    )
+                    .changed()
+                {
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("SnowLuma HTTP 覆盖", type_scale::CAPTION, tp.text_secondary));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.draft_config.snowluma.http_url)
+                            .desired_width(input_w)
+                            .hint_text("留空自动从 SnowLuma 配置读取"),
+                    )
+                    .changed()
+                {
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("SnowLuma WS 覆盖", type_scale::CAPTION, tp.text_secondary));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.draft_config.snowluma.ws_url)
+                            .desired_width(input_w)
+                            .hint_text("留空自动从 SnowLuma 配置读取"),
                     )
                     .changed()
                 {
@@ -631,6 +725,77 @@ pub fn render_gateway(
                         false,
                     );
                 });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(12.0);
+
+    // 工作区目录与发文件通道策略
+    studio_card(ui, &tp, None, false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "QQ 工作区与发文件限制",
+            "发文件功能仅在主人授权语境生效，支持本地图片按路径直发避开大体积 base64",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.files.enabled,
+                "允许通过 QQ 发送本地文件",
+                tp.accent_primary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.files.image_by_path,
+                "本地图片优先路径直发 (imageByPath)",
+                tp.semantic_ok,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+        });
+        ui.add_space(8.0);
+        let ws_w = ui.available_width().clamp(160.0, 320.0);
+        egui::Grid::new("ab_gateway_files_grid")
+            .num_columns(2)
+            .spacing(vec2(14.0, 8.0))
+            .show(ui, |ui| {
+                ui.label(bold_text("单文件大小上限", type_scale::CAPTION, tp.text_secondary));
+                let mut mb = state.draft_config.files.max_mb as f32;
+                let mb_txt = format!("{:.0} MB", mb);
+                if crate::theme_center::themed_range_slider(
+                    ui,
+                    &tp,
+                    &mut mb,
+                    1.0,
+                    500.0,
+                    5.0,
+                    &mb_txt,
+                    tp.accent_primary,
+                ) {
+                    state.draft_config.files.max_mb = mb.round() as u32;
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("QQ 会话工作区目录", type_scale::CAPTION, tp.text_secondary));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.draft_config.workspace_dir)
+                            .desired_width(ws_w)
+                            .hint_text("留空使用默认工作区路径"),
+                    )
+                    .changed()
+                {
+                    state.mark_dirty();
+                }
                 ui.end_row();
             });
     });

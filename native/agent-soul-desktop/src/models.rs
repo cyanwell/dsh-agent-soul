@@ -2570,9 +2570,9 @@ pub struct WakerItem {
     pub title: String,
     #[serde(default)]
     pub from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub tier: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub stage: Option<String>,
     #[serde(default)]
     pub decision: Option<String>,
@@ -6256,6 +6256,37 @@ where
     }
 }
 
+/// 宽容可选字符串反序列化：兼容 `string` / `integer` / `float` / `bool` / `null`（防后端数字 `tier: 2` 等触发反序列化崩溃）。
+fn de_opt_string_or_num<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s))
+            }
+        }
+        Some(other) => Ok(Some(other.to_string())),
+    }
+}
+
+/// 宽容 `u8` 反序列化：兼容整数、数字字符串与 `null`。
+fn de_u8_or_string<'de, D>(d: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => Ok(n.as_u64().unwrap_or(0).min(u8::MAX as u64) as u8),
+        Some(Value::String(s)) => Ok(s.trim().parse::<u8>().unwrap_or(0)),
+        Some(_) => Ok(0),
+    }
+}
+
 fn de_dag_waves<'de, D>(d: D) -> Result<Vec<CommitteeDagWave>, D::Error>
 where
     D: Deserializer<'de>,
@@ -6712,7 +6743,7 @@ pub struct CommitteeSummary {
     pub committee_id: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub swarm_id: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub phase: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub deliberation_mode: String,
@@ -6805,9 +6836,9 @@ pub struct CommitteeStateMachine {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitteePhaseTransition {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub from: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub to: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub reason: String,
@@ -6822,7 +6853,7 @@ pub struct CommitteeGraphMeta {
     pub committee_id: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub swarm_id: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub phase: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
@@ -6847,7 +6878,7 @@ pub struct CommitteeGraphMeta {
 pub struct CommitteeDiscussionView {
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub phase: Option<String>,
     #[serde(default, alias = "round", deserialize_with = "de_null_default")]
     pub active_round: usize,
@@ -6870,7 +6901,7 @@ pub struct CommitteeSessionNode {
     pub alias: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub role: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_u8_or_string")]
     pub tier: u8,
     #[serde(default, deserialize_with = "de_null_default")]
     pub status: String,
@@ -7463,7 +7494,7 @@ pub struct TeamDagWaveSummary {
     pub swarm_id: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub phase: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub total: usize,
@@ -7545,15 +7576,15 @@ pub struct TeamWorkerInfo {
     pub name: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub tier: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub parent: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub host: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub model: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub status: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub killed: bool,
@@ -7579,9 +7610,9 @@ pub struct TeamInstanceItem {
     pub id: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub phase: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
@@ -7661,9 +7692,9 @@ pub struct TeamInstanceDetailResponse {
     pub id: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub phase: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
@@ -7709,9 +7740,9 @@ pub struct TeamActionResponse {
     pub mode: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub phase: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub status: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub targets: Vec<String>,
