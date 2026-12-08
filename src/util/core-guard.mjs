@@ -10,6 +10,7 @@
 //      哪一段占了多少毫秒、当时在哪个阶段。下次出问题不用靠猜。
 // ============================================================================
 import fs from 'node:fs';
+import os from 'node:os';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import path from 'node:path';
@@ -27,6 +28,21 @@ function pidAlive(pid) {
     // EPERM = 进程在、只是没权限发信号 —— 那也是活着
     return !!(e && e.code === 'EPERM');
   }
+}
+
+// ★★ 2026-12-09：**重启之后 PID 会被复用，只按 pid 判活会把新实例挡在门外。**
+//   实测：core 被非正常终止（崩溃 / 断电 / 任务管理器结束）留下 core.lock，
+//   记录 pid=14892；重启之后 Windows 把这个 PID 分配给了别的进程（msedgewebview2），
+//   于是 pidAlive(14892) 回 true → 新 core 认定「有人持有锁」拒绝启动，
+//   而实际上一个 core 都没在跑、7310 端口不通、shutdown.log 也没有任何记录 —— 极难排查。
+//   判据：**一把锁如果是在本次开机之前写下的，就不可能是当前实例持有的**。
+function lockPredatesBoot(prev) {
+  try {
+    const t = Date.parse(String((prev && prev.startedAt) || ''));
+    if (!Number.isFinite(t)) return false;
+    const bootAt = Date.now() - os.uptime() * 1000;
+    return t < bootAt - 120000;   // 留 2 分钟余量，防开机瞬间的时钟校正抖动
+  } catch { return false; }
 }
 
 // 拿到锁 -> { ok:true, file, record }
@@ -64,7 +80,7 @@ export function acquireSingleInstance(dataDir, extra) {
     // 锁已存在：看看是谁的、还活着吗
     let prev = null;
     try { prev = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { prev = null; }
-    if (prev && Number(prev.pid) !== process.pid && pidAlive(Number(prev.pid))) {
+    if (prev && Number(prev.pid) !== process.pid && pidAlive(Number(prev.pid)) && !lockPredatesBoot(prev)) {
       return { ok: false, existing: prev, file };
     }
     // 持有者已死 / 锁内容坏了 → 删掉再来一次（只重试一次，避免活锁）
