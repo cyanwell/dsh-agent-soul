@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { resolveBuiltinToolDigest } from '../../tools/digest-protocol.mjs';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
 import { redactBody } from '../../organs/guard.mjs';
@@ -160,6 +161,7 @@ export function adaptAurabotTool(spec) {
           properties: (spec.properties && typeof spec.properties === 'object') ? spec.properties : {},
           required: Array.isArray(spec.required) ? spec.required : [],
         },
+    digest: spec.digest || resolveBuiltinToolDigest(spec.name),
     async handler(args, ctx) {
       const res = await spec.execute(args || {}, ctx || {});
       if (res && typeof res === 'object' && res.ok === false && res.error) {

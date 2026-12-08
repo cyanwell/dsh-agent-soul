@@ -11,6 +11,7 @@
 
 import { TOOLS, callTool } from '../adapters/mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection } from '../security/write-manifest.mjs';
+import { resolveBuiltinToolDigest } from '../tools/digest-protocol.mjs';
 
 export const HARNESS_ORCHESTRATION_TOOL_NAMES = Object.freeze([
   'harness_spawn_subtask',
@@ -74,6 +75,7 @@ export function registerSoulToolsBridge(toolRegistry, {
       name: toolName,
       description: spec.description || '',
       parameters: spec.inputSchema || { type: 'object', properties: {} },
+      digest: spec.digest || resolveBuiltinToolDigest(toolName),
       handler: async (args, ctx = {}) => {
         const safeArgs = normalizeObjectArgs(args);
         if (isReadonly()) {
@@ -122,6 +124,11 @@ export function registerSoulToolsBridge(toolRegistry, {
         },
         required: ['task'],
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['task', 'background'],
+        foldPolicy: 'turn-end',
+      },
       timeoutMs: 300000,
       handler: async (args, ctx = {}) => {
         if (isReadonly()) {
@@ -163,6 +170,12 @@ export function registerSoulToolsBridge(toolRegistry, {
           includeTree: { type: 'boolean', description: '可选：是否返回层级委派树（默认 false）' },
         },
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['id', 'status'],
+        foldPolicy: 'turn-end',
+        supersedeKey: 'harness_subtasks',
+      },
       handler: async (args) => {
         const a = normalizeObjectArgs(args);
         if (a.id && typeof harnessRuntime.getSubtask === 'function') {
@@ -197,6 +210,11 @@ export function registerSoulToolsBridge(toolRegistry, {
         },
         required: ['sessionId', 'text'],
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['sessionId'],
+        foldPolicy: 'turn-end',
+      },
       handler: async (args, ctx = {}) => {
         if (isReadonly()) {
           return makeReadonlyBlocked('harness_steer', '只读模式禁止向会话注入纠偏指令');
@@ -223,6 +241,11 @@ export function registerSoulToolsBridge(toolRegistry, {
           cascade: { type: 'boolean', description: '是否级联中止子任务的后代会话（默认 true）' },
         },
         required: ['sessionId'],
+      },
+      digest: {
+        kind: 'json',
+        targetArgs: ['sessionId', 'reason'],
+        foldPolicy: 'turn-end',
       },
       handler: async (args) => {
         if (isReadonly()) {
@@ -303,6 +326,7 @@ export function registerSoulToolsBridge(toolRegistry, {
         name,
         description: desc,
         parameters: schema,
+        digest: item.digest || resolveBuiltinToolDigest(name, item.pluginId),
         handler: async (args, ctx = {}) => {
           if (isReadonly()) {
             return makeReadonlyBlocked(name, '只读模式禁止调用热加载插件动态工具');

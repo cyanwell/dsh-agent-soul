@@ -50,6 +50,7 @@ test('native SessionController executes Aurabot tools, context and per-chat mode
       name: 'denied_tool_example',
       description: 'should be blocked by restrict',
       parameters: { type: 'object', properties: {} },
+      digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
       handler: async () => 'forbidden',
     });
 

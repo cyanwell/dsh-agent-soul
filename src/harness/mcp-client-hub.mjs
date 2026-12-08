@@ -737,6 +737,7 @@ export function createMcpClientHub({ toolRegistry = null, config = null, log = (
           name: regName,
           description: descPrefix + (rawTool.description || rawTool.name),
           parameters: rawTool.inputSchema || { type: 'object', properties: {} },
+          digest: { kind: 'auto', targetArgs: [], foldPolicy: 'turn-end' },
           timeoutMs: rec.spec.timeoutMs,
           handler: async (args) => {
             const callRes = await callTool(rec.spec.id, rawTool.name, args || {});

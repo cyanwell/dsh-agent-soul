@@ -103,6 +103,12 @@ export function registerTodoTools(registry, { dataDir, log = () => {} } = {}) {
       },
       required: ['todos'],
     },
+    digest: {
+      kind: 'json',
+      targetArgs: [],
+      foldPolicy: 'turn-end',
+      supersedeKey: 'todo',
+    },
     handler: ({ todos }, ctx) => {
       const sid = (ctx && ctx.sessionId) || 'default';
       const list = store.write(sid, todos);
@@ -114,6 +120,12 @@ export function registerTodoTools(registry, { dataDir, log = () => {} } = {}) {
     name: 'todo_read',
     description: '读当前会话的待办清单与各状态计数。',
     parameters: { type: 'object', properties: {} },
+    digest: {
+      kind: 'json',
+      targetArgs: [],
+      foldPolicy: 'turn-end',
+      supersedeKey: 'todo',
+    },
     handler: (_a, ctx) => {
       const sid = (ctx && ctx.sessionId) || 'default';
       const list = store.read(sid);

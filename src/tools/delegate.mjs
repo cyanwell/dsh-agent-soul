@@ -38,6 +38,11 @@ export function registerDelegateTools(registry, { store, loop, config, log = () 
       },
       required: ['task'],
     },
+    digest: {
+      kind: 'batch-result',
+      targetArgs: ['task'],
+      foldPolicy: 'turn-end',
+    },
     // ★ 子会话要跑多步 + 可能跑命令，300 秒默认不够用，但也不能无限等。
     timeoutMs: 240000,
     handler: async ({ task, brief, maxSteps }, ctx) => {

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { decodeOutput } from '../util/decode.mjs';
+import { summarizeWriteFileArg, summarizeEditDeltaArg } from './digest-protocol.mjs';
 
 // ★ 2026-11-10 第十轮：notify_lead 的**回执外壳**。
 //
@@ -92,6 +93,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       },
       required: ['path'],
     },
+    digest: {
+      kind: 'file-read',
+      targetArgs: ['path', 'offset', 'limit'],
+      foldPolicy: 'turn-end',
+    },
     handler: ({ path: p, offset, limit }) => {
       const abs = inside(p);
       const text = fs.readFileSync(abs, 'utf8');
@@ -114,6 +120,12 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       },
       required: ['path', 'content'],
     },
+    digest: {
+      kind: 'file-edit',
+      targetArgs: ['path'],
+      foldPolicy: 'turn-end',
+      summarizeArg: summarizeWriteFileArg,
+    },
     handler: ({ path: p, content }) => {
       const abs = inside(p);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
@@ -128,6 +140,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
     parameters: {
       type: 'object',
       properties: { path: { type: 'string', description: '默认 .' } },
+    },
+    digest: {
+      kind: 'search',
+      targetArgs: ['path'],
+      foldPolicy: 'turn-end',
     },
     handler: ({ path: p }) => {
       const abs = inside(p || '.');
@@ -157,6 +174,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         limit: { type: 'integer', description: '默认 100，最多 500' },
       },
       required: ['pattern'],
+    },
+    digest: {
+      kind: 'search',
+      targetArgs: ['pattern', 'path'],
+      foldPolicy: 'turn-end',
     },
     handler: ({ pattern, path: p, limit }) => {
       const root = inside(p || '.');
@@ -201,6 +223,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         limit: { type: 'integer', description: '默认 50，最多 300' },
       },
       required: ['pattern'],
+    },
+    digest: {
+      kind: 'search',
+      targetArgs: ['pattern', 'path'],
+      foldPolicy: 'turn-end',
     },
     handler: ({ pattern, path: p, include, limit }) => {
       const target = inside(p || '.');
@@ -256,6 +283,12 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
       },
       required: ['path', 'old_string'],
     },
+    digest: {
+      kind: 'file-edit',
+      targetArgs: ['path'],
+      foldPolicy: 'turn-end',
+      summarizeArg: summarizeEditDeltaArg('old_string', 'new_string'),
+    },
     handler: ({ path: p, old_string: oldStr, new_string: newStr, replace_all: all }) => {
       const abs = inside(String(p || ''));
       const before = fs.readFileSync(abs, 'utf8');
@@ -287,6 +320,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
         timeoutMs: { type: 'integer', description: '默认 30000' },
       },
       required: ['command'],
+    },
+    digest: {
+      kind: 'command',
+      targetArgs: ['command'],
+      foldPolicy: 'turn-end',
     },
     handler: ({ command, timeoutMs }) => new Promise((resolve, reject) => {
       execFile('cmd.exe', ['/c', String(command)], {
@@ -327,6 +365,11 @@ export function registerBuiltins(registry, { workspace, shellTimeoutMs = 30000, 
           facts: { type: 'string', description: '背景、证据、已查过什么' },
         },
         required: ['title'],
+      },
+      digest: {
+        kind: 'json',
+        targetArgs: ['title'],
+        foldPolicy: 'turn-end',
       },
       handler: async (args) => {
         const title = String((args && args.title) || '').trim();

@@ -100,6 +100,7 @@ test('1. 解除 12 步硬编码限制：20 步连续工具调用顺畅跑完不�
       name: 'step_worker',
       description: '模拟多步开发工具',
       parameters: { type: 'object', properties: { idx: { type: 'integer' } } },
+      digest: { kind: 'text', targetArgs: ['idx'], foldPolicy: 'turn-end' },
       handler: ({ idx }) => {
         executed++;
         return 'ok-step-' + idx;
@@ -154,6 +155,7 @@ test('2. 近限温柔提醒 (remaining===3) + 结构化 step_limit 续跑回执 
       name: 'probe_item',
       description: '读取不同项',
       parameters: { type: 'object', properties: { n: { type: 'integer' } } },
+      digest: { kind: 'text', targetArgs: ['n'], foldPolicy: 'turn-end' },
       handler: ({ n }) => 'val-' + n,
     });
 
@@ -254,6 +256,7 @@ test('3. 智能死循环守卫：同参无进展先温和提示后安全熔断�
       name: 'same_tool',
       description: '固定返回',
       parameters: { type: 'object', properties: { a: { type: 'integer' }, b: { type: 'integer' } } },
+      digest: { kind: 'text', targetArgs: ['a', 'b'], foldPolicy: 'turn-end' },
       handler: () => 'unchanged-output',
     });
 
@@ -297,6 +300,7 @@ test('3. 智能死循环守卫：同参无进展先温和提示后安全熔断�
       name: 'poll_status',
       description: '返回递增进度',
       parameters: { type: 'object', properties: { job: { type: 'string' } } },
+      digest: { kind: 'text', targetArgs: ['job'], foldPolicy: 'turn-end' },
       handler: () => 'progress:' + (++tick) * 10 + '%',
     });
     let pn = 0;
@@ -335,6 +339,7 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
       name: 'read_file',
       description: '模拟异步只读',
       parameters: { type: 'object', properties: { path: { type: 'string' }, delayMs: { type: 'integer' } } },
+      digest: { kind: 'file-read', targetArgs: ['path'], foldPolicy: 'turn-end' },
       handler: async ({ path: p, delayMs }) => {
         if (!batchStart) batchStart = Date.now();
         inFlight++;
@@ -353,6 +358,7 @@ test('4. 只读工具并发批处理（保持确定性顺序落帧与合并 tool
       name: 'write_file',
       description: '模拟异步写',
       parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      digest: { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end' },
       handler: async ({ path: p }) => {
         writeTimeline.push('start:' + p);
         await new Promise((r) => setTimeout(r, 40));
@@ -444,6 +450,7 @@ test('5. AbortSignal 优雅中止 + 实时 Steer 纠偏注入（真 AgentLoop + 
     tools.register({
       name: 'slow_step',
       description: '慢步骤工具',
+      digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
       handler: async () => {
         releaseStep1();
         await step1Gate;
@@ -674,6 +681,7 @@ test('7. HTTP 端到端：POST /api/turn 走 harnessRuntime + maxSteps + continu
       name: 'counter_tool',
       description: '计数工具',
       parameters: { type: 'object', properties: { n: { type: 'integer' } } },
+      digest: { kind: 'text', targetArgs: ['n'], foldPolicy: 'turn-end' },
       handler: ({ n }) => 'counted-' + n,
     });
 

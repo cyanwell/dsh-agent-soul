@@ -5,11 +5,12 @@ import { withTimeout } from '../src/util/timeout.mjs';
 let pass = 0, fail = 0;
 const t = (n, c, extra) => { if (c) { pass++; console.log('  ✓ ' + n + (extra ? '  ' + extra : '')); } else { fail++; console.log('  ✗ ' + n + (extra ? '  ' + extra : '')); } };
 
+const D = { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' };
 const r = new ToolRegistry();
-r.register({ name: 'fast', handler: async () => '好的' });
-r.register({ name: 'never', handler: () => new Promise(() => {}) });
-r.register({ name: 'own', handler: async () => '自己的时限', timeoutMs: 5000 });
-r.register({ name: 'boom', handler: async () => { throw new Error('炸了'); } });
+r.register({ name: 'fast', digest: D, handler: async () => '好的' });
+r.register({ name: 'never', digest: D, handler: () => new Promise(() => {}) });
+r.register({ name: 'own', digest: D, handler: async () => '自己的时限', timeoutMs: 5000 });
+r.register({ name: 'boom', digest: D, handler: async () => { throw new Error('炸了'); } });
 
 console.log('\n① 正常调用');
 { const x = await r.execute('fast', {}); t('ok', x.ok === true); t('内容', x.content === '好的'); t('timeout 标记是 false', x.timeout === false); }

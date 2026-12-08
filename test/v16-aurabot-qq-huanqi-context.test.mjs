@@ -518,6 +518,7 @@ test('6. 换气双栖自愈：跨轮退化 intervene & 流式 HuanqiBreak 触发
     tools.register({
       name: 'noop_probe',
       description: '测试步骤',
+      digest: { kind: 'text', targetArgs: ['i'], foldPolicy: 'turn-end' },
       handler: ({ i }) => 'ok-' + i,
     });
 
@@ -767,6 +768,7 @@ test('8. Aurabot 原生回合承接完全体 Harness（动态共享热加载工�
       name: 'late_hot_plugin_tool',
       description: '后注册的动态灵魂工具',
       parameters: { type: 'object', properties: {} },
+      digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
       handler: async () => 'hot-tool-result',
     });
 

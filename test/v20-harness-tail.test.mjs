@@ -591,7 +591,7 @@ test('7. 包尾为空时不发信封：线上报文与正文完全一致', async
     const sid = store.create(dir, null, { id: 's_tail_empty' }).id;
     store.append(sid, FRAME.USER, { text: '跑一下' });
     const tools = new ToolRegistry();
-    tools.register({ name: 'echo_tool', description: '回声', parameters: { type: 'object', properties: { x: { type: 'integer' } } }, handler: ({ x }) => 'echo-' + x });
+    tools.register({ name: 'echo_tool', description: '回声', parameters: { type: 'object', properties: { x: { type: 'integer' } } }, digest: { kind: 'text', targetArgs: ['x'], foldPolicy: 'turn-end' }, handler: ({ x }) => 'echo-' + x });
     const llm = new LlmClient({ provider: 'deepseek-official', protocol: 'openai', baseUrl: srv.url, apiKey: 'mock-k', model: 'deepseek-chat', stream: true });
     const loop = new AgentLoop({ store, llm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] } } });
     const res = await loop.turn(sid, () => {});
@@ -694,7 +694,7 @@ test('9. 插话纠偏：真 AgentLoop 自己消费纠偏，systemContext 不再�
     const tools = new ToolRegistry();
     let release;
     const gate = new Promise((x) => { release = x; });
-    tools.register({ name: 'slow_step', description: '慢步骤', handler: async () => { release(); await new Promise((x) => setTimeout(x, 20)); return 'done'; } });
+    tools.register({ name: 'slow_step', description: '慢步骤', digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' }, handler: async () => { release(); await new Promise((x) => setTimeout(x, 20)); return 'done'; } });
     const calls = [];
     let k = 0;
     const llm = {
@@ -958,7 +958,7 @@ test('13. runtimeContext 进包尾（不进 system、不落盘）；段内信封
       },
     };
     const tools = new ToolRegistry();
-    tools.register({ name: 'noop', description: '空操作', handler: () => 'ok' });
+    tools.register({ name: 'noop', description: '空操作', digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' }, handler: () => 'ok' });
     const loop = new AgentLoop({ store, llm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] } } });
     assert.equal(loop.lastRuntimeTail(sid), null, '还没发过请求');
     const res = await loop.turn(sid, () => {}, {

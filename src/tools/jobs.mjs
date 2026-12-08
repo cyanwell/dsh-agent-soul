@@ -162,6 +162,16 @@ export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
       },
       required: ['command'],
     },
+    digest: {
+      kind: 'json',
+      targetArgs: ['command'],
+      foldPolicy: 'lifecycle',
+      lifecycle: {
+        scope: 'both',
+        key: (_args, raw) => (raw && raw.jobId ? `job:${raw.jobId}` : ''),
+        lockedArgKeys: ['command'],
+      },
+    },
     handler: (a) => mgr.start(a),
   });
   registry.register({
@@ -177,6 +187,12 @@ export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
       },
       required: ['jobId'],
     },
+    digest: {
+      kind: 'command',
+      targetArgs: ['jobId'],
+      foldPolicy: 'turn-end',
+      supersedeKey: (args) => `job_output:${(args && args.jobId) || ''}`,
+    },
     handler: (a) => mgr.output(a),
   });
   registry.register({
@@ -187,12 +203,23 @@ export function registerJobTools(registry, { workspace, log = () => {} } = {}) {
       properties: { jobId: { type: 'string' } },
       required: ['jobId'],
     },
+    digest: {
+      kind: 'json',
+      targetArgs: ['jobId'],
+      foldPolicy: 'turn-end',
+    },
     handler: (a) => mgr.kill(a),
   });
   registry.register({
     name: 'job_list',
     description: '列出所有后台任务（含已结束的最近 20 个）。',
     parameters: { type: 'object', properties: {} },
+    digest: {
+      kind: 'json',
+      targetArgs: [],
+      foldPolicy: 'turn-end',
+      supersedeKey: 'job_list',
+    },
     handler: () => ({ jobs: mgr.list() }),
   });
   return mgr;

@@ -164,6 +164,11 @@ export function registerAskTools(registry, { dataDir, notify = null, guardFn = n
       },
       required: ['question'],
     },
+    digest: {
+      kind: 'text',
+      targetArgs: ['question'],
+      foldPolicy: 'never',
+    },
     handler: async (args, ctx) => {
       const sid = (ctx && ctx.sessionId) || 'default';
       const question = String((args && args.question) || '').trim();

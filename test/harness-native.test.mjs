@@ -717,6 +717,7 @@ describe('session-runtime 多会话编排、Steer / Abort 与子任务树', () =
     tools.register({
       name: 'noop_tool',
       description: '测试工具',
+      digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
       handler: () => { toolRan = true; return 'ok'; },
     });
 

@@ -111,6 +111,7 @@ export function activate(ctx) {
     name: 'demo_add',
     description: '两数相加',
     parameters: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } },
+    digest: { kind: 'json', targetArgs: ['a', 'b'], foldPolicy: 'turn-end' },
     handler: async ({ a = 0, b = 0 }) => ({ sum: a + b, plugin: ctx.id }),
   });
 
@@ -284,6 +285,7 @@ export function activate(ctx) {
   ctx.registerTool({
     name: 'hot_ver',
     description: '返回当前版本',
+    digest: { kind: 'json', targetArgs: [], foldPolicy: 'turn-end' },
     handler: async () => ({ ver: 'v1' }),
   });
   ctx.registerMcpTool({
@@ -331,6 +333,7 @@ export function activate(ctx) {
   ctx.registerTool({
     name: 'hot_ver',
     description: '返回当前版本 v2',
+    digest: { kind: 'json', targetArgs: [], foldPolicy: 'turn-end' },
     handler: async () => ({ ver: 'v2' }),
   });
   ctx.registerMcpTool({
@@ -393,7 +396,7 @@ test('3. 故障隔离与自动回滚：activate 抛错与语法错误均不崩�
       { id: 'fault-guard', name: '故障熔断测试', version: '1.0.0', main: 'index.mjs' },
       `
 export function activate(ctx) {
-  ctx.registerTool({ name: 'fg_ping', handler: async () => ({ ver: 'healthy-v1' }) });
+  ctx.registerTool({ name: 'fg_ping', digest: { kind: 'json', targetArgs: [], foldPolicy: 'turn-end' }, handler: async () => ({ ver: 'healthy-v1' }) });
   ctx.registerRoute('GET', '/api/p/fault-guard/status', () => ({ ok: true, ver: 'healthy-v1' }));
 }
 `,
@@ -413,7 +416,7 @@ export function activate(ctx) {
         path.join(pluginDir, 'index.mjs'),
         `
 export function activate(ctx) {
-  ctx.registerTool({ name: 'half_baked_tool', handler: async () => 'bad' });
+  ctx.registerTool({ name: 'half_baked_tool', digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' }, handler: async () => 'bad' });
   ctx.registerMcpTool({ name: 'half_baked_mcp', handler: async () => 'bad' });
   ctx.registerRoute('GET', '/api/p/fault-guard/half', () => ({ half: true }));
   ctx.setInterval(() => { globalThis[${JSON.stringify(badTicksKey)}] += 1; }, 15);
@@ -500,6 +503,7 @@ export function activate(ctx) {
 export function activate(ctx) {
   ctx.registerTool({
     name: 'read_shared_kv',
+    digest: { kind: 'json', targetArgs: ['key'], foldPolicy: 'turn-end' },
     handler: async ({ key = 'answer' }) => {
       const kv = ctx.getService('kv-store');
       const hostTag = ctx.services.hostBanner ? ctx.services.hostBanner() : null;

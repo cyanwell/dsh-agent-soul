@@ -813,6 +813,12 @@ export function createDshHarnessPlugin({
           probeMcp: { type: 'boolean', description: '是否同时执行一次只读 DSH MCP Hub 端点探测，默认 false' },
         },
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['probeMcp'],
+        foldPolicy: 'turn-end',
+        supersedeKey: 'dsh_status',
+      },
       handler: handleDshStatus,
     });
 
@@ -826,6 +832,11 @@ export function createDshHarnessPlugin({
           activeMinutes: { type: 'integer', description: '可选活跃时间窗口（分钟）' },
           query: { type: 'string', description: '按会话 id / 标题 / 工作区关键字过滤' },
         },
+      },
+      digest: {
+        kind: 'search',
+        targetArgs: ['query', 'limit'],
+        foldPolicy: 'turn-end',
       },
       handler: handleDshSessions,
     });
@@ -844,6 +855,11 @@ export function createDshHarnessPlugin({
         },
         required: ['sessionId', 'text'],
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['sessionId', 'mode'],
+        foldPolicy: 'turn-end',
+      },
       handler: handleDshDispatch,
     });
 
@@ -856,6 +872,12 @@ export function createDshHarnessPlugin({
           sessionId: { type: 'string', description: '目标 DSH 会话 ID（留空时尝试使用 DSH 当前上报的会话）' },
           limit: { type: 'integer', description: '最多返回多少条只读候选，默认 20，最大 100' },
         },
+      },
+      digest: {
+        kind: 'json',
+        targetArgs: ['sessionId'],
+        foldPolicy: 'turn-end',
+        supersedeKey: (args) => `dsh_context_inspect:${(args && args.sessionId) || 'current'}`,
       },
       handler: handleDshContextInspect,
     });

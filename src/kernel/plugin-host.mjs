@@ -380,6 +380,7 @@ function buildScaffoldSource({ id, name, description, template }) {
     '      type: \'object\',',
     '      properties: { echo: { type: \'string\', description: \'可选回显文本\' } },',
     '    },',
+    '    digest: { kind: \'json\', targetArgs: [\'echo\'], foldPolicy: \'turn-end\' },',
     '    handler: async (args = {}) => ({',
     '      ok: true,',
     '      plugin: ctx.id,',
@@ -922,6 +923,11 @@ export class PluginHost {
                   args: { type: 'array', items: { type: 'number' }, description: 'Numeric arguments' },
                 },
               },
+              digest: {
+                kind: 'json',
+                targetArgs: [],
+                foldPolicy: 'turn-end',
+              },
               handler: async (params = {}) => {
                 const args = Array.isArray(params && params.args) ? params.args : [];
                 return await ctx.runWasmPureCompute({ wasmBytes, exportName, args });
@@ -1087,6 +1093,7 @@ export class PluginHost {
           inputSchema: spec.inputSchema || spec.parameters || { type: 'object', properties: {} },
           handler: spec.handler,
           readOnly: Boolean(spec.readOnly),
+          digest: spec.digest || null,
         };
         host._mcpTools.set(name, entry);
         owned.mcpTools.add(name);
@@ -1818,6 +1825,7 @@ export class PluginHost {
         inputSchema: item.inputSchema,
         pluginId: item.pluginId,
         readOnly: item.readOnly,
+        ...(item.digest ? { digest: item.digest } : {}),
       });
     }
     return out;
