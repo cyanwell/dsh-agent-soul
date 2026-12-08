@@ -1,9 +1,9 @@
 {
   "id": "gemini-starcat",
-  "name": "星语猫娘 · Gemini Starcat",
-  "subtitle": "淡紫粉长卷发 · 粉金异色瞳 · 四季星徽与极光银河猫尾",
+  "name": "星语猫娘 · Gemini Starcat（9姿全套活体）",
+  "subtitle": "淡紫粉长卷发 · 粉金异色瞳 · 四季星徽与极光银河猫尾 · 待机/眨眼/开口/挥手/思考/专注/警觉/害羞/打盹九态全套",
   "author": "AgentSoul Official",
-  "version": "2.4.2",
+  "version": "2.4.3",
   "preview": "base.png",
   "theme": "gemini-starcat",
   "backdrop": "/api/themes/asset/gemini-starcat/backdrop.webp",
@@ -14,10 +14,27 @@
     "aurora": "#C7A6FF"
   },
   "layers": {
-    "base": "base.png"
+    "base": "base.png",
+    "eyesClosed": "eyesClosed.png",
+    "mouthOpen": "mouthOpen.png",
+    "alert": "alert.png",
+    "happy": "happy.png",
+    "think": "think.png",
+    "focus": "focus.png",
+    "butterfly": "butterfly.png",
+    "shy": "shy.png",
+    "sleepy": "sleepy.png"
   },
   "states": {
-    "base": "base.png"
+    "base": "base.png",
+    "eyesClosed": "eyesClosed.png",
+    "mouthOpen": "mouthOpen.png",
+    "think": "think.png",
+    "happy": "happy.png",
+    "focus": "focus.png",
+    "alert": "alert.png",
+    "shy": "shy.png",
+    "sleepy": "sleepy.png"
   },
   "rig": {
     "headPivotY": 0.21,

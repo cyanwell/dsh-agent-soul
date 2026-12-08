@@ -46,6 +46,10 @@ pub const GRID_COLS: usize = 12;
 pub const GRID_ROWS: usize = 16;
 /// 局部差分贴片与外延部件细分网格阶数（4x4 -> 25 顶点，精确贴合主网格曲面）。
 const PATCH_SUBDIV: usize = 4;
+/// 多姿势平滑交叉淡入淡出时长（秒，280ms 零黑闪过渡）。
+pub const POSE_CROSSFADE_DURATION_SEC: f32 = 0.28;
+/// 交互或动作触发的临时姿势保持时长（秒）。
+const INTERACTION_POSE_HOLD_SEC: f32 = 2.8;
 
 fn default_schema_version() -> u32 {
     1
@@ -150,6 +154,21 @@ pub struct SpringAppendageSpec {
     pub z_order: i32,
 }
 
+/// 多姿势差分变体定义（Visual Novel / 二游差分立绘平滑交叉淡入淡出）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PoseVariantSpec {
+    pub id: String,
+    /// 规范动作键：`"happy" | "think" | "focus" | "alert" | "shy" | "sleepy" | "speaking" | "idle"`
+    pub action: String,
+    /// 相对图像路径（如 `"poses/happy.png"`），存储于 `.microrig` 目录或单文件容器内
+    pub image: String,
+    #[serde(default)]
+    pub label: String,
+    /// 可选关联动作 ID（如 `"wink_playful"`, `"shy_fidget"`, `"wave_hello"`, `"butterfly_twirl"`）
+    #[serde(default, alias = "motionIds")]
+    pub motion_ids: Vec<String>,
+}
+
 /// 归一化触控交互热点。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MicroHitRegion {
@@ -192,6 +211,8 @@ pub struct MicroRigManifest {
     pub spring_appendages: Vec<SpringAppendageSpec>,
     #[serde(default, alias = "hitRegions")]
     pub hit_regions: Vec<MicroHitRegion>,
+    #[serde(default, alias = "poseVariants")]
+    pub pose_variants: Vec<PoseVariantSpec>,
 }
 
 impl MicroRigManifest {
@@ -226,6 +247,7 @@ impl MicroRigManifest {
             roi_patches: Vec::new(),
             spring_appendages: Vec::new(),
             hit_regions: default_portrait_hit_regions(),
+            pose_variants: Vec::new(),
         }
     }
 }
@@ -283,11 +305,50 @@ fn role_default_draw_rank(role: RoiPatchRole) -> i32 {
     }
 }
 
+/// 校验 `.microrig` 内部资源相对路径，严格禁止绝对路径、盘符前缀、空字节与 `..` 路径穿越。
+fn validate_microrig_rel_path(rel: &str) -> Result<(), String> {
+    if rel.is_empty() || rel.len() > u16::MAX as usize {
+        return Err(format!("非法 microrig 资源路径长度: '{rel}'"));
+    }
+    if rel.contains('\0') || rel.contains(':') {
+        return Err(format!("安全限制：microrig 资源路径含非法字符 '{rel}'"));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(format!("安全限制：microrig 资源路径禁止绝对路径 '{rel}'"));
+    }
+    for seg in rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("安全限制：microrig 资源路径含非法片段 '{rel}'"));
+        }
+    }
+    for comp in Path::new(rel).components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return Err(format!("安全限制：microrig 资源路径禁止目录穿越 '{rel}'"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_asset_paths(manifest: &MicroRigManifest) -> Result<(), String> {
+    validate_microrig_rel_path(&manifest.master_image)?;
+    for patch in &manifest.roi_patches {
+        validate_microrig_rel_path(&patch.image)?;
+    }
+    for app in &manifest.spring_appendages {
+        validate_microrig_rel_path(&app.image)?;
+    }
+    for pose in &manifest.pose_variants {
+        validate_microrig_rel_path(&pose.image)?;
+    }
+    Ok(())
+}
+
 /// 将 `MicroRigManifest` 与命名图像字节映射打包为单文件 `.microrig` 自校验容器。
 pub fn pack_microrig_container(
     manifest: &MicroRigManifest,
     blobs: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
+    validate_manifest_asset_paths(manifest)?;
     let manifest_bytes =
         serde_json::to_vec(manifest).map_err(|e| format!("序列化 microrig 清单失败: {e}"))?;
     if manifest_bytes.len() as u64 > MAX_MANIFEST_JSON_BYTES {
@@ -306,10 +367,14 @@ pub fn pack_microrig_container(
     out.extend_from_slice(&manifest_bytes);
 
     for (name, data) in blobs {
-        let name_bytes = name.as_bytes();
-        if name_bytes.is_empty() || name_bytes.len() > u16::MAX as usize {
-            return Err(format!("非法图像块名称: {name}"));
+        validate_microrig_rel_path(name)?;
+        if data.is_empty() || (data.len() as u64) > MAX_MICRORIG_FILE_BYTES {
+            return Err(format!(
+                "图像块 '{name}' 体积非法 ({} 字节)",
+                data.len()
+            ));
         }
+        let name_bytes = name.as_bytes();
         out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -352,6 +417,7 @@ pub fn unpack_microrig_container(
     }
     let manifest: MicroRigManifest = serde_json::from_slice(manifest_slice)
         .map_err(|e| format!("解析容器清单 JSON 失败: {e}"))?;
+    validate_manifest_asset_paths(&manifest)?;
     cursor = manifest_end;
 
     let mut blobs = HashMap::with_capacity(blob_count);
@@ -371,6 +437,7 @@ pub fn unpack_microrig_container(
         let name = std::str::from_utf8(&bytes[cursor..cursor + name_len])
             .map_err(|e| format!("图像块名称 UTF-8 非法: {e}"))?
             .to_string();
+        validate_microrig_rel_path(&name)?;
         cursor += name_len;
         let data_len = u32::from_le_bytes([
             bytes[cursor],
@@ -378,6 +445,9 @@ pub fn unpack_microrig_container(
             bytes[cursor + 2],
             bytes[cursor + 3],
         ]) as usize;
+        if data_len == 0 || (data_len as u64) > MAX_MICRORIG_FILE_BYTES {
+            return Err(format!("图像块 '{name}' 体积超出安全限制"));
+        }
         let expected_crc = u32::from_le_bytes([
             bytes[cursor + 4],
             bytes[cursor + 5],
@@ -490,6 +560,14 @@ struct RuntimeAppendage {
     spec: SpringAppendageSpec,
     tex_key: String,
     spring: SecondOrderSpring2D,
+}
+
+struct RuntimePoseVariant {
+    spec: PoseVariantSpec,
+    tex_key: String,
+    id_lower: String,
+    action_lower: String,
+    motion_ids_lower: Vec<String>,
 }
 
 // ============================================================================
@@ -798,6 +876,7 @@ pub struct MicroMotionActor {
     master_tex_key: String,
     roi_layers: Vec<RuntimeRoiLayer>,
     appendages: Vec<RuntimeAppendage>,
+    pose_variants: Vec<RuntimePoseVariant>,
     base_indices: Vec<u32>,
     patch_indices: Vec<u32>,
 
@@ -809,6 +888,16 @@ pub struct MicroMotionActor {
     gaze_smooth: [f32; 2],
     prev_gaze: [f32; 2],
     body_spring: SecondOrderSpring2D,
+
+    // 多姿势平滑交叉淡入淡出与 Anticipation/Overshoot 回弹物理
+    curr_pose: Option<usize>,
+    prev_pose: Option<usize>,
+    pose_blend: f32,
+    pose_override: Option<usize>,
+    pose_override_timer: f32,
+    pose_bounce_spring: SecondOrderSpring2D,
+    pose_bounce_y: f32,
+    master_weight: f32,
 
     // 自然眨眼（含偶发灵动双眨）与表情平滑状态
     blink_value: f32,
@@ -864,6 +953,7 @@ impl MicroMotionActor {
             "master".to_string(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -878,43 +968,65 @@ impl MicroMotionActor {
         Self::from_single_portrait_png(stem, &bytes)
     }
 
+    /// 从 `.microrig` 松散目录加载全部清单与图像资产（强制防路径穿越与单文件体积上限校验）。
+    pub fn load_from_dir(path: &Path) -> Result<Self, String> {
+        let meta = verify_path_no_symlink(path)?;
+        if !meta.is_dir() {
+            return Err(format!("目标路径不是目录: {}", path.display()));
+        }
+        let fallback_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("microrig");
+        let manifest_path = path.join("microrig.json");
+        let manifest_raw = read_file_no_symlink(&manifest_path, MAX_MANIFEST_JSON_BYTES)?;
+        let mut manifest: MicroRigManifest = serde_json::from_slice(&manifest_raw)
+            .map_err(|e| format!("解析 {} 失败: {e}", manifest_path.display()))?;
+        manifest.normalize_studio_compat(fallback_id);
+        validate_manifest_asset_paths(&manifest)?;
+
+        let mut blobs = HashMap::new();
+        let mut load_rel = |rel: &str| -> Result<(), String> {
+            validate_microrig_rel_path(rel)?;
+            if !blobs.contains_key(rel) {
+                let p = path.join(rel);
+                blobs.insert(
+                    rel.to_string(),
+                    read_file_no_symlink(&p, MAX_MICRORIG_FILE_BYTES)?,
+                );
+            }
+            Ok(())
+        };
+        load_rel(&manifest.master_image)?;
+        for patch in &manifest.roi_patches {
+            load_rel(&patch.image)?;
+        }
+        for app in &manifest.spring_appendages {
+            load_rel(&app.image)?;
+        }
+        for pose in &manifest.pose_variants {
+            load_rel(&pose.image)?;
+        }
+        Self::from_manifest_and_blobs(manifest, blobs)
+    }
+
+    /// 从单文件 `.microrig` 二进制容器解包并构建完整微动立绘演员。
+    pub fn load_from_container(path: &Path) -> Result<Self, String> {
+        let raw = read_file_no_symlink(path, MAX_MICRORIG_FILE_BYTES)?;
+        let (mut manifest, blobs) = unpack_microrig_container(&raw)?;
+        let fallback_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("microrig");
+        manifest.normalize_studio_compat(fallback_id);
+        Self::from_manifest_and_blobs(manifest, blobs)
+    }
+
     /// 从路径自动识别并加载：支持 `.microrig` 松散目录、`.microrig` 二进制容器或单张立绘文件。
     pub fn from_path(path: &Path) -> Result<Self, String> {
         let meta = verify_path_no_symlink(path)?;
         if meta.is_dir() {
-            let fallback_id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("microrig");
-            let manifest_path = path.join("microrig.json");
-            let manifest_raw = read_file_no_symlink(&manifest_path, MAX_MANIFEST_JSON_BYTES)?;
-            let mut manifest: MicroRigManifest = serde_json::from_slice(&manifest_raw)
-                .map_err(|e| format!("解析 {} 失败: {e}", manifest_path.display()))?;
-            manifest.normalize_studio_compat(fallback_id);
-            let mut blobs = HashMap::new();
-            blobs.insert(
-                manifest.master_image.clone(),
-                read_file_no_symlink(&path.join(&manifest.master_image), MAX_MICRORIG_FILE_BYTES)?,
-            );
-            for patch in &manifest.roi_patches {
-                if !blobs.contains_key(&patch.image) {
-                    let p = path.join(&patch.image);
-                    blobs.insert(
-                        patch.image.clone(),
-                        read_file_no_symlink(&p, MAX_MICRORIG_FILE_BYTES)?,
-                    );
-                }
-            }
-            for app in &manifest.spring_appendages {
-                if !blobs.contains_key(&app.image) {
-                    let p = path.join(&app.image);
-                    blobs.insert(
-                        app.image.clone(),
-                        read_file_no_symlink(&p, MAX_MICRORIG_FILE_BYTES)?,
-                    );
-                }
-            }
-            return Self::from_manifest_and_blobs(manifest, blobs);
+            return Self::load_from_dir(path);
         }
 
         let ext = path
@@ -923,9 +1035,7 @@ impl MicroMotionActor {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "microrig" {
-            let raw = read_file_no_symlink(path, MAX_MICRORIG_FILE_BYTES)?;
-            let (manifest, blobs) = unpack_microrig_container(&raw)?;
-            return Self::from_manifest_and_blobs(manifest, blobs);
+            return Self::load_from_container(path);
         }
 
         Self::from_single_portrait_file(path)
@@ -936,6 +1046,7 @@ impl MicroMotionActor {
         mut manifest: MicroRigManifest,
         blobs: HashMap<String, Vec<u8>>,
     ) -> Result<Self, String> {
+        validate_manifest_asset_paths(&manifest)?;
         let master_bytes = blobs
             .get(&manifest.master_image)
             .ok_or_else(|| format!("缺少主立绘图像块 '{}'", manifest.master_image))?;
@@ -999,6 +1110,28 @@ impl MicroMotionActor {
         }
         appendages.sort_by_key(|a| a.spec.z_order);
 
+        let mut pose_variants = Vec::with_capacity(manifest.pose_variants.len());
+        for spec in &manifest.pose_variants {
+            let key = Self::decode_named_blob(
+                &spec.image,
+                &blobs,
+                &mut decoded_images,
+                &mut loaded_keys,
+            )?;
+            pose_variants.push(RuntimePoseVariant {
+                id_lower: spec.id.trim().to_ascii_lowercase(),
+                action_lower: spec.action.trim().to_ascii_lowercase(),
+                motion_ids_lower: spec
+                    .motion_ids
+                    .iter()
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .filter(|m| !m.is_empty())
+                    .collect(),
+                spec: spec.clone(),
+                tex_key: key,
+            });
+        }
+
         Self::build_internal(
             ActorKind::MicroRig,
             manifest,
@@ -1006,6 +1139,7 @@ impl MicroMotionActor {
             master_key,
             roi_layers,
             appendages,
+            pose_variants,
         )
     }
 
@@ -1041,6 +1175,7 @@ impl MicroMotionActor {
         master_tex_key: String,
         roi_layers: Vec<RuntimeRoiLayer>,
         appendages: Vec<RuntimeAppendage>,
+        pose_variants: Vec<RuntimePoseVariant>,
     ) -> Result<Self, String> {
         let initial_vram: u64 = images.iter().map(|i| i.estimated_vram).sum();
         let base_indices = build_grid_indices(GRID_COLS, GRID_ROWS);
@@ -1063,6 +1198,7 @@ impl MicroMotionActor {
             master_tex_key,
             roi_layers,
             appendages,
+            pose_variants,
             base_indices,
             patch_indices,
             breath_phase: 0.0,
@@ -1072,6 +1208,14 @@ impl MicroMotionActor {
             gaze_smooth: [0.0, 0.0],
             prev_gaze: [0.0, 0.0],
             body_spring: SecondOrderSpring2D::new(2.1, 0.45),
+            curr_pose: None,
+            prev_pose: None,
+            pose_blend: 1.0,
+            pose_override: None,
+            pose_override_timer: 0.0,
+            pose_bounce_spring: SecondOrderSpring2D::new(3.6, 0.34),
+            pose_bounce_y: 0.0,
+            master_weight: 1.0,
             blink_value: 0.0,
             blink_cooldown: 2.8,
             blink_progress: 0.0,
@@ -1184,6 +1328,138 @@ impl MicroMotionActor {
     #[inline]
     pub fn effective_eye_half(&self) -> f32 {
         self.eye_half_smooth
+    }
+
+    #[inline]
+    pub fn pose_variant_count(&self) -> usize {
+        self.pose_variants.len()
+    }
+
+    #[inline]
+    pub fn active_pose_id(&self) -> Option<&str> {
+        self.curr_pose
+            .and_then(|idx| self.pose_variants.get(idx))
+            .map(|p| p.spec.id.as_str())
+    }
+
+    #[inline]
+    pub fn prev_pose_id(&self) -> Option<&str> {
+        self.prev_pose
+            .and_then(|idx| self.pose_variants.get(idx))
+            .map(|p| p.spec.id.as_str())
+    }
+
+    #[inline]
+    pub fn pose_blend(&self) -> f32 {
+        self.pose_blend
+    }
+
+    #[inline]
+    pub fn master_weight(&self) -> f32 {
+        self.master_weight
+    }
+
+    #[inline]
+    pub fn pose_bounce_y(&self) -> f32 {
+        self.pose_bounce_y
+    }
+
+    fn pose_tex_key(&self, pose: Option<usize>) -> &str {
+        pose.and_then(|idx| self.pose_variants.get(idx))
+            .map(|p| p.tex_key.as_str())
+            .unwrap_or(&self.master_tex_key)
+    }
+
+    fn find_pose_by_action(&self, action_key: &str) -> Option<usize> {
+        if self.pose_variants.is_empty() {
+            return None;
+        }
+        let key = action_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.pose_variants
+            .iter()
+            .position(|p| p.action_lower == key || p.id_lower == key)
+    }
+
+    fn find_pose_by_motion(&self, motion_key: &str) -> Option<usize> {
+        if self.pose_variants.is_empty() {
+            return None;
+        }
+        let key = motion_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(idx) = self
+            .pose_variants
+            .iter()
+            .position(|p| p.motion_ids_lower.iter().any(|m| m == &key))
+        {
+            return Some(idx);
+        }
+        if let Some(idx) = self
+            .pose_variants
+            .iter()
+            .position(|p| p.id_lower == key || p.action_lower == key)
+        {
+            return Some(idx);
+        }
+        match key.as_str() {
+            "head_pat" | "head" => self
+                .find_pose_by_action("shy")
+                .or_else(|| self.find_pose_by_action("happy")),
+            "cheek_poke" | "cheek" | "face" | "wink_playful" | "wink" => self
+                .find_pose_by_action("shy")
+                .or_else(|| self.find_pose_by_action("happy")),
+            "hairpin_butterfly" | "hairpin" | "butterfly_twirl" | "butterfly" => self
+                .find_pose_by_action("happy")
+                .or_else(|| self.find_pose_by_action("shy")),
+            "happy_cheer" | "wave_hello" => self.find_pose_by_action("happy"),
+            "shy_fidget" => self.find_pose_by_action("shy"),
+            "think_chin" => self.find_pose_by_action("think"),
+            "sleepy_yawn" => self.find_pose_by_action("sleepy"),
+            "focus" => self.find_pose_by_action("focus"),
+            "alert" => self.find_pose_by_action("alert"),
+            _ => None,
+        }
+    }
+
+    fn activate_pose_override_for_key(&mut self, key: &str, hold_sec: f32) -> bool {
+        if let Some(idx) = self.find_pose_by_motion(key) {
+            self.pose_override = Some(idx);
+            self.pose_override_timer = hold_sec;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resolve_target_pose(&self, input: &StageAffectiveInput) -> Option<usize> {
+        if self.pose_variants.is_empty() || input.zen_mode {
+            return None;
+        }
+        if self.pose_override_timer > 0.0 {
+            if let Some(idx) = self.pose_override {
+                if idx < self.pose_variants.len() {
+                    return Some(idx);
+                }
+            }
+        }
+        if input.speaking && input.action == Live2DAction::Idle {
+            return None;
+        }
+        match input.action {
+            Live2DAction::Happy => self.find_pose_by_action("happy"),
+            Live2DAction::Think => self.find_pose_by_action("think"),
+            Live2DAction::Focus => self.find_pose_by_action("focus"),
+            Live2DAction::Alert => self.find_pose_by_action("alert"),
+            Live2DAction::Sleepy => self.find_pose_by_action("sleepy"),
+            Live2DAction::Butterfly => self
+                .find_pose_by_motion("butterfly_twirl")
+                .or_else(|| self.find_pose_by_action("happy")),
+            Live2DAction::Idle => None,
+        }
     }
 
     #[inline]
@@ -1372,7 +1648,7 @@ impl MicroMotionActor {
         }
     }
 
-    fn build_appendage_batch(&self, app: &RuntimeAppendage) -> DrawBatch {
+    fn build_appendage_batch(&self, app: &RuntimeAppendage, opacity: f32) -> DrawBatch {
         let [rx, ry, rw, rh] = app.spec.rect_px;
         let x0 = rx as f32;
         let y0 = ry as f32;
@@ -1433,7 +1709,7 @@ impl MicroMotionActor {
             tex_key: app.tex_key.clone(),
             vertices_xyuv: verts,
             indices: self.patch_indices.clone(),
-            opacity: 1.0,
+            opacity: opacity.clamp(0.0, 1.0),
             feather_uv: 0.02,
             apply_bottom_feather: true,
         }
@@ -1499,6 +1775,9 @@ impl StageActor for MicroMotionActor {
             || self.action_smile_timer > 0.01
             || self.action_blush_timer > 0.01
             || self.action_half_eye_timer > 0.01
+            || self.pose_blend < 0.999
+            || self.pose_override_timer > 0.01
+            || self.pose_bounce_spring.kinetic_energy() > 0.02
             || self.body_spring.kinetic_energy() > 0.02
             || self
                 .appendages
@@ -1554,6 +1833,28 @@ impl StageActor for MicroMotionActor {
         if self.action_half_eye_timer > 0.0 {
             self.action_half_eye_timer = (self.action_half_eye_timer - dt).max(0.0);
         }
+        if self.pose_override_timer > 0.0 {
+            self.pose_override_timer = (self.pose_override_timer - dt).max(0.0);
+            if self.pose_override_timer == 0.0 {
+                self.pose_override = None;
+            }
+        }
+
+        // 多姿势目标判定、280ms 零黑闪交叉淡入淡出与 Anticipation/Overshoot 回弹物理
+        let next_pose = self.resolve_target_pose(input);
+        if next_pose != self.curr_pose {
+            self.prev_pose = self.curr_pose;
+            self.curr_pose = next_pose;
+            self.pose_blend = 0.0;
+            self.pose_bounce_spring.inject_impulse(0.0, 34.0);
+        }
+        if self.pose_blend < 1.0 {
+            self.pose_blend = (self.pose_blend + dt / POSE_CROSSFADE_DURATION_SEC).min(1.0);
+        }
+        if self.pose_blend >= 1.0 {
+            self.prev_pose = self.curr_pose;
+        }
+        self.pose_bounce_spring.step([0.0, 0.0], dt);
 
         // 平滑追视 + Affective 视线偏置
         let target_gx =
@@ -1644,6 +1945,8 @@ impl StageActor for MicroMotionActor {
         let ch = self.manifest.canvas_height.max(1) as f32;
         let px_amp_x = self.manifest.parallax_px[0];
         let px_amp_y = self.manifest.parallax_px[1];
+        let bounce_scale_px = (ch * 0.0055).clamp(4.4, 6.2);
+        self.pose_bounce_y = self.pose_bounce_spring.pos[1] * bounce_scale_px * zen_scale;
 
         let nod_offset_y = if input.modulation.nod_intensity > 0.01 {
             input.modulation.nod_intensity * (ch * 0.0038) * self.nod_phase.sin()
@@ -1709,7 +2012,8 @@ impl StageActor for MicroMotionActor {
                 let total_dy = (dy_breath
                     + dy_parallax
                     + nod_offset_y * head_env
-                    + talk_jaw_dy * jaw_env * chest_u_env)
+                    + talk_jaw_dy * jaw_env * chest_u_env
+                    + self.pose_bounce_y)
                     * pin_bottom;
 
                 let fx = u * cw + total_dx;
@@ -1730,28 +2034,87 @@ impl StageActor for MicroMotionActor {
             app.spring.step([target_deg, target_bend], dt);
         }
 
-        // 按层次组装绘制批次：底层外延 (z < 0) -> 主图 master -> 锁位局部 ROI -> 顶层外延 (z >= 0)
+        // 计算当前帧主立绘权重（多姿势交叉淡入淡出期间平滑衰减，避免 master ROI 与外延部件鬼影）
+        let pose_t = smoothstep01(self.pose_blend);
+        let master_weight = if self.prev_pose == self.curr_pose {
+            if self.curr_pose.is_none() {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            let w_prev = if self.prev_pose.is_none() {
+                1.0 - pose_t
+            } else {
+                0.0
+            };
+            let w_curr = if self.curr_pose.is_none() {
+                pose_t
+            } else {
+                0.0
+            };
+            (w_prev + w_curr).clamp(0.0, 1.0)
+        };
+        self.master_weight = master_weight;
+        let appendage_opacity = if self.pose_variants.is_empty() {
+            1.0
+        } else {
+            master_weight
+        };
+
+        // 按层次组装绘制批次：底层外延 (z < 0) -> 主图/多姿势交叉淡入 -> 锁位局部 ROI -> 顶层外延 (z >= 0)
         let mut batches =
-            Vec::with_capacity(1 + self.roi_layers.len() + self.appendages.len());
-        for app in self.appendages.iter().filter(|a| a.spec.z_order < 0) {
-            batches.push(self.build_appendage_batch(app));
-        }
-        batches.push(DrawBatch {
-            tex_key: self.master_tex_key.clone(),
-            vertices_xyuv: master_batch_verts,
-            indices: self.base_indices.clone(),
-            opacity: 1.0,
-            feather_uv: 0.0,
-            apply_bottom_feather: true,
-        });
-        for layer in &self.roi_layers {
-            let op = self.roi_layer_opacity(layer.spec.role, input.action);
-            if op > 0.004 {
-                batches.push(self.build_roi_batch(layer, op));
+            Vec::with_capacity(2 + self.roi_layers.len() + self.appendages.len());
+        if appendage_opacity > 0.004 {
+            for app in self.appendages.iter().filter(|a| a.spec.z_order < 0) {
+                batches.push(self.build_appendage_batch(app, appendage_opacity));
             }
         }
-        for app in self.appendages.iter().filter(|a| a.spec.z_order >= 0) {
-            batches.push(self.build_appendage_batch(app));
+        if self.prev_pose != self.curr_pose && pose_t < 0.999 {
+            let prev_opacity = (1.0 - pose_t).clamp(0.0, 1.0);
+            let curr_opacity = pose_t.clamp(0.0, 1.0);
+            if prev_opacity > 0.001 {
+                batches.push(DrawBatch {
+                    tex_key: self.pose_tex_key(self.prev_pose).to_string(),
+                    vertices_xyuv: master_batch_verts.clone(),
+                    indices: self.base_indices.clone(),
+                    opacity: prev_opacity,
+                    feather_uv: 0.0,
+                    apply_bottom_feather: true,
+                });
+            }
+            if curr_opacity > 0.001 {
+                batches.push(DrawBatch {
+                    tex_key: self.pose_tex_key(self.curr_pose).to_string(),
+                    vertices_xyuv: master_batch_verts,
+                    indices: self.base_indices.clone(),
+                    opacity: curr_opacity,
+                    feather_uv: 0.0,
+                    apply_bottom_feather: true,
+                });
+            }
+        } else {
+            batches.push(DrawBatch {
+                tex_key: self.pose_tex_key(self.curr_pose).to_string(),
+                vertices_xyuv: master_batch_verts,
+                indices: self.base_indices.clone(),
+                opacity: 1.0,
+                feather_uv: 0.0,
+                apply_bottom_feather: true,
+            });
+        }
+        if master_weight > 0.004 {
+            for layer in &self.roi_layers {
+                let op = self.roi_layer_opacity(layer.spec.role, input.action) * master_weight;
+                if op > 0.004 {
+                    batches.push(self.build_roi_batch(layer, op));
+                }
+            }
+        }
+        if appendage_opacity > 0.004 {
+            for app in self.appendages.iter().filter(|a| a.spec.z_order >= 0) {
+                batches.push(self.build_appendage_batch(app, appendage_opacity));
+            }
         }
 
         self.latest_scene = Some(Arc::new(EvaluatedMicroScene {
@@ -1879,6 +2242,12 @@ impl StageActor for MicroMotionActor {
         }
         let key = trimmed.to_ascii_lowercase();
         self.active_motion_name = Some(trimmed.to_string());
+        if matches!(key.as_str(), "idle" | "reset") {
+            self.pose_override = None;
+            self.pose_override_timer = 0.0;
+        } else {
+            let _ = self.activate_pose_override_for_key(&key, INTERACTION_POSE_HOLD_SEC);
+        }
 
         match key.as_str() {
             "happy_cheer" | "happy" | "wave_hello" => {
@@ -1998,6 +2367,13 @@ impl StageActor for MicroMotionActor {
             self.pat_smile_timer = 2.6;
             self.active_motion_timer = self.active_motion_timer.max(2.2);
             self.active_motion_name = Some("head_pat".to_string());
+            let matched_mid = region
+                .motion_id
+                .as_deref()
+                .is_some_and(|mid| self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC));
+            if !matched_mid {
+                let _ = self.activate_pose_override_for_key("head_pat", INTERACTION_POSE_HOLD_SEC);
+            }
             // 头颈轻柔微歪 + 全发丝弹簧柔和回弹脉冲
             self.body_spring.inject_impulse(1.35, -0.75);
             for (idx, app) in self.appendages.iter_mut().enumerate() {
@@ -2010,6 +2386,13 @@ impl StageActor for MicroMotionActor {
             self.wink_timer = 1.4;
             self.active_motion_timer = self.active_motion_timer.max(1.5);
             self.active_motion_name = Some("cheek_poke".to_string());
+            let matched_mid = region
+                .motion_id
+                .as_deref()
+                .is_some_and(|mid| self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC));
+            if !matched_mid {
+                let _ = self.activate_pose_override_for_key("cheek_poke", INTERACTION_POSE_HOLD_SEC);
+            }
             self.body_spring.inject_impulse(-1.4, -0.55);
             for (idx, app) in self.appendages.iter_mut().enumerate() {
                 let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
@@ -2022,6 +2405,14 @@ impl StageActor for MicroMotionActor {
         {
             self.active_motion_timer = self.active_motion_timer.max(1.8);
             self.active_motion_name = Some("hairpin_butterfly".to_string());
+            let matched_mid = region
+                .motion_id
+                .as_deref()
+                .is_some_and(|mid| self.activate_pose_override_for_key(mid, INTERACTION_POSE_HOLD_SEC));
+            if !matched_mid {
+                let _ = self
+                    .activate_pose_override_for_key("hairpin_butterfly", INTERACTION_POSE_HOLD_SEC);
+            }
             self.body_spring.inject_impulse(0.75, -0.35);
             for (idx, app) in self.appendages.iter_mut().enumerate() {
                 let id_low = app.spec.id.to_ascii_lowercase();
@@ -2206,6 +2597,7 @@ mod tests {
                 z_order: -1,
             }],
             hit_regions: default_portrait_hit_regions(),
+            pose_variants: Vec::new(),
         };
 
         let mut blobs = BTreeMap::new();
@@ -2359,6 +2751,7 @@ mod tests {
                 },
             ],
             hit_regions: default_portrait_hit_regions(),
+            pose_variants: Vec::new(),
         };
 
         let mut blobs = HashMap::new();
@@ -2500,5 +2893,347 @@ mod tests {
             actor.effective_eye_half() > 0.5,
             "sleepy_yawn / Sleepy must drive EyeHalf opacity"
         );
+    }
+
+    #[test]
+    fn test_pose_variants_pack_unpack_dir_and_backward_compat() {
+        let master_png = make_synthetic_rgba_png(240, 420, [70, 120, 210, 255]);
+        let happy_png = make_synthetic_rgba_png(240, 420, [110, 210, 180, 255]);
+        let think_png = make_synthetic_rgba_png(240, 420, [140, 130, 225, 255]);
+        let shy_png = make_synthetic_rgba_png(240, 420, [225, 145, 175, 255]);
+
+        let manifest = MicroRigManifest {
+            schema_version: 2,
+            id: "pose-pack-roundtrip".to_string(),
+            name: "多姿势立绘测试".to_string(),
+            canvas_width: 240,
+            canvas_height: 420,
+            master_image: "master.png".to_string(),
+            breath_amp_y: 0.005,
+            breath_amp_x: 0.006,
+            breath_period_sec: 3.8,
+            parallax_px: [12.0, 7.0],
+            roi_patches: Vec::new(),
+            spring_appendages: Vec::new(),
+            hit_regions: default_portrait_hit_regions(),
+            pose_variants: vec![
+                PoseVariantSpec {
+                    id: "happy".to_string(),
+                    action: "happy".to_string(),
+                    image: "poses/happy.png".to_string(),
+                    label: "开心挥手".to_string(),
+                    motion_ids: vec!["wave_hello".to_string(), "butterfly_twirl".to_string()],
+                },
+                PoseVariantSpec {
+                    id: "think".to_string(),
+                    action: "think".to_string(),
+                    image: "poses/think.png".to_string(),
+                    label: "托腮思考".to_string(),
+                    motion_ids: vec!["think_chin".to_string()],
+                },
+                PoseVariantSpec {
+                    id: "shy".to_string(),
+                    action: "shy".to_string(),
+                    image: "poses/shy.png".to_string(),
+                    label: "轻羞微偏".to_string(),
+                    motion_ids: vec!["shy_fidget".to_string(), "wink_playful".to_string()],
+                },
+            ],
+        };
+
+        let mut blobs = BTreeMap::new();
+        blobs.insert("master.png".to_string(), master_png.clone());
+        blobs.insert("poses/happy.png".to_string(), happy_png.clone());
+        blobs.insert("poses/think.png".to_string(), think_png.clone());
+        blobs.insert("poses/shy.png".to_string(), shy_png.clone());
+
+        let container = pack_microrig_container(&manifest, &blobs).expect("pack with poses");
+        let (unpacked_m, unpacked_blobs) =
+            unpack_microrig_container(&container).expect("unpack with poses");
+        assert_eq!(unpacked_m.pose_variants.len(), 3);
+        assert_eq!(unpacked_m.pose_variants[0].image, "poses/happy.png");
+        assert_eq!(unpacked_blobs.len(), 4);
+
+        // 同时核验目录加载与单文件容器加载
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!("soul_stage_pose_test_{uniq}"));
+        let dir_pack = tmp_root.join("rig_dir");
+        let poses_dir = dir_pack.join("poses");
+        std::fs::create_dir_all(&poses_dir).expect("create pose dir");
+        std::fs::write(
+            dir_pack.join("microrig.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir_pack.join("master.png"), &master_png).unwrap();
+        std::fs::write(poses_dir.join("happy.png"), &happy_png).unwrap();
+        std::fs::write(poses_dir.join("think.png"), &think_png).unwrap();
+        std::fs::write(poses_dir.join("shy.png"), &shy_png).unwrap();
+
+        let container_file = tmp_root.join("test_actor.microrig");
+        std::fs::write(&container_file, &container).unwrap();
+
+        let actor_dir = MicroMotionActor::from_path(&dir_pack).expect("load from dir");
+        let actor_bin = MicroMotionActor::from_path(&container_file).expect("load from container");
+        assert_eq!(actor_dir.pose_variant_count(), 3);
+        assert_eq!(actor_bin.pose_variant_count(), 3);
+
+        // VRAM 必须精确计入 master + 3 张 pose 纹理
+        let single_tex_vram = estimate_rgba8_vram_bytes(240, 420, true);
+        assert_eq!(actor_bin.estimated_vram_bytes(), single_tex_vram * 4);
+        assert_eq!(actor_dir.estimated_vram_bytes(), single_tex_vram * 4);
+
+        // 100% 向后兼容：不含 pose_variants 的旧 v1/v2 JSON 清单照常解析
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "id": "legacy-abyssal",
+            "name": "旧版容器",
+            "canvas_width": 240,
+            "canvas_height": 420,
+            "master_image": "master.png"
+        }"#;
+        let legacy_m: MicroRigManifest =
+            serde_json::from_str(legacy_json).expect("legacy manifest must parse");
+        assert!(legacy_m.pose_variants.is_empty());
+
+        // 路径穿越拦截门禁
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.pose_variants[0].image = "../escape.png".to_string();
+        assert!(
+            pack_microrig_container(&bad_manifest, &blobs).is_err(),
+            "path traversal in pose_variants must be rejected"
+        );
+        let mut bad_blobs = blobs.clone();
+        bad_blobs.insert("../evil.png".to_string(), master_png);
+        assert!(
+            pack_microrig_container(&manifest, &bad_blobs).is_err(),
+            "path traversal in blob key must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_pose_variants_crossfade_bounce_and_roi_suppression() {
+        let master_png = make_synthetic_rgba_png(300, 500, [80, 120, 200, 255]);
+        let happy_png = make_synthetic_rgba_png(300, 500, [110, 210, 175, 255]);
+        let think_png = make_synthetic_rgba_png(300, 500, [145, 130, 230, 255]);
+        let shy_png = make_synthetic_rgba_png(300, 500, [230, 150, 185, 255]);
+        let mouth_png = make_synthetic_rgba_png(40, 24, [215, 95, 115, 255]);
+        let tail_png = make_synthetic_rgba_png(80, 110, [60, 195, 225, 255]);
+
+        let manifest = MicroRigManifest {
+            schema_version: 2,
+            id: "pose-crossfade-test".to_string(),
+            name: "交叉淡入测试".to_string(),
+            canvas_width: 300,
+            canvas_height: 500,
+            master_image: "master.png".to_string(),
+            breath_amp_y: 0.005,
+            breath_amp_x: 0.006,
+            breath_period_sec: 3.8,
+            parallax_px: [12.0, 8.0],
+            roi_patches: vec![RoiPatchSpec {
+                id: "mouth_open".to_string(),
+                role: RoiPatchRole::MouthOpen,
+                image: "mouth_open.png".to_string(),
+                rect_px: [130, 155, 40, 24],
+                feather_uv: 0.08,
+                z_order: 2,
+                gaze_shift_px: [0.0, 0.0],
+            }],
+            spring_appendages: vec![SpringAppendageSpec {
+                id: "whale_tail".to_string(),
+                image: "tail.png".to_string(),
+                rect_px: [180, 310, 80, 110],
+                pivot_px: [190.0, 340.0],
+                tip_dir: [0.8, 0.6],
+                freq_hz: 1.9,
+                damping_ratio: 0.35,
+                wind_amp_deg: 8.0,
+                parallax_scale: 1.1,
+                z_order: -1,
+            }],
+            hit_regions: default_portrait_hit_regions(),
+            pose_variants: vec![
+                PoseVariantSpec {
+                    id: "happy".to_string(),
+                    action: "happy".to_string(),
+                    image: "poses/happy.png".to_string(),
+                    label: "开心".to_string(),
+                    motion_ids: vec!["wave_hello".to_string()],
+                },
+                PoseVariantSpec {
+                    id: "think".to_string(),
+                    action: "think".to_string(),
+                    image: "poses/think.png".to_string(),
+                    label: "思考".to_string(),
+                    motion_ids: vec!["think_chin".to_string()],
+                },
+                PoseVariantSpec {
+                    id: "shy".to_string(),
+                    action: "shy".to_string(),
+                    image: "poses/shy.png".to_string(),
+                    label: "害羞".to_string(),
+                    motion_ids: vec!["shy_fidget".to_string()],
+                },
+            ],
+        };
+
+        let mut blobs = HashMap::new();
+        blobs.insert("master.png".to_string(), master_png);
+        blobs.insert("poses/happy.png".to_string(), happy_png);
+        blobs.insert("poses/think.png".to_string(), think_png);
+        blobs.insert("poses/shy.png".to_string(), shy_png);
+        blobs.insert("mouth_open.png".to_string(), mouth_png);
+        blobs.insert("tail.png".to_string(), tail_png);
+
+        let mut actor =
+            MicroMotionActor::from_manifest_and_blobs(manifest, blobs).expect("load pose actor");
+        assert_eq!(actor.active_pose_id(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+
+        // 1. Idle -> Happy: 验证 0.28s 平滑过渡（零黑闪 prev+curr=1）、回弹曲线与 ROI 渐隐
+        let dt = 0.02;
+        let mut inp = StageAffectiveInput {
+            dt,
+            action: Live2DAction::Happy,
+            speaking: true,
+            lip_energy: 0.9,
+            gaze_xy: [0.5, -0.2],
+            ..Default::default()
+        };
+
+        let mut max_down_bounce = 0.0f32;
+        let mut min_up_overshoot = 0.0f32;
+        let mut saw_mid_crossfade = false;
+
+        for f in 1..=25u64 {
+            inp.frame_id = f;
+            actor.step(&inp);
+            max_down_bounce = max_down_bounce.max(actor.pose_bounce_y());
+            min_up_overshoot = min_up_overshoot.min(actor.pose_bounce_y());
+
+            // 第 7 帧约为 0.14s，正好处于 0.28s 交叉淡入中点
+            if f == 7 {
+                assert!(
+                    actor.pose_blend() > 0.35 && actor.pose_blend() < 0.65,
+                    "mid crossfade blend expected ~0.5, got {}",
+                    actor.pose_blend()
+                );
+                assert!(actor.needs_continuous_60fps());
+                let scene = actor.latest_scene.as_ref().unwrap();
+                let master_b = scene
+                    .batches
+                    .iter()
+                    .find(|b| b.tex_key == "tex:master.png")
+                    .expect("prev master batch should be present mid-crossfade");
+                let happy_b = scene
+                    .batches
+                    .iter()
+                    .find(|b| b.tex_key == "tex:poses/happy.png")
+                    .expect("curr happy batch should be present mid-crossfade");
+                assert!(
+                    ((master_b.opacity + happy_b.opacity) - 1.0).abs() < 1e-4,
+                    "zero-black-flash crossfade opacities must sum to 1.0: {} + {}",
+                    master_b.opacity,
+                    happy_b.opacity
+                );
+                // 两个姿势必须共享同一套 12x16 呼吸与视差变形网格
+                assert_eq!(master_b.vertices_xyuv, happy_b.vertices_xyuv);
+                saw_mid_crossfade = true;
+            }
+        }
+        assert!(saw_mid_crossfade);
+        assert!(
+            max_down_bounce > 2.5,
+            "pose switch must produce anticipation dip, got {max_down_bounce}"
+        );
+        assert!(
+            min_up_overshoot < -0.4,
+            "pose switch must produce damped overshoot rebound, got {min_up_overshoot}"
+        );
+        assert_eq!(actor.active_pose_id(), Some("happy"));
+        assert!((actor.pose_blend() - 1.0).abs() < 1e-5);
+        assert!(
+            actor.master_weight().abs() < 1e-5,
+            "master_weight must be 0.0 once full-body happy pose finishes"
+        );
+
+        // 全身姿势活跃期间，master ROI 贴片与外延挂件不得鬼影叠加
+        let scene_happy = actor.latest_scene.as_ref().unwrap();
+        assert!(
+            !scene_happy
+                .batches
+                .iter()
+                .any(|b| b.tex_key == "tex:mouth_open.png"),
+            "master mouth_open ROI must be suppressed during full-body pose"
+        );
+        assert!(
+            !scene_happy
+                .batches
+                .iter()
+                .any(|b| b.tex_key == "tex:tail.png"),
+            "master spring appendage must be suppressed during full-body pose"
+        );
+
+        // 2. Happy -> Think: 两个全身姿势之间交叉淡入，全程 master_weight == 0.0
+        inp.action = Live2DAction::Think;
+        for f in 30..=50u64 {
+            inp.frame_id = f;
+            actor.step(&inp);
+            assert!(
+                actor.master_weight().abs() < 1e-5,
+                "master_weight must remain 0.0 between alternate poses"
+            );
+            let sc = actor.latest_scene.as_ref().unwrap();
+            assert!(!sc.batches.iter().any(|b| b.tex_key == "tex:mouth_open.png"));
+        }
+        assert_eq!(actor.active_pose_id(), Some("think"));
+        assert!((actor.pose_blend() - 1.0).abs() < 1e-5);
+
+        // 3. Think -> Idle (speaking): 0.28s 淡回 master，mouth_open ROI 恢复清晰
+        inp.action = Live2DAction::Idle;
+        inp.speaking = true;
+        inp.lip_energy = 0.9;
+        for f in 60..=85u64 {
+            inp.frame_id = f;
+            actor.step(&inp);
+        }
+        assert_eq!(actor.active_pose_id(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+        let scene_idle = actor.latest_scene.as_ref().unwrap();
+        assert!(
+            scene_idle
+                .batches
+                .iter()
+                .any(|b| b.tex_key == "tex:mouth_open.png"),
+            "mouth_open ROI must return cleanly once back on master"
+        );
+
+        // 4. 摸头互动触发临时 shy 姿势 (~2.8s)，计时结束后自动淡回 master
+        let hit = actor.hit_test_and_interact(0.48, 0.12).expect("hit head_pat");
+        assert_eq!(hit.region_id, "head_pat");
+        inp.speaking = false;
+        inp.lip_energy = 0.0;
+        for f in 90..=115u64 {
+            inp.frame_id = f;
+            actor.step(&inp);
+        }
+        assert_eq!(actor.active_pose_id(), Some("shy"));
+        assert!((actor.pose_blend() - 1.0).abs() < 1e-5);
+
+        // 推进超过 2.8s + 0.28s 淡出，验证自动恢复 master
+        let mut frame = 200u64;
+        for _ in 0..170 {
+            inp.frame_id = frame;
+            frame += 1;
+            actor.step(&inp);
+        }
+        assert_eq!(actor.active_pose_id(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
     }
 }

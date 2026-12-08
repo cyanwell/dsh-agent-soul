@@ -45,8 +45,8 @@ pub use external_slot::{
 pub use gl_common::{compute_grounded_contain_rect, glow, StageGlStateGuard, StageGlViewport};
 pub use micro_motion::{
     pack_microrig_container, unpack_microrig_container, MicroHitRegion, MicroMotionActor,
-    MicroRigManifest, RoiPatchRole, RoiPatchSpec, SecondOrderSpring2D, SpringAppendageSpec,
-    GRID_COLS, GRID_ROWS, MICRORIG_MAGIC,
+    MicroRigManifest, PoseVariantSpec, RoiPatchRole, RoiPatchSpec, SecondOrderSpring2D,
+    SpringAppendageSpec, GRID_COLS, GRID_ROWS, MICRORIG_MAGIC, POSE_CROSSFADE_DURATION_SEC,
 };
 pub use soulrig_actor::SoulRigStageActor;
 
@@ -1060,49 +1060,64 @@ mod tests {
     }
 
     #[test]
-    fn test_gemini_starcat_bundled_soulrig_v5_loads_and_steps() {
+    fn test_gemini_starcat_bundled_microrig_v3_loads_and_crossfades() {
         let v22_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
             .join("v22");
         let starcat_dir = v22_dir.join("themes").join("gemini-starcat");
-        let rig_file = starcat_dir.join("gemini-starcat.soulrig");
+        let rig_file = starcat_dir.join("gemini-starcat.microrig");
         assert!(
             rig_file.is_file(),
-            "bundled Gemini Starcat SoulRig v5 asset must exist at {}",
+            "bundled Gemini Starcat MicroRig v3 asset must exist at {}",
             rig_file.display()
         );
 
         let mut ctrl = StageController::new(false);
         let kind = ctrl
             .load_for_theme_slug("gemini-starcat", &[starcat_dir, v22_dir])
-            .expect("StageController should auto-discover gemini-starcat.soulrig");
+            .expect("StageController should auto-discover gemini-starcat.microrig");
         assert_eq!(
             kind,
-            ActorKind::SoulRig,
-            "Gemini Starcat theme should promote to full SoulRig v5 actor"
+            ActorKind::MicroRig,
+            "Gemini Starcat theme should load as MicroRig v3 multi-pose actor"
         );
         assert_eq!(
             ctrl.active_source_path()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str()),
-            Some("gemini-starcat.soulrig")
+            Some("gemini-starcat.microrig")
         );
 
-        for frame_id in 1..=10u64 {
-            let t = frame_id as f32 / 10.0;
-            let input = StageAffectiveInput {
-                frame_id,
-                dt: 1.0 / 60.0,
-                gaze_xy: [(t * 2.0 - 1.0) * 0.8, 0.2],
-                lip_energy: 0.45,
-                speaking: frame_id % 2 == 0,
-                ..Default::default()
-            };
-            assert!(ctrl.step_frame_dedup(&input));
+        let actions = [
+            Live2DAction::Idle,
+            Live2DAction::Happy,
+            Live2DAction::Think,
+            Live2DAction::Focus,
+            Live2DAction::Alert,
+            Live2DAction::Sleepy,
+            Live2DAction::Butterfly,
+            Live2DAction::Idle,
+        ];
+        let mut frame_id = 1u64;
+        for action in actions {
+            for sub in 0..4 {
+                let input = StageAffectiveInput {
+                    frame_id,
+                    dt: 0.08,
+                    action,
+                    gaze_xy: [((sub as f32) - 1.5) * 0.4, 0.15],
+                    lip_energy: if action == Live2DAction::Idle { 0.45 } else { 0.0 },
+                    speaking: action == Live2DAction::Idle && sub % 2 == 0,
+                    ..Default::default()
+                };
+                assert!(ctrl.step_frame_dedup(&input));
+                frame_id += 1;
+            }
         }
-        assert_eq!(ctrl.step_execution_count(), 10);
+        assert_eq!(ctrl.step_execution_count(), (actions.len() * 4) as u64);
         assert!(ctrl.estimated_vram_bytes() > 0);
         assert!(ctrl.trigger_motion("wave_hello"));
+        assert!(ctrl.trigger_motion("shy_fidget"));
     }
 
     #[test]
