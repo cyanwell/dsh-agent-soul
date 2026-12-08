@@ -264,6 +264,7 @@ export function resolveStaticModelInfo(providerId, modelId) {
       return {
         provider: preset.id,
         ...exact,
+        contextWindowSource: 'preset',
         supportsReasoning: exact.supportsReasoning !== undefined ? Boolean(exact.supportsReasoning) : Boolean(exact.reasoning),
         supportsCache: exact.supportsCache !== undefined ? Boolean(exact.supportsCache) : true,
       };
@@ -276,6 +277,7 @@ export function resolveStaticModelInfo(providerId, modelId) {
         return {
           provider: providerId || p.id,
           ...hit,
+          contextWindowSource: 'preset',
           supportsReasoning: hit.supportsReasoning !== undefined ? Boolean(hit.supportsReasoning) : Boolean(hit.reasoning),
           supportsCache: hit.supportsCache !== undefined ? Boolean(hit.supportsCache) : true,
         };
@@ -293,7 +295,8 @@ export function resolveStaticModelInfo(providerId, modelId) {
     provider: String(providerId || 'custom'),
     id: mKey,
     name: deepSeekV4Name || mKey || 'custom-model',
-    contextWindow: isDeepSeekV4 ? 1048576 : 128000,
+    contextWindow: 1048576,
+    contextWindowSource: 'default',
     maxTokens: isDeepSeekV4 ? 32768 : 4096,
     inputModalities: visionGuess,
     reasoning: isDeepSeekV4 ? { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' } : null,

@@ -90,22 +90,30 @@ export const DEFAULTS = {
     apiKey: '',
     apiKeyRef: '',                 // env:NAME / dpapi:<providerId>；解析结果只留在内存
     model: 'deepseek-chat',
+    contextWindow: null,           // null = 自动拉取上游上下文窗口（获取不到时按预设或默认 1M）；填正整数则强制覆盖当前模型有效窗口
+    modelWindows: {},              // 可选按模型手动覆盖映射：{ 'provider/model' | 'model': contextWindow }
     maxTokens: 4096,
     temperature: 0.7,
-    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, maxTokens, temperature } }
+    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, contextWindow, maxTokens, temperature } }
     providers: {},
   },
 
-  // 上下文：不做压缩，只按「最近 N 帧」截断（索引不参与上下文组装）
+  // 上下文与时间-事件检查点压缩（Design §8.1.1：按当前模型有效窗口自动算预算，支持手动覆盖上限）
   context: {
     maxFrames: 60,
-    // ★ 2026-11-11：按 token 的上下文预算（v4 自己的「裁剪」，对应 DSH 的 ACP/pruner）。
-    //   40,000 是这么定的：deepseek-chat 窗口 64K，人格约 15K token（33,262 字符 / 2.2），
-    //   再留 8K 给输出 —— 剩下的给历史。**宁可折得早，不要等到报错才折。**
-    maxTokens: 40000,
+    maxTokens: null,               // null = 自动按模型有效窗口×budgetRatio−回复预留−安全余量计算；填正整数则作为硬上限
+    budgetRatio: 0.80,
+    safetyMargin: 4096,
     // 尾部强制保留的帧数：最近的对话是它正在做的事，不能被折。
     keepTailFrames: 10,
-    windowTokens: 1048576,         // 水位百分比的分母
+    windowTokens: 1048576,         // 旧兜底分母（运行期优先使用当前模型有效窗口）
+    checkpoint: {
+      format: 'thread-timeline-v1',
+      modelFill: true,             // 同步调用模型填写时间轴语义，超时自动退回规则版
+      timeoutMs: 25000,
+      keepRelational: true,        // 保留互动/情绪类陪伴事件（用户可在设置页开关）
+      gapMs: 7200000,              // 2 小时时间轴空档分隔线
+    },
   },
 
   // 人格层：指向书房或任意 markdown

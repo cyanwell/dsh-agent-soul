@@ -19,19 +19,24 @@
 // ★ 不做的事：不调 LLM 生成摘要（那要多一次调用、还可能编），
 //   只用**原帧里的原话**拼 —— 少信息，但不失真。
 
-/** 粗略 token 估算。中文约 1 字 = 0.45 token，英文约 1 字 = 0.25；取 1/2.2 折中且偏保守。 */
-export function estimateTokens(text) {
-  return Math.ceil(String(text == null ? '' : text).length / 2.2);
+import { estimateSegmentedTokens } from '../llm/token-estimate.mjs';
+
+/** 按字符类别分段估算 token 数（中/英/代码/空白分段加权，替代粗略 /2.2）。 */
+export function estimateTokens(text, opts) {
+  return estimateSegmentedTokens(text, opts);
 }
 
 /** 一帧占多少 token —— 工具结果和参数都算进去。 */
-export function frameTokens(f) {
+export function frameTokens(f, opts) {
   if (!f) return 0;
-  let n = String(f.text || '').length;
-  if (f.args) { try { n += JSON.stringify(f.args).length; } catch { /* 循环引用之类，忽略 */ } }
-  if (f.content) n += String(f.content).length;
-  if (f.message) n += String(f.message).length;
-  return Math.ceil(n / 2.2);
+  let total = 0;
+  if (f.text) total += estimateSegmentedTokens(f.text, opts);
+  if (f.args) {
+    try { total += estimateSegmentedTokens(JSON.stringify(f.args), opts); } catch { /* 循环引用之类，忽略 */ }
+  }
+  if (f.content) total += estimateSegmentedTokens(f.content, opts);
+  if (f.message) total += estimateSegmentedTokens(f.message, opts);
+  return total;
 }
 
 /**

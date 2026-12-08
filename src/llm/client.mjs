@@ -17,6 +17,12 @@ import {
   resolveStaticModelInfo,
   normalizeReasoningEffort,
 } from './providers.mjs';
+import {
+  isContextLengthOverflowError,
+  extractUpstreamContextWindowFromModelPayload,
+  validPositiveWindow,
+  DEFAULT_FALLBACK_CONTEXT_WINDOW,
+} from './context-window.mjs';
 import { canonicalizeTools } from '../agent/context-manager.mjs';
 import {
   attachRuntimeTail,
@@ -633,6 +639,17 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
   const protocol = normalizeProtocol(r.protocol);
   const pid = String(id || r.provider || (protocol === 'anthropic' ? 'anthropic' : protocol === 'gemini' ? 'gemini' : 'deepseek-official')).trim();
   const preset = resolveProviderPreset(pid);
+  const modelContextWindows = {};
+  if (Array.isArray(r.models)) {
+    for (const m of r.models) {
+      if (m && typeof m === 'object' && m.id && Number.isFinite(Number(m.contextWindow)) && Number(m.contextWindow) >= 2048) {
+        modelContextWindows[String(m.id).trim()] = Math.floor(Number(m.contextWindow));
+      }
+    }
+  }
+  const providerContextWindow = Number.isFinite(Number(r.contextWindow)) && Number(r.contextWindow) >= 2048
+    ? Math.floor(Number(r.contextWindow))
+    : null;
   const models = Array.isArray(r.models) && r.models.length
     ? r.models.map((m) => (typeof m === 'string' ? m : m && m.id)).filter(Boolean)
     : (preset ? preset.models.map((m) => m.id) : (r.model ? [String(r.model)] : []));
@@ -649,6 +666,8 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
     apiKeyRef: typeof r.apiKeyRef === 'string' ? r.apiKeyRef : '',
     model: String(r.model || (models[0] || (protocol === 'gemini' ? 'gemini-2.5-flash' : protocol === 'anthropic' ? 'claude-sonnet-4-5' : 'deepseek-chat'))),
     models,
+    contextWindow: providerContextWindow,
+    modelContextWindows,
     maxTokens: r.maxTokens == null ? 4096 : Number(r.maxTokens),
     temperature: r.temperature == null ? 0.7 : Number(r.temperature),
     authStyle: explicitAuth || defaultAuthStyleFor(protocol),
@@ -695,6 +714,12 @@ export class LlmClient {
     const nextApiKey = o.apiKey || '';
     const nextModel = o.model || 'deepseek-chat';
     const nextMaxTokens = o.maxTokens == null ? 4096 : Number(o.maxTokens);
+    const nextContextWindow = Number.isFinite(Number(o.contextWindow)) && Number(o.contextWindow) >= 2048
+      ? Math.floor(Number(o.contextWindow))
+      : null;
+    const nextModelWindows = (o.modelWindows && typeof o.modelWindows === 'object' && !Array.isArray(o.modelWindows))
+      ? { ...o.modelWindows }
+      : {};
     const nextTemperature = o.temperature == null ? 0.7 : Number(o.temperature);
     const nextReasoningEffort = normalizeReasoningEffort(o.reasoningEffort);
     const nextPromptCache = o.promptCache !== undefined
@@ -723,6 +748,7 @@ export class LlmClient {
       apiKeyRef: o.apiKeyRef || '',
       model: nextModel,
       models: o.models,
+      contextWindow: nextContextWindow,
       maxTokens: nextMaxTokens,
       temperature: nextTemperature,
       authStyle: nextAuthStyle,
@@ -753,6 +779,8 @@ export class LlmClient {
     this.baseUrl = nextBaseUrl;
     this.apiKey = nextApiKey;
     this.model = nextModel;
+    this.contextWindow = nextContextWindow;
+    this.modelWindows = nextModelWindows;
     this.maxTokens = nextMaxTokens;
     this.temperature = nextTemperature;
     this.reasoningEffort = nextReasoningEffort;
@@ -772,10 +800,27 @@ export class LlmClient {
     };
   }
 
+  /** 按「地址 + 模型」缓存上游元数据接口拉取到的上下文窗口：{ contextWindow:number|null, fetchedAt:number }。 */
+  #upstreamContextWindows = new Map();
+  /** 上游上下文窗口并发探测去重表。 */
+  #upstreamWindowInflight = new Map();
   /** 拒收「工具结果 → user」的严格模板端点（地址 + 模型）；记住后包尾直接并进工具结果，不再先吃一次 400。 */
   #strictTailTemplates = new Set();
   /** 拒收输入消息里带 reasoning_content 的 OpenAI 兼容端点（地址 + 模型）；记住后直接剥离不再吃 400。 */
   #noInputReasoningContent = new Set();
+  /** 按「地址 + 模型」缓存 strictNoThinking(off) 实测有效的关闭思考方言：'reasoning_effort_none' | 'thinking_disabled' | 'omit'。 */
+  #offThinkingModes = new Map();
+  /** 拒收 Gemini thinkingConfig(thinkingBudget:0) 的端点（如 gemini-2.5-pro / 旧模型 / 兼容中转）；记住后直接省略不吃 400。 */
+  #noGeminiThinkingOff = new Set();
+
+  #rememberOffThinkingMode(prof, mode) {
+    const key = strictTemplateKey(prof);
+    if (!key || !mode) return;
+    if (this.#offThinkingModes.size >= 64 && !this.#offThinkingModes.has(key)) {
+      this.#offThinkingModes.clear();
+    }
+    this.#offThinkingModes.set(key, mode);
+  }
 
   /** 拒收 `reasoning_effort` 参数的端点（地址 + 模型）；记住后不再发送该字段，避免每轮先吃一次 400。 */
   #noReasoningEffortEndpoints = new Set();
@@ -850,6 +895,7 @@ export class LlmClient {
       maxTokens: c.maxTokens != null ? Number(c.maxTokens) : baseProf.maxTokens,
       temperature: c.temperature != null ? Number(c.temperature) : baseProf.temperature,
       reasoningEffort: resolvedEffort,
+      strictNoThinking: Boolean(c.strictNoThinking),
       promptCache: c.promptCache !== undefined ? Boolean(c.promptCache) : this.promptCache,
       promptCacheKey: resolvedCacheKey,
       authStyle: resolvedAuthStyle,
@@ -929,7 +975,7 @@ export class LlmClient {
       if (!p.enabled) continue;
       const list = p.models.length ? p.models : (p.model ? [p.model] : []);
       for (const m of list) {
-        const info = resolveStaticModelInfo(p.id, m);
+        const info = this.resolveModelInfo(p.id, m);
         out.push({
           id: m,
           provider: p.id,
@@ -943,15 +989,203 @@ export class LlmClient {
           supportsReasoning: Boolean(info.supportsReasoning || info.reasoning),
           supportsCache: Boolean(info.supportsCache),
           contextWindow: info.contextWindow,
+          contextWindowSource: info.contextWindowSource || 'guess',
         });
       }
     }
     return out;
   }
 
-  /** 解析单个模型的能力元数据（视觉模态 / 思考强度 / 上下文窗口）。 */
+  /** 同步读取已缓存的上游接口上下文窗口（零 I/O，命中返回正整数，否则返回 null）。 */
+  getCachedUpstreamContextWindow(providerId, modelId) {
+    const pid = String(providerId || this.provider || '').trim();
+    const mid = String(modelId || this.model || '').trim();
+    if (!mid) return null;
+    const prof = this.resolveProfile({ ...(pid ? { provider: pid } : {}), model: mid });
+    const key = strictTemplateKey(prof);
+    const hit = this.#upstreamContextWindows.get(key);
+    if (!hit) return null;
+    const ttl = hit.contextWindow ? (30 * 60 * 1000) : (10 * 60 * 1000);
+    if (Date.now() - hit.fetchedAt > ttl) return null;
+    return hit.contextWindow || null;
+  }
+
+  /** 将从上游 /models 等探针拿到的模型上下文窗口记入内存缓存（供 resolveEffectiveContextWindow 直接命中）。 */
+  recordUpstreamContextWindow(providerId, modelId, contextWindow, baseUrlOverride = '') {
+    const win = validPositiveWindow(contextWindow);
+    const pid = String(providerId || this.provider || '').trim();
+    const mid = String(modelId || this.model || '').trim();
+    if (!win || !mid) return false;
+    const prof = this.resolveProfile({
+      ...(pid ? { provider: pid } : {}),
+      model: mid,
+      ...(baseUrlOverride ? { baseUrl: baseUrlOverride } : {}),
+    });
+    const key = strictTemplateKey(prof);
+    if (this.#upstreamContextWindows.size >= 128 && !this.#upstreamContextWindows.has(key)) {
+      this.#upstreamContextWindows.clear();
+    }
+    this.#upstreamContextWindows.set(key, { contextWindow: win, fetchedAt: Date.now() });
+    return true;
+  }
+
+  /**
+   * 主动从当前上游只读元数据接口拉取模型上下文窗口并缓存：
+   *   - Ollama：POST <origin>/api/show
+   *   - Gemini：GET <baseUrl>/models/<model>
+   *   - Anthropic：GET <baseUrl>/v1/models/<model>（回退 /v1/models）
+   *   - OpenAI 兼容：GET <baseUrl>/models（回退 /models/<model>）
+   * 任何网络失败、不支持或超时均静默返回 null，绝不阻塞主流程。
+   */
+  async probeUpstreamContextWindow({ providerId = '', modelId = '', force = false, timeoutMs = 4000 } = {}) {
+    const pid = String(providerId || this.provider || '').trim();
+    const mid = String(modelId || this.model || '').trim();
+    if (!mid) return null;
+
+    let prof;
+    try {
+      prof = this.resolveProfile({ ...(pid ? { provider: pid } : {}), model: mid });
+    } catch {
+      return null;
+    }
+    if (!prof.baseUrl || (!prof.apiKey && !isKeylessProfile(prof))) return null;
+
+    const key = strictTemplateKey(prof);
+    if (!force) {
+      const cached = this.#upstreamContextWindows.get(key);
+      if (cached) {
+        const ttl = cached.contextWindow ? (30 * 60 * 1000) : (10 * 60 * 1000);
+        if (Date.now() - cached.fetchedAt <= ttl) {
+          return cached.contextWindow || null;
+        }
+      }
+      const inflight = this.#upstreamWindowInflight.get(key);
+      if (inflight) return inflight;
+    }
+
+    const run = (async () => {
+      const maxWait = Math.max(500, Math.min(12000, Number(timeoutMs) || 4000));
+      const fetchJsonSafe = async (targetUrl, fetchInit) => {
+        try {
+          const r = await fetch(targetUrl, {
+            ...fetchInit,
+            redirect: 'error',
+            signal: AbortSignal.timeout(maxWait),
+          });
+          if (!r.ok) return null;
+          const txt = await r.text();
+          if (!txt || Buffer.byteLength(txt, 'utf8') > 2 * 1024 * 1024) return null;
+          return JSON.parse(txt);
+        } catch {
+          return null;
+        }
+      };
+
+      const cleanBase = String(prof.baseUrl || '').replace(/\/+$/, '');
+      const hdrs = { ...this.headers(prof), Accept: 'application/json' };
+      let win = null;
+
+      if (prof.protocol === 'gemini') {
+        const detailUrl = `${cleanBase}/models/${encodeURIComponent(mid)}`;
+        const dPayload = await fetchJsonSafe(detailUrl, { method: 'GET', headers: hdrs });
+        win = extractUpstreamContextWindowFromModelPayload(dPayload, mid);
+        if (!win) {
+          const lPayload = await fetchJsonSafe(`${cleanBase}/models`, { method: 'GET', headers: hdrs });
+          win = extractUpstreamContextWindowFromModelPayload(lPayload, mid);
+        }
+      } else if (prof.protocol === 'anthropic') {
+        const modelsRoot = cleanBase.endsWith('/v1') ? `${cleanBase}/models` : `${cleanBase}/v1/models`;
+        const dPayload = await fetchJsonSafe(`${modelsRoot}/${encodeURIComponent(mid)}`, { method: 'GET', headers: hdrs });
+        win = extractUpstreamContextWindowFromModelPayload(dPayload, mid);
+        if (!win) {
+          const lPayload = await fetchJsonSafe(modelsRoot, { method: 'GET', headers: hdrs });
+          win = extractUpstreamContextWindowFromModelPayload(lPayload, mid);
+        }
+      } else {
+        // OpenAI 兼容协议：若是本机 Ollama 优先查 /api/show（直接带 model_info.context_length / num_ctx）
+        const looksOllama = prof.id === 'ollama' || /:11434(?:\/|$)/.test(cleanBase);
+        if (looksOllama) {
+          try {
+            const origin = new URL(cleanBase).origin;
+            const showPayload = await fetchJsonSafe(`${origin}/api/show`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ name: mid }),
+            });
+            win = extractUpstreamContextWindowFromModelPayload(showPayload, mid);
+          } catch { /* ignore */ }
+        }
+        if (!win) {
+          const lPayload = await fetchJsonSafe(`${cleanBase}/models`, { method: 'GET', headers: hdrs });
+          win = extractUpstreamContextWindowFromModelPayload(lPayload, mid);
+        }
+        if (!win) {
+          const dPayload = await fetchJsonSafe(`${cleanBase}/models/${encodeURIComponent(mid)}`, { method: 'GET', headers: hdrs });
+          win = extractUpstreamContextWindowFromModelPayload(dPayload, mid);
+        }
+      }
+
+      if (this.#upstreamContextWindows.size >= 128 && !this.#upstreamContextWindows.has(key)) {
+        this.#upstreamContextWindows.clear();
+      }
+      this.#upstreamContextWindows.set(key, { contextWindow: win || null, fetchedAt: Date.now() });
+      return win || null;
+    })();
+
+    this.#upstreamWindowInflight.set(key, run);
+    try {
+      return await run;
+    } finally {
+      this.#upstreamWindowInflight.delete(key);
+    }
+  }
+
+  /** 解析单个模型的能力元数据（视觉模态 / 思考强度 / 上下文窗口及来源：user > upstream > preset > default(1M)）。 */
   resolveModelInfo(providerId, modelId) {
-    return resolveStaticModelInfo(providerId || this.provider, modelId || this.model);
+    const pid = String(providerId || this.provider || '').trim();
+    const mid = String(modelId || this.model || '').trim();
+    const base = resolveStaticModelInfo(pid, mid);
+
+    const prof = pid && this.providers ? this.providers.get(pid) : null;
+    const validWin = (v) => validPositiveWindow(v);
+
+    let userWin = null;
+    if (prof && prof.modelContextWindows && mid) {
+      userWin = validWin(prof.modelContextWindows[mid]);
+    }
+    if (!userWin && this.modelWindows && mid) {
+      userWin = validWin(pid ? this.modelWindows[`${pid}/${mid}`] : null) || validWin(this.modelWindows[mid]);
+    }
+    if (!userWin && prof) {
+      userWin = validWin(prof.contextWindow);
+    }
+    if (!userWin && (!pid || pid === this.provider)) {
+      userWin = validWin(this.contextWindow);
+    }
+
+    if (userWin) {
+      return {
+        ...base,
+        contextWindow: userWin,
+        contextWindowSource: 'user',
+      };
+    }
+
+    const upstreamWin = this.getCachedUpstreamContextWindow(pid, mid);
+    if (upstreamWin) {
+      return {
+        ...base,
+        contextWindow: upstreamWin,
+        contextWindowSource: 'upstream',
+      };
+    }
+
+    const src = base.contextWindowSource === 'preset' ? 'preset' : 'default';
+    return {
+      ...base,
+      contextWindow: src === 'preset' ? (validWin(base.contextWindow) || DEFAULT_FALLBACK_CONTEXT_WINDOW) : DEFAULT_FALLBACK_CONTEXT_WINDOW,
+      contextWindowSource: src,
+    };
   }
 
   /** 只读运行统计（绝不含密钥）。 */
@@ -1195,9 +1429,24 @@ export class LlmClient {
         const isFixedReasoner = /reasoner|(?:^|[^a-z0-9])r1(?:$|[^a-z0-9])/i.test(String(prof.model || ''));
         if (eff === 'off') {
           if (!isFixedReasoner) {
-            body.thinking = { type: 'disabled' };
-            if (!this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
-              body.reasoning_effort = 'none';
+            if (prof.strictNoThinking) {
+              const cachedOff = this.#offThinkingModes.get(strictTemplateKey(prof));
+              if (cachedOff === 'omit') {
+                // 该端点明确拒收所有关闭思考扩展字段：保持标准 OpenAI 报文
+              } else if (cachedOff === 'thinking_disabled') {
+                body.thinking = { type: 'disabled' };
+              } else if (cachedOff === 'reasoning_effort_none') {
+                body.reasoning_effort = 'none';
+              } else if (isDeepSeekV4OrFlashModel(prof.model) && !isOfficialDeepSeekEndpoint(prof) && !this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+                body.reasoning_effort = 'none';
+              } else {
+                body.thinking = { type: 'disabled' };
+              }
+            } else {
+              body.thinking = { type: 'disabled' };
+              if (!this.#noReasoningEffortEndpoints.has(strictTemplateKey(prof))) {
+                body.reasoning_effort = 'none';
+              }
             }
           }
         } else if (isDeepSeekV4OrFlashModel(prof.model)) {
@@ -1270,17 +1519,29 @@ export class LlmClient {
       }
     }
 
-    // ★ 兼容中转站与严格官方端点优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key / 输入 reasoning_content 报 400，
-    //   精确剥离不支持的扩展字段（DeepSeek reasoning_effort 单独报 400 时先回退为 thinking:{type:'enabled'}，若仍 400 再彻底剥离）；
-    //   若剥离 reasoning_effort 或输入 reasoning_content 后成功，按「地址 + 模型」记住避免后续每轮先吃一次 400，绝不让用户对话直接报错失败。
+    // ★ 兼容中转站与严格官方端点优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key / 输入 reasoning_content 报 400/422，
+    //   精确剥离不支持的扩展字段（DeepSeek reasoning_effort 单独报 400/422 时先回退为 thinking，若仍拒再彻底剥离），
+    //   并按「地址 + 模型」记住实测兼容的关闭思考方言与剥离偏好，避免后续请求反复吃 400/422；上下文超长错绝不误吞重试。
     let fallbackToThinkingTried = false;
     let strippedReasoningEffort = false;
+    const sentOffThinking = Boolean(
+      prof.strictNoThinking
+      && normalizeReasoningEffort(prof.reasoningEffort) === 'off'
+      && (body.reasoning_effort === 'none' || (body.thinking && body.thinking.type === 'disabled'))
+    );
+    const initialOffMode = body.reasoning_effort === 'none'
+      ? 'reasoning_effort_none'
+      : ((body.thinking && body.thinking.type === 'disabled') ? 'thinking_disabled' : null);
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (resp.ok || resp.status !== 400) break;
+      if (resp.ok || (resp.status !== 400 && resp.status !== 422)) break;
       const hasInputReasoning = Array.isArray(body.messages)
         && body.messages.some((m) => m && typeof m.reasoning_content === 'string' && m.reasoning_content.length > 0);
       if (!(body.stream_options || body.thinking || body.prompt_cache_key || body.reasoning_effort || hasInputReasoning)) break;
       const errText = await resp.text().catch(() => '');
+      // 上下文超长 400/422 绝不瞎剥扩展字段重试，直接交给上层 AgentLoop 触发重压
+      if (isContextLengthOverflowError({ status: resp.status, message: errText }, 'openai')) {
+        throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(errText));
+      }
       const retryBody = { ...body };
       const hadThinking = Boolean(retryBody.thinking);
       let stripped = false;
@@ -1297,7 +1558,7 @@ export class LlmClient {
         || (hasInputReasoning && mentionsReasoningContent)
         || (retryBody.prompt_cache_key && mentionsPromptCacheKey)
       );
-      const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected/i.test(errText);
+      const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected|invalid\s+value|validation/i.test(errText);
       const wildcardStrip = !hasNamedExt && genericUnknown;
 
       const stripBodyInputReasoning = () => {
@@ -1325,7 +1586,7 @@ export class LlmClient {
         delete retryBody.reasoning_effort;
         stripped = true;
         strippedReasoningEffort = true;
-        // 仅当错误明确指向 reasoning_effort 且原本未传 thinking 且错误未拒绝 thinking 时，DeepSeek 尝试降级回 thinking:{type:'enabled'}
+        // 仅当错误明确指向 reasoning_effort 且原本未传 thinking 且错误未拒绝 thinking 时，DeepSeek 尝试降级回 thinking
         const wantEff = normalizeReasoningEffort(prof.reasoningEffort);
         if (
           isDeepSeekProfile(prof)
@@ -1335,9 +1596,8 @@ export class LlmClient {
           && mentionsReasoningEffort
           && !fallbackToThinkingTried
           && wantEff
-          && wantEff !== 'off'
         ) {
-          retryBody.thinking = { type: 'enabled' };
+          retryBody.thinking = { type: wantEff === 'off' ? 'disabled' : 'enabled' };
           fallbackToThinkingTried = true;
         }
       }
@@ -1358,12 +1618,20 @@ export class LlmClient {
       if (stripped) {
         body = retryBody;
         resp = await fetch(url, fetchOpts(body));
-        if (resp.ok && strippedInputReasoning) {
-          if (this.#noInputReasoningContent.size >= 64) this.#noInputReasoningContent.clear();
-          this.#noInputReasoningContent.add(strictTemplateKey(prof));
+        if (resp.ok) {
+          if (strippedInputReasoning) {
+            if (this.#noInputReasoningContent.size >= 64) this.#noInputReasoningContent.clear();
+            this.#noInputReasoningContent.add(strictTemplateKey(prof));
+          }
+          if (sentOffThinking) {
+            const effectiveMode = body.reasoning_effort === 'none'
+              ? 'reasoning_effort_none'
+              : ((body.thinking && body.thinking.type === 'disabled') ? 'thinking_disabled' : 'omit');
+            this.#rememberOffThinkingMode(prof, effectiveMode);
+          }
         }
       } else {
-        throw new Error('LLM HTTP 400: ' + providerErrorExcerpt(errText));
+        throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(errText));
       }
     }
     if (resp.ok && strippedReasoningEffort) {
@@ -1376,12 +1644,28 @@ export class LlmClient {
       throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(t));
     }
 
+    const observeOffThinkingEffect = (reasoningText) => {
+      if (!sentOffThinking || !initialOffMode || !isDeepSeekProfile(prof)) return;
+      if (this.#offThinkingModes.has(strictTemplateKey(prof))) return;
+      if (reasoningText && reasoningText.length > 0) {
+        // 上游 200 接受但静默忽略了当前关闭参数（仍吐出 reasoning_content）：下次自动切另一方言探测
+        if (initialOffMode === 'reasoning_effort_none') {
+          this.#rememberOffThinkingMode(prof, 'thinking_disabled');
+        } else if (initialOffMode === 'thinking_disabled' && isDeepSeekV4OrFlashModel(prof.model) && !isOfficialDeepSeekEndpoint(prof)) {
+          this.#rememberOffThinkingMode(prof, 'reasoning_effort_none');
+        }
+      } else {
+        this.#rememberOffThinkingMode(prof, initialOffMode);
+      }
+    };
+
     if (!this.stream) {
       const j = await resp.json();
       if (j && j.usage) this.#recordUsage('openai', j.usage, usageAcc);
       const msg = j && j.choices && j.choices[0] && j.choices[0].message ? j.choices[0].message : {};
       const text = typeof msg.content === 'string' ? msg.content : '';
       const reasoning = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '';
+      observeOffThinkingEffect(reasoning);
       if (reasoning && onDelta) onDelta({ type: 'reasoning', delta: reasoning });
       if (text && onDelta) onDelta({ type: 'text', delta: text });
       const toolCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : []).map((tc) => {
@@ -1452,12 +1736,14 @@ export class LlmClient {
       return { id: c.id || ('call_' + Math.random().toString(36).slice(2, 10)), name: c.name, args };
     });
 
-    return {
+    const streamRes = {
       text,
       reasoning,
       toolCalls,
       ...(reasoning ? { thinkingPayload: { protocol: 'openai', reasoningContent: reasoning } } : {}),
     };
+    observeOffThinkingEffect(reasoning);
+    return streamRes;
   }
 
   /**
@@ -1697,18 +1983,44 @@ export class LlmClient {
   }
 
   async #chatGemini(messages, tools, onDelta, prof, usageAcc = null) {
+    const geminiKey = strictTemplateKey(prof);
+    const eff = normalizeReasoningEffort(prof.reasoningEffort);
+    const effectiveEffort = (eff === 'off' && this.#noGeminiThinkingOff.has(geminiKey)) ? '' : prof.reasoningEffort;
     const body = toGeminiRequest(messages, tools, {
       maxTokens: prof.maxTokens,
       temperature: prof.temperature,
-      reasoningEffort: prof.reasoningEffort,
+      reasoningEffort: effectiveEffort,
       runtimeTail: prof.runtimeTail,
     });
-    const resp = await fetch(this.endpoint(prof), {
+    const sendGemini = (b) => fetch(this.endpoint(prof), {
       method: 'POST',
       headers: this.headers(prof),
-      body: JSON.stringify(body),
+      body: JSON.stringify(b),
       ...(prof.signal ? { signal: prof.signal } : {}),
     });
+    let resp = await sendGemini(body);
+
+    // 兼容强制思考或不支持 thinkingConfig 的 Gemini 端点（如 gemini-2.5-pro 拒收 thinkingBudget:0、旧模型/中转不认 thinkingConfig）：
+    // 非超长上下文错时剥离 thinkingConfig 重试一次，并按端点记住避免后续再撞 400。
+    if (!resp.ok && (resp.status === 400 || resp.status === 422) && body.generationConfig && body.generationConfig.thinkingConfig) {
+      const errText = await resp.text().catch(() => '');
+      const isOverflow = isContextLengthOverflowError({ status: resp.status, message: errText }, 'gemini');
+      const mentionsThinking = /thinking|budget|unknown|unrecognized|unsupported|invalid/i.test(errText);
+      if (!isOverflow && mentionsThinking) {
+        const retryBody = {
+          ...body,
+          generationConfig: { ...body.generationConfig },
+        };
+        delete retryBody.generationConfig.thinkingConfig;
+        resp = await sendGemini(retryBody);
+        if (resp.ok && eff === 'off') {
+          if (this.#noGeminiThinkingOff.size >= 64) this.#noGeminiThinkingOff.clear();
+          this.#noGeminiThinkingOff.add(geminiKey);
+        }
+      } else {
+        throw new Error('LLM HTTP ' + resp.status + ': ' + providerErrorExcerpt(errText));
+      }
+    }
 
     if (!resp.ok) {
       const t = await resp.text().catch(() => '');
