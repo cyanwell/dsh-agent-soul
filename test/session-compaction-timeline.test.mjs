@@ -273,6 +273,7 @@ test('2. 有效上下文窗口四级解析（user > upstream > preset > default 
     config.host = '127.0.0.1';
     config.port = 0;
     config.quiet = true;
+    config.__managedTemp = true;
     config.llm.provider = 'local-custom';
     config.llm.model = 'custom-local-model';
     config.llm.baseUrl = `http://127.0.0.1:${mockLiveUpstream.port}/v1`;

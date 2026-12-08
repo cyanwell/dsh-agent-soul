@@ -112,10 +112,10 @@ test('companion v41f/DeepSeek parameter adaptation prevents empty reply on fixed
 
 test('companion tool policy isolates dangerous tools and only permits readonly memory tools when enabled', async () => {
   const reg = new ToolRegistry();
-  reg.register({ name: 'run_shell', description: 'shell', parameters: {}, handler: async () => 'boom' });
-  reg.register({ name: 'write_file', description: 'write', parameters: {}, handler: async () => 'boom' });
-  reg.register({ name: 'soul_echo_search', description: 'search', parameters: {}, handler: async () => 'ok-search' });
-  reg.register({ name: 'soul_ledger', description: 'ledger', parameters: {}, handler: async () => 'ok-ledger' });
+  reg.register({ name: 'run_shell', description: 'shell', parameters: {}, digest: { kind: 'command', targetArgs: ['command'], foldPolicy: 'turn-end' }, handler: async () => 'boom' });
+  reg.register({ name: 'write_file', description: 'write', parameters: {}, digest: { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end' }, handler: async () => 'boom' });
+  reg.register({ name: 'soul_echo_search', description: 'search', parameters: {}, digest: { kind: 'search', targetArgs: ['query'], foldPolicy: 'turn-end' }, handler: async () => 'ok-search' });
+  reg.register({ name: 'soul_ledger', description: 'ledger', parameters: {}, digest: { kind: 'json', targetArgs: [], foldPolicy: 'turn-end' }, handler: async () => 'ok-ledger' });
 
   const noneView = buildCompanionToolView(reg, 'none');
   assert.equal(noneView.specs().length, 0);
@@ -140,7 +140,7 @@ test('AgentLoop companion turn isolates main persona by default, preserves prefi
     const store = new SessionStore(path.join(dir, 'sessions'));
     const sess = store.create(dir, 'companion-pet', { id: 'pet-test-1' });
     const reg = new ToolRegistry();
-    reg.register({ name: 'run_shell', description: 'shell', parameters: {}, handler: async () => 'nope' });
+    reg.register({ name: 'run_shell', description: 'shell', parameters: {}, digest: { kind: 'command', targetArgs: ['command'], foldPolicy: 'turn-end' }, handler: async () => 'nope' });
 
     writeCompanionPersona({ dataDir: dir }, '你是小蓝鲸桌宠，说话软萌简短。', { personaMode: 'custom' });
 

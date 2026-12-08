@@ -139,9 +139,9 @@ test('1a. profile.mjs: delegate-only tool schema (no task_description, 10 emotio
 
   // 工具视图隔离全部工程工具，只暴露唯一 delegate_to_backend
   const reg = new ToolRegistry();
-  reg.register({ name: 'run_shell', description: 'shell', parameters: {}, handler: async () => 'nope' });
-  reg.register({ name: 'write_file', description: 'write', parameters: {}, handler: async () => 'nope' });
-  reg.register({ name: 'soul_echo_search', description: 'echo', parameters: {}, handler: async () => 'nope' });
+  reg.register({ name: 'run_shell', description: 'shell', parameters: {}, digest: { kind: 'command', targetArgs: ['command'], foldPolicy: 'turn-end' }, handler: async () => 'nope' });
+  reg.register({ name: 'write_file', description: 'write', parameters: {}, digest: { kind: 'file-edit', targetArgs: ['path'], foldPolicy: 'turn-end' }, handler: async () => 'nope' });
+  reg.register({ name: 'soul_echo_search', description: 'echo', parameters: {}, digest: { kind: 'search', targetArgs: ['query'], foldPolicy: 'turn-end' }, handler: async () => 'nope' });
 
   const view = buildCompanionToolView(reg, 'delegate-only');
   const specs = view.specs();
@@ -240,7 +240,7 @@ test('2a. loop.mjs: delegate_to_backend suppresses duplicate result.text, writes
     const store = new SessionStore(dir);
     const fgSid = store.create(dir, 'companion-pet', { id: 's_fg_route_a' }).id;
     const reg = new ToolRegistry();
-    reg.register({ name: 'run_shell', description: 'shell', parameters: {}, handler: async () => 'boom' });
+    reg.register({ name: 'run_shell', description: 'shell', parameters: {}, digest: { kind: 'command', targetArgs: ['command'], foldPolicy: 'turn-end' }, handler: async () => 'boom' });
 
     // 先写 2 轮前台闲聊历史
     store.append(fgSid, FRAME.USER, { text: '晚上好呀' });
@@ -529,6 +529,7 @@ test('2c. loop.mjs: non-delegate-only companion mode (memory-readonly) preserves
       name: 'soul_echo_search',
       description: 'search echo',
       parameters: { type: 'object', properties: { query: { type: 'string' } } },
+      digest: { kind: 'search', targetArgs: ['query'], foldPolicy: 'turn-end' },
       handler: async () => '找到暗号：星枢一号',
     });
 
@@ -1321,6 +1322,7 @@ test('4. E2E: Route A AgentLoop -> DelegationWorker -> real HarnessRuntime -> 0-
       name: 'read_file',
       description: 'read local file',
       parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      digest: { kind: 'file-read', targetArgs: ['path'], foldPolicy: 'turn-end' },
       handler: async () => 'server_port=7310',
     });
 
