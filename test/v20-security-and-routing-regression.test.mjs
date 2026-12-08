@@ -44,6 +44,7 @@ test('1. P0-1 防回归：Native 模式 QQ 群聊/社交 preset 零本机执行�
         name,
         description: '本机危险工具 ' + name,
         parameters: { type: 'object', properties: {} },
+        digest: { kind: 'text', targetArgs: [], foldPolicy: 'turn-end' },
         handler: async () => 'EXECUTED:' + name,
       });
     }

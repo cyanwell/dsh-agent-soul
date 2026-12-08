@@ -109,12 +109,14 @@ test('1. DSH 级 95-99% Prompt Prefix Cache：连续 10 步多工具调用前后
       name: 'z_read_chunk',
       description: '读取较大模块日志',
       parameters: { type: 'object', properties: { step: { type: 'integer' }, tag: { type: 'string' } } },
+      digest: { kind: 'text', targetArgs: ['step', 'tag'], foldPolicy: 'turn-end' },
       handler: ({ step }) => `CHUNK_${step}_BEGIN_` + 'X'.repeat(4200) + `_CHUNK_${step}_END`,
     });
     tools.register({
       name: 'a_meta_check',
       description: '只读检查元数据',
       parameters: { type: 'object', properties: { idx: { type: 'integer' } } },
+      digest: { kind: 'text', targetArgs: ['idx'], foldPolicy: 'turn-end' },
       handler: ({ idx }) => `META_OK_${idx}`,
     });
 

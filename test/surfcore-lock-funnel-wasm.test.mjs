@@ -1133,6 +1133,7 @@ test('Upgrade #6.3: PluginHost enforces strict .wasm-only sandbox="wasm" (blocks
             name: 'isolated_wasm_sum',
             description: 'Run WASM add via ctx.runWasmPureCompute',
             parameters: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } } },
+            digest: { kind: 'json', targetArgs: ['a', 'b'], foldPolicy: 'turn-end' },
             handler: async ({ a = 0, b = 0 }) => {
               const r = await ctx.runWasmPureCompute({ wasmBytes: WASM_ADD_I32, exportName: 'add', args: [a, b] });
               return { sum: r.value };

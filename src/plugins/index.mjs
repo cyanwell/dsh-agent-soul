@@ -131,6 +131,11 @@ export function createSoulEchoTelemetryPlugin() {
             tag: { type: 'string', description: '可选诊断标记（仅内存回显）' },
           },
         },
+        digest: {
+          kind: 'json',
+          targetArgs: ['tag'],
+          foldPolicy: 'turn-end',
+        },
         handler: async (args = {}) => ({
           ...snapshot(),
           ...(args && args.tag ? { tag: String(args.tag).slice(0, 64) } : {}),

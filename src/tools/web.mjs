@@ -69,6 +69,11 @@ export function registerWebTools(registry, { log = () => {} } = {}) {
       },
       required: ['url'],
     },
+    digest: {
+      kind: 'web',
+      targetArgs: ['url'],
+      foldPolicy: 'turn-end',
+    },
     handler: async ({ url, maxChars }) => {
       let u;
       try { u = new URL(String(url || '')); } catch { throw new Error('不是合法网址：' + url); }

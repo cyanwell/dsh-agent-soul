@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { isBlockedExternalPath } from '../security/granted-read-paths.mjs';
+import { summarizeEditDeltaArg } from '../tools/digest-protocol.mjs';
 
 const SKIP_DIRS = new Set([
   '.git',
@@ -504,6 +505,12 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       },
       required: ['path', 'target', 'replacement'],
     },
+    digest: {
+      kind: 'file-edit',
+      targetArgs: ['path'],
+      foldPolicy: 'turn-end',
+      summarizeArg: summarizeEditDeltaArg('target', 'replacement'),
+    },
     handler: ({ path: filePath, target, replacement, replaceAll = false }) => {
       const abs = safePath(filePath);
       let st;
@@ -563,6 +570,11 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         maxMatches: { type: 'integer', description: '最大命中数，默认 50，上限 300' },
       },
       required: ['pattern'],
+    },
+    digest: {
+      kind: 'search',
+      targetArgs: ['pattern', 'dir'],
+      foldPolicy: 'turn-end',
     },
     handler: ({ pattern, dir = '.', include, ignoreCase = false, literal = false, maxMatches = 50 }, ctx) => {
       const pat = String(pattern ?? '');
@@ -668,6 +680,11 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
       },
       required: ['pattern'],
     },
+    digest: {
+      kind: 'search',
+      targetArgs: ['pattern', 'dir'],
+      foldPolicy: 'turn-end',
+    },
     handler: ({ pattern, dir = '.', maxResults = 200 }, ctx) => {
       const pat = String(pattern || '').trim();
       if (!pat) throw new Error('pattern 不能为空');
@@ -735,6 +752,11 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         maxBytes: { type: 'integer', description: '输出字节上限（默认 32768，最大 131072）' },
       },
       required: ['path'],
+    },
+    digest: {
+      kind: 'file-read',
+      targetArgs: ['path', 'startLine', 'endLine'],
+      foldPolicy: 'turn-end',
     },
     handler: ({ path: filePath, startLine = 1, endLine, maxBytes = MAX_READ_BYTES_DEFAULT }, ctx) => {
       const { abs, external } = safeReadPath(filePath, ctx);
@@ -824,6 +846,12 @@ export function registerCoderTools(toolRegistry, { workspace, log = () => {}, ex
         maxDepth: { type: 'integer', description: '目录摘要最大深度，默认 2（上限 4）' },
         maxEntries: { type: 'integer', description: '目录摘要最多列多少项，默认 80（上限 300）' },
       },
+    },
+    digest: {
+      kind: 'json',
+      targetArgs: ['dir'],
+      foldPolicy: 'turn-end',
+      supersedeKey: (args) => `workspace_status:${(args && args.dir) || '.'}`,
     },
     handler: ({ dir = '.', maxDepth = 2, maxEntries = 80 } = {}) => {
       const rootAbs = safePath(dir || '.');

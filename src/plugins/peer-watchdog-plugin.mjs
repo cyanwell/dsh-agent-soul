@@ -883,6 +883,12 @@ export function createPeerWatchdogPlugin({
           peerId: { type: 'string', description: '可选：只看指定对端 ID（如 dsh）' },
         },
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['peerId'],
+        foldPolicy: 'turn-end',
+        supersedeKey: (args) => `dualcore_status:${(args && args.peerId) || '*'}`,
+      },
       handler: async (args = {}) => {
         const s = status();
         if (args && args.peerId) {
@@ -907,6 +913,11 @@ export function createPeerWatchdogPlugin({
           force: { type: 'boolean', description: '可选：true 时绕过退避与熔断冷却强制尝试一次受控拉回（白名单仍强制）' },
         },
       },
+      digest: {
+        kind: 'json',
+        targetArgs: ['peerId', 'force'],
+        foldPolicy: 'turn-end',
+      },
       handler: async (args = {}) => healNow(args && args.peerId, { force: Boolean(args && args.force) }),
     });
 
@@ -920,6 +931,11 @@ export function createPeerWatchdogPlugin({
           targetVersion: { type: 'string', description: '可选：指定回滚目标版本号（留空自动选上一健康版本）' },
           reason: { type: 'string', description: '可选：回滚说明' },
         },
+      },
+      digest: {
+        kind: 'json',
+        targetArgs: ['peerId', 'targetVersion'],
+        foldPolicy: 'turn-end',
       },
       handler: async (args = {}) => rollback(args && args.peerId, {
         targetVersion: args && args.targetVersion,
