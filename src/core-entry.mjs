@@ -1266,6 +1266,37 @@ if (!(config.plugins && config.plugins.enabled === false)) {
     console.log('  [插件] 启动异常（不影响核心服务）：' + String((e && e.message) || e).slice(0, 160));
   });
 }
+
+// ── HPA 新宿主：接管 /api/p/* 的插件路由 ──
+// ★ 通用接线：只依赖 builtinPlugins，不引用任何版本特有变量
+//   （v4main 有 firstClassRepoPlugins、dev 没有，所以这里不能碰它）。
+// ★ 回退开关：AGENTSOUL_HPA=off 即完全走旧路径。
+// ★ 任何异常都只降级、不影响核心服务。
+let hpaRuntime = null;
+if (String(process.env.AGENTSOUL_HPA || '').toLowerCase() !== 'off') {
+  try {
+    const { createHpaRuntime, loadBuiltins } = await import('./kernel/hpa-bootstrap.mjs');
+    hpaRuntime = createHpaRuntime({
+      logger: (pid, msg) => {
+        if (!config.quiet) console.log('  [插件/hpa] ' + (pid || 'host') + ': ' + String(msg).slice(0, 200));
+      },
+    });
+    const hpaLoad = await loadBuiltins(hpaRuntime, builtinPlugins);
+    globalThis.__hpaRuntime = hpaRuntime;
+    if (!config.quiet) {
+      console.log('  [插件/hpa] 已接管 /api/p 插件路由：'
+        + hpaLoad.loaded.map((p) => p.id + '(' + p.state + ')').join(', ')
+        + (hpaLoad.failed.length ? ' | 装载失败 ' + hpaLoad.failed.length : ''));
+      // ★ 失败详情必须打出来，否则「装载失败 N」等于没说
+      for (const f of hpaLoad.failed) {
+        console.log('  [插件/hpa] ✗ ' + (f.id || '?') + '  ' + (f.code || '') + '  ' + String(f.message || '').slice(0, 200));
+      }
+    }
+  } catch (e) {
+    hpaRuntime = null;
+    console.log('  [插件/hpa] 启动失败，/api/p 继续走旧路径：' + String((e && e.message) || e).slice(0, 160));
+  }
+}
 if (!isSafeReadonlyOrManaged && config.mcp && Array.isArray(config.mcp.servers) && config.mcp.servers.length) {
   mcpClientHub.connectAll().catch(() => {});
 }
