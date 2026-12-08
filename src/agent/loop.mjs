@@ -26,6 +26,15 @@ import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
 import { DeclWindow } from './decl-window.mjs';
+import {
+  extractToolDigest,
+  renderToolPointer,
+  shouldFoldToolOutput,
+  foldToolCallArgs,
+  getActiveToolLogClient,
+  countLines,
+} from '../tools/digest-protocol.mjs';
+import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
 
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
@@ -44,7 +53,7 @@ const READING_FOCUS_TOOLS = new Set([
   'workspace_status', 'soul_echo_search', 'soul_echo_graph', 'soul_echo_open', 'soul_echo_stats',
   'soul_echo_semantic_search', 'soul_echo_window_search', 'soul_recall', 'soul_query',
   'soul_grep', 'soul_file', 'soul_frame', 'soul_sessions', 'soul_ledger', 'soul_ledger_trace',
-  'soul_context', 'soul_skill', 'soul_persona', 'soul_self',
+  'soul_context', 'soul_skill', 'soul_persona', 'soul_self', 'tool_log_read',
 ]);
 const EDITING_FOCUS_TOOLS = new Set([
   'write_file', 'edit_file', 'patch_file', 'delete_file', 'apply_patch', 'create_file',
@@ -165,8 +174,9 @@ export const READ_ONLY_PARALLEL_TOOLS = new Set([
   'soul_federation_peers',
   'soul_federation_inbox',
   'soul_echo_pulse',
-  // 原生编排只读观测
+  // 原生编排与工具日志只读回查
   'harness_list_subtasks',
+  'tool_log_read',
 ]);
 
 function isParallelReadOnlyCall(call) {
@@ -347,6 +357,7 @@ export class AgentLoop {
         fullLength,
         durationMs: Math.max(0, Math.round(Number(record.durationMs) || 0)),
         outputRef: String(record.outputRef || buildToolOutputRef(sid, cid)),
+        ...(record.toolPtr ? { toolPtr: String(record.toolPtr) } : {}),
         parallel: Boolean(record.parallel),
         step: Number.isFinite(Number(record.step)) ? Number(record.step) : null,
         createdAt: record.createdAt || new Date().toISOString(),
@@ -592,7 +603,10 @@ export class AgentLoop {
     const toolLine = reg && reg.tools && reg.tools.size
       ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
       : '\n\n当前没有注册任何工具。';
-    const slotManual = base + toolLine;
+    const toolLogNote = reg && reg.tools && reg.tools.has('tool_log_read')
+      ? '\n\n' + TOOL_LOG_READ_MANUAL_NOTE
+      : '';
+    const slotManual = base + toolLine + toolLogNote;
 
     // Slot ③ index：慢变会话索引 / 调用方给的规则上下文（严禁实时时钟/水位/记忆召回）
     const indexParts = [];
@@ -685,6 +699,67 @@ export class AgentLoop {
   }
 
   /**
+   * 生命周期锁探针（Design §6.1）：判断 swarm:<id> / committee:<id> / job:<id> 是否仍处于活跃态。
+   * 活跃态返回 true（契约字段原样保留不折）；终态或不存在返回 false（自动一次性解锁折叠）。
+   */
+  isLifecycleActive(lifecycleKey) {
+    const key = String(lifecycleKey || '').trim();
+    if (!key) return false;
+    if (typeof this.lifecycleResolver === 'function') {
+      try {
+        const custom = this.lifecycleResolver(key);
+        if (typeof custom === 'boolean') return custom;
+      } catch { /* fall through */ }
+    }
+    const pluginHost = this.__pluginHost || globalThis.__pluginHost || null;
+
+    if (key.startsWith('swarm:')) {
+      const swarmId = key.slice(6).trim();
+      if (!swarmId) return false;
+      const mgr = this.__swarmManager
+        || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('swarm') : null)
+        || null;
+      if (!mgr || typeof mgr.getSwarm !== 'function') return false;
+      const sw = mgr.getSwarm(swarmId);
+      if (!sw || !sw.meta || sw.meta.status !== 'active') return false;
+      if (Array.isArray(sw.spawnQueue) && sw.spawnQueue.length > 0) return true;
+      const allMembers = sw.roster && typeof sw.roster.list === 'function'
+        ? sw.roster.list({ includeKilled: true })
+        : [];
+      if (allMembers.length === 0) return true;
+      const nonCoord = allMembers.filter((m) => m && m.role !== 'coordinator' && m.name !== 'coordinator');
+      if (nonCoord.length === 0) return true;
+      return nonCoord.some((m) => !m.killed);
+    }
+
+    if (key.startsWith('committee:')) {
+      const cid = key.slice(10).trim();
+      if (!cid) return false;
+      const orch = this.__committeeOrchestrator
+        || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('committee') : null)
+        || null;
+      if (!orch) return false;
+      const cm = (orch.state && orch.state.committees && orch.state.committees[cid])
+        || (typeof orch.getCommitteeSnapshotRaw === 'function' ? orch.getCommitteeSnapshotRaw(cid)?.committee : null)
+        || null;
+      if (!cm) return false;
+      const phase = String(cm.phase || '').toUpperCase();
+      return phase !== 'DONE' && phase !== 'CLOSED';
+    }
+
+    if (key.startsWith('job:')) {
+      const jid = key.slice(4).trim();
+      if (!jid) return false;
+      const jm = this.__jobManager || globalThis.__jobManager || null;
+      if (!jm || typeof jm.list !== 'function') return false;
+      const hit = jm.list().find((j) => j && j.jobId === jid);
+      return Boolean(hit && hit.status === 'running');
+    }
+
+    return false;
+  }
+
+  /**
    * 跑一个回合。用户消息已经写进会话（调用方负责）。
    * @returns { text, steps, maxSteps?, maxStepsReached?, canContinue?, aborted?, loopGuardTriggered?, error? }
    */
@@ -692,35 +767,48 @@ export class AgentLoop {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
     const activeTools = (turnOpts && turnOpts.tools) || this.tools;
     const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
-    const savedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
+    const currentTurnId = 'turn_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
+    // ★ 同轮思考临时透传缓存（Design §6.4）：严格仅存于本次 turn() 局部内存栈帧，
+    //   绝不写进 frames.jsonl / Domain 5 / 任何记忆索引；回合结束无论何种路径一律清空！
+    const turnThinkingMap = new Map();
+    let thinkingProfileKey = '';
+    const toolLogClient = (turnOpts && turnOpts.toolLogClient) || this.__toolLogClient || getActiveToolLogClient();
+    const resolveLifecycleActive = typeof (turnOpts && turnOpts.isLifecycleActive) === 'function'
+      ? (k) => Boolean(turnOpts.isLifecycleActive(k))
+      : (k) => this.isLifecycleActive(k);
+    const initSignal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
 
-    const resolvedProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined;
-    const resolvedModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined;
-    const rawEffort = (turnOpts && turnOpts.reasoningEffort !== undefined)
-      ? turnOpts.reasoningEffort
-      : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : savedModelCfg.reasoningEffort);
-    const resolvedEffort = rawEffort !== undefined && rawEffort !== '' ? normalizeReasoningEffort(rawEffort) : undefined;
-    const signal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
-
-    const mergedLlmCall = {
-      ...baseLlmCallOpts,
-      ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-      ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
-      promptCacheKey: (turnOpts && turnOpts.promptCacheKey) || baseLlmCallOpts.promptCacheKey || ('soul:' + sessionId),
-      ...(signal ? { signal } : {}),
+    const resolveEffectiveStepCall = () => {
+      const savedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
+      const stepProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined;
+      const stepModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined;
+      const stepRawEffort = (turnOpts && turnOpts.reasoningEffort !== undefined)
+        ? turnOpts.reasoningEffort
+        : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : savedModelCfg.reasoningEffort);
+      const stepEffort = stepRawEffort !== undefined && stepRawEffort !== '' ? normalizeReasoningEffort(stepRawEffort) : undefined;
+      const sig = initSignal;
+      const merged = {
+        ...baseLlmCallOpts,
+        ...(stepProvider ? { provider: stepProvider } : {}),
+        ...(stepModel ? { model: stepModel } : {}),
+        ...(stepEffort ? { reasoningEffort: stepEffort } : {}),
+        promptCacheKey: (turnOpts && turnOpts.promptCacheKey) || baseLlmCallOpts.promptCacheKey || ('soul:' + sessionId),
+        ...(sig ? { signal: sig } : {}),
+      };
+      const opts = Object.keys(merged).length > 0 ? merged : undefined;
+      const prof = this.llm && typeof this.llm.resolveProfile === 'function'
+        ? this.llm.resolveProfile(opts)
+        : {
+            id: stepProvider || (this.llm && this.llm.provider) || '',
+            protocol: (this.llm && this.llm.protocol) || 'openai',
+            model: stepModel || (this.llm && this.llm.model) || '',
+            reasoningEffort: stepEffort || 'off',
+          };
+      const profileKey = [prof.id || '', prof.protocol || '', prof.model || '', prof.reasoningEffort || ''].join('\0');
+      return { llmCallOpts: opts, effectiveProfile: prof, profileKey, signal: sig };
     };
-    const hasCustomLlmOpts = Object.keys(mergedLlmCall).length > 0;
-    const llmCallOpts = hasCustomLlmOpts ? mergedLlmCall : undefined;
 
-    const effectiveProfile = this.llm && typeof this.llm.resolveProfile === 'function'
-      ? this.llm.resolveProfile(llmCallOpts)
-      : {
-          id: resolvedProvider || (this.llm && this.llm.provider) || '',
-          protocol: (this.llm && this.llm.protocol) || 'openai',
-          model: resolvedModel || (this.llm && this.llm.model) || '',
-          reasoningEffort: resolvedEffort || 'off',
-        };
+    let { llmCallOpts, effectiveProfile, profileKey: currentProfileKey, signal } = resolveEffectiveStepCall();
 
     const budget = resolveStepBudget(turnOpts, this.config);
     const { unlimited, maxSteps, stepCap } = budget;
@@ -810,7 +898,7 @@ export class AgentLoop {
       if (touched) emitSteps();
     };
 
-    const finalizeToolResult = (call, r, { durationMs, parallel = false }) => {
+    const prepareToolArtifact = async (call, r, { durationMs, parallel = false, batchSize = 1 }) => {
       const ok = Boolean(r && r.ok);
       const content = ok ? String(r.content ?? '') : ('[失败] ' + ((r && (r.reason || r.error)) || '未知'));
       const fullLength = content.length;
@@ -818,6 +906,119 @@ export class AgentLoop {
       const preview = truncated ? content.slice(0, TOOL_RESULT_PREVIEW_CHARS) : content;
       const outputRef = buildToolOutputRef(sessionId, call.id);
       const safeDurationMs = Math.max(0, Math.round(Number(durationMs) || 0));
+
+      const toolDef = activeTools && activeTools.tools && typeof activeTools.tools.get === 'function'
+        ? activeTools.tools.get(call.name)
+        : null;
+      const digestSpec = (r && r.digestSpec) || (toolDef && toolDef.digest) || { kind: 'auto', targetArgs: [], foldPolicy: 'turn-end' };
+      const digestInfo = (r && r.digestInfo) || extractToolDigest(
+        { name: call.name, digest: digestSpec },
+        call.args || {},
+        r && r.rawResult !== undefined ? r.rawResult : null,
+        content,
+        { ok, error: ok ? '' : ((r && (r.reason || r.error)) || ''), durationMs: safeDurationMs }
+      );
+      const origBytes = Number.isFinite(Number(r && r.origBytes)) ? Number(r.origBytes) : Buffer.byteLength(content, 'utf8');
+      const origLines = Number.isFinite(Number(r && r.origLines)) ? Number(r.origLines) : countLines(content);
+      const rawArgsJson = (() => {
+        try { return JSON.stringify(call.args ?? {}); } catch { return '{}'; }
+      })();
+
+      // 1. 写入 Domain 5 滚动分卷库（Rust Kernel / 纯 Node 单测极简内存桩）
+      let toolPtr = null;
+      let shardId = null;
+      let rolledNewShard = false;
+      try {
+        const putReceipt = await toolLogClient.put({
+          sessionId,
+          turnId: currentTurnId,
+          callId: call.id,
+          ...(call.parentCallId ? { parentCallId: String(call.parentCallId) } : {}),
+          ...(call.childSeq != null ? { childSeq: Number(call.childSeq) } : {}),
+          ...(call.pinShardId ? { pinShardId: String(call.pinShardId) } : {}),
+          toolName: call.name,
+          ok,
+          status: ok ? 'ok' : (r && r.timeout ? 'timeout' : (r && r.denied ? 'denied' : 'error')),
+          durationMs: safeDurationMs,
+          targetArgs: digestInfo.targetLine || '',
+          digestText: digestInfo.summary || '',
+          errorHead: digestInfo.errorHead || '',
+          rawArgsJson,
+          rawOutput: content,
+        });
+        if (putReceipt && putReceipt.ok && putReceipt.ptr) {
+          toolPtr = putReceipt.ptr;
+          shardId = putReceipt.shardId || null;
+          rolledNewShard = Boolean(putReceipt.rolledNewShard);
+        }
+      } catch { /* Domain 5 写失败时降级内联，绝不中断主对话 */ }
+
+      // 切卷时触发异步磁盘配额治理（Design §7.4）
+      if (rolledNewShard && typeof toolLogClient.quota === 'function') {
+        const qCfg = (this.config && this.config.toolLogs) || {};
+        Promise.resolve(toolLogClient.quota({
+          ...(qCfg.maxTotalBytes ? { maxTotalBytes: Number(qCfg.maxTotalBytes) } : {}),
+          ...(qCfg.maxRetentionDays ? { maxRetentionDays: Number(qCfg.maxRetentionDays) } : {}),
+          ...(qCfg.evictMode ? { evictMode: String(qCfg.evictMode) } : {}),
+          ...(qCfg.archiveDir ? { archiveDir: String(qCfg.archiveDir) } : {}),
+        })).catch(() => {});
+      }
+
+      // 若调用产出了 PTC 子调用列表（rawResult._ptcChildren），同卷落库（Design §6.2）
+      const ptcChildren = r && r.rawResult && typeof r.rawResult === 'object' && Array.isArray(r.rawResult._ptcChildren)
+        ? r.rawResult._ptcChildren
+        : null;
+      if (ptcChildren && ptcChildren.length && shardId) {
+        for (let ci = 0; ci < ptcChildren.length; ci++) {
+          const ch = ptcChildren[ci];
+          if (!ch || typeof ch !== 'object') continue;
+          try {
+            await toolLogClient.put({
+              sessionId,
+              turnId: currentTurnId,
+              callId: String(ch.callId || `${call.id}_child_${ci + 1}`),
+              parentCallId: call.id,
+              childSeq: ci + 1,
+              pinShardId: shardId,
+              toolName: String(ch.toolName || ch.name || 'ptc_child'),
+              ok: ch.ok !== false,
+              durationMs: Number(ch.durationMs) || 0,
+              targetArgs: String(ch.targetArgs || ''),
+              digestText: String(ch.digestText || ch.summary || ''),
+              errorHead: String(ch.errorHead || ch.error || ''),
+              rawArgsJson: typeof ch.rawArgsJson === 'string' ? ch.rawArgsJson : JSON.stringify(ch.args ?? {}),
+              rawOutput: typeof ch.rawOutput === 'string' ? ch.rawOutput : String(ch.output ?? ch.content ?? ''),
+            });
+          } catch { /* ignore child log write error */ }
+        }
+      }
+
+      const foldPolicy = digestSpec.foldPolicy || 'turn-end';
+      const pointerText = toolPtr
+        ? renderToolPointer({
+            ptr: toolPtr,
+            toolName: call.name,
+            ok,
+            origBytes,
+            origLines,
+            durationMs: safeDurationMs,
+            targetLine: digestInfo.targetLine,
+            summary: digestInfo.summary,
+            highlights: digestInfo.highlights,
+            compact: batchSize >= 3,
+          })
+        : '';
+
+      const folded = Boolean(toolPtr) && shouldFoldToolOutput(content, pointerText, { foldPolicy, batchSize });
+      const argFold = toolPtr
+        ? foldToolCallArgs(call.args, { digest: digestSpec }, toolPtr)
+        : { foldedArgs: call.args, didFold: false, foldedKeys: [], savedChars: 0 };
+
+      const lcMeta = (r && r.lifecycle) || null;
+      const lockedArgs = (lcMeta && toolPtr && Array.isArray(lcMeta.lockedArgKeys) && lcMeta.lockedArgKeys.length)
+        ? foldToolCallArgs(call.args, { digest: digestSpec }, toolPtr, { lockedArgKeys: lcMeta.lockedArgKeys }).foldedArgs
+        : (lcMeta ? call.args : null);
+      const supersedeKey = (r && r.supersedeKey) || null;
 
       this.recordToolOutput({
         sessionId,
@@ -831,22 +1032,52 @@ export class AgentLoop {
         fullLength,
         durationMs: safeDurationMs,
         outputRef,
+        toolPtr,
         parallel,
         step: steps,
       });
 
-      this.store.append(sessionId, FRAME.TOOL_RESULT, {
+      const callFramePayload = {
         callId: call.id,
         name: call.name,
+        turnId: currentTurnId,
+        ...(toolPtr ? { toolPtr } : {}),
+        args: argFold.didFold ? argFold.foldedArgs : call.args,
+        ...(argFold.didFold ? { foldedArgs: argFold.foldedArgs, argsFolded: true, argSavedChars: argFold.savedChars } : {}),
+        ...(lcMeta ? {
+          lifecycleKey: lcMeta.key,
+          lifecycleScope: lcMeta.scope,
+          ...(lockedArgs ? { lockedArgs } : {}),
+        } : {}),
+      };
+
+      const keepInlineForLifecycle = Boolean(lcMeta && (lcMeta.scope === 'result' || lcMeta.scope === 'both'));
+      const resultFramePayload = {
+        callId: call.id,
+        name: call.name,
+        turnId: currentTurnId,
         ok,
-        content,
+        ...(toolPtr ? { toolPtr } : {}),
+        folded,
+        foldPolicy,
+        ...(pointerText ? { pointerText } : {}),
+        ...(digestInfo.summary ? { digestSummary: digestInfo.summary } : {}),
+        // 动态长度判定：原文短于指针时直接内联（零多余间接寻址）；长于指针时主帧仅存轻量指针，原文在 Domain 5
+        content: (folded && !keepInlineForLifecycle) ? pointerText : content,
+        ...(folded && !keepInlineForLifecycle ? {} : { inlineContent: content }),
+        ...(lcMeta ? { lifecycleKey: lcMeta.key, lifecycleScope: lcMeta.scope } : {}),
+        ...(supersedeKey ? { supersedeKey } : {}),
+        batchSize,
+        origChars: fullLength,
+        origBytes,
+        origLines,
         durationMs: safeDurationMs,
         truncated,
         fullLength,
         outputRef,
-      });
+      };
 
-      emit({
+      const sseEvent = {
         kind: 'tool_result',
         type: 'tool_result',
         sessionId,
@@ -860,9 +1091,23 @@ export class AgentLoop {
         truncated,
         fullLength,
         outputRef,
+        ...(toolPtr ? { toolPtr, folded } : {}),
         ...(parallel ? { parallel: true } : {}),
-      });
+      };
 
+      return {
+        call,
+        r,
+        ok,
+        content,
+        durationMs: safeDurationMs,
+        callFramePayload,
+        resultFramePayload,
+        sseEvent,
+      };
+    };
+
+    const emitStructuredToolSideEffects = (r, ok, content) => {
       // 支持规划类工具透传任务步进清单，或产物类工具实时推送 artifact_event
       // 兼容直接返回对象（mock tools）与 ToolRegistry JSON 序列化至 content 的两种形态
       let structuredPayload = null;
@@ -900,8 +1145,6 @@ export class AgentLoop {
           }
         }
       }
-
-      return { ok, content, durationMs: safeDurationMs };
     };
 
     if (turnSteps.length > 0) emitSteps();
@@ -1016,7 +1259,7 @@ export class AgentLoop {
       : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50);
     const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
       || ctxCfg.prefixCacheMode
-      || 'sticky-epoch';
+      || 'turn-fold';
 
     // ★ v2.0.0 Prompt Prefix Cache 冻结锚点：
     //   1. 单轮起始时定位当前轮最新一条 FRAME.USER 的 seq 作为锚点，多步工具循环内绝不移动、绝不篡改历史帧；
@@ -1089,9 +1332,21 @@ export class AgentLoop {
     let cachedToolsKey = '';
     let cachedCanonicalSpecs = [];
 
+    try {
     while (steps < stepCap) {
       if (signal && signal.aborted) {
         return finishAborted('before-step');
+      }
+
+      // ★ 兜底红线 1（Design §6.4）：每步重算生效模型档案；若中途切模型/供应商/协议/思考档位，立刻清空旧档案的临时思考缓存
+      const stepResolved = resolveEffectiveStepCall();
+      llmCallOpts = stepResolved.llmCallOpts;
+      effectiveProfile = stepResolved.effectiveProfile;
+      currentProfileKey = stepResolved.profileKey;
+      signal = stepResolved.signal;
+      if (thinkingProfileKey && currentProfileKey !== thinkingProfileKey) {
+        turnThinkingMap.clear();
+        thinkingProfileKey = '';
       }
 
       steps++;
@@ -1270,6 +1525,17 @@ export class AgentLoop {
         tailSections: stepTailSections,
         runtimeTail: true,
         prefixCacheMode: prefixCacheModeCfg,
+        currentTurnId,
+        isLifecycleActive: resolveLifecycleActive,
+        getActiveRawOutput: (callId) => {
+          const rec = this.getToolOutput(sessionId, callId);
+          return rec ? rec.content : null;
+        },
+        getActiveRawArgs: (callId) => {
+          const rec = this.getToolOutput(sessionId, callId);
+          return rec ? rec.args : null;
+        },
+        turnThinkingMap,
         maxFrames: Math.max(maxFramesCfg, 160),
         maxTokens: maxTokensCfg,
         keepTailFrames: keepTailCfg,
@@ -1503,6 +1769,7 @@ export class AgentLoop {
         cacheMissTokens: usageTelemetry ? usageTelemetry.cacheMissTokens : null,
         cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
         runtimeTail: tailTelemetry,
+        foldedTools: prepared.foldedTools,
         at: new Date().toISOString(),
       };
       this.__sessionEngineSnapshots.set(sessionId, {
@@ -1523,6 +1790,7 @@ export class AgentLoop {
         toolsHash: currFp.toolsHash.slice(0, 16),
         usage: usageTelemetry,
         runtimeTail: tailTelemetry,
+        foldedTools: prepared.foldedTools,
         updatedAt: telemetryEvent.at,
       });
       emit(telemetryEvent);
@@ -1545,6 +1813,7 @@ export class AgentLoop {
       if (result.text || result.reasoning) {
         this.store.append(sessionId, FRAME.ASSISTANT, {
           text: result.text,
+          turnId: currentTurnId,
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
         });
         if (result.text) { lastText = result.text; emit({ kind: 'text', text: result.text }); }
@@ -1650,6 +1919,8 @@ export class AgentLoop {
                 trigger: why,
               });
               if (cRes && cRes.compacted) {
+                turnThinkingMap.clear();
+                thinkingProfileKey = '';
                 emit({
                   kind: 'context_compacted',
                   type: 'context_compacted',
@@ -1699,14 +1970,28 @@ export class AgentLoop {
         } catch {}
       }
 
-      // 有工具调用 → 执行（只读全批支持并发，含写工具严格串行） → 死循环守卫 → 继续循环
+      // 有工具调用 → 暂存本步内存态思考块 → 执行（只读全批支持并发，含写工具严格串行） → 落盘轻量帧 + Domain 5 → 死循环守卫 → 继续循环
       if (toolCalls.length) {
         if (signal && signal.aborted) {
           return finishAborted('before-tools');
         }
 
+        // ★ 轮内内存态思考透传登记（Design §6.4）：按 callId 绑定本步思考载荷，仅存于本 turn() 内存
+        const stepThinking = (result && result.thinkingPayload)
+          ? result.thinkingPayload
+          : (result && result.reasoning && (effectiveProfile.protocol === 'openai' || !effectiveProfile.protocol)
+              ? { protocol: 'openai', reasoningContent: String(result.reasoning) }
+              : null);
+        if (stepThinking) {
+          thinkingProfileKey = currentProfileKey;
+          for (const tc of toolCalls) {
+            if (tc && tc.id) turnThinkingMap.set(tc.id, stepThinking);
+          }
+        }
+
         const canParallel = allowParallel && toolCalls.length > 1 && toolCalls.every(isParallelReadOnlyCall);
         const batchOutcomes = [];
+        const batchSize = toolCalls.length;
         const waveStartedAt = Date.now();
         const waveStep = {
           title: summarizeWaveTitle(toolCalls),
@@ -1724,9 +2009,8 @@ export class AgentLoop {
             tool: toolCalls[0].name,
             label: `正在并行执行 ${toolCalls.length} 项只读工具…`,
           });
-          // 1. 按原调用顺序全部落 TOOL_CALL 帧并推 UI 事件
+          // 1. 先向 UI 推送实时执行状态
           for (const call of toolCalls) {
-            this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args, parallel: true });
           }
           // 2. Promise.all 并发执行，每个调用独立精确计时
@@ -1734,7 +2018,7 @@ export class AgentLoop {
             toolCalls.map((call) => {
               const callStartedAt = Date.now();
               return Promise.resolve()
-                .then(() => activeTools.execute(call.name, call.args, { sessionId, signal, runtimeTailSink }))
+                .then(() => activeTools.execute(call.name, call.args, { sessionId, turnId: currentTurnId, signal, runtimeTailSink }))
                 .then((res) => ({ res: res || { ok: false, error: '未知工具返回' }, durationMs: Math.max(0, Date.now() - callStartedAt) }))
                 .catch((err) => ({
                   res: { ok: false, error: String((err && err.message) || err) },
@@ -1742,12 +2026,22 @@ export class AgentLoop {
                 }));
             })
           );
-          // 3. 严格按原调用顺序落 TOOL_RESULT 帧 + LRU 缓存 + SSE
+          // 3. 落 Domain 5 并准备轻量帧（保持严格原始调用顺序）
+          const artifacts = [];
           for (let i = 0; i < toolCalls.length; i++) {
             const call = toolCalls[i];
             const item = rawResults[i] || { res: { ok: false, error: '未知工具返回' }, durationMs: 0 };
-            const outcome = finalizeToolResult(call, item.res, { durationMs: item.durationMs, parallel: true });
-            batchOutcomes.push(outcome);
+            artifacts.push(await prepareToolArtifact(call, item.res, { durationMs: item.durationMs, parallel: true, batchSize }));
+          }
+          // 4. 先按原序连续落 TOOL_CALL 帧（保证合并进单条 assistant.tool_calls），再按原序落 TOOL_RESULT 帧
+          for (const a of artifacts) {
+            this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
+          }
+          for (const a of artifacts) {
+            this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
+            emit(a.sseEvent);
+            emitStructuredToolSideEffects(a.r, a.ok, a.content);
+            batchOutcomes.push({ ok: a.ok, content: a.content, durationMs: a.durationMs });
           }
           waveStep.durationMs = Math.max(0, Date.now() - waveStartedAt);
           waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
@@ -1756,31 +2050,41 @@ export class AgentLoop {
             return finishAborted('after-tools');
           }
         } else {
+          const serialArtifacts = [];
           for (const call of toolCalls) {
             if (signal && signal.aborted) {
+              for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
+              for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
               return finishAborted('during-tools');
             }
             const fc = classifyToolFocus(call);
             emitFocus({ phase: fc.phase, tool: fc.tool, label: fc.label });
-            this.store.append(sessionId, FRAME.TOOL_CALL, { callId: call.id, name: call.name, args: call.args });
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args });
 
             const callStartedAt = Date.now();
             let r;
             try {
               // runtimeTailSink：工具的一次性回执（如 _hmmChain）交给包尾，不写进会落盘的工具结果
-              r = await activeTools.execute(call.name, call.args, { sessionId, signal, runtimeTailSink });
+              r = await activeTools.execute(call.name, call.args, { sessionId, turnId: currentTurnId, signal, runtimeTailSink });
             } catch (err) {
               r = { ok: false, error: String((err && err.message) || err) };
             }
             const callDurationMs = Math.max(0, Date.now() - callStartedAt);
-            const outcome = finalizeToolResult(call, r, { durationMs: callDurationMs, parallel: false });
-            batchOutcomes.push(outcome);
+            const art = await prepareToolArtifact(call, r, { durationMs: callDurationMs, parallel: false, batchSize });
+            serialArtifacts.push(art);
+            emit(art.sseEvent);
+            emitStructuredToolSideEffects(art.r, art.ok, art.content);
+            batchOutcomes.push({ ok: art.ok, content: art.content, durationMs: art.durationMs });
 
             if (signal && signal.aborted) {
+              for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
+              for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
               return finishAborted('during-tools');
             }
           }
+          // 严格按原序先落 TOOL_CALL 再落 TOOL_RESULT（兼容同一步多串行工具合并为单条 assistant.tool_calls）
+          for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
+          for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
           waveStep.durationMs = Math.max(0, Date.now() - waveStartedAt);
           waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
           emitSteps();
@@ -1932,5 +2236,9 @@ export class AgentLoop {
       maxStepsReached: true,
       canContinue: true,
     };
+    } finally {
+      // ★ 轮末彻底清零：任何出口路径均立即销毁本轮临时思考缓存与签名（Design §6.4）
+      turnThinkingMap.clear();
+    }
   }
 }

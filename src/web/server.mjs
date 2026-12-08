@@ -44,6 +44,7 @@ import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-gu
 import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
 import { isThemesPath, handleThemesApi } from './themes.mjs';
+import { handleToolOutputsHttp, normalizeFramesForUi } from './tool-outputs-http.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
 //   判据和显示分家，就会各漂各的（「两把尺子」这个坑本项目付过一次代价）。
@@ -3885,120 +3886,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return;
       }
 
-      // —— v2.2：按需拉取完整原始工具输入与输出（GET /api/sessions/:id/tool-outputs/:callId） ——
+      // —— v2.4：按需拉取完整原始工具输入与输出（LRU → Domain 5 分卷库 → 老帧兜底，委托绿区模块） ——
       {
         const mToolOut = p.match(/^\/api\/sessions\/([^/]+)\/tool-outputs\/([^/]+)$/);
         if (mToolOut && isGetOrHead) {
-          if (!isLoopbackReq(req)) {
-            return json(res, 403, { ok: false, error: '只接受本机回环读取工具输出' });
-          }
-          let sid = '';
-          let callId = '';
-          try {
-            sid = decodeURIComponent(mToolOut[1]).trim();
-            callId = decodeURIComponent(mToolOut[2]).trim();
-          } catch {
-            return json(res, 400, { ok: false, error: '非法 sessionId 或 callId 编码' });
-          }
-          if (!/^[\w-]+$/.test(sid)) {
-            return json(res, 400, { ok: false, error: '非法 sessionId' });
-          }
-          if (!callId || callId.length > 160 || /[\\/\0\r\n]/.test(callId) || callId.includes('..')) {
-            return json(res, 400, { ok: false, error: '非法 callId' });
-          }
-
-          // 严格 session 校验：会话必须在 store 中真实存在，防止越权探测
-          const sessExists = (() => {
-            try {
-              if (typeof store.tailFrames === 'function') return Boolean(store.tailFrames(sid, 1));
-              return Boolean(store.load(sid));
-            } catch {
-              return false;
-            }
-          })();
-          if (!sessExists) {
-            return json(res, 404, { ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' });
-          }
-
-          const rawMaxBytes = Number(url.searchParams.get('maxBytes'));
-          const maxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
-            ? Math.max(1024, Math.min(TOOL_OUTPUT_HTTP_MAX_BYTES, Math.floor(rawMaxBytes)))
-            : TOOL_OUTPUT_HTTP_MAX_BYTES;
-
-          let record = (loop && typeof loop.getToolOutput === 'function')
-            ? loop.getToolOutput(sid, callId)
-            : null;
-          let source = 'lru';
-
-          // 若进程重启或超 200 条淘汰出 LRU，安全回退从该 sessionId 自身帧日志查找
-          if (!record) {
-            source = 'frames';
-            let frames = [];
-            try {
-              const tf = typeof store.tailFrames === 'function' ? store.tailFrames(sid, 2000) : null;
-              if (tf && Array.isArray(tf.frames)) frames = tf.frames;
-              else {
-                const loaded = store.load(sid);
-                if (loaded && Array.isArray(loaded.frames)) frames = loaded.frames;
-              }
-            } catch { frames = []; }
-
-            let callFrame = null;
-            let resultFrame = null;
-            for (let i = frames.length - 1; i >= 0; i--) {
-              const f = frames[i];
-              if (!f || f.callId !== callId) continue;
-              if (!resultFrame && f.type === FRAME.TOOL_RESULT) resultFrame = f;
-              if (!callFrame && f.type === FRAME.TOOL_CALL) callFrame = f;
-              if (resultFrame && callFrame) break;
-            }
-            if (resultFrame) {
-              const rawContent = String(resultFrame.content ?? '');
-              record = {
-                sessionId: sid,
-                callId,
-                name: String(resultFrame.name || (callFrame && callFrame.name) || 'tool'),
-                tool: String(resultFrame.name || (callFrame && callFrame.name) || 'tool'),
-                args: (callFrame && callFrame.args) || {},
-                ok: resultFrame.ok !== undefined ? Boolean(resultFrame.ok) : !rawContent.startsWith('[失败] '),
-                content: rawContent,
-                fullLength: Number.isFinite(Number(resultFrame.fullLength)) ? Number(resultFrame.fullLength) : rawContent.length,
-                durationMs: Number.isFinite(Number(resultFrame.durationMs)) ? Number(resultFrame.durationMs) : null,
-                createdAt: resultFrame.t ? new Date(resultFrame.t).toISOString() : null,
-              };
-            }
-          }
-
-          if (!record || record.sessionId !== sid) {
-            return json(res, 404, { ok: false, code: 'TOOL_OUTPUT_NOT_FOUND', error: '找不到该会话的工具调用输出' });
-          }
-
-          const sanitizedOutput = redactArtifactText(record.content ?? record.output ?? '');
-          const sliced = sliceUtf8ByMaxBytes(sanitizedOutput, maxBytes);
-          const sanitizedArgs = sanitizeToolArgsForHttp(record.args);
-
-          return json(res, 200, {
-            ok: true,
-            sessionId: sid,
-            callId,
-            tool: record.name || record.tool || 'tool',
-            name: record.name || record.tool || 'tool',
-            args: sanitizedArgs,
-            okResult: Boolean(record.ok),
-            durationMs: record.durationMs ?? null,
-            output: sliced.text,
-            content: sliced.text,
-            fullLength: Number.isFinite(Number(record.fullLength)) ? Number(record.fullLength) : sanitizedOutput.length,
-            totalBytes: sliced.totalBytes,
-            returnedBytes: sliced.returnedBytes,
-            maxBytes,
-            truncated: Boolean(sliced.truncated || record.storageTruncated),
-            source,
-            createdAt: record.createdAt || null,
-          }, { 'Cache-Control': 'no-store' });
+          return await handleToolOutputsHttp(req, res, {
+            sidRaw: mToolOut[1], callIdRaw: mToolOut[2], url, store, loop,
+            isLoopbackReq, json,
+          });
         }
       }
-
       // —— 会话归档 / 恢复 / 彻底删除（仅本机 + 鉴权 + 活跃回合 409 防护 + 缓存失效）——
       {
         const mArchive = p.match(/^\/api\/sessions\/([^/]+)\/archive$/);
@@ -4081,16 +3978,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (kernel && kernel.isReady && kernel.isReady() && typeof kernel.readRecentFrames === 'function') {
             const kr = await kernel.readRecentFrames(mFrames[1], { limit: wantTail, tail: true, timeoutMs: 2500 }).catch(() => null);
             if (kr && kr.ok && Array.isArray(kr.frames)) {
-              return json(res, 200, { header: kr.header || null, frames: kr.frames, tail: wantTail, engine: 'rust' });
+              return json(res, 200, { header: kr.header || null, frames: normalizeFramesForUi(kr.frames), tail: wantTail, engine: 'rust' });
             }
           }
           const tf = typeof store.tailFrames === 'function' ? store.tailFrames(mFrames[1], wantTail) : null;
           if (!tf) return json(res, 404, { error: '会话不存在' });
-          return json(res, 200, { header: tf.header, frames: tf.frames, tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
+          return json(res, 200, { header: tf.header, frames: normalizeFramesForUi(tf.frames), tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
         }
         const s = store.load(mFrames[1]);
         if (!s) return json(res, 404, { error: '会话不存在' });
-        return json(res, 200, { header: s.header, frames: s.frames });
+        return json(res, 200, { header: s.header, frames: normalizeFramesForUi(s.frames) });
       }
 
       // —— 会话全文检索（独立路径 /api/sessions/search 及 /api/search?scope=sessions，直通 Rust 2-gram 引擎） ——

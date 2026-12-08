@@ -49,8 +49,13 @@ export function extractText(frame) {
     case FRAME.USER: return frame.text || '';
     case FRAME.ASSISTANT: return frame.text || (frame.reasoning ? '' : '');
     case FRAME.SYSTEM: return frame.text || '';
-    case FRAME.TOOL_CALL: return '[工具] ' + (frame.name || '') + ' ' + safeJson(frame.args);
-    case FRAME.TOOL_RESULT: return '[结果] ' + truncate(String(frame.content ?? ''), 2000);
+    case FRAME.TOOL_CALL: return '[工具] ' + (frame.name || '') + ' ' + safeJson(frame.foldedArgs ?? frame.args);
+    case FRAME.TOOL_RESULT: {
+      const body = (typeof frame.inlineContent === 'string' && frame.inlineContent)
+        ? frame.inlineContent
+        : (typeof frame.pointerText === 'string' && frame.pointerText ? frame.pointerText : String(frame.content ?? ''));
+      return '[结果] ' + truncate(body, 2000);
+    }
     case FRAME.ERROR: return '[错误] ' + (frame.message || '');
     case FRAME.EVENT: return frame.text || ('[事件] ' + (frame.eventType || ''));
     default: return '';

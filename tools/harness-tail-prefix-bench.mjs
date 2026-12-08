@@ -73,6 +73,7 @@ function extraToolSpec(name, idx) {
         scope: { type: 'string', enum: ['session', 'echo', 'workspace'], description: '检索范围' },
       },
     },
+    digest: { kind: 'json', targetArgs: ['query', 'scope'], foldPolicy: 'turn-end' },
     handler: () => '{"ok":true}',
   };
 }
@@ -186,12 +187,14 @@ export async function runPrefixBench({ srcDir = DEFAULT_SRC, protocol = 'openai'
       name: 'read_chunk',
       description: '读一段模块日志',
       parameters: { type: 'object', properties: { i: { type: 'integer' } } },
+      digest: { kind: 'text', targetArgs: ['i'], foldPolicy: 'turn-end' },
       handler: ({ i }) => chunkText(i),
     });
     tools.register({
       name: 'poll_job',
       description: '查看后台任务进度',
       parameters: { type: 'object', properties: { job: { type: 'string' } } },
+      digest: { kind: 'text', targetArgs: ['job'], foldPolicy: 'turn-end' },
       handler: () => {
         if (!steerSent) { steerSent = true; steerQueue.push('改为只看接口层，别再读实现细节。'); }
         return 'job b: running（进度不变）';
@@ -206,7 +209,7 @@ export async function runPrefixBench({ srcDir = DEFAULT_SRC, protocol = 'openai'
     const config = {
       huanqi: { processGuard: false },
       persona: { files: [] },
-      context: { maxTokens: 120000, compactWatermarkRatio: 0.95, windowTokens: 128000 },
+      context: { maxTokens: 120000, compactWatermarkRatio: 0.95, windowTokens: 128000, prefixCacheMode: 'sticky-epoch' },
     };
     const loop = new AgentLoop({ store, llm, tools, config });
 

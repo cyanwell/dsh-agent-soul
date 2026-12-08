@@ -48,6 +48,7 @@ import { registerJobTools } from './tools/jobs.mjs';
 import { registerTodoTools } from './tools/todo.mjs';
 import { registerAskTools } from './tools/ask.mjs';
 import { registerDelegateTools } from './tools/delegate.mjs';
+import { registerToolLogReadTool } from './tools/tool-log-read.mjs';
 import { check, checkPanel, redactBody, deliverPanelNotice } from './organs/guard.mjs';
 import { EventBus } from './events/bus.mjs';
 import { Scheduler } from './events/scheduler.mjs';
@@ -259,6 +260,9 @@ const notifyLead = async ({ title, facts }) => deliverPanelNotice({
 //   真实活里有大量「跑起来就不管、过一会来看」的，没这层 v4 一件长活就把自己堵死。
 //   manager 要留住引用：v4 退出时用它把活着的子进程一起收掉（见 shutdown()）。
 const jobManager = registerJobTools(tools, { workspace, log: (m) => { if (!config.quiet) console.log('  [任务] ' + m); } });
+globalThis.__jobManager = jobManager;
+loop.__jobManager = jobManager;
+registerToolLogReadTool(tools, { store });
 // ★ 2026-11-11（P1）：待办。没有「列步骤」，做完一步就不知道下一步该干什么 ——
 //   实测那次 glob 失败连换三次路子，就是现场试错而不是照步骤走。
 //   按会话隔离、落 <dataDir>/todos.json（重启后「刚才列到第几步」本身是有用的记忆）。
@@ -1278,6 +1282,7 @@ const pluginHost = createPluginHost({
 });
 bindPluginHost(pluginHost);
 globalThis.__pluginHost = pluginHost;
+loop.__pluginHost = pluginHost;
 if (!(config.plugins && config.plugins.enabled === false)) {
   await pluginHost.startAll().catch((e) => {
     console.log('  [插件] 启动异常（不影响核心服务）：' + String((e && e.message) || e).slice(0, 160));
