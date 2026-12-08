@@ -3396,7 +3396,7 @@ mod events_p0_tests {
 
         // 在 1024px 窄窗下四主题渲染 5 大子页（含内置 Aurabot 完整控制面板，均应非空无 panic）
         let panel_sample: AurabotPanelStateResponse = serde_json::from_str(
-            r#"{"ok":true,"version":"1.2.0","config":{"enabled":true,"dryRun":false,"gateway":"snowluma","safeMode":false,"persona":{"current":"whale"},"allow":{"groups":["10001"]}},"onebot":{"owner":"core-events-ingress","state":"stopped"},"snowluma":{"installed":true,"running":true},"mood":{"value":86,"label":"元气满满"},"stickers":{"count":42},"voice":{"edgeInstalled":true},"sessions":[{"chatId":"group:10001","name":"测试群","turns":3,"busy":false}],"personas":[{"id":"whale","name":"大肥鱼"},{"id":"scholar","name":"书房助手"}],"modules":[{"id":"stickers","name":"表情包库","enabled":true,"builtin":true,"description":"自动收发表情"}]}"#,
+            r#"{"ok":true,"version":"1.2.0","config":{"enabled":true,"dryRun":false,"gateway":"snowluma","safeMode":false,"persona":{"current":"whale"},"allow":{"groups":["10001"]}},"onebot":{"owner":"core-events-ingress","state":"stopped"},"snowluma":{"installed":true,"running":true},"mood":{"value":86,"label":"元气满满"},"stickers":{"count":42},"voice":{"edgeInstalled":true},"sessions":{"group:10001":{"sessionId":"s_group_10001","preset":"aurabot-social","level":"social","createdAt":1733600000000,"title":"测试群"}},"personas":[{"id":"whale","name":"大肥鱼"},{"id":"scholar","name":"书房助手"}],"modules":[{"id":"stickers","name":"表情包库","enabled":true,"builtin":true,"description":"自动收发表情"}]}"#,
         )
         .unwrap();
         st.apply_ext_event(&ApiExtEvent::AurabotPanelState(Ok(panel_sample)));
