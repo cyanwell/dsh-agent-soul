@@ -2,6 +2,7 @@ mod diagnose;
 mod fs_sweep;
 mod peer_probe;
 mod store;
+mod tool_store;
 mod turbo_proxy;
 
 use axum::{
@@ -1267,6 +1268,15 @@ async fn main() {
 
     let turbo_proxy_shutdown = state.turbo_proxy.clone();
 
+    let tool_logs_dir = state.data_dir.join("tool-logs");
+    let tool_logs_store = match tool_store::rolling::RollingPackToolStore::open(tool_logs_dir) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("tool-logs store init failed: {}", e);
+            std::process::exit(1);
+        }
+    };
+
     let app = Router::new()
         .route("/kernel/health", get(health))
         .route("/kernel/overview", get(overview))
@@ -1287,7 +1297,8 @@ async fn main() {
         .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
         .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
         .route("/kernel/shutdown", post(shutdown_handler))
-        .with_state(state);
+        .with_state(state)
+        .merge(tool_store::http::router(tool_logs_store));
 
     let listener = match TcpListener::bind(("127.0.0.1", cli.port)).await {
         Ok(l) => l,
