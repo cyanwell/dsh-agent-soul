@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod api_contract_gate;
 mod api;
 mod chat_panel;
 mod config;
@@ -26,6 +28,7 @@ mod soulrig_stage;
 mod stage_director;
 mod theme;
 mod ui_kit;
+mod ui_recovery;
 mod voice_ptt;
 // Powertools 设计稿融合：Onyx Token + 概览侧栏 + 仪表盘浮窗
 mod onyx;
@@ -46,8 +49,8 @@ use events_panel::{render_events_panel, EventsPanelState};
 use galaxy::{render_galaxy_stage, GalaxyDimension, GalaxyTelemetry};
 use lifecycle::{
     load_desktop_theme_pref, resolve_desktop_prefs_dir, save_desktop_theme_pref,
-    spawn_sibling_mode, CoreLifecycle, GlobalHotkeyService, SingleInstanceGuard,
-    SingleInstanceOutcome, SystemTrayIcon, TrayAction, TrayMenuCommand,
+    spawn_relaunch_self, spawn_sibling_mode, CoreLifecycle, CoreOwnership, GlobalHotkeyService,
+    SingleInstanceGuard, SingleInstanceOutcome, SystemTrayIcon, TrayAction, TrayMenuCommand,
 };
 use live2d::{render_live2d_stage_with_soulrig, Live2DAction, Live2DState, Live2DTextureBank};
 use models::{
@@ -69,12 +72,14 @@ use soulrig_stage::{
 use std::f32::consts::PI;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{
     active_palette, active_theme, apply_theme_for, install_cjk_fonts, palette, set_active_theme,
     FontLoadReport, ThemeId,
 };
+use ui_recovery::{reconnect_toast_text, CoreRecoveryTracker, HealthTransition};
 use ui_kit::{
     action_pill_button, layer_dock_pill, nav_pill_button, nav_pill_button_in_tray,
     paint_ambient_panel_backdrop, paint_fading_hairline, paint_glass_panel,
@@ -103,6 +108,9 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "灵境 Live2D",
     "同步遥测",
     "同步",
+    "刷新",
+    "刷新当前页面",
+    "重启 AgentSoul",
     "关窗停 Core",
     "0 核球总览",
     "进入工作台",
@@ -340,6 +348,9 @@ struct AgentSoulApp {
     /// 不加这个的话，ViewportCommand::Close 会再次触发 close_requested，
     /// 又被 CancelClose 拦回来 —— 表现就是「点退出没反应、弹框反复出现」。
     allow_close: bool,
+    /// 平滑重启标记：点击托盘「重启 AgentSoul」或灵犀重启指令后置 true，
+    /// 走完整退出流程释放单实例锁与托管 Core 后由 `main()` 拉起新实例。
+    restart_after_exit: Arc<AtomicBool>,
     hotkey_service: GlobalHotkeyService,
     tray_icon: SystemTrayIcon,
     font_report: FontLoadReport,
@@ -373,8 +384,9 @@ struct AgentSoulApp {
     lingxi_focus_pending: bool,
     lingxi_selected_idx: usize,
 
-    // 实时遥测状态（全部来自真实 HTTP API）
+    // 实时遥测与冷启动自愈状态（全部来自真实 HTTP API）
     online: bool,
+    recovery: CoreRecoveryTracker,
     last_latency_ms: Option<u64>,
     latency_history: Vec<f32>,
     health: Option<HealthResponse>,
@@ -408,6 +420,7 @@ impl AgentSoulApp {
         lifecycle: CoreLifecycle,
         hotkey_service: GlobalHotkeyService,
         tray_icon: SystemTrayIcon,
+        restart_after_exit: Arc<AtomicBool>,
     ) -> Self {
         // 1. 启动即加载持久化双世界主题偏好并同步 Visuals + Live2D 双世界舞台
         let prefs_dir = resolve_desktop_prefs_dir(cfg.app_root.as_deref());
@@ -491,6 +504,8 @@ impl AgentSoulApp {
             api.fetch_harness_engine(sid);
         }
 
+        let initial_online = matches!(lifecycle.ownership, CoreOwnership::AttachedExisting);
+
         Self {
             cfg,
             prefs_dir,
@@ -498,6 +513,7 @@ impl AgentSoulApp {
             lifecycle,
             close_prompt_open: false,
             allow_close: false,
+            restart_after_exit,
             hotkey_service,
             tray_icon,
             font_report,
@@ -528,7 +544,8 @@ impl AgentSoulApp {
             lingxi_query: String::new(),
             lingxi_focus_pending: false,
             lingxi_selected_idx: 0,
-            online: false,
+            online: initial_online,
+            recovery: CoreRecoveryTracker::new(initial_online),
             last_latency_ms: None,
             latency_history: Vec::with_capacity(24),
             health: None,
@@ -752,6 +769,19 @@ impl AgentSoulApp {
         if toggle_float {
             self.toggle_floating_companion(ctx);
             return;
+        }
+
+        // 全局页面刷新：F5 / Ctrl+R（排除模态向导与灵犀面板打开期间）
+        if !self.lingxi_open && !self.settings.wizard_open && !self.close_prompt_open {
+            let f5_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5));
+            let ctrl_r_pressed = !ctx.wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R));
+            if f5_pressed || ctrl_r_pressed {
+                self.refresh_active_page(true);
+                self.show_toast("已刷新当前页面 (F5 / Ctrl+R)", true);
+                ctx.request_repaint();
+                return;
+            }
         }
 
         if ctx.wants_keyboard_input() || self.lingxi_open || self.settings.wizard_open {
@@ -1035,19 +1065,75 @@ impl AgentSoulApp {
         }
     }
 
-    fn sync_realtime_now(&mut self) {
+    /// 清理各面板因 Core 冷启动/瞬时断连残留的旧错误提示（随后由新一轮真实请求回填）。
+    fn clear_transient_panel_errors(&mut self) {
+        self.chat.sessions_error = None;
+        self.chat.frames_error = None;
+        self.chat.models_error = None;
+        self.panels.search_error = None;
+        self.panels.open_error = None;
+        self.panels.graph_topology_error = None;
+        self.panels.ledger_error = None;
+        self.panels.hmm_error = None;
+        self.panels.hmm_candidates_error = None;
+        self.panels.index_error = None;
+        self.panels.doctor_error = None;
+        self.panels.storage_health_error = None;
+        self.panels.diary_error = None;
+        self.panels.huanqi_error = None;
+        self.panels.autonomy_error = None;
+        self.panels.plugins_error = None;
+        self.panels.dualcore_error = None;
+        self.panels.mcp_hub_error = None;
+        self.panels.fed_error = None;
+        self.panels.dejavu_error = None;
+        self.panels.committee_error = None;
+        self.events.last_error = None;
+        self.settings.last_error = None;
+        self.settings.sync_error = None;
+    }
+
+    /// 触发平滑重启：放行关闭流程，待 `on_exit` 优雅回收托管 Core 且 `main()` 释放单实例锁后再拉起新实例。
+    fn request_app_restart(&mut self, ctx: &egui::Context) {
+        self.restart_after_exit.store(true, Ordering::SeqCst);
+        self.close_prompt_open = false;
+        self.allow_close = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.request_repaint();
+    }
+
+    /// 全局页面刷新：清空瞬态报错并重拉 Core 遥测、插件清单、会话与当前激活工作台全部数据。
+    fn refresh_active_page(&mut self, clear_errors: bool) {
+        if clear_errors {
+            self.clear_transient_panel_errors();
+        }
+        self.last_poll = Instant::now();
         self.api.fetch_health();
         self.api.fetch_status();
         self.api.fetch_harnesses();
+        self.api.fetch_plugins();
         self.api.fetch_ledger_stats();
         self.api.fetch_hmm_state(None);
         match self.tab {
             WorkspaceTab::Stage => {
                 self.api.fetch_avatars();
+                self.api.fetch_setup_status();
             }
             WorkspaceTab::Chat => {
-                self.api.fetch_sessions();
+                self.chat.sessions_loading = true;
+                if self.chat.show_archived {
+                    self.api.fetch_archived_sessions();
+                } else {
+                    self.api.fetch_sessions();
+                }
                 self.api.fetch_questions();
+                self.api.fetch_models();
+                if !self.chat.streaming {
+                    if let Some(sid) = self.chat.selected_session_id.clone() {
+                        self.chat.frames_loading = true;
+                        self.api.fetch_session_frames(sid, 300);
+                    }
+                }
             }
             WorkspaceTab::Vital => {
                 self.api.fetch_vitals();
@@ -1117,6 +1203,10 @@ impl AgentSoulApp {
                 self.settings.refresh_all(&self.api);
             }
         }
+    }
+
+    fn sync_realtime_now(&mut self) {
+        self.refresh_active_page(true);
     }
 
     fn enter_dimension_workspace(&mut self, dim: GalaxyDimension) {
@@ -1301,7 +1391,8 @@ impl AgentSoulApp {
                 }
                 ApiEvent::Health { result, latency_ms } => match result {
                     Ok(h) => {
-                        self.online = h.ok;
+                        let healthy = h.ok;
+                        self.online = healthy;
                         self.last_latency_ms = Some(latency_ms);
                         self.latency_history.push(latency_ms as f32);
                         if self.latency_history.len() > 24 {
@@ -1309,9 +1400,21 @@ impl AgentSoulApp {
                             self.latency_history.drain(0..overflow);
                         }
                         self.health = Some(h);
+                        if let HealthTransition::BecameOnline { cold_start } =
+                            self.recovery.on_health_result(healthy)
+                        {
+                            self.refresh_active_page(true);
+                            // 非对话页时也顺手清错预拉一次会话列表，确保切过去即就绪
+                            if self.tab != WorkspaceTab::Chat {
+                                self.api.fetch_sessions();
+                            }
+                            self.show_toast(reconnect_toast_text(cold_start), true);
+                            ctx.request_repaint();
+                        }
                     }
                     Err(_) => {
                         self.online = false;
+                        self.recovery.on_health_result(false);
                     }
                 },
                 ApiEvent::Status(Ok(st)) => {
@@ -1786,11 +1889,16 @@ impl AgentSoulApp {
     }
 
     fn poll_periodic(&mut self) {
-        if self.last_poll.elapsed() < Duration::from_secs(5) {
+        if self.last_poll.elapsed() < self.recovery.poll_interval() {
             return;
         }
         self.last_poll = Instant::now();
         self.api.fetch_health();
+        if !self.online {
+            // Core 冷启动/离线阶段每 1 秒仅快速探活 /api/health，避免重复制造 10061 错误风暴；
+            // 一旦就绪立即在 HealthTransition::BecameOnline 自动全量重刷当前页。
+            return;
+        }
         match self.tab {
             WorkspaceTab::Stage => {
                 self.api.fetch_status();
@@ -2099,16 +2207,16 @@ impl AgentSoulApp {
                         if action_pill_button(
                             ui,
                             Some(IconKind::RefreshSync),
-                            if compact { "" } else { "同步" },
+                            if compact { "" } else { "刷新" },
                             tp.accent_secondary,
                             false,
                             self.elapsed,
                         )
-                        .on_hover_text("同步：立即向 Core 拉取最新实时遥测")
+                        .on_hover_text("刷新当前页面并同步 Core 状态 (F5 / Ctrl+R)")
                         .clicked()
                         {
-                            self.sync_realtime_now();
-                            self.show_toast("已触发实时遥测同步", true);
+                            self.refresh_active_page(true);
+                            self.show_toast("已刷新当前页面", true);
                         }
 
                         // Powertools 仪表盘入口（完整保留 PR #39）
@@ -2793,6 +2901,7 @@ impl AgentSoulApp {
             NewChat,
             OpenSoulArk,
             SyncTelemetry,
+            RestartApp,
             JumpTab(WorkspaceTab),
         }
 
@@ -2933,14 +3042,24 @@ impl AgentSoulApp {
                 cmd: LingxiCmd::OpenSoulArk,
             });
         }
-        if matches_query("同步 遥测 sync refresh") {
+        if matches_query("刷新 页面 同步 遥测 sync refresh reload f5") {
             items.push(LingxiItem {
-                title: "同步遥测".to_string(),
-                subtitle: "立即向 Core 拉取全部最新实时指标".to_string(),
-                badge: "遥测".to_string(),
+                title: "刷新当前页面".to_string(),
+                subtitle: "清空瞬态异常并重新拉取当前页与 Core 实时状态 (F5 / Ctrl+R)".to_string(),
+                badge: "F5".to_string(),
                 icon: IconKind::RefreshSync,
                 accent: tp.accent_primary,
                 cmd: LingxiCmd::SyncTelemetry,
+            });
+        }
+        if matches_query("重启 重新启动 restart reboot") {
+            items.push(LingxiItem {
+                title: "重启 AgentSoul".to_string(),
+                subtitle: "优雅收尾后自动重新拉起桌面端".to_string(),
+                badge: "系统".to_string(),
+                icon: IconKind::RefreshSync,
+                accent: palette::AMBER,
+                cmd: LingxiCmd::RestartApp,
             });
         }
 
@@ -3309,9 +3428,13 @@ impl AgentSoulApp {
                     self.lingxi_open = false;
                 }
                 LingxiCmd::SyncTelemetry => {
-                    self.sync_realtime_now();
-                    self.show_toast("已通过灵犀触发全站实时同步", true);
+                    self.refresh_active_page(true);
+                    self.show_toast("已通过灵犀刷新当前页面", true);
                     self.lingxi_open = false;
+                }
+                LingxiCmd::RestartApp => {
+                    self.lingxi_open = false;
+                    self.request_app_restart(ctx);
                 }
                 LingxiCmd::JumpTab(tab) => {
                     if self.companion_mode {
@@ -4624,6 +4747,7 @@ impl eframe::App for AgentSoulApp {
         // 1. 消费全局 Alt+Space 热键 / 应用内 Alt+Space / 系统托盘左键与原生右键菜单 / 全局快捷键 / 设置主题切换
         if self.hotkey_service.take_triggered() {
             self.open_lingxi_launcher();
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
@@ -4649,6 +4773,7 @@ impl eframe::App for AgentSoulApp {
             }
         }
         if self.tray_icon.take_activate_requested() {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
@@ -4656,6 +4781,7 @@ impl eframe::App for AgentSoulApp {
         for tray_action in self.tray_icon.drain_actions() {
             match tray_action {
                 TrayAction::FocusMainWindow => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                     ctx.request_repaint();
@@ -4667,7 +4793,12 @@ impl eframe::App for AgentSoulApp {
                     let next = active_theme().next();
                     self.apply_and_persist_theme(ctx, next);
                 }
+                TrayAction::RestartApp => {
+                    self.request_app_restart(ctx);
+                }
                 TrayAction::ExitApp => {
+                    self.close_prompt_open = false;
+                    self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -4675,6 +4806,7 @@ impl eframe::App for AgentSoulApp {
         if let Some(cmd) = self.tray_icon.take_menu_command() {
             match cmd {
                 TrayMenuCommand::Activate => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
@@ -4683,6 +4815,8 @@ impl eframe::App for AgentSoulApp {
                     Err(e) => self.show_toast(e, false),
                 },
                 TrayMenuCommand::Quit => {
+                    self.close_prompt_open = false;
+                    self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
@@ -4788,6 +4922,9 @@ impl eframe::App for AgentSoulApp {
         } else if self.soulrig.is_voice_playing() {
             // 切离 Live2D 舞台期间仍保持轻量唤醒，确保播完第一时间由 poll() 回收会话并释放口型
             ctx.request_repaint_after(Duration::from_millis(80));
+        } else if !self.online {
+            // Core 冷启动/离线等待期间维持轻量唤醒，确保无需移动鼠标也能按 1s 间隔探活并第一时间自动重刷
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
 
         if let Some(t) = &self.toast {
@@ -5616,6 +5753,8 @@ fn main() {
     let disable_bg_hooks = cfg.self_check || cfg.pet_wing_mode;
     let hotkey_service = GlobalHotkeyService::start_for_mode(disable_bg_hooks, cfg.pet_mode);
     let tray_icon = SystemTrayIcon::start_for_mode(disable_bg_hooks, cfg.pet_mode);
+    let restart_after_exit = Arc::new(AtomicBool::new(false));
+    let relaunch_cfg = cfg.clone();
 
     let run_res = if cfg.pet_wing_mode {
         drop(hotkey_service);
@@ -5691,6 +5830,7 @@ fn main() {
             ..Default::default()
         };
 
+        let restart_flag = Arc::clone(&restart_after_exit);
         eframe::run_native(
             "AgentSoulNative",
             options,
@@ -5702,11 +5842,20 @@ fn main() {
                     lifecycle,
                     hotkey_service,
                     tray_icon,
+                    restart_flag,
                 )))
             }),
         )
     };
     drop(_instance_guard);
+    if restart_after_exit.load(Ordering::SeqCst) {
+        if let Err(e) = spawn_relaunch_self(&relaunch_cfg) {
+            #[cfg(windows)]
+            attach_parent_console_if_needed();
+            eprintln!("重启 AgentSoul 失败: {e}");
+            std::process::exit(5);
+        }
+    }
     if let Err(e) = run_res {
         #[cfg(windows)]
         attach_parent_console_if_needed();

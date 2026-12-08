@@ -509,6 +509,36 @@ pub fn spawn_pet_sibling_wing(
         .map_err(|e| format!("拉起独立侧翼回退子进程失败: {e}"))
 }
 
+/// 构造「重启 AgentSoul」子进程的启动参数（纯函数便于无头单测）：
+/// 保留端口、`--no-autostart`、`--pet` 等运行参数，绝不透传 `--self-check` 或命令行 token。
+pub fn build_relaunch_args(cfg: &LaunchConfig) -> Vec<String> {
+    let mut args = vec!["--port".to_string(), cfg.port.to_string()];
+    if !cfg.auto_start_core {
+        args.push("--no-autostart".to_string());
+    }
+    if cfg.pet_mode {
+        args.push("--pet".to_string());
+    }
+    args
+}
+
+/// 在当前进程释放单实例互斥锁与托管资源之后拉起新的 `AgentSoulNative` 进程实现平滑重启。
+pub fn spawn_relaunch_self(cfg: &LaunchConfig) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
+    let args = build_relaunch_args(cfg);
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.env("AGENT_SOUL_TOKEN", tok);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("重启 AgentSoul 失败: {e}"))
+}
+
 /// 唤起当前进程自己的主窗口到前台（用于系统托盘单击与全局 `Alt+Space` 热键唤醒）。
 #[cfg(windows)]
 pub fn focus_current_process_native_window() -> bool {
@@ -1104,6 +1134,7 @@ pub enum TrayAction {
     FocusMainWindow,
     ToggleFloatingCompanion,
     CycleTheme,
+    RestartApp,
     ExitApp,
 }
 
@@ -1111,6 +1142,8 @@ pub const IDM_TRAY_FOCUS: u32 = 1001;
 pub const IDM_TRAY_FLOATING: u32 = 1002;
 pub const IDM_TRAY_THEME: u32 = 1003;
 pub const IDM_TRAY_EXIT: u32 = 1004;
+/// 使用 1007 避开 `TRAY_CMD_OPEN_PET (1005)` 与 `TRAY_CMD_QUIT (1006)` 命令 ID。
+pub const IDM_TRAY_RESTART: u32 = 1007;
 
 pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
     (IDM_TRAY_FOCUS, "显示 / 聚焦主窗口", TrayAction::FocusMainWindow),
@@ -1120,6 +1153,7 @@ pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
         TrayAction::ToggleFloatingCompanion,
     ),
     (IDM_TRAY_THEME, "切换视觉主题", TrayAction::CycleTheme),
+    (IDM_TRAY_RESTART, "重启 AgentSoul", TrayAction::RestartApp),
     (IDM_TRAY_EXIT, "退出 AgentSoul", TrayAction::ExitApp),
 ];
 
@@ -1212,8 +1246,8 @@ unsafe fn show_tray_context_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_QUIT, lbl_quit.as_ptr());
     } else {
-        for (idx, &(cmd_id, label, _)) in TRAY_MENU_ITEMS.iter().enumerate() {
-            if idx + 1 == TRAY_MENU_ITEMS.len() {
+        for &(cmd_id, label, action) in TRAY_MENU_ITEMS {
+            if action == TrayAction::RestartApp {
                 let lbl_pet = encode_utf16_nul("启动独立常驻桌宠");
                 let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_OPEN_PET, lbl_pet.as_ptr());
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
@@ -2259,8 +2293,8 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 3. 验证托盘右键菜单 4 项命令 ID 映射、UTF-16 NUL 结尾与零豆腐块
-        assert_eq!(TRAY_MENU_ITEMS.len(), 4);
+        // 3. 验证托盘右键菜单 5 项命令 ID 映射（含「重启 AgentSoul」）、无 ID 冲突、UTF-16 NUL 结尾与零豆腐块
+        assert_eq!(TRAY_MENU_ITEMS.len(), 5);
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FOCUS),
             Some(TrayAction::FocusMainWindow)
@@ -2274,15 +2308,44 @@ mod tests {
             Some(TrayAction::CycleTheme)
         );
         assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_RESTART),
+            Some(TrayAction::RestartApp)
+        );
+        assert_eq!(
             tray_command_id_to_action(IDM_TRAY_EXIT),
             Some(TrayAction::ExitApp)
         );
+        // IDM_TRAY_RESTART 与 TRAY_CMD_OPEN_PET / TRAY_CMD_QUIT 绝不能撞号
+        assert_ne!(IDM_TRAY_RESTART as usize, TRAY_CMD_OPEN_PET);
+        assert_ne!(IDM_TRAY_RESTART as usize, TRAY_CMD_QUIT);
         assert_eq!(tray_command_id_to_action(9999), None);
         for &(_, label, _) in TRAY_MENU_ITEMS {
             let wide = encode_utf16_nul(label);
             assert_eq!(wide.last(), Some(&0u16));
             assert!(crate::ui_kit::check_text_no_tofu_symbols(label));
         }
+
+        // 3b. 验证重启参数构造保留端口与 --no-autostart，且剥离 --self-check
+        let relaunch_cfg = LaunchConfig::parse_from(
+            &[
+                "AgentSoulNative.exe".to_string(),
+                "--port".to_string(),
+                "7390".to_string(),
+                "--no-autostart".to_string(),
+                "--self-check".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse relaunch LaunchConfig");
+        let relaunch_args = build_relaunch_args(&relaunch_cfg);
+        assert_eq!(relaunch_args, vec!["--port", "7390", "--no-autostart"]);
+        let mut relaunch_argv = vec!["AgentSoulNative.exe".to_string()];
+        relaunch_argv.extend(relaunch_args);
+        let parsed_relaunch =
+            LaunchConfig::parse_from(&relaunch_argv, |_| None).expect("roundtrip relaunch args");
+        assert_eq!(parsed_relaunch.port, 7390);
+        assert!(!parsed_relaunch.auto_start_core);
+        assert!(!parsed_relaunch.self_check);
 
         // 4. --self-check 模式安全跳过托盘与全局热键
         let hk = GlobalHotkeyService::start(true);
