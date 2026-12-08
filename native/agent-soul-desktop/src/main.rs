@@ -7449,13 +7449,15 @@ fn sync_stage_controller_for_theme(
 ) {
     let slug = theme.as_str();
     let roots = locator.collect_stage_roots_for_theme(theme);
-    // 1. 优先尝试主题专属 `.microrig` 分层微动或 `.avloop` 透明循环视频
+    // 1. 优先尝试主题专属 `.microrig` 分层微动、`.avloop` 透明循环视频或 `.soulrig` 多层骨骼活体
     for root in &roots {
         for cand in [
             root.join("microrig").join(format!("{slug}.microrig")),
             root.join(format!("{slug}.microrig")),
             root.join("avloop").join(format!("{slug}.avloop")),
             root.join("avloop").join(format!("{slug}.avloop.mp4")),
+            root.join("soulrig").join(format!("{slug}.soulrig")),
+            root.join(format!("{slug}.soulrig")),
         ] {
             if cand.exists() && stage_ctrl.load_from_path(&cand).is_ok() {
                 return;

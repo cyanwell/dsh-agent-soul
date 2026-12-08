@@ -559,6 +559,7 @@ impl StageController {
                     root.join("avatars")
                         .join("soulrig")
                         .join(format!("{slug}.soulrig")),
+                    root.join(format!("{slug}.soulrig")),
                 ] {
                     if path_exists_safe(&cand) {
                         if let Ok(k) = self.load_from_path(&cand) {
@@ -1056,6 +1057,52 @@ mod tests {
         assert_eq!(k4, ActorKind::SoulRig);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gemini_starcat_bundled_soulrig_v5_loads_and_steps() {
+        let v22_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("v22");
+        let starcat_dir = v22_dir.join("themes").join("gemini-starcat");
+        let rig_file = starcat_dir.join("gemini-starcat.soulrig");
+        assert!(
+            rig_file.is_file(),
+            "bundled Gemini Starcat SoulRig v5 asset must exist at {}",
+            rig_file.display()
+        );
+
+        let mut ctrl = StageController::new(false);
+        let kind = ctrl
+            .load_for_theme_slug("gemini-starcat", &[starcat_dir, v22_dir])
+            .expect("StageController should auto-discover gemini-starcat.soulrig");
+        assert_eq!(
+            kind,
+            ActorKind::SoulRig,
+            "Gemini Starcat theme should promote to full SoulRig v5 actor"
+        );
+        assert_eq!(
+            ctrl.active_source_path()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("gemini-starcat.soulrig")
+        );
+
+        for frame_id in 1..=10u64 {
+            let t = frame_id as f32 / 10.0;
+            let input = StageAffectiveInput {
+                frame_id,
+                dt: 1.0 / 60.0,
+                gaze_xy: [(t * 2.0 - 1.0) * 0.8, 0.2],
+                lip_energy: 0.45,
+                speaking: frame_id % 2 == 0,
+                ..Default::default()
+            };
+            assert!(ctrl.step_frame_dedup(&input));
+        }
+        assert_eq!(ctrl.step_execution_count(), 10);
+        assert!(ctrl.estimated_vram_bytes() > 0);
+        assert!(ctrl.trigger_motion("wave_hello"));
     }
 
     #[test]
