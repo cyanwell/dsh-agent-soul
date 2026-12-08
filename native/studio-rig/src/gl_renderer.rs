@@ -813,7 +813,7 @@ void main() {
             spec_weight = mix(0.35, 1.25, aux.b);
         }
 
-        // 1b. 原神/终末地级二次元 Face SDF 阴影图（脸部启用时替换通用球面 N·L，杜绝鼻梁/嘴角脏阴影）
+        // 1b. 原神/终末地级二次元 Face SDF 阴影图（仅柔和压暗背光侧，绝不抬亮/漂白受光侧肤色与腮红）
         float face_sdf_str = clamp(u_face_sdf_params.x, 0.0, 1.0);
         if (u_material_id == 1 && u_is_face_mesh != 0 && face_sdf_str > 0.0001) {
             float cy_yaw = cos(u_head_yaw_rad);
@@ -825,34 +825,36 @@ void main() {
             float sdf_threshold = clamp(0.5 - light_xz.y * 0.54, -0.06, 0.98);
             float sdf_soft = clamp(u_face_sdf_params.y, 0.015, 0.35);
             float sdf_lit = smoothstep(sdf_threshold - sdf_soft, sdf_threshold + sdf_soft, sdf_val) * ao;
+            float side_light_gate = smoothstep(0.18, 0.72, abs(light_xz.x));
+            float eff_sdf_str = face_sdf_str * (0.25 + 0.75 * side_light_gate);
 
-            vec3 face_shadow_tint = mix(u_shadow_tint, vec3(0.894, 0.780, 0.855), 0.35);
-            vec3 face_shadow_col = straight * mix(vec3(1.0), face_shadow_tint, 0.82);
-            vec3 face_lit_col = clamp(straight * (1.0 + 0.06 * max(light_xz.y, 0.0)), 0.0, 1.0);
+            vec3 face_shadow_tint = mix(u_shadow_tint, vec3(0.905, 0.800, 0.865), 0.35);
+            vec3 face_shadow_col = straight * mix(vec3(1.0), face_shadow_tint, 0.75);
+            vec3 face_lit_col = straight;
             vec3 face_shaded = mix(face_shadow_col, face_lit_col, sdf_lit);
 
-            // 明暗交界暖桃色次表面散射过渡带 (#E89A82 / #E48C9E)
+            // 明暗交界暖桃色次表面散射过渡带（严禁超过原色亮度漂白）
             float edge_dist = (sdf_val - sdf_threshold) / max(sdf_soft * 1.45, 0.02);
             float sss_band = exp(-edge_dist * edge_dist);
-            vec3 sss_tint = mix(vec3(0.910, 0.604, 0.510), vec3(0.894, 0.549, 0.620), 0.45);
-            face_shaded = mix(face_shaded, clamp(face_shaded * sss_tint * 1.18, 0.0, 1.0), sss_band * 0.28 * face_sdf_str);
-            straight = mix(straight, clamp(face_shaded, 0.0, 1.0), face_sdf_str);
-        } else {
-            // 二次元球面平滑 Toon Ramp 侧光
+            vec3 sss_tint = vec3(0.99, 0.91, 0.88);
+            face_shaded = mix(face_shaded, min(face_shaded * sss_tint, straight), sss_band * 0.22 * eff_sdf_str);
+            straight = mix(straight, clamp(face_shaded, 0.0, 1.0), eff_sdf_str);
+        } else if (u_material_id != 3) {
+            // 二次元球面平滑 Toon Ramp 侧光（虹膜材质跳过，100% 保持原画异色瞳饱和度）
             float toon_str = clamp(u_toon_params.x, 0.0, 1.0);
             if (toon_str > 0.0001) {
                 float soft = max(u_toon_params.y, 0.03);
                 float ndotl = dot(N, L);
-                // 眼白减轻阴影对比防止眼珠发灰
-                float mat_scale = (u_material_id == 4) ? 0.35 : ((u_material_id == 1) ? 0.78 : 1.0);
+                // 眼白与皮肤减轻对比并禁止亮面过曝漂白
+                float mat_scale = (u_material_id == 4) ? 0.25 : ((u_material_id == 1) ? 0.65 : 0.85);
                 float ramp = smoothstep(-soft, soft, ndotl + 0.06) * ao;
-                vec3 shadow_col = straight * mix(vec3(1.0), u_shadow_tint, 0.85);
-                vec3 lit_col = clamp(straight * (1.0 + 0.14 * max(ndotl, 0.0)), 0.0, 1.0);
+                vec3 shadow_col = straight * mix(vec3(1.0), u_shadow_tint, 0.80);
+                float lift = (u_material_id == 1 || u_material_id == 4) ? 1.0 : (1.0 + 0.04 * max(ndotl, 0.0));
+                vec3 lit_col = clamp(straight * lift, 0.0, 1.0);
                 vec3 shaded = mix(shadow_col, lit_col, ramp);
-                // 皮肤明暗交界处施加极细微暖橘次表面散射过渡线
                 if (u_material_id == 1) {
                     float sss_band = exp(-pow((ndotl + 0.02) / (soft * 1.15), 2.0));
-                    shaded = clamp(shaded + vec3(0.14, 0.045, 0.025) * sss_band * toon_str, 0.0, 1.0);
+                    shaded = mix(shaded, min(shaded * vec3(0.99, 0.91, 0.88), straight), sss_band * 0.20 * toon_str);
                 }
                 straight = mix(straight, shaded, toon_str * mat_scale);
             }
@@ -895,21 +897,20 @@ void main() {
             straight = clamp(straight + hair_tint * ring_w * (vec3(1.0) - straight), 0.0, 1.0);
         }
 
-        // 4b. 眼睛虹膜水润角膜微光（MaterialId == Iris）
+        // 4b. 眼睛虹膜水润角膜微光（MaterialId == Iris：严格同色相克制增润，绝不洗白异色瞳）
         if (u_material_id == 3 && u_iris_params.y > 0.0001) {
             vec3 cornea_n = normalize(vec3(uv_c.x * 0.72, -uv_c.y * 0.72, 0.75));
             vec3 cornea_h = normalize(L + V);
-            float glint = pow(max(dot(cornea_n, cornea_h), 0.0), 48.0);
-            // 下缘月牙形透明折射反光
-            float lower_arc = smoothstep(0.10, 0.75, uv_c.y) * smoothstep(0.98, 0.38, length(uv_c));
+            float glint = pow(max(dot(cornea_n, cornea_h), 0.0), 64.0);
+            float lower_arc = smoothstep(0.28, 0.82, uv_c.y) * smoothstep(0.95, 0.45, length(uv_c));
             float gloss = u_iris_params.y;
-            vec3 wet_col = vec3(1.0, 0.99, 0.98) * glint * gloss * 0.75
-                         + mix(straight, vec3(0.85, 0.96, 1.0), 0.45) * lower_arc * gloss * 0.30;
-            straight = clamp(straight + wet_col * (vec3(1.0) - straight * 0.55), 0.0, 1.0);
+            vec3 wet_col = vec3(1.0, 0.99, 0.98) * glint * gloss * 0.25
+                         + straight * (vec3(1.0) - straight) * lower_arc * gloss * 0.14;
+            straight = clamp(straight + wet_col, 0.0, 1.0);
         }
 
-        // 2. 屏幕空间深度/法线边缘光（SS Rim Light），严格门控在实心像素内部，彻底消除发丝白边
-        if (u_ss_rim_params.x > 0.0001) {
+        // 2. 屏幕空间深度/法线边缘光（SS Rim Light），严格保护眼睛/眼白并避免脸部内部层间跳变白边
+        if (u_ss_rim_params.x > 0.0001 && u_material_id != 3 && u_material_id != 4) {
             float solid_gate = smoothstep(0.55, 0.92, pm.a);
             float fresnel = pow(clamp(1.0 - max(N.z, 0.0), 0.0, 1.0), 2.1);
             float rim_factor = 0.0;
@@ -923,13 +924,18 @@ void main() {
                 float d_l = texture(u_depth_tex, clamp(screen_uv + offset_uv, half_t, vec2(1.0) - half_t)).r;
                 float d_n = texture(u_depth_tex, clamp(screen_uv + normalize(N.xy + vec2(0.0001)) * max(u_ss_rim_params.y, 0.5) / depth_dim, half_t, vec2(1.0) - half_t)).r;
                 float depth_drop = max(cur_d - d_l, (cur_d - d_n) * 0.75);
-                float depth_edge = smoothstep(0.015, 0.095, depth_drop);
+                bool outer_sil = (d_l <= 0.02 || d_n <= 0.02);
+                float min_drop = outer_sil ? 0.015 : 0.18;
+                float inner_scale = outer_sil ? 1.0 : ((u_is_face_mesh != 0) ? 0.0 : 0.28);
+                float depth_edge = smoothstep(min_drop, min_drop + 0.12, depth_drop) * inner_scale;
                 float light_dir_align = smoothstep(-0.35, 0.55, dot(N.xy, light_xy) + 0.35);
-                rim_factor = max(depth_edge * light_dir_align, fresnel * 0.38 * max(dot(N, L) + 0.35, 0.0));
+                float fresnel_scale = (u_is_face_mesh != 0) ? 0.0 : 0.25;
+                rim_factor = max(depth_edge * light_dir_align, fresnel * fresnel_scale * max(dot(N, L) + 0.35, 0.0));
             } else {
-                rim_factor = fresnel * smoothstep(-0.2, 0.8, dot(N, L) + 0.3);
+                float fresnel_scale = (u_is_face_mesh != 0) ? 0.15 : 1.0;
+                rim_factor = fresnel * fresnel_scale * smoothstep(-0.2, 0.8, dot(N, L) + 0.3);
             }
-            float rim_w = clamp(rim_factor * solid_gate * u_ss_rim_params.x * 0.62, 0.0, 0.85);
+            float rim_w = clamp(rim_factor * solid_gate * u_ss_rim_params.x * 0.52, 0.0, 0.78);
             straight = clamp(straight + u_ss_rim_color * rim_w * (vec3(1.0) - straight), 0.0, 1.0);
         }
     }

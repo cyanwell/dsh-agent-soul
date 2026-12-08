@@ -21,7 +21,8 @@ use studio_rig::container::{read_soulrig_file, write_soulrig_bytes};
 use studio_rig::eval::RigRuntime;
 use studio_rig::ir::*;
 use studio_rig::multiview::{
-    TurnaroundBuildOptions, TurnaroundSplitOptions, decompose_turnaround_v5, split_turnaround_sheet,
+    SeeThroughSemanticMasks, TurnaroundBuildOptions, TurnaroundSplitOptions,
+    decompose_turnaround_v5, split_turnaround_sheet,
 };
 use studio_rig::physics::PhysicsSolver;
 use studio_rig::psd::read_psd;
@@ -37,19 +38,21 @@ struct CliArgs {
     bake_script: Option<PathBuf>,
     normal_map: Option<PathBuf>,
     aux_map: Option<PathBuf>,
+    seethrough_sam_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
-    let mut name = "Gemini Starcat v5".to_string();
-    let mut stem = "gemini-starcat-v5".to_string();
+    let mut name = "Gemini Starcat v6".to_string();
+    let mut stem = "gemini-starcat-seethrough".to_string();
     let mut target_height: u32 = 1280;
     let mut python: Option<PathBuf> = None;
     let mut bake_script: Option<PathBuf> = None;
     let mut normal_map: Option<PathBuf> = None;
     let mut aux_map: Option<PathBuf> = None;
+    let mut seethrough_sam_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -96,6 +99,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 i += 1;
                 aux_map = args.get(i).map(PathBuf::from);
             }
+            "--seethrough-sam-dir" => {
+                i += 1;
+                seethrough_sam_dir = args.get(i).map(PathBuf::from);
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -115,6 +122,7 @@ fn parse_args() -> Result<CliArgs, String> {
         bake_script,
         normal_map,
         aux_map,
+        seethrough_sam_dir,
     })
 }
 
@@ -213,19 +221,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => None,
     };
 
-    // 3. 运行 SoulRig v5 Phase 2 全流程多视角融合 + 60–90 层自动拆层与绑定
+    let seethrough_masks = match cli.seethrough_sam_dir.as_deref() {
+        Some(dir) => {
+            let masks = SeeThroughSemanticMasks::load_from_dir(dir)?;
+            println!(
+                "[showcase] Loaded real See-through HQ-SAM masks from {:?}: {} parts ({}x{})",
+                dir,
+                masks.part_count(),
+                masks.width,
+                masks.height
+            );
+            Some(masks)
+        }
+        None => None,
+    };
+
+    // 3. 运行 SoulRig v6 See-through 神经分层融合 + 多视角绑定
     let build_opts = TurnaroundBuildOptions {
         project_name: cli.name.clone(),
         target_max_dim: cli.target_height,
         split: split_opts,
         normal_map_png,
         aux_depth_map_png,
+        seethrough_masks,
         ..Default::default()
     };
     let output = decompose_turnaround_v5(&turnaround_bytes, &build_opts, None)?;
 
     // 4. 写出 PSD 与 .soulrig 并做往返自校验
-    let psd_path = cli.out_dir.join(format!("{}-layers.psd", cli.stem));
+    let psd_path = cli.out_dir.join(format!("{}.psd", cli.stem));
     fs::write(&psd_path, &output.psd_bytes)?;
     let parsed_psd = read_psd(&output.psd_bytes)?;
     assert_eq!(
@@ -244,8 +268,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&report_path, serde_json::to_string_pretty(&output.report)?)?;
 
     println!(
-        "[showcase] Built {} | canvas={}x{} | layers={} (rec={:.1}%) | meshes={} | deformers={} | physics={} | colliders={} | spherical_arc={} | hysteresis={} | normal_meshes={} | aux_meshes={}",
+        "[showcase] Built {} [{}] | seethrough_parts={} | canvas={}x{} | layers={} (rec={:.1}%) | meshes={} | deformers={} | physics={} | colliders={} | spherical_arc={} | hysteresis={} | normal_meshes={} | aux_meshes={}",
         reloaded_doc.name,
+        output.report.pipeline_mode,
+        output.report.seethrough_neural_parts,
         output.report.width,
         output.report.height,
         output.report.layer_count,
@@ -260,11 +286,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         output.report.attached_aux_meshes
     );
 
-    // 5. 渲染 6 角度多态高清 Contact Sheet (3x2 = 1620x1440)
+    // 4b. 生成全分辨率 1:1 正面对比验证图 (`verify_front_1to1.png`) 与 2x 放大脸/眼/胸/腰特写图 (`verify_face_closeup.png`)
     let rasterizer = CpuRasterizer::from_document(&reloaded_doc)?;
+    let bg_dark: [u8; 4] = [18, 22, 36, 255];
+    let fw = output.views.front.width();
+    let fh = output.views.front.height();
+
+    let mut rt_neutral = RigRuntime::from_document(&reloaded_doc);
+    rt_neutral.set_param(&reloaded_doc, PARAM_EYE_L_OPEN, 1.0);
+    rt_neutral.set_param(&reloaded_doc, PARAM_EYE_R_OPEN, 1.0);
+    rt_neutral.set_param(&reloaded_doc, PARAM_MOUTH_OPEN_Y, 0.0);
+    rt_neutral.set_param(&reloaded_doc, PARAM_CHEEK_BLUSH, 0.0);
+    let eval_neutral = rt_neutral.evaluate(&reloaded_doc, Vec::new());
+
+    // 0° 2.5D 高保真渲染（自然柔光，用于 1:1 真实渲染验收）
+    let neutral_25d_cfg = Cpu25DPreviewConfig {
+        enabled: true,
+        light_azimuth_deg: -18.0,
+        light_elevation_deg: 32.0,
+        toon_strength: 0.22,
+        toon_softness: 0.22,
+        shadow_tint: [0.87, 0.85, 0.96],
+        rim_strength: 0.42,
+        rim_color_rgb: [0.90, 0.95, 1.0],
+        rim_radius_px: 2.0,
+        hair_angel_ring_strength: 0.30,
+        iris_cornea_gloss: 0.35,
+        isolated_groups_enabled: true,
+        head_angles_deg: [0.0, 0.0, 0.0],
+        face_sdf_strength: 0.35,
+        cast_shadow_strength: 0.28,
+        ..Cpu25DPreviewConfig::default()
+    };
+    let rendered_0deg_rgba = rasterizer.render_rgba_with_25d(
+        &reloaded_doc,
+        &eval_neutral,
+        fw,
+        fh,
+        Some(bg_dark),
+        AmbientLightConfig::default(),
+        neutral_25d_cfg,
+    )?;
+    let rendered_0deg = RgbaImage::from_raw(fw, fh, rendered_0deg_rgba)
+        .ok_or("failed to build 0-deg rendered image")?;
+
+    // 纯 2D 重组帧用于计算客观分层还原度 PSNR / FG-MAE（与原图同底色对比）
+    let rendered_2d_rgba = rasterizer.render_rgba(
+        &reloaded_doc,
+        &eval_neutral,
+        fw,
+        fh,
+        Some(bg_dark),
+    )?;
+    let mut orig_on_bg = RgbaImage::from_pixel(fw, fh, Rgba(bg_dark));
+    let mut mse_all_2d = 0.0f64;
+    let mut mae_fg_2d = 0.0f64;
+    let mut mse_all_25d = 0.0f64;
+    let mut mae_fg_25d = 0.0f64;
+    let mut fg_px_cnt = 0usize;
+    for y in 0..fh {
+        for x in 0..fw {
+            let s = *output.views.front.get_pixel(x, y);
+            let a = s[3] as f32 / 255.0;
+            let or = (s[0] as f32 * a + bg_dark[0] as f32 * (1.0 - a)).round() as u8;
+            let og = (s[1] as f32 * a + bg_dark[1] as f32 * (1.0 - a)).round() as u8;
+            let ob = (s[2] as f32 * a + bg_dark[2] as f32 * (1.0 - a)).round() as u8;
+            orig_on_bg.put_pixel(x, y, Rgba([or, og, ob, 255]));
+
+            let idx = (y as usize * fw as usize + x as usize) * 4;
+            let d2d = [
+                (rendered_2d_rgba[idx] as f64 - or as f64).abs(),
+                (rendered_2d_rgba[idx + 1] as f64 - og as f64).abs(),
+                (rendered_2d_rgba[idx + 2] as f64 - ob as f64).abs(),
+            ];
+            let r25 = *rendered_0deg.get_pixel(x, y);
+            let d25 = [
+                (r25[0] as f64 - or as f64).abs(),
+                (r25[1] as f64 - og as f64).abs(),
+                (r25[2] as f64 - ob as f64).abs(),
+            ];
+            mse_all_2d += (d2d[0] * d2d[0] + d2d[1] * d2d[1] + d2d[2] * d2d[2]) / 3.0;
+            mse_all_25d += (d25[0] * d25[0] + d25[1] * d25[1] + d25[2] * d25[2]) / 3.0;
+            if s[3] > 32 {
+                mae_fg_2d += (d2d[0] + d2d[1] + d2d[2]) / 3.0;
+                mae_fg_25d += (d25[0] + d25[1] + d25[2]) / 3.0;
+                fg_px_cnt += 1;
+            }
+        }
+    }
+    let total_px = (fw as f64 * fh as f64).max(1.0);
+    let psnr_2d = 10.0 * ((255.0 * 255.0) / (mse_all_2d / total_px).max(1e-6)).log10();
+    let psnr_25d = 10.0 * ((255.0 * 255.0) / (mse_all_25d / total_px).max(1e-6)).log10();
+    let fg_mae_2d = mae_fg_2d / (fg_px_cnt.max(1) as f64);
+    let fg_mae_25d = mae_fg_25d / (fg_px_cnt.max(1) as f64);
+    println!(
+        "[showcase] 0-deg Fidelity vs Original Front: 2D PSNR={:.2} dB (FG MAE={:.2}) | 2.5D PSNR={:.2} dB (FG MAE={:.2})",
+        psnr_2d, fg_mae_2d, psnr_25d, fg_mae_25d
+    );
+
+    // 并排保存 verify_front_1to1.png（左：原画 4K 正面切片 | 右：0° 2.5D 实时渲染）
+    let mut verify_1to1 = RgbaImage::from_pixel(fw * 2, fh, Rgba(bg_dark));
+    draw_panel_frame(&mut verify_1to1, &orig_on_bg, 0, 0);
+    draw_panel_frame(&mut verify_1to1, &rendered_0deg, fw, 0);
+    let verify_front_path = cli.out_dir.join("verify_front_1to1.png");
+    verify_1to1.save(&verify_front_path)?;
+
+    // 2x 放大特写图 verify_face_closeup.png（上半：脸+异色瞳 2x 对比；下半：胸口+左腰+裙边 2x 对比）
+    let crop_w = (fw * 64 / 100).clamp(160, fw);
+    let crop_x0 = (fw - crop_w) / 2;
+    let face_y0 = (fh * 6 / 100).min(fh.saturating_sub(1));
+    let face_h = (fh * 24 / 100).min(fh - face_y0);
+    let torso_y0 = (fh * 24 / 100).min(fh.saturating_sub(1));
+    let torso_h = (fh * 36 / 100).min(fh - torso_y0);
+
+    let zoom_crop = |img: &RgbaImage, x0: u32, y0: u32, cw: u32, ch: u32| -> RgbaImage {
+        let sub = image::imageops::crop_imm(img, x0, y0, cw, ch).to_image();
+        image::imageops::resize(&sub, cw * 2, ch * 2, image::imageops::FilterType::Lanczos3)
+    };
+    let z_face_orig = zoom_crop(&orig_on_bg, crop_x0, face_y0, crop_w, face_h);
+    let z_face_ren = zoom_crop(&rendered_0deg, crop_x0, face_y0, crop_w, face_h);
+    let z_torso_orig = zoom_crop(&orig_on_bg, crop_x0, torso_y0, crop_w, torso_h);
+    let z_torso_ren = zoom_crop(&rendered_0deg, crop_x0, torso_y0, crop_w, torso_h);
+
+    let mut closeup = RgbaImage::from_pixel(
+        z_face_orig.width() * 2,
+        z_face_orig.height() + z_torso_orig.height(),
+        Rgba(bg_dark),
+    );
+    draw_panel_frame(&mut closeup, &z_face_orig, 0, 0);
+    draw_panel_frame(&mut closeup, &z_face_ren, z_face_orig.width(), 0);
+    draw_panel_frame(&mut closeup, &z_torso_orig, 0, z_face_orig.height());
+    draw_panel_frame(&mut closeup, &z_torso_ren, z_face_orig.width(), z_face_orig.height());
+    let closeup_path = cli.out_dir.join("verify_face_closeup.png");
+    closeup.save(&closeup_path)?;
+
+    // 5. 渲染 6 角度多态高清 Contact Sheet (3x2 = 1620x1440)
     let cell_w: u32 = 540;
     let cell_h: u32 = 720;
-    let bg_dark: [u8; 4] = [18, 22, 36, 255];
 
     struct AngleShot {
         title: &'static str,
@@ -293,52 +451,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shots = [
         AngleShot {
-            title: "-40 deg Yaw",
-            yaw: -40.0,
+            title: "-35 deg Yaw",
+            yaw: -35.0,
             pitch: 0.0,
-            roll: -5.0,
-            body_x: -9.0,
+            roll: -4.5,
+            body_x: -8.0,
             eye_l: 1.0,
             eye_r: 1.0,
             eye_smile: 0.1,
-            gaze_x: -0.55,
+            gaze_x: -0.50,
             mouth_open: 0.0,
             mouth_form: 0.35,
-            blush: 0.15,
+            blush: 0.0,
             cat_ear_l: -0.35,
             cat_ear_r: 0.45,
             tail_1: -0.65,
             tail_2: -0.82,
             tail_3: -0.92,
-            skirt_o: -0.45,
-            skirt_m: -0.35,
-            skirt_i: -0.25,
+            skirt_o: -0.42,
+            skirt_m: -0.32,
+            skirt_i: -0.22,
             enable_25d: true,
-            light_az: -42.0,
+            light_az: -38.0,
         },
         AngleShot {
-            title: "-20 deg Yaw",
-            yaw: -20.0,
-            pitch: 4.0,
-            roll: -3.0,
-            body_x: -4.5,
+            title: "-18 deg Yaw",
+            yaw: -18.0,
+            pitch: 3.0,
+            roll: -2.5,
+            body_x: -4.0,
             eye_l: 1.0,
             eye_r: 1.0,
-            eye_smile: 0.2,
-            gaze_x: -0.25,
+            eye_smile: 0.15,
+            gaze_x: -0.22,
             mouth_open: 0.0,
-            mouth_form: 0.55,
-            blush: 0.2,
+            mouth_form: 0.50,
+            blush: 0.0,
             cat_ear_l: 0.25,
             cat_ear_r: -0.20,
             tail_1: -0.30,
             tail_2: -0.45,
             tail_3: -0.58,
-            skirt_o: -0.22,
-            skirt_m: -0.18,
-            skirt_i: -0.12,
+            skirt_o: -0.20,
+            skirt_m: -0.16,
+            skirt_i: -0.10,
             enable_25d: true,
-            light_az: -30.0,
+            light_az: -26.0,
         },
         AngleShot {
             title: "0 deg Front + 2.5D Rim",
@@ -351,8 +509,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eye_smile: 0.0,
             gaze_x: 0.0,
             mouth_open: 0.0,
-            mouth_form: 0.30,
-            blush: 0.15,
+            mouth_form: 0.0,
+            blush: 0.0,
             cat_ear_l: 0.0,
             cat_ear_r: 0.0,
             tail_1: 0.0,
@@ -362,79 +520,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             skirt_m: 0.0,
             skirt_i: 0.0,
             enable_25d: true,
-            light_az: -34.0,
+            light_az: -18.0,
         },
         AngleShot {
-            title: "+20 deg Yaw + CatEar + Tail",
-            yaw: 20.0,
+            title: "+18 deg Yaw + CatEar + Tail",
+            yaw: 18.0,
             pitch: -3.0,
-            roll: 5.0,
-            body_x: 5.0,
+            roll: 4.5,
+            body_x: 4.5,
             eye_l: 1.0,
             eye_r: 1.0,
-            eye_smile: 0.35,
-            gaze_x: 0.35,
-            mouth_open: 0.25,
-            mouth_form: 0.80,
-            blush: 0.35,
-            cat_ear_l: 0.92,
-            cat_ear_r: -0.68,
+            eye_smile: 0.25,
+            gaze_x: 0.30,
+            mouth_open: 0.22,
+            mouth_form: 0.75,
+            blush: 0.22,
+            cat_ear_l: 0.90,
+            cat_ear_r: -0.65,
             tail_1: 0.72,
             tail_2: 0.88,
             tail_3: 0.96,
-            skirt_o: 0.55,
-            skirt_m: 0.44,
-            skirt_i: 0.32,
+            skirt_o: 0.48,
+            skirt_m: 0.38,
+            skirt_i: 0.28,
             enable_25d: true,
-            light_az: 36.0,
+            light_az: 30.0,
         },
         AngleShot {
-            title: "+40 deg Yaw",
-            yaw: 40.0,
+            title: "+35 deg Yaw",
+            yaw: 35.0,
             pitch: 0.0,
-            roll: 6.0,
-            body_x: 9.0,
+            roll: 5.5,
+            body_x: 8.0,
             eye_l: 1.0,
             eye_r: 1.0,
-            eye_smile: 0.15,
-            gaze_x: 0.55,
+            eye_smile: 0.12,
+            gaze_x: 0.50,
             mouth_open: 0.0,
-            mouth_form: 0.40,
-            blush: 0.20,
+            mouth_form: 0.35,
+            blush: 0.10,
             cat_ear_l: 0.50,
             cat_ear_r: -0.45,
             tail_1: 0.58,
             tail_2: 0.78,
             tail_3: 0.90,
-            skirt_o: 0.42,
-            skirt_m: 0.35,
-            skirt_i: 0.26,
+            skirt_o: 0.38,
+            skirt_m: 0.32,
+            skirt_i: 0.24,
             enable_25d: true,
-            light_az: 44.0,
+            light_az: 38.0,
         },
         AngleShot {
-            title: "Pitch +20 deg / Smile",
-            yaw: 6.0,
-            pitch: 20.0,
-            roll: 8.0,
+            title: "Pitch +16 deg / Smile",
+            yaw: 5.0,
+            pitch: 16.0,
+            roll: 7.0,
             body_x: 2.0,
-            eye_l: 0.22,
+            eye_l: 0.24,
             eye_r: 1.0,
-            eye_smile: 0.85,
-            gaze_x: 0.12,
-            mouth_open: 0.62,
-            mouth_form: 0.95,
-            blush: 0.75,
+            eye_smile: 0.80,
+            gaze_x: 0.10,
+            mouth_open: 0.56,
+            mouth_form: 0.90,
+            blush: 0.55,
             cat_ear_l: 0.65,
             cat_ear_r: 0.55,
             tail_1: 0.42,
             tail_2: 0.62,
             tail_3: 0.78,
-            skirt_o: 0.32,
-            skirt_m: 0.28,
-            skirt_i: 0.20,
+            skirt_o: 0.28,
+            skirt_m: 0.24,
+            skirt_i: 0.18,
             enable_25d: true,
-            light_az: -22.0,
+            light_az: -20.0,
         },
     ];
 
@@ -569,6 +727,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[showcase] DONE!");
     println!("  soulrig       -> {}", soulrig_path.display());
     println!("  psd           -> {}", psd_path.display());
+    println!("  verify_1to1   -> {}", verify_front_path.display());
+    println!("  face_closeup  -> {}", closeup_path.display());
     println!("  contact_sheet -> {}", sheet_path.display());
     println!("  motion_gif    -> {} ({} bytes, {} frames)", gif_path.display(), gif_buf.len(), total_frames);
     println!("  report_json   -> {}", report_path.display());

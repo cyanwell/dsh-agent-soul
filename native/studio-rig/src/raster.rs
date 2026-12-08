@@ -824,6 +824,11 @@ impl CpuRasterizer {
         } else {
             Vec::new()
         };
+        let mut rim_protect_buf = if use_25d && preview_25d.rim_strength > 1e-4 {
+            vec![false; pixel_count]
+        } else {
+            Vec::new()
+        };
         let mut iso_buf: Vec<[f32; 4]> = Vec::new();
         let mut cached_mask_key: Option<Vec<String>> = None;
 
@@ -1035,6 +1040,11 @@ impl CpuRasterizer {
                         } else {
                             Some(&mut depth_buf)
                         },
+                        if rim_protect_buf.is_empty() {
+                            None
+                        } else {
+                            Some(&mut rim_protect_buf)
+                        },
                         &mut iso_buf,
                     );
                 }
@@ -1141,12 +1151,17 @@ impl CpuRasterizer {
                     } else {
                         Some(&mut depth_buf)
                     },
+                    if rim_protect_buf.is_empty() {
+                        None
+                    } else {
+                        Some(&mut rim_protect_buf)
+                    },
                     &mut color_buf,
                 );
             }
         }
 
-        // 屏幕空间深度边缘光后处理（仅在实心区域叠加，杜绝半透明发丝白边）
+        // 屏幕空间深度边缘光后处理（仅在实心外轮廓或大层次落差叠加，严格保护眼睛/五官免受内部白边洗白）
         if !depth_buf.is_empty() && preview_25d.rim_strength > 1e-4 {
             let lxy_len = light_dir[0].hypot(light_dir[1]).max(1e-4);
             let step_x = (light_dir[0] / lxy_len) * preview_25d.rim_radius_px.clamp(0.5, 6.0);
@@ -1160,6 +1175,9 @@ impl CpuRasterizer {
                 let srow_off = sy * w;
                 for px in 0..w {
                     let idx = row_off + px;
+                    if !rim_protect_buf.is_empty() && rim_protect_buf[idx] {
+                        continue;
+                    }
                     let fg = color_buf[idx];
                     if fg[3] <= 0.55 {
                         continue;
@@ -1171,10 +1189,14 @@ impl CpuRasterizer {
                     let sx = ((px as f32 + step_x).round() as isize).clamp(0, w as isize - 1) as usize;
                     let nb_d = depth_buf[srow_off + sx];
                     let drop = cur_d - nb_d;
-                    if drop > 0.015 {
+                    // 外部剪影边缘 (nb_d <= 0.02) 允许完整边缘光；角色内部相邻图层间严格提高门槛并收敛，杜绝脸部/衣物内部白雾
+                    let is_outer_silhouette = nb_d <= 0.02;
+                    let min_drop = if is_outer_silhouette { 0.015 } else { 0.18 };
+                    let inner_scale = if is_outer_silhouette { 1.0 } else { 0.28 };
+                    if drop > min_drop {
                         let solid_gate = smoothstep_f32(0.55, 0.92, fg[3]);
-                        let edge = smoothstep_f32(0.015, 0.095, drop);
-                        let rw = (edge * solid_gate * rim_str * 0.58).clamp(0.0, 0.85);
+                        let edge = smoothstep_f32(min_drop, min_drop + 0.12, drop);
+                        let rw = (edge * solid_gate * rim_str * 0.52 * inner_scale).clamp(0.0, 0.78);
                         if rw > 1e-4 {
                             let inv_a = 1.0 / fg[3];
                             let sr = (fg[0] * inv_a).clamp(0.0, 1.0);
@@ -1566,6 +1588,7 @@ fn rasterize_mesh_color_ext(
     chin_cast_buf: Option<&[f32]>,
     mut eye_stencil_buf: Option<&mut [bool]>,
     mut depth_buf: Option<&mut [f32]>,
+    mut rim_protect_buf: Option<&mut [bool]>,
     color_buf: &mut [[f32; 4]],
 ) {
     let has_tint = (mul[0] - 1.0).abs() > 1e-4
@@ -1583,6 +1606,27 @@ fn rasterize_mesh_color_ext(
     let is_iris = semantic.is_eye_iris() || semantic.is_eye_pupil();
     let is_eye_white = semantic.is_eye_white() || semantic.is_eye_sclera_shadow();
     let marks_eye_stencil = is_iris || is_eye_white || semantic.is_eye_highlight();
+    let is_facial_detail_no_rim = is_iris
+        || is_eye_white
+        || semantic.is_eye_lash()
+        || semantic.is_eye_highlight()
+        || semantic.is_eyebrow()
+        || semantic.is_eyelid_skin()
+        || semantic.is_eyelid_crease()
+        || semantic.is_mouth_skin()
+        || semantic.is_teeth()
+        || matches!(
+            semantic,
+            SemanticPart::Blush
+                | SemanticPart::Nose
+                | SemanticPart::MouthInterior
+                | SemanticPart::MouthLip
+                | SemanticPart::Tongue
+        );
+    let preserve_vivid_pigment = is_iris
+        || semantic.is_eye_highlight()
+        || semantic.is_eye_lash()
+        || semantic == SemanticPart::Blush;
     let is_skin = matches!(
         semantic,
         SemanticPart::Face
@@ -1758,50 +1802,54 @@ fn rasterize_mesh_color_ext(
                                     sdf_threshold + sdf_soft,
                                     sdf_val,
                                 ) * ao;
+                                // Face SDF 仅对暗面施加通透柔影，严格不抬亮/不漂白受光侧肤色与腮红！
+                                // 当光源靠近正前方向时自然收敛，确保 0° 正面 100% 还原原画质感。
+                                let side_light_gate = smoothstep_f32(0.18, 0.72, light_xz[0].abs());
+                                let eff_sdf_str = face_sdf_str * (0.25 + 0.75 * side_light_gate);
                                 let edge_d = (sdf_val - sdf_threshold) / (sdf_soft * 1.45).max(0.02);
                                 let sss_band = (-edge_d * edge_d).exp();
                                 let st = cfg_25d.shadow_tint;
                                 let f_tint = [
-                                    st[0] * 0.65 + 0.894 * 0.35,
-                                    st[1] * 0.65 + 0.780 * 0.35,
-                                    st[2] * 0.65 + 0.855 * 0.35,
+                                    st[0] * 0.65 + 0.905 * 0.35,
+                                    st[1] * 0.65 + 0.800 * 0.35,
+                                    st[2] * 0.65 + 0.865 * 0.35,
                                 ];
-                                let lift = 1.0 + 0.06 * light_xz[1].max(0.0);
-                                let sss_rgb = [
-                                    0.910 * 0.55 + 0.894 * 0.45,
-                                    0.604 * 0.55 + 0.549 * 0.45,
-                                    0.510 * 0.55 + 0.620 * 0.45,
-                                ];
-                                let sss_w = sss_band * 0.28 * face_sdf_str;
+                                let sss_rgb = [0.99, 0.91, 0.88];
+                                let sss_w = sss_band * 0.22 * eff_sdf_str;
                                 let apply_face = |val: f32, ft: f32, sss_c: f32| -> f32 {
-                                    let sh = val * (1.0 + (ft - 1.0) * 0.82);
-                                    let lt = (val * lift).clamp(0.0, 1.0);
+                                    let sh = val * (1.0 + (ft - 1.0) * 0.75);
+                                    let lt = val;
                                     let mut res = sh + (lt - sh) * sdf_lit;
-                                    res = res * (1.0 - sss_w) + (res * sss_c * 1.18) * sss_w;
-                                    (val + (res.clamp(0.0, 1.0) - val) * face_sdf_str)
+                                    res = res * (1.0 - sss_w) + (res * sss_c).min(val) * sss_w;
+                                    (val + (res.clamp(0.0, 1.0) - val) * eff_sdf_str)
                                         .clamp(0.0, 1.0)
                                 };
                                 sr = apply_face(sr, f_tint[0], sss_rgb[0]);
                                 sg = apply_face(sg, f_tint[1], sss_rgb[1]);
                                 sb = apply_face(sb, f_tint[2], sss_rgb[2]);
                             }
-                        } else {
+                        } else if !preserve_vivid_pigment {
                             let toon_str = cfg_25d.toon_strength.clamp(0.0, 1.0);
                             if toon_str > 1e-4 {
                                 let soft = cfg_25d.toon_softness.max(0.03);
                                 let mat_scale = if is_eye_white {
-                                    0.35
+                                    0.25
                                 } else if is_skin {
-                                    0.78
+                                    0.65
                                 } else {
-                                    1.0
+                                    0.85
                                 };
                                 let ramp = smoothstep_f32(-soft, soft, ndotl + 0.06) * ao;
                                 let st = cfg_25d.shadow_tint;
-                                let lift = 1.0 + 0.14 * ndotl.max(0.0);
+                                // 皮肤与眼白受光面严格不抬亮 (1.0)，避免白皙肌肤/腮红冲白失真
+                                let lift = if is_skin || is_eye_white {
+                                    1.0
+                                } else {
+                                    1.0 + 0.04 * ndotl.max(0.0)
+                                };
                                 let blend = toon_str * mat_scale;
                                 let shade_c = |val: f32, tint: f32| -> f32 {
-                                    let sh = val * (1.0 + (tint - 1.0) * 0.85);
+                                    let sh = val * (1.0 + (tint - 1.0) * 0.80);
                                     let lt = (val * lift).clamp(0.0, 1.0);
                                     let res = sh + (lt - sh) * ramp;
                                     (val + (res - val) * blend).clamp(0.0, 1.0)
@@ -1853,13 +1901,14 @@ fn rasterize_mesh_color_ext(
                             sb = (sb + (1.0 - sb) * w_ring).clamp(0.0, 1.0);
                         }
                         if is_iris && cfg_25d.iris_cornea_gloss > 1e-4 {
-                            let lower_arc = smoothstep_f32(0.10, 0.75, ucy)
-                                * smoothstep_f32(0.98, 0.38, r2.sqrt());
+                            // 同色相克制下弧透明折射：严禁混入泛青白雾洗白玫瑰粉/金瞳饱和度！
+                            let lower_arc = smoothstep_f32(0.28, 0.82, ucy)
+                                * smoothstep_f32(0.95, 0.45, r2.sqrt());
                             let gw =
-                                (lower_arc * cfg_25d.iris_cornea_gloss * 0.35).clamp(0.0, 0.65);
-                            sr = (sr + (0.90 - sr * 0.5) * gw).clamp(0.0, 1.0);
-                            sg = (sg + (0.96 - sg * 0.5) * gw).clamp(0.0, 1.0);
-                            sb = (sb + (1.0 - sb * 0.5) * gw).clamp(0.0, 1.0);
+                                (lower_arc * cfg_25d.iris_cornea_gloss * 0.14).clamp(0.0, 0.18);
+                            sr = (sr + sr * (1.0 - sr) * gw).clamp(0.0, 1.0);
+                            sg = (sg + sg * (1.0 - sg) * gw).clamp(0.0, 1.0);
+                            sb = (sb + sb * (1.0 - sb) * gw).clamp(0.0, 1.0);
                         }
                     }
                     let new_a = src[3] * mul[3];
@@ -1871,7 +1920,7 @@ fn rasterize_mesh_color_ext(
                     if marks_eye_stencil && src[3] * factor > 0.25 {
                         eye_st[idx] = true;
                     } else if is_hair_front_bang && eye_st[idx] {
-                        factor *= hair_eye_alpha;
+                        factor *= (hair_eye_alpha * 0.72).clamp(0.15, 0.62);
                     }
                 }
                 let sr = src[0] * factor;
@@ -1880,6 +1929,12 @@ fn rasterize_mesh_color_ext(
                 let sa = (src[3] * factor).clamp(0.0, 1.0);
                 if sa <= 1e-5 {
                     continue;
+                }
+
+                if let Some(rp) = rim_protect_buf.as_deref_mut() {
+                    if sa >= 0.35 && !matches!(mesh.blend_mode, BlendMode::Add | BlendMode::Multiply) {
+                        rp[idx] = is_facial_detail_no_rim;
+                    }
                 }
 
                 if let Some(db) = depth_buf.as_deref_mut() {
