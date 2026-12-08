@@ -227,17 +227,29 @@ function normalizeImageBlock(b) {
   return null;
 }
 
-/** 把通用内容块归一化为 OpenAI chat.completions 消息数组（兼容 string 与多模态块）。 */
-export function toOpenAIMessages(messages) {
+/** 把通用内容块归一化为 OpenAI chat.completions 消息数组（兼容 string 与多模态块，并透传同轮 reasoning_content）。 */
+export function toOpenAIMessages(messages, { stripReasoningContent = false } = {}) {
   const out = [];
   for (const m of (messages || [])) {
     if (!m) continue;
-    if (!Array.isArray(m.content)) {
-      out.push(m);
+    const { __thinking, reasoning_content: rawRc, ...cleanBase } = m;
+    const inTurnRc = !stripReasoningContent && m.role === 'assistant'
+      ? (typeof rawRc === 'string' && rawRc
+          ? rawRc
+          : (__thinking && __thinking.protocol === 'openai' && typeof __thinking.reasoningContent === 'string' && __thinking.reasoningContent
+              ? __thinking.reasoningContent
+              : ''))
+      : '';
+    const extraRc = inTurnRc ? { reasoning_content: inTurnRc } : {};
+
+    if (!Array.isArray(cleanBase.content)) {
+      out.push(inTurnRc || __thinking !== undefined || (stripReasoningContent && rawRc !== undefined)
+        ? { ...cleanBase, ...extraRc }
+        : m);
       continue;
     }
     const parts = [];
-    for (const b of m.content) {
+    for (const b of cleanBase.content) {
       if (!b) continue;
       if (b.type === 'text') {
         if (b.text != null) parts.push({ type: 'text', text: String(b.text) });
@@ -249,7 +261,8 @@ export function toOpenAIMessages(messages) {
       }
     }
     out.push({
-      ...m,
+      ...cleanBase,
+      ...extraRc,
       content: parts.length === 1 && parts[0].type === 'text' ? parts[0].text : parts,
     });
   }
@@ -368,9 +381,10 @@ async function* sseEvents(resp) {
 /**
  * OpenAI 形状的 messages → Anthropic 的 { system, messages }。
  * ① system 不是一条 message，是顶层字段；
- * ② 相邻同角色消息必须合并；支持 text + image base64 / url。
+ * ② 相邻同角色消息必须合并；支持 text + image base64 / url；
+ * ③ 同轮内存态带有效签名的 thinking / redacted_thinking 块原序置于 tool_use 之前（无签名不伪造）。
  */
-export function toAnthropicMessages(messages) {
+export function toAnthropicMessages(messages, { includeThinking = true } = {}) {
   const sysParts = [];
   const out = [];
   const push = (role, blocks) => {
@@ -392,6 +406,16 @@ export function toAnthropicMessages(messages) {
 
     if (m.role === 'assistant') {
       const blocks = [];
+      if (includeThinking && m.__thinking && m.__thinking.protocol === 'anthropic' && Array.isArray(m.__thinking.blocks)) {
+        for (const blk of m.__thinking.blocks) {
+          if (!blk || typeof blk !== 'object') continue;
+          if (blk.type === 'thinking' && typeof blk.signature === 'string' && blk.signature) {
+            blocks.push({ type: 'thinking', thinking: String(blk.thinking || ''), signature: blk.signature });
+          } else if (blk.type === 'redacted_thinking' && typeof blk.data === 'string' && blk.data) {
+            blocks.push({ type: 'redacted_thinking', data: blk.data });
+          }
+        }
+      }
       const t = typeof m.content === 'string' ? m.content : '';
       if (t) blocks.push({ type: 'text', text: t });
       for (const c of (Array.isArray(m.tool_calls) ? m.tool_calls : [])) {
@@ -478,6 +502,7 @@ export function toGeminiRequest(messages, tools, opts = {}) {
   // ★ 包尾：作为最后一条 user 接在正文后（与前一个 user 回合合并成最后一个 part），systemInstruction 只含正文
   const composed = attachRuntimeTail(messages || [], opts.runtimeTail);
 
+  const effForParts = normalizeReasoningEffort(opts.reasoningEffort);
   for (const m of composed.messages) {
     if (!m) continue;
     if (m.role === 'system') {
@@ -490,14 +515,35 @@ export function toGeminiRequest(messages, tools, opts = {}) {
 
     if (m.role === 'assistant') {
       const parts = [];
+      const gThink = (effForParts !== 'off' && m.__thinking && m.__thinking.protocol === 'gemini')
+        ? m.__thinking
+        : null;
+      if (gThink && Array.isArray(gThink.thoughtParts)) {
+        for (const tp of gThink.thoughtParts) {
+          if (!tp || typeof tp !== 'object') continue;
+          const part = { thought: true };
+          if (typeof tp.text === 'string' && tp.text) part.text = tp.text;
+          if (typeof tp.thoughtSignature === 'string' && tp.thoughtSignature) {
+            part.thoughtSignature = tp.thoughtSignature;
+          }
+          if (part.text || part.thoughtSignature) parts.push(part);
+        }
+      }
       const t = typeof m.content === 'string' ? m.content : '';
       if (t) parts.push({ text: t });
+      const callSigs = (gThink && gThink.callSignatures && typeof gThink.callSignatures === 'object')
+        ? gThink.callSignatures
+        : null;
       for (const c of (Array.isArray(m.tool_calls) ? m.tool_calls : [])) {
         const fn = (c && c.function) || {};
         let args = {};
         try { args = fn.arguments ? JSON.parse(fn.arguments) : {}; } catch { args = { __raw: String(fn.arguments || '') }; }
         if (c.id && fn.name) callNames.set(c.id, fn.name);
-        parts.push({ functionCall: { name: fn.name || '', args } });
+        const fcPart = { functionCall: { name: fn.name || '', args } };
+        if (callSigs && c.id && typeof callSigs[c.id] === 'string' && callSigs[c.id]) {
+          fcPart.thoughtSignature = callSigs[c.id];
+        }
+        parts.push(fcPart);
       }
       push('model', parts);
       continue;
@@ -728,6 +774,8 @@ export class LlmClient {
 
   /** 拒收「工具结果 → user」的严格模板端点（地址 + 模型）；记住后包尾直接并进工具结果，不再先吃一次 400。 */
   #strictTailTemplates = new Set();
+  /** 拒收输入消息里带 reasoning_content 的 OpenAI 兼容端点（地址 + 模型）；记住后直接剥离不再吃 400。 */
+  #noInputReasoningContent = new Set();
 
   /** 拒收 `reasoning_effort` 参数的端点（地址 + 模型）；记住后不再发送该字段，避免每轮先吃一次 400。 */
   #noReasoningEffortEndpoints = new Set();
@@ -1118,7 +1166,8 @@ export class LlmClient {
     const prof = profOverride || this.resolveProfile();
     // ★ 包尾：请求 = 正文 + 包尾，按记下的包尾起点一次切开 —— 正文原样转换，包尾单独接在最后
     const req = attachRuntimeTail(messages, prof.runtimeTail);
-    const wireMessages = toOpenAIMessages(cutRuntimeTail(req.messages, req.tailStart));
+    const stripReasoningContent = this.#noInputReasoningContent.has(strictTemplateKey(prof));
+    const wireMessages = toOpenAIMessages(cutRuntimeTail(req.messages, req.tailStart), { stripReasoningContent });
     const tailPlacement = req.tail ? appendTailToOpenAIMessages(wireMessages, req.tail.text) : null;
     const body = {
       model: prof.model,
@@ -1221,31 +1270,49 @@ export class LlmClient {
       }
     }
 
-    // ★ 兼容中转站与严格官方端点优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key 报 400，
+    // ★ 兼容中转站与严格官方端点优雅降级：若上游不支持 stream_options / reasoning_effort / thinking / prompt_cache_key / 输入 reasoning_content 报 400，
     //   精确剥离不支持的扩展字段（DeepSeek reasoning_effort 单独报 400 时先回退为 thinking:{type:'enabled'}，若仍 400 再彻底剥离）；
-    //   若剥离 reasoning_effort 后成功，按「地址 + 模型」记住避免后续每轮先吃一次 400，绝不让用户对话直接报错失败。
+    //   若剥离 reasoning_effort 或输入 reasoning_content 后成功，按「地址 + 模型」记住避免后续每轮先吃一次 400，绝不让用户对话直接报错失败。
     let fallbackToThinkingTried = false;
     let strippedReasoningEffort = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (resp.ok || resp.status !== 400) break;
-      if (!(body.stream_options || body.thinking || body.prompt_cache_key || body.reasoning_effort)) break;
+      const hasInputReasoning = Array.isArray(body.messages)
+        && body.messages.some((m) => m && typeof m.reasoning_content === 'string' && m.reasoning_content.length > 0);
+      if (!(body.stream_options || body.thinking || body.prompt_cache_key || body.reasoning_effort || hasInputReasoning)) break;
       const errText = await resp.text().catch(() => '');
       const retryBody = { ...body };
       const hadThinking = Boolean(retryBody.thinking);
       let stripped = false;
+      let strippedInputReasoning = false;
       const mentionsStreamOptions = /stream_options|include_usage/i.test(errText);
       const mentionsThinking = /thinking/i.test(errText);
       const mentionsReasoningEffort = /reasoning_effort|reasoning\s+effort/i.test(errText);
+      const mentionsReasoningContent = /reasoning_content/i.test(errText);
       const mentionsPromptCacheKey = /prompt_cache_key/i.test(errText);
       const hasNamedExt = Boolean(
         (retryBody.stream_options && mentionsStreamOptions)
         || (hadThinking && mentionsThinking)
         || (retryBody.reasoning_effort && mentionsReasoningEffort)
+        || (hasInputReasoning && mentionsReasoningContent)
         || (retryBody.prompt_cache_key && mentionsPromptCacheKey)
       );
       const genericUnknown = /unknown|unrecognized|extra_forbidden|not\s+supported|unsupported|invalid\s+param|unexpected/i.test(errText);
       const wildcardStrip = !hasNamedExt && genericUnknown;
 
+      const stripBodyInputReasoning = () => {
+        retryBody.messages = (retryBody.messages || []).map((m) => {
+          if (!m || m.reasoning_content === undefined) return m;
+          const { reasoning_content: _rc, ...rest } = m;
+          return rest;
+        });
+        stripped = true;
+        strippedInputReasoning = true;
+      };
+
+      if (hasInputReasoning && (mentionsReasoningContent || wildcardStrip)) {
+        stripBodyInputReasoning();
+      }
       if (retryBody.stream_options && (mentionsStreamOptions || wildcardStrip)) {
         delete retryBody.stream_options;
         stripped = true;
@@ -1278,18 +1345,23 @@ export class LlmClient {
         delete retryBody.prompt_cache_key;
         stripped = true;
       }
-      if (!stripped && (retryBody.stream_options || retryBody.thinking || retryBody.reasoning_effort || retryBody.prompt_cache_key)) {
+      if (!stripped && (retryBody.stream_options || retryBody.thinking || retryBody.reasoning_effort || retryBody.prompt_cache_key || hasInputReasoning)) {
         // 某些简陋网关只返回 "bad request" 而不指明字段名，仍优雅去掉全部扩展字段重试一次
         if (retryBody.reasoning_effort) strippedReasoningEffort = true;
         delete retryBody.stream_options;
         delete retryBody.reasoning_effort;
         delete retryBody.thinking;
         delete retryBody.prompt_cache_key;
+        if (hasInputReasoning) stripBodyInputReasoning();
         stripped = true;
       }
       if (stripped) {
         body = retryBody;
         resp = await fetch(url, fetchOpts(body));
+        if (resp.ok && strippedInputReasoning) {
+          if (this.#noInputReasoningContent.size >= 64) this.#noInputReasoningContent.clear();
+          this.#noInputReasoningContent.add(strictTemplateKey(prof));
+        }
       } else {
         throw new Error('LLM HTTP 400: ' + providerErrorExcerpt(errText));
       }
@@ -1318,7 +1390,12 @@ export class LlmClient {
         try { args = raw ? JSON.parse(raw) : {}; } catch { args = { __raw: raw }; }
         return { id: tc.id || ('call_' + Math.random().toString(36).slice(2, 10)), name: tc.function ? tc.function.name : '', args };
       });
-      return { text, reasoning, toolCalls };
+      return {
+        text,
+        reasoning,
+        toolCalls,
+        ...(reasoning ? { thinkingPayload: { protocol: 'openai', reasoningContent: reasoning } } : {}),
+      };
     }
 
     let text = '';
@@ -1375,7 +1452,12 @@ export class LlmClient {
       return { id: c.id || ('call_' + Math.random().toString(36).slice(2, 10)), name: c.name, args };
     });
 
-    return { text, reasoning, toolCalls };
+    return {
+      text,
+      reasoning,
+      toolCalls,
+      ...(reasoning ? { thinkingPayload: { protocol: 'openai', reasoningContent: reasoning } } : {}),
+    };
   }
 
   /**
@@ -1394,10 +1476,11 @@ export class LlmClient {
       promptCache: this.promptCache,
     };
     const enableCache = prof.promptCache !== false && this.promptCache !== false;
+    const eff = normalizeReasoningEffort(prof.reasoningEffort);
     // ★ 包尾作为最后一条 user 接在正文后：toAnthropicMessages 会把它并进前一条 user（工具结果之后的文本块）
     //   或单独成一条 user，角色交替始终合法，且包尾永远是最后一条消息的最后一个块。
     const req = attachRuntimeTail(messages, prof.runtimeTail);
-    const { system, messages: rawMsgs } = toAnthropicMessages(req.messages);
+    const { system, messages: rawMsgs } = toAnthropicMessages(req.messages, { includeThinking: eff !== 'off' });
 
     // 拷贝消息并打 ephemeral 断点 3
     const msgs = rawMsgs.map((m) => ({
@@ -1420,7 +1503,6 @@ export class LlmClient {
       }
     }
 
-    const eff = normalizeReasoningEffort(prof.reasoningEffort);
     const budgetTokens = (eff && eff !== 'off' && Object.prototype.hasOwnProperty.call(ANTHROPIC_THINKING_BUDGETS, eff))
       ? ANTHROPIC_THINKING_BUDGETS[eff]
       : 0;
@@ -1536,6 +1618,8 @@ export class LlmClient {
           json: '',
           text: b.text || '',
           thinking: b.thinking || '',
+          signature: b.signature || '',
+          data: b.data || '',
         });
         if (b.type === 'text' && b.text) {
           text += b.text;
@@ -1551,9 +1635,9 @@ export class LlmClient {
         const d = j.delta || {};
         let rec = blocks.get(idx);
         // ★ 2026-12-02 P0 修复：部分中转网关会省略 content_block_start 直接发 content_block_delta。
-        //   懒初始化当前 block（支持 text_delta / thinking_delta / input_json_delta），绝不静默吞字！
+        //   懒初始化当前 block（支持 text_delta / thinking_delta / signature_delta / input_json_delta），绝不静默吞字！
         if (!rec) {
-          const inferredType = d.type === 'thinking_delta'
+          const inferredType = (d.type === 'thinking_delta' || d.type === 'signature_delta')
             ? 'thinking'
             : (d.type === 'input_json_delta' ? 'tool_use' : 'text');
           rec = {
@@ -1563,6 +1647,8 @@ export class LlmClient {
             json: '',
             text: '',
             thinking: '',
+            signature: '',
+            data: '',
           };
           blocks.set(idx, rec);
         }
@@ -1579,20 +1665,35 @@ export class LlmClient {
           reasoning += s;
           rec.thinking = (rec.thinking || '') + s;
           if (s && onDelta) onDelta({ type: 'reasoning', delta: s });
+        } else if (d.type === 'signature_delta') {
+          if (!rec.type) rec.type = 'thinking';
+          rec.signature = (rec.signature || '') + (d.signature || '');
         }
         continue;
       }
     }
 
     const toolCalls = [];
-    for (const rec of blocks.values()) {
-      if (rec.type !== 'tool_use') continue;
-      let args = {};
-      try { args = rec.json ? JSON.parse(rec.json) : {}; }
-      catch { args = { __raw: rec.json }; }
-      toolCalls.push({ id: rec.id || ('toolu_' + Math.random().toString(36).slice(2, 10)), name: rec.name, args });
+    const thinkingBlocks = [];
+    const orderedBlocks = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+    for (const rec of orderedBlocks) {
+      if (rec.type === 'thinking' && rec.signature) {
+        thinkingBlocks.push({ type: 'thinking', thinking: rec.thinking || '', signature: rec.signature });
+      } else if (rec.type === 'redacted_thinking' && rec.data) {
+        thinkingBlocks.push({ type: 'redacted_thinking', data: rec.data });
+      } else if (rec.type === 'tool_use') {
+        let args = {};
+        try { args = rec.json ? JSON.parse(rec.json) : {}; }
+        catch { args = { __raw: rec.json }; }
+        toolCalls.push({ id: rec.id || ('toolu_' + Math.random().toString(36).slice(2, 10)), name: rec.name, args });
+      }
     }
-    return { text, reasoning, toolCalls };
+    return {
+      text,
+      reasoning,
+      toolCalls,
+      ...(thinkingBlocks.length ? { thinkingPayload: { protocol: 'anthropic', blocks: thinkingBlocks } } : {}),
+    };
   }
 
   async #chatGemini(messages, tools, onDelta, prof, usageAcc = null) {
@@ -1617,35 +1718,85 @@ export class LlmClient {
     let text = '';
     let reasoning = '';
     const toolCalls = [];
+    const geminiThoughtParts = [];
+    const geminiCallSignatures = {};
+    let hasGeminiSignature = false;
 
     const consumeCandidate = (cand) => {
       const parts = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts : [];
       for (const p of parts) {
         if (!p) continue;
-        if (typeof p.text === 'string' && p.text) {
-          if (p.thought) {
-            reasoning += p.text;
-            if (onDelta) onDelta({ type: 'reasoning', delta: p.text });
-          } else {
-            text += p.text;
-            if (onDelta) onDelta({ type: 'text', delta: p.text });
+        const sig = typeof p.thoughtSignature === 'string' && p.thoughtSignature ? p.thoughtSignature : '';
+        if (p.thought) {
+          const piece = typeof p.text === 'string' ? p.text : '';
+          if (piece) {
+            reasoning += piece;
+            if (onDelta) onDelta({ type: 'reasoning', delta: piece });
           }
+          const lastTp = geminiThoughtParts.length ? geminiThoughtParts[geminiThoughtParts.length - 1] : null;
+          if (lastTp && !lastTp.thoughtSignature) {
+            lastTp.text += piece;
+            if (sig) {
+              lastTp.thoughtSignature = sig;
+              hasGeminiSignature = true;
+            }
+          } else if (piece || sig) {
+            geminiThoughtParts.push({
+              thought: true,
+              text: piece,
+              ...(sig ? { thoughtSignature: sig } : {}),
+            });
+            if (sig) hasGeminiSignature = true;
+          }
+          continue;
+        }
+        if (typeof p.text === 'string' && p.text) {
+          text += p.text;
+          if (onDelta) onDelta({ type: 'text', delta: p.text });
         }
         if (p.functionCall && p.functionCall.name) {
+          const callId = 'gcall_' + Math.random().toString(36).slice(2, 10);
           toolCalls.push({
-            id: 'gcall_' + Math.random().toString(36).slice(2, 10),
+            id: callId,
             name: p.functionCall.name,
             args: p.functionCall.args && typeof p.functionCall.args === 'object' ? p.functionCall.args : {},
           });
+          if (sig) {
+            geminiCallSignatures[callId] = sig;
+            hasGeminiSignature = true;
+          }
+        } else if (sig) {
+          const lastTp = geminiThoughtParts.length ? geminiThoughtParts[geminiThoughtParts.length - 1] : null;
+          if (lastTp && !lastTp.thoughtSignature) {
+            lastTp.thoughtSignature = sig;
+          } else {
+            geminiThoughtParts.push({ thought: true, text: '', thoughtSignature: sig });
+          }
+          hasGeminiSignature = true;
         }
       }
     };
+
+    const buildGeminiResult = () => ({
+      text,
+      reasoning,
+      toolCalls,
+      ...(hasGeminiSignature
+        ? {
+            thinkingPayload: {
+              protocol: 'gemini',
+              thoughtParts: geminiThoughtParts,
+              callSignatures: geminiCallSignatures,
+            },
+          }
+        : {}),
+    });
 
     if (!this.stream) {
       const j = await resp.json();
       if (j && j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata, usageAcc);
       consumeCandidate(j && j.candidates && j.candidates[0]);
-      return { text, reasoning, toolCalls };
+      return buildGeminiResult();
     }
 
     for await (const frame of sseEvents(resp)) {
@@ -1657,7 +1808,7 @@ export class LlmClient {
       if (j.usageMetadata) this.#recordUsage('gemini', j.usageMetadata, usageAcc);
       if (Array.isArray(j.candidates) && j.candidates[0]) consumeCandidate(j.candidates[0]);
     }
-    return { text, reasoning, toolCalls };
+    return buildGeminiResult();
   }
 
   /**
@@ -1689,11 +1840,12 @@ export class LlmClient {
   }
 }
 
-/** 非流式 Anthropic 响应 → 与流式同一个返回形状 */
+/** 非流式 Anthropic 响应 → 与流式同一个返回形状（保留 thinking 签名块与 redacted_thinking 原序） */
 export function fromAnthropicMessage(j, onDelta) {
   let text = '';
   let reasoning = '';
   const toolCalls = [];
+  const thinkingBlocks = [];
   for (const b of ((j && j.content) || [])) {
     if (!b) continue;
     if (b.type === 'text') {
@@ -1702,9 +1854,21 @@ export function fromAnthropicMessage(j, onDelta) {
     } else if (b.type === 'thinking') {
       reasoning += b.thinking || '';
       if (b.thinking && onDelta) onDelta({ type: 'reasoning', delta: b.thinking });
+      if (typeof b.signature === 'string' && b.signature) {
+        thinkingBlocks.push({ type: 'thinking', thinking: b.thinking || '', signature: b.signature });
+      }
+    } else if (b.type === 'redacted_thinking') {
+      if (typeof b.data === 'string' && b.data) {
+        thinkingBlocks.push({ type: 'redacted_thinking', data: b.data });
+      }
     } else if (b.type === 'tool_use') {
       toolCalls.push({ id: b.id, name: b.name, args: b.input || {} });
     }
   }
-  return { text, reasoning, toolCalls };
+  return {
+    text,
+    reasoning,
+    toolCalls,
+    ...(thinkingBlocks.length ? { thinkingPayload: { protocol: 'anthropic', blocks: thinkingBlocks } } : {}),
+  };
 }
