@@ -16,11 +16,20 @@ import { estimateTokens } from './context-budget.mjs';
 import {
   prepareHarnessContext,
   compactNativeSession,
+  compactNativeSessionAsync,
   canonicalizeTools,
   computePrefixFingerprint,
   analyzePrefixCacheStability,
 } from './context-manager.mjs';
 import { normalizeReasoningEffort } from '../llm/providers.mjs';
+import {
+  resolveEffectiveContextWindow,
+  computeEffectiveContextBudget,
+  isContextLengthOverflowError,
+} from '../llm/context-window.mjs';
+import { createTokenUsageCalibrator } from '../llm/token-estimate.mjs';
+import { TIME_AWARENESS_MANUAL_NOTE, formatCheckpointTailAge } from './checkpoint-timeline.mjs';
+import { syncSessionThreads } from './session-threads.mjs';
 import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
@@ -610,7 +619,7 @@ export class AgentLoop {
       slotPersona = personaParts.join('\n\n');
     }
 
-    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议（桌宠陪伴轨使用静态冻结口语协议 + Few-shot，严禁变动）
+    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议 + 时间连续性协议（桌宠陪伴轨使用静态冻结口语协议 + Few-shot，严禁变动）
     let slotManual = '';
     if (comp && comp.slotManualText) {
       slotManual = String(comp.slotManualText);
@@ -624,7 +633,7 @@ export class AgentLoop {
       const toolLogNote = reg && reg.tools && reg.tools.has('tool_log_read')
         ? '\n\n' + TOOL_LOG_READ_MANUAL_NOTE
         : '';
-      slotManual = base + toolLine + toolLogNote;
+      slotManual = base + toolLine + toolLogNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
     }
 
     // Slot ③ index：慢变会话索引 / 调用方给的规则上下文（严禁实时时钟/水位/记忆召回）
@@ -676,7 +685,22 @@ export class AgentLoop {
       try {
         const { renderContext, usedTokens } = this.__ctxMod || {};
         if (renderContext) {
-          dynParts.push('===== 此刻 =====\n' + renderContext({
+          const effWin = resolveEffectiveContextWindow({ config: this.config, llm: this.llm });
+          const ckptAgeLine = (() => {
+            try {
+              const recentFrames = this.store && typeof this.store.recent === 'function'
+                ? this.store.recent(sessionId, 80)
+                : [];
+              for (let i = recentFrames.length - 1; i >= 0; i--) {
+                const rf = recentFrames[i];
+                if (rf && rf.type === (FRAME.SUMMARY || 'summary') && rf.kind === 'native-checkpoint') {
+                  return formatCheckpointTailAge(rf, selfEnv.at);
+                }
+              }
+            } catch { /* ignore */ }
+            return '';
+          })();
+          const ctxBlock = renderContext({
             at: selfEnv.at,
             idleMs: this.__idleMs,
             usedTokens: (() => {
@@ -686,9 +710,10 @@ export class AgentLoop {
               }
               return usedTokens ? usedTokens(this.store, sessionId, p) : undefined;
             })(),
-            windowTokens: (this.config && this.config.context && this.config.context.windowTokens) || 1048576,
+            windowTokens: effWin.contextWindow || (this.config && this.config.context && this.config.context.windowTokens) || 128000,
             watermark: this.config && this.config.context && this.config.context.watermark,
-          }));
+          });
+          dynParts.push('===== 此刻 =====\n' + (ckptAgeLine ? ctxBlock + '\n' + ckptAgeLine : ctxBlock));
         }
       } catch { /* ignore */ }
       dynamicCtx = dynParts.filter((s) => s && String(s).trim()).join('\n\n');
@@ -1347,9 +1372,12 @@ export class AgentLoop {
 
     const ctxCfg = (this.config && this.config.context) || {};
     const maxFramesCfg = ctxCfg.maxFrames || 60;
-    const maxTokensCfg = Number(turnOpts && turnOpts.maxTokens) > 0
-      ? Number(turnOpts.maxTokens)
-      : (ctxCfg.maxTokens || 40000);
+    const explicitTurnBudget = Number(turnOpts && turnOpts.maxTokens) > 0 ? Number(turnOpts.maxTokens) : null;
+    const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Number(ctxCfg.maxTokens) : null;
+    const checkpointBaseCfg = (ctxCfg.checkpoint && typeof ctxCfg.checkpoint === 'object') ? ctxCfg.checkpoint : {};
+    if (!this.__tokenCalibrator) this.__tokenCalibrator = createTokenUsageCalibrator();
+    let prevStepMessages = null;
+    let prevStepBudget = null;
     const keepTailCfg = Number(turnOpts && turnOpts.keepTailFrames) > 0
       ? Number(turnOpts.keepTailFrames)
       : (ctxCfg.keepTailFrames || 12);
@@ -1604,12 +1632,29 @@ export class AgentLoop {
         ? turnOpts.latestImages
         : null;
 
-      // ★ 六槽位 Turn-Fold / Sticky-Epoch 上下文准备：
-      //   - 当轮进行中展开工具原文（超 32KB 封顶）+ 内存态同轮思考块/签名；
-      //   - 过往回合折成紧凑 TOOL_REF 指针 + 字段级入参折叠 + 轮询 Supersede 压单行；
-      //   - 活跃 Swarm/Committee/Job 生命周期锁保护契约字段不折，终态自动解锁；
-      //   - 包尾模式：prepared.messages 只是正文（只追加），临时注入全部在 prepared.runtimeTail
-      const prepared = prepareHarnessContext({
+      // ★ 按当前模型有效窗口动态计算本步预算（用户手动指定 > 上游接口自动拉取 > 内置预设 > 默认 1M）
+      const stepWinInfo = resolveEffectiveContextWindow({
+        config: this.config,
+        llm: this.llm,
+        providerId: effectiveProfile.id,
+        modelId: effectiveProfile.model,
+      });
+      const stepBudgetCalc = computeEffectiveContextBudget({
+        contextWindow: stepWinInfo.contextWindow,
+        maxOutputTokens: Number(effectiveProfile.maxTokens) || Number(this.config?.llm?.maxTokens) || 4096,
+        userMaxTokens: explicitTurnBudget ?? explicitCfgBudget,
+        budgetRatio: ctxCfg.budgetRatio,
+        safetyMargin: ctxCfg.safetyMargin,
+      });
+      const stepBudgetTokens = stepBudgetCalc.budgetTokens;
+      const timelineBudgetScale = Math.min(2.0, Math.max(1.0, stepWinInfo.contextWindow / 128000));
+      const stepCheckpointOpts = {
+        ...checkpointBaseCfg,
+        timelineTokenBudget: Math.min(4000, Math.round((Number(checkpointBaseCfg.timelineTokenBudget) || 2000) * timelineBudgetScale)),
+        ...(turnOpts?.checkpointOpts && typeof turnOpts.checkpointOpts === 'object' ? turnOpts.checkpointOpts : {}),
+      };
+
+      const buildPrepared = (allowSyncAutoCompact = false) => prepareHarnessContext({
         store: this.store,
         sessionId,
         persona: headerSlots.slotPersona,
@@ -1636,49 +1681,96 @@ export class AgentLoop {
         },
         turnThinkingMap,
         maxFrames: companionCtx ? Math.min(maxFramesCfg, 36) : Math.max(maxFramesCfg, 160),
-        maxTokens: maxTokensCfg,
+        maxTokens: stepBudgetTokens,
         keepTailFrames: companionCtx ? Math.min(keepTailCfg, 10) : keepTailCfg,
         keepRawTail: keepRawTailCfg,
         foldToolChars: foldToolCharsCfg,
         compactWatermarkRatio: watermarkRatioCfg,
-        autoCompact: turnOpts?.autoCompact !== false,
+        autoCompact: allowSyncAutoCompact,
         readonly: readonlyEnabled(),
         tools: canonicalSpecs,
+        checkpointOpts: stepCheckpointOpts,
       });
+
+      // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
+      let prepared = buildPrepared(false);
+      let asyncCompacted = null;
+      const calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
+        modelId: effectiveProfile.model,
+        sessionId,
+        rawEstimated: prepared.totalTokens,
+      });
+      const calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
+      const shrunkByModelSwitch = prevStepBudget !== null
+        && stepBudgetTokens < prevStepBudget
+        && calibratedTotalTokens >= stepBudgetTokens;
+
+      if (
+        turnOpts?.autoCompact !== false
+        && !readonlyEnabled()
+        && (calibratedWatermark >= watermarkRatioCfg || shrunkByModelSwitch)
+        && prepared.frames.length > keepTailCfg
+      ) {
+        const cRes = await compactNativeSessionAsync({
+          store: this.store,
+          sessionId,
+          reason: shrunkByModelSwitch ? 'model-switch' : 'watermark',
+          keepTailFrames: keepTailCfg,
+          ratio: ctxCfg.compactRatio,
+          maxFrames: Math.max(maxFramesCfg, 400),
+          force: shrunkByModelSwitch,
+          llm: this.llm,
+          cachedMessages: prevStepMessages,
+          callOpts: llmCallOpts,
+          checkpointOpts: stepCheckpointOpts,
+        });
+        if (cRes && cRes.ok && cRes.compacted) {
+          asyncCompacted = cRes;
+          turnThinkingMap.clear();
+          prepared = buildPrepared(false);
+        }
+      }
 
       this.__lastBudget = {
         frames: prepared.frames,
         kept: prepared.frames.length,
         keptTokens: prepared.keptTokens,
         totalTokens: prepared.totalTokens,
-        watermarkRatio: prepared.watermarkRatio,
+        calibratedTotalTokens,
+        budgetTokens: stepBudgetTokens,
+        contextWindow: stepWinInfo.contextWindow,
+        contextWindowSource: stepWinInfo.contextWindowSource,
+        watermarkRatio: calibratedWatermark,
         foldedTools: prepared.foldedTools,
         sixSlotBreakdown: prepared.sixSlotBreakdown,
       };
       this.__budgetSession = sessionId;
 
-      if (prepared.compacted && prepared.compacted.compacted) {
+      const compactedInfo = asyncCompacted || prepared.compacted;
+      if (compactedInfo && compactedInfo.compacted) {
         turnAnchorUserSeq = findLatestUserSeq();
         emit({
           kind: 'context_compacted',
           sessionId,
           step: steps,
-          savedTokens: prepared.compacted.savedTokens,
-          summarySeq: prepared.compacted.summarySeq,
-          coveredFromSeq: prepared.compacted.coveredFromSeq,
-          coveredToSeq: prepared.compacted.coveredToSeq,
-          compactedFrames: prepared.compacted.compactedFrames,
-          ptr: prepared.compacted.ptr,
-          reason: 'watermark',
+          format: compactedInfo.format || null,
+          savedTokens: Number(compactedInfo.savedTokens) || 0,
+          summarySeq: compactedInfo.summarySeq ?? null,
+          coveredFromSeq: compactedInfo.coveredFromSeq ?? null,
+          coveredToSeq: compactedInfo.coveredToSeq ?? null,
+          compactedFrames: Number(compactedInfo.compactedFrames) || 0,
+          ptr: compactedInfo.ptr || null,
+          telemetry: compactedInfo.telemetry || null,
+          reason: compactedInfo.reason || 'watermark',
         });
       }
 
-      const messages = prepared.messages;   // 只是正文；包尾 prepared.runtimeTail 随 callOpts 走
-      const runtimeTail = prepared.runtimeTail || null;
+      let messages = prepared.messages;   // 只是正文；包尾 prepared.runtimeTail 随 callOpts 走
+      let runtimeTail = prepared.runtimeTail || null;
       this.#rememberRuntimeTail(sessionId, runtimeTail, steps);
-      const currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
+      let currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
       const prevFp = this.__sessionPrefixFingerprints.get(sessionId) || null;
-      const stability = analyzePrefixCacheStability(prevFp, currFp);
+      let stability = analyzePrefixCacheStability(prevFp, currFp);
       this.__sessionPrefixFingerprints.set(sessionId, currFp);
 
       if (signal && signal.aborted) {
@@ -1716,9 +1808,8 @@ export class AgentLoop {
           })
         : null;
 
-      let result;
-      try {
-        result = await callLlmWithAbort(messages, canonicalSpecs, (ch) => {
+      const invokeLlmOnce = async (reqMessages, reqTail) => {
+        const res = await callLlmWithAbort(reqMessages, canonicalSpecs, (ch) => {
           if (signal && signal.aborted) return;
           if (ch.type === 'text') {
             obs.text += ch.delta;
@@ -1748,7 +1839,7 @@ export class AgentLoop {
               throw err;
             }
           }
-        }, runtimeTail);
+        }, reqTail);
         if (actionTagFilter) {
           const tailDelta = actionTagFilter.flush();
           if (tailDelta) {
@@ -1762,6 +1853,70 @@ export class AgentLoop {
         if (guard) {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
+        }
+        return res;
+      };
+
+      let result;
+      let overflowRetried = false;
+      try {
+        try {
+          result = await invokeLlmOnce(messages, runtimeTail);
+        } catch (firstErr) {
+          // ★ Design §8.1.3：三协议上下文超长 400 自动强制再压一次并重发（严格只重试一次，绝不死循环）
+          if (
+            !overflowRetried
+            && turnOpts?.autoCompact !== false
+            && !readonlyEnabled()
+            && !(firstErr && (firstErr.__turnAborted || firstErr.__huanqiBreak || firstErr.name === 'AbortError'))
+            && isContextLengthOverflowError(firstErr, effectiveProfile.protocol)
+          ) {
+            overflowRetried = true;
+            const retryCompact = await compactNativeSessionAsync({
+              store: this.store,
+              sessionId,
+              reason: 'overflow-400',
+              keepTailFrames: Math.max(2, Math.min(keepTailCfg, 6)),
+              ratio: 0.65,
+              maxFrames: Math.max(maxFramesCfg, 400),
+              force: true,
+              llm: this.llm,
+              callOpts: llmCallOpts,
+              checkpointOpts: stepCheckpointOpts,
+            });
+            if (retryCompact && retryCompact.ok && retryCompact.compacted) {
+              turnThinkingMap.clear();
+              turnAnchorUserSeq = findLatestUserSeq();
+              emit({
+                kind: 'context_compacted',
+                type: 'context_compacted',
+                sessionId,
+                step: steps,
+                format: retryCompact.format || null,
+                savedTokens: Number(retryCompact.savedTokens) || 0,
+                summarySeq: retryCompact.summarySeq ?? null,
+                coveredFromSeq: retryCompact.coveredFromSeq ?? null,
+                coveredToSeq: retryCompact.coveredToSeq ?? null,
+                compactedFrames: Number(retryCompact.compactedFrames) || 0,
+                ptr: retryCompact.ptr || null,
+                telemetry: retryCompact.telemetry || null,
+                reason: 'overflow-400',
+              });
+              prepared = buildPrepared(false);
+              messages = prepared.messages;
+              runtimeTail = prepared.runtimeTail || null;
+              currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
+              stability = analyzePrefixCacheStability(prevFp, currFp);
+              this.__sessionPrefixFingerprints.set(sessionId, currFp);
+              obs.text = '';
+              obs.reasoning = '';
+              result = await invokeLlmOnce(messages, runtimeTail);
+            } else {
+              throw firstErr;
+            }
+          } else {
+            throw firstErr;
+          }
         }
       } catch (e) {
         if ((e && (e.__turnAborted || e.name === 'AbortError')) || (signal && signal.aborted)) {
@@ -1858,6 +2013,17 @@ export class AgentLoop {
         cacheHitRatio: stepUsage.cacheHitRatio ?? 0,
         totalTokens: stepUsage.totalTokens ?? null,
       } : null;
+      prevStepMessages = messages;
+      prevStepBudget = stepBudgetTokens;
+      if (usageTelemetry && Number(usageTelemetry.inputTokens) > 0 && this.__tokenCalibrator) {
+        this.__tokenCalibrator.observe({
+          modelId: effectiveProfile.model,
+          sessionId,
+          estimatedTokens: prepared.totalTokens,
+          actualInputTokens: usageTelemetry.inputTokens,
+        });
+      }
+
       // 包尾观测（只报大小与分段，不含内容）；prefix* 指纹只覆盖正文
       const tailTelemetry = runtimeTail
         ? { chars: runtimeTail.chars, sections: runtimeTail.sections.map((s) => s.id) }
@@ -1870,6 +2036,8 @@ export class AgentLoop {
         provider: effectiveProfile.id || '',
         protocol: effectiveProfile.protocol || 'openai',
         model: effectiveProfile.model || '',
+        contextWindow: stepWinInfo.contextWindow,
+        contextWindowSource: stepWinInfo.contextWindowSource,
         reasoningEffort: effectiveProfile.reasoningEffort || 'off',
         prefixCacheMode: prepared.prefixCacheMode,
         prefixStable: stability.prefixStable,
@@ -2546,6 +2714,14 @@ export class AgentLoop {
     } finally {
       // ★ 轮末彻底清零：任何出口路径均立即销毁本轮临时思考缓存与签名（Design §6.4）
       turnThinkingMap.clear();
+      // ★ 轮末异步增量维护会话线索 sidecar（绝不阻塞主循环，只读模式不写盘，Design §5.1）
+      if (!readonlyEnabled() && this.store && sessionId) {
+        const stRef = this.store;
+        const ckOpts = checkpointBaseCfg;
+        setImmediate(() => {
+          syncSessionThreads({ store: stRef, sessionId, persist: true, readonly: false, opts: ckOpts }).catch(() => {});
+        });
+      }
     }
   }
 }

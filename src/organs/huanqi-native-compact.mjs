@@ -8,7 +8,7 @@
 //     绝不破坏原始只追加 frames.jsonl。
 
 import { FRAME } from '../session/frame.mjs';
-import { compactNativeSession } from '../agent/context-manager.mjs';
+import { compactNativeSession, compactNativeSessionAsync } from '../agent/context-manager.mjs';
 import { readonlyEnabled, rejection } from '../security/write-manifest.mjs';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -212,7 +212,13 @@ export function createAmphibiousHuanqiIntervener({
  * 受控 HTTP 接口：POST /api/harness/compact
  * 供前端或桌面端手动一键「换气整理上下文」（受鉴权与只读守卫保护）。
  */
-export async function handleHarnessCompactApi(req, res, pathname, { store = null, harnessRuntime = null, log = () => {} } = {}) {
+export async function handleHarnessCompactApi(req, res, pathname, {
+  store = null,
+  harnessRuntime = null,
+  llm = null,
+  config = null,
+  log = () => {},
+} = {}) {
   if (String(pathname || '') !== '/api/harness/compact') return false;
 
   const method = String((req && req.method) || 'GET').toUpperCase();
@@ -267,7 +273,11 @@ export async function handleHarnessCompactApi(req, res, pathname, { store = null
   const force = Boolean(body.force);
   const dryRun = Boolean(body.dryRun);
 
-  const cRes = compactNativeSession({
+  const checkpointCfg = (config && config.context && config.context.checkpoint && typeof config.context.checkpoint === 'object')
+    ? config.context.checkpoint
+    : {};
+  const wantModelFill = body.modelFill !== undefined ? Boolean(body.modelFill) : (checkpointCfg.modelFill !== false);
+  const cRes = await compactNativeSessionAsync({
     store,
     sessionId,
     reason,
@@ -275,6 +285,12 @@ export async function handleHarnessCompactApi(req, res, pathname, { store = null
     ...(Number.isFinite(ratio) ? { ratio } : {}),
     force,
     dryRun,
+    llm: wantModelFill ? llm : null,
+    checkpointOpts: {
+      ...checkpointCfg,
+      modelFill: wantModelFill,
+      ...(body.keepRelational !== undefined ? { keepRelational: Boolean(body.keepRelational) } : {}),
+    },
   });
 
   if (!cRes.ok) {

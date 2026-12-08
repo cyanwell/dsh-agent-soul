@@ -65,6 +65,7 @@ import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
 import { listSelectableModels, normalizeReasoningEffort, resolveProviderPreset } from '../llm/providers.mjs';
+import { resolveEffectiveContextWindow, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
 import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
 import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
@@ -685,6 +686,8 @@ const CFG_GROUPS = [
         note: 'apiKey 从哪来：env:NAME（环境变量）或 dpapi:<providerId>（安装根 runtime\\SecretStore.exe 解 DPAPI 密文）。留空 = 用上面那栏的明文 key（老配置兼容）。' },
       { key: 'llm.model', label: '模型名', type: 'string', restart: true,
         note: '请求体里的 model 字段。名字由供应商定，写错会在第一次对话时报 HTTP 400。' },
+      { key: 'llm.contextWindow', label: '上下文窗口（手动覆盖）', type: 'int', min: 2048, max: 10000000, allowNull: true, unit: 'tokens', restart: false,
+        note: '当前模型的有效上下文窗口（tokens）。留空 = 优先自动拉取上游上下文窗口，获取不到时按内置预设或默认 1M；本地小窗模型（如 32K/64K）可直接手动填写覆盖。' },
       { key: 'llm.maxTokens', label: '回复上限', type: 'int', min: 1, max: 200000, unit: 'tokens', restart: true,
         note: '单次回复最多多少 token。调太小会在半句话上截断。' },
       { key: 'llm.temperature', label: '温度', type: 'float', min: 0, max: 2, step: 0.1, restart: true,
@@ -697,8 +700,16 @@ const CFG_GROUPS = [
     fields: [
       { key: 'context.maxFrames', label: '回看帧数', type: 'int', min: 1, max: 10000, unit: 'frames', restart: true,
         note: '每轮带多少条历史帧进去。索引不参与上下文组装，只做检索。' },
-      { key: 'context.windowTokens', label: '窗口大小', type: 'int', min: 1024, max: 10000000, unit: 'tokens', restart: true,
-        note: '水位百分比的分母。★ 只影响「用了多少」的显示，不影响模型真实窗口。' },
+      { key: 'context.maxTokens', label: '压缩预算上限（可选）', type: 'int', min: 2000, max: 10000000, allowNull: true, unit: 'tokens', restart: true,
+        note: '留空 = 自动按「有效模型窗口 × 预算比例 − 回复上限 − 安全余量」计算；填正整数则作为压缩预算硬上限。' },
+      { key: 'context.budgetRatio', label: '窗口预算比例', type: 'float', min: 0.4, max: 0.95, step: 0.05, restart: true,
+        note: '自动按模型有效窗口计算上下文预算的比例（默认 0.80）。' },
+      { key: 'context.checkpoint.modelFill', label: '检查点模型提炼', type: 'bool', restart: true,
+        note: '触发检查点压缩时同步调用模型提炼时间-事件轴与线索状态（25s 硬超时自动退回规则版）。' },
+      { key: 'context.checkpoint.keepRelational', label: '保留陪伴/情绪事件', type: 'bool', restart: true,
+        note: '开启后在检查点时间轴保留互动与情绪类事件；关闭则仅保留时间与门牌。提示：检查点会随对话发送给所用模型服务。' },
+      { key: 'context.windowTokens', label: '兜底窗口分母', type: 'int', min: 1024, max: 10000000, unit: 'tokens', restart: true,
+        note: '旧版兜底窗口分母（运行期已优先按当前模型有效窗口计算水位与预算）。' },
     ],
   },
   {
@@ -2618,7 +2629,26 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
       if (p === '/api/llm/providers' && req.method === 'GET') {
         const list = (llm && typeof llm.listProviders === 'function') ? llm.listProviders() : [];
-        return json(res, 200, { ok: true, activeProvider: llm?.provider || config?.llm?.provider || null, activeModel: llm?.model || config?.llm?.model || null, providers: list });
+        let winInfo = resolveEffectiveContextWindow({ config, llm });
+        if (
+          url.searchParams.get('probe') !== '0'
+          && winInfo.contextWindowSource !== 'user'
+          && winInfo.contextWindowSource !== 'upstream'
+          && llm
+          && typeof llm.probeUpstreamContextWindow === 'function'
+        ) {
+          await llm.probeUpstreamContextWindow({ timeoutMs: 1200 }).catch(() => null);
+          winInfo = resolveEffectiveContextWindow({ config, llm });
+        }
+        return json(res, 200, {
+          ok: true,
+          activeProvider: llm?.provider || config?.llm?.provider || null,
+          activeModel: llm?.model || config?.llm?.model || null,
+          activeContextWindow: winInfo.contextWindow,
+          activeContextWindowSource: winInfo.contextWindowSource,
+          activeContextWindowWarning: winInfo.warning,
+          providers: list,
+        });
       }
       if (p === '/api/llm/models' && req.method === 'GET') {
         const wantProv = url.searchParams.get('provider') || '';
@@ -2748,6 +2778,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         await handleHarnessCompactApi(req, res, p, {
           store,
           harnessRuntime,
+          llm,
+          config,
           log: (m) => { if (!config.quiet) console.log('  ' + m); },
         });
         return;
@@ -3189,25 +3221,26 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        // ★ P1-4：原子写盘并通过读回核对后，若改了任意 llm.* 字段，立即重新加载含 DPAPI 解密的 fresh.llm 并热生效
+        // ★ P1-4 + 上下文窗口热生效：原子写盘并通过读回核对后，llm.* / context.* 原地热生效
         const touchedLlmKeys = Object.keys(clean).filter((k) => k.startsWith('llm.'));
+        const touchedCtxKeys = Object.keys(clean).filter((k) => k.startsWith('context.'));
         let llmHotReloaded = false;
-        if (touchedLlmKeys.length > 0 && llm && typeof llm.reconfigure === 'function') {
+        if (touchedLlmKeys.length > 0 || touchedCtxKeys.length > 0) {
           try {
             const fresh = loadConfig(before.file);
-            if (fresh && fresh.llm) {
-              // 先成功热重载 llm 实例，再同步替换 config.llm，避免 reconfigure 抛错导致双态分裂
+            if (touchedLlmKeys.length > 0 && fresh && fresh.llm && llm && typeof llm.reconfigure === 'function') {
               llm.reconfigure(fresh.llm);
-              if (config && typeof config === 'object') {
-                config.llm = fresh.llm;
-              }
+              if (config && typeof config === 'object') config.llm = fresh.llm;
               llmHotReloaded = true;
-              for (const item of changed) {
-                if (item.key && item.key.startsWith('llm.')) {
-                  item.restart = false;
-                  item.hotReloaded = true;
-                }
+              if (typeof llm.probeUpstreamContextWindow === 'function' && llm.ready() && !fresh.llm.contextWindow) {
+                llm.probeUpstreamContextWindow({ timeoutMs: 3000 }).catch(() => null);
               }
+              for (const item of changed) {
+                if (item.key && item.key.startsWith('llm.')) { item.restart = false; item.hotReloaded = true; }
+              }
+            }
+            if (touchedCtxKeys.length > 0 && fresh && fresh.context && config && typeof config === 'object') {
+              config.context = fresh.context;
             }
           } catch {
             // 热重载异常时不伪造热生效标记，保持 restart: true 让运维可见
@@ -3526,6 +3559,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           : (Array.isArray(payload && payload.models) ? payload.models : (Array.isArray(payload) ? payload : []));
         const ids = [];
         const seenIds = new Set();
+        const modelWindows = {};
         for (const m of rawList) {
           const rawId = typeof m === 'string'
             ? m
@@ -3535,11 +3569,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (clean && clean.length <= MAX_MODEL_ID_LEN && !seenIds.has(clean)) {
             seenIds.add(clean);
             ids.push(clean);
+            const w = typeof m === 'object' ? extractContextWindowFromModelEntry(m) : null;
+            if (w) {
+              modelWindows[clean] = w;
+              if (llm && typeof llm.recordUpstreamContextWindow === 'function') {
+                llm.recordUpstreamContextWindow(provId, clean, w, probeCheck.cleanBaseUrl);
+              }
+            }
             if (ids.length >= 500) break;
           }
         }
         ids.sort();
-        return json(res, 200, { ok: true, models: ids, count: ids.length, endpoint: safeEndpoint });
+        return json(res, 200, { ok: true, models: ids, modelWindows, count: ids.length, endpoint: safeEndpoint });
       }
 
       // —— 自定义供应商：增 / 改 / 删（POST /api/llm/custom-providers，DPAPI 存密 + 原子写盘 + 热重载）——
@@ -4498,5 +4539,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
   server.attachmentStore = attachmentStore;
   server.grantedReadPaths = grantedReadPaths;
+
+  if (!config?.quiet && llm && typeof llm.probeUpstreamContextWindow === 'function' && llm.ready()) {
+    const tProbe = setTimeout(() => { llm.probeUpstreamContextWindow({ timeoutMs: 4000 }).catch(() => null); }, 800);
+    if (tProbe.unref) tProbe.unref();
+  }
   return server;
 }
