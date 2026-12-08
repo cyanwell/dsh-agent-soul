@@ -94,6 +94,12 @@ export function createEchoLive(o) {
   const vectorizeScriptPath = String(opts.vectorizeScriptPath || '');
   const windowVectorizeScriptPath = String(opts.windowVectorizeScriptPath || '');
   const intervalSec = Number(opts.intervalSec) > 0 ? Number(opts.intervalSec) : 120;
+// ★★ 2026-12-09：v4 同步的前缀从写死改成可配。
+//   原来只认 `agy-`，而 aurabot 的会话落在 `data/sessions/ab-*` ——
+//   等于自家的 QQ 会话一条都进不了自家索引（实测 echo_words 里 ab-% 长期 0 行）。
+//   默认两个都扫；将来再加新前缀不用改代码，配 `echoLive.v4Prefixes` 即可。
+const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? opts.v4Prefixes : ['agy-', 'ab-'])
+  .map((p) => String(p)).filter((p) => p.length > 0);
   const nodePath = String(opts.nodePath || process.execPath);
   // ★ 2026-12-02：图记忆库（独立小文件）。给了才补图；没给就完全不碰。
   const graphPath = String(opts.graphPath || '');
@@ -295,11 +301,19 @@ export function createEchoLive(o) {
     if (!v4ScriptPath || !v4SessionsRoot || !fs.existsSync(v4ScriptPath) || !fs.existsSync(v4SessionsRoot)) {
       return Promise.resolve(null);
     }
+    // 逐个前缀串行同步；任一成功即视为本轮成功，全失败则回最后一个结果
+    return v4Prefixes.reduce((p, pre) => p.then((acc) => runV4SyncOne(pre).then(
+      (r) => ((r && r.ok) ? r : (acc && acc.ok ? acc : r)),
+      () => acc
+    )), Promise.resolve(null));
+  }
+
+  function runV4SyncOne(v4Prefix) {
     return new Promise((resolve) => {
       const t0 = Date.now();
       let vChild;
       try {
-        vChild = spawn(nodePath, [v4ScriptPath, '--db', dbPath, '--sessions-root', v4SessionsRoot, '--prefix', 'agy-', '--json'], {
+        vChild = spawn(nodePath, [v4ScriptPath, '--db', dbPath, '--sessions-root', v4SessionsRoot, '--prefix', v4Prefix, '--json'], {
           windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
           env: Object.assign({}, process.env, { AGENT_SOUL_ECHO_LIVE: '1' }),
         });
@@ -666,6 +680,7 @@ export function createEchoLive(o) {
     return {
       enabled: Boolean(timer), intervalSec,
       dbPath: dbPath || null, sourceRoot: sourceRoot || null,
+      v4Prefixes: v4Prefixes.slice(),
       receiptFile: receiptFile || null,
       running,
       stats: Object.assign({}, stats),
