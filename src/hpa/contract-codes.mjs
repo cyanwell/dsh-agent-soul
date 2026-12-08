@@ -27,6 +27,24 @@ export const KNOWN_CAPABILITIES = Object.freeze([
 /** 组织命名空间前缀（宿主扩展能力，不保证跨宿主） */
 export const ORG_NS_PREFIX = 'org:';
 
+/**
+ * 能力名别名 —— 兼容历史写法
+ *
+ * ★ 为什么需要：存量插件（soul-swarm / agent-committee / dejavu）声明的是复数
+ *   `routes` / `services` / `events`，而标准能力是单数。直接判未知会让它们全部
+ *   CAPABILITY_DENIED —— 但插件本身没问题，只是命名习惯不同。
+ *   这里做一次归一化，不改插件代码。
+ */
+export const CAPABILITY_ALIASES = Object.freeze({
+  tools: 'tool',
+  routes: 'route',
+  services: 'service',
+  events: 'event',
+  timers: 'timer',
+  storages: 'storage',
+  adapters: 'adapter',
+});
+
 /** 契约版本 */
 export const HPA_VERSION = '1.0';
 

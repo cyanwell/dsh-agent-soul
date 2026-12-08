@@ -12,6 +12,7 @@ import { ERROR_CODES, makeError } from '../contract.mjs';
 import { createCordisAdapter } from './cordis.mjs';
 import { createLegacyAdapter } from './legacy.mjs';
 import { createNpmAdapter } from './npm.mjs';
+import { createEntryPathAdapter } from './entrypoint.mjs';
 
 export function createAdapterPipeline(adapters = []) {
   const list = [];
@@ -103,5 +104,5 @@ export function createAdapterPipeline(adapters = []) {
  * 再认"带 activate 的对象"（旧描述符），最后才按包目录兜底。
  */
 export function createDefaultAdapters() {
-  return [createCordisAdapter(), createLegacyAdapter(), createNpmAdapter()];
+  return [createCordisAdapter(), createEntryPathAdapter(), createLegacyAdapter(), createNpmAdapter()];
 }

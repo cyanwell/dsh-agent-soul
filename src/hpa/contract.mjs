@@ -29,6 +29,7 @@ import {
   PLUGIN_ID_RE,
   KNOWN_CAPABILITIES,
   ORG_NS_PREFIX,
+  CAPABILITY_ALIASES,
   HPA_VERSION,
   SUPPORTED_SPC,
   CURRENT_SPC,
@@ -164,7 +165,20 @@ export function validateDescriptor(raw) {
 export function isKnownCapability(name) {
   const n = String(name || '');
   if (n.startsWith(ORG_NS_PREFIX)) return n.length > ORG_NS_PREFIX.length;
-  return KNOWN_CAPABILITIES.includes(n);
+  return KNOWN_CAPABILITIES.includes(normalizeCapabilityName(n));
+}
+
+/**
+ * 把能力名归一化成标准单数形式。
+ * 兼容存量插件写的复数（routes / services / events / tools）。
+ * @param {string} name
+ * @returns {string}
+ */
+export function normalizeCapabilityName(name) {
+  const n = String(name || '').trim();
+  if (!n) return '';
+  if (n.startsWith(ORG_NS_PREFIX)) return n;
+  return CAPABILITY_ALIASES[n] || n;
 }
 
 // ─────────────────────────────────────────────
@@ -195,7 +209,10 @@ export function normalizeDescriptor(raw, defaults = {}) {
 
     // ── 能力 [F] ──
     enabled: mod.enabled !== undefined ? Boolean(mod.enabled) : defaults.enabled !== false,
-    capabilities: toStrArray(mod.capabilities ?? defaults.capabilities),
+    // ★ 别名归一化：routes → route，避免下游按单数判等时全部落空
+    capabilities: [...new Set(
+      toStrArray(mod.capabilities ?? defaults.capabilities).map(normalizeCapabilityName),
+    )],
     requires: toStrArray(mod.requires ?? defaults.requires),
     optional: toStrArray(mod.optional ?? defaults.optional),
 
@@ -358,13 +375,25 @@ export function validateConfig(schema, userConfig = {}) {
 export function negotiate(wants, host) {
   const hostCaps = toSet(host.capabilities);
   const hostSvc = toSet(host.services);
+  const hostPlugins = toSet(host.plugins);
 
+  /**
+   * 依赖是否满足。三种语义要分清：
+   *   service:<name>  → 查服务表
+   *   plugin:<id>     → 查已加载的插件 id
+   *   <裸名>          → 先当能力查，再当插件 id 查（兼容存量插件裸写 "soul-swarm"）
+   *
+   * ★ 为什么加 plugin: 和裸名兜底：agent-committee 的 requires 就是 ["soul-swarm"]，
+   *   不带前缀。原实现把它当能力名查能力表，永远查不到，导致明明 soul-swarm 已激活
+   *   却报 PLUGIN_DEP_MISSING。HPA 契约缺少「依赖某个插件」这个语义，这里补上。
+   */
   const satisfied = (dep) => {
     const s = String(dep);
     if (s.startsWith('service:')) return hostSvc.has(s.slice(8));
+    if (s.startsWith('plugin:')) return hostPlugins.has(s.slice(7));
     if (s.startsWith('tool:')) return hostCaps.has('tool');
     if (s.startsWith('route:')) return hostCaps.has('route');
-    return hostCaps.has(s);
+    return hostCaps.has(s) || hostPlugins.has(s);
   };
 
   const req = toStrArray(wants.requires);

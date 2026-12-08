@@ -129,7 +129,11 @@ export class Host {
     }
 
     // ① 依赖协商（§5.3）：required 缺失 → 不加载
-    const neg = negotiate({ requires: rec.requires, optional: rec.optional }, this.hostDescriptor);
+    // ★ 把「已激活/已注册的插件 id」也交给 negotiate —— 插件之间可以互相依赖
+const neg = negotiate(
+      { requires: rec.requires, optional: rec.optional },
+      { ...this.hostDescriptor, plugins: this.registry.all().map((r) => r.id) },
+    );
     if (!neg.loaded) {
       this.registry.markSkipped(id, this.now());
       this.bus.emit('plugin:skipped', { pluginId: id, reason: 'missing-required', missing: neg.missingRequired });

@@ -48,8 +48,33 @@ export class Loader {
   async load(source, opts = {}) {
     const { activate = true, env = {}, defaults = {} } = opts;
 
+    // ⓪ 预加载 entryPath 形式的插件
+    //    ★ 为什么放在这里：适配器契约 toSpc 是同步的，而 import() 是异步的。
+    //      只有 Loader（装配层）可以 await，所以在这里把模块加载好挂到 __preloaded，
+    //      adapter-entrypoint 再从那里取 activate。适配器本身保持同步。
+    let src = source;
+    if (
+      src && typeof src === 'object'
+      && typeof src.entryPath === 'string' && src.entryPath.trim()
+      && typeof src.activate !== 'function'
+      && !src.__preloaded
+    ) {
+      try {
+        const { pathToFileURL } = await import('node:url');
+        const module = await import(pathToFileURL(src.entryPath).href);
+        src = { ...src, __preloaded: { module, loadedAt: 0 } };
+      } catch (e) {
+        return {
+          ok: false,
+          code: ERROR_CODES.PLUGIN_ACTIVATE_FAILED,
+          id: src.id || null,
+          message: 'entryPath 预加载失败：' + String((e && e.message) || e).slice(0, 200),
+        };
+      }
+    }
+
     // ① 适配
-    const adapted = this.pipeline.apply(source, env);
+    const adapted = this.pipeline.apply(src, env);
     if (!adapted.ok) return adapted;
 
     // ② 校验 + ③ 注册（校验在 host.register 里走 contract）
