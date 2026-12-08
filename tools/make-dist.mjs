@@ -365,6 +365,9 @@ const inZip = [
   'assets/v22/themes/sunlit-conservatory/backdrop-2k.webp',
   'assets/v22/themes/astrolabe-lattice/backdrop-2k.webp',
   'assets/v22/themes/golden-dusk-study/backdrop-2k.webp',
+  'assets/v22/themes/gemini-starcat/backdrop-2k.webp',
+  'assets/v22/themes/gemini-starcat/stage-mascot.png',
+  'assets/v22/themes/gemini-starcat/gemini-starcat.soulrig',
 ];
 for (const f of inZip) if (!verifiedZipEntries.includes(f)) die('便携包缺关键文件: ' + f);
 log('  ✓ 默认主程序已入包：AgentSoulNative.exe（保留 AgentSoul.exe 作为 WebView2 兼容回退）');

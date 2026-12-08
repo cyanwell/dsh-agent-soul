@@ -143,14 +143,13 @@ agent-soul/
 
 ## 最新版本摘要
 
-### 2.4.1 社区 PR #47 合流、Android 底座并入、7310 性能止血与文档协作治理（2026-12-07）
+### 2.4.2 原生主题中心、双子星猫 83 层活体、SoulRig v5 镜像与双向联邦（2026-12-08）
 
-- **社区贡献与跨端并入**：无冲突合入 PR #47 全部 9 项已验证修复（`studio-rig` 坏限位防 panic、NaN `dt` 拦截、f64 长时计时、手势槽无空档与阶跃防闪现、动作同层交叉淡出、群聊合并窗口硬上限、Aurabot 记忆按 `chatId` 隔离、SVG 资产 `CSP: sandbox` + `nosniff` + `attachment` 防同源 XSS、插件热重载防沙箱降级提权）；同步合入 `dev` 的 `echo` generation 0 会话名支持与完整隔离的 Android 移动端底座 `mobile/`（Rust `soul-core` / `soul-llm` / `soul-ffi` + Kotlin Compose 薄壳，9 commits）。
-- **Port `7310` 性能根治与控制桥诚实声明**：根除 `soul_health` 同步遍历全量 2,000+ 会话文件导致的主线程 40–55 秒冻结（改为优先走 Rust kernel / 轻量元数据 `<20ms` 响应）；`echo-live` 空源指数退避预检不持写锁且解耦 DSH/v4 写锁；`peer-watchdog` 改为异步追加 + 里程碑节流 + 2 MB 轮转；`GET /api/sessions` 支持 `?limit=`/`?offset=`；`agy-agent-soul-bridge` 按 `lsReady` 诚实上报能力并移除无效 `UpdateConversation(prompt)`。
-- **Open Issues #43 / #38 闭环**：补全 `dsh-agent-soul-bridge` `files[]` 漏包与能力表、`autonomy-host` 归一化 `session-` 前缀；后端 `/api/echo/open` 与 `openEchoPtr` 补齐 `v4log:` 指针回退读取 `frame_index` / `SessionStore` 原文（含路径穿越防护与受众隔离）。
-- **文档瘦身与多人协作宪章**：`README.md` 由 1,054 行瘦身至清爽实测门面，全量历史更新拆入 [`CHANGELOG.md`](CHANGELOG.md)，旧版发布说明归档至 [`docs/releases/`](docs/releases/)，新增公开开源协作规范 [`CONTRIBUTING.md`](CONTRIBUTING.md)（双分支模型、Rust-First 宪章、目录红绿灯与外部游戏适配契约）。
+- **原生 Rust & Web 双端主题中心 + 第 8 套旗舰主题**：新增原生 `egui` 主题中心（`src/theme_center.rs`）与 Web `/themes` 声明式引擎（`agentsoul.theme/v1`），内置 8 套通过 WCAG 2.1 AA+/AAA 门禁的旗舰主题，新增 **`11 · 双子星猫（Gemini Starcat）`**，支持 5 轴混搭覆盖、实时预览与 `Esc` 无损还原、JSON 导入导出与 `desktop-prefs.json` 原子持久化。
+- **随包 83 层 `gemini-starcat.soulrig` 与 SoulRig v5 Phase 1/2 镜像**：发行包内置 83 图层 `assets/v22/themes/gemini-starcat/gemini-starcat.soulrig`（3.47 MB），桌面舞台按 `.microrig > .avloop > .soulrig > stage-mascot.png` 自动发现加载；`native/studio-rig/` 同步镜像 SoulRig v5 3D `ProxyHeadShell`、XPBD 物理、GLSL 330 2.5D NPR 与 `multiview.rs` 三视图多层分解。
+- **Aurabot 全局桥接与多端双向联邦**：打通 `ctx.provide`、`services.tools` 动态 MCP 透传与 `aurabot_*` 显式写权限门禁；启用 Native / Aurabot / Antigravity 双向联邦路由与 `agy-agent-soul-bridge` 信箱工作区自动发现。
 
-完整发布说明见 [`release-notes-2.4.1.md`](release-notes-2.4.1.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-2.4.2.md`](release-notes-2.4.2.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -160,7 +159,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-2.4.1.md`](release-notes-2.4.1.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-2.4.2.md`](release-notes-2.4.2.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |

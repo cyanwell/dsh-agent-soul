@@ -4,13 +4,25 @@
 >
 > **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
 >
-> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.4.1.md`](release-notes-2.4.1.md)。
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.4.2.md`](release-notes-2.4.2.md)。
+
+---
+
+### 2.4.2 原生主题中心、双子星猫 83 层活体、SoulRig v5 镜像与双向联邦（2026-12-08）
+
+- **原生 Rust 主题中心 & 第 8 套旗舰主题 `11 · Gemini Starcat`（`v2.4.2`，详见 [`release-notes-2.4.2.md`](release-notes-2.4.2.md)）**：
+  - 原生桌面端新增 `theme_center.rs`（8 套 WCAG 2.1 旗舰主题画廊、Hero 对比度实时读数、Live Preview Dock + `Esc` 无损还原、5 轴 `ThemeOverrides` 原子持久化与 JSON 剪贴板导入导出）；Web 端同步上线 `/themes` 声明式主题中心（`agentsoul.theme/v1`、零闪烁 `theme-engine.js`、5 表面材质与 `AGENT_SOUL_READONLY=1` 只读门禁）。
+- **随包 83 层 `gemini-starcat.soulrig` 活体 & SoulRig v5 Phase 1/2 镜像**：
+  - 随包内置 `assets/v22/themes/gemini-starcat/gemini-starcat.soulrig`（83 图层，3.47 MB），`StageController::load_for_theme_slug` 自动按 `.microrig > .avloop > .soulrig > stage-mascot.png` 加载驱动；`native/studio-rig/` 同步镜像 SoulRig v5 Phase 1（3D `ProxyHeadShell`、XPBD + 胶囊碰撞、2.5D GLSL 330 NPR）与 Phase 2（`multiview.rs` 三视图融合与 60–90 层分解）。
+- **Aurabot 全局桥接 & 多端双向联邦**：
+  - 接通 `ctx.provide`、`services.tools` 动态 MCP 透传与 `aurabot_*` 显式写权限清单守卫；启用 Native / Aurabot / Antigravity 多端双向联邦路由与 `agy-agent-soul-bridge` 信箱工作区自动发现。
+- **实测与门禁基线**：`agent-soul-desktop` `cargo test --release --offline` **259/259 PASS**、`AgentSoulNative.exe v2.4.2 --self-check` **11/11 PASS**、Node 主题/桥接/联邦/打包/版本一致性回归全通过、`findUserPathsInBinary` **0 hits**、`privacy-guard` **0 violations**。
 
 ---
 
 ### 2.4.1 社区 PR #47 合流、Android 底座并入、7310 性能止血与协作治理（2026-12-07）
 
-- **社区 PR #47 与 `dev` 干净资产并入（`v2.4.1`，详见 [`release-notes-2.4.1.md`](release-notes-2.4.1.md)）**：
+- **社区 PR #47 与 `dev` 干净资产并入（`v2.4.1`，详见 [`docs/releases/release-notes-2.4.1.md`](docs/releases/release-notes-2.4.1.md)）**：
   - 合入 `@moanlixin` PR #47 全部 9 项修复：`studio-rig` 坏 `BlendLimit` 防 panic & `validate` 拒收、NaN `dt` 拦截、f64 长时计时、手势槽 ±1.0 无空档与 14 处内置动作阶跃防闪现、动作层同层交叉淡出；群聊合并窗口硬上限（群 30s / 私聊 20s / 被 @ 2s）；Aurabot 记忆检索按 `chatId` 隔离；网页形象资产 `CSP: sandbox` + `nosniff` + SVG `attachment` 防护头；插件热重载拒绝 `wasm → none` 或静默扩权。同步将 `studio-rig` 5 项核心修复镜像到 `dsh-creative-studio`。
   - 合入 `echo-live-sync` generation 0 会话名支持（含泛化 `\.v([0-9]+)\.` 版本号解析）；并入完全隔离的 Android 移动端底座 `mobile/`（9 commits，Rust `soul-core` / `soul-llm` / `soul-ffi` + Kotlin/Compose 薄壳 + `UI-CONTRACT.md`）。
 - **Port `7310` 慢响应与事件循环阻塞根治**：
